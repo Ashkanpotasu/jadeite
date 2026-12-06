@@ -47,9 +47,9 @@ fn main() -> jadeite::Result<()> {
 
     // 1. sekwencyjne klucze (np. auto-increment ID), jedna transakcja
     let p1 = fresh("jadeite-bench-seq.jdt");
-    let mut db = Db::open_with(&p1, opts.clone())?;
+    let db = Db::open_with(&p1, opts.clone())?;
     let t = Instant::now();
-    let mut tx = db.begin();
+    let mut tx = db.begin()?;
     for i in 0..N {
         tx.put(&i.to_be_bytes(), &value)?;
     }
@@ -61,9 +61,9 @@ fn main() -> jadeite::Result<()> {
     let p2 = fresh("jadeite-bench-rand.jdt");
     let mut keys: Vec<u64> = (0..N).collect();
     shuffle(&mut keys);
-    let mut db2 = Db::open_with(&p2, opts.clone())?;
+    let db2 = Db::open_with(&p2, opts.clone())?;
     let t = Instant::now();
-    let mut tx = db2.begin();
+    let mut tx = db2.begin()?;
     for k in &keys {
         tx.put(&k.to_be_bytes(), &value)?;
     }
@@ -87,6 +87,23 @@ fn main() -> jadeite::Result<()> {
     assert_eq!(n, N);
     rate("pełny skan", N, t);
 
+    // równoległe odczyty: ten sam zestaw get-ów podzielony między wątki (MVCC: bez blokad)
+    for threads in [1usize, 2, 4, 8] {
+        let t = Instant::now();
+        let chunk = keys.len() / threads;
+        std::thread::scope(|s| {
+            for part in keys.chunks(chunk) {
+                let db2 = &db2;
+                s.spawn(move || {
+                    for k in part {
+                        assert!(db2.get(&k.to_be_bytes()).unwrap().is_some());
+                    }
+                });
+            }
+        });
+        rate(&format!("get losowy, {threads} wątk(i)"), N, t);
+    }
+
     let stats = db2.check_integrity()?;
     let s1 = db.check_integrity()?;
     drop(db);
@@ -98,9 +115,9 @@ fn main() -> jadeite::Result<()> {
     let p3 = fresh("jadeite-bench-large.jdt");
     const LARGE_N: u64 = 2_000;
     let big = vec![0xA5u8; 64 * 1024];
-    let mut db3 = Db::open_with(&p3, opts.clone())?;
+    let db3 = Db::open_with(&p3, opts.clone())?;
     let t = Instant::now();
-    let mut tx = db3.begin();
+    let mut tx = db3.begin()?;
     for i in 0..LARGE_N {
         tx.put(&i.to_be_bytes(), &big)?;
     }
@@ -119,7 +136,7 @@ fn main() -> jadeite::Result<()> {
     // 4. małe transakcje (autocommit: każdy put to osobny commit)
     for (sync, n) in [(SyncMode::Full, 2_000u64), (SyncMode::Normal, 200_000)] {
         let p = fresh("jadeite-bench-commit.jdt");
-        let mut db = Db::open_with(&p, Options { sync, ..opts.clone() })?;
+        let db = Db::open_with(&p, Options { sync, ..opts.clone() })?;
         let t = Instant::now();
         for i in 0..n {
             db.put(&(i * 2_654_435_761 % 1_000_003).to_be_bytes(), &value)?;
@@ -128,6 +145,25 @@ fn main() -> jadeite::Result<()> {
         drop(db);
         remove(&p);
     }
+
+    // 5. group commit: 8 wątków robi autocommit w trybie Full – fsync-i są współdzielone
+    let p = fresh("jadeite-bench-group.jdt");
+    let db = Db::open_with(&p, opts.clone())?;
+    let per_thread = 500u64;
+    let t = Instant::now();
+    std::thread::scope(|s| {
+        for th in 0..8u64 {
+            let db = &db;
+            s.spawn(move || {
+                for i in 0..per_thread {
+                    db.put(&(th * 1_000_000 + i).to_be_bytes(), &value).unwrap();
+                }
+            });
+        }
+    });
+    rate("autocommit put, Full, 8 wątków", 8 * per_thread, t);
+    drop(db);
+    remove(&p);
 
     println!(
         "\nlosowe: głębokość {}, liście {}, wypełnienie {:.0}%, plik {:.1} MiB",

@@ -2,8 +2,8 @@
 //!
 //! Commit nie zmienia pliku bazy: dopisuje pełne obrazy zmienionych stron na koniec WAL,
 //! a ostatnia ramka transakcji ma znacznik „commit”. Odczyt strony najpierw sprawdza,
-//! czy w WAL jest jej nowsza wersja. Checkpoint kopiuje strony z WAL do pliku bazy
-//! i czyści WAL. Po awarii odtwarzanie bierze tylko pełne, zatwierdzone transakcje.
+//! czy w WAL jest jej wersja widoczna dla danego snapshotu. Checkpoint kopiuje strony z WAL
+//! do pliku bazy i czyści WAL. Po awarii odtwarzanie bierze tylko pełne, zatwierdzone transakcje.
 //!
 //! ```text
 //! nagłówek (32 B): magic "JDTWAL\0\0" | 8 wersja u32 | 12 rozmiar strony u32 | 16 sól u64
@@ -16,6 +16,12 @@
 //! ramki (bez pola sumy) i stronę; pierwsza ramka zaczyna od CRC soli. Rozdarty zapis albo
 //! ramka ze starego, już skopiowanego dziennika (inna sól) przerywa łańcuch – odtwarzanie
 //! zatrzymuje się tam i bierze wszystko do ostatniego pełnego commitu przed tym miejscem.
+//!
+//! Plik WAL jest współdzielony (czytelnicy czytają z niego ramki), a stan dopisywania
+//! ([`WalWriter`]) należy wyłącznie do bieżącego pisarza.
+//!
+//! Każda ramka dostaje **LSN** (log sequence number) – globalny, rosnący numer, który nie
+//! wraca do zera po resecie pliku. Snapshot czytelnika to LSN ostatniego widocznego commitu.
 
 use crate::error::Result;
 use crate::page::*;
@@ -30,8 +36,16 @@ const FLAG_COMMIT: u32 = 1;
 /// Ile ramek zbieramy w pamięci przed jednym zapisem (1 MiB).
 const BATCH: usize = 256;
 
-pub(crate) struct Wal {
-    file: Box<dyn Storage>,
+/// Ramka zapisana w WAL: strona, offset w pliku, LSN.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameRef {
+    pub page: PageId,
+    pub off: u64,
+    pub lsn: u64,
+}
+
+/// Stan dopisywania do WAL (należy do pisarza).
+pub(crate) struct WalWriter {
     salt: u64,
     /// Miejsce następnego zapisu i suma łańcuchowa do tego miejsca.
     end: u64,
@@ -39,10 +53,10 @@ pub(crate) struct Wal {
     /// To samo w chwili ostatniego commitu – tu wraca rollback.
     committed_end: u64,
     committed_crc: u32,
-    /// Strony zatwierdzone w WAL: numer → offset najnowszej ramki.
-    index: PageMap<u64>,
-    /// Strony bieżącej transakcji wypchnięte z cache (jeszcze niezatwierdzone).
-    pending: PageMap<u64>,
+    /// LSN następnej ramki (rośnie zawsze, także po rollbacku i resecie).
+    next_lsn: u64,
+    /// Strony bieżącej transakcji wypchnięte z pamięci pisarza (jeszcze niezatwierdzone).
+    pub pending: PageMap<FrameRef>,
 }
 
 fn seed(salt: u64) -> u32 {
@@ -64,10 +78,15 @@ fn parse_header(h: &[u8]) -> Option<u64> {
     ok.then(|| get_u64(h, 16))
 }
 
-impl Wal {
-    /// Otwiera WAL i odtwarza z niego zatwierdzone transakcje (tylko w pamięci – kopiowanie
-    /// do pliku bazy robi checkpoint).
-    pub fn open(mut file: Box<dyn Storage>) -> Result<Wal> {
+/// Czyta obraz strony z ramki pod `off`.
+pub fn read_page(file: &dyn Storage, off: u64, buf: &mut PageBuf) -> Result<()> {
+    Ok(file.read_at(buf, off + FRAME_HDR as u64)?)
+}
+
+impl WalWriter {
+    /// Otwiera WAL. Zwraca stan pisarza i zatwierdzone ramki z pliku (w kolejności zapisu)
+    /// – po awarii trzeba je skopiować do pliku bazy, zanim WAL zostanie wyczyszczony.
+    pub fn open(file: &dyn Storage) -> Result<(WalWriter, Vec<(PageId, u64)>)> {
         let size = file.size()?;
         let mut hdr = [0u8; WAL_HDR as usize];
         let salt = if size >= WAL_HDR {
@@ -76,33 +95,33 @@ impl Wal {
         } else {
             None
         };
-        let mut wal = Wal {
-            file,
+        let mut w = WalWriter {
             salt: salt.unwrap_or(0),
             end: WAL_HDR,
             crc: 0,
             committed_end: WAL_HDR,
             committed_crc: 0,
-            index: PageMap::default(),
+            next_lsn: 1,
             pending: PageMap::default(),
         };
+        let mut committed = Vec::new();
         match salt {
             // Brak lub uszkodzony nagłówek: nagłówek zapisujemy tylko przy resecie, a reset jest
             // dopiero po pełnym checkpoincie – w takim WAL nie ma nic, czego brakuje w bazie.
-            None => wal.reset()?,
-            Some(_) => wal.recover(size)?,
+            None => w.reset(file)?,
+            Some(_) => committed = w.recover(file, size)?,
         }
-        Ok(wal)
+        Ok((w, committed))
     }
 
-    fn recover(&mut self, size: u64) -> Result<()> {
+    fn recover(&mut self, file: &dyn Storage, size: u64) -> Result<Vec<(PageId, u64)>> {
         let mut crc = seed(self.salt);
         self.committed_crc = crc;
         let mut off = WAL_HDR;
         let mut frame = vec![0u8; FRAME_SIZE as usize];
-        let mut tx = Vec::new();
+        let (mut tx, mut committed) = (Vec::new(), Vec::new());
         while off + FRAME_SIZE <= size {
-            self.file.read_at(&mut frame, off)?;
+            file.read_at(&mut frame, off)?;
             if get_u64(&frame, 16) != self.salt {
                 break;
             }
@@ -114,18 +133,18 @@ impl Wal {
             crc = c;
             off += FRAME_SIZE;
             if get_u32(&frame, 8) & FLAG_COMMIT != 0 {
-                self.index.extend(tx.drain(..));
+                committed.append(&mut tx);
                 self.committed_end = off;
                 self.committed_crc = crc;
             }
         }
         self.end = self.committed_end;
         self.crc = self.committed_crc;
-        Ok(())
+        Ok(committed)
     }
 
-    /// Czyści WAL (po checkpoincie): nowa sól unieważnia wszystkie stare ramki.
-    pub fn reset(&mut self) -> Result<()> {
+    /// Czyści WAL (po pełnym checkpoincie): nowa sól unieważnia wszystkie stare ramki.
+    pub fn reset(&mut self, file: &dyn Storage) -> Result<()> {
         self.salt = if self.salt != 0 {
             self.salt.wrapping_add(1).max(1)
         } else {
@@ -139,10 +158,9 @@ impl Wal {
         put_u64(&mut h, 16, self.salt);
         let c = crc32c::crc32c(&h[0..24]);
         put_u32(&mut h, 24, c);
-        self.file.write_at(&h, 0)?;
-        self.file.set_len(WAL_HDR)?;
-        self.file.sync()?;
-        self.index.clear();
+        file.write_at(&h, 0)?;
+        file.set_len(WAL_HDR)?;
+        file.sync()?;
         self.pending.clear();
         self.end = WAL_HDR;
         self.committed_end = WAL_HDR;
@@ -151,11 +169,12 @@ impl Wal {
         Ok(())
     }
 
-    /// Dopisuje ramki stron. Przy `commit` ostatnia ramka dostaje znacznik commitu.
-    /// Strony muszą być już zapieczętowane (suma strony policzona).
-    pub fn append(&mut self, pages: &[(PageId, &PageBuf)], commit: bool) -> Result<()> {
+    /// Dopisuje ramki stron. Przy `commit` ostatnia ramka dostaje znacznik commitu, a wynik
+    /// to wszystkie ramki transakcji (wcześniej wypchnięte + nowe) w kolejności LSN.
+    /// Bez `commit` ramki trafiają do `pending`. Strony muszą być zapieczętowane.
+    pub fn append(&mut self, file: &dyn Storage, pages: &[(PageId, &PageBuf)], commit: bool) -> Result<Vec<FrameRef>> {
         let mut buf = Vec::with_capacity(pages.len().min(BATCH) * FRAME_SIZE as usize);
-        let (mut end, mut crc) = (self.end, self.crc);
+        let (mut end, mut crc, mut lsn) = (self.end, self.crc, self.next_lsn);
         let mut written = Vec::with_capacity(pages.len());
         for (i, &(id, page)) in pages.iter().enumerate() {
             let at = buf.len();
@@ -167,28 +186,33 @@ impl Wal {
             frame[FRAME_HDR..].copy_from_slice(page);
             crc = chain(crc, frame);
             put_u32(frame, 12, crc);
-            written.push((id, end + at as u64));
+            written.push(FrameRef { page: id, off: end + at as u64, lsn });
+            lsn += 1;
             if buf.len() >= BATCH * FRAME_SIZE as usize {
-                self.file.write_at(&buf, end)?;
+                file.write_at(&buf, end)?;
                 end += buf.len() as u64;
                 buf.clear();
             }
         }
         if !buf.is_empty() {
-            self.file.write_at(&buf, end)?;
+            file.write_at(&buf, end)?;
             end += buf.len() as u64;
         }
         self.end = end;
         self.crc = crc;
-        self.pending.extend(written);
-        Ok(())
-    }
-
-    /// Po udanym zapisie (i fsync w trybie `Full`) ramki transakcji stają się zatwierdzone.
-    pub fn mark_committed(&mut self) {
-        self.index.extend(self.pending.drain());
+        self.next_lsn = lsn;
+        if !commit {
+            self.pending.extend(written.iter().map(|f| (f.page, *f)));
+            return Ok(Vec::new());
+        }
+        // Wszystkie ramki transakcji: wypchnięte wcześniej + właśnie zapisane.
+        // (Strona może być w obu – liczy się ta z większym LSN, więc kolejność ma znaczenie.)
+        let mut all: Vec<FrameRef> = self.pending.drain().map(|(_, f)| f).collect();
+        all.append(&mut written);
+        all.sort_unstable_by_key(|f| f.lsn);
         self.committed_end = self.end;
         self.committed_crc = self.crc;
+        Ok(all)
     }
 
     /// Porzuca niezatwierdzone ramki; następny zapis je nadpisze.
@@ -198,35 +222,8 @@ impl Wal {
         self.crc = self.committed_crc;
     }
 
-    pub fn sync(&mut self) -> Result<()> {
-        Ok(self.file.sync()?)
-    }
-
-    /// Offset najnowszej wersji strony w WAL i czy jest niezatwierdzona.
-    pub fn lookup(&self, id: PageId) -> Option<(u64, bool)> {
-        if let Some(&off) = self.pending.get(&id) {
-            return Some((off, true));
-        }
-        self.index.get(&id).map(|&off| (off, false))
-    }
-
-    pub fn read_page(&mut self, off: u64, buf: &mut PageBuf) -> Result<()> {
-        Ok(self.file.read_at(buf, off + FRAME_HDR as u64)?)
-    }
-
-    pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
-    /// Liczba zatwierdzonych ramek (miara rozmiaru WAL do decyzji o checkpoincie).
+    /// Liczba zatwierdzonych ramek w pliku (miara rozmiaru WAL do decyzji o checkpoincie).
     pub fn committed_frames(&self) -> u64 {
         (self.committed_end - WAL_HDR) / FRAME_SIZE
-    }
-
-    /// Zatwierdzone strony (numer, offset ramki), posortowane po numerze strony.
-    pub fn committed_pages(&self) -> Vec<(PageId, u64)> {
-        let mut v: Vec<_> = self.index.iter().map(|(&id, &off)| (id, off)).collect();
-        v.sort_unstable();
-        v
     }
 }

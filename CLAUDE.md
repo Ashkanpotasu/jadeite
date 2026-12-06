@@ -61,8 +61,8 @@ jadeite/
 1. ✅ Pager, strony, sumy kontrolne, buffer pool
 2. ✅ B+drzewo (insert/get/delete, zakresy, prefiksy)
 3. ✅ WAL, odtwarzanie po awarii, transakcje ACID (grudzień 2026)
-4. ⏭ MVCC i współbieżność (czytelnicy nie blokują piszących)
-5. Parser SQL, katalog (schemat), executor
+4. ✅ MVCC i współbieżność (grudzień 2026) (czytelnicy nie blokują piszących)
+5. ⏭ Parser SQL, katalog (schemat), executor
 6. Planer kosztowy ze statystykami, indeksy wtórne, JOIN-y
 7. Szyfrowanie (AES-256-GCM na stronę, klucz z hasła przez Argon2; szyfrowany też WAL i pliki tymczasowe) i kompresja (LZ4 / Zstd)
 8. JSON z indeksowaniem, wyszukiwanie pełnotekstowe, wyszukiwanie wektorowe (HNSW), backup online, point-in-time recovery
@@ -80,27 +80,31 @@ czas i awarie – jak TigerBeetle).
 2. ✅ **Strony przepełnienia (overflow)** – format w wersji 3, wartości do 1 GiB.
 3. ✅ **Faza 3: WAL + transakcje** (`begin/commit/rollback`, autocommit, `SyncMode::Full/Normal`,
    testy awarii przy każdym zapisie na symulowanym dysku).
-4. **Faza 4: MVCC i współbieżność.** Pomysł: czytelnik pamięta „koniec WAL w chwili startu”
-   i widzi tylko ramki do tego miejsca (jak SQLite WAL); checkpoint nie może nadpisać stron,
-   których potrzebuje aktywny czytelnik. Do tego `Db: Send + Sync` i group commit (jeden fsync
-   na wiele commitów z różnych wątków – omija limit ~250 fsync/s na macOS).
-5. (opcjonalnie) Iterator bez dekodowania całego liścia – pełny skan jest ~10% wolniejszy niż
+4. ✅ **Faza 4: MVCC i współbieżność** (snapshoty czytelników, jeden pisarz, group commit).
+5. **Faza 5: SQL** – parser (dialekt PostgreSQL), katalog, executor. Przed startem ustalić
+   z właścicielem zakres pierwszego kroku (np. CREATE TABLE / INSERT / SELECT z WHERE).
+6. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
+   (Arc + blokada odczytu cache + hash na każdą stronę), get 64 KiB ~4× wolniejszy (16 → 3,5 GiB/s,
+   kopia każdej strony łańcucha przez cache). Pomysły: mały cache górnych poziomów drzewa per
+   widok, czytanie łańcucha przepełnienia z pominięciem cache.
+7. (opcjonalnie) Iterator bez dekodowania całego liścia – pełny skan jest ~10% wolniejszy niż
    przed slotami, bo `Node::decode` idzie przez sloty.
-6. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
+8. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–3)
+## Stan obecny (fazy 1–4)
 
 ### Moduły
 | Plik | Odpowiedzialność |
 |---|---|
-| `src/lib.rs` | Publiczne API: `Db`, `Transaction`, `Options`, `SyncMode` |
-| `src/error.rs` | `Error` (`Io`, `Corruption`, `KeyTooLarge`, `ValueTooLarge`, `Locked`, `TransactionAborted`), `Result` |
+| `src/lib.rs` | Publiczne API: `Db`, `ReadTransaction`, `Transaction`, `Options`, `SyncMode` |
+| `src/error.rs` | `Error` (`Io`, `Corruption`, `KeyTooLarge`, `ValueTooLarge`, `Locked`, `TransactionAborted`, `Busy`), `Result` |
+| `src/cache.rs` | Współdzielony cache niezmiennych wersji stron: klucz (strona, LSN), 16 części z `RwLock`, CLOCK |
 | `src/storage.rs` | Trait `Storage` (plik o dostępie swobodnym), `FileStorage` (prawdziwy plik + blokada + fsync katalogu), `sim::SimDisk` (symulowany dysk z awariami, tylko testy) |
 | `src/wal.rs` | Plik WAL: ramki z sumą łańcuchową, commit, rollback, odtwarzanie, reset po checkpoincie |
 | `src/crash_tests.rs` | Testy awarii przy każdej operacji zapisu (oba tryby `SyncMode`) + awaria w trakcie odtwarzania |
 | `src/page.rs` | Stałe stron, typy stron, CRC32C, helpery odczytu/zapisu liczb (little-endian) |
-| `src/pager.rs` | Nagłówek + buffer pool (CLOCK) + lista wolnych stron + transakcje (commit/rollback/checkpoint przez WAL) |
+| `src/pager.rs` | Nagłówek, indeks wersji stron (MVCC), snapshoty (`Snapshot`/`View`), pisarz (`WriteView`), commit/rollback, group commit, checkpoint; traity `PageRead`/`PageWrite` |
 | `src/btree.rs` | B+drzewo, iterator zakresowy, sprawdzanie integralności |
 | `src/overflow.rs` | Łańcuchy stron przepełnienia dla dużych wartości (zapis, odczyt, zwalnianie, walidacja) |
 | `tests/db.rs` | Testy integracyjne |
@@ -108,10 +112,15 @@ czas i awarie – jak TigerBeetle).
 
 ### Publiczne API
 ```rust
-Db::open(path) / Db::open_with(path, Options { cache_pages, sync })  // 4096 stron = 16 MiB, SyncMode::Full
+Db::open(path) / Db::open_with(path, Options { cache_pages, sync, busy_timeout })
+                                              // 4096 stron = 16 MiB, SyncMode::Full, 10 s
+// Db: Send + Sync, wszystkie metody przez &self – współdzielenie przez Arc<Db>
 db.put(key, value) / db.delete(key) -> bool   // autocommit: każde wywołanie = osobna transakcja
 db.get(key) / db.range(Bound, Bound) / db.iter() / db.prefix(p)   // -> Iter: Result<(Vec<u8>, Vec<u8>)>
-let mut tx = db.begin();                       // Transaction<'_> (pożycza &mut Db)
+                                              // (każde wywołanie = własny snapshot)
+let r = db.read();                             // ReadTransaction: spójny snapshot, nigdy nie czeka
+r.get / r.range / r.iter / r.prefix / r.check_integrity
+let mut tx = db.begin()?;                      // Transaction; drugi pisarz czeka do busy_timeout → Error::Busy
 tx.put / tx.get / tx.delete / tx.range / tx.iter / tx.prefix   // widzi własne zmiany
 tx.commit()? / tx.rollback() / drop(tx) = rollback
 db.checkpoint()       // WAL -> plik bazy; w trybie Normal także punkt trwałości
@@ -120,7 +129,12 @@ db.check_integrity()  // -> TreeStats; odpowiednik PRAGMA integrity_check
 ```
 Limity: `PAGE_SIZE = 4096`, `MAX_KEY_SIZE = 512`, `MAX_VALUE_SIZE = 1 GiB` (jak SQLite; decyzja
 właściciela, grudzień 2026). Pole długości to `u32`, więc limit można podnieść do 4 GiB bez zmiany formatu.
-API przyjmuje `&mut self` (jeden wątek) – zmieni się w fazie 4.
+
+Decyzje fazy 4 (właściciel, grudzień 2026): **model A** – jeden pisarz naraz + dowolnie wielu
+czytelników na snapshotach (jak SQLite WAL / LMDB); optymistyczni współbieżni pisarze ewentualnie
+później. API: `db.read()` / `db.begin()` przez `&self`, `busy_timeout` domyślnie 10 s, `Error::Busy`.
+Izolacja: snapshot isolation (czytelnik widzi stan z chwili `read()`; pisarz widzi najnowszy stan,
+bo jest jedyny – w praktyce serializowalność dla transakcji piszących).
 
 Decyzje fazy 3 (właściciel, grudzień 2026): API `begin()/commit()` + autocommit dla `db.put`,
 `flush()` zastąpione przez `checkpoint()`, domyślnie `SyncMode::Full` (bezpieczeństwo ponad
@@ -193,14 +207,30 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Brak wskaźników między liśćmi; iterator używa stosu ścieżki (ułatwia zwalnianie stron i przyszłe MVCC/COW).
 - Usuwanie zwalnia puste liście i węzły, zwija korzeń z jednym dzieckiem. Niedopełnione strony nie są scalane.
 - Zwalniane strony są zerowane (usunięte dane nie zostają w pliku).
-- **Transakcje w pagerze**: brudna ramka cache = zmiana bieżącej transakcji. Commit: brudne strony
-  (posortowane) + nagłówek, jeśli się zmienił, jako ramki WAL; ostatnia z flagą commit; fsync w trybie
-  Full. Rollback: wyrzucenie brudnych ramek z cache + nagłówek z ostatniego commitu + cofnięcie końca
-  WAL. Transakcja większa niż cache: brudna strona wyrzucana z cache idzie do WAL bez flagi commit
-  (`pending`); jej ponowny odczyt oznacza ramkę jako brudną (żeby rollback ją usunął).
+- **Transakcje (faza 4)**: pisarz (`WriteView`) trzyma zmienione strony prywatnie (`dirty`), poza
+  współdzielonym cache. Commit: brudne strony (posortowane) + nagłówek, jeśli się zmienił, jako
+  ramki WAL; ostatnia z flagą commit. Rollback: porzucenie `dirty` + cofnięcie końca WAL. Gdy
+  `dirty` > `cache_pages`, nadmiar idzie do WAL bez flagi commit (`pending`).
+- **MVCC**: LSN = globalny numer ramki WAL (nie wraca do 0 po resecie). Indeks wersji
+  `Versions`: strona → [(LSN, offset w WAL)]. Snapshot = LSN ostatniego widocznego commitu
+  + kopia nagłówka; czytelnik bierze najnowszą wersję ≤ snapshot, inaczej stronę z pliku bazy.
+  Cache trzyma niezmienne wersje pod kluczem (strona, LSN), LSN 0 = plik bazy; checkpoint usuwa
+  (strona, 0) po nadpisaniu strony. Szybka ścieżka: `versioned == 0` → bez blokady indeksu.
+  Ramki WAL czytane pod blokadą odczytu indeksu (reset WAL nie wejdzie w środek).
+- **Rejestr czytelników** podzielony na 16 części, część wybierana per wątek (`reader_shard`);
+  każda część ma własną kopię stanu widocznego. Jeden wspólny mutex dławił odczyty z wielu wątków
+  (8 wątków: 1,2 mln → 2,8 mln get/s po podziale). Commit (`set_visible`) i checkpoint blokują
+  wszystkie części, zawsze w kolejności indeksów.
+- **Checkpoint** kopiuje tylko wersje o LSN ≤ najstarszy aktywny snapshot (nie zmienia niczego,
+  co czytelnik czyta z pliku bazy); reset WAL tylko, gdy skopiowano wszystkie wersje. Długo żyjący
+  czytelnik = rosnący WAL (jak w SQLite).
+- **Group commit** (`Full`): commit zapisuje do WAL, oddaje pisarza, potem `sync_to(lsn)`:
+  pierwszy czekający robi fsync za wszystkich (`sync_lock`), `mark_durable` publikuje commity
+  (widoczne dla czytelników dopiero po fsync). 8 wątków: ~1000 commitów/s zamiast ~250.
 - **Kolejność zapisów (nie zmieniać bez testów awarii!)**: checkpoint = fsync WAL → kopiowanie stron
   do pliku bazy → fsync bazy → reset WAL (z fsync). Commit nigdy nie dotyka pliku bazy.
-- Odczyt strony: cache → WAL (`pending`, potem zatwierdzone) → plik bazy.
+- Odczyt strony przez pisarza: `dirty` → `pending` w WAL → jak czytelnik. Czytelnik: indeks wersji
+  (≤ snapshot) → cache (strona, LSN) → ramka WAL albo plik bazy.
 - Otwarcie: odtworzenie WAL w pamięci → od razu checkpoint. Nowa baza: nagłówek idzie przez WAL
   (utworzenie jest atomowe – awaria w trakcie = baza pusta, a nie uszkodzona).
 - Checkpoint automatyczny po 1000 zatwierdzonych ramkach (~4 MiB), przy `close()` i `Drop`.
@@ -213,7 +243,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Wyłączna blokada pliku (`File::try_lock`) → `Error::Locked` przy drugim otwarciu.
 
 ### Znane ograniczenia
-- Jeden wątek, jedna transakcja naraz (faza 4). Izolacja trywialna (nie ma współbieżnych transakcji).
+- Jedna transakcja pisząca naraz (model A); czytelników dowolnie wielu.
+- Odczyt jednowątkowy ~15% wolniejszy niż w fazie 3, duże wartości ~4× wolniej (patrz zadanie 6).
+- Długo otwarty `ReadTransaction` blokuje reset WAL – plik `-wal` rośnie.
 - Duża transakcja zapisuje dane dwa razy (WAL + checkpoint); masowy insert ~25% wolniejszy niż bez WAL.
 - Plik `-wal` zostaje po zamknięciu (z samym nagłówkiem, 32 B); SQLite go usuwa.
 - Brak scalania stron; iterator dekoduje cały liść naraz.
@@ -257,6 +289,20 @@ Trzecia sesja – faza 3 (WAL + transakcje; operacje masowe w jednej transakcji 
 | insert 64 KiB (1 tx + checkpoint) | ~400–800 MiB/s (duży rozrzut) |
 | autocommit put, `SyncMode::Full` | ~280 (limit fsync na macOS) |
 | autocommit put, `SyncMode::Normal` | ~42 000 |
+
+Czwarta sesja – faza 4 (MVCC, współdzielony cache, group commit):
+
+| Operacja | op/s |
+|---|---|
+| insert sekwencyjny (1 tx + checkpoint) | ~2 300 000 |
+| insert losowy (1 tx + checkpoint) | ~1 000 000 |
+| get losowy, 1 / 2 / 4 / 8 wątków | ~1 370 000 / 1 760 000 / 2 600 000 / 2 820 000 |
+| pełny skan | ~16 000 000 |
+| insert 64 KiB (1 tx + checkpoint) | ~700 MiB/s |
+| get 64 KiB | ~3,5 GiB/s (faza 3: ~16 GiB/s – patrz zadanie 6) |
+| autocommit put, `SyncMode::Full` | ~253 |
+| autocommit put, `SyncMode::Full`, 8 wątków (group commit) | ~1 020 |
+| autocommit put, `SyncMode::Normal` | ~46 000 |
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

@@ -29,7 +29,7 @@ impl Rng {
 
 fn open(disk: &SimDisk, sync: SyncMode) -> crate::Result<Db> {
     // mały cache: duże transakcje wypychają niezatwierdzone strony do WAL
-    Db::open_storage(disk.file(0), disk.file(1), Options { cache_pages: 8, sync })
+    Db::open_storage(disk.file(0), disk.file(1), Options { cache_pages: 8, sync, ..Options::default() })
 }
 
 /// Historia: stany po kolejnych udanych commitach i stan commitu, który był w toku.
@@ -42,11 +42,21 @@ struct History {
 /// Zawsze ten sam ciąg operacji (stałe ziarno). Kończy się błędem, gdy dysk „padnie”.
 fn workload(disk: &SimDisk, sync: SyncMode, h: &mut History) -> crate::Result<()> {
     let mut rng = Rng(0x5EED);
-    let mut db = open(disk, sync)?;
+    let db = open(disk, sync)?;
     let mut model = Model::new();
+    // Czytelnik ze starym snapshotem, trzymany przez kilka checkpointów: checkpoint nie może
+    // nadpisać stron, które on widzi, ani wyczyścić WAL, dopóki czytelnik żyje.
+    let mut old_reader = None;
     for t in 0..40 {
+        if t == 10 {
+            old_reader = Some((db.read(), model.clone()));
+        }
+        if t == 25 {
+            let (reader, seen) = old_reader.take().unwrap();
+            assert_eq!(reader.iter().map(|r| r.unwrap()).collect::<Model>(), seen, "snapshot changed");
+        }
         let mut next = model.clone();
-        let mut tx = db.begin();
+        let mut tx = db.begin()?;
         for _ in 0..1 + rng.below(14) {
             let key = format!("k{:02}", rng.below(40)).into_bytes();
             if rng.below(4) == 0 {
@@ -72,10 +82,11 @@ fn workload(disk: &SimDisk, sync: SyncMode, h: &mut History) -> crate::Result<()
             db.checkpoint()?;
         }
     }
+    drop(old_reader); // czytelnik pożycza bazę – musi zniknąć przed jej zamknięciem
     db.close()
 }
 
-fn contents(db: &mut Db) -> Model {
+fn contents(db: &Db) -> Model {
     db.iter().map(|r| r.unwrap()).collect()
 }
 
@@ -87,8 +98,8 @@ fn crash_at_every_write(sync: SyncMode) {
     let total = disk.ops();
     assert!(total > 100, "scenario too small: {total} writes");
     eprintln!("{sync:?}: {total} crash points");
-    let mut reopened = open(&disk, sync).unwrap();
-    assert_eq!(contents(&mut reopened), *full.committed.last().unwrap());
+    let reopened = open(&disk, sync).unwrap();
+    assert_eq!(contents(&reopened), *full.committed.last().unwrap());
     drop(reopened);
 
     for n in 1..=total {
@@ -105,9 +116,9 @@ fn crash_at_every_write(sync: SyncMode) {
             disk.crash(n.wrapping_mul(31));
         }
 
-        let mut db = open(&disk, sync).unwrap_or_else(|e| panic!("crash point {n}: reopen failed: {e}"));
+        let db = open(&disk, sync).unwrap_or_else(|e| panic!("crash point {n}: reopen failed: {e}"));
         db.check_integrity().unwrap_or_else(|e| panic!("crash point {n}: integrity: {e}"));
-        let state = contents(&mut db);
+        let state = contents(&db);
         let ok = match sync {
             SyncMode::Full => {
                 Some(&state) == h.committed.last() || Some(&state) == h.in_flight.as_ref()
@@ -119,7 +130,7 @@ fn crash_at_every_write(sync: SyncMode) {
         // Baza po odtworzeniu działa normalnie.
         db.put(b"after-crash", b"ok").unwrap();
         db.close().unwrap();
-        let mut db = open(&disk, sync).unwrap();
+        let db = open(&disk, sync).unwrap();
         assert_eq!(db.get(b"after-crash").unwrap(), Some(b"ok".to_vec()));
         db.check_integrity().unwrap();
     }

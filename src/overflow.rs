@@ -15,7 +15,7 @@
 
 use crate::error::{Error, Result};
 use crate::page::*;
-use crate::pager::Pager;
+use crate::pager::{PageRead, PageWrite};
 
 const OFF_USED: usize = 6;
 const OFF_NEXT: usize = 16;
@@ -24,7 +24,7 @@ const OFF_DATA: usize = 24;
 pub const OVERFLOW_CAP: usize = PAGE_SIZE - OFF_DATA;
 
 /// Zapisuje wartość w nowym łańcuchu stron. Zwraca numer pierwszej strony.
-pub fn write(pager: &mut Pager, data: &[u8]) -> Result<PageId> {
+pub fn write<P: PageWrite + ?Sized>(pager: &mut P, data: &[u8]) -> Result<PageId> {
     debug_assert!(!data.is_empty());
     let mut chunks = data.chunks(OVERFLOW_CAP).peekable();
     let first = pager.allocate()?;
@@ -44,21 +44,21 @@ pub fn write(pager: &mut Pager, data: &[u8]) -> Result<PageId> {
 }
 
 /// Odczytuje całą wartość z łańcucha.
-pub fn read(pager: &mut Pager, first: PageId, len: u32) -> Result<Vec<u8>> {
+pub fn read<P: PageRead + ?Sized>(pager: &mut P, first: PageId, len: u32) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(checked_len(pager, first, len)?);
     walk(pager, first, len, |_, data| out.extend_from_slice(data))?;
     Ok(out)
 }
 
 /// Numery wszystkich stron łańcucha (po sprawdzeniu jego poprawności).
-pub fn pages(pager: &mut Pager, first: PageId, len: u32) -> Result<Vec<PageId>> {
+pub fn pages<P: PageRead + ?Sized>(pager: &mut P, first: PageId, len: u32) -> Result<Vec<PageId>> {
     let mut ids = Vec::with_capacity(checked_len(pager, first, len)?.div_ceil(OVERFLOW_CAP));
     walk(pager, first, len, |id, _| ids.push(id))?;
     Ok(ids)
 }
 
 /// Zwalnia cały łańcuch (strony są zerowane przez `Pager::free`).
-pub fn free(pager: &mut Pager, first: PageId, len: u32) -> Result<()> {
+pub fn free<P: PageWrite + ?Sized>(pager: &mut P, first: PageId, len: u32) -> Result<()> {
     for id in pages(pager, first, len)? {
         pager.free(id)?;
     }
@@ -67,7 +67,7 @@ pub fn free(pager: &mut Pager, first: PageId, len: u32) -> Result<()> {
 
 /// Sprawdza, czy długość z liścia jest wiarygodna, zanim cokolwiek zaalokujemy:
 /// uszkodzona długość nie może wymusić alokacji większej niż sam plik.
-fn checked_len(pager: &Pager, first: PageId, len: u32) -> Result<usize> {
+fn checked_len<P: PageRead + ?Sized>(pager: &P, first: PageId, len: u32) -> Result<usize> {
     let len = len as usize;
     let pages = len.div_ceil(OVERFLOW_CAP) as u64;
     if len == 0 || len > crate::MAX_VALUE_SIZE || pages >= pager.header().page_count {
@@ -78,7 +78,7 @@ fn checked_len(pager: &Pager, first: PageId, len: u32) -> Result<usize> {
 
 /// Przechodzi łańcuch i woła `f(id, dane_strony)`. Każda strona musi mieć dokładnie
 /// `min(pozostało, OVERFLOW_CAP)` bajtów – to też gwarantuje zakończenie przy cyklu.
-fn walk(pager: &mut Pager, first: PageId, len: u32, mut f: impl FnMut(PageId, &[u8])) -> Result<()> {
+fn walk<P: PageRead + ?Sized>(pager: &mut P, first: PageId, len: u32, mut f: impl FnMut(PageId, &[u8])) -> Result<()> {
     let mut remaining = checked_len(pager, first, len)?;
     let mut id = first;
     loop {
@@ -108,17 +108,20 @@ fn walk(pager: &mut Pager, first: PageId, len: u32, mut f: impl FnMut(PageId, &[
 mod tests {
     use super::*;
     use crate::SyncMode;
+    use crate::pager::Pager;
     use crate::storage::sim::SimDisk;
 
-    /// Pager na symulowanym dysku z jednym łańcuchem 3 stron (2 pełne + 100 B).
-    /// Zwraca (pager, pierwsza strona, długość).
-    fn setup() -> (Pager, PageId, u32) {
+    fn new_pager() -> Pager {
         let disk = SimDisk::new(2);
-        let mut pager = Pager::open(disk.file(0), disk.file(1), 16, SyncMode::Normal).unwrap();
+        Pager::open(disk.file(0), disk.file(1), 16, SyncMode::Normal, std::time::Duration::from_secs(1)).unwrap()
+    }
+
+    /// Zapisuje w transakcji `p` łańcuch 3 stron (2 pełne + 100 B). Zwraca (pierwsza strona, długość).
+    fn setup<P: PageWrite>(p: &mut P) -> (PageId, u32) {
         let data: Vec<u8> = (0..2 * OVERFLOW_CAP + 100).map(|i| i as u8).collect();
-        let first = write(&mut pager, &data).unwrap();
-        assert_eq!(read(&mut pager, first, data.len() as u32).unwrap(), data);
-        (pager, first, data.len() as u32)
+        let first = write(p, &data).unwrap();
+        assert_eq!(read(p, first, data.len() as u32).unwrap(), data);
+        (first, data.len() as u32)
     }
 
     fn assert_corrupt(r: Result<Vec<u8>>) {
@@ -128,31 +131,41 @@ mod tests {
     #[test]
     fn corrupted_chains_are_detected() {
         // zły typ strony w środku łańcucha
-        let (mut p, first, len) = setup();
+        let pager = new_pager();
+        let mut p = pager.begin().unwrap();
+        let (first, len) = setup(&mut p);
         let second = get_u64(p.read(first).unwrap(), OFF_NEXT);
         p.write(second).unwrap()[OFF_TYPE] = PageType::Leaf as u8;
         assert_corrupt(read(&mut p, first, len));
 
         // zła liczba bajtów na stronie
-        let (mut p, first, len) = setup();
+        let pager = new_pager();
+        let mut p = pager.begin().unwrap();
+        let (first, len) = setup(&mut p);
         put_u16(p.write(first).unwrap(), OFF_USED, 10);
         assert_corrupt(read(&mut p, first, len));
 
         // cykl: druga strona wskazuje z powrotem na pierwszą
-        let (mut p, first, len) = setup();
+        let pager = new_pager();
+        let mut p = pager.begin().unwrap();
+        let (first, len) = setup(&mut p);
         let second = get_u64(p.read(first).unwrap(), OFF_NEXT);
         put_u64(p.write(second).unwrap(), OFF_NEXT, first);
         assert_corrupt(read(&mut p, first, len));
 
         // łańcuch dłuższy niż wartość (ostatnia strona ma następnika)
-        let (mut p, first, len) = setup();
+        let pager = new_pager();
+        let mut p = pager.begin().unwrap();
+        let (first, len) = setup(&mut p);
         let second = get_u64(p.read(first).unwrap(), OFF_NEXT);
         let third = get_u64(p.read(second).unwrap(), OFF_NEXT);
         put_u64(p.write(third).unwrap(), OFF_NEXT, first);
         assert_corrupt(read(&mut p, first, len));
 
         // długości z liścia nie zgadzają się z łańcuchem albo są absurdalne
-        let (mut p, first, len) = setup();
+        let pager = new_pager();
+        let mut p = pager.begin().unwrap();
+        let (first, len) = setup(&mut p);
         assert_corrupt(read(&mut p, first, len - 1));
         assert_corrupt(read(&mut p, first, len + 1));
         assert_corrupt(read(&mut p, first, 0));

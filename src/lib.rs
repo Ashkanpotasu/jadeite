@@ -1,27 +1,29 @@
 //! # Jadeite
 //!
-//! Wbudowana, plikowa baza danych klucz–wartość oparta na B+drzewie, z transakcjami ACID
-//! i dziennikiem WAL. Rdzeń przyszłego silnika SQL.
+//! Wbudowana, plikowa baza danych klucz–wartość oparta na B+drzewie, z transakcjami ACID,
+//! dziennikiem WAL i współbieżnością MVCC. Rdzeń przyszłego silnika SQL.
 //!
 //! ```no_run
+//! use std::sync::Arc;
 //! use jadeite::Db;
 //!
-//! let mut db = Db::open("app.jdt")?;
+//! let db = Arc::new(Db::open("app.jdt")?); // Db można współdzielić między wątkami
 //!
 //! // autocommit: każde wywołanie to osobna, trwała transakcja
 //! db.put(b"user:1", b"Ala")?;
 //!
-//! // jawna transakcja: wszystko albo nic
-//! let mut tx = db.begin();
+//! // transakcja pisząca: wszystko albo nic; naraz jedna (inne czekają do busy_timeout)
+//! let mut tx = db.begin()?;
 //! tx.put(b"konto:1", b"90")?;
 //! tx.put(b"konto:2", b"110")?;
 //! tx.commit()?; // bez commit (np. przy błędzie i `?`) transakcja jest wycofywana
 //!
-//! for item in db.prefix(b"user:") {
+//! // transakcja czytająca: spójny snapshot, dowolnie wiele naraz, nigdy nie czeka
+//! let r = db.read();
+//! for item in r.prefix(b"user:") {
 //!     let (k, v) = item?;
 //!     println!("{:?} = {:?}", k, v);
 //! }
-//! db.close()?;
 //! # Ok::<(), jadeite::Error>(())
 //! ```
 //!
@@ -30,6 +32,7 @@
 //! zamknięta po awarii: przy otwarciu zostanie z niego odtworzona.
 
 mod btree;
+mod cache;
 mod error;
 mod overflow;
 mod page;
@@ -42,21 +45,22 @@ mod crash_tests;
 
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub use btree::{Iter, MAX_KEY_SIZE, MAX_VALUE_SIZE, TreeStats};
 pub use error::{Error, Result};
 pub use page::PAGE_SIZE;
 
-use btree::BTree;
-use pager::Pager;
+use btree::{BTree, Source};
+use pager::{Pager, Snapshot, WriteView};
 use storage::{FileStorage, Storage};
 
 /// Kiedy commit czeka na fizyczny zapis na nośnik (fsync).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SyncMode {
     /// fsync przy każdym commicie: zatwierdzona transakcja przetrwa nawet utratę zasilania.
-    /// Najbezpieczniejszy i domyślny; na macOS to ok. 250 commitów/s (jeden commit może
-    /// jednak zawierać tysiące operacji).
+    /// Najbezpieczniejszy i domyślny. Commity wielu wątków naraz dzielą jeden fsync
+    /// (group commit); pojedynczy wątek na macOS to ok. 250 commitów/s.
     #[default]
     Full,
     /// fsync tylko przy checkpoincie: po utracie zasilania mogą zniknąć ostatnie commity,
@@ -68,14 +72,17 @@ pub enum SyncMode {
 #[derive(Debug, Clone)]
 pub struct Options {
     /// Rozmiar cache w stronach (po 4 KiB). Domyślnie 4096 stron = 16 MiB.
+    /// Tyle samo stron może zmienić transakcja, zanim nadmiar trafi do WAL.
     pub cache_pages: usize,
     /// Tryb trwałości commitów. Domyślnie [`SyncMode::Full`].
     pub sync: SyncMode,
+    /// Jak długo [`Db::begin`] czeka, gdy pisze inna transakcja. Domyślnie 10 s.
+    pub busy_timeout: Duration,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { cache_pages: 4096, sync: SyncMode::Full }
+        Options { cache_pages: 4096, sync: SyncMode::Full, busy_timeout: Duration::from_secs(10) }
     }
 }
 
@@ -86,9 +93,12 @@ fn wal_path(path: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
-/// Otwarta baza danych. Plik jest blokowany na wyłączność do zamknięcia.
+/// Otwarta baza danych. Plik jest blokowany na wyłączność (dla innych procesów i instancji).
+///
+/// `Db` jest `Send + Sync`: jedną instancję współdzielą wątki (np. przez `Arc<Db>`).
+/// Czytelnicy ([`Db::read`]) nigdy nie czekają; pisarz ([`Db::begin`]) jest jeden naraz.
 pub struct Db {
-    tree: BTree,
+    pager: Pager,
 }
 
 impl Db {
@@ -106,94 +116,136 @@ impl Db {
     }
 
     pub(crate) fn open_storage(db: Box<dyn Storage>, wal: Box<dyn Storage>, options: Options) -> Result<Db> {
-        let pager = Pager::open(db, wal, options.cache_pages, options.sync)?;
-        Ok(Db { tree: BTree::new(pager) })
+        let pager = Pager::open(db, wal, options.cache_pages, options.sync, options.busy_timeout)?;
+        Ok(Db { pager })
     }
 
-    /// Rozpoczyna transakcję. Do jej zakończenia baza jest pożyczona przez transakcję
-    /// (kompilator pilnuje, żeby naraz była tylko jedna).
-    pub fn begin(&mut self) -> Transaction<'_> {
-        Transaction { db: self, active: true }
+    /// Rozpoczyna transakcję czytającą: spójny snapshot stanu z chwili startu.
+    /// Nie blokuje nikogo i na nikogo nie czeka.
+    pub fn read(&self) -> ReadTransaction<'_> {
+        ReadTransaction { snap: self.pager.snapshot() }
+    }
+
+    /// Rozpoczyna transakcję piszącą. Naraz może być tylko jedna – jeśli inna trwa,
+    /// czeka do `busy_timeout`, potem zwraca [`Error::Busy`].
+    pub fn begin(&self) -> Result<Transaction<'_>> {
+        Ok(Transaction { view: Some(self.pager.begin()?) })
     }
 
     /// Wstawia lub nadpisuje wartość (autocommit).
-    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.autocommit(|t| t.insert(key, value))
+    pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        let mut tx = self.begin()?;
+        tx.put(key, value)?;
+        tx.commit()
     }
 
-    pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.tree.get(key)
+    /// Odczyt z bieżącego snapshotu.
+    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.read().get(key)
     }
 
     /// Usuwa klucz (autocommit). Zwraca `true`, jeśli istniał.
-    pub fn delete(&mut self, key: &[u8]) -> Result<bool> {
-        self.autocommit(|t| t.delete(key))
+    pub fn delete(&self, key: &[u8]) -> Result<bool> {
+        let mut tx = self.begin()?;
+        let existed = tx.delete(key)?;
+        tx.commit()?;
+        Ok(existed)
     }
 
-    /// Iteruje po kluczach w zakresie, rosnąco.
-    pub fn range(&mut self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_> {
-        self.tree.range(start, end)
+    /// Iteruje po kluczach w zakresie, rosnąco (we własnym snapshocie).
+    pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_> {
+        let snap = self.pager.snapshot();
+        Iter::new(Source::Snapshot { view: snap.view(), _guard: snap }, start, end)
     }
 
     /// Iteruje po wszystkich kluczach, rosnąco.
-    pub fn iter(&mut self) -> Iter<'_> {
-        self.tree.range(Bound::Unbounded, Bound::Unbounded)
+    pub fn iter(&self) -> Iter<'_> {
+        self.range(Bound::Unbounded, Bound::Unbounded)
     }
 
     /// Iteruje po kluczach zaczynających się od `prefix`.
-    pub fn prefix(&mut self, prefix: &[u8]) -> Iter<'_> {
-        let end = btree::prefix_end(prefix);
-        let mut it = self.tree.range(Bound::Included(prefix), Bound::Unbounded);
-        it.set_end(end);
-        it
+    pub fn prefix(&self, prefix: &[u8]) -> Iter<'_> {
+        let snap = self.pager.snapshot();
+        prefix_iter(Source::Snapshot { view: snap.view(), _guard: snap }, prefix)
     }
 
-    /// Kopiuje zatwierdzone transakcje z WAL do pliku bazy i czyści WAL. Dzieje się to
-    /// też samo (gdy WAL urośnie do ~4 MiB) i przy zamknięciu. W trybie [`SyncMode::Normal`]
-    /// to także punkt trwałości: po powrocie wszystkie commity są na dysku.
-    pub fn checkpoint(&mut self) -> Result<()> {
-        self.tree.pager.checkpoint()
+    /// Kopiuje zatwierdzone transakcje z WAL do pliku bazy i czyści WAL (gdy żaden
+    /// czytelnik nie trzyma starszego snapshotu). Dzieje się to też samo (gdy WAL urośnie
+    /// do ~4 MiB) i przy zamknięciu. W trybie [`SyncMode::Normal`] to także punkt trwałości.
+    pub fn checkpoint(&self) -> Result<()> {
+        self.pager.checkpoint()
     }
 
     /// Zamyka bazę (z checkpointem), zwracając ewentualny błąd zapisu
     /// (zwykłe `drop` robi to samo, ale błąd ignoruje).
-    pub fn close(mut self) -> Result<()> {
+    pub fn close(self) -> Result<()> {
         self.checkpoint()
     }
 
-    /// Sprawdza całą strukturę pliku. Odpowiednik `PRAGMA integrity_check` z SQLite.
-    pub fn check_integrity(&mut self) -> Result<TreeStats> {
-        self.tree.check()
-    }
-
-    fn autocommit<T>(&mut self, op: impl FnOnce(&mut BTree) -> Result<T>) -> Result<T> {
-        let result = op(&mut self.tree).and_then(|v| self.tree.pager.commit().map(|()| v));
-        if result.is_err() {
-            self.tree.pager.rollback();
-        }
-        result
+    /// Sprawdza całą strukturę pliku (w bieżącym snapshocie).
+    /// Odpowiednik `PRAGMA integrity_check` z SQLite.
+    pub fn check_integrity(&self) -> Result<TreeStats> {
+        self.read().check_integrity()
     }
 }
 
 impl Drop for Db {
     fn drop(&mut self) {
-        self.tree.pager.rollback(); // gdyby została niezakończona transakcja (np. mem::forget)
-        let _ = self.tree.pager.checkpoint();
+        let _ = self.pager.checkpoint();
     }
 }
 
-/// Transakcja: zmiany są widoczne w niej od razu, a dla innych i na dysku dopiero po
-/// [`commit`](Transaction::commit) – wszystkie naraz albo żadna.
+fn prefix_iter<'a>(source: Source<'a>, prefix: &[u8]) -> Iter<'a> {
+    let mut it = Iter::new(source, Bound::Included(prefix), Bound::Unbounded);
+    it.set_end(btree::prefix_end(prefix));
+    it
+}
+
+/// Transakcja czytająca: widzi stan bazy z chwili rozpoczęcia, niezależnie od późniejszych
+/// commitów. Dowolnie wiele naraz, z wielu wątków; nie blokuje pisarza.
+///
+/// Odpowiednik izolacji SNAPSHOT / REPEATABLE READ: dwa odczyty w tej samej transakcji
+/// zawsze dają ten sam wynik.
+pub struct ReadTransaction<'db> {
+    snap: Snapshot<'db>,
+}
+
+impl ReadTransaction<'_> {
+    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        BTree::new(self.snap.view()).get(key)
+    }
+
+    pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_> {
+        Iter::new(Source::View(self.snap.view()), start, end)
+    }
+
+    pub fn iter(&self) -> Iter<'_> {
+        self.range(Bound::Unbounded, Bound::Unbounded)
+    }
+
+    pub fn prefix(&self, prefix: &[u8]) -> Iter<'_> {
+        prefix_iter(Source::View(self.snap.view()), prefix)
+    }
+
+    /// Sprawdzenie integralności tego snapshotu.
+    pub fn check_integrity(&self) -> Result<TreeStats> {
+        BTree::new(self.snap.view()).check()
+    }
+}
+
+/// Transakcja pisząca: zmiany są widoczne w niej od razu, a dla innych i na dysku dopiero
+/// po [`commit`](Transaction::commit) – wszystkie naraz albo żadna.
 ///
 /// Odpowiednik JDBC z `setAutoCommit(false)`. Porzucenie bez `commit` (koniec zasięgu,
 /// błąd z `?`) wycofuje transakcję – jak try-with-resources, które woła `rollback()`.
+/// Naraz jest tylko jedna transakcja pisząca, więc zapisy są w pełni serializowalne.
 ///
 /// Błędy walidacji (`KeyTooLarge`, `ValueTooLarge`) nie przerywają transakcji. Błąd zapisu
 /// lub uszkodzenie danych wycofuje ją od razu; kolejne operacje zwracają
 /// [`Error::TransactionAborted`].
 pub struct Transaction<'db> {
-    db: &'db mut Db,
-    active: bool,
+    /// `None` po przerwaniu przez błąd.
+    view: Option<WriteView<'db>>,
 }
 
 impl Transaction<'_> {
@@ -210,61 +262,47 @@ impl Transaction<'_> {
         self.run(|t| t.delete(key))
     }
 
-    /// Iteruje po kluczach w zakresie (widzi zmiany tej transakcji).
+    /// Iteruje po kluczach w zakresie (widzi zmiany tej transakcji). Iterator przerwanej
+    /// transakcji od razu zwraca [`Error::TransactionAborted`].
     pub fn range(&mut self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_> {
-        self.db.range(start, end)
+        match &mut self.view {
+            Some(v) => Iter::new(Source::Borrowed(v), start, end),
+            None => Iter::failed(Error::TransactionAborted),
+        }
     }
 
     pub fn iter(&mut self) -> Iter<'_> {
-        self.db.iter()
+        self.range(Bound::Unbounded, Bound::Unbounded)
     }
 
     pub fn prefix(&mut self, prefix: &[u8]) -> Iter<'_> {
-        self.db.prefix(prefix)
+        match &mut self.view {
+            Some(v) => prefix_iter(Source::Borrowed(v), prefix),
+            None => Iter::failed(Error::TransactionAborted),
+        }
     }
 
-    /// Zatwierdza transakcję. Po powrocie (w trybie [`SyncMode::Full`]) zmiany są trwałe.
-    /// Przy błędzie transakcja jest wycofana.
+    /// Zatwierdza transakcję. Po powrocie zmiany widzą nowi czytelnicy, a w trybie
+    /// [`SyncMode::Full`] są też trwałe. Przy błędzie transakcja jest wycofana.
     pub fn commit(mut self) -> Result<()> {
-        if !self.active {
-            return Err(Error::TransactionAborted);
+        match self.view.take() {
+            Some(v) => v.commit(),
+            None => Err(Error::TransactionAborted),
         }
-        self.active = false;
-        let pager = &mut self.db.tree.pager;
-        let result = pager.commit();
-        if result.is_err() {
-            pager.rollback();
-        }
-        result
     }
 
     /// Wycofuje transakcję (to samo robi porzucenie jej bez `commit`).
-    pub fn rollback(mut self) {
-        self.abort();
-    }
+    pub fn rollback(self) {}
 
-    fn abort(&mut self) {
-        if self.active {
-            self.active = false;
-            self.db.tree.pager.rollback();
-        }
-    }
-
-    fn run<T>(&mut self, op: impl FnOnce(&mut BTree) -> Result<T>) -> Result<T> {
-        if !self.active {
+    fn run<T>(&mut self, op: impl FnOnce(&mut BTree<&mut WriteView<'_>>) -> Result<T>) -> Result<T> {
+        let Some(view) = self.view.as_mut() else {
             return Err(Error::TransactionAborted);
-        }
-        let result = op(&mut self.db.tree);
+        };
+        let result = op(&mut BTree::new(view));
         if let Err(Error::Io(_) | Error::Corruption(_)) = &result {
             // Drzewo mogło zostać zmienione do połowy – jedyny bezpieczny stan to ostatni commit.
-            self.abort();
+            self.view = None; // Drop widoku = rollback
         }
         result
-    }
-}
-
-impl Drop for Transaction<'_> {
-    fn drop(&mut self) {
-        self.abort();
     }
 }

@@ -8,15 +8,16 @@ use std::path::Path;
 
 use crate::error::{Error, Result};
 
-/// Plik o dostępie swobodnym.
-pub(crate) trait Storage: Send {
+/// Plik o dostępie swobodnym. Metody przyjmują `&self`, bo wiele wątków czyta naraz
+/// (odczyt/zapis pod offsetem – `pread`/`pwrite` – jest bezpieczny wątkowo).
+pub(crate) trait Storage: Send + Sync {
     /// Czyta dokładnie `buf.len()` bajtów od `off` (koniec pliku = błąd).
-    fn read_at(&mut self, buf: &mut [u8], off: u64) -> io::Result<()>;
-    fn write_at(&mut self, buf: &[u8], off: u64) -> io::Result<()>;
+    fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<()>;
+    fn write_at(&self, buf: &[u8], off: u64) -> io::Result<()>;
     /// Utrwala wszystkie wcześniejsze zapisy (fsync). Dopiero po nim dane przetrwają awarię zasilania.
-    fn sync(&mut self) -> io::Result<()>;
-    fn size(&mut self) -> io::Result<u64>;
-    fn set_len(&mut self, len: u64) -> io::Result<()>;
+    fn sync(&self) -> io::Result<()>;
+    fn size(&self) -> io::Result<u64>;
+    fn set_len(&self, len: u64) -> io::Result<()>;
 }
 
 /// Prawdziwy plik na dysku.
@@ -61,19 +62,19 @@ fn sync_parent_dir(_path: &Path) -> io::Result<()> {
 
 impl Storage for FileStorage {
     #[cfg(unix)]
-    fn read_at(&mut self, buf: &mut [u8], off: u64) -> io::Result<()> {
+    fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
         use std::os::unix::fs::FileExt;
         self.file.read_exact_at(buf, off)
     }
 
     #[cfg(unix)]
-    fn write_at(&mut self, buf: &[u8], off: u64) -> io::Result<()> {
+    fn write_at(&self, buf: &[u8], off: u64) -> io::Result<()> {
         use std::os::unix::fs::FileExt;
         self.file.write_all_at(buf, off)
     }
 
     #[cfg(windows)]
-    fn read_at(&mut self, mut buf: &mut [u8], mut off: u64) -> io::Result<()> {
+    fn read_at(&self, mut buf: &mut [u8], mut off: u64) -> io::Result<()> {
         use std::os::windows::fs::FileExt;
         while !buf.is_empty() {
             let n = self.file.seek_read(buf, off)?;
@@ -87,7 +88,7 @@ impl Storage for FileStorage {
     }
 
     #[cfg(windows)]
-    fn write_at(&mut self, mut buf: &[u8], mut off: u64) -> io::Result<()> {
+    fn write_at(&self, mut buf: &[u8], mut off: u64) -> io::Result<()> {
         use std::os::windows::fs::FileExt;
         while !buf.is_empty() {
             let n = self.file.seek_write(buf, off)?;
@@ -100,16 +101,16 @@ impl Storage for FileStorage {
         Ok(())
     }
 
-    fn sync(&mut self) -> io::Result<()> {
+    fn sync(&self) -> io::Result<()> {
         // Na macOS to F_FULLFSYNC (dane naprawdę na nośniku, ~4 ms); zwykły fsync tam nie wystarcza.
         self.file.sync_data()
     }
 
-    fn size(&mut self) -> io::Result<u64> {
+    fn size(&self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())
     }
 
-    fn set_len(&mut self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> io::Result<()> {
         self.file.set_len(len)
     }
 }
@@ -243,7 +244,7 @@ pub(crate) mod sim {
     }
 
     impl Storage for SimFile {
-        fn read_at(&mut self, buf: &mut [u8], off: u64) -> io::Result<()> {
+        fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
             let s = self.disk.0.lock().unwrap();
             if s.crashed {
                 return Err(crashed());
@@ -257,7 +258,7 @@ pub(crate) mod sim {
             Ok(())
         }
 
-        fn write_at(&mut self, buf: &[u8], off: u64) -> io::Result<()> {
+        fn write_at(&self, buf: &[u8], off: u64) -> io::Result<()> {
             let mut s = self.disk.0.lock().unwrap();
             s.tick()?;
             let f = &mut s.files[self.idx];
@@ -267,7 +268,7 @@ pub(crate) mod sim {
             Ok(())
         }
 
-        fn sync(&mut self) -> io::Result<()> {
+        fn sync(&self) -> io::Result<()> {
             let mut s = self.disk.0.lock().unwrap();
             s.tick()?;
             let f = &mut s.files[self.idx];
@@ -276,7 +277,7 @@ pub(crate) mod sim {
             Ok(())
         }
 
-        fn size(&mut self) -> io::Result<u64> {
+        fn size(&self) -> io::Result<u64> {
             let s = self.disk.0.lock().unwrap();
             if s.crashed {
                 return Err(crashed());
@@ -284,7 +285,7 @@ pub(crate) mod sim {
             Ok(s.files[self.idx].current.len() as u64)
         }
 
-        fn set_len(&mut self, len: u64) -> io::Result<()> {
+        fn set_len(&self, len: u64) -> io::Result<()> {
             let mut s = self.disk.0.lock().unwrap();
             s.tick()?;
             let f = &mut s.files[self.idx];

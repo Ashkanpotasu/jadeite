@@ -45,7 +45,7 @@ use std::ops::Bound;
 use crate::error::{Error, Result};
 use crate::overflow;
 use crate::page::*;
-use crate::pager::Pager;
+use crate::pager::{Header, PageRead, PageWrite, Snapshot, View, freelist_pages};
 
 /// Maksymalny rozmiar klucza w bajtach.
 pub const MAX_KEY_SIZE: usize = 512;
@@ -456,24 +456,20 @@ pub struct TreeStats {
     pub leaf_fill: f64,
 }
 
-pub(crate) struct BTree {
-    pub(crate) pager: Pager,
+/// B+drzewo nad widokiem stron `P`: snapshot czytelnika (`PageRead`) albo transakcja
+/// pisarza (`PageWrite`). Ten sam kod działa na obu – jak klasa generyczna w Javie.
+pub(crate) struct BTree<P> {
+    pub(crate) pager: P,
 }
 
-impl BTree {
-    pub fn new(pager: Pager) -> Self {
+impl<P: PageRead> BTree<P> {
+    pub fn new(pager: P) -> Self {
         BTree { pager }
     }
 
     fn load(&mut self, id: PageId) -> Result<Node> {
         let buf = self.pager.read(id)?;
         Node::decode(buf, id)
-    }
-
-    fn store(&mut self, id: PageId, node: &Node) -> Result<()> {
-        let buf = self.pager.overwrite(id)?;
-        node.encode(buf);
-        Ok(())
     }
 
     fn root(&self) -> PageId {
@@ -524,6 +520,116 @@ impl BTree {
             Payload::Inline(v) => Ok(v),
             Payload::Overflow { len, first } => overflow::read(&mut self.pager, first, len),
         }
+    }
+
+    /// Pełne sprawdzenie struktury: kolejność kluczy, granice separatorów, równa głębokość
+    /// liści, brak cykli, oraz to, że każda strona jest albo w drzewie, albo na liście wolnych.
+    pub fn check(&mut self) -> Result<TreeStats> {
+        let mut stats = TreeStats::default();
+        let mut seen = HashSet::new();
+        let mut leaf_depth = None;
+        let mut leaf_bytes = 0u64;
+        let root = self.root();
+        if root != 0 {
+            self.check_node(root, None, None, 1, &mut leaf_depth, &mut stats, &mut seen, &mut leaf_bytes)?;
+        }
+        stats.depth = leaf_depth.unwrap_or(0);
+        for id in freelist_pages(&mut self.pager)? {
+            if !seen.insert(id) {
+                return Err(Error::Corruption(format!("page {id} is both in use and free")));
+            }
+            stats.free_pages += 1;
+        }
+        stats.total_pages = self.pager.header().page_count;
+        if seen.len() as u64 != stats.total_pages - 1 {
+            return Err(Error::Corruption(format!(
+                "{} pages leaked (neither in tree nor free)",
+                stats.total_pages - 1 - seen.len() as u64
+            )));
+        }
+        if stats.leaf_pages > 0 {
+            stats.leaf_fill = leaf_bytes as f64 / (stats.leaf_pages as f64 * PAGE_SIZE as f64);
+        }
+        Ok(stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_node(
+        &mut self,
+        id: PageId,
+        lo: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        depth: usize,
+        leaf_depth: &mut Option<usize>,
+        stats: &mut TreeStats,
+        seen: &mut HashSet<PageId>,
+        leaf_bytes: &mut u64,
+    ) -> Result<()> {
+        let corrupt = |what: String| Error::Corruption(format!("page {id}: {what}"));
+        if !seen.insert(id) {
+            return Err(corrupt("referenced more than once".into()));
+        }
+        check_layout(self.pager.read(id)?, id)?;
+        let node = self.load(id)?;
+        let keys = match &node {
+            Node::Leaf { keys, .. } | Node::Internal { keys, .. } => keys,
+        };
+        if keys.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(corrupt("keys not strictly sorted".into()));
+        }
+        if let (Some(lo), Some(first)) = (lo, keys.first())
+            && first.as_slice() < lo
+        {
+            return Err(corrupt("key below parent separator".into()));
+        }
+        if let (Some(hi), Some(last)) = (hi, keys.last())
+            && last.as_slice() >= hi
+        {
+            return Err(corrupt("key above parent separator".into()));
+        }
+        let size = node.size();
+        match node {
+            Node::Leaf { keys, vals } => {
+                for v in &vals {
+                    if let Payload::Overflow { len, first } = *v {
+                        for page in overflow::pages(&mut self.pager, first, len)? {
+                            if !seen.insert(page) {
+                                return Err(corrupt(format!("overflow page {page} referenced more than once")));
+                            }
+                            stats.overflow_pages += 1;
+                        }
+                    }
+                }
+                if keys.is_empty() {
+                    return Err(corrupt("empty leaf".into()));
+                }
+                match *leaf_depth {
+                    None => *leaf_depth = Some(depth),
+                    Some(d) if d != depth => return Err(corrupt("leaves at different depths".into())),
+                    _ => {}
+                }
+                stats.leaf_pages += 1;
+                stats.entries += keys.len() as u64;
+                *leaf_bytes += size as u64;
+            }
+            Node::Internal { keys, children } => {
+                stats.internal_pages += 1;
+                for (i, &child) in children.iter().enumerate() {
+                    let clo = if i == 0 { lo } else { Some(keys[i - 1].as_slice()) };
+                    let chi = if i == keys.len() { hi } else { Some(keys[i].as_slice()) };
+                    self.check_node(child, clo, chi, depth + 1, leaf_depth, stats, seen, leaf_bytes)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<P: PageWrite> BTree<P> {
+    fn store(&mut self, id: PageId, node: &Node) -> Result<()> {
+        let buf = self.pager.overwrite(id)?;
+        node.encode(buf);
+        Ok(())
     }
 
     /// Zwalnia łańcuch przepełnienia, jeśli wartość go ma.
@@ -753,127 +859,11 @@ impl BTree {
         }
         Ok(true)
     }
-
-    pub fn range(&mut self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_> {
-        Iter {
-            tree: self,
-            start: start.map(|s| s.to_vec()),
-            end: end.map(|e| e.to_vec()),
-            stack: Vec::new(),
-            keys: Vec::new(),
-            vals: Vec::new(),
-            pos: 0,
-            started: false,
-            done: false,
-        }
-    }
-
-    /// Pełne sprawdzenie struktury: kolejność kluczy, granice separatorów, równa głębokość
-    /// liści, brak cykli, oraz to, że każda strona jest albo w drzewie, albo na liście wolnych.
-    pub fn check(&mut self) -> Result<TreeStats> {
-        let mut stats = TreeStats::default();
-        let mut seen = HashSet::new();
-        let mut leaf_depth = None;
-        let mut leaf_bytes = 0u64;
-        let root = self.root();
-        if root != 0 {
-            self.check_node(root, None, None, 1, &mut leaf_depth, &mut stats, &mut seen, &mut leaf_bytes)?;
-        }
-        stats.depth = leaf_depth.unwrap_or(0);
-        for id in self.pager.freelist_pages()? {
-            if !seen.insert(id) {
-                return Err(Error::Corruption(format!("page {id} is both in use and free")));
-            }
-            stats.free_pages += 1;
-        }
-        stats.total_pages = self.pager.header().page_count;
-        if seen.len() as u64 != stats.total_pages - 1 {
-            return Err(Error::Corruption(format!(
-                "{} pages leaked (neither in tree nor free)",
-                stats.total_pages - 1 - seen.len() as u64
-            )));
-        }
-        if stats.leaf_pages > 0 {
-            stats.leaf_fill = leaf_bytes as f64 / (stats.leaf_pages as f64 * PAGE_SIZE as f64);
-        }
-        Ok(stats)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn check_node(
-        &mut self,
-        id: PageId,
-        lo: Option<&[u8]>,
-        hi: Option<&[u8]>,
-        depth: usize,
-        leaf_depth: &mut Option<usize>,
-        stats: &mut TreeStats,
-        seen: &mut HashSet<PageId>,
-        leaf_bytes: &mut u64,
-    ) -> Result<()> {
-        let corrupt = |what: String| Error::Corruption(format!("page {id}: {what}"));
-        if !seen.insert(id) {
-            return Err(corrupt("referenced more than once".into()));
-        }
-        check_layout(self.pager.read(id)?, id)?;
-        let node = self.load(id)?;
-        let keys = match &node {
-            Node::Leaf { keys, .. } | Node::Internal { keys, .. } => keys,
-        };
-        if keys.windows(2).any(|w| w[0] >= w[1]) {
-            return Err(corrupt("keys not strictly sorted".into()));
-        }
-        if let (Some(lo), Some(first)) = (lo, keys.first())
-            && first.as_slice() < lo
-        {
-            return Err(corrupt("key below parent separator".into()));
-        }
-        if let (Some(hi), Some(last)) = (hi, keys.last())
-            && last.as_slice() >= hi
-        {
-            return Err(corrupt("key above parent separator".into()));
-        }
-        let size = node.size();
-        match node {
-            Node::Leaf { keys, vals } => {
-                for v in &vals {
-                    if let Payload::Overflow { len, first } = *v {
-                        for page in overflow::pages(&mut self.pager, first, len)? {
-                            if !seen.insert(page) {
-                                return Err(corrupt(format!("overflow page {page} referenced more than once")));
-                            }
-                            stats.overflow_pages += 1;
-                        }
-                    }
-                }
-                if keys.is_empty() {
-                    return Err(corrupt("empty leaf".into()));
-                }
-                match *leaf_depth {
-                    None => *leaf_depth = Some(depth),
-                    Some(d) if d != depth => return Err(corrupt("leaves at different depths".into())),
-                    _ => {}
-                }
-                stats.leaf_pages += 1;
-                stats.entries += keys.len() as u64;
-                *leaf_bytes += size as u64;
-            }
-            Node::Internal { keys, children } => {
-                stats.internal_pages += 1;
-                for (i, &child) in children.iter().enumerate() {
-                    let clo = if i == 0 { lo } else { Some(keys[i - 1].as_slice()) };
-                    let chi = if i == keys.len() { hi } else { Some(keys[i].as_slice()) };
-                    self.check_node(child, clo, chi, depth + 1, leaf_depth, stats, seen, leaf_bytes)?;
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Iterator po zakresie kluczy, w kolejności rosnącej.
 pub struct Iter<'a> {
-    tree: &'a mut BTree,
+    tree: BTree<Source<'a>>,
     start: Bound<Vec<u8>>,
     end: Bound<Vec<u8>>,
     /// Ścieżka od korzenia: (dzieci węzła, indeks bieżącego dziecka).
@@ -883,9 +873,63 @@ pub struct Iter<'a> {
     pos: usize,
     started: bool,
     done: bool,
+    /// Błąd do zwrócenia przy pierwszym `next`.
+    error: Option<Error>,
 }
 
-impl Iter<'_> {
+/// Skąd iterator czyta strony.
+pub(crate) enum Source<'a> {
+    /// Własny snapshot (np. `db.iter()`): rejestracja żyje razem z iteratorem.
+    Snapshot { view: View<'a>, _guard: Snapshot<'a> },
+    /// Widok pożyczony od transakcji (czytającej albo piszącej – wtedy widzi jej zmiany).
+    Borrowed(&'a mut (dyn PageRead + 'a)),
+    /// Widok bez rejestracji – snapshot trzyma pożyczona transakcja czytelnika.
+    View(View<'a>),
+    /// Brak źródła (przerwana transakcja) – pusty nagłówek, każdy odczyt to błąd.
+    Failed(Header),
+}
+
+impl PageRead for Source<'_> {
+    fn read(&mut self, id: PageId) -> Result<&PageBuf> {
+        match self {
+            Source::Snapshot { view: v, .. } | Source::View(v) => v.read(id),
+            Source::Borrowed(p) => p.read(id),
+            Source::Failed(_) => Err(Error::TransactionAborted),
+        }
+    }
+    fn header(&self) -> &Header {
+        match self {
+            Source::Snapshot { view: v, .. } | Source::View(v) => v.header(),
+            Source::Borrowed(p) => p.header(),
+            Source::Failed(h) => h,
+        }
+    }
+}
+
+impl<'a> Iter<'a> {
+    pub(crate) fn new(source: Source<'a>, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'a> {
+        Iter {
+            tree: BTree::new(source),
+            start: start.map(|s| s.to_vec()),
+            end: end.map(|e| e.to_vec()),
+            stack: Vec::new(),
+            keys: Vec::new(),
+            vals: Vec::new(),
+            pos: 0,
+            started: false,
+            done: false,
+            error: None,
+        }
+    }
+
+    /// Iterator, który od razu zwraca błąd (np. dla przerwanej transakcji).
+    pub(crate) fn failed(error: Error) -> Iter<'a> {
+        let empty = Header { page_count: 1, freelist_head: 0, root: 0, change_counter: 0 };
+        let mut it = Iter::new(Source::Failed(empty), Bound::Unbounded, Bound::Unbounded);
+        it.error = Some(error);
+        it
+    }
+
     pub(crate) fn set_end(&mut self, end: Bound<Vec<u8>>) {
         self.end = end;
     }
@@ -951,6 +995,10 @@ impl Iterator for Iter<'_> {
     type Item = Result<(Vec<u8>, Vec<u8>)>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(e) = self.error.take() {
+            self.done = true;
+            return Some(Err(e));
+        }
         if !self.started {
             self.started = true;
             if let Err(e) = self.seek() {

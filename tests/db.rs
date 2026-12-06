@@ -67,7 +67,7 @@ const OVERFLOW_CAP: usize = PAGE_SIZE - 24;
 
 fn small_cache() -> Options {
     // mały cache wymusza ciągłe wyrzucanie stron; Normal = bez fsync przy każdym commicie
-    Options { cache_pages: 16, sync: SyncMode::Normal }
+    Options { cache_pages: 16, sync: SyncMode::Normal, ..Options::default() }
 }
 
 /// Domyślny cache, ale bez fsync przy każdym commicie (tysiące commitów w teście).
@@ -82,7 +82,7 @@ fn collect(it: jadeite::Iter<'_>) -> Vec<(Vec<u8>, Vec<u8>)> {
 #[test]
 fn put_get_overwrite_delete() {
     let t = TempPath::new("basic");
-    let mut db = Db::open(&t.0).unwrap();
+    let db = Db::open(&t.0).unwrap();
     assert_eq!(db.get(b"a").unwrap(), None);
     db.put(b"a", b"1").unwrap();
     db.put(b"b", b"2").unwrap();
@@ -101,15 +101,15 @@ fn put_get_overwrite_delete() {
 fn data_survives_reopen() {
     let t = TempPath::new("reopen");
     {
-        let mut db = Db::open(&t.0).unwrap();
-        let mut tx = db.begin();
+        let db = Db::open(&t.0).unwrap();
+        let mut tx = db.begin().unwrap();
         for i in 0u32..20_000 {
             tx.put(&i.to_be_bytes(), format!("value-{i}").as_bytes()).unwrap();
         }
         tx.commit().unwrap();
         db.close().unwrap();
     }
-    let mut db = Db::open(&t.0).unwrap();
+    let db = Db::open(&t.0).unwrap();
     for i in 0u32..20_000 {
         assert_eq!(db.get(&i.to_be_bytes()).unwrap(), Some(format!("value-{i}").into_bytes()));
     }
@@ -186,7 +186,7 @@ fn random_operations_match_reference_model() {
 #[test]
 fn prefix_scan() {
     let t = TempPath::new("prefix");
-    let mut db = Db::open(&t.0).unwrap();
+    let db = Db::open(&t.0).unwrap();
     for k in ["user:1", "user:2", "user:10", "users", "order:1", "user\u{ff}"] {
         db.put(k.as_bytes(), b"x").unwrap();
     }
@@ -201,8 +201,8 @@ fn prefix_scan() {
 #[test]
 fn sequential_inserts_pack_pages_tightly() {
     let t = TempPath::new("seq");
-    let mut db = Db::open(&t.0).unwrap();
-    let mut tx = db.begin();
+    let db = Db::open(&t.0).unwrap();
+    let mut tx = db.begin().unwrap();
     for i in 0u64..100_000 {
         tx.put(&i.to_be_bytes(), &[0u8; 32]).unwrap();
     }
@@ -215,7 +215,7 @@ fn sequential_inserts_pack_pages_tightly() {
 #[test]
 fn deleting_everything_frees_and_reuses_pages() {
     let t = TempPath::new("free");
-    let mut db = Db::open_with(&t.0, fast()).unwrap();
+    let db = Db::open_with(&t.0, fast()).unwrap();
     let mut rng = Rng(42);
     let keys: Vec<_> = (0..20_000).map(|_| rng.next().to_le_bytes()).collect();
     for k in &keys {
@@ -241,8 +241,8 @@ fn deleting_everything_frees_and_reuses_pages() {
 fn detects_corrupted_page() {
     let t = TempPath::new("corrupt");
     {
-        let mut db = Db::open(&t.0).unwrap();
-        let mut tx = db.begin();
+        let db = Db::open(&t.0).unwrap();
+        let mut tx = db.begin().unwrap();
         for i in 0u32..5_000 {
             tx.put(&i.to_be_bytes(), b"payload").unwrap();
         }
@@ -253,7 +253,7 @@ fn detects_corrupted_page() {
     bytes[3 * PAGE_SIZE + 1000] ^= 0x01;
     std::fs::write(&t.0, &bytes).unwrap();
 
-    let mut db = Db::open(&t.0).unwrap();
+    let db = Db::open(&t.0).unwrap();
     match db.check_integrity() {
         Err(Error::Corruption(msg)) => assert!(msg.contains("checksum"), "{msg}"),
         other => panic!("expected corruption, got {other:?}"),
@@ -264,8 +264,8 @@ fn detects_corrupted_page() {
 fn detects_page_written_at_wrong_offset() {
     let t = TempPath::new("misdirected");
     {
-        let mut db = Db::open(&t.0).unwrap();
-        let mut tx = db.begin();
+        let db = Db::open(&t.0).unwrap();
+        let mut tx = db.begin().unwrap();
         for i in 0u32..5_000 {
             tx.put(&i.to_be_bytes(), b"payload").unwrap();
         }
@@ -277,7 +277,7 @@ fn detects_page_written_at_wrong_offset() {
     bytes[3 * PAGE_SIZE..4 * PAGE_SIZE].copy_from_slice(&page2);
     std::fs::write(&t.0, &bytes).unwrap();
 
-    let mut db = Db::open(&t.0).unwrap();
+    let db = Db::open(&t.0).unwrap();
     assert!(matches!(db.check_integrity(), Err(Error::Corruption(_))));
 }
 
@@ -291,7 +291,7 @@ fn rejects_files_that_are_not_databases() {
 #[test]
 fn rejects_oversized_entries() {
     let t = TempPath::new("limits");
-    let mut db = Db::open(&t.0).unwrap();
+    let db = Db::open(&t.0).unwrap();
     let big_key = vec![0u8; MAX_KEY_SIZE + 1];
     assert!(matches!(db.put(&big_key, b""), Err(Error::KeyTooLarge { .. })));
     // calloc: system nie przydziela realnie pamięci dla zer, więc 1 GiB jest tani
@@ -345,8 +345,8 @@ fn deleted_and_overwritten_values_do_not_remain_in_file() {
     let secret_a = b"SECRET-A-must-be-erased".to_vec();
     let secret_b = b"SECRET-B-must-be-erased".to_vec();
     {
-        let mut db = Db::open(&t.0).unwrap();
-        let mut tx = db.begin();
+        let db = Db::open(&t.0).unwrap();
+        let mut tx = db.begin().unwrap();
         for i in 0u32..200 {
             tx.put(&i.to_be_bytes(), b"filler").unwrap();
         }
@@ -366,7 +366,7 @@ fn deleted_and_overwritten_values_do_not_remain_in_file() {
             assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_slice()), "deleted data found in {path:?}");
         }
     }
-    let mut db = Db::open(&t.0).unwrap();
+    let db = Db::open(&t.0).unwrap();
     assert_eq!(db.get(b"a").unwrap(), None);
     assert_eq!(db.get(b"b").unwrap(), Some(b"short".to_vec()));
 }
@@ -391,7 +391,7 @@ fn large_values_roundtrip() {
     ];
     let expected_pages: u64 = sizes[1..].iter().map(|&n| n.div_ceil(OVERFLOW_CAP) as u64).sum();
     {
-        let mut db = Db::open_with(&t.0, small_cache()).unwrap();
+        let db = Db::open_with(&t.0, small_cache()).unwrap();
         for (i, &n) in sizes.iter().enumerate() {
             db.put(&[b'k', i as u8], &pattern(n, i as u8)).unwrap();
         }
@@ -399,7 +399,7 @@ fn large_values_roundtrip() {
         assert_eq!(stats.overflow_pages, expected_pages);
         db.close().unwrap();
     }
-    let mut db = Db::open_with(&t.0, small_cache()).unwrap();
+    let db = Db::open_with(&t.0, small_cache()).unwrap();
     for (i, &n) in sizes.iter().enumerate() {
         assert_eq!(db.get(&[b'k', i as u8]).unwrap(), Some(pattern(n, i as u8)));
     }
@@ -418,7 +418,7 @@ fn overwriting_and_deleting_large_values_frees_chains() {
     let t = TempPath::new("large-free");
     let secret = b"TOP-SECRET-overflow-data".repeat(1000); // ~24 KB, 6 stron
     {
-        let mut db = Db::open(&t.0).unwrap();
+        let db = Db::open(&t.0).unwrap();
         db.put(b"a", &secret).unwrap();
         db.put(b"b", &secret).unwrap();
         db.put(b"c", b"small").unwrap();
@@ -441,7 +441,7 @@ fn overwriting_and_deleting_large_values_frees_chains() {
         assert_eq!(s.free_pages, s.total_pages - 1, "all pages returned to free list");
         db.close().unwrap();
     }
-    let mut db = Db::open(&t.0).unwrap();
+    let db = Db::open(&t.0).unwrap();
     assert_eq!(collect(db.iter()).len(), 0);
 }
 
@@ -482,11 +482,11 @@ fn large_values_match_reference_model() {
 #[test]
 fn transactions_commit_rollback_and_drop() {
     let t = TempPath::new("tx");
-    let mut db = Db::open(&t.0).unwrap();
+    let db = Db::open(&t.0).unwrap();
     db.put(b"base", b"1").unwrap();
 
     // rollback: nic nie zostaje, a w trakcie transakcja widzi własne zmiany
-    let mut tx = db.begin();
+    let mut tx = db.begin().unwrap();
     tx.put(b"a", b"x").unwrap();
     tx.delete(b"base").unwrap();
     assert_eq!(tx.get(b"a").unwrap(), Some(b"x".to_vec()));
@@ -498,13 +498,13 @@ fn transactions_commit_rollback_and_drop() {
 
     // porzucenie bez commit = rollback (np. wyjście z funkcji przez `?`)
     {
-        let mut tx = db.begin();
+        let mut tx = db.begin().unwrap();
         tx.put(b"dropped", b"x").unwrap();
     }
     assert_eq!(db.get(b"dropped").unwrap(), None);
 
     // błąd walidacji nie przerywa transakcji
-    let mut tx = db.begin();
+    let mut tx = db.begin().unwrap();
     tx.put(b"c", b"3").unwrap();
     assert!(matches!(tx.put(&vec![0u8; MAX_KEY_SIZE + 1], b""), Err(Error::KeyTooLarge { .. })));
     tx.put(b"d", b"4").unwrap();
@@ -512,7 +512,7 @@ fn transactions_commit_rollback_and_drop() {
     db.check_integrity().unwrap();
     db.close().unwrap();
 
-    let mut db = Db::open(&t.0).unwrap();
+    let db = Db::open(&t.0).unwrap();
     let keys: Vec<_> = collect(db.iter()).into_iter().map(|(k, _)| k).collect();
     assert_eq!(keys, vec![b"base".to_vec(), b"c".to_vec(), b"d".to_vec()]);
 }
@@ -527,7 +527,7 @@ fn random_transactions_with_rollbacks_match_reference_model() {
     let mut db = Db::open_with(&t.0, small_cache()).unwrap();
     for round in 0..300 {
         let mut next = model.clone();
-        let mut tx = db.begin();
+        let mut tx = db.begin().unwrap();
         let ops = if rng.below(10) == 0 { 2_000 } else { 1 + rng.below(40) };
         for _ in 0..ops {
             let key = rng.bytes(1, 6);
@@ -563,9 +563,9 @@ fn random_transactions_with_rollbacks_match_reference_model() {
 fn committed_transactions_are_recovered_from_wal() {
     let t = TempPath::new("wal-recover");
     let copy = TempPath::new("wal-recover-copy");
-    let mut db = Db::open(&t.0).unwrap();
+    let db = Db::open(&t.0).unwrap();
     db.put(b"committed-1", b"a").unwrap();
-    let mut tx = db.begin();
+    let mut tx = db.begin().unwrap();
     tx.put(b"committed-2", &pattern(10_000, 9)).unwrap();
     tx.commit().unwrap();
     assert!(std::fs::metadata(t.wal()).unwrap().len() > 32, "commits should be in the WAL");
@@ -573,7 +573,7 @@ fn committed_transactions_are_recovered_from_wal() {
     std::fs::copy(t.wal(), copy.wal()).unwrap();
     drop(db);
 
-    let mut recovered = Db::open(&copy.0).unwrap();
+    let recovered = Db::open(&copy.0).unwrap();
     assert_eq!(recovered.get(b"committed-1").unwrap(), Some(b"a".to_vec()));
     assert_eq!(recovered.get(b"committed-2").unwrap(), Some(pattern(10_000, 9)));
     recovered.check_integrity().unwrap();
@@ -587,7 +587,7 @@ fn committed_transactions_are_recovered_from_wal() {
 fn torn_wal_tail_is_ignored() {
     let t = TempPath::new("wal-torn");
     let copy = TempPath::new("wal-torn-copy");
-    let mut db = Db::open(&t.0).unwrap();
+    let db = Db::open(&t.0).unwrap();
     db.put(b"first", b"1").unwrap();
     let after_first = std::fs::metadata(t.wal()).unwrap().len();
     db.put(b"second", b"2").unwrap();
@@ -598,8 +598,169 @@ fn torn_wal_tail_is_ignored() {
     wal[after_first as usize + 100] ^= 0xFF;
     std::fs::write(copy.wal(), &wal).unwrap();
 
-    let mut db = Db::open(&copy.0).unwrap();
+    let db = Db::open(&copy.0).unwrap();
     assert_eq!(db.get(b"first").unwrap(), Some(b"1".to_vec()));
     assert_eq!(db.get(b"second").unwrap(), None);
+    db.check_integrity().unwrap();
+}
+
+// ---------------------------------------------------------------- współbieżność (faza 4)
+
+#[test]
+fn db_is_shareable_between_threads() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Db>();
+    fn assert_send<T: Send>() {}
+    assert_send::<jadeite::Transaction<'static>>();
+}
+
+fn balance(v: &[u8]) -> i64 {
+    i64::from_le_bytes(v.try_into().unwrap())
+}
+
+/// Przelewy między kontami z wielu wątków naraz, a równolegle czytelnicy sumują salda.
+/// Każdy snapshot musi mieć tę samą sumę (brak „połowy przelewu”) i dawać te same wyniki
+/// przy powtórnym odczycie; po wszystkim suma i integralność muszą się zgadzać.
+#[test]
+fn concurrent_transfers_keep_total_in_every_snapshot() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const ACCOUNTS: u64 = 20;
+    const TOTAL: i64 = ACCOUNTS as i64 * 1_000;
+
+    let t = TempPath::new("bank");
+    let db = Arc::new(Db::open_with(&t.0, Options { cache_pages: 64, ..fast() }).unwrap());
+    let mut tx = db.begin().unwrap();
+    for a in 0..ACCOUNTS {
+        tx.put(&a.to_be_bytes(), &1_000i64.to_le_bytes()).unwrap();
+    }
+    tx.commit().unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..4u64)
+        .map(|w| {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                let mut rng = Rng(w + 1);
+                for i in 0..400 {
+                    let (from, to) = (rng.below(ACCOUNTS), rng.below(ACCOUNTS));
+                    let amount = rng.below(50) as i64;
+                    let mut tx = db.begin().unwrap();
+                    let a = balance(&tx.get(&from.to_be_bytes()).unwrap().unwrap());
+                    tx.put(&from.to_be_bytes(), &(a - amount).to_le_bytes()).unwrap();
+                    let b = balance(&tx.get(&to.to_be_bytes()).unwrap().unwrap());
+                    tx.put(&to.to_be_bytes(), &(b + amount).to_le_bytes()).unwrap();
+                    // przy okazji duże wartości: strony przepełnienia też muszą być spójne
+                    if i % 50 == 0 {
+                        tx.put(format!("blob-{w}").as_bytes(), &pattern(9_000, i as u8)).unwrap();
+                    }
+                    if rng.below(10) == 0 {
+                        tx.rollback();
+                    } else {
+                        tx.commit().unwrap();
+                    }
+                    if i % 100 == 99 {
+                        db.checkpoint().unwrap();
+                    }
+                }
+            })
+        })
+        .collect();
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let (db, stop) = (db.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut snapshots = 0;
+                while !stop.load(Ordering::Relaxed) || snapshots < 10 {
+                    let r = db.read();
+                    let sum: i64 = r.iter().filter(|e| e.as_ref().unwrap().0.len() == 8).map(|e| balance(&e.unwrap().1)).sum();
+                    assert_eq!(sum, TOTAL, "snapshot saw a half-done transfer");
+                    let again: i64 = (0..ACCOUNTS).map(|a| balance(&r.get(&a.to_be_bytes()).unwrap().unwrap())).sum();
+                    assert_eq!(again, TOTAL, "repeated read in one snapshot differs");
+                    snapshots += 1;
+                }
+                snapshots
+            })
+        })
+        .collect();
+    for w in writers {
+        w.join().unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    for r in readers {
+        assert!(r.join().unwrap() >= 10);
+    }
+    let sum: i64 = (0..ACCOUNTS).map(|a| balance(&db.get(&a.to_be_bytes()).unwrap().unwrap())).sum();
+    assert_eq!(sum, TOTAL);
+    db.check_integrity().unwrap();
+}
+
+/// Snapshot czytelnika nie widzi późniejszych commitów; checkpoint nie czyści WAL,
+/// dopóki stary czytelnik żyje, a po jego zakończeniu – czyści.
+#[test]
+fn reader_snapshot_is_stable_and_blocks_wal_reset() {
+    let t = TempPath::new("snapshot");
+    let db = Db::open_with(&t.0, fast()).unwrap();
+    db.put(b"k", b"old").unwrap();
+    db.checkpoint().unwrap();
+
+    let reader = db.read();
+    for i in 0..300u32 {
+        db.put(&i.to_be_bytes(), &[1u8; 200]).unwrap();
+    }
+    db.put(b"k", b"new").unwrap();
+    db.checkpoint().unwrap();
+    assert_eq!(reader.get(b"k").unwrap(), Some(b"old".to_vec()));
+    assert_eq!(reader.iter().count(), 1, "reader sees only its snapshot");
+    assert_eq!(db.get(b"k").unwrap(), Some(b"new".to_vec()));
+    assert!(std::fs::metadata(t.wal()).unwrap().len() > 32, "WAL kept for the old reader");
+    reader.check_integrity().unwrap();
+
+    drop(reader);
+    db.checkpoint().unwrap();
+    assert_eq!(std::fs::metadata(t.wal()).unwrap().len(), 32, "WAL reset after the reader finished");
+    assert_eq!(db.read().iter().count(), 301);
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn second_writer_waits_then_gets_busy() {
+    use std::time::Duration;
+    let t = TempPath::new("busy");
+    let db = Db::open_with(&t.0, Options { busy_timeout: Duration::from_millis(100), ..fast() }).unwrap();
+    let mut tx = db.begin().unwrap();
+    tx.put(b"a", b"1").unwrap();
+    std::thread::scope(|s| {
+        let started = std::time::Instant::now();
+        let other = s.spawn(|| db.begin().map(|_| ()));
+        assert!(matches!(other.join().unwrap(), Err(Error::Busy)));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        // czytelnik w tym czasie nie czeka i nie widzi niezatwierdzonej zmiany
+        assert_eq!(db.get(b"a").unwrap(), None);
+    });
+    tx.commit().unwrap();
+    db.put(b"b", b"2").unwrap(); // pisarz wolny
+    assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+}
+
+/// Wiele wątków robi autocommit w trybie Full (fsync): wszystko trwałe po ponownym otwarciu.
+#[test]
+fn group_commit_from_many_threads_is_durable() {
+    let t = TempPath::new("group");
+    {
+        let db = Db::open(&t.0).unwrap();
+        std::thread::scope(|s| {
+            for th in 0..8u32 {
+                let db = &db;
+                s.spawn(move || {
+                    for i in 0..25u32 {
+                        db.put(&[th.to_be_bytes(), i.to_be_bytes()].concat(), b"v").unwrap();
+                    }
+                });
+            }
+        });
+    }
+    let db = Db::open(&t.0).unwrap();
+    assert_eq!(db.iter().count(), 8 * 25);
     db.check_integrity().unwrap();
 }

@@ -17,6 +17,8 @@ pub enum Error {
     /// Transakcja została wycofana po błędzie zapisu lub uszkodzeniu danych;
     /// trzeba rozpocząć nową.
     TransactionAborted,
+    /// Inna transakcja pisze dłużej niż `busy_timeout` – nie udało się rozpocząć zapisu.
+    Busy,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -32,6 +34,7 @@ impl fmt::Display for Error {
             }
             Error::Locked => write!(f, "database file is locked by another instance"),
             Error::TransactionAborted => write!(f, "transaction was aborted after an earlier error"),
+            Error::Busy => write!(f, "database is busy: another write transaction did not finish in time"),
         }
     }
 }

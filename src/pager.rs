@@ -1,4 +1,5 @@
-//! Pager: plik podzielony na strony + buffer pool (cache stron w RAM) + transakcje przez WAL.
+//! Pager: współbieżny dostęp do stron – snapshoty dla czytelników, transakcja pisarza,
+//! WAL, checkpoint i group commit.
 //!
 //! Strona 0 to nagłówek pliku:
 //!
@@ -15,29 +16,45 @@
 //! 48      8        licznik zmian (rośnie przy każdym commicie, który zmienia nagłówek)
 //! ```
 //!
-//! **Transakcje.** Każda zmiana strony w cache to część bieżącej transakcji (ramka „brudna”).
-//! `commit` dopisuje brudne strony (i nagłówek, jeśli się zmienił) do WAL; `rollback` po prostu
-//! wyrzuca brudne ramki z cache i przywraca nagłówek z ostatniego commitu. Plik bazy zmienia
-//! się tylko w `checkpoint`. Gdy transakcja nie mieści się w cache, nadmiarowe strony trafiają
-//! do WAL jako niezatwierdzone ramki (bez znacznika commitu – po awarii są ignorowane).
+//! ## Wersje stron i snapshoty (MVCC)
+//! Każdy commit dopisuje do WAL nowe wersje stron; ramka ma LSN (rosnący numer). Indeks wersji
+//! pamięta dla każdej strony listę (LSN, offset w WAL). **Czytelnik** zapamiętuje przy starcie
+//! LSN ostatniego widocznego commitu (snapshot) i dla każdej strony bierze najnowszą wersję
+//! o LSN ≤ snapshot, a gdy jej nie ma – stronę z pliku bazy. Późniejsze commity są dla niego
+//! niewidoczne, a on sam niczego nie blokuje.
 //!
-//! Cache używa algorytmu CLOCK (przybliżenie LRU o stałym koszcie).
+//! **Pisarz** jest jeden naraz (stan [`WriterState`] przechodzi z rąk do rąk, inni czekają do
+//! `busy_timeout`). Zmienione strony trzyma prywatnie (`dirty`); przy commicie trafiają do WAL,
+//! indeksu wersji i cache. Gdy prywatnych stron jest za dużo, nadmiar idzie do WAL jako ramki
+//! bez znacznika commitu (po awarii ignorowane).
+//!
+//! **Checkpoint** kopiuje do pliku bazy tylko wersje widoczne dla wszystkich aktywnych
+//! czytelników (LSN ≤ najstarszy snapshot) – nie zmienia więc niczego, co ktoś aktualnie
+//! czyta z pliku bazy. WAL jest czyszczony dopiero, gdy skopiowano wszystko.
+//!
+//! **Group commit** (tryb `Full`): commit oddaje pisarza zaraz po zapisie do WAL, a dopiero
+//! potem czeka na fsync. Kolejny pisarz pracuje w tym czasie, a jeden fsync utrwala commity
+//! wielu wątków naraz. Commit staje się widoczny dla czytelników dopiero po fsync.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use crate::SyncMode;
+use crate::cache::{PageCache, lock};
 use crate::error::{Error, Result};
 use crate::page::*;
 use crate::storage::Storage;
-use crate::wal::Wal;
+use crate::wal::{self, FrameRef, WalWriter};
 
 const MAGIC: &[u8; 8] = b"JADEITE\0";
 const FORMAT_VERSION: u32 = 3;
-/// Checkpoint, gdy w WAL jest tyle zatwierdzonych ramek (~4 MiB).
+/// Checkpoint, gdy od poprzedniego przybyło tyle zatwierdzonych ramek (~4 MiB).
 const CHECKPOINT_FRAMES: u64 = 1000;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Header {
     pub page_count: u64,
     pub freelist_head: PageId,
@@ -91,43 +108,192 @@ impl Header {
     }
 }
 
-struct Frame {
-    id: Option<PageId>,
-    data: Box<PageBuf>,
-    /// Zmieniona w bieżącej (niezatwierdzonej) transakcji.
-    dirty: bool,
-    referenced: bool,
+/// Odczyt stron (w Javie: interfejs). Implementują go widok czytelnika i widok pisarza,
+/// więc ten sam kod B+drzewa działa na obu.
+pub(crate) trait PageRead {
+    /// Strona do odczytu; referencja ważna do następnego wywołania.
+    fn read(&mut self, id: PageId) -> Result<&PageBuf>;
+    fn header(&self) -> &Header;
 }
 
-pub struct Pager {
-    db: Box<dyn Storage>,
-    wal: Wal,
-    sync: SyncMode,
-    frames: Vec<Frame>,
-    table: PageMap<usize>,
-    /// Ramki oznaczone jako brudne w bieżącej transakcji (mogą się powtarzać).
-    dirty_list: Vec<usize>,
-    hand: usize,
-    /// Nagłówek bieżącej transakcji.
+/// Zapis stron – tylko w transakcji pisarza.
+pub(crate) trait PageWrite: PageRead {
+    /// Strona do zmiany w miejscu (kopia prywatna transakcji).
+    fn write(&mut self, id: PageId) -> Result<&mut PageBuf>;
+    /// Strona do całkowitego nadpisania (bez czytania starej treści).
+    fn overwrite(&mut self, id: PageId) -> Result<&mut PageBuf>;
+    fn allocate(&mut self) -> Result<PageId>;
+    fn free(&mut self, id: PageId) -> Result<()>;
+    fn set_root(&mut self, root: PageId);
+}
+
+impl<T: PageRead + ?Sized> PageRead for &mut T {
+    fn read(&mut self, id: PageId) -> Result<&PageBuf> {
+        (**self).read(id)
+    }
+    fn header(&self) -> &Header {
+        (**self).header()
+    }
+}
+
+impl<T: PageWrite + ?Sized> PageWrite for &mut T {
+    fn write(&mut self, id: PageId) -> Result<&mut PageBuf> {
+        (**self).write(id)
+    }
+    fn overwrite(&mut self, id: PageId) -> Result<&mut PageBuf> {
+        (**self).overwrite(id)
+    }
+    fn allocate(&mut self) -> Result<PageId> {
+        (**self).allocate()
+    }
+    fn free(&mut self, id: PageId) -> Result<()> {
+        (**self).free(id)
+    }
+    fn set_root(&mut self, root: PageId) {
+        (**self).set_root(root)
+    }
+}
+
+fn check_id(id: PageId, header: &Header) -> Result<()> {
+    if id == 0 || id >= header.page_count {
+        return Err(Error::Corruption(format!(
+            "page reference {id} out of range (page count {})",
+            header.page_count
+        )));
+    }
+    Ok(())
+}
+
+/// Wszystkie strony z listy wolnych (do sprawdzania integralności).
+pub(crate) fn freelist_pages<P: PageRead + ?Sized>(p: &mut P) -> Result<Vec<PageId>> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut id = p.header().freelist_head;
+    while id != 0 {
+        if !seen.insert(id) {
+            return Err(Error::Corruption(format!("cycle in free list at page {id}")));
+        }
+        let buf = p.read(id)?;
+        if buf[OFF_TYPE] != PageType::FreeList as u8 {
+            return Err(Error::Corruption(format!("page {id} on free list is not free")));
+        }
+        out.push(id);
+        id = get_u64(buf, 8);
+    }
+    Ok(out)
+}
+
+/// Wersje stron w WAL: numer strony → [(LSN, offset ramki)], rosnąco po LSN.
+#[derive(Default)]
+struct Versions {
+    pages: PageMap<Vec<(u64, u64)>>,
+}
+
+impl Versions {
+    /// Najnowsza wersja strony widoczna w snapshocie `lsn`.
+    fn lookup(&self, id: PageId, lsn: u64) -> Option<(u64, u64)> {
+        let v = self.pages.get(&id)?;
+        let i = v.partition_point(|&(l, _)| l <= lsn);
+        (i > 0).then(|| v[i - 1])
+    }
+}
+
+/// Część rejestru czytelników. Rejestr jest podzielony na [`READER_SHARDS`] części, a każdy
+/// wątek używa „swojej” – czytelnicy z różnych wątków nie walczą o jedną blokadę.
+/// Każda część ma własną kopię stanu widocznego (commit aktualizuje wszystkie – rzadko;
+/// czytelnik czyta tylko swoją – często).
+struct ReadState {
+    /// Ostatni commit widoczny dla nowych czytelników.
+    visible_lsn: u64,
+    visible_header: Header,
+    /// Aktywne snapshoty: LSN → liczba czytelników.
+    readers: BTreeMap<u64, usize>,
+}
+
+const READER_SHARDS: usize = 16;
+
+/// Numer części rejestru dla bieżącego wątku (stały przez cały czas życia wątku).
+fn reader_shard() -> usize {
+    use std::sync::atomic::AtomicUsize;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT.fetch_add(1, Ordering::Relaxed) % READER_SHARDS;
+    }
+    SHARD.with(|s| *s)
+}
+
+/// Wszystko, co należy do pisarza. Jest jeden egzemplarz – kto go trzyma, ten pisze.
+pub(crate) struct WriterState {
+    wal: WalWriter,
+    /// Nagłówek po ostatnim zapisanym commicie.
     header: Header,
-    /// Nagłówek z ostatniego commitu.
-    committed: Header,
-    header_dirty: bool,
-    /// Ustawiane po błędzie zapisu w commit/checkpoint: stan pliku jest wtedy niepewny
-    /// (np. fsync zawiódł), więc dalsze zapisy są odrzucane do ponownego otwarcia bazy.
-    poisoned: bool,
+    /// LSN ostatniego zapisanego commitu (może jeszcze czekać na fsync).
+    written_lsn: u64,
+    /// Wszystkie wersje o LSN ≤ tej wartości są już w pliku bazy.
+    checkpointed_lsn: u64,
+    /// Liczba ramek w WAL przy ostatnim checkpoincie (próg następnego).
+    frames_at_checkpoint: u64,
+}
+
+struct SyncState {
+    durable_lsn: u64,
+    /// Commity zapisane, ale czekające na fsync (tryb `Full`), rosnąco po LSN.
+    waiting: VecDeque<(u64, Header)>,
+}
+
+pub(crate) struct Pager {
+    db: Box<dyn Storage>,
+    wal: Box<dyn Storage>,
+    sync: SyncMode,
+    busy_timeout: Duration,
+    /// Ile prywatnych stron może mieć transakcja, zanim nadmiar trafi do WAL.
+    dirty_limit: usize,
+    cache: PageCache,
+    versions: RwLock<Versions>,
+    /// Liczba stron w indeksie wersji; 0 = wszystko jest w pliku bazy (szybka ścieżka odczytu).
+    versioned: AtomicUsize,
+    read_state: Vec<Mutex<ReadState>>,
+    writer: Mutex<Option<WriterState>>,
+    writer_free: Condvar,
+    sync_lock: Mutex<()>,
+    sync_state: Mutex<SyncState>,
+    /// Ustawiane po błędzie fsync lub checkpointu: stan pliku jest niepewny, więc dalsze
+    /// zapisy są odrzucane do ponownego otwarcia bazy.
+    poisoned: AtomicBool,
 }
 
 impl Pager {
-    /// Otwiera bazę: odtwarza zatwierdzone transakcje z WAL i od razu robi checkpoint.
-    pub fn open(mut db: Box<dyn Storage>, wal: Box<dyn Storage>, cache_pages: usize, sync: SyncMode) -> Result<Pager> {
-        let mut wal = Wal::open(wal)?;
-        let db_len = db.size()?;
+    /// Otwiera bazę: kopiuje zatwierdzone transakcje z WAL do pliku bazy (odtwarzanie po
+    /// awarii) i czyści WAL.
+    pub fn open(
+        db: Box<dyn Storage>,
+        wal: Box<dyn Storage>,
+        cache_pages: usize,
+        sync: SyncMode,
+        busy_timeout: Duration,
+    ) -> Result<Pager> {
+        let (mut writer, recovered) = WalWriter::open(&*wal)?;
         let mut buf = Box::new([0u8; PAGE_SIZE]);
-        let fresh = if let Some((off, _)) = wal.lookup(0) {
-            wal.read_page(off, &mut buf)?;
-            false
-        } else if db_len == 0 {
+        if !recovered.is_empty() {
+            // WAL musi być trwały, zanim zaczniemy zmieniać plik bazy (inaczej po kolejnej
+            // awarii plik bazy byłby częściowo nowy, a WAL – źródło reszty zmian – mógłby zniknąć).
+            wal.sync()?;
+            let mut latest = PageMap::default();
+            for (page, off) in recovered {
+                latest.insert(page, off);
+            }
+            let mut pages: Vec<_> = latest.into_iter().collect();
+            pages.sort_unstable();
+            for (page, off) in pages {
+                wal::read_page(&*wal, off, &mut buf)?;
+                db.write_at(&buf[..], page * PAGE_SIZE as u64)?;
+            }
+            db.sync()?;
+            writer.reset(&*wal)?;
+        }
+
+        let db_len = db.size()?;
+        let fresh = if db_len == 0 {
             true // nowa baza (albo awaria przed pierwszym commitem – też nic w niej nie ma)
         } else if db_len < PAGE_SIZE as u64 {
             return Err(Error::Corruption("file too short to be a database".into()));
@@ -136,60 +302,54 @@ impl Pager {
             false
         };
         let header = if fresh { Header::new() } else { Header::decode(&buf)? };
+        if !fresh && header.page_count.saturating_mul(PAGE_SIZE as u64) > db_len {
+            return Err(Error::Corruption(format!(
+                "header claims {} pages but file has {db_len} bytes",
+                header.page_count
+            )));
+        }
 
-        let n = cache_pages.max(8);
-        let frames = (0..n)
-            .map(|_| Frame { id: None, data: Box::new([0u8; PAGE_SIZE]), dirty: false, referenced: false })
-            .collect();
-        let mut pager = Pager {
+        let cache_pages = cache_pages.max(8);
+        let pager = Pager {
             db,
             wal,
             sync,
-            frames,
-            table: PageMap::with_capacity_and_hasher(n, Default::default()),
-            dirty_list: Vec::new(),
-            hand: 0,
-            header,
-            committed: header,
-            header_dirty: fresh,
-            poisoned: false,
+            busy_timeout,
+            dirty_limit: cache_pages,
+            cache: PageCache::new(cache_pages),
+            versions: RwLock::new(Versions::default()),
+            versioned: AtomicUsize::new(0),
+            read_state: (0..READER_SHARDS)
+                .map(|_| Mutex::new(ReadState { visible_lsn: 0, visible_header: header, readers: BTreeMap::new() }))
+                .collect(),
+            writer: Mutex::new(Some(WriterState {
+                wal: writer,
+                header,
+                written_lsn: 0,
+                checkpointed_lsn: 0,
+                frames_at_checkpoint: 0,
+            })),
+            writer_free: Condvar::new(),
+            sync_lock: Mutex::new(()),
+            sync_state: Mutex::new(SyncState { durable_lsn: 0, waiting: VecDeque::new() }),
+            poisoned: AtomicBool::new(false),
         };
         if fresh {
-            pager.commit()?; // nagłówek nowej bazy też idzie przez WAL – utworzenie jest atomowe
-        }
-        pager.checkpoint()?;
-
-        let len = pager.db.size()?;
-        if pager.header.page_count.saturating_mul(PAGE_SIZE as u64) > len {
-            return Err(Error::Corruption(format!(
-                "header claims {} pages but file has {} bytes",
-                pager.header.page_count, len
-            )));
+            // Nagłówek nowej bazy też idzie przez WAL – utworzenie jest atomowe.
+            let mut w = pager.begin()?;
+            w.header_dirty = true;
+            w.commit()?;
+            pager.checkpoint()?;
         }
         Ok(pager)
     }
 
-    pub fn header(&self) -> &Header {
-        &self.header
-    }
-
-    pub fn set_root(&mut self, root: PageId) {
-        self.header.root = root;
-        self.header_dirty = true;
-    }
-
-    fn check_id(&self, id: PageId) -> Result<()> {
-        if id == 0 || id >= self.header.page_count {
-            return Err(Error::Corruption(format!(
-                "page reference {id} out of range (page count {})",
-                self.header.page_count
-            )));
-        }
-        Ok(())
+    fn poison(&self) {
+        self.poisoned.store(true, Ordering::SeqCst);
     }
 
     fn check_poisoned(&self) -> Result<()> {
-        if self.poisoned {
+        if self.poisoned.load(Ordering::SeqCst) {
             return Err(Error::Io(io::Error::other(
                 "database is unusable after an earlier write failure; reopen it",
             )));
@@ -197,38 +357,465 @@ impl Pager {
         Ok(())
     }
 
-    fn mark_dirty(&mut self, i: usize) {
-        if !self.frames[i].dirty {
-            self.frames[i].dirty = true;
-            self.dirty_list.push(i);
+    // ---------------------------------------------------------------- odczyt
+
+    /// Rejestruje czytelnika i zwraca jego snapshot (stan ostatniego widocznego commitu).
+    pub fn snapshot(&self) -> Snapshot<'_> {
+        let shard = reader_shard();
+        // Odczyt stanu widocznego i rejestracja pod tą samą blokadą: checkpoint (który blokuje
+        // wszystkie części) albo widzi tego czytelnika, albo czytelnik widzi już nowy stan.
+        let mut rs = lock(&self.read_state[shard]);
+        let (lsn, header) = (rs.visible_lsn, rs.visible_header);
+        *rs.readers.entry(lsn).or_insert(0) += 1;
+        Snapshot { pager: self, lsn, header, shard }
+    }
+
+    fn unregister(&self, lsn: u64, shard: usize) {
+        let mut rs = lock(&self.read_state[shard]);
+        if let Some(n) = rs.readers.get_mut(&lsn) {
+            *n -= 1;
+            if *n == 0 {
+                rs.readers.remove(&lsn);
+            }
         }
     }
 
-    /// Strona do odczytu.
-    pub fn read(&mut self, id: PageId) -> Result<&PageBuf> {
-        self.check_id(id)?;
-        let i = self.frame_for(id, true)?;
-        Ok(&self.frames[i].data)
+    /// Wersja strony widoczna w snapshocie `lsn`.
+    fn get_page(&self, id: PageId, lsn: u64) -> Result<Arc<PageBuf>> {
+        if self.versioned.load(Ordering::Acquire) == 0 {
+            return self.load_from_db(id);
+        }
+        let v = self.versions.read().unwrap_or_else(|e| e.into_inner());
+        let Some((vlsn, off)) = v.lookup(id, lsn) else {
+            drop(v);
+            return self.load_from_db(id);
+        };
+        if let Some(p) = self.cache.get((id, vlsn)) {
+            return Ok(p);
+        }
+        let mut buf = Box::new([0u8; PAGE_SIZE]);
+        // Czytamy pod blokadą odczytu indeksu: reset WAL (pod blokadą zapisu) nie może
+        // w tym czasie nadpisać ramki.
+        wal::read_page(&*self.wal, off, &mut buf)?;
+        drop(v);
+        self.finish_load(id, vlsn, buf)
     }
 
-    /// Strona do zmiany w miejscu: wczytana (jeśli trzeba) i oznaczona jako brudna.
-    pub fn write(&mut self, id: PageId) -> Result<&mut PageBuf> {
-        self.check_id(id)?;
-        let i = self.frame_for(id, true)?;
-        self.mark_dirty(i);
-        Ok(&mut self.frames[i].data)
+    fn load_from_db(&self, id: PageId) -> Result<Arc<PageBuf>> {
+        if let Some(p) = self.cache.get((id, 0)) {
+            return Ok(p);
+        }
+        let mut buf = Box::new([0u8; PAGE_SIZE]);
+        self.db.read_at(&mut buf[..], id * PAGE_SIZE as u64)?;
+        self.finish_load(id, 0, buf)
     }
 
-    /// Strona do całkowitego nadpisania: jeśli nie ma jej w cache, nie jest czytana z dysku.
-    pub fn overwrite(&mut self, id: PageId) -> Result<&mut PageBuf> {
-        self.check_id(id)?;
-        let i = self.frame_for(id, false)?;
-        self.mark_dirty(i);
-        Ok(&mut self.frames[i].data)
+    fn finish_load(&self, id: PageId, vlsn: u64, buf: Box<PageBuf>) -> Result<Arc<PageBuf>> {
+        if !verify(&buf, id) {
+            return Err(Error::Corruption(format!("checksum mismatch on page {id}")));
+        }
+        let page: Arc<PageBuf> = Arc::from(buf);
+        self.cache.insert((id, vlsn), page.clone());
+        Ok(page)
+    }
+
+    // ---------------------------------------------------------------- zapis
+
+    /// Rozpoczyna transakcję pisarza; czeka na poprzedniego do `busy_timeout`.
+    pub fn begin(&self) -> Result<WriteView<'_>> {
+        let deadline = Instant::now().checked_add(self.busy_timeout);
+        let mut slot = lock(&self.writer);
+        let st = loop {
+            if let Some(st) = slot.take() {
+                break st;
+            }
+            slot = match deadline {
+                None => self.writer_free.wait(slot).unwrap_or_else(|e| e.into_inner()),
+                Some(d) => {
+                    let now = Instant::now();
+                    if now >= d {
+                        return Err(Error::Busy);
+                    }
+                    self.writer_free.wait_timeout(slot, d - now).unwrap_or_else(|e| e.into_inner()).0
+                }
+            };
+        };
+        drop(slot);
+        let view = WriteView {
+            pager: self,
+            header: st.header,
+            base_lsn: st.written_lsn,
+            st: Some(st),
+            dirty: PageMap::default(),
+            header_dirty: false,
+            last: None,
+        };
+        self.check_poisoned()?; // przy błędzie `view` oddaje stan pisarza w Drop
+        Ok(view)
+    }
+
+    fn release(&self, st: WriterState) {
+        *lock(&self.writer) = Some(st);
+        self.writer_free.notify_one();
+    }
+
+    /// Dodaje zatwierdzone ramki do indeksu wersji.
+    fn publish(&self, frames: &[FrameRef]) {
+        let mut v = self.versions.write().unwrap_or_else(|e| e.into_inner());
+        for f in frames {
+            v.pages.entry(f.page).or_default().push((f.lsn, f.off));
+        }
+        self.versioned.store(v.pages.len(), Ordering::Release);
+    }
+
+    fn set_visible(&self, lsn: u64, header: Header) {
+        for part in &self.read_state {
+            let mut rs = lock(part);
+            if lsn > rs.visible_lsn {
+                rs.visible_lsn = lsn;
+                rs.visible_header = header;
+            }
+        }
+    }
+
+    /// Group commit: czeka, aż commit `lsn` będzie trwały. Pierwszy czekający robi fsync,
+    /// który obejmuje też commity innych wątków zapisane przed nim.
+    fn sync_to(&self, lsn: u64) -> Result<()> {
+        if lock(&self.sync_state).durable_lsn >= lsn {
+            return Ok(());
+        }
+        let _g = lock(&self.sync_lock);
+        let target = {
+            let s = lock(&self.sync_state);
+            if s.durable_lsn >= lsn {
+                return Ok(()); // ktoś inny zrobił fsync za nas
+            }
+            s.waiting.back().map_or(lsn, |w| w.0)
+        };
+        if let Err(e) = self.wal.sync() {
+            self.poison();
+            return Err(e.into());
+        }
+        self.mark_durable(target);
+        Ok(())
+    }
+
+    /// Commity do `target` są trwałe: stają się widoczne dla nowych czytelników.
+    fn mark_durable(&self, target: u64) {
+        let last = {
+            let mut s = lock(&self.sync_state);
+            s.durable_lsn = s.durable_lsn.max(target);
+            let mut last = None;
+            while s.waiting.front().is_some_and(|w| w.0 <= target) {
+                last = s.waiting.pop_front();
+            }
+            last
+        };
+        if let Some((lsn, header)) = last {
+            self.set_visible(lsn, header);
+        }
+    }
+
+    /// Jawny checkpoint (czeka na pisarza jak `begin`).
+    pub fn checkpoint(&self) -> Result<()> {
+        let mut w = self.begin()?;
+        let mut st = w.st.take().expect("fresh write view has writer state");
+        drop(w);
+        let result = self.checkpoint_locked(&mut st);
+        self.release(st);
+        result
+    }
+
+    fn checkpoint_locked(&self, st: &mut WriterState) -> Result<()> {
+        self.check_poisoned()?;
+        if st.wal.committed_frames() == 0 {
+            return Ok(());
+        }
+        let result = self.checkpoint_inner(st);
+        if result.is_err() {
+            self.poison();
+        }
+        result
+    }
+
+    fn checkpoint_inner(&self, st: &mut WriterState) -> Result<()> {
+        // 1. Cały WAL trwały (w trybie Normal commit nie robił fsync) i wszystko widoczne.
+        {
+            let _g = lock(&self.sync_lock);
+            self.wal.sync()?;
+            self.mark_durable(st.written_lsn);
+        }
+        // 2. Granica: kopiujemy tylko wersje widoczne dla najstarszego czytelnika.
+        let limit = {
+            // Wszystkie części naraz (zawsze w tej samej kolejności – bez zakleszczeń).
+            let parts: Vec<_> = self.read_state.iter().map(lock).collect();
+            let oldest = parts.iter().filter_map(|rs| rs.readers.keys().next().copied()).min();
+            oldest.unwrap_or(u64::MAX).min(st.written_lsn)
+        };
+        let (mut todo, complete) = {
+            let v = self.versions.read().unwrap_or_else(|e| e.into_inner());
+            let mut todo = Vec::new();
+            let mut complete = true;
+            for (&id, vers) in &v.pages {
+                complete &= vers.last().is_some_and(|&(l, _)| l <= limit);
+                if let Some((lsn, off)) = v.lookup(id, limit)
+                    && lsn > st.checkpointed_lsn
+                {
+                    todo.push((id, lsn, off));
+                }
+            }
+            (todo, complete)
+        };
+        // 3. Kopiowanie do pliku bazy (kolejno po numerach stron), potem fsync bazy.
+        todo.sort_unstable();
+        let mut buf = Box::new([0u8; PAGE_SIZE]);
+        for (id, lsn, off) in todo {
+            match self.cache.get((id, lsn)) {
+                Some(page) => self.db.write_at(&page[..], id * PAGE_SIZE as u64)?,
+                None => {
+                    wal::read_page(&*self.wal, off, &mut buf)?;
+                    self.db.write_at(&buf[..], id * PAGE_SIZE as u64)?;
+                }
+            }
+            self.cache.remove((id, 0)); // stara wersja z pliku bazy jest nieaktualna
+        }
+        self.db.sync()?;
+        st.checkpointed_lsn = limit;
+        // 4. Reset WAL – tylko gdy skopiowano wszystko (każdy czytelnik widzi to, co plik bazy).
+        if complete {
+            {
+                let mut v = self.versions.write().unwrap_or_else(|e| e.into_inner());
+                v.pages.clear();
+                self.versioned.store(0, Ordering::Release);
+            }
+            st.wal.reset(&*self.wal)?;
+            st.frames_at_checkpoint = 0;
+        } else {
+            st.frames_at_checkpoint = st.wal.committed_frames();
+        }
+        Ok(())
+    }
+}
+
+/// Zarejestrowany snapshot czytelnika. Dopóki istnieje, checkpoint nie nadpisze stron,
+/// które widzi. Wyrejestrowuje się w `Drop`.
+pub(crate) struct Snapshot<'a> {
+    pager: &'a Pager,
+    lsn: u64,
+    header: Header,
+    /// Część rejestru, w której jest zapisany.
+    shard: usize,
+}
+
+impl<'a> Snapshot<'a> {
+    /// Lekki widok do czytania stron (bez rejestracji – snapshot musi żyć dłużej niż widok).
+    pub fn view(&self) -> View<'a> {
+        View { pager: self.pager, lsn: self.lsn, header: self.header, last: None }
+    }
+}
+
+impl Clone for Snapshot<'_> {
+    fn clone(&self) -> Self {
+        *lock(&self.pager.read_state[self.shard]).readers.entry(self.lsn).or_insert(0) += 1;
+        Snapshot { pager: self.pager, lsn: self.lsn, header: self.header, shard: self.shard }
+    }
+}
+
+impl Drop for Snapshot<'_> {
+    fn drop(&mut self) {
+        self.pager.unregister(self.lsn, self.shard);
+    }
+}
+
+/// Widok stron w snapshocie.
+pub(crate) struct View<'a> {
+    pager: &'a Pager,
+    lsn: u64,
+    header: Header,
+    /// Ostatnio czytana strona – referencja z `read` wskazuje tutaj.
+    last: Option<Arc<PageBuf>>,
+}
+
+impl PageRead for View<'_> {
+    fn read(&mut self, id: PageId) -> Result<&PageBuf> {
+        check_id(id, &self.header)?;
+        let page = self.pager.get_page(id, self.lsn)?;
+        Ok(&**self.last.insert(page))
+    }
+
+    fn header(&self) -> &Header {
+        &self.header
+    }
+}
+
+/// Transakcja pisarza: prywatne kopie zmienionych stron + własny nagłówek.
+/// Porzucona bez `commit` wycofuje się i oddaje stan pisarza.
+pub(crate) struct WriteView<'a> {
+    pager: &'a Pager,
+    st: Option<WriterState>,
+    dirty: PageMap<Box<PageBuf>>,
+    header: Header,
+    header_dirty: bool,
+    /// Snapshot, na którym transakcja pracuje (ostatni zapisany commit).
+    base_lsn: u64,
+    last: Option<Arc<PageBuf>>,
+}
+
+impl WriteView<'_> {
+    fn st(&mut self) -> &mut WriterState {
+        self.st.as_mut().expect("write transaction already finished")
+    }
+
+    /// Dodaje prywatną stronę; gdy jest ich za dużo, najpierw wypycha wszystkie do WAL.
+    fn insert_dirty(&mut self, id: PageId, buf: Box<PageBuf>) -> Result<()> {
+        if self.dirty.len() >= self.pager.dirty_limit {
+            self.spill()?;
+        }
+        self.dirty.insert(id, buf);
+        Ok(())
+    }
+
+    /// Prywatne strony do WAL jako ramki bez znacznika commitu.
+    fn spill(&mut self) -> Result<()> {
+        let mut pages: Vec<(PageId, Box<PageBuf>)> = self.dirty.drain().collect();
+        pages.sort_unstable_by_key(|p| p.0);
+        for (id, buf) in &mut pages {
+            seal(buf, *id);
+        }
+        let refs: Vec<(PageId, &PageBuf)> = pages.iter().map(|(id, b)| (*id, &**b)).collect();
+        let wal = &*self.pager.wal;
+        self.st.as_mut().expect("active").wal.append(wal, &refs, false)?;
+        Ok(())
+    }
+
+    /// Zatwierdza transakcję: WAL → indeks wersji → widoczność (od razu w `Normal`,
+    /// po fsync w `Full`). Przy błędzie transakcja jest wycofana.
+    pub fn commit(mut self) -> Result<()> {
+        let mut st = self.st.take().expect("write transaction already finished");
+        let pager = self.pager;
+        match self.commit_inner(&mut st) {
+            Err(e) => {
+                st.wal.rollback();
+                pager.release(st);
+                Err(e)
+            }
+            Ok(None) => {
+                pager.release(st);
+                Ok(())
+            }
+            Ok(Some(lsn)) => {
+                let due = st.wal.committed_frames().saturating_sub(st.frames_at_checkpoint) >= CHECKPOINT_FRAMES;
+                let checkpoint = if due { pager.checkpoint_locked(&mut st) } else { Ok(()) };
+                pager.release(st); // następny pisarz może zaczynać, zanim zrobimy fsync
+                checkpoint?;
+                if pager.sync == SyncMode::Full {
+                    pager.sync_to(lsn)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Zapis do WAL i publikacja wersji. `None` = transakcja niczego nie zmieniła.
+    fn commit_inner(&mut self, st: &mut WriterState) -> Result<Option<u64>> {
+        let pager = self.pager;
+        pager.check_poisoned()?;
+        if self.dirty.is_empty() && !self.header_dirty && st.wal.pending.is_empty() {
+            return Ok(None);
+        }
+        let mut pages: Vec<(PageId, Box<PageBuf>)> = self.dirty.drain().collect();
+        pages.sort_unstable_by_key(|p| p.0);
+        for (id, buf) in &mut pages {
+            seal(buf, *id);
+        }
+        // Znacznik commitu musi być na jakiejś ramce: gdy wszystkie strony zostały wcześniej
+        // wypchnięte do WAL, commit niesie ramka nagłówka.
+        let with_header = self.header_dirty || pages.is_empty();
+        let mut header = self.header;
+        let mut header_buf = Box::new([0u8; PAGE_SIZE]);
+        if with_header {
+            header.change_counter += 1;
+            header.encode(&mut header_buf);
+        }
+        let mut refs: Vec<(PageId, &PageBuf)> = pages.iter().map(|(id, b)| (*id, &**b)).collect();
+        if with_header {
+            refs.push((0, &header_buf));
+        }
+        let frames = st.wal.append(&*pager.wal, &refs, true)?;
+        let commit_lsn = frames.last().expect("commit has frames").lsn;
+        pager.publish(&frames);
+        // Zatwierdzone strony od razu do cache (bez ponownego czytania z WAL).
+        let lsn_of: PageMap<u64> = frames.iter().map(|f| (f.page, f.lsn)).collect();
+        for (id, buf) in pages {
+            if let Some(&lsn) = lsn_of.get(&id) {
+                pager.cache.insert((id, lsn), Arc::from(buf));
+            }
+        }
+        st.header = header;
+        st.written_lsn = commit_lsn;
+        match pager.sync {
+            SyncMode::Normal => pager.set_visible(commit_lsn, header),
+            SyncMode::Full => lock(&pager.sync_state).waiting.push_back((commit_lsn, header)),
+        }
+        Ok(Some(commit_lsn))
+    }
+}
+
+impl Drop for WriteView<'_> {
+    fn drop(&mut self) {
+        if let Some(mut st) = self.st.take() {
+            st.wal.rollback(); // wypchnięte, niezatwierdzone ramki zostaną nadpisane
+            self.pager.release(st);
+        }
+    }
+}
+
+impl PageRead for WriteView<'_> {
+    fn read(&mut self, id: PageId) -> Result<&PageBuf> {
+        check_id(id, &self.header)?;
+        if self.dirty.contains_key(&id) {
+            return Ok(&self.dirty[&id]);
+        }
+        if let Some(f) = self.st().wal.pending.get(&id).copied() {
+            // Strona tej transakcji wypchnięta wcześniej do WAL – wraca do prywatnych.
+            let mut buf = Box::new([0u8; PAGE_SIZE]);
+            wal::read_page(&*self.pager.wal, f.off, &mut buf)?;
+            if !verify(&buf, id) {
+                return Err(Error::Corruption(format!("checksum mismatch on page {id}")));
+            }
+            self.insert_dirty(id, buf)?;
+            return Ok(&self.dirty[&id]);
+        }
+        let page = self.pager.get_page(id, self.base_lsn)?;
+        Ok(&**self.last.insert(page))
+    }
+
+    fn header(&self) -> &Header {
+        &self.header
+    }
+}
+
+impl PageWrite for WriteView<'_> {
+    fn write(&mut self, id: PageId) -> Result<&mut PageBuf> {
+        if !self.dirty.contains_key(&id) {
+            let copy = Box::new(*self.read(id)?);
+            if !self.dirty.contains_key(&id) {
+                self.insert_dirty(id, copy)?;
+            }
+        }
+        Ok(self.dirty.get_mut(&id).expect("page was just made private"))
+    }
+
+    fn overwrite(&mut self, id: PageId) -> Result<&mut PageBuf> {
+        check_id(id, &self.header)?;
+        if !self.dirty.contains_key(&id) {
+            self.insert_dirty(id, Box::new([0u8; PAGE_SIZE]))?;
+        }
+        Ok(self.dirty.get_mut(&id).expect("page was just made private"))
     }
 
     /// Przydziela stronę: najpierw z listy wolnych, w ostateczności rozszerza plik.
-    pub fn allocate(&mut self) -> Result<PageId> {
+    fn allocate(&mut self) -> Result<PageId> {
         let id = if self.header.freelist_head != 0 {
             let id = self.header.freelist_head;
             let buf = self.read(id)?;
@@ -249,7 +836,7 @@ impl Pager {
 
     /// Oddaje stronę na listę wolnych. Zawartość jest zerowana, żeby usunięte dane
     /// nie zostawały w pliku.
-    pub fn free(&mut self, id: PageId) -> Result<()> {
+    fn free(&mut self, id: PageId) -> Result<()> {
         let head = self.header.freelist_head;
         let buf = self.overwrite(id)?;
         buf.fill(0);
@@ -260,185 +847,8 @@ impl Pager {
         Ok(())
     }
 
-    /// Wszystkie strony z listy wolnych (do sprawdzania integralności).
-    pub fn freelist_pages(&mut self) -> Result<Vec<PageId>> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let mut id = self.header.freelist_head;
-        while id != 0 {
-            if !seen.insert(id) {
-                return Err(Error::Corruption(format!("cycle in free list at page {id}")));
-            }
-            let buf = self.read(id)?;
-            if buf[OFF_TYPE] != PageType::FreeList as u8 {
-                return Err(Error::Corruption(format!("page {id} on free list is not free")));
-            }
-            out.push(id);
-            id = get_u64(buf, 8);
-        }
-        Ok(out)
-    }
-
-    /// Zatwierdza bieżącą transakcję: brudne strony (+ nagłówek) do WAL, w trybie `Full` fsync.
-    /// Po błędzie wołający musi zrobić `rollback`.
-    pub fn commit(&mut self) -> Result<()> {
-        self.check_poisoned()?;
-        let mut dirty = std::mem::take(&mut self.dirty_list);
-        dirty.retain(|&i| self.frames[i].dirty);
-        dirty.sort_unstable_by_key(|&i| self.frames[i].id);
-        dirty.dedup();
-        if dirty.is_empty() && !self.header_dirty && !self.wal.has_pending() {
-            return Ok(()); // transakcja tylko czytała
-        }
-        for &i in &dirty {
-            let f = &mut self.frames[i];
-            seal(&mut f.data, f.id.expect("dirty frame without page id"));
-        }
-        // Znacznik commitu musi być na jakiejś ramce: gdy nie ma brudnych stron (wszystko
-        // zostało wcześniej wypchnięte do WAL), commit niesie ramka nagłówka.
-        let with_header = self.header_dirty || dirty.is_empty();
-        let mut header_buf = Box::new([0u8; PAGE_SIZE]);
-        let mut header = self.header;
-        if with_header {
-            header.change_counter += 1;
-            header.encode(&mut header_buf);
-        }
-        let mut pages: Vec<(PageId, &PageBuf)> =
-            dirty.iter().map(|&i| (self.frames[i].id.unwrap(), &*self.frames[i].data)).collect();
-        if with_header {
-            pages.push((0, &header_buf));
-        }
-        let written = self.wal.append(&pages, true);
-        let result = match (written, self.sync) {
-            (Ok(()), SyncMode::Full) => self.wal.sync(),
-            (r, _) => r,
-        };
-        if let Err(e) = result {
-            // Nie wiemy, co dotarło na dysk – nie ryzykujemy dalszych zapisów.
-            self.poisoned = true;
-            self.dirty_list = dirty;
-            return Err(e);
-        }
-        self.wal.mark_committed();
-        for &i in &dirty {
-            self.frames[i].dirty = false;
-        }
-        self.header = header;
-        self.committed = header;
-        self.header_dirty = false;
-        if self.wal.committed_frames() >= CHECKPOINT_FRAMES {
-            self.checkpoint()?;
-        }
-        Ok(())
-    }
-
-    /// Wycofuje bieżącą transakcję: brudne ramki znikają z cache, nagłówek wraca do stanu
-    /// z ostatniego commitu, niezatwierdzone ramki w WAL zostaną nadpisane.
-    pub fn rollback(&mut self) {
-        for f in &mut self.frames {
-            if f.dirty {
-                if let Some(id) = f.id.take() {
-                    self.table.remove(&id);
-                }
-                f.dirty = false;
-                f.referenced = false;
-            }
-        }
-        self.dirty_list.clear();
-        self.wal.rollback();
-        self.header = self.committed;
-        self.header_dirty = false;
-    }
-
-    /// Kopiuje zatwierdzone strony z WAL do pliku bazy i czyści WAL.
-    /// Wolno wołać tylko poza transakcją (bez brudnych stron).
-    pub fn checkpoint(&mut self) -> Result<()> {
-        self.check_poisoned()?;
-        debug_assert!(self.frames.iter().all(|f| !f.dirty), "checkpoint inside a transaction");
-        if self.wal.committed_frames() == 0 {
-            return Ok(());
-        }
-        let result = self.checkpoint_inner();
-        if result.is_err() {
-            self.poisoned = true;
-        }
-        result
-    }
-
-    fn checkpoint_inner(&mut self) -> Result<()> {
-        // Najpierw WAL musi być trwały (w trybie Normal commit nie robił fsync): po awarii
-        // w trakcie kopiowania plik bazy jest częściowo nowy i tylko WAL pozwala to dokończyć.
-        self.wal.sync()?;
-        let mut buf = Box::new([0u8; PAGE_SIZE]);
-        for (id, off) in self.wal.committed_pages() {
-            // Czysta ramka w cache = dokładnie zatwierdzona wersja; oszczędzamy odczyt z WAL.
-            let data: &PageBuf = match self.table.get(&id) {
-                Some(&i) => &self.frames[i].data,
-                None => {
-                    self.wal.read_page(off, &mut buf)?;
-                    &buf
-                }
-            };
-            self.db.write_at(&data[..], id * PAGE_SIZE as u64)?;
-        }
-        self.db.sync()?;
-        self.wal.reset()
-    }
-
-    fn frame_for(&mut self, id: PageId, load: bool) -> Result<usize> {
-        if let Some(&i) = self.table.get(&id) {
-            self.frames[i].referenced = true;
-            return Ok(i);
-        }
-        let i = self.victim()?;
-        let f = &mut self.frames[i];
-        let mut uncommitted = false;
-        if load {
-            match self.wal.lookup(id) {
-                Some((off, pending)) => {
-                    self.wal.read_page(off, &mut f.data)?;
-                    uncommitted = pending;
-                }
-                None => self.db.read_at(&mut f.data[..], id * PAGE_SIZE as u64)?,
-            }
-            if !verify(&f.data, id) {
-                return Err(Error::Corruption(format!("checksum mismatch on page {id}")));
-            }
-        } else {
-            f.data.fill(0);
-        }
-        f.id = Some(id);
-        f.dirty = false;
-        f.referenced = true;
-        self.table.insert(id, i);
-        if uncommitted {
-            // Wersja z tej samej, jeszcze otwartej transakcji: przy rollbacku musi zniknąć.
-            self.mark_dirty(i);
-        }
-        Ok(i)
-    }
-
-    /// CLOCK: wskazówka obiega ramki; ramka z ustawionym bitem „referenced” dostaje
-    /// drugą szansę, pierwsza bez niego jest wyrzucana. Brudna (niezatwierdzona) strona
-    /// trafia przy tym do WAL jako ramka bez znacznika commitu.
-    fn victim(&mut self) -> Result<usize> {
-        loop {
-            let i = self.hand;
-            self.hand = (self.hand + 1) % self.frames.len();
-            let f = &mut self.frames[i];
-            let Some(id) = f.id else { return Ok(i) };
-            if f.referenced {
-                f.referenced = false;
-                continue;
-            }
-            if f.dirty {
-                seal(&mut f.data, id);
-                self.wal.append(&[(id, &f.data)], false)?;
-                f.dirty = false;
-            }
-            self.table.remove(&id);
-            f.id = None;
-            return Ok(i);
-        }
+    fn set_root(&mut self, root: PageId) {
+        self.header.root = root;
+        self.header_dirty = true;
     }
 }
