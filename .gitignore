@@ -1,0 +1,79 @@
+# =============================================================================
+# Jadeite – pliki, które NIE trafiają do repozytorium
+# Zasada: commitujemy źródła i konfigurację projektu, nie commitujemy tego,
+# co da się odtworzyć (wyniki kompilacji), ani rzeczy prywatnych/lokalnych.
+# =============================================================================
+
+# --- Rust / Cargo -------------------------------------------------------------
+# Wyniki kompilacji (odpowiednik target/ w Mavenie). Także w podkatalogach (core/ od fazy 9).
+target/
+# Kopie zapasowe tworzone przez rustfmt
+**/*.rs.bk
+# Dane profilowania / pokrycia kodu
+*.profraw
+*.profdata
+# UWAGA: Cargo.lock JEST commitowany – przypina dokładne wersje zależności,
+# żeby testy i benchmarki były powtarzalne (jak lockfile w Gradle).
+
+# --- Fuzzing (cargo-fuzz) -----------------------------------------------------
+# Kod fuzzerów (fuzz/fuzz_targets) commitujemy, wyniki ich pracy nie.
+fuzz/target/
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/coverage/
+
+# --- Pliki bazy danych --------------------------------------------------------
+# Bazy tworzone lokalnie przy eksperymentach (testy i bench używają katalogu tymczasowego systemu).
+*.jdt
+# Przyszłe pliki pomocnicze bazy (WAL, pliki tymczasowe, blokady) – faza 3+
+*.jdt-*
+*.wal
+*.lock
+!Cargo.lock
+
+# --- Profilowanie i benchmarki ------------------------------------------------
+perf.data
+perf.data.old
+flamegraph.svg
+*.trace/
+criterion/
+
+# --- Java (część JDBC, faza 9) ------------------------------------------------
+*.class
+*.log
+hs_err_pid*.log
+.gradle/
+build/
+out/
+!gradle/wrapper/gradle-wrapper.jar
+# Natywne biblioteki budowane lokalnie (w JAR-ze trafiają przez proces budowania)
+*.dylib
+*.so
+*.dll
+
+# --- IDE ----------------------------------------------------------------------
+# IntelliJ / RustRover – ustawienia osobiste (układ okien, ścieżki lokalne)
+.idea/
+*.iml
+*.iws
+*.ipr
+# VS Code
+.vscode/
+# Eclipse
+.classpath
+.project
+.settings/
+
+# --- System operacyjny --------------------------------------------------------
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+
+# --- Sekrety i pliki lokalne --------------------------------------------------
+.env
+.env.*
+*.pem
+*.key
+# Lokalne ustawienia Claude Code (CLAUDE.md commitujemy – to dokumentacja projektu)
+.claude/settings.local.json
