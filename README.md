@@ -4,7 +4,7 @@ Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
 z dostępem z Javy (JDBC). Stan: **faza 1–2 z 9** – trwały magazyn klucz–wartość na B+drzewie.
 
 ```bash
-cargo test --release                      # 11 testów
+cargo test --release                      # 16 testów
 cargo run --release --example bench       # benchmark na 1 mln kluczy
 ```
 
@@ -12,22 +12,22 @@ cargo run --release --example bench       # benchmark na 1 mln kluczy
 
 | Obszar | Szczegóły |
 |---|---|
-| Format pliku | strony 4 KiB, nagłówek z magic/wersją, lista wolnych stron |
+| Format pliku | strony 4 KiB, nagłówek z magic/wersją, lista wolnych stron; węzły jako strony slotowe (wyszukiwanie binarne, zmiany w miejscu) |
 | Integralność | CRC32C (sprzętowe) na każdej stronie, zasiane numerem strony – wykrywa też zapis pod zły adres |
 | Cache | buffer pool z algorytmem CLOCK, rozmiar konfigurowalny |
 | B+drzewo | insert/get/delete, zakresy, prefiksy, iterator |
-| Wydajność | zero-copy przy schodzeniu po drzewie, suffix truncation separatorów, podział 100/0 dla rosnących kluczy (99% wypełnienia) |
+| Wydajność | zero-copy przy schodzeniu po drzewie, wyszukiwanie binarne, insert/usuwanie w miejscu bez przebudowy strony, suffix truncation separatorów, podział 100/0 dla rosnących kluczy (99% wypełnienia) |
 | Miejsce na dysku | puste strony wracają na listę wolnych i są używane ponownie; zwolnione strony są zerowane |
 | Bezpieczeństwo | blokada pliku na wyłączność, dekodowanie stron odporne na uszkodzenia (błąd, nigdy panika), `check_integrity()` |
 
-## Wyniki (1 mln kluczy 8 B, wartości 100 B, cache 128 MiB)
+## Wyniki (1 mln kluczy 8 B, wartości 100 B, cache 128 MiB, MacBook Air / Apple Silicon)
 
 | Operacja | op/s |
 |---|---|
-| insert sekwencyjny (z flush) | ~410 000 |
-| insert losowy (z flush) | ~230 000 |
-| get losowy | ~460 000 |
-| pełny skan | ~8 800 000 |
+| insert sekwencyjny (z flush) | ~2 300 000 |
+| insert losowy (z flush) | ~700 000 |
+| get losowy | ~1 450 000 |
+| pełny skan | ~16 600 000 |
 
 ## Ograniczenia tej fazy
 
@@ -35,7 +35,6 @@ cargo run --release --example bench       # benchmark na 1 mln kluczy
 - Jeden wątek, API przez `&mut self` → **faza 4 (MVCC)**.
 - Klucz ≤ 512 B, klucz + wartość ≤ 1000 B → strony przepełnienia (overflow) w kolejnym kroku.
 - Liście nie są scalane po usunięciach (puste są zwalniane, niedopełnione zostają).
-- W węzłach szukanie liniowe; tablica slotów z wyszukiwaniem binarnym przyspieszy `get`.
 
 ## Plan
 

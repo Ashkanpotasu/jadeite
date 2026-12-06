@@ -57,10 +57,11 @@ czas i awarie – jak TigerBeetle).
 
 ### Najbliższe zadania (w tej kolejności)
 
-1. **Tablica slotów w stronach + wyszukiwanie binarne** w węzłach (dziś wyszukiwanie liniowe).
-   To zmiana formatu – zrobić teraz, zanim format się utrwali. Zmierzyć przed i po (`bench`).
+1. ✅ **Tablica slotów w stronach + wyszukiwanie binarne** (format w wersji 2, grudzień 2026).
 2. **Strony przepełnienia (overflow)** dla dużych wartości (dziś klucz+wartość ≤ 1000 B).
 3. **Faza 3: WAL.** Bajty 8..16 nagłówka każdej strony są już zarezerwowane na LSN.
+4. (opcjonalnie) Iterator bez dekodowania całego liścia – pełny skan jest ~10% wolniejszy niż
+   przed slotami, bo `Node::decode` idzie przez sloty.
 
 ## Stan obecny (fazy 1–2)
 
@@ -87,7 +88,7 @@ db.check_integrity()  // -> TreeStats; odpowiednik PRAGMA integrity_check
 Limity: `PAGE_SIZE = 4096`, `MAX_KEY_SIZE = 512`, `MAX_ENTRY_SIZE = 1000` (klucz + wartość).
 API przyjmuje `&mut self` (jeden wątek) – zmieni się w fazie 4.
 
-### Format pliku (wersja formatu 1)
+### Format pliku (wersja formatu 2)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4`). Liczby w little-endian.
@@ -97,17 +98,27 @@ Strona 0 – nagłówek:
 8  magic "JADEITE\0" | 16 wersja u32 | 20 rozmiar strony u32 | 24 liczba stron u64
 32 głowa listy wolnych u64 (0 = brak) | 40 korzeń u64 (0 = puste) | 48 licznik zmian u64
 ```
-Liść: `6` liczba komórek u16, `8..16` LSN (zarezerwowane), od `16` komórki
-`[len_klucza u16][len_wartości u16][klucz][wartość]`, posortowane.
-Węzeł wewnętrzny: `6` liczba kluczy u16, `8..16` LSN, `16` dziecko_0 u64, od `24` komórki
-`[len_klucza u16][klucz][dziecko u64]`. Dziecko `i` trzyma klucze z `[klucz[i-1], klucz[i])`.
+Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
+(zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
+Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
+strony i rosną w dół, ku slotom. Suma rozmiarów komórek + dziury = `4096 − początek obszaru`.
+Liść: sloty od `24`, komórka `[len_klucza u16][len_wartości u16][klucz][wartość]`.
+Węzeł wewnętrzny: `24` dziecko_0 u64, sloty od `32`, komórka `[len_klucza u16][dziecko u64][klucz]`.
+Dziecko `i` trzyma klucze z `[klucz[i-1], klucz[i])`.
 Strona wolna: `8` następna wolna u64.
 
 **Każda zmiana formatu = podbicie `FORMAT_VERSION` w `pager.rs` i aktualizacja tej sekcji.**
 
 ### Ważne cechy implementacji
-- Zero-copy przy schodzeniu po drzewie (`descend`, `raw_child`, `raw_leaf_get`) – pełne
-  dekodowanie węzła tylko przy modyfikacji. To dało ~6× przyspieszenie; nie cofać.
+- Zero-copy przy schodzeniu po drzewie (`descend`, `raw_child`, `raw_leaf_get`) z wyszukiwaniem
+  binarnym po slotach. To dało ~6× przyspieszenie; nie cofać.
+- Insert/nadpisanie/usunięcie w liściu robione **w miejscu** (`leaf_insert_in_place`, `delete`):
+  nowa komórka do wolnej przerwy + przesunięcie slotów. Dopiero gdy brak ciągłego miejsca,
+  węzeł jest dekodowany i przebudowany (kompaktowanie dziur) albo dzielony. Węzły wewnętrzne
+  zawsze przez decode/encode (zmieniają się rzadko). `encode` daje zwartą stronę bez dziur.
+- Usuwane/nadpisywane komórki są zerowane w miejscu (test `deleted_and_overwritten_values_do_not_remain_in_file`).
+- `check_integrity` sprawdza też układ stron (`check_layout`): komórki bez nakładania się,
+  zgodny licznik dziur.
 - Suffix truncation: separator w rodzicu = najkrótszy prefiks rozdzielający liście.
 - Dopisywanie rosnących kluczy do skrajnie prawego liścia → podział 100/0 (99% wypełnienia).
 - Brak wskaźników między liśćmi; iterator używa stosu ścieżki (ułatwia zwalnianie stron i przyszłe MVCC/COW).
@@ -119,15 +130,20 @@ Strona wolna: `8` następna wolna u64.
 ### Znane ograniczenia
 - **Brak WAL**: awaria w trakcie `flush()` może uszkodzić plik (wykryte przez sumy kontrolne, nie naprawione).
 - Jeden wątek; brak transakcji.
-- Wyszukiwanie liniowe w węzłach; brak stron przepełnienia; brak scalania stron.
+- Brak stron przepełnienia; brak scalania stron; iterator dekoduje cały liść naraz.
 
-### Wyniki bazowe (`cargo run --release --example bench`; 1 mln kluczy 8 B, wartości 100 B, cache 128 MiB)
-| Operacja | op/s |
-|---|---|
-| insert sekwencyjny (+flush) | ~410 000 |
-| insert losowy (+flush) | ~230 000 |
-| get losowy | ~460 000 |
-| pełny skan | ~8 800 000 |
+### Wyniki (`cargo run --release --example bench`; 1 mln kluczy 8 B, wartości 100 B, cache 128 MiB)
+Maszyna: MacBook Air właściciela (Apple Silicon). Wyniki są zaszumione (±10%) – porównania
+„przed/po” rób naprzemiennymi przebiegami obu wersji, po 5 razy, i bierz medianę.
+
+| Operacja | format 1 (liniowo) | format 2 (sloty) |
+|---|---|---|
+| insert sekwencyjny (+flush) | ~680 000 | ~2 300 000 |
+| insert losowy (+flush) | ~520 000 | ~700 000 |
+| get losowy | ~1 270 000 | ~1 450 000 |
+| pełny skan | ~18 500 000 | ~16 600 000 |
+
+Plik po 1 mln losowych kluczy: 156 → 161 MiB (+3%, koszt slotów 2 B/wpis).
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

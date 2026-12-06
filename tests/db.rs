@@ -275,3 +275,59 @@ fn second_instance_cannot_open_same_file() {
     drop(db);
     Db::open(&t.0).unwrap();
 }
+
+/// Częste nadpisywanie wartościami o różnej długości tworzy dziury w stronach,
+/// które potem muszą zostać skompaktowane. Model (BTreeMap) pilnuje poprawności.
+#[test]
+fn overwrites_with_changing_sizes_match_reference_model() {
+    let t = TempPath::new("overwrite");
+    let mut model = BTreeMap::new();
+    let mut rng = Rng(7);
+    let mut db = Db::open_with(&t.0, small_cache()).unwrap();
+    for step in 0..40_000 {
+        let key = format!("k{:03}", rng.below(300)).into_bytes();
+        if rng.below(8) == 0 {
+            assert_eq!(db.delete(&key).unwrap(), model.remove(&key).is_some());
+        } else {
+            let val = vec![rng.below(256) as u8; rng.below(300) as usize];
+            db.put(&key, &val).unwrap();
+            model.insert(key, val);
+        }
+        if step % 5_000 == 4_999 {
+            assert_eq!(db.check_integrity().unwrap().entries, model.len() as u64);
+            db.close().unwrap();
+            db = Db::open_with(&t.0, small_cache()).unwrap();
+        }
+    }
+    let all = collect(db.iter());
+    let expected: Vec<_> = model.into_iter().collect();
+    assert_eq!(all, expected);
+}
+
+/// Usunięte i nadpisane wartości nie mogą zostać w pliku (zerowanie komórek w miejscu).
+#[test]
+fn deleted_and_overwritten_values_do_not_remain_in_file() {
+    let t = TempPath::new("erase");
+    let secret_a = b"SECRET-A-must-be-erased".to_vec();
+    let secret_b = b"SECRET-B-must-be-erased".to_vec();
+    {
+        let mut db = Db::open(&t.0).unwrap();
+        for i in 0u32..200 {
+            db.put(&i.to_be_bytes(), b"filler").unwrap();
+        }
+        db.put(b"a", &secret_a).unwrap();
+        db.put(b"b", &secret_b).unwrap();
+        db.flush().unwrap();
+        db.delete(b"a").unwrap(); // usunięcie
+        db.put(b"b", b"short").unwrap(); // nadpisanie krótszą wartością
+        db.check_integrity().unwrap();
+        db.close().unwrap();
+    }
+    let bytes = std::fs::read(&t.0).unwrap();
+    for secret in [&secret_a, &secret_b] {
+        assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_slice()), "deleted data found in file");
+    }
+    let mut db = Db::open(&t.0).unwrap();
+    assert_eq!(db.get(b"a").unwrap(), None);
+    assert_eq!(db.get(b"b").unwrap(), Some(b"short".to_vec()));
+}

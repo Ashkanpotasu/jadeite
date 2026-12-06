@@ -27,7 +27,7 @@ use crate::error::{Error, Result};
 use crate::page::*;
 
 const MAGIC: &[u8; 8] = b"JADEITE\0";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Header {
@@ -195,6 +195,15 @@ impl Pager {
         self.check_id(id)?;
         let i = self.frame_for(id, true)?;
         Ok(&self.frames[i].data)
+    }
+
+    /// Strona do zmiany w miejscu: wczytana (jeśli trzeba) i oznaczona jako brudna.
+    pub fn write(&mut self, id: PageId) -> Result<&mut PageBuf> {
+        self.check_id(id)?;
+        let i = self.frame_for(id, true)?;
+        let f = &mut self.frames[i];
+        f.dirty = true;
+        Ok(&mut f.data)
     }
 
     /// Strona do całkowitego nadpisania: jeśli nie ma jej w cache, nie jest czytana z dysku.
