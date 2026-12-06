@@ -17,11 +17,20 @@ Wbudowana, plikowa baza danych w stylu H2/SQLite: **szybka, wydajna, bezpieczna*
 nowoczesnej bazy plikowej. Główne zastosowanie: **aplikacje Java**.
 
 ### Docelowe użycie (ważne dla faz 5 i 9)
-- Właściciel używa dziś **H2 z Flyway i Hibernate** – Jadeite ma to zastąpić bez bólu:
-  - SQL i typy zgodne z tym, czego oczekują Hibernate i Flyway (DDL, sekwencje/IDENTITY,
-    `information_schema`, `DatabaseMetaData` w JDBC, poziomy izolacji). Rozważyć tryb zgodności
-    z H2/PostgreSQL, żeby na start działały istniejące dialekty.
-  - Własny `JadeiteDialect` dla Hibernate 6+ i wsparcie bazy w Flyway (moduł `flyway-database-*`).
+- Właściciel używa dziś **H2 z Flyway i Hibernate** (lekka, wbudowana, bez osobnego serwera).
+  Jadeite **nie ma być kopią H2**, tylko „lepszą H2”. Decyzja (grudzień 2026):
+  - **Dialekt SQL bliski PostgreSQL**, bez trybów zgodności (`MODE=...` jak w H2). Zasada: tam, gdzie
+    zachowujemy się jak PostgreSQL – dokładnie tak samo (składnia, typy, semantyka NULL, kody
+    SQLState); czego nie wspieramy – czytelny błąd, nie ciche „prawie”. Powód: H2 w testach
+    najczęściej udaje PostgreSQL z produkcji, a jej tryby zgodności są niedokładne.
+  - Hibernate i Flyway to **klienci przez JDBC**, nie coś, co steruje projektem: zgodność to cienka
+    warstwa na górze (faza 5: SQL + `information_schema`; faza 9: JDBC z `DatabaseMetaData`,
+    `JadeiteDialect` dla Hibernate 6+, wtyczka bazy dla Flyway). Rdzeń (format, WAL, MVCC,
+    szyfrowanie) jest własny. Test akceptacyjny: aplikacja Spring Boot + Hibernate + Flyway
+    działa na Jadeite po zmianie URL-a JDBC. Na start sprawdzić, ile da `PostgreSQLDialect`.
+  - Przewagi nad H2, w które celujemy: odporność na awarie (testy przy każdym zapisie), stabilny
+    format z automatyczną migracją między wersjami (H2 1.4 → 2.x wymagało eksportu/importu),
+    szyfrowanie per strona, wektory/pełny tekst/JSON.
 - Gotowy produkt trafi do **Maven Central** (użytek publiczny): potrzebne będą groupId (np.
   `io.github.<login>`), licencja open source, podpisane artefakty (GPG), javadoc i sources JAR.
   Licencję i groupId ustalić z właścicielem przed fazą 9.
