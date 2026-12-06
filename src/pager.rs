@@ -27,7 +27,7 @@ use crate::error::{Error, Result};
 use crate::page::*;
 
 const MAGIC: &[u8; 8] = b"JADEITE\0";
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Header {

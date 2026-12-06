@@ -27,7 +27,7 @@ nowoczesnej bazy plikowej. Główne zastosowanie: **aplikacje Java**.
 | Typ obciążenia | **OLTP** (aplikacje: dużo małych odczytów/zapisów), docelowo hybryda z naciskiem na OLTP |
 | Rozszerzenie pliku | `.jdt` |
 | Sygnatura pliku | `b"JADEITE\0"` (8 bajtów, offset 8 w nagłówku) |
-| Zależności | Minimalne. Obecnie tylko `crc32c`. Każdą nową zależność uzasadnij. |
+| Zależności | Minimalne. Obecnie tylko `crc32c`. Każdą nową zależność uzasadnij. **Zawsze najnowsza wersja** (sprawdź `cargo search <nazwa>`; przy dodawaniu `cargo add`, przy okazji `cargo update`). Dotyczy też Javy (faza 9). |
 | IDE | Rust: VS Code + rust-analyzer lub RustRover. Część Java (faza 9): IntelliJ IDEA. |
 
 Docelowy układ repozytorium (od fazy 9; teraz projekt Rust jest w katalogu głównym):
@@ -58,7 +58,7 @@ czas i awarie – jak TigerBeetle).
 ### Najbliższe zadania (w tej kolejności)
 
 1. ✅ **Tablica slotów w stronach + wyszukiwanie binarne** (format w wersji 2, grudzień 2026).
-2. **Strony przepełnienia (overflow)** dla dużych wartości (dziś klucz+wartość ≤ 1000 B).
+2. ✅ **Strony przepełnienia (overflow)** – format w wersji 3, wartości do 1 GiB.
 3. **Faza 3: WAL.** Bajty 8..16 nagłówka każdej strony są już zarezerwowane na LSN.
 4. (opcjonalnie) Iterator bez dekodowania całego liścia – pełny skan jest ~10% wolniejszy niż
    przed slotami, bo `Node::decode` idzie przez sloty.
@@ -69,10 +69,11 @@ czas i awarie – jak TigerBeetle).
 | Plik | Odpowiedzialność |
 |---|---|
 | `src/lib.rs` | Publiczne API: `Db`, `Options` |
-| `src/error.rs` | `Error` (`Io`, `Corruption`, `KeyTooLarge`, `EntryTooLarge`, `Locked`), `Result` |
+| `src/error.rs` | `Error` (`Io`, `Corruption`, `KeyTooLarge`, `ValueTooLarge`, `Locked`), `Result` |
 | `src/page.rs` | Stałe stron, typy stron, CRC32C, helpery odczytu/zapisu liczb (little-endian) |
 | `src/pager.rs` | Plik + nagłówek + buffer pool (CLOCK) + lista wolnych stron + blokada pliku |
 | `src/btree.rs` | B+drzewo, iterator zakresowy, sprawdzanie integralności |
+| `src/overflow.rs` | Łańcuchy stron przepełnienia dla dużych wartości (zapis, odczyt, zwalnianie, walidacja) |
 | `tests/db.rs` | Testy integracyjne |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
 
@@ -85,13 +86,14 @@ db.flush()            // punkt trwałości (fsync)
 db.close()            // flush ze zwróceniem błędu; Drop też robi flush, ale ignoruje błąd
 db.check_integrity()  // -> TreeStats; odpowiednik PRAGMA integrity_check
 ```
-Limity: `PAGE_SIZE = 4096`, `MAX_KEY_SIZE = 512`, `MAX_ENTRY_SIZE = 1000` (klucz + wartość).
+Limity: `PAGE_SIZE = 4096`, `MAX_KEY_SIZE = 512`, `MAX_VALUE_SIZE = 1 GiB` (jak SQLite; decyzja
+właściciela, grudzień 2026). Pole długości to `u32`, więc limit można podnieść do 4 GiB bez zmiany formatu.
 API przyjmuje `&mut self` (jeden wątek) – zmieni się w fazie 4.
 
-### Format pliku (wersja formatu 2)
+### Format pliku (wersja formatu 3)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
-(`Header=1, Leaf=2, Internal=3, FreeList=4`). Liczby w little-endian.
+(`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5`). Liczby w little-endian.
 
 Strona 0 – nagłówek:
 ```
@@ -103,8 +105,13 @@ Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek 
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
 strony i rosną w dół, ku slotom. Suma rozmiarów komórek + dziury = `4096 − początek obszaru`.
 Liść: sloty od `24`, komórka `[len_klucza u16][len_wartości u16][klucz][wartość]`.
+Gdy klucz + wartość > 1000 B (`INLINE_LIMIT`), wartość idzie do łańcucha przepełnienia, a komórka
+ma postać `[len_klucza u16][0x8000 | 12][klucz][długość wartości u32][pierwsza strona u64]`
+(najwyższy bit pola długości = odwołanie).
 Węzeł wewnętrzny: `24` dziecko_0 u64, sloty od `32`, komórka `[len_klucza u16][dziecko u64][klucz]`.
 Dziecko `i` trzyma klucze z `[klucz[i-1], klucz[i])`.
+Strona przepełnienia: `6` bajty danych na stronie u16, `8..16` LSN, `16` następna strona u64
+(0 = koniec), od `24` dane (do 4072 B). Wszystkie strony łańcucha poza ostatnią są pełne.
 Strona wolna: `8` następna wolna u64.
 
 **Każda zmiana formatu = podbicie `FORMAT_VERSION` w `pager.rs` i aktualizacja tej sekcji.**
@@ -116,6 +123,14 @@ Strona wolna: `8` następna wolna u64.
   nowa komórka do wolnej przerwy + przesunięcie slotów. Dopiero gdy brak ciągłego miejsca,
   węzeł jest dekodowany i przebudowany (kompaktowanie dziur) albo dzielony. Węzły wewnętrzne
   zawsze przez decode/encode (zmieniają się rzadko). `encode` daje zwartą stronę bez dziur.
+- Wartości przepełnienia: `Payload<V>` = `Inline(V)` albo `Overflow { len, first }`. Przy wstawianiu
+  `V = &[u8]` (pożyczone od wołającego – bez kopii na stertę; kopia z `Vec` kosztowała ~4% insertu),
+  w zdekodowanym węźle `V = Vec<u8>`. `leaf_insert_in_place` robi jedno wyszukiwanie w liściu na
+  całą operację: zwalnia stary łańcuch, zapisuje nowy, wstawia komórkę.
+- Odczyt łańcucha sprawdza każdą stronę (typ, dokładna liczba bajtów, koniec łańcucha) i długość
+  z liścia względem rozmiaru pliku, zanim cokolwiek zaalokuje – uszkodzona długość nie wymusi
+  alokacji 1 GiB. `check_integrity` liczy strony łańcuchów (`TreeStats::overflow_pages`) i wykrywa
+  strony współdzielone przez dwie wartości.
 - Usuwane/nadpisywane komórki są zerowane w miejscu (test `deleted_and_overwritten_values_do_not_remain_in_file`).
 - `check_integrity` sprawdza też układ stron (`check_layout`): komórki bez nakładania się,
   zgodny licznik dziur.
@@ -130,11 +145,15 @@ Strona wolna: `8` następna wolna u64.
 ### Znane ograniczenia
 - **Brak WAL**: awaria w trakcie `flush()` może uszkodzić plik (wykryte przez sumy kontrolne, nie naprawione).
 - Jeden wątek; brak transakcji.
-- Brak stron przepełnienia; brak scalania stron; iterator dekoduje cały liść naraz.
+- Brak scalania stron; iterator dekoduje cały liść naraz.
+- Duża wartość jest w całości w pamięci (`Vec<u8>`); brak strumieniowego zapisu/odczytu (BLOB-y).
+- Strony przepełnienia idą przez buffer pool – zapis dużej wartości wypycha z cache strony drzewa.
 
 ### Wyniki (`cargo run --release --example bench`; 1 mln kluczy 8 B, wartości 100 B, cache 128 MiB)
 Maszyna: MacBook Air właściciela (Apple Silicon). Wyniki są zaszumione (±10%) – porównania
 „przed/po” rób naprzemiennymi przebiegami obu wersji, po 5 razy, i bierz medianę.
+
+Pomiary z różnych dni się różnią (temperatura, obciążenie) – porównuj tylko kolumny z jednej sesji.
 
 | Operacja | format 1 (liniowo) | format 2 (sloty) |
 |---|---|---|
@@ -142,6 +161,17 @@ Maszyna: MacBook Air właściciela (Apple Silicon). Wyniki są zaszumione (±10%
 | insert losowy (+flush) | ~520 000 | ~700 000 |
 | get losowy | ~1 270 000 | ~1 450 000 |
 | pełny skan | ~18 500 000 | ~16 600 000 |
+
+Druga sesja (format 2 vs 3 – przepełnienie, ta sama maszyna, naprzemiennie):
+
+| Operacja | format 2 | format 3 (overflow) |
+|---|---|---|
+| insert sekwencyjny (+flush) | ~2 630 000 | ~2 780 000 |
+| insert losowy (+flush) | ~753 000 | ~764 000 |
+| get losowy | ~1 655 000 | ~1 660 000 |
+| pełny skan | ~18 600 000 | ~18 670 000 |
+| insert 64 KiB (+flush) | – | ~17 600 op/s ≈ 1,1 GiB/s |
+| get 64 KiB (dane w cache) | – | ~264 000 op/s ≈ 16 GiB/s |
 
 Plik po 1 mln losowych kluczy: 156 → 161 MiB (+3%, koszt slotów 2 B/wpis).
 

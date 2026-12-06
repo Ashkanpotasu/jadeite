@@ -10,8 +10,8 @@ pub enum Error {
     Corruption(String),
     /// Klucz przekracza [`crate::MAX_KEY_SIZE`].
     KeyTooLarge { len: usize, max: usize },
-    /// Klucz + wartość przekraczają [`crate::MAX_ENTRY_SIZE`].
-    EntryTooLarge { len: usize, max: usize },
+    /// Wartość przekracza [`crate::MAX_VALUE_SIZE`].
+    ValueTooLarge { len: usize, max: usize },
     /// Plik jest już otwarty przez inny proces lub inną instancję `Db`.
     Locked,
 }
@@ -24,8 +24,8 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "I/O error: {e}"),
             Error::Corruption(msg) => write!(f, "database corruption: {msg}"),
             Error::KeyTooLarge { len, max } => write!(f, "key too large: {len} bytes (max {max})"),
-            Error::EntryTooLarge { len, max } => {
-                write!(f, "key + value too large: {len} bytes (max {max})")
+            Error::ValueTooLarge { len, max } => {
+                write!(f, "value too large: {len} bytes (max {max})")
             }
             Error::Locked => write!(f, "database file is locked by another instance"),
         }

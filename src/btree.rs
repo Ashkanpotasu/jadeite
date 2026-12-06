@@ -12,6 +12,7 @@
 //! 16 początek obszaru komórek u16 | 18 bajty w dziurach u16 | 20..24 zarezerwowane
 //!
 //! liść:     24 sloty u16 ...        komórka: [len_klucza u16][len_wartości u16][klucz][wartość]
+//!           duża wartość (overflow): [len_klucza u16][0x8000|12][klucz][długość u32][pierwsza strona u64]
 //! wewnętrzny: 24 dziecko_0 u64 | 32 sloty u16 ...  komórka: [len_klucza u16][dziecko u64][klucz]
 //!
 //! [nagłówek][slot0 slot1 ...]  ->  wolne  <-  [... komórka1][komórka0]
@@ -22,6 +23,10 @@
 //! Usunięcie lub skrócenie komórki zostawia dziurę (licznik „bajty w dziurach”). Gdy brakuje
 //! ciągłego miejsca, a z dziurami by się zmieściło, strona jest przebudowywana (kompaktowana).
 //! Bajty usuniętych komórek są zerowane – usunięte dane nie zostają w pliku.
+//!
+//! Wartość, która z kluczem przekracza [`INLINE_LIMIT`] bajtów, trafia do łańcucha stron
+//! przepełnienia (moduł `overflow`), a liść trzyma tylko odwołanie do niego. Najwyższy bit
+//! pola „długość wartości” oznacza takie odwołanie.
 //!
 //! Inne optymalizacje:
 //! * **suffix truncation** – separator w rodzicu to najkrótszy prefiks, który rozdziela
@@ -38,14 +43,22 @@ use std::collections::HashSet;
 use std::ops::Bound;
 
 use crate::error::{Error, Result};
+use crate::overflow;
 use crate::page::*;
 use crate::pager::Pager;
 
 /// Maksymalny rozmiar klucza w bajtach.
 pub const MAX_KEY_SIZE: usize = 512;
-/// Maksymalny łączny rozmiar klucza i wartości w bajtach
-/// (większe wartości obsłużą strony przepełnienia w kolejnej fazie).
-pub const MAX_ENTRY_SIZE: usize = 1000;
+/// Maksymalny rozmiar wartości w bajtach (1 GiB, jak domyślnie w SQLite).
+/// Wartość jest w całości trzymana w pamięci jako `Vec<u8>`.
+pub const MAX_VALUE_SIZE: usize = 1 << 30;
+/// Wpis (klucz + wartość) do tej wielkości leży w całości w liściu; większy dostaje
+/// strony przepełnienia. Gwarantuje co najmniej 4 wpisy na liść.
+const INLINE_LIMIT: usize = 1000;
+/// Bit w polu „długość wartości” oznaczający odwołanie do stron przepełnienia.
+const OVERFLOW_FLAG: u16 = 0x8000;
+/// Rozmiar odwołania w komórce: długość u32 + pierwsza strona u64.
+const OVERFLOW_REF: usize = 12;
 
 const OFF_NCELLS: usize = 6;
 const OFF_CONTENT: usize = 16;
@@ -60,13 +73,63 @@ const INT_CELL_HDR: usize = 10;
 
 #[derive(Debug)]
 enum Node {
-    Leaf { keys: Vec<Vec<u8>>, vals: Vec<Vec<u8>> },
+    Leaf { keys: Vec<Vec<u8>>, vals: Vec<Payload> },
     Internal { keys: Vec<Vec<u8>>, children: Vec<PageId> },
 }
 
+/// Wartość tak, jak leży w liściu: albo cała, albo odwołanie do łańcucha przepełnienia
+/// (jak kwit z szatni: liść trzyma numerek, płaszcz wisi gdzie indziej).
+///
+/// `V` to sposób trzymania bajtów: domyślnie własny `Vec<u8>`, a przy wstawianiu
+/// pożyczony `&[u8]` od wołającego – dzięki temu `put` nie kopiuje wartości na stertę.
+#[derive(Debug, Clone, PartialEq)]
+enum Payload<V = Vec<u8>> {
+    Inline(V),
+    Overflow { len: u32, first: PageId },
+}
+
+impl Payload<&[u8]> {
+    /// Kopia z własnymi bajtami (potrzebna, gdy liść trzeba zdekodować i przebudować).
+    fn to_owned_payload(&self) -> Payload {
+        match *self {
+            Payload::Inline(v) => Payload::Inline(v.to_vec()),
+            Payload::Overflow { len, first } => Payload::Overflow { len, first },
+        }
+    }
+}
+
+impl<V: AsRef<[u8]>> Payload<V> {
+    /// Bajty zajmowane w komórce liścia.
+    fn local_len(&self) -> usize {
+        match self {
+            Payload::Inline(v) => v.as_ref().len(),
+            Payload::Overflow { .. } => OVERFLOW_REF,
+        }
+    }
+
+    /// Wartość pola „długość wartości” w komórce.
+    fn len_field(&self) -> u16 {
+        match self {
+            Payload::Inline(v) => v.as_ref().len() as u16,
+            Payload::Overflow { .. } => OVERFLOW_FLAG | OVERFLOW_REF as u16,
+        }
+    }
+
+    /// Zapisuje lokalną część wartości (`dst` ma długość `local_len()`).
+    fn write_local(&self, dst: &mut [u8]) {
+        match self {
+            Payload::Inline(v) => dst.copy_from_slice(v.as_ref()),
+            Payload::Overflow { len, first } => {
+                put_u32(dst, 0, *len);
+                put_u64(dst, 4, *first);
+            }
+        }
+    }
+}
+
 /// Miejsce zajmowane przez wpis liścia: slot + komórka.
-fn leaf_cell(k: &[u8], v: &[u8]) -> usize {
-    SLOT + LEAF_CELL_HDR + k.len() + v.len()
+fn leaf_cell(k: &[u8], v: &Payload) -> usize {
+    SLOT + LEAF_CELL_HDR + k.len() + v.local_len()
 }
 /// Miejsce zajmowane przez wpis węzła wewnętrznego: slot + komórka.
 fn int_cell(k: &[u8]) -> usize {
@@ -125,17 +188,46 @@ impl Layout {
     }
 }
 
-/// i-ta komórka liścia: (offset, klucz, wartość).
-fn leaf_cell_at<'a>(buf: &'a PageBuf, id: PageId, l: &Layout, i: usize) -> Result<(usize, &'a [u8], &'a [u8])> {
+/// Komórka liścia odczytana ze strony (bez kopiowania).
+struct LeafCell<'a> {
+    off: usize,
+    key: &'a [u8],
+    /// Surowe pole „długość wartości” (z bitem przepełnienia).
+    len_field: u16,
+    /// Lokalna część wartości: cała wartość albo odwołanie do łańcucha.
+    local: &'a [u8],
+}
+
+impl LeafCell<'_> {
+    /// Rozmiar komórki (bez slotu).
+    fn size(&self) -> usize {
+        LEAF_CELL_HDR + self.key.len() + self.local.len()
+    }
+
+    fn payload(&self) -> Payload {
+        if self.len_field & OVERFLOW_FLAG != 0 {
+            Payload::Overflow { len: get_u32(self.local, 0), first: get_u64(self.local, 4) }
+        } else {
+            Payload::Inline(self.local.to_vec())
+        }
+    }
+}
+
+/// i-ta komórka liścia.
+fn leaf_cell_at<'a>(buf: &'a PageBuf, id: PageId, l: &Layout, i: usize) -> Result<LeafCell<'a>> {
     let off = l.cell_off(buf, id, i, LEAF_CELL_HDR)?;
     let kl = get_u16(buf, off) as usize;
-    let vl = get_u16(buf, off + 2) as usize;
+    let len_field = get_u16(buf, off + 2);
+    let vl = (len_field & !OVERFLOW_FLAG) as usize;
+    if len_field & OVERFLOW_FLAG != 0 && vl != OVERFLOW_REF {
+        return Err(corrupt(id, "malformed overflow reference"));
+    }
     let ks = off + LEAF_CELL_HDR;
     let vs = ks + kl;
     if vs + vl > PAGE_SIZE {
         return Err(corrupt(id, "leaf cell out of bounds"));
     }
-    Ok((off, &buf[ks..vs], &buf[vs..vs + vl]))
+    Ok(LeafCell { off, key: &buf[ks..vs], len_field, local: &buf[vs..vs + vl] })
 }
 
 /// i-ta komórka węzła wewnętrznego: (offset, klucz, dziecko).
@@ -150,12 +242,13 @@ fn int_cell_at<'a>(buf: &'a PageBuf, id: PageId, l: &Layout, i: usize) -> Result
     Ok((off, &buf[ks..ks + kl], child))
 }
 
-fn write_leaf_cell(buf: &mut PageBuf, off: usize, k: &[u8], v: &[u8]) {
+fn write_leaf_cell<V: AsRef<[u8]>>(buf: &mut PageBuf, off: usize, k: &[u8], v: &Payload<V>) {
     put_u16(buf, off, k.len() as u16);
-    put_u16(buf, off + 2, v.len() as u16);
+    put_u16(buf, off + 2, v.len_field());
     let ks = off + LEAF_CELL_HDR;
     buf[ks..ks + k.len()].copy_from_slice(k);
-    buf[ks + k.len()..ks + k.len() + v.len()].copy_from_slice(v);
+    let vs = ks + k.len();
+    v.write_local(&mut buf[vs..vs + v.local_len()]);
 }
 
 impl Node {
@@ -179,12 +272,12 @@ impl Node {
         let n = match self {
             Node::Leaf { keys, vals } => {
                 buf[OFF_TYPE] = PageType::Leaf as u8;
-                content -= keys.iter().zip(vals).map(|(k, v)| LEAF_CELL_HDR + k.len() + v.len()).sum::<usize>();
+                content -= keys.iter().zip(vals).map(|(k, v)| leaf_cell(k, v) - SLOT).sum::<usize>();
                 let mut off = content;
                 for (i, (k, v)) in keys.iter().zip(vals).enumerate() {
                     write_leaf_cell(buf, off, k, v);
                     put_u16(buf, LEAF_HDR + i * SLOT, off as u16);
-                    off += LEAF_CELL_HDR + k.len() + v.len();
+                    off += leaf_cell(k, v) - SLOT;
                 }
                 keys.len()
             }
@@ -216,9 +309,9 @@ impl Node {
                 let mut keys = Vec::with_capacity(l.n);
                 let mut vals = Vec::with_capacity(l.n);
                 for i in 0..l.n {
-                    let (_, k, v) = leaf_cell_at(buf, id, &l, i)?;
-                    keys.push(k.to_vec());
-                    vals.push(v.to_vec());
+                    let c = leaf_cell_at(buf, id, &l, i)?;
+                    keys.push(c.key.to_vec());
+                    vals.push(c.payload());
                 }
                 Ok(Node::Leaf { keys, vals })
             }
@@ -251,8 +344,8 @@ fn check_layout(buf: &PageBuf, id: PageId) -> Result<()> {
     let mut cells = Vec::with_capacity(l.n);
     for i in 0..l.n {
         cells.push(if leaf {
-            let (off, k, v) = leaf_cell_at(buf, id, &l, i)?;
-            (off, LEAF_CELL_HDR + k.len() + v.len())
+            let c = leaf_cell_at(buf, id, &l, i)?;
+            (c.off, c.size())
         } else {
             let (off, k, _) = int_cell_at(buf, id, &l, i)?;
             (off, INT_CELL_HDR + k.len())
@@ -325,8 +418,7 @@ fn leaf_search(buf: &PageBuf, id: PageId, l: &Layout, key: &[u8]) -> Result<std:
     let (mut lo, mut hi) = (0, l.n);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let (_, k, _) = leaf_cell_at(buf, id, l, mid)?;
-        match k.cmp(key) {
+        match leaf_cell_at(buf, id, l, mid)?.key.cmp(key) {
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
             Ordering::Equal => return Ok(Ok(mid)),
@@ -336,10 +428,10 @@ fn leaf_search(buf: &PageBuf, id: PageId, l: &Layout, key: &[u8]) -> Result<std:
 }
 
 /// Wyszukuje klucz w liściu bez dekodowania całej strony.
-fn raw_leaf_get(buf: &PageBuf, id: PageId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+fn raw_leaf_get(buf: &PageBuf, id: PageId, key: &[u8]) -> Result<Option<Payload>> {
     let l = Layout::read(buf, id, LEAF_HDR)?;
     match leaf_search(buf, id, &l, key)? {
-        Ok(i) => Ok(Some(leaf_cell_at(buf, id, &l, i)?.2.to_vec())),
+        Ok(i) => Ok(Some(leaf_cell_at(buf, id, &l, i)?.payload())),
         Err(_) => Ok(None),
     }
 }
@@ -355,6 +447,8 @@ pub struct TreeStats {
     pub entries: u64,
     pub leaf_pages: u64,
     pub internal_pages: u64,
+    /// Strony przepełnienia (łańcuchy dużych wartości).
+    pub overflow_pages: u64,
     pub free_pages: u64,
     /// Wszystkie strony pliku łącznie z nagłówkiem.
     pub total_pages: u64,
@@ -418,84 +512,132 @@ impl BTree {
         }
         let (_, leaf, _) = self.descend(key)?;
         let buf = self.pager.read(leaf)?;
-        raw_leaf_get(buf, leaf, key)
+        match raw_leaf_get(buf, leaf, key)? {
+            Some(p) => Ok(Some(self.materialize(p)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Zamienia wartość z liścia na pełne bajty (dla przepełnienia czyta łańcuch).
+    fn materialize(&mut self, p: Payload) -> Result<Vec<u8>> {
+        match p {
+            Payload::Inline(v) => Ok(v),
+            Payload::Overflow { len, first } => overflow::read(&mut self.pager, first, len),
+        }
+    }
+
+    /// Zwalnia łańcuch przepełnienia, jeśli wartość go ma.
+    fn release(&mut self, p: &Payload) -> Result<()> {
+        match *p {
+            Payload::Inline(_) => Ok(()),
+            Payload::Overflow { len, first } => overflow::free(&mut self.pager, first, len),
+        }
     }
 
     /// Wstawia lub nadpisuje wpis bez przebudowy strony: nowa komórka trafia do wolnego
-    /// miejsca, a sloty za nią przesuwają się o jeden. Zwraca `false`, gdy brakuje ciągłego
-    /// miejsca – wtedy wołający przebudowuje stronę (kompaktuje albo dzieli).
-    fn leaf_insert_in_place(&mut self, leaf: PageId, key: &[u8], val: &[u8]) -> Result<bool> {
+    /// miejsca, a sloty za nią przesuwają się o jeden. Przy okazji zwalnia stary łańcuch
+    /// przepełnienia i zapisuje nowy (jedno wyszukiwanie w liściu na całą operację).
+    /// Zwraca `Some(wartość)`, gdy brakuje ciągłego miejsca – wtedy wołający przebudowuje
+    /// stronę (kompaktuje albo dzieli).
+    fn leaf_insert_in_place(&mut self, leaf: PageId, key: &[u8], val: &[u8]) -> Result<Option<Payload>> {
         let buf = self.pager.read(leaf)?;
         let l = Layout::read(buf, leaf, LEAF_HDR)?;
-        let cell = LEAF_CELL_HDR + key.len() + val.len();
-        match leaf_search(buf, leaf, &l, key)? {
+        let pos = leaf_search(buf, leaf, &l, key)?;
+        // (offset, rozmiar, pole długości) starej komórki; stary łańcuch od razu do zwolnienia
+        let mut old_chain = None;
+        let old = match pos {
             Ok(i) => {
-                let (off, _, old) = leaf_cell_at(buf, leaf, &l, i)?;
-                let old_len = old.len();
-                if old_len == val.len() {
-                    // ta sama długość: nadpisujemy wartość w miejscu
+                let c = leaf_cell_at(buf, leaf, &l, i)?;
+                if c.len_field & OVERFLOW_FLAG != 0 {
+                    old_chain = Some(c.payload());
+                }
+                Some((c.off, c.size(), c.len_field))
+            }
+            Err(_) => None,
+        };
+        // Zwolnienie przed zapisem nowego łańcucha: jego strony mogą być od razu użyte ponownie.
+        // Liść się przy tym nie zmienia, więc `l`, `pos` i `old` pozostają aktualne.
+        if let Some(chain) = old_chain {
+            self.release(&chain)?;
+        }
+        let val = self.make_payload(key, val)?;
+        let cell = LEAF_CELL_HDR + key.len() + val.local_len();
+        match pos {
+            Ok(i) => {
+                let (off, old_cell, old_len_field) = old.expect("found key has a cell");
+                if old_len_field == val.len_field() {
+                    // ten sam rodzaj i długość: nadpisujemy wartość w miejscu
                     let vs = off + LEAF_CELL_HDR + key.len();
-                    self.pager.write(leaf)?[vs..vs + old_len].copy_from_slice(val);
-                    return Ok(true);
+                    val.write_local(&mut self.pager.write(leaf)?[vs..vs + val.local_len()]);
+                    return Ok(None);
                 }
                 if l.gap() < cell {
-                    return Ok(false);
+                    return Ok(Some(val.to_owned_payload()));
                 }
-                let old_cell = LEAF_CELL_HDR + key.len() + old_len;
                 let new = l.content - cell;
                 let buf = self.pager.write(leaf)?;
                 buf[off..off + old_cell].fill(0); // stara wartość nie zostaje w pliku
-                write_leaf_cell(buf, new, key, val);
+                write_leaf_cell(buf, new, key, &val);
                 put_u16(buf, l.slot_off(i), new as u16);
                 put_u16(buf, OFF_CONTENT, new as u16);
                 put_u16(buf, OFF_FRAG, (l.frag + old_cell) as u16);
-                Ok(true)
+                Ok(None)
             }
             Err(i) => {
                 if l.gap() < cell + SLOT {
-                    return Ok(false);
+                    return Ok(Some(val.to_owned_payload()));
                 }
                 let new = l.content - cell;
                 let buf = self.pager.write(leaf)?;
-                write_leaf_cell(buf, new, key, val);
+                write_leaf_cell(buf, new, key, &val);
                 let (s, e) = (l.slot_off(i), l.slot_off(l.n));
                 buf.copy_within(s..e, s + SLOT);
                 put_u16(buf, s, new as u16);
                 put_u16(buf, OFF_NCELLS, (l.n + 1) as u16);
                 put_u16(buf, OFF_CONTENT, new as u16);
-                Ok(true)
+                Ok(None)
             }
         }
+    }
+
+    /// Mała wartość zostaje w liściu, duża idzie do nowego łańcucha przepełnienia.
+    fn make_payload<'v>(&mut self, key: &[u8], val: &'v [u8]) -> Result<Payload<&'v [u8]>> {
+        if key.len() + val.len() <= INLINE_LIMIT {
+            return Ok(Payload::Inline(val));
+        }
+        let first = overflow::write(&mut self.pager, val)?;
+        Ok(Payload::Overflow { len: val.len() as u32, first })
     }
 
     pub fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
         if key.len() > MAX_KEY_SIZE {
             return Err(Error::KeyTooLarge { len: key.len(), max: MAX_KEY_SIZE });
         }
-        if key.len() + val.len() > MAX_ENTRY_SIZE {
-            return Err(Error::EntryTooLarge { len: key.len() + val.len(), max: MAX_ENTRY_SIZE });
+        if val.len() > MAX_VALUE_SIZE {
+            return Err(Error::ValueTooLarge { len: val.len(), max: MAX_VALUE_SIZE });
         }
         if self.root() == 0 {
+            let val = self.make_payload(key, val)?.to_owned_payload();
             let id = self.pager.allocate()?;
-            self.store(id, &Node::Leaf { keys: vec![key.to_vec()], vals: vec![val.to_vec()] })?;
+            self.store(id, &Node::Leaf { keys: vec![key.to_vec()], vals: vec![val] })?;
             self.pager.set_root(id);
             return Ok(());
         }
 
         let (mut path, leaf, rightmost) = self.descend(key)?;
-        if self.leaf_insert_in_place(leaf, key, val)? {
+        let Some(val) = self.leaf_insert_in_place(leaf, key, val)? else {
             return Ok(());
-        }
+        };
 
         // Brak ciągłego miejsca: przebudowa strony (kompaktowanie dziur) albo podział.
         let Node::Leaf { mut keys, mut vals } = self.load(leaf)? else { unreachable!() };
         let mut appended = false;
         match keys.binary_search_by(|k| k.as_slice().cmp(key)) {
-            Ok(i) => vals[i] = val.to_vec(),
+            Ok(i) => vals[i] = val,
             Err(i) => {
                 appended = i == keys.len();
                 keys.insert(i, key.to_vec());
-                vals.insert(i, val.to_vec());
+                vals.insert(i, val);
             }
         }
         let node = Node::Leaf { keys, vals };
@@ -557,10 +699,11 @@ impl BTree {
         let Ok(i) = leaf_search(buf, leaf, &l, key)? else {
             return Ok(false);
         };
+        let c = leaf_cell_at(buf, leaf, &l, i)?;
+        let (off, size, old) = (c.off, c.size(), c.payload());
+        self.release(&old)?;
         if l.n > 1 {
             // Usunięcie w miejscu: zerujemy komórkę i zsuwamy sloty.
-            let (off, k, v) = leaf_cell_at(buf, leaf, &l, i)?;
-            let size = LEAF_CELL_HDR + k.len() + v.len();
             let buf = self.pager.write(leaf)?;
             buf[off..off + size].fill(0);
             let (s, e) = (l.slot_off(i), l.slot_off(l.n));
@@ -692,7 +835,17 @@ impl BTree {
         }
         let size = node.size();
         match node {
-            Node::Leaf { keys, .. } => {
+            Node::Leaf { keys, vals } => {
+                for v in &vals {
+                    if let Payload::Overflow { len, first } = *v {
+                        for page in overflow::pages(&mut self.pager, first, len)? {
+                            if !seen.insert(page) {
+                                return Err(corrupt(format!("overflow page {page} referenced more than once")));
+                            }
+                            stats.overflow_pages += 1;
+                        }
+                    }
+                }
                 if keys.is_empty() {
                     return Err(corrupt("empty leaf".into()));
                 }
@@ -726,7 +879,7 @@ pub struct Iter<'a> {
     /// Ścieżka od korzenia: (dzieci węzła, indeks bieżącego dziecka).
     stack: Vec<(Vec<PageId>, usize)>,
     keys: Vec<Vec<u8>>,
-    vals: Vec<Vec<u8>>,
+    vals: Vec<Payload>,
     pos: usize,
     started: bool,
     done: bool,
@@ -820,12 +973,16 @@ impl Iterator for Iter<'_> {
                     self.done = true;
                     return None;
                 }
-                let item = (
-                    std::mem::take(&mut self.keys[self.pos]),
-                    std::mem::take(&mut self.vals[self.pos]),
-                );
+                let key = std::mem::take(&mut self.keys[self.pos]);
+                let val = std::mem::replace(&mut self.vals[self.pos], Payload::Inline(Vec::new()));
                 self.pos += 1;
-                return Some(Ok(item));
+                return match self.tree.materialize(val) {
+                    Ok(val) => Some(Ok((key, val))),
+                    Err(e) => {
+                        self.done = true;
+                        Some(Err(e))
+                    }
+                };
             }
             match self.next_leaf() {
                 Ok(true) => continue,
@@ -873,7 +1030,12 @@ mod tests {
 
     fn sample_leaf() -> Node {
         let keys = (0u16..40).map(|i| format!("key-{i:04}").into_bytes()).collect();
-        let vals = (0u16..40).map(|i| vec![i as u8; (i % 7) as usize * 9]).collect();
+        let vals = (0u16..40)
+            .map(|i| match i % 5 {
+                0 => Payload::Overflow { len: 5000 + i as u32, first: 100 + i as u64 },
+                _ => Payload::Inline(vec![i as u8; (i % 7) as usize * 9]),
+            })
+            .collect();
         Node::Leaf { keys, vals }
     }
 

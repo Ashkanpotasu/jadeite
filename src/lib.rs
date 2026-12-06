@@ -23,13 +23,14 @@
 
 mod btree;
 mod error;
+mod overflow;
 mod page;
 mod pager;
 
 use std::ops::Bound;
 use std::path::Path;
 
-pub use btree::{Iter, TreeStats, MAX_ENTRY_SIZE, MAX_KEY_SIZE};
+pub use btree::{Iter, TreeStats, MAX_KEY_SIZE, MAX_VALUE_SIZE};
 pub use error::{Error, Result};
 pub use page::PAGE_SIZE;
 

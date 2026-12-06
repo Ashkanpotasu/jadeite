@@ -23,6 +23,7 @@ pub enum PageType {
     Leaf = 2,
     Internal = 3,
     FreeList = 4,
+    Overflow = 5,
 }
 
 pub fn checksum(buf: &PageBuf, id: PageId) -> u32 {

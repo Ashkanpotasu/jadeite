@@ -10,6 +10,12 @@ fn rate(label: &str, n: u64, start: Instant) {
     println!("{label:<34} {:>8.2} s  {:>12.0} op/s", s, n as f64 / s);
 }
 
+fn rate_mb(label: &str, n: u64, size: usize, start: Instant) {
+    let s = start.elapsed().as_secs_f64();
+    let mib = (n as f64 * size as f64) / 1048576.0;
+    println!("{label:<34} {:>8.2} s  {:>12.0} op/s  {:>7.0} MiB/s", s, n as f64 / s, mib / s);
+}
+
 fn shuffle(v: &mut [u64]) {
     let mut x = 0x2545F4914F6CDD1Du64;
     for i in (1..v.len()).rev() {
@@ -81,9 +87,30 @@ fn main() -> jadeite::Result<()> {
         (s1.total_pages * jadeite::PAGE_SIZE as u64) as f64 / 1048576.0
     );
 
+    // 3. duże wartości (strony przepełnienia): 2000 × 64 KiB = 125 MiB
+    let p3 = dir.join("jadeite-bench-large.jdt");
+    let _ = std::fs::remove_file(&p3);
+    const LARGE_N: u64 = 2_000;
+    let big = vec![0xA5u8; 64 * 1024];
+    let mut db3 = Db::open_with(&p3, opts.clone())?;
+    let t = Instant::now();
+    for i in 0..LARGE_N {
+        db3.put(&i.to_be_bytes(), &big)?;
+    }
+    db3.flush()?;
+    rate_mb("insert 64 KiB (+flush)", LARGE_N, big.len(), t);
+    let t = Instant::now();
+    for i in 0..LARGE_N {
+        let k = (i * 7919) % LARGE_N; // pseudolosowa kolejność
+        assert_eq!(db3.get(&k.to_be_bytes())?.map(|v| v.len()), Some(big.len()));
+    }
+    rate_mb("get 64 KiB", LARGE_N, big.len(), t);
+
     drop(db);
     drop(db2);
+    drop(db3);
     let _ = std::fs::remove_file(&p1);
     let _ = std::fs::remove_file(&p2);
+    let _ = std::fs::remove_file(&p3);
     Ok(())
 }

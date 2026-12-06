@@ -4,7 +4,7 @@ Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
 z dostępem z Javy (JDBC). Stan: **faza 1–2 z 9** – trwały magazyn klucz–wartość na B+drzewie.
 
 ```bash
-cargo test --release                      # 16 testów
+cargo test --release                      # 20 testów
 cargo run --release --example bench       # benchmark na 1 mln kluczy
 ```
 
@@ -16,6 +16,7 @@ cargo run --release --example bench       # benchmark na 1 mln kluczy
 | Integralność | CRC32C (sprzętowe) na każdej stronie, zasiane numerem strony – wykrywa też zapis pod zły adres |
 | Cache | buffer pool z algorytmem CLOCK, rozmiar konfigurowalny |
 | B+drzewo | insert/get/delete, zakresy, prefiksy, iterator |
+| Duże wartości | do 1 GiB: gdy klucz + wartość > 1000 B, wartość trafia do łańcucha stron przepełnienia, liść trzyma tylko odwołanie |
 | Wydajność | zero-copy przy schodzeniu po drzewie, wyszukiwanie binarne, insert/usuwanie w miejscu bez przebudowy strony, suffix truncation separatorów, podział 100/0 dla rosnących kluczy (99% wypełnienia) |
 | Miejsce na dysku | puste strony wracają na listę wolnych i są używane ponownie; zwolnione strony są zerowane |
 | Bezpieczeństwo | blokada pliku na wyłączność, dekodowanie stron odporne na uszkodzenia (błąd, nigdy panika), `check_integrity()` |
@@ -24,16 +25,17 @@ cargo run --release --example bench       # benchmark na 1 mln kluczy
 
 | Operacja | op/s |
 |---|---|
-| insert sekwencyjny (z flush) | ~2 300 000 |
-| insert losowy (z flush) | ~700 000 |
-| get losowy | ~1 450 000 |
-| pełny skan | ~16 600 000 |
+| insert sekwencyjny (z flush) | ~2 780 000 |
+| insert losowy (z flush) | ~764 000 |
+| get losowy | ~1 660 000 |
+| pełny skan | ~18 700 000 |
+| insert wartości 64 KiB (z flush) | ~17 600 (≈ 1,1 GiB/s) |
 
 ## Ograniczenia tej fazy
 
 - Brak WAL: awaria w trakcie `flush()` może uszkodzić plik (zostanie wykryte, nie naprawione) → **faza 3**.
 - Jeden wątek, API przez `&mut self` → **faza 4 (MVCC)**.
-- Klucz ≤ 512 B, klucz + wartość ≤ 1000 B → strony przepełnienia (overflow) w kolejnym kroku.
+- Klucz ≤ 512 B, wartość ≤ 1 GiB i w całości w pamięci (brak strumieniowania BLOB-ów).
 - Liście nie są scalane po usunięciach (puste są zwalniane, niedopełnione zostają).
 
 ## Plan

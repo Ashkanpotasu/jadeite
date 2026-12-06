@@ -3,7 +3,7 @@ use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use jadeite::{Db, Error, Options, MAX_ENTRY_SIZE, MAX_KEY_SIZE, PAGE_SIZE};
+use jadeite::{Db, Error, Options, MAX_KEY_SIZE, MAX_VALUE_SIZE, PAGE_SIZE};
 
 /// Tymczasowy plik usuwany po teście.
 struct TempPath(PathBuf);
@@ -47,6 +47,11 @@ impl Rng {
         (0..len).map(|_| b'a' + self.below(4) as u8).collect()
     }
 }
+
+/// Granica wpisu trzymanego w całości w liściu (klucz + wartość), jak w `btree.rs`.
+const INLINE_LIMIT: usize = 1000;
+/// Bajty danych na stronie przepełnienia.
+const OVERFLOW_CAP: usize = PAGE_SIZE - 24;
 
 fn small_cache() -> Options {
     Options { cache_pages: 16 } // wymusza ciągłe wyrzucanie stron z cache
@@ -103,10 +108,11 @@ fn random_operations_match_reference_model() {
         let key = rng.bytes(0, 24);
         match rng.below(10) {
             0..=5 => {
-                let val = if rng.below(50) == 0 {
-                    vec![7u8; MAX_ENTRY_SIZE - key.len()] // od czasu do czasu maksymalny wpis
-                } else {
-                    rng.bytes(0, 120)
+                let val = match rng.below(100) {
+                    0 | 1 => vec![7u8; INLINE_LIMIT - key.len()], // największy wpis w liściu
+                    2 | 3 => vec![8u8; INLINE_LIMIT + 1 - key.len()], // najmniejszy z przepełnieniem
+                    4 => rng.bytes(1, 20_000),                      // duża wartość, kilka stron
+                    _ => rng.bytes(0, 120),
                 };
                 db.put(&key, &val).unwrap();
                 model.insert(key, val);
@@ -262,9 +268,11 @@ fn rejects_oversized_entries() {
     let mut db = Db::open(&t.0).unwrap();
     let big_key = vec![0u8; MAX_KEY_SIZE + 1];
     assert!(matches!(db.put(&big_key, b""), Err(Error::KeyTooLarge { .. })));
-    let big_val = vec![0u8; MAX_ENTRY_SIZE];
-    assert!(matches!(db.put(b"k", &big_val), Err(Error::EntryTooLarge { .. })));
-    db.put(&vec![1u8; MAX_KEY_SIZE], &vec![0u8; MAX_ENTRY_SIZE - MAX_KEY_SIZE]).unwrap();
+    // calloc: system nie przydziela realnie pamięci dla zer, więc 1 GiB jest tani
+    let big_val = vec![0u8; MAX_VALUE_SIZE + 1];
+    assert!(matches!(db.put(b"k", &big_val), Err(Error::ValueTooLarge { .. })));
+    db.put(&vec![1u8; MAX_KEY_SIZE], &vec![0u8; 50_000]).unwrap();
+    assert_eq!(db.get(&vec![1u8; MAX_KEY_SIZE]).unwrap().map(|v| v.len()), Some(50_000));
 }
 
 #[test]
@@ -330,4 +338,112 @@ fn deleted_and_overwritten_values_do_not_remain_in_file() {
     let mut db = Db::open(&t.0).unwrap();
     assert_eq!(db.get(b"a").unwrap(), None);
     assert_eq!(db.get(b"b").unwrap(), Some(b"short".to_vec()));
+}
+
+fn pattern(len: usize, seed: u8) -> Vec<u8> {
+    (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+}
+
+/// Wartości na granicach stron przepełnienia: zapis, odczyt, skan, ponowne otwarcie
+/// i dokładna liczba stron w łańcuchach.
+#[test]
+fn large_values_roundtrip() {
+    let t = TempPath::new("large");
+    let key_len = 2; // klucze [b'k', i]
+    let sizes = [
+        INLINE_LIMIT - key_len,     // jeszcze w liściu
+        INLINE_LIMIT + 1 - key_len, // już przepełnienie (1 strona)
+        OVERFLOW_CAP,
+        OVERFLOW_CAP + 1, // 2 strony, druga z 1 bajtem
+        3 * OVERFLOW_CAP,
+        1_000_000,
+    ];
+    let expected_pages: u64 = sizes[1..].iter().map(|&n| n.div_ceil(OVERFLOW_CAP) as u64).sum();
+    {
+        let mut db = Db::open_with(&t.0, small_cache()).unwrap();
+        for (i, &n) in sizes.iter().enumerate() {
+            db.put(&[b'k', i as u8], &pattern(n, i as u8)).unwrap();
+        }
+        let stats = db.check_integrity().unwrap();
+        assert_eq!(stats.overflow_pages, expected_pages);
+        db.close().unwrap();
+    }
+    let mut db = Db::open_with(&t.0, small_cache()).unwrap();
+    for (i, &n) in sizes.iter().enumerate() {
+        assert_eq!(db.get(&[b'k', i as u8]).unwrap(), Some(pattern(n, i as u8)));
+    }
+    let all = collect(db.iter());
+    assert_eq!(all.len(), sizes.len());
+    for (i, (k, v)) in all.into_iter().enumerate() {
+        assert_eq!(k, vec![b'k', i as u8]);
+        assert_eq!(v, pattern(sizes[i], i as u8));
+    }
+}
+
+/// Nadpisywanie dużych wartości (duża→mała, mała→duża, duża→duża) i usuwanie zwalnia
+/// łańcuchy: na końcu wszystkie strony są wolne, a dane nie zostają w pliku.
+#[test]
+fn overwriting_and_deleting_large_values_frees_chains() {
+    let t = TempPath::new("large-free");
+    let secret = b"TOP-SECRET-overflow-data".repeat(1000); // ~24 KB, 6 stron
+    {
+        let mut db = Db::open(&t.0).unwrap();
+        db.put(b"a", &secret).unwrap();
+        db.put(b"b", &secret).unwrap();
+        db.put(b"c", b"small").unwrap();
+        db.flush().unwrap();
+        db.put(b"a", b"now small").unwrap(); // duża -> mała
+        db.put(b"b", &pattern(9_000, 1)).unwrap(); // duża -> inna duża
+        db.put(b"c", &pattern(20_000, 2)).unwrap(); // mała -> duża
+        let s = db.check_integrity().unwrap();
+        assert_eq!(s.overflow_pages, 3 + 5);
+        db.flush().unwrap();
+        let bytes = std::fs::read(&t.0).unwrap();
+        assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_slice()), "old value found in file");
+        assert!(!bytes.windows(24).any(|w| w == &secret[..24]), "fragment of old value found in file");
+
+        for k in [b"a", b"b", b"c"] {
+            assert!(db.delete(k).unwrap());
+        }
+        let s = db.check_integrity().unwrap();
+        assert_eq!((s.entries, s.overflow_pages), (0, 0));
+        assert_eq!(s.free_pages, s.total_pages - 1, "all pages returned to free list");
+        db.close().unwrap();
+    }
+    let mut db = Db::open(&t.0).unwrap();
+    assert_eq!(collect(db.iter()).len(), 0);
+}
+
+/// Test modelowy z dużą liczbą dużych wartości: mały cache, ponowne otwieranie, porównanie z BTreeMap.
+#[test]
+fn large_values_match_reference_model() {
+    let t = TempPath::new("large-model");
+    let mut model = BTreeMap::new();
+    let mut rng = Rng(0xABCDEF);
+    let mut db = Db::open_with(&t.0, small_cache()).unwrap();
+    for step in 0..6_000 {
+        let key = format!("k{:03}", rng.below(150)).into_bytes();
+        match rng.below(10) {
+            0..=5 => {
+                let len = match rng.below(3) {
+                    0 => rng.below(1_200) as usize,
+                    1 => rng.below(15_000) as usize,
+                    _ => rng.below(60_000) as usize,
+                };
+                let val = pattern(len, rng.next() as u8);
+                db.put(&key, &val).unwrap();
+                model.insert(key, val);
+            }
+            6..=7 => assert_eq!(db.delete(&key).unwrap(), model.remove(&key).is_some()),
+            _ => assert_eq!(db.get(&key).unwrap(), model.get(&key).cloned()),
+        }
+        if step % 1_000 == 999 {
+            assert_eq!(db.check_integrity().unwrap().entries, model.len() as u64);
+            db.close().unwrap();
+            db = Db::open_with(&t.0, small_cache()).unwrap();
+        }
+    }
+    let all = collect(db.iter());
+    let expected: Vec<_> = model.into_iter().collect();
+    assert_eq!(all, expected);
 }
