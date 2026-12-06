@@ -14,6 +14,9 @@ pub enum Error {
     ValueTooLarge { len: usize, max: usize },
     /// Plik jest już otwarty przez inny proces lub inną instancję `Db`.
     Locked,
+    /// Transakcja została wycofana po błędzie zapisu lub uszkodzeniu danych;
+    /// trzeba rozpocząć nową.
+    TransactionAborted,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -28,6 +31,7 @@ impl fmt::Display for Error {
                 write!(f, "value too large: {len} bytes (max {max})")
             }
             Error::Locked => write!(f, "database file is locked by another instance"),
+            Error::TransactionAborted => write!(f, "transaction was aborted after an earlier error"),
         }
     }
 }

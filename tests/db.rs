@@ -3,7 +3,7 @@ use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use jadeite::{Db, Error, Options, MAX_KEY_SIZE, MAX_VALUE_SIZE, PAGE_SIZE};
+use jadeite::{Db, Error, MAX_KEY_SIZE, MAX_VALUE_SIZE, Options, PAGE_SIZE, SyncMode};
 
 /// Tymczasowy plik usuwany po teście.
 struct TempPath(PathBuf);
@@ -17,14 +17,26 @@ impl TempPath {
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = std::fs::remove_file(&p);
-        TempPath(p)
+        let t = TempPath(p);
+        t.remove();
+        t
+    }
+
+    fn wal(&self) -> PathBuf {
+        let mut p = self.0.as_os_str().to_owned();
+        p.push("-wal");
+        PathBuf::from(p)
+    }
+
+    fn remove(&self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(self.wal());
     }
 }
 
 impl Drop for TempPath {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        self.remove();
     }
 }
 
@@ -54,7 +66,13 @@ const INLINE_LIMIT: usize = 1000;
 const OVERFLOW_CAP: usize = PAGE_SIZE - 24;
 
 fn small_cache() -> Options {
-    Options { cache_pages: 16 } // wymusza ciągłe wyrzucanie stron z cache
+    // mały cache wymusza ciągłe wyrzucanie stron; Normal = bez fsync przy każdym commicie
+    Options { cache_pages: 16, sync: SyncMode::Normal }
+}
+
+/// Domyślny cache, ale bez fsync przy każdym commicie (tysiące commitów w teście).
+fn fast() -> Options {
+    Options { sync: SyncMode::Normal, ..Options::default() }
 }
 
 fn collect(it: jadeite::Iter<'_>) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -84,9 +102,11 @@ fn data_survives_reopen() {
     let t = TempPath::new("reopen");
     {
         let mut db = Db::open(&t.0).unwrap();
+        let mut tx = db.begin();
         for i in 0u32..20_000 {
-            db.put(&i.to_be_bytes(), format!("value-{i}").as_bytes()).unwrap();
+            tx.put(&i.to_be_bytes(), format!("value-{i}").as_bytes()).unwrap();
         }
+        tx.commit().unwrap();
         db.close().unwrap();
     }
     let mut db = Db::open(&t.0).unwrap();
@@ -182,9 +202,11 @@ fn prefix_scan() {
 fn sequential_inserts_pack_pages_tightly() {
     let t = TempPath::new("seq");
     let mut db = Db::open(&t.0).unwrap();
+    let mut tx = db.begin();
     for i in 0u64..100_000 {
-        db.put(&i.to_be_bytes(), &[0u8; 32]).unwrap();
+        tx.put(&i.to_be_bytes(), &[0u8; 32]).unwrap();
     }
+    tx.commit().unwrap();
     let stats = db.check_integrity().unwrap();
     assert!(stats.leaf_fill > 0.9, "leaf fill {:.2}", stats.leaf_fill);
     assert!(stats.depth <= 3, "depth {}", stats.depth);
@@ -193,7 +215,7 @@ fn sequential_inserts_pack_pages_tightly() {
 #[test]
 fn deleting_everything_frees_and_reuses_pages() {
     let t = TempPath::new("free");
-    let mut db = Db::open(&t.0).unwrap();
+    let mut db = Db::open_with(&t.0, fast()).unwrap();
     let mut rng = Rng(42);
     let keys: Vec<_> = (0..20_000).map(|_| rng.next().to_le_bytes()).collect();
     for k in &keys {
@@ -220,9 +242,11 @@ fn detects_corrupted_page() {
     let t = TempPath::new("corrupt");
     {
         let mut db = Db::open(&t.0).unwrap();
+        let mut tx = db.begin();
         for i in 0u32..5_000 {
-            db.put(&i.to_be_bytes(), b"payload").unwrap();
+            tx.put(&i.to_be_bytes(), b"payload").unwrap();
         }
+        tx.commit().unwrap();
     }
     // przekłamanie jednego bitu w środku strony 3
     let mut bytes = std::fs::read(&t.0).unwrap();
@@ -241,9 +265,11 @@ fn detects_page_written_at_wrong_offset() {
     let t = TempPath::new("misdirected");
     {
         let mut db = Db::open(&t.0).unwrap();
+        let mut tx = db.begin();
         for i in 0u32..5_000 {
-            db.put(&i.to_be_bytes(), b"payload").unwrap();
+            tx.put(&i.to_be_bytes(), b"payload").unwrap();
         }
+        tx.commit().unwrap();
     }
     // poprawna strona 2 skopiowana w miejsce strony 3: bajty są „zdrowe”, adres nie
     let mut bytes = std::fs::read(&t.0).unwrap();
@@ -320,20 +346,25 @@ fn deleted_and_overwritten_values_do_not_remain_in_file() {
     let secret_b = b"SECRET-B-must-be-erased".to_vec();
     {
         let mut db = Db::open(&t.0).unwrap();
+        let mut tx = db.begin();
         for i in 0u32..200 {
-            db.put(&i.to_be_bytes(), b"filler").unwrap();
+            tx.put(&i.to_be_bytes(), b"filler").unwrap();
         }
+        tx.commit().unwrap();
         db.put(b"a", &secret_a).unwrap();
         db.put(b"b", &secret_b).unwrap();
-        db.flush().unwrap();
+        db.checkpoint().unwrap();
         db.delete(b"a").unwrap(); // usunięcie
         db.put(b"b", b"short").unwrap(); // nadpisanie krótszą wartością
         db.check_integrity().unwrap();
         db.close().unwrap();
     }
-    let bytes = std::fs::read(&t.0).unwrap();
-    for secret in [&secret_a, &secret_b] {
-        assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_slice()), "deleted data found in file");
+    // ani w pliku bazy, ani w WAL (po zamknięciu WAL jest wyczyszczony)
+    for path in [t.0.clone(), t.wal()] {
+        let bytes = std::fs::read(&path).unwrap();
+        for secret in [&secret_a, &secret_b] {
+            assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_slice()), "deleted data found in {path:?}");
+        }
     }
     let mut db = Db::open(&t.0).unwrap();
     assert_eq!(db.get(b"a").unwrap(), None);
@@ -391,13 +422,13 @@ fn overwriting_and_deleting_large_values_frees_chains() {
         db.put(b"a", &secret).unwrap();
         db.put(b"b", &secret).unwrap();
         db.put(b"c", b"small").unwrap();
-        db.flush().unwrap();
+        db.checkpoint().unwrap();
         db.put(b"a", b"now small").unwrap(); // duża -> mała
         db.put(b"b", &pattern(9_000, 1)).unwrap(); // duża -> inna duża
         db.put(b"c", &pattern(20_000, 2)).unwrap(); // mała -> duża
         let s = db.check_integrity().unwrap();
         assert_eq!(s.overflow_pages, 3 + 5);
-        db.flush().unwrap();
+        db.checkpoint().unwrap();
         let bytes = std::fs::read(&t.0).unwrap();
         assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_slice()), "old value found in file");
         assert!(!bytes.windows(24).any(|w| w == &secret[..24]), "fragment of old value found in file");
@@ -446,4 +477,129 @@ fn large_values_match_reference_model() {
     let all = collect(db.iter());
     let expected: Vec<_> = model.into_iter().collect();
     assert_eq!(all, expected);
+}
+
+#[test]
+fn transactions_commit_rollback_and_drop() {
+    let t = TempPath::new("tx");
+    let mut db = Db::open(&t.0).unwrap();
+    db.put(b"base", b"1").unwrap();
+
+    // rollback: nic nie zostaje, a w trakcie transakcja widzi własne zmiany
+    let mut tx = db.begin();
+    tx.put(b"a", b"x").unwrap();
+    tx.delete(b"base").unwrap();
+    assert_eq!(tx.get(b"a").unwrap(), Some(b"x".to_vec()));
+    assert_eq!(tx.get(b"base").unwrap(), None);
+    assert_eq!(collect(tx.iter()).len(), 1);
+    tx.rollback();
+    assert_eq!(db.get(b"a").unwrap(), None);
+    assert_eq!(db.get(b"base").unwrap(), Some(b"1".to_vec()));
+
+    // porzucenie bez commit = rollback (np. wyjście z funkcji przez `?`)
+    {
+        let mut tx = db.begin();
+        tx.put(b"dropped", b"x").unwrap();
+    }
+    assert_eq!(db.get(b"dropped").unwrap(), None);
+
+    // błąd walidacji nie przerywa transakcji
+    let mut tx = db.begin();
+    tx.put(b"c", b"3").unwrap();
+    assert!(matches!(tx.put(&vec![0u8; MAX_KEY_SIZE + 1], b""), Err(Error::KeyTooLarge { .. })));
+    tx.put(b"d", b"4").unwrap();
+    tx.commit().unwrap();
+    db.check_integrity().unwrap();
+    db.close().unwrap();
+
+    let mut db = Db::open(&t.0).unwrap();
+    let keys: Vec<_> = collect(db.iter()).into_iter().map(|(k, _)| k).collect();
+    assert_eq!(keys, vec![b"base".to_vec(), b"c".to_vec(), b"d".to_vec()]);
+}
+
+/// Losowe transakcje różnej wielkości (także większe niż cache – strony trafiają do WAL
+/// przed commitem), co czwarta wycofana; po każdym otwarciu stan = ostatni commit.
+#[test]
+fn random_transactions_with_rollbacks_match_reference_model() {
+    let t = TempPath::new("tx-model");
+    let mut model = BTreeMap::new();
+    let mut rng = Rng(0x7A7A);
+    let mut db = Db::open_with(&t.0, small_cache()).unwrap();
+    for round in 0..300 {
+        let mut next = model.clone();
+        let mut tx = db.begin();
+        let ops = if rng.below(10) == 0 { 2_000 } else { 1 + rng.below(40) };
+        for _ in 0..ops {
+            let key = rng.bytes(1, 6);
+            if rng.below(3) == 0 {
+                assert_eq!(tx.delete(&key).unwrap(), next.remove(&key).is_some());
+            } else {
+                let val = if rng.below(30) == 0 { pattern(5_000, 3) } else { rng.bytes(0, 100) };
+                tx.put(&key, &val).unwrap();
+                next.insert(key, val);
+            }
+        }
+        if rng.below(4) == 0 {
+            tx.rollback();
+        } else {
+            tx.commit().unwrap();
+            model = next;
+        }
+        if round % 50 == 49 {
+            assert_eq!(db.check_integrity().unwrap().entries, model.len() as u64);
+            db.close().unwrap();
+            db = Db::open_with(&t.0, small_cache()).unwrap();
+        }
+        if round % 7 == 0 {
+            let expected: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            assert_eq!(collect(db.iter()), expected);
+        }
+    }
+}
+
+/// „Awaria” na prawdziwych plikach: kopiujemy plik bazy i WAL, gdy baza jest otwarta
+/// (commity są tylko w WAL, plik bazy ich nie ma). Kopia musi się otworzyć z tymi commitami.
+#[test]
+fn committed_transactions_are_recovered_from_wal() {
+    let t = TempPath::new("wal-recover");
+    let copy = TempPath::new("wal-recover-copy");
+    let mut db = Db::open(&t.0).unwrap();
+    db.put(b"committed-1", b"a").unwrap();
+    let mut tx = db.begin();
+    tx.put(b"committed-2", &pattern(10_000, 9)).unwrap();
+    tx.commit().unwrap();
+    assert!(std::fs::metadata(t.wal()).unwrap().len() > 32, "commits should be in the WAL");
+    std::fs::copy(&t.0, &copy.0).unwrap();
+    std::fs::copy(t.wal(), copy.wal()).unwrap();
+    drop(db);
+
+    let mut recovered = Db::open(&copy.0).unwrap();
+    assert_eq!(recovered.get(b"committed-1").unwrap(), Some(b"a".to_vec()));
+    assert_eq!(recovered.get(b"committed-2").unwrap(), Some(pattern(10_000, 9)));
+    recovered.check_integrity().unwrap();
+    drop(recovered);
+    // odtworzenie od razu robi checkpoint: WAL wraca do samego nagłówka
+    assert_eq!(std::fs::metadata(copy.wal()).unwrap().len(), 32);
+}
+
+/// Uszkodzony koniec WAL (rozdarty ostatni zapis) nie psuje wcześniejszych commitów.
+#[test]
+fn torn_wal_tail_is_ignored() {
+    let t = TempPath::new("wal-torn");
+    let copy = TempPath::new("wal-torn-copy");
+    let mut db = Db::open(&t.0).unwrap();
+    db.put(b"first", b"1").unwrap();
+    let after_first = std::fs::metadata(t.wal()).unwrap().len();
+    db.put(b"second", b"2").unwrap();
+    std::fs::copy(&t.0, &copy.0).unwrap();
+    let mut wal = std::fs::read(t.wal()).unwrap();
+    drop(db);
+    // przekłamanie bajtu w ramce drugiego commitu
+    wal[after_first as usize + 100] ^= 0xFF;
+    std::fs::write(copy.wal(), &wal).unwrap();
+
+    let mut db = Db::open(&copy.0).unwrap();
+    assert_eq!(db.get(b"first").unwrap(), Some(b"1".to_vec()));
+    assert_eq!(db.get(b"second").unwrap(), None);
+    db.check_integrity().unwrap();
 }

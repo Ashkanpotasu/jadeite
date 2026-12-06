@@ -16,6 +16,16 @@ i aktualizuj, gdy zapadnie nowa decyzja albo zakończy się faza.
 Wbudowana, plikowa baza danych w stylu H2/SQLite: **szybka, wydajna, bezpieczna**, z funkcjami
 nowoczesnej bazy plikowej. Główne zastosowanie: **aplikacje Java**.
 
+### Docelowe użycie (ważne dla faz 5 i 9)
+- Właściciel używa dziś **H2 z Flyway i Hibernate** – Jadeite ma to zastąpić bez bólu:
+  - SQL i typy zgodne z tym, czego oczekują Hibernate i Flyway (DDL, sekwencje/IDENTITY,
+    `information_schema`, `DatabaseMetaData` w JDBC, poziomy izolacji). Rozważyć tryb zgodności
+    z H2/PostgreSQL, żeby na start działały istniejące dialekty.
+  - Własny `JadeiteDialect` dla Hibernate 6+ i wsparcie bazy w Flyway (moduł `flyway-database-*`).
+- Gotowy produkt trafi do **Maven Central** (użytek publiczny): potrzebne będą groupId (np.
+  `io.github.<login>`), licencja open source, podpisane artefakty (GPG), javadoc i sources JAR.
+  Licencję i groupId ustalić z właścicielem przed fazą 9.
+
 ## Podjęte decyzje
 
 | Temat | Decyzja |
@@ -41,8 +51,8 @@ jadeite/
 
 1. ✅ Pager, strony, sumy kontrolne, buffer pool
 2. ✅ B+drzewo (insert/get/delete, zakresy, prefiksy)
-3. ⏭ WAL, odtwarzanie po awarii, transakcje ACID
-4. MVCC i współbieżność (czytelnicy nie blokują piszących)
+3. ✅ WAL, odtwarzanie po awarii, transakcje ACID (grudzień 2026)
+4. ⏭ MVCC i współbieżność (czytelnicy nie blokują piszących)
 5. Parser SQL, katalog (schemat), executor
 6. Planer kosztowy ze statystykami, indeksy wtórne, JOIN-y
 7. Szyfrowanie (AES-256-GCM na stronę, klucz z hasła przez Argon2; szyfrowany też WAL i pliki tymczasowe) i kompresja (LZ4 / Zstd)
@@ -59,19 +69,29 @@ czas i awarie – jak TigerBeetle).
 
 1. ✅ **Tablica slotów w stronach + wyszukiwanie binarne** (format w wersji 2, grudzień 2026).
 2. ✅ **Strony przepełnienia (overflow)** – format w wersji 3, wartości do 1 GiB.
-3. **Faza 3: WAL.** Bajty 8..16 nagłówka każdej strony są już zarezerwowane na LSN.
-4. (opcjonalnie) Iterator bez dekodowania całego liścia – pełny skan jest ~10% wolniejszy niż
+3. ✅ **Faza 3: WAL + transakcje** (`begin/commit/rollback`, autocommit, `SyncMode::Full/Normal`,
+   testy awarii przy każdym zapisie na symulowanym dysku).
+4. **Faza 4: MVCC i współbieżność.** Pomysł: czytelnik pamięta „koniec WAL w chwili startu”
+   i widzi tylko ramki do tego miejsca (jak SQLite WAL); checkpoint nie może nadpisać stron,
+   których potrzebuje aktywny czytelnik. Do tego `Db: Send + Sync` i group commit (jeden fsync
+   na wiele commitów z różnych wątków – omija limit ~250 fsync/s na macOS).
+5. (opcjonalnie) Iterator bez dekodowania całego liścia – pełny skan jest ~10% wolniejszy niż
    przed slotami, bo `Node::decode` idzie przez sloty.
+6. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
+   transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–2)
+## Stan obecny (fazy 1–3)
 
 ### Moduły
 | Plik | Odpowiedzialność |
 |---|---|
-| `src/lib.rs` | Publiczne API: `Db`, `Options` |
-| `src/error.rs` | `Error` (`Io`, `Corruption`, `KeyTooLarge`, `ValueTooLarge`, `Locked`), `Result` |
+| `src/lib.rs` | Publiczne API: `Db`, `Transaction`, `Options`, `SyncMode` |
+| `src/error.rs` | `Error` (`Io`, `Corruption`, `KeyTooLarge`, `ValueTooLarge`, `Locked`, `TransactionAborted`), `Result` |
+| `src/storage.rs` | Trait `Storage` (plik o dostępie swobodnym), `FileStorage` (prawdziwy plik + blokada + fsync katalogu), `sim::SimDisk` (symulowany dysk z awariami, tylko testy) |
+| `src/wal.rs` | Plik WAL: ramki z sumą łańcuchową, commit, rollback, odtwarzanie, reset po checkpoincie |
+| `src/crash_tests.rs` | Testy awarii przy każdej operacji zapisu (oba tryby `SyncMode`) + awaria w trakcie odtwarzania |
 | `src/page.rs` | Stałe stron, typy stron, CRC32C, helpery odczytu/zapisu liczb (little-endian) |
-| `src/pager.rs` | Plik + nagłówek + buffer pool (CLOCK) + lista wolnych stron + blokada pliku |
+| `src/pager.rs` | Nagłówek + buffer pool (CLOCK) + lista wolnych stron + transakcje (commit/rollback/checkpoint przez WAL) |
 | `src/btree.rs` | B+drzewo, iterator zakresowy, sprawdzanie integralności |
 | `src/overflow.rs` | Łańcuchy stron przepełnienia dla dużych wartości (zapis, odczyt, zwalnianie, walidacja) |
 | `tests/db.rs` | Testy integracyjne |
@@ -79,16 +99,30 @@ czas i awarie – jak TigerBeetle).
 
 ### Publiczne API
 ```rust
-Db::open(path) / Db::open_with(path, Options { cache_pages })   // domyślnie 4096 stron = 16 MiB
-db.put(key, value) / db.get(key) / db.delete(key) -> bool
-db.range(Bound<&[u8]>, Bound<&[u8]>) / db.iter() / db.prefix(p)  // -> Iter: Result<(Vec<u8>, Vec<u8>)>
-db.flush()            // punkt trwałości (fsync)
-db.close()            // flush ze zwróceniem błędu; Drop też robi flush, ale ignoruje błąd
+Db::open(path) / Db::open_with(path, Options { cache_pages, sync })  // 4096 stron = 16 MiB, SyncMode::Full
+db.put(key, value) / db.delete(key) -> bool   // autocommit: każde wywołanie = osobna transakcja
+db.get(key) / db.range(Bound, Bound) / db.iter() / db.prefix(p)   // -> Iter: Result<(Vec<u8>, Vec<u8>)>
+let mut tx = db.begin();                       // Transaction<'_> (pożycza &mut Db)
+tx.put / tx.get / tx.delete / tx.range / tx.iter / tx.prefix   // widzi własne zmiany
+tx.commit()? / tx.rollback() / drop(tx) = rollback
+db.checkpoint()       // WAL -> plik bazy; w trybie Normal także punkt trwałości
+db.close()            // checkpoint ze zwróceniem błędu; Drop robi to samo, ale ignoruje błąd
 db.check_integrity()  // -> TreeStats; odpowiednik PRAGMA integrity_check
 ```
 Limity: `PAGE_SIZE = 4096`, `MAX_KEY_SIZE = 512`, `MAX_VALUE_SIZE = 1 GiB` (jak SQLite; decyzja
 właściciela, grudzień 2026). Pole długości to `u32`, więc limit można podnieść do 4 GiB bez zmiany formatu.
 API przyjmuje `&mut self` (jeden wątek) – zmieni się w fazie 4.
+
+Decyzje fazy 3 (właściciel, grudzień 2026): API `begin()/commit()` + autocommit dla `db.put`,
+`flush()` zastąpione przez `checkpoint()`, domyślnie `SyncMode::Full` (bezpieczeństwo ponad
+szybkość; kto chce szybciej, przełącza jawnie). Fsync na macOS (`F_FULLFSYNC`, którego używa
+`sync_data` w Rust) trwa ~4 ms → ~250 commitów/s w trybie Full; zwykły `fsync` jest 100× szybszy,
+ale nie gwarantuje trwałości po utracie zasilania.
+
+Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa transakcji;
+`Io`/`Corruption` wycofuje ją od razu (drzewo mogło być zmienione do połowy), dalsze operacje
+dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
+zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
 ### Format pliku (wersja formatu 3)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
@@ -116,6 +150,17 @@ Strona wolna: `8` następna wolna u64.
 
 **Każda zmiana formatu = podbicie `FORMAT_VERSION` w `pager.rs` i aktualizacja tej sekcji.**
 
+### Format WAL (plik `<baza>-wal`, wersja 1)
+```
+nagłówek (32 B): magic "JDTWAL\0\0" | 8 wersja u32 | 12 rozmiar strony u32 | 16 sól u64
+                 | 24 CRC32C bajtów 0..24 | 28 zarezerwowane
+ramka (24 B + 4096 B): 0 numer strony u64 | 8 flagi u32 (1 = commit) | 12 suma u32 | 16 sól u64 | 24 strona
+```
+Suma ramki jest łańcuchowa (CRC32C od sumy poprzedniej ramki; pierwsza od CRC soli) i obejmuje
+nagłówek ramki bez pola sumy + stronę. Odtwarzanie czyta ramki do pierwszej złej (inna sól albo
+suma) i bierze transakcje do ostatniej ramki z flagą commit. Nagłówek bazy (strona 0) też idzie
+przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obcięcie pliku, fsync.
+
 ### Ważne cechy implementacji
 - Zero-copy przy schodzeniu po drzewie (`descend`, `raw_child`, `raw_leaf_get`) z wyszukiwaniem
   binarnym po slotach. To dało ~6× przyspieszenie; nie cofać.
@@ -139,12 +184,29 @@ Strona wolna: `8` następna wolna u64.
 - Brak wskaźników między liśćmi; iterator używa stosu ścieżki (ułatwia zwalnianie stron i przyszłe MVCC/COW).
 - Usuwanie zwalnia puste liście i węzły, zwija korzeń z jednym dzieckiem. Niedopełnione strony nie są scalane.
 - Zwalniane strony są zerowane (usunięte dane nie zostają w pliku).
-- `flush()`: brudne strony posortowane po numerze → `fsync` → nagłówek (licznik zmian +1) → `fsync`.
+- **Transakcje w pagerze**: brudna ramka cache = zmiana bieżącej transakcji. Commit: brudne strony
+  (posortowane) + nagłówek, jeśli się zmienił, jako ramki WAL; ostatnia z flagą commit; fsync w trybie
+  Full. Rollback: wyrzucenie brudnych ramek z cache + nagłówek z ostatniego commitu + cofnięcie końca
+  WAL. Transakcja większa niż cache: brudna strona wyrzucana z cache idzie do WAL bez flagi commit
+  (`pending`); jej ponowny odczyt oznacza ramkę jako brudną (żeby rollback ją usunął).
+- **Kolejność zapisów (nie zmieniać bez testów awarii!)**: checkpoint = fsync WAL → kopiowanie stron
+  do pliku bazy → fsync bazy → reset WAL (z fsync). Commit nigdy nie dotyka pliku bazy.
+- Odczyt strony: cache → WAL (`pending`, potem zatwierdzone) → plik bazy.
+- Otwarcie: odtworzenie WAL w pamięci → od razu checkpoint. Nowa baza: nagłówek idzie przez WAL
+  (utworzenie jest atomowe – awaria w trakcie = baza pusta, a nie uszkodzona).
+- Checkpoint automatyczny po 1000 zatwierdzonych ramkach (~4 MiB), przy `close()` i `Drop`.
+- Nowo utworzony plik bazy/WAL: fsync katalogu (bez tego plik może zniknąć po awarii zasilania).
+- **Testy awarii** (`crash_tests.rs`): deterministyczny scenariusz 40 transakcji (z rollbackami,
+  dużymi wartościami i wypychaniem stron do WAL przy cache 8 stron) uruchamiany ~200 razy z awarią
+  przy kolejnej operacji zapisu; symulowany dysk losowo gubi/zachowuje/rozdziera niezsynchronizowane
+  zapisy. Sprawdzone mutacjami: brak fsync przy commicie, ignorowanie flagi commit, brak fsync WAL
+  przed checkpointem i brak fsync bazy po checkpoincie – każda wykrywana.
 - Wyłączna blokada pliku (`File::try_lock`) → `Error::Locked` przy drugim otwarciu.
 
 ### Znane ograniczenia
-- **Brak WAL**: awaria w trakcie `flush()` może uszkodzić plik (wykryte przez sumy kontrolne, nie naprawione).
-- Jeden wątek; brak transakcji.
+- Jeden wątek, jedna transakcja naraz (faza 4). Izolacja trywialna (nie ma współbieżnych transakcji).
+- Duża transakcja zapisuje dane dwa razy (WAL + checkpoint); masowy insert ~25% wolniejszy niż bez WAL.
+- Plik `-wal` zostaje po zamknięciu (z samym nagłówkiem, 32 B); SQLite go usuwa.
 - Brak scalania stron; iterator dekoduje cały liść naraz.
 - Duża wartość jest w całości w pamięci (`Vec<u8>`); brak strumieniowego zapisu/odczytu (BLOB-y).
 - Strony przepełnienia idą przez buffer pool – zapis dużej wartości wypycha z cache strony drzewa.
@@ -174,6 +236,18 @@ Druga sesja (format 2 vs 3 – przepełnienie, ta sama maszyna, naprzemiennie):
 | get 64 KiB (dane w cache) | – | ~264 000 op/s ≈ 16 GiB/s |
 
 Plik po 1 mln losowych kluczy: 156 → 161 MiB (+3%, koszt slotów 2 B/wpis).
+
+Trzecia sesja – faza 3 (WAL + transakcje; operacje masowe w jednej transakcji + checkpoint):
+
+| Operacja | op/s |
+|---|---|
+| insert sekwencyjny (1 tx + checkpoint) | ~1 900 000 (wcześniej ~2,6 mln bez WAL – podwójny zapis) |
+| insert losowy (1 tx + checkpoint) | ~940 000 (wcześniej ~760 tys.: WAL zapisuje sekwencyjnie) |
+| get losowy | ~1 590 000 |
+| pełny skan | ~18 450 000 |
+| insert 64 KiB (1 tx + checkpoint) | ~400–800 MiB/s (duży rozrzut) |
+| autocommit put, `SyncMode::Full` | ~280 (limit fsync na macOS) |
+| autocommit put, `SyncMode::Normal` | ~42 000 |
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

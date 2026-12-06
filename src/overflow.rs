@@ -107,24 +107,18 @@ fn walk(pager: &mut Pager, first: PageId, len: u32, mut f: impl FnMut(PageId, &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::SyncMode;
+    use crate::storage::sim::SimDisk;
 
-    struct Temp(PathBuf);
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
-    /// Pager z jednym łańcuchem 3 stron (2 pełne + 100 B). Zwraca (pager, plik, pierwsza strona, długość).
-    fn setup(name: &str) -> (Pager, Temp, PageId, u32) {
-        let path = std::env::temp_dir().join(format!("jadeite-ovf-{name}-{}.jdt", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let mut pager = Pager::open(&path, 16).unwrap();
+    /// Pager na symulowanym dysku z jednym łańcuchem 3 stron (2 pełne + 100 B).
+    /// Zwraca (pager, pierwsza strona, długość).
+    fn setup() -> (Pager, PageId, u32) {
+        let disk = SimDisk::new(2);
+        let mut pager = Pager::open(disk.file(0), disk.file(1), 16, SyncMode::Normal).unwrap();
         let data: Vec<u8> = (0..2 * OVERFLOW_CAP + 100).map(|i| i as u8).collect();
         let first = write(&mut pager, &data).unwrap();
         assert_eq!(read(&mut pager, first, data.len() as u32).unwrap(), data);
-        (pager, Temp(path), first, data.len() as u32)
+        (pager, first, data.len() as u32)
     }
 
     fn assert_corrupt(r: Result<Vec<u8>>) {
@@ -134,31 +128,31 @@ mod tests {
     #[test]
     fn corrupted_chains_are_detected() {
         // zły typ strony w środku łańcucha
-        let (mut p, _t, first, len) = setup("type");
+        let (mut p, first, len) = setup();
         let second = get_u64(p.read(first).unwrap(), OFF_NEXT);
         p.write(second).unwrap()[OFF_TYPE] = PageType::Leaf as u8;
         assert_corrupt(read(&mut p, first, len));
 
         // zła liczba bajtów na stronie
-        let (mut p, _t, first, len) = setup("used");
+        let (mut p, first, len) = setup();
         put_u16(p.write(first).unwrap(), OFF_USED, 10);
         assert_corrupt(read(&mut p, first, len));
 
         // cykl: druga strona wskazuje z powrotem na pierwszą
-        let (mut p, _t, first, len) = setup("cycle");
+        let (mut p, first, len) = setup();
         let second = get_u64(p.read(first).unwrap(), OFF_NEXT);
         put_u64(p.write(second).unwrap(), OFF_NEXT, first);
         assert_corrupt(read(&mut p, first, len));
 
         // łańcuch dłuższy niż wartość (ostatnia strona ma następnika)
-        let (mut p, _t, first, len) = setup("long");
+        let (mut p, first, len) = setup();
         let second = get_u64(p.read(first).unwrap(), OFF_NEXT);
         let third = get_u64(p.read(second).unwrap(), OFF_NEXT);
         put_u64(p.write(third).unwrap(), OFF_NEXT, first);
         assert_corrupt(read(&mut p, first, len));
 
         // długości z liścia nie zgadzają się z łańcuchem albo są absurdalne
-        let (mut p, _t, first, len) = setup("len");
+        let (mut p, first, len) = setup();
         assert_corrupt(read(&mut p, first, len - 1));
         assert_corrupt(read(&mut p, first, len + 1));
         assert_corrupt(read(&mut p, first, 0));

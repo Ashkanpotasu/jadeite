@@ -1,19 +1,20 @@
 //! cargo run --release --example bench
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use jadeite::{Db, Options};
+use jadeite::{Db, Options, SyncMode};
 
 const N: u64 = 1_000_000;
 
 fn rate(label: &str, n: u64, start: Instant) {
     let s = start.elapsed().as_secs_f64();
-    println!("{label:<34} {:>8.2} s  {:>12.0} op/s", s, n as f64 / s);
+    println!("{label:<40} {:>8.2} s  {:>12.0} op/s", s, n as f64 / s);
 }
 
 fn rate_mb(label: &str, n: u64, size: usize, start: Instant) {
     let s = start.elapsed().as_secs_f64();
     let mib = (n as f64 * size as f64) / 1048576.0;
-    println!("{label:<34} {:>8.2} s  {:>12.0} op/s  {:>7.0} MiB/s", s, n as f64 / s, mib / s);
+    println!("{label:<40} {:>8.2} s  {:>12.0} op/s  {:>7.0} MiB/s", s, n as f64 / s, mib / s);
 }
 
 fn shuffle(v: &mut [u64]) {
@@ -26,34 +27,49 @@ fn shuffle(v: &mut [u64]) {
     }
 }
 
+/// Świeża ścieżka w katalogu tymczasowym (bez starej bazy i WAL).
+fn fresh(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(name);
+    remove(&p);
+    p
+}
+
+fn remove(p: &Path) {
+    let _ = std::fs::remove_file(p);
+    let mut wal = p.as_os_str().to_owned();
+    wal.push("-wal");
+    let _ = std::fs::remove_file(wal);
+}
+
 fn main() -> jadeite::Result<()> {
-    let dir = std::env::temp_dir();
-    let opts = Options { cache_pages: 32_768 }; // 128 MiB
+    let opts = Options { cache_pages: 32_768, ..Options::default() }; // 128 MiB, SyncMode::Full
     let value = [0x5Au8; 100];
 
-    // 1. sekwencyjne klucze (np. auto-increment ID)
-    let p1 = dir.join("jadeite-bench-seq.jdt");
-    let _ = std::fs::remove_file(&p1);
+    // 1. sekwencyjne klucze (np. auto-increment ID), jedna transakcja
+    let p1 = fresh("jadeite-bench-seq.jdt");
     let mut db = Db::open_with(&p1, opts.clone())?;
     let t = Instant::now();
+    let mut tx = db.begin();
     for i in 0..N {
-        db.put(&i.to_be_bytes(), &value)?;
+        tx.put(&i.to_be_bytes(), &value)?;
     }
-    db.flush()?;
-    rate("insert sekwencyjny (+flush)", N, t);
+    tx.commit()?;
+    db.checkpoint()?;
+    rate("insert sekwencyjny (1 tx + checkpoint)", N, t);
 
-    // 2. losowe klucze
-    let p2 = dir.join("jadeite-bench-rand.jdt");
-    let _ = std::fs::remove_file(&p2);
+    // 2. losowe klucze, jedna transakcja
+    let p2 = fresh("jadeite-bench-rand.jdt");
     let mut keys: Vec<u64> = (0..N).collect();
     shuffle(&mut keys);
     let mut db2 = Db::open_with(&p2, opts.clone())?;
     let t = Instant::now();
+    let mut tx = db2.begin();
     for k in &keys {
-        db2.put(&k.to_be_bytes(), &value)?;
+        tx.put(&k.to_be_bytes(), &value)?;
     }
-    db2.flush()?;
-    rate("insert losowy (+flush)", N, t);
+    tx.commit()?;
+    db2.checkpoint()?;
+    rate("insert losowy (1 tx + checkpoint)", N, t);
 
     shuffle(&mut keys);
     let t = Instant::now();
@@ -72,6 +88,47 @@ fn main() -> jadeite::Result<()> {
     rate("pełny skan", N, t);
 
     let stats = db2.check_integrity()?;
+    let s1 = db.check_integrity()?;
+    drop(db);
+    drop(db2);
+    remove(&p1);
+    remove(&p2);
+
+    // 3. duże wartości (strony przepełnienia): 2000 × 64 KiB = 125 MiB, jedna transakcja
+    let p3 = fresh("jadeite-bench-large.jdt");
+    const LARGE_N: u64 = 2_000;
+    let big = vec![0xA5u8; 64 * 1024];
+    let mut db3 = Db::open_with(&p3, opts.clone())?;
+    let t = Instant::now();
+    let mut tx = db3.begin();
+    for i in 0..LARGE_N {
+        tx.put(&i.to_be_bytes(), &big)?;
+    }
+    tx.commit()?;
+    db3.checkpoint()?;
+    rate_mb("insert 64 KiB (1 tx + checkpoint)", LARGE_N, big.len(), t);
+    let t = Instant::now();
+    for i in 0..LARGE_N {
+        let k = (i * 7919) % LARGE_N; // pseudolosowa kolejność
+        assert_eq!(db3.get(&k.to_be_bytes())?.map(|v| v.len()), Some(big.len()));
+    }
+    rate_mb("get 64 KiB", LARGE_N, big.len(), t);
+    drop(db3);
+    remove(&p3);
+
+    // 4. małe transakcje (autocommit: każdy put to osobny commit)
+    for (sync, n) in [(SyncMode::Full, 2_000u64), (SyncMode::Normal, 200_000)] {
+        let p = fresh("jadeite-bench-commit.jdt");
+        let mut db = Db::open_with(&p, Options { sync, ..opts.clone() })?;
+        let t = Instant::now();
+        for i in 0..n {
+            db.put(&(i * 2_654_435_761 % 1_000_003).to_be_bytes(), &value)?;
+        }
+        rate(&format!("autocommit put, SyncMode::{sync:?}"), n, t);
+        drop(db);
+        remove(&p);
+    }
+
     println!(
         "\nlosowe: głębokość {}, liście {}, wypełnienie {:.0}%, plik {:.1} MiB",
         stats.depth,
@@ -79,38 +136,11 @@ fn main() -> jadeite::Result<()> {
         stats.leaf_fill * 100.0,
         (stats.total_pages * jadeite::PAGE_SIZE as u64) as f64 / 1048576.0
     );
-    let s1 = db.check_integrity()?;
     println!(
         "sekwencyjne: głębokość {}, wypełnienie {:.0}%, plik {:.1} MiB",
         s1.depth,
         s1.leaf_fill * 100.0,
         (s1.total_pages * jadeite::PAGE_SIZE as u64) as f64 / 1048576.0
     );
-
-    // 3. duże wartości (strony przepełnienia): 2000 × 64 KiB = 125 MiB
-    let p3 = dir.join("jadeite-bench-large.jdt");
-    let _ = std::fs::remove_file(&p3);
-    const LARGE_N: u64 = 2_000;
-    let big = vec![0xA5u8; 64 * 1024];
-    let mut db3 = Db::open_with(&p3, opts.clone())?;
-    let t = Instant::now();
-    for i in 0..LARGE_N {
-        db3.put(&i.to_be_bytes(), &big)?;
-    }
-    db3.flush()?;
-    rate_mb("insert 64 KiB (+flush)", LARGE_N, big.len(), t);
-    let t = Instant::now();
-    for i in 0..LARGE_N {
-        let k = (i * 7919) % LARGE_N; // pseudolosowa kolejność
-        assert_eq!(db3.get(&k.to_be_bytes())?.map(|v| v.len()), Some(big.len()));
-    }
-    rate_mb("get 64 KiB", LARGE_N, big.len(), t);
-
-    drop(db);
-    drop(db2);
-    drop(db3);
-    let _ = std::fs::remove_file(&p1);
-    let _ = std::fs::remove_file(&p2);
-    let _ = std::fs::remove_file(&p3);
     Ok(())
 }

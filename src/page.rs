@@ -66,3 +66,24 @@ pub fn put_u32(b: &mut [u8], off: usize, v: u32) {
 pub fn put_u64(b: &mut [u8], off: usize, v: u64) {
     b[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
+
+/// Szybki hasz dla numerów stron (mnożenie Fibonacciego zamiast SipHash).
+#[derive(Default)]
+pub struct PageIdHasher(u64);
+
+impl std::hash::Hasher for PageIdHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Mapa o kluczu = numer strony.
+pub type PageMap<V> = std::collections::HashMap<PageId, V, std::hash::BuildHasherDefault<PageIdHasher>>;

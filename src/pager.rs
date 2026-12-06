@@ -1,4 +1,4 @@
-//! Pager: plik podzielony na strony + buffer pool (cache stron w RAM).
+//! Pager: plik podzielony na strony + buffer pool (cache stron w RAM) + transakcje przez WAL.
 //!
 //! Strona 0 to nagłówek pliku:
 //!
@@ -12,22 +12,30 @@
 //! 24      8        liczba stron w pliku
 //! 32      8        głowa listy wolnych stron (0 = brak)
 //! 40      8        korzeń B+drzewa (0 = puste drzewo)
-//! 48      8        licznik zmian (rośnie przy każdym flush)
+//! 48      8        licznik zmian (rośnie przy każdym commicie, który zmienia nagłówek)
 //! ```
+//!
+//! **Transakcje.** Każda zmiana strony w cache to część bieżącej transakcji (ramka „brudna”).
+//! `commit` dopisuje brudne strony (i nagłówek, jeśli się zmienił) do WAL; `rollback` po prostu
+//! wyrzuca brudne ramki z cache i przywraca nagłówek z ostatniego commitu. Plik bazy zmienia
+//! się tylko w `checkpoint`. Gdy transakcja nie mieści się w cache, nadmiarowe strony trafiają
+//! do WAL jako niezatwierdzone ramki (bez znacznika commitu – po awarii są ignorowane).
 //!
 //! Cache używa algorytmu CLOCK (przybliżenie LRU o stałym koszcie).
 
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
-use std::fs::{File, OpenOptions, TryLockError};
+use std::collections::HashSet;
 use std::io;
-use std::path::Path;
 
+use crate::SyncMode;
 use crate::error::{Error, Result};
 use crate::page::*;
+use crate::storage::Storage;
+use crate::wal::Wal;
 
 const MAGIC: &[u8; 8] = b"JADEITE\0";
 const FORMAT_VERSION: u32 = 3;
+/// Checkpoint, gdy w WAL jest tyle zatwierdzonych ramek (~4 MiB).
+const CHECKPOINT_FRAMES: u64 = 1000;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Header {
@@ -38,6 +46,10 @@ pub struct Header {
 }
 
 impl Header {
+    fn new() -> Header {
+        Header { page_count: 1, freelist_head: 0, root: 0, change_counter: 0 }
+    }
+
     fn encode(&self, buf: &mut PageBuf) {
         buf.fill(0);
         buf[OFF_TYPE] = PageType::Header as u8;
@@ -66,109 +78,95 @@ impl Header {
         if page_size != PAGE_SIZE {
             return Err(Error::Corruption(format!("unsupported page size {page_size}")));
         }
-        Ok(Header {
+        let h = Header {
             page_count: get_u64(buf, 24),
             freelist_head: get_u64(buf, 32),
             root: get_u64(buf, 40),
             change_counter: get_u64(buf, 48),
-        })
-    }
-}
-
-/// Szybki hasz dla numerów stron (mnożenie Fibonacciego zamiast SipHash).
-#[derive(Default)]
-struct PageIdHasher(u64);
-
-impl Hasher for PageIdHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(8) ^ b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        };
+        if h.page_count == 0 {
+            return Err(Error::Corruption("header claims zero pages".into()));
         }
-    }
-    fn write_u64(&mut self, n: u64) {
-        self.0 = n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-    fn finish(&self) -> u64 {
-        self.0
+        Ok(h)
     }
 }
-
-type PageTable = HashMap<PageId, usize, BuildHasherDefault<PageIdHasher>>;
 
 struct Frame {
     id: Option<PageId>,
     data: Box<PageBuf>,
+    /// Zmieniona w bieżącej (niezatwierdzonej) transakcji.
     dirty: bool,
     referenced: bool,
 }
 
 pub struct Pager {
-    file: File,
+    db: Box<dyn Storage>,
+    wal: Wal,
+    sync: SyncMode,
     frames: Vec<Frame>,
-    table: PageTable,
+    table: PageMap<usize>,
+    /// Ramki oznaczone jako brudne w bieżącej transakcji (mogą się powtarzać).
+    dirty_list: Vec<usize>,
     hand: usize,
+    /// Nagłówek bieżącej transakcji.
     header: Header,
+    /// Nagłówek z ostatniego commitu.
+    committed: Header,
     header_dirty: bool,
+    /// Ustawiane po błędzie zapisu w commit/checkpoint: stan pliku jest wtedy niepewny
+    /// (np. fsync zawiódł), więc dalsze zapisy są odrzucane do ponownego otwarcia bazy.
+    poisoned: bool,
 }
 
 impl Pager {
-    pub fn open(path: &Path, cache_pages: usize) -> Result<Pager> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-
-        // Wyłączna blokada: dwie instancje piszące do jednego pliku = pewne uszkodzenie.
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(Error::Locked),
-            Err(TryLockError::Error(e)) => return Err(e.into()),
-        }
-
-        let len = file.metadata()?.len();
-        let header = if len == 0 {
-            let h = Header { page_count: 1, freelist_head: 0, root: 0, change_counter: 0 };
-            let mut buf = Box::new([0u8; PAGE_SIZE]);
-            h.encode(&mut buf);
-            write_at(&file, &buf[..], 0)?;
-            file.sync_all()?;
-            h
+    /// Otwiera bazę: odtwarza zatwierdzone transakcje z WAL i od razu robi checkpoint.
+    pub fn open(mut db: Box<dyn Storage>, wal: Box<dyn Storage>, cache_pages: usize, sync: SyncMode) -> Result<Pager> {
+        let mut wal = Wal::open(wal)?;
+        let db_len = db.size()?;
+        let mut buf = Box::new([0u8; PAGE_SIZE]);
+        let fresh = if let Some((off, _)) = wal.lookup(0) {
+            wal.read_page(off, &mut buf)?;
+            false
+        } else if db_len == 0 {
+            true // nowa baza (albo awaria przed pierwszym commitem – też nic w niej nie ma)
+        } else if db_len < PAGE_SIZE as u64 {
+            return Err(Error::Corruption("file too short to be a database".into()));
         } else {
-            if len < PAGE_SIZE as u64 {
-                return Err(Error::Corruption("file too short to be a database".into()));
-            }
-            let mut buf = Box::new([0u8; PAGE_SIZE]);
-            read_at(&file, &mut buf[..], 0)?;
-            let h = Header::decode(&buf)?;
-            if h.page_count == 0 || h.page_count.saturating_mul(PAGE_SIZE as u64) > len {
-                return Err(Error::Corruption(format!(
-                    "header claims {} pages but file has {} bytes",
-                    h.page_count, len
-                )));
-            }
-            h
+            db.read_at(&mut buf[..], 0)?;
+            false
         };
+        let header = if fresh { Header::new() } else { Header::decode(&buf)? };
 
         let n = cache_pages.max(8);
         let frames = (0..n)
-            .map(|_| Frame {
-                id: None,
-                data: Box::new([0u8; PAGE_SIZE]),
-                dirty: false,
-                referenced: false,
-            })
+            .map(|_| Frame { id: None, data: Box::new([0u8; PAGE_SIZE]), dirty: false, referenced: false })
             .collect();
-
-        Ok(Pager {
-            file,
+        let mut pager = Pager {
+            db,
+            wal,
+            sync,
             frames,
-            table: PageTable::with_capacity_and_hasher(n, Default::default()),
+            table: PageMap::with_capacity_and_hasher(n, Default::default()),
+            dirty_list: Vec::new(),
             hand: 0,
             header,
-            header_dirty: false,
-        })
+            committed: header,
+            header_dirty: fresh,
+            poisoned: false,
+        };
+        if fresh {
+            pager.commit()?; // nagłówek nowej bazy też idzie przez WAL – utworzenie jest atomowe
+        }
+        pager.checkpoint()?;
+
+        let len = pager.db.size()?;
+        if pager.header.page_count.saturating_mul(PAGE_SIZE as u64) > len {
+            return Err(Error::Corruption(format!(
+                "header claims {} pages but file has {} bytes",
+                pager.header.page_count, len
+            )));
+        }
+        Ok(pager)
     }
 
     pub fn header(&self) -> &Header {
@@ -190,6 +188,22 @@ impl Pager {
         Ok(())
     }
 
+    fn check_poisoned(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Io(io::Error::other(
+                "database is unusable after an earlier write failure; reopen it",
+            )));
+        }
+        Ok(())
+    }
+
+    fn mark_dirty(&mut self, i: usize) {
+        if !self.frames[i].dirty {
+            self.frames[i].dirty = true;
+            self.dirty_list.push(i);
+        }
+    }
+
     /// Strona do odczytu.
     pub fn read(&mut self, id: PageId) -> Result<&PageBuf> {
         self.check_id(id)?;
@@ -201,18 +215,16 @@ impl Pager {
     pub fn write(&mut self, id: PageId) -> Result<&mut PageBuf> {
         self.check_id(id)?;
         let i = self.frame_for(id, true)?;
-        let f = &mut self.frames[i];
-        f.dirty = true;
-        Ok(&mut f.data)
+        self.mark_dirty(i);
+        Ok(&mut self.frames[i].data)
     }
 
     /// Strona do całkowitego nadpisania: jeśli nie ma jej w cache, nie jest czytana z dysku.
     pub fn overwrite(&mut self, id: PageId) -> Result<&mut PageBuf> {
         self.check_id(id)?;
         let i = self.frame_for(id, false)?;
-        let f = &mut self.frames[i];
-        f.dirty = true;
-        Ok(&mut f.data)
+        self.mark_dirty(i);
+        Ok(&mut self.frames[i].data)
     }
 
     /// Przydziela stronę: najpierw z listy wolnych, w ostateczności rozszerza plik.
@@ -267,31 +279,110 @@ impl Pager {
         Ok(out)
     }
 
-    /// Zapisuje wszystkie zmienione strony, potem nagłówek; po każdym etapie fsync.
-    pub fn flush(&mut self) -> Result<()> {
-        let mut dirty: Vec<usize> =
-            (0..self.frames.len()).filter(|&i| self.frames[i].dirty).collect();
-        if dirty.is_empty() && !self.header_dirty {
+    /// Zatwierdza bieżącą transakcję: brudne strony (+ nagłówek) do WAL, w trybie `Full` fsync.
+    /// Po błędzie wołający musi zrobić `rollback`.
+    pub fn commit(&mut self) -> Result<()> {
+        self.check_poisoned()?;
+        let mut dirty = std::mem::take(&mut self.dirty_list);
+        dirty.retain(|&i| self.frames[i].dirty);
+        dirty.sort_unstable_by_key(|&i| self.frames[i].id);
+        dirty.dedup();
+        if dirty.is_empty() && !self.header_dirty && !self.wal.has_pending() {
+            return Ok(()); // transakcja tylko czytała
+        }
+        for &i in &dirty {
+            let f = &mut self.frames[i];
+            seal(&mut f.data, f.id.expect("dirty frame without page id"));
+        }
+        // Znacznik commitu musi być na jakiejś ramce: gdy nie ma brudnych stron (wszystko
+        // zostało wcześniej wypchnięte do WAL), commit niesie ramka nagłówka.
+        let with_header = self.header_dirty || dirty.is_empty();
+        let mut header_buf = Box::new([0u8; PAGE_SIZE]);
+        let mut header = self.header;
+        if with_header {
+            header.change_counter += 1;
+            header.encode(&mut header_buf);
+        }
+        let mut pages: Vec<(PageId, &PageBuf)> =
+            dirty.iter().map(|&i| (self.frames[i].id.unwrap(), &*self.frames[i].data)).collect();
+        if with_header {
+            pages.push((0, &header_buf));
+        }
+        let written = self.wal.append(&pages, true);
+        let result = match (written, self.sync) {
+            (Ok(()), SyncMode::Full) => self.wal.sync(),
+            (r, _) => r,
+        };
+        if let Err(e) = result {
+            // Nie wiemy, co dotarło na dysk – nie ryzykujemy dalszych zapisów.
+            self.poisoned = true;
+            self.dirty_list = dirty;
+            return Err(e);
+        }
+        self.wal.mark_committed();
+        for &i in &dirty {
+            self.frames[i].dirty = false;
+        }
+        self.header = header;
+        self.committed = header;
+        self.header_dirty = false;
+        if self.wal.committed_frames() >= CHECKPOINT_FRAMES {
+            self.checkpoint()?;
+        }
+        Ok(())
+    }
+
+    /// Wycofuje bieżącą transakcję: brudne ramki znikają z cache, nagłówek wraca do stanu
+    /// z ostatniego commitu, niezatwierdzone ramki w WAL zostaną nadpisane.
+    pub fn rollback(&mut self) {
+        for f in &mut self.frames {
+            if f.dirty {
+                if let Some(id) = f.id.take() {
+                    self.table.remove(&id);
+                }
+                f.dirty = false;
+                f.referenced = false;
+            }
+        }
+        self.dirty_list.clear();
+        self.wal.rollback();
+        self.header = self.committed;
+        self.header_dirty = false;
+    }
+
+    /// Kopiuje zatwierdzone strony z WAL do pliku bazy i czyści WAL.
+    /// Wolno wołać tylko poza transakcją (bez brudnych stron).
+    pub fn checkpoint(&mut self) -> Result<()> {
+        self.check_poisoned()?;
+        debug_assert!(self.frames.iter().all(|f| !f.dirty), "checkpoint inside a transaction");
+        if self.wal.committed_frames() == 0 {
             return Ok(());
         }
-        // Zapis w kolejności numerów stron = bardziej sekwencyjne I/O.
-        dirty.sort_by_key(|&i| self.frames[i].id);
-        for i in dirty {
-            let f = &mut self.frames[i];
-            let id = f.id.expect("dirty frame without page id");
-            seal(&mut f.data, id);
-            write_at(&self.file, &f.data[..], id * PAGE_SIZE as u64)?;
-            f.dirty = false;
+        let result = self.checkpoint_inner();
+        if result.is_err() {
+            self.poisoned = true;
         }
-        self.file.sync_data()?;
+        result
+    }
 
-        self.header.change_counter += 1;
+    fn checkpoint_inner(&mut self) -> Result<()> {
+        // Najpierw WAL musi być trwały (w trybie Normal commit nie robił fsync): po awarii
+        // w trakcie kopiowania plik bazy jest częściowo nowy i tylko WAL pozwala to dokończyć.
+        self.wal.sync()?;
         let mut buf = Box::new([0u8; PAGE_SIZE]);
-        self.header.encode(&mut buf);
-        write_at(&self.file, &buf[..], 0)?;
-        self.file.sync_data()?;
-        self.header_dirty = false;
-        Ok(())
+        for (id, off) in self.wal.committed_pages() {
+            // Czysta ramka w cache = dokładnie zatwierdzona wersja; oszczędzamy odczyt z WAL.
+            let data: &PageBuf = match self.table.get(&id) {
+                Some(&i) => &self.frames[i].data,
+                None => {
+                    self.wal.read_page(off, &mut buf)?;
+                    &buf
+                }
+            };
+            self.db.write_at(&data[..], id * PAGE_SIZE as u64)?;
+        }
+        self.db.sync()?;
+        self.wal.reset()
     }
 
     fn frame_for(&mut self, id: PageId, load: bool) -> Result<usize> {
@@ -301,8 +392,15 @@ impl Pager {
         }
         let i = self.victim()?;
         let f = &mut self.frames[i];
+        let mut uncommitted = false;
         if load {
-            read_at(&self.file, &mut f.data[..], id * PAGE_SIZE as u64)?;
+            match self.wal.lookup(id) {
+                Some((off, pending)) => {
+                    self.wal.read_page(off, &mut f.data)?;
+                    uncommitted = pending;
+                }
+                None => self.db.read_at(&mut f.data[..], id * PAGE_SIZE as u64)?,
+            }
             if !verify(&f.data, id) {
                 return Err(Error::Corruption(format!("checksum mismatch on page {id}")));
             }
@@ -313,11 +411,16 @@ impl Pager {
         f.dirty = false;
         f.referenced = true;
         self.table.insert(id, i);
+        if uncommitted {
+            // Wersja z tej samej, jeszcze otwartej transakcji: przy rollbacku musi zniknąć.
+            self.mark_dirty(i);
+        }
         Ok(i)
     }
 
     /// CLOCK: wskazówka obiega ramki; ramka z ustawionym bitem „referenced” dostaje
-    /// drugą szansę, pierwsza bez niego jest wyrzucana (z zapisem, jeśli brudna).
+    /// drugą szansę, pierwsza bez niego jest wyrzucana. Brudna (niezatwierdzona) strona
+    /// trafia przy tym do WAL jako ramka bez znacznika commitu.
     fn victim(&mut self) -> Result<usize> {
         loop {
             let i = self.hand;
@@ -330,7 +433,7 @@ impl Pager {
             }
             if f.dirty {
                 seal(&mut f.data, id);
-                write_at(&self.file, &f.data[..], id * PAGE_SIZE as u64)?;
+                self.wal.append(&[(id, &f.data)], false)?;
                 f.dirty = false;
             }
             self.table.remove(&id);
@@ -338,44 +441,4 @@ impl Pager {
             return Ok(i);
         }
     }
-}
-
-#[cfg(unix)]
-fn read_at(file: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.read_exact_at(buf, off)
-}
-
-#[cfg(unix)]
-fn write_at(file: &File, buf: &[u8], off: u64) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.write_all_at(buf, off)
-}
-
-#[cfg(windows)]
-fn read_at(file: &File, mut buf: &mut [u8], mut off: u64) -> io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file.seek_read(buf, off)?;
-        if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        buf = &mut buf[n..];
-        off += n as u64;
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn write_at(file: &File, mut buf: &[u8], mut off: u64) -> io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file.seek_write(buf, off)?;
-        if n == 0 {
-            return Err(io::ErrorKind::WriteZero.into());
-        }
-        buf = &buf[n..];
-        off += n as u64;
-    }
-    Ok(())
 }
