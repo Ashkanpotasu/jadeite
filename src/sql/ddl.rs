@@ -8,7 +8,7 @@ use std::ops::Bound as Range;
 use super::ast::*;
 use super::catalog::{self, Check, Column, ForeignKey, Index, Table};
 use super::exec::{Env, add_index_entry, bind_checks, checked_entry, checked_key, default_expr, key_text, set_detail};
-use super::expr::{Binder, Bound, Sequences, eval, eval_bool};
+use super::expr::{Binder, Bound, ScopeTable, Session, eval, eval_bool};
 use super::foreign::{key_of, missing_parent, parent_exists};
 use super::parser::{parse_expr, rename_in_expr};
 use super::types::{DataType, Value};
@@ -96,7 +96,7 @@ fn check_violated(t: &Table, c: &Check) -> Error {
 
 /// Sprawdza wartość domyślną od razu, a nie dopiero przy pierwszym INSERT.
 fn check_default(w: &mut WriteView, env: Env, e: &Expr, column: &str, ty: DataType) -> Result<()> {
-    let sequences = Sequences::new(w, &env.shared.objects, true);
+    let sequences = Session::new(w, &env.shared.objects, true, true);
     Binder::plain(&[], env.now, Some(&sequences)).assign(e, column, ty).map(drop).map_err(|err| match err {
         Error::Sql(s) if s.code == "42703" => {
             sql_err_at("0A000", "cannot use column reference in DEFAULT expression", s.position.unwrap_or(0))
@@ -198,7 +198,7 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
     let names = c.checks.iter().map(|c| &c.0).chain(c.foreign.iter().map(|f| &f.0));
     let reserved: Vec<&str> = names.flatten().map(|n| n.text.as_str()).collect();
     for (name, expr, text) in &c.checks {
-        let b = Binder { table: Some(t), visible: &t.name, ..Binder::plain(&[], env.now, None) };
+        let b = Binder { tables: &[ScopeTable { visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, None) };
         let bound = b.boolean(expr, "CHECK")?;
         let mut used = Vec::new();
         bound.columns(&mut used);
@@ -209,7 +209,7 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
         };
         let name = constraint_name(t, name.as_ref(), &reserved, &base, "check")?;
         let check = Check { name, expr: expr.clone(), text: text.clone() };
-        scan_rows(w, t, |_, _, row| match eval_bool(&bound, &row)? {
+        scan_rows(w, t, |_, _, row| match eval_bool(&bound, &row, None)? {
             Some(false) => Err(check_violated(t, &check)),
             _ => Ok(()),
         })?;
@@ -476,7 +476,7 @@ fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: 
             return Err(contains_nulls(&new, c));
         }
         for (e, c) in checks.iter().zip(&new.checks) {
-            if eval_bool(e, &row)? == Some(false) {
+            if eval_bool(e, &row, None)? == Some(false) {
                 return Err(check_violated(&new, c));
             }
         }
@@ -505,7 +505,7 @@ fn add_column(w: &mut WriteView, env: Env, t: &mut Table, col: &ColumnSpec, prim
     let mut new = t.clone();
     new.columns.push(new_column(w, env, &t.name, col)?);
     let c = t.columns.len();
-    let sequences = Sequences::new(w, &env.shared.objects, true);
+    let sequences = Session::new(w, &env.shared.objects, true, true);
     let default = default_expr(&Binder::plain(&[], env.now, Some(&sequences)), &new, c)?;
     let used = sequences.into_used();
     if default == Bound::Const(Value::Null) {
@@ -519,7 +519,7 @@ fn add_column(w: &mut WriteView, env: Env, t: &mut Table, col: &ColumnSpec, prim
     }
     rebuild(w, env, t, new, |row| {
         let mut row = row.to_vec();
-        row.push(eval(&default, &[])?.into_owned());
+        row.push(eval(&default, &[], None)?.into_owned());
         Ok(row)
     })?;
     used.iter().try_for_each(|s| catalog::save_sequence(w, s))
@@ -589,7 +589,7 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
         return Ok(());
     }
     let this = Expr::Column { table: None, name: Name { text: old.name.clone(), pos: 0 } };
-    let b = Binder { table: Some(t), visible: &t.name, ..Binder::plain(&[], env.now, None) };
+    let b = Binder { tables: &[ScopeTable { visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, None) };
     let value = b.assign(using.unwrap_or(&this), &old.name, ty).map_err(|e| match e {
         Error::Sql(s) if s.code == "42804" && using.is_none() => {
             let mut e = sql_err("42804", format!("column \"{}\" cannot be cast automatically to type {}", old.name, ty.base_name()));
@@ -613,7 +613,7 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
     }
     rebuild(w, env, t, new, |row| {
         let mut new = row.to_vec();
-        new[c] = eval(&value, row)?.into_owned();
+        new[c] = eval(&value, row, None)?.into_owned();
         Ok(new)
     })
 }

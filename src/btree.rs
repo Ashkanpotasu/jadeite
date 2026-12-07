@@ -1016,7 +1016,16 @@ impl<P: PageWrite> BTree<P> {
 
 /// Iterator po zakresie kluczy, w kolejności rosnącej.
 pub struct Iter<'a> {
-    tree: BTree<Source<'a>>,
+    source: Source<'a>,
+    scan: Scan,
+    /// Błąd do zwrócenia przy pierwszym `next`.
+    error: Option<Error>,
+}
+
+/// Pozycja iteratora bez źródła stron: dostaje je przy każdym kroku, więc kilka skanów (JOIN,
+/// podzapytania) może na zmianę czytać z jednej transakcji. Drzewo nie może się w trakcie zmieniać.
+pub(crate) struct Scan {
+    root: Root,
     start: Bound<Vec<u8>>,
     end: Bound<Vec<u8>>,
     /// Ścieżka od korzenia: (dzieci węzła, indeks bieżącego dziecka).
@@ -1026,8 +1035,6 @@ pub struct Iter<'a> {
     pos: usize,
     started: bool,
     done: bool,
-    /// Błąd do zwrócenia przy pierwszym `next`.
-    error: Option<Error>,
 }
 
 /// Skąd iterator czyta strony.
@@ -1061,18 +1068,8 @@ impl PageRead for Source<'_> {
 
 impl<'a> Iter<'a> {
     pub(crate) fn new(source: Source<'a>, root: Root, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'a> {
-        Iter {
-            tree: BTree::new(source, root),
-            start: start.map(|s| s.to_vec()),
-            end: end.map(|e| e.to_vec()),
-            stack: Vec::new(),
-            keys: Vec::new(),
-            vals: Vec::new(),
-            pos: 0,
-            started: false,
-            done: false,
-            error: None,
-        }
+        let scan = Scan::new(root, start.map(|s| s.to_vec()), end.map(|e| e.to_vec()));
+        Iter { source, scan, error: None }
     }
 
     /// Iterator, który od razu zwraca błąd (np. dla przerwanej transakcji).
@@ -1083,17 +1080,36 @@ impl<'a> Iter<'a> {
     }
 
     pub(crate) fn set_end(&mut self, end: Bound<Vec<u8>>) {
-        self.end = end;
+        self.scan.end = end;
+    }
+}
+
+impl Iterator for Iter<'_> {
+    type Item = Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(e) = self.error.take() {
+            self.scan.done = true;
+            return Some(Err(e));
+        }
+        self.scan.next(&mut self.source)
+    }
+}
+
+impl Scan {
+    pub fn new(root: Root, start: Bound<Vec<u8>>, end: Bound<Vec<u8>>) -> Scan {
+        Scan { root, start, end, stack: Vec::new(), keys: Vec::new(), vals: Vec::new(), pos: 0, started: false, done: false }
     }
 
-    fn seek(&mut self) -> Result<()> {
-        let mut id = self.tree.root();
+    fn seek(&mut self, source: &mut impl PageRead) -> Result<()> {
+        let mut tree = BTree::new(source, self.root);
+        let mut id = tree.root();
         if id == 0 {
             self.done = true;
             return Ok(());
         }
         loop {
-            match self.tree.load(id)? {
+            match tree.load(id)? {
                 Node::Internal { keys, children } => {
                     let idx = match &self.start {
                         Bound::Unbounded => 0,
@@ -1117,7 +1133,8 @@ impl<'a> Iter<'a> {
     }
 
     /// Przechodzi do następnego liścia. `false` = koniec drzewa.
-    fn next_leaf(&mut self) -> Result<bool> {
+    fn next_leaf(&mut self, source: &mut impl PageRead) -> Result<bool> {
+        let mut tree = BTree::new(source, self.root);
         let mut id = loop {
             let Some((children, idx)) = self.stack.last_mut() else { return Ok(false) };
             if *idx + 1 < children.len() {
@@ -1127,7 +1144,7 @@ impl<'a> Iter<'a> {
             self.stack.pop();
         };
         loop {
-            match self.tree.load(id)? {
+            match tree.load(id)? {
                 Node::Internal { children, .. } => {
                     id = children[0];
                     self.stack.push((children, 0));
@@ -1141,19 +1158,11 @@ impl<'a> Iter<'a> {
             }
         }
     }
-}
 
-impl Iterator for Iter<'_> {
-    type Item = Result<(Vec<u8>, Vec<u8>)>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if let Some(e) = self.error.take() {
-            self.done = true;
-            return Some(Err(e));
-        }
+    pub fn next(&mut self, source: &mut impl PageRead) -> Option<Result<(Vec<u8>, Vec<u8>)>> {
         if !self.started {
             self.started = true;
-            if let Err(e) = self.seek() {
+            if let Err(e) = self.seek(source) {
                 self.done = true;
                 return Some(Err(e));
             }
@@ -1176,7 +1185,7 @@ impl Iterator for Iter<'_> {
                 let key = std::mem::take(&mut self.keys[self.pos]);
                 let val = std::mem::replace(&mut self.vals[self.pos], Payload::Inline(Vec::new()));
                 self.pos += 1;
-                return match self.tree.materialize(val) {
+                return match BTree::new(&mut *source, self.root).materialize(val) {
                     Ok(val) => Some(Ok((key, val))),
                     Err(e) => {
                         self.done = true;
@@ -1184,7 +1193,7 @@ impl Iterator for Iter<'_> {
                     }
                 };
             }
-            match self.next_leaf() {
+            match self.next_leaf(source) {
                 Ok(true) => continue,
                 Ok(false) => self.done = true,
                 Err(e) => {

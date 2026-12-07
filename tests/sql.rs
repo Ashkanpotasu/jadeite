@@ -151,9 +151,18 @@ fn error_codes() {
         ("CREATE TABLE x (a INT NULL NOT NULL)", "42601"), ("CREATE TABLE x (a BOOL DEFAULT NOT NULL)", "42601"), ("CREATE TABLE user (a INT)", "42601"),
         ("CREATE TABLE x (a VARCHAR(0))", "22023"), ("DROP TABLE nope", "42P01"), ("DROP TABLE IF EXISTS nope", "ok"),
         // znane PostgreSQL, u nas jeszcze nie: wyraźny błąd zamiast cichego pominięcia
-        ("SELECT * FROM t JOIN t x ON true", "0A000"),
-        ("SELECT * FROM t, t x", "0A000"), ("SELECT id FROM t FOR UPDATE", "0A000"),
-        ("SELECT (SELECT 1)", "0A000"), ("SELECT CASE WHEN true THEN 1 END", "0A000"),
+        ("SELECT id FROM t FOR UPDATE", "0A000"), ("SELECT * FROM t NATURAL JOIN t x", "0A000"), ("SELECT * FROM t, LATERAL (SELECT 1) x", "0A000"),
+        ("UPDATE t SET n = 1 FROM t x", "0A000"), ("DELETE FROM t USING t x", "0A000"), ("SELECT 1 = ANY ('{1}')", "0A000"),
+        ("CREATE TABLE x (a INT DEFAULT (SELECT 1))", "0A000"), ("CREATE TABLE x (a INT CHECK (a IN (SELECT 1)))", "0A000"),
+        ("DELETE FROM t RETURNING (SELECT 1)", "0A000"),
+        // JOIN-y i podzapytania
+        ("SELECT * FROM t, t", "42712"), ("SELECT id FROM t, t x", "42702"), ("SELECT * FROM t JOIN t x", "42601"), ("SELECT * FROM t CROSS JOIN t x ON true", "42601"),
+        ("SELECT * FROM t JOIN t x USING (nope)", "42703"), ("SELECT * FROM t JOIN t x ON y.id = 1", "42P01"), ("SELECT * FROM t JOIN t x ON 1", "42804"),
+        ("SELECT * FROM t a JOIN t b ON a.id = c.id JOIN t c ON true", "42P01"), ("SELECT * FROM t JOIN t x ON count(*) = 1", "42803"),
+        ("SELECT * FROM t, (SELECT t.id) x", "42P01"), ("SELECT * FROM (SELECT id FROM t) x(a, b)", "42P10"), ("SELECT (SELECT 1, 2)", "42601"),
+        ("SELECT 1 IN (SELECT 1, 2)", "42601"), ("SELECT (SELECT 1 FROM nope)", "42P01"), ("SELECT 1 IN (SELECT 'a'::text)", "42883"),
+        ("SELECT CASE WHEN 1 THEN 2 END", "42804"), ("SELECT CASE WHEN true THEN 1 ELSE 'a'::text END", "42804"), ("SELECT CASE END", "42601"),
+        ("SELECT (SELECT x FROM (SELECT 1 AS x) a JOIN (SELECT 2 AS y) b ON true)", "ok"),
         ("INSERT INTO t VALUES (9, 'x') ON CONFLICT DO NOTHING", "0A000"), ("BEGIN", "0A000"),
         ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "0A000"), ("SELECT now() - now()", "0A000"), ("SELECT '{}'::jsonb", "0A000"), ("SELECT 1 ^ 2", "0A000"),
         ("SELECT 1 UNION SELECT 2", "0A000"), ("", "ok"), ("-- nic", "ok"), (";", "ok"),
@@ -439,8 +448,9 @@ fn garbage_sql_never_panics() {
         "NULL", "NOT", "AND", "OR", "IN", "BETWEEN", "LIKE", "ESCAPE", "IS", "DISTINCT", "::", "int", "text", "varchar(1)", "float8", "bytea",
         "CAST", "AS", "ORDER", "BY", "LIMIT", "OFFSET", "FETCH", "FIRST", "ROWS", "ONLY", "INSERT INTO t", "VALUES", "DEFAULT", "UPDATE t SET",
         "DELETE FROM t", "RETURNING", "GROUP", "HAVING", "count(*)", "sum(", "max(", "coalesce(", "round(", "now()", "numeric(3,1)", "date", "'2024-01-31'", "timestamptz", "true", "-9223372036854775808", "99999999999999999999", "E'\\x", "\"", "$1", "ż", ".", ";", "--", "/*", "smallint", "id = id",
+        "JOIN", "LEFT JOIN", "FULL JOIN", "RIGHT JOIN", "CROSS JOIN", "ON", "USING (id)", "t a", "t b", "a.id", "b.v", "(SELECT", "(SELECT id FROM t", "EXISTS", "ANY", "ALL", "CASE", "WHEN", "THEN", "ELSE", "END",
     ];
-    let starts = ["SELECT", "SELECT id FROM t WHERE", "SELECT v, id FROM t ORDER BY", "UPDATE t SET v =", "DELETE FROM t WHERE", "INSERT INTO t VALUES (3,", ""];
+    let starts = ["SELECT", "SELECT id FROM t WHERE", "SELECT v, id FROM t ORDER BY", "SELECT * FROM t a JOIN t b", "SELECT id FROM t WHERE id IN (SELECT", "SELECT CASE WHEN", "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM t b WHERE", "UPDATE t SET v =", "DELETE FROM t WHERE", "INSERT INTO t VALUES (3,", ""];
     let mut rng = Rng(77);
     let mut ok = 0;
     for _ in 0..60_000 {
@@ -478,6 +488,7 @@ fn deep_expressions_fail_cleanly_and_long_ones_work() {
     let db = TempDb::with(&["CREATE TABLE t (id INT PRIMARY KEY)", "INSERT INTO t VALUES (777)"]);
     // Wątek z małym stosem (domyślny w Javie to 1 MiB). Bez optymalizacji ramki stosu są dużo większe.
     let stack = if cfg!(debug_assertions) { 2 << 20 } else { 512 << 10 };
+    let joins = |n: usize| (0..n).map(|i| format!(" LEFT JOIN t t{i} ON t{i}.id = t.id")).collect::<String>();
     let run = || {
         for sql in [
             format!("SELECT {}1{}", "(".repeat(100_000), ")".repeat(100_000)),
@@ -493,6 +504,22 @@ fn deep_expressions_fail_cleanly_and_long_ones_work() {
         assert_eq!(show(&db, &format!("SELECT 1{}", " + 1".repeat(90))), "91");
         let ids: Vec<String> = (0..5000).map(|i| format!("id = {i}")).collect();
         assert_eq!(show(&db, &format!("SELECT id FROM t WHERE {}", ids.join(" OR "))), "777");
+        for (start, end) in [("(SELECT ", ")"), ("(SELECT x FROM (SELECT ", " AS x) q)"), ("CASE WHEN true THEN ", " END")] {
+            let nested = |n: usize| format!("SELECT {}1{}", start.repeat(n), end.repeat(n));
+            assert_eq!(code(&db, &nested(10_000)), "54001");
+            let most = (1..100).take_while(|&n| code(&db, &nested(n)) == "ok").count();
+            assert!(most >= 5, "{start}: only {most} levels");
+        }
+        // argument CASE liczony raz, inaczej 2^40 obliczeń
+        let nested = format!("SELECT {}1{}", "CASE ".repeat(40), " WHEN 5 THEN 5 WHEN 1 THEN 1 END".repeat(40));
+        assert_eq!(show(&db, &nested), "1");
+        let most = (1..200).step_by(8).take_while(|n| code(&db, &format!("SELECT 1 FROM t{}", joins(*n))) == "ok").count();
+        assert!(most >= 5, "only {most} joins");
+        assert_eq!(code(&db, &format!("SELECT 1 FROM t{}", joins(10_000))), "54001");
+        let wide = (0..60).fold("t".to_string(), |f, _| format!("({f}{})", " CROSS JOIN t".repeat(60)));
+        assert_eq!(code(&db, &format!("SELECT 1 FROM {wide}")), "54001");
+        assert_eq!(code(&db, &format!("SELECT 1 FROM t{}", ", t".repeat(10_000))), "54001");
+        assert_eq!(code(&db, &format!("SELECT 1 FROM {}t", "(".repeat(100_000))), "54001");
     };
     std::thread::scope(|s| {
         std::thread::Builder::new().stack_size(stack).spawn_scoped(s, run).unwrap().join().unwrap();
@@ -1054,4 +1081,220 @@ fn format_5_file_still_works() {
     assert_eq!(show(&db, "INSERT INTO t (n) VALUES (2) RETURNING *"), "3|NULL|2.00|NULL|NULL");
     assert_eq!(show(&db, "SELECT count(*) FROM c"), "0");
     db.check_integrity().unwrap();
+}
+
+fn check(db: &Db, cases: &[(&str, &str)]) {
+    for (sql, want) in cases {
+        assert_eq!(show(db, sql), *want, "{sql}");
+    }
+}
+
+#[test]
+fn joins() {
+    let db = TempDb::with(&[
+        "CREATE TABLE a (id INT PRIMARY KEY, k INT, s TEXT)",
+        "CREATE TABLE b (id BIGINT PRIMARY KEY, k NUMERIC, a_id INT)",
+        "CREATE TABLE d (k FLOAT8, day DATE)",
+        "CREATE INDEX ON b (a_id)",
+        "INSERT INTO a VALUES (1, 10, 'x'), (2, 20, 'y'), (3, NULL, 'z')",
+        "INSERT INTO b VALUES (1, 10.0, 1), (2, 10, 2), (4, 40, NULL), (5, NULL, 1)",
+        "INSERT INTO d VALUES (10, '2024-01-01'), ('-0', '2024-01-02')",
+    ]);
+    check(&db, &[
+        // przez klucz główny, indeks, tablicę skrótów (różne typy liczb) i bez równości
+        ("SELECT a.id, b.id FROM a JOIN b ON b.id = a.id ORDER BY 1", "1|1; 2|2"),
+        ("SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id ORDER BY 1, 2", "1|1; 1|5; 2|2; 3|NULL"),
+        ("SELECT a.id, b.id FROM a JOIN b ON a.k = b.k ORDER BY 2", "1|1; 1|2"),
+        ("SELECT b.id, d.day FROM b JOIN d USING (k) ORDER BY 1", "1|2024-01-01; 2|2024-01-01"),
+        ("SELECT d.k FROM (SELECT 0 AS z) o JOIN d ON d.k = o.z", "-0"),
+        ("SELECT d.k FROM d JOIN (SELECT '2024-01-01 00:00'::timestamp AS t) o ON d.day = o.t", "10"),
+        ("SELECT a.id, b.id FROM a JOIN b ON a.id > b.id ORDER BY 1, 2", "2|1; 3|1; 3|2"),
+        ("SELECT count(*) FROM a, b CROSS JOIN d", "24"),
+        ("SELECT id FROM b WHERE a_id IN (1, 2) ORDER BY id", "1; 2; 5"), // indeks daje 1, 5, 2
+        // NULL nie pasuje do NULL; strony bez pary
+        ("SELECT a.id, b.id FROM a RIGHT JOIN b ON a.k = b.k ORDER BY 2", "1|1; 1|2; NULL|4; NULL|5"),
+        ("SELECT a.id, b.id FROM a FULL JOIN b ON a.k = b.k ORDER BY 1, 2", "1|1; 1|2; 2|NULL; 3|NULL; NULL|4; NULL|5"),
+        ("SELECT a.id, b.id FROM a FULL OUTER JOIN b ON false WHERE a.id IS NULL ORDER BY 2", "NULL|1; NULL|2; NULL|4; NULL|5"),
+        // warunek w ON to nie to samo, co w WHERE
+        ("SELECT a.id, b.id FROM a LEFT JOIN b ON b.id = a.id AND a.id = 1 ORDER BY 1", "1|1; 2|NULL; 3|NULL"),
+        ("SELECT a.id, b.id FROM a LEFT JOIN b ON b.id = a.id AND b.k = 10 AND b.a_id = 2 ORDER BY 1", "1|NULL; 2|2; 3|NULL"),
+        ("SELECT a.id, b.id FROM a LEFT JOIN b ON b.id = a.id WHERE b.id IS NULL", "3|NULL"),
+        ("SELECT a.id FROM a LEFT JOIN b ON b.id = a.id WHERE b.id = 2 AND a.s = 'y'", "2"),
+        // USING: jedna kolumna, na początku
+        ("SELECT * FROM a JOIN b USING (id) ORDER BY id", "1|10|x|10.0|1; 2|20|y|10|2"),
+        ("SELECT * FROM a FULL JOIN b USING (id) WHERE id > 2 ORDER BY id", "3|NULL|z|NULL|NULL; 4|NULL|NULL|40|NULL; 5|NULL|NULL|NULL|1"),
+        ("SELECT id, a.id, b.id FROM a RIGHT JOIN b USING (id) ORDER BY 1 DESC LIMIT 2", "5|NULL|5; 4|NULL|4"),
+        ("SELECT * FROM (SELECT 7 AS z) o CROSS JOIN (a JOIN b USING (id, k))", "7|1|10|x|1"),
+        ("SELECT b.*, a.s FROM a JOIN b USING (id) WHERE a.id = 1", "1|10.0|1|x"),
+        ("SELECT x.id, y.id, c.id FROM a x JOIN a y ON y.id = x.id + 1 JOIN b c ON c.id = y.id", "1|2|2"),
+        ("SELECT a.id, b.id, d.k FROM a LEFT JOIN (b JOIN d ON d.k = b.k) ON b.a_id = a.id ORDER BY 1", "1|1|10; 2|2|10; 3|NULL|NULL"),
+        ("SELECT a.id, a.s, count(b.id), sum(b.k) FROM a LEFT JOIN b ON b.a_id = a.id GROUP BY a.id ORDER BY a.id", "1|x|2|10.0; 2|y|1|10; 3|z|0|NULL"),
+        ("SELECT n, m FROM (SELECT id, s FROM a WHERE id < 3) AS q(n, m) ORDER BY n DESC", "2|y; 1|x"),
+        ("SELECT max(c) FROM (SELECT a_id, count(*) AS c FROM b GROUP BY a_id) q", "2"),
+        ("SELECT c.column_name FROM information_schema.tables t JOIN information_schema.columns c USING (table_name) WHERE t.table_name = 'd' ORDER BY c.ordinal_position", "k; day"),
+    ]);
+    assert_eq!(code(&db, "SELECT a.s, b.k FROM a JOIN b USING (id) GROUP BY a.id"), "42803");
+    let rows = db.query("SELECT * FROM a JOIN b USING (id)", &[]).unwrap();
+    let names: Vec<_> = rows.columns().iter().map(|c| (c.name.as_str(), c.data_type)).collect();
+    assert_eq!(names[..2], [("id", DataType::BigInt), ("k", DataType::Integer)]);
+}
+
+#[test]
+fn subqueries_and_case() {
+    let db = TempDb::with(&[
+        "CREATE TABLE a (id INT PRIMARY KEY, k INT)",
+        "CREATE TABLE b (id INT PRIMARY KEY, a_id INT, v INT)",
+        "CREATE INDEX ON b (a_id)",
+        "INSERT INTO a VALUES (1, 10), (2, 20), (3, NULL)",
+        "INSERT INTO b VALUES (1, 1, 5), (2, 1, 7), (3, 2, NULL), (4, NULL, 9)",
+    ]);
+    check(&db, &[
+        ("SELECT (SELECT max(v) FROM b), (SELECT v FROM b WHERE id = 99)", "9|NULL"),
+        ("SELECT id, (SELECT sum(v) FROM b WHERE a_id = a.id) FROM a ORDER BY 2, 1", "1|12; 2|NULL; 3|NULL"),
+        ("SELECT id FROM a WHERE EXISTS (SELECT * FROM b WHERE b.a_id = a.id)", "1; 2"),
+        ("SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id)", "3"),
+        ("SELECT id FROM a WHERE id IN (SELECT a_id FROM b)", "1; 2"),
+        ("SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b)", ""), // NULL w wyniku podzapytania
+        ("SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b WHERE a_id IS NOT NULL)", "3"),
+        ("SELECT k NOT IN (SELECT 1 FROM b WHERE false), k IN (SELECT 10), k IN (SELECT v FROM b) FROM a", "true|true|NULL; true|false|NULL; true|NULL|NULL"),
+        ("SELECT 3 IN (SELECT 3.0), 2.5 IN (SELECT id FROM a), 1 = ANY (SELECT 2), 1 = SOME (SELECT 1)", "true|false|false|true"),
+        ("SELECT id FROM a WHERE id >= ALL (SELECT id FROM a)", "3"),
+        ("SELECT id FROM a WHERE id < ANY (SELECT id FROM a x WHERE x.id <> 3)", "1"),
+        ("SELECT 1 > ALL (SELECT v FROM b), 100 > ALL (SELECT v FROM b), 8 > ANY (SELECT v FROM b)", "false|NULL|true"),
+        ("SELECT id FROM a WHERE id = (SELECT min(a_id) FROM b)", "1"),
+        ("SELECT id FROM b WHERE a_id IN (SELECT id FROM a WHERE k < 15) ORDER BY id", "1; 2"),
+        // dwa poziomy wyżej, nazwa zasłonięta, w FROM podzapytania
+        ("SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id AND EXISTS (SELECT 1 FROM b c WHERE c.v > b.v AND c.a_id = a.id))", "1"),
+        ("SELECT id FROM a WHERE 2 = (SELECT count(*) FROM (SELECT id FROM b WHERE b.a_id = a.id) q)", "1"),
+        ("SELECT (SELECT id FROM b WHERE id = 4) FROM a WHERE id = 1", "4"),
+        ("SELECT a.id, (SELECT count(*) FROM b x LEFT JOIN b y ON y.id = x.id AND y.v > a.k WHERE y.id IS NULL) FROM a ORDER BY 1", "1|4; 2|4; 3|4"),
+        // podzapytania a grupowanie
+        ("SELECT a_id, (SELECT k FROM a WHERE a.id = b.a_id) FROM b GROUP BY a_id ORDER BY a_id", "1|10; 2|20; NULL|NULL"),
+        ("SELECT sum((SELECT k FROM a WHERE a.id = b.a_id)) FROM b", "40"),
+        ("SELECT a_id FROM b GROUP BY a_id HAVING count(*) > (SELECT 1)", "1"),
+        ("SELECT id FROM a ORDER BY (SELECT count(*) FROM b WHERE a_id = a.id), id DESC", "3; 2; 1"),
+        ("SELECT CASE WHEN id = 1 THEN 'one' WHEN id = 2 THEN 'two' END FROM a", "one; two; NULL"),
+        ("SELECT CASE k WHEN 10 THEN 1 WHEN NULL THEN 2 ELSE 3.5 END FROM a", "1; 3.5; 3.5"),
+        ("SELECT CASE WHEN id = 1 THEN 0 ELSE 1 / (id - 1) END FROM a", "0; 1; 0"),
+        ("SELECT CASE 'a' WHEN 'a' THEN 1 END, CASE 1.0 WHEN 1 THEN 'x' ELSE 'y' END", "1|x"),
+        ("SELECT sum(CASE WHEN k > 10 THEN 1 ELSE 0 END) FROM a", "1"),
+    ]);
+    assert_eq!(code(&db, "SELECT (SELECT id FROM a)"), "21000");
+    assert_eq!(code(&db, "SELECT id FROM a WHERE id = (SELECT b.id FROM b WHERE b.a_id = a.id)"), "21000");
+    assert_eq!(code(&db, "SELECT (SELECT k FROM a WHERE a.id = b.v) FROM b GROUP BY a_id"), "42803");
+    let rows = db.query("SELECT CASE WHEN true THEN 1 END, EXISTS (SELECT 1), (SELECT k FROM a LIMIT 1)", &[]).unwrap();
+    assert_eq!(rows.columns().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["case", "exists", "k"]);
+
+    // zmiany danych: podzapytania widzą stan sprzed instrukcji
+    for (sql, n) in [
+        ("INSERT INTO a SELECT id + 10, k FROM a", 3),
+        ("INSERT INTO a (k, id) SELECT NULL, max(id) + 1 FROM a", 1),
+        ("INSERT INTO a VALUES ((SELECT max(id) + 1 FROM a), 1), ((SELECT max(id) + 2 FROM a), 2)", 2),
+        ("UPDATE a SET k = (SELECT count(*) FROM b WHERE a_id = a.id) WHERE id < 4", 3),
+        ("UPDATE a SET k = (SELECT max(k) FROM a) + 1 WHERE id IN (SELECT id FROM a WHERE id > 12)", 4),
+        ("DELETE FROM a WHERE id = (SELECT max(id) FROM a) OR NOT EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id AND a.id < 3) AND id < 12", 3),
+    ] {
+        assert_eq!(db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}")), n, "{sql}");
+    }
+    assert_eq!(show(&db, "SELECT * FROM a"), "1|2; 2|1; 12|20; 13|21; 14|21; 15|21");
+    db.execute("CREATE TABLE t (id INT GENERATED ALWAYS AS IDENTITY, d DATE, s VARCHAR(3))", &[]).unwrap();
+    assert_eq!(db.execute("INSERT INTO t (d, s) SELECT '2024-01-31', 'abc' FROM a", &[]).unwrap(), 6);
+    assert_eq!(show(&db, "SELECT max(id), min(d) FROM t"), "6|2024-01-31");
+    for (sql, want) in [
+        ("INSERT INTO t SELECT 1", "428C9"), ("INSERT INTO t (s) SELECT 'abcd'::text", "22001"), ("INSERT INTO t (d) SELECT 1", "42804"),
+        ("INSERT INTO t (d) SELECT now(), 1", "42601"), ("INSERT INTO t (d, s) SELECT now()", "42601"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    db.check_integrity().unwrap();
+}
+
+/// Losowe JOIN-y trzech tabel porównane z najprostszą możliwą implementacją.
+#[test]
+fn random_joins_match_model() {
+    type R = [Option<i64>; 2];
+    let db = TempDb::with(&[
+        "CREATE TABLE t0 (x INT, y INT)",
+        "CREATE TABLE t1 (x BIGINT PRIMARY KEY, y INT)",
+        "CREATE TABLE t2 (x INT, y NUMERIC)",
+        "CREATE INDEX ON t2 (x)",
+    ]);
+    let mut rng = Rng(0xBEEF);
+    let mut data: [Vec<R>; 3] = Default::default();
+    for (t, rows) in data.iter_mut().enumerate() {
+        for i in 0..25 {
+            let mut value = |null: bool| if null && rng.below(5) == 0 { None } else { Some(rng.below(12) as i64) };
+            let row = if t == 1 { [Some(i), value(true)] } else { [value(true), value(true)] };
+            rows.push(row);
+            let v = row.map(|v| v.map_or(Value::Null, Value::from));
+            db.execute(&format!("INSERT INTO t{t} VALUES ($1, $2)"), &v).unwrap();
+        }
+    }
+    // warunek: (kolumna, operator, kolumna albo liczba)
+    type Cond = (usize, usize, Result<usize, i64>);
+    let names = ["t0.x", "t0.y", "t1.x", "t1.y", "t2.x", "t2.y"];
+    let holds = |c: &Cond, row: &[Option<i64>]| {
+        let right = match c.2 {
+            Ok(i) => row[i],
+            Err(n) => Some(n),
+        };
+        match (c.1, row[c.0], right) {
+            (3, l, _) => l.is_none(),
+            (_, None, _) | (_, _, None) => false,
+            (0, Some(l), Some(r)) => l == r,
+            (1, Some(l), Some(r)) => l < r,
+            (_, Some(l), Some(r)) => l != r,
+        }
+    };
+    let text = |c: &Cond| match (c.1, c.2) {
+        (3, _) => format!("{} IS NULL", names[c.0]),
+        (op, r) => format!("{} {} {}", names[c.0], ["=", "<", "<>"][op], r.map_or_else(|n| n.to_string(), |i| names[i].into())),
+    };
+    let all = |list: &[Cond]| if list.is_empty() { "true".into() } else { list.iter().map(text).collect::<Vec<_>>().join(" AND ") };
+    for _ in 0..4000 {
+        let mut conds = |columns: u64, max: u64| -> Vec<Cond> {
+            (0..rng.below(max + 1))
+                .map(|_| {
+                    let op = [0, 0, 0, 1, 2, 3][rng.below(6) as usize];
+                    let right = if rng.below(3) == 0 { Err(rng.below(12) as i64) } else { Ok(rng.below(columns) as usize) };
+                    (rng.below(columns) as usize, op, right)
+                })
+                .collect()
+        };
+        let (on, filter) = ([conds(4, 3), conds(6, 3)], conds(6, 2));
+        let kinds = [rng.below(4) as usize, rng.below(4) as usize];
+        let mut rows: Vec<Vec<Option<i64>>> = data[0].iter().map(|r| r.to_vec()).collect();
+        let mut sql = "SELECT * FROM t0".to_string();
+        for j in 0..2 {
+            sql += &format!(" {} JOIN t{} ON {}", ["INNER", "LEFT", "RIGHT", "FULL"][kinds[j]], j + 1, all(&on[j]));
+            let mut out = Vec::new();
+            let mut used = vec![false; 25];
+            for l in &rows {
+                let before = out.len();
+                for (i, r) in data[j + 1].iter().enumerate() {
+                    let row = [&l[..], r].concat();
+                    if on[j].iter().all(|c| holds(c, &row)) {
+                        used[i] = true;
+                        out.push(row);
+                    }
+                }
+                if out.len() == before && kinds[j] % 2 == 1 {
+                    out.push([&l[..], &[None; 2]].concat());
+                }
+            }
+            if kinds[j] >= 2 {
+                let alone = data[j + 1].iter().zip(&used).filter(|(_, used)| !**used);
+                out.extend(alone.map(|(r, _)| [&vec![None; 2 * (j + 1)][..], r].concat()));
+            }
+            rows = out;
+        }
+        rows.retain(|r| filter.iter().all(|c| holds(c, r)));
+        sql += &format!(" WHERE {}", all(&filter));
+        let show_value = |v: &Option<i64>| v.map_or("NULL".into(), |n| n.to_string());
+        let mut want: Vec<String> = rows.iter().map(|r| r.iter().map(show_value).collect::<Vec<_>>().join("|")).collect();
+        let mut got: Vec<String> = show(&db, &sql).split("; ").filter(|s| !s.is_empty()).map(String::from).collect();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want, "{sql}");
+    }
 }

@@ -37,6 +37,13 @@ pub enum Expr {
     In { expr: Box<Expr>, list: Vec<Expr>, not: bool, pos: usize },
     Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr>, not: bool, pos: usize },
     Cast { expr: Box<Expr>, to: DataType, pos: usize },
+    /// `CASE [operand] WHEN ... THEN ... [ELSE ...] END`
+    Case { operand: Option<Box<Expr>>, whens: Vec<(Expr, Expr)>, otherwise: Option<Box<Expr>>, pos: usize },
+    /// `(SELECT ...)` jako wartość
+    Scalar(Box<Select>, usize),
+    Exists(Box<Select>),
+    /// `expr op ANY (SELECT ...)`, `expr op ALL (SELECT ...)`; IN to `= ANY`, NOT IN to `<> ALL`.
+    Quantified { expr: Box<Expr>, op: BinOp, all: bool, select: Box<Select>, pos: usize },
     /// Funkcja zwykła lub agregująca; `star` = `count(*)`.
     Call { name: String, args: Vec<Expr>, star: bool, distinct: bool, pos: usize },
 }
@@ -182,12 +189,39 @@ pub struct TableRef {
     pub alias: Option<String>,
 }
 
+/// Źródło wierszy w FROM.
+#[derive(Debug, Clone, PartialEq)]
+pub enum From {
+    Table(TableRef),
+    /// `(SELECT ...) [AS] alias (kolumny)`
+    Select { select: Box<Select>, alias: Option<Name>, columns: Vec<Name> },
+    Join { left: Box<From>, right: Box<From>, kind: JoinKind, on: JoinOn },
+}
+
+/// Przecinek i CROSS JOIN to `Inner` bez warunku.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum JoinOn {
+    Nothing,
+    On(Expr),
+    Using(Vec<Name>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Insert {
     pub table: TableRef,
     pub columns: Option<Vec<Name>>,
     /// `None` w wierszu = `DEFAULT`. Jeden pusty wiersz = `DEFAULT VALUES`.
     pub rows: Vec<Vec<Option<Expr>>>,
+    /// `INSERT ... SELECT` (wtedy `rows` jest puste).
+    pub select: Option<Box<Select>>,
     /// `OVERRIDING SYSTEM VALUE`
     pub overriding: bool,
     pub returning: Vec<SelectItem>,
@@ -210,7 +244,8 @@ pub enum SelectItem {
 }
 
 impl Expr {
-    /// Odwiedza odwołania do kolumn: (tabela, kolumna).
+    /// Odwiedza odwołania do kolumn: (tabela, kolumna). Nie wchodzi do podzapytań
+    /// (używane dla CHECK, gdzie ich nie ma).
     pub fn visit_columns(&self, f: &mut dyn FnMut(Option<&Name>, &Name)) {
         match self {
             Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) => {}
@@ -235,6 +270,15 @@ impl Expr {
                 expr.visit_columns(f);
                 list.iter().for_each(|e| e.visit_columns(f));
             }
+            Expr::Case { operand, whens, otherwise, .. } => {
+                operand.iter().chain(otherwise).for_each(|e| e.visit_columns(f));
+                for (when, then) in whens {
+                    when.visit_columns(f);
+                    then.visit_columns(f);
+                }
+            }
+            Expr::Scalar(..) | Expr::Exists(_) => {}
+            Expr::Quantified { expr, .. } => expr.visit_columns(f),
             Expr::Between { expr, low, high, .. } => [expr, low, high].iter().for_each(|e| e.visit_columns(f)),
         }
     }
@@ -253,7 +297,7 @@ pub struct OrderItem {
 pub struct Select {
     pub distinct: bool,
     pub items: Vec<SelectItem>,
-    pub from: Option<TableRef>,
+    pub from: Option<From>,
     pub filter: Option<Expr>,
     pub group: Vec<OrderItem>,
     pub having: Option<Expr>,

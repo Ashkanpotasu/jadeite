@@ -210,6 +210,16 @@ fn main() -> jadeite::Result<()> {
         assert_eq!(db.query("SELECT id FROM u WHERE k = $1", &[(k as i64).into()])?.count(), 1);
     }
     rate("SQL select przez indeks", N, t);
+    let count = |sql: &str| db.query(sql, &[]).and_then(|mut r| r.next().expect("one row")).map(|r| r[0].as_i64());
+    let t = Instant::now();
+    assert_eq!(count("SELECT count(*) FROM u JOIN t ON t.id = u.k")?, Some(N as i64));
+    rate("SQL JOIN po kluczu głównym", N, t);
+    let t = Instant::now();
+    assert_eq!(count("SELECT count(*) FROM u JOIN (SELECT id FROM t) x ON x.id = u.k")?, Some(N as i64));
+    rate("SQL JOIN przez tablicę skrótów", N, t);
+    let t = Instant::now();
+    assert_eq!(count("SELECT count(*) FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.id = u.k)")?, Some(N as i64));
+    rate("SQL EXISTS zależne od wiersza", N, t);
     drop(db);
     remove(&p);
 

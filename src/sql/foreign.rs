@@ -9,8 +9,10 @@ use std::sync::Arc;
 use super::ast::{Action, BinOp};
 use super::catalog::{self, ForeignKey, Table};
 use super::codec::{push_key, push_nullable};
-use super::exec::{Env, default_expr, delete_rows, group_key, key_text, matching_up_to, set_detail, update_rows, uses_full_scan};
-use super::expr::{Binder, Bound, Sequences, eval};
+use super::access::uses_full_scan;
+use super::exec::{Env, default_expr, delete_rows, key_text, matching_up_to, set_detail, update_rows};
+use super::run::group_key;
+use super::expr::{Binder, Bound, Session, eval};
 use super::types::{Value, cast};
 use crate::btree::BTree;
 use crate::error::{Error, Result, sql_err};
@@ -191,13 +193,13 @@ impl Effects {
         }
         let mut defaults = Vec::new();
         if action == Action::SetDefault {
-            let sequences = Sequences::new(w, &env.shared.objects, env.private);
+            let sequences = Session::new(w, &env.shared.objects, env.private, true);
             let b = Binder::plain(&[], env.now, Some(&sequences));
             for &col in &f.columns {
                 defaults.push(default_expr(&b, &c.child, col)?);
             }
             let used = sequences.into_used();
-            defaults = defaults.iter().map(|e| Ok(Bound::Const(eval(e, &[])?.into_owned()))).collect::<Result<_>>()?;
+            defaults = defaults.iter().map(|e| Ok(Bound::Const(eval(e, &[], None)?.into_owned()))).collect::<Result<_>>()?;
             used.iter().try_for_each(|s| catalog::save_sequence(w, s))?;
         }
         let new_keys: HashMap<Vec<u8>, &Option<Vec<Value>>> = c.keys.iter().map(|k| (group_key(&k.0), &k.1)).collect();
@@ -208,7 +210,7 @@ impl Effects {
             for (i, &col) in f.columns.iter().enumerate() {
                 new[col] = match (action, target) {
                     (Action::Cascade, Some(Some(v))) => cast(v[i].clone(), c.child.columns[col].ty, false)?,
-                    (Action::SetDefault, _) => eval(&defaults[i], &[])?.into_owned(),
+                    (Action::SetDefault, _) => eval(&defaults[i], &[], None)?.into_owned(),
                     _ => Value::Null,
                 };
             }

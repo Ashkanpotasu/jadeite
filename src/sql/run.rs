@@ -1,0 +1,638 @@
+//! Wykonywanie planu SELECT wiersz po wierszu. Wszystkie operatory (skany, JOIN-y, podzapytania)
+//! czytają przez jeden [`Cx`], każdy pożycza z niego źródło stron tylko na chwilę odczytu.
+
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use super::access::{Cursor, choose_access, conjuncts, is_full_scan, key_order_suffices};
+use super::ast::{BinOp, JoinKind};
+use super::catalog::Table;
+use super::codec::{decode_row, push_nullable};
+use super::expr::{AggKind, Aggregate, Bound, RunSubquery, Subqueries, Subquery, SubqueryKind, eval, eval_bool, quantified};
+use super::numeric::Numeric;
+use super::plan::{GroupPlan, Join, Node, NodeKind, SelectPlan};
+use super::types::{DataType, Value, compare, out_of_range};
+use crate::btree::Source;
+use crate::error::{Result, sql_err};
+
+/// Kontekst wykonania: skąd czytać strony.
+pub struct Cx<'a> {
+    source: RefCell<Source<'a>>,
+}
+
+/// Wynik podzapytania niezależnego od wiersza zewnętrznego.
+#[derive(Debug)]
+pub struct Results {
+    /// Pierwsza kolumna.
+    values: Vec<Value>,
+    /// Dla IN: skrót wartości → numery w `values`.
+    index: HashMap<Vec<u8>, Vec<usize>>,
+    has_null: bool,
+}
+
+/// Największy wynik `IN (SELECT ...)`, którym szukamy po kluczu zamiast czytać całą tabelę.
+const MAX_LOOKUPS: usize = 1000;
+
+impl<'a> Cx<'a> {
+    pub fn new(source: Source<'a>) -> Cx<'a> {
+        Cx { source: RefCell::new(source) }
+    }
+
+    /// Wartości pierwszej kolumny, najwyżej `limit`.
+    fn values(&self, plan: Arc<SelectPlan>, limit: usize) -> Result<Vec<Value>> {
+        let mut query = Query::new(plan);
+        let mut out = Vec::new();
+        while out.len() < limit
+            && let Some(row) = query.next(self)?
+        {
+            out.push(row.into_iter().next().unwrap_or(Value::Null));
+        }
+        Ok(out)
+    }
+
+    /// Wynik podzapytania niezależnego od wiersza – liczony raz.
+    fn cached<'q>(&self, q: &'q Subquery) -> Result<&'q Results> {
+        if let Some(r) = q.cache.get() {
+            return Ok(r);
+        }
+        let limit = match q.kind {
+            SubqueryKind::Exists => 1,
+            SubqueryKind::Scalar => 2,
+            SubqueryKind::Compare { .. } => usize::MAX,
+        };
+        let values = self.values(q.plan.clone(), limit)?;
+        let mut r = Results { has_null: values.iter().any(Value::is_null), values, index: HashMap::new() };
+        if matches!(q.kind, SubqueryKind::Compare { op: BinOp::Eq, all: false, .. } | SubqueryKind::Compare { op: BinOp::Ne, all: true, .. }) {
+            for (i, v) in r.values.iter().enumerate().filter(|(_, v)| !v.is_null()) {
+                r.index.entry(bucket([v])).or_default().push(i);
+            }
+        }
+        Ok(q.cache.get_or_init(|| r))
+    }
+
+    /// Warunek do wyboru klucza: wyniki podzapytań `kolumna = (SELECT ...)` i `kolumna IN
+    /// (SELECT ...)` zamienione na stałe. `None` = nic do zamiany.
+    fn with_results(&self, t: &Table, filter: &Bound) -> Result<Option<Bound>> {
+        if !filter.has_subquery() {
+            return Ok(None);
+        }
+        let keyed = |e: &Bound| match e {
+            Bound::Column(c) => t.primary_key.contains(c) || t.indexes.iter().any(|ix| ix.columns.contains(c)),
+            _ => false,
+        };
+        let mut parts = Vec::new();
+        conjuncts(filter, &mut parts);
+        let mut out = Vec::with_capacity(parts.len());
+        for p in parts {
+            out.push(match p {
+                Bound::Compare(op, l, r) => match (&**l, &**r) {
+                    (c, Bound::Subquery(q)) if keyed(c) && q.outer.is_empty() => {
+                        Bound::Compare(*op, l.clone(), Box::new(Bound::Const(self.run(q, None, &[])?)))
+                    }
+                    (Bound::Subquery(q), c) if keyed(c) && q.outer.is_empty() => {
+                        Bound::Compare(*op, Box::new(Bound::Const(self.run(q, None, &[])?)), r.clone())
+                    }
+                    _ => p.clone(),
+                },
+                Bound::Subquery(q) => match &q.kind {
+                    SubqueryKind::Compare { expr, op: BinOp::Eq, all: false } if keyed(expr) && q.outer.is_empty() => {
+                        let r = self.cached(q)?;
+                        if r.values.len() > MAX_LOOKUPS {
+                            continue;
+                        }
+                        let list = r.values.iter().map(|v| Bound::Const(v.clone())).collect();
+                        Bound::In { expr: Box::new(expr.clone()), list, not: false }
+                    }
+                    _ => continue,
+                },
+                p => p.clone(),
+            });
+        }
+        Ok(Some(Bound::And(out)))
+    }
+
+    /// Wiersze tabeli spełniające warunek (dla UPDATE i DELETE).
+    pub fn matching(&self, t: &Table, filter: Option<&Bound>, hit: &dyn Fn(&[Value]) -> bool, limit: usize) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
+        let (mut cursor, ..) = self.open(t, filter)?;
+        let mut out = Vec::new();
+        while out.len() < limit
+            && let Some(m) = self.next_row(&mut cursor, t, filter)?
+        {
+            if hit(&m.1) {
+                out.push(m);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Kursor po tabeli; dalsze wyniki jak w [`choose_access`].
+    fn open(&self, t: &Table, filter: Option<&Bound>) -> Result<(Cursor, usize, bool)> {
+        let resolved = filter.map(|f| self.with_results(t, f)).transpose()?.flatten();
+        let (access, fixed, in_order) = choose_access(t, resolved.as_ref().or(filter))?;
+        Ok((Cursor::new(t, access), fixed, in_order))
+    }
+
+    fn next_row(&self, cursor: &mut Cursor, t: &Table, filter: Option<&Bound>) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
+        loop {
+            let Some((key, value)) = cursor.next(t, &mut *self.source.borrow_mut())? else { return Ok(None) };
+            let row = decode_row(t, &key, &value)?;
+            if self.accepts(filter, &row)? {
+                return Ok(Some((key, row)));
+            }
+        }
+    }
+
+    fn accepts(&self, filter: Option<&Bound>, row: &[Value]) -> Result<bool> {
+        Ok(match filter {
+            Some(f) => eval_bool(f, row, Some(self))? == Some(true),
+            None => true,
+        })
+    }
+}
+
+impl RunSubquery for Cx<'_> {
+    fn run(&self, q: &Subquery, left: Option<&Value>, row: &[Value]) -> Result<Value> {
+        let fresh;
+        let values = if q.outer.is_empty() {
+            let r = self.cached(q)?;
+            if let (SubqueryKind::Compare { op, all, .. }, Some(left), false) = (&q.kind, left, r.index.is_empty())
+                && !left.is_null()
+            {
+                // IN / NOT IN: wystarczy porównać z wartościami o tym samym skrócie
+                let hits = r.index.get(&bucket([left])).map_or(&[][..], |v| v);
+                let hits = hits.iter().map(|&i| &r.values[i]);
+                return Ok(quantified(left, *op, *all, hits.chain(r.has_null.then_some(&Value::Null))));
+            }
+            &r.values
+        } else {
+            let limit = match q.kind {
+                SubqueryKind::Exists => 1,
+                SubqueryKind::Scalar => 2,
+                SubqueryKind::Compare { .. } => usize::MAX,
+            };
+            fresh = self.values(q.plan_for(row), limit)?;
+            &fresh
+        };
+        match (&q.kind, left) {
+            (SubqueryKind::Exists, _) => Ok(Value::Boolean(!values.is_empty())),
+            (SubqueryKind::Compare { op, all, .. }, Some(left)) => Ok(quantified(left, *op, *all, values.iter())),
+            _ if values.len() > 1 => Err(sql_err("21000", "more than one row returned by a subquery used as an expression")),
+            _ => Ok(values.first().cloned().unwrap_or(Value::Null)),
+        }
+    }
+}
+
+/// Skrót wartości: równe wartości (także różnych typów, np. 1 i 1.0) mają ten sam skrót.
+/// W drugą stronę nie musi to być prawdą, więc trafienia trzeba jeszcze porównać.
+fn bucket<'v>(values: impl IntoIterator<Item = &'v Value>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for v in values {
+        match (v.as_f64(), v.as_moment()) {
+            (Some(n), _) => {
+                let n = if n.is_nan() { f64::NAN } else { n + 0.0 }; // -0.0 + 0.0 = 0.0
+                out.extend(n.to_bits().to_be_bytes());
+            }
+            (_, Some(t)) => out.extend(t.to_be_bytes()),
+            _ => push_nullable(&mut out, v),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- operatory
+
+/// Stan odczytu węzła planu.
+enum State {
+    Table(Option<Cursor>),
+    Rows(usize),
+    Select(Box<Query>),
+    Join(Box<JoinState>),
+}
+
+struct JoinState {
+    left: State,
+    right: Right,
+    /// Bieżący lewy wiersz i kandydaci z prawej.
+    current: Option<Current>,
+    /// RIGHT/FULL: które prawe wiersze znalazły parę.
+    matched: Vec<bool>,
+    /// Pozycja w niedopasowanych prawych wierszach, gdy lewa strona się skończyła.
+    tail: Option<usize>,
+}
+
+struct Current {
+    row: Vec<Value>,
+    candidates: Candidates,
+    matched: bool,
+}
+
+enum Candidates {
+    /// Wiersze znalezione po kluczu lub indeksie.
+    Rows(std::vec::IntoIter<Vec<Value>>),
+    /// Numery wierszy wczytanej prawej strony.
+    All(std::ops::Range<usize>),
+    /// Trafienia z tablicy skrótów.
+    Hits(Arc<[usize]>, usize),
+}
+
+/// Jak szukać pasujących wierszy prawej strony.
+enum Right {
+    Undecided,
+    /// Po kluczu głównym lub indeksie, osobno dla każdego lewego wiersza.
+    Lookup,
+    /// Cała prawa strona w pamięci; `hash` = skrót kolumn złączenia → numery wierszy.
+    Loaded { rows: Vec<Vec<Value>>, hash: Option<HashMap<Vec<u8>, Arc<[usize]>>> },
+}
+
+impl State {
+    fn new(n: &Node) -> State {
+        match &n.kind {
+            NodeKind::Table(_) => State::Table(None),
+            NodeKind::Rows(_) => State::Rows(0),
+            NodeKind::Select(p) => State::Select(Box::new(Query::new(p.clone()))),
+            NodeKind::Join(j) => State::Join(Box::new(JoinState {
+                left: State::new(&j.left),
+                right: Right::Undecided,
+                current: None,
+                matched: Vec::new(),
+                tail: None,
+            })),
+        }
+    }
+
+    fn next(&mut self, n: &Node, cx: &Cx) -> Result<Option<Vec<Value>>> {
+        let filter = n.filter.as_ref();
+        if let (State::Table(cursor), NodeKind::Table(t)) = (&mut *self, &n.kind) {
+            let cursor = match cursor {
+                Some(c) => c,
+                None => cursor.insert(cx.open(t, filter)?.0),
+            };
+            return Ok(cx.next_row(cursor, t, filter)?.map(|(_, row)| row));
+        }
+        loop {
+            let row = match (&mut *self, &n.kind) {
+                (State::Rows(i), NodeKind::Rows(rows)) => {
+                    *i += 1;
+                    rows.get(*i - 1).cloned()
+                }
+                (State::Select(q), _) => q.next(cx)?,
+                (State::Join(s), NodeKind::Join(j)) => s.next(j, cx)?,
+                _ => None,
+            };
+            match row {
+                Some(row) if !cx.accepts(filter, &row)? => {}
+                row => return Ok(row),
+            }
+        }
+    }
+}
+
+impl JoinState {
+    fn next(&mut self, j: &Join, cx: &Cx) -> Result<Option<Vec<Value>>> {
+        let keeps_right = matches!(j.kind, JoinKind::Right | JoinKind::Full);
+        loop {
+            if let Some(i) = &mut self.tail {
+                // prawe wiersze bez pary, z NULL-ami po lewej
+                let Right::Loaded { rows, .. } = &self.right else { return Ok(None) };
+                while *i < rows.len() {
+                    *i += 1;
+                    if !self.matched[*i - 1] {
+                        let mut row = vec![Value::Null; j.left.width];
+                        row.extend_from_slice(&rows[*i - 1]);
+                        return Ok(Some(row));
+                    }
+                }
+                return Ok(None);
+            }
+            if let Some(cur) = &mut self.current {
+                loop {
+                    let (number, right) = match (&mut cur.candidates, &self.right) {
+                        (Candidates::Rows(rows), _) => match rows.next() {
+                            Some(r) => (None, r),
+                            None => break,
+                        },
+                        (c, Right::Loaded { rows, .. }) => {
+                            let i = match c {
+                                Candidates::All(range) => range.next(),
+                                Candidates::Hits(hits, at) => {
+                                    *at += 1;
+                                    hits.get(*at - 1).copied()
+                                }
+                                Candidates::Rows(_) => None,
+                            };
+                            let Some(i) = i else { break };
+                            (Some(i), rows[i].clone())
+                        }
+                        _ => break,
+                    };
+                    let mut row = Vec::with_capacity(j.left.width + j.right.width);
+                    row.extend_from_slice(&cur.row);
+                    row.extend(right);
+                    if cx.accepts(j.on.as_ref(), &row)? {
+                        cur.matched = true;
+                        if let (true, Some(i)) = (keeps_right, number) {
+                            self.matched[i] = true;
+                        }
+                        return Ok(Some(row));
+                    }
+                }
+                let Current { mut row, matched, .. } = self.current.take().expect("checked above");
+                if !matched && matches!(j.kind, JoinKind::Left | JoinKind::Full) {
+                    row.resize(j.left.width + j.right.width, Value::Null);
+                    return Ok(Some(row));
+                }
+            }
+            match self.left.next(&j.left, cx)? {
+                Some(row) => {
+                    let candidates = self.candidates(j, &row, cx)?;
+                    self.current = Some(Current { row, candidates, matched: false });
+                }
+                None if keeps_right => {
+                    self.load(j, cx)?;
+                    self.tail = Some(0);
+                }
+                None => return Ok(None),
+            }
+        }
+    }
+
+    fn candidates(&mut self, j: &Join, row: &[Value], cx: &Cx) -> Result<Candidates> {
+        if matches!(self.right, Right::Undecided | Right::Lookup) {
+            if let (NodeKind::Table(t), JoinKind::Inner | JoinKind::Left) = (&j.right.kind, j.kind)
+                && let Some(rows) = lookup(j, t, row, cx)?
+            {
+                self.right = Right::Lookup;
+                return Ok(Candidates::Rows(rows.into_iter()));
+            }
+            self.load(j, cx)?;
+        }
+        let Right::Loaded { rows, hash } = &self.right else { return Ok(Candidates::All(0..0)) };
+        let Some(hash) = hash else { return Ok(Candidates::All(0..rows.len())) };
+        let key = project(j.keys.iter().map(|k| &k.0), row, Some(cx))?;
+        // NULL nigdy nie jest równy, więc taki wiersz nie ma pary
+        let hits = if key.iter().any(Value::is_null) { None } else { hash.get(&bucket(&key)) };
+        Ok(Candidates::Hits(hits.cloned().unwrap_or_default(), 0))
+    }
+
+    /// Wczytuje prawą stronę do pamięci.
+    fn load(&mut self, j: &Join, cx: &Cx) -> Result<()> {
+        if matches!(self.right, Right::Loaded { .. }) {
+            return Ok(());
+        }
+        let mut state = State::new(&j.right);
+        let mut rows = Vec::new();
+        let mut index: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        while let Some(row) = state.next(&j.right, cx)? {
+            if !j.keys.is_empty() {
+                let key = project(j.keys.iter().map(|k| &k.1), &row, Some(cx))?;
+                if !key.iter().any(Value::is_null) {
+                    index.entry(bucket(&key)).or_default().push(rows.len());
+                }
+            }
+            rows.push(row);
+        }
+        self.matched = vec![false; rows.len()];
+        let hash = (!j.keys.is_empty()).then(|| index.into_iter().map(|(k, v)| (k, v.into())).collect());
+        self.right = Right::Loaded { rows, hash };
+        Ok(())
+    }
+}
+
+/// Wiersze prawej tabeli pasujące do lewego wiersza, znalezione po kluczu głównym lub indeksie.
+/// `None`, gdy kolumny złączenia go nie mają.
+fn lookup(j: &Join, t: &Table, row: &[Value], cx: &Cx) -> Result<Option<Vec<Vec<Value>>>> {
+    let mut parts = Vec::with_capacity(j.keys.len());
+    for (l, r) in j.keys.iter().filter(|k| matches!(k.1, Bound::Column(_))) {
+        let v = eval(l, row, Some(cx))?.into_owned();
+        parts.push(Bound::Compare(BinOp::Eq, Box::new(r.clone()), Box::new(Bound::Const(v))));
+    }
+    let (access, fixed, _) = choose_access(t, Some(&Bound::And(parts)))?;
+    if is_full_scan(&access, fixed) {
+        return Ok(None);
+    }
+    let mut cursor = Cursor::new(t, access);
+    let mut out = Vec::new();
+    while let Some((_, row)) = cx.next_row(&mut cursor, t, j.right.filter.as_ref())? {
+        out.push(row);
+    }
+    Ok(Some(out))
+}
+
+// ---------------------------------------------------------------- zapytanie
+
+/// Wykonywane zapytanie (główne albo podzapytanie).
+pub struct Query {
+    plan: Arc<SelectPlan>,
+    from: Option<State>,
+    started: bool,
+    /// Wiersze po grupowaniu i/lub sortowaniu.
+    collected: Option<std::vec::IntoIter<Vec<Value>>>,
+    /// DISTINCT: wiersze już zwrócone.
+    seen: Option<HashSet<Vec<u8>>>,
+    limit: Option<u64>,
+    offset: u64,
+}
+
+impl Query {
+    pub fn new(plan: Arc<SelectPlan>) -> Query {
+        let seen = plan.distinct.then(HashSet::new);
+        let (limit, offset) = (plan.limit, plan.offset);
+        Query { from: plan.from.as_ref().map(State::new), plan, started: false, collected: None, seen, limit, offset }
+    }
+
+    /// Następny wiersz z FROM spełniający WHERE (albo już zebrany).
+    fn input(&mut self, cx: &Cx) -> Result<Option<Vec<Value>>> {
+        if let Some(rows) = &mut self.collected {
+            return Ok(rows.next());
+        }
+        if let (Some(state), Some(node)) = (&mut self.from, &self.plan.from) {
+            return state.next(node, cx);
+        }
+        // bez FROM: jeden pusty wiersz
+        self.collected = Some(Vec::new().into_iter());
+        Ok(cx.accepts(self.plan.filter.as_ref(), &[])?.then(Vec::new))
+    }
+
+    fn start(&mut self, cx: &Cx) -> Result<()> {
+        self.started = true;
+        let plan = self.plan.clone();
+        if let Some(g) = &plan.group {
+            self.collected = Some(self.group(g, cx)?.into_iter());
+        } else if let (Some(Node { kind: NodeKind::Table(t), filter, .. }), false) = (&plan.from, plan.order.is_empty()) {
+            let (cursor, fixed, in_order) = cx.open(t, filter.as_ref())?;
+            self.from = Some(State::Table(Some(cursor)));
+            if in_order && key_order_suffices(t, fixed, &plan.order) {
+                return Ok(());
+            }
+        }
+        if !plan.order.is_empty() {
+            self.collected = Some(self.sort(cx)?.into_iter());
+        }
+        Ok(())
+    }
+
+    pub fn next(&mut self, cx: &Cx) -> Result<Option<Vec<Value>>> {
+        if self.limit == Some(0) {
+            return Ok(None);
+        }
+        if !self.started {
+            self.start(cx)?;
+        }
+        loop {
+            let Some(row) = self.input(cx)? else { return Ok(None) };
+            let out = project(&self.plan.items, &row, Some(cx))?;
+            if let Some(seen) = &mut self.seen
+                && !seen.insert(group_key(&out))
+            {
+                continue;
+            }
+            if self.offset > 0 {
+                self.offset -= 1;
+                continue;
+            }
+            if let Some(n) = &mut self.limit {
+                *n -= 1;
+            }
+            return Ok(Some(out));
+        }
+    }
+
+/// Grupuje wszystkie wiersze. Wynik: wartości kluczy, za nimi agregaty.
+    fn group(&mut self, g: &GroupPlan, cx: &Cx) -> Result<Vec<Vec<Value>>> {
+        let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut groups: Vec<(Vec<Value>, Vec<Accumulator>)> = Vec::new();
+        let start = || g.aggregates.iter().map(Accumulator::new).collect::<Vec<_>>();
+        if g.keys.is_empty() {
+            groups.push((Vec::new(), start())); // bez GROUP BY zawsze jest jedna grupa, nawet pusta
+        }
+        while let Some(row) = self.input(cx)? {
+            let i = if g.keys.is_empty() {
+                0
+            } else {
+                let keys = project(&g.keys, &row, Some(cx))?;
+                let next = groups.len();
+                let i = *index.entry(group_key(&keys[..g.distinct_keys])).or_insert(next);
+                if i == next {
+                    groups.push((keys, start()));
+                }
+                i
+            };
+            for (acc, a) in groups[i].1.iter_mut().zip(&g.aggregates) {
+                acc.add(a, &row, Some(cx))?;
+            }
+        }
+        let mut out = Vec::with_capacity(groups.len());
+        for (mut row, accs) in groups {
+            for (acc, a) in accs.into_iter().zip(&g.aggregates) {
+                row.push(acc.finish(a.kind)?);
+            }
+            if g.having.as_ref().map(|h| eval_bool(h, &row, Some(cx))).transpose()?.is_none_or(|h| h == Some(true)) {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    fn sort(&mut self, cx: &Cx) -> Result<Vec<Vec<Value>>> {
+        let mut rows = Vec::new();
+        while let Some(row) = self.input(cx)? {
+            let keys: Vec<Value> =
+                self.plan.order.iter().map(|o| Ok(eval(&o.expr, &row, Some(cx))?.into_owned())).collect::<Result<_>>()?;
+            rows.push((keys, row));
+        }
+        let order = &self.plan.order;
+        rows.sort_by(|(a, _), (b, _)| {
+            let per_key = order.iter().zip(a.iter().zip(b)).map(|(o, (a, b))| match (a.is_null(), b.is_null()) {
+                (true, true) => Ordering::Equal,
+                (true, false) if o.nulls_first => Ordering::Less,
+                (true, false) => Ordering::Greater,
+                (false, true) if o.nulls_first => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                _ if o.desc => compare(b, a),
+                _ => compare(a, b),
+            });
+            per_key.fold(Ordering::Equal, Ordering::then)
+        });
+        Ok(rows.into_iter().map(|(_, row)| row).collect())
+    }
+}
+
+pub fn project<'e>(items: impl IntoIterator<Item = &'e Bound>, row: &[Value], cx: Subqueries) -> Result<Vec<Value>> {
+    items.into_iter().map(|e| Ok(eval(e, row, cx)?.into_owned())).collect()
+}
+
+/// Bajty równe dokładnie wtedy, gdy wartości są równe (NULL równy NULL, 1.0 równe 1.00).
+pub fn group_key(values: &[Value]) -> Vec<u8> {
+    let mut out = Vec::new();
+    values.iter().for_each(|v| push_nullable(&mut out, v));
+    out
+}
+
+struct Accumulator {
+    /// Liczba wartości różnych od NULL.
+    count: i64,
+    int: i128,
+    exact: Numeric,
+    float: f64,
+    /// Najlepsza dotąd wartość (min, max, bool_and, bool_or).
+    best: Value,
+    seen: HashSet<Vec<u8>>,
+}
+
+impl Accumulator {
+    fn new(_: &Aggregate) -> Accumulator {
+        let (exact, best, seen) = (Numeric::default(), Value::Null, HashSet::new());
+        Accumulator { count: 0, int: 0, exact, float: 0.0, best, seen }
+    }
+
+    fn add(&mut self, a: &Aggregate, row: &[Value], cx: Subqueries) -> Result<()> {
+        let Some(arg) = &a.arg else {
+            self.count += 1;
+            return Ok(());
+        };
+        let v = eval(arg, row, cx)?;
+        if v.is_null() || (a.distinct && !self.seen.insert(group_key(std::slice::from_ref(&*v)))) {
+            return Ok(());
+        }
+        self.count += 1;
+        match a.kind {
+            AggKind::Count => {}
+            AggKind::Sum(_) | AggKind::Avg(_) => match (&*v, v.as_i64()) {
+                (_, Some(n)) => self.int += i128::from(n),
+                (Value::Numeric(n), _) => self.exact = self.exact.add(n)?,
+                _ => self.float += v.as_f64().unwrap_or_default(),
+            },
+            kind => {
+                let wins = match kind {
+                    AggKind::Min | AggKind::BoolAnd => Ordering::Less,
+                    _ => Ordering::Greater,
+                };
+                if self.best.is_null() || compare(&v, &self.best) == wins {
+                    self.best = v.into_owned();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self, kind: AggKind) -> Result<Value> {
+        let count = Numeric::from(self.count);
+        Ok(match kind {
+            AggKind::Count => Value::BigInt(self.count),
+            AggKind::Sum(_) | AggKind::Avg(_) if self.count == 0 => Value::Null,
+            AggKind::Sum(DataType::Double) => Value::Double(self.float),
+            AggKind::Avg(DataType::Double) => Value::Double(self.float / self.count as f64),
+            AggKind::Sum(DataType::BigInt) => {
+                Value::BigInt(self.int.try_into().map_err(|_| out_of_range(DataType::BigInt))?)
+            }
+            AggKind::Sum(_) => Value::Numeric(self.exact.add(&self.int.into())?),
+            AggKind::Avg(_) => {
+                let sum = self.exact.add(&self.int.into())?;
+                Value::Numeric(sum.div(&count).unwrap_or(Ok(sum))?)
+            }
+            _ => self.best,
+        })
+    }
+}

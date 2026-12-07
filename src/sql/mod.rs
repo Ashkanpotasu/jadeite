@@ -3,6 +3,7 @@
 //! Droga zapytania: tekst → `lexer` (tokeny) → `parser` (AST) → `expr`/`exec` (nazwy, typy,
 //! wybór zakresu klucza) → wiersze. Opis tabel trzyma `catalog`, zapis wierszy – `codec`.
 
+mod access;
 mod ast;
 mod catalog;
 mod codec;
@@ -14,6 +15,8 @@ mod foreign;
 mod lexer;
 mod numeric;
 mod parser;
+mod plan;
+mod run;
 mod system;
 mod types;
 

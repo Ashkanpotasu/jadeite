@@ -5,11 +5,13 @@
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::cmp::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use super::ast::{BinOp, Expr, Name};
+use super::ast::{BinOp, Expr, Name, Select};
 use super::catalog::{Objects, Sequence, Table};
 use super::numeric::Numeric;
+use super::plan::{self, SelectPlan};
+use super::run::Results;
 use super::datetime::{self, DAY};
 use super::types::{DataType, Value, can_cast, cast, compare, int_value, out_of_range, parse_text};
 use crate::error::{Error, Result, sql_err, sql_err_at};
@@ -19,6 +21,8 @@ use crate::pager::PageRead;
 pub enum Bound {
     Const(Value),
     Column(usize),
+    /// Kolumna zapytania zewnętrznego: o ile poziomów wyżej (od 1) i numer.
+    Outer(usize, usize),
     And(Vec<Bound>),
     Or(Vec<Bound>),
     Not(Box<Bound>),
@@ -44,6 +48,42 @@ pub enum Bound {
     /// `setval(sekwencja, wartość, czy_już_wydana)`
     SetVal(SequenceRef, Box<Bound>, bool),
     RandomUuid,
+    /// Pary (warunek, wynik) i ELSE. Z `operand` zamiast warunków są wartości do porównania z nim.
+    /// W `Box`, żeby nie powiększać każdego węzła wyrażenia.
+    Case(Box<Case>),
+    Subquery(Box<Subquery>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Case {
+    operand: Option<Bound>,
+    whens: Vec<(Bound, Bound)>,
+    otherwise: Bound,
+}
+
+/// Podzapytanie w wyrażeniu.
+#[derive(Debug, Clone)]
+pub struct Subquery {
+    pub kind: SubqueryKind,
+    pub plan: Arc<SelectPlan>,
+    /// Użyte kolumny zapytań zewnętrznych: (poziom od 1, numer). Puste = jeden wynik dla
+    /// wszystkich wierszy, trzymany w `cache`.
+    pub outer: Vec<(usize, usize)>,
+    pub cache: Arc<OnceLock<Results>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubqueryKind {
+    Scalar,
+    Exists,
+    /// `wyrażenie op ANY/ALL (...)`
+    Compare { expr: Bound, op: BinOp, all: bool },
+}
+
+impl PartialEq for Subquery {
+    fn eq(&self, o: &Subquery) -> bool {
+        Arc::ptr_eq(&self.plan, &o.plan) && self.kind == o.kind
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -88,7 +128,7 @@ pub enum AggKind {
 impl Bound {
     fn children_mut(&mut self) -> Vec<&mut Bound> {
         match self {
-            Bound::Const(_) | Bound::Column(_) | Bound::Agg(_) | Bound::NextVal(_) | Bound::RandomUuid => vec![],
+            Bound::Const(_) | Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::NextVal(_) | Bound::RandomUuid => vec![],
             Bound::And(l) | Bound::Or(l) | Bound::Coalesce(l) => l.iter_mut().collect(),
             Bound::Not(e) | Bound::Neg(_, e) | Bound::SetVal(_, e, _) => vec![e],
             Bound::IsNull { expr, .. } | Bound::IsBool { expr, .. } | Bound::Cast { expr, .. } => vec![expr],
@@ -100,15 +140,58 @@ impl Bound {
             }
             Bound::In { expr, list, .. } => std::iter::once(&mut **expr).chain(list).collect(),
             Bound::Between { expr, low, high, .. } => vec![expr, low, high],
+            Bound::Case(c) => {
+                c.whens.iter_mut().flat_map(|(w, t)| [w, t]).chain([&mut c.otherwise]).chain(&mut c.operand).collect()
+            }
+            Bound::Subquery(q) => match &mut q.kind {
+                SubqueryKind::Compare { expr, .. } => vec![expr],
+                _ => vec![],
+            },
         }
     }
 
-    /// Wyrażenie bez kolumn (i bez efektów ubocznych) ma jedną wartość dla wszystkich wierszy.
-    pub fn is_const(&self) -> bool {
+    /// Czy to wyrażenie lub któraś jego część spełnia warunek? Nie wchodzi do planów podzapytań.
+    pub fn any(&self, test: &dyn Fn(&Bound) -> bool) -> bool {
+        // proste przypadki bez kopiowania – najczęstsze i na gorącej ścieżce
         match self {
-            Bound::Column(_) | Bound::Agg(_) | Bound::NextVal(_) | Bound::SetVal(..) | Bound::RandomUuid => false,
-            Bound::Const(_) => true,
-            e => e.clone().children_mut().iter().all(|c| c.is_const()),
+            e if test(e) => true,
+            Bound::Const(_) | Bound::Column(_) | Bound::Outer(..) => false,
+            Bound::And(l) | Bound::Or(l) => l.iter().any(|e| e.any(test)),
+            Bound::Compare(_, l, r) | Bound::Math(_, _, l, r) => l.any(test) || r.any(test),
+            e => e.clone().children_mut().iter().any(|c| c.any(test)),
+        }
+    }
+
+    /// Wyrażenie bez kolumn i podzapytań (i bez efektów ubocznych) ma jedną, znaną już wartość.
+    pub fn is_const(&self) -> bool {
+        !self.is_volatile() && !self.any(&|e| matches!(e, Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::Subquery(_)))
+    }
+
+    /// Każde policzenie może dać inny wynik, więc nie wolno zmieniać, ile razy się liczy.
+    pub fn is_volatile(&self) -> bool {
+        self.any(&|e| matches!(e, Bound::NextVal(_) | Bound::SetVal(..) | Bound::RandomUuid))
+    }
+
+    pub fn has_subquery(&self) -> bool {
+        self.any(&|e| matches!(e, Bound::Subquery(_)))
+    }
+
+    /// Podmienia odwołania do kolumn wiersza, także te z wnętrza podzapytań. `level` mówi, gdzie
+    /// jest ten wiersz: 0 = bieżące zapytanie, 1 = zapytanie zewnętrzne itd.
+    /// `f` zwraca nową kolumnę (`Column`) albo stałą.
+    pub fn map_columns(&mut self, level: usize, f: &mut dyn FnMut(usize) -> Bound) {
+        match self {
+            Bound::Column(c) if level == 0 => *self = f(*c),
+            Bound::Outer(l, c) if *l == level => {
+                *self = match f(*c) {
+                    Bound::Column(c) => Bound::Outer(level, c),
+                    e => e,
+                }
+            }
+            _ => self.children_mut().into_iter().for_each(|c| c.map_columns(level, f)),
+        }
+        if let Bound::Subquery(q) = self {
+            q.map_outer(level + 1, f);
         }
     }
 
@@ -120,25 +203,90 @@ impl Bound {
             return Ok(());
         }
         match self {
-            Bound::Column(c) => Err(*c),
+            Bound::Column(c) => return Err(*c),
             Bound::Agg(i) => {
                 *self = Bound::Column(keys.len() + *i);
-                Ok(())
+                return Ok(());
             }
-            e => e.children_mut().into_iter().try_for_each(|c| c.over_groups(keys)),
+            _ => self.children_mut().into_iter().try_for_each(|c| c.over_groups(keys))?,
         }
+        if let Bound::Subquery(q) = self {
+            let mut missing = None;
+            q.map_outer(1, &mut |c| match keys.iter().position(|k| *k == Bound::Column(c)) {
+                Some(i) => Bound::Column(i),
+                None => {
+                    missing = Some(c);
+                    Bound::Column(c)
+                }
+            });
+            return missing.map_or(Ok(()), Err);
+        }
+        Ok(())
     }
 
     pub fn has_aggregate(&self) -> bool {
-        matches!(self, Bound::Agg(_)) || self.clone().children_mut().iter().any(|c| c.has_aggregate())
+        self.any(&|e| matches!(e, Bound::Agg(_)))
     }
 
-    /// Numery użytych kolumn.
+    /// Numery użytych kolumn bieżącego wiersza (także użytych w podzapytaniach).
     pub fn columns(&self, out: &mut Vec<usize>) {
-        if let Bound::Column(c) = self {
-            out.push(*c);
+        match self {
+            Bound::Const(_) => {}
+            Bound::Column(c) => out.push(*c),
+            Bound::Compare(_, l, r) => {
+                l.columns(out);
+                r.columns(out);
+            }
+            e => {
+                if let Bound::Subquery(q) = e {
+                    out.extend(q.outer.iter().filter(|o| o.0 == 1).map(|o| o.1));
+                }
+                e.clone().children_mut().iter().for_each(|c| c.columns(out));
+            }
         }
-        self.clone().children_mut().iter().for_each(|c| c.columns(out));
+    }
+
+    /// Odwołania do zapytań zewnętrznych: (poziom, kolumna).
+    pub fn outer_columns(&mut self, out: &mut Vec<(usize, usize)>) {
+        match self {
+            Bound::Outer(l, c) => out.push((*l, *c)),
+            e => {
+                if let Bound::Subquery(q) = e {
+                    out.extend(q.outer.iter().filter(|o| o.0 > 1).map(|o| (o.0 - 1, o.1)));
+                }
+                e.children_mut().into_iter().for_each(|c| c.outer_columns(out));
+            }
+        }
+    }
+}
+
+impl Subquery {
+    pub fn new(kind: SubqueryKind, plan: SelectPlan) -> Subquery {
+        let outer = plan.outer_columns();
+        Subquery { kind, plan: Arc::new(plan), outer, cache: Arc::default() }
+    }
+
+    /// [`Bound::map_columns`] dla planu podzapytania.
+    fn map_outer(&mut self, level: usize, f: &mut dyn FnMut(usize) -> Bound) {
+        if !self.outer.iter().any(|o| o.0 == level) {
+            return;
+        }
+        let mut plan = (*self.plan).clone();
+        plan.each_expr(&mut |e| e.map_columns(level, f));
+        self.outer = plan.outer_columns();
+        self.plan = Arc::new(plan);
+        self.cache = Arc::default();
+    }
+
+    /// Plan dla konkretnego wiersza zewnętrznego: jego kolumny stają się stałymi, więc
+    /// podzapytanie może użyć ich do szukania po kluczu lub indeksie.
+    pub fn plan_for(&self, row: &[Value]) -> Arc<SelectPlan> {
+        if self.outer.is_empty() {
+            return self.plan.clone();
+        }
+        let mut plan = (*self.plan).clone();
+        plan.each_expr(&mut |e| e.map_columns(1, &mut |c| Bound::Const(row[c].clone())));
+        Arc::new(plan)
     }
 }
 
@@ -161,12 +309,14 @@ impl Ty {
 
 pub type Typed = (Bound, Ty);
 
+const BOOL: Ty = Ty::Is(DataType::Boolean);
+
 fn no_operator(op: &str, l: Ty, r: Ty) -> Error {
     sql_err("42883", format!("operator does not exist: {} {op} {}", l.name(), r.name()))
 }
 
 /// Zamienia literał bez typu na wartość typu `t`; inne wyrażenia zostawia bez zmian.
-fn coerce((e, ty): Typed, t: DataType) -> Result<Typed> {
+pub fn coerce((e, ty): Typed, t: DataType) -> Result<Typed> {
     match (e, ty) {
         (Bound::Const(Value::Text(s)), Ty::Unknown) => Ok((Bound::Const(parse_text(&s, t)?), Ty::Is(t))),
         (e, Ty::Unknown) => Ok((e, Ty::Is(t))), // NULL
@@ -186,7 +336,7 @@ fn unify(l: Typed, r: Typed) -> Result<(Typed, Typed)> {
 }
 
 /// Dwa argumenty operatora porównania.
-fn comparable(op: &str, l: Typed, r: Typed) -> Result<(Typed, Typed)> {
+pub fn comparable(op: &str, l: Typed, r: Typed) -> Result<(Typed, Typed)> {
     let before = (l.1, r.1);
     let (l, r) = unify(l, r)?;
     match (l.1, r.1) {
@@ -201,7 +351,7 @@ fn at<T>(r: Result<T>, pos: usize) -> Result<T> {
 }
 
 /// Wspólny typ kilku argumentów (COALESCE): najszersza liczba, tekst albo najdokładniejszy czas.
-fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType)> {
+pub fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType)> {
     let rank = |t: DataType| match t {
         DataType::SmallInt | DataType::Date => 1,
         DataType::Integer | DataType::Timestamp(_) => 2,
@@ -232,17 +382,19 @@ fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType)> {
     Ok((out, t))
 }
 
-/// Dostęp do sekwencji podczas analizy instrukcji w transakcji piszącej.
-pub struct Sequences<'a> {
+/// Dostęp do katalogu podczas analizy instrukcji.
+pub struct Session<'a> {
     pager: RefCell<&'a mut (dyn PageRead + 'a)>,
     objects: &'a Objects,
     private: bool,
+    /// Transakcja pisząca – tylko w niej wolno używać sekwencji.
+    writer: bool,
     used: RefCell<Vec<Arc<Sequence>>>,
 }
 
-impl<'a> Sequences<'a> {
-    pub fn new(pager: &'a mut (dyn PageRead + 'a), objects: &'a Objects, private: bool) -> Sequences<'a> {
-        Sequences { pager: RefCell::new(pager), objects, private, used: RefCell::default() }
+impl<'a> Session<'a> {
+    pub fn new(pager: &'a mut (dyn PageRead + 'a), objects: &'a Objects, private: bool, writer: bool) -> Session<'a> {
+        Session { pager: RefCell::new(pager), objects, private, writer, used: RefCell::default() }
     }
 
     /// Sekwencje użyte w instrukcji – po jej wykonaniu trzeba zapisać ich stan.
@@ -251,14 +403,32 @@ impl<'a> Sequences<'a> {
     }
 }
 
-/// Wyszukiwanie sekwencji po nazwie. Osobny trait ukrywa przed [`Binder`] czas życia pożyczki
-/// pagera – inaczej kompilator uznałby ją za trwającą tak długo, jak samo [`Sequences`].
-pub trait FindSequence {
-    fn find(&self, name: &str) -> Result<SequenceRef>;
+/// Wyszukiwanie obiektów po nazwie. Osobny trait ukrywa przed [`Binder`] czas życia pożyczki
+/// pagera – inaczej kompilator uznałby ją za trwającą tak długo, jak samo [`Session`].
+pub trait Lookup {
+    fn sequence(&self, name: &str) -> Result<SequenceRef>;
+    fn table(&self, name: &Name) -> Result<Arc<Table>>;
+    /// Tabela z `information_schema` i jej wiersze.
+    fn system(&self, name: &Name) -> Result<(Table, Vec<Vec<Value>>)>;
 }
 
-impl FindSequence for Sequences<'_> {
-    fn find(&self, name: &str) -> Result<SequenceRef> {
+impl Lookup for Session<'_> {
+    fn table(&self, name: &Name) -> Result<Arc<Table>> {
+        let t = self.objects.table(&mut *self.pager.borrow_mut(), self.private, &name.text)?;
+        t.ok_or_else(|| sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
+    }
+
+    fn system(&self, name: &Name) -> Result<(Table, Vec<Vec<Value>>)> {
+        super::system::view(&mut **self.pager.borrow_mut(), &name.text)?.ok_or_else(|| {
+            let msg = format!("relation \"information_schema.{}\" does not exist or is not supported", name.text);
+            sql_err_at("42P01", msg, name.pos)
+        })
+    }
+
+    fn sequence(&self, name: &str) -> Result<SequenceRef> {
+        if !self.writer {
+            return Err(sql_err("25006", "cannot use nextval() or setval() in a read-only transaction"));
+        }
         let s = self.objects.sequence(&mut **self.pager.borrow_mut(), self.private, name)?;
         let s = s.ok_or_else(|| sql_err("42P01", format!("relation \"{name}\" does not exist")))?;
         let mut used = self.used.borrow_mut();
@@ -279,38 +449,107 @@ fn sequence_name(s: &str) -> String {
     }
 }
 
-/// Analizuje wyrażenia w kontekście jednej tabeli (albo żadnej) i parametrów zapytania.
-pub struct Binder<'a> {
-    pub table: Option<&'a Table>,
-    /// Nazwa, pod którą tabela jest widoczna (alias albo jej nazwa).
+/// Tabela widoczna w zapytaniu.
+#[derive(Clone, Copy)]
+pub struct ScopeTable<'a> {
+    /// Alias albo nazwa tabeli; pusta = podzapytanie bez aliasu.
     pub visible: &'a str,
+    pub table: &'a Table,
+    /// Numer jej pierwszej kolumny w połączonym wierszu.
+    pub offset: usize,
+}
+
+/// Kolumna scalona przez `JOIN ... USING (nazwa)`.
+#[derive(Clone)]
+pub struct Merged {
+    pub name: String,
+    pub expr: Bound,
+    pub ty: DataType,
+    /// Kolumny tabel, które zastępuje w `SELECT *`.
+    pub hides: Vec<usize>,
+    /// Numer pierwszej kolumny JOIN-a: w `*` stoi przed nią.
+    pub before: usize,
+}
+
+/// Analizuje wyrażenia w kontekście tabel z FROM, zapytań zewnętrznych i parametrów.
+#[derive(Clone, Copy)]
+pub struct Binder<'a> {
+    pub tables: &'a [ScopeTable<'a>],
+    pub merged: &'a [Merged],
+    /// Zapytanie, w którym jest to podzapytanie.
+    pub outer: Option<&'a Binder<'a>>,
     pub params: &'a [Value],
     /// Początek transakcji w mikrosekundach – wynik `now()`. Pusty = odczytać zegar przy
     /// pierwszym użyciu (odczyt przy każdym zapytaniu był widoczny w benchmarku).
     pub now: &'a OnceCell<i64>,
-    /// `None` poza transakcją piszącą.
-    pub sequences: Option<&'a (dyn FindSequence + 'a)>,
+    /// `None` tam, gdzie nie wolno używać sekwencji ani podzapytań.
+    pub session: Option<&'a (dyn Lookup + 'a)>,
     /// Tu zbierane są agregaty; `None`, gdy są niedozwolone.
     pub aggregates: Option<&'a RefCell<Vec<Aggregate>>>,
 }
 
 impl<'a> Binder<'a> {
     /// Analiza bez tabeli (wartości INSERT, DEFAULT, LIMIT).
-    pub fn plain(params: &'a [Value], now: &'a OnceCell<i64>, sequences: Option<&'a (dyn FindSequence + 'a)>) -> Binder<'a> {
-        Binder { table: None, visible: "", params, now, sequences, aggregates: None }
+    pub fn plain(params: &'a [Value], now: &'a OnceCell<i64>, session: Option<&'a (dyn Lookup + 'a)>) -> Binder<'a> {
+        Binder { tables: &[], merged: &[], outer: None, params, now, session, aggregates: None }
     }
 
     fn sequence(&self, name: &str, func: &str) -> Result<SequenceRef> {
-        let s = self.sequences.ok_or_else(|| {
-            sql_err("25006", format!("cannot execute {func}() in a read-only transaction"))
-        })?;
-        s.find(name)
+        self.session.ok_or_else(|| sql_err("0A000", format!("cannot use {func}() here")))?.sequence(name)
     }
 
     /// Następna wartość sekwencji należącej do kolumny.
     pub fn next_value(&self, sequence: &str, ty: DataType) -> Result<Bound> {
         let next = Box::new(Bound::NextVal(self.sequence(sequence, "nextval")?));
         Ok(Bound::Cast { expr: next, to: ty, explicit: false })
+    }
+
+    /// CASE i podzapytania. Osobno, żeby zmienne tych gałęzi nie powiększały ramki stosu
+    /// rekurencyjnego [`Binder::bind`].
+    fn bind_nested(&self, e: &Expr) -> Result<Typed> {
+        Ok(match e {
+            Expr::Case { operand, whens, otherwise, pos } => {
+                // literał bez typu jest tekstem, jak w PostgreSQL
+                let operand = match operand {
+                    Some(o) => Some(match self.bind(o)? {
+                        (e, Ty::Unknown) => coerce((e, Ty::Unknown), DataType::Text)?,
+                        e => e,
+                    }),
+                    None => None,
+                };
+                let mut conditions = Vec::with_capacity(whens.len());
+                let mut results = Vec::with_capacity(whens.len() + 1);
+                for (when, then) in whens {
+                    conditions.push(match &operand {
+                        // `Agg(0)` zastępuje operand: tu liczy się tylko jego typ
+                        Some(o) => at(comparable("=", (Bound::Agg(0), o.1), self.bind(when)?), *pos)?.1.0,
+                        None => self.boolean(when, "CASE/WHEN")?,
+                    });
+                    results.push(self.bind(then)?);
+                }
+                results.push(otherwise.as_ref().map_or(Ok((Bound::Const(Value::Null), Ty::Unknown)), |e| self.bind(e))?);
+                let (mut results, ty) = at(common_type(results, "CASE"), *pos)?;
+                let otherwise = results.pop().unwrap_or(Bound::Const(Value::Null));
+                let whens = conditions.into_iter().zip(results).collect();
+                (Bound::Case(Box::new(Case { operand: operand.map(|o| o.0), whens, otherwise })), Ty::Is(ty))
+            }
+            Expr::Scalar(s, pos) => {
+                let (plan, ty) = at(self.subquery(s, true), *pos)?;
+                (Bound::Subquery(Box::new(Subquery::new(SubqueryKind::Scalar, plan))), Ty::Is(ty))
+            }
+            Expr::Exists(s) => {
+                let (plan, _) = self.subquery(s, false)?;
+                (Bound::Subquery(Box::new(Subquery::new(SubqueryKind::Exists, plan))), BOOL)
+            }
+            Expr::Quantified { expr, op, all, select, pos } => {
+                let (plan, ty) = at(self.subquery(select, true), *pos)?;
+                // sama zgodność typów; wartości podzapytania poznamy przy wykonaniu
+                let (e, _) = at(comparable(op.symbol(), self.bind(expr)?, (Bound::Agg(0), Ty::Is(ty))), *pos)?;
+                let kind = SubqueryKind::Compare { expr: e.0, op: *op, all: *all };
+                (Bound::Subquery(Box::new(Subquery::new(kind, plan))), BOOL)
+            }
+            _ => unreachable!("called only for CASE and subqueries"),
+        })
     }
 
     fn call(&self, name: &str, args: &[Expr], star: bool, distinct: bool) -> Result<Typed> {
@@ -414,6 +653,12 @@ impl<'a> Binder<'a> {
             }
             _ => return Err(sql_err("42883", format!("function {name} with these arguments does not exist"))),
         };
+        if let Some(e) = &arg
+            && e.any(&|e| matches!(e, Bound::Outer(..)))
+            && !e.any(&|e| matches!(e, Bound::Column(_)))
+        {
+            return Err(sql_err("0A000", "an aggregate over columns of the outer query is not supported yet"));
+        }
         let missing = || sql_err("42883", format!("function {name}({}) does not exist", ty.base_name()));
         let exact = DataType::Numeric(None);
         let (kind, result) = match name {
@@ -444,33 +689,73 @@ impl<'a> Binder<'a> {
         Ok((Bound::Agg(i), Ty::Is(result)))
     }
 
-    pub fn check_qualifier(&self, q: &Name) -> Result<()> {
-        if self.table.is_some() && self.visible == q.text {
-            return Ok(());
+    /// Tabela o tej nazwie lub aliasie w FROM tego zapytania.
+    pub fn qualified(&self, q: &Name) -> Option<&'a ScopeTable<'a>> {
+        self.tables.iter().find(|t| t.visible == q.text)
+    }
+
+    pub fn no_table(&self, q: &Name) -> Error {
+        let hidden = self.tables.iter().any(|t| t.table.name == q.text);
+        let what = if hidden { "invalid reference to" } else { "missing" };
+        sql_err_at("42P01", format!("{what} FROM-clause entry for table \"{}\"", q.text), q.pos)
+    }
+
+    pub fn has_column(&self, name: &str) -> bool {
+        self.tables.iter().any(|t| t.table.column(name).is_some())
+    }
+
+    /// Kolumna z tego zapytania (bez zewnętrznych).
+    fn own_column(&self, table: Option<&Name>, name: &Name) -> Result<Option<(Bound, DataType)>> {
+        let find = |t: &ScopeTable| t.table.column(&name.text).map(|i| (Bound::Column(t.offset + i), t.table.columns[i].ty));
+        if let Some(q) = table {
+            let Some(t) = self.qualified(q) else { return Ok(None) };
+            let missing = || sql_err_at("42703", format!("column {}.{} does not exist", q.text, name.text), q.pos);
+            return find(t).ok_or_else(missing).map(Some);
         }
-        Err(match self.table {
-            Some(t) if t.name == q.text => {
-                sql_err_at("42P01", format!("invalid reference to FROM-clause entry for table \"{}\"", q.text), q.pos)
+        // ostatnie USING obejmuje wcześniejsze o tej samej nazwie
+        let merged = self.merged.iter().rev().find(|m| m.name == name.text);
+        let hidden = |e: &Bound| matches!((merged, e), (Some(m), Bound::Column(c)) if m.hides.contains(c));
+        let mut found = self.tables.iter().filter_map(find).filter(|(e, _)| !hidden(e));
+        let first = merged.map(|m| (m.expr.clone(), m.ty)).or_else(|| found.next());
+        if found.next().is_some() {
+            return Err(sql_err_at("42702", format!("column reference \"{}\" is ambiguous", name.text), name.pos));
+        }
+        Ok(first)
+    }
+
+    pub fn column(&self, table: Option<&Name>, name: &Name) -> Result<Typed> {
+        let mut scope = Some(self);
+        let mut level = 0;
+        while let Some(b) = scope {
+            if let Some((mut e, ty)) = b.own_column(table, name)? {
+                if level > 0 {
+                    e = match e {
+                        Bound::Column(c) => Bound::Outer(level, c),
+                        _ => return Err(sql_err_at("0A000", "an outer reference to a FULL JOIN USING column is not supported yet", name.pos)),
+                    };
+                }
+                return Ok((e, Ty::Is(ty)));
             }
-            _ => sql_err_at("42P01", format!("missing FROM-clause entry for table \"{}\"", q.text), q.pos),
+            scope = b.outer;
+            level += 1;
+        }
+        Err(match table {
+            Some(q) => self.no_table(q),
+            None => sql_err_at("42703", format!("column \"{}\" does not exist", name.text), name.pos),
         })
     }
 
-    fn column(&self, table: Option<&Name>, name: &Name) -> Result<Typed> {
-        if let Some(q) = table {
-            self.check_qualifier(q)?;
+    /// Plan podzapytania i typy jego kolumn. `single` = musi mieć jedną kolumnę.
+    fn subquery(&self, s: &Select, single: bool) -> Result<(SelectPlan, DataType)> {
+        let session = self.session.ok_or_else(|| sql_err("0A000", "cannot use subquery here"))?;
+        let (plan, columns) = plan::select(session, self.params, self.now, Some(self), s, &[])?;
+        if single && columns.len() != 1 {
+            return Err(sql_err("42601", "subquery must return only one column"));
         }
-        match self.table.and_then(|t| t.column(&name.text).map(|i| (i, t.columns[i].ty))) {
-            Some((i, ty)) => Ok((Bound::Column(i), Ty::Is(ty))),
-            None => Err(match table {
-                Some(q) => sql_err_at("42703", format!("column {}.{} does not exist", q.text, name.text), q.pos),
-                None => sql_err_at("42703", format!("column \"{}\" does not exist", name.text), name.pos),
-            }),
-        }
+        Ok((plan, columns.first().map_or(DataType::Integer, |c| c.data_type)))
     }
 
     pub fn bind(&self, e: &Expr) -> Result<Typed> {
-        const BOOL: Ty = Ty::Is(DataType::Boolean);
         Ok(match e {
             Expr::Null => (Bound::Const(Value::Null), Ty::Unknown),
             Expr::String(s) => (Bound::Const(Value::Text(s.clone())), Ty::Unknown),
@@ -552,6 +837,7 @@ impl<'a> Binder<'a> {
                 let (low, high) = (Box::new(low.0), Box::new(high.0));
                 (Bound::Between { expr: Box::new(e.0), low, high, not: *not }, BOOL)
             }
+            Expr::Case { .. } | Expr::Scalar(..) | Expr::Exists(_) | Expr::Quantified { .. } => self.bind_nested(e)?,
             Expr::Call { name, args, star, distinct, pos } => at(self.call(name, args, *star, *distinct), *pos)?,
             Expr::Cast { expr, to, pos } => {
                 let e = self.bind(expr)?;
@@ -602,16 +888,21 @@ impl<'a> Binder<'a> {
 
     /// Wyrażenie przypisywane do kolumny (INSERT, UPDATE, DEFAULT).
     pub fn assign(&self, e: &Expr, column: &str, ty: DataType) -> Result<Bound> {
-        match coerce(self.bind(e)?, ty)? {
-            (e, Ty::Is(from)) if can_cast(from, ty, false) => {
-                Ok(if from == ty { e } else { Bound::Cast { expr: Box::new(e), to: ty, explicit: false } })
-            }
-            (_, Ty::Is(from)) => Err(sql_err(
-                "42804",
-                format!("column \"{column}\" is of type {} but expression is of type {}", ty.base_name(), from.base_name()),
-            )),
-            (_, Ty::Unknown) => unreachable!("coerce gives every literal a type"),
+        assign(self.bind(e)?, column, ty)
+    }
+}
+
+/// Dopasowuje wyrażenie do typu kolumny, do której trafi.
+pub fn assign(e: Typed, column: &str, ty: DataType) -> Result<Bound> {
+    match coerce(e, ty)? {
+        (e, Ty::Is(from)) if can_cast(from, ty, false) => {
+            Ok(if from == ty { e } else { Bound::Cast { expr: Box::new(e), to: ty, explicit: false } })
         }
+        (_, Ty::Is(from)) => Err(sql_err(
+            "42804",
+            format!("column \"{column}\" is of type {} but expression is of type {}", ty.base_name(), from.base_name()),
+        )),
+        (_, Ty::Unknown) => unreachable!("coerce gives every literal a type"),
     }
 }
 
@@ -685,8 +976,8 @@ fn boolean<'a>(b: Option<bool>) -> Val<'a> {
 }
 
 /// Wartość logiczna; `None` = NULL („nie wiadomo”).
-pub fn eval_bool(e: &Bound, row: &[Value]) -> Result<Option<bool>> {
-    Ok(eval(e, row)?.as_bool())
+pub fn eval_bool(e: &Bound, row: &[Value], cx: Subqueries) -> Result<Option<bool>> {
+    Ok(eval(e, row, cx)?.as_bool())
 }
 
 fn test(op: BinOp, o: Ordering) -> bool {
@@ -714,15 +1005,65 @@ fn and(a: Option<bool>, b: Option<bool>) -> Option<bool> {
     }
 }
 
+/// Wykonuje podzapytania; `None` tam, gdzie ich nie ma.
+pub type Subqueries<'c> = Option<&'c dyn RunSubquery>;
+
+pub trait RunSubquery {
+    /// Wartość podzapytania. `left` = lewa strona IN/ANY/ALL, `row` = wiersz zewnętrzny.
+    fn run(&self, q: &Subquery, left: Option<&Value>, row: &[Value]) -> Result<Value>;
+}
+
+/// Wynik porównania `left op ANY/ALL (values)` z logiką trójwartościową.
+pub fn quantified<'v>(left: &Value, op: BinOp, all: bool, values: impl Iterator<Item = &'v Value>) -> Value {
+    let mut result = Some(all);
+    for v in values {
+        match cmp(left, v).map(|o| test(op, o)) {
+            Some(r) if r != all => return Value::Boolean(!all),
+            None => result = None,
+            _ => {}
+        }
+    }
+    result.map_or(Value::Null, Value::Boolean)
+}
+
+/// CASE i podzapytania – poza [`eval`] z tego samego powodu, co [`Binder::bind_nested`].
+fn eval_nested<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries) -> Result<Val<'a>> {
+    Ok(match e {
+        Bound::Case(c) => {
+            let Case { operand, whens, otherwise } = &**c;
+            let operand = operand.as_ref().map(|o| eval(o, row, cx)).transpose()?;
+            for (when, then) in whens {
+                let hit = match &operand {
+                    Some(o) => cmp(o, &*eval(when, row, cx)?) == Some(Ordering::Equal),
+                    None => eval_bool(when, row, cx)? == Some(true),
+                };
+                if hit {
+                    return eval(then, row, cx);
+                }
+            }
+            eval(otherwise, row, cx)?
+        }
+        Bound::Subquery(q) => {
+            let runner = cx.ok_or_else(|| sql_err("0A000", "cannot use subquery here"))?;
+            let left = match &q.kind {
+                SubqueryKind::Compare { expr, .. } => Some(eval(expr, row, cx)?),
+                _ => None,
+            };
+            Cow::Owned(runner.run(q, left.as_deref(), row)?)
+        }
+        _ => unreachable!("called only for CASE and subqueries"),
+    })
+}
+
 /// Liczy wartość wyrażenia dla wiersza. Kolumny i stałe zwraca bez kopiowania.
-pub fn eval<'a>(e: &'a Bound, row: &'a [Value]) -> Result<Val<'a>> {
+pub fn eval<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries) -> Result<Val<'a>> {
     Ok(match e {
         Bound::Const(v) => Cow::Borrowed(v),
         Bound::Column(i) => Cow::Borrowed(&row[*i]),
         Bound::And(list) => {
             let mut acc = Some(true);
             for e in list {
-                acc = and(acc, eval_bool(e, row)?);
+                acc = and(acc, eval_bool(e, row, cx)?);
                 if acc == Some(false) {
                     break;
                 }
@@ -733,27 +1074,27 @@ pub fn eval<'a>(e: &'a Bound, row: &'a [Value]) -> Result<Val<'a>> {
             let mut acc = Some(false);
             for e in list {
                 // a OR b = NOT (NOT a AND NOT b)
-                acc = and(acc.map(|b| !b), eval_bool(e, row)?.map(|b| !b)).map(|b| !b);
+                acc = and(acc.map(|b| !b), eval_bool(e, row, cx)?.map(|b| !b)).map(|b| !b);
                 if acc == Some(true) {
                     break;
                 }
             }
             boolean(acc)
         }
-        Bound::Not(e) => boolean(eval_bool(e, row)?.map(|b| !b)),
-        Bound::Compare(op, l, r) => boolean(cmp(&*eval(l, row)?, &*eval(r, row)?).map(|o| test(*op, o))),
+        Bound::Not(e) => boolean(eval_bool(e, row, cx)?.map(|b| !b)),
+        Bound::Compare(op, l, r) => boolean(cmp(&*eval(l, row, cx)?, &*eval(r, row, cx)?).map(|o| test(*op, o))),
         Bound::Distinct { left, right, not } => {
-            let (l, r) = (eval(left, row)?, eval(right, row)?);
+            let (l, r) = (eval(left, row, cx)?, eval(right, row, cx)?);
             let same = cmp(&l, &r).map_or(l.is_null() && r.is_null(), Ordering::is_eq);
             boolean(Some(same == *not))
         }
-        Bound::IsNull { expr, not } => boolean(Some(eval(expr, row)?.is_null() != *not)),
-        Bound::IsBool { expr, value, not } => boolean(Some((eval_bool(expr, row)? == Some(*value)) != *not)),
+        Bound::IsNull { expr, not } => boolean(Some(eval(expr, row, cx)?.is_null() != *not)),
+        Bound::IsBool { expr, value, not } => boolean(Some((eval_bool(expr, row, cx)? == Some(*value)) != *not)),
         Bound::In { expr, list, not } => {
-            let v = eval(expr, row)?;
+            let v = eval(expr, row, cx)?;
             let mut found = Some(false);
             for item in list {
-                match cmp(&v, &*eval(item, row)?) {
+                match cmp(&v, &*eval(item, row, cx)?) {
                     Some(Ordering::Equal) => {
                         found = Some(true);
                         break;
@@ -765,16 +1106,16 @@ pub fn eval<'a>(e: &'a Bound, row: &'a [Value]) -> Result<Val<'a>> {
             boolean(found.map(|f| f != *not))
         }
         Bound::Between { expr, low, high, not } => {
-            let v = eval(expr, row)?;
-            let above = cmp(&v, &*eval(low, row)?).map(Ordering::is_ge);
-            let below = cmp(&v, &*eval(high, row)?).map(Ordering::is_le);
+            let v = eval(expr, row, cx)?;
+            let above = cmp(&v, &*eval(low, row, cx)?).map(Ordering::is_ge);
+            let below = cmp(&v, &*eval(high, row, cx)?).map(Ordering::is_le);
             boolean(and(above, below).map(|b| b != *not))
         }
         Bound::Like { expr, pattern, escape, not, ci } => {
-            let (s, p) = (eval(expr, row)?, eval(pattern, row)?);
+            let (s, p) = (eval(expr, row, cx)?, eval(pattern, row, cx)?);
             let esc = match escape {
                 None => Some(Cow::Owned(Value::Text("\\".into()))),
-                Some(e) => Some(eval(e, row)?).filter(|v| !v.is_null()),
+                Some(e) => Some(eval(e, row, cx)?).filter(|v| !v.is_null()),
             };
             let (Some(s), Some(p), Some(esc)) = (s.as_str(), p.as_str(), esc.as_ref().and_then(|e| e.as_str())) else {
                 return Ok(boolean(None));
@@ -786,14 +1127,14 @@ pub fn eval<'a>(e: &'a Bound, row: &'a [Value]) -> Result<Val<'a>> {
             }
             boolean(Some(like(s, p, c, *ci)? != *not))
         }
-        Bound::Concat(l, r) => match (&*eval(l, row)?, &*eval(r, row)?) {
+        Bound::Concat(l, r) => match (&*eval(l, row, cx)?, &*eval(r, row, cx)?) {
             (Value::Text(a), Value::Text(b)) => Cow::Owned(Value::Text([a.as_str(), b].concat())),
             (Value::Bytea(a), Value::Bytea(b)) => Cow::Owned(Value::Bytea([a.as_slice(), b].concat())),
             _ => Cow::Owned(Value::Null),
         },
-        Bound::Cast { expr, to, explicit } => Cow::Owned(cast(eval(expr, row)?.into_owned(), *to, *explicit)?),
+        Bound::Cast { expr, to, explicit } => Cow::Owned(cast(eval(expr, row, cx)?.into_owned(), *to, *explicit)?),
         Bound::Neg(t, e) => {
-            let v = eval(e, row)?;
+            let v = eval(e, row, cx)?;
             Cow::Owned(match (&*v, v.as_i64()) {
                 (Value::Double(d), _) => Value::Double(-d),
                 (Value::Numeric(n), _) => Value::Numeric(n.clone().neg()),
@@ -802,7 +1143,7 @@ pub fn eval<'a>(e: &'a Bound, row: &'a [Value]) -> Result<Val<'a>> {
             })
         }
         Bound::Math(op, t, l, r) => {
-            let (l, r) = (eval(l, row)?, eval(r, row)?);
+            let (l, r) = (eval(l, row, cx)?, eval(r, row, cx)?);
             if l.is_null() || r.is_null() {
                 return Ok(Cow::Owned(Value::Null));
             }
@@ -814,17 +1155,17 @@ pub fn eval<'a>(e: &'a Bound, row: &'a [Value]) -> Result<Val<'a>> {
                 _ => exact_math(*op, &l, &r)?,
             })
         }
-        e => eval_rare(e, row)?,
+        e => eval_rare(e, row, cx)?,
     })
 }
 
 /// Rzadsze wyrażenia. Osobno, żeby nie powiększać ramki stosu rekurencyjnego `eval`.
 #[inline(never)]
-fn eval_rare<'a>(e: &'a Bound, row: &'a [Value]) -> Result<Val<'a>> {
+fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries) -> Result<Val<'a>> {
     Ok(match e {
         Bound::Coalesce(list) => {
             for e in list {
-                let v = eval(e, row)?;
+                let v = eval(e, row, cx)?;
                 if !v.is_null() {
                     return Ok(v);
                 }
@@ -832,19 +1173,21 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value]) -> Result<Val<'a>> {
             Cow::Owned(Value::Null)
         }
         Bound::NullIf(l, r) => {
-            let l = eval(l, row)?;
-            if cmp(&l, &*eval(r, row)?) == Some(Ordering::Equal) { Cow::Owned(Value::Null) } else { l }
+            let l = eval(l, row, cx)?;
+            if cmp(&l, &*eval(r, row, cx)?) == Some(Ordering::Equal) { Cow::Owned(Value::Null) } else { l }
         }
         Bound::Func(f, e, arg) => {
-            let arg = arg.as_ref().map(|a| eval(a, row)).transpose()?;
-            Cow::Owned(func(*f, &*eval(e, row)?, arg.as_deref())?)
+            let arg = arg.as_ref().map(|a| eval(a, row, cx)).transpose()?;
+            Cow::Owned(func(*f, &*eval(e, row, cx)?, arg.as_deref())?)
         }
         Bound::Agg(_) => unreachable!("aggregates are replaced before evaluation"),
         Bound::NextVal(s) => Cow::Owned(Value::BigInt(s.0.next()?)),
-        Bound::SetVal(s, e, called) => Cow::Owned(match eval(e, row)?.as_i64() {
+        Bound::SetVal(s, e, called) => Cow::Owned(match eval(e, row, cx)?.as_i64() {
             Some(n) => Value::BigInt(s.0.set(n, *called)?),
             None => Value::Null,
         }),
+        Bound::Case(_) | Bound::Subquery(_) => return eval_nested(e, row, cx),
+        Bound::Outer(..) => unreachable!("outer columns are replaced before evaluation"),
         Bound::RandomUuid => Cow::Owned(Value::Uuid(random_uuid()?)),
         _ => unreachable!("handled in eval"),
     })

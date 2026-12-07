@@ -263,7 +263,7 @@ impl Value {
     }
 
     /// Data lub znacznik czasu w mikrosekundach od 1970-01-01.
-    fn as_moment(&self) -> Option<i64> {
+    pub(crate) fn as_moment(&self) -> Option<i64> {
         match *self {
             Value::Date(d) => Some(i64::from(d) * DAY),
             Value::Timestamp(t) | Value::Timestamptz(t) => Some(t),

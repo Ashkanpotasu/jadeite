@@ -14,6 +14,8 @@ use crate::error::{Error, Result, sql_err, sql_err_at};
 /// Długie `a AND b AND c ...` i `a OR b OR ...` są płaskie, więc się nie liczą.
 /// 100 poziomów mieści się w 512 KiB stosu (domyślny wątek w Javie ma 1 MiB).
 const MAX_NESTING: usize = 100;
+/// Podzapytanie zużywa tyle stosu, co kilka poziomów zwykłego wyrażenia.
+const SUBQUERY_HEIGHT: usize = 8;
 
 /// Słowa zastrzeżone PostgreSQL: bez cudzysłowów nie mogą być nazwą tabeli ani kolumny.
 const RESERVED: &[&str] = &[
@@ -108,6 +110,10 @@ struct Parser<'a> {
     depth: usize,
     params: usize,
     sequences: bool,
+    /// Największa wysokość wyrażenia w bieżącym SELECT.
+    tallest: usize,
+    /// Miejsce, w którym podzapytania są niedozwolone (np. "check constraint").
+    no_subquery: Option<&'static str>,
 }
 
 /// Siły wiązania, od najsłabszej (kolejność z dokumentacji PostgreSQL).
@@ -134,7 +140,7 @@ fn bx(e: Expr) -> Box<Expr> {
 
 impl<'a> Parser<'a> {
     fn new(sql: &'a str) -> Result<Parser<'a>> {
-        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, params: 0, sequences: false })
+        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, params: 0, sequences: false, tallest: 0, no_subquery: None })
     }
 
     // ------------------------------------------------------------ tokeny
@@ -656,7 +662,7 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("default") {
                 let start = self.pos();
                 // NOT i porównania poza nawiasem należą już do następnych ograniczeń kolumny
-                let (e, _) = self.expr_bp(bp::RANGE)?;
+                let (e, _) = self.without_subqueries("DEFAULT expression", |p| p.expr_bp(bp::RANGE))?;
                 let end = self.toks[self.i - 1].end;
                 if col.default.replace((e, self.sql[start..end].to_string())).is_some() {
                     let (c, t) = (&name.text, &t.name.text);
@@ -837,11 +843,11 @@ impl<'a> Parser<'a> {
         if self.eat_kw("type") || self.eat_kws(&["set", "data", "type"]) {
             let ty = self.type_name()?;
             self.reject(&["collate"])?;
-            let using = if self.eat_kw("using") { Some(self.expr()?) } else { None };
+            let using = if self.eat_kw("using") { Some(self.without_subqueries("transform expression", Self::expr)?) } else { None };
             Ok(Alter::Type { column, ty, using })
         } else if self.eat_kws(&["set", "default"]) {
             let start = self.pos();
-            let e = self.expr()?;
+            let e = self.without_subqueries("DEFAULT expression", Self::expr)?;
             let text = self.sql[start..self.toks[self.i - 1].end].to_string();
             Ok(Alter::Default { column, default: Some((e, text)) })
         } else if self.eat_kws(&["drop", "default"]) {
@@ -890,7 +896,7 @@ impl<'a> Parser<'a> {
         self.advance();
         self.expect_op("(")?;
         let start = self.pos();
-        let e = self.expr()?;
+        let e = self.without_subqueries("check constraint", Self::expr)?;
         let text = self.sql[start..self.toks[self.i - 1].end].to_string();
         self.expect_op(")")?;
         if self.is_kw("no") {
@@ -901,7 +907,10 @@ impl<'a> Parser<'a> {
     }
 
     fn returning(&mut self) -> Result<Vec<SelectItem>> {
-        if self.eat_kw("returning") { self.comma_list(Self::select_item) } else { Ok(Vec::new()) }
+        match self.eat_kw("returning") {
+            true => self.without_subqueries("RETURNING", |p| p.comma_list(Self::select_item)),
+            false => Ok(Vec::new()),
+        }
     }
 
     fn set_primary_key(&self, t: &mut CreateTable, name: Option<Name>, cols: Vec<Name>, pos: usize) -> Result<()> {
@@ -926,7 +935,12 @@ impl<'a> Parser<'a> {
         let table = self.table_ref()?;
         let columns = if self.is_op("(") { Some(self.names()?) } else { None };
         let overriding = self.eat_kws(&["overriding", "system", "value"]);
-        self.reject(&["select", "with", "overriding"])?;
+        self.reject(&["with", "overriding"])?;
+        if self.is_kw("select") {
+            let select = Some(Box::new(self.select()?));
+            self.reject(&["on"])?;
+            return Ok(Insert { table, columns, rows: vec![], select, overriding, returning: self.returning()? });
+        }
         let rows = if columns.is_none() && self.eat_kws(&["default", "values"]) {
             vec![Vec::new()]
         } else {
@@ -942,7 +956,7 @@ impl<'a> Parser<'a> {
             return Err(sql_err("42601", "VALUES lists must all be the same length"));
         }
         self.reject(&["on"])?;
-        Ok(Insert { table, columns, rows, overriding, returning: self.returning()? })
+        Ok(Insert { table, columns, rows, select: None, overriding, returning: self.returning()? })
     }
 
     fn expr_or_default(&mut self) -> Result<Option<Expr>> {
@@ -991,21 +1005,14 @@ impl<'a> Parser<'a> {
         self.reject(&["into"])?;
         let mut from = None;
         if self.eat_kw("from") {
-            if self.is_op("(") {
-                return Err(self.unsupported("a subquery in FROM"));
+            let (mut item, mut height) = self.joined()?;
+            while self.eat_op(",") {
+                let (right, h) = self.joined()?;
+                height = self.check_height(height.max(h) + 1)?;
+                item = From::Join { left: Box::new(item), right: Box::new(right), kind: JoinKind::Inner, on: JoinOn::Nothing };
             }
-            let schema = matches!(self.peek(), Tok::Word(w) | Tok::Quoted(w) if w == "information_schema");
-            from = Some(match schema && matches!(self.peek_at(1), Tok::Op(".")) {
-                true => self.aliased(true)?,
-                false => self.table_ref()?,
-            });
-            if self.is_op("(") {
-                return Err(self.unsupported("a function or column aliases in FROM"));
-            }
-            if self.is_op(",") {
-                return Err(self.unsupported("more than one table in FROM"));
-            }
-            self.reject(&["join", "inner", "left", "right", "full", "cross", "natural", "tablesample"])?;
+            self.tallest = self.tallest.max(height);
+            from = Some(item);
         }
         let filter = self.where_clause()?;
         let mut group = Vec::new();
@@ -1043,6 +1050,144 @@ impl<'a> Parser<'a> {
         }
         self.reject(&["for", "union", "intersect", "except"])?;
         Ok(Select { distinct, items, from, filter, group, having, order, limit, offset })
+    }
+
+    /// Tabela lub podzapytanie z doklejonymi JOIN-ami i wysokość drzewa.
+    fn joined(&mut self) -> Result<(From, usize)> {
+        self.depth += 1;
+        self.check_height(self.depth)?;
+        let (mut left, mut height) = self.table_item()?;
+        loop {
+            self.reject(&["natural", "tablesample"])?;
+            let cross = self.eat_kw("cross");
+            let kind = if cross || self.eat_kw("inner") {
+                JoinKind::Inner
+            } else if let Some(kind) = [("left", JoinKind::Left), ("right", JoinKind::Right), ("full", JoinKind::Full)]
+                .into_iter()
+                .find_map(|(kw, kind)| self.eat_kw(kw).then_some(kind))
+            {
+                self.eat_kw("outer");
+                kind
+            } else if self.is_kw("join") {
+                JoinKind::Inner
+            } else {
+                self.depth -= 1;
+                return Ok((left, height));
+            };
+            self.expect_kw("join")?;
+            let (right, h) = if cross { self.table_item()? } else { self.joined_right()? };
+            height = self.check_height(height.max(h) + 1)?;
+            let on = if cross {
+                JoinOn::Nothing
+            } else if self.eat_kw("using") {
+                JoinOn::Using(self.names()?)
+            } else {
+                self.expect_kw("on")?;
+                JoinOn::On(self.expr()?)
+            };
+            left = From::Join { left: Box::new(left), right: Box::new(right), kind, on };
+        }
+    }
+
+    /// Prawa strona JOIN-a. Zapis `a JOIN b JOIN c ON ... ON ...` wymaga u nas nawiasów.
+    fn joined_right(&mut self) -> Result<(From, usize)> {
+        let item = self.table_item()?;
+        if ["join", "inner", "left", "right", "full", "cross"].iter().any(|kw| self.is_kw(kw)) {
+            return Err(self.unsupported("a nested JOIN without parentheses"));
+        }
+        Ok(item)
+    }
+
+    fn table_item(&mut self) -> Result<(From, usize)> {
+        self.reject(&["lateral", "only"])?;
+        if self.eat_op("(") {
+            self.reject(&["values", "with"])?;
+            if !self.is_kw("select") {
+                let inner = self.joined()?;
+                self.expect_op(")")?;
+                if self.is_kw("as") {
+                    return Err(self.unsupported("an alias for a parenthesized JOIN"));
+                }
+                return Ok(inner);
+            }
+            let (select, height) = self.subquery()?;
+            let pos = self.pos();
+            let alias = match self.eat_kw("as") {
+                true => Some(self.name()?),
+                false => self.alias(&[])?.map(|text| Name { text, pos }),
+            };
+            let columns = if alias.is_some() && self.is_op("(") { self.names()? } else { Vec::new() };
+            return Ok((From::Select { select, alias, columns }, height));
+        }
+        let schema = matches!(self.peek(), Tok::Word(w) | Tok::Quoted(w) if w == "information_schema");
+        let table = match schema && matches!(self.peek_at(1), Tok::Op(".")) {
+            true => self.aliased(true)?,
+            false => self.table_ref()?,
+        };
+        if self.is_op("(") {
+            return Err(self.unsupported("a function or column aliases in FROM"));
+        }
+        Ok((From::Table(table), 1))
+    }
+
+    /// `SELECT ... )` po otwartym nawiasie. Zwraca też wysokość (do limitu zagnieżdżenia).
+    fn subquery(&mut self) -> Result<(Box<Select>, usize)> {
+        if let Some(place) = self.no_subquery {
+            return Err(sql_err_at("0A000", format!("cannot use subquery in {place}"), self.pos()));
+        }
+        self.reject(&["with", "values"])?;
+        if !self.is_kw("select") {
+            return Err(self.unexpected());
+        }
+        self.depth += SUBQUERY_HEIGHT;
+        self.check_height(self.depth)?;
+        let outer = std::mem::take(&mut self.tallest);
+        let select = self.select()?;
+        self.expect_op(")")?;
+        let height = self.check_height(self.tallest + SUBQUERY_HEIGHT)?;
+        self.tallest = outer.max(height);
+        self.depth -= SUBQUERY_HEIGHT;
+        Ok((Box::new(select), height))
+    }
+
+    /// Czyta wyrażenie w miejscu, gdzie podzapytania są niedozwolone.
+    fn without_subqueries<T>(&mut self, place: &'static str, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.no_subquery = Some(place);
+        let r = f(self);
+        self.no_subquery = None;
+        r
+    }
+
+    /// CASE liczy się za dwa poziomy zagnieżdżenia, bo zajmuje więcej stosu.
+    fn case(&mut self) -> Result<Tall> {
+        self.depth += 1;
+        let r = self.case_parts();
+        self.depth -= 1;
+        r
+    }
+
+    fn case_parts(&mut self) -> Result<Tall> {
+        let pos = self.pos();
+        self.advance();
+        let mut height = 0;
+        let mut part = |p: &mut Self| {
+            let (e, h) = p.expr_bp(0)?;
+            height = height.max(h);
+            Ok::<_, Error>(e)
+        };
+        let operand = if self.is_kw("when") { None } else { Some(bx(part(self)?)) };
+        let mut whens = Vec::new();
+        while self.eat_kw("when") {
+            let when = part(self)?;
+            self.expect_kw("then")?;
+            whens.push((when, part(self)?));
+        }
+        if whens.is_empty() {
+            return Err(self.unexpected());
+        }
+        let otherwise = if self.eat_kw("else") { Some(bx(part(self)?)) } else { None };
+        self.expect_kw("end")?;
+        Ok((Expr::Case { operand, whens, otherwise, pos }, self.check_height(height + 2)?))
     }
 
     /// `FETCH {FIRST|NEXT} [n] {ROW|ROWS} ONLY` – tak stronicuje Hibernate.
@@ -1095,7 +1240,9 @@ impl<'a> Parser<'a> {
     // ------------------------------------------------------------ wyrażenia
 
     fn expr(&mut self) -> Result<Expr> {
-        Ok(self.expr_bp(0)?.0)
+        let (e, height) = self.expr_bp(0)?;
+        self.tallest = self.tallest.max(height);
+        Ok(e)
     }
 
     fn check_height(&self, h: usize) -> Result<usize> {
@@ -1232,7 +1379,16 @@ impl<'a> Parser<'a> {
                     _ => return Err(self.unexpected()),
                 };
                 self.advance();
-                self.reject(&["any", "all", "some"])?;
+                if power == bp::CMP && (self.is_kw("any") || self.is_kw("some") || self.is_kw("all")) {
+                    let all = self.is_kw("all");
+                    self.advance();
+                    self.expect_op("(")?;
+                    if !self.is_kw("select") {
+                        return Err(self.unsupported("ANY/ALL with an array"));
+                    }
+                    let (select, h) = self.subquery()?;
+                    return Ok((Expr::Quantified { expr: bx(left), op, all, select, pos }, lh.max(h) + 1));
+                }
                 let (right, rh) = self.expr_bp(power)?;
                 Ok((Expr::Binary { op, left: bx(left), right: bx(right), pos }, lh.max(rh) + 1))
             }
@@ -1283,7 +1439,12 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("in") {
             self.expect_op("(")?;
-            self.reject(&["select", "with", "values"])?;
+            self.reject(&["with", "values"])?;
+            if self.is_kw("select") {
+                let (select, h) = self.subquery()?;
+                let op = if not { BinOp::Ne } else { BinOp::Eq };
+                return Ok((Expr::Quantified { expr, op, all: not, select, pos }, lh.max(h) + 1));
+            }
             let mut height = lh;
             let list = self.comma_list(|p| {
                 let (e, h) = p.expr_bp(0)?;
@@ -1316,7 +1477,11 @@ impl<'a> Parser<'a> {
             }
             Tok::Op("(") => {
                 self.advance();
-                self.reject(&["select", "with", "values"])?;
+                self.reject(&["with", "values"])?;
+                if self.is_kw("select") {
+                    let (select, h) = self.subquery()?;
+                    return Ok((Expr::Scalar(select, pos), h + 1));
+                }
                 let e = self.expr_bp(0)?;
                 if self.is_op(",") {
                     return Err(self.unsupported("a row constructor"));
@@ -1354,10 +1519,16 @@ impl<'a> Parser<'a> {
                     }
                     return Ok((Expr::Call { name: w.clone(), args: vec![], star: false, distinct: false, pos }, 1));
                 }
-                "case" | "array" | "current_time" | "localtime" | "current_user" | "session_user" | "user" => {
+                "case" => return self.case(),
+                "exists" if matches!(self.peek_at(1), Tok::Op("(")) => {
+                    self.i += 2;
+                    let (select, h) = self.subquery()?;
+                    return Ok((Expr::Exists(select), h + 1));
+                }
+                "array" | "current_time" | "localtime" | "current_user" | "session_user" | "user" => {
                     return Err(self.unsupported(&w.to_uppercase()));
                 }
-                "exists" | "row" | "interval" | "greatest" | "least" | "extract"
+                "row" | "interval" | "greatest" | "least" | "extract"
                 | "substring" | "trim" | "position" | "overlay"
                     if matches!(self.peek_at(1), Tok::Op("(")) =>
                 {
