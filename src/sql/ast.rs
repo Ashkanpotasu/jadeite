@@ -45,6 +45,8 @@ pub enum Expr {
     /// `expr op ANY (SELECT ...)`, `expr op ALL (SELECT ...)`; IN to `= ANY`, NOT IN to `<> ALL`.
     Quantified { expr: Box<Expr>, op: BinOp, all: bool, select: Box<Select>, pos: usize },
     /// Funkcja zwykła lub agregująca; `star` = `count(*)`.
+    /// Funkcja (zawsze `Call`) z OVER.
+    Window { call: Box<Expr>, over: Box<Over>, pos: usize },
     Call { name: String, args: Vec<Expr>, star: bool, distinct: bool, pos: usize },
 }
 
@@ -187,6 +189,8 @@ pub struct TableRef {
     pub name: Name,
     /// Tabela ze schematu `information_schema`.
     pub system: bool,
+    /// Zapisana ze schematem (`public.t`), więc nie może być nazwą z WITH.
+    pub qualified: bool,
     pub alias: Option<String>,
 }
 
@@ -251,6 +255,10 @@ impl Expr {
         match self {
             Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) => {}
             Expr::Column { table, name } => f(table.as_ref(), name),
+            Expr::Window { call, over, .. } => {
+                call.visit_columns(f);
+                over.partition.iter().chain(over.order.iter().map(|o| &o.expr)).for_each(|e| e.visit_columns(f));
+            }
             Expr::And(l) | Expr::Or(l) | Expr::Call { args: l, .. } => l.iter().for_each(|e| e.visit_columns(f)),
             Expr::Not(e) | Expr::Neg(e, _) | Expr::Plus(e, _) => e.visit_columns(f),
             Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } | Expr::IsUnknown { expr, .. } | Expr::Cast { expr, .. } => {
@@ -294,14 +302,75 @@ pub struct OrderItem {
     pub pos: usize,
 }
 
+/// `OVER nazwa` albo `OVER (PARTITION BY ... ORDER BY ... ramka)`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Over {
+    pub name: Option<Name>,
+    pub partition: Vec<Expr>,
+    pub order: Vec<OrderItem>,
+    pub frame: Option<OverFrame>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
+pub struct OverFrame {
+    /// ROWS, a nie RANGE.
+    pub rows: bool,
+    pub start: FrameEdge,
+    pub end: FrameEdge,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameEdge {
+    First,
+    Before(Expr),
+    Current,
+    After(Expr),
+    Last,
+}
+
+/// Zapytanie z listy WITH.
+#[derive(Debug, Clone, PartialEq)]
+pub struct With {
+    pub name: Name,
+    pub columns: Vec<Name>,
+    pub select: Box<Select>,
+    /// Czytane w jednym miejscu (albo `NOT MATERIALIZED`): można je wstawić jak podzapytanie.
+    pub inline: bool,
+    /// Wysokość zapytania, do limitu zagnieżdżenia.
+    pub height: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SetKind {
+    Union,
+    Intersect,
+    Except,
+}
+
+/// Kilka zapytań połączonych tym samym operatorem.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetOp {
+    pub kind: SetKind,
+    pub all: bool,
+    pub inputs: Vec<Select>,
+    /// Nazwa do komunikatów (`VALUES` to UNION ALL wierszy).
+    pub what: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Select {
+    pub with: Vec<With>,
+    pub recursive: bool,
+    /// Wtedy z pozostałych pól używane są tylko `order`, `limit` i `offset`.
+    pub set: Option<Box<SetOp>>,
     pub distinct: bool,
     pub items: Vec<SelectItem>,
     pub from: Option<From>,
     pub filter: Option<Expr>,
     pub group: Vec<OrderItem>,
     pub having: Option<Expr>,
+    /// Klauzula WINDOW.
+    pub windows: Vec<(Name, Over)>,
     pub order: Vec<OrderItem>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,

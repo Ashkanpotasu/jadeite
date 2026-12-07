@@ -8,13 +8,15 @@ use std::sync::Arc;
 
 use super::access::{Choice, Cursor, Wanted, choose_access, conjuncts, equality_access};
 use super::order;
-use super::ast::{BinOp, JoinKind};
+use super::ast::{BinOp, JoinKind, SetKind};
 use super::catalog::Table;
 use super::codec::{decode_row, push_nullable};
 use super::expr::{AggKind, Aggregate, Bound, RunSubquery, Subqueries, Subquery, SubqueryKind, eval, eval_bool, quantified};
 use super::numeric::Numeric;
-use super::plan::{GroupPlan, Join, Node, NodeKind, SelectPlan};
+use super::plan::{GroupPlan, Join, Node, NodeKind, SelectPlan, SortKey};
+use super::sets::{Recursive, SetPlan};
 use super::types::{DataType, Value, compare, out_of_range};
+use super::window;
 use crate::btree::Source;
 use crate::error::{Result, sql_err};
 
@@ -22,6 +24,8 @@ use crate::error::{Result, sql_err};
 pub struct Cx<'a> {
     pub source: RefCell<Source<'a>>,
     params: Vec<Value>,
+    /// Wiersze ostatniego kroku zapytań rekurencyjnych, wg numeru.
+    working: RefCell<HashMap<usize, Arc<Vec<Vec<Value>>>>>,
 }
 
 /// Wynik podzapytania niezależnego od wiersza zewnętrznego.
@@ -44,7 +48,7 @@ impl<'a> Cx<'a> {
 
     /// Dla planu, w którym parametry są jako [`Bound::Param`].
     pub fn with_params(source: Source<'a>, params: &[Value]) -> Cx<'a> {
-        Cx { source: RefCell::new(source), params: params.to_vec() }
+        Cx { source: RefCell::new(source), params: params.to_vec(), working: RefCell::default() }
     }
 
     /// Wartości pierwszej kolumny, najwyżej `limit`.
@@ -217,7 +221,121 @@ enum State {
     Table(Option<Cursor>),
     Rows(usize),
     Select(Box<Query>),
+    Set(Box<SetState>),
+    Recursive(Box<RecursiveState>),
+    Working(Option<Arc<Vec<Vec<Value>>>>, usize),
+    /// Ile wierszy zapytania z WITH już przeczytano.
+    Cte(usize),
     Join(Box<JoinState>),
+}
+
+#[derive(Default)]
+struct SetState {
+    /// Które zapytanie jest czytane.
+    at: usize,
+    query: Option<Query>,
+    seen: HashSet<Vec<u8>>,
+    /// INTERSECT/EXCEPT: ile razy wiersz występuje po prawej stronie.
+    right: Option<HashMap<Vec<u8>, usize>>,
+}
+
+#[derive(Default)]
+struct RecursiveState {
+    started: bool,
+    /// Wiersze ostatniego kroku i ile z nich już zwrócono.
+    rows: Arc<Vec<Vec<Value>>>,
+    at: usize,
+    seen: HashSet<Vec<u8>>,
+}
+
+/// Policzona część zapytania z WITH.
+#[derive(Default)]
+pub struct CteRows {
+    rows: Vec<Vec<Value>>,
+    query: Option<Query>,
+    done: bool,
+}
+
+/// Następny wiersz jednego z łączonych zapytań, we wspólnych typach.
+fn next_input(query: &mut Query, casts: Option<&Vec<Bound>>, cx: &Cx) -> Result<Option<Vec<Value>>> {
+    match (query.next(cx)?, casts) {
+        (Some(row), Some(casts)) => project(casts, &row, Some(cx)).map(Some),
+        (row, _) => Ok(row),
+    }
+}
+
+impl SetState {
+    fn next(&mut self, s: &SetPlan, cx: &Cx) -> Result<Option<Vec<Value>>> {
+        if s.kind != SetKind::Union && self.right.is_none() {
+            let mut counts = HashMap::new();
+            for (plan, casts) in &s.inputs[1..] {
+                let mut query = Query::new(plan.clone());
+                while let Some(row) = next_input(&mut query, casts.as_ref(), cx)? {
+                    *counts.entry(group_key(&row)).or_insert(0) += 1;
+                }
+            }
+            self.right = Some(counts);
+        }
+        let inputs = if s.kind == SetKind::Union { &s.inputs[..] } else { &s.inputs[..1] };
+        while let Some((plan, casts)) = inputs.get(self.at) {
+            let query = self.query.get_or_insert_with(|| Query::new(plan.clone()));
+            let Some(row) = next_input(query, casts.as_ref(), cx)? else {
+                self.query = None;
+                self.at += 1;
+                continue;
+            };
+            if s.kind == SetKind::Union && s.all {
+                return Ok(Some(row));
+            }
+            let key = group_key(&row);
+            if let Some(right) = &mut self.right {
+                let hit = match right.get_mut(&key) {
+                    Some(0) | None => false,
+                    Some(n) => {
+                        // ALL: każdy wiersz z prawej odpowiada tylko jednemu z lewej
+                        *n -= usize::from(s.all);
+                        true
+                    }
+                };
+                if hit != (s.kind == SetKind::Intersect) {
+                    continue;
+                }
+            }
+            if s.all || self.seen.insert(key) {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl RecursiveState {
+    fn next(&mut self, r: &Recursive, cx: &Cx) -> Result<Option<Vec<Value>>> {
+        loop {
+            if let Some(row) = self.rows.get(self.at) {
+                self.at += 1;
+                return Ok(Some(row.clone()));
+            }
+            let inputs = match self.started {
+                false => &r.base[..],
+                true if self.rows.is_empty() => return Ok(None),
+                true => std::slice::from_ref(&r.step),
+            };
+            self.started = true;
+            cx.working.borrow_mut().insert(r.id, self.rows.clone());
+            let mut rows = Vec::new();
+            for (plan, casts) in inputs {
+                let mut query = Query::new(plan.clone());
+                while let Some(row) = next_input(&mut query, casts.as_ref(), cx)? {
+                    if r.all || self.seen.insert(group_key(&row)) {
+                        rows.push(row);
+                    }
+                }
+            }
+            self.rows = Arc::new(rows);
+            self.at = 0;
+        }
+    }
 }
 
 struct JoinState {
@@ -261,6 +379,10 @@ impl State {
             NodeKind::Table(_) => State::Table(None),
             NodeKind::Rows(_) => State::Rows(0),
             NodeKind::Select(p) => State::Select(Box::new(Query::new(p.clone()))),
+            NodeKind::Set(_) => State::Set(Box::default()),
+            NodeKind::Recursive(_) => State::Recursive(Box::default()),
+            NodeKind::Working(_) => State::Working(None, 0),
+            NodeKind::Cte(_) => State::Cte(0),
             NodeKind::Join(j) => State::Join(Box::new(JoinState {
                 left: State::new(&j.left),
                 right: Right::Undecided,
@@ -287,6 +409,24 @@ impl State {
                     rows.get(*i - 1).cloned()
                 }
                 (State::Select(q), _) => q.next(cx)?,
+                (State::Set(s), NodeKind::Set(p)) => s.next(p, cx)?,
+                (State::Recursive(s), NodeKind::Recursive(p)) => s.next(p, cx)?,
+                (State::Working(rows, i), NodeKind::Working(id)) => {
+                    let rows = rows.get_or_insert_with(|| cx.working.borrow().get(id).cloned().unwrap_or_default());
+                    *i += 1;
+                    rows.get(*i - 1).cloned()
+                }
+                (State::Cte(i), NodeKind::Cte(c)) => {
+                    let CteRows { rows, query, done } = &mut *c.rows.lock().unwrap_or_else(|e| e.into_inner());
+                    if *i == rows.len() && !*done {
+                        let row = query.get_or_insert_with(|| Query::new(c.plan.clone())).next(cx)?;
+                        *done = row.is_none();
+                        rows.extend(row);
+                    }
+                    let row = rows.get(*i).cloned();
+                    *i += usize::from(row.is_some());
+                    row
+                }
                 (State::Join(s), NodeKind::Join(j)) => match (s.next(j, cx)?, &j.output) {
                     (Some(mut row), Some(o)) => Some(o.iter().map(|&i| std::mem::replace(&mut row[i], Value::Null)).collect()),
                     (row, _) => row,
@@ -495,12 +635,23 @@ impl Query {
         let plan = self.plan.clone();
         if let Some(g) = &plan.group {
             self.collected = Some(self.group(g, cx)?.into_iter());
-        } else if let (Some(Node { kind: NodeKind::Table(t), filter, .. }), false) = (&plan.from, plan.order.is_empty()) {
+        } else if let (Some(Node { kind: NodeKind::Table(t), filter, .. }), false) = (&plan.from, plan.order.is_empty() || !plan.windows.is_empty()) {
             let Choice { access, reverse, sorted, .. } = cx.choose(t, filter.as_ref(), wanted(&plan, self.limit, self.offset))?;
             self.from = Some(State::Table(Some(Cursor::new(t, access, reverse))));
             if sorted {
                 return Ok(());
             }
+        }
+        if !plan.windows.is_empty() {
+            let mut rows = Vec::new();
+            while let Some(row) = self.input(cx)? {
+                rows.push(row);
+            }
+            let width = match (&plan.group, &plan.from) {
+                (Some(g), _) => g.keys.len() + g.aggregates.len(),
+                (None, from) => from.as_ref().map_or(0, |n| n.width),
+            };
+            self.collected = Some(window::run(&plan.windows, width, rows, cx)?.into_iter());
         }
         if !plan.order.is_empty() {
             self.collected = Some(self.sort(cx)?.into_iter());
@@ -534,7 +685,7 @@ impl Query {
         }
     }
 
-/// Grupuje wszystkie wiersze. Wynik: wartości kluczy, za nimi agregaty.
+    /// Grupuje wszystkie wiersze. Wynik: wartości kluczy, za nimi agregaty.
     fn group(&mut self, g: &GroupPlan, cx: &Cx) -> Result<Vec<Vec<Value>>> {
         let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut groups: Vec<(Vec<Value>, Vec<Accumulator>)> = Vec::new();
@@ -573,18 +724,7 @@ impl Query {
     /// Sortuje wszystkie wiersze. Przy LIMIT trzyma w pamięci tylko te, które mogą się przydać.
     fn sort(&mut self, cx: &Cx) -> Result<Vec<Vec<Value>>> {
         let plan = self.plan.clone();
-        let compare_rows = |(a, _): &(Vec<Value>, Vec<Value>), (b, _): &(Vec<Value>, Vec<Value>)| {
-            let per_key = plan.order.iter().zip(a.iter().zip(b)).map(|(o, (a, b))| match (a.is_null(), b.is_null()) {
-                (true, true) => Ordering::Equal,
-                (true, false) if o.nulls_first => Ordering::Less,
-                (true, false) => Ordering::Greater,
-                (false, true) if o.nulls_first => Ordering::Greater,
-                (false, true) => Ordering::Less,
-                _ if o.desc => compare(b, a),
-                _ => compare(a, b),
-            });
-            per_key.fold(Ordering::Equal, Ordering::then)
-        };
+        let compare_rows = |a: &(Vec<Value>, Vec<Value>), b: &(Vec<Value>, Vec<Value>)| compare_keys(&plan.order, &a.0, &b.0);
         let needed = self.limit.filter(|_| !plan.distinct).and_then(|n| usize::try_from(n.checked_add(self.offset)?).ok());
         let most = needed.and_then(|n| n.checked_mul(2)).map_or(usize::MAX, |n| n.max(1000));
         let mut rows = Vec::new();
@@ -600,6 +740,20 @@ impl Query {
     }
 }
 
+/// Porównuje wartości wyrażeń z ORDER BY.
+pub fn compare_keys(order: &[SortKey], a: &[Value], b: &[Value]) -> Ordering {
+    let per_key = order.iter().zip(a.iter().zip(b)).map(|(o, (a, b))| match (a.is_null(), b.is_null()) {
+        (true, true) => Ordering::Equal,
+        (true, false) if o.nulls_first => Ordering::Less,
+        (true, false) => Ordering::Greater,
+        (false, true) if o.nulls_first => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        _ if o.desc => compare(b, a),
+        _ => compare(a, b),
+    });
+    per_key.fold(Ordering::Equal, Ordering::then)
+}
+
 pub fn project<'e>(items: impl IntoIterator<Item = &'e Bound>, row: &[Value], cx: Subqueries) -> Result<Vec<Value>> {
     items.into_iter().map(|e| Ok(eval(e, row, cx)?.into_owned())).collect()
 }
@@ -611,7 +765,7 @@ pub fn group_key(values: &[Value]) -> Vec<u8> {
     out
 }
 
-struct Accumulator {
+pub struct Accumulator {
     /// Liczba wartości różnych od NULL.
     count: i64,
     int: i128,
@@ -623,12 +777,12 @@ struct Accumulator {
 }
 
 impl Accumulator {
-    fn new(_: &Aggregate) -> Accumulator {
+    pub fn new(_: &Aggregate) -> Accumulator {
         let (exact, best, seen) = (Numeric::default(), Value::Null, HashSet::new());
         Accumulator { count: 0, int: 0, exact, float: 0.0, best, seen }
     }
 
-    fn add(&mut self, a: &Aggregate, row: &[Value], cx: Subqueries) -> Result<()> {
+    pub fn add(&mut self, a: &Aggregate, row: &[Value], cx: Subqueries) -> Result<()> {
         let Some(arg) = &a.arg else {
             self.count += 1;
             return Ok(());
@@ -658,7 +812,27 @@ impl Accumulator {
         Ok(())
     }
 
-    fn finish(self, kind: AggKind) -> Result<Value> {
+    /// Cofa `add` (okno przesunęło się dalej). `false` = nie da się, trzeba policzyć od nowa:
+    /// min/max nie pamiętają poprzednich wartości, a NUMERIC pamiętałby za dużą skalę.
+    pub fn remove(&mut self, a: &Aggregate, row: &[Value], cx: Subqueries) -> Result<bool> {
+        let Some(arg) = &a.arg else {
+            self.count -= 1;
+            return Ok(true);
+        };
+        let v = eval(arg, row, cx)?;
+        if v.is_null() {
+            return Ok(true);
+        }
+        match (a.kind, v.as_i64()) {
+            (AggKind::Count, _) => {}
+            (AggKind::Sum(_) | AggKind::Avg(_), Some(n)) if !a.is_double() => self.int -= i128::from(n),
+            _ => return Ok(false),
+        }
+        self.count -= 1;
+        Ok(true)
+    }
+
+    pub fn finish(&self, kind: AggKind) -> Result<Value> {
         let count = Numeric::from(self.count);
         Ok(match kind {
             AggKind::Count => Value::BigInt(self.count),
@@ -673,7 +847,7 @@ impl Accumulator {
                 let sum = self.exact.add(&self.int.into())?;
                 Value::Numeric(sum.div(&count).unwrap_or(Ok(sum))?)
             }
-            _ => self.best,
+            _ => self.best.clone(),
         })
     }
 }

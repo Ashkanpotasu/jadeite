@@ -165,7 +165,7 @@ fn error_codes() {
         ("SELECT (SELECT x FROM (SELECT 1 AS x) a JOIN (SELECT 2 AS y) b ON true)", "ok"),
         ("INSERT INTO t VALUES (9, 'x') ON CONFLICT DO NOTHING", "0A000"), ("BEGIN", "0A000"),
         ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "0A000"), ("SELECT now() - now()", "0A000"), ("SELECT '{}'::jsonb", "0A000"), ("SELECT 1 ^ 2", "0A000"),
-        ("SELECT 1 UNION SELECT 2", "0A000"), ("", "ok"), ("-- nic", "ok"), (";", "ok"),
+        ("SELECT 1 FROM t FOR UPDATE", "0A000"), ("", "ok"), ("-- nic", "ok"), (";", "ok"),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");
     }
@@ -449,8 +449,9 @@ fn garbage_sql_never_panics() {
         "CAST", "AS", "ORDER", "BY", "LIMIT", "OFFSET", "FETCH", "FIRST", "ROWS", "ONLY", "INSERT INTO t", "VALUES", "DEFAULT", "UPDATE t SET",
         "DELETE FROM t", "RETURNING", "GROUP", "HAVING", "count(*)", "sum(", "max(", "coalesce(", "round(", "now()", "numeric(3,1)", "date", "'2024-01-31'", "timestamptz", "true", "-9223372036854775808", "99999999999999999999", "E'\\x", "\"", "$1", "ż", ".", ";", "--", "/*", "smallint", "id = id",
         "JOIN", "LEFT JOIN", "FULL JOIN", "RIGHT JOIN", "CROSS JOIN", "ON", "USING (id)", "t a", "t b", "a.id", "b.v", "(SELECT", "(SELECT id FROM t", "EXISTS", "ANY", "ALL", "EXPLAIN SELECT", "CASE", "WHEN", "THEN", "ELSE", "END",
+        "UNION", "UNION ALL SELECT 1", "INTERSECT SELECT", "EXCEPT (", "VALUES (1, 2), (3,", "WITH c AS (SELECT", "c", "r", "OVER (", "OVER ()", "OVER w", "WINDOW w AS (", "PARTITION BY", "ROWS 1", "PRECEDING", "FOLLOWING", "row_number()", "lag(", "ntile(2)",
     ];
-    let starts = ["SELECT", "SELECT id FROM t WHERE", "SELECT v, id FROM t ORDER BY", "SELECT * FROM t a JOIN t b", "SELECT id FROM t WHERE id IN (SELECT", "SELECT CASE WHEN", "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM t b WHERE", "UPDATE t SET v =", "DELETE FROM t WHERE", "INSERT INTO t VALUES (3,", ""];
+    let starts = ["SELECT", "SELECT id FROM t WHERE", "SELECT v, id FROM t ORDER BY", "SELECT * FROM t a JOIN t b", "SELECT id FROM t WHERE id IN (SELECT", "SELECT CASE WHEN", "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM t b WHERE", "UPDATE t SET v =", "DELETE FROM t WHERE", "INSERT INTO t VALUES (3,", "SELECT id FROM t UNION SELECT", "WITH c(id) AS (SELECT id FROM t) SELECT * FROM c", "WITH RECURSIVE r(id) AS (SELECT 1 UNION SELECT id FROM r WHERE", "SELECT row_number() OVER (", "SELECT sum(id) OVER (ORDER BY id ROWS", ""];
     let mut rng = Rng(77);
     let mut ok = 0;
     for _ in 0..90_000 {
@@ -520,6 +521,25 @@ fn deep_expressions_fail_cleanly_and_long_ones_work() {
         assert_eq!(code(&db, &format!("SELECT 1 FROM {wide}")), "54001");
         assert_eq!(code(&db, &format!("SELECT 1 FROM t{}", ", t".repeat(10_000))), "54001");
         assert_eq!(code(&db, &format!("SELECT 1 FROM {}t", "(".repeat(100_000))), "54001");
+        // zapytania złożone
+        assert_eq!(code(&db, &format!("SELECT 1{}", " UNION SELECT 1 EXCEPT SELECT 2".repeat(10_000))), "54001");
+        assert_eq!(code(&db, &format!("SELECT 1 FROM {}SELECT 1", "(".repeat(100_000))), "54001");
+        assert_eq!(show(&db, &format!("SELECT count(*) FROM (SELECT 1{}) x", " UNION ALL SELECT 1".repeat(3000))), "3001");
+        assert_eq!(show(&db, &format!("SELECT 1{}", " EXCEPT SELECT 2".repeat(3000))), "1");
+        for item in ["SELECT * FROM (WITH x AS (@) SELECT * FROM x) q", "(@ UNION SELECT 2) EXCEPT SELECT 2", "SELECT (SELECT n FROM (@) w LIMIT 1) AS n"] {
+            let nested = |n: usize| (0..n).fold("SELECT 1 AS n".to_string(), |q, _| item.replace('@', &q));
+            let most = (1..100).take_while(|&n| code(&db, &format!("SELECT count(*) FROM ({}) z", nested(n))) == "ok").count();
+            assert!((2..50).contains(&most), "{item}: {most} levels");
+        }
+        // łańcuch WITH: każde używa poprzedniego, razem z najgłębszym dozwolonym wyrażeniem
+        for (body, hint) in [("SELECT n + 1 AS n FROM c@", ""), ("SELECT a.n FROM c@ a JOIN c@ b ON a.n = b.n", ""), ("SELECT n FROM c@ WHERE n = (SELECT max(n) FROM c@)", "MATERIALIZED "), ("SELECT count(*) OVER () AS n FROM c@", "")] {
+            let chain = |n: usize| {
+                let list: Vec<String> = (1..=n).map(|i| format!("c{i} AS {hint}({})", body.replace('@', &(i - 1).to_string()))).collect();
+                format!("SELECT {}(WITH c0 AS (SELECT 1 AS n), {} SELECT n FROM c{n})", "- ".repeat(60), list.join(", "))
+            };
+            let most = (1..100).take_while(|&n| code(&db, &chain(n)) == "ok").count();
+            assert!((5..50).contains(&most), "{body}: {most} levels");
+        }
     };
     std::thread::scope(|s| {
         std::thread::Builder::new().stack_size(stack).spawn_scoped(s, run).unwrap().join().unwrap();
@@ -1502,4 +1522,271 @@ fn reused_plans() {
     assert_eq!(run(all, &[2.into()]), "42P01");
     assert_eq!(old.query(all, &[2.into()]).unwrap().count(), 1);
     assert_eq!(run(all, &[2.into()]), "42P01");
+}
+
+#[test]
+fn set_operations() {
+    let db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)", "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, NULL)",
+        "CREATE TABLE d (day DATE, n NUMERIC(6,2))",
+    ]);
+    check(&db, &[
+        ("SELECT 1 UNION SELECT 2 UNION SELECT 1 ORDER BY 1", "1; 2"), ("SELECT 1 UNION ALL SELECT 1", "1; 1"),
+        ("SELECT NULL UNION SELECT NULL", "NULL"), ("SELECT NULL UNION SELECT 5 ORDER BY 1", "5; NULL"),
+        ("SELECT 1 UNION ALL SELECT 2.5", "1; 2.5"), ("SELECT 1.0 UNION SELECT 1", "1.0"), ("SELECT '7' UNION ALL SELECT 8", "7; 8"),
+        // INTERSECT wiąże mocniej, UNION i EXCEPT od lewej
+        ("SELECT 1 UNION SELECT 2 INTERSECT SELECT 2 ORDER BY 1", "1; 2"), ("(SELECT 1 UNION SELECT 2) INTERSECT SELECT 2", "2"),
+        ("SELECT 1 EXCEPT SELECT 1 UNION SELECT 1", "1"), ("SELECT 1 EXCEPT (SELECT 1 UNION SELECT 1)", ""),
+        ("SELECT 1 UNION ALL SELECT 1 UNION SELECT 1", "1"), ("SELECT 1 UNION SELECT 1 UNION ALL SELECT 1", "1; 1"),
+        ("VALUES (1), (1), (1), (2) EXCEPT ALL VALUES (1), (3)", "1; 1; 2"), ("VALUES (1), (1), (2) EXCEPT VALUES (2)", "1"),
+        ("VALUES (1), (1), (1), (2) EXCEPT ALL VALUES (1) EXCEPT ALL VALUES (1)", "1; 2"),
+        ("VALUES (1), (1), (1), (2) INTERSECT ALL VALUES (1), (1), (3)", "1; 1"), ("VALUES (1), (1) INTERSECT VALUES (1)", "1"),
+        ("SELECT v FROM t INTERSECT SELECT NULL", "NULL"),
+        // ORDER BY i LIMIT: całego wyniku albo części w nawiasie
+        ("SELECT id AS x FROM t UNION ALL SELECT 9 ORDER BY x DESC LIMIT 2", "9; 3"),
+        ("(SELECT id FROM t ORDER BY id DESC LIMIT 1) UNION ALL (SELECT id FROM t ORDER BY id LIMIT 1)", "3; 1"),
+        ("(SELECT id FROM t) ORDER BY v DESC LIMIT 1", "3"), ("((SELECT 1))", "1"), ("(SELECT id FROM t ORDER BY id) LIMIT 1", "1"),
+        // VALUES
+        ("VALUES (1, 'a'), (2, NULL)", "1|a; 2|NULL"), ("VALUES (3), (1) ORDER BY column1 + 1", "1; 3"),
+        ("SELECT b, a FROM (VALUES (1, 'x'), (2, 'y')) AS q(a, b) WHERE a > 1", "y|2"), ("SELECT (VALUES (7))", "7"),
+        // podzapytania i JOIN-y
+        ("SELECT id FROM t WHERE id IN (SELECT 1 UNION SELECT 3)", "1; 3"), ("SELECT id FROM t WHERE id IN ((SELECT id FROM t WHERE id > 1))", "2; 3"),
+        ("SELECT id FROM t WHERE id IN ((SELECT 1), 2)", "1; 2"), ("SELECT id FROM t WHERE id = ANY (VALUES (2), (9))", "2"),
+        ("SELECT id FROM t WHERE id IN (VALUES (2), (3))", "2; 3"), ("SELECT ((SELECT 1) + 1), ((SELECT 1) UNION (SELECT 1))", "2|1"),
+        ("SELECT * FROM ((SELECT 1 AS a) x JOIN (SELECT 1 AS b) y ON a = b)", "1|1"), ("SELECT * FROM ((SELECT 1 AS a) UNION SELECT 2) x ORDER BY a", "1; 2"),
+        ("SELECT id, (SELECT count(*) FROM (SELECT 1 AS n UNION ALL SELECT t.id) q WHERE n = 1) FROM t", "1|2; 2|1; 3|1"),
+        ("SELECT id FROM t WHERE EXISTS (SELECT t.id INTERSECT SELECT 2)", "2"),
+        ("SELECT q.id, t.v FROM (SELECT 2 AS id UNION SELECT 1) q JOIN t ON t.id = q.id ORDER BY 1", "1|a; 2|b"),
+        ("EXPLAIN SELECT 1 UNION SELECT 2", "Append (distinct);   ->  Result;   ->  Result"),
+    ]);
+    let rows = db.query("SELECT id AS first, 'x' FROM t UNION SELECT 1, v FROM t", &[]).unwrap();
+    assert_eq!(rows.columns().iter().map(|c| (c.name.as_str(), c.data_type)).collect::<Vec<_>>(), [("first", DataType::Integer), ("?column?", DataType::Text)]);
+    db.execute("INSERT INTO d SELECT DATE '2024-01-31', 1 UNION ALL SELECT '2024-02-01', 2.345", &[]).unwrap();
+    db.execute("INSERT INTO d (VALUES ('2024-03-01', 3), (NULL, NULL) ORDER BY 1)", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT * FROM d"), "2024-01-31|1.00; 2024-02-01|2.35; 2024-03-01|3.00; NULL|NULL");
+    for (sql, want) in [
+        ("SELECT 1 UNION SELECT 1, 2", "42601"), ("SELECT 1 UNION SELECT true", "42804"), ("SELECT 1 UNION SELECT 'a'", "22P02"),
+        ("SELECT 1 AS a UNION SELECT 2 ORDER BY a + 1", "0A000"), ("SELECT id FROM t UNION SELECT 2 ORDER BY v", "42703"),
+        ("SELECT * FROM (VALUES (1), (2, 3)) x", "42601"), ("SELECT 1 UNION", "42601"), ("SELECT 1 LIMIT 1 UNION SELECT 2", "42601"),
+        ("SELECT * FROM ((SELECT 1 LIMIT 1) LIMIT 1) x", "42601"), ("SELECT * FROM ((SELECT 1 ORDER BY 1) ORDER BY 1) x", "42601"),
+        ("INSERT INTO d VALUES (NULL, 1) UNION SELECT NULL, 2", "0A000"), ("INSERT INTO d (SELECT '2024-01-01', 1 UNION SELECT '2024-01-02', 2)", "42804"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+}
+
+#[test]
+fn with_queries() {
+    let db = TempDb::with(&[
+        "CREATE TABLE emp (id INT PRIMARY KEY, boss INT, name TEXT)",
+        "INSERT INTO emp VALUES (1, NULL, 'Ala'), (2, 1, 'Bob'), (3, 1, 'Cyd'), (4, 2, 'Dan'), (5, 4, 'Ewa')",
+    ]);
+    check(&db, &[
+        ("WITH a AS (SELECT 1 AS x), b(y) AS (SELECT x + 1 FROM a) SELECT x, y FROM a, b", "1|2"),
+        ("WITH emp AS (SELECT id FROM emp WHERE id > 3) SELECT * FROM emp", "4; 5"), ("WITH emp AS (SELECT 1) SELECT count(*) FROM public.emp", "5"),
+        ("WITH a AS (SELECT 1 AS x) SELECT * FROM (WITH a AS (SELECT 2 AS x) SELECT * FROM a) q, a", "2|1"),
+        ("WITH a AS (SELECT gen_random_uuid() AS u) SELECT x.u = y.u FROM a x, a y", "true"),
+        ("SELECT (WITH r AS (SELECT gen_random_uuid() AS u, id) SELECT x.u = y.u AND x.id = emp.id FROM r x, r y) FROM emp WHERE id < 3", "true; true"),
+        ("SELECT id, (WITH w AS (SELECT * FROM emp b WHERE b.boss = emp.id) SELECT count(*) FROM w) FROM emp ORDER BY 1", "1|2; 2|1; 3|0; 4|1; 5|0"),
+        ("WITH a AS (SELECT id FROM emp) SELECT name FROM emp WHERE id IN (SELECT id FROM a WHERE id > 4)", "Ewa"),
+        ("WITH a AS MATERIALIZED (SELECT 1 AS x), b AS NOT MATERIALIZED (SELECT 2 AS y) SELECT a.x, b.y, c.y FROM a, b, b c", "1|2|2"),
+        ("WITH a AS (VALUES (1), (2)) SELECT * FROM a UNION ALL SELECT * FROM a", "1; 2; 1; 2"),
+        // użyte kilka razy, czytane na zmianę i po skończeniu
+        ("WITH a AS (SELECT id FROM emp WHERE id < 4) SELECT count(*), (SELECT count(*) FROM a), (SELECT max(id) FROM a) FROM a x, a y", "9|3|3"),
+        // rekurencja
+        ("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT sum(n) FROM r", "15"),
+        ("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r) SELECT n FROM r LIMIT 3", "1; 2; 3"),
+        ("WITH RECURSIVE r AS (SELECT 1 AS n UNION SELECT (n + 1) % 4 FROM r) SELECT n FROM r ORDER BY 1", "0; 1; 2; 3"),
+        ("WITH RECURSIVE tree AS (SELECT id, name AS path, 0 AS depth FROM emp WHERE boss IS NULL UNION ALL SELECT e.id, t.path || '/' || e.name, depth + 1 FROM emp e JOIN tree t ON e.boss = t.id) SELECT path, depth FROM tree ORDER BY path", "Ala|0; Ala/Bob|1; Ala/Bob/Dan|2; Ala/Bob/Dan/Ewa|3; Ala/Cyd|1"),
+        ("WITH RECURSIVE f(a, b) AS (VALUES (0::bigint, 1::bigint) UNION ALL SELECT b, a + b FROM f WHERE b < 50) SELECT max(a) FROM f", "34"),
+        ("WITH RECURSIVE x AS (SELECT 1 AS n), y AS (SELECT n FROM x UNION ALL SELECT 2) SELECT * FROM y", "1; 2"),
+        ("WITH RECURSIVE a(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM a WHERE n < 3), b(m) AS (SELECT n FROM a UNION ALL SELECT m * 10 FROM b WHERE m < 30) SELECT m FROM b ORDER BY 1", "1; 2; 3; 10; 20; 30; 100; 200"),
+        ("SELECT id, (WITH RECURSIVE up(b) AS (SELECT emp.boss UNION ALL SELECT e.boss FROM emp e JOIN up ON e.id = up.b) SELECT count(b) FROM up) FROM emp ORDER BY id", "1|0; 2|1; 3|1; 4|2; 5|3"),
+        ("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT r.n + 1 FROM r LEFT JOIN emp ON emp.id = r.n WHERE emp.id IS NOT NULL) SELECT max(n) FROM r", "6"),
+        // warunek wchodzi do środka, więc działa klucz główny
+        ("EXPLAIN WITH a AS (SELECT id + 0 AS k, id, name FROM emp) SELECT * FROM a WHERE id = 2", "Subquery Scan;   ->  Index Scan using emp_pkey on emp  (rows=1)"),
+        ("WITH a AS (SELECT id AS i, name AS n FROM emp) SELECT * FROM a WHERE i = 2 AND n LIKE 'B%'", "2|Bob"),
+        ("SELECT * FROM (SELECT id FROM emp ORDER BY id LIMIT 2) q WHERE id > 1", "2"),
+        ("SELECT * FROM (SELECT DISTINCT boss FROM emp) q WHERE boss > 1 ORDER BY 1", "2; 4"),
+        ("SELECT e.id, q.s FROM emp e LEFT JOIN (SELECT id, name AS s FROM emp) q ON q.id = e.id AND q.id = 2 WHERE q.s IS NULL ORDER BY 1", "1|NULL; 3|NULL; 4|NULL; 5|NULL"),
+    ]);
+    db.execute("INSERT INTO emp WITH n AS (SELECT max(id) + 1 AS id FROM emp) SELECT id, 1, 'Fil' FROM n", &[]).unwrap();
+    db.execute("UPDATE emp SET name = 'x' WHERE id IN (WITH m AS (SELECT max(id) AS id FROM emp) SELECT id FROM m)", &[]).unwrap();
+    db.execute("DELETE FROM emp WHERE name = 'x'", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT count(*) FROM emp"), "5");
+    // ten sam tekst dwa razy: wynik WITH nie może zostać w pamięci planów
+    let sql = "WITH a AS MATERIALIZED (SELECT count(*) AS n FROM emp) SELECT n FROM a";
+    assert_eq!(show(&db, sql), "5");
+    db.execute("DELETE FROM emp WHERE id = 5", &[]).unwrap();
+    assert_eq!(show(&db, sql), "4");
+    for n in [1, 2] {
+        let mut rows = db.query("WITH a AS MATERIALIZED (VALUES ($1)) SELECT * FROM a", &[n.into()]).unwrap();
+        assert_eq!(rows.next().unwrap().unwrap()[0].as_i64(), Some(n.into()));
+    }
+    for (sql, want) in [
+        ("WITH a AS (SELECT 1), a AS (SELECT 2) SELECT 1", "42712"), ("WITH a AS (SELECT * FROM a) SELECT * FROM a", "42P01"),
+        ("WITH a(x, y) AS (SELECT 1) SELECT * FROM a", "42P10"), ("WITH a AS (DELETE FROM emp) SELECT 1", "0A000"),
+        ("WITH RECURSIVE r AS (SELECT * FROM r) SELECT * FROM r", "42P19"), ("WITH RECURSIVE r AS (SELECT n FROM r UNION SELECT 1) SELECT * FROM r", "42P19"),
+        ("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT a.n FROM r a, r b) SELECT * FROM r", "42P19"),
+        ("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT 2 WHERE EXISTS (SELECT 1 FROM r)) SELECT * FROM r", "42P19"),
+        ("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT r.n FROM emp LEFT JOIN r ON true) SELECT * FROM r", "42P19"),
+        ("WITH RECURSIVE r AS (SELECT 1::bigint AS n UNION ALL SELECT max(n) FROM r) SELECT * FROM r", "42P19"),
+        ("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL (SELECT 1 EXCEPT SELECT n FROM r)) SELECT * FROM r", "42P19"),
+        ("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 0.5 FROM r) SELECT * FROM r", "42804"),
+        ("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n FROM r LIMIT 5) SELECT * FROM r", "0A000"),
+        ("WITH RECURSIVE a AS (SELECT * FROM b), b AS (SELECT 1) SELECT * FROM a", "0A000"),
+    ] {
+        match db.query(sql, &[]) {
+            Err(e) => assert_eq!(e.sqlstate(), want, "{sql}: {e}"),
+            Ok(_) => panic!("{sql}: no error"),
+        }
+    }
+}
+
+#[test]
+fn window_functions() {
+    let db = TempDb::with(&[
+        "CREATE TABLE s (id INT PRIMARY KEY, g TEXT, n INT, x NUMERIC)",
+        "INSERT INTO s VALUES (1, 'a', 10, 1.5), (2, 'a', 20, 2), (3, 'a', 20, NULL), (4, 'b', 5, 1.25), (5, 'b', NULL, 3)",
+    ]);
+    check(&db, &[
+        ("SELECT id, row_number() OVER (PARTITION BY g ORDER BY n DESC, id) FROM s ORDER BY id", "1|3; 2|1; 3|2; 4|2; 5|1"),
+        ("SELECT id, rank() OVER w, dense_rank() OVER w FROM s WINDOW w AS (ORDER BY n) ORDER BY id", "1|2|2; 2|3|3; 3|3|3; 4|1|1; 5|5|4"),
+        ("SELECT id, percent_rank() OVER (ORDER BY n), cume_dist() OVER (ORDER BY n) FROM s ORDER BY id", "1|0.25|0.4; 2|0.5|0.8; 3|0.5|0.8; 4|0|0.2; 5|1|1"),
+        ("SELECT sum(n) OVER (ORDER BY id), count(*) OVER () FROM s ORDER BY id", "10|5; 30|5; 50|5; 55|5; 55|5"),
+        ("SELECT sum(n) OVER (ORDER BY n) FROM s WHERE g = 'a' ORDER BY id", "10; 50; 50"),
+        ("SELECT sum(x) OVER (ORDER BY id ROWS 1 PRECEDING) FROM s ORDER BY id", "1.5; 3.5; 2; 1.25; 4.25"),
+        ("SELECT avg(n) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)::int FROM s ORDER BY id", "15; 17; 15; 13; 5"),
+        ("SELECT max(n) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM s ORDER BY id", "20; 20; 20; 5; NULL"),
+        ("SELECT count(*) OVER (ORDER BY id ROWS BETWEEN 3 FOLLOWING AND 9 FOLLOWING) FROM s ORDER BY id", "2; 1; 0; 0; 0"),
+        ("SELECT lag(id) OVER w, lead(id, 2, -1) OVER w, first_value(id) OVER w, last_value(id) OVER w, nth_value(id, 2) OVER w FROM s WINDOW w AS (ORDER BY id) ORDER BY id", "NULL|3|1|1|NULL; 1|4|1|2|2; 2|5|1|3|2; 3|-1|1|4|2; 4|-1|1|5|2"),
+        ("SELECT ntile(3) OVER (ORDER BY id) FROM s ORDER BY id", "1; 1; 2; 2; 3"), ("SELECT ntile(9) OVER (ORDER BY id) FROM s ORDER BY id", "1; 2; 3; 4; 5"),
+        // okno na wyniku GROUP BY, w ORDER BY, w wyrażeniu, z DISTINCT i LIMIT
+        ("SELECT g, sum(n), rank() OVER (ORDER BY sum(n) DESC), sum(sum(n)) OVER () FROM s GROUP BY g ORDER BY g", "a|50|1|55; b|5|2|55"),
+        ("SELECT id FROM s ORDER BY row_number() OVER (ORDER BY id DESC) LIMIT 2", "5; 4"), ("SELECT DISTINCT count(*) OVER (PARTITION BY g) FROM s ORDER BY 1", "2; 3"),
+        ("SELECT id, n * 100 / sum(n) OVER (PARTITION BY g) FROM s WHERE n IS NOT NULL ORDER BY id", "1|20; 2|40; 3|40; 4|100"),
+        ("SELECT * FROM (SELECT id, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM s) q WHERE rn = 1 ORDER BY id", "1|1; 4|1"),
+        // DOUBLE jest dodawany w kolejności wierszy, bez odejmowania
+        ("SELECT sum(x) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM (VALUES (1, 1e16::float8), (2, -1e16), (3, 1)) q(i, x) ORDER BY i LIMIT 1", "1"),
+        ("SELECT sum(x) OVER (ORDER BY i ROWS 1 PRECEDING) FROM (VALUES (1, 1e16::float8), (2, 1), (3, 1)) q(i, x) ORDER BY i DESC LIMIT 1", "2"),
+        ("SELECT row_number() OVER ()", "1"), ("SELECT sum(1) OVER () FROM s WHERE false", ""),
+        ("SELECT id, (SELECT sum(b.n) OVER () FROM s b WHERE b.id = s.id) FROM s WHERE id < 3 ORDER BY 1", "1|10; 2|20"),
+        ("SELECT (SELECT sum(s.id) OVER () FROM s b LIMIT 1) FROM s WHERE id = 2", "10"),
+        ("EXPLAIN SELECT rank() OVER (ORDER BY n) FROM s ORDER BY id", "Sort;   ->  WindowAgg;         ->  Seq Scan on s  (rows=5)"),
+    ]);
+    assert_eq!(db.query("SELECT rank() OVER () FROM s", &[]).unwrap().columns()[0].name, "rank");
+    for frame in [0, 1, 4] {
+        let rows = db.query("SELECT count(*) OVER (ORDER BY id ROWS $1 PRECEDING) FROM s ORDER BY id DESC LIMIT 1", &[frame.into()]).unwrap();
+        assert_eq!(rows.map(|r| r.unwrap()[0].as_i64().unwrap()).collect::<Vec<_>>(), [i64::from(frame) + 1]);
+    }
+    for (sql, want) in [
+        ("SELECT id FROM s WHERE rank() OVER () = 1", "42P20"), ("SELECT g FROM s GROUP BY g HAVING count(*) OVER () = 1", "42P20"),
+        ("SELECT rank() OVER () AS r FROM s GROUP BY r", "42P20"), ("SELECT sum(rank() OVER ()) FROM s", "42803"),
+        ("SELECT sum(rank() OVER ()) OVER () FROM s", "42P20"), ("SELECT a.id FROM s a JOIN s b ON rank() OVER () = 1", "42P20"),
+        ("UPDATE s SET n = rank() OVER ()", "42P20"), ("SELECT rank() FROM s", "42809"), ("SELECT lower(g) OVER () FROM s", "42809"),
+        ("SELECT rank() OVER w FROM s", "42704"), ("SELECT 1 FROM s WINDOW w AS (), w AS ()", "42P20"), ("SELECT 1 FROM s WINDOW w AS (ORDER BY zz)", "42703"),
+        ("SELECT g, rank() OVER (ORDER BY n) FROM s GROUP BY g", "42803"), ("SELECT count(DISTINCT n) OVER () FROM s", "0A000"),
+        ("SELECT ntile(0) OVER () FROM s", "22014"), ("SELECT nth_value(n, 0) OVER () FROM s", "22016"), ("SELECT ntile('a'::text) OVER () FROM s", "42883"),
+        ("SELECT sum(n) OVER (ROWS -1 PRECEDING) FROM s", "22013"), ("SELECT sum(n) OVER (ROWS NULL PRECEDING) FROM s", "22004"),
+        ("SELECT sum(n) OVER (ROWS n PRECEDING) FROM s", "42P10"), ("SELECT sum(n) OVER (ROWS 1 FOLLOWING) FROM s", "42P20"),
+        ("SELECT sum(n) OVER (ROWS UNBOUNDED FOLLOWING) FROM s", "42P20"), ("SELECT sum(n) OVER (ORDER BY n RANGE 1 PRECEDING) FROM s", "0A000"),
+        ("SELECT sum(n) OVER (ORDER BY n GROUPS CURRENT ROW) FROM s", "0A000"), ("SELECT sum(n) OVER (w ORDER BY n) FROM s WINDOW w AS ()", "0A000"),
+        ("SELECT lag(n, 1, 'x'::text) OVER () FROM s", "42804"), ("SELECT sum(n) OVER (ROWS 9223372036854775807 PRECEDING) FROM s", "ok"),
+        ("SELECT lag(n, -2147483648) OVER () FROM s", "ok"), ("SELECT lead(n, 2147483647) OVER () FROM s", "ok"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+}
+
+/// Losowe ramki okien i operacje na zbiorach porównane z prostym liczeniem w Ruście.
+#[test]
+fn random_windows_and_sets_match_model() {
+    let db = TempDb::with(&["CREATE TABLE t (id INT PRIMARY KEY, g INT, k INT, v INT)"]);
+    let mut rng = Rng(4242);
+    let mut rows: Vec<(i32, i32, i32, Option<i32>)> = Vec::new();
+    for id in 0..120 {
+        let v = (rng.below(5) > 0).then(|| rng.below(9) as i32 - 4);
+        rows.push((id, rng.below(4) as i32, rng.below(12) as i32, v));
+        let (_, g, k, v) = rows[id as usize];
+        db.execute("INSERT INTO t VALUES ($1, $2, $3, $4)", &[id.into(), g.into(), k.into(), v.map_or(Value::Null, Value::from)]).unwrap();
+    }
+    let text = |v: Option<i64>| v.map_or("NULL".to_string(), |v| v.to_string());
+    for _ in 0..400 {
+        let range = rng.below(4) == 0;
+        // brzeg jako przesunięcie względem wiersza; ±1000 = UNBOUNDED
+        let mut edge = || match rng.below(if range { 2 } else { 4 }) {
+            0 => 0,
+            1 => 1000,
+            _ => rng.below(7) as i64 - 3,
+        };
+        let (a, b) = (edge(), edge());
+        let (from, to) = (if a == 1000 { -1000 } else { a }, b);
+        if from > to || (from > 0 && to <= 0) || (from == 0 && to < 0) {
+            continue;
+        }
+        let name = |e: i64| match e {
+            -1000 => "UNBOUNDED PRECEDING".to_string(),
+            1000 => "UNBOUNDED FOLLOWING".to_string(),
+            0 => "CURRENT ROW".to_string(),
+            e if e < 0 => format!("{} PRECEDING", -e),
+            e => format!("{e} FOLLOWING"),
+        };
+        let (mode, order) = if range { ("RANGE", "k") } else { ("ROWS", "k, id") };
+        let over = format!("OVER (PARTITION BY g ORDER BY {order} {mode} BETWEEN {} AND {})", name(from), name(to));
+        let sql = format!("SELECT id, sum(v) {over}, count(v) {over}, min(v) {over}, max(v) {over}, sum(v::numeric) {over}, sum(v::float8) {over}, count(*) {over} FROM t ORDER BY id");
+        let want: Vec<String> = rows
+            .iter()
+            .map(|r| {
+                let mut part: Vec<_> = rows.iter().filter(|o| o.1 == r.1).collect();
+                part.sort_by_key(|o| (o.2, o.0));
+                let at = part.iter().position(|o| o.0 == r.0).unwrap() as i64;
+                let inside = |(i, o): (usize, &&(i32, i32, i32, Option<i32>))| match range {
+                    true => (from == -1000 || o.2 >= r.2) && (to == 1000 || o.2 <= r.2),
+                    false => (from..=to).contains(&(i as i64 - at)),
+                };
+                let frame: Vec<_> = part.iter().enumerate().filter(|x| inside((x.0, x.1))).map(|x| x.1.3).collect();
+                let vs: Vec<i64> = frame.iter().flatten().map(|v| i64::from(*v)).collect();
+                let sum = text((!vs.is_empty()).then(|| vs.iter().sum()));
+                let (min, max) = (text(vs.iter().min().copied()), text(vs.iter().max().copied()));
+                format!("{}|{sum}|{}|{min}|{max}|{sum}|{sum}|{}", r.0, vs.len(), frame.len())
+            })
+            .collect();
+        assert_eq!(show(&db, &sql).replace("|-0|", "|0|"), want.join("; "), "{sql}");
+    }
+    for _ in 0..600 {
+        let mut sql = String::new();
+        let mut total: Vec<i64> = Vec::new();
+        for i in 0..1 + rng.below(4) {
+            let (g, k) = (rng.below(4), rng.below(12));
+            let list: Vec<i64> = rows.iter().filter(|r| r.1 as u64 == g && r.2 as u64 <= k).map(|r| r.3.map_or(99, i64::from)).collect();
+            let part = format!("SELECT v FROM t WHERE g = {g} AND k <= {k}");
+            if i == 0 {
+                (sql, total) = (part, list);
+                continue;
+            }
+            let (op, all) = (["UNION", "INTERSECT", "EXCEPT"][rng.below(3) as usize], rng.below(2) == 0);
+            sql = format!("({sql}) {op}{} {part}", if all { " ALL" } else { "" });
+            let mut rest = list.clone();
+            let mut take = |v: &i64| match (all, rest.iter().position(|o| o == v)) {
+                (_, None) => false,
+                (true, Some(i)) => {
+                    rest.remove(i);
+                    true
+                }
+                _ => true,
+            };
+            match op {
+                "UNION" => total.extend(&list),
+                "INTERSECT" => total.retain(|v| take(v)),
+                _ => total.retain(|v| !take(v)),
+            }
+            total.sort_unstable();
+            if !all {
+                total.dedup();
+            }
+        }
+        total.sort_unstable();
+        let want: Vec<String> = total.iter().map(|v| text((*v != 99).then_some(*v))).collect();
+        assert_eq!(show(&db, &format!("{sql} ORDER BY v")), want.join("; "), "{sql}");
+    }
 }

@@ -1,11 +1,11 @@
 # Jadeite
 
 Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
-z dostępem z Javy (JDBC). Stan: **faza 6 z 9** w toku (JOIN-y, podzapytania i planer gotowe) – tabele, indeksy, klucze obce i SQL w dialekcie PostgreSQL
+z dostępem z Javy (JDBC). Stan: **6 z 9 faz gotowych** – tabele, indeksy, klucze obce i SQL w dialekcie PostgreSQL
 na transakcyjnym, wielowątkowym silniku z WAL i MVCC.
 
 ```bash
-cargo test --release                      # 66 testów (w tym setki symulowanych awarii)
+cargo test --release                      # 76 testów (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
 ```
 
@@ -55,7 +55,7 @@ for item in r.prefix(b"user:") {
 |---|---|
 | Format pliku | strony 4 KiB, nagłówek z magic/wersją, lista wolnych stron; węzły jako strony slotowe (wyszukiwanie binarne, zmiany w miejscu) |
 | Integralność | CRC32C (sprzętowe) na każdej stronie, zasiane numerem strony – wykrywa też zapis pod zły adres |
-| SQL | `CREATE/DROP TABLE`, `INSERT`, `SELECT` (`WHERE`, `ORDER BY`, `LIMIT`, `OFFSET`, `FETCH`), `UPDATE`, `DELETE`, `RETURNING`; `GROUP BY`, `HAVING`, `DISTINCT`, agregaty; `JOIN` (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `USING`); podzapytania (`IN`, `EXISTS`, `ANY`/`ALL`, w `FROM`, zależne od wiersza); `CASE`; `INSERT ... SELECT`; `EXPLAIN SELECT`; `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`; `IDENTITY`, sekwencje; `CREATE [UNIQUE] INDEX`; klucze obce (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`); `ALTER TABLE`, `ALTER SEQUENCE`; `information_schema`; parametry `$1`; kody błędów SQLState jak w PostgreSQL |
+| SQL | `CREATE/DROP TABLE`, `INSERT`, `SELECT` (`WHERE`, `ORDER BY`, `LIMIT`, `OFFSET`, `FETCH`), `UPDATE`, `DELETE`, `RETURNING`; `GROUP BY`, `HAVING`, `DISTINCT`, agregaty; `JOIN` (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `USING`); podzapytania (`IN`, `EXISTS`, `ANY`/`ALL`, w `FROM`, zależne od wiersza); `CASE`; `INSERT ... SELECT`; `WITH` (także `RECURSIVE`); `UNION`, `INTERSECT`, `EXCEPT`, `VALUES`; funkcje okna (`row_number`, `rank`, `lag`, `sum(...) OVER` itd., ramki `ROWS`); `EXPLAIN SELECT`; `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`; `IDENTITY`, sekwencje; `CREATE [UNIQUE] INDEX`; klucze obce (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`); `ALTER TABLE`, `ALTER SEQUENCE`; `information_schema`; parametry `$1`; kody błędów SQLState jak w PostgreSQL |
 | Typy SQL | `SMALLINT`, `INTEGER`, `BIGINT`, `NUMERIC(p,s)`, `DOUBLE PRECISION`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `UUID`, `BOOLEAN`, `TEXT`, `VARCHAR(n)`, `BYTEA` |
 | Cache | współdzielony, 16 części (blokady odczytu), algorytm CLOCK, rozmiar konfigurowalny |
 | B+drzewo | insert/get/delete, zakresy, prefiksy, iterator |
@@ -88,10 +88,12 @@ for item in r.prefix(b"user:") {
 | SQL: UPDATE po kluczu głównym (1 transakcja) | ~480 000 |
 | SQL: GROUP BY, 100 grup | ~4 500 000 wierszy/s |
 | SQL: JOIN 1 mln × 1 mln wierszy (po kluczu / tablica skrótów) | ~1 070 000 / ~980 000 wierszy/s |
+| SQL: UNION 2 × 1 mln wierszy | ~3 600 000 wierszy/s |
+| SQL: `row_number()` w 100 grupach | ~2 000 000 wierszy/s |
 
-## Ograniczenia tej fazy
+## Ograniczenia obecnej wersji
 
-- SQL bez `WITH`, `UNION`, funkcji okna, `NATURAL`/`LATERAL`, `UPDATE ... FROM`, `TRUNCATE` i widoków; kluczy obcych nie można odroczyć (`DEFERRABLE`); klucz indeksu ≤ 512 B.
+- SQL bez `NATURAL`/`LATERAL`, `WITH` ze zmianą danych, ramek okien `RANGE n` i `GROUPS`, `UPDATE ... FROM`, `TRUNCATE` i widoków; kluczy obcych nie można odroczyć (`DEFERRABLE`); klucz indeksu ≤ 512 B.
 - Strefa czasowa zawsze UTC, daty tylko w formacie ISO, brak `INTERVAL`; `NUMERIC` bez `NaN` i nieskończoności. Nieobsługiwana składnia PostgreSQL daje błąd `0A000`.
 - Jedna transakcja pisząca naraz (czytelników dowolnie wielu); współbieżni pisarze – później.
 - `SyncMode::Full` na macOS: ~250 commitów/s z jednego wątku (koszt prawdziwego fsync); wiele wątków dzieli fsync.
@@ -106,7 +108,7 @@ for item in r.prefix(b"user:") {
 3. ✅ WAL, odtwarzanie po awarii, transakcje ACID
 4. ✅ MVCC i współbieżność
 5. ✅ Parser SQL, katalog, executor, klucze obce, `ALTER TABLE`, `information_schema`
-6. JOIN-y, podzapytania, `CASE` (✅ 6a); pamięć planów, szacowanie liczby wierszy, kolejność JOIN-ów, zakresy przez indeks, `EXPLAIN` (✅ 6b); `WITH`, `UNION`, funkcje okna (6c)
+6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
 7. Szyfrowanie (AES-256-GCM per strona, Argon2) i kompresja
 8. JSON, wyszukiwanie pełnotekstowe i wektorowe, backup online
 9. Sterownik JDBC (Java FFM API) + natywne biblioteki w JAR dla Linux/macOS/Windows

@@ -1,19 +1,21 @@
 //! Planowanie SELECT: FROM staje się drzewem [`Node`], a warunki trafiają jak najniżej w tym
-//! drzewie (im wcześniej odpadnie wiersz, tym mniej pracy wyżej). Kolejność JOIN-ów jest na
-//! razie taka, jak zapisano w SQL.
+//! drzewie (im wcześniej odpadnie wiersz, tym mniej pracy wyżej). Kolejność JOIN-ów
+//! wybiera dopiero `order`, przy wykonaniu.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::Arc;
 
 use super::access::conjuncts;
 use super::ast::*;
-use super::catalog::{Column, Table};
+use super::catalog::Table;
 use super::exec::ColumnInfo;
 use super::expr::{self, Aggregate, Binder, Bound, Lookup, Merged, ScopeTable, Typed, coerce, common_type, comparable};
+use super::sets::{Cte, Ctes, Recursive, SetPlan, derived, set_query, with_query};
 use super::types::{DataType, Value, parse_text};
+use super::window::Window;
 use crate::error::{Error, Result, sql_err, sql_err_at};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SortKey {
     pub expr: Bound,
     pub desc: bool,
@@ -37,12 +39,16 @@ pub struct SelectPlan {
     /// Warunek bez FROM (z FROM warunki są w węzłach).
     pub filter: Option<Bound>,
     pub group: Option<Box<GroupPlan>>,
+    /// Funkcje okna; ich wyniki są kolumnami za wierszem z FROM lub z grupowania.
+    pub windows: Vec<Window>,
     pub items: Vec<Bound>,
     pub distinct: bool,
     pub order: Vec<SortKey>,
     /// BIGINT bez kolumn; wartość znana dopiero przy wykonaniu (parametr).
     pub limit: Option<Bound>,
     pub offset: Option<Bound>,
+    /// Kolumny, które są literałami bez typu (UNION nada im typ z innych zapytań).
+    pub untyped: Vec<usize>,
 }
 
 /// Źródło wierszy. Wyrażenia numerują kolumny od początku wiersza swojego węzła.
@@ -61,6 +67,11 @@ pub enum NodeKind {
     /// Tabela systemowa: gotowe wiersze.
     Rows(Arc<Vec<Vec<Value>>>),
     Select(Arc<SelectPlan>),
+    Set(Arc<SetPlan>),
+    Recursive(Arc<Recursive>),
+    /// Wiersze poprzedniego kroku zapytania rekurencyjnego o tym numerze.
+    Working(usize),
+    Cte(Arc<Cte>),
     Join(Box<Join>),
 }
 
@@ -125,7 +136,16 @@ fn side(e: &Bound, left: usize) -> Side {
 impl Node {
     /// Dokłada warunek z WHERE – tak nisko, jak wolno. Strona JOIN-a uzupełniana NULL-ami musi
     /// zostać nietknięta, bo warunek sprawdza się dopiero po uzupełnieniu.
-    fn add_filter(&mut self, e: Bound) {
+    fn add_filter(&mut self, mut e: Bound) {
+        if let NodeKind::Select(p) = &mut self.kind
+            && p.accepts_filter(&e)
+        {
+            let SelectPlan { from: Some(from), items, .. } = Arc::make_mut(p) else { return };
+            e.map_columns(0, &mut |c| items[c].clone());
+            from.add_filter(e);
+            from.find_keys();
+            return;
+        }
         if let NodeKind::Join(j) = &mut self.kind {
             match (side(&e, j.left.width), j.kind) {
                 (Side::Left, JoinKind::Inner | JoinKind::Left) => return j.left.add_filter(e),
@@ -159,15 +179,30 @@ impl Node {
         }
     }
 
-    fn each_expr(&mut self, f: &mut dyn FnMut(&mut Bound)) {
+    fn each_expr(&mut self, f: &mut dyn FnMut(&mut Bound), copies: &mut Copies) {
         self.filter.iter_mut().for_each(&mut *f);
         match &mut self.kind {
-            NodeKind::Table(_) | NodeKind::Rows(_) => {}
-            NodeKind::Select(p) => {
-                // podzapytanie w FROM widzi te same zapytania zewnętrzne, co całe zapytanie
-                if !p.outer_columns().is_empty() {
-                    Arc::make_mut(p).each_expr(f);
-                }
+            NodeKind::Table(_) | NodeKind::Rows(_) | NodeKind::Working(_) => {}
+            // podzapytanie w FROM widzi te same zapytania zewnętrzne, co całe zapytanie
+            NodeKind::Select(p) => each_dependent(p, f, copies),
+            NodeKind::Set(s) => Arc::make_mut(s).inputs.iter_mut().for_each(|i| each_dependent(&mut i.0, f, copies)),
+            NodeKind::Recursive(r) => {
+                let Recursive { base, step, .. } = Arc::make_mut(r);
+                base.iter_mut().chain([step]).for_each(|i| each_dependent(&mut i.0, f, copies));
+            }
+            NodeKind::Cte(c) if c.outer.is_empty() => {}
+            NodeKind::Cte(c) => {
+                let key = Arc::as_ptr(c) as usize;
+                *c = match copies.iter().find(|o| o.0 == key) {
+                    Some((_, _, copy)) => copy.clone(),
+                    None => {
+                        let mut plan = c.plan.clone();
+                        Arc::make_mut(&mut plan).each_in(f, copies);
+                        let copy = Arc::new(Cte::new(c.name.clone(), plan));
+                        copies.push((key, c.clone(), copy.clone()));
+                        copy
+                    }
+                };
             }
             NodeKind::Join(j) => {
                 j.on.iter_mut().for_each(&mut *f);
@@ -175,31 +210,93 @@ impl Node {
                     f(l);
                     f(r);
                 }
-                j.left.each_expr(f);
-                j.right.each_expr(f);
+                j.left.each_expr(f, copies);
+                j.right.each_expr(f, copies);
+            }
+        }
+    }
+
+    /// Jak `each_expr`, ale bez zmian i bez wchodzenia do WITH (te dostaje `cte`).
+    fn visit(&self, f: &mut dyn FnMut(&Bound), cte: &mut dyn FnMut(&Cte)) {
+        self.filter.iter().for_each(&mut *f);
+        match &self.kind {
+            NodeKind::Table(_) | NodeKind::Rows(_) | NodeKind::Working(_) => {}
+            NodeKind::Select(p) => p.visit(f, cte),
+            NodeKind::Set(s) => s.inputs.iter().for_each(|i| i.0.visit(f, cte)),
+            NodeKind::Recursive(r) => r.base.iter().chain([&r.step]).for_each(|i| i.0.visit(f, cte)),
+            NodeKind::Cte(c) => cte(c),
+            NodeKind::Join(j) => {
+                j.on.iter().for_each(&mut *f);
+                j.left.visit(f, cte);
+                j.right.visit(f, cte);
             }
         }
     }
 }
 
+/// Zmienione zapytania z WITH: adres oryginału, oryginał (żeby adres pozostał zajęty) i kopia.
+/// Wszystkie odwołania mają nadal wspólną kopię, czyli i wspólny wynik.
+type Copies = Vec<(usize, Arc<Cte>, Arc<Cte>)>;
+
+fn each_dependent(p: &mut Arc<SelectPlan>, f: &mut dyn FnMut(&mut Bound), copies: &mut Copies) {
+    if !p.outer_columns().is_empty() {
+        Arc::make_mut(p).each_in(f, copies);
+    }
+}
+
 impl SelectPlan {
+    /// Czy warunek na wyniku można sprawdzić już na wierszach z FROM?
+    fn accepts_filter(&self, e: &Bound) -> bool {
+        let simple = |e: &Bound| !e.is_volatile() && !e.has_subquery();
+        let mut columns = Vec::new();
+        e.columns(&mut columns);
+        let plain = self.from.is_some() && self.group.is_none() && self.windows.is_empty() && self.limit.is_none() && self.offset.is_none();
+        plain && simple(e) && columns.iter().all(|c| simple(&self.items[*c]))
+    }
+
+    /// Czy dwa wykonania mogą dać różne wyniki?
+    pub fn is_volatile(&self) -> bool {
+        let (mut here, mut nested) = (false, false);
+        self.visit(&mut |e| here |= e.is_volatile(), &mut |c| nested |= c.volatile);
+        here || nested
+    }
+
     /// Odwiedza wyrażenia planu (wnętrza FROM-podzapytań tylko, gdy zależą od zewnętrznych).
     pub fn each_expr(&mut self, f: &mut dyn FnMut(&mut Bound)) {
+        self.each_in(f, &mut Vec::new());
+    }
+
+    fn each_in(&mut self, f: &mut dyn FnMut(&mut Bound), copies: &mut Copies) {
         self.items.iter_mut().chain(&mut self.filter).for_each(&mut *f);
         self.order.iter_mut().for_each(|o| f(&mut o.expr));
+        self.windows.iter_mut().flat_map(Window::exprs).for_each(&mut *f);
         if let Some(g) = &mut self.group {
             g.keys.iter_mut().chain(&mut g.having).for_each(&mut *f);
             g.aggregates.iter_mut().filter_map(|a| a.arg.as_mut()).for_each(&mut *f);
         }
         if let Some(n) = &mut self.from {
-            n.each_expr(f);
+            n.each_expr(f, copies);
+        }
+    }
+
+    fn visit(&self, f: &mut dyn FnMut(&Bound), cte: &mut dyn FnMut(&Cte)) {
+        self.items.iter().chain(&self.filter).for_each(&mut *f);
+        self.order.iter().for_each(|o| f(&o.expr));
+        self.windows.iter().for_each(|w| w.clone().exprs().for_each(|e| f(e)));
+        if let Some(g) = &self.group {
+            g.keys.iter().chain(&g.having).for_each(&mut *f);
+            g.aggregates.iter().filter_map(|a| a.arg.as_ref()).for_each(&mut *f);
+        }
+        if let Some(n) = &self.from {
+            n.visit(f, cte);
         }
     }
 
     /// Użyte kolumny zapytań zewnętrznych: (poziom od 1, numer).
     pub fn outer_columns(&self) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
-        self.clone().each_expr(&mut |e| e.outer_columns(&mut out));
+        let (mut out, mut nested) = (Vec::new(), Vec::new());
+        self.visit(&mut |e| e.clone().outer_columns(&mut out), &mut |c| nested.extend_from_slice(&c.outer));
+        out.append(&mut nested);
         out.sort_unstable();
         out.dedup();
         out
@@ -226,11 +323,18 @@ pub struct Context<'a> {
     pub now: &'a OnceCell<i64>,
     /// Zapytanie, w którym to jest podzapytaniem.
     pub outer: Option<&'a Binder<'a>>,
+    /// Nazwy z WITH.
+    pub ctes: Option<&'a Ctes<'a>>,
+    /// Ile podzapytań i WITH jest nad tym miejscem.
+    pub level: usize,
+    /// Tu zapisujemy wysokość użytych zapytań z WITH.
+    pub deepest: Option<&'a Cell<usize>>,
 }
 
 impl<'a> Context<'a> {
     fn plain(&self) -> Binder<'a> {
-        Binder { reusable: self.reusable, ..Binder::plain(self.params, self.now, Some(self.session)) }
+        let (ctes, level, deepest) = (self.ctes, self.level, self.deepest);
+        Binder { reusable: self.reusable, ctes, level, deepest, ..Binder::plain(self.params, self.now, Some(self.session)) }
     }
 
     fn binder<'b>(&'b self, tables: &'b [ScopeTable<'b>], merged: &'b [Merged]) -> Binder<'b> {
@@ -253,6 +357,8 @@ impl<'a> Context<'a> {
         let (table, kind) = if t.system {
             let (table, rows) = self.session.system(&t.name)?;
             (Arc::new(table), NodeKind::Rows(Arc::new(rows)))
+        } else if let Some(found) = if t.qualified { None } else { self.cte(&t.name)? } {
+            found
         } else {
             let table = self.session.table(&t.name)?;
             (table.clone(), NodeKind::Table(table))
@@ -275,21 +381,8 @@ impl<'a> Context<'a> {
                 let (plan, columns) = select(*self, s, &[])?;
                 let visible = alias.as_ref().map_or("", |a| &a.text);
                 let pos = alias.as_ref().map_or(0, |a| a.pos);
-                if names.len() > columns.len() {
-                    let msg = format!("table \"{visible}\" has {} columns available but {} columns specified", columns.len(), names.len());
-                    return Err(sql_err_at("42P10", msg, pos));
-                }
-                let column = |(i, c): (usize, ColumnInfo)| Column {
-                    name: names.get(i).map_or(c.name, |n| n.text.clone()),
-                    ty: c.data_type,
-                    not_null: false,
-                    default: None,
-                    identity: None,
-                    sequence: None,
-                };
-                let columns = columns.into_iter().enumerate().map(column).collect();
-                let table = Table::new(0, 0, visible.into(), columns, vec![], String::new(), vec![], vec![]);
-                out.push(Leaf { visible, table: Arc::new(table), kind: NodeKind::Select(Arc::new(plan)), pos });
+                let table = derived(visible, names, columns, pos)?;
+                out.push(Leaf { visible, table, kind: NodeKind::Select(Arc::new(plan)), pos });
                 Ok(())
             }
         }
@@ -353,15 +446,21 @@ impl<'a> Context<'a> {
 
 // ---------------------------------------------------------------- SELECT
 
+/// Pierwszy SELECT z UNION – od niego pochodzą nazwy kolumn.
+fn first_select(s: &Select) -> &Select {
+    s.set.as_ref().and_then(|set| set.inputs.first()).map_or(s, first_select)
+}
+
 /// Nazwa kolumny wyniku bez aliasu (reguły PostgreSQL).
 fn output_name(e: &Expr) -> String {
     match e {
         Expr::Column { name, .. } => name.text.clone(),
         Expr::Call { name, .. } => name.clone(),
+        Expr::Window { call, .. } => output_name(call),
         Expr::Boolean(_) => "bool".into(),
         Expr::Case { .. } => "case".into(),
         Expr::Exists(_) => "exists".into(),
-        Expr::Scalar(s, _) => match s.items.first() {
+        Expr::Scalar(s, _) => match first_select(s).items.first() {
             Some(SelectItem::Expr { expr, alias }) => alias.clone().unwrap_or_else(|| output_name(expr)),
             _ => "?column?".into(),
         },
@@ -375,9 +474,10 @@ fn output_name(e: &Expr) -> String {
 
 /// Lista wyników (SELECT, RETURNING): wyrażenia i opisy kolumn. `targets` = typy kolumn, do
 /// których trafi wynik (INSERT ... SELECT) – przejmuje je literał bez typu.
-pub fn bind_items(b: &Binder, list: &[SelectItem], targets: &[DataType]) -> Result<(Vec<Bound>, Vec<ColumnInfo>)> {
+pub fn bind_items(b: &Binder, list: &[SelectItem], targets: &[DataType]) -> Result<(Vec<Bound>, Vec<ColumnInfo>, Vec<usize>)> {
     let mut items = Vec::new();
     let mut columns = Vec::new();
+    let mut untyped = Vec::new();
     for item in list {
         match item {
             SelectItem::All { table: q, pos } => {
@@ -411,17 +511,20 @@ pub fn bind_items(b: &Binder, list: &[SelectItem], targets: &[DataType]) -> Resu
                 if let Some(t) = targets.get(items.len()) {
                     bound = coerce(bound, *t)?;
                 }
+                if bound.1 == expr::Ty::Unknown {
+                    untyped.push(items.len());
+                }
                 let (bound, data_type) = expr::output(bound)?;
                 items.push(bound);
                 columns.push(ColumnInfo { name: alias.clone().unwrap_or_else(|| output_name(e)), data_type });
             }
         }
     }
-    Ok((items, columns))
+    Ok((items, columns, untyped))
 }
 
 /// LIMIT lub OFFSET; NULL = brak.
-fn row_count(b: &Binder, e: Option<&Expr>, what: &str) -> Result<Option<Bound>> {
+pub fn row_count(b: &Binder, e: Option<&Expr>, what: &str) -> Result<Option<Bound>> {
     let Some(e) = e else { return Ok(None) };
     let n = b.bind(e).map_err(|err| match err {
         Error::Sql(s) if s.code == "42703" => sql_err("42P10", format!("argument of {what} must not contain variables")),
@@ -440,6 +543,14 @@ fn row_count(b: &Binder, e: Option<&Expr>, what: &str) -> Result<Option<Bound>> 
 
 /// Plan zapytania i opis kolumn wyniku.
 pub fn select(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan, Vec<ColumnInfo>)> {
+    if s.with.is_empty() { body(cx, s, targets) } else { with_query(cx, s, targets) }
+}
+
+/// Zapytanie, gdy nazwy z jego WITH są już znane.
+pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan, Vec<ColumnInfo>)> {
+    if let Some(set) = &s.set {
+        return set_query(cx, s, set, targets);
+    }
     let f = match &s.from {
         None => return cx.select(s, targets, &[], &[], None),
         // najczęstszy przypadek bez list na stercie: alokacje są tu droższe niż reszta analizy
@@ -469,13 +580,16 @@ pub fn select(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPl
 
 impl Context<'_> {
     /// Reszta zapytania, gdy FROM jest już znane.
-    fn select(&self, s: &Select, targets: &[DataType], tables: &[ScopeTable], merged: &[Merged], mut from: Option<Node>) -> Result<(SelectPlan, Vec<ColumnInfo>)> {
+    pub fn select(&self, s: &Select, targets: &[DataType], tables: &[ScopeTable], merged: &[Merged], mut from: Option<Node>) -> Result<(SelectPlan, Vec<ColumnInfo>)> {
         let aggregates = RefCell::default();
         let where_b = self.binder(tables, merged);
-        let b = Binder { aggregates: Some(&aggregates), ..where_b };
-        let (mut items, columns) = bind_items(&b, &s.items, targets)?;
+        let windows = RefCell::default();
+        let group_b = Binder { aggregates: Some(&aggregates), ..where_b };
+        let b = Binder { windows: Ok(&windows), named_windows: &s.windows, ..group_b };
+        b.check_named_windows()?;
+        let (mut items, columns, untyped) = bind_items(&b, &s.items, targets)?;
         let mut filter = s.filter.as_ref().map(|f| where_b.boolean(f, "WHERE")).transpose()?;
-        let mut having = s.having.as_ref().map(|f| b.boolean(f, "HAVING")).transpose()?;
+        let mut having = s.having.as_ref().map(|f| group_b.boolean(f, "HAVING")).transpose()?;
         let mut order = Vec::new();
         for o in &s.order {
             let expr = listed_expr(&b, o, &items, &columns, "ORDER BY")?;
@@ -491,11 +605,16 @@ impl Context<'_> {
             if e.has_aggregate() {
                 return Err(sql_err_at("42803", "aggregate functions are not allowed in GROUP BY", g.pos));
             }
+            if e.has_window() {
+                return Err(sql_err_at("42P20", "window functions are not allowed in GROUP BY", g.pos));
+            }
             if !keys.contains(&e) {
                 keys.push(e);
             }
         }
         let aggregates = aggregates.take();
+        let mut windows = windows.take();
+        let mut width = from.as_ref().map_or(0, |n| n.width);
         let counts = Binder { session: None, ..self.plain() };
         let limit = row_count(&counts, s.limit.as_ref(), "LIMIT")?;
         let offset = row_count(&counts, s.offset.as_ref(), "OFFSET")?;
@@ -513,7 +632,7 @@ impl Context<'_> {
                     }
                 }
             }
-            for e in items.iter_mut().chain(&mut having).chain(order.iter_mut().map(|o| &mut o.expr)) {
+            for e in items.iter_mut().chain(&mut having).chain(order.iter_mut().map(|o| &mut o.expr)).chain(windows.iter_mut().flat_map(Window::exprs)) {
                 e.over_groups(&keys).map_err(|c| {
                     let t = tables.iter().rev().find(|t| t.offset <= c);
                     let name = t.map_or(String::new(), |t| format!("{}.{}", t.visible, t.table.columns[c - t.offset].name));
@@ -521,16 +640,20 @@ impl Context<'_> {
                     sql_err("42803", msg)
                 })?;
             }
+            width = keys.len() + aggregates.len();
             group = Some(Box::new(GroupPlan { keys, distinct_keys, aggregates, having }));
+        }
+        if !windows.is_empty() {
+            items.iter_mut().chain(order.iter_mut().map(|o| &mut o.expr)).for_each(|e| e.over_windows(width));
         }
         if let Some(node) = &mut from {
             match (&node.kind, filter.take()) {
-                (NodeKind::Join(_), Some(f)) => split(f).into_iter().for_each(|e| node.add_filter(e)),
+                (NodeKind::Join(_) | NodeKind::Select(_), Some(f)) => split(f).into_iter().for_each(|e| node.add_filter(e)),
                 (_, f) => node.filter = f,
             }
             node.find_keys();
         }
-        Ok((SelectPlan { from, filter, group, items, distinct: s.distinct, order, limit, offset }, columns))
+        Ok((SelectPlan { from, filter, group, windows, items, distinct: s.distinct, order, limit, offset, untyped }, columns))
     }
 }
 

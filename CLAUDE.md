@@ -63,8 +63,8 @@ jadeite/
 3. ✅ WAL, odtwarzanie po awarii, transakcje ACID (grudzień 2026)
 4. ✅ MVCC i współbieżność (grudzień 2026) (czytelnicy nie blokują piszących)
 5. ✅ Parser SQL, katalog (schemat), executor (5a, 5b, 5c – grudzień 2026)
-6. ⏭ JOIN-y i podzapytania (✅ 6a), planer kosztowy (✅ 6b, grudzień 2026), CTE, UNION, funkcje okna (6c)
-7. Szyfrowanie (AES-256-GCM na stronę, klucz z hasła przez Argon2; szyfrowany też WAL i pliki tymczasowe) i kompresja (LZ4 / Zstd)
+6. ✅ JOIN-y i podzapytania (6a), planer kosztowy (6b), CTE, UNION, funkcje okna (6c) – grudzień 2026
+7. ⏭ Szyfrowanie (AES-256-GCM na stronę, klucz z hasła przez Argon2; szyfrowany też WAL i pliki tymczasowe) i kompresja (LZ4 / Zstd)
 8. JSON z indeksowaniem, wyszukiwanie pełnotekstowe, wyszukiwanie wektorowe (HNSW), backup online, point-in-time recovery
 9. Sterownik JDBC (FFM) + tryb serwerowy (opcjonalny, jak w H2)
 
@@ -88,13 +88,13 @@ czas i awarie – jak TigerBeetle).
    - ✅ **5b**: `NUMERIC`, daty, `UUID`, `IDENTITY` i sekwencje, `UNIQUE` (podstawowe indeksy –
      przeniesione z fazy 6), `CHECK`, `RETURNING`, `GROUP BY` i agregaty.
    - ✅ **5c**: `ALTER TABLE`, klucze obce, `information_schema` (pod Flyway i Hibernate).
-6. **Faza 6** (podział zaproponowany właścicielowi; zatwierdzone 6a i 6b):
+6. ✅ **Faza 6** (podział zatwierdzony przez właściciela):
    - ✅ **6a**: JOIN-y, podzapytania, `EXISTS`, `CASE`, `INSERT ... SELECT` (bez zmiany formatu pliku).
    - ✅ **6b**: pamięć planów, szacowanie na żywo zamiast statystyk w pliku (bez zmiany formatu, bez
      `ANALYZE`), kolejność JOIN-ów, zakresy przez indeks, `EXPLAIN SELECT`.
    - ✅ **6b+**: szybkie stronicowanie – `ORDER BY ... [DESC] LIMIT` przez klucz główny lub indeks bez
      sortowania (tylko zapytania o jedną tabelę; z JOIN-em nadal sortuje).
-   - **6c**: `WITH` (CTE, też rekurencyjne), `UNION`/`INTERSECT`/`EXCEPT`, funkcje okna.
+   - ✅ **6c**: `WITH` (CTE, też rekurencyjne), `UNION`/`INTERSECT`/`EXCEPT`, `VALUES`, funkcje okna (bez zmiany formatu).
 7. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
    (Arc + blokada odczytu cache + hash na każdą stronę), get 64 KiB ~4× wolniejszy (16 → 3,5 GiB/s,
    kopia każdej strony łańcucha przez cache). Pomysły: mały cache górnych poziomów drzewa per
@@ -104,7 +104,7 @@ czas i awarie – jak TigerBeetle).
 9. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–5, 6a, 6b)
+## Stan obecny (fazy 1–6)
 
 ### Moduły
 | Plik | Odpowiedzialność |
@@ -126,6 +126,8 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/expr.rs` | `Binder` (nazwy i typy → `Bound`), funkcje, agregaty, `Session` (dostęp do katalogu), `Subquery`, `eval` (NULL trójwartościowy, LIKE) |
 | `src/sql/access.rs` | Wybór klucza, zakresu lub indeksu (`choose_access`), `Cursor` czytający wiersze |
 | `src/sql/plan.rs` | SELECT → `SelectPlan`: drzewo `Node` z FROM, spychanie warunków w dół, klucze złączeń, USING |
+| `src/sql/sets.rs` | UNION/INTERSECT/EXCEPT, VALUES, WITH: zasięg nazw (`Ctes`), wspólne typy kolumn, reguły rekurencji |
+| `src/sql/window.rs` | Funkcje okna: analiza OVER i liczenie po partycjach |
 | `src/sql/order.rs` | Kolejność INNER JOIN-ów (`reorder`, przy każdym wykonaniu) i opis planu dla `EXPLAIN` |
 | `src/sql/run.rs` | Wykonanie planu: `Cx` (źródło stron), `Query`, JOIN-y, podzapytania, grupowanie, sortowanie |
 | `src/sql/exec.rs` | INSERT/UPDATE/DELETE z indeksami i RETURNING, `Rows`, `Row` |
@@ -331,6 +333,14 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Podzapytania**: niezależne od wiersza liczone raz (`Subquery::cache`); zależne – kolumny zewnętrzne
   stają się stałymi (`plan_for`), więc działają klucze i indeksy. W zmianach danych wszystko jest liczone
   przed pierwszym zapisem (podzapytanie widzi stan sprzed instrukcji).
+- **Zapytania złożone** to zwykły SELECT czytający z jednego węzła (`NodeKind::Set`/`Recursive`/`Cte`), więc ORDER BY i LIMIT
+  nie mają osobnego kodu. Taki sam UNION lub EXCEPT w łańcuchu jest jednym płaskim węzłem; INTERSECT – zagnieżdżony.
+- **WITH**: użyte raz działa jak podzapytanie w FROM; użyte wiele razy, rekurencyjne lub z losowością jest liczone raz,
+  i tylko tyle, ile ktoś przeczyta (nieskończona rekurencja z LIMIT działa). Wynik siedzi w planie (`Cte::rows`), dlatego
+  `with` jest w `NOT_REUSABLE`. Łańcuch WITH ma limit wysokości (`MAX_CHAIN`, ochrona stosu).
+- **Warunki wchodzą do podzapytań w FROM** i WITH użytych raz, gdy w środku nie ma grupowania, okien ani LIMIT (`accepts_filter`).
+- **Okna** liczone po HAVING, przed DISTINCT i ORDER BY; wszystkie wiersze w pamięci, jedno sortowanie na podział. Agregat jest
+  przesuwany (dodaj nowe, odejmij stare); min/max, NUMERIC i DOUBLE przy ruchomym początku ramki liczone są od nowa.
 - **`btree::Scan`** = pozycja iteratora bez źródła stron; dzięki temu wiele skanów dzieli jedną transakcję.
 - `free` na macOS jest drogie (czyta zegar), więc proste zapytania kosztują głównie alokacje. Zapytanie z jedną
   tabelą ma w `plan::select` drogę bez list; `Bound` ma zostać mały (40 B). Duże gałęzie `bind`/`eval`
@@ -343,8 +353,10 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Wyłączna blokada pliku (`File::try_lock`) → `Error::Locked` przy drugim otwarciu.
 
 ### Znane ograniczenia
-- SQL: brak `TRUNCATE`, widoków, `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH`, `UNION`, funkcji okna, `NATURAL`, `LATERAL`, `UPDATE FROM`, `DELETE USING`, `FOR UPDATE`, podzapytań w `RETURNING`, `INTERVAL`, `EXPLAIN` dla zmian danych;
-  warunki nie wchodzą do podzapytań w FROM, wczytana strona JOIN-a jest w pamięci; klucz główny i indeksu
+- SQL: brak `TRUNCATE`, widoków, `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed zmianą danych i zmian danych w `WITH`, `RANGE n`/`GROUPS`/`EXCLUDE`/`FILTER` w oknach, dziedziczenia okien, `NATURAL`, `LATERAL`, `UPDATE FROM`, `DELETE USING`, `FOR UPDATE`, podzapytań w `RETURNING`, `INTERVAL`, `EXPLAIN` dla zmian danych;
+  w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
+  UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);
+  klucz główny i indeksu
   ≤ 512 B; indeks nieunikalny czytany iteratorem (wolny przy małych wpisach – patrz zadanie 8);
   proste zapytania ~10% wolniejsze niż w 5a (przyczyna nieustalona: nie zegar, nie rozmiar `Value`); UPDATE, DELETE z WHERE, sortowanie i `tx.query` trzymają pasujące wiersze w pamięci.
 - Jedna transakcja pisząca naraz (model A); czytelników dowolnie wielu.
@@ -457,6 +469,15 @@ Dziewiąta sesja – faza 6b (na przemian z 6a; pozostałe wyniki bez zmian, ≤
 | JOIN 1 mln × 1 mln po kluczu głównym (wiersze/s) | ~1 046 000 | ~1 110 000 |
 | zakres 20 wierszy przez indeks | – (pełny skan) | ~55 000 |
 | `ORDER BY k DESC LIMIT 20` przez indeks (6b+) | – (sortowanie 1 mln) | ~70 000 |
+
+Dziesiąta sesja – faza 6c (mediana z 5, na przemian z 6b+): bez regresji (najgorszy wynik −2%).
+
+| Operacja SQL | 6c |
+|---|---|
+| UNION 2 × 1 mln wierszy (wiersze/s) | ~3 640 000 |
+| WITH RECURSIVE (kroki/s) | ~4 050 000 |
+| `row_number()` w 100 grupach (wiersze/s) | ~1 970 000 |
+| okno przesuwne 1000 wierszy, `count` (wiersze/s) | ~1 630 000 |
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

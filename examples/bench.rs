@@ -233,6 +233,18 @@ fn main() -> jadeite::Result<()> {
     let t = Instant::now();
     assert_eq!(count("SELECT count(*) FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.id = u.k)")?, Some(N as i64));
     rate("SQL EXISTS zależne od wiersza", N, t);
+    let t = Instant::now();
+    assert_eq!(count("SELECT count(*) FROM (SELECT id FROM t UNION SELECT k FROM u) x")?, Some(N as i64));
+    rate("SQL UNION 2 × 1 mln (wiersze/s)", 2 * N, t);
+    let t = Instant::now();
+    assert_eq!(count("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 300000) SELECT count(*) FROM r")?, Some(300_000));
+    rate("SQL WITH RECURSIVE (kroki/s)", 300_000, t);
+    let t = Instant::now();
+    assert_eq!(count("SELECT max(n) FROM (SELECT row_number() OVER (PARTITION BY id % 100 ORDER BY k) AS n FROM u) x")?, Some(N as i64 / 100));
+    rate("SQL row_number() w 100 grupach", N, t);
+    let t = Instant::now();
+    assert_eq!(count("SELECT max(n) FROM (SELECT count(k) OVER (ORDER BY k ROWS 999 PRECEDING) AS n FROM u) x")?, Some(1000));
+    rate("SQL okno przesuwne 1000 wierszy", N, t);
     drop(db);
     remove(&p);
 

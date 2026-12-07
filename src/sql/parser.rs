@@ -50,7 +50,7 @@ const FUTURE_TYPES: &[&str] = &[
 const FUTURE_STATEMENTS: &[&str] = &[
     "analyze", "begin", "call", "comment", "commit", "copy", "do", "end", "grant", "lock",
     "merge", "release", "reset", "revoke", "rollback", "savepoint", "set", "show", "start", "table", "truncate",
-    "vacuum", "values", "with",
+    "vacuum",
 ];
 
 pub struct Parsed {
@@ -73,10 +73,10 @@ pub struct SharedPlan {
     pub columns: Arc<[ColumnInfo]>,
 }
 
-/// Plan z podzapytaniem przechowuje jego wynik, `now()` jest w planie stałą, a tabele systemowe
+/// Plan z podzapytaniem lub WITH przechowuje jego wynik, `now()` jest w planie stałą, a tabele systemowe
 /// są w nim gotowymi wierszami – takich planów nie wolno użyć drugi raz.
 const NOT_REUSABLE: &[&str] = &[
-    "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "current_date", "nextval", "setval", "information_schema",
+    "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "current_date", "nextval", "setval", "information_schema", "with",
 ];
 
 pub fn parse(sql: &str) -> Result<Parsed> {
@@ -140,6 +140,8 @@ struct Parser<'a> {
     tallest: usize,
     /// Miejsce, w którym podzapytania są niedozwolone (np. "check constraint").
     no_subquery: Option<&'static str>,
+    /// Nazwy tabel użyte dotąd w FROM (ile razy czytane jest zapytanie z WITH).
+    tables: Vec<String>,
 }
 
 /// Siły wiązania, od najsłabszej (kolejność z dokumentacji PostgreSQL).
@@ -166,7 +168,7 @@ fn bx(e: Expr) -> Box<Expr> {
 
 impl<'a> Parser<'a> {
     fn new(sql: &'a str) -> Result<Parser<'a>> {
-        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, params: 0, sequences: false, tallest: 0, no_subquery: None })
+        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, params: 0, sequences: false, tallest: 0, no_subquery: None, tables: Vec::new() })
     }
 
     // ------------------------------------------------------------ tokeny
@@ -322,6 +324,7 @@ impl<'a> Parser<'a> {
 
     /// Tabela z aliasem; `system` = z `information_schema` (tylko SELECT).
     fn aliased(&mut self, system: bool) -> Result<TableRef> {
+        let qualified = matches!(self.peek_at(1), Tok::Op("."));
         let name = if system {
             let pos = self.pos();
             self.i += 2;
@@ -333,7 +336,7 @@ impl<'a> Parser<'a> {
             true => Some(self.name()?.text),
             false => self.alias(&["set", "values", "overriding", "default"])?,
         };
-        Ok(TableRef { name, system, alias })
+        Ok(TableRef { name, system, qualified, alias })
     }
 
     fn type_name(&mut self) -> Result<DataType> {
@@ -463,18 +466,19 @@ impl<'a> Parser<'a> {
     // ------------------------------------------------------------ instrukcje
 
     fn statement(&mut self) -> Result<Statement> {
-        let Tok::Word(word) = self.peek().clone() else {
-            return Err(if self.is_op("(") { self.unsupported("a parenthesized query") } else { self.unexpected() });
-        };
+        if self.is_op("(") && self.parenthesized_query() {
+            return Ok(Statement::Select(Box::new(self.select()?)));
+        }
+        let Tok::Word(word) = self.peek().clone() else { return Err(self.unexpected()) };
         match word.as_str() {
-            "select" => Ok(Statement::Select(Box::new(self.select()?))),
+            "select" | "values" | "with" => Ok(Statement::Select(Box::new(self.select()?))),
             "explain" => {
                 self.advance();
                 self.reject(&["analyze", "analyse", "verbose", "insert", "update", "delete"])?;
-                if self.is_op("(") {
+                if self.is_op("(") && !self.parenthesized_query() {
                     return Err(self.unsupported("EXPLAIN with options"));
                 }
-                if !self.is_kw("select") {
+                if !self.starts_query() {
                     return Err(self.unexpected());
                 }
                 Ok(Statement::Explain(Box::new(self.select()?)))
@@ -970,10 +974,10 @@ impl<'a> Parser<'a> {
         self.advance();
         self.expect_kw("into")?;
         let table = self.table_ref()?;
-        let columns = if self.is_op("(") { Some(self.names()?) } else { None };
+        let columns = if self.is_op("(") && !self.parenthesized_query() { Some(self.names()?) } else { None };
         let overriding = self.eat_kws(&["overriding", "system", "value"]);
-        self.reject(&["with", "overriding"])?;
-        if self.is_kw("select") {
+        self.reject(&["overriding"])?;
+        if self.starts_query() && !self.is_kw("values") {
             let select = Some(Box::new(self.select()?));
             self.reject(&["on"])?;
             return Ok(Insert { table, columns, rows: vec![], select, overriding, returning: self.returning()? });
@@ -992,7 +996,7 @@ impl<'a> Parser<'a> {
         if rows.iter().any(|r| r.len() != rows[0].len()) {
             return Err(sql_err("42601", "VALUES lists must all be the same length"));
         }
-        self.reject(&["on"])?;
+        self.reject(&["on", "union", "intersect", "except", "order", "limit", "offset", "fetch"])?;
         Ok(Insert { table, columns, rows, select: None, overriding, returning: self.returning()? })
     }
 
@@ -1030,7 +1034,183 @@ impl<'a> Parser<'a> {
         if self.eat_kw("where") { self.expr().map(Some) } else { Ok(None) }
     }
 
+    /// Czy `n` tokenów dalej stoi SELECT, VALUES lub WITH?
+    fn query_word(&self, n: usize) -> bool {
+        self.is_kw_at(n, "select") || self.is_kw_at(n, "with") || (self.is_kw_at(n, "values") && matches!(self.peek_at(n + 1), Tok::Op("(")))
+    }
+
+    /// Czy tu zaczyna się zapytanie (także w nawiasie)?
+    fn starts_query(&self) -> bool {
+        self.query_word(0) || (self.is_op("(") && self.parenthesized_query())
+    }
+
+    /// Czy nawias otwarty tuż przed tym miejscem obejmuje zapytanie? `((SELECT 1) UNION SELECT 2)`
+    /// – tak, `((SELECT 1) + 1)` i `((SELECT 1) x JOIN t ON true)` – nie.
+    fn inner_query(&self) -> bool {
+        self.query_word(0) || (self.is_op("(") && self.parenthesized_query() && self.query_goes_on(self.after_paren()))
+    }
+
+    /// Czy `n` tokenów dalej jest coś, co może stać za zapytaniem w nawiasie?
+    fn query_goes_on(&self, n: usize) -> bool {
+        let next = ["union", "intersect", "except", "order", "limit", "offset", "fetch"];
+        matches!(self.peek_at(n), Tok::Op(")") | Tok::Eof) || next.iter().any(|kw| self.is_kw_at(n, kw))
+    }
+
+    /// Jak [`Self::inner_query`], ale dla nawiasu stojącego w tym miejscu.
+    fn parenthesized_query(&self) -> bool {
+        let mut opened = 0;
+        while matches!(self.peek_at(opened), Tok::Op("(")) {
+            opened += 1;
+        }
+        if !self.query_word(opened) {
+            return false;
+        }
+        // za każdym z początkowych nawiasów (poza pierwszym) musi iść dalszy ciąg zapytania
+        let (mut depth, mut i) = (opened, opened);
+        while opened > 1 {
+            match self.peek_at(i) {
+                Tok::Eof => return true,
+                Tok::Op("(") => depth += 1,
+                Tok::Op(")") => {
+                    depth -= 1;
+                    if depth < opened {
+                        if !self.query_goes_on(i + 1) {
+                            return false;
+                        }
+                        opened = depth;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Numer tokenu za nawiasem zamykającym ten otwarty tutaj.
+    fn after_paren(&self) -> usize {
+        let (mut depth, mut i) = (0, 0);
+        loop {
+            match self.peek_at(i) {
+                Tok::Eof => return i,
+                Tok::Op("(") => depth += 1,
+                Tok::Op(")") => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+    }
+
+    /// Całe zapytanie: WITH, SELECT-y połączone przez UNION itp., ORDER BY, LIMIT.
     fn select(&mut self) -> Result<Select> {
+        let first_table = self.tables.len();
+        let mut with = Vec::new();
+        let mut recursive = false;
+        let mut materialized = Vec::new();
+        if self.eat_kw("with") {
+            recursive = self.eat_kw("recursive");
+            with = self.comma_list(|p| {
+                let name = p.name()?;
+                let columns = if p.is_op("(") { p.names()? } else { Vec::new() };
+                p.expect_kw("as")?;
+                let not = p.eat_kw("not");
+                let hint = p.eat_kw("materialized");
+                if not && !hint {
+                    return Err(p.unexpected());
+                }
+                materialized.push(hint.then_some(!not));
+                p.expect_op("(")?;
+                p.reject(&["insert", "update", "delete"])?;
+                let (select, height) = p.subquery()?;
+                p.reject(&["search", "cycle"])?;
+                Ok(With { name, columns, select, inline: false, height })
+            })?;
+            self.reject(&["insert", "update", "delete"])?;
+        }
+        let mut s = self.set_operand(0)?;
+        if !with.is_empty() && !s.with.is_empty() {
+            return Err(sql_err("42601", "multiple WITH clauses not allowed"));
+        }
+        self.query_tail(&mut s)?;
+        for (c, hint) in with.iter_mut().zip(materialized) {
+            let uses = self.tables[first_table..].iter().filter(|t| **t == c.name.text).count();
+            c.inline = hint.map_or(uses <= 1, |m| !m);
+        }
+        if !with.is_empty() {
+            s.with = with;
+            s.recursive = recursive;
+        }
+        Ok(s)
+    }
+
+    /// Zapytania połączone operatorami silniejszymi niż `min` (INTERSECT wiąże mocniej).
+    fn set_operand(&mut self, min: u8) -> Result<Select> {
+        let mut left = if self.eat_op("(") {
+            *self.subquery()?.0
+        } else if self.eat_kw("values") {
+            self.values()?
+        } else if self.is_kw("select") {
+            self.simple_select()?
+        } else {
+            return Err(self.unexpected());
+        };
+        // `left` powstało w tej pętli, więc następny taki sam operator można dołączyć do
+        // listy: (a EXCEPT b) EXCEPT c odejmuje od `a` jedno i drugie
+        let mut open = false;
+        loop {
+            let (kind, power, what) = match self.peek() {
+                Tok::Word(w) if w == "union" => (SetKind::Union, 1, "UNION"),
+                Tok::Word(w) if w == "except" => (SetKind::Except, 1, "EXCEPT"),
+                Tok::Word(w) if w == "intersect" => (SetKind::Intersect, 2, "INTERSECT"),
+                _ => return Ok(left),
+            };
+            if power <= min {
+                return Ok(left);
+            }
+            self.advance();
+            let all = self.eat_kw("all");
+            if !all {
+                self.eat_kw("distinct");
+            }
+            let right = self.set_operand(power)?;
+            match &mut left.set {
+                Some(set) if open && kind != SetKind::Intersect && set.kind == kind && set.all == all => set.inputs.push(right),
+                _ => {
+                    self.tallest = self.check_height(self.tallest + SUBQUERY_HEIGHT)?;
+                    let set = SetOp { kind, all, inputs: vec![left, right], what };
+                    left = Select { set: Some(Box::new(set)), ..Select::default() };
+                    open = true;
+                }
+            }
+        }
+    }
+
+    /// `VALUES (1, 'a'), (2, 'b')` = UNION ALL SELECT-ów bez FROM.
+    fn values(&mut self) -> Result<Select> {
+        let mut inputs = self.comma_list(|p| {
+            p.expect_op("(")?;
+            p.reject(&["default"])?;
+            let mut n = 0;
+            let items = p.comma_list(|p| {
+                n += 1;
+                Ok(SelectItem::Expr { expr: p.expr()?, alias: Some(format!("column{n}")) })
+            })?;
+            p.expect_op(")")?;
+            Ok(Select { items, ..Select::default() })
+        })?;
+        if inputs.len() == 1 {
+            return Ok(inputs.remove(0));
+        }
+        self.tallest = self.check_height(self.tallest + SUBQUERY_HEIGHT)?;
+        let set = SetOp { kind: SetKind::Union, all: true, inputs, what: "VALUES" };
+        Ok(Select { set: Some(Box::new(set)), ..Select::default() })
+    }
+
+    /// Od SELECT do HAVING.
+    fn simple_select(&mut self) -> Result<Select> {
         self.advance();
         let distinct = self.eat_kw("distinct");
         if distinct {
@@ -1062,31 +1242,50 @@ impl<'a> Parser<'a> {
             })?;
         }
         let having = if self.eat_kw("having") { Some(self.expr()?) } else { None };
-        self.reject(&["window", "union", "intersect", "except"])?;
-        let mut order = Vec::new();
-        if self.eat_kw("order") {
-            self.expect_kw("by")?;
-            order = self.comma_list(Self::order_item)?;
+        let mut windows = Vec::new();
+        if self.eat_kw("window") {
+            windows = self.comma_list(|p| {
+                let name = p.name()?;
+                p.expect_kw("as")?;
+                p.expect_op("(")?;
+                Ok((name, p.over()?))
+            })?;
         }
-        let (mut limit, mut offset) = (None, None);
+        Ok(Select { distinct, items, from, filter, group, having, windows, ..Select::default() })
+    }
+
+    /// ORDER BY, LIMIT, OFFSET, FETCH.
+    fn query_tail(&mut self, s: &mut Select) -> Result<()> {
+        // zapytanie w nawiasie może mieć już własne klauzule
+        let repeated = |yes: bool, what: &str| match yes {
+            true => Err(sql_err("42601", format!("multiple {what} clauses not allowed"))),
+            false => Ok(()),
+        };
+        if self.eat_kw("order") {
+            repeated(!s.order.is_empty(), "ORDER BY")?;
+            self.expect_kw("by")?;
+            s.order = self.comma_list(Self::order_item)?;
+        }
         let (mut has_limit, mut has_offset) = (false, false);
         loop {
             if !has_limit && self.eat_kw("limit") {
                 has_limit = true;
-                limit = if self.eat_kw("all") { None } else { Some(self.expr()?) };
+                repeated(s.limit.is_some(), "LIMIT")?;
+                s.limit = if self.eat_kw("all") { None } else { Some(self.expr()?) };
             } else if !has_limit && self.eat_kw("fetch") {
                 has_limit = true;
-                limit = Some(self.fetch()?);
+                repeated(s.limit.is_some(), "LIMIT")?;
+                s.limit = Some(self.fetch()?);
             } else if !has_offset && self.eat_kw("offset") {
                 has_offset = true;
-                offset = Some(self.expr()?);
+                repeated(s.offset.is_some(), "OFFSET")?;
+                s.offset = Some(self.expr()?);
                 let _ = self.eat_kw("row") || self.eat_kw("rows");
             } else {
                 break;
             }
         }
-        self.reject(&["for", "union", "intersect", "except"])?;
-        Ok(Select { distinct, items, from, filter, group, having, order, limit, offset })
+        self.reject(&["for"])
     }
 
     /// Tabela lub podzapytanie z doklejonymi JOIN-ami i wysokość drzewa.
@@ -1138,8 +1337,7 @@ impl<'a> Parser<'a> {
     fn table_item(&mut self) -> Result<(From, usize)> {
         self.reject(&["lateral", "only"])?;
         if self.eat_op("(") {
-            self.reject(&["values", "with"])?;
-            if !self.is_kw("select") {
+            if !self.inner_query() {
                 let inner = self.joined()?;
                 self.expect_op(")")?;
                 if self.is_kw("as") {
@@ -1164,6 +1362,9 @@ impl<'a> Parser<'a> {
         if self.is_op("(") {
             return Err(self.unsupported("a function or column aliases in FROM"));
         }
+        if !table.system {
+            self.tables.push(table.name.text.clone());
+        }
         Ok((From::Table(table), 1))
     }
 
@@ -1172,8 +1373,7 @@ impl<'a> Parser<'a> {
         if let Some(place) = self.no_subquery {
             return Err(sql_err_at("0A000", format!("cannot use subquery in {place}"), self.pos()));
         }
-        self.reject(&["with", "values"])?;
-        if !self.is_kw("select") {
+        if !self.starts_query() {
             return Err(self.unexpected());
         }
         self.depth += SUBQUERY_HEIGHT;
@@ -1420,7 +1620,7 @@ impl<'a> Parser<'a> {
                     let all = self.is_kw("all");
                     self.advance();
                     self.expect_op("(")?;
-                    if !self.is_kw("select") {
+                    if !self.inner_query() {
                         return Err(self.unsupported("ANY/ALL with an array"));
                     }
                     let (select, h) = self.subquery()?;
@@ -1476,8 +1676,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("in") {
             self.expect_op("(")?;
-            self.reject(&["with", "values"])?;
-            if self.is_kw("select") {
+            if self.inner_query() {
                 let (select, h) = self.subquery()?;
                 let op = if not { BinOp::Ne } else { BinOp::Eq };
                 return Ok((Expr::Quantified { expr, op, all: not, select, pos }, lh.max(h) + 1));
@@ -1514,8 +1713,7 @@ impl<'a> Parser<'a> {
             }
             Tok::Op("(") => {
                 self.advance();
-                self.reject(&["with", "values"])?;
-                if self.is_kw("select") {
+                if self.inner_query() {
                     let (select, h) = self.subquery()?;
                     return Ok((Expr::Scalar(select, pos), h + 1));
                 }
@@ -1611,6 +1809,59 @@ impl<'a> Parser<'a> {
         Ok((Expr::Column { table: Some(table), name: second }, 1))
     }
 
+    /// Wnętrze `OVER (...)` po otwartym nawiasie.
+    fn over(&mut self) -> Result<Over> {
+        let mut over = Over::default();
+        if self.eat_kw("partition") {
+            self.expect_kw("by")?;
+            over.partition = self.comma_list(Self::expr)?;
+        }
+        if self.eat_kw("order") {
+            self.expect_kw("by")?;
+            over.order = self.comma_list(Self::order_item)?;
+        }
+        self.reject(&["groups"])?;
+        let rows = self.is_kw("rows");
+        if rows || self.is_kw("range") {
+            self.advance();
+            let (start, end) = match self.eat_kw("between") {
+                true => {
+                    let start = self.frame_edge(rows)?;
+                    self.expect_kw("and")?;
+                    (start, self.frame_edge(rows)?)
+                }
+                false => (self.frame_edge(rows)?, FrameEdge::Current),
+            };
+            self.reject(&["exclude"])?;
+            over.frame = Some(OverFrame { rows, start, end });
+        } else if over == Over::default() && matches!(self.peek(), Tok::Word(_) | Tok::Quoted(_)) {
+            return Err(self.unsupported("a window based on another window"));
+        }
+        self.expect_op(")")?;
+        Ok(over)
+    }
+
+    fn frame_edge(&mut self, rows: bool) -> Result<FrameEdge> {
+        if self.eat_kws(&["current", "row"]) {
+            return Ok(FrameEdge::Current);
+        }
+        if self.eat_kws(&["unbounded", "preceding"]) {
+            return Ok(FrameEdge::First);
+        }
+        if self.eat_kws(&["unbounded", "following"]) {
+            return Ok(FrameEdge::Last);
+        }
+        if !rows {
+            return Err(self.unsupported("RANGE with an offset"));
+        }
+        let n = self.expr()?;
+        match (self.eat_kw("preceding"), self.eat_kw("following")) {
+            (true, false) => Ok(FrameEdge::Before(n)),
+            (false, true) => Ok(FrameEdge::After(n)),
+            _ => Err(self.unexpected()),
+        }
+    }
+
     /// Argumenty funkcji (nazwa i nawias już przeczytane).
     fn call(&mut self, name: Name) -> Result<Tall> {
         let mut args = Vec::new();
@@ -1627,12 +1878,24 @@ impl<'a> Parser<'a> {
         }
         self.reject(&["order"])?;
         self.expect_op(")")?;
-        self.reject(&["over", "within"])?;
+        self.reject(&["within"])?;
         if self.is_kw("filter") && matches!(self.peek_at(1), Tok::Op("(")) {
             return Err(self.unsupported("FILTER"));
         }
         self.sequences |= matches!(name.text.as_str(), "nextval" | "setval");
-        Ok((Expr::Call { name: name.text, args, star, distinct, pos: name.pos }, height + 1))
+        let pos = name.pos;
+        let call = Expr::Call { name: name.text, args, star, distinct, pos };
+        if !self.eat_kw("over") {
+            return Ok((call, height + 1));
+        }
+        let outer = std::mem::take(&mut self.tallest);
+        let over = match self.eat_op("(") {
+            true => self.over()?,
+            false => Over { name: Some(self.name()?), ..Over::default() },
+        };
+        let height = self.check_height(height.max(self.tallest) + 2)?;
+        self.tallest = outer.max(height);
+        Ok((Expr::Window { call: bx(call), over: Box::new(over), pos }, height))
     }
 }
 

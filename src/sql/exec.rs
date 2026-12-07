@@ -122,7 +122,7 @@ pub(crate) struct Env<'a> {
 
 impl Env<'_> {
     fn context<'b>(&'b self, session: &'b (dyn Lookup + 'b)) -> Context<'b> {
-        Context { session, params: self.params, reusable: false, now: self.now, outer: None }
+        Context { session, params: self.params, reusable: false, now: self.now, outer: None, ctes: None, level: 0, deepest: None }
     }
 
     fn table<P: PageRead>(&self, p: &mut P, name: &Name) -> Result<Arc<Table>> {
@@ -362,7 +362,7 @@ struct Returning {
 
 impl Returning {
     fn new(b: &Binder, t: &Table, visible: &str, list: &[SelectItem]) -> Result<Returning> {
-        let (items, columns) = bind_items(&Binder { tables: &scope(visible, t), ..*b }, list, &[])?;
+        let (items, columns, _) = bind_items(&Binder { tables: &scope(visible, t), ..*b }, list, &[])?;
         Ok(Returning { items, columns, rows: Vec::new() })
     }
 

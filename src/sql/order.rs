@@ -6,13 +6,15 @@
 use std::sync::Arc;
 
 use super::access::{Access, Choice, LOOKUP_COST, Wanted, conjuncts, estimate, lookup_path, selectivity};
-use super::ast::{BinOp, JoinKind};
+use super::ast::{BinOp, JoinKind, SetKind};
 use super::catalog::Table;
 use super::expr::{Bound, Subquery, SubqueryKind};
 use super::plan::{Join, Node, NodeKind, SelectPlan, add};
 use super::run::{Cx, row_count, wanted};
 use crate::error::Result;
 
+/// Zgadywana wielkość wyniku WITH, nieznana przed policzeniem.
+const UNKNOWN_ROWS: f64 = 100.0;
 /// Wiersze na jedną wartość nieunikalnego indeksu (tyle samo zakłada SQLite).
 const ROWS_PER_KEY: f64 = 10.0;
 
@@ -67,6 +69,13 @@ fn size(node: &Node, cx: &Cx) -> Result<(f64, f64, f64)> {
             let rows = if p.group.as_ref().is_some_and(|g| g.keys.is_empty()) { 1.0 } else { rows };
             (read, rows * part, rows)
         }
+        NodeKind::Set(s) => {
+            let inputs = if s.kind == SetKind::Union { &s.inputs[..] } else { &s.inputs[..1] };
+            let sizes = inputs.iter().map(|(p, _)| p.from.as_ref().map_or(Ok((1.0, 1.0, 1.0)), |n| size(n, cx)));
+            let (read, rows) = sizes.collect::<Result<Vec<_>>>()?.iter().fold((0.0, 0.0), |a, s| (a.0 + s.0, a.1 + s.1));
+            (read, rows * part, rows)
+        }
+        NodeKind::Cte(_) | NodeKind::Recursive(_) | NodeKind::Working(_) => (UNKNOWN_ROWS, UNKNOWN_ROWS * part, UNKNOWN_ROWS),
         NodeKind::Join(j) => {
             // zwykle dołączamy szczegóły do głównego wiersza, więc wynik jest jak większa strona
             let (l, r) = (size(&j.left, cx)?, size(&j.right, cx)?);
@@ -263,7 +272,7 @@ fn describe(plan: &SelectPlan, mut depth: usize, cx: &Cx, out: &mut Vec<String>)
     };
     let mut hint = Wanted::default();
     let sorted = match &from {
-        Some(Node { kind: NodeKind::Table(t), filter, .. }) if plan.group.is_none() && !plan.order.is_empty() => {
+        Some(Node { kind: NodeKind::Table(t), filter, .. }) if plan.group.is_none() && plan.windows.is_empty() && !plan.order.is_empty() => {
             let limit = row_count(plan.limit.as_ref(), cx, "LIMIT", "2201W")?;
             let offset = row_count(plan.offset.as_ref(), cx, "OFFSET", "2201X")?.unwrap_or(0);
             hint = wanted(plan, limit, offset);
@@ -275,6 +284,7 @@ fn describe(plan: &SelectPlan, mut depth: usize, cx: &Cx, out: &mut Vec<String>)
         (plan.limit.is_some() || plan.offset.is_some(), "Limit"),
         (plan.distinct, "Unique"),
         (!plan.order.is_empty() && !sorted, "Sort"),
+        (!plan.windows.is_empty(), "WindowAgg"),
         (plan.group.as_ref().is_some_and(|g| !g.keys.is_empty()), "HashAggregate"),
         (plan.group.as_ref().is_some_and(|g| g.keys.is_empty()), "Aggregate"),
     ];
@@ -325,6 +335,29 @@ fn describe_node(n: &Node, depth: usize, joined: Option<&[usize]>, hint: Wanted,
         NodeKind::Select(p) => {
             line(out, depth, "Subquery Scan".into());
             describe(p, depth + 1, cx, out)?;
+        }
+        NodeKind::Set(s) => {
+            let name = match s.kind {
+                SetKind::Union => "Append",
+                SetKind::Intersect => "SetOp Intersect",
+                SetKind::Except => "SetOp Except",
+            };
+            line(out, depth, format!("{name}{}", if s.all { "" } else { " (distinct)" }));
+            s.inputs.iter().try_for_each(|i| describe(&i.0, depth + 1, cx, out))?;
+        }
+        NodeKind::Recursive(r) => {
+            line(out, depth, "Recursive Union".into());
+            r.base.iter().chain([&r.step]).try_for_each(|i| describe(&i.0, depth + 1, cx, out))?;
+        }
+        NodeKind::Working(_) => line(out, depth, "WorkTable Scan".into()),
+        NodeKind::Cte(c) => {
+            let name = format!("CTE Scan on {}", c.name);
+            // liczone raz, więc i opisane raz
+            let known = out.iter().any(|l| l.trim_start_matches([' ', '-', '>']) == name);
+            line(out, depth, name);
+            if !known {
+                describe(&c.plan, depth + 1, cx, out)?;
+            }
         }
         NodeKind::Join(j) => {
             let columns: Vec<usize> = j.keys.iter().filter_map(|k| if let Bound::Column(c) = k.1 { Some(c) } else { None }).collect();

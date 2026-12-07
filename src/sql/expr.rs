@@ -3,16 +3,18 @@
 //! [`eval`] liczy wynik dla konkretnego wiersza, z logiką trójwartościową NULL.
 
 use std::borrow::Cow;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::sync::{Arc, OnceLock};
 
-use super::ast::{BinOp, Expr, Name, Select};
+use super::ast::{BinOp, Expr, Name, Over, Select};
 use super::catalog::{Objects, Sequence, Table};
 use super::numeric::Numeric;
 use super::plan::{self, Context, SelectPlan};
 use super::run::Results;
 use super::datetime::{self, DAY};
+use super::sets::Ctes;
+use super::window::Window;
 use super::types::{DataType, Value, can_cast, cast, compare, int_value, out_of_range, parse_text};
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::PageRead;
@@ -46,6 +48,8 @@ pub enum Bound {
     Func(Func, Box<Bound>, Option<Box<Bound>>),
     /// Wynik agregatu o tym numerze (zastępowany przez [`Bound::over_groups`]).
     Agg(usize),
+    /// Wynik funkcji okna o tym numerze (zastępowany przez [`Bound::over_windows`]).
+    Window(usize),
     NextVal(SequenceRef),
     /// `setval(sekwencja, wartość, czy_już_wydana)`
     SetVal(SequenceRef, Box<Bound>, bool),
@@ -127,10 +131,21 @@ pub enum AggKind {
     BoolOr,
 }
 
+pub fn is_aggregate(name: &str) -> bool {
+    matches!(name, "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every")
+}
+
+impl Aggregate {
+    /// Suma liczb zmiennoprzecinkowych, której wynik zależy od kolejności dodawania.
+    pub fn is_double(&self) -> bool {
+        matches!(self.kind, AggKind::Sum(DataType::Double) | AggKind::Avg(DataType::Double))
+    }
+}
+
 impl Bound {
     fn children_mut(&mut self) -> Vec<&mut Bound> {
         match self {
-            Bound::Const(_) | Bound::Param(_) | Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::NextVal(_) | Bound::RandomUuid => vec![],
+            Bound::Const(_) | Bound::Param(_) | Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::Window(_) | Bound::NextVal(_) | Bound::RandomUuid => vec![],
             Bound::And(l) | Bound::Or(l) | Bound::Coalesce(l) => l.iter_mut().collect(),
             Bound::Not(e) | Bound::Neg(_, e) | Bound::SetVal(_, e, _) => vec![e],
             Bound::IsNull { expr, .. } | Bound::IsBool { expr, .. } | Bound::Cast { expr, .. } => vec![expr],
@@ -166,7 +181,7 @@ impl Bound {
 
     /// Wyrażenie bez kolumn i podzapytań (i bez efektów ubocznych) ma jedną, znaną już wartość.
     pub fn is_const(&self) -> bool {
-        !self.is_volatile() && !self.any(&|e| matches!(e, Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::Subquery(_)))
+        !self.is_volatile() && !self.any(&|e| matches!(e, Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::Window(_) | Bound::Subquery(_)))
     }
 
     /// Każde policzenie może dać inny wynik, więc nie wolno zmieniać, ile razy się liczy.
@@ -224,6 +239,18 @@ impl Bound {
             return missing.map_or(Ok(()), Err);
         }
         Ok(())
+    }
+
+    /// Wyniki funkcji okna są kolumnami za wierszem o szerokości `width`.
+    pub fn over_windows(&mut self, width: usize) {
+        match self {
+            Bound::Window(i) => *self = Bound::Column(width + *i),
+            e => e.children_mut().into_iter().for_each(|c| c.over_windows(width)),
+        }
+    }
+
+    pub fn has_window(&self) -> bool {
+        self.any(&|e| matches!(e, Bound::Window(_)))
     }
 
     pub fn has_aggregate(&self) -> bool {
@@ -301,7 +328,7 @@ pub enum Ty {
 }
 
 impl Ty {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Ty::Unknown => "unknown",
             Ty::Is(t) => t.base_name(),
@@ -488,14 +515,22 @@ pub struct Binder<'a> {
     pub now: &'a OnceCell<i64>,
     /// `None` tam, gdzie nie wolno używać sekwencji ani podzapytań.
     pub session: Option<&'a (dyn Lookup + 'a)>,
+    /// Jak w [`Context`].
+    pub ctes: Option<&'a Ctes<'a>>,
+    pub level: usize,
+    pub deepest: Option<&'a Cell<usize>>,
     /// Tu zbierane są agregaty; `None`, gdy są niedozwolone.
     pub aggregates: Option<&'a RefCell<Vec<Aggregate>>>,
+    /// Tu zbierane są funkcje okna; `Err` = kod błędu, gdy są niedozwolone.
+    pub windows: std::result::Result<&'a RefCell<Vec<Window>>, &'static str>,
+    /// Klauzula WINDOW.
+    pub named_windows: &'a [(Name, Over)],
 }
 
 impl<'a> Binder<'a> {
     /// Analiza bez tabeli (wartości INSERT, DEFAULT, LIMIT).
     pub fn plain(params: &'a [Value], now: &'a OnceCell<i64>, session: Option<&'a (dyn Lookup + 'a)>) -> Binder<'a> {
-        Binder { tables: &[], merged: &[], outer: None, params, reusable: false, now, session, aggregates: None }
+        Binder { tables: &[], merged: &[], outer: None, params, reusable: false, now, session, ctes: None, level: 0, deepest: None, aggregates: None, windows: Err("42P20"), named_windows: &[] }
     }
 
     fn sequence(&self, name: &str, func: &str) -> Result<SequenceRef> {
@@ -552,13 +587,17 @@ impl<'a> Binder<'a> {
                 let kind = SubqueryKind::Compare { expr: e.0, op: *op, all: *all };
                 (Bound::Subquery(Box::new(Subquery::new(kind, plan))), BOOL)
             }
-            _ => unreachable!("called only for CASE and subqueries"),
+            Expr::Window { call, over, pos } => at(self.window(call, over, *pos), *pos)?,
+            _ => unreachable!("called only for CASE, subqueries and windows"),
         })
     }
 
     fn call(&self, name: &str, args: &[Expr], star: bool, distinct: bool) -> Result<Typed> {
-        if let "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every" = name {
+        if is_aggregate(name) {
             return self.aggregate(name, args, star, distinct);
+        }
+        if super::window::is_window_function(name) {
+            return Err(sql_err("42809", format!("window function {name} requires an OVER clause")));
         }
         if star || distinct {
             return Err(sql_err("42809", format!("{name} is not an aggregate function")));
@@ -648,16 +687,28 @@ impl<'a> Binder<'a> {
         let list = self.aggregates.ok_or_else(|| {
             sql_err("42803", "aggregate functions are not allowed here (WHERE, GROUP BY, values or inside another aggregate)")
         })?;
-        let inner = Binder { aggregates: None, ..*self };
+        let inner = Binder { aggregates: None, windows: Err("42803"), ..*self };
+        let (agg, result) = inner.aggregate_of(name, args, star, distinct)?;
+        let mut list = list.borrow_mut();
+        let i = list.iter().position(|a| *a == agg).unwrap_or_else(|| {
+            list.push(agg);
+            list.len() - 1
+        });
+        Ok((Bound::Agg(i), Ty::Is(result)))
+    }
+
+    /// Agregat (zwykły albo w oknie) i typ jego wyniku.
+    pub fn aggregate_of(&self, name: &str, args: &[Expr], star: bool, distinct: bool) -> Result<(Aggregate, DataType)> {
         let (arg, ty) = match args {
             [] if star && name == "count" => (None, DataType::BigInt),
             [a] => {
-                let (e, t) = inner.output(a)?;
+                let (e, t) = self.output(a)?;
                 (Some(e), t)
             }
             _ => return Err(sql_err("42883", format!("function {name} with these arguments does not exist"))),
         };
         if let Some(e) = &arg
+            && self.windows.err() == Some("42803")
             && e.any(&|e| matches!(e, Bound::Outer(..)))
             && !e.any(&|e| matches!(e, Bound::Column(_)))
         {
@@ -684,13 +735,7 @@ impl<'a> Binder<'a> {
             "bool_or" if ty == DataType::Boolean => (AggKind::BoolOr, ty),
             _ => return Err(missing()),
         };
-        let agg = Aggregate { kind, arg, distinct };
-        let mut list = list.borrow_mut();
-        let i = list.iter().position(|a| *a == agg).unwrap_or_else(|| {
-            list.push(agg);
-            list.len() - 1
-        });
-        Ok((Bound::Agg(i), Ty::Is(result)))
+        Ok((Aggregate { kind, arg, distinct }, result))
     }
 
     /// Tabela o tej nazwie lub aliasie w FROM tego zapytania.
@@ -752,7 +797,17 @@ impl<'a> Binder<'a> {
     /// Plan podzapytania i typy jego kolumn. `single` = musi mieć jedną kolumnę.
     fn subquery(&self, s: &Select, single: bool) -> Result<(SelectPlan, DataType)> {
         let session = self.session.ok_or_else(|| sql_err("0A000", "cannot use subquery here"))?;
-        let (plan, columns) = plan::select(Context { session, params: self.params, reusable: false, now: self.now, outer: Some(self) }, s, &[])?;
+        let cx = Context {
+            session,
+            params: self.params,
+            reusable: false,
+            now: self.now,
+            outer: Some(self),
+            ctes: self.ctes,
+            level: self.level + 1,
+            deepest: self.deepest,
+        };
+        let (plan, columns) = plan::select(cx, s, &[])?;
         if single && columns.len() != 1 {
             return Err(sql_err("42601", "subquery must return only one column"));
         }
@@ -844,7 +899,7 @@ impl<'a> Binder<'a> {
                 let (low, high) = (Box::new(low.0), Box::new(high.0));
                 (Bound::Between { expr: Box::new(e.0), low, high, not: *not }, BOOL)
             }
-            Expr::Case { .. } | Expr::Scalar(..) | Expr::Exists(_) | Expr::Quantified { .. } => self.bind_nested(e)?,
+            Expr::Case { .. } | Expr::Window { .. } | Expr::Scalar(..) | Expr::Exists(_) | Expr::Quantified { .. } => self.bind_nested(e)?,
             Expr::Call { name, args, star, distinct, pos } => at(self.call(name, args, *star, *distinct), *pos)?,
             Expr::Cast { expr, to, pos } => {
                 let e = self.bind(expr)?;
@@ -1189,7 +1244,7 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
             let arg = arg.as_ref().map(|a| eval(a, row, cx)).transpose()?;
             Cow::Owned(func(*f, &*eval(e, row, cx)?, arg.as_deref())?)
         }
-        Bound::Agg(_) => unreachable!("aggregates are replaced before evaluation"),
+        Bound::Agg(_) | Bound::Window(_) => unreachable!("aggregates are replaced before evaluation"),
         Bound::NextVal(s) => Cow::Owned(Value::BigInt(s.0.next()?)),
         Bound::SetVal(s, e, called) => Cow::Owned(match eval(e, row, cx)?.as_i64() {
             Some(n) => Value::BigInt(s.0.set(n, *called)?),
