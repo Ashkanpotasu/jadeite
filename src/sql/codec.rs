@@ -4,7 +4,8 @@
 //! kolejność co porównanie wartości (`memcomparable`):
 //! * liczby całkowite (każda szerokość): 8 bajtów big-endian z odwróconym bitem znaku,
 //! * `DOUBLE PRECISION`: bity IEEE 754, dla ujemnych odwrócone; `-0` = `0`, NaN na końcu,
-//! * `BOOLEAN`: 1 bajt,
+//! * `BOOLEAN`: 1 bajt; `UUID`: 16 bajtów; daty i czas: jak liczby całkowite,
+//! * `NUMERIC`: patrz `Numeric::push_key`,
 //! * tekst: bajty UTF-8 + `00` (tekst nie może zawierać znaku zero),
 //! * `BYTEA`: bajty, gdzie `00` → `00 FF`, na końcu `00 00`.
 //!
@@ -18,9 +19,17 @@
 //! Wszystkie liczby całkowite mają ten sam zapis, więc zmiana INTEGER → BIGINT nie wymaga
 //! przepisania tabeli. Liczba kolumn w wierszu pozwoli dodać kolumnę bez przepisania.
 //!
-//! Kolumny klucza nie są powtarzane w wartości – poza `DOUBLE`, którego klucz gubi znak zera.
+//! (daty i czas jak liczby całkowite, `UUID` 16 B, `NUMERIC`: patrz `Numeric::encode`)
+//!
+//! Kolumny klucza nie są powtarzane w wartości – poza `DOUBLE` i `NUMERIC`, których klucz gubi
+//! szczegóły (znak zera, końcowe zera: `1.0` i `1.00` to ten sam klucz).
+//!
+//! **Indeks** to osobne drzewo. Klucz: na kolumnę `01` + zakodowana wartość albo `02` dla NULL.
+//! W indeksie unikalnym bez NULL-i wartością wpisu jest klucz wiersza; w pozostałych klucz
+//! wiersza jest dopisany na końcu klucza, a wartość jest pusta.
 
-use super::catalog::Table;
+use super::catalog::{Index, Table};
+use super::numeric::Numeric;
 use super::types::{DataType, Value, int_value};
 use crate::error::{Error, Result};
 
@@ -28,7 +37,7 @@ const SIGN: u64 = 1 << 63;
 
 /// Czy z klucza da się odtworzyć dokładną wartość kolumny tego typu.
 pub fn key_is_lossless(t: DataType) -> bool {
-    t != DataType::Double
+    !matches!(t, DataType::Double | DataType::Numeric(_))
 }
 
 /// Dopisuje do klucza jedną wartość (nie NULL).
@@ -54,10 +63,70 @@ pub fn push_key(out: &mut Vec<u8>, v: &Value) {
             }
             out.extend([0, 0]);
         }
-        Value::SmallInt(_) | Value::Integer(_) | Value::BigInt(_) => {
-            out.extend((v.as_i64().unwrap_or_default() as u64 ^ SIGN).to_be_bytes());
+        Value::Uuid(u) => out.extend(u),
+        Value::Numeric(n) => n.push_key(out),
+        v => out.extend((integer(v) as u64 ^ SIGN).to_be_bytes()),
+    }
+}
+
+/// Wartości zapisywane jak liczby całkowite.
+fn integer(v: &Value) -> i64 {
+    match *v {
+        Value::Date(d) => d.into(),
+        Value::Time(t) | Value::Timestamp(t) | Value::Timestamptz(t) => t,
+        _ => v.as_i64().unwrap_or_default(),
+    }
+}
+
+/// Odwrotność [`integer`]: sprawdza też zakres typu.
+fn from_integer(n: i64, t: DataType) -> Result<Value> {
+    let v = match t {
+        DataType::Date => Value::Date(i32::try_from(n).map_err(|_| corrupt())?),
+        DataType::Time(_) => Value::Time(n),
+        DataType::Timestamp(_) => Value::Timestamp(n),
+        DataType::Timestamptz(_) => Value::Timestamptz(n),
+        _ => return int_value(n, t).map_err(|_| corrupt()),
+    };
+    v.validate().map_err(|_| corrupt())?;
+    Ok(v)
+}
+
+/// Dopisuje wartość z oznaczeniem NULL (indeksy, GROUP BY, DISTINCT). NULL jest po wszystkich.
+pub fn push_nullable(out: &mut Vec<u8>, v: &Value) {
+    match v {
+        Value::Null => out.push(2),
+        v => {
+            out.push(1);
+            push_key(out, v);
         }
     }
+}
+
+/// Wpis indeksu dla wiersza: (klucz, wartość).
+pub fn index_entry(ix: &Index, row: &[Value], row_key: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut key = Vec::with_capacity(32);
+    ix.columns.iter().for_each(|&c| push_nullable(&mut key, &row[c]));
+    if ix.unique && !ix.columns.iter().any(|&c| row[c].is_null()) {
+        return (key, row_key.to_vec());
+    }
+    key.extend(row_key);
+    (key, Vec::new())
+}
+
+/// Klucz wiersza, na który wskazuje wpis indeksu.
+pub fn index_target(t: &Table, ix: &Index, key: &[u8], value: Vec<u8>) -> Result<Vec<u8>> {
+    if !value.is_empty() {
+        return Ok(value);
+    }
+    let mut r = Reader(key);
+    for &c in &ix.columns {
+        match r.u8()? {
+            1 => drop(r.key_value(t.columns[c].ty)?),
+            2 => {}
+            _ => return Err(corrupt()),
+        }
+    }
+    Ok(r.0.to_vec())
 }
 
 /// Klucz wiersza (tabela z kluczem głównym).
@@ -97,8 +166,10 @@ pub fn encode_row(table: &Table, row: &[Value]) -> Vec<u8> {
                 put_varint(&mut out, b.len() as u64);
                 out.extend(b);
             }
+            Value::Uuid(u) => out.extend(u),
+            Value::Numeric(n) => n.encode(&mut out),
             v => {
-                let n = v.as_i64().unwrap_or_default();
+                let n = integer(v);
                 put_varint(&mut out, ((n << 1) ^ (n >> 63)) as u64);
             }
         }
@@ -176,12 +247,25 @@ impl<'a> Reader<'a> {
     fn key_value(&mut self, t: DataType) -> Result<Value> {
         match t {
             DataType::Boolean => self.bool().map(Value::Boolean),
-            DataType::SmallInt | DataType::Integer | DataType::BigInt => {
-                int_value((u64::from_be_bytes(self.array()?) ^ SIGN) as i64, t).map_err(|_| corrupt())
+            DataType::Uuid => self.array().map(Value::Uuid),
+            DataType::Numeric(_) => {
+                // dokładna wartość jest w wierszu; tu tylko przeskakujemy
+                let end = match self.u8()? {
+                    0 => 0xFF,
+                    1 => return Ok(Value::Null),
+                    2 => 0,
+                    _ => return Err(corrupt()),
+                };
+                self.bytes(4)?;
+                while self.u8()? != end {}
+                Ok(Value::Null)
             }
             DataType::Double => {
                 let bits = u64::from_be_bytes(self.array()?);
                 Ok(Value::Double(f64::from_bits(if bits & SIGN != 0 { bits & !SIGN } else { !bits })))
+            }
+            t if !t.is_string() && t != DataType::Bytea => {
+                from_integer((u64::from_be_bytes(self.array()?) ^ SIGN) as i64, t)
             }
             DataType::Text | DataType::Varchar(_) => {
                 String::from_utf8(self.until_zero()?.to_vec()).map(Value::Text).map_err(|_| corrupt())
@@ -197,21 +281,24 @@ impl<'a> Reader<'a> {
                     }
                 }
             }
+            _ => Err(corrupt()),
         }
     }
 
     fn row_value(&mut self, t: DataType) -> Result<Value> {
         match t {
             DataType::Boolean => self.bool().map(Value::Boolean),
-            DataType::SmallInt | DataType::Integer | DataType::BigInt => {
-                let z = self.varint()?;
-                int_value((z >> 1) as i64 ^ -((z & 1) as i64), t).map_err(|_| corrupt())
-            }
+            DataType::Uuid => self.array().map(Value::Uuid),
+            DataType::Numeric(_) => Numeric::decode(self).map(Value::Numeric),
             DataType::Double => Ok(Value::Double(f64::from_le_bytes(self.array()?))),
             DataType::Text | DataType::Varchar(_) => self.string().map(Value::Text),
             DataType::Bytea => {
                 let n = self.len()?;
                 Ok(Value::Bytea(self.bytes(n)?.to_vec()))
+            }
+            _ => {
+                let z = self.varint()?;
+                from_integer((z >> 1) as i64 ^ -((z & 1) as i64), t)
             }
         }
     }
@@ -246,6 +333,7 @@ pub fn decode_row(table: &Table, key: &[u8], value: &[u8]) -> Result<Vec<Value>>
 #[cfg(test)]
 mod tests {
     use super::super::catalog::{Column, Table};
+    use super::super::datetime::DAY;
     use super::super::types::compare;
     use super::*;
 
@@ -253,9 +341,9 @@ mod tests {
         let columns = types
             .iter()
             .enumerate()
-            .map(|(i, &ty)| Column { name: format!("c{i}"), ty, not_null: false, default: None })
+            .map(|(i, &ty)| Column { name: format!("c{i}"), ty, not_null: false, default: None, identity: None, sequence: None })
             .collect();
-        Table::new(1, 1, "t".into(), columns, primary_key, "t_pkey".into())
+        Table::new(1, 1, "t".into(), columns, primary_key, "t_pkey".into(), vec![], vec![])
     }
 
     /// Dla każdej pary wartości kolejność kluczy = kolejność wartości; odczyt daje to samo.
@@ -267,6 +355,10 @@ mod tests {
             .to_vec();
         let texts = ["", "a", "a\u{1}", "aa", "ab", "b", "z", "ą"].map(Value::from).to_vec();
         let bytes = [&[][..], &[0], &[0, 0], &[0, 1], &[0, 255], &[1], &[255], &[255, 0]].map(Value::from).to_vec();
+        let numerics = ["-1e30", "-10.5", "-10", "-0.001", "0", "0.00", "0.001", "9.99", "10", "10.0", "1e30"]
+            .map(|s| Value::Numeric(s.parse().unwrap()))
+            .to_vec();
+        let times = [-DAY, -1, 0, 1, DAY].map(Value::Timestamptz).to_vec();
         let bools = vec![Value::Boolean(false), Value::Boolean(true)];
         for (ty, vals) in [
             (DataType::BigInt, ints),
@@ -274,6 +366,8 @@ mod tests {
             (DataType::Text, texts),
             (DataType::Bytea, bytes),
             (DataType::Boolean, bools),
+            (DataType::Numeric(None), numerics),
+            (DataType::Timestamptz(6), times),
         ] {
             // druga kolumna sprawdza, że koniec pierwszej wartości nie miesza się z następną
             let t = table(&[ty, DataType::Integer], vec![0, 1]);
@@ -295,10 +389,11 @@ mod tests {
     #[test]
     fn rows_roundtrip_and_corruption_never_panics() {
         use DataType::*;
-        let t = table(&[Integer, Text, BigInt, Double, Boolean, Bytea, SmallInt, Text, Text], vec![7, 0]);
+        let t = table(&[Integer, Text, BigInt, Double, Boolean, Bytea, SmallInt, Text, Text, Numeric(None), Date, Uuid], vec![7, 0]);
         let row = vec![
             Value::Integer(-5), "zażółć".into(), i64::MIN.into(), Value::Double(-0.0), true.into(),
             vec![0u8, 1, 255].into(), Value::SmallInt(-1), "key".into(), Value::Null,
+            Value::Numeric("-123456789012.50".parse().unwrap()), Value::Date(-5), Value::Uuid([7; 16]),
         ];
         let (key, val) = (row_key(&t, &row), encode_row(&t, &row));
         assert_eq!(decode_row(&t, &key, &val).unwrap(), row);

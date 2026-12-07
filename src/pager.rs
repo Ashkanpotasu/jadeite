@@ -52,10 +52,11 @@ use crate::storage::Storage;
 use crate::wal::{self, FrameRef, WalWriter};
 
 const MAGIC: &[u8; 8] = b"JADEITE\0";
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 /// Najstarsza wersja, którą umiemy otworzyć. Wersja 3 nie miała katalogu SQL, a jego pola
 /// w nagłówku były zerami (= „brak tabel”), więc plik nie wymaga przebudowy: pierwszy
-/// zapis nagłówka podbija numer wersji.
+/// zapis nagłówka podbija numer wersji. Wersja 4 miała prostsze opisy tabel w katalogu
+/// (bez indeksów, CHECK i IDENTITY) – czytamy je dalej.
 const MIN_FORMAT_VERSION: u32 = 3;
 /// Checkpoint, gdy od poprzedniego przybyło tyle zatwierdzonych ramek (~4 MiB).
 const CHECKPOINT_FRAMES: u64 = 1000;
@@ -880,7 +881,7 @@ mod tests {
     use crate::storage::sim::SimDisk;
     use crate::{Db, Options};
 
-    /// Plik w formacie 3 (bez katalogu SQL) otwiera się i po zmianie schematu ma wersję 4.
+    /// Plik w formacie 3 (bez katalogu SQL) otwiera się i po zmianie schematu ma bieżącą wersję.
     #[test]
     fn format_3_files_are_upgraded_in_place() {
         let disk = SimDisk::new(2);
@@ -894,7 +895,7 @@ mod tests {
         db.put(b"k", b"v").unwrap();
         db.close().unwrap();
         let (_, mut buf) = version();
-        for (v, ok) in [(5, false), (2, false), (3, true)] {
+        for (v, ok) in [(FORMAT_VERSION + 1, false), (2, false), (3, true)] {
             put_u32(&mut buf, 16, v);
             seal(&mut buf, 0);
             disk.file(0).write_at(&buf, 0).unwrap();
@@ -905,7 +906,7 @@ mod tests {
         assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
         db.execute("CREATE TABLE t (id INT PRIMARY KEY)", &[]).unwrap();
         db.close().unwrap();
-        assert_eq!(version().0, 4);
+        assert_eq!(version().0, FORMAT_VERSION);
         let db = open();
         assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
         assert_eq!(db.execute("INSERT INTO t VALUES (1)", &[]).unwrap(), 1);

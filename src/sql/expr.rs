@@ -3,14 +3,19 @@
 //! [`eval`] liczy wynik dla konkretnego wiersza, z logiką trójwartościową NULL.
 
 use std::borrow::Cow;
+use std::cell::{OnceCell, RefCell};
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use super::ast::{BinOp, Expr, Name};
-use super::catalog::Table;
+use super::catalog::{Objects, Sequence, Table};
+use super::numeric::Numeric;
+use super::datetime::{self, DAY};
 use super::types::{DataType, Value, can_cast, cast, compare, int_value, out_of_range, parse_text};
 use crate::error::{Error, Result, sql_err, sql_err_at};
+use crate::pager::PageRead;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Bound {
     Const(Value),
     Column(usize),
@@ -30,25 +35,110 @@ pub enum Bound {
     In { expr: Box<Bound>, list: Vec<Bound>, not: bool },
     Between { expr: Box<Bound>, low: Box<Bound>, high: Box<Bound>, not: bool },
     Cast { expr: Box<Bound>, to: DataType, explicit: bool },
+    Coalesce(Vec<Bound>),
+    NullIf(Box<Bound>, Box<Bound>),
+    Func(Func, Box<Bound>, Option<Box<Bound>>),
+    /// Wynik agregatu o tym numerze (zastępowany przez [`Bound::over_groups`]).
+    Agg(usize),
+    NextVal(SequenceRef),
+    /// `setval(sekwencja, wartość, czy_już_wydana)`
+    SetVal(SequenceRef, Box<Bound>, bool),
+    RandomUuid,
+}
+
+#[derive(Debug, Clone)]
+pub struct SequenceRef(Arc<Sequence>);
+
+impl PartialEq for SequenceRef {
+    fn eq(&self, o: &SequenceRef) -> bool {
+        Arc::ptr_eq(&self.0, &o.0)
+    }
+}
+
+/// Proste funkcje: NULL w argumencie daje NULL.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Func {
+    Lower,
+    Upper,
+    Length,
+    Abs,
+    Round,
+}
+
+/// Agregat: funkcja, argument (brak dla `count(*)`) i czy liczyć tylko różne wartości.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Aggregate {
+    pub kind: AggKind,
+    pub arg: Option<Bound>,
+    pub distinct: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AggKind {
+    Count,
+    /// Suma z typem wyniku.
+    Sum(DataType),
+    Avg(DataType),
+    Min,
+    Max,
+    BoolAnd,
+    BoolOr,
 }
 
 impl Bound {
-    /// Wyrażenie bez kolumn ma jedną wartość dla wszystkich wierszy.
+    fn children_mut(&mut self) -> Vec<&mut Bound> {
+        match self {
+            Bound::Const(_) | Bound::Column(_) | Bound::Agg(_) | Bound::NextVal(_) | Bound::RandomUuid => vec![],
+            Bound::And(l) | Bound::Or(l) | Bound::Coalesce(l) => l.iter_mut().collect(),
+            Bound::Not(e) | Bound::Neg(_, e) | Bound::SetVal(_, e, _) => vec![e],
+            Bound::IsNull { expr, .. } | Bound::IsBool { expr, .. } | Bound::Cast { expr, .. } => vec![expr],
+            Bound::Func(_, e, arg) => std::iter::once(&mut **e).chain(arg.as_deref_mut()).collect(),
+            Bound::Compare(_, l, r) | Bound::Math(_, _, l, r) | Bound::Concat(l, r) | Bound::NullIf(l, r) => vec![l, r],
+            Bound::Distinct { left, right, .. } => vec![left, right],
+            Bound::Like { expr, pattern, escape, .. } => {
+                [&mut **expr, &mut **pattern].into_iter().chain(escape.as_deref_mut()).collect()
+            }
+            Bound::In { expr, list, .. } => std::iter::once(&mut **expr).chain(list).collect(),
+            Bound::Between { expr, low, high, .. } => vec![expr, low, high],
+        }
+    }
+
+    /// Wyrażenie bez kolumn (i bez efektów ubocznych) ma jedną wartość dla wszystkich wierszy.
     pub fn is_const(&self) -> bool {
         match self {
+            Bound::Column(_) | Bound::Agg(_) | Bound::NextVal(_) | Bound::SetVal(..) | Bound::RandomUuid => false,
             Bound::Const(_) => true,
-            Bound::Column(_) => false,
-            Bound::And(l) | Bound::Or(l) => l.iter().all(Bound::is_const),
-            Bound::Not(e) | Bound::Neg(_, e) => e.is_const(),
-            Bound::IsNull { expr, .. } | Bound::IsBool { expr, .. } | Bound::Cast { expr, .. } => expr.is_const(),
-            Bound::Compare(_, l, r) | Bound::Math(_, _, l, r) | Bound::Concat(l, r) => l.is_const() && r.is_const(),
-            Bound::Distinct { left, right, .. } => left.is_const() && right.is_const(),
-            Bound::Like { expr, pattern, escape, .. } => {
-                expr.is_const() && pattern.is_const() && escape.as_ref().is_none_or(|e| e.is_const())
-            }
-            Bound::In { expr, list, .. } => expr.is_const() && list.iter().all(Bound::is_const),
-            Bound::Between { expr, low, high, .. } => expr.is_const() && low.is_const() && high.is_const(),
+            e => e.clone().children_mut().iter().all(|c| c.is_const()),
         }
+    }
+
+    /// Zamienia wyrażenie nad wierszami tabeli na wyrażenie nad wynikiem grupowania:
+    /// `keys` to kolumny 0.., agregaty są zaraz za nimi. `Err(c)` = kolumna `c` spoza GROUP BY.
+    pub fn over_groups(&mut self, keys: &[Bound]) -> std::result::Result<(), usize> {
+        if let Some(i) = keys.iter().position(|k| k == self) {
+            *self = Bound::Column(i);
+            return Ok(());
+        }
+        match self {
+            Bound::Column(c) => Err(*c),
+            Bound::Agg(i) => {
+                *self = Bound::Column(keys.len() + *i);
+                Ok(())
+            }
+            e => e.children_mut().into_iter().try_for_each(|c| c.over_groups(keys)),
+        }
+    }
+
+    pub fn has_aggregate(&self) -> bool {
+        matches!(self, Bound::Agg(_)) || self.clone().children_mut().iter().any(|c| c.has_aggregate())
+    }
+
+    /// Numery użytych kolumn.
+    pub fn columns(&self, out: &mut Vec<usize>) {
+        if let Bound::Column(c) = self {
+            out.push(*c);
+        }
+        self.clone().children_mut().iter().for_each(|c| c.columns(out));
     }
 }
 
@@ -57,9 +147,6 @@ impl Bound {
 pub enum Ty {
     /// Literał `'...'` lub NULL – przyjmie typ z kontekstu.
     Unknown,
-    /// Literał ułamkowy lub większy niż BIGINT. W PostgreSQL to `numeric`; dopóki go nie
-    /// mamy, taki literał działa tylko tam, gdzie i tak zostałby zamieniony na DOUBLE.
-    Numeric,
     Is(DataType),
 }
 
@@ -67,17 +154,12 @@ impl Ty {
     fn name(self) -> &'static str {
         match self {
             Ty::Unknown => "unknown",
-            Ty::Numeric => "numeric",
             Ty::Is(t) => t.base_name(),
         }
     }
 }
 
 pub type Typed = (Bound, Ty);
-
-fn no_numeric() -> Error {
-    sql_err("0A000", "type \"numeric\" is not supported yet; cast the literal to double precision")
-}
 
 fn no_operator(op: &str, l: Ty, r: Ty) -> Error {
     sql_err("42883", format!("operator does not exist: {} {op} {}", l.name(), r.name()))
@@ -88,9 +170,6 @@ fn coerce((e, ty): Typed, t: DataType) -> Result<Typed> {
     match (e, ty) {
         (Bound::Const(Value::Text(s)), Ty::Unknown) => Ok((Bound::Const(parse_text(&s, t)?), Ty::Is(t))),
         (e, Ty::Unknown) => Ok((e, Ty::Is(t))), // NULL
-        (Bound::Const(Value::Text(s)), Ty::Numeric) if t == DataType::Double => {
-            Ok((Bound::Const(parse_text(&s, t)?), Ty::Is(t)))
-        }
         other => Ok(other),
     }
 }
@@ -99,8 +178,9 @@ fn coerce((e, ty): Typed, t: DataType) -> Result<Typed> {
 fn unify(l: Typed, r: Typed) -> Result<(Typed, Typed)> {
     match (l.1, r.1) {
         (Ty::Unknown, Ty::Unknown) => Ok((coerce(l, DataType::Text)?, coerce(r, DataType::Text)?)),
-        (Ty::Unknown | Ty::Numeric, Ty::Is(t)) => Ok((coerce(l, t)?, r)),
-        (Ty::Is(t), Ty::Unknown | Ty::Numeric) => Ok((l, coerce(r, t)?)),
+        // `general`: porównanie z kolumną VARCHAR(5) nie ogranicza długości literału
+        (Ty::Unknown, Ty::Is(t)) => Ok((coerce(l, t.general())?, r)),
+        (Ty::Is(t), Ty::Unknown) => Ok((l, coerce(r, t.general())?)),
         _ => Ok((l, r)),
     }
 }
@@ -111,8 +191,6 @@ fn comparable(op: &str, l: Typed, r: Typed) -> Result<(Typed, Typed)> {
     let (l, r) = unify(l, r)?;
     match (l.1, r.1) {
         (Ty::Is(a), Ty::Is(b)) if a.comparable(b) => Ok((l, r)),
-        (Ty::Numeric, Ty::Is(t)) | (Ty::Is(t), Ty::Numeric) if !t.is_number() => Err(no_operator(op, before.0, before.1)),
-        (Ty::Numeric, _) | (_, Ty::Numeric) => Err(no_numeric()),
         _ => Err(no_operator(op, before.0, before.1)),
     }
 }
@@ -122,15 +200,248 @@ fn at<T>(r: Result<T>, pos: usize) -> Result<T> {
     r.map_err(|e| e.or_at(pos))
 }
 
+/// Wspólny typ kilku argumentów (COALESCE): najszersza liczba, tekst albo najdokładniejszy czas.
+fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType)> {
+    let rank = |t: DataType| match t {
+        DataType::SmallInt | DataType::Date => 1,
+        DataType::Integer | DataType::Timestamp(_) => 2,
+        DataType::BigInt | DataType::Timestamptz(_) => 3,
+        DataType::Numeric(_) => 4,
+        DataType::Double => 5,
+        _ => 0,
+    };
+    let mut common: Option<DataType> = None;
+    for (_, ty) in &args {
+        let Ty::Is(t) = *ty else { continue };
+        common = match common {
+            None => Some(t),
+            Some(c) if c == t => Some(c),
+            Some(c) if !c.comparable(t) => {
+                let msg = format!("{what} types {} and {} cannot be matched", c.base_name(), t.base_name());
+                return Err(sql_err("42804", msg));
+            }
+            Some(c) => Some(if rank(t) > rank(c) { t.general() } else { c.general() }),
+        };
+    }
+    let t = common.unwrap_or(DataType::Text);
+    let mut out = Vec::with_capacity(args.len());
+    for a in args {
+        let (e, ty) = coerce(a, t)?;
+        out.push(if ty == Ty::Is(t) { e } else { Bound::Cast { expr: Box::new(e), to: t, explicit: false } });
+    }
+    Ok((out, t))
+}
+
+/// Dostęp do sekwencji podczas analizy instrukcji w transakcji piszącej.
+pub struct Sequences<'a> {
+    pager: RefCell<&'a mut (dyn PageRead + 'a)>,
+    objects: &'a Objects,
+    private: bool,
+    used: RefCell<Vec<Arc<Sequence>>>,
+}
+
+impl<'a> Sequences<'a> {
+    pub fn new(pager: &'a mut (dyn PageRead + 'a), objects: &'a Objects, private: bool) -> Sequences<'a> {
+        Sequences { pager: RefCell::new(pager), objects, private, used: RefCell::default() }
+    }
+
+    /// Sekwencje użyte w instrukcji – po jej wykonaniu trzeba zapisać ich stan.
+    pub fn into_used(self) -> Vec<Arc<Sequence>> {
+        self.used.into_inner()
+    }
+}
+
+/// Wyszukiwanie sekwencji po nazwie. Osobny trait ukrywa przed [`Binder`] czas życia pożyczki
+/// pagera – inaczej kompilator uznałby ją za trwającą tak długo, jak samo [`Sequences`].
+pub trait FindSequence {
+    fn find(&self, name: &str) -> Result<SequenceRef>;
+}
+
+impl FindSequence for Sequences<'_> {
+    fn find(&self, name: &str) -> Result<SequenceRef> {
+        let s = self.objects.sequence(&mut **self.pager.borrow_mut(), self.private, name)?;
+        let s = s.ok_or_else(|| sql_err("42P01", format!("relation \"{name}\" does not exist")))?;
+        let mut used = self.used.borrow_mut();
+        if !used.iter().any(|u| Arc::ptr_eq(u, &s)) {
+            used.push(s.clone());
+        }
+        Ok(SequenceRef(s))
+    }
+}
+
+/// Nazwa sekwencji z tekstu: `'Moja_Seq'` → `moja_seq`, `'"Moja_Seq"'` bez zmian, opcjonalne `public.`.
+fn sequence_name(s: &str) -> String {
+    let s = s.trim();
+    let s = s.strip_prefix("public.").unwrap_or(s);
+    match s.strip_prefix('"').and_then(|q| q.strip_suffix('"')) {
+        Some(q) => q.replace("\"\"", "\""),
+        None => s.to_ascii_lowercase(),
+    }
+}
+
 /// Analizuje wyrażenia w kontekście jednej tabeli (albo żadnej) i parametrów zapytania.
 pub struct Binder<'a> {
     pub table: Option<&'a Table>,
     /// Nazwa, pod którą tabela jest widoczna (alias albo jej nazwa).
     pub visible: &'a str,
     pub params: &'a [Value],
+    /// Początek transakcji w mikrosekundach – wynik `now()`. Pusty = odczytać zegar przy
+    /// pierwszym użyciu (odczyt przy każdym zapytaniu był widoczny w benchmarku).
+    pub now: &'a OnceCell<i64>,
+    /// `None` poza transakcją piszącą.
+    pub sequences: Option<&'a (dyn FindSequence + 'a)>,
+    /// Tu zbierane są agregaty; `None`, gdy są niedozwolone.
+    pub aggregates: Option<&'a RefCell<Vec<Aggregate>>>,
 }
 
-impl Binder<'_> {
+impl<'a> Binder<'a> {
+    /// Analiza bez tabeli (wartości INSERT, DEFAULT, LIMIT).
+    pub fn plain(params: &'a [Value], now: &'a OnceCell<i64>, sequences: Option<&'a (dyn FindSequence + 'a)>) -> Binder<'a> {
+        Binder { table: None, visible: "", params, now, sequences, aggregates: None }
+    }
+
+    fn sequence(&self, name: &str, func: &str) -> Result<SequenceRef> {
+        let s = self.sequences.ok_or_else(|| {
+            sql_err("25006", format!("cannot execute {func}() in a read-only transaction"))
+        })?;
+        s.find(name)
+    }
+
+    /// Następna wartość sekwencji należącej do kolumny.
+    pub fn next_value(&self, sequence: &str, ty: DataType) -> Result<Bound> {
+        let next = Box::new(Bound::NextVal(self.sequence(sequence, "nextval")?));
+        Ok(Bound::Cast { expr: next, to: ty, explicit: false })
+    }
+
+    fn call(&self, name: &str, args: &[Expr], star: bool, distinct: bool) -> Result<Typed> {
+        if let "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every" = name {
+            return self.aggregate(name, args, star, distinct);
+        }
+        if star || distinct {
+            return Err(sql_err("42809", format!("{name} is not an aggregate function")));
+        }
+        let mut bound = args.iter().map(|a| self.bind(a)).collect::<Result<Vec<_>>>()?;
+        let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
+        let missing = format!("function {name}({}) does not exist or is not supported", types.join(", "));
+        let missing = || sql_err("42883", missing.clone());
+        let started = || *self.now.get_or_init(super::now);
+        let now = |v: Value, t| Ok((Bound::Const(v), Ty::Is(t)));
+        match (name, bound.len()) {
+            ("now" | "transaction_timestamp" | "current_timestamp", 0) => {
+                now(Value::Timestamptz(started()), DataType::Timestamptz(6))
+            }
+            ("localtimestamp", 0) => now(Value::Timestamp(started()), DataType::Timestamp(6)),
+            ("current_date", 0) => now(Value::Date(started().div_euclid(DAY) as i32), DataType::Date),
+            ("gen_random_uuid", 0) => Ok((Bound::RandomUuid, Ty::Is(DataType::Uuid))),
+            ("coalesce", 1..) => {
+                let (list, t) = common_type(bound, "COALESCE")?;
+                Ok((Bound::Coalesce(list), Ty::Is(t)))
+            }
+            ("nullif", 2) => {
+                let r = bound.remove(1);
+                let (l, r) = comparable("=", bound.remove(0), r)?;
+                Ok((Bound::NullIf(Box::new(l.0), Box::new(r.0)), l.1))
+            }
+            ("lower" | "upper" | "length" | "char_length" | "character_length", 1) => {
+                let (e, t) = output(bound.remove(0))?;
+                if !t.is_string() {
+                    return Err(missing());
+                }
+                let (f, t) = match name {
+                    "lower" => (Func::Lower, DataType::Text),
+                    "upper" => (Func::Upper, DataType::Text),
+                    _ => (Func::Length, DataType::Integer),
+                };
+                Ok((Bound::Func(f, Box::new(e), None), Ty::Is(t)))
+            }
+            ("abs", 1) => match bound.remove(0) {
+                (e, Ty::Is(t)) if t.is_number() => Ok((Bound::Func(Func::Abs, Box::new(e), None), Ty::Is(t.general()))),
+                _ => Err(missing()),
+            },
+            ("round", 1 | 2) => {
+                let digits = if bound.len() == 2 { Some(coerce(bound.remove(1), DataType::Integer)?) } else { None };
+                let (e, t) = match bound.remove(0) {
+                    (e, Ty::Is(t)) if t.is_number() => (e, t),
+                    _ => return Err(missing()),
+                };
+                let numeric = DataType::Numeric(None);
+                let cast = |to| Box::new(Bound::Cast { expr: Box::new(e.clone()), to, explicit: false });
+                match digits {
+                    None if t.general() == numeric => Ok((Bound::Func(Func::Round, Box::new(e), None), Ty::Is(numeric))),
+                    None => Ok((Bound::Func(Func::Round, cast(DataType::Double), None), Ty::Is(DataType::Double))),
+                    // jak w PostgreSQL: round(x, n) tylko dla NUMERIC i liczb całkowitych
+                    Some((d, Ty::Is(DataType::Integer | DataType::SmallInt))) if t != DataType::Double => {
+                        Ok((Bound::Func(Func::Round, cast(numeric), Some(Box::new(d))), Ty::Is(numeric)))
+                    }
+                    _ => Err(missing()),
+                }
+            }
+            ("nextval" | "setval", n) if n == 1 && name == "nextval" || (n == 2 || n == 3) && name == "setval" => {
+                let Bound::Const(Value::Text(seq)) = &bound[0].0 else {
+                    return Err(sql_err("0A000", format!("{name}() supports only a constant sequence name")));
+                };
+                let seq = self.sequence(&sequence_name(seq), name)?;
+                let big = Ty::Is(DataType::BigInt);
+                if n == 1 {
+                    return Ok((Bound::NextVal(seq), big));
+                }
+                let called = match bound.get(2) {
+                    None | Some((Bound::Const(Value::Boolean(true)), _)) => true,
+                    Some((Bound::Const(Value::Boolean(false)), _)) => false,
+                    _ => return Err(sql_err("0A000", "setval() supports only a constant is_called argument")),
+                };
+                match coerce(bound.remove(1), DataType::BigInt)? {
+                    (e, Ty::Is(t)) if t.is_int() => Ok((Bound::SetVal(seq, Box::new(e), called), big)),
+                    _ => Err(missing()),
+                }
+            }
+            _ => Err(missing()),
+        }
+    }
+
+    fn aggregate(&self, name: &str, args: &[Expr], star: bool, distinct: bool) -> Result<Typed> {
+        let list = self.aggregates.ok_or_else(|| {
+            sql_err("42803", "aggregate functions are not allowed here (WHERE, GROUP BY, values or inside another aggregate)")
+        })?;
+        let inner = Binder { aggregates: None, ..*self };
+        let (arg, ty) = match args {
+            [] if star && name == "count" => (None, DataType::BigInt),
+            [a] => {
+                let (e, t) = inner.output(a)?;
+                (Some(e), t)
+            }
+            _ => return Err(sql_err("42883", format!("function {name} with these arguments does not exist"))),
+        };
+        let missing = || sql_err("42883", format!("function {name}({}) does not exist", ty.base_name()));
+        let exact = DataType::Numeric(None);
+        let (kind, result) = match name {
+            "count" => (AggKind::Count, DataType::BigInt),
+            "sum" | "avg" if ty.is_number() => {
+                let t = match ty {
+                    DataType::Double => DataType::Double,
+                    DataType::SmallInt | DataType::Integer if name == "sum" => DataType::BigInt,
+                    _ => exact,
+                };
+                (if name == "sum" { AggKind::Sum(t) } else { AggKind::Avg(t) }, t)
+            }
+            // BOOLEAN nie ma min/max także w PostgreSQL (są bool_and i bool_or)
+            "min" | "max" if !matches!(ty, DataType::Boolean | DataType::Uuid | DataType::Bytea) => {
+                let t = if ty.is_string() { DataType::Text } else { ty };
+                (if name == "min" { AggKind::Min } else { AggKind::Max }, t)
+            }
+            "bool_and" | "every" if ty == DataType::Boolean => (AggKind::BoolAnd, ty),
+            "bool_or" if ty == DataType::Boolean => (AggKind::BoolOr, ty),
+            _ => return Err(missing()),
+        };
+        let agg = Aggregate { kind, arg, distinct };
+        let mut list = list.borrow_mut();
+        let i = list.iter().position(|a| *a == agg).unwrap_or_else(|| {
+            list.push(agg);
+            list.len() - 1
+        });
+        Ok((Bound::Agg(i), Ty::Is(result)))
+    }
+
     pub fn check_qualifier(&self, q: &Name) -> Result<()> {
         if self.table.is_some() && self.visible == q.text {
             return Ok(());
@@ -167,7 +478,10 @@ impl Binder<'_> {
                     Ok(n) => (Bound::Const(Value::Integer(n)), Ty::Is(DataType::Integer)),
                     Err(_) => (Bound::Const(Value::BigInt(n)), Ty::Is(DataType::BigInt)),
                 },
-                Err(_) => (Bound::Const(Value::Text(n.clone())), Ty::Numeric),
+                Err(_) => {
+                    let t = DataType::Numeric(None);
+                    (Bound::Const(parse_text(n, t)?), Ty::Is(t))
+                }
             },
             Expr::Param(i) => {
                 let v = self.params.get(*i).ok_or_else(|| sql_err("42P02", format!("there is no parameter ${}", i + 1)))?;
@@ -236,6 +550,7 @@ impl Binder<'_> {
                 let (low, high) = (Box::new(low.0), Box::new(high.0));
                 (Bound::Between { expr: Box::new(e.0), low, high, not: *not }, BOOL)
             }
+            Expr::Call { name, args, star, distinct, pos } => at(self.call(name, args, *star, *distinct), *pos)?,
             Expr::Cast { expr, to, pos } => {
                 let e = self.bind(expr)?;
                 let (e, ty) = match e.1 {
@@ -251,7 +566,7 @@ impl Binder<'_> {
                         let msg = format!("cannot cast type {} to {}", from.base_name(), to.base_name());
                         return Err(sql_err_at("42846", msg, *pos));
                     }
-                    _ => return Err(no_numeric().or_at(*pos)),
+                    Ty::Unknown => unreachable!("coerce gives every literal a type"),
                 }
             }
         })
@@ -260,9 +575,8 @@ impl Binder<'_> {
     /// Argument jednoargumentowego `+` lub `-`.
     fn sign(&self, e: &Expr, op: &str, pos: usize) -> Result<(Bound, DataType)> {
         match self.bind(e)? {
-            (e, Ty::Is(t)) if t.is_number() => Ok((e, t)),
+            (e, Ty::Is(t)) if t.is_number() => Ok((e, t.general())),
             (_, Ty::Unknown) => Err(sql_err_at("42725", format!("operator is not unique: {op} unknown"), pos)),
-            (_, Ty::Numeric) => Err(no_numeric().or_at(pos)),
             (_, t) => Err(sql_err_at("42883", format!("operator does not exist: {op} {}", t.name()), pos)),
         }
     }
@@ -294,7 +608,7 @@ impl Binder<'_> {
                 "42804",
                 format!("column \"{column}\" is of type {} but expression is of type {}", ty.base_name(), from.base_name()),
             )),
-            _ => Err(no_numeric()),
+            (_, Ty::Unknown) => unreachable!("coerce gives every literal a type"),
         }
     }
 }
@@ -303,7 +617,6 @@ pub fn output(e: Typed) -> Result<(Bound, DataType)> {
     match e.1 {
         Ty::Is(t) => Ok((e.0, t)),
         Ty::Unknown => Ok((coerce(e, DataType::Text)?.0, DataType::Text)),
-        Ty::Numeric => Err(no_numeric()),
     }
 }
 
@@ -338,16 +651,20 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
                 return Err(sql_err("42725", msg));
             }
             let (l, r) = unify(l, r)?;
-            let (a, b) = match (l.1, r.1) {
-                (Ty::Is(a), Ty::Is(b)) if a.is_number() && b.is_number() => (a, b),
-                (Ty::Numeric, t) | (t, Ty::Numeric) if !matches!(t, Ty::Is(t) if !t.is_number()) => {
-                    return Err(no_numeric());
-                }
-                _ => return Err(missing()),
-            };
+            let (Ty::Is(a), Ty::Is(b)) = (l.1, r.1) else { return Err(missing()) };
             let t = match (a, b) {
+                (DataType::Date, DataType::Date) if op == BinOp::Sub => DataType::Integer,
+                (DataType::Date, DataType::Integer | DataType::SmallInt) if matches!(op, BinOp::Add | BinOp::Sub) => {
+                    DataType::Date
+                }
+                (DataType::Integer | DataType::SmallInt, DataType::Date) if op == BinOp::Add => DataType::Date,
+                (a, b) if a.is_moment() && b.is_moment() && op == BinOp::Sub => {
+                    return Err(sql_err("0A000", "type \"interval\" is not supported yet"));
+                }
+                (a, b) if !a.is_number() || !b.is_number() => return Err(missing()),
                 (DataType::Double, _) | (_, DataType::Double) if op == BinOp::Mod => return Err(missing()),
                 (DataType::Double, _) | (_, DataType::Double) => DataType::Double,
+                (DataType::Numeric(_), _) | (_, DataType::Numeric(_)) => DataType::Numeric(None),
                 (DataType::BigInt, _) | (_, DataType::BigInt) => DataType::BigInt,
                 (DataType::Integer, _) | (_, DataType::Integer) => DataType::Integer,
                 _ => DataType::SmallInt,
@@ -477,6 +794,7 @@ pub fn eval<'a>(e: &'a Bound, row: &'a [Value]) -> Result<Val<'a>> {
             let v = eval(e, row)?;
             Cow::Owned(match (&*v, v.as_i64()) {
                 (Value::Double(d), _) => Value::Double(-d),
+                (Value::Numeric(n), _) => Value::Numeric(n.clone().neg()),
                 (_, Some(n)) => int_value(n.checked_neg().ok_or_else(|| out_of_range(*t))?, *t)?,
                 _ => Value::Null,
             })
@@ -488,10 +806,126 @@ pub fn eval<'a>(e: &'a Bound, row: &'a [Value]) -> Result<Val<'a>> {
             }
             Cow::Owned(match (l.as_i64(), r.as_i64()) {
                 (Some(a), Some(b)) if t.is_int() => int_math(*op, *t, a, b)?,
-                _ => float_math(*op, l.as_f64().unwrap_or(f64::NAN), r.as_f64().unwrap_or(f64::NAN))?,
+                _ if *t == DataType::Double => {
+                    float_math(*op, l.as_f64().unwrap_or(f64::NAN), r.as_f64().unwrap_or(f64::NAN))?
+                }
+                _ => exact_math(*op, &l, &r)?,
             })
         }
+        e => eval_rare(e, row)?,
     })
+}
+
+/// Rzadsze wyrażenia. Osobno, żeby nie powiększać ramki stosu rekurencyjnego `eval`.
+#[inline(never)]
+fn eval_rare<'a>(e: &'a Bound, row: &'a [Value]) -> Result<Val<'a>> {
+    Ok(match e {
+        Bound::Coalesce(list) => {
+            for e in list {
+                let v = eval(e, row)?;
+                if !v.is_null() {
+                    return Ok(v);
+                }
+            }
+            Cow::Owned(Value::Null)
+        }
+        Bound::NullIf(l, r) => {
+            let l = eval(l, row)?;
+            if cmp(&l, &*eval(r, row)?) == Some(Ordering::Equal) { Cow::Owned(Value::Null) } else { l }
+        }
+        Bound::Func(f, e, arg) => {
+            let arg = arg.as_ref().map(|a| eval(a, row)).transpose()?;
+            Cow::Owned(func(*f, &*eval(e, row)?, arg.as_deref())?)
+        }
+        Bound::Agg(_) => unreachable!("aggregates are replaced before evaluation"),
+        Bound::NextVal(s) => Cow::Owned(Value::BigInt(s.0.next()?)),
+        Bound::SetVal(s, e, called) => Cow::Owned(match eval(e, row)?.as_i64() {
+            Some(n) => Value::BigInt(s.0.set(n, *called)?),
+            None => Value::Null,
+        }),
+        Bound::RandomUuid => Cow::Owned(Value::Uuid(random_uuid()?)),
+        _ => unreachable!("handled in eval"),
+    })
+}
+
+/// Losowy UUID w wersji 4.
+fn random_uuid() -> Result<[u8; 16]> {
+    let mut u = [0; 16];
+    getrandom::fill(&mut u).map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+    u[6] = u[6] & 0x0F | 0x40;
+    u[8] = u[8] & 0x3F | 0x80;
+    Ok(u)
+}
+
+fn func(f: Func, v: &Value, arg: Option<&Value>) -> Result<Value> {
+    Ok(match (f, v) {
+        (_, Value::Null) => Value::Null,
+        (Func::Lower, Value::Text(s)) => Value::Text(s.chars().map(lower).collect()),
+        (Func::Upper, Value::Text(s)) => Value::Text(s.chars().map(|c| single(c, c.to_uppercase())).collect()),
+        (Func::Length, Value::Text(s)) => Value::Integer(s.chars().count() as i32),
+        (Func::Abs, Value::Double(d)) => Value::Double(d.abs()),
+        (Func::Abs, Value::Numeric(n)) => Value::Numeric(n.clone().abs()),
+        (Func::Abs, v) => {
+            let t = v.data_type().unwrap_or(DataType::BigInt);
+            int_value(v.as_i64().unwrap_or_default().checked_abs().ok_or_else(|| out_of_range(t))?, t)?
+        }
+        (Func::Round, Value::Double(d)) => Value::Double(d.round_ties_even()),
+        (Func::Round, Value::Numeric(n)) => match arg.map(|a| a.as_i64()) {
+            Some(None) => Value::Null,
+            None => Value::Numeric(n.round(0)?),
+            Some(Some(d)) if d >= 0 => Value::Numeric(n.round(d.min(1000) as usize)?),
+            // round(1234, -2) = 1200
+            Some(Some(d)) => {
+                if d < -131_000 {
+                    return Ok(Value::Numeric(Numeric::default())); // więcej cyfr niż mieści NUMERIC
+                }
+                let unit: Numeric = format!("1e{}", -d).parse()?;
+                let rest = n.rem(&unit).unwrap_or_else(|| Ok(Numeric::default()))?;
+                let down = n.sub(&rest)?;
+                let half_up = rest.clone().abs().mul(&2i64.into())? >= unit;
+                Value::Numeric(match (half_up, n.is_negative()) {
+                    (false, _) => down,
+                    (true, false) => down.add(&unit)?,
+                    (true, true) => down.sub(&unit)?,
+                }.round(0)?)
+            }
+        },
+        _ => Value::Null,
+    })
+}
+
+/// Zamiana wielkości liter znak po znaku (jak `C.UTF-8`): `ß` zostaje, nie staje się `SS`.
+fn single(c: char, mut mapped: impl Iterator<Item = char>) -> char {
+    match (mapped.next(), mapped.next()) {
+        (Some(m), None) => m,
+        _ => c,
+    }
+}
+
+fn lower(c: char) -> char {
+    single(c, c.to_lowercase())
+}
+
+/// Działania na datach i NUMERIC.
+#[inline(never)]
+fn exact_math(op: BinOp, l: &Value, r: &Value) -> Result<Value> {
+    if let (Value::Date(a), Value::Date(b)) = (l, r) {
+        return Ok(Value::Integer(a - b));
+    }
+    if let (Value::Date(d), n) | (n, Value::Date(d)) = (l, r) {
+        let n = n.as_i64().unwrap_or_default();
+        let days = i64::from(*d) + if op == BinOp::Sub { -n } else { n };
+        return Ok(Value::Date(datetime::check_date(days)?));
+    }
+    let (a, b) = (l.as_numeric().unwrap_or_default(), r.as_numeric().unwrap_or_default());
+    let zero = || sql_err("22012", "division by zero");
+    Ok(Value::Numeric(match op {
+        BinOp::Add => a.add(&b)?,
+        BinOp::Sub => a.sub(&b)?,
+        BinOp::Mul => a.mul(&b)?,
+        BinOp::Div => a.div(&b).ok_or_else(zero)??,
+        _ => a.rem(&b).ok_or_else(zero)??,
+    }))
 }
 
 fn int_math(op: BinOp, t: DataType, a: i64, b: i64) -> Result<Value> {
@@ -537,13 +971,7 @@ fn like(s: &str, pattern: &str, escape: Option<char>, ci: bool) -> Result<bool> 
         One,
         Char(char),
     }
-    let fold = |c: char| {
-        let mut low = c.to_lowercase();
-        match (ci, low.next(), low.next()) {
-            (true, Some(l), None) => l,
-            _ => c,
-        }
-    };
+    let fold = |c: char| if ci { lower(c) } else { c };
     let mut pat = Vec::with_capacity(pattern.len());
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {

@@ -193,6 +193,23 @@ fn main() -> jadeite::Result<()> {
     }
     tx.commit()?;
     rate("SQL update po kluczu (1 tx)", 200_000, t);
+    let t = Instant::now();
+    assert_eq!(db.query("SELECT id % 100, count(*), sum(id) FROM t GROUP BY id % 100", &[])?.count(), 100);
+    rate("SQL GROUP BY (100 grup)", N, t);
+    // losowe wartości z indeksem UNIQUE, jak e-mail lub UUID
+    db.execute("CREATE TABLE u (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, k BIGINT UNIQUE)", &[])?;
+    let t = Instant::now();
+    let mut tx = db.begin()?;
+    for &k in &keys {
+        tx.execute("INSERT INTO u (k) VALUES ($1)", &[(k as i64).into()])?;
+    }
+    tx.commit()?;
+    rate("SQL insert: IDENTITY + UNIQUE (1 tx)", N, t);
+    let t = Instant::now();
+    for &k in &keys {
+        assert_eq!(db.query("SELECT id FROM u WHERE k = $1", &[(k as i64).into()])?.count(), 1);
+    }
+    rate("SQL select przez indeks", N, t);
     drop(db);
     remove(&p);
 

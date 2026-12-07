@@ -156,8 +156,9 @@ fn sql_script() -> Vec<String> {
     };
     let big = format!("INSERT INTO b VALUES (5000, '{}')", "y".repeat(9000));
     vec![
-        "CREATE TABLE a (id INT PRIMARY KEY, v TEXT)".into(),
+        "CREATE TABLE a (id INT PRIMARY KEY, v TEXT, s INT GENERATED ALWAYS AS IDENTITY UNIQUE)".into(),
         insert("a", 0, 60),
+        "CREATE INDEX a_v ON a (v)".into(),
         "CREATE TABLE b (id INT, v TEXT)".into(), // bez klucza głównego
         insert("b", 0, 30),
         big,
@@ -166,6 +167,7 @@ fn sql_script() -> Vec<String> {
         "DROP TABLE b".into(),
         "CREATE TABLE b (id INT PRIMARY KEY, v TEXT)".into(),
         insert("b", 100, 150),
+        "DROP INDEX a_v".into(),
         "DELETE FROM a".into(),
         insert("a", 7, 20),
         "DROP TABLE a, b".into(),

@@ -37,9 +37,7 @@ const NOT_BARE_ALIAS: &[&str] = &[
 
 /// Typy PostgreSQL, których jeszcze nie ma.
 const FUTURE_TYPES: &[&str] = &[
-    "numeric", "decimal", "dec", "real", "float4", "date", "time", "timetz", "timestamp", "timestamptz", "interval",
-    "uuid", "json", "jsonb", "char", "character", "bpchar", "serial", "bigserial", "smallserial", "serial4",
-    "serial8", "serial2", "bit", "varbit", "xml", "money", "inet", "cidr", "oid", "name", "nchar", "national",
+    "real", "float4", "timetz", "interval", "json", "jsonb", "char", "character", "bpchar", "bit", "varbit", "xml", "money", "inet", "cidr", "oid", "name", "nchar", "national",
 ];
 
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
@@ -53,13 +51,15 @@ pub struct Parsed {
     pub stmt: Statement,
     /// Liczba parametrów (największe `$n`).
     pub params: usize,
+    /// Używa `nextval`/`setval`, więc nawet SELECT musi działać w transakcji piszącej.
+    pub sequences: bool,
 }
 
 pub fn parse(sql: &str) -> Result<Parsed> {
     let mut p = Parser::new(sql)?;
     while p.eat_op(";") {}
     if p.peek() == &Tok::Eof {
-        return Ok(Parsed { stmt: Statement::Empty, params: 0 });
+        return Ok(Parsed { stmt: Statement::Empty, params: 0, sequences: false });
     }
     let stmt = p.statement()?;
     let more = p.eat_op(";");
@@ -71,7 +71,7 @@ pub fn parse(sql: &str) -> Result<Parsed> {
             p.unexpected()
         });
     }
-    Ok(Parsed { stmt, params: p.params })
+    Ok(Parsed { stmt, params: p.params, sequences: p.sequences })
 }
 
 /// Samo wyrażenie (wartość domyślna kolumny zapisana w katalogu).
@@ -90,6 +90,7 @@ struct Parser<'a> {
     i: usize,
     depth: usize,
     params: usize,
+    sequences: bool,
 }
 
 /// Siły wiązania, od najsłabszej (kolejność z dokumentacji PostgreSQL).
@@ -116,7 +117,7 @@ fn bx(e: Expr) -> Box<Expr> {
 
 impl<'a> Parser<'a> {
     fn new(sql: &'a str) -> Result<Parser<'a>> {
-        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, params: 0 })
+        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, params: 0, sequences: false })
     }
 
     // ------------------------------------------------------------ tokeny
@@ -295,6 +296,23 @@ impl<'a> Parser<'a> {
                 }
             },
             "text" => DataType::Text,
+            "uuid" => DataType::Uuid,
+            "date" => DataType::Date,
+            "numeric" | "decimal" | "dec" => self.numeric()?,
+            "timestamptz" => DataType::Timestamptz(self.precision()?),
+            "time" | "timestamp" => {
+                let p = self.precision()?;
+                let zone = self.eat_kws(&["with", "time", "zone"]);
+                if !zone {
+                    self.eat_kws(&["without", "time", "zone"]);
+                }
+                match (word.as_str(), zone) {
+                    ("time", false) => DataType::Time(p),
+                    ("time", true) => return Err(sql_err_at("0A000", "type \"timetz\" is not supported yet", pos)),
+                    (_, false) => DataType::Timestamp(p),
+                    (_, true) => DataType::Timestamptz(p),
+                }
+            }
             "bytea" => DataType::Bytea,
             "varchar" => self.varchar()?,
             "character" | "char" if self.eat_kw("varying") => self.varchar()?,
@@ -326,6 +344,50 @@ impl<'a> Parser<'a> {
         Ok(Some((n, pos)))
     }
 
+    fn precision(&mut self) -> Result<u8> {
+        match self.type_length()? {
+            None => Ok(6),
+            Some((n @ 0..=6, _)) => Ok(n as u8),
+            Some((n, p)) => Err(sql_err_at("22023", format!("fractional second precision {n} must be between 0 and 6"), p)),
+        }
+    }
+
+    fn numeric(&mut self) -> Result<DataType> {
+        if !self.is_op("(") {
+            return Ok(DataType::Numeric(None));
+        }
+        self.advance();
+        let pos = self.pos();
+        let list = self.comma_list(Self::signed_integer)?;
+        self.expect_op(")")?;
+        match list[..] {
+            [p, ref s @ ..] if s.len() <= 1 => {
+                let s = s.first().copied().unwrap_or(0);
+                if !(1..=1000).contains(&p) {
+                    let msg = format!("NUMERIC precision {p} must be between 1 and 1000");
+                    return Err(sql_err_at("22023", msg, pos));
+                }
+                if !(0..=p).contains(&s) {
+                    let msg = format!("NUMERIC scale {s} outside 0..precision is not supported");
+                    return Err(sql_err_at("0A000", msg, pos));
+                }
+                Ok(DataType::Numeric(Some((p as u16, s as u16))))
+            }
+            _ => Err(sql_err_at("22023", "invalid NUMERIC type modifier", pos)),
+        }
+    }
+
+    fn signed_integer(&mut self) -> Result<i64> {
+        let neg = self.eat_op("-");
+        if !neg {
+            self.eat_op("+");
+        }
+        let Tok::Number(n) = self.peek() else { return Err(self.unexpected()) };
+        let n = format!("{}{n}", if neg { "-" } else { "" }).parse().map_err(|_| self.unexpected())?;
+        self.advance();
+        Ok(n)
+    }
+
     fn varchar(&mut self) -> Result<DataType> {
         match self.type_length()? {
             None => Ok(DataType::Varchar(None)),
@@ -342,12 +404,32 @@ impl<'a> Parser<'a> {
             return Err(if self.is_op("(") { self.unsupported("a parenthesized query") } else { self.unexpected() });
         };
         match word.as_str() {
-            "select" => self.select().map(Statement::Select),
+            "select" => Ok(Statement::Select(Box::new(self.select()?))),
             "insert" => self.insert().map(Statement::Insert),
             "update" => self.update().map(Statement::Update),
             "delete" => self.delete(),
             "create" if self.is_kw_at(1, "table") => self.create_table().map(Statement::CreateTable),
             "drop" if self.is_kw_at(1, "table") => self.drop_table(),
+            "create" if self.is_kw_at(1, "sequence") => {
+                self.i += 2;
+                let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
+                let name = self.table_name()?;
+                let options = self.sequence_options(DataType::BigInt, true)?;
+                Ok(Statement::CreateSequence { name, if_not_exists, options })
+            }
+            "create" if self.is_kw_at(1, "index") || (self.is_kw_at(1, "unique") && self.is_kw_at(2, "index")) => {
+                self.create_index()
+            }
+            "drop" if self.is_kw_at(1, "sequence") || self.is_kw_at(1, "index") => {
+                let sequence = self.is_kw_at(1, "sequence");
+                self.i += 2;
+                self.reject(&["concurrently"])?;
+                let if_exists = self.eat_kws(&["if", "exists"]);
+                let names = self.comma_list(Self::table_name)?;
+                self.reject(&["cascade"])?;
+                self.eat_kw("restrict");
+                Ok(if sequence { Statement::DropSequence { names, if_exists } } else { Statement::DropIndex { names, if_exists } })
+            }
             "create" | "drop" => {
                 let Tok::Word(what) = self.peek_at(1).clone() else {
                     self.advance();
@@ -365,12 +447,103 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `complete`: w samodzielnej instrukcji dozwolone jest też `AS typ`.
+    fn sequence_options(&mut self, mut ty: DataType, complete: bool) -> Result<SequenceOptions> {
+        let pos = self.pos();
+        let (mut increment, mut start, mut min, mut max, mut cycle) = (1, None, None, None, false);
+        loop {
+            if complete && self.eat_kw("as") {
+                ty = self.type_name()?;
+                if !ty.is_int() {
+                    return Err(sql_err_at("22023", "sequence type must be smallint, integer, or bigint", pos));
+                }
+            } else if self.eat_kw("start") {
+                self.eat_kw("with");
+                start = Some(self.signed_integer()?);
+            } else if self.eat_kw("increment") {
+                self.eat_kw("by");
+                increment = self.signed_integer()?;
+            } else if self.eat_kw("minvalue") {
+                min = Some(self.signed_integer()?);
+            } else if self.eat_kw("maxvalue") {
+                max = Some(self.signed_integer()?);
+            } else if self.eat_kw("cycle") {
+                cycle = true;
+            } else if self.eat_kws(&["no", "cycle"]) {
+                cycle = false;
+            } else if self.eat_kws(&["no", "minvalue"]) {
+                min = None;
+            } else if self.eat_kws(&["no", "maxvalue"]) {
+                max = None;
+            } else if self.eat_kw("cache") {
+                // stan sekwencji i tak jest w pamięci, więc CACHE niczego nie zmienia
+                if self.signed_integer()? < 1 {
+                    return Err(sql_err_at("22023", "CACHE must be greater than zero", pos));
+                }
+            } else {
+                self.reject(&["owned"])?;
+                break;
+            }
+        }
+        let invalid = |msg: String| Err(sql_err_at("22023", msg, pos));
+        if increment == 0 {
+            return invalid("INCREMENT must not be zero".into());
+        }
+        let (low, high) = match ty {
+            DataType::SmallInt => (i16::MIN.into(), i16::MAX.into()),
+            DataType::Integer => (i32::MIN.into(), i32::MAX.into()),
+            _ => (i64::MIN, i64::MAX),
+        };
+        let (min, max) = match increment > 0 {
+            true => (min.unwrap_or(1), max.unwrap_or(high)),
+            false => (min.unwrap_or(low), max.unwrap_or(-1)),
+        };
+        let start = start.unwrap_or(if increment > 0 { min } else { max });
+        if min < low || max > high {
+            return invalid(format!("sequence bounds are out of range for type {ty}"));
+        }
+        if min >= max {
+            return invalid(format!("MINVALUE ({min}) must be less than MAXVALUE ({max})"));
+        }
+        if !(min..=max).contains(&start) {
+            return invalid(format!("START value ({start}) must be between MINVALUE ({min}) and MAXVALUE ({max})"));
+        }
+        Ok(SequenceOptions { increment, min, max, start, cycle })
+    }
+
+    fn create_index(&mut self) -> Result<Statement> {
+        self.advance();
+        let unique = self.eat_kw("unique");
+        self.advance();
+        self.reject(&["concurrently"])?;
+        let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
+        let name = if self.is_kw("on") { None } else { Some(self.name()?) };
+        self.expect_kw("on")?;
+        let table = self.table_name()?;
+        if self.eat_kw("using") && !self.eat_kw("btree") {
+            return Err(self.unsupported("an index method other than btree"));
+        }
+        self.expect_op("(")?;
+        let columns = self.comma_list(|p| {
+            if p.is_op("(") || matches!(p.peek_at(1), Tok::Op("(")) {
+                return Err(p.unsupported("an index on an expression"));
+            }
+            let name = p.name()?;
+            p.eat_kw("asc");
+            p.reject(&["desc", "nulls", "collate"])?;
+            Ok(name)
+        })?;
+        self.expect_op(")")?;
+        self.reject(&["where", "include", "with", "nulls", "tablespace"])?;
+        Ok(Statement::CreateIndex { name, if_not_exists, unique, table, columns })
+    }
+
     fn create_table(&mut self) -> Result<CreateTable> {
         self.i += 2;
         let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
         let name = self.table_name()?;
         self.reject(&["as", "of", "partition"])?;
-        let mut t = CreateTable { name, if_not_exists, columns: Vec::new(), primary_key: None };
+        let mut t = CreateTable { name, if_not_exists, columns: Vec::new(), primary_key: None, unique: vec![], checks: vec![] };
         self.expect_op("(")?;
         if !self.is_op(")") {
             self.comma_list(|p| p.table_element(&mut t))?;
@@ -387,15 +560,41 @@ impl<'a> Parser<'a> {
             self.advance();
             self.expect_kw("key")?;
             let cols = self.names()?;
-            return self.set_primary_key(t, constraint, cols, pos);
+            self.set_primary_key(t, constraint, cols, pos)?;
+            return self.reject(&["deferrable", "initially", "include", "using"]);
         }
-        self.reject(&["unique", "check", "foreign", "exclude", "like"])?;
+        if self.eat_kw("unique") {
+            self.reject(&["nulls"])?;
+            t.unique.push((constraint, self.names()?));
+            return self.reject(&["deferrable", "initially", "include", "using"]);
+        }
+        if self.is_kw("check") {
+            return self.check(t, constraint);
+        }
+        self.reject(&["foreign", "exclude", "like"])?;
         if constraint.is_some() {
             return Err(self.unexpected());
         }
         let name = self.name()?;
-        let ty = self.type_name()?;
-        let mut col = ColumnSpec { name: name.clone(), ty, not_null: false, default: None };
+        let serial = match self.peek() {
+            Tok::Word(w) => match w.as_str() {
+                "smallserial" | "serial2" => Some(DataType::SmallInt),
+                "serial" | "serial4" => Some(DataType::Integer),
+                "bigserial" | "serial8" => Some(DataType::BigInt),
+                _ => None,
+            },
+            _ => None,
+        };
+        let ty = match serial {
+            Some(ty) => {
+                self.advance();
+                ty
+            }
+            None => self.type_name()?,
+        };
+        let max = int_max(ty);
+        let sequence = serial.map(|_| (None, SequenceOptions { increment: 1, min: 1, max, start: 1, cycle: false }));
+        let mut col = ColumnSpec { name: name.clone(), ty, not_null: serial.is_some(), default: None, sequence };
         let mut nullable = false;
         loop {
             let constraint = if self.eat_kw("constraint") { Some(self.name()?) } else { None };
@@ -426,16 +625,75 @@ impl<'a> Parser<'a> {
                     let msg = format!("multiple default values specified for column \"{c}\" of table \"{t}\"");
                     return Err(sql_err_at("42601", msg, pos));
                 }
+            } else if self.eat_kw("unique") {
+                self.reject(&["nulls"])?;
+                t.unique.push((constraint, vec![name.clone()]));
+            } else if self.is_kw("check") {
+                self.check(t, constraint)?;
+            } else if self.eat_kw("generated") {
+                let kind = if self.eat_kw("always") {
+                    Identity::Always
+                } else {
+                    self.expect_kw("by")?;
+                    self.expect_kw("default")?;
+                    Identity::ByDefault
+                };
+                self.expect_kw("as")?;
+                if self.is_op("(") {
+                    return Err(self.unsupported("a generated column"));
+                }
+                self.expect_kw("identity")?;
+                if !ty.is_int() {
+                    return Err(sql_err_at("22023", "identity column type must be smallint, integer, or bigint", pos));
+                }
+                let options = if self.eat_op("(") {
+                    let o = self.sequence_options(ty, false)?;
+                    self.expect_op(")")?;
+                    o
+                } else {
+                    SequenceOptions { increment: 1, min: 1, max, start: 1, cycle: false }
+                };
+                if nullable {
+                    return Err(conflict());
+                }
+                if col.sequence.replace((Some(kind), options)).is_some() {
+                    let msg = format!("multiple identity specifications for column \"{}\" of table \"{}\"", name.text, t.name.text);
+                    return Err(sql_err_at("42601", msg, pos));
+                }
+                col.not_null = true;
             } else {
-                self.reject(&["unique", "check", "references", "generated", "collate"])?;
+                self.reject(&["references", "collate", "deferrable", "initially"])?;
                 if constraint.is_some() {
                     return Err(self.unexpected());
                 }
                 break;
             }
         }
+        if col.sequence.is_some() && col.default.is_some() {
+            let msg = format!("both default and identity specified for column \"{}\" of table \"{}\"", name.text, t.name.text);
+            return Err(sql_err_at("42601", msg, name.pos));
+        }
         t.columns.push(col);
         Ok(())
+    }
+
+    /// `CHECK (warunek)`
+    fn check(&mut self, t: &mut CreateTable, name: Option<Name>) -> Result<()> {
+        self.advance();
+        self.expect_op("(")?;
+        let start = self.pos();
+        let e = self.expr()?;
+        let text = self.sql[start..self.toks[self.i - 1].end].to_string();
+        self.expect_op(")")?;
+        if self.is_kw("no") {
+            return Err(self.unsupported("NO INHERIT"));
+        }
+        t.checks.push((name, e, text));
+        Ok(())
+    }
+
+    fn returning(&mut self) -> Result<Vec<SelectItem>> {
+        if self.eat_kw("returning") { self.comma_list(Self::select_item) } else { Ok(Vec::new()) }
     }
 
     fn set_primary_key(&self, t: &mut CreateTable, name: Option<Name>, cols: Vec<Name>, pos: usize) -> Result<()> {
@@ -460,6 +718,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("into")?;
         let table = self.table_ref()?;
         let columns = if self.is_op("(") { Some(self.names()?) } else { None };
+        let overriding = self.eat_kws(&["overriding", "system", "value"]);
         self.reject(&["select", "with", "overriding"])?;
         let rows = if columns.is_none() && self.eat_kws(&["default", "values"]) {
             vec![Vec::new()]
@@ -475,8 +734,8 @@ impl<'a> Parser<'a> {
         if rows.iter().any(|r| r.len() != rows[0].len()) {
             return Err(sql_err("42601", "VALUES lists must all be the same length"));
         }
-        self.reject(&["on", "returning"])?;
-        Ok(Insert { table, columns, rows })
+        self.reject(&["on"])?;
+        Ok(Insert { table, columns, rows, overriding, returning: self.returning()? })
     }
 
     fn expr_or_default(&mut self) -> Result<Option<Expr>> {
@@ -497,8 +756,7 @@ impl<'a> Parser<'a> {
         })?;
         self.reject(&["from"])?;
         let filter = self.where_clause()?;
-        self.reject(&["returning"])?;
-        Ok(Update { table, set, filter })
+        Ok(Update { table, set, filter, returning: self.returning()? })
     }
 
     fn delete(&mut self) -> Result<Statement> {
@@ -507,8 +765,7 @@ impl<'a> Parser<'a> {
         let table = self.table_ref()?;
         self.reject(&["using"])?;
         let filter = self.where_clause()?;
-        self.reject(&["returning"])?;
-        Ok(Statement::Delete { table, filter })
+        Ok(Statement::Delete { table, filter, returning: self.returning()? })
     }
 
     fn where_clause(&mut self) -> Result<Option<Expr>> {
@@ -517,8 +774,12 @@ impl<'a> Parser<'a> {
 
     fn select(&mut self) -> Result<Select> {
         self.advance();
-        self.reject(&["distinct"])?;
-        self.eat_kw("all");
+        let distinct = self.eat_kw("distinct");
+        if distinct {
+            self.reject(&["on"])?;
+        } else {
+            self.eat_kw("all");
+        }
         let items = self.comma_list(Self::select_item)?;
         self.reject(&["into"])?;
         let mut from = None;
@@ -536,7 +797,17 @@ impl<'a> Parser<'a> {
             self.reject(&["join", "inner", "left", "right", "full", "cross", "natural", "tablesample"])?;
         }
         let filter = self.where_clause()?;
-        self.reject(&["group", "having", "window", "union", "intersect", "except"])?;
+        let mut group = Vec::new();
+        if self.eat_kw("group") {
+            self.expect_kw("by")?;
+            self.reject(&["rollup", "cube", "grouping", "distinct"])?;
+            group = self.comma_list(|p| {
+                let pos = p.pos();
+                Ok(OrderItem { expr: p.expr()?, desc: false, nulls_first: false, pos })
+            })?;
+        }
+        let having = if self.eat_kw("having") { Some(self.expr()?) } else { None };
+        self.reject(&["window", "union", "intersect", "except"])?;
         let mut order = Vec::new();
         if self.eat_kw("order") {
             self.expect_kw("by")?;
@@ -560,7 +831,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.reject(&["for", "union", "intersect", "except"])?;
-        Ok(Select { items, from, filter, order, limit, offset })
+        Ok(Select { distinct, items, from, filter, group, having, order, limit, offset })
     }
 
     /// `FETCH {FIRST|NEXT} [n] {ROW|ROWS} ONLY` – tak stronicuje Hibernate.
@@ -855,11 +1126,20 @@ impl<'a> Parser<'a> {
                     self.expect_op(")")?;
                     return Ok((Expr::Cast { expr: bx(e), to, pos }, h + 1));
                 }
-                "case" | "array" | "current_date" | "current_time" | "current_timestamp" | "localtime"
-                | "localtimestamp" | "current_user" | "session_user" | "user" | "current_schema" | "current_catalog" => {
+                "current_date" | "current_timestamp" | "localtimestamp" => {
+                    self.advance();
+                    let precision = if w == "current_date" { 6 } else { self.precision()? };
+                    let e = Expr::Call { name: w.clone(), args: vec![], star: false, distinct: false, pos };
+                    let to = match w.as_str() {
+                        "localtimestamp" => DataType::Timestamp(precision),
+                        _ => DataType::Timestamptz(precision),
+                    };
+                    return Ok(if precision == 6 { (e, 1) } else { (Expr::Cast { expr: bx(e), to, pos }, 2) });
+                }
+                "case" | "array" | "current_time" | "localtime" | "current_user" | "session_user" | "user" | "current_schema" | "current_catalog" => {
                     return Err(self.unsupported(&w.to_uppercase()));
                 }
-                "exists" | "row" | "interval" | "coalesce" | "nullif" | "greatest" | "least" | "extract"
+                "exists" | "row" | "interval" | "greatest" | "least" | "extract"
                 | "substring" | "trim" | "position" | "overlay"
                     if matches!(self.peek_at(1), Tok::Op("(")) =>
                 {
@@ -875,12 +1155,19 @@ impl<'a> Parser<'a> {
     }
 
     fn column(&mut self) -> Result<Tall> {
+        let start = self.i;
         let first = self.name()?;
-        if self.is_op("(") {
-            return Err(sql_err_at("0A000", format!("function {}() is not supported yet", first.text), first.pos));
+        // DATE '2024-01-31', TIMESTAMP WITH TIME ZONE '...'
+        let zone = self.is_kw_at(2, "zone") && matches!(self.peek_at(3), Tok::String(_));
+        if zone || matches!(self.peek(), Tok::String(_)) {
+            self.i = start;
+            let to = self.type_name()?;
+            let Tok::String(s) = self.peek().clone() else { return Err(self.unexpected()) };
+            self.advance();
+            return Ok((Expr::Cast { expr: bx(Expr::String(s)), to, pos: first.pos }, 2));
         }
-        if matches!(self.peek(), Tok::String(_)) {
-            return Err(self.unsupported("a typed literal (use CAST or ::)"));
+        if self.eat_op("(") {
+            return self.call(first);
         }
         if !self.eat_op(".") {
             return Ok((Expr::Column { table: None, name: first }, 1));
@@ -896,5 +1183,37 @@ impl<'a> Parser<'a> {
             second = self.name()?;
         }
         Ok((Expr::Column { table: Some(table), name: second }, 1))
+    }
+
+    /// Argumenty funkcji (nazwa i nawias już przeczytane).
+    fn call(&mut self, name: Name) -> Result<Tall> {
+        let mut args = Vec::new();
+        let mut height = 0;
+        let star = self.eat_op("*");
+        let distinct = !star && self.eat_kw("distinct");
+        if !star && !self.is_op(")") {
+            self.reject(&["all", "variadic"])?;
+            args = self.comma_list(|p| {
+                let (e, h) = p.expr_bp(0)?;
+                height = height.max(h);
+                Ok(e)
+            })?;
+        }
+        self.reject(&["order"])?;
+        self.expect_op(")")?;
+        self.reject(&["over", "within"])?;
+        if self.is_kw("filter") && matches!(self.peek_at(1), Tok::Op("(")) {
+            return Err(self.unsupported("FILTER"));
+        }
+        self.sequences |= matches!(name.text.as_str(), "nextval" | "setval");
+        Ok((Expr::Call { name: name.text, args, star, distinct, pos: name.pos }, height + 1))
+    }
+}
+
+fn int_max(t: DataType) -> i64 {
+    match t {
+        DataType::SmallInt => i16::MAX.into(),
+        DataType::Integer => i32::MAX.into(),
+        _ => i64::MAX,
     }
 }

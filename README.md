@@ -1,11 +1,11 @@
 # Jadeite
 
 Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
-z dostępem z Javy (JDBC). Stan: **faza 5 z 9** (krok 5a) – tabele i podstawowy SQL w dialekcie PostgreSQL
+z dostępem z Javy (JDBC). Stan: **faza 5 z 9** (kroki 5a i 5b) – tabele, indeksy i SQL w dialekcie PostgreSQL
 na transakcyjnym, wielowątkowym silniku z WAL i MVCC.
 
 ```bash
-cargo test --release                      # 52 testy (w tym setki symulowanych awarii)
+cargo test --release                      # 60 testów (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
 ```
 
@@ -15,8 +15,10 @@ cargo run --release --example bench       # benchmark na 1 mln kluczy
 use jadeite::Db;
 
 let db = Db::open("app.jdt")?;
-db.execute("CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL)", &[])?;
-db.execute("INSERT INTO users VALUES ($1, $2)", &[1.into(), "Ala".into()])?;
+db.execute("CREATE TABLE users (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT NOT NULL UNIQUE)", &[])?;
+for row in db.query("INSERT INTO users (name) VALUES ($1) RETURNING id", &["Ala".into()])? {
+    println!("nowe id: {}", row?[0]);
+}
 
 for row in db.query("SELECT name FROM users WHERE id = $1", &[1.into()])? {
     println!("{}", row?[0]);
@@ -53,8 +55,8 @@ for item in r.prefix(b"user:") {
 |---|---|
 | Format pliku | strony 4 KiB, nagłówek z magic/wersją, lista wolnych stron; węzły jako strony slotowe (wyszukiwanie binarne, zmiany w miejscu) |
 | Integralność | CRC32C (sprzętowe) na każdej stronie, zasiane numerem strony – wykrywa też zapis pod zły adres |
-| SQL | `CREATE/DROP TABLE`, `INSERT`, `SELECT` (`WHERE`, `ORDER BY`, `LIMIT`, `OFFSET`, `FETCH`), `UPDATE`, `DELETE`; `PRIMARY KEY`, `NOT NULL`, `DEFAULT`; parametry `$1`; kody błędów SQLState jak w PostgreSQL |
-| Typy SQL | `SMALLINT`, `INTEGER`, `BIGINT`, `DOUBLE PRECISION`, `BOOLEAN`, `TEXT`, `VARCHAR(n)`, `BYTEA` |
+| SQL | `CREATE/DROP TABLE`, `INSERT`, `SELECT` (`WHERE`, `ORDER BY`, `LIMIT`, `OFFSET`, `FETCH`), `UPDATE`, `DELETE`, `RETURNING`; `GROUP BY`, `HAVING`, `DISTINCT`, agregaty; `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`; `IDENTITY`, sekwencje; `CREATE [UNIQUE] INDEX`; parametry `$1`; kody błędów SQLState jak w PostgreSQL |
+| Typy SQL | `SMALLINT`, `INTEGER`, `BIGINT`, `NUMERIC(p,s)`, `DOUBLE PRECISION`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `UUID`, `BOOLEAN`, `TEXT`, `VARCHAR(n)`, `BYTEA` |
 | Cache | współdzielony, 16 części (blokady odczytu), algorytm CLOCK, rozmiar konfigurowalny |
 | B+drzewo | insert/get/delete, zakresy, prefiksy, iterator |
 | Duże wartości | do 1 GiB: gdy klucz + wartość > 1000 B, wartość trafia do łańcucha stron przepełnienia, liść trzyma tylko odwołanie |
@@ -77,13 +79,17 @@ for item in r.prefix(b"user:") {
 | autocommit, `SyncMode::Full` (fsync przy każdym commicie) | ~250 |
 | autocommit, `SyncMode::Full`, 8 wątków (group commit) | ~1 000 |
 | autocommit, `SyncMode::Normal` | ~46 000 |
-| SQL: INSERT (1 transakcja) | ~1 360 000 |
-| SQL: SELECT po kluczu głównym | ~1 030 000 |
-| SQL: UPDATE po kluczu głównym (1 transakcja) | ~550 000 |
+| SQL: INSERT (1 transakcja) | ~1 240 000 |
+| SQL: INSERT z `IDENTITY` i losowym `UNIQUE` (1 transakcja) | ~930 000 |
+| SQL: SELECT po kluczu głównym | ~920 000 |
+| SQL: SELECT po kolumnie `UNIQUE` | ~830 000 |
+| SQL: UPDATE po kluczu głównym (1 transakcja) | ~510 000 |
+| SQL: GROUP BY, 100 grup | ~5 000 000 wierszy/s |
 
 ## Ograniczenia tej fazy
 
-- SQL bez JOIN-ów, agregatów, funkcji, podzapytań i indeksów poza kluczem głównym; brak `NUMERIC`, dat i `UUID` (krok 5b). Nieobsługiwana składnia PostgreSQL daje błąd `0A000`.
+- SQL bez JOIN-ów, podzapytań, `CASE`, `ALTER TABLE` i kluczy obcych; indeks działa tylko dla `=` i `IN` (zakresy w fazie 6), jego klucz ≤ 512 B.
+- Strefa czasowa zawsze UTC, daty tylko w formacie ISO, brak `INTERVAL`; `NUMERIC` bez `NaN` i nieskończoności. Nieobsługiwana składnia PostgreSQL daje błąd `0A000`.
 - Jedna transakcja pisząca naraz (czytelników dowolnie wielu); współbieżni pisarze – później.
 - `SyncMode::Full` na macOS: ~250 commitów/s z jednego wątku (koszt prawdziwego fsync); wiele wątków dzieli fsync.
 - Odczyt z jednego wątku ~15% wolniejszy niż w fazie 3 (koszt współdzielonego cache), duże wartości czytane ~4× wolniej.
@@ -96,7 +102,7 @@ for item in r.prefix(b"user:") {
 2. ✅ B+drzewo
 3. ✅ WAL, odtwarzanie po awarii, transakcje ACID
 4. ✅ MVCC i współbieżność
-5. Parser SQL, katalog, executor (5a ✅; 5b: więcej typów, `UNIQUE`, agregaty; 5c: `ALTER TABLE`, klucze obce, `information_schema`)
+5. Parser SQL, katalog, executor (5a ✅, 5b ✅; 5c: `ALTER TABLE`, klucze obce, `information_schema`)
 6. Planer kosztowy, indeksy wtórne, JOIN-y
 7. Szyfrowanie (AES-256-GCM per strona, Argon2) i kompresja
 8. JSON, wyszukiwanie pełnotekstowe i wektorowe, backup online

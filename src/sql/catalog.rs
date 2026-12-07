@@ -1,34 +1,51 @@
-//! Katalog: opis tabel zapisany w osobnym B+drzewie (korzeń w nagłówku pliku).
+//! Katalog: opis tabel, indeksów i sekwencji w osobnym B+drzewie (korzeń w nagłówku pliku).
 //!
 //! ```text
-//! klucz [1]                        → następny wolny numer tabeli u32 LE
+//! klucz [1]                        → następny wolny numer obiektu u32 LE
 //! klucz [2] "public" 00 nazwa      → opis tabeli:
-//!   [wersja opisu u8 = 1][numer u32 LE][strona korzenia u64 LE]
+//!   [wersja opisu u8 = 2][numer u32 LE][strona korzenia u64 LE]
 //!   [liczba kolumn varint] i na kolumnę:
-//!       [nazwa][typ u8][długość VARCHAR varint, 0 = bez limitu][flagi u8: 1 = NOT NULL, 2 = ma DEFAULT]
-//!       [tekst wyrażenia DEFAULT, jeśli jest]
+//!       [nazwa][typ u8][parametr typu varint]
+//!       [flagi u8: 1 NOT NULL, 2 ma DEFAULT, 4 IDENTITY ALWAYS, 8 IDENTITY BY DEFAULT, 16 ma własną sekwencję]
+//!       [tekst wyrażenia DEFAULT, jeśli jest][nazwa własnej sekwencji, jeśli jest]
 //!   [nazwa klucza głównego][liczba jego kolumn varint][numery kolumn varint...]
+//!   (od wersji opisu 2) [liczba indeksów] i na indeks:
+//!       [nazwa][strona korzenia u64 LE][flagi u8: 1 unikalny, 2 z ograniczenia UNIQUE][liczba kolumn][numery...]
+//!   (od wersji opisu 2) [liczba warunków CHECK] i na warunek: [nazwa][tekst]
+//! klucz [3] "public" 00 nazwa      → opis sekwencji:
+//!   [wersja u8 = 1][numer u32 LE][krok, minimum, maksimum, start: i64 LE][flagi u8: 1 CYCLE, 2 należy do kolumny]
+//! klucz [4] "public" 00 nazwa      → nazwa indeksu (także klucza głównego) → nazwa jego tabeli
+//! klucz [5] numer u32 BE           → stan sekwencji: [ostatnia wartość i64 LE][1 = już wydana]
 //! (nazwy i teksty: [długość varint][bajty UTF-8])
 //! ```
+//! Parametr typu: długość VARCHAR; NUMERIC: precyzja * 65536 + skala (0 = brak); czas: cyfry ułamka sekundy.
 
 use std::collections::HashMap;
 use std::ops::Bound;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
-use super::ast::Expr;
+use super::ast::{Expr, Identity, SequenceOptions};
 use super::codec::{Reader, key_is_lossless, put_varint};
 use super::parser::parse_expr;
 use super::types::DataType;
 use crate::btree::{BTree, Iter, Root, Source, prefix_end};
-use crate::error::{Error, Result};
+use crate::cache::lock;
+use crate::error::{Error, Result, sql_err};
 use crate::page::PageId;
 use crate::pager::{PageRead, PageWrite};
 
 const NEXT_ID: &[u8] = &[1];
 const TABLE_PREFIX: &[u8] = b"\x02public\0";
-const TABLE_VERSION: u8 = 1;
+const SEQUENCE_PREFIX: &[u8] = b"\x03public\0";
+const INDEX_PREFIX: &[u8] = b"\x04public\0";
+const TABLE_VERSION: u8 = 2;
+const SEQUENCE_VERSION: u8 = 1;
 const NOT_NULL: u8 = 1;
 const HAS_DEFAULT: u8 = 2;
+const ALWAYS: u8 = 4;
+const BY_DEFAULT: u8 = 8;
+const HAS_SEQUENCE: u8 = 16;
 
 #[derive(Debug, Clone)]
 pub struct Column {
@@ -37,6 +54,26 @@ pub struct Column {
     pub not_null: bool,
     /// Wyrażenie DEFAULT i jego tekst.
     pub default: Option<(Expr, String)>,
+    pub identity: Option<Identity>,
+    /// Sekwencja należąca do kolumny (IDENTITY, SERIAL); znika razem z tabelą.
+    pub sequence: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Index {
+    pub name: String,
+    pub root: PageId,
+    pub unique: bool,
+    /// Powstał z ograniczenia UNIQUE (nie da się go usunąć przez DROP INDEX).
+    pub constraint: bool,
+    pub columns: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Check {
+    pub name: String,
+    pub expr: Expr,
+    pub text: String,
 }
 
 #[derive(Debug)]
@@ -51,9 +88,13 @@ pub struct Table {
     pub pk_name: String,
     /// Kolumny trzymane w wartości wpisu (reszta jest w kluczu).
     pub stored: Vec<usize>,
+    pub indexes: Vec<Index>,
+    /// W kolejności nazw (tak sprawdza je PostgreSQL).
+    pub checks: Vec<Check>,
 }
 
 impl Table {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: u32,
         root: PageId,
@@ -61,10 +102,13 @@ impl Table {
         columns: Vec<Column>,
         primary_key: Vec<usize>,
         pk_name: String,
+        indexes: Vec<Index>,
+        mut checks: Vec<Check>,
     ) -> Table {
+        checks.sort_by(|a, b| a.name.cmp(&b.name));
         let stored =
             (0..columns.len()).filter(|c| !primary_key.contains(c) || !key_is_lossless(columns[*c].ty)).collect();
-        Table { id, root, name, columns, primary_key, pk_name, stored }
+        Table { id, root, name, columns, primary_key, pk_name, stored, indexes, checks }
     }
 
     pub fn column(&self, name: &str) -> Option<usize> {
@@ -76,8 +120,13 @@ impl Table {
     }
 }
 
-fn table_key(name: &str) -> Vec<u8> {
-    [TABLE_PREFIX, name.as_bytes()].concat()
+fn named(prefix: &[u8], name: &str) -> Vec<u8> {
+    [prefix, name.as_bytes()].concat()
+}
+
+fn put_list(out: &mut Vec<u8>, list: &[usize]) {
+    put_varint(out, list.len() as u64);
+    list.iter().for_each(|&c| put_varint(out, c as u64));
 }
 
 fn put_str(out: &mut Vec<u8>, s: &str) {
@@ -101,18 +150,46 @@ fn encode_table(t: &Table) -> Vec<u8> {
             DataType::Text => (6, 0),
             DataType::Varchar(n) => (7, n.unwrap_or(0)),
             DataType::Bytea => (8, 0),
+            DataType::Numeric(n) => (9, n.map_or(0, |(p, s)| u32::from(p) << 16 | u32::from(s))),
+            DataType::Date => (10, 0),
+            DataType::Time(p) => (11, p.into()),
+            DataType::Timestamp(p) => (12, p.into()),
+            DataType::Timestamptz(p) => (13, p.into()),
+            DataType::Uuid => (14, 0),
         };
         out.push(tag);
         put_varint(&mut out, len.into());
-        out.push(if c.not_null { NOT_NULL } else { 0 } | if c.default.is_some() { HAS_DEFAULT } else { 0 });
+        let mut flags = 0;
+        for (set, bit) in [
+            (c.not_null, NOT_NULL),
+            (c.default.is_some(), HAS_DEFAULT),
+            (c.identity == Some(Identity::Always), ALWAYS),
+            (c.identity == Some(Identity::ByDefault), BY_DEFAULT),
+            (c.sequence.is_some(), HAS_SEQUENCE),
+        ] {
+            flags |= if set { bit } else { 0 };
+        }
+        out.push(flags);
         if let Some((_, text)) = &c.default {
             put_str(&mut out, text);
         }
+        if let Some(s) = &c.sequence {
+            put_str(&mut out, s);
+        }
     }
     put_str(&mut out, &t.pk_name);
-    put_varint(&mut out, t.primary_key.len() as u64);
-    for &c in &t.primary_key {
-        put_varint(&mut out, c as u64);
+    put_list(&mut out, &t.primary_key);
+    put_varint(&mut out, t.indexes.len() as u64);
+    for ix in &t.indexes {
+        put_str(&mut out, &ix.name);
+        out.extend(ix.root.to_le_bytes());
+        out.push(u8::from(ix.unique) | u8::from(ix.constraint) << 1);
+        put_list(&mut out, &ix.columns);
+    }
+    put_varint(&mut out, t.checks.len() as u64);
+    for c in &t.checks {
+        put_str(&mut out, &c.name);
+        put_str(&mut out, &c.text);
     }
     out
 }
@@ -120,7 +197,8 @@ fn encode_table(t: &Table) -> Vec<u8> {
 pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
     let corrupt = || Error::Corruption(format!("malformed catalog entry of table \"{name}\""));
     let mut r = Reader(data);
-    if r.u8()? != TABLE_VERSION {
+    let version = r.u8()?;
+    if !(1..=TABLE_VERSION).contains(&version) {
         return Err(corrupt());
     }
     let id = u32::from_le_bytes(r.array()?);
@@ -139,6 +217,13 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
             6 => DataType::Text,
             7 => DataType::Varchar((len > 0).then_some(len)),
             8 => DataType::Bytea,
+            9 => DataType::Numeric((len > 0).then_some(((len >> 16) as u16, len as u16))),
+            10 => DataType::Date,
+            11..=13 if len > 6 => return Err(corrupt()),
+            11 => DataType::Time(len as u8),
+            12 => DataType::Timestamp(len as u8),
+            13 => DataType::Timestamptz(len as u8),
+            14 => DataType::Uuid,
             _ => return Err(corrupt()),
         };
         let flags = r.u8()?;
@@ -148,23 +233,47 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
         } else {
             None
         };
-        columns.push(Column { name, ty, not_null: flags & NOT_NULL != 0, default });
+        let identity = match flags & (ALWAYS | BY_DEFAULT) {
+            0 => None,
+            ALWAYS => Some(Identity::Always),
+            _ => Some(Identity::ByDefault),
+        };
+        let sequence = if flags & HAS_SEQUENCE != 0 { Some(r.string()?) } else { None };
+        columns.push(Column { name, ty, not_null: flags & NOT_NULL != 0, default, identity, sequence });
     }
     let pk_name = r.string()?;
-    let mut primary_key = Vec::new();
-    for _ in 0..r.len()? {
-        let c = r.len()?;
-        if c >= columns.len() || primary_key.contains(&c) {
-            return Err(corrupt());
+    let column_list = |r: &mut Reader| {
+        let mut list = Vec::new();
+        for _ in 0..r.len()? {
+            let c = r.len()?;
+            if c >= columns.len() || list.contains(&c) {
+                return Err(corrupt());
+            }
+            list.push(c);
         }
-        primary_key.push(c);
+        Ok(list)
+    };
+    let primary_key = column_list(&mut r)?;
+    let (mut indexes, mut checks) = (Vec::new(), Vec::new());
+    if version >= 2 {
+        for _ in 0..r.len()? {
+            let name = r.string()?;
+            let root = u64::from_le_bytes(r.array()?);
+            let flags = r.u8()?;
+            let columns = column_list(&mut r)?;
+            indexes.push(Index { name, root, unique: flags & 1 != 0, constraint: flags & 2 != 0, columns });
+        }
+        for _ in 0..r.len()? {
+            let (name, text) = (r.string()?, r.string()?);
+            checks.push(Check { name, expr: parse_expr(&text).map_err(|_| corrupt())?, text });
+        }
     }
     r.finish()?;
-    Ok(Table::new(id, root, name.to_string(), columns, primary_key, pk_name))
+    Ok(Table::new(id, root, name.to_string(), columns, primary_key, pk_name, indexes, checks))
 }
 
 pub fn load<P: PageRead>(pager: P, name: &str) -> Result<Option<Table>> {
-    let data = BTree::new(pager, Root::Catalog).get(&table_key(name))?;
+    let data = BTree::new(pager, Root::Catalog).get(&named(TABLE_PREFIX, name))?;
     data.map(|d| decode_table(name, &d)).transpose()
 }
 
@@ -181,54 +290,292 @@ pub fn load_all(pager: &mut dyn PageRead) -> Result<Vec<Table>> {
     .collect()
 }
 
-/// Tworzy tabelę (nazwa musi być wolna).
-pub fn create<P: PageWrite>(
-    pager: &mut P,
-    name: &str,
-    columns: Vec<Column>,
-    primary_key: Vec<usize>,
-    pk_name: String,
-) -> Result<()> {
-    let root = BTree::create(pager)?;
-    let mut cat = BTree::new(&mut *pager, Root::Catalog);
-    let id = match cat.get(NEXT_ID)? {
+/// Czy nazwa jest zajęta? Tabele, sekwencje i indeksy dzielą jedną przestrzeń nazw.
+pub fn name_taken<P: PageRead>(pager: P, name: &str) -> Result<bool> {
+    let mut cat = BTree::new(pager, Root::Catalog);
+    for prefix in [TABLE_PREFIX, SEQUENCE_PREFIX, INDEX_PREFIX] {
+        if cat.get(&named(prefix, name))?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Wolny numer obiektu. Numer nie wraca do obiegu w działającym procesie nawet po rollbacku –
+/// po nim rozpoznajemy stan sekwencji trzymany w pamięci.
+fn new_id<P: PageWrite>(pager: &mut P, objects: &Objects) -> Result<u32> {
+    let mut cat = BTree::new(pager, Root::Catalog);
+    let saved = match cat.get(NEXT_ID)? {
         None => 1,
         Some(b) => u32::from_le_bytes(Reader(&b).array()?),
     };
-    let next = id.checked_add(1).ok_or_else(|| Error::Corruption("table numbers exhausted".into()))?;
+    let id = saved.max(objects.next_id.load(Ordering::SeqCst));
+    let next = id.checked_add(1).ok_or_else(|| Error::Corruption("object numbers exhausted".into()))?;
+    objects.next_id.store(next, Ordering::SeqCst);
     cat.insert(NEXT_ID, &next.to_le_bytes())?;
-    let t = Table::new(id, root, name.to_string(), columns, primary_key, pk_name);
-    cat.insert(&table_key(name), &encode_table(&t))?;
+    Ok(id)
+}
+
+/// Zapisuje (nowy lub zmieniony) opis tabeli.
+pub fn save_table<P: PageWrite>(pager: &mut P, t: &Table) -> Result<()> {
+    BTree::new(&mut *pager, Root::Catalog).insert(&named(TABLE_PREFIX, &t.name), &encode_table(t))?;
     pager.header_mut().schema_version += 1;
     Ok(())
 }
 
-pub fn drop_table<P: PageWrite>(pager: &mut P, table: &Table) -> Result<()> {
-    BTree::new(&mut *pager, table.tree()).destroy()?;
-    BTree::new(&mut *pager, Root::Catalog).delete(&table_key(&table.name))?;
+/// Tworzy tabelę z pustymi drzewami dla wierszy i indeksów (nazwy muszą być wolne).
+pub fn create<P: PageWrite>(
+    pager: &mut P,
+    objects: &Objects,
+    name: &str,
+    columns: Vec<Column>,
+    (primary_key, pk_name): (Vec<usize>, String),
+    mut indexes: Vec<Index>,
+    checks: Vec<Check>,
+) -> Result<()> {
+    let id = new_id(pager, objects)?;
+    let root = BTree::create(pager)?;
+    for ix in &mut indexes {
+        ix.root = BTree::create(pager)?;
+        register_index(pager, &ix.name, name)?;
+    }
+    if !primary_key.is_empty() {
+        register_index(pager, &pk_name, name)?;
+    }
+    save_table(pager, &Table::new(id, root, name.to_string(), columns, primary_key, pk_name, indexes, checks))
+}
+
+pub fn drop_table<P: PageWrite>(pager: &mut P, t: &Table) -> Result<()> {
+    BTree::new(&mut *pager, t.tree()).destroy()?;
+    for ix in &t.indexes {
+        BTree::new(&mut *pager, Root::Fixed(ix.root)).destroy()?;
+        unregister_index(pager, &ix.name)?;
+    }
+    unregister_index(pager, &t.pk_name)?;
+    for name in t.columns.iter().filter_map(|c| c.sequence.as_ref()) {
+        if let Some(seq) = load_sequence(&mut *pager, name)? {
+            drop_sequence(pager, &seq)?;
+        }
+    }
+    BTree::new(&mut *pager, Root::Catalog).delete(&named(TABLE_PREFIX, &t.name))?;
     pager.header_mut().schema_version += 1;
     Ok(())
 }
 
-/// Opisy tabel w pamięci, ważne dla jednej wersji schematu (numer w nagłówku pliku).
-/// Dzięki temu zapytanie nie czyta katalogu z drzewa za każdym razem.
-#[derive(Default)]
-pub struct SchemaCache(RwLock<(u64, HashMap<String, Arc<Table>>)>);
+pub fn register_index<P: PageWrite>(pager: &mut P, name: &str, table: &str) -> Result<()> {
+    BTree::new(pager, Root::Catalog).insert(&named(INDEX_PREFIX, name), table.as_bytes())
+}
 
-impl SchemaCache {
-    pub fn get(&self, version: u64, name: &str) -> Option<Arc<Table>> {
-        let c = self.0.read().unwrap_or_else(|e| e.into_inner());
-        if c.0 == version { c.1.get(name).cloned() } else { None }
+pub fn unregister_index<P: PageWrite>(pager: &mut P, name: &str) -> Result<()> {
+    BTree::new(pager, Root::Catalog).delete(&named(INDEX_PREFIX, name)).map(drop)
+}
+
+/// Tabela, do której należy indeks.
+pub fn index_owner<P: PageRead>(pager: P, name: &str) -> Result<Option<String>> {
+    let table = BTree::new(pager, Root::Catalog).get(&named(INDEX_PREFIX, name))?;
+    table.map(|t| String::from_utf8(t).map_err(|_| Error::Corruption("table name is not valid UTF-8".into()))).transpose()
+}
+
+/// Sprawdza, że indeksy zawierają dokładnie `entries`: wpisy wynikające z wierszy, po jednym
+/// na indeks, wiersz po wierszu.
+pub fn check_indexes(pager: &mut dyn PageRead, t: &Table, entries: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+    for (i, ix) in t.indexes.iter().enumerate() {
+        let mut expected: Vec<_> = entries.iter().skip(i).step_by(t.indexes.len()).collect();
+        expected.sort_unstable();
+        let mut found = 0;
+        for e in Iter::new(Source::Borrowed(&mut *pager), Root::Fixed(ix.root), Bound::Unbounded, Bound::Unbounded) {
+            if expected.get(found) != Some(&&e?) {
+                break;
+            }
+            found += 1;
+        }
+        let total = BTree::new(&mut *pager, Root::Fixed(ix.root)).last_key()?;
+        if found != expected.len() || total.as_ref() != expected.last().map(|e| &e.0) {
+            return Err(Error::Corruption(format!("index \"{}\" does not match table \"{}\"", ix.name, t.name)));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- sekwencje
+
+/// Sekwencja. Jej stan żyje w pamięci i **nie cofa się przy rollbacku** (jak w PostgreSQL):
+/// Hibernate pobiera numery paczkami i używa ich dalej także po wycofanej transakcji, więc
+/// ponowne wydanie tej samej paczki dałoby duplikaty. Na dysk stan trafia razem z transakcją.
+#[derive(Debug)]
+pub struct Sequence {
+    pub id: u32,
+    pub name: String,
+    pub options: SequenceOptions,
+    /// Należy do kolumny (IDENTITY, SERIAL).
+    pub owned: bool,
+    state: Mutex<SequenceState>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SequenceState {
+    last: i64,
+    /// `false` = `last` jeszcze nie wydano.
+    called: bool,
+}
+
+impl Sequence {
+    pub fn next(&self) -> Result<i64> {
+        let o = &self.options;
+        let mut s = lock(&self.state);
+        let next = if !s.called {
+            s.last
+        } else {
+            match s.last.checked_add(o.increment).filter(|n| (o.min..=o.max).contains(n)) {
+                Some(n) => n,
+                None if o.cycle => if o.increment > 0 { o.min } else { o.max },
+                None => {
+                    let (what, limit) = if o.increment > 0 { ("maximum", o.max) } else { ("minimum", o.min) };
+                    let msg = format!("nextval: reached {what} value of sequence \"{}\" ({limit})", self.name);
+                    return Err(sql_err("2200H", msg));
+                }
+            }
+        };
+        *s = SequenceState { last: next, called: true };
+        Ok(next)
     }
 
-    pub fn put(&self, version: u64, table: &Arc<Table>) {
-        let mut c = self.0.write().unwrap_or_else(|e| e.into_inner());
-        if version < c.0 {
-            return; // czytelnik ze starym snapshotem nie psuje cache nowszym
+    pub fn set(&self, last: i64, called: bool) -> Result<i64> {
+        let o = &self.options;
+        if !(o.min..=o.max).contains(&last) {
+            let msg = format!("setval: value {last} is out of bounds for sequence \"{}\" ({}..{})", self.name, o.min, o.max);
+            return Err(sql_err("22003", msg));
         }
-        if version > c.0 {
-            *c = (version, HashMap::new());
+        *lock(&self.state) = SequenceState { last, called };
+        Ok(last)
+    }
+}
+
+fn state_key(id: u32) -> Vec<u8> {
+    [&[5], &id.to_be_bytes()[..]].concat()
+}
+
+pub fn create_sequence<P: PageWrite>(
+    pager: &mut P,
+    objects: &Objects,
+    name: &str,
+    options: SequenceOptions,
+    owned: bool,
+) -> Result<()> {
+    let id = new_id(pager, objects)?;
+    let mut out = vec![SEQUENCE_VERSION];
+    out.extend(id.to_le_bytes());
+    for n in [options.increment, options.min, options.max, options.start] {
+        out.extend(n.to_le_bytes());
+    }
+    out.push(u8::from(options.cycle) | u8::from(owned) << 1);
+    BTree::new(&mut *pager, Root::Catalog).insert(&named(SEQUENCE_PREFIX, name), &out)?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+fn load_sequence<P: PageRead>(pager: P, name: &str) -> Result<Option<Sequence>> {
+    let mut cat = BTree::new(pager, Root::Catalog);
+    let Some(data) = cat.get(&named(SEQUENCE_PREFIX, name))? else { return Ok(None) };
+    let corrupt = || Error::Corruption(format!("malformed catalog entry of sequence \"{name}\""));
+    let mut r = Reader(&data);
+    if r.u8()? != SEQUENCE_VERSION {
+        return Err(corrupt());
+    }
+    let id = u32::from_le_bytes(r.array()?);
+    let mut n = || Ok::<_, Error>(i64::from_le_bytes(r.array()?));
+    let (increment, min, max, start) = (n()?, n()?, n()?, n()?);
+    let flags = r.u8()?;
+    r.finish()?;
+    let mut state = SequenceState { last: start, called: false };
+    if let Some(saved) = cat.get(&state_key(id))? {
+        let mut r = Reader(&saved);
+        state = SequenceState { last: i64::from_le_bytes(r.array()?), called: r.bool()? };
+        r.finish()?;
+    }
+    let options = SequenceOptions { increment, min, max, start, cycle: flags & 1 != 0 };
+    if increment == 0 || !(min..=max).contains(&state.last) {
+        return Err(corrupt());
+    }
+    Ok(Some(Sequence { id, name: name.into(), options, owned: flags & 2 != 0, state: Mutex::new(state) }))
+}
+
+pub fn drop_sequence<P: PageWrite>(pager: &mut P, s: &Sequence) -> Result<()> {
+    let mut cat = BTree::new(&mut *pager, Root::Catalog);
+    cat.delete(&named(SEQUENCE_PREFIX, &s.name))?;
+    cat.delete(&state_key(s.id))?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+/// Zapisuje bieżący stan sekwencji w transakcji.
+pub fn save_sequence<P: PageWrite>(pager: &mut P, s: &Sequence) -> Result<()> {
+    let state = *lock(&s.state);
+    let mut out = state.last.to_le_bytes().to_vec();
+    out.push(state.called.into());
+    BTree::new(pager, Root::Catalog).insert(&state_key(s.id), &out)
+}
+
+// ---------------------------------------------------------------- pamięć
+
+/// Opisy obiektów w pamięci, ważne dla jednej wersji schematu (numer w nagłówku pliku).
+/// Dzięki temu zapytanie nie czyta katalogu z drzewa za każdym razem.
+#[derive(Default)]
+pub struct Objects {
+    known: RwLock<Known>,
+    /// Stan sekwencji wg numeru – niezależny od wersji schematu i rollbacków.
+    sequences: Mutex<HashMap<u32, Arc<Sequence>>>,
+    next_id: AtomicU32,
+}
+
+#[derive(Default)]
+struct Known {
+    version: u64,
+    tables: HashMap<String, Arc<Table>>,
+    sequences: HashMap<String, Arc<Sequence>>,
+}
+
+impl Objects {
+    fn known<T>(&self, version: u64, get: impl Fn(&Known) -> Option<T>) -> Option<T> {
+        let k = self.known.read().unwrap_or_else(|e| e.into_inner());
+        if k.version == version { get(&k) } else { None }
+    }
+
+    fn remember(&self, version: u64, put: impl FnOnce(&mut Known)) {
+        let mut k = self.known.write().unwrap_or_else(|e| e.into_inner());
+        if version < k.version {
+            return; // czytelnik ze starym snapshotem nie psuje pamięci nowszym
         }
-        c.1.insert(table.name.clone(), table.clone());
+        if version > k.version {
+            *k = Known { version, ..Known::default() };
+        }
+        put(&mut k);
+    }
+
+    /// `private`: transakcja zmieniła schemat, więc nie może używać wspólnej pamięci.
+    pub fn table<P: PageRead>(&self, p: &mut P, private: bool, name: &str) -> Result<Option<Arc<Table>>> {
+        let version = p.header().schema_version;
+        if !private && let Some(t) = self.known(version, |k| k.tables.get(name).cloned()) {
+            return Ok(Some(t));
+        }
+        let table = load(p, name)?.map(Arc::new);
+        if let (Some(t), false) = (&table, private) {
+            self.remember(version, |k| drop(k.tables.insert(name.into(), t.clone())));
+        }
+        Ok(table)
+    }
+
+    /// Sekwencja ze wspólnym stanem. Wołać tylko w transakcji pisarza.
+    pub fn sequence(&self, p: &mut dyn PageRead, private: bool, name: &str) -> Result<Option<Arc<Sequence>>> {
+        let version = p.header().schema_version;
+        if !private && let Some(s) = self.known(version, |k| k.sequences.get(name).cloned()) {
+            return Ok(Some(s));
+        }
+        let Some(loaded) = load_sequence(p, name)? else { return Ok(None) };
+        let s = lock(&self.sequences).entry(loaded.id).or_insert_with(|| Arc::new(loaded)).clone();
+        if !private {
+            self.remember(version, |k| drop(k.sequences.insert(name.into(), s.clone())));
+        }
+        Ok(Some(s))
     }
 }

@@ -37,6 +37,8 @@ pub enum Expr {
     In { expr: Box<Expr>, list: Vec<Expr>, not: bool, pos: usize },
     Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr>, not: bool, pos: usize },
     Cast { expr: Box<Expr>, to: DataType, pos: usize },
+    /// Funkcja zwykła lub agregująca; `star` = `count(*)`.
+    Call { name: String, args: Vec<Expr>, star: bool, distinct: bool, pos: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -81,9 +83,29 @@ pub enum Statement {
     CreateTable(CreateTable),
     DropTable { names: Vec<Name>, if_exists: bool },
     Insert(Insert),
-    Select(Select),
+    Select(Box<Select>),
     Update(Update),
-    Delete { table: TableRef, filter: Option<Expr> },
+    Delete { table: TableRef, filter: Option<Expr>, returning: Vec<SelectItem> },
+    CreateSequence { name: Name, if_not_exists: bool, options: SequenceOptions },
+    DropSequence { names: Vec<Name>, if_exists: bool },
+    CreateIndex { name: Option<Name>, if_not_exists: bool, unique: bool, table: Name, columns: Vec<Name> },
+    DropIndex { names: Vec<Name>, if_exists: bool },
+}
+
+/// Parametry sekwencji, już z uzupełnionymi wartościami domyślnymi.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SequenceOptions {
+    pub increment: i64,
+    pub min: i64,
+    pub max: i64,
+    pub start: i64,
+    pub cycle: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Identity {
+    Always,
+    ByDefault,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -93,6 +115,9 @@ pub struct CreateTable {
     pub columns: Vec<ColumnSpec>,
     /// Nazwa ograniczenia (jeśli podano) i kolumny klucza.
     pub primary_key: Option<(Option<Name>, Vec<Name>)>,
+    pub unique: Vec<(Option<Name>, Vec<Name>)>,
+    /// Nazwa (jeśli podano), warunek i jego tekst.
+    pub checks: Vec<(Option<Name>, Expr, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +127,8 @@ pub struct ColumnSpec {
     pub not_null: bool,
     /// Wyrażenie i jego tekst źródłowy (tekst trafia do katalogu).
     pub default: Option<(Expr, String)>,
+    /// `None` w parze = SERIAL (zwykła wartość domyślna z własnej sekwencji).
+    pub sequence: Option<(Option<Identity>, SequenceOptions)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -116,6 +143,9 @@ pub struct Insert {
     pub columns: Option<Vec<Name>>,
     /// `None` w wierszu = `DEFAULT`. Jeden pusty wiersz = `DEFAULT VALUES`.
     pub rows: Vec<Vec<Option<Expr>>>,
+    /// `OVERRIDING SYSTEM VALUE`
+    pub overriding: bool,
+    pub returning: Vec<SelectItem>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -124,6 +154,7 @@ pub struct Update {
     /// `None` = `DEFAULT`
     pub set: Vec<(Name, Option<Expr>)>,
     pub filter: Option<Expr>,
+    pub returning: Vec<SelectItem>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +164,7 @@ pub enum SelectItem {
     Expr { expr: Expr, alias: Option<String> },
 }
 
+/// Pozycja ORDER BY (w GROUP BY kierunek jest bez znaczenia).
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderItem {
     pub expr: Expr,
@@ -143,9 +175,12 @@ pub struct OrderItem {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Select {
+    pub distinct: bool,
     pub items: Vec<SelectItem>,
     pub from: Option<TableRef>,
     pub filter: Option<Expr>,
+    pub group: Vec<OrderItem>,
+    pub having: Option<Expr>,
     pub order: Vec<OrderItem>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,

@@ -3,6 +3,8 @@
 use std::cmp::Ordering;
 use std::fmt;
 
+use super::datetime::{self, DAY};
+use super::numeric::Numeric;
 use crate::error::{Error, Result, sql_err};
 
 /// Typ kolumny.
@@ -19,12 +21,26 @@ pub enum DataType {
     /// `VARCHAR` albo `VARCHAR(n)` – najwyżej `n` znaków (nie bajtów).
     Varchar(Option<u32>),
     Bytea,
+    /// `NUMERIC` albo `NUMERIC(precyzja, skala)`.
+    Numeric(Option<(u16, u16)>),
+    Date,
+    /// Godzina bez strefy; liczba = cyfry ułamka sekundy (0–6).
+    Time(u8),
+    /// `TIMESTAMP` bez strefy; liczba = cyfry ułamka sekundy (0–6).
+    Timestamp(u8),
+    /// `TIMESTAMP WITH TIME ZONE`, trzymany w UTC; liczba = cyfry ułamka sekundy (0–6).
+    Timestamptz(u8),
+    Uuid,
 }
 
 impl fmt::Display for DataType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DataType::Varchar(Some(n)) => write!(f, "character varying({n})"),
+            DataType::Numeric(Some((p, s))) => write!(f, "numeric({p},{s})"),
+            DataType::Time(p @ 0..6) => write!(f, "time({p}) without time zone"),
+            DataType::Timestamp(p @ 0..6) => write!(f, "timestamp({p}) without time zone"),
+            DataType::Timestamptz(p @ 0..6) => write!(f, "timestamp({p}) with time zone"),
             t => f.write_str(t.base_name()),
         }
     }
@@ -42,6 +58,12 @@ impl DataType {
             DataType::Text => "text",
             DataType::Varchar(_) => "character varying",
             DataType::Bytea => "bytea",
+            DataType::Numeric(_) => "numeric",
+            DataType::Date => "date",
+            DataType::Time(_) => "time without time zone",
+            DataType::Timestamp(_) => "timestamp without time zone",
+            DataType::Timestamptz(_) => "timestamp with time zone",
+            DataType::Uuid => "uuid",
         }
     }
 
@@ -56,6 +78,12 @@ impl DataType {
             DataType::Text => "text",
             DataType::Varchar(_) => "varchar",
             DataType::Bytea => "bytea",
+            DataType::Numeric(_) => "numeric",
+            DataType::Date => "date",
+            DataType::Time(_) => "time",
+            DataType::Timestamp(_) => "timestamp",
+            DataType::Timestamptz(_) => "timestamptz",
+            DataType::Uuid => "uuid",
         }
     }
 
@@ -64,7 +92,24 @@ impl DataType {
     }
 
     pub(crate) fn is_number(self) -> bool {
-        self.is_int() || self == DataType::Double
+        self.is_int() || matches!(self, DataType::Double | DataType::Numeric(_))
+    }
+
+    /// Data lub znacznik czasu (nie sama godzina).
+    pub(crate) fn is_moment(self) -> bool {
+        matches!(self, DataType::Date | DataType::Timestamp(_) | DataType::Timestamptz(_))
+    }
+
+    /// Ten sam typ bez parametrów: `VARCHAR(5)` → `VARCHAR`, `NUMERIC(4,2)` → `NUMERIC`.
+    pub(crate) fn general(self) -> DataType {
+        match self {
+            DataType::Varchar(_) => DataType::Varchar(None),
+            DataType::Numeric(_) => DataType::Numeric(None),
+            DataType::Time(_) => DataType::Time(6),
+            DataType::Timestamp(_) => DataType::Timestamp(6),
+            DataType::Timestamptz(_) => DataType::Timestamptz(6),
+            t => t,
+        }
     }
 
     pub(crate) fn is_string(self) -> bool {
@@ -73,7 +118,10 @@ impl DataType {
 
     /// Czy wartości obu typów można porównywać operatorami `=`, `<` itd.
     pub(crate) fn comparable(self, other: DataType) -> bool {
-        (self.is_number() && other.is_number()) || (self.is_string() && other.is_string()) || self == other
+        (self.is_number() && other.is_number())
+            || (self.is_string() && other.is_string())
+            || (self.is_moment() && other.is_moment())
+            || self.general() == other.general()
     }
 }
 
@@ -93,6 +141,16 @@ pub enum Value {
     /// `TEXT` i `VARCHAR`
     Text(String),
     Bytea(Vec<u8>),
+    Numeric(Numeric),
+    /// Dni od 1970-01-01 (jak `LocalDate.toEpochDay()` w Javie).
+    Date(i32),
+    /// Mikrosekundy od północy.
+    Time(i64),
+    /// Mikrosekundy od 1970-01-01 00:00, bez strefy czasowej.
+    Timestamp(i64),
+    /// Mikrosekundy od 1970-01-01 00:00 UTC.
+    Timestamptz(i64),
+    Uuid([u8; 16]),
 }
 
 macro_rules! value_from {
@@ -105,7 +163,18 @@ macro_rules! value_from {
     )*};
 }
 value_from!(bool => Boolean, i16 => SmallInt, i32 => Integer, i64 => BigInt, f64 => Double,
-            &str => Text, String => Text, &[u8] => Bytea, Vec<u8> => Bytea);
+            &str => Text, String => Text, &[u8] => Bytea, Vec<u8> => Bytea, Numeric => Numeric);
+
+/// Chwila w czasie jako `TIMESTAMPTZ`.
+impl From<std::time::SystemTime> for Value {
+    fn from(t: std::time::SystemTime) -> Value {
+        let us = |d: std::time::Duration| i64::try_from(d.as_micros()).unwrap_or(i64::MAX);
+        Value::Timestamptz(match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => us(d),
+            Err(e) => -us(e.duration()),
+        })
+    }
+}
 
 impl<T: Into<Value>> From<Option<T>> for Value {
     fn from(v: Option<T>) -> Value {
@@ -128,6 +197,14 @@ impl fmt::Display for Value {
                 f.write_str("\\x")?;
                 b.iter().try_for_each(|x| write!(f, "{x:02x}"))
             }
+            Value::Numeric(n) => write!(f, "{n}"),
+            Value::Date(d) => f.write_str(&datetime::date_text(*d)),
+            Value::Time(t) => f.write_str(&datetime::time_text(*t)),
+            Value::Timestamp(t) => f.write_str(&datetime::timestamp_text(*t)),
+            Value::Timestamptz(t) => write!(f, "{}+00", datetime::timestamp_text(*t)),
+            Value::Uuid(u) => u.iter().enumerate().try_for_each(|(i, x)| {
+                write!(f, "{}{x:02x}", if matches!(i, 4 | 6 | 8 | 10) { "-" } else { "" })
+            }),
         }
     }
 }
@@ -147,10 +224,11 @@ impl Value {
         }
     }
 
-    /// Liczba (także całkowita) jako `f64`.
+    /// Dowolna liczba jako `f64` (dla `NUMERIC` najbliższa).
     pub fn as_f64(&self) -> Option<f64> {
-        match *self {
-            Value::Double(d) => Some(d),
+        match self {
+            Value::Double(d) => Some(*d),
+            Value::Numeric(n) => Some(n.to_f64()),
             _ => self.as_i64().map(|n| n as f64),
         }
     }
@@ -176,6 +254,36 @@ impl Value {
         }
     }
 
+    /// Liczba całkowita lub `NUMERIC` jako dokładna liczba dziesiętna.
+    pub fn as_numeric(&self) -> Option<Numeric> {
+        match self {
+            Value::Numeric(n) => Some(n.clone()),
+            _ => self.as_i64().map(Numeric::from),
+        }
+    }
+
+    /// Data lub znacznik czasu w mikrosekundach od 1970-01-01.
+    fn as_moment(&self) -> Option<i64> {
+        match *self {
+            Value::Date(d) => Some(i64::from(d) * DAY),
+            Value::Timestamp(t) | Value::Timestamptz(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// Wartość z zewnątrz (parametr): tekst bez znaku zero, daty w obsługiwanym zakresie.
+    pub(crate) fn validate(&self) -> Result<()> {
+        match *self {
+            Value::Text(ref s) if s.contains('\0') => {
+                Err(sql_err("22021", "invalid byte sequence for encoding \"UTF8\": 0x00"))
+            }
+            Value::Date(d) => datetime::check_date(d.into()).map(drop),
+            Value::Time(t) if !(0..=DAY).contains(&t) => Err(sql_err("22008", "time out of range")),
+            Value::Timestamp(t) | Value::Timestamptz(t) => datetime::check_timestamp(t).map(drop),
+            _ => Ok(()),
+        }
+    }
+
     /// Typ wartości; `None` dla NULL.
     pub(crate) fn data_type(&self) -> Option<DataType> {
         Some(match self {
@@ -187,6 +295,12 @@ impl Value {
             Value::Double(_) => DataType::Double,
             Value::Text(_) => DataType::Text,
             Value::Bytea(_) => DataType::Bytea,
+            Value::Numeric(_) => DataType::Numeric(None),
+            Value::Date(_) => DataType::Date,
+            Value::Time(_) => DataType::Time(6),
+            Value::Timestamp(_) => DataType::Timestamp(6),
+            Value::Timestamptz(_) => DataType::Timestamptz(6),
+            Value::Uuid(_) => DataType::Uuid,
         })
     }
 }
@@ -212,8 +326,13 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
         (Value::Text(a), Value::Text(b)) => a.as_bytes().cmp(b.as_bytes()),
         (Value::Bytea(a), Value::Bytea(b)) => a.cmp(b),
         (Value::Boolean(a), Value::Boolean(b)) => a.cmp(b),
+        (Value::Uuid(a), Value::Uuid(b)) => a.cmp(b),
+        (Value::Time(a), Value::Time(b)) => a.cmp(b),
+        (Value::Numeric(a), Value::Numeric(b)) => a.cmp(b),
+        (Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_), _) => a.as_moment().cmp(&b.as_moment()),
         _ => match (a.as_i64(), b.as_i64()) {
             (Some(a), Some(b)) => a.cmp(&b),
+            _ if !matches!(a, Value::Double(_)) && !matches!(b, Value::Double(_)) => a.as_numeric().cmp(&b.as_numeric()),
             _ => compare_f64(a.as_f64().unwrap_or(f64::NAN), b.as_f64().unwrap_or(f64::NAN)),
         },
     }
@@ -278,7 +397,70 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
             }
         }
         DataType::Bytea => parse_bytea(s).map(Value::Bytea),
+        DataType::Numeric(_) => {
+            let n = trim(s).parse::<Numeric>().map_err(|e| if e.sqlstate() == "22P02" { invalid_input(t, s) } else { e })?;
+            fit(Value::Numeric(n), t)
+        }
+        DataType::Uuid => parse_uuid(s).map(Value::Uuid).ok_or_else(|| invalid_input(t, s)),
+        DataType::Date | DataType::Time(_) | DataType::Timestamp(_) | DataType::Timestamptz(_) => parse_moment(s, t),
     }
+}
+
+fn parse_moment(s: &str, t: DataType) -> Result<Value> {
+    let p = datetime::parse(s, t.base_name())?;
+    let invalid = || sql_err("22007", format!("invalid input syntax for type {}: \"{s}\"", t.base_name()));
+    if let DataType::Time(_) = t {
+        return match p.days {
+            None => fit(Value::Time(p.time.ok_or_else(invalid)?), t),
+            Some(_) => Err(invalid()),
+        };
+    }
+    let days = datetime::check_date(p.days.ok_or_else(invalid)?)
+        .map_err(|_| sql_err("22008", format!("{} out of range: \"{s}\"", if t == DataType::Date { "date" } else { "timestamp" })))?;
+    let us = i64::from(days) * DAY + p.time.unwrap_or(0);
+    let v = match t {
+        DataType::Date => return Ok(Value::Date(days)),
+        DataType::Timestamp(_) => Value::Timestamp(us), // strefa w tekście jest pomijana (reguła standardu SQL)
+        _ => Value::Timestamptz(us - p.offset.unwrap_or(0)),
+    };
+    fit(v, t)
+}
+
+/// 32 cyfry szesnastkowe; kreska dozwolona po każdej czwórce, całość może być w `{}`.
+fn parse_uuid(s: &str) -> Option<[u8; 16]> {
+    let s = match s.strip_prefix('{') {
+        Some(inner) => inner.strip_suffix('}')?,
+        None => s,
+    };
+    let mut out = [0u8; 16];
+    let mut n = 0;
+    let mut dash_ok = false;
+    for c in s.chars() {
+        if c == '-' && dash_ok {
+            dash_ok = false;
+            continue;
+        }
+        let d = c.to_digit(16)? as u8;
+        *out.get_mut(n / 2)? |= if n % 2 == 0 { d << 4 } else { d };
+        n += 1;
+        dash_ok = n % 4 == 0 && n < 32;
+    }
+    (n == 32 && !s.ends_with('-')).then_some(out)
+}
+
+/// Dopasowuje wartość do parametrów typu: skala `NUMERIC`, ułamki sekund, zakres dat.
+fn fit(v: Value, t: DataType) -> Result<Value> {
+    Ok(match (v, t) {
+        (Value::Numeric(n), DataType::Numeric(Some((p, s)))) => Value::Numeric(n.fit(p, s)?),
+        (Value::Time(us), DataType::Time(p)) => Value::Time(datetime::round_us(us, p)),
+        (Value::Timestamp(us), DataType::Timestamp(p)) => {
+            Value::Timestamp(datetime::check_timestamp(datetime::round_us(us, p))?)
+        }
+        (Value::Timestamptz(us), DataType::Timestamptz(p)) => {
+            Value::Timestamptz(datetime::check_timestamp(datetime::round_us(us, p))?)
+        }
+        (v, _) => v,
+    })
 }
 
 fn parse_double(s: &str) -> Result<f64> {
@@ -354,7 +536,8 @@ fn fit_varchar(mut s: String, t: DataType, explicit: bool) -> Result<String> {
 /// do kolumny (INSERT/UPDATE), które dopuszcza mniej.
 pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
     let int4_bool = matches!((from, to), (DataType::Integer, DataType::Boolean) | (DataType::Boolean, DataType::Integer));
-    from == to || to.is_string() || (from.is_number() && to.is_number()) || (explicit && (from.is_string() || int4_bool))
+    let moments = from.is_moment() && (to.is_moment() || matches!(to, DataType::Time(_)) && from != DataType::Date);
+    from.general() == to.general() || moments || to.is_string() || (from.is_number() && to.is_number()) || (explicit && (from.is_string() || int4_bool))
 }
 
 /// Wykonuje rzutowanie dozwolone przez [`can_cast`].
@@ -374,7 +557,22 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
             }
             int_value(r as i64, t)
         }
+        (Value::Numeric(n), t) if t.is_int() => n.to_i64().ok_or_else(|| out_of_range(t)).and_then(|n| int_value(n, t)),
+        (Value::Numeric(n), DataType::Double) => parse_double(&n.to_string()).map(Value::Double),
+        (Value::Double(d), DataType::Numeric(_)) => fit(Value::Numeric(Numeric::from_f64(d)?), to),
+        (v, DataType::Numeric(_)) => fit(Value::Numeric(v.as_numeric().unwrap_or_default()), to),
         (v, DataType::Double) if v.as_f64().is_some() => Ok(Value::Double(v.as_f64().unwrap_or_default())),
+        (v, t) if t.is_moment() || matches!(t, DataType::Time(_)) => {
+            let us = v.as_moment().unwrap_or_default();
+            let v = match t {
+                DataType::Date => Value::Date(us.div_euclid(DAY) as i32),
+                DataType::Timestamp(_) => Value::Timestamp(us),
+                DataType::Timestamptz(_) => Value::Timestamptz(us),
+                _ if matches!(v, Value::Time(_)) => v,
+                _ => Value::Time(us.rem_euclid(DAY)),
+            };
+            fit(v, t)
+        }
         (v, t) => match v.as_i64() {
             Some(n) if t.is_int() => int_value(n, t),
             _ => Ok(v), // ten sam typ

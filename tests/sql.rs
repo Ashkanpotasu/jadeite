@@ -135,7 +135,7 @@ fn error_codes() {
         ("SELECT 1 / 0", "22012"), ("SELECT 1 % 0", "22012"), ("SELECT 1::float8 / 0", "22012"), ("SELECT 2147483647 + 1", "22003"),
         ("SELECT 9223372036854775807 + 1", "22003"), ("SELECT 300::smallint * 300::smallint", "22003"), ("SELECT -(-32768)::smallint", "22003"),
         ("SELECT 1e300::float8 * 1e300", "22003"), ("SELECT 'a' LIKE 'a\\'", "22025"), ("SELECT 'a' LIKE 'a' ESCAPE 'xy'", "22019"),
-        ("SELECT 1.5::float8 % 2", "42883"), ("SELECT 1.5", "0A000"), ("SELECT 1 + 1.5", "0A000"), ("SELECT 99999999999999999999", "0A000"),
+        ("SELECT 1.5::float8 % 2", "42883"), ("SELECT 1.5 / 0", "22012"), ("SELECT 99999999999999999999::bigint", "22003"),
         ("SELECT id FROM t ORDER BY 2", "42P10"), ("SELECT id FROM t ORDER BY 'x'", "42601"), ("SELECT id AS a, n AS a FROM t ORDER BY a", "42702"),
         ("SELECT id FROM t LIMIT -1", "2201W"), ("SELECT id FROM t OFFSET -1", "2201X"), ("SELECT id FROM t LIMIT id", "42P10"),
         ("INSERT INTO t VALUES (1, 'abcdef')", "22001"), ("INSERT INTO t VALUES (1, 'abc   ')", "ok"), ("INSERT INTO t VALUES (1, 'x')", "23505"),
@@ -151,12 +151,11 @@ fn error_codes() {
         ("CREATE TABLE x (a INT NULL NOT NULL)", "42601"), ("CREATE TABLE x (a BOOL DEFAULT NOT NULL)", "42601"), ("CREATE TABLE user (a INT)", "42601"),
         ("CREATE TABLE x (a VARCHAR(0))", "22023"), ("DROP TABLE nope", "42P01"), ("DROP TABLE IF EXISTS nope", "ok"),
         // znane PostgreSQL, u nas jeszcze nie: wyraźny błąd zamiast cichego pominięcia
-        ("CREATE TABLE x (a NUMERIC(10,2))", "0A000"), ("CREATE TABLE x (a INT UNIQUE)", "0A000"), ("CREATE TABLE x (a INT CHECK (a > 0))", "0A000"),
-        ("CREATE TABLE x (a INT REFERENCES t)", "0A000"), ("SELECT count(*) FROM t", "0A000"), ("SELECT * FROM t JOIN t x ON true", "0A000"),
-        ("SELECT * FROM t, t x", "0A000"), ("SELECT DISTINCT id FROM t", "0A000"), ("SELECT id FROM t FOR UPDATE", "0A000"),
-        ("SELECT id FROM t GROUP BY id", "0A000"), ("SELECT (SELECT 1)", "0A000"), ("SELECT CASE WHEN true THEN 1 END", "0A000"),
-        ("DELETE FROM t RETURNING id", "0A000"), ("INSERT INTO t VALUES (9, 'x') ON CONFLICT DO NOTHING", "0A000"), ("BEGIN", "0A000"),
-        ("ALTER TABLE t ADD x INT", "0A000"), ("CREATE INDEX i ON t (n)", "0A000"), ("SELECT '{}'::jsonb", "0A000"), ("SELECT 1 ^ 2", "0A000"),
+        ("CREATE TABLE x (a INT REFERENCES t)", "0A000"), ("SELECT * FROM t JOIN t x ON true", "0A000"),
+        ("SELECT * FROM t, t x", "0A000"), ("SELECT id FROM t FOR UPDATE", "0A000"),
+        ("SELECT (SELECT 1)", "0A000"), ("SELECT CASE WHEN true THEN 1 END", "0A000"),
+        ("INSERT INTO t VALUES (9, 'x') ON CONFLICT DO NOTHING", "0A000"), ("BEGIN", "0A000"),
+        ("ALTER TABLE t ADD x INT", "0A000"), ("SELECT now() - now()", "0A000"), ("SELECT '{}'::jsonb", "0A000"), ("SELECT 1 ^ 2", "0A000"),
         ("SELECT 1 UNION SELECT 2", "0A000"), ("", "ok"), ("-- nic", "ok"), (";", "ok"),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");
@@ -340,7 +339,12 @@ impl Rng {
 /// Losowe instrukcje porównywane z `BTreeMap`; mały cache i ponowne otwieranie pliku.
 #[test]
 fn random_statements_match_reference_model() {
-    let mut db = TempDb::with(&["CREATE TABLE t (id INT PRIMARY KEY, v TEXT, n INT)"]);
+    // indeksy muszą nadążać za każdą zmianą; u = id w innej postaci, więc jest unikalne jak id
+    let mut db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, v TEXT, n INT, u NUMERIC(9,1) UNIQUE)",
+        "CREATE INDEX ON t (n)",
+        "CREATE INDEX ON t (n, u)",
+    ]);
     let mut model: BTreeMap<i32, (String, i32)> = BTreeMap::new();
     let mut rng = Rng(0xC0FFEE);
     for step in 0..6000 {
@@ -351,7 +355,7 @@ fn random_statements_match_reference_model() {
         let v: String = (0..len).map(|_| (b'a' + rng.below(26) as u8) as char).collect();
         match rng.below(100) {
             0..60 => {
-                let r = db.execute("INSERT INTO t VALUES ($1, $2, $3)", &[id.into(), v.as_str().into(), n.into()]);
+                let r = db.execute("INSERT INTO t VALUES ($1, $2, $3, -$1 / 2.0)", &[id.into(), v.as_str().into(), n.into()]);
                 match r {
                     Ok(1) => assert!(model.insert(id, (v, n)).is_none()),
                     Err(e) if e.sqlstate() == "23505" => assert!(model.contains_key(&id)),
@@ -366,7 +370,7 @@ fn random_statements_match_reference_model() {
             }
             75..85 => {
                 // przesunięcie kluczy: może się zderzyć z istniejącymi i wtedy nic się nie zmienia
-                let c = db.execute("UPDATE t SET id = id + 7 WHERE id >= $1 AND id <= $2", &[id.into(), hi.into()]);
+                let c = db.execute("UPDATE t SET id = id + 7, u = -(id + 7) / 2.0 WHERE id >= $1 AND id <= $2", &[id.into(), hi.into()]);
                 let moved: Vec<_> = model.range(id..=hi).map(|(k, x)| (*k, x.clone())).collect();
                 let mut next = model.clone();
                 moved.iter().for_each(|(k, _)| drop(next.remove(k)));
@@ -389,6 +393,13 @@ fn random_statements_match_reference_model() {
             }
             _ => db.reopen(),
         }
+        if step % 5 == 0 {
+            let by_n = format!("{:?}", model.iter().filter(|(_, x)| x.1 == n).map(|(k, _)| *k).collect::<Vec<_>>());
+            let got = show(&db, &format!("SELECT id FROM t WHERE n = {n} ORDER BY id"));
+            assert_eq!(format!("[{}]", got.replace(';', ",")), by_n);
+            let by_u = if model.contains_key(&id) { id.to_string() } else { String::new() };
+            assert_eq!(show(&db, &format!("SELECT id FROM t WHERE u = -{id} / 2.0")), by_u);
+        }
         if step % 500 == 499 {
             db.check_integrity().unwrap();
             let rows = db.query("SELECT id, v, n FROM t", &[]).unwrap().map(|r| {
@@ -400,7 +411,7 @@ fn random_statements_match_reference_model() {
     }
     db.execute("DROP TABLE t", &[]).unwrap();
     let s = db.check_integrity().unwrap();
-    assert_eq!(s.entries, 1); // w katalogu został tylko licznik tabel
+    assert_eq!(s.entries, 1); // w katalogu został tylko licznik obiektów
     assert_eq!(s.free_pages + 2, s.total_pages); // wszystko inne wróciło na listę wolnych
 }
 
@@ -427,7 +438,7 @@ fn garbage_sql_never_panics() {
         "SELECT", "FROM", "t", "WHERE", "id", "v", "*", ",", "(", ")", "=", "<", "-", "+", "/", "%", "||", "1", "0", "2.5", "'a'", "''",
         "NULL", "NOT", "AND", "OR", "IN", "BETWEEN", "LIKE", "ESCAPE", "IS", "DISTINCT", "::", "int", "text", "varchar(1)", "float8", "bytea",
         "CAST", "AS", "ORDER", "BY", "LIMIT", "OFFSET", "FETCH", "FIRST", "ROWS", "ONLY", "INSERT INTO t", "VALUES", "DEFAULT", "UPDATE t SET",
-        "DELETE FROM t", "true", "-9223372036854775808", "99999999999999999999", "E'\\x", "\"", "$1", "ż", ".", ";", "--", "/*", "smallint", "id = id",
+        "DELETE FROM t", "RETURNING", "GROUP", "HAVING", "count(*)", "sum(", "max(", "coalesce(", "round(", "now()", "numeric(3,1)", "date", "'2024-01-31'", "timestamptz", "true", "-9223372036854775808", "99999999999999999999", "E'\\x", "\"", "$1", "ż", ".", ";", "--", "/*", "smallint", "id = id",
     ];
     let starts = ["SELECT", "SELECT id FROM t WHERE", "SELECT v, id FROM t ORDER BY", "UPDATE t SET v =", "DELETE FROM t WHERE", "INSERT INTO t VALUES (3,", ""];
     let mut rng = Rng(77);
@@ -438,8 +449,18 @@ fn garbage_sql_never_panics() {
             sql.push(' ');
             sql.push_str(words[rng.below(words.len() as u64) as usize]);
         }
-        let mut tx = db.begin().unwrap(); // porzucona = bez zmian w danych
-        let results = [tx.execute(&sql, &[]).map(|_| ()), db.query(&sql, &[]).and_then(|mut r| r.try_for_each(|r| r.map(drop)))];
+        // porzucone transakcje = bez zmian w danych
+        let mut tx = db.begin().unwrap();
+        let executed = tx.execute(&sql, &[]).map(drop);
+        drop(tx);
+        let mut tx = db.begin().unwrap();
+        let queried = tx.query(&sql, &[]).map(drop);
+        drop(tx);
+        let results = [
+            executed,
+            queried,
+            db.read().query(&sql, &[]).and_then(|mut r| r.try_for_each(|r| r.map(drop))),
+        ];
         for r in results {
             match r {
                 Ok(()) => ok += 1,
@@ -534,9 +555,225 @@ fn table_tree_grows_and_shrinks_row_by_row() {
             };
             assert_eq!(db.execute("DELETE FROM t WHERE k = $1", &[key(k).into()]).unwrap(), 1);
             if i % 50 == 0 || i > 1480 {
-                assert_eq!(db.check_integrity().unwrap().entries, 1499 - i as u64 + 2); // + 2 wpisy katalogu
+                assert_eq!(db.check_integrity().unwrap().entries, 1499 - i as u64 + 3); // + 3 wpisy katalogu
             }
         }
         assert_eq!(show(&db, "SELECT k FROM t"), "");
     }
+}
+
+#[test]
+fn numeric_dates_uuid_and_functions() {
+    let db = TempDb::new();
+    for (e, want) in [
+        ("1.5", "1.5"), ("1 + 1.50", "2.50"), ("99999999999999999999 + 1", "100000000000000000000"), ("1.10 * 2.0", "2.200"),
+        ("10 / 4.0", "2.5000000000000000"), ("1 / 3.0", "0.33333333333333333333"), ("7.5 % 2", "1.5"), ("-(1.5)", "-1.5"),
+        ("2.5::int", "3"), ("2.5::float8::int", "2"), ("1.005::numeric(10,2)", "1.01"), ("1e3", "1000"), ("1.0 = 1.00", "true"),
+        ("0.1 + 0.2 = 0.3", "true"), ("1.5 + 1::float8", "2.5"), ("'12.50'::numeric(5,1)", "12.5"), ("1 = 1.0", "true"),
+        ("round(2.567, 2)", "2.57"), ("round(1250, -2)", "1300"), ("round(-1250.5, -2)", "-1300"), ("round(1249, -2)", "1200"), ("round(-2.5)", "-3"),
+        ("round(2.5::float8)", "2"), ("abs(-5)", "5"), ("abs(-1.20)", "1.20"), ("round(5, -200000)", "0"),
+        ("'2024-02-29'::date + 1", "2024-03-01"), ("DATE '2024-03-01' - DATE '2024-02-28'", "2"), ("1 + DATE '1999-12-31'", "2000-01-01"),
+        ("'2024-01-01'::timestamp", "2024-01-01 00:00:00"), ("TIMESTAMPTZ '2024-01-01 10:00+02'", "2024-01-01 08:00:00+00"),
+        ("'2024-01-01 10:00:00.1234567'::timestamp", "2024-01-01 10:00:00.123457"), ("'2024-05-06 07:08:09.6'::timestamp(0)", "2024-05-06 07:08:10"),
+        ("TIME '23:59:59.5'", "23:59:59.5"), ("DATE '2024-01-01' < TIMESTAMP '2024-01-01 00:00:01'", "true"),
+        ("'2024-05-06 07:08:09'::timestamp::date", "2024-05-06"), ("now() = current_timestamp", "true"), ("current_date = now()::date", "true"),
+        ("'A0EEBC99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"), ("length(gen_random_uuid()::text)", "36"),
+        ("gen_random_uuid() = gen_random_uuid()", "false"),
+        ("coalesce(NULL, 2, 3.5)", "2"), ("coalesce(NULL, 'x')", "x"), ("coalesce(NULL, NULL)", "NULL"), ("nullif(1, 1)", "NULL"), ("nullif(1, 2)", "1"),
+        ("lower('ŻÓŁĆ') || upper('ß')", "żółćß"), ("length('żółć')", "4"), ("length(NULL)", "NULL"),
+    ] {
+        assert_eq!(show(&db, &format!("SELECT {e}")), want, "{e}");
+    }
+    for (e, want) in [
+        ("'2023-02-29'::date", "22008"), ("'abc'::date", "22007"), ("'x'::uuid", "22P02"), ("'1.x'::numeric", "22P02"), ("1000::numeric(3,0)", "22003"),
+        ("nope(1)", "42883"), ("lower(1)", "42883"), ("round(1.5::float8, 1)", "42883"), ("coalesce(1, true)", "42804"), ("true + 1.5", "42883"),
+        ("'NaN'::numeric", "0A000"), ("DATE '2024-01-01' + 2000000000", "22008"), ("nextval('nope')", "42P01"), ("sum(1) + sum(sum(1))", "42803"),
+    ] {
+        assert_eq!(code(&db, &format!("SELECT {e}")), want, "{e}");
+    }
+    // wartości wracają z pliku i działają jako klucz główny oraz indeks
+    let mut db = TempDb::with(&[
+        "CREATE TABLE t (n NUMERIC(12,3), d DATE, ts TIMESTAMPTZ, u UUID UNIQUE, tm TIME, PRIMARY KEY (n, d, ts))",
+        "INSERT INTO t VALUES (10, '2024-01-02', '2024-01-02 03:04:05.678Z', 'a0eebc999c0b4ef8bb6d6bb9bd380a11', '01:02')",
+        "INSERT INTO t VALUES (-2.5, '0001-01-01', '1969-12-31 23:59:59+00', NULL, NULL), (9.75, '2024-01-02', '2024-01-01', NULL, NULL)",
+    ]);
+    db.reopen();
+    assert_eq!(show(&db, "SELECT n, d FROM t"), "-2.500|0001-01-01; 9.750|2024-01-02; 10.000|2024-01-02");
+    assert_eq!(show(&db, "SELECT * FROM t WHERE u = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'"),
+        "10.000|2024-01-02|2024-01-02 03:04:05.678+00|a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|01:02:00");
+    for (w, want) in [("n = 10", "1"), ("n = 10.0001", "0"), ("n = 10::float8", "1"), ("n > 9.7", "2"), ("n = 9.75 AND d = '2024-01-02'::timestamp", "1"),
+        ("n = 9.75 AND d >= '2024-01-01 12:00'::timestamp", "1"), ("n = 10 AND d = '2024-01-02' AND ts > DATE '2024-01-02'", "1")] {
+        assert_eq!(show(&db, &format!("SELECT count(*) FROM t WHERE {w}")), want, "{w}");
+    }
+    let now = std::time::SystemTime::now();
+    assert_eq!(db.query("SELECT $1 <= now()", &[now.into()]).unwrap().next().unwrap().unwrap()[0], Value::Boolean(true));
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn sequences_and_identity() {
+    let mut db = TempDb::with(&[
+        "CREATE SEQUENCE s START 10 INCREMENT BY 50",
+        "CREATE TABLE a (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v TEXT)",
+        "CREATE TABLE b (id SERIAL, v TEXT, n BIGINT DEFAULT nextval('s'))",
+    ]);
+    assert_eq!(show(&db, "SELECT nextval('s'), nextval('public.s')"), "10|60");
+    // wydane numery nie wracają po rollbacku (Hibernate używa ich dalej)
+    let mut tx = db.begin().unwrap();
+    assert_eq!(tx.query("SELECT nextval('s')", &[]).unwrap().next().unwrap().unwrap()[0], Value::BigInt(110));
+    tx.rollback();
+    assert_eq!(show(&db, "SELECT nextval('s')"), "160");
+    db.reopen();
+    assert_eq!(show(&db, "SELECT nextval('s')"), "210");
+
+    assert_eq!(show(&db, "INSERT INTO a (v) VALUES ('x'), ('y') RETURNING id, v"), "1|x; 2|y");
+    assert_eq!(code(&db, "INSERT INTO a VALUES (5, 'z')"), "428C9");
+    assert_eq!(code(&db, "UPDATE a SET id = 5"), "428C9");
+    assert_eq!(show(&db, "INSERT INTO a OVERRIDING SYSTEM VALUE VALUES (7, 'z') RETURNING *"), "7|z");
+    assert_eq!(show(&db, "INSERT INTO a VALUES (DEFAULT, 'q') RETURNING id"), "3");
+    assert_eq!(show(&db, "INSERT INTO b (v) VALUES ('x') RETURNING *"), "1|x|260");
+    assert_eq!(show(&db, "INSERT INTO b VALUES (40, 'y', 0) RETURNING id"), "40");
+
+    db.reopen();
+    assert_eq!(show(&db, "INSERT INTO a (v) VALUES ('po otwarciu') RETURNING id"), "4");
+
+    let r = db.read();
+    assert_eq!(r.query("SELECT nextval('s')", &[]).err().unwrap().sqlstate(), "25006");
+    drop(r);
+    for (sql, want) in [
+        ("DROP SEQUENCE s", "2BP01"), ("DROP SEQUENCE a_id_seq", "2BP01"), ("DROP SEQUENCE nope", "42P01"), ("CREATE SEQUENCE a", "42P07"),
+        ("CREATE SEQUENCE z INCREMENT BY 0", "22023"), ("CREATE SEQUENCE small MINVALUE 0 MAXVALUE 1 START 1", "ok"), ("SELECT nextval('small')", "ok"),
+        ("SELECT nextval('small')", "2200H"), ("CREATE SEQUENCE z MAXVALUE 1", "22023"), ("SELECT setval('small', 5)", "22003"), ("SELECT setval('small', 1, false)", "ok"),
+        ("SELECT nextval('small')", "ok"), ("DROP TABLE b", "ok"), ("DROP SEQUENCE s, small", "ok"), ("SELECT nextval('s')", "42P01"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    // sekwencja utworzona na nowo pod tą samą nazwą zaczyna od początku, także po rollbacku
+    let mut tx = db.begin().unwrap();
+    tx.execute("CREATE SEQUENCE s START 500", &[]).unwrap();
+    tx.query("SELECT nextval('s')", &[]).unwrap();
+    tx.rollback();
+    db.execute("CREATE SEQUENCE s", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT nextval('s')"), "1");
+    db.check_integrity().unwrap();
+
+    // numery z wielu wątków są różne (ręcznie wstawione 7 zderzyłoby się z sekwencją)
+    db.execute("DELETE FROM a", &[]).unwrap();
+    let ids = std::thread::scope(|s| {
+        let db = &*db;
+        let t: Vec<_> = (0..4).map(|_| s.spawn(move || (0..50).map(|_| show(db, "INSERT INTO a (v) VALUES ('t') RETURNING id")).collect::<Vec<_>>())).collect();
+        t.into_iter().flat_map(|t| t.join().unwrap()).collect::<Vec<_>>()
+    });
+    assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 200);
+}
+
+#[test]
+fn unique_check_indexes_and_returning() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, email TEXT UNIQUE, a INT, b INT, CONSTRAINT ab UNIQUE (a, b), CHECK (a <> b), n INT CHECK (n > 0))",
+        "INSERT INTO t VALUES (1, 'x', 1, 2, 5), (2, NULL, 1, NULL, NULL), (3, NULL, 1, NULL, 7)", // NULL-e się nie powtarzają
+    ]);
+    let e = sql_error(db.execute("INSERT INTO t VALUES (4, 'x')", &[]));
+    assert_eq!((e.code, e.message.as_str()), ("23505", "duplicate key value violates unique constraint \"t_email_key\""));
+    assert_eq!(e.detail.as_deref(), Some("Key (email)=(x) already exists."));
+    assert!(sql_error(db.execute("INSERT INTO t VALUES (4, 'y', 1, 2)", &[])).message.contains("\"ab\""));
+    let e = sql_error(db.execute("INSERT INTO t VALUES (4, 'y', 3, 3)", &[]));
+    assert_eq!((e.code, e.message.as_str()), ("23514", "new row for relation \"t\" violates check constraint \"t_check\""));
+    assert_eq!(e.detail.as_deref(), Some("Failing row contains (4, y, 3, 3, null)."));
+    assert!(sql_error(db.execute("UPDATE t SET n = n - 5", &[])).message.contains("\"t_n_check\""));
+    // zamiana wartości unikalnych w jednej instrukcji
+    db.execute("UPDATE t SET email = 'y' WHERE id = 2", &[]).unwrap();
+    assert_eq!(db.execute("UPDATE t SET b = id * 10", &[]).unwrap(), 3);
+    assert_eq!(db.execute("UPDATE t SET b = 40 - b, id = 4 - id", &[]).unwrap(), 3);
+    db.check_integrity().unwrap();
+    assert_eq!(code(&db, "UPDATE t SET email = 'x' WHERE email = 'y'"), "23505");
+    assert_eq!(show(&db, "SELECT id, b FROM t WHERE email IN ('x', 'y', 'x') ORDER BY id DESC"), "3|30; 2|20");
+
+    for (sql, want) in [
+        ("CREATE INDEX i ON t (n)", "ok"), ("CREATE INDEX i ON t (a)", "42P07"), ("CREATE INDEX IF NOT EXISTS i ON t (a)", "ok"),
+        ("CREATE UNIQUE INDEX u ON t (a)", "23505"), ("CREATE UNIQUE INDEX u ON t (b, a)", "ok"), ("CREATE INDEX ON t (nope)", "42703"),
+        ("CREATE INDEX ON nope (a)", "42P01"), ("DROP INDEX t_email_key", "2BP01"), ("DROP INDEX t_pkey", "2BP01"), ("DROP INDEX nope", "42704"),
+        ("CREATE TABLE i (a INT)", "42P07"), ("CREATE TABLE x (a INT, UNIQUE (a, a))", "42701"), ("CREATE TABLE x (a INT CHECK (a))", "42804"),
+        ("CREATE TABLE x (a INT CHECK (sum(a) > 1))", "42803"), ("DROP INDEX u", "ok"), ("DROP INDEX IF EXISTS u", "ok"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    assert_eq!(sql_error(db.execute("UPDATE t SET email = $1 WHERE id = 1", &["k".repeat(600).into()])).code, "54000");
+    db.reopen();
+    assert_eq!(show(&db, "SELECT id FROM t WHERE n = 7"), "1");
+    assert_eq!(show(&db, "UPDATE t AS x SET n = 1 WHERE n = 7 RETURNING x.id, n + 1 AS m"), "1|2");
+    assert_eq!(show(&db, "DELETE FROM t WHERE id < 3 RETURNING id"), "1; 2");
+    assert_eq!(code(&db, "DELETE FROM t RETURNING count(*)"), "42803");
+    assert_eq!(db.execute("DELETE FROM t RETURNING id", &[]).unwrap(), 1);
+    db.execute("INSERT INTO t VALUES (1, 'x')", &[]).unwrap();
+    db.execute("DELETE FROM t", &[]).unwrap();
+    db.execute("INSERT INTO t VALUES (1, 'x')", &[]).unwrap();
+    db.check_integrity().unwrap();
+    db.execute("DROP TABLE t", &[]).unwrap();
+    let s = db.check_integrity().unwrap();
+    assert_eq!((s.entries, s.free_pages + 2), (1, s.total_pages));
+}
+
+#[test]
+fn grouping_and_aggregates() {
+    let db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, g TEXT, n INT, p NUMERIC(8,2), f FLOAT8, ok BOOL)",
+        "INSERT INTO t VALUES (1,'a',10,1.50,0.5,true), (2,'b',20,2.25,1.5,false), (3,'a',NULL,NULL,NULL,NULL), (4,NULL,10,1,2,true), (5,NULL,30,4,4,true)",
+    ]);
+    for (sql, want) in [
+        ("SELECT count(*), count(n), count(DISTINCT n), sum(n), avg(n), min(g), max(n) FROM t", "5|4|3|70|17.5000000000000000|a|30"),
+        ("SELECT sum(p), avg(p), sum(f), avg(f), bool_and(ok), bool_or(ok) FROM t", "8.75|2.1875000000000000|8|2|false|true"),
+        ("SELECT count(*), sum(n), max(g) FROM t WHERE id > 99", "0|NULL|NULL"),
+        ("SELECT g, count(*) FROM t WHERE id > 99 GROUP BY g", ""),
+        ("SELECT g, count(*), sum(n) FROM t GROUP BY g ORDER BY g", "a|2|10; b|1|20; NULL|2|40"),
+        ("SELECT g, count(*) AS c FROM t GROUP BY 1 HAVING count(*) > 1 ORDER BY c, g DESC", "NULL|2; a|2"),
+        ("SELECT n / 10 AS k, count(*) FROM t GROUP BY n / 10 ORDER BY k NULLS FIRST", "NULL|1; 1|2; 2|1; 3|1"),
+        ("SELECT n + 1, sum(id) + 1 FROM t GROUP BY n ORDER BY max(id) DESC LIMIT 2", "31|6; 11|6"),
+        ("SELECT g, n FROM t GROUP BY id ORDER BY id LIMIT 2", "a|10; b|20"), // id to klucz główny
+        ("SELECT ok, g, count(*) FROM t GROUP BY ok, g ORDER BY ok, g", "false|b|1; true|a|1; true|NULL|2; NULL|a|1"),
+        ("SELECT DISTINCT n FROM t ORDER BY n", "10; 20; 30; NULL"),
+        ("SELECT DISTINCT n FROM t ORDER BY n DESC OFFSET 1 LIMIT 2", "30; 20"),
+        ("SELECT 1 FROM t HAVING count(*) > 4", "1"), ("SELECT count(*)", "1"),
+        ("SELECT DISTINCT count(*) FROM t GROUP BY g ORDER BY count(*)", "1; 2"),
+    ] {
+        assert_eq!(show(&db, sql), want, "{sql}");
+    }
+    for (sql, want) in [
+        ("SELECT g, count(*) FROM t", "42803"), ("SELECT n FROM t GROUP BY g", "42803"), ("SELECT * FROM t WHERE count(*) > 1", "42803"),
+        ("SELECT sum(count(*)) FROM t", "42803"), ("SELECT sum(g) FROM t", "42883"), ("SELECT count(*) FROM t GROUP BY count(*)", "42803"),
+        ("SELECT DISTINCT n FROM t ORDER BY id", "42P10"), ("SELECT count(*) AS c FROM t GROUP BY c", "42803"), ("SELECT g FROM t GROUP BY 2", "42P10"),
+        ("SELECT max(ok) FROM t", "42883"), ("SELECT lower(DISTINCT g) FROM t", "42809"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    let types: Vec<_> = db.query("SELECT count(*), sum(n), avg(n), sum(f) FROM t", &[]).unwrap().columns().iter().map(|c| (c.name.clone(), c.data_type)).collect();
+    let want = [("count", DataType::BigInt), ("sum", DataType::BigInt), ("avg", DataType::Numeric(None)), ("sum", DataType::Double)];
+    assert!(types.iter().map(|(n, t)| (n.as_str(), *t)).eq(want), "{types:?}");
+}
+
+/// Plik zapisany przez prawdziwą wersję z formatem 4 (faza 5a) otwiera się i działa dalej.
+#[test]
+fn format_4_file_still_works() {
+    let mut db = TempDb::new();
+    db.db = None;
+    remove(&db.path);
+    std::fs::write(&db.path, include_bytes!("data/format4.jdt")).unwrap();
+    for round in 0..2 {
+        db.reopen();
+        db.check_integrity().unwrap();
+        assert_eq!(db.get(b"k").unwrap().unwrap(), b"v");
+        assert_eq!(show(&db, "SELECT * FROM t WHERE id < 3"), "1|x|1.5; 2|abc|NULL");
+        assert_eq!(show(&db, "SELECT * FROM f"), "-1; 2.5");
+        assert_eq!(show(&db, "SELECT v FROM n"), "a; b");
+        if round == 0 {
+            assert!(sql_error(db.execute("INSERT INTO t VALUES (1)", &[])).message.contains("t_pkey"));
+            db.execute("CREATE INDEX ON t (name)", &[]).unwrap();
+            db.execute("INSERT INTO t (id) VALUES (3)", &[]).unwrap();
+            db.execute("INSERT INTO f VALUES (9)", &[]).unwrap();
+            db.execute("DELETE FROM f WHERE d = 9", &[]).unwrap();
+        }
+    }
+    assert_eq!(show(&db, "SELECT id FROM t WHERE name = 'abc' ORDER BY id"), "2; 3");
+    db.execute("DROP TABLE t, n, f", &[]).unwrap();
+    db.check_integrity().unwrap();
 }

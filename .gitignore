@@ -25,6 +25,8 @@ fuzz/coverage/
 # --- Pliki bazy danych --------------------------------------------------------
 # Bazy tworzone lokalnie przy eksperymentach (testy i bench używają katalogu tymczasowego systemu).
 *.jdt
+# wyjątek: wzorcowe pliki do testów zgodności formatu
+!tests/data/*.jdt
 # Przyszłe pliki pomocnicze bazy (WAL, pliki tymczasowe, blokady) – faza 3+
 *.jdt-*
 *.wal

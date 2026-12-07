@@ -6,21 +6,25 @@
 mod ast;
 mod catalog;
 mod codec;
+mod datetime;
 mod exec;
 mod expr;
 mod lexer;
+mod numeric;
 mod parser;
 mod types;
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::{Arc, RwLock};
 
 pub use exec::{ColumnInfo, Row, Rows};
+pub use numeric::Numeric;
 pub use types::{DataType, Value};
 
 use crate::btree::{BTree, Checker, Iter, Root, Source, TreeStats};
-use crate::error::{Result, sql_err};
+use crate::error::{Error, Result, sql_err};
 use crate::pager::{PageRead, WriteView};
 
 /// Ile sparsowanych zapytań pamiętamy.
@@ -29,13 +33,35 @@ const STATEMENTS: usize = 256;
 /// Pamięć wspólna dla wszystkich transakcji jednej bazy.
 #[derive(Default)]
 pub(crate) struct Shared {
-    schema: catalog::SchemaCache,
+    objects: catalog::Objects,
     /// Tekst SQL → sparsowana instrukcja (aplikacje wysyłają w kółko te same teksty).
     statements: RwLock<HashMap<String, Arc<parser::Parsed>>>,
 }
 
 /// Instrukcja gotowa do wykonania (sparsowana, z właściwą liczbą parametrów).
 pub(crate) struct Prepared(Arc<parser::Parsed>);
+
+impl Prepared {
+    pub fn is_select(&self) -> bool {
+        matches!(self.0.stmt, ast::Statement::Select(_))
+    }
+
+    /// Czy instrukcja zwraca wiersze (SELECT albo zmiana z RETURNING).
+    pub fn returns_rows(&self) -> bool {
+        match &self.0.stmt {
+            ast::Statement::Select(_) => true,
+            ast::Statement::Insert(i) => !i.returning.is_empty(),
+            ast::Statement::Update(u) => !u.returning.is_empty(),
+            ast::Statement::Delete { returning, .. } => !returning.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Czy instrukcja wymaga transakcji piszącej (także SELECT z `nextval`).
+    pub fn writes(&self) -> bool {
+        !self.is_select() || self.0.sequences
+    }
+}
 
 impl Shared {
     pub fn prepare(&self, sql: &str, params: &[Value]) -> Result<Prepared> {
@@ -58,30 +84,52 @@ impl Shared {
                 format!("{} parameters were supplied, but the statement requires {}", params.len(), parsed.params),
             ));
         }
-        if params.iter().any(|p| p.as_str().is_some_and(|s| s.contains('\0'))) {
-            return Err(sql_err("22021", "invalid byte sequence for encoding \"UTF8\": 0x00"));
-        }
+        params.iter().try_for_each(Value::validate)?;
         Ok(Prepared(parsed))
     }
 
-    /// Wykonuje SELECT. `private`: patrz [`WriteView::schema_changed`].
-    pub fn query<'a>(
+    /// SELECT bez zmian w bazie (na snapshocie).
+    pub fn query<'a>(&self, source: Source<'a>, p: &Prepared, sql: &str, params: &[Value], started: Option<i64>) -> Result<Rows<'a>> {
+        let ast::Statement::Select(s) = &p.0.stmt else {
+            return Err(sql_err("25006", "cannot change data in a read-only transaction"));
+        };
+        let clock = started.map_or_else(OnceCell::new, OnceCell::from);
+        let env = exec::Env { shared: self, params, now: &clock, private: false };
+        exec::select(source, env, s, false).map(|r| r.0).map_err(|e| e.with_char_position(sql))
+    }
+
+    /// Dowolna instrukcja w transakcji piszącej, rozpoczętej w chwili `started`
+    /// (`None` = teraz). Zwraca liczbę
+    /// zmienionych wierszy i wiersze (RETURNING, SELECT).
+    pub fn run(
         &self,
-        source: Source<'a>,
-        private: bool,
+        w: &mut WriteView,
         p: &Prepared,
         sql: &str,
         params: &[Value],
-    ) -> Result<Rows<'a>> {
-        let ast::Statement::Select(s) = &p.0.stmt else {
-            return Err(sql_err("02000", "no results were returned by the query; use execute()"));
-        };
-        exec::select(source, self, private, s, params).map_err(|e| e.with_char_position(sql))
+        started: Option<i64>,
+    ) -> Result<(u64, Option<Rows<'static>>)> {
+        let clock = started.map_or_else(OnceCell::new, OnceCell::from);
+        let env = exec::Env { shared: self, params, now: &clock, private: w.schema_changed() };
+        let out = exec::execute(w, env, &p.0.stmt).map_err(|e| e.with_char_position(sql))?;
+        Ok((out.count, out.rows))
     }
+}
 
-    pub fn execute(&self, w: &mut WriteView, p: &Prepared, sql: &str, params: &[Value]) -> Result<u64> {
-        exec::execute(w, self, &p.0.stmt, params).map_err(|e| e.with_char_position(sql))
+/// Bieżący czas w mikrosekundach od 1970-01-01 UTC.
+pub(crate) fn now() -> i64 {
+    match std::time::SystemTime::now().into() {
+        Value::Timestamptz(t) => t,
+        _ => 0,
     }
+}
+
+pub(crate) fn no_rows() -> Error {
+    sql_err("02000", "no results were returned by the query; use execute()")
+}
+
+pub(crate) fn unexpected_rows() -> Error {
+    sql_err("0100E", "a result was returned when none was expected; use query()")
 }
 
 /// Sprawdza cały plik: drzewo klucz–wartość, katalog, drzewo i każdy wiersz każdej tabeli,
@@ -92,10 +140,16 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P) -> Result<TreeStats> {
     BTree::new(&mut pager, Root::Catalog).check(&mut c)?;
     for t in catalog::load_all(&mut pager)? {
         BTree::new(&mut pager, t.tree()).check(&mut c)?;
+        for ix in &t.indexes {
+            BTree::new(&mut pager, Root::Fixed(ix.root)).check(&mut c)?;
+        }
+        let mut rows = Vec::new();
         for entry in Iter::new(Source::Borrowed(&mut pager), t.tree(), Bound::Unbounded, Bound::Unbounded) {
             let (k, v) = entry?;
-            codec::decode_row(&t, &k, &v)?;
+            let row = codec::decode_row(&t, &k, &v)?;
+            rows.extend(t.indexes.iter().map(|ix| codec::index_entry(ix, &row, &k)));
         }
+        catalog::check_indexes(&mut pager, &t, &rows)?;
     }
     c.finish(pager)
 }

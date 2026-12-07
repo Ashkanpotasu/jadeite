@@ -51,7 +51,7 @@ use std::time::Duration;
 pub use btree::{Iter, MAX_KEY_SIZE, MAX_VALUE_SIZE, TreeStats};
 pub use error::{Error, Result, SqlError};
 pub use page::PAGE_SIZE;
-pub use sql::{ColumnInfo, DataType, Row, Rows, Value};
+pub use sql::{ColumnInfo, DataType, Numeric, Row, Rows, Value};
 
 use btree::{BTree, Root, Source};
 use pager::{Pager, Snapshot, WriteView};
@@ -126,13 +126,13 @@ impl Db {
     /// Rozpoczyna transakcję czytającą: spójny snapshot stanu z chwili startu.
     /// Nie blokuje nikogo i na nikogo nie czeka.
     pub fn read(&self) -> ReadTransaction<'_> {
-        ReadTransaction { snap: self.pager.snapshot(), db: self }
+        ReadTransaction { snap: self.pager.snapshot(), db: self, started: sql::now() }
     }
 
     /// Rozpoczyna transakcję piszącą. Naraz może być tylko jedna – jeśli inna trwa,
     /// czeka do `busy_timeout`, potem zwraca [`Error::Busy`].
     pub fn begin(&self) -> Result<Transaction<'_>> {
-        Ok(Transaction { view: Some(self.pager.begin()?), db: self })
+        Ok(Transaction { view: Some(self.pager.begin()?), db: self, started: sql::now() })
     }
 
     /// Wstawia lub nadpisuje wartość (autocommit).
@@ -170,18 +170,33 @@ impl Db {
     /// Tabele SQL i dane z [`Db::put`] są od siebie niezależne.
     pub fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
         let p = self.sql.prepare(sql, params)?; // błąd składni bez czekania na pisarza
+        if p.is_select() {
+            return Err(sql::unexpected_rows());
+        }
         let mut view = self.pager.begin()?;
-        let n = self.sql.execute(&mut view, &p, sql, params)?;
+        let (n, _) = self.sql.run(&mut view, &p, sql, params, None)?;
         view.commit()?;
         Ok(n)
     }
 
     /// Wykonuje SELECT we własnym snapshocie. Wiersze są czytane w miarę pobierania;
     /// dopóki wynik żyje, snapshot jest aktywny.
+    ///
+    /// Przyjmuje też INSERT/UPDATE/DELETE z `RETURNING` i SELECT z `nextval` – wykonują się
+    /// od razu w całości, jako osobna transakcja pisząca.
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Rows<'_>> {
         let p = self.sql.prepare(sql, params)?;
+        if !p.returns_rows() {
+            return Err(sql::no_rows());
+        }
+        if p.writes() {
+            let mut view = self.pager.begin()?;
+            let rows = self.sql.run(&mut view, &p, sql, params, None)?.1.ok_or_else(sql::no_rows)?;
+            view.commit()?;
+            return rows.into_ready();
+        }
         let snap = self.pager.snapshot();
-        self.sql.query(Source::Snapshot { view: snap.view(), _guard: snap }, false, &p, sql, params)
+        self.sql.query(Source::Snapshot { view: snap.view(), _guard: snap }, &p, sql, params, None)
     }
 
     /// Iteruje po kluczach w zakresie, rosnąco (we własnym snapshocie).
@@ -241,6 +256,8 @@ fn prefix_iter<'a>(source: Source<'a>, prefix: &[u8]) -> Iter<'a> {
 pub struct ReadTransaction<'db> {
     snap: Snapshot<'db>,
     db: &'db Db,
+    /// Wynik `now()` w całej transakcji.
+    started: i64,
 }
 
 impl ReadTransaction<'_> {
@@ -268,7 +285,7 @@ impl ReadTransaction<'_> {
     /// SELECT na tym snapshocie – patrz [`Db::query`].
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Rows<'_>> {
         let p = self.db.sql.prepare(sql, params)?;
-        self.db.sql.query(Source::View(self.snap.view()), false, &p, sql, params)
+        self.db.sql.query(Source::View(self.snap.view()), &p, sql, params, Some(self.started))
     }
 }
 
@@ -286,6 +303,8 @@ pub struct Transaction<'db> {
     /// `None` po przerwaniu przez błąd.
     view: Option<WriteView<'db>>,
     db: &'db Db,
+    /// Wynik `now()` w całej transakcji.
+    started: i64,
 }
 
 impl Transaction<'_> {
@@ -322,28 +341,33 @@ impl Transaction<'_> {
         }
     }
 
-    /// INSERT, UPDATE, DELETE, CREATE TABLE, DROP TABLE w tej transakcji. Zwraca liczbę
-    /// zmienionych wierszy.
+    /// Instrukcja zmieniająca dane lub schemat w tej transakcji. Zwraca liczbę zmienionych wierszy.
     ///
     /// Jak w PostgreSQL: **każdy błąd SQL przerywa całą transakcję** (także błąd składni) –
     /// dalsze operacje i `commit` zwracają [`Error::TransactionAborted`].
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64> {
-        let db = self.db;
+        let (db, started) = (self.db, self.started);
         self.sql(|view| {
             let p = db.sql.prepare(sql, params)?;
-            db.sql.execute(view, &p, sql, params)
+            if p.is_select() {
+                return Err(sql::unexpected_rows());
+            }
+            Ok(db.sql.run(view, &p, sql, params, Some(started))?.0)
         })
     }
 
-    /// SELECT widzący zmiany tej transakcji. Wynik jest liczony od razu w całości, więc
-    /// ewentualny błąd (przerywający transakcję, jak w [`execute`](Transaction::execute))
-    /// wychodzi tutaj, a wiersze można czytać, zmieniając w pętli dane tą samą transakcją.
+    /// SELECT widzący zmiany tej transakcji albo zmiana z `RETURNING`. Wynik jest liczony od
+    /// razu w całości, więc ewentualny błąd (przerywający transakcję, jak w
+    /// [`execute`](Transaction::execute)) wychodzi tutaj, a wiersze można czytać, zmieniając
+    /// w pętli dane tą samą transakcją.
     pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Rows<'static>> {
-        let db = self.db;
+        let (db, started) = (self.db, self.started);
         self.sql(|view| {
             let p = db.sql.prepare(sql, params)?;
-            let private = view.schema_changed();
-            db.sql.query(Source::Borrowed(view), private, &p, sql, params)?.into_ready()
+            if !p.returns_rows() {
+                return Err(sql::no_rows());
+            }
+            db.sql.run(view, &p, sql, params, Some(started))?.1.ok_or_else(sql::no_rows)
         })
     }
 
