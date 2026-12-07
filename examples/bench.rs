@@ -165,6 +165,37 @@ fn main() -> jadeite::Result<()> {
     drop(db);
     remove(&p);
 
+    // 6. SQL: te same dane jako tabela (parametry, tekst zapytania z pamięci podręcznej)
+    let p = fresh("jadeite-bench-sql.jdt");
+    let db = Db::open_with(&p, opts.clone())?;
+    db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, v BYTEA NOT NULL)", &[])?;
+    let t = Instant::now();
+    let mut tx = db.begin()?;
+    for i in 0..N as i64 {
+        tx.execute("INSERT INTO t VALUES ($1, $2)", &[i.into(), value[..].into()])?;
+    }
+    tx.commit()?;
+    db.checkpoint()?;
+    rate("SQL insert sekwencyjny (1 tx)", N, t);
+    let t = Instant::now();
+    for &k in &keys {
+        assert_eq!(db.query("SELECT v FROM t WHERE id = $1", &[(k as i64).into()])?.count(), 1);
+    }
+    rate("SQL select po kluczu", N, t);
+    let t = Instant::now();
+    let n = db.query("SELECT id, v FROM t WHERE id % 2 = 0", &[])?.count() as u64;
+    assert_eq!(n, N / 2);
+    rate("SQL pełny skan z filtrem", N, t);
+    let t = Instant::now();
+    let mut tx = db.begin()?;
+    for &k in &keys[..200_000] {
+        tx.execute("UPDATE t SET v = $2 WHERE id = $1", &[(k as i64).into(), value[..].into()])?;
+    }
+    tx.commit()?;
+    rate("SQL update po kluczu (1 tx)", 200_000, t);
+    drop(db);
+    remove(&p);
+
     println!(
         "\nlosowe: głębokość {}, liście {}, wypełnienie {:.0}%, plik {:.1} MiB",
         stats.depth,

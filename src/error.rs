@@ -19,6 +19,62 @@ pub enum Error {
     TransactionAborted,
     /// Inna transakcja pisze dłużej niż `busy_timeout` – nie udało się rozpocząć zapisu.
     Busy,
+    /// Błąd SQL: składnia, nieznana tabela, naruszone ograniczenie itd.
+    Sql(Box<SqlError>),
+}
+
+/// Szczegóły błędu SQL – kod, treść i pozycja takie, jakie podałby PostgreSQL.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SqlError {
+    /// Pięcioznakowy kod SQLState, np. `23505` (naruszenie unikalności).
+    pub code: &'static str,
+    pub message: String,
+    /// Dodatkowy opis, np. która wartość klucza się powtórzyła.
+    pub detail: Option<String>,
+    /// Miejsce błędu w tekście SQL: numer znaku od 1.
+    pub position: Option<usize>,
+}
+
+pub(crate) fn sql_err(code: &'static str, message: impl Into<String>) -> Error {
+    Error::Sql(Box::new(SqlError { code, message: message.into(), detail: None, position: None }))
+}
+
+/// Błąd z pozycją. Wewnątrz modułu `sql` pozycja to offset w bajtach; na numer znaku
+/// zamienia ją [`Error::with_char_position`] przy wyjściu do użytkownika.
+pub(crate) fn sql_err_at(code: &'static str, message: impl Into<String>, pos: usize) -> Error {
+    let position = Some(pos);
+    Error::Sql(Box::new(SqlError { code, message: message.into(), detail: None, position }))
+}
+
+impl Error {
+    /// Kod SQLState (dla JDBC). Każdy błąd ma jakiś kod, nie tylko błędy SQL.
+    pub fn sqlstate(&self) -> &'static str {
+        match self {
+            Error::Sql(e) => e.code,
+            Error::Io(_) => "58030",
+            Error::Corruption(_) => "XX001",
+            Error::KeyTooLarge { .. } | Error::ValueTooLarge { .. } => "54000",
+            Error::Locked => "55006",
+            Error::TransactionAborted => "25P02",
+            Error::Busy => "55P03",
+        }
+    }
+
+    /// Dodaje pozycję, jeśli błąd SQL jeszcze jej nie ma.
+    pub(crate) fn or_at(mut self, pos: usize) -> Error {
+        if let Error::Sql(e) = &mut self {
+            e.position.get_or_insert(pos);
+        }
+        self
+    }
+
+    /// Zamienia offset w bajtach na numer znaku (od 1), jak w PostgreSQL.
+    pub(crate) fn with_char_position(mut self, sql: &str) -> Error {
+        if let Error::Sql(e) = &mut self {
+            e.position = e.position.map(|b| sql.char_indices().take_while(|(i, _)| *i < b).count() + 1);
+        }
+        self
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -35,6 +91,10 @@ impl fmt::Display for Error {
             Error::Locked => write!(f, "database file is locked by another instance"),
             Error::TransactionAborted => write!(f, "transaction was aborted after an earlier error"),
             Error::Busy => write!(f, "database is busy: another write transaction did not finish in time"),
+            Error::Sql(e) => {
+                write!(f, "{} (SQLSTATE {})", e.message, e.code)?;
+                e.detail.as_ref().map_or(Ok(()), |d| write!(f, ": {d}"))
+            }
         }
     }
 }

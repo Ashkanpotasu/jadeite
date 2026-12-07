@@ -70,6 +70,8 @@ const INT_HDR: usize = 32;
 const SLOT: usize = 2;
 const LEAF_CELL_HDR: usize = 4;
 const INT_CELL_HDR: usize = 10;
+/// Głębokość, której poprawne drzewo nigdy nie osiągnie (ochrona przed cyklem).
+const MAX_DEPTH: usize = 64;
 
 #[derive(Debug)]
 enum Node {
@@ -252,6 +254,10 @@ fn write_leaf_cell<V: AsRef<[u8]>>(buf: &mut PageBuf, off: usize, k: &[u8], v: &
 }
 
 impl Node {
+    fn empty_leaf() -> Node {
+        Node::Leaf { keys: Vec::new(), vals: Vec::new() }
+    }
+
     fn size(&self) -> usize {
         match self {
             Node::Leaf { keys, vals } => {
@@ -460,11 +466,58 @@ pub struct TreeStats {
 /// pisarza (`PageWrite`). Ten sam kod działa na obu – jak klasa generyczna w Javie.
 pub(crate) struct BTree<P> {
     pub(crate) pager: P,
+    root: Root,
+}
+
+/// Które drzewo w pliku. W jednym pliku jest ich wiele: dane klucz–wartość, katalog SQL
+/// i po jednym na tabelę.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Root {
+    /// Drzewo `db.put`/`db.get`; numer korzenia w nagłówku pliku (zmienia się z podziałami).
+    Kv,
+    /// Katalog SQL; numer korzenia też w nagłówku.
+    Catalog,
+    /// Tabela: korzeń **zawsze na tej samej stronie**. Przy podziale korzenia jego treść
+    /// przenosi się na nową stronę, a korzeń staje się węzłem nad nią. Dzięki temu katalog
+    /// nie zmienia się przy wstawianiu wierszy. Puste drzewo = pusty liść.
+    Fixed(PageId),
+}
+
+/// Zbiera wyniki sprawdzania wielu drzew w jednym pliku.
+#[derive(Default)]
+pub(crate) struct Checker {
+    stats: TreeStats,
+    seen: HashSet<PageId>,
+    leaf_bytes: u64,
+}
+
+impl Checker {
+    /// Po sprawdzeniu wszystkich drzew: lista wolnych stron i szukanie stron „zgubionych”.
+    pub fn finish<P: PageRead>(mut self, mut pager: P) -> Result<TreeStats> {
+        let stats = &mut self.stats;
+        for id in freelist_pages(&mut pager)? {
+            if !self.seen.insert(id) {
+                return Err(Error::Corruption(format!("page {id} is both in use and free")));
+            }
+            stats.free_pages += 1;
+        }
+        stats.total_pages = pager.header().page_count;
+        if self.seen.len() as u64 != stats.total_pages - 1 {
+            return Err(Error::Corruption(format!(
+                "{} pages leaked (neither in tree nor free)",
+                stats.total_pages - 1 - self.seen.len() as u64
+            )));
+        }
+        if stats.leaf_pages > 0 {
+            stats.leaf_fill = self.leaf_bytes as f64 / (stats.leaf_pages as f64 * PAGE_SIZE as f64);
+        }
+        Ok(self.stats)
+    }
 }
 
 impl<P: PageRead> BTree<P> {
-    pub fn new(pager: P) -> Self {
-        BTree { pager }
+    pub fn new(pager: P, root: Root) -> Self {
+        BTree { pager, root }
     }
 
     fn load(&mut self, id: PageId) -> Result<Node> {
@@ -473,7 +526,30 @@ impl<P: PageRead> BTree<P> {
     }
 
     fn root(&self) -> PageId {
-        self.pager.header().root
+        match self.root {
+            Root::Kv => self.pager.header().root,
+            Root::Catalog => self.pager.header().catalog_root,
+            Root::Fixed(id) => id,
+        }
+    }
+
+    fn is_fixed_root(&self, id: PageId) -> bool {
+        self.root == Root::Fixed(id)
+    }
+
+    /// Największy klucz w drzewie.
+    pub fn last_key(&mut self) -> Result<Option<Vec<u8>>> {
+        let mut id = self.root();
+        if id == 0 {
+            return Ok(None);
+        }
+        for _ in 0..MAX_DEPTH {
+            match self.load(id)? {
+                Node::Internal { children, .. } => id = *children.last().expect("internal node has a child"),
+                Node::Leaf { mut keys, .. } => return Ok(keys.pop()),
+            }
+        }
+        Err(Error::Corruption("tree too deep (cycle?)".into()))
     }
 
     /// Schodzi od korzenia do liścia bez dekodowania węzłów wewnętrznych (zero-copy).
@@ -496,7 +572,7 @@ impl<P: PageRead> BTree<P> {
                     return Err(Error::Corruption(format!("page {id}: unexpected page type {other}")));
                 }
             }
-            if path.len() > 64 {
+            if path.len() > MAX_DEPTH {
                 return Err(Error::Corruption("tree too deep (cycle?)".into()));
             }
         }
@@ -522,38 +598,18 @@ impl<P: PageRead> BTree<P> {
         }
     }
 
-    /// Pełne sprawdzenie struktury: kolejność kluczy, granice separatorów, równa głębokość
-    /// liści, brak cykli, oraz to, że każda strona jest albo w drzewie, albo na liście wolnych.
-    pub fn check(&mut self) -> Result<TreeStats> {
-        let mut stats = TreeStats::default();
-        let mut seen = HashSet::new();
+    /// Pełne sprawdzenie struktury drzewa: kolejność kluczy, granice separatorów, równa
+    /// głębokość liści, brak cykli i stron współdzielonych (także z innymi drzewami w `c`).
+    pub fn check(&mut self, c: &mut Checker) -> Result<()> {
         let mut leaf_depth = None;
-        let mut leaf_bytes = 0u64;
         let root = self.root();
         if root != 0 {
-            self.check_node(root, None, None, 1, &mut leaf_depth, &mut stats, &mut seen, &mut leaf_bytes)?;
+            self.check_node(root, None, None, 1, &mut leaf_depth, c)?;
         }
-        stats.depth = leaf_depth.unwrap_or(0);
-        for id in freelist_pages(&mut self.pager)? {
-            if !seen.insert(id) {
-                return Err(Error::Corruption(format!("page {id} is both in use and free")));
-            }
-            stats.free_pages += 1;
-        }
-        stats.total_pages = self.pager.header().page_count;
-        if seen.len() as u64 != stats.total_pages - 1 {
-            return Err(Error::Corruption(format!(
-                "{} pages leaked (neither in tree nor free)",
-                stats.total_pages - 1 - seen.len() as u64
-            )));
-        }
-        if stats.leaf_pages > 0 {
-            stats.leaf_fill = leaf_bytes as f64 / (stats.leaf_pages as f64 * PAGE_SIZE as f64);
-        }
-        Ok(stats)
+        c.stats.depth = c.stats.depth.max(leaf_depth.unwrap_or(0));
+        Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn check_node(
         &mut self,
         id: PageId,
@@ -561,12 +617,10 @@ impl<P: PageRead> BTree<P> {
         hi: Option<&[u8]>,
         depth: usize,
         leaf_depth: &mut Option<usize>,
-        stats: &mut TreeStats,
-        seen: &mut HashSet<PageId>,
-        leaf_bytes: &mut u64,
+        c: &mut Checker,
     ) -> Result<()> {
         let corrupt = |what: String| Error::Corruption(format!("page {id}: {what}"));
-        if !seen.insert(id) {
+        if !c.seen.insert(id) {
             return Err(corrupt("referenced more than once".into()));
         }
         check_layout(self.pager.read(id)?, id)?;
@@ -593,14 +647,14 @@ impl<P: PageRead> BTree<P> {
                 for v in &vals {
                     if let Payload::Overflow { len, first } = *v {
                         for page in overflow::pages(&mut self.pager, first, len)? {
-                            if !seen.insert(page) {
+                            if !c.seen.insert(page) {
                                 return Err(corrupt(format!("overflow page {page} referenced more than once")));
                             }
-                            stats.overflow_pages += 1;
+                            c.stats.overflow_pages += 1;
                         }
                     }
                 }
-                if keys.is_empty() {
+                if keys.is_empty() && !self.is_fixed_root(id) {
                     return Err(corrupt("empty leaf".into()));
                 }
                 match *leaf_depth {
@@ -608,16 +662,16 @@ impl<P: PageRead> BTree<P> {
                     Some(d) if d != depth => return Err(corrupt("leaves at different depths".into())),
                     _ => {}
                 }
-                stats.leaf_pages += 1;
-                stats.entries += keys.len() as u64;
-                *leaf_bytes += size as u64;
+                c.stats.leaf_pages += 1;
+                c.stats.entries += keys.len() as u64;
+                c.leaf_bytes += size as u64;
             }
             Node::Internal { keys, children } => {
-                stats.internal_pages += 1;
+                c.stats.internal_pages += 1;
                 for (i, &child) in children.iter().enumerate() {
                     let clo = if i == 0 { lo } else { Some(keys[i - 1].as_slice()) };
                     let chi = if i == keys.len() { hi } else { Some(keys[i].as_slice()) };
-                    self.check_node(child, clo, chi, depth + 1, leaf_depth, stats, seen, leaf_bytes)?;
+                    self.check_node(child, clo, chi, depth + 1, leaf_depth, c)?;
                 }
             }
         }
@@ -625,7 +679,70 @@ impl<P: PageRead> BTree<P> {
     }
 }
 
+/// Wynik próby wstawienia do liścia w miejscu.
+enum Placed {
+    Done,
+    /// Klucz już jest, a wołający nie pozwolił go nadpisać.
+    Exists,
+    /// Brak ciągłego miejsca – liść trzeba przebudować lub podzielić.
+    NoRoom(Payload),
+}
+
 impl<P: PageWrite> BTree<P> {
+    fn set_root(&mut self, id: PageId) {
+        match self.root {
+            Root::Kv => self.pager.header_mut().root = id,
+            Root::Catalog => self.pager.header_mut().catalog_root = id,
+            Root::Fixed(_) => unreachable!("fixed root never moves"),
+        }
+    }
+
+    /// Nowe, puste drzewo ze stałym korzeniem. Zwraca numer strony korzenia.
+    pub fn create(pager: &mut P) -> Result<PageId> {
+        let id = pager.allocate()?;
+        Node::empty_leaf().encode(pager.overwrite(id)?);
+        Ok(id)
+    }
+
+    /// Usuwa wszystkie wpisy, zwalniając strony (szybsze niż usuwanie po kluczu).
+    /// Zostaje pusty korzeń. Zwraca liczbę usuniętych wpisów. Tylko dla [`Root::Fixed`].
+    pub fn clear(&mut self) -> Result<u64> {
+        let root = self.root();
+        let n = self.clear_node(root, 1)?;
+        self.store(root, &Node::empty_leaf())?;
+        Ok(n)
+    }
+
+    /// Usuwa całe drzewo razem z korzeniem.
+    pub fn destroy(mut self) -> Result<()> {
+        let root = self.root();
+        self.clear_node(root, 1)?;
+        self.pager.free(root)
+    }
+
+    /// Zwalnia wszystko pod stroną `id` (bez niej samej).
+    fn clear_node(&mut self, id: PageId, depth: usize) -> Result<u64> {
+        if depth > MAX_DEPTH {
+            return Err(Error::Corruption("tree too deep (cycle?)".into()));
+        }
+        match self.load(id)? {
+            Node::Leaf { vals, .. } => {
+                for v in &vals {
+                    self.release(v)?;
+                }
+                Ok(vals.len() as u64)
+            }
+            Node::Internal { children, .. } => {
+                let mut n = 0;
+                for child in children {
+                    n += self.clear_node(child, depth + 1)?;
+                    self.pager.free(child)?;
+                }
+                Ok(n)
+            }
+        }
+    }
+
     fn store(&mut self, id: PageId, node: &Node) -> Result<()> {
         let buf = self.pager.overwrite(id)?;
         node.encode(buf);
@@ -643,12 +760,14 @@ impl<P: PageWrite> BTree<P> {
     /// Wstawia lub nadpisuje wpis bez przebudowy strony: nowa komórka trafia do wolnego
     /// miejsca, a sloty za nią przesuwają się o jeden. Przy okazji zwalnia stary łańcuch
     /// przepełnienia i zapisuje nowy (jedno wyszukiwanie w liściu na całą operację).
-    /// Zwraca `Some(wartość)`, gdy brakuje ciągłego miejsca – wtedy wołający przebudowuje
-    /// stronę (kompaktuje albo dzieli).
-    fn leaf_insert_in_place(&mut self, leaf: PageId, key: &[u8], val: &[u8]) -> Result<Option<Payload>> {
+    /// Przy `replace == false` istniejący klucz zostaje nietknięty ([`Placed::Exists`]).
+    fn leaf_insert_in_place(&mut self, leaf: PageId, key: &[u8], val: &[u8], replace: bool) -> Result<Placed> {
         let buf = self.pager.read(leaf)?;
         let l = Layout::read(buf, leaf, LEAF_HDR)?;
         let pos = leaf_search(buf, leaf, &l, key)?;
+        if pos.is_ok() && !replace {
+            return Ok(Placed::Exists);
+        }
         // (offset, rozmiar, pole długości) starej komórki; stary łańcuch od razu do zwolnienia
         let mut old_chain = None;
         let old = match pos {
@@ -675,10 +794,10 @@ impl<P: PageWrite> BTree<P> {
                     // ten sam rodzaj i długość: nadpisujemy wartość w miejscu
                     let vs = off + LEAF_CELL_HDR + key.len();
                     val.write_local(&mut self.pager.write(leaf)?[vs..vs + val.local_len()]);
-                    return Ok(None);
+                    return Ok(Placed::Done);
                 }
                 if l.gap() < cell {
-                    return Ok(Some(val.to_owned_payload()));
+                    return Ok(Placed::NoRoom(val.to_owned_payload()));
                 }
                 let new = l.content - cell;
                 let buf = self.pager.write(leaf)?;
@@ -687,11 +806,11 @@ impl<P: PageWrite> BTree<P> {
                 put_u16(buf, l.slot_off(i), new as u16);
                 put_u16(buf, OFF_CONTENT, new as u16);
                 put_u16(buf, OFF_FRAG, (l.frag + old_cell) as u16);
-                Ok(None)
+                Ok(Placed::Done)
             }
             Err(i) => {
                 if l.gap() < cell + SLOT {
-                    return Ok(Some(val.to_owned_payload()));
+                    return Ok(Placed::NoRoom(val.to_owned_payload()));
                 }
                 let new = l.content - cell;
                 let buf = self.pager.write(leaf)?;
@@ -701,7 +820,7 @@ impl<P: PageWrite> BTree<P> {
                 put_u16(buf, s, new as u16);
                 put_u16(buf, OFF_NCELLS, (l.n + 1) as u16);
                 put_u16(buf, OFF_CONTENT, new as u16);
-                Ok(None)
+                Ok(Placed::Done)
             }
         }
     }
@@ -715,7 +834,17 @@ impl<P: PageWrite> BTree<P> {
         Ok(Payload::Overflow { len: val.len() as u32, first })
     }
 
+    /// Wstawia lub nadpisuje wpis.
     pub fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
+        self.insert_with(key, val, true).map(|_| ())
+    }
+
+    /// Wstawia wpis tylko, gdy klucza nie ma. `false` = klucz już istnieje (nic nie zmieniono).
+    pub fn insert_new(&mut self, key: &[u8], val: &[u8]) -> Result<bool> {
+        self.insert_with(key, val, false)
+    }
+
+    fn insert_with(&mut self, key: &[u8], val: &[u8], replace: bool) -> Result<bool> {
         if key.len() > MAX_KEY_SIZE {
             return Err(Error::KeyTooLarge { len: key.len(), max: MAX_KEY_SIZE });
         }
@@ -726,13 +855,15 @@ impl<P: PageWrite> BTree<P> {
             let val = self.make_payload(key, val)?.to_owned_payload();
             let id = self.pager.allocate()?;
             self.store(id, &Node::Leaf { keys: vec![key.to_vec()], vals: vec![val] })?;
-            self.pager.set_root(id);
-            return Ok(());
+            self.set_root(id);
+            return Ok(true);
         }
 
         let (mut path, leaf, rightmost) = self.descend(key)?;
-        let Some(val) = self.leaf_insert_in_place(leaf, key, val)? else {
-            return Ok(());
+        let val = match self.leaf_insert_in_place(leaf, key, val, replace)? {
+            Placed::Done => return Ok(true),
+            Placed::Exists => return Ok(false),
+            Placed::NoRoom(val) => val,
         };
 
         // Brak ciągłego miejsca: przebudowa strony (kompaktowanie dziur) albo podział.
@@ -748,7 +879,7 @@ impl<P: PageWrite> BTree<P> {
         }
         let node = Node::Leaf { keys, vals };
         if node.size() <= PAGE_SIZE {
-            return self.store(leaf, &node);
+            return self.store(leaf, &node).map(|()| true);
         }
 
         // Podział liścia.
@@ -775,7 +906,7 @@ impl<P: PageWrite> BTree<P> {
             children.insert(idx + 1, right);
             let node = Node::Internal { keys, children };
             if node.size() <= PAGE_SIZE {
-                return self.store(parent, &node);
+                return self.store(parent, &node).map(|()| true);
             }
             let Node::Internal { mut keys, mut children } = node else { unreachable!() };
             let mid = split_index(keys.iter().map(|k| int_cell(k))).clamp(1, keys.len() - 2);
@@ -789,10 +920,17 @@ impl<P: PageWrite> BTree<P> {
         }
 
         // Podzielił się korzeń: drzewo rośnie o poziom.
-        let new_root = self.pager.allocate()?;
-        self.store(new_root, &Node::Internal { keys: vec![sep], children: vec![left, right] })?;
-        self.pager.set_root(new_root);
-        Ok(())
+        let new_page = self.pager.allocate()?;
+        if self.is_fixed_root(left) {
+            // Stały korzeń: lewa połowa przeprowadza się na nową stronę, korzeń zostaje.
+            let moved = Box::new(*self.pager.read(left)?);
+            *self.pager.overwrite(new_page)? = *moved;
+            self.store(left, &Node::Internal { keys: vec![sep], children: vec![new_page, right] })?;
+            return Ok(true);
+        }
+        self.store(new_page, &Node::Internal { keys: vec![sep], children: vec![left, right] })?;
+        self.set_root(new_page);
+        Ok(true)
     }
 
     pub fn delete(&mut self, key: &[u8]) -> Result<bool> {
@@ -824,11 +962,15 @@ impl<P: PageWrite> BTree<P> {
             return Ok(true);
         }
 
+        if self.is_fixed_root(leaf) {
+            self.store(leaf, &Node::empty_leaf())?;
+            return Ok(true);
+        }
         // Liść pusty: zwalniamy go i usuwamy z rodziców (rekurencyjnie, jeśli też opustoszeją).
         self.pager.free(leaf)?;
         loop {
             let Some((parent, idx)) = path.pop() else {
-                self.pager.set_root(0); // usunięto ostatni wpis
+                self.set_root(0); // usunięto ostatni wpis
                 return Ok(true);
             };
             let Node::Internal { mut keys, mut children } = self.load(parent)? else {
@@ -839,6 +981,10 @@ impl<P: PageWrite> BTree<P> {
                 keys.remove(idx.saturating_sub(1));
             }
             if children.is_empty() {
+                if self.is_fixed_root(parent) {
+                    self.store(parent, &Node::empty_leaf())?;
+                    return Ok(true);
+                }
                 self.pager.free(parent)?;
                 continue;
             }
@@ -851,8 +997,15 @@ impl<P: PageWrite> BTree<P> {
             let root = self.root();
             match self.load(root)? {
                 Node::Internal { children, .. } if children.len() == 1 => {
+                    let child = children[0];
+                    if self.is_fixed_root(root) {
+                        let moved = Box::new(*self.pager.read(child)?);
+                        *self.pager.overwrite(root)? = *moved;
+                        self.pager.free(child)?;
+                        continue;
+                    }
                     self.pager.free(root)?;
-                    self.pager.set_root(children[0]);
+                    self.set_root(child);
                 }
                 _ => break,
             }
@@ -907,9 +1060,9 @@ impl PageRead for Source<'_> {
 }
 
 impl<'a> Iter<'a> {
-    pub(crate) fn new(source: Source<'a>, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'a> {
+    pub(crate) fn new(source: Source<'a>, root: Root, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'a> {
         Iter {
-            tree: BTree::new(source),
+            tree: BTree::new(source, root),
             start: start.map(|s| s.to_vec()),
             end: end.map(|e| e.to_vec()),
             stack: Vec::new(),
@@ -924,8 +1077,7 @@ impl<'a> Iter<'a> {
 
     /// Iterator, który od razu zwraca błąd (np. dla przerwanej transakcji).
     pub(crate) fn failed(error: Error) -> Iter<'a> {
-        let empty = Header { page_count: 1, freelist_head: 0, root: 0, change_counter: 0 };
-        let mut it = Iter::new(Source::Failed(empty), Bound::Unbounded, Bound::Unbounded);
+        let mut it = Iter::new(Source::Failed(Header::new()), Root::Kv, Bound::Unbounded, Bound::Unbounded);
         it.error = Some(error);
         it
     }

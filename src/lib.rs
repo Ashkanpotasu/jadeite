@@ -1,7 +1,7 @@
 //! # Jadeite
 //!
-//! Wbudowana, plikowa baza danych klucz–wartość oparta na B+drzewie, z transakcjami ACID,
-//! dziennikiem WAL i współbieżnością MVCC. Rdzeń przyszłego silnika SQL.
+//! Wbudowana, plikowa baza danych: SQL w dialekcie PostgreSQL ([`Db::execute`], [`Db::query`])
+//! i proste API klucz–wartość, na B+drzewach z transakcjami ACID, WAL i MVCC.
 //!
 //! ```no_run
 //! use std::sync::Arc;
@@ -37,6 +37,7 @@ mod error;
 mod overflow;
 mod page;
 mod pager;
+mod sql;
 mod storage;
 mod wal;
 
@@ -48,10 +49,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub use btree::{Iter, MAX_KEY_SIZE, MAX_VALUE_SIZE, TreeStats};
-pub use error::{Error, Result};
+pub use error::{Error, Result, SqlError};
 pub use page::PAGE_SIZE;
+pub use sql::{ColumnInfo, DataType, Row, Rows, Value};
 
-use btree::{BTree, Source};
+use btree::{BTree, Root, Source};
 use pager::{Pager, Snapshot, WriteView};
 use storage::{FileStorage, Storage};
 
@@ -99,6 +101,7 @@ fn wal_path(path: &Path) -> PathBuf {
 /// Czytelnicy ([`Db::read`]) nigdy nie czekają; pisarz ([`Db::begin`]) jest jeden naraz.
 pub struct Db {
     pager: Pager,
+    sql: sql::Shared,
 }
 
 impl Db {
@@ -117,19 +120,19 @@ impl Db {
 
     pub(crate) fn open_storage(db: Box<dyn Storage>, wal: Box<dyn Storage>, options: Options) -> Result<Db> {
         let pager = Pager::open(db, wal, options.cache_pages, options.sync, options.busy_timeout)?;
-        Ok(Db { pager })
+        Ok(Db { pager, sql: sql::Shared::default() })
     }
 
     /// Rozpoczyna transakcję czytającą: spójny snapshot stanu z chwili startu.
     /// Nie blokuje nikogo i na nikogo nie czeka.
     pub fn read(&self) -> ReadTransaction<'_> {
-        ReadTransaction { snap: self.pager.snapshot() }
+        ReadTransaction { snap: self.pager.snapshot(), db: self }
     }
 
     /// Rozpoczyna transakcję piszącą. Naraz może być tylko jedna – jeśli inna trwa,
     /// czeka do `busy_timeout`, potem zwraca [`Error::Busy`].
     pub fn begin(&self) -> Result<Transaction<'_>> {
-        Ok(Transaction { view: Some(self.pager.begin()?) })
+        Ok(Transaction { view: Some(self.pager.begin()?), db: self })
     }
 
     /// Wstawia lub nadpisuje wartość (autocommit).
@@ -152,10 +155,39 @@ impl Db {
         Ok(existed)
     }
 
+    /// Wykonuje instrukcję SQL zmieniającą dane lub schemat (autocommit) i zwraca liczbę
+    /// zmienionych wierszy. Parametry `$1`, `$2`... podaje się po kolei:
+    ///
+    /// ```no_run
+    /// # let db = jadeite::Db::open("app.jdt")?;
+    /// db.execute("CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL)", &[])?;
+    /// db.execute("INSERT INTO users VALUES ($1, $2)", &[1.into(), "Ala".into()])?;
+    /// for row in db.query("SELECT name FROM users WHERE id = $1", &[1.into()])? {
+    ///     println!("{}", row?[0]);
+    /// }
+    /// # Ok::<(), jadeite::Error>(())
+    /// ```
+    /// Tabele SQL i dane z [`Db::put`] są od siebie niezależne.
+    pub fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
+        let p = self.sql.prepare(sql, params)?; // błąd składni bez czekania na pisarza
+        let mut view = self.pager.begin()?;
+        let n = self.sql.execute(&mut view, &p, sql, params)?;
+        view.commit()?;
+        Ok(n)
+    }
+
+    /// Wykonuje SELECT we własnym snapshocie. Wiersze są czytane w miarę pobierania;
+    /// dopóki wynik żyje, snapshot jest aktywny.
+    pub fn query(&self, sql: &str, params: &[Value]) -> Result<Rows<'_>> {
+        let p = self.sql.prepare(sql, params)?;
+        let snap = self.pager.snapshot();
+        self.sql.query(Source::Snapshot { view: snap.view(), _guard: snap }, false, &p, sql, params)
+    }
+
     /// Iteruje po kluczach w zakresie, rosnąco (we własnym snapshocie).
     pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_> {
         let snap = self.pager.snapshot();
-        Iter::new(Source::Snapshot { view: snap.view(), _guard: snap }, start, end)
+        Iter::new(Source::Snapshot { view: snap.view(), _guard: snap }, Root::Kv, start, end)
     }
 
     /// Iteruje po wszystkich kluczach, rosnąco.
@@ -196,7 +228,7 @@ impl Drop for Db {
 }
 
 fn prefix_iter<'a>(source: Source<'a>, prefix: &[u8]) -> Iter<'a> {
-    let mut it = Iter::new(source, Bound::Included(prefix), Bound::Unbounded);
+    let mut it = Iter::new(source, Root::Kv, Bound::Included(prefix), Bound::Unbounded);
     it.set_end(btree::prefix_end(prefix));
     it
 }
@@ -208,15 +240,16 @@ fn prefix_iter<'a>(source: Source<'a>, prefix: &[u8]) -> Iter<'a> {
 /// zawsze dają ten sam wynik.
 pub struct ReadTransaction<'db> {
     snap: Snapshot<'db>,
+    db: &'db Db,
 }
 
 impl ReadTransaction<'_> {
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        BTree::new(self.snap.view()).get(key)
+        BTree::new(self.snap.view(), Root::Kv).get(key)
     }
 
     pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_> {
-        Iter::new(Source::View(self.snap.view()), start, end)
+        Iter::new(Source::View(self.snap.view()), Root::Kv, start, end)
     }
 
     pub fn iter(&self) -> Iter<'_> {
@@ -229,7 +262,13 @@ impl ReadTransaction<'_> {
 
     /// Sprawdzenie integralności tego snapshotu.
     pub fn check_integrity(&self) -> Result<TreeStats> {
-        BTree::new(self.snap.view()).check()
+        sql::check_database(self.snap.view())
+    }
+
+    /// SELECT na tym snapshocie – patrz [`Db::query`].
+    pub fn query(&self, sql: &str, params: &[Value]) -> Result<Rows<'_>> {
+        let p = self.db.sql.prepare(sql, params)?;
+        self.db.sql.query(Source::View(self.snap.view()), false, &p, sql, params)
     }
 }
 
@@ -246,6 +285,7 @@ impl ReadTransaction<'_> {
 pub struct Transaction<'db> {
     /// `None` po przerwaniu przez błąd.
     view: Option<WriteView<'db>>,
+    db: &'db Db,
 }
 
 impl Transaction<'_> {
@@ -266,7 +306,7 @@ impl Transaction<'_> {
     /// transakcji od razu zwraca [`Error::TransactionAborted`].
     pub fn range(&mut self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_> {
         match &mut self.view {
-            Some(v) => Iter::new(Source::Borrowed(v), start, end),
+            Some(v) => Iter::new(Source::Borrowed(v), Root::Kv, start, end),
             None => Iter::failed(Error::TransactionAborted),
         }
     }
@@ -280,6 +320,39 @@ impl Transaction<'_> {
             Some(v) => prefix_iter(Source::Borrowed(v), prefix),
             None => Iter::failed(Error::TransactionAborted),
         }
+    }
+
+    /// INSERT, UPDATE, DELETE, CREATE TABLE, DROP TABLE w tej transakcji. Zwraca liczbę
+    /// zmienionych wierszy.
+    ///
+    /// Jak w PostgreSQL: **każdy błąd SQL przerywa całą transakcję** (także błąd składni) –
+    /// dalsze operacje i `commit` zwracają [`Error::TransactionAborted`].
+    pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64> {
+        let db = self.db;
+        self.sql(|view| {
+            let p = db.sql.prepare(sql, params)?;
+            db.sql.execute(view, &p, sql, params)
+        })
+    }
+
+    /// SELECT widzący zmiany tej transakcji. Wynik jest liczony od razu w całości, więc
+    /// ewentualny błąd (przerywający transakcję, jak w [`execute`](Transaction::execute))
+    /// wychodzi tutaj, a wiersze można czytać, zmieniając w pętli dane tą samą transakcją.
+    pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Rows<'static>> {
+        let db = self.db;
+        self.sql(|view| {
+            let p = db.sql.prepare(sql, params)?;
+            let private = view.schema_changed();
+            db.sql.query(Source::Borrowed(view), private, &p, sql, params)?.into_ready()
+        })
+    }
+
+    fn sql<T>(&mut self, op: impl FnOnce(&mut WriteView<'_>) -> Result<T>) -> Result<T> {
+        let result = op(self.view.as_mut().ok_or(Error::TransactionAborted)?);
+        if result.is_err() {
+            self.view = None; // Drop widoku = rollback
+        }
+        result
     }
 
     /// Zatwierdza transakcję. Po powrocie zmiany widzą nowi czytelnicy, a w trybie
@@ -298,7 +371,7 @@ impl Transaction<'_> {
         let Some(view) = self.view.as_mut() else {
             return Err(Error::TransactionAborted);
         };
-        let result = op(&mut BTree::new(view));
+        let result = op(&mut BTree::new(view, Root::Kv));
         if let Err(Error::Io(_) | Error::Corruption(_)) = &result {
             // Drzewo mogło zostać zmienione do połowy – jedyny bezpieczny stan to ostatni commit.
             self.view = None; // Drop widoku = rollback

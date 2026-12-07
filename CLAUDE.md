@@ -62,7 +62,7 @@ jadeite/
 2. ✅ B+drzewo (insert/get/delete, zakresy, prefiksy)
 3. ✅ WAL, odtwarzanie po awarii, transakcje ACID (grudzień 2026)
 4. ✅ MVCC i współbieżność (grudzień 2026) (czytelnicy nie blokują piszących)
-5. ⏭ Parser SQL, katalog (schemat), executor
+5. ⏭ Parser SQL, katalog (schemat), executor – **5a ✅** (grudzień 2026), następne 5b, 5c
 6. Planer kosztowy ze statystykami, indeksy wtórne, JOIN-y
 7. Szyfrowanie (AES-256-GCM na stronę, klucz z hasła przez Argon2; szyfrowany też WAL i pliki tymczasowe) i kompresja (LZ4 / Zstd)
 8. JSON z indeksowaniem, wyszukiwanie pełnotekstowe, wyszukiwanie wektorowe (HNSW), backup online, point-in-time recovery
@@ -81,8 +81,13 @@ czas i awarie – jak TigerBeetle).
 3. ✅ **Faza 3: WAL + transakcje** (`begin/commit/rollback`, autocommit, `SyncMode::Full/Normal`,
    testy awarii przy każdym zapisie na symulowanym dysku).
 4. ✅ **Faza 4: MVCC i współbieżność** (snapshoty czytelników, jeden pisarz, group commit).
-5. **Faza 5: SQL** – parser (dialekt PostgreSQL), katalog, executor. Przed startem ustalić
-   z właścicielem zakres pierwszego kroku (np. CREATE TABLE / INSERT / SELECT z WHERE).
+5. **Faza 5: SQL** (zakres i kolejność zatwierdzone przez właściciela, grudzień 2026):
+   - ✅ **5a**: `CREATE/DROP TABLE`, `INSERT`, `SELECT` (`WHERE`, `ORDER BY`, `LIMIT/OFFSET/FETCH`),
+     `UPDATE`, `DELETE`; `PRIMARY KEY`, `NOT NULL`, `DEFAULT`; liczby całkowite, `DOUBLE PRECISION`,
+     `BOOLEAN`, `TEXT`/`VARCHAR(n)`, `BYTEA`.
+   - ⏭ **5b**: `NUMERIC`, daty, `UUID`, `IDENTITY` i sekwencje, `UNIQUE` (podstawowe indeksy –
+     przeniesione z fazy 6), `CHECK`, `RETURNING`, `GROUP BY` i agregaty.
+   - **5c**: `ALTER TABLE`, klucze obce, `information_schema` (pod Flyway i Hibernate).
 6. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
    (Arc + blokada odczytu cache + hash na każdą stronę), get 64 KiB ~4× wolniejszy (16 → 3,5 GiB/s,
    kopia każdej strony łańcucha przez cache). Pomysły: mały cache górnych poziomów drzewa per
@@ -92,13 +97,13 @@ czas i awarie – jak TigerBeetle).
 8. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–4)
+## Stan obecny (fazy 1–4 i 5a)
 
 ### Moduły
 | Plik | Odpowiedzialność |
 |---|---|
-| `src/lib.rs` | Publiczne API: `Db`, `ReadTransaction`, `Transaction`, `Options`, `SyncMode` |
-| `src/error.rs` | `Error` (`Io`, `Corruption`, `KeyTooLarge`, `ValueTooLarge`, `Locked`, `TransactionAborted`, `Busy`), `Result` |
+| `src/lib.rs` | Publiczne API: `Db`, `ReadTransaction`, `Transaction`, `Options`, `SyncMode` (+ re-eksport typów SQL) |
+| `src/error.rs` | `Error` (`Io`, `Corruption`, `KeyTooLarge`, `ValueTooLarge`, `Locked`, `TransactionAborted`, `Busy`, `Sql(Box<SqlError>)`), `Error::sqlstate()`, `Result` |
 | `src/cache.rs` | Współdzielony cache niezmiennych wersji stron: klucz (strona, LSN), 16 części z `RwLock`, CLOCK |
 | `src/storage.rs` | Trait `Storage` (plik o dostępie swobodnym), `FileStorage` (prawdziwy plik + blokada + fsync katalogu), `sim::SimDisk` (symulowany dysk z awariami, tylko testy) |
 | `src/wal.rs` | Plik WAL: ramki z sumą łańcuchową, commit, rollback, odtwarzanie, reset po checkpoincie |
@@ -107,7 +112,13 @@ czas i awarie – jak TigerBeetle).
 | `src/pager.rs` | Nagłówek, indeks wersji stron (MVCC), snapshoty (`Snapshot`/`View`), pisarz (`WriteView`), commit/rollback, group commit, checkpoint; traity `PageRead`/`PageWrite` |
 | `src/btree.rs` | B+drzewo, iterator zakresowy, sprawdzanie integralności |
 | `src/overflow.rs` | Łańcuchy stron przepełnienia dla dużych wartości (zapis, odczyt, zwalnianie, walidacja) |
-| `tests/db.rs` | Testy integracyjne |
+| `src/sql/lexer.rs`, `parser.rs`, `ast.rs` | Tekst SQL → tokeny → AST (parser własny, wyrażenia metodą Pratta) |
+| `src/sql/types.rs` | `DataType`, `Value`, rzutowania, porównania, zapis tekstowy jak w PostgreSQL |
+| `src/sql/expr.rs` | `Binder` (nazwy i typy → `Bound`), `eval` (liczenie wyrażeń, NULL trójwartościowy, LIKE) |
+| `src/sql/exec.rs` | Wybór zakresu klucza (`choose_access`), SELECT/INSERT/UPDATE/DELETE/DDL, `Rows`, `Row` |
+| `src/sql/catalog.rs`, `codec.rs` | Opis tabel w pliku + pamięć podręczna schematu; zapis kluczy i wierszy |
+| `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
 
 ### Publiczne API
@@ -123,12 +134,20 @@ r.get / r.range / r.iter / r.prefix / r.check_integrity
 let mut tx = db.begin()?;                      // Transaction; drugi pisarz czeka do busy_timeout → Error::Busy
 tx.put / tx.get / tx.delete / tx.range / tx.iter / tx.prefix   // widzi własne zmiany
 tx.commit()? / tx.rollback() / drop(tx) = rollback
+db.execute(sql, &[Value]) -> u64 / db.query(sql, &[Value]) -> Rows   // parametry $1, $2...
+tx.execute / tx.query; r.query                // Rows: iterator Result<Row>; row[0], row.get("nazwa")
+                                              // Value, DataType, ColumnInfo, SqlError { code, message, detail, position }
 db.checkpoint()       // WAL -> plik bazy; w trybie Normal także punkt trwałości
 db.close()            // checkpoint ze zwróceniem błędu; Drop robi to samo, ale ignoruje błąd
 db.check_integrity()  // -> TreeStats; odpowiednik PRAGMA integrity_check
 ```
 Limity: `PAGE_SIZE = 4096`, `MAX_KEY_SIZE = 512`, `MAX_VALUE_SIZE = 1 GiB` (jak SQLite; decyzja
 właściciela, grudzień 2026). Pole długości to `u32`, więc limit można podnieść do 4 GiB bez zmiany formatu.
+
+Decyzje fazy 5 (właściciel, grudzień 2026): **osobne drzewo na tabelę** (dopisywanie rosnących ID
+wypełnia strony w każdej tabeli); wiersze **ułożone wg klucza głównego**, bez klucza – ukryty numer
+wiersza; tekst sortowany po bajtach (jak `C.UTF-8`), `COLLATE` później; **własny parser** bez zależności;
+API `execute`/`query` z parametrami `$n`; API klucz–wartość zostaje i ma własne drzewo.
 
 Decyzje fazy 4 (właściciel, grudzień 2026): **model A** – jeden pisarz naraz + dowolnie wielu
 czytelników na snapshotach (jak SQLite WAL / LMDB); optymistyczni współbieżni pisarze ewentualnie
@@ -147,7 +166,7 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 3)
+### Format pliku (wersja formatu 4; wersja 3 otwiera się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5`). Liczby w little-endian.
@@ -155,7 +174,8 @@ Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096
 Strona 0 – nagłówek:
 ```
 8  magic "JADEITE\0" | 16 wersja u32 | 20 rozmiar strony u32 | 24 liczba stron u64
-32 głowa listy wolnych u64 (0 = brak) | 40 korzeń u64 (0 = puste) | 48 licznik zmian u64
+32 głowa listy wolnych u64 (0 = brak) | 40 korzeń drzewa klucz–wartość u64 (0 = puste) | 48 licznik zmian u64
+56 korzeń katalogu SQL u64 (0 = brak tabel) | 64 wersja schematu u64 (rośnie przy CREATE/DROP)
 ```
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
@@ -170,6 +190,9 @@ Dziecko `i` trzyma klucze z `[klucz[i-1], klucz[i])`.
 Strona przepełnienia: `6` bajty danych na stronie u16, `8..16` LSN, `16` następna strona u64
 (0 = koniec), od `24` dane (do 4072 B). Wszystkie strony łańcucha poza ostatnią są pełne.
 Strona wolna: `8` następna wolna u64.
+
+Drzewo tabeli ma korzeń **zawsze na tej samej stronie** (numer w katalogu); puste = pusty liść.
+Format katalogu opisuje `sql/catalog.rs`, kluczy i wierszy – `sql/codec.rs` (to też część formatu pliku!).
 
 **Każda zmiana formatu = podbicie `FORMAT_VERSION` w `pager.rs` i aktualizacja tej sekcji.**
 
@@ -240,9 +263,25 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   przy kolejnej operacji zapisu; symulowany dysk losowo gubi/zachowuje/rozdziera niezsynchronizowane
   zapisy. Sprawdzone mutacjami: brak fsync przy commicie, ignorowanie flagi commit, brak fsync WAL
   przed checkpointem i brak fsync bazy po checkpoincie – każda wykrywana.
+- **Stały korzeń tabeli** (`Root::Fixed`): przy podziale treść korzenia idzie na nową stronę, przy
+  kurczeniu jedyne dziecko wraca do korzenia. INSERT nigdy nie zmienia katalogu.
+- **Pamięć schematu** ważna dla jednej `schema_version`. Transakcja po CREATE/DROP jej nie używa
+  (`WriteView::schema_changed`), bo jej numer wersji po rollbacku może dostać ktoś inny.
+- **SQL jak w PostgreSQL**: literał `'...'` ma typ z kontekstu; parametr ma typ swojej wartości
+  (`Value::Null` – dowolny); każdy błąd SQL przerywa całą transakcję (25P02). Składnia znana
+  PostgreSQL, a nieobsługiwana → `0A000`. Literał ułamkowy to `numeric`, więc do 5b działa tylko
+  tam, gdzie kontekst to `DOUBLE`.
+- `choose_access` tylko zawęża odczyt (równość/zakres/IN po kluczu głównym); WHERE jest zawsze
+  sprawdzany na wierszu. ORDER BY zgodny z kluczem głównym nie sortuje.
+- UPDATE/DELETE najpierw zbierają pasujące wiersze, potem zmieniają drzewo. Zmienione klucze UPDATE
+  wstawia na końcu, więc `SET id = id + 1` działa zawsze (świadoma różnica: PostgreSQL bywa tu
+  zależny od kolejności i zgłasza 23505).
+- Zagnieżdżenie wyrażeń ≤ 100 (`MAX_NESTING`, ochrona stosu; AND/OR są płaskie). Więcej → `54001`.
 - Wyłączna blokada pliku (`File::try_lock`) → `Error::Locked` przy drugim otwarciu.
 
 ### Znane ograniczenia
+- SQL: brak indeksów poza kluczem głównym, JOIN-ów, agregatów, funkcji i podzapytań; klucz główny
+  ≤ 512 B; UPDATE, DELETE z WHERE, sortowanie i `tx.query` trzymają pasujące wiersze w pamięci.
 - Jedna transakcja pisząca naraz (model A); czytelników dowolnie wielu.
 - Odczyt jednowątkowy ~15% wolniejszy niż w fazie 3, duże wartości ~4× wolniej (patrz zadanie 6).
 - Długo otwarty `ReadTransaction` blokuje reset WAL – plik `-wal` rośnie.
@@ -303,6 +342,16 @@ Czwarta sesja – faza 4 (MVCC, współdzielony cache, group commit):
 | autocommit put, `SyncMode::Full` | ~253 |
 | autocommit put, `SyncMode::Full`, 8 wątków (group commit) | ~1 020 |
 | autocommit put, `SyncMode::Normal` | ~46 000 |
+
+Piąta sesja – faza 5a (mediana z 5 przebiegów naprzemiennie ze starą wersją; API klucz–wartość
+bez zmian w granicach szumu, ≤ 3%). Tabela `(id BIGINT PRIMARY KEY, v BYTEA)`, 1 mln wierszy:
+
+| Operacja SQL | op/s |
+|---|---|
+| INSERT sekwencyjny, po jednym wierszu (1 tx) | ~1 360 000 |
+| SELECT po kluczu głównym | ~1 030 000 |
+| pełny skan z filtrem | ~7 500 000 wierszy/s |
+| UPDATE po kluczu głównym (1 tx) | ~550 000 |
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

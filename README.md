@@ -1,14 +1,33 @@
 # Jadeite
 
 Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
-z dostępem z Javy (JDBC). Stan: **faza 4 z 9** – transakcyjny, wielowątkowy magazyn klucz–wartość na B+drzewie z WAL i MVCC.
+z dostępem z Javy (JDBC). Stan: **faza 5 z 9** (krok 5a) – tabele i podstawowy SQL w dialekcie PostgreSQL
+na transakcyjnym, wielowątkowym silniku z WAL i MVCC.
 
 ```bash
-cargo test --release                      # 31 testów (w tym ~400 symulowanych awarii)
+cargo test --release                      # 52 testy (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
 ```
 
-## Przykład
+## Przykład: SQL
+
+```rust
+use jadeite::Db;
+
+let db = Db::open("app.jdt")?;
+db.execute("CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL)", &[])?;
+db.execute("INSERT INTO users VALUES ($1, $2)", &[1.into(), "Ala".into()])?;
+
+for row in db.query("SELECT name FROM users WHERE id = $1", &[1.into()])? {
+    println!("{}", row?[0]);
+}
+
+let mut tx = db.begin()?;                // kilka instrukcji: wszystko albo nic
+tx.execute("UPDATE users SET name = 'Ola' WHERE id = 1", &[])?;
+tx.commit()?;
+```
+
+## Przykład: klucz–wartość
 
 ```rust
 use std::sync::Arc;
@@ -34,6 +53,8 @@ for item in r.prefix(b"user:") {
 |---|---|
 | Format pliku | strony 4 KiB, nagłówek z magic/wersją, lista wolnych stron; węzły jako strony slotowe (wyszukiwanie binarne, zmiany w miejscu) |
 | Integralność | CRC32C (sprzętowe) na każdej stronie, zasiane numerem strony – wykrywa też zapis pod zły adres |
+| SQL | `CREATE/DROP TABLE`, `INSERT`, `SELECT` (`WHERE`, `ORDER BY`, `LIMIT`, `OFFSET`, `FETCH`), `UPDATE`, `DELETE`; `PRIMARY KEY`, `NOT NULL`, `DEFAULT`; parametry `$1`; kody błędów SQLState jak w PostgreSQL |
+| Typy SQL | `SMALLINT`, `INTEGER`, `BIGINT`, `DOUBLE PRECISION`, `BOOLEAN`, `TEXT`, `VARCHAR(n)`, `BYTEA` |
 | Cache | współdzielony, 16 części (blokady odczytu), algorytm CLOCK, rozmiar konfigurowalny |
 | B+drzewo | insert/get/delete, zakresy, prefiksy, iterator |
 | Duże wartości | do 1 GiB: gdy klucz + wartość > 1000 B, wartość trafia do łańcucha stron przepełnienia, liść trzyma tylko odwołanie |
@@ -56,9 +77,13 @@ for item in r.prefix(b"user:") {
 | autocommit, `SyncMode::Full` (fsync przy każdym commicie) | ~250 |
 | autocommit, `SyncMode::Full`, 8 wątków (group commit) | ~1 000 |
 | autocommit, `SyncMode::Normal` | ~46 000 |
+| SQL: INSERT (1 transakcja) | ~1 360 000 |
+| SQL: SELECT po kluczu głównym | ~1 030 000 |
+| SQL: UPDATE po kluczu głównym (1 transakcja) | ~550 000 |
 
 ## Ograniczenia tej fazy
 
+- SQL bez JOIN-ów, agregatów, funkcji, podzapytań i indeksów poza kluczem głównym; brak `NUMERIC`, dat i `UUID` (krok 5b). Nieobsługiwana składnia PostgreSQL daje błąd `0A000`.
 - Jedna transakcja pisząca naraz (czytelników dowolnie wielu); współbieżni pisarze – później.
 - `SyncMode::Full` na macOS: ~250 commitów/s z jednego wątku (koszt prawdziwego fsync); wiele wątków dzieli fsync.
 - Odczyt z jednego wątku ~15% wolniejszy niż w fazie 3 (koszt współdzielonego cache), duże wartości czytane ~4× wolniej.
@@ -71,7 +96,7 @@ for item in r.prefix(b"user:") {
 2. ✅ B+drzewo
 3. ✅ WAL, odtwarzanie po awarii, transakcje ACID
 4. ✅ MVCC i współbieżność
-5. Parser SQL, katalog, executor
+5. Parser SQL, katalog, executor (5a ✅; 5b: więcej typów, `UNIQUE`, agregaty; 5c: `ALTER TABLE`, klucze obce, `information_schema`)
 6. Planer kosztowy, indeksy wtórne, JOIN-y
 7. Szyfrowanie (AES-256-GCM per strona, Argon2) i kompresja
 8. JSON, wyszukiwanie pełnotekstowe i wektorowe, backup online

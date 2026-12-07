@@ -1,0 +1,900 @@
+//! Parser SQL pisany ręcznie (recursive descent). Instrukcje czyta metoda na każdą regułę
+//! gramatyki, a wyrażenia – algorytm Pratta: każdy operator ma priorytet („siłę wiązania”),
+//! więc `1 + 2 * 3` samo układa się w `1 + (2 * 3)`.
+//!
+//! Składnia, którą PostgreSQL zna, a my jeszcze nie, daje błąd `0A000` (feature not
+//! supported), a nie ciche pominięcie.
+
+use super::ast::*;
+use super::lexer::{Tok, Token, tokenize};
+use super::types::DataType;
+use crate::error::{Error, Result, sql_err, sql_err_at};
+
+/// Największe zagnieżdżenie wyrażenia. Chroni stos: głębokie wyrażenie to głęboka rekurencja.
+/// Długie `a AND b AND c ...` i `a OR b OR ...` są płaskie, więc się nie liczą.
+/// 100 poziomów mieści się w 512 KiB stosu (domyślny wątek w Javie ma 1 MiB).
+const MAX_NESTING: usize = 100;
+
+/// Słowa zastrzeżone PostgreSQL: bez cudzysłowów nie mogą być nazwą tabeli ani kolumny.
+const RESERVED: &[&str] = &[
+    "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "authorization", "binary", "both",
+    "case", "cast", "check", "collate", "collation", "column", "concurrently", "constraint", "create", "cross",
+    "current_catalog", "current_date", "current_role", "current_schema", "current_time", "current_timestamp",
+    "current_user", "default", "deferrable", "desc", "distinct", "do", "else", "end", "except", "false", "fetch",
+    "for", "foreign", "freeze", "from", "full", "grant", "group", "having", "ilike", "in", "initially", "inner",
+    "intersect", "into", "is", "isnull", "join", "lateral", "leading", "left", "like", "limit", "localtime",
+    "localtimestamp", "natural", "not", "notnull", "null", "offset", "on", "only", "or", "order", "outer",
+    "overlaps", "placing", "primary", "references", "returning", "right", "select", "session_user", "similar",
+    "some", "symmetric", "system_user", "table", "tablesample", "then", "to", "trailing", "true", "union", "unique",
+    "user", "using", "variadic", "verbose", "when", "where", "window", "with",
+];
+
+/// Słowa, które nie mogą być aliasem bez `AS`, choć nie są zastrzeżone.
+const NOT_BARE_ALIAS: &[&str] = &[
+    "between", "day", "filter", "hour", "minute", "month", "over", "precision", "second", "set", "varying",
+    "within", "without", "year",
+];
+
+/// Typy PostgreSQL, których jeszcze nie ma.
+const FUTURE_TYPES: &[&str] = &[
+    "numeric", "decimal", "dec", "real", "float4", "date", "time", "timetz", "timestamp", "timestamptz", "interval",
+    "uuid", "json", "jsonb", "char", "character", "bpchar", "serial", "bigserial", "smallserial", "serial4",
+    "serial8", "serial2", "bit", "varbit", "xml", "money", "inet", "cidr", "oid", "name", "nchar", "national",
+];
+
+/// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
+const FUTURE_STATEMENTS: &[&str] = &[
+    "alter", "analyze", "begin", "call", "comment", "commit", "copy", "do", "end", "explain", "grant", "lock",
+    "merge", "release", "reset", "revoke", "rollback", "savepoint", "set", "show", "start", "table", "truncate",
+    "vacuum", "values", "with",
+];
+
+pub struct Parsed {
+    pub stmt: Statement,
+    /// Liczba parametrów (największe `$n`).
+    pub params: usize,
+}
+
+pub fn parse(sql: &str) -> Result<Parsed> {
+    let mut p = Parser::new(sql)?;
+    while p.eat_op(";") {}
+    if p.peek() == &Tok::Eof {
+        return Ok(Parsed { stmt: Statement::Empty, params: 0 });
+    }
+    let stmt = p.statement()?;
+    let more = p.eat_op(";");
+    while p.eat_op(";") {}
+    if p.peek() != &Tok::Eof {
+        return Err(if more {
+            sql_err("42601", "cannot insert multiple commands into a prepared statement")
+        } else {
+            p.unexpected()
+        });
+    }
+    Ok(Parsed { stmt, params: p.params })
+}
+
+/// Samo wyrażenie (wartość domyślna kolumny zapisana w katalogu).
+pub fn parse_expr(sql: &str) -> Result<Expr> {
+    let mut p = Parser::new(sql)?;
+    let e = p.expr()?;
+    if p.peek() != &Tok::Eof {
+        return Err(p.unexpected());
+    }
+    Ok(e)
+}
+
+struct Parser<'a> {
+    sql: &'a str,
+    toks: Vec<Token>,
+    i: usize,
+    depth: usize,
+    params: usize,
+}
+
+/// Siły wiązania, od najsłabszej (kolejność z dokumentacji PostgreSQL).
+mod bp {
+    pub const OR: u8 = 1;
+    pub const AND: u8 = 2;
+    pub const NOT: u8 = 3;
+    pub const IS: u8 = 4;
+    pub const CMP: u8 = 5;
+    /// BETWEEN, IN, LIKE
+    pub const RANGE: u8 = 6;
+    pub const OTHER: u8 = 7;
+    pub const ADD: u8 = 8;
+    pub const MUL: u8 = 9;
+    pub const NEG: u8 = 10;
+}
+
+/// Wyrażenie z wysokością drzewa (do limitu zagnieżdżenia).
+type Tall = (Expr, usize);
+
+fn bx(e: Expr) -> Box<Expr> {
+    Box::new(e)
+}
+
+impl<'a> Parser<'a> {
+    fn new(sql: &'a str) -> Result<Parser<'a>> {
+        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, params: 0 })
+    }
+
+    // ------------------------------------------------------------ tokeny
+
+    fn peek_at(&self, n: usize) -> &Tok {
+        &self.toks[(self.i + n).min(self.toks.len() - 1)].tok
+    }
+
+    fn peek(&self) -> &Tok {
+        self.peek_at(0)
+    }
+
+    fn pos(&self) -> usize {
+        self.toks[self.i].pos
+    }
+
+    fn advance(&mut self) {
+        self.i = (self.i + 1).min(self.toks.len() - 1);
+    }
+
+    fn unexpected(&self) -> Error {
+        let t = &self.toks[self.i];
+        match t.tok {
+            Tok::Eof => sql_err_at("42601", "syntax error at end of input", t.pos),
+            _ => sql_err_at("42601", format!("syntax error at or near \"{}\"", &self.sql[t.pos..t.end]), t.pos),
+        }
+    }
+
+    fn unsupported(&self, what: &str) -> Error {
+        sql_err_at("0A000", format!("{what} is not supported yet"), self.pos())
+    }
+
+    fn is_op(&self, op: &str) -> bool {
+        matches!(self.peek(), Tok::Op(o) if *o == op)
+    }
+
+    fn eat_op(&mut self, op: &str) -> bool {
+        let hit = self.is_op(op);
+        if hit {
+            self.advance();
+        }
+        hit
+    }
+
+    fn expect_op(&mut self, op: &str) -> Result<()> {
+        if self.eat_op(op) { Ok(()) } else { Err(self.unexpected()) }
+    }
+
+    fn is_kw_at(&self, n: usize, kw: &str) -> bool {
+        matches!(self.peek_at(n), Tok::Word(w) if w == kw)
+    }
+
+    fn is_kw(&self, kw: &str) -> bool {
+        self.is_kw_at(0, kw)
+    }
+
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        let hit = self.is_kw(kw);
+        if hit {
+            self.advance();
+        }
+        hit
+    }
+
+    fn expect_kw(&mut self, kw: &str) -> Result<()> {
+        if self.eat_kw(kw) { Ok(()) } else { Err(self.unexpected()) }
+    }
+
+    /// Całe wyrażenie złożone ze słów, np. `if not exists` – albo nic.
+    fn eat_kws(&mut self, kws: &[&str]) -> bool {
+        let hit = kws.iter().enumerate().all(|(n, kw)| self.is_kw_at(n, kw));
+        if hit {
+            self.i += kws.len();
+        }
+        hit
+    }
+
+    /// Składnia znana PostgreSQL, ale jeszcze nie nam.
+    fn reject(&self, kws: &[&str]) -> Result<()> {
+        match kws.iter().find(|kw| self.is_kw(kw)) {
+            Some(kw) => Err(self.unsupported(&kw.to_uppercase())),
+            None => Ok(()),
+        }
+    }
+
+    // ------------------------------------------------------------ nazwy
+
+    fn name(&mut self) -> Result<Name> {
+        let text = match self.peek() {
+            Tok::Word(w) if !RESERVED.contains(&w.as_str()) => w.clone(),
+            Tok::Quoted(q) => q.clone(),
+            _ => return Err(self.unexpected()),
+        };
+        let pos = self.pos();
+        self.advance();
+        Ok(Name { text, pos })
+    }
+
+    /// Nazwa tabeli; jedyny schemat to `public`.
+    fn table_name(&mut self) -> Result<Name> {
+        let first = self.name()?;
+        if !self.eat_op(".") {
+            return Ok(first);
+        }
+        if first.text != "public" {
+            return Err(sql_err_at("3F000", format!("schema \"{}\" does not exist", first.text), first.pos));
+        }
+        let name = self.name()?;
+        Ok(Name { text: name.text, pos: first.pos })
+    }
+
+    fn names(&mut self) -> Result<Vec<Name>> {
+        self.expect_op("(")?;
+        let list = self.comma_list(Self::name)?;
+        self.expect_op(")")?;
+        Ok(list)
+    }
+
+    fn comma_list<T>(&mut self, mut item: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let mut out = vec![item(self)?];
+        while self.eat_op(",") {
+            out.push(item(self)?);
+        }
+        Ok(out)
+    }
+
+    /// `AS nazwa` albo sama nazwa.
+    fn alias(&mut self, stop: &[&str]) -> Result<Option<String>> {
+        if self.eat_kw("as") {
+            return match self.peek().clone() {
+                // po AS etykieta może być dowolnym słowem, także zastrzeżonym
+                Tok::Word(w) | Tok::Quoted(w) => {
+                    self.advance();
+                    Ok(Some(w))
+                }
+                _ => Err(self.unexpected()),
+            };
+        }
+        match self.peek() {
+            Tok::Word(w) if RESERVED.contains(&w.as_str()) || stop.contains(&w.as_str()) => Ok(None),
+            Tok::Word(_) | Tok::Quoted(_) => self.name().map(|n| Some(n.text)),
+            _ => Ok(None),
+        }
+    }
+
+    fn table_ref(&mut self) -> Result<TableRef> {
+        self.reject(&["only", "lateral"])?;
+        let name = self.table_name()?;
+        let alias = match self.eat_kw("as") {
+            true => Some(self.name()?.text),
+            false => self.alias(&["set", "values", "overriding", "default"])?,
+        };
+        Ok(TableRef { name, alias })
+    }
+
+    fn type_name(&mut self) -> Result<DataType> {
+        let pos = self.pos();
+        let (Tok::Word(word) | Tok::Quoted(word)) = self.peek().clone() else { return Err(self.unexpected()) };
+        self.advance();
+        let ty = match word.as_str() {
+            "boolean" | "bool" => DataType::Boolean,
+            "smallint" | "int2" => DataType::SmallInt,
+            "integer" | "int" | "int4" => DataType::Integer,
+            "bigint" | "int8" => DataType::BigInt,
+            "float8" => DataType::Double,
+            "double" => {
+                self.expect_kw("precision")?;
+                DataType::Double
+            }
+            "float" => match self.type_length()? {
+                Some((1..=24, _)) => return Err(sql_err_at("0A000", "type \"real\" is not supported yet", pos)),
+                None | Some((25..=53, _)) => DataType::Double,
+                Some((0, p)) => return Err(sql_err_at("22023", "precision for type float must be at least 1 bit", p)),
+                Some((_, p)) => {
+                    return Err(sql_err_at("22023", "precision for type float must be less than 54 bits", p));
+                }
+            },
+            "text" => DataType::Text,
+            "bytea" => DataType::Bytea,
+            "varchar" => self.varchar()?,
+            "character" | "char" if self.eat_kw("varying") => self.varchar()?,
+            w if FUTURE_TYPES.contains(&w) => {
+                return Err(sql_err_at("0A000", format!("type \"{w}\" is not supported yet"), pos));
+            }
+            w if RESERVED.contains(&w) && matches!(self.toks[self.i - 1].tok, Tok::Word(_)) => {
+                self.i -= 1;
+                return Err(self.unexpected());
+            }
+            w => return Err(sql_err_at("42704", format!("type \"{w}\" does not exist"), pos)),
+        };
+        if self.is_op("[") || self.is_kw("array") {
+            return Err(self.unsupported("an array type"));
+        }
+        Ok(ty)
+    }
+
+    /// Liczba w nawiasie po nazwie typu, np. `(100)`.
+    fn type_length(&mut self) -> Result<Option<(u32, usize)>> {
+        if !self.eat_op("(") {
+            return Ok(None);
+        }
+        let pos = self.pos();
+        let Tok::Number(n) = self.peek() else { return Err(self.unexpected()) };
+        let n = n.parse().map_err(|_| self.unexpected())?;
+        self.advance();
+        self.expect_op(")")?;
+        Ok(Some((n, pos)))
+    }
+
+    fn varchar(&mut self) -> Result<DataType> {
+        match self.type_length()? {
+            None => Ok(DataType::Varchar(None)),
+            Some((0, p)) => Err(sql_err_at("22023", "length for type varchar must be at least 1", p)),
+            Some((n @ 1..=10_485_760, _)) => Ok(DataType::Varchar(Some(n))),
+            Some((_, p)) => Err(sql_err_at("22023", "length for type varchar cannot exceed 10485760", p)),
+        }
+    }
+
+    // ------------------------------------------------------------ instrukcje
+
+    fn statement(&mut self) -> Result<Statement> {
+        let Tok::Word(word) = self.peek().clone() else {
+            return Err(if self.is_op("(") { self.unsupported("a parenthesized query") } else { self.unexpected() });
+        };
+        match word.as_str() {
+            "select" => self.select().map(Statement::Select),
+            "insert" => self.insert().map(Statement::Insert),
+            "update" => self.update().map(Statement::Update),
+            "delete" => self.delete(),
+            "create" if self.is_kw_at(1, "table") => self.create_table().map(Statement::CreateTable),
+            "drop" if self.is_kw_at(1, "table") => self.drop_table(),
+            "create" | "drop" => {
+                let Tok::Word(what) = self.peek_at(1).clone() else {
+                    self.advance();
+                    return Err(self.unexpected());
+                };
+                Err(self.unsupported(&format!("{} {}", word.to_uppercase(), what.to_uppercase())))
+            }
+            "begin" | "start" | "commit" | "end" | "rollback" => Err(sql_err_at(
+                "0A000",
+                format!("{} is not supported as SQL; use Db::begin and Transaction::commit", word.to_uppercase()),
+                self.pos(),
+            )),
+            w if FUTURE_STATEMENTS.contains(&w) => Err(self.unsupported(&word.to_uppercase())),
+            _ => Err(self.unexpected()),
+        }
+    }
+
+    fn create_table(&mut self) -> Result<CreateTable> {
+        self.i += 2;
+        let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
+        let name = self.table_name()?;
+        self.reject(&["as", "of", "partition"])?;
+        let mut t = CreateTable { name, if_not_exists, columns: Vec::new(), primary_key: None };
+        self.expect_op("(")?;
+        if !self.is_op(")") {
+            self.comma_list(|p| p.table_element(&mut t))?;
+        }
+        self.expect_op(")")?;
+        self.reject(&["inherits", "partition", "with", "without", "on", "tablespace", "using"])?;
+        Ok(t)
+    }
+
+    fn table_element(&mut self, t: &mut CreateTable) -> Result<()> {
+        let constraint = if self.eat_kw("constraint") { Some(self.name()?) } else { None };
+        if self.is_kw("primary") {
+            let pos = self.pos();
+            self.advance();
+            self.expect_kw("key")?;
+            let cols = self.names()?;
+            return self.set_primary_key(t, constraint, cols, pos);
+        }
+        self.reject(&["unique", "check", "foreign", "exclude", "like"])?;
+        if constraint.is_some() {
+            return Err(self.unexpected());
+        }
+        let name = self.name()?;
+        let ty = self.type_name()?;
+        let mut col = ColumnSpec { name: name.clone(), ty, not_null: false, default: None };
+        let mut nullable = false;
+        loop {
+            let constraint = if self.eat_kw("constraint") { Some(self.name()?) } else { None };
+            let pos = self.pos();
+            let conflict = || {
+                let (c, t) = (&name.text, &t.name.text);
+                sql_err_at("42601", format!("conflicting NULL/NOT NULL declarations for column \"{c}\" of table \"{t}\""), pos)
+            };
+            if self.eat_kws(&["not", "null"]) {
+                if nullable {
+                    return Err(conflict());
+                }
+                col.not_null = true;
+            } else if self.eat_kw("null") {
+                if col.not_null {
+                    return Err(conflict());
+                }
+                nullable = true;
+            } else if self.eat_kws(&["primary", "key"]) {
+                self.set_primary_key(t, constraint, vec![name.clone()], pos)?;
+            } else if self.eat_kw("default") {
+                let start = self.pos();
+                // NOT i porównania poza nawiasem należą już do następnych ograniczeń kolumny
+                let (e, _) = self.expr_bp(bp::RANGE)?;
+                let end = self.toks[self.i - 1].end;
+                if col.default.replace((e, self.sql[start..end].to_string())).is_some() {
+                    let (c, t) = (&name.text, &t.name.text);
+                    let msg = format!("multiple default values specified for column \"{c}\" of table \"{t}\"");
+                    return Err(sql_err_at("42601", msg, pos));
+                }
+            } else {
+                self.reject(&["unique", "check", "references", "generated", "collate"])?;
+                if constraint.is_some() {
+                    return Err(self.unexpected());
+                }
+                break;
+            }
+        }
+        t.columns.push(col);
+        Ok(())
+    }
+
+    fn set_primary_key(&self, t: &mut CreateTable, name: Option<Name>, cols: Vec<Name>, pos: usize) -> Result<()> {
+        if t.primary_key.replace((name, cols)).is_some() {
+            let msg = format!("multiple primary keys for table \"{}\" are not allowed", t.name.text);
+            return Err(sql_err_at("42P16", msg, pos));
+        }
+        Ok(())
+    }
+
+    fn drop_table(&mut self) -> Result<Statement> {
+        self.i += 2;
+        let if_exists = self.eat_kws(&["if", "exists"]);
+        let names = self.comma_list(Self::table_name)?;
+        // Nie ma jeszcze obiektów zależnych od tabel, więc CASCADE i RESTRICT znaczą to samo.
+        let _ = self.eat_kw("cascade") || self.eat_kw("restrict");
+        Ok(Statement::DropTable { names, if_exists })
+    }
+
+    fn insert(&mut self) -> Result<Insert> {
+        self.advance();
+        self.expect_kw("into")?;
+        let table = self.table_ref()?;
+        let columns = if self.is_op("(") { Some(self.names()?) } else { None };
+        self.reject(&["select", "with", "overriding"])?;
+        let rows = if columns.is_none() && self.eat_kws(&["default", "values"]) {
+            vec![Vec::new()]
+        } else {
+            self.expect_kw("values")?;
+            self.comma_list(|p| {
+                p.expect_op("(")?;
+                let row = p.comma_list(Self::expr_or_default)?;
+                p.expect_op(")")?;
+                Ok(row)
+            })?
+        };
+        if rows.iter().any(|r| r.len() != rows[0].len()) {
+            return Err(sql_err("42601", "VALUES lists must all be the same length"));
+        }
+        self.reject(&["on", "returning"])?;
+        Ok(Insert { table, columns, rows })
+    }
+
+    fn expr_or_default(&mut self) -> Result<Option<Expr>> {
+        if self.eat_kw("default") { Ok(None) } else { self.expr().map(Some) }
+    }
+
+    fn update(&mut self) -> Result<Update> {
+        self.advance();
+        let table = self.table_ref()?;
+        self.expect_kw("set")?;
+        let set = self.comma_list(|p| {
+            if p.is_op("(") {
+                return Err(p.unsupported("a multi-column assignment"));
+            }
+            let name = p.name()?;
+            p.expect_op("=")?;
+            Ok((name, p.expr_or_default()?))
+        })?;
+        self.reject(&["from"])?;
+        let filter = self.where_clause()?;
+        self.reject(&["returning"])?;
+        Ok(Update { table, set, filter })
+    }
+
+    fn delete(&mut self) -> Result<Statement> {
+        self.advance();
+        self.expect_kw("from")?;
+        let table = self.table_ref()?;
+        self.reject(&["using"])?;
+        let filter = self.where_clause()?;
+        self.reject(&["returning"])?;
+        Ok(Statement::Delete { table, filter })
+    }
+
+    fn where_clause(&mut self) -> Result<Option<Expr>> {
+        if self.eat_kw("where") { self.expr().map(Some) } else { Ok(None) }
+    }
+
+    fn select(&mut self) -> Result<Select> {
+        self.advance();
+        self.reject(&["distinct"])?;
+        self.eat_kw("all");
+        let items = self.comma_list(Self::select_item)?;
+        self.reject(&["into"])?;
+        let mut from = None;
+        if self.eat_kw("from") {
+            if self.is_op("(") {
+                return Err(self.unsupported("a subquery in FROM"));
+            }
+            from = Some(self.table_ref()?);
+            if self.is_op("(") {
+                return Err(self.unsupported("a function or column aliases in FROM"));
+            }
+            if self.is_op(",") {
+                return Err(self.unsupported("more than one table in FROM"));
+            }
+            self.reject(&["join", "inner", "left", "right", "full", "cross", "natural", "tablesample"])?;
+        }
+        let filter = self.where_clause()?;
+        self.reject(&["group", "having", "window", "union", "intersect", "except"])?;
+        let mut order = Vec::new();
+        if self.eat_kw("order") {
+            self.expect_kw("by")?;
+            order = self.comma_list(Self::order_item)?;
+        }
+        let (mut limit, mut offset) = (None, None);
+        let (mut has_limit, mut has_offset) = (false, false);
+        loop {
+            if !has_limit && self.eat_kw("limit") {
+                has_limit = true;
+                limit = if self.eat_kw("all") { None } else { Some(self.expr()?) };
+            } else if !has_limit && self.eat_kw("fetch") {
+                has_limit = true;
+                limit = Some(self.fetch()?);
+            } else if !has_offset && self.eat_kw("offset") {
+                has_offset = true;
+                offset = Some(self.expr()?);
+                let _ = self.eat_kw("row") || self.eat_kw("rows");
+            } else {
+                break;
+            }
+        }
+        self.reject(&["for", "union", "intersect", "except"])?;
+        Ok(Select { items, from, filter, order, limit, offset })
+    }
+
+    /// `FETCH {FIRST|NEXT} [n] {ROW|ROWS} ONLY` – tak stronicuje Hibernate.
+    fn fetch(&mut self) -> Result<Expr> {
+        if !(self.eat_kw("first") || self.eat_kw("next")) {
+            return Err(self.unexpected());
+        }
+        let n = match self.is_kw("row") || self.is_kw("rows") {
+            true => Expr::Number("1".into()),
+            false => self.primary()?.0,
+        };
+        if !(self.eat_kw("row") || self.eat_kw("rows")) {
+            return Err(self.unexpected());
+        }
+        self.reject(&["with"])?;
+        self.expect_kw("only")?;
+        Ok(n)
+    }
+
+    fn select_item(&mut self) -> Result<SelectItem> {
+        let pos = self.pos();
+        if self.eat_op("*") {
+            return Ok(SelectItem::All { table: None, pos });
+        }
+        if matches!(self.peek_at(1), Tok::Op(".")) && matches!(self.peek_at(2), Tok::Op("*")) {
+            let table = Some(self.name()?);
+            self.i += 2;
+            return Ok(SelectItem::All { table, pos });
+        }
+        let expr = self.expr()?;
+        let alias = self.alias(NOT_BARE_ALIAS)?;
+        Ok(SelectItem::Expr { expr, alias })
+    }
+
+    fn order_item(&mut self) -> Result<OrderItem> {
+        let pos = self.pos();
+        let expr = self.expr()?;
+        self.reject(&["using"])?;
+        let desc = !self.eat_kw("asc") && self.eat_kw("desc");
+        let nulls_first = if self.eat_kws(&["nulls", "first"]) {
+            true
+        } else if self.eat_kws(&["nulls", "last"]) {
+            false
+        } else {
+            desc // domyślnie NULL jest „największy”
+        };
+        Ok(OrderItem { expr, desc, nulls_first, pos })
+    }
+
+    // ------------------------------------------------------------ wyrażenia
+
+    fn expr(&mut self) -> Result<Expr> {
+        Ok(self.expr_bp(0)?.0)
+    }
+
+    fn check_height(&self, h: usize) -> Result<usize> {
+        if h > MAX_NESTING {
+            return Err(sql_err_at("54001", "stack depth limit exceeded: expression is nested too deeply", self.pos()));
+        }
+        Ok(h)
+    }
+
+    /// Wyrażenie z operatorami silniejszymi niż `min`.
+    fn expr_bp(&mut self, min: u8) -> Result<Tall> {
+        self.depth += 1;
+        self.check_height(self.depth)?;
+        let r = self.expr_loop(min);
+        self.depth -= 1;
+        r
+    }
+
+    fn expr_loop(&mut self, min: u8) -> Result<Tall> {
+        let mut left = self.prefix(min)?;
+        // Porównania, BETWEEN, LIKE i IS DISTINCT FROM nie łączą się w łańcuchy: `a = b = c` to błąd.
+        let mut ceiling = u8::MAX;
+        while let Some(power) = self.infix_power() {
+            if power <= min {
+                break;
+            }
+            if power >= ceiling {
+                return Err(self.unexpected());
+            }
+            left = self.infix(left, power)?;
+            let chainable = match left.0 {
+                Expr::Between { .. } | Expr::Like { .. } | Expr::Distinct { .. } => false,
+                _ => power != bp::CMP,
+            };
+            ceiling = if chainable { u8::MAX } else { power };
+            self.check_height(left.1)?;
+        }
+        Ok(left)
+    }
+
+    /// Siła operatora na bieżącej pozycji; `None` = koniec wyrażenia.
+    fn infix_power(&self) -> Option<u8> {
+        Some(match self.peek() {
+            Tok::Op(o) => match *o {
+                "=" | "<>" | "<" | "<=" | ">" | ">=" => bp::CMP,
+                "||" => bp::OTHER,
+                "+" | "-" => bp::ADD,
+                "*" | "/" | "%" => bp::MUL,
+                _ => return None,
+            },
+            Tok::Word(w) => match w.as_str() {
+                "or" => bp::OR,
+                "and" => bp::AND,
+                "is" | "isnull" | "notnull" => bp::IS,
+                "between" | "in" | "like" | "ilike" | "similar" => bp::RANGE,
+                "not" if ["between", "in", "like", "ilike", "similar"].iter().any(|k| self.is_kw_at(1, k)) => bp::RANGE,
+                "collate" => bp::NEG,
+                "at" if self.is_kw_at(1, "time") => bp::NEG,
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+
+    fn prefix(&mut self, min: u8) -> Result<Tall> {
+        let pos = self.pos();
+        if min < bp::NOT && self.eat_kw("not") {
+            let (e, h) = self.expr_bp(bp::NOT - 1)?;
+            return Ok((Expr::Not(bx(e)), h + 1));
+        }
+        if self.eat_op("-") {
+            let (e, h) = self.expr_bp(bp::NEG)?;
+            return Ok(match e {
+                // znak należy do liczby: -2147483648 mieści się w INTEGER, choć 2147483648 nie
+                Expr::Number(n) => match n.strip_prefix('-') {
+                    Some(n) => (Expr::Number(n.to_string()), h),
+                    None => (Expr::Number(format!("-{n}")), h),
+                },
+                e => (Expr::Neg(bx(e), pos), h + 1),
+            });
+        }
+        if self.eat_op("+") {
+            let (e, h) = self.expr_bp(bp::NEG)?;
+            return Ok(match e {
+                Expr::Number(_) => (e, h),
+                e => (Expr::Plus(bx(e), pos), h + 1),
+            });
+        }
+        let mut e = self.primary()?;
+        loop {
+            let pos = self.pos();
+            if self.eat_op("::") {
+                let to = self.type_name()?;
+                e = (Expr::Cast { expr: bx(e.0), to, pos }, self.check_height(e.1 + 1)?);
+            } else if self.is_op("[") {
+                return Err(self.unsupported("an array subscript"));
+            } else {
+                return Ok(e);
+            }
+        }
+    }
+
+    fn infix(&mut self, (left, lh): Tall, power: u8) -> Result<Tall> {
+        let pos = self.pos();
+        match power {
+            bp::AND | bp::OR => {
+                let word = if power == bp::AND { "and" } else { "or" };
+                let mut list = vec![left];
+                let mut height = lh;
+                while self.eat_kw(word) {
+                    let (e, h) = self.expr_bp(power)?;
+                    list.push(e);
+                    height = height.max(h);
+                }
+                Ok((if power == bp::AND { Expr::And(list) } else { Expr::Or(list) }, height + 1))
+            }
+            bp::IS => self.is_test(left, lh),
+            bp::RANGE => self.range_test(left, lh),
+            _ => {
+                let op = match self.peek() {
+                    Tok::Op("=") => BinOp::Eq,
+                    Tok::Op("<>") => BinOp::Ne,
+                    Tok::Op("<") => BinOp::Lt,
+                    Tok::Op("<=") => BinOp::Le,
+                    Tok::Op(">") => BinOp::Gt,
+                    Tok::Op(">=") => BinOp::Ge,
+                    Tok::Op("+") => BinOp::Add,
+                    Tok::Op("-") => BinOp::Sub,
+                    Tok::Op("*") => BinOp::Mul,
+                    Tok::Op("/") => BinOp::Div,
+                    Tok::Op("%") => BinOp::Mod,
+                    Tok::Op("||") => BinOp::Concat,
+                    Tok::Word(w) => return Err(self.unsupported(&w.to_uppercase())),
+                    _ => return Err(self.unexpected()),
+                };
+                self.advance();
+                self.reject(&["any", "all", "some"])?;
+                let (right, rh) = self.expr_bp(power)?;
+                Ok((Expr::Binary { op, left: bx(left), right: bx(right), pos }, lh.max(rh) + 1))
+            }
+        }
+    }
+
+    fn is_test(&mut self, left: Expr, lh: usize) -> Result<Tall> {
+        let pos = self.pos();
+        let expr = bx(left);
+        if self.eat_kw("isnull") {
+            return Ok((Expr::IsNull { expr, not: false }, lh + 1));
+        }
+        if self.eat_kw("notnull") {
+            return Ok((Expr::IsNull { expr, not: true }, lh + 1));
+        }
+        self.expect_kw("is")?;
+        let not = self.eat_kw("not");
+        let e = if self.eat_kw("null") {
+            Expr::IsNull { expr, not }
+        } else if self.eat_kw("true") {
+            Expr::IsBool { expr, value: true, not }
+        } else if self.eat_kw("false") {
+            Expr::IsBool { expr, value: false, not }
+        } else if self.eat_kw("unknown") {
+            Expr::IsUnknown { expr, not }
+        } else if self.eat_kws(&["distinct", "from"]) {
+            let (right, rh) = self.expr_bp(bp::IS)?;
+            return Ok((Expr::Distinct { left: expr, right: bx(right), not, pos }, lh.max(rh) + 1));
+        } else {
+            self.reject(&["json", "document", "normalized"])?;
+            return Err(self.unexpected());
+        };
+        Ok((e, lh + 1))
+    }
+
+    fn range_test(&mut self, left: Expr, lh: usize) -> Result<Tall> {
+        let pos = self.pos();
+        let expr = bx(left);
+        let not = self.eat_kw("not");
+        self.reject(&["similar"])?;
+        if self.eat_kw("between") {
+            self.reject(&["symmetric"])?;
+            self.eat_kw("asymmetric");
+            let (low, h1) = self.expr_bp(bp::RANGE)?;
+            self.expect_kw("and")?;
+            let (high, h2) = self.expr_bp(bp::RANGE)?;
+            return Ok((Expr::Between { expr, low: bx(low), high: bx(high), not, pos }, lh.max(h1).max(h2) + 1));
+        }
+        if self.eat_kw("in") {
+            self.expect_op("(")?;
+            self.reject(&["select", "with", "values"])?;
+            let mut height = lh;
+            let list = self.comma_list(|p| {
+                let (e, h) = p.expr_bp(0)?;
+                height = height.max(h);
+                Ok(e)
+            })?;
+            self.expect_op(")")?;
+            return Ok((Expr::In { expr, list, not, pos }, height + 1));
+        }
+        let ci = !self.eat_kw("like") && self.eat_kw("ilike");
+        self.reject(&["any", "all", "some"])?;
+        let (pattern, h1) = self.expr_bp(bp::RANGE)?;
+        let (escape, h2) = if self.eat_kw("escape") {
+            let (e, h) = self.expr_bp(bp::RANGE)?;
+            (Some(bx(e)), h)
+        } else {
+            (None, 0)
+        };
+        Ok((Expr::Like { expr, pattern: bx(pattern), escape, not, ci, pos }, lh.max(h1).max(h2) + 1))
+    }
+
+    fn primary(&mut self) -> Result<Tall> {
+        let pos = self.pos();
+        let e = match self.peek().clone() {
+            Tok::Number(n) => Expr::Number(n),
+            Tok::String(s) => Expr::String(s),
+            Tok::Param(n) => {
+                self.params = self.params.max(n);
+                Expr::Param(n - 1)
+            }
+            Tok::Op("(") => {
+                self.advance();
+                self.reject(&["select", "with", "values"])?;
+                let e = self.expr_bp(0)?;
+                if self.is_op(",") {
+                    return Err(self.unsupported("a row constructor"));
+                }
+                self.expect_op(")")?;
+                return Ok(e);
+            }
+            Tok::Word(w) => match w.as_str() {
+                "null" => Expr::Null,
+                "true" => Expr::Boolean(true),
+                "false" => Expr::Boolean(false),
+                "cast" => {
+                    self.advance();
+                    self.expect_op("(")?;
+                    let (e, h) = self.expr_bp(0)?;
+                    self.expect_kw("as")?;
+                    let to = self.type_name()?;
+                    self.expect_op(")")?;
+                    return Ok((Expr::Cast { expr: bx(e), to, pos }, h + 1));
+                }
+                "case" | "array" | "current_date" | "current_time" | "current_timestamp" | "localtime"
+                | "localtimestamp" | "current_user" | "session_user" | "user" | "current_schema" | "current_catalog" => {
+                    return Err(self.unsupported(&w.to_uppercase()));
+                }
+                "exists" | "row" | "interval" | "coalesce" | "nullif" | "greatest" | "least" | "extract"
+                | "substring" | "trim" | "position" | "overlay"
+                    if matches!(self.peek_at(1), Tok::Op("(")) =>
+                {
+                    return Err(self.unsupported(&w.to_uppercase()));
+                }
+                _ => return self.column(),
+            },
+            Tok::Quoted(_) => return self.column(),
+            _ => return Err(self.unexpected()),
+        };
+        self.advance();
+        Ok((e, 1))
+    }
+
+    fn column(&mut self) -> Result<Tall> {
+        let first = self.name()?;
+        if self.is_op("(") {
+            return Err(sql_err_at("0A000", format!("function {}() is not supported yet", first.text), first.pos));
+        }
+        if matches!(self.peek(), Tok::String(_)) {
+            return Err(self.unsupported("a typed literal (use CAST or ::)"));
+        }
+        if !self.eat_op(".") {
+            return Ok((Expr::Column { table: None, name: first }, 1));
+        }
+        let mut second = self.name()?;
+        let mut table = first;
+        if self.eat_op(".") {
+            // public.tabela.kolumna
+            if table.text != "public" {
+                return Err(sql_err_at("3F000", format!("schema \"{}\" does not exist", table.text), table.pos));
+            }
+            table = second;
+            second = self.name()?;
+        }
+        Ok((Expr::Column { table: Some(table), name: second }, 1))
+    }
+}

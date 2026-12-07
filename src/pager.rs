@@ -14,6 +14,8 @@
 //! 32      8        głowa listy wolnych stron (0 = brak)
 //! 40      8        korzeń B+drzewa (0 = puste drzewo)
 //! 48      8        licznik zmian (rośnie przy każdym commicie, który zmienia nagłówek)
+//! 56      8        korzeń drzewa katalogu SQL (0 = nie ma jeszcze żadnej tabeli)
+//! 64      8        wersja schematu (rośnie przy każdym CREATE/DROP TABLE)
 //! ```
 //!
 //! ## Wersje stron i snapshoty (MVCC)
@@ -50,7 +52,11 @@ use crate::storage::Storage;
 use crate::wal::{self, FrameRef, WalWriter};
 
 const MAGIC: &[u8; 8] = b"JADEITE\0";
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
+/// Najstarsza wersja, którą umiemy otworzyć. Wersja 3 nie miała katalogu SQL, a jego pola
+/// w nagłówku były zerami (= „brak tabel”), więc plik nie wymaga przebudowy: pierwszy
+/// zapis nagłówka podbija numer wersji.
+const MIN_FORMAT_VERSION: u32 = 3;
 /// Checkpoint, gdy od poprzedniego przybyło tyle zatwierdzonych ramek (~4 MiB).
 const CHECKPOINT_FRAMES: u64 = 1000;
 
@@ -58,13 +64,17 @@ const CHECKPOINT_FRAMES: u64 = 1000;
 pub struct Header {
     pub page_count: u64,
     pub freelist_head: PageId,
+    /// Korzeń drzewa klucz–wartość (`db.put`/`db.get`).
     pub root: PageId,
     pub change_counter: u64,
+    /// Korzeń drzewa katalogu SQL.
+    pub catalog_root: PageId,
+    pub schema_version: u64,
 }
 
 impl Header {
-    fn new() -> Header {
-        Header { page_count: 1, freelist_head: 0, root: 0, change_counter: 0 }
+    pub fn new() -> Header {
+        Header { page_count: 1, freelist_head: 0, root: 0, change_counter: 0, catalog_root: 0, schema_version: 0 }
     }
 
     fn encode(&self, buf: &mut PageBuf) {
@@ -77,6 +87,8 @@ impl Header {
         put_u64(buf, 32, self.freelist_head);
         put_u64(buf, 40, self.root);
         put_u64(buf, 48, self.change_counter);
+        put_u64(buf, 56, self.catalog_root);
+        put_u64(buf, 64, self.schema_version);
         seal(buf, 0);
     }
 
@@ -88,7 +100,7 @@ impl Header {
             return Err(Error::Corruption("header checksum mismatch".into()));
         }
         let version = get_u32(buf, 16);
-        if version != FORMAT_VERSION {
+        if !(MIN_FORMAT_VERSION..=FORMAT_VERSION).contains(&version) {
             return Err(Error::Corruption(format!("unsupported format version {version}")));
         }
         let page_size = get_u32(buf, 20) as usize;
@@ -100,6 +112,8 @@ impl Header {
             freelist_head: get_u64(buf, 32),
             root: get_u64(buf, 40),
             change_counter: get_u64(buf, 48),
+            catalog_root: get_u64(buf, 56),
+            schema_version: get_u64(buf, 64),
         };
         if h.page_count == 0 {
             return Err(Error::Corruption("header claims zero pages".into()));
@@ -124,7 +138,8 @@ pub(crate) trait PageWrite: PageRead {
     fn overwrite(&mut self, id: PageId) -> Result<&mut PageBuf>;
     fn allocate(&mut self) -> Result<PageId>;
     fn free(&mut self, id: PageId) -> Result<()>;
-    fn set_root(&mut self, root: PageId);
+    /// Nagłówek do zmiany (zostanie zapisany przy commicie).
+    fn header_mut(&mut self) -> &mut Header;
 }
 
 impl<T: PageRead + ?Sized> PageRead for &mut T {
@@ -149,8 +164,8 @@ impl<T: PageWrite + ?Sized> PageWrite for &mut T {
     fn free(&mut self, id: PageId) -> Result<()> {
         (**self).free(id)
     }
-    fn set_root(&mut self, root: PageId) {
-        (**self).set_root(root)
+    fn header_mut(&mut self) -> &mut Header {
+        (**self).header_mut()
     }
 }
 
@@ -666,6 +681,12 @@ impl WriteView<'_> {
         self.st.as_mut().expect("write transaction already finished")
     }
 
+    /// Czy ta transakcja zmieniła schemat (CREATE/DROP TABLE)? Jej numer wersji schematu jest
+    /// wtedy prywatny – po rollbacku inna transakcja może użyć tego samego numeru.
+    pub fn schema_changed(&self) -> bool {
+        self.st.as_ref().is_some_and(|st| st.header.schema_version != self.header.schema_version)
+    }
+
     /// Dodaje prywatną stronę; gdy jest ich za dużo, najpierw wypycha wszystkie do WAL.
     fn insert_dirty(&mut self, id: PageId, buf: Box<PageBuf>) -> Result<()> {
         if self.dirty.len() >= self.pager.dirty_limit {
@@ -847,8 +868,47 @@ impl PageWrite for WriteView<'_> {
         Ok(())
     }
 
-    fn set_root(&mut self, root: PageId) {
-        self.header.root = root;
+    fn header_mut(&mut self) -> &mut Header {
         self.header_dirty = true;
+        &mut self.header
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::sim::SimDisk;
+    use crate::{Db, Options};
+
+    /// Plik w formacie 3 (bez katalogu SQL) otwiera się i po zmianie schematu ma wersję 4.
+    #[test]
+    fn format_3_files_are_upgraded_in_place() {
+        let disk = SimDisk::new(2);
+        let open = || Db::open_storage(disk.file(0), disk.file(1), Options::default()).unwrap();
+        let version = || {
+            let mut buf = [0u8; PAGE_SIZE];
+            disk.file(0).read_at(&mut buf, 0).unwrap();
+            (get_u32(&buf, 16), buf)
+        };
+        let db = open();
+        db.put(b"k", b"v").unwrap();
+        db.close().unwrap();
+        let (_, mut buf) = version();
+        for (v, ok) in [(5, false), (2, false), (3, true)] {
+            put_u32(&mut buf, 16, v);
+            seal(&mut buf, 0);
+            disk.file(0).write_at(&buf, 0).unwrap();
+            let r = Db::open_storage(disk.file(0), disk.file(1), Options::default());
+            assert_eq!(r.is_ok(), ok, "format {v}");
+        }
+        let db = open();
+        assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY)", &[]).unwrap();
+        db.close().unwrap();
+        assert_eq!(version().0, 4);
+        let db = open();
+        assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
+        assert_eq!(db.execute("INSERT INTO t VALUES (1)", &[]).unwrap(), 1);
+        db.check_integrity().unwrap();
     }
 }

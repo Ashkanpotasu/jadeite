@@ -145,3 +145,75 @@ fn crash_at_every_write_full_sync() {
 fn crash_at_every_write_normal_sync() {
     crash_at_every_write(SyncMode::Normal);
 }
+
+/// Jedna instrukcja SQL = jedna transakcja; tabele rosną (podział stałego korzenia), maleją,
+/// są usuwane i tworzone na nowo.
+fn sql_script() -> Vec<String> {
+    let insert = |table: &str, from: u64, to: u64| {
+        let rows: Vec<String> =
+            (from..to).map(|i| format!("({}, '{}')", i * 37 % 1009, "x".repeat((i * 97 % 400) as usize))).collect();
+        format!("INSERT INTO {table} VALUES {}", rows.join(","))
+    };
+    let big = format!("INSERT INTO b VALUES (5000, '{}')", "y".repeat(9000));
+    vec![
+        "CREATE TABLE a (id INT PRIMARY KEY, v TEXT)".into(),
+        insert("a", 0, 60),
+        "CREATE TABLE b (id INT, v TEXT)".into(), // bez klucza głównego
+        insert("b", 0, 30),
+        big,
+        "UPDATE a SET id = id + 2000 WHERE id < 500".into(),
+        "DELETE FROM a WHERE id > 600".into(),
+        "DROP TABLE b".into(),
+        "CREATE TABLE b (id INT PRIMARY KEY, v TEXT)".into(),
+        insert("b", 100, 150),
+        "DELETE FROM a".into(),
+        insert("a", 7, 20),
+        "DROP TABLE a, b".into(),
+    ]
+}
+
+/// Zawartość obu tabel (`None` = tabela nie istnieje).
+fn sql_state(db: &Db) -> Vec<Option<Vec<String>>> {
+    let dump = |t| {
+        let rows = db.query(&format!("SELECT * FROM {t} ORDER BY id"), &[]).ok()?;
+        Some(rows.map(|r| format!("{:?}", r.unwrap().values())).collect())
+    };
+    vec![dump("a"), dump("b")]
+}
+
+#[test]
+fn sql_statements_are_atomic_at_every_crash_point() {
+    let script = sql_script();
+    let run = |disk: &SimDisk, states: &mut Vec<_>| -> crate::Result<()> {
+        let db = open(disk, SyncMode::Full)?;
+        states.push(sql_state(&db));
+        for (i, sql) in script.iter().enumerate() {
+            db.execute(sql, &[])?;
+            states.push(sql_state(&db));
+            if i % 4 == 3 {
+                db.checkpoint()?;
+            }
+        }
+        db.close()
+    };
+    let disk = SimDisk::new(2);
+    let mut expected = Vec::new();
+    run(&disk, &mut expected).unwrap();
+    let total = disk.ops();
+    assert!(total > 40, "scenario too small: {total} writes");
+    for n in 1..=total {
+        let disk = SimDisk::new(2);
+        let mut done = Vec::new();
+        disk.crash_after(n);
+        assert!(run(&disk, &mut done).is_err());
+        disk.crash(n);
+        let db = open(&disk, SyncMode::Full).unwrap_or_else(|e| panic!("crash point {n}: reopen failed: {e}"));
+        db.check_integrity().unwrap_or_else(|e| panic!("crash point {n}: integrity: {e}"));
+        // ostatnia zakończona instrukcja albo ta, która była w toku
+        let last = done.len().saturating_sub(1);
+        let state = sql_state(&db);
+        assert!(expected[last..].iter().take(2).any(|s| *s == state), "crash point {n}: statement applied partially");
+        db.execute("CREATE TABLE after_crash (id INT)", &[]).unwrap();
+        db.check_integrity().unwrap();
+    }
+}
