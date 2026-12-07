@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::access::{Choice, Cursor, choose_access, conjuncts, equality_access, key_order_suffices};
+use super::access::{Choice, Cursor, Wanted, choose_access, conjuncts, equality_access};
 use super::order;
 use super::ast::{BinOp, JoinKind};
 use super::catalog::Table;
@@ -122,7 +122,7 @@ impl<'a> Cx<'a> {
 
     /// Wiersze tabeli spełniające warunek (dla UPDATE i DELETE).
     pub fn matching(&self, t: &Table, filter: Option<&Bound>, hit: &dyn Fn(&[Value]) -> bool, limit: usize) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
-        let mut cursor = Cursor::new(t, self.choose(t, filter)?.access);
+        let mut cursor = Cursor::new(t, self.choose(t, filter, Wanted::default())?.access, false);
         let mut out = Vec::new();
         while out.len() < limit
             && let Some(m) = self.next_row(&mut cursor, t, filter)?
@@ -134,9 +134,9 @@ impl<'a> Cx<'a> {
         Ok(out)
     }
 
-    pub fn choose(&self, t: &Table, filter: Option<&Bound>) -> Result<Choice> {
+    pub fn choose(&self, t: &Table, filter: Option<&Bound>, wanted: Wanted) -> Result<Choice> {
         let resolved = filter.map(|f| self.with_results(t, f)).transpose()?.flatten();
-        choose_access(t, resolved.as_ref().or(filter), Some(self), &mut *self.source.borrow_mut())
+        choose_access(t, resolved.as_ref().or(filter), wanted, Some(self), &mut *self.source.borrow_mut())
     }
 
     fn next_row(&self, cursor: &mut Cursor, t: &Table, filter: Option<&Bound>) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
@@ -276,7 +276,7 @@ impl State {
         if let (State::Table(cursor), NodeKind::Table(t)) = (&mut *self, &n.kind) {
             let cursor = match cursor {
                 Some(c) => c,
-                None => cursor.insert(Cursor::new(t, cx.choose(t, filter)?.access)),
+                None => cursor.insert(Cursor::new(t, cx.choose(t, filter, Wanted::default())?.access, false)),
             };
             return Ok(cx.next_row(cursor, t, filter)?.map(|(_, row)| row));
         }
@@ -421,7 +421,7 @@ fn lookup(j: &Join, t: &Table, row: &[Value], cx: &Cx) -> Result<Option<Vec<Vec<
         parts.push(Bound::Compare(BinOp::Eq, Box::new(r.clone()), Box::new(Bound::Const(v))));
     }
     let Some(access) = equality_access(t, &Bound::And(parts), Some(cx))? else { return Ok(None) };
-    let mut cursor = Cursor::new(t, access);
+    let mut cursor = Cursor::new(t, access, false);
     let mut out = Vec::new();
     while let Some((_, row)) = cx.next_row(&mut cursor, t, j.right.filter.as_ref())? {
         out.push(row);
@@ -431,8 +431,15 @@ fn lookup(j: &Join, t: &Table, row: &[Value], cx: &Cx) -> Result<Option<Vec<Vec<
 
 // ---------------------------------------------------------------- zapytanie
 
+/// Czego zapytanie o jedną tabelę oczekuje od jej odczytu.
+pub fn wanted(plan: &SelectPlan, limit: Option<u64>, offset: u64) -> Wanted<'_> {
+    // DISTINCT odrzuca nieznaną część wierszy, więc LIMIT nic nie mówi o ich liczbie
+    let rows = limit.filter(|_| !plan.distinct).map(|n| n as f64 + offset as f64);
+    Wanted { order: &plan.order, rows }
+}
+
 /// Wartość LIMIT lub OFFSET; NULL = brak.
-fn row_count(e: Option<&Bound>, cx: &Cx, what: &str, code: &'static str) -> Result<Option<u64>> {
+pub fn row_count(e: Option<&Bound>, cx: &Cx, what: &str, code: &'static str) -> Result<Option<u64>> {
     let Some(e) = e else { return Ok(None) };
     match eval(e, &[], Some(cx))?.as_i64() {
         None => Ok(None),
@@ -489,9 +496,9 @@ impl Query {
         if let Some(g) = &plan.group {
             self.collected = Some(self.group(g, cx)?.into_iter());
         } else if let (Some(Node { kind: NodeKind::Table(t), filter, .. }), false) = (&plan.from, plan.order.is_empty()) {
-            let Choice { access, fixed, in_order } = cx.choose(t, filter.as_ref())?;
-            self.from = Some(State::Table(Some(Cursor::new(t, access))));
-            if in_order && key_order_suffices(t, fixed, &plan.order) {
+            let Choice { access, reverse, sorted, .. } = cx.choose(t, filter.as_ref(), wanted(&plan, self.limit, self.offset))?;
+            self.from = Some(State::Table(Some(Cursor::new(t, access, reverse))));
+            if sorted {
                 return Ok(());
             }
         }
@@ -563,16 +570,11 @@ impl Query {
         Ok(out)
     }
 
+    /// Sortuje wszystkie wiersze. Przy LIMIT trzyma w pamięci tylko te, które mogą się przydać.
     fn sort(&mut self, cx: &Cx) -> Result<Vec<Vec<Value>>> {
-        let mut rows = Vec::new();
-        while let Some(row) = self.input(cx)? {
-            let keys: Vec<Value> =
-                self.plan.order.iter().map(|o| Ok(eval(&o.expr, &row, Some(cx))?.into_owned())).collect::<Result<_>>()?;
-            rows.push((keys, row));
-        }
-        let order = &self.plan.order;
-        rows.sort_by(|(a, _), (b, _)| {
-            let per_key = order.iter().zip(a.iter().zip(b)).map(|(o, (a, b))| match (a.is_null(), b.is_null()) {
+        let plan = self.plan.clone();
+        let compare_rows = |(a, _): &(Vec<Value>, Vec<Value>), (b, _): &(Vec<Value>, Vec<Value>)| {
+            let per_key = plan.order.iter().zip(a.iter().zip(b)).map(|(o, (a, b))| match (a.is_null(), b.is_null()) {
                 (true, true) => Ordering::Equal,
                 (true, false) if o.nulls_first => Ordering::Less,
                 (true, false) => Ordering::Greater,
@@ -582,7 +584,18 @@ impl Query {
                 _ => compare(a, b),
             });
             per_key.fold(Ordering::Equal, Ordering::then)
-        });
+        };
+        let needed = self.limit.filter(|_| !plan.distinct).and_then(|n| usize::try_from(n.checked_add(self.offset)?).ok());
+        let most = needed.and_then(|n| n.checked_mul(2)).map_or(usize::MAX, |n| n.max(1000));
+        let mut rows = Vec::new();
+        while let Some(row) = self.input(cx)? {
+            rows.push((project(plan.order.iter().map(|o| &o.expr), &row, Some(cx))?, row));
+            if rows.len() > most {
+                rows.sort_by(compare_rows);
+                rows.truncate(needed.unwrap_or(usize::MAX));
+            }
+        }
+        rows.sort_by(compare_rows);
         Ok(rows.into_iter().map(|(_, row)| row).collect())
     }
 }

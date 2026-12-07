@@ -84,13 +84,14 @@ for item in r.prefix(b"user:") {
 | SQL: SELECT po kluczu głównym | ~1 050 000 |
 | SQL: SELECT po kolumnie `UNIQUE` | ~910 000 |
 | SQL: SELECT zakresu 20 wierszy przez indeks | ~55 000 |
+| SQL: `ORDER BY k DESC LIMIT 20` przez indeks | ~70 000 |
 | SQL: UPDATE po kluczu głównym (1 transakcja) | ~480 000 |
 | SQL: GROUP BY, 100 grup | ~4 500 000 wierszy/s |
 | SQL: JOIN 1 mln × 1 mln wierszy (po kluczu / tablica skrótów) | ~1 070 000 / ~980 000 wierszy/s |
 
 ## Ograniczenia tej fazy
 
-- SQL bez `WITH`, `UNION`, funkcji okna, `NATURAL`/`LATERAL`, `UPDATE ... FROM`, `TRUNCATE` i widoków; `ORDER BY` nie korzysta z indeksów wtórnych ani z kolejności malejącej; kluczy obcych nie można odroczyć (`DEFERRABLE`); klucz indeksu ≤ 512 B.
+- SQL bez `WITH`, `UNION`, funkcji okna, `NATURAL`/`LATERAL`, `UPDATE ... FROM`, `TRUNCATE` i widoków; kluczy obcych nie można odroczyć (`DEFERRABLE`); klucz indeksu ≤ 512 B.
 - Strefa czasowa zawsze UTC, daty tylko w formacie ISO, brak `INTERVAL`; `NUMERIC` bez `NaN` i nieskończoności. Nieobsługiwana składnia PostgreSQL daje błąd `0A000`.
 - Jedna transakcja pisząca naraz (czytelników dowolnie wielu); współbieżni pisarze – później.
 - `SyncMode::Full` na macOS: ~250 commitów/s z jednego wątku (koszt prawdziwego fsync); wiele wątków dzieli fsync.

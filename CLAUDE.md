@@ -92,8 +92,8 @@ czas i awarie – jak TigerBeetle).
    - ✅ **6a**: JOIN-y, podzapytania, `EXISTS`, `CASE`, `INSERT ... SELECT` (bez zmiany formatu pliku).
    - ✅ **6b**: pamięć planów, szacowanie na żywo zamiast statystyk w pliku (bez zmiany formatu, bez
      `ANALYZE`), kolejność JOIN-ów, zakresy przez indeks, `EXPLAIN SELECT`.
-   - Do zrobienia przy 6c lub osobno: `ORDER BY ... DESC` i `ORDER BY` po indeksie bez sortowania
-     (stronicowanie: `ORDER BY created_at DESC LIMIT 20` sortuje dziś całą tabelę).
+   - ✅ **6b+**: szybkie stronicowanie – `ORDER BY ... [DESC] LIMIT` przez klucz główny lub indeks bez
+     sortowania (tylko zapytania o jedną tabelę; z JOIN-em nadal sortuje).
    - **6c**: `WITH` (CTE, też rekurencyjne), `UNION`/`INTERSECT`/`EXCEPT`, funkcje okna.
 7. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
    (Arc + blokada odczytu cache + hash na każdą stronę), get 64 KiB ~4× wolniejszy (16 → 3,5 GiB/s,
@@ -303,6 +303,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   małe zakresy wychodzą dokładnie. Indeks wygrywa, gdy wiersze × `LOOKUP_COST` (6; zmierzone 2–5×) < skan.
   Równość po całym kluczu głównym lub UNIQUE nie wymaga szacowania. JOIN i klucze obce szukają przez
   `equality_access` (bez szacowania).
+- **Kolejność z drzewa** (`direction`): klucz indeksu + klucz główny, po kolumnach ustalonych przez `=`; `Scan` umie
+  czytać od końca. Indeks bez warunku wchodzi w grę tylko dla ORDER BY; LIMIT zmniejsza koszt odczytu
+  (zakładamy równy rozkład pasujących wierszy). Sortowanie z LIMIT trzyma w pamięci ~2 × LIMIT wierszy (min. 1000).
 - **Pamięć planów** (`Parsed::plan`): jeden plan na tekst SQL, ważny dla wersji schematu i typów parametrów
   (`Bound::Param`). Tylko SELECT bez podzapytań, `now()`, sekwencji i `information_schema` (`NOT_REUSABLE` –
   **nowa funkcja zależna od chwili wykonania musi tam trafić**). Sposób dostępu jest wybierany przy każdym
@@ -430,7 +433,8 @@ Szósta sesja – faza 5b (na przemian z 5a; API klucz–wartość bez zmian, �
 Siódma sesja – faza 5c: wszystkie wyniki jak w 5b w granicach szumu (≤ 5%).
 
 Ósma sesja – faza 6a (mediana z 5, na przemian z 5c): API klucz–wartość bez zmian (≤ 2%) oprócz
-64 KiB: insert −5%, get −18% (67 → 55 tys./s, powtarzalne, przyczyna nieustalona – ten kod się nie zmienił).
+64 KiB: insert −5%, get −18% (67 → 55 tys./s). To nie regresja: wynik skacze między 67 a 55 tys./s
+zależnie od kompilacji, przy tym samym kodzie odczytu (rozmieszczenie kodu w pliku).
 
 | Operacja SQL | 5c | 6a |
 |---|---|---|
@@ -452,6 +456,7 @@ Dziewiąta sesja – faza 6b (na przemian z 6a; pozostałe wyniki bez zmian, ≤
 | SELECT po kolumnie UNIQUE | ~738 000 | ~913 000 |
 | JOIN 1 mln × 1 mln po kluczu głównym (wiersze/s) | ~1 046 000 | ~1 110 000 |
 | zakres 20 wierszy przez indeks | – (pełny skan) | ~55 000 |
+| `ORDER BY k DESC LIMIT 20` przez indeks (6b+) | – (sortowanie 1 mln) | ~70 000 |
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

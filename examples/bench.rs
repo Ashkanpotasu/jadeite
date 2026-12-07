@@ -215,6 +215,14 @@ fn main() -> jadeite::Result<()> {
         assert_eq!(db.query("SELECT id FROM u WHERE k >= $1 AND k < $1 + 20", &[(i * 40).into()])?.count(), 20);
     }
     rate("SQL zakres 20 wierszy przez indeks", 20_000, t);
+    let t = Instant::now();
+    for i in 0..20_000i64 {
+        assert_eq!(db.query("SELECT id FROM u ORDER BY k DESC LIMIT 20 OFFSET $1", &[(i % 10).into()])?.count(), 20);
+    }
+    rate("SQL ORDER BY k DESC LIMIT 20", 20_000, t);
+    let t = Instant::now();
+    assert_eq!(db.query("SELECT id FROM u ORDER BY k % 1000003 DESC LIMIT 20", &[])?.count(), 20);
+    rate("SQL to samo bez indeksu (wiersze/s)", N, t);
     let count = |sql: &str| db.query(sql, &[]).and_then(|mut r| r.next().expect("one row")).map(|r| r[0].as_i64());
     let t = Instant::now();
     assert_eq!(count("SELECT count(*) FROM u JOIN t ON t.id = u.k")?, Some(N as i64));

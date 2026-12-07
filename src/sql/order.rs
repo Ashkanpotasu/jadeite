@@ -5,12 +5,12 @@
 
 use std::sync::Arc;
 
-use super::access::{Access, LOOKUP_COST, conjuncts, estimate, key_order_suffices, lookup_path};
+use super::access::{Access, Choice, LOOKUP_COST, Wanted, conjuncts, estimate, lookup_path, selectivity};
 use super::ast::{BinOp, JoinKind};
 use super::catalog::Table;
 use super::expr::{Bound, Subquery, SubqueryKind};
 use super::plan::{Join, Node, NodeKind, SelectPlan, add};
-use super::run::Cx;
+use super::run::{Cx, row_count, wanted};
 use crate::error::Result;
 
 /// Wiersze na jedną wartość nieunikalnego indeksu (tyle samo zakłada SQLite).
@@ -44,19 +44,12 @@ fn flatten<'n>(node: &'n Node, base: usize, top: bool, leaves: &mut Vec<(&'n Nod
     }
 }
 
-/// Część wierszy, która przejdzie warunek (zgadywana).
-fn selectivity(filter: Option<&Bound>) -> f64 {
-    let mut parts = Vec::new();
-    filter.iter().for_each(|f| conjuncts(f, &mut parts));
-    parts.iter().map(|p| if matches!(p, Bound::Compare(BinOp::Eq, ..)) { 0.1 } else { 0.33 }).product()
-}
-
 /// (przeczytane, po filtrze, wszystkie) wiersze węzła.
 fn size(node: &Node, cx: &Cx) -> Result<(f64, f64, f64)> {
     let part = selectivity(node.filter.as_ref());
     Ok(match &node.kind {
         NodeKind::Table(t) => {
-            let access = cx.choose(t, node.filter.as_ref())?.access;
+            let access = cx.choose(t, node.filter.as_ref(), Wanted::default())?.access;
             let source = &mut *cx.source.borrow_mut();
             let read = estimate(t, &access, source)?;
             let all = estimate(t, &Access::Range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded), source)?.max(1.0);
@@ -268,10 +261,13 @@ fn describe(plan: &SelectPlan, mut depth: usize, cx: &Cx, out: &mut Vec<String>)
         Some(f) => Some(reorder(f, cx)?.unwrap_or_else(|| f.clone())),
         None => None,
     };
+    let mut hint = Wanted::default();
     let sorted = match &from {
-        Some(Node { kind: NodeKind::Table(t), filter, .. }) if plan.group.is_none() => {
-            let c = cx.choose(t, filter.as_ref())?;
-            c.in_order && key_order_suffices(t, c.fixed, &plan.order)
+        Some(Node { kind: NodeKind::Table(t), filter, .. }) if plan.group.is_none() && !plan.order.is_empty() => {
+            let limit = row_count(plan.limit.as_ref(), cx, "LIMIT", "2201W")?;
+            let offset = row_count(plan.offset.as_ref(), cx, "OFFSET", "2201X")?.unwrap_or(0);
+            hint = wanted(plan, limit, offset);
+            cx.choose(t, filter.as_ref(), hint)?.sorted
         }
         _ => false,
     };
@@ -287,7 +283,7 @@ fn describe(plan: &SelectPlan, mut depth: usize, cx: &Cx, out: &mut Vec<String>)
         depth += 1;
     }
     match &from {
-        Some(n) => describe_node(n, depth, None, cx, out)?,
+        Some(n) => describe_node(n, depth, None, hint, cx, out)?,
         None => line(out, depth, "Result".into()),
     }
     let mut own = SelectPlan { from: None, ..plan.clone() };
@@ -322,9 +318,9 @@ fn describe_subqueries(list: Vec<Subquery>, depth: usize, cx: &Cx, out: &mut Vec
 }
 
 /// `joined` = kolumny, po których JOIN szuka wierszy tej tabeli.
-fn describe_node(n: &Node, depth: usize, joined: Option<&[usize]>, cx: &Cx, out: &mut Vec<String>) -> Result<()> {
+fn describe_node(n: &Node, depth: usize, joined: Option<&[usize]>, hint: Wanted, cx: &Cx, out: &mut Vec<String>) -> Result<()> {
     match &n.kind {
-        NodeKind::Table(t) => line(out, depth, describe_table(t, n.filter.as_ref(), joined, cx)?),
+        NodeKind::Table(t) => line(out, depth, describe_table(t, n.filter.as_ref(), joined, hint, cx)?),
         NodeKind::Rows(rows) => line(out, depth, format!("Values Scan  (rows={})", rows.len())),
         NodeKind::Select(p) => {
             line(out, depth, "Subquery Scan".into());
@@ -344,8 +340,8 @@ fn describe_node(n: &Node, depth: usize, joined: Option<&[usize]>, cx: &Cx, out:
                 JoinKind::Full => " (full)",
             };
             line(out, depth, format!("{name}{kind}"));
-            describe_node(&j.left, depth + 1, None, cx, out)?;
-            describe_node(&j.right, depth + 1, lookup.then_some(&columns[..]), cx, out)?;
+            describe_node(&j.left, depth + 1, None, hint, cx, out)?;
+            describe_node(&j.right, depth + 1, lookup.then_some(&columns[..]), hint, cx, out)?;
             let mut nested = Vec::new();
             j.on.iter().for_each(|e| subqueries(e, &mut nested));
             describe_subqueries(nested, depth, cx, out)?;
@@ -356,7 +352,7 @@ fn describe_node(n: &Node, depth: usize, joined: Option<&[usize]>, cx: &Cx, out:
     describe_subqueries(nested, depth, cx, out)
 }
 
-fn describe_table(t: &Arc<Table>, filter: Option<&Bound>, joined: Option<&[usize]>, cx: &Cx) -> Result<String> {
+fn describe_table(t: &Arc<Table>, filter: Option<&Bound>, joined: Option<&[usize]>, hint: Wanted, cx: &Cx) -> Result<String> {
     // wartości z lewej strony JOIN-a lub z zapytania zewnętrznego poznamy dopiero w trakcie
     let mut later = joined.map(<[usize]>::to_vec).unwrap_or_default();
     let mut parts = Vec::new();
@@ -373,12 +369,13 @@ fn describe_table(t: &Arc<Table>, filter: Option<&Bound>, joined: Option<&[usize
     if let Some((name, unique)) = lookup_path(t, &later) {
         return Ok(format!("Index Scan using {name} on {}{}", t.name, if unique { "  (rows=1)" } else { "" }));
     }
-    let access = cx.choose(t, filter)?.access;
+    let Choice { access, reverse, .. } = cx.choose(t, filter, hint)?;
+    let back = if reverse { " Backward" } else { "" };
     let rows = estimate(t, &access, &mut *cx.source.borrow_mut())?.round();
     let whole = || Ok::<_, crate::error::Error>(estimate(t, &Access::Range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded), &mut *cx.source.borrow_mut())?.round());
     Ok(match &access {
-        Access::Index { index, .. } => format!("Index Scan using {} on {}  (rows={rows})", t.indexes[*index].name, t.name),
-        Access::Range(..) if rows >= whole()? => format!("Seq Scan on {}  (rows={rows})", t.name),
-        _ => format!("Index Scan using {} on {}  (rows={rows})", t.pk_name, t.name),
+        Access::Index { index, .. } => format!("Index Scan{back} using {} on {}  (rows={rows})", t.indexes[*index].name, t.name),
+        Access::Range(..) if !reverse && rows >= whole()? => format!("Seq Scan on {}  (rows={rows})", t.name),
+        _ => format!("Index Scan{back} using {} on {}  (rows={rows})", t.pk_name, t.name),
     })
 }

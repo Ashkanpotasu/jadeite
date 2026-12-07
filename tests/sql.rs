@@ -1328,10 +1328,14 @@ fn index_ranges_match_full_scan() {
             db.execute(&format!("INSERT INTO {t} VALUES ({i}, {})", row.join(", ")), &[]).unwrap();
         }
     }
+    for t in ["a", "b"] {
+        db.execute(&format!("DELETE FROM {t} WHERE id BETWEEN 400 AND 600 OR id % 7 = 0"), &[]).unwrap();
+        db.execute(&format!("UPDATE {t} SET x = x + 1, id = id + 5000 WHERE id % 5 = 0"), &[]).unwrap();
+    }
     db.reopen();
     let mut pick = Rng(0x5EED);
-    let mut by_index = 0;
-    for _ in 0..1500 {
+    let (mut by_index, mut backward, mut no_sort) = (0, 0, 0);
+    for _ in 0..4000 {
         let conditions: Vec<String> = (0..1 + pick.below(3))
             .map(|_| {
                 let c = pick.below(5) as usize;
@@ -1344,11 +1348,26 @@ fn index_ranges_match_full_scan() {
                 }
             })
             .collect();
-        let sql = |t: &str| format!("SELECT id FROM {t} WHERE {} ORDER BY id", conditions.join(" AND "));
+        let mut order = String::new();
+        let dir = pick.below(2) as usize;
+        for _ in 0..pick.below(3) {
+            let dir = if pick.below(8) == 0 { 1 - dir } else { dir };
+            let nulls = ["", "", "", " NULLS FIRST", " NULLS LAST"][pick.below(5) as usize];
+            order += &format!("{}{}{nulls}, ", ["x", "y", "s", "d", "f"][pick.below(5) as usize], ["", " DESC"][dir]);
+        }
+        order += ["id", "id DESC"][dir];
+        if pick.below(2) == 0 {
+            order += &format!(" LIMIT {} OFFSET {}", pick.below(30), pick.below(3) * 5);
+        }
+        let filter = if pick.below(4) == 0 { "true".into() } else { conditions.join(" AND ") };
+        let sql = |t: &str| format!("SELECT id FROM {t} WHERE {filter} ORDER BY {order}");
         assert_eq!(show(&db, &sql("a")), show(&db, &sql("b")), "{}", sql("b"));
-        by_index += usize::from(show(&db, &format!("EXPLAIN {}", sql("b"))).contains("idx"));
+        let plan = show(&db, &format!("EXPLAIN {}", sql("b")));
+        by_index += usize::from(plan.contains("idx"));
+        backward += usize::from(plan.contains("Backward using b_"));
+        no_sort += usize::from(plan.contains("idx") && !plan.contains("Sort"));
     }
-    assert!(by_index > 300, "indexes used only {by_index} times");
+    assert!(by_index > 300 && backward > 100 && no_sort > 50, "{by_index} {backward} {no_sort}");
 }
 
 #[test]
@@ -1374,13 +1393,21 @@ fn explain_and_plan_choice() {
     let plan = |sql: &str| {
         let rows = db.query(&format!("EXPLAIN {sql}"), &[]).unwrap();
         assert_eq!(rows.columns()[0].name, "QUERY PLAN");
-        rows.map(|r| r.unwrap()[0].to_string()).collect::<Vec<_>>().join("\n")
+        let text = rows.map(|r| r.unwrap()[0].to_string()).collect::<Vec<_>>().join("\n");
+        // dużą liczbę wierszy baza tylko szacuje: ±10% uznajemy za 3000
+        (2700..3300).fold(text, |t, n| t.replace(&format!("rows={n})"), "rows=3000)"))
     };
     for (sql, want) in [
         ("SELECT 1", "Result"),
         ("SELECT * FROM orders WHERE id = 5", "Index Scan using orders_pkey on orders  (rows=1)"),
         ("SELECT * FROM orders WHERE id < 10", "Index Scan using orders_pkey on orders  (rows=10)"),
         ("SELECT * FROM orders WHERE total BETWEEN 10 AND 19 LIMIT 3", "Limit\n  ->  Index Scan using orders_total_idx on orders  (rows=10)"),
+        // stronicowanie: od końca, bez sortowania
+        ("SELECT * FROM orders ORDER BY id DESC LIMIT 20", "Limit\n  ->  Index Scan Backward using orders_pkey on orders  (rows=3000)"),
+        ("SELECT * FROM orders ORDER BY total DESC, id DESC LIMIT 20", "Limit\n  ->  Index Scan Backward using orders_total_idx on orders  (rows=3000)"),
+        ("SELECT * FROM orders WHERE customer_id = 5 ORDER BY customer_id, id DESC LIMIT 2", "Limit\n  ->  Index Scan Backward using orders_customer_id_idx on orders  (rows=10)"),
+        ("SELECT * FROM orders ORDER BY total DESC", "Sort\n  ->  Seq Scan on orders  (rows=3000)"),
+        ("SELECT * FROM orders ORDER BY total DESC NULLS LAST LIMIT 5", "Limit\n  ->  Sort\n        ->  Seq Scan on orders  (rows=3000)"),
         // indeks tylko wtedy, gdy wybiera mało wierszy
         ("SELECT * FROM orders WHERE status = 'new'", "Index Scan using orders_status_idx on orders  (rows=30)"),
         ("SELECT id FROM customer ORDER BY name", "Sort\n  ->  Seq Scan on customer  (rows=300)"),
@@ -1403,6 +1430,14 @@ fn explain_and_plan_choice() {
     ] {
         assert_eq!(plan(sql), want, "{sql}");
     }
+    check(&db, &[
+        ("SELECT id FROM orders WHERE id IN (5, 2900, 70) ORDER BY id DESC", "2900; 70; 5"),
+        ("SELECT id FROM orders WHERE id >= 998 AND id < 1001 ORDER BY id DESC", "1000; 999; 998"),
+        ("SELECT id FROM orders WHERE id > 2997 ORDER BY id DESC", "2999; 2998"),
+        ("SELECT no, order_id FROM line WHERE order_id = 9 ORDER BY order_id, no DESC", "2|9; 1|9"),
+        ("SELECT DISTINCT total / 1000 FROM orders ORDER BY total / 1000 LIMIT 3", "0; 1; 2"),
+        ("SELECT total FROM orders ORDER BY total % 1000 DESC, id LIMIT 2 OFFSET 2", "2999; 998"),
+    ]);
     assert!(plan("SELECT * FROM orders WHERE status = 'done'").starts_with("Seq Scan"));
     assert!(plan("SELECT * FROM orders WHERE total > 100").starts_with("Seq Scan"));
     // po zmianie kolejności kolumny `*` i wyniki zostają takie same

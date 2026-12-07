@@ -612,7 +612,7 @@ impl<P: PageRead> BTree<P> {
             }
             let (right, size1) = self.estimate_part(first, Some(start), 0)?;
             let (after, size2) = self.estimate_part(last, end, 0)?;
-            return Ok(right + (hi - lo - 1) as f64 * (size1 + size2) / 2.0 + (size2 - after).max(0.0));
+            return Ok(right + (hi - lo - 1) as f64 * size1.max(size2) + (size2 - after).max(0.0));
         }
         Err(Error::Corruption("tree too deep (cycle?)".into()))
     }
@@ -640,8 +640,15 @@ impl<P: PageRead> BTree<P> {
                         (if l.n == 0 { get_u64(buf, OFF_CHILD0) } else { int_cell_at(buf, id, &l, l.n - 1)?.2 }, l.n, l.n)
                     }
                 };
+                // Ostatnie dziecko bywa prawie puste (dopisywanie rosnących kluczy), więc nie mówi
+                // nic o wielkości pozostałych – mierzymy pierwsze.
+                let first = (i == n && n > 0).then(|| get_u64(buf, OFF_CHILD0));
                 let (part, size) = self.estimate_part(child, key, depth + 1)?;
-                Ok((part + (n - i) as f64 * size, size * (n + 1) as f64))
+                let other = match first {
+                    Some(id) => self.estimate_part(id, Some(&[]), depth + 1)?.1,
+                    None => size,
+                };
+                Ok((part + (n - i) as f64 * other, size + n as f64 * other))
             }
             other => Err(Error::Corruption(format!("page {id}: unexpected page type {other}"))),
         }
@@ -1102,6 +1109,8 @@ pub(crate) struct Scan {
     keys: Vec<Vec<u8>>,
     vals: Vec<Payload>,
     pos: usize,
+    /// Od końca zakresu. Wtedy `pos` = ile wpisów liścia zostało (zwracamy ten przed `pos`).
+    reverse: bool,
     started: bool,
     done: bool,
 }
@@ -1167,7 +1176,13 @@ impl Iterator for Iter<'_> {
 
 impl Scan {
     pub fn new(root: Root, start: Bound<Vec<u8>>, end: Bound<Vec<u8>>) -> Scan {
-        Scan { root, start, end, stack: Vec::new(), keys: Vec::new(), vals: Vec::new(), pos: 0, started: false, done: false }
+        let (keys, vals, stack) = (Vec::new(), Vec::new(), Vec::new());
+        Scan { root, start, end, stack, keys, vals, pos: 0, reverse: false, started: false, done: false }
+    }
+
+    /// Te same wpisy w kolejności malejącej.
+    pub fn reversed(self) -> Scan {
+        Scan { reverse: true, ..self }
     }
 
     fn seek(&mut self, source: &mut impl PageRead) -> Result<()> {
@@ -1180,18 +1195,22 @@ impl Scan {
         loop {
             match tree.load(id)? {
                 Node::Internal { keys, children } => {
-                    let idx = match &self.start {
+                    let idx = match if self.reverse { &self.end } else { &self.start } {
+                        Bound::Unbounded if self.reverse => children.len() - 1,
                         Bound::Unbounded => 0,
-                        Bound::Included(s) | Bound::Excluded(s) => child_index(&keys, s),
+                        Bound::Included(k) | Bound::Excluded(k) => child_index(&keys, k),
                     };
                     id = children[idx];
                     self.stack.push((children, idx));
                 }
                 Node::Leaf { keys, vals } => {
-                    self.pos = match &self.start {
-                        Bound::Unbounded => 0,
-                        Bound::Included(s) => keys.partition_point(|k| k < s),
-                        Bound::Excluded(s) => keys.partition_point(|k| k <= s),
+                    self.pos = match (&self.start, &self.end) {
+                        (_, Bound::Unbounded) if self.reverse => keys.len(),
+                        (_, Bound::Included(e)) if self.reverse => keys.partition_point(|k| k <= e),
+                        (_, Bound::Excluded(e)) if self.reverse => keys.partition_point(|k| k < e),
+                        (Bound::Unbounded, _) => 0,
+                        (Bound::Included(s), _) => keys.partition_point(|k| k < s),
+                        (Bound::Excluded(s), _) => keys.partition_point(|k| k <= s),
                     };
                     self.keys = keys;
                     self.vals = vals;
@@ -1201,27 +1220,29 @@ impl Scan {
         }
     }
 
-    /// Przechodzi do następnego liścia. `false` = koniec drzewa.
+    /// Przechodzi do następnego liścia (poprzedniego przy `reverse`). `false` = koniec drzewa.
     fn next_leaf(&mut self, source: &mut impl PageRead) -> Result<bool> {
         let mut tree = BTree::new(source, self.root);
         let mut id = loop {
             let Some((children, idx)) = self.stack.last_mut() else { return Ok(false) };
-            if *idx + 1 < children.len() {
-                *idx += 1;
-                break children[*idx];
+            let next = if self.reverse { idx.checked_sub(1) } else { Some(*idx + 1) };
+            if let Some(next) = next.filter(|n| *n < children.len()) {
+                *idx = next;
+                break children[next];
             }
             self.stack.pop();
         };
         loop {
             match tree.load(id)? {
                 Node::Internal { children, .. } => {
-                    id = children[0];
-                    self.stack.push((children, 0));
+                    let idx = if self.reverse { children.len() - 1 } else { 0 };
+                    id = children[idx];
+                    self.stack.push((children, idx));
                 }
                 Node::Leaf { keys, vals } => {
+                    self.pos = if self.reverse { keys.len() } else { 0 };
                     self.keys = keys;
                     self.vals = vals;
-                    self.pos = 0;
                     return Ok(true);
                 }
             }
@@ -1240,20 +1261,23 @@ impl Scan {
             if self.done {
                 return None;
             }
-            if self.pos < self.keys.len() {
-                let k = &self.keys[self.pos];
-                let past_end = match &self.end {
-                    Bound::Unbounded => false,
-                    Bound::Included(e) => k > e,
-                    Bound::Excluded(e) => k >= e,
+            let at = if self.reverse { self.pos.checked_sub(1) } else { Some(self.pos) };
+            if let Some(at) = at.filter(|i| *i < self.keys.len()) {
+                let k = &self.keys[at];
+                let past_end = match (&self.start, &self.end) {
+                    (Bound::Included(s), _) if self.reverse => k < s,
+                    (Bound::Excluded(s), _) if self.reverse => k <= s,
+                    (_, Bound::Included(e)) if !self.reverse => k > e,
+                    (_, Bound::Excluded(e)) if !self.reverse => k >= e,
+                    _ => false,
                 };
                 if past_end {
                     self.done = true;
                     return None;
                 }
-                let key = std::mem::take(&mut self.keys[self.pos]);
-                let val = std::mem::replace(&mut self.vals[self.pos], Payload::Inline(Vec::new()));
-                self.pos += 1;
+                let key = std::mem::take(&mut self.keys[at]);
+                let val = std::mem::replace(&mut self.vals[at], Payload::Inline(Vec::new()));
+                self.pos = if self.reverse { at } else { at + 1 };
                 return match BTree::new(&mut *source, self.root).materialize(val) {
                     Ok(val) => Some(Ok((key, val))),
                     Err(e) => {

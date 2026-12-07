@@ -220,10 +220,19 @@ fn candidates(table: &Table, parts: &[&Bound], ranges: bool, cx: Subqueries) -> 
 /// Wybrany sposób odczytu tabeli.
 pub struct Choice {
     pub access: Access,
-    /// Ile początkowych kolumn klucza głównego ustala `=`.
-    pub fixed: usize,
-    /// Czy wiersze wyjdą w kolejności klucza głównego.
-    pub in_order: bool,
+    /// Ile początkowych kolumn klucza (głównego albo indeksu) ustala `=`.
+    fixed: usize,
+    /// Czytać od końca.
+    pub reverse: bool,
+    /// Wiersze wyjdą już w żądanej kolejności.
+    pub sorted: bool,
+}
+
+/// Żądana kolejność wierszy i ile pierwszych z nich potrzeba (`None` = wszystkie).
+#[derive(Clone, Copy, Default)]
+pub struct Wanted<'a> {
+    pub order: &'a [SortKey],
+    pub rows: Option<f64>,
 }
 
 impl Choice {
@@ -250,34 +259,115 @@ pub fn equality_access(table: &Table, filter: &Bound, cx: Subqueries) -> Result<
 /// wiersz ciągłego skanu.
 pub const LOOKUP_COST: f64 = 6.0;
 
+/// Koszt posortowania jednego wiersza, w tej samej jednostce.
+const SORT_COST: f64 = 3.0;
+
 /// Najtańszy dostęp dla warunku. Liczby wierszy są szacowane na żywo z drzew ([`estimate`]),
 /// więc zawsze odpowiadają bieżącym danym i wartościom parametrów.
-pub fn choose_access(table: &Table, filter: Option<&Bound>, cx: Subqueries, source: &mut impl PageRead) -> Result<Choice> {
+pub fn choose_access(table: &Table, filter: Option<&Bound>, wanted: Wanted, cx: Subqueries, source: &mut impl PageRead) -> Result<Choice> {
     let mut parts = Vec::new();
     if let Some(f) = filter {
         conjuncts(f, &mut parts);
     }
-    let primary = choose_primary(table, &parts, cx)?;
-    if parts.is_empty() || table.indexes.is_empty() || !matches!(primary.access, Access::Range(..)) {
+    let mut primary = choose_primary(table, &parts, cx)?;
+    let direction = direction(table, &primary, wanted.order);
+    primary.sorted = direction.is_some();
+    primary.reverse = direction == Some(true);
+    if !matches!(primary.access, Access::Range(..)) || table.indexes.is_empty() || (parts.is_empty() && primary.sorted) {
         return Ok(primary);
     }
-    let mut found = candidates(table, &parts, true, cx)?;
-    let by_index = |access| Ok(Choice { access, fixed: 0, in_order: false });
+    let mut found = if parts.is_empty() { Vec::new() } else { candidates(table, &parts, true, cx)? };
     if let Some(i) = found.iter().position(Candidate::exact) {
-        return by_index(found.swap_remove(i).access);
+        return Ok(by_index(table, found.swap_remove(i), wanted.order));
     }
-    let mut best: Option<(f64, Access)> = None;
+    if found.is_empty() && wanted.order.is_empty() {
+        return Ok(primary);
+    }
+    // (wiersze do przeczytania, koszt jednego, sposób)
+    let mut options = Vec::with_capacity(found.len() + 1);
+    let mut used = Vec::new();
     for c in found {
-        let cost = estimate(table, &c.access, source)? * LOOKUP_COST;
-        if best.as_ref().is_none_or(|b| cost < b.0) {
-            best = Some((cost, c.access));
+        if let Access::Index { index, .. } = c.access {
+            used.push(index);
+        }
+        options.push((estimate(table, &c.access, source)?, LOOKUP_COST, by_index(table, c, wanted.order)));
+    }
+    // przy kilku wierszach nie ma czego porównywać: i tak czytamy całą stronę
+    if let Some(i) = options.iter().position(|o| o.0 <= 1.0) {
+        return Ok(options.swap_remove(i).2);
+    }
+    let all = estimate(table, &primary.access, source)?;
+    // ile wierszy spełni cały warunek: tyle, co najwęższy indeks, a bez niego zgadujemy
+    let fewest = options.iter().map(|o| o.0).fold(f64::INFINITY, f64::min);
+    let matching = if fewest < all { fewest } else { all * selectivity(filter) }.max(1.0);
+    options.push((all, 1.0, primary));
+    if !wanted.order.is_empty() {
+        // indeks bez warunku, za to w dobrej kolejności
+        for index in (0..table.indexes.len()).filter(|i| !used.contains(i)) {
+            let access = Access::Index { index, ranges: vec![(Vec::new(), Range::Unbounded)], exact: false };
+            let c = by_index(table, Candidate { fixed: 0, access }, wanted.order);
+            if c.sorted {
+                options.push((estimate(table, &c.access, source)?, LOOKUP_COST, c));
+            }
         }
     }
-    match best {
-        // `LOOKUP_COST`: przy kilku wierszach i tak czytamy całą stronę
-        Some((cost, access)) if cost <= LOOKUP_COST || cost < estimate(table, &primary.access, source)? => by_index(access),
-        _ => Ok(primary),
+    let cost = |(rows, each, c): &(f64, f64, Choice)| match (c.sorted || wanted.order.is_empty(), wanted.rows) {
+        // zakładamy, że pasujące wiersze są rozłożone równo, więc LIMIT przerwie odczyt po tej części
+        (true, Some(n)) => rows * each * (n / matching.min(rows.max(1.0))).min(1.0),
+        (true, None) => rows * each,
+        (false, _) => rows * each + matching * SORT_COST,
+    };
+    let best = options.iter().enumerate().min_by(|a, b| cost(a.1).total_cmp(&cost(b.1))).map_or(0, |b| b.0);
+    Ok(options.swap_remove(best).2)
+}
+
+fn by_index(table: &Table, c: Candidate, order: &[SortKey]) -> Choice {
+    let mut choice = Choice { access: c.access, fixed: c.fixed, reverse: false, sorted: false };
+    let direction = direction(table, &choice, order);
+    choice.sorted = direction.is_some();
+    choice.reverse = direction == Some(true);
+    choice
+}
+
+/// Część wierszy, która przejdzie warunek (zgadywana).
+pub fn selectivity(filter: Option<&Bound>) -> f64 {
+    let mut parts = Vec::new();
+    filter.iter().for_each(|f| conjuncts(f, &mut parts));
+    parts.iter().map(|p| if matches!(p, Bound::Compare(BinOp::Eq, ..)) { 0.1 } else { 0.33 }).product()
+}
+
+/// Czy wiersze czytane tym sposobem są już posortowane tak, jak trzeba: `Some(false)` – tak,
+/// `Some(true)` – tak, ale czytane od końca, `None` – nie.
+fn direction(t: &Table, c: &Choice, order: &[SortKey]) -> Option<bool> {
+    if order.is_empty() {
+        return None;
     }
+    let mut desc = None;
+    // wpis indeksu kończy się kluczem wiersza, więc przy równych wartościach decyduje klucz główny
+    let (columns, single) = match &c.access {
+        Access::Index { index, ranges, .. } => (&t.indexes[*index].columns[..], ranges.len() <= 1),
+        Access::Points(keys) => (&[][..], keys.len() <= 1),
+        Access::Range(..) => (&[][..], true),
+    };
+    let key: Vec<usize> = columns.iter().chain(&t.primary_key).copied().collect();
+    let fixed = if single { c.fixed } else { 0 };
+    let mut at = fixed;
+    for o in order {
+        let Bound::Column(column) = o.expr else { return None };
+        if key[..fixed].contains(&column) {
+            continue; // w całym wyniku jedna wartość
+        }
+        if !t.primary_key.is_empty() && at == key.len() {
+            break; // cały klucz główny: dalej nie ma już remisów
+        }
+        // w drzewie NULL jest po wszystkich wartościach
+        let nulls = t.columns[column].not_null || o.nulls_first == o.desc;
+        if key.get(at) != Some(&column) || *desc.get_or_insert(o.desc) != o.desc || !nulls {
+            return None;
+        }
+        at += 1;
+    }
+    Some(desc.unwrap_or(false))
 }
 
 /// Szacowana liczba wierszy do przeczytania.
@@ -311,7 +401,7 @@ pub fn estimate(table: &Table, access: &Access, source: &mut impl PageRead) -> R
 
 /// Wybiera najwęższy zakres klucza głównego wynikający z warunków.
 fn choose_primary(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result<Choice> {
-    let choice = |access, fixed| Ok(Choice { access, fixed, in_order: true });
+    let choice = |access, fixed| Ok(Choice { access, fixed, reverse: false, sorted: false });
     let mut prefix = Vec::new();
     for (n, &col) in table.primary_key.iter().enumerate() {
         let ty = table.columns[col].ty;
@@ -369,15 +459,6 @@ pub fn lookup_path<'t>(t: &'t Table, columns: &[usize]) -> Option<(&'t str, bool
     unique.map(|ix| (&ix.name[..], true)).or_else(|| any().map(|ix| (&ix.name[..], false)))
 }
 
-/// Czy wiersze czytane w kolejności klucza głównego są już posortowane tak, jak trzeba?
-pub fn key_order_suffices(t: &Table, fixed: usize, order: &[SortKey]) -> bool {
-    let follows = |key: &[usize]| {
-        order.len() <= key.len()
-            && order.iter().zip(key).all(|(o, k)| !o.desc && matches!(o.expr, Bound::Column(c) if c == *k))
-    };
-    follows(&t.primary_key) || follows(&t.primary_key[fixed..])
-}
-
 /// Wpis drzewa: (klucz, wartość).
 type Entry = (Vec<u8>, Vec<u8>);
 
@@ -386,15 +467,30 @@ type Entry = (Vec<u8>, Vec<u8>);
 pub enum Cursor {
     Points(std::vec::IntoIter<Vec<u8>>),
     Range(Box<Scan>),
-    Index { index: usize, exact: bool, ranges: std::vec::IntoIter<(Vec<u8>, Range<Vec<u8>>)>, scan: Option<Box<Scan>> },
+    Index { index: usize, exact: bool, ranges: std::vec::IntoIter<(Vec<u8>, Range<Vec<u8>>)>, scan: Option<Box<Scan>>, reverse: bool },
+}
+
+fn scan(root: Root, start: Range<Vec<u8>>, end: Range<Vec<u8>>, reverse: bool) -> Box<Scan> {
+    let s = Scan::new(root, start, end);
+    Box::new(if reverse { s.reversed() } else { s })
 }
 
 impl Cursor {
-    pub fn new(table: &Table, access: Access) -> Cursor {
+    pub fn new(table: &Table, access: Access, reverse: bool) -> Cursor {
         match access {
-            Access::Points(keys) => Cursor::Points(keys.into_iter()),
-            Access::Range(start, end) => Cursor::Range(Box::new(Scan::new(table.tree(), start, end))),
-            Access::Index { index, ranges, exact } => Cursor::Index { index, exact, ranges: ranges.into_iter(), scan: None },
+            Access::Points(mut keys) => {
+                if reverse {
+                    keys.reverse();
+                }
+                Cursor::Points(keys.into_iter())
+            }
+            Access::Range(start, end) => Cursor::Range(scan(table.tree(), start, end, reverse)),
+            Access::Index { index, mut ranges, exact } => {
+                if reverse {
+                    ranges.reverse();
+                }
+                Cursor::Index { index, exact, ranges: ranges.into_iter(), scan: None, reverse }
+            }
         }
     }
 
@@ -409,18 +505,18 @@ impl Cursor {
                 Ok(None)
             }
             Cursor::Range(scan) => scan.next(source).transpose(),
-            Cursor::Index { index, exact, ranges, scan } => {
+            Cursor::Index { index, exact, ranges, scan: current, reverse } => {
                 let ix = &table.indexes[*index];
                 let key = loop {
-                    if let Some(s) = scan {
+                    if let Some(s) = current {
                         if let Some((k, v)) = s.next(source).transpose()? {
                             break index_target(table, ix, &k, v)?;
                         }
-                        *scan = None;
+                        *current = None;
                     }
                     let Some((start, end)) = ranges.next() else { return Ok(None) };
                     if !*exact {
-                        *scan = Some(Box::new(Scan::new(Root::Fixed(ix.root), Range::Included(start), end)));
+                        *current = Some(scan(Root::Fixed(ix.root), Range::Included(start), end, *reverse));
                     // cały klucz UNIQUE: najwyżej jeden wpis, więc zwykły odczyt zamiast iteratora
                     } else if let Some(v) = BTree::new(&mut *source, Root::Fixed(ix.root)).get(&start)? {
                         break index_target(table, ix, &start, v)?;
