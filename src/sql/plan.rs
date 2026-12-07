@@ -9,8 +9,8 @@ use super::access::conjuncts;
 use super::ast::*;
 use super::catalog::{Column, Table};
 use super::exec::ColumnInfo;
-use super::expr::{self, Aggregate, Binder, Bound, Lookup, Merged, ScopeTable, Typed, coerce, common_type, comparable, eval};
-use super::types::{DataType, Value, cast, parse_text};
+use super::expr::{self, Aggregate, Binder, Bound, Lookup, Merged, ScopeTable, Typed, coerce, common_type, comparable};
+use super::types::{DataType, Value, parse_text};
 use crate::error::{Error, Result, sql_err, sql_err_at};
 
 #[derive(Debug, Clone)]
@@ -40,8 +40,9 @@ pub struct SelectPlan {
     pub items: Vec<Bound>,
     pub distinct: bool,
     pub order: Vec<SortKey>,
-    pub limit: Option<u64>,
-    pub offset: u64,
+    /// BIGINT bez kolumn; wartość znana dopiero przy wykonaniu (parametr).
+    pub limit: Option<Bound>,
+    pub offset: Option<Bound>,
 }
 
 /// Źródło wierszy. Wyrażenia numerują kolumny od początku wiersza swojego węzła.
@@ -70,12 +71,14 @@ pub struct Join {
     pub right: Node,
     /// Warunek złączenia na wierszu lewa + prawa strona.
     pub on: Option<Bound>,
+    /// Po zmianie kolejności tabel: gdzie w nowym wierszu jest i-ta kolumna pierwotnego.
+    pub output: Option<Vec<usize>>,
     /// Równości z `on`: wyrażenie na lewym wierszu = wyrażenie na prawym.
     pub keys: Vec<(Bound, Bound)>,
 }
 
 /// Dokłada warunek przez AND.
-fn add(slot: &mut Option<Bound>, e: Bound) {
+pub fn add(slot: &mut Option<Bound>, e: Bound) {
     *slot = Some(match slot.take() {
         None => e,
         Some(Bound::And(mut list)) => {
@@ -135,8 +138,9 @@ impl Node {
     }
 
     /// Wybiera równości, po których można szukać pasujących wierszy.
-    fn find_keys(&mut self) {
+    pub fn find_keys(&mut self) {
         let NodeKind::Join(j) = &mut self.kind else { return };
+        j.keys.clear();
         j.left.find_keys();
         j.right.find_keys();
         let mut parts = Vec::new();
@@ -214,16 +218,23 @@ struct Leaf<'s> {
 
 /// Wspólne dane analizy jednego SELECT.
 #[derive(Clone, Copy)]
-struct Context<'a> {
-    session: &'a (dyn Lookup + 'a),
-    params: &'a [Value],
-    now: &'a OnceCell<i64>,
-    outer: Option<&'a Binder<'a>>,
+pub struct Context<'a> {
+    pub session: &'a (dyn Lookup + 'a),
+    pub params: &'a [Value],
+    /// Jak w [`Binder`].
+    pub reusable: bool,
+    pub now: &'a OnceCell<i64>,
+    /// Zapytanie, w którym to jest podzapytaniem.
+    pub outer: Option<&'a Binder<'a>>,
 }
 
 impl<'a> Context<'a> {
+    fn plain(&self) -> Binder<'a> {
+        Binder { reusable: self.reusable, ..Binder::plain(self.params, self.now, Some(self.session)) }
+    }
+
     fn binder<'b>(&'b self, tables: &'b [ScopeTable<'b>], merged: &'b [Merged]) -> Binder<'b> {
-        Binder { tables, merged, outer: self.outer, ..Binder::plain(self.params, self.now, Some(self.session)) }
+        Binder { tables, merged, outer: self.outer, ..self.plain() }
     }
 
     /// Kolumna z USING po jednej stronie JOIN-a.
@@ -261,7 +272,7 @@ impl<'a> Context<'a> {
                 Ok(())
             }
             From::Select { select: s, alias, columns: names } => {
-                let (plan, columns) = select(self.session, self.params, self.now, self.outer, s, &[])?;
+                let (plan, columns) = select(*self, s, &[])?;
                 let visible = alias.as_ref().map_or("", |a| &a.text);
                 let pos = alias.as_ref().map_or(0, |a| a.pos);
                 if names.len() > columns.len() {
@@ -328,7 +339,7 @@ impl<'a> Context<'a> {
         if let JoinOn::On(e) = on {
             conditions.extend(split(self.binder(&tables[first..*next], &merged).boolean(e, "JOIN/ON")?));
         }
-        let mut j = Join { kind: *kind, left, right, on: None, keys: Vec::new() };
+        let mut j = Join { kind: *kind, left, right, on: None, output: None, keys: Vec::new() };
         for e in conditions.into_iter().map(|e| shift(e, base)) {
             match (side(&e, j.left.width), j.kind) {
                 (Side::Left, JoinKind::Inner | JoinKind::Right) => j.left.add_filter(e),
@@ -409,40 +420,26 @@ pub fn bind_items(b: &Binder, list: &[SelectItem], targets: &[DataType]) -> Resu
     Ok((items, columns))
 }
 
-/// Wartość LIMIT lub OFFSET; NULL = brak.
-fn row_count(params: &[Value], now: &OnceCell<i64>, e: Option<&Expr>, what: &str, code: &'static str) -> Result<Option<u64>> {
+/// LIMIT lub OFFSET; NULL = brak.
+fn row_count(b: &Binder, e: Option<&Expr>, what: &str) -> Result<Option<Bound>> {
     let Some(e) = e else { return Ok(None) };
-    let n = Binder::plain(params, now, None).bind(e).map_err(|err| match err {
+    let n = b.bind(e).map_err(|err| match err {
         Error::Sql(s) if s.code == "42703" => sql_err("42P10", format!("argument of {what} must not contain variables")),
         err => err,
     })?;
-    let v = match n {
+    let (e, t) = match n {
         (Bound::Const(Value::Null), _) => return Ok(None),
-        (Bound::Const(Value::Text(s)), expr::Ty::Unknown) => parse_text(&s, DataType::BigInt)?,
-        n => {
-            let (e, t) = expr::output(n)?;
-            if !t.is_number() {
-                return Err(sql_err("42804", format!("argument of {what} must be type bigint, not type {}", t.base_name())));
-            }
-            cast(eval(&e, &[], None)?.into_owned(), DataType::BigInt, false)?
-        }
+        (Bound::Const(Value::Text(s)), expr::Ty::Unknown) => return Ok(Some(Bound::Const(parse_text(&s, DataType::BigInt)?))),
+        n => expr::output(n)?,
     };
-    match v.as_i64() {
-        None => Ok(None),
-        Some(n) => u64::try_from(n).map(Some).map_err(|_| sql_err(code, format!("{what} must not be negative"))),
+    if !t.is_number() {
+        return Err(sql_err("42804", format!("argument of {what} must be type bigint, not type {}", t.base_name())));
     }
+    Ok(Some(Bound::Cast { expr: Box::new(e), to: DataType::BigInt, explicit: false }))
 }
 
-/// Plan zapytania i opis kolumn wyniku. `outer` = zapytanie, w którym to jest podzapytaniem.
-pub fn select<'a>(
-    session: &'a (dyn Lookup + 'a),
-    params: &'a [Value],
-    now: &'a OnceCell<i64>,
-    outer: Option<&'a Binder<'a>>,
-    s: &Select,
-    targets: &[DataType],
-) -> Result<(SelectPlan, Vec<ColumnInfo>)> {
-    let cx = Context { session, params, now, outer };
+/// Plan zapytania i opis kolumn wyniku.
+pub fn select(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan, Vec<ColumnInfo>)> {
     let f = match &s.from {
         None => return cx.select(s, targets, &[], &[], None),
         // najczęstszy przypadek bez list na stercie: alokacje są tu droższe niż reszta analizy
@@ -473,9 +470,8 @@ pub fn select<'a>(
 impl Context<'_> {
     /// Reszta zapytania, gdy FROM jest już znane.
     fn select(&self, s: &Select, targets: &[DataType], tables: &[ScopeTable], merged: &[Merged], mut from: Option<Node>) -> Result<(SelectPlan, Vec<ColumnInfo>)> {
-        let Context { session, params, now, outer } = *self;
         let aggregates = RefCell::default();
-        let where_b = Binder { tables, merged, outer, ..Binder::plain(params, now, Some(session)) };
+        let where_b = self.binder(tables, merged);
         let b = Binder { aggregates: Some(&aggregates), ..where_b };
         let (mut items, columns) = bind_items(&b, &s.items, targets)?;
         let mut filter = s.filter.as_ref().map(|f| where_b.boolean(f, "WHERE")).transpose()?;
@@ -500,8 +496,9 @@ impl Context<'_> {
             }
         }
         let aggregates = aggregates.take();
-        let limit = row_count(params, now, s.limit.as_ref(), "LIMIT", "2201W")?;
-        let offset = row_count(params, now, s.offset.as_ref(), "OFFSET", "2201X")?.unwrap_or(0);
+        let counts = Binder { session: None, ..self.plain() };
+        let limit = row_count(&counts, s.limit.as_ref(), "LIMIT")?;
+        let offset = row_count(&counts, s.offset.as_ref(), "OFFSET")?;
 
         let mut group = None;
         if !s.group.is_empty() || !aggregates.is_empty() || having.is_some() {

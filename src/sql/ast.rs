@@ -93,6 +93,7 @@ pub enum Statement {
     AlterSequence { name: Name, if_exists: bool, increment: Option<i64>, restart: Option<Option<i64>> },
     Insert(Insert),
     Select(Box<Select>),
+    Explain(Box<Select>),
     Update(Update),
     Delete { table: TableRef, filter: Option<Expr>, returning: Vec<SelectItem> },
     CreateSequence { name: Name, if_not_exists: bool, options: SequenceOptions },

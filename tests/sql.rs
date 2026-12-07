@@ -448,12 +448,12 @@ fn garbage_sql_never_panics() {
         "NULL", "NOT", "AND", "OR", "IN", "BETWEEN", "LIKE", "ESCAPE", "IS", "DISTINCT", "::", "int", "text", "varchar(1)", "float8", "bytea",
         "CAST", "AS", "ORDER", "BY", "LIMIT", "OFFSET", "FETCH", "FIRST", "ROWS", "ONLY", "INSERT INTO t", "VALUES", "DEFAULT", "UPDATE t SET",
         "DELETE FROM t", "RETURNING", "GROUP", "HAVING", "count(*)", "sum(", "max(", "coalesce(", "round(", "now()", "numeric(3,1)", "date", "'2024-01-31'", "timestamptz", "true", "-9223372036854775808", "99999999999999999999", "E'\\x", "\"", "$1", "ż", ".", ";", "--", "/*", "smallint", "id = id",
-        "JOIN", "LEFT JOIN", "FULL JOIN", "RIGHT JOIN", "CROSS JOIN", "ON", "USING (id)", "t a", "t b", "a.id", "b.v", "(SELECT", "(SELECT id FROM t", "EXISTS", "ANY", "ALL", "CASE", "WHEN", "THEN", "ELSE", "END",
+        "JOIN", "LEFT JOIN", "FULL JOIN", "RIGHT JOIN", "CROSS JOIN", "ON", "USING (id)", "t a", "t b", "a.id", "b.v", "(SELECT", "(SELECT id FROM t", "EXISTS", "ANY", "ALL", "EXPLAIN SELECT", "CASE", "WHEN", "THEN", "ELSE", "END",
     ];
     let starts = ["SELECT", "SELECT id FROM t WHERE", "SELECT v, id FROM t ORDER BY", "SELECT * FROM t a JOIN t b", "SELECT id FROM t WHERE id IN (SELECT", "SELECT CASE WHEN", "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM t b WHERE", "UPDATE t SET v =", "DELETE FROM t WHERE", "INSERT INTO t VALUES (3,", ""];
     let mut rng = Rng(77);
     let mut ok = 0;
-    for _ in 0..60_000 {
+    for _ in 0..90_000 {
         let mut sql = starts[rng.below(starts.len() as u64) as usize].to_string();
         for _ in 0..1 + rng.below(9) {
             sql.push(' ');
@@ -1297,4 +1297,174 @@ fn random_joins_match_model() {
         got.sort();
         assert_eq!(got, want, "{sql}");
     }
+}
+
+/// Każdy warunek daje to samo z indeksami i bez nich.
+#[test]
+fn index_ranges_match_full_scan() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE a (id INT PRIMARY KEY, x INT, y NUMERIC, s TEXT, d DATE, f FLOAT8)",
+        "CREATE TABLE b (id INT PRIMARY KEY, x INT, y NUMERIC, s TEXT, d DATE, f FLOAT8)",
+        "CREATE INDEX ON b (x, y)",
+        "CREATE INDEX ON b (s)",
+        "CREATE INDEX ON b (d, x)",
+        "CREATE UNIQUE INDEX ON b (f, id)",
+    ]);
+    let mut rng = Rng(0x1DEA);
+    let mut value = |col: usize| {
+        let n = rng.below(40) as i64 - 20;
+        match (rng.below(8), col) {
+            (0, _) => "NULL".to_string(),
+            (_, 0) => n.to_string(),
+            (_, 1) => format!("{}.{}", n / 4, rng.below(3) * 5),
+            (_, 2) => format!("'{}'", ["", "a", "ab", "b", "ż", "zz", "a b"][rng.below(7) as usize]),
+            (_, 3) => format!("'2024-01-{:02}'", 1 + rng.below(28)),
+            _ => format!("'{}'", ["-Infinity", "-1.5", "0", "-0", "2.25", "Infinity", "NaN"][rng.below(7) as usize]),
+        }
+    };
+    for i in 0..1500 {
+        let row: Vec<String> = (0..5).map(&mut value).collect();
+        for t in ["a", "b"] {
+            db.execute(&format!("INSERT INTO {t} VALUES ({i}, {})", row.join(", ")), &[]).unwrap();
+        }
+    }
+    db.reopen();
+    let mut pick = Rng(0x5EED);
+    let mut by_index = 0;
+    for _ in 0..1500 {
+        let conditions: Vec<String> = (0..1 + pick.below(3))
+            .map(|_| {
+                let c = pick.below(5) as usize;
+                let name = ["x", "y", "s", "d", "f"][c];
+                match pick.below(8) {
+                    0 => format!("{name} BETWEEN {} AND {}", value(c), value(c)),
+                    1 => format!("{name} IN ({}, {})", value(c), value(c)),
+                    2 => format!("{} > {name}", value(c)),
+                    n => format!("{name} {} {}", ["=", "=", "<", "<=", ">", ">="][n as usize - 2], value(c)),
+                }
+            })
+            .collect();
+        let sql = |t: &str| format!("SELECT id FROM {t} WHERE {} ORDER BY id", conditions.join(" AND "));
+        assert_eq!(show(&db, &sql("a")), show(&db, &sql("b")), "{}", sql("b"));
+        by_index += usize::from(show(&db, &format!("EXPLAIN {}", sql("b"))).contains("idx"));
+    }
+    assert!(by_index > 300, "indexes used only {by_index} times");
+}
+
+#[test]
+fn explain_and_plan_choice() {
+    let db = TempDb::with(&[
+        "CREATE TABLE customer (id INT PRIMARY KEY, name TEXT)",
+        "CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, status TEXT, total INT)",
+        "CREATE TABLE line (order_id INT, no INT, item TEXT, PRIMARY KEY (order_id, no))",
+        "CREATE INDEX ON orders (customer_id)",
+        "CREATE INDEX ON orders (status)",
+        "CREATE INDEX ON orders (total)",
+    ]);
+    let mut tx = db.begin().unwrap();
+    for i in 0..3000 {
+        if i % 10 == 0 {
+            tx.execute("INSERT INTO customer VALUES ($1, 'c')", &[(i / 10).into()]).unwrap();
+        }
+        let status = if i % 100 == 0 { "new" } else { "done" };
+        tx.execute("INSERT INTO orders VALUES ($1, $2, $3, $1)", &[i.into(), (i % 300).into(), status.into()]).unwrap();
+        tx.execute("INSERT INTO line VALUES ($1, 1, 'x'), ($1, 2, 'y')", &[i.into()]).unwrap();
+    }
+    tx.commit().unwrap();
+    let plan = |sql: &str| {
+        let rows = db.query(&format!("EXPLAIN {sql}"), &[]).unwrap();
+        assert_eq!(rows.columns()[0].name, "QUERY PLAN");
+        rows.map(|r| r.unwrap()[0].to_string()).collect::<Vec<_>>().join("\n")
+    };
+    for (sql, want) in [
+        ("SELECT 1", "Result"),
+        ("SELECT * FROM orders WHERE id = 5", "Index Scan using orders_pkey on orders  (rows=1)"),
+        ("SELECT * FROM orders WHERE id < 10", "Index Scan using orders_pkey on orders  (rows=10)"),
+        ("SELECT * FROM orders WHERE total BETWEEN 10 AND 19 LIMIT 3", "Limit\n  ->  Index Scan using orders_total_idx on orders  (rows=10)"),
+        // indeks tylko wtedy, gdy wybiera mało wierszy
+        ("SELECT * FROM orders WHERE status = 'new'", "Index Scan using orders_status_idx on orders  (rows=30)"),
+        ("SELECT id FROM customer ORDER BY name", "Sort\n  ->  Seq Scan on customer  (rows=300)"),
+        ("SELECT id FROM customer ORDER BY id", "Seq Scan on customer  (rows=300)"),
+        (
+            "SELECT name FROM customer c WHERE EXISTS (SELECT 1 FROM orders WHERE customer_id = c.id)",
+            "Seq Scan on customer  (rows=300)\n  ->  SubPlan (EXISTS, for each row)\n        ->  Index Scan using orders_customer_id_idx on orders",
+        ),
+        // zaczynamy od jednego zamówienia, choć zapisane jest jako ostatnie
+        (
+            "SELECT * FROM line l JOIN customer c ON true JOIN orders o ON o.customer_id = c.id AND l.order_id = o.id WHERE o.total = 7",
+            "Nested Loop\n  ->  Nested Loop\n        ->  Index Scan using orders_total_idx on orders  (rows=1)\n        \
+             ->  Index Scan using customer_pkey on customer  (rows=1)\n  ->  Index Scan using line_pkey on line",
+        ),
+        (
+            "SELECT * FROM customer c LEFT JOIN orders o ON o.total = c.id + 1 AND o.status = 'new'",
+            "Nested Loop (left)\n  ->  Seq Scan on customer  (rows=300)\n  ->  Index Scan using orders_total_idx on orders",
+        ),
+        ("SELECT * FROM customer a FULL JOIN customer b ON a.id = b.id", "Hash Join (full)\n  ->  Seq Scan on customer  (rows=300)\n  ->  Seq Scan on customer  (rows=300)"),
+    ] {
+        assert_eq!(plan(sql), want, "{sql}");
+    }
+    assert!(plan("SELECT * FROM orders WHERE status = 'done'").starts_with("Seq Scan"));
+    assert!(plan("SELECT * FROM orders WHERE total > 100").starts_with("Seq Scan"));
+    // po zmianie kolejności kolumny `*` i wyniki zostają takie same
+    let sql = "SELECT * FROM line l JOIN customer c ON true JOIN orders o ON o.customer_id = c.id AND l.order_id = o.id WHERE o.total = 307 ORDER BY no";
+    assert_eq!(show(&db, sql), "307|1|x|7|c|307|7|done|307; 307|2|y|7|c|307|7|done|307");
+    assert_eq!(show(&db, &sql.replace("307", "307 AND gen_random_uuid() IS NULL")), "");
+    for (sql, want) in [("EXPLAIN ANALYZE SELECT 1", "0A000"), ("EXPLAIN DELETE FROM line", "0A000"), ("EXPLAIN SELECT nope", "42703"), ("EXPLAIN", "42601")] {
+        assert_eq!(db.query(sql, &[]).err().unwrap().sqlstate(), want, "{sql}");
+    }
+    assert_eq!(db.execute("EXPLAIN SELECT 1", &[]).unwrap_err().sqlstate(), "0100E");
+    assert_eq!(db.begin().unwrap().query("EXPLAIN SELECT 1", &[]).unwrap().count(), 1);
+}
+
+/// Ten sam tekst zapytania z różnymi typami parametrów i po zmianach schematu.
+#[test]
+fn reused_plans() {
+    let db = TempDb::with(&["CREATE TABLE t (id INT PRIMARY KEY, v TEXT)", "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, NULL)"]);
+    let run = |sql: &str, params: &[Value]| -> String {
+        match db.query(sql, params).and_then(|r| r.collect::<Result<Vec<_>, _>>()) {
+            Ok(rows) => rows.iter().map(|r| r.values().iter().map(Value::to_string).collect::<Vec<_>>().join("|")).collect::<Vec<_>>().join("; "),
+            Err(e) => e.sqlstate().to_string(),
+        }
+    };
+    let by_id = "SELECT * FROM t WHERE id = $1";
+    for _ in 0..2 {
+        assert_eq!(run(by_id, &[2.into()]), "2|b");
+        assert_eq!(run(by_id, &[1.into()]), "1|a");
+        assert_eq!(run(by_id, &[3i64.into()]), "3|NULL");
+        assert_eq!(run(by_id, &[Value::Null]), "");
+        assert_eq!(run(by_id, &[1.0.into()]), "1|a");
+        assert_eq!(run(by_id, &["1".into()]), "42883");
+    }
+    let page = "SELECT id, $3 FROM t WHERE v IS NULL OR v >= $4 ORDER BY id LIMIT $1 OFFSET $2";
+    assert_eq!(run(page, &[2.into(), 0.into(), "x".into(), "a".into()]), "1|x; 2|x");
+    assert_eq!(run(page, &[1.into(), 1.into(), "y".into(), "b".into()]), "3|y");
+    assert_eq!(run(page, &[Value::Null, 1.into(), "y".into(), "a".into()]), "2|y; 3|y");
+    assert_eq!(run(page, &[0.into(), 0.into(), "y".into(), "a".into()]), "");
+    assert_eq!(run(page, &[(-1).into(), 0.into(), "y".into(), "a".into()]), "2201W");
+    assert_eq!(run(page, &[1.into(), (-1).into(), "y".into(), "a".into()]), "2201X");
+    assert_eq!(run("SELECT sum(id + $1) FROM t GROUP BY id + $1 HAVING count(*) < $2 ORDER BY 1", &[10.into(), 5.into()]), "11; 12; 13");
+    // podzapytanie i now() nie mogą zapamiętać poprzedniego wyniku
+    let max = "SELECT id FROM t WHERE id = (SELECT max(id) FROM t)";
+    let now = "SELECT now()::text";
+    let before = run(now, &[]);
+    assert_eq!(run(max, &[]), "3");
+    db.execute("INSERT INTO t VALUES (4, 'd')", &[]).unwrap();
+    assert_eq!(run(max, &[]), "4");
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    assert_ne!(run(now, &[]), before);
+    // zmiana schematu, także niezatwierdzona
+    let all = "SELECT * FROM t WHERE id < $1";
+    assert_eq!(run(all, &[2.into()]), "1|a");
+    let mut tx = db.begin().unwrap();
+    tx.execute("ALTER TABLE t ADD COLUMN n INT DEFAULT 7", &[]).unwrap();
+    assert_eq!(tx.query(all, &[2.into()]).unwrap().next().unwrap().unwrap().values().len(), 3);
+    assert_eq!(run(all, &[2.into()]), "1|a");
+    tx.rollback();
+    db.execute("ALTER TABLE t DROP COLUMN v", &[]).unwrap();
+    assert_eq!(run(all, &[2.into()]), "1");
+    let old = db.read();
+    db.execute("DROP TABLE t", &[]).unwrap();
+    assert_eq!(run(all, &[2.into()]), "42P01");
+    assert_eq!(old.query(all, &[2.into()]).unwrap().count(), 1);
+    assert_eq!(run(all, &[2.into()]), "42P01");
 }

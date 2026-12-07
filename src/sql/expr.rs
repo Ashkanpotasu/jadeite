@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use super::ast::{BinOp, Expr, Name, Select};
 use super::catalog::{Objects, Sequence, Table};
 use super::numeric::Numeric;
-use super::plan::{self, SelectPlan};
+use super::plan::{self, Context, SelectPlan};
 use super::run::Results;
 use super::datetime::{self, DAY};
 use super::types::{DataType, Value, can_cast, cast, compare, int_value, out_of_range, parse_text};
@@ -20,6 +20,8 @@ use crate::pager::PageRead;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Bound {
     Const(Value),
+    /// Parametr `$n` (od 0) w planie wspólnym dla wielu wykonań.
+    Param(usize),
     Column(usize),
     /// Kolumna zapytania zewnętrznego: o ile poziomów wyżej (od 1) i numer.
     Outer(usize, usize),
@@ -128,7 +130,7 @@ pub enum AggKind {
 impl Bound {
     fn children_mut(&mut self) -> Vec<&mut Bound> {
         match self {
-            Bound::Const(_) | Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::NextVal(_) | Bound::RandomUuid => vec![],
+            Bound::Const(_) | Bound::Param(_) | Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::NextVal(_) | Bound::RandomUuid => vec![],
             Bound::And(l) | Bound::Or(l) | Bound::Coalesce(l) => l.iter_mut().collect(),
             Bound::Not(e) | Bound::Neg(_, e) | Bound::SetVal(_, e, _) => vec![e],
             Bound::IsNull { expr, .. } | Bound::IsBool { expr, .. } | Bound::Cast { expr, .. } => vec![expr],
@@ -155,7 +157,7 @@ impl Bound {
         // proste przypadki bez kopiowania – najczęstsze i na gorącej ścieżce
         match self {
             e if test(e) => true,
-            Bound::Const(_) | Bound::Column(_) | Bound::Outer(..) => false,
+            Bound::Const(_) | Bound::Param(_) | Bound::Column(_) | Bound::Outer(..) => false,
             Bound::And(l) | Bound::Or(l) => l.iter().any(|e| e.any(test)),
             Bound::Compare(_, l, r) | Bound::Math(_, _, l, r) => l.any(test) || r.any(test),
             e => e.clone().children_mut().iter().any(|c| c.any(test)),
@@ -231,7 +233,7 @@ impl Bound {
     /// Numery użytych kolumn bieżącego wiersza (także użytych w podzapytaniach).
     pub fn columns(&self, out: &mut Vec<usize>) {
         match self {
-            Bound::Const(_) => {}
+            Bound::Const(_) | Bound::Param(_) => {}
             Bound::Column(c) => out.push(*c),
             Bound::Compare(_, l, r) => {
                 l.columns(out);
@@ -479,6 +481,8 @@ pub struct Binder<'a> {
     /// Zapytanie, w którym jest to podzapytanie.
     pub outer: Option<&'a Binder<'a>>,
     pub params: &'a [Value],
+    /// Plan ma służyć wielu wykonaniom: parametry zostają w nim jako [`Bound::Param`].
+    pub reusable: bool,
     /// Początek transakcji w mikrosekundach – wynik `now()`. Pusty = odczytać zegar przy
     /// pierwszym użyciu (odczyt przy każdym zapytaniu był widoczny w benchmarku).
     pub now: &'a OnceCell<i64>,
@@ -491,7 +495,7 @@ pub struct Binder<'a> {
 impl<'a> Binder<'a> {
     /// Analiza bez tabeli (wartości INSERT, DEFAULT, LIMIT).
     pub fn plain(params: &'a [Value], now: &'a OnceCell<i64>, session: Option<&'a (dyn Lookup + 'a)>) -> Binder<'a> {
-        Binder { tables: &[], merged: &[], outer: None, params, now, session, aggregates: None }
+        Binder { tables: &[], merged: &[], outer: None, params, reusable: false, now, session, aggregates: None }
     }
 
     fn sequence(&self, name: &str, func: &str) -> Result<SequenceRef> {
@@ -748,7 +752,7 @@ impl<'a> Binder<'a> {
     /// Plan podzapytania i typy jego kolumn. `single` = musi mieć jedną kolumnę.
     fn subquery(&self, s: &Select, single: bool) -> Result<(SelectPlan, DataType)> {
         let session = self.session.ok_or_else(|| sql_err("0A000", "cannot use subquery here"))?;
-        let (plan, columns) = plan::select(session, self.params, self.now, Some(self), s, &[])?;
+        let (plan, columns) = plan::select(Context { session, params: self.params, reusable: false, now: self.now, outer: Some(self) }, s, &[])?;
         if single && columns.len() != 1 {
             return Err(sql_err("42601", "subquery must return only one column"));
         }
@@ -772,7 +776,10 @@ impl<'a> Binder<'a> {
             },
             Expr::Param(i) => {
                 let v = self.params.get(*i).ok_or_else(|| sql_err("42P02", format!("there is no parameter ${}", i + 1)))?;
-                (Bound::Const(v.clone()), v.data_type().map_or(Ty::Unknown, Ty::Is))
+                match v.data_type() {
+                    Some(t) if self.reusable => (Bound::Param(*i), Ty::Is(t)),
+                    t => (Bound::Const(v.clone()), t.map_or(Ty::Unknown, Ty::Is)),
+                }
             }
             Expr::Column { table, name } => self.column(table.as_ref(), name)?,
             Expr::And(list) => (Bound::And(self.booleans(list, "AND")?), BOOL),
@@ -1005,12 +1012,13 @@ fn and(a: Option<bool>, b: Option<bool>) -> Option<bool> {
     }
 }
 
-/// Wykonuje podzapytania; `None` tam, gdzie ich nie ma.
-pub type Subqueries<'c> = Option<&'c dyn RunSubquery>;
+/// Dostęp do podzapytań i parametrów; `None` tam, gdzie ich nie ma.
+pub type Subqueries<'c> = Option<&'c (dyn RunSubquery + 'c)>;
 
 pub trait RunSubquery {
     /// Wartość podzapytania. `left` = lewa strona IN/ANY/ALL, `row` = wiersz zewnętrzny.
     fn run(&self, q: &Subquery, left: Option<&Value>, row: &[Value]) -> Result<Value>;
+    fn param(&self, i: usize) -> &Value;
 }
 
 /// Wynik porównania `left op ANY/ALL (values)` z logiką trójwartościową.
@@ -1027,7 +1035,7 @@ pub fn quantified<'v>(left: &Value, op: BinOp, all: bool, values: impl Iterator<
 }
 
 /// CASE i podzapytania – poza [`eval`] z tego samego powodu, co [`Binder::bind_nested`].
-fn eval_nested<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries) -> Result<Val<'a>> {
+fn eval_nested<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<Val<'a>> {
     Ok(match e {
         Bound::Case(c) => {
             let Case { operand, whens, otherwise } = &**c;
@@ -1056,10 +1064,11 @@ fn eval_nested<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries) -> Result<Val
 }
 
 /// Liczy wartość wyrażenia dla wiersza. Kolumny i stałe zwraca bez kopiowania.
-pub fn eval<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries) -> Result<Val<'a>> {
+pub fn eval<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<Val<'a>> {
     Ok(match e {
         Bound::Const(v) => Cow::Borrowed(v),
         Bound::Column(i) => Cow::Borrowed(&row[*i]),
+        Bound::Param(i) => Cow::Borrowed(cx.map_or(&Value::Null, |c| c.param(*i))),
         Bound::And(list) => {
             let mut acc = Some(true);
             for e in list {
@@ -1161,7 +1170,7 @@ pub fn eval<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries) -> Result<Val<'a
 
 /// Rzadsze wyrażenia. Osobno, żeby nie powiększać ramki stosu rekurencyjnego `eval`.
 #[inline(never)]
-fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries) -> Result<Val<'a>> {
+fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<Val<'a>> {
     Ok(match e {
         Bound::Coalesce(list) => {
             for e in list {

@@ -5,8 +5,12 @@
 //! Składnia, którą PostgreSQL zna, a my jeszcze nie, daje błąd `0A000` (feature not
 //! supported), a nie ciche pominięcie.
 
+use std::sync::{Arc, RwLock};
+
 use super::ast::*;
+use super::exec::ColumnInfo;
 use super::lexer::{Tok, Token, tokenize};
+use super::plan::SelectPlan;
 use super::types::DataType;
 use crate::error::{Error, Result, sql_err, sql_err_at};
 
@@ -44,7 +48,7 @@ const FUTURE_TYPES: &[&str] = &[
 
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
 const FUTURE_STATEMENTS: &[&str] = &[
-    "analyze", "begin", "call", "comment", "commit", "copy", "do", "end", "explain", "grant", "lock",
+    "analyze", "begin", "call", "comment", "commit", "copy", "do", "end", "grant", "lock",
     "merge", "release", "reset", "revoke", "rollback", "savepoint", "set", "show", "start", "table", "truncate",
     "vacuum", "values", "with",
 ];
@@ -55,13 +59,31 @@ pub struct Parsed {
     pub params: usize,
     /// Używa `nextval`/`setval`, więc nawet SELECT musi działać w transakcji piszącej.
     pub sequences: bool,
+    /// Plan zależy tylko od schematu i typów parametrów, więc może służyć wielu wykonaniom.
+    pub reusable: bool,
+    pub plan: RwLock<Option<Arc<SharedPlan>>>,
 }
+
+/// Plan zapamiętany dla jednej wersji schematu i jednego zestawu typów parametrów.
+pub struct SharedPlan {
+    pub schema_version: u64,
+    /// `None` = NULL.
+    pub types: Vec<Option<DataType>>,
+    pub plan: Arc<SelectPlan>,
+    pub columns: Arc<[ColumnInfo]>,
+}
+
+/// Plan z podzapytaniem przechowuje jego wynik, `now()` jest w planie stałą, a tabele systemowe
+/// są w nim gotowymi wierszami – takich planów nie wolno użyć drugi raz.
+const NOT_REUSABLE: &[&str] = &[
+    "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "current_date", "nextval", "setval", "information_schema",
+];
 
 pub fn parse(sql: &str) -> Result<Parsed> {
     let mut p = Parser::new(sql)?;
     while p.eat_op(";") {}
     if p.peek() == &Tok::Eof {
-        return Ok(Parsed { stmt: Statement::Empty, params: 0, sequences: false });
+        return Ok(Parsed { stmt: Statement::Empty, params: 0, sequences: false, reusable: false, plan: RwLock::default() });
     }
     let stmt = p.statement()?;
     let more = p.eat_op(";");
@@ -73,7 +95,11 @@ pub fn parse(sql: &str) -> Result<Parsed> {
             p.unexpected()
         });
     }
-    Ok(Parsed { stmt, params: p.params, sequences: p.sequences })
+    let words = || p.toks.iter().filter_map(|t| if let Tok::Word(w) | Tok::Quoted(w) = &t.tok { Some(w.as_str()) } else { None });
+    let reusable = matches!(stmt, Statement::Select(_))
+        && words().filter(|w| *w == "select").count() == 1
+        && !words().any(|w| NOT_REUSABLE.contains(&w));
+    Ok(Parsed { stmt, params: p.params, sequences: p.sequences, reusable, plan: RwLock::default() })
 }
 
 /// Samo wyrażenie (wartość domyślna kolumny zapisana w katalogu).
@@ -442,6 +468,17 @@ impl<'a> Parser<'a> {
         };
         match word.as_str() {
             "select" => Ok(Statement::Select(Box::new(self.select()?))),
+            "explain" => {
+                self.advance();
+                self.reject(&["analyze", "analyse", "verbose", "insert", "update", "delete"])?;
+                if self.is_op("(") {
+                    return Err(self.unsupported("EXPLAIN with options"));
+                }
+                if !self.is_kw("select") {
+                    return Err(self.unexpected());
+                }
+                Ok(Statement::Explain(Box::new(self.select()?)))
+            }
             "insert" => self.insert().map(Statement::Insert),
             "update" => self.update().map(Statement::Update),
             "delete" => self.delete(),

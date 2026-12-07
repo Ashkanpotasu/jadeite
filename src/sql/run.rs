@@ -6,7 +6,8 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::access::{Cursor, choose_access, conjuncts, is_full_scan, key_order_suffices};
+use super::access::{Choice, Cursor, choose_access, conjuncts, equality_access, key_order_suffices};
+use super::order;
 use super::ast::{BinOp, JoinKind};
 use super::catalog::Table;
 use super::codec::{decode_row, push_nullable};
@@ -17,9 +18,10 @@ use super::types::{DataType, Value, compare, out_of_range};
 use crate::btree::Source;
 use crate::error::{Result, sql_err};
 
-/// Kontekst wykonania: skąd czytać strony.
+/// Kontekst wykonania: skąd czytać strony i wartości parametrów.
 pub struct Cx<'a> {
-    source: RefCell<Source<'a>>,
+    pub source: RefCell<Source<'a>>,
+    params: Vec<Value>,
 }
 
 /// Wynik podzapytania niezależnego od wiersza zewnętrznego.
@@ -37,7 +39,12 @@ const MAX_LOOKUPS: usize = 1000;
 
 impl<'a> Cx<'a> {
     pub fn new(source: Source<'a>) -> Cx<'a> {
-        Cx { source: RefCell::new(source) }
+        Cx::with_params(source, &[])
+    }
+
+    /// Dla planu, w którym parametry są jako [`Bound::Param`].
+    pub fn with_params(source: Source<'a>, params: &[Value]) -> Cx<'a> {
+        Cx { source: RefCell::new(source), params: params.to_vec() }
     }
 
     /// Wartości pierwszej kolumny, najwyżej `limit`.
@@ -115,7 +122,7 @@ impl<'a> Cx<'a> {
 
     /// Wiersze tabeli spełniające warunek (dla UPDATE i DELETE).
     pub fn matching(&self, t: &Table, filter: Option<&Bound>, hit: &dyn Fn(&[Value]) -> bool, limit: usize) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
-        let (mut cursor, ..) = self.open(t, filter)?;
+        let mut cursor = Cursor::new(t, self.choose(t, filter)?.access);
         let mut out = Vec::new();
         while out.len() < limit
             && let Some(m) = self.next_row(&mut cursor, t, filter)?
@@ -127,11 +134,9 @@ impl<'a> Cx<'a> {
         Ok(out)
     }
 
-    /// Kursor po tabeli; dalsze wyniki jak w [`choose_access`].
-    fn open(&self, t: &Table, filter: Option<&Bound>) -> Result<(Cursor, usize, bool)> {
+    pub fn choose(&self, t: &Table, filter: Option<&Bound>) -> Result<Choice> {
         let resolved = filter.map(|f| self.with_results(t, f)).transpose()?.flatten();
-        let (access, fixed, in_order) = choose_access(t, resolved.as_ref().or(filter))?;
-        Ok((Cursor::new(t, access), fixed, in_order))
+        choose_access(t, resolved.as_ref().or(filter), Some(self), &mut *self.source.borrow_mut())
     }
 
     fn next_row(&self, cursor: &mut Cursor, t: &Table, filter: Option<&Bound>) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
@@ -153,6 +158,10 @@ impl<'a> Cx<'a> {
 }
 
 impl RunSubquery for Cx<'_> {
+    fn param(&self, i: usize) -> &Value {
+        self.params.get(i).unwrap_or(&Value::Null)
+    }
+
     fn run(&self, q: &Subquery, left: Option<&Value>, row: &[Value]) -> Result<Value> {
         let fresh;
         let values = if q.outer.is_empty() {
@@ -267,7 +276,7 @@ impl State {
         if let (State::Table(cursor), NodeKind::Table(t)) = (&mut *self, &n.kind) {
             let cursor = match cursor {
                 Some(c) => c,
-                None => cursor.insert(cx.open(t, filter)?.0),
+                None => cursor.insert(Cursor::new(t, cx.choose(t, filter)?.access)),
             };
             return Ok(cx.next_row(cursor, t, filter)?.map(|(_, row)| row));
         }
@@ -278,7 +287,10 @@ impl State {
                     rows.get(*i - 1).cloned()
                 }
                 (State::Select(q), _) => q.next(cx)?,
-                (State::Join(s), NodeKind::Join(j)) => s.next(j, cx)?,
+                (State::Join(s), NodeKind::Join(j)) => match (s.next(j, cx)?, &j.output) {
+                    (Some(mut row), Some(o)) => Some(o.iter().map(|&i| std::mem::replace(&mut row[i], Value::Null)).collect()),
+                    (row, _) => row,
+                },
                 _ => None,
             };
             match row {
@@ -408,10 +420,7 @@ fn lookup(j: &Join, t: &Table, row: &[Value], cx: &Cx) -> Result<Option<Vec<Vec<
         let v = eval(l, row, Some(cx))?.into_owned();
         parts.push(Bound::Compare(BinOp::Eq, Box::new(r.clone()), Box::new(Bound::Const(v))));
     }
-    let (access, fixed, _) = choose_access(t, Some(&Bound::And(parts)))?;
-    if is_full_scan(&access, fixed) {
-        return Ok(None);
-    }
+    let Some(access) = equality_access(t, &Bound::And(parts), Some(cx))? else { return Ok(None) };
     let mut cursor = Cursor::new(t, access);
     let mut out = Vec::new();
     while let Some((_, row)) = cx.next_row(&mut cursor, t, j.right.filter.as_ref())? {
@@ -421,6 +430,15 @@ fn lookup(j: &Join, t: &Table, row: &[Value], cx: &Cx) -> Result<Option<Vec<Vec<
 }
 
 // ---------------------------------------------------------------- zapytanie
+
+/// Wartość LIMIT lub OFFSET; NULL = brak.
+fn row_count(e: Option<&Bound>, cx: &Cx, what: &str, code: &'static str) -> Result<Option<u64>> {
+    let Some(e) = e else { return Ok(None) };
+    match eval(e, &[], Some(cx))?.as_i64() {
+        None => Ok(None),
+        Some(n) => u64::try_from(n).map(Some).map_err(|_| sql_err(code, format!("{what} must not be negative"))),
+    }
+}
 
 /// Wykonywane zapytanie (główne albo podzapytanie).
 pub struct Query {
@@ -438,8 +456,7 @@ pub struct Query {
 impl Query {
     pub fn new(plan: Arc<SelectPlan>) -> Query {
         let seen = plan.distinct.then(HashSet::new);
-        let (limit, offset) = (plan.limit, plan.offset);
-        Query { from: plan.from.as_ref().map(State::new), plan, started: false, collected: None, seen, limit, offset }
+        Query { from: plan.from.as_ref().map(State::new), plan, started: false, collected: None, seen, limit: None, offset: 0 }
     }
 
     /// Następny wiersz z FROM spełniający WHERE (albo już zebrany).
@@ -457,12 +474,23 @@ impl Query {
 
     fn start(&mut self, cx: &Cx) -> Result<()> {
         self.started = true;
+        self.limit = row_count(self.plan.limit.as_ref(), cx, "LIMIT", "2201W")?;
+        self.offset = row_count(self.plan.offset.as_ref(), cx, "OFFSET", "2201X")?.unwrap_or(0);
+        if self.limit == Some(0) {
+            return Ok(());
+        }
+        if let Some(from) = self.plan.from.as_ref()
+            && let Some(better) = order::reorder(from, cx)?
+        {
+            self.from = Some(State::new(&better));
+            self.plan = Arc::new(SelectPlan { from: Some(better), ..(*self.plan).clone() });
+        }
         let plan = self.plan.clone();
         if let Some(g) = &plan.group {
             self.collected = Some(self.group(g, cx)?.into_iter());
         } else if let (Some(Node { kind: NodeKind::Table(t), filter, .. }), false) = (&plan.from, plan.order.is_empty()) {
-            let (cursor, fixed, in_order) = cx.open(t, filter.as_ref())?;
-            self.from = Some(State::Table(Some(cursor)));
+            let Choice { access, fixed, in_order } = cx.choose(t, filter.as_ref())?;
+            self.from = Some(State::Table(Some(Cursor::new(t, access))));
             if in_order && key_order_suffices(t, fixed, &plan.order) {
                 return Ok(());
             }
@@ -474,11 +502,11 @@ impl Query {
     }
 
     pub fn next(&mut self, cx: &Cx) -> Result<Option<Vec<Value>>> {
-        if self.limit == Some(0) {
-            return Ok(None);
-        }
         if !self.started {
             self.start(cx)?;
+        }
+        if self.limit == Some(0) {
+            return Ok(None);
         }
         loop {
             let Some(row) = self.input(cx)? else { return Ok(None) };

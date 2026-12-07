@@ -14,6 +14,7 @@ mod expr;
 mod foreign;
 mod lexer;
 mod numeric;
+mod order;
 mod parser;
 mod plan;
 mod run;
@@ -49,13 +50,13 @@ pub(crate) struct Prepared(Arc<parser::Parsed>);
 
 impl Prepared {
     pub fn is_select(&self) -> bool {
-        matches!(self.0.stmt, ast::Statement::Select(_))
+        matches!(self.0.stmt, ast::Statement::Select(_) | ast::Statement::Explain(_))
     }
 
     /// Czy instrukcja zwraca wiersze (SELECT albo zmiana z RETURNING).
     pub fn returns_rows(&self) -> bool {
         match &self.0.stmt {
-            ast::Statement::Select(_) => true,
+            ast::Statement::Select(_) | ast::Statement::Explain(_) => true,
             ast::Statement::Insert(i) => !i.returning.is_empty(),
             ast::Statement::Update(u) => !u.returning.is_empty(),
             ast::Statement::Delete { returning, .. } => !returning.is_empty(),
@@ -96,12 +97,14 @@ impl Shared {
 
     /// SELECT bez zmian w bazie (na snapshocie).
     pub fn query<'a>(&self, source: Source<'a>, p: &Prepared, sql: &str, params: &[Value], started: Option<i64>) -> Result<Rows<'a>> {
-        let ast::Statement::Select(s) = &p.0.stmt else {
-            return Err(sql_err("25006", "cannot change data in a read-only transaction"));
-        };
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         let env = exec::Env { shared: self, params, now: &clock, private: false };
-        exec::select(source, env, s, false).map(|r| r.0).map_err(|e| e.with_char_position(sql))
+        let rows = match &p.0.stmt {
+            ast::Statement::Select(s) => exec::select(source, env, &p.0, s, false).map(|r| r.0),
+            ast::Statement::Explain(s) => exec::explain(source, env, s),
+            _ => Err(sql_err("25006", "cannot change data in a read-only transaction")),
+        };
+        rows.map_err(|e| e.with_char_position(sql))
     }
 
     /// Dowolna instrukcja w transakcji piszącej, rozpoczętej w chwili `started`
@@ -117,7 +120,7 @@ impl Shared {
     ) -> Result<(u64, Option<Rows<'static>>)> {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         let env = exec::Env { shared: self, params, now: &clock, private: w.schema_changed() };
-        let out = exec::execute(w, env, &p.0.stmt).map_err(|e| e.with_char_position(sql))?;
+        let out = exec::execute(w, env, &p.0).map_err(|e| e.with_char_position(sql))?;
         Ok((out.count, out.rows))
     }
 }

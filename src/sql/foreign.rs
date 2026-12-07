@@ -9,7 +9,7 @@ use std::sync::Arc;
 use super::ast::{Action, BinOp};
 use super::catalog::{self, ForeignKey, Table};
 use super::codec::{push_key, push_nullable};
-use super::access::uses_full_scan;
+use super::access::equality_access;
 use super::exec::{Env, default_expr, delete_rows, key_text, matching_up_to, set_detail, update_rows};
 use super::run::group_key;
 use super::expr::{Binder, Bound, Session, eval};
@@ -72,7 +72,7 @@ fn find_rows(w: &mut WriteView, t: &Arc<Table>, columns: &[usize], keys: &[&Vec<
     };
     let wanted: HashMap<Vec<u8>, &Vec<Value>> = keys.iter().map(|k| (group_key(k), *k)).collect();
     let Some(first) = keys.first() else { return Ok(Vec::new()) };
-    if uses_full_scan(t, &filter(first))? {
+    if equality_access(t, &filter(first), None)?.is_none() {
         // brak indeksu: jeden przebieg po tabeli dla wszystkich kluczy naraz
         let hit = |row: &[Value]| key_of(row, columns).is_some_and(|k| wanted.contains_key(&group_key(&k)));
         return matching_up_to(w, t, None, &hit, limit);

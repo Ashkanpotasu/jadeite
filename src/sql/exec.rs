@@ -9,9 +9,10 @@ use super::ast::*;
 use super::catalog::{self, Sequence, Table};
 use super::codec::{encode_row, index_entry, row_key};
 use super::ddl::{self, join_names};
-use super::expr::{Binder, Bound, ScopeTable, Session, Ty, assign, eval, eval_bool};
+use super::expr::{Binder, Bound, Lookup, ScopeTable, Session, Ty, assign, eval, eval_bool};
 use super::foreign::Effects;
-use super::plan::{self, bind_items};
+use super::parser::{Parsed, SharedPlan};
+use super::plan::{self, Context, bind_items};
 use super::run::{Cx, Query, project};
 use super::types::{DataType, Value};
 use crate::btree::{BTree, MAX_KEY_SIZE, Root, Source};
@@ -120,6 +121,10 @@ pub(crate) struct Env<'a> {
 }
 
 impl Env<'_> {
+    fn context<'b>(&'b self, session: &'b (dyn Lookup + 'b)) -> Context<'b> {
+        Context { session, params: self.params, reusable: false, now: self.now, outer: None }
+    }
+
     fn table<P: PageRead>(&self, p: &mut P, name: &Name) -> Result<Arc<Table>> {
         let t = self.shared.objects.table(p, self.private, &name.text)?;
         t.ok_or_else(|| sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
@@ -143,12 +148,52 @@ fn scope<'a>(visible: &'a str, table: &'a Table) -> [ScopeTable<'a>; 1] {
 
 /// `writer`: SELECT działa w transakcji piszącej, więc może używać sekwencji. Zwraca też
 /// użyte sekwencje.
-pub(crate) fn select<'a>(mut source: Source<'a>, env: Env, s: &Select, writer: bool) -> Result<(Rows<'a>, Vec<Arc<Sequence>>)> {
+pub(crate) fn select<'a>(
+    mut source: Source<'a>,
+    env: Env,
+    p: &Parsed,
+    s: &Select,
+    writer: bool,
+) -> Result<(Rows<'a>, Vec<Arc<Sequence>>)> {
+    if p.reusable && !env.private {
+        let shared = shared_plan(&mut source, env, p, s)?;
+        let running = (Cx::with_params(source, env.params), Query::new(shared.plan.clone()));
+        return Ok((Rows { columns: shared.columns.clone(), state: State::Running(Box::new(running)) }, Vec::new()));
+    }
     let session = Session::new(&mut source, &env.shared.objects, env.private, writer);
-    let (plan, columns) = plan::select(&session, env.params, env.now, None, s, &[])?;
+    let (plan, columns) = plan::select(env.context(&session), s, &[])?;
     let used = session.into_used();
     let running = (Cx::new(source), Query::new(Arc::new(plan)));
     Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)) }, used))
+}
+
+/// Plan z pamięci albo nowy, gdy zmienił się schemat lub typy parametrów.
+fn shared_plan(source: &mut Source, env: Env, p: &Parsed, s: &Select) -> Result<Arc<SharedPlan>> {
+    let schema_version = source.header().schema_version;
+    let known = p.plan.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(k) = known
+        && k.schema_version == schema_version
+        && k.types.iter().copied().eq(env.params.iter().map(Value::data_type))
+    {
+        return Ok(k);
+    }
+    let session = Session::new(source, &env.shared.objects, false, false);
+    let (plan, columns) = plan::select(Context { reusable: true, ..env.context(&session) }, s, &[])?;
+    let types = env.params.iter().map(Value::data_type).collect();
+    let new = Arc::new(SharedPlan { schema_version, types, plan: Arc::new(plan), columns: columns.into() });
+    *p.plan.write().unwrap_or_else(|e| e.into_inner()) = Some(new.clone());
+    Ok(new)
+}
+
+/// `EXPLAIN SELECT ...`: opis planu zamiast wierszy. Podzapytania, które pomagają wybrać
+/// klucz, są przy tym wykonywane.
+pub(crate) fn explain<'a>(mut source: Source<'_>, env: Env, s: &Select) -> Result<Rows<'a>> {
+    let session = Session::new(&mut source, &env.shared.objects, env.private, false);
+    let (plan, _) = plan::select(env.context(&session), s, &[])?;
+    drop(session);
+    let lines = super::order::explain(&plan, &Cx::new(source))?;
+    let columns = [ColumnInfo { name: "QUERY PLAN".into(), data_type: DataType::Text }];
+    Ok(Rows::ready(columns.into(), lines.into_iter().map(|l| vec![Value::Text(l)]).collect()))
 }
 
 // ---------------------------------------------------------------- instrukcje zmieniające
@@ -160,8 +205,8 @@ pub(crate) struct Outcome {
 }
 
 /// Wykonuje dowolną instrukcję w transakcji piszącej.
-pub(crate) fn execute(w: &mut WriteView, env: Env, stmt: &Statement) -> Result<Outcome> {
-    match stmt {
+pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome> {
+    match &p.stmt {
         Statement::Empty => {}
         Statement::CreateTable(c) => ddl::create_table(w, env, c)?,
         Statement::DropTable { names, if_exists, cascade } => ddl::drop_tables(w, names, *if_exists, *cascade)?,
@@ -184,8 +229,9 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, stmt: &Statement) -> Result<O
         Statement::Insert(i) => return insert(w, env, i),
         Statement::Update(u) => return update(w, env, u),
         Statement::Delete { table, filter, returning } => return delete(w, env, table, filter.as_ref(), returning),
+        Statement::Explain(s) => return Ok(Outcome { count: 0, rows: Some(explain(Source::Borrowed(w), env, s)?) }),
         Statement::Select(s) => {
-            let (rows, used) = select(Source::Borrowed(w), env, s, true)?;
+            let (rows, used) = select(Source::Borrowed(w), env, p, s, true)?;
             let rows = rows.into_ready()?;
             used.iter().try_for_each(|s| catalog::save_sequence(w, s))?;
             return Ok(Outcome { count: 0, rows: Some(rows) });
@@ -356,7 +402,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
     let query = match &ins.select {
         Some(s) => {
             let types: Vec<DataType> = targets.iter().map(|&c| t.columns[c].ty).collect();
-            Some(plan::select(&session, env.params, env.now, None, s, &types)?)
+            Some(plan::select(env.context(&session), s, &types)?)
         }
         None => None,
     };

@@ -578,6 +578,75 @@ impl<P: PageRead> BTree<P> {
         }
     }
 
+    /// Szacuje liczbę wpisów od `start` (włącznie) do `end`, czytając tylko strony na obu
+    /// brzegach zakresu. Zakres w jednym lub dwóch sąsiednich liściach wychodzi dokładnie.
+    pub fn estimate(&mut self, start: &[u8], end: Option<&[u8]>) -> Result<f64> {
+        let mut id = self.root();
+        if id == 0 {
+            return Ok(0.0);
+        }
+        for _ in 0..=MAX_DEPTH {
+            let buf = self.pager.read(id)?;
+            if buf[OFF_TYPE] != PageType::Internal as u8 {
+                let (from, _) = self.estimate_part(id, Some(start), 0)?;
+                let (after, _) = self.estimate_part(id, end, 0)?;
+                return Ok((from - after).max(0.0));
+            }
+            let (first, lo, n) = raw_child(buf, id, start)?;
+            let (last, hi) = match end {
+                Some(e) => {
+                    let (child, i, _) = raw_child(buf, id, e)?;
+                    (child, i)
+                }
+                None => {
+                    let l = Layout::read(buf, id, INT_HDR)?;
+                    (if n == 0 { get_u64(buf, OFF_CHILD0) } else { int_cell_at(buf, id, &l, n - 1)?.2 }, n)
+                }
+            };
+            if hi < lo {
+                return Ok(0.0); // pusty zakres
+            }
+            if lo == hi {
+                id = first;
+                continue;
+            }
+            let (right, size1) = self.estimate_part(first, Some(start), 0)?;
+            let (after, size2) = self.estimate_part(last, end, 0)?;
+            return Ok(right + (hi - lo - 1) as f64 * (size1 + size2) / 2.0 + (size2 - after).max(0.0));
+        }
+        Err(Error::Corruption("tree too deep (cycle?)".into()))
+    }
+
+    /// Poddrzewo `id`: (ile wpisów od `key` w prawo, ile wszystkich). `None` = za końcem.
+    fn estimate_part(&mut self, id: PageId, key: Option<&[u8]>, depth: usize) -> Result<(f64, f64)> {
+        if depth > MAX_DEPTH {
+            return Err(Error::Corruption("tree too deep (cycle?)".into()));
+        }
+        let buf = self.pager.read(id)?;
+        match buf[OFF_TYPE] {
+            t if t == PageType::Leaf as u8 => {
+                let l = Layout::read(buf, id, LEAF_HDR)?;
+                let at = match key {
+                    Some(k) => leaf_search(buf, id, &l, k)?.unwrap_or_else(|i| i),
+                    None => l.n,
+                };
+                Ok(((l.n - at) as f64, l.n as f64))
+            }
+            t if t == PageType::Internal as u8 => {
+                let (child, i, n) = match key {
+                    Some(k) => raw_child(buf, id, k)?,
+                    None => {
+                        let l = Layout::read(buf, id, INT_HDR)?;
+                        (if l.n == 0 { get_u64(buf, OFF_CHILD0) } else { int_cell_at(buf, id, &l, l.n - 1)?.2 }, l.n, l.n)
+                    }
+                };
+                let (part, size) = self.estimate_part(child, key, depth + 1)?;
+                Ok((part + (n - i) as f64 * size, size * (n + 1) as f64))
+            }
+            other => Err(Error::Corruption(format!("page {id}: unexpected page type {other}"))),
+        }
+    }
+
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         if self.root() == 0 {
             return Ok(None);
