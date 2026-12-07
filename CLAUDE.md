@@ -46,7 +46,7 @@ nowoczesnej bazy plikowej. Główne zastosowanie: **aplikacje Java**.
 | Typ obciążenia | **OLTP** (aplikacje: dużo małych odczytów/zapisów), docelowo hybryda z naciskiem na OLTP |
 | Rozszerzenie pliku | `.jdt` |
 | Sygnatura pliku | `b"JADEITE\0"` (8 bajtów, offset 8 w nagłówku) |
-| Zależności | Minimalne. Obecnie `crc32c` i `getrandom` (losowość z systemu: `gen_random_uuid()`, w fazie 7 szyfrowanie). Każdą nową zależność uzasadnij. **Zawsze najnowsza wersja** (sprawdź `cargo search <nazwa>`; przy dodawaniu `cargo add`, przy okazji `cargo update`). Dotyczy też Javy (faza 9). |
+| Zależności | Minimalne. Obecnie `crc32c`, `getrandom` (losowość z systemu: `gen_random_uuid()`, klucze i nonce) oraz `aes-gcm`, `argon2`, `zeroize` (szyfrowanie; kryptografii nie piszemy sami; czysty Rust, więc łatwa kompilacja na wszystkie systemy). Każdą nową zależność uzasadnij. **Zawsze najnowsza wersja** (sprawdź `cargo search <nazwa>`; przy dodawaniu `cargo add`, przy okazji `cargo update`). Dotyczy też Javy (faza 9). |
 | IDE | Rust: VS Code + rust-analyzer lub RustRover. Część Java (faza 9): IntelliJ IDEA. |
 
 Docelowy układ repozytorium (od fazy 9; teraz projekt Rust jest w katalogu głównym):
@@ -64,7 +64,7 @@ jadeite/
 4. ✅ MVCC i współbieżność (grudzień 2026) (czytelnicy nie blokują piszących)
 5. ✅ Parser SQL, katalog (schemat), executor (5a, 5b, 5c – grudzień 2026)
 6. ✅ JOIN-y i podzapytania (6a), planer kosztowy (6b), CTE, UNION, funkcje okna (6c) – grudzień 2026
-7. ⏭ Szyfrowanie (AES-256-GCM na stronę, klucz z hasła przez Argon2; szyfrowany też WAL i pliki tymczasowe) i kompresja (LZ4 / Zstd)
+7. ⏭ Szyfrowanie (✅ 7a, grudzień 2026: XAES-256-GCM na stronę, klucz z hasła przez Argon2id, szyfrowany też WAL) i kompresja dużych wartości (7b, LZ4 / Zstd)
 8. JSON z indeksowaniem, wyszukiwanie pełnotekstowe, wyszukiwanie wektorowe (HNSW), backup online, point-in-time recovery
 9. Sterownik JDBC (FFM) + tryb serwerowy (opcjonalny, jak w H2)
 
@@ -95,24 +95,28 @@ czas i awarie – jak TigerBeetle).
    - ✅ **6b+**: szybkie stronicowanie – `ORDER BY ... [DESC] LIMIT` przez klucz główny lub indeks bez
      sortowania (tylko zapytania o jedną tabelę; z JOIN-em nadal sortuje).
    - ✅ **6c**: `WITH` (CTE, też rekurencyjne), `UNION`/`INTERSECT`/`EXCEPT`, `VALUES`, funkcje okna (bez zmiany formatu).
-7. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
+7. **Faza 7** (podział zatwierdzony przez właściciela):
+   - ✅ **7a**: szyfrowanie opcjonalne, wybierane przy tworzeniu bazy; hasło chroni klucz danych, a ten dane.
+   - **7b**: kompresja, na początek tylko dużych wartości (strony przepełnienia). Nowa zależność i format 8.
+8. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
    (Arc + blokada odczytu cache + hash na każdą stronę), get 64 KiB ~4× wolniejszy (16 → 3,5 GiB/s,
    kopia każdej strony łańcucha przez cache). Pomysły: mały cache górnych poziomów drzewa per
    widok, czytanie łańcucha przepełnienia z pominięciem cache.
-8. (opcjonalnie) Iterator bez dekodowania całego liścia – pełny skan jest ~10% wolniejszy niż
+9. (opcjonalnie) Iterator bez dekodowania całego liścia – pełny skan jest ~10% wolniejszy niż
    przed slotami, bo `Node::decode` idzie przez sloty.
-9. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
+10. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–6)
+## Stan obecny (fazy 1–6, 7a)
 
 ### Moduły
 | Plik | Odpowiedzialność |
 |---|---|
 | `src/lib.rs` | Publiczne API: `Db`, `ReadTransaction`, `Transaction`, `Options`, `SyncMode` (+ re-eksport typów SQL) |
-| `src/error.rs` | `Error` (`Io`, `Corruption`, `KeyTooLarge`, `ValueTooLarge`, `Locked`, `TransactionAborted`, `Busy`, `Sql(Box<SqlError>)`), `Error::sqlstate()`, `Result` |
+| `src/error.rs` | `Error` (`Io`, `Corruption`, `KeyTooLarge`, `ValueTooLarge`, `Locked`, `TransactionAborted`, `Busy`, `PasswordRequired`, `WrongPassword`, `NotEncrypted`, `Sql(Box<SqlError>)`), `Error::sqlstate()`, `Result` |
 | `src/cache.rs` | Współdzielony cache niezmiennych wersji stron: klucz (strona, LSN), 16 części z `RwLock`, CLOCK |
 | `src/storage.rs` | Trait `Storage` (plik o dostępie swobodnym), `FileStorage` (prawdziwy plik + blokada + fsync katalogu), `sim::SimDisk` (symulowany dysk z awariami, tylko testy) |
+| `src/crypto.rs` | Szyfrowanie: XAES-256-GCM, hasło (Argon2id), blok klucza, `Layout` = postać strony na dysku |
 | `src/wal.rs` | Plik WAL: ramki z sumą łańcuchową, commit, rollback, odtwarzanie, reset po checkpoincie |
 | `src/crash_tests.rs` | Testy awarii przy każdej operacji zapisu (oba tryby `SyncMode`) + awaria w trakcie odtwarzania |
 | `src/page.rs` | Stałe stron, typy stron, CRC32C, helpery odczytu/zapisu liczb (little-endian) |
@@ -136,12 +140,12 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/format4.jdt` i `format5.jdt` = pliki zapisane przez prawdziwe wersje 4 i 5 |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–7 (7 zaszyfrowany) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
 
 ### Publiczne API
 ```rust
-Db::open(path) / Db::open_with(path, Options { cache_pages, sync, busy_timeout })
+Db::open(path) / Db::open_with(path, Options { cache_pages, sync, busy_timeout, password })
                                               // 4096 stron = 16 MiB, SyncMode::Full, 10 s
 // Db: Send + Sync, wszystkie metody przez &self – współdzielenie przez Arc<Db>
 db.put(key, value) / db.delete(key) -> bool   // autocommit: każde wywołanie = osobna transakcja
@@ -156,6 +160,7 @@ db.execute(sql, &[Value]) -> u64 / db.query(sql, &[Value]) -> Rows   // parametr
 // query przyjmuje też INSERT/UPDATE/DELETE ... RETURNING i SELECT z nextval (własna transakcja pisząca)
 tx.execute / tx.query; r.query                // Rows: iterator Result<Row>; row[0], row.get("nazwa")
                                               // Value, DataType, ColumnInfo, SqlError { code, message, detail, position }
+db.change_password("nowe")  // tylko zaszyfrowana baza; trwa tyle co otwarcie
 db.checkpoint()       // WAL -> plik bazy; w trybie Normal także punkt trwałości
 db.close()            // checkpoint ze zwróceniem błędu; Drop robi to samo, ale ignoruje błąd
 db.check_integrity()  // -> TreeStats; odpowiednik PRAGMA integrity_check
@@ -190,7 +195,7 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 6; wersje 3–5 otwierają się bez konwersji)
+### Format pliku (wersja formatu 7; wersje 3–6 otwierają się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5`). Liczby w little-endian.
@@ -206,6 +211,8 @@ drzewa indeksów. Indeks: klucz = kolumny (01 + wartość, 02 = NULL); UNIQUE be
 w wartości, pozostałe wpisy mają go na końcu klucza.
 Wersja 6 dodała: klucze obce w opisie tabeli (wersja opisu 3) i wiersze krótsze niż opis tabeli
 (sprzed `ADD COLUMN` bez wartości domyślnej; brakujące ostatnie kolumny = NULL).
+Wersja 7 dodała szyfrowanie; niezaszyfrowane pliki 6 i 7 różnią się tylko numerem. Plik zaszyfrowany: dwie kopie
+bloku klucza (po 4096 B, układ w `src/crypto.rs`), od bajtu 8192 strony po 4136 B: `[nonce 24][zaszyfrowane 4096][podpis 16]`.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -225,7 +232,7 @@ Format katalogu opisuje `sql/catalog.rs`, kluczy i wierszy – `sql/codec.rs` (t
 
 **Każda zmiana formatu = podbicie `FORMAT_VERSION` w `pager.rs` i aktualizacja tej sekcji.**
 
-### Format WAL (plik `<baza>-wal`, wersja 1)
+### Format WAL (plik `<baza>-wal`, wersja 1; w zaszyfrowanej bazie rozmiar strony = 4136)
 ```
 nagłówek (32 B): magic "JDTWAL\0\0" | 8 wersja u32 | 12 rozmiar strony u32 | 16 sól u64
                  | 24 CRC32C bajtów 0..24 | 28 zarezerwowane
@@ -333,6 +340,11 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Podzapytania**: niezależne od wiersza liczone raz (`Subquery::cache`); zależne – kolumny zewnętrzne
   stają się stałymi (`plan_for`), więc działają klucze i indeksy. W zmianach danych wszystko jest liczone
   przed pierwszym zapisem (podzapytanie widzi stan sprzed instrukcji).
+- **Szyfrowanie** (decyzje właściciela, grudzień 2026: opcjonalne, hasło chroni klucz, nie dane): kod drzewa i cache widzą
+  zwykłe strony, szyfruje dopiero `Layout` przy zapisie do WAL i odczycie. Checkpoint i odtwarzanie przepisują zaszyfrowane
+  bajty z WAL bez hasła. Blok klucza idzie przez WAL jako strona `KEY_PAGE`, więc utworzenie bazy i zmiana hasła są atomowe.
+  Każdy zapis ma nowy losowy nonce. Podpis obejmuje numer strony; **nie** wykrywa podłożenia starszej wersji tej samej strony.
+  Widać rozmiar pliku, numery zapisywanych stron w WAL. Argon2id: 64 MiB × 3 (w testach jednostkowych minimum).
 - **Zapytania złożone** to zwykły SELECT czytający z jednego węzła (`NodeKind::Set`/`Recursive`/`Cte`), więc ORDER BY i LIMIT
   nie mają osobnego kodu. Taki sam UNION lub EXCEPT w łańcuchu jest jednym płaskim węzłem; INTERSECT – zagnieżdżony.
 - **WITH**: użyte raz działa jak podzapytanie w FROM; użyte wiele razy, rekurencyjne lub z losowością jest liczone raz,
@@ -357,10 +369,11 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);
   klucz główny i indeksu
-  ≤ 512 B; indeks nieunikalny czytany iteratorem (wolny przy małych wpisach – patrz zadanie 8);
+  ≤ 512 B; indeks nieunikalny czytany iteratorem (wolny przy małych wpisach – patrz zadanie 9);
   proste zapytania ~10% wolniejsze niż w 5a (przyczyna nieustalona: nie zegar, nie rozmiar `Value`); UPDATE, DELETE z WHERE, sortowanie i `tx.query` trzymają pasujące wiersze w pamięci.
+- Istniejącej bazy nie da się zaszyfrować ani odszyfrować w miejscu ani wymienić klucza danych (planowane razem z backupem w fazie 8).
 - Jedna transakcja pisząca naraz (model A); czytelników dowolnie wielu.
-- Odczyt jednowątkowy ~15% wolniejszy niż w fazie 3, duże wartości ~4× wolniej (patrz zadanie 7).
+- Odczyt jednowątkowy ~15% wolniejszy niż w fazie 3, duże wartości ~4× wolniej (patrz zadanie 8).
 - Długo otwarty `ReadTransaction` blokuje reset WAL – plik `-wal` rośnie.
 - Duża transakcja zapisuje dane dwa razy (WAL + checkpoint); masowy insert ~25% wolniejszy niż bez WAL.
 - Plik `-wal` zostaje po zamknięciu (z samym nagłówkiem, 32 B); SQLite go usuwa.
@@ -415,7 +428,7 @@ Czwarta sesja – faza 4 (MVCC, współdzielony cache, group commit):
 | get losowy, 1 / 2 / 4 / 8 wątków | ~1 370 000 / 1 760 000 / 2 600 000 / 2 820 000 |
 | pełny skan | ~16 000 000 |
 | insert 64 KiB (1 tx + checkpoint) | ~700 MiB/s |
-| get 64 KiB | ~3,5 GiB/s (faza 3: ~16 GiB/s – patrz zadanie 7) |
+| get 64 KiB | ~3,5 GiB/s (faza 3: ~16 GiB/s – patrz zadanie 8) |
 | autocommit put, `SyncMode::Full` | ~253 |
 | autocommit put, `SyncMode::Full`, 8 wątków (group commit) | ~1 020 |
 | autocommit put, `SyncMode::Normal` | ~46 000 |
@@ -478,6 +491,19 @@ Dziesiąta sesja – faza 6c (mediana z 5, na przemian z 6b+): bez regresji (naj
 | WITH RECURSIVE (kroki/s) | ~4 050 000 |
 | `row_number()` w 100 grupach (wiersze/s) | ~1 970 000 |
 | okno przesuwne 1000 wierszy, `count` (wiersze/s) | ~1 630 000 |
+
+Jedenasta sesja – faza 7a (na przemian z 6c): bez szyfrowania bez zmian (≤ 4%). „get 64 KiB” w benchmarku czyta strony
+z pliku i trwa 0,03 s, stąd skoki 57–72 tys./s między kompilacjami; w pętli na 4 s nowa wersja jest 5% szybsza (76 → 80 tys./s,
+strona czytana od razu do `Arc`). Nie wyciągaj wniosków z tej jednej liczby.
+
+| Operacja (dane w cache systemu) | bez szyfrowania | z szyfrowaniem |
+|---|---|---|
+| insert sekwencyjny (1 tx + close) | ~2 300 000 | ~2 280 000 |
+| get spoza cache bazy | ~655 000 | ~330 000 |
+| pełny skan spoza cache bazy | ~18 700 000 | ~12 400 000 |
+| utworzenie bazy | 23 ms | 88 ms |
+
+Odczyt z cache bazy nie deszyfruje, więc kosztuje tyle samo.
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

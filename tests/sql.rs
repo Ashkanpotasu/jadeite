@@ -1103,6 +1103,36 @@ fn format_5_file_still_works() {
     db.check_integrity().unwrap();
 }
 
+/// Plik zapisany przez prawdziwą wersję z formatem 6 (fazy 5c–6).
+#[test]
+fn format_6_file_still_works() {
+    let mut db = TempDb::new();
+    db.db = None;
+    remove(&db.path);
+    std::fs::write(&db.path, include_bytes!("data/format6.jdt")).unwrap();
+    db.reopen();
+    db.check_integrity().unwrap();
+    assert_eq!(show(&db, "SELECT * FROM p JOIN c ON c.p = p.id"), "1|a|NULL|10|1; 2|b|NULL|20|2");
+    db.execute("DELETE FROM p WHERE id = 1", &[]).unwrap();
+    db.execute("CREATE INDEX ON p (v)", &[]).unwrap();
+    db.reopen();
+    assert_eq!(show(&db, "SELECT id FROM c"), "20");
+    assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
+    db.check_integrity().unwrap();
+}
+
+/// Zaszyfrowany plik w formacie 7: układ i algorytmy nie mogą się zmienić niepostrzeżenie.
+#[test]
+fn encrypted_format_7_file_still_works() {
+    let mut db = TempDb::new();
+    db.db = None;
+    remove(&db.path);
+    std::fs::write(&db.path, include_bytes!("data/format7-encrypted.jdt")).unwrap();
+    let opened = Db::open_with(&db.path, Options { password: Some("zażółć".into()), ..Options::default() }).unwrap();
+    assert_eq!(show(&opened, "SELECT * FROM t"), "1|a; 2|NULL");
+    opened.check_integrity().unwrap();
+}
+
 fn check(db: &Db, cases: &[(&str, &str)]) {
     for (sql, want) in cases {
         assert_eq!(show(db, sql), *want, "{sql}");

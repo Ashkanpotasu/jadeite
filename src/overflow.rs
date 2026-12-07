@@ -113,7 +113,7 @@ mod tests {
 
     fn new_pager() -> Pager {
         let disk = SimDisk::new(2);
-        Pager::open(disk.file(0), disk.file(1), 16, SyncMode::Normal, std::time::Duration::from_secs(1)).unwrap()
+        Pager::open(disk.file(0), disk.file(1), &crate::Options { cache_pages: 16, sync: SyncMode::Normal, ..Default::default() }).unwrap()
     }
 
     /// Zapisuje w transakcji `p` łańcuch 3 stron (2 pełne + 100 B). Zwraca (pierwsza strona, długość).

@@ -33,6 +33,7 @@
 
 mod btree;
 mod cache;
+mod crypto;
 mod error;
 mod overflow;
 mod page;
@@ -49,6 +50,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub use btree::{Iter, MAX_KEY_SIZE, MAX_VALUE_SIZE, TreeStats};
+pub use crypto::Password;
 pub use error::{Error, Result, SqlError};
 pub use page::PAGE_SIZE;
 pub use sql::{ColumnInfo, DataType, Numeric, Row, Rows, Value};
@@ -80,11 +82,21 @@ pub struct Options {
     pub sync: SyncMode,
     /// Jak długo [`Db::begin`] czeka, gdy pisze inna transakcja. Domyślnie 10 s.
     pub busy_timeout: Duration,
+    /// Hasło. Nowa baza z hasłem jest szyfrowana (plik i WAL); istniejąca zaszyfrowana bez
+    /// niego się nie otworzy. Zgubionego hasła nie da się odzyskać. Otwarcie trwa wtedy
+    /// dłużej (ok. 0,1 s) i na chwilę zajmuje 64 MiB – to celowa przeszkoda dla zgadujących.
+    ///
+    /// ```no_run
+    /// use jadeite::{Db, Options};
+    /// let db = Db::open_with("app.jdt", Options { password: Some("tajne".into()), ..Options::default() })?;
+    /// # Ok::<(), jadeite::Error>(())
+    /// ```
+    pub password: Option<Password>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { cache_pages: 4096, sync: SyncMode::Full, busy_timeout: Duration::from_secs(10) }
+        Options { cache_pages: 4096, sync: SyncMode::Full, busy_timeout: Duration::from_secs(10), password: None }
     }
 }
 
@@ -119,7 +131,7 @@ impl Db {
     }
 
     pub(crate) fn open_storage(db: Box<dyn Storage>, wal: Box<dyn Storage>, options: Options) -> Result<Db> {
-        let pager = Pager::open(db, wal, options.cache_pages, options.sync, options.busy_timeout)?;
+        let pager = Pager::open(db, wal, &options)?;
         Ok(Db { pager, sql: sql::Shared::default() })
     }
 
@@ -221,6 +233,13 @@ impl Db {
     /// do ~4 MiB) i przy zamknięciu. W trybie [`SyncMode::Normal`] to także punkt trwałości.
     pub fn checkpoint(&self) -> Result<()> {
         self.pager.checkpoint()
+    }
+
+    /// Zmienia hasło zaszyfrowanej bazy. Trwa tyle co otwarcie, niezależnie od rozmiaru bazy:
+    /// dane szyfruje osobny klucz, a hasło chroni tylko jego. Kto ma kopię pliku sprzed
+    /// zmiany i stare hasło, nadal odczyta tę kopię (i zna klucz danych).
+    pub fn change_password(&self, new: impl Into<Password>) -> Result<()> {
+        self.pager.change_password(&new.into())
     }
 
     /// Zamyka bazę (z checkpointem), zwracając ewentualny błąd zapisu

@@ -1,11 +1,11 @@
 # Jadeite
 
 Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
-z dostępem z Javy (JDBC). Stan: **6 z 9 faz gotowych** – tabele, indeksy, klucze obce i SQL w dialekcie PostgreSQL
+z dostępem z Javy (JDBC). Stan: **6 z 9 faz gotowych**, siódma w toku (szyfrowanie gotowe) – tabele, indeksy, klucze obce i SQL w dialekcie PostgreSQL
 na transakcyjnym, wielowątkowym silniku z WAL i MVCC.
 
 ```bash
-cargo test --release                      # 76 testów (w tym setki symulowanych awarii)
+cargo test --release                      # 85 testów (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
 ```
 
@@ -49,6 +49,18 @@ for item in r.prefix(b"user:") {
 }
 ```
 
+## Przykład: zaszyfrowana baza
+
+```rust
+use jadeite::{Db, Options};
+
+let options = Options { password: Some("tajne".into()), ..Options::default() };
+let db = Db::open_with("app.jdt", options)?; // nowa baza z hasłem = zaszyfrowany plik i WAL
+db.change_password("nowe")?;                 // ułamek sekundy, niezależnie od rozmiaru bazy
+```
+
+Zgubionego hasła nie da się odzyskać.
+
 ## Co już działa
 
 | Obszar | Szczegóły |
@@ -64,6 +76,7 @@ for item in r.prefix(b"user:") {
 | Miejsce na dysku | puste strony wracają na listę wolnych i są używane ponownie; zwolnione strony są zerowane |
 | Transakcje | ACID: `begin()/commit()/rollback()`, autocommit; WAL z odtwarzaniem po awarii; tryby trwałości `Full` (fsync przy commicie) i `Normal` |
 | Współbieżność | MVCC: czytelnicy widzą spójny snapshot i nie blokują pisarza (ani on ich); jeden pisarz naraz; group commit (wspólny fsync dla commitów z wielu wątków) |
+| Szyfrowanie | opcjonalne, plik i WAL: XAES-256-GCM (AES-256-GCM z 24-bajtowym nonce) na każdej stronie, wykrywa zmienione i zamienione strony; klucz chroniony hasłem przez Argon2id |
 | Testy awarii | symulowany dysk, awaria przy każdej operacji zapisu (także w trakcie odtwarzania), rozdarte i zgubione zapisy |
 | Bezpieczeństwo | blokada pliku na wyłączność, dekodowanie stron odporne na uszkodzenia (błąd, nigdy panika), `check_integrity()` |
 
@@ -79,6 +92,7 @@ for item in r.prefix(b"user:") {
 | autocommit, `SyncMode::Full` (fsync przy każdym commicie) | ~250 |
 | autocommit, `SyncMode::Full`, 8 wątków (group commit) | ~1 000 |
 | autocommit, `SyncMode::Normal` | ~46 000 |
+| odczyt strony spoza cache: zwykła / zaszyfrowana baza | ~655 000 / ~330 000 |
 | SQL: INSERT (1 transakcja) | ~1 240 000 |
 | SQL: INSERT z `IDENTITY` i losowym `UNIQUE` (1 transakcja) | ~930 000 |
 | SQL: SELECT po kluczu głównym | ~1 050 000 |
@@ -95,6 +109,7 @@ for item in r.prefix(b"user:") {
 
 - SQL bez `NATURAL`/`LATERAL`, `WITH` ze zmianą danych, ramek okien `RANGE n` i `GROUPS`, `UPDATE ... FROM`, `TRUNCATE` i widoków; kluczy obcych nie można odroczyć (`DEFERRABLE`); klucz indeksu ≤ 512 B.
 - Strefa czasowa zawsze UTC, daty tylko w formacie ISO, brak `INTERVAL`; `NUMERIC` bez `NaN` i nieskończoności. Nieobsługiwana składnia PostgreSQL daje błąd `0A000`.
+- Szyfrowanie wybiera się przy tworzeniu bazy; istniejącej nie da się jeszcze zaszyfrować. Podpis stron nie wykrywa podłożenia starszej wersji tej samej strony.
 - Jedna transakcja pisząca naraz (czytelników dowolnie wielu); współbieżni pisarze – później.
 - `SyncMode::Full` na macOS: ~250 commitów/s z jednego wątku (koszt prawdziwego fsync); wiele wątków dzieli fsync.
 - Odczyt z jednego wątku ~15% wolniejszy niż w fazie 3 (koszt współdzielonego cache), duże wartości czytane ~4× wolniej.
@@ -109,6 +124,6 @@ for item in r.prefix(b"user:") {
 4. ✅ MVCC i współbieżność
 5. ✅ Parser SQL, katalog, executor, klucze obce, `ALTER TABLE`, `information_schema`
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
-7. Szyfrowanie (AES-256-GCM per strona, Argon2) i kompresja
+7. Szyfrowanie (✅ 7a), kompresja dużych wartości (7b)
 8. JSON, wyszukiwanie pełnotekstowe i wektorowe, backup online
 9. Sterownik JDBC (Java FFM API) + natywne biblioteki w JAR dla Linux/macOS/Windows

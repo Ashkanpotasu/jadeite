@@ -19,6 +19,11 @@ pub enum Error {
     TransactionAborted,
     /// Inna transakcja pisze dłużej niż `busy_timeout` – nie udało się rozpocząć zapisu.
     Busy,
+    /// Baza jest zaszyfrowana, a nie podano hasła (albo nowe hasło jest puste).
+    PasswordRequired,
+    WrongPassword,
+    /// Podano hasło, ale baza nie jest zaszyfrowana. Szyfrowanie wybiera się przy tworzeniu bazy.
+    NotEncrypted,
     /// Błąd SQL: składnia, nieznana tabela, naruszone ograniczenie itd.
     Sql(Box<SqlError>),
 }
@@ -57,6 +62,8 @@ impl Error {
             Error::Locked => "55006",
             Error::TransactionAborted => "25P02",
             Error::Busy => "55P03",
+            Error::PasswordRequired | Error::WrongPassword => "28P01",
+            Error::NotEncrypted => "55000",
         }
     }
 
@@ -91,6 +98,9 @@ impl fmt::Display for Error {
             Error::Locked => write!(f, "database file is locked by another instance"),
             Error::TransactionAborted => write!(f, "transaction was aborted after an earlier error"),
             Error::Busy => write!(f, "database is busy: another write transaction did not finish in time"),
+            Error::PasswordRequired => write!(f, "database encryption requires a non-empty password"),
+            Error::WrongPassword => write!(f, "wrong database password"),
+            Error::NotEncrypted => write!(f, "a password was given, but the database is not encrypted"),
             Error::Sql(e) => {
                 write!(f, "{} (SQLSTATE {})", e.message, e.code)?;
                 e.detail.as_ref().map_or(Ok(()), |d| write!(f, ": {d}"))

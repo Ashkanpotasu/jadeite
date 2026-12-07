@@ -764,3 +764,125 @@ fn group_commit_from_many_threads_is_durable() {
     assert_eq!(db.iter().count(), 8 * 25);
     db.check_integrity().unwrap();
 }
+
+fn with_password(p: &str) -> Options {
+    Options { password: Some(p.into()), ..small_cache() }
+}
+
+#[test]
+fn encrypted_database_hides_data_and_checks_password() {
+    let t = TempPath::new("encrypted");
+    let secret = b"bardzo-tajna-wartosc";
+    let big = pattern(50_000, 3);
+    let db = Db::open_with(&t.0, with_password("pierwsze")).unwrap();
+    for i in 0..300u32 {
+        db.put(&[b"tajny-klucz".as_slice(), &i.to_be_bytes()].concat(), secret).unwrap();
+    }
+    db.put(b"big", &big).unwrap();
+    db.execute("CREATE TABLE tajna_tabela (id INT PRIMARY KEY, v TEXT)", &[]).unwrap();
+    let hidden = || {
+        for p in [&t.0, &t.wal()] {
+            let file = std::fs::read(p).unwrap();
+            for text in [secret.as_slice(), b"tajny-klucz", b"tajna_tabela", &big[100..120]] {
+                assert!(!file.windows(text.len()).any(|w| w == text), "plain text in {p:?}");
+            }
+        }
+    };
+    hidden(); // dane są jeszcze częściowo w WAL
+    db.check_integrity().unwrap();
+    db.close().unwrap();
+    hidden();
+
+    let error = |o: Options| match Db::open_with(&t.0, o) {
+        Err(e) => e.to_string(),
+        Ok(_) => "ok".into(),
+    };
+    assert_eq!(error(small_cache()), Error::PasswordRequired.to_string());
+    assert_eq!(error(with_password("")), Error::PasswordRequired.to_string());
+    assert_eq!(error(with_password("drugie")), Error::WrongPassword.to_string());
+    let db = Db::open_with(&t.0, with_password("pierwsze")).unwrap();
+    assert!(matches!(db.change_password(""), Err(Error::PasswordRequired)));
+    // stary blok klucza znika z pliku od razu, nawet gdy otwarty czytelnik wstrzymuje checkpoint
+    let old = std::fs::read(&t.0).unwrap()[..8192].to_vec();
+    let reader = db.read();
+    db.put(b"after", b"0").unwrap();
+    db.change_password("drugie").unwrap();
+    let new = std::fs::read(&t.0).unwrap()[..8192].to_vec();
+    assert!(old[..4096] != new[..4096] && old[4096..] != new[4096..]);
+    assert_eq!(reader.get(b"after").unwrap(), None);
+    drop(reader);
+    db.put(b"after", b"1").unwrap();
+    drop(db);
+    assert_eq!(error(with_password("pierwsze")), Error::WrongPassword.to_string());
+
+    // uszkodzona pierwsza kopia bloku klucza naprawia się z drugiej, a potem druga z pierwszej
+    for at in [100, 4096 + 100] {
+        let mut file = std::fs::read(&t.0).unwrap();
+        file[at] ^= 1;
+        std::fs::write(&t.0, &file).unwrap();
+        let db = Db::open_with(&t.0, with_password("drugie")).unwrap();
+        assert_eq!(db.get(b"big").unwrap().as_ref(), Some(&big));
+        assert_eq!(db.get(b"after").unwrap(), Some(b"1".to_vec()));
+        drop(db);
+    }
+    let file = std::fs::read(&t.0).unwrap();
+    assert_eq!(file[..4096], file[4096..8192]);
+    assert!(!format!("{:?}", with_password("drugie")).contains("drugie"));
+}
+
+#[test]
+fn encrypted_pages_detect_tampering() {
+    let t = TempPath::new("tamper");
+    let db = Db::open_with(&t.0, with_password("x")).unwrap();
+    for i in 0..500u32 {
+        db.put(&i.to_be_bytes(), &[7; 100]).unwrap();
+    }
+    db.close().unwrap();
+    let good = std::fs::read(&t.0).unwrap();
+    let (start, len) = (8192, 4136);
+    let pages = (good.len() - start) / len;
+    assert!(pages > 5 && (good.len() - start).is_multiple_of(len));
+    let check = |file: &[u8]| {
+        std::fs::write(&t.0, file).unwrap();
+        Db::open_with(&t.0, with_password("x")).and_then(|db| db.check_integrity().map(drop))
+    };
+    check(&good).unwrap();
+    for (page, at) in [(0, 30), (1, 0), (2, 23), (3, 2000), (4, 4130)] {
+        let mut bad = good.clone();
+        bad[start + page * len + at] ^= 1;
+        // odrzuca podpis, a nie dopiero suma kontrolna po odszyfrowaniu
+        assert!(matches!(check(&bad), Err(Error::Corruption(m)) if m.contains("was modified")), "page {page}, byte {at}");
+    }
+    // dwie poprawne strony zamienione miejscami
+    let mut bad = good.clone();
+    let (a, b) = (start + 2 * len, start + 3 * len);
+    bad[a..a + len].copy_from_slice(&good[b..b + len]);
+    bad[b..b + len].copy_from_slice(&good[a..a + len]);
+    assert!(matches!(check(&bad), Err(Error::Corruption(_))));
+    // obcięty plik i obie kopie bloku klucza uszkodzone
+    for cut in [good.len() - 1, start + 10, start, 5000, 4096, 100] {
+        assert!(matches!(check(&good[..cut]), Err(Error::Corruption(_) | Error::Io(_))), "cut at {cut}");
+    }
+    let mut bad = good.clone();
+    (bad[50], bad[4096 + 50]) = (!bad[50], !bad[4096 + 50]);
+    assert!(matches!(check(&bad), Err(Error::Corruption(_))));
+}
+
+#[test]
+fn plain_database_rejects_password_and_foreign_wal() {
+    let t = TempPath::new("plain-pw");
+    let db = Db::open_with(&t.0, small_cache()).unwrap();
+    db.put(b"k", b"v").unwrap();
+    assert!(matches!(db.change_password("x"), Err(Error::NotEncrypted)));
+    db.close().unwrap();
+    assert!(matches!(Db::open_with(&t.0, with_password("x")), Err(Error::NotEncrypted)));
+    // WAL zaszyfrowanej bazy z niezapisanymi jeszcze transakcjami
+    let other = TempPath::new("foreign-wal");
+    let db = Db::open_with(&other.0, with_password("x")).unwrap();
+    db.put(b"k", b"other").unwrap();
+    std::fs::copy(other.wal(), t.wal()).unwrap();
+    assert!(matches!(Db::open_with(&t.0, small_cache()), Err(Error::Corruption(_))));
+    drop(db);
+    std::fs::remove_file(t.wal()).unwrap();
+    assert_eq!(Db::open(&t.0).unwrap().get(b"k").unwrap(), Some(b"v".to_vec()));
+}

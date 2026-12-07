@@ -44,19 +44,21 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use crate::SyncMode;
+use crate::{Options, SyncMode};
 use crate::cache::{PageCache, lock};
+use crate::crypto::{self, Cipher, KEY_PAGE, Layout, Password};
 use crate::error::{Error, Result};
 use crate::page::*;
 use crate::storage::Storage;
-use crate::wal::{self, FrameRef, WalWriter};
+use crate::wal::{FRAME_HDR, FrameRef, WalWriter};
 
-const MAGIC: &[u8; 8] = b"JADEITE\0";
-const FORMAT_VERSION: u32 = 6;
+pub const MAGIC: &[u8; 8] = b"JADEITE\0";
+pub const FORMAT_VERSION: u32 = 7;
 /// Najstarsza wersja, którą umiemy otworzyć. Wersja 3 nie miała katalogu SQL, a jego pola
 /// w nagłówku były zerami (= „brak tabel”), więc plik nie wymaga przebudowy: pierwszy
 /// zapis nagłówka podbija numer wersji. Wersja 4 miała prostsze opisy tabel w katalogu
 /// (bez indeksów, CHECK i IDENTITY), a 5 nie miała kluczy obcych – czytamy je dalej.
+/// Wersja 7 dodała szyfrowanie; niezaszyfrowane pliki 6 i 7 różnią się tylko numerem.
 const MIN_FORMAT_VERSION: u32 = 3;
 /// Checkpoint, gdy od poprzedniego przybyło tyle zatwierdzonych ramek (~4 MiB).
 const CHECKPOINT_FRAMES: u64 = 1000;
@@ -121,6 +123,30 @@ impl Header {
         }
         Ok(h)
     }
+}
+
+/// Czyta do `buf` blok klucza – pierwszą kopię, a gdy jest uszkodzona, drugą.
+fn read_key_block(db: &dyn Storage, buf: &mut PageBuf) -> Result<bool> {
+    let copies = (db.size()? / PAGE_SIZE as u64).min(2);
+    for i in 0..copies {
+        db.read_at(buf, i * PAGE_SIZE as u64)?;
+        if crypto::is_key_block(buf) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Rozmiar strony na dysku, jeśli początek pliku bazy pozwala go ustalić.
+fn known_page_len(db: &dyn Storage, buf: &mut PageBuf) -> Result<Option<usize>> {
+    if read_key_block(db, buf)? {
+        return Ok(Some(crypto::SEALED_PAGE));
+    }
+    if db.size()? < PAGE_SIZE as u64 {
+        return Ok(None);
+    }
+    db.read_at(buf, 0)?;
+    Ok((&buf[8..16] == MAGIC && buf[OFF_TYPE] == PageType::Header as u8 && verify(buf, 0)).then_some(PAGE_SIZE))
 }
 
 /// Odczyt stron (w Javie: interfejs). Implementują go widok czytelnika i widok pisarza,
@@ -260,6 +286,7 @@ struct SyncState {
 pub(crate) struct Pager {
     db: Box<dyn Storage>,
     wal: Box<dyn Storage>,
+    layout: Layout,
     sync: SyncMode,
     busy_timeout: Duration,
     /// Ile prywatnych stron może mieć transakcja, zanim nadmiar trafi do WAL.
@@ -281,16 +308,17 @@ pub(crate) struct Pager {
 impl Pager {
     /// Otwiera bazę: kopiuje zatwierdzone transakcje z WAL do pliku bazy (odtwarzanie po
     /// awarii) i czyści WAL.
-    pub fn open(
-        db: Box<dyn Storage>,
-        wal: Box<dyn Storage>,
-        cache_pages: usize,
-        sync: SyncMode,
-        busy_timeout: Duration,
-    ) -> Result<Pager> {
+    pub fn open(db: Box<dyn Storage>, wal: Box<dyn Storage>, options: &Options) -> Result<Pager> {
         let (mut writer, recovered) = WalWriter::open(&*wal)?;
         let mut buf = Box::new([0u8; PAGE_SIZE]);
         if !recovered.is_empty() {
+            // Cudzy WAL obok pliku bazy zniszczyłby ją, więc rodzaj stron musi się zgadzać.
+            // (Nie da się go ustalić, gdy awaria przerwała zapis pierwszych bajtów pliku.)
+            if let Some(len) = known_page_len(&*db, &mut buf)?
+                && len != writer.page_len()
+            {
+                return Err(Error::Corruption("the WAL file belongs to a different database".into()));
+            }
             // WAL musi być trwały, zanim zaczniemy zmieniać plik bazy (inaczej po kolejnej
             // awarii plik bazy byłby częściowo nowy, a WAL – źródło reszty zmian – mógłby zniknąć).
             wal.sync()?;
@@ -300,37 +328,64 @@ impl Pager {
             }
             let mut pages: Vec<_> = latest.into_iter().collect();
             pages.sort_unstable();
+            let mut raw = vec![0u8; writer.page_len()];
             for (page, off) in pages {
-                wal::read_page(&*wal, off, &mut buf)?;
-                db.write_at(&buf[..], page * PAGE_SIZE as u64)?;
+                // postać dyskowa jest w WAL i w pliku bazy ta sama – hasło nie jest tu potrzebne
+                wal.read_at(&mut raw, off + FRAME_HDR as u64)?;
+                crypto::write_raw(&*db, page, &raw)?;
             }
             db.sync()?;
             writer.reset(&*wal)?;
         }
 
         let db_len = db.size()?;
-        let fresh = if db_len == 0 {
-            true // nowa baza (albo awaria przed pierwszym commitem – też nic w niej nie ma)
-        } else if db_len < PAGE_SIZE as u64 {
+        let fresh = db_len == 0; // nowa baza (albo awaria przed pierwszym commitem – też nic w niej nie ma)
+        if !fresh && db_len < PAGE_SIZE as u64 {
             return Err(Error::Corruption("file too short to be a database".into()));
+        }
+        let password = options.password.as_ref();
+        let mut key_block = None;
+        let layout = if fresh {
+            match password {
+                Some(p) => {
+                    let cipher = Cipher::generate()?;
+                    key_block = Some(cipher.key_block(p)?);
+                    Layout::Encrypted(Box::new(cipher))
+                }
+                None => Layout::Plain,
+            }
+        } else if read_key_block(&*db, &mut buf)? {
+            let cipher = Cipher::unlock(&buf, password)?;
+            crypto::repair_key_blocks(&*db, &buf)?;
+            Layout::Encrypted(Box::new(cipher))
         } else {
-            db.read_at(&mut buf[..], 0)?;
-            false
+            Layout::Plain
         };
-        let header = if fresh { Header::new() } else { Header::decode(&buf)? };
-        if !fresh && header.page_count.saturating_mul(PAGE_SIZE as u64) > db_len {
+        let header = if fresh {
+            Header::new()
+        } else {
+            layout.read(&*db, crypto::page_offset(layout.page_len(), 0), 0, &mut buf)?;
+            let header = Header::decode(&buf)?;
+            if matches!(layout, Layout::Plain) && password.is_some() {
+                return Err(Error::NotEncrypted);
+            }
+            header
+        };
+        if !fresh && crypto::page_offset(layout.page_len(), header.page_count) > db_len {
             return Err(Error::Corruption(format!(
                 "header claims {} pages but file has {db_len} bytes",
                 header.page_count
             )));
         }
+        writer.set_page_len(&*wal, layout.page_len())?;
 
-        let cache_pages = cache_pages.max(8);
+        let cache_pages = options.cache_pages.max(8);
         let pager = Pager {
             db,
             wal,
-            sync,
-            busy_timeout,
+            layout,
+            sync: options.sync,
+            busy_timeout: options.busy_timeout,
             dirty_limit: cache_pages,
             cache: PageCache::new(cache_pages),
             versions: RwLock::new(Versions::default()),
@@ -352,7 +407,11 @@ impl Pager {
         };
         if fresh {
             // Nagłówek nowej bazy też idzie przez WAL – utworzenie jest atomowe.
+            // Blok klucza jest w tej samej transakcji: albo jest cała zaszyfrowana baza, albo nic.
             let mut w = pager.begin()?;
+            if let Some(block) = key_block {
+                w.dirty.insert(KEY_PAGE, block);
+            }
             w.header_dirty = true;
             w.commit()?;
             pager.checkpoint()?;
@@ -409,29 +468,31 @@ impl Pager {
         if let Some(p) = self.cache.get((id, vlsn)) {
             return Ok(p);
         }
-        let mut buf = Box::new([0u8; PAGE_SIZE]);
         // Czytamy pod blokadą odczytu indeksu: reset WAL (pod blokadą zapisu) nie może
         // w tym czasie nadpisać ramki.
-        wal::read_page(&*self.wal, off, &mut buf)?;
+        let page = self.load(&*self.wal, off + FRAME_HDR as u64, id)?;
         drop(v);
-        self.finish_load(id, vlsn, buf)
+        self.cache.insert((id, vlsn), page.clone());
+        Ok(page)
     }
 
     fn load_from_db(&self, id: PageId) -> Result<Arc<PageBuf>> {
         if let Some(p) = self.cache.get((id, 0)) {
             return Ok(p);
         }
-        let mut buf = Box::new([0u8; PAGE_SIZE]);
-        self.db.read_at(&mut buf[..], id * PAGE_SIZE as u64)?;
-        self.finish_load(id, 0, buf)
+        let page = self.load(&*self.db, crypto::page_offset(self.layout.page_len(), id), id)?;
+        self.cache.insert((id, 0), page.clone());
+        Ok(page)
     }
 
-    fn finish_load(&self, id: PageId, vlsn: u64, buf: Box<PageBuf>) -> Result<Arc<PageBuf>> {
-        if !verify(&buf, id) {
+    /// Czyta i sprawdza stronę – od razu do `Arc`, bez kopiowania gotowej strony.
+    fn load(&self, file: &dyn Storage, off: u64, id: PageId) -> Result<Arc<PageBuf>> {
+        let mut page = Arc::new([0u8; PAGE_SIZE]);
+        let buf = Arc::get_mut(&mut page).expect("not shared yet");
+        self.layout.read(file, off, id, buf)?;
+        if !verify(buf, id) {
             return Err(Error::Corruption(format!("checksum mismatch on page {id}")));
         }
-        let page: Arc<PageBuf> = Arc::from(buf);
-        self.cache.insert((id, vlsn), page.clone());
         Ok(page)
     }
 
@@ -532,6 +593,16 @@ impl Pager {
         }
     }
 
+    /// Zapisuje nowy blok klucza zwykłym commitem, a potem przenosi go do pliku bazy.
+    pub fn change_password(&self, new: &Password) -> Result<()> {
+        let Layout::Encrypted(cipher) = &self.layout else { return Err(Error::NotEncrypted) };
+        let block = cipher.key_block(new)?; // wolne, więc przed zajęciem pisarza
+        let mut w = self.begin()?;
+        w.dirty.insert(KEY_PAGE, block);
+        w.commit()?;
+        self.checkpoint()
+    }
+
     /// Jawny checkpoint (czeka na pisarza jak `begin`).
     pub fn checkpoint(&self) -> Result<()> {
         let mut w = self.begin()?;
@@ -573,6 +644,8 @@ impl Pager {
             let mut todo = Vec::new();
             let mut complete = true;
             for (&id, vers) in &v.pages {
+                // bloku klucza nie widzi żaden czytelnik, więc na żadnego nie czeka
+                let limit = if id == KEY_PAGE { u64::MAX } else { limit };
                 complete &= vers.last().is_some_and(|&(l, _)| l <= limit);
                 if let Some((lsn, off)) = v.lookup(id, limit)
                     && lsn > st.checkpointed_lsn
@@ -584,13 +657,15 @@ impl Pager {
         };
         // 3. Kopiowanie do pliku bazy (kolejno po numerach stron), potem fsync bazy.
         todo.sort_unstable();
-        let mut buf = Box::new([0u8; PAGE_SIZE]);
+        let mut raw = vec![0u8; self.layout.page_len()];
         for (id, lsn, off) in todo {
-            match self.cache.get((id, lsn)) {
-                Some(page) => self.db.write_at(&page[..], id * PAGE_SIZE as u64)?,
+            // zaszyfrowana strona jest przepisywana wprost z WAL, bez ponownego szyfrowania
+            let cached = if matches!(self.layout, Layout::Plain) { self.cache.get((id, lsn)) } else { None };
+            match cached {
+                Some(page) => crypto::write_raw(&*self.db, id, &page[..])?,
                 None => {
-                    wal::read_page(&*self.wal, off, &mut buf)?;
-                    self.db.write_at(&buf[..], id * PAGE_SIZE as u64)?;
+                    self.wal.read_at(&mut raw, off + FRAME_HDR as u64)?;
+                    crypto::write_raw(&*self.db, id, &raw)?;
                 }
             }
             self.cache.remove((id, 0)); // stara wersja z pliku bazy jest nieaktualna
@@ -706,7 +781,7 @@ impl WriteView<'_> {
         }
         let refs: Vec<(PageId, &PageBuf)> = pages.iter().map(|(id, b)| (*id, &**b)).collect();
         let wal = &*self.pager.wal;
-        self.st.as_mut().expect("active").wal.append(wal, &refs, false)?;
+        self.st.as_mut().expect("active").wal.append(wal, &self.pager.layout, &refs, false)?;
         Ok(())
     }
 
@@ -763,7 +838,7 @@ impl WriteView<'_> {
         if with_header {
             refs.push((0, &header_buf));
         }
-        let frames = st.wal.append(&*pager.wal, &refs, true)?;
+        let frames = st.wal.append(&*pager.wal, &pager.layout, &refs, true)?;
         let commit_lsn = frames.last().expect("commit has frames").lsn;
         pager.publish(&frames);
         // Zatwierdzone strony od razu do cache (bez ponownego czytania z WAL).
@@ -801,7 +876,7 @@ impl PageRead for WriteView<'_> {
         if let Some(f) = self.st().wal.pending.get(&id).copied() {
             // Strona tej transakcji wypchnięta wcześniej do WAL – wraca do prywatnych.
             let mut buf = Box::new([0u8; PAGE_SIZE]);
-            wal::read_page(&*self.pager.wal, f.off, &mut buf)?;
+            self.pager.layout.read(&*self.pager.wal, f.off + FRAME_HDR as u64, id, &mut buf)?;
             if !verify(&buf, id) {
                 return Err(Error::Corruption(format!("checksum mismatch on page {id}")));
             }

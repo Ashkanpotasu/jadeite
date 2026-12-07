@@ -28,8 +28,13 @@ impl Rng {
 }
 
 fn open(disk: &SimDisk, sync: SyncMode) -> crate::Result<Db> {
+    open_with(disk, sync, None)
+}
+
+fn open_with(disk: &SimDisk, sync: SyncMode, password: Option<&str>) -> crate::Result<Db> {
     // mały cache: duże transakcje wypychają niezatwierdzone strony do WAL
-    Db::open_storage(disk.file(0), disk.file(1), Options { cache_pages: 8, sync, ..Options::default() })
+    let password = password.map(Into::into);
+    Db::open_storage(disk.file(0), disk.file(1), Options { cache_pages: 8, sync, password, ..Options::default() })
 }
 
 /// Historia: stany po kolejnych udanych commitach i stan commitu, który był w toku.
@@ -40,9 +45,9 @@ struct History {
 }
 
 /// Zawsze ten sam ciąg operacji (stałe ziarno). Kończy się błędem, gdy dysk „padnie”.
-fn workload(disk: &SimDisk, sync: SyncMode, h: &mut History) -> crate::Result<()> {
+fn workload(disk: &SimDisk, open: &dyn Fn(&SimDisk) -> crate::Result<Db>, h: &mut History) -> crate::Result<()> {
     let mut rng = Rng(0x5EED);
-    let db = open(disk, sync)?;
+    let db = open(disk)?;
     let mut model = Model::new();
     // Czytelnik ze starym snapshotem, trzymany przez kilka checkpointów: checkpoint nie może
     // nadpisać stron, które on widzi, ani wyczyścić WAL, dopóki czytelnik żyje.
@@ -90,15 +95,16 @@ fn contents(db: &Db) -> Model {
     db.iter().map(|r| r.unwrap()).collect()
 }
 
-fn crash_at_every_write(sync: SyncMode) {
+fn crash_at_every_write(sync: SyncMode, password: Option<&str>) {
+    let open = |disk: &SimDisk| open_with(disk, sync, password);
     // Przebieg bez awarii: ile operacji zapisu robi cały scenariusz?
     let disk = SimDisk::new(2);
     let mut full = History::default();
-    workload(&disk, sync, &mut full).unwrap();
+    workload(&disk, &open, &mut full).unwrap();
     let total = disk.ops();
     assert!(total > 100, "scenario too small: {total} writes");
     eprintln!("{sync:?}: {total} crash points");
-    let reopened = open(&disk, sync).unwrap();
+    let reopened = open(&disk).unwrap();
     assert_eq!(contents(&reopened), *full.committed.last().unwrap());
     drop(reopened);
 
@@ -106,17 +112,17 @@ fn crash_at_every_write(sync: SyncMode) {
         let disk = SimDisk::new(2);
         let mut h = History { committed: vec![Model::new()], in_flight: None };
         disk.crash_after(n);
-        assert!(workload(&disk, sync, &mut h).is_err(), "crash point {n} not reached");
+        assert!(workload(&disk, &open, &mut h).is_err(), "crash point {n} not reached");
         disk.crash(n);
 
         // Druga awaria w trakcie odtwarzania (w co trzecim przypadku).
         if n % 3 == 0 {
             disk.crash_after(1 + n % 7);
-            let _ = open(&disk, sync);
+            let _ = open(&disk);
             disk.crash(n.wrapping_mul(31));
         }
 
-        let db = open(&disk, sync).unwrap_or_else(|e| panic!("crash point {n}: reopen failed: {e}"));
+        let db = open(&disk).unwrap_or_else(|e| panic!("crash point {n}: reopen failed: {e}"));
         db.check_integrity().unwrap_or_else(|e| panic!("crash point {n}: integrity: {e}"));
         let state = contents(&db);
         let ok = match sync {
@@ -130,7 +136,7 @@ fn crash_at_every_write(sync: SyncMode) {
         // Baza po odtworzeniu działa normalnie.
         db.put(b"after-crash", b"ok").unwrap();
         db.close().unwrap();
-        let db = open(&disk, sync).unwrap();
+        let db = open(&disk).unwrap();
         assert_eq!(db.get(b"after-crash").unwrap(), Some(b"ok".to_vec()));
         db.check_integrity().unwrap();
     }
@@ -138,12 +144,58 @@ fn crash_at_every_write(sync: SyncMode) {
 
 #[test]
 fn crash_at_every_write_full_sync() {
-    crash_at_every_write(SyncMode::Full);
+    crash_at_every_write(SyncMode::Full, None);
 }
 
 #[test]
 fn crash_at_every_write_normal_sync() {
-    crash_at_every_write(SyncMode::Normal);
+    crash_at_every_write(SyncMode::Normal, None);
+}
+
+#[test]
+fn crash_at_every_write_encrypted() {
+    crash_at_every_write(SyncMode::Full, Some("tajne"));
+    crash_at_every_write(SyncMode::Normal, Some("tajne"));
+}
+
+/// Awaria w dowolnej chwili zmiany hasła: działa dokładnie jedno z haseł, a dane są całe.
+#[test]
+fn password_change_is_atomic_at_every_crash_point() {
+    let sync = SyncMode::Full;
+    let mut seen = [0, 0];
+    for seed in 1..8 {
+        for n in 1.. {
+            let disk = SimDisk::new(2);
+            let db = open_with(&disk, sync, Some("old")).unwrap();
+            db.put(b"a", b"1").unwrap();
+            // czytelnik wstrzymuje zwykły checkpoint, ale nie zapis bloku klucza
+            let reader = (n % 2 == 0).then(|| db.read());
+            db.put(b"a", b"2").unwrap();
+            disk.crash_after(n);
+            let finished = db.change_password("new").is_ok();
+            drop(reader);
+            drop(db);
+            disk.crash(n * 100 + seed);
+            let works = ["old", "new"].map(|p| match open_with(&disk, sync, Some(p)) {
+                Ok(db) => {
+                    assert_eq!(db.get(b"a").unwrap(), Some(b"2".to_vec()));
+                    db.check_integrity().unwrap();
+                    true
+                }
+                Err(e) => {
+                    assert!(matches!(e, crate::Error::WrongPassword), "crash point {n}: {e}");
+                    false
+                }
+            });
+            assert!(works[0] != works[1], "crash point {n}: {works:?}");
+            assert!(works[1] || !finished, "crash point {n}: old password after a finished change");
+            seen[usize::from(works[1])] += 1;
+            if finished {
+                break;
+            }
+        }
+    }
+    assert!(seen[0] > 5 && seen[1] > 5, "{seen:?}");
 }
 
 /// Jedna instrukcja SQL = jedna transakcja; tabele rosną (podział stałego korzenia), maleją,

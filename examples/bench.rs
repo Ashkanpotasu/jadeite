@@ -165,6 +165,33 @@ fn main() -> jadeite::Result<()> {
     drop(db);
     remove(&p);
 
+    // Szyfrowanie: zapis i odczyt stron spoza cache (cache 1 MiB, więc prawie każdy get czyta plik)
+    for (name, password) in [("bez szyfrowania", None), ("z szyfrowaniem", Some("tajne".into()))] {
+        let p = fresh("jadeite-bench-enc.jdt");
+        let t = Instant::now();
+        let db = Db::open_with(&p, Options { password: password.clone(), ..opts.clone() })?;
+        println!("utworzenie bazy {name}: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        let t = Instant::now();
+        let mut tx = db.begin()?;
+        for i in 0..N {
+            tx.put(&i.to_be_bytes(), &value)?;
+        }
+        tx.commit()?;
+        db.close()?;
+        rate(&format!("insert sekwencyjny {name}"), N, t);
+        let db = Db::open_with(&p, Options { cache_pages: 256, password, ..opts.clone() })?;
+        let t = Instant::now();
+        for &k in &keys[..200_000] {
+            assert!(db.get(&k.to_be_bytes())?.is_some());
+        }
+        rate(&format!("get spoza cache {name}"), 200_000, t);
+        let t = Instant::now();
+        assert_eq!(db.iter().count() as u64, N);
+        rate(&format!("pełny skan spoza cache {name}"), N, t);
+        drop(db);
+        remove(&p);
+    }
+
     // 6. SQL: te same dane jako tabela (parametry, tekst zapytania z pamięci podręcznej)
     let p = fresh("jadeite-bench-sql.jdt");
     let db = Db::open_with(&p, opts.clone())?;

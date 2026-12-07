@@ -24,6 +24,8 @@ pub enum PageType {
     Internal = 3,
     FreeList = 4,
     Overflow = 5,
+    /// Blok klucza zaszyfrowanej bazy (patrz `crypto`).
+    Key = 6,
 }
 
 pub fn checksum(buf: &PageBuf, id: PageId) -> u32 {
