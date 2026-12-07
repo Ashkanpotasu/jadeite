@@ -1,0 +1,776 @@
+//! Zmiany schematu: CREATE, ALTER i DROP dla tabel, indeksów i sekwencji.
+//!
+//! ALTER TABLE zmienia sam opis tabeli, gdy się da (nazwy, DEFAULT, nowa kolumna bez wartości,
+//! dłuższy VARCHAR). Pozostałe zmiany przepisują tabelę do nowych drzew ([`rebuild`]).
+
+use std::ops::Bound as Range;
+
+use super::ast::*;
+use super::catalog::{self, Check, Column, ForeignKey, Index, Table};
+use super::exec::{Env, add_index_entry, bind_checks, checked_entry, checked_key, default_expr, key_text, set_detail};
+use super::expr::{Binder, Bound, Sequences, eval, eval_bool};
+use super::foreign::{key_of, missing_parent, parent_exists};
+use super::parser::{parse_expr, rename_in_expr};
+use super::types::{DataType, Value};
+use super::codec::{decode_row, encode_row};
+use crate::btree::{BTree, Iter, Root, Source};
+use crate::error::{Error, Result, sql_err, sql_err_at};
+use crate::pager::WriteView;
+
+/// Limit PostgreSQL.
+const MAX_COLUMNS: usize = 1600;
+
+// ---------------------------------------------------------------- pomocnicze
+
+/// `true`, gdy nazwa jest wolna; zajęta to błąd albo (IF NOT EXISTS) `false`.
+pub fn free_name(w: &mut WriteView, n: &Name, if_not_exists: bool) -> Result<bool> {
+    match catalog::name_taken(&mut *w, &n.text)? {
+        false => Ok(true),
+        true if if_not_exists => Ok(false),
+        true => Err(sql_err_at("42P07", format!("relation \"{}\" already exists", n.text), n.pos)),
+    }
+}
+
+/// Nazwa w stylu PostgreSQL: `baza_etykieta`, do 63 bajtów, z numerem, gdy zajęta.
+fn numbered(base: &str, label: &str, mut taken: impl FnMut(&str) -> Result<bool>) -> Result<String> {
+    for n in 0.. {
+        let label = if n == 0 { label.to_string() } else { format!("{label}{n}") };
+        let name = format!("{}_{label}", &base[..base.floor_char_boundary(62 - label.len())]);
+        if !taken(&name)? {
+            return Ok(name);
+        }
+    }
+    unreachable!("some suffix is free")
+}
+
+/// Wolna nazwa indeksu lub sekwencji. `table` może jeszcze nie być w katalogu.
+fn pick_name(w: &mut WriteView, table: &str, base: &str, label: &str) -> Result<String> {
+    numbered(base, label, |n| Ok(n == table || catalog::name_taken(&mut *w, n)?))
+}
+
+/// Numery kolumn z listy nazw (klucz główny, UNIQUE, klucz obcy).
+fn key_columns(columns: &[Column], names: &[Name], what: &str) -> Result<Vec<usize>> {
+    let mut key = Vec::with_capacity(names.len());
+    for n in names {
+        let Some(i) = columns.iter().position(|x| x.name == n.text) else {
+            return Err(sql_err_at("42703", format!("column \"{}\" named in key does not exist", n.text), n.pos));
+        };
+        if key.contains(&i) {
+            return Err(sql_err_at("42701", format!("column \"{}\" appears twice in {what}", n.text), n.pos));
+        }
+        key.push(i);
+    }
+    Ok(key)
+}
+
+pub fn join_names(columns: &[Column], key: &[usize], sep: &str) -> String {
+    key.iter().map(|&c| columns[c].name.as_str()).collect::<Vec<_>>().join(sep)
+}
+
+/// Wiersze tabeli po kolei, czytane porcjami – `f` może w tym czasie zmieniać inne drzewa.
+fn scan_rows(w: &mut WriteView, t: &Table, mut f: impl FnMut(&mut WriteView, &[u8], Vec<Value>) -> Result<()>) -> Result<()> {
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let start = after.as_deref().map_or(Range::Unbounded, Range::Excluded);
+        let batch = Iter::new(Source::Borrowed(&mut *w), t.tree(), start, Range::Unbounded).take(256).collect::<Result<Vec<_>>>()?;
+        let Some((last, _)) = batch.last() else { return Ok(()) };
+        after = Some(last.clone());
+        for (k, v) in &batch {
+            let row = decode_row(t, k, v)?;
+            f(w, k, row)?;
+        }
+    }
+}
+
+fn is_empty(w: &mut WriteView, t: &Table) -> Result<bool> {
+    Ok(BTree::new(w, t.tree()).last_key()?.is_none())
+}
+
+fn contains_nulls(t: &Table, c: usize) -> Error {
+    sql_err("23502", format!("column \"{}\" of relation \"{}\" contains null values", t.columns[c].name, t.name))
+}
+
+fn check_violated(t: &Table, c: &Check) -> Error {
+    sql_err("23514", format!("check constraint \"{}\" of relation \"{}\" is violated by some row", c.name, t.name))
+}
+
+/// Sprawdza wartość domyślną od razu, a nie dopiero przy pierwszym INSERT.
+fn check_default(w: &mut WriteView, env: Env, e: &Expr, column: &str, ty: DataType) -> Result<()> {
+    let sequences = Sequences::new(w, &env.shared.objects, true);
+    Binder::plain(&[], env.now, Some(&sequences)).assign(e, column, ty).map(drop).map_err(|err| match err {
+        Error::Sql(s) if s.code == "42703" => {
+            sql_err_at("0A000", "cannot use column reference in DEFAULT expression", s.position.unwrap_or(0))
+        }
+        err => err,
+    })
+}
+
+fn new_column(w: &mut WriteView, env: Env, table: &str, col: &ColumnSpec) -> Result<Column> {
+    let name = &col.name.text;
+    if let Some((e, _)) = &col.default {
+        check_default(w, env, e, name, col.ty)?;
+    }
+    let mut sequence = None;
+    if let Some((_, options)) = &col.sequence {
+        let seq = pick_name(w, table, &format!("{table}_{name}"), "seq")?;
+        catalog::create_sequence(w, &env.shared.objects, &seq, *options, true)?;
+        sequence = Some(seq);
+    }
+    let identity = col.sequence.and_then(|s| s.0);
+    Ok(Column { name: name.clone(), ty: col.ty, not_null: col.not_null, default: col.default.clone(), identity, sequence })
+}
+
+/// Kolumny i nazwa klucza głównego; kolumny dostają NOT NULL.
+fn new_primary_key(w: &mut WriteView, table: &str, columns: &mut [Column], (name, cols): &(Option<Name>, Vec<Name>)) -> Result<(Vec<usize>, String)> {
+    let key = key_columns(columns, cols, "primary key constraint")?;
+    key.iter().for_each(|&i| columns[i].not_null = true);
+    let name = match name {
+        Some(n) if n.text == table => return Err(sql_err_at("42P07", format!("relation \"{table}\" already exists"), n.pos)),
+        Some(n) => {
+            free_name(w, n, false)?;
+            n.text.clone()
+        }
+        None => pick_name(w, table, table, "pkey")?,
+    };
+    Ok((key, name))
+}
+
+// ---------------------------------------------------------------- tabele
+
+pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> {
+    let table = &c.name.text;
+    if !free_name(w, &c.name, c.if_not_exists)? {
+        return Ok(());
+    }
+    if c.columns.len() > MAX_COLUMNS {
+        return Err(sql_err("54011", format!("tables can have at most {MAX_COLUMNS} columns")));
+    }
+    let mut columns: Vec<Column> = Vec::with_capacity(c.columns.len());
+    for col in &c.columns {
+        if columns.iter().any(|x| x.name == col.name.text) {
+            return Err(sql_err_at("42701", format!("column \"{}\" specified more than once", col.name.text), col.name.pos));
+        }
+        columns.push(new_column(w, env, table, col)?);
+    }
+    let key = match &c.primary_key {
+        Some(pk) => new_primary_key(w, table, &mut columns, pk)?,
+        None => Default::default(),
+    };
+    let mut t = catalog::create(w, &env.shared.objects, table, columns, key)?;
+    add_constraints(w, env, &mut t, c)
+}
+
+/// Czy tabela ma już ograniczenie o tej nazwie?
+fn has_constraint(t: &Table, name: &str) -> bool {
+    t.pk_name == name
+        || t.indexes.iter().any(|ix| ix.constraint && ix.name == name)
+        || t.checks.iter().any(|c| c.name == name)
+        || t.foreign.iter().any(|f| f.name == name)
+}
+
+/// Nazwa dla CHECK lub klucza obcego: podana albo wolna w obrębie tabeli.
+/// `reserved` = nazwy podane jawnie w tej samej instrukcji.
+fn constraint_name(t: &Table, name: Option<&Name>, reserved: &[&str], base: &str, label: &str) -> Result<String> {
+    match name {
+        Some(n) if has_constraint(t, &n.text) => {
+            let msg = format!("constraint \"{}\" for relation \"{}\" already exists", n.text, t.name);
+            Err(sql_err_at("42710", msg, n.pos))
+        }
+        Some(n) => Ok(n.text.clone()),
+        None => numbered(base, label, |n| Ok(has_constraint(t, n) || reserved.contains(&n))),
+    }
+}
+
+/// Dodaje UNIQUE, CHECK i klucze obce, sprawdzając istniejące wiersze. Zapisuje opis tabeli.
+fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) -> Result<()> {
+    // najpierw nazwy podane jawnie, żeby wymyślona nazwa ich nie zajęła
+    for (name, cols) in c.unique.iter().filter(|u| u.0.is_some()).chain(c.unique.iter().filter(|u| u.0.is_none())) {
+        let columns = key_columns(&t.columns, cols, "unique constraint")?;
+        let name = match name {
+            Some(n) => {
+                free_name(w, n, false)?;
+                n.text.clone()
+            }
+            None => pick_name(w, &t.name, &format!("{}_{}", t.name, join_names(&t.columns, &columns, "_")), "key")?,
+        };
+        build_index(w, t, Index { name, root: 0, unique: true, constraint: true, columns })?;
+    }
+    let names = c.checks.iter().map(|c| &c.0).chain(c.foreign.iter().map(|f| &f.0));
+    let reserved: Vec<&str> = names.flatten().map(|n| n.text.as_str()).collect();
+    for (name, expr, text) in &c.checks {
+        let b = Binder { table: Some(t), visible: &t.name, ..Binder::plain(&[], env.now, None) };
+        let bound = b.boolean(expr, "CHECK")?;
+        let mut used = Vec::new();
+        bound.columns(&mut used);
+        used.dedup();
+        let base = match used[..] {
+            [c] => format!("{}_{}", t.name, t.columns[c].name),
+            _ => t.name.clone(),
+        };
+        let name = constraint_name(t, name.as_ref(), &reserved, &base, "check")?;
+        let check = Check { name, expr: expr.clone(), text: text.clone() };
+        scan_rows(w, t, |_, _, row| match eval_bool(&bound, &row)? {
+            Some(false) => Err(check_violated(t, &check)),
+            _ => Ok(()),
+        })?;
+        t.checks.push(check);
+        t.checks.sort_by(|a, b| a.name.cmp(&b.name)); // PostgreSQL sprawdza warunki alfabetycznie
+    }
+    for (name, r) in &c.foreign {
+        add_foreign_key(w, t, name.as_ref(), &reserved, r)?;
+    }
+    catalog::save_table(w, t)
+}
+
+fn add_foreign_key(w: &mut WriteView, t: &mut Table, name: Option<&Name>, reserved: &[&str], r: &References) -> Result<()> {
+    let columns = key_columns(&t.columns, &r.columns, "foreign key constraint")?;
+    let parent = if r.table.text == t.name { Some(t.clone()) } else { catalog::load(&mut *w, &r.table.text)? };
+    let parent = parent.ok_or_else(|| sql_err_at("42P01", format!("relation \"{}\" does not exist", r.table.text), r.table.pos))?;
+    let target = match r.target.is_empty() {
+        true if parent.primary_key.is_empty() => {
+            return Err(sql_err_at("42704", format!("there is no primary key for referenced table \"{}\"", parent.name), r.table.pos));
+        }
+        true => parent.primary_key.clone(),
+        false => key_columns(&parent.columns, &r.target, "foreign key constraint")?,
+    };
+    if target.len() != columns.len() {
+        return Err(sql_err_at("42830", "number of referencing and referenced columns for foreign key disagree", r.table.pos));
+    }
+    if parent.unique_key(&target).is_none() {
+        let msg = format!("there is no unique constraint matching given keys for referenced table \"{}\"", parent.name);
+        return Err(sql_err_at("42830", msg, r.table.pos));
+    }
+    let name = constraint_name(t, name, reserved, &format!("{}_{}", t.name, join_names(&t.columns, &columns, "_")), "fkey")?;
+    for (&c, &p) in columns.iter().zip(&target) {
+        let (a, b) = (t.columns[c].ty, parent.columns[p].ty);
+        if (a.is_int() && b.is_int()) || (a.is_string() && b.is_string()) || a.general() == b.general() {
+            continue;
+        }
+        // różne rodzaje liczb i czasu PostgreSQL porównuje; u nas mają inny zapis w indeksie
+        let code = if a.comparable(b) { "0A000" } else { "42804" };
+        let mut e = sql_err_at(code, format!("foreign key constraint \"{name}\" cannot be implemented"), r.table.pos);
+        let (ca, cb) = (&t.columns[c].name, &parent.columns[p].name);
+        set_detail(&mut e, format!("Key columns \"{ca}\" and \"{cb}\" are of incompatible types: {} and {}.", a.base_name(), b.base_name()));
+        return Err(e);
+    }
+    let f = ForeignKey {
+        name,
+        columns,
+        table: parent.name.clone(),
+        target: target.iter().map(|&c| parent.columns[c].name.clone()).collect(),
+        on_delete: r.on_delete,
+        on_update: r.on_update,
+    };
+    scan_rows(w, t, |w, _, row| match key_of(&row, &f.columns) {
+        Some(key) if !parent_exists(w, &parent, &f, &key)? => Err(missing_parent(t, &f, &key)),
+        _ => Ok(()),
+    })?;
+    t.foreign.push(f);
+    Ok(())
+}
+
+pub fn drop_tables(w: &mut WriteView, names: &[Name], if_exists: bool, cascade: bool) -> Result<()> {
+    for n in names {
+        let Some(t) = catalog::load(&mut *w, &n.text)? else {
+            if if_exists {
+                continue;
+            }
+            return Err(sql_err_at("42P01", format!("table \"{}\" does not exist", n.text), n.pos));
+        };
+        for mut other in catalog::load_all(w)? {
+            // tabele usuwane tą samą instrukcją nie przeszkadzają
+            let goes = names.iter().any(|n| n.text == other.name);
+            if other.name == t.name || !other.foreign.iter().any(|f| f.table == t.name) {
+                continue;
+            }
+            if !goes && !cascade {
+                let mut e = sql_err_at("2BP01", format!("cannot drop table {} because other objects depend on it", t.name), n.pos);
+                set_detail(&mut e, format!("a foreign key on table {} depends on table {}", other.name, t.name));
+                return Err(e);
+            }
+            other.foreign.retain(|f| f.table != t.name);
+            catalog::save_table(w, &other)?;
+        }
+        catalog::drop_table(w, &t)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- ALTER TABLE
+
+pub fn alter_table(w: &mut WriteView, env: Env, name: &Name, if_exists: bool, actions: &[Alter]) -> Result<()> {
+    let Some(mut t) = catalog::load(&mut *w, &name.text)? else {
+        return match if_exists {
+            true => Ok(()),
+            false => Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos)),
+        };
+    };
+    actions.iter().try_for_each(|a| alter(w, env, &mut t, a))
+}
+
+fn column(t: &Table, n: &Name) -> Result<usize> {
+    t.column(&n.text).ok_or_else(|| {
+        sql_err_at("42703", format!("column \"{}\" of relation \"{}\" does not exist", n.text, t.name), n.pos)
+    })
+}
+
+fn no_constraint(t: &Table, n: &Name) -> Error {
+    sql_err_at("42704", format!("constraint \"{}\" of relation \"{}\" does not exist", n.text, t.name), n.pos)
+}
+
+/// Wykonuje jedną zmianę i zapisuje opis tabeli.
+fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<()> {
+    match action {
+        Alter::Add { if_not_exists, element } => {
+            if let Some(col) = element.columns.first() {
+                if t.column(&col.name.text).is_some() {
+                    if *if_not_exists {
+                        return Ok(());
+                    }
+                    let msg = format!("column \"{}\" of relation \"{}\" already exists", col.name.text, t.name);
+                    return Err(sql_err_at("42701", msg, col.name.pos));
+                }
+                add_column(w, env, t, col, element.primary_key.is_some())?;
+            }
+            if let Some(pk) = &element.primary_key {
+                if !t.primary_key.is_empty() {
+                    return Err(sql_err("42P16", format!("multiple primary keys for table \"{}\" are not allowed", t.name)));
+                }
+                let mut new = t.clone();
+                (new.primary_key, new.pk_name) = new_primary_key(w, &t.name, &mut new.columns, pk)?;
+                catalog::register_index(w, &new.pk_name, &t.name)?;
+                rebuild(w, env, t, new, |row| Ok(row.to_vec()))?;
+            }
+            return add_constraints(w, env, t, element);
+        }
+        Alter::DropColumn { name, if_exists, cascade } => {
+            if t.column(&name.text).is_none() && *if_exists {
+                return Ok(());
+            }
+            let c = column(t, name)?;
+            drop_column(w, env, t, c, *cascade)?;
+        }
+        Alter::DropConstraint { name, if_exists, cascade } => {
+            if !has_constraint(t, &name.text) {
+                return if *if_exists { Ok(()) } else { Err(no_constraint(t, name)) };
+            }
+            let mut new = t.clone();
+            new.checks.retain(|c| c.name != name.text);
+            new.foreign.retain(|f| f.name != name.text);
+            new.indexes.retain(|ix| ix.name != name.text);
+            if t.pk_name == name.text {
+                new.primary_key.clear();
+                new.pk_name.clear();
+            }
+            release_referrers(w, &mut new, *cascade, &format!("constraint {}", name.text))?;
+            if new.primary_key != t.primary_key {
+                catalog::unregister_index(w, &name.text)?;
+                rebuild(w, env, t, new, |row| Ok(row.to_vec()))?;
+            } else {
+                if let Some(ix) = t.indexes.iter().find(|ix| ix.name == name.text) {
+                    destroy_index(w, ix)?;
+                }
+                *t = new;
+            }
+        }
+        Alter::Type { column: name, ty, using } => {
+            let c = column(t, name)?;
+            change_type(w, env, t, c, *ty, using.as_ref())?;
+        }
+        Alter::Default { column: name, default } => {
+            let c = column(t, name)?;
+            if t.columns[c].identity.is_some() {
+                return Err(sql_err_at("42601", format!("column \"{}\" of relation \"{}\" is an identity column", name.text, t.name), name.pos));
+            }
+            if t.columns[c].sequence.is_some() {
+                return Err(sql_err_at("0A000", "changing the default of a SERIAL column is not supported yet", name.pos));
+            }
+            if let Some((e, _)) = default {
+                check_default(w, env, e, &name.text, t.columns[c].ty)?;
+            }
+            t.columns[c].default = default.clone();
+        }
+        Alter::NotNull { column: name, set } => {
+            let c = column(t, name)?;
+            if *set && !t.columns[c].not_null {
+                scan_rows(w, t, |_, _, row| if row[c].is_null() { Err(contains_nulls(t, c)) } else { Ok(()) })?;
+            }
+            if !set && t.primary_key.contains(&c) {
+                return Err(sql_err_at("42P16", format!("column \"{}\" is in a primary key", name.text), name.pos));
+            }
+            if !set && t.columns[c].identity.is_some() {
+                return Err(sql_err_at("42601", format!("column \"{}\" of relation \"{}\" is an identity column", name.text, t.name), name.pos));
+            }
+            t.columns[c].not_null = *set;
+        }
+        Alter::DropIdentity { column: name, if_exists } => {
+            let c = column(t, name)?;
+            if t.columns[c].identity.take().is_none() {
+                if *if_exists {
+                    return Ok(());
+                }
+                let msg = format!("column \"{}\" of relation \"{}\" is not an identity column", name.text, t.name);
+                return Err(sql_err_at("55000", msg, name.pos));
+            }
+            drop_owned_sequence(w, env, &mut t.columns[c])?;
+        }
+        Alter::RenameTable(new) => {
+            free_name(w, new, false)?;
+            let old = t.name.clone();
+            rename_in_checks(t, &old, &new.text, true)?;
+            for f in t.foreign.iter_mut().filter(|f| f.table == old) {
+                f.table = new.text.clone();
+            }
+            catalog::rename_table(w, t, &new.text)?;
+            return update_referrers(w, &old, &new.text, |f| f.table = new.text.clone());
+        }
+        Alter::RenameColumn(old, new) => {
+            let c = column(t, old)?;
+            if t.column(&new.text).is_some() {
+                let msg = format!("column \"{}\" of relation \"{}\" already exists", new.text, t.name);
+                return Err(sql_err_at("42701", msg, new.pos));
+            }
+            t.columns[c].name = new.text.clone();
+            rename_in_checks(t, &old.text, &new.text, false)?;
+            let rename = |f: &mut ForeignKey| {
+                f.target.iter_mut().filter(|n| **n == old.text).for_each(|n| *n = new.text.clone());
+            };
+            let name = t.name.clone();
+            t.foreign.iter_mut().filter(|f| f.table == name).for_each(rename);
+            update_referrers(w, &name, &name, rename)?;
+        }
+        Alter::RenameConstraint(old, new) => {
+            if !has_constraint(t, &old.text) {
+                return Err(no_constraint(t, old));
+            }
+            constraint_name(t, Some(new), &[], "", "")?;
+            let index = t.indexes.iter_mut().map(|ix| &mut ix.name).chain(Some(&mut t.pk_name)).find(|n| **n == old.text);
+            if let Some(n) = index {
+                free_name(w, new, false)?;
+                catalog::unregister_index(w, n)?;
+                catalog::register_index(w, &new.text, &t.name)?;
+                *n = new.text.clone();
+            }
+            let names = t.checks.iter_mut().map(|c| &mut c.name).chain(t.foreign.iter_mut().map(|f| &mut f.name));
+            names.filter(|n| **n == old.text).for_each(|n| *n = new.text.clone());
+            t.checks.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+    }
+    catalog::save_table(w, t)
+}
+
+/// Przepisuje wiersze tabeli `t` do nowych drzew według opisu `new`, pilnując NOT NULL, CHECK
+/// i unikalności. `map` zamienia stary wiersz na nowy. Stare drzewa znikają, `t` = `new`.
+fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: impl FnMut(&[Value]) -> Result<Vec<Value>>) -> Result<()> {
+    new.layout();
+    new.root = BTree::create(w)?;
+    for ix in &mut new.indexes {
+        ix.root = BTree::create(w)?;
+    }
+    let checks = bind_checks(&new, env)?;
+    let keep_numbers = t.primary_key.is_empty() && new.primary_key.is_empty();
+    let mut number = 0u64;
+    scan_rows(w, t, |w, key, row| {
+        let row = map(&row)?;
+        if let Some(c) = (0..row.len()).find(|&c| new.columns[c].not_null && row[c].is_null()) {
+            return Err(contains_nulls(&new, c));
+        }
+        for (e, c) in checks.iter().zip(&new.checks) {
+            if eval_bool(e, &row)? == Some(false) {
+                return Err(check_violated(&new, c));
+            }
+        }
+        number += 1;
+        let key = match new.primary_key.is_empty() {
+            false => checked_key(&new, &row)?,
+            true if keep_numbers => key.to_vec(),
+            true => number.to_be_bytes().to_vec(),
+        };
+        if !BTree::new(&mut *w, new.tree()).insert_new(&key, &encode_row(&new, &row))? {
+            return Err(duplicated(&new, &new.pk_name, &new.primary_key, &row));
+        }
+        new.indexes.iter().try_for_each(|ix| add_index_entry(w, &new, ix, &key, &row))
+    })?;
+    for root in t.indexes.iter().map(|ix| ix.root).chain([t.root]) {
+        BTree::new(&mut *w, Root::Fixed(root)).destroy()?;
+    }
+    *t = new;
+    Ok(())
+}
+
+fn add_column(w: &mut WriteView, env: Env, t: &mut Table, col: &ColumnSpec, primary: bool) -> Result<()> {
+    if t.columns.len() >= MAX_COLUMNS {
+        return Err(sql_err("54011", format!("tables can have at most {MAX_COLUMNS} columns")));
+    }
+    let mut new = t.clone();
+    new.columns.push(new_column(w, env, &t.name, col)?);
+    let c = t.columns.len();
+    let sequences = Sequences::new(w, &env.shared.objects, true);
+    let default = default_expr(&Binder::plain(&[], env.now, Some(&sequences)), &new, c)?;
+    let used = sequences.into_used();
+    if default == Bound::Const(Value::Null) {
+        // bez przepisywania: w starych wierszach brakującą ostatnią kolumnę czytamy jako NULL
+        if (col.not_null || primary) && !is_empty(w, t)? {
+            return Err(contains_nulls(&new, c));
+        }
+        new.layout();
+        *t = new;
+        return Ok(());
+    }
+    rebuild(w, env, t, new, |row| {
+        let mut row = row.to_vec();
+        row.push(eval(&default, &[])?.into_owned());
+        Ok(row)
+    })?;
+    used.iter().try_for_each(|s| catalog::save_sequence(w, s))
+}
+
+/// Razem z kolumną znikają jej indeksy, ograniczenia i własna sekwencja (jak w PostgreSQL).
+fn drop_column(w: &mut WriteView, env: Env, t: &mut Table, c: usize, cascade: bool) -> Result<()> {
+    let mut new = t.clone();
+    let mut gone = new.columns.remove(c);
+    drop_owned_sequence(w, env, &mut gone)?;
+    new.foreign.retain(|f| !f.columns.contains(&c));
+    new.checks.retain(|check| {
+        let mut uses = false;
+        check.expr.visit_columns(&mut |_, n| uses |= n.text == gone.name);
+        !uses
+    });
+    for ix in t.indexes.iter().filter(|ix| ix.columns.contains(&c)) {
+        catalog::unregister_index(w, &ix.name)?;
+    }
+    new.indexes.retain(|ix| !ix.columns.contains(&c));
+    if new.primary_key.contains(&c) {
+        catalog::unregister_index(w, &new.pk_name)?;
+        new.primary_key.clear();
+        new.pk_name.clear();
+    }
+    let lists = new.indexes.iter_mut().map(|ix| &mut ix.columns).chain(new.foreign.iter_mut().map(|f| &mut f.columns));
+    for list in lists.chain(Some(&mut new.primary_key)) {
+        list.iter_mut().filter(|x| **x > c).for_each(|x| *x -= 1);
+    }
+    release_referrers(w, &mut new, cascade, &format!("column {} of table {}", gone.name, t.name))?;
+    rebuild(w, env, t, new, |row| {
+        let mut row = row.to_vec();
+        row.remove(c);
+        Ok(row)
+    })
+}
+
+/// Czy każda wartość typu `from` jest bez zmian poprawną wartością tekstową typu `to`?
+fn wider_text(from: DataType, to: DataType) -> bool {
+    let length = |t| match t {
+        DataType::Varchar(n) => n.unwrap_or(u32::MAX),
+        _ => u32::MAX,
+    };
+    from.is_string() && to.is_string() && length(to) >= length(from)
+}
+
+fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataType, using: Option<&Expr>) -> Result<()> {
+    let old = t.columns[c].clone();
+    if old.sequence.is_some() && !ty.is_int() {
+        return Err(sql_err("22023", "identity column type must be smallint, integer, or bigint"));
+    }
+    let same_values = using.is_none() && (wider_text(old.ty, ty) || (old.ty.is_int() && ty.is_int()));
+    if !same_values {
+        let name = &t.name;
+        let points_here = |x: &Table| x.foreign.iter().any(|f| f.table == *name && f.target.contains(&old.name));
+        if t.foreign.iter().any(|f| f.columns.contains(&c)) || catalog::load_all(w)?.iter().any(points_here) {
+            return Err(sql_err("0A000", format!("changing the type of column \"{}\" used in a foreign key is not supported yet", old.name)));
+        }
+    }
+    if let Some((e, _)) = &old.default {
+        check_default(w, env, e, &old.name, ty)?;
+    }
+    let mut new = t.clone();
+    new.columns[c].ty = ty;
+    if using.is_none() && wider_text(old.ty, ty) {
+        *t = new;
+        return Ok(());
+    }
+    let this = Expr::Column { table: None, name: Name { text: old.name.clone(), pos: 0 } };
+    let b = Binder { table: Some(t), visible: &t.name, ..Binder::plain(&[], env.now, None) };
+    let value = b.assign(using.unwrap_or(&this), &old.name, ty).map_err(|e| match e {
+        Error::Sql(s) if s.code == "42804" && using.is_none() => {
+            let mut e = sql_err("42804", format!("column \"{}\" cannot be cast automatically to type {}", old.name, ty.base_name()));
+            set_detail(&mut e, "Add a USING clause with the conversion.".into());
+            e
+        }
+        e => e,
+    })?;
+    if let Some(s) = &old.sequence
+        && let Some(s) = env.shared.objects.sequence(w, true, s)?
+    {
+        // numeracja INT → BIGINT (i odwrotnie) przejmuje zakres nowego typu
+        let limit = |t| match t {
+            DataType::SmallInt => i16::MAX.into(),
+            DataType::Integer => i32::MAX.into(),
+            _ => i64::MAX,
+        };
+        if s.options.max == limit(old.ty) {
+            catalog::alter_sequence(w, &env.shared.objects, &s, SequenceOptions { max: limit(ty), ..s.options }, None)?;
+        }
+    }
+    rebuild(w, env, t, new, |row| {
+        let mut new = row.to_vec();
+        new[c] = eval(&value, row)?.into_owned();
+        Ok(new)
+    })
+}
+
+fn drop_owned_sequence(w: &mut WriteView, env: Env, c: &mut Column) -> Result<()> {
+    if let Some(name) = c.sequence.take()
+        && let Some(s) = env.shared.objects.sequence(w, true, &name)?
+    {
+        catalog::drop_sequence(w, &s)?;
+    }
+    Ok(())
+}
+
+fn rename_in_checks(t: &mut Table, old: &str, new: &str, table: bool) -> Result<()> {
+    for c in &mut t.checks {
+        c.text = rename_in_expr(&c.text, old, new, table)?;
+        c.expr = parse_expr(&c.text)?;
+    }
+    Ok(())
+}
+
+/// Poprawia klucze obce wskazujące na tabelę `name` we wszystkich tabelach oprócz `skip`.
+fn update_referrers(w: &mut WriteView, name: &str, skip: &str, change: impl Fn(&mut ForeignKey)) -> Result<()> {
+    for mut other in catalog::load_all(w)? {
+        if other.name != skip && other.foreign.iter().any(|f| f.table == name) {
+            other.foreign.iter_mut().filter(|f| f.table == name).for_each(&change);
+            catalog::save_table(w, &other)?;
+        }
+    }
+    Ok(())
+}
+
+/// Po usunięciu kolumny lub unikalności: klucze obce, które straciły oparcie w tabeli `t`,
+/// znikają (CASCADE) albo blokują zmianę.
+fn release_referrers(w: &mut WriteView, t: &mut Table, cascade: bool, what: &str) -> Result<()> {
+    let base = t.clone();
+    let broken = |f: &ForeignKey| {
+        f.table == base.name && base.positions(&f.target).map_or(true, |cols| base.unique_key(&cols).is_none())
+    };
+    let others: Vec<Table> = catalog::load_all(w)?.into_iter().filter(|o| o.name != base.name).collect();
+    if !cascade && let Some(o) = others.iter().chain([&base]).find(|o| o.foreign.iter().any(broken)) {
+        let mut e = sql_err("2BP01", format!("cannot drop {what} because other objects depend on it"));
+        set_detail(&mut e, format!("a foreign key on table {} depends on it", o.name));
+        return Err(e);
+    }
+    t.foreign.retain(|f| !broken(f));
+    for mut o in others.into_iter().filter(|o| o.foreign.iter().any(broken)) {
+        o.foreign.retain(|f| !broken(f));
+        catalog::save_table(w, &o)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- indeksy i sekwencje
+
+fn duplicated(t: &Table, index: &str, columns: &[usize], row: &[Value]) -> Error {
+    let mut e = sql_err("23505", format!("could not create unique index \"{index}\""));
+    set_detail(&mut e, format!("{} is duplicated.", key_text(t, columns, row)));
+    e
+}
+
+/// Buduje indeks z istniejących wierszy i dopisuje go do opisu tabeli (bez zapisu opisu).
+fn build_index(w: &mut WriteView, t: &mut Table, mut ix: Index) -> Result<()> {
+    ix.root = BTree::create(w)?;
+    catalog::register_index(w, &ix.name, &t.name)?;
+    let mut entries = Vec::new();
+    scan_rows(w, t, |_, key, row| {
+        entries.push((checked_entry(&ix, &row, key)?, ix.columns.iter().map(|&c| row[c].clone()).collect::<Vec<_>>()));
+        Ok(())
+    })?;
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0)); // po kolei = pełne strony
+    let mut tree = BTree::new(&mut *w, Root::Fixed(ix.root));
+    for ((k, v), values) in &entries {
+        if !tree.insert_new(k, v)? {
+            let mut row = vec![Value::Null; t.columns.len()];
+            ix.columns.iter().zip(values).for_each(|(&c, v)| row[c] = v.clone());
+            return Err(duplicated(t, &ix.name, &ix.columns, &row));
+        }
+    }
+    t.indexes.push(ix);
+    Ok(())
+}
+
+fn destroy_index(w: &mut WriteView, ix: &Index) -> Result<()> {
+    BTree::new(&mut *w, Root::Fixed(ix.root)).destroy()?;
+    catalog::unregister_index(w, &ix.name)
+}
+
+pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool, unique: bool, table: &Name, columns: &[Name]) -> Result<()> {
+    let Some(mut t) = catalog::load(&mut *w, &table.text)? else {
+        return Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", table.text), table.pos));
+    };
+    if let Some(n) = name
+        && !free_name(w, n, if_not_exists)?
+    {
+        return Ok(());
+    }
+    let mut cols = Vec::new();
+    for n in columns {
+        // powtórzona kolumna w indeksie nic nie wnosi
+        let c = t.column(&n.text).ok_or_else(|| sql_err_at("42703", format!("column \"{}\" does not exist", n.text), n.pos))?;
+        if !cols.contains(&c) {
+            cols.push(c);
+        }
+    }
+    let name = match name {
+        Some(n) => n.text.clone(),
+        None => pick_name(w, &t.name, &format!("{}_{}", t.name, join_names(&t.columns, &cols, "_")), "idx")?,
+    };
+    build_index(w, &mut t, Index { name, root: 0, unique, constraint: false, columns: cols })?;
+    catalog::save_table(w, &t)
+}
+
+pub fn drop_index(w: &mut WriteView, n: &Name, if_exists: bool) -> Result<()> {
+    let Some(owner) = catalog::index_owner(&mut *w, &n.text)? else {
+        return match if_exists {
+            true => Ok(()),
+            false => Err(sql_err_at("42704", format!("index \"{}\" does not exist", n.text), n.pos)),
+        };
+    };
+    let mut t = catalog::load(&mut *w, &owner)?.ok_or_else(|| Error::Corruption(format!("index without table \"{owner}\"")))?;
+    let Some(i) = t.indexes.iter().position(|ix| ix.name == n.text && !ix.constraint) else {
+        let msg = format!("cannot drop index {0} because constraint {0} on table {owner} requires it", n.text);
+        return Err(sql_err_at("2BP01", msg, n.pos));
+    };
+    let ix = t.indexes.remove(i);
+    release_referrers(w, &mut t, false, &format!("index {}", n.text))?;
+    destroy_index(w, &ix)?;
+    catalog::save_table(w, &t)
+}
+
+pub fn drop_sequence(w: &mut WriteView, env: Env, n: &Name, if_exists: bool) -> Result<()> {
+    let Some(seq) = env.shared.objects.sequence(w, true, &n.text)? else {
+        return no_sequence(n, if_exists);
+    };
+    let quoted = [format!("'{}'", n.text), format!("'\"{}\"'", n.text), format!("'public.{}'", n.text)];
+    let uses = |c: &Column| c.default.as_ref().is_some_and(|(_, text)| quoted.iter().any(|q| text.to_lowercase().contains(&q.to_lowercase())));
+    if seq.owned || catalog::load_all(w)?.iter().any(|t| t.columns.iter().any(uses)) {
+        let msg = format!("cannot drop sequence {} because other objects depend on it", n.text);
+        return Err(sql_err_at("2BP01", msg, n.pos));
+    }
+    catalog::drop_sequence(w, &seq)
+}
+
+fn no_sequence(n: &Name, if_exists: bool) -> Result<()> {
+    match if_exists {
+        true => Ok(()),
+        false => Err(sql_err_at("42P01", format!("sequence \"{}\" does not exist", n.text), n.pos)),
+    }
+}
+
+/// `restart`: `Some(None)` = od wartości START.
+pub fn alter_sequence(w: &mut WriteView, env: Env, n: &Name, if_exists: bool, increment: Option<i64>, restart: Option<Option<i64>>) -> Result<()> {
+    let Some(seq) = env.shared.objects.sequence(w, true, &n.text)? else {
+        return no_sequence(n, if_exists);
+    };
+    let options = SequenceOptions { increment: increment.unwrap_or(seq.options.increment), ..seq.options };
+    let restart = restart.map(|r| r.unwrap_or(options.start));
+    catalog::alter_sequence(w, &env.shared.objects, &seq, options, restart)
+}

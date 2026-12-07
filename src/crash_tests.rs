@@ -168,19 +168,25 @@ fn sql_script() -> Vec<String> {
         "CREATE TABLE b (id INT PRIMARY KEY, v TEXT)".into(),
         insert("b", 100, 150),
         "DROP INDEX a_v".into(),
+        "CREATE TABLE c (id INT PRIMARY KEY, a_id INT REFERENCES b ON DELETE CASCADE)".into(),
+        format!("INSERT INTO c VALUES {}", (100..140).map(|i| format!("({i}, {})", i * 37 % 1009)).collect::<Vec<_>>().join(",")),
+        "ALTER TABLE b ADD COLUMN extra INT DEFAULT 7".into(),
+        "DELETE FROM b WHERE id < 500".into(),
+        "ALTER TABLE b DROP COLUMN extra".into(),
+        "DROP TABLE c".into(),
         "DELETE FROM a".into(),
         insert("a", 7, 20),
         "DROP TABLE a, b".into(),
     ]
 }
 
-/// Zawartość obu tabel (`None` = tabela nie istnieje).
+/// Zawartość wszystkich tabel (`None` = tabela nie istnieje).
 fn sql_state(db: &Db) -> Vec<Option<Vec<String>>> {
     let dump = |t| {
         let rows = db.query(&format!("SELECT * FROM {t} ORDER BY id"), &[]).ok()?;
         Some(rows.map(|r| format!("{:?}", r.unwrap().values())).collect())
     };
-    vec![dump("a"), dump("b")]
+    vec![dump("a"), dump("b"), dump("c")]
 }
 
 #[test]

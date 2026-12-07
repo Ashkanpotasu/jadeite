@@ -7,11 +7,14 @@ mod ast;
 mod catalog;
 mod codec;
 mod datetime;
+mod ddl;
 mod exec;
 mod expr;
+mod foreign;
 mod lexer;
 mod numeric;
 mod parser;
+mod system;
 mod types;
 
 use std::cell::OnceCell;
@@ -138,18 +141,27 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P) -> Result<TreeStats> {
     let mut c = Checker::default();
     BTree::new(&mut pager, Root::Kv).check(&mut c)?;
     BTree::new(&mut pager, Root::Catalog).check(&mut c)?;
-    for t in catalog::load_all(&mut pager)? {
+    let tables = catalog::load_all(&mut pager)?;
+    for t in &tables {
         BTree::new(&mut pager, t.tree()).check(&mut c)?;
         for ix in &t.indexes {
             BTree::new(&mut pager, Root::Fixed(ix.root)).check(&mut c)?;
         }
-        let mut rows = Vec::new();
+        let (mut rows, mut foreign_keys) = (Vec::new(), Vec::new());
         for entry in Iter::new(Source::Borrowed(&mut pager), t.tree(), Bound::Unbounded, Bound::Unbounded) {
             let (k, v) = entry?;
-            let row = codec::decode_row(&t, &k, &v)?;
+            let row = codec::decode_row(t, &k, &v)?;
+            foreign_keys.extend(t.foreign.iter().filter_map(|f| Some((f, foreign::key_of(&row, &f.columns)?))));
             rows.extend(t.indexes.iter().map(|ix| codec::index_entry(ix, &row, &k)));
         }
-        catalog::check_indexes(&mut pager, &t, &rows)?;
+        catalog::check_indexes(&mut pager, t, &rows)?;
+        for (f, key) in foreign_keys {
+            let broken = || Error::Corruption(format!("foreign key \"{}\" of table \"{}\" is broken", f.name, t.name));
+            let parent = tables.iter().find(|p| p.name == f.table).ok_or_else(broken)?;
+            if !foreign::parent_exists(&mut pager, parent, f, &key)? {
+                return Err(broken());
+            }
+        }
     }
     c.finish(pager)
 }

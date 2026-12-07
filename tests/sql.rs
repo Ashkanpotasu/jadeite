@@ -151,11 +151,11 @@ fn error_codes() {
         ("CREATE TABLE x (a INT NULL NOT NULL)", "42601"), ("CREATE TABLE x (a BOOL DEFAULT NOT NULL)", "42601"), ("CREATE TABLE user (a INT)", "42601"),
         ("CREATE TABLE x (a VARCHAR(0))", "22023"), ("DROP TABLE nope", "42P01"), ("DROP TABLE IF EXISTS nope", "ok"),
         // znane PostgreSQL, u nas jeszcze nie: wyraźny błąd zamiast cichego pominięcia
-        ("CREATE TABLE x (a INT REFERENCES t)", "0A000"), ("SELECT * FROM t JOIN t x ON true", "0A000"),
+        ("SELECT * FROM t JOIN t x ON true", "0A000"),
         ("SELECT * FROM t, t x", "0A000"), ("SELECT id FROM t FOR UPDATE", "0A000"),
         ("SELECT (SELECT 1)", "0A000"), ("SELECT CASE WHEN true THEN 1 END", "0A000"),
         ("INSERT INTO t VALUES (9, 'x') ON CONFLICT DO NOTHING", "0A000"), ("BEGIN", "0A000"),
-        ("ALTER TABLE t ADD x INT", "0A000"), ("SELECT now() - now()", "0A000"), ("SELECT '{}'::jsonb", "0A000"), ("SELECT 1 ^ 2", "0A000"),
+        ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "0A000"), ("SELECT now() - now()", "0A000"), ("SELECT '{}'::jsonb", "0A000"), ("SELECT 1 ^ 2", "0A000"),
         ("SELECT 1 UNION SELECT 2", "0A000"), ("", "ok"), ("-- nic", "ok"), (";", "ok"),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");
@@ -775,5 +775,283 @@ fn format_4_file_still_works() {
     }
     assert_eq!(show(&db, "SELECT id FROM t WHERE name = 'abc' ORDER BY id"), "2; 3");
     db.execute("DROP TABLE t, n, f", &[]).unwrap();
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn alter_table() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE t (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name VARCHAR(5) UNIQUE, n INT CHECK (n > 0 AND t.n < 100))",
+        "INSERT INTO t (name, n) VALUES ('a', 1), ('b', 2), ('c', NULL)",
+        "ALTER TABLE t ADD COLUMN note TEXT", // bez przepisywania wierszy
+        "INSERT INTO t (name, note) VALUES ('d', 'x')",
+        "ALTER TABLE t ADD code INT NOT NULL DEFAULT 7, ADD COLUMN IF NOT EXISTS note INT",
+        "ALTER TABLE t ADD seq BIGSERIAL",
+    ]);
+    db.reopen();
+    assert_eq!(show(&db, "SELECT * FROM t"), "1|a|1|NULL|7|1; 2|b|2|NULL|7|2; 3|c|NULL|NULL|7|3; 4|d|NULL|x|7|4");
+    db.check_integrity().unwrap();
+    for (sql, want) in [
+        ("ALTER TABLE t ADD note INT", "42701"), ("ALTER TABLE t ADD y INT NOT NULL", "23502"), ("ALTER TABLE nope ADD y INT", "42P01"),
+        ("ALTER TABLE IF EXISTS nope ADD y INT", "ok"), ("ALTER TABLE t DROP nope", "42703"), ("ALTER TABLE t DROP COLUMN IF EXISTS nope", "ok"),
+        ("ALTER TABLE t ALTER n SET NOT NULL", "23502"), ("ALTER TABLE t ALTER id DROP NOT NULL", "42P16"), ("ALTER TABLE t ADD PRIMARY KEY (n)", "42P16"),
+        ("ALTER TABLE t ADD UNIQUE (code)", "23505"), ("ALTER TABLE t ADD CHECK (id < 3)", "23514"), ("ALTER TABLE t ADD CONSTRAINT t_n_check CHECK (id > 0)", "42710"),
+        ("ALTER TABLE t DROP CONSTRAINT nope", "42704"), ("ALTER TABLE t ALTER name TYPE INT", "42804"), ("ALTER TABLE t ALTER name TYPE INT USING name::int", "22P02"),
+        ("ALTER TABLE t ALTER id SET DEFAULT 1", "42601"), ("ALTER TABLE t ALTER n SET DEFAULT 'x'", "22P02"), ("ALTER TABLE t RENAME name TO note", "42701"),
+        ("ALTER TABLE t RENAME TO t_pkey", "42P07"), ("ALTER TABLE t ALTER id TYPE TEXT", "22023"), ("ALTER TABLE t ADD COLUMN CHECK (n > 1)", "42601"),
+        // poprawne zmiany
+        ("ALTER TABLE t ALTER name TYPE VARCHAR(10)", "ok"), ("INSERT INTO t (name) VALUES ('1234567')", "ok"), ("ALTER TABLE t ALTER name TYPE VARCHAR(3)", "22001"),
+        ("ALTER TABLE t ALTER n TYPE NUMERIC(5,1) USING n * 1.5, ALTER n SET DEFAULT 9", "ok"), ("ALTER TABLE t ALTER id TYPE BIGINT", "ok"),
+        ("ALTER TABLE t RENAME COLUMN n TO \"Order\"", "ok"), ("INSERT INTO t (\"Order\") VALUES (-1)", "23514"), ("ALTER TABLE t RENAME TO u", "ok"),
+        ("SELECT * FROM t", "42P01"), ("INSERT INTO u (\"Order\") VALUES (100)", "23514"), ("ALTER TABLE u RENAME CONSTRAINT u_x TO y", "42704"),
+        ("ALTER TABLE u RENAME CONSTRAINT t_name_key TO un", "ok"), ("DROP INDEX un", "2BP01"), ("ALTER TABLE u DROP CONSTRAINT un", "ok"), ("DROP INDEX un", "42704"),
+        ("ALTER TABLE u DROP note, DROP COLUMN seq", "ok"), ("SELECT nextval('t_seq_seq')", "42P01"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+        db.check_integrity().unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.reopen();
+    assert_eq!(show(&db, "INSERT INTO u DEFAULT VALUES RETURNING *"), "6|NULL|9.0|7"); // numery z nieudanych INSERT-ów nie przetrwały otwarcia
+    assert_eq!(show(&db, "SELECT name, \"Order\" FROM u WHERE id < 4"), "a|1.5; b|3.0; c|NULL");
+    // klucz główny: zdjęcie, dodanie na innej kolumnie, usunięcie kolumny klucza
+    db.execute("ALTER TABLE u DROP CONSTRAINT t_pkey", &[]).unwrap();
+    db.execute("INSERT INTO u (name) VALUES ('z')", &[]).unwrap();
+    db.execute("UPDATE u SET name = 'n' || id WHERE name IS NULL", &[]).unwrap();
+    db.execute("ALTER TABLE u ADD CONSTRAINT pk PRIMARY KEY (name)", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT name FROM u"), "1234567; a; b; c; d; n6; z");
+    db.execute("ALTER TABLE u DROP COLUMN name", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT count(*), max(id) FROM u"), "7|7");
+    db.check_integrity().unwrap();
+    // rollback cofa także zmiany schematu
+    let mut tx = db.begin().unwrap();
+    tx.execute("ALTER TABLE u DROP COLUMN id", &[]).unwrap();
+    tx.execute("ALTER TABLE u RENAME TO w", &[]).unwrap();
+    tx.rollback();
+    assert_eq!(show(&db, "SELECT max(id) FROM u"), "7");
+
+    db.execute("CREATE SEQUENCE s", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT nextval('s')"), "1");
+    db.execute("ALTER SEQUENCE s INCREMENT BY 50", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT nextval('s')"), "51");
+    let mut tx = db.begin().unwrap();
+    tx.execute("ALTER SEQUENCE s RESTART WITH 7", &[]).unwrap();
+    tx.rollback();
+    assert_eq!(show(&db, "SELECT nextval('s')"), "101");
+    db.execute("ALTER SEQUENCE s RESTART", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT nextval('s')"), "1");
+    db.execute("DROP TABLE u", &[]).unwrap();
+    db.execute("DROP SEQUENCE s", &[]).unwrap();
+    let s = db.check_integrity().unwrap();
+    assert_eq!((s.entries, s.free_pages + 2), (1, s.total_pages));
+}
+
+/// Zmiana typu dużej tabeli z indeksami i długimi wartościami przy małym cache.
+#[test]
+fn alter_rebuilds_large_table() {
+    let db = TempDb::with(&["CREATE TABLE t (id INT PRIMARY KEY, n INT UNIQUE, v TEXT)", "CREATE INDEX ON t (v)"]);
+    let mut tx = db.begin().unwrap();
+    for i in 0..3000 {
+        tx.execute("INSERT INTO t VALUES ($1, $2, $3)", &[i.into(), (i * 7919 % 3001).into(), format!("v{}", i % 10).into()]).unwrap();
+    }
+    tx.commit().unwrap();
+    let old = db.read();
+    db.execute("ALTER TABLE t ALTER n TYPE TEXT USING 'k' || n, ADD big TEXT DEFAULT 'abc', DROP id", &[]).unwrap();
+    db.check_integrity().unwrap();
+    assert_eq!(show(&db, "SELECT count(*), count(DISTINCT n), min(big) FROM t"), "3000|3000|abc");
+    assert_eq!(show(&db, "SELECT count(*) FROM t WHERE v = 'v3'"), "300");
+    // czytelnik sprzed zmiany dalej widzi starą tabelę
+    let r = old.query("SELECT id, n FROM t WHERE id = 1", &[]).unwrap().next().unwrap().unwrap();
+    assert_eq!(r.values(), [Value::Integer(1), Value::Integer(7919 % 3001)]);
+}
+
+#[test]
+fn foreign_keys() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE p (id BIGINT PRIMARY KEY, a INT, b TEXT, UNIQUE (a, b))",
+        "INSERT INTO p VALUES (1, 1, 'x'), (2, 2, 'y'), (3, 3, 'z'), (4, 4, 'q')",
+        "CREATE TABLE c (id INT PRIMARY KEY, p INT DEFAULT 4 REFERENCES p, b TEXT, a INT, FOREIGN KEY (b, a) REFERENCES p (b, a) ON UPDATE CASCADE ON DELETE SET NULL)",
+    ]);
+    let e = sql_error(db.execute("INSERT INTO c VALUES (1, 9)", &[]));
+    assert_eq!((e.code, e.message.as_str()), ("23503", "insert or update on table \"c\" violates foreign key constraint \"c_p_fkey\""));
+    assert_eq!(e.detail.as_deref(), Some("Key (p)=(9) is not present in table \"p\"."));
+    db.execute("INSERT INTO c VALUES (1, 1, NULL, 1), (2, NULL, 'y', 2), (3, NULL, 'nope', NULL)", &[]).unwrap(); // NULL wyłącza sprawdzanie
+    db.reopen();
+    let e = sql_error(db.execute("DELETE FROM p", &[]));
+    assert_eq!((e.code, e.message.as_str()), ("23503", "update or delete on table \"p\" violates foreign key constraint \"c_p_fkey\" on table \"c\""));
+    assert_eq!(e.detail.as_deref(), Some("Key (id)=(1) is still referenced from table \"c\"."));
+    db.execute("UPDATE p SET a = a * 10, b = b || '!' WHERE id = 2", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT a, b FROM c WHERE id = 2"), "20|y!");
+    db.execute("DELETE FROM p WHERE id = 2", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT * FROM c"), "1|1|NULL|1; 2|NULL|NULL|NULL; 3|NULL|nope|NULL");
+    db.check_integrity().unwrap();
+
+    for (sql, want) in [
+        ("UPDATE p SET id = id + 10", "23503"), ("UPDATE p SET id = 5 - id WHERE id IN (1, 4)", "ok"), // klucz 1 nadal istnieje
+        ("UPDATE c SET p = 77", "23503"), ("DROP TABLE p", "2BP01"), ("ALTER TABLE p DROP COLUMN id", "2BP01"), ("ALTER TABLE p DROP CONSTRAINT p_pkey", "2BP01"),
+        ("CREATE TABLE x (a INT REFERENCES nope)", "42P01"), ("CREATE TABLE x (a INT REFERENCES p (a))", "42830"), ("CREATE TABLE x (a TEXT REFERENCES p)", "42804"),
+        ("CREATE TABLE x (a NUMERIC REFERENCES p)", "0A000"), ("CREATE TABLE x (a INT REFERENCES p (a, b))", "42830"), ("CREATE TABLE x (a INT REFERENCES p (zz))", "42703"),
+        ("CREATE TABLE x (a INT REFERENCES p DEFERRABLE)", "0A000"), ("ALTER TABLE c ADD FOREIGN KEY (id) REFERENCES p", "23503"),
+        ("CREATE UNIQUE INDEX pu ON p (b)", "ok"), ("CREATE TABLE x (b TEXT REFERENCES p (b))", "ok"), ("DROP INDEX pu", "2BP01"), ("DROP TABLE x", "ok"), ("DROP INDEX pu", "ok"),
+        ("ALTER TABLE p ALTER id TYPE INT", "ok"), ("ALTER TABLE p ALTER id TYPE TEXT", "0A000"),
+        ("ALTER TABLE p RENAME id TO pid", "ok"), ("ALTER TABLE p RENAME TO parent", "ok"), ("INSERT INTO c VALUES (9, 99)", "23503"), ("INSERT INTO c VALUES (9, 3)", "ok"),
+        ("ALTER TABLE c DROP CONSTRAINT c_p_fkey", "ok"), ("INSERT INTO c VALUES (10, 99)", "ok"), ("DROP TABLE parent", "2BP01"), ("DROP TABLE parent CASCADE", "ok"),
+        ("INSERT INTO c VALUES (11, 99, 'a', 1)", "ok"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+        db.check_integrity().unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
+    // drzewo wskazujące samo na siebie, RESTRICT i SET DEFAULT
+    let db = TempDb::with(&[
+        "CREATE TABLE tree (id INT PRIMARY KEY, up INT REFERENCES tree ON DELETE CASCADE ON UPDATE CASCADE)",
+        "INSERT INTO tree VALUES (3, 2), (2, 1), (1, NULL), (4, 4), (5, 4)", // rodzic może być dalej w tej samej instrukcji
+        "CREATE TABLE r (t INT REFERENCES tree ON DELETE RESTRICT)",
+        "CREATE TABLE d (t INT DEFAULT 5 REFERENCES tree ON DELETE SET DEFAULT)",
+        "INSERT INTO r VALUES (3)",
+        "INSERT INTO d VALUES (4), (1)",
+    ]);
+    assert_eq!(code(&db, "DELETE FROM tree WHERE id = 1"), "23503"); // kaskada dochodzi do 3, a tam RESTRICT
+    db.execute("DELETE FROM r", &[]).unwrap();
+    db.execute("UPDATE tree SET id = id + 100 WHERE id < 3", &[]).unwrap_err(); // d: ON UPDATE NO ACTION
+    assert_eq!(db.execute("DELETE FROM tree WHERE id = 1", &[]).unwrap(), 1);
+    assert_eq!(show(&db, "SELECT * FROM tree"), "4|4; 5|4");
+    assert_eq!(show(&db, "SELECT t FROM d ORDER BY t"), "4; 5");
+    assert_eq!(code(&db, "DELETE FROM tree WHERE id = 4"), "23503"); // domyślna 5 też znika
+    assert_eq!(code(&db, "DELETE FROM tree WHERE id = 5"), "23503"); // domyślna = właśnie usuwana
+    db.execute("DELETE FROM d", &[]).unwrap();
+    db.execute("UPDATE tree SET id = id + 1", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT * FROM tree"), "5|5; 6|5");
+    assert_eq!(db.execute("DELETE FROM tree", &[]).unwrap(), 2);
+    db.execute("DROP TABLE tree, r, d", &[]).unwrap();
+    db.check_integrity().unwrap();
+}
+
+/// Losowe zmiany rodziców i dzieci (kaskada, SET NULL, NO ACTION) porównywane z modelem.
+#[test]
+fn random_foreign_keys_match_model() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE p (id INT PRIMARY KEY)",
+        "CREATE TABLE c0 (id INT PRIMARY KEY, p INT REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE)",
+        "CREATE TABLE c1 (id INT PRIMARY KEY, p INT REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL)",
+        "CREATE TABLE c2 (id INT PRIMARY KEY, p INT REFERENCES p)",
+        "CREATE INDEX ON c0 (p)",
+    ]);
+    let mut parents = std::collections::BTreeSet::new();
+    let mut kids: [BTreeMap<i32, Option<i32>>; 3] = Default::default();
+    let mut rng = Rng(0xF00D);
+    for step in 0..4000 {
+        let (id, p) = (rng.below(300) as i32, rng.below(60) as i32);
+        let k = if rng.below(8) == 0 { 2 } else { rng.below(2) as usize };
+        match rng.below(10) {
+            0..3 => assert_eq!(db.execute("INSERT INTO p VALUES ($1)", &[p.into()]).is_ok(), parents.insert(p)),
+            3..7 => {
+                let ok = parents.contains(&p) && !kids[k].contains_key(&id);
+                assert_eq!(db.execute(&format!("INSERT INTO c{k} VALUES ($1, $2)"), &[id.into(), p.into()]).is_ok(), ok);
+                if ok {
+                    kids[k].insert(id, Some(p));
+                }
+            }
+            7 => {
+                let n = db.execute(&format!("DELETE FROM c{k} WHERE id BETWEEN $1 AND $1 + 5"), &[id.into()]).unwrap();
+                let before = kids[k].len();
+                kids[k].retain(|i, _| !(id..=id + 5).contains(i));
+                assert_eq!(n as usize, before - kids[k].len());
+            }
+            8 => {
+                let hit = |x: &i32| (p..p + 3).contains(x);
+                let ok = !kids[2].values().flatten().any(hit);
+                assert_eq!(db.execute("DELETE FROM p WHERE id >= $1 AND id < $1 + 3", &[p.into()]).is_ok(), ok);
+                if ok {
+                    parents.retain(|x| !hit(x));
+                    kids[0].retain(|_, x| !x.as_ref().is_some_and(hit));
+                    kids[1].values_mut().filter(|x| x.as_ref().is_some_and(hit)).for_each(|x| *x = None);
+                }
+            }
+            _ if rng.below(20) == 0 => db.reopen(),
+            _ => {
+                let to = p + 1 + rng.below(9) as i32;
+                let ok = parents.contains(&p) && !parents.contains(&to) && !kids[2].values().any(|x| *x == Some(p));
+                let r = db.execute("UPDATE p SET id = $2 WHERE id = $1", &[p.into(), to.into()]);
+                assert_eq!(r.unwrap_or(0) == 1, ok);
+                if ok {
+                    parents.remove(&p);
+                    parents.insert(to);
+                    kids[0].values_mut().filter(|x| **x == Some(p)).for_each(|x| *x = Some(to));
+                    kids[1].values_mut().filter(|x| **x == Some(p)).for_each(|x| *x = None);
+                }
+            }
+        }
+        if step % 100 == 99 {
+            db.check_integrity().unwrap();
+            for (k, kids) in kids.iter().enumerate() {
+                let want: Vec<String> = kids.iter().map(|(i, p)| format!("{i}|{}", p.map_or("NULL".into(), |p| p.to_string()))).collect();
+                assert_eq!(show(&db, &format!("SELECT * FROM c{k}")), want.join("; "), "step {step}");
+            }
+        }
+    }
+    assert!(kids.iter().all(|k| k.len() > 5));
+}
+
+#[test]
+fn information_schema() {
+    let db = TempDb::with(&[
+        "CREATE SEQUENCE s START 10 INCREMENT 50",
+        "CREATE TABLE p (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, name VARCHAR(20) NOT NULL DEFAULT 'x' UNIQUE, price NUMERIC(8,2) CHECK (price > 0))",
+        "CREATE TABLE c (n SERIAL, at TIMESTAMP(3), p BIGINT, CONSTRAINT fk FOREIGN KEY (p) REFERENCES p ON DELETE CASCADE)",
+    ]);
+    for (sql, want) in [
+        ("SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = current_schema() ORDER BY 1", "c|BASE TABLE; p|BASE TABLE"),
+        ("SELECT column_name, ordinal_position, column_default, is_nullable, data_type, udt_name FROM information_schema.columns c WHERE c.table_name = 'p' ORDER BY ordinal_position",
+            "id|1|NULL|NO|bigint|int8; name|2|'x'|NO|character varying|varchar; price|3|NULL|YES|numeric|numeric"),
+        ("SELECT character_maximum_length, numeric_precision, numeric_scale, is_identity, identity_generation, identity_start FROM information_schema.columns WHERE table_name = 'p'",
+            "NULL|64|0|YES|BY DEFAULT|1; 20|NULL|NULL|NO|NULL|NULL; NULL|8|2|NO|NULL|NULL"),
+        ("SELECT column_default, datetime_precision FROM information_schema.columns WHERE table_name = 'c'", "nextval('c_n_seq'::regclass)|NULL; NULL|3; NULL|NULL"),
+        ("SELECT table_name, constraint_name, constraint_type FROM information_schema.table_constraints",
+            "c|fk|FOREIGN KEY; p|p_pkey|PRIMARY KEY; p|p_name_key|UNIQUE; p|p_price_check|CHECK"),
+        ("SELECT constraint_name, column_name, ordinal_position, position_in_unique_constraint FROM information_schema.key_column_usage", "fk|p|1|1; p_pkey|id|1|NULL; p_name_key|name|1|NULL"),
+        ("SELECT table_name, column_name FROM information_schema.constraint_column_usage WHERE constraint_name = 'fk'", "p|id"),
+        ("SELECT constraint_name, unique_constraint_name, update_rule, delete_rule FROM information_schema.referential_constraints", "fk|p_pkey|NO ACTION|CASCADE"),
+        ("SELECT constraint_name, check_clause FROM information_schema.check_constraints", "p_price_check|(price > 0)"),
+        ("SELECT sequence_name, start_value, increment FROM information_schema.sequences", "c_n_seq|1|1; s|10|50"),
+        ("SELECT count(*) FROM information_schema.schemata", "2"), ("SELECT current_schema, current_database()", "public|jadeite"),
+        ("SELECT information_schema.tables.table_name FROM information_schema.tables LIMIT 1", "c"),
+    ] {
+        assert_eq!(show(&db, sql), want, "{sql}");
+    }
+    for (sql, want) in [
+        ("SELECT * FROM information_schema.nope", "42P01"), ("DELETE FROM information_schema.tables", "42501"), ("SELECT * FROM tables", "42P01"),
+        ("SELECT nope FROM information_schema.tables", "42703"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    // widok należy do transakcji: widać własne zmiany, snapshot widzi stare
+    let old = db.read();
+    let mut tx = db.begin().unwrap();
+    tx.execute("DROP TABLE c", &[]).unwrap();
+    let count = |r: jadeite::Rows| r.count();
+    assert_eq!(count(tx.query("SELECT 1 FROM information_schema.tables", &[]).unwrap()), 1);
+    tx.commit().unwrap();
+    assert_eq!(count(old.query("SELECT 1 FROM information_schema.tables", &[]).unwrap()), 2);
+}
+
+/// Plik zapisany przez prawdziwą wersję z formatem 5 (faza 5b).
+#[test]
+fn format_5_file_still_works() {
+    let mut db = TempDb::new();
+    db.db = None;
+    remove(&db.path);
+    std::fs::write(&db.path, include_bytes!("data/format5.jdt")).unwrap();
+    db.reopen();
+    db.check_integrity().unwrap();
+    assert_eq!(show(&db, "SELECT * FROM t"), "1|a|1.50|2024-02-29; 2|b|NULL|NULL");
+    assert_eq!(show(&db, "SELECT nextval('s')"), "6");
+    db.execute("CREATE TABLE c (t INT REFERENCES t ON DELETE CASCADE, code TEXT REFERENCES t (code))", &[]).unwrap();
+    db.execute("ALTER TABLE t ADD COLUMN extra TEXT", &[]).unwrap();
+    db.execute("INSERT INTO c VALUES (2, 'a')", &[]).unwrap();
+    db.reopen();
+    assert_eq!(code(&db, "DELETE FROM t WHERE id = 1"), "23503");
+    db.execute("DELETE FROM t WHERE d IS NULL", &[]).unwrap();
+    assert_eq!(show(&db, "INSERT INTO t (n) VALUES (2) RETURNING *"), "3|NULL|2.00|NULL|NULL");
+    assert_eq!(show(&db, "SELECT count(*) FROM c"), "0");
     db.check_integrity().unwrap();
 }

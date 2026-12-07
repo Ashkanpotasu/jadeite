@@ -42,7 +42,7 @@ const FUTURE_TYPES: &[&str] = &[
 
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
 const FUTURE_STATEMENTS: &[&str] = &[
-    "alter", "analyze", "begin", "call", "comment", "commit", "copy", "do", "end", "explain", "grant", "lock",
+    "analyze", "begin", "call", "comment", "commit", "copy", "do", "end", "explain", "grant", "lock",
     "merge", "release", "reset", "revoke", "rollback", "savepoint", "set", "show", "start", "table", "truncate",
     "vacuum", "values", "with",
 ];
@@ -82,6 +82,23 @@ pub fn parse_expr(sql: &str) -> Result<Expr> {
         return Err(p.unexpected());
     }
     Ok(e)
+}
+
+/// Zmienia w tekście wyrażenia nazwę kolumny (`table` = nazwę tabeli przed kropką).
+pub fn rename_in_expr(text: &str, old: &str, new: &str, table: bool) -> Result<String> {
+    let mut hits = Vec::new();
+    parse_expr(text)?.visit_columns(&mut |t, c| {
+        hits.extend(if table { t } else { Some(c) }.filter(|n| n.text == old).map(|n| n.pos));
+    });
+    let simple = new.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !new.starts_with(|c: char| c.is_ascii_digit())
+        && !RESERVED.contains(&new);
+    let new = if simple { new.to_string() } else { format!("\"{}\"", new.replace('"', "\"\"")) };
+    let mut out = text.to_string();
+    for t in tokenize(text)?.iter().rev().filter(|t| hits.contains(&t.pos)) {
+        out.replace_range(t.pos..t.end, &new);
+    }
+    Ok(out)
 }
 
 struct Parser<'a> {
@@ -222,6 +239,9 @@ impl<'a> Parser<'a> {
         if !self.eat_op(".") {
             return Ok(first);
         }
+        if first.text == "information_schema" {
+            return Err(sql_err_at("42501", "permission denied for schema information_schema", first.pos));
+        }
         if first.text != "public" {
             return Err(sql_err_at("3F000", format!("schema \"{}\" does not exist", first.text), first.pos));
         }
@@ -265,12 +285,23 @@ impl<'a> Parser<'a> {
 
     fn table_ref(&mut self) -> Result<TableRef> {
         self.reject(&["only", "lateral"])?;
-        let name = self.table_name()?;
+        self.aliased(false)
+    }
+
+    /// Tabela z aliasem; `system` = z `information_schema` (tylko SELECT).
+    fn aliased(&mut self, system: bool) -> Result<TableRef> {
+        let name = if system {
+            let pos = self.pos();
+            self.i += 2;
+            Name { text: self.name()?.text, pos }
+        } else {
+            self.table_name()?
+        };
         let alias = match self.eat_kw("as") {
             true => Some(self.name()?.text),
             false => self.alias(&["set", "values", "overriding", "default"])?,
         };
-        Ok(TableRef { name, alias })
+        Ok(TableRef { name, system, alias })
     }
 
     fn type_name(&mut self) -> Result<DataType> {
@@ -410,6 +441,8 @@ impl<'a> Parser<'a> {
             "delete" => self.delete(),
             "create" if self.is_kw_at(1, "table") => self.create_table().map(Statement::CreateTable),
             "drop" if self.is_kw_at(1, "table") => self.drop_table(),
+            "alter" if self.is_kw_at(1, "table") => self.alter_table(),
+            "alter" if self.is_kw_at(1, "sequence") => self.alter_sequence(),
             "create" if self.is_kw_at(1, "sequence") => {
                 self.i += 2;
                 let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
@@ -430,7 +463,7 @@ impl<'a> Parser<'a> {
                 self.eat_kw("restrict");
                 Ok(if sequence { Statement::DropSequence { names, if_exists } } else { Statement::DropIndex { names, if_exists } })
             }
-            "create" | "drop" => {
+            "create" | "drop" | "alter" => {
                 let Tok::Word(what) = self.peek_at(1).clone() else {
                     self.advance();
                     return Err(self.unexpected());
@@ -543,7 +576,7 @@ impl<'a> Parser<'a> {
         let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
         let name = self.table_name()?;
         self.reject(&["as", "of", "partition"])?;
-        let mut t = CreateTable { name, if_not_exists, columns: Vec::new(), primary_key: None, unique: vec![], checks: vec![] };
+        let mut t = CreateTable { name, if_not_exists, columns: Vec::new(), primary_key: None, unique: vec![], checks: vec![], foreign: vec![] };
         self.expect_op("(")?;
         if !self.is_op(")") {
             self.comma_list(|p| p.table_element(&mut t))?;
@@ -568,10 +601,15 @@ impl<'a> Parser<'a> {
             t.unique.push((constraint, self.names()?));
             return self.reject(&["deferrable", "initially", "include", "using"]);
         }
+        if self.eat_kw("foreign") {
+            self.expect_kw("key")?;
+            let columns = self.names()?;
+            return self.references(t, constraint, columns);
+        }
         if self.is_kw("check") {
             return self.check(t, constraint);
         }
-        self.reject(&["foreign", "exclude", "like"])?;
+        self.reject(&["exclude", "like"])?;
         if constraint.is_some() {
             return Err(self.unexpected());
         }
@@ -630,6 +668,8 @@ impl<'a> Parser<'a> {
                 t.unique.push((constraint, vec![name.clone()]));
             } else if self.is_kw("check") {
                 self.check(t, constraint)?;
+            } else if self.is_kw("references") {
+                self.references(t, constraint, vec![name.clone()])?;
             } else if self.eat_kw("generated") {
                 let kind = if self.eat_kw("always") {
                     Identity::Always
@@ -662,7 +702,7 @@ impl<'a> Parser<'a> {
                 }
                 col.not_null = true;
             } else {
-                self.reject(&["references", "collate", "deferrable", "initially"])?;
+                self.reject(&["collate", "deferrable", "initially"])?;
                 if constraint.is_some() {
                     return Err(self.unexpected());
                 }
@@ -675,6 +715,174 @@ impl<'a> Parser<'a> {
         }
         t.columns.push(col);
         Ok(())
+    }
+
+    /// `REFERENCES tabela (kolumny) ON DELETE ... ON UPDATE ...`
+    fn references(&mut self, t: &mut CreateTable, name: Option<Name>, columns: Vec<Name>) -> Result<()> {
+        self.expect_kw("references")?;
+        let table = self.table_name()?;
+        let target = if self.is_op("(") { self.names()? } else { Vec::new() };
+        let (mut on_delete, mut on_update) = (Action::Nothing, Action::Nothing);
+        loop {
+            if self.eat_kw("match") {
+                self.reject(&["full", "partial"])?;
+                self.expect_kw("simple")?;
+            } else if self.eat_kws(&["on", "delete"]) {
+                on_delete = self.action()?;
+            } else if self.eat_kws(&["on", "update"]) {
+                on_update = self.action()?;
+            } else if !self.eat_kws(&["not", "deferrable"]) && !self.eat_kws(&["initially", "immediate"]) {
+                break;
+            }
+        }
+        self.reject(&["deferrable", "initially"])?;
+        if self.is_kw("not") && self.is_kw_at(1, "valid") {
+            return Err(self.unsupported("NOT VALID"));
+        }
+        t.foreign.push((name, References { columns, table, target, on_delete, on_update }));
+        Ok(())
+    }
+
+    fn action(&mut self) -> Result<Action> {
+        let action = if self.eat_kws(&["no", "action"]) {
+            Action::Nothing
+        } else if self.eat_kw("restrict") {
+            Action::Restrict
+        } else if self.eat_kw("cascade") {
+            Action::Cascade
+        } else if self.eat_kws(&["set", "null"]) {
+            Action::SetNull
+        } else if self.eat_kws(&["set", "default"]) {
+            Action::SetDefault
+        } else {
+            return Err(self.unexpected());
+        };
+        if self.is_op("(") {
+            return Err(self.unsupported("a column list in ON DELETE"));
+        }
+        Ok(action)
+    }
+
+    fn cascade(&mut self) -> bool {
+        let cascade = self.eat_kw("cascade");
+        if !cascade {
+            self.eat_kw("restrict");
+        }
+        cascade
+    }
+
+    fn alter_table(&mut self) -> Result<Statement> {
+        self.i += 2;
+        let if_exists = self.eat_kws(&["if", "exists"]);
+        self.eat_kw("only"); // nie ma dziedziczenia tabel, więc ONLY nic nie zmienia
+        let name = self.table_name()?;
+        if self.eat_kw("rename") {
+            let constraint = self.eat_kw("constraint");
+            let action = if !constraint && self.eat_kw("to") {
+                Alter::RenameTable(self.name()?)
+            } else {
+                if !constraint {
+                    self.eat_kw("column");
+                }
+                let old = self.name()?;
+                self.expect_kw("to")?;
+                let new = self.name()?;
+                if constraint { Alter::RenameConstraint(old, new) } else { Alter::RenameColumn(old, new) }
+            };
+            return Ok(Statement::AlterTable { name, if_exists, actions: vec![action] });
+        }
+        let actions = self.comma_list(|p| p.alter_action(&name))?;
+        Ok(Statement::AlterTable { name, if_exists, actions })
+    }
+
+    fn alter_action(&mut self, table: &Name) -> Result<Alter> {
+        if self.eat_kw("add") {
+            let column = self.eat_kw("column");
+            let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
+            let mut element = CreateTable {
+                name: table.clone(),
+                if_not_exists: false,
+                columns: vec![],
+                primary_key: None,
+                unique: vec![],
+                checks: vec![],
+                foreign: vec![],
+            };
+            let pos = self.pos();
+            self.table_element(&mut element)?;
+            if element.columns.is_empty() && (column || if_not_exists) {
+                return Err(sql_err_at("42601", "syntax error: expected a column definition", pos));
+            }
+            return Ok(Alter::Add { if_not_exists, element });
+        }
+        if self.eat_kw("drop") {
+            let constraint = self.eat_kw("constraint");
+            if !constraint {
+                self.eat_kw("column");
+            }
+            let if_exists = self.eat_kws(&["if", "exists"]);
+            let name = self.name()?;
+            let cascade = self.cascade();
+            return Ok(match constraint {
+                true => Alter::DropConstraint { name, if_exists, cascade },
+                false => Alter::DropColumn { name, if_exists, cascade },
+            });
+        }
+        if !self.eat_kw("alter") {
+            let Tok::Word(w) = self.peek() else { return Err(self.unexpected()) };
+            return Err(self.unsupported(&format!("ALTER TABLE ... {}", w.to_uppercase())));
+        }
+        self.eat_kw("column");
+        let column = self.name()?;
+        if self.eat_kw("type") || self.eat_kws(&["set", "data", "type"]) {
+            let ty = self.type_name()?;
+            self.reject(&["collate"])?;
+            let using = if self.eat_kw("using") { Some(self.expr()?) } else { None };
+            Ok(Alter::Type { column, ty, using })
+        } else if self.eat_kws(&["set", "default"]) {
+            let start = self.pos();
+            let e = self.expr()?;
+            let text = self.sql[start..self.toks[self.i - 1].end].to_string();
+            Ok(Alter::Default { column, default: Some((e, text)) })
+        } else if self.eat_kws(&["drop", "default"]) {
+            Ok(Alter::Default { column, default: None })
+        } else if self.eat_kws(&["set", "not", "null"]) {
+            Ok(Alter::NotNull { column, set: true })
+        } else if self.eat_kws(&["drop", "not", "null"]) {
+            Ok(Alter::NotNull { column, set: false })
+        } else if self.eat_kws(&["drop", "identity"]) {
+            Ok(Alter::DropIdentity { column, if_exists: self.eat_kws(&["if", "exists"]) })
+        } else {
+            self.reject(&["add", "set", "drop", "reset", "restart"])?;
+            Err(self.unexpected())
+        }
+    }
+
+    fn alter_sequence(&mut self) -> Result<Statement> {
+        self.i += 2;
+        let if_exists = self.eat_kws(&["if", "exists"]);
+        let name = self.table_name()?;
+        let (mut increment, mut restart) = (None, None);
+        loop {
+            if self.eat_kw("increment") {
+                self.eat_kw("by");
+                let pos = self.pos();
+                increment = Some(self.signed_integer()?);
+                if increment == Some(0) {
+                    return Err(sql_err_at("22023", "INCREMENT must not be zero", pos));
+                }
+            } else if self.eat_kw("restart") {
+                let with = self.eat_kw("with") || matches!(self.peek(), Tok::Number(_) | Tok::Op("-"));
+                restart = Some(if with { Some(self.signed_integer()?) } else { None });
+            } else {
+                break;
+            }
+        }
+        self.reject(&["start", "minvalue", "maxvalue", "no", "cycle", "cache", "owned", "as", "rename", "set", "owner"])?;
+        if increment.is_none() && restart.is_none() {
+            return Err(self.unexpected());
+        }
+        Ok(Statement::AlterSequence { name, if_exists, increment, restart })
     }
 
     /// `CHECK (warunek)`
@@ -708,9 +916,8 @@ impl<'a> Parser<'a> {
         self.i += 2;
         let if_exists = self.eat_kws(&["if", "exists"]);
         let names = self.comma_list(Self::table_name)?;
-        // Nie ma jeszcze obiektów zależnych od tabel, więc CASCADE i RESTRICT znaczą to samo.
-        let _ = self.eat_kw("cascade") || self.eat_kw("restrict");
-        Ok(Statement::DropTable { names, if_exists })
+        let cascade = self.cascade();
+        Ok(Statement::DropTable { names, if_exists, cascade })
     }
 
     fn insert(&mut self) -> Result<Insert> {
@@ -787,7 +994,11 @@ impl<'a> Parser<'a> {
             if self.is_op("(") {
                 return Err(self.unsupported("a subquery in FROM"));
             }
-            from = Some(self.table_ref()?);
+            let schema = matches!(self.peek(), Tok::Word(w) | Tok::Quoted(w) if w == "information_schema");
+            from = Some(match schema && matches!(self.peek_at(1), Tok::Op(".")) {
+                true => self.aliased(true)?,
+                false => self.table_ref()?,
+            });
             if self.is_op("(") {
                 return Err(self.unsupported("a function or column aliases in FROM"));
             }
@@ -1136,7 +1347,14 @@ impl<'a> Parser<'a> {
                     };
                     return Ok(if precision == 6 { (e, 1) } else { (Expr::Cast { expr: bx(e), to, pos }, 2) });
                 }
-                "case" | "array" | "current_time" | "localtime" | "current_user" | "session_user" | "user" | "current_schema" | "current_catalog" => {
+                "current_schema" | "current_catalog" => {
+                    self.advance();
+                    if w == "current_schema" && self.eat_op("(") {
+                        self.expect_op(")")?;
+                    }
+                    return Ok((Expr::Call { name: w.clone(), args: vec![], star: false, distinct: false, pos }, 1));
+                }
+                "case" | "array" | "current_time" | "localtime" | "current_user" | "session_user" | "user" => {
                     return Err(self.unsupported(&w.to_uppercase()));
                 }
                 "exists" | "row" | "interval" | "greatest" | "least" | "extract"
@@ -1176,7 +1394,7 @@ impl<'a> Parser<'a> {
         let mut table = first;
         if self.eat_op(".") {
             // public.tabela.kolumna
-            if table.text != "public" {
+            if !["public", "information_schema"].contains(&table.text.as_str()) {
                 return Err(sql_err_at("3F000", format!("schema \"{}\" does not exist", table.text), table.pos));
             }
             table = second;

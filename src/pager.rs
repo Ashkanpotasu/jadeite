@@ -52,11 +52,11 @@ use crate::storage::Storage;
 use crate::wal::{self, FrameRef, WalWriter};
 
 const MAGIC: &[u8; 8] = b"JADEITE\0";
-const FORMAT_VERSION: u32 = 5;
+const FORMAT_VERSION: u32 = 6;
 /// Najstarsza wersja, którą umiemy otworzyć. Wersja 3 nie miała katalogu SQL, a jego pola
 /// w nagłówku były zerami (= „brak tabel”), więc plik nie wymaga przebudowy: pierwszy
 /// zapis nagłówka podbija numer wersji. Wersja 4 miała prostsze opisy tabel w katalogu
-/// (bez indeksów, CHECK i IDENTITY) – czytamy je dalej.
+/// (bez indeksów, CHECK i IDENTITY), a 5 nie miała kluczy obcych – czytamy je dalej.
 const MIN_FORMAT_VERSION: u32 = 3;
 /// Checkpoint, gdy od poprzedniego przybyło tyle zatwierdzonych ramek (~4 MiB).
 const CHECKPOINT_FRAMES: u64 = 1000;

@@ -81,7 +81,9 @@ pub enum Statement {
     /// Pusty tekst albo sam komentarz.
     Empty,
     CreateTable(CreateTable),
-    DropTable { names: Vec<Name>, if_exists: bool },
+    DropTable { names: Vec<Name>, if_exists: bool, cascade: bool },
+    AlterTable { name: Name, if_exists: bool, actions: Vec<Alter> },
+    AlterSequence { name: Name, if_exists: bool, increment: Option<i64>, restart: Option<Option<i64>> },
     Insert(Insert),
     Select(Box<Select>),
     Update(Update),
@@ -118,6 +120,47 @@ pub struct CreateTable {
     pub unique: Vec<(Option<Name>, Vec<Name>)>,
     /// Nazwa (jeśli podano), warunek i jego tekst.
     pub checks: Vec<(Option<Name>, Expr, String)>,
+    pub foreign: Vec<(Option<Name>, References)>,
+}
+
+/// Klucz obcy tak, jak zapisano w SQL.
+#[derive(Debug, Clone, PartialEq)]
+pub struct References {
+    pub columns: Vec<Name>,
+    pub table: Name,
+    /// Puste = klucz główny tabeli docelowej.
+    pub target: Vec<Name>,
+    pub on_delete: Action,
+    pub on_update: Action,
+}
+
+/// Co zrobić z wierszami wskazującymi na usuwany (zmieniany) wiersz.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Action {
+    /// NO ACTION: błąd, jeśli na końcu instrukcji coś nadal wskazuje na brakujący wiersz.
+    Nothing,
+    /// Błąd od razu.
+    Restrict,
+    Cascade,
+    SetNull,
+    SetDefault,
+}
+
+/// Jedna zmiana w ALTER TABLE.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Alter {
+    /// Element jak w CREATE TABLE: kolumna (z ograniczeniami) albo samo ograniczenie.
+    Add { if_not_exists: bool, element: CreateTable },
+    DropColumn { name: Name, if_exists: bool, cascade: bool },
+    DropConstraint { name: Name, if_exists: bool, cascade: bool },
+    Type { column: Name, ty: DataType, using: Option<Expr> },
+    /// `None` = DROP DEFAULT
+    Default { column: Name, default: Option<(Expr, String)> },
+    NotNull { column: Name, set: bool },
+    DropIdentity { column: Name, if_exists: bool },
+    RenameTable(Name),
+    RenameColumn(Name, Name),
+    RenameConstraint(Name, Name),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,6 +177,8 @@ pub struct ColumnSpec {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableRef {
     pub name: Name,
+    /// Tabela ze schematu `information_schema`.
+    pub system: bool,
     pub alias: Option<String>,
 }
 
@@ -162,6 +207,37 @@ pub enum SelectItem {
     /// `*` albo `t.*`
     All { table: Option<Name>, pos: usize },
     Expr { expr: Expr, alias: Option<String> },
+}
+
+impl Expr {
+    /// Odwiedza odwołania do kolumn: (tabela, kolumna).
+    pub fn visit_columns(&self, f: &mut dyn FnMut(Option<&Name>, &Name)) {
+        match self {
+            Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) => {}
+            Expr::Column { table, name } => f(table.as_ref(), name),
+            Expr::And(l) | Expr::Or(l) | Expr::Call { args: l, .. } => l.iter().for_each(|e| e.visit_columns(f)),
+            Expr::Not(e) | Expr::Neg(e, _) | Expr::Plus(e, _) => e.visit_columns(f),
+            Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } | Expr::IsUnknown { expr, .. } | Expr::Cast { expr, .. } => {
+                expr.visit_columns(f);
+            }
+            Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {
+                left.visit_columns(f);
+                right.visit_columns(f);
+            }
+            Expr::Like { expr, pattern, escape, .. } => {
+                expr.visit_columns(f);
+                pattern.visit_columns(f);
+                if let Some(e) = escape {
+                    e.visit_columns(f);
+                }
+            }
+            Expr::In { expr, list, .. } => {
+                expr.visit_columns(f);
+                list.iter().for_each(|e| e.visit_columns(f));
+            }
+            Expr::Between { expr, low, high, .. } => [expr, low, high].iter().for_each(|e| e.visit_columns(f)),
+        }
+    }
 }
 
 /// Pozycja ORDER BY (w GROUP BY kierunek jest bez znaczenia).

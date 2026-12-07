@@ -62,8 +62,8 @@ jadeite/
 2. ✅ B+drzewo (insert/get/delete, zakresy, prefiksy)
 3. ✅ WAL, odtwarzanie po awarii, transakcje ACID (grudzień 2026)
 4. ✅ MVCC i współbieżność (grudzień 2026) (czytelnicy nie blokują piszących)
-5. ⏭ Parser SQL, katalog (schemat), executor – **5a ✅, 5b ✅** (grudzień 2026), następne 5c
-6. Planer kosztowy ze statystykami, indeksy wtórne, JOIN-y
+5. ✅ Parser SQL, katalog (schemat), executor (5a, 5b, 5c – grudzień 2026)
+6. ⏭ Planer kosztowy ze statystykami, indeksy wtórne, JOIN-y
 7. Szyfrowanie (AES-256-GCM na stronę, klucz z hasła przez Argon2; szyfrowany też WAL i pliki tymczasowe) i kompresja (LZ4 / Zstd)
 8. JSON z indeksowaniem, wyszukiwanie pełnotekstowe, wyszukiwanie wektorowe (HNSW), backup online, point-in-time recovery
 9. Sterownik JDBC (FFM) + tryb serwerowy (opcjonalny, jak w H2)
@@ -81,13 +81,13 @@ czas i awarie – jak TigerBeetle).
 3. ✅ **Faza 3: WAL + transakcje** (`begin/commit/rollback`, autocommit, `SyncMode::Full/Normal`,
    testy awarii przy każdym zapisie na symulowanym dysku).
 4. ✅ **Faza 4: MVCC i współbieżność** (snapshoty czytelników, jeden pisarz, group commit).
-5. **Faza 5: SQL** (zakres i kolejność zatwierdzone przez właściciela, grudzień 2026):
+5. ✅ **Faza 5: SQL** (zakres i kolejność zatwierdzone przez właściciela, grudzień 2026):
    - ✅ **5a**: `CREATE/DROP TABLE`, `INSERT`, `SELECT` (`WHERE`, `ORDER BY`, `LIMIT/OFFSET/FETCH`),
      `UPDATE`, `DELETE`; `PRIMARY KEY`, `NOT NULL`, `DEFAULT`; liczby całkowite, `DOUBLE PRECISION`,
      `BOOLEAN`, `TEXT`/`VARCHAR(n)`, `BYTEA`.
    - ✅ **5b**: `NUMERIC`, daty, `UUID`, `IDENTITY` i sekwencje, `UNIQUE` (podstawowe indeksy –
      przeniesione z fazy 6), `CHECK`, `RETURNING`, `GROUP BY` i agregaty.
-   - ⏭ **5c**: `ALTER TABLE`, klucze obce, `information_schema` (pod Flyway i Hibernate).
+   - ✅ **5c**: `ALTER TABLE`, klucze obce, `information_schema` (pod Flyway i Hibernate).
 6. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
    (Arc + blokada odczytu cache + hash na każdą stronę), get 64 KiB ~4× wolniejszy (16 → 3,5 GiB/s,
    kopia każdej strony łańcucha przez cache). Pomysły: mały cache górnych poziomów drzewa per
@@ -97,7 +97,7 @@ czas i awarie – jak TigerBeetle).
 8. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–4, 5a i 5b)
+## Stan obecny (fazy 1–5)
 
 ### Moduły
 | Plik | Odpowiedzialność |
@@ -117,10 +117,13 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/numeric.rs` | `Numeric`: dokładne liczby dziesiętne (podstawa 10⁹), skale wyników jak w PostgreSQL |
 | `src/sql/datetime.rs` | Daty i czas: kalendarz, parsowanie ISO, zapis tekstowy (zawsze UTC) |
 | `src/sql/expr.rs` | `Binder` (nazwy i typy → `Bound`), funkcje, agregaty, `Sequences`, `eval` (NULL trójwartościowy, LIKE) |
-| `src/sql/exec.rs` | Wybór zakresu klucza (`choose_access`), SELECT (grupowanie, sortowanie), INSERT/UPDATE/DELETE z indeksami i RETURNING, DDL, `Rows`, `Row` |
+| `src/sql/exec.rs` | Wybór zakresu klucza (`choose_access`), SELECT (grupowanie, sortowanie), INSERT/UPDATE/DELETE z indeksami i RETURNING, `Rows`, `Row` |
+| `src/sql/ddl.rs` | CREATE/ALTER/DROP; `rebuild` przepisuje tabelę do nowych drzew |
+| `src/sql/foreign.rs` | Klucze obce: `Effects` zbiera kaskady i sprawdzenia, `settle` na końcu instrukcji |
+| `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/format4.jdt` = plik z prawdziwej wersji 4 |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/format4.jdt` i `format5.jdt` = pliki zapisane przez prawdziwe wersje 4 i 5 |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
 
 ### Publiczne API
@@ -174,7 +177,7 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 5; wersje 3 i 4 otwierają się bez konwersji)
+### Format pliku (wersja formatu 6; wersje 3–5 otwierają się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5`). Liczby w little-endian.
@@ -188,6 +191,8 @@ Strona 0 – nagłówek:
 Wersja 5 dodała: opis tabeli w wersji 2 (indeksy, CHECK, identity), sekwencje i nazwy indeksów w katalogu,
 drzewa indeksów. Indeks: klucz = kolumny (01 + wartość, 02 = NULL); UNIQUE bez NULL-i ma klucz wiersza
 w wartości, pozostałe wpisy mają go na końcu klucza.
+Wersja 6 dodała: klucze obce w opisie tabeli (wersja opisu 3) i wiersze krótsze niż opis tabeli
+(sprzed `ADD COLUMN` bez wartości domyślnej; brakujące ostatnie kolumny = NULL).
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -287,6 +292,15 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Pełny klucz UNIQUE czytany przez `get`, nie iterator (136 → 830 tys./s).
 - Grupowanie: wyrażenia są analizowane normalnie, potem `Bound::over_groups` zamienia klucze i agregaty
   na kolumny wiersza grupy.
+- **Klucze obce**: sprawdzane na końcu instrukcji, po kaskadach (`RESTRICT` od razu). Klucz obcy jest zapisany
+  w tabeli wskazującej; odwrotną listę (`Objects::referrers`) liczy się raz na wersję schematu.
+  Bez indeksu na kolumnie wskazującej kaskada robi jeden pełny skan na instrukcję. Typy obu stron
+  muszą być tego samego rodzaju (INT–BIGINT, TEXT–VARCHAR); inne porównywalne → `0A000`.
+- **ALTER TABLE**: sam opis zmieniają nazwy, DEFAULT, NOT NULL, kolumna bez wartości domyślnej i dłuższy
+  VARCHAR; reszta przepisuje tabelę. Zmiana nazwy kolumny poprawia też teksty CHECK.
+  `ALTER SEQUENCE` i zmiana typu kolumny IDENTITY dają sekwencji nowy numer (rollback = stary stan).
+- `information_schema`: nazwa bazy to `jadeite`, schemat `public`; bez wierszy NOT NULL w `table_constraints`
+  i bez samych tabel systemowych; `column_default` to tekst z SQL (PostgreSQL dopisuje rzutowania).
 - UPDATE/DELETE najpierw zbierają pasujące wiersze, potem zmieniają drzewo. Zmienione klucze UPDATE
   wstawia na końcu, więc `SET id = id + 1` działa zawsze (świadoma różnica: PostgreSQL bywa tu
   zależny od kolejności i zgłasza 23505).
@@ -294,7 +308,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Wyłączna blokada pliku (`File::try_lock`) → `Error::Locked` przy drugim otwarciu.
 
 ### Znane ograniczenia
-- SQL: brak JOIN-ów, podzapytań, `CASE`, `INTERVAL`, zakresów przez indeks; klucz główny i indeksu
+- SQL: brak `TRUNCATE`, widoków, `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak JOIN-ów, podzapytań, `CASE`, `INTERVAL`, zakresów przez indeks; klucz główny i indeksu
   ≤ 512 B; indeks nieunikalny czytany iteratorem (wolny przy małych wpisach – patrz zadanie 7);
   proste zapytania ~10% wolniejsze niż w 5a (przyczyna nieustalona: nie zegar, nie rozmiar `Value`); UPDATE, DELETE z WHERE, sortowanie i `tx.query` trzymają pasujące wiersze w pamięci.
 - Jedna transakcja pisząca naraz (model A); czytelników dowolnie wielu.
@@ -379,6 +393,8 @@ Szósta sesja – faza 5b (na przemian z 5a; API klucz–wartość bez zmian, �
 | GROUP BY, 100 grup (wiersze/s) | – | ~5 000 000 |
 | INSERT: IDENTITY + losowy UNIQUE (1 tx) | – | ~935 000 |
 | SELECT po kolumnie UNIQUE | – | ~826 000 |
+
+Siódma sesja – faza 5c: wszystkie wyniki jak w 5b w granicach szumu (≤ 5%).
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

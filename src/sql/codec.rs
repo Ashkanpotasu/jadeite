@@ -316,11 +316,13 @@ pub fn decode_row(table: &Table, key: &[u8], value: &[u8]) -> Result<Vec<Value>>
     }
     k.finish()?;
     let mut v = Reader(value);
-    if v.len()? != table.stored.len() {
+    // Mniej kolumn niż w tabeli: wiersz sprzed ADD COLUMN. Brakujące (ostatnie) to NULL.
+    let count = v.len()?;
+    if count > table.stored.len() {
         return Err(corrupt());
     }
-    let nulls = v.bytes(table.stored.len().div_ceil(8))?;
-    for (i, &c) in table.stored.iter().enumerate() {
+    let nulls = v.bytes(count.div_ceil(8))?;
+    for (i, &c) in table.stored[..count].iter().enumerate() {
         row[c] = match nulls[i / 8] >> (i % 8) & 1 {
             0 => v.row_value(table.columns[c].ty)?,
             _ => Value::Null,

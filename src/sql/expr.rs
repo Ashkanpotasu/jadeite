@@ -325,13 +325,15 @@ impl<'a> Binder<'a> {
         let missing = format!("function {name}({}) does not exist or is not supported", types.join(", "));
         let missing = || sql_err("42883", missing.clone());
         let started = || *self.now.get_or_init(super::now);
-        let now = |v: Value, t| Ok((Bound::Const(v), Ty::Is(t)));
+        let constant = |v: Value, t| Ok((Bound::Const(v), Ty::Is(t)));
         match (name, bound.len()) {
             ("now" | "transaction_timestamp" | "current_timestamp", 0) => {
-                now(Value::Timestamptz(started()), DataType::Timestamptz(6))
+                constant(Value::Timestamptz(started()), DataType::Timestamptz(6))
             }
-            ("localtimestamp", 0) => now(Value::Timestamp(started()), DataType::Timestamp(6)),
-            ("current_date", 0) => now(Value::Date(started().div_euclid(DAY) as i32), DataType::Date),
+            ("localtimestamp", 0) => constant(Value::Timestamp(started()), DataType::Timestamp(6)),
+            ("current_date", 0) => constant(Value::Date(started().div_euclid(DAY) as i32), DataType::Date),
+            ("current_schema", 0) => constant(Value::Text("public".into()), DataType::Text),
+            ("current_catalog" | "current_database", 0) => constant(Value::Text(super::system::CATALOG.into()), DataType::Text),
             ("gen_random_uuid", 0) => Ok((Bound::RandomUuid, Ty::Is(DataType::Uuid))),
             ("coalesce", 1..) => {
                 let (list, t) = common_type(bound, "COALESCE")?;

@@ -1,0 +1,239 @@
+//! `information_schema`: tabele wirtualne, liczone z katalogu przy każdym zapytaniu.
+//! Kolumny i wartości jak w PostgreSQL (tylko te, które mają u nas sens).
+
+use super::ast::{Action, Identity};
+use super::catalog::{self, Column, Table};
+use super::types::{DataType, Value};
+use crate::error::Result;
+use crate::pager::PageRead;
+
+/// Nazwa bazy: plik zawiera zawsze jedną.
+pub const CATALOG: &str = "jadeite";
+const SCHEMA: &str = "public";
+
+fn text(s: impl Into<String>) -> Value {
+    Value::Text(s.into())
+}
+
+fn yes(b: bool) -> Value {
+    text(if b { "YES" } else { "NO" })
+}
+
+fn int(n: Option<u32>) -> Value {
+    n.map_or(Value::Null, |n| Value::Integer(n as i32))
+}
+
+/// Pełna nazwa obiektu: trzy kolumny (baza, schemat, nazwa).
+fn full(name: &str) -> [Value; 3] {
+    [text(CATALOG), text(SCHEMA), text(name)]
+}
+
+struct Constraint<'a> {
+    name: &'a str,
+    kind: &'static str,
+    columns: Vec<usize>,
+}
+
+/// Ograniczenia tabeli oprócz NOT NULL.
+fn constraints(t: &Table) -> Vec<Constraint<'_>> {
+    let mut out = Vec::new();
+    if !t.primary_key.is_empty() {
+        out.push(Constraint { name: &t.pk_name, kind: "PRIMARY KEY", columns: t.primary_key.clone() });
+    }
+    for ix in t.indexes.iter().filter(|ix| ix.constraint) {
+        out.push(Constraint { name: &ix.name, kind: "UNIQUE", columns: ix.columns.clone() });
+    }
+    for f in &t.foreign {
+        out.push(Constraint { name: &f.name, kind: "FOREIGN KEY", columns: f.columns.clone() });
+    }
+    for c in &t.checks {
+        let mut columns = Vec::new();
+        c.expr.visit_columns(&mut |_, n| columns.extend(t.column(&n.text)));
+        columns.sort_unstable();
+        columns.dedup();
+        out.push(Constraint { name: &c.name, kind: "CHECK", columns });
+    }
+    out
+}
+
+fn rule(a: Action) -> Value {
+    text(match a {
+        Action::Nothing => "NO ACTION",
+        Action::Restrict => "RESTRICT",
+        Action::Cascade => "CASCADE",
+        Action::SetNull => "SET NULL",
+        Action::SetDefault => "SET DEFAULT",
+    })
+}
+
+/// Opis i wiersze tabeli systemowej; `None` = nie ma takiej.
+pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<Value>>)>> {
+    // `#` przed nazwą kolumny = liczba całkowita, reszta to tekst
+    let columns = match name {
+        "schemata" => "catalog_name schema_name schema_owner",
+        "tables" => "table_catalog table_schema table_name table_type is_insertable_into is_typed",
+        "columns" => {
+            "table_catalog table_schema table_name column_name #ordinal_position column_default is_nullable data_type \
+             #character_maximum_length #character_octet_length #numeric_precision #numeric_precision_radix #numeric_scale \
+             #datetime_precision udt_catalog udt_schema udt_name is_identity identity_generation identity_start \
+             identity_increment identity_maximum identity_minimum identity_cycle is_generated generation_expression is_updatable"
+        }
+        "table_constraints" => {
+            "constraint_catalog constraint_schema constraint_name table_catalog table_schema table_name constraint_type \
+             is_deferrable initially_deferred enforced"
+        }
+        "key_column_usage" => {
+            "constraint_catalog constraint_schema constraint_name table_catalog table_schema table_name column_name \
+             #ordinal_position #position_in_unique_constraint"
+        }
+        "constraint_column_usage" => {
+            "table_catalog table_schema table_name column_name constraint_catalog constraint_schema constraint_name"
+        }
+        "referential_constraints" => {
+            "constraint_catalog constraint_schema constraint_name unique_constraint_catalog unique_constraint_schema \
+             unique_constraint_name match_option update_rule delete_rule"
+        }
+        "check_constraints" => "constraint_catalog constraint_schema constraint_name check_clause",
+        "sequences" => {
+            "sequence_catalog sequence_schema sequence_name data_type #numeric_precision #numeric_precision_radix \
+             #numeric_scale start_value minimum_value maximum_value increment cycle_option"
+        }
+        _ => return Ok(None),
+    };
+    let column = |c: &str| Column {
+        name: c.trim_start_matches('#').into(),
+        ty: if c.starts_with('#') { DataType::Integer } else { DataType::Text },
+        not_null: false,
+        default: None,
+        identity: None,
+        sequence: None,
+    };
+    let columns = columns.split_whitespace().map(column).collect();
+    let view = Table::new(0, 0, name.into(), columns, vec![], String::new(), vec![], vec![]);
+
+    let tables = catalog::load_all(p)?;
+    let find = |name: &str| tables.iter().find(|t| t.name == name);
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    match name {
+        "schemata" => rows.extend(["information_schema", SCHEMA].map(|s| vec![text(CATALOG), text(s), text(CATALOG)])),
+        "sequences" => {
+            // jak w PostgreSQL: sekwencje kolumn IDENTITY są ukryte, SERIAL – widoczne
+            let hidden = |n: &String| {
+                tables.iter().flat_map(|t| &t.columns).any(|c| c.identity.is_some() && c.sequence.as_ref() == Some(n))
+            };
+            for s in catalog::load_sequences(p)?.iter().filter(|s| !hidden(&s.name)) {
+                let o = &s.options;
+                let mut row = full(&s.name).to_vec();
+                row.extend([text("bigint"), int(Some(64)), int(Some(2)), int(Some(0))]);
+                row.extend([o.start, o.min, o.max, o.increment].map(|n| text(n.to_string())));
+                row.push(yes(o.cycle));
+                rows.push(row);
+            }
+        }
+        "columns" => {
+            for t in &tables {
+                for (i, c) in t.columns.iter().enumerate() {
+                    let sequence = match &c.sequence {
+                        Some(s) if c.identity.is_some() => catalog::load_sequence(&mut *p, s)?,
+                        _ => None,
+                    };
+                    rows.push(column_row(t, i, c, sequence.map(|s| s.options)));
+                }
+            }
+        }
+        _ => {
+            for t in &tables {
+                if name == "tables" {
+                    rows.push([&full(&t.name)[..], &[text("BASE TABLE"), yes(true), yes(false)]].concat());
+                    continue;
+                }
+                for c in constraints(t) {
+                    let (id, owner) = (full(c.name), full(&t.name));
+                    let foreign = t.foreign.iter().find(|f| c.kind == "FOREIGN KEY" && f.name == c.name);
+                    // tabela docelowa, jej unikalny klucz i jego kolumny
+                    let target = match foreign.and_then(|f| Some((f, find(&f.table)?))) {
+                        Some((f, p)) => {
+                            let cols = p.positions(&f.target)?;
+                            p.unique_key(&cols).map(|(_, ix, key)| (p, ix.map_or(&p.pk_name, |ix| &ix.name), key, cols.clone()))
+                        }
+                        None => None,
+                    };
+                    match name {
+                        "table_constraints" => {
+                            let rest = [text(c.kind), yes(false), yes(false), yes(true)];
+                            rows.push([&id[..], &owner, &rest].concat());
+                        }
+                        "key_column_usage" if c.kind != "CHECK" => {
+                            for (i, &col) in c.columns.iter().enumerate() {
+                                let position = target.as_ref().and_then(|(_, _, key, cols)| key.iter().position(|k| *k == cols[i]));
+                                let rest = [text(&t.columns[col].name), int(Some(i as u32 + 1)), int(position.map(|p| p as u32 + 1))];
+                                rows.push([&id[..], &owner, &rest].concat());
+                            }
+                        }
+                        "constraint_column_usage" => {
+                            let (owner, columns) = match &target {
+                                Some((p, _, _, cols)) => (*p, cols),
+                                None => (t, &c.columns),
+                            };
+                            for &col in columns {
+                                rows.push([&full(&owner.name)[..], &[text(&owner.columns[col].name)], &id].concat());
+                            }
+                        }
+                        "referential_constraints" => {
+                            if let (Some(f), Some((_, key, ..))) = (foreign, &target) {
+                                let rest = [text("NONE"), rule(f.on_update), rule(f.on_delete)];
+                                rows.push([&id[..], &full(key), &rest].concat());
+                            }
+                        }
+                        "check_constraints" if c.kind == "CHECK" => {
+                            let clause = t.checks.iter().find(|x| x.name == c.name).map_or("", |x| &x.text);
+                            rows.push([&id[..], &[text(format!("({clause})"))]].concat());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some((view, rows)))
+}
+
+fn column_row(t: &Table, i: usize, c: &Column, identity: Option<super::ast::SequenceOptions>) -> Vec<Value> {
+    let default = match (&c.default, &c.sequence) {
+        (Some((_, sql)), _) => text(sql),
+        (None, Some(s)) if c.identity.is_none() => text(format!("nextval('{s}'::regclass)")),
+        _ => Value::Null,
+    };
+    let (length, octets) = match c.ty {
+        DataType::Varchar(Some(n)) => (Some(n), Some(n * 4)),
+        DataType::Text | DataType::Varchar(None) => (None, Some(1 << 30)),
+        _ => (None, None),
+    };
+    let (precision, radix, scale) = match c.ty {
+        DataType::SmallInt => (Some(16), Some(2), Some(0)),
+        DataType::Integer => (Some(32), Some(2), Some(0)),
+        DataType::BigInt => (Some(64), Some(2), Some(0)),
+        DataType::Double => (Some(53), Some(2), None),
+        DataType::Numeric(Some((p, s))) => (Some(p.into()), Some(10), Some(s.into())),
+        DataType::Numeric(None) => (None, Some(10), None),
+        _ => (None, None, None),
+    };
+    let time = match c.ty {
+        DataType::Date => Some(0),
+        DataType::Time(p) | DataType::Timestamp(p) | DataType::Timestamptz(p) => Some(p.into()),
+        _ => None,
+    };
+    let mut row = full(&t.name).to_vec();
+    row.extend([text(&c.name), int(Some(i as u32 + 1)), default, yes(!c.not_null), text(c.ty.base_name())]);
+    row.extend([length, octets, precision, radix, scale, time].map(int));
+    row.extend([text(CATALOG), text("pg_catalog"), text(c.ty.internal_name()), yes(c.identity.is_some())]);
+    row.push(match c.identity {
+        None => Value::Null,
+        Some(Identity::Always) => text("ALWAYS"),
+        Some(Identity::ByDefault) => text("BY DEFAULT"),
+    });
+    let option = |get: fn(&super::ast::SequenceOptions) -> i64| identity.as_ref().map_or(Value::Null, |o| text(get(o).to_string()));
+    row.extend([option(|o| o.start), option(|o| o.increment), option(|o| o.max), option(|o| o.min)]);
+    row.extend([yes(identity.is_some_and(|o| o.cycle)), text("NEVER"), Value::Null, yes(true)]);
+    row
+}

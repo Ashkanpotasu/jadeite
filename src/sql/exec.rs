@@ -11,14 +11,14 @@ use super::ast::*;
 use super::catalog::{self, Sequence, Table};
 use super::codec::{decode_row, encode_row, index_entry, index_target, push_key, push_nullable, row_key};
 use super::expr::{AggKind, Aggregate, Binder, Bound, Sequences, eval, eval_bool};
+use super::ddl::{self, join_names};
+use super::foreign::Effects;
 use super::numeric::Numeric;
+use super::system;
 use super::types::{DataType, Value, cast, compare};
 use crate::btree::{BTree, Iter, MAX_KEY_SIZE, Root, Source, prefix_end};
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::{PageRead, WriteView};
-
-/// Limit PostgreSQL.
-const MAX_COLUMNS: usize = 1600;
 
 // ---------------------------------------------------------------- wynik zapytania
 
@@ -224,7 +224,7 @@ fn project(items: &[Bound], row: &[Value]) -> Result<Vec<Value>> {
 }
 
 /// Bajty równe dokładnie wtedy, gdy wartości są równe (NULL równy NULL, 1.0 równe 1.00).
-fn group_key(values: &[Value]) -> Vec<u8> {
+pub(super) fn group_key(values: &[Value]) -> Vec<u8> {
     let mut out = Vec::new();
     values.iter().for_each(|v| push_nullable(&mut out, v));
     out
@@ -508,6 +508,8 @@ enum Scan<'a> {
     Once(bool),
     Points(BTree<Source<'a>>, std::vec::IntoIter<Vec<u8>>),
     Range(Box<Iter<'a>>),
+    /// Gotowe wiersze tabeli systemowej.
+    Rows(std::vec::IntoIter<Vec<Value>>),
     /// Przez indeks. Klucze wierszy są zbierane porcjami na jeden początek klucza.
     Index { source: Source<'a>, table: Arc<Table>, index: usize, exact: bool, prefixes: std::vec::IntoIter<Vec<u8>>, keys: std::vec::IntoIter<Vec<u8>> },
 }
@@ -530,6 +532,7 @@ impl<'a> Scan<'a> {
 
     fn next(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         match self {
+            Scan::Rows(_) => Ok(None), // obsługuje next_match
             Scan::Once(done) => Ok((!std::mem::replace(done, true)).then(Default::default)),
             Scan::Range(it) => it.next().transpose(),
             Scan::Index { source, table, index, exact, prefixes, keys } => loop {
@@ -566,6 +569,14 @@ impl<'a> Scan<'a> {
 
 /// Następny wpis spełniający warunek: (klucz, wiersz).
 fn next_match(scan: &mut Scan, table: Option<&Table>, filter: Option<&Bound>) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
+    if let Scan::Rows(rows) = scan {
+        for row in rows {
+            if filter.map(|f| eval_bool(f, &row)).transpose()?.is_none_or(|f| f == Some(true)) {
+                return Ok(Some((Vec::new(), row)));
+            }
+        }
+        return Ok(None);
+    }
     while let Some((key, value)) = scan.next()? {
         let row = match table {
             Some(t) => decode_row(t, &key, &value)?,
@@ -596,6 +607,12 @@ impl Env<'_> {
     fn table<P: PageRead>(&self, p: &mut P, name: &Name) -> Result<Arc<Table>> {
         let t = self.shared.objects.table(p, self.private, &name.text)?;
         t.ok_or_else(|| sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
+    }
+
+    /// Tabela, która musi istnieć (wskazuje na nią klucz obcy).
+    pub(super) fn existing<P: PageRead>(&self, p: &mut P, name: &str) -> Result<Arc<Table>> {
+        let t = self.shared.objects.table(p, self.private, name)?;
+        t.ok_or_else(|| Error::Corruption(format!("foreign key points to a missing table \"{name}\"")))
     }
 }
 
@@ -705,7 +722,16 @@ pub(crate) fn select<'a>(
     s: &Select,
     writer: bool,
 ) -> Result<(Rows<'a>, Vec<Arc<Sequence>>)> {
+    let mut system_rows = None;
     let table = match &s.from {
+        Some(t) if t.system => {
+            let Some((view, rows)) = system::view(&mut source, &t.name.text)? else {
+                let msg = format!("relation \"information_schema.{}\" does not exist or is not supported", t.name.text);
+                return Err(sql_err_at("42P01", msg, t.name.pos));
+            };
+            system_rows = Some(rows.into_iter());
+            Some(Arc::new(view))
+        }
         Some(t) => Some(env.table(&mut source, &t.name)?),
         None => None,
     };
@@ -771,9 +797,10 @@ pub(crate) fn select<'a>(
         group = Some(Box::new(GroupPlan { keys, distinct_keys, aggregates, having }));
     }
 
-    let scan = match &table {
-        None => Scan::Once(false),
-        Some(t) => {
+    let scan = match (&table, system_rows) {
+        (None, _) => Scan::Once(false),
+        (_, Some(rows)) => Scan::Rows(rows),
+        (Some(t), None) => {
             let (access, fixed, in_key_order) = choose_access(t, filter.as_ref())?;
             if group.is_none() && in_key_order && key_order_suffices(t, fixed, &order) {
                 order.clear();
@@ -836,29 +863,26 @@ pub(crate) struct Outcome {
 
 /// Wykonuje dowolną instrukcję w transakcji piszącej.
 pub(crate) fn execute(w: &mut WriteView, env: Env, stmt: &Statement) -> Result<Outcome> {
-    let objects = &env.shared.objects;
     match stmt {
         Statement::Empty => {}
-        Statement::CreateTable(c) => create_table(w, env, c)?,
-        Statement::DropTable { names, if_exists } => {
-            for n in names {
-                match catalog::load(&mut *w, &n.text)? {
-                    Some(t) => catalog::drop_table(w, &t)?,
-                    None if *if_exists => {}
-                    None => return Err(sql_err_at("42P01", format!("table \"{}\" does not exist", n.text), n.pos)),
-                }
-            }
-        }
+        Statement::CreateTable(c) => ddl::create_table(w, env, c)?,
+        Statement::DropTable { names, if_exists, cascade } => ddl::drop_tables(w, names, *if_exists, *cascade)?,
+        Statement::AlterTable { name, if_exists, actions } => ddl::alter_table(w, env, name, *if_exists, actions)?,
         Statement::CreateSequence { name, if_not_exists, options } => {
-            if free_name(w, name, *if_not_exists)? {
-                catalog::create_sequence(w, objects, &name.text, *options, false)?;
+            if ddl::free_name(w, name, *if_not_exists)? {
+                catalog::create_sequence(w, &env.shared.objects, &name.text, *options, false)?;
             }
         }
-        Statement::DropSequence { names, if_exists } => names.iter().try_for_each(|n| drop_sequence(w, env, n, *if_exists))?,
-        Statement::CreateIndex { name, if_not_exists, unique, table, columns } => {
-            create_index(w, env, name.as_ref(), *if_not_exists, *unique, table, columns)?;
+        Statement::AlterSequence { name, if_exists, increment, restart } => {
+            ddl::alter_sequence(w, env, name, *if_exists, *increment, *restart)?;
         }
-        Statement::DropIndex { names, if_exists } => names.iter().try_for_each(|n| drop_index(w, n, *if_exists))?,
+        Statement::DropSequence { names, if_exists } => {
+            names.iter().try_for_each(|n| ddl::drop_sequence(w, env, n, *if_exists))?;
+        }
+        Statement::CreateIndex { name, if_not_exists, unique, table, columns } => {
+            ddl::create_index(w, name.as_ref(), *if_not_exists, *unique, table, columns)?;
+        }
+        Statement::DropIndex { names, if_exists } => names.iter().try_for_each(|n| ddl::drop_index(w, n, *if_exists))?,
         Statement::Insert(i) => return insert(w, env, i),
         Statement::Update(u) => return update(w, env, u),
         Statement::Delete { table, filter, returning } => return delete(w, env, table, filter.as_ref(), returning),
@@ -872,242 +896,16 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, stmt: &Statement) -> Result<O
     Ok(Outcome { count: 0, rows: None })
 }
 
-/// `true`, gdy nazwa jest wolna; zajęta to błąd albo (IF NOT EXISTS) `false`.
-fn free_name(w: &mut WriteView, n: &Name, if_not_exists: bool) -> Result<bool> {
-    match catalog::name_taken(&mut *w, &n.text)? {
-        false => Ok(true),
-        true if if_not_exists => Ok(false),
-        true => Err(sql_err_at("42P07", format!("relation \"{}\" already exists", n.text), n.pos)),
-    }
-}
-
-/// Nazwa w stylu PostgreSQL: `tabela_kolumny_etykieta`, do 63 bajtów, z numerem, gdy zajęta.
-fn pick_name(w: &mut WriteView, base: &str, label: &str, taken: &mut Vec<String>) -> Result<String> {
-    for n in 0.. {
-        let label = if n == 0 { label.to_string() } else { format!("{label}{n}") };
-        let name = format!("{}_{label}", &base[..base.floor_char_boundary(62 - label.len())]);
-        if !taken.contains(&name) && !catalog::name_taken(&mut *w, &name)? {
-            taken.push(name.clone());
-            return Ok(name);
-        }
-    }
-    unreachable!("some suffix is free")
-}
-
-/// Numery kolumn z listy nazw (klucz główny, UNIQUE, indeks).
-fn key_columns(columns: &[catalog::Column], names: &[Name], what: &str) -> Result<Vec<usize>> {
-    let mut key = Vec::with_capacity(names.len());
-    for n in names {
-        let Some(i) = columns.iter().position(|x| x.name == n.text) else {
-            return Err(sql_err_at("42703", format!("column \"{}\" named in key does not exist", n.text), n.pos));
-        };
-        if key.contains(&i) {
-            return Err(sql_err_at("42701", format!("column \"{}\" appears twice in {what}", n.text), n.pos));
-        }
-        key.push(i);
-    }
-    Ok(key)
-}
-
-fn join_names(columns: &[catalog::Column], key: &[usize], sep: &str) -> String {
-    key.iter().map(|&c| columns[c].name.as_str()).collect::<Vec<_>>().join(sep)
-}
-
-fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> {
-    let table = &c.name.text;
-    if !free_name(w, &c.name, c.if_not_exists)? {
-        return Ok(());
-    }
-    if c.columns.len() > MAX_COLUMNS {
-        return Err(sql_err("54011", format!("tables can have at most {MAX_COLUMNS} columns")));
-    }
-    let mut taken = vec![table.clone()];
-    let mut columns: Vec<catalog::Column> = Vec::with_capacity(c.columns.len());
-    for col in &c.columns {
-        let name = &col.name.text;
-        if columns.iter().any(|x| x.name == *name) {
-            return Err(sql_err_at("42701", format!("column \"{name}\" specified more than once"), col.name.pos));
-        }
-        if let Some((e, _)) = &col.default {
-            // sprawdzamy typ od razu, a nie dopiero przy pierwszym INSERT
-            let sequences = Sequences::new(w, &env.shared.objects, true);
-            Binder::plain(&[], env.now, Some(&sequences)).assign(e, name, col.ty).map_err(|err| match err {
-                Error::Sql(s) if s.code == "42703" => {
-                    sql_err_at("0A000", "cannot use column reference in DEFAULT expression", s.position.unwrap_or(0))
-                }
-                err => err,
-            })?;
-        }
-        let sequence = match &col.sequence {
-            None => None,
-            Some((_, options)) => {
-                let seq = pick_name(w, &format!("{table}_{name}"), "seq", &mut taken)?;
-                catalog::create_sequence(w, &env.shared.objects, &seq, *options, true)?;
-                Some(seq)
-            }
-        };
-        columns.push(catalog::Column {
-            name: name.clone(),
-            ty: col.ty,
-            not_null: col.not_null,
-            default: col.default.clone(),
-            identity: col.sequence.and_then(|s| s.0),
-            sequence,
-        });
-    }
-    let mut explicit = |w: &mut WriteView, n: &Name| {
-        if taken.contains(&n.text) || catalog::name_taken(&mut *w, &n.text)? {
-            return Err(sql_err_at("42P07", format!("relation \"{}\" already exists", n.text), n.pos));
-        }
-        taken.push(n.text.clone());
-        Ok(n.text.clone())
-    };
-    let mut key = Vec::new();
-    let mut pk_name = None;
-    if let Some((name, cols)) = &c.primary_key {
-        key = key_columns(&columns, cols, "primary key constraint")?;
-        key.iter().for_each(|&i| columns[i].not_null = true);
-        pk_name = name.as_ref().map(|n| explicit(w, n)).transpose()?;
-    }
-    let mut indexes = Vec::new();
-    for (name, cols) in &c.unique {
-        let cols = key_columns(&columns, cols, "unique constraint")?;
-        let name = name.as_ref().map(|n| explicit(w, n)).transpose()?;
-        indexes.push(catalog::Index { name: name.unwrap_or_default(), root: 0, unique: true, constraint: true, columns: cols });
-    }
-    if !key.is_empty() && pk_name.is_none() {
-        pk_name = Some(pick_name(w, table, "pkey", &mut taken)?);
-    }
-    for ix in indexes.iter_mut().filter(|ix| ix.name.is_empty()) {
-        ix.name = pick_name(w, &format!("{table}_{}", join_names(&columns, &ix.columns, "_")), "key", &mut taken)?;
-    }
-
-    // Warunki CHECK analizujemy na gotowym opisie tabeli. Ich nazwy są unikalne w obrębie tabeli.
-    let draft = Table::new(0, 0, table.clone(), columns, vec![], String::new(), vec![], vec![]);
-    let mut checks: Vec<catalog::Check> = Vec::new();
-    for (name, expr, text) in &c.checks {
-        let b = Binder { table: Some(&draft), visible: table, ..Binder::plain(&[], env.now, None) };
-        let mut used = Vec::new();
-        b.boolean(expr, "CHECK")?.columns(&mut used);
-        used.dedup();
-        let exists = |n: &str| checks.iter().any(|c| c.name == n) || c.checks.iter().any(|c| c.0.as_ref().is_some_and(|x| x.text == n));
-        let name = match name {
-            Some(n) if checks.iter().any(|c| c.name == n.text) => {
-                let msg = format!("constraint \"{}\" for relation \"{table}\" already exists", n.text);
-                return Err(sql_err_at("42710", msg, n.pos));
-            }
-            Some(n) => n.text.clone(),
-            None => {
-                let base = match used[..] {
-                    [c] => format!("{table}_{}", draft.columns[c].name),
-                    _ => table.clone(),
-                };
-                let base = &base[..base.floor_char_boundary(50)];
-                let mut names = (0..).map(|n| if n == 0 { format!("{base}_check") } else { format!("{base}_check{n}") });
-                names.find(|n| !exists(n)).unwrap_or_default()
-            }
-        };
-        checks.push(catalog::Check { name, expr: expr.clone(), text: text.clone() });
-    }
-    checks.sort_by(|a, b| a.name.cmp(&b.name)); // PostgreSQL sprawdza warunki alfabetycznie
-    catalog::create(w, &env.shared.objects, table, draft.columns, (key, pk_name.unwrap_or_default()), indexes, checks)
-}
-
-fn drop_sequence(w: &mut WriteView, env: Env, n: &Name, if_exists: bool) -> Result<()> {
-    let Some(seq) = env.shared.objects.sequence(w, true, &n.text)? else {
-        return match if_exists {
-            true => Ok(()),
-            false => Err(sql_err_at("42P01", format!("sequence \"{}\" does not exist", n.text), n.pos)),
-        };
-    };
-    let quoted = [format!("'{}'", n.text), format!("'\"{}\"'", n.text), format!("'public.{}'", n.text)];
-    let uses = |c: &catalog::Column| c.default.as_ref().is_some_and(|(_, text)| quoted.iter().any(|q| text.to_lowercase().contains(&q.to_lowercase())));
-    if seq.owned || catalog::load_all(w)?.iter().any(|t| t.columns.iter().any(uses)) {
-        let msg = format!("cannot drop sequence {} because other objects depend on it", n.text);
-        return Err(sql_err_at("2BP01", msg, n.pos));
-    }
-    catalog::drop_sequence(w, &seq)
-}
-
-fn create_index(
-    w: &mut WriteView,
-    env: Env,
-    name: Option<&Name>,
-    if_not_exists: bool,
-    unique: bool,
-    table: &Name,
-    columns: &[Name],
-) -> Result<()> {
-    let Some(mut t) = catalog::load(&mut *w, &table.text)? else { return env.table(w, table).map(drop) };
-    if let Some(n) = name
-        && !free_name(w, n, if_not_exists)?
-    {
-        return Ok(());
-    }
-    let mut cols = Vec::new();
-    for n in columns {
-        // powtórzona kolumna w indeksie nic nie wnosi
-        let c = t.column(&n.text).ok_or_else(|| sql_err_at("42703", format!("column \"{}\" does not exist", n.text), n.pos))?;
-        if !cols.contains(&c) {
-            cols.push(c);
-        }
-    }
-    let name = match name {
-        Some(n) => n.text.clone(),
-        None => pick_name(w, &format!("{}_{}", t.name, join_names(&t.columns, &cols, "_")), "idx", &mut Vec::new())?,
-    };
-    let root = BTree::create(w)?;
-    let ix = catalog::Index { name, root, unique, constraint: false, columns: cols };
-    let t = {
-        catalog::register_index(w, &ix.name, &t.name)?;
-        t.indexes.push(ix);
-        Arc::new(t)
-    };
-    let ix = t.indexes.last().expect("index was just added");
-    let mut entries = Vec::new();
-    for (key, row) in matching(w, &t, None)? {
-        entries.push((checked_entry(ix, &row, &key)?, row));
-    }
-    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0)); // po kolei = pełne strony
-    let mut tree = BTree::new(&mut *w, Root::Fixed(root));
-    for ((k, v), row) in &entries {
-        if !tree.insert_new(k, v)? {
-            let mut e = sql_err("23505", format!("could not create unique index \"{}\"", ix.name));
-            set_detail(&mut e, format!("{} is duplicated.", key_text(&t, &ix.columns, row)));
-            return Err(e);
-        }
-    }
-    catalog::save_table(w, &t)
-}
-
-fn drop_index(w: &mut WriteView, n: &Name, if_exists: bool) -> Result<()> {
-    let Some(owner) = catalog::index_owner(&mut *w, &n.text)? else {
-        return match if_exists {
-            true => Ok(()),
-            false => Err(sql_err_at("42704", format!("index \"{}\" does not exist", n.text), n.pos)),
-        };
-    };
-    let mut t = catalog::load(&mut *w, &owner)?.ok_or_else(|| Error::Corruption(format!("index without table \"{owner}\"")))?;
-    let Some(i) = t.indexes.iter().position(|ix| ix.name == n.text && !ix.constraint) else {
-        let msg = format!("cannot drop index {0} because constraint {0} on table {owner} requires it", n.text);
-        return Err(sql_err_at("2BP01", msg, n.pos));
-    };
-    let ix = t.indexes.remove(i);
-    BTree::new(&mut *w, Root::Fixed(ix.root)).destroy()?;
-    catalog::unregister_index(w, &ix.name)?;
-    catalog::save_table(w, &t)
-}
-
 // ---------------------------------------------------------------- zmiany danych
 
-fn set_detail(e: &mut Error, detail: String) {
+pub(super) fn set_detail(e: &mut Error, detail: String) {
     if let Error::Sql(e) = e {
         e.detail = Some(detail);
     }
 }
 
 /// `Key (a, b)=(1, x)`
-fn key_text(t: &Table, columns: &[usize], row: &[Value]) -> String {
+pub(super) fn key_text(t: &Table, columns: &[usize], row: &[Value]) -> String {
     let vals: Vec<String> = columns.iter().map(|&c| row[c].to_string()).collect();
     format!("Key ({})=({})", join_names(&t.columns, columns, ", "), vals.join(", "))
 }
@@ -1145,12 +943,12 @@ fn check_row(t: &Table, checks: &[Bound], row: &[Value]) -> Result<()> {
     Ok(())
 }
 
-fn bind_checks(t: &Table, env: Env) -> Result<Vec<Bound>> {
+pub(super) fn bind_checks(t: &Table, env: Env) -> Result<Vec<Bound>> {
     let b = Binder { table: Some(t), visible: &t.name, ..Binder::plain(&[], env.now, None) };
     t.checks.iter().map(|c| b.boolean(&c.expr, "CHECK")).collect()
 }
 
-fn checked_key(t: &Table, row: &[Value]) -> Result<Vec<u8>> {
+pub(super) fn checked_key(t: &Table, row: &[Value]) -> Result<Vec<u8>> {
     let key = row_key(t, row);
     if key.len() > MAX_KEY_SIZE {
         let msg = format!("primary key value is {} bytes long, maximum is {MAX_KEY_SIZE}", key.len());
@@ -1159,7 +957,7 @@ fn checked_key(t: &Table, row: &[Value]) -> Result<Vec<u8>> {
     Ok(key)
 }
 
-fn checked_entry(ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+pub(super) fn checked_entry(ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     let entry = index_entry(ix, row, key);
     if entry.0.len() > MAX_KEY_SIZE {
         let msg = format!("index row size {} exceeds maximum {MAX_KEY_SIZE} for index \"{}\"", entry.0.len(), ix.name);
@@ -1168,7 +966,7 @@ fn checked_entry(ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<(Vec<
     Ok(entry)
 }
 
-fn add_index_entry(w: &mut WriteView, t: &Table, ix: &catalog::Index, key: &[u8], row: &[Value]) -> Result<()> {
+pub(super) fn add_index_entry(w: &mut WriteView, t: &Table, ix: &catalog::Index, key: &[u8], row: &[Value]) -> Result<()> {
     let (k, v) = checked_entry(ix, row, key)?;
     match BTree::new(w, Root::Fixed(ix.root)).insert_new(&k, &v)? {
         true => Ok(()),
@@ -1197,7 +995,7 @@ fn target_column(t: &Table, n: &Name) -> Result<usize> {
 }
 
 /// Wartość domyślna kolumny: z jej sekwencji, z DEFAULT albo NULL.
-fn default_expr(b: &Binder, t: &Table, c: usize) -> Result<Bound> {
+pub(super) fn default_expr(b: &Binder, t: &Table, c: usize) -> Result<Bound> {
     let col = &t.columns[c];
     let b = Binder { params: &[], ..Binder::plain(&[], b.now, b.sequences) };
     match (&col.sequence, &col.default) {
@@ -1288,6 +1086,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
 
     let mut next_id = if t.primary_key.is_empty() { next_row_id(&mut BTree::new(&mut *w, t.tree()))? } else { 0 };
     let mut row = vec![Value::Null; t.columns.len()];
+    let mut written = Vec::new(); // tylko dla kluczy obcych
     for exprs in &rows {
         for (c, e) in targets.iter().zip(exprs).chain(omitted.iter().map(|(c, e)| (c, e))) {
             row[*c] = eval(e, &[])?.into_owned();
@@ -1301,6 +1100,14 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
         };
         insert_row(w, &t, &key, &row)?;
         returning.add(&row)?;
+        if !t.foreign.is_empty() {
+            written.push(row.clone());
+        }
+    }
+    if !written.is_empty() {
+        let mut effects = Effects::default();
+        effects.written(&t, written.iter().map(|r| (None, r.as_slice())));
+        effects.settle(w, env)?;
     }
     returning.finish(w, &used, rows.len() as u64)
 }
@@ -1319,13 +1126,89 @@ fn next_row_id(tree: &mut BTree<&mut WriteView>) -> Result<u64> {
 /// Wszystkie pasujące wiersze naraz – dopiero potem zmieniamy drzewo. Inaczej UPDATE mógłby
 /// trafić na wiersz, który sam przed chwilą przesunął, i zmienić go drugi raz.
 fn matching(w: &mut WriteView, t: &Arc<Table>, filter: Option<&Bound>) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
+    matching_up_to(w, t, filter, &|_| true, usize::MAX)
+}
+
+/// Najwyżej `limit` wierszy spełniających oba warunki.
+pub(super) fn matching_up_to(
+    w: &mut WriteView,
+    t: &Arc<Table>,
+    filter: Option<&Bound>,
+    hit: &dyn Fn(&[Value]) -> bool,
+    limit: usize,
+) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
     let (access, ..) = choose_access(t, filter)?;
     let mut scan = Scan::new(Source::Borrowed(w), t, access);
     let mut out = Vec::new();
-    while let Some(m) = next_match(&mut scan, Some(t), filter)? {
-        out.push(m);
+    while out.len() < limit
+        && let Some(m) = next_match(&mut scan, Some(t), filter)?
+    {
+        if hit(&m.1) {
+            out.push(m);
+        }
     }
     Ok(out)
+}
+
+/// Czy ten warunek wymaga przeczytania całej tabeli?
+pub(super) fn uses_full_scan(t: &Table, filter: &Bound) -> Result<bool> {
+    let (access, fixed, _) = choose_access(t, Some(filter))?;
+    Ok(matches!(access, Access::Range(..)) && fixed == 0)
+}
+
+/// Usuwa wiersze razem z wpisami indeksów; skutki dla kluczy obcych trafiają do `effects`.
+pub(super) fn delete_rows(
+    w: &mut WriteView,
+    env: Env,
+    t: &Table,
+    rows: Vec<(Vec<u8>, Vec<Value>)>,
+    effects: &mut Effects,
+) -> Result<()> {
+    for (key, row) in &rows {
+        BTree::new(&mut *w, t.tree()).delete(key)?;
+        t.indexes.iter().try_for_each(|ix| remove_index_entry(w, ix, key, row))?;
+    }
+    effects.removed(w, env, t, rows.iter().map(|(_, row)| (row.as_slice(), None)))
+}
+
+/// Zmienia wiersze: (klucz, stary, nowy). Dwa etapy: najpierw znikają wszystkie stare klucze
+/// i wpisy indeksów, potem wchodzą nowe. Dzięki temu `SET id = id + 1` nie zderza się samo ze sobą.
+pub(super) fn update_rows(
+    w: &mut WriteView,
+    env: Env,
+    t: &Arc<Table>,
+    rows: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)>,
+    effects: &mut Effects,
+) -> Result<()> {
+    let checks = bind_checks(t, env)?;
+    let mut moved = Vec::new();
+    let mut entries = Vec::new();
+    for (key, old, new) in &rows {
+        check_row(t, &checks, new)?;
+        let new_key = if t.primary_key.is_empty() { key.clone() } else { checked_key(t, new)? };
+        if new_key != *key {
+            BTree::new(&mut *w, t.tree()).delete(key)?;
+            t.indexes.iter().try_for_each(|ix| remove_index_entry(w, ix, key, old))?;
+            moved.push((new_key, new));
+            continue;
+        }
+        BTree::new(&mut *w, t.tree()).insert(key, &encode_row(t, new))?;
+        let changed: Vec<usize> = (0..t.indexes.len())
+            .filter(|&i| index_entry(&t.indexes[i], old, key) != index_entry(&t.indexes[i], new, key))
+            .collect();
+        if !changed.is_empty() {
+            changed.iter().try_for_each(|&i| remove_index_entry(w, &t.indexes[i], key, old))?;
+            entries.push((key, new, changed));
+        }
+    }
+    for (key, row) in &moved {
+        insert_row(w, t, key, row)?;
+    }
+    for (key, row, changed) in &entries {
+        changed.iter().try_for_each(|&i| add_index_entry(w, t, &t.indexes[i], key, row))?;
+    }
+    effects.written(t, rows.iter().map(|(_, old, new)| (Some(old.as_slice()), new.as_slice())));
+    effects.removed(w, env, t, rows.iter().map(|(_, old, new)| (old.as_slice(), Some(new.as_slice()))))
 }
 
 fn update(w: &mut WriteView, env: Env, u: &Update) -> Result<Outcome> {
@@ -1354,49 +1237,25 @@ fn update(w: &mut WriteView, env: Env, u: &Update) -> Result<Outcome> {
     let filter = u.filter.as_ref().map(|f| b.boolean(f, "WHERE")).transpose()?;
     let mut returning = Returning::new(&b, &t, visible(&u.table), &u.returning)?;
     let used = sequences.into_used();
-    let checks = bind_checks(&t, env)?;
-
-    let rows = matching(w, &t, filter.as_ref())?;
-    let count = rows.len() as u64;
-    // Dwa etapy: najpierw znikają wszystkie stare klucze i wpisy indeksów, potem wchodzą nowe.
-    // Dzięki temu `SET id = id + 1` nie zderza się samo ze sobą.
-    let mut moved = Vec::new();
-    let mut entries = Vec::new();
-    for (key, old) in rows {
+    let mut rows = Vec::new();
+    for (key, old) in matching(w, &t, filter.as_ref())? {
         let mut new = old.clone();
         for (c, e) in &set {
             new[*c] = eval(e, &old)?.into_owned();
         }
-        check_row(&t, &checks, &new)?;
         returning.add(&new)?;
-        let new_key = if t.primary_key.is_empty() { key.clone() } else { checked_key(&t, &new)? };
-        if new_key != key {
-            BTree::new(&mut *w, t.tree()).delete(&key)?;
-            t.indexes.iter().try_for_each(|ix| remove_index_entry(w, ix, &key, &old))?;
-            moved.push((new_key, new));
-            continue;
-        }
-        BTree::new(&mut *w, t.tree()).insert(&key, &encode_row(&t, &new))?;
-        let changed: Vec<usize> = (0..t.indexes.len())
-            .filter(|&i| index_entry(&t.indexes[i], &old, &key) != index_entry(&t.indexes[i], &new, &key))
-            .collect();
-        if !changed.is_empty() {
-            changed.iter().try_for_each(|&i| remove_index_entry(w, &t.indexes[i], &key, &old))?;
-            entries.push((key, new, changed));
-        }
+        rows.push((key, old, new));
     }
-    for (key, row) in &moved {
-        insert_row(w, &t, key, row)?;
-    }
-    for (key, row, changed) in &entries {
-        changed.iter().try_for_each(|&i| add_index_entry(w, &t, &t.indexes[i], key, row))?;
-    }
+    let count = rows.len() as u64;
+    let mut effects = Effects::default();
+    update_rows(w, env, &t, rows, &mut effects)?;
+    effects.settle(w, env)?;
     returning.finish(w, &used, count)
 }
 
 fn delete(w: &mut WriteView, env: Env, table: &TableRef, filter: Option<&Expr>, returning: &[SelectItem]) -> Result<Outcome> {
     let t = env.table(w, &table.name)?;
-    if filter.is_none() && returning.is_empty() {
+    if filter.is_none() && returning.is_empty() && env.shared.objects.referrers(w, env.private, &t.name)?.is_empty() {
         for ix in &t.indexes {
             BTree::new(&mut *w, Root::Fixed(ix.root)).clear()?;
         }
@@ -1412,10 +1271,10 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, filter: Option<&Expr>, 
     let mut returning = Returning::new(&b, &t, visible(table), returning)?;
     let used = sequences.into_used();
     let rows = matching(w, &t, filter.as_ref())?;
-    for (key, row) in &rows {
-        returning.add(row)?;
-        BTree::new(&mut *w, t.tree()).delete(key)?;
-        t.indexes.iter().try_for_each(|ix| remove_index_entry(w, ix, key, row))?;
-    }
-    returning.finish(w, &used, rows.len() as u64)
+    let count = rows.len() as u64;
+    rows.iter().try_for_each(|(_, row)| returning.add(row))?;
+    let mut effects = Effects::default();
+    delete_rows(w, env, &t, rows, &mut effects)?;
+    effects.settle(w, env)?;
+    returning.finish(w, &used, count)
 }
