@@ -11,6 +11,7 @@ use super::catalog::Table;
 use super::exec::ColumnInfo;
 use super::expr::{self, Aggregate, Binder, Bound, Lookup, Merged, ScopeTable, Typed, coerce, common_type, comparable};
 use super::sets::{Cte, Ctes, Recursive, SetPlan, derived, set_query, with_query};
+use super::srf::{self, FuncScan};
 use super::types::{DataType, Value, parse_text};
 use super::window::Window;
 use crate::error::{Error, Result, sql_err, sql_err_at};
@@ -73,6 +74,8 @@ pub enum NodeKind {
     Working(usize),
     Cte(Arc<Cte>),
     Join(Box<Join>),
+    /// Funkcja zwracająca wiersze.
+    Function(Arc<FuncScan>),
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +89,13 @@ pub struct Join {
     pub output: Option<Vec<usize>>,
     /// Równości z `on`: wyrażenie na lewym wierszu = wyrażenie na prawym.
     pub keys: Vec<(Bound, Bound)>,
+}
+
+impl Join {
+    /// Prawa strona to funkcja liczona od nowa dla każdego lewego wiersza.
+    pub fn lateral(&self) -> bool {
+        matches!(&self.right.kind, NodeKind::Function(f) if f.lateral)
+    }
 }
 
 /// Dokłada warunek przez AND.
@@ -183,6 +193,7 @@ impl Node {
         self.filter.iter_mut().for_each(&mut *f);
         match &mut self.kind {
             NodeKind::Table(_) | NodeKind::Rows(_) | NodeKind::Working(_) => {}
+            NodeKind::Function(func) => Arc::make_mut(func).args.iter_mut().for_each(&mut *f),
             // podzapytanie w FROM widzi te same zapytania zewnętrzne, co całe zapytanie
             NodeKind::Select(p) => each_dependent(p, f, copies),
             NodeKind::Set(s) => Arc::make_mut(s).inputs.iter_mut().for_each(|i| each_dependent(&mut i.0, f, copies)),
@@ -221,6 +232,7 @@ impl Node {
         self.filter.iter().for_each(&mut *f);
         match &self.kind {
             NodeKind::Table(_) | NodeKind::Rows(_) | NodeKind::Working(_) => {}
+            NodeKind::Function(func) => func.args.iter().for_each(&mut *f),
             NodeKind::Select(p) => p.visit(f, cte),
             NodeKind::Set(s) => s.inputs.iter().for_each(|i| i.0.visit(f, cte)),
             NodeKind::Recursive(r) => r.base.iter().chain([&r.step]).for_each(|i| i.0.visit(f, cte)),
@@ -385,6 +397,29 @@ impl<'a> Context<'a> {
                 out.push(Leaf { visible, table, kind: NodeKind::Select(Arc::new(plan)), pos });
                 Ok(())
             }
+            From::Function(f) => {
+                // argumenty widzą tabele stojące wcześniej (LATERAL)
+                let mut offset = 0;
+                let scope: Vec<ScopeTable> = out
+                    .iter()
+                    .map(|l| {
+                        offset += l.table.columns.len();
+                        ScopeTable { visible: l.visible, table: &l.table, offset: offset - l.table.columns.len() }
+                    })
+                    .collect();
+                let (scan, mut columns) = srf::bind(&self.binder(&scope, &[]), f)?;
+                let visible = f.alias.as_ref().map_or(f.name.text.as_str(), |a| &a.text);
+                if let (true, Some(a)) = (scan.is_scalar(), &f.alias) {
+                    columns[0].name = a.text.clone();
+                }
+                if scan.ordinality {
+                    columns.push(ColumnInfo { name: "ordinality".into(), data_type: DataType::BigInt });
+                }
+                let pos = f.alias.as_ref().map_or(f.name.pos, |a| a.pos);
+                let table = derived(visible, &f.columns, columns, pos)?;
+                out.push(Leaf { visible, table, kind: NodeKind::Function(Arc::new(scan)), pos });
+                Ok(())
+            }
         }
     }
 
@@ -399,8 +434,16 @@ impl<'a> Context<'a> {
         let first = *next;
         let (left, left_merged) = self.node(left, tables, kinds, next)?;
         let middle = *next;
-        let (right, right_merged) = self.node(right, tables, kinds, next)?;
+        let (mut right, right_merged) = self.node(right, tables, kinds, next)?;
         let base = tables[first].offset;
+        lateral(&mut right, base, *kind, &tables[middle])?;
+        if let NodeKind::Function(f) = &left.kind {
+            let mut columns = Vec::new();
+            f.args.iter().for_each(|a| a.columns(&mut columns));
+            if !columns.is_empty() {
+                return Err(sql_err("0A000", "a function in FROM may refer only to tables in the same JOIN on its left"));
+            }
+        }
         let mut conditions = Vec::new();
         let mut merged = Vec::new();
         let (mut left_merged, mut right_merged) = (left_merged, right_merged);
@@ -442,6 +485,35 @@ impl<'a> Context<'a> {
         }
         Ok((Node { width: j.left.width + j.right.width, filter: None, kind: NodeKind::Join(Box::new(j)) }, merged))
     }
+}
+
+/// Funkcja po prawej stronie JOIN-a, której argumenty czytają lewą stronę (zaczynającą się
+/// od kolumny `base`), dostaje kolumny w numeracji lewego wiersza.
+fn lateral(right: &mut Node, base: usize, kind: JoinKind, me: &ScopeTable) -> Result<()> {
+    let NodeKind::Function(f) = &mut right.kind else { return Ok(()) };
+    let mut columns = Vec::new();
+    f.args.iter().for_each(|a| a.columns(&mut columns));
+    if columns.is_empty() {
+        return Ok(());
+    }
+    if columns.iter().any(|c| *c < base) {
+        let msg = "a function in FROM may refer only to tables in the same JOIN on its left";
+        return Err(sql_err("0A000", msg));
+    }
+    if !matches!(kind, JoinKind::Inner | JoinKind::Left) {
+        let msg = format!("invalid reference to FROM-clause entry for function \"{}\"", me.visible);
+        let mut e = sql_err("42P10", msg);
+        if let Error::Sql(s) = &mut e {
+            s.detail = Some("The combining JOIN type must be INNER or LEFT for a LATERAL reference.".into());
+        }
+        return Err(e);
+    }
+    let f = Arc::make_mut(f);
+    for a in &mut f.args {
+        a.map_columns(0, &mut |c| Bound::Column(c - base));
+    }
+    f.lateral = true;
+    Ok(())
 }
 
 // ---------------------------------------------------------------- SELECT

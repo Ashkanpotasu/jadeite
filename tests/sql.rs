@@ -450,6 +450,7 @@ fn garbage_sql_never_panics() {
         "DELETE FROM t", "RETURNING", "GROUP", "HAVING", "count(*)", "sum(", "max(", "coalesce(", "round(", "now()", "numeric(3,1)", "date", "'2024-01-31'", "timestamptz", "true", "-9223372036854775808", "99999999999999999999", "E'\\x", "\"", "$1", "ż", ".", ";", "--", "/*", "smallint", "id = id",
         "JOIN", "LEFT JOIN", "FULL JOIN", "RIGHT JOIN", "CROSS JOIN", "ON", "USING (id)", "t a", "t b", "a.id", "b.v", "(SELECT", "(SELECT id FROM t", "EXISTS", "ANY", "ALL", "EXPLAIN SELECT", "CASE", "WHEN", "THEN", "ELSE", "END",
         "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|", "?&", "#-", "'{\"a\": [1, {}]}'::jsonb", "'[1, \"a\"]'::json", "'{a,0}'",
+        "generate_series(", "unnest(", "ARRAY[", "]", "::int[]", "LATERAL", "WITH ORDINALITY", "jsonb_each(", "json_array_elements(",
         "jsonb_set(", "jsonb_build_object(", "to_jsonb(", "jsonb_agg(", "jsonb_object_agg(", "jsonb_typeof(", "json_build_array(",
         "UNION", "UNION ALL SELECT 1", "INTERSECT SELECT", "EXCEPT (", "VALUES (1, 2), (3,", "WITH c AS (SELECT", "c", "r", "OVER (", "OVER ()", "OVER w", "WINDOW w AS (", "PARTITION BY", "ROWS 1", "PRECEDING", "FOLLOWING", "row_number()", "lag(", "ntile(2)",
     ];
@@ -2065,4 +2066,169 @@ fn random_jsonb_ordering_is_consistent() {
         }
     }
     db.check_integrity().unwrap();
+}
+
+#[test]
+fn set_returning_functions_in_from() {
+    let db = TempDb::with(&[
+        "CREATE TABLE d (id INT PRIMARY KEY, j JSONB, n INT)",
+        r#"INSERT INTO d VALUES (1, '{"tags": ["a", "b"]}', 2), (2, '{"tags": []}', 0), (3, '{}', 1), (4, NULL, NULL)"#,
+        "CREATE TABLE nums (id INT PRIMARY KEY, sq BIGINT)",
+        "INSERT INTO nums SELECT g, g * g FROM generate_series(1, 1000) g",
+        "CREATE TABLE many (id INT PRIMARY KEY, k INT)",
+        "INSERT INTO many SELECT g, g % 3 FROM generate_series(1, 3000) g",
+    ]);
+    check(&db, &[
+        // generate_series
+        ("SELECT * FROM generate_series(1, 3)", "1; 2; 3"),
+        ("SELECT g FROM generate_series(1, 10, 3) g", "1; 4; 7; 10"),
+        ("SELECT * FROM generate_series(5, 1, -2)", "5; 3; 1"),
+        ("SELECT * FROM generate_series(3, 1)", ""),
+        ("SELECT * FROM generate_series(1.5, 3)", "1.5; 2.5"),
+        ("SELECT * FROM generate_series(0, 1, 0.25)", "0; 0.25; 0.50; 0.75; 1.00"),
+        ("SELECT * FROM generate_series(2147483646, 2147483647)", "2147483646; 2147483647"),
+        ("SELECT * FROM generate_series(2147483600, 2147483647, 40)", "2147483600; 2147483640"),
+        ("SELECT * FROM generate_series(9223372036854775806, 9223372036854775807)", "9223372036854775806; 9223372036854775807"),
+        ("SELECT * FROM generate_series(-9223372036854775807, -9223372036854775808, -1)", "-9223372036854775807; -9223372036854775808"),
+        ("SELECT * FROM generate_series(2.5, 1, -0.5)", "2.5; 2.0; 1.5; 1.0"),
+        ("SELECT * FROM generate_series(1, 1000000000000) LIMIT 3", "1; 2; 3"),
+        ("SELECT * FROM generate_series(1, NULL)", ""),
+        ("SELECT * FROM generate_series(1, '3')", "1; 2; 3"),
+        ("SELECT generate_series.generate_series FROM generate_series(1, 2)", "1; 2"),
+        ("SELECT * FROM generate_series(1, 3) WITH ORDINALITY AS t(v, n)", "1|1; 2|2; 3|3"),
+        ("SELECT t.* FROM generate_series(4, 5) WITH ORDINALITY t", "4|1; 5|2"),
+        ("SELECT * FROM generate_series(1, 10) g WHERE g > 8", "9; 10"),
+        ("SELECT sum(g), count(*) FROM generate_series(1, 100000) g", "5000050000|100000"),
+        ("SELECT count(*), sum(sq) FROM nums", "1000|333833500"),
+        // unnest
+        ("SELECT * FROM unnest(ARRAY[1, 2, NULL])", "1; 2; NULL"),
+        (r#"SELECT u FROM unnest('{a,"b c",NULL, "NULL"}'::text[]) AS u"#, "a; b c; NULL; NULL"),
+        ("SELECT * FROM unnest(ARRAY[1, 2], ARRAY['x']) AS t(n, s)", "1|x; 2|NULL"),
+        ("SELECT * FROM unnest(ARRAY[]::int[])", ""),
+        ("SELECT * FROM unnest(NULL::int[])", ""),
+        ("SELECT * FROM unnest(CAST('{3,4}' AS bigint[])) WITH ORDINALITY", "3|1; 4|2"),
+        ("SELECT x + 1 FROM unnest(ARRAY[1.5, 2]) x", "2.5; 3"),
+        // jsonb i json
+        (r#"SELECT value FROM jsonb_array_elements('[1, "a", null, {"b": 2}]')"#, r#"1; "a"; null; {"b": 2}"#),
+        (r#"SELECT * FROM jsonb_array_elements_text('[1, "a", null, [2]]')"#, "1; a; NULL; [2]"),
+        (r#"SELECT * FROM jsonb_each('{"b": 1, "aa": [2], "c": null}')"#, "b|1; c|null; aa|[2]"),
+        (r#"SELECT key, value FROM jsonb_each_text('{"a": "x", "b": null}')"#, "a|x; b|NULL"),
+        (r#"SELECT * FROM jsonb_object_keys('{"b": 1, "a": 2}')"#, "a; b"),
+        (r#"SELECT * FROM json_each('{"b": 1, "a" : [2,  3], "b": 3}')"#, "b|1; a|[2,  3]; b|3"),
+        (r#"SELECT * FROM json_array_elements('[1, {"x" :1}]') WITH ORDINALITY"#, r#"1|1; {"x" :1}|2"#),
+        (r#"SELECT * FROM json_array_elements_text('["a", null]')"#, "a; NULL"),
+        (r#"SELECT * FROM json_object_keys('{"b": 1, "a": 2, "b": 3}')"#, "b; a; b"),
+        ("SELECT * FROM jsonb_array_elements(NULL)", ""),
+        // LATERAL: argumenty z tabel po lewej
+        ("SELECT d.id, e.value FROM d, jsonb_array_elements(d.j->'tags') e ORDER BY 1, 2", r#"1|"a"; 1|"b""#),
+        ("SELECT d.id, t.value FROM d LEFT JOIN LATERAL jsonb_array_elements_text(j->'tags') t ON true ORDER BY 1, 2", "1|a; 1|b; 2|NULL; 3|NULL; 4|NULL"),
+        ("SELECT id, x FROM d CROSS JOIN LATERAL generate_series(1, d.n) x ORDER BY 1, 2", "1|1; 1|2; 3|1"),
+        ("SELECT id, x FROM d JOIN generate_series(1, d.n) x ON x > 1", "1|2"),
+        ("SELECT a.id, b.x FROM d a, d c, generate_series(a.n, c.n) b(x) WHERE a.id = 1 AND c.id = 3", ""),
+        ("SELECT a.id, c.id, x FROM d a, d c, generate_series(c.n, a.n) x WHERE a.id = 1 AND c.id = 3", "1|3|1; 1|3|2"),
+        ("SELECT id, (SELECT count(*) FROM jsonb_array_elements(d.j->'tags')) FROM d ORDER BY id", "1|2; 2|0; 3|0; 4|0"),
+        // funkcja w JOIN-ie, którego lewa strona nie zaczyna się od pierwszej kolumny wiersza
+        ("SELECT x.id, a.id, g FROM d x JOIN (d a CROSS JOIN generate_series(1, a.n) g) ON x.id = a.id ORDER BY 1, 3", "1|1|1; 1|1|2; 3|3|1"),
+        // duża tabela po lewej: funkcja wydaje się tańsza, ale nie może iść przed nią
+        ("SELECT count(*), sum(g) FROM many m, generate_series(1, m.k) g", "3000|4000"),
+        ("SELECT count(*) FROM many m JOIN generate_series(1, m.k) g ON g = m.k JOIN nums n ON n.id = m.id", "667"),
+        // funkcja po lewej, tabela po prawej (szukanie po kluczu)
+        ("SELECT n.sq FROM generate_series(10, 12) s JOIN nums n ON n.id = s", "100; 121; 144"),
+        ("WITH s AS (SELECT * FROM generate_series(1, 3) v) SELECT sum(v) FROM s", "6"),
+        ("SELECT * FROM generate_series(1, 2) UNION ALL SELECT * FROM unnest(ARRAY[7])", "1; 2; 7"),
+    ]);
+    // parametry i plan używany ponownie
+    for n in [2, 4] {
+        let rows = db.query("SELECT count(*) FROM generate_series(1, $1)", &[Value::Integer(n)]).unwrap();
+        assert_eq!(rows.map(|r| r.unwrap()[0].clone()).collect::<Vec<_>>(), [Value::BigInt(n as i64)]);
+    }
+    let plan = show(&db, "EXPLAIN SELECT * FROM d, jsonb_array_elements(d.j) e");
+    assert!(plan.contains("Function Scan on jsonb_array_elements"), "{plan}");
+    // złączenie LATERAL to zawsze pętla, także gdy jest równość
+    let plan = show(&db, "EXPLAIN SELECT * FROM d, generate_series(1, d.n) g WHERE g = d.id");
+    assert!(plan.starts_with("Nested Loop") && !plan.contains("Hash"), "{plan}");
+    for (sql, want) in [
+        ("SELECT * FROM generate_series(1, 3, 0)", "22023"),
+        ("SELECT * FROM generate_series('1', '3')", "42725"),
+        ("SELECT * FROM generate_series(1.5::float8, 3)", "42883"),
+        ("SELECT * FROM generate_series(1)", "42883"),
+        ("SELECT * FROM generate_series(DATE '2026-01-01', DATE '2026-02-01')", "0A000"),
+        ("SELECT * FROM unnest('{1}')", "42725"),
+        ("SELECT * FROM unnest(ARRAY[])", "42P18"),
+        ("SELECT * FROM d, unnest(d.n::int[])", "0A000"),
+        ("SELECT * FROM unnest('{1,x}'::int[])", "22P02"),
+        ("SELECT ARRAY[1]", "0A000"),
+        ("SELECT generate_series(1, 3)", "0A000"),
+        ("SELECT * FROM lower('A')", "0A000"),
+        ("SELECT * FROM jsonb_array_elements('{}')", "22023"),
+        ("SELECT * FROM jsonb_array_elements('1')", "22023"),
+        ("SELECT * FROM jsonb_each('[1]')", "22023"),
+        ("SELECT * FROM jsonb_object_keys('[1]')", "22023"),
+        ("SELECT * FROM json_each('[1]')", "22023"),
+        ("SELECT * FROM jsonb_array_elements('[1]'::json)", "42883"),
+        ("SELECT * FROM json_each('{\"a\": 1')", "22P02"),
+        ("SELECT * FROM d RIGHT JOIN generate_series(1, d.n) x ON true", "42P10"),
+        ("SELECT * FROM generate_series(1, x.n) g, d x", "42P01"),
+        ("SELECT * FROM generate_series(1, 2) AS t(a, b)", "42P10"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    db.check_integrity().unwrap();
+}
+
+/// LATERAL `generate_series` z losowymi granicami, krokiem, rodzajem JOIN-a i warunkami,
+/// porównane z wynikiem policzonym wprost.
+#[test]
+fn random_lateral_functions_match_model() {
+    let mut db = TempDb::with(&["CREATE TABLE t (id INT PRIMARY KEY, lo INT, hi INT, step INT)"]);
+    let mut r = Rng(0xfeed_beef);
+    type Bounds = (i32, Option<i64>, Option<i64>, Option<i64>);
+    let mut rows: Vec<Bounds> = Vec::new();
+    let nullable = |r: &mut Rng, v: i64| if r.below(10) == 0 { None } else { Some(v) };
+    for id in 0..150 {
+        let (lo, hi, step) = (r.below(20) as i64 - 5, r.below(20) as i64 - 5, [-3, -1, 1, 2, 5][r.below(5) as usize]);
+        let (lo, hi, step) = (nullable(&mut r, lo), nullable(&mut r, hi), nullable(&mut r, step));
+        rows.push((id, lo, hi, step));
+        let v = |x: Option<i64>| x.map_or(Value::Null, |x| Value::Integer(x as i32));
+        db.execute("INSERT INTO t VALUES ($1, $2, $3, $4)", &[Value::Integer(id), v(lo), v(hi), v(step)]).unwrap();
+    }
+    for round in 0..300 {
+        if round == 150 {
+            db.reopen();
+        }
+        let left = r.below(2) == 0;
+        let even = r.below(2) == 0;
+        let min_v = r.below(15) as i64 - 5;
+        let max_id = r.below(160) as i32;
+        let join = if left { "LEFT JOIN" } else { "JOIN" };
+        let on = if even { "g.v % 2 = 0" } else { "true" };
+        let sql = format!(
+            "SELECT t.id, g.v, g.o FROM t {join} generate_series(t.lo, t.hi, t.step) WITH ORDINALITY g(v, o) ON {on} \
+             WHERE t.id < {max_id} AND (g.v IS NULL OR g.v >= {min_v}) ORDER BY 1, 3"
+        );
+        let mut want = Vec::new();
+        for &(id, lo, hi, step) in rows.iter().filter(|r| r.0 < max_id) {
+            let mut found = Vec::new();
+            if let (Some(lo), Some(hi), Some(step)) = (lo, hi, step) {
+                let mut v = lo;
+                let mut o = 0;
+                while (step > 0 && v <= hi) || (step < 0 && v >= hi) {
+                    o += 1;
+                    if !even || v % 2 == 0 {
+                        found.push(format!("{id}|{v}|{o}"));
+                    }
+                    v += step;
+                }
+            }
+            if found.is_empty() && left {
+                found.push(format!("{id}|NULL|NULL"));
+            }
+            // WHERE po złączeniu: wiersz z NULL-ami przechodzi, reszta tylko z v >= min_v
+            want.extend(found.into_iter().filter(|s| {
+                let v = s.split('|').nth(1).unwrap();
+                v == "NULL" || v.parse::<i64>().unwrap() >= min_v
+            }));
+        }
+        assert_eq!(show(&db, &sql), want.join("; "), "{sql}");
+    }
 }

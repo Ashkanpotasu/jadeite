@@ -37,6 +37,10 @@ pub enum Expr {
     In { expr: Box<Expr>, list: Vec<Expr>, not: bool, pos: usize },
     Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr>, not: bool, pos: usize },
     Cast { expr: Box<Expr>, to: DataType, pos: usize },
+    /// `ARRAY[a, b]` – na razie tylko jako argument `unnest` w FROM.
+    Array(Vec<Expr>, usize),
+    /// `x::typ[]`, `CAST(x AS typ[])` – jak wyżej.
+    ArrayCast { expr: Box<Expr>, to: DataType, pos: usize },
     /// `CASE [operand] WHEN ... THEN ... [ELSE ...] END`
     Case { operand: Option<Box<Expr>>, whens: Vec<(Expr, Expr)>, otherwise: Option<Box<Expr>>, pos: usize },
     /// `(SELECT ...)` jako wartość
@@ -222,6 +226,18 @@ pub enum From {
     /// `(SELECT ...) [AS] alias (kolumny)`
     Select { select: Box<Select>, alias: Option<Name>, columns: Vec<Name> },
     Join { left: Box<From>, right: Box<From>, kind: JoinKind, on: JoinOn },
+    /// Funkcja zwracająca wiersze, np. `generate_series(1, 10) AS g(n)`.
+    Function(Box<FuncRef>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FuncRef {
+    pub name: Name,
+    pub args: Vec<Expr>,
+    /// `WITH ORDINALITY`: dodatkowa kolumna z numerem wiersza.
+    pub ordinality: bool,
+    pub alias: Option<Name>,
+    pub columns: Vec<Name>,
 }
 
 /// Przecinek i CROSS JOIN to `Inner` bez warunku.
@@ -280,9 +296,9 @@ impl Expr {
                 call.visit_columns(f);
                 over.partition.iter().chain(over.order.iter().map(|o| &o.expr)).for_each(|e| e.visit_columns(f));
             }
-            Expr::And(l) | Expr::Or(l) | Expr::Call { args: l, .. } => l.iter().for_each(|e| e.visit_columns(f)),
+            Expr::And(l) | Expr::Or(l) | Expr::Call { args: l, .. } | Expr::Array(l, _) => l.iter().for_each(|e| e.visit_columns(f)),
             Expr::Not(e) | Expr::Neg(e, _) | Expr::Plus(e, _) => e.visit_columns(f),
-            Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } | Expr::IsUnknown { expr, .. } | Expr::Cast { expr, .. } => {
+            Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } | Expr::IsUnknown { expr, .. } | Expr::Cast { expr, .. } | Expr::ArrayCast { expr, .. } => {
                 expr.visit_columns(f);
             }
             Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {

@@ -5,7 +5,7 @@ z dostępem z Javy (JDBC). Stan: **7 z 9 faz gotowych** – tabele, indeksy, klu
 na transakcyjnym, wielowątkowym silniku z WAL i MVCC.
 
 ```bash
-cargo test --release                      # 109 testów (w tym setki symulowanych awarii)
+cargo test --release                      # 111 testów (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
 ```
 
@@ -90,6 +90,7 @@ let rows = db.query(r#"SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a
 | SQL | `CREATE/DROP TABLE`, `INSERT`, `SELECT` (`WHERE`, `ORDER BY`, `LIMIT`, `OFFSET`, `FETCH`), `UPDATE`, `DELETE`, `RETURNING`; `GROUP BY`, `HAVING`, `DISTINCT`, agregaty; `JOIN` (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `USING`); podzapytania (`IN`, `EXISTS`, `ANY`/`ALL`, w `FROM`, zależne od wiersza); `CASE`; `INSERT ... SELECT`; `WITH` (także `RECURSIVE`); `UNION`, `INTERSECT`, `EXCEPT`, `VALUES`; funkcje okna (`row_number`, `rank`, `lag`, `sum(...) OVER` itd., ramki `ROWS`); `EXPLAIN SELECT`; `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`; `IDENTITY`, sekwencje; `CREATE [UNIQUE] INDEX`; klucze obce (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`); `ALTER TABLE`, `ALTER SEQUENCE`; `information_schema`; parametry `$1`; kody błędów SQLState jak w PostgreSQL |
 | Typy SQL | `SMALLINT`, `INTEGER`, `BIGINT`, `NUMERIC(p,s)`, `DOUBLE PRECISION`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `UUID`, `BOOLEAN`, `TEXT`, `VARCHAR(n)`, `BYTEA`, `JSON`, `JSONB` |
 | JSON | jak w PostgreSQL: `jsonb` (postać binarna, klucze posortowane, kolejność i równość – także w kluczu głównym, `UNIQUE` i indeksie) i `json` (sprawdzony tekst); operatory `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?\|`, `?&`, `\|\|`, `-`, `#-`; funkcje `to_jsonb`, `jsonb_build_object/array`, `jsonb_set`, `jsonb_insert`, `jsonb_typeof`, `jsonb_array_length`, `jsonb_strip_nulls`, `jsonb_pretty`, `jsonb_extract_path(_text)` (i odpowiedniki `json_*`), agregaty `jsonb_agg`, `jsonb_object_agg`; te same komunikaty i kody błędów co PostgreSQL |
+| Funkcje w FROM | `generate_series` (liczby całkowite i `numeric`), `unnest`, `jsonb_array_elements(_text)`, `jsonb_each(_text)`, `jsonb_object_keys` (i odpowiedniki `json_*`); `WITH ORDINALITY`, aliasy kolumn; argumenty mogą czytać tabele stojące wcześniej w FROM (jak `LATERAL` w PostgreSQL), np. `FROM doc, jsonb_array_elements(doc.body->'tags') t`; wiersze powstają na bieżąco (`LIMIT` przerywa liczenie) |
 | Cache | współdzielony, 16 części (blokady odczytu), algorytm CLOCK, rozmiar konfigurowalny |
 | B+drzewo | insert/get/delete, zakresy, prefiksy, iterator |
 | Duże wartości | do 1 GiB: gdy klucz + wartość > 1000 B, wartość trafia do łańcucha stron przepełnienia, liść trzyma tylko odwołanie |
@@ -130,11 +131,14 @@ let rows = db.query(r#"SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a
 | SQL: JOIN 1 mln × 1 mln wierszy (po kluczu / tablica skrótów) | ~1 070 000 / ~980 000 wierszy/s |
 | SQL: UNION 2 × 1 mln wierszy | ~3 600 000 wierszy/s |
 | SQL: `row_number()` w 100 grupach | ~2 000 000 wierszy/s |
+| SQL: `generate_series` | ~26 000 000 wierszy/s |
+| SQL: LATERAL `jsonb_array_elements_text` | ~11 600 000 elementów/s |
 
 ## Ograniczenia obecnej wersji
 
 - SQL bez `NATURAL`/`LATERAL`, `WITH` ze zmianą danych, ramek okien `RANGE n` i `GROUPS`, `UPDATE ... FROM`, `TRUNCATE` i widoków; kluczy obcych nie można odroczyć (`DEFERRABLE`); klucz indeksu ≤ 512 B.
-- JSON: brak `jsonpath`, funkcji zwracających wiersze (`jsonb_array_elements` itd.), `json_agg`/`json_object_agg`, `ORDER BY` wewnątrz agregatu i indeksów na wyrażeniach (np. `(body->>'name')`) – w przygotowaniu; ścieżki (`#>`, `jsonb_set`) i listy kluczy (`?|`) tylko jako literał `'{a,b}'`, bo nie ma jeszcze typu tablicowego.
+- JSON: brak `jsonpath`, `json_agg`/`json_object_agg`, `ORDER BY` wewnątrz agregatu i indeksów na wyrażeniach (np. `(body->>'name')`) – w przygotowaniu; ścieżki (`#>`, `jsonb_set`) i listy kluczy (`?|`) tylko jako literał `'{a,b}'`, bo nie ma jeszcze typu tablicowego.
+- Tablic nie ma jako typu: `unnest` przyjmuje tylko `ARRAY[...]` i literał `'{...}'::typ[]`. Funkcje zwracające wiersze działają tylko w FROM (nie w liście SELECT); `generate_series` bez dat (brak `INTERVAL`); `LATERAL` przed podzapytaniem jeszcze nieobsługiwany.
 - Strefa czasowa zawsze UTC, daty tylko w formacie ISO, brak `INTERVAL`; `NUMERIC` bez `NaN` i nieskończoności. Nieobsługiwana składnia PostgreSQL daje błąd `0A000`.
 - Szyfrowanie wybiera się przy tworzeniu bazy; istniejącą można zaszyfrować tylko przez kopię (`backup_with`) i podmianę pliku. Podpis stron nie wykrywa podłożenia starszej wersji tej samej strony.
 - Kompresja razem z szyfrowaniem zdradza, jak dobrze dane się kompresują (rozmiar zajętego miejsca); kto przechowuje sekrety obok danych podawanych przez atakującego, może ją wyłączyć.
@@ -154,5 +158,5 @@ let rows = db.query(r#"SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a
 5. ✅ Parser SQL, katalog, executor, klucze obce, `ALTER TABLE`, `information_schema`
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
 7. ✅ Szyfrowanie, kompresja dużych wartości
-8. Backup online (✅), JSON (typy, operatory i funkcje ✅; funkcje w FROM i indeksy na wyrażeniach – w toku), wyszukiwanie pełnotekstowe i wektorowe
+8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅; indeksy na wyrażeniach – w toku), wyszukiwanie pełnotekstowe i wektorowe
 9. Sterownik JDBC (Java FFM API) + natywne biblioteki w JAR dla Linux/macOS/Windows

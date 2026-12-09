@@ -32,7 +32,7 @@ struct Leaf<'n> {
 /// Rozkłada drzewo INNER JOIN-ów na węzły i warunki (kolumny liczone w wierszu całej grupy).
 fn flatten<'n>(node: &'n Node, base: usize, top: bool, leaves: &mut Vec<(&'n Node, usize)>, conditions: &mut Vec<Bound>) {
     match &node.kind {
-        NodeKind::Join(j) if j.kind == JoinKind::Inner && j.output.is_none() && (top || node.filter.is_none()) => {
+        NodeKind::Join(j) if j.kind == JoinKind::Inner && !j.lateral() && j.output.is_none() && (top || node.filter.is_none()) => {
             flatten(&j.left, base, false, leaves, conditions);
             flatten(&j.right, base + j.left.width, false, leaves, conditions);
             let mut parts = Vec::new();
@@ -75,7 +75,9 @@ fn size(node: &Node, cx: &Cx) -> Result<(f64, f64, f64)> {
             let (read, rows) = sizes.collect::<Result<Vec<_>>>()?.iter().fold((0.0, 0.0), |a, s| (a.0 + s.0, a.1 + s.1));
             (read, rows * part, rows)
         }
-        NodeKind::Cte(_) | NodeKind::Recursive(_) | NodeKind::Working(_) => (UNKNOWN_ROWS, UNKNOWN_ROWS * part, UNKNOWN_ROWS),
+        NodeKind::Cte(_) | NodeKind::Recursive(_) | NodeKind::Working(_) | NodeKind::Function(_) => {
+            (UNKNOWN_ROWS, UNKNOWN_ROWS * part, UNKNOWN_ROWS)
+        }
         NodeKind::Join(j) => {
             // zwykle dołączamy szczegóły do głównego wiersza, więc wynik jest jak większa strona
             let (l, r) = (size(&j.left, cx)?, size(&j.right, cx)?);
@@ -125,7 +127,7 @@ fn step(leaf: &Leaf, joined: &[&Leaf], conditions: &[Condition], rows: f64) -> (
 /// Lepsza kolejność tabel albo `None`, gdy obecna wystarcza.
 pub fn reorder(node: &Node, cx: &Cx) -> Result<Option<Node>> {
     let NodeKind::Join(j) = &node.kind else { return Ok(None) };
-    if j.kind != JoinKind::Inner {
+    if j.kind != JoinKind::Inner || j.lateral() {
         let (left, right) = (reorder(&j.left, cx)?, reorder(&j.right, cx)?);
         if left.is_none() && right.is_none() {
             return Ok(None);
@@ -350,6 +352,7 @@ fn describe_node(n: &Node, depth: usize, joined: Option<&[usize]>, hint: Wanted,
             r.base.iter().chain([&r.step]).try_for_each(|i| describe(&i.0, depth + 1, cx, out))?;
         }
         NodeKind::Working(_) => line(out, depth, "WorkTable Scan".into()),
+        NodeKind::Function(f) => line(out, depth, format!("Function Scan on {}", f.name)),
         NodeKind::Cte(c) => {
             let name = format!("CTE Scan on {}", c.name);
             // liczone raz, więc i opisane raz
@@ -365,7 +368,7 @@ fn describe_node(n: &Node, depth: usize, joined: Option<&[usize]>, hint: Wanted,
                 (NodeKind::Table(t), JoinKind::Inner | JoinKind::Left) => lookup_path(t, &columns).is_some(),
                 _ => false,
             };
-            let name = if lookup || j.keys.is_empty() { "Nested Loop" } else { "Hash Join" };
+            let name = if lookup || j.keys.is_empty() || j.lateral() { "Nested Loop" } else { "Hash Join" };
             let kind = match j.kind {
                 JoinKind::Inner => "",
                 JoinKind::Left => " (left)",

@@ -109,7 +109,7 @@ czas i awarie – jak TigerBeetle).
      (`jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys`, `generate_series`, `unnest`; jak w PostgreSQL domyślnie
      LATERAL); indeksy częściowe (`WHERE`) razem z indeksami na wyrażeniach; w API `Value::Jsonb(Jsonb)` (własny typ,
      `Jsonb::parse`, `Display` jak w PostgreSQL) i `Value::Json(..)`. Na później: `jsonpath`. Kroki (osobne commity):
-     ✅ 8b1 typy + operatory + funkcje (format 9), 8b2 funkcje w FROM, 8b3 indeksy na wyrażeniach i częściowe (format 10).
+     ✅ 8b1 typy + operatory + funkcje (format 9), ✅ 8b2 funkcje w FROM, 8b3 indeksy na wyrażeniach i częściowe (format 10).
    - potem **faza 9**, a po niej:
    - **8c**: pełny tekst (`tsvector`/`tsquery`, `@@`, indeks odwrócony GIN – też dla `jsonb @>`).
    - **8d**: wektory jak pgvector (`vector(n)`, `<->`, `<=>`, `<#>`, indeks HNSW).
@@ -123,7 +123,7 @@ czas i awarie – jak TigerBeetle).
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–7, 8a, 8b1)
+## Stan obecny (fazy 1–7, 8a, 8b1, 8b2)
 
 ### Moduły
 | Plik | Odpowiedzialność |
@@ -146,6 +146,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/numeric.rs` | `Numeric`: dokładne liczby dziesiętne (podstawa 10⁹), skale wyników jak w PostgreSQL |
 | `src/sql/json.rs` | `Jsonb` (postać binarna), `Json` (sprawdzony tekst): parser z błędami jak w PostgreSQL, nawigacja bez kopiowania (`Node`), kolejność i klucz indeksu, `@>`, `||`, `jsonb_set` itd. |
 | `src/sql/jsonfn.rs` | Operatory i funkcje JSON w SQL: wiązanie typów (`bind_op`, `bind_call`) → `Bound::Json(JsonCall)`, wykonanie (`eval_json`), agregaty `jsonb_agg`/`jsonb_object_agg` |
+| `src/sql/srf.rs` | Funkcje zwracające wiersze w FROM (`generate_series`, `unnest`, `jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys` + `json_*`): wiązanie (`bind` → `FuncScan`) i wiersze po jednym (`Scan`) |
 | `src/sql/datetime.rs` | Daty i czas: kalendarz, parsowanie ISO, zapis tekstowy (zawsze UTC) |
 | `src/sql/expr.rs` | `Binder` (nazwy i typy → `Bound`), funkcje, agregaty, `Session` (dostęp do katalogu), `Subquery`, `eval` (NULL trójwartościowy, LIKE) |
 | `src/sql/access.rs` | Wybór klucza, zakresu lub indeksu (`choose_access`), `Cursor` czytający wiersze |
@@ -400,6 +401,15 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `j->'a' = 'x'` to `(j->'a') = 'x'`). Ścieżki i listy kluczy tylko jako literał tekstowy `'{a,b}'` (brak typu tablicowego;
   parametr albo kolumna → `0A000`). `jsonb_agg` bierze też NULL (jako `null`), oba agregaty nie są przesuwne w oknach
   (liczone od nowa). `json_agg` i `json_object_agg` pominięte – formatowania wyniku nie dało się sprawdzić w PostgreSQL.
+- **Funkcje w FROM** (`NodeKind::Function`): argumenty wiąże się w `leaves` z tabelami stojącymi wcześniej (jak w PostgreSQL
+  zawsze LATERAL). Gdy czytają kolumny, funkcja musi być prawą stroną INNER/LEFT JOIN-a, którego lewa strona zawiera te
+  tabele (`plan::lateral` przenumerowuje kolumny na lewy wiersz, `FuncScan::lateral = true`); RIGHT/FULL → 42P10, odwołanie
+  spoza tego JOIN-a → `0A000`. Złączenie LATERAL (`Join::lateral`) liczy funkcję dla każdego lewego wiersza (`Candidates::Function`),
+  nigdy nie trafia do tablicy skrótów i nie bierze udziału w zmianie kolejności JOIN-ów (`order::flatten`). Wiersze powstają po
+  jednym (`Scan::next`), więc `LIMIT` przerywa liczenie. Szacunek wierszy funkcji = `UNKNOWN_ROWS`.
+- **Tablice** istnieją tylko w składni (`Expr::Array`, `Expr::ArrayCast`): `unnest` zamienia je na listę wyrażeń; gdzie indziej
+  `0A000`. Nazwa kolumny jak w PostgreSQL: funkcja z jedną kolumną bez nazwanego wyniku (`generate_series`, `unnest`, `*_object_keys`)
+  bierze nazwę od aliasu; `*_elements` mają `value`, `*_each` – `key`, `value`.
 - `free` na macOS jest drogie (czyta zegar), więc proste zapytania kosztują głównie alokacje. Zapytanie z jedną
   tabelą ma w `plan::select` drogę bez list; `Bound` ma zostać mały (40 B). Duże gałęzie `bind`/`eval`
   są w osobnych funkcjach (`bind_nested`, `eval_nested`), bo powiększały ramkę stosu rekurencji.
@@ -423,9 +433,11 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   ściśliwość danych (atak typu CRIME, gdy w jednej wartości są sekret i dane atakującego) – udokumentowane w README.
 
 ### Znane ograniczenia
-- JSON: brak `jsonpath`, funkcji zwracających wiersze (8b2), indeksów na wyrażeniach (8b3), `json_agg`/`json_object_agg`,
+- Funkcje w FROM: tylko te z `srf::is_srf`; brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`, `LATERAL (SELECT ...)`,
+  `generate_series` dla dat (brak `INTERVAL`), typu tablicowego (`unnest` tylko z `ARRAY[...]` i literałem `'{...}'::typ[]`).
+- JSON: brak `jsonpath`, indeksów na wyrażeniach (8b3), `json_agg`/`json_object_agg`,
   `ORDER BY` w agregacie, `jsonb - text[]`, `jsonb_set_lax`, `jsonb_path_*`; ścieżki tylko jako literał.
-- SQL: brak `TRUNCATE`, widoków, `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed zmianą danych i zmian danych w `WITH`, `RANGE n`/`GROUPS`/`EXCLUDE`/`FILTER` w oknach, dziedziczenia okien, `NATURAL`, `LATERAL`, `UPDATE FROM`, `DELETE USING`, `FOR UPDATE`, podzapytań w `RETURNING`, `INTERVAL`, `EXPLAIN` dla zmian danych;
+- SQL: brak `TRUNCATE`, widoków, `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed zmianą danych i zmian danych w `WITH`, `RANGE n`/`GROUPS`/`EXCLUDE`/`FILTER` w oknach, dziedziczenia okien, `NATURAL`, `LATERAL` przed podzapytaniem, `UPDATE FROM`, `DELETE USING`, `FOR UPDATE`, podzapytań w `RETURNING`, `INTERVAL`, `EXPLAIN` dla zmian danych;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);
   klucz główny i indeksu
@@ -594,6 +606,16 @@ Czternasta sesja – faza 8b1 (mediana z 5, na przemian z 8a): bez regresji (−
 i „get 64 KiB spoza cache, kompresja tak” −8% (ścieżka klucz–wartość nietknięta – znany skok między kompilacjami) oraz
 „SQL pełny skan z filtrem” −6,6%. Ten ostatni w pętli 4 s: stara ~5,54 mln, nowa ~5,60 mln wierszy/s – też skok, nie regresja
 (`Value` nadal 32 B, `Bound` bez zmiany rozmiaru).
+
+Piętnasta sesja – faza 8b2 (mediana z 5, na przemian z 8b1): pierwsza wersja miała `State::Function(Option<Scan>)` – `State`
+urósł z 56 do 80 B i SQL UPDATE spadł o 31%, INSERT o 12% (`State` powstaje przy każdym zapytaniu). Po zapakowaniu `Scan`
+w `Box` (`State` znów 56 B) wyniki jak w 8b1 (INSERT ~1,34 mln/s, UPDATE ~520 tys./s), reszta w granicach szumu.
+**Wniosek: nie powiększaj `State`, `Query` ani `Bound` – rzadkie warianty w `Box`.**
+
+| Operacja SQL | 8b2 |
+|---|---|
+| `generate_series` z filtrem (wiersze/s) | ~26 000 000 |
+| LATERAL `jsonb_array_elements_text`, 100 tys. dokumentów × 10 (elementy/s) | ~11 600 000 |
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

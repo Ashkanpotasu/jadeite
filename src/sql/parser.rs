@@ -340,6 +340,30 @@ impl<'a> Parser<'a> {
     }
 
     fn type_name(&mut self) -> Result<DataType> {
+        let ty = self.base_type()?;
+        if self.is_op("[") || self.is_kw("array") {
+            return Err(self.unsupported("an array type"));
+        }
+        Ok(ty)
+    }
+
+    /// Typ w rzutowaniu: `true` = tablica (`typ[]`, `typ ARRAY`).
+    fn cast_type(&mut self) -> Result<(DataType, bool)> {
+        let ty = self.base_type()?;
+        if self.eat_op("[") {
+            if !self.eat_op("]") {
+                return Err(self.unsupported("an array type with a size"));
+            }
+        } else if !self.eat_kw("array") {
+            return Ok((ty, false));
+        }
+        if self.is_op("[") {
+            return Err(self.unsupported("a multidimensional array type"));
+        }
+        Ok((ty, true))
+    }
+
+    fn base_type(&mut self) -> Result<DataType> {
         let pos = self.pos();
         let (Tok::Word(word) | Tok::Quoted(word)) = self.peek().clone() else { return Err(self.unexpected()) };
         self.advance();
@@ -393,9 +417,6 @@ impl<'a> Parser<'a> {
             }
             w => return Err(sql_err_at("42704", format!("type \"{w}\" does not exist"), pos)),
         };
-        if self.is_op("[") || self.is_kw("array") {
-            return Err(self.unsupported("an array type"));
-        }
         Ok(ty)
     }
 
@@ -1337,6 +1358,10 @@ impl<'a> Parser<'a> {
     }
 
     fn table_item(&mut self) -> Result<(From, usize)> {
+        // LATERAL przed funkcją niczego nie zmienia (funkcja i tak widzi tabele po lewej)
+        if self.is_kw("lateral") && matches!(self.peek_at(1), Tok::Word(_) | Tok::Quoted(_)) {
+            self.advance();
+        }
         self.reject(&["lateral", "only"])?;
         if self.eat_op("(") {
             if !self.inner_query() {
@@ -1361,13 +1386,43 @@ impl<'a> Parser<'a> {
             true => self.aliased(true)?,
             false => self.table_ref()?,
         };
+        if self.is_op("(") && table.alias.is_none() && !table.system {
+            return self.function_item(table.name);
+        }
         if self.is_op("(") {
-            return Err(self.unsupported("a function or column aliases in FROM"));
+            return Err(self.unsupported("column aliases for a table"));
         }
         if !table.system {
             self.tables.push(table.name.text.clone());
         }
         Ok((From::Table(table), 1))
+    }
+
+    /// Funkcja w FROM (nazwa przeczytana, nawias jeszcze nie).
+    fn function_item(&mut self, name: Name) -> Result<(From, usize)> {
+        self.expect_op("(")?;
+        let mut height = 0;
+        let args = match self.is_op(")") {
+            true => Vec::new(),
+            false => {
+                self.reject(&["variadic"])?;
+                self.comma_list(|p| {
+                    let (e, h) = p.expr_bp(0)?;
+                    height = height.max(h);
+                    Ok(e)
+                })?
+            }
+        };
+        self.expect_op(")")?;
+        let ordinality = self.eat_kws(&["with", "ordinality"]);
+        let pos = self.pos();
+        let alias = match self.eat_kw("as") {
+            true => Some(self.name()?),
+            false => self.alias(&[])?.map(|text| Name { text, pos }),
+        };
+        let columns = if alias.is_some() && self.is_op("(") { self.names()? } else { Vec::new() };
+        let f = FuncRef { name, args, ordinality, alias, columns };
+        Ok((From::Function(Box::new(f)), self.check_height(height + 1)?))
     }
 
     /// `SELECT ... )` po otwartym nawiasie. Zwraca też wysokość (do limitu zagnieżdżenia).
@@ -1574,8 +1629,12 @@ impl<'a> Parser<'a> {
         loop {
             let pos = self.pos();
             if self.eat_op("::") {
-                let to = self.type_name()?;
-                e = (Expr::Cast { expr: bx(e.0), to, pos }, self.check_height(e.1 + 1)?);
+                let (to, array) = self.cast_type()?;
+                let cast = match array {
+                    true => Expr::ArrayCast { expr: bx(e.0), to, pos },
+                    false => Expr::Cast { expr: bx(e.0), to, pos },
+                };
+                e = (cast, self.check_height(e.1 + 1)?);
             } else if self.is_op("[") {
                 return Err(self.unsupported("an array subscript"));
             } else {
@@ -1745,9 +1804,12 @@ impl<'a> Parser<'a> {
                     self.expect_op("(")?;
                     let (e, h) = self.expr_bp(0)?;
                     self.expect_kw("as")?;
-                    let to = self.type_name()?;
+                    let (to, array) = self.cast_type()?;
                     self.expect_op(")")?;
-                    return Ok((Expr::Cast { expr: bx(e), to, pos }, h + 1));
+                    return Ok(match array {
+                        true => (Expr::ArrayCast { expr: bx(e), to, pos }, h + 1),
+                        false => (Expr::Cast { expr: bx(e), to, pos }, h + 1),
+                    });
                 }
                 "current_date" | "current_timestamp" | "localtimestamp" => {
                     self.advance();
@@ -1771,6 +1833,20 @@ impl<'a> Parser<'a> {
                     self.i += 2;
                     let (select, h) = self.subquery()?;
                     return Ok((Expr::Exists(select), h + 1));
+                }
+"array" if matches!(self.peek_at(1), Tok::Op("[")) => {
+                    self.i += 2;
+                    let mut height = 0;
+                    let items = match self.is_op("]") {
+                        true => Vec::new(),
+                        false => self.comma_list(|p| {
+                            let (e, h) = p.expr_bp(0)?;
+                            height = height.max(h);
+                            Ok(e)
+                        })?,
+                    };
+                    self.expect_op("]")?;
+                    return Ok((Expr::Array(items, pos), self.check_height(height + 1)?));
                 }
                 "array" | "current_time" | "localtime" | "current_user" | "session_user" | "user" => {
                     return Err(self.unsupported(&w.to_uppercase()));

@@ -334,6 +334,15 @@ fn main() -> jadeite::Result<()> {
     let t = Instant::now();
     assert_eq!(count("SELECT max(n) FROM (SELECT count(k) OVER (ORDER BY k ROWS 999 PRECEDING) AS n FROM u) x")?, Some(1000));
     rate("SQL okno przesuwne 1000 wierszy", N, t);
+    let t = Instant::now();
+    assert_eq!(count("SELECT count(*) FROM generate_series(1, 10000000) g WHERE g % 2 = 0")?, Some(5_000_000));
+    rate("SQL generate_series (wiersze/s)", 10_000_000, t);
+    db.execute("CREATE TABLE docs (id INT PRIMARY KEY, body JSONB)", &[])?;
+    let doc = format!("{{\"tags\": [{}]}}", (0..10).map(|i| format!("\"t{i}\"")).collect::<Vec<_>>().join(", "));
+    db.execute("INSERT INTO docs SELECT g, $1::jsonb FROM generate_series(1, 100000) g", &[doc.into()])?;
+    let t = Instant::now();
+    assert_eq!(count("SELECT count(*) FROM docs, jsonb_array_elements_text(docs.body->'tags') t WHERE t.value = 't3'")?, Some(100_000));
+    rate("SQL LATERAL jsonb_array_elements (el./s)", 1_000_000, t);
     drop(db);
     remove(&p);
 

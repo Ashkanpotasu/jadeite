@@ -17,6 +17,7 @@ use super::expr::{AggKind, Aggregate, Bound, RunSubquery, Subqueries, Subquery, 
 use super::numeric::Numeric;
 use super::plan::{GroupPlan, Join, Node, NodeKind, SelectPlan, SortKey};
 use super::sets::{Recursive, SetPlan};
+use super::srf::Scan;
 use super::types::{DataType, Value, compare, out_of_range};
 use super::window;
 use crate::btree::Source;
@@ -229,6 +230,8 @@ enum State {
     /// Ile wierszy zapytania z WITH już przeczytano.
     Cte(usize),
     Join(Box<JoinState>),
+    /// W pudełku, żeby nie powiększać `State` (tworzonego przy każdym zapytaniu).
+    Function(Option<Box<Scan>>),
 }
 
 #[derive(Default)]
@@ -364,6 +367,8 @@ enum Candidates {
     All(std::ops::Range<usize>),
     /// Trafienia z tablicy skrótów.
     Hits(Arc<[usize]>, usize),
+    /// Wiersze funkcji liczonej dla tego lewego wiersza (LATERAL).
+    Function(Box<Scan>),
 }
 
 /// Jak szukać pasujących wierszy prawej strony.
@@ -385,6 +390,7 @@ impl State {
             NodeKind::Recursive(_) => State::Recursive(Box::default()),
             NodeKind::Working(_) => State::Working(None, 0),
             NodeKind::Cte(_) => State::Cte(0),
+            NodeKind::Function(_) => State::Function(None),
             NodeKind::Join(j) => State::Join(Box::new(JoinState {
                 left: State::new(&j.left),
                 right: Right::Undecided,
@@ -429,6 +435,13 @@ impl State {
                     *i += usize::from(row.is_some());
                     row
                 }
+                (State::Function(scan), NodeKind::Function(f)) => {
+                    let scan = match scan {
+                        Some(s) => s,
+                        None => scan.insert(Box::new(Scan::start(f, &[], Some(cx))?)),
+                    };
+                    scan.next(f)?
+                }
                 (State::Join(s), NodeKind::Join(j)) => match (s.next(j, cx)?, &j.output) {
                     (Some(mut row), Some(o)) => Some(o.iter().map(|&i| std::mem::replace(&mut row[i], Value::Null)).collect()),
                     (row, _) => row,
@@ -467,6 +480,14 @@ impl JoinState {
                             Some(r) => (None, r),
                             None => break,
                         },
+                        (Candidates::Function(scan), _) => {
+                            let NodeKind::Function(f) = &j.right.kind else { break };
+                            match scan.next(f)? {
+                                Some(r) if cx.accepts(j.right.filter.as_ref(), &r)? => (None, r),
+                                Some(_) => continue,
+                                None => break,
+                            }
+                        }
                         (c, Right::Loaded { rows, .. }) => {
                             let i = match c {
                                 Candidates::All(range) => range.next(),
@@ -474,7 +495,7 @@ impl JoinState {
                                     *at += 1;
                                     hits.get(*at - 1).copied()
                                 }
-                                Candidates::Rows(_) => None,
+                                Candidates::Rows(_) | Candidates::Function(_) => None,
                             };
                             let Some(i) = i else { break };
                             (Some(i), rows[i].clone())
@@ -513,6 +534,11 @@ impl JoinState {
     }
 
     fn candidates(&mut self, j: &Join, row: &[Value], cx: &Cx) -> Result<Candidates> {
+        if let NodeKind::Function(f) = &j.right.kind
+            && f.lateral
+        {
+            return Ok(Candidates::Function(Box::new(Scan::start(f, row, Some(cx))?)));
+        }
         if matches!(self.right, Right::Undecided | Right::Lookup) {
             if let (NodeKind::Table(t), JoinKind::Inner | JoinKind::Left) = (&j.right.kind, j.kind)
                 && let Some(rows) = lookup(j, t, row, cx)?

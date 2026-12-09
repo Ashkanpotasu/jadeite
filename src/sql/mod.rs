@@ -14,6 +14,7 @@ mod expr;
 mod foreign;
 mod json;
 mod jsonfn;
+mod srf;
 mod lexer;
 mod numeric;
 mod order;

@@ -613,6 +613,9 @@ impl<'a> Binder<'a> {
         if star || distinct {
             return Err(sql_err("42809", format!("{name} is not an aggregate function")));
         }
+        if super::srf::is_srf(name) {
+            return Err(sql_err("0A000", format!("set-returning function {name} is supported only in FROM")));
+        }
         let mut bound = args.iter().map(|a| self.bind(a)).collect::<Result<Vec<_>>>()?;
         let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
         let missing = format!("function {name}({}) does not exist or is not supported", types.join(", "));
@@ -837,6 +840,9 @@ impl<'a> Binder<'a> {
 
     pub fn bind(&self, e: &Expr) -> Result<Typed> {
         Ok(match e {
+            Expr::Array(_, pos) | Expr::ArrayCast { pos, .. } => {
+                return Err(sql_err_at("0A000", "arrays are not supported yet (only as an argument of unnest in FROM)", *pos));
+            }
             Expr::Null => (Bound::Const(Value::Null), Ty::Unknown),
             Expr::String(s) => (Bound::Const(Value::Text(s.clone())), Ty::Unknown),
             Expr::Boolean(b) => (Bound::Const(Value::Boolean(*b)), BOOL),
