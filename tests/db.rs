@@ -3,7 +3,7 @@ use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use jadeite::{Db, Error, MAX_KEY_SIZE, MAX_VALUE_SIZE, Options, PAGE_SIZE, SyncMode};
+use jadeite::{BackupOptions, Db, Encryption, Error, MAX_KEY_SIZE, MAX_VALUE_SIZE, Options, PAGE_SIZE, SyncMode};
 
 /// Tymczasowy plik usuwany po teście.
 struct TempPath(PathBuf);
@@ -1037,4 +1037,167 @@ fn plain_database_rejects_password_and_foreign_wal() {
     drop(db);
     std::fs::remove_file(t.wal()).unwrap();
     assert_eq!(Db::open(&t.0).unwrap().get(b"k").unwrap(), Some(b"v".to_vec()));
+}
+
+/// Kopia robiona w trakcie zapisów odpowiada stanowi po jednym z commitów: każda transakcja
+/// dopisuje klucz `i` i ustawia licznik na `i`, więc w spójnej kopii jest dokładnie 0..=licznik.
+#[test]
+fn backup_is_a_consistent_snapshot_during_writes() {
+    let t = TempPath::new("backup-live");
+    let db = Db::open_with(&t.0, Options { cache_pages: 64, ..fast() }).unwrap();
+    db.put(b"count", &0u64.to_be_bytes()).unwrap();
+    let copies: Vec<TempPath> = (0..6).map(|_| TempPath::new("backup-copy")).collect();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut i = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                i += 1;
+                let mut tx = db.begin().unwrap();
+                tx.put(&i.to_be_bytes(), &pattern(50 + (i % 7) as usize * 700, i as u8)).unwrap();
+                tx.put(b"count", &i.to_be_bytes()).unwrap();
+                tx.commit().unwrap();
+                if i.is_multiple_of(300) {
+                    db.checkpoint().unwrap();
+                }
+            }
+        });
+        for c in &copies {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            db.backup_to(&c.0).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    let mut counts = Vec::new();
+    for c in &copies {
+        let copy = Db::open(&c.0).unwrap();
+        copy.check_integrity().unwrap();
+        let n = u64::from_be_bytes(copy.get(b"count").unwrap().unwrap().try_into().unwrap());
+        let keys: Vec<u64> = collect(copy.iter())
+            .into_iter()
+            .filter(|(k, _)| k.len() == 8)
+            .map(|(k, v)| {
+                let i = u64::from_be_bytes(k.try_into().unwrap());
+                assert_eq!(v, pattern(50 + (i % 7) as usize * 700, i as u8));
+                i
+            })
+            .collect();
+        assert_eq!(keys, (1..=n).collect::<Vec<_>>());
+        counts.push(n);
+    }
+    assert!(counts.windows(2).all(|w| w[0] <= w[1]) && counts[0] < counts[5], "{counts:?}");
+}
+
+/// Każda kombinacja: zwykła/zaszyfrowana baza × ta sama/bez/nowe szyfrowanie kopii.
+#[test]
+fn backup_can_keep_remove_or_change_encryption() {
+    let marker = b"MARKER-visible-only-without-encryption";
+    for source_password in [None, Some("źródło")] {
+        let t = TempPath::new("backup-src");
+        let options = || Options { password: source_password.map(Into::into), ..fast() };
+        let db = Db::open_with(&t.0, options()).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT UNIQUE)", &[]).unwrap();
+        let mut tx = db.begin().unwrap();
+        for i in 1..=2000 {
+            tx.execute("INSERT INTO t VALUES ($1, $2)", &[i.into(), format!("v{i}").into()]).unwrap();
+        }
+        tx.commit().unwrap();
+        db.put(b"m", marker).unwrap();
+        for (encryption, copy_password) in [
+            (Encryption::Same, source_password),
+            (Encryption::None, None),
+            (Encryption::Password("kopia".into()), Some("kopia")),
+        ] {
+            let c = TempPath::new("backup-dst");
+            db.backup_with(&c.0, BackupOptions { encryption: encryption.clone() }).unwrap();
+            let bytes = std::fs::read(&c.0).unwrap();
+            let visible = bytes.windows(marker.len()).any(|w| w == marker);
+            assert_eq!(visible, copy_password.is_none(), "{source_password:?} {encryption:?}");
+            if let Some(p) = copy_password {
+                assert!(matches!(Db::open(&c.0), Err(Error::PasswordRequired)));
+                let wrong = Options { password: Some(format!("{p}x").into()), ..fast() };
+                assert!(matches!(Db::open_with(&c.0, wrong), Err(Error::WrongPassword)));
+            } else {
+                let with = Options { password: Some("x".into()), ..fast() };
+                assert!(matches!(Db::open_with(&c.0, with), Err(Error::NotEncrypted)));
+            }
+            let copy = Db::open_with(&c.0, Options { password: copy_password.map(Into::into), ..fast() }).unwrap();
+            copy.check_integrity().unwrap();
+            assert_eq!(copy.get(b"m").unwrap(), Some(marker.to_vec()));
+            let row = copy.query("SELECT count(*), max(id) FROM t WHERE v LIKE 'v1%'", &[]).unwrap().next().unwrap().unwrap();
+            assert_eq!(format!("{:?} {:?}", row[0], row[1]), "BigInt(1111) Integer(1999)");
+            let row = copy.query("SELECT id FROM t WHERE v = 'v1234'", &[]).unwrap().next().unwrap().unwrap();
+            assert_eq!(format!("{:?}", row[0]), "Integer(1234)");
+            // kopia jest zwykłą bazą: da się w niej pisać
+            copy.execute("INSERT INTO t VALUES (5000, 'nowy')", &[]).unwrap();
+            copy.close().unwrap();
+        }
+    }
+}
+
+/// Kopia nie nadpisuje istniejących plików, a pozostałość po przerwanej kopii jest zastępowana.
+#[test]
+fn backup_never_overwrites_existing_files() {
+    let t = TempPath::new("backup-exists");
+    let db = Db::open(&t.0).unwrap();
+    db.put(b"k", b"v").unwrap();
+    let c = TempPath::new("backup-target");
+    std::fs::write(&c.0, b"precious").unwrap();
+    let e = db.backup_to(&c.0).unwrap_err();
+    assert!(matches!(&e, Error::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists), "{e:?}");
+    assert_eq!(std::fs::read(&c.0).unwrap(), b"precious");
+    std::fs::remove_file(&c.0).unwrap();
+    std::fs::write(c.wal(), b"wal").unwrap();
+    assert!(db.backup_to(&c.0).is_err());
+    assert!(!c.0.exists());
+    std::fs::remove_file(c.wal()).unwrap();
+    // przerwana wcześniej kopia
+    let mut partial = c.0.as_os_str().to_owned();
+    partial.push("-partial");
+    std::fs::write(&partial, vec![7u8; 100_000]).unwrap();
+    db.backup_to(&c.0).unwrap();
+    assert!(!std::path::Path::new(&partial).exists());
+    assert_eq!(Db::open(&c.0).unwrap().get(b"k").unwrap(), Some(b"v".to_vec()));
+}
+
+/// Uszkodzona strona źródła przerywa kopię błędem – nie powstaje kopia z uszkodzeniem.
+#[test]
+fn backup_refuses_to_copy_corrupted_pages() {
+    let t = TempPath::new("backup-corrupt");
+    {
+        let db = Db::open(&t.0).unwrap();
+        let mut tx = db.begin().unwrap();
+        for i in 0u32..5_000 {
+            tx.put(&i.to_be_bytes(), b"payload").unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let mut bytes = std::fs::read(&t.0).unwrap();
+    bytes[5 * PAGE_SIZE + 1000] ^= 0x01;
+    std::fs::write(&t.0, &bytes).unwrap();
+    let db = Db::open(&t.0).unwrap();
+    let c = TempPath::new("backup-of-corrupt");
+    match db.backup_to(&c.0) {
+        Err(Error::Corruption(msg)) => assert!(msg.contains("page 5"), "{msg}"),
+        other => panic!("expected corruption, got {other:?}"),
+    }
+    assert!(!c.0.exists());
+    let mut partial = c.0.as_os_str().to_owned();
+    partial.push("-partial");
+    assert!(!std::path::Path::new(&partial).exists());
+}
+
+/// Kopia „jak źródło” po zmianie hasła otwiera się nowym hasłem, nie starym.
+#[test]
+fn backup_after_password_change_uses_new_password() {
+    let t = TempPath::new("backup-repass");
+    let db = Db::open_with(&t.0, Options { password: Some("stare".into()), ..fast() }).unwrap();
+    db.put(b"k", b"v").unwrap();
+    db.change_password("nowe").unwrap();
+    let c = TempPath::new("backup-repass-copy");
+    db.backup_to(&c.0).unwrap();
+    let old = Options { password: Some("stare".into()), ..fast() };
+    assert!(matches!(Db::open_with(&c.0, old), Err(Error::WrongPassword)));
+    let copy = Db::open_with(&c.0, Options { password: Some("nowe".into()), ..fast() }).unwrap();
+    assert_eq!(copy.get(b"k").unwrap(), Some(b"v".to_vec()));
 }

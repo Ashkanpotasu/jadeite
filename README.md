@@ -5,7 +5,7 @@ z dostępem z Javy (JDBC). Stan: **7 z 9 faz gotowych** – tabele, indeksy, klu
 na transakcyjnym, wielowątkowym silniku z WAL i MVCC.
 
 ```bash
-cargo test --release                      # 93 testy (w tym setki symulowanych awarii)
+cargo test --release                      # 98 testów (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
 ```
 
@@ -61,6 +61,16 @@ db.change_password("nowe")?;                 // ułamek sekundy, niezależnie od
 
 Zgubionego hasła nie da się odzyskać.
 
+## Przykład: kopia zapasowa w trakcie pracy
+
+```rust
+use jadeite::{BackupOptions, Encryption};
+
+db.backup_to("app-kopia.jdt")?; // spójny stan z jednej chwili; inni dalej czytają i piszą
+// kopia zaszyfrowana nowym kluczem (też sposób na zaszyfrowanie zwykłej bazy):
+db.backup_with("app-tajna.jdt", BackupOptions { encryption: Encryption::Password("tajne".into()) })?;
+```
+
 ## Co już działa
 
 | Obszar | Szczegóły |
@@ -77,6 +87,7 @@ Zgubionego hasła nie da się odzyskać.
 | Miejsce na dysku | puste strony wracają na listę wolnych i są używane ponownie; zwolnione strony są zerowane |
 | Transakcje | ACID: `begin()/commit()/rollback()`, autocommit; WAL z odtwarzaniem po awarii; tryby trwałości `Full` (fsync przy commicie) i `Normal` |
 | Współbieżność | MVCC: czytelnicy widzą spójny snapshot i nie blokują pisarza (ani on ich); jeden pisarz naraz; group commit (wspólny fsync dla commitów z wielu wątków) |
+| Kopia zapasowa | online ze snapshotu (bez blokowania pracy), atomowa (plik pojawia się dopiero gotowy), każda strona sprawdzona; przy okazji zaszyfrowanie, odszyfrowanie lub wymiana klucza |
 | Szyfrowanie | opcjonalne, plik i WAL: XAES-256-GCM (AES-256-GCM z 24-bajtowym nonce) na każdej stronie, wykrywa zmienione i zamienione strony; klucz chroniony hasłem przez Argon2id |
 | Testy awarii | symulowany dysk, awaria przy każdej operacji zapisu (także w trakcie odtwarzania), rozdarte i zgubione zapisy |
 | Bezpieczeństwo | blokada pliku na wyłączność, dekodowanie stron odporne na uszkodzenia (błąd, nigdy panika), `check_integrity()` |
@@ -94,6 +105,7 @@ Zgubionego hasła nie da się odzyskać.
 | autocommit, `SyncMode::Full`, 8 wątków (group commit) | ~1 000 |
 | autocommit, `SyncMode::Normal` | ~46 000 |
 | odczyt strony spoza cache: zwykła / zaszyfrowana baza | ~655 000 / ~330 000 |
+| kopia zapasowa online: zwykła / zaszyfrowana baza | ~3 200 / ~1 300 MiB/s |
 | dokumenty JSON 2 KB: zapis bez / z kompresją | ~430 / ~630 MiB/s (plik 393 → 79 MiB) |
 | dokumenty JSON 64 KiB: odczyt spoza cache bez / z kompresją | ~74 000 / ~69 000 (plik 133 → 39 MiB) |
 | SQL: INSERT (1 transakcja) | ~1 240 000 |
@@ -112,7 +124,7 @@ Zgubionego hasła nie da się odzyskać.
 
 - SQL bez `NATURAL`/`LATERAL`, `WITH` ze zmianą danych, ramek okien `RANGE n` i `GROUPS`, `UPDATE ... FROM`, `TRUNCATE` i widoków; kluczy obcych nie można odroczyć (`DEFERRABLE`); klucz indeksu ≤ 512 B.
 - Strefa czasowa zawsze UTC, daty tylko w formacie ISO, brak `INTERVAL`; `NUMERIC` bez `NaN` i nieskończoności. Nieobsługiwana składnia PostgreSQL daje błąd `0A000`.
-- Szyfrowanie wybiera się przy tworzeniu bazy; istniejącej nie da się jeszcze zaszyfrować. Podpis stron nie wykrywa podłożenia starszej wersji tej samej strony.
+- Szyfrowanie wybiera się przy tworzeniu bazy; istniejącą można zaszyfrować tylko przez kopię (`backup_with`) i podmianę pliku. Podpis stron nie wykrywa podłożenia starszej wersji tej samej strony.
 - Kompresja razem z szyfrowaniem zdradza, jak dobrze dane się kompresują (rozmiar zajętego miejsca); kto przechowuje sekrety obok danych podawanych przez atakującego, może ją wyłączyć.
 - Kompresowane są tylko duże wartości (> ~1 KB), każda osobno; strony drzewa nie są kompresowane.
 - Jedna transakcja pisząca naraz (czytelników dowolnie wielu); współbieżni pisarze – później.
@@ -130,5 +142,5 @@ Zgubionego hasła nie da się odzyskać.
 5. ✅ Parser SQL, katalog, executor, klucze obce, `ALTER TABLE`, `information_schema`
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
 7. ✅ Szyfrowanie, kompresja dużych wartości
-8. JSON, wyszukiwanie pełnotekstowe i wektorowe, backup online
+8. Backup online (✅), JSON, wyszukiwanie pełnotekstowe i wektorowe
 9. Sterownik JDBC (Java FFM API) + natywne biblioteki w JAR dla Linux/macOS/Windows

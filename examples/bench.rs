@@ -197,6 +197,13 @@ fn main() -> jadeite::Result<()> {
         let t = Instant::now();
         assert_eq!(db.iter().count() as u64, N);
         rate(&format!("pełny skan spoza cache {name}"), N, t);
+        let copy = fresh("jadeite-bench-backup.jdt");
+        let size = std::fs::metadata(&p)?.len();
+        let t = Instant::now();
+        db.backup_to(&copy)?;
+        let s = t.elapsed().as_secs_f64();
+        println!("backup {name}: {:.2} s  {:.0} MiB/s", s, size as f64 / 1048576.0 / s);
+        remove(&copy);
         drop(db);
         remove(&p);
     }

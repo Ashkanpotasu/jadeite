@@ -47,7 +47,7 @@ impl FileStorage {
 
 /// Nowy plik istnieje trwale dopiero po fsync katalogu, w którym leży (wpis w katalogu).
 #[cfg(unix)]
-fn sync_parent_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -56,7 +56,7 @@ fn sync_parent_dir(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn sync_parent_dir(_path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent_dir(_path: &Path) -> io::Result<()> {
     Ok(()) // Windows nie pozwala otworzyć katalogu jak pliku; NTFS utrwala metadane sam
 }
 

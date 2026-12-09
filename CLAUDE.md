@@ -68,6 +68,9 @@ jadeite/
 8. JSON z indeksowaniem, wyszukiwanie pełnotekstowe, wyszukiwanie wektorowe (HNSW), backup online, point-in-time recovery
 9. Sterownik JDBC (FFM) + tryb serwerowy (opcjonalny, jak w H2)
 
+**Kolejność od fazy 8 (decyzja właściciela, grudzień 2026): 8a → 8b → faza 9 → 8c–8e.** Powód: testem akceptacyjnym
+jest aplikacja Spring Boot + Hibernate + Flyway, a dopiero sterownik JDBC pokaże, czego naprawdę brakuje.
+
 Inne ustalone kierunki: SQL z CTE (także rekurencyjnymi), funkcjami okna, indeksami częściowymi
 i na wyrażeniach; prepared statements z cache planów; group commit; asynchroniczne I/O (io_uring
 na Linuksie). **Testy od pierwszej fazy, nie na końcu**: fuzzing (parser SQL, format pliku),
@@ -98,16 +101,24 @@ czas i awarie – jak TigerBeetle).
 7. ✅ **Faza 7** (podział zatwierdzony przez właściciela):
    - ✅ **7a**: szyfrowanie opcjonalne, wybierane przy tworzeniu bazy; hasło chroni klucz danych, a ten dane.
    - ✅ **7b**: kompresja dużych wartości (LZ4, domyślnie włączona, tylko gdy oszczędza; format 8).
-8. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
+8. **Faza 8** (podział zatwierdzony przez właściciela, grudzień 2026):
+   - ✅ **8a**: backup online (`backup_to`) ze spójnego snapshotu, przy okazji szyfrowanie/odszyfrowanie/wymiana klucza
+     danych; bez zmiany formatu. W Javie jako metoda sterownika (PostgreSQL nie ma SQL-a do backupu).
+   - **8b**: `jsonb` (operatory i funkcje jak w PostgreSQL) + indeksy na wyrażeniach; format 9.
+   - potem **faza 9**, a po niej:
+   - **8c**: pełny tekst (`tsvector`/`tsquery`, `@@`, indeks odwrócony GIN – też dla `jsonb @>`).
+   - **8d**: wektory jak pgvector (`vector(n)`, `<->`, `<=>`, `<#>`, indeks HNSW).
+   - **8e**: PITR – archiwum WAL + czas commitu w ramkach (WAL w wersji 2).
+9. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
    (Arc + blokada odczytu cache + hash na każdą stronę), get 64 KiB ~4× wolniejszy (16 → 3,5 GiB/s,
    kopia każdej strony łańcucha przez cache). Pomysły: mały cache górnych poziomów drzewa per
    widok, czytanie łańcucha przepełnienia z pominięciem cache.
-9. (opcjonalnie) Iterator bez dekodowania całego liścia – pełny skan jest ~10% wolniejszy niż
+10. (opcjonalnie) Iterator bez dekodowania całego liścia – pełny skan jest ~10% wolniejszy niż
    przed slotami, bo `Node::decode` idzie przez sloty.
-10. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
+11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–7)
+## Stan obecny (fazy 1–7, 8a)
 
 ### Moduły
 | Plik | Odpowiedzialność |
@@ -116,6 +127,7 @@ czas i awarie – jak TigerBeetle).
 | `src/error.rs` | `Error` (`Io`, `Corruption`, `KeyTooLarge`, `ValueTooLarge`, `Locked`, `TransactionAborted`, `Busy`, `PasswordRequired`, `WrongPassword`, `NotEncrypted`, `Sql(Box<SqlError>)`), `Error::sqlstate()`, `Result` |
 | `src/cache.rs` | Współdzielony cache niezmiennych wersji stron: klucz (strona, LSN), 16 części z `RwLock`, CLOCK |
 | `src/storage.rs` | Trait `Storage` (plik o dostępie swobodnym), `FileStorage` (prawdziwy plik + blokada + fsync katalogu), `sim::SimDisk` (symulowany dysk z awariami, tylko testy) |
+| `src/backup.rs` | Kopia zapasowa online: strony snapshotu (z pominięciem cache) → `<cel>-partial` w wybranej postaci (zwykła/zaszyfrowana) → fsync → zmiana nazwy |
 | `src/compress.rs` | Kompresja wartości: `pack` (bloki 256 KiB, LZ4, blok nieściśliwy zapisany wprost), `unpack` (odporne na uszkodzenia) |
 | `src/crypto.rs` | Szyfrowanie: XAES-256-GCM, hasło (Argon2id), blok klucza, `Layout` = postać strony na dysku |
 | `src/wal.rs` | Plik WAL: ramki z sumą łańcuchową, commit, rollback, odtwarzanie, reset po checkpoincie |
@@ -162,6 +174,8 @@ db.execute(sql, &[Value]) -> u64 / db.query(sql, &[Value]) -> Rows   // parametr
 tx.execute / tx.query; r.query                // Rows: iterator Result<Row>; row[0], row.get("nazwa")
                                               // Value, DataType, ColumnInfo, SqlError { code, message, detail, position }
 db.change_password("nowe")  // tylko zaszyfrowana baza; trwa tyle co otwarcie
+db.backup_to(path)          // spójna kopia online (to samo szyfrowanie i hasło); istniejący plik = błąd
+db.backup_with(path, BackupOptions { encryption: Encryption::Same | None | Password(p) })
 db.checkpoint()       // WAL -> plik bazy; w trybie Normal także punkt trwałości
 db.close()            // checkpoint ze zwróceniem błędu; Drop robi to samo, ale ignoruje błąd
 db.check_integrity()  // -> TreeStats; odpowiednik PRAGMA integrity_check
@@ -373,6 +387,12 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Zagnieżdżenie wyrażeń ≤ 100 (`MAX_NESTING`, ochrona stosu; AND/OR są płaskie). Więcej → `54001`.
   Podzapytanie liczy się za 8 poziomów, CASE za 2; drzewo FROM też ma limit (do 99 JOIN-ów).
 - Wyłączna blokada pliku (`File::try_lock`) → `Error::Locked` przy drugim otwarciu.
+- **Kopia zapasowa** (decyzje właściciela, grudzień 2026: struktura `BackupOptions`, istniejący plik = błąd `AlreadyExists`,
+  kompaktowanie później): strony snapshotu `0..page_count` przez `Snapshot::each_page` (`page_version(.., keep: false)` – bez
+  wkładania do cache), każda sprawdzona (CRC/podpis), więc uszkodzenie źródła przerywa kopię zamiast ją skazić. `Encryption::Same`
+  używa bieżącego bloku klucza (`Pager::key_block`, aktualizowany w `change_password`) i tego samego klucza danych; `Password`
+  generuje nowy klucz. Zapis do `<cel>-partial` (pozostałość zastępowana), fsync, `rename`, fsync katalogu. Istnienie celu
+  i `<cel>-wal` sprawdzane przed startem (wyścig z kimś, kto w tej chwili tworzy plik, nie jest wykluczony).
 - **Kompresja** (decyzja właściciela, grudzień 2026: LZ4, domyślnie włączona, tylko gdy oszczędza): decyzję podejmuje
   `make_payload` przy każdym zapisie wartości > 1000 B. Kompresja do łańcucha tylko, gdy zmniejsza liczbę stron (inaczej
   odczyt płaciłby za rozpakowanie bez zysku). `Options::compression = false` dotyczy tylko nowych zapisów; stare skompresowane
@@ -385,13 +405,15 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);
   klucz główny i indeksu
-  ≤ 512 B; indeks nieunikalny czytany iteratorem (wolny przy małych wpisach – patrz zadanie 9);
+  ≤ 512 B; indeks nieunikalny czytany iteratorem (wolny przy małych wpisach – patrz zadanie 10);
   proste zapytania ~10% wolniejsze niż w 5a (przyczyna nieustalona: nie zegar, nie rozmiar `Value`); UPDATE, DELETE z WHERE, sortowanie i `tx.query` trzymają pasujące wiersze w pamięci.
-- Istniejącej bazy nie da się zaszyfrować ani odszyfrować w miejscu ani wymienić klucza danych (planowane razem z backupem w fazie 8).
+- Istniejącej bazy nie da się zaszyfrować ani odszyfrować w miejscu ani wymienić klucza danych – tylko przez kopię (`backup_with`) i podmianę pliku.
+- Kopia zapasowa ma ten sam rozmiar co baza (strona po stronie, z wolnymi stronami); kompaktowanie później (decyzja właściciela).
+  Długa kopia trzyma snapshot, więc WAL w tym czasie rośnie.
 - Kompresja tylko dużych wartości, każdej osobno (bez słownika wspólnego dla wielu wierszy); strony drzewa niekompresowane. Istniejące
   wartości nie są kompresowane wstecz – dopiero przy ponownym zapisie.
 - Jedna transakcja pisząca naraz (model A); czytelników dowolnie wielu.
-- Odczyt jednowątkowy ~15% wolniejszy niż w fazie 3, duże wartości ~4× wolniej (patrz zadanie 8).
+- Odczyt jednowątkowy ~15% wolniejszy niż w fazie 3, duże wartości ~4× wolniej (patrz zadanie 9).
 - Długo otwarty `ReadTransaction` blokuje reset WAL – plik `-wal` rośnie.
 - Duża transakcja zapisuje dane dwa razy (WAL + checkpoint); masowy insert ~25% wolniejszy niż bez WAL.
 - Plik `-wal` zostaje po zamknięciu (z samym nagłówkiem, 32 B); SQLite go usuwa.
@@ -446,7 +468,7 @@ Czwarta sesja – faza 4 (MVCC, współdzielony cache, group commit):
 | get losowy, 1 / 2 / 4 / 8 wątków | ~1 370 000 / 1 760 000 / 2 600 000 / 2 820 000 |
 | pełny skan | ~16 000 000 |
 | insert 64 KiB (1 tx + checkpoint) | ~700 MiB/s |
-| get 64 KiB | ~3,5 GiB/s (faza 3: ~16 GiB/s – patrz zadanie 8) |
+| get 64 KiB | ~3,5 GiB/s (faza 3: ~16 GiB/s – patrz zadanie 9) |
 | autocommit put, `SyncMode::Full` | ~253 |
 | autocommit put, `SyncMode::Full`, 8 wątków (group commit) | ~1 020 |
 | autocommit put, `SyncMode::Normal` | ~46 000 |
@@ -538,6 +560,11 @@ Dokumenty podobne do JSON-a (powtarzalne nazwy pól), zapis + `close`, odczyt z 
 | plik po 2000 × 64 KiB | 133 MiB | 39 MiB (3,4×) |
 
 Zapis jest szybszy, bo mniej bajtów idzie przez WAL i checkpoint. Wartość 2 KB po kompresji mieści się w liściu.
+
+Trzynasta sesja – faza 8a (mediana z 5, na przemian z 7b): bez regresji (−2…+4%) poza „get spoza cache, kompresja tak”
+(2 KB −8%, 64 KiB −20%). To skok między kompilacjami: pętla 4 s na tym samym kodzie z cofniętą zmianą pagera daje
+~54 tys./s, z nią ~53 tys./s (po `#[inline]` na `page_version` różnica 1–2%), a wycięcie sekcji backupu nic nie zmienia.
+Kopia zapasowa bazy 1 mln kluczy (~120 MiB, dane w cache systemu, z fsync): ~3 200 MiB/s zwykła, ~1 300 MiB/s zaszyfrowana.
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

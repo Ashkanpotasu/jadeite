@@ -31,6 +31,7 @@
 //! transakcji, które nie trafiły jeszcze do pliku bazy. Nie usuwaj go ręcznie, gdy baza jest
 //! zamknięta po awarii: przy otwarciu zostanie z niego odtworzona.
 
+mod backup;
 mod btree;
 mod cache;
 mod compress;
@@ -102,6 +103,26 @@ impl Default for Options {
     fn default() -> Self {
         Options { cache_pages: 4096, sync: SyncMode::Full, busy_timeout: Duration::from_secs(10), password: None, compression: true }
     }
+}
+
+/// Szyfrowanie kopii zapasowej ([`BackupOptions::encryption`]).
+#[derive(Debug, Clone, Default)]
+pub enum Encryption {
+    /// Jak w bazie źródłowej: kopia zaszyfrowanej bazy ma ten sam klucz danych i to samo hasło.
+    #[default]
+    Same,
+    /// Kopia bez szyfrowania (odszyfrowanie bazy).
+    None,
+    /// Kopia zaszyfrowana nowym, losowym kluczem danych chronionym tym hasłem: zaszyfrowanie
+    /// zwykłej bazy albo wymiana klucza (stare kopie i stare hasło nic o nowej nie zdradzą).
+    Password(Password),
+}
+
+/// Opcje kopii zapasowej ([`Db::backup_with`]).
+#[derive(Debug, Clone, Default)]
+pub struct BackupOptions {
+    /// Domyślnie [`Encryption::Same`].
+    pub encryption: Encryption,
 }
 
 /// Ścieżka pliku WAL: `<plik bazy>-wal`.
@@ -244,6 +265,35 @@ impl Db {
     /// zmiany i stare hasło, nadal odczyta tę kopię (i zna klucz danych).
     pub fn change_password(&self, new: impl Into<Password>) -> Result<()> {
         self.pager.change_password(&new.into())
+    }
+
+    /// Zapisuje spójną kopię bazy (stan z chwili wywołania) do nowego pliku `path`, który daje
+    /// się otworzyć jak każda baza. W trakcie inni mogą dalej czytać i pisać. Kopia ma to samo
+    /// szyfrowanie i hasło co baza; inne – przez [`Db::backup_with`].
+    ///
+    /// Istniejący plik nie jest nadpisywany (błąd `AlreadyExists`). Przerwana kopia nie zostawia
+    /// pliku `path` (najwyżej `<path>-partial`, zastępowany przy następnej próbie).
+    ///
+    /// ```no_run
+    /// # let db = jadeite::Db::open("app.jdt")?;
+    /// db.backup_to("app-2026-12-09.jdt")?;
+    /// # Ok::<(), jadeite::Error>(())
+    /// ```
+    pub fn backup_to(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.backup_with(path, BackupOptions::default())
+    }
+
+    /// Kopia z opcjami, np. zaszyfrowana kopia zwykłej bazy (po zamknięciu bazy kopia może
+    /// zastąpić oryginał):
+    ///
+    /// ```no_run
+    /// use jadeite::{BackupOptions, Db, Encryption};
+    /// # let db = Db::open("app.jdt")?;
+    /// db.backup_with("secure.jdt", BackupOptions { encryption: Encryption::Password("tajne".into()) })?;
+    /// # Ok::<(), jadeite::Error>(())
+    /// ```
+    pub fn backup_with(&self, path: impl AsRef<Path>, options: BackupOptions) -> Result<()> {
+        backup::backup(self, path.as_ref(), options)
     }
 
     /// Zamyka bazę (z checkpointem), zwracając ewentualny błąd zapisu

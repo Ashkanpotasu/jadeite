@@ -296,6 +296,8 @@ pub(crate) struct Pager {
     db: Box<dyn Storage>,
     wal: Box<dyn Storage>,
     layout: Layout,
+    /// Aktualny blok klucza zaszyfrowanej bazy (do kopii zapasowej z tym samym hasłem).
+    key_block: Mutex<Option<Box<PageBuf>>>,
     compression: bool,
     sync: SyncMode,
     busy_timeout: Duration,
@@ -355,11 +357,14 @@ impl Pager {
         }
         let password = options.password.as_ref();
         let mut key_block = None;
+        let mut current_key_block = None;
         let layout = if fresh {
             match password {
                 Some(p) => {
                     let cipher = Cipher::generate()?;
-                    key_block = Some(cipher.key_block(p)?);
+                    let block = cipher.key_block(p)?;
+                    current_key_block = Some(block.clone());
+                    key_block = Some(block);
                     Layout::Encrypted(Box::new(cipher))
                 }
                 None => Layout::Plain,
@@ -367,6 +372,7 @@ impl Pager {
         } else if read_key_block(&*db, &mut buf)? {
             let cipher = Cipher::unlock(&buf, password)?;
             crypto::repair_key_blocks(&*db, &buf)?;
+            current_key_block = Some(buf.clone());
             Layout::Encrypted(Box::new(cipher))
         } else {
             Layout::Plain
@@ -394,6 +400,7 @@ impl Pager {
             db,
             wal,
             layout,
+            key_block: Mutex::new(current_key_block),
             compression: options.compression,
             sync: options.sync,
             busy_timeout: options.busy_timeout,
@@ -468,13 +475,20 @@ impl Pager {
 
     /// Wersja strony widoczna w snapshocie `lsn`.
     fn get_page(&self, id: PageId, lsn: u64) -> Result<Arc<PageBuf>> {
+        self.page_version(id, lsn, true)
+    }
+
+    /// Jak `get_page`; `keep = false` nie wkłada przeczytanej strony do cache
+    /// (kopia całej bazy nie wypycha z niego często używanych stron).
+    #[inline]
+    fn page_version(&self, id: PageId, lsn: u64, keep: bool) -> Result<Arc<PageBuf>> {
         if self.versioned.load(Ordering::Acquire) == 0 {
-            return self.load_from_db(id);
+            return self.load_from_db(id, keep);
         }
         let v = self.versions.read().unwrap_or_else(|e| e.into_inner());
         let Some((vlsn, off)) = v.lookup(id, lsn) else {
             drop(v);
-            return self.load_from_db(id);
+            return self.load_from_db(id, keep);
         };
         if let Some(p) = self.cache.get((id, vlsn)) {
             return Ok(p);
@@ -483,16 +497,20 @@ impl Pager {
         // w tym czasie nadpisać ramki.
         let page = self.load(&*self.wal, off + FRAME_HDR as u64, id)?;
         drop(v);
-        self.cache.insert((id, vlsn), page.clone());
+        if keep {
+            self.cache.insert((id, vlsn), page.clone());
+        }
         Ok(page)
     }
 
-    fn load_from_db(&self, id: PageId) -> Result<Arc<PageBuf>> {
+    fn load_from_db(&self, id: PageId, keep: bool) -> Result<Arc<PageBuf>> {
         if let Some(p) = self.cache.get((id, 0)) {
             return Ok(p);
         }
         let page = self.load(&*self.db, crypto::page_offset(self.layout.page_len(), id), id)?;
-        self.cache.insert((id, 0), page.clone());
+        if keep {
+            self.cache.insert((id, 0), page.clone());
+        }
         Ok(page)
     }
 
@@ -609,9 +627,20 @@ impl Pager {
         let Layout::Encrypted(cipher) = &self.layout else { return Err(Error::NotEncrypted) };
         let block = cipher.key_block(new)?; // wolne, więc przed zajęciem pisarza
         let mut w = self.begin()?;
-        w.dirty.insert(KEY_PAGE, block);
+        w.dirty.insert(KEY_PAGE, block.clone());
         w.commit()?;
+        *lock(&self.key_block) = Some(block);
         self.checkpoint()
+    }
+
+    /// Postać stron na dysku (zwykła albo zaszyfrowana).
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// Kopia aktualnego bloku klucza (`None` = baza niezaszyfrowana).
+    pub fn key_block(&self) -> Option<Box<PageBuf>> {
+        lock(&self.key_block).clone()
     }
 
     /// Jawny checkpoint (czeka na pisarza jak `begin`).
@@ -713,6 +742,15 @@ impl<'a> Snapshot<'a> {
     /// Lekki widok do czytania stron (bez rejestracji – snapshot musi żyć dłużej niż widok).
     pub fn view(&self) -> View<'a> {
         View { pager: self.pager, lsn: self.lsn, header: self.header, last: None }
+    }
+
+    /// Przekazuje po kolei wszystkie strony snapshotu (0 = nagłówek), sprawdzone i odszyfrowane,
+    /// z pominięciem cache.
+    pub fn each_page(&self, mut f: impl FnMut(PageId, &PageBuf) -> Result<()>) -> Result<()> {
+        for id in 0..self.header.page_count {
+            f(id, &*self.pager.page_version(id, self.lsn, false)?)?;
+        }
+        Ok(())
     }
 }
 
