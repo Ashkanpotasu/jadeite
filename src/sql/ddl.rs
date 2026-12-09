@@ -48,6 +48,14 @@ fn pick_name(w: &mut WriteView, table: &str, base: &str, label: &str) -> Result<
     numbered(base, label, |n| Ok(n == table || catalog::name_taken(&mut *w, n)?))
 }
 
+/// Typ bez kolejności nie może być w kluczu ani indeksie (jak w PostgreSQL).
+fn no_btree(ty: DataType, pos: usize) -> Result<()> {
+    if ty != DataType::Json {
+        return Ok(());
+    }
+    Err(sql_err_at("42704", "data type json has no default operator class for access method \"btree\"", pos))
+}
+
 /// Numery kolumn z listy nazw (klucz główny, UNIQUE, klucz obcy).
 fn key_columns(columns: &[Column], names: &[Name], what: &str) -> Result<Vec<usize>> {
     let mut key = Vec::with_capacity(names.len());
@@ -58,6 +66,7 @@ fn key_columns(columns: &[Column], names: &[Name], what: &str) -> Result<Vec<usi
         if key.contains(&i) {
             return Err(sql_err_at("42701", format!("column \"{}\" appears twice in {what}", n.text), n.pos));
         }
+        no_btree(columns[i].ty, n.pos)?;
         key.push(i);
     }
     Ok(key)
@@ -715,6 +724,7 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
     for n in columns {
         // powtórzona kolumna w indeksie nic nie wnosi
         let c = t.column(&n.text).ok_or_else(|| sql_err_at("42703", format!("column \"{}\" does not exist", n.text), n.pos))?;
+        no_btree(t.columns[c].ty, n.pos)?;
         if !cols.contains(&c) {
             cols.push(c);
         }

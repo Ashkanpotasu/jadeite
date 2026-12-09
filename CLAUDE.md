@@ -104,7 +104,12 @@ czas i awarie – jak TigerBeetle).
 8. **Faza 8** (podział zatwierdzony przez właściciela, grudzień 2026):
    - ✅ **8a**: backup online (`backup_to`) ze spójnego snapshotu, przy okazji szyfrowanie/odszyfrowanie/wymiana klucza
      danych; bez zmiany formatu. W Javie jako metoda sterownika (PostgreSQL nie ma SQL-a do backupu).
-   - **8b**: `jsonb` (operatory i funkcje jak w PostgreSQL) + indeksy na wyrażeniach; format 9.
+   - **8b**: `jsonb` (operatory i funkcje jak w PostgreSQL) + indeksy na wyrażeniach; format 9. Decyzje właściciela
+     (grudzień 2026): także `json` (sprawdzony tekst, operatory parsują przy użyciu); funkcje zwracające wiersze w FROM
+     (`jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys`, `generate_series`, `unnest`; jak w PostgreSQL domyślnie
+     LATERAL); indeksy częściowe (`WHERE`) razem z indeksami na wyrażeniach; w API `Value::Jsonb(Jsonb)` (własny typ,
+     `Jsonb::parse`, `Display` jak w PostgreSQL) i `Value::Json(..)`. Na później: `jsonpath`. Kroki (osobne commity):
+     ✅ 8b1 typy + operatory + funkcje (format 9), 8b2 funkcje w FROM, 8b3 indeksy na wyrażeniach i częściowe (format 10).
    - potem **faza 9**, a po niej:
    - **8c**: pełny tekst (`tsvector`/`tsquery`, `@@`, indeks odwrócony GIN – też dla `jsonb @>`).
    - **8d**: wektory jak pgvector (`vector(n)`, `<->`, `<=>`, `<#>`, indeks HNSW).
@@ -118,7 +123,7 @@ czas i awarie – jak TigerBeetle).
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–7, 8a)
+## Stan obecny (fazy 1–7, 8a, 8b1)
 
 ### Moduły
 | Plik | Odpowiedzialność |
@@ -139,6 +144,8 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/lexer.rs`, `parser.rs`, `ast.rs` | Tekst SQL → tokeny → AST (parser własny, wyrażenia metodą Pratta) |
 | `src/sql/types.rs` | `DataType`, `Value`, rzutowania, porównania, zapis tekstowy jak w PostgreSQL |
 | `src/sql/numeric.rs` | `Numeric`: dokładne liczby dziesiętne (podstawa 10⁹), skale wyników jak w PostgreSQL |
+| `src/sql/json.rs` | `Jsonb` (postać binarna), `Json` (sprawdzony tekst): parser z błędami jak w PostgreSQL, nawigacja bez kopiowania (`Node`), kolejność i klucz indeksu, `@>`, `||`, `jsonb_set` itd. |
+| `src/sql/jsonfn.rs` | Operatory i funkcje JSON w SQL: wiązanie typów (`bind_op`, `bind_call`) → `Bound::Json(JsonCall)`, wykonanie (`eval_json`), agregaty `jsonb_agg`/`jsonb_object_agg` |
 | `src/sql/datetime.rs` | Daty i czas: kalendarz, parsowanie ISO, zapis tekstowy (zawsze UTC) |
 | `src/sql/expr.rs` | `Binder` (nazwy i typy → `Bound`), funkcje, agregaty, `Session` (dostęp do katalogu), `Subquery`, `eval` (NULL trójwartościowy, LIKE) |
 | `src/sql/access.rs` | Wybór klucza, zakresu lub indeksu (`choose_access`), `Cursor` czytający wiersze |
@@ -153,7 +160,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–7 (7 zaszyfrowany) |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–9 (7 zaszyfrowany, 9 z JSON-em) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
 
 ### Publiczne API
@@ -210,7 +217,7 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 8; wersje 3–7 otwierają się bez konwersji)
+### Format pliku (wersja formatu 9; wersje 3–8 otwierają się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5`). Liczby w little-endian.
@@ -231,6 +238,14 @@ bloku klucza (po 4096 B, układ w `src/crypto.rs`), od bajtu 8192 strony po 4136
 Wersja 8 dodała skompresowane wartości (bit `0x4000` w polu długości wartości, opis niżej). Starszy plik dostaje numer 8
 w transakcji, która zapisuje pierwszą skompresowaną wartość (`mark_new_format`); bez niej zostaje przy starym numerze
 do pierwszej zmiany nagłówka. Blok klucza ma własną wersję (`KEY_BLOCK_VERSION = 7`), niezależną od formatu pliku.
+Wersja 9 dodała typy `json` (kod 15 w katalogu; wartość w wierszu jak tekst) i `jsonb` (kod 16; w wierszu `[długość varint][postać binarna]`).
+Postać binarna `jsonb` (`sql/json.rs`): bajt typu + treść. `0` null, `1` false, `2` true, `3` liczba (`Numeric::encode`), `4` napis
+`[długość varint][UTF-8]`, `5` tablica `[n varint][n × koniec u32][elementy]`, `6` obiekt `[n varint][n × koniec klucza u32]
+[n × koniec wartości u32][klucze][wartości]` (końce liczone od początku obszaru kluczy/wartości; klucze posortowane: krótsze
+pierwsze, potem po bajtach, bez powtórzeń, bez `\0`). Odczyt z dysku sprawdza całość (`Jsonb::from_stored`), zanim cokolwiek
+z niej czyta. Klucz `jsonb` w indeksie (`top_key`) zachowuje kolejność PostgreSQL, ale gubi skalę liczb (`1.0` = `1`), więc
+kolumna `jsonb` w kluczu głównym jest też zapisana w wierszu (`key_is_lossless`). Plik dostaje numer 9 przy pierwszej
+zmianie nagłówka (każde CREATE/ALTER ją robi), więc tabela z JSON-em nigdy nie trafi do pliku z numerem 8.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -378,6 +393,13 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Okna** liczone po HAVING, przed DISTINCT i ORDER BY; wszystkie wiersze w pamięci, jedno sortowanie na podział. Agregat jest
   przesuwany (dodaj nowe, odejmij stare); min/max, NUMERIC i DOUBLE przy ruchomym początku ramki liczone są od nowa.
 - **`btree::Scan`** = pozycja iteratora bez źródła stron; dzięki temu wiele skanów dzieli jedną transakcję.
+- **JSON** (decyzje właściciela, grudzień 2026: oba typy, `Value::Jsonb(Jsonb)` i `Value::Json(Json)`): `jsonb` porównuje się
+  jak w PostgreSQL (`compare` = porównanie kluczy z `top_key`; na górze pusta tablica jest mniejsza od `null`, klucze obiektu
+  w kolejności zapisu). `json` nie ma równości ani kolejności: ORDER BY, GROUP BY, DISTINCT, UNION, okna i `count(DISTINCT)`
+  dają 42883 (`DataType::require`), klucz i indeks – 42704 (`no_btree`). Operatory mają moc `bp::OTHER` (jak w PostgreSQL:
+  `j->'a' = 'x'` to `(j->'a') = 'x'`). Ścieżki i listy kluczy tylko jako literał tekstowy `'{a,b}'` (brak typu tablicowego;
+  parametr albo kolumna → `0A000`). `jsonb_agg` bierze też NULL (jako `null`), oba agregaty nie są przesuwne w oknach
+  (liczone od nowa). `json_agg` i `json_object_agg` pominięte – formatowania wyniku nie dało się sprawdzić w PostgreSQL.
 - `free` na macOS jest drogie (czyta zegar), więc proste zapytania kosztują głównie alokacje. Zapytanie z jedną
   tabelą ma w `plan::select` drogę bez list; `Bound` ma zostać mały (40 B). Duże gałęzie `bind`/`eval`
   są w osobnych funkcjach (`bind_nested`, `eval_nested`), bo powiększały ramkę stosu rekurencji.
@@ -401,6 +423,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   ściśliwość danych (atak typu CRIME, gdy w jednej wartości są sekret i dane atakującego) – udokumentowane w README.
 
 ### Znane ograniczenia
+- JSON: brak `jsonpath`, funkcji zwracających wiersze (8b2), indeksów na wyrażeniach (8b3), `json_agg`/`json_object_agg`,
+  `ORDER BY` w agregacie, `jsonb - text[]`, `jsonb_set_lax`, `jsonb_path_*`; ścieżki tylko jako literał.
 - SQL: brak `TRUNCATE`, widoków, `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed zmianą danych i zmian danych w `WITH`, `RANGE n`/`GROUPS`/`EXCLUDE`/`FILTER` w oknach, dziedziczenia okien, `NATURAL`, `LATERAL`, `UPDATE FROM`, `DELETE USING`, `FOR UPDATE`, podzapytań w `RETURNING`, `INTERVAL`, `EXPLAIN` dla zmian danych;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);
@@ -565,6 +589,11 @@ Trzynasta sesja – faza 8a (mediana z 5, na przemian z 7b): bez regresji (−2�
 (2 KB −8%, 64 KiB −20%). To skok między kompilacjami: pętla 4 s na tym samym kodzie z cofniętą zmianą pagera daje
 ~54 tys./s, z nią ~53 tys./s (po `#[inline]` na `page_version` różnica 1–2%), a wycięcie sekcji backupu nic nie zmienia.
 Kopia zapasowa bazy 1 mln kluczy (~120 MiB, dane w cache systemu, z fsync): ~3 200 MiB/s zwykła, ~1 300 MiB/s zaszyfrowana.
+
+Czternasta sesja – faza 8b1 (mediana z 5, na przemian z 8a): bez regresji (−2…+4%) poza trzema wynikami: „get 64 KiB” −8%
+i „get 64 KiB spoza cache, kompresja tak” −8% (ścieżka klucz–wartość nietknięta – znany skok między kompilacjami) oraz
+„SQL pełny skan z filtrem” −6,6%. Ten ostatni w pętli 4 s: stara ~5,54 mln, nowa ~5,60 mln wierszy/s – też skok, nie regresja
+(`Value` nadal 32 B, `Bound` bez zmiany rozmiaru).
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

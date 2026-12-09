@@ -13,6 +13,7 @@ use super::numeric::Numeric;
 use super::plan::{self, Context, SelectPlan};
 use super::run::Results;
 use super::datetime::{self, DAY};
+use super::jsonfn::{self, JsonCall};
 use super::sets::Ctes;
 use super::window::Window;
 use super::types::{DataType, Value, can_cast, cast, compare, int_value, out_of_range, parse_text};
@@ -58,6 +59,8 @@ pub enum Bound {
     /// W `Box`, żeby nie powiększać każdego węzła wyrażenia.
     Case(Box<Case>),
     Subquery(Box<Subquery>),
+    /// Operator lub funkcja JSON.
+    Json(Box<JsonCall>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -129,10 +132,17 @@ pub enum AggKind {
     Max,
     BoolAnd,
     BoolOr,
+    /// `jsonb_agg`: tablica wszystkich wartości (także NULL jako `null`).
+    JsonbAgg,
+    /// `jsonb_object_agg`: argument to para z `jsonfn::agg_pair`.
+    JsonbObjectAgg,
 }
 
 pub fn is_aggregate(name: &str) -> bool {
-    matches!(name, "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every")
+    matches!(
+        name,
+        "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every" | "jsonb_agg" | "jsonb_object_agg"
+    )
 }
 
 impl Aggregate {
@@ -164,6 +174,7 @@ impl Bound {
                 SubqueryKind::Compare { expr, .. } => vec![expr],
                 _ => vec![],
             },
+            Bound::Json(c) => c.args.iter_mut().collect(),
         }
     }
 
@@ -340,7 +351,7 @@ pub type Typed = (Bound, Ty);
 
 const BOOL: Ty = Ty::Is(DataType::Boolean);
 
-fn no_operator(op: &str, l: Ty, r: Ty) -> Error {
+pub fn no_operator(op: &str, l: Ty, r: Ty) -> Error {
     sql_err("42883", format!("operator does not exist: {} {op} {}", l.name(), r.name()))
 }
 
@@ -679,6 +690,7 @@ impl<'a> Binder<'a> {
                     _ => Err(missing()),
                 }
             }
+            _ if jsonfn::is_function(name) => jsonfn::bind_call(name, bound),
             _ => Err(missing()),
         }
     }
@@ -701,6 +713,10 @@ impl<'a> Binder<'a> {
     pub fn aggregate_of(&self, name: &str, args: &[Expr], star: bool, distinct: bool) -> Result<(Aggregate, DataType)> {
         let (arg, ty) = match args {
             [] if star && name == "count" => (None, DataType::BigInt),
+            [k, v] if name == "jsonb_object_agg" => {
+                let (k, v) = (self.output(k)?.0, self.output(v)?.0);
+                (Some(jsonfn::agg_pair(k, v)), DataType::Jsonb)
+            }
             [a] => {
                 let (e, t) = self.output(a)?;
                 (Some(e), t)
@@ -713,6 +729,9 @@ impl<'a> Binder<'a> {
             && !e.any(&|e| matches!(e, Bound::Column(_)))
         {
             return Err(sql_err("0A000", "an aggregate over columns of the outer query is not supported yet"));
+        }
+        if distinct {
+            ty.require(false)?;
         }
         let missing = || sql_err("42883", format!("function {name}({}) does not exist", ty.base_name()));
         let exact = DataType::Numeric(None);
@@ -727,12 +746,14 @@ impl<'a> Binder<'a> {
                 (if name == "sum" { AggKind::Sum(t) } else { AggKind::Avg(t) }, t)
             }
             // BOOLEAN nie ma min/max także w PostgreSQL (są bool_and i bool_or)
-            "min" | "max" if !matches!(ty, DataType::Boolean | DataType::Uuid | DataType::Bytea) => {
+            "min" | "max" if !matches!(ty, DataType::Boolean | DataType::Uuid | DataType::Bytea | DataType::Json | DataType::Jsonb) => {
                 let t = if ty.is_string() { DataType::Text } else { ty };
                 (if name == "min" { AggKind::Min } else { AggKind::Max }, t)
             }
             "bool_and" | "every" if ty == DataType::Boolean => (AggKind::BoolAnd, ty),
             "bool_or" if ty == DataType::Boolean => (AggKind::BoolOr, ty),
+            "jsonb_agg" => (AggKind::JsonbAgg, DataType::Jsonb),
+            "jsonb_object_agg" if args.len() == 2 => (AggKind::JsonbObjectAgg, DataType::Jsonb),
             _ => return Err(missing()),
         };
         Ok((Aggregate { kind, arg, distinct }, result))
@@ -978,7 +999,20 @@ pub fn output(e: Typed) -> Result<(Bound, DataType)> {
 fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     let types = (l.1, r.1);
     let missing = || no_operator(op.symbol(), types.0, types.1);
+    let jsonb = Ty::Is(DataType::Jsonb);
     match op {
+        BinOp::Get
+        | BinOp::GetText
+        | BinOp::Path
+        | BinOp::PathText
+        | BinOp::Contains
+        | BinOp::ContainedBy
+        | BinOp::Exists
+        | BinOp::ExistsAny
+        | BinOp::ExistsAll
+        | BinOp::DeletePath => jsonfn::bind_op(op, l, r),
+        BinOp::Concat if jsonfn::is_concat(l.1, r.1) => jsonfn::bind_op(op, l, r),
+        BinOp::Sub if l.1 == jsonb => jsonfn::bind_op(op, l, r),
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             let (l, r) = comparable(op.symbol(), l, r)?;
             Ok((Bound::Compare(op, Box::new(l.0), Box::new(r.0)), Ty::Is(DataType::Boolean)))
@@ -1253,6 +1287,7 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
         Bound::Case(_) | Bound::Subquery(_) => return eval_nested(e, row, cx),
         Bound::Outer(..) => unreachable!("outer columns are replaced before evaluation"),
         Bound::RandomUuid => Cow::Owned(Value::Uuid(random_uuid()?)),
+        Bound::Json(c) => Cow::Owned(jsonfn::eval_json(c, row, cx)?),
         _ => unreachable!("handled in eval"),
     })
 }

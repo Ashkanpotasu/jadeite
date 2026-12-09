@@ -5,7 +5,7 @@ z dostępem z Javy (JDBC). Stan: **7 z 9 faz gotowych** – tabele, indeksy, klu
 na transakcyjnym, wielowątkowym silniku z WAL i MVCC.
 
 ```bash
-cargo test --release                      # 98 testów (w tym setki symulowanych awarii)
+cargo test --release                      # 109 testów (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
 ```
 
@@ -71,6 +71,16 @@ db.backup_to("app-kopia.jdt")?; // spójny stan z jednej chwili; inni dalej czyt
 db.backup_with("app-tajna.jdt", BackupOptions { encryption: Encryption::Password("tajne".into()) })?;
 ```
 
+## Przykład: JSON
+
+```rust
+use jadeite::{Jsonb, Value};
+
+db.execute("CREATE TABLE doc (id INT PRIMARY KEY, body JSONB)", &[])?;
+db.execute("INSERT INTO doc VALUES (1, $1)", &[Value::Jsonb(Jsonb::parse(r#"{"name": "Ala", "tags": ["a"]}"#)?)])?;
+let rows = db.query(r#"SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a"]}'"#, &[])?;
+```
+
 ## Co już działa
 
 | Obszar | Szczegóły |
@@ -78,7 +88,8 @@ db.backup_with("app-tajna.jdt", BackupOptions { encryption: Encryption::Password
 | Format pliku | strony 4 KiB, nagłówek z magic/wersją, lista wolnych stron; węzły jako strony slotowe (wyszukiwanie binarne, zmiany w miejscu) |
 | Integralność | CRC32C (sprzętowe) na każdej stronie, zasiane numerem strony – wykrywa też zapis pod zły adres |
 | SQL | `CREATE/DROP TABLE`, `INSERT`, `SELECT` (`WHERE`, `ORDER BY`, `LIMIT`, `OFFSET`, `FETCH`), `UPDATE`, `DELETE`, `RETURNING`; `GROUP BY`, `HAVING`, `DISTINCT`, agregaty; `JOIN` (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `USING`); podzapytania (`IN`, `EXISTS`, `ANY`/`ALL`, w `FROM`, zależne od wiersza); `CASE`; `INSERT ... SELECT`; `WITH` (także `RECURSIVE`); `UNION`, `INTERSECT`, `EXCEPT`, `VALUES`; funkcje okna (`row_number`, `rank`, `lag`, `sum(...) OVER` itd., ramki `ROWS`); `EXPLAIN SELECT`; `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`; `IDENTITY`, sekwencje; `CREATE [UNIQUE] INDEX`; klucze obce (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`); `ALTER TABLE`, `ALTER SEQUENCE`; `information_schema`; parametry `$1`; kody błędów SQLState jak w PostgreSQL |
-| Typy SQL | `SMALLINT`, `INTEGER`, `BIGINT`, `NUMERIC(p,s)`, `DOUBLE PRECISION`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `UUID`, `BOOLEAN`, `TEXT`, `VARCHAR(n)`, `BYTEA` |
+| Typy SQL | `SMALLINT`, `INTEGER`, `BIGINT`, `NUMERIC(p,s)`, `DOUBLE PRECISION`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `UUID`, `BOOLEAN`, `TEXT`, `VARCHAR(n)`, `BYTEA`, `JSON`, `JSONB` |
+| JSON | jak w PostgreSQL: `jsonb` (postać binarna, klucze posortowane, kolejność i równość – także w kluczu głównym, `UNIQUE` i indeksie) i `json` (sprawdzony tekst); operatory `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?\|`, `?&`, `\|\|`, `-`, `#-`; funkcje `to_jsonb`, `jsonb_build_object/array`, `jsonb_set`, `jsonb_insert`, `jsonb_typeof`, `jsonb_array_length`, `jsonb_strip_nulls`, `jsonb_pretty`, `jsonb_extract_path(_text)` (i odpowiedniki `json_*`), agregaty `jsonb_agg`, `jsonb_object_agg`; te same komunikaty i kody błędów co PostgreSQL |
 | Cache | współdzielony, 16 części (blokady odczytu), algorytm CLOCK, rozmiar konfigurowalny |
 | B+drzewo | insert/get/delete, zakresy, prefiksy, iterator |
 | Duże wartości | do 1 GiB: gdy klucz + wartość > 1000 B, wartość trafia do łańcucha stron przepełnienia, liść trzyma tylko odwołanie |
@@ -123,6 +134,7 @@ db.backup_with("app-tajna.jdt", BackupOptions { encryption: Encryption::Password
 ## Ograniczenia obecnej wersji
 
 - SQL bez `NATURAL`/`LATERAL`, `WITH` ze zmianą danych, ramek okien `RANGE n` i `GROUPS`, `UPDATE ... FROM`, `TRUNCATE` i widoków; kluczy obcych nie można odroczyć (`DEFERRABLE`); klucz indeksu ≤ 512 B.
+- JSON: brak `jsonpath`, funkcji zwracających wiersze (`jsonb_array_elements` itd.), `json_agg`/`json_object_agg`, `ORDER BY` wewnątrz agregatu i indeksów na wyrażeniach (np. `(body->>'name')`) – w przygotowaniu; ścieżki (`#>`, `jsonb_set`) i listy kluczy (`?|`) tylko jako literał `'{a,b}'`, bo nie ma jeszcze typu tablicowego.
 - Strefa czasowa zawsze UTC, daty tylko w formacie ISO, brak `INTERVAL`; `NUMERIC` bez `NaN` i nieskończoności. Nieobsługiwana składnia PostgreSQL daje błąd `0A000`.
 - Szyfrowanie wybiera się przy tworzeniu bazy; istniejącą można zaszyfrować tylko przez kopię (`backup_with`) i podmianę pliku. Podpis stron nie wykrywa podłożenia starszej wersji tej samej strony.
 - Kompresja razem z szyfrowaniem zdradza, jak dobrze dane się kompresują (rozmiar zajętego miejsca); kto przechowuje sekrety obok danych podawanych przez atakującego, może ją wyłączyć.
@@ -142,5 +154,5 @@ db.backup_with("app-tajna.jdt", BackupOptions { encryption: Encryption::Password
 5. ✅ Parser SQL, katalog, executor, klucze obce, `ALTER TABLE`, `information_schema`
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
 7. ✅ Szyfrowanie, kompresja dużych wartości
-8. Backup online (✅), JSON, wyszukiwanie pełnotekstowe i wektorowe
+8. Backup online (✅), JSON (typy, operatory i funkcje ✅; funkcje w FROM i indeksy na wyrażeniach – w toku), wyszukiwanie pełnotekstowe i wektorowe
 9. Sterownik JDBC (Java FFM API) + natywne biblioteki w JAR dla Linux/macOS/Windows

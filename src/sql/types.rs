@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use super::datetime::{self, DAY};
+use super::json::{self, Json, Jsonb};
 use super::numeric::Numeric;
 use crate::error::{Error, Result, sql_err};
 
@@ -31,6 +32,10 @@ pub enum DataType {
     /// `TIMESTAMP WITH TIME ZONE`, trzymany w UTC; liczba = cyfry ułamka sekundy (0–6).
     Timestamptz(u8),
     Uuid,
+    /// JSON jako sprawdzony tekst (zachowany co do znaku).
+    Json,
+    /// JSON w postaci binarnej.
+    Jsonb,
 }
 
 impl fmt::Display for DataType {
@@ -64,6 +69,8 @@ impl DataType {
             DataType::Timestamp(_) => "timestamp without time zone",
             DataType::Timestamptz(_) => "timestamp with time zone",
             DataType::Uuid => "uuid",
+            DataType::Json => "json",
+            DataType::Jsonb => "jsonb",
         }
     }
 
@@ -84,6 +91,8 @@ impl DataType {
             DataType::Timestamp(_) => "timestamp",
             DataType::Timestamptz(_) => "timestamptz",
             DataType::Uuid => "uuid",
+            DataType::Json => "json",
+            DataType::Jsonb => "jsonb",
         }
     }
 
@@ -116,8 +125,22 @@ impl DataType {
         matches!(self, DataType::Text | DataType::Varchar(_))
     }
 
+    /// Sprawdza, czy typ ma kolejność (`ordering`) albo choć równość – potrzebne w ORDER BY,
+    /// GROUP BY, DISTINCT, UNION itd. W PostgreSQL nie ma ich tylko `json`.
+    pub(crate) fn require(self, ordering: bool) -> crate::error::Result<()> {
+        if self != DataType::Json {
+            return Ok(());
+        }
+        let what = if ordering { "an ordering" } else { "an equality" };
+        Err(crate::error::sql_err("42883", format!("could not identify {what} operator for type json")))
+    }
+
     /// Czy wartości obu typów można porównywać operatorami `=`, `<` itd.
+    /// `json` nie ma nawet równości (jak w PostgreSQL); `jsonb` porównuje się tylko z `jsonb`.
     pub(crate) fn comparable(self, other: DataType) -> bool {
+        if self == DataType::Json || other == DataType::Json {
+            return false;
+        }
         (self.is_number() && other.is_number())
             || (self.is_string() && other.is_string())
             || (self.is_moment() && other.is_moment())
@@ -151,6 +174,8 @@ pub enum Value {
     /// Mikrosekundy od 1970-01-01 00:00 UTC.
     Timestamptz(i64),
     Uuid([u8; 16]),
+    Json(Json),
+    Jsonb(Jsonb),
 }
 
 macro_rules! value_from {
@@ -163,7 +188,8 @@ macro_rules! value_from {
     )*};
 }
 value_from!(bool => Boolean, i16 => SmallInt, i32 => Integer, i64 => BigInt, f64 => Double,
-            &str => Text, String => Text, &[u8] => Bytea, Vec<u8> => Bytea, Numeric => Numeric);
+            &str => Text, String => Text, &[u8] => Bytea, Vec<u8> => Bytea, Numeric => Numeric,
+            Json => Json, Jsonb => Jsonb);
 
 /// Chwila w czasie jako `TIMESTAMPTZ`.
 impl From<std::time::SystemTime> for Value {
@@ -205,6 +231,8 @@ impl fmt::Display for Value {
             Value::Uuid(u) => u.iter().enumerate().try_for_each(|(i, x)| {
                 write!(f, "{}{x:02x}", if matches!(i, 4 | 6 | 8 | 10) { "-" } else { "" })
             }),
+            Value::Json(j) => write!(f, "{j}"),
+            Value::Jsonb(j) => write!(f, "{j}"),
         }
     }
 }
@@ -301,6 +329,8 @@ impl Value {
             Value::Timestamp(_) => DataType::Timestamp(6),
             Value::Timestamptz(_) => DataType::Timestamptz(6),
             Value::Uuid(_) => DataType::Uuid,
+            Value::Json(_) => DataType::Json,
+            Value::Jsonb(_) => DataType::Jsonb,
         })
     }
 }
@@ -327,6 +357,7 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
         (Value::Bytea(a), Value::Bytea(b)) => a.cmp(b),
         (Value::Boolean(a), Value::Boolean(b)) => a.cmp(b),
         (Value::Uuid(a), Value::Uuid(b)) => a.cmp(b),
+        (Value::Jsonb(a), Value::Jsonb(b)) => json::compare(a, b),
         (Value::Time(a), Value::Time(b)) => a.cmp(b),
         (Value::Numeric(a), Value::Numeric(b)) => a.cmp(b),
         (Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_), _) => a.as_moment().cmp(&b.as_moment()),
@@ -402,6 +433,8 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
             fit(Value::Numeric(n), t)
         }
         DataType::Uuid => parse_uuid(s).map(Value::Uuid).ok_or_else(|| invalid_input(t, s)),
+        DataType::Json => Json::parse(s).map(Value::Json),
+        DataType::Jsonb => Jsonb::parse(s).map(Value::Jsonb),
         DataType::Date | DataType::Time(_) | DataType::Timestamp(_) | DataType::Timestamptz(_) => parse_moment(s, t),
     }
 }
@@ -537,7 +570,16 @@ fn fit_varchar(mut s: String, t: DataType, explicit: bool) -> Result<String> {
 pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
     let int4_bool = matches!((from, to), (DataType::Integer, DataType::Boolean) | (DataType::Boolean, DataType::Integer));
     let moments = from.is_moment() && (to.is_moment() || matches!(to, DataType::Time(_)) && from != DataType::Date);
-    from.general() == to.general() || moments || to.is_string() || (from.is_number() && to.is_number()) || (explicit && (from.is_string() || int4_bool))
+    let json = |t: DataType| matches!(t, DataType::Json | DataType::Jsonb);
+    // jsonb → liczba lub wartość logiczna tylko jawnie (PostgreSQL 11+)
+    let from_jsonb = from == DataType::Jsonb && explicit && (to.is_number() || to == DataType::Boolean);
+    from.general() == to.general()
+        || moments
+        || to.is_string()
+        || (from.is_number() && to.is_number())
+        || (json(from) && json(to))
+        || from_jsonb
+        || (explicit && (from.is_string() || int4_bool))
 }
 
 /// Wykonuje rzutowanie dozwolone przez [`can_cast`].
@@ -547,6 +589,18 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
         (Value::Text(s), t) if t.is_string() => fit_varchar(s, t, explicit).map(Value::Text),
         (v, t) if t.is_string() => fit_varchar(v.to_string(), t, explicit).map(Value::Text),
         (Value::Text(s), t) => parse_text(&s, t),
+        (Value::Json(j), DataType::Jsonb) => Jsonb::parse(j.as_str()).map(Value::Jsonb),
+        (Value::Jsonb(j), DataType::Json) => Ok(Value::Json(Json::from_stored(j.to_string()))),
+        (Value::Jsonb(j), t) if t != DataType::Jsonb => {
+            let root = j.root();
+            match root.kind() {
+                json::Kind::Number(_) if t.is_number() => {
+                    cast(Value::Numeric(root.to_tree().number().unwrap_or_default()), t, explicit)
+                }
+                json::Kind::Bool(b) if t == DataType::Boolean => Ok(Value::Boolean(b)),
+                _ => Err(sql_err("22023", format!("cannot cast jsonb {} to type {}", root.type_name(), t.base_name()))),
+            }
+        }
         (Value::Integer(n), DataType::Boolean) => Ok(Value::Boolean(n != 0)),
         (Value::Boolean(b), DataType::Integer) => Ok(Value::Integer(b.into())),
         (Value::Double(d), t) if t.is_int() => {

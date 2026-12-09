@@ -7,7 +7,8 @@
 //! * `BOOLEAN`: 1 bajt; `UUID`: 16 bajtów; daty i czas: jak liczby całkowite,
 //! * `NUMERIC`: patrz `Numeric::push_key`,
 //! * tekst: bajty UTF-8 + `00` (tekst nie może zawierać znaku zero),
-//! * `BYTEA`: bajty, gdzie `00` → `00 FF`, na końcu `00 00`.
+//! * `BYTEA`: bajty, gdzie `00` → `00 FF`, na końcu `00 00`,
+//! * `JSONB`: patrz `json::top_key` (kolejność jak w PostgreSQL; liczby jak `NUMERIC`, więc stratnie).
 //!
 //! Tabela bez klucza głównego ma ukryty numer wiersza: u64 big-endian.
 //!
@@ -19,7 +20,8 @@
 //! Wszystkie liczby całkowite mają ten sam zapis, więc zmiana INTEGER → BIGINT nie wymaga
 //! przepisania tabeli. Liczba kolumn w wierszu pozwoli dodać kolumnę bez przepisania.
 //!
-//! (daty i czas jak liczby całkowite, `UUID` 16 B, `NUMERIC`: patrz `Numeric::encode`)
+//! (daty i czas jak liczby całkowite, `UUID` 16 B, `NUMERIC`: patrz `Numeric::encode`,
+//! `JSON`: jak tekst, `JSONB`: [długość varint][postać binarna z modułu `json`])
 //!
 //! Kolumny klucza nie są powtarzane w wartości – poza `DOUBLE` i `NUMERIC`, których klucz gubi
 //! szczegóły (znak zera, końcowe zera: `1.0` i `1.00` to ten sam klucz).
@@ -29,6 +31,7 @@
 //! wiersza jest dopisany na końcu klucza, a wartość jest pusta.
 
 use super::catalog::{Index, Table};
+use super::json::{self, Json, Jsonb};
 use super::numeric::Numeric;
 use super::types::{DataType, Value, int_value};
 use crate::error::{Error, Result};
@@ -37,7 +40,7 @@ const SIGN: u64 = 1 << 63;
 
 /// Czy z klucza da się odtworzyć dokładną wartość kolumny tego typu.
 pub fn key_is_lossless(t: DataType) -> bool {
-    !matches!(t, DataType::Double | DataType::Numeric(_))
+    !matches!(t, DataType::Double | DataType::Numeric(_) | DataType::Jsonb)
 }
 
 /// Dopisuje do klucza jedną wartość (nie NULL).
@@ -65,6 +68,12 @@ pub fn push_key(out: &mut Vec<u8>, v: &Value) {
         }
         Value::Uuid(u) => out.extend(u),
         Value::Numeric(n) => n.push_key(out),
+        Value::Jsonb(j) => j.push_key(out),
+        // `json` nie ma równości – binder nie dopuści go do kluczy; tu tylko bez paniki
+        Value::Json(j) => {
+            out.extend(j.as_str().bytes().filter(|&b| b != 0));
+            out.push(0);
+        }
         v => out.extend((integer(v) as u64 ^ SIGN).to_be_bytes()),
     }
 }
@@ -168,6 +177,14 @@ pub fn encode_row(table: &Table, row: &[Value]) -> Vec<u8> {
             }
             Value::Uuid(u) => out.extend(u),
             Value::Numeric(n) => n.encode(&mut out),
+            Value::Json(j) => {
+                put_varint(&mut out, j.as_str().len() as u64);
+                out.extend(j.as_str().as_bytes());
+            }
+            Value::Jsonb(j) => {
+                put_varint(&mut out, j.bytes().len() as u64);
+                out.extend(j.bytes());
+            }
             v => {
                 let n = integer(v);
                 put_varint(&mut out, ((n << 1) ^ (n >> 63)) as u64);
@@ -250,14 +267,11 @@ impl<'a> Reader<'a> {
             DataType::Uuid => self.array().map(Value::Uuid),
             DataType::Numeric(_) => {
                 // dokładna wartość jest w wierszu; tu tylko przeskakujemy
-                let end = match self.u8()? {
-                    0 => 0xFF,
-                    1 => return Ok(Value::Null),
-                    2 => 0,
-                    _ => return Err(corrupt()),
-                };
-                self.bytes(4)?;
-                while self.u8()? != end {}
+                self.skip_numeric()?;
+                Ok(Value::Null)
+            }
+            DataType::Jsonb => {
+                json::skip_key(self, &mut |r| r.skip_numeric()).ok_or_else(corrupt)?;
                 Ok(Value::Null)
             }
             DataType::Double => {
@@ -285,8 +299,26 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Pomija klucz `NUMERIC` (patrz `Numeric::push_key`).
+    fn skip_numeric(&mut self) -> Result<()> {
+        let end = match self.u8()? {
+            0 => 0xFF,
+            1 => return Ok(()),
+            2 => 0,
+            _ => return Err(corrupt()),
+        };
+        self.bytes(4)?;
+        while self.u8()? != end {}
+        Ok(())
+    }
+
     fn row_value(&mut self, t: DataType) -> Result<Value> {
         match t {
+            DataType::Json => self.string().map(|s| Value::Json(Json::from_stored(s))),
+            DataType::Jsonb => {
+                let n = self.len()?;
+                Jsonb::from_stored(self.bytes(n)?).map(Value::Jsonb).ok_or_else(corrupt)
+            }
             DataType::Boolean => self.bool().map(Value::Boolean),
             DataType::Uuid => self.array().map(Value::Uuid),
             DataType::Numeric(_) => Numeric::decode(self).map(Value::Numeric),

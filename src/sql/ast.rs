@@ -64,6 +64,17 @@ pub enum BinOp {
     Div,
     Mod,
     Concat,
+    /// JSON: `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `#-`
+    Get,
+    GetText,
+    Path,
+    PathText,
+    Contains,
+    ContainedBy,
+    Exists,
+    ExistsAny,
+    ExistsAll,
+    DeletePath,
 }
 
 impl BinOp {
@@ -81,6 +92,16 @@ impl BinOp {
             BinOp::Div => "/",
             BinOp::Mod => "%",
             BinOp::Concat => "||",
+            BinOp::Get => "->",
+            BinOp::GetText => "->>",
+            BinOp::Path => "#>",
+            BinOp::PathText => "#>>",
+            BinOp::Contains => "@>",
+            BinOp::ContainedBy => "<@",
+            BinOp::Exists => "?",
+            BinOp::ExistsAny => "?|",
+            BinOp::ExistsAll => "?&",
+            BinOp::DeletePath => "#-",
         }
     }
 }

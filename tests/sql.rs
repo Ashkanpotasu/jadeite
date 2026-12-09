@@ -164,7 +164,7 @@ fn error_codes() {
         ("SELECT CASE WHEN 1 THEN 2 END", "42804"), ("SELECT CASE WHEN true THEN 1 ELSE 'a'::text END", "42804"), ("SELECT CASE END", "42601"),
         ("SELECT (SELECT x FROM (SELECT 1 AS x) a JOIN (SELECT 2 AS y) b ON true)", "ok"),
         ("INSERT INTO t VALUES (9, 'x') ON CONFLICT DO NOTHING", "0A000"), ("BEGIN", "0A000"),
-        ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "0A000"), ("SELECT now() - now()", "0A000"), ("SELECT '{}'::jsonb", "0A000"), ("SELECT 1 ^ 2", "0A000"),
+        ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "0A000"), ("SELECT now() - now()", "0A000"), ("SELECT '{}'::xml", "0A000"), ("SELECT 1 ^ 2", "0A000"),
         ("SELECT 1 FROM t FOR UPDATE", "0A000"), ("", "ok"), ("-- nic", "ok"), (";", "ok"),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");
@@ -449,6 +449,8 @@ fn garbage_sql_never_panics() {
         "CAST", "AS", "ORDER", "BY", "LIMIT", "OFFSET", "FETCH", "FIRST", "ROWS", "ONLY", "INSERT INTO t", "VALUES", "DEFAULT", "UPDATE t SET",
         "DELETE FROM t", "RETURNING", "GROUP", "HAVING", "count(*)", "sum(", "max(", "coalesce(", "round(", "now()", "numeric(3,1)", "date", "'2024-01-31'", "timestamptz", "true", "-9223372036854775808", "99999999999999999999", "E'\\x", "\"", "$1", "ż", ".", ";", "--", "/*", "smallint", "id = id",
         "JOIN", "LEFT JOIN", "FULL JOIN", "RIGHT JOIN", "CROSS JOIN", "ON", "USING (id)", "t a", "t b", "a.id", "b.v", "(SELECT", "(SELECT id FROM t", "EXISTS", "ANY", "ALL", "EXPLAIN SELECT", "CASE", "WHEN", "THEN", "ELSE", "END",
+        "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|", "?&", "#-", "'{\"a\": [1, {}]}'::jsonb", "'[1, \"a\"]'::json", "'{a,0}'",
+        "jsonb_set(", "jsonb_build_object(", "to_jsonb(", "jsonb_agg(", "jsonb_object_agg(", "jsonb_typeof(", "json_build_array(",
         "UNION", "UNION ALL SELECT 1", "INTERSECT SELECT", "EXCEPT (", "VALUES (1, 2), (3,", "WITH c AS (SELECT", "c", "r", "OVER (", "OVER ()", "OVER w", "WINDOW w AS (", "PARTITION BY", "ROWS 1", "PRECEDING", "FOLLOWING", "row_number()", "lag(", "ntile(2)",
     ];
     let starts = ["SELECT", "SELECT id FROM t WHERE", "SELECT v, id FROM t ORDER BY", "SELECT * FROM t a JOIN t b", "SELECT id FROM t WHERE id IN (SELECT", "SELECT CASE WHEN", "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM t b WHERE", "UPDATE t SET v =", "DELETE FROM t WHERE", "INSERT INTO t VALUES (3,", "SELECT id FROM t UNION SELECT", "WITH c(id) AS (SELECT id FROM t) SELECT * FROM c", "WITH RECURSIVE r(id) AS (SELECT 1 UNION SELECT id FROM r WHERE", "SELECT row_number() OVER (", "SELECT sum(id) OVER (ORDER BY id ROWS", ""];
@@ -1161,7 +1163,28 @@ fn compressed_format_8_file_still_works() {
     assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
 }
 
-/// Starszy plik dostaje numer formatu 8 w tej samej transakcji, w której pojawia się
+#[test]
+fn json_format_9_file_still_works() {
+    let mut db = TempDb::new();
+    db.db = None;
+    remove(&db.path);
+    std::fs::write(&db.path, include_bytes!("data/format9.jdt")).unwrap();
+    db.reopen();
+    db.check_integrity().unwrap();
+    let big: String = format!("[{}]", (0..800).map(|i| format!("{{\"n\": {i}, \"name\": \"item\"}}")).collect::<Vec<_>>().join(", "));
+    check(&db, &[
+        ("SELECT j, t FROM d ORDER BY id", r#"{"a": [1, 2.50, null], "b": {"c": "ż"}}|{"z": 1,  "z": 2}; "x"|[]; NULL|NULL"#),
+        ("SELECT id FROM d WHERE j = '\"x\"'", "2"),
+        ("SELECT n FROM k ORDER BY doc", "3; 2; 1"),
+        ("SELECT n FROM k WHERE doc = '1'", "3"),
+        ("SELECT jsonb_array_length(j), j->799->>'n' FROM big", "800|799"),
+    ]);
+    let t = show(&db, "SELECT t FROM big");
+    assert_eq!(t, big);
+    assert_eq!(show(&db, "SELECT j FROM big"), big);
+}
+
+/// Starszy plik dostaje numer bieżącego formatu (od 8) w tej samej transakcji, w której pojawia się
 /// pierwsza skompresowana wartość (starsza wersja programu nie otworzy go wtedy omyłkowo).
 #[test]
 fn older_file_is_upgraded_by_first_compressed_value() {
@@ -1177,7 +1200,7 @@ fn older_file_is_upgraded_by_first_compressed_value() {
     db.reopen();
     db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
     db.db = None;
-    assert_eq!(version(&db.path), 8);
+    assert_eq!(version(&db.path), 9);
     db.reopen();
     assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
     db.check_integrity().unwrap();
@@ -1869,4 +1892,177 @@ fn random_windows_and_sets_match_model() {
         let want: Vec<String> = total.iter().map(|v| text((*v != 99).then_some(*v))).collect();
         assert_eq!(show(&db, &format!("{sql} ORDER BY v")), want.join("; "), "{sql}");
     }
+}
+
+#[test]
+fn json_and_jsonb() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE d (id INT PRIMARY KEY, j JSONB, t JSON)",
+        r#"INSERT INTO d VALUES
+            (1, '{"name": "Ala", "tags": ["a", "b"], "age": 30, "addr": {"city": "Kraków"}}', '{"b": 1, "a": 2, "a": 3}'),
+            (2, '{"name": "Ola", "tags": [], "age": 25.50, "x": null}', '[1, 2,   3]'),
+            (3, '[1, "two", null, true]', '"tekst"'),
+            (4, NULL, NULL)"#,
+    ]);
+    check(&db, &[
+        // zapis tekstowy: jsonb porządkuje klucze i usuwa duplikaty, json zachowuje tekst
+        ("SELECT j FROM d WHERE id = 1", r#"{"age": 30, "addr": {"city": "Kraków"}, "name": "Ala", "tags": ["a", "b"]}"#),
+        ("SELECT t FROM d WHERE id = 1", r#"{"b": 1, "a": 2, "a": 3}"#),
+        ("SELECT t::jsonb FROM d WHERE id = 1", r#"{"a": 3, "b": 1}"#),
+        ("SELECT j->'age', j->>'age', j->'addr'->>'city' FROM d WHERE id = 2", "25.50|25.50|NULL"),
+        ("SELECT j->>'name' FROM d WHERE j->>'age' = '30'", "Ala"),
+        ("SELECT j->0, j->-1, j->>1, j->9 FROM d WHERE id = 3", "1|true|two|NULL"),
+        ("SELECT j#>'{addr,city}', j#>>'{tags,1}' FROM d WHERE id = 1", r#""Kraków"|b"#),
+        ("SELECT t->1, t->>0 FROM d WHERE id = 2", "2|1"),
+        ("SELECT t->'a' FROM d WHERE id = 1", "3"),
+        // zawieranie i istnienie kluczy
+        (r#"SELECT id FROM d WHERE j @> '{"tags": ["b"]}' ORDER BY id"#, "1"),
+        (r#"SELECT id FROM d WHERE '{"age": 25.5}' <@ j"#, "2"),
+        ("SELECT id FROM d WHERE j ? 'x' ORDER BY id", "2"),
+        ("SELECT id FROM d WHERE j ? 'two'", "3"),
+        ("SELECT id FROM d WHERE j ?| '{x,addr}' ORDER BY id", "1; 2"),
+        ("SELECT id FROM d WHERE j ?& '{name,addr}'", "1"),
+        // zmiany dokumentu
+        (r#"SELECT '{"a": 1}'::jsonb || '{"b": [2]}', '[1]'::jsonb || '2', '{"a": 1, "b": 2}'::jsonb - 'a'"#, r#"{"a": 1, "b": [2]}|[1, 2]|{"b": 2}"#),
+        (r#"SELECT '[1, 2, 3]'::jsonb - 1, '{"a": {"b": 1, "c": 2}}'::jsonb #- '{a,b}'"#, r#"[1, 3]|{"a": {"c": 2}}"#),
+        (r#"SELECT jsonb_set('{"a": [1, 2]}', '{a,0}', '"x"'), jsonb_insert('[1, 2]', '{1}', '9')"#, r#"{"a": ["x", 2]}|[1, 9, 2]"#),
+        (r#"SELECT jsonb_set('{"a": 1}', '{b}', '2', false), jsonb_strip_nulls('{"a": null, "b": [null]}')"#, r#"{"a": 1}|{"b": [null]}"#),
+        // budowanie i opis
+        ("SELECT jsonb_build_object('a', 1, 'b', 'x', 'c', NULL), jsonb_build_array(1, 'a', true, NULL)", r#"{"a": 1, "b": "x", "c": null}|[1, "a", true, null]"#),
+        ("SELECT json_build_object('b', 1, 'a', 2)", r#"{"b" : 1, "a" : 2}"#),
+        ("SELECT to_jsonb(1.50), to_jsonb('a\"b'::text), to_jsonb(DATE '2026-12-09'), to_jsonb(NULL::int)", r#"1.50|"a\"b"|"2026-12-09"|NULL"#),
+        ("SELECT jsonb_typeof(j), jsonb_array_length(j->'tags') FROM d ORDER BY id", "object|2; object|0; array|NULL; NULL|NULL"),
+        ("SELECT json_typeof(t) FROM d WHERE id = 3", "string"),
+        ("SELECT jsonb_extract_path(j, 'addr', 'city'), jsonb_extract_path_text(j, 'tags', '0') FROM d WHERE id = 1", r#""Kraków"|a"#),
+        (r#"SELECT jsonb_pretty('{"a": [1]}')"#, "{\n    \"a\": [\n        1\n    ]\n}"),
+        // rzutowania
+        (r#"SELECT ('{"n": 12}'::jsonb->'n')::int + 1, ('true'::jsonb)::boolean"#, "13|true"),
+        ("SELECT '1e2'::jsonb, '-0.0'::jsonb, '\"\\u00e9\"'::jsonb", "100|0.0|\"é\""),
+        // agregaty
+        ("SELECT jsonb_agg(id) FROM d", "[1, 2, 3, 4]"),
+        ("SELECT jsonb_agg(j->'age') FROM d WHERE id IN (1, 4)", "[30, null]"),
+        ("SELECT jsonb_object_agg(id, j->>'name') FROM d WHERE id < 3", r#"{"1": "Ala", "2": "Ola"}"#),
+        ("SELECT jsonb_agg(id) FROM d WHERE id > 10", "NULL"),
+        // kolejność i równość jsonb jak w PostgreSQL
+        ("SELECT id FROM d ORDER BY j DESC NULLS LAST", "2; 1; 3; 4"),
+        (r#"SELECT '{"a": 1.0}'::jsonb = '{"a": 1}', '[1, 2]'::jsonb < '[1, 3]'"#, "true|true"),
+        ("SELECT count(DISTINCT j) FROM d", "3"),
+    ]);
+    // json nie ma równości ani kolejności
+    for (sql, want) in [
+        ("SELECT t FROM d ORDER BY t", "42883"),
+        ("SELECT DISTINCT t FROM d", "42883"),
+        ("SELECT t = t FROM d", "42883"),
+        ("CREATE TABLE e (k JSON PRIMARY KEY)", "42704"),
+        ("SELECT '{\"a\": 1'::jsonb", "22P02"),
+        ("SELECT '\"\\u0000\"'::jsonb", "22P05"),
+        ("SELECT ('\"x\"'::jsonb)::int", "22023"),
+        ("SELECT jsonb_array_length('{}')", "22023"),
+        ("SELECT jsonb_build_object('a')", "22023"),
+        ("SELECT jsonb_set('[1]', '{a}', '1')", "22P02"),
+        ("SELECT '{}'::jsonb -> true", "42883"),
+        ("SELECT min(j) FROM d", "42883"),
+        ("SELECT t FROM d GROUP BY t", "42883"),
+        ("SELECT t FROM d UNION SELECT t FROM d", "42883"),
+        ("SELECT t FROM d UNION ALL SELECT t FROM d", "ok"),
+        ("SELECT count(DISTINCT t) FROM d", "42883"),
+        ("SELECT row_number() OVER (PARTITION BY t) FROM d", "42883"),
+        ("CREATE INDEX ON d (t)", "42704"),
+        ("SELECT jsonb_agg(t) FROM d", "ok"),
+        ("SELECT jsonb_agg(j->'age' ORDER BY id) FROM d", "0A000"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    // jsonb w kluczu głównym, indeksie i UNIQUE
+    db.execute("CREATE TABLE k (doc JSONB PRIMARY KEY, other JSONB UNIQUE)", &[]).unwrap();
+    db.execute(r#"INSERT INTO k VALUES ('{"a": 1}', '1'), ('[2]', '2.0'), ('null', NULL)"#, &[]).unwrap();
+    assert_eq!(code(&db, r#"INSERT INTO k VALUES ('{"a": 1.00}', '3')"#), "23505");
+    assert_eq!(code(&db, "INSERT INTO k VALUES ('5', '2')"), "23505");
+    check(&db, &[
+        ("SELECT doc FROM k ORDER BY doc", r#"null; [2]; {"a": 1}"#),
+        (r#"SELECT other FROM k WHERE doc = '{"a": 1.0}'"#, "1"),
+        ("SELECT doc FROM k WHERE other = '2'", "[2]"),
+    ]);
+    // parametry i API
+    let v = Value::Jsonb(jadeite::Jsonb::parse(r#"{"z": [1, {"y": true}]}"#).unwrap());
+    db.execute("INSERT INTO d VALUES (5, $1, $2)", &[v.clone(), Value::Json(jadeite::Json::parse("[ 1 ]").unwrap())]).unwrap();
+    let row = db.query("SELECT j, t, j->'z' FROM d WHERE id = 5", &[]).unwrap().next().unwrap().unwrap();
+    assert_eq!((row[0].clone(), row[1].to_string(), row[2].to_string()), (v, "[ 1 ]".to_string(), r#"[1, {"y": true}]"#.to_string()));
+    let rows = db.query("SELECT j ->> $1, j -> $2 FROM d WHERE id = 1", &[Value::Text("name".into()), Value::Integer(0)]).unwrap();
+    assert_eq!(rows.map(|r| r.unwrap().values().iter().map(Value::to_string).collect::<Vec<_>>()).collect::<Vec<_>>(), [["Ala", "NULL"]]);
+    db.reopen();
+    check(&db, &[
+        ("SELECT j->'z'->1->>'y', t FROM d WHERE id = 5", "true|[ 1 ]"),
+        ("SELECT data_type FROM information_schema.columns WHERE table_name = 'd' ORDER BY ordinal_position", "integer; jsonb; json"),
+    ]);
+    db.check_integrity().unwrap();
+}
+
+/// Losowy dokument JSON jako tekst: małe słowniki kluczy i liczb, żeby często wypadały
+/// równe wartości (także `1` i `1.0`) i podobne struktury.
+fn random_json(r: &mut Rng, depth: u32) -> String {
+    let leaf = depth == 0 || r.below(3) > 0;
+    match r.below(if leaf { 5 } else { 7 }) {
+        0 => "null".into(),
+        1 => ["true", "false"][r.below(2) as usize].into(),
+        2 => ["0", "1", "1.0", "-2", "2.50", "1e1", "10", "-0.5", "123456789012345678901"][r.below(9) as usize].into(),
+        3 | 4 => ["\"\"", "\"a\"", "\"b\"", "\"ab\"", "\"\\u00e9\"", "\"a\\\"b\""][r.below(6) as usize].into(),
+        5 => {
+            let items: Vec<String> = (0..r.below(4)).map(|_| random_json(r, depth - 1)).collect();
+            format!("[{}]", items.join(", "))
+        }
+        _ => {
+            let items: Vec<String> = (0..r.below(4))
+                .map(|_| format!("{}: {}", ["\"a\"", "\"b\"", "\"aa\"", "\"c\""][r.below(4) as usize], random_json(r, depth - 1)))
+                .collect();
+            format!("{{{}}}", items.join(", "))
+        }
+    }
+}
+
+/// Kolejność i równość `jsonb` są takie same przez indeks (klucz z `push_key`) i w pamięci (`compare`),
+/// a zapis tekstowy wraca do tej samej wartości.
+#[test]
+fn random_jsonb_ordering_is_consistent() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE a (id INT PRIMARY KEY, j JSONB)",
+        "CREATE TABLE b (id INT PRIMARY KEY, j JSONB)",
+        "CREATE INDEX b_j ON b (j)",
+    ]);
+    let mut r = Rng(0x5eed_1234);
+    let docs: Vec<String> = (0..400).map(|_| random_json(&mut r, 3)).collect();
+    for (i, d) in docs.iter().enumerate() {
+        for t in ["a", "b"] {
+            db.execute(&format!("INSERT INTO {t} VALUES ($1, $2::jsonb)"), &[Value::Integer(i as i32), Value::Text(d.clone())])
+                .map_err(|e| format!("{d}: {e}"))
+                .unwrap();
+        }
+    }
+    for round in 0..2 {
+        let order = |t: &str| show(&db, &format!("SELECT id FROM {t} ORDER BY j, id LIMIT 1000"));
+        let sorted = order("a");
+        assert_eq!(sorted, order("b"));
+        let plan = show(&db, "EXPLAIN SELECT id FROM b ORDER BY j, id LIMIT 10");
+        assert!(!plan.contains("Sort"), "{plan}");
+        // pozycja w kolejności zgadza się z `<` i `=` dla losowych par
+        let rank: Vec<usize> = sorted.split("; ").map(|s| s.parse().unwrap()).collect();
+        let pos = |id: usize| rank.iter().position(|&x| x == id).unwrap();
+        for _ in 0..300 {
+            let (x, y) = (r.below(400) as usize, r.below(400) as usize);
+            let got = show(&db, &format!("SELECT x.j < y.j, x.j = y.j FROM a x, a y WHERE x.id = {x} AND y.id = {y}"));
+            let (less, equal) = got.split_once('|').unwrap();
+            if equal == "false" {
+                assert_eq!(less == "true", pos(x) < pos(y), "{} vs {}", docs[x], docs[y]);
+            }
+            // równe wartości mają ten sam klucz w indeksie
+            let count = |t: &str| show(&db, &format!("SELECT count(*) FROM {t} WHERE j = (SELECT j FROM a WHERE id = {x})"));
+            assert_eq!(count("a"), count("b"));
+        }
+        assert_eq!(show(&db, "SELECT count(*) FROM a WHERE j::text::jsonb = j AND j @> j AND j <@ j"), "400");
+        assert_eq!(show(&db, "SELECT count(DISTINCT j) FROM a"), show(&db, "SELECT count(*) FROM (SELECT DISTINCT j FROM b) s"));
+        if round == 0 {
+            db.reopen();
+        }
+    }
+    db.check_integrity().unwrap();
 }

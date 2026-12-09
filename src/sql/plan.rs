@@ -588,6 +588,9 @@ impl Context<'_> {
         let b = Binder { windows: Ok(&windows), named_windows: &s.windows, ..group_b };
         b.check_named_windows()?;
         let (mut items, columns, untyped) = bind_items(&b, &s.items, targets)?;
+        if s.distinct {
+            columns.iter().try_for_each(|c| c.data_type.require(false))?;
+        }
         let mut filter = s.filter.as_ref().map(|f| where_b.boolean(f, "WHERE")).transpose()?;
         let mut having = s.having.as_ref().map(|f| group_b.boolean(f, "HAVING")).transpose()?;
         let mut order = Vec::new();
@@ -660,13 +663,19 @@ impl Context<'_> {
 /// Pozycja ORDER BY / GROUP BY: numer kolumny wyniku, jej nazwa albo dowolne wyrażenie.
 /// Gdy nazwa pasuje i do wyniku, i do tabeli: ORDER BY bierze wynik, GROUP BY – tabelę.
 fn listed_expr(b: &Binder, o: &OrderItem, items: &[Bound], columns: &[ColumnInfo], what: &str) -> Result<Bound> {
+    let (e, ty) = listed_typed(b, o, items, columns, what)?;
+    ty.require(what == "ORDER BY").map_err(|e| e.or_at(o.pos))?;
+    Ok(e)
+}
+
+fn listed_typed(b: &Binder, o: &OrderItem, items: &[Bound], columns: &[ColumnInfo], what: &str) -> Result<(Bound, DataType)> {
     match &o.expr {
         Expr::Number(n) => {
             let Ok(n) = n.parse::<i64>() else {
                 return Err(sql_err_at("42601", format!("non-integer constant in {what}"), o.pos));
             };
             let i = usize::try_from(n).ok().and_then(|n| n.checked_sub(1));
-            i.and_then(|i| items.get(i).cloned())
+            i.and_then(|i| Some((items.get(i)?.clone(), columns[i].data_type)))
                 .ok_or_else(|| sql_err_at("42P10", format!("{what} position {n} is not in select list"), o.pos))
         }
         Expr::String(_) | Expr::Boolean(_) | Expr::Null => {
@@ -676,14 +685,14 @@ fn listed_expr(b: &Binder, o: &OrderItem, items: &[Bound], columns: &[ColumnInfo
             if columns.iter().any(|c| c.name == name.text)
                 && (what == "ORDER BY" || !b.has_column(&name.text)) =>
         {
-            let mut hits = columns.iter().zip(items).filter(|(c, _)| c.name == name.text).map(|(_, e)| e);
-            let first = hits.next().cloned().unwrap_or(Bound::Const(Value::Null));
+            let mut hits = columns.iter().zip(items).filter(|(c, _)| c.name == name.text);
+            let (column, first) = hits.next().expect("checked above");
             // ta sama kolumna wybrana dwa razy nie jest niejednoznaczna
-            if hits.any(|e| *e != first) {
+            if hits.any(|(_, e)| e != first) {
                 return Err(sql_err_at("42702", format!("{what} \"{}\" is ambiguous", name.text), o.pos));
             }
-            Ok(first)
+            Ok((first.clone(), column.data_type))
         }
-        e => Ok(b.output(e)?.0),
+        e => b.output(e),
     }
 }

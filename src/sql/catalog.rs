@@ -196,6 +196,8 @@ fn encode_table(t: &Table) -> Vec<u8> {
             DataType::Timestamp(p) => (12, p.into()),
             DataType::Timestamptz(p) => (13, p.into()),
             DataType::Uuid => (14, 0),
+            DataType::Json => (15, 0),
+            DataType::Jsonb => (16, 0),
         };
         out.push(tag);
         put_varint(&mut out, len.into());
@@ -272,6 +274,8 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
             12 => DataType::Timestamp(len as u8),
             13 => DataType::Timestamptz(len as u8),
             14 => DataType::Uuid,
+            15 => DataType::Json,
+            16 => DataType::Jsonb,
             _ => return Err(corrupt()),
         };
         let flags = r.u8()?;

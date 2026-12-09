@@ -124,6 +124,14 @@ fn retype(plan: &mut SelectPlan, i: usize, ty: DataType) -> Result<()> {
 
 type Planned = (SelectPlan, Vec<ColumnInfo>);
 
+/// Wszystko poza UNION ALL porównuje wiersze, więc typy kolumn muszą mieć równość.
+fn needs_equality(set: &SetOp, columns: &[ColumnInfo]) -> Result<()> {
+    if set.all && set.kind == SetKind::Union {
+        return Ok(());
+    }
+    columns.iter().try_for_each(|c| c.data_type.require(false))
+}
+
 /// Dopasowuje typy kolumn. Zwraca też numery kolumn, które wszędzie są literałami bez typu.
 fn unify(what: &str, mut plans: Vec<Planned>) -> Result<(Vec<Input>, Vec<ColumnInfo>, Vec<usize>)> {
     let mut columns = plans[0].1.clone();
@@ -221,6 +229,7 @@ pub fn set_query(cx: Context, s: &Select, set: &SetOp, targets: &[DataType]) -> 
     let targets = if set.what == "VALUES" { targets } else { &[] };
     let plans = set.inputs.iter().map(|i| select(cx, i, targets)).collect::<Result<_>>()?;
     let (inputs, columns, untyped) = unify(set.what, plans)?;
+    needs_equality(set, &columns)?;
     let kind = NodeKind::Set(Arc::new(SetPlan { kind: set.kind, all: set.all, inputs }));
     read_all(cx, s, set.what, &*derived("", &[], columns, 0)?, kind, untyped)
 }
@@ -301,6 +310,7 @@ fn recursive(cx: Context, scope: &Ctes, c: &With) -> Result<(SelectPlan, Vec<Col
     }
     plans.push(step);
     let (mut inputs, mut unified, untyped) = unify(set.what, plans)?;
+    needs_equality(set, &unified)?;
     if used == 0 {
         let kind = NodeKind::Set(Arc::new(SetPlan { kind: set.kind, all: set.all, inputs }));
         let (plan, columns) = read_all(cx, &c.select, set.what, &*derived("", &[], unified, 0)?, kind, untyped)?;

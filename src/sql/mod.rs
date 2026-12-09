@@ -12,6 +12,8 @@ mod ddl;
 mod exec;
 mod expr;
 mod foreign;
+mod json;
+mod jsonfn;
 mod lexer;
 mod numeric;
 mod order;
@@ -29,6 +31,7 @@ use std::ops::Bound;
 use std::sync::{Arc, RwLock};
 
 pub use exec::{ColumnInfo, Row, Rows};
+pub use json::{Json, Jsonb};
 pub use numeric::Numeric;
 pub use types::{DataType, Value};
 

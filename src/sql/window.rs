@@ -179,10 +179,14 @@ impl Binder<'_> {
     fn over(&self, o: &Over, pos: usize) -> Result<(Vec<SortKey>, usize, Frame)> {
         let mut sort = Vec::new();
         for e in &o.partition {
-            sort.push(SortKey { expr: self.output(e)?.0, desc: false, nulls_first: false });
+            let (expr, ty) = self.output(e)?;
+            ty.require(false)?;
+            sort.push(SortKey { expr, desc: false, nulls_first: false });
         }
         for i in &o.order {
-            sort.push(SortKey { expr: self.output(&i.expr)?.0, desc: i.desc, nulls_first: i.nulls_first });
+            let (expr, ty) = self.output(&i.expr)?;
+            ty.require(true)?;
+            sort.push(SortKey { expr, desc: i.desc, nulls_first: i.nulls_first });
         }
         let Some(f) = &o.frame else {
             return Ok((sort, o.partition.len(), Frame { rows: false, start: Edge::First, end: Edge::Current }));

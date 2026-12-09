@@ -26,7 +26,10 @@ pub struct Token {
 
 /// Znaki, z których PostgreSQL buduje operatory.
 const OP_CHARS: &[u8] = b"+-*/<>=~!@#%^&|`?";
-const KNOWN_OPS: &[&str] = &["+", "-", "*", "/", "%", "=", "<", ">", "<=", ">=", "<>", "!=", "||"];
+const KNOWN_OPS: &[&str] = &[
+    "+", "-", "*", "/", "%", "=", "<", ">", "<=", ">=", "<>", "!=", "||", "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|",
+    "?&", "#-",
+];
 const PUNCT: &[(u8, &str)] = &[(b'(', "("), (b')', ")"), (b',', ","), (b';', ";"), (b'.', "."), (b'[', "["), (b']', "]")];
 
 /// Najdłuższa nazwa w bajtach; dłuższe są obcinane (jak w PostgreSQL).

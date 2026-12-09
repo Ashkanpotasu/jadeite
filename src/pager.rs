@@ -53,13 +53,15 @@ use crate::storage::Storage;
 use crate::wal::{FRAME_HDR, FrameRef, WalWriter};
 
 pub const MAGIC: &[u8; 8] = b"JADEITE\0";
-pub const FORMAT_VERSION: u32 = 8;
+pub const FORMAT_VERSION: u32 = 9;
 /// Najstarsza wersja, którą umiemy otworzyć. Wersja 3 nie miała katalogu SQL, a jego pola
 /// w nagłówku były zerami (= „brak tabel”), więc plik nie wymaga przebudowy: pierwszy
 /// zapis nagłówka podbija numer wersji. Wersja 4 miała prostsze opisy tabel w katalogu
 /// (bez indeksów, CHECK i IDENTITY), a 5 nie miała kluczy obcych – czytamy je dalej.
 /// Wersja 7 dodała szyfrowanie; niezaszyfrowane pliki 6 i 7 różnią się tylko numerem.
 /// Wersja 8 dodała skompresowane wartości (flaga w komórce liścia).
+/// Wersja 9 dodała typy `json` i `jsonb` w katalogu (kolumna takiego typu powstaje zawsze
+/// razem ze zmianą nagłówka, więc plik dostaje wtedy numer 9).
 const MIN_FORMAT_VERSION: u32 = 3;
 /// Checkpoint, gdy od poprzedniego przybyło tyle zatwierdzonych ramek (~4 MiB).
 const CHECKPOINT_FRAMES: u64 = 1000;
