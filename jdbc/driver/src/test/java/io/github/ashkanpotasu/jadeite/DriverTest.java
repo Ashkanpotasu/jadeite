@@ -445,6 +445,32 @@ class DriverTest {
     }
 
     @Test
+    void selectForUpdateHoldsTheWriterUntilCommit() throws SQLException {
+        try (Connection a = DriverManager.getConnection(url(";busyTimeout=100")); Connection b = open()) {
+            exec(a, "CREATE TABLE acc (id INT PRIMARY KEY, balance INT)", "INSERT INTO acc VALUES (1, 100)");
+            a.setAutoCommit(false);
+            assertEquals("100", one(a, "SELECT balance FROM acc WHERE id = 1 FOR UPDATE"));
+            // a trzyma blokadę: NOWAIT od razu 55P03, zwykłe FOR UPDATE i zapis czekają do busyTimeout
+            SQLException e = assertThrows(SQLException.class, () -> one(b, "SELECT balance FROM acc WHERE id = 1 FOR UPDATE NOWAIT"));
+            assertEquals("55P03", e.getSQLState());
+            assertEquals("could not obtain lock on row: another transaction is writing", e.getMessage());
+            assertEquals("55P03", assertThrows(SQLException.class, () -> one(b, "SELECT 1 FROM acc FOR SHARE")).getSQLState());
+            assertEquals("100", one(b, "SELECT balance FROM acc WHERE id = 1")); // zwykły odczyt nie czeka
+            exec(a, "UPDATE acc SET balance = 70 WHERE id = 1");
+            a.commit();
+            assertEquals("70", one(b, "SELECT balance FROM acc WHERE id = 1 FOR UPDATE NOWAIT"));
+            // poza transakcją blokada trwa tylko jedną instrukcję; tylko do odczytu – 25006
+            assertEquals("70", one(a, "SELECT balance FROM acc WHERE id = 1 FOR UPDATE"));
+            a.rollback();
+            a.setAutoCommit(true);
+            a.setReadOnly(true);
+            e = assertThrows(SQLException.class, () -> one(a, "SELECT * FROM acc FOR NO KEY UPDATE"));
+            assertEquals("25006", e.getSQLState());
+            assertEquals("cannot execute SELECT FOR NO KEY UPDATE in a read-only transaction", e.getMessage());
+        }
+    }
+
+    @Test
     void errorAbortsTheTransactionUntilRollback() throws SQLException {
         try (Connection c = open()) {
             exec(c, "CREATE TABLE t (id INT PRIMARY KEY)");

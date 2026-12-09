@@ -21,11 +21,13 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.dao.DataAccessException;
+import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -253,9 +255,38 @@ abstract class LibraryScenarios {
             assertEquals(1L, distinct);
         });
 
-        // blokady pesymistycznej (SELECT ... FOR UPDATE) jeszcze nie ma: błąd 0A000, a nie ciche „prawie”
-        // (HikariCP po 0A000 zamyka połączenie – tak samo jak przy PostgreSQL)
-        assertThrows(DataAccessException.class, () -> tx.executeWithoutResult(s -> events.lockById(id)));
+        // blokada pesymistyczna: SELECT ... FOR NO KEY UPDATE bierze pisarza i trzyma go do końca transakcji
+        tx.executeWithoutResult(s -> events.lockById(id).orElseThrow().seats = 600);
+        assertEquals((short) 600, events.findById(id).orElseThrow().seats);
+        CountDownLatch locked = new CountDownLatch(1);
+        CountDownLatch checked = new CountDownLatch(1);
+        Thread holder = Thread.ofVirtual().start(() -> tx.executeWithoutResult(s -> {
+            events.lockById(id).orElseThrow();
+            locked.countDown();
+            await(checked);
+        }));
+        await(locked);
+        // NOWAIT przy zajętej blokadzie: 55P03, który Hibernate i Spring zamieniają na wyjątek blokady
+        assertThrows(PessimisticLockingFailureException.class, () -> tx.executeWithoutResult(s -> events.lockNowById(id)));
+        checked.countDown();
+        join(holder);
+        tx.executeWithoutResult(s -> events.lockNowById(id).orElseThrow()); // blokada zwolniona
         assertEquals(1, events.count()); // pula działa dalej
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static void join(Thread t) {
+        try {
+            assertTrue(t.join(Duration.ofSeconds(10)));
+        } catch (InterruptedException e) {
+            throw new IllegalStateException(e);
+        }
     }
 }

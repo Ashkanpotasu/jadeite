@@ -55,7 +55,7 @@ pub use btree::{Iter, MAX_KEY_SIZE, MAX_VALUE_SIZE, TreeStats};
 pub use crypto::Password;
 pub use error::{Error, Result, SqlError};
 pub use page::PAGE_SIZE;
-pub use sql::{ColumnInfo, DataType, Json, Jsonb, Numeric, Row, Rows, StatementInfo, Value};
+pub use sql::{ColumnInfo, DataType, Json, Jsonb, Numeric, Row, RowLock, Rows, StatementInfo, Value};
 
 use btree::{BTree, Root, Source};
 use pager::{Pager, Snapshot, WriteView};
@@ -172,6 +172,13 @@ impl Db {
         Ok(Transaction { view: Some(self.pager.begin()?), db: self, started: sql::now() })
     }
 
+    /// Jak [`begin`](Db::begin), ale bez czekania: gdy pisze ktoś inny, od razu [`Error::Busy`].
+    /// Odpowiada `SELECT ... FOR UPDATE NOWAIT` (sterownik JDBC otwiera tak transakcję dla takiej instrukcji).
+    pub fn try_begin(&self) -> Result<Transaction<'_>> {
+        let view = self.pager.begin_within(Duration::ZERO)?;
+        Ok(Transaction { view: Some(view), db: self, started: sql::now() })
+    }
+
     /// Wstawia lub nadpisuje wartość (autocommit).
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
         let mut tx = self.begin()?;
@@ -227,7 +234,15 @@ impl Db {
             return Err(sql::no_rows());
         }
         if p.writes() {
-            let mut view = self.pager.begin()?;
+            let nowait = p.lock().is_some_and(|l| l.nowait);
+            let mut view = match nowait {
+                // komunikat jak w PostgreSQL przy NOWAIT (kod ten sam co `Error::Busy`)
+                true => self.pager.begin_within(Duration::ZERO).map_err(|e| match e {
+                    Error::Busy => sql::lock_not_available(),
+                    e => e,
+                })?,
+                false => self.pager.begin()?,
+            };
             let rows = self.sql.run(&mut view, &p, sql, params, None)?.1.ok_or_else(sql::no_rows)?;
             view.commit()?;
             return rows.into_ready();

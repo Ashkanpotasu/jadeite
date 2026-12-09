@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use jadeite::{ColumnInfo, Db, Error, Options, ReadTransaction, Row, Rows, SyncMode, Transaction, Value};
+use jadeite::{ColumnInfo, Db, Error, Options, ReadTransaction, Row, RowLock, Rows, SyncMode, Transaction, Value};
 use self_cell::self_cell;
 use zeroize::Zeroizing;
 
@@ -138,7 +138,10 @@ impl Conn {
             });
         }
         if info.writes && self.read_only {
-            let verb = sql.split_whitespace().next().unwrap_or("").to_uppercase();
+            let verb = match info.lock {
+                Some(l) => format!("SELECT {}", l.clause),
+                None => sql.split_whitespace().next().unwrap_or("").to_uppercase(),
+            };
             return Err(sql_error("25006", format!("cannot execute {verb} in a read-only transaction")));
         }
         if let Some(r) = &self.reader {
@@ -151,11 +154,12 @@ impl Conn {
                 self.reader = Some(reader);
                 return result;
             }
-            self.begin()?;
+            self.begin(info.lock)?;
             return self.run(sql, params);
         }
         if !self.autocommit && info.writes {
-            self.begin()?;
+            // także SELECT ... FOR UPDATE: blokadą jest pisarz trzymany do końca transakcji
+            self.begin(info.lock)?;
             return self.run(sql, params);
         }
         if info.returns_rows {
@@ -167,8 +171,15 @@ impl Conn {
         Ok(Outcome::Count(self.db.execute(sql, params)?))
     }
 
-    fn begin(&mut self) -> Result<(), Error> {
-        let writer = Writer::try_new(self.db.clone(), |db| db.begin().map(Some))?;
+    fn begin(&mut self, lock: Option<RowLock>) -> Result<(), Error> {
+        let writer = if lock.is_some_and(|l| l.nowait) {
+            Writer::try_new(self.db.clone(), |db| db.try_begin().map(Some)).map_err(|e| match e {
+                Error::Busy => sql_error("55P03", "could not obtain lock on row: another transaction is writing"),
+                e => e,
+            })?
+        } else {
+            Writer::try_new(self.db.clone(), |db| db.begin().map(Some))?
+        };
         self.writer = Some(writer);
         Ok(())
     }

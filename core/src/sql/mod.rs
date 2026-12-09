@@ -59,8 +59,25 @@ pub struct StatementInfo {
     pub params: usize,
     /// Zwraca wiersze: SELECT, EXPLAIN albo zmiana z `RETURNING`.
     pub returns_rows: bool,
-    /// Wymaga transakcji piszącej: zmiana danych lub schematu, także SELECT z `nextval`.
+    /// Wymaga transakcji piszącej: zmiana danych lub schematu, także SELECT z `nextval` albo `FOR UPDATE`.
     pub writes: bool,
+    /// SELECT z blokadą wierszy (`FOR UPDATE`, `FOR SHARE`...).
+    pub lock: Option<RowLock>,
+}
+
+/// `FOR UPDATE NOWAIT`, gdy pisze ktoś inny.
+pub fn lock_not_available() -> crate::Error {
+    sql_err("55P03", "could not obtain lock on row: another transaction is writing")
+}
+
+/// Blokada wierszy w SELECT. Naraz pisze jedna transakcja, więc blokadą jest sama transakcja pisząca:
+/// SELECT ... FOR UPDATE ją bierze (czekając do `busy_timeout`, z `NOWAIT` – wcale) i trzyma do końca.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowLock {
+    /// Pierwsza klauzula w instrukcji, np. `FOR UPDATE` (do komunikatów).
+    pub clause: &'static str,
+    /// Któraś klauzula ma `NOWAIT`: zamiast czekać na innego pisarza – błąd 55P03.
+    pub nowait: bool,
 }
 
 /// Instrukcja gotowa do wykonania (sparsowana, z właściwą liczbą parametrów).
@@ -82,9 +99,17 @@ impl Prepared {
         }
     }
 
-    /// Czy instrukcja wymaga transakcji piszącej (także SELECT z `nextval`).
+    /// Czy instrukcja wymaga transakcji piszącej (także SELECT z `nextval` albo `FOR UPDATE`).
     pub fn writes(&self) -> bool {
-        !self.is_select() || self.0.sequences
+        !self.is_select() || self.0.sequences || self.lock().is_some()
+    }
+
+    /// Blokada wierszy; `EXPLAIN` niczego nie blokuje (jak w PostgreSQL bez `ANALYZE`).
+    pub fn lock(&self) -> Option<RowLock> {
+        match (&self.0.stmt, self.0.lock) {
+            (ast::Statement::Select(_), Some((strength, nowait))) => Some(RowLock { clause: strength.clause(), nowait }),
+            _ => None,
+        }
     }
 }
 
@@ -92,7 +117,7 @@ impl Shared {
     /// Opis instrukcji bez wykonywania (dla sterownika JDBC: czy otworzyć transakcję piszącą).
     pub fn describe(&self, sql: &str) -> Result<StatementInfo> {
         let p = Prepared(self.parse(sql)?);
-        Ok(StatementInfo { params: p.0.params, returns_rows: p.returns_rows(), writes: p.writes() })
+        Ok(StatementInfo { params: p.0.params, returns_rows: p.returns_rows(), writes: p.writes(), lock: p.lock() })
     }
 
     pub fn prepare(&self, sql: &str, params: &[Value]) -> Result<Prepared> {
@@ -126,6 +151,10 @@ impl Shared {
     pub fn query<'a>(&self, source: Source<'a>, p: &Prepared, sql: &str, params: &[Value], started: Option<i64>) -> Result<Rows<'a>> {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         let env = exec::Env { shared: self, params, now: &clock, private: false };
+        if let Some(l) = p.lock() {
+            let msg = format!("cannot execute SELECT {} in a read-only transaction", l.clause);
+            return Err(sql_err("25006", msg));
+        }
         let rows = match &p.0.stmt {
             ast::Statement::Select(s) => exec::select(source, env, &p.0, s, false).map(|r| r.0),
             ast::Statement::Explain(s) => exec::explain(source, env, s),

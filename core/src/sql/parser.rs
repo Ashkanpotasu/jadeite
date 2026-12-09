@@ -59,6 +59,9 @@ pub struct Parsed {
     pub params: usize,
     /// Używa `nextval`/`setval`, więc nawet SELECT musi działać w transakcji piszącej.
     pub sequences: bool,
+    /// Pierwsza klauzula `FOR UPDATE`/`FOR SHARE`... w instrukcji (gdziekolwiek, także w podzapytaniu)
+    /// i czy któraś ma `NOWAIT`. Taki SELECT też potrzebuje pisarza.
+    pub lock: Option<(LockStrength, bool)>,
     /// Plan zależy tylko od schematu i typów parametrów, więc może służyć wielu wykonaniom.
     pub reusable: bool,
     pub plan: RwLock<Option<Arc<SharedPlan>>>,
@@ -83,7 +86,7 @@ pub fn parse(sql: &str) -> Result<Parsed> {
     let mut p = Parser::new(sql)?;
     while p.eat_op(";") {}
     if p.peek() == &Tok::Eof {
-        return Ok(Parsed { stmt: Statement::Empty, params: 0, sequences: false, reusable: false, plan: RwLock::default() });
+        return Ok(Parsed { stmt: Statement::Empty, params: 0, sequences: false, lock: None, reusable: false, plan: RwLock::default() });
     }
     let stmt = p.statement()?;
     let more = p.eat_op(";");
@@ -99,7 +102,7 @@ pub fn parse(sql: &str) -> Result<Parsed> {
     let reusable = matches!(stmt, Statement::Select(_))
         && words().filter(|w| *w == "select").count() == 1
         && !words().any(|w| NOT_REUSABLE.contains(&w));
-    Ok(Parsed { stmt, params: p.params, sequences: p.sequences, reusable, plan: RwLock::default() })
+    Ok(Parsed { stmt, params: p.params, sequences: p.sequences, lock: p.lock, reusable, plan: RwLock::default() })
 }
 
 /// Samo wyrażenie (wartość domyślna kolumny zapisana w katalogu).
@@ -136,6 +139,7 @@ struct Parser<'a> {
     depth: usize,
     params: usize,
     sequences: bool,
+    lock: Option<(LockStrength, bool)>,
     /// Największa wysokość wyrażenia w bieżącym SELECT.
     tallest: usize,
     /// Miejsce, w którym podzapytania są niedozwolone (np. "check constraint").
@@ -168,7 +172,7 @@ fn bx(e: Expr) -> Box<Expr> {
 
 impl<'a> Parser<'a> {
     fn new(sql: &'a str) -> Result<Parser<'a>> {
-        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, params: 0, sequences: false, tallest: 0, no_subquery: None, tables: Vec::new() })
+        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, params: 0, sequences: false, lock: None, tallest: 0, no_subquery: None, tables: Vec::new() })
     }
 
     // ------------------------------------------------------------ tokeny
@@ -1315,6 +1319,8 @@ impl<'a> Parser<'a> {
             s.order = self.comma_list(Self::order_item)?;
         }
         let (mut has_limit, mut has_offset) = (false, false);
+        // jak w PostgreSQL: FOR UPDATE może stać przed LIMIT/OFFSET albo za nimi
+        self.locks(s)?;
         loop {
             if !has_limit && self.eat_kw("limit") {
                 has_limit = true;
@@ -1333,7 +1339,48 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.reject(&["for"])
+        self.locks(s)
+    }
+
+    /// `FOR {UPDATE | NO KEY UPDATE | SHARE | KEY SHARE} [OF t, ...] [NOWAIT | SKIP LOCKED]`, powtarzane.
+    fn locks(&mut self, s: &mut Select) -> Result<()> {
+        while self.eat_kw("for") {
+            let strength = if self.eat_kw("update") {
+                LockStrength::Update
+            } else if self.eat_kw("share") {
+                LockStrength::Share
+            } else if self.eat_kw("no") {
+                self.expect_kw("key")?;
+                self.expect_kw("update")?;
+                LockStrength::NoKeyUpdate
+            } else {
+                self.expect_kw("key")?;
+                self.expect_kw("share")?;
+                LockStrength::KeyShare
+            };
+            let mut of = Vec::new();
+            if self.eat_kw("of") {
+                of = self.comma_list(|p| {
+                    let n = p.name()?;
+                    if p.is_op(".") {
+                        return Err(sql_err_at("42601", format!("{} must specify unqualified relation names", strength.clause()), n.pos));
+                    }
+                    Ok(n)
+                })?;
+            }
+            let wait = if self.eat_kw("nowait") {
+                LockWait::NoWait
+            } else if self.eat_kw("skip") {
+                self.expect_kw("locked")?;
+                LockWait::SkipLocked
+            } else {
+                LockWait::Block
+            };
+            let nowait = wait == LockWait::NoWait;
+            self.lock = Some(self.lock.map_or((strength, nowait), |(first, any)| (first, any || nowait)));
+            s.locks.push(Lock { strength, of, wait });
+        }
+        Ok(())
     }
 
     /// Tabela lub podzapytanie z doklejonymi JOIN-ami i wysokość drzewa.

@@ -535,7 +535,12 @@ impl Pager {
 
     /// Rozpoczyna transakcję pisarza; czeka na poprzedniego do `busy_timeout`.
     pub fn begin(&self) -> Result<WriteView<'_>> {
-        let deadline = Instant::now().checked_add(self.busy_timeout);
+        self.begin_within(self.busy_timeout)
+    }
+
+    /// Jak [`begin`](Pager::begin), ale czeka najwyżej `timeout` (zero = wcale).
+    pub fn begin_within(&self, timeout: Duration) -> Result<WriteView<'_>> {
+        let deadline = Instant::now().checked_add(timeout);
         let mut slot = lock(&self.writer);
         let st = loop {
             if let Some(st) = slot.take() {

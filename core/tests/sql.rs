@@ -151,7 +151,7 @@ fn error_codes() {
         ("CREATE TABLE x (a INT NULL NOT NULL)", "42601"), ("CREATE TABLE x (a BOOL DEFAULT NOT NULL)", "42601"), ("CREATE TABLE user (a INT)", "42601"),
         ("CREATE TABLE x (a VARCHAR(0))", "22023"), ("DROP TABLE nope", "42P01"), ("DROP TABLE IF EXISTS nope", "ok"),
         // znane PostgreSQL, u nas jeszcze nie: wyraźny błąd zamiast cichego pominięcia
-        ("SELECT id FROM t FOR UPDATE", "0A000"), ("SELECT * FROM t NATURAL JOIN t x", "0A000"), ("SELECT * FROM t, LATERAL (SELECT 1) x", "0A000"),
+        ("SELECT * FROM t NATURAL JOIN t x", "0A000"), ("SELECT * FROM t, LATERAL (SELECT 1) x", "0A000"),
         ("UPDATE t SET n = 1 FROM t x", "0A000"), ("DELETE FROM t USING t x", "0A000"), ("SELECT 1 = ANY ('{1}')", "0A000"),
         ("CREATE TABLE x (a INT DEFAULT (SELECT 1))", "0A000"), ("CREATE TABLE x (a INT CHECK (a IN (SELECT 1)))", "0A000"),
         ("DELETE FROM t RETURNING (SELECT 1)", "0A000"),
@@ -165,7 +165,7 @@ fn error_codes() {
         ("SELECT (SELECT x FROM (SELECT 1 AS x) a JOIN (SELECT 2 AS y) b ON true)", "ok"),
         ("INSERT INTO t VALUES (9, 'x') ON CONFLICT DO NOTHING", "0A000"), ("BEGIN", "0A000"),
         ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "0A000"), ("SELECT now() - now()", "0A000"), ("SELECT '{}'::xml", "0A000"), ("SELECT 1 ^ 2", "0A000"),
-        ("SELECT 1 FROM t FOR UPDATE", "0A000"), ("", "ok"), ("-- nic", "ok"), (";", "ok"),
+        ("", "ok"), ("-- nic", "ok"), (";", "ok"),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");
     }
@@ -758,6 +758,91 @@ fn scalar_functions_like_postgres() {
         let rows: Vec<_> = db.query("SELECT substring($1 from $2), left($1, $2)", &[s.into(), Value::Integer(k)]).unwrap().collect();
         assert_eq!(rows[0].as_ref().unwrap()[0], Value::Text(want.into()));
     }
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn select_for_update_takes_the_writer() {
+    let db = TempDb::with(&[
+        "CREATE TABLE acc (id INT PRIMARY KEY, owner TEXT, balance INT)",
+        "CREATE TABLE note (id INT PRIMARY KEY, acc INT, body TEXT)",
+        "INSERT INTO acc VALUES (1, 'ala', 100), (2, 'bob', 50)",
+        "INSERT INTO note VALUES (1, 1, 'x')",
+    ]);
+    // składnia jak w PostgreSQL; wynik taki sam jak bez blokady
+    for sql in [
+        "SELECT * FROM acc WHERE id = 1 FOR UPDATE",
+        "SELECT * FROM acc WHERE id = 1 FOR NO KEY UPDATE OF acc",
+        "SELECT * FROM acc a WHERE id = 1 FOR SHARE OF a NOWAIT",
+        "SELECT * FROM acc WHERE id = 1 FOR KEY SHARE SKIP LOCKED",
+        "SELECT * FROM acc WHERE id >= 1 ORDER BY id LIMIT 1 FOR UPDATE",
+        "SELECT * FROM acc WHERE id >= 1 ORDER BY id FOR UPDATE OFFSET 0 ROWS FETCH FIRST 1 ROWS ONLY",
+        "SELECT a.* FROM acc a JOIN note n ON n.acc = a.id FOR UPDATE OF a FOR SHARE OF n",
+        "SELECT a.* FROM acc a LEFT JOIN note n ON n.acc = a.id WHERE a.id = 1 FOR UPDATE OF a",
+        "SELECT * FROM (SELECT * FROM acc WHERE id = 1 FOR UPDATE) s",
+        "SELECT * FROM acc WHERE id IN (SELECT acc FROM note FOR UPDATE)",
+    ] {
+        assert_eq!(show(&db, sql), "1|ala|100", "{sql}");
+    }
+    assert_eq!(show(&db, "SELECT 1 FOR UPDATE"), "1");
+    let info = db.describe("SELECT * FROM acc FOR UPDATE NOWAIT").unwrap();
+    assert!(info.writes && info.lock.is_some_and(|l| l.nowait && l.clause == "FOR UPDATE"));
+    let info = db.describe("EXPLAIN SELECT * FROM acc FOR UPDATE").unwrap();
+    assert!(!info.writes && info.lock.is_none());
+
+    // ograniczenia i komunikaty jak w PostgreSQL
+    for (sql, want) in [
+        ("SELECT DISTINCT owner FROM acc FOR UPDATE", "0A000"),
+        ("SELECT owner FROM acc GROUP BY owner FOR UPDATE", "0A000"),
+        ("SELECT count(*) FROM acc FOR UPDATE", "0A000"),
+        ("SELECT 1 FROM acc HAVING true FOR SHARE", "0A000"),
+        ("SELECT row_number() OVER () FROM acc FOR UPDATE", "0A000"),
+        ("SELECT id FROM acc UNION SELECT id FROM note FOR UPDATE", "0A000"),
+        ("SELECT * FROM acc FOR UPDATE OF note", "42P01"),
+        ("SELECT * FROM acc a FOR UPDATE OF acc", "42P01"),
+        ("SELECT * FROM acc FOR UPDATE OF public.acc", "42601"),
+        ("SELECT * FROM generate_series(1, 2) g FOR UPDATE OF g", "0A000"),
+        ("SELECT * FROM acc a LEFT JOIN note n ON n.acc = a.id FOR UPDATE", "0A000"),
+        ("SELECT * FROM acc a LEFT JOIN note n ON n.acc = a.id FOR UPDATE OF n", "0A000"),
+        ("SELECT * FROM acc FOR UPDATE WAIT", "42601"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    let e = sql_error(db.query("SELECT * FROM acc FOR NO KEY UPDATE OF nope", &[]).map(|_| 0));
+    assert_eq!(e.message, "relation \"nope\" in FOR NO KEY UPDATE clause not found in FROM clause");
+    let e = sql_error(db.query("WITH c AS (SELECT 1 AS x) SELECT * FROM c, c c2 FOR UPDATE OF c", &[]).map(|_| 0));
+    assert_eq!(e.message, "FOR UPDATE cannot be applied to a WITH query");
+    let e = sql_error(db.query("SELECT DISTINCT owner FROM acc FOR UPDATE", &[]).map(|_| 0));
+    assert_eq!(e.message, "FOR UPDATE is not allowed with DISTINCT clause");
+
+    // snapshot tylko do odczytu nie może blokować; EXPLAIN niczego nie blokuje
+    let r = db.read();
+    let e = sql_error(r.query("SELECT * FROM acc FOR SHARE", &[]).map(|_| 0));
+    assert_eq!((e.code, e.message.as_str()), ("25006", "cannot execute SELECT FOR SHARE in a read-only transaction"));
+    assert!(r.query("EXPLAIN SELECT * FROM acc FOR UPDATE", &[]).is_ok());
+    drop(r);
+
+    // blokadą jest pisarz: NOWAIT nie czeka, zwykłe FOR UPDATE czeka na koniec cudzej transakcji
+    let tx = db.begin().unwrap();
+    let start = std::time::Instant::now();
+    assert_eq!(code(&db, "SELECT * FROM acc FOR UPDATE NOWAIT"), "55P03");
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    drop(tx);
+    let (ready, go) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut tx = db.begin().unwrap();
+            let rows: Vec<_> = tx.query("SELECT balance FROM acc WHERE id = 1 FOR UPDATE", &[]).unwrap().collect();
+            assert_eq!(rows[0].as_ref().unwrap()[0], Value::Integer(100));
+            ready.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            tx.execute("UPDATE acc SET balance = balance - 30 WHERE id = 1", &[]).unwrap();
+            tx.commit().unwrap();
+        });
+        go.recv().unwrap();
+        // czeka, aż tamta transakcja się skończy, i widzi jej wynik (brak „zgubionej aktualizacji”)
+        assert_eq!(show(&db, "SELECT balance FROM acc WHERE id = 1 FOR UPDATE"), "70");
+    });
     db.check_integrity().unwrap();
 }
 

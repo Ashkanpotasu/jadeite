@@ -195,6 +195,7 @@ db.get(key) / db.range(Bound, Bound) / db.iter() / db.prefix(p)   // -> Iter: Re
 let r = db.read();                             // ReadTransaction: spójny snapshot, nigdy nie czeka
 r.get / r.range / r.iter / r.prefix / r.check_integrity
 let mut tx = db.begin()?;                      // Transaction; drugi pisarz czeka do busy_timeout → Error::Busy
+db.try_begin()?                                // to samo bez czekania (dla FOR UPDATE NOWAIT)
 tx.put / tx.get / tx.delete / tx.range / tx.iter / tx.prefix   // widzi własne zmiany
 tx.commit()? / tx.rollback() / drop(tx) = rollback
 db.execute(sql, &[Value]) -> u64 / db.query(sql, &[Value]) -> Rows   // parametry $1, $2...
@@ -475,6 +476,14 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   zgłasza `func::Fail`, nie 42883. `concat`, `concat_ws` i funkcje dat na `timestamptz` są STABLE (zależą od strefy sesji), więc
   indeks na nich → 42P17 (`Bound::is_immutable`); `random()` jest zmienne (`is_volatile`). `concat` pisze boolean jako `t`/`f`
   (postać wyjściowa), choć `true::text` = `true`.
+- **`SELECT ... FOR UPDATE`** (9b+ krok 2; także `NO KEY UPDATE`, `SHARE`, `KEY SHARE`, `OF`, `NOWAIT`, `SKIP LOCKED`, przed lub za
+  LIMIT): w modelu jednego pisarza blokadą jest sama transakcja pisząca. Taki SELECT ma `writes()` = true (`Parsed::lock`), więc
+  `Db::query` wykonuje go jako transakcję piszącą (autocommit: blokada na czas instrukcji, jak w PostgreSQL), a JDBC w READ COMMITTED
+  bierze pisarza przy tej instrukcji i trzyma do `commit` – zgubiona aktualizacja jest niemożliwa. `NOWAIT` = `Pager::begin_within(0)`
+  → 55P03; `SKIP LOCKED` czeka (pominięcie „zablokowanych” wierszy przy blokadzie całej bazy pominęłoby wszystkie). Snapshot tylko
+  do odczytu → 25006, `EXPLAIN` niczego nie blokuje. Planer sprawdza reguły PostgreSQL (`check_locks` i `CheckSelectLocking`: DISTINCT,
+  GROUP BY, HAVING, agregaty, okna, UNION → 0A000; nieznana nazwa w OF → 42P01; OF na funkcji lub WITH i strona NULL-i złączenia
+  zewnętrznego → 0A000). Hibernate wysyła `for no key update of e1_0 [nowait]`.
 - **Tablice** istnieją tylko w składni (`Expr::Array`, `Expr::ArrayCast`): `unnest` zamienia je na listę wyrażeń; gdzie indziej
   `0A000`. Nazwa kolumny jak w PostgreSQL: funkcja z jedną kolumną bez nazwanego wyniku (`generate_series`, `unnest`, `*_object_keys`)
   bierze nazwę od aliasu; `*_elements` mają `value`, `*_each` – `key`, `value`.
@@ -506,8 +515,11 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   i inne ustawienia są wspólne dla bazy (bierze je pierwsze połączenie); `java.sql.Timestamp` idzie jako `timestamp` (czas lokalny
   JVM) – pgjdbc wysyła go bez typu i serwer dopasowuje do kolumny; biblioteka natywna w JAR-ze tylko dla bieżącego systemu (9c);
   `getIndexInfo` zna tylko klucz główny i UNIQUE (`information_schema` nie ma indeksów); nazwy kluczy obcych łączone bez tabeli.
-- Hibernate (znalezione testem 9b): rdzeń nie ma jeszcze `FOR UPDATE` (blokady pesymistyczne – krok 2 w 9b+), typów `real`
-  i `char(n)` (krok 3, format 11), a także `INTERVAL` (arytmetyka dat; osobna decyzja), tablic, `SET`.
+- Hibernate (znalezione testem 9b): rdzeń nie ma jeszcze typów `real` i `char(n)` (krok 3 w 9b+, format 11), a także `INTERVAL`
+  (arytmetyka dat; osobna decyzja), tablic, `SET`.
+- `FOR UPDATE` blokuje całą bazę (jeden pisarz), nie wiersze: dwie transakcje blokujące różne wiersze czekają na siebie, a `SKIP LOCKED`
+  czeka jak zwykłe `FOR UPDATE` (kolejka zadań na `SKIP LOCKED` działa poprawnie, ale po jednym pracowniku naraz). Blokada w podzapytaniu
+  w FROM nie sprawdza reguł (DISTINCT, GROUP BY...) wewnątrz podzapytania.
 - Funkcje skalarne: brak `to_char`/`to_date`/`format`, wyrażeń regularnych (`substring(x FROM 'wzorzec')`, `~`, `regexp_*` → `0A000`),
   `sqrt`/`exp`/`ln`/`log`/`power` dla `numeric` (`0A000` z podpowiedzią rzutowania na `double precision`), `log(b, x)`, `width_bucket`;
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
@@ -517,7 +529,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `ORDER BY` w agregacie, `jsonb - text[]`, `jsonb_set_lax`, `jsonb_path_*`; ścieżki tylko jako literał.
 - Indeksy: bez `DESC`, `NULLS`, `COLLATE`, `INCLUDE`, `CONCURRENTLY`; implikacja dla indeksów częściowych tylko prosta
   (PostgreSQL dowodzi też `x > 10` ⇒ `x > 5`).
-- SQL: brak `TRUNCATE`, widoków, `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed zmianą danych i zmian danych w `WITH`, `RANGE n`/`GROUPS`/`EXCLUDE`/`FILTER` w oknach, dziedziczenia okien, `NATURAL`, `LATERAL` przed podzapytaniem, `UPDATE FROM`, `DELETE USING`, `FOR UPDATE`, podzapytań w `RETURNING`, `INTERVAL`, `EXPLAIN` dla zmian danych;
+- SQL: brak `TRUNCATE`, widoków, `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed zmianą danych i zmian danych w `WITH`, `RANGE n`/`GROUPS`/`EXCLUDE`/`FILTER` w oknach, dziedziczenia okien, `NATURAL`, `LATERAL` przed podzapytaniem, `UPDATE FROM`, `DELETE USING`, podzapytań w `RETURNING`, `INTERVAL`, `EXPLAIN` dla zmian danych;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);
   klucz główny i indeksu
@@ -726,6 +738,11 @@ pamięć planu po stronie `PreparedStatement`.
 
 Osiemnasta sesja – 9b+ krok 1, funkcje skalarne (mediana z 5, na przemian z 9b): bez regresji (−4,4…+5,4%; `Bound` bez zmian,
 nowy wariant `Bound::Call` w `Box`). „get 64 KiB” +23% to znany skok między kompilacjami.
+
+Dziewiętnasta sesja – 9b+ krok 2, `FOR UPDATE` (mediana z 5, na przemian z krokiem 1): nowa wersja na zwykłym poziomie
+(SQL INSERT ~1,34 mln/s, UPDATE ~515 tys./s, reszta −1,4…+6,5%), poza WITH RECURSIVE −5,5% (4,42 → 4,18 mln kroków/s; ścieżka
+rekurencji nietknięta, sesję wcześniej ta sama operacja dała 4,31 mln). Stara kompilacja w tej serii miała UPDATE 362 tys./s
+(+42% dla nowej) – skok między kompilacjami tego samego kodu, nie przyspieszenie.
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

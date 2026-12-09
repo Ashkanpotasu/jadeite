@@ -621,13 +621,22 @@ pub fn select(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPl
 /// Zapytanie, gdy nazwy z jego WITH są już znane.
 pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan, Vec<ColumnInfo>)> {
     if let Some(set) = &s.set {
+        if let Some(l) = s.locks.first() {
+            return Err(sql_err("0A000", format!("{} is not allowed with UNION/INTERSECT/EXCEPT", l.strength.clause())));
+        }
         return set_query(cx, s, set, targets);
     }
     let f = match &s.from {
-        None => return cx.select(s, targets, &[], &[], None),
+        None => {
+            check_locks(&s.locks, &[])?;
+            return cx.select(s, targets, &[], &[], None);
+        }
         // najczęstszy przypadek bez list na stercie: alokacje są tu droższe niż reszta analizy
         Some(From::Table(t)) => {
             let leaf = cx.table(t)?;
+            if !s.locks.is_empty() {
+                check_locks(&s.locks, &[(leaf.visible, &leaf.kind, false)])?;
+            }
             let node = Node { width: leaf.table.columns.len(), filter: None, kind: leaf.kind };
             return cx.select(s, targets, &[ScopeTable { visible: leaf.visible, table: &leaf.table, offset: 0 }], &[], Some(node));
         }
@@ -635,6 +644,12 @@ pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan
     };
     let mut leaves = Vec::new();
     cx.leaves(f, &mut leaves)?;
+    if !s.locks.is_empty() {
+        let mut nullable = Vec::with_capacity(leaves.len());
+        nullable_sides(f, false, &mut nullable);
+        let described: Vec<_> = leaves.iter().zip(nullable).map(|(l, n)| (l.visible, &l.kind, n)).collect();
+        check_locks(&s.locks, &described)?;
+    }
     let mut tables: Vec<ScopeTable> = Vec::with_capacity(leaves.len());
     let mut kinds = Vec::with_capacity(leaves.len());
     let mut offset = 0;
@@ -648,6 +663,47 @@ pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan
     }
     let (node, merged) = cx.node(f, &tables, &mut kinds, &mut 0)?;
     cx.select(s, targets, &tables, &merged, Some(node))
+}
+
+/// Dla każdego liścia FROM (w kolejności `leaves`): czy leży po stronie uzupełnianej NULL-ami w złączeniu zewnętrznym.
+fn nullable_sides(f: &From, null: bool, out: &mut Vec<bool>) {
+    match f {
+        From::Join { left, right, kind, .. } => {
+            nullable_sides(left, null || matches!(kind, JoinKind::Right | JoinKind::Full), out);
+            nullable_sides(right, null || matches!(kind, JoinKind::Left | JoinKind::Full), out);
+        }
+        _ => out.push(null),
+    }
+}
+
+/// Klauzule `FOR UPDATE` wobec źródeł z FROM: (nazwa, rodzaj, czy po stronie NULL-i). Sprawdzenia i komunikaty jak
+/// w PostgreSQL; samą blokadą jest transakcja pisząca, którą taki SELECT bierze w całości (jeden pisarz naraz).
+fn check_locks(locks: &[Lock], leaves: &[(&str, &NodeKind, bool)]) -> Result<()> {
+    for l in locks {
+        let what = l.strength.clause();
+        let mut nullable = false;
+        if l.of.is_empty() {
+            // bez OF: wszystkie tabele i podzapytania; funkcje i WITH są pomijane
+            nullable = leaves.iter().any(|(_, k, n)| *n && matches!(k, NodeKind::Table(_) | NodeKind::Select(_)));
+        }
+        for n in &l.of {
+            let Some((_, kind, null)) = leaves.iter().find(|(name, ..)| *name == n.text) else {
+                let msg = format!("relation \"{}\" in {what} clause not found in FROM clause", n.text);
+                return Err(sql_err_at("42P01", msg, n.pos));
+            };
+            match kind {
+                NodeKind::Function(_) => return Err(sql_err_at("0A000", format!("{what} cannot be applied to a function"), n.pos)),
+                NodeKind::Cte(_) | NodeKind::Recursive(_) | NodeKind::Working(_) => {
+                    return Err(sql_err_at("0A000", format!("{what} cannot be applied to a WITH query"), n.pos));
+                }
+                _ => nullable |= *null,
+            }
+        }
+        if nullable {
+            return Err(sql_err("0A000", format!("{what} cannot be applied to the nullable side of an outer join")));
+        }
+    }
+    Ok(())
 }
 
 impl Context<'_> {
@@ -689,6 +745,19 @@ impl Context<'_> {
         }
         let aggregates = aggregates.take();
         let mut windows = windows.take();
+        if let Some(l) = s.locks.first() {
+            // kolejność sprawdzeń jak w PostgreSQL (`CheckSelectLocking`)
+            let reason = [
+                (s.distinct, "DISTINCT clause"),
+                (!s.group.is_empty(), "GROUP BY clause"),
+                (s.having.is_some(), "HAVING clause"),
+                (!aggregates.is_empty(), "aggregate functions"),
+                (!windows.is_empty(), "window functions"),
+            ];
+            if let Some((_, why)) = reason.iter().find(|r| r.0) {
+                return Err(sql_err("0A000", format!("{} is not allowed with {why}", l.strength.clause())));
+            }
+        }
         let mut width = from.as_ref().map_or(0, |n| n.width);
         let counts = Binder { session: None, ..self.plain() };
         let limit = row_count(&counts, s.limit.as_ref(), "LIMIT")?;

@@ -426,4 +426,42 @@ pub struct Select {
     pub order: Vec<OrderItem>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
+    /// `FOR UPDATE` i pokrewne (może być kilka klauzul).
+    pub locks: Vec<Lock>,
+}
+
+/// Klauzula blokady wierszy: `FOR UPDATE [OF t, ...] [NOWAIT | SKIP LOCKED]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lock {
+    pub strength: LockStrength,
+    /// Puste = wszystkie tabele z FROM.
+    pub of: Vec<Name>,
+    pub wait: LockWait,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockStrength {
+    Update,
+    NoKeyUpdate,
+    Share,
+    KeyShare,
+}
+
+impl LockStrength {
+    /// Nazwa do komunikatów, jak w PostgreSQL.
+    pub fn clause(self) -> &'static str {
+        match self {
+            LockStrength::Update => "FOR UPDATE",
+            LockStrength::NoKeyUpdate => "FOR NO KEY UPDATE",
+            LockStrength::Share => "FOR SHARE",
+            LockStrength::KeyShare => "FOR KEY SHARE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockWait {
+    Block,
+    NoWait,
+    SkipLocked,
 }
