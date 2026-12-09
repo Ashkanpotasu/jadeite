@@ -1,0 +1,139 @@
+package io.github.ashkanpotasu.jadeite;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Tekst SQL po stronie sterownika: parametry JDBC {@code ?} → {@code $1, $2...} i proste rozpoznanie
+ * rodzaju instrukcji. Pomija napisy ({@code '...'}, {@code E'...'}, {@code $tag$...$tag$}), identyfikatory
+ * w cudzysłowach i komentarze. {@code ??} oznacza operator {@code ?} (np. JSON), jak w sterowniku PostgreSQL.
+ */
+final class SqlText {
+    private SqlText() {}
+
+    /** Tekst z {@code $n} zamiast {@code ?} i liczba parametrów. */
+    record Translated(String sql, int params) {}
+
+    static Translated translate(String sql) {
+        StringBuilder out = new StringBuilder(sql.length() + 8);
+        int n = 0;
+        int i = 0, len = sql.length();
+        while (i < len) {
+            int end = skip(sql, i);
+            if (end > i) {
+                out.append(sql, i, end);
+                i = end;
+                continue;
+            }
+            char c = sql.charAt(i);
+            if (c == '?') {
+                if (i + 1 < len && sql.charAt(i + 1) == '?') {
+                    out.append('?');
+                    i += 2;
+                } else {
+                    out.append('$').append(++n);
+                    i++;
+                }
+                continue;
+            }
+            out.append(c);
+            i++;
+        }
+        return new Translated(out.toString(), n);
+    }
+
+    /** Słowa (małymi literami) poza napisami i komentarzami – do rozpoznania rodzaju instrukcji. */
+    static List<String> words(String sql) {
+        List<String> words = new ArrayList<>();
+        int i = 0, len = sql.length();
+        while (i < len) {
+            int end = skip(sql, i);
+            if (end > i) {
+                i = end;
+                continue;
+            }
+            if (Character.isLetter(sql.charAt(i)) || sql.charAt(i) == '_') {
+                int start = i;
+                while (i < len && (Character.isLetterOrDigit(sql.charAt(i)) || sql.charAt(i) == '_' || sql.charAt(i) == '$')) {
+                    i++;
+                }
+                words.add(sql.substring(start, i).toLowerCase(Locale.ROOT));
+            } else {
+                i++;
+            }
+        }
+        return words;
+    }
+
+    /** Koniec napisu, identyfikatora w cudzysłowie albo komentarza zaczynającego się w {@code i}; {@code i}, gdy nic takiego. */
+    private static int skip(String s, int i) {
+        int len = s.length();
+        char c = s.charAt(i);
+        char next = i + 1 < len ? s.charAt(i + 1) : '\0';
+        if (c == '\'') {
+            return quoted(s, i + 1, '\'', false);
+        }
+        if ((c == 'e' || c == 'E') && next == '\'' && (i == 0 || !isWordChar(s.charAt(i - 1)))) {
+            return quoted(s, i + 2, '\'', true);
+        }
+        if (c == '"') {
+            return quoted(s, i + 1, '"', false);
+        }
+        if (c == '-' && next == '-') {
+            int end = s.indexOf('\n', i);
+            return end < 0 ? len : end + 1;
+        }
+        if (c == '/' && next == '*') {
+            int depth = 1, j = i + 2;
+            while (j < len && depth > 0) {
+                if (s.startsWith("/*", j)) {
+                    depth++;
+                    j += 2;
+                } else if (s.startsWith("*/", j)) {
+                    depth--;
+                    j += 2;
+                } else {
+                    j++;
+                }
+            }
+            return j;
+        }
+        if (c == '$' && (i == 0 || !isWordChar(s.charAt(i - 1)))) {
+            int j = i + 1;
+            while (j < len && (Character.isLetter(s.charAt(j)) || s.charAt(j) == '_' || (j > i + 1 && Character.isDigit(s.charAt(j))))) {
+                j++;
+            }
+            if (j < len && s.charAt(j) == '$') {
+                String tag = s.substring(i, j + 1);
+                int end = s.indexOf(tag, j + 1);
+                return end < 0 ? len : end + tag.length();
+            }
+        }
+        return i;
+    }
+
+    private static boolean isWordChar(char c) {
+        return Character.isLetterOrDigit(c) || c == '_';
+    }
+
+    /** Koniec napisu; podwojony znak zamykający jest częścią napisu, w {@code E'...'} także {@code \x}. */
+    private static int quoted(String s, int j, char quote, boolean backslash) {
+        int len = s.length();
+        while (j < len) {
+            char c = s.charAt(j);
+            if (backslash && c == '\\') {
+                j += 2;
+            } else if (c == quote) {
+                if (j + 1 < len && s.charAt(j + 1) == quote) {
+                    j += 2;
+                } else {
+                    return j + 1;
+                }
+            } else {
+                j++;
+            }
+        }
+        return len;
+    }
+}

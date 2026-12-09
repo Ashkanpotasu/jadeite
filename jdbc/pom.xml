@@ -1,0 +1,175 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>io.github.ashkanpotasu</groupId>
+    <artifactId>jadeite-jdbc</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+    <packaging>jar</packaging>
+
+    <name>Jadeite JDBC</name>
+    <description>Sterownik JDBC wbudowanej bazy danych Jadeite (dialekt PostgreSQL)</description>
+    <url>https://github.com/Ashkanpotasu/jadeite</url>
+
+    <licenses>
+        <license>
+            <name>Apache License, Version 2.0</name>
+            <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
+        </license>
+    </licenses>
+
+    <properties>
+        <maven.compiler.release>22</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <!-- katalog główny workspace Cargo (Rust) -->
+        <cargo.root>${project.basedir}/..</cargo.root>
+        <!-- -Djadeite.native.skip=true: bez budowania biblioteki natywnej (np. w CI z gotowymi bibliotekami) -->
+        <jadeite.native.skip>false</jadeite.native.skip>
+        <native.dir>${project.build.outputDirectory}/io/github/ashkanpotasu/jadeite/native/${native.platform}</native.dir>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.junit</groupId>
+                <artifactId>junit-bom</artifactId>
+                <version>6.1.3</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.16.0</version>
+                <configuration>
+                    <compilerArgs>
+                        <arg>-Xlint:all</arg>
+                        <arg>-Werror</arg>
+                    </compilerArgs>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>exec-maven-plugin</artifactId>
+                <version>3.8.0</version>
+                <executions>
+                    <execution>
+                        <id>cargo-build</id>
+                        <phase>generate-resources</phase>
+                        <goals>
+                            <goal>exec</goal>
+                        </goals>
+                        <configuration>
+                            <skip>${jadeite.native.skip}</skip>
+                            <executable>cargo</executable>
+                            <workingDirectory>${cargo.root}</workingDirectory>
+                            <arguments>
+                                <argument>build</argument>
+                                <argument>--release</argument>
+                                <argument>-p</argument>
+                                <argument>jadeite-ffi</argument>
+                            </arguments>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-resources-plugin</artifactId>
+                <version>3.5.0</version>
+                <executions>
+                    <execution>
+                        <id>copy-native</id>
+                        <phase>process-resources</phase>
+                        <goals>
+                            <goal>copy-resources</goal>
+                        </goals>
+                        <configuration>
+                            <skip>${jadeite.native.skip}</skip>
+                            <outputDirectory>${native.dir}</outputDirectory>
+                            <resources>
+                                <resource>
+                                    <directory>${cargo.root}/target/release</directory>
+                                    <includes>
+                                        <include>${native.lib}</include>
+                                    </includes>
+                                </resource>
+                            </resources>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.6.1</version>
+                <configuration>
+                    <argLine>--enable-native-access=ALL-UNNAMED</argLine>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>3.5.1</version>
+                <configuration>
+                    <archive>
+                        <manifestEntries>
+                            <!-- wystarcza dla `java -jar`; poza tym trzeba flagi JVM enable-native-access=ALL-UNNAMED -->
+                            <Enable-Native-Access>ALL-UNNAMED</Enable-Native-Access>
+                            <Automatic-Module-Name>io.github.ashkanpotasu.jadeite</Automatic-Module-Name>
+                        </manifestEntries>
+                    </archive>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+
+    <!-- Nazwa platformy jak w `Native.platform()`; biblioteka z `cargo build` dla bieżącego systemu. -->
+    <profiles>
+        <profile>
+            <id>macos-aarch64</id>
+            <activation><os><family>mac</family><arch>aarch64</arch></os></activation>
+            <properties><native.platform>macos-aarch64</native.platform><native.lib>libjadeite_native.dylib</native.lib></properties>
+        </profile>
+        <profile>
+            <id>macos-x86_64</id>
+            <activation><os><family>mac</family><arch>x86_64</arch></os></activation>
+            <properties><native.platform>macos-x86_64</native.platform><native.lib>libjadeite_native.dylib</native.lib></properties>
+        </profile>
+        <profile>
+            <id>linux-x86_64</id>
+            <activation><os><family>unix</family><name>Linux</name><arch>amd64</arch></os></activation>
+            <properties><native.platform>linux-x86_64</native.platform><native.lib>libjadeite_native.so</native.lib></properties>
+        </profile>
+        <profile>
+            <id>linux-aarch64</id>
+            <activation><os><family>unix</family><name>Linux</name><arch>aarch64</arch></os></activation>
+            <properties><native.platform>linux-aarch64</native.platform><native.lib>libjadeite_native.so</native.lib></properties>
+        </profile>
+        <profile>
+            <id>windows-x86_64</id>
+            <activation><os><family>windows</family><arch>amd64</arch></os></activation>
+            <properties><native.platform>windows-x86_64</native.platform><native.lib>jadeite_native.dll</native.lib></properties>
+        </profile>
+        <profile>
+            <id>windows-aarch64</id>
+            <activation><os><family>windows</family><arch>aarch64</arch></os></activation>
+            <properties><native.platform>windows-aarch64</native.platform><native.lib>jadeite_native.dll</native.lib></properties>
+        </profile>
+    </profiles>
+</project>

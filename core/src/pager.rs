@@ -159,7 +159,9 @@ fn known_page_len(db: &dyn Storage, buf: &mut PageBuf) -> Result<Option<usize>> 
 
 /// Odczyt stron (w Javie: interfejs). Implementują go widok czytelnika i widok pisarza,
 /// więc ten sam kod B+drzewa działa na obu.
-pub(crate) trait PageRead {
+/// `Send`, bo wynik zapytania (`Rows`) trzyma źródło stron, a sterownik JDBC przekazuje połączenie
+/// między wątkami (pula połączeń).
+pub(crate) trait PageRead: Send {
     /// Strona do odczytu; referencja ważna do następnego wywołania.
     fn read(&mut self, id: PageId) -> Result<&PageBuf>;
     fn header(&self) -> &Header;

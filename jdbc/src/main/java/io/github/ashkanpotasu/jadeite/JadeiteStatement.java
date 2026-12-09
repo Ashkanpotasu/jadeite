@@ -1,0 +1,473 @@
+package io.github.ashkanpotasu.jadeite;
+
+import java.sql.BatchUpdateException;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.SQLWarning;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Set;
+
+/** Instrukcja bez parametrów; podstawa dla {@link JadeitePreparedStatement}. */
+class JadeiteStatement implements Statement {
+    /** Domyślna porcja wierszy pobieranych naraz z biblioteki natywnej. */
+    static final int DEFAULT_FETCH = 256;
+    static final byte[] NO_PARAMS = new byte[4];
+
+    final JadeiteConnection conn;
+    private boolean closed;
+    private JadeiteResultSet current;
+    private long updateCount = -1;
+    private JadeiteResultSet generatedKeys;
+    private int maxRows;
+    private int fetchSize;
+    private int queryTimeout;
+    private boolean closeOnCompletion;
+    private final List<String> batch = new ArrayList<>();
+
+    JadeiteStatement(JadeiteConnection conn) {
+        this.conn = conn;
+    }
+
+    void checkOpen() throws SQLException {
+        if (closed) {
+            throw new SQLException("the statement is closed", "HY010");
+        }
+        conn.checkOpen();
+    }
+
+    /**
+     * Wykonuje tekst SQL (już z {@code $n}). {@code returning}: {@code null} = bez kluczy generowanych,
+     * pusta tablica = wszystkie kolumny, inaczej te kolumny. Zwraca {@code true}, gdy wynikiem są wiersze.
+     */
+    boolean run(String sql, byte[] params, String[] returning) throws SQLException {
+        checkOpen();
+        closeResults();
+        String text = returning == null ? sql : withReturning(sql, returning);
+        boolean keysOnly = returning != null && !text.equals(sql);
+        Wire.Reader r = Native.execute(conn.handle(), text, params, fetchSize > 0 ? fetchSize : DEFAULT_FETCH);
+        if (r.readByte() == 0) {
+            updateCount = r.readLong();
+            return false;
+        }
+        JadeiteResultSet rs = new JadeiteResultSet(this, r, keysOnly ? 0 : maxRows);
+        if (keysOnly) {
+            // dopisane RETURNING: wiersze to klucze, a wynik instrukcji to liczba zmienionych wierszy
+            rs.loadAll();
+            generatedKeys = rs;
+            updateCount = rs.rowCount();
+            return false;
+        }
+        current = rs;
+        return true;
+    }
+
+    private static final Set<String> RETURNABLE = Set.of("insert", "update", "delete");
+
+    /** Dopisuje {@code RETURNING} do INSERT/UPDATE/DELETE, które go jeszcze nie mają (jak sterownik PostgreSQL). */
+    static String withReturning(String sql, String[] columns) {
+        List<String> words = SqlText.words(sql);
+        if (words.isEmpty() || !RETURNABLE.contains(words.get(0)) || words.contains("returning")) {
+            return sql;
+        }
+        String body = sql.strip();
+        while (body.endsWith(";")) {
+            body = body.substring(0, body.length() - 1).strip();
+        }
+        return body + " RETURNING " + (columns.length == 0 ? "*" : String.join(", ", columns));
+    }
+
+    void closeResults() throws SQLException {
+        if (current != null) {
+            current.closeQuietly();
+            current = null;
+        }
+        if (generatedKeys != null) {
+            generatedKeys.closeQuietly();
+            generatedKeys = null;
+        }
+        updateCount = -1;
+    }
+
+    /** Wywoływane przez wynik przy zamknięciu (dla {@code closeOnCompletion}). */
+    void resultClosed(JadeiteResultSet rs) {
+        if (rs == current && closeOnCompletion) {
+            closeQuietly();
+        }
+    }
+
+    void closeQuietly() {
+        try {
+            close();
+        } catch (SQLException ignored) {
+            // zamknięcie wyników nie zgłasza błędów, które dałoby się obsłużyć
+        }
+    }
+
+    static SQLException noRows() {
+        return new SQLException("No results were returned by the query.", "02000");
+    }
+
+    static SQLException unexpectedRows() {
+        return new SQLException("A result was returned when none was expected.", "0100E");
+    }
+
+    // ---- Statement ----
+
+    @Override
+    public ResultSet executeQuery(String sql) throws SQLException {
+        if (!run(sql, NO_PARAMS, null)) {
+            throw noRows();
+        }
+        return current;
+    }
+
+    @Override
+    public int executeUpdate(String sql) throws SQLException {
+        return (int) Math.min(executeLargeUpdate(sql), Integer.MAX_VALUE);
+    }
+
+    @Override
+    public long executeLargeUpdate(String sql) throws SQLException {
+        if (run(sql, NO_PARAMS, null)) {
+            closeResults();
+            throw unexpectedRows();
+        }
+        return updateCount;
+    }
+
+    @Override
+    public boolean execute(String sql) throws SQLException {
+        return run(sql, NO_PARAMS, null);
+    }
+
+    @Override
+    public int executeUpdate(String sql, int autoGeneratedKeys) throws SQLException {
+        return (int) Math.min(executeLargeUpdate(sql, autoGeneratedKeys), Integer.MAX_VALUE);
+    }
+
+    @Override
+    public long executeLargeUpdate(String sql, int autoGeneratedKeys) throws SQLException {
+        if (autoGeneratedKeys != RETURN_GENERATED_KEYS) {
+            return executeLargeUpdate(sql);
+        }
+        return executeLargeUpdate(sql, new String[0]);
+    }
+
+    @Override
+    public int executeUpdate(String sql, int[] columnIndexes) throws SQLException {
+        throw JadeiteConnection.unsupported("Generated keys by column index");
+    }
+
+    @Override
+    public long executeLargeUpdate(String sql, int[] columnIndexes) throws SQLException {
+        throw JadeiteConnection.unsupported("Generated keys by column index");
+    }
+
+    @Override
+    public int executeUpdate(String sql, String[] columnNames) throws SQLException {
+        return (int) Math.min(executeLargeUpdate(sql, columnNames), Integer.MAX_VALUE);
+    }
+
+    @Override
+    public long executeLargeUpdate(String sql, String[] columnNames) throws SQLException {
+        if (run(sql, NO_PARAMS, columnNames == null ? new String[0] : columnNames)) {
+            closeResults();
+            throw unexpectedRows();
+        }
+        return updateCount;
+    }
+
+    @Override
+    public boolean execute(String sql, int autoGeneratedKeys) throws SQLException {
+        return run(sql, NO_PARAMS, autoGeneratedKeys == RETURN_GENERATED_KEYS ? new String[0] : null);
+    }
+
+    @Override
+    public boolean execute(String sql, int[] columnIndexes) throws SQLException {
+        throw JadeiteConnection.unsupported("Generated keys by column index");
+    }
+
+    @Override
+    public boolean execute(String sql, String[] columnNames) throws SQLException {
+        return run(sql, NO_PARAMS, columnNames == null ? new String[0] : columnNames);
+    }
+
+    @Override
+    public ResultSet getResultSet() throws SQLException {
+        checkOpen();
+        return current;
+    }
+
+    @Override
+    public int getUpdateCount() throws SQLException {
+        checkOpen();
+        return (int) Math.min(updateCount, Integer.MAX_VALUE);
+    }
+
+    @Override
+    public long getLargeUpdateCount() throws SQLException {
+        checkOpen();
+        return updateCount;
+    }
+
+    @Override
+    public boolean getMoreResults() throws SQLException {
+        checkOpen();
+        closeResults(); // jedna instrukcja = jeden wynik
+        return false;
+    }
+
+    @Override
+    public boolean getMoreResults(int current) throws SQLException {
+        return getMoreResults();
+    }
+
+    @Override
+    public ResultSet getGeneratedKeys() throws SQLException {
+        checkOpen();
+        if (generatedKeys == null) {
+            generatedKeys = JadeiteResultSet.empty(this);
+        }
+        return generatedKeys;
+    }
+
+    // ---- wsady ----
+
+    @Override
+    public void addBatch(String sql) throws SQLException {
+        checkOpen();
+        batch.add(sql);
+    }
+
+    @Override
+    public void clearBatch() throws SQLException {
+        checkOpen();
+        batch.clear();
+    }
+
+    @Override
+    public int[] executeBatch() throws SQLException {
+        long[] counts = executeLargeBatch();
+        int[] out = new int[counts.length];
+        for (int i = 0; i < counts.length; i++) {
+            out[i] = (int) Math.min(counts[i], Integer.MAX_VALUE);
+        }
+        return out;
+    }
+
+    @Override
+    public long[] executeLargeBatch() throws SQLException {
+        checkOpen();
+        List<String> todo = new ArrayList<>(batch);
+        batch.clear();
+        long[] counts = new long[todo.size()];
+        for (int i = 0; i < todo.size(); i++) {
+            try {
+                counts[i] = executeLargeUpdate(todo.get(i));
+            } catch (SQLException e) {
+                throw batchFailure(e, Arrays.copyOf(counts, i));
+            }
+        }
+        return counts;
+    }
+
+    static BatchUpdateException batchFailure(SQLException e, long[] done) {
+        int[] small = new int[done.length];
+        for (int i = 0; i < done.length; i++) {
+            small[i] = (int) Math.min(done[i], Integer.MAX_VALUE);
+        }
+        BatchUpdateException b = new BatchUpdateException(e.getMessage(), e.getSQLState(), 0, small, e);
+        b.setNextException(e);
+        return b;
+    }
+
+    // ---- ustawienia ----
+
+    @Override
+    public void close() throws SQLException {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        closeResults();
+        conn.forget(this);
+    }
+
+    @Override
+    public boolean isClosed() {
+        return closed;
+    }
+
+    @Override
+    public int getMaxFieldSize() throws SQLException {
+        checkOpen();
+        return 0;
+    }
+
+    @Override
+    public void setMaxFieldSize(int max) throws SQLException {
+        checkOpen();
+        if (max < 0) {
+            throw new SQLException("max field size is negative", "HY024");
+        }
+    }
+
+    @Override
+    public int getMaxRows() throws SQLException {
+        checkOpen();
+        return maxRows;
+    }
+
+    @Override
+    public void setMaxRows(int max) throws SQLException {
+        checkOpen();
+        if (max < 0) {
+            throw new SQLException("max rows is negative", "HY024");
+        }
+        maxRows = max;
+    }
+
+    @Override
+    public long getLargeMaxRows() throws SQLException {
+        return getMaxRows();
+    }
+
+    @Override
+    public void setLargeMaxRows(long max) throws SQLException {
+        setMaxRows((int) Math.min(max, Integer.MAX_VALUE));
+    }
+
+    @Override
+    public void setEscapeProcessing(boolean enable) throws SQLException {
+        checkOpen(); // sekwencje {fn ...} nie są przetwarzane
+    }
+
+    @Override
+    public int getQueryTimeout() throws SQLException {
+        checkOpen();
+        return queryTimeout;
+    }
+
+    @Override
+    public void setQueryTimeout(int seconds) throws SQLException {
+        checkOpen();
+        if (seconds < 0) {
+            throw new SQLException("query timeout is negative", "HY024");
+        }
+        queryTimeout = seconds; // zapamiętany, ale jeszcze nie przerywa zapytań
+    }
+
+    @Override
+    public void cancel() throws SQLException {
+        throw JadeiteConnection.unsupported("Statement.cancel");
+    }
+
+    @Override
+    public SQLWarning getWarnings() throws SQLException {
+        checkOpen();
+        return null;
+    }
+
+    @Override
+    public void clearWarnings() throws SQLException {
+        checkOpen();
+    }
+
+    @Override
+    public void setCursorName(String name) throws SQLException {
+        throw JadeiteConnection.unsupported("Named cursors");
+    }
+
+    @Override
+    public void setFetchDirection(int direction) throws SQLException {
+        checkOpen();
+        if (direction != ResultSet.FETCH_FORWARD) {
+            throw JadeiteConnection.unsupported("Fetch directions other than FETCH_FORWARD");
+        }
+    }
+
+    @Override
+    public int getFetchDirection() throws SQLException {
+        checkOpen();
+        return ResultSet.FETCH_FORWARD;
+    }
+
+    @Override
+    public void setFetchSize(int rows) throws SQLException {
+        checkOpen();
+        if (rows < 0) {
+            throw new SQLException("fetch size is negative", "HY024");
+        }
+        fetchSize = rows;
+    }
+
+    @Override
+    public int getFetchSize() throws SQLException {
+        checkOpen();
+        return fetchSize;
+    }
+
+    @Override
+    public int getResultSetConcurrency() throws SQLException {
+        checkOpen();
+        return ResultSet.CONCUR_READ_ONLY;
+    }
+
+    @Override
+    public int getResultSetType() throws SQLException {
+        checkOpen();
+        return ResultSet.TYPE_FORWARD_ONLY;
+    }
+
+    @Override
+    public int getResultSetHoldability() throws SQLException {
+        checkOpen();
+        return ResultSet.HOLD_CURSORS_OVER_COMMIT;
+    }
+
+    @Override
+    public Connection getConnection() throws SQLException {
+        checkOpen();
+        return conn;
+    }
+
+    @Override
+    public void setPoolable(boolean poolable) throws SQLException {
+        checkOpen();
+    }
+
+    @Override
+    public boolean isPoolable() throws SQLException {
+        checkOpen();
+        return false;
+    }
+
+    @Override
+    public void closeOnCompletion() throws SQLException {
+        checkOpen();
+        closeOnCompletion = true;
+    }
+
+    @Override
+    public boolean isCloseOnCompletion() throws SQLException {
+        checkOpen();
+        return closeOnCompletion;
+    }
+
+    @Override
+    public <T> T unwrap(Class<T> iface) throws SQLException {
+        if (iface.isInstance(this)) {
+            return iface.cast(this);
+        }
+        throw new SQLException("not a wrapper for " + iface.getName(), "HY000");
+    }
+
+    @Override
+    public boolean isWrapperFor(Class<?> iface) {
+        return iface.isInstance(this);
+    }
+}

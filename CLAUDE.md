@@ -33,7 +33,8 @@ nowoczesnej bazy plikowej. Główne zastosowanie: **aplikacje Java**.
     szyfrowanie per strona, wektory/pełny tekst/JSON.
 - Gotowy produkt trafi do **Maven Central** (użytek publiczny): potrzebne będą groupId (np.
   `io.github.<login>`), licencja open source, podpisane artefakty (GPG), javadoc i sources JAR.
-  Licencję i groupId ustalić z właścicielem przed fazą 9.
+  Decyzje właściciela (grudzień 2026): licencja **Apache 2.0**, groupId **`io.github.ashkanpotasu`** (z konta GitHub
+  `Ashkanpotasu`; można zmienić do pierwszej publikacji), budowanie **Maven**, **Java 22+** (FFM bez JNI).
 
 ## Podjęte decyzje
 
@@ -46,14 +47,17 @@ nowoczesnej bazy plikowej. Główne zastosowanie: **aplikacje Java**.
 | Typ obciążenia | **OLTP** (aplikacje: dużo małych odczytów/zapisów), docelowo hybryda z naciskiem na OLTP |
 | Rozszerzenie pliku | `.jdt` |
 | Sygnatura pliku | `b"JADEITE\0"` (8 bajtów, offset 8 w nagłówku) |
-| Zależności | Minimalne. Obecnie `crc32c`, `getrandom` (losowość z systemu: `gen_random_uuid()`, klucze i nonce) oraz `aes-gcm`, `argon2`, `zeroize` (szyfrowanie; kryptografii nie piszemy sami; czysty Rust, więc łatwa kompilacja na wszystkie systemy) i `lz4_flex` (kompresja LZ4, czysty Rust, tryb bezpieczny bez `unsafe`). Każdą nową zależność uzasadnij. **Zawsze najnowsza wersja** (sprawdź `cargo search <nazwa>`; przy dodawaniu `cargo add`, przy okazji `cargo update`). Dotyczy też Javy (faza 9). |
+| Zależności | Minimalne. Obecnie `crc32c`, `getrandom` (losowość z systemu: `gen_random_uuid()`, klucze i nonce) oraz `aes-gcm`, `argon2`, `zeroize` (szyfrowanie; kryptografii nie piszemy sami; czysty Rust, więc łatwa kompilacja na wszystkie systemy) i `lz4_flex` (kompresja LZ4, czysty Rust, tryb bezpieczny bez `unsafe`). W `ffi/`: `self_cell` (transakcja i wynik pożyczają
+`&Db`, a uchwyt dla Javy musi trzymać bazę razem z nimi – bezpieczna „samo-referencyjna” struktura bez własnego `unsafe`)
+i `zeroize` (hasło w rejestrze otwartych baz). Java: tylko JUnit w testach. Każdą nową zależność uzasadnij. **Zawsze najnowsza wersja** (sprawdź `cargo search <nazwa>`; przy dodawaniu `cargo add`, przy okazji `cargo update`). Dotyczy też Javy (faza 9). |
 | IDE | Rust: VS Code + rust-analyzer lub RustRover. Część Java (faza 9): IntelliJ IDEA. |
 
-Docelowy układ repozytorium (od fazy 9; teraz projekt Rust jest w katalogu głównym):
+Układ repozytorium (od fazy 9a; workspace Cargo w katalogu głównym, `cargo test` stamtąd testuje `core` i `ffi`):
 ```
 jadeite/
-├── core/   ← Rust
-└── jdbc/   ← Java (Maven/Gradle)
+├── core/   ← silnik w Ruście (crate `jadeite`)
+├── ffi/    ← biblioteka natywna z API w C (crate `jadeite-ffi`, plik `libjadeite_native`)
+└── jdbc/   ← sterownik JDBC w Javie (Maven; `mvn test` sam woła `cargo build --release -p jadeite-ffi`)
 ```
 
 ## Plan (9 faz)
@@ -110,7 +114,8 @@ czas i awarie – jak TigerBeetle).
      LATERAL); indeksy częściowe (`WHERE`) razem z indeksami na wyrażeniach; w API `Value::Jsonb(Jsonb)` (własny typ,
      `Jsonb::parse`, `Display` jak w PostgreSQL) i `Value::Json(..)`. Na później: `jsonpath`. Kroki (osobne commity):
      ✅ 8b1 typy + operatory + funkcje (format 9), ✅ 8b2 funkcje w FROM, ✅ 8b3 indeksy na wyrażeniach i częściowe (format 10).
-   - potem **faza 9**, a po niej:
+   - potem **faza 9** (podział zatwierdzony przez właściciela, grudzień 2026): ✅ **9a** repozytorium jako `core/` (Rust) + `ffi/` (biblioteka natywna z API w C) + `jdbc/` (Maven), wiązania FFM, podstawowy JDBC (Driver, Connection, Statement, PreparedStatement, ResultSet, transakcje, SQLState), biblioteka ładowana z JAR-a, testy JUnit; **9b** `DatabaseMetaData`, `JadeiteDialect` (Hibernate), wtyczka Flyway, test akceptacyjny Spring Boot + Hibernate + Flyway; **9c** biblioteki dla Linux/macOS/Windows × x64/arm64 (GitHub Actions) i publikacja do Maven Central. Tryb serwerowy osobno, na koniec. Wyniki zapytań idą do Javy **strumieniowo** (porcjami wierszy, jak kursor), nie całe naraz (decyzja właściciela).
+     A po niej:
    - **8c**: pełny tekst (`tsvector`/`tsquery`, `@@`, indeks odwrócony GIN – też dla `jsonb @>`).
    - **8d**: wektory jak pgvector (`vector(n)`, `<->`, `<=>`, `<#>`, indeks HNSW).
    - **8e**: PITR – archiwum WAL + czas commitu w ramkach (WAL w wersji 2).
@@ -123,7 +128,9 @@ czas i awarie – jak TigerBeetle).
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–7, 8a, 8b)
+## Stan obecny (fazy 1–7, 8a, 8b, 9a)
+
+Ścieżki w tabeli poniżej są względem `core/`.
 
 ### Moduły
 | Plik | Odpowiedzialność |
@@ -163,6 +170,12 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
 | `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–10 (7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
+| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami |
+| `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie; rejestr otwartych baz (jedno `Db` na plik w procesie) |
+| `ffi/src/wire.rs` | Format wymiany z Javą: wartości, typy kolumn, błędy, ustawienia (to samo w `Wire.java`) |
+| `jdbc/…/Native.java` | Ładowanie biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`), wywołania FFM, kontrola wersji protokołu |
+| `jdbc/…/Wire.java`, `SqlText.java` | Kodowanie parametrów i wartości, tekst jak w PostgreSQL (`getString`), wyjątki wg SQLState; `?` → `$n` (z pominięciem napisów i komentarzy, `??` = `?`) |
+| `jdbc/…/Jadeite{Driver,Connection,Statement,PreparedStatement,ResultSet,ResultSetMetaData}.java` | Implementacja JDBC; publiczne tylko `JadeiteDriver` i `JadeiteConnection` (kopia, hasło, checkpoint) |
 
 ### Publiczne API
 ```rust
@@ -419,6 +432,21 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   indeksu „zwykłego” (same kolumny, bez WHERE) – tylko taki może być ograniczeniem UNIQUE i celem klucza obcego. Błąd wyrażenia
   przy zapisie wiersza (np. dzielenie przez 0) przerywa instrukcję, jak w PostgreSQL. `DROP COLUMN` usuwa indeksy używające
   kolumny także w wyrażeniu lub warunku; `RENAME COLUMN` poprawia ich teksty.
+- **Sterownik JDBC (9a)** – decyzje właściciela (grudzień 2026): adres w stylu H2 `jdbc:jadeite:<ścieżka>;klucz=wartość`
+  (klucze bez względu na wielkość liter: `password`, `sync`, `busyTimeout`, `cachePages`, `compression`; nieznany klucz w adresie
+  → 08001, w `Properties` pomijany – Spring podaje `user`), pakiet `io.github.ashkanpotasu.jadeite`, wyniki strumieniowo.
+  Połączenia do jednego pliku w procesie dzielą jedno `Db` (rejestr w `ffi/src/conn.rs`; ustawienia poza hasłem bierze pierwsze
+  połączenie, hasło musi się zgadzać → 28P01); ostatnie zamknięte połączenie lub wynik zamyka plik pod blokadą rejestru (inaczej
+  ponowne otwarcie mogłoby trafić na jeszcze zablokowany plik). Transakcje: autocommit = każda instrukcja osobno; READ COMMITTED
+  (domyślnie) = odczyty na świeżym snapshocie, pisarz dopiero przy pierwszej zmianie (`StatementInfo::writes` z `Db::describe`);
+  SERIALIZABLE/REPEATABLE READ = pisarz od pierwszej instrukcji, a z `setReadOnly(true)` jeden snapshot na transakcję (wyniki
+  zbierane w pamięci); po błędzie 25P02 aż do rollback, `commit` po błędzie wycofuje i zgłasza 25P02. Wynik czytany w autocommit
+  i READ COMMITTED idzie porcjami (domyślnie 256 wierszy albo 1 MiB, `setFetchSize`), w transakcji piszącej jest liczony od razu
+  (`tx.query`). Mały wynik mieści się w odpowiedzi na `jd_execute` (jedno wywołanie). Zgubione połączenia i wyniki zamyka `Cleaner`.
+  Wszystkie typy rdzenia trzymane przez uchwyty są `Send` (sprawdzane przy kompilacji w `lib.rs`) – pula połączeń przekazuje
+  połączenie między wątkami, także wirtualnymi (dlatego błąd idzie w odpowiedzi, nie przez zmienną wątku jak w SQLite).
+  `getString` daje tekst jak PostgreSQL (boolean `t`/`f` jak pgjdbc; test porównuje z `::text`), `getObject` – typy jak pgjdbc
+  (smallint → Integer, json → String). Klucze generowane: dopisanie `RETURNING` do INSERT/UPDATE/DELETE (jak pgjdbc).
 - **Tablice** istnieją tylko w składni (`Expr::Array`, `Expr::ArrayCast`): `unnest` zamienia je na listę wyrażeń; gdzie indziej
   `0A000`. Nazwa kolumny jak w PostgreSQL: funkcja z jedną kolumną bez nazwanego wyniku (`generate_series`, `unnest`, `*_object_keys`)
   bierze nazwę od aliasu; `*_elements` mają `value`, `*_each` – `key`, `value`.
@@ -445,6 +473,10 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   ściśliwość danych (atak typu CRIME, gdy w jednej wartości są sekret i dane atakującego) – udokumentowane w README.
 
 ### Znane ograniczenia
+- JDBC (9a): brak `DatabaseMetaData` (9b), savepointów, `CallableStatement`, `ParameterMetaData`, wyników przewijanych
+  i modyfikowalnych, `cancel`/`setQueryTimeout` (zapamiętany, bez działania), sekwencji `{fn ...}`, bazy w pamięci; `busyTimeout`
+  i inne ustawienia są wspólne dla bazy (bierze je pierwsze połączenie); `java.sql.Timestamp` idzie jako `timestamp` (czas lokalny
+  JVM) – pgjdbc wysyła go bez typu i serwer dopasowuje do kolumny; biblioteka natywna w JAR-ze tylko dla bieżącego systemu (9c).
 - Funkcje w FROM: tylko te z `srf::is_srf`; brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`, `LATERAL (SELECT ...)`,
   `generate_series` dla dat (brak `INTERVAL`), typu tablicowego (`unnest` tylko z `ARRAY[...]` i literałem `'{...}'::typ[]`).
 - JSON: brak `jsonpath`, `json_agg`/`json_object_agg`,
@@ -642,12 +674,31 @@ Wyszukiwanie przez indeks na wyrażeniu jest tak samo szybkie jak przez zwykły 
 (sprawdzone obok siebie: ~178 / ~176 / ~173 tys./s dla `e`, `lower(e)`, `body->>'email'`). Wolny jest odczyt indeksu
 nieunikalnego jako taki (szacowanie + iterator dekodujący cały liść – zadanie 10), a nie wyrażenie.
 
+Siedemnasta sesja – faza 9a (mediana z 5, na przemian z 8b3): rdzeń bez regresji (−2,2…+7,9%; zmiany w rdzeniu to tylko
+`PageRead: Send` i wydzielenie `parse` z `prepare`). Sterownik JDBC (`Bench.java`, Java 25, 3 przebiegi, rozrzut ≤ 2%) wobec
+tych samych operacji w API Rusta z tej sesji:
+
+| Operacja SQL | Rust | JDBC |
+|---|---|---|
+| INSERT sekwencyjny (1 tx) | ~1 360 000 | ~984 000 (−28%) |
+| SELECT po kluczu głównym | ~1 080 000 | ~744 000 (−31%) |
+| pełny skan z filtrem (wiersze/s) | ~6 400 000 | ~5 550 000 (−13%) |
+| UPDATE po kluczu (1 tx) | ~525 000 | ~450 000 (−14%) |
+| INSERT autocommit, `sync=normal` | – | ~59 000 |
+
+Narzut na wywołanie ~0,3–0,4 µs: arena i kopie argumentów, alokacja i kopia bufora odpowiedzi, opis instrukcji (`describe`)
+przed wykonaniem. Pomysły na później: bufor odpowiedzi wielokrotnego użytku, `Linker.Option.critical` dla krótkich wywołań,
+pamięć planu po stronie `PreparedStatement`.
+
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 
 ## Zasady pracy
 
 - Przed zakończeniem zadania: `cargo clippy --all-targets` **bez ostrzeżeń**, `cargo test --release`
-  i `cargo test` (debug – włącza `debug_assert!`) **zielone**.
+  i `cargo test` (debug – włącza `debug_assert!`) **zielone**; po zmianie w `ffi/` lub `jdbc/` także `mvn -q test` w `jdbc/`
+  (javac z `-Xlint:all -Werror`).
+- **Protokół Rust ↔ Java** (`ffi/src/wire.rs` i `Wire.java`) zmieniamy w obu miejscach naraz i podbijamy `PROTOCOL`
+  (`ffi/src/lib.rs`) oraz `Native.PROTOCOL`. Nic z Javy nie może wywołać paniki ani UB: zły bufor → 08P01, zły uchwyt → 08003/24000.
 - **Uszkodzone dane nigdy nie mogą wywołać paniki** – tylko `Error::Corruption`. Każdy odczyt
   z bufora strony sprawdza granice.
 - Testy modelowe: losowe operacje porównywane z `std::collections::BTreeMap`, z małym cache

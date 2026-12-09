@@ -1,0 +1,140 @@
+package io.github.ashkanpotasu.jadeite;
+
+import java.sql.Connection;
+import java.sql.Driver;
+import java.sql.DriverManager;
+import java.sql.DriverPropertyInfo;
+import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLNonTransientConnectionException;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Properties;
+import java.util.logging.Logger;
+
+/**
+ * Sterownik JDBC wbudowanej bazy Jadeite.
+ *
+ * <p>Adres: {@code jdbc:jadeite:<ścieżka>[;klucz=wartość]...}, np.
+ * {@code jdbc:jadeite:./data/app.jdt;sync=normal;busyTimeout=5000}. Klucze (wielkość liter bez znaczenia):
+ * <ul>
+ *   <li>{@code password} – hasło; nowa baza z hasłem jest szyfrowana,</li>
+ *   <li>{@code sync} – {@code full} (domyślnie: fsync przy każdym commicie) albo {@code normal},</li>
+ *   <li>{@code busyTimeout} – ile milisekund czekać na zakończenie cudzej transakcji piszącej (domyślnie 10000),</li>
+ *   <li>{@code cachePages} – rozmiar cache w stronach po 4 KiB (domyślnie 4096 = 16 MiB),</li>
+ *   <li>{@code compression} – kompresja dużych wartości, {@code true} (domyślnie) albo {@code false}.</li>
+ * </ul>
+ * Te same klucze można podać w {@link Properties} (adres ma pierwszeństwo); nieznane klucze z
+ * {@code Properties}, np. {@code user}, są pomijane, a nieznane w adresie dają błąd (literówka).
+ *
+ * <p>Wszystkie połączenia do jednego pliku w tym procesie dzielą jedną otwartą bazę; ustawienia poza
+ * hasłem bierze pierwsze połączenie. Plik zamyka się, gdy zamknie się ostatnie połączenie.
+ */
+public final class JadeiteDriver implements Driver {
+    static final String PREFIX = "jdbc:jadeite:";
+    static final int MAJOR = 0, MINOR = 1;
+
+    private static final Map<String, String> KEYS = Map.of(
+            "password", "password",
+            "sync", "sync",
+            "busytimeout", "busyTimeout",
+            "cachepages", "cachePages",
+            "compression", "compression");
+
+    static {
+        try {
+            DriverManager.registerDriver(new JadeiteDriver());
+        } catch (SQLException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    @Override
+    public boolean acceptsURL(String url) {
+        return url != null && url.regionMatches(true, 0, PREFIX, 0, PREFIX.length());
+    }
+
+    @Override
+    public Connection connect(String url, Properties info) throws SQLException {
+        if (!acceptsURL(url)) {
+            return null; // wymóg JDBC: obcy adres – null, a nie błąd
+        }
+        String[] parts = url.substring(PREFIX.length()).split(";", -1);
+        String path = parts[0].strip();
+        if (path.isEmpty()) {
+            throw new SQLNonTransientConnectionException("the JDBC URL has no database path (expected jdbc:jadeite:<path>)", "08001");
+        }
+        Map<String, String> settings = new LinkedHashMap<>();
+        if (info != null) {
+            for (String name : info.stringPropertyNames()) {
+                String key = KEYS.get(name.toLowerCase(Locale.ROOT));
+                if (key != null) {
+                    settings.put(key, info.getProperty(name));
+                }
+            }
+        }
+        for (int i = 1; i < parts.length; i++) {
+            String part = parts[i].strip();
+            if (part.isEmpty()) {
+                continue;
+            }
+            int eq = part.indexOf('=');
+            String name = (eq < 0 ? part : part.substring(0, eq)).strip();
+            String key = KEYS.get(name.toLowerCase(Locale.ROOT));
+            if (key == null || eq < 0) {
+                throw new SQLNonTransientConnectionException(
+                        (key == null ? "unknown setting " : "missing value for setting ") + name + " in the JDBC URL", "08001");
+            }
+            settings.put(key, part.substring(eq + 1).strip());
+        }
+        Wire.Writer w = new Wire.Writer().u32(settings.size());
+        for (Map.Entry<String, String> e : settings.entrySet()) {
+            w.str(e.getKey()).str(e.getValue());
+        }
+        long handle;
+        try {
+            handle = Native.open(path, w.toArray());
+        } catch (IllegalStateException | ExceptionInInitializerError | NoClassDefFoundError | UnsatisfiedLinkError e) {
+            throw new SQLNonTransientConnectionException("cannot load the Jadeite native library: " + e, "08001", e);
+        }
+        return new JadeiteConnection(handle, PREFIX + path);
+    }
+
+    @Override
+    public DriverPropertyInfo[] getPropertyInfo(String url, Properties info) {
+        String[][] all = {
+                {"password", "Password; a new database with a password is encrypted"},
+                {"sync", "full (fsync on every commit, default) or normal"},
+                {"busyTimeout", "Milliseconds to wait for another write transaction (default 10000)"},
+                {"cachePages", "Page cache size in 4 KiB pages (default 4096)"},
+                {"compression", "Compress large values (default true)"},
+        };
+        DriverPropertyInfo[] out = new DriverPropertyInfo[all.length];
+        for (int i = 0; i < all.length; i++) {
+            out[i] = new DriverPropertyInfo(all[i][0], info == null ? null : info.getProperty(all[i][0]));
+            out[i].description = all[i][1];
+        }
+        return out;
+    }
+
+    @Override
+    public int getMajorVersion() {
+        return MAJOR;
+    }
+
+    @Override
+    public int getMinorVersion() {
+        return MINOR;
+    }
+
+    @Override
+    public boolean jdbcCompliant() {
+        return false; // nie przechodzimy pełnego zestawu testów zgodności JDBC
+    }
+
+    @Override
+    public Logger getParentLogger() throws SQLFeatureNotSupportedException {
+        throw new SQLFeatureNotSupportedException("the Jadeite driver does not use java.util.logging", "0A000");
+    }
+}

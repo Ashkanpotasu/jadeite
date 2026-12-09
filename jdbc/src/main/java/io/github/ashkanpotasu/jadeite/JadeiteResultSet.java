@@ -1,0 +1,1471 @@
+package io.github.ashkanpotasu.jadeite;
+
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.io.Reader;
+import java.io.StringReader;
+import java.lang.ref.Cleaner;
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.math.RoundingMode;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.sql.Array;
+import java.sql.Blob;
+import java.sql.Clob;
+import java.sql.Date;
+import java.sql.NClob;
+import java.sql.Ref;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.RowId;
+import java.sql.SQLDataException;
+import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLWarning;
+import java.sql.SQLXML;
+import java.sql.Statement;
+import java.sql.Time;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+
+/**
+ * Wynik zapytania: tylko do przodu, tylko do odczytu. Wiersze przychodzą porcjami z biblioteki natywnej
+ * (strumieniowo – duży wynik nie musi zmieścić się w pamięci); niezamknięty wynik trzyma snapshot bazy,
+ * więc zgubiony bez {@code close()} zamyka {@link Cleaner}.
+ */
+final class JadeiteResultSet implements ResultSet {
+    private static final Cleaner CLEANER = Cleaner.create();
+
+    private final JadeiteStatement stmt;
+    private final Wire.Column[] columns;
+    private final int fetch;
+    private final int maxRows;
+    private long cursor;
+    private Cleaner.Cleanable cleanable;
+    private final List<Object[]> rows = new ArrayList<>();
+    private int index = -1; // w bieżącej porcji
+    private Object[] row;
+    private long rowNumber; // numer bieżącego wiersza od 1; 0 przed pierwszym
+    private boolean afterLast;
+    private boolean closed;
+    private boolean wasNull;
+
+    private record CursorCloser(long cursor) implements Runnable {
+        @Override
+        public void run() {
+            try {
+                Native.closeCursor(cursor);
+            } catch (SQLException ignored) {
+                // zamknięcie wyniku nie zgłasza błędów
+            }
+        }
+    }
+
+    /** Wynik z odpowiedzi {@code jd_execute}: {@code [uchwyt][kolumny][pierwsza porcja]}. */
+    JadeiteResultSet(JadeiteStatement stmt, Wire.Reader r, int maxRows) throws SQLException {
+        this.stmt = stmt;
+        this.maxRows = maxRows;
+        this.fetch = stmt.getFetchSize() > 0 ? stmt.getFetchSize() : JadeiteStatement.DEFAULT_FETCH;
+        this.cursor = r.readLong();
+        if (cursor != 0) {
+            cleanable = CLEANER.register(this, new CursorCloser(cursor));
+        }
+        columns = new Wire.Column[r.readInt()];
+        for (int i = 0; i < columns.length; i++) {
+            columns[i] = r.readColumn();
+        }
+        readBatch(r);
+    }
+
+    private JadeiteResultSet(JadeiteStatement stmt) {
+        this.stmt = stmt;
+        this.columns = new Wire.Column[0];
+        this.fetch = JadeiteStatement.DEFAULT_FETCH;
+        this.maxRows = 0;
+    }
+
+    /** Pusty wynik bez kolumn (np. brak kluczy generowanych). */
+    static JadeiteResultSet empty(JadeiteStatement stmt) {
+        return new JadeiteResultSet(stmt);
+    }
+
+    private void readBatch(Wire.Reader r) throws SQLException {
+        rows.clear();
+        index = -1;
+        int n = r.readInt();
+        for (int i = 0; i < n; i++) {
+            Object[] values = new Object[columns.length];
+            for (int c = 0; c < values.length; c++) {
+                values[c] = r.readValue();
+            }
+            rows.add(values);
+        }
+        if (r.readByte() == 0) {
+            cursorDone(); // biblioteka natywna sama zamknęła skończony wynik
+        }
+    }
+
+    private void cursorDone() {
+        cursor = 0;
+        if (cleanable != null) {
+            Cleaner.Cleanable c = cleanable;
+            cleanable = null;
+            c.clean(); // bez skutków w bibliotece – uchwyt już nie istnieje
+        }
+    }
+
+    /** Wczytuje resztę wierszy do pamięci (klucze generowane). */
+    void loadAll() throws SQLException {
+        List<Object[]> all = new ArrayList<>(rows);
+        while (cursor != 0) {
+            readBatch(Native.fetch(cursor, fetch));
+            all.addAll(rows);
+        }
+        rows.clear();
+        rows.addAll(all);
+        index = -1;
+    }
+
+    /** Liczba wierszy po {@link #loadAll()}. */
+    int rowCount() {
+        return rows.size();
+    }
+
+    void closeQuietly() {
+        try {
+            close();
+        } catch (SQLException ignored) {
+            // patrz CursorCloser
+        }
+    }
+
+    private void checkOpen() throws SQLException {
+        if (closed) {
+            throw new SQLException("This ResultSet is closed.", "HY010");
+        }
+    }
+
+    // ---- przesuwanie ----
+
+    @Override
+    public boolean next() throws SQLException {
+        checkOpen();
+        if (afterLast) {
+            return false;
+        }
+        if (maxRows > 0 && rowNumber >= maxRows) {
+            return finish();
+        }
+        if (index + 1 >= rows.size()) {
+            if (cursor == 0) {
+                return finish();
+            }
+            readBatch(Native.fetch(cursor, fetch));
+            if (rows.isEmpty()) {
+                return finish();
+            }
+        }
+        row = rows.get(++index);
+        rowNumber++;
+        return true;
+    }
+
+    private boolean finish() {
+        afterLast = true;
+        row = null;
+        rows.clear();
+        if (cursor != 0) {
+            cleanable.clean();
+            cursor = 0;
+            cleanable = null;
+        }
+        return false;
+    }
+
+    @Override
+    public void close() throws SQLException {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        rows.clear();
+        row = null;
+        if (cleanable != null) {
+            cleanable.clean();
+            cleanable = null;
+            cursor = 0;
+        }
+        stmt.resultClosed(this);
+    }
+
+    @Override
+    public boolean isClosed() {
+        return closed;
+    }
+
+    @Override
+    public boolean isBeforeFirst() throws SQLException {
+        checkOpen();
+        return rowNumber == 0 && !afterLast && !(rows.isEmpty() && cursor == 0);
+    }
+
+    @Override
+    public boolean isAfterLast() throws SQLException {
+        checkOpen();
+        return afterLast && rowNumber > 0;
+    }
+
+    @Override
+    public boolean isFirst() throws SQLException {
+        checkOpen();
+        return rowNumber == 1 && row != null;
+    }
+
+    @Override
+    public boolean isLast() throws SQLException {
+        throw JadeiteConnection.unsupported("ResultSet.isLast");
+    }
+
+    @Override
+    public int getRow() throws SQLException {
+        checkOpen();
+        return row == null ? 0 : (int) Math.min(rowNumber, Integer.MAX_VALUE);
+    }
+
+    @Override
+    public void beforeFirst() throws SQLException {
+        throw forwardOnly();
+    }
+
+    @Override
+    public void afterLast() throws SQLException {
+        throw forwardOnly();
+    }
+
+    @Override
+    public boolean first() throws SQLException {
+        throw forwardOnly();
+    }
+
+    @Override
+    public boolean last() throws SQLException {
+        throw forwardOnly();
+    }
+
+    @Override
+    public boolean absolute(int row) throws SQLException {
+        throw forwardOnly();
+    }
+
+    @Override
+    public boolean relative(int rows) throws SQLException {
+        throw forwardOnly();
+    }
+
+    @Override
+    public boolean previous() throws SQLException {
+        throw forwardOnly();
+    }
+
+    private static SQLException forwardOnly() {
+        return new SQLException("Operation requires a scrollable ResultSet, but this ResultSet is FORWARD_ONLY.", "24000");
+    }
+
+    // ---- kolumny ----
+
+    @Override
+    public int findColumn(String label) throws SQLException {
+        checkOpen();
+        for (int i = 0; i < columns.length; i++) {
+            if (columns[i].name().equalsIgnoreCase(label)) {
+                return i + 1;
+            }
+        }
+        throw new SQLException("The column name " + label + " was not found in this ResultSet.", "42703");
+    }
+
+    @Override
+    public ResultSetMetaData getMetaData() throws SQLException {
+        checkOpen();
+        return new JadeiteResultSetMetaData(columns);
+    }
+
+    /** Wartość kolumny (od 1) w bieżącym wierszu; ustawia {@code wasNull}. */
+    private Object value(int i) throws SQLException {
+        checkOpen();
+        if (i < 1 || i > columns.length) {
+            throw new SQLException("The column index is out of range: " + i + ", number of columns: " + columns.length + ".", "22023");
+        }
+        if (row == null) {
+            throw new SQLException("ResultSet not positioned properly, perhaps you need to call next.", "24000");
+        }
+        Object v = row[i - 1];
+        wasNull = v == null;
+        return v;
+    }
+
+    @Override
+    public boolean wasNull() throws SQLException {
+        checkOpen();
+        return wasNull;
+    }
+
+    private static SQLException bad(String type, Object v) {
+        return new SQLDataException("Bad value for type " + type + " : " + Wire.text(v), "22003");
+    }
+
+    // ---- odczyt ----
+
+    @Override
+    public String getString(int i) throws SQLException {
+        return Wire.text(value(i));
+    }
+
+    @Override
+    public boolean getBoolean(int i) throws SQLException {
+        return switch (value(i)) {
+            case null -> false;
+            case Boolean b -> b;
+            case Number n when isWhole(n) && (n.longValue() == 0 || n.longValue() == 1) -> n.longValue() == 1;
+            case String s -> switch (s.strip().toLowerCase(Locale.ROOT)) {
+                case "1", "true", "t", "yes", "y", "on" -> true;
+                case "0", "false", "f", "no", "n", "off" -> false;
+                default -> throw new SQLDataException("Cannot cast to boolean: \"" + s + "\"", "22P02");
+            };
+            case Object v -> throw new SQLDataException("Cannot cast to boolean: \"" + Wire.text(v) + "\"", "22P02");
+        };
+    }
+
+    private static boolean isWhole(Number n) {
+        return switch (n) {
+            case Short _, Integer _, Long _ -> true;
+            case BigDecimal d -> d.signum() == 0 || d.stripTrailingZeros().scale() <= 0;
+            case Double d -> d == Math.rint(d);
+            default -> false;
+        };
+    }
+
+    /** Liczba całkowita z zakresu [min, max]; ułamek jest obcinany (jak w sterowniku PostgreSQL). */
+    private long whole(int i, String type, long min, long max) throws SQLException {
+        Object v = value(i);
+        BigDecimal d;
+        switch (v) {
+            case null -> {
+                return 0;
+            }
+            case Short s -> d = BigDecimal.valueOf(s);
+            case Integer n -> d = BigDecimal.valueOf(n);
+            case Long n -> d = BigDecimal.valueOf(n);
+            case Boolean b -> d = b ? BigDecimal.ONE : BigDecimal.ZERO;
+            case BigDecimal n -> d = n;
+            case Double n when Double.isFinite(n) -> d = BigDecimal.valueOf(n);
+            case String s -> {
+                try {
+                    d = new BigDecimal(s.strip());
+                } catch (NumberFormatException e) {
+                    throw bad(type, v);
+                }
+            }
+            default -> throw bad(type, v);
+        }
+        BigInteger n = d.toBigInteger();
+        if (n.compareTo(BigInteger.valueOf(min)) < 0 || n.compareTo(BigInteger.valueOf(max)) > 0) {
+            throw bad(type, v);
+        }
+        return n.longValue();
+    }
+
+    @Override
+    public byte getByte(int i) throws SQLException {
+        return (byte) whole(i, "byte", Byte.MIN_VALUE, Byte.MAX_VALUE);
+    }
+
+    @Override
+    public short getShort(int i) throws SQLException {
+        return (short) whole(i, "short", Short.MIN_VALUE, Short.MAX_VALUE);
+    }
+
+    @Override
+    public int getInt(int i) throws SQLException {
+        return (int) whole(i, "int", Integer.MIN_VALUE, Integer.MAX_VALUE);
+    }
+
+    @Override
+    public long getLong(int i) throws SQLException {
+        return whole(i, "long", Long.MIN_VALUE, Long.MAX_VALUE);
+    }
+
+    @Override
+    public double getDouble(int i) throws SQLException {
+        Object v = value(i);
+        return switch (v) {
+            case null -> 0;
+            case Number n -> n.doubleValue();
+            case Boolean b -> b ? 1 : 0;
+            case String s -> {
+                try {
+                    yield Double.parseDouble(s.strip());
+                } catch (NumberFormatException e) {
+                    throw bad("double", v);
+                }
+            }
+            default -> throw bad("double", v);
+        };
+    }
+
+    @Override
+    public float getFloat(int i) throws SQLException {
+        return (float) getDouble(i);
+    }
+
+    @Override
+    public BigDecimal getBigDecimal(int i) throws SQLException {
+        Object v = value(i);
+        return switch (v) {
+            case null -> null;
+            case BigDecimal d -> d;
+            case Short n -> BigDecimal.valueOf(n);
+            case Integer n -> BigDecimal.valueOf(n);
+            case Long n -> BigDecimal.valueOf(n);
+            case Double d when Double.isFinite(d) -> new BigDecimal(Double.toString(d));
+            case Boolean b -> b ? BigDecimal.ONE : BigDecimal.ZERO;
+            case String s -> {
+                try {
+                    yield new BigDecimal(s.strip());
+                } catch (NumberFormatException e) {
+                    throw bad("BigDecimal", v);
+                }
+            }
+            default -> throw bad("BigDecimal", v);
+        };
+    }
+
+    @Override
+    @Deprecated
+    public BigDecimal getBigDecimal(int i, int scale) throws SQLException {
+        BigDecimal d = getBigDecimal(i);
+        return d == null ? null : d.setScale(scale, RoundingMode.HALF_UP);
+    }
+
+    @Override
+    public byte[] getBytes(int i) throws SQLException {
+        Object v = value(i);
+        return v == null ? null : v instanceof byte[] b ? b.clone() : Wire.text(v).getBytes(StandardCharsets.UTF_8);
+    }
+
+    // ---- daty i czas ----
+
+    private static ZoneId zone(Calendar cal) {
+        return cal == null ? ZoneId.systemDefault() : cal.getTimeZone().toZoneId();
+    }
+
+    @Override
+    public Date getDate(int i) throws SQLException {
+        return getDate(i, null);
+    }
+
+    @Override
+    public Date getDate(int i, Calendar cal) throws SQLException {
+        Object v = value(i);
+        LocalDate d = switch (v) {
+            case null -> null;
+            case LocalDate x -> x;
+            case LocalDateTime x -> x.toLocalDate();
+            case OffsetDateTime x -> x.atZoneSameInstant(zone(cal)).toLocalDate();
+            case String s -> parse(s, "date", LocalDate::parse);
+            default -> throw bad("date", v);
+        };
+        if (d == null) {
+            return null;
+        }
+        return cal == null ? Date.valueOf(d) : new Date(d.atStartOfDay(zone(cal)).toInstant().toEpochMilli());
+    }
+
+    @Override
+    public Time getTime(int i) throws SQLException {
+        return getTime(i, null);
+    }
+
+    @Override
+    public Time getTime(int i, Calendar cal) throws SQLException {
+        Object v = value(i);
+        LocalTime t = switch (v) {
+            case null -> null;
+            case LocalTime x -> x;
+            case LocalDateTime x -> x.toLocalTime();
+            case OffsetDateTime x -> x.atZoneSameInstant(zone(cal)).toLocalTime();
+            case String s -> parse(s, "time", LocalTime::parse);
+            default -> throw bad("time", v);
+        };
+        if (t == null) {
+            return null;
+        }
+        // czas w dniu 1970-01-01 w strefie kalendarza, z milisekundami (Time.valueOf je gubi)
+        return new Time(t.atDate(LocalDate.EPOCH).atZone(zone(cal)).toInstant().toEpochMilli());
+    }
+
+    @Override
+    public Timestamp getTimestamp(int i) throws SQLException {
+        return getTimestamp(i, null);
+    }
+
+    @Override
+    public Timestamp getTimestamp(int i, Calendar cal) throws SQLException {
+        Object v = value(i);
+        return switch (v) {
+            case null -> null;
+            case LocalDateTime x -> cal == null ? Timestamp.valueOf(x) : Timestamp.from(x.atZone(zone(cal)).toInstant());
+            case OffsetDateTime x -> Timestamp.from(x.toInstant());
+            case LocalDate x -> cal == null ? Timestamp.valueOf(x.atStartOfDay()) : Timestamp.from(x.atStartOfDay(zone(cal)).toInstant());
+            case String s -> Timestamp.valueOf(this.<LocalDateTime>parse(s, "timestamp", LocalDateTime::parse));
+            default -> throw bad("timestamp", v);
+        };
+    }
+
+    private interface Parser<T> {
+        T parse(String s);
+    }
+
+    private <T> T parse(String s, String type, Parser<T> p) throws SQLException {
+        try {
+            return p.parse(s.strip().replace(' ', 'T'));
+        } catch (RuntimeException e) {
+            throw new SQLDataException("Bad value for type " + type + " : " + s, "22007");
+        }
+    }
+
+    // ---- getObject ----
+
+    @Override
+    public Object getObject(int i) throws SQLException {
+        Object v = value(i);
+        return switch (v) {
+            case null -> null;
+            case Short s -> s.intValue(); // smallint jako Integer – jak w sterowniku PostgreSQL
+            case byte[] b -> b.clone();
+            case LocalDate d -> Date.valueOf(d);
+            case LocalTime _ -> getTime(i);
+            case LocalDateTime t -> Timestamp.valueOf(t);
+            case OffsetDateTime t -> Timestamp.from(t.toInstant());
+            default -> v;
+        };
+    }
+
+    @Override
+    public Object getObject(int i, Map<String, Class<?>> map) throws SQLException {
+        if (map != null && !map.isEmpty()) {
+            throw JadeiteConnection.unsupported("Type maps");
+        }
+        return getObject(i);
+    }
+
+    @Override
+    public <T> T getObject(int i, Class<T> type) throws SQLException {
+        if (type == null) {
+            throw new SQLException("type is null", "HY009");
+        }
+        Object v = value(i);
+        if (v == null) {
+            if (type.isPrimitive()) {
+                throw new SQLDataException("cannot return NULL as " + type.getName(), "22002");
+            }
+            return null;
+        }
+        Object out;
+        if (type == String.class) {
+            out = getString(i);
+        } else if (type == Integer.class || type == int.class) {
+            out = getInt(i);
+        } else if (type == Long.class || type == long.class) {
+            out = getLong(i);
+        } else if (type == Short.class || type == short.class) {
+            out = getShort(i);
+        } else if (type == Byte.class || type == byte.class) {
+            out = getByte(i);
+        } else if (type == Boolean.class || type == boolean.class) {
+            out = getBoolean(i);
+        } else if (type == Double.class || type == double.class) {
+            out = getDouble(i);
+        } else if (type == Float.class || type == float.class) {
+            out = getFloat(i);
+        } else if (type == BigDecimal.class) {
+            out = getBigDecimal(i);
+        } else if (type == BigInteger.class) {
+            out = getBigDecimal(i).toBigInteger();
+        } else if (type == byte[].class) {
+            out = getBytes(i);
+        } else if (type == UUID.class) {
+            out = switch (v) {
+                case UUID u -> u;
+                case String s -> {
+                    try {
+                        yield UUID.fromString(s.strip());
+                    } catch (IllegalArgumentException e) {
+                        throw bad("uuid", v);
+                    }
+                }
+                default -> throw bad("uuid", v);
+            };
+        } else if (type == LocalDate.class) {
+            out = switch (v) {
+                case LocalDate d -> d;
+                case LocalDateTime t -> t.toLocalDate();
+                case OffsetDateTime t -> t.toLocalDate();
+                default -> parse(Wire.text(v), "date", LocalDate::parse);
+            };
+        } else if (type == LocalTime.class) {
+            out = switch (v) {
+                case LocalTime t -> t;
+                case LocalDateTime t -> t.toLocalTime();
+                case OffsetDateTime t -> t.toLocalTime();
+                default -> parse(Wire.text(v), "time", LocalTime::parse);
+            };
+        } else if (type == LocalDateTime.class) {
+            out = switch (v) {
+                case LocalDateTime t -> t;
+                case OffsetDateTime t -> t.toLocalDateTime(); // strefa sesji to zawsze UTC
+                case LocalDate d -> d.atStartOfDay();
+                default -> parse(Wire.text(v), "timestamp", LocalDateTime::parse);
+            };
+        } else if (type == OffsetDateTime.class) {
+            out = switch (v) {
+                case OffsetDateTime t -> t;
+                case LocalDateTime t -> t.atOffset(ZoneOffset.UTC);
+                case LocalDate d -> d.atStartOfDay().atOffset(ZoneOffset.UTC);
+                default -> throw bad("timestamptz", v);
+            };
+        } else if (type == Instant.class) {
+            out = getObject(i, OffsetDateTime.class).toInstant();
+        } else if (type == ZonedDateTime.class) {
+            out = getObject(i, OffsetDateTime.class).toZonedDateTime();
+        } else if (type == Date.class) {
+            out = getDate(i);
+        } else if (type == Time.class) {
+            out = getTime(i);
+        } else if (type == Timestamp.class || type == java.util.Date.class) {
+            out = getTimestamp(i);
+        } else if (type == Object.class) {
+            out = getObject(i);
+        } else {
+            throw new SQLFeatureNotSupportedException("conversion to " + type.getName() + " is not supported", "0A000");
+        }
+        @SuppressWarnings("unchecked")
+        T result = (T) out;
+        return result;
+    }
+
+    // ---- strumienie ----
+
+    @Override
+    public InputStream getBinaryStream(int i) throws SQLException {
+        byte[] b = getBytes(i);
+        return b == null ? null : new ByteArrayInputStream(b);
+    }
+
+    @Override
+    public InputStream getAsciiStream(int i) throws SQLException {
+        String s = getString(i);
+        return s == null ? null : new ByteArrayInputStream(s.getBytes(StandardCharsets.US_ASCII));
+    }
+
+    @Override
+    @Deprecated
+    public InputStream getUnicodeStream(int i) throws SQLException {
+        String s = getString(i);
+        return s == null ? null : new ByteArrayInputStream(s.getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Override
+    public Reader getCharacterStream(int i) throws SQLException {
+        String s = getString(i);
+        return s == null ? null : new StringReader(s);
+    }
+
+    @Override
+    public Reader getNCharacterStream(int i) throws SQLException {
+        return getCharacterStream(i);
+    }
+
+    @Override
+    public String getNString(int i) throws SQLException {
+        return getString(i);
+    }
+
+    @Override
+    public Ref getRef(int i) throws SQLException {
+        throw JadeiteConnection.unsupported("Ref");
+    }
+
+    @Override
+    public Blob getBlob(int i) throws SQLException {
+        throw JadeiteConnection.unsupported("Blob (use getBytes)");
+    }
+
+    @Override
+    public Clob getClob(int i) throws SQLException {
+        throw JadeiteConnection.unsupported("Clob (use getString)");
+    }
+
+    @Override
+    public NClob getNClob(int i) throws SQLException {
+        throw JadeiteConnection.unsupported("NClob (use getString)");
+    }
+
+    @Override
+    public Array getArray(int i) throws SQLException {
+        throw JadeiteConnection.unsupported("Arrays");
+    }
+
+    @Override
+    public URL getURL(int i) throws SQLException {
+        throw JadeiteConnection.unsupported("URL values");
+    }
+
+    @Override
+    public RowId getRowId(int i) throws SQLException {
+        throw JadeiteConnection.unsupported("RowId");
+    }
+
+    @Override
+    public SQLXML getSQLXML(int i) throws SQLException {
+        throw JadeiteConnection.unsupported("SQLXML");
+    }
+
+    // ---- właściwości wyniku ----
+
+    @Override
+    public Statement getStatement() throws SQLException {
+        checkOpen();
+        return stmt;
+    }
+
+    @Override
+    public SQLWarning getWarnings() throws SQLException {
+        checkOpen();
+        return null;
+    }
+
+    @Override
+    public void clearWarnings() throws SQLException {
+        checkOpen();
+    }
+
+    @Override
+    public String getCursorName() throws SQLException {
+        throw JadeiteConnection.unsupported("Named cursors");
+    }
+
+    @Override
+    public void setFetchDirection(int direction) throws SQLException {
+        checkOpen();
+        if (direction != FETCH_FORWARD) {
+            throw JadeiteConnection.unsupported("Fetch directions other than FETCH_FORWARD");
+        }
+    }
+
+    @Override
+    public int getFetchDirection() throws SQLException {
+        checkOpen();
+        return FETCH_FORWARD;
+    }
+
+    @Override
+    public void setFetchSize(int rows) throws SQLException {
+        checkOpen();
+        if (rows < 0) {
+            throw new SQLException("fetch size is negative", "HY024");
+        }
+    }
+
+    @Override
+    public int getFetchSize() throws SQLException {
+        checkOpen();
+        return fetch;
+    }
+
+    @Override
+    public int getType() throws SQLException {
+        checkOpen();
+        return TYPE_FORWARD_ONLY;
+    }
+
+    @Override
+    public int getConcurrency() throws SQLException {
+        checkOpen();
+        return CONCUR_READ_ONLY;
+    }
+
+    @Override
+    public int getHoldability() throws SQLException {
+        checkOpen();
+        return HOLD_CURSORS_OVER_COMMIT;
+    }
+
+    @Override
+    public boolean rowUpdated() throws SQLException {
+        checkOpen();
+        return false;
+    }
+
+    @Override
+    public boolean rowInserted() throws SQLException {
+        checkOpen();
+        return false;
+    }
+
+    @Override
+    public boolean rowDeleted() throws SQLException {
+        checkOpen();
+        return false;
+    }
+
+    @Override
+    public <T> T unwrap(Class<T> iface) throws SQLException {
+        if (iface.isInstance(this)) {
+            return iface.cast(this);
+        }
+        throw new SQLException("not a wrapper for " + iface.getName(), "HY000");
+    }
+
+    @Override
+    public boolean isWrapperFor(Class<?> iface) {
+        return iface.isInstance(this);
+    }
+
+    private static SQLException readOnly() {
+        return JadeiteConnection.unsupported("Updatable result sets");
+    }
+
+    // ---- po nazwie kolumny i zmiany wyniku (wygenerowane) ----
+
+    @Override
+    public String getString(String label) throws SQLException {
+        return getString(findColumn(label));
+    }
+
+    @Override
+    public boolean getBoolean(String label) throws SQLException {
+        return getBoolean(findColumn(label));
+    }
+
+    @Override
+    public byte getByte(String label) throws SQLException {
+        return getByte(findColumn(label));
+    }
+
+    @Override
+    public short getShort(String label) throws SQLException {
+        return getShort(findColumn(label));
+    }
+
+    @Override
+    public int getInt(String label) throws SQLException {
+        return getInt(findColumn(label));
+    }
+
+    @Override
+    public long getLong(String label) throws SQLException {
+        return getLong(findColumn(label));
+    }
+
+    @Override
+    public float getFloat(String label) throws SQLException {
+        return getFloat(findColumn(label));
+    }
+
+    @Override
+    public double getDouble(String label) throws SQLException {
+        return getDouble(findColumn(label));
+    }
+
+    @Override
+    public BigDecimal getBigDecimal(String label) throws SQLException {
+        return getBigDecimal(findColumn(label));
+    }
+
+    @Override
+    public byte[] getBytes(String label) throws SQLException {
+        return getBytes(findColumn(label));
+    }
+
+    @Override
+    public Date getDate(String label) throws SQLException {
+        return getDate(findColumn(label));
+    }
+
+    @Override
+    public Time getTime(String label) throws SQLException {
+        return getTime(findColumn(label));
+    }
+
+    @Override
+    public Timestamp getTimestamp(String label) throws SQLException {
+        return getTimestamp(findColumn(label));
+    }
+
+    @Override
+    public InputStream getAsciiStream(String label) throws SQLException {
+        return getAsciiStream(findColumn(label));
+    }
+
+    @Override
+    public InputStream getBinaryStream(String label) throws SQLException {
+        return getBinaryStream(findColumn(label));
+    }
+
+    @Override
+    public Object getObject(String label) throws SQLException {
+        return getObject(findColumn(label));
+    }
+
+    @Override
+    public Reader getCharacterStream(String label) throws SQLException {
+        return getCharacterStream(findColumn(label));
+    }
+
+    @Override
+    public Object getObject(String label, Map<String, Class<?>> map) throws SQLException {
+        return getObject(findColumn(label), map);
+    }
+
+    @Override
+    public Ref getRef(String label) throws SQLException {
+        return getRef(findColumn(label));
+    }
+
+    @Override
+    public Blob getBlob(String label) throws SQLException {
+        return getBlob(findColumn(label));
+    }
+
+    @Override
+    public Clob getClob(String label) throws SQLException {
+        return getClob(findColumn(label));
+    }
+
+    @Override
+    public Array getArray(String label) throws SQLException {
+        return getArray(findColumn(label));
+    }
+
+    @Override
+    public Date getDate(String label, Calendar cal) throws SQLException {
+        return getDate(findColumn(label), cal);
+    }
+
+    @Override
+    public Time getTime(String label, Calendar cal) throws SQLException {
+        return getTime(findColumn(label), cal);
+    }
+
+    @Override
+    public Timestamp getTimestamp(String label, Calendar cal) throws SQLException {
+        return getTimestamp(findColumn(label), cal);
+    }
+
+    @Override
+    public URL getURL(String label) throws SQLException {
+        return getURL(findColumn(label));
+    }
+
+    @Override
+    public RowId getRowId(String label) throws SQLException {
+        return getRowId(findColumn(label));
+    }
+
+    @Override
+    public NClob getNClob(String label) throws SQLException {
+        return getNClob(findColumn(label));
+    }
+
+    @Override
+    public SQLXML getSQLXML(String label) throws SQLException {
+        return getSQLXML(findColumn(label));
+    }
+
+    @Override
+    public String getNString(String label) throws SQLException {
+        return getNString(findColumn(label));
+    }
+
+    @Override
+    public Reader getNCharacterStream(String label) throws SQLException {
+        return getNCharacterStream(findColumn(label));
+    }
+
+    @Override
+    @Deprecated
+    public BigDecimal getBigDecimal(String label, int scale) throws SQLException {
+        return getBigDecimal(findColumn(label), scale);
+    }
+
+    @Override
+    @Deprecated
+    public InputStream getUnicodeStream(String label) throws SQLException {
+        return getUnicodeStream(findColumn(label));
+    }
+
+    @Override
+    public <T> T getObject(String label, Class<T> type) throws SQLException {
+        return getObject(findColumn(label), type);
+    }
+
+    @Override
+    public void updateNull(int column) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateNull(String label) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateBoolean(int column, boolean x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateBoolean(String label, boolean x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateByte(int column, byte x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateByte(String label, byte x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateShort(int column, short x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateShort(String label, short x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateInt(int column, int x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateInt(String label, int x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateLong(int column, long x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateLong(String label, long x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateFloat(int column, float x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateFloat(String label, float x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateDouble(int column, double x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateDouble(String label, double x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateBigDecimal(int column, BigDecimal x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateBigDecimal(String label, BigDecimal x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateString(int column, String x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateString(String label, String x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateBytes(int column, byte[] x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateBytes(String label, byte[] x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateDate(int column, Date x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateDate(String label, Date x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateTime(int column, Time x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateTime(String label, Time x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateTimestamp(int column, Timestamp x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateTimestamp(String label, Timestamp x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateAsciiStream(int column, InputStream x0, int x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateAsciiStream(String label, InputStream x0, int x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateBinaryStream(int column, InputStream x0, int x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateBinaryStream(String label, InputStream x0, int x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateCharacterStream(int column, Reader x0, int x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateCharacterStream(String label, Reader x0, int x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateObject(int column, Object x0, int x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateObject(String label, Object x0, int x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateObject(int column, Object x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateObject(String label, Object x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateRef(int column, Ref x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateRef(String label, Ref x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateBlob(int column, Blob x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateBlob(String label, Blob x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateClob(int column, Clob x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateClob(String label, Clob x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateArray(int column, Array x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateArray(String label, Array x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateRowId(int column, RowId x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateRowId(String label, RowId x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateNString(int column, String x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateNString(String label, String x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateNClob(int column, NClob x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateNClob(String label, NClob x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateSQLXML(int column, SQLXML x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateSQLXML(String label, SQLXML x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateNCharacterStream(int column, Reader x0, long x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateNCharacterStream(String label, Reader x0, long x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateAsciiStream(int column, InputStream x0, long x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateAsciiStream(String label, InputStream x0, long x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateBinaryStream(int column, InputStream x0, long x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateBinaryStream(String label, InputStream x0, long x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateCharacterStream(int column, Reader x0, long x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateCharacterStream(String label, Reader x0, long x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateBlob(int column, InputStream x0, long x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateBlob(String label, InputStream x0, long x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateClob(int column, Reader x0, long x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateClob(String label, Reader x0, long x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateNClob(int column, Reader x0, long x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateNClob(String label, Reader x0, long x1) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateNCharacterStream(int column, Reader x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateNCharacterStream(String label, Reader x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateAsciiStream(int column, InputStream x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateAsciiStream(String label, InputStream x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateBinaryStream(int column, InputStream x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateBinaryStream(String label, InputStream x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateCharacterStream(int column, Reader x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateCharacterStream(String label, Reader x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateBlob(int column, InputStream x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateBlob(String label, InputStream x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateClob(int column, Reader x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateClob(String label, Reader x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateNClob(int column, Reader x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateNClob(String label, Reader x0) throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void insertRow() throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void updateRow() throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void deleteRow() throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void refreshRow() throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void cancelRowUpdates() throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void moveToInsertRow() throws SQLException {
+        throw readOnly();
+    }
+
+    @Override
+    public void moveToCurrentRow() throws SQLException {
+        throw readOnly();
+    }
+}

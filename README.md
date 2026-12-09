@@ -1,13 +1,39 @@
 # Jadeite
 
 Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
-z dostępem z Javy (JDBC). Stan: **7 z 9 faz gotowych** – tabele, indeksy, klucze obce i SQL w dialekcie PostgreSQL
-na transakcyjnym, wielowątkowym silniku z WAL i MVCC.
+z dostępem z Javy (JDBC). Stan: **8 z 9 faz gotowych**, faza 9 (JDBC) w toku – tabele, indeksy, klucze obce i SQL
+w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; podstawowy sterownik JDBC dla Javy 22+.
 
 ```bash
-cargo test --release                      # 115 testów (w tym setki symulowanych awarii)
+cargo test --release                      # 119 testów (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
+cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę natywną (cargo) i uruchamia testy JUnit
 ```
+
+| Katalog | Zawartość |
+|---|---|
+| `core/` | silnik bazy w Ruście (crate `jadeite`) |
+| `ffi/` | biblioteka natywna z API w C dla sterownika (crate `jadeite-ffi`, plik `libjadeite_native`) |
+| `jdbc/` | sterownik JDBC w Javie (Maven, Foreign Function & Memory API – bez JNI) |
+
+## Przykład: Java (JDBC)
+
+```java
+// Java 22+; JVM z flagą --enable-native-access=ALL-UNNAMED (bez niej tylko ostrzeżenie)
+try (Connection c = DriverManager.getConnection("jdbc:jadeite:./data/app.jdt;sync=normal")) {
+    c.createStatement().execute("CREATE TABLE users (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT)");
+    try (PreparedStatement p = c.prepareStatement("INSERT INTO users (name) VALUES (?)", Statement.RETURN_GENERATED_KEYS)) {
+        p.setString(1, "Ala");
+        p.executeUpdate();
+        ResultSet keys = p.getGeneratedKeys(); // RETURNING dopisany przez sterownik, jak w PostgreSQL
+    }
+    c.unwrap(JadeiteConnection.class).backupTo(Path.of("./data/kopia.jdt")); // kopia online
+}
+```
+
+Ustawienia w adresie po średnikach (jak w H2), wielkość liter w kluczach bez znaczenia: `password`, `sync` (`full`/`normal`),
+`busyTimeout` (ms), `cachePages`, `compression`. Te same klucze można podać w `Properties`. Połączenia do jednego pliku w procesie
+dzielą jedną otwartą bazę; transakcje jak w PostgreSQL (READ COMMITTED – transakcja, która tylko czyta, nie blokuje piszących).
 
 ## Przykład: SQL
 
@@ -134,12 +160,16 @@ let rows = db.query(r#"SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a
 | SQL: `generate_series` | ~26 000 000 wierszy/s |
 | SQL: LATERAL `jsonb_array_elements_text` | ~11 600 000 elementów/s |
 | SQL: SELECT przez indeks na wyrażeniu `(body->>'email')` | ~180 000 |
+| JDBC (Java 25): INSERT w 1 transakcji / SELECT po kluczu głównym | ~980 000 / ~740 000 |
 
 ## Ograniczenia obecnej wersji
 
 - SQL bez `NATURAL`/`LATERAL`, `WITH` ze zmianą danych, ramek okien `RANGE n` i `GROUPS`, `UPDATE ... FROM`, `TRUNCATE` i widoków; kluczy obcych nie można odroczyć (`DEFERRABLE`); klucz indeksu ≤ 512 B.
 - Indeksy: bez `DESC`, `NULLS FIRST/LAST`, `COLLATE`, `INCLUDE` i `CONCURRENTLY`. Indeks częściowy jest używany, gdy warunek zapytania zawiera warunek indeksu wprost (albo `x IS NOT NULL` wynika z porównania `x`); PostgreSQL dowodzi też np. `x > 10` z `x > 5`. Tylko indeks na samych kolumnach (bez `WHERE`) może być celem klucza obcego i ograniczeniem `UNIQUE`.
 - JSON: brak `jsonpath`, `json_agg`/`json_object_agg` i `ORDER BY` wewnątrz agregatu; ścieżki (`#>`, `jsonb_set`) i listy kluczy (`?|`) tylko jako literał `'{a,b}'`, bo nie ma jeszcze typu tablicowego.
+- JDBC (faza 9a): brak `DatabaseMetaData` (faza 9b), savepointów, `CallableStatement`, `ParameterMetaData`, wyników przewijanych
+  i modyfikowalnych, `Statement.cancel` i limitu czasu zapytania, sekwencji `{fn ...}`; biblioteka natywna na razie tylko dla
+  bieżącego systemu (komplet platform w fazie 9c); brak bazy w pamięci (`jdbc:jadeite:mem:`).
 - Tablic nie ma jako typu: `unnest` przyjmuje tylko `ARRAY[...]` i literał `'{...}'::typ[]`. Funkcje zwracające wiersze działają tylko w FROM (nie w liście SELECT); `generate_series` bez dat (brak `INTERVAL`); `LATERAL` przed podzapytaniem jeszcze nieobsługiwany.
 - Strefa czasowa zawsze UTC, daty tylko w formacie ISO, brak `INTERVAL`; `NUMERIC` bez `NaN` i nieskończoności. Nieobsługiwana składnia PostgreSQL daje błąd `0A000`.
 - Szyfrowanie wybiera się przy tworzeniu bazy; istniejącą można zaszyfrować tylko przez kopię (`backup_with`) i podmianę pliku. Podpis stron nie wykrywa podłożenia starszej wersji tej samej strony.
@@ -161,4 +191,8 @@ let rows = db.query(r#"SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
 7. ✅ Szyfrowanie, kompresja dużych wartości
 8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅, indeksy na wyrażeniach i częściowe ✅), wyszukiwanie pełnotekstowe i wektorowe
-9. Sterownik JDBC (Java FFM API) + natywne biblioteki w JAR dla Linux/macOS/Windows
+9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway, biblioteki dla wszystkich platform i Maven Central – w toku)
+
+## Licencja
+
+[Apache License 2.0](LICENSE).

@@ -1,0 +1,17 @@
+[package]
+name = "jadeite-ffi"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Biblioteka natywna Jadeite z API w C dla sterownika JDBC (Java FFM)"
+publish = false
+
+[lib]
+# libjadeite_native.dylib / .so / jadeite_native.dll – ładowana przez sterownik JDBC
+name = "jadeite_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jadeite = { path = "../core" }
+self_cell = "1.3.0"
+zeroize = "1.9.2"

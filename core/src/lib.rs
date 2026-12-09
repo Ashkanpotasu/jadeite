@@ -55,7 +55,7 @@ pub use btree::{Iter, MAX_KEY_SIZE, MAX_VALUE_SIZE, TreeStats};
 pub use crypto::Password;
 pub use error::{Error, Result, SqlError};
 pub use page::PAGE_SIZE;
-pub use sql::{ColumnInfo, DataType, Json, Jsonb, Numeric, Row, Rows, Value};
+pub use sql::{ColumnInfo, DataType, Json, Jsonb, Numeric, Row, Rows, StatementInfo, Value};
 
 use btree::{BTree, Root, Source};
 use pager::{Pager, Snapshot, WriteView};
@@ -234,6 +234,12 @@ impl Db {
         }
         let snap = self.pager.snapshot();
         self.sql.query(Source::Snapshot { view: snap.view(), _guard: snap }, &p, sql, params, None)
+    }
+
+    /// Opisuje instrukcję SQL bez jej wykonania: liczba parametrów, czy zwraca wiersze i czy
+    /// wymaga transakcji piszącej. Błąd składni wychodzi tutaj (z pozycją), jak przy wykonaniu.
+    pub fn describe(&self, sql: &str) -> Result<StatementInfo> {
+        self.sql.describe(sql)
     }
 
     /// Iteruje po kluczach w zakresie, rosnąco (we własnym snapshocie).
@@ -476,3 +482,13 @@ impl Transaction<'_> {
         result
     }
 }
+
+// Sterownik JDBC przekazuje połączenie (z otwartą transakcją i wynikiem zapytania) między wątkami,
+// np. przez pulę połączeń. Gdyby któryś z tych typów przestał być `Send`, kompilacja się zatrzyma.
+const _: fn() = || {
+    fn send<T: Send>() {}
+    send::<Db>();
+    send::<ReadTransaction<'static>>();
+    send::<Transaction<'static>>();
+    send::<Rows<'static>>();
+};

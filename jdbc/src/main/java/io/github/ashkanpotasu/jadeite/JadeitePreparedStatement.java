@@ -1,0 +1,535 @@
+package io.github.ashkanpotasu.jadeite;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.Reader;
+import java.io.StringWriter;
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.sql.Array;
+import java.sql.Blob;
+import java.sql.Clob;
+import java.sql.Date;
+import java.sql.NClob;
+import java.sql.ParameterMetaData;
+import java.sql.PreparedStatement;
+import java.sql.Ref;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.RowId;
+import java.sql.SQLDataException;
+import java.sql.SQLException;
+import java.sql.SQLXML;
+import java.sql.Time;
+import java.sql.Timestamp;
+import java.sql.Types;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Calendar;
+import java.util.List;
+import java.util.UUID;
+
+/** Instrukcja z parametrami {@code ?} (zamienianymi na {@code $n}); tekst jest parsowany raz i pamiętany w bazie. */
+final class JadeitePreparedStatement extends JadeiteStatement implements PreparedStatement {
+    private static final Object UNSET = new Object();
+
+    private final String sql;
+    private final String[] returning;
+    private final Object[] params;
+    private final List<Object[]> batch = new ArrayList<>();
+
+    JadeitePreparedStatement(JadeiteConnection conn, String sql, String[] returning) {
+        super(conn);
+        SqlText.Translated t = SqlText.translate(sql);
+        this.sql = t.sql();
+        this.returning = returning;
+        this.params = new Object[t.params()];
+        Arrays.fill(params, UNSET);
+    }
+
+    private byte[] encode(Object[] values) throws SQLException {
+        Wire.Writer w = new Wire.Writer().u32(values.length);
+        for (int i = 0; i < values.length; i++) {
+            if (values[i] == UNSET) {
+                throw new SQLException("No value specified for parameter " + (i + 1) + ".", "22023");
+            }
+            w.value(values[i]);
+        }
+        return w.toArray();
+    }
+
+    private void set(int i, Object v) throws SQLException {
+        checkOpen();
+        if (i < 1 || i > params.length) {
+            throw new SQLException("The column index is out of range: " + i + ", number of columns: " + params.length + ".", "22023");
+        }
+        params[i - 1] = v;
+    }
+
+    private static SQLException withText() {
+        return new SQLException("Can't use query methods that take a query string on a PreparedStatement.", "42809");
+    }
+
+    // ---- wykonanie ----
+
+    @Override
+    public ResultSet executeQuery() throws SQLException {
+        if (!run(sql, encode(params), returning)) {
+            throw noRows();
+        }
+        return getResultSet();
+    }
+
+    @Override
+    public int executeUpdate() throws SQLException {
+        return (int) Math.min(executeLargeUpdate(), Integer.MAX_VALUE);
+    }
+
+    @Override
+    public long executeLargeUpdate() throws SQLException {
+        if (run(sql, encode(params), returning)) {
+            closeResults();
+            throw unexpectedRows();
+        }
+        return getLargeUpdateCount();
+    }
+
+    @Override
+    public boolean execute() throws SQLException {
+        return run(sql, encode(params), returning);
+    }
+
+    @Override
+    public void addBatch() throws SQLException {
+        checkOpen();
+        encode(params); // brakujący parametr zgłaszamy od razu
+        batch.add(params.clone());
+    }
+
+    @Override
+    public void clearBatch() throws SQLException {
+        checkOpen();
+        batch.clear();
+    }
+
+    @Override
+    public long[] executeLargeBatch() throws SQLException {
+        checkOpen();
+        List<Object[]> todo = new ArrayList<>(batch);
+        batch.clear();
+        long[] counts = new long[todo.size()];
+        for (int i = 0; i < todo.size(); i++) {
+            try {
+                if (run(sql, encode(todo.get(i)), returning)) {
+                    closeResults();
+                    throw unexpectedRows();
+                }
+                counts[i] = getLargeUpdateCount();
+            } catch (SQLException e) {
+                throw batchFailure(e, Arrays.copyOf(counts, i));
+            }
+        }
+        return counts;
+    }
+
+    @Override
+    public void clearParameters() throws SQLException {
+        checkOpen();
+        Arrays.fill(params, UNSET);
+    }
+
+    @Override
+    public ResultSetMetaData getMetaData() throws SQLException {
+        checkOpen();
+        return null; // opis kolumn znamy dopiero po wykonaniu (JDBC dopuszcza null)
+    }
+
+    @Override
+    public ParameterMetaData getParameterMetaData() throws SQLException {
+        throw JadeiteConnection.unsupported("ParameterMetaData");
+    }
+
+    // instrukcje z tekstem SQL nie są dozwolone na PreparedStatement (wymóg JDBC)
+
+    @Override
+    public ResultSet executeQuery(String sql) throws SQLException {
+        throw withText();
+    }
+
+    @Override
+    public int executeUpdate(String sql) throws SQLException {
+        throw withText();
+    }
+
+    @Override
+    public long executeLargeUpdate(String sql) throws SQLException {
+        throw withText();
+    }
+
+    @Override
+    public boolean execute(String sql) throws SQLException {
+        throw withText();
+    }
+
+    @Override
+    public void addBatch(String sql) throws SQLException {
+        throw withText();
+    }
+
+    // ---- parametry ----
+
+    @Override
+    public void setNull(int i, int sqlType) throws SQLException {
+        set(i, null);
+    }
+
+    @Override
+    public void setNull(int i, int sqlType, String typeName) throws SQLException {
+        set(i, null);
+    }
+
+    @Override
+    public void setBoolean(int i, boolean x) throws SQLException {
+        set(i, x);
+    }
+
+    @Override
+    public void setByte(int i, byte x) throws SQLException {
+        set(i, (short) x);
+    }
+
+    @Override
+    public void setShort(int i, short x) throws SQLException {
+        set(i, x);
+    }
+
+    @Override
+    public void setInt(int i, int x) throws SQLException {
+        set(i, x);
+    }
+
+    @Override
+    public void setLong(int i, long x) throws SQLException {
+        set(i, x);
+    }
+
+    @Override
+    public void setFloat(int i, float x) throws SQLException {
+        set(i, (double) x);
+    }
+
+    @Override
+    public void setDouble(int i, double x) throws SQLException {
+        set(i, x);
+    }
+
+    @Override
+    public void setBigDecimal(int i, BigDecimal x) throws SQLException {
+        set(i, x);
+    }
+
+    @Override
+    public void setString(int i, String x) throws SQLException {
+        set(i, x);
+    }
+
+    @Override
+    public void setNString(int i, String x) throws SQLException {
+        set(i, x);
+    }
+
+    @Override
+    public void setBytes(int i, byte[] x) throws SQLException {
+        set(i, x == null ? null : x.clone());
+    }
+
+    @Override
+    public void setDate(int i, Date x) throws SQLException {
+        set(i, x == null ? null : x.toLocalDate());
+    }
+
+    @Override
+    public void setTime(int i, Time x) throws SQLException {
+        set(i, x == null ? null : LocalTime.ofNanoOfDay(Math.floorMod(x.getTime() - startOfDay(x), 86_400_000L) * 1_000_000L));
+    }
+
+    /** Północ dnia, w którym (w strefie JVM) wypada ta chwila – {@code Time.toLocalTime} gubi milisekundy. */
+    private static long startOfDay(java.util.Date d) {
+        return d.toInstant().atZone(ZoneId.systemDefault()).toLocalDate().atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
+    }
+
+    @Override
+    public void setTimestamp(int i, Timestamp x) throws SQLException {
+        set(i, x == null ? null : x.toLocalDateTime());
+    }
+
+    @Override
+    public void setDate(int i, Date x, Calendar cal) throws SQLException {
+        if (x == null || cal == null) {
+            setDate(i, x);
+            return;
+        }
+        set(i, java.time.Instant.ofEpochMilli(x.getTime()).atZone(cal.getTimeZone().toZoneId()).toLocalDate());
+    }
+
+    @Override
+    public void setTime(int i, Time x, Calendar cal) throws SQLException {
+        if (x == null || cal == null) {
+            setTime(i, x);
+            return;
+        }
+        set(i, java.time.Instant.ofEpochMilli(x.getTime()).atZone(cal.getTimeZone().toZoneId()).toLocalTime());
+    }
+
+    @Override
+    public void setTimestamp(int i, Timestamp x, Calendar cal) throws SQLException {
+        if (x == null || cal == null) {
+            setTimestamp(i, x);
+            return;
+        }
+        set(i, x.toInstant().atZone(cal.getTimeZone().toZoneId()).toLocalDateTime());
+    }
+
+    @Override
+    public void setObject(int i, Object x) throws SQLException {
+        switch (x) {
+            case null -> set(i, null);
+            case Date d -> setDate(i, d);
+            case Time t -> setTime(i, t);
+            case Timestamp t -> setTimestamp(i, t);
+            case byte[] b -> setBytes(i, b);
+            default -> {
+                new Wire.Writer().value(x); // nieobsługiwany typ – błąd już teraz, nie przy wykonaniu
+                set(i, x);
+            }
+        }
+    }
+
+    @Override
+    public void setObject(int i, Object x, int targetSqlType) throws SQLException {
+        setObject(i, x == null ? null : convert(x, targetSqlType));
+    }
+
+    @Override
+    public void setObject(int i, Object x, int targetSqlType, int scale) throws SQLException {
+        Object v = x == null ? null : convert(x, targetSqlType);
+        if (v instanceof BigDecimal d && (targetSqlType == Types.NUMERIC || targetSqlType == Types.DECIMAL)) {
+            v = d.setScale(scale, java.math.RoundingMode.HALF_UP);
+        }
+        setObject(i, v);
+    }
+
+    /** Zamiana wartości na wskazany typ SQL (jak {@code setObject(i, x, type)} w sterowniku PostgreSQL). */
+    private static Object convert(Object x, int type) throws SQLException {
+        try {
+            return switch (type) {
+                case Types.BOOLEAN, Types.BIT -> switch (x) {
+                    case Boolean b -> b;
+                    case Number n -> n.doubleValue() != 0;
+                    default -> {
+                        String s = x.toString().strip().toLowerCase(java.util.Locale.ROOT);
+                        yield switch (s) {
+                            case "1", "true", "t", "yes", "y", "on" -> true;
+                            case "0", "false", "f", "no", "n", "off" -> false;
+                            default -> throw new SQLDataException("Cannot cast to boolean: \"" + x + "\"", "22P02");
+                        };
+                    }
+                };
+                case Types.TINYINT, Types.SMALLINT -> (short) number(x).intValueExact();
+                case Types.INTEGER -> number(x).intValueExact();
+                case Types.BIGINT -> number(x).longValueExact();
+                case Types.REAL, Types.FLOAT, Types.DOUBLE -> number(x).doubleValue();
+                case Types.NUMERIC, Types.DECIMAL -> number(x);
+                case Types.CHAR, Types.VARCHAR, Types.LONGVARCHAR, Types.NCHAR, Types.NVARCHAR, Types.LONGNVARCHAR, Types.CLOB, Types.NCLOB ->
+                        x instanceof Boolean || x instanceof Number || x instanceof String || x instanceof UUID ? x.toString() : x;
+                case Types.DATE -> x instanceof String s ? LocalDate.parse(s.strip()) : x;
+                case Types.TIME -> x instanceof String s ? LocalTime.parse(s.strip()) : x;
+                case Types.TIMESTAMP -> x instanceof String s ? LocalDateTime.parse(s.strip().replace(' ', 'T')) : x;
+                case Types.TIMESTAMP_WITH_TIMEZONE -> x instanceof String s ? OffsetDateTime.parse(s.strip().replace(' ', 'T')) : x;
+                default -> x;
+            };
+        } catch (ArithmeticException | NumberFormatException | java.time.format.DateTimeParseException e) {
+            throw new SQLDataException("cannot convert \"" + x + "\" to SQL type " + type, "22003", e);
+        }
+    }
+
+    private static BigDecimal number(Object x) {
+        return switch (x) {
+            case BigDecimal d -> d;
+            case BigInteger n -> new BigDecimal(n);
+            case Double d -> new BigDecimal(Double.toString(d));
+            case Float f -> new BigDecimal(Float.toString(f));
+            case Number n -> BigDecimal.valueOf(n.longValue());
+            case Boolean b -> b ? BigDecimal.ONE : BigDecimal.ZERO;
+            default -> new BigDecimal(x.toString().strip());
+        };
+    }
+
+    // ---- strumienie (czytane w całości) ----
+
+    private static byte[] readAll(InputStream in, long length) throws SQLException {
+        try {
+            return length < 0 ? in.readAllBytes() : in.readNBytes((int) Math.min(length, Integer.MAX_VALUE));
+        } catch (IOException e) {
+            throw new SQLException("cannot read the stream", "58030", e);
+        }
+    }
+
+    private static String readAll(Reader in, long length) throws SQLException {
+        try {
+            StringWriter w = new StringWriter();
+            if (length < 0) {
+                in.transferTo(w);
+            } else {
+                char[] buf = new char[8192];
+                long left = length;
+                int n;
+                while (left > 0 && (n = in.read(buf, 0, (int) Math.min(buf.length, left))) > 0) {
+                    w.write(buf, 0, n);
+                    left -= n;
+                }
+            }
+            return w.toString();
+        } catch (IOException e) {
+            throw new SQLException("cannot read the stream", "58030", e);
+        }
+    }
+
+    @Override
+    public void setBinaryStream(int i, InputStream x, int length) throws SQLException {
+        set(i, x == null ? null : readAll(x, length));
+    }
+
+    @Override
+    public void setBinaryStream(int i, InputStream x, long length) throws SQLException {
+        set(i, x == null ? null : readAll(x, length));
+    }
+
+    @Override
+    public void setBinaryStream(int i, InputStream x) throws SQLException {
+        set(i, x == null ? null : readAll(x, -1));
+    }
+
+    @Override
+    public void setAsciiStream(int i, InputStream x, int length) throws SQLException {
+        set(i, x == null ? null : new String(readAll(x, length), StandardCharsets.US_ASCII));
+    }
+
+    @Override
+    public void setAsciiStream(int i, InputStream x, long length) throws SQLException {
+        set(i, x == null ? null : new String(readAll(x, length), StandardCharsets.US_ASCII));
+    }
+
+    @Override
+    public void setAsciiStream(int i, InputStream x) throws SQLException {
+        set(i, x == null ? null : new String(readAll(x, -1), StandardCharsets.US_ASCII));
+    }
+
+    @Override
+    @Deprecated
+    public void setUnicodeStream(int i, InputStream x, int length) throws SQLException {
+        set(i, x == null ? null : new String(readAll(x, length), StandardCharsets.UTF_8));
+    }
+
+    @Override
+    public void setCharacterStream(int i, Reader x, int length) throws SQLException {
+        set(i, x == null ? null : readAll(x, length));
+    }
+
+    @Override
+    public void setCharacterStream(int i, Reader x, long length) throws SQLException {
+        set(i, x == null ? null : readAll(x, length));
+    }
+
+    @Override
+    public void setCharacterStream(int i, Reader x) throws SQLException {
+        set(i, x == null ? null : readAll(x, -1));
+    }
+
+    @Override
+    public void setNCharacterStream(int i, Reader x, long length) throws SQLException {
+        setCharacterStream(i, x, length);
+    }
+
+    @Override
+    public void setNCharacterStream(int i, Reader x) throws SQLException {
+        setCharacterStream(i, x);
+    }
+
+    @Override
+    public void setBlob(int i, InputStream x, long length) throws SQLException {
+        setBinaryStream(i, x, length);
+    }
+
+    @Override
+    public void setBlob(int i, InputStream x) throws SQLException {
+        setBinaryStream(i, x);
+    }
+
+    @Override
+    public void setBlob(int i, Blob x) throws SQLException {
+        set(i, x == null ? null : x.getBytes(1, (int) Math.min(x.length(), Integer.MAX_VALUE)));
+    }
+
+    @Override
+    public void setClob(int i, Reader x, long length) throws SQLException {
+        setCharacterStream(i, x, length);
+    }
+
+    @Override
+    public void setClob(int i, Reader x) throws SQLException {
+        setCharacterStream(i, x);
+    }
+
+    @Override
+    public void setClob(int i, Clob x) throws SQLException {
+        set(i, x == null ? null : x.getSubString(1, (int) Math.min(x.length(), Integer.MAX_VALUE)));
+    }
+
+    @Override
+    public void setNClob(int i, Reader x, long length) throws SQLException {
+        setCharacterStream(i, x, length);
+    }
+
+    @Override
+    public void setNClob(int i, Reader x) throws SQLException {
+        setCharacterStream(i, x);
+    }
+
+    @Override
+    public void setNClob(int i, NClob x) throws SQLException {
+        setClob(i, x);
+    }
+
+    @Override
+    public void setRef(int i, Ref x) throws SQLException {
+        throw JadeiteConnection.unsupported("Ref");
+    }
+
+    @Override
+    public void setArray(int i, Array x) throws SQLException {
+        throw JadeiteConnection.unsupported("Arrays");
+    }
+
+    @Override
+    public void setURL(int i, URL x) throws SQLException {
+        throw JadeiteConnection.unsupported("URL values");
+    }
+
+    @Override
+    public void setRowId(int i, RowId x) throws SQLException {
+        throw JadeiteConnection.unsupported("RowId");
+    }
+
+    @Override
+    public void setSQLXML(int i, SQLXML x) throws SQLException {
+        throw JadeiteConnection.unsupported("SQLXML");
+    }
+}

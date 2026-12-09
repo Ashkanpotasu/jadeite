@@ -1,0 +1,355 @@
+package io.github.ashkanpotasu.jadeite;
+
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.sql.SQLDataException;
+import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLIntegrityConstraintViolationException;
+import java.sql.SQLInvalidAuthorizationSpecException;
+import java.sql.SQLNonTransientConnectionException;
+import java.sql.SQLSyntaxErrorException;
+import java.sql.SQLTransactionRollbackException;
+import java.sql.SQLTransientException;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.OffsetTime;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.UUID;
+
+/**
+ * Binarny format wymiany z biblioteką natywną (opis w {@code ffi/src/wire.rs}) i zamiana wartości
+ * na obiekty Javy i tekst jak w PostgreSQL.
+ */
+final class Wire {
+    private Wire() {}
+
+    static final long MICROS_PER_DAY = 86_400_000_000L;
+
+    // rodzaje kolumn (typy SQL) – kolejność jak w ffi/src/wire.rs
+    static final int BOOLEAN = 0, SMALLINT = 1, INTEGER = 2, BIGINT = 3, DOUBLE = 4, TEXT = 5, VARCHAR = 6, BYTEA = 7,
+            NUMERIC = 8, DATE = 9, TIME = 10, TIMESTAMP = 11, TIMESTAMPTZ = 12, UUID_TYPE = 13, JSON = 14, JSONB = 15;
+
+    /** Kolumna wyniku. {@code length} – limit VARCHAR (0 = brak), {@code precision}/{@code scale} – NUMERIC (-1 = brak), czasy: cyfry ułamka. */
+    record Column(String name, int kind, int length, int precision, int scale) {}
+
+    // ---- zapis (parametry, ustawienia) ----
+
+    /** Rosnący bufor little-endian. */
+    static final class Writer {
+        private byte[] buf = new byte[64];
+        private int len;
+
+        private void ensure(int n) {
+            if (len + n > buf.length) {
+                buf = Arrays.copyOf(buf, Math.max(buf.length * 2, len + n));
+            }
+        }
+
+        Writer u8(int v) {
+            ensure(1);
+            buf[len++] = (byte) v;
+            return this;
+        }
+
+        Writer u16(int v) {
+            ensure(2);
+            buf[len++] = (byte) v;
+            buf[len++] = (byte) (v >>> 8);
+            return this;
+        }
+
+        Writer u32(int v) {
+            ensure(4);
+            for (int i = 0; i < 4; i++) {
+                buf[len++] = (byte) (v >>> (8 * i));
+            }
+            return this;
+        }
+
+        Writer u64(long v) {
+            ensure(8);
+            for (int i = 0; i < 8; i++) {
+                buf[len++] = (byte) (v >>> (8 * i));
+            }
+            return this;
+        }
+
+        Writer bytes(byte[] b) {
+            u32(b.length);
+            ensure(b.length);
+            System.arraycopy(b, 0, buf, len, b.length);
+            len += b.length;
+            return this;
+        }
+
+        Writer str(String s) {
+            return bytes(s.getBytes(StandardCharsets.UTF_8));
+        }
+
+        /** Nadpisuje 4 bajty (np. licznik zapisany przed elementami). */
+        void putU32(int at, int v) {
+            for (int i = 0; i < 4; i++) {
+                buf[at + i] = (byte) (v >>> (8 * i));
+            }
+        }
+
+        int size() {
+            return len;
+        }
+
+        byte[] toArray() {
+            return Arrays.copyOf(buf, len);
+        }
+
+        /** Wartość parametru z obiektu Javy (typ SQL wynika z klasy, jak w sterowniku PostgreSQL). */
+        Writer value(Object o) throws SQLException {
+            switch (o) {
+                case null -> u8(0);
+                case Boolean b -> u8(1).u8(b ? 1 : 0);
+                case Byte b -> u8(2).u16(b);
+                case Short s -> u8(2).u16(s);
+                case Integer i -> u8(3).u32(i);
+                case Long l -> u8(4).u64(l);
+                case Float f -> u8(5).u64(Double.doubleToRawLongBits(f.doubleValue()));
+                case Double d -> u8(5).u64(Double.doubleToRawLongBits(d));
+                case BigDecimal d -> u8(8).str(d.toPlainString());
+                case BigInteger i -> u8(8).str(i.toString());
+                case String s -> u8(6).str(s);
+                case Character c -> u8(6).str(c.toString());
+                case byte[] b -> u8(7).bytes(b);
+                case UUID u -> u8(13).u64(Long.reverseBytes(u.getMostSignificantBits())).u64(Long.reverseBytes(u.getLeastSignificantBits()));
+                case LocalDate d -> u8(9).u32(epochDay(d));
+                case java.sql.Date d -> u8(9).u32(epochDay(d.toLocalDate()));
+                case LocalTime t -> u8(10).u64(t.toNanoOfDay() / 1000);
+                case java.sql.Time t -> u8(10).u64(t.toLocalTime().toNanoOfDay() / 1000);
+                case LocalDateTime t -> u8(11).u64(micros(t.toInstant(ZoneOffset.UTC)));
+                case java.sql.Timestamp t -> u8(11).u64(micros(t.toLocalDateTime().toInstant(ZoneOffset.UTC)));
+                case Instant t -> u8(12).u64(micros(t));
+                case OffsetDateTime t -> u8(12).u64(micros(t.toInstant()));
+                case ZonedDateTime t -> u8(12).u64(micros(t.toInstant()));
+                case java.util.Date d -> u8(12).u64(micros(d.toInstant()));
+                case OffsetTime _ -> throw new SQLFeatureNotSupportedException("time with time zone is not supported", "0A000");
+                default -> throw new SQLDataException("cannot convert " + o.getClass().getName() + " to a SQL value", "22023");
+            }
+            return this;
+        }
+
+        private static int epochDay(LocalDate d) throws SQLException {
+            long day = d.toEpochDay();
+            if (day != (int) day) {
+                throw new SQLDataException("date out of range: " + d, "22008");
+            }
+            return (int) day;
+        }
+
+        private static long micros(Instant t) throws SQLException {
+            try {
+                return Math.addExact(Math.multiplyExact(t.getEpochSecond(), 1_000_000L), t.getNano() / 1000);
+            } catch (ArithmeticException e) {
+                throw new SQLDataException("timestamp out of range: " + t, "22008");
+            }
+        }
+    }
+
+    // ---- odczyt ----
+
+    static final class Reader {
+        private final ByteBuffer b;
+
+        Reader(byte[] bytes) {
+            b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        }
+
+        int readByte() {
+            return b.get() & 0xff;
+        }
+
+        int readInt() {
+            return b.getInt();
+        }
+
+        long readLong() {
+            return b.getLong();
+        }
+
+        byte[] readBytes() {
+            byte[] out = new byte[b.getInt()];
+            b.get(out);
+            return out;
+        }
+
+        String readString() {
+            int n = b.getInt();
+            String s = new String(b.array(), b.position(), n, StandardCharsets.UTF_8);
+            b.position(b.position() + n);
+            return s;
+        }
+
+        Column readColumn() {
+            String name = readString();
+            int kind = readByte();
+            return switch (kind) {
+                case VARCHAR -> new Column(name, kind, b.getInt(), -1, -1);
+                case NUMERIC -> {
+                    int p = b.getShort() & 0xffff, s = b.getShort() & 0xffff;
+                    yield p == 0xffff ? new Column(name, kind, 0, -1, -1) : new Column(name, kind, 0, p, s);
+                }
+                case TIME, TIMESTAMP, TIMESTAMPTZ -> new Column(name, kind, 0, -1, readByte());
+                default -> new Column(name, kind, 0, -1, -1);
+            };
+        }
+
+        /** Wartość jako obiekt Javy (jak {@code getObject} w sterowniku PostgreSQL, ale z typami java.time). */
+        Object readValue() {
+            return switch (readByte()) {
+                case 0 -> null;
+                case 1 -> readByte() != 0;
+                case 2 -> b.getShort();
+                case 3 -> b.getInt();
+                case 4 -> b.getLong();
+                case 5 -> b.getDouble();
+                case 6, 14, 15 -> readString();
+                case 7 -> readBytes();
+                case 8 -> new BigDecimal(readString());
+                case 9 -> LocalDate.ofEpochDay(b.getInt());
+                case 10 -> {
+                    long us = b.getLong();
+                    // PostgreSQL dopuszcza 24:00:00, LocalTime nie; MAX nie powstanie inaczej (mikrosekundy)
+                    yield us >= MICROS_PER_DAY ? LocalTime.MAX : LocalTime.ofNanoOfDay(us * 1000);
+                }
+                case 11 -> {
+                    long us = b.getLong();
+                    yield LocalDateTime.ofEpochSecond(Math.floorDiv(us, 1_000_000L), (int) Math.floorMod(us, 1_000_000L) * 1000, ZoneOffset.UTC);
+                }
+                case 12 -> {
+                    long us = b.getLong();
+                    yield OffsetDateTime.ofInstant(Instant.ofEpochSecond(Math.floorDiv(us, 1_000_000L), Math.floorMod(us, 1_000_000L) * 1000), ZoneOffset.UTC);
+                }
+                case 13 -> new UUID(Long.reverseBytes(b.getLong()), Long.reverseBytes(b.getLong()));
+                default -> throw new IllegalStateException("unknown value type from the native library");
+            };
+        }
+
+        /** Błąd: {@code [SQLState 5 B][treść][szczegóły][pozycja i32]} jako wyjątek z podklasą wg klasy SQLState. */
+        SQLException readError() {
+            byte[] code = new byte[5];
+            b.get(code);
+            String state = new String(code, StandardCharsets.US_ASCII);
+            String message = readString();
+            int n = b.getInt(b.position());
+            String detail = null;
+            if (n == -1) {
+                b.getInt();
+            } else {
+                detail = readString();
+            }
+            int position = b.getInt();
+            return exception(state, message, detail, position);
+        }
+    }
+
+    /** Treść jak w sterowniku PostgreSQL: {@code ERROR}-podobna linia, potem szczegóły i pozycja. */
+    static SQLException exception(String state, String message, String detail, int position) {
+        StringBuilder text = new StringBuilder(message);
+        if (detail != null) {
+            text.append("\n  Detail: ").append(detail);
+        }
+        if (position > 0) {
+            text.append("\n  Position: ").append(position);
+        }
+        String m = text.toString();
+        return switch (state.substring(0, 2)) {
+            case "0A" -> new SQLFeatureNotSupportedException(m, state);
+            case "08" -> new SQLNonTransientConnectionException(m, state);
+            case "22" -> new SQLDataException(m, state);
+            case "23" -> new SQLIntegrityConstraintViolationException(m, state);
+            case "28" -> new SQLInvalidAuthorizationSpecException(m, state);
+            case "40" -> new SQLTransactionRollbackException(m, state);
+            case "42" -> new SQLSyntaxErrorException(m, state);
+            case "55" -> state.equals("55P03") ? new SQLTransientException(m, state) : new SQLException(m, state);
+            default -> new SQLException(m, state);
+        };
+    }
+
+    // ---- tekst jak w PostgreSQL (getString) ----
+
+    static String text(Object v) {
+        return switch (v) {
+            case null -> null;
+            case String s -> s;
+            case Boolean b -> b ? "t" : "f"; // jak sterownik PostgreSQL (tekst z serwera)
+            case Double d -> doubleText(d);
+            case BigDecimal d -> d.toPlainString();
+            case byte[] b -> "\\x" + HexFormat.of().formatHex(b);
+            case LocalDate d -> dateText(d);
+            case LocalTime t -> timeText(t);
+            case LocalDateTime t -> dateText(t.toLocalDate()) + " " + timeText(t.toLocalTime());
+            case OffsetDateTime t -> dateText(t.toLocalDate()) + " " + timeText(t.toLocalTime()) + "+00";
+            default -> v.toString();
+        };
+    }
+
+    private static String dateText(LocalDate d) {
+        return String.format("%04d-%02d-%02d", d.getYear(), d.getMonthValue(), d.getDayOfMonth());
+    }
+
+    private static String timeText(LocalTime t) {
+        if (t.equals(LocalTime.MAX)) {
+            return "24:00:00";
+        }
+        String s = String.format("%02d:%02d:%02d", t.getHour(), t.getMinute(), t.getSecond());
+        int us = t.getNano() / 1000;
+        if (us != 0) {
+            String frac = String.format("%06d", us).replaceAll("0+$", "");
+            s += "." + frac;
+        }
+        return s;
+    }
+
+    /** Najkrótszy zapis, który wraca do tej samej liczby; wykładnik poza -4..14 (jak {@code float8out}). */
+    static String doubleText(double d) {
+        if (Double.isNaN(d)) {
+            return "NaN";
+        }
+        if (Double.isInfinite(d)) {
+            return d > 0 ? "Infinity" : "-Infinity";
+        }
+        if (d == 0) {
+            return 1 / d < 0 ? "-0" : "0";
+        }
+        // Double.toString daje najkrótsze cyfry (od Javy 19); przerabiamy je na układ PostgreSQL
+        BigDecimal exact = new BigDecimal(Double.toString(Math.abs(d))).stripTrailingZeros();
+        if (exact.precision() == 2) {
+            // Double.toString daje co najmniej 2 cyfry (4.9E-324), a czasem wystarcza jedna (5e-324)
+            BigDecimal one = exact.round(new java.math.MathContext(1, java.math.RoundingMode.HALF_EVEN));
+            if (Double.parseDouble(one.toString()) == Math.abs(d)) {
+                exact = one.stripTrailingZeros();
+            }
+        }
+        String digits = exact.unscaledValue().toString();
+        int exp = digits.length() - exact.scale() - 1; // wykładnik pierwszej cyfry
+        StringBuilder out = new StringBuilder(d < 0 ? "-" : "");
+        if (exp < -4 || exp >= 15) {
+            out.append(digits.charAt(0));
+            if (digits.length() > 1) {
+                out.append('.').append(digits, 1, digits.length());
+            }
+            out.append(exp < 0 ? "e-" : "e+");
+            int e = Math.abs(exp);
+            out.append(e < 10 ? "0" : "").append(e);
+        } else {
+            out.append(exact.toPlainString());
+        }
+        return out.toString();
+    }
+}

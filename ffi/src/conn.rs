@@ -1,0 +1,326 @@
+//! Połączenie JDBC po stronie Rusta: tryb autocommit, transakcje, izolacja, tylko do odczytu.
+//!
+//! Zachowanie jak w PostgreSQL przy domyślnym READ COMMITTED: w transakcji (`setAutoCommit(false)`)
+//! każdy odczyt bierze świeży snapshot, a transakcja pisząca zaczyna się dopiero przy pierwszej
+//! zmianie danych (pisarz jest jeden, więc transakcja, która tylko czyta, nikogo nie blokuje).
+//! SERIALIZABLE i REPEATABLE READ: pisarz od pierwszej instrukcji (jeden pisarz naraz = pełna
+//! serializowalność), a w transakcji tylko do odczytu – jeden snapshot na całą transakcję.
+//! Po błędzie w transakcji kolejne instrukcje dają 25P02 aż do `rollback`, jak w PostgreSQL.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use jadeite::{ColumnInfo, Db, Error, Options, ReadTransaction, Row, Rows, SyncMode, Transaction, Value};
+use self_cell::self_cell;
+use zeroize::Zeroizing;
+
+use crate::wire::{In, sql_error};
+
+type Tx<'a> = Option<Transaction<'a>>;
+type RowsOf<'a> = Rows<'a>;
+
+self_cell!(
+    /// Transakcja pisząca razem z bazą, od której pożycza (`Transaction<'db>` pożycza `&Db`).
+    struct Writer {
+        owner: Arc<Db>,
+        #[not_covariant]
+        dependent: Tx,
+    }
+);
+
+self_cell!(
+    /// Snapshot transakcji tylko do odczytu (REPEATABLE READ / SERIALIZABLE).
+    struct Reader {
+        owner: Arc<Db>,
+        #[not_covariant]
+        dependent: ReadTransaction,
+    }
+);
+
+self_cell!(
+    /// Wynik czytany na bieżąco z własnego snapshotu bazy.
+    pub struct Streaming {
+        owner: Arc<Db>,
+        #[not_covariant]
+        dependent: RowsOf,
+    }
+);
+
+/// Otwarty wynik zapytania.
+pub enum Cursor {
+    Streaming(Streaming),
+    /// Wynik policzony od razu (w transakcji piszącej albo zmiana z RETURNING).
+    Ready(Rows<'static>),
+    /// Wynik z transakcji tylko do odczytu, zebrany w całości.
+    Buffered(std::vec::IntoIter<Row>),
+}
+
+impl Cursor {
+    pub fn next_row(&mut self) -> Option<Result<Row, Error>> {
+        match self {
+            Cursor::Streaming(s) => s.with_dependent_mut(|_, rows| rows.next()),
+            Cursor::Ready(rows) => rows.next(),
+            Cursor::Buffered(rows) => rows.next().map(Ok),
+        }
+    }
+}
+
+/// Wynik wykonania instrukcji.
+pub enum Outcome {
+    Count(u64),
+    Rows(Vec<ColumnInfo>, Cursor),
+}
+
+/// Poziom izolacji (`Connection.setTransactionIsolation`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Isolation {
+    /// Także READ UNCOMMITTED – PostgreSQL traktuje go tak samo.
+    ReadCommitted,
+    /// Także REPEATABLE READ.
+    Serializable,
+}
+
+pub struct Conn {
+    db: Arc<Db>,
+    autocommit: bool,
+    read_only: bool,
+    isolation: Isolation,
+    writer: Option<Writer>,
+    reader: Option<Reader>,
+    /// Błąd w transakcji – czekamy na rollback.
+    failed: bool,
+}
+
+impl Conn {
+    pub fn new(db: Arc<Db>) -> Conn {
+        Conn { db, autocommit: true, read_only: false, isolation: Isolation::ReadCommitted, writer: None, reader: None, failed: false }
+    }
+
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
+    /// Baza dla długich operacji (kopia zapasowa) wykonywanych bez blokady połączenia.
+    pub fn db_arc(&self) -> Arc<Db> {
+        self.db.clone()
+    }
+
+    /// Czy trwa transakcja (jest pisarz, snapshot albo błąd czekający na rollback).
+    pub fn in_transaction(&self) -> bool {
+        self.writer.is_some() || self.reader.is_some() || self.failed
+    }
+
+    pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Outcome, Error> {
+        if self.failed {
+            return Err(sql_error("25P02", "current transaction is aborted, commands ignored until end of transaction block"));
+        }
+        let result = self.run(sql, params);
+        if result.is_err() && !self.autocommit {
+            self.failed = true;
+            self.end();
+        }
+        result
+    }
+
+    fn run(&mut self, sql: &str, params: &[Value]) -> Result<Outcome, Error> {
+        let info = self.db.describe(sql)?;
+        if let Some(w) = &mut self.writer {
+            return w.with_dependent_mut(|_, tx| {
+                let tx = tx.as_mut().ok_or(Error::TransactionAborted)?;
+                if info.returns_rows {
+                    let rows = tx.query(sql, params)?;
+                    Ok(Outcome::Rows(rows.columns().to_vec(), Cursor::Ready(rows)))
+                } else {
+                    Ok(Outcome::Count(tx.execute(sql, params)?))
+                }
+            });
+        }
+        if info.writes && self.read_only {
+            let verb = sql.split_whitespace().next().unwrap_or("").to_uppercase();
+            return Err(sql_error("25006", format!("cannot execute {verb} in a read-only transaction")));
+        }
+        if let Some(r) = &self.reader {
+            return r.with_dependent(|_, r| buffered(r.query(sql, params)?));
+        }
+        if !self.autocommit && self.isolation == Isolation::Serializable {
+            if self.read_only {
+                let reader = Reader::new(self.db.clone(), |db| db.read());
+                let result = reader.with_dependent(|_, r| buffered(r.query(sql, params)?));
+                self.reader = Some(reader);
+                return result;
+            }
+            self.begin()?;
+            return self.run(sql, params);
+        }
+        if !self.autocommit && info.writes {
+            self.begin()?;
+            return self.run(sql, params);
+        }
+        if info.returns_rows {
+            // także zmiana z RETURNING w autocommit: `Db::query` wykonuje ją od razu jako osobną transakcję
+            let rows = Streaming::try_new(self.db.clone(), |db| db.query(sql, params))?;
+            let columns = rows.with_dependent(|_, r| r.columns().to_vec());
+            return Ok(Outcome::Rows(columns, Cursor::Streaming(rows)));
+        }
+        Ok(Outcome::Count(self.db.execute(sql, params)?))
+    }
+
+    fn begin(&mut self) -> Result<(), Error> {
+        let writer = Writer::try_new(self.db.clone(), |db| db.begin().map(Some))?;
+        self.writer = Some(writer);
+        Ok(())
+    }
+
+    /// Kończy transakcję bez zatwierdzania.
+    fn end(&mut self) {
+        self.writer = None; // Drop transakcji = rollback
+        self.reader = None;
+    }
+
+    pub fn commit(&mut self) -> Result<(), Error> {
+        if self.failed {
+            self.failed = false;
+            self.end();
+            return Err(sql_error("25P02", "the transaction was aborted after an earlier error and has been rolled back"));
+        }
+        self.reader = None;
+        match self.writer.take() {
+            Some(mut w) => w.with_dependent_mut(|_, tx| tx.take().map_or(Ok(()), Transaction::commit)),
+            None => Ok(()),
+        }
+    }
+
+    pub fn rollback(&mut self) {
+        self.failed = false;
+        self.end();
+    }
+
+    /// `setAutoCommit`: włączenie w trakcie transakcji ją zatwierdza (wymóg JDBC).
+    pub fn set_autocommit(&mut self, on: bool) -> Result<(), Error> {
+        if on && !self.autocommit {
+            self.commit()?;
+        }
+        self.autocommit = on;
+        Ok(())
+    }
+
+    pub fn set_read_only(&mut self, on: bool) -> Result<(), Error> {
+        if on != self.read_only && self.in_transaction() {
+            return Err(sql_error("25001", "cannot change the read-only mode in the middle of a transaction"));
+        }
+        self.read_only = on;
+        Ok(())
+    }
+
+    pub fn set_isolation(&mut self, level: Isolation) -> Result<(), Error> {
+        if level != self.isolation && self.in_transaction() {
+            return Err(sql_error("25001", "cannot change the isolation level in the middle of a transaction"));
+        }
+        self.isolation = level;
+        Ok(())
+    }
+}
+
+fn buffered(rows: Rows<'_>) -> Result<Outcome, Error> {
+    let columns = rows.columns().to_vec();
+    let rows = rows.collect::<Result<Vec<_>, _>>()?;
+    Ok(Outcome::Rows(columns, Cursor::Buffered(rows.into_iter())))
+}
+
+/// Ustawienia połączenia z adresu JDBC i `Properties` (klucze sprawdza sterownik w Javie).
+pub struct Settings {
+    pub options: Options,
+    password: Option<Zeroizing<String>>,
+}
+
+impl Settings {
+    /// `[n u32][n × (klucz, wartość)]`.
+    pub fn decode(buf: &[u8]) -> Result<Settings, Error> {
+        let mut r = In::new(buf);
+        let mut options = Options::default();
+        let mut password = None;
+        for _ in 0..r.u32()? {
+            let (key, value) = (r.str()?, r.str()?);
+            let bad = || sql_error("22023", format!("invalid value for connection property {key}: \"{value}\""));
+            match key {
+                "password" if !value.is_empty() => password = Some(Zeroizing::new(value.to_string())),
+                "password" => password = None,
+                "cachePages" => options.cache_pages = value.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?,
+                "sync" => {
+                    options.sync = match value.to_ascii_lowercase().as_str() {
+                        "full" => SyncMode::Full,
+                        "normal" => SyncMode::Normal,
+                        _ => return Err(bad()),
+                    }
+                }
+                "busyTimeout" => options.busy_timeout = Duration::from_millis(value.parse().map_err(|_| bad())?),
+                "compression" => options.compression = value.parse().map_err(|_| bad())?,
+                _ => return Err(sql_error("22023", format!("unknown connection property {key}"))),
+            }
+        }
+        if !r.is_empty() {
+            return Err(sql_error("08P01", "invalid message from the JDBC driver: trailing bytes"));
+        }
+        options.password = password.as_ref().map(|p| p.as_str().into());
+        Ok(Settings { options, password })
+    }
+}
+
+/// Bazy otwarte w tym procesie: wiele połączeń do jednego pliku dzieli jedną instancję `Db`
+/// (plik jest zablokowany na wyłączność, drugie `Db::open` dałoby `Locked`).
+struct Open {
+    db: Weak<Db>,
+    password: Option<Zeroizing<String>>,
+}
+
+static OPEN: Mutex<Option<HashMap<PathBuf, Open>>> = Mutex::new(None);
+
+/// Ścieżka jako klucz rejestru: bezwzględna, bez `..` i dowiązań (plik może jeszcze nie istnieć).
+fn key(path: &Path) -> Result<PathBuf, Error> {
+    if let Ok(p) = path.canonicalize() {
+        return Ok(p);
+    }
+    let name = path.file_name().ok_or_else(|| sql_error("08001", format!("invalid database path: {}", path.display())))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.canonicalize()?,
+        _ => std::env::current_dir()?,
+    };
+    Ok(parent.join(name))
+}
+
+pub fn open(path: &Path, settings: Settings) -> Result<Arc<Db>, Error> {
+    let key = key(path)?;
+    let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    let open = open.get_or_insert_with(HashMap::new);
+    if let Some(o) = open.get(&key)
+        && let Some(db) = o.db.upgrade()
+    {
+        // to samo hasło co przy pierwszym otwarciu (inaczej każdy w procesie by je ominął)
+        let same = o.password.as_ref().map(|p| p.as_bytes()) == settings.password.as_ref().map(|p| p.as_bytes());
+        return if same { Ok(db) } else { Err(Error::WrongPassword) };
+    }
+    let db = Arc::new(Db::open_with(&key, settings.options)?);
+    open.retain(|_, o| o.db.strong_count() > 0);
+    open.insert(key, Open { db: Arc::downgrade(&db), password: settings.password });
+    Ok(db)
+}
+
+/// Porzuca odwołanie do bazy pod blokadą rejestru: gdy to ostatnie, `Db` zamyka plik, zanim
+/// ktokolwiek spróbuje go otworzyć od nowa (inaczej mógłby trafić na jeszcze zablokowany plik).
+pub fn release<T>(holder: T) {
+    let _open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    drop(holder);
+}
+
+/// Zmienia hasło bazy i to zapamiętane w rejestrze (następne połączenia podają już nowe).
+pub fn change_password(db: &Arc<Db>, new: &str) -> Result<(), Error> {
+    let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    db.change_password(new)?;
+    let entry = open.as_mut().and_then(|o| o.values_mut().find(|o| std::ptr::eq(o.db.as_ptr(), Arc::as_ptr(db))));
+    if let Some(o) = entry {
+        o.password = Some(Zeroizing::new(new.to_string()));
+    }
+    Ok(())
+}

@@ -1,0 +1,483 @@
+//! Biblioteka natywna dla sterownika JDBC: API w C wywoływane z Javy przez Foreign Function & Memory API.
+//!
+//! Każda funkcja `jd_*` (poza `jd_protocol` i `jd_free`) zwraca bufor odpowiedzi zaalokowany tutaj:
+//! bajt `0` + treść albo bajt `1` + błąd (układ w [`wire`]). Java czyta go i oddaje przez [`jd_free`].
+//! Połączenia i wyniki to uchwyty liczbowe z tabeli (nie wskaźniki), więc pomyłka po stronie Javy
+//! (np. podwójne zamknięcie) daje błąd, a nie uszkodzenie pamięci. Panika jest łapana i zamieniana
+//! w błąd `XX000` – nie może przejść przez granicę z Javą.
+
+mod conn;
+mod wire;
+
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use jadeite::{BackupOptions, Encryption, Error};
+
+use conn::{Conn, Cursor, Isolation, Outcome, Settings};
+use wire::{In, Out, sql_error};
+
+/// Wersja protokołu między tą biblioteką a `Native.java`; sterownik odmawia pracy przy niezgodności.
+pub const PROTOCOL: u32 = 1;
+
+/// Gdy porcja wierszy przekroczy tyle bajtów, wysyłamy ją wcześniej (duże wartości).
+const BATCH_BYTES: usize = 1 << 20;
+
+enum Handle {
+    Conn(Arc<Mutex<Conn>>),
+    Cursor(Arc<Mutex<Cursor>>),
+}
+
+static HANDLES: Mutex<Option<HashMap<u64, Handle>>> = Mutex::new(None);
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+fn handles() -> MutexGuard<'static, Option<HashMap<u64, Handle>>> {
+    HANDLES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn register(h: Handle) -> u64 {
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    handles().get_or_insert_with(HashMap::new).insert(id, h);
+    id
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn conn(id: u64) -> Result<Arc<Mutex<Conn>>, Error> {
+    match handles().as_ref().and_then(|h| h.get(&id)) {
+        Some(Handle::Conn(c)) => Ok(c.clone()),
+        _ => Err(sql_error("08003", "the connection is closed")),
+    }
+}
+
+fn cursor(id: u64) -> Result<Arc<Mutex<Cursor>>, Error> {
+    match handles().as_ref().and_then(|h| h.get(&id)) {
+        Some(Handle::Cursor(c)) => Ok(c.clone()),
+        _ => Err(sql_error("24000", "the result set is closed")),
+    }
+}
+
+/// Usuwa uchwyt; to, co trzymał, jest porzucane pod blokadą rejestru baz ([`conn::release`]).
+fn close(id: u64) {
+    let removed = handles().as_mut().and_then(|h| h.remove(&id));
+    match removed {
+        Some(Handle::Conn(c)) => {
+            drop(lock(&c)); // poczekaj, aż skończy się trwające wywołanie
+            conn::release(c);
+        }
+        Some(Handle::Cursor(c)) => {
+            drop(lock(&c));
+            conn::release(c);
+        }
+        None => {}
+    }
+}
+
+/// Bajty od Javy. `len == 0` może przyjść z dowolnym wskaźnikiem (także null).
+///
+/// # Safety
+/// `ptr` musi wskazywać `len` bajtów ważnych przez czas wywołania.
+unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if len == 0 || ptr.is_null() {
+        return &[];
+    }
+    // SAFETY: wołający (Java) przekazuje segment pamięci o tej długości, żywy do końca wywołania
+    unsafe { std::slice::from_raw_parts(ptr, len) }
+}
+
+unsafe fn text<'a>(ptr: *const u8, len: usize) -> Result<&'a str, Error> {
+    // SAFETY: jak w `bytes`
+    std::str::from_utf8(unsafe { bytes(ptr, len) }).map_err(|_| sql_error("08P01", "invalid message from the JDBC driver: text is not UTF-8"))
+}
+
+/// Buduje odpowiedź, łapiąc błędy i panikę. Długość bufora trafia do `*out_len`.
+fn reply(out_len: *mut usize, f: impl FnOnce(&mut Out) -> Result<(), Error>) -> *mut u8 {
+    let mut out = Out(vec![0]);
+    let failure = match catch_unwind(AssertUnwindSafe(|| f(&mut out))) {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e),
+        Err(_) => Some(sql_error("XX000", "internal error in the Jadeite native library")),
+    };
+    if let Some(e) = failure {
+        out = Out(vec![1]);
+        out.error(&e);
+    }
+    let buf = out.0.into_boxed_slice();
+    if !out_len.is_null() {
+        // SAFETY: Java przekazuje wskaźnik na zmienną `size_t`
+        unsafe { *out_len = buf.len() };
+    }
+    Box::into_raw(buf).cast::<u8>()
+}
+
+/// Wiersze z wyniku do bufora: `[n u32][wiersze][jest dalej u8]`. Zwraca, czy wynik się skończył.
+fn fetch_into(out: &mut Out, cursor: &mut Cursor, max: u32) -> Result<bool, Error> {
+    let count_at = out.0.len();
+    out.u32(0);
+    let start = out.0.len();
+    let mut n = 0u32;
+    let mut done = false;
+    while n < max.max(1) && out.0.len() - start < BATCH_BYTES {
+        match cursor.next_row() {
+            Some(row) => {
+                row?.values().iter().for_each(|v| out.value(v));
+                n += 1;
+            }
+            None => {
+                done = true;
+                break;
+            }
+        }
+    }
+    out.0[count_at..count_at + 4].copy_from_slice(&n.to_le_bytes());
+    out.u8(u8::from(!done));
+    Ok(done)
+}
+
+/// Wersja protokołu ([`PROTOCOL`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn jd_protocol() -> u32 {
+    PROTOCOL
+}
+
+/// Zwalnia bufor odpowiedzi.
+///
+/// # Safety
+/// `ptr` i `len` muszą pochodzić z odpowiedzi tej biblioteki, każda zwolniona raz.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_free(ptr: *mut u8, len: usize) {
+    if !ptr.is_null() {
+        // SAFETY: bufor powstał w `reply` jako `Box<[u8]>` o tej długości
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
+    }
+}
+
+/// Otwiera połączenie. Odpowiedź: `[uchwyt u64]`.
+///
+/// # Safety
+/// Wskaźniki z długościami opisują bufory ważne przez czas wywołania; `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_open(path: *const u8, path_len: usize, settings: *const u8, settings_len: usize, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |out| {
+        // SAFETY: jak w opisie funkcji
+        let path = unsafe { text(path, path_len)? };
+        let settings = Settings::decode(unsafe { bytes(settings, settings_len) })?;
+        if path.is_empty() {
+            return Err(sql_error("08001", "the JDBC URL has no database path (expected jdbc:jadeite:<path>)"));
+        }
+        let db = conn::open(Path::new(path), settings)?;
+        out.u64(register(Handle::Conn(Arc::new(Mutex::new(Conn::new(db))))));
+        Ok(())
+    })
+}
+
+/// Zamyka połączenie (trwająca transakcja jest wycofana). Zamknięte wcześniej – bez błędu.
+///
+/// # Safety
+/// `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_close(conn: u64, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |_| {
+        close(conn);
+        Ok(())
+    })
+}
+
+/// Wykonuje instrukcję. `params` = `[n u32][wartości]`. Odpowiedź: `[0][liczba wierszy u64]`
+/// albo `[1][uchwyt wyniku u64, 0 = cały w odpowiedzi][n u32][kolumny][pierwsza porcja wierszy]`.
+///
+/// # Safety
+/// Wskaźniki z długościami opisują bufory ważne przez czas wywołania; `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_execute(
+    conn: u64,
+    sql: *const u8,
+    sql_len: usize,
+    params: *const u8,
+    params_len: usize,
+    fetch: u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    reply(out_len, |out| {
+        // SAFETY: jak w opisie funkcji
+        let sql = unsafe { text(sql, sql_len)? };
+        let params = In::new(unsafe { bytes(params, params_len) }).values()?;
+        let c = self::conn(conn)?;
+        let outcome = lock(&c).execute(sql, &params)?;
+        match outcome {
+            Outcome::Count(n) => {
+                out.u8(0);
+                out.u64(n);
+            }
+            Outcome::Rows(columns, mut cursor) => {
+                out.u8(1);
+                let id_at = out.0.len();
+                out.u64(0);
+                out.u32(columns.len() as u32);
+                columns.iter().for_each(|c| out.column(c));
+                let done = fetch_into(out, &mut cursor, fetch);
+                if matches!(done, Ok(false)) {
+                    let id = register(Handle::Cursor(Arc::new(Mutex::new(cursor))));
+                    out.0[id_at..id_at + 8].copy_from_slice(&id.to_le_bytes());
+                } else {
+                    conn::release(cursor);
+                }
+                done?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Następna porcja wierszy: `[n u32][wiersze][jest dalej u8]`. Skończony albo błędny wynik
+/// jest zamykany.
+///
+/// # Safety
+/// `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_fetch(cursor: u64, fetch: u32, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |out| {
+        let c = self::cursor(cursor)?;
+        let done = fetch_into(out, &mut lock(&c), fetch);
+        if !matches!(done, Ok(false)) {
+            close(cursor);
+        }
+        done.map(drop)
+    })
+}
+
+/// Zamyka wynik (zwalnia jego snapshot). Zamknięty wcześniej – bez błędu.
+///
+/// # Safety
+/// `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_cursor_close(cursor: u64, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |_| {
+        close(cursor);
+        Ok(())
+    })
+}
+
+/// Liczba parametrów `$n` instrukcji: `[n u32]`.
+///
+/// # Safety
+/// Wskaźniki z długościami opisują bufory ważne przez czas wywołania; `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_describe(conn: u64, sql: *const u8, sql_len: usize, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |out| {
+        // SAFETY: jak w opisie funkcji
+        let sql = unsafe { text(sql, sql_len)? };
+        let c = self::conn(conn)?;
+        let info = lock(&c).db().describe(sql)?;
+        out.u32(info.params as u32);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_commit(conn: u64, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |_| {
+        let c = self::conn(conn)?;
+        lock(&c).commit()
+    })
+}
+
+/// # Safety
+/// `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_rollback(conn: u64, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |_| {
+        let c = self::conn(conn)?;
+        lock(&c).rollback();
+        Ok(())
+    })
+}
+
+/// Ustawienie połączenia: `1` autocommit, `2` tylko do odczytu (wartość 0/1),
+/// `3` izolacja (0 = READ COMMITTED, 1 = SERIALIZABLE).
+///
+/// # Safety
+/// `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_set(conn: u64, what: u32, value: u32, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |_| {
+        let c = self::conn(conn)?;
+        let mut c = lock(&c);
+        match (what, value) {
+            (1, v) => c.set_autocommit(v != 0),
+            (2, v) => c.set_read_only(v != 0),
+            (3, 0) => c.set_isolation(Isolation::ReadCommitted),
+            (3, 1) => c.set_isolation(Isolation::Serializable),
+            _ => Err(sql_error("08P01", format!("invalid message from the JDBC driver: setting {what} = {value}"))),
+        }
+    })
+}
+
+/// Kopia zapasowa online. `mode`: 0 = to samo szyfrowanie, 1 = bez szyfrowania, 2 = nowe hasło.
+///
+/// # Safety
+/// Wskaźniki z długościami opisują bufory ważne przez czas wywołania; `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_backup(
+    conn: u64,
+    path: *const u8,
+    path_len: usize,
+    mode: u32,
+    password: *const u8,
+    password_len: usize,
+    out_len: *mut usize,
+) -> *mut u8 {
+    reply(out_len, |_| {
+        // SAFETY: jak w opisie funkcji
+        let path = unsafe { text(path, path_len)? };
+        let encryption = match mode {
+            0 => Encryption::Same,
+            1 => Encryption::None,
+            2 => Encryption::Password(unsafe { text(password, password_len)? }.into()),
+            _ => return Err(sql_error("08P01", "invalid message from the JDBC driver: backup mode")),
+        };
+        let c = self::conn(conn)?;
+        let db = lock(&c).db_arc();
+        db.backup_with(path, BackupOptions { encryption })
+    })
+}
+
+/// Zmiana hasła zaszyfrowanej bazy.
+///
+/// # Safety
+/// Wskaźniki z długościami opisują bufory ważne przez czas wywołania; `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_change_password(conn: u64, password: *const u8, password_len: usize, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |_| {
+        // SAFETY: jak w opisie funkcji
+        let password = unsafe { text(password, password_len)? };
+        let c = self::conn(conn)?;
+        let db = lock(&c).db_arc();
+        conn::change_password(&db, password)
+    })
+}
+
+/// Przepisanie WAL do pliku bazy.
+///
+/// # Safety
+/// `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_checkpoint(conn: u64, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |_| {
+        let c = self::conn(conn)?;
+        let db = lock(&c).db_arc();
+        db.checkpoint()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wywołanie przez C API jak z Javy: `Ok(treść)` albo `Err(SQLState)`.
+    fn call(f: impl FnOnce(*mut usize) -> *mut u8) -> Result<Vec<u8>, String> {
+        let mut len = 0usize;
+        let ptr = f(&mut len);
+        // SAFETY: bufor z `reply` o długości `len`, zwalniany raz
+        let reply = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+        unsafe { jd_free(ptr, len) };
+        match reply[0] {
+            0 => Ok(reply[1..].to_vec()),
+            _ => Err(String::from_utf8(reply[1..6].to_vec()).unwrap()),
+        }
+    }
+
+    fn open(path: &Path, settings: &[(&str, &str)]) -> Result<u64, String> {
+        let mut s = Out::default();
+        s.u32(settings.len() as u32);
+        for (k, v) in settings {
+            s.str(k);
+            s.str(v);
+        }
+        let p = path.to_str().unwrap();
+        // SAFETY: bufory żyją do końca wywołania
+        call(|len| unsafe { jd_open(p.as_ptr(), p.len(), s.0.as_ptr(), s.0.len(), len) }).map(|b| u64::from_le_bytes(b[..8].try_into().unwrap()))
+    }
+
+    fn execute(conn: u64, sql: &str, params: &[u8], fetch: u32) -> Result<Vec<u8>, String> {
+        // SAFETY: bufory żyją do końca wywołania
+        call(|len| unsafe { jd_execute(conn, sql.as_ptr(), sql.len(), params.as_ptr(), params.len(), fetch, len) })
+    }
+
+    const NO_PARAMS: &[u8] = &[0, 0, 0, 0];
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("jadeite-ffi-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("t.jdt")
+    }
+
+    #[test]
+    fn misuse_gives_errors_not_crashes() {
+        let path = temp("misuse");
+        let c = open(&path, &[]).unwrap();
+        assert_eq!(execute(c, "CREATE TABLE t (id INT PRIMARY KEY)", NO_PARAMS, 10).unwrap(), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        execute(c, "INSERT INTO t SELECT g FROM generate_series(1, 100) g", NO_PARAMS, 10).unwrap();
+        // wynik nie zmieścił się w pierwszej porcji – jest uchwyt
+        let rows = execute(c, "SELECT id FROM t", NO_PARAMS, 10).unwrap();
+        let cursor = u64::from_le_bytes(rows[1..9].try_into().unwrap());
+        assert_ne!(cursor, 0);
+        // SAFETY: tylko `out_len` jest wskaźnikiem
+        assert!(call(|len| unsafe { jd_fetch(cursor, 1000, len) }).is_ok());
+        assert_eq!(call(|len| unsafe { jd_fetch(cursor, 10, len) }), Err("24000".into())); // skończony = zamknięty
+        assert!(call(|len| unsafe { jd_cursor_close(cursor, len) }).is_ok()); // drugi raz bez błędu
+        assert_eq!(call(|len| unsafe { jd_fetch(u64::MAX, 10, len) }), Err("24000".into()));
+        // zepsute bufory od Javy
+        assert_eq!(execute(c, "SELECT 1", &[], 10), Err("08P01".into()));
+        assert_eq!(execute(c, "SELECT $1", &[1, 0, 0, 0, 99], 10), Err("08P01".into()));
+        assert_eq!(execute(c, "SELECT $1", &[1, 0, 0, 0], 10), Err("08P01".into()));
+        let bad = [0xff, 0xfe];
+        assert_eq!(call(|len| unsafe { jd_execute(c, bad.as_ptr(), 2, NO_PARAMS.as_ptr(), 4, 10, len) }), Err("08P01".into()));
+        assert_eq!(call(|len| unsafe { jd_set(c, 9, 9, len) }), Err("08P01".into()));
+        assert_eq!(call(|len| unsafe { jd_set(c, 3, 7, len) }), Err("08P01".into()));
+        // uchwyt połączenia użyty jako wynik i odwrotnie
+        assert_eq!(call(|len| unsafe { jd_fetch(c, 10, len) }), Err("24000".into()));
+        assert_eq!(execute(cursor, "SELECT 1", NO_PARAMS, 10), Err("08003".into()));
+        assert!(call(|len| unsafe { jd_close(c, len) }).is_ok());
+        assert!(call(|len| unsafe { jd_close(c, len) }).is_ok());
+        assert_eq!(execute(c, "SELECT 1", NO_PARAMS, 10), Err("08003".into()));
+        assert_eq!(open(Path::new(""), &[]), Err("08001".into()));
+        assert_eq!(open(&path, &[("cachePages", "0")]), Err("22023".into()));
+        assert_eq!(open(&path, &[("color", "red")]), Err("22023".into()));
+    }
+
+    #[test]
+    fn last_connection_closes_the_file() {
+        let path = temp("reopen");
+        for round in 0..3 {
+            let a = open(&path, &[]).unwrap();
+            let b = open(&path, &[]).unwrap();
+            if round == 0 {
+                execute(a, "CREATE TABLE t (id INT PRIMARY KEY)", NO_PARAMS, 10).unwrap();
+            }
+            execute(b, &format!("INSERT INTO t VALUES ({round})"), NO_PARAMS, 10).unwrap();
+            // otwarty wynik trzyma bazę także po zamknięciu połączeń
+            let rows = execute(a, "SELECT id FROM t", NO_PARAMS, 1).unwrap();
+            let cursor = u64::from_le_bytes(rows[1..9].try_into().unwrap());
+            for h in [a, b] {
+                call(|len| unsafe { jd_close(h, len) }).unwrap();
+            }
+            if round > 0 {
+                assert_ne!(cursor, 0);
+                // SAFETY: tylko `out_len` jest wskaźnikiem
+                call(|len| unsafe { jd_fetch(cursor, 100, len) }).unwrap();
+            }
+            call(|len| unsafe { jd_cursor_close(cursor, len) }).unwrap();
+        }
+        // plik wolny: zwykłe `Db::open` się udaje
+        jadeite::Db::open(&path).unwrap().close().unwrap();
+    }
+}

@@ -51,6 +51,17 @@ pub(crate) struct Shared {
     statements: RwLock<HashMap<String, Arc<parser::Parsed>>>,
 }
 
+/// Opis instrukcji SQL bez jej wykonania ([`Db::describe`](crate::Db::describe)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatementInfo {
+    /// Liczba parametrów `$n`.
+    pub params: usize,
+    /// Zwraca wiersze: SELECT, EXPLAIN albo zmiana z `RETURNING`.
+    pub returns_rows: bool,
+    /// Wymaga transakcji piszącej: zmiana danych lub schematu, także SELECT z `nextval`.
+    pub writes: bool,
+}
+
 /// Instrukcja gotowa do wykonania (sparsowana, z właściwą liczbą parametrów).
 pub(crate) struct Prepared(Arc<parser::Parsed>);
 
@@ -77,20 +88,14 @@ impl Prepared {
 }
 
 impl Shared {
+    /// Opis instrukcji bez wykonywania (dla sterownika JDBC: czy otworzyć transakcję piszącą).
+    pub fn describe(&self, sql: &str) -> Result<StatementInfo> {
+        let p = Prepared(self.parse(sql)?);
+        Ok(StatementInfo { params: p.0.params, returns_rows: p.returns_rows(), writes: p.writes() })
+    }
+
     pub fn prepare(&self, sql: &str, params: &[Value]) -> Result<Prepared> {
-        let cached = self.statements.read().unwrap_or_else(|e| e.into_inner()).get(sql).cloned();
-        let parsed = match cached {
-            Some(p) => p,
-            None => {
-                let p = Arc::new(parser::parse(sql).map_err(|e| e.with_char_position(sql))?);
-                let mut map = self.statements.write().unwrap_or_else(|e| e.into_inner());
-                if map.len() >= STATEMENTS {
-                    map.clear();
-                }
-                map.insert(sql.to_string(), p.clone());
-                p
-            }
-        };
+        let parsed = self.parse(sql)?;
         if params.len() != parsed.params {
             return Err(sql_err(
                 "08P01",
@@ -99,6 +104,21 @@ impl Shared {
         }
         params.iter().try_for_each(Value::validate)?;
         Ok(Prepared(parsed))
+    }
+
+    /// Sparsowana instrukcja, z pamięci albo parsowana teraz.
+    fn parse(&self, sql: &str) -> Result<Arc<parser::Parsed>> {
+        let cached = self.statements.read().unwrap_or_else(|e| e.into_inner()).get(sql).cloned();
+        if let Some(p) = cached {
+            return Ok(p);
+        }
+        let p = Arc::new(parser::parse(sql).map_err(|e| e.with_char_position(sql))?);
+        let mut map = self.statements.write().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= STATEMENTS {
+            map.clear();
+        }
+        map.insert(sql.to_string(), p.clone());
+        Ok(p)
     }
 
     /// SELECT bez zmian w bazie (na snapshocie).
