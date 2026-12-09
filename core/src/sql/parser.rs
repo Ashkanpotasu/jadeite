@@ -76,7 +76,7 @@ pub struct SharedPlan {
 /// Plan z podzapytaniem lub WITH przechowuje jego wynik, `now()` jest w planie stałą, a tabele systemowe
 /// są w nim gotowymi wierszami – takich planów nie wolno użyć drugi raz.
 const NOT_REUSABLE: &[&str] = &[
-    "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "current_date", "nextval", "setval", "information_schema", "with",
+    "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "nextval", "setval", "information_schema", "with",
 ];
 
 pub fn parse(sql: &str) -> Result<Parsed> {
@@ -1836,12 +1836,13 @@ impl<'a> Parser<'a> {
                         false => (Expr::Cast { expr: bx(e), to, pos }, h + 1),
                     });
                 }
-                "current_date" | "current_timestamp" | "localtimestamp" => {
+                "current_date" | "current_timestamp" | "localtimestamp" | "localtime" => {
                     self.advance();
                     let precision = if w == "current_date" { 6 } else { self.precision()? };
                     let e = Expr::Call { name: w.clone(), args: vec![], star: false, distinct: false, pos };
                     let to = match w.as_str() {
                         "localtimestamp" => DataType::Timestamp(precision),
+                        "localtime" => DataType::Time(precision),
                         _ => DataType::Timestamptz(precision),
                     };
                     return Ok(if precision == 6 { (e, 1) } else { (Expr::Cast { expr: bx(e), to, pos }, 2) });
@@ -1873,14 +1874,20 @@ impl<'a> Parser<'a> {
                     self.expect_op("]")?;
                     return Ok((Expr::Array(items, pos), self.check_height(height + 1)?));
                 }
-                "array" | "current_time" | "localtime" | "current_user" | "session_user" | "user" => {
+                "array" | "current_time" | "current_user" | "session_user" | "user" => {
                     return Err(self.unsupported(&w.to_uppercase()));
                 }
-                "row" | "interval" | "greatest" | "least" | "extract"
-                | "substring" | "trim" | "position" | "overlay"
-                    if matches!(self.peek_at(1), Tok::Op("(")) =>
-                {
+                "row" | "interval" if matches!(self.peek_at(1), Tok::Op("(")) => {
                     return Err(self.unsupported(&w.to_uppercase()));
+                }
+                "extract" | "substring" | "trim" | "position" | "overlay" if matches!(self.peek_at(1), Tok::Op("(")) => {
+                    self.i += 2;
+                    return self.special_call(&w, pos);
+                }
+                // słowa zastrzeżone, które mogą być nazwą funkcji
+                "left" | "right" if matches!(self.peek_at(1), Tok::Op("(")) => {
+                    self.i += 2;
+                    return self.call(Name { text: w.clone(), pos });
                 }
                 _ => return self.column(),
             },
@@ -1976,6 +1983,105 @@ impl<'a> Parser<'a> {
     }
 
     /// Argumenty funkcji (nazwa i nawias już przeczytane).
+    /// Funkcje ze składnią SQL zamiast przecinków (po nawiasie otwierającym); dają zwykłe wywołanie jak w PostgreSQL:
+    /// `extract(f FROM x)` → `extract('f', x)`, `position(a IN b)` → `position(b, a)`,
+    /// `substring(x FROM a FOR b)` → `substring(x, a, b)`, `trim(LEADING c FROM x)` → `ltrim(x, c)`,
+    /// `overlay(x PLACING y FROM a FOR b)` → `overlay(x, y, a, b)`.
+    fn special_call(&mut self, w: &str, pos: usize) -> Result<Tall> {
+        let mut height = 0;
+        let mut arg = |p: &mut Self, min: u8| -> Result<Expr> {
+            let (e, h) = p.expr_bp(min)?;
+            height = height.max(h);
+            Ok(e)
+        };
+        let (name, args) = match w {
+            "extract" => {
+                let field = match self.peek().clone() {
+                    Tok::Word(f) | Tok::Quoted(f) | Tok::String(f) => f,
+                    _ => return Err(self.unexpected()),
+                };
+                self.advance();
+                self.expect_kw("from")?;
+                ("extract", vec![Expr::String(field), arg(self, 0)?])
+            }
+            "position" => {
+                let sub = arg(self, bp::RANGE)?;
+                self.expect_kw("in")?;
+                ("position", vec![arg(self, 0)?, sub])
+            }
+            "substring" => {
+                let x = arg(self, 0)?;
+                let mut args = vec![x];
+                if self.eat_op(",") {
+                    args.extend(self.comma_list(|p| arg(p, 0))?);
+                } else {
+                    let (mut from, mut count) = (None, None);
+                    loop {
+                        if from.is_none() && self.eat_kw("from") {
+                            from = Some(arg(self, 0)?);
+                        } else if count.is_none() && self.eat_kw("for") {
+                            count = Some(arg(self, 0)?);
+                        } else {
+                            break;
+                        }
+                    }
+                    match (from, count) {
+                        (Some(f), c) => args.extend(std::iter::once(f).chain(c)),
+                        (None, Some(c)) => args.extend([Expr::Number("1".into()), c]),
+                        (None, None) => {}
+                    }
+                }
+                ("substring", args)
+            }
+            "trim" => {
+                let name = if self.eat_kw("leading") {
+                    "ltrim"
+                } else if self.eat_kw("trailing") {
+                    "rtrim"
+                } else {
+                    self.eat_kw("both");
+                    "btrim"
+                };
+                let args = if self.eat_kw("from") {
+                    self.comma_list(|p| arg(p, 0))?
+                } else {
+                    let first = arg(self, 0)?;
+                    if self.eat_kw("from") {
+                        let mut list = self.comma_list(|p| arg(p, 0))?;
+                        list.push(first);
+                        list
+                    } else {
+                        let mut list = vec![first];
+                        if self.eat_op(",") {
+                            list.extend(self.comma_list(|p| arg(p, 0))?);
+                        }
+                        list
+                    }
+                };
+                (name, args)
+            }
+            _ => {
+                let x = arg(self, 0)?;
+                let mut args = vec![x];
+                if self.eat_op(",") {
+                    args.extend(self.comma_list(|p| arg(p, 0))?);
+                } else {
+                    self.expect_kw("placing")?;
+                    args.push(arg(self, 0)?);
+                    self.expect_kw("from")?;
+                    args.push(arg(self, 0)?);
+                    if self.eat_kw("for") {
+                        args.push(arg(self, 0)?);
+                    }
+                }
+                ("overlay", args)
+            }
+        };
+        self.expect_op(")")?;
+        let call = Expr::Call { name: name.into(), args, star: false, distinct: false, pos };
+        Ok((call, self.check_height(height + 1)?))
+    }
+
     fn call(&mut self, name: Name) -> Result<Tall> {
         let mut args = Vec::new();
         let mut height = 0;

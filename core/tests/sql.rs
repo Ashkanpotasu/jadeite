@@ -666,6 +666,102 @@ fn numeric_dates_uuid_and_functions() {
 }
 
 #[test]
+fn scalar_functions_like_postgres() {
+    let db = TempDb::new();
+    // oczekiwane wyniki z przykładów w dokumentacji PostgreSQL
+    for (e, want) in [
+        // tekst
+        ("substring('Thomas' from 2 for 3)", "hom"), ("substring('Thomas' from 3)", "omas"), ("substring('Thomas' for 2)", "Th"),
+        ("substring('Thomas', 0, 3)", "Th"), ("substr('alphabet', 3, 2)", "ph"), ("substring('abc', 5)", ""), ("substring('żółw', 2, 2)", "ół"),
+        ("position('om' in 'Thomas')", "3"), ("strpos('high', 'ig')", "2"), ("position('' in 'abc')", "1"), ("position('x' in 'abc')", "0"),
+        ("position('w' in 'żółw')", "4"),
+        ("trim(both 'xyz' from 'yxTomxx')", "Tom"), ("trim(leading 'xyz' from 'zzzytest')", "test"), ("trim(trailing from 'a  ')", "a"),
+        ("trim('  a  ')", "a"), ("btrim('xyxtrimyyx', 'xyz')", "trim"), ("ltrim('zzzytest', 'xyz')", "test"), ("rtrim('testxxzx', 'xyz')", "test"),
+        ("left('abcde', 2)", "ab"), ("left('abcde', -2)", "abc"), ("right('abcde', 2)", "de"), ("right('abcde', -2)", "cde"), ("left('ab', 9)", "ab"),
+        ("lpad('hi', 5, 'xy')", "xyxhi"), ("rpad('hi', 5, 'xy')", "hixyx"), ("lpad('hello', 3)", "hel"), ("lpad('hi', 4)", "  hi"),
+        ("lpad('hi', 5, '')", "hi"), ("lpad('hi', -1)", ""), ("repeat('Pg', 4)", "PgPgPgPg"), ("repeat('x', -1)", ""), ("reverse('żółw')", "włóż"),
+        ("initcap('hi THOMAS')", "Hi Thomas"), ("initcap('a-b c1d')", "A-B C1d"),
+        ("concat('abcde', 2, NULL, 22)", "abcde222"), ("concat(NULL)", ""), ("concat_ws(',', 'abcde', 2, NULL, 22)", "abcde,2,22"),
+        ("concat_ws(NULL, 'a')", "NULL"), ("concat(true, 1.50, DATE '2024-01-02')", "t1.502024-01-02"),
+        ("split_part('abc~@~def~@~ghi', '~@~', 2)", "def"), ("split_part('abc,def,ghi,jkl', ',', -2)", "ghi"), ("split_part('a,b', ',', 5)", ""),
+        ("split_part('a,b', '', 1)", "a,b"), ("starts_with('alphabet', 'alph')", "true"), ("chr(65)", "A"), ("chr(261)", "ą"), ("ascii('x')", "120"),
+        ("ascii('')", "0"), ("octet_length('jóse')", "5"), ("octet_length('\\x0102'::bytea)", "2"), ("bit_length('jose')", "32"),
+        ("overlay('Txxxxas' placing 'hom' from 2 for 4)", "Thomas"), ("overlay('Txxxxas' placing 'hom' from 2)", "Thomxas"),
+        ("replace('abcdefabcdef', 'cd', 'XX')", "abXXefabXXef"), ("replace('abc', '', 'X')", "abc"), ("substring(NULL, 1)", "NULL"),
+        ("lpad('a', NULL)", "NULL"),
+        // liczby
+        ("greatest(1, 5, NULL, 3)", "5"), ("least(2.5, 1, 7)", "1"), ("greatest('a', 'c', 'b')", "c"), ("greatest(NULL::int, NULL)", "NULL"),
+        ("least(DATE '2024-01-02', TIMESTAMP '2024-01-01 10:00')", "2024-01-01 10:00:00"),
+        ("ceil(42.2)", "43"), ("ceiling(-42.8)", "-42"), ("floor(-42.8)", "-43"), ("floor(42.8::numeric)", "42"), ("floor(-42.8::float8)", "-43"),
+        ("trunc(42.8)", "42"), ("trunc(-42.8)", "-42"), ("trunc(42.4382, 2)", "42.43"), ("trunc(-1234.5678, -2)", "-1200"), ("trunc(1.5::float8)", "1"),
+        ("sign(-8.4)", "-1"), ("sign(0::numeric)", "0"), ("sign(3)", "1"), ("ceil(5)", "5"), ("floor(1.000)", "1"),
+        ("mod(9, 4)", "1"), ("mod(-9, 4)", "-1"), ("mod(10.5, 3)", "1.5"), ("mod(NULL, 2)", "NULL"),
+        ("power(2, 10)", "1024"), ("pow(9, 0.5::float8)", "3"), ("power(-8, 1.0/3)", "ERR"), ("sqrt(2)", "1.4142135623730951"), ("cbrt(64)", "4"),
+        ("exp(1)", "2.718281828459045"), ("ln(2)", "0.6931471805599453"), ("log(100)", "2"), ("log10(1000)", "3"), ("pi()", "3.141592653589793"),
+        ("degrees(0.5)", "28.64788975654116"), ("radians(180)", "3.141592653589793"), ("atan2(1, 1) * 4", "3.141592653589793"),
+        ("cos(0)", "1"), ("random() < 1 AND random() >= 0", "true"), ("random() = random()", "false"),
+        // daty
+        ("extract(year from timestamp '2001-02-16 20:38:40.12')", "2001"), ("extract(second from timestamp '2001-02-16 20:38:40.12')", "40.120000"),
+        ("extract(epoch from timestamptz '2001-02-16 20:38:40.12+00')", "982355920.120000"), ("extract(dow from date '2001-02-18')", "0"),
+        ("extract(isodow from date '2001-02-18')", "7"), ("extract(week from date '2001-02-16')", "7"), ("extract(century from date '2000-12-16')", "20"),
+        ("extract(century from date '2001-02-16')", "21"), ("extract(millennium from date '2001-02-16')", "3"), ("extract(decade from date '2001-02-16')", "200"),
+        ("extract(milliseconds from time '17:12:28.5')", "28500.000"), ("extract(microseconds from time '17:12:28.5')", "28500000"),
+        ("extract(epoch from date '2001-02-16')", "982281600"), ("extract(doy from date '2001-02-16')", "47"), ("extract(quarter from date '2001-08-16')", "3"),
+        ("extract(isoyear from date '2006-01-01')", "2005"), ("extract(week from date '2006-01-01')", "52"), ("extract(week from date '2008-12-29')", "1"),
+        ("extract(MONTH from date '2001-02-16')", "2"), ("extract('day' from date '2001-02-16')", "16"), ("extract(hour from time '13:30')", "13"),
+        ("extract(epoch from timestamp '1969-12-31 23:59:59.5')", "-0.500000"), ("extract(timezone from timestamptz '2001-02-16 20:38:40+00')", "0"),
+        ("date_part('hour', timestamp '2001-02-16 20:38:40')", "20"), ("date_part('epoch', time '01:00:00.5')", "3600.5"),
+        ("date_part('seconds', timestamp '2001-02-16 20:38:40.25')", "40.25"),
+        ("date_trunc('hour', timestamp '2001-02-16 20:38:40')", "2001-02-16 20:00:00"), ("date_trunc('year', timestamp '2001-02-16 20:38:40')", "2001-01-01 00:00:00"),
+        ("date_trunc('week', date '2001-02-16')", "2001-02-12 00:00:00+00"), ("date_trunc('century', timestamp '2001-02-16 20:38:40')", "2001-01-01 00:00:00"),
+        ("date_trunc('decade', timestamp '2001-02-16 20:38:40')", "2000-01-01 00:00:00"), ("date_trunc('quarter', timestamp '2001-05-16')", "2001-04-01 00:00:00"),
+        ("date_trunc('milliseconds', timestamp '2001-02-16 20:38:40.123456')", "2001-02-16 20:38:40.123"),
+        ("date_trunc('day', timestamptz '2001-02-16 20:38:40+00')", "2001-02-16 00:00:00+00"),
+        ("localtime(0) <= TIME '23:59:59'", "true"),
+    ] {
+        if want == "ERR" {
+            assert_ne!(code(&db, &format!("SELECT {e}")), "ok", "{e}");
+        } else {
+            assert_eq!(show(&db, &format!("SELECT {e}")), want, "{e}");
+        }
+    }
+    for (e, want) in [
+        ("substring('abc', 1, -1)", "22011"), ("substring('abc' from 'b')", "0A000"), ("substring(5, 1)", "42883"), ("sqrt(-1)", "2201F"),
+        ("ln(0)", "2201E"), ("log(-1)", "2201E"), ("power(0, -1)", "2201F"), ("power(-8, 0.5::float8)", "2201F"), ("exp(1000)", "22003"),
+        ("split_part('a', ',', 0)", "22023"), ("chr(0)", "54000"), ("repeat('ab', 1000000000)", "54000"), ("sqrt(2::numeric)", "0A000"),
+        ("power(2.5, 2)", "0A000"), ("extract(hour from date '2001-02-16')", "0A000"), ("extract(year from time '10:00')", "0A000"),
+        ("extract(foo from date '2001-02-16')", "22023"), ("extract(timezone from timestamp '2001-02-16')", "0A000"),
+        ("date_trunc('dow', timestamp '2001-02-16')", "0A000"), ("date_trunc('x', time '10:00')", "42883"), ("mod(1.5::float8, 1)", "42883"),
+        ("greatest(1, 'x'::text)", "42804"), ("greatest('{}'::json)", "42883"), ("asin(2)", "22003"), ("left('a', 'b')", "22P02"),
+    ] {
+        assert_eq!(code(&db, &format!("SELECT {e}")), want, "{e}");
+    }
+    // na kolumnach, w WHERE, GROUP BY i w indeksach (tylko funkcje IMMUTABLE, jak w PostgreSQL)
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, name TEXT, at TIMESTAMP, atz TIMESTAMPTZ, price NUMERIC(8,2))", &[]).unwrap();
+    db.execute("INSERT INTO t VALUES (1, '  Ala ', '2024-01-15 10:00', '2024-01-15 10:00Z', 10.55), (2, 'bob', '2024-03-02 11:30', NULL, 3.10),
+        (3, 'Cezary', '2024-03-20', '2024-03-20 00:00Z', NULL)", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT extract(month from at) AS m, count(*), sum(floor(price)) FROM t GROUP BY m ORDER BY m"), "1|1|10; 3|2|3");
+    assert_eq!(show(&db, "SELECT id FROM t WHERE upper(substring(trim(name), 1, 1)) IN ('A', 'C') ORDER BY 1"), "1; 3");
+    assert_eq!(show(&db, "SELECT lpad(id::text, 3, '0'), coalesce(round(price), -1) FROM t ORDER BY 1"), "001|11; 002|3; 003|-1");
+    db.execute("CREATE INDEX t_month ON t (date_trunc('month', at))", &[]).unwrap();
+    db.execute("CREATE INDEX t_name ON t (lower(trim(name)))", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT id FROM t WHERE date_trunc('month', at) = '2024-03-01' ORDER BY 1"), "2; 3");
+    assert_eq!(show(&db, "SELECT id FROM t WHERE lower(trim(name)) = 'ala'"), "1");
+    assert!(show(&db, "EXPLAIN SELECT id FROM t WHERE lower(trim(name)) = 'ala'").contains("t_name"));
+    for bad in ["CREATE INDEX x ON t (random())", "CREATE INDEX x ON t (concat(name, 'x'))", "CREATE INDEX x ON t (date_trunc('day', atz))",
+        "CREATE INDEX x ON t (extract(year from atz))", "CREATE INDEX x ON t ((localtime))"] {
+        assert_eq!(code(&db, bad), "42P17", "{bad}");
+    }
+    db.execute("CREATE INDEX t_year ON t (extract(year from at))", &[]).unwrap();
+    // parametry i plan z pamięci: ten sam tekst, różne wartości
+    for (s, k, want) in [("Thomas", 2, "homas"), ("ab", 1, "ab")] {
+        let rows: Vec<_> = db.query("SELECT substring($1 from $2), left($1, $2)", &[s.into(), Value::Integer(k)]).unwrap().collect();
+        assert_eq!(rows[0].as_ref().unwrap()[0], Value::Text(want.into()));
+    }
+    db.check_integrity().unwrap();
+}
+
+#[test]
 fn sequences_and_identity() {
     let mut db = TempDb::with(&[
         "CREATE SEQUENCE s START 10 INCREMENT BY 50",

@@ -13,6 +13,7 @@ use super::numeric::Numeric;
 use super::plan::{self, Context, SelectPlan};
 use super::run::Results;
 use super::datetime::{self, DAY};
+use super::func::{self, Call};
 use super::jsonfn::{self, JsonCall};
 use super::sets::Ctes;
 use super::window::Window;
@@ -61,6 +62,8 @@ pub enum Bound {
     Subquery(Box<Subquery>),
     /// Operator lub funkcja JSON.
     Json(Box<JsonCall>),
+    /// Funkcja skalarna z `func` (tekst, liczby, daty).
+    Call(Box<Call>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -175,6 +178,7 @@ impl Bound {
                 _ => vec![],
             },
             Bound::Json(c) => c.args.iter_mut().collect(),
+            Bound::Call(c) => c.args.iter_mut().collect(),
         }
     }
 
@@ -195,9 +199,18 @@ impl Bound {
         !self.is_volatile() && !self.any(&|e| matches!(e, Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::Window(_) | Bound::Subquery(_)))
     }
 
+    /// Wynik zależy tylko od argumentów (IMMUTABLE w PostgreSQL) – warunek użycia w indeksie.
+    pub fn is_immutable(&self) -> bool {
+        !self.is_volatile() && !self.any(&|e| matches!(e, Bound::Call(c) if c.stable))
+    }
+
     /// Każde policzenie może dać inny wynik, więc nie wolno zmieniać, ile razy się liczy.
     pub fn is_volatile(&self) -> bool {
-        self.any(&|e| matches!(e, Bound::NextVal(_) | Bound::SetVal(..) | Bound::RandomUuid))
+        self.any(&|e| match e {
+            Bound::NextVal(_) | Bound::SetVal(..) | Bound::RandomUuid => true,
+            Bound::Call(c) => func::is_volatile(c),
+            _ => false,
+        })
     }
 
     pub fn has_subquery(&self) -> bool {
@@ -627,6 +640,7 @@ impl<'a> Binder<'a> {
                 constant(Value::Timestamptz(started()), DataType::Timestamptz(6))
             }
             ("localtimestamp", 0) => constant(Value::Timestamp(started()), DataType::Timestamp(6)),
+            ("localtime", 0) => constant(Value::Time(started().rem_euclid(DAY)), DataType::Time(6)),
             ("current_date", 0) => constant(Value::Date(started().div_euclid(DAY) as i32), DataType::Date),
             ("current_schema", 0) => constant(Value::Text("public".into()), DataType::Text),
             ("current_catalog" | "current_database", 0) => constant(Value::Text(super::system::CATALOG.into()), DataType::Text),
@@ -693,6 +707,11 @@ impl<'a> Binder<'a> {
                     _ => Err(missing()),
                 }
             }
+            ("mod", 2) => {
+                let r = bound.remove(1);
+                binary(BinOp::Mod, bound.remove(0), r).map_err(|_| missing())
+            }
+            _ if func::is_function(name) => func::bind(name, bound).unwrap_or_else(|| Err(missing())),
             _ if jsonfn::is_function(name) => jsonfn::bind_call(name, bound),
             _ => Err(missing()),
         }
@@ -1294,6 +1313,7 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
         Bound::Outer(..) => unreachable!("outer columns are replaced before evaluation"),
         Bound::RandomUuid => Cow::Owned(Value::Uuid(random_uuid()?)),
         Bound::Json(c) => Cow::Owned(jsonfn::eval_json(c, row, cx)?),
+        Bound::Call(c) => Cow::Owned(func::eval_call(c, row, cx)?),
         _ => unreachable!("handled in eval"),
     })
 }

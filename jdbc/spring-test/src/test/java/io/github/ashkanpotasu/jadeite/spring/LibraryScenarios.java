@@ -191,7 +191,7 @@ abstract class LibraryScenarios {
         });
 
         tx.executeWithoutResult(s -> {
-            // funkcje, które Jadeite już ma (brakuje m.in. extract, substring, locate, trim, mod i arytmetyki dat)
+            // funkcje podstawowe (bez arytmetyki dat – brak INTERVAL)
             Object[] row = em.createQuery("select upper(e.place.city), lower(e.place.city), concat(e.place.city, '!'),"
                     + " coalesce(e.weight, 0), cast(e.seats as String), length(e.place.city), abs(-e.rating),"
                     + " round(cast(e.rating as BigDecimal), 0), size(e.labels), case when e.rating > 4 then 'dobry' else 'słaby' end,"
@@ -212,6 +212,38 @@ abstract class LibraryScenarios {
             assertEquals("dobry", row[9]);
             assertEquals(LocalDate.now(ZoneOffset.UTC), ((java.sql.Date) row[10]).toLocalDate());
             assertNull(row[11]);
+
+            // funkcje, które Hibernate tłumaczy na składnię specjalną PostgreSQL (extract, substring, position, trim, ...)
+            Object[] fn = em.createQuery("select extract(year from e.starts), month(e.starts), hour(e.starts),"
+                    + " extract(second from e.starts), extract(day of week from e.starts), extract(week from e.starts),"
+                    + " substring(e.place.city, 2, 3), locate('ak', e.place.city), trim(both '!' from concat('!', e.place.city, '!')),"
+                    + " mod(e.seats, 7), ceiling(e.rating), floor(e.rating), sqrt(e.rating * 4), power(2, 10), left(e.place.city, 2),"
+                    + " right(e.place.city, 3), replace(e.place.city, 'ó', 'o'), pad(cast(e.seats as String) with 6 leading '0'),"
+                    + " truncate(e.starts, month), position('w' in e.place.city), least(e.seats, 10), greatest(e.rating, 7)"
+                    + " from Event e where e.id = :id and extract(year from e.starts) = 2026", Object[].class)
+                    .setParameter("id", id).getSingleResult();
+            assertEquals(2026, ((Number) fn[0]).intValue());
+            assertEquals(12, ((Number) fn[1]).intValue());
+            assertEquals(20, ((Number) fn[2]).intValue());
+            assertEquals(15.123456, ((Number) fn[3]).doubleValue(), 1e-5); // Hibernate czyta sekundy jako Float
+            assertEquals(5, ((Number) fn[4]).intValue()); // czwartek; Hibernate liczy dni od 1 = niedziela
+            assertEquals(53, ((Number) fn[5]).intValue());
+            assertEquals("rak", fn[6]);
+            assertEquals(3, ((Number) fn[7]).intValue());
+            assertEquals("Kraków", fn[8]);
+            assertEquals(500 % 7, ((Number) fn[9]).intValue());
+            assertEquals(5.0, ((Number) fn[10]).doubleValue());
+            assertEquals(4.0, ((Number) fn[11]).doubleValue());
+            assertEquals(Math.sqrt(18), ((Number) fn[12]).doubleValue(), 1e-12);
+            assertEquals(1024.0, ((Number) fn[13]).doubleValue());
+            assertEquals("Kr", fn[14]);
+            assertEquals("ków", fn[15]);
+            assertEquals("Krakow", fn[16]);
+            assertEquals("000500", fn[17]);
+            assertEquals(LocalDateTime.of(2026, 12, 1, 0, 0), fn[18]);
+            assertEquals(6, ((Number) fn[19]).intValue());
+            assertEquals(10, ((Number) fn[20]).intValue());
+            assertEquals(7.0, ((Number) fn[21]).doubleValue());
 
             List<String> titles = em.createQuery("select b.title from Book b where exists (select 1 from Book o"
                     + " where o.author = b.author and o.id <> b.id) and b.author.name = 'Stanisław Lem'"

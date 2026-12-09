@@ -12,6 +12,7 @@ mod ddl;
 mod exec;
 mod expr;
 mod foreign;
+mod func;
 mod json;
 mod jsonfn;
 mod srf;

@@ -178,7 +178,7 @@ pub fn bind_index_expr(t: &Table, e: &Expr, predicate: bool) -> Result<(BoundExp
     if bound.has_subquery() {
         return Err(sql_err("0A000", format!("cannot use subquery in index {what}")));
     }
-    if bound.is_volatile() || now.get().is_some() {
+    if !bound.is_immutable() || now.get().is_some() {
         return Err(sql_err("42P17", format!("functions in index {what} must be marked IMMUTABLE")));
     }
     if ty == DataType::Json {

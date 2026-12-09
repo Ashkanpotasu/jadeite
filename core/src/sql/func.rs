@@ -1,0 +1,857 @@
+//! Funkcje skalarne PostgreSQL: tekst (`substring`, `position`, `trim`, `lpad`...), liczby (`mod`, `power`, `floor`...),
+//! daty (`extract`, `date_part`, `date_trunc`) oraz `greatest`/`least`. Wiązanie typów (`bind`) wybiera wariant funkcji jak
+//! PostgreSQL (np. `floor` liczby całkowitej daje `double precision`), a `eval` liczy wynik. NULL w argumencie daje NULL,
+//! poza `concat`, `concat_ws` (po separatorze), `greatest` i `least`, które pomijają NULL-e.
+
+use super::datetime::{self, DAY};
+use super::expr::{Bound, Subqueries, Ty, Typed, coerce, common_type, eval, output};
+use super::numeric::Numeric;
+use super::types::{DataType, Value};
+use crate::error::{Error, Result, sql_err};
+use std::cell::Cell;
+
+/// Wywołanie funkcji z tego modułu (w `Bound` w `Box`, żeby nie powiększać węzła wyrażenia).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    pub f: Scalar,
+    pub args: Vec<Bound>,
+    /// Wynik zależy od ustawień sesji (w PostgreSQL STABLE, nie IMMUTABLE) – nie wolno jej użyć w indeksie.
+    pub stable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Scalar {
+    Substring,
+    /// `position(napis, szukany)` = `strpos`; składnia `position(a IN b)` daje `position(b, a)`.
+    Position,
+    Btrim,
+    Ltrim,
+    Rtrim,
+    Replace,
+    Left,
+    Right,
+    Lpad,
+    Rpad,
+    Repeat,
+    Reverse,
+    Initcap,
+    Concat,
+    ConcatWs,
+    SplitPart,
+    StartsWith,
+    Chr,
+    Ascii,
+    OctetLength,
+    BitLength,
+    Overlay,
+    Greatest,
+    Least,
+    /// `ceil`, `floor`, `trunc`, `sign` – dla `numeric` dokładnie, inaczej na `double precision`.
+    Ceil,
+    Floor,
+    Trunc,
+    Sign,
+    Float(FloatFn),
+    Power,
+    Random,
+    /// Wynik `numeric` (`extract`) albo `double precision` (`date_part`).
+    Extract { double: bool },
+    DateTrunc,
+}
+
+/// Funkcje `double precision` → `double precision`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FloatFn {
+    Sqrt,
+    Cbrt,
+    Exp,
+    Ln,
+    Log10,
+    Degrees,
+    Radians,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+}
+
+pub fn is_function(name: &str) -> bool {
+    matches!(
+        name,
+        "substring"
+            | "substr"
+            | "position"
+            | "strpos"
+            | "btrim"
+            | "ltrim"
+            | "rtrim"
+            | "replace"
+            | "left"
+            | "right"
+            | "lpad"
+            | "rpad"
+            | "repeat"
+            | "reverse"
+            | "initcap"
+            | "concat"
+            | "concat_ws"
+            | "split_part"
+            | "starts_with"
+            | "chr"
+            | "ascii"
+            | "octet_length"
+            | "bit_length"
+            | "overlay"
+            | "greatest"
+            | "least"
+            | "ceil"
+            | "ceiling"
+            | "floor"
+            | "trunc"
+            | "sign"
+            | "sqrt"
+            | "cbrt"
+            | "exp"
+            | "ln"
+            | "log"
+            | "log10"
+            | "degrees"
+            | "radians"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "atan2"
+            | "power"
+            | "pow"
+            | "mod"
+            | "pi"
+            | "random"
+            | "extract"
+            | "date_part"
+            | "date_trunc"
+    )
+}
+
+const TEXT: DataType = DataType::Text;
+const INT: DataType = DataType::Integer;
+const DOUBLE: DataType = DataType::Double;
+const NUMERIC: DataType = DataType::Numeric(None);
+
+fn call(f: Scalar, args: Vec<Bound>, t: DataType) -> Result<Typed> {
+    Ok((Bound::Call(Box::new(Call { f, args, stable: matches!(f, Scalar::Concat | Scalar::ConcatWs) })), Ty::Is(t)))
+}
+
+/// Jak `call`, ale dla funkcji STABLE (daty ze strefą czasową).
+fn stable_call(f: Scalar, args: Vec<Bound>, t: DataType) -> Result<Typed> {
+    Ok((Bound::Call(Box::new(Call { f, args, stable: true })), Ty::Is(t)))
+}
+
+/// Argument tekstowy: literał bez typu staje się tekstem; inny typ – brak takiej funkcji.
+fn text(a: Typed) -> Option<Bound> {
+    match output(a).ok()? {
+        (e, t) if t.is_string() => Some(e),
+        _ => None,
+    }
+}
+
+/// Pierwszy błąd literału (np. `left('a', 'b')` → 22P02): wiązanie przerywa się przez `None`,
+/// a `bind` zgłasza ten błąd zamiast „nie ma takiej funkcji”.
+struct Fail(Cell<Option<Error>>);
+
+impl Fail {
+    fn keep<T>(&self, r: Result<T>) -> Option<T> {
+        r.map_err(|e| {
+            let first = self.0.take().unwrap_or(e);
+            self.0.set(Some(first));
+        })
+        .ok()
+    }
+}
+
+/// Argument typu `t` (liczba całkowita przyjmie mniejszą, literał – dowolną pasującą).
+fn of(fail: &Fail, a: Typed, t: DataType) -> Option<Bound> {
+    let (e, ty) = fail.keep(coerce(a, t))?;
+    match ty {
+        Ty::Is(from) if from == t => Some(e),
+        Ty::Is(from) if from.is_int() && (t.is_int() || t.is_number()) || from.is_number() && t == DOUBLE => {
+            Some(Bound::Cast { expr: Box::new(e), to: t, explicit: false })
+        }
+        _ => None,
+    }
+}
+
+/// Liczba: `numeric` zostaje `numeric`, reszta idzie jako `double precision` (tak wybiera PostgreSQL).
+fn number(fail: &Fail, a: Typed) -> Option<(Bound, bool)> {
+    match fail.keep(coerce(a, DOUBLE))? {
+        (e, Ty::Is(DataType::Numeric(_))) => Some((e, true)),
+        (e, Ty::Is(t)) if t == DOUBLE => Some((e, false)),
+        (e, Ty::Is(t)) if t.is_int() => Some((Bound::Cast { expr: Box::new(e), to: DOUBLE, explicit: false }, false)),
+        _ => None,
+    }
+}
+
+/// Wiązanie wywołania. `None` = nie ma takiego wariantu (wołający zgłasza 42883 z typami argumentów).
+pub fn bind(name: &str, args: Vec<Typed>) -> Option<Result<Typed>> {
+    let fail = Fail(Cell::new(None));
+    bind_with(&fail, name, args).or_else(|| fail.0.take().map(Err))
+}
+
+fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typed>> {
+    use Scalar as S;
+    let n = args.len();
+    let texts = |args: Vec<Typed>| args.into_iter().map(text).collect::<Option<Vec<_>>>();
+    let r = match (name, n) {
+        ("substring" | "substr", 2 | 3) => {
+            // substring(x FROM 'wzorzec'): literał bez typu PostgreSQL też wybiera wariant z wyrażeniem regularnym
+            let regex = |t: Ty| t == Ty::Unknown || matches!(t, Ty::Is(t) if t.is_string());
+            if name == "substring" && regex(args[1].1) && !matches!(args[1].0, Bound::Const(Value::Null)) {
+                return Some(Err(sql_err("0A000", "substring with a regular expression is not supported yet")));
+            }
+            let mut out = vec![text(args.remove(0))?];
+            for a in args {
+                out.push(of(fail, a, INT)?);
+            }
+            call(S::Substring, out, TEXT)
+        }
+        ("position" | "strpos", 2) => call(S::Position, texts(args)?, INT),
+        ("btrim" | "ltrim" | "rtrim", 1 | 2) => {
+            let f = match name {
+                "btrim" => S::Btrim,
+                "ltrim" => S::Ltrim,
+                _ => S::Rtrim,
+            };
+            call(f, texts(args)?, TEXT)
+        }
+        ("replace", 3) => call(S::Replace, texts(args)?, TEXT),
+        ("left" | "right" | "repeat", 2) => {
+            let s = text(args.remove(0))?;
+            let k = of(fail, args.remove(0), INT)?;
+            let f = match name {
+                "left" => S::Left,
+                "right" => S::Right,
+                _ => S::Repeat,
+            };
+            call(f, vec![s, k], TEXT)
+        }
+        ("lpad" | "rpad", 2 | 3) => {
+            let s = text(args.remove(0))?;
+            let len = of(fail, args.remove(0), INT)?;
+            let mut out = vec![s, len];
+            if let Some(fill) = args.pop() {
+                out.push(text(fill)?);
+            }
+            call(if name == "lpad" { S::Lpad } else { S::Rpad }, out, TEXT)
+        }
+        ("reverse" | "initcap" | "ascii", 1) => {
+            let s = text(args.remove(0))?;
+            match name {
+                "reverse" => call(S::Reverse, vec![s], TEXT),
+                "initcap" => call(S::Initcap, vec![s], TEXT),
+                _ => call(S::Ascii, vec![s], INT),
+            }
+        }
+        ("chr", 1) => call(S::Chr, vec![of(fail, args.remove(0), INT)?], TEXT),
+        ("octet_length" | "bit_length", 1) => {
+            let a = match output(args.remove(0)).ok()? {
+                (e, t) if t.is_string() || t == DataType::Bytea => e,
+                _ => return None,
+            };
+            call(if name == "octet_length" { S::OctetLength } else { S::BitLength }, vec![a], INT)
+        }
+        ("concat", 1..) | ("concat_ws", 2..) => {
+            let mut out = Vec::with_capacity(n);
+            if name == "concat_ws" {
+                out.push(text(args.remove(0))?);
+            }
+            for a in args {
+                let (e, t) = output(a).ok()?;
+                // tekst każdej wartości jak w wyniku zapytania; boolean to `t`/`f` (a `true::text` = `true`),
+                // więc zostaje bez rzutowania i zamienia się w `piece`
+                let keep = t.is_string() || t == DataType::Boolean;
+                out.push(if keep { e } else { Bound::Cast { expr: Box::new(e), to: TEXT, explicit: true } });
+            }
+            call(if name == "concat" { S::Concat } else { S::ConcatWs }, out, TEXT)
+        }
+        ("split_part", 3) => {
+            let k = of(fail, args.pop()?, INT)?;
+            let mut out = texts(args)?;
+            out.push(k);
+            call(S::SplitPart, out, TEXT)
+        }
+        ("starts_with", 2) => call(S::StartsWith, texts(args)?, DataType::Boolean),
+        ("overlay", 3 | 4) => {
+            let s = text(args.remove(0))?;
+            let r = text(args.remove(0))?;
+            let mut out = vec![s, r];
+            for a in args {
+                out.push(of(fail, a, INT)?);
+            }
+            call(S::Overlay, out, TEXT)
+        }
+        ("greatest" | "least", 1..) => {
+            let what = if name == "greatest" { "GREATEST" } else { "LEAST" };
+            let (list, t) = match common_type(args, what) {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            if let Err(e) = t.require(true) {
+                return Some(Err(e));
+            }
+            call(if name == "greatest" { S::Greatest } else { S::Least }, list, t)
+        }
+        ("ceil" | "ceiling" | "floor" | "sign", 1) | ("trunc", 1 | 2) => {
+            let f = match name {
+                "ceil" | "ceiling" => S::Ceil,
+                "floor" => S::Floor,
+                "sign" => S::Sign,
+                _ => S::Trunc,
+            };
+            if n == 2 {
+                // trunc(x, n) jest tylko dla numeric
+                let digits = of(fail, args.pop()?, INT)?;
+                let x = of(fail, args.pop()?, NUMERIC)?;
+                return Some(call(f, vec![x, digits], NUMERIC));
+            }
+            let (x, exact) = number(fail, args.remove(0))?;
+            call(f, vec![x], if exact { NUMERIC } else { DOUBLE })
+        }
+        ("sqrt" | "cbrt" | "exp" | "ln" | "log" | "log10" | "degrees" | "radians" | "sin" | "cos" | "tan" | "asin"
+        | "acos" | "atan", 1)
+        | ("atan2", 2) => {
+            let f = match name {
+                "sqrt" => FloatFn::Sqrt,
+                "cbrt" => FloatFn::Cbrt,
+                "exp" => FloatFn::Exp,
+                "ln" => FloatFn::Ln,
+                "log" | "log10" => FloatFn::Log10,
+                "degrees" => FloatFn::Degrees,
+                "radians" => FloatFn::Radians,
+                "sin" => FloatFn::Sin,
+                "cos" => FloatFn::Cos,
+                "tan" => FloatFn::Tan,
+                "asin" => FloatFn::Asin,
+                "acos" => FloatFn::Acos,
+                "atan" => FloatFn::Atan,
+                _ => FloatFn::Atan2,
+            };
+            let mut out = Vec::with_capacity(n);
+            for a in args {
+                match number(fail, a)? {
+                    (e, false) => out.push(e),
+                    // PostgreSQL liczy je dla numeric z własną precyzją wyniku – jeszcze tego nie mamy
+                    // dla numeric PostgreSQL ma osobne wersje z własną precyzją wyniku – jeszcze ich nie mamy
+                    (_, true) if matches!(f, FloatFn::Sqrt | FloatFn::Exp | FloatFn::Ln | FloatFn::Log10) => {
+                        let msg = format!("{name}(numeric) is not supported yet; cast the argument to double precision");
+                        return Some(Err(sql_err("0A000", msg)));
+                    }
+                    (e, true) => out.push(Bound::Cast { expr: Box::new(e), to: DOUBLE, explicit: false }),
+                }
+            }
+            call(S::Float(f), out, DOUBLE)
+        }
+        ("power" | "pow", 2) => {
+            let mut out = Vec::with_capacity(2);
+            for a in args {
+                match number(fail, a)? {
+                    (e, false) => out.push(e),
+                    (_, true) => {
+                        let msg = format!("{name}(numeric, numeric) is not supported yet; cast the arguments to double precision");
+                        return Some(Err(sql_err("0A000", msg)));
+                    }
+                }
+            }
+            call(S::Power, out, DOUBLE)
+        }
+        ("pi", 0) => return Some(Ok((Bound::Const(Value::Double(std::f64::consts::PI)), Ty::Is(DOUBLE)))),
+        ("random", 0) => call(S::Random, vec![], DOUBLE),
+        ("extract" | "date_part", 2) => {
+            let field = text(args.remove(0))?;
+            let (e, t) = output(args.remove(0)).ok()?;
+            if !matches!(t, DataType::Date | DataType::Time(_) | DataType::Timestamp(_) | DataType::Timestamptz(_)) {
+                return None;
+            }
+            let double = name == "date_part";
+            let make = if matches!(t, DataType::Timestamptz(_)) { stable_call } else { call };
+            make(S::Extract { double }, vec![field, e], if double { DOUBLE } else { NUMERIC })
+        }
+        ("date_trunc", 2) => {
+            let field = text(args.remove(0))?;
+            let (e, t) = fail.keep(coerce(args.remove(0), DataType::Timestamptz(6)))?;
+            let t = match t {
+                Ty::Is(DataType::Timestamp(_)) => DataType::Timestamp(6),
+                Ty::Is(DataType::Timestamptz(_)) => DataType::Timestamptz(6),
+                // jak w PostgreSQL: data idzie jako timestamptz (strefa sesji to UTC)
+                Ty::Is(DataType::Date) => {
+                    let e = Bound::Cast { expr: Box::new(e), to: DataType::Timestamptz(6), explicit: false };
+                    return Some(stable_call(S::DateTrunc, vec![field, e], DataType::Timestamptz(6)));
+                }
+                _ => return None,
+            };
+            if t == DataType::Timestamptz(6) { stable_call(S::DateTrunc, vec![field, e], t) } else { call(S::DateTrunc, vec![field, e], t) }
+        }
+        _ => return None,
+    };
+    Some(r)
+}
+
+pub fn is_volatile(c: &Call) -> bool {
+    c.f == Scalar::Random
+}
+
+// ---------------------------------------------------------------- obliczanie
+
+/// Kawałek wyniku `concat`: tekst albo boolean (`t`/`f`); NULL jest pomijany.
+fn piece(v: &Value) -> Option<&str> {
+    match v {
+        Value::Boolean(b) => Some(if *b { "t" } else { "f" }),
+        v => v.as_str(),
+    }
+}
+
+pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
+    let mut v = Vec::with_capacity(c.args.len());
+    for a in &c.args {
+        v.push(eval(a, row, cx)?.into_owned());
+    }
+    match c.f {
+        Scalar::Concat => return Ok(Value::Text(v.iter().filter_map(piece).collect())),
+        Scalar::ConcatWs => {
+            let Some(sep) = v[0].as_str() else { return Ok(Value::Null) };
+            return Ok(Value::Text(v[1..].iter().filter_map(piece).collect::<Vec<_>>().join(sep)));
+        }
+        Scalar::Greatest | Scalar::Least => {
+            let want = if c.f == Scalar::Greatest { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
+            let mut best: Option<Value> = None;
+            for x in v.into_iter().filter(|x| !x.is_null()) {
+                best = match best {
+                    Some(b) if super::types::compare(&x, &b) != want => Some(b),
+                    _ => Some(x),
+                };
+            }
+            return Ok(best.unwrap_or(Value::Null));
+        }
+        Scalar::Random => return Ok(Value::Double(random()?)),
+        _ => {}
+    }
+    if v.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let s = |i: usize| v[i].as_str().unwrap_or_default();
+    let int = |i: usize| v[i].as_i64().unwrap_or_default();
+    let f = |i: usize| v[i].as_f64().unwrap_or_default();
+    Ok(match c.f {
+        Scalar::Substring => Value::Text(substring(s(0), int(1), v.get(2).map(|_| int(2)))?),
+        Scalar::Position => Value::Integer(position(s(0), s(1))),
+        Scalar::Btrim | Scalar::Ltrim | Scalar::Rtrim => {
+            let chars: Vec<char> = if v.len() == 2 { s(1).chars().collect() } else { vec![' '] };
+            let set = |c: char| chars.contains(&c);
+            Value::Text(match c.f {
+                Scalar::Btrim => s(0).trim_matches(set),
+                Scalar::Ltrim => s(0).trim_start_matches(set),
+                _ => s(0).trim_end_matches(set),
+            }
+            .to_string())
+        }
+        Scalar::Replace => Value::Text(if s(1).is_empty() { s(0).to_string() } else { s(0).replace(s(1), s(2)) }),
+        Scalar::Left | Scalar::Right => {
+            let chars: Vec<char> = s(0).chars().collect();
+            let len = chars.len() as i64;
+            let k = int(1);
+            let take = if k >= 0 { k.min(len) } else { (len + k).max(0) } as usize;
+            Value::Text(match c.f {
+                Scalar::Left => chars[..take].iter().collect(),
+                _ => chars[chars.len() - take..].iter().collect(),
+            })
+        }
+        Scalar::Lpad | Scalar::Rpad => {
+            let fill = if v.len() == 3 { s(2) } else { " " };
+            Value::Text(pad(s(0), int(1), fill, c.f == Scalar::Lpad)?)
+        }
+        Scalar::Repeat => {
+            let k = int(1).max(0) as u64;
+            check_length(s(0).len() as u64 * k)?;
+            Value::Text(s(0).repeat(k as usize))
+        }
+        Scalar::Reverse => Value::Text(s(0).chars().rev().collect()),
+        Scalar::Initcap => Value::Text(initcap(s(0))),
+        Scalar::SplitPart => Value::Text(split_part(s(0), s(1), int(2))?),
+        Scalar::StartsWith => Value::Boolean(s(0).starts_with(s(1))),
+        Scalar::Chr => Value::Text(chr(int(0))?.to_string()),
+        Scalar::Ascii => Value::Integer(s(0).chars().next().map_or(0, |c| c as i32)),
+        Scalar::OctetLength | Scalar::BitLength => {
+            let n = match &v[0] {
+                Value::Bytea(b) => b.len(),
+                x => x.as_str().unwrap_or_default().len(),
+            } as i64;
+            let n = if c.f == Scalar::BitLength { n * 8 } else { n };
+            Value::Integer(i32::try_from(n).map_err(|_| sql_err("22003", "integer out of range"))?)
+        }
+        Scalar::Overlay => {
+            let len = v.get(3).map_or(s(1).chars().count() as i64, |_| int(3));
+            let start = int(2);
+            let mut out = substring(s(0), 1, Some(start - 1))?;
+            out.push_str(s(1));
+            out.push_str(&substring(s(0), start.saturating_add(len), None)?);
+            Value::Text(out)
+        }
+        Scalar::Ceil | Scalar::Floor | Scalar::Trunc | Scalar::Sign => match &v[0] {
+            Value::Numeric(x) => Value::Numeric(exact(c.f, x, v.get(1).map(|_| int(1)))?),
+            _ => Value::Double(match c.f {
+                Scalar::Ceil => f(0).ceil(),
+                Scalar::Floor => f(0).floor(),
+                Scalar::Trunc => f(0).trunc(),
+                _ if f(0) == 0.0 || f(0).is_nan() => f(0) * 0.0,
+                _ => f(0).signum(),
+            }),
+        },
+        Scalar::Float(g) => Value::Double(float(g, f(0), v.get(1).map(|_| f(1)))?),
+        Scalar::Power => Value::Double(power(f(0), f(1))?),
+        Scalar::Extract { double } => extract(s(0), &v[1], double)?,
+        Scalar::DateTrunc => date_trunc(s(0), &v[1])?,
+        Scalar::Concat | Scalar::ConcatWs | Scalar::Greatest | Scalar::Least | Scalar::Random => unreachable!("handled above"),
+    })
+}
+
+/// Wynik dłuższy niż 1 GB – jak w PostgreSQL.
+fn check_length(bytes: u64) -> Result<()> {
+    if bytes >= 1 << 30 {
+        return Err(sql_err("54000", "requested length too large"));
+    }
+    Ok(())
+}
+
+/// Znaki od `start` (licząc od 1) przez `len`; części poza napisem są pomijane.
+fn substring(s: &str, start: i64, len: Option<i64>) -> Result<String> {
+    let end = match len {
+        Some(l) if l < 0 => return Err(sql_err("22011", "negative substring length not allowed")),
+        Some(l) => start.saturating_add(l),
+        None => i64::MAX,
+    };
+    let from = start.max(1);
+    if end <= from {
+        return Ok(String::new());
+    }
+    let skip = usize::try_from(from - 1).unwrap_or(usize::MAX);
+    Ok(s.chars().skip(skip).take(usize::try_from(end - from).unwrap_or(usize::MAX)).collect())
+}
+
+fn position(s: &str, sub: &str) -> i32 {
+    match s.find(sub) {
+        Some(byte) => s[..byte].chars().count() as i32 + 1,
+        None => 0,
+    }
+}
+
+fn pad(s: &str, len: i64, fill: &str, left: bool) -> Result<String> {
+    let len = len.max(0) as usize;
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() >= len || fill.is_empty() {
+        return Ok(chars.iter().take(len).collect());
+    }
+    check_length(len as u64 * 4)?;
+    let padding: String = fill.chars().cycle().take(len - chars.len()).collect();
+    Ok(if left { padding + s } else { s.to_string() + &padding })
+}
+
+/// Pierwsza litera każdego słowa (ciągu liter i cyfr) wielka, reszta mała.
+fn initcap(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_word = false;
+    for c in s.chars() {
+        if in_word {
+            out.extend(c.to_lowercase());
+        } else {
+            out.extend(c.to_uppercase());
+        }
+        in_word = c.is_alphanumeric();
+    }
+    out
+}
+
+fn split_part(s: &str, delim: &str, n: i64) -> Result<String> {
+    if n == 0 {
+        return Err(sql_err("22023", "field position must not be zero"));
+    }
+    if delim.is_empty() {
+        return Ok(if n == 1 || n == -1 { s.to_string() } else { String::new() });
+    }
+    let parts: Vec<&str> = s.split(delim).collect();
+    let i = if n > 0 { n - 1 } else { parts.len() as i64 + n };
+    Ok(usize::try_from(i).ok().and_then(|i| parts.get(i)).map_or(String::new(), |p| p.to_string()))
+}
+
+fn chr(code: i64) -> Result<char> {
+    if code == 0 {
+        return Err(sql_err("54000", "null character not permitted"));
+    }
+    if code < 0 {
+        return Err(sql_err("22023", "character number must be positive"));
+    }
+    u32::try_from(code)
+        .ok()
+        .and_then(char::from_u32)
+        .ok_or_else(|| sql_err("54000", format!("requested character too large for encoding: {code}")))
+}
+
+/// `ceil`, `floor`, `trunc` i `sign` dla `numeric` – dokładnie, jak w PostgreSQL.
+fn exact(f: Scalar, x: &Numeric, digits: Option<i64>) -> Result<Numeric> {
+    if f == Scalar::Sign {
+        let sign: i64 = if x.is_zero() { 0 } else if x.is_negative() { -1 } else { 1 };
+        return Ok(Numeric::from(sign));
+    }
+    let digits = digits.unwrap_or(0);
+    // jednostka obcięcia: 10^-digits
+    let unit: Numeric = format!("1e{}", -digits.clamp(-131_072, 16_383)).parse()?;
+    let rest = x.rem(&unit).unwrap_or_else(|| Ok(Numeric::default()))?;
+    let mut r = x.sub(&rest)?; // obcięte w stronę zera
+    if !rest.is_zero() {
+        match f {
+            Scalar::Floor if x.is_negative() => r = r.sub(&unit)?,
+            Scalar::Ceil if !x.is_negative() => r = r.add(&unit)?,
+            _ => {}
+        }
+    }
+    r.round(digits.max(0) as usize)
+}
+
+fn float(f: FloatFn, x: f64, y: Option<f64>) -> Result<f64> {
+    let domain = |msg: &str| Err(sql_err("2201F", msg.to_string()));
+    let log_error = |x: f64| {
+        let msg = if x == 0.0 { "cannot take logarithm of zero" } else { "cannot take logarithm of a negative number" };
+        Err(sql_err("2201E", msg))
+    };
+    let r = match f {
+        FloatFn::Sqrt if x < 0.0 => return domain("cannot take square root of a negative number"),
+        FloatFn::Sqrt => x.sqrt(),
+        FloatFn::Cbrt => x.cbrt(),
+        FloatFn::Exp => {
+            let r = x.exp();
+            if r == 0.0 && x.is_finite() {
+                return Err(sql_err("22003", "value out of range: underflow"));
+            }
+            r
+        }
+        FloatFn::Ln | FloatFn::Log10 if x <= 0.0 => return log_error(x),
+        FloatFn::Ln => x.ln(),
+        FloatFn::Log10 => x.log10(),
+        FloatFn::Degrees => x.to_degrees(),
+        FloatFn::Radians => x.to_radians(),
+        FloatFn::Sin | FloatFn::Cos | FloatFn::Tan if x.is_infinite() => return Err(sql_err("22003", "input is out of range")),
+        FloatFn::Sin => x.sin(),
+        FloatFn::Cos => x.cos(),
+        FloatFn::Tan => x.tan(),
+        FloatFn::Asin | FloatFn::Acos if !(-1.0..=1.0).contains(&x) => return Err(sql_err("22003", "input is out of range")),
+        FloatFn::Asin => x.asin(),
+        FloatFn::Acos => x.acos(),
+        FloatFn::Atan => x.atan(),
+        FloatFn::Atan2 => x.atan2(y.unwrap_or_default()),
+    };
+    if r.is_infinite() && x.is_finite() {
+        return Err(sql_err("22003", "value out of range: overflow"));
+    }
+    Ok(r)
+}
+
+fn power(x: f64, y: f64) -> Result<f64> {
+    if x == 0.0 && y < 0.0 {
+        return Err(sql_err("2201F", "zero raised to a negative power is undefined"));
+    }
+    if x < 0.0 && y.fract() != 0.0 && y.is_finite() {
+        return Err(sql_err("2201F", "a negative number raised to a non-integer power yields a complex result"));
+    }
+    let r = x.powf(y);
+    if r.is_infinite() && x.is_finite() && y.is_finite() {
+        return Err(sql_err("22003", "value out of range: overflow"));
+    }
+    if r == 0.0 && x != 0.0 && x.is_finite() && y.is_finite() {
+        return Err(sql_err("22003", "value out of range: underflow"));
+    }
+    Ok(r)
+}
+
+fn random() -> Result<f64> {
+    let mut b = [0; 8];
+    getrandom::fill(&mut b).map_err(|e| crate::error::Error::Io(std::io::Error::other(e.to_string())))?;
+    // 53 losowe bity → [0, 1)
+    Ok((u64::from_le_bytes(b) >> 11) as f64 / (1u64 << 53) as f64)
+}
+
+// ---------------------------------------------------------------- daty
+
+#[derive(Clone, Copy, PartialEq)]
+enum Unit {
+    Microseconds,
+    Milliseconds,
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Month,
+    Quarter,
+    Year,
+    Decade,
+    Century,
+    Millennium,
+    Dow,
+    Isodow,
+    Doy,
+    Isoyear,
+    Epoch,
+    Timezone,
+    TimezoneHour,
+    TimezoneMinute,
+}
+
+fn unit(name: &str) -> Option<Unit> {
+    Some(match name.to_lowercase().as_str() {
+        "microsecond" | "microseconds" | "us" | "usec" | "usecs" | "useconds" => Unit::Microseconds,
+        "millisecond" | "milliseconds" | "ms" | "msec" | "msecs" | "mseconds" => Unit::Milliseconds,
+        "second" | "seconds" | "s" | "sec" | "secs" => Unit::Second,
+        "minute" | "minutes" | "m" | "min" | "mins" => Unit::Minute,
+        "hour" | "hours" | "h" | "hr" | "hrs" => Unit::Hour,
+        "day" | "days" | "d" => Unit::Day,
+        "week" | "weeks" | "w" => Unit::Week,
+        "month" | "months" | "mon" | "mons" => Unit::Month,
+        "quarter" | "qtr" => Unit::Quarter,
+        "year" | "years" | "y" | "yr" | "yrs" => Unit::Year,
+        "decade" | "decades" | "dec" | "decs" => Unit::Decade,
+        "century" | "centuries" | "c" | "cent" => Unit::Century,
+        "millennium" | "millennia" | "millenniums" | "mil" | "mils" => Unit::Millennium,
+        "dow" => Unit::Dow,
+        "isodow" => Unit::Isodow,
+        "doy" => Unit::Doy,
+        "isoyear" => Unit::Isoyear,
+        "epoch" => Unit::Epoch,
+        "timezone" => Unit::Timezone,
+        "timezone_h" | "timezone_hour" => Unit::TimezoneHour,
+        "timezone_m" | "timezone_minute" => Unit::TimezoneMinute,
+        _ => return None,
+    })
+}
+
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Date(_) => "date",
+        Value::Time(_) => "time without time zone",
+        Value::Timestamp(_) => "timestamp without time zone",
+        _ => "timestamp with time zone",
+    }
+}
+
+fn parse_unit(field: &str, v: &Value) -> Result<Unit> {
+    unit(field).ok_or_else(|| {
+        sql_err("22023", format!("unit \"{}\" not recognized for type {}", field.to_lowercase(), type_name(v)))
+    })
+}
+
+fn not_supported(field: &str, v: &Value) -> crate::error::Error {
+    sql_err("0A000", format!("unit \"{}\" not supported for type {}", field.to_lowercase(), type_name(v)))
+}
+
+/// Tydzień i rok wg ISO 8601 (tydzień z czwartkiem należy do roku tego czwartku).
+fn iso_week(days: i64) -> (i64, i64) {
+    let isodow = (days + 3).rem_euclid(7) + 1; // 1 = poniedziałek
+    let thursday = days - (isodow - 1) + 3;
+    let (year, _, _) = datetime::civil_from_days(thursday);
+    ((thursday - datetime::days_from_civil(year, 1, 1)) / 7 + 1, year)
+}
+
+/// `extract` (numeric) i `date_part` (double precision), jak w PostgreSQL 14+.
+fn extract(field: &str, v: &Value, double: bool) -> Result<Value> {
+    let u = parse_unit(field, v)?;
+    // (dzień, mikrosekundy od północy); data nie ma godziny, godzina nie ma dnia
+    let (days, time) = match *v {
+        Value::Date(d) => (Some(i64::from(d)), None),
+        Value::Time(us) => (None, Some(us)),
+        Value::Timestamp(us) | Value::Timestamptz(us) => (Some(us.div_euclid(DAY)), Some(us.rem_euclid(DAY))),
+        _ => unreachable!("checked when binding"),
+    };
+    let tz = matches!(v, Value::Timestamptz(_));
+    // wynik = jednostki / 10^skala
+    let (units, scale): (i128, u32) = match u {
+        Unit::Timezone | Unit::TimezoneHour | Unit::TimezoneMinute if tz => (0, 0), // strefa sesji to zawsze UTC
+        Unit::Epoch => match (days, time) {
+            (Some(d), Some(t)) => (i128::from(d) * i128::from(DAY) + i128::from(t), 6),
+            (Some(d), None) => (i128::from(d) * 86_400, 0),
+            (None, Some(t)) => (t.into(), 6),
+            (None, None) => unreachable!(),
+        },
+        Unit::Microseconds | Unit::Milliseconds | Unit::Second | Unit::Minute | Unit::Hour => {
+            let Some(t) = time else { return Err(not_supported(field, v)) };
+            match u {
+                Unit::Microseconds => ((t % 60_000_000).into(), 0),
+                Unit::Milliseconds => ((t % 60_000_000).into(), 3),
+                Unit::Second => ((t % 60_000_000).into(), 6),
+                Unit::Minute => ((t / 60_000_000 % 60).into(), 0),
+                _ => ((t / 3_600_000_000).into(), 0),
+            }
+        }
+        _ => {
+            let Some(d) = days.filter(|_| !matches!(u, Unit::Timezone | Unit::TimezoneHour | Unit::TimezoneMinute)) else {
+                return Err(not_supported(field, v));
+            };
+            let (y, m, day) = datetime::civil_from_days(d);
+            let dow = (d + 4).rem_euclid(7); // 0 = niedziela
+            let n = match u {
+                Unit::Day => day,
+                Unit::Month => m,
+                Unit::Quarter => (m - 1) / 3 + 1,
+                Unit::Year => y,
+                Unit::Decade => y.div_euclid(10),
+                Unit::Century => (y + 99).div_euclid(100),
+                Unit::Millennium => (y + 999).div_euclid(1000),
+                Unit::Dow => dow,
+                Unit::Isodow => if dow == 0 { 7 } else { dow },
+                Unit::Doy => d - datetime::days_from_civil(y, 1, 1) + 1,
+                Unit::Week => iso_week(d).0,
+                _ => iso_week(d).1,
+            };
+            (n.into(), 0)
+        }
+    };
+    let pow = 10i128.pow(scale);
+    if double {
+        return Ok(Value::Double(units as f64 / pow as f64));
+    }
+    let sign = if units < 0 { "-" } else { "" };
+    let (whole, frac) = (units.unsigned_abs() / pow as u128, units.unsigned_abs() % pow as u128);
+    let text = match scale {
+        0 => format!("{sign}{whole}"),
+        _ => format!("{sign}{whole}.{frac:0width$}", width = scale as usize),
+    };
+    Ok(Value::Numeric(text.parse()?))
+}
+
+/// `date_trunc`: początek jednostki, w której wypada chwila (tydzień zaczyna się w poniedziałek).
+fn date_trunc(field: &str, v: &Value) -> Result<Value> {
+    let u = parse_unit(field, v)?;
+    let (Value::Timestamp(us) | Value::Timestamptz(us)) = *v else { unreachable!("checked when binding") };
+    let (days, time) = (us.div_euclid(DAY), us.rem_euclid(DAY));
+    let (y, m, _) = datetime::civil_from_days(days);
+    let start = |y: i64, m: i64| datetime::days_from_civil(y, m, 1) * DAY;
+    let r = match u {
+        Unit::Microseconds => us,
+        Unit::Milliseconds => us - us.rem_euclid(1_000),
+        Unit::Second => us - us.rem_euclid(1_000_000),
+        Unit::Minute => us - us.rem_euclid(60_000_000),
+        Unit::Hour => us - us.rem_euclid(3_600_000_000),
+        Unit::Day => us - time,
+        Unit::Week => (days - (days + 3).rem_euclid(7)) * DAY,
+        Unit::Month => start(y, m),
+        Unit::Quarter => start(y, (m - 1) / 3 * 3 + 1),
+        Unit::Year => start(y, 1),
+        Unit::Decade => start(y - y.rem_euclid(10), 1),
+        Unit::Century => start(((y + 99).div_euclid(100) - 1) * 100 + 1, 1),
+        Unit::Millennium => start(((y + 999).div_euclid(1000) - 1) * 1000 + 1, 1),
+        _ => return Err(not_supported(field, v)),
+    };
+    let r = datetime::check_timestamp(r)?;
+    Ok(if matches!(v, Value::Timestamp(_)) { Value::Timestamp(r) } else { Value::Timestamptz(r) })
+}

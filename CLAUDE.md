@@ -155,6 +155,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/numeric.rs` | `Numeric`: dokładne liczby dziesiętne (podstawa 10⁹), skale wyników jak w PostgreSQL |
 | `src/sql/json.rs` | `Jsonb` (postać binarna), `Json` (sprawdzony tekst): parser z błędami jak w PostgreSQL, nawigacja bez kopiowania (`Node`), kolejność i klucz indeksu, `@>`, `||`, `jsonb_set` itd. |
 | `src/sql/jsonfn.rs` | Operatory i funkcje JSON w SQL: wiązanie typów (`bind_op`, `bind_call`) → `Bound::Json(JsonCall)`, wykonanie (`eval_json`), agregaty `jsonb_agg`/`jsonb_object_agg` |
+| `src/sql/func.rs` | Funkcje skalarne jak w PostgreSQL (tekst, liczby, `extract`/`date_part`/`date_trunc`, `greatest`/`least`, `random`): wiązanie (`bind` → `Bound::Call(Call)`, wybór wariantu jak w PostgreSQL) i wykonanie (`eval_call`); `Call::stable` = funkcja STABLE (nie do indeksu) |
 | `src/sql/srf.rs` | Funkcje zwracające wiersze w FROM (`generate_series`, `unnest`, `jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys` + `json_*`): wiązanie (`bind` → `FuncScan`) i wiersze po jednym (`Scan`) |
 | `src/sql/datetime.rs` | Daty i czas: kalendarz, parsowanie ISO, zapis tekstowy (zawsze UTC) |
 | `src/sql/expr.rs` | `Binder` (nazwy i typy → `Bound`), funkcje, agregaty, `Session` (dostęp do katalogu), `Subquery`, `eval` (NULL trójwartościowy, LIKE) |
@@ -466,6 +467,14 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Flyway podaje nazwę bazy z wersją („Jadeite 0.1”), więc `handlesDatabaseProductNameAndVersion` sprawdza początek.
   Spring Boot wymaga `spring.datasource.driver-class-name` (zgaduje klasę tylko dla baz ze swojej listy). HikariCP zamyka połączenie
   po SQLSTATE `0A000` (jak przy PostgreSQL).
+- **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
+  idzie jako `double precision`, `numeric` zostaje `numeric`; `extract` zwraca `numeric` (sekundy ze skalą 6), `date_part` – `double`;
+  `date_trunc(date)` daje `timestamptz`. Składnia specjalna (`extract(f FROM x)`, `substring(x FROM a FOR b)`, `position(a IN b)`,
+  `trim(BOTH x FROM y)`, `overlay(... PLACING ...)`) jest w parserze zamieniana na zwykłe wywołanie (`special_call`). Literał bez typu
+  w drugim argumencie `substring` to w PostgreSQL wyrażenie regularne → `0A000`. Błąd literału przy wiązaniu (`left('a', 'b')` → 22P02)
+  zgłasza `func::Fail`, nie 42883. `concat`, `concat_ws` i funkcje dat na `timestamptz` są STABLE (zależą od strefy sesji), więc
+  indeks na nich → 42P17 (`Bound::is_immutable`); `random()` jest zmienne (`is_volatile`). `concat` pisze boolean jako `t`/`f`
+  (postać wyjściowa), choć `true::text` = `true`.
 - **Tablice** istnieją tylko w składni (`Expr::Array`, `Expr::ArrayCast`): `unnest` zamienia je na listę wyrażeń; gdzie indziej
   `0A000`. Nazwa kolumny jak w PostgreSQL: funkcja z jedną kolumną bez nazwanego wyniku (`generate_series`, `unnest`, `*_object_keys`)
   bierze nazwę od aliasu; `*_elements` mają `value`, `*_each` – `key`, `value`.
@@ -497,9 +506,11 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   i inne ustawienia są wspólne dla bazy (bierze je pierwsze połączenie); `java.sql.Timestamp` idzie jako `timestamp` (czas lokalny
   JVM) – pgjdbc wysyła go bez typu i serwer dopasowuje do kolumny; biblioteka natywna w JAR-ze tylko dla bieżącego systemu (9c);
   `getIndexInfo` zna tylko klucz główny i UNIQUE (`information_schema` nie ma indeksów); nazwy kluczy obcych łączone bez tabeli.
-- Hibernate (znalezione testem 9b, do decyzji właściciela): rdzeń nie ma `FOR UPDATE` (blokady pesymistyczne), większości funkcji
-  skalarnych (`extract`, `substring`, `position`, `trim`, `mod`, `power`, `greatest`/`least`, `date_trunc`...; parser zwraca `0A000`
-  dla składni specjalnej), `INTERVAL`, typów `real` i `char(n)` (zmiana formatu), tablic, `SET`.
+- Hibernate (znalezione testem 9b): rdzeń nie ma jeszcze `FOR UPDATE` (blokady pesymistyczne – krok 2 w 9b+), typów `real`
+  i `char(n)` (krok 3, format 11), a także `INTERVAL` (arytmetyka dat; osobna decyzja), tablic, `SET`.
+- Funkcje skalarne: brak `to_char`/`to_date`/`format`, wyrażeń regularnych (`substring(x FROM 'wzorzec')`, `~`, `regexp_*` → `0A000`),
+  `sqrt`/`exp`/`ln`/`log`/`power` dla `numeric` (`0A000` z podpowiedzią rzutowania na `double precision`), `log(b, x)`, `width_bucket`;
+  `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
 - Funkcje w FROM: tylko te z `srf::is_srf`; brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`, `LATERAL (SELECT ...)`,
   `generate_series` dla dat (brak `INTERVAL`), typu tablicowego (`unnest` tylko z `ARRAY[...]` i literałem `'{...}'::typ[]`).
 - JSON: brak `jsonpath`, `json_agg`/`json_object_agg`,
@@ -712,6 +723,9 @@ tych samych operacji w API Rusta z tej sesji:
 Narzut na wywołanie ~0,3–0,4 µs: arena i kopie argumentów, alokacja i kopia bufora odpowiedzi, opis instrukcji (`describe`)
 przed wykonaniem. Pomysły na później: bufor odpowiedzi wielokrotnego użytku, `Linker.Option.critical` dla krótkich wywołań,
 pamięć planu po stronie `PreparedStatement`.
+
+Osiemnasta sesja – 9b+ krok 1, funkcje skalarne (mediana z 5, na przemian z 9b): bez regresji (−4,4…+5,4%; `Bound` bez zmian,
+nowy wariant `Bound::Call` w `Box`). „get 64 KiB” +23% to znany skok między kompilacjami.
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 
