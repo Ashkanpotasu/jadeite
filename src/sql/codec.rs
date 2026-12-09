@@ -30,7 +30,10 @@
 //! W indeksie unikalnym bez NULL-i wartością wpisu jest klucz wiersza; w pozostałych klucz
 //! wiersza jest dopisany na końcu klucza, a wartość jest pusta.
 
-use super::catalog::{Index, Table};
+use std::borrow::Cow;
+
+use super::catalog::{Index, Part, Table};
+use super::expr::{eval, eval_bool};
 use super::json::{self, Json, Jsonb};
 use super::numeric::Numeric;
 use super::types::{DataType, Value, int_value};
@@ -111,15 +114,45 @@ pub fn push_nullable(out: &mut Vec<u8>, v: &Value) {
     }
 }
 
-/// Wpis indeksu dla wiersza: (klucz, wartość).
-pub fn index_entry(ix: &Index, row: &[Value], row_key: &[u8]) -> (Vec<u8>, Vec<u8>) {
+/// Wartości części klucza indeksu dla wiersza (kolumny albo policzone wyrażenia).
+pub fn part_values<'r>(ix: &Index, row: &'r [Value]) -> Result<Vec<Cow<'r, Value>>> {
+    let mut out = Vec::with_capacity(ix.parts.len());
+    for p in &ix.parts {
+        out.push(match p {
+            Part::Column(c) => Cow::Borrowed(&row[*c]),
+            Part::Expr(e) => Cow::Owned(eval(&e.bound, row, None)?.into_owned()),
+        });
+    }
+    Ok(out)
+}
+
+/// Wpis indeksu dla wiersza: (klucz, wartość). `None`, gdy wiersz nie spełnia warunku indeksu
+/// częściowego. Błąd = wyrażenie indeksu nie dało się policzyć dla tego wiersza.
+pub fn index_entry(ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    if let Some(p) = &ix.predicate
+        && eval_bool(&p.bound, row, None)? != Some(true)
+    {
+        return Ok(None);
+    }
     let mut key = Vec::with_capacity(32);
-    ix.columns.iter().for_each(|&c| push_nullable(&mut key, &row[c]));
-    if ix.unique && !ix.columns.iter().any(|&c| row[c].is_null()) {
-        return (key, row_key.to_vec());
+    let mut nulls = false;
+    if ix.columns.is_empty() {
+        for v in part_values(ix, row)? {
+            nulls |= v.is_null();
+            push_nullable(&mut key, &v);
+        }
+    } else {
+        // zwykły indeks bez kopii wartości
+        for &c in &ix.columns {
+            nulls |= row[c].is_null();
+            push_nullable(&mut key, &row[c]);
+        }
+    }
+    if ix.unique && !nulls {
+        return Ok(Some((key, row_key.to_vec())));
     }
     key.extend(row_key);
-    (key, Vec::new())
+    Ok(Some((key, Vec::new())))
 }
 
 /// Klucz wiersza, na który wskazuje wpis indeksu.
@@ -128,9 +161,9 @@ pub fn index_target(t: &Table, ix: &Index, key: &[u8], value: Vec<u8>) -> Result
         return Ok(value);
     }
     let mut r = Reader(key);
-    for &c in &ix.columns {
+    for i in 0..ix.parts.len() {
         match r.u8()? {
-            1 => drop(r.key_value(t.columns[c].ty)?),
+            1 => drop(r.key_value(ix.part_type(t, i))?),
             2 => {}
             _ => return Err(corrupt()),
         }

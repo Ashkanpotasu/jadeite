@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::Shared;
 use super::ast::*;
 use super::catalog::{self, Sequence, Table};
-use super::codec::{encode_row, index_entry, row_key};
+use super::codec::{encode_row, index_entry, part_values, row_key};
 use super::ddl::{self, join_names};
 use super::expr::{Binder, Bound, Lookup, ScopeTable, Session, Ty, assign, eval, eval_bool};
 use super::foreign::Effects;
@@ -222,8 +222,8 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::DropSequence { names, if_exists } => {
             names.iter().try_for_each(|n| ddl::drop_sequence(w, env, n, *if_exists))?;
         }
-        Statement::CreateIndex { name, if_not_exists, unique, table, columns } => {
-            ddl::create_index(w, name.as_ref(), *if_not_exists, *unique, table, columns)?;
+        Statement::CreateIndex { name, if_not_exists, unique, table, parts, predicate } => {
+            ddl::create_index(w, name.as_ref(), *if_not_exists, *unique, table, parts, predicate.as_ref())?;
         }
         Statement::DropIndex { names, if_exists } => names.iter().try_for_each(|n| ddl::drop_index(w, n, *if_exists))?,
         Statement::Insert(i) => return insert(w, env, i),
@@ -305,25 +305,45 @@ pub(super) fn checked_key(t: &Table, row: &[Value]) -> Result<Vec<u8>> {
     Ok(key)
 }
 
-pub(super) fn checked_entry(ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
-    let entry = index_entry(ix, row, key);
-    if entry.0.len() > MAX_KEY_SIZE {
-        let msg = format!("index row size {} exceeds maximum {MAX_KEY_SIZE} for index \"{}\"", entry.0.len(), ix.name);
+pub(super) fn checked_entry(ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let entry = index_entry(ix, row, key)?;
+    if let Some((k, _)) = &entry
+        && k.len() > MAX_KEY_SIZE
+    {
+        let msg = format!("index row size {} exceeds maximum {MAX_KEY_SIZE} for index \"{}\"", k.len(), ix.name);
         return Err(sql_err("54000", msg));
     }
     Ok(entry)
 }
 
+/// `Key (a, lower(b))=(1, x)` dla wiersza – do komunikatów o duplikatach.
+pub(super) fn index_key_text(t: &Table, ix: &catalog::Index, row: &[Value]) -> String {
+    let names: Vec<&str> = ix.parts.iter().map(|p| match p {
+        catalog::Part::Column(c) => t.columns[*c].name.as_str(),
+        catalog::Part::Expr(e) => e.text.as_str(),
+    }).collect();
+    let values: Vec<String> = match part_values(ix, row) {
+        Ok(v) => v.iter().map(|v| v.to_string()).collect(),
+        Err(_) => vec!["?".into(); names.len()],
+    };
+    format!("Key ({})=({})", names.join(", "), values.join(", "))
+}
+
 pub(super) fn add_index_entry(w: &mut WriteView, t: &Table, ix: &catalog::Index, key: &[u8], row: &[Value]) -> Result<()> {
-    let (k, v) = checked_entry(ix, row, key)?;
+    let Some((k, v)) = checked_entry(ix, row, key)? else { return Ok(()) };
     match BTree::new(w, Root::Fixed(ix.root)).insert_new(&k, &v)? {
         true => Ok(()),
-        false => Err(duplicate(t, &ix.name, &ix.columns, row)),
+        false => {
+            let mut e = sql_err("23505", format!("duplicate key value violates unique constraint \"{}\"", ix.name));
+            set_detail(&mut e, format!("{} already exists.", index_key_text(t, ix, row)));
+            Err(e)
+        }
     }
 }
 
 fn remove_index_entry(w: &mut WriteView, ix: &catalog::Index, key: &[u8], row: &[Value]) -> Result<()> {
-    match BTree::new(w, Root::Fixed(ix.root)).delete(&index_entry(ix, row, key).0)? {
+    let Some((k, _)) = index_entry(ix, row, key)? else { return Ok(()) };
+    match BTree::new(w, Root::Fixed(ix.root)).delete(&k)? {
         true => Ok(()),
         false => Err(Error::Corruption(format!("index \"{}\" has no entry for an existing row", ix.name))),
     }
@@ -562,9 +582,12 @@ pub(super) fn update_rows(
             continue;
         }
         BTree::new(&mut *w, t.tree()).insert(key, &encode_row(t, new))?;
-        let changed: Vec<usize> = (0..t.indexes.len())
-            .filter(|&i| index_entry(&t.indexes[i], old, key) != index_entry(&t.indexes[i], new, key))
-            .collect();
+        let mut changed = Vec::new();
+        for (i, ix) in t.indexes.iter().enumerate() {
+            if index_entry(ix, old, key)? != index_entry(ix, new, key)? {
+                changed.push(i);
+            }
+        }
         if !changed.is_empty() {
             changed.iter().try_for_each(|&i| remove_index_entry(w, &t.indexes[i], key, old))?;
             entries.push((key, new, changed));

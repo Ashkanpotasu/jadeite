@@ -125,8 +125,23 @@ pub enum Statement {
     Delete { table: TableRef, filter: Option<Expr>, returning: Vec<SelectItem> },
     CreateSequence { name: Name, if_not_exists: bool, options: SequenceOptions },
     DropSequence { names: Vec<Name>, if_exists: bool },
-    CreateIndex { name: Option<Name>, if_not_exists: bool, unique: bool, table: Name, columns: Vec<Name> },
+    CreateIndex {
+        name: Option<Name>,
+        if_not_exists: bool,
+        unique: bool,
+        table: Name,
+        parts: Vec<IndexPart>,
+        /// Indeks częściowy: `WHERE warunek` i jego tekst.
+        predicate: Option<(Expr, String)>,
+    },
     DropIndex { names: Vec<Name>, if_exists: bool },
+}
+
+/// Część klucza w `CREATE INDEX`: kolumna albo wyrażenie (z tekstem, jak w CHECK).
+#[derive(Debug, Clone, PartialEq)]
+pub enum IndexPart {
+    Column(Name),
+    Expr { expr: Expr, text: String, pos: usize },
 }
 
 /// Parametry sekwencji, już z uzupełnionymi wartościami domyślnymi.

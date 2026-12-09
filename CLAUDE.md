@@ -104,12 +104,12 @@ czas i awarie – jak TigerBeetle).
 8. **Faza 8** (podział zatwierdzony przez właściciela, grudzień 2026):
    - ✅ **8a**: backup online (`backup_to`) ze spójnego snapshotu, przy okazji szyfrowanie/odszyfrowanie/wymiana klucza
      danych; bez zmiany formatu. W Javie jako metoda sterownika (PostgreSQL nie ma SQL-a do backupu).
-   - **8b**: `jsonb` (operatory i funkcje jak w PostgreSQL) + indeksy na wyrażeniach; format 9. Decyzje właściciela
+   - ✅ **8b**: `jsonb` (operatory i funkcje jak w PostgreSQL) + indeksy na wyrażeniach; format 9. Decyzje właściciela
      (grudzień 2026): także `json` (sprawdzony tekst, operatory parsują przy użyciu); funkcje zwracające wiersze w FROM
      (`jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys`, `generate_series`, `unnest`; jak w PostgreSQL domyślnie
      LATERAL); indeksy częściowe (`WHERE`) razem z indeksami na wyrażeniach; w API `Value::Jsonb(Jsonb)` (własny typ,
      `Jsonb::parse`, `Display` jak w PostgreSQL) i `Value::Json(..)`. Na później: `jsonpath`. Kroki (osobne commity):
-     ✅ 8b1 typy + operatory + funkcje (format 9), ✅ 8b2 funkcje w FROM, 8b3 indeksy na wyrażeniach i częściowe (format 10).
+     ✅ 8b1 typy + operatory + funkcje (format 9), ✅ 8b2 funkcje w FROM, ✅ 8b3 indeksy na wyrażeniach i częściowe (format 10).
    - potem **faza 9**, a po niej:
    - **8c**: pełny tekst (`tsvector`/`tsquery`, `@@`, indeks odwrócony GIN – też dla `jsonb @>`).
    - **8d**: wektory jak pgvector (`vector(n)`, `<->`, `<=>`, `<#>`, indeks HNSW).
@@ -123,7 +123,7 @@ czas i awarie – jak TigerBeetle).
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–7, 8a, 8b1, 8b2)
+## Stan obecny (fazy 1–7, 8a, 8b)
 
 ### Moduły
 | Plik | Odpowiedzialność |
@@ -159,9 +159,9 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/ddl.rs` | CREATE/ALTER/DROP; `rebuild` przepisuje tabelę do nowych drzew |
 | `src/sql/foreign.rs` | Klucze obce: `Effects` zbiera kaskady i sprawdzenia, `settle` na końcu instrukcji |
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
-| `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów |
+| `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–9 (7 zaszyfrowany, 9 z JSON-em) |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–10 (7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
 
 ### Publiczne API
@@ -218,7 +218,7 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 9; wersje 3–8 otwierają się bez konwersji)
+### Format pliku (wersja formatu 10; wersje 3–9 otwierają się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5`). Liczby w little-endian.
@@ -247,6 +247,10 @@ pierwsze, potem po bajtach, bez powtórzeń, bez `\0`). Odczyt z dysku sprawdza 
 z niej czyta. Klucz `jsonb` w indeksie (`top_key`) zachowuje kolejność PostgreSQL, ale gubi skalę liczb (`1.0` = `1`), więc
 kolumna `jsonb` w kluczu głównym jest też zapisana w wierszu (`key_is_lossless`). Plik dostaje numer 9 przy pierwszej
 zmianie nagłówka (każde CREATE/ALTER ją robi), więc tabela z JSON-em nigdy nie trafi do pliku z numerem 8.
+Wersja 10 dodała indeksy na wyrażeniach i częściowe (opis tabeli w wersji 4). Indeks w opisie: nazwa, korzeń, flagi (`1` UNIQUE,
+`2` ograniczenie, `4` częściowy), liczba części varint, każda część `[numer kolumny + 1 varint]` albo `[0][tekst wyrażenia]`,
+przy fladze `4` na końcu tekst warunku. Teksty są parsowane i wiązane przy wczytaniu (`Table::bind_indexes`), jak CHECK.
+Wiersz niespełniający warunku nie ma wpisu w indeksie. `CREATE INDEX` zmienia nagłówek, więc taki indeks nie trafi do pliku 9.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -407,6 +411,14 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   spoza tego JOIN-a → `0A000`. Złączenie LATERAL (`Join::lateral`) liczy funkcję dla każdego lewego wiersza (`Candidates::Function`),
   nigdy nie trafia do tablicy skrótów i nie bierze udziału w zmianie kolejności JOIN-ów (`order::flatten`). Wiersze powstają po
   jednym (`Scan::next`), więc `LIMIT` przerywa liczenie. Szacunek wierszy funkcji = `UNKNOWN_ROWS`.
+- **Indeksy na wyrażeniach i częściowe** (8b3): część klucza to kolumna albo wyrażenie (tylko funkcje niezmienne – `now()`,
+  sekwencje i `gen_random_uuid()` → 42P17; podzapytanie → `0A000`; wynik `json` → 42704). Planer dopasowuje warunki
+  zapytania do części strukturalnie (`Bound ==`, `access::is_part`), więc `lower(email) = $1` trafia w indeks. Indeks częściowy
+  wchodzi w grę tylko, gdy każdy człon jego WHERE wynika z członu WHERE zapytania (`usable`/`implies`: ten sam człon, `=`/`<>`
+  z zamienionymi stronami, `x IS NOT NULL` z porównania, IN, BETWEEN, LIKE, `IS TRUE`). `Index::columns` jest niepuste tylko dla
+  indeksu „zwykłego” (same kolumny, bez WHERE) – tylko taki może być ograniczeniem UNIQUE i celem klucza obcego. Błąd wyrażenia
+  przy zapisie wiersza (np. dzielenie przez 0) przerywa instrukcję, jak w PostgreSQL. `DROP COLUMN` usuwa indeksy używające
+  kolumny także w wyrażeniu lub warunku; `RENAME COLUMN` poprawia ich teksty.
 - **Tablice** istnieją tylko w składni (`Expr::Array`, `Expr::ArrayCast`): `unnest` zamienia je na listę wyrażeń; gdzie indziej
   `0A000`. Nazwa kolumny jak w PostgreSQL: funkcja z jedną kolumną bez nazwanego wyniku (`generate_series`, `unnest`, `*_object_keys`)
   bierze nazwę od aliasu; `*_elements` mają `value`, `*_each` – `key`, `value`.
@@ -435,8 +447,10 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 ### Znane ograniczenia
 - Funkcje w FROM: tylko te z `srf::is_srf`; brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`, `LATERAL (SELECT ...)`,
   `generate_series` dla dat (brak `INTERVAL`), typu tablicowego (`unnest` tylko z `ARRAY[...]` i literałem `'{...}'::typ[]`).
-- JSON: brak `jsonpath`, indeksów na wyrażeniach (8b3), `json_agg`/`json_object_agg`,
+- JSON: brak `jsonpath`, `json_agg`/`json_object_agg`,
   `ORDER BY` w agregacie, `jsonb - text[]`, `jsonb_set_lax`, `jsonb_path_*`; ścieżki tylko jako literał.
+- Indeksy: bez `DESC`, `NULLS`, `COLLATE`, `INCLUDE`, `CONCURRENTLY`; implikacja dla indeksów częściowych tylko prosta
+  (PostgreSQL dowodzi też `x > 10` ⇒ `x > 5`).
 - SQL: brak `TRUNCATE`, widoków, `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed zmianą danych i zmian danych w `WITH`, `RANGE n`/`GROUPS`/`EXCLUDE`/`FILTER` w oknach, dziedziczenia okien, `NATURAL`, `LATERAL` przed podzapytaniem, `UPDATE FROM`, `DELETE USING`, `FOR UPDATE`, podzapytań w `RETURNING`, `INTERVAL`, `EXPLAIN` dla zmian danych;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);
@@ -616,6 +630,17 @@ w `Box` (`State` znów 56 B) wyniki jak w 8b1 (INSERT ~1,34 mln/s, UPDATE ~520 t
 |---|---|
 | `generate_series` z filtrem (wiersze/s) | ~26 000 000 |
 | LATERAL `jsonb_array_elements_text`, 100 tys. dokumentów × 10 (elementy/s) | ~11 600 000 |
+
+Szesnasta sesja – faza 8b3 (mediana z 5, na przemian z 8b2): bez regresji (−3,8…+3,6%; `Bound`, `State` i `Query` bez zmian).
+
+| Operacja SQL | 8b3 |
+|---|---|
+| `CREATE INDEX` na `(body->>'email')`, 100 tys. dokumentów (wiersze/s) | ~1 900 000 |
+| SELECT przez indeks na `(body->>'email')` | ~180 000 |
+
+Wyszukiwanie przez indeks na wyrażeniu jest tak samo szybkie jak przez zwykły indeks nieunikalny na kolumnie TEXT
+(sprawdzone obok siebie: ~178 / ~176 / ~173 tys./s dla `e`, `lower(e)`, `body->>'email'`). Wolny jest odczyt indeksu
+nieunikalnego jako taki (szacowanie + iterator dekodujący cały liść – zadanie 10), a nie wyrażenie.
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

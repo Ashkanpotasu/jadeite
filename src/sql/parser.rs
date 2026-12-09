@@ -627,18 +627,43 @@ impl<'a> Parser<'a> {
             return Err(self.unsupported("an index method other than btree"));
         }
         self.expect_op("(")?;
-        let columns = self.comma_list(|p| {
-            if p.is_op("(") || matches!(p.peek_at(1), Tok::Op("(")) {
-                return Err(p.unsupported("an index on an expression"));
-            }
-            let name = p.name()?;
+        let parts = self.comma_list(|p| {
+            let part = p.index_part()?;
             p.eat_kw("asc");
             p.reject(&["desc", "nulls", "collate"])?;
-            Ok(name)
+            Ok(part)
         })?;
         self.expect_op(")")?;
-        self.reject(&["where", "include", "with", "nulls", "tablespace"])?;
-        Ok(Statement::CreateIndex { name, if_not_exists, unique, table, columns })
+        self.reject(&["include", "with", "nulls", "tablespace"])?;
+        let predicate = match self.eat_kw("where") {
+            true => {
+                let start = self.pos();
+                let e = self.without_subqueries("index predicate", Self::expr)?;
+                Some((e, self.sql[start..self.toks[self.i - 1].end].to_string()))
+            }
+            false => None,
+        };
+        Ok(Statement::CreateIndex { name, if_not_exists, unique, table, parts, predicate })
+    }
+
+    /// Kolumna, `(wyrażenie)` albo wywołanie funkcji.
+    fn index_part(&mut self) -> Result<IndexPart> {
+        let pos = self.pos();
+        let parens = self.eat_op("(");
+        if !parens && !matches!(self.peek_at(1), Tok::Op("(")) {
+            return Ok(IndexPart::Column(self.name()?));
+        }
+        let start = self.pos();
+        let expr = self.without_subqueries("index expression", Self::expr)?;
+        let text = self.sql[start..self.toks[self.i - 1].end].to_string();
+        if parens {
+            self.expect_op(")")?;
+        }
+        Ok(match expr {
+            // `(kolumna)` to zwykła kolumna
+            Expr::Column { table: None, name } => IndexPart::Column(name),
+            expr => IndexPart::Expr { expr, text, pos },
+        })
     }
 
     fn create_table(&mut self) -> Result<CreateTable> {

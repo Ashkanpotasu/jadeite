@@ -442,8 +442,13 @@ fn interleaved_tables_keep_pages_full() {
 /// Losowo poskładane i zepsute zapytania: wynik albo błąd SQL, nigdy panika.
 #[test]
 fn garbage_sql_never_panics() {
-    let db = TempDb::with(&["CREATE TABLE t (id INT PRIMARY KEY, v TEXT)", "INSERT INTO t VALUES (1, 'ą'), (2, NULL)"]);
+    let db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)",
+        "CREATE INDEX t_lower ON t (lower(v), (id % 3)) WHERE id > 0",
+        "INSERT INTO t VALUES (1, 'ą'), (2, NULL)",
+    ]);
     let words = [
+        "lower(v)", "lower(", "(id % 3)", "CREATE INDEX ON t (", "CREATE UNIQUE INDEX ON t ((", "random()", "gen_random_uuid()",
         "SELECT", "FROM", "t", "WHERE", "id", "v", "*", ",", "(", ")", "=", "<", "-", "+", "/", "%", "||", "1", "0", "2.5", "'a'", "''",
         "NULL", "NOT", "AND", "OR", "IN", "BETWEEN", "LIKE", "ESCAPE", "IS", "DISTINCT", "::", "int", "text", "varchar(1)", "float8", "bytea",
         "CAST", "AS", "ORDER", "BY", "LIMIT", "OFFSET", "FETCH", "FIRST", "ROWS", "ONLY", "INSERT INTO t", "VALUES", "DEFAULT", "UPDATE t SET",
@@ -454,7 +459,7 @@ fn garbage_sql_never_panics() {
         "jsonb_set(", "jsonb_build_object(", "to_jsonb(", "jsonb_agg(", "jsonb_object_agg(", "jsonb_typeof(", "json_build_array(",
         "UNION", "UNION ALL SELECT 1", "INTERSECT SELECT", "EXCEPT (", "VALUES (1, 2), (3,", "WITH c AS (SELECT", "c", "r", "OVER (", "OVER ()", "OVER w", "WINDOW w AS (", "PARTITION BY", "ROWS 1", "PRECEDING", "FOLLOWING", "row_number()", "lag(", "ntile(2)",
     ];
-    let starts = ["SELECT", "SELECT id FROM t WHERE", "SELECT v, id FROM t ORDER BY", "SELECT * FROM t a JOIN t b", "SELECT id FROM t WHERE id IN (SELECT", "SELECT CASE WHEN", "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM t b WHERE", "UPDATE t SET v =", "DELETE FROM t WHERE", "INSERT INTO t VALUES (3,", "SELECT id FROM t UNION SELECT", "WITH c(id) AS (SELECT id FROM t) SELECT * FROM c", "WITH RECURSIVE r(id) AS (SELECT 1 UNION SELECT id FROM r WHERE", "SELECT row_number() OVER (", "SELECT sum(id) OVER (ORDER BY id ROWS", ""];
+    let starts = ["SELECT", "SELECT id FROM t WHERE", "SELECT v, id FROM t ORDER BY", "SELECT * FROM t a JOIN t b", "SELECT id FROM t WHERE id IN (SELECT", "SELECT CASE WHEN", "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM t b WHERE", "UPDATE t SET v =", "DELETE FROM t WHERE", "INSERT INTO t VALUES (3,", "SELECT id FROM t UNION SELECT", "WITH c(id) AS (SELECT id FROM t) SELECT * FROM c", "WITH RECURSIVE r(id) AS (SELECT 1 UNION SELECT id FROM r WHERE", "SELECT row_number() OVER (", "SELECT sum(id) OVER (ORDER BY id ROWS", "CREATE INDEX ON t (", "CREATE UNIQUE INDEX i ON t ((", "CREATE INDEX ON t (v) WHERE", "SELECT id FROM t WHERE lower(v) =", ""];
     let mut rng = Rng(77);
     let mut ok = 0;
     for _ in 0..90_000 {
@@ -1185,6 +1190,27 @@ fn json_format_9_file_still_works() {
     assert_eq!(show(&db, "SELECT j FROM big"), big);
 }
 
+#[test]
+fn expression_index_format_10_file_still_works() {
+    let mut db = TempDb::new();
+    db.db = None;
+    remove(&db.path);
+    std::fs::write(&db.path, include_bytes!("data/format10.jdt")).unwrap();
+    db.reopen();
+    db.check_integrity().unwrap();
+    check(&db, &[
+        ("SELECT id FROM u WHERE lower(email) = 'user3@x.org' AND deleted_at IS NULL", "301"),
+        ("SELECT count(*) FROM u WHERE n * 2 = 4", "30"),
+        ("SELECT count(*) FROM d WHERE doc->>'kind' = 'k2' AND doc ? 'kind'", "10"),
+    ]);
+    assert!(show(&db, "EXPLAIN SELECT id FROM u WHERE lower(email) = 'a' AND deleted_at IS NULL").contains("u_email_ci"));
+    assert!(show(&db, "EXPLAIN SELECT id FROM u WHERE n * 2 = 4").contains("u_calc"));
+    assert!(show(&db, "EXPLAIN SELECT id FROM d WHERE doc->>'kind' = 'k2' AND doc ? 'kind'").contains("d_kind"));
+    assert_eq!(code(&db, "INSERT INTO u VALUES (302, 'USER4@x.org', 0, NULL)"), "23505");
+    db.execute("INSERT INTO u VALUES (302, 'USER6@x.org', 0, NULL)", &[]).unwrap();
+    db.check_integrity().unwrap();
+}
+
 /// Starszy plik dostaje numer bieżącego formatu (od 8) w tej samej transakcji, w której pojawia się
 /// pierwsza skompresowana wartość (starsza wersja programu nie otworzy go wtedy omyłkowo).
 #[test]
@@ -1201,7 +1227,7 @@ fn older_file_is_upgraded_by_first_compressed_value() {
     db.reopen();
     db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
     db.db = None;
-    assert_eq!(version(&db.path), 9);
+    assert_eq!(version(&db.path), 10);
     db.reopen();
     assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
     db.check_integrity().unwrap();
@@ -2231,4 +2257,197 @@ fn random_lateral_functions_match_model() {
         }
         assert_eq!(show(&db, &sql), want.join("; "), "{sql}");
     }
+}
+
+#[test]
+fn expression_and_partial_indexes() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE u (id INT PRIMARY KEY, email TEXT, n INT)",
+        "INSERT INTO u SELECT g, 'User' || g || '@X.com', g % 10 FROM generate_series(1, 2000) g",
+        "CREATE UNIQUE INDEX u_email_ci ON u (lower(email))",
+        "CREATE INDEX ON u ((n * 2), id)",
+        "CREATE TABLE doc (id INT PRIMARY KEY, body JSONB)",
+        r#"INSERT INTO doc SELECT g, jsonb_build_object('email', 'd' || g, 'n', g % 50, 'tags', jsonb_build_array('t' || (g % 3))) FROM generate_series(1, 2000) g"#,
+        "CREATE INDEX doc_email ON doc ((body->>'email'))",
+        "CREATE INDEX ON doc (((body->>'n')::int))",
+        "CREATE TABLE acct (id INT PRIMARY KEY, email TEXT, deleted_at DATE, status TEXT)",
+        "CREATE UNIQUE INDEX ON acct (email) WHERE deleted_at IS NULL",
+        "CREATE INDEX open_acct ON acct (id) WHERE status = 'open'",
+        "INSERT INTO acct SELECT g, 'a' || (g % 500), CASE WHEN g > 500 THEN DATE '2026-01-01' END, CASE WHEN g % 100 = 0 THEN 'open' ELSE 'closed' END FROM generate_series(1, 2000) g",
+    ]);
+    fn plan(db: &Db, sql: &str) -> String {
+        show(db, &format!("EXPLAIN {sql}"))
+    }
+    fn uses(db: &Db, sql: &str, index: &str) {
+        let p = plan(db, sql);
+        assert!(p.contains(&format!("using {index}")), "{sql}: {p}");
+    }
+    // nazwy jak w PostgreSQL
+    check(&db, &[("SELECT 1", "1")]);
+    assert_eq!(code(&db, "DROP INDEX u_expr_id_idx"), "ok");
+    db.execute("CREATE INDEX ON u ((n * 2), id)", &[]).unwrap();
+    for (sql, want) in [
+        ("SELECT id FROM u WHERE lower(email) = 'user7@x.com'", "7"),
+        ("SELECT count(*) FROM u WHERE n * 2 = 8", "200"),
+        ("SELECT id FROM u WHERE n * 2 = 8 AND id < 30", "4; 14; 24"),
+        ("SELECT id FROM doc WHERE body->>'email' = 'd42'", "42"),
+        ("SELECT count(*) FROM doc WHERE (body->>'n')::int BETWEEN 3 AND 4", "80"),
+        ("SELECT id FROM acct WHERE email = 'a7' AND deleted_at IS NULL", "7"),
+        ("SELECT id FROM acct WHERE status = 'open' AND id > 1500", "1600; 1700; 1800; 1900; 2000"),
+    ] {
+        assert_eq!(show(&db, sql), want, "{sql}");
+    }
+    uses(&db, "SELECT id FROM u WHERE lower(email) = 'user7@x.com'", "u_email_ci");
+    uses(&db, "SELECT id FROM u WHERE n * 2 = 8 AND id < 30", "u_expr_id_idx");
+    uses(&db, "SELECT id FROM doc WHERE body->>'email' = 'd42'", "doc_email");
+    uses(&db, "SELECT count(*) FROM doc WHERE (body->>'n')::int BETWEEN 3 AND 4", "doc_int4_idx");
+    uses(&db, "SELECT id FROM acct WHERE email = 'a7' AND deleted_at IS NULL", "acct_email_idx");
+    uses(&db, "SELECT id FROM acct WHERE 'open' = status AND id > 1500", "open_acct");
+    // indeks częściowy tylko, gdy warunek zapytania gwarantuje jego warunek
+    assert!(!plan(&db, "SELECT id FROM acct WHERE email = 'a7'").contains("acct_email_idx"));
+    assert!(!plan(&db, "SELECT id FROM acct WHERE id > 1500").contains("open_acct"));
+    // ORDER BY wyrażenia z indeksu bez sortowania
+    let p = plan(&db, "SELECT id FROM u ORDER BY lower(email) LIMIT 3");
+    assert!(p.contains("u_email_ci") && !p.contains("Sort"), "{p}");
+    check(&db, &[("SELECT id FROM u ORDER BY lower(email) LIMIT 3", "1000; 1001; 1002")]);
+    // unikalność wyrażenia i indeksu częściowego
+    let e = sql_error(db.execute("INSERT INTO u VALUES (9999, 'USER5@x.COM', 1)", &[]));
+    assert_eq!((e.code, e.message.as_str()), ("23505", "duplicate key value violates unique constraint \"u_email_ci\""));
+    assert_eq!(e.detail.as_deref(), Some("Key (lower(email))=(user5@x.com) already exists."));
+    assert_eq!(code(&db, "INSERT INTO acct VALUES (3000, 'a1', DATE '2026-02-01', 'x')"), "ok");
+    assert_eq!(code(&db, "INSERT INTO acct VALUES (3001, 'a1', NULL, 'x')"), "23505");
+    assert_eq!(code(&db, "UPDATE acct SET deleted_at = NULL WHERE id = 3000"), "23505");
+    assert_eq!(code(&db, "UPDATE acct SET deleted_at = DATE '2026-03-01' WHERE id = 1"), "ok");
+    assert_eq!(code(&db, "UPDATE acct SET deleted_at = NULL WHERE id = 3000"), "ok");
+    check(&db, &[("SELECT id FROM acct WHERE email = 'a1' AND deleted_at IS NULL", "3000")]);
+    assert_eq!(code(&db, "CREATE UNIQUE INDEX ON acct (email)"), "23505");
+    let e = sql_error(db.execute("CREATE UNIQUE INDEX bad ON u ((n % 3))", &[]));
+    assert_eq!((e.code, e.detail.as_deref()), ("23505", Some("Key (n % 3)=(0) is duplicated.")));
+    // błędy jak w PostgreSQL
+    for (sql, want) in [
+        ("CREATE INDEX ON u ((now()))", "42P17"),
+        ("CREATE INDEX ON u (gen_random_uuid())", "42P17"),
+        ("CREATE INDEX ON u (id) WHERE n > extract_nothing(1)", "42883"),
+        ("CREATE INDEX ON u (((SELECT 1)))", "0A000"),
+        ("CREATE INDEX ON u (id) WHERE id > (SELECT 1)", "0A000"),
+        ("CREATE INDEX ON u ((email::json))", "42704"),
+        ("CREATE INDEX ON u (nosuch(email))", "42883"),
+        ("CREATE INDEX ON u ((email || x))", "42703"),
+        ("CREATE INDEX ON u (id) WHERE n", "42804"),
+        ("CREATE INDEX ON u (id) WHERE now() > DATE '2020-01-01'", "42P17"),
+        ("CREATE INDEX ON u ((sum(n)))", "42803"),
+        ("CREATE INDEX ON doc (((body->>'email')::int))", "22P02"),
+        ("CREATE TABLE r (e TEXT REFERENCES acct (email))", "42830"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    // nowy wiersz, dla którego wyrażenie indeksu daje błąd
+    assert_eq!(code(&db, r#"INSERT INTO doc VALUES (5000, '{"n": "x"}')"#), "22P02");
+    // zmiana nazwy i typu kolumny, ponowne otwarcie
+    db.execute("ALTER TABLE u RENAME COLUMN email TO mail", &[]).unwrap();
+    db.execute("ALTER TABLE u ALTER COLUMN n TYPE bigint", &[]).unwrap();
+    db.reopen();
+    uses(&db, "SELECT id FROM u WHERE lower(mail) = 'user7@x.com'", "u_email_ci");
+    check(&db, &[("SELECT id FROM u WHERE lower(mail) = 'user7@x.com'", "7"), ("SELECT count(*) FROM u WHERE n * 2 = 8", "200")]);
+    let e = sql_error(db.execute("INSERT INTO u VALUES (9999, 'USER5@x.COM', 1)", &[]));
+    assert_eq!(e.detail.as_deref(), Some("Key (lower(mail))=(user5@x.com) already exists."));
+    // usunięcie kolumny usuwa indeksy, które jej używają
+    db.execute("ALTER TABLE u DROP COLUMN mail", &[]).unwrap();
+    assert_eq!(code(&db, "DROP INDEX u_email_ci"), "42704");
+    uses(&db, "SELECT id FROM u WHERE n * 2 = 8 AND id < 30", "u_expr_id_idx");
+    check(&db, &[("SELECT id FROM u WHERE n * 2 = 8 AND id < 30", "4; 14; 24")]);
+    db.execute("DELETE FROM acct WHERE id % 3 = 0", &[]).unwrap();
+    db.execute("UPDATE doc SET body = body || '{\"n\": 7}' WHERE id < 100", &[]).unwrap();
+    check(&db, &[("SELECT count(*) FROM doc WHERE (body->>'n')::int = 7", "137")]);
+    db.check_integrity().unwrap();
+}
+
+/// Warunek indeksu częściowego jak WHERE: NULL = fałsz (wiersz bez wpisu), a zapytanie może użyć
+/// indeksu tylko wtedy, gdy jego warunek naprawdę gwarantuje warunek indeksu.
+#[test]
+fn partial_index_predicates_follow_three_valued_logic() {
+    let db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, x INT, y INT, flag BOOLEAN)",
+        "CREATE UNIQUE INDEX t_once ON t (x) WHERE flag",
+        "CREATE INDEX t_y ON t (y) WHERE x IS NOT NULL",
+        "CREATE INDEX t_known ON t (y) WHERE flag IS NOT NULL",
+        "INSERT INTO t VALUES (1, 5, 1, NULL), (2, 5, 1, NULL), (3, 5, 1, true), (4, NULL, 1, false), (5, 7, 1, false)",
+        "INSERT INTO t SELECT g, g, g, g % 2 = 0 FROM generate_series(100, 2100) g",
+    ]);
+    // flag = NULL nie spełnia warunku, więc nie ma wpisu i nie łamie UNIQUE
+    assert_eq!(code(&db, "INSERT INTO t VALUES (6, 5, 2, true)"), "23505");
+    db.execute("INSERT INTO t VALUES (6, 5, 2, NULL)", &[]).unwrap();
+    check(&db, &[
+        // porównanie y nie mówi nic o x
+        ("SELECT id FROM t WHERE y = 1 ORDER BY id", "1; 2; 3; 4; 5"),
+        ("SELECT id FROM t WHERE y = 1 AND x > 0 ORDER BY id", "1; 2; 3; 5"),
+        // IS NOT TRUE przepuszcza NULL, IS TRUE – nie
+        ("SELECT id FROM t WHERE y = 1 AND flag IS NOT TRUE ORDER BY id", "1; 2; 4; 5"),
+        ("SELECT id FROM t WHERE y = 1 AND flag IS FALSE ORDER BY id", "4; 5"),
+    ]);
+    let uses = |db: &Db, sql: &str, index: &str| show(db, &format!("EXPLAIN {sql}")).contains(&format!("using {index}"));
+    assert!(!uses(&db, "SELECT id FROM t WHERE y = 1", "t_y"));
+    assert!(uses(&db, "SELECT id FROM t WHERE y = 1 AND x > 0", "t_y"));
+    assert!(!uses(&db, "SELECT id FROM t WHERE y = 1 AND flag IS NOT TRUE", "t_known"));
+    assert!(uses(&db, "SELECT id FROM t WHERE y = 1 AND flag IS FALSE", "t_known"));
+    db.check_integrity().unwrap();
+}
+
+/// Losowe zmiany i zapytania na dwóch takich samych tabelach: z indeksami na wyrażeniach
+/// i częściowymi oraz bez indeksów. Wyniki muszą być równe, a indeksy zgodne z wierszami.
+#[test]
+fn random_expression_indexes_match_plain_table() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE a (id INT PRIMARY KEY, x INT, s TEXT, flag BOOLEAN, j JSONB)",
+        "CREATE TABLE b (id INT PRIMARY KEY, x INT, s TEXT, flag BOOLEAN, j JSONB)",
+        "CREATE INDEX b_mod ON b ((x % 7), id)",
+        "CREATE INDEX b_lower ON b (lower(s))",
+        "CREATE INDEX b_flag ON b (x) WHERE flag",
+        "CREATE INDEX b_notnull ON b (s) WHERE x IS NOT NULL",
+        "CREATE INDEX b_json ON b ((j->>'k'), ((j->>'n')::int))",
+        "CREATE UNIQUE INDEX b_once ON b (x) WHERE s = 'one'",
+    ]);
+    let mut r = Rng(0xabc_def);
+    let mut by_index = 0;
+    for round in 0..1500 {
+        if round % 500 == 499 {
+            db.reopen();
+        }
+        let id = r.below(300);
+        let x = if r.below(8) == 0 { "NULL".to_string() } else { (r.below(60) as i64 - 10).to_string() };
+        let s = ["'one'", "'Two'", "'TWO'", "'three'", "NULL", "'x'"][r.below(6) as usize];
+        let flag = ["true", "false", "NULL"][r.below(3) as usize];
+        let j = format!("'{{\"k\": \"{}\", \"n\": {}}}'", ["a", "b", "c"][r.below(3) as usize], r.below(5));
+        let change = match r.below(4) {
+            0 | 1 => format!("INSERT INTO {{t}} VALUES ({id}, {x}, {s}, {flag}, {j})"),
+            2 => format!("UPDATE {{t}} SET x = {x}, s = {s}, flag = {flag} WHERE id % 13 = {}", r.below(13)),
+            _ => format!("DELETE FROM {{t}} WHERE id = {id}"),
+        };
+        let (ra, rb) = (code(&db, &change.replace("{t}", "a")), code(&db, &change.replace("{t}", "b")));
+        // b ma dodatkowo UNIQUE (x) dla s = 'one' – jedyny dopuszczalny powód różnicy
+        if ra != rb {
+            assert_eq!((ra.as_str(), rb.as_str()), ("ok", "23505"), "{change}");
+            let undo = change.replace("{t}", "a");
+            assert!(undo.starts_with("INSERT") || undo.starts_with("UPDATE"), "{undo}");
+            // przywróć zgodność: powtórz zmianę w b nie da się, więc cofnij w a przez skopiowanie b
+            db.execute("DELETE FROM a", &[]).unwrap();
+            db.execute("INSERT INTO a SELECT * FROM b", &[]).unwrap();
+        }
+        let k = r.below(60) as i64 - 10;
+        let query = match r.below(6) {
+            0 => format!("SELECT id FROM {{t}} WHERE x % 7 = {} ORDER BY id", k % 7),
+            1 => format!("SELECT id FROM {{t}} WHERE lower(s) = {} ORDER BY id", ["'two'", "'one'", "'x'"][r.below(3) as usize]),
+            2 => format!("SELECT id, x FROM {{t}} WHERE flag AND x > {k} ORDER BY x, id"),
+            3 => format!("SELECT id FROM {{t}} WHERE s = 'TWO' AND x IS NOT NULL AND x < {k} ORDER BY id"),
+            4 => format!("SELECT id FROM {{t}} WHERE j->>'k' = 'b' AND (j->>'n')::int >= {} ORDER BY id", k.rem_euclid(5)),
+            _ => format!("SELECT id FROM {{t}} WHERE x = {k} AND s = 'one'"),
+        };
+        assert_eq!(show(&db, &query.replace("{t}", "a")), show(&db, &query.replace("{t}", "b")), "{query}");
+        by_index += usize::from(show(&db, &format!("EXPLAIN {}", query.replace("{t}", "b"))).contains("Index Scan"));
+        if round % 250 == 0 {
+            db.check_integrity().unwrap();
+        }
+    }
+    db.check_integrity().unwrap();
+    assert!(by_index > 500, "{by_index}");
 }

@@ -4,7 +4,7 @@
 use std::ops::Bound as Range;
 
 use super::ast::BinOp;
-use super::catalog::Table;
+use super::catalog::{Index, Part, Table};
 use super::codec::{index_target, push_key, push_nullable};
 use super::expr::{Bound, Subqueries, eval};
 use super::plan::SortKey;
@@ -63,9 +63,9 @@ struct Limits {
 }
 
 impl Limits {
+    /// Granice dla wyrażenia rozpoznawanego przez `is_col` (kolumna albo wyrażenie indeksu).
     /// `None` = warunek nigdy nie jest prawdą (porównanie z NULL).
-    fn of(parts: &[&Bound], col: usize, ty: DataType, cx: Subqueries) -> Result<Option<Limits>> {
-        let is_col = |e: &Bound| matches!(e, Bound::Column(c) if *c == col);
+    fn of(parts: &[&Bound], is_col: &dyn Fn(&Bound) -> bool, ty: DataType, cx: Subqueries) -> Result<Option<Limits>> {
         let mut out = Limits::default();
         for p in parts {
             let bounds = match p {
@@ -151,12 +151,15 @@ impl Candidate {
 fn candidates(table: &Table, parts: &[&Bound], ranges: bool, cx: Subqueries) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
     for (i, ix) in table.indexes.iter().enumerate() {
+        if !usable(ix, parts) {
+            continue;
+        }
         let mut prefixes = vec![Vec::new()];
         let mut fixed = 0;
         let mut limits = None;
-        for &col in &ix.columns {
-            let ty = table.columns[col].ty;
-            let is_col = |e: &Bound| matches!(e, Bound::Column(c) if *c == col);
+        for (n, part) in ix.parts.iter().enumerate() {
+            let ty = ix.part_type(table, n);
+            let is_col = |e: &Bound| is_part(part, e);
             let mut options: Option<Vec<Value>> = None;
             for p in parts {
                 let list = match p {
@@ -174,7 +177,7 @@ fn candidates(table: &Table, parts: &[&Bound], ranges: bool, cx: Subqueries) -> 
             }
             let Some(options) = options else {
                 if ranges {
-                    match Limits::of(parts, col, ty, cx)? {
+                    match Limits::of(parts, &is_col, ty, cx)? {
                         None => prefixes.clear(),
                         Some(l) if l.lower.is_some() || l.upper.is_some() => limits = Some(l),
                         Some(_) => {}
@@ -199,7 +202,7 @@ fn candidates(table: &Table, parts: &[&Bound], ranges: bool, cx: Subqueries) -> 
         }
         prefixes.sort_unstable();
         prefixes.dedup();
-        let exact = ix.unique && fixed == ix.columns.len();
+        let exact = ix.unique && fixed == ix.parts.len();
         let range = |mut p: Vec<u8>| match &limits {
             _ if exact => Some((p, Range::Unbounded)),
             None => {
@@ -215,6 +218,42 @@ fn candidates(table: &Table, parts: &[&Bound], ranges: bool, cx: Subqueries) -> 
         out.push(Candidate { fixed, access: Access::Index { index: i, ranges, exact } });
     }
     Ok(out)
+}
+
+/// Czy wyrażenie z warunku to ta część klucza indeksu?
+fn is_part(part: &Part, e: &Bound) -> bool {
+    match part {
+        Part::Column(c) => matches!(e, Bound::Column(x) if x == c),
+        Part::Expr(x) => *e == x.bound,
+    }
+}
+
+/// Czy indeksu można użyć przy tym warunku: zwykły zawsze, częściowy – gdy warunek zapytania
+/// gwarantuje warunek indeksu (wiersze spoza niego nie mają wpisów).
+fn usable(ix: &Index, parts: &[&Bound]) -> bool {
+    let Some(p) = &ix.predicate else { return true };
+    let mut need = Vec::new();
+    conjuncts(&p.bound, &mut need);
+    need.iter().all(|n| parts.iter().any(|q| implies(q, n)))
+}
+
+/// Czy z prawdziwości `q` wynika prawdziwość `n` (proste przypadki, jak w PostgreSQL)?
+fn implies(q: &Bound, n: &Bound) -> bool {
+    if q == n {
+        return true;
+    }
+    match (q, n) {
+        // równość i różność w odwrotnej kolejności
+        (Bound::Compare(a @ (BinOp::Eq | BinOp::Ne), l, r), Bound::Compare(b, nl, nr)) => a == b && l == nr && r == nl,
+        // `x IS NOT NULL` wynika z każdego porównania x (porównanie z NULL nigdy nie jest prawdą)
+        (_, Bound::IsNull { expr, not: true }) => match q {
+            Bound::Compare(_, l, r) => l == expr || r == expr,
+            Bound::In { expr: e, not: false, .. } | Bound::Between { expr: e, not: false, .. } | Bound::Like { expr: e, not: false, .. } => e == expr,
+            Bound::IsBool { expr: e, not: false, .. } => e == expr,
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// Wybrany sposób odczytu tabeli.
@@ -303,7 +342,7 @@ pub fn choose_access(table: &Table, filter: Option<&Bound>, wanted: Wanted, cx: 
     options.push((all, 1.0, primary));
     if !wanted.order.is_empty() {
         // indeks bez warunku, za to w dobrej kolejności
-        for index in (0..table.indexes.len()).filter(|i| !used.contains(i)) {
+        for index in (0..table.indexes.len()).filter(|i| !used.contains(i) && usable(&table.indexes[*i], &parts)) {
             let access = Access::Index { index, ranges: vec![(Vec::new(), Range::Unbounded)], exact: false };
             let c = by_index(table, Candidate { fixed: 0, access }, wanted.order);
             if c.sorted {
@@ -344,25 +383,26 @@ fn direction(t: &Table, c: &Choice, order: &[SortKey]) -> Option<bool> {
     }
     let mut desc = None;
     // wpis indeksu kończy się kluczem wiersza, więc przy równych wartościach decyduje klucz główny
-    let (columns, single) = match &c.access {
-        Access::Index { index, ranges, .. } => (&t.indexes[*index].columns[..], ranges.len() <= 1),
+    let (parts, single) = match &c.access {
+        Access::Index { index, ranges, .. } => (&t.indexes[*index].parts[..], ranges.len() <= 1),
         Access::Points(keys) => (&[][..], keys.len() <= 1),
         Access::Range(..) => (&[][..], true),
     };
-    let key: Vec<usize> = columns.iter().chain(&t.primary_key).copied().collect();
+    let primary: Vec<Part> = t.primary_key.iter().map(|&c| Part::Column(c)).collect();
+    let key: Vec<&Part> = parts.iter().chain(&primary).collect();
     let fixed = if single { c.fixed } else { 0 };
     let mut at = fixed;
     for o in order {
-        let Bound::Column(column) = o.expr else { return None };
-        if key[..fixed].contains(&column) {
+        if key[..fixed].iter().any(|p| is_part(p, &o.expr)) {
             continue; // w całym wyniku jedna wartość
         }
         if !t.primary_key.is_empty() && at == key.len() {
             break; // cały klucz główny: dalej nie ma już remisów
         }
         // w drzewie NULL jest po wszystkich wartościach
-        let nulls = t.columns[column].not_null || o.nulls_first == o.desc;
-        if key.get(at) != Some(&column) || *desc.get_or_insert(o.desc) != o.desc || !nulls {
+        let not_null = matches!(o.expr, Bound::Column(column) if t.columns[column].not_null);
+        let nulls = not_null || o.nulls_first == o.desc;
+        if !key.get(at).is_some_and(|p| is_part(p, &o.expr)) || *desc.get_or_insert(o.desc) != o.desc || !nulls {
             return None;
         }
         at += 1;
@@ -423,7 +463,7 @@ fn choose_primary(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result<Cho
                 return choice(Access::Points(keys), 0);
             }
         }
-        let Some(limits) = Limits::of(parts, col, ty, cx)? else { return choice(Access::Points(Vec::new()), n) };
+        let Some(limits) = Limits::of(parts, &|e| matches!(e, Bound::Column(c) if *c == col), ty, cx)? else { return choice(Access::Points(Vec::new()), n) };
         if let Some(v) = &limits.equal {
             push_key(&mut prefix, v);
             continue;

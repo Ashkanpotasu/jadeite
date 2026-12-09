@@ -524,7 +524,7 @@ fn first_select(s: &Select) -> &Select {
 }
 
 /// Nazwa kolumny wyniku bez aliasu (reguły PostgreSQL).
-fn output_name(e: &Expr) -> String {
+pub fn output_name(e: &Expr) -> String {
     match e {
         Expr::Column { name, .. } => name.text.clone(),
         Expr::Call { name, .. } => name.clone(),

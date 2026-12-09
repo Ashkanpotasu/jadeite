@@ -159,14 +159,17 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P) -> Result<TreeStats> {
         for ix in &t.indexes {
             BTree::new(&mut pager, Root::Fixed(ix.root)).check(&mut c)?;
         }
-        let (mut rows, mut foreign_keys) = (Vec::new(), Vec::new());
+        let (mut entries, mut foreign_keys) = (vec![Vec::new(); t.indexes.len()], Vec::new());
         for entry in Iter::new(Source::Borrowed(&mut pager), t.tree(), Bound::Unbounded, Bound::Unbounded) {
             let (k, v) = entry?;
             let row = codec::decode_row(t, &k, &v)?;
             foreign_keys.extend(t.foreign.iter().filter_map(|f| Some((f, foreign::key_of(&row, &f.columns)?))));
-            rows.extend(t.indexes.iter().map(|ix| codec::index_entry(ix, &row, &k)));
+            for (ix, list) in t.indexes.iter().zip(&mut entries) {
+                let broken = |_| Error::Corruption(format!("index \"{}\" cannot be computed for a row of \"{}\"", ix.name, t.name));
+                list.extend(codec::index_entry(ix, &row, &k).map_err(broken)?);
+            }
         }
-        catalog::check_indexes(&mut pager, t, &rows)?;
+        catalog::check_indexes(&mut pager, t, entries)?;
         for (f, key) in foreign_keys {
             let broken = || Error::Corruption(format!("foreign key \"{}\" of table \"{}\" is broken", f.name, t.name));
             let parent = tables.iter().find(|p| p.name == f.table).ok_or_else(broken)?;

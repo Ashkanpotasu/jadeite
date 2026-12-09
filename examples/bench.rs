@@ -343,6 +343,17 @@ fn main() -> jadeite::Result<()> {
     let t = Instant::now();
     assert_eq!(count("SELECT count(*) FROM docs, jsonb_array_elements_text(docs.body->'tags') t WHERE t.value = 't3'")?, Some(100_000));
     rate("SQL LATERAL jsonb_array_elements (el./s)", 1_000_000, t);
+    // indeks na wyrażeniu z dokumentu JSON (8b3): budowa i wyszukiwanie po polu
+    db.execute("UPDATE docs SET body = jsonb_build_object('email', 'user' || id || '@x.org')", &[])?;
+    let t = Instant::now();
+    db.execute("CREATE INDEX docs_email ON docs ((body->>'email'))", &[])?;
+    rate("SQL CREATE INDEX na wyrażeniu (wiersze/s)", 100_000, t);
+    let t = Instant::now();
+    for i in 0..100_000u64 {
+        let k = format!("user{}@x.org", 1 + i * 7919 % 100_000);
+        assert_eq!(db.query("SELECT id FROM docs WHERE body->>'email' = $1", &[k.into()])?.count(), 1);
+    }
+    rate("SQL select przez indeks na wyrażeniu", 100_000, t);
     drop(db);
     remove(&p);
 

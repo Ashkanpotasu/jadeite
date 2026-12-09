@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use super::ast::{Action, Expr, Identity, SequenceOptions};
 use super::codec::{Reader, key_is_lossless, put_varint};
+use super::expr::{Binder, Bound as BoundExpr, ScopeTable};
 use super::parser::parse_expr;
 use super::types::DataType;
 use crate::btree::{BTree, Iter, Root, Source, prefix_end};
@@ -42,7 +43,9 @@ const NEXT_ID: &[u8] = &[1];
 const TABLE_PREFIX: &[u8] = b"\x02public\0";
 const SEQUENCE_PREFIX: &[u8] = b"\x03public\0";
 const INDEX_PREFIX: &[u8] = b"\x04public\0";
-const TABLE_VERSION: u8 = 3;
+const TABLE_VERSION: u8 = 4;
+/// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
+const PARTIAL: u8 = 4;
 const ACTIONS: [Action; 5] = [Action::Nothing, Action::Restrict, Action::Cascade, Action::SetNull, Action::SetDefault];
 const SEQUENCE_VERSION: u8 = 1;
 const NOT_NULL: u8 = 1;
@@ -70,7 +73,118 @@ pub struct Index {
     pub unique: bool,
     /// Powstał z ograniczenia UNIQUE (nie da się go usunąć przez DROP INDEX).
     pub constraint: bool,
+    /// Części klucza: kolumny albo wyrażenia.
+    pub parts: Vec<Part>,
+    /// Indeks częściowy: wpis mają tylko wiersze, dla których warunek jest prawdą.
+    pub predicate: Option<Box<IndexExpr>>,
+    /// Kolumny zwykłego indeksu (same kolumny, bez warunku) – tylko taki może być ograniczeniem
+    /// UNIQUE i celem klucza obcego. Puste dla indeksu na wyrażeniach lub częściowego.
     pub columns: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Part {
+    Column(usize),
+    Expr(Box<IndexExpr>),
+}
+
+/// Wyrażenie indeksu (część klucza albo warunek). W pliku jest tylko tekst, jak w CHECK;
+/// `bound` i `ty` powstają przy wczytaniu opisu tabeli ([`Table::bind_indexes`]).
+#[derive(Debug, Clone)]
+pub struct IndexExpr {
+    pub text: String,
+    pub expr: Expr,
+    pub bound: BoundExpr,
+    pub ty: DataType,
+}
+
+impl IndexExpr {
+    pub fn new(text: String, expr: Expr) -> Box<IndexExpr> {
+        Box::new(IndexExpr { text, expr, bound: BoundExpr::Const(super::types::Value::Null), ty: DataType::Boolean })
+    }
+}
+
+impl Index {
+    pub fn new(name: String, unique: bool, constraint: bool, parts: Vec<Part>, predicate: Option<Box<IndexExpr>>) -> Index {
+        let mut ix = Index { name, root: 0, unique, constraint, parts, predicate, columns: Vec::new() };
+        ix.refresh();
+        ix
+    }
+
+    /// Indeks z samych kolumn.
+    pub fn plain(name: String, unique: bool, constraint: bool, columns: Vec<usize>) -> Index {
+        Index::new(name, unique, constraint, columns.into_iter().map(Part::Column).collect(), None)
+    }
+
+    /// Odświeża `columns` po zmianie części.
+    fn refresh(&mut self) {
+        let plain = self.predicate.is_none() && self.parts.iter().all(|p| matches!(p, Part::Column(_)));
+        self.columns = match plain {
+            true => self.parts.iter().filter_map(|p| if let Part::Column(c) = p { Some(*c) } else { None }).collect(),
+            false => Vec::new(),
+        };
+    }
+
+    /// Typ i-tej części klucza.
+    pub fn part_type(&self, t: &Table, i: usize) -> DataType {
+        match &self.parts[i] {
+            Part::Column(c) => t.columns[*c].ty,
+            Part::Expr(e) => e.ty,
+        }
+    }
+
+    /// Czy indeks zależy od kolumny (część klucza, wyrażenie albo warunek)?
+    pub fn uses_column(&self, t: &Table, c: usize) -> bool {
+        let name = &t.columns[c].name;
+        let in_expr = |e: &IndexExpr| {
+            let mut uses = false;
+            e.expr.visit_columns(&mut |_, n| uses |= n.text == *name);
+            uses
+        };
+        self.parts.iter().any(|p| match p {
+            Part::Column(x) => *x == c,
+            Part::Expr(e) => in_expr(e),
+        }) || self.predicate.as_deref().is_some_and(in_expr)
+    }
+
+    /// Przenumerowuje kolumny (po usunięciu jednej z tabeli).
+    pub fn renumber(&mut self, f: impl Fn(usize) -> usize) {
+        for p in &mut self.parts {
+            if let Part::Column(c) = p {
+                *c = f(*c);
+            }
+        }
+        self.refresh();
+    }
+
+    /// Wyrażenia indeksu (części i warunek).
+    pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut IndexExpr> {
+        let parts = self.parts.iter_mut().filter_map(|p| if let Part::Expr(e) = p { Some(&mut **e) } else { None });
+        parts.chain(self.predicate.as_deref_mut())
+    }
+}
+
+/// Wiąże wyrażenie indeksu z kolumnami tabeli i sprawdza, czy wolno go użyć (jak w PostgreSQL:
+/// tylko funkcje niezmienne, bez podzapytań). `predicate` = warunek WHERE.
+pub fn bind_index_expr(t: &Table, e: &Expr, predicate: bool) -> Result<(BoundExpr, DataType)> {
+    let scope = [ScopeTable { visible: &t.name, table: t, offset: 0 }];
+    let now = std::cell::OnceCell::new();
+    let b = Binder { tables: &scope, ..Binder::plain(&[], &now, None) };
+    let (bound, ty) = match predicate {
+        true => (b.boolean(e, "WHERE")?, DataType::Boolean),
+        false => b.output(e)?,
+    };
+    let what = if predicate { "predicate" } else { "expression" };
+    if bound.has_subquery() {
+        return Err(sql_err("0A000", format!("cannot use subquery in index {what}")));
+    }
+    if bound.is_volatile() || now.get().is_some() {
+        return Err(sql_err("42P17", format!("functions in index {what} must be marked IMMUTABLE")));
+    }
+    if ty == DataType::Json {
+        return Err(sql_err("42704", "data type json has no default operator class for access method \"btree\""));
+    }
+    Ok((bound, ty))
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +224,26 @@ pub struct Table {
 }
 
 impl Table {
+    /// Wiąże wyrażenia indeksów z (być może zmienionymi) kolumnami tabeli.
+    pub fn bind_indexes(&mut self) -> Result<()> {
+        let mut bound = Vec::new();
+        for ix in &self.indexes {
+            for p in &ix.parts {
+                if let Part::Expr(e) = p {
+                    bound.push(bind_index_expr(self, &e.expr, false)?);
+                }
+            }
+            if let Some(p) = &ix.predicate {
+                bound.push(bind_index_expr(self, &p.expr, true)?);
+            }
+        }
+        let mut bound = bound.into_iter();
+        for e in self.indexes.iter_mut().flat_map(Index::exprs_mut) {
+            (e.bound, e.ty) = bound.next().expect("one per expression");
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: u32,
@@ -141,7 +275,7 @@ impl Table {
         if !columns.is_empty() && same(&self.primary_key) {
             return Some((self.tree(), None, &self.primary_key));
         }
-        let ix = self.indexes.iter().find(|ix| ix.unique && same(&ix.columns))?;
+        let ix = self.indexes.iter().find(|ix| ix.unique && !ix.columns.is_empty() && same(&ix.columns))?;
         Some((Root::Fixed(ix.root), Some(ix), &ix.columns))
     }
 
@@ -225,8 +359,21 @@ fn encode_table(t: &Table) -> Vec<u8> {
     for ix in &t.indexes {
         put_str(&mut out, &ix.name);
         out.extend(ix.root.to_le_bytes());
-        out.push(u8::from(ix.unique) | u8::from(ix.constraint) << 1);
-        put_list(&mut out, &ix.columns);
+        out.push(u8::from(ix.unique) | u8::from(ix.constraint) << 1 | if ix.predicate.is_some() { PARTIAL } else { 0 });
+        // część: numer kolumny + 1 albo 0 i tekst wyrażenia
+        put_varint(&mut out, ix.parts.len() as u64);
+        for p in &ix.parts {
+            match p {
+                Part::Column(c) => put_varint(&mut out, *c as u64 + 1),
+                Part::Expr(e) => {
+                    out.push(0);
+                    put_str(&mut out, &e.text);
+                }
+            }
+        }
+        if let Some(p) = &ix.predicate {
+            put_str(&mut out, &p.text);
+        }
     }
     put_varint(&mut out, t.checks.len() as u64);
     for c in &t.checks {
@@ -312,8 +459,31 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
             let name = r.string()?;
             let root = u64::from_le_bytes(r.array()?);
             let flags = r.u8()?;
-            let columns = column_list(&mut r)?;
-            indexes.push(Index { name, root, unique: flags & 1 != 0, constraint: flags & 2 != 0, columns });
+            let (unique, constraint) = (flags & 1 != 0, flags & 2 != 0);
+            let mut ix = if version < 4 {
+                Index::plain(name, unique, constraint, column_list(&mut r)?)
+            } else {
+                let read_expr = |r: &mut Reader| -> Result<Box<IndexExpr>> {
+                    let text = r.string()?;
+                    let e = parse_expr(&text).map_err(|_| corrupt())?;
+                    Ok(IndexExpr::new(text, e))
+                };
+                let mut parts = Vec::new();
+                for _ in 0..r.len()? {
+                    parts.push(match r.len()? {
+                        0 => Part::Expr(read_expr(&mut r)?),
+                        c if c <= columns.len() => Part::Column(c - 1),
+                        _ => return Err(corrupt()),
+                    });
+                }
+                let predicate = if flags & PARTIAL != 0 { Some(read_expr(&mut r)?) } else { None };
+                if parts.is_empty() || flags & !(1 | 2 | PARTIAL) != 0 {
+                    return Err(corrupt());
+                }
+                Index::new(name, unique, constraint, parts, predicate)
+            };
+            ix.root = root;
+            indexes.push(ix);
         }
         for _ in 0..r.len()? {
             let (name, text) = (r.string()?, r.string()?);
@@ -332,6 +502,7 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
     r.finish()?;
     let mut t = Table::new(id, root, name.to_string(), columns, primary_key, pk_name, indexes, checks);
     t.foreign = foreign;
+    t.bind_indexes().map_err(|_| corrupt())?;
     Ok(t)
 }
 
@@ -445,12 +616,12 @@ pub fn index_owner<P: PageRead>(pager: P, name: &str) -> Result<Option<String>> 
     table.map(|t| String::from_utf8(t).map_err(|_| Error::Corruption("table name is not valid UTF-8".into()))).transpose()
 }
 
-/// Sprawdza, że indeksy zawierają dokładnie `entries`: wpisy wynikające z wierszy, po jednym
-/// na indeks, wiersz po wierszu.
-pub fn check_indexes(pager: &mut dyn PageRead, t: &Table, entries: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
-    for (i, ix) in t.indexes.iter().enumerate() {
-        let mut expected: Vec<_> = entries.iter().skip(i).step_by(t.indexes.len()).collect();
+/// Sprawdza, że indeksy zawierają dokładnie `entries`: wpisy wynikające z wierszy, osobno
+/// dla każdego indeksu.
+pub fn check_indexes(pager: &mut dyn PageRead, t: &Table, entries: Vec<Vec<(Vec<u8>, Vec<u8>)>>) -> Result<()> {
+    for (ix, mut expected) in t.indexes.iter().zip(entries) {
         expected.sort_unstable();
+        let expected: Vec<_> = expected.iter().collect();
         let mut found = 0;
         for e in Iter::new(Source::Borrowed(&mut *pager), Root::Fixed(ix.root), Bound::Unbounded, Bound::Unbounded) {
             if expected.get(found) != Some(&&e?) {

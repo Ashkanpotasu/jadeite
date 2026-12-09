@@ -6,8 +6,9 @@
 use std::ops::Bound as Range;
 
 use super::ast::*;
-use super::catalog::{self, Check, Column, ForeignKey, Index, Table};
-use super::exec::{Env, add_index_entry, bind_checks, checked_entry, checked_key, default_expr, key_text, set_detail};
+use super::catalog::{self, Check, Column, ForeignKey, Index, IndexExpr, Part, Table};
+use super::exec::{Env, add_index_entry, bind_checks, checked_entry, checked_key, default_expr, index_key_text, key_text, set_detail};
+use super::plan::output_name;
 use super::expr::{Binder, Bound, ScopeTable, Session, eval, eval_bool};
 use super::foreign::{key_of, missing_parent, parent_exists};
 use super::parser::{parse_expr, rename_in_expr};
@@ -202,7 +203,7 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
             }
             None => pick_name(w, &t.name, &format!("{}_{}", t.name, join_names(&t.columns, &columns, "_")), "key")?,
         };
-        build_index(w, t, Index { name, root: 0, unique: true, constraint: true, columns })?;
+        build_index(w, t, Index::plain(name, true, true, columns))?;
     }
     let names = c.checks.iter().map(|c| &c.0).chain(c.foreign.iter().map(|f| &f.0));
     let reserved: Vec<&str> = names.flatten().map(|n| n.text.as_str()).collect();
@@ -472,6 +473,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
 /// i unikalności. `map` zamienia stary wiersz na nowy. Stare drzewa znikają, `t` = `new`.
 fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: impl FnMut(&[Value]) -> Result<Vec<Value>>) -> Result<()> {
     new.layout();
+    new.bind_indexes()?; // kolumny mogły zmienić numery albo typy
     new.root = BTree::create(w)?;
     for ix in &mut new.indexes {
         ix.root = BTree::create(w)?;
@@ -545,17 +547,17 @@ fn drop_column(w: &mut WriteView, env: Env, t: &mut Table, c: usize, cascade: bo
         check.expr.visit_columns(&mut |_, n| uses |= n.text == gone.name);
         !uses
     });
-    for ix in t.indexes.iter().filter(|ix| ix.columns.contains(&c)) {
+    for ix in t.indexes.iter().filter(|ix| ix.uses_column(t, c)) {
         catalog::unregister_index(w, &ix.name)?;
     }
-    new.indexes.retain(|ix| !ix.columns.contains(&c));
+    new.indexes.retain(|ix| !ix.uses_column(t, c));
+    new.indexes.iter_mut().for_each(|ix| ix.renumber(|x| if x > c { x - 1 } else { x }));
     if new.primary_key.contains(&c) {
         catalog::unregister_index(w, &new.pk_name)?;
         new.primary_key.clear();
         new.pk_name.clear();
     }
-    let lists = new.indexes.iter_mut().map(|ix| &mut ix.columns).chain(new.foreign.iter_mut().map(|f| &mut f.columns));
-    for list in lists.chain(Some(&mut new.primary_key)) {
+    for list in new.foreign.iter_mut().map(|f| &mut f.columns).chain(Some(&mut new.primary_key)) {
         list.iter_mut().filter(|x| **x > c).for_each(|x| *x -= 1);
     }
     release_referrers(w, &mut new, cascade, &format!("column {} of table {}", gone.name, t.name))?;
@@ -636,12 +638,17 @@ fn drop_owned_sequence(w: &mut WriteView, env: Env, c: &mut Column) -> Result<()
     Ok(())
 }
 
+/// Zmienia nazwę w tekstach CHECK i wyrażeń indeksów.
 fn rename_in_checks(t: &mut Table, old: &str, new: &str, table: bool) -> Result<()> {
     for c in &mut t.checks {
         c.text = rename_in_expr(&c.text, old, new, table)?;
         c.expr = parse_expr(&c.text)?;
     }
-    Ok(())
+    for e in t.indexes.iter_mut().flat_map(Index::exprs_mut) {
+        e.text = rename_in_expr(&e.text, old, new, table)?;
+        e.expr = parse_expr(&e.text)?;
+    }
+    t.bind_indexes()
 }
 
 /// Poprawia klucze obce wskazujące na tabelę `name` we wszystkich tabelach oprócz `skip`.
@@ -690,16 +697,19 @@ fn build_index(w: &mut WriteView, t: &mut Table, mut ix: Index) -> Result<()> {
     catalog::register_index(w, &ix.name, &t.name)?;
     let mut entries = Vec::new();
     scan_rows(w, t, |_, key, row| {
-        entries.push((checked_entry(&ix, &row, key)?, ix.columns.iter().map(|&c| row[c].clone()).collect::<Vec<_>>()));
+        if let Some(entry) = checked_entry(&ix, &row, key)? {
+            // przy duplikacie komunikat potrzebuje wiersza; trzymamy go tylko dla indeksu UNIQUE
+            entries.push((entry, if ix.unique { row } else { Vec::new() }));
+        }
         Ok(())
     })?;
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0)); // po kolei = pełne strony
     let mut tree = BTree::new(&mut *w, Root::Fixed(ix.root));
-    for ((k, v), values) in &entries {
+    for ((k, v), row) in &entries {
         if !tree.insert_new(k, v)? {
-            let mut row = vec![Value::Null; t.columns.len()];
-            ix.columns.iter().zip(values).for_each(|(&c, v)| row[c] = v.clone());
-            return Err(duplicated(t, &ix.name, &ix.columns, &row));
+            let mut e = sql_err("23505", format!("could not create unique index \"{}\"", ix.name));
+            set_detail(&mut e, format!("{} is duplicated.", index_key_text(t, &ix, row)));
+            return Err(e);
         }
     }
     t.indexes.push(ix);
@@ -711,7 +721,15 @@ fn destroy_index(w: &mut WriteView, ix: &Index) -> Result<()> {
     catalog::unregister_index(w, &ix.name)
 }
 
-pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool, unique: bool, table: &Name, columns: &[Name]) -> Result<()> {
+pub fn create_index(
+    w: &mut WriteView,
+    name: Option<&Name>,
+    if_not_exists: bool,
+    unique: bool,
+    table: &Name,
+    parts: &[IndexPart],
+    predicate: Option<&(Expr, String)>,
+) -> Result<()> {
     let Some(mut t) = catalog::load(&mut *w, &table.text)? else {
         return Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", table.text), table.pos));
     };
@@ -720,20 +738,46 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
     {
         return Ok(());
     }
-    let mut cols = Vec::new();
-    for n in columns {
-        // powtórzona kolumna w indeksie nic nie wnosi
-        let c = t.column(&n.text).ok_or_else(|| sql_err_at("42703", format!("column \"{}\" does not exist", n.text), n.pos))?;
-        no_btree(t.columns[c].ty, n.pos)?;
-        if !cols.contains(&c) {
-            cols.push(c);
+    let mut list = Vec::new();
+    let mut names = Vec::new(); // do nazwy wymyślanej jak w PostgreSQL
+    for p in parts {
+        match p {
+            IndexPart::Column(n) => {
+                let c = t.column(&n.text).ok_or_else(|| sql_err_at("42703", format!("column \"{}\" does not exist", n.text), n.pos))?;
+                no_btree(t.columns[c].ty, n.pos)?;
+                // powtórzona kolumna w indeksie nic nie wnosi
+                if !list.iter().any(|p| matches!(p, Part::Column(x) if *x == c)) {
+                    list.push(Part::Column(c));
+                    names.push(n.text.clone());
+                }
+            }
+            IndexPart::Expr { expr, text, pos } => {
+                catalog::bind_index_expr(&t, expr, false).map_err(|e| e.or_at(*pos))?;
+                list.push(Part::Expr(IndexExpr::new(text.clone(), expr.clone())));
+                names.push(match output_name(expr) {
+                    n if n == "?column?" => "expr".into(),
+                    n => n,
+                });
+            }
         }
     }
+    let predicate = match predicate {
+        Some((e, text)) => {
+            catalog::bind_index_expr(&t, e, true)?;
+            Some(IndexExpr::new(text.clone(), e.clone()))
+        }
+        None => None,
+    };
     let name = match name {
         Some(n) => n.text.clone(),
-        None => pick_name(w, &t.name, &format!("{}_{}", t.name, join_names(&t.columns, &cols, "_")), "idx")?,
+        None => pick_name(w, &t.name, &format!("{}_{}", t.name, names.join("_")), "idx")?,
     };
-    build_index(w, &mut t, Index { name, root: 0, unique, constraint: false, columns: cols })?;
+    let mut ix = Index::new(name, unique, false, list, predicate);
+    let mut with = t.clone();
+    with.indexes.push(ix.clone());
+    with.bind_indexes()?;
+    ix = with.indexes.pop().expect("just pushed");
+    build_index(w, &mut t, ix)?;
     catalog::save_table(w, &t)
 }
 
