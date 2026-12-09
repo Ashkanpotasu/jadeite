@@ -4,6 +4,7 @@
 #  native      – biblioteka natywna dla 8 platform (7 zadań: obie macOS z jednej maszyny) (glibc i musl/Alpine, macOS, Windows × x64/arm64)
 #  java        – testy sterownika i Spring Boot z JAR-em zawierającym komplet bibliotek, na każdym systemie
 #  java-alpine – to samo w kontenerze Alpine (musl)
+#  postgres    – wyniki wzorcowe z prawdziwego PostgreSQL do testu zgodności (core/tests/data/postgres/README.md)
 #  release     – przy tagu v* (np. v0.1.0): podpisany JAR do Maven Central (portal, „validated”;
 #                publikację zatwierdza się ręcznie na central.sonatype.com, bo w Central nie da się niczego cofnąć)
 #
@@ -51,6 +52,31 @@ jobs:
       - name: testy (debug, z debug_assert!)
         if: matrix.os == 'ubuntu-latest'
         run: cargo test --locked --workspace
+
+  postgres:
+    # obraz ubuntu-24.04 ma zainstalowany (wyłączony) PostgreSQL 16; wersja przypięta, bo od niej zależą wyniki
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: PostgreSQL
+        run: |
+          sudo systemctl start postgresql.service
+          pg_isready --timeout=30
+          sudo -u postgres createuser --superuser "$USER"
+          createdb -T template0 -E UTF8 --locale=C.UTF-8 jd
+          psql -d jd -XAtc 'SELECT version()'
+      - name: wyniki wzorcowe
+        run: python3 scripts/pg-expected.py core/tests/data/postgres psql -d jd
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: postgres-expected
+          path: core/tests/data/postgres/*.expected
+      - name: zgodność z zapisanymi wynikami
+        # nowy plik .sql (jeszcze bez .expected w repozytorium) też jest różnicą
+        run: |
+          git add -N core/tests/data/postgres
+          git diff --exit-code -- core/tests/data/postgres
 
   native:
     name: native (${{ matrix.platform }})

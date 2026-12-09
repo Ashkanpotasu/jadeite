@@ -27,6 +27,10 @@ nowoczesnej bazy plikowej. Główne zastosowanie: **aplikacje Java**.
     potrzebuje jej klient (składnia, typy, semantyka i kody błędów widoczne dla aplikacji, Hibernate, Flyway, Liquibase,
     `information_schema`); wnętrze i rozwiązania, których nikt z zewnątrz nie widzi, są nasze (np. `FOR UPDATE` daje wyniki
     jak w PostgreSQL, ale działa przez jednego pisarza). Nie kopiujemy czegoś z PostgreSQL tylko dlatego, że tam jest.
+    Rozmowa z właścicielem (grudzień 2026, przy 8c): kopiujemy **zachowanie** widoczne dla aplikacji, nie **kod** ani przypadkowe cechy
+    budowy PostgreSQL (np. kolejność `tsvector` liczona z rozmiaru struktury w pamięci, `tsquery` porównywane po CRC – tego nie
+    odtwarzamy). Kod piszemy sami; gdyby kiedyś trzeba było przenieść kod PostgreSQL, to tylko z jego informacją o prawach
+    autorskich (licencja PostgreSQL) w pliku i w `NOTICE` – i najpierw pytamy właściciela.
   - Hibernate i Flyway to **klienci przez JDBC**, nie coś, co steruje projektem: zgodność to cienka
     warstwa na górze (faza 5: SQL + `information_schema`; faza 9: JDBC z `DatabaseMetaData`,
     `JadeiteDialect` dla Hibernate 6+, wtyczka bazy dla Flyway). Rdzeń (format, WAL, MVCC,
@@ -80,7 +84,7 @@ jadeite/
 8. JSON z indeksowaniem, wyszukiwanie pełnotekstowe, wyszukiwanie wektorowe (HNSW), backup online, point-in-time recovery
 9. Sterownik JDBC (FFM) + tryb serwerowy (opcjonalny, jak w H2)
 
-**Kolejność od fazy 8 (decyzja właściciela, grudzień 2026): 8a → 8b → faza 9 → 8c–8e.** Powód: testem akceptacyjnym
+**Kolejność od fazy 8 (decyzja właściciela, grudzień 2026): 8a → 8b → faza 9 → 8c–8e.** Pierwsze wydanie do Maven Central (9c) – **na sam koniec**, po 8c–8e (decyzja właściciela, grudzień 2026: nie wypuszczamy nieukończonej bazy; workflow CI zostaje i testuje każdy commit). Powód: testem akceptacyjnym
 jest aplikacja Spring Boot + Hibernate + Flyway, a dopiero sterownik JDBC pokaże, czego naprawdę brakuje.
 
 Inne ustalone kierunki: SQL z CTE (także rekurencyjnymi), funkcjami okna, indeksami częściowymi
@@ -124,7 +128,16 @@ czas i awarie – jak TigerBeetle).
      ✅ 8b1 typy + operatory + funkcje (format 9), ✅ 8b2 funkcje w FROM, ✅ 8b3 indeksy na wyrażeniach i częściowe (format 10).
    - potem **faza 9** (podział zatwierdzony przez właściciela, grudzień 2026): ✅ **9a** repozytorium jako `core/` (Rust) + `ffi/` (biblioteka natywna z API w C) + `jdbc/` (Maven), wiązania FFM, podstawowy JDBC (Driver, Connection, Statement, PreparedStatement, ResultSet, transakcje, SQLState), biblioteka ładowana z JAR-a, testy JUnit; ✅ **9b** `DatabaseMetaData`, `JadeiteDialect` (Hibernate), wtyczka Flyway, test akceptacyjny Spring Boot + Hibernate + Flyway; ✅ **9b+** luki znalezione testem 9b: funkcje skalarne, `SELECT ... FOR UPDATE`, typy `real` i `char(n)` (format 11); ✅ **9e** `INTERVAL` (format 12, protokół 4; grudzień 2026); ✅ **9d** wtyczka Liquibase (grudzień 2026; test w sterowniku + ta sama aplikacja Spring Boot na Liquibase); **9c** biblioteki dla Linux/macOS/Windows × x64/arm64 (GitHub Actions) i publikacja do Maven Central – workflow napisany (grudzień 2026), czeka na pierwszy przebieg w GitHub Actions i pierwsze wydanie. Tryb serwerowy osobno, na koniec. Wyniki zapytań idą do Javy **strumieniowo** (porcjami wierszy, jak kursor), nie całe naraz (decyzja właściciela).
      A po niej:
-   - **8c**: pełny tekst (`tsvector`/`tsquery`, `@@`, indeks odwrócony GIN – też dla `jsonb @>`).
+   - **8c**: pełny tekst (`tsvector`/`tsquery`, `@@`, indeks odwrócony GIN – też dla `jsonb @>`). Decyzje właściciela (grudzień 2026):
+     dwa kroki – **8c1** typy `tsvector`/`tsquery`, `to_tsvector`, `to_tsquery`, `plainto_`/`phraseto_`/`websearch_to_tsquery`, `@@`,
+     ranking i prezentacja (format 13, wyszukiwanie pełnym skanem), **8c2** indeks GIN (`USING gin`) dla `tsvector` i `jsonb @>`/`?`
+     (format 14); konfiguracje `simple` + języki Snowball przez zależność `rust-stemmers` (listy stop-słów jak w PostgreSQL; PostgreSQL
+     nie ma wbudowanego polskiego, więc my też nie); funkcje: `ts_rank`, `ts_rank_cd`, `setweight`, `length`, `strip`, `numnode`,
+     `querytree`, operatory `||`, `&&`, `!!`, `<->` na `tsquery` **oraz `ts_headline`** z opcjami.
+     Parser tekstu (podział na słowa, liczby, e-maile, URL-e, słowa z łącznikiem) **własny, nie port tabel PostgreSQL** (decyzja
+     właściciela, grudzień 2026: kod pisany od zera zamiast tłumaczenia źródeł PostgreSQL), sprawdzany **testem zgodności**: zestaw
+     przykładów z wynikami z prawdziwego PostgreSQL zapisanymi w repozytorium (lokalnie nie ma Dockera ani PostgreSQL – wyniki liczy
+     zadanie CI na serwerze PostgreSQL). Różnice w rzadkich przypadkach (znaczniki HTML, encje, numery wersji, ścieżki) opisane w dokumentacji.
    - **8d**: wektory jak pgvector (`vector(n)`, `<->`, `<=>`, `<#>`, indeks HNSW).
    - **8e**: PITR – archiwum WAL + czas commitu w ramkach (WAL w wersji 2).
 9. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
@@ -179,6 +192,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
 | `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–12 (7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`) |
+| `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
 | `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval` |
 | `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie; rejestr otwartych baz (jedno `Db` na plik w procesie) |
