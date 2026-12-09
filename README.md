@@ -1,11 +1,11 @@
 # Jadeite
 
 Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
-z dostępem z Javy (JDBC). Stan: **6 z 9 faz gotowych**, siódma w toku (szyfrowanie gotowe) – tabele, indeksy, klucze obce i SQL w dialekcie PostgreSQL
+z dostępem z Javy (JDBC). Stan: **7 z 9 faz gotowych** – tabele, indeksy, klucze obce i SQL w dialekcie PostgreSQL
 na transakcyjnym, wielowątkowym silniku z WAL i MVCC.
 
 ```bash
-cargo test --release                      # 85 testów (w tym setki symulowanych awarii)
+cargo test --release                      # 93 testy (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
 ```
 
@@ -72,6 +72,7 @@ Zgubionego hasła nie da się odzyskać.
 | Cache | współdzielony, 16 części (blokady odczytu), algorytm CLOCK, rozmiar konfigurowalny |
 | B+drzewo | insert/get/delete, zakresy, prefiksy, iterator |
 | Duże wartości | do 1 GiB: gdy klucz + wartość > 1000 B, wartość trafia do łańcucha stron przepełnienia, liść trzyma tylko odwołanie |
+| Kompresja | domyślnie włączona dla wartości > ~1 KB (LZ4), tylko gdy faktycznie oszczędza miejsce; po kompresji wartość często mieści się w liściu; `Options::compression = false` wyłącza |
 | Wydajność | zero-copy przy schodzeniu po drzewie, wyszukiwanie binarne, insert/usuwanie w miejscu bez przebudowy strony, suffix truncation separatorów, podział 100/0 dla rosnących kluczy (99% wypełnienia) |
 | Miejsce na dysku | puste strony wracają na listę wolnych i są używane ponownie; zwolnione strony są zerowane |
 | Transakcje | ACID: `begin()/commit()/rollback()`, autocommit; WAL z odtwarzaniem po awarii; tryby trwałości `Full` (fsync przy commicie) i `Normal` |
@@ -93,6 +94,8 @@ Zgubionego hasła nie da się odzyskać.
 | autocommit, `SyncMode::Full`, 8 wątków (group commit) | ~1 000 |
 | autocommit, `SyncMode::Normal` | ~46 000 |
 | odczyt strony spoza cache: zwykła / zaszyfrowana baza | ~655 000 / ~330 000 |
+| dokumenty JSON 2 KB: zapis bez / z kompresją | ~430 / ~630 MiB/s (plik 393 → 79 MiB) |
+| dokumenty JSON 64 KiB: odczyt spoza cache bez / z kompresją | ~74 000 / ~69 000 (plik 133 → 39 MiB) |
 | SQL: INSERT (1 transakcja) | ~1 240 000 |
 | SQL: INSERT z `IDENTITY` i losowym `UNIQUE` (1 transakcja) | ~930 000 |
 | SQL: SELECT po kluczu głównym | ~1 050 000 |
@@ -110,6 +113,8 @@ Zgubionego hasła nie da się odzyskać.
 - SQL bez `NATURAL`/`LATERAL`, `WITH` ze zmianą danych, ramek okien `RANGE n` i `GROUPS`, `UPDATE ... FROM`, `TRUNCATE` i widoków; kluczy obcych nie można odroczyć (`DEFERRABLE`); klucz indeksu ≤ 512 B.
 - Strefa czasowa zawsze UTC, daty tylko w formacie ISO, brak `INTERVAL`; `NUMERIC` bez `NaN` i nieskończoności. Nieobsługiwana składnia PostgreSQL daje błąd `0A000`.
 - Szyfrowanie wybiera się przy tworzeniu bazy; istniejącej nie da się jeszcze zaszyfrować. Podpis stron nie wykrywa podłożenia starszej wersji tej samej strony.
+- Kompresja razem z szyfrowaniem zdradza, jak dobrze dane się kompresują (rozmiar zajętego miejsca); kto przechowuje sekrety obok danych podawanych przez atakującego, może ją wyłączyć.
+- Kompresowane są tylko duże wartości (> ~1 KB), każda osobno; strony drzewa nie są kompresowane.
 - Jedna transakcja pisząca naraz (czytelników dowolnie wielu); współbieżni pisarze – później.
 - `SyncMode::Full` na macOS: ~250 commitów/s z jednego wątku (koszt prawdziwego fsync); wiele wątków dzieli fsync.
 - Odczyt z jednego wątku ~15% wolniejszy niż w fazie 3 (koszt współdzielonego cache), duże wartości czytane ~4× wolniej.
@@ -124,6 +129,6 @@ Zgubionego hasła nie da się odzyskać.
 4. ✅ MVCC i współbieżność
 5. ✅ Parser SQL, katalog, executor, klucze obce, `ALTER TABLE`, `information_schema`
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
-7. Szyfrowanie (✅ 7a), kompresja dużych wartości (7b)
+7. ✅ Szyfrowanie, kompresja dużych wartości
 8. JSON, wyszukiwanie pełnotekstowe i wektorowe, backup online
 9. Sterownik JDBC (Java FFM API) + natywne biblioteki w JAR dla Linux/macOS/Windows

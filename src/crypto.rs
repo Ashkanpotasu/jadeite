@@ -29,7 +29,10 @@ use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::page::*;
-use crate::pager::{FORMAT_VERSION, MAGIC};
+use crate::pager::MAGIC;
+/// Wersja układu bloku klucza (wprowadzonego w formacie 7). Zmienia się tylko razem z samym
+/// blokiem, nie z każdą wersją formatu pliku.
+const KEY_BLOCK_VERSION: u32 = 7;
 use crate::storage::Storage;
 
 const NONCE: usize = 24;
@@ -162,7 +165,7 @@ impl Cipher {
         let mut b = Box::new([0u8; PAGE_SIZE]);
         b[OFF_TYPE] = PageType::Key as u8;
         b[8..16].copy_from_slice(MAGIC);
-        for (off, v) in [(16, FORMAT_VERSION), (20, PAGE_SIZE as u32), (24, 1), (28, 1), (32, COST[0]), (36, COST[1]), (40, COST[2])] {
+        for (off, v) in [(16, KEY_BLOCK_VERSION), (20, PAGE_SIZE as u32), (24, 1), (28, 1), (32, COST[0]), (36, COST[1]), (40, COST[2])] {
             put_u32(&mut b[..], off, v);
         }
         b[48..64].copy_from_slice(&random::<16>()?);
@@ -179,7 +182,7 @@ impl Cipher {
     /// Odczytuje klucz danych z (poprawnego) bloku klucza.
     pub fn unlock(block: &PageBuf, password: Option<&Password>) -> Result<Cipher> {
         let version = get_u32(block, 16);
-        if version > FORMAT_VERSION {
+        if version != KEY_BLOCK_VERSION {
             return Err(Error::Corruption(format!("unsupported format version {version}")));
         }
         if (get_u32(block, 20), get_u32(block, 24), get_u32(block, 28)) != (PAGE_SIZE as u32, 1, 1) {

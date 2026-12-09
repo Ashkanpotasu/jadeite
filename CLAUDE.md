@@ -46,7 +46,7 @@ nowoczesnej bazy plikowej. Główne zastosowanie: **aplikacje Java**.
 | Typ obciążenia | **OLTP** (aplikacje: dużo małych odczytów/zapisów), docelowo hybryda z naciskiem na OLTP |
 | Rozszerzenie pliku | `.jdt` |
 | Sygnatura pliku | `b"JADEITE\0"` (8 bajtów, offset 8 w nagłówku) |
-| Zależności | Minimalne. Obecnie `crc32c`, `getrandom` (losowość z systemu: `gen_random_uuid()`, klucze i nonce) oraz `aes-gcm`, `argon2`, `zeroize` (szyfrowanie; kryptografii nie piszemy sami; czysty Rust, więc łatwa kompilacja na wszystkie systemy). Każdą nową zależność uzasadnij. **Zawsze najnowsza wersja** (sprawdź `cargo search <nazwa>`; przy dodawaniu `cargo add`, przy okazji `cargo update`). Dotyczy też Javy (faza 9). |
+| Zależności | Minimalne. Obecnie `crc32c`, `getrandom` (losowość z systemu: `gen_random_uuid()`, klucze i nonce) oraz `aes-gcm`, `argon2`, `zeroize` (szyfrowanie; kryptografii nie piszemy sami; czysty Rust, więc łatwa kompilacja na wszystkie systemy) i `lz4_flex` (kompresja LZ4, czysty Rust, tryb bezpieczny bez `unsafe`). Każdą nową zależność uzasadnij. **Zawsze najnowsza wersja** (sprawdź `cargo search <nazwa>`; przy dodawaniu `cargo add`, przy okazji `cargo update`). Dotyczy też Javy (faza 9). |
 | IDE | Rust: VS Code + rust-analyzer lub RustRover. Część Java (faza 9): IntelliJ IDEA. |
 
 Docelowy układ repozytorium (od fazy 9; teraz projekt Rust jest w katalogu głównym):
@@ -64,7 +64,7 @@ jadeite/
 4. ✅ MVCC i współbieżność (grudzień 2026) (czytelnicy nie blokują piszących)
 5. ✅ Parser SQL, katalog (schemat), executor (5a, 5b, 5c – grudzień 2026)
 6. ✅ JOIN-y i podzapytania (6a), planer kosztowy (6b), CTE, UNION, funkcje okna (6c) – grudzień 2026
-7. ⏭ Szyfrowanie (✅ 7a, grudzień 2026: XAES-256-GCM na stronę, klucz z hasła przez Argon2id, szyfrowany też WAL) i kompresja dużych wartości (7b, LZ4 / Zstd)
+7. ✅ Szyfrowanie (7a, grudzień 2026: XAES-256-GCM na stronę, klucz z hasła przez Argon2id, szyfrowany też WAL) i kompresja dużych wartości (7b, grudzień 2026: LZ4)
 8. JSON z indeksowaniem, wyszukiwanie pełnotekstowe, wyszukiwanie wektorowe (HNSW), backup online, point-in-time recovery
 9. Sterownik JDBC (FFM) + tryb serwerowy (opcjonalny, jak w H2)
 
@@ -95,9 +95,9 @@ czas i awarie – jak TigerBeetle).
    - ✅ **6b+**: szybkie stronicowanie – `ORDER BY ... [DESC] LIMIT` przez klucz główny lub indeks bez
      sortowania (tylko zapytania o jedną tabelę; z JOIN-em nadal sortuje).
    - ✅ **6c**: `WITH` (CTE, też rekurencyjne), `UNION`/`INTERSECT`/`EXCEPT`, `VALUES`, funkcje okna (bez zmiany formatu).
-7. **Faza 7** (podział zatwierdzony przez właściciela):
+7. ✅ **Faza 7** (podział zatwierdzony przez właściciela):
    - ✅ **7a**: szyfrowanie opcjonalne, wybierane przy tworzeniu bazy; hasło chroni klucz danych, a ten dane.
-   - **7b**: kompresja, na początek tylko dużych wartości (strony przepełnienia). Nowa zależność i format 8.
+   - ✅ **7b**: kompresja dużych wartości (LZ4, domyślnie włączona, tylko gdy oszczędza; format 8).
 8. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
    (Arc + blokada odczytu cache + hash na każdą stronę), get 64 KiB ~4× wolniejszy (16 → 3,5 GiB/s,
    kopia każdej strony łańcucha przez cache). Pomysły: mały cache górnych poziomów drzewa per
@@ -107,7 +107,7 @@ czas i awarie – jak TigerBeetle).
 10. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–6, 7a)
+## Stan obecny (fazy 1–7)
 
 ### Moduły
 | Plik | Odpowiedzialność |
@@ -116,6 +116,7 @@ czas i awarie – jak TigerBeetle).
 | `src/error.rs` | `Error` (`Io`, `Corruption`, `KeyTooLarge`, `ValueTooLarge`, `Locked`, `TransactionAborted`, `Busy`, `PasswordRequired`, `WrongPassword`, `NotEncrypted`, `Sql(Box<SqlError>)`), `Error::sqlstate()`, `Result` |
 | `src/cache.rs` | Współdzielony cache niezmiennych wersji stron: klucz (strona, LSN), 16 części z `RwLock`, CLOCK |
 | `src/storage.rs` | Trait `Storage` (plik o dostępie swobodnym), `FileStorage` (prawdziwy plik + blokada + fsync katalogu), `sim::SimDisk` (symulowany dysk z awariami, tylko testy) |
+| `src/compress.rs` | Kompresja wartości: `pack` (bloki 256 KiB, LZ4, blok nieściśliwy zapisany wprost), `unpack` (odporne na uszkodzenia) |
 | `src/crypto.rs` | Szyfrowanie: XAES-256-GCM, hasło (Argon2id), blok klucza, `Layout` = postać strony na dysku |
 | `src/wal.rs` | Plik WAL: ramki z sumą łańcuchową, commit, rollback, odtwarzanie, reset po checkpoincie |
 | `src/crash_tests.rs` | Testy awarii przy każdej operacji zapisu (oba tryby `SyncMode`) + awaria w trakcie odtwarzania |
@@ -145,8 +146,8 @@ czas i awarie – jak TigerBeetle).
 
 ### Publiczne API
 ```rust
-Db::open(path) / Db::open_with(path, Options { cache_pages, sync, busy_timeout, password })
-                                              // 4096 stron = 16 MiB, SyncMode::Full, 10 s
+Db::open(path) / Db::open_with(path, Options { cache_pages, sync, busy_timeout, password, compression })
+                                              // 4096 stron = 16 MiB, SyncMode::Full, 10 s, kompresja włączona
 // Db: Send + Sync, wszystkie metody przez &self – współdzielenie przez Arc<Db>
 db.put(key, value) / db.delete(key) -> bool   // autocommit: każde wywołanie = osobna transakcja
 db.get(key) / db.range(Bound, Bound) / db.iter() / db.prefix(p)   // -> Iter: Result<(Vec<u8>, Vec<u8>)>
@@ -195,7 +196,7 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 7; wersje 3–6 otwierają się bez konwersji)
+### Format pliku (wersja formatu 8; wersje 3–7 otwierają się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5`). Liczby w little-endian.
@@ -213,6 +214,9 @@ Wersja 6 dodała: klucze obce w opisie tabeli (wersja opisu 3) i wiersze krótsz
 (sprzed `ADD COLUMN` bez wartości domyślnej; brakujące ostatnie kolumny = NULL).
 Wersja 7 dodała szyfrowanie; niezaszyfrowane pliki 6 i 7 różnią się tylko numerem. Plik zaszyfrowany: dwie kopie
 bloku klucza (po 4096 B, układ w `src/crypto.rs`), od bajtu 8192 strony po 4136 B: `[nonce 24][zaszyfrowane 4096][podpis 16]`.
+Wersja 8 dodała skompresowane wartości (bit `0x4000` w polu długości wartości, opis niżej). Starszy plik dostaje numer 8
+w transakcji, która zapisuje pierwszą skompresowaną wartość (`mark_new_format`); bez niej zostaje przy starym numerze
+do pierwszej zmiany nagłówka. Blok klucza ma własną wersję (`KEY_BLOCK_VERSION = 7`), niezależną od formatu pliku.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -221,6 +225,12 @@ Liść: sloty od `24`, komórka `[len_klucza u16][len_wartości u16][klucz][wart
 Gdy klucz + wartość > 1000 B (`INLINE_LIMIT`), wartość idzie do łańcucha przepełnienia, a komórka
 ma postać `[len_klucza u16][0x8000 | 12][klucz][długość wartości u32][pierwsza strona u64]`
 (najwyższy bit pola długości = odwołanie).
+Kompresja (`0x4000` w polu długości; długość bez flag = `& 0x3FFF`): wartość, której skompresowana postać z kluczem i 4 B
+mieści się w 1000 B, zostaje w liściu jako `[długość po rozpakowaniu u32][strumień]` (pole długości `0x4000 | n`, n > 4).
+Inaczej, jeśli skompresowana zajmie mniej stron przepełnienia, łańcuch trzyma strumień, a komórka ma
+`[0x8000 | 0x4000 | 16]` i `[długość w łańcuchu u32][pierwsza strona u64][długość po rozpakowaniu u32]` (≠ 0).
+Strumień = bloki po 256 KiB danych: `[długość u32][bajty]`; bit 31 długości = blok zapisany bez kompresji (LZ4 by go powiększył),
+inaczej blok LZ4 (format bloku, bez ramki). Każdy blok poza ostatnim to dokładnie 256 KiB po rozpakowaniu.
 Węzeł wewnętrzny: `24` dziecko_0 u64, sloty od `32`, komórka `[len_klucza u16][dziecko u64][klucz]`.
 Dziecko `i` trzyma klucze z `[klucz[i-1], klucz[i])`.
 Strona przepełnienia: `6` bajty danych na stronie u16, `8..16` LSN, `16` następna strona u64
@@ -363,6 +373,12 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Zagnieżdżenie wyrażeń ≤ 100 (`MAX_NESTING`, ochrona stosu; AND/OR są płaskie). Więcej → `54001`.
   Podzapytanie liczy się za 8 poziomów, CASE za 2; drzewo FROM też ma limit (do 99 JOIN-ów).
 - Wyłączna blokada pliku (`File::try_lock`) → `Error::Locked` przy drugim otwarciu.
+- **Kompresja** (decyzja właściciela, grudzień 2026: LZ4, domyślnie włączona, tylko gdy oszczędza): decyzję podejmuje
+  `make_payload` przy każdym zapisie wartości > 1000 B. Kompresja do łańcucha tylko, gdy zmniejsza liczbę stron (inaczej
+  odczyt płaciłby za rozpakowanie bez zysku). `Options::compression = false` dotyczy tylko nowych zapisów; stare skompresowane
+  wartości dalej się czytają. `unpack` przed alokacją sprawdza długość (≤ 1 GiB i ≤ 256 × rozmiar strumienia).
+  `check_integrity` rozpakowuje każdą skompresowaną wartość. Razem z szyfrowaniem rozmiar zajętego miejsca zdradza
+  ściśliwość danych (atak typu CRIME, gdy w jednej wartości są sekret i dane atakującego) – udokumentowane w README.
 
 ### Znane ograniczenia
 - SQL: brak `TRUNCATE`, widoków, `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed zmianą danych i zmian danych w `WITH`, `RANGE n`/`GROUPS`/`EXCLUDE`/`FILTER` w oknach, dziedziczenia okien, `NATURAL`, `LATERAL`, `UPDATE FROM`, `DELETE USING`, `FOR UPDATE`, podzapytań w `RETURNING`, `INTERVAL`, `EXPLAIN` dla zmian danych;
@@ -372,6 +388,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   ≤ 512 B; indeks nieunikalny czytany iteratorem (wolny przy małych wpisach – patrz zadanie 9);
   proste zapytania ~10% wolniejsze niż w 5a (przyczyna nieustalona: nie zegar, nie rozmiar `Value`); UPDATE, DELETE z WHERE, sortowanie i `tx.query` trzymają pasujące wiersze w pamięci.
 - Istniejącej bazy nie da się zaszyfrować ani odszyfrować w miejscu ani wymienić klucza danych (planowane razem z backupem w fazie 8).
+- Kompresja tylko dużych wartości, każdej osobno (bez słownika wspólnego dla wielu wierszy); strony drzewa niekompresowane. Istniejące
+  wartości nie są kompresowane wstecz – dopiero przy ponownym zapisie.
 - Jedna transakcja pisząca naraz (model A); czytelników dowolnie wielu.
 - Odczyt jednowątkowy ~15% wolniejszy niż w fazie 3, duże wartości ~4× wolniej (patrz zadanie 8).
 - Długo otwarty `ReadTransaction` blokuje reset WAL – plik `-wal` rośnie.
@@ -504,6 +522,22 @@ strona czytana od razu do `Arc`). Nie wyciągaj wniosków z tej jednej liczby.
 | utworzenie bazy | 23 ms | 88 ms |
 
 Odczyt z cache bazy nie deszyfruje, więc kosztuje tyle samo.
+
+Dwunasta sesja – faza 7b (mediana z 5, na przemian z 7a): bez regresji (wyniki −5…+1%, w dwóch seriach różne
+operacje na minusie – szum; wartości 100 B nie przechodzą przez kompresję). Pierwsza wersja bez próbki dawała −9% przy zapisie
+64 KiB losowych bajtów (daremna kompresja); próbka 4 KiB (`PROBE`) zbiła to do −2%.
+Dokumenty podobne do JSON-a (powtarzalne nazwy pól), zapis + `close`, odczyt z cache bazy 1 MiB:
+
+| Operacja | bez kompresji | z kompresją |
+|---|---|---|
+| insert 100 tys. × 2 KB (MiB/s) | ~430 | ~630 |
+| get 2 KB spoza cache (op/s) | ~560 000 | ~580 000 |
+| plik po 100 tys. × 2 KB | 393 MiB | 79 MiB (5×) |
+| insert 2000 × 64 KiB (MiB/s) | ~780 | ~910 |
+| get 64 KiB spoza cache (op/s) | ~74 000 | ~69 000 |
+| plik po 2000 × 64 KiB | 133 MiB | 39 MiB (3,4×) |
+
+Zapis jest szybszy, bo mniej bajtów idzie przez WAL i checkpoint. Wartość 2 KB po kompresji mieści się w liściu.
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

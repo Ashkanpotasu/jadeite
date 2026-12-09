@@ -371,8 +371,17 @@ fn deleted_and_overwritten_values_do_not_remain_in_file() {
     assert_eq!(db.get(b"b").unwrap(), Some(b"short".to_vec()));
 }
 
+/// Losowe bajty (nie dają się skompresować, więc liczba stron przepełnienia jest przewidywalna).
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
-    (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+    let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(seed);
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
 }
 
 /// Wartości na granicach stron przepełnienia: zapis, odczyt, skan, ponowne otwarcie
@@ -477,6 +486,149 @@ fn large_values_match_reference_model() {
     let all = collect(db.iter());
     let expected: Vec<_> = model.into_iter().collect();
     assert_eq!(all, expected);
+}
+
+/// Wartości podobne do prawdziwych danych: JSON z powtarzającymi się nazwami pól.
+fn json_like(len: usize, seed: u64) -> Vec<u8> {
+    let mut rng = Rng(seed | 1);
+    let mut out = Vec::with_capacity(len + 64);
+    while out.len() < len {
+        let id = rng.below(1_000_000);
+        let name = rng.bytes(3, 12);
+        out.extend_from_slice(format!("{{\"id\": {id}, \"name\": \"").as_bytes());
+        out.extend_from_slice(&name);
+        out.extend_from_slice(b"\", \"active\": true, \"tags\": [\"new\", \"customer\"]}, ");
+    }
+    out.truncate(len);
+    out
+}
+
+/// Test modelowy kompresji: wartości ściśliwe, częściowo ściśliwe i losowe, w liściu i w łańcuchach,
+/// także większe niż blok kompresji (256 KiB); co jakiś czas kompresja jest wyłączana.
+#[test]
+fn compressed_values_match_reference_model() {
+    let t = TempPath::new("compress-model");
+    let mut model = BTreeMap::new();
+    let mut rng = Rng(0xC0FFEE);
+    let options = |step: u64| Options { compression: (step / 700) % 3 != 2, ..small_cache() };
+    let mut db = Db::open_with(&t.0, options(0)).unwrap();
+    for step in 0..3_500u64 {
+        let key = format!("k{:03}", rng.below(120)).into_bytes();
+        match rng.below(10) {
+            0..=5 => {
+                let len = match rng.below(4) {
+                    0 => rng.below(4_000) as usize,
+                    1 => rng.below(20_000) as usize,
+                    2 => rng.below(70_000) as usize,
+                    _ => 250_000 + rng.below(20_000) as usize,
+                };
+                let val = match rng.below(3) {
+                    0 => json_like(len, rng.next()),
+                    1 => pattern(len, rng.next() as u8),
+                    _ => {
+                        let mut v = json_like(len / 2, rng.next());
+                        v.extend(pattern(len - len / 2, rng.next() as u8));
+                        v
+                    }
+                };
+                db.put(&key, &val).unwrap();
+                model.insert(key, val);
+            }
+            6..=7 => assert_eq!(db.delete(&key).unwrap(), model.remove(&key).is_some()),
+            _ => assert_eq!(db.get(&key).unwrap(), model.get(&key).cloned()),
+        }
+        if step % 700 == 699 {
+            assert_eq!(db.check_integrity().unwrap().entries, model.len() as u64);
+            db.close().unwrap();
+            db = Db::open_with(&t.0, options(step + 1)).unwrap();
+        }
+    }
+    let all = collect(db.iter());
+    let expected: Vec<_> = model.into_iter().collect();
+    assert_eq!(all, expected);
+}
+
+/// Kompresja zmniejsza plik, a wyłączona – działa jak przed formatem 8.
+#[test]
+fn compression_saves_space_and_can_be_disabled() {
+    let mut sizes = Vec::new();
+    for compression in [true, false] {
+        let t = TempPath::new("compress-size");
+        let db = Db::open_with(&t.0, Options { compression, ..fast() }).unwrap();
+        let mut tx = db.begin().unwrap();
+        for i in 0u32..2_000 {
+            tx.put(&i.to_be_bytes(), &json_like(2_000, u64::from(i))).unwrap();
+        }
+        // ściśliwa, ale za duża na liść: skompresowany łańcuch
+        tx.put(b"big", &json_like(100_000, 7)).unwrap();
+        // nieściśliwa: zwykły łańcuch
+        tx.put(b"noise", &pattern(10_000, 1)).unwrap();
+        tx.commit().unwrap();
+        let stats = db.check_integrity().unwrap();
+        let raw_chains = 100_000usize.div_ceil(OVERFLOW_CAP) + 10_000usize.div_ceil(OVERFLOW_CAP);
+        if compression {
+            // wartości 2 KB mieszczą się w liściu, łańcuch „big” jest kilka razy krótszy
+            assert!((stats.overflow_pages as usize) < raw_chains / 2, "{stats:?}");
+        } else {
+            assert_eq!(stats.overflow_pages as usize, 2_000 + raw_chains, "{stats:?}");
+        }
+        assert_eq!(db.get(b"big").unwrap(), Some(json_like(100_000, 7)));
+        assert_eq!(db.get(&7u32.to_be_bytes()).unwrap(), Some(json_like(2_000, 7)));
+        db.close().unwrap();
+        sizes.push(std::fs::metadata(&t.0).unwrap().len());
+    }
+    assert!(sizes[0] * 3 < sizes[1], "compressed {} vs plain {}", sizes[0], sizes[1]);
+}
+
+/// Przekłamane skompresowane dane (z poprawioną sumą kontrolną, czyli tak, jakby błąd powstał
+/// przed jej policzeniem) nigdy nie wywołują paniki – co najwyżej `Error::Corruption`.
+#[test]
+fn corrupted_compressed_values_never_panic() {
+    let t = TempPath::new("compress-corrupt");
+    {
+        let db = Db::open(&t.0).unwrap();
+        let mut tx = db.begin().unwrap();
+        for i in 0u32..40 {
+            let len = if i % 4 == 0 { 30_000 } else { 1_500 + 100 * i as usize };
+            tx.put(&i.to_be_bytes(), &json_like(len, u64::from(i))).unwrap();
+        }
+        tx.commit().unwrap();
+        db.close().unwrap();
+    }
+    let original = std::fs::read(&t.0).unwrap();
+    let pages = original.len() / PAGE_SIZE;
+    let mut rng = Rng(0xBAD);
+    let mut detected = 0;
+    for _ in 0..300 {
+        let mut bytes = original.clone();
+        let page = 1 + rng.below(pages as u64 - 1) as usize;
+        let buf = &mut bytes[page * PAGE_SIZE..(page + 1) * PAGE_SIZE];
+        for _ in 0..1 + rng.below(4) {
+            let at = 6 + rng.below((PAGE_SIZE - 6) as u64) as usize;
+            buf[at] = rng.next() as u8;
+        }
+        let crc = crc32c::crc32c_append(crc32c::crc32c(&(page as u64).to_le_bytes()), &buf[4..]);
+        buf[..4].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(&t.0, &bytes).unwrap();
+        let _ = std::fs::remove_file(t.wal());
+        let Ok(db) = Db::open(&t.0) else { continue };
+        let mut failed = false;
+        for i in 0u32..40 {
+            let r = db.get(&i.to_be_bytes());
+            assert!(matches!(r, Ok(_) | Err(Error::Corruption(_))), "{r:?}");
+            failed |= r.is_err();
+        }
+        for r in db.iter() {
+            assert!(matches!(r, Ok(_) | Err(Error::Corruption(_))), "{r:?}");
+            failed |= r.is_err();
+        }
+        let r = db.check_integrity();
+        assert!(matches!(r, Ok(_) | Err(Error::Corruption(_))), "{r:?}");
+        // sprawdzenie integralności wykrywa wszystko, na czym potknąłby się odczyt
+        assert!(!failed || r.is_err(), "check_integrity missed a corruption");
+        detected += usize::from(r.is_err());
+    }
+    assert!(detected > 100, "only {detected} corruptions detected");
 }
 
 #[test]

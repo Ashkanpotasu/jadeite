@@ -33,6 +33,7 @@
 
 mod btree;
 mod cache;
+mod compress;
 mod crypto;
 mod error;
 mod overflow;
@@ -92,11 +93,14 @@ pub struct Options {
     /// # Ok::<(), jadeite::Error>(())
     /// ```
     pub password: Option<Password>,
+    /// Kompresja wartości większych niż ok. 1 KB (LZ4), gdy faktycznie zmniejsza zajęte
+    /// miejsce. Domyślnie włączona; wyłączenie dotyczy tylko nowych zapisów.
+    pub compression: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { cache_pages: 4096, sync: SyncMode::Full, busy_timeout: Duration::from_secs(10), password: None }
+        Options { cache_pages: 4096, sync: SyncMode::Full, busy_timeout: Duration::from_secs(10), password: None, compression: true }
     }
 }
 

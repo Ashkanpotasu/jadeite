@@ -53,18 +53,21 @@ use crate::storage::Storage;
 use crate::wal::{FRAME_HDR, FrameRef, WalWriter};
 
 pub const MAGIC: &[u8; 8] = b"JADEITE\0";
-pub const FORMAT_VERSION: u32 = 7;
+pub const FORMAT_VERSION: u32 = 8;
 /// Najstarsza wersja, którą umiemy otworzyć. Wersja 3 nie miała katalogu SQL, a jego pola
 /// w nagłówku były zerami (= „brak tabel”), więc plik nie wymaga przebudowy: pierwszy
 /// zapis nagłówka podbija numer wersji. Wersja 4 miała prostsze opisy tabel w katalogu
 /// (bez indeksów, CHECK i IDENTITY), a 5 nie miała kluczy obcych – czytamy je dalej.
 /// Wersja 7 dodała szyfrowanie; niezaszyfrowane pliki 6 i 7 różnią się tylko numerem.
+/// Wersja 8 dodała skompresowane wartości (flaga w komórce liścia).
 const MIN_FORMAT_VERSION: u32 = 3;
 /// Checkpoint, gdy od poprzedniego przybyło tyle zatwierdzonych ramek (~4 MiB).
 const CHECKPOINT_FRAMES: u64 = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Header {
+    /// Wersja formatu zapisana w pliku. Przy zapisie nagłówka zawsze staje się bieżąca.
+    pub version: u32,
     pub page_count: u64,
     pub freelist_head: PageId,
     /// Korzeń drzewa klucz–wartość (`db.put`/`db.get`).
@@ -77,7 +80,7 @@ pub struct Header {
 
 impl Header {
     pub fn new() -> Header {
-        Header { page_count: 1, freelist_head: 0, root: 0, change_counter: 0, catalog_root: 0, schema_version: 0 }
+        Header { version: FORMAT_VERSION, page_count: 1, freelist_head: 0, root: 0, change_counter: 0, catalog_root: 0, schema_version: 0 }
     }
 
     fn encode(&self, buf: &mut PageBuf) {
@@ -111,6 +114,7 @@ impl Header {
             return Err(Error::Corruption(format!("unsupported page size {page_size}")));
         }
         let h = Header {
+            version,
             page_count: get_u64(buf, 24),
             freelist_head: get_u64(buf, 32),
             root: get_u64(buf, 40),
@@ -159,6 +163,8 @@ pub(crate) trait PageRead {
 
 /// Zapis stron – tylko w transakcji pisarza.
 pub(crate) trait PageWrite: PageRead {
+    /// Czy nowe duże wartości mają być kompresowane.
+    fn compression(&self) -> bool;
     /// Strona do zmiany w miejscu (kopia prywatna transakcji).
     fn write(&mut self, id: PageId) -> Result<&mut PageBuf>;
     /// Strona do całkowitego nadpisania (bez czytania starej treści).
@@ -179,6 +185,9 @@ impl<T: PageRead + ?Sized> PageRead for &mut T {
 }
 
 impl<T: PageWrite + ?Sized> PageWrite for &mut T {
+    fn compression(&self) -> bool {
+        (**self).compression()
+    }
     fn write(&mut self, id: PageId) -> Result<&mut PageBuf> {
         (**self).write(id)
     }
@@ -287,6 +296,7 @@ pub(crate) struct Pager {
     db: Box<dyn Storage>,
     wal: Box<dyn Storage>,
     layout: Layout,
+    compression: bool,
     sync: SyncMode,
     busy_timeout: Duration,
     /// Ile prywatnych stron może mieć transakcja, zanim nadmiar trafi do WAL.
@@ -384,6 +394,7 @@ impl Pager {
             db,
             wal,
             layout,
+            compression: options.compression,
             sync: options.sync,
             busy_timeout: options.busy_timeout,
             dirty_limit: cache_pages,
@@ -832,6 +843,7 @@ impl WriteView<'_> {
         let mut header_buf = Box::new([0u8; PAGE_SIZE]);
         if with_header {
             header.change_counter += 1;
+            header.version = FORMAT_VERSION;
             header.encode(&mut header_buf);
         }
         let mut refs: Vec<(PageId, &PageBuf)> = pages.iter().map(|(id, b)| (*id, &**b)).collect();
@@ -893,6 +905,10 @@ impl PageRead for WriteView<'_> {
 }
 
 impl PageWrite for WriteView<'_> {
+    fn compression(&self) -> bool {
+        self.pager.compression
+    }
+
     fn write(&mut self, id: PageId) -> Result<&mut PageBuf> {
         if !self.dirty.contains_key(&id) {
             let copy = Box::new(*self.read(id)?);

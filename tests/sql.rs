@@ -1133,6 +1133,56 @@ fn encrypted_format_7_file_still_works() {
     opened.check_integrity().unwrap();
 }
 
+/// Plik w formacie 8 ze skompresowanymi wartościami: w liściu (id 1), w łańcuchu (id 2)
+/// i nieskompresowanym łańcuchem obok (klucz `noise`).
+#[test]
+fn compressed_format_8_file_still_works() {
+    let mut db = TempDb::new();
+    db.db = None;
+    remove(&db.path);
+    std::fs::write(&db.path, include_bytes!("data/format8.jdt")).unwrap();
+    db.reopen();
+    let stats = db.check_integrity().unwrap();
+    assert_eq!((stats.entries, stats.overflow_pages), (8, 10));
+    let big: String = (0..5000).map(|i| format!("{i};")).collect();
+    let rows = db.query("SELECT doc FROM t ORDER BY id", &[]).unwrap();
+    let docs: Vec<Value> = rows.map(|r| r.unwrap()[0].clone()).collect();
+    assert_eq!(docs, [Value::Text("ab".repeat(1500)), Value::Text(big), Value::Text("x".into())]);
+    let mut x = 1u64;
+    let noise: Vec<u8> = (0..20_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    assert_eq!(db.get(b"noise").unwrap(), Some(noise));
+    assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
+}
+
+/// Starszy plik dostaje numer formatu 8 w tej samej transakcji, w której pojawia się
+/// pierwsza skompresowana wartość (starsza wersja programu nie otworzy go wtedy omyłkowo).
+#[test]
+fn older_file_is_upgraded_by_first_compressed_value() {
+    let mut db = TempDb::new();
+    db.db = None;
+    remove(&db.path);
+    std::fs::write(&db.path, include_bytes!("data/format6.jdt")).unwrap();
+    let version = |p: &std::path::Path| {
+        let bytes = std::fs::read(p).unwrap();
+        u32::from_le_bytes(bytes[16..20].try_into().unwrap())
+    };
+    assert_eq!(version(&db.path), 6);
+    db.reopen();
+    db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
+    db.db = None;
+    assert_eq!(version(&db.path), 8);
+    db.reopen();
+    assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
+    db.check_integrity().unwrap();
+}
+
 fn check(db: &Db, cases: &[(&str, &str)]) {
     for (sql, want) in cases {
         assert_eq!(show(db, sql), *want, "{sql}");

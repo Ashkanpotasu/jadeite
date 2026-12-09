@@ -28,6 +28,11 @@
 //! przepełnienia (moduł `overflow`), a liść trzyma tylko odwołanie do niego. Najwyższy bit
 //! pola „długość wartości” oznacza takie odwołanie.
 //!
+//! Duża wartość jest najpierw kompresowana (moduł `compress`, bit `0x4000` w polu długości).
+//! Jeśli po kompresji zmieści się w liściu, zostaje tam: `[długość po rozpakowaniu u32][dane]`.
+//! W przeciwnym razie łańcuch przepełnienia trzyma skompresowane dane, a odwołanie ma 16 B:
+//! `[długość w łańcuchu u32][pierwsza strona u64][długość po rozpakowaniu u32]`.
+//!
 //! Inne optymalizacje:
 //! * **suffix truncation** – separator w rodzicu to najkrótszy prefiks, który rozdziela
 //!   liście, więc węzły wewnętrzne mieszczą więcej kluczy, a drzewo jest płytsze;
@@ -38,10 +43,12 @@
 //! Liście nie mają wskaźników na sąsiadów; kursor używa stosu ścieżki. Ułatwia to
 //! zwalnianie stron i przyszłe MVCC/copy-on-write.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ops::Bound;
 
+use crate::compress;
 use crate::error::{Error, Result};
 use crate::overflow;
 use crate::page::*;
@@ -59,6 +66,12 @@ const INLINE_LIMIT: usize = 1000;
 const OVERFLOW_FLAG: u16 = 0x8000;
 /// Rozmiar odwołania w komórce: długość u32 + pierwsza strona u64.
 const OVERFLOW_REF: usize = 12;
+/// Bit w polu „długość wartości”: wartość jest skompresowana.
+const PACKED_FLAG: u16 = 0x4000;
+/// Odwołanie do skompresowanego łańcucha: jak wyżej + długość po rozpakowaniu u32.
+const PACKED_REF: usize = 16;
+/// Pole długości bez flag.
+const LEN_MASK: u16 = 0x3FFF;
 
 const OFF_NCELLS: usize = 6;
 const OFF_CONTENT: usize = 16;
@@ -87,15 +100,19 @@ enum Node {
 #[derive(Debug, Clone, PartialEq)]
 enum Payload<V = Vec<u8>> {
     Inline(V),
-    Overflow { len: u32, first: PageId },
+    /// Skompresowana w liściu: `[długość po rozpakowaniu u32][dane]`.
+    Packed(V),
+    /// `raw` = długość po rozpakowaniu, 0 = łańcuch nieskompresowany.
+    Overflow { len: u32, first: PageId, raw: u32 },
 }
 
-impl Payload<&[u8]> {
+impl Payload<Cow<'_, [u8]>> {
     /// Kopia z własnymi bajtami (potrzebna, gdy liść trzeba zdekodować i przebudować).
-    fn to_owned_payload(&self) -> Payload {
-        match *self {
-            Payload::Inline(v) => Payload::Inline(v.to_vec()),
-            Payload::Overflow { len, first } => Payload::Overflow { len, first },
+    fn into_owned_payload(self) -> Payload {
+        match self {
+            Payload::Inline(v) => Payload::Inline(v.into_owned()),
+            Payload::Packed(v) => Payload::Packed(v.into_owned()),
+            Payload::Overflow { len, first, raw } => Payload::Overflow { len, first, raw },
         }
     }
 }
@@ -104,8 +121,9 @@ impl<V: AsRef<[u8]>> Payload<V> {
     /// Bajty zajmowane w komórce liścia.
     fn local_len(&self) -> usize {
         match self {
-            Payload::Inline(v) => v.as_ref().len(),
-            Payload::Overflow { .. } => OVERFLOW_REF,
+            Payload::Inline(v) | Payload::Packed(v) => v.as_ref().len(),
+            Payload::Overflow { raw: 0, .. } => OVERFLOW_REF,
+            Payload::Overflow { .. } => PACKED_REF,
         }
     }
 
@@ -113,17 +131,22 @@ impl<V: AsRef<[u8]>> Payload<V> {
     fn len_field(&self) -> u16 {
         match self {
             Payload::Inline(v) => v.as_ref().len() as u16,
-            Payload::Overflow { .. } => OVERFLOW_FLAG | OVERFLOW_REF as u16,
+            Payload::Packed(v) => PACKED_FLAG | v.as_ref().len() as u16,
+            Payload::Overflow { raw: 0, .. } => OVERFLOW_FLAG | OVERFLOW_REF as u16,
+            Payload::Overflow { .. } => OVERFLOW_FLAG | PACKED_FLAG | PACKED_REF as u16,
         }
     }
 
     /// Zapisuje lokalną część wartości (`dst` ma długość `local_len()`).
     fn write_local(&self, dst: &mut [u8]) {
         match self {
-            Payload::Inline(v) => dst.copy_from_slice(v.as_ref()),
-            Payload::Overflow { len, first } => {
+            Payload::Inline(v) | Payload::Packed(v) => dst.copy_from_slice(v.as_ref()),
+            Payload::Overflow { len, first, raw } => {
                 put_u32(dst, 0, *len);
                 put_u64(dst, 4, *first);
+                if *raw != 0 {
+                    put_u32(dst, 12, *raw);
+                }
             }
         }
     }
@@ -207,10 +230,13 @@ impl LeafCell<'_> {
     }
 
     fn payload(&self) -> Payload {
-        if self.len_field & OVERFLOW_FLAG != 0 {
-            Payload::Overflow { len: get_u32(self.local, 0), first: get_u64(self.local, 4) }
-        } else {
-            Payload::Inline(self.local.to_vec())
+        match (self.len_field & OVERFLOW_FLAG != 0, self.len_field & PACKED_FLAG != 0) {
+            (true, packed) => {
+                let raw = if packed { get_u32(self.local, 12) } else { 0 };
+                Payload::Overflow { len: get_u32(self.local, 0), first: get_u64(self.local, 4), raw }
+            }
+            (false, true) => Payload::Packed(self.local.to_vec()),
+            (false, false) => Payload::Inline(self.local.to_vec()),
         }
     }
 }
@@ -220,9 +246,16 @@ fn leaf_cell_at<'a>(buf: &'a PageBuf, id: PageId, l: &Layout, i: usize) -> Resul
     let off = l.cell_off(buf, id, i, LEAF_CELL_HDR)?;
     let kl = get_u16(buf, off) as usize;
     let len_field = get_u16(buf, off + 2);
-    let vl = (len_field & !OVERFLOW_FLAG) as usize;
-    if len_field & OVERFLOW_FLAG != 0 && vl != OVERFLOW_REF {
-        return Err(corrupt(id, "malformed overflow reference"));
+    let vl = (len_field & LEN_MASK) as usize;
+    let well_formed = match (len_field & OVERFLOW_FLAG != 0, len_field & PACKED_FLAG != 0) {
+        (true, false) => vl == OVERFLOW_REF,
+        // długość po rozpakowaniu nie może być zerem: 0 znaczy „bez kompresji”
+        (true, true) => vl == PACKED_REF,
+        (false, true) => vl > 4,
+        (false, false) => true,
+    };
+    if !well_formed {
+        return Err(corrupt(id, "malformed value reference"));
     }
     let ks = off + LEAF_CELL_HDR;
     let vs = ks + kl;
@@ -670,7 +703,9 @@ impl<P: PageRead> BTree<P> {
     fn materialize(&mut self, p: Payload) -> Result<Vec<u8>> {
         match p {
             Payload::Inline(v) => Ok(v),
-            Payload::Overflow { len, first } => overflow::read(&mut self.pager, first, len),
+            Payload::Packed(v) => compress::unpack(&v[4..], get_u32(&v, 0)),
+            Payload::Overflow { len, first, raw: 0 } => overflow::read(&mut self.pager, first, len),
+            Payload::Overflow { len, first, raw } => compress::unpack(&overflow::read(&mut self.pager, first, len)?, raw),
         }
     }
 
@@ -720,14 +755,17 @@ impl<P: PageRead> BTree<P> {
         let size = node.size();
         match node {
             Node::Leaf { keys, vals } => {
-                for v in &vals {
-                    if let Payload::Overflow { len, first } = *v {
+                for v in vals {
+                    if let Payload::Overflow { len, first, .. } = v {
                         for page in overflow::pages(&mut self.pager, first, len)? {
                             if !c.seen.insert(page) {
                                 return Err(corrupt(format!("overflow page {page} referenced more than once")));
                             }
                             c.stats.overflow_pages += 1;
                         }
+                    }
+                    if matches!(v, Payload::Packed(_) | Payload::Overflow { raw: 1.., .. }) {
+                        self.materialize(v)?; // czy da się rozpakować
                     }
                 }
                 if keys.is_empty() && !self.is_fixed_root(id) {
@@ -828,8 +866,8 @@ impl<P: PageWrite> BTree<P> {
     /// Zwalnia łańcuch przepełnienia, jeśli wartość go ma.
     fn release(&mut self, p: &Payload) -> Result<()> {
         match *p {
-            Payload::Inline(_) => Ok(()),
-            Payload::Overflow { len, first } => overflow::free(&mut self.pager, first, len),
+            Payload::Inline(_) | Payload::Packed(_) => Ok(()),
+            Payload::Overflow { len, first, .. } => overflow::free(&mut self.pager, first, len),
         }
     }
 
@@ -873,7 +911,7 @@ impl<P: PageWrite> BTree<P> {
                     return Ok(Placed::Done);
                 }
                 if l.gap() < cell {
-                    return Ok(Placed::NoRoom(val.to_owned_payload()));
+                    return Ok(Placed::NoRoom(val.into_owned_payload()));
                 }
                 let new = l.content - cell;
                 let buf = self.pager.write(leaf)?;
@@ -886,7 +924,7 @@ impl<P: PageWrite> BTree<P> {
             }
             Err(i) => {
                 if l.gap() < cell + SLOT {
-                    return Ok(Placed::NoRoom(val.to_owned_payload()));
+                    return Ok(Placed::NoRoom(val.into_owned_payload()));
                 }
                 let new = l.content - cell;
                 let buf = self.pager.write(leaf)?;
@@ -901,13 +939,38 @@ impl<P: PageWrite> BTree<P> {
         }
     }
 
-    /// Mała wartość zostaje w liściu, duża idzie do nowego łańcucha przepełnienia.
-    fn make_payload<'v>(&mut self, key: &[u8], val: &'v [u8]) -> Result<Payload<&'v [u8]>> {
+    /// Mała wartość zostaje w liściu, duża jest kompresowana i zostaje w liściu, jeśli się
+    /// zmieści; inaczej idzie do nowego łańcucha przepełnienia (skompresowana, gdy to oszczędza strony).
+    fn make_payload<'v>(&mut self, key: &[u8], val: &'v [u8]) -> Result<Payload<Cow<'v, [u8]>>> {
         if key.len() + val.len() <= INLINE_LIMIT {
-            return Ok(Payload::Inline(val));
+            return Ok(Payload::Inline(Cow::Borrowed(val)));
         }
-        let first = overflow::write(&mut self.pager, val)?;
-        Ok(Payload::Overflow { len: val.len() as u32, first })
+        let packed = if self.pager.compression() { compress::pack(val) } else { None };
+        let raw = val.len() as u32;
+        let (data, raw) = match packed {
+            Some(p) if key.len() + 4 + p.len() <= INLINE_LIMIT => {
+                self.mark_new_format();
+                let mut local = Vec::with_capacity(4 + p.len());
+                local.extend_from_slice(&raw.to_le_bytes());
+                local.extend_from_slice(&p);
+                return Ok(Payload::Packed(Cow::Owned(local)));
+            }
+            Some(p) if p.len().div_ceil(overflow::OVERFLOW_CAP) < val.len().div_ceil(overflow::OVERFLOW_CAP) => {
+                self.mark_new_format();
+                (Cow::Owned(p), raw)
+            }
+            _ => (Cow::Borrowed(val), 0),
+        };
+        let first = overflow::write(&mut self.pager, &data)?;
+        Ok(Payload::Overflow { len: data.len() as u32, first, raw })
+    }
+
+    /// Skompresowanej wartości nie zrozumie wersja sprzed formatu 8, więc plik musi dostać
+    /// nowy numer w tej samej transakcji (nagłówek zapisany przy commicie ma bieżącą wersję).
+    fn mark_new_format(&mut self) {
+        if self.pager.header().version < crate::pager::FORMAT_VERSION {
+            self.pager.header_mut().version = crate::pager::FORMAT_VERSION;
+        }
     }
 
     /// Wstawia lub nadpisuje wpis.
@@ -928,7 +991,7 @@ impl<P: PageWrite> BTree<P> {
             return Err(Error::ValueTooLarge { len: val.len(), max: MAX_VALUE_SIZE });
         }
         if self.root() == 0 {
-            let val = self.make_payload(key, val)?.to_owned_payload();
+            let val = self.make_payload(key, val)?.into_owned_payload();
             let id = self.pager.allocate()?;
             self.store(id, &Node::Leaf { keys: vec![key.to_vec()], vals: vec![val] })?;
             self.set_root(id);
@@ -1334,7 +1397,9 @@ mod tests {
         let keys = (0u16..40).map(|i| format!("key-{i:04}").into_bytes()).collect();
         let vals = (0u16..40)
             .map(|i| match i % 5 {
-                0 => Payload::Overflow { len: 5000 + i as u32, first: 100 + i as u64 },
+                0 => Payload::Overflow { len: 5000 + i as u32, first: 100 + i as u64, raw: 0 },
+                1 => Payload::Overflow { len: 5000 + i as u32, first: 100 + i as u64, raw: 90_000 },
+                2 => Payload::Packed(vec![i as u8; 7 + i as usize]),
                 _ => Payload::Inline(vec![i as u8; (i % 7) as usize * 9]),
             })
             .collect();
@@ -1388,6 +1453,26 @@ mod tests {
             let _ = check_layout(&buf, 7);
             let _ = raw_leaf_get(&buf, 7, b"key-0012");
             let _ = raw_child(&buf, 7, b"sep-0012");
+        }
+    }
+
+    /// Odwołanie o złej długości dla swojego rodzaju jest odrzucane już przy odczycie komórki,
+    /// bo później kod czyta z niego pola o stałych pozycjach.
+    #[test]
+    fn malformed_value_references_are_rejected() {
+        let cases = [
+            (Payload::Packed(vec![9; 8]), PACKED_FLAG | 3),
+            (Payload::Packed(vec![9; 8]), PACKED_FLAG | 4),
+            (Payload::Overflow { len: 5000, first: 3, raw: 0 }, OVERFLOW_FLAG | PACKED_FLAG | 12),
+            (Payload::Overflow { len: 5000, first: 3, raw: 9000 }, OVERFLOW_FLAG | 16),
+        ];
+        for (val, bad) in cases {
+            let mut buf = [0u8; PAGE_SIZE];
+            Node::Leaf { keys: vec![b"k".to_vec()], vals: vec![val] }.encode(&mut buf);
+            assert!(Node::decode(&buf, 7).is_ok());
+            let cell = get_u16(&buf, 24) as usize;
+            put_u16(&mut buf, cell + 2, bad);
+            assert!(matches!(Node::decode(&buf, 7), Err(Error::Corruption(_))), "{bad:#x}");
         }
     }
 }

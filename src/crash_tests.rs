@@ -69,7 +69,12 @@ fn workload(disk: &SimDisk, open: &dyn Fn(&SimDisk) -> crate::Result<Db>, h: &mu
                 next.remove(&key);
             } else {
                 let len = if rng.below(6) == 0 { 1_000 + rng.below(11_000) } else { rng.below(200) };
-                let val: Vec<u8> = (0..len).map(|i| (i as u8) ^ (t as u8)).collect();
+                // co trzecia wartość daje się skompresować, reszta (losowa) nie
+                let val: Vec<u8> = if rng.below(3) == 0 {
+                    (0..len).map(|i| (i as u8) ^ (t as u8)).collect()
+                } else {
+                    (0..len).map(|_| rng.next() as u8).collect()
+                };
                 tx.put(&key, &val)?;
                 next.insert(key, val);
             }

@@ -114,7 +114,16 @@ fn main() -> jadeite::Result<()> {
     // 3. duże wartości (strony przepełnienia): 2000 × 64 KiB = 125 MiB, jedna transakcja
     let p3 = fresh("jadeite-bench-large.jdt");
     const LARGE_N: u64 = 2_000;
-    let big = vec![0xA5u8; 64 * 1024];
+    // losowe bajty: kompresja ich nie zmniejszy (mierzy sam łańcuch przepełnienia)
+    let mut x = 0x2545F4914F6CDD1Du64;
+    let big: Vec<u8> = (0..64 * 1024)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
     let db3 = Db::open_with(&p3, opts.clone())?;
     let t = Instant::now();
     let mut tx = db3.begin()?;
@@ -190,6 +199,52 @@ fn main() -> jadeite::Result<()> {
         rate(&format!("pełny skan spoza cache {name}"), N, t);
         drop(db);
         remove(&p);
+    }
+
+    // Kompresja: dokumenty podobne do JSON-a, zapis i odczyt spoza cache bazy, rozmiar pliku
+    let json = |i: u64, len: usize| {
+        let mut out = String::with_capacity(len + 100);
+        let mut j = i;
+        while out.len() < len {
+            j = j.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            out.push_str(&format!(
+                "{{\"id\": {}, \"customer\": \"user{}@example.com\", \"status\": \"{}\", \"amount\": {}.{:02}}}, ",
+                j >> 40,
+                (j >> 20) % 100_000,
+                ["new", "paid", "shipped"][(j % 3) as usize],
+                (j >> 8) % 10_000,
+                j % 100
+            ));
+        }
+        out.truncate(len);
+        out.into_bytes()
+    };
+    for (size, n) in [(2_000usize, 100_000u64), (64 * 1024, 2_000)] {
+        for compression in [false, true] {
+            let docs: Vec<Vec<u8>> = (0..n.min(1000)).map(|i| json(i, size)).collect();
+            let p = fresh("jadeite-bench-compress.jdt");
+            let db = Db::open_with(&p, Options { compression, ..opts.clone() })?;
+            let label = format!("{} B, kompresja {}", size, if compression { "tak" } else { "nie" });
+            let t = Instant::now();
+            let mut tx = db.begin()?;
+            for i in 0..n {
+                tx.put(&i.to_be_bytes(), &docs[(i % 1000) as usize])?;
+            }
+            tx.commit()?;
+            db.close()?;
+            rate_mb(&format!("insert {label}"), n, size, t);
+            let file = std::fs::metadata(&p)?.len();
+            let db = Db::open_with(&p, Options { cache_pages: 256, compression, ..opts.clone() })?;
+            let t = Instant::now();
+            for i in 0..n {
+                let k = (i * 7919) % n;
+                assert_eq!(db.get(&k.to_be_bytes())?.map(|v| v.len()), Some(size));
+            }
+            rate_mb(&format!("get spoza cache {label}"), n, size, t);
+            println!("plik {label}: {:.1} MiB", file as f64 / 1048576.0);
+            drop(db);
+            remove(&p);
+        }
     }
 
     // 6. SQL: te same dane jako tabela (parametry, tekst zapytania z pamięci podręcznej)
