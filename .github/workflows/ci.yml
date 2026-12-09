@@ -114,6 +114,9 @@ jobs:
   java:
     name: java ${{ matrix.java }} (${{ matrix.os }})
     needs: native
+    # także gdy brakuje bibliotek innych systemów (np. GitHub nie dał maszyny macOS) – każdy system testuje swoją;
+    # brak własnej biblioteki kończy się czytelnym błędem sterownika. Wydanie i tak wymaga kompletu.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -145,6 +148,7 @@ jobs:
   java-alpine:
     name: java 25 (alpine, ${{ matrix.os }})
     needs: native
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:

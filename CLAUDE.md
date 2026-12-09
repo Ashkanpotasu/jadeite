@@ -470,8 +470,10 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   zamiast cargo. Wydanie: profil `release` (źródła, javadoc z `doclint all,-missing`, GPG z `MAVEN_GPG_PASSPHRASE`,
   `central-publishing-maven-plugin` z `autoPublish=false` – publikację w portalu zatwierdza człowiek), wersja z tagu przez
   `versions:set`, w repozytorium zostaje `-SNAPSHOT`. Na Windowsie załadowanej biblioteki nie da się usunąć przy wyjściu, więc
-  `Native` sprząta stare kopie `jadeite-*` w katalogu tymczasowym (starsze niż godzina). Repozytorium jest prywatne (runnery arm64
-  działają też tam); prywatne ma miesięczny limit minut Actions, a minuta Windows liczy się ×2, macOS ×10.
+  `Native` sprząta stare kopie `jadeite-*` w katalogu tymczasowym (starsze niż godzina). Repozytorium publiczne (decyzja właściciela,
+  grudzień 2026): prywatne miało limit 2000 minut Actions miesięcznie (Windows ×2, macOS ×10 – pełny przebieg ~200–250 minut).
+  GitHubowi bywa brak maszyn macOS arm64 („capacity constraints”, zadanie anulowane po 15 min) – wtedy ponowić; testy Javy
+  innych systemów i tak ruszają (`if: !cancelled()`), wydanie wymaga kompletu bibliotek.
 - **Hibernate i Flyway (9b)** – decyzja właściciela (grudzień 2026): integracja **w JAR-ze sterownika**, wykrywana przez ServiceLoader,
   Hibernate i Flyway jako zależności `provided` (kto ich nie używa, nie potrzebuje ich klas). Kompilacja z najnowszymi (Hibernate 7.4.18,
   Flyway 13.13), test akceptacyjny z wersjami Spring Boot 4.2 (7.4.15, 12.11) – używane API jest takie samo. `DatabaseMetaData` to
