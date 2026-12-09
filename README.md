@@ -37,6 +37,9 @@ Ustawienia w adresie po średnikach (jak w H2), wielkość liter w kluczach bez 
 `busyTimeout` (ms), `cachePages`, `compression`. Te same klucze można podać w `Properties`. Połączenia do jednego pliku w procesie
 dzielą jedną otwartą bazę; transakcje jak w PostgreSQL (READ COMMITTED – transakcja, która tylko czyta, nie blokuje piszących).
 
+Jeden JAR działa na Linuksie (glibc 2.28+ i Alpine/musl), macOS 11+ i Windowsie, każdy na x64 i arm64 – biblioteka natywna dla
+bieżącego systemu jest wypakowywana z JAR-a przy pierwszym połączeniu. Wydania opisuje [RELEASING.md](RELEASING.md).
+
 ## Spring Boot, Hibernate, Flyway
 
 ```properties
@@ -46,8 +49,8 @@ spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 
 Nic więcej: Hibernate (7+) sam wybiera `JadeiteDialect`, a Flyway (12+) – obsługę Jadeite; oba znajdują je w JAR-ze sterownika.
 Klasę sterownika trzeba podać, bo Spring Boot zgaduje ją z adresu tylko dla baz ze swojej listy. Migracje pisze się jak dla
-PostgreSQL; `ddl-auto=validate` i `create-drop` działają. Różnice w schemacie tworzonym przez Hibernate: `@Lob` to `text`/`bytea`,
-`Float` to `float(53)`, `char` to `varchar(1)` (Jadeite nie ma jeszcze `oid`, `real` ani `char(n)`).
+PostgreSQL; `ddl-auto=validate` i `create-drop` działają. Jedyna różnica w schemacie tworzonym przez Hibernate: `@Lob` to `text`/`bytea`
+(Jadeite nie ma typu `oid`).
 
 ## Przykład: SQL
 
@@ -184,8 +187,7 @@ let rows = db.query(r#"SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a
 - JSON: brak `jsonpath`, `json_agg`/`json_object_agg` i `ORDER BY` wewnątrz agregatu; ścieżki (`#>`, `jsonb_set`) i listy kluczy (`?|`) tylko jako literał `'{a,b}'`, bo nie ma jeszcze typu tablicowego.
 - JDBC: brak savepointów, `CallableStatement`, `ParameterMetaData`, `getBlob`/`getClob` (są `getBytes`/`getString`), wyników
   przewijanych i modyfikowalnych, `Statement.cancel` i limitu czasu zapytania, sekwencji `{fn ...}`; `DatabaseMetaData.getIndexInfo`
-  pokazuje tylko klucz główny i `UNIQUE`; biblioteka natywna na razie tylko dla bieżącego systemu (komplet platform w fazie 9c);
-  brak bazy w pamięci (`jdbc:jadeite:mem:`).
+  pokazuje tylko klucz główny i `UNIQUE`; brak bazy w pamięci (`jdbc:jadeite:mem:`).
 - Hibernate: brak arytmetyki dat (`INTERVAL`), tablic i `SET`. Każda z tych rzeczy daje błąd `0A000`, po którym HikariCP zamyka połączenie (tak samo przy PostgreSQL).
 - `SELECT ... FOR UPDATE` (także `FOR SHARE`, `OF`, `NOWAIT`, `SKIP LOCKED`) blokuje całą bazę do końca transakcji, a nie pojedyncze
   wiersze – naraz pisze jedna transakcja. Wyniki są takie jak w PostgreSQL (nikt nie zmieni wczytanych wierszy przed `commit`), ale dwie
@@ -213,7 +215,7 @@ let rows = db.query(r#"SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
 7. ✅ Szyfrowanie, kompresja dużych wartości
 8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅, indeksy na wyrażeniach i częściowe ✅), wyszukiwanie pełnotekstowe i wektorowe
-9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, biblioteki dla wszystkich platform i Maven Central – w toku)
+9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions – przygotowane, czeka na pierwsze wydanie)
 
 ## Licencja
 

@@ -57,9 +57,10 @@ Układ repozytorium (od fazy 9a; workspace Cargo w katalogu głównym, `cargo te
 jadeite/
 ├── core/   ← silnik w Ruście (crate `jadeite`)
 ├── ffi/    ← biblioteka natywna z API w C (crate `jadeite-ffi`, plik `libjadeite_native`)
-└── jdbc/   ← Maven (rodzic `jadeite-parent`; `mvn test` sam woła `cargo build --release -p jadeite-ffi`)
-    ├── driver/       ← sterownik JDBC (`jadeite-jdbc`) + dialekt Hibernate + wtyczka Flyway
-    └── spring-test/  ← test akceptacyjny Spring Boot + Hibernate + Flyway (niepublikowany)
+├── jdbc/   ← Maven (rodzic `jadeite-parent`; `./mvnw test` sam woła `cargo build --release -p jadeite-ffi`)
+│   ├── driver/       ← sterownik JDBC (`jadeite-jdbc`) + dialekt Hibernate + wtyczka Flyway
+│   └── spring-test/  ← test akceptacyjny Spring Boot + Hibernate + Flyway (niepublikowany)
+└── .github/  ← CI (9c): testy na wszystkich systemach, biblioteki 8 platform, wydanie do Maven Central (RELEASING.md)
 ```
 
 ## Plan (9 faz)
@@ -116,7 +117,7 @@ czas i awarie – jak TigerBeetle).
      LATERAL); indeksy częściowe (`WHERE`) razem z indeksami na wyrażeniach; w API `Value::Jsonb(Jsonb)` (własny typ,
      `Jsonb::parse`, `Display` jak w PostgreSQL) i `Value::Json(..)`. Na później: `jsonpath`. Kroki (osobne commity):
      ✅ 8b1 typy + operatory + funkcje (format 9), ✅ 8b2 funkcje w FROM, ✅ 8b3 indeksy na wyrażeniach i częściowe (format 10).
-   - potem **faza 9** (podział zatwierdzony przez właściciela, grudzień 2026): ✅ **9a** repozytorium jako `core/` (Rust) + `ffi/` (biblioteka natywna z API w C) + `jdbc/` (Maven), wiązania FFM, podstawowy JDBC (Driver, Connection, Statement, PreparedStatement, ResultSet, transakcje, SQLState), biblioteka ładowana z JAR-a, testy JUnit; ✅ **9b** `DatabaseMetaData`, `JadeiteDialect` (Hibernate), wtyczka Flyway, test akceptacyjny Spring Boot + Hibernate + Flyway; ✅ **9b+** luki znalezione testem 9b: funkcje skalarne, `SELECT ... FOR UPDATE`, typy `real` i `char(n)` (format 11); **9c** biblioteki dla Linux/macOS/Windows × x64/arm64 (GitHub Actions) i publikacja do Maven Central. Tryb serwerowy osobno, na koniec. Wyniki zapytań idą do Javy **strumieniowo** (porcjami wierszy, jak kursor), nie całe naraz (decyzja właściciela).
+   - potem **faza 9** (podział zatwierdzony przez właściciela, grudzień 2026): ✅ **9a** repozytorium jako `core/` (Rust) + `ffi/` (biblioteka natywna z API w C) + `jdbc/` (Maven), wiązania FFM, podstawowy JDBC (Driver, Connection, Statement, PreparedStatement, ResultSet, transakcje, SQLState), biblioteka ładowana z JAR-a, testy JUnit; ✅ **9b** `DatabaseMetaData`, `JadeiteDialect` (Hibernate), wtyczka Flyway, test akceptacyjny Spring Boot + Hibernate + Flyway; ✅ **9b+** luki znalezione testem 9b: funkcje skalarne, `SELECT ... FOR UPDATE`, typy `real` i `char(n)` (format 11); **9c** biblioteki dla Linux/macOS/Windows × x64/arm64 (GitHub Actions) i publikacja do Maven Central – workflow napisany (grudzień 2026), czeka na pierwszy przebieg w GitHub Actions i pierwsze wydanie. Tryb serwerowy osobno, na koniec. Wyniki zapytań idą do Javy **strumieniowo** (porcjami wierszy, jak kursor), nie całe naraz (decyzja właściciela).
      A po niej:
    - **8c**: pełny tekst (`tsvector`/`tsquery`, `@@`, indeks odwrócony GIN – też dla `jsonb @>`).
    - **8d**: wektory jak pgvector (`vector(n)`, `<->`, `<=>`, `<#>`, indeks HNSW).
@@ -182,6 +183,9 @@ czas i awarie – jak TigerBeetle).
 | `jdbc/…/JadeiteDatabaseMetaData.java` | `DatabaseMetaData`: zapytania SQL do `information_schema` z kolumnami wg JDBC, nazwy typów jak `udt_name` w PostgreSQL |
 | `jdbc/…/hibernate/JadeiteDialect{,Resolver}.java` | Dialekt Hibernate (`PostgreSQLDialect` 16 z poprawkami) i jego wykrywanie (`META-INF/services`) |
 | `jdbc/…/flyway/Jadeite{DatabaseType,Database,Connection,Schema,Table,Parser}.java` | Wtyczka Flyway (`META-INF/services/org.flywaydb.core.extensibility.Plugin`), wzorowana na SQLite |
+| `.github/workflows/ci.yml` | CI: `rust` (testy na 5 systemach, clippy i debug na Linuksie x64), `native` (8 bibliotek: glibc w `manylinux_2_28`, musl w `rust:alpine` z `-crt-static`, macOS x64 krzyżowo z arm64), `java`/`java-alpine` (`./mvnw test` z JAR-em zawierającym wszystkie biblioteki, też Java 22), `release` przy tagu `v*` |
+| `.github/actions/rust/` | Instalacja rustup (gdy obraz go nie ma, np. `windows-11-arm`) + stabilny Rust z clippy |
+| `RELEASING.md` | Wydanie do Maven Central: konto, token, klucz GPG, sekrety, tag, ręczne „Publish” w portalu |
 | `jdbc/spring-test/` | Aplikacja Spring Boot (encje, repozytoria, migracje); te same scenariusze na schemacie z Flyway (`validate`) i z Hibernate (`create-drop`) |
 
 ### Publiczne API
@@ -459,6 +463,15 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   połączenie między wątkami, także wirtualnymi (dlatego błąd idzie w odpowiedzi, nie przez zmienną wątku jak w SQLite).
   `getString` daje tekst jak PostgreSQL (boolean `t`/`f` jak pgjdbc; test porównuje z `::text`), `getObject` – typy jak pgjdbc
   (smallint → Integer, json → String). Klucze generowane: dopisanie `RETURNING` do INSERT/UPDATE/DELETE (jak pgjdbc).
+- **Platformy i wydanie (9c)** – decyzje (grudzień 2026, do potwierdzenia przez właściciela przy pierwszym wydaniu): 8 bibliotek
+  w jednym JAR-ze, katalogi `native/<platforma>/` jak w `Native.platform()` (`linux-musl-*` gdy istnieje `/lib/ld-musl-*`); Linux glibc
+  ≥ 2.28 (obraz `manylinux_2_28`), macOS ≥ 11, biblioteki bez symboli (`CARGO_PROFILE_RELEASE_STRIP` tylko w CI). Maven przez wrapper
+  (`jdbc/mvnw`, suma SHA-256 dystrybucji). `-Djadeite.native.dir=<katalog>` (profil `prebuilt-native`) bierze gotowe biblioteki
+  zamiast cargo. Wydanie: profil `release` (źródła, javadoc z `doclint all,-missing`, GPG z `MAVEN_GPG_PASSPHRASE`,
+  `central-publishing-maven-plugin` z `autoPublish=false` – publikację w portalu zatwierdza człowiek), wersja z tagu przez
+  `versions:set`, w repozytorium zostaje `-SNAPSHOT`. Na Windowsie załadowanej biblioteki nie da się usunąć przy wyjściu, więc
+  `Native` sprząta stare kopie `jadeite-*` w katalogu tymczasowym (starsze niż godzina). Runnery arm64 (`ubuntu-24.04-arm`,
+  `windows-11-arm`) są darmowe tylko dla publicznych repozytoriów.
 - **Hibernate i Flyway (9b)** – decyzja właściciela (grudzień 2026): integracja **w JAR-ze sterownika**, wykrywana przez ServiceLoader,
   Hibernate i Flyway jako zależności `provided` (kto ich nie używa, nie potrzebuje ich klas). Kompilacja z najnowszymi (Hibernate 7.4.18,
   Flyway 13.13), test akceptacyjny z wersjami Spring Boot 4.2 (7.4.15, 12.11) – używane API jest takie samo. `DatabaseMetaData` to
@@ -525,7 +538,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - JDBC: brak savepointów, `CallableStatement`, `ParameterMetaData`, `getBlob`/`getClob`, wyników przewijanych
   i modyfikowalnych, `cancel`/`setQueryTimeout` (zapamiętany, bez działania), sekwencji `{fn ...}`, bazy w pamięci; `busyTimeout`
   i inne ustawienia są wspólne dla bazy (bierze je pierwsze połączenie); `java.sql.Timestamp` idzie jako `timestamp` (czas lokalny
-  JVM) – pgjdbc wysyła go bez typu i serwer dopasowuje do kolumny; biblioteka natywna w JAR-ze tylko dla bieżącego systemu (9c);
+  JVM) – pgjdbc wysyła go bez typu i serwer dopasowuje do kolumny; lokalny `./mvnw package` wkłada do JAR-a tylko bibliotekę bieżącego
+  systemu (komplet składa CI);
   `getIndexInfo` zna tylko klucz główny i UNIQUE (`information_schema` nie ma indeksów); nazwy kluczy obcych łączone bez tabeli.
 - Hibernate (znalezione testem 9b): rdzeń nie ma jeszcze `INTERVAL` (arytmetyka dat; osobna decyzja), tablic, `SET`.
 - `real` i `char(n)`: brak `national character` i `char varying` pod nazwą `nchar varying`; wynik działań na `real` liczony w f64
@@ -767,8 +781,10 @@ Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 ## Zasady pracy
 
 - Przed zakończeniem zadania: `cargo clippy --all-targets` **bez ostrzeżeń**, `cargo test --release`
-  i `cargo test` (debug – włącza `debug_assert!`) **zielone**; po zmianie w `ffi/` lub `jdbc/` także `mvn -q test` w `jdbc/` (sterownik + test Spring Boot)
+  i `cargo test` (debug – włącza `debug_assert!`) **zielone**; po zmianie w `ffi/` lub `jdbc/` także `./mvnw -q test` w `jdbc/` (sterownik + test Spring Boot)
   (javac z `-Xlint:all -Werror`).
+- Kod zależny od systemu (`cfg(unix)`/`cfg(windows)`) sprawdzaj lokalnie przynajmniej kompilacją:
+  `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc` (i `x86_64-unknown-linux-gnu`); testy na tych systemach robi CI.
 - **Protokół Rust ↔ Java** (`ffi/src/wire.rs` i `Wire.java`) zmieniamy w obu miejscach naraz i podbijamy `PROTOCOL`
   (`ffi/src/lib.rs`) oraz `Native.PROTOCOL`. Nic z Javy nie może wywołać paniki ani UB: zły bufor → 08P01, zły uchwyt → 08003/24000.
 - **Uszkodzone dane nigdy nie mogą wywołać paniki** – tylko `Error::Corruption`. Każdy odczyt

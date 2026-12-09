@@ -19,6 +19,10 @@
         <spring-boot.version>4.2.0</spring-boot.version>
         <maven.deploy.skip>true</maven.deploy.skip>
         <maven.install.skip>true</maven.install.skip>
+        <!-- profil release: test nie jest publikowany, więc bez źródeł, javadoc i podpisu -->
+        <maven.source.skip>true</maven.source.skip>
+        <maven.javadoc.skip>true</maven.javadoc.skip>
+        <gpg.skip>true</gpg.skip>
     </properties>
 
     <dependencyManagement>

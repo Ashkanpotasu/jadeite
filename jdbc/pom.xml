@@ -11,6 +11,7 @@
     <packaging>pom</packaging>
 
     <name>Jadeite (Java)</name>
+    <description>Wbudowana, plikowa baza danych Jadeite – część Java (sterownik JDBC)</description>
     <url>https://github.com/Ashkanpotasu/jadeite</url>
 
     <licenses>
@@ -19,6 +20,20 @@
             <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
         </license>
     </licenses>
+
+    <!-- Maven Central wymaga autorów i adresu repozytorium w każdym publikowanym pom-ie (także nadrzędnym). -->
+    <developers>
+        <developer>
+            <id>Ashkanpotasu</id>
+            <url>https://github.com/Ashkanpotasu</url>
+        </developer>
+    </developers>
+
+    <scm>
+        <connection>scm:git:https://github.com/Ashkanpotasu/jadeite.git</connection>
+        <developerConnection>scm:git:git@github.com:Ashkanpotasu/jadeite.git</developerConnection>
+        <url>https://github.com/Ashkanpotasu/jadeite</url>
+    </scm>
 
     <modules>
         <module>driver</module>
@@ -71,4 +86,79 @@
             </plugins>
         </pluginManagement>
     </build>
+
+    <!-- Wydanie do Maven Central (CI, przy tagu v*): mvn deploy -P release -Djadeite.native.dir=<biblioteki wszystkich platform>.
+         Potrzebne: serwer `central` w settings.xml (token z central.sonatype.com) i klucz GPG (MAVEN_GPG_PASSPHRASE).
+         Wydanie trafia do portalu jako „validated” – publikuje się je ręcznie przyciskiem (w Central nie da się niczego cofnąć). -->
+    <profiles>
+        <profile>
+            <id>release</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-source-plugin</artifactId>
+                        <version>3.4.0</version>
+                        <executions>
+                            <execution>
+                                <id>attach-sources</id>
+                                <goals>
+                                    <goal>jar-no-fork</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-javadoc-plugin</artifactId>
+                        <version>3.12.0</version>
+                        <configuration>
+                            <!-- dokumentujemy publiczne API; brak opisu przy metodach z interfejsów JDBC to nie błąd -->
+                            <doclint>all,-missing</doclint>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <id>attach-javadocs</id>
+                                <goals>
+                                    <goal>jar</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-gpg-plugin</artifactId>
+                        <version>3.2.8</version>
+                        <configuration>
+                            <!-- hasło klucza tylko ze zmiennej MAVEN_GPG_PASSPHRASE, nigdy z linii poleceń -->
+                            <bestPractices>true</bestPractices>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <id>sign-artifacts</id>
+                                <phase>verify</phase>
+                                <goals>
+                                    <goal>sign</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.sonatype.central</groupId>
+                        <artifactId>central-publishing-maven-plugin</artifactId>
+                        <version>0.12.0</version>
+                        <extensions>true</extensions>
+                        <configuration>
+                            <publishingServerId>central</publishingServerId>
+                            <autoPublish>false</autoPublish>
+                            <waitUntil>validated</waitUntil>
+                            <excludeArtifacts>
+                                <artifact>jadeite-spring-test</artifact>
+                            </excludeArtifacts>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

@@ -23,7 +23,8 @@
              u użytkownika są opcjonalne – kto ich nie używa, nie ładuje tych klas. -->
         <hibernate.version>7.4.18.Final</hibernate.version>
         <flyway.version>13.13.0</flyway.version>
-        <!-- -Djadeite.native.skip=true: bez budowania biblioteki natywnej (np. w CI z gotowymi bibliotekami) -->
+        <!-- -Djadeite.native.skip=true: bez budowania biblioteki natywnej;
+             -Djadeite.native.dir=<katalog>: gotowe biblioteki wszystkich platform (<katalog>/<platforma>/<plik>, z CI) -->
         <jadeite.native.skip>false</jadeite.native.skip>
         <native.dir>${project.build.outputDirectory}/io/github/ashkanpotasu/jadeite/native/${native.platform}</native.dir>
     </properties>
@@ -141,13 +142,23 @@
         </profile>
         <profile>
             <id>linux-x86_64</id>
-            <activation><os><family>unix</family><name>Linux</name><arch>amd64</arch></os></activation>
+            <activation><os><family>unix</family><name>Linux</name><arch>amd64</arch></os><file><missing>/lib/ld-musl-x86_64.so.1</missing></file></activation>
             <properties><native.platform>linux-x86_64</native.platform><native.lib>libjadeite_native.so</native.lib></properties>
         </profile>
         <profile>
             <id>linux-aarch64</id>
-            <activation><os><family>unix</family><name>Linux</name><arch>aarch64</arch></os></activation>
+            <activation><os><family>unix</family><name>Linux</name><arch>aarch64</arch></os><file><missing>/lib/ld-musl-aarch64.so.1</missing></file></activation>
             <properties><native.platform>linux-aarch64</native.platform><native.lib>libjadeite_native.so</native.lib></properties>
+        </profile>
+        <profile>
+            <id>linux-musl-x86_64</id>
+            <activation><os><family>unix</family><name>Linux</name><arch>amd64</arch></os><file><exists>/lib/ld-musl-x86_64.so.1</exists></file></activation>
+            <properties><native.platform>linux-musl-x86_64</native.platform><native.lib>libjadeite_native.so</native.lib></properties>
+        </profile>
+        <profile>
+            <id>linux-musl-aarch64</id>
+            <activation><os><family>unix</family><name>Linux</name><arch>aarch64</arch></os><file><exists>/lib/ld-musl-aarch64.so.1</exists></file></activation>
+            <properties><native.platform>linux-musl-aarch64</native.platform><native.lib>libjadeite_native.so</native.lib></properties>
         </profile>
         <profile>
             <id>windows-x86_64</id>
@@ -158,6 +169,37 @@
             <id>windows-aarch64</id>
             <activation><os><family>windows</family><arch>aarch64</arch></os></activation>
             <properties><native.platform>windows-aarch64</native.platform><native.lib>jadeite_native.dll</native.lib></properties>
+        </profile>
+        <!-- Gotowe biblioteki wszystkich platform (CI, wydanie): bez cargo, cały katalog trafia do JAR-a. -->
+        <profile>
+            <id>prebuilt-native</id>
+            <activation><property><name>jadeite.native.dir</name></property></activation>
+            <properties><jadeite.native.skip>true</jadeite.native.skip></properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-resources-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>copy-prebuilt-native</id>
+                                <phase>process-resources</phase>
+                                <goals>
+                                    <goal>copy-resources</goal>
+                                </goals>
+                                <configuration>
+                                    <outputDirectory>${project.build.outputDirectory}/io/github/ashkanpotasu/jadeite/native</outputDirectory>
+                                    <resources>
+                                        <resource>
+                                            <directory>${jadeite.native.dir}</directory>
+                                        </resource>
+                                    </resources>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
         </profile>
     </profiles>
 </project>

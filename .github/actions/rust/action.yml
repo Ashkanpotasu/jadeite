@@ -1,0 +1,39 @@
+# Najnowszy stabilny Rust z clippy (+ dodatkowe cele kompilacji). rustup jest na większości obrazów GitHuba,
+# ale nie na wszystkich (np. windows-11-arm), więc w razie potrzeby instalujemy go sami.
+name: Rust (stable)
+description: rustup + stabilny toolchain z clippy
+inputs:
+  targets:
+    description: dodatkowe cele (rozdzielone spacjami)
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: rustup (Windows, jeśli brak)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+          $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
+          Invoke-WebRequest "https://static.rust-lang.org/rustup/dist/$arch-pc-windows-msvc/rustup-init.exe" -OutFile rustup-init.exe
+          .\rustup-init.exe -y --profile minimal --default-toolchain none
+          Remove-Item rustup-init.exe
+          "$env:USERPROFILE\.cargo\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+        }
+    - name: rustup (Linux/macOS, jeśli brak)
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        if ! command -v rustup >/dev/null; then
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        fi
+    - name: toolchain stable
+      shell: bash
+      run: |
+        export PATH="$HOME/.cargo/bin:$PATH"
+        rustup toolchain install stable --profile minimal --component clippy
+        rustup default stable
+        for t in ${{ inputs.targets }}; do rustup target add "$t"; done
+        rustc --version
