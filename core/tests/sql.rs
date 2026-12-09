@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use jadeite::{DataType, Db, Error, Options, SyncMode, Value};
+use jadeite::{DataType, Db, Error, IndexInfo, IndexPart, Options, SyncMode, Value};
 
 struct TempDb {
     path: PathBuf,
@@ -2796,4 +2796,37 @@ fn random_expression_indexes_match_plain_table() {
     }
     db.check_integrity().unwrap();
     assert!(by_index > 500, "{by_index}");
+}
+
+#[test]
+fn indexes_are_listed_with_parts_and_predicates() {
+    let db = TempDb::with(&[
+        "CREATE TABLE a (id INT PRIMARY KEY, e TEXT UNIQUE, n INT)",
+        "CREATE INDEX a_lower ON a (lower(e), n) WHERE n > 0",
+        "CREATE TABLE b (x INT)",
+    ]);
+    let col = |c: &str| IndexPart::Column(c.into());
+    let info = |name: &str, unique, primary, parts, predicate: Option<&str>| IndexInfo {
+        table: "a".into(),
+        name: name.into(),
+        unique,
+        primary,
+        parts,
+        predicate: predicate.map(Into::into),
+    };
+    let expected = vec![
+        info("a_pkey", true, true, vec![col("id")], None),
+        info("a_e_key", true, false, vec![col("e")], None),
+        info("a_lower", false, false, vec![IndexPart::Expression("lower(e)".into()), col("n")], Some("n > 0")),
+    ];
+    assert_eq!(db.indexes().unwrap(), expected);
+    assert_eq!(db.read().indexes().unwrap(), expected);
+
+    // transakcja widzi własne zmiany schematu, inni – dopiero po commit
+    let mut tx = db.begin().unwrap();
+    tx.execute("CREATE INDEX b_x ON b (x)", &[]).unwrap();
+    assert_eq!(tx.indexes().unwrap().len(), 4);
+    assert_eq!(db.indexes().unwrap().len(), 3);
+    tx.rollback();
+    assert_eq!(db.indexes().unwrap(), expected);
 }

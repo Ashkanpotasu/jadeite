@@ -1,7 +1,7 @@
 # CI Jadeite (faza 9c).
 #
 #  rust        – testy rdzenia i biblioteki natywnej na każdym systemie (Linux, macOS, Windows; x64 i arm64)
-#  native      – biblioteka natywna dla 8 platform (glibc i musl/Alpine, macOS, Windows × x64/arm64)
+#  native      – biblioteka natywna dla 8 platform (7 zadań: obie macOS z jednej maszyny) (glibc i musl/Alpine, macOS, Windows × x64/arm64)
 #  java        – testy sterownika i Spring Boot z JAR-em zawierającym komplet bibliotek, na każdym systemie
 #  java-alpine – to samo w kontenerze Alpine (musl)
 #  release     – przy tagu v* (np. v0.1.0): podpisany JAR do Maven Central (portal, „validated”;
@@ -64,10 +64,15 @@ jobs:
           # Linux musl (Alpine): biblioteka dynamiczna wymaga wyłączenia statycznego CRT
           - { platform: linux-musl-x86_64, os: ubuntu-latest, image: 'rust:alpine', file: libjadeite_native.so }
           - { platform: linux-musl-aarch64, os: ubuntu-24.04-arm, image: 'rust:alpine', file: libjadeite_native.so }
-          - { platform: macos-aarch64, os: macos-latest, target: aarch64-apple-darwin, file: libjadeite_native.dylib }
-          - { platform: macos-x86_64, os: macos-latest, target: x86_64-apple-darwin, file: libjadeite_native.dylib }
-          - { platform: windows-x86_64, os: windows-latest, target: x86_64-pc-windows-msvc, file: jadeite_native.dll }
-          - { platform: windows-aarch64, os: windows-11-arm, target: aarch64-pc-windows-msvc, file: jadeite_native.dll }
+          # obie biblioteki macOS z jednej maszyny (x64 krzyżowo): GitHubowi bywa brak maszyn macOS arm64,
+          # więc prosimy o jedną zamiast dwóch. `targets` i `platforms` – pary w tej samej kolejności.
+          - platform: macos
+            os: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+            platforms: macos-aarch64 macos-x86_64
+            file: libjadeite_native.dylib
+          - { platform: windows-x86_64, os: windows-latest, targets: x86_64-pc-windows-msvc, platforms: windows-x86_64, file: jadeite_native.dll }
+          - { platform: windows-aarch64, os: windows-11-arm, targets: aarch64-pc-windows-msvc, platforms: windows-aarch64, file: jadeite_native.dll }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -93,17 +98,20 @@ jobs:
         if: '!matrix.image'
         uses: ./.github/actions/rust
         with:
-          targets: ${{ matrix.target }}
-      - name: budowanie (${{ matrix.target }})
+          targets: ${{ matrix.targets }}
+      - name: budowanie (${{ matrix.targets }})
         if: '!matrix.image'
         shell: bash
         env:
           # najstarszy obsługiwany macOS (Java 22+ i tak wymaga nowszego)
           MACOSX_DEPLOYMENT_TARGET: '11.0'
         run: |
-          cargo build --locked --release -p jadeite-ffi --target ${{ matrix.target }}
-          mkdir -p "natives/${{ matrix.platform }}"
-          cp "target/${{ matrix.target }}/release/${{ matrix.file }}" "natives/${{ matrix.platform }}/"
+          targets=(${{ matrix.targets }}); platforms=(${{ matrix.platforms }})
+          for i in "${!targets[@]}"; do
+            cargo build --locked --release -p jadeite-ffi --target "${targets[$i]}"
+            mkdir -p "natives/${platforms[$i]}"
+            cp "target/${targets[$i]}/release/${{ matrix.file }}" "natives/${platforms[$i]}/"
+          done
 
       - uses: actions/upload-artifact@v7
         with:

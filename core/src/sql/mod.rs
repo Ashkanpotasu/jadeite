@@ -65,6 +65,55 @@ pub struct StatementInfo {
     pub lock: Option<RowLock>,
 }
 
+/// Opis indeksu ([`Db::indexes`](crate::Db::indexes)) – dla `DatabaseMetaData.getIndexInfo` w sterowniku JDBC.
+/// `information_schema` (standard SQL i PostgreSQL) nie ma indeksów, a nie chcemy udawać `pg_catalog`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexInfo {
+    pub table: String,
+    pub name: String,
+    pub unique: bool,
+    /// Klucz główny (wiersze tabeli ułożone są wg niego – osobnego drzewa nie ma).
+    pub primary: bool,
+    /// Części klucza po kolei: nazwa kolumny albo tekst wyrażenia.
+    pub parts: Vec<IndexPart>,
+    /// Warunek indeksu częściowego (tekst SQL).
+    pub predicate: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexPart {
+    Column(String),
+    Expression(String),
+}
+
+/// Indeksy wszystkich tabel: najpierw klucz główny, potem indeksy w kolejności z opisu tabeli.
+pub(crate) fn indexes(p: &mut dyn PageRead) -> Result<Vec<IndexInfo>> {
+    let mut out = Vec::new();
+    for t in catalog::load_all(p)? {
+        let column = |i: &usize| match t.columns.get(*i) {
+            Some(c) => Ok(IndexPart::Column(c.name.clone())),
+            None => Err(Error::Corruption(format!("index of table \"{}\" points to a missing column", t.name))),
+        };
+        if !t.primary_key.is_empty() {
+            let parts = t.primary_key.iter().map(column).collect::<Result<_>>()?;
+            out.push(IndexInfo { table: t.name.clone(), name: t.pk_name.clone(), unique: true, primary: true, parts, predicate: None });
+        }
+        for ix in &t.indexes {
+            let parts = ix
+                .parts
+                .iter()
+                .map(|part| match part {
+                    catalog::Part::Column(i) => column(i),
+                    catalog::Part::Expr(e) => Ok(IndexPart::Expression(e.text.clone())),
+                })
+                .collect::<Result<_>>()?;
+            let predicate = ix.predicate.as_ref().map(|e| e.text.clone());
+            out.push(IndexInfo { table: t.name.clone(), name: ix.name.clone(), unique: ix.unique, primary: false, parts, predicate });
+        }
+    }
+    Ok(out)
+}
+
 /// `FOR UPDATE NOWAIT`, gdy pisze ktoś inny.
 pub fn lock_not_available() -> crate::Error {
     sql_err("55P03", "could not obtain lock on row: another transaction is writing")

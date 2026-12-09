@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Typowe zmiany Liquibase (bez SQL pisanego ręcznie): każda musi dać SQL, który Jadeite przyjmuje, i dać się cofnąć. -->
+<databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
+
+    <changeSet id="1-tables" author="test">
+        <createTable tableName="person">
+            <column name="id" type="BIGINT" autoIncrement="true"><constraints primaryKey="true"/></column>
+            <column name="name" type="VARCHAR(100)"><constraints nullable="false"/></column>
+            <column name="email" type="VARCHAR(200)"><constraints unique="true" uniqueConstraintName="person_email_uk"/></column>
+            <column name="created" type="DATETIME" defaultValueComputed="CURRENT_TIMESTAMP"/>
+            <column name="active" type="BOOLEAN" defaultValueBoolean="true"/>
+            <column name="score" type="DECIMAL(5,2)"/>
+            <column name="photo" type="BLOB"/>
+            <column name="bio" type="CLOB"/>
+            <column name="uid" type="UUID"/>
+            <column name="born" type="DATE"/>
+            <column name="wake" type="TIME"/>
+            <column name="ratio" type="DOUBLE"/>
+            <column name="small" type="TINYINT"/>
+            <column name="flag" type="CHAR(1)"/>
+            <column name="money" type="CURRENCY"/>
+            <column name="title" type="NVARCHAR(50)"/>
+        </createTable>
+        <createTable tableName="address">
+            <column name="id" type="INT"><constraints nullable="false"/></column>
+            <column name="person_id" type="BIGINT"/>
+            <column name="city" type="VARCHAR(100)"/>
+        </createTable>
+        <addPrimaryKey tableName="address" columnNames="id" constraintName="address_pk"/>
+        <addForeignKeyConstraint baseTableName="address" baseColumnNames="person_id" constraintName="address_person_fk"
+                                 referencedTableName="person" referencedColumnNames="id" onDelete="CASCADE"/>
+        <createIndex tableName="address" indexName="address_city_idx"><column name="city"/></createIndex>
+        <createIndex tableName="person" indexName="person_name_uidx" unique="true"><column name="name"/></createIndex>
+        <createSequence sequenceName="ticket_seq" startValue="100" incrementBy="10"/>
+    </changeSet>
+
+    <changeSet id="2-alter" author="test">
+        <addColumn tableName="person">
+            <column name="age" type="INT"/>
+            <column name="nick" type="VARCHAR(30)" defaultValue="none"><constraints nullable="false"/></column>
+        </addColumn>
+        <renameColumn tableName="person" oldColumnName="name" newColumnName="full_name" columnDataType="VARCHAR(100)"/>
+        <modifyDataType tableName="person" columnName="full_name" newDataType="VARCHAR(300)"/>
+        <addDefaultValue tableName="person" columnName="score" defaultValueNumeric="0"/>
+        <dropDefaultValue tableName="person" columnName="active"/>
+        <addNotNullConstraint tableName="person" columnName="age" defaultNullValue="18" columnDataType="INT"/>
+        <dropNotNullConstraint tableName="person" columnName="age" columnDataType="INT"/>
+        <addUniqueConstraint tableName="address" columnNames="person_id, city" constraintName="address_person_city_uk"/>
+        <alterSequence sequenceName="ticket_seq" incrementBy="5"/>
+    </changeSet>
+
+    <changeSet id="3-data" author="test">
+        <insert tableName="person">
+            <column name="full_name" value="Ala"/>
+            <column name="email" value="ala@example.com"/>
+            <column name="age" valueNumeric="30"/>
+            <column name="active" valueBoolean="true"/>
+            <column name="born" valueDate="1990-05-01"/>
+            <column name="uid" value="2f1a9d2e-3c55-4c6e-9b8a-1f0d4c3b2a10"/>
+        </insert>
+        <insert tableName="person">
+            <column name="full_name" value="Olek"/>
+            <column name="age" valueNumeric="41"/>
+        </insert>
+        <insert tableName="address">
+            <column name="id" valueNumeric="1"/>
+            <column name="person_id" valueComputed="(SELECT id FROM person WHERE full_name = 'Ala')"/>
+            <column name="city" value="Kraków"/>
+        </insert>
+        <update tableName="person">
+            <column name="score" valueNumeric="12.5"/>
+            <where>full_name = 'Ala'</where>
+        </update>
+        <delete tableName="person"><where>full_name = 'Olek'</where></delete>
+    </changeSet>
+
+    <changeSet id="4-preconditions" author="test">
+        <preConditions onFail="HALT">
+            <tableExists tableName="person"/>
+            <columnExists tableName="person" columnName="full_name"/>
+            <not><columnExists tableName="person" columnName="name"/></not>
+            <sequenceExists sequenceName="ticket_seq"/>
+            <indexExists indexName="address_city_idx"/>
+            <foreignKeyConstraintExists foreignKeyName="address_person_fk"/>
+            <primaryKeyExists tableName="address"/>
+            <sqlCheck expectedResult="1">SELECT count(*) FROM person</sqlCheck>
+            <rowCount tableName="address" expectedRows="1"/>
+        </preConditions>
+        <createTable tableName="checked">
+            <column name="id" type="INT"/>
+        </createTable>
+    </changeSet>
+
+    <changeSet id="5-tag" author="test">
+        <tagDatabase tag="before-drops"/>
+    </changeSet>
+
+    <changeSet id="6-drops" author="test">
+        <dropIndex tableName="address" indexName="address_city_idx"/>
+        <dropUniqueConstraint tableName="address" constraintName="address_person_city_uk"/>
+        <dropForeignKeyConstraint baseTableName="address" constraintName="address_person_fk"/>
+        <dropColumn tableName="person" columnName="nick"/>
+        <renameTable oldTableName="checked" newTableName="checked_renamed"/>
+        <dropTable tableName="checked_renamed"/>
+        <dropSequence sequenceName="ticket_seq"/>
+        <rollback>
+            <createSequence sequenceName="ticket_seq" startValue="100" incrementBy="5"/>
+            <createTable tableName="checked"><column name="id" type="INT"/></createTable>
+            <addColumn tableName="person"><column name="nick" type="VARCHAR(30)"/></addColumn>
+            <addForeignKeyConstraint baseTableName="address" baseColumnNames="person_id" constraintName="address_person_fk"
+                                     referencedTableName="person" referencedColumnNames="id" onDelete="CASCADE"/>
+            <addUniqueConstraint tableName="address" columnNames="person_id, city" constraintName="address_person_city_uk"/>
+            <createIndex tableName="address" indexName="address_city_idx"><column name="city"/></createIndex>
+        </rollback>
+    </changeSet>
+</databaseChangeLog>

@@ -23,6 +23,10 @@ nowoczesnej bazy plikowej. Główne zastosowanie: **aplikacje Java**.
     zachowujemy się jak PostgreSQL – dokładnie tak samo (składnia, typy, semantyka NULL, kody
     SQLState); czego nie wspieramy – czytelny błąd, nie ciche „prawie”. Powód: H2 w testach
     najczęściej udaje PostgreSQL z produkcji, a jej tryby zgodności są niedokładne.
+  - **Nie klon PostgreSQL ani H2** (przypomnienie właściciela, grudzień 2026). Zasada: zgodność z PostgreSQL tylko tam, gdzie
+    potrzebuje jej klient (składnia, typy, semantyka i kody błędów widoczne dla aplikacji, Hibernate, Flyway, Liquibase,
+    `information_schema`); wnętrze i rozwiązania, których nikt z zewnątrz nie widzi, są nasze (np. `FOR UPDATE` daje wyniki
+    jak w PostgreSQL, ale działa przez jednego pisarza). Nie kopiujemy czegoś z PostgreSQL tylko dlatego, że tam jest.
   - Hibernate i Flyway to **klienci przez JDBC**, nie coś, co steruje projektem: zgodność to cienka
     warstwa na górze (faza 5: SQL + `information_schema`; faza 9: JDBC z `DatabaseMetaData`,
     `JadeiteDialect` dla Hibernate 6+, wtyczka bazy dla Flyway). Rdzeń (format, WAL, MVCC,
@@ -59,8 +63,8 @@ jadeite/
 ├── core/   ← silnik w Ruście (crate `jadeite`)
 ├── ffi/    ← biblioteka natywna z API w C (crate `jadeite-ffi`, plik `libjadeite_native`)
 ├── jdbc/   ← Maven (rodzic `jadeite-parent`; `./mvnw test` sam woła `cargo build --release -p jadeite-ffi`)
-│   ├── driver/       ← sterownik JDBC (`jadeite-jdbc`) + dialekt Hibernate + wtyczka Flyway
-│   └── spring-test/  ← test akceptacyjny Spring Boot + Hibernate + Flyway (niepublikowany)
+│   ├── driver/       ← sterownik JDBC (`jadeite-jdbc`) + dialekt Hibernate + wtyczki Flyway i Liquibase
+│   └── spring-test/  ← test akceptacyjny Spring Boot + Hibernate + Flyway/Liquibase (niepublikowany)
 └── .github/  ← CI (9c): testy na wszystkich systemach, biblioteki 8 platform, wydanie do Maven Central (RELEASING.md)
 ```
 
@@ -118,7 +122,7 @@ czas i awarie – jak TigerBeetle).
      LATERAL); indeksy częściowe (`WHERE`) razem z indeksami na wyrażeniach; w API `Value::Jsonb(Jsonb)` (własny typ,
      `Jsonb::parse`, `Display` jak w PostgreSQL) i `Value::Json(..)`. Na później: `jsonpath`. Kroki (osobne commity):
      ✅ 8b1 typy + operatory + funkcje (format 9), ✅ 8b2 funkcje w FROM, ✅ 8b3 indeksy na wyrażeniach i częściowe (format 10).
-   - potem **faza 9** (podział zatwierdzony przez właściciela, grudzień 2026): ✅ **9a** repozytorium jako `core/` (Rust) + `ffi/` (biblioteka natywna z API w C) + `jdbc/` (Maven), wiązania FFM, podstawowy JDBC (Driver, Connection, Statement, PreparedStatement, ResultSet, transakcje, SQLState), biblioteka ładowana z JAR-a, testy JUnit; ✅ **9b** `DatabaseMetaData`, `JadeiteDialect` (Hibernate), wtyczka Flyway, test akceptacyjny Spring Boot + Hibernate + Flyway; ✅ **9b+** luki znalezione testem 9b: funkcje skalarne, `SELECT ... FOR UPDATE`, typy `real` i `char(n)` (format 11); **9c** biblioteki dla Linux/macOS/Windows × x64/arm64 (GitHub Actions) i publikacja do Maven Central – workflow napisany (grudzień 2026), czeka na pierwszy przebieg w GitHub Actions i pierwsze wydanie. Tryb serwerowy osobno, na koniec. Wyniki zapytań idą do Javy **strumieniowo** (porcjami wierszy, jak kursor), nie całe naraz (decyzja właściciela).
+   - potem **faza 9** (podział zatwierdzony przez właściciela, grudzień 2026): ✅ **9a** repozytorium jako `core/` (Rust) + `ffi/` (biblioteka natywna z API w C) + `jdbc/` (Maven), wiązania FFM, podstawowy JDBC (Driver, Connection, Statement, PreparedStatement, ResultSet, transakcje, SQLState), biblioteka ładowana z JAR-a, testy JUnit; ✅ **9b** `DatabaseMetaData`, `JadeiteDialect` (Hibernate), wtyczka Flyway, test akceptacyjny Spring Boot + Hibernate + Flyway; ✅ **9b+** luki znalezione testem 9b: funkcje skalarne, `SELECT ... FOR UPDATE`, typy `real` i `char(n)` (format 11); ✅ **9d** wtyczka Liquibase (grudzień 2026; test w sterowniku + ta sama aplikacja Spring Boot na Liquibase); **9c** biblioteki dla Linux/macOS/Windows × x64/arm64 (GitHub Actions) i publikacja do Maven Central – workflow napisany (grudzień 2026), czeka na pierwszy przebieg w GitHub Actions i pierwsze wydanie. Tryb serwerowy osobno, na koniec. Wyniki zapytań idą do Javy **strumieniowo** (porcjami wierszy, jak kursor), nie całe naraz (decyzja właściciela).
      A po niej:
    - **8c**: pełny tekst (`tsvector`/`tsquery`, `@@`, indeks odwrócony GIN – też dla `jsonb @>`).
    - **8d**: wektory jak pgvector (`vector(n)`, `<->`, `<=>`, `<#>`, indeks HNSW).
@@ -175,15 +179,16 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
 | `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–11 (7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
-| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami |
+| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3) |
 | `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie; rejestr otwartych baz (jedno `Db` na plik w procesie) |
 | `ffi/src/wire.rs` | Format wymiany z Javą: wartości, typy kolumn, błędy, ustawienia (to samo w `Wire.java`) |
 | `jdbc/…/Native.java` | Ładowanie biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`), wywołania FFM, kontrola wersji protokołu |
 | `jdbc/…/Wire.java`, `SqlText.java` | Kodowanie parametrów i wartości, tekst jak w PostgreSQL (`getString`), wyjątki wg SQLState; `?` → `$n` (z pominięciem napisów i komentarzy, `??` = `?`) |
 | `jdbc/…/Jadeite{Driver,Connection,Statement,PreparedStatement,ResultSet,ResultSetMetaData}.java` | Implementacja JDBC; publiczne tylko `JadeiteDriver` i `JadeiteConnection` (kopia, hasło, checkpoint) |
-| `jdbc/…/JadeiteDatabaseMetaData.java` | `DatabaseMetaData`: zapytania SQL do `information_schema` z kolumnami wg JDBC, nazwy typów jak `udt_name` w PostgreSQL |
+| `jdbc/…/JadeiteDatabaseMetaData.java` | `DatabaseMetaData`: zapytania SQL do `information_schema` z kolumnami wg JDBC, nazwy typów jak `udt_name` w PostgreSQL; `getIndexInfo` z `jd_indexes` podanego jako `VALUES` |
 | `jdbc/…/hibernate/JadeiteDialect{,Resolver}.java` | Dialekt Hibernate (`PostgreSQLDialect` 16 z poprawkami) i jego wykrywanie (`META-INF/services`) |
 | `jdbc/…/flyway/Jadeite{DatabaseType,Database,Connection,Schema,Table,Parser}.java` | Wtyczka Flyway (`META-INF/services/org.flywaydb.core.extensibility.Plugin`), wzorowana na SQLite |
+| `jdbc/…/liquibase/Jadeite{Database,BlobType,UuidType,CreateIndexGenerator,SequenceSnapshotGenerator,ColumnExistsPrecondition}.java` | Wtyczka Liquibase (pliki `META-INF/services/liquibase.*`): baza z rodziny `AbstractPostgresDatabase` bez `pg_catalog` |
 | `.github/workflows/ci.yml` | CI: `rust` (testy na 5 systemach, clippy i debug na Linuksie x64), `native` (8 bibliotek: glibc w `manylinux_2_28`, musl w `rust:alpine` z `-crt-static`, macOS x64 krzyżowo z arm64), `java`/`java-alpine` (`./mvnw test` z JAR-em zawierającym wszystkie biblioteki, też Java 22), `release` przy tagu `v*` |
 | `.github/actions/rust/` | Instalacja rustup (gdy obraz go nie ma, np. `windows-11-arm`) + stabilny Rust z clippy |
 | `RELEASING.md` | Wydanie do Maven Central: konto, token, klucz GPG, sekrety, tag, ręczne „Publish” w portalu |
@@ -213,6 +218,7 @@ db.backup_with(path, BackupOptions { encryption: Encryption::Same | None | Passw
 db.checkpoint()       // WAL -> plik bazy; w trybie Normal także punkt trwałości
 db.close()            // checkpoint ze zwróceniem błędu; Drop robi to samo, ale ignoruje błąd
 db.check_integrity()  // -> TreeStats; odpowiednik PRAGMA integrity_check
+db.indexes() / r.indexes() / tx.indexes()  // -> Vec<IndexInfo>: klucze główne i indeksy (dla JDBC getIndexInfo)
 ```
 Limity: `PAGE_SIZE = 4096`, `MAX_KEY_SIZE = 512`, `MAX_VALUE_SIZE = 1 GiB` (jak SQLite; decyzja
 właściciela, grudzień 2026). Pole długości to `u32`, więc limit można podnieść do 4 GiB bez zmiany formatu.
@@ -487,6 +493,19 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Flyway podaje nazwę bazy z wersją („Jadeite 0.1”), więc `handlesDatabaseProductNameAndVersion` sprawdza początek.
   Spring Boot wymaga `spring.datasource.driver-class-name` (zgaduje klasę tylko dla baz ze swojej listy). HikariCP zamyka połączenie
   po SQLSTATE `0A000` (jak przy PostgreSQL).
+- **Liquibase (9d)** – decyzje (grudzień 2026): wtyczka w JAR-ze sterownika jak Flyway, `liquibase-core` jako `provided` (Liquibase 5
+  ma licencję FSL, nie Apache – nie dołączamy go; kompilacja z 5.0.5, Spring Boot 4.2 daje 5.0.4). `JadeiteDatabase` dziedziczy po
+  `AbstractPostgresDatabase` (składnia SQL rodziny PostgreSQL), **nie** po `PostgresDatabase` – dla niej Liquibase czyta schemat z `pg_class`,
+  `pg_index`, `pg_sequence`, pyta o `pg_settings` i ustawia `search_path`; Jadeite tego nie udaje (zasada „nie klon”). Schemat idzie przez
+  `DatabaseMetaData`. Miejsca, gdzie Liquibase i tak pyta `pg_catalog` dla całej rodziny, są podmienione: sekwencje
+  (`JadeiteSequenceSnapshotGenerator`, priorytet + `replaces`, z `information_schema.sequences`), warunek `columnExists`
+  (`JadeiteColumnExistsPrecondition`, rejestrowany w bloku `static` `JadeiteDatabase` – fabryka warunków nie ma priorytetów, ostatnia
+  rejestracja wygrywa; dla innych baz woła oryginał). Typy: `BLOB` → `bytea` (Liquibase dla PostgreSQL daje `oid`), `UUID` bez sprawdzania
+  wersji, `useSerialDatatypes = false` (zawsze IDENTITY), `CREATE INDEX` bez schematu przed nazwą indeksu. `commit()` połyka 25P02: pgjdbc
+  przy COMMIT po błędzie po cichu wycofuje, a Liquibase (`updateSql` na pustej bazie) liczy na to. Wersji PostgreSQL nie udajemy –
+  podanie 16 włączało zapytania o partycje w `pg_class`. Indeksy dla `indexExists`/`dropAll`: `getIndexInfo` z `jd_indexes` (decyzja
+  właściciela: ukryte wywołanie, nie widok SQL – `information_schema` nie ma indeksów, a `pg_indexes` byłby nowym publicznym API).
+  Ostrzeżenie „Failed to release change log lock” po `dropAll` jest normalne (Liquibase usuwa też tabelę blokady).
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
   idzie jako `double precision`, `numeric` zostaje `numeric`; `extract` zwraca `numeric` (sekundy ze skalą 6), `date_part` – `double`;
   `date_trunc(date)` daje `timestamptz`. Składnia specjalna (`extract(f FROM x)`, `substring(x FROM a FOR b)`, `position(a IN b)`,
@@ -545,8 +564,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   i modyfikowalnych, `cancel`/`setQueryTimeout` (zapamiętany, bez działania), sekwencji `{fn ...}`, bazy w pamięci; `busyTimeout`
   i inne ustawienia są wspólne dla bazy (bierze je pierwsze połączenie); `java.sql.Timestamp` idzie jako `timestamp` (czas lokalny
   JVM) – pgjdbc wysyła go bez typu i serwer dopasowuje do kolumny; lokalny `./mvnw package` wkłada do JAR-a tylko bibliotekę bieżącego
-  systemu (komplet składa CI);
-  `getIndexInfo` zna tylko klucz główny i UNIQUE (`information_schema` nie ma indeksów); nazwy kluczy obcych łączone bez tabeli.
+  systemu (komplet składa CI); nazwy kluczy obcych łączone bez tabeli; `getIndexInfo`: `CARDINALITY`/`PAGES` = 0.
+- Liquibase: brak widoków, procedur i wyzwalaczy (w rdzeniu); `diff`/`generateChangelog` nietestowane.
 - Hibernate (znalezione testem 9b): rdzeń nie ma jeszcze `INTERVAL` (arytmetyka dat; osobna decyzja), tablic, `SET`.
 - `real` i `char(n)`: brak `national character` i `char varying` pod nazwą `nchar varying`; wynik działań na `real` liczony w f64
   i zaokrąglany do f32 (dla `+ - * /` to dokładnie wynik działania na f32, jak w PostgreSQL).

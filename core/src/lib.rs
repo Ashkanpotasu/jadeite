@@ -55,7 +55,7 @@ pub use btree::{Iter, MAX_KEY_SIZE, MAX_VALUE_SIZE, TreeStats};
 pub use crypto::Password;
 pub use error::{Error, Result, SqlError};
 pub use page::PAGE_SIZE;
-pub use sql::{ColumnInfo, DataType, Json, Jsonb, Numeric, Row, RowLock, Rows, StatementInfo, Value};
+pub use sql::{ColumnInfo, DataType, IndexInfo, IndexPart, Json, Jsonb, Numeric, Row, RowLock, Rows, StatementInfo, Value};
 
 use btree::{BTree, Root, Source};
 use pager::{Pager, Snapshot, WriteView};
@@ -251,6 +251,11 @@ impl Db {
         self.sql.query(Source::Snapshot { view: snap.view(), _guard: snap }, &p, sql, params, None)
     }
 
+    /// Indeksy wszystkich tabel (z kluczami głównymi) w bieżącym stanie bazy.
+    pub fn indexes(&self) -> Result<Vec<IndexInfo>> {
+        sql::indexes(&mut self.pager.snapshot().view())
+    }
+
     /// Opisuje instrukcję SQL bez jej wykonania: liczba parametrów, czy zwraca wiersze i czy
     /// wymaga transakcji piszącej. Błąd składni wychodzi tutaj (z pozycją), jak przy wykonaniu.
     pub fn describe(&self, sql: &str) -> Result<StatementInfo> {
@@ -376,6 +381,11 @@ impl ReadTransaction<'_> {
         sql::check_database(self.snap.view())
     }
 
+    /// Indeksy widoczne w tym snapshocie – patrz [`Db::indexes`].
+    pub fn indexes(&self) -> Result<Vec<IndexInfo>> {
+        sql::indexes(&mut self.snap.view())
+    }
+
     /// SELECT na tym snapshocie – patrz [`Db::query`].
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Rows<'_>> {
         let p = self.db.sql.prepare(sql, params)?;
@@ -463,6 +473,12 @@ impl Transaction<'_> {
             }
             db.sql.run(view, &p, sql, params, Some(started))?.1.ok_or_else(sql::no_rows)
         })
+    }
+
+    /// Indeksy z uwzględnieniem zmian schematu tej transakcji – patrz [`Db::indexes`].
+    /// Błąd odczytu przerywa transakcję, jak w [`execute`](Transaction::execute).
+    pub fn indexes(&mut self) -> Result<Vec<IndexInfo>> {
+        self.sql(|view| sql::indexes(view))
     }
 
     fn sql<T>(&mut self, op: impl FnOnce(&mut WriteView<'_>) -> Result<T>) -> Result<T> {

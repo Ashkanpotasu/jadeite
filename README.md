@@ -3,7 +3,7 @@
 Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
 z dostępem z Javy (JDBC). Stan: **8 z 9 faz gotowych**, faza 9 (JDBC) w toku – tabele, indeksy, klucze obce i SQL
 w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; sterownik JDBC dla Javy 22+ z obsługą
-Hibernate i Flyway (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika).
+Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika).
 
 ```bash
 cargo test --release                      # 119 testów (w tym setki symulowanych awarii)
@@ -15,8 +15,8 @@ cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę n
 |---|---|
 | `core/` | silnik bazy w Ruście (crate `jadeite`) |
 | `ffi/` | biblioteka natywna z API w C dla sterownika (crate `jadeite-ffi`, plik `libjadeite_native`) |
-| `jdbc/driver/` | sterownik JDBC w Javie (Maven, Foreign Function & Memory API – bez JNI) z dialektem Hibernate i wtyczką Flyway |
-| `jdbc/spring-test/` | test akceptacyjny: aplikacja Spring Boot + Hibernate + Flyway na Jadeite (nie jest publikowany) |
+| `jdbc/driver/` | sterownik JDBC w Javie (Maven, Foreign Function & Memory API – bez JNI) z dialektem Hibernate i wtyczkami Flyway i Liquibase |
+| `jdbc/spring-test/` | test akceptacyjny: aplikacja Spring Boot + Hibernate + Flyway (oraz ta sama na Liquibase) na Jadeite (nie jest publikowany) |
 
 ## Przykład: Java (JDBC)
 
@@ -40,7 +40,7 @@ dzielą jedną otwartą bazę; transakcje jak w PostgreSQL (READ COMMITTED – t
 Jeden JAR działa na Linuksie (glibc 2.28+ i Alpine/musl), macOS 11+ i Windowsie, każdy na x64 i arm64 – biblioteka natywna dla
 bieżącego systemu jest wypakowywana z JAR-a przy pierwszym połączeniu. Wydania opisuje [RELEASING.md](RELEASING.md).
 
-## Spring Boot, Hibernate, Flyway
+## Spring Boot, Hibernate, Flyway, Liquibase
 
 ```properties
 spring.datasource.url=jdbc:jadeite:./data/app.jdt
@@ -51,6 +51,12 @@ Nic więcej: Hibernate (7+) sam wybiera `JadeiteDialect`, a Flyway (12+) – obs
 Klasę sterownika trzeba podać, bo Spring Boot zgaduje ją z adresu tylko dla baz ze swojej listy. Migracje pisze się jak dla
 PostgreSQL; `ddl-auto=validate` i `create-drop` działają. Jedyna różnica w schemacie tworzonym przez Hibernate: `@Lob` to `text`/`bytea`
 (Jadeite nie ma typu `oid`).
+
+Liquibase (5+) też znajduje obsługę Jadeite w JAR-ze sterownika (w changelogu `dbms: jadeite`). Typy przenośne działają
+(`BLOB` → `bytea`, `CLOB` → `text`, `DATETIME` → `timestamp`, `autoIncrement` → `GENERATED ... AS IDENTITY`), podobnie
+`update`, `rollback`, `validate`, `dropAll` (`spring.liquibase.drop-first`) i warunki (`tableExists`, `columnExists`, `indexExists`,
+`sequenceExists`, `foreignKeyConstraintExists`, `sqlCheck`...). Liquibase od wersji 5 ma licencję FSL (nie Apache) – sterownik
+jej nie dołącza, aplikacja dodaje Liquibase sama (np. `spring-boot-starter-liquibase`).
 
 ## Przykład: SQL
 
@@ -186,8 +192,8 @@ let rows = db.query(r#"SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a
 - Indeksy: bez `DESC`, `NULLS FIRST/LAST`, `COLLATE`, `INCLUDE` i `CONCURRENTLY`. Indeks częściowy jest używany, gdy warunek zapytania zawiera warunek indeksu wprost (albo `x IS NOT NULL` wynika z porównania `x`); PostgreSQL dowodzi też np. `x > 10` z `x > 5`. Tylko indeks na samych kolumnach (bez `WHERE`) może być celem klucza obcego i ograniczeniem `UNIQUE`.
 - JSON: brak `jsonpath`, `json_agg`/`json_object_agg` i `ORDER BY` wewnątrz agregatu; ścieżki (`#>`, `jsonb_set`) i listy kluczy (`?|`) tylko jako literał `'{a,b}'`, bo nie ma jeszcze typu tablicowego.
 - JDBC: brak savepointów, `CallableStatement`, `ParameterMetaData`, `getBlob`/`getClob` (są `getBytes`/`getString`), wyników
-  przewijanych i modyfikowalnych, `Statement.cancel` i limitu czasu zapytania, sekwencji `{fn ...}`; `DatabaseMetaData.getIndexInfo`
-  pokazuje tylko klucz główny i `UNIQUE`; brak bazy w pamięci (`jdbc:jadeite:mem:`).
+  przewijanych i modyfikowalnych, `Statement.cancel` i limitu czasu zapytania, sekwencji `{fn ...}`; brak bazy w pamięci (`jdbc:jadeite:mem:`).
+- Liquibase: brak zmian wymagających widoków, procedur i wyzwalaczy (Jadeite ich nie ma); `diff` i `generateChangelog` nie są testowane.
 - Hibernate: brak arytmetyki dat (`INTERVAL`), tablic i `SET`. Każda z tych rzeczy daje błąd `0A000`, po którym HikariCP zamyka połączenie (tak samo przy PostgreSQL).
 - `SELECT ... FOR UPDATE` (także `FOR SHARE`, `OF`, `NOWAIT`, `SKIP LOCKED`) blokuje całą bazę do końca transakcji, a nie pojedyncze
   wiersze – naraz pisze jedna transakcja. Wyniki są takie jak w PostgreSQL (nikt nie zmieni wczytanych wierszy przed `commit`), ale dwie
@@ -215,7 +221,7 @@ let rows = db.query(r#"SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
 7. ✅ Szyfrowanie, kompresja dużych wartości
 8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅, indeksy na wyrażeniach i częściowe ✅), wyszukiwanie pełnotekstowe i wektorowe
-9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions – przygotowane, czeka na pierwsze wydanie)
+9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, Liquibase ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions – przygotowane, czeka na pierwsze wydanie)
 
 ## Licencja
 

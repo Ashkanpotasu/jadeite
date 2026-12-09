@@ -7,6 +7,7 @@ import java.sql.ResultSet;
 import java.sql.RowIdLifetime;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.StringJoiner;
 
@@ -227,24 +228,38 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
     }
 
     /**
-     * Indeksy. {@code information_schema} zna tylko ograniczenia, więc są tu klucz główny i UNIQUE; zwykłe indeksy
-     * ({@code CREATE INDEX}) jeszcze się nie pokazują.
+     * Indeksy: klucz główny, UNIQUE i {@code CREATE INDEX} (jak w pgjdbc: część z wyrażeniem ma jego tekst
+     * w {@code COLUMN_NAME}, indeks częściowy – warunek w {@code FILTER_CONDITION}).
      */
     @Override
     public ResultSet getIndexInfo(String catalog, String schema, String table, boolean unique, boolean approximate)
             throws SQLException {
-        Query q = new Query("SELECT NULL::text AS \"TABLE_CAT\", k.table_schema AS \"TABLE_SCHEM\", k.table_name AS \"TABLE_NAME\","
-                + " false AS \"NON_UNIQUE\", NULL::text AS \"INDEX_QUALIFIER\", k.constraint_name AS \"INDEX_NAME\","
-                + " " + tableIndexOther + "::smallint AS \"TYPE\", k.ordinal_position::smallint AS \"ORDINAL_POSITION\","
-                + " k.column_name AS \"COLUMN_NAME\", 'A' AS \"ASC_OR_DESC\", 0::bigint AS \"CARDINALITY\","
-                + " 0::bigint AS \"PAGES\", NULL::text AS \"FILTER_CONDITION\""
-                + " FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage k"
-                + " ON k.constraint_name = tc.constraint_name AND k.table_name = tc.table_name"
-                + " WHERE tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE')");
+        // information_schema nie ma indeksów – lista przychodzi z rdzenia (jd_indexes) i wraca do SQL-a jako VALUES,
+        // żeby filtrowanie, kolejność i typy kolumn szły tą samą drogą co w pozostałych metodach
+        List<String> rows = new ArrayList<>();
+        List<String> values = new ArrayList<>();
+        for (Native.Index ix : Native.indexes(connection.handle())) {
+            for (int i = 0; i < ix.parts().size(); i++) {
+                rows.add("(?, ?, ?, ?, ?, ?)");
+                values.addAll(Arrays.asList(ix.table(), ix.unique() ? "f" : "t", ix.name(), Integer.toString(i + 1),
+                        ix.parts().get(i), ix.predicate()));
+            }
+        }
+        String from = rows.isEmpty() ? "(VALUES (NULL, NULL, NULL, NULL, NULL, NULL))" : "(VALUES " + String.join(", ", rows) + ")";
+        Query q = new Query("SELECT NULL::text AS \"TABLE_CAT\", 'public'::text AS \"TABLE_SCHEM\", v.t::text AS \"TABLE_NAME\","
+                + " v.nu::boolean AS \"NON_UNIQUE\", NULL::text AS \"INDEX_QUALIFIER\", v.n::text AS \"INDEX_NAME\","
+                + " " + tableIndexOther + "::smallint AS \"TYPE\", v.o::smallint AS \"ORDINAL_POSITION\","
+                + " v.c::text AS \"COLUMN_NAME\", 'A' AS \"ASC_OR_DESC\", 0::bigint AS \"CARDINALITY\","
+                + " 0::bigint AS \"PAGES\", v.f::text AS \"FILTER_CONDITION\""
+                + " FROM " + from + " AS v(t, nu, n, o, c, f) WHERE " + (rows.isEmpty() ? "false" : "true"));
+        q.params.addAll(values);
         if (!catalogMatches(catalog)) {
             q.and("false");
         }
-        return q.eq("k.table_schema", schema).eq("k.table_name", table).run("4, 6, 8");
+        if (unique) {
+            q.and("NOT v.nu::boolean");
+        }
+        return q.eq("'public'", schema).eq("v.t", table).run("4, 6, 8");
     }
 
     @Override

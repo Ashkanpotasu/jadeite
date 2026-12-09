@@ -1,0 +1,112 @@
+# Ten sam schemat co migracje Flyway (db/migration), napisany jak typowy changelog Liquibase: zmiany opisowe
+# (createTable, addColumn, createSequence...), typy przenośne tam, gdzie Liquibase je ma, i `sql` tam, gdzie
+# Liquibase Community nie ma odpowiednika (CHECK).
+databaseChangeLog:
+  - changeSet:
+      id: 1-library
+      author: jadeite
+      changes:
+        - createTable:
+            tableName: author
+            columns:
+              - column: { name: id, type: BIGINT, autoIncrement: true, generationType: BY DEFAULT, constraints: { primaryKey: true } }
+              - column: { name: name, type: VARCHAR(200), constraints: { nullable: false, unique: true } }
+              - column: { name: status, type: VARCHAR(20), constraints: { nullable: false } }
+              - column: { name: created_at, type: TIMESTAMP(6) WITH TIME ZONE, constraints: { nullable: false } }
+        - sql:
+            sql: ALTER TABLE author ADD CONSTRAINT author_status_check CHECK (status IN ('ACTIVE', 'RETIRED'))
+        - createSequence: { sequenceName: book_seq, startValue: 1, incrementBy: 50 }
+        - createTable:
+            tableName: book
+            columns:
+              - column: { name: id, type: BIGINT, constraints: { primaryKey: true } }
+              - column: { name: title, type: VARCHAR(255), constraints: { nullable: false } }
+              - column: { name: price, type: 'DECIMAL(10, 2)' }
+              - column: { name: published, type: DATE }
+              - column: { name: available, type: BOOLEAN, defaultValueBoolean: true, constraints: { nullable: false } }
+              - column: { name: external_id, type: UUID, constraints: { nullable: false, unique: true } }
+              - column: { name: attributes, type: JSONB }
+              - column: { name: version, type: BIGINT, constraints: { nullable: false } }
+              - column:
+                  name: author_id
+                  type: BIGINT
+                  constraints: { nullable: false, foreignKeyName: book_author_fk, references: author(id) }
+        - createIndex:
+            tableName: book
+            indexName: book_author_idx
+            columns:
+              - column: { name: author_id }
+        - createTable:
+            tableName: tag
+            columns:
+              - column: { name: id, type: BIGINT, autoIncrement: true, generationType: BY DEFAULT, constraints: { primaryKey: true } }
+              - column: { name: name, type: VARCHAR(50), constraints: { nullable: false, unique: true } }
+        - createTable:
+            tableName: book_tag
+            columns:
+              - column: { name: book_id, type: BIGINT, constraints: { nullable: false, primaryKey: true } }
+              - column: { name: tag_id, type: BIGINT, constraints: { nullable: false, primaryKey: true } }
+        - addForeignKeyConstraint:
+            baseTableName: book_tag
+            baseColumnNames: book_id
+            constraintName: book_tag_book_fk
+            referencedTableName: book
+            referencedColumnNames: id
+            onDelete: CASCADE
+        - addForeignKeyConstraint:
+            baseTableName: book_tag
+            baseColumnNames: tag_id
+            constraintName: book_tag_tag_fk
+            referencedTableName: tag
+            referencedColumnNames: id
+
+  - changeSet:
+      id: 2-pages-and-tags
+      author: jadeite
+      changes:
+        - addColumn:
+            tableName: book
+            columns:
+              - column: { name: pages, type: INT }
+        - sql:
+            sql: ALTER TABLE book ADD CONSTRAINT book_pages_check CHECK (pages > 0)
+        - insert: { tableName: tag, columns: [ { column: { name: name, value: classic } } ] }
+        - insert: { tableName: tag, columns: [ { column: { name: name, value: science-fiction } } ] }
+        - insert: { tableName: tag, columns: [ { column: { name: name, value: poetry } } ] }
+
+  - changeSet:
+      id: 3-events
+      author: jadeite
+      changes:
+        - createSequence: { sequenceName: event_seq, startValue: 1, incrementBy: 50 }
+        - createTable:
+            tableName: event
+            columns:
+              - column: { name: id, type: BIGINT, constraints: { primaryKey: true } }
+              - column: { name: kind, type: SMALLINT }
+              - column: { name: starts, type: TIMESTAMP(6) }
+              - column: { name: doors, type: TIME(0) }
+              - column: { name: announced, type: TIMESTAMP(6) WITH TIME ZONE }
+              - column: { name: length, type: 'DECIMAL(21, 0)' }
+              - column: { name: rating, type: DOUBLE, constraints: { nullable: false } }
+              - column: { name: weight, type: REAL }
+              - column: { name: seats, type: SMALLINT }
+              - column: { name: code, type: CHAR(1), constraints: { nullable: false } }
+              - column: { name: description, type: CLOB }
+              - column: { name: poster, type: BLOB }
+              - column: { name: thumbnail, type: BLOB }
+              - column: { name: city, type: VARCHAR(255) }
+              - column: { name: street, type: VARCHAR(255) }
+        - sql:
+            sql: ALTER TABLE event ADD CONSTRAINT event_kind_check CHECK (kind BETWEEN 0 AND 2)
+        - createTable:
+            tableName: event_label
+            columns:
+              - column:
+                  name: event_id
+                  type: BIGINT
+                  constraints: { nullable: false, foreignKeyName: event_label_event_fk, references: event(id) }
+              - column: { name: label, type: VARCHAR(255) }
+        - addUniqueConstraint:
+            tableName: event_label
+            columnNames: event_id, label

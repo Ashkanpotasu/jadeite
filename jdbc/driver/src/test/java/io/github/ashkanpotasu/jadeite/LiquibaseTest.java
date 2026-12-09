@@ -1,0 +1,146 @@
+package io.github.ashkanpotasu.jadeite;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.StringWriter;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import io.github.ashkanpotasu.jadeite.liquibase.JadeiteDatabase;
+import liquibase.Scope;
+import liquibase.command.CommandScope;
+import liquibase.database.Database;
+import liquibase.database.DatabaseFactory;
+import liquibase.database.jvm.JdbcConnection;
+import liquibase.resource.ClassLoaderResourceAccessor;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/** Obsługa Jadeite w Liquibase (wtyczka z tego JAR-a, znajdowana przez ServiceLoader). */
+class LiquibaseTest {
+    private static final String CHANGELOG = "liquibase/changelog.xml";
+
+    @TempDir
+    Path dir;
+
+    /** Polecenie Liquibase na nowym połączeniu (jak narzędzie z linii poleceń albo Spring – każde osobno). */
+    private static String run(String url, String command, Map<String, Object> args) throws Exception {
+        StringWriter out = new StringWriter();
+        try (Connection c = DriverManager.getConnection(url)) {
+            Database db = DatabaseFactory.getInstance().findCorrectDatabaseImplementation(new JdbcConnection(c));
+            assertInstanceOf(JadeiteDatabase.class, db);
+            Scope.child(Scope.Attr.resourceAccessor.name(), new ClassLoaderResourceAccessor(), () -> {
+                CommandScope scope = new CommandScope(command).addArgumentValue("database", db)
+                        .addArgumentValue("changelogFile", CHANGELOG).setOutput(new java.io.OutputStream() {
+                            @Override
+                            public void write(int b) {
+                                out.write(b);
+                            }
+                        });
+                args.forEach(scope::addArgumentValue);
+                scope.execute();
+            });
+        }
+        return out.toString();
+    }
+
+    private static List<String> column(String url, String sql) throws SQLException {
+        List<String> values = new ArrayList<>();
+        try (Connection c = DriverManager.getConnection(url); Statement s = c.createStatement(); ResultSet rs = s.executeQuery(sql)) {
+            while (rs.next()) {
+                values.add(rs.getString(1));
+            }
+        }
+        return values;
+    }
+
+    private static List<String> tables(String url) throws SQLException {
+        return column(url, "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 1");
+    }
+
+    private static List<String> columns(String url, String table) throws SQLException {
+        return column(url, "SELECT column_name || ' ' || data_type || coalesce('(' || character_maximum_length || ')', '')"
+                + " || ' ' || is_nullable || coalesce(' ' || column_default, '') FROM information_schema.columns"
+                + " WHERE table_name = '" + table + "' ORDER BY ordinal_position");
+    }
+
+    /** Indeksy tabeli z {@code getIndexInfo}: nazwa i kolumna, po kolei. */
+    private static List<String> indexes(String url, String table) throws SQLException {
+        List<String> out = new ArrayList<>();
+        try (Connection c = DriverManager.getConnection(url);
+             ResultSet rs = c.getMetaData().getIndexInfo(null, "public", table, false, true)) {
+            while (rs.next()) {
+                out.add(rs.getString("INDEX_NAME") + " " + rs.getString("COLUMN_NAME"));
+            }
+        }
+        out.sort(null);
+        return out;
+    }
+
+    @Test
+    void typicalChangesApplyRollBackAndDropAll() throws Exception {
+        String url = "jdbc:jadeite:" + dir.resolve("lb.jdt");
+
+        // updateSql na pustej bazie (Liquibase sprawdza nieistniejące tabele i robi commit po błędzie)
+        String sql = run(url, "updateSql", Map.of());
+        assertTrue(sql.contains("CREATE INDEX address_city_idx ON public.address(city)"), sql);
+        assertTrue(sql.contains("photo BYTEA") && sql.contains("uid UUID"), sql);
+
+        run(url, "update", Map.of());
+        assertEquals(List.of("address", "databasechangelog", "databasechangeloglock", "person"), tables(url));
+        assertEquals(List.of(
+                "id bigint NO",
+                "full_name character varying(300) NO",
+                "email character varying(200) YES",
+                "created timestamp without time zone YES now()",
+                "active boolean YES",
+                "score numeric YES 0",
+                "photo bytea YES",
+                "bio text YES",
+                "uid uuid YES",
+                "born date YES",
+                "wake time without time zone YES",
+                "ratio double precision YES",
+                "small smallint YES",
+                "flag character(1) YES",
+                "money numeric YES",
+                "title character varying(50) YES",
+                "age integer YES"), columns(url, "person"));
+        assertEquals(List.of("Ala 30 12.50 1990-05-01 2f1a9d2e-3c55-4c6e-9b8a-1f0d4c3b2a10"),
+                column(url, "SELECT full_name || ' ' || age || ' ' || score || ' ' || born || ' ' || uid FROM person"));
+        assertEquals(List.of("Kraków"), column(url, "SELECT city FROM address"));
+        assertEquals(List.of(), column(url, "SELECT sequence_name FROM information_schema.sequences"));
+
+        // drugi raz nic nie robi, a sumy kontrolne się zgadzają
+        run(url, "update", Map.of());
+        run(url, "validate", Map.of());
+        assertEquals(List.of("6"), column(url, "SELECT count(*) FROM databasechangelog"));
+
+        // cofnięcie do tagu: wraca wszystko, co usunął zestaw 6
+        run(url, "rollback", Map.of("tag", "before-drops"));
+        assertEquals(List.of("address", "checked", "databasechangelog", "databasechangeloglock", "person"), tables(url));
+        assertTrue(columns(url, "person").contains("nick character varying(30) YES"), columns(url, "person").toString());
+        assertEquals(List.of("100", "105"), column(url, "SELECT nextval('ticket_seq') FROM generate_series(1, 2)"));
+        assertEquals(List.of("address_city_idx city", "address_person_city_uk city", "address_person_city_uk person_id",
+                "address_pk id"), indexes(url, "address"));
+        // i znowu do przodu
+        run(url, "update", Map.of());
+        assertFalse(tables(url).contains("checked"));
+
+        // dropAll (Spring: spring.liquibase.drop-first) czyta schemat i usuwa wszystko
+        run(url, "dropAll", Map.of());
+        assertEquals(List.of(), tables(url));
+        assertEquals(List.of(), column(url, "SELECT sequence_name FROM information_schema.sequences"));
+        run(url, "update", Map.of());
+        assertEquals(List.of("Ala"), column(url, "SELECT full_name FROM person"));
+    }
+}

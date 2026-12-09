@@ -14,6 +14,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -30,7 +32,7 @@ import java.util.Locale;
 @SuppressWarnings("restricted") // FFM: ładowanie biblioteki i wywołania natywne – cel tej klasy
 final class Native {
     /** Wersja protokołu – musi być równa {@code PROTOCOL} w {@code ffi/src/lib.rs}. */
-    static final int PROTOCOL = 2;
+    static final int PROTOCOL = 3;
 
     private static final ValueLayout.OfLong U64 = ValueLayout.JAVA_LONG;
     private static final ValueLayout.OfLong SIZE = ValueLayout.JAVA_LONG; // size_t na 64-bitowych systemach
@@ -50,6 +52,7 @@ final class Native {
     private static final MethodHandle BACKUP;
     private static final MethodHandle CHANGE_PASSWORD;
     private static final MethodHandle CHECKPOINT;
+    private static final MethodHandle INDEXES;
 
     static {
         SymbolLookup lib = SymbolLookup.libraryLookup(library(), Arena.global());
@@ -78,6 +81,7 @@ final class Native {
         BACKUP = handle(linker, lib, "jd_backup", U64, PTR, SIZE, U32, PTR, SIZE);
         CHANGE_PASSWORD = handle(linker, lib, "jd_change_password", U64, PTR, SIZE);
         CHECKPOINT = handle(linker, lib, "jd_checkpoint", U64);
+        INDEXES = handle(linker, lib, "jd_indexes", U64);
     }
 
     private Native() {}
@@ -264,6 +268,39 @@ final class Native {
 
     static void checkpoint(long conn) throws SQLException {
         simple(CHECKPOINT, conn);
+    }
+
+    /** Opis indeksu z {@code jd_indexes}; część klucza to nazwa kolumny albo tekst wyrażenia. */
+    record Index(String table, String name, boolean unique, boolean primary, String predicate, List<String> parts) {}
+
+    /** Indeksy wszystkich tabel widziane przez połączenie (z jego niezatwierdzonymi zmianami). */
+    static List<Index> indexes(long conn) throws SQLException {
+        Wire.Reader r;
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment len = a.allocate(SIZE);
+            r = reply((MemorySegment) INDEXES.invokeExact(conn, len), len);
+        } catch (SQLException | RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable e) {
+            throw new IllegalStateException(e);
+        }
+        int n = r.readInt();
+        List<Index> out = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            String table = r.readString();
+            String name = r.readString();
+            boolean unique = r.readByte() != 0;
+            boolean primary = r.readByte() != 0;
+            String predicate = r.readOptString();
+            int k = r.readInt();
+            List<String> parts = new ArrayList<>(k);
+            for (int j = 0; j < k; j++) {
+                r.readByte(); // 0 = kolumna, 1 = wyrażenie – JDBC podaje jedno i drugie w COLUMN_NAME
+                parts.add(r.readString());
+            }
+            out.add(new Index(table, name, unique, primary, predicate, parts));
+        }
+        return out;
     }
 
     private static void simple(MethodHandle h, long conn) throws SQLException {

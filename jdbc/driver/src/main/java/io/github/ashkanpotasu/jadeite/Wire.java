@@ -196,6 +196,16 @@ final class Wire {
             return s;
         }
 
+        /** Napis albo {@code null} (długość {@code u32::MAX}). */
+        String readOptString() {
+            int n = b.getInt(b.position());
+            if (n == -1) {
+                b.getInt();
+                return null;
+            }
+            return readString();
+        }
+
         Column readColumn() {
             String name = readString();
             int kind = readByte();

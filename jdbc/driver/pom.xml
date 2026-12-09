@@ -23,6 +23,8 @@
              u użytkownika są opcjonalne – kto ich nie używa, nie ładuje tych klas. -->
         <hibernate.version>7.4.18.Final</hibernate.version>
         <flyway.version>13.13.0</flyway.version>
+        <!-- Liquibase od 5.0 ma licencję FSL-1.1 (po 2 latach Apache 2.0); kompilujemy się z nim, ale go nie dołączamy -->
+        <liquibase.version>5.0.5</liquibase.version>
         <!-- -Djadeite.native.skip=true: bez budowania biblioteki natywnej;
              -Djadeite.native.dir=<katalog>: gotowe biblioteki wszystkich platform (<katalog>/<platforma>/<plik>, z CI) -->
         <jadeite.native.skip>false</jadeite.native.skip>
@@ -52,6 +54,12 @@
             <groupId>org.flywaydb</groupId>
             <artifactId>flyway-core</artifactId>
             <version>${flyway.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.liquibase</groupId>
+            <artifactId>liquibase-core</artifactId>
+            <version>${liquibase.version}</version>
             <scope>provided</scope>
         </dependency>
         <dependency>

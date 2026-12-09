@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use jadeite::{ColumnInfo, Db, Error, Options, ReadTransaction, Row, RowLock, Rows, SyncMode, Transaction, Value};
+use jadeite::{ColumnInfo, Db, Error, IndexInfo, Options, ReadTransaction, Row, RowLock, Rows, SyncMode, Transaction, Value};
 use self_cell::self_cell;
 use zeroize::Zeroizing;
 
@@ -169,6 +169,25 @@ impl Conn {
             return Ok(Outcome::Rows(columns, Cursor::Streaming(rows)));
         }
         Ok(Outcome::Count(self.db.execute(sql, params)?))
+    }
+
+    /// Indeksy widziane przez to połączenie: w transakcji piszącej razem z jej zmianami schematu.
+    pub fn indexes(&mut self) -> Result<Vec<IndexInfo>, Error> {
+        if self.failed {
+            return Err(sql_error("25P02", "current transaction is aborted, commands ignored until end of transaction block"));
+        }
+        let result = if let Some(w) = &mut self.writer {
+            w.with_dependent_mut(|_, tx| tx.as_mut().ok_or(Error::TransactionAborted)?.indexes())
+        } else if let Some(r) = &self.reader {
+            r.with_dependent(|_, r| r.indexes())
+        } else {
+            self.db.indexes()
+        };
+        if result.is_err() && !self.autocommit {
+            self.failed = true;
+            self.end();
+        }
+        result
     }
 
     fn begin(&mut self, lock: Option<RowLock>) -> Result<(), Error> {

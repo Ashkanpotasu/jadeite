@@ -130,6 +130,20 @@ class DriverTest {
             assertEquals(List.of(), rows(m.getImportedKeys(null, null, "Author"), fkColumns));
             assertEquals(List.of("Author_name_key|name", "Author_pkey|id"),
                     rows(m.getIndexInfo(null, null, "Author", false, true), "INDEX_NAME", "COLUMN_NAME"));
+            // zwykłe indeksy, na wyrażeniach i częściowe (jak pgjdbc: wyrażenie w COLUMN_NAME, warunek w FILTER_CONDITION)
+            exec(c, "CREATE INDEX book_price ON book (price, author_id)",
+                    "CREATE UNIQUE INDEX author_lower ON \"Author\" (lower(name)) WHERE id > 0");
+            String[] ixColumns = {"INDEX_NAME", "NON_UNIQUE", "ORDINAL_POSITION", "COLUMN_NAME", "FILTER_CONDITION", "TYPE"};
+            // kolejność wg JDBC: najpierw unikalne (NON_UNIQUE = false), potem nazwa i pozycja; boolean jak w pgjdbc: t/f
+            assertEquals(List.of("book_pkey|f|1|id|null|3", "book_pkey|f|2|part|null|3",
+                    "book_price|t|1|price|null|3", "book_price|t|2|author_id|null|3"),
+                    rows(m.getIndexInfo(null, "public", "book", false, true), ixColumns));
+            assertEquals(List.of("book_pkey"), rows(m.getIndexInfo(null, null, "book", true, true), "INDEX_NAME").stream()
+                    .distinct().toList());
+            assertEquals(List.of("Author_name_key|name|null", "Author_pkey|id|null", "author_lower|lower(name)|id > 0"),
+                    rows(m.getIndexInfo(null, null, "Author", true, true), "INDEX_NAME", "COLUMN_NAME", "FILTER_CONDITION"));
+            assertEquals(List.of(), rows(m.getIndexInfo(null, null, "note1", false, true), "INDEX_NAME"));
+            assertEquals(List.of(), rows(m.getIndexInfo("other", null, "book", false, true), "INDEX_NAME"));
             assertEquals(List.of("information_schema", "public"), rows(m.getSchemas(), "TABLE_SCHEM"));
             assertEquals(List.of("jadeite"), rows(m.getCatalogs(), "TABLE_CAT"));
             List<String> types = rows(m.getTypeInfo(), "TYPE_NAME", "DATA_TYPE");
@@ -139,7 +153,10 @@ class DriverTest {
             c.setAutoCommit(false);
             exec(c, "INSERT INTO note1 VALUES ('a')");
             assertEquals(1, rows(m.getTables(null, null, "note1", null), "TABLE_NAME").size());
+            exec(c, "CREATE INDEX note1_n ON note1 (n)");
+            assertEquals(List.of("note1_n"), rows(m.getIndexInfo(null, null, "note1", false, true), "INDEX_NAME"));
             c.rollback();
+            assertEquals(List.of(), rows(m.getIndexInfo(null, null, "note1", false, true), "INDEX_NAME"));
         }
     }
 

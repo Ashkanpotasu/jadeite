@@ -15,13 +15,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use jadeite::{BackupOptions, Encryption, Error};
+use jadeite::{BackupOptions, Encryption, Error, IndexPart};
 
 use conn::{Conn, Cursor, Isolation, Outcome, Settings};
 use wire::{In, Out, sql_error};
 
 /// Wersja protokołu między tą biblioteką a `Native.java`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 /// Gdy porcja wierszy przekroczy tyle bajtów, wysyłamy ją wcześniej (duże wartości).
 const BATCH_BYTES: usize = 1 << 20;
@@ -377,6 +377,38 @@ pub unsafe extern "C" fn jd_checkpoint(conn: u64, out_len: *mut usize) -> *mut u
     })
 }
 
+/// Indeksy wszystkich tabel (dla `DatabaseMetaData.getIndexInfo`), widziane przez to połączenie:
+/// `[n u32]`, każdy `[tabela str][nazwa str][unikalny u8][klucz główny u8][warunek opt_str][k u32]`
+/// i `k` części `[0 = kolumna, 1 = wyrażenie u8][tekst str]`.
+///
+/// # Safety
+/// `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_indexes(conn: u64, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |out| {
+        let c = self::conn(conn)?;
+        let indexes = lock(&c).indexes()?;
+        out.u32(indexes.len() as u32);
+        for ix in &indexes {
+            out.str(&ix.table);
+            out.str(&ix.name);
+            out.u8(u8::from(ix.unique));
+            out.u8(u8::from(ix.primary));
+            out.opt_str(ix.predicate.as_deref());
+            out.u32(ix.parts.len() as u32);
+            for part in &ix.parts {
+                let (kind, text) = match part {
+                    IndexPart::Column(name) => (0, name),
+                    IndexPart::Expression(text) => (1, text),
+                };
+                out.u8(kind);
+                out.str(text);
+            }
+        }
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,6 +478,11 @@ mod tests {
         // uchwyt połączenia użyty jako wynik i odwrotnie
         assert_eq!(call(|len| unsafe { jd_fetch(c, 10, len) }), Err("24000".into()));
         assert_eq!(execute(cursor, "SELECT 1", NO_PARAMS, 10), Err("08003".into()));
+        assert_eq!(call(|len| unsafe { jd_indexes(cursor, len) }), Err("08003".into()));
+        // [n = 1]["t"]["t_pkey"][unikalny][główny][brak warunku][1 część][kolumna]["id"]
+        let ix = call(|len| unsafe { jd_indexes(c, len) }).unwrap();
+        assert_eq!(&ix[..4], &[1, 0, 0, 0]);
+        assert_eq!(ix.len(), 4 + 5 + 10 + 2 + 4 + 4 + 1 + 6);
         assert!(call(|len| unsafe { jd_close(c, len) }).is_ok());
         assert!(call(|len| unsafe { jd_close(c, len) }).is_ok());
         assert_eq!(execute(c, "SELECT 1", NO_PARAMS, 10), Err("08003".into()));
