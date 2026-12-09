@@ -43,9 +43,12 @@ fn key_value(e: &Bound, ty: DataType, cx: Subqueries) -> Result<Option<Value>> {
     Ok(match (ty, &v) {
         (_, Value::Null) => Some(v),
         (DataType::Double, _) => Some(cast(v, DataType::Double, false)?),
-        (DataType::Numeric(_), Value::Double(_)) => None,
+        // real porównuje się z innymi liczbami jako double: granica zaokrąglona do real przesunęłaby zakres
+        (DataType::Real, Value::Real(_)) => Some(v),
+        (DataType::Real, _) => None,
+        (DataType::Numeric(_), Value::Double(_) | Value::Real(_)) => None,
         (DataType::Numeric(_), _) => v.as_numeric().map(Value::Numeric),
-        (t, Value::Double(_) | Value::Numeric(_)) if t.is_int() => None,
+        (t, Value::Double(_) | Value::Real(_) | Value::Numeric(_)) if t.is_int() => None,
         (DataType::Date, Value::Timestamp(_) | Value::Timestamptz(_)) => None,
         (DataType::Timestamp(_) | DataType::Timestamptz(_), _) => Some(cast(v, ty.general(), false)?),
         _ => Some(v),

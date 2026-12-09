@@ -18,7 +18,7 @@ use super::numeric::Numeric;
 use super::plan::{GroupPlan, Join, Node, NodeKind, SelectPlan, SortKey};
 use super::sets::{Recursive, SetPlan};
 use super::srf::Scan;
-use super::types::{DataType, Value, compare, out_of_range};
+use super::types::{DataType, Value, compare, float_overflow, out_of_range, real};
 use super::window;
 use crate::btree::Source;
 use crate::error::{Result, sql_err};
@@ -832,6 +832,14 @@ impl Accumulator {
             AggKind::Sum(_) | AggKind::Avg(_) => match (&*v, v.as_i64()) {
                 (_, Some(n)) => self.int += i128::from(n),
                 (Value::Numeric(n), _) => self.exact = self.exact.add(n)?,
+                // sum(real) dodaje jak PostgreSQL w f32 (wynik każdego dodawania zaokrąglony do f32)
+                (Value::Real(r), _) if a.kind == AggKind::Sum(DataType::Real) => {
+                    let d = self.float + f64::from(*r);
+                    self.float = match real(d, || float_overflow(d))? {
+                        Value::Real(r) => r.into(),
+                        _ => d,
+                    };
+                }
                 _ => self.float += v.as_f64().unwrap_or_default(),
             },
             kind => {
@@ -878,6 +886,7 @@ impl Accumulator {
             AggKind::JsonbAgg => jsonfn::agg_array(self.items.iter().map(|i| i.1.clone()).collect()),
             AggKind::JsonbObjectAgg => jsonfn::agg_object(self.items.clone()),
             AggKind::Sum(DataType::Double) => Value::Double(self.float),
+            AggKind::Sum(DataType::Real) => Value::Real(self.float as f32),
             AggKind::Avg(DataType::Double) => Value::Double(self.float / self.count as f64),
             AggKind::Sum(DataType::BigInt) => {
                 Value::BigInt(self.int.try_into().map_err(|_| out_of_range(DataType::BigInt))?)

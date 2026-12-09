@@ -42,7 +42,9 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.INTEGER -> Types.INTEGER;
             case Wire.BIGINT -> Types.BIGINT;
             case Wire.DOUBLE -> Types.DOUBLE;
+            case Wire.REAL -> Types.REAL;
             case Wire.TEXT, Wire.VARCHAR -> Types.VARCHAR;
+            case Wire.CHAR -> Types.CHAR;
             case Wire.BYTEA -> Types.BINARY;
             case Wire.NUMERIC -> Types.NUMERIC;
             case Wire.DATE -> Types.DATE;
@@ -61,7 +63,9 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.INTEGER -> "int4";
             case Wire.BIGINT -> "int8";
             case Wire.DOUBLE -> "float8";
+            case Wire.REAL -> "float4";
             case Wire.TEXT -> "text";
+            case Wire.CHAR -> "bpchar";
             case Wire.VARCHAR -> "varchar";
             case Wire.BYTEA -> "bytea";
             case Wire.NUMERIC -> "numeric";
@@ -83,6 +87,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.SMALLINT, Wire.INTEGER -> "java.lang.Integer";
             case Wire.BIGINT -> "java.lang.Long";
             case Wire.DOUBLE -> "java.lang.Double";
+            case Wire.REAL -> "java.lang.Float";
             case Wire.BYTEA -> "[B";
             case Wire.NUMERIC -> "java.math.BigDecimal";
             case Wire.DATE -> "java.sql.Date";
@@ -102,7 +107,8 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.INTEGER -> 10;
             case Wire.BIGINT -> 19;
             case Wire.DOUBLE -> 17;
-            case Wire.VARCHAR -> c.length() > 0 ? c.length() : Integer.MAX_VALUE;
+            case Wire.REAL -> 8;
+            case Wire.VARCHAR, Wire.CHAR -> c.length() > 0 ? c.length() : Integer.MAX_VALUE;
             case Wire.NUMERIC -> Math.max(c.precision(), 0);
             case Wire.DATE -> 13;
             case Wire.TIME -> 8 + fraction(c);
@@ -124,6 +130,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
         return switch (c.kind()) {
             case Wire.NUMERIC, Wire.TIME, Wire.TIMESTAMP, Wire.TIMESTAMPTZ -> Math.max(c.scale(), 0);
             case Wire.DOUBLE -> 17;
+            case Wire.REAL -> 8;
             default -> 0;
         };
     }
@@ -137,7 +144,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
     @Override
     public boolean isSigned(int i) throws SQLException {
         return switch (column(i).kind()) {
-            case Wire.SMALLINT, Wire.INTEGER, Wire.BIGINT, Wire.DOUBLE, Wire.NUMERIC -> true;
+            case Wire.SMALLINT, Wire.INTEGER, Wire.BIGINT, Wire.DOUBLE, Wire.REAL, Wire.NUMERIC -> true;
             default -> false;
         };
     }
@@ -145,7 +152,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
     @Override
     public boolean isCaseSensitive(int i) throws SQLException {
         return switch (column(i).kind()) {
-            case Wire.TEXT, Wire.VARCHAR, Wire.JSON, Wire.JSONB -> true;
+            case Wire.TEXT, Wire.VARCHAR, Wire.CHAR, Wire.JSON, Wire.JSONB -> true;
             default -> false;
         };
     }

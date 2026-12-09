@@ -191,7 +191,9 @@ fn number(fail: &Fail, a: Typed) -> Option<(Bound, bool)> {
     match fail.keep(coerce(a, DOUBLE))? {
         (e, Ty::Is(DataType::Numeric(_))) => Some((e, true)),
         (e, Ty::Is(t)) if t == DOUBLE => Some((e, false)),
-        (e, Ty::Is(t)) if t.is_int() => Some((Bound::Cast { expr: Box::new(e), to: DOUBLE, explicit: false }, false)),
+        (e, Ty::Is(t)) if t.is_int() || t == DataType::Real => {
+            Some((Bound::Cast { expr: Box::new(e), to: DOUBLE, explicit: false }, false))
+        }
         _ => None,
     }
 }
@@ -406,10 +408,12 @@ pub fn is_volatile(c: &Call) -> bool {
 
 // ---------------------------------------------------------------- obliczanie
 
-/// Kawałek wyniku `concat`: tekst albo boolean (`t`/`f`); NULL jest pomijany.
+/// Kawałek wyniku `concat`: tekst albo boolean (`t`/`f`); NULL jest pomijany. `char(n)` ze spacjami
+/// (postać wyjściowa), a nie jak po rzutowaniu na text.
 fn piece(v: &Value) -> Option<&str> {
     match v {
         Value::Boolean(b) => Some(if *b { "t" } else { "f" }),
+        Value::Char(s) => Some(s),
         v => v.as_str(),
     }
 }
@@ -487,6 +491,8 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         Scalar::OctetLength | Scalar::BitLength => {
             let n = match &v[0] {
                 Value::Bytea(b) => b.len(),
+                // jak w PostgreSQL: octet_length(char(n)) liczy też spacje dopełnienia
+                Value::Char(s) => s.len(),
                 x => x.as_str().unwrap_or_default().len(),
             } as i64;
             let n = if c.f == Scalar::BitLength { n * 8 } else { n };

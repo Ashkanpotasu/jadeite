@@ -17,7 +17,7 @@ use super::func::{self, Call};
 use super::jsonfn::{self, JsonCall};
 use super::sets::Ctes;
 use super::window::Window;
-use super::types::{DataType, Value, can_cast, cast, compare, int_value, out_of_range, parse_text};
+use super::types::{DataType, Value, can_cast, cast, compare, float_overflow, int_value, out_of_range, parse_text, real};
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::PageRead;
 
@@ -151,7 +151,7 @@ pub fn is_aggregate(name: &str) -> bool {
 impl Aggregate {
     /// Suma liczb zmiennoprzecinkowych, której wynik zależy od kolejności dodawania.
     pub fn is_double(&self) -> bool {
-        matches!(self.kind, AggKind::Sum(DataType::Double) | AggKind::Avg(DataType::Double))
+        matches!(self.kind, AggKind::Sum(DataType::Double | DataType::Real) | AggKind::Avg(DataType::Double))
     }
 }
 
@@ -410,7 +410,9 @@ pub fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType
         DataType::Integer | DataType::Timestamp(_) => 2,
         DataType::BigInt | DataType::Timestamptz(_) => 3,
         DataType::Numeric(_) => 4,
-        DataType::Double => 5,
+        // jak w PostgreSQL: real z numeric daje real, z double – double
+        DataType::Real => 5,
+        DataType::Double => 6,
         _ => 0,
     };
     let mut common: Option<DataType> = None;
@@ -682,7 +684,7 @@ impl<'a> Binder<'a> {
                     None if t.general() == numeric => Ok((Bound::Func(Func::Round, Box::new(e), None), Ty::Is(numeric))),
                     None => Ok((Bound::Func(Func::Round, cast(DataType::Double), None), Ty::Is(DataType::Double))),
                     // jak w PostgreSQL: round(x, n) tylko dla NUMERIC i liczb całkowitych
-                    Some((d, Ty::Is(DataType::Integer | DataType::SmallInt))) if t != DataType::Double => {
+                    Some((d, Ty::Is(DataType::Integer | DataType::SmallInt))) if !t.is_float() => {
                         Ok((Bound::Func(Func::Round, cast(numeric), Some(Box::new(d))), Ty::Is(numeric)))
                     }
                     _ => Err(missing()),
@@ -760,8 +762,11 @@ impl<'a> Binder<'a> {
         let (kind, result) = match name {
             "count" => (AggKind::Count, DataType::BigInt),
             "sum" | "avg" if ty.is_number() => {
+                // jak w PostgreSQL: sum(real) liczy w real, avg(real) w double precision
                 let t = match ty {
                     DataType::Double => DataType::Double,
+                    DataType::Real if name == "sum" => DataType::Real,
+                    DataType::Real => DataType::Double,
                     DataType::SmallInt | DataType::Integer if name == "sum" => DataType::BigInt,
                     _ => exact,
                 };
@@ -769,7 +774,11 @@ impl<'a> Binder<'a> {
             }
             // BOOLEAN nie ma min/max także w PostgreSQL (są bool_and i bool_or)
             "min" | "max" if !matches!(ty, DataType::Boolean | DataType::Uuid | DataType::Bytea | DataType::Json | DataType::Jsonb) => {
-                let t = if ty.is_string() { DataType::Text } else { ty };
+                let t = match ty {
+                    DataType::Char(_) => DataType::Char(None),
+                    t if t.is_string() => DataType::Text,
+                    t => t,
+                };
                 (if name == "min" { AggKind::Min } else { AggKind::Max }, t)
             }
             "bool_and" | "every" if ty == DataType::Boolean => (AggKind::BoolAnd, ty),
@@ -1076,8 +1085,10 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
                     return Err(sql_err("0A000", "type \"interval\" is not supported yet"));
                 }
                 (a, b) if !a.is_number() || !b.is_number() => return Err(missing()),
-                (DataType::Double, _) | (_, DataType::Double) if op == BinOp::Mod => return Err(missing()),
-                (DataType::Double, _) | (_, DataType::Double) => DataType::Double,
+                (a, b) if (a.is_float() || b.is_float()) && op == BinOp::Mod => return Err(missing()),
+                // jak w PostgreSQL: real op real = real; real z każdą inną liczbą liczy się jako double
+                (DataType::Real, DataType::Real) => DataType::Real,
+                (a, b) if a.is_float() || b.is_float() => DataType::Double,
                 (DataType::Numeric(_), _) | (_, DataType::Numeric(_)) => DataType::Numeric(None),
                 (DataType::BigInt, _) | (_, DataType::BigInt) => DataType::BigInt,
                 (DataType::Integer, _) | (_, DataType::Integer) => DataType::Integer,
@@ -1251,15 +1262,19 @@ pub fn eval<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<Va
             boolean(Some(like(s, p, c, *ci)? != *not))
         }
         Bound::Concat(l, r) => match (&*eval(l, row, cx)?, &*eval(r, row, cx)?) {
-            (Value::Text(a), Value::Text(b)) => Cow::Owned(Value::Text([a.as_str(), b].concat())),
             (Value::Bytea(a), Value::Bytea(b)) => Cow::Owned(Value::Bytea([a.as_slice(), b].concat())),
-            _ => Cow::Owned(Value::Null),
+            // char(n) traci spacje na końcu, jak przy rzutowaniu na text
+            (a, b) => Cow::Owned(match (a.as_str(), b.as_str()) {
+                (Some(a), Some(b)) => Value::Text([a, b].concat()),
+                _ => Value::Null,
+            }),
         },
         Bound::Cast { expr, to, explicit } => Cow::Owned(cast(eval(expr, row, cx)?.into_owned(), *to, *explicit)?),
         Bound::Neg(t, e) => {
             let v = eval(e, row, cx)?;
             Cow::Owned(match (&*v, v.as_i64()) {
                 (Value::Double(d), _) => Value::Double(-d),
+                (Value::Real(r), _) => Value::Real(-r),
                 (Value::Numeric(n), _) => Value::Numeric(n.clone().neg()),
                 (_, Some(n)) => int_value(n.checked_neg().ok_or_else(|| out_of_range(*t))?, *t)?,
                 _ => Value::Null,
@@ -1273,7 +1288,12 @@ pub fn eval<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<Va
             Cow::Owned(match (l.as_i64(), r.as_i64()) {
                 (Some(a), Some(b)) if t.is_int() => int_math(*op, *t, a, b)?,
                 _ if *t == DataType::Double => {
-                    float_math(*op, l.as_f64().unwrap_or(f64::NAN), r.as_f64().unwrap_or(f64::NAN))?
+                    Value::Double(float_math(*op, l.as_f64().unwrap_or(f64::NAN), r.as_f64().unwrap_or(f64::NAN))?)
+                }
+                // real op real: wynik dokładnie jak działanie na f32 (f64 ma dość bitów, by zaokrąglić raz)
+                _ if *t == DataType::Real => {
+                    let d = float_math(*op, l.as_f64().unwrap_or(f64::NAN), r.as_f64().unwrap_or(f64::NAN))?;
+                    real(d, || float_overflow(d))?
                 }
                 _ => exact_math(*op, &l, &r)?,
             })
@@ -1330,10 +1350,14 @@ fn random_uuid() -> Result<[u8; 16]> {
 fn func(f: Func, v: &Value, arg: Option<&Value>) -> Result<Value> {
     Ok(match (f, v) {
         (_, Value::Null) => Value::Null,
-        (Func::Lower, Value::Text(s)) => Value::Text(s.chars().map(lower).collect()),
-        (Func::Upper, Value::Text(s)) => Value::Text(s.chars().map(|c| single(c, c.to_uppercase())).collect()),
-        (Func::Length, Value::Text(s)) => Value::Integer(s.chars().count() as i32),
+        // char(n) jak text: bez spacji na końcu (length('ab'::char(5)) = 2)
+        (Func::Lower, v) if v.as_str().is_some() => Value::Text(v.as_str().unwrap_or_default().chars().map(lower).collect()),
+        (Func::Upper, v) if v.as_str().is_some() => {
+            Value::Text(v.as_str().unwrap_or_default().chars().map(|c| single(c, c.to_uppercase())).collect())
+        }
+        (Func::Length, v) if v.as_str().is_some() => Value::Integer(v.as_str().unwrap_or_default().chars().count() as i32),
         (Func::Abs, Value::Double(d)) => Value::Double(d.abs()),
+        (Func::Abs, Value::Real(r)) => Value::Real(r.abs()),
         (Func::Abs, Value::Numeric(n)) => Value::Numeric(n.clone().abs()),
         (Func::Abs, v) => {
             let t = v.data_type().unwrap_or(DataType::BigInt);
@@ -1412,7 +1436,7 @@ fn int_math(op: BinOp, t: DataType, a: i64, b: i64) -> Result<Value> {
     int_value(r.ok_or_else(|| out_of_range(t))?, t)
 }
 
-fn float_math(op: BinOp, a: f64, b: f64) -> Result<Value> {
+fn float_math(op: BinOp, a: f64, b: f64) -> Result<f64> {
     if op == BinOp::Div && b == 0.0 && !a.is_nan() {
         return Err(sql_err("22012", "division by zero"));
     }
@@ -1430,7 +1454,7 @@ fn float_math(op: BinOp, a: f64, b: f64) -> Result<Value> {
     if r == 0.0 && a != 0.0 && (product || quotient) {
         return Err(sql_err("22003", "value out of range: underflow"));
     }
-    Ok(Value::Double(r))
+    Ok(r)
 }
 
 /// Dopasowanie LIKE: `%` = dowolny ciąg, `_` = jeden znak. Zapamiętuje ostatni `%`

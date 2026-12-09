@@ -205,8 +205,8 @@ fn column_row(t: &Table, i: usize, c: &Column, identity: Option<super::ast::Sequ
         _ => Value::Null,
     };
     let (length, octets) = match c.ty {
-        DataType::Varchar(Some(n)) => (Some(n), Some(n * 4)),
-        DataType::Text | DataType::Varchar(None) => (None, Some(1 << 30)),
+        DataType::Varchar(Some(n)) | DataType::Char(Some(n)) => (Some(n), Some(n * 4)),
+        DataType::Text | DataType::Varchar(None) | DataType::Char(None) => (None, Some(1 << 30)),
         _ => (None, None),
     };
     let (precision, radix, scale) = match c.ty {
@@ -214,6 +214,7 @@ fn column_row(t: &Table, i: usize, c: &Column, identity: Option<super::ast::Sequ
         DataType::Integer => (Some(32), Some(2), Some(0)),
         DataType::BigInt => (Some(64), Some(2), Some(0)),
         DataType::Double => (Some(53), Some(2), None),
+        DataType::Real => (Some(24), Some(2), None),
         DataType::Numeric(Some((p, s))) => (Some(p.into()), Some(10), Some(s.into())),
         DataType::Numeric(None) => (None, Some(10), None),
         _ => (None, None, None),

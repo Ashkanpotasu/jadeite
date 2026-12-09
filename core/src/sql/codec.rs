@@ -40,10 +40,12 @@ use super::types::{DataType, Value, int_value};
 use crate::error::{Error, Result};
 
 const SIGN: u64 = 1 << 63;
+const REAL_SIGN: u32 = 1 << 31;
 
-/// Czy z klucza da się odtworzyć dokładną wartość kolumny tego typu.
+/// Czy z klucza da się odtworzyć dokładną wartość kolumny tego typu (`-0` i NaN są w kluczu ujednolicone,
+/// `char(n)` traci spacje na końcu).
 pub fn key_is_lossless(t: DataType) -> bool {
-    !matches!(t, DataType::Double | DataType::Numeric(_) | DataType::Jsonb)
+    !matches!(t, DataType::Double | DataType::Real | DataType::Char(_) | DataType::Numeric(_) | DataType::Jsonb)
 }
 
 /// Dopisuje do klucza jedną wartość (nie NULL).
@@ -56,8 +58,14 @@ pub fn push_key(out: &mut Vec<u8>, v: &Value) {
             let bits = d.to_bits();
             out.extend((if bits & SIGN != 0 { !bits } else { bits | SIGN }).to_be_bytes());
         }
-        Value::Text(s) => {
-            out.extend(s.as_bytes());
+        Value::Real(r) => {
+            let r = if *r == 0.0 { 0.0 } else if r.is_nan() { f32::NAN.abs() } else { *r };
+            let bits = r.to_bits();
+            out.extend((if bits & REAL_SIGN != 0 { !bits } else { bits | REAL_SIGN }).to_be_bytes());
+        }
+        // `char(n)` bez spacji na końcu: 'ab' i 'ab   ' to ten sam klucz, jak w porównaniu
+        Value::Text(_) | Value::Char(_) => {
+            out.extend(v.as_str().unwrap_or_default().as_bytes());
             out.push(0);
         }
         Value::Bytea(b) => {
@@ -200,7 +208,8 @@ pub fn encode_row(table: &Table, row: &[Value]) -> Vec<u8> {
             Value::Null => out[nulls + i / 8] |= 1 << (i % 8),
             Value::Boolean(b) => out.push(*b as u8),
             Value::Double(d) => out.extend(d.to_le_bytes()),
-            Value::Text(s) => {
+            Value::Real(r) => out.extend(r.to_le_bytes()),
+            Value::Text(s) | Value::Char(s) => {
                 put_varint(&mut out, s.len() as u64);
                 out.extend(s.as_bytes());
             }
@@ -311,11 +320,19 @@ impl<'a> Reader<'a> {
                 let bits = u64::from_be_bytes(self.array()?);
                 Ok(Value::Double(f64::from_bits(if bits & SIGN != 0 { bits & !SIGN } else { !bits })))
             }
+            DataType::Real => {
+                let bits = u32::from_be_bytes(self.array()?);
+                Ok(Value::Real(f32::from_bits(if bits & REAL_SIGN != 0 { bits & !REAL_SIGN } else { !bits })))
+            }
             t if !t.is_string() && t != DataType::Bytea => {
                 from_integer((u64::from_be_bytes(self.array()?) ^ SIGN) as i64, t)
             }
             DataType::Text | DataType::Varchar(_) => {
                 String::from_utf8(self.until_zero()?.to_vec()).map(Value::Text).map_err(|_| corrupt())
+            }
+            // pełna wartość (ze spacjami) jest w wierszu – `key_is_lossless`
+            DataType::Char(_) => {
+                String::from_utf8(self.until_zero()?.to_vec()).map(Value::Char).map_err(|_| corrupt())
             }
             DataType::Bytea => {
                 let mut out = Vec::new();
@@ -356,7 +373,9 @@ impl<'a> Reader<'a> {
             DataType::Uuid => self.array().map(Value::Uuid),
             DataType::Numeric(_) => Numeric::decode(self).map(Value::Numeric),
             DataType::Double => Ok(Value::Double(f64::from_le_bytes(self.array()?))),
+            DataType::Real => Ok(Value::Real(f32::from_le_bytes(self.array()?))),
             DataType::Text | DataType::Varchar(_) => self.string().map(Value::Text),
+            DataType::Char(_) => self.string().map(Value::Char),
             DataType::Bytea => {
                 let n = self.len()?;
                 Ok(Value::Bytea(self.bytes(n)?.to_vec()))
@@ -421,6 +440,11 @@ mod tests {
             .map(Value::Double)
             .to_vec();
         let texts = ["", "a", "a\u{1}", "aa", "ab", "b", "z", "ą"].map(Value::from).to_vec();
+        let reals = [f32::NEG_INFINITY, -1.5, -1e-40, -0.0, 0.0, 1e-40, 2.0, f32::MAX, f32::INFINITY, f32::NAN]
+            .map(Value::Real)
+            .to_vec();
+        // char(3): wartości dopełnione spacjami; 'a\u{1} ' > 'a  ', bo spacje na końcu się nie liczą
+        let chars = ["   ", "a  ", "a\u{1} ", "aa ", "ab ", "b  ", "ą  "].map(|s| Value::Char(s.into())).to_vec();
         let bytes = [&[][..], &[0], &[0, 0], &[0, 1], &[0, 255], &[1], &[255], &[255, 0]].map(Value::from).to_vec();
         let numerics = ["-1e30", "-10.5", "-10", "-0.001", "0", "0.00", "0.001", "9.99", "10", "10.0", "1e30"]
             .map(|s| Value::Numeric(s.parse().unwrap()))
@@ -430,7 +454,9 @@ mod tests {
         for (ty, vals) in [
             (DataType::BigInt, ints),
             (DataType::Double, doubles),
+            (DataType::Real, reals),
             (DataType::Text, texts),
+            (DataType::Char(Some(3)), chars),
             (DataType::Bytea, bytes),
             (DataType::Boolean, bools),
             (DataType::Numeric(None), numerics),

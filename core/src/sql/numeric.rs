@@ -216,10 +216,20 @@ impl Numeric {
 
     /// Z `DOUBLE`: 15 cyfr znaczących, jak w PostgreSQL. NaN i nieskończoność nie są obsługiwane.
     pub(crate) fn from_f64(d: f64) -> Result<Numeric> {
+        Numeric::from_float(d, 15)
+    }
+
+    /// `real` → `numeric`: jak w PostgreSQL 6 cyfr znaczących (`0.1::real::numeric` = `0.1`).
+    pub(crate) fn from_f32(f: f32) -> Result<Numeric> {
+        Numeric::from_float(f.into(), 6)
+    }
+
+    /// Liczba zmiennoprzecinkowa zaokrąglona do `digits` cyfr znaczących (jak `%.*g` w PostgreSQL).
+    fn from_float(d: f64, digits: usize) -> Result<Numeric> {
         if !d.is_finite() {
             return Err(sql_err("0A000", "NaN and infinity are not supported in type numeric"));
         }
-        let text = format!("{d:.14e}");
+        let text = format!("{d:.*e}", digits - 1);
         let (mantissa, exp) = text.split_once('e').ok_or_else(overflow)?;
         format!("{}e{exp}", mantissa.trim_end_matches('0')).parse()
     }

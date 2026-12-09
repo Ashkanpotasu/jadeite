@@ -116,7 +116,7 @@ czas i awarie – jak TigerBeetle).
      LATERAL); indeksy częściowe (`WHERE`) razem z indeksami na wyrażeniach; w API `Value::Jsonb(Jsonb)` (własny typ,
      `Jsonb::parse`, `Display` jak w PostgreSQL) i `Value::Json(..)`. Na później: `jsonpath`. Kroki (osobne commity):
      ✅ 8b1 typy + operatory + funkcje (format 9), ✅ 8b2 funkcje w FROM, ✅ 8b3 indeksy na wyrażeniach i częściowe (format 10).
-   - potem **faza 9** (podział zatwierdzony przez właściciela, grudzień 2026): ✅ **9a** repozytorium jako `core/` (Rust) + `ffi/` (biblioteka natywna z API w C) + `jdbc/` (Maven), wiązania FFM, podstawowy JDBC (Driver, Connection, Statement, PreparedStatement, ResultSet, transakcje, SQLState), biblioteka ładowana z JAR-a, testy JUnit; ✅ **9b** `DatabaseMetaData`, `JadeiteDialect` (Hibernate), wtyczka Flyway, test akceptacyjny Spring Boot + Hibernate + Flyway; **9c** biblioteki dla Linux/macOS/Windows × x64/arm64 (GitHub Actions) i publikacja do Maven Central. Tryb serwerowy osobno, na koniec. Wyniki zapytań idą do Javy **strumieniowo** (porcjami wierszy, jak kursor), nie całe naraz (decyzja właściciela).
+   - potem **faza 9** (podział zatwierdzony przez właściciela, grudzień 2026): ✅ **9a** repozytorium jako `core/` (Rust) + `ffi/` (biblioteka natywna z API w C) + `jdbc/` (Maven), wiązania FFM, podstawowy JDBC (Driver, Connection, Statement, PreparedStatement, ResultSet, transakcje, SQLState), biblioteka ładowana z JAR-a, testy JUnit; ✅ **9b** `DatabaseMetaData`, `JadeiteDialect` (Hibernate), wtyczka Flyway, test akceptacyjny Spring Boot + Hibernate + Flyway; ✅ **9b+** luki znalezione testem 9b: funkcje skalarne, `SELECT ... FOR UPDATE`, typy `real` i `char(n)` (format 11); **9c** biblioteki dla Linux/macOS/Windows × x64/arm64 (GitHub Actions) i publikacja do Maven Central. Tryb serwerowy osobno, na koniec. Wyniki zapytań idą do Javy **strumieniowo** (porcjami wierszy, jak kursor), nie całe naraz (decyzja właściciela).
      A po niej:
    - **8c**: pełny tekst (`tsvector`/`tsquery`, `@@`, indeks odwrócony GIN – też dla `jsonb @>`).
    - **8d**: wektory jak pgvector (`vector(n)`, `<->`, `<=>`, `<#>`, indeks HNSW).
@@ -130,7 +130,7 @@ czas i awarie – jak TigerBeetle).
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–7, 8a, 8b, 9a, 9b)
+## Stan obecny (fazy 1–7, 8a, 8b, 9a, 9b, 9b+)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 
@@ -151,7 +151,7 @@ czas i awarie – jak TigerBeetle).
 | `src/btree.rs` | B+drzewo, iterator zakresowy, sprawdzanie integralności |
 | `src/overflow.rs` | Łańcuchy stron przepełnienia dla dużych wartości (zapis, odczyt, zwalnianie, walidacja) |
 | `src/sql/lexer.rs`, `parser.rs`, `ast.rs` | Tekst SQL → tokeny → AST (parser własny, wyrażenia metodą Pratta) |
-| `src/sql/types.rs` | `DataType`, `Value`, rzutowania, porównania, zapis tekstowy jak w PostgreSQL |
+| `src/sql/types.rs` | `DataType`, `Value` (32 B, sprawdzane przy kompilacji), rzutowania, porównania, zapis tekstowy jak w PostgreSQL |
 | `src/sql/numeric.rs` | `Numeric`: dokładne liczby dziesiętne (podstawa 10⁹), skale wyników jak w PostgreSQL |
 | `src/sql/json.rs` | `Jsonb` (postać binarna), `Json` (sprawdzony tekst): parser z błędami jak w PostgreSQL, nawigacja bez kopiowania (`Node`), kolejność i klucz indeksu, `@>`, `||`, `jsonb_set` itd. |
 | `src/sql/jsonfn.rs` | Operatory i funkcje JSON w SQL: wiązanie typów (`bind_op`, `bind_call`) → `Bound::Json(JsonCall)`, wykonanie (`eval_json`), agregaty `jsonb_agg`/`jsonb_object_agg` |
@@ -171,7 +171,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–10 (7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach) |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–11 (7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
 | `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami |
 | `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie; rejestr otwartych baz (jedno `Db` na plik w procesie) |
@@ -239,7 +239,7 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 10; wersje 3–9 otwierają się bez konwersji)
+### Format pliku (wersja formatu 11; wersje 3–10 otwierają się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5`). Liczby w little-endian.
@@ -272,6 +272,10 @@ Wersja 10 dodała indeksy na wyrażeniach i częściowe (opis tabeli w wersji 4)
 `2` ograniczenie, `4` częściowy), liczba części varint, każda część `[numer kolumny + 1 varint]` albo `[0][tekst wyrażenia]`,
 przy fladze `4` na końcu tekst warunku. Teksty są parsowane i wiązane przy wczytaniu (`Table::bind_indexes`), jak CHECK.
 Wiersz niespełniający warunku nie ma wpisu w indeksie. `CREATE INDEX` zmienia nagłówek, więc taki indeks nie trafi do pliku 9.
+Wersja 11 dodała typy `real` (kod 17 w katalogu; w wierszu `f32` LE, w kluczu 4 B big-endian z odwróconym znakiem jak `double`:
+`-0` = `0`, NaN największy) i `char(n)` (kod 18, długość = n, 0 = `bpchar` bez limitu; w wierszu jak tekst, **już dopełniony spacjami**;
+w kluczu tekst **bez spacji na końcu** + `\0`, bo `'ab'` = `'ab  '`). Klucz obu typów nie odtwarza wartości (`key_is_lossless`), więc
+kolumna w kluczu głównym jest też w wierszu. Plik dostaje numer 11 przy CREATE/ALTER, jak przy wersji 9.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -461,8 +465,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   zapytania do `information_schema` (TABLE_CAT = NULL jak w pgjdbc, katalog `jadeite`); kody typów jak w `ResultSetMetaData`
   (timestamptz = `TIMESTAMP_WITH_TIMEZONE`), Hibernate porównuje przy `validate` kod albo początek nazwy (`varchar(1)` ↔ `varchar`).
   `JadeiteDialect` = `PostgreSQLDialect(16)` + różnice: `@Lob` → `text`/`bytea` z wiązaniem `MATERIALIZED` (`getBytes`/`getString`),
-  `Float` → `float(53)` (PostgreSQL rejestruje `float4` osobno w `registerColumnTypes`), `char` → `varchar(n)`, bez
-  `set client_min_messages` przed DROP. Flyway: **jedno połączenie** (`useSingleConnection`, jak SQLite – przy dwóch blokada tabeli
+  bez `set client_min_messages` przed DROP (od 9b+ `Float` to `float4`, `char` to `char(1)` – jak w PostgreSQL). Flyway: **jedno połączenie** (`useSingleConnection`, jak SQLite – przy dwóch blokada tabeli
   historii i migracja czekałyby na siebie), blokada = `UPDATE historia ... WHERE false` (czyni transakcję pisarzem; test z dwoma
   równoległymi `migrate` wykrywa jej brak), DDL w transakcji, `clean` usuwa tabele w kolejności kluczy obcych i sekwencje.
   Flyway podaje nazwę bazy z wersją („Jadeite 0.1”), więc `handlesDatabaseProductNameAndVersion` sprawdza początek.
@@ -484,6 +487,15 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   do odczytu → 25006, `EXPLAIN` niczego nie blokuje. Planer sprawdza reguły PostgreSQL (`check_locks` i `CheckSelectLocking`: DISTINCT,
   GROUP BY, HAVING, agregaty, okna, UNION → 0A000; nieznana nazwa w OF → 42P01; OF na funkcji lub WITH i strona NULL-i złączenia
   zewnętrznego → 0A000). Hibernate wysyła `for no key update of e1_0 [nowait]`.
+- **`real` i `char(n)`** (9b+ krok 3, format 11; decyzja właściciela: semantyka PostgreSQL, `Value::Real(f32)`, `Value::Char(String)`):
+  `real op real` = `real`, `real` z każdą inną liczbą = `double precision` (`1::real / 3` to double – PostgreSQL wybiera `float84div`);
+  `sum(real)` dodaje w f32, `avg(real)` w f64; `real → numeric` przez 6 cyfr znaczących (`Numeric::from_f32`); tekst `real` najkrótszy
+  dla f32, wykładnik od 10⁶ (`float_to_text`). Klucz `real` w dostępie (`access::key_value`) tylko ze stałej `real`: `r > 0.1` (double)
+  z granicą zaokrągloną do `0.1::real` gubiłoby wiersze równe `0.1::real`. `Value::Char` trzyma tekst dopełniony; `as_str()` zwraca go
+  bez spacji na końcu (= rzutowanie na text), więc funkcje tekstowe, `||`, LIKE i porównania działają jak w PostgreSQL bez osobnego kodu;
+  wyjątki z postacią wyjściową (ze spacjami): `Display`, `concat`, `octet_length`, `to_jsonb`. Porównanie `text = char`: char bez spacji,
+  tekst bez zmian (jak `texteq`). `ALTER ... TYPE` z `char` lub na `char` zawsze przepisuje tabelę (`wider_text`). JDBC (protokół 2):
+  `setFloat` wysyła `real` (jak pgjdbc), `getObject` daje `Float`/`String` ze spacjami, `getDouble(real)` przez tekst (0.1, nie 0.1000000015).
 - **Tablice** istnieją tylko w składni (`Expr::Array`, `Expr::ArrayCast`): `unnest` zamienia je na listę wyrażeń; gdzie indziej
   `0A000`. Nazwa kolumny jak w PostgreSQL: funkcja z jedną kolumną bez nazwanego wyniku (`generate_series`, `unnest`, `*_object_keys`)
   bierze nazwę od aliasu; `*_elements` mają `value`, `*_each` – `key`, `value`.
@@ -515,8 +527,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   i inne ustawienia są wspólne dla bazy (bierze je pierwsze połączenie); `java.sql.Timestamp` idzie jako `timestamp` (czas lokalny
   JVM) – pgjdbc wysyła go bez typu i serwer dopasowuje do kolumny; biblioteka natywna w JAR-ze tylko dla bieżącego systemu (9c);
   `getIndexInfo` zna tylko klucz główny i UNIQUE (`information_schema` nie ma indeksów); nazwy kluczy obcych łączone bez tabeli.
-- Hibernate (znalezione testem 9b): rdzeń nie ma jeszcze typów `real` i `char(n)` (krok 3 w 9b+, format 11), a także `INTERVAL`
-  (arytmetyka dat; osobna decyzja), tablic, `SET`.
+- Hibernate (znalezione testem 9b): rdzeń nie ma jeszcze `INTERVAL` (arytmetyka dat; osobna decyzja), tablic, `SET`.
+- `real` i `char(n)`: brak `national character` i `char varying` pod nazwą `nchar varying`; wynik działań na `real` liczony w f64
+  i zaokrąglany do f32 (dla `+ - * /` to dokładnie wynik działania na f32, jak w PostgreSQL).
 - `FOR UPDATE` blokuje całą bazę (jeden pisarz), nie wiersze: dwie transakcje blokujące różne wiersze czekają na siebie, a `SKIP LOCKED`
   czeka jak zwykłe `FOR UPDATE` (kolejka zadań na `SKIP LOCKED` działa poprawnie, ale po jednym pracowniku naraz). Blokada w podzapytaniu
   w FROM nie sprawdza reguł (DISTINCT, GROUP BY...) wewnątrz podzapytania.
@@ -743,6 +756,11 @@ Dziewiętnasta sesja – 9b+ krok 2, `FOR UPDATE` (mediana z 5, na przemian z kr
 (SQL INSERT ~1,34 mln/s, UPDATE ~515 tys./s, reszta −1,4…+6,5%), poza WITH RECURSIVE −5,5% (4,42 → 4,18 mln kroków/s; ścieżka
 rekurencji nietknięta, sesję wcześniej ta sama operacja dała 4,31 mln). Stara kompilacja w tej serii miała UPDATE 362 tys./s
 (+42% dla nowej) – skok między kompilacjami tego samego kodu, nie przyspieszenie.
+
+Dwudziesta sesja – 9b+ krok 3, `real` i `char(n)` (mediana z 5, na przemian z krokiem 2): SQL bez zmian (−0,7…+1,6%) poza
+„pełny skan z filtrem” −5,8% (w 4 dodatkowych parach −2…−9%). W pętli 4 s tego samego zapytania (`id % 2 = 0`, 1 mln wierszy):
+stara ~6,50 mln, nowa ~6,47 mln wierszy/s (−0,5%) – pojedynczy przebieg 0,16 s w benchmarku łapie skoki między kompilacjami.
+„get 64 KiB” −21% (75,9 → 60 tys.) – znany skok, ścieżka klucz–wartość nietknięta. `Value` zostaje 32 B (asercja w `types.rs`).
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

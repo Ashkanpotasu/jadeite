@@ -1,5 +1,3 @@
--- W PostgreSQL byłoby tu "code CHAR(1)" i "weight REAL"; Jadeite nie ma jeszcze tych typów (JadeiteDialect
--- tworzy w ich miejsce varchar(1) i float(53)).
 CREATE SEQUENCE event_seq START WITH 1 INCREMENT BY 50;
 
 CREATE TABLE event (
@@ -10,9 +8,9 @@ CREATE TABLE event (
     announced   TIMESTAMP(6) WITH TIME ZONE,
     length      NUMERIC(21, 0),
     rating      DOUBLE PRECISION NOT NULL,
-    weight      DOUBLE PRECISION,
+    weight      REAL,
     seats       SMALLINT,
-    code        VARCHAR(1) NOT NULL,
+    code        CHAR(1) NOT NULL,
     description TEXT,
     poster      BYTEA,
     thumbnail   BYTEA,

@@ -131,6 +131,14 @@ impl Out {
                 self.u8(15);
                 self.str(&j.to_string());
             }
+            Value::Real(r) => {
+                self.u8(16);
+                self.0.extend_from_slice(&r.to_le_bytes());
+            }
+            Value::Char(s) => {
+                self.u8(17);
+                self.str(s);
+            }
             // typ dodany w rdzeniu później, a jeszcze nie tutaj – jako tekst
             other => {
                 self.u8(6);
@@ -175,6 +183,11 @@ impl Out {
             DataType::Uuid => self.u8(13),
             DataType::Json => self.u8(14),
             DataType::Jsonb => self.u8(15),
+            DataType::Real => self.u8(16),
+            DataType::Char(n) => {
+                self.u8(17);
+                self.u32(n.unwrap_or(0));
+            }
             _ => self.u8(5),
         }
     }
@@ -265,6 +278,8 @@ impl<'a> In<'a> {
             13 => Value::Uuid(self.array()?),
             14 => Value::Json(Json::parse(self.str()?)?),
             15 => Value::Jsonb(Jsonb::parse(self.str()?)?),
+            16 => Value::Real(f32::from_le_bytes(self.array()?)),
+            17 => Value::Char(self.str()?.to_string()),
             t => return Err(protocol(&format!("unknown value type {t}"))),
         })
     }
@@ -307,6 +322,8 @@ mod tests {
             Value::Uuid([9; 16]),
             Value::Json(Json::parse(r#"{"b": 1,  "a": 2}"#).unwrap()),
             Value::Jsonb(Jsonb::parse(r#"{"b": 1, "a": [true]}"#).unwrap()),
+            Value::Real(-1.25),
+            Value::Char("ab  ".into()),
         ];
         let mut out = Out::default();
         out.u32(values.len() as u32);

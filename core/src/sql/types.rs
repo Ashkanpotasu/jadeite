@@ -18,7 +18,12 @@ pub enum DataType {
     BigInt,
     /// `DOUBLE PRECISION`
     Double,
+    /// `REAL` (`float4`): liczba zmiennoprzecinkowa 32-bitowa.
+    Real,
     Text,
+    /// `CHAR(n)` (`bpchar`): tekst dopełniony spacjami do `n` znaków; spacje na końcu nie liczą się
+    /// w porównaniach. `None` = `bpchar` bez długości (bez dopełniania).
+    Char(Option<u32>),
     /// `VARCHAR` albo `VARCHAR(n)` – najwyżej `n` znaków (nie bajtów).
     Varchar(Option<u32>),
     Bytea,
@@ -42,6 +47,7 @@ impl fmt::Display for DataType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DataType::Varchar(Some(n)) => write!(f, "character varying({n})"),
+            DataType::Char(Some(n)) => write!(f, "character({n})"),
             DataType::Numeric(Some((p, s))) => write!(f, "numeric({p},{s})"),
             DataType::Time(p @ 0..6) => write!(f, "time({p}) without time zone"),
             DataType::Timestamp(p @ 0..6) => write!(f, "timestamp({p}) without time zone"),
@@ -60,7 +66,9 @@ impl DataType {
             DataType::Integer => "integer",
             DataType::BigInt => "bigint",
             DataType::Double => "double precision",
+            DataType::Real => "real",
             DataType::Text => "text",
+            DataType::Char(_) => "character",
             DataType::Varchar(_) => "character varying",
             DataType::Bytea => "bytea",
             DataType::Numeric(_) => "numeric",
@@ -82,7 +90,9 @@ impl DataType {
             DataType::Integer => "int4",
             DataType::BigInt => "int8",
             DataType::Double => "float8",
+            DataType::Real => "float4",
             DataType::Text => "text",
+            DataType::Char(_) => "bpchar",
             DataType::Varchar(_) => "varchar",
             DataType::Bytea => "bytea",
             DataType::Numeric(_) => "numeric",
@@ -101,7 +111,11 @@ impl DataType {
     }
 
     pub(crate) fn is_number(self) -> bool {
-        self.is_int() || matches!(self, DataType::Double | DataType::Numeric(_))
+        self.is_int() || matches!(self, DataType::Double | DataType::Real | DataType::Numeric(_))
+    }
+
+    pub(crate) fn is_float(self) -> bool {
+        matches!(self, DataType::Double | DataType::Real)
     }
 
     /// Data lub znacznik czasu (nie sama godzina).
@@ -113,6 +127,7 @@ impl DataType {
     pub(crate) fn general(self) -> DataType {
         match self {
             DataType::Varchar(_) => DataType::Varchar(None),
+            DataType::Char(_) => DataType::Char(None),
             DataType::Numeric(_) => DataType::Numeric(None),
             DataType::Time(_) => DataType::Time(6),
             DataType::Timestamp(_) => DataType::Timestamp(6),
@@ -122,7 +137,7 @@ impl DataType {
     }
 
     pub(crate) fn is_string(self) -> bool {
-        matches!(self, DataType::Text | DataType::Varchar(_))
+        matches!(self, DataType::Text | DataType::Varchar(_) | DataType::Char(_))
     }
 
     /// Sprawdza, czy typ ma kolejność (`ordering`) albo choć równość – potrzebne w ORDER BY,
@@ -161,8 +176,12 @@ pub enum Value {
     Integer(i32),
     BigInt(i64),
     Double(f64),
+    /// `REAL`
+    Real(f32),
     /// `TEXT` i `VARCHAR`
     Text(String),
+    /// `CHAR(n)`: tekst już dopełniony spacjami (tak go widać w wyniku); porównania pomijają spacje na końcu.
+    Char(String),
     Bytea(Vec<u8>),
     Numeric(Numeric),
     /// Dni od 1970-01-01 (jak `LocalDate.toEpochDay()` w Javie).
@@ -177,6 +196,9 @@ pub enum Value {
     Json(Json),
     Jsonb(Jsonb),
 }
+
+// `Value` jest w każdym wierszu i wyniku: nowe warianty nie mogą go powiększać (rzadkie i duże – w `Box`).
+const _: () = assert!(std::mem::size_of::<Value>() == 32);
 
 macro_rules! value_from {
     ($($t:ty => $v:ident),*) => {$(
@@ -217,8 +239,9 @@ impl fmt::Display for Value {
             Value::SmallInt(n) => write!(f, "{n}"),
             Value::Integer(n) => write!(f, "{n}"),
             Value::BigInt(n) => write!(f, "{n}"),
-            Value::Double(d) => f.write_str(&double_to_text(*d)),
-            Value::Text(s) => f.write_str(s),
+            Value::Double(d) => f.write_str(&float_to_text((*d).into(), 15)),
+            Value::Real(r) => f.write_str(&float_to_text(Float::Real(*r), 6)),
+            Value::Text(s) | Value::Char(s) => f.write_str(s),
             Value::Bytea(b) => {
                 f.write_str("\\x")?;
                 b.iter().try_for_each(|x| write!(f, "{x:02x}"))
@@ -256,14 +279,17 @@ impl Value {
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Value::Double(d) => Some(*d),
+            Value::Real(r) => Some((*r).into()),
             Value::Numeric(n) => Some(n.to_f64()),
             _ => self.as_i64().map(|n| n as f64),
         }
     }
 
+    /// Tekst; dla `CHAR(n)` bez spacji na końcu – jak po rzutowaniu na `text` w PostgreSQL.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Value::Text(s) => Some(s),
+            Value::Char(s) => Some(s.trim_end_matches(' ')),
             _ => None,
         }
     }
@@ -291,6 +317,10 @@ impl Value {
     }
 
     /// Data lub znacznik czasu w mikrosekundach od 1970-01-01.
+    fn is_float(&self) -> bool {
+        matches!(self, Value::Double(_) | Value::Real(_))
+    }
+
     pub(crate) fn as_moment(&self) -> Option<i64> {
         match *self {
             Value::Date(d) => Some(i64::from(d) * DAY),
@@ -302,7 +332,7 @@ impl Value {
     /// Wartość z zewnątrz (parametr): tekst bez znaku zero, daty w obsługiwanym zakresie.
     pub(crate) fn validate(&self) -> Result<()> {
         match *self {
-            Value::Text(ref s) if s.contains('\0') => {
+            Value::Text(ref s) | Value::Char(ref s) if s.contains('\0') => {
                 Err(sql_err("22021", "invalid byte sequence for encoding \"UTF8\": 0x00"))
             }
             Value::Date(d) => datetime::check_date(d.into()).map(drop),
@@ -321,7 +351,9 @@ impl Value {
             Value::Integer(_) => DataType::Integer,
             Value::BigInt(_) => DataType::BigInt,
             Value::Double(_) => DataType::Double,
+            Value::Real(_) => DataType::Real,
             Value::Text(_) => DataType::Text,
+            Value::Char(_) => DataType::Char(None),
             Value::Bytea(_) => DataType::Bytea,
             Value::Numeric(_) => DataType::Numeric(None),
             Value::Date(_) => DataType::Date,
@@ -353,7 +385,10 @@ pub(crate) fn out_of_range(t: DataType) -> Error {
 /// NaN jest równy sobie i większy od wszystkiego – jak w PostgreSQL. Tekst: po bajtach UTF-8.
 pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
-        (Value::Text(a), Value::Text(b)) => a.as_bytes().cmp(b.as_bytes()),
+        (Value::Text(_) | Value::Char(_), Value::Text(_) | Value::Char(_)) => {
+            let (a, b) = (a.as_str().unwrap_or_default(), b.as_str().unwrap_or_default());
+            a.as_bytes().cmp(b.as_bytes())
+        }
         (Value::Bytea(a), Value::Bytea(b)) => a.cmp(b),
         (Value::Boolean(a), Value::Boolean(b)) => a.cmp(b),
         (Value::Uuid(a), Value::Uuid(b)) => a.cmp(b),
@@ -363,7 +398,7 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
         (Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_), _) => a.as_moment().cmp(&b.as_moment()),
         _ => match (a.as_i64(), b.as_i64()) {
             (Some(a), Some(b)) => a.cmp(&b),
-            _ if !matches!(a, Value::Double(_)) && !matches!(b, Value::Double(_)) => a.as_numeric().cmp(&b.as_numeric()),
+            _ if !a.is_float() && !b.is_float() => a.as_numeric().cmp(&b.as_numeric()),
             _ => compare_f64(a.as_f64().unwrap_or(f64::NAN), b.as_f64().unwrap_or(f64::NAN)),
         },
     }
@@ -373,19 +408,40 @@ fn compare_f64(a: f64, b: f64) -> Ordering {
     a.partial_cmp(&b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
 }
 
-/// Tekst liczby zmiennoprzecinkowej: najkrótszy, który po odczytaniu daje tę samą liczbę.
-fn double_to_text(d: f64) -> String {
+/// Liczba do zapisu tekstowego: `real` zapisujemy własnymi cyframi (najkrótszymi dla `f32`), nie cyframi `f64`.
+#[derive(Clone, Copy)]
+enum Float {
+    Double(f64),
+    Real(f32),
+}
+
+impl From<f64> for Float {
+    fn from(d: f64) -> Float {
+        Float::Double(d)
+    }
+}
+
+/// Tekst liczby zmiennoprzecinkowej: najkrótszy, który po odczytaniu daje tę samą liczbę. Postać wykładnicza,
+/// gdy wykładnik < −4 albo ≥ `digits` (15 dla `double precision`, 6 dla `real` – jak w PostgreSQL).
+fn float_to_text(x: Float, digits: i32) -> String {
+    let d = match x {
+        Float::Double(d) => d,
+        Float::Real(r) => r.into(),
+    };
     if d.is_nan() {
         return "NaN".into();
     }
     if d.is_infinite() {
         return if d > 0.0 { "Infinity".into() } else { "-Infinity".into() };
     }
-    let sci = format!("{d:e}");
+    let (sci, plain) = match x {
+        Float::Double(d) => (format!("{d:e}"), format!("{d}")),
+        Float::Real(r) => (format!("{r:e}"), format!("{r}")),
+    };
     let (mantissa, exp) = sci.split_once('e').expect("exponent form");
     let exp: i32 = exp.parse().expect("exponent");
-    if (-4..15).contains(&exp) {
-        format!("{d}")
+    if (-4..digits).contains(&exp) {
+        plain
     } else {
         format!("{mantissa}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
     }
@@ -405,6 +461,7 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
     match t {
         DataType::Text | DataType::Varchar(None) => Ok(Value::Text(s.to_string())),
         DataType::Varchar(Some(_)) => fit_varchar(s.to_string(), t, false).map(Value::Text),
+        DataType::Char(_) => fit_char(s.to_string(), t, false).map(Value::Char),
         DataType::SmallInt | DataType::Integer | DataType::BigInt => {
             let body = trim(s);
             let digits = body.strip_prefix(['+', '-']).unwrap_or(body);
@@ -415,7 +472,8 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
                 sql_err("22003", format!("value \"{s}\" is out of range for type {}", t.base_name()))
             })
         }
-        DataType::Double => parse_double(s).map(Value::Double),
+        DataType::Double => parse_double(s, t).map(Value::Double),
+        DataType::Real => parse_double(s, t).and_then(|d| real(d, || float_range(s, t))),
         DataType::Boolean => {
             let b = trim(s).to_ascii_lowercase();
             let is = |word: &str, min: usize| b.len() >= min && word.starts_with(b.as_str());
@@ -496,17 +554,36 @@ fn fit(v: Value, t: DataType) -> Result<Value> {
     })
 }
 
-fn parse_double(s: &str) -> Result<f64> {
+/// Tekst → `double precision` albo (dla `ty` = `real`) wartość do dalszego zawężenia przez [`real`].
+fn parse_double(s: &str, ty: DataType) -> Result<f64> {
     let t = trim(s);
-    let d: f64 = t.parse().map_err(|_| invalid_input(DataType::Double, s))?;
+    let d: f64 = t.parse().map_err(|_| invalid_input(ty, s))?;
     // Rust po cichu zamienia za duże liczby na nieskończoność, a za małe na zero.
     let mantissa = t.split(['e', 'E']).next().unwrap_or("");
     let overflow = d.is_infinite() && t.contains(|c: char| c.is_ascii_digit());
     let underflow = d == 0.0 && mantissa.contains(|c: char| ('1'..='9').contains(&c));
     if overflow || underflow {
-        return Err(sql_err("22003", format!("\"{t}\" is out of range for type double precision")));
+        return Err(float_range(s, ty));
     }
     Ok(d)
+}
+
+fn float_range(s: &str, ty: DataType) -> Error {
+    sql_err("22003", format!("\"{}\" is out of range for type {}", trim(s), ty.base_name()))
+}
+
+/// `double` → `real`: wynik za duży albo niezerowy, który znika, to błąd (`range`).
+pub(crate) fn real(d: f64, range: impl Fn() -> Error) -> Result<Value> {
+    let r = d as f32;
+    if (r.is_infinite() && d.is_finite()) || (r == 0.0 && d != 0.0) {
+        return Err(range());
+    }
+    Ok(Value::Real(r))
+}
+
+/// Błąd wyniku działania na liczbach zmiennoprzecinkowych, jak w PostgreSQL.
+pub(crate) fn float_overflow(d: f64) -> Error {
+    sql_err("22003", if d == 0.0 { "value out of range: underflow" } else { "value out of range: overflow" })
 }
 
 /// `\x48656c` (szesnastkowo) albo starszy format „escape”: `abc\000\\`.
@@ -565,6 +642,16 @@ fn fit_varchar(mut s: String, t: DataType, explicit: bool) -> Result<String> {
     Ok(s)
 }
 
+/// Dopasowuje tekst do `CHAR(n)`: jak [`fit_varchar`], a krótszy dopełnia spacjami do `n` znaków.
+fn fit_char(s: String, t: DataType, explicit: bool) -> Result<String> {
+    let DataType::Char(Some(max)) = t else { return Ok(s) };
+    let mut s = fit_varchar(s, DataType::Varchar(Some(max)), explicit)
+        .map_err(|_| sql_err("22001", format!("value too long for type {t}")))?;
+    let len = s.chars().count();
+    s.extend(std::iter::repeat_n(' ', max as usize - len));
+    Ok(s)
+}
+
 /// Czy istnieje rzutowanie `from` → `to`? `explicit`: `CAST`/`::`; inaczej przypisanie
 /// do kolumny (INSERT/UPDATE), które dopuszcza mniej.
 pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
@@ -586,9 +673,23 @@ pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
 pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
     match (v, to) {
         (Value::Null, _) => Ok(Value::Null),
-        (Value::Text(s), t) if t.is_string() => fit_varchar(s, t, explicit).map(Value::Text),
-        (v, t) if t.is_string() => fit_varchar(v.to_string(), t, explicit).map(Value::Text),
+        (v, t) if t.is_string() => {
+            let s = match v {
+                Value::Text(s) => s,
+                // char → text gubi spacje na końcu (jak w PostgreSQL)
+                Value::Char(mut s) => {
+                    s.truncate(s.trim_end_matches(' ').len());
+                    s
+                }
+                v => v.to_string(),
+            };
+            match t {
+                DataType::Char(_) => fit_char(s, t, explicit).map(Value::Char),
+                _ => fit_varchar(s, t, explicit).map(Value::Text),
+            }
+        }
         (Value::Text(s), t) => parse_text(&s, t),
+        (Value::Char(s), t) => parse_text(s.trim_end_matches(' '), t),
         (Value::Json(j), DataType::Jsonb) => Jsonb::parse(j.as_str()).map(Value::Jsonb),
         (Value::Jsonb(j), DataType::Json) => Ok(Value::Json(Json::from_stored(j.to_string()))),
         (Value::Jsonb(j), t) if t != DataType::Jsonb => {
@@ -603,6 +704,7 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
         }
         (Value::Integer(n), DataType::Boolean) => Ok(Value::Boolean(n != 0)),
         (Value::Boolean(b), DataType::Integer) => Ok(Value::Integer(b.into())),
+        (Value::Real(r), t) if t.is_int() => cast(Value::Double(r.into()), t, explicit),
         (Value::Double(d), t) if t.is_int() => {
             let r = d.round_ties_even();
             // 2^63 nie mieści się w i64, a -2^63 tak
@@ -612,8 +714,15 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
             int_value(r as i64, t)
         }
         (Value::Numeric(n), t) if t.is_int() => n.to_i64().ok_or_else(|| out_of_range(t)).and_then(|n| int_value(n, t)),
-        (Value::Numeric(n), DataType::Double) => parse_double(&n.to_string()).map(Value::Double),
+        (Value::Numeric(n), DataType::Double) => parse_double(&n.to_string(), to).map(Value::Double),
+        (Value::Numeric(n), DataType::Real) => {
+            let text = n.to_string();
+            parse_double(&text, to).and_then(|d| real(d, || float_range(&text, to)))
+        }
         (Value::Double(d), DataType::Numeric(_)) => fit(Value::Numeric(Numeric::from_f64(d)?), to),
+        (Value::Real(r), DataType::Numeric(_)) => fit(Value::Numeric(Numeric::from_f32(r)?), to),
+        (Value::Double(d), DataType::Real) => real(d, || float_overflow(if d.abs() < 1.0 { 0.0 } else { d })),
+        (v, DataType::Real) if v.as_f64().is_some() => Ok(Value::Real(v.as_f64().unwrap_or_default() as f32)),
         (v, DataType::Numeric(_)) => fit(Value::Numeric(v.as_numeric().unwrap_or_default()), to),
         (v, DataType::Double) if v.as_f64().is_some() => Ok(Value::Double(v.as_f64().unwrap_or_default())),
         (v, t) if t.is_moment() || matches!(t, DataType::Time(_)) => {
@@ -645,7 +754,7 @@ mod tests {
             (0.0001, "0.0001"), (0.00001, "1e-05"), (1.5e300, "1.5e+300"), (f64::NAN, "NaN"),
             (f64::NEG_INFINITY, "-Infinity"), (1234567890123456.0, "1.234567890123456e+15"),
         ] {
-            assert_eq!(double_to_text(d), s);
+            assert_eq!(float_to_text(d.into(), 15), s);
         }
     }
 

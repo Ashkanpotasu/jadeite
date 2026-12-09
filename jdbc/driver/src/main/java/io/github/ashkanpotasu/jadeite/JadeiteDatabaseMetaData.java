@@ -32,7 +32,8 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
     /** Kod {@code java.sql.Types} dla kolumny z nazwą typu {@code udt} (zgodny z {@link JadeiteResultSetMetaData}). */
     private static String jdbcType(String udt) {
         return "CASE " + udt + " WHEN 'bool' THEN 16 WHEN 'int2' THEN 5 WHEN 'int4' THEN 4 WHEN 'int8' THEN -5"
-                + " WHEN 'float8' THEN 8 WHEN 'text' THEN 12 WHEN 'varchar' THEN 12 WHEN 'bytea' THEN -2"
+                + " WHEN 'float8' THEN 8 WHEN 'float4' THEN 7 WHEN 'text' THEN 12 WHEN 'varchar' THEN 12 WHEN 'bpchar' THEN 1"
+                + " WHEN 'bytea' THEN -2"
                 + " WHEN 'numeric' THEN 2 WHEN 'date' THEN 91 WHEN 'time' THEN 92 WHEN 'timestamp' THEN 93"
                 + " WHEN 'timestamptz' THEN 2014 ELSE 1111 END";
     }
@@ -41,15 +42,17 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
     private static final String COLUMNS = "SELECT NULL::text AS \"TABLE_CAT\", c.table_schema AS \"TABLE_SCHEM\","
             + " c.table_name AS \"TABLE_NAME\", c.column_name AS \"COLUMN_NAME\","
             + " " + jdbcType("c.udt_name") + " AS \"DATA_TYPE\", c.udt_name AS \"TYPE_NAME\","
-            + " CASE c.udt_name WHEN 'varchar' THEN COALESCE(c.character_maximum_length, 2147483647)"
-            + "  WHEN 'numeric' THEN COALESCE(c.numeric_precision, 1000) WHEN 'int2' THEN 5 WHEN 'int4' THEN 10"
-            + "  WHEN 'int8' THEN 19 WHEN 'float8' THEN 17 WHEN 'bool' THEN 1 WHEN 'date' THEN 13 WHEN 'time' THEN 15"
-            + "  WHEN 'timestamp' THEN 29 WHEN 'timestamptz' THEN 35 WHEN 'uuid' THEN 36 ELSE 2147483647 END AS \"COLUMN_SIZE\","
+            + " CASE WHEN c.udt_name IN ('varchar', 'bpchar') THEN COALESCE(c.character_maximum_length, 2147483647)"
+            + "  WHEN c.udt_name = 'numeric' THEN COALESCE(c.numeric_precision, 1000) WHEN c.udt_name = 'int2' THEN 5"
+            + "  WHEN c.udt_name = 'int4' THEN 10 WHEN c.udt_name = 'int8' THEN 19 WHEN c.udt_name = 'float8' THEN 17"
+            + "  WHEN c.udt_name = 'float4' THEN 8 WHEN c.udt_name = 'bool' THEN 1 WHEN c.udt_name = 'date' THEN 13"
+            + "  WHEN c.udt_name = 'time' THEN 15 WHEN c.udt_name = 'timestamp' THEN 29 WHEN c.udt_name = 'timestamptz' THEN 35"
+            + "  WHEN c.udt_name = 'uuid' THEN 36 ELSE 2147483647 END AS \"COLUMN_SIZE\","
             + " NULL::integer AS \"BUFFER_LENGTH\","
             + " CASE WHEN c.udt_name = 'numeric' THEN COALESCE(c.numeric_scale, 0)"
             + "  WHEN c.udt_name IN ('time', 'timestamp', 'timestamptz') THEN c.datetime_precision"
-            + "  WHEN c.udt_name = 'float8' THEN 17 ELSE 0 END AS \"DECIMAL_DIGITS\","
-            + " CASE WHEN c.udt_name IN ('int2', 'int4', 'int8', 'float8', 'numeric') THEN 10 END AS \"NUM_PREC_RADIX\","
+            + "  WHEN c.udt_name = 'float8' THEN 17 WHEN c.udt_name = 'float4' THEN 8 ELSE 0 END AS \"DECIMAL_DIGITS\","
+            + " CASE WHEN c.udt_name IN ('int2', 'int4', 'int8', 'float4', 'float8', 'numeric') THEN 10 END AS \"NUM_PREC_RADIX\","
             + " CASE c.is_nullable WHEN 'YES' THEN 1 ELSE 0 END AS \"NULLABLE\", NULL::text AS \"REMARKS\","
             + " c.column_default AS \"COLUMN_DEF\", NULL::integer AS \"SQL_DATA_TYPE\", NULL::integer AS \"SQL_DATETIME_SUB\","
             + " c.character_octet_length AS \"CHAR_OCTET_LENGTH\", c.ordinal_position AS \"ORDINAL_POSITION\","
@@ -277,10 +280,12 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             {"int2", "5", "5", null, null, null, "f", "f", "0", "0"},
             {"int4", "4", "10", null, null, null, "f", "f", "0", "0"},
             {"int8", "-5", "19", null, null, null, "f", "f", "0", "0"},
+            {"float4", "7", "8", null, null, null, "f", "f", "0", "0"},
             {"float8", "8", "17", null, null, null, "f", "f", "0", "0"},
             {"numeric", "2", "1000", null, null, "precision,scale", "f", "f", "0", "1000"},
             {"text", "12", "2147483647", "'", "'", null, "t", "t", "0", "0"},
             {"varchar", "12", "10485760", "'", "'", "max length", "t", "t", "0", "0"},
+            {"bpchar", "1", "10485760", "'", "'", "length", "t", "t", "0", "0"},
             {"bytea", "-2", "2147483647", "'", "'", null, "f", "t", "0", "0"},
             {"date", "91", "13", "'", "'", null, "f", "t", "0", "0"},
             {"time", "92", "15", "'", "'", "precision", "f", "t", "0", "6"},

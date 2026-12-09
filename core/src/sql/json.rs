@@ -1239,6 +1239,7 @@ pub(crate) fn from_value(v: &Value) -> Result<Tree> {
         Value::Boolean(b) => Tree::Bool(*b),
         Value::Numeric(n) => Tree::Number(n.clone()),
         Value::Double(d) if d.is_finite() => Tree::Number(v.to_string().parse()?),
+        Value::Real(r) if r.is_finite() => Tree::Number(v.to_string().parse()?),
         Value::Text(s) => Tree::String(no_nul(s.clone())?),
         Value::Jsonb(j) => j.root().to_tree(),
         Value::Json(j) => {
@@ -1260,6 +1261,7 @@ pub(crate) fn write_value(v: &Value, out: &mut String) -> Result<()> {
         Value::Json(j) => out.push_str(j.as_str()),
         Value::Jsonb(j) => j.root().write(out),
         Value::Double(d) if d.is_finite() => out.push_str(&v.to_string()),
+        Value::Real(r) if r.is_finite() => out.push_str(&v.to_string()),
         Value::Text(s) => escape(s, out),
         _ => from_value(v)?.encode().root().write(out),
     }

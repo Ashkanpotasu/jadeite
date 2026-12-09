@@ -130,7 +130,7 @@ fn series(b: &Binder, name: &str, args: &[Expr]) -> Result<(Vec<Bound>, DataType
         DataType::Integer
     } else if known.iter().all(|t| matches!(t, DataType::SmallInt | DataType::Integer | DataType::BigInt)) {
         DataType::BigInt
-    } else if known.iter().all(|t| t.is_number() && *t != DataType::Double) {
+    } else if known.iter().all(|t| t.is_number() && !t.is_float()) {
         DataType::Numeric(None)
     } else if known.iter().any(|t| t.is_moment()) {
         return Err(sql_err("0A000", "generate_series over dates and times needs interval, which is not supported yet"));

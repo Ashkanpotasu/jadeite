@@ -574,6 +574,11 @@ fn wider_text(from: DataType, to: DataType) -> bool {
         DataType::Varchar(n) => n.unwrap_or(u32::MAX),
         _ => u32::MAX,
     };
+    // char(n) zmienia wartość (dopełnienie spacjami albo ich usunięcie przy rzutowaniu), więc wymaga przepisania
+    let char = |t| matches!(t, DataType::Char(_));
+    if char(from) || char(to) {
+        return from == to;
+    }
     from.is_string() && to.is_string() && length(to) >= length(from)
 }
 

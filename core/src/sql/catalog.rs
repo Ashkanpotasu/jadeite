@@ -332,6 +332,8 @@ fn encode_table(t: &Table) -> Vec<u8> {
             DataType::Uuid => (14, 0),
             DataType::Json => (15, 0),
             DataType::Jsonb => (16, 0),
+            DataType::Real => (17, 0),
+            DataType::Char(n) => (18, n.unwrap_or(0)),
         };
         out.push(tag);
         put_varint(&mut out, len.into());
@@ -423,6 +425,8 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
             14 => DataType::Uuid,
             15 => DataType::Json,
             16 => DataType::Jsonb,
+            17 => DataType::Real,
+            18 => DataType::Char((len > 0).then_some(len)),
             _ => return Err(corrupt()),
         };
         let flags = r.u8()?;

@@ -458,6 +458,8 @@ fn garbage_sql_never_panics() {
         "generate_series(", "unnest(", "ARRAY[", "]", "::int[]", "LATERAL", "WITH ORDINALITY", "jsonb_each(", "json_array_elements(",
         "jsonb_set(", "jsonb_build_object(", "to_jsonb(", "jsonb_agg(", "jsonb_object_agg(", "jsonb_typeof(", "json_build_array(",
         "UNION", "UNION ALL SELECT 1", "INTERSECT SELECT", "EXCEPT (", "VALUES (1, 2), (3,", "WITH c AS (SELECT", "c", "r", "OVER (", "OVER ()", "OVER w", "WINDOW w AS (", "PARTITION BY", "ROWS 1", "PRECEDING", "FOLLOWING", "row_number()", "lag(", "ntile(2)",
+        "real", "float4", "float(3)", "char(2)", "character", "bpchar", "'1e39'", "'NaN'", "1e-40", "FOR UPDATE", "FOR SHARE OF t", "NOWAIT",
+        "SKIP LOCKED", "extract(", "year FROM", "substring(", "trim(BOTH", "position(", "date_trunc(", "lpad(", "greatest(",
     ];
     let starts = ["SELECT", "SELECT id FROM t WHERE", "SELECT v, id FROM t ORDER BY", "SELECT * FROM t a JOIN t b", "SELECT id FROM t WHERE id IN (SELECT", "SELECT CASE WHEN", "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM t b WHERE", "UPDATE t SET v =", "DELETE FROM t WHERE", "INSERT INTO t VALUES (3,", "SELECT id FROM t UNION SELECT", "WITH c(id) AS (SELECT id FROM t) SELECT * FROM c", "WITH RECURSIVE r(id) AS (SELECT 1 UNION SELECT id FROM r WHERE", "SELECT row_number() OVER (", "SELECT sum(id) OVER (ORDER BY id ROWS", "CREATE INDEX ON t (", "CREATE UNIQUE INDEX i ON t ((", "CREATE INDEX ON t (v) WHERE", "SELECT id FROM t WHERE lower(v) =", ""];
     let mut rng = Rng(77);
@@ -843,6 +845,116 @@ fn select_for_update_takes_the_writer() {
         // czeka, aż tamta transakcja się skończy, i widzi jej wynik (brak „zgubionej aktualizacji”)
         assert_eq!(show(&db, "SELECT balance FROM acc WHERE id = 1 FOR UPDATE"), "70");
     });
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn real_and_char_like_postgres() {
+    let mut db = TempDb::new();
+    for (e, want) in [
+        // real: najkrótszy zapis f32, wykładnik od 10^6 (jak float4out)
+        ("0.1::real", "0.1"), ("1234567::real", "1.234567e+06"), ("123456::real", "123456"), ("1e-5::real", "1e-05"),
+        ("3.4e38::real", "3.4e+38"), ("1e-40::real", "1e-40"), ("'NaN'::real", "NaN"), ("'-Infinity'::float4", "-Infinity"),
+        ("16777217::real", "1.6777216e+07"), ("2.5::real::int", "2"), ("3.5::real::int", "4"),
+        ("0.1::real = 0.1", "false"), ("0.1::real = 0.1::real", "true"), ("0.1::real = '0.1'", "true"),
+        ("0.1::real::numeric", "0.1"), ("1.2345678::real::numeric", "1.23457"), ("0.1::real::float8", "0.10000000149011612"),
+        ("1.5::real + 1.5::real", "3"), ("1::real / 3::real", "0.33333334"), ("1::real / 3", "0.3333333333333333"),
+        ("-(1.5::real)", "-1.5"), ("abs(-1.5::real)", "1.5"), ("ceil(1.5::real)", "2"), ("round(2.5::real)", "2"),
+        ("sqrt(4::real)", "2"), ("greatest(1::real, 2)", "2"), ("coalesce(NULL, 1.5::real)", "1.5"), ("to_jsonb(0.1::real)", "0.1"),
+        ("CAST(1.5 AS float(24))", "1.5"), ("1.5::float(25)::text", "1.5"),
+        // char(n): dopełnienie spacjami, porównanie i rzutowanie na text bez spacji na końcu
+        ("'ab'::char(5) || '|'", "ab|"), ("concat('ab'::char(4), '|')", "ab  |"), ("'ab'::char(5)", "ab   "),
+        ("length('ab'::char(5))", "2"), ("octet_length('ab'::char(5))", "5"), ("'ab'::char(5) = 'ab   '::char(3)", "true"),
+        ("'ab'::char(5) = 'ab  '", "true"), ("'ab '::text = 'ab'::char(3)", "false"), ("'abcdef'::char(3)", "abc"),
+        ("'a'::char(3) < 'a' || chr(1)", "true"), ("'ab'::char(5) LIKE 'ab'", "true"), ("upper('ab'::char(4)) || '|'", "AB|"),
+        ("'x'::character", "x"), ("'xyz'::char", "x"), ("'ab '::bpchar || '|'", "ab|"), ("to_jsonb('a'::char(3))", "\"a  \""),
+        ("'ab'::char(4)::varchar(10) || '|'", "ab|"),
+    ] {
+        assert_eq!(show(&db, &format!("SELECT {e}")), want, "{e}");
+    }
+    for (e, want) in [
+        ("'1e39'::real", "22003"), ("1e300::float8::real", "22003"), ("1e-300::float8::real", "22003"), ("3e38::real * 10::real", "22003"),
+        ("1::real / 0::real", "22012"), ("5::real % 2", "42883"), ("round(1.5::real, 1)", "42883"), ("'x'::real", "22P02"),
+        ("''::char(0)", "22023"), ("'a'::char(10485761)", "22023"), ("* FROM generate_series(1::real, 2)", "42883"),
+    ] {
+        assert_eq!(code(&db, &format!("SELECT {e}")), want, "{e}");
+    }
+    let e = sql_error(db.query("SELECT '1e39'::real", &[]).map(|_| 0));
+    assert_eq!(e.message, "\"1e39\" is out of range for type real");
+
+    db.execute("CREATE TABLE t (id char(4) PRIMARY KEY, r real, c character, b bpchar, n text)", &[]).unwrap();
+    db.execute("CREATE INDEX t_r ON t (r)", &[]).unwrap();
+    db.execute("INSERT INTO t VALUES ('ab', 1.5, 'x', 'y  ', 'ab'), ('cd  ', 0.1, NULL, NULL, 'zz'), ('e', 'NaN', 'z', 'w', 'e   ')", &[]).unwrap();
+    db.execute("INSERT INTO t VALUES ($1, $2, 'q', NULL, NULL)", &[Value::Text("f".into()), Value::Real(-0.0)]).unwrap();
+    for (sql, want) in [
+        ("INSERT INTO t VALUES ('abcde', 1, 'x', 'y', NULL)", "23001"), // przekracza char(4): 22001 (niżej)
+        ("INSERT INTO t VALUES ('ab  ', 1, 'x', 'y', NULL)", "23505"), // ten sam klucz co 'ab'
+        ("INSERT INTO t VALUES ('g', 1e40, 'x', 'y', NULL)", "22003"),
+        ("INSERT INTO t VALUES ('g', 1, 'xy', 'y', NULL)", "22001"),
+    ] {
+        let want = if want == "23001" { "22001" } else { want };
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    db.execute("INSERT INTO t VALUES ('abcd    ', 2, 'x', NULL, NULL)", &[]).unwrap(); // nadmiar to spacje: obcięty
+    for _ in 0..2 {
+        check(&db, &[
+            ("SELECT id || '#', r, c, b || '#' FROM t ORDER BY id", "ab#|1.5|x|y#; abcd#|2|x|NULL; cd#|0.1|NULL|NULL; e#|NaN|z|w#; f#|-0|q|NULL"),
+            ("SELECT id FROM t WHERE id = 'ab'", "ab  "),
+            ("SELECT id FROM t WHERE id = 'ab  '", "ab  "),
+            ("SELECT count(*) FROM t WHERE id > 'ab' AND id < 'cd'", "1"),
+            // klucz real tylko ze stałej typu real: r > 0.1 (double) obejmuje 0.1::real, które jest większe od 0.1
+            ("SELECT id FROM t WHERE r > 0.1 ORDER BY r", "cd  ; ab  ; abcd; e   "),
+            ("SELECT id FROM t WHERE r >= 0.1::real AND r < 2 ORDER BY r", "cd  ; ab  "),
+            ("SELECT id FROM t WHERE r = 0 ", "f   "),
+            ("SELECT id FROM t WHERE r = 'NaN'", "e   "),
+            ("SELECT t.id, u.n FROM t JOIN t u ON u.n = t.id ORDER BY 1", "ab  |ab"), // text = char: char bez spacji, text bez zmian
+            ("SELECT sum(r), avg(r) FROM t WHERE r <> 'NaN'", "3.6|0.900000000372529"), // sum w real, avg w double
+            ("SELECT min(id) || '#', max(c), count(DISTINCT c) FROM t", "ab#|z|3"),
+            ("SELECT c, count(*) FROM t WHERE c IS NOT NULL GROUP BY c ORDER BY c", "q|1; x|2; z|1"),
+        ]);
+        // parametr ma typ text: char traci spacje, a tekst parametru zostaje bez zmian (jak texteq w PostgreSQL)
+        for (param, n) in [("ab", 1), ("ab  ", 0)] {
+            assert_eq!(db.query("SELECT id FROM t WHERE id = $1", &[param.into()]).unwrap().count(), n, "{param:?}");
+        }
+        db.check_integrity().unwrap();
+        db.reopen();
+    }
+    let rows: Vec<_> = db.query("SELECT id, r FROM t WHERE id = 'ab'", &[]).unwrap().collect();
+    let row = rows[0].as_ref().unwrap();
+    assert_eq!((&row[0], &row[1]), (&Value::Char("ab  ".into()), &Value::Real(1.5)));
+    check(&db, &[(
+        "SELECT column_name, data_type, character_maximum_length, numeric_precision, udt_name FROM information_schema.columns \
+         WHERE table_name = 't' ORDER BY ordinal_position",
+        "id|character|4|NULL|bpchar; r|real|NULL|24|float4; c|character|1|NULL|bpchar; b|character|NULL|NULL|bpchar; n|text|NULL|NULL|text",
+    )]);
+    // zmiana typu kolumny przepisuje tabelę: real → double, char → varchar (bez spacji)
+    db.execute("ALTER TABLE t ALTER COLUMN r TYPE double precision, ALTER COLUMN c TYPE varchar(3)", &[]).unwrap();
+    check(&db, &[("SELECT r, c || '#' FROM t WHERE id = 'cd'", "0.10000000149011612|NULL")]);
+    db.execute("ALTER TABLE t ALTER COLUMN id TYPE char(6)", &[]).unwrap();
+    check(&db, &[("SELECT id || '#', id FROM t WHERE id = 'ab'", "ab#|ab    ")]);
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn real_and_char_format_11_file_still_works() {
+    let mut db = TempDb::new();
+    db.db = None;
+    remove(&db.path);
+    std::fs::write(&db.path, include_bytes!("data/format11.jdt")).unwrap();
+    db.reopen();
+    db.check_integrity().unwrap();
+    check(&db, &[
+        // -0.0 w VALUES to numeric (bez ujemnego zera), więc w pliku jest 0 – jak w PostgreSQL
+        ("SELECT r, c || '#', c, b || '#', f FROM m ORDER BY r",
+         "-Infinity|a#|a   |x#|1.5; 0|żó#|żó  |NULL|NULL; 0.1|abcd#|abcd|y#|3; NaN|#|    |#|0.25"),
+        ("SELECT r FROM m WHERE c = 'żó'", "0"),
+        ("SELECT code || '#', w, note FROM k ORDER BY code", "a#|1.25|x; ab#|2.5|NULL; ą#|-3|y"),
+        ("SELECT code FROM k WHERE w = 2.5::real", "ab "),
+        ("SELECT data_type FROM information_schema.columns WHERE table_name = 'm' AND column_name = 'f'", "real"),
+    ]);
+    assert!(show(&db, "EXPLAIN SELECT r FROM m WHERE c = 'żó'").contains("m_c"));
+    db.execute("INSERT INTO k VALUES ('b', 9, 'z')", &[]).unwrap();
+    assert_eq!(code(&db, "INSERT INTO k VALUES ('c', 9, 'z')"), "23505");
     db.check_integrity().unwrap();
 }
 
@@ -1408,7 +1520,7 @@ fn older_file_is_upgraded_by_first_compressed_value() {
     db.reopen();
     db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
     db.db = None;
-    assert_eq!(version(&db.path), 10);
+    assert_eq!(version(&db.path), 11);
     db.reopen();
     assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
     db.check_integrity().unwrap();
@@ -2576,6 +2688,59 @@ fn partial_index_predicates_follow_three_valued_logic() {
 
 /// Losowe zmiany i zapytania na dwóch takich samych tabelach: z indeksami na wyrażeniach
 /// i częściowymi oraz bez indeksów. Wyniki muszą być równe, a indeksy zgodne z wierszami.
+/// `real` i `char(n)` w kluczach i indeksach: te same zmiany i zapytania na tabeli bez indeksów i z nimi.
+#[test]
+fn random_real_and_char_keys_match_plain_table() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE a (id INT PRIMARY KEY, r REAL, c CHAR(3))",
+        "CREATE TABLE b (id INT PRIMARY KEY, r REAL, c CHAR(3))",
+        "CREATE INDEX b_r ON b (r)",
+        "CREATE INDEX b_c ON b (c, r)",
+        "CREATE TABLE k (c CHAR(3) PRIMARY KEY, r REAL)",
+    ]);
+    let reals = ["0.1", "0.5", "-0.0", "1e-40", "'NaN'", "'Infinity'", "'-Infinity'", "1", "2.5", "16777217", "NULL", "0.1::real"];
+    let chars = ["''", "'a'", "'a '", "'ab'", "'ą'", "'b'", "'a'||chr(1)", "NULL", "'abc'"];
+    let bounds = ["0.1", "0.1::real", "'0.1'", "0.5::float8", "1", "0", "'NaN'", "16777216", "2.5::numeric"];
+    let mut r = Rng(0x5eed_f10a7);
+    let mut by_index = 0;
+    for round in 0..2000 {
+        if round % 700 == 699 {
+            db.reopen();
+        }
+        let pick = |r: &mut Rng, list: &[&'static str]| list[r.below(list.len() as u64) as usize];
+        let (id, real, ch) = (r.below(200), pick(&mut r, &reals), pick(&mut r, &chars));
+        let change = match r.below(4) {
+            0 | 1 => format!("INSERT INTO {{t}} VALUES ({id}, {real}, {ch})"),
+            2 => format!("UPDATE {{t}} SET r = {real}, c = {ch} WHERE id % 11 = {}", r.below(11)),
+            _ => format!("DELETE FROM {{t}} WHERE id = {id}"),
+        };
+        assert_eq!(code(&db, &change.replace("{t}", "a")), code(&db, &change.replace("{t}", "b")), "{change}");
+        // klucz główny char(3): 'a' i 'a ' to ten sam klucz
+        let key_change = format!("INSERT INTO k VALUES ({}, {real})", if ch == "NULL" { "'z'" } else { ch });
+        let _ = code(&db, &key_change);
+        let (op, bound) = (pick(&mut r, &["<", "<=", "=", ">=", ">", "<>"]), pick(&mut r, &bounds));
+        let query = match r.below(5) {
+            0 => format!("SELECT id FROM {{t}} WHERE r {op} {bound} ORDER BY id"),
+            1 => format!("SELECT id FROM {{t}} WHERE c {op} {ch} ORDER BY id"),
+            2 => format!("SELECT id FROM {{t}} WHERE c = {ch} AND r {op} {bound} ORDER BY id"),
+            3 => format!("SELECT r, id FROM {{t}} ORDER BY r DESC, id LIMIT {}", 1 + r.below(5)),
+            _ => format!("SELECT c, id FROM {{t}} WHERE c IS NOT NULL ORDER BY c, id LIMIT {}", 1 + r.below(5)),
+        };
+        let (qa, qb) = (query.replace("{t}", "a"), query.replace("{t}", "b"));
+        assert_eq!(show(&db, &qa), show(&db, &qb), "{query}");
+        by_index += usize::from(show(&db, &format!("EXPLAIN {qb}")).contains("Index Scan"));
+        if round % 400 == 0 {
+            db.check_integrity().unwrap();
+            // k: klucz równy dla 'a' i 'a ', kolejność jak porównanie char (bez spacji na końcu)
+            let keys = show(&db, "SELECT c || '#' FROM k ORDER BY c");
+            let by_value = show(&db, "SELECT c || '#' FROM (SELECT c FROM k) s ORDER BY c || ''");
+            assert_eq!(keys, by_value);
+        }
+    }
+    db.check_integrity().unwrap();
+    assert!(by_index > 300, "{by_index}");
+}
+
 #[test]
 fn random_expression_indexes_match_plain_table() {
     let mut db = TempDb::with(&[

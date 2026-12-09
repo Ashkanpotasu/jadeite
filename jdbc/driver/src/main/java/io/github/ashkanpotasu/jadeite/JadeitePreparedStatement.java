@@ -222,7 +222,7 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
 
     @Override
     public void setFloat(int i, float x) throws SQLException {
-        set(i, (double) x);
+        set(i, x); // real (float4), jak w sterowniku PostgreSQL
     }
 
     @Override
@@ -341,7 +341,8 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
                 case Types.TINYINT, Types.SMALLINT -> (short) number(x).intValueExact();
                 case Types.INTEGER -> number(x).intValueExact();
                 case Types.BIGINT -> number(x).longValueExact();
-                case Types.REAL, Types.FLOAT, Types.DOUBLE -> number(x).doubleValue();
+                case Types.REAL -> number(x).floatValue();
+                case Types.FLOAT, Types.DOUBLE -> number(x).doubleValue();
                 case Types.NUMERIC, Types.DECIMAL -> number(x);
                 case Types.CHAR, Types.VARCHAR, Types.LONGVARCHAR, Types.NCHAR, Types.NVARCHAR, Types.LONGNVARCHAR, Types.CLOB, Types.NCLOB ->
                         x instanceof Boolean || x instanceof Number || x instanceof String || x instanceof UUID ? x.toString() : x;

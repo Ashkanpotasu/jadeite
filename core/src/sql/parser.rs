@@ -43,7 +43,7 @@ const NOT_BARE_ALIAS: &[&str] = &[
 
 /// Typy PostgreSQL, których jeszcze nie ma.
 const FUTURE_TYPES: &[&str] = &[
-    "real", "float4", "timetz", "interval", "json", "jsonb", "char", "character", "bpchar", "bit", "varbit", "xml", "money", "inet", "cidr", "oid", "name", "nchar", "national",
+    "timetz", "interval", "bit", "varbit", "xml", "money", "inet", "cidr", "oid", "name", "nchar", "national",
 ];
 
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
@@ -377,12 +377,13 @@ impl<'a> Parser<'a> {
             "integer" | "int" | "int4" => DataType::Integer,
             "bigint" | "int8" => DataType::BigInt,
             "float8" => DataType::Double,
+            "real" | "float4" => DataType::Real,
             "double" => {
                 self.expect_kw("precision")?;
                 DataType::Double
             }
             "float" => match self.type_length()? {
-                Some((1..=24, _)) => return Err(sql_err_at("0A000", "type \"real\" is not supported yet", pos)),
+                Some((1..=24, _)) => DataType::Real,
                 None | Some((25..=53, _)) => DataType::Double,
                 Some((0, p)) => return Err(sql_err_at("22023", "precision for type float must be at least 1 bit", p)),
                 Some((_, p)) => {
@@ -412,6 +413,9 @@ impl<'a> Parser<'a> {
             "bytea" => DataType::Bytea,
             "varchar" => self.varchar()?,
             "character" | "char" if self.eat_kw("varying") => self.varchar()?,
+            // `char` bez długości to `char(1)`, `bpchar` bez długości – bez limitu (jak w PostgreSQL)
+            "character" | "char" | "nchar" => self.char_type(Some(1))?,
+            "bpchar" => self.char_type(None)?,
             w if FUTURE_TYPES.contains(&w) => {
                 return Err(sql_err_at("0A000", format!("type \"{w}\" is not supported yet"), pos));
             }
@@ -479,6 +483,15 @@ impl<'a> Parser<'a> {
         let n = format!("{}{n}", if neg { "-" } else { "" }).parse().map_err(|_| self.unexpected())?;
         self.advance();
         Ok(n)
+    }
+
+    fn char_type(&mut self, default: Option<u32>) -> Result<DataType> {
+        match self.type_length()? {
+            None => Ok(DataType::Char(default)),
+            Some((0, p)) => Err(sql_err_at("22023", "length for type char must be at least 1", p)),
+            Some((n @ 1..=10_485_760, _)) => Ok(DataType::Char(Some(n))),
+            Some((_, p)) => Err(sql_err_at("22023", "length for type char cannot exceed 10485760", p)),
+        }
     }
 
     fn varchar(&mut self) -> Result<DataType> {

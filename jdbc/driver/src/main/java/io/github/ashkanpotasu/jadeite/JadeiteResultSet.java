@@ -355,6 +355,7 @@ final class JadeiteResultSet implements ResultSet {
             case Short _, Integer _, Long _ -> true;
             case BigDecimal d -> d.signum() == 0 || d.stripTrailingZeros().scale() <= 0;
             case Double d -> d == Math.rint(d);
+            case Float f -> f == Math.rint(f);
             default -> false;
         };
     }
@@ -373,6 +374,7 @@ final class JadeiteResultSet implements ResultSet {
             case Boolean b -> d = b ? BigDecimal.ONE : BigDecimal.ZERO;
             case BigDecimal n -> d = n;
             case Double n when Double.isFinite(n) -> d = BigDecimal.valueOf(n);
+            case Float n when Float.isFinite(n) -> d = new BigDecimal(Float.toString(n));
             case String s -> {
                 try {
                     d = new BigDecimal(s.strip());
@@ -414,6 +416,8 @@ final class JadeiteResultSet implements ResultSet {
         Object v = value(i);
         return switch (v) {
             case null -> 0;
+            // real jak w sterowniku PostgreSQL (tekst z serwera): 0.1::real daje 0.1, a nie 0.10000000149011612
+            case Float f -> Double.parseDouble(Float.toString(f));
             case Number n -> n.doubleValue();
             case Boolean b -> b ? 1 : 0;
             case String s -> {
@@ -442,6 +446,7 @@ final class JadeiteResultSet implements ResultSet {
             case Integer n -> BigDecimal.valueOf(n);
             case Long n -> BigDecimal.valueOf(n);
             case Double d when Double.isFinite(d) -> new BigDecimal(Double.toString(d));
+            case Float f when Float.isFinite(f) -> new BigDecimal(Float.toString(f));
             case Boolean b -> b ? BigDecimal.ONE : BigDecimal.ZERO;
             case String s -> {
                 try {

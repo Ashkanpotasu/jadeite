@@ -37,9 +37,10 @@ final class Wire {
 
     // rodzaje kolumn (typy SQL) – kolejność jak w ffi/src/wire.rs
     static final int BOOLEAN = 0, SMALLINT = 1, INTEGER = 2, BIGINT = 3, DOUBLE = 4, TEXT = 5, VARCHAR = 6, BYTEA = 7,
-            NUMERIC = 8, DATE = 9, TIME = 10, TIMESTAMP = 11, TIMESTAMPTZ = 12, UUID_TYPE = 13, JSON = 14, JSONB = 15;
+            NUMERIC = 8, DATE = 9, TIME = 10, TIMESTAMP = 11, TIMESTAMPTZ = 12, UUID_TYPE = 13, JSON = 14, JSONB = 15, REAL = 16,
+            CHAR = 17;
 
-    /** Kolumna wyniku. {@code length} – limit VARCHAR (0 = brak), {@code precision}/{@code scale} – NUMERIC (-1 = brak), czasy: cyfry ułamka. */
+    /** Kolumna wyniku. {@code length} – limit VARCHAR i CHAR (0 = brak), {@code precision}/{@code scale} – NUMERIC (-1 = brak), czasy: cyfry ułamka. */
     record Column(String name, int kind, int length, int precision, int scale) {}
 
     // ---- zapis (parametry, ustawienia) ----
@@ -120,7 +121,7 @@ final class Wire {
                 case Short s -> u8(2).u16(s);
                 case Integer i -> u8(3).u32(i);
                 case Long l -> u8(4).u64(l);
-                case Float f -> u8(5).u64(Double.doubleToRawLongBits(f.doubleValue()));
+                case Float f -> u8(16).u32(Float.floatToRawIntBits(f)); // real, jak setFloat w sterowniku PostgreSQL
                 case Double d -> u8(5).u64(Double.doubleToRawLongBits(d));
                 case BigDecimal d -> u8(8).str(d.toPlainString());
                 case BigInteger i -> u8(8).str(i.toString());
@@ -199,7 +200,7 @@ final class Wire {
             String name = readString();
             int kind = readByte();
             return switch (kind) {
-                case VARCHAR -> new Column(name, kind, b.getInt(), -1, -1);
+                case VARCHAR, CHAR -> new Column(name, kind, b.getInt(), -1, -1);
                 case NUMERIC -> {
                     int p = b.getShort() & 0xffff, s = b.getShort() & 0xffff;
                     yield p == 0xffff ? new Column(name, kind, 0, -1, -1) : new Column(name, kind, 0, p, s);
@@ -236,6 +237,8 @@ final class Wire {
                     yield OffsetDateTime.ofInstant(Instant.ofEpochSecond(Math.floorDiv(us, 1_000_000L), Math.floorMod(us, 1_000_000L) * 1000), ZoneOffset.UTC);
                 }
                 case 13 -> new UUID(Long.reverseBytes(b.getLong()), Long.reverseBytes(b.getLong()));
+                case 16 -> b.getFloat();
+                case 17 -> readString(); // char(n): ze spacjami dopełnienia, jak w sterowniku PostgreSQL
                 default -> throw new IllegalStateException("unknown value type from the native library");
             };
         }
@@ -289,6 +292,7 @@ final class Wire {
             case String s -> s;
             case Boolean b -> b ? "t" : "f"; // jak sterownik PostgreSQL (tekst z serwera)
             case Double d -> doubleText(d);
+            case Float f -> floatText(f);
             case BigDecimal d -> d.toPlainString();
             case byte[] b -> "\\x" + HexFormat.of().formatHex(b);
             case LocalDate d -> dateText(d);
@@ -318,6 +322,16 @@ final class Wire {
 
     /** Najkrótszy zapis, który wraca do tej samej liczby; wykładnik poza -4..14 (jak {@code float8out}). */
     static String doubleText(double d) {
+        return floatingText(d, Double.toString(Math.abs(d)), 15, s -> Double.parseDouble(s) == Math.abs(d));
+    }
+
+    /** To samo dla {@code real}: cyfry najkrótsze dla {@code float}, wykładnik poza -4..5 (jak {@code float4out}). */
+    static String floatText(float f) {
+        return floatingText(f, Float.toString(Math.abs(f)), 6, s -> Float.parseFloat(s) == Math.abs(f));
+    }
+
+    /** {@code shortest} – najkrótsze cyfry z {@code Double/Float.toString}, {@code backToSame} – czy tekst wraca do liczby. */
+    private static String floatingText(double d, String shortest, int maxExp, java.util.function.Predicate<String> backToSame) {
         if (Double.isNaN(d)) {
             return "NaN";
         }
@@ -327,19 +341,19 @@ final class Wire {
         if (d == 0) {
             return 1 / d < 0 ? "-0" : "0";
         }
-        // Double.toString daje najkrótsze cyfry (od Javy 19); przerabiamy je na układ PostgreSQL
-        BigDecimal exact = new BigDecimal(Double.toString(Math.abs(d))).stripTrailingZeros();
+        // toString daje najkrótsze cyfry (od Javy 19); przerabiamy je na układ PostgreSQL
+        BigDecimal exact = new BigDecimal(shortest).stripTrailingZeros();
         if (exact.precision() == 2) {
-            // Double.toString daje co najmniej 2 cyfry (4.9E-324), a czasem wystarcza jedna (5e-324)
+            // toString daje co najmniej 2 cyfry (4.9E-324), a czasem wystarcza jedna (5e-324)
             BigDecimal one = exact.round(new java.math.MathContext(1, java.math.RoundingMode.HALF_EVEN));
-            if (Double.parseDouble(one.toString()) == Math.abs(d)) {
+            if (backToSame.test(one.toString())) {
                 exact = one.stripTrailingZeros();
             }
         }
         String digits = exact.unscaledValue().toString();
         int exp = digits.length() - exact.scale() - 1; // wykładnik pierwszej cyfry
         StringBuilder out = new StringBuilder(d < 0 ? "-" : "");
-        if (exp < -4 || exp >= 15) {
+        if (exp < -4 || exp >= maxExp) {
             out.append(digits.charAt(0));
             if (digits.length() > 1) {
                 out.append('.').append(digits, 1, digits.length());

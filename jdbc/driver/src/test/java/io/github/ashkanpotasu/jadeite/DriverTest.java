@@ -295,6 +295,56 @@ class DriverTest {
 
     /** Losowe liczby (wzorce bitów, deterministycznie): tekst z Javy = tekst z rdzenia. */
     @Test
+    void realAndCharFollowThePostgresDriver() throws SQLException {
+        try (Connection c = open()) {
+            exec(c, "CREATE TABLE rc (id INT PRIMARY KEY, r REAL, f FLOAT(10), ch CHAR(4), b BPCHAR)");
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO rc VALUES (?, ?, ?, ?, ?)")) {
+                p.setInt(1, 1);
+                p.setFloat(2, 0.1f); // setFloat wysyła real – bez przejścia przez double
+                p.setObject(3, 1234567, Types.REAL);
+                p.setString(4, "ab");
+                p.setString(5, "x  ");
+                p.executeUpdate();
+            }
+            try (Statement s = c.createStatement();
+                 ResultSet rs = s.executeQuery("SELECT r, f, ch, b, r = 0.1::real, ch = 'ab' FROM rc")) {
+                assertTrue(rs.next());
+                assertEquals(0.1f, rs.getObject(1));
+                assertEquals(0.1f, rs.getFloat(1));
+                assertEquals(0.1, rs.getDouble(1)); // jak tekst z serwera w sterowniku PostgreSQL
+                assertEquals(new BigDecimal("0.1"), rs.getBigDecimal(1));
+                assertEquals("0.1", rs.getString(1));
+                assertEquals("1.234567e+06", rs.getString(2));
+                assertEquals(1234567, rs.getInt(2));
+                assertEquals("ab  ", rs.getString(3)); // char(n) ze spacjami, jak w sterowniku PostgreSQL
+                assertEquals("ab  ", rs.getObject(3));
+                assertEquals("x  ", rs.getString(4));
+                assertTrue(rs.getBoolean(5));
+                assertTrue(rs.getBoolean(6));
+                ResultSetMetaData md = rs.getMetaData();
+                assertEquals(List.of(Types.REAL, Types.REAL, Types.CHAR, Types.CHAR),
+                        List.of(md.getColumnType(1), md.getColumnType(2), md.getColumnType(3), md.getColumnType(4)));
+                assertEquals(List.of("float4", "bpchar", "java.lang.Float", "java.lang.String"),
+                        List.of(md.getColumnTypeName(1), md.getColumnTypeName(3), md.getColumnClassName(1), md.getColumnClassName(3)));
+                assertEquals(4, md.getPrecision(3));
+            }
+            DatabaseMetaData m = c.getMetaData();
+            assertEquals(List.of("id|4|int4|10", "r|7|float4|8", "f|7|float4|8", "ch|1|bpchar|4", "b|1|bpchar|2147483647"),
+                    rows(m.getColumns(null, null, "rc", null), "COLUMN_NAME", "DATA_TYPE", "TYPE_NAME", "COLUMN_SIZE"));
+            List<String> types = rows(m.getTypeInfo(), "TYPE_NAME", "DATA_TYPE");
+            assertTrue(types.contains("float4|7") && types.contains("bpchar|1"), types.toString());
+            // parametr float w zapytaniu to real: porównanie z kolumną real jest dokładne
+            try (PreparedStatement p = c.prepareStatement("SELECT id FROM rc WHERE r = ?")) {
+                p.setFloat(1, 0.1f);
+                try (ResultSet rs = p.executeQuery()) {
+                    assertTrue(rs.next());
+                }
+            }
+            assertEquals("22001", assertThrows(SQLException.class, () -> exec(c, "INSERT INTO rc VALUES (2, 1, 1, 'abcde', 'x')")).getSQLState());
+        }
+    }
+
+    @Test
     void randomDoublesFormatLikeTheDatabase() throws SQLException {
         long x = 0x9E3779B97F4A7C15L;
         try (Connection c = open(); PreparedStatement p = c.prepareStatement("SELECT ?, ?::text")) {
