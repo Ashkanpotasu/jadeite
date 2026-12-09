@@ -399,6 +399,7 @@ impl<'a> Parser<'a> {
             "jsonb" => DataType::Jsonb,
             "tsvector" => DataType::TsVector,
             "tsquery" => DataType::TsQuery,
+            "regconfig" => DataType::RegConfig,
             "date" => DataType::Date,
             "interval" => {
                 let p = if self.is_op("(") { Some(self.precision()?) } else { None };
@@ -1705,7 +1706,7 @@ impl<'a> Parser<'a> {
         Some(match self.peek() {
             Tok::Op(o) => match *o {
                 "=" | "<>" | "<" | "<=" | ">" | ">=" => bp::CMP,
-                "||" | "->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "?" | "?|" | "?&" | "#-" => bp::OTHER,
+                "||" | "->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "?" | "?|" | "?&" | "#-" | "@@" | "&&" | "<->" | "&" | "|" | "#" | "<<" | ">>" => bp::OTHER,
                 "+" | "-" => bp::ADD,
                 "*" | "/" | "%" => bp::MUL,
                 _ => return None,
@@ -1740,6 +1741,12 @@ impl<'a> Parser<'a> {
                 },
                 e => (Expr::Neg(bx(e), pos), h + 1),
             });
+        }
+        if self.eat_op("!!") {
+            // `!! zapytanie` = tsquery_not (jak każdy operator przedrostkowy PostgreSQL: moc operatora ogólnego)
+            let (e, h) = self.expr_bp(bp::OTHER)?;
+            let call = Expr::Call { name: "tsquery_not".into(), args: vec![e], star: false, distinct: false, pos };
+            return Ok((call, h + 1));
         }
         if self.eat_op("+") {
             let (e, h) = self.expr_bp(bp::NEG)?;
@@ -1806,6 +1813,14 @@ impl<'a> Parser<'a> {
                     Tok::Op("?|") => BinOp::ExistsAny,
                     Tok::Op("?&") => BinOp::ExistsAll,
                     Tok::Op("#-") => BinOp::DeletePath,
+                    Tok::Op("@@") => BinOp::Match,
+                    Tok::Op("&&") => BinOp::TsAnd,
+                    Tok::Op("<->") => BinOp::Phrase,
+                    Tok::Op("&") => BinOp::BitAnd,
+                    Tok::Op("|") => BinOp::BitOr,
+                    Tok::Op("#") => BinOp::BitXor,
+                    Tok::Op("<<") => BinOp::ShiftLeft,
+                    Tok::Op(">>") => BinOp::ShiftRight,
                     Tok::Word(w) => return Err(self.unsupported(&w.to_uppercase())),
                     _ => return Err(self.unexpected()),
                 };

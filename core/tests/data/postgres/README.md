@@ -11,3 +11,7 @@ z tym, co dał PostgreSQL – zapisanym obok w `*.expected`.
 Po zmianie pliku `.sql`: wypchnąć zmianę, w zadaniu `postgres` pobrać artefakt `postgres-expected` (`gh run download -n
 postgres-expected -D core/tests/data/postgres`) i zatwierdzić nowy `.expected`. Zadanie kończy się błędem, gdy zapisany
 `.expected` różni się od wyniku PostgreSQL – tak wychodzi też zmiana zachowania w nowej wersji PostgreSQL.
+
+`*.differences` – świadome różnice: `wyrażenie<TAB>wynik w Jadeite`, linie `#` to komentarze (każda różnica z powodem).
+Test sprawdza, że wyrażenie jest w `.sql`, że Jadeite daje zapisany wynik i że ten wynik **różni się** od PostgreSQL
+(różnica, która zniknęła, też jest błędem – trzeba ją usunąć z listy).

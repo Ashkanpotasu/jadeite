@@ -79,6 +79,16 @@ pub enum BinOp {
     ExistsAny,
     ExistsAll,
     DeletePath,
+    /// Pełny tekst: `@@`, `&&` (AND zapytań), `<->` (fraza)
+    Match,
+    TsAnd,
+    Phrase,
+    /// Bitowe na liczbach całkowitych: `&`, `|`, `#`, `<<`, `>>`
+    BitAnd,
+    BitOr,
+    BitXor,
+    ShiftLeft,
+    ShiftRight,
 }
 
 impl BinOp {
@@ -106,6 +116,14 @@ impl BinOp {
             BinOp::ExistsAny => "?|",
             BinOp::ExistsAll => "?&",
             BinOp::DeletePath => "#-",
+            BinOp::Match => "@@",
+            BinOp::TsAnd => "&&",
+            BinOp::Phrase => "<->",
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "#",
+            BinOp::ShiftLeft => "<<",
+            BinOp::ShiftRight => ">>",
         }
     }
 }

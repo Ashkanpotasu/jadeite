@@ -26,6 +26,16 @@ fn result(db: &Db, expr: &str) -> String {
     }
 }
 
+/// Świadome różnice (`*.differences`): `wyrażenie<TAB>wynik w Jadeite`, linie `#` to opis powodu.
+fn differences(sql: &Path) -> Vec<(String, String)> {
+    let Ok(text) = std::fs::read_to_string(sql.with_extension("differences")) else { return Vec::new() };
+    text.lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(e, r)| (e.to_string(), r.to_string()))
+        .collect()
+}
+
 /// Wyrażenia z pliku `.sql` (bez pustych linii i komentarzy).
 fn expressions(sql: &Path) -> Vec<String> {
     std::fs::read_to_string(sql)
@@ -66,10 +76,21 @@ fn results_match_postgres() {
             sql.display(),
             expected.display()
         );
+        let known = differences(&sql);
+        for (e, _) in &known {
+            assert!(stored.contains(&e.as_str()), "{}: różnica dla wyrażenia spoza pliku: {e}", sql.display());
+        }
         for (expr, want) in pairs {
             checked += 1;
             let got = result(&db, expr);
-            if got != want {
+            let ours = known.iter().find(|k| k.0 == expr).map(|k| k.1.as_str());
+            if let Some(ours) = ours {
+                // różnica zapisana świadomie; gdy PostgreSQL zacznie dawać to samo, wpis jest zbędny
+                assert_ne!(ours, want, "{expr}: wpis w .differences zgodny z PostgreSQL – usuń go");
+                if got != ours {
+                    failures.push(format!("{expr}\n    zapisana różnica: {ours}\n    Jadeite:          {got}"));
+                }
+            } else if got != want {
                 failures.push(format!("{expr}\n    PostgreSQL: {want}\n    Jadeite:    {got}"));
             }
         }

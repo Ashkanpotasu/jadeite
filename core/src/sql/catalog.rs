@@ -335,6 +335,8 @@ fn encode_table(t: &Table) -> Vec<u8> {
             DataType::Jsonb => (16, 0),
             DataType::TsVector => (20, 0),
             DataType::TsQuery => (21, 0),
+            // `ddl::storable` nie wpuszcza go do tabeli
+            DataType::RegConfig => (6, 0),
             DataType::Real => (17, 0),
             DataType::Char(n) => (18, n.unwrap_or(0)),
             // pola << 8 | dokładność + 1 (0 = bez dokładności)

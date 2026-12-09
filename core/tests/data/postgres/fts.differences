@@ -1,0 +1,4 @@
+# Świadome różnice wobec PostgreSQL: wyrażenie<TAB>wynik w Jadeite. Każda z powodem.
+
+# Jadeite nie ma jeszcze typu tablicowego, więc funkcja zwracająca text[] daje czytelny błąd zamiast wyniku.
+tsvector_to_array('b:1 a:2'::tsvector)	ERROR 0A000

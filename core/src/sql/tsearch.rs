@@ -122,26 +122,12 @@ impl TsVector {
         Ok(TsVector(out.into()))
     }
 
-    /// Słowa już posortowane, bez powtórzeń i z uporządkowanymi pozycjami (wynik działań na `tsvector`).
-    pub(crate) fn from_sorted(words: Vec<Lexeme>) -> TsVector {
-        debug_assert!(words.windows(2).all(|w| w[0].word < w[1].word));
-        TsVector(words.into())
-    }
 
     pub(crate) fn lexemes(&self) -> &[Lexeme] {
         &self.0
     }
 
-    /// Słowo o danym tekście (wyszukiwanie binarne).
-    pub(crate) fn find(&self, word: &str) -> Option<&Lexeme> {
-        self.0.binary_search_by(|l| (*l.word).cmp(word)).ok().map(|i| &self.0[i])
-    }
 
-    /// Słowa zaczynające się od `prefix` (zapytanie `słowo:*`).
-    pub(crate) fn with_prefix<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a Lexeme> + 'a {
-        let start = self.0.partition_point(|l| *l.word < *prefix);
-        self.0[start..].iter().take_while(move |l| l.word.starts_with(prefix))
-    }
 
     /// Postać binarna (w wierszu i w kluczu): `[n varint]`, każde słowo `[długość varint][UTF-8][liczba pozycji varint]
     /// [pozycje u16 LE]`. Porównanie tych bajtów to kolejność `tsvector` w Jadeite.
@@ -503,12 +489,9 @@ pub struct TsQuery(Option<Arc<Node>>);
 impl TsQuery {
     /// Czyta `tsquery` z tekstu (składnia jak w PostgreSQL; błąd: `42601`).
     pub fn parse(text: &str) -> Result<TsQuery> {
-        parse_query(text, Mode::Query, &mut |o| Ok(Some(Node::Word(o))))
+        parse_query(text, Mode::Query, &mut |o| Ok(Part::node(Node::Word(o))))
     }
 
-    pub(crate) fn empty() -> TsQuery {
-        TsQuery(None)
-    }
 
     pub(crate) fn new(root: Option<Node>) -> Result<TsQuery> {
         if root.as_ref().is_some_and(|n| n.depth() > MAX_DEPTH) {
@@ -795,7 +778,8 @@ impl<'a> Scanner<'a> {
 }
 
 /// Słowo zapytania po przejściu przez `operand`: `Some` = węzeł, `None` = stop-słowo (do usunięcia z drzewa).
-pub(crate) type OperandFn<'a> = dyn FnMut(Operand) -> Result<Option<Node>> + 'a;
+/// Zamienia słowo zapytania na część drzewa (słownik może dać kilka leksemów albo samo stop-słowo).
+pub(crate) type OperandFn<'a> = dyn FnMut(Operand) -> Result<Part> + 'a;
 
 /// Zapytanie z tekstu w składni `tsquery` (`to_tsquery`, `::tsquery`); `operand` zamienia słowa (np. przez słownik).
 pub(crate) fn parse_query(text: &str, mode: Mode, operand: &mut OperandFn<'_>) -> Result<TsQuery> {
@@ -852,6 +836,85 @@ impl Part {
     }
 }
 
+/// Dołącza część do łańcucha (pierwsza część zaczyna łańcuch).
+pub(crate) fn chain(op: Op, acc: Option<Part>, p: Part) -> Part {
+    match acc {
+        None => p,
+        Some(acc) => Part::join(op, acc, p),
+    }
+}
+
+/// Znaki operatorów `tsquery`; w `websearch_to_tsquery` pomijane.
+fn is_web_ignored(c: char) -> bool {
+    matches!(c, '!' | '&' | '|' | '(' | ')' | '<')
+}
+
+/// Zapytanie w składni wyszukiwarki (`websearch_to_tsquery`): słowa łączy AND, `"..."` to fraza, `-` przed słowem
+/// to NOT, `or` między słowami to OR; inne operatory są pomijane, a błędów składni nie ma. `operand` zamienia tekst
+/// słowa na część drzewa.
+pub(crate) fn parse_web(text: &str, operand: &mut dyn FnMut(&str) -> Result<Part>) -> Result<TsQuery> {
+    let mut sc = Scanner::new(text, Mode::Web);
+    let (mut any, mut group): (Option<Part>, Option<Part>) = (None, None);
+    let mut negate = false;
+    let word_end = |c: char| c.is_whitespace() || c == '"' || is_web_ignored(c);
+    while let Some(c) = sc.peek() {
+        if c.is_whitespace() || is_web_ignored(c) {
+            sc.bump();
+            continue;
+        }
+        if c == '-' {
+            sc.bump();
+            negate = sc.peek().is_some_and(|c| !c.is_whitespace());
+            continue;
+        }
+        let part = if c == '"' {
+            sc.bump();
+            let mut phrase: Option<Part> = None;
+            loop {
+                match sc.peek() {
+                    None => break,
+                    Some('"') => {
+                        sc.bump();
+                        break;
+                    }
+                    Some(c) if word_end(c) => sc.bump(),
+                    Some(_) => {
+                        let start = sc.at;
+                        while sc.peek().is_some_and(|c| !word_end(c)) {
+                            sc.bump();
+                        }
+                        let p = operand(&text[start..sc.at])?;
+                        phrase = Some(chain(Op::Phrase(1), phrase, p));
+                    }
+                }
+            }
+            match phrase {
+                Some(p) => p,
+                None => continue,
+            }
+        } else {
+            let start = sc.at;
+            while sc.peek().is_some_and(|c| !word_end(c)) {
+                sc.bump();
+            }
+            let word = &text[start..sc.at];
+            // `or` po słowie to operator; na początku albo po innym `or` – zwykłe słowo
+            if word.eq_ignore_ascii_case("or") && group.is_some() {
+                any = Some(chain(Op::Or, any, group.take().unwrap_or_else(Part::stop)));
+                negate = false;
+                continue;
+            }
+            operand(word)?
+        };
+        let part = if std::mem::take(&mut negate) { part.not() } else { part };
+        group = Some(chain(Op::And, group, part));
+    }
+    if let Some(g) = group {
+        any = Some(chain(Op::Or, any, g));
+    }
+    TsQuery::new(any.and_then(|p| p.node))
+}
+
 /// Najgłębsze zagnieżdżenie nawiasów i `!` razem (drzewo zostaje niższe niż [`MAX_DEPTH`]).
 const MAX_NESTING: usize = 200;
 
@@ -899,10 +962,7 @@ fn level(sc: &mut Scanner<'_>, operand: &mut OperandFn<'_>, first: &mut bool, ne
                     if word.len() > MAX_LEXEME {
                         return Err(sql_err("54000", format!("word is too long in tsquery: \"{}\"", sc.text)));
                     }
-                    out.push(match operand(Operand { word: word.into(), weights, prefix })? {
-                        Some(n) => Part::node(n),
-                        None => Part::stop(),
-                    });
+                    out.push(operand(Operand { word: word.into(), weights, prefix })?);
                     waiting_operand = false;
                 }
             }

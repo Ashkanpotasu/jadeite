@@ -25,9 +25,12 @@ mod plan;
 mod run;
 mod sets;
 mod system;
-// Wyszukiwanie, ranking i parser tekstu (reszta 8c1) użyją pomocników, które dziś czekają nieużywane – usunąć `allow` po ich dodaniu.
-#[allow(dead_code)]
 mod tsearch;
+mod tsconfig;
+mod tsfn;
+mod tsheadline;
+mod tsmatch;
+mod tsparse;
 mod types;
 mod window;
 

@@ -16,6 +16,7 @@ use super::datetime::{self, DAY};
 use super::func::{self, Call};
 use super::interval::{self, Interval, IntervalFields};
 use super::jsonfn::{self, JsonCall};
+use super::tsfn::{self, TsCall};
 use super::sets::Ctes;
 use super::window::Window;
 use super::types::{DataType, Value, can_cast, cast, compare, float_overflow, int_value, out_of_range, parse_text, real};
@@ -65,6 +66,8 @@ pub enum Bound {
     Json(Box<JsonCall>),
     /// Funkcja skalarna z `func` (tekst, liczby, daty).
     Call(Box<Call>),
+    /// Funkcja lub operator wyszukiwania pełnotekstowego.
+    Ts(Box<TsCall>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -180,6 +183,7 @@ impl Bound {
             },
             Bound::Json(c) => c.args.iter_mut().collect(),
             Bound::Call(c) => c.args.iter_mut().collect(),
+            Bound::Ts(c) => c.args.iter_mut().collect(),
         }
     }
 
@@ -202,7 +206,7 @@ impl Bound {
 
     /// Wynik zależy tylko od argumentów (IMMUTABLE w PostgreSQL) – warunek użycia w indeksie.
     pub fn is_immutable(&self) -> bool {
-        !self.is_volatile() && !self.any(&|e| matches!(e, Bound::Call(c) if c.stable))
+        !self.is_volatile() && !self.any(&|e| matches!(e, Bound::Call(c) if c.stable) || matches!(e, Bound::Ts(c) if c.stable))
     }
 
     /// Każde policzenie może dać inny wynik, więc nie wolno zmieniać, ile razy się liczy.
@@ -681,6 +685,9 @@ impl<'a> Binder<'a> {
             return Err(sql_err("0A000", format!("set-returning function {name} is supported only in FROM")));
         }
         let mut bound = args.iter().map(|a| self.bind(a)).collect::<Result<Vec<_>>>()?;
+        if tsfn::handles(name, &bound) {
+            return tsfn::bind_call(name, bound);
+        }
         let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
         let missing = format!("function {name}({}) does not exist or is not supported", types.join(", "));
         let missing = || sql_err("42883", missing.clone());
@@ -1090,6 +1097,27 @@ pub fn output(e: Typed) -> Result<(Bound, DataType)> {
     }
 }
 
+/// `&`, `|`, `#`, `<<`, `>>` na liczbach całkowitych. Osobna funkcja, żeby nie powiększać `binary` (wiązane przy każdym INSERT/UPDATE).
+#[inline(never)]
+fn bitwise(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
+    let types = (l.1, r.1);
+    let missing = || no_operator(op.symbol(), types.0, types.1);
+    // jak w PostgreSQL: typ szerszego argumentu, przy przesunięciu – typ lewego (prawy to int4)
+    let shift = matches!(op, BinOp::ShiftLeft | BinOp::ShiftRight);
+    let (l, r) = if shift { (coerce(l, DataType::Integer)?, coerce(r, DataType::Integer)?) } else { unify(l, r)? };
+    let (Ty::Is(a), Ty::Is(b)) = (l.1, r.1) else { return Err(missing()) };
+    if !a.is_int() || !b.is_int() || (shift && b == DataType::BigInt) {
+        return Err(missing());
+    }
+    let t = match (a, b) {
+        _ if shift => a,
+        (DataType::BigInt, _) | (_, DataType::BigInt) => DataType::BigInt,
+        (DataType::Integer, _) | (_, DataType::Integer) => DataType::Integer,
+        _ => DataType::SmallInt,
+    };
+    Ok((Bound::Math(op, t, Box::new(l.0), Box::new(r.0)), Ty::Is(t)))
+}
+
 fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     let types = (l.1, r.1);
     let missing = || no_operator(op.symbol(), types.0, types.1);
@@ -1106,6 +1134,9 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
         | BinOp::ExistsAll
         | BinOp::DeletePath => jsonfn::bind_op(op, l, r),
         BinOp::Concat if jsonfn::is_concat(l.1, r.1) => jsonfn::bind_op(op, l, r),
+        BinOp::Match | BinOp::TsAnd | BinOp::Phrase => tsfn::bind_op(op, l, r),
+        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::ShiftLeft | BinOp::ShiftRight => bitwise(op, l, r),
+        BinOp::Concat if tsfn::is_concat(l.1, r.1) => tsfn::bind_op(op, l, r),
         BinOp::Sub if l.1 == jsonb => jsonfn::bind_op(op, l, r),
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             let (l, r) = comparable(op.symbol(), l, r)?;
@@ -1396,6 +1427,7 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
         Bound::RandomUuid => Cow::Owned(Value::Uuid(random_uuid()?)),
         Bound::Json(c) => Cow::Owned(jsonfn::eval_json(c, row, cx)?),
         Bound::Call(c) => Cow::Owned(func::eval_call(c, row, cx)?),
+        Bound::Ts(c) => Cow::Owned(tsfn::eval_ts(c, row, cx)?),
         _ => unreachable!("handled in eval"),
     })
 }
@@ -1517,11 +1549,28 @@ fn int_math(op: BinOp, t: DataType, a: i64, b: i64) -> Result<Value> {
     if b == 0 && matches!(op, BinOp::Div | BinOp::Mod) {
         return Err(sql_err("22012", "division by zero"));
     }
+    // przesunięcie w szerokości typu, z ilością branej modulo liczba bitów (jak `<<` w C na x86)
+    let shift = |left: bool| -> i64 {
+        let n = b as u32;
+        match t {
+            DataType::SmallInt if left => i64::from((a as i16).wrapping_shl(n)),
+            DataType::SmallInt => i64::from((a as i16).wrapping_shr(n)),
+            DataType::Integer if left => i64::from((a as i32).wrapping_shl(n)),
+            DataType::Integer => i64::from((a as i32).wrapping_shr(n)),
+            _ if left => a.wrapping_shl(n),
+            _ => a.wrapping_shr(n),
+        }
+    };
     let r = match op {
         BinOp::Add => a.checked_add(b),
         BinOp::Sub => a.checked_sub(b),
         BinOp::Mul => a.checked_mul(b),
         BinOp::Div => a.checked_div(b),
+        BinOp::BitAnd => Some(a & b),
+        BinOp::BitOr => Some(a | b),
+        BinOp::BitXor => Some(a ^ b),
+        BinOp::ShiftLeft => Some(shift(true)),
+        BinOp::ShiftRight => Some(shift(false)),
         _ => Some(a.wrapping_rem(b)), // MIN % -1 = 0
     };
     int_value(r.ok_or_else(|| out_of_range(t))?, t)

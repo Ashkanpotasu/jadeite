@@ -50,6 +50,9 @@ pub enum DataType {
     TsVector,
     /// Zapytanie pełnotekstowe (`'fat' & 'rat'`).
     TsQuery,
+    /// Konfiguracja wyszukiwania pełnotekstowego (`'english'::regconfig`); wartość to `Value::Text` z nazwą.
+    /// Tylko w wyrażeniach – nie może być typem kolumny.
+    RegConfig,
 }
 
 impl fmt::Display for DataType {
@@ -101,6 +104,7 @@ impl DataType {
             DataType::Interval(..) => "interval",
             DataType::TsVector => "tsvector",
             DataType::TsQuery => "tsquery",
+            DataType::RegConfig => "regconfig",
         }
     }
 
@@ -128,6 +132,7 @@ impl DataType {
             DataType::Interval(..) => "interval",
             DataType::TsVector => "tsvector",
             DataType::TsQuery => "tsquery",
+            DataType::RegConfig => "regconfig",
         }
     }
 
@@ -547,6 +552,7 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         DataType::Interval(fields, p) => Ok(Value::Interval(interval::parse(s, fields)?.fit(fields, p)?)),
         DataType::TsVector => TsVector::parse(s).map(Value::TsVector),
         DataType::TsQuery => TsQuery::parse(s).map(Value::TsQuery),
+        DataType::RegConfig => super::tsconfig::Config::lookup(s).map(|c| Value::Text(c.name().into())),
     }
 }
 

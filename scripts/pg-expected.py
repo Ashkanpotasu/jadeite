@@ -18,10 +18,14 @@ def run(psql, expr):
         psql + ["-X", "-A", "-t", "-q", "-v", "VERBOSITY=sqlstate", "-P", "null=<NULL>", "-c", "SELECT " + expr],
         capture_output=True, text=True,
     )
-    if p.returncode != 0 or p.stderr.strip():
-        # psql z VERBOSITY=sqlstate pisze „ERROR:  22023”
-        words = p.stderr.split()
-        code = words[1] if len(words) > 1 and words[0] == "ERROR:" else "?"
+    if p.returncode != 0:
+        # psql z VERBOSITY=sqlstate pisze „ERROR:  22023”; wcześniejsze linie to ostrzeżenia (NOTICE), nie błąd –
+        # np. puste zapytanie tekstowe daje NOTICE i zwykły wynik
+        code = "?"
+        for line in p.stderr.splitlines():
+            words = line.split()
+            if len(words) > 1 and words[0] == "ERROR:":
+                code = words[1]
         return "ERROR " + code
     out = p.stdout
     if out.endswith("\n"):

@@ -55,7 +55,7 @@ nowoczesnej bazy plikowej. Główne zastosowanie: **aplikacje Java**.
 | Typ obciążenia     | **OLTP** (aplikacje: dużo małych odczytów/zapisów), docelowo hybryda z naciskiem na OLTP                                                                                                                                                                                                                                                                                  |
 | Rozszerzenie pliku | `.jdt`                                                                                                                                                                                                                                                                                                                                                                    |
 | Sygnatura pliku    | `b"JADEITE\0"` (8 bajtów, offset 8 w nagłówku)                                                                                                                                                                                                                                                                                                                            |
-| Zależności         | Minimalne. Obecnie `crc32c`, `getrandom` (losowość z systemu: `gen_random_uuid()`, klucze i nonce) oraz `aes-gcm`, `argon2`, `zeroize` (szyfrowanie; kryptografii nie piszemy sami; czysty Rust, więc łatwa kompilacja na wszystkie systemy) i `lz4_flex` (kompresja LZ4, czysty Rust, tryb bezpieczny bez `unsafe`). W `ffi/`: `self_cell` (transakcja i wynik pożyczają |
+| Zależności         | Minimalne. Obecnie `crc32c`, `getrandom` (losowość z systemu: `gen_random_uuid()`, klucze i nonce) oraz `aes-gcm`, `argon2`, `zeroize` (szyfrowanie; kryptografii nie piszemy sami; czysty Rust, więc łatwa kompilacja na wszystkie systemy) i `lz4_flex` (kompresja LZ4, czysty Rust, tryb bezpieczny bez `unsafe`) oraz `rust-stemmers` (stemmery Snowball dla pełnego tekstu – decyzja właściciela przy 8c; ciągnie `serde` i `serde_derive`, bez wyłączenia, ale alternatywy mają niepewne pochodzenie). W `ffi/`: `self_cell` (transakcja i wynik pożyczają |
 
 `&Db`, a uchwyt dla Javy musi trzymać bazę razem z nimi – bezpieczna „samo-referencyjna” struktura bez własnego `unsafe`)
 i `zeroize` (hasło w rejestrze otwartych baz). Java: tylko JUnit w testach. Każdą nową zależność uzasadnij. **Zawsze najnowsza wersja** (sprawdź `cargo search <nazwa>`; przy dodawaniu `cargo add`, przy okazji `cargo update`). Dotyczy też Javy (faza 9). |
@@ -138,6 +138,8 @@ czas i awarie – jak TigerBeetle).
      właściciela, grudzień 2026: kod pisany od zera zamiast tłumaczenia źródeł PostgreSQL), sprawdzany **testem zgodności**: zestaw
      przykładów z wynikami z prawdziwego PostgreSQL zapisanymi w repozytorium (lokalnie nie ma Dockera ani PostgreSQL – wyniki liczy
      zadanie CI na serwerze PostgreSQL). Różnice w rzadkich przypadkach (znaczniki HTML, encje, numery wersji, ścieżki) opisane w dokumentacji.
+     Stan (grudzień 2026): ✅ 8c1 gotowe – wszystkie wyrażenia `fts.sql` zgodne z PostgreSQL poza świadomymi różnicami
+     (`fts.differences`); `fts.expected` czeka na ponowne przeliczenie w CI (stara wersja skryptu brała NOTICE za błąd).
    - **8d**: wektory jak pgvector (`vector(n)`, `<->`, `<=>`, `<#>`, indeks HNSW).
    - **8e**: PITR – archiwum WAL + czas commitu w ramkach (WAL w wersji 2).
 9. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
@@ -149,7 +151,7 @@ czas i awarie – jak TigerBeetle).
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–7, 8a, 8b, 9a, 9b, 9b+)
+## Stan obecny (fazy 1–7, 8a, 8b, 8c1, 9a, 9b, 9b+, 9d, 9e)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 
@@ -175,8 +177,13 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/json.rs` | `Jsonb` (postać binarna), `Json` (sprawdzony tekst): parser z błędami jak w PostgreSQL, nawigacja bez kopiowania (`Node`), kolejność i klucz indeksu, `@>`, `\|\|`, `jsonb_set` itd. |
 | `src/sql/jsonfn.rs` | Operatory i funkcje JSON w SQL: wiązanie typów (`bind_op`, `bind_call`) → `Bound::Json(JsonCall)`, wykonanie (`eval_json`), agregaty `jsonb_agg`/`jsonb_object_agg` |
 | `src/sql/func.rs` | Funkcje skalarne jak w PostgreSQL (tekst, liczby, `extract`/`date_part`/`date_trunc`, `greatest`/`least`, `random`): wiązanie (`bind` → `Bound::Call(Call)`, wybór wariantu jak w PostgreSQL) i wykonanie (`eval_call`); `Call::stable` = funkcja STABLE (nie do indeksu) |
-| `src/sql/srf.rs` | Funkcje zwracające wiersze w FROM (`generate_series`, `unnest`, `jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys` + `json_*`): wiązanie (`bind` → `FuncScan`) i wiersze po jednym (`Scan`) |
-| `src/sql/tsearch.rs` | `TsVector`, `TsQuery` (pełny tekst, 8c): tekst wejścia/wyjścia jak w PostgreSQL, postać binarna (format 13), parser zapytań (`parse_query`, tryby `Vector`/`Query`/`Web`, z pomijaniem stop-słów jak w PostgreSQL) |
+| `src/sql/srf.rs` | Funkcje zwracające wiersze w FROM (`generate_series`, `unnest`, `jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys` + `json_*`): wiązanie (`bind` → `FuncScan`) i wiersze po jednym (`Scan`); każda inna funkcja skalarna (`Func::Scalar`) = jeden wiersz z jej wynikiem |
+| `src/sql/tsearch.rs` | `TsVector`, `TsQuery` (pełny tekst, 8c): tekst wejścia/wyjścia jak w PostgreSQL, postać binarna (format 13), parser zapytań (`parse_query`, tryby `Vector`/`Query`/`Web`, z pomijaniem stop-słów jak w PostgreSQL), składnia `websearch_to_tsquery` (`parse_web`) |
+| `src/sql/tsparse.rs` | Podział tekstu na tokeny (`tokenize` → `Token { kind, text }`, rodzaje jak w PostgreSQL: słowa, słowa z łącznikiem i ich części, liczby, e-maile, URL-e, hosty, ścieżki, znaczniki, encje) – kod własny, sprawdzany testem zgodności |
+| `src/sql/tsconfig.rs` | Konfiguracje (`regconfig`): `simple` + 18 języków Snowball (`rust-stemmers`), stop-słowa z `stop/*.stop` (Snowball, BSD – patrz `NOTICE`); `to_tsvector`, `*to_tsquery` |
+| `src/sql/tsmatch.rs` | `@@` (logika trójwartościowa, frazy na listach pozycji – z dziwactwami szerokości z PostgreSQL), `ts_rank`, `ts_rank_cd` (te same wzory i to samo f32/f64 co PostgreSQL) |
+| `src/sql/tsfn.rs` | Wiązanie i wykonanie funkcji i operatorów pełnego tekstu (`Bound::Ts(Box<TsCall>)`): `@@`, `\|\|`, `&&`, `!!`, `<->`, `setweight`, `strip`, `length`, `numnode`, `querytree`, `ts_delete`, `ts_filter`, `array_to_tsvector`, ranking, `ts_headline` |
+| `src/sql/tsheadline.rs` | `ts_headline`: opcje, wybór fragmentów (pokrycia jak w PostgreSQL), zaznaczanie |
 | `src/sql/interval.rs` | `Interval` (miesiące, dni, mikrosekundy jak w PostgreSQL), `IntervalFields`: parsowanie (styl PostgreSQL, słowa, `HH:MM:SS`, ISO 8601), tekst, obcinanie do pól i precyzji, działania z datami (`add_to_timestamp`, `between`, `age`) |
 | `src/sql/datetime.rs` | Daty i czas: kalendarz, parsowanie ISO, zapis tekstowy (zawsze UTC) |
 | `src/sql/expr.rs` | `Binder` (nazwy i typy → `Bound`), funkcje, agregaty, `Session` (dostęp do katalogu), `Subquery`, `eval` (NULL trójwartościowy, LIKE) |
@@ -193,7 +200,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
 | `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–13 (7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`) |
-| `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`) |
+| `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
 | `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst) |
 | `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie; rejestr otwartych baz (jedno `Db` na plik w procesie) |
@@ -554,6 +561,21 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `hibernate.type.preferred_duration_jdbc_type=INTERVAL_SECOND`. Wiązanie: `H2DurationIntervalSecondJdbcType` z Hibernate
   (`setObject`/`getObject` z `Duration`; nazwa od H2, które wiąże tak samo). Liquibase psuje `INTERVAL SECOND(6)` (także dla PostgreSQL:
   `INTERVAL SECOND(6)(6) SECOND`), stąd `JadeiteIntervalType`.
+- **Pełny tekst (8c1)** – zasady: kopiujemy zachowanie, nie kod PostgreSQL. Tokenizer (`tsparse`) próbuje w każdym miejscu
+  rozpoznawaczy w stałej kolejności (znacznik, encja, liczba ze znakiem, ścieżka od `/`; dla ASCII: protokół → e-mail → host z portem
+  i ścieżką = URL → plik → liczba; potem słowo z łącznikiem → słowo); token złożony idzie przed swoimi częściami (URL, host, ścieżka;
+  słowo z łącznikiem, jego części). Konfiguracja: słowa przez stemmer (rosyjski: słowa ASCII angielskim), reszta przez `simple`;
+  znaczniki, encje, odstępy i protokoły bez pozycji; stop-słowo zajmuje pozycję; tokeny ≥ 2047 B pomijane, słowa > 1000 B bez stemmera.
+  W zapytaniu kilka leksemów z jednego operandu łączy `<->` (`to_tsquery`, `phraseto_`) albo `&` (`plainto_`, `websearch_`);
+  stop-słowa w środku frazy zwiększają odległość, na brzegach znikają. `@@`: logika trójwartościowa, fraza bez pozycji (po `strip`)
+  = „może” → false; świadomie powtórzone dziwactwa PostgreSQL (szerokość nieudanego węzła = 0, nieudana gałąź OR bierze szerokość
+  drugiej) – pilnuje ich test modelowy na 20 tys. losowych przypadków. `text @@ ...` i jednoargumentowe `to_tsvector` używają konfiguracji
+  domyślnej, więc są STABLE (indeks → 42P17). Typ `regconfig` tylko w wyrażeniach (wartość = `Value::Text` z nazwą, sprawdzana przy
+  rzutowaniu; kolumna → `0A000`, `ddl::storable`). Przy okazji operatory bitowe na liczbach całkowitych (`&`, `|`, `#`, `<<`, `>>`; przesunięcie
+  ma typ lewego argumentu i zawija się jak w PostgreSQL); `&&`, `<->`, `@@` mają tę samą moc co inne operatory (`'a' && 'b' <-> 'c'` =
+  `('a' && 'b') <-> 'c'`). Zwykła funkcja w FROM (`FROM doc, to_tsquery('cat') q`) daje jeden wiersz; agregat → 42803.
+  **Przy wydaniu (9c)**: `NOTICE` (stop-słowa Snowball, BSD – warunek 2 wymaga informacji przy dystrybucji binarnej) musi trafić do
+  JAR-a sterownika, a licencje zależności Rusta wkompilowanych w bibliotekę natywną (MIT/Apache/BSD) – do jego dokumentacji.
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
   idzie jako `double precision`, `numeric` zostaje `numeric`; `extract` zwraca `numeric` (sekundy ze skalą 6), `date_part` – `double`;
   `date_trunc(date)` daje `timestamptz`. Składnia specjalna (`extract(f FROM x)`, `substring(x FROM a FOR b)`, `position(a IN b)`,
@@ -625,8 +647,13 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Funkcje skalarne: brak `to_char`/`to_date`/`format`, wyrażeń regularnych (`substring(x FROM 'wzorzec')`, `~`, `regexp_*` → `0A000`),
   `sqrt`/`exp`/`ln`/`log`/`power` dla `numeric` (`0A000` z podpowiedzią rzutowania na `double precision`), `log(b, x)`, `width_bucket`;
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
-- Funkcje w FROM: tylko te z `srf::is_srf`; brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`, `LATERAL (SELECT ...)`,
+- Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`, `LATERAL (SELECT ...)`,
   typu tablicowego (`unnest` tylko z `ARRAY[...]` i literałem `'{...}'::typ[]`).
+- Pełny tekst (8c1): brak indeksu GIN (8c2 – `@@` czyta całą tabelę, indeks na `to_tsvector('english', x)` działa tylko dla `=`),
+  `tsvector_to_array` i innych funkcji z tablicami (`0A000`, wpisane w `fts.differences`), konfiguracji armenian, basque, catalan, hindi,
+  indonesian, irish, lithuanian, nepali, serbian, yiddish (`0A000`; brak w `rust-stemmers`), `CREATE TEXT SEARCH CONFIGURATION`/słowników,
+  `ts_stat`, `ts_rewrite`, `ts_debug`, `ts_lexize`, `ts_parse`; domyślna konfiguracja (`default_text_search_config`) to zawsze `english`.
+  Litery spoza ASCII rozpoznajemy wg Unicode (Rust), PostgreSQL – wg `iswalpha` z glibc, więc w rzadkich znakach podział może się różnić.
 - JSON: brak `jsonpath`, `json_agg`/`json_object_agg`,
   `ORDER BY` w agregacie, `jsonb - text[]`, `jsonb_set_lax`, `jsonb_path_*`; ścieżki tylko jako literał.
 - Indeksy: bez `DESC`, `NULLS`, `COLLATE`, `INCLUDE`, `CONCURRENTLY`; implikacja dla indeksów częściowych tylko prosta
@@ -854,6 +881,12 @@ stara ~6,50 mln, nowa ~6,47 mln wierszy/s (−0,5%) – pojedynczy przebieg 0,16
 Dwudziesta pierwsza sesja – 9e, `INTERVAL` (mediana z 5, na przemian z 9d): pierwsza wersja miała sumę interwałów w osobnym polu
 `Accumulator` (+16 B) – GROUP BY −5% w każdym przebiegu. Po przeniesieniu sumy do `best` GROUP BY −1,7%, reszta −4,5…+5,6%
 (w drugiej serii operacje na minusie inne niż w pierwszej – szum). `Value` zostaje 32 B.
+
+Dwudziesta druga sesja – 8c1, pełny tekst (mediana z 5, na przemian z 9e/8c): `Value` 32 B, `Bound` 40 B, `Expr` 72 B bez zmian
+(nowy wariant `Bound::Ts` w `Box`). Klucz–wartość −2,2…+2,9% (poza znanymi skokami „64 KiB”). W pełnym benchmarku SQL INSERT −19%,
+UPDATE −31%, GROUP BY −10% w każdym przebiegu – ale te same pętle w osobnym programie (1 mln INSERT, 2 mln UPDATE, na przemian po 3 razy)
+dają obie wersje równe (±3%, raz jedna, raz druga szybsza). To skok między kompilacjami (por. sesja 19), nie kod. Gałąź operatorów
+bitowych i tak wydzielona z `binary` do `bitwise` (`#[inline(never)]`) – INSERT/UPDATE wiążą wyrażenia przy każdym wykonaniu.
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

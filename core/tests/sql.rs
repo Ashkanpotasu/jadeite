@@ -2500,7 +2500,6 @@ fn set_returning_functions_in_from() {
         ("SELECT * FROM unnest('{1,x}'::int[])", "22P02"),
         ("SELECT ARRAY[1]", "0A000"),
         ("SELECT generate_series(1, 3)", "0A000"),
-        ("SELECT * FROM lower('A')", "0A000"),
         ("SELECT * FROM jsonb_array_elements('{}')", "22023"),
         ("SELECT * FROM jsonb_array_elements('1')", "22023"),
         ("SELECT * FROM jsonb_each('[1]')", "22023"),
@@ -2987,4 +2986,70 @@ fn text_search_format_13_file_still_works() {
     assert!(show(&db, "EXPLAIN SELECT id FROM doc WHERE q = 'a|b'").contains("doc_q"));
     assert_eq!(code(&db, "INSERT INTO k VALUES ('a:1', 9)"), "23505");
     db.check_integrity().unwrap();
+}
+
+/// Wyszukiwanie pełnotekstowe przez SQL: dokumenty w tabeli, `@@`, ranking, indeks na wyrażeniu.
+#[test]
+fn full_text_search() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE doc (id INT PRIMARY KEY, title TEXT, body TEXT, v TSVECTOR)",
+        "INSERT INTO doc (id, title, body) VALUES \
+           (1, 'Cats', 'The fat cat sat on the mat'), \
+           (2, 'Rats', 'A fat rat ate the cheese and the cat watched'), \
+           (3, 'Dogs', 'Dogs are running in the park'), \
+           (4, 'Empty', NULL)",
+        "UPDATE doc SET v = setweight(to_tsvector('english', title), 'A') || to_tsvector('english', coalesce(body, ''))",
+        "CREATE INDEX doc_fts ON doc (to_tsvector('english', body))",
+    ]);
+    check(&db, &[
+        ("SELECT id FROM doc WHERE v @@ to_tsquery('english', 'cat') ORDER BY id", "1; 2"),
+        ("SELECT id FROM doc WHERE v @@ to_tsquery('english', 'cat:A') ORDER BY id", "1"),
+        ("SELECT id FROM doc WHERE v @@ websearch_to_tsquery('english', 'fat -cheese') ORDER BY id", "1"),
+        ("SELECT id FROM doc WHERE v @@ phraseto_tsquery('english', 'fat rat') ORDER BY id", "2"),
+        ("SELECT id FROM doc WHERE to_tsvector('english', body) @@ 'run & park'", "3"),
+        ("SELECT id FROM doc WHERE body @@ 'running' ORDER BY id", "3"),
+        ("SELECT id FROM doc WHERE v @@ to_tsquery('english', 'dog | rat') ORDER BY id", "2; 3"),
+        ("SELECT id, ts_rank(v, q) > 0 FROM doc, to_tsquery('english', 'cat') q WHERE v @@ q ORDER BY ts_rank(v, q) DESC, id",
+         "1|true; 2|true"),
+        ("SELECT length(v), numnode(to_tsquery('english', 'a & b | c')) FROM doc WHERE id = 1", "4|3"),
+        ("SELECT to_tsvector('english', body) @@ to_tsquery('english', 'cat') FROM doc WHERE id = 4", "NULL"),
+        ("SELECT ts_headline('english', body, to_tsquery('english', 'cheese'), 'MaxWords=4, MinWords=2') FROM doc WHERE id = 2",
+         "<b>cheese</b> and the cat"),
+        ("SELECT 'english'::regconfig::text, to_tsvector('simple'::regconfig, 'Ab cD')", "english|'ab':1 'cd':2"),
+        ("SELECT !! 'a'::tsquery, 'a'::tsquery && 'b' <-> 'c', 'a'::tsquery || 'b'::tsquery", "!'a'|( 'a' & 'b' ) <-> 'c'|'a' | 'b'"),
+        ("SELECT 5 & 3, 5 | 3, 5 # 3, 1 << 4, -16 >> 2, 1::smallint | 2::smallint", "1|7|6|16|-4|3"),
+        ("SELECT 1 | 2 & 3, 3::bigint << 40", "3|3298534883328"),
+        // zwykła funkcja w FROM: jeden wiersz, kolumna nazwana jak funkcja albo jak alias
+        ("SELECT * FROM lower('AbC')", "abc"),
+        ("SELECT x, t.y FROM upper('a') x, abs(-2) AS t(y)", "A|2"),
+        ("SELECT n, o FROM nullif(1, 1) WITH ORDINALITY AS f(n, o)", "NULL|1"),
+        ("SELECT d.id, l FROM doc d, length(d.title) l WHERE d.id < 3 ORDER BY d.id", "1|4; 2|4"),
+    ]);
+    let q = |sql: &str, p: &str| {
+        db.query(sql, &[Value::Text(p.into())]).unwrap().map(|r| r.unwrap()[0].to_string()).collect::<Vec<_>>().join("; ")
+    };
+    assert_eq!(q("SELECT id FROM doc WHERE v @@ plainto_tsquery('english', $1) ORDER BY id", "the cats"), "1; 2");
+    // indeks na wyrażeniu: dwuargumentowe to_tsvector tak, jednoargumentowe (konfiguracja z sesji) nie
+    assert!(show(&db, "EXPLAIN SELECT id FROM doc WHERE to_tsvector('english', body) = 'park:5'").contains("doc_fts"));
+    assert_eq!(code(&db, "CREATE INDEX bad ON doc (to_tsvector(body))"), "42P17");
+    for (sql, want) in [
+        ("SELECT to_tsvector('polish', 'x')", "42704"),
+        ("SELECT to_tsvector('basque', 'x')", "0A000"),
+        ("SELECT to_tsvector(title, body) FROM doc", "42883"),
+        ("CREATE TABLE r (c regconfig)", "0A000"),
+        ("SELECT 1.5 & 1", "42883"),
+        ("SELECT tsquery_phrase('a', 'b', 20000)", "22023"),
+        ("SELECT ts_headline('x', 'x'::tsquery, 'MaxWords=1, MinWords=2')", "22023"),
+        ("SELECT ts_headline('x', 'x'::tsquery, 'Foo=1')", "22023"),
+        ("SELECT ts_rank('{1,1}', 'a'::tsvector, 'a'::tsquery)", "2202E"),
+        ("SELECT ts_rank('{1,1,1,2}', 'a'::tsvector, 'a'::tsquery)", "22023"),
+        ("SELECT setweight('a'::tsvector, 'x')", "22023"),
+        ("SELECT array_to_tsvector('{a,NULL}')", "22004"),
+        ("SELECT * FROM count(1)", "42803"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    db.reopen();
+    db.check_integrity().unwrap();
+    assert_eq!(show(&db, "SELECT count(*) FROM doc WHERE v @@ 'fat'"), "2");
 }

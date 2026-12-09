@@ -1,5 +1,6 @@
 //! Funkcje zwracające wiersze, użyte w FROM (jak w PostgreSQL: `generate_series`, `unnest`,
 //! `jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys` i ich odpowiedniki dla `json`).
+//! Zwykła funkcja skalarna w FROM (`FROM doc, to_tsquery('cat') q`) daje jeden wiersz z jedną kolumną.
 //!
 //! Argumenty mogą odwoływać się do tabel stojących wcześniej w FROM (w PostgreSQL funkcja w FROM
 //! jest zawsze LATERAL). Taka funkcja jest wtedy prawą stroną JOIN-a i jest liczona od nowa dla
@@ -41,6 +42,8 @@ pub enum Func {
     Each { json: bool, text: bool },
     Keys { json: bool },
     Unnest,
+    /// Zwykła funkcja skalarna w FROM (np. `to_tsquery(...) q`): jeden wiersz z jej wynikiem (`args[0]`).
+    Scalar,
 }
 
 #[derive(Debug, Clone)]
@@ -59,7 +62,7 @@ pub struct FuncScan {
 impl FuncScan {
     /// Czy wynik ma jedną kolumnę nazwaną jak funkcja (alias zmienia wtedy też nazwę kolumny).
     pub fn is_scalar(&self) -> bool {
-        matches!(self.func, Func::Series(_) | Func::Keys { .. }) || (self.func == Func::Unnest && self.arrays.len() == 1)
+        matches!(self.func, Func::Series(_) | Func::Keys { .. } | Func::Scalar) || (self.func == Func::Unnest && self.arrays.len() == 1)
     }
 }
 
@@ -67,7 +70,7 @@ impl FuncScan {
 pub fn bind(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>)> {
     let name = f.name.text.as_str();
     if !is_srf(name) {
-        return Err(sql_err_at("0A000", format!("function {name} in FROM is not supported yet"), f.name.pos));
+        return scalar(b, f);
     }
     let (func, args, arrays, columns) = match name {
         "generate_series" => {
@@ -101,6 +104,18 @@ pub fn bind(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>)> {
     };
     let scan = FuncScan { func, name: name.into(), args, arrays, ordinality: f.ordinality, lateral: false };
     Ok((scan, columns))
+}
+
+/// Funkcja skalarna w FROM daje jeden wiersz z jedną kolumną nazwaną jak funkcja (jak w PostgreSQL).
+fn scalar(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>)> {
+    let name = f.name.text.as_str();
+    if super::expr::is_aggregate(name) {
+        return Err(sql_err_at("42803", "aggregate functions are not allowed in functions in FROM", f.name.pos));
+    }
+    let call = Expr::Call { name: name.into(), args: f.args.clone(), star: false, distinct: false, pos: f.name.pos };
+    let (e, ty) = b.output(&call)?;
+    let scan = FuncScan { func: Func::Scalar, name: name.into(), args: vec![e], arrays: Vec::new(), ordinality: f.ordinality, lateral: false };
+    Ok((scan, vec![column(name, ty)]))
 }
 
 fn column(name: &str, data_type: DataType) -> ColumnInfo {
@@ -230,6 +245,7 @@ enum Rows {
     Jsonb { doc: Jsonb, i: usize },
     Json { text: Json, items: Vec<(Option<String>, Spanned)>, i: usize },
     Unnest { arrays: Vec<Vec<Value>>, i: usize, len: usize },
+    One(Option<Value>),
 }
 
 fn invalid(msg: String) -> crate::error::Error {
@@ -250,6 +266,8 @@ impl Scan {
                 let len = arrays.iter().map(Vec::len).max().unwrap_or(0);
                 Rows::Unnest { arrays, i: 0, len }
             }
+            // jeden wiersz, także z NULL-em (jak w PostgreSQL)
+            Func::Scalar => Rows::One(args.pop()),
             _ if args.iter().any(Value::is_null) => Rows::Done,
             Func::Series(ty) => {
                 let zero = || invalid("step size cannot equal zero".into());
@@ -338,6 +356,10 @@ impl Rows {
     fn next(&mut self, func: Func) -> Result<Option<Vec<Value>>> {
         let row = match self {
             Rows::Done => return Ok(None),
+            Rows::One(v) => match v.take() {
+                Some(v) => vec![v],
+                None => return Ok(None),
+            },
             Rows::Ints { cur, stop, step, big } => {
                 if (*step > 0 && *cur > *stop) || (*step < 0 && *cur < *stop) {
                     return Ok(None);

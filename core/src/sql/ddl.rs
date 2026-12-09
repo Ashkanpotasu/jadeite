@@ -49,8 +49,17 @@ fn pick_name(w: &mut WriteView, table: &str, base: &str, label: &str) -> Result<
     numbered(base, label, |n| Ok(n == table || catalog::name_taken(&mut *w, n)?))
 }
 
+/// Typ, którego nie zapisujemy w tabeli ani indeksie (`regconfig` – tylko w wyrażeniach).
+fn storable(ty: DataType, pos: usize) -> Result<()> {
+    if ty == DataType::RegConfig {
+        return Err(sql_err_at("0A000", "type regconfig is supported only in expressions, not as a stored value", pos));
+    }
+    Ok(())
+}
+
 /// Typ bez kolejności nie może być w kluczu ani indeksie (jak w PostgreSQL).
 fn no_btree(ty: DataType, pos: usize) -> Result<()> {
+    storable(ty, pos)?;
     if ty != DataType::Json {
         return Ok(());
     }
@@ -117,6 +126,7 @@ fn check_default(w: &mut WriteView, env: Env, e: &Expr, column: &str, ty: DataTy
 
 fn new_column(w: &mut WriteView, env: Env, table: &str, col: &ColumnSpec) -> Result<Column> {
     let name = &col.name.text;
+    storable(col.ty, col.name.pos)?;
     if let Some((e, _)) = &col.default {
         check_default(w, env, e, name, col.ty)?;
     }
@@ -384,6 +394,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             }
         }
         Alter::Type { column: name, ty, using } => {
+            storable(*ty, name.pos)?;
             let c = column(t, name)?;
             change_type(w, env, t, c, *ty, using.as_ref())?;
         }

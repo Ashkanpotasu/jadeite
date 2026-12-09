@@ -6,7 +6,7 @@ w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; st
 Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika).
 
 ```bash
-cargo test --release                      # 119 testów (w tym setki symulowanych awarii)
+cargo test --release                      # 141 testów (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
 cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę natywną (cargo), testy JUnit i test Spring Boot
 ```
@@ -133,6 +133,18 @@ db.execute("INSERT INTO doc VALUES (1, $1)", &[Value::Jsonb(Jsonb::parse(r#"{"na
 let rows = db.query(r#"SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a"]}'"#, &[])?;
 ```
 
+## Przykład: wyszukiwanie pełnotekstowe
+
+```sql
+CREATE TABLE doc (id INT PRIMARY KEY, title TEXT, body TEXT, v TSVECTOR);
+UPDATE doc SET v = setweight(to_tsvector('english', title), 'A') || to_tsvector('english', body);
+SELECT id, ts_headline('english', body, q) FROM doc, websearch_to_tsquery('english', 'fat cat -dog') q
+WHERE v @@ q ORDER BY ts_rank(v, q) DESC LIMIT 10;
+```
+
+Podział tekstu na słowa (liczby, e-maile, adresy URL, słowa z łącznikiem) daje te same wyniki co PostgreSQL – sprawdza to test
+zgodności z wynikami prawdziwego serwera. Różnice w rzadkich przypadkach opisuje `core/tests/data/postgres/fts.differences`.
+
 ## Co już działa
 
 | Obszar | Szczegóły |
@@ -140,10 +152,11 @@ let rows = db.query(r#"SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a
 | Format pliku | strony 4 KiB, nagłówek z magic/wersją, lista wolnych stron; węzły jako strony slotowe (wyszukiwanie binarne, zmiany w miejscu) |
 | Integralność | CRC32C (sprzętowe) na każdej stronie, zasiane numerem strony – wykrywa też zapis pod zły adres |
 | SQL | `CREATE/DROP TABLE`, `INSERT`, `SELECT` (`WHERE`, `ORDER BY`, `LIMIT`, `OFFSET`, `FETCH`), `UPDATE`, `DELETE`, `RETURNING`; `GROUP BY`, `HAVING`, `DISTINCT`, agregaty; `JOIN` (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `USING`); podzapytania (`IN`, `EXISTS`, `ANY`/`ALL`, w `FROM`, zależne od wiersza); `CASE`; `INSERT ... SELECT`; `WITH` (także `RECURSIVE`); `UNION`, `INTERSECT`, `EXCEPT`, `VALUES`; funkcje okna (`row_number`, `rank`, `lag`, `sum(...) OVER` itd., ramki `ROWS`); `EXPLAIN SELECT`; `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`; `IDENTITY`, sekwencje; `CREATE [UNIQUE] INDEX`, także na wyrażeniach (`lower(email)`, `(body->>'email')`) i częściowe (`WHERE deleted_at IS NULL`); klucze obce (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`); `ALTER TABLE`, `ALTER SEQUENCE`; `SELECT ... FOR UPDATE` (`NOWAIT`, `OF`...); `information_schema`; parametry `$1`; kody błędów SQLState jak w PostgreSQL |
-| Typy SQL | `SMALLINT`, `INTEGER`, `BIGINT`, `NUMERIC(p,s)`, `REAL`, `DOUBLE PRECISION`, `CHAR(n)`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL` (z polami i precyzją, np. `INTERVAL DAY TO SECOND(3)`), `UUID`, `BOOLEAN`, `TEXT`, `VARCHAR(n)`, `BYTEA`, `JSON`, `JSONB` |
+| Typy SQL | `SMALLINT`, `INTEGER`, `BIGINT`, `NUMERIC(p,s)`, `REAL`, `DOUBLE PRECISION`, `CHAR(n)`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL` (z polami i precyzją, np. `INTERVAL DAY TO SECOND(3)`), `UUID`, `BOOLEAN`, `TEXT`, `VARCHAR(n)`, `BYTEA`, `JSON`, `JSONB`, `TSVECTOR`, `TSQUERY` |
 | JSON | jak w PostgreSQL: `jsonb` (postać binarna, klucze posortowane, kolejność i równość – także w kluczu głównym, `UNIQUE` i indeksie) i `json` (sprawdzony tekst); operatory `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?\|`, `?&`, `\|\|`, `-`, `#-`; funkcje `to_jsonb`, `jsonb_build_object/array`, `jsonb_set`, `jsonb_insert`, `jsonb_typeof`, `jsonb_array_length`, `jsonb_strip_nulls`, `jsonb_pretty`, `jsonb_extract_path(_text)` (i odpowiedniki `json_*`), agregaty `jsonb_agg`, `jsonb_object_agg`; te same komunikaty i kody błędów co PostgreSQL |
 | Funkcje skalarne | jak w PostgreSQL (te same typy wyników i kody błędów): tekst – `substring`/`substr`, `position`/`strpos`, `trim` (`BOTH`/`LEADING`/`TRAILING`), `btrim`/`ltrim`/`rtrim`, `left`, `right`, `lpad`, `rpad`, `repeat`, `reverse`, `replace`, `initcap`, `concat`, `concat_ws`, `split_part`, `starts_with`, `overlay`, `chr`, `ascii`, `octet_length`, `bit_length` (oraz wcześniejsze `upper`, `lower`, `length`, `coalesce`, `nullif`...); liczby – `ceil`, `floor`, `trunc`, `round`, `sign`, `mod`, `power`, `sqrt`, `cbrt`, `exp`, `ln`, `log`, `pi`, funkcje trygonometryczne, `random`, `greatest`, `least`; daty – `extract`, `date_part`, `date_trunc`, `localtime`, `age`, `justify_days`/`justify_hours`/`justify_interval`, `make_interval`; działania na datach jak w PostgreSQL (`now() - interval '1 day'`, `timestamp - timestamp`, `interval * 2`, `sum`/`avg` interwałów) |
-| Funkcje w FROM | `generate_series` (liczby całkowite, `numeric` i daty z krokiem `interval`), `unnest`, `jsonb_array_elements(_text)`, `jsonb_each(_text)`, `jsonb_object_keys` (i odpowiedniki `json_*`); `WITH ORDINALITY`, aliasy kolumn; argumenty mogą czytać tabele stojące wcześniej w FROM (jak `LATERAL` w PostgreSQL), np. `FROM doc, jsonb_array_elements(doc.body->'tags') t`; wiersze powstają na bieżąco (`LIMIT` przerywa liczenie) |
+| Pełny tekst | jak w PostgreSQL: typy `tsvector` i `tsquery`, `to_tsvector`, `to_tsquery`, `plainto_tsquery`, `phraseto_tsquery`, `websearch_to_tsquery` (składnia wyszukiwarki: `"fraza"`, `or`, `-słowo`), operator `@@` (też `tekst @@ tekst`), frazy (`<->`, `<N>`), prefiksy (`kot:*`), wagi (`setweight`, `kot:A`); ranking `ts_rank`, `ts_rank_cd` (z wagami i normalizacją); `ts_headline` (fragmenty z zaznaczeniem, opcje `MaxWords`, `MinWords`, `MaxFragments`, `StartSel`...); `length`, `strip`, `numnode`, `querytree`, `ts_delete`, `ts_filter`, `array_to_tsvector`, operatory `\|\|`, `&&`, `!!`; konfiguracje `simple` i 18 języków Snowball (`english`, `german`, `french`, `russian`...) z listami stop-słów jak w PostgreSQL (polskiej konfiguracji nie ma – PostgreSQL też jej nie ma); indeks na `to_tsvector('english', kolumna)` (wyszukiwanie przez indeks GIN – w przygotowaniu) |
+| Funkcje w FROM | `generate_series` (liczby całkowite, `numeric` i daty z krokiem `interval`), `unnest`, `jsonb_array_elements(_text)`, `jsonb_each(_text)`, `jsonb_object_keys` (i odpowiedniki `json_*`); `WITH ORDINALITY`, aliasy kolumn; argumenty mogą czytać tabele stojące wcześniej w FROM (jak `LATERAL` w PostgreSQL), np. `FROM doc, jsonb_array_elements(doc.body->'tags') t`; wiersze powstają na bieżąco (`LIMIT` przerywa liczenie); zwykła funkcja w FROM daje jeden wiersz (`FROM doc, to_tsquery('kot') q`) |
 | Cache | współdzielony, 16 części (blokady odczytu), algorytm CLOCK, rozmiar konfigurowalny |
 | B+drzewo | insert/get/delete, zakresy, prefiksy, iterator |
 | Duże wartości | do 1 GiB: gdy klucz + wartość > 1000 B, wartość trafia do łańcucha stron przepełnienia, liść trzyma tylko odwołanie |
@@ -223,9 +236,9 @@ let rows = db.query(r#"SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a
 5. ✅ Parser SQL, katalog, executor, klucze obce, `ALTER TABLE`, `information_schema`
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
 7. ✅ Szyfrowanie, kompresja dużych wartości
-8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅, indeksy na wyrażeniach i częściowe ✅), wyszukiwanie pełnotekstowe i wektorowe
+8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅, indeksy na wyrażeniach i częściowe ✅), wyszukiwanie pełnotekstowe (typy, funkcje, ranking ✅; indeks GIN), wektorowe, PITR
 9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, Liquibase ✅, `INTERVAL` ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions – przygotowane, czeka na pierwsze wydanie)
 
 ## Licencja
 
-[Apache License 2.0](LICENSE).
+[Apache License 2.0](LICENSE). Listy stop-słów w `core/src/sql/stop/` pochodzą z projektu Snowball (licencja BSD) – patrz [NOTICE](NOTICE).
