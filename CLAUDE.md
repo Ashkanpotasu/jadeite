@@ -38,16 +38,17 @@ nowoczesnej bazy plikowej. Główne zastosowanie: **aplikacje Java**.
 
 ## Podjęte decyzje
 
-| Temat | Decyzja |
-|---|---|
-| Nazwa | **Jadeite** (crate `jadeite`; marka opcjonalnie „JadeiteDB”). Nie „Jade” – koliduje z frameworkiem JADE w Javie i zajętym crate `jade`. |
-| Język rdzenia | **Rust** (wydajność C + bezpieczeństwo pamięci), edition 2024 |
-| Dostęp z Javy | Sterownik **JDBC** w Javie wywołujący rdzeń przez **Foreign Function & Memory API** (Java 22+). JNI tylko, jeśli trzeba wspierać starsze Javy. Natywne biblioteki dla Linux/macOS/Windows (x64, arm64) spakowane w jednym JAR (model `sqlite-jdbc`). |
-| URL JDBC | `jdbc:jadeite:<ścieżka>` |
-| Typ obciążenia | **OLTP** (aplikacje: dużo małych odczytów/zapisów), docelowo hybryda z naciskiem na OLTP |
-| Rozszerzenie pliku | `.jdt` |
-| Sygnatura pliku | `b"JADEITE\0"` (8 bajtów, offset 8 w nagłówku) |
-| Zależności | Minimalne. Obecnie `crc32c`, `getrandom` (losowość z systemu: `gen_random_uuid()`, klucze i nonce) oraz `aes-gcm`, `argon2`, `zeroize` (szyfrowanie; kryptografii nie piszemy sami; czysty Rust, więc łatwa kompilacja na wszystkie systemy) i `lz4_flex` (kompresja LZ4, czysty Rust, tryb bezpieczny bez `unsafe`). W `ffi/`: `self_cell` (transakcja i wynik pożyczają
+| Temat              | Decyzja                                                                                                                                                                                                                                                                                                                                                                   |
+|--------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Nazwa              | **Jadeite** (crate `jadeite`; marka opcjonalnie „JadeiteDB”). Nie „Jade” – koliduje z frameworkiem JADE w Javie i zajętym crate `jade`.                                                                                                                                                                                                                                   |
+| Język rdzenia      | **Rust** (wydajność C + bezpieczeństwo pamięci), edition 2024                                                                                                                                                                                                                                                                                                             |
+| Dostęp z Javy      | Sterownik **JDBC** w Javie wywołujący rdzeń przez **Foreign Function & Memory API** (Java 22+). JNI tylko, jeśli trzeba wspierać starsze Javy. Natywne biblioteki dla Linux/macOS/Windows (x64, arm64) spakowane w jednym JAR (model `sqlite-jdbc`).                                                                                                                      |
+| URL JDBC           | `jdbc:jadeite:<ścieżka>`                                                                                                                                                                                                                                                                                                                                                  |
+| Typ obciążenia     | **OLTP** (aplikacje: dużo małych odczytów/zapisów), docelowo hybryda z naciskiem na OLTP                                                                                                                                                                                                                                                                                  |
+| Rozszerzenie pliku | `.jdt`                                                                                                                                                                                                                                                                                                                                                                    |
+| Sygnatura pliku    | `b"JADEITE\0"` (8 bajtów, offset 8 w nagłówku)                                                                                                                                                                                                                                                                                                                            |
+| Zależności         | Minimalne. Obecnie `crc32c`, `getrandom` (losowość z systemu: `gen_random_uuid()`, klucze i nonce) oraz `aes-gcm`, `argon2`, `zeroize` (szyfrowanie; kryptografii nie piszemy sami; czysty Rust, więc łatwa kompilacja na wszystkie systemy) i `lz4_flex` (kompresja LZ4, czysty Rust, tryb bezpieczny bez `unsafe`). W `ffi/`: `self_cell` (transakcja i wynik pożyczają |
+
 `&Db`, a uchwyt dla Javy musi trzymać bazę razem z nimi – bezpieczna „samo-referencyjna” struktura bez własnego `unsafe`)
 i `zeroize` (hasło w rejestrze otwartych baz). Java: tylko JUnit w testach. Każdą nową zależność uzasadnij. **Zawsze najnowsza wersja** (sprawdź `cargo search <nazwa>`; przy dodawaniu `cargo add`, przy okazji `cargo update`). Dotyczy też Javy (faza 9). |
 | IDE | Rust: VS Code + rust-analyzer lub RustRover. Część Java (faza 9): IntelliJ IDEA. |
@@ -154,7 +155,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/lexer.rs`, `parser.rs`, `ast.rs` | Tekst SQL → tokeny → AST (parser własny, wyrażenia metodą Pratta) |
 | `src/sql/types.rs` | `DataType`, `Value` (32 B, sprawdzane przy kompilacji), rzutowania, porównania, zapis tekstowy jak w PostgreSQL |
 | `src/sql/numeric.rs` | `Numeric`: dokładne liczby dziesiętne (podstawa 10⁹), skale wyników jak w PostgreSQL |
-| `src/sql/json.rs` | `Jsonb` (postać binarna), `Json` (sprawdzony tekst): parser z błędami jak w PostgreSQL, nawigacja bez kopiowania (`Node`), kolejność i klucz indeksu, `@>`, `||`, `jsonb_set` itd. |
+| `src/sql/json.rs` | `Jsonb` (postać binarna), `Json` (sprawdzony tekst): parser z błędami jak w PostgreSQL, nawigacja bez kopiowania (`Node`), kolejność i klucz indeksu, `@>`, `\|\|`, `jsonb_set` itd. |
 | `src/sql/jsonfn.rs` | Operatory i funkcje JSON w SQL: wiązanie typów (`bind_op`, `bind_call`) → `Bound::Json(JsonCall)`, wykonanie (`eval_json`), agregaty `jsonb_agg`/`jsonb_object_agg` |
 | `src/sql/func.rs` | Funkcje skalarne jak w PostgreSQL (tekst, liczby, `extract`/`date_part`/`date_trunc`, `greatest`/`least`, `random`): wiązanie (`bind` → `Bound::Call(Call)`, wybór wariantu jak w PostgreSQL) i wykonanie (`eval_call`); `Call::stable` = funkcja STABLE (nie do indeksu) |
 | `src/sql/srf.rs` | Funkcje zwracające wiersze w FROM (`generate_series`, `unnest`, `jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys` + `json_*`): wiązanie (`bind` → `FuncScan`) i wiersze po jednym (`Scan`) |
