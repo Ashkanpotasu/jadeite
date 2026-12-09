@@ -4,8 +4,9 @@ Copyright 2026 Ashkan
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
 This product includes stop word lists from the Snowball project
-(https://snowballstem.org/), in core/src/sql/stop/, distributed under
-the following license:
+(https://snowballstem.org/), in core/src/sql/stop/ (all files except
+polish.stop, which is part of Jadeite), distributed under the following
+license:
 
   Copyright (c) 2001, Dr Martin Porter
   Copyright (c) 2004,2005, Richard Boulton

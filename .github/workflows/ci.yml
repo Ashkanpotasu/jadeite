@@ -54,13 +54,18 @@ jobs:
         run: cargo test --locked --workspace
 
   postgres:
-    # obraz ubuntu-24.04 ma zainstalowany (wyłączony) PostgreSQL 16; wersja przypięta, bo od niej zależą wyniki
+    # PostgreSQL 19 z repozytorium PGDG (obraz ma 16, usuwany, żeby 19 dostał port 5432); wersja główna przypięta,
+    # bo od niej zależą wyniki (19 = Snowball 3, konfiguracja `polish` – decyzja właściciela, grudzień 2026)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - name: PostgreSQL
         run: |
-          sudo systemctl start postgresql.service
+          sudo pg_dropcluster --stop 16 main
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-19
+          sudo pg_ctlcluster 19 main start
           pg_isready --timeout=30
           sudo -u postgres createuser --superuser "$USER"
           createdb -T template0 -E UTF8 --locale=C.UTF-8 jd

@@ -2,3 +2,8 @@
 
 # Jadeite nie ma jeszcze typu tablicowego, więc funkcja zwracająca text[] daje czytelny błąd zamiast wyniku.
 tsvector_to_array('b:1 a:2'::tsvector)	ERROR 0A000
+
+# PostgreSQL 19 ma konfigurację polish bez stop-słów; nasza ma własną listę (stop/polish.stop, decyzja właściciela),
+# więc „się”, „i”, „w” nie trafiają do wyniku (stop-słowo nadal zajmuje pozycję, jak w innych językach).
+to_tsvector('polish', 'Dzieci bawiły się')	'baw':2 'dziec':1
+plainto_tsquery('polish', 'kot i pies w domu')	'kot' & 'pies' & 'dom'

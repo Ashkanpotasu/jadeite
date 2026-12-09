@@ -55,7 +55,7 @@ nowoczesnej bazy plikowej. Główne zastosowanie: **aplikacje Java**.
 | Typ obciążenia     | **OLTP** (aplikacje: dużo małych odczytów/zapisów), docelowo hybryda z naciskiem na OLTP                                                                                                                                                                                                                                                                                  |
 | Rozszerzenie pliku | `.jdt`                                                                                                                                                                                                                                                                                                                                                                    |
 | Sygnatura pliku    | `b"JADEITE\0"` (8 bajtów, offset 8 w nagłówku)                                                                                                                                                                                                                                                                                                                            |
-| Zależności         | Minimalne. Obecnie `crc32c`, `getrandom` (losowość z systemu: `gen_random_uuid()`, klucze i nonce) oraz `aes-gcm`, `argon2`, `zeroize` (szyfrowanie; kryptografii nie piszemy sami; czysty Rust, więc łatwa kompilacja na wszystkie systemy) i `lz4_flex` (kompresja LZ4, czysty Rust, tryb bezpieczny bez `unsafe`) oraz `rust-stemmers` (stemmery Snowball dla pełnego tekstu – decyzja właściciela przy 8c; ciągnie `serde` i `serde_derive`, bez wyłączenia, ale alternatywy mają niepewne pochodzenie). W `ffi/`: `self_cell` (transakcja i wynik pożyczają |
+| Zależności         | Minimalne. Obecnie `crc32c`, `getrandom` (losowość z systemu: `gen_random_uuid()`, klucze i nonce) oraz `aes-gcm`, `argon2`, `zeroize` (szyfrowanie; kryptografii nie piszemy sami; czysty Rust, więc łatwa kompilacja na wszystkie systemy) i `lz4_flex` (kompresja LZ4, czysty Rust, tryb bezpieczny bez `unsafe`) oraz `snowball_stemmers_rs` (stemmery Snowball 3.2 dla pełnego tekstu, wygenerowane oficjalnym kompilatorem Snowball, MIT; te same algorytmy co w PostgreSQL 19, z polskim – decyzja właściciela, grudzień 2026, zamiast `rust-stemmers` ze starym Snowball bez polskiego; ciągnie `serde` i `serde_derive`, bez wyłączenia). W `ffi/`: `self_cell` (transakcja i wynik pożyczają |
 
 `&Db`, a uchwyt dla Javy musi trzymać bazę razem z nimi – bezpieczna „samo-referencyjna” struktura bez własnego `unsafe`)
 i `zeroize` (hasło w rejestrze otwartych baz). Java: tylko JUnit w testach. Każdą nową zależność uzasadnij. **Zawsze najnowsza wersja** (sprawdź `cargo search <nazwa>`; przy dodawaniu `cargo add`, przy okazji `cargo update`). Dotyczy też Javy (faza 9). |
@@ -131,8 +131,7 @@ czas i awarie – jak TigerBeetle).
    - **8c**: pełny tekst (`tsvector`/`tsquery`, `@@`, indeks odwrócony GIN – też dla `jsonb @>`). Decyzje właściciela (grudzień 2026):
      dwa kroki – **8c1** typy `tsvector`/`tsquery`, `to_tsvector`, `to_tsquery`, `plainto_`/`phraseto_`/`websearch_to_tsquery`, `@@`,
      ranking i prezentacja (format 13, wyszukiwanie pełnym skanem), **8c2** indeks GIN (`USING gin`) dla `tsvector` i `jsonb @>`/`?`
-     (format 14); konfiguracje `simple` + języki Snowball przez zależność `rust-stemmers` (listy stop-słów jak w PostgreSQL; PostgreSQL
-     nie ma wbudowanego polskiego, więc my też nie); funkcje: `ts_rank`, `ts_rank_cd`, `setweight`, `length`, `strip`, `numnode`,
+     (format 14); konfiguracje `simple` + języki Snowball (listy stop-słów jak w PostgreSQL); funkcje: `ts_rank`, `ts_rank_cd`, `setweight`, `length`, `strip`, `numnode`,
      `querytree`, operatory `||`, `&&`, `!!`, `<->` na `tsquery` **oraz `ts_headline`** z opcjami.
      Parser tekstu (podział na słowa, liczby, e-maile, URL-e, słowa z łącznikiem) **własny, nie port tabel PostgreSQL** (decyzja
      właściciela, grudzień 2026: kod pisany od zera zamiast tłumaczenia źródeł PostgreSQL), sprawdzany **testem zgodności**: zestaw
@@ -140,6 +139,12 @@ czas i awarie – jak TigerBeetle).
      zadanie CI na serwerze PostgreSQL). Różnice w rzadkich przypadkach (znaczniki HTML, encje, numery wersji, ścieżki) opisane w dokumentacji.
      Stan (grudzień 2026): ✅ 8c1 gotowe – wszystkie wyrażenia `fts.sql` zgodne z PostgreSQL poza świadomymi różnicami
      (`fts.differences`); `fts.expected` czeka na ponowne przeliczenie w CI (stara wersja skryptu brała NOTICE za błąd).
+     **Język polski** (decyzja właściciela, grudzień 2026): PostgreSQL 19 (wydany 19.11.2026) ma wbudowaną konfigurację `polish`
+     (stemmer Snowball, bez stop-słów) i nowe wersje stemmerów wszystkich języków. Wzorcem pełnego tekstu jest **PostgreSQL 19**:
+     wszystkie 31 konfiguracji jak w 19 (stemmery Snowball 3 z `snowball_stemmers_rs`, w `hindi` i `russian` słowa ASCII po angielsku),
+     zadanie CI `postgres` liczy wyniki na PostgreSQL 19. Jedyna świadoma różnica: `polish` ma **własną listę stop-słów**
+     (`stop/polish.stop`, napisana przez nas, bez cudzej licencji: przyimki, spójniki, zaimki, partykuły, formy „być”; bez słów treściowych
+     jak „pan”, „rok”, „zł”), wpisy w `fts.differences`. Stemmer nie usuwa przedrostka `naj-` (jak Snowball).
    - **8d**: wektory jak pgvector (`vector(n)`, `<->`, `<=>`, `<#>`, indeks HNSW).
    - **8e**: PITR – archiwum WAL + czas commitu w ramkach (WAL w wersji 2).
 9. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
@@ -180,7 +185,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/srf.rs` | Funkcje zwracające wiersze w FROM (`generate_series`, `unnest`, `jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys` + `json_*`): wiązanie (`bind` → `FuncScan`) i wiersze po jednym (`Scan`); każda inna funkcja skalarna (`Func::Scalar`) = jeden wiersz z jej wynikiem |
 | `src/sql/tsearch.rs` | `TsVector`, `TsQuery` (pełny tekst, 8c): tekst wejścia/wyjścia jak w PostgreSQL, postać binarna (format 13), parser zapytań (`parse_query`, tryby `Vector`/`Query`/`Web`, z pomijaniem stop-słów jak w PostgreSQL), składnia `websearch_to_tsquery` (`parse_web`) |
 | `src/sql/tsparse.rs` | Podział tekstu na tokeny (`tokenize` → `Token { kind, text }`, rodzaje jak w PostgreSQL: słowa, słowa z łącznikiem i ich części, liczby, e-maile, URL-e, hosty, ścieżki, znaczniki, encje) – kod własny, sprawdzany testem zgodności |
-| `src/sql/tsconfig.rs` | Konfiguracje (`regconfig`): `simple` + 18 języków Snowball (`rust-stemmers`), stop-słowa z `stop/*.stop` (Snowball, BSD – patrz `NOTICE`); `to_tsvector`, `*to_tsquery` |
+| `src/sql/tsconfig.rs` | Konfiguracje (`regconfig`): `simple` + 31 języków jak w PostgreSQL 19 (`snowball_stemmers_rs`), stop-słowa z `stop/*.stop` (pliki PostgreSQL 19 z projektu Snowball, BSD – patrz `NOTICE`; `polish.stop` własna); `to_tsvector`, `*to_tsquery` |
 | `src/sql/tsmatch.rs` | `@@` (logika trójwartościowa, frazy na listach pozycji – z dziwactwami szerokości z PostgreSQL), `ts_rank`, `ts_rank_cd` (te same wzory i to samo f32/f64 co PostgreSQL) |
 | `src/sql/tsfn.rs` | Wiązanie i wykonanie funkcji i operatorów pełnego tekstu (`Bound::Ts(Box<TsCall>)`): `@@`, `\|\|`, `&&`, `!!`, `<->`, `setweight`, `strip`, `length`, `numnode`, `querytree`, `ts_delete`, `ts_filter`, `array_to_tsvector`, ranking, `ts_headline` |
 | `src/sql/tsheadline.rs` | `ts_headline`: opcje, wybór fragmentów (pokrycia jak w PostgreSQL), zaznaczanie |
@@ -650,10 +655,13 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`, `LATERAL (SELECT ...)`,
   typu tablicowego (`unnest` tylko z `ARRAY[...]` i literałem `'{...}'::typ[]`).
 - Pełny tekst (8c1): brak indeksu GIN (8c2 – `@@` czyta całą tabelę, indeks na `to_tsvector('english', x)` działa tylko dla `=`),
-  `tsvector_to_array` i innych funkcji z tablicami (`0A000`, wpisane w `fts.differences`), konfiguracji armenian, basque, catalan, hindi,
-  indonesian, irish, lithuanian, nepali, serbian, yiddish (`0A000`; brak w `rust-stemmers`), `CREATE TEXT SEARCH CONFIGURATION`/słowników,
+  `tsvector_to_array` i innych funkcji z tablicami (`0A000`, wpisane w `fts.differences`), `CREATE TEXT SEARCH CONFIGURATION`/słowników,
   `ts_stat`, `ts_rewrite`, `ts_debug`, `ts_lexize`, `ts_parse`; domyślna konfiguracja (`default_text_search_config`) to zawsze `english`.
-  Litery spoza ASCII rozpoznajemy wg Unicode (Rust), PostgreSQL – wg `iswalpha` z glibc, więc w rzadkich znakach podział może się różnić.
+  Litery spoza ASCII rozpoznajemy wg Unicode (Rust), PostgreSQL – wg locale bazy, więc w rzadkich znakach podział może się różnić.
+- **Wersja stemmerów = część formatu danych**: nowa wersja `snowball_stemmers_rs` może dać inne leksemy, a wtedy zapisane `tsvector`
+  i indeksy na `to_tsvector(...)` przestają pasować do nowych zapytań (w PostgreSQL to samo dzieje się przy wersji głównej – zalecany REINDEX).
+  Dlatego wersja jest przypięta dokładnie (`=1.1.0`, wyjątek od zasady „zawsze najnowsza”); podbicie tylko świadomie, z testem zgodności
+  i opisem w informacjach o wydaniu.
 - JSON: brak `jsonpath`, `json_agg`/`json_object_agg`,
   `ORDER BY` w agregacie, `jsonb - text[]`, `jsonb_set_lax`, `jsonb_path_*`; ścieżki tylko jako literał.
 - Indeksy: bez `DESC`, `NULLS`, `COLLATE`, `INCLUDE`, `CONCURRENTLY`; implikacja dla indeksów częściowych tylko prosta

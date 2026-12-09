@@ -3019,6 +3019,9 @@ fn full_text_search() {
         ("SELECT !! 'a'::tsquery, 'a'::tsquery && 'b' <-> 'c', 'a'::tsquery || 'b'::tsquery", "!'a'|( 'a' & 'b' ) <-> 'c'|'a' | 'b'"),
         ("SELECT 5 & 3, 5 | 3, 5 # 3, 1 << 4, -16 >> 2, 1::smallint | 2::smallint", "1|7|6|16|-4|3"),
         ("SELECT 1 | 2 & 3, 3::bigint << 40", "3|3298534883328"),
+        // przykład z README: polski stemmer i własna lista stop-słów
+        ("SELECT websearch_to_tsquery('polish', 'tanie laptopy -używany')", "'tan' & 'laptop' & !'używan'"),
+        ("SELECT to_tsvector('polish', 'Sprzedam tani laptop, prawie nieużywany') @@ websearch_to_tsquery('polish', 'tanie laptopy -używany')", "true"),
         // zwykła funkcja w FROM: jeden wiersz, kolumna nazwana jak funkcja albo jak alias
         ("SELECT * FROM lower('AbC')", "abc"),
         ("SELECT x, t.y FROM upper('a') x, abs(-2) AS t(y)", "A|2"),
@@ -3033,8 +3036,7 @@ fn full_text_search() {
     assert!(show(&db, "EXPLAIN SELECT id FROM doc WHERE to_tsvector('english', body) = 'park:5'").contains("doc_fts"));
     assert_eq!(code(&db, "CREATE INDEX bad ON doc (to_tsvector(body))"), "42P17");
     for (sql, want) in [
-        ("SELECT to_tsvector('polish', 'x')", "42704"),
-        ("SELECT to_tsvector('basque', 'x')", "0A000"),
+        ("SELECT to_tsvector('klingon', 'x')", "42704"),
         ("SELECT to_tsvector(title, body) FROM doc", "42883"),
         ("CREATE TABLE r (c regconfig)", "0A000"),
         ("SELECT 1.5 & 1", "42883"),

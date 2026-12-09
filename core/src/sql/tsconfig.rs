@@ -1,15 +1,15 @@
 //! Konfiguracje wyszukiwania pełnotekstowego (`regconfig`): `simple` i języki Snowball. Konfiguracja mówi, co zrobić
 //! z każdym rodzajem tokenu z parsera ([`super::tsparse`]): słowa idą przez słownik języka (stop-słowa + stemmer
-//! Snowball z biblioteki `rust-stemmers`), liczby, adresy i ścieżki – przez słownik `simple` (same małe litery),
+//! Snowball 3 z biblioteki `snowball_stemmers_rs` – te same algorytmy co w PostgreSQL 19), liczby, adresy i ścieżki – przez słownik `simple` (same małe litery),
 //! a znaczniki, encje, odstępy i protokoły są pomijane. Tak samo jak w konfiguracjach wbudowanych w PostgreSQL.
 //!
 //! Listy stop-słów (`stop/*.stop`) pochodzą z projektu Snowball (licencja BSD) i są tymi samymi plikami, których
-//! używa PostgreSQL.
+//! używa PostgreSQL 19 – poza `polish.stop`, napisaną przez nas (PostgreSQL 19 ma konfigurację `polish` bez stop-słów).
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-use rust_stemmers::{Algorithm, Stemmer};
+use snowball_stemmers_rs::{Algorithm, Stemmer};
 
 use super::tsearch::{self, MAX_LEXEME, MAX_POS, Node, Op, Operand, Part, Position, TsQuery, TsVector};
 use super::tsparse::{self, Token};
@@ -36,8 +36,8 @@ struct Lang {
     stop: Option<usize>,
 }
 
-/// Listy stop-słów, w kolejności `STOP_NAMES`.
-const STOP: [&str; 14] = [
+/// Listy stop-słów; indeksy w `LANGS`. Wszystkie poza polską to pliki PostgreSQL 19 (z projektu Snowball).
+const STOP: [&str; 16] = [
     include_str!("stop/danish.stop"),
     include_str!("stop/dutch.stop"),
     include_str!("stop/english.stop"),
@@ -46,7 +46,9 @@ const STOP: [&str; 14] = [
     include_str!("stop/german.stop"),
     include_str!("stop/hungarian.stop"),
     include_str!("stop/italian.stop"),
+    include_str!("stop/nepali.stop"),
     include_str!("stop/norwegian.stop"),
+    include_str!("stop/polish.stop"),
     include_str!("stop/portuguese.stop"),
     include_str!("stop/russian.stop"),
     include_str!("stop/spanish.stop"),
@@ -54,38 +56,52 @@ const STOP: [&str; 14] = [
     include_str!("stop/turkish.stop"),
 ];
 
-const LANGS: [(&str, Algorithm, Option<usize>); 18] = [
+/// Konfiguracje językowe PostgreSQL 19 (stemmery Snowball 3) i numer listy stop-słów. PostgreSQL nie ma listy dla `polish` –
+/// nasza jest własna (świadoma różnica, decyzja właściciela).
+const LANGS: [(&str, Algorithm, Option<usize>); 31] = [
     ("arabic", Algorithm::Arabic, None),
+    ("armenian", Algorithm::Armenian, None),
+    ("basque", Algorithm::Basque, None),
+    ("catalan", Algorithm::Catalan, None),
     ("danish", Algorithm::Danish, Some(0)),
     ("dutch", Algorithm::Dutch, Some(1)),
     ("english", Algorithm::English, Some(2)),
+    ("esperanto", Algorithm::Esperanto, None),
+    ("estonian", Algorithm::Estonian, None),
     ("finnish", Algorithm::Finnish, Some(3)),
     ("french", Algorithm::French, Some(4)),
     ("german", Algorithm::German, Some(5)),
     ("greek", Algorithm::Greek, None),
+    ("hindi", Algorithm::Hindi, None),
     ("hungarian", Algorithm::Hungarian, Some(6)),
+    ("indonesian", Algorithm::Indonesian, None),
+    ("irish", Algorithm::Irish, None),
     ("italian", Algorithm::Italian, Some(7)),
-    ("norwegian", Algorithm::Norwegian, Some(8)),
-    ("portuguese", Algorithm::Portuguese, Some(9)),
+    ("lithuanian", Algorithm::Lithuanian, None),
+    ("nepali", Algorithm::Nepali, Some(8)),
+    ("norwegian", Algorithm::Norwegian, Some(9)),
+    ("polish", Algorithm::Polish, Some(10)),
+    ("portuguese", Algorithm::Portuguese, Some(11)),
     ("romanian", Algorithm::Romanian, None),
-    ("russian", Algorithm::Russian, Some(10)),
-    ("spanish", Algorithm::Spanish, Some(11)),
-    ("swedish", Algorithm::Swedish, Some(12)),
+    ("russian", Algorithm::Russian, Some(12)),
+    ("serbian", Algorithm::Serbian, None),
+    ("spanish", Algorithm::Spanish, Some(13)),
+    ("swedish", Algorithm::Swedish, Some(14)),
     ("tamil", Algorithm::Tamil, None),
-    ("turkish", Algorithm::Turkish, Some(13)),
+    ("turkish", Algorithm::Turkish, Some(15)),
+    ("yiddish", Algorithm::Yiddish, None),
 ];
 
-/// Konfiguracje PostgreSQL, których nie mamy (brak stemmera w `rust-stemmers`).
-const MISSING: [&str; 10] =
-    ["armenian", "basque", "catalan", "hindi", "indonesian", "irish", "lithuanian", "nepali", "serbian", "yiddish"];
+/// Konfiguracje, w których słowa z samych liter ASCII idą przez słownik angielski (jak w PostgreSQL).
+const ASCII_ENGLISH: [&str; 2] = ["hindi", "russian"];
 
 fn stop_words(n: usize) -> &'static HashSet<Box<str>> {
-    static SETS: [OnceLock<HashSet<Box<str>>>; 14] = [const { OnceLock::new() }; 14];
+    static SETS: [OnceLock<HashSet<Box<str>>>; STOP.len()] = [const { OnceLock::new() }; STOP.len()];
     SETS[n].get_or_init(|| STOP[n].lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| lower(l).into()).collect())
 }
 
 fn stemmer(a: Algorithm) -> &'static Stemmer {
-    static STEMMERS: [OnceLock<Stemmer>; 18] = [const { OnceLock::new() }; 18];
+    static STEMMERS: [OnceLock<Stemmer>; LANGS.len()] = [const { OnceLock::new() }; LANGS.len()];
     let i = LANGS.iter().position(|l| l.1 == a).unwrap_or(0);
     STEMMERS[i].get_or_init(|| Stemmer::create(a))
 }
@@ -100,11 +116,8 @@ impl Config {
         }
         if let Some(&(name, algorithm, stop)) = LANGS.iter().find(|l| l.0 == key) {
             let words = Lang { algorithm, stop };
-            let ascii = if name == "russian" { Lang { algorithm: Algorithm::English, stop: Some(2) } } else { words };
+            let ascii = if ASCII_ENGLISH.contains(&name) { Lang { algorithm: Algorithm::English, stop: Some(2) } } else { words };
             return Ok(Config { name, words: Some(words), ascii: Some(ascii) });
-        }
-        if MISSING.contains(&key) {
-            return Err(sql_err("0A000", format!("text search configuration \"{key}\" is not supported")));
         }
         Err(sql_err("42704", format!("text search configuration \"{}\" does not exist", name.trim())))
     }
@@ -233,8 +246,17 @@ mod tests {
     fn configurations() {
         assert_eq!(v("simple", "The Fat Rats ate the fat cheese"), "'ate':4 'cheese':7 'fat':2,6 'rats':3 'the':1,5");
         assert_eq!(v("english", "The Fat Rats ate the fat cheese"), "'ate':4 'chees':7 'fat':2,6 'rat':3");
-        assert_eq!(Config::lookup("polish").unwrap_err().sqlstate(), "42704");
-        assert_eq!(Config::lookup("basque").unwrap_err().sqlstate(), "0A000");
+        assert_eq!(Config::lookup("klingon").unwrap_err().sqlstate(), "42704");
+        // przykład z PostgreSQL 19 ('i':6 tam zostaje – u nas to stop-słowo)
+        assert_eq!(
+            v("polish", "Niepokojące tajemnice, stopniowe odkrywanie sekretów i rozbudowane teorie przyciągnęły tłumy widzów."),
+            "'niepokoj':1 'odkrywan':4 'przyciągnęł':9 'rozbudowan':7 'sekret':5 'stopniow':3 'tajemnic':2 'teor':8 'tłum':10 'widz':11"
+        );
+        // hindi, jak russian: słowa ASCII przez angielski
+        assert_eq!(v("hindi", "running"), "'run':1");
+        for (name, ..) in LANGS {
+            assert!(!v(name, "abc").is_empty(), "{name}");
+        }
         let q = |f: fn(Config, &str) -> Result<TsQuery>, t: &str| f(Config::lookup("english").unwrap(), t).unwrap().to_string();
         assert_eq!(q(Config::to_tsquery, "foo-bar"), "'foo-bar' <-> 'foo' <-> 'bar'");
         assert_eq!(q(Config::phraseto_tsquery, "cat in the hat"), "'cat' <3> 'hat'");
