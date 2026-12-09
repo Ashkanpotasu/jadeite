@@ -1,0 +1,1169 @@
+package io.github.ashkanpotasu.jadeite;
+
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.RowIdLifetime;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.StringJoiner;
+
+/**
+ * Opis bazy dla narzędzi (Hibernate, Flyway, IDE). Dane o tabelach, kolumnach i kluczach to zwykłe zapytania do
+ * {@code information_schema}, więc pokazują to samo, co SQL. Nazwy typów jak w PostgreSQL ({@code int8},
+ * {@code varchar}), kolumny wyników jak w specyfikacji JDBC. Wszystko leży w jednym schemacie {@code public};
+ * katalog (baza) nazywa się {@code jadeite}, a w wynikach, jak w sterowniku PostgreSQL, ma wartość NULL.
+ */
+final class JadeiteDatabaseMetaData implements DatabaseMetaData {
+    /** Wersja silnika (taka sama jak w {@code core/Cargo.toml}). */
+    static final String PRODUCT_VERSION = "0.1.0";
+    static final int PRODUCT_MAJOR = 0, PRODUCT_MINOR = 1;
+
+    private final JadeiteConnection connection;
+
+    JadeiteDatabaseMetaData(JadeiteConnection connection) {
+        this.connection = connection;
+    }
+
+    // ---- typy: nazwa PostgreSQL (udt_name) → java.sql.Types i rozmiar ----
+
+    /** Kod {@code java.sql.Types} dla kolumny z nazwą typu {@code udt} (zgodny z {@link JadeiteResultSetMetaData}). */
+    private static String jdbcType(String udt) {
+        return "CASE " + udt + " WHEN 'bool' THEN 16 WHEN 'int2' THEN 5 WHEN 'int4' THEN 4 WHEN 'int8' THEN -5"
+                + " WHEN 'float8' THEN 8 WHEN 'text' THEN 12 WHEN 'varchar' THEN 12 WHEN 'bytea' THEN -2"
+                + " WHEN 'numeric' THEN 2 WHEN 'date' THEN 91 WHEN 'time' THEN 92 WHEN 'timestamp' THEN 93"
+                + " WHEN 'timestamptz' THEN 2014 ELSE 1111 END";
+    }
+
+    /** Część wspólna wyniku: od {@code FROM} kolumny {@code c} z {@code information_schema.columns}. */
+    private static final String COLUMNS = "SELECT NULL::text AS \"TABLE_CAT\", c.table_schema AS \"TABLE_SCHEM\","
+            + " c.table_name AS \"TABLE_NAME\", c.column_name AS \"COLUMN_NAME\","
+            + " " + jdbcType("c.udt_name") + " AS \"DATA_TYPE\", c.udt_name AS \"TYPE_NAME\","
+            + " CASE c.udt_name WHEN 'varchar' THEN COALESCE(c.character_maximum_length, 2147483647)"
+            + "  WHEN 'numeric' THEN COALESCE(c.numeric_precision, 1000) WHEN 'int2' THEN 5 WHEN 'int4' THEN 10"
+            + "  WHEN 'int8' THEN 19 WHEN 'float8' THEN 17 WHEN 'bool' THEN 1 WHEN 'date' THEN 13 WHEN 'time' THEN 15"
+            + "  WHEN 'timestamp' THEN 29 WHEN 'timestamptz' THEN 35 WHEN 'uuid' THEN 36 ELSE 2147483647 END AS \"COLUMN_SIZE\","
+            + " NULL::integer AS \"BUFFER_LENGTH\","
+            + " CASE WHEN c.udt_name = 'numeric' THEN COALESCE(c.numeric_scale, 0)"
+            + "  WHEN c.udt_name IN ('time', 'timestamp', 'timestamptz') THEN c.datetime_precision"
+            + "  WHEN c.udt_name = 'float8' THEN 17 ELSE 0 END AS \"DECIMAL_DIGITS\","
+            + " CASE WHEN c.udt_name IN ('int2', 'int4', 'int8', 'float8', 'numeric') THEN 10 END AS \"NUM_PREC_RADIX\","
+            + " CASE c.is_nullable WHEN 'YES' THEN 1 ELSE 0 END AS \"NULLABLE\", NULL::text AS \"REMARKS\","
+            + " c.column_default AS \"COLUMN_DEF\", NULL::integer AS \"SQL_DATA_TYPE\", NULL::integer AS \"SQL_DATETIME_SUB\","
+            + " c.character_octet_length AS \"CHAR_OCTET_LENGTH\", c.ordinal_position AS \"ORDINAL_POSITION\","
+            + " c.is_nullable AS \"IS_NULLABLE\", NULL::text AS \"SCOPE_CATALOG\", NULL::text AS \"SCOPE_SCHEMA\","
+            + " NULL::text AS \"SCOPE_TABLE\", NULL::smallint AS \"SOURCE_DATA_TYPE\","
+            + " CASE WHEN c.is_identity = 'YES' OR c.column_default LIKE 'nextval(%' THEN 'YES' ELSE 'NO' END AS \"IS_AUTOINCREMENT\","
+            + " CASE c.is_generated WHEN 'ALWAYS' THEN 'YES' ELSE 'NO' END AS \"IS_GENERATEDCOLUMN\""
+            + " FROM information_schema.columns c WHERE true";
+
+    /** Klucze obce: {@code rc} = ograniczenie, {@code fk} = kolumny wskazujące, {@code pk} = wskazywane. */
+    private static final String KEYS = "SELECT NULL::text AS \"PKTABLE_CAT\", pk.table_schema AS \"PKTABLE_SCHEM\","
+            + " pk.table_name AS \"PKTABLE_NAME\", pk.column_name AS \"PKCOLUMN_NAME\", NULL::text AS \"FKTABLE_CAT\","
+            + " fk.table_schema AS \"FKTABLE_SCHEM\", fk.table_name AS \"FKTABLE_NAME\", fk.column_name AS \"FKCOLUMN_NAME\","
+            + " fk.ordinal_position::smallint AS \"KEY_SEQ\", " + rule("rc.update_rule") + " AS \"UPDATE_RULE\", "
+            + rule("rc.delete_rule") + " AS \"DELETE_RULE\", rc.constraint_name AS \"FK_NAME\","
+            + " rc.unique_constraint_name AS \"PK_NAME\", " + importedKeyNotDeferrable + "::smallint AS \"DEFERRABILITY\""
+            + " FROM information_schema.referential_constraints rc"
+            + " JOIN information_schema.key_column_usage fk ON fk.constraint_name = rc.constraint_name"
+            + " JOIN information_schema.key_column_usage pk ON pk.constraint_name = rc.unique_constraint_name"
+            + "  AND pk.ordinal_position = fk.position_in_unique_constraint WHERE true";
+
+    private static String rule(String column) {
+        return "CASE " + column + " WHEN 'CASCADE' THEN " + importedKeyCascade + " WHEN 'RESTRICT' THEN "
+                + importedKeyRestrict + " WHEN 'SET NULL' THEN " + importedKeySetNull + " WHEN 'SET DEFAULT' THEN "
+                + importedKeySetDefault + " ELSE " + importedKeyNoAction + " END::smallint";
+    }
+
+    // ---- wykonanie ----
+
+    /** Zapytanie budowane z warunków; parametry idą osobno, więc nazwy z cudzysłowami są bezpieczne. */
+    private final class Query {
+        private final StringBuilder sql;
+        private final List<String> params = new ArrayList<>();
+
+        Query(String base) {
+            sql = new StringBuilder(base);
+        }
+
+        /** Warunek ze wzorcem JDBC ({@code %}, {@code _}, ucieczka {@code \}); NULL = bez warunku. */
+        Query like(String column, String pattern) {
+            if (pattern != null) {
+                sql.append(" AND ").append(column).append(" LIKE ? ESCAPE '\\'");
+                params.add(pattern);
+            }
+            return this;
+        }
+
+        /** Dokładna nazwa; NULL = bez warunku. */
+        Query eq(String column, String value) {
+            if (value != null) {
+                sql.append(" AND ").append(column).append(" = ?");
+                params.add(value);
+            }
+            return this;
+        }
+
+        Query and(String condition) {
+            sql.append(" AND ").append(condition);
+            return this;
+        }
+
+        ResultSet run(String orderBy) throws SQLException {
+            if (orderBy != null) {
+                sql.append(" ORDER BY ").append(orderBy);
+            }
+            return execute(sql.toString(), params.toArray(new String[0]));
+        }
+    }
+
+    private ResultSet execute(String sql, String... params) throws SQLException {
+        PreparedStatement ps = connection.prepareStatement(sql);
+        try {
+            for (int i = 0; i < params.length; i++) {
+                ps.setString(i + 1, params[i]);
+            }
+            ps.closeOnCompletion();
+            return ps.executeQuery();
+        } catch (SQLException | RuntimeException e) {
+            ps.close();
+            throw e;
+        }
+    }
+
+    /** Pusty wynik z podanymi kolumnami (typ tekstowy). */
+    private ResultSet empty(String... columns) throws SQLException {
+        StringJoiner s = new StringJoiner(", ", "SELECT ", " WHERE false");
+        for (String c : columns) {
+            s.add("NULL::text AS \"" + c + "\"");
+        }
+        return execute(s.toString());
+    }
+
+    /**
+     * Czy katalog z argumentu obejmuje naszą bazę: NULL (bez warunku), pusty napis („bez katalogu” – tak jest w wynikach)
+     * albo nazwa bazy. Inny katalog nie ma niczego.
+     */
+    private static boolean catalogMatches(String catalog) {
+        return catalog == null || catalog.isEmpty() || catalog.equals("jadeite");
+    }
+
+    // ---- tabele, kolumny, klucze ----
+
+    @Override
+    public ResultSet getTables(String catalog, String schemaPattern, String tableNamePattern, String[] types) throws SQLException {
+        boolean tables = types == null;
+        if (types != null) {
+            for (String t : types) {
+                tables |= "TABLE".equalsIgnoreCase(t);
+            }
+        }
+        Query q = new Query("SELECT NULL::text AS \"TABLE_CAT\", table_schema AS \"TABLE_SCHEM\", table_name AS \"TABLE_NAME\","
+                + " 'TABLE' AS \"TABLE_TYPE\", NULL::text AS \"REMARKS\", NULL::text AS \"TYPE_CAT\", NULL::text AS \"TYPE_SCHEM\","
+                + " NULL::text AS \"TYPE_NAME\", NULL::text AS \"SELF_REFERENCING_COL_NAME\", NULL::text AS \"REF_GENERATION\""
+                + " FROM information_schema.tables WHERE table_type = 'BASE TABLE'");
+        if (!tables || !catalogMatches(catalog)) {
+            q.and("false");
+        }
+        return q.like("table_schema", schemaPattern).like("table_name", tableNamePattern).run("2, 3");
+    }
+
+    @Override
+    public ResultSet getColumns(String catalog, String schemaPattern, String tableNamePattern, String columnNamePattern)
+            throws SQLException {
+        Query q = new Query(COLUMNS);
+        if (!catalogMatches(catalog)) {
+            q.and("false");
+        }
+        return q.like("c.table_schema", schemaPattern).like("c.table_name", tableNamePattern)
+                .like("c.column_name", columnNamePattern).run("2, 3, 17");
+    }
+
+    @Override
+    public ResultSet getPrimaryKeys(String catalog, String schema, String table) throws SQLException {
+        Query q = new Query("SELECT NULL::text AS \"TABLE_CAT\", k.table_schema AS \"TABLE_SCHEM\", k.table_name AS \"TABLE_NAME\","
+                + " k.column_name AS \"COLUMN_NAME\", k.ordinal_position::smallint AS \"KEY_SEQ\", k.constraint_name AS \"PK_NAME\""
+                + " FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage k"
+                + " ON k.constraint_name = tc.constraint_name AND k.table_name = tc.table_name"
+                + " WHERE tc.constraint_type = 'PRIMARY KEY'");
+        if (!catalogMatches(catalog)) {
+            q.and("false");
+        }
+        return q.eq("k.table_schema", schema).eq("k.table_name", table).run("3, 5");
+    }
+
+    @Override
+    public ResultSet getImportedKeys(String catalog, String schema, String table) throws SQLException {
+        Query q = new Query(KEYS);
+        if (!catalogMatches(catalog)) {
+            q.and("false");
+        }
+        return q.eq("fk.table_schema", schema).eq("fk.table_name", table).run("2, 3, 9");
+    }
+
+    @Override
+    public ResultSet getExportedKeys(String catalog, String schema, String table) throws SQLException {
+        Query q = new Query(KEYS);
+        if (!catalogMatches(catalog)) {
+            q.and("false");
+        }
+        return q.eq("pk.table_schema", schema).eq("pk.table_name", table).run("6, 7, 9");
+    }
+
+    @Override
+    public ResultSet getCrossReference(String parentCatalog, String parentSchema, String parentTable, String foreignCatalog,
+            String foreignSchema, String foreignTable) throws SQLException {
+        Query q = new Query(KEYS);
+        if (!catalogMatches(parentCatalog) || !catalogMatches(foreignCatalog)) {
+            q.and("false");
+        }
+        return q.eq("pk.table_schema", parentSchema).eq("pk.table_name", parentTable).eq("fk.table_schema", foreignSchema)
+                .eq("fk.table_name", foreignTable).run("6, 7, 9");
+    }
+
+    /**
+     * Indeksy. {@code information_schema} zna tylko ograniczenia, więc są tu klucz główny i UNIQUE; zwykłe indeksy
+     * ({@code CREATE INDEX}) jeszcze się nie pokazują.
+     */
+    @Override
+    public ResultSet getIndexInfo(String catalog, String schema, String table, boolean unique, boolean approximate)
+            throws SQLException {
+        Query q = new Query("SELECT NULL::text AS \"TABLE_CAT\", k.table_schema AS \"TABLE_SCHEM\", k.table_name AS \"TABLE_NAME\","
+                + " false AS \"NON_UNIQUE\", NULL::text AS \"INDEX_QUALIFIER\", k.constraint_name AS \"INDEX_NAME\","
+                + " " + tableIndexOther + "::smallint AS \"TYPE\", k.ordinal_position::smallint AS \"ORDINAL_POSITION\","
+                + " k.column_name AS \"COLUMN_NAME\", 'A' AS \"ASC_OR_DESC\", 0::bigint AS \"CARDINALITY\","
+                + " 0::bigint AS \"PAGES\", NULL::text AS \"FILTER_CONDITION\""
+                + " FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage k"
+                + " ON k.constraint_name = tc.constraint_name AND k.table_name = tc.table_name"
+                + " WHERE tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE')");
+        if (!catalogMatches(catalog)) {
+            q.and("false");
+        }
+        return q.eq("k.table_schema", schema).eq("k.table_name", table).run("4, 6, 8");
+    }
+
+    @Override
+    public ResultSet getSchemas() throws SQLException {
+        return getSchemas(null, null);
+    }
+
+    @Override
+    public ResultSet getSchemas(String catalog, String schemaPattern) throws SQLException {
+        Query q = new Query("SELECT schema_name AS \"TABLE_SCHEM\", catalog_name AS \"TABLE_CATALOG\""
+                + " FROM information_schema.schemata WHERE true");
+        if (!catalogMatches(catalog)) {
+            q.and("false");
+        }
+        return q.like("schema_name", schemaPattern).run("1");
+    }
+
+    @Override
+    public ResultSet getCatalogs() throws SQLException {
+        return execute("SELECT 'jadeite' AS \"TABLE_CAT\"");
+    }
+
+    @Override
+    public ResultSet getTableTypes() throws SQLException {
+        return execute("SELECT 'TABLE' AS \"TABLE_TYPE\"");
+    }
+
+    @Override
+    public ResultSet getTypeInfo() throws SQLException {
+        // nazwa, kod JDBC, precyzja, przedrostek/przyrostek literału, parametry, wielkość liter, bez znaku, skale
+        String[][] types = {
+            {"bool", "16", "1", null, null, null, "f", "t", "0", "0"},
+            {"int2", "5", "5", null, null, null, "f", "f", "0", "0"},
+            {"int4", "4", "10", null, null, null, "f", "f", "0", "0"},
+            {"int8", "-5", "19", null, null, null, "f", "f", "0", "0"},
+            {"float8", "8", "17", null, null, null, "f", "f", "0", "0"},
+            {"numeric", "2", "1000", null, null, "precision,scale", "f", "f", "0", "1000"},
+            {"text", "12", "2147483647", "'", "'", null, "t", "t", "0", "0"},
+            {"varchar", "12", "10485760", "'", "'", "max length", "t", "t", "0", "0"},
+            {"bytea", "-2", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"date", "91", "13", "'", "'", null, "f", "t", "0", "0"},
+            {"time", "92", "15", "'", "'", "precision", "f", "t", "0", "6"},
+            {"timestamp", "93", "29", "'", "'", "precision", "f", "t", "0", "6"},
+            {"timestamptz", "2014", "35", "'", "'", "precision", "f", "t", "0", "6"},
+            {"uuid", "1111", "36", "'", "'", null, "f", "t", "0", "0"},
+            {"json", "1111", "2147483647", "'", "'", null, "t", "t", "0", "0"},
+            {"jsonb", "1111", "2147483647", "'", "'", null, "t", "t", "0", "0"},
+        };
+        StringJoiner values = new StringJoiner(", ");
+        List<String> params = new ArrayList<>();
+        for (String[] t : types) {
+            values.add("(?::text, " + t[1] + ", " + t[2] + ", ?::text, ?::text, ?::text, '" + t[6] + "'::boolean, '"
+                    + t[7] + "'::boolean, " + t[8] + ", " + t[9] + ")");
+            params.add(t[0]);
+            params.add(t[3]);
+            params.add(t[4]);
+            params.add(t[5]);
+        }
+        String sql = "SELECT name AS \"TYPE_NAME\", code AS \"DATA_TYPE\", prec AS \"PRECISION\", prefix AS \"LITERAL_PREFIX\","
+                + " suffix AS \"LITERAL_SUFFIX\", params AS \"CREATE_PARAMS\", " + typeNullable + "::smallint AS \"NULLABLE\","
+                + " cs AS \"CASE_SENSITIVE\", (CASE WHEN searchable THEN " + typeSearchable + " ELSE " + typePredBasic
+                + " END)::smallint AS \"SEARCHABLE\", NOT (code IN (4, -5, 5, 8, 2)) AS \"UNSIGNED_ATTRIBUTE\","
+                + " false AS \"FIXED_PREC_SCALE\", false AS \"AUTO_INCREMENT\", name AS \"LOCAL_TYPE_NAME\","
+                + " min_scale::smallint AS \"MINIMUM_SCALE\", max_scale::smallint AS \"MAXIMUM_SCALE\","
+                + " NULL::integer AS \"SQL_DATA_TYPE\", NULL::integer AS \"SQL_DATETIME_SUB\","
+                + " CASE WHEN code IN (4, -5, 5, 8, 2) THEN 10 END AS \"NUM_PREC_RADIX\""
+                + " FROM (VALUES " + values + ") AS t(name, code, prec, prefix, suffix, params, cs, searchable, min_scale, max_scale)"
+                + " ORDER BY 2, 1";
+        return execute(sql, params.toArray(new String[0]));
+    }
+
+    // ---- puste: obiektów tego rodzaju nie ma ----
+
+    @Override
+    public ResultSet getProcedures(String catalog, String schemaPattern, String procedureNamePattern) throws SQLException {
+        return empty("PROCEDURE_CAT", "PROCEDURE_SCHEM", "PROCEDURE_NAME", "R1", "R2", "R3", "REMARKS", "PROCEDURE_TYPE",
+                "SPECIFIC_NAME");
+    }
+
+    @Override
+    public ResultSet getProcedureColumns(String catalog, String schemaPattern, String procedureNamePattern,
+            String columnNamePattern) throws SQLException {
+        return empty("PROCEDURE_CAT", "PROCEDURE_SCHEM", "PROCEDURE_NAME", "COLUMN_NAME", "COLUMN_TYPE", "DATA_TYPE",
+                "TYPE_NAME", "PRECISION", "LENGTH", "SCALE", "RADIX", "NULLABLE", "REMARKS", "COLUMN_DEF", "SQL_DATA_TYPE",
+                "SQL_DATETIME_SUB", "CHAR_OCTET_LENGTH", "ORDINAL_POSITION", "IS_NULLABLE", "SPECIFIC_NAME");
+    }
+
+    @Override
+    public ResultSet getFunctions(String catalog, String schemaPattern, String functionNamePattern) throws SQLException {
+        return empty("FUNCTION_CAT", "FUNCTION_SCHEM", "FUNCTION_NAME", "REMARKS", "FUNCTION_TYPE", "SPECIFIC_NAME");
+    }
+
+    @Override
+    public ResultSet getFunctionColumns(String catalog, String schemaPattern, String functionNamePattern,
+            String columnNamePattern) throws SQLException {
+        return empty("FUNCTION_CAT", "FUNCTION_SCHEM", "FUNCTION_NAME", "COLUMN_NAME", "COLUMN_TYPE", "DATA_TYPE",
+                "TYPE_NAME", "PRECISION", "LENGTH", "SCALE", "RADIX", "NULLABLE", "REMARKS", "CHAR_OCTET_LENGTH",
+                "ORDINAL_POSITION", "IS_NULLABLE", "SPECIFIC_NAME");
+    }
+
+    @Override
+    public ResultSet getColumnPrivileges(String catalog, String schema, String table, String columnNamePattern)
+            throws SQLException {
+        return empty("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "COLUMN_NAME", "GRANTOR", "GRANTEE", "PRIVILEGE",
+                "IS_GRANTABLE");
+    }
+
+    @Override
+    public ResultSet getTablePrivileges(String catalog, String schemaPattern, String tableNamePattern) throws SQLException {
+        return empty("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "GRANTOR", "GRANTEE", "PRIVILEGE", "IS_GRANTABLE");
+    }
+
+    @Override
+    public ResultSet getBestRowIdentifier(String catalog, String schema, String table, int scope, boolean nullable)
+            throws SQLException {
+        return empty("SCOPE", "COLUMN_NAME", "DATA_TYPE", "TYPE_NAME", "COLUMN_SIZE", "BUFFER_LENGTH", "DECIMAL_DIGITS",
+                "PSEUDO_COLUMN");
+    }
+
+    @Override
+    public ResultSet getVersionColumns(String catalog, String schema, String table) throws SQLException {
+        return empty("SCOPE", "COLUMN_NAME", "DATA_TYPE", "TYPE_NAME", "COLUMN_SIZE", "BUFFER_LENGTH", "DECIMAL_DIGITS",
+                "PSEUDO_COLUMN");
+    }
+
+    @Override
+    public ResultSet getUDTs(String catalog, String schemaPattern, String typeNamePattern, int[] types) throws SQLException {
+        return empty("TYPE_CAT", "TYPE_SCHEM", "TYPE_NAME", "CLASS_NAME", "DATA_TYPE", "REMARKS", "BASE_TYPE");
+    }
+
+    @Override
+    public ResultSet getSuperTypes(String catalog, String schemaPattern, String typeNamePattern) throws SQLException {
+        return empty("TYPE_CAT", "TYPE_SCHEM", "TYPE_NAME", "SUPERTYPE_CAT", "SUPERTYPE_SCHEM", "SUPERTYPE_NAME");
+    }
+
+    @Override
+    public ResultSet getSuperTables(String catalog, String schemaPattern, String tableNamePattern) throws SQLException {
+        return empty("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "SUPERTABLE_NAME");
+    }
+
+    @Override
+    public ResultSet getAttributes(String catalog, String schemaPattern, String typeNamePattern, String attributeNamePattern)
+            throws SQLException {
+        return empty("TYPE_CAT", "TYPE_SCHEM", "TYPE_NAME", "ATTR_NAME", "DATA_TYPE", "ATTR_TYPE_NAME", "ATTR_SIZE",
+                "DECIMAL_DIGITS", "NUM_PREC_RADIX", "NULLABLE", "REMARKS", "ATTR_DEF", "SQL_DATA_TYPE", "SQL_DATETIME_SUB",
+                "CHAR_OCTET_LENGTH", "ORDINAL_POSITION", "IS_NULLABLE", "SCOPE_CATALOG", "SCOPE_SCHEMA", "SCOPE_TABLE",
+                "SOURCE_DATA_TYPE");
+    }
+
+    @Override
+    public ResultSet getClientInfoProperties() throws SQLException {
+        return empty("NAME", "MAX_LEN", "DEFAULT_VALUE", "DESCRIPTION");
+    }
+
+    @Override
+    public ResultSet getPseudoColumns(String catalog, String schemaPattern, String tableNamePattern, String columnNamePattern)
+            throws SQLException {
+        return empty("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "COLUMN_NAME", "DATA_TYPE", "COLUMN_SIZE", "DECIMAL_DIGITS",
+                "NUM_PREC_RADIX", "COLUMN_USAGE", "REMARKS", "CHAR_OCTET_LENGTH", "IS_NULLABLE");
+    }
+
+    // ---- produkt i sterownik ----
+
+    @Override
+    public String getDatabaseProductName() {
+        return "Jadeite";
+    }
+
+    @Override
+    public String getDatabaseProductVersion() {
+        return PRODUCT_VERSION;
+    }
+
+    @Override
+    public int getDatabaseMajorVersion() {
+        return PRODUCT_MAJOR;
+    }
+
+    @Override
+    public int getDatabaseMinorVersion() {
+        return PRODUCT_MINOR;
+    }
+
+    @Override
+    public String getDriverName() {
+        return "Jadeite JDBC Driver";
+    }
+
+    @Override
+    public String getDriverVersion() {
+        return JadeiteDriver.MAJOR + "." + JadeiteDriver.MINOR;
+    }
+
+    @Override
+    public int getDriverMajorVersion() {
+        return JadeiteDriver.MAJOR;
+    }
+
+    @Override
+    public int getDriverMinorVersion() {
+        return JadeiteDriver.MINOR;
+    }
+
+    @Override
+    public int getJDBCMajorVersion() {
+        return 4;
+    }
+
+    @Override
+    public int getJDBCMinorVersion() {
+        return 3;
+    }
+
+    @Override
+    public String getURL() {
+        return connection.url();
+    }
+
+    @Override
+    public String getUserName() {
+        return ""; // baza wbudowana nie ma użytkowników
+    }
+
+    @Override
+    public boolean isReadOnly() throws SQLException {
+        return connection.isReadOnly();
+    }
+
+    @Override
+    public Connection getConnection() {
+        return connection;
+    }
+
+    // ---- nazwy i składnia (jak w PostgreSQL) ----
+
+    @Override
+    public boolean nullsAreSortedHigh() {
+        return true; // NULL jest większy od każdej wartości
+    }
+
+    @Override
+    public boolean nullsAreSortedLow() {
+        return false;
+    }
+
+    @Override
+    public boolean nullsAreSortedAtStart() {
+        return false;
+    }
+
+    @Override
+    public boolean nullsAreSortedAtEnd() {
+        return false;
+    }
+
+    @Override
+    public boolean usesLocalFiles() {
+        return true;
+    }
+
+    @Override
+    public boolean usesLocalFilePerTable() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsMixedCaseIdentifiers() {
+        return false;
+    }
+
+    @Override
+    public boolean storesUpperCaseIdentifiers() {
+        return false;
+    }
+
+    @Override
+    public boolean storesLowerCaseIdentifiers() {
+        return true; // nazwy bez cudzysłowu zamieniane na małe litery
+    }
+
+    @Override
+    public boolean storesMixedCaseIdentifiers() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsMixedCaseQuotedIdentifiers() {
+        return true;
+    }
+
+    @Override
+    public boolean storesUpperCaseQuotedIdentifiers() {
+        return false;
+    }
+
+    @Override
+    public boolean storesLowerCaseQuotedIdentifiers() {
+        return false;
+    }
+
+    @Override
+    public boolean storesMixedCaseQuotedIdentifiers() {
+        return false;
+    }
+
+    @Override
+    public String getIdentifierQuoteString() {
+        return "\"";
+    }
+
+    @Override
+    public String getSQLKeywords() {
+        return ""; // słowa spoza SQL:2003; nasze zastrzeżone są wszystkie także w standardzie
+    }
+
+    @Override
+    public String getNumericFunctions() {
+        return "abs,ceil,ceiling,floor,mod,power,round,sign,sqrt,trunc";
+    }
+
+    @Override
+    public String getStringFunctions() {
+        return "char_length,character_length,concat,length,lower,ltrim,position,replace,rtrim,substr,substring,trim,upper";
+    }
+
+    @Override
+    public String getSystemFunctions() {
+        return "coalesce,current_database,current_schema,nullif,version";
+    }
+
+    @Override
+    public String getTimeDateFunctions() {
+        return "current_date,current_time,current_timestamp,date_trunc,extract,localtime,localtimestamp,now";
+    }
+
+    @Override
+    public String getSearchStringEscape() {
+        return "\\";
+    }
+
+    @Override
+    public String getExtraNameCharacters() {
+        return "";
+    }
+
+    @Override
+    public String getSchemaTerm() {
+        return "schema";
+    }
+
+    @Override
+    public String getProcedureTerm() {
+        return "function";
+    }
+
+    @Override
+    public String getCatalogTerm() {
+        return "database";
+    }
+
+    @Override
+    public boolean isCatalogAtStart() {
+        return true;
+    }
+
+    @Override
+    public String getCatalogSeparator() {
+        return ".";
+    }
+
+    // ---- możliwości SQL ----
+
+    @Override
+    public boolean allProceduresAreCallable() {
+        return true;
+    }
+
+    @Override
+    public boolean allTablesAreSelectable() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsAlterTableWithAddColumn() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsAlterTableWithDropColumn() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsColumnAliasing() {
+        return true;
+    }
+
+    @Override
+    public boolean nullPlusNonNullIsNull() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsConvert() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsConvert(int fromType, int toType) {
+        return false;
+    }
+
+    @Override
+    public boolean supportsTableCorrelationNames() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsDifferentTableCorrelationNames() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsExpressionsInOrderBy() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsOrderByUnrelated() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsGroupBy() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsGroupByUnrelated() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsGroupByBeyondSelect() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsLikeEscapeClause() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsMultipleResultSets() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsMultipleTransactions() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsNonNullableColumns() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsMinimumSQLGrammar() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsCoreSQLGrammar() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsExtendedSQLGrammar() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsANSI92EntryLevelSQL() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsANSI92IntermediateSQL() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsANSI92FullSQL() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsIntegrityEnhancementFacility() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsOuterJoins() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsFullOuterJoins() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsLimitedOuterJoins() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsSchemasInDataManipulation() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsSchemasInProcedureCalls() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsSchemasInTableDefinitions() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsSchemasInIndexDefinitions() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsSchemasInPrivilegeDefinitions() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsCatalogsInDataManipulation() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsCatalogsInProcedureCalls() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsCatalogsInTableDefinitions() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsCatalogsInIndexDefinitions() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsCatalogsInPrivilegeDefinitions() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsPositionedDelete() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsPositionedUpdate() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsSelectForUpdate() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsStoredProcedures() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsSubqueriesInComparisons() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsSubqueriesInExists() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsSubqueriesInIns() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsSubqueriesInQuantifieds() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsCorrelatedSubqueries() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsUnion() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsUnionAll() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsOpenCursorsAcrossCommit() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsOpenCursorsAcrossRollback() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsOpenStatementsAcrossCommit() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsOpenStatementsAcrossRollback() {
+        return true;
+    }
+
+    // ---- limity (0 = brak albo nieznany) ----
+
+    @Override
+    public int getMaxBinaryLiteralLength() {
+        return 0;
+    }
+
+    @Override
+    public int getMaxCharLiteralLength() {
+        return 0;
+    }
+
+    @Override
+    public int getMaxColumnNameLength() {
+        return 0;
+    }
+
+    @Override
+    public int getMaxColumnsInGroupBy() {
+        return 0;
+    }
+
+    @Override
+    public int getMaxColumnsInIndex() {
+        return 0;
+    }
+
+    @Override
+    public int getMaxColumnsInOrderBy() {
+        return 0;
+    }
+
+    @Override
+    public int getMaxColumnsInSelect() {
+        return 0;
+    }
+
+    @Override
+    public int getMaxColumnsInTable() {
+        return 0;
+    }
+
+    @Override
+    public int getMaxConnections() {
+        return 0;
+    }
+
+    @Override
+    public int getMaxCursorNameLength() {
+        return 0;
+    }
+
+    @Override
+    public int getMaxIndexLength() {
+        return 512; // klucz indeksu (MAX_KEY_SIZE)
+    }
+
+    @Override
+    public int getMaxSchemaNameLength() {
+        return 0;
+    }
+
+    @Override
+    public int getMaxProcedureNameLength() {
+        return 0;
+    }
+
+    @Override
+    public int getMaxCatalogNameLength() {
+        return 0;
+    }
+
+    @Override
+    public int getMaxRowSize() {
+        return 0;
+    }
+
+    @Override
+    public boolean doesMaxRowSizeIncludeBlobs() {
+        return false;
+    }
+
+    @Override
+    public int getMaxStatementLength() {
+        return 0;
+    }
+
+    @Override
+    public int getMaxStatements() {
+        return 0;
+    }
+
+    @Override
+    public int getMaxTableNameLength() {
+        return 0;
+    }
+
+    @Override
+    public int getMaxTablesInSelect() {
+        return 0;
+    }
+
+    @Override
+    public int getMaxUserNameLength() {
+        return 0;
+    }
+
+    // ---- transakcje i wyniki ----
+
+    @Override
+    public int getDefaultTransactionIsolation() {
+        return Connection.TRANSACTION_READ_COMMITTED;
+    }
+
+    @Override
+    public boolean supportsTransactions() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsTransactionIsolationLevel(int level) {
+        return level == Connection.TRANSACTION_READ_UNCOMMITTED || level == Connection.TRANSACTION_READ_COMMITTED
+                || level == Connection.TRANSACTION_REPEATABLE_READ || level == Connection.TRANSACTION_SERIALIZABLE;
+    }
+
+    @Override
+    public boolean supportsDataDefinitionAndDataManipulationTransactions() {
+        return true; // CREATE/ALTER/DROP w transakcji, z rollbackiem
+    }
+
+    @Override
+    public boolean supportsDataManipulationTransactionsOnly() {
+        return false;
+    }
+
+    @Override
+    public boolean dataDefinitionCausesTransactionCommit() {
+        return false;
+    }
+
+    @Override
+    public boolean dataDefinitionIgnoredInTransactions() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsResultSetType(int type) {
+        return type == ResultSet.TYPE_FORWARD_ONLY;
+    }
+
+    @Override
+    public boolean supportsResultSetConcurrency(int type, int concurrency) {
+        return type == ResultSet.TYPE_FORWARD_ONLY && concurrency == ResultSet.CONCUR_READ_ONLY;
+    }
+
+    @Override
+    public boolean ownUpdatesAreVisible(int type) {
+        return false;
+    }
+
+    @Override
+    public boolean ownDeletesAreVisible(int type) {
+        return false;
+    }
+
+    @Override
+    public boolean ownInsertsAreVisible(int type) {
+        return false;
+    }
+
+    @Override
+    public boolean othersUpdatesAreVisible(int type) {
+        return false;
+    }
+
+    @Override
+    public boolean othersDeletesAreVisible(int type) {
+        return false;
+    }
+
+    @Override
+    public boolean othersInsertsAreVisible(int type) {
+        return false;
+    }
+
+    @Override
+    public boolean updatesAreDetected(int type) {
+        return false;
+    }
+
+    @Override
+    public boolean deletesAreDetected(int type) {
+        return false;
+    }
+
+    @Override
+    public boolean insertsAreDetected(int type) {
+        return false;
+    }
+
+    @Override
+    public boolean supportsBatchUpdates() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsSavepoints() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsNamedParameters() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsMultipleOpenResults() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsGetGeneratedKeys() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsResultSetHoldability(int holdability) {
+        return holdability == ResultSet.HOLD_CURSORS_OVER_COMMIT;
+    }
+
+    @Override
+    public int getResultSetHoldability() {
+        return ResultSet.HOLD_CURSORS_OVER_COMMIT;
+    }
+
+    @Override
+    public int getSQLStateType() {
+        return sqlStateSQL;
+    }
+
+    @Override
+    public boolean locatorsUpdateCopy() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsStatementPooling() {
+        return false;
+    }
+
+    @Override
+    public RowIdLifetime getRowIdLifetime() {
+        return RowIdLifetime.ROWID_UNSUPPORTED;
+    }
+
+    @Override
+    public boolean supportsStoredFunctionsUsingCallSyntax() {
+        return false;
+    }
+
+    @Override
+    public boolean autoCommitFailureClosesAllResultSets() {
+        return false;
+    }
+
+    @Override
+    public boolean generatedKeyAlwaysReturned() {
+        return true;
+    }
+
+    @Override
+    public <T> T unwrap(Class<T> iface) throws SQLException {
+        if (iface.isInstance(this)) {
+            return iface.cast(this);
+        }
+        throw new SQLException("not a wrapper for " + iface.getName(), "HY000");
+    }
+
+    @Override
+    public boolean isWrapperFor(Class<?> iface) {
+        return iface.isInstance(this);
+    }
+}

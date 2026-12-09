@@ -1,0 +1,484 @@
+package io.github.ashkanpotasu.jadeite;
+
+import java.lang.ref.Cleaner;
+import java.nio.file.Path;
+import java.sql.Array;
+import java.sql.Blob;
+import java.sql.CallableStatement;
+import java.sql.Clob;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.NClob;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLClientInfoException;
+import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLNonTransientConnectionException;
+import java.sql.SQLWarning;
+import java.sql.SQLXML;
+import java.sql.Savepoint;
+import java.sql.Statement;
+import java.sql.Struct;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Properties;
+import java.util.Set;
+import java.util.concurrent.Executor;
+
+/**
+ * Połączenie z bazą Jadeite. Poza metodami JDBC ma operacje na całej bazie: kopię zapasową online
+ * ({@link #backupTo}), zmianę hasła i checkpoint. Dostęp przez {@code connection.unwrap(JadeiteConnection.class)}.
+ *
+ * <p>Transakcje jak w PostgreSQL (READ COMMITTED): po {@code setAutoCommit(false)} odczyty widzą dane
+ * zatwierdzone przed każdą instrukcją, a transakcja pisząca zaczyna się przy pierwszej zmianie danych.
+ * Pisarz jest jeden na bazę – drugi czeka do {@code busyTimeout}. SERIALIZABLE i REPEATABLE READ dają pełną
+ * serializowalność. Po błędzie każda instrukcja daje 25P02 aż do {@code rollback()}.
+ */
+public final class JadeiteConnection implements Connection {
+    private static final Cleaner CLEANER = Cleaner.create();
+
+    private final long handle;
+    private final String url;
+    private final Cleaner.Cleanable cleanable;
+    private final Set<JadeiteStatement> statements = Collections.synchronizedSet(new HashSet<>());
+    private volatile boolean closed;
+    private boolean autoCommit = true;
+    private boolean readOnly;
+    private int isolation = TRANSACTION_READ_COMMITTED;
+
+    /** Zamknięcie uchwytu natywnego, także gdy połączenie zgubiono bez {@code close()}. */
+    private record Closer(long handle) implements Runnable {
+        @Override
+        public void run() {
+            try {
+                Native.close(handle);
+            } catch (SQLException ignored) {
+                // zamknięcie nie zgłasza błędów, a z wątku Cleanera i tak nie ma komu ich oddać
+            }
+        }
+    }
+
+    JadeiteConnection(long handle, String url) {
+        this.handle = handle;
+        this.url = url;
+        this.cleanable = CLEANER.register(this, new Closer(handle));
+    }
+
+    long handle() throws SQLException {
+        checkOpen();
+        return handle;
+    }
+
+    String url() {
+        return url;
+    }
+
+    void checkOpen() throws SQLException {
+        if (closed) {
+            throw new SQLNonTransientConnectionException("the connection is closed", "08003");
+        }
+    }
+
+    void forget(JadeiteStatement s) {
+        statements.remove(s);
+    }
+
+    private <T extends JadeiteStatement> T track(T s) {
+        statements.add(s);
+        return s;
+    }
+
+    static SQLFeatureNotSupportedException unsupported(String what) {
+        return new SQLFeatureNotSupportedException(what + " is not supported by Jadeite", "0A000");
+    }
+
+    // ---- operacje Jadeite ----
+
+    /**
+     * Spójna kopia zapasowa online do nowego pliku (istniejący plik = błąd), z tym samym szyfrowaniem i hasłem.
+     * Nie blokuje innych połączeń.
+     */
+    public void backupTo(Path target) throws SQLException {
+        Native.backup(handle(), target.toString(), 0, null);
+    }
+
+    /** Kopia zapasowa bez szyfrowania (np. odszyfrowanie bazy przez kopię). */
+    public void backupUnencrypted(Path target) throws SQLException {
+        Native.backup(handle(), target.toString(), 1, null);
+    }
+
+    /** Kopia zapasowa zaszyfrowana nowym kluczem chronionym tym hasłem (zaszyfrowanie bazy albo wymiana klucza). */
+    public void backupEncrypted(Path target, String password) throws SQLException {
+        Objects.requireNonNull(password, "password");
+        Native.backup(handle(), target.toString(), 2, password);
+    }
+
+    /** Zmienia hasło zaszyfrowanej bazy (kolejne połączenia podają już nowe). */
+    public void changePassword(String password) throws SQLException {
+        Objects.requireNonNull(password, "password");
+        Native.changePassword(handle(), password);
+    }
+
+    /** Przepisuje dziennik WAL do pliku bazy. */
+    public void checkpoint() throws SQLException {
+        Native.checkpoint(handle());
+    }
+
+    // ---- instrukcje ----
+
+    @Override
+    public Statement createStatement() throws SQLException {
+        checkOpen();
+        return track(new JadeiteStatement(this));
+    }
+
+    @Override
+    public Statement createStatement(int type, int concurrency) throws SQLException {
+        checkResultSet(type, concurrency, ResultSet.HOLD_CURSORS_OVER_COMMIT);
+        return createStatement();
+    }
+
+    @Override
+    public Statement createStatement(int type, int concurrency, int holdability) throws SQLException {
+        checkResultSet(type, concurrency, holdability);
+        return createStatement();
+    }
+
+    @Override
+    public PreparedStatement prepareStatement(String sql) throws SQLException {
+        checkOpen();
+        return track(new JadeitePreparedStatement(this, sql, null));
+    }
+
+    @Override
+    public PreparedStatement prepareStatement(String sql, int type, int concurrency) throws SQLException {
+        checkResultSet(type, concurrency, ResultSet.HOLD_CURSORS_OVER_COMMIT);
+        return prepareStatement(sql);
+    }
+
+    @Override
+    public PreparedStatement prepareStatement(String sql, int type, int concurrency, int holdability) throws SQLException {
+        checkResultSet(type, concurrency, holdability);
+        return prepareStatement(sql);
+    }
+
+    @Override
+    public PreparedStatement prepareStatement(String sql, int autoGeneratedKeys) throws SQLException {
+        checkOpen();
+        return track(new JadeitePreparedStatement(this, sql, autoGeneratedKeys == Statement.RETURN_GENERATED_KEYS ? new String[0] : null));
+    }
+
+    @Override
+    public PreparedStatement prepareStatement(String sql, int[] columnIndexes) throws SQLException {
+        throw unsupported("Generated keys by column index");
+    }
+
+    @Override
+    public PreparedStatement prepareStatement(String sql, String[] columnNames) throws SQLException {
+        checkOpen();
+        return track(new JadeitePreparedStatement(this, sql, columnNames == null ? new String[0] : columnNames.clone()));
+    }
+
+    /** Wyniki są tylko do przodu i tylko do odczytu; zostają ważne po commit (jak w sterowniku PostgreSQL). */
+    private void checkResultSet(int type, int concurrency, int holdability) throws SQLException {
+        checkOpen();
+        if (type != ResultSet.TYPE_FORWARD_ONLY) {
+            throw unsupported("Scrollable result sets");
+        }
+        if (concurrency != ResultSet.CONCUR_READ_ONLY) {
+            throw unsupported("Updatable result sets");
+        }
+        if (holdability != ResultSet.HOLD_CURSORS_OVER_COMMIT && holdability != ResultSet.CLOSE_CURSORS_AT_COMMIT) {
+            throw new SQLException("invalid holdability " + holdability, "HY092");
+        }
+    }
+
+    @Override
+    public CallableStatement prepareCall(String sql) throws SQLException {
+        throw unsupported("CallableStatement");
+    }
+
+    @Override
+    public CallableStatement prepareCall(String sql, int type, int concurrency) throws SQLException {
+        throw unsupported("CallableStatement");
+    }
+
+    @Override
+    public CallableStatement prepareCall(String sql, int type, int concurrency, int holdability) throws SQLException {
+        throw unsupported("CallableStatement");
+    }
+
+    @Override
+    public String nativeSQL(String sql) throws SQLException {
+        checkOpen();
+        return sql;
+    }
+
+    // ---- transakcje ----
+
+    @Override
+    public void setAutoCommit(boolean on) throws SQLException {
+        Native.set(handle(), 1, on ? 1 : 0);
+        autoCommit = on;
+    }
+
+    @Override
+    public boolean getAutoCommit() throws SQLException {
+        checkOpen();
+        return autoCommit;
+    }
+
+    @Override
+    public void commit() throws SQLException {
+        long h = handle();
+        if (autoCommit) {
+            throw new SQLException("cannot commit when autoCommit is enabled", "25000");
+        }
+        Native.commit(h);
+    }
+
+    @Override
+    public void rollback() throws SQLException {
+        long h = handle();
+        if (autoCommit) {
+            throw new SQLException("cannot rollback when autoCommit is enabled", "25000");
+        }
+        Native.rollback(h);
+    }
+
+    @Override
+    public void setReadOnly(boolean on) throws SQLException {
+        Native.set(handle(), 2, on ? 1 : 0);
+        readOnly = on;
+    }
+
+    @Override
+    public boolean isReadOnly() throws SQLException {
+        checkOpen();
+        return readOnly;
+    }
+
+    @Override
+    public void setTransactionIsolation(int level) throws SQLException {
+        int mode = switch (level) {
+            case TRANSACTION_READ_UNCOMMITTED, TRANSACTION_READ_COMMITTED -> 0;
+            case TRANSACTION_REPEATABLE_READ, TRANSACTION_SERIALIZABLE -> 1;
+            default -> throw new SQLException("invalid transaction isolation level " + level, "HY024");
+        };
+        Native.set(handle(), 3, mode);
+        isolation = level;
+    }
+
+    @Override
+    public int getTransactionIsolation() throws SQLException {
+        checkOpen();
+        return isolation;
+    }
+
+    @Override
+    public Savepoint setSavepoint() throws SQLException {
+        throw unsupported("Savepoints");
+    }
+
+    @Override
+    public Savepoint setSavepoint(String name) throws SQLException {
+        throw unsupported("Savepoints");
+    }
+
+    @Override
+    public void rollback(Savepoint savepoint) throws SQLException {
+        throw unsupported("Savepoints");
+    }
+
+    @Override
+    public void releaseSavepoint(Savepoint savepoint) throws SQLException {
+        throw unsupported("Savepoints");
+    }
+
+    // ---- zamykanie ----
+
+    @Override
+    public void close() throws SQLException {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        List<JadeiteStatement> open;
+        synchronized (statements) {
+            open = new ArrayList<>(statements);
+            statements.clear();
+        }
+        for (JadeiteStatement s : open) {
+            s.closeQuietly();
+        }
+        cleanable.clean(); // zamyka uchwyt natywny – trwająca transakcja jest wycofana
+    }
+
+    @Override
+    public boolean isClosed() {
+        return closed;
+    }
+
+    @Override
+    public void abort(Executor executor) throws SQLException {
+        if (executor == null) {
+            throw new SQLException("executor is null", "HY009");
+        }
+        close();
+    }
+
+    @Override
+    public boolean isValid(int timeout) throws SQLException {
+        if (timeout < 0) {
+            throw new SQLException("timeout is negative", "HY092");
+        }
+        return !closed; // baza wbudowana: otwarte połączenie zawsze działa
+    }
+
+    // ---- reszta Connection ----
+
+    @Override
+    public DatabaseMetaData getMetaData() throws SQLException {
+        checkOpen();
+        return new JadeiteDatabaseMetaData(this);
+    }
+
+    @Override
+    public void setCatalog(String catalog) throws SQLException {
+        checkOpen(); // jak w PostgreSQL: bez efektu
+    }
+
+    @Override
+    public String getCatalog() throws SQLException {
+        checkOpen();
+        return "jadeite";
+    }
+
+    @Override
+    public void setSchema(String schema) throws SQLException {
+        checkOpen();
+        if (schema != null && !schema.equals("public")) {
+            throw unsupported("Schemas other than public");
+        }
+    }
+
+    @Override
+    public String getSchema() throws SQLException {
+        checkOpen();
+        return "public";
+    }
+
+    @Override
+    public SQLWarning getWarnings() throws SQLException {
+        checkOpen();
+        return null;
+    }
+
+    @Override
+    public void clearWarnings() throws SQLException {
+        checkOpen();
+    }
+
+    @Override
+    public Map<String, Class<?>> getTypeMap() throws SQLException {
+        checkOpen();
+        return Map.of();
+    }
+
+    @Override
+    public void setTypeMap(Map<String, Class<?>> map) throws SQLException {
+        throw unsupported("Type maps");
+    }
+
+    @Override
+    public void setHoldability(int holdability) throws SQLException {
+        checkResultSet(ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY, holdability);
+    }
+
+    @Override
+    public int getHoldability() throws SQLException {
+        checkOpen();
+        return ResultSet.HOLD_CURSORS_OVER_COMMIT;
+    }
+
+    @Override
+    public Clob createClob() throws SQLException {
+        throw unsupported("Clob");
+    }
+
+    @Override
+    public Blob createBlob() throws SQLException {
+        throw unsupported("Blob");
+    }
+
+    @Override
+    public NClob createNClob() throws SQLException {
+        throw unsupported("NClob");
+    }
+
+    @Override
+    public SQLXML createSQLXML() throws SQLException {
+        throw unsupported("SQLXML");
+    }
+
+    @Override
+    public Array createArrayOf(String typeName, Object[] elements) throws SQLException {
+        throw unsupported("Arrays");
+    }
+
+    @Override
+    public Struct createStruct(String typeName, Object[] attributes) throws SQLException {
+        throw unsupported("Structs");
+    }
+
+    @Override
+    public void setClientInfo(String name, String value) throws SQLClientInfoException {
+        // brak właściwości klienta – ignorowane, jak nieznane nazwy w sterowniku PostgreSQL
+    }
+
+    @Override
+    public void setClientInfo(Properties properties) throws SQLClientInfoException {
+        // jak wyżej
+    }
+
+    @Override
+    public String getClientInfo(String name) throws SQLException {
+        checkOpen();
+        return null;
+    }
+
+    @Override
+    public Properties getClientInfo() throws SQLException {
+        checkOpen();
+        return new Properties();
+    }
+
+    @Override
+    public void setNetworkTimeout(Executor executor, int milliseconds) throws SQLException {
+        checkOpen(); // baza wbudowana – bez sieci
+    }
+
+    @Override
+    public int getNetworkTimeout() throws SQLException {
+        checkOpen();
+        return 0;
+    }
+
+    @Override
+    public <T> T unwrap(Class<T> iface) throws SQLException {
+        if (iface.isInstance(this)) {
+            return iface.cast(this);
+        }
+        throw new SQLException("not a wrapper for " + iface.getName(), "HY000");
+    }
+
+    @Override
+    public boolean isWrapperFor(Class<?> iface) {
+        return iface.isInstance(this);
+    }
+}

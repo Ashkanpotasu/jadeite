@@ -2,19 +2,21 @@
 
 Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
 z dostępem z Javy (JDBC). Stan: **8 z 9 faz gotowych**, faza 9 (JDBC) w toku – tabele, indeksy, klucze obce i SQL
-w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; podstawowy sterownik JDBC dla Javy 22+.
+w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; sterownik JDBC dla Javy 22+ z obsługą
+Hibernate i Flyway (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika).
 
 ```bash
 cargo test --release                      # 119 testów (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
-cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę natywną (cargo) i uruchamia testy JUnit
+cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę natywną (cargo), testy JUnit i test Spring Boot
 ```
 
 | Katalog | Zawartość |
 |---|---|
 | `core/` | silnik bazy w Ruście (crate `jadeite`) |
 | `ffi/` | biblioteka natywna z API w C dla sterownika (crate `jadeite-ffi`, plik `libjadeite_native`) |
-| `jdbc/` | sterownik JDBC w Javie (Maven, Foreign Function & Memory API – bez JNI) |
+| `jdbc/driver/` | sterownik JDBC w Javie (Maven, Foreign Function & Memory API – bez JNI) z dialektem Hibernate i wtyczką Flyway |
+| `jdbc/spring-test/` | test akceptacyjny: aplikacja Spring Boot + Hibernate + Flyway na Jadeite (nie jest publikowany) |
 
 ## Przykład: Java (JDBC)
 
@@ -34,6 +36,18 @@ try (Connection c = DriverManager.getConnection("jdbc:jadeite:./data/app.jdt;syn
 Ustawienia w adresie po średnikach (jak w H2), wielkość liter w kluczach bez znaczenia: `password`, `sync` (`full`/`normal`),
 `busyTimeout` (ms), `cachePages`, `compression`. Te same klucze można podać w `Properties`. Połączenia do jednego pliku w procesie
 dzielą jedną otwartą bazę; transakcje jak w PostgreSQL (READ COMMITTED – transakcja, która tylko czyta, nie blokuje piszących).
+
+## Spring Boot, Hibernate, Flyway
+
+```properties
+spring.datasource.url=jdbc:jadeite:./data/app.jdt
+spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
+```
+
+Nic więcej: Hibernate (7+) sam wybiera `JadeiteDialect`, a Flyway (12+) – obsługę Jadeite; oba znajdują je w JAR-ze sterownika.
+Klasę sterownika trzeba podać, bo Spring Boot zgaduje ją z adresu tylko dla baz ze swojej listy. Migracje pisze się jak dla
+PostgreSQL; `ddl-auto=validate` i `create-drop` działają. Różnice w schemacie tworzonym przez Hibernate: `@Lob` to `text`/`bytea`,
+`Float` to `float(53)`, `char` to `varchar(1)` (Jadeite nie ma jeszcze `oid`, `real` ani `char(n)`).
 
 ## Przykład: SQL
 
@@ -167,9 +181,13 @@ let rows = db.query(r#"SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a
 - SQL bez `NATURAL`/`LATERAL`, `WITH` ze zmianą danych, ramek okien `RANGE n` i `GROUPS`, `UPDATE ... FROM`, `TRUNCATE` i widoków; kluczy obcych nie można odroczyć (`DEFERRABLE`); klucz indeksu ≤ 512 B.
 - Indeksy: bez `DESC`, `NULLS FIRST/LAST`, `COLLATE`, `INCLUDE` i `CONCURRENTLY`. Indeks częściowy jest używany, gdy warunek zapytania zawiera warunek indeksu wprost (albo `x IS NOT NULL` wynika z porównania `x`); PostgreSQL dowodzi też np. `x > 10` z `x > 5`. Tylko indeks na samych kolumnach (bez `WHERE`) może być celem klucza obcego i ograniczeniem `UNIQUE`.
 - JSON: brak `jsonpath`, `json_agg`/`json_object_agg` i `ORDER BY` wewnątrz agregatu; ścieżki (`#>`, `jsonb_set`) i listy kluczy (`?|`) tylko jako literał `'{a,b}'`, bo nie ma jeszcze typu tablicowego.
-- JDBC (faza 9a): brak `DatabaseMetaData` (faza 9b), savepointów, `CallableStatement`, `ParameterMetaData`, wyników przewijanych
-  i modyfikowalnych, `Statement.cancel` i limitu czasu zapytania, sekwencji `{fn ...}`; biblioteka natywna na razie tylko dla
-  bieżącego systemu (komplet platform w fazie 9c); brak bazy w pamięci (`jdbc:jadeite:mem:`).
+- JDBC: brak savepointów, `CallableStatement`, `ParameterMetaData`, `getBlob`/`getClob` (są `getBytes`/`getString`), wyników
+  przewijanych i modyfikowalnych, `Statement.cancel` i limitu czasu zapytania, sekwencji `{fn ...}`; `DatabaseMetaData.getIndexInfo`
+  pokazuje tylko klucz główny i `UNIQUE`; biblioteka natywna na razie tylko dla bieżącego systemu (komplet platform w fazie 9c);
+  brak bazy w pamięci (`jdbc:jadeite:mem:`).
+- Hibernate: brak blokad pesymistycznych (`SELECT ... FOR UPDATE`) i części funkcji HQL – Jadeite nie ma jeszcze `extract`
+  (`year()` itd.), `substring`, `position` (`locate`), `trim`, `mod`, `power`, `greatest`/`least` ani arytmetyki dat; typów `real`,
+  `char(n)`, tablic i `SET`. Każda z tych rzeczy daje błąd `0A000`, po którym HikariCP zamyka połączenie (tak samo przy PostgreSQL).
 - Tablic nie ma jako typu: `unnest` przyjmuje tylko `ARRAY[...]` i literał `'{...}'::typ[]`. Funkcje zwracające wiersze działają tylko w FROM (nie w liście SELECT); `generate_series` bez dat (brak `INTERVAL`); `LATERAL` przed podzapytaniem jeszcze nieobsługiwany.
 - Strefa czasowa zawsze UTC, daty tylko w formacie ISO, brak `INTERVAL`; `NUMERIC` bez `NaN` i nieskończoności. Nieobsługiwana składnia PostgreSQL daje błąd `0A000`.
 - Szyfrowanie wybiera się przy tworzeniu bazy; istniejącą można zaszyfrować tylko przez kopię (`backup_with`) i podmianę pliku. Podpis stron nie wykrywa podłożenia starszej wersji tej samej strony.
@@ -191,7 +209,7 @@ let rows = db.query(r#"SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
 7. ✅ Szyfrowanie, kompresja dużych wartości
 8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅, indeksy na wyrażeniach i częściowe ✅), wyszukiwanie pełnotekstowe i wektorowe
-9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway, biblioteki dla wszystkich platform i Maven Central – w toku)
+9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, biblioteki dla wszystkich platform i Maven Central – w toku)
 
 ## Licencja
 

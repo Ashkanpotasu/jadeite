@@ -57,7 +57,9 @@ Układ repozytorium (od fazy 9a; workspace Cargo w katalogu głównym, `cargo te
 jadeite/
 ├── core/   ← silnik w Ruście (crate `jadeite`)
 ├── ffi/    ← biblioteka natywna z API w C (crate `jadeite-ffi`, plik `libjadeite_native`)
-└── jdbc/   ← sterownik JDBC w Javie (Maven; `mvn test` sam woła `cargo build --release -p jadeite-ffi`)
+└── jdbc/   ← Maven (rodzic `jadeite-parent`; `mvn test` sam woła `cargo build --release -p jadeite-ffi`)
+    ├── driver/       ← sterownik JDBC (`jadeite-jdbc`) + dialekt Hibernate + wtyczka Flyway
+    └── spring-test/  ← test akceptacyjny Spring Boot + Hibernate + Flyway (niepublikowany)
 ```
 
 ## Plan (9 faz)
@@ -114,7 +116,7 @@ czas i awarie – jak TigerBeetle).
      LATERAL); indeksy częściowe (`WHERE`) razem z indeksami na wyrażeniach; w API `Value::Jsonb(Jsonb)` (własny typ,
      `Jsonb::parse`, `Display` jak w PostgreSQL) i `Value::Json(..)`. Na później: `jsonpath`. Kroki (osobne commity):
      ✅ 8b1 typy + operatory + funkcje (format 9), ✅ 8b2 funkcje w FROM, ✅ 8b3 indeksy na wyrażeniach i częściowe (format 10).
-   - potem **faza 9** (podział zatwierdzony przez właściciela, grudzień 2026): ✅ **9a** repozytorium jako `core/` (Rust) + `ffi/` (biblioteka natywna z API w C) + `jdbc/` (Maven), wiązania FFM, podstawowy JDBC (Driver, Connection, Statement, PreparedStatement, ResultSet, transakcje, SQLState), biblioteka ładowana z JAR-a, testy JUnit; **9b** `DatabaseMetaData`, `JadeiteDialect` (Hibernate), wtyczka Flyway, test akceptacyjny Spring Boot + Hibernate + Flyway; **9c** biblioteki dla Linux/macOS/Windows × x64/arm64 (GitHub Actions) i publikacja do Maven Central. Tryb serwerowy osobno, na koniec. Wyniki zapytań idą do Javy **strumieniowo** (porcjami wierszy, jak kursor), nie całe naraz (decyzja właściciela).
+   - potem **faza 9** (podział zatwierdzony przez właściciela, grudzień 2026): ✅ **9a** repozytorium jako `core/` (Rust) + `ffi/` (biblioteka natywna z API w C) + `jdbc/` (Maven), wiązania FFM, podstawowy JDBC (Driver, Connection, Statement, PreparedStatement, ResultSet, transakcje, SQLState), biblioteka ładowana z JAR-a, testy JUnit; ✅ **9b** `DatabaseMetaData`, `JadeiteDialect` (Hibernate), wtyczka Flyway, test akceptacyjny Spring Boot + Hibernate + Flyway; **9c** biblioteki dla Linux/macOS/Windows × x64/arm64 (GitHub Actions) i publikacja do Maven Central. Tryb serwerowy osobno, na koniec. Wyniki zapytań idą do Javy **strumieniowo** (porcjami wierszy, jak kursor), nie całe naraz (decyzja właściciela).
      A po niej:
    - **8c**: pełny tekst (`tsvector`/`tsquery`, `@@`, indeks odwrócony GIN – też dla `jsonb @>`).
    - **8d**: wektory jak pgvector (`vector(n)`, `<->`, `<=>`, `<#>`, indeks HNSW).
@@ -128,7 +130,7 @@ czas i awarie – jak TigerBeetle).
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–7, 8a, 8b, 9a)
+## Stan obecny (fazy 1–7, 8a, 8b, 9a, 9b)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 
@@ -176,6 +178,10 @@ czas i awarie – jak TigerBeetle).
 | `jdbc/…/Native.java` | Ładowanie biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`), wywołania FFM, kontrola wersji protokołu |
 | `jdbc/…/Wire.java`, `SqlText.java` | Kodowanie parametrów i wartości, tekst jak w PostgreSQL (`getString`), wyjątki wg SQLState; `?` → `$n` (z pominięciem napisów i komentarzy, `??` = `?`) |
 | `jdbc/…/Jadeite{Driver,Connection,Statement,PreparedStatement,ResultSet,ResultSetMetaData}.java` | Implementacja JDBC; publiczne tylko `JadeiteDriver` i `JadeiteConnection` (kopia, hasło, checkpoint) |
+| `jdbc/…/JadeiteDatabaseMetaData.java` | `DatabaseMetaData`: zapytania SQL do `information_schema` z kolumnami wg JDBC, nazwy typów jak `udt_name` w PostgreSQL |
+| `jdbc/…/hibernate/JadeiteDialect{,Resolver}.java` | Dialekt Hibernate (`PostgreSQLDialect` 16 z poprawkami) i jego wykrywanie (`META-INF/services`) |
+| `jdbc/…/flyway/Jadeite{DatabaseType,Database,Connection,Schema,Table,Parser}.java` | Wtyczka Flyway (`META-INF/services/org.flywaydb.core.extensibility.Plugin`), wzorowana na SQLite |
+| `jdbc/spring-test/` | Aplikacja Spring Boot (encje, repozytoria, migracje); te same scenariusze na schemacie z Flyway (`validate`) i z Hibernate (`create-drop`) |
 
 ### Publiczne API
 ```rust
@@ -447,6 +453,19 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   połączenie między wątkami, także wirtualnymi (dlatego błąd idzie w odpowiedzi, nie przez zmienną wątku jak w SQLite).
   `getString` daje tekst jak PostgreSQL (boolean `t`/`f` jak pgjdbc; test porównuje z `::text`), `getObject` – typy jak pgjdbc
   (smallint → Integer, json → String). Klucze generowane: dopisanie `RETURNING` do INSERT/UPDATE/DELETE (jak pgjdbc).
+- **Hibernate i Flyway (9b)** – decyzja właściciela (grudzień 2026): integracja **w JAR-ze sterownika**, wykrywana przez ServiceLoader,
+  Hibernate i Flyway jako zależności `provided` (kto ich nie używa, nie potrzebuje ich klas). Kompilacja z najnowszymi (Hibernate 7.4.18,
+  Flyway 13.13), test akceptacyjny z wersjami Spring Boot 4.2 (7.4.15, 12.11) – używane API jest takie samo. `DatabaseMetaData` to
+  zapytania do `information_schema` (TABLE_CAT = NULL jak w pgjdbc, katalog `jadeite`); kody typów jak w `ResultSetMetaData`
+  (timestamptz = `TIMESTAMP_WITH_TIMEZONE`), Hibernate porównuje przy `validate` kod albo początek nazwy (`varchar(1)` ↔ `varchar`).
+  `JadeiteDialect` = `PostgreSQLDialect(16)` + różnice: `@Lob` → `text`/`bytea` z wiązaniem `MATERIALIZED` (`getBytes`/`getString`),
+  `Float` → `float(53)` (PostgreSQL rejestruje `float4` osobno w `registerColumnTypes`), `char` → `varchar(n)`, bez
+  `set client_min_messages` przed DROP. Flyway: **jedno połączenie** (`useSingleConnection`, jak SQLite – przy dwóch blokada tabeli
+  historii i migracja czekałyby na siebie), blokada = `UPDATE historia ... WHERE false` (czyni transakcję pisarzem; test z dwoma
+  równoległymi `migrate` wykrywa jej brak), DDL w transakcji, `clean` usuwa tabele w kolejności kluczy obcych i sekwencje.
+  Flyway podaje nazwę bazy z wersją („Jadeite 0.1”), więc `handlesDatabaseProductNameAndVersion` sprawdza początek.
+  Spring Boot wymaga `spring.datasource.driver-class-name` (zgaduje klasę tylko dla baz ze swojej listy). HikariCP zamyka połączenie
+  po SQLSTATE `0A000` (jak przy PostgreSQL).
 - **Tablice** istnieją tylko w składni (`Expr::Array`, `Expr::ArrayCast`): `unnest` zamienia je na listę wyrażeń; gdzie indziej
   `0A000`. Nazwa kolumny jak w PostgreSQL: funkcja z jedną kolumną bez nazwanego wyniku (`generate_series`, `unnest`, `*_object_keys`)
   bierze nazwę od aliasu; `*_elements` mają `value`, `*_each` – `key`, `value`.
@@ -473,10 +492,14 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   ściśliwość danych (atak typu CRIME, gdy w jednej wartości są sekret i dane atakującego) – udokumentowane w README.
 
 ### Znane ograniczenia
-- JDBC (9a): brak `DatabaseMetaData` (9b), savepointów, `CallableStatement`, `ParameterMetaData`, wyników przewijanych
+- JDBC: brak savepointów, `CallableStatement`, `ParameterMetaData`, `getBlob`/`getClob`, wyników przewijanych
   i modyfikowalnych, `cancel`/`setQueryTimeout` (zapamiętany, bez działania), sekwencji `{fn ...}`, bazy w pamięci; `busyTimeout`
   i inne ustawienia są wspólne dla bazy (bierze je pierwsze połączenie); `java.sql.Timestamp` idzie jako `timestamp` (czas lokalny
-  JVM) – pgjdbc wysyła go bez typu i serwer dopasowuje do kolumny; biblioteka natywna w JAR-ze tylko dla bieżącego systemu (9c).
+  JVM) – pgjdbc wysyła go bez typu i serwer dopasowuje do kolumny; biblioteka natywna w JAR-ze tylko dla bieżącego systemu (9c);
+  `getIndexInfo` zna tylko klucz główny i UNIQUE (`information_schema` nie ma indeksów); nazwy kluczy obcych łączone bez tabeli.
+- Hibernate (znalezione testem 9b, do decyzji właściciela): rdzeń nie ma `FOR UPDATE` (blokady pesymistyczne), większości funkcji
+  skalarnych (`extract`, `substring`, `position`, `trim`, `mod`, `power`, `greatest`/`least`, `date_trunc`...; parser zwraca `0A000`
+  dla składni specjalnej), `INTERVAL`, typów `real` i `char(n)` (zmiana formatu), tablic, `SET`.
 - Funkcje w FROM: tylko te z `srf::is_srf`; brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`, `LATERAL (SELECT ...)`,
   `generate_series` dla dat (brak `INTERVAL`), typu tablicowego (`unnest` tylko z `ARRAY[...]` i literałem `'{...}'::typ[]`).
 - JSON: brak `jsonpath`, `json_agg`/`json_object_agg`,
@@ -695,7 +718,7 @@ Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 ## Zasady pracy
 
 - Przed zakończeniem zadania: `cargo clippy --all-targets` **bez ostrzeżeń**, `cargo test --release`
-  i `cargo test` (debug – włącza `debug_assert!`) **zielone**; po zmianie w `ffi/` lub `jdbc/` także `mvn -q test` w `jdbc/`
+  i `cargo test` (debug – włącza `debug_assert!`) **zielone**; po zmianie w `ffi/` lub `jdbc/` także `mvn -q test` w `jdbc/` (sterownik + test Spring Boot)
   (javac z `-Xlint:all -Werror`).
 - **Protokół Rust ↔ Java** (`ffi/src/wire.rs` i `Wire.java`) zmieniamy w obu miejscach naraz i podbijamy `PROTOCOL`
   (`ffi/src/lib.rs`) oraz `Native.PROTOCOL`. Nic z Javy nie może wywołać paniki ani UB: zły bufor → 08P01, zły uchwyt → 08003/24000.

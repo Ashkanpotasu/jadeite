@@ -1,0 +1,90 @@
+package io.github.ashkanpotasu.jadeite.flyway;
+
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.flywaydb.core.api.FlywayException;
+import org.flywaydb.core.internal.database.base.Schema;
+import org.flywaydb.core.internal.database.base.Table;
+import org.flywaydb.core.internal.jdbc.JdbcTemplate;
+
+/** Schemat {@code public}. Innych nie da się utworzyć (jeszcze ich nie ma w Jadeite). */
+final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
+    JadeiteSchema(JdbcTemplate jdbcTemplate, JadeiteDatabase database, String name) {
+        super(jdbcTemplate, database, name);
+    }
+
+    @Override
+    protected boolean doExists() throws SQLException {
+        return jdbcTemplate.queryForInt("SELECT count(*) FROM information_schema.schemata WHERE schema_name = ?", name) > 0;
+    }
+
+    @Override
+    protected boolean doEmpty() throws SQLException {
+        return jdbcTemplate.queryForInt("SELECT count(*) FROM information_schema.tables WHERE table_schema = ?", name) == 0
+                && jdbcTemplate.queryForInt("SELECT count(*) FROM information_schema.sequences WHERE sequence_schema = ?", name) == 0;
+    }
+
+    @Override
+    protected void doCreate() {
+        throw new FlywayException("Jadeite has only the schema \"public\"; cannot create schema \"" + name + "\"");
+    }
+
+    @Override
+    protected void doDrop() {
+        throw new FlywayException("Jadeite has only the schema \"public\"; it cannot be dropped");
+    }
+
+    /** Usuwa tabele (najpierw te, które wskazują na inne kluczem obcym) i sekwencje. */
+    @Override
+    protected void doClean() throws SQLException {
+        List<String> tables = jdbcTemplate.queryForStringList(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = ? ORDER BY table_name", name);
+        Map<String, Set<String>> referencedBy = new HashMap<>();
+        for (var row : jdbcTemplate.queryForList("SELECT fk.table_name AS child, pk.table_name AS parent"
+                + " FROM information_schema.referential_constraints rc"
+                + " JOIN information_schema.key_column_usage fk ON fk.constraint_name = rc.constraint_name"
+                + " JOIN information_schema.key_column_usage pk ON pk.constraint_name = rc.unique_constraint_name")) {
+            if (!row.get("child").equals(row.get("parent"))) {
+                referencedBy.computeIfAbsent(row.get("parent"), k -> new HashSet<>()).add(row.get("child"));
+            }
+        }
+        List<String> order = new ArrayList<>();
+        Set<String> done = new HashSet<>();
+        while (order.size() < tables.size()) {
+            int before = order.size();
+            for (String t : tables) {
+                if (!done.contains(t) && done.containsAll(referencedBy.getOrDefault(t, Set.of()))) {
+                    order.add(t);
+                    done.add(t);
+                }
+            }
+            if (order.size() == before) {
+                throw new FlywayException("Cannot clean schema \"" + name + "\": foreign keys form a cycle");
+            }
+        }
+        for (String t : order) {
+            jdbcTemplate.execute("DROP TABLE " + database.quote(name, t));
+        }
+        for (String s : jdbcTemplate.queryForStringList(
+                "SELECT sequence_name FROM information_schema.sequences WHERE sequence_schema = ?", name)) {
+            jdbcTemplate.execute("DROP SEQUENCE " + database.quote(name, s));
+        }
+    }
+
+    @Override
+    protected JadeiteTable[] doAllTables() throws SQLException {
+        return jdbcTemplate.queryForStringList(
+                        "SELECT table_name FROM information_schema.tables WHERE table_schema = ? ORDER BY table_name", name)
+                .stream().map(t -> new JadeiteTable(jdbcTemplate, database, this, t)).toArray(JadeiteTable[]::new);
+    }
+
+    @Override
+    public Table<?, ?> getTable(String table) {
+        return new JadeiteTable(jdbcTemplate, database, this, table);
+    }
+}

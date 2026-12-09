@@ -1,0 +1,61 @@
+package io.github.ashkanpotasu.jadeite.spring;
+
+import jakarta.persistence.CollectionTable;
+import jakarta.persistence.Column;
+import jakarta.persistence.ElementCollection;
+import jakarta.persistence.Embeddable;
+import jakarta.persistence.Embedded;
+import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.Lob;
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.util.HashSet;
+import java.util.Set;
+
+/** Encja z typami i konstrukcjami, których nie ma w {@link Book}. */
+@Entity
+public class Event {
+    public enum Kind { MEETING, CONCERT, LECTURE }
+
+    @Embeddable
+    public record Place(String city, String street) {}
+
+    @Id
+    @GeneratedValue
+    public Long id;
+
+    @Enumerated(EnumType.ORDINAL)
+    public Kind kind;
+
+    public LocalDateTime starts;
+    public LocalTime doors;
+    public OffsetDateTime announced;
+    public Duration length;
+    public double rating;
+    public Float weight;
+    public Short seats;
+    public char code;
+
+    @Lob
+    public String description;
+
+    @Lob
+    public byte[] poster;
+
+    public byte[] thumbnail;
+
+    @Embedded
+    public Place place;
+
+    @ElementCollection
+    @CollectionTable(name = "event_label", joinColumns = @JoinColumn(name = "event_id"))
+    @Column(name = "label")
+    public Set<String> labels = new HashSet<>();
+}
