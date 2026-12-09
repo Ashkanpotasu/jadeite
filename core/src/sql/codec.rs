@@ -9,7 +9,8 @@
 //! * tekst: bajty UTF-8 + `00` (tekst nie może zawierać znaku zero),
 //! * `BYTEA`: bajty, gdzie `00` → `00 FF`, na końcu `00 00`,
 //! * `JSONB`: patrz `json::top_key` (kolejność jak w PostgreSQL; liczby jak `NUMERIC`, więc stratnie),
-//! * `INTERVAL`: długość w mikrosekundach (i128, 16 B, jak liczby całkowite) – stratnie, wartość jest też w wierszu.
+//! * `INTERVAL`: długość w mikrosekundach (i128, 16 B, jak liczby całkowite) – stratnie, wartość jest też w wierszu,
+//! * `TSVECTOR`, `TSQUERY`: postać binarna z modułu `tsearch` (sama się kończy; ta kolejność to kolejność tych typów).
 //!
 //! Tabela bez klucza głównego ma ukryty numer wiersza: u64 big-endian.
 //!
@@ -23,7 +24,8 @@
 //!
 //! (daty i czas jak liczby całkowite, `UUID` 16 B, `NUMERIC`: patrz `Numeric::encode`,
 //! `JSON`: jak tekst, `JSONB`: [długość varint][postać binarna z modułu `json`],
-//! `INTERVAL`: miesiące, dni, mikrosekundy – trzy liczby zigzag varint)
+//! `INTERVAL`: miesiące, dni, mikrosekundy – trzy liczby zigzag varint,
+//! `TSVECTOR`, `TSQUERY`: [długość varint][postać binarna z modułu `tsearch`])
 //!
 //! Kolumny klucza nie są powtarzane w wartości – poza `DOUBLE` i `NUMERIC`, których klucz gubi
 //! szczegóły (znak zera, końcowe zera: `1.0` i `1.00` to ten sam klucz).
@@ -39,6 +41,7 @@ use super::expr::{eval, eval_bool};
 use super::interval::Interval;
 use super::json::{self, Json, Jsonb};
 use super::numeric::Numeric;
+use super::tsearch::{TsQuery, TsVector};
 use super::types::{DataType, Value, int_value};
 use crate::error::{Error, Result};
 
@@ -85,6 +88,8 @@ pub fn push_key(out: &mut Vec<u8>, v: &Value) {
         Value::Jsonb(j) => j.push_key(out),
         // długość w mikrosekundach (miesiąc = 30 dni): `'1 day'` i `'24 hours'` to ten sam klucz, jak w porównaniu
         Value::Interval(i) => out.extend((i.span() as u128 ^ 1 << 127).to_be_bytes()),
+        Value::TsVector(t) => t.encode(out),
+        Value::TsQuery(q) => q.encode(out),
         // `json` nie ma równości – binder nie dopuści go do kluczy; tu tylko bez paniki
         Value::Json(j) => {
             out.extend(j.as_str().bytes().filter(|&b| b != 0));
@@ -237,6 +242,18 @@ pub fn encode_row(table: &Table, row: &[Value]) -> Vec<u8> {
                     put_varint(&mut out, zigzag(n));
                 }
             }
+            Value::TsVector(t) => {
+                let mut b = Vec::new();
+                t.encode(&mut b);
+                put_varint(&mut out, b.len() as u64);
+                out.extend(b);
+            }
+            Value::TsQuery(q) => {
+                let mut b = Vec::new();
+                q.encode(&mut b);
+                put_varint(&mut out, b.len() as u64);
+                out.extend(b);
+            }
             v => put_varint(&mut out, zigzag(integer(v))),
         }
     }
@@ -345,6 +362,8 @@ impl<'a> Reader<'a> {
                 self.bytes(16)?;
                 Ok(Value::Null)
             }
+            DataType::TsVector => TsVector::decode(self).map(Value::TsVector).ok_or_else(corrupt),
+            DataType::TsQuery => TsQuery::decode(self).map(Value::TsQuery).ok_or_else(corrupt),
             t if !t.is_string() && t != DataType::Bytea => {
                 from_integer((u64::from_be_bytes(self.array()?) ^ SIGN) as i64, t)
             }
@@ -400,6 +419,18 @@ impl<'a> Reader<'a> {
             DataType::Bytea => {
                 let n = self.len()?;
                 Ok(Value::Bytea(self.bytes(n)?.to_vec()))
+            }
+            DataType::TsVector | DataType::TsQuery => {
+                let n = self.len()?;
+                let mut inner = Reader(self.bytes(n)?);
+                let v = match t {
+                    DataType::TsVector => TsVector::decode(&mut inner).map(Value::TsVector),
+                    _ => TsQuery::decode(&mut inner).map(Value::TsQuery),
+                };
+                match v {
+                    Some(v) if inner.0.is_empty() => Ok(v),
+                    _ => Err(corrupt()),
+                }
             }
             DataType::Interval(..) => {
                 let months = i32::try_from(self.zigzag()?).map_err(|_| corrupt())?;

@@ -1541,7 +1541,7 @@ fn older_file_is_upgraded_by_first_compressed_value() {
     db.reopen();
     db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
     db.db = None;
-    assert_eq!(version(&db.path), 12);
+    assert_eq!(version(&db.path), 13);
     db.reopen();
     assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
     db.check_integrity().unwrap();
@@ -2932,5 +2932,59 @@ fn intervals_like_postgres() {
     let row = db.query("SELECT $1::interval + interval '1 day'", &[iv.into()]).unwrap().next().unwrap().unwrap();
     assert_eq!(row[0], jadeite::Value::Interval(jadeite::Interval::new(1, 3, 3_000_000)));
     assert_eq!("2 hours".parse::<jadeite::Interval>().unwrap(), jadeite::Interval::new(0, 0, 7_200_000_000));
+    db.check_integrity().unwrap();
+}
+
+/// Typy wyszukiwania pełnotekstowego: tekst jak w PostgreSQL, zapis w tabeli, klucz i indeks.
+#[test]
+fn tsvector_and_tsquery_types() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE doc (id INT PRIMARY KEY, v TSVECTOR, q tsquery)",
+        "CREATE TABLE k (v tsvector PRIMARY KEY, n INT)",
+        "CREATE INDEX doc_q ON doc (q)",
+    ]);
+    check(&db, &[
+        ("SELECT 'b a:3B,1 a:2'::tsvector", "'a':1,2,3B 'b'"),
+        ("SELECT '''it''''s'' ''a\\ b'''::tsvector", "'a b' 'it''s'"),
+        ("SELECT 'a & !(b | c:*AB) <2> d'::tsquery", "'a' & !( 'b' | 'c':*AB ) <2> 'd'"),
+        ("SELECT 'a & b'::tsquery = 'a&b'::tsquery, 'a b'::tsvector = 'b a'::tsvector", "true|true"),
+        ("SELECT ''::tsvector IS NULL, ''::tsquery::text", "false|"),
+    ]);
+    assert_eq!(code(&db, "SELECT 'a:0'::tsvector"), "42601");
+    assert_eq!(code(&db, "SELECT 'a &'::tsquery"), "42601");
+    db.execute("INSERT INTO doc VALUES (1, 'kot:1 pies:2', 'kot & pies'), (2, 'ala:1A', '!ala'), (3, NULL, NULL)", &[]).unwrap();
+    db.execute("INSERT INTO k VALUES ('z y', 1), ('a', 2), ('a:1', 3)", &[]).unwrap();
+    assert_eq!(code(&db, "INSERT INTO k VALUES ('y z', 4)"), "23505");
+    db.reopen();
+    db.check_integrity().unwrap();
+    check(&db, &[
+        ("SELECT id, v, q FROM doc ORDER BY id", "1|'kot':1 'pies':2|'kot' & 'pies'; 2|'ala':1A|!'ala'; 3|NULL|NULL"),
+        ("SELECT id FROM doc WHERE q = 'pies&kot'::tsquery", ""),
+        ("SELECT id FROM doc WHERE q = 'kot & pies'", "1"),
+        ("SELECT n FROM k WHERE v = 'y z'", "1"),
+        ("SELECT count(*) FROM k", "3"),
+    ]);
+    assert!(show(&db, "EXPLAIN SELECT id FROM doc WHERE q = 'kot & pies'").contains("doc_q"));
+    db.execute("UPDATE doc SET v = v WHERE id = 1", &[]).unwrap();
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn text_search_format_13_file_still_works() {
+    let mut db = TempDb::new();
+    db.db = None;
+    remove(&db.path);
+    std::fs::write(&db.path, include_bytes!("data/format13.jdt")).unwrap();
+    db.reopen();
+    db.check_integrity().unwrap();
+    check(&db, &[
+        ("SELECT id, v, q FROM doc ORDER BY id",
+         "1|'kot':1 'pies':2,5B|'kot' & !'pies' <-> 'ryba':*A; 2|'it''s':3C|'a' | 'b'; 3|NULL|NULL"),
+        ("SELECT id FROM doc WHERE q = 'a|b'", "2"),
+        ("SELECT n FROM k ORDER BY n", "1; 2; 3"),
+        ("SELECT n FROM k WHERE v = 'y z'", "1"),
+    ]);
+    assert!(show(&db, "EXPLAIN SELECT id FROM doc WHERE q = 'a|b'").contains("doc_q"));
+    assert_eq!(code(&db, "INSERT INTO k VALUES ('a:1', 9)"), "23505");
     db.check_integrity().unwrap();
 }

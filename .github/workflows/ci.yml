@@ -169,7 +169,8 @@ jobs:
           merge-multiple: true
       - uses: actions/setup-java@v6
         with:
-          distribution: temurin
+          # Temurin nie wydaje JDK 25 dla Windows na ARM (tylko 21 i 23) – tam kompilacja Microsoftu
+          distribution: ${{ matrix.os == 'windows-11-arm' && 'microsoft' || 'temurin' }}
           java-version: ${{ matrix.java }}
           cache: maven
       - name: mvn test (sterownik + Spring Boot, JAR z bibliotekami wszystkich platform)

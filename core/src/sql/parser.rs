@@ -397,6 +397,8 @@ impl<'a> Parser<'a> {
             "uuid" => DataType::Uuid,
             "json" => DataType::Json,
             "jsonb" => DataType::Jsonb,
+            "tsvector" => DataType::TsVector,
+            "tsquery" => DataType::TsQuery,
             "date" => DataType::Date,
             "interval" => {
                 let p = if self.is_op("(") { Some(self.precision()?) } else { None };

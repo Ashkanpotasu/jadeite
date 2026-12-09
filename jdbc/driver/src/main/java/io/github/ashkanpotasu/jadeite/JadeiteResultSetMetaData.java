@@ -51,7 +51,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.TIME -> Types.TIME;
             case Wire.TIMESTAMP -> Types.TIMESTAMP;
             case Wire.TIMESTAMPTZ -> Types.TIMESTAMP_WITH_TIMEZONE;
-            default -> Types.OTHER; // uuid, json, jsonb, interval
+            default -> Types.OTHER; // uuid, json, jsonb, interval, tsvector, tsquery
         };
     }
 
@@ -77,6 +77,8 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.JSON -> "json";
             case Wire.JSONB -> "jsonb";
             case Wire.INTERVAL -> "interval";
+            case Wire.TSVECTOR -> "tsvector";
+            case Wire.TSQUERY -> "tsquery";
             default -> "unknown";
         };
     }
@@ -155,7 +157,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
     @Override
     public boolean isCaseSensitive(int i) throws SQLException {
         return switch (column(i).kind()) {
-            case Wire.TEXT, Wire.VARCHAR, Wire.CHAR, Wire.JSON, Wire.JSONB -> true;
+            case Wire.TEXT, Wire.VARCHAR, Wire.CHAR, Wire.JSON, Wire.JSONB, Wire.TSVECTOR, Wire.TSQUERY -> true;
             default -> false;
         };
     }

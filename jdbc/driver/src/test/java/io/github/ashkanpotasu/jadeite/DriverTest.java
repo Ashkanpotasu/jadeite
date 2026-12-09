@@ -364,6 +364,48 @@ class DriverTest {
     }
 
     @Test
+    void textSearchTypesAsText() throws SQLException {
+        try (Connection c = open()) {
+            exec(c, "CREATE TABLE ts (id INT PRIMARY KEY, v TSVECTOR, q TSQUERY)");
+            // jak w sterowniku PostgreSQL: tekst idzie jako varchar, więc do kolumny przez rzutowanie w SQL
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO ts VALUES (?, ?::tsvector, ?::tsquery)")) {
+                p.setInt(1, 1);
+                p.setString(2, "pies kot:3A");
+                p.setString(3, "kot & !pies");
+                p.executeUpdate();
+                p.setInt(1, 2);
+                p.setNull(2, Types.OTHER);
+                p.setNull(3, Types.OTHER);
+                p.executeUpdate();
+            }
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO ts VALUES (3, ?, NULL)")) {
+                p.setString(1, "a");
+                assertEquals("42804", assertThrows(SQLException.class, p::executeUpdate).getSQLState());
+            }
+            try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT v, q FROM ts ORDER BY id")) {
+                assertTrue(rs.next());
+                assertEquals("'kot':3A 'pies'", rs.getString(1));
+                assertEquals("'kot':3A 'pies'", rs.getObject(1));
+                assertEquals("'kot' & !'pies'", rs.getString(2));
+                ResultSetMetaData md = rs.getMetaData();
+                assertEquals(Types.OTHER, md.getColumnType(1));
+                assertEquals("tsvector", md.getColumnTypeName(1));
+                assertEquals("tsquery", md.getColumnTypeName(2));
+                assertEquals("java.lang.String", md.getColumnClassName(2));
+                assertTrue(rs.next());
+                assertNull(rs.getString(1));
+                assertNull(rs.getObject(2));
+                assertFalse(rs.next());
+            }
+            try (ResultSet rs = c.getMetaData().getColumns(null, null, "ts", "q")) {
+                assertTrue(rs.next());
+                assertEquals("tsquery", rs.getString("TYPE_NAME"));
+                assertEquals(Types.OTHER, rs.getInt("DATA_TYPE"));
+            }
+        }
+    }
+
+    @Test
     void intervalsAsTextDurationAndPeriod() throws SQLException {
         try (Connection c = open()) {
             exec(c, "CREATE TABLE iv (id INT PRIMARY KEY, d INTERVAL, s INTERVAL SECOND(3))");

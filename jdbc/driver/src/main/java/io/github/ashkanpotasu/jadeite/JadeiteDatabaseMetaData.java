@@ -310,6 +310,8 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             {"json", "1111", "2147483647", "'", "'", null, "t", "t", "0", "0"},
             {"jsonb", "1111", "2147483647", "'", "'", null, "t", "t", "0", "0"},
             {"interval", "1111", "49", "'", "'", "precision", "f", "t", "0", "6"},
+            {"tsvector", "1111", "2147483647", "'", "'", null, "t", "t", "0", "0"},
+            {"tsquery", "1111", "2147483647", "'", "'", null, "t", "t", "0", "0"},
         };
         StringJoiner values = new StringJoiner(", ");
         List<String> params = new ArrayList<>();

@@ -10,6 +10,7 @@
 //! 10 time i64 | 11 timestamp i64 | 12 timestamptz i64 (mikrosekundy) | 13 uuid 16 B
 //! 14 json napis | 15 jsonb napis | 16 real f32 | 17 char napis (dopełniony spacjami)
 //! 18 interval [miesiące i32][dni i32][mikrosekundy i64] – od Rusta do Javy jeszcze tekst jak w PostgreSQL (napis)
+//! 19 tsvector napis | 20 tsquery napis (tekst jak w PostgreSQL)
 //! ```
 //! Typ kolumny: bajt rodzaju + parametry.
 //! ```text
@@ -17,9 +18,10 @@
 //! 7 bytea | 8 numeric [precyzja u16][skala u16] (0xFFFF = bez) | 9 date | 10 time [u8 cyfry ułamka]
 //! 11 timestamp [u8] | 12 timestamptz [u8] | 13 uuid | 14 json | 15 jsonb | 16 real | 17 char [n u32, 0 = bez limitu]
 //! 18 interval [u8 cyfry ułamka, 0xFF = bez][pola napis, np. "day to second", pusty = wszystkie]
+//! 19 tsvector | 20 tsquery
 //! ```
 
-use jadeite::{ColumnInfo, DataType, Error, Interval, Json, Jsonb, Numeric, SqlError, Value};
+use jadeite::{ColumnInfo, DataType, Error, Interval, Json, Jsonb, Numeric, SqlError, TsQuery, TsVector, Value};
 
 /// Błąd SQL zbudowany poza rdzeniem.
 pub fn sql_error(code: &'static str, message: impl Into<String>) -> Error {
@@ -149,6 +151,14 @@ impl Out {
                 // tekst liczy rdzeń, żeby Java nie powtarzała formatowania PostgreSQL
                 self.str(&iv.to_string());
             }
+            Value::TsVector(v) => {
+                self.u8(19);
+                self.str(&v.to_string());
+            }
+            Value::TsQuery(q) => {
+                self.u8(20);
+                self.str(&q.to_string());
+            }
             // typ dodany w rdzeniu później, a jeszcze nie tutaj – jako tekst
             other => {
                 self.u8(6);
@@ -203,6 +213,8 @@ impl Out {
                 self.u8(precision.unwrap_or(u8::MAX));
                 self.str(&fields.to_string());
             }
+            DataType::TsVector => self.u8(19),
+            DataType::TsQuery => self.u8(20),
             _ => self.u8(5),
         }
     }
@@ -300,6 +312,8 @@ impl<'a> In<'a> {
                 let days = i32::from_le_bytes(self.array()?);
                 Value::Interval(Interval::new(months, days, self.i64()?))
             }
+            19 => Value::TsVector(TsVector::parse(self.str()?)?),
+            20 => Value::TsQuery(TsQuery::parse(self.str()?)?),
             t => return Err(protocol(&format!("unknown value type {t}"))),
         })
     }

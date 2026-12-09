@@ -333,6 +333,8 @@ fn encode_table(t: &Table) -> Vec<u8> {
             DataType::Uuid => (14, 0),
             DataType::Json => (15, 0),
             DataType::Jsonb => (16, 0),
+            DataType::TsVector => (20, 0),
+            DataType::TsQuery => (21, 0),
             DataType::Real => (17, 0),
             DataType::Char(n) => (18, n.unwrap_or(0)),
             // pola << 8 | dokładność + 1 (0 = bez dokładności)
@@ -428,6 +430,8 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
             14 => DataType::Uuid,
             15 => DataType::Json,
             16 => DataType::Jsonb,
+            20 => DataType::TsVector,
+            21 => DataType::TsQuery,
             17 => DataType::Real,
             18 => DataType::Char((len > 0).then_some(len)),
             19 => {

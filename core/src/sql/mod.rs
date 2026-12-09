@@ -25,6 +25,9 @@ mod plan;
 mod run;
 mod sets;
 mod system;
+// Wyszukiwanie, ranking i parser tekstu (reszta 8c1) użyją pomocników, które dziś czekają nieużywane – usunąć `allow` po ich dodaniu.
+#[allow(dead_code)]
+mod tsearch;
 mod types;
 mod window;
 
@@ -37,6 +40,7 @@ pub use exec::{ColumnInfo, Row, Rows};
 pub use interval::{Interval, IntervalFields};
 pub use json::{Json, Jsonb};
 pub use numeric::Numeric;
+pub use tsearch::{TsQuery, TsVector};
 pub use types::{DataType, Value};
 
 use crate::btree::{BTree, Checker, Iter, Root, Source, TreeStats};

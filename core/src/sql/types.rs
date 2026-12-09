@@ -6,6 +6,7 @@ use std::fmt;
 use super::datetime::{self, DAY};
 use super::interval::{self, Interval, IntervalFields};
 use super::json::{self, Json, Jsonb};
+use super::tsearch::{TsQuery, TsVector};
 use super::numeric::Numeric;
 use crate::error::{Error, Result, sql_err};
 
@@ -45,6 +46,10 @@ pub enum DataType {
     /// `INTERVAL [pola] [(dokładność)]`: pola obcinają wartość (`INTERVAL HOUR` gubi minuty), dokładność –
     /// cyfry ułamka sekundy (`None` = 6, ale nazwa typu bez nawiasu).
     Interval(IntervalFields, Option<u8>),
+    /// Dokument do wyszukiwania pełnotekstowego: posortowane słowa z pozycjami i wagami.
+    TsVector,
+    /// Zapytanie pełnotekstowe (`'fat' & 'rat'`).
+    TsQuery,
 }
 
 impl fmt::Display for DataType {
@@ -94,6 +99,8 @@ impl DataType {
             DataType::Json => "json",
             DataType::Jsonb => "jsonb",
             DataType::Interval(..) => "interval",
+            DataType::TsVector => "tsvector",
+            DataType::TsQuery => "tsquery",
         }
     }
 
@@ -119,6 +126,8 @@ impl DataType {
             DataType::Json => "json",
             DataType::Jsonb => "jsonb",
             DataType::Interval(..) => "interval",
+            DataType::TsVector => "tsvector",
+            DataType::TsQuery => "tsquery",
         }
     }
 
@@ -214,6 +223,8 @@ pub enum Value {
     Jsonb(Jsonb),
     /// `INTERVAL`: miesiące, dni i mikrosekundy (jak w PostgreSQL).
     Interval(Interval),
+    TsVector(TsVector),
+    TsQuery(TsQuery),
 }
 
 // `Value` jest w każdym wierszu i wyniku: nowe warianty nie mogą go powiększać (rzadkie i duże – w `Box`).
@@ -230,7 +241,7 @@ macro_rules! value_from {
 }
 value_from!(bool => Boolean, i16 => SmallInt, i32 => Integer, i64 => BigInt, f64 => Double,
             &str => Text, String => Text, &[u8] => Bytea, Vec<u8> => Bytea, Numeric => Numeric,
-            Json => Json, Jsonb => Jsonb, Interval => Interval);
+            Json => Json, Jsonb => Jsonb, Interval => Interval, TsVector => TsVector, TsQuery => TsQuery);
 
 /// Chwila w czasie jako `TIMESTAMPTZ`.
 impl From<std::time::SystemTime> for Value {
@@ -276,6 +287,8 @@ impl fmt::Display for Value {
             Value::Json(j) => write!(f, "{j}"),
             Value::Jsonb(j) => write!(f, "{j}"),
             Value::Interval(i) => write!(f, "{i}"),
+            Value::TsVector(v) => write!(f, "{v}"),
+            Value::TsQuery(q) => write!(f, "{q}"),
         }
     }
 }
@@ -384,6 +397,8 @@ impl Value {
             Value::Json(_) => DataType::Json,
             Value::Jsonb(_) => DataType::Jsonb,
             Value::Interval(_) => DataType::Interval(IntervalFields::All, None),
+            Value::TsVector(_) => DataType::TsVector,
+            Value::TsQuery(_) => DataType::TsQuery,
         })
     }
 }
@@ -416,6 +431,19 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
         (Value::Jsonb(a), Value::Jsonb(b)) => json::compare(a, b),
         (Value::Time(a), Value::Time(b)) => a.cmp(b),
         (Value::Interval(a), Value::Interval(b)) => a.span().cmp(&b.span()),
+        // kolejność postaci binarnej – nasza, nie PostgreSQL (opis w tsearch.rs); równość jak w PostgreSQL
+        (Value::TsVector(a), Value::TsVector(b)) => {
+            let (mut x, mut y) = (Vec::new(), Vec::new());
+            a.encode(&mut x);
+            b.encode(&mut y);
+            x.cmp(&y)
+        }
+        (Value::TsQuery(a), Value::TsQuery(b)) => {
+            let (mut x, mut y) = (Vec::new(), Vec::new());
+            a.encode(&mut x);
+            b.encode(&mut y);
+            x.cmp(&y)
+        }
         (Value::Numeric(a), Value::Numeric(b)) => a.cmp(b),
         (Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_), _) => a.as_moment().cmp(&b.as_moment()),
         _ => match (a.as_i64(), b.as_i64()) {
@@ -517,6 +545,8 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         DataType::Jsonb => Jsonb::parse(s).map(Value::Jsonb),
         DataType::Date | DataType::Time(_) | DataType::Timestamp(_) | DataType::Timestamptz(_) => parse_moment(s, t),
         DataType::Interval(fields, p) => Ok(Value::Interval(interval::parse(s, fields)?.fit(fields, p)?)),
+        DataType::TsVector => TsVector::parse(s).map(Value::TsVector),
+        DataType::TsQuery => TsQuery::parse(s).map(Value::TsQuery),
     }
 }
 
