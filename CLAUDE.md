@@ -470,8 +470,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   zamiast cargo. Wydanie: profil `release` (źródła, javadoc z `doclint all,-missing`, GPG z `MAVEN_GPG_PASSPHRASE`,
   `central-publishing-maven-plugin` z `autoPublish=false` – publikację w portalu zatwierdza człowiek), wersja z tagu przez
   `versions:set`, w repozytorium zostaje `-SNAPSHOT`. Na Windowsie załadowanej biblioteki nie da się usunąć przy wyjściu, więc
-  `Native` sprząta stare kopie `jadeite-*` w katalogu tymczasowym (starsze niż godzina). Runnery arm64 (`ubuntu-24.04-arm`,
-  `windows-11-arm`) są darmowe tylko dla publicznych repozytoriów.
+  `Native` sprząta stare kopie `jadeite-*` w katalogu tymczasowym (starsze niż godzina). Repozytorium jest prywatne (runnery arm64
+  działają też tam); prywatne ma miesięczny limit minut Actions, a minuta Windows liczy się ×2, macOS ×10.
 - **Hibernate i Flyway (9b)** – decyzja właściciela (grudzień 2026): integracja **w JAR-ze sterownika**, wykrywana przez ServiceLoader,
   Hibernate i Flyway jako zależności `provided` (kto ich nie używa, nie potrzebuje ich klas). Kompilacja z najnowszymi (Hibernate 7.4.18,
   Flyway 13.13), test akceptacyjny z wersjami Spring Boot 4.2 (7.4.15, 12.11) – używane API jest takie samo. `DatabaseMetaData` to
@@ -520,7 +520,10 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   zależny od kolejności i zgłasza 23505).
 - Zagnieżdżenie wyrażeń ≤ 100 (`MAX_NESTING`, ochrona stosu; AND/OR są płaskie). Więcej → `54001`.
   Podzapytanie liczy się za 8 poziomów, CASE za 2; drzewo FROM też ma limit (do 99 JOIN-ów).
-- Wyłączna blokada pliku (`File::try_lock`) → `Error::Locked` przy drugim otwarciu.
+- Wyłączna blokada pliku → `Error::Locked` przy drugim otwarciu (`storage::lock_exclusive`). Linux/macOS: `File::try_lock` (`flock`,
+  umowna – plik da się czytać). Windows (decyzja właściciela, grudzień 2026): blokady są tam twarde, a `try_lock` blokuje cały plik,
+  więc otwartej bazy nie dało się nawet skopiować (4 testy padały w CI). Jak SQLite: `LockFileEx` na jednym bajcie pod `1 << 62`,
+  za końcem pliku – **jedyne `unsafe` w rdzeniu** (własna deklaracja funkcji z `kernel32`, bez zależności `windows-sys`).
 - **Kopia zapasowa** (decyzje właściciela, grudzień 2026: struktura `BackupOptions`, istniejący plik = błąd `AlreadyExists`,
   kompaktowanie później): strony snapshotu `0..page_count` przez `Snapshot::each_page` (`page_version(.., keep: false)` – bez
   wkładania do cache), każda sprawdzona (CRC/podpis), więc uszkodzenie źródła przerywa kopię zamiast ją skazić. `Encryption::Same`

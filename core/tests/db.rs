@@ -306,6 +306,12 @@ fn second_instance_cannot_open_same_file() {
     let t = TempPath::new("lock");
     let db = Db::open(&t.0).unwrap();
     assert!(matches!(Db::open(&t.0), Err(Error::Locked)));
+    // blokada nie przeszkadza w czytaniu pliku (kopia, podgląd) – także na Windowsie, gdzie blokady są „twarde”
+    db.put(b"k", b"v").unwrap();
+    db.checkpoint().unwrap();
+    let bytes = std::fs::read(&t.0).unwrap();
+    assert_eq!(&bytes[8..16], b"JADEITE\0");
+    assert!(matches!(Db::open(&t.0), Err(Error::Locked)));
     drop(db);
     Db::open(&t.0).unwrap();
 }

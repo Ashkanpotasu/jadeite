@@ -2,7 +2,9 @@
 //! (w Javie: interfejs). Dzięki temu w testach można podstawić symulowany dysk, który
 //! „wyrywa wtyczkę” w dowolnym momencie zapisu (moduł `sim`).
 
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, OpenOptions};
+#[cfg(not(windows))]
+use std::fs::TryLockError;
 use std::io;
 use std::path::Path;
 
@@ -32,17 +34,71 @@ impl FileStorage {
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
         if lock {
             // Dwie instancje piszące do jednego pliku = pewne uszkodzenie.
-            match file.try_lock() {
-                Ok(()) => {}
-                Err(TryLockError::WouldBlock) => return Err(Error::Locked),
-                Err(TryLockError::Error(e)) => return Err(e.into()),
-            }
+            lock_exclusive(&file)?;
         }
         if !existed {
             sync_parent_dir(path)?;
         }
         Ok(FileStorage { file })
     }
+}
+
+/// Blokada na wyłączność: drugie otwarcie tej samej bazy (w tym albo innym procesie) daje `Error::Locked`.
+/// Na Linuksie i macOS to blokada „umowna” (`flock`): nie przeszkadza w czytaniu pliku, np. przy kopiowaniu.
+#[cfg(not(windows))]
+fn lock_exclusive(file: &File) -> Result<()> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => Err(Error::Locked),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+/// Na Windowsie blokada zakresu jest „twarda”: zablokowanych bajtów nie przeczyta nikt inny, nawet ten sam proces
+/// przez drugi uchwyt. `File::try_lock` blokuje cały plik, więc otwartej bazy nie dałoby się skopiować ani przejrzeć.
+/// Jak SQLite blokujemy więc jeden bajt daleko za końcem pliku – działa to jak na Linuksie i macOS: chroni przed
+/// drugim otwarciem, nie przed czytaniem. Właściciel blokady czyta i pisze bez ograniczeń (także gdyby plik kiedyś
+/// dorósł do tego bajtu). Blokadę zdejmuje zamknięcie uchwytu, także gdy proces zginie.
+#[cfg(windows)]
+fn lock_exclusive(file: &File) -> Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    /// `OVERLAPPED` z API Windows: tu tylko przesunięcie początku blokady.
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: *mut c_void,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LockFileEx(file: *mut c_void, flags: u32, reserved: u32, len_low: u32, len_high: u32, overlapped: *mut Overlapped) -> i32;
+    }
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 1;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    const LOCK_OFFSET: u64 = 1 << 62;
+
+    let mut overlapped = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: LOCK_OFFSET as u32,
+        offset_high: (LOCK_OFFSET >> 32) as u32,
+        event: std::ptr::null_mut(),
+    };
+    // SAFETY: uchwyt należy do żywego `file`; `overlapped` żyje do końca wywołania, a plik jest otwarty bez
+    // FILE_FLAG_OVERLAPPED, więc wywołanie jest synchroniczne i system nie sięga do `overlapped` po powrocie.
+    let ok = unsafe {
+        LockFileEx(file.as_raw_handle(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &mut overlapped)
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    if e.raw_os_error() == Some(ERROR_LOCK_VIOLATION) { Err(Error::Locked) } else { Err(e.into()) }
 }
 
 /// Nowy plik istnieje trwale dopiero po fsync katalogu, w którym leży (wpis w katalogu).
