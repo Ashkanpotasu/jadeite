@@ -1,2 +1,3 @@
 io.github.ashkanpotasu.jadeite.liquibase.JadeiteBlobType
 io.github.ashkanpotasu.jadeite.liquibase.JadeiteUuidType
+io.github.ashkanpotasu.jadeite.liquibase.JadeiteIntervalType

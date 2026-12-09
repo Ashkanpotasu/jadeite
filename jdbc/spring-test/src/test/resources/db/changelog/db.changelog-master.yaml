@@ -88,6 +88,7 @@ databaseChangeLog:
               - column: { name: doors, type: TIME(0) }
               - column: { name: announced, type: TIMESTAMP(6) WITH TIME ZONE }
               - column: { name: length, type: 'DECIMAL(21, 0)' }
+              - column: { name: intermission, type: 'INTERVAL SECOND(6)' }
               - column: { name: rating, type: DOUBLE, constraints: { nullable: false } }
               - column: { name: weight, type: REAL }
               - column: { name: seats, type: SMALLINT }

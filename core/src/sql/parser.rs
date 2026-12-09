@@ -11,6 +11,7 @@ use super::ast::*;
 use super::exec::ColumnInfo;
 use super::lexer::{Tok, Token, tokenize};
 use super::plan::SelectPlan;
+use super::interval::IntervalFields;
 use super::types::DataType;
 use crate::error::{Error, Result, sql_err, sql_err_at};
 
@@ -43,7 +44,7 @@ const NOT_BARE_ALIAS: &[&str] = &[
 
 /// Typy PostgreSQL, których jeszcze nie ma.
 const FUTURE_TYPES: &[&str] = &[
-    "timetz", "interval", "bit", "varbit", "xml", "money", "inet", "cidr", "oid", "name", "nchar", "national",
+    "timetz", "bit", "varbit", "xml", "money", "inet", "cidr", "oid", "name", "nchar", "national",
 ];
 
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
@@ -101,7 +102,9 @@ pub fn parse(sql: &str) -> Result<Parsed> {
     let words = || p.toks.iter().filter_map(|t| if let Tok::Word(w) | Tok::Quoted(w) = &t.tok { Some(w.as_str()) } else { None });
     let reusable = matches!(stmt, Statement::Select(_))
         && words().filter(|w| *w == "select").count() == 1
-        && !words().any(|w| NOT_REUSABLE.contains(&w));
+        && !words().any(|w| NOT_REUSABLE.contains(&w))
+        // age(x) liczy od dzisiejszej daty; samo słowo `age` bywa nazwą kolumny, więc tylko wywołanie
+        && !p.toks.windows(2).any(|t| matches!((&t[0].tok, &t[1].tok), (Tok::Word(w), Tok::Op("(")) if w == "age"));
     Ok(Parsed { stmt, params: p.params, sequences: p.sequences, lock: p.lock, reusable, plan: RwLock::default() })
 }
 
@@ -395,6 +398,10 @@ impl<'a> Parser<'a> {
             "json" => DataType::Json,
             "jsonb" => DataType::Jsonb,
             "date" => DataType::Date,
+            "interval" => {
+                let p = if self.is_op("(") { Some(self.precision()?) } else { None };
+                self.interval_fields(p)?
+            }
             "numeric" | "decimal" | "dec" => self.numeric()?,
             "timestamptz" => DataType::Timestamptz(self.precision()?),
             "time" | "timestamp" => {
@@ -439,6 +446,35 @@ impl<'a> Parser<'a> {
         self.advance();
         self.expect_op(")")?;
         Ok(Some((n, pos)))
+    }
+
+    /// Pola po `INTERVAL` (`YEAR TO MONTH`, `DAY TO SECOND(3)`...); `precision` = już podana `INTERVAL(p)`.
+    fn interval_fields(&mut self, precision: Option<u8>) -> Result<DataType> {
+        const UNITS: [&str; 6] = ["year", "month", "day", "hour", "minute", "second"];
+        let Some(first) = UNITS.into_iter().find(|u| self.is_kw(u)) else {
+            return Ok(DataType::Interval(IntervalFields::All, precision));
+        };
+        if precision.is_some() {
+            return Err(self.unexpected());
+        }
+        self.advance();
+        let mut last = first;
+        let mut second = None;
+        if first != "second" && self.eat_kw("to") {
+            let pos = self.i;
+            last = UNITS.into_iter().find(|u| self.is_kw(u)).ok_or_else(|| self.unexpected())?;
+            self.advance();
+            second = Some(pos);
+        }
+        let precision = if last == "second" && self.is_op("(") { Some(self.precision()?) } else { None };
+        let fields = IntervalFields::from_names(first, second.map(|_| last));
+        match fields {
+            Some(f) => Ok(DataType::Interval(f, precision)),
+            None => {
+                self.i = second.unwrap_or(self.i);
+                Err(self.unexpected())
+            }
+        }
     }
 
     fn precision(&mut self) -> Result<u8> {
@@ -1968,6 +2004,11 @@ impl<'a> Parser<'a> {
             let to = self.type_name()?;
             let Tok::String(s) = self.peek().clone() else { return Err(self.unexpected()) };
             self.advance();
+            // INTERVAL '1' DAY: pola za tekstem
+            let to = match to {
+                DataType::Interval(IntervalFields::All, p) => self.interval_fields(p)?,
+                to => to,
+            };
             return Ok((Expr::Cast { expr: bx(Expr::String(s)), to, pos: first.pos }, 2));
         }
         if self.eat_op("(") {

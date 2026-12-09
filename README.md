@@ -50,7 +50,10 @@ spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 Nic więcej: Hibernate (7+) sam wybiera `JadeiteDialect`, a Flyway (12+) – obsługę Jadeite; oba znajdują je w JAR-ze sterownika.
 Klasę sterownika trzeba podać, bo Spring Boot zgaduje ją z adresu tylko dla baz ze swojej listy. Migracje pisze się jak dla
 PostgreSQL; `ddl-auto=validate` i `create-drop` działają. Jedyna różnica w schemacie tworzonym przez Hibernate: `@Lob` to `text`/`bytea`
-(Jadeite nie ma typu `oid`).
+(Jadeite nie ma typu `oid`). `Duration` Hibernate zapisuje domyślnie jako `numeric(21)` (tak samo dla PostgreSQL); kolumna `interval`
+wymaga `@JdbcTypeCode(SqlTypes.INTERVAL_SECOND)` albo `hibernate.type.preferred_duration_jdbc_type=INTERVAL_SECOND`. W JDBC interwał
+to tekst jak w PostgreSQL (`getString`/`getObject`) albo `getObject(i, Duration.class)` / `getObject(i, Period.class)`
+i `setObject(i, duration)` / `setObject(i, period)`.
 
 Liquibase (5+) też znajduje obsługę Jadeite w JAR-ze sterownika (w changelogu `dbms: jadeite`). Typy przenośne działają
 (`BLOB` → `bytea`, `CLOB` → `text`, `DATETIME` → `timestamp`, `autoIncrement` → `GENERATED ... AS IDENTITY`), podobnie
@@ -137,10 +140,10 @@ let rows = db.query(r#"SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a
 | Format pliku | strony 4 KiB, nagłówek z magic/wersją, lista wolnych stron; węzły jako strony slotowe (wyszukiwanie binarne, zmiany w miejscu) |
 | Integralność | CRC32C (sprzętowe) na każdej stronie, zasiane numerem strony – wykrywa też zapis pod zły adres |
 | SQL | `CREATE/DROP TABLE`, `INSERT`, `SELECT` (`WHERE`, `ORDER BY`, `LIMIT`, `OFFSET`, `FETCH`), `UPDATE`, `DELETE`, `RETURNING`; `GROUP BY`, `HAVING`, `DISTINCT`, agregaty; `JOIN` (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `USING`); podzapytania (`IN`, `EXISTS`, `ANY`/`ALL`, w `FROM`, zależne od wiersza); `CASE`; `INSERT ... SELECT`; `WITH` (także `RECURSIVE`); `UNION`, `INTERSECT`, `EXCEPT`, `VALUES`; funkcje okna (`row_number`, `rank`, `lag`, `sum(...) OVER` itd., ramki `ROWS`); `EXPLAIN SELECT`; `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`; `IDENTITY`, sekwencje; `CREATE [UNIQUE] INDEX`, także na wyrażeniach (`lower(email)`, `(body->>'email')`) i częściowe (`WHERE deleted_at IS NULL`); klucze obce (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`); `ALTER TABLE`, `ALTER SEQUENCE`; `SELECT ... FOR UPDATE` (`NOWAIT`, `OF`...); `information_schema`; parametry `$1`; kody błędów SQLState jak w PostgreSQL |
-| Typy SQL | `SMALLINT`, `INTEGER`, `BIGINT`, `NUMERIC(p,s)`, `REAL`, `DOUBLE PRECISION`, `CHAR(n)`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `UUID`, `BOOLEAN`, `TEXT`, `VARCHAR(n)`, `BYTEA`, `JSON`, `JSONB` |
+| Typy SQL | `SMALLINT`, `INTEGER`, `BIGINT`, `NUMERIC(p,s)`, `REAL`, `DOUBLE PRECISION`, `CHAR(n)`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL` (z polami i precyzją, np. `INTERVAL DAY TO SECOND(3)`), `UUID`, `BOOLEAN`, `TEXT`, `VARCHAR(n)`, `BYTEA`, `JSON`, `JSONB` |
 | JSON | jak w PostgreSQL: `jsonb` (postać binarna, klucze posortowane, kolejność i równość – także w kluczu głównym, `UNIQUE` i indeksie) i `json` (sprawdzony tekst); operatory `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?\|`, `?&`, `\|\|`, `-`, `#-`; funkcje `to_jsonb`, `jsonb_build_object/array`, `jsonb_set`, `jsonb_insert`, `jsonb_typeof`, `jsonb_array_length`, `jsonb_strip_nulls`, `jsonb_pretty`, `jsonb_extract_path(_text)` (i odpowiedniki `json_*`), agregaty `jsonb_agg`, `jsonb_object_agg`; te same komunikaty i kody błędów co PostgreSQL |
-| Funkcje skalarne | jak w PostgreSQL (te same typy wyników i kody błędów): tekst – `substring`/`substr`, `position`/`strpos`, `trim` (`BOTH`/`LEADING`/`TRAILING`), `btrim`/`ltrim`/`rtrim`, `left`, `right`, `lpad`, `rpad`, `repeat`, `reverse`, `replace`, `initcap`, `concat`, `concat_ws`, `split_part`, `starts_with`, `overlay`, `chr`, `ascii`, `octet_length`, `bit_length` (oraz wcześniejsze `upper`, `lower`, `length`, `coalesce`, `nullif`...); liczby – `ceil`, `floor`, `trunc`, `round`, `sign`, `mod`, `power`, `sqrt`, `cbrt`, `exp`, `ln`, `log`, `pi`, funkcje trygonometryczne, `random`, `greatest`, `least`; daty – `extract`, `date_part`, `date_trunc`, `localtime` |
-| Funkcje w FROM | `generate_series` (liczby całkowite i `numeric`), `unnest`, `jsonb_array_elements(_text)`, `jsonb_each(_text)`, `jsonb_object_keys` (i odpowiedniki `json_*`); `WITH ORDINALITY`, aliasy kolumn; argumenty mogą czytać tabele stojące wcześniej w FROM (jak `LATERAL` w PostgreSQL), np. `FROM doc, jsonb_array_elements(doc.body->'tags') t`; wiersze powstają na bieżąco (`LIMIT` przerywa liczenie) |
+| Funkcje skalarne | jak w PostgreSQL (te same typy wyników i kody błędów): tekst – `substring`/`substr`, `position`/`strpos`, `trim` (`BOTH`/`LEADING`/`TRAILING`), `btrim`/`ltrim`/`rtrim`, `left`, `right`, `lpad`, `rpad`, `repeat`, `reverse`, `replace`, `initcap`, `concat`, `concat_ws`, `split_part`, `starts_with`, `overlay`, `chr`, `ascii`, `octet_length`, `bit_length` (oraz wcześniejsze `upper`, `lower`, `length`, `coalesce`, `nullif`...); liczby – `ceil`, `floor`, `trunc`, `round`, `sign`, `mod`, `power`, `sqrt`, `cbrt`, `exp`, `ln`, `log`, `pi`, funkcje trygonometryczne, `random`, `greatest`, `least`; daty – `extract`, `date_part`, `date_trunc`, `localtime`, `age`, `justify_days`/`justify_hours`/`justify_interval`, `make_interval`; działania na datach jak w PostgreSQL (`now() - interval '1 day'`, `timestamp - timestamp`, `interval * 2`, `sum`/`avg` interwałów) |
+| Funkcje w FROM | `generate_series` (liczby całkowite, `numeric` i daty z krokiem `interval`), `unnest`, `jsonb_array_elements(_text)`, `jsonb_each(_text)`, `jsonb_object_keys` (i odpowiedniki `json_*`); `WITH ORDINALITY`, aliasy kolumn; argumenty mogą czytać tabele stojące wcześniej w FROM (jak `LATERAL` w PostgreSQL), np. `FROM doc, jsonb_array_elements(doc.body->'tags') t`; wiersze powstają na bieżąco (`LIMIT` przerywa liczenie) |
 | Cache | współdzielony, 16 części (blokady odczytu), algorytm CLOCK, rozmiar konfigurowalny |
 | B+drzewo | insert/get/delete, zakresy, prefiksy, iterator |
 | Duże wartości | do 1 GiB: gdy klucz + wartość > 1000 B, wartość trafia do łańcucha stron przepełnienia, liść trzyma tylko odwołanie |
@@ -194,14 +197,14 @@ let rows = db.query(r#"SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a
 - JDBC: brak savepointów, `CallableStatement`, `ParameterMetaData`, `getBlob`/`getClob` (są `getBytes`/`getString`), wyników
   przewijanych i modyfikowalnych, `Statement.cancel` i limitu czasu zapytania, sekwencji `{fn ...}`; brak bazy w pamięci (`jdbc:jadeite:mem:`).
 - Liquibase: brak zmian wymagających widoków, procedur i wyzwalaczy (Jadeite ich nie ma); `diff` i `generateChangelog` nie są testowane.
-- Hibernate: brak arytmetyki dat (`INTERVAL`), tablic i `SET`. Każda z tych rzeczy daje błąd `0A000`, po którym HikariCP zamyka połączenie (tak samo przy PostgreSQL).
+- Hibernate: brak tablic i `SET`. Każda z tych rzeczy daje błąd `0A000`, po którym HikariCP zamyka połączenie (tak samo przy PostgreSQL).
 - `SELECT ... FOR UPDATE` (także `FOR SHARE`, `OF`, `NOWAIT`, `SKIP LOCKED`) blokuje całą bazę do końca transakcji, a nie pojedyncze
   wiersze – naraz pisze jedna transakcja. Wyniki są takie jak w PostgreSQL (nikt nie zmieni wczytanych wierszy przed `commit`), ale dwie
   transakcje blokujące różne wiersze czekają na siebie, a `SKIP LOCKED` czeka zamiast pomijać.
 - Funkcje skalarne: brak `to_char`/`to_date`/`format`, wyrażeń regularnych (`substring(x FROM 'wzorzec')`, `regexp_*`) oraz
   `sqrt`/`exp`/`ln`/`log`/`power` dla `numeric` – te dają `0A000` (dla `numeric` z podpowiedzią, by rzutować na `double precision`).
-- Tablic nie ma jako typu: `unnest` przyjmuje tylko `ARRAY[...]` i literał `'{...}'::typ[]`. Funkcje zwracające wiersze działają tylko w FROM (nie w liście SELECT); `generate_series` bez dat (brak `INTERVAL`); `LATERAL` przed podzapytaniem jeszcze nieobsługiwany.
-- Strefa czasowa zawsze UTC, daty tylko w formacie ISO, brak `INTERVAL`; `NUMERIC` bez `NaN` i nieskończoności. Nieobsługiwana składnia PostgreSQL daje błąd `0A000`.
+- Tablic nie ma jako typu: `unnest` przyjmuje tylko `ARRAY[...]` i literał `'{...}'::typ[]`. Funkcje zwracające wiersze działają tylko w FROM (nie w liście SELECT); `LATERAL` przed podzapytaniem jeszcze nieobsługiwany.
+- Strefa czasowa zawsze UTC, daty tylko w formacie ISO; `INTERVAL` bez nieskończoności i bez stylów wyjścia innych niż domyślny PostgreSQL; `NUMERIC` bez `NaN` i nieskończoności. Nieobsługiwana składnia PostgreSQL daje błąd `0A000`.
 - Szyfrowanie wybiera się przy tworzeniu bazy; istniejącą można zaszyfrować tylko przez kopię (`backup_with`) i podmianę pliku. Podpis stron nie wykrywa podłożenia starszej wersji tej samej strony.
 - Kompresja razem z szyfrowaniem zdradza, jak dobrze dane się kompresują (rozmiar zajętego miejsca); kto przechowuje sekrety obok danych podawanych przez atakującego, może ją wyłączyć.
 - Kompresowane są tylko duże wartości (> ~1 KB), każda osobno; strony drzewa nie są kompresowane.
@@ -221,7 +224,7 @@ let rows = db.query(r#"SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
 7. ✅ Szyfrowanie, kompresja dużych wartości
 8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅, indeksy na wyrażeniach i częściowe ✅), wyszukiwanie pełnotekstowe i wektorowe
-9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, Liquibase ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions – przygotowane, czeka na pierwsze wydanie)
+9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, Liquibase ✅, `INTERVAL` ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions – przygotowane, czeka na pierwsze wydanie)
 
 ## Licencja
 

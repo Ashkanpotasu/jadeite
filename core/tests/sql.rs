@@ -164,7 +164,7 @@ fn error_codes() {
         ("SELECT CASE WHEN 1 THEN 2 END", "42804"), ("SELECT CASE WHEN true THEN 1 ELSE 'a'::text END", "42804"), ("SELECT CASE END", "42601"),
         ("SELECT (SELECT x FROM (SELECT 1 AS x) a JOIN (SELECT 2 AS y) b ON true)", "ok"),
         ("INSERT INTO t VALUES (9, 'x') ON CONFLICT DO NOTHING", "0A000"), ("BEGIN", "0A000"),
-        ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "0A000"), ("SELECT now() - now()", "0A000"), ("SELECT '{}'::xml", "0A000"), ("SELECT 1 ^ 2", "0A000"),
+        ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "0A000"), ("SELECT '1'::money", "0A000"), ("SELECT '{}'::xml", "0A000"), ("SELECT 1 ^ 2", "0A000"),
         ("", "ok"), ("-- nic", "ok"), (";", "ok"),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");
@@ -959,6 +959,27 @@ fn real_and_char_format_11_file_still_works() {
 }
 
 #[test]
+fn interval_format_12_file_still_works() {
+    let mut db = TempDb::new();
+    db.db = None;
+    remove(&db.path);
+    std::fs::write(&db.path, include_bytes!("data/format12.jdt")).unwrap();
+    db.reopen();
+    db.check_integrity().unwrap();
+    check(&db, &[
+        ("SELECT id, d, h, s FROM iv ORDER BY id",
+         "1|1 year 2 mons 3 days 04:05:06.789|25:00:00|1 day 00:00:01.235; 2|-1 mons +2 days -00:00:01|NULL|-7 days; \
+          3|00:00:00|-03:00:00|NULL; 4|30 days|01:00:00|24:00:00"),
+        ("SELECT id FROM iv WHERE d = interval '1 mon' ORDER BY id", "4"),
+        ("SELECT iv, n FROM k ORDER BY iv", "-02:00:00|2; 1 day|1; 1 mon|3; 1 year|4"),
+        ("SELECT n FROM k WHERE iv = '720 hours'", "3"),
+    ]);
+    assert!(show(&db, "EXPLAIN SELECT id FROM iv WHERE d = interval '1 mon'").contains("iv_d"));
+    assert_eq!(code(&db, "INSERT INTO k VALUES ('24 hours', 9)"), "23505");
+    db.check_integrity().unwrap();
+}
+
+#[test]
 fn sequences_and_identity() {
     let mut db = TempDb::with(&[
         "CREATE SEQUENCE s START 10 INCREMENT BY 50",
@@ -1520,7 +1541,7 @@ fn older_file_is_upgraded_by_first_compressed_value() {
     db.reopen();
     db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
     db.db = None;
-    assert_eq!(version(&db.path), 11);
+    assert_eq!(version(&db.path), 12);
     db.reopen();
     assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
     db.check_integrity().unwrap();
@@ -2471,7 +2492,8 @@ fn set_returning_functions_in_from() {
         ("SELECT * FROM generate_series('1', '3')", "42725"),
         ("SELECT * FROM generate_series(1.5::float8, 3)", "42883"),
         ("SELECT * FROM generate_series(1)", "42883"),
-        ("SELECT * FROM generate_series(DATE '2026-01-01', DATE '2026-02-01')", "0A000"),
+        // jak w PostgreSQL: dla dat krok (interval) jest obowiązkowy
+        ("SELECT * FROM generate_series(DATE '2026-01-01', DATE '2026-02-01')", "42883"),
         ("SELECT * FROM unnest('{1}')", "42725"),
         ("SELECT * FROM unnest(ARRAY[])", "42P18"),
         ("SELECT * FROM d, unnest(d.n::int[])", "0A000"),
@@ -2829,4 +2851,86 @@ fn indexes_are_listed_with_parts_and_predicates() {
     assert_eq!(db.indexes().unwrap().len(), 3);
     tx.rollback();
     assert_eq!(db.indexes().unwrap(), expected);
+}
+
+#[test]
+fn intervals_like_postgres() {
+    let db = TempDb::new();
+    for (sql, out) in [
+        ("SELECT interval '1 day' + interval '2 hours'", "1 day 02:00:00"),
+        ("SELECT '1 year 2 months 3 days 04:05:06.5'::interval", "1 year 2 mons 3 days 04:05:06.5"),
+        ("SELECT interval 'P1DT2H', interval '2 weeks ago', interval '1-2'", "1 day 02:00:00|-14 days|1 year 2 mons"),
+        ("SELECT interval '5' hour, interval '1:30' minute to second, '1.5'::interval(0)", "05:00:00|00:01:30|00:00:02"),
+        // 31 stycznia + miesiąc = koniec lutego; data + interwał to timestamp
+        ("SELECT date '2024-01-31' + interval '1 month'", "2024-02-29 00:00:00"),
+        ("SELECT timestamp '2024-03-31 10:00' - interval '1 month'", "2024-02-29 10:00:00"),
+        ("SELECT interval '1 day' + timestamptz '2024-01-01 00:00+00'", "2024-01-02 00:00:00+00"),
+        ("SELECT timestamp '2024-01-01 10:00' + '90 minutes'", "2024-01-01 11:30:00"),
+        ("SELECT timestamptz '2024-03-01 01:00+00' - timestamptz '2024-01-01 00:00+00'", "60 days 01:00:00"),
+        ("SELECT timestamp '2024-01-01' - date '2024-01-03'", "-2 days"),
+        ("SELECT date '2024-03-01' - date '2024-01-01'", "60"),
+        ("SELECT time '23:00' + interval '2 hours', time '10:00' - time '08:30'", "01:00:00|01:30:00"),
+        ("SELECT interval '1 hour' * 2.5, 2 * interval '1 mon', interval '1 day' / 3", "02:30:00|2 mons|08:00:00"),
+        ("SELECT -interval '1 day 2 hours', +interval '1 day'", "-1 days -02:00:00|1 day"),
+        ("SELECT interval '1 day' = interval '24 hours', interval '1 mon' > interval '29 days'", "true|true"),
+        ("SELECT interval '25 hours'::time, time '10:00'::interval, interval '1 day'::text", "01:00:00|10:00:00|1 day"),
+        ("SELECT justify_hours(interval '27 hours'), justify_days(interval '35 days'), justify_interval(interval '1 mon -1 hour')",
+         "1 day 03:00:00|1 mon 5 days|29 days 23:00:00"),
+        ("SELECT age(timestamp '2001-04-10', timestamp '1957-06-13')", "43 years 9 mons 27 days"),
+        ("SELECT extract(epoch FROM interval '1 day 1 hour'), extract(hour FROM interval '25 hours'), date_part('second', interval '1.5 seconds')",
+         "90000.000000|25|1.5"),
+        ("SELECT extract(month FROM interval '14 months'), extract(year FROM interval '14 months'), extract(epoch FROM interval '1 year')",
+         "2|1|31557600.000000"),
+        ("SELECT date_trunc('hour', interval '1 day 02:34:56'), date_trunc('year', interval '14 months 3 days')", "1 day 02:00:00|1 year"),
+        ("SELECT make_interval(1, 2, 3, 4, 5, 6, 7.5), make_interval(), make_interval(0, 0, 0, 1)",
+         "1 year 2 mons 25 days 05:06:07.5|00:00:00|1 day"),
+        ("SELECT to_jsonb(interval '1 day 02:00')", "\"1 day 02:00:00\""),
+        ("SELECT count(*) FROM generate_series(timestamp '2024-01-01', timestamp '2024-01-03', interval '1 day')", "3"),
+        ("SELECT g FROM generate_series(timestamp '2024-01-31', timestamp '2024-04-30', interval '1 month') g",
+         "2024-01-31 00:00:00; 2024-02-29 00:00:00; 2024-03-29 00:00:00; 2024-04-29 00:00:00"),
+        ("SELECT g FROM generate_series(date '2024-01-02', date '2024-01-01', interval '-1 day') g", "2024-01-02 00:00:00+00; 2024-01-01 00:00:00+00"),
+    ] {
+        assert_eq!(show(&db, sql), out, "{sql}");
+    }
+    for (sql, err) in [
+        ("SELECT timestamp '2024-01-01' - '1 day'", "22007"),
+        ("SELECT interval '1 day' + 1", "42883"),
+        ("SELECT interval 'yesterday-ish'", "22007"),
+        ("SELECT interval '1 day' / 0", "22012"),
+        ("SELECT date_trunc('week', interval '1 day')", "0A000"),
+        ("SELECT extract(dow FROM interval '1 day')", "0A000"),
+        ("SELECT interval '2147483647 months' + interval '1 month'", "22008"),
+        ("SELECT timestamp '294246-12-31' + interval '1 day'", "22008"),
+        ("SELECT * FROM generate_series(timestamp '2024-01-01', timestamp '2024-01-02', interval '0 days')", "22023"),
+        ("SELECT interval '1' day to year", "42601"),
+    ] {
+        assert_eq!(code(&db, sql), err, "{sql}");
+    }
+
+    // kolumna: pola i dokładność obcinają wartość, '1 day' i '24 hours' to ta sama wartość w kluczu i grupowaniu
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, d interval day to second(3), h interval hour, any_iv interval)", &[]).unwrap();
+    db.execute("INSERT INTO t VALUES (1, '1 day 1.23456 seconds', '1 day 02:34', '1 mon'), (2, '24 hours', '5', '30 days'), (3, NULL, NULL, '-1 day')", &[])
+        .unwrap();
+    assert_eq!(show(&db, "SELECT d, h FROM t ORDER BY id"), "1 day 00:00:01.235|1 day 02:00:00; 24:00:00|05:00:00; NULL|NULL");
+    assert_eq!(show(&db, "SELECT count(DISTINCT any_iv), sum(d), avg(d), min(any_iv), max(any_iv) FROM t"),
+        "2|1 day 24:00:01.235|24:00:00.6175|-1 days|1 mon");
+    assert_eq!(show(&db, "SELECT id FROM t WHERE any_iv = interval '720 hours' ORDER BY id"), "1; 2");
+    assert_eq!(show(&db, "SELECT id FROM t ORDER BY any_iv, id"), "3; 1; 2");
+    db.execute("CREATE INDEX t_iv ON t (any_iv)", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT id FROM t WHERE any_iv > interval '1 day' ORDER BY id"), "1; 2");
+    db.execute("CREATE TABLE k (iv interval PRIMARY KEY, n INT)", &[]).unwrap();
+    db.execute("INSERT INTO k VALUES ('1 day', 1)", &[]).unwrap();
+    assert_eq!(code(&db, "INSERT INTO k VALUES ('24 hours', 2)"), "23505");
+    assert_eq!(show(&db, "SELECT iv FROM k WHERE iv = '24 hours'"), "1 day");
+    assert_eq!(
+        show(&db, "SELECT data_type, datetime_precision, interval_type FROM information_schema.columns WHERE table_name = 't' AND column_name <> 'id' ORDER BY ordinal_position"),
+        "interval|3|DAY TO SECOND; interval|6|HOUR; interval|6|NULL"
+    );
+    // parametr typu Interval, tekst i API
+    let iv = jadeite::Interval::new(1, 2, 3_000_000);
+    assert_eq!(iv.to_string(), "1 mon 2 days 00:00:03");
+    let row = db.query("SELECT $1::interval + interval '1 day'", &[iv.into()]).unwrap().next().unwrap().unwrap();
+    assert_eq!(row[0], jadeite::Value::Interval(jadeite::Interval::new(1, 3, 3_000_000)));
+    assert_eq!("2 hours".parse::<jadeite::Interval>().unwrap(), jadeite::Interval::new(0, 0, 7_200_000_000));
+    db.check_integrity().unwrap();
 }

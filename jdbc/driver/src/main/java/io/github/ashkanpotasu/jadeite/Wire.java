@@ -14,14 +14,17 @@ import java.sql.SQLNonTransientConnectionException;
 import java.sql.SQLSyntaxErrorException;
 import java.sql.SQLTransactionRollbackException;
 import java.sql.SQLTransientException;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.OffsetTime;
+import java.time.Period;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.UUID;
@@ -38,10 +41,37 @@ final class Wire {
     // rodzaje kolumn (typy SQL) – kolejność jak w ffi/src/wire.rs
     static final int BOOLEAN = 0, SMALLINT = 1, INTEGER = 2, BIGINT = 3, DOUBLE = 4, TEXT = 5, VARCHAR = 6, BYTEA = 7,
             NUMERIC = 8, DATE = 9, TIME = 10, TIMESTAMP = 11, TIMESTAMPTZ = 12, UUID_TYPE = 13, JSON = 14, JSONB = 15, REAL = 16,
-            CHAR = 17;
+            CHAR = 17, INTERVAL = 18;
 
     /** Kolumna wyniku. {@code length} – limit VARCHAR i CHAR (0 = brak), {@code precision}/{@code scale} – NUMERIC (-1 = brak), czasy: cyfry ułamka. */
     record Column(String name, int kind, int length, int precision, int scale) {}
+
+    /**
+     * Wartość {@code interval}: części jak w PostgreSQL (miesiące, dni i mikrosekundy osobno) i tekst policzony przez rdzeń.
+     * Na zewnątrz sterownik oddaje tekst albo {@link Duration}/{@link Period}.
+     */
+    record Interval(int months, int days, long micros, String text) {
+        @Override
+        public String toString() {
+            return text;
+        }
+
+        /** Dzień = 24 godziny; miesięcy {@code Duration} nie wyraża (ich długość zależy od daty). */
+        Duration toDuration() throws SQLException {
+            if (months != 0) {
+                throw new SQLDataException("cannot convert interval with months to java.time.Duration: " + text, "22003");
+            }
+            return Duration.ofDays(days).plus(micros, ChronoUnit.MICROS);
+        }
+
+        /** Lata, miesiące i dni; części czasu {@code Period} nie wyraża. */
+        Period toPeriod() throws SQLException {
+            if (micros != 0) {
+                throw new SQLDataException("cannot convert interval with a time part to java.time.Period: " + text, "22003");
+            }
+            return Period.of(months / 12, months % 12, days);
+        }
+    }
 
     // ---- zapis (parametry, ustawienia) ----
 
@@ -139,10 +169,30 @@ final class Wire {
                 case OffsetDateTime t -> u8(12).u64(micros(t.toInstant()));
                 case ZonedDateTime t -> u8(12).u64(micros(t.toInstant()));
                 case java.util.Date d -> u8(12).u64(micros(d.toInstant()));
+                // Duration jak w Hibernate dla PostgreSQL: same sekundy, bez zamiany na dni ('36:00:00', nie '1 day 12:00:00')
+                case Duration d -> u8(18).u32(0).u32(0).u64(durationMicros(d));
+                case Period p -> u8(18).u32(periodMonths(p)).u32(p.getDays()).u64(0);
                 case OffsetTime _ -> throw new SQLFeatureNotSupportedException("time with time zone is not supported", "0A000");
                 default -> throw new SQLDataException("cannot convert " + o.getClass().getName() + " to a SQL value", "22023");
             }
             return this;
+        }
+
+        /** Mikrosekundy, ułamek zaokrąglony połówkami w górę (PostgreSQL ma tylko mikrosekundy). */
+        private static long durationMicros(Duration d) throws SQLException {
+            try {
+                return Math.addExact(Math.multiplyExact(d.getSeconds(), 1_000_000L), (d.getNano() + 500) / 1000);
+            } catch (ArithmeticException e) {
+                throw new SQLDataException("interval out of range: " + d, "22008");
+            }
+        }
+
+        private static int periodMonths(Period p) throws SQLException {
+            long months = p.toTotalMonths();
+            if (months != (int) months) {
+                throw new SQLDataException("interval out of range: " + p, "22008");
+            }
+            return (int) months;
         }
 
         private static int epochDay(LocalDate d) throws SQLException {
@@ -216,6 +266,11 @@ final class Wire {
                     yield p == 0xffff ? new Column(name, kind, 0, -1, -1) : new Column(name, kind, 0, p, s);
                 }
                 case TIME, TIMESTAMP, TIMESTAMPTZ -> new Column(name, kind, 0, -1, readByte());
+                case INTERVAL -> {
+                    int p = readByte();
+                    readString(); // pola („day to second”) – na razie niepotrzebne po stronie Javy
+                    yield new Column(name, kind, 0, -1, p == 0xff ? -1 : p);
+                }
                 default -> new Column(name, kind, 0, -1, -1);
             };
         }
@@ -249,6 +304,7 @@ final class Wire {
                 case 13 -> new UUID(Long.reverseBytes(b.getLong()), Long.reverseBytes(b.getLong()));
                 case 16 -> b.getFloat();
                 case 17 -> readString(); // char(n): ze spacjami dopełnienia, jak w sterowniku PostgreSQL
+                case 18 -> new Interval(b.getInt(), b.getInt(), b.getLong(), readString());
                 default -> throw new IllegalStateException("unknown value type from the native library");
             };
         }

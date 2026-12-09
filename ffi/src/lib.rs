@@ -21,7 +21,7 @@ use conn::{Conn, Cursor, Isolation, Outcome, Settings};
 use wire::{In, Out, sql_error};
 
 /// Wersja protokołu między tą biblioteką a `Native.java`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 3;
+pub const PROTOCOL: u32 = 4;
 
 /// Gdy porcja wierszy przekroczy tyle bajtów, wysyłamy ją wcześniej (duże wartości).
 const BATCH_BYTES: usize = 1 << 20;

@@ -7,6 +7,7 @@
 
 use super::ast::{Expr, FuncRef};
 use super::exec::ColumnInfo;
+use super::interval::{self, Interval, IntervalFields};
 use super::expr::{Binder, Bound, Subqueries, Ty, Typed, coerce, common_type, eval, output};
 use super::json::{self, Json, Jsonb, Kind, PNode, Spanned};
 use super::numeric::Numeric;
@@ -33,7 +34,7 @@ pub fn is_srf(name: &str) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Func {
-    /// Typ wyniku: `integer`, `bigint` albo `numeric`.
+    /// Typ wyniku: `integer`, `bigint`, `numeric`, `timestamp` albo `timestamptz` (krok to wtedy `interval`).
     Series(DataType),
     /// `json(b)_array_elements(_text)`; `json` = dokument typu `json`, `text` = wynik jako tekst.
     Elements { json: bool, text: bool },
@@ -132,8 +133,27 @@ fn series(b: &Binder, name: &str, args: &[Expr]) -> Result<(Vec<Bound>, DataType
         DataType::BigInt
     } else if known.iter().all(|t| t.is_number() && !t.is_float()) {
         DataType::Numeric(None)
-    } else if known.iter().any(|t| t.is_moment()) {
-        return Err(sql_err("0A000", "generate_series over dates and times needs interval, which is not supported yet"));
+    } else if bound.len() == 3 && (known.iter().any(|t| t.is_moment()) || matches!(bound[2].1, Ty::Is(DataType::Interval(..)))) {
+        // jak w PostgreSQL: timestamptz (typ preferowany), chyba że obie chwile to timestamp
+        let ty = match known.iter().filter(|t| t.is_moment()).all(|t| matches!(t, DataType::Timestamp(_))) {
+            true if known.iter().any(|t| t.is_moment()) => DataType::Timestamp(6),
+            _ => DataType::Timestamptz(6),
+        };
+        let mut bound = bound;
+        let step = bound.pop().ok_or_else(|| missing(name, &[]))?;
+        let mut out = Vec::with_capacity(3);
+        for a in bound {
+            let (e, t) = output(coerce(a, ty)?)?;
+            if !t.is_moment() {
+                return Err(sql_err("42883", format!("function {name}({}, ...) does not exist", t.base_name())));
+            }
+            out.push(if t == ty { e } else { Bound::Cast { expr: Box::new(e), to: ty, explicit: false } });
+        }
+        match output(coerce(step, DataType::Interval(IntervalFields::All, None))?)? {
+            (e, DataType::Interval(..)) => out.push(e),
+            (_, t) => return Err(sql_err("42883", format!("function {name}(timestamp, timestamp, {}) does not exist", t.base_name()))),
+        }
+        return Ok((out, ty));
     } else {
         return Err(missing(name, &bound));
     };
@@ -205,6 +225,8 @@ enum Rows {
     Done,
     Ints { cur: i64, stop: i64, step: i64, big: bool },
     Numeric { cur: Numeric, stop: Numeric, step: Numeric },
+    /// Kolejne chwile co interwał (następna liczona od razu, jak w PostgreSQL – poza zakresem dat to błąd).
+    Moments { cur: i64, stop: i64, step: Interval, tz: bool },
     Jsonb { doc: Jsonb, i: usize },
     Json { text: Json, items: Vec<(Option<String>, Spanned)>, i: usize },
     Unnest { arrays: Vec<Vec<Value>>, i: usize, len: usize },
@@ -232,6 +254,14 @@ impl Scan {
             Func::Series(ty) => {
                 let zero = || invalid("step size cannot equal zero".into());
                 match ty {
+                    DataType::Timestamp(_) | DataType::Timestamptz(_) => {
+                        let m = |i: usize| args[i].as_moment().unwrap_or_default();
+                        let Value::Interval(step) = args[2] else { return Ok(Scan { rows: Rows::Done, n: 0 }) };
+                        if step.span() == 0 {
+                            return Err(zero());
+                        }
+                        Rows::Moments { cur: m(0), stop: m(1), step, tz: matches!(ty, DataType::Timestamptz(_)) }
+                    }
                     DataType::Numeric(_) => {
                         let mut n = args.into_iter().map(|v| match v {
                             Value::Numeric(n) => n,
@@ -328,6 +358,14 @@ impl Rows {
                 }
                 let next = cur.add(step)?;
                 vec![Value::Numeric(std::mem::replace(cur, next))]
+            }
+            Rows::Moments { cur, stop, step, tz } => {
+                let t = *cur;
+                if (step.span() > 0 && t > *stop) || (step.span() < 0 && t < *stop) {
+                    return Ok(None);
+                }
+                *cur = interval::add_to_timestamp(t, step)?;
+                vec![if *tz { Value::Timestamptz(t) } else { Value::Timestamp(t) }]
             }
             Rows::Jsonb { doc, i } => {
                 let root = doc.root();

@@ -53,7 +53,7 @@ use crate::storage::Storage;
 use crate::wal::{FRAME_HDR, FrameRef, WalWriter};
 
 pub const MAGIC: &[u8; 8] = b"JADEITE\0";
-pub const FORMAT_VERSION: u32 = 11;
+pub const FORMAT_VERSION: u32 = 12;
 /// Najstarsza wersja, którą umiemy otworzyć. Wersja 3 nie miała katalogu SQL, a jego pola
 /// w nagłówku były zerami (= „brak tabel”), więc plik nie wymaga przebudowy: pierwszy
 /// zapis nagłówka podbija numer wersji. Wersja 4 miała prostsze opisy tabel w katalogu

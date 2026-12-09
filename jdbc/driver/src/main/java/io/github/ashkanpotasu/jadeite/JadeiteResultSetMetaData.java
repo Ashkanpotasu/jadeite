@@ -51,7 +51,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.TIME -> Types.TIME;
             case Wire.TIMESTAMP -> Types.TIMESTAMP;
             case Wire.TIMESTAMPTZ -> Types.TIMESTAMP_WITH_TIMEZONE;
-            default -> Types.OTHER; // uuid, json, jsonb
+            default -> Types.OTHER; // uuid, json, jsonb, interval
         };
     }
 
@@ -76,6 +76,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.UUID_TYPE -> "uuid";
             case Wire.JSON -> "json";
             case Wire.JSONB -> "jsonb";
+            case Wire.INTERVAL -> "interval";
             default -> "unknown";
         };
     }
@@ -115,6 +116,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.TIMESTAMP -> 19 + fraction(c);
             case Wire.TIMESTAMPTZ -> 22 + fraction(c);
             case Wire.UUID_TYPE -> 36;
+            case Wire.INTERVAL -> 49; // jak sterownik PostgreSQL
             default -> Integer.MAX_VALUE;
         };
     }
@@ -131,6 +133,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.NUMERIC, Wire.TIME, Wire.TIMESTAMP, Wire.TIMESTAMPTZ -> Math.max(c.scale(), 0);
             case Wire.DOUBLE -> 17;
             case Wire.REAL -> 8;
+            case Wire.INTERVAL -> c.scale() >= 0 ? c.scale() : 6;
             default -> 0;
         };
     }

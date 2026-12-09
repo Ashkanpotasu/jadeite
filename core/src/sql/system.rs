@@ -3,6 +3,7 @@
 
 use super::ast::{Action, Identity};
 use super::catalog::{self, Column, Table};
+use super::interval::IntervalFields;
 use super::types::{DataType, Value};
 use crate::error::Result;
 use crate::pager::PageRead;
@@ -75,7 +76,7 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         "columns" => {
             "table_catalog table_schema table_name column_name #ordinal_position column_default is_nullable data_type \
              #character_maximum_length #character_octet_length #numeric_precision #numeric_precision_radix #numeric_scale \
-             #datetime_precision udt_catalog udt_schema udt_name is_identity identity_generation identity_start \
+             #datetime_precision interval_type #interval_precision udt_catalog udt_schema udt_name is_identity identity_generation identity_start \
              identity_increment identity_maximum identity_minimum identity_cycle is_generated generation_expression is_updatable"
         }
         "table_constraints" => {
@@ -222,11 +223,18 @@ fn column_row(t: &Table, i: usize, c: &Column, identity: Option<super::ast::Sequ
     let time = match c.ty {
         DataType::Date => Some(0),
         DataType::Time(p) | DataType::Timestamp(p) | DataType::Timestamptz(p) => Some(p.into()),
+        DataType::Interval(_, p) => Some(p.unwrap_or(6).into()),
         _ => None,
+    };
+    // jak w PostgreSQL: pola dużymi literami, `interval_precision` zawsze NULL
+    let interval_type = match c.ty {
+        DataType::Interval(f, _) if f != IntervalFields::All => text(f.to_string().to_uppercase()),
+        _ => Value::Null,
     };
     let mut row = full(&t.name).to_vec();
     row.extend([text(&c.name), int(Some(i as u32 + 1)), default, yes(!c.not_null), text(c.ty.base_name())]);
     row.extend([length, octets, precision, radix, scale, time].map(int));
+    row.extend([interval_type, Value::Null]);
     row.extend([text(CATALOG), text("pg_catalog"), text(c.ty.internal_name()), yes(c.identity.is_some())]);
     row.push(match c.identity {
         None => Value::Null,

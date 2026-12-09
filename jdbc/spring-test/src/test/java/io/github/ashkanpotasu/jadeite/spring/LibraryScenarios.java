@@ -163,6 +163,7 @@ abstract class LibraryScenarios {
         e.doors = LocalTime.of(19, 45);
         e.announced = OffsetDateTime.of(2026, 6, 1, 12, 0, 0, 0, ZoneOffset.ofHours(2));
         e.length = Duration.ofMinutes(150);
+        e.intermission = Duration.ofMinutes(20).plusSeconds(30).plusNanos(250_000);
         e.rating = 4.5;
         e.weight = 1.25f;
         e.seats = 500;
@@ -182,6 +183,7 @@ abstract class LibraryScenarios {
             assertEquals(e.doors, r.doors);
             assertEquals(e.announced.toInstant(), r.announced.toInstant());
             assertEquals(e.length, r.length);
+            assertEquals(e.intermission, r.intermission);
             assertEquals(1.25f, r.weight);
             assertEquals((short) 500, r.seats);
             assertEquals('K', r.code);
@@ -193,7 +195,7 @@ abstract class LibraryScenarios {
         });
 
         tx.executeWithoutResult(s -> {
-            // funkcje podstawowe (bez arytmetyki dat – brak INTERVAL)
+            // funkcje podstawowe
             Object[] row = em.createQuery("select upper(e.place.city), lower(e.place.city), concat(e.place.city, '!'),"
                     + " coalesce(e.weight, 0), cast(e.seats as String), length(e.place.city), abs(-e.rating),"
                     + " round(cast(e.rating as BigDecimal), 0), size(e.labels), case when e.rating > 4 then 'dobry' else 'słaby' end,"
@@ -214,6 +216,17 @@ abstract class LibraryScenarios {
             assertEquals("dobry", row[9]);
             assertEquals(LocalDate.now(ZoneOffset.UTC), ((java.sql.Date) row[10]).toLocalDate());
             assertNull(row[11]);
+
+            // arytmetyka dat: Hibernate dla PostgreSQL tłumaczy ją na interval, make_interval i extract(epoch ...)
+            Object[] dt = em.createQuery("select e.starts + e.intermission, e.starts - 90 minute, e.starts + 2 month,"
+                    + " (e.starts - e.announced) by minute, e.intermission by second"
+                    + " from Event e where e.id = :id and e.starts + e.intermission > e.starts", Object[].class)
+                    .setParameter("id", id).getSingleResult();
+            assertEquals(e.starts.plus(e.intermission), dt[0]);
+            assertEquals(e.starts.minusMinutes(90), dt[1]);
+            assertEquals(LocalDateTime.of(2027, 2, 28, 20, 30, 15, 123_456_000), dt[2]);
+            assertEquals(Duration.between(e.announced.toLocalDateTime().minusHours(2), e.starts).toMinutes(), ((Number) dt[3]).longValue());
+            assertEquals(1230, ((Number) dt[4]).longValue()); // Hibernate czyta „by second” jako liczbę całkowitą
 
             // funkcje, które Hibernate tłumaczy na składnię specjalną PostgreSQL (extract, substring, position, trim, ...)
             Object[] fn = em.createQuery("select extract(year from e.starts), month(e.starts), hour(e.starts),"

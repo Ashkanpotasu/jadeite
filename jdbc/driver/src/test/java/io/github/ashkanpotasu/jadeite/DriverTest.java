@@ -26,11 +26,13 @@ import java.sql.SQLTransientException;
 import java.sql.Statement;
 import java.sql.Timestamp;
 import java.sql.Types;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.time.Period;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
@@ -358,6 +360,69 @@ class DriverTest {
                 }
             }
             assertEquals("22001", assertThrows(SQLException.class, () -> exec(c, "INSERT INTO rc VALUES (2, 1, 1, 'abcde', 'x')")).getSQLState());
+        }
+    }
+
+    @Test
+    void intervalsAsTextDurationAndPeriod() throws SQLException {
+        try (Connection c = open()) {
+            exec(c, "CREATE TABLE iv (id INT PRIMARY KEY, d INTERVAL, s INTERVAL SECOND(3))");
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO iv VALUES (?, ?, ?)")) {
+                p.setInt(1, 1);
+                p.setObject(2, Period.of(1, 2, 3));
+                p.setObject(3, Duration.ofHours(36).plusNanos(1_234_567_890)); // ułamek zaokrąglony do 3 cyfr przez kolumnę
+                p.executeUpdate();
+                p.setInt(1, 3);
+                p.setNull(2, Types.OTHER);
+                p.setNull(3, Types.OTHER);
+                p.executeUpdate();
+            }
+            exec(c, "INSERT INTO iv VALUES (2, '3 days 04:05:06', '-90 minutes')");
+            // setString to varchar, jak w sterowniku PostgreSQL: do kolumny interval tylko przez rzutowanie w SQL
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO iv VALUES (4, ?, NULL)")) {
+                p.setString(1, "1 day");
+                assertEquals("42804", assertThrows(SQLException.class, p::executeUpdate).getSQLState());
+            }
+            try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT d, s, d + s FROM iv ORDER BY id")) {
+                assertTrue(rs.next());
+                assertEquals("1 year 2 mons 3 days", rs.getString(1));
+                assertEquals("1 year 2 mons 3 days", rs.getObject(1)); // tekst, jak getValue() w PGInterval
+                assertEquals(Period.of(1, 2, 3), rs.getObject(1, Period.class));
+                assertEquals("36:00:01.235", rs.getString(2));
+                assertEquals(Duration.ofHours(36).plusMillis(1235), rs.getObject(2, Duration.class));
+                assertEquals("1 year 2 mons 3 days 36:00:01.235", rs.getString(3));
+                // miesiące nie mają stałej długości, a Period nie ma godzin – czytelny błąd, nie zgadywanie
+                assertEquals("22003", assertThrows(SQLException.class, () -> rs.getObject(1, Duration.class)).getSQLState());
+                assertEquals("22003", assertThrows(SQLException.class, () -> rs.getObject(2, Period.class)).getSQLState());
+                assertTrue(rs.next());
+                assertEquals(Duration.ofDays(3).plusHours(4).plusMinutes(5).plusSeconds(6), rs.getObject(1, Duration.class));
+                assertEquals("-01:30:00", rs.getString(2));
+                assertEquals(Duration.ofMinutes(-90), rs.getObject(2, Duration.class));
+                assertTrue(rs.next());
+                assertNull(rs.getObject(1, Duration.class));
+                assertNull(rs.getString(2));
+                ResultSetMetaData md = rs.getMetaData();
+                assertEquals(Types.OTHER, md.getColumnType(1));
+                assertEquals("interval", md.getColumnTypeName(1));
+                assertEquals("java.lang.String", md.getColumnClassName(1));
+                assertEquals(6, md.getScale(1));
+                assertEquals(3, md.getScale(2));
+            }
+            // parametr Duration w wyrażeniu: interwał, nie liczba
+            try (PreparedStatement p = c.prepareStatement("SELECT TIMESTAMP '2026-01-31 00:00' + ?, ? * 2")) {
+                p.setObject(1, Period.ofMonths(1));
+                p.setObject(2, Duration.ofSeconds(90));
+                try (ResultSet rs = p.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals(LocalDateTime.of(2026, 2, 28, 0, 0), rs.getObject(1, LocalDateTime.class));
+                    assertEquals("00:03:00", rs.getString(2));
+                }
+            }
+            DatabaseMetaData m = c.getMetaData();
+            assertEquals(List.of("d|1111|interval|49|6", "s|1111|interval|49|3"),
+                    rows(m.getColumns(null, null, "iv", "_"), "COLUMN_NAME", "DATA_TYPE", "TYPE_NAME", "COLUMN_SIZE", "DECIMAL_DIGITS"));
+            assertTrue(rows(m.getTypeInfo(), "TYPE_NAME", "DATA_TYPE").contains("interval|1111"));
+            assertEquals("22007", assertThrows(SQLException.class, () -> exec(c, "INSERT INTO iv VALUES (4, 'jutro', NULL)")).getSQLState());
         }
     }
 

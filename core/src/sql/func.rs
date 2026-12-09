@@ -4,6 +4,7 @@
 //! poza `concat`, `concat_ws` (po separatorze), `greatest` i `least`, które pomijają NULL-e.
 
 use super::datetime::{self, DAY};
+use super::interval::{self, Interval, IntervalFields, MINUTE, SECOND};
 use super::expr::{Bound, Subqueries, Ty, Typed, coerce, common_type, eval, output};
 use super::numeric::Numeric;
 use super::types::{DataType, Value};
@@ -57,6 +58,13 @@ pub enum Scalar {
     /// Wynik `numeric` (`extract`) albo `double precision` (`date_part`).
     Extract { double: bool },
     DateTrunc,
+    JustifyHours,
+    JustifyDays,
+    JustifyInterval,
+    /// `age(a, b)`; jednoargumentowe `age(x)` binder zamienia na `age(dzisiaj o północy, x)`.
+    Age,
+    /// `make_interval(lata, miesiące, tygodnie, dni, godziny, minuty, sekundy)` – brakujące na końcu = 0.
+    MakeInterval,
 }
 
 /// Funkcje `double precision` → `double precision`.
@@ -135,6 +143,11 @@ pub fn is_function(name: &str) -> bool {
             | "extract"
             | "date_part"
             | "date_trunc"
+            | "justify_hours"
+            | "justify_days"
+            | "justify_interval"
+            | "age"
+            | "make_interval"
     )
 }
 
@@ -142,6 +155,24 @@ const TEXT: DataType = DataType::Text;
 const INT: DataType = DataType::Integer;
 const DOUBLE: DataType = DataType::Double;
 const NUMERIC: DataType = DataType::Numeric(None);
+const INTERVAL: DataType = DataType::Interval(IntervalFields::All, None);
+
+/// Argument `interval` (literał bez typu też; pola typu są bez znaczenia).
+fn interval_arg(fail: &Fail, a: Typed) -> Option<Bound> {
+    match fail.keep(coerce(a, INTERVAL))? {
+        (e, Ty::Is(DataType::Interval(..))) => Some(e),
+        _ => None,
+    }
+}
+
+/// Argument `age`: chwila; literał bez typu i data idą jak `timestamptz` (typ preferowany w PostgreSQL).
+fn moment_arg(fail: &Fail, a: Typed) -> Option<(Bound, bool)> {
+    match fail.keep(coerce(a, DataType::Timestamptz(6)))? {
+        (e, Ty::Is(DataType::Timestamp(_))) => Some((e, false)),
+        (e, Ty::Is(t)) if t.is_moment() => Some((e, true)),
+        _ => None,
+    }
+}
 
 fn call(f: Scalar, args: Vec<Bound>, t: DataType) -> Result<Typed> {
     Ok((Bound::Call(Box::new(Call { f, args, stable: matches!(f, Scalar::Concat | Scalar::ConcatWs) })), Ty::Is(t)))
@@ -375,12 +406,36 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
         ("extract" | "date_part", 2) => {
             let field = text(args.remove(0))?;
             let (e, t) = output(args.remove(0)).ok()?;
-            if !matches!(t, DataType::Date | DataType::Time(_) | DataType::Timestamp(_) | DataType::Timestamptz(_)) {
+            if !matches!(t, DataType::Date | DataType::Time(_) | DataType::Timestamp(_) | DataType::Timestamptz(_) | DataType::Interval(..)) {
                 return None;
             }
             let double = name == "date_part";
             let make = if matches!(t, DataType::Timestamptz(_)) { stable_call } else { call };
             make(S::Extract { double }, vec![field, e], if double { DOUBLE } else { NUMERIC })
+        }
+        ("date_trunc", 2) if matches!(args[1].1, Ty::Is(DataType::Interval(..))) => {
+            let field = text(args.remove(0))?;
+            call(S::DateTrunc, vec![field, args.remove(0).0], INTERVAL)
+        }
+        ("justify_hours" | "justify_days" | "justify_interval", 1) => {
+            let f = match name {
+                "justify_hours" => S::JustifyHours,
+                "justify_days" => S::JustifyDays,
+                _ => S::JustifyInterval,
+            };
+            call(f, vec![interval_arg(fail, args.remove(0))?], INTERVAL)
+        }
+        ("age", 2) => {
+            let (a, tz_a) = moment_arg(fail, args.remove(0))?;
+            let (b, tz_b) = moment_arg(fail, args.remove(0))?;
+            if tz_a || tz_b { stable_call(S::Age, vec![a, b], INTERVAL) } else { call(S::Age, vec![a, b], INTERVAL) }
+        }
+        ("make_interval", 0..=7) => {
+            let mut out = Vec::with_capacity(n);
+            for (i, a) in args.into_iter().enumerate() {
+                out.push(of(fail, a, if i == 6 { DOUBLE } else { INT })?);
+            }
+            call(S::MakeInterval, out, INTERVAL)
         }
         ("date_trunc", 2) => {
             let field = text(args.remove(0))?;
@@ -518,8 +573,40 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         },
         Scalar::Float(g) => Value::Double(float(g, f(0), v.get(1).map(|_| f(1)))?),
         Scalar::Power => Value::Double(power(f(0), f(1))?),
-        Scalar::Extract { double } => extract(s(0), &v[1], double)?,
-        Scalar::DateTrunc => date_trunc(s(0), &v[1])?,
+        Scalar::Extract { double } => match &v[1] {
+            Value::Interval(i) => extract_interval(s(0), i, double)?,
+            x => extract(s(0), x, double)?,
+        },
+        Scalar::DateTrunc => match &v[1] {
+            Value::Interval(i) => Value::Interval(trunc_interval(s(0), i)?),
+            x => date_trunc(s(0), x)?,
+        },
+        Scalar::JustifyHours | Scalar::JustifyDays | Scalar::JustifyInterval => {
+            let Value::Interval(i) = &v[0] else { return Ok(Value::Null) };
+            Value::Interval(match c.f {
+                Scalar::JustifyHours => i.justify_hours()?,
+                Scalar::JustifyDays => i.justify_days()?,
+                _ => i.justify_interval()?,
+            })
+        }
+        Scalar::Age => {
+            let m = |i: usize| v[i].as_moment().unwrap_or_default();
+            Value::Interval(interval::age(m(0), m(1))?)
+        }
+        Scalar::MakeInterval => {
+            let n = |i: usize| v.get(i).map_or(0, |x| x.as_i64().unwrap_or_default());
+            let secs = v.get(6).map_or(0.0, |x| x.as_f64().unwrap_or_default());
+            let micros = (secs * 1e6).round_ties_even();
+            if !micros.is_finite() || micros.abs() >= 9.2e18 {
+                return Err(interval::out_of_range());
+            }
+            let months = n(0).checked_mul(12).and_then(|y| y.checked_add(n(1)));
+            let days = n(2).checked_mul(7).and_then(|w| w.checked_add(n(3)));
+            let time = (n(4) * 60 + n(5)).checked_mul(MINUTE).and_then(|t| t.checked_add(micros as i64));
+            let (Some(months), Some(days), Some(time)) = (months, days, time) else { return Err(interval::out_of_range()) };
+            let fit = |x: i64| i32::try_from(x).map_err(|_| interval::out_of_range());
+            Value::Interval(Interval::new(fit(months)?, fit(days)?, time))
+        }
         Scalar::Concat | Scalar::ConcatWs | Scalar::Greatest | Scalar::Least | Scalar::Random => unreachable!("handled above"),
     })
 }
@@ -744,6 +831,7 @@ fn unit(name: &str) -> Option<Unit> {
 
 fn type_name(v: &Value) -> &'static str {
     match v {
+        Value::Interval(_) => "interval",
         Value::Date(_) => "date",
         Value::Time(_) => "time without time zone",
         Value::Timestamp(_) => "timestamp without time zone",
@@ -822,6 +910,11 @@ fn extract(field: &str, v: &Value, double: bool) -> Result<Value> {
             (n.into(), 0)
         }
     };
+    scaled(units, scale, double)
+}
+
+/// `units / 10^scale` jako `numeric` ze skalą `scale` albo `double precision`.
+fn scaled(units: i128, scale: u32, double: bool) -> Result<Value> {
     let pow = 10i128.pow(scale);
     if double {
         return Ok(Value::Double(units as f64 / pow as f64));
@@ -833,6 +926,90 @@ fn extract(field: &str, v: &Value, double: bool) -> Result<Value> {
         _ => format!("{sign}{whole}.{frac:0width$}", width = scale as usize),
     };
     Ok(Value::Numeric(text.parse()?))
+}
+
+/// `extract` z interwału: pola po rozbiciu (`interval2itm`), `epoch` z rokiem 365,25 dnia i miesiącem 30 dni.
+fn extract_interval(field: &str, i: &Interval, double: bool) -> Result<Value> {
+    let v = Value::Interval(*i);
+    let p = i.parts();
+    let seconds = i128::from(p.sec * SECOND + p.usec);
+    let (units, scale): (i128, u32) = match parse_unit(field, &v)? {
+        Unit::Microseconds => (seconds, 0),
+        Unit::Milliseconds => (seconds, 3),
+        Unit::Second => (seconds, 6),
+        Unit::Minute => (p.min.into(), 0),
+        Unit::Hour => (p.hour.into(), 0),
+        Unit::Day => (p.day.into(), 0),
+        Unit::Month => (p.mon.into(), 0),
+        Unit::Quarter => ((if p.mon >= 0 { p.mon / 3 + 1 } else { -((-p.mon - 1) / 3 + 1) }).into(), 0),
+        Unit::Year => (p.year.into(), 0),
+        Unit::Decade => ((p.year / 10).into(), 0),
+        Unit::Century => ((p.year / 100).into(), 0),
+        Unit::Millennium => ((p.year / 1000).into(), 0),
+        Unit::Epoch => {
+            let months = i128::from(i.months());
+            let secs = 31_557_600 * (months / 12) + 30 * 86_400 * (months % 12) + 86_400 * i128::from(i.days());
+            (secs * i128::from(SECOND) + i128::from(i.micros()), 6)
+        }
+        _ => return Err(not_supported(field, &v)),
+    };
+    scaled(units, scale, double)
+}
+
+/// `date_trunc` z interwału: zeruje pola mniejsze od jednostki (tygodnia nie ma – miesiące nie dzielą się na tygodnie).
+fn trunc_interval(field: &str, i: &Interval) -> Result<Interval> {
+    let v = Value::Interval(*i);
+    let level = match parse_unit(field, &v)? {
+        Unit::Millennium => 0,
+        Unit::Century => 1,
+        Unit::Decade => 2,
+        Unit::Year => 3,
+        Unit::Quarter => 4,
+        Unit::Month => 5,
+        Unit::Day => 6,
+        Unit::Hour => 7,
+        Unit::Minute => 8,
+        Unit::Second => 9,
+        Unit::Milliseconds => 10,
+        Unit::Microseconds => 11,
+        _ => return Err(not_supported(field, &v)),
+    };
+    // jak `switch` z przechodzeniem w PostgreSQL: jednostka zeruje siebie i wszystko poniżej
+    let mut p = i.parts();
+    if level == 0 {
+        p.year = p.year / 1000 * 1000;
+    }
+    if level <= 1 {
+        p.year = p.year / 100 * 100;
+    }
+    if level <= 2 {
+        p.year = p.year / 10 * 10;
+    }
+    if level <= 3 {
+        p.mon = 0;
+    }
+    if level <= 4 {
+        p.mon = 3 * (p.mon / 3);
+    }
+    if level <= 5 {
+        p.day = 0;
+    }
+    if level <= 6 {
+        p.hour = 0;
+    }
+    if level <= 7 {
+        p.min = 0;
+    }
+    if level <= 8 {
+        p.sec = 0;
+    }
+    if level <= 9 {
+        p.usec = 0;
+    }
+    if level == 10 {
+        p.usec = p.usec / 1000 * 1000;
+    }
+    Interval::from_parts(p)
 }
 
 /// `date_trunc`: początek jednostki, w której wypada chwila (tydzień zaczyna się w poniedziałek).

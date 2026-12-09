@@ -14,6 +14,7 @@ use super::plan::{self, Context, SelectPlan};
 use super::run::Results;
 use super::datetime::{self, DAY};
 use super::func::{self, Call};
+use super::interval::{self, Interval, IntervalFields};
 use super::jsonfn::{self, JsonCall};
 use super::sets::Ctes;
 use super::window::Window;
@@ -377,6 +378,54 @@ pub fn coerce((e, ty): Typed, t: DataType) -> Result<Typed> {
     }
 }
 
+const INTERVAL: DataType = DataType::Interval(IntervalFields::All, None);
+
+fn is_interval(t: DataType) -> bool {
+    matches!(t, DataType::Interval(..))
+}
+
+fn is_time(t: DataType) -> bool {
+    matches!(t, DataType::Time(_))
+}
+
+/// Literał bez typu obok interwału albo czasu, jak przy wyborze operatora w PostgreSQL: `ts + '1 day'` to
+/// interwał (nie ma `timestamp + timestamp`), `interval * '2'` – liczba. `ts - '1 day'` zostaje znacznikiem
+/// czasu (istnieje `timestamp - timestamp`), więc daje błąd – tak samo jak w PostgreSQL.
+fn unify_interval(op: BinOp, l: Typed, r: Typed) -> Result<(Typed, Typed)> {
+    let target = |known: Ty| match known {
+        Ty::Is(t) if op == BinOp::Add && (matches!(t, DataType::Timestamp(_) | DataType::Timestamptz(_)) || is_time(t)) => {
+            Some(INTERVAL)
+        }
+        Ty::Is(t) if matches!(op, BinOp::Mul | BinOp::Div) && is_interval(t) => Some(DataType::Double),
+        _ => None,
+    };
+    Ok(match (l.1, r.1) {
+        (Ty::Unknown, known) if let Some(t) = target(known) => (coerce(l, t)?, r),
+        (known, Ty::Unknown) if let Some(t) = target(known) => (l, coerce(r, t)?),
+        _ => (l, r),
+    })
+}
+
+/// Typ wyniku działania z interwałem albo różnicy chwil (`timestamp - timestamp`, `time - time`).
+fn interval_result(op: BinOp, a: DataType, b: DataType) -> Option<DataType> {
+    use BinOp::{Add, Div, Mul, Sub};
+    let moment = |t: DataType| match t {
+        DataType::Date => DataType::Timestamp(6),
+        t => t.general(),
+    };
+    Some(match (op, a, b) {
+        (Add | Sub, a, b) if is_interval(a) && is_interval(b) => INTERVAL,
+        (Add | Sub, a, b) if a.is_moment() && is_interval(b) => moment(a),
+        (Add, a, b) if is_interval(a) && b.is_moment() => moment(b),
+        (Add | Sub, a, b) if is_time(a) && is_interval(b) => a.general(),
+        (Add, a, b) if is_interval(a) && is_time(b) => b.general(),
+        (Sub, a, b) if (a.is_moment() && b.is_moment()) || (is_time(a) && is_time(b)) => INTERVAL,
+        (Mul, a, b) if (is_interval(a) && b.is_number()) || (a.is_number() && is_interval(b)) => INTERVAL,
+        (Div, a, b) if is_interval(a) && b.is_number() => INTERVAL,
+        _ => return None,
+    })
+}
+
 /// Dopasowuje do siebie typy dwóch argumentów (literał przejmuje typ drugiej strony).
 fn unify(l: Typed, r: Typed) -> Result<(Typed, Typed)> {
     match (l.1, r.1) {
@@ -644,6 +693,16 @@ impl<'a> Binder<'a> {
             ("localtimestamp", 0) => constant(Value::Timestamp(started()), DataType::Timestamp(6)),
             ("localtime", 0) => constant(Value::Time(started().rem_euclid(DAY)), DataType::Time(6)),
             ("current_date", 0) => constant(Value::Date(started().div_euclid(DAY) as i32), DataType::Date),
+            // age(x) = age(dzisiaj o północy, x); zależy od daty, więc STABLE (nie do indeksu)
+            ("age", 1) => {
+                let today = started().div_euclid(DAY) * DAY;
+                bound.insert(0, (Bound::Const(Value::Timestamp(today)), Ty::Is(DataType::Timestamp(6))));
+                let mut r = func::bind(name, bound).unwrap_or_else(|| Err(missing()));
+                if let Ok((Bound::Call(c), _)) = &mut r {
+                    c.stable = true;
+                }
+                r
+            }
             ("current_schema", 0) => constant(Value::Text("public".into()), DataType::Text),
             ("current_catalog" | "current_database", 0) => constant(Value::Text(super::system::CATALOG.into()), DataType::Text),
             ("gen_random_uuid", 0) => Ok((Bound::RandomUuid, Ty::Is(DataType::Uuid))),
@@ -761,6 +820,7 @@ impl<'a> Binder<'a> {
         let exact = DataType::Numeric(None);
         let (kind, result) = match name {
             "count" => (AggKind::Count, DataType::BigInt),
+            "sum" | "avg" if is_interval(ty) => (if name == "sum" { AggKind::Sum(INTERVAL) } else { AggKind::Avg(INTERVAL) }, INTERVAL),
             "sum" | "avg" if ty.is_number() => {
                 // jak w PostgreSQL: sum(real) liczy w real, avg(real) w double precision
                 let t = match ty {
@@ -980,7 +1040,7 @@ impl<'a> Binder<'a> {
     /// Argument jednoargumentowego `+` lub `-`.
     fn sign(&self, e: &Expr, op: &str, pos: usize) -> Result<(Bound, DataType)> {
         match self.bind(e)? {
-            (e, Ty::Is(t)) if t.is_number() => Ok((e, t.general())),
+            (e, Ty::Is(t)) if t.is_number() || is_interval(t) => Ok((e, t.general())),
             (_, Ty::Unknown) => Err(sql_err_at("42725", format!("operator is not unique: {op} unknown"), pos)),
             (_, t) => Err(sql_err_at("42883", format!("operator does not exist: {op} {}", t.name()), pos)),
         }
@@ -1073,6 +1133,7 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
                 let msg = format!("operator is not unique: unknown {} unknown", op.symbol());
                 return Err(sql_err("42725", msg));
             }
+            let (l, r) = unify_interval(op, l, r)?;
             let (l, r) = unify(l, r)?;
             let (Ty::Is(a), Ty::Is(b)) = (l.1, r.1) else { return Err(missing()) };
             let t = match (a, b) {
@@ -1081,8 +1142,8 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
                     DataType::Date
                 }
                 (DataType::Integer | DataType::SmallInt, DataType::Date) if op == BinOp::Add => DataType::Date,
-                (a, b) if a.is_moment() && b.is_moment() && op == BinOp::Sub => {
-                    return Err(sql_err("0A000", "type \"interval\" is not supported yet"));
+                (a, b) if is_interval(a) || is_interval(b) || (op == BinOp::Sub && (a.is_moment() || is_time(a))) => {
+                    interval_result(op, a, b).ok_or_else(missing)?
                 }
                 (a, b) if !a.is_number() || !b.is_number() => return Err(missing()),
                 (a, b) if (a.is_float() || b.is_float()) && op == BinOp::Mod => return Err(missing()),
@@ -1276,6 +1337,7 @@ pub fn eval<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<Va
                 (Value::Double(d), _) => Value::Double(-d),
                 (Value::Real(r), _) => Value::Real(-r),
                 (Value::Numeric(n), _) => Value::Numeric(n.clone().neg()),
+                (Value::Interval(i), _) => Value::Interval(i.neg()?),
                 (_, Some(n)) => int_value(n.checked_neg().ok_or_else(|| out_of_range(*t))?, *t)?,
                 _ => Value::Null,
             })
@@ -1295,7 +1357,7 @@ pub fn eval<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<Va
                     let d = float_math(*op, l.as_f64().unwrap_or(f64::NAN), r.as_f64().unwrap_or(f64::NAN))?;
                     real(d, || float_overflow(d))?
                 }
-                _ => exact_math(*op, &l, &r)?,
+                _ => exact_math(*op, *t, &l, &r)?,
             })
         }
         e => eval_rare(e, row, cx)?,
@@ -1402,7 +1464,10 @@ fn lower(c: char) -> char {
 
 /// Działania na datach i NUMERIC.
 #[inline(never)]
-fn exact_math(op: BinOp, l: &Value, r: &Value) -> Result<Value> {
+fn exact_math(op: BinOp, t: DataType, l: &Value, r: &Value) -> Result<Value> {
+    if is_interval(t) || matches!(l, Value::Interval(_)) || matches!(r, Value::Interval(_)) {
+        return interval_math(op, t, l, r);
+    }
     if let (Value::Date(a), Value::Date(b)) = (l, r) {
         return Ok(Value::Integer(a - b));
     }
@@ -1420,6 +1485,32 @@ fn exact_math(op: BinOp, l: &Value, r: &Value) -> Result<Value> {
         BinOp::Div => a.div(&b).ok_or_else(zero)??,
         _ => a.rem(&b).ok_or_else(zero)??,
     }))
+}
+
+/// Działania z interwałem (typy sprawdził `interval_result`).
+fn interval_math(op: BinOp, t: DataType, l: &Value, r: &Value) -> Result<Value> {
+    let moment = |us: i64| match t {
+        DataType::Timestamptz(_) => Value::Timestamptz(us),
+        _ => Value::Timestamp(us),
+    };
+    Ok(match (l, r) {
+        (Value::Interval(a), Value::Interval(b)) if op == BinOp::Add => Value::Interval(a.add(b)?),
+        (Value::Interval(a), Value::Interval(b)) => Value::Interval(a.sub(b)?),
+        (Value::Time(t), Value::Interval(i)) | (Value::Interval(i), Value::Time(t)) => {
+            let i = if op == BinOp::Sub { i.neg()? } else { *i };
+            Value::Time(interval::add_to_time(*t, &i))
+        }
+        (Value::Time(a), Value::Time(b)) => Value::Interval(Interval::new(0, 0, a - b)),
+        (Value::Interval(i), n) | (n, Value::Interval(i)) if op == BinOp::Mul => {
+            Value::Interval(i.mul(n.as_f64().unwrap_or(f64::NAN))?)
+        }
+        (Value::Interval(i), n) if op == BinOp::Div => Value::Interval(i.div(n.as_f64().unwrap_or(f64::NAN))?),
+        (m, Value::Interval(i)) | (Value::Interval(i), m) => {
+            let i = if op == BinOp::Sub { i.neg()? } else { *i };
+            moment(interval::add_to_timestamp(m.as_moment().unwrap_or_default(), &i)?)
+        }
+        (a, b) => Value::Interval(interval::between(a.as_moment().unwrap_or_default(), b.as_moment().unwrap_or_default())?),
+    })
 }
 
 fn int_math(op: BinOp, t: DataType, a: i64, b: i64) -> Result<Value> {

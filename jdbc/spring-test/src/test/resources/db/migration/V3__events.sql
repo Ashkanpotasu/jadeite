@@ -7,6 +7,7 @@ CREATE TABLE event (
     doors       TIME(0),
     announced   TIMESTAMP(6) WITH TIME ZONE,
     length      NUMERIC(21, 0),
+    intermission INTERVAL SECOND(6),
     rating      DOUBLE PRECISION NOT NULL,
     weight      REAL,
     seats       SMALLINT,

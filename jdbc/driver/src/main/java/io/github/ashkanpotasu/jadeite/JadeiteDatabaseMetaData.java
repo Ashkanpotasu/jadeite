@@ -48,10 +48,10 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             + "  WHEN c.udt_name = 'int4' THEN 10 WHEN c.udt_name = 'int8' THEN 19 WHEN c.udt_name = 'float8' THEN 17"
             + "  WHEN c.udt_name = 'float4' THEN 8 WHEN c.udt_name = 'bool' THEN 1 WHEN c.udt_name = 'date' THEN 13"
             + "  WHEN c.udt_name = 'time' THEN 15 WHEN c.udt_name = 'timestamp' THEN 29 WHEN c.udt_name = 'timestamptz' THEN 35"
-            + "  WHEN c.udt_name = 'uuid' THEN 36 ELSE 2147483647 END AS \"COLUMN_SIZE\","
+            + "  WHEN c.udt_name = 'uuid' THEN 36 WHEN c.udt_name = 'interval' THEN 49 ELSE 2147483647 END AS \"COLUMN_SIZE\","
             + " NULL::integer AS \"BUFFER_LENGTH\","
             + " CASE WHEN c.udt_name = 'numeric' THEN COALESCE(c.numeric_scale, 0)"
-            + "  WHEN c.udt_name IN ('time', 'timestamp', 'timestamptz') THEN c.datetime_precision"
+            + "  WHEN c.udt_name IN ('time', 'timestamp', 'timestamptz', 'interval') THEN c.datetime_precision"
             + "  WHEN c.udt_name = 'float8' THEN 17 WHEN c.udt_name = 'float4' THEN 8 ELSE 0 END AS \"DECIMAL_DIGITS\","
             + " CASE WHEN c.udt_name IN ('int2', 'int4', 'int8', 'float4', 'float8', 'numeric') THEN 10 END AS \"NUM_PREC_RADIX\","
             + " CASE c.is_nullable WHEN 'YES' THEN 1 ELSE 0 END AS \"NULLABLE\", NULL::text AS \"REMARKS\","
@@ -309,6 +309,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             {"uuid", "1111", "36", "'", "'", null, "f", "t", "0", "0"},
             {"json", "1111", "2147483647", "'", "'", null, "t", "t", "0", "0"},
             {"jsonb", "1111", "2147483647", "'", "'", null, "t", "t", "0", "0"},
+            {"interval", "1111", "49", "'", "'", "precision", "f", "t", "0", "6"},
         };
         StringJoiner values = new StringJoiner(", ");
         List<String> params = new ArrayList<>();

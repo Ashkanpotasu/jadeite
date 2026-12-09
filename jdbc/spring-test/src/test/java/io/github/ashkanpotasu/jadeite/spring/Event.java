@@ -12,6 +12,8 @@ import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.Id;
 import jakarta.persistence.JoinColumn;
 import jakarta.persistence.Lob;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -37,7 +39,10 @@ public class Event {
     public LocalDateTime starts;
     public LocalTime doors;
     public OffsetDateTime announced;
-    public Duration length;
+    public Duration length; // domyślnie w Hibernate: numeric(21) z nanosekundami (także dla PostgreSQL)
+
+    @JdbcTypeCode(SqlTypes.INTERVAL_SECOND) // kolumna interval second(6), jak w PostgreSQLDialect
+    public Duration intermission;
     public double rating;
     public Float weight;
     public Short seats;

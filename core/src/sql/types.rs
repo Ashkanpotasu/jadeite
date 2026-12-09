@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use super::datetime::{self, DAY};
+use super::interval::{self, Interval, IntervalFields};
 use super::json::{self, Json, Jsonb};
 use super::numeric::Numeric;
 use crate::error::{Error, Result, sql_err};
@@ -41,6 +42,9 @@ pub enum DataType {
     Json,
     /// JSON w postaci binarnej.
     Jsonb,
+    /// `INTERVAL [pola] [(dokładność)]`: pola obcinają wartość (`INTERVAL HOUR` gubi minuty), dokładność –
+    /// cyfry ułamka sekundy (`None` = 6, ale nazwa typu bez nawiasu).
+    Interval(IntervalFields, Option<u8>),
 }
 
 impl fmt::Display for DataType {
@@ -52,6 +56,16 @@ impl fmt::Display for DataType {
             DataType::Time(p @ 0..6) => write!(f, "time({p}) without time zone"),
             DataType::Timestamp(p @ 0..6) => write!(f, "timestamp({p}) without time zone"),
             DataType::Timestamptz(p @ 0..6) => write!(f, "timestamp({p}) with time zone"),
+            DataType::Interval(fields, p) => {
+                f.write_str("interval")?;
+                if *fields != IntervalFields::All {
+                    write!(f, " {fields}")?;
+                }
+                match p {
+                    Some(p) => write!(f, "({p})"),
+                    None => Ok(()),
+                }
+            }
             t => f.write_str(t.base_name()),
         }
     }
@@ -79,6 +93,7 @@ impl DataType {
             DataType::Uuid => "uuid",
             DataType::Json => "json",
             DataType::Jsonb => "jsonb",
+            DataType::Interval(..) => "interval",
         }
     }
 
@@ -103,6 +118,7 @@ impl DataType {
             DataType::Uuid => "uuid",
             DataType::Json => "json",
             DataType::Jsonb => "jsonb",
+            DataType::Interval(..) => "interval",
         }
     }
 
@@ -132,6 +148,7 @@ impl DataType {
             DataType::Time(_) => DataType::Time(6),
             DataType::Timestamp(_) => DataType::Timestamp(6),
             DataType::Timestamptz(_) => DataType::Timestamptz(6),
+            DataType::Interval(..) => DataType::Interval(IntervalFields::All, None),
             t => t,
         }
     }
@@ -195,6 +212,8 @@ pub enum Value {
     Uuid([u8; 16]),
     Json(Json),
     Jsonb(Jsonb),
+    /// `INTERVAL`: miesiące, dni i mikrosekundy (jak w PostgreSQL).
+    Interval(Interval),
 }
 
 // `Value` jest w każdym wierszu i wyniku: nowe warianty nie mogą go powiększać (rzadkie i duże – w `Box`).
@@ -211,7 +230,7 @@ macro_rules! value_from {
 }
 value_from!(bool => Boolean, i16 => SmallInt, i32 => Integer, i64 => BigInt, f64 => Double,
             &str => Text, String => Text, &[u8] => Bytea, Vec<u8> => Bytea, Numeric => Numeric,
-            Json => Json, Jsonb => Jsonb);
+            Json => Json, Jsonb => Jsonb, Interval => Interval);
 
 /// Chwila w czasie jako `TIMESTAMPTZ`.
 impl From<std::time::SystemTime> for Value {
@@ -256,6 +275,7 @@ impl fmt::Display for Value {
             }),
             Value::Json(j) => write!(f, "{j}"),
             Value::Jsonb(j) => write!(f, "{j}"),
+            Value::Interval(i) => write!(f, "{i}"),
         }
     }
 }
@@ -363,6 +383,7 @@ impl Value {
             Value::Uuid(_) => DataType::Uuid,
             Value::Json(_) => DataType::Json,
             Value::Jsonb(_) => DataType::Jsonb,
+            Value::Interval(_) => DataType::Interval(IntervalFields::All, None),
         })
     }
 }
@@ -394,6 +415,7 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
         (Value::Uuid(a), Value::Uuid(b)) => a.cmp(b),
         (Value::Jsonb(a), Value::Jsonb(b)) => json::compare(a, b),
         (Value::Time(a), Value::Time(b)) => a.cmp(b),
+        (Value::Interval(a), Value::Interval(b)) => a.span().cmp(&b.span()),
         (Value::Numeric(a), Value::Numeric(b)) => a.cmp(b),
         (Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_), _) => a.as_moment().cmp(&b.as_moment()),
         _ => match (a.as_i64(), b.as_i64()) {
@@ -494,6 +516,7 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         DataType::Json => Json::parse(s).map(Value::Json),
         DataType::Jsonb => Jsonb::parse(s).map(Value::Jsonb),
         DataType::Date | DataType::Time(_) | DataType::Timestamp(_) | DataType::Timestamptz(_) => parse_moment(s, t),
+        DataType::Interval(fields, p) => Ok(Value::Interval(interval::parse(s, fields)?.fit(fields, p)?)),
     }
 }
 
@@ -550,6 +573,7 @@ fn fit(v: Value, t: DataType) -> Result<Value> {
         (Value::Timestamptz(us), DataType::Timestamptz(p)) => {
             Value::Timestamptz(datetime::check_timestamp(datetime::round_us(us, p))?)
         }
+        (Value::Interval(v), DataType::Interval(fields, p)) => Value::Interval(v.fit(fields, p)?),
         (v, _) => v,
     })
 }
@@ -658,6 +682,11 @@ pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
     let int4_bool = matches!((from, to), (DataType::Integer, DataType::Boolean) | (DataType::Boolean, DataType::Integer));
     let moments = from.is_moment() && (to.is_moment() || matches!(to, DataType::Time(_)) && from != DataType::Date);
     let json = |t: DataType| matches!(t, DataType::Json | DataType::Jsonb);
+    // time → interval niejawnie, interval → time przy przypisaniu (jak w PostgreSQL)
+    let interval = matches!(
+        (from, to),
+        (DataType::Time(_), DataType::Interval(..)) | (DataType::Interval(..), DataType::Time(_))
+    );
     // jsonb → liczba lub wartość logiczna tylko jawnie (PostgreSQL 11+)
     let from_jsonb = from == DataType::Jsonb && explicit && (to.is_number() || to == DataType::Boolean);
     from.general() == to.general()
@@ -666,6 +695,7 @@ pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
         || (from.is_number() && to.is_number())
         || (json(from) && json(to))
         || from_jsonb
+        || interval
         || (explicit && (from.is_string() || int4_bool))
 }
 
@@ -702,6 +732,9 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
                 _ => Err(sql_err("22023", format!("cannot cast jsonb {} to type {}", root.type_name(), t.base_name()))),
             }
         }
+        (Value::Interval(v), DataType::Interval(fields, p)) => Ok(Value::Interval(v.fit(fields, p)?)),
+        (Value::Interval(v), t @ DataType::Time(_)) => fit(Value::Time(v.to_time()), t),
+        (Value::Time(us), DataType::Interval(fields, p)) => Ok(Value::Interval(Interval::new(0, 0, us).fit(fields, p)?)),
         (Value::Integer(n), DataType::Boolean) => Ok(Value::Boolean(n != 0)),
         (Value::Boolean(b), DataType::Integer) => Ok(Value::Integer(b.into())),
         (Value::Real(r), t) if t.is_int() => cast(Value::Double(r.into()), t, explicit),

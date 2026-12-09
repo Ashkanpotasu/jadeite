@@ -55,7 +55,7 @@ pub use btree::{Iter, MAX_KEY_SIZE, MAX_VALUE_SIZE, TreeStats};
 pub use crypto::Password;
 pub use error::{Error, Result, SqlError};
 pub use page::PAGE_SIZE;
-pub use sql::{ColumnInfo, DataType, IndexInfo, IndexPart, Json, Jsonb, Numeric, Row, RowLock, Rows, StatementInfo, Value};
+pub use sql::{ColumnInfo, DataType, IndexInfo, IndexPart, Interval, IntervalFields, Json, Jsonb, Numeric, Row, RowLock, Rows, StatementInfo, Value};
 
 use btree::{BTree, Root, Source};
 use pager::{Pager, Snapshot, WriteView};

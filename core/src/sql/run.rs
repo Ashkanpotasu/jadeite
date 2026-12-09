@@ -10,6 +10,7 @@ use super::access::{Choice, Cursor, Wanted, choose_access, conjuncts, equality_a
 use super::order;
 use super::ast::{BinOp, JoinKind, SetKind};
 use super::catalog::Table;
+use super::interval::Interval;
 use super::codec::{decode_row, push_nullable};
 use super::json::{self, Tree};
 use super::jsonfn;
@@ -799,7 +800,8 @@ pub struct Accumulator {
     int: i128,
     exact: Numeric,
     float: f64,
-    /// Najlepsza dotąd wartość (min, max, bool_and, bool_or).
+    /// Najlepsza dotąd wartość (min, max, bool_and, bool_or); w `sum`/`avg` na `interval` – suma
+    /// (osobne pole powiększało strukturę i spowalniało GROUP BY o ~5%).
     best: Value,
     seen: HashSet<Vec<u8>>,
     /// Elementy `jsonb_agg` i pary `jsonb_object_agg`.
@@ -832,6 +834,7 @@ impl Accumulator {
             AggKind::Sum(_) | AggKind::Avg(_) => match (&*v, v.as_i64()) {
                 (_, Some(n)) => self.int += i128::from(n),
                 (Value::Numeric(n), _) => self.exact = self.exact.add(n)?,
+                (Value::Interval(i), _) => self.best = Value::Interval(self.interval_sum().add(i)?),
                 // sum(real) dodaje jak PostgreSQL w f32 (wynik każdego dodawania zaokrąglony do f32)
                 (Value::Real(r), _) if a.kind == AggKind::Sum(DataType::Real) => {
                     let d = self.float + f64::from(*r);
@@ -871,11 +874,21 @@ impl Accumulator {
         }
         match (a.kind, v.as_i64()) {
             (AggKind::Count, _) => {}
+            (AggKind::Sum(_) | AggKind::Avg(_), _) if let Value::Interval(i) = &*v => {
+                self.best = Value::Interval(self.interval_sum().sub(i)?);
+            }
             (AggKind::Sum(_) | AggKind::Avg(_), Some(n)) if !a.is_double() => self.int -= i128::from(n),
             _ => return Ok(false),
         }
         self.count -= 1;
         Ok(true)
+    }
+
+    fn interval_sum(&self) -> Interval {
+        match self.best {
+            Value::Interval(i) => i,
+            _ => Interval::default(),
+        }
     }
 
     pub fn finish(&self, kind: AggKind) -> Result<Value> {
@@ -885,6 +898,8 @@ impl Accumulator {
             AggKind::Sum(_) | AggKind::Avg(_) | AggKind::JsonbAgg | AggKind::JsonbObjectAgg if self.count == 0 => Value::Null,
             AggKind::JsonbAgg => jsonfn::agg_array(self.items.iter().map(|i| i.1.clone()).collect()),
             AggKind::JsonbObjectAgg => jsonfn::agg_object(self.items.clone()),
+            AggKind::Sum(DataType::Interval(..)) => Value::Interval(self.interval_sum()),
+            AggKind::Avg(DataType::Interval(..)) => Value::Interval(self.interval_sum().div(self.count as f64)?),
             AggKind::Sum(DataType::Double) => Value::Double(self.float),
             AggKind::Sum(DataType::Real) => Value::Real(self.float as f32),
             AggKind::Avg(DataType::Double) => Value::Double(self.float / self.count as f64),

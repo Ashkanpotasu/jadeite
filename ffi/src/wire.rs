@@ -8,16 +8,18 @@
 //! 0 NULL | 1 boolean u8 | 2 smallint i16 | 3 integer i32 | 4 bigint i64 | 5 double f64
 //! 6 text napis | 7 bytea [długość u32][bajty] | 8 numeric napis | 9 date i32 (dni od 1970-01-01)
 //! 10 time i64 | 11 timestamp i64 | 12 timestamptz i64 (mikrosekundy) | 13 uuid 16 B
-//! 14 json napis | 15 jsonb napis
+//! 14 json napis | 15 jsonb napis | 16 real f32 | 17 char napis (dopełniony spacjami)
+//! 18 interval [miesiące i32][dni i32][mikrosekundy i64] – od Rusta do Javy jeszcze tekst jak w PostgreSQL (napis)
 //! ```
 //! Typ kolumny: bajt rodzaju + parametry.
 //! ```text
 //! 0 boolean | 1 smallint | 2 integer | 3 bigint | 4 double | 5 text | 6 varchar [n u32, 0 = bez limitu]
 //! 7 bytea | 8 numeric [precyzja u16][skala u16] (0xFFFF = bez) | 9 date | 10 time [u8 cyfry ułamka]
-//! 11 timestamp [u8] | 12 timestamptz [u8] | 13 uuid | 14 json | 15 jsonb
+//! 11 timestamp [u8] | 12 timestamptz [u8] | 13 uuid | 14 json | 15 jsonb | 16 real | 17 char [n u32, 0 = bez limitu]
+//! 18 interval [u8 cyfry ułamka, 0xFF = bez][pola napis, np. "day to second", pusty = wszystkie]
 //! ```
 
-use jadeite::{ColumnInfo, DataType, Error, Json, Jsonb, Numeric, SqlError, Value};
+use jadeite::{ColumnInfo, DataType, Error, Interval, Json, Jsonb, Numeric, SqlError, Value};
 
 /// Błąd SQL zbudowany poza rdzeniem.
 pub fn sql_error(code: &'static str, message: impl Into<String>) -> Error {
@@ -139,6 +141,14 @@ impl Out {
                 self.u8(17);
                 self.str(s);
             }
+            Value::Interval(iv) => {
+                self.u8(18);
+                self.i32(iv.months());
+                self.i32(iv.days());
+                self.i64(iv.micros());
+                // tekst liczy rdzeń, żeby Java nie powtarzała formatowania PostgreSQL
+                self.str(&iv.to_string());
+            }
             // typ dodany w rdzeniu później, a jeszcze nie tutaj – jako tekst
             other => {
                 self.u8(6);
@@ -187,6 +197,11 @@ impl Out {
             DataType::Char(n) => {
                 self.u8(17);
                 self.u32(n.unwrap_or(0));
+            }
+            DataType::Interval(fields, precision) => {
+                self.u8(18);
+                self.u8(precision.unwrap_or(u8::MAX));
+                self.str(&fields.to_string());
             }
             _ => self.u8(5),
         }
@@ -280,6 +295,11 @@ impl<'a> In<'a> {
             15 => Value::Jsonb(Jsonb::parse(self.str()?)?),
             16 => Value::Real(f32::from_le_bytes(self.array()?)),
             17 => Value::Char(self.str()?.to_string()),
+            18 => {
+                let months = i32::from_le_bytes(self.array()?);
+                let days = i32::from_le_bytes(self.array()?);
+                Value::Interval(Interval::new(months, days, self.i64()?))
+            }
             t => return Err(protocol(&format!("unknown value type {t}"))),
         })
     }

@@ -8,7 +8,8 @@
 //! * `NUMERIC`: patrz `Numeric::push_key`,
 //! * tekst: bajty UTF-8 + `00` (tekst nie może zawierać znaku zero),
 //! * `BYTEA`: bajty, gdzie `00` → `00 FF`, na końcu `00 00`,
-//! * `JSONB`: patrz `json::top_key` (kolejność jak w PostgreSQL; liczby jak `NUMERIC`, więc stratnie).
+//! * `JSONB`: patrz `json::top_key` (kolejność jak w PostgreSQL; liczby jak `NUMERIC`, więc stratnie),
+//! * `INTERVAL`: długość w mikrosekundach (i128, 16 B, jak liczby całkowite) – stratnie, wartość jest też w wierszu.
 //!
 //! Tabela bez klucza głównego ma ukryty numer wiersza: u64 big-endian.
 //!
@@ -21,7 +22,8 @@
 //! przepisania tabeli. Liczba kolumn w wierszu pozwoli dodać kolumnę bez przepisania.
 //!
 //! (daty i czas jak liczby całkowite, `UUID` 16 B, `NUMERIC`: patrz `Numeric::encode`,
-//! `JSON`: jak tekst, `JSONB`: [długość varint][postać binarna z modułu `json`])
+//! `JSON`: jak tekst, `JSONB`: [długość varint][postać binarna z modułu `json`],
+//! `INTERVAL`: miesiące, dni, mikrosekundy – trzy liczby zigzag varint)
 //!
 //! Kolumny klucza nie są powtarzane w wartości – poza `DOUBLE` i `NUMERIC`, których klucz gubi
 //! szczegóły (znak zera, końcowe zera: `1.0` i `1.00` to ten sam klucz).
@@ -34,6 +36,7 @@ use std::borrow::Cow;
 
 use super::catalog::{Index, Part, Table};
 use super::expr::{eval, eval_bool};
+use super::interval::Interval;
 use super::json::{self, Json, Jsonb};
 use super::numeric::Numeric;
 use super::types::{DataType, Value, int_value};
@@ -45,7 +48,7 @@ const REAL_SIGN: u32 = 1 << 31;
 /// Czy z klucza da się odtworzyć dokładną wartość kolumny tego typu (`-0` i NaN są w kluczu ujednolicone,
 /// `char(n)` traci spacje na końcu).
 pub fn key_is_lossless(t: DataType) -> bool {
-    !matches!(t, DataType::Double | DataType::Real | DataType::Char(_) | DataType::Numeric(_) | DataType::Jsonb)
+    !matches!(t, DataType::Double | DataType::Real | DataType::Char(_) | DataType::Numeric(_) | DataType::Jsonb | DataType::Interval(..))
 }
 
 /// Dopisuje do klucza jedną wartość (nie NULL).
@@ -80,6 +83,8 @@ pub fn push_key(out: &mut Vec<u8>, v: &Value) {
         Value::Uuid(u) => out.extend(u),
         Value::Numeric(n) => n.push_key(out),
         Value::Jsonb(j) => j.push_key(out),
+        // długość w mikrosekundach (miesiąc = 30 dni): `'1 day'` i `'24 hours'` to ten sam klucz, jak w porównaniu
+        Value::Interval(i) => out.extend((i.span() as u128 ^ 1 << 127).to_be_bytes()),
         // `json` nie ma równości – binder nie dopuści go do kluczy; tu tylko bez paniki
         Value::Json(j) => {
             out.extend(j.as_str().bytes().filter(|&b| b != 0));
@@ -227,13 +232,19 @@ pub fn encode_row(table: &Table, row: &[Value]) -> Vec<u8> {
                 put_varint(&mut out, j.bytes().len() as u64);
                 out.extend(j.bytes());
             }
-            v => {
-                let n = integer(v);
-                put_varint(&mut out, ((n << 1) ^ (n >> 63)) as u64);
+            Value::Interval(i) => {
+                for n in [i.months().into(), i.days().into(), i.micros()] {
+                    put_varint(&mut out, zigzag(n));
+                }
             }
+            v => put_varint(&mut out, zigzag(integer(v))),
         }
     }
     out
+}
+
+fn zigzag(n: i64) -> u64 {
+    ((n << 1) ^ (n >> 63)) as u64
 }
 
 /// Czytnik bajtów z kontrolą granic: za krótkie dane to `Error::Corruption`, nie panika.
@@ -271,6 +282,11 @@ impl<'a> Reader<'a> {
             }
         }
         Err(corrupt())
+    }
+
+    fn zigzag(&mut self) -> Result<i64> {
+        let z = self.varint()?;
+        Ok((z >> 1) as i64 ^ -((z & 1) as i64))
     }
 
     pub fn len(&mut self) -> Result<usize> {
@@ -323,6 +339,11 @@ impl<'a> Reader<'a> {
             DataType::Real => {
                 let bits = u32::from_be_bytes(self.array()?);
                 Ok(Value::Real(f32::from_bits(if bits & REAL_SIGN != 0 { bits & !REAL_SIGN } else { !bits })))
+            }
+            DataType::Interval(..) => {
+                // dokładna wartość jest w wierszu (`key_is_lossless`)
+                self.bytes(16)?;
+                Ok(Value::Null)
             }
             t if !t.is_string() && t != DataType::Bytea => {
                 from_integer((u64::from_be_bytes(self.array()?) ^ SIGN) as i64, t)
@@ -380,10 +401,12 @@ impl<'a> Reader<'a> {
                 let n = self.len()?;
                 Ok(Value::Bytea(self.bytes(n)?.to_vec()))
             }
-            _ => {
-                let z = self.varint()?;
-                from_integer((z >> 1) as i64 ^ -((z & 1) as i64), t)
+            DataType::Interval(..) => {
+                let months = i32::try_from(self.zigzag()?).map_err(|_| corrupt())?;
+                let days = i32::try_from(self.zigzag()?).map_err(|_| corrupt())?;
+                Ok(Value::Interval(Interval::new(months, days, self.zigzag()?)))
             }
+            _ => from_integer(self.zigzag()?, t),
         }
     }
 }

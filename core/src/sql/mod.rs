@@ -13,6 +13,7 @@ mod exec;
 mod expr;
 mod foreign;
 mod func;
+mod interval;
 mod json;
 mod jsonfn;
 mod srf;
@@ -33,6 +34,7 @@ use std::ops::Bound;
 use std::sync::{Arc, RwLock};
 
 pub use exec::{ColumnInfo, Row, Rows};
+pub use interval::{Interval, IntervalFields};
 pub use json::{Json, Jsonb};
 pub use numeric::Numeric;
 pub use types::{DataType, Value};

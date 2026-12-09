@@ -32,6 +32,7 @@ use super::ast::{Action, Expr, Identity, SequenceOptions};
 use super::codec::{Reader, key_is_lossless, put_varint};
 use super::expr::{Binder, Bound as BoundExpr, ScopeTable};
 use super::parser::parse_expr;
+use super::interval::IntervalFields;
 use super::types::DataType;
 use crate::btree::{BTree, Iter, Root, Source, prefix_end};
 use crate::cache::lock;
@@ -334,6 +335,8 @@ fn encode_table(t: &Table) -> Vec<u8> {
             DataType::Jsonb => (16, 0),
             DataType::Real => (17, 0),
             DataType::Char(n) => (18, n.unwrap_or(0)),
+            // pola << 8 | dokładność + 1 (0 = bez dokładności)
+            DataType::Interval(fields, p) => (19, fields.code() << 8 | p.map_or(0, |p| u32::from(p) + 1)),
         };
         out.push(tag);
         put_varint(&mut out, len.into());
@@ -427,6 +430,15 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
             16 => DataType::Jsonb,
             17 => DataType::Real,
             18 => DataType::Char((len > 0).then_some(len)),
+            19 => {
+                let fields = IntervalFields::from_code(len >> 8).ok_or_else(corrupt)?;
+                let p = match len & 0xFF {
+                    0 => None,
+                    p @ 1..=7 => Some(p as u8 - 1),
+                    _ => return Err(corrupt()),
+                };
+                DataType::Interval(fields, p)
+            }
             _ => return Err(corrupt()),
         };
         let flags = r.u8()?;

@@ -27,11 +27,13 @@ import java.sql.SQLXML;
 import java.sql.Statement;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.time.Period;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
@@ -566,6 +568,7 @@ final class JadeiteResultSet implements ResultSet {
             case LocalTime _ -> getTime(i);
             case LocalDateTime t -> Timestamp.valueOf(t);
             case OffsetDateTime t -> Timestamp.from(t.toInstant());
+            case Wire.Interval iv -> iv.text(); // sterownik PostgreSQL daje PGInterval; my – tekst (bez własnej klasy)
             default -> v;
         };
     }
@@ -663,6 +666,16 @@ final class JadeiteResultSet implements ResultSet {
             out = getTime(i);
         } else if (type == Timestamp.class || type == java.util.Date.class) {
             out = getTimestamp(i);
+        } else if (type == Duration.class) {
+            out = switch (v) {
+                case Wire.Interval iv -> iv.toDuration();
+                default -> throw bad("interval", v);
+            };
+        } else if (type == Period.class) {
+            out = switch (v) {
+                case Wire.Interval iv -> iv.toPeriod();
+                default -> throw bad("interval", v);
+            };
         } else if (type == Object.class) {
             out = getObject(i);
         } else {
