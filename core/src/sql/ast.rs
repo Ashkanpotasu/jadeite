@@ -89,6 +89,13 @@ pub enum BinOp {
     BitXor,
     ShiftLeft,
     ShiftRight,
+    /// Odległości pgvector: `<#>` (ujemny iloczyn skalarny), `<=>` (cosinus), `<+>` (L1), `<~>` (Hamming), `<%>` (Jaccard);
+    /// `<->` (L2) to `Phrase`, rozróżniany po typach.
+    NegInner,
+    Cosine,
+    L1Distance,
+    Hamming,
+    Jaccard,
 }
 
 impl BinOp {
@@ -124,6 +131,11 @@ impl BinOp {
             BinOp::BitXor => "#",
             BinOp::ShiftLeft => "<<",
             BinOp::ShiftRight => ">>",
+            BinOp::NegInner => "<#>",
+            BinOp::Cosine => "<=>",
+            BinOp::L1Distance => "<+>",
+            BinOp::Hamming => "<~>",
+            BinOp::Jaccard => "<%>",
         }
     }
 }

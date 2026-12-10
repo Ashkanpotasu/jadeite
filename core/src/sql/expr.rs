@@ -17,6 +17,7 @@ use super::func::{self, Call};
 use super::interval::{self, Interval, IntervalFields};
 use super::jsonfn::{self, JsonCall};
 use super::tsfn::{self, TsCall};
+use super::vecfn::{self, VecCall};
 use super::sets::Ctes;
 use super::window::Window;
 use super::types::{DataType, Value, can_cast, cast, compare, float_overflow, int_value, out_of_range, parse_text, real};
@@ -68,6 +69,8 @@ pub enum Bound {
     Call(Box<Call>),
     /// Funkcja lub operator wyszukiwania pełnotekstowego.
     Ts(Box<TsCall>),
+    /// Funkcja lub operator wektorów albo ciągów bitów.
+    Vec(Box<VecCall>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -153,9 +156,13 @@ pub fn is_aggregate(name: &str) -> bool {
 }
 
 impl Aggregate {
-    /// Suma liczb zmiennoprzecinkowych, której wynik zależy od kolejności dodawania.
+    /// Suma liczb zmiennoprzecinkowych (także wektorów), której wynik zależy od kolejności dodawania.
     pub fn is_double(&self) -> bool {
-        matches!(self.kind, AggKind::Sum(DataType::Double | DataType::Real) | AggKind::Avg(DataType::Double))
+        matches!(
+            self.kind,
+            AggKind::Sum(DataType::Double | DataType::Real | DataType::Vector(_) | DataType::HalfVec(_))
+                | AggKind::Avg(DataType::Double | DataType::Vector(_) | DataType::HalfVec(_))
+        )
     }
 }
 
@@ -184,6 +191,7 @@ impl Bound {
             Bound::Json(c) => c.args.iter_mut().collect(),
             Bound::Call(c) => c.args.iter_mut().collect(),
             Bound::Ts(c) => c.args.iter_mut().collect(),
+            Bound::Vec(c) => c.args.iter_mut().collect(),
         }
     }
 
@@ -688,6 +696,9 @@ impl<'a> Binder<'a> {
         if tsfn::handles(name, &bound) {
             return tsfn::bind_call(name, bound);
         }
+        if vecfn::handles(name, &bound) {
+            return vecfn::bind_call(name, bound);
+        }
         let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
         let missing = format!("function {name}({}) does not exist or is not supported", types.join(", "));
         let missing = || sql_err("42883", missing.clone());
@@ -827,6 +838,11 @@ impl<'a> Binder<'a> {
         let exact = DataType::Numeric(None);
         let (kind, result) = match name {
             "count" => (AggKind::Count, DataType::BigInt),
+            // jak w pgvector: sum i avg dla vector i halfvec (wynik tego samego typu, bez wymiaru)
+            "sum" | "avg" if matches!(ty, DataType::Vector(_) | DataType::HalfVec(_)) => {
+                let t = ty.general();
+                (if name == "sum" { AggKind::Sum(t) } else { AggKind::Avg(t) }, t)
+            }
             "sum" | "avg" if is_interval(ty) => (if name == "sum" { AggKind::Sum(INTERVAL) } else { AggKind::Avg(INTERVAL) }, INTERVAL),
             "sum" | "avg" if ty.is_number() => {
                 // jak w PostgreSQL: sum(real) liczy w real, avg(real) w double precision
@@ -1023,6 +1039,9 @@ impl<'a> Binder<'a> {
             }
             Expr::Case { .. } | Expr::Window { .. } | Expr::Scalar(..) | Expr::Exists(_) | Expr::Quantified { .. } => self.bind_nested(e)?,
             Expr::Call { name, args, star, distinct, pos } => at(self.call(name, args, *star, *distinct), *pos)?,
+            Expr::Cast { expr, to, pos } if to.is_vector() && matches!(**expr, Expr::Array(..) | Expr::ArrayCast { .. }) => {
+                at(self.array_to_vector(expr, *to), *pos)?
+            }
             Expr::Cast { expr, to, pos } => {
                 let e = self.bind(expr)?;
                 let (e, ty) = match e.1 {
@@ -1042,6 +1061,42 @@ impl<'a> Binder<'a> {
                 }
             }
         })
+    }
+
+    /// `ARRAY[...]::vector`, `'{...}'::real[]::halfvec` itd. (tablice liczb – jedyne rzutowanie tablic, jakie mamy).
+    #[inline(never)]
+    fn array_to_vector(&self, e: &Expr, to: DataType) -> Result<Typed> {
+        let unsupported = || sql_err("0A000", "arrays are not supported yet: only ARRAY[...] or a literal '{...}'::type[] can be cast to a vector");
+        let (items, t): (Vec<Bound>, DataType) = match e {
+            Expr::Array(list, pos) => {
+                if list.is_empty() {
+                    return Err(sql_err_at("42P18", "cannot determine type of empty array", *pos));
+                }
+                common_type(list.iter().map(|e| self.bind(e)).collect::<Result<_>>()?, "ARRAY")?
+            }
+            Expr::ArrayCast { expr, to: elem, pos } => match &**expr {
+                Expr::Array(list, _) => {
+                    let cast = |e: &Expr| self.output(&Expr::Cast { expr: Box::new(e.clone()), to: *elem, pos: *pos }).map(|o| o.0);
+                    (list.iter().map(cast).collect::<Result<_>>()?, *elem)
+                }
+                Expr::String(s) => {
+                    let parse = |v: Option<String>| -> Result<Bound> {
+                        Ok(Bound::Const(match v {
+                            None => Value::Null,
+                            Some(v) => parse_text(&v, *elem)?,
+                        }))
+                    };
+                    (super::json::parse_text_array(s)?.into_iter().map(parse).collect::<Result<_>>()?, *elem)
+                }
+                Expr::Null => return Ok((Bound::Const(Value::Null), Ty::Is(to))),
+                _ => return Err(unsupported()),
+            },
+            _ => return Err(unsupported()),
+        };
+        if !t.is_number() {
+            return Err(sql_err("42846", format!("cannot cast type {}[] to {}", t.base_name(), to.base_name())));
+        }
+        Ok(vecfn::from_array(items, to))
     }
 
     /// Argument jednoargumentowego `+` lub `-`.
@@ -1122,6 +1177,9 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     let types = (l.1, r.1);
     let missing = || no_operator(op.symbol(), types.0, types.1);
     let jsonb = Ty::Is(DataType::Jsonb);
+    if vecfn::handles_op(op, l.1, r.1) {
+        return vecfn::bind_op(op, l, r);
+    }
     match op {
         BinOp::Get
         | BinOp::GetText
@@ -1428,6 +1486,7 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
         Bound::Json(c) => Cow::Owned(jsonfn::eval_json(c, row, cx)?),
         Bound::Call(c) => Cow::Owned(func::eval_call(c, row, cx)?),
         Bound::Ts(c) => Cow::Owned(tsfn::eval_ts(c, row, cx)?),
+        Bound::Vec(c) => Cow::Owned(vecfn::eval_vec(c, row, cx)?),
         _ => unreachable!("handled in eval"),
     })
 }

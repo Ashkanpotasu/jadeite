@@ -6,7 +6,9 @@ use std::fmt;
 use super::datetime::{self, DAY};
 use super::interval::{self, Interval, IntervalFields};
 use super::json::{self, Json, Jsonb};
+use super::bits::{self, BitString};
 use super::tsearch::{TsQuery, TsVector};
+use super::vector::{self as vecs, HalfVec, SparseVec, Vector};
 use super::numeric::Numeric;
 use crate::error::{Error, Result, sql_err};
 
@@ -53,6 +55,16 @@ pub enum DataType {
     /// Konfiguracja wyszukiwania pełnotekstowego (`'english'::regconfig`); wartość to `Value::Text` z nazwą.
     /// Tylko w wyrażeniach – nie może być typem kolumny.
     RegConfig,
+    /// Wektor pgvector (`f32`); liczba = wymagany wymiar (`vector(3)`), `None` = dowolny.
+    Vector(Option<u32>),
+    /// Wektor pgvector z liczbami połowicznej precyzji (`f16`).
+    HalfVec(Option<u32>),
+    /// Wektor rzadki pgvector (`{1:1.5,3:2}/5`).
+    SparseVec(Option<u32>),
+    /// `bit(n)`: dokładnie `n` bitów (kolumna `bit` = `bit(1)`); `None` = bez długości (`B'101'`, wynik `&`).
+    Bit(Option<u32>),
+    /// `bit varying(n)`: najwyżej `n` bitów; `None` = bez limitu.
+    VarBit(Option<u32>),
 }
 
 impl fmt::Display for DataType {
@@ -61,6 +73,8 @@ impl fmt::Display for DataType {
             DataType::Varchar(Some(n)) => write!(f, "character varying({n})"),
             DataType::Char(Some(n)) => write!(f, "character({n})"),
             DataType::Numeric(Some((p, s))) => write!(f, "numeric({p},{s})"),
+            DataType::Vector(Some(n)) | DataType::HalfVec(Some(n)) | DataType::SparseVec(Some(n)) | DataType::Bit(Some(n))
+            | DataType::VarBit(Some(n)) => write!(f, "{}({n})", self.base_name()),
             DataType::Time(p @ 0..6) => write!(f, "time({p}) without time zone"),
             DataType::Timestamp(p @ 0..6) => write!(f, "timestamp({p}) without time zone"),
             DataType::Timestamptz(p @ 0..6) => write!(f, "timestamp({p}) with time zone"),
@@ -105,6 +119,11 @@ impl DataType {
             DataType::TsVector => "tsvector",
             DataType::TsQuery => "tsquery",
             DataType::RegConfig => "regconfig",
+            DataType::Vector(_) => "vector",
+            DataType::HalfVec(_) => "halfvec",
+            DataType::SparseVec(_) => "sparsevec",
+            DataType::Bit(_) => "bit",
+            DataType::VarBit(_) => "bit varying",
         }
     }
 
@@ -133,6 +152,11 @@ impl DataType {
             DataType::TsVector => "tsvector",
             DataType::TsQuery => "tsquery",
             DataType::RegConfig => "regconfig",
+            DataType::Vector(_) => "vector",
+            DataType::HalfVec(_) => "halfvec",
+            DataType::SparseVec(_) => "sparsevec",
+            DataType::Bit(_) => "bit",
+            DataType::VarBit(_) => "varbit",
         }
     }
 
@@ -163,7 +187,30 @@ impl DataType {
             DataType::Timestamp(_) => DataType::Timestamp(6),
             DataType::Timestamptz(_) => DataType::Timestamptz(6),
             DataType::Interval(..) => DataType::Interval(IntervalFields::All, None),
+            DataType::Vector(_) => DataType::Vector(None),
+            DataType::HalfVec(_) => DataType::HalfVec(None),
+            DataType::SparseVec(_) => DataType::SparseVec(None),
+            DataType::Bit(_) => DataType::Bit(None),
+            DataType::VarBit(_) => DataType::VarBit(None),
             t => t,
+        }
+    }
+
+    /// `bit` albo `bit varying`.
+    pub(crate) fn is_bits(self) -> bool {
+        matches!(self, DataType::Bit(_) | DataType::VarBit(_))
+    }
+
+    /// `vector`, `halfvec` albo `sparsevec`.
+    pub(crate) fn is_vector(self) -> bool {
+        matches!(self, DataType::Vector(_) | DataType::HalfVec(_) | DataType::SparseVec(_))
+    }
+
+    /// Długość `bit(n)`/`bit varying(n)`.
+    pub(crate) fn bit_len(self) -> Option<u32> {
+        match self {
+            DataType::Bit(n) | DataType::VarBit(n) => n,
+            _ => None,
         }
     }
 
@@ -190,6 +237,7 @@ impl DataType {
         (self.is_number() && other.is_number())
             || (self.is_string() && other.is_string())
             || (self.is_moment() && other.is_moment())
+            || (self.is_bits() && other.is_bits())
             || self.general() == other.general()
     }
 }
@@ -230,6 +278,14 @@ pub enum Value {
     Interval(Interval),
     TsVector(TsVector),
     TsQuery(TsQuery),
+    /// `vector` (pgvector).
+    Vector(Vector),
+    /// `halfvec` (pgvector).
+    HalfVec(HalfVec),
+    /// `sparsevec` (pgvector).
+    SparseVec(SparseVec),
+    /// `bit(n)` i `bit varying(n)`.
+    Bit(BitString),
 }
 
 // `Value` jest w każdym wierszu i wyniku: nowe warianty nie mogą go powiększać (rzadkie i duże – w `Box`).
@@ -246,7 +302,8 @@ macro_rules! value_from {
 }
 value_from!(bool => Boolean, i16 => SmallInt, i32 => Integer, i64 => BigInt, f64 => Double,
             &str => Text, String => Text, &[u8] => Bytea, Vec<u8> => Bytea, Numeric => Numeric,
-            Json => Json, Jsonb => Jsonb, Interval => Interval, TsVector => TsVector, TsQuery => TsQuery);
+            Json => Json, Jsonb => Jsonb, Interval => Interval, TsVector => TsVector, TsQuery => TsQuery,
+            Vector => Vector, HalfVec => HalfVec, SparseVec => SparseVec, BitString => Bit);
 
 /// Chwila w czasie jako `TIMESTAMPTZ`.
 impl From<std::time::SystemTime> for Value {
@@ -294,6 +351,10 @@ impl fmt::Display for Value {
             Value::Interval(i) => write!(f, "{i}"),
             Value::TsVector(v) => write!(f, "{v}"),
             Value::TsQuery(q) => write!(f, "{q}"),
+            Value::Vector(v) => write!(f, "{v}"),
+            Value::HalfVec(v) => write!(f, "{v}"),
+            Value::SparseVec(v) => write!(f, "{v}"),
+            Value::Bit(b) => write!(f, "{b}"),
         }
     }
 }
@@ -404,6 +465,10 @@ impl Value {
             Value::Interval(_) => DataType::Interval(IntervalFields::All, None),
             Value::TsVector(_) => DataType::TsVector,
             Value::TsQuery(_) => DataType::TsQuery,
+            Value::Vector(_) => DataType::Vector(None),
+            Value::HalfVec(_) => DataType::HalfVec(None),
+            Value::SparseVec(_) => DataType::SparseVec(None),
+            Value::Bit(_) => DataType::Bit(None),
         })
     }
 }
@@ -450,6 +515,10 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
             x.cmp(&y)
         }
         (Value::Numeric(a), Value::Numeric(b)) => a.cmp(b),
+        (Value::Vector(a), Value::Vector(b)) => a.compare(b),
+        (Value::HalfVec(a), Value::HalfVec(b)) => a.compare(b),
+        (Value::SparseVec(a), Value::SparseVec(b)) => a.compare(b),
+        (Value::Bit(a), Value::Bit(b)) => a.compare(b),
         (Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_), _) => a.as_moment().cmp(&b.as_moment()),
         _ => match (a.as_i64(), b.as_i64()) {
             (Some(a), Some(b)) => a.cmp(&b),
@@ -500,6 +569,11 @@ fn float_to_text(x: Float, digits: i32) -> String {
     } else {
         format!("{mantissa}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
     }
+}
+
+/// Tekst liczby `real` jak w PostgreSQL (najkrótszy dla `f32`).
+pub(crate) fn real_to_text(r: f32) -> String {
+    float_to_text(Float::Real(r), 6)
 }
 
 fn invalid_input(t: DataType, s: &str) -> Error {
@@ -553,7 +627,62 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         DataType::TsVector => TsVector::parse(s).map(Value::TsVector),
         DataType::TsQuery => TsQuery::parse(s).map(Value::TsQuery),
         DataType::RegConfig => super::tsconfig::Config::lookup(s).map(|c| Value::Text(c.name().into())),
+        DataType::Vector(n) => Vector::parse(s, n).map(Value::Vector),
+        DataType::HalfVec(n) => HalfVec::parse(s, n).map(Value::HalfVec),
+        DataType::SparseVec(n) => SparseVec::parse(s, n).map(Value::SparseVec),
+        // literał nie jest obcinany: `'101'::bit(1)` to błąd (jak w PostgreSQL), `B'101'::bit(1)` – obcięcie
+        DataType::Bit(_) | DataType::VarBit(_) => fit_bits(BitString::parse(s)?, t, false).map(Value::Bit),
     }
+}
+
+/// Dopasowuje ciąg bitów do `bit(n)`/`bit varying(n)`: jawne rzutowanie obcina lub dopełnia zerami, przypisanie – błąd.
+fn fit_bits(b: BitString, t: DataType, explicit: bool) -> Result<BitString> {
+    match t {
+        DataType::Bit(Some(n)) if b.len() != n as usize => match explicit {
+            true => Ok(b.resized(n as usize)),
+            false => Err(bits::invalid_length(b.len(), n)),
+        },
+        DataType::VarBit(Some(n)) if b.len() > n as usize => match explicit {
+            true => Ok(b.resized(n as usize)),
+            false => Err(bits::too_long(n)),
+        },
+        _ => Ok(b),
+    }
+}
+
+/// Liczby wektora w `f32` (dla rzutowań między rodzajami wektorów).
+fn vector_values(v: &Value) -> Option<Vec<f32>> {
+    match v {
+        Value::Vector(v) => Some(v.values().to_vec()),
+        Value::HalfVec(v) => Some(v.to_f32()),
+        Value::SparseVec(v) => Some(v.to_dense()),
+        _ => None,
+    }
+}
+
+/// Rzutowanie między `vector`, `halfvec` i `sparsevec` (także zmiana wymiaru – zawsze błąd przy niezgodności).
+fn cast_vector(v: Value, to: DataType) -> Result<Value> {
+    let dim = match &v {
+        Value::Vector(x) => x.dim(),
+        Value::HalfVec(x) => x.dim(),
+        Value::SparseVec(x) => x.dim(),
+        _ => unreachable!("vector value"),
+    };
+    let expected = match to {
+        DataType::Vector(n) | DataType::HalfVec(n) | DataType::SparseVec(n) => n,
+        _ => None,
+    };
+    let out = match (v, to) {
+        (v @ Value::Vector(_), DataType::Vector(_))
+        | (v @ Value::HalfVec(_), DataType::HalfVec(_))
+        | (v @ Value::SparseVec(_), DataType::SparseVec(_)) => v,
+        (Value::Vector(x), DataType::SparseVec(_)) => Value::SparseVec(SparseVec::from_dense(x.values())?),
+        (Value::HalfVec(x), DataType::SparseVec(_)) => Value::SparseVec(SparseVec::from_dense(&x.to_f32())?),
+        (v, DataType::Vector(_)) => Value::Vector(Vector::new(vector_values(&v).unwrap_or_default())?),
+        (v, _) => Value::HalfVec(HalfVec::from_f32(&vector_values(&v).unwrap_or_default())?),
+    };
+    vecs::check_expected(expected, dim)?;
+    Ok(out)
 }
 
 fn parse_moment(s: &str, t: DataType) -> Result<Value> {
@@ -725,6 +854,13 @@ pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
     );
     // jsonb → liczba lub wartość logiczna tylko jawnie (PostgreSQL 11+)
     let from_jsonb = from == DataType::Jsonb && explicit && (to.is_number() || to == DataType::Boolean);
+    // vector ↔ halfvec ↔ sparsevec (niejawnie w stronę halfvec i sparsevec, przy przypisaniu z powrotem – jak w pgvector)
+    let vectors = from.is_vector() && to.is_vector();
+    // bit ↔ bit varying; liczby całkowite ↔ bit tylko jawnie
+    let bit_family = from.is_bits() && to.is_bits();
+    let bit_int = explicit
+        && ((matches!(from, DataType::Integer | DataType::BigInt) && to == DataType::Bit(to.bit_len()))
+            || (from.is_bits() && matches!(to, DataType::Integer | DataType::BigInt)));
     from.general() == to.general()
         || moments
         || to.is_string()
@@ -732,6 +868,9 @@ pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
         || (json(from) && json(to))
         || from_jsonb
         || interval
+        || vectors
+        || bit_family
+        || bit_int
         || (explicit && (from.is_string() || int4_bool))
 }
 
@@ -771,6 +910,14 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
         (Value::Interval(v), DataType::Interval(fields, p)) => Ok(Value::Interval(v.fit(fields, p)?)),
         (Value::Interval(v), t @ DataType::Time(_)) => fit(Value::Time(v.to_time()), t),
         (Value::Time(us), DataType::Interval(fields, p)) => Ok(Value::Interval(Interval::new(0, 0, us).fit(fields, p)?)),
+        (v @ (Value::Vector(_) | Value::HalfVec(_) | Value::SparseVec(_)), t) if t.is_vector() => cast_vector(v, t),
+        (Value::Bit(b), t) if t.is_bits() => fit_bits(b, t, explicit).map(Value::Bit),
+        (Value::Bit(b), DataType::Integer) => Ok(Value::Integer(b.to_int(32, "integer")? as i32)),
+        (Value::Bit(b), DataType::BigInt) => Ok(Value::BigInt(b.to_int(64, "bigint")?)),
+        (v @ (Value::Integer(_) | Value::BigInt(_)), DataType::Bit(n)) => {
+            let width = if matches!(v, Value::Integer(_)) { 32 } else { 64 };
+            Ok(Value::Bit(BitString::from_int(v.as_i64().unwrap_or_default(), n.map_or(width, |n| n as usize))))
+        }
         (Value::Integer(n), DataType::Boolean) => Ok(Value::Boolean(n != 0)),
         (Value::Boolean(b), DataType::Integer) => Ok(Value::Integer(b.into())),
         (Value::Real(r), t) if t.is_int() => cast(Value::Double(r.into()), t, explicit),

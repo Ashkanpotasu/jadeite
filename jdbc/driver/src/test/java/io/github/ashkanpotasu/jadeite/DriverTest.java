@@ -406,6 +406,72 @@ class DriverTest {
     }
 
     @Test
+    void vectorsAndBits() throws SQLException {
+        try (Connection c = open()) {
+            exec(c, "CREATE TABLE emb (id INT PRIMARY KEY, v VECTOR(3), h HALFVEC(3), s SPARSEVEC(5), b BIT(4), vb VARBIT)");
+            // float[] to vector (jak PGvector z pgvector-java); do halfvec i sparsevec przez rzutowanie przy przypisaniu
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO emb VALUES (?, ?, ?, ?::sparsevec, ?::bit(4), ?::varbit)")) {
+                p.setInt(1, 1);
+                p.setObject(2, new float[] {1, 2.5f, -3});
+                p.setObject(3, new float[] {0.5f, 0, 1});
+                p.setString(4, "{1:1,5:2}/5");
+                p.setString(5, "1010");
+                p.setString(6, "1");
+                p.executeUpdate();
+                p.setInt(1, 2);
+                p.setObject(2, new float[] {0, 0, 1});
+                for (int i = 3; i <= 6; i++) {
+                    p.setNull(i, Types.OTHER);
+                }
+                p.executeUpdate();
+                p.setInt(1, 3);
+                p.setObject(2, new float[] {1, 2});
+                assertEquals("22000", assertThrows(SQLException.class, p::executeUpdate).getSQLState());
+            }
+            try (PreparedStatement p = c.prepareStatement("SELECT id, v <-> ? FROM emb ORDER BY v <-> ? LIMIT 1")) {
+                p.setObject(1, new float[] {0, 0, 1});
+                p.setObject(2, new float[] {0, 0, 1});
+                try (ResultSet rs = p.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals(2, rs.getInt(1));
+                    assertEquals(0.0, rs.getDouble(2));
+                }
+            }
+            try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT v, h, s, b, vb FROM emb ORDER BY id")) {
+                assertTrue(rs.next());
+                assertEquals("[1,2.5,-3]", rs.getString(1));
+                assertEquals("[1,2.5,-3]", rs.getObject(1));
+                assertArrayEquals(new float[] {1, 2.5f, -3}, rs.getObject(1, float[].class));
+                assertArrayEquals(new float[] {0.5f, 0, 1}, rs.getObject(2, float[].class));
+                assertEquals("{1:1,5:2}/5", rs.getString(3));
+                assertArrayEquals(new float[] {1, 0, 0, 0, 2}, rs.getObject(3, float[].class));
+                assertEquals("1010", rs.getString(4));
+                assertEquals("1", rs.getString(5));
+                ResultSetMetaData md = rs.getMetaData();
+                assertEquals(Types.OTHER, md.getColumnType(1));
+                assertEquals("vector", md.getColumnTypeName(1));
+                assertEquals("halfvec", md.getColumnTypeName(2));
+                assertEquals("sparsevec", md.getColumnTypeName(3));
+                assertEquals(Types.BIT, md.getColumnType(4));
+                assertEquals("bit", md.getColumnTypeName(4));
+                assertEquals(4, md.getPrecision(4));
+                assertEquals("varbit", md.getColumnTypeName(5));
+                assertTrue(rs.next());
+                assertNull(rs.getObject(2, float[].class));
+                assertNull(rs.getString(4));
+                assertFalse(rs.next());
+            }
+            try (ResultSet rs = c.getMetaData().getColumns(null, null, "emb", "%")) {
+                StringBuilder types = new StringBuilder();
+                while (rs.next()) {
+                    types.append(rs.getString("TYPE_NAME")).append('|').append(rs.getInt("DATA_TYPE")).append(' ');
+                }
+                assertEquals("int4|4 vector|1111 halfvec|1111 sparsevec|1111 bit|-7 varbit|1111 ", types.toString());
+            }
+        }
+    }
+
+    @Test
     void intervalsAsTextDurationAndPeriod() throws SQLException {
         try (Connection c = open()) {
             exec(c, "CREATE TABLE iv (id INT PRIMARY KEY, d INTERVAL, s INTERVAL SECOND(3))");

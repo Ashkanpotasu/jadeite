@@ -27,6 +27,7 @@ import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.StringJoiner;
 import java.util.UUID;
 
 /**
@@ -41,9 +42,9 @@ final class Wire {
     // rodzaje kolumn (typy SQL) – kolejność jak w ffi/src/wire.rs
     static final int BOOLEAN = 0, SMALLINT = 1, INTEGER = 2, BIGINT = 3, DOUBLE = 4, TEXT = 5, VARCHAR = 6, BYTEA = 7,
             NUMERIC = 8, DATE = 9, TIME = 10, TIMESTAMP = 11, TIMESTAMPTZ = 12, UUID_TYPE = 13, JSON = 14, JSONB = 15, REAL = 16,
-            CHAR = 17, INTERVAL = 18, TSVECTOR = 19, TSQUERY = 20;
+            CHAR = 17, INTERVAL = 18, TSVECTOR = 19, TSQUERY = 20, VECTOR = 21, HALFVEC = 22, SPARSEVEC = 23, BIT = 24, VARBIT = 25;
 
-    /** Kolumna wyniku. {@code length} – limit VARCHAR i CHAR (0 = brak), {@code precision}/{@code scale} – NUMERIC (-1 = brak), czasy: cyfry ułamka. */
+    /** Kolumna wyniku. {@code length} – limit VARCHAR i CHAR, wymiar wektora, długość ciągu bitów (0 = brak), {@code precision}/{@code scale} – NUMERIC (-1 = brak), czasy: cyfry ułamka. */
     record Column(String name, int kind, int length, int precision, int scale) {}
 
     /**
@@ -158,6 +159,7 @@ final class Wire {
                 case String s -> u8(6).str(s);
                 case Character c -> u8(6).str(c.toString());
                 case byte[] b -> u8(7).bytes(b);
+                case float[] f -> u8(21).str(vectorText(f)); // vector, jak PGvector z pgvector-java
                 case UUID u -> u8(13).u64(Long.reverseBytes(u.getMostSignificantBits())).u64(Long.reverseBytes(u.getLeastSignificantBits()));
                 case LocalDate d -> u8(9).u32(epochDay(d));
                 case java.sql.Date d -> u8(9).u32(epochDay(d.toLocalDate()));
@@ -260,7 +262,7 @@ final class Wire {
             String name = readString();
             int kind = readByte();
             return switch (kind) {
-                case VARCHAR, CHAR -> new Column(name, kind, b.getInt(), -1, -1);
+                case VARCHAR, CHAR, VECTOR, HALFVEC, SPARSEVEC, BIT, VARBIT -> new Column(name, kind, b.getInt(), -1, -1);
                 case NUMERIC -> {
                     int p = b.getShort() & 0xffff, s = b.getShort() & 0xffff;
                     yield p == 0xffff ? new Column(name, kind, 0, -1, -1) : new Column(name, kind, 0, p, s);
@@ -284,7 +286,8 @@ final class Wire {
                 case 3 -> b.getInt();
                 case 4 -> b.getLong();
                 case 5 -> b.getDouble();
-                case 6, 14, 15, 19, 20 -> readString(); // json, jsonb, tsvector, tsquery: tekst jak getValue() w PGobject
+                // json, jsonb, tsvector, tsquery, wektory, bity: tekst jak getValue() w PGobject
+                case 6, 14, 15, 19, 20, 21, 22, 23, 24 -> readString();
                 case 7 -> readBytes();
                 case 8 -> new BigDecimal(readString());
                 case 9 -> LocalDate.ofEpochDay(b.getInt());
@@ -351,6 +354,46 @@ final class Wire {
     }
 
     // ---- tekst jak w PostgreSQL (getString) ----
+
+    /** {@code float[]} w zapisie pgvector: {@code [1,2.5]}. */
+    static String vectorText(float[] f) {
+        StringJoiner j = new StringJoiner(",", "[", "]");
+        for (float x : f) {
+            j.add(floatText(x));
+        }
+        return j.toString();
+    }
+
+    /** Tekst {@code vector}, {@code halfvec} ({@code [1,2]}) albo {@code sparsevec} ({@code {1:1,3:2}/5}) jako {@code float[]}. */
+    static float[] parseVector(String s) throws SQLException {
+        try {
+            s = s.strip();
+            if (s.startsWith("[") && s.endsWith("]")) {
+                String body = s.substring(1, s.length() - 1).strip();
+                String[] parts = body.isEmpty() ? new String[0] : body.split(",");
+                float[] out = new float[parts.length];
+                for (int i = 0; i < parts.length; i++) {
+                    out[i] = Float.parseFloat(parts[i].strip());
+                }
+                return out;
+            }
+            int slash = s.lastIndexOf('/');
+            if (s.startsWith("{") && slash > 0 && s.charAt(slash - 1) == '}') {
+                float[] out = new float[Integer.parseInt(s.substring(slash + 1).strip())];
+                String body = s.substring(1, slash - 1).strip();
+                if (!body.isEmpty()) {
+                    for (String e : body.split(",")) {
+                        int colon = e.indexOf(':');
+                        out[Integer.parseInt(e.substring(0, colon).strip()) - 1] = Float.parseFloat(e.substring(colon + 1).strip());
+                    }
+                }
+                return out;
+            }
+        } catch (RuntimeException e) {
+            throw new SQLDataException("cannot convert \"" + s + "\" to float[]", "22P02", e);
+        }
+        throw new SQLDataException("cannot convert \"" + s + "\" to float[]", "22P02");
+    }
 
     static String text(Object v) {
         return switch (v) {

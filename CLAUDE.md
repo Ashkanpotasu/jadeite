@@ -150,7 +150,17 @@ czas i awarie – jak TigerBeetle).
      (zmiany obsługi apostrofów nas nie dotyczą: tokenizer, jak w PostgreSQL, dzieli słowa na apostrofie). Druga świadoma różnica: `polish` ma **własną listę stop-słów**
      (`stop/polish.stop`, napisana przez nas, bez cudzej licencji: przyimki, spójniki, zaimki, partykuły, formy „być”; bez słów treściowych
      jak „pan”, „rok”, „zł”), wpisy w `fts.differences`. Stemmer nie usuwa przedrostka `naj-` (jak Snowball).
-   - **8d**: wektory jak pgvector (`vector(n)`, `<->`, `<=>`, `<#>`, indeks HNSW).
+   - **8d**: wektory jak pgvector. Decyzje właściciela (grudzień 2026): **pełny pgvector** – `vector` (f32), `halfvec` (f16), `sparsevec`
+     i `bit`/`bit varying` (typ z PostgreSQL, pgvector dodaje odległości Hamminga `<~>` i Jaccarda `<%>`); indeks **HNSW jak w pgvector**
+     (wynik przybliżony, `m` i `ef_construction` w `WITH (...)`, `SET hnsw.ef_search`, z WHERE szukanie dalej jak `iterative_scan`
+     w pgvector 0.8 – potrzebny prosty `SET`); graf HNSW na **własnych stronach** (nowy typ strony, nie wpisy w B+drzewie – szybciej;
+     zapis i tak przez pager, więc WAL, MVCC, szyfrowanie i kopia zapasowa bez zmian); **test zgodności z pgvector** w CI (zadanie
+     `postgres` doinstaluje `postgresql-19-pgvector`, wyniki w `tests/data/postgres/vector.expected`; HNSW poza testem – przybliżony).
+     Kopiujemy zachowanie pgvector (licencja PostgreSQL), nie kod. Kroki: **8d1** typy, operatory, funkcje, agregaty (format 15),
+     **8d2** `SET` + indeks HNSW (format 16).
+     Stan (grudzień 2026): ✅ 8d1 gotowe – `vector.sql` (~200 wyrażeń) czeka na pierwszy `vector.expected` z CI (zadanie `postgres`
+     instaluje `postgresql-19-pgvector` i robi `CREATE EXTENSION vector` w bazie testowej – w Jadeite typy wektorowe są zawsze, więc
+     wzorcem jest PostgreSQL z pgvector także dla `'..' <-> '..'` bez typów: 42725, nie `tsquery`). Zostaje 8d2.
    - **8e**: PITR – archiwum WAL + czas commitu w ramkach (WAL w wersji 2).
 9. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
    (Arc + blokada odczytu cache + hash na każdą stronę), get 64 KiB ~4× wolniejszy (16 → 3,5 GiB/s,
@@ -161,7 +171,7 @@ czas i awarie – jak TigerBeetle).
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–7, 8a, 8b, 8c1, 8c2, 9a, 9b, 9b+, 9d, 9e)
+## Stan obecny (fazy 1–7, 8a, 8b, 8c1, 8c2, 8d1, 9a, 9b, 9b+, 9d, 9e)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 
@@ -195,6 +205,9 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/tsfn.rs` | Wiązanie i wykonanie funkcji i operatorów pełnego tekstu (`Bound::Ts(Box<TsCall>)`): `@@`, `\|\|`, `&&`, `!!`, `<->`, `setweight`, `strip`, `length`, `numnode`, `querytree`, `ts_delete`, `ts_filter`, `array_to_tsvector`, ranking, `ts_headline` |
 | `src/sql/tsheadline.rs` | `ts_headline`: opcje, wybór fragmentów (pokrycia jak w PostgreSQL), zaznaczanie |
 | `src/sql/gin.rs` | Indeks GIN (8c2): klasy operatorów (`Ops`), termy z wartości (`terms`, `entries` → wpisy `[term][klucz wiersza]`), plany zapytań (`Plan`: `Term`/`Prefix`/`And`/`Or`/`All` z `@@`, `@>`, `?`, `?\|`, `?&`), szacowanie i zbieranie kluczy wierszy (`estimate`, `fetch`) |
+| `src/sql/vector.rs` | `Vector` (f32), `HalfVec` (f16), `SparseVec` (8d1): tekst jak w pgvector (parser jak `strtof`, błędy jak w pgvector), postać w wierszu i klucz indeksu (format 15), porównanie jak w pgvector, jądra odległości (`dense`, `sparse`: suma w f32 po kolei, jak pgvector bez SIMD), `f16` ↔ `f32` |
+| `src/sql/bits.rs` | `BitString` – `bit(n)` i `bit varying(n)` jak w PostgreSQL (tekst `B'..'`/`X'..'`, `&`, `\|`, `#`, przesunięcia, rzutowania z liczb i na liczby), odległości Hamminga i Jaccarda z pgvector |
+| `src/sql/vecfn.rs` | Wiązanie i wykonanie operatorów i funkcji wektorów i bitów (`Bound::Vec(Box<VecCall>)`): wybór wariantu jak w PostgreSQL z pgvector (`resolve`: rzutowania niejawne tylko `vector` → `halfvec` → `sparsevec`, najwięcej dokładnych trafień, remis → 42725), odległości, `+ - * \|\|`, `l2_normalize`, `subvector`, `binary_quantize`, `ARRAY[...]::vector` (`from_array`), agregaty `avg`/`sum` |
 | `src/sql/interval.rs` | `Interval` (miesiące, dni, mikrosekundy jak w PostgreSQL), `IntervalFields`: parsowanie (styl PostgreSQL, słowa, `HH:MM:SS`, ISO 8601), tekst, obcinanie do pól i precyzji, działania z datami (`add_to_timestamp`, `between`, `age`) |
 | `src/sql/datetime.rs` | Daty i czas: kalendarz, parsowanie ISO, zapis tekstowy (zawsze UTC) |
 | `src/sql/expr.rs` | `Binder` (nazwy i typy → `Bound`), funkcje, agregaty, `Session` (dostęp do katalogu), `Subquery`, `eval` (NULL trójwartościowy, LIKE) |
@@ -210,10 +223,10 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–14 (7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN) |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–15 (7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
-| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst) |
+| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`) |
 | `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie; rejestr otwartych baz (jedno `Db` na plik w procesie) |
 | `ffi/src/wire.rs` | Format wymiany z Javą: wartości, typy kolumn, błędy, ustawienia (to samo w `Wire.java`) |
 | `jdbc/…/Native.java` | Ładowanie biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`), wywołania FFM, kontrola wersji protokołu |
@@ -285,7 +298,7 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 14; wersje 3–13 otwierają się bez konwersji)
+### Format pliku (wersja formatu 15; wersje 3–14 otwierają się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5`). Liczby w little-endian.
@@ -341,6 +354,15 @@ każdą parę (term, wiersz): klucz `[term][klucz wiersza]`, wartość pusta. Te
 w tablicy / napis na górze dokumentu, `7` napis będący wartością w obiekcie (oba: bajty z `00` → `00 FF`, zakończone `00 00`, obcięte do
 200 B), `3` null, `4` false, `5` true, `6` liczba (`Numeric::push_key`, `1.0` = `1`), `8` (`jsonb_path_ops`) skrót FNV-1a 64 ścieżki kluczy
 i wartości (8 B; tablice nie dodają nic do ścieżki). Wartość bez termów (pusty `tsvector`, `{}`) nie ma wpisów. Numer 14 przy CREATE INDEX.
+Wersja 15 dodała typy `vector` (kod 22 w katalogu), `halfvec` (23), `sparsevec` (24), `bit` (25) i `bit varying` (26); pole długości = wymiar
+albo liczba bitów (0 = bez). W wierszu `[długość varint][postać]`: `vector` `[wymiar varint][f32 LE…]`, `halfvec` `[wymiar varint][f16 LE…]`,
+`sparsevec` `[wymiar varint][nnz varint][numery u32 LE od 0, rosnąco][wartości f32 LE ≠ 0]`, bity `[liczba bitów varint][bajty]` (od
+najstarszego bitu, nieużyte bity zerowe). Klucz: `vector`/`halfvec` – każdy element `[1][liczba: 4 B / 2 B jak klucz `real`]`, koniec `[0]`;
+`sparsevec` – jak gęsty z zerami: ujemny `[1][numer BE][liczba]`, dodatni `[3][!numer BE][liczba]`, koniec `[1][wymiar BE][0 0 0 0]`;
+bity – bajty z `00` → `00 FF`, `00 00`, liczba bitów u32 BE. Kolejność kluczy = kolejność pgvector (elementy po kolei, potem wymiar) i
+PostgreSQL (`bitcmp`). Klucze wektorów gubią `-0`, więc kolumna wektorowa w kluczu głównym jest też w wierszu; klucz bitów odtwarza wartość
+(też jest w wierszu – `key_is_lossless` traktuje bity ostrożnie). Odczyt sprawdza wszystko (wymiary, NaN, nieskończoność, kolejność numerów,
+zera, nieużyte bity) i zwraca `Corruption`. Numer 15 przy CREATE/ALTER, jak przy wersji 9.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -689,6 +711,10 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   i indeksy na `to_tsvector(...)` przestają pasować do nowych zapytań (w PostgreSQL to samo dzieje się przy wersji głównej – zalecany REINDEX).
   Dlatego wersja jest przypięta dokładnie (`=1.1.0`). Właściciel chce najnowszego Snowball, więc nową wersję bierzemy, ale świadomie: przed
   pierwszym wydaniem bez ograniczeń, po nim – w wersji głównej Jadeite, z testem zgodności (nowe `.differences`) i informacją o REINDEX.
+- Wektory (8d1): bez indeksu HNSW (8d2) i IVFFlat – najbliżsi sąsiedzi pełnym skanem z sortowaniem z LIMIT; `avg`/`sum` wektorów
+  w oknie z ruchomym początkiem liczone od nowa (suma w f32 zależy od kolejności, `is_double`); brak typu tablicowego, więc nie ma
+  `vector::real[]` i funkcji zwracających tablice; `halfvec` z tablicy `double precision` idzie przez `real` (podwójne zaokrąglenie
+  w skrajnych przypadkach). Ciągi bitów: brak `substring`, `overlay` i `position`.
 - JSON: brak `jsonpath`, `json_agg`/`json_object_agg`,
   `ORDER BY` w agregacie, `jsonb - text[]`, `jsonb_set_lax`, `jsonb_path_*`; ścieżki tylko jako literał.
 - Indeksy: bez `DESC`, `NULLS`, `COLLATE`, `INCLUDE`, `CONCURRENTLY`; implikacja dla indeksów częściowych tylko prosta
@@ -935,6 +961,15 @@ Tabela 100 tys. dokumentów `tsvector` po 10 słów ze słownika 10 tys. (każde
 | `v @@ 'słowo'` przez GIN, ~100 trafień (zapytania/s) | ~9 700 |
 | `v @@ 'a & b'` przez GIN (zapytania/s) | ~47 000 |
 | INSERT z indeksem GIN, 4 słowa (1 tx) | ~72 000 |
+
+Dwudziesta czwarta sesja – 8d1, wektory i bity (mediana z 5, na przemian z 8c2): bez regresji (−4,4…+5,5%; najgorsze WITH RECURSIVE −4,4%,
+ścieżka rekurencji nietknięta – ta operacja skacze między kompilacjami, por. sesja 19). `Value` 32 B, `Bound` 40 B bez zmian (nowy wariant
+`Bound::Vec` w `Box`), `Accumulator` bez nowych pól (stan `avg` wektora w `best` jako `f64` LE). 100 tys. wektorów `vector(128)`:
+
+| Operacja SQL | 8d1 |
+|---|---|
+| INSERT `vector(128)` z parametru (1 tx) | ~460 000 |
+| `ORDER BY v <-> $1 LIMIT 10` pełnym skanem (wiersze/s) | ~2 490 000 (~25 zapytań/s na 100 tys.) |
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

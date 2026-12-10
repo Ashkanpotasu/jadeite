@@ -11,6 +11,7 @@
 //! 14 json napis | 15 jsonb napis | 16 real f32 | 17 char napis (dopełniony spacjami)
 //! 18 interval [miesiące i32][dni i32][mikrosekundy i64] – od Rusta do Javy jeszcze tekst jak w PostgreSQL (napis)
 //! 19 tsvector napis | 20 tsquery napis (tekst jak w PostgreSQL)
+//! 21 vector napis | 22 halfvec napis | 23 sparsevec napis (tekst jak w pgvector) | 24 bit napis (`0` i `1`)
 //! ```
 //! Typ kolumny: bajt rodzaju + parametry.
 //! ```text
@@ -18,10 +19,14 @@
 //! 7 bytea | 8 numeric [precyzja u16][skala u16] (0xFFFF = bez) | 9 date | 10 time [u8 cyfry ułamka]
 //! 11 timestamp [u8] | 12 timestamptz [u8] | 13 uuid | 14 json | 15 jsonb | 16 real | 17 char [n u32, 0 = bez limitu]
 //! 18 interval [u8 cyfry ułamka, 0xFF = bez][pola napis, np. "day to second", pusty = wszystkie]
-//! 19 tsvector | 20 tsquery
+//! 19 tsvector | 20 tsquery | 21 vector [wymiar u32, 0 = bez] | 22 halfvec [u32] | 23 sparsevec [u32]
+//! 24 bit [długość u32, 0 = bez] | 25 bit varying [u32]
 //! ```
 
-use jadeite::{ColumnInfo, DataType, Error, Interval, Json, Jsonb, Numeric, SqlError, TsQuery, TsVector, Value};
+use jadeite::{
+    BitString, ColumnInfo, DataType, Error, HalfVec, Interval, Json, Jsonb, Numeric, SparseVec, SqlError, TsQuery, TsVector, Value,
+    Vector,
+};
 
 /// Błąd SQL zbudowany poza rdzeniem.
 pub fn sql_error(code: &'static str, message: impl Into<String>) -> Error {
@@ -159,6 +164,22 @@ impl Out {
                 self.u8(20);
                 self.str(&q.to_string());
             }
+            Value::Vector(v) => {
+                self.u8(21);
+                self.str(&v.to_string());
+            }
+            Value::HalfVec(v) => {
+                self.u8(22);
+                self.str(&v.to_string());
+            }
+            Value::SparseVec(v) => {
+                self.u8(23);
+                self.str(&v.to_string());
+            }
+            Value::Bit(b) => {
+                self.u8(24);
+                self.str(&b.to_string());
+            }
             // typ dodany w rdzeniu później, a jeszcze nie tutaj – jako tekst
             other => {
                 self.u8(6);
@@ -215,6 +236,16 @@ impl Out {
             }
             DataType::TsVector => self.u8(19),
             DataType::TsQuery => self.u8(20),
+            DataType::Vector(n) | DataType::HalfVec(n) | DataType::SparseVec(n) | DataType::Bit(n) | DataType::VarBit(n) => {
+                self.u8(match c.data_type {
+                    DataType::Vector(_) => 21,
+                    DataType::HalfVec(_) => 22,
+                    DataType::SparseVec(_) => 23,
+                    DataType::Bit(_) => 24,
+                    _ => 25,
+                });
+                self.u32(n.unwrap_or(0));
+            }
             _ => self.u8(5),
         }
     }
@@ -314,6 +345,10 @@ impl<'a> In<'a> {
             }
             19 => Value::TsVector(TsVector::parse(self.str()?)?),
             20 => Value::TsQuery(TsQuery::parse(self.str()?)?),
+            21 => Value::Vector(Vector::parse(self.str()?, None)?),
+            22 => Value::HalfVec(HalfVec::parse(self.str()?, None)?),
+            23 => Value::SparseVec(SparseVec::parse(self.str()?, None)?),
+            24 => Value::Bit(BitString::parse(self.str()?)?),
             t => return Err(protocol(&format!("unknown value type {t}"))),
         })
     }

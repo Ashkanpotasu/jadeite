@@ -14,6 +14,7 @@ use super::interval::Interval;
 use super::codec::{decode_row, push_nullable};
 use super::json::{self, Tree};
 use super::jsonfn;
+use super::vecfn;
 use super::expr::{AggKind, Aggregate, Bound, RunSubquery, Subqueries, Subquery, SubqueryKind, eval, eval_bool, quantified};
 use super::numeric::Numeric;
 use super::plan::{GroupPlan, Join, Node, NodeKind, SelectPlan, SortKey};
@@ -835,6 +836,11 @@ impl Accumulator {
                 (_, Some(n)) => self.int += i128::from(n),
                 (Value::Numeric(n), _) => self.exact = self.exact.add(n)?,
                 (Value::Interval(i), _) => self.best = Value::Interval(self.interval_sum().add(i)?),
+                // wektory: suma jak `+`, średnia w f64 (stan w `best`, opis w `vecfn`)
+                (Value::Vector(_) | Value::HalfVec(_), _) => match a.kind {
+                    AggKind::Sum(_) => vecfn::agg_sum(&mut self.best, &v)?,
+                    _ => vecfn::agg_avg_add(&mut self.best, &v)?,
+                },
                 // sum(real) dodaje jak PostgreSQL w f32 (wynik każdego dodawania zaokrąglony do f32)
                 (Value::Real(r), _) if a.kind == AggKind::Sum(DataType::Real) => {
                     let d = self.float + f64::from(*r);
@@ -898,6 +904,8 @@ impl Accumulator {
             AggKind::Sum(_) | AggKind::Avg(_) | AggKind::JsonbAgg | AggKind::JsonbObjectAgg if self.count == 0 => Value::Null,
             AggKind::JsonbAgg => jsonfn::agg_array(self.items.iter().map(|i| i.1.clone()).collect()),
             AggKind::JsonbObjectAgg => jsonfn::agg_object(self.items.clone()),
+            AggKind::Sum(DataType::Vector(_) | DataType::HalfVec(_)) => self.best.clone(),
+            AggKind::Avg(t @ (DataType::Vector(_) | DataType::HalfVec(_))) => vecfn::agg_avg_finish(&self.best, self.count, t)?,
             AggKind::Sum(DataType::Interval(..)) => Value::Interval(self.interval_sum()),
             AggKind::Avg(DataType::Interval(..)) => Value::Interval(self.interval_sum().div(self.count as f64)?),
             AggKind::Sum(DataType::Double) => Value::Double(self.float),

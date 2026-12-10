@@ -208,6 +208,8 @@ fn column_row(t: &Table, i: usize, c: &Column, identity: Option<super::ast::Sequ
     let (length, octets) = match c.ty {
         DataType::Varchar(Some(n)) | DataType::Char(Some(n)) => (Some(n), Some(n * 4)),
         DataType::Text | DataType::Varchar(None) | DataType::Char(None) => (None, Some(1 << 30)),
+        // jak w PostgreSQL: długość ciągu bitów w `character_maximum_length`, bez długości w bajtach
+        DataType::Bit(n) | DataType::VarBit(n) => (n, None),
         _ => (None, None),
     };
     let (precision, radix, scale) = match c.ty {
@@ -232,10 +234,15 @@ fn column_row(t: &Table, i: usize, c: &Column, identity: Option<super::ast::Sequ
         _ => Value::Null,
     };
     let mut row = full(&t.name).to_vec();
-    row.extend([text(&c.name), int(Some(i as u32 + 1)), default, yes(!c.not_null), text(c.ty.base_name())]);
+    // typy pgvector są w PostgreSQL typami rozszerzenia (w schemacie, w którym je zainstalowano – zwykle `public`)
+    let (data_type, udt_schema) = match c.ty.is_vector() {
+        true => ("USER-DEFINED", "public"),
+        false => (c.ty.base_name(), "pg_catalog"),
+    };
+    row.extend([text(&c.name), int(Some(i as u32 + 1)), default, yes(!c.not_null), text(data_type)]);
     row.extend([length, octets, precision, radix, scale, time].map(int));
     row.extend([interval_type, Value::Null]);
-    row.extend([text(CATALOG), text("pg_catalog"), text(c.ty.internal_name()), yes(c.identity.is_some())]);
+    row.extend([text(CATALOG), text(udt_schema), text(c.ty.internal_name()), yes(c.identity.is_some())]);
     row.push(match c.identity {
         None => Value::Null,
         Some(Identity::Always) => text("ALWAYS"),

@@ -64,12 +64,14 @@ jobs:
           sudo pg_dropcluster --stop 16 main
           sudo apt-get install -y postgresql-common
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-get install -y postgresql-19
+          sudo apt-get install -y postgresql-19 postgresql-19-pgvector
           sudo pg_ctlcluster 19 main start
           pg_isready --timeout=30
           sudo -u postgres createuser --superuser "$USER"
           createdb -T template0 -E UTF8 --locale=C.UTF-8 jd
-          psql -d jd -XAtc 'SELECT version()'
+          # wektory (8d): wzorcem jest pgvector – w Jadeite typy wektorowe są zawsze, więc rozszerzenie też
+          psql -d jd -Xqc 'CREATE EXTENSION vector'
+          psql -d jd -XAtc 'SELECT version()' -c "SELECT 'pgvector ' || extversion FROM pg_extension WHERE extname = 'vector'"
       - name: wyniki wzorcowe
         run: python3 scripts/pg-expected.py core/tests/data/postgres psql -d jd
       - uses: actions/upload-artifact@v7

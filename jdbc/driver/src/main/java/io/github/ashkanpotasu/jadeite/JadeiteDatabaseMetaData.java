@@ -34,7 +34,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
     private static String jdbcType(String udt) {
         return "CASE " + udt + " WHEN 'bool' THEN 16 WHEN 'int2' THEN 5 WHEN 'int4' THEN 4 WHEN 'int8' THEN -5"
                 + " WHEN 'float8' THEN 8 WHEN 'float4' THEN 7 WHEN 'text' THEN 12 WHEN 'varchar' THEN 12 WHEN 'bpchar' THEN 1"
-                + " WHEN 'bytea' THEN -2"
+                + " WHEN 'bytea' THEN -2 WHEN 'bit' THEN -7"
                 + " WHEN 'numeric' THEN 2 WHEN 'date' THEN 91 WHEN 'time' THEN 92 WHEN 'timestamp' THEN 93"
                 + " WHEN 'timestamptz' THEN 2014 ELSE 1111 END";
     }
@@ -43,7 +43,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
     private static final String COLUMNS = "SELECT NULL::text AS \"TABLE_CAT\", c.table_schema AS \"TABLE_SCHEM\","
             + " c.table_name AS \"TABLE_NAME\", c.column_name AS \"COLUMN_NAME\","
             + " " + jdbcType("c.udt_name") + " AS \"DATA_TYPE\", c.udt_name AS \"TYPE_NAME\","
-            + " CASE WHEN c.udt_name IN ('varchar', 'bpchar') THEN COALESCE(c.character_maximum_length, 2147483647)"
+            + " CASE WHEN c.udt_name IN ('varchar', 'bpchar', 'bit', 'varbit') THEN COALESCE(c.character_maximum_length, 2147483647)"
             + "  WHEN c.udt_name = 'numeric' THEN COALESCE(c.numeric_precision, 1000) WHEN c.udt_name = 'int2' THEN 5"
             + "  WHEN c.udt_name = 'int4' THEN 10 WHEN c.udt_name = 'int8' THEN 19 WHEN c.udt_name = 'float8' THEN 17"
             + "  WHEN c.udt_name = 'float4' THEN 8 WHEN c.udt_name = 'bool' THEN 1 WHEN c.udt_name = 'date' THEN 13"
@@ -312,6 +312,11 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             {"interval", "1111", "49", "'", "'", "precision", "f", "t", "0", "6"},
             {"tsvector", "1111", "2147483647", "'", "'", null, "t", "t", "0", "0"},
             {"tsquery", "1111", "2147483647", "'", "'", null, "t", "t", "0", "0"},
+            {"bit", "-7", "83886080", "'", "'", "length", "f", "t", "0", "0"},
+            {"varbit", "1111", "83886080", "'", "'", "max length", "f", "t", "0", "0"},
+            {"vector", "1111", "16000", "'", "'", "dimensions", "f", "t", "0", "0"},
+            {"halfvec", "1111", "16000", "'", "'", "dimensions", "f", "t", "0", "0"},
+            {"sparsevec", "1111", "1000000000", "'", "'", "dimensions", "f", "t", "0", "0"},
         };
         StringJoiner values = new StringJoiner(", ");
         List<String> params = new ArrayList<>();

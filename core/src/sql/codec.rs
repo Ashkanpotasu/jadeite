@@ -41,7 +41,9 @@ use super::expr::{eval, eval_bool};
 use super::interval::Interval;
 use super::json::{self, Json, Jsonb};
 use super::numeric::Numeric;
+use super::bits::BitString;
 use super::tsearch::{TsQuery, TsVector};
+use super::vector::{HalfVec, SparseVec, Vector};
 use super::types::{DataType, Value, int_value};
 use crate::error::{Error, Result};
 
@@ -52,6 +54,9 @@ const REAL_SIGN: u32 = 1 << 31;
 /// `char(n)` traci spacje na końcu).
 pub fn key_is_lossless(t: DataType) -> bool {
     !matches!(t, DataType::Double | DataType::Real | DataType::Char(_) | DataType::Numeric(_) | DataType::Jsonb | DataType::Interval(..))
+        // wektory (`-0` = `0`) i bity: klucz tylko pomijamy przy odczycie, wartość jest w wierszu
+        && !t.is_vector()
+        && !t.is_bits()
 }
 
 /// Dopisuje do klucza jedną wartość (nie NULL).
@@ -90,6 +95,10 @@ pub fn push_key(out: &mut Vec<u8>, v: &Value) {
         Value::Interval(i) => out.extend((i.span() as u128 ^ 1 << 127).to_be_bytes()),
         Value::TsVector(t) => t.encode(out),
         Value::TsQuery(q) => q.encode(out),
+        Value::Vector(v) => v.push_key(out),
+        Value::HalfVec(v) => v.push_key(out),
+        Value::SparseVec(v) => v.push_key(out),
+        Value::Bit(b) => b.push_key(out),
         // `json` nie ma równości – binder nie dopuści go do kluczy; tu tylko bez paniki
         Value::Json(j) => {
             out.extend(j.as_str().bytes().filter(|&b| b != 0));
@@ -296,6 +305,18 @@ pub fn encode_row(table: &Table, row: &[Value]) -> Vec<u8> {
                 put_varint(&mut out, b.len() as u64);
                 out.extend(b);
             }
+            Value::Vector(_) | Value::HalfVec(_) | Value::SparseVec(_) | Value::Bit(_) => {
+                let mut b = Vec::new();
+                match &row[c] {
+                    Value::Vector(x) => x.encode(&mut b),
+                    Value::HalfVec(x) => x.encode(&mut b),
+                    Value::SparseVec(x) => x.encode(&mut b),
+                    Value::Bit(x) => x.encode(&mut b),
+                    _ => unreachable!("vector or bit value"),
+                }
+                put_varint(&mut out, b.len() as u64);
+                out.extend(b);
+            }
             v => put_varint(&mut out, zigzag(integer(v))),
         }
     }
@@ -406,6 +427,34 @@ impl<'a> Reader<'a> {
             }
             DataType::TsVector => TsVector::decode(self).map(Value::TsVector).ok_or_else(corrupt),
             DataType::TsQuery => TsQuery::decode(self).map(Value::TsQuery).ok_or_else(corrupt),
+            // pełna wartość jest w wierszu (`key_is_lossless`); tu tylko przeskakujemy
+            DataType::Vector(_) | DataType::HalfVec(_) => {
+                let width = if matches!(t, DataType::Vector(_)) { 4 } else { 2 };
+                while self.bool()? {
+                    self.bytes(width)?;
+                }
+                Ok(Value::Null)
+            }
+            DataType::SparseVec(_) => {
+                loop {
+                    let e = self.bytes(9)?;
+                    if e[0] == 1 && e[5..] == [0; 4] {
+                        return Ok(Value::Null);
+                    }
+                }
+            }
+            DataType::Bit(_) | DataType::VarBit(_) => {
+                loop {
+                    self.until_zero()?;
+                    match self.u8()? {
+                        0 => break,
+                        0xFF => {}
+                        _ => return Err(corrupt()),
+                    }
+                }
+                self.bytes(4)?;
+                Ok(Value::Null)
+            }
             t if !t.is_string() && t != DataType::Bytea => {
                 from_integer((u64::from_be_bytes(self.array()?) ^ SIGN) as i64, t)
             }
@@ -468,6 +517,20 @@ impl<'a> Reader<'a> {
                 let v = match t {
                     DataType::TsVector => TsVector::decode(&mut inner).map(Value::TsVector),
                     _ => TsQuery::decode(&mut inner).map(Value::TsQuery),
+                };
+                match v {
+                    Some(v) if inner.0.is_empty() => Ok(v),
+                    _ => Err(corrupt()),
+                }
+            }
+            DataType::Vector(_) | DataType::HalfVec(_) | DataType::SparseVec(_) | DataType::Bit(_) | DataType::VarBit(_) => {
+                let n = self.len()?;
+                let mut inner = Reader(self.bytes(n)?);
+                let v = match t {
+                    DataType::Vector(_) => Vector::decode(&mut inner).map(Value::Vector),
+                    DataType::HalfVec(_) => HalfVec::decode(&mut inner).map(Value::HalfVec),
+                    DataType::SparseVec(_) => SparseVec::decode(&mut inner).map(Value::SparseVec),
+                    _ => BitString::decode(&mut inner).map(Value::Bit),
                 };
                 match v {
                     Some(v) if inner.0.is_empty() => Ok(v),

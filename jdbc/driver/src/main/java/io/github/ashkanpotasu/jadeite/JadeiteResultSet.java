@@ -676,6 +676,8 @@ final class JadeiteResultSet implements ResultSet {
                 case Wire.Interval iv -> iv.toPeriod();
                 default -> throw bad("interval", v);
             };
+        } else if (type == float[].class) {
+            out = Wire.parseVector(Wire.text(v));
         } else if (type == Object.class) {
             out = getObject(i);
         } else {

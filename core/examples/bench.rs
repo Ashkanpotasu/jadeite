@@ -381,6 +381,32 @@ fn main() -> jadeite::Result<()> {
     }
     tx.commit()?;
     rate("SQL INSERT z indeksem GIN (1 tx)", 10_000, t);
+    // wektory (8d1): 100 tys. × 128 wymiarów, najbliżsi sąsiedzi pełnym skanem (bez indeksu HNSW)
+    db.execute("CREATE TABLE emb (id INT PRIMARY KEY, v VECTOR(128))", &[])?;
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut vector = || {
+        let v: Vec<f32> = (0..128)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % 2000) as f32 / 1000.0 - 1.0
+            })
+            .collect();
+        jadeite::Value::Vector(jadeite::Vector::new(v).unwrap())
+    };
+    let t = Instant::now();
+    let mut tx = db.begin()?;
+    for i in 0..100_000i32 {
+        tx.execute("INSERT INTO emb VALUES ($1, $2)", &[i.into(), vector()])?;
+    }
+    tx.commit()?;
+    rate("SQL INSERT vector(128) (1 tx)", 100_000, t);
+    let t = Instant::now();
+    for _ in 0..20 {
+        assert_eq!(db.query("SELECT id FROM emb ORDER BY v <-> $1 LIMIT 10", &[vector()])?.count(), 10);
+    }
+    rate("SQL ORDER BY v <-> q LIMIT 10 (wiersze/s)", 20 * 100_000, t);
     drop(db);
     remove(&p);
 

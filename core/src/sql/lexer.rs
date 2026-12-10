@@ -10,6 +10,8 @@ pub enum Tok {
     Quoted(String),
     Number(String),
     String(String),
+    /// Stała bitowa `B'101'` / `X'1F'`: tekst z przedrostkiem `b`/`x` (tak czyta go `bit_in`).
+    BitString(String),
     /// `$1` → 1
     Param(usize),
     Op(&'static str),
@@ -28,7 +30,7 @@ pub struct Token {
 const OP_CHARS: &[u8] = b"+-*/<>=~!@#%^&|`?";
 const KNOWN_OPS: &[&str] = &[
     "+", "-", "*", "/", "%", "=", "<", ">", "<=", ">=", "<>", "!=", "||", "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|",
-    "?&", "#-", "@@", "&&", "<->", "!!", "&", "|", "#", "<<", ">>",
+    "?&", "#-", "@@", "&&", "<->", "!!", "&", "|", "#", "<<", ">>", "<#>", "<=>", "<+>", "<~>", "<%>", "~",
 ];
 const PUNCT: &[(u8, &str)] = &[(b'(', "("), (b')', ")"), (b',', ","), (b';', ";"), (b'.', "."), (b'[', "["), (b']', "]")];
 
@@ -121,6 +123,11 @@ impl Lexer<'_> {
         if matches!(c, b'e' | b'E') && self.peek(1) == b'\'' {
             self.i += 1;
             return self.string(pos, true);
+        }
+        if matches!(c, b'b' | b'B' | b'x' | b'X') && self.peek(1) == b'\'' {
+            self.i += 1;
+            let Tok::String(s) = self.string(pos, false)? else { unreachable!("string token") };
+            return Ok(Tok::BitString(format!("{}{s}", (c as char).to_ascii_lowercase())));
         }
         if is_word_start(c) {
             self.take_while(is_word);

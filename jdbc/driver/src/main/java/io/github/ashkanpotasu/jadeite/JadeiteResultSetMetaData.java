@@ -51,7 +51,8 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.TIME -> Types.TIME;
             case Wire.TIMESTAMP -> Types.TIMESTAMP;
             case Wire.TIMESTAMPTZ -> Types.TIMESTAMP_WITH_TIMEZONE;
-            default -> Types.OTHER; // uuid, json, jsonb, interval, tsvector, tsquery
+            case Wire.BIT -> Types.BIT; // jak sterownik PostgreSQL
+            default -> Types.OTHER; // uuid, json, jsonb, interval, tsvector, tsquery, wektory, bit varying
         };
     }
 
@@ -79,6 +80,11 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.INTERVAL -> "interval";
             case Wire.TSVECTOR -> "tsvector";
             case Wire.TSQUERY -> "tsquery";
+            case Wire.VECTOR -> "vector";
+            case Wire.HALFVEC -> "halfvec";
+            case Wire.SPARSEVEC -> "sparsevec";
+            case Wire.BIT -> "bit";
+            case Wire.VARBIT -> "varbit";
             default -> "unknown";
         };
     }
@@ -111,7 +117,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.BIGINT -> 19;
             case Wire.DOUBLE -> 17;
             case Wire.REAL -> 8;
-            case Wire.VARCHAR, Wire.CHAR -> c.length() > 0 ? c.length() : Integer.MAX_VALUE;
+            case Wire.VARCHAR, Wire.CHAR, Wire.BIT, Wire.VARBIT -> c.length() > 0 ? c.length() : Integer.MAX_VALUE;
             case Wire.NUMERIC -> Math.max(c.precision(), 0);
             case Wire.DATE -> 13;
             case Wire.TIME -> 8 + fraction(c);

@@ -1541,7 +1541,7 @@ fn older_file_is_upgraded_by_first_compressed_value() {
     db.reopen();
     db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
     db.db = None;
-    assert_eq!(version(&db.path), 14);
+    assert_eq!(version(&db.path), 15);
     db.reopen();
     assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
     db.check_integrity().unwrap();
@@ -3249,4 +3249,165 @@ fn random_gin_queries_match_plain_table() {
     }
     db.check_integrity().unwrap();
     assert!(by_index > 300, "{by_index}");
+}
+
+/// Wektory i ciągi bitów (8d1): kolumny, klucze, indeksy, najbliżsi sąsiedzi, agregaty, ponowne otwarcie.
+#[test]
+fn vectors_and_bits() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE item (id INT PRIMARY KEY, v VECTOR(3), h HALFVEC(3), s SPARSEVEC(5), b BIT(4), vb BIT VARYING(8), cat TEXT)",
+        "INSERT INTO item VALUES \
+           (1, '[1,0,0]', '[1,0,0]', '{1:1}/5', B'1000', B'1', 'a'), \
+           (2, '[0,1,0]', '[0,1,0]', '{2:1}/5', B'0100', B'10', 'a'), \
+           (3, '[1,1,0]', '[1,1,0]', '{1:1,2:1}/5', B'1100', B'110', 'b'), \
+           (4, '[3,4,0]', '[3,4,0]', '{1:3,2:4}/5', B'1110', NULL, 'b'), \
+           (5, NULL, NULL, NULL, NULL, NULL, 'c')",
+        "CREATE TABLE key (v VECTOR PRIMARY KEY, n INT)",
+        "INSERT INTO key VALUES ('[1,2]', 1), ('[1]', 2), ('[-0,5]', 3), ('[0.5,1,2]', 4)",
+        "CREATE INDEX item_v ON item (v)",
+        "CREATE UNIQUE INDEX item_s ON item (s)",
+        "CREATE INDEX item_vb ON item (vb)",
+    ]);
+    let cases = [
+        ("SELECT id FROM item ORDER BY v <-> '[1,1,1]', id LIMIT 3", "3; 1; 2"),
+        ("SELECT id, v <=> '[1,1,0]' FROM item WHERE id < 3 ORDER BY id", "1|0.29289321881345254; 2|0.29289321881345254"),
+        ("SELECT id FROM item ORDER BY h <#> '[1,1,0]' LIMIT 1", "4"),
+        ("SELECT id FROM item ORDER BY s <+> '{3:1}/5', id LIMIT 2", "1; 2"),
+        ("SELECT id FROM item ORDER BY b <~> B'1111', id", "4; 3; 1; 2; 5"),
+        ("SELECT id, round((vb <%> B'110')::numeric, 3) FROM item WHERE vb IS NOT NULL AND length(vb) = 3", "3|0.000"),
+        ("SELECT id FROM item WHERE v = '[3,4,0]'", "4"),
+        ("SELECT id FROM item WHERE s = '{1:1,2:1}/5'", "3"),
+        ("SELECT id FROM item WHERE vb = B'10'", "2"),
+        ("SELECT cat, avg(v), sum(h) FROM item GROUP BY cat ORDER BY cat", "a|[0.5,0.5,0]|[1,1,0]; b|[2,2.5,0]|[4,5,0]; c|NULL|NULL"),
+        ("SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM item WHERE id < 4 ORDER BY id",
+         "1|[1,0,0]; 2|[1,1,0]; 3|[1,2,0]"),
+        ("SELECT n FROM key ORDER BY v", "3; 4; 2; 1"),
+        ("SELECT v FROM key WHERE v = '[0,5]'", "[-0,5]"),
+        ("SELECT vector_dims(v), l2_normalize(v) FROM key WHERE n = 4", "3|[0.2182179,0.4364358,0.8728716]"),
+        ("SELECT binary_quantize(v) FROM item WHERE id = 3", "110"),
+        ("SELECT v::halfvec, h::sparsevec, s::vector FROM item WHERE id = 4", "[3,4,0]|{1:3,2:4}/3|[3,4,0,0,0]"),
+        ("SELECT b & B'0110', b || vb, ~b, b >> 1 FROM item WHERE id = 3", "0100|1100110|0011|0110"),
+        ("SELECT data_type, udt_name, character_maximum_length FROM information_schema.columns \
+          WHERE table_name = 'item' AND column_name IN ('v', 'b', 'vb') ORDER BY ordinal_position",
+         "USER-DEFINED|vector|NULL; bit|bit|4; bit varying|varbit|8"),
+    ];
+    check(&db, &cases);
+    for (sql, want) in [
+        ("INSERT INTO item (id, v) VALUES (9, '[1,2]')", "22000"),
+        ("INSERT INTO item (id, b) VALUES (9, B'1')", "22026"),
+        ("INSERT INTO item (id, vb) VALUES (9, B'111111111')", "22001"),
+        ("INSERT INTO item (id, s) VALUES (9, '{1:1}/5')", "23505"),
+        ("INSERT INTO item (id, h) VALUES (9, '[1,2,70000]')", "22003"),
+        ("CREATE TABLE bad (v VECTOR(0))", "22023"),
+        ("CREATE TABLE bad (v VECTOR(16001))", "22023"),
+        ("CREATE TABLE bad (b BIT(0))", "22023"),
+        ("SELECT v <-> h FROM item", "ok"),
+        ("SELECT v + s FROM item", "42883"),
+        ("SELECT l2_distance('[1]', '[2]')", "42725"),
+        ("SELECT v <-> '[1,2]' FROM item", "22000"),
+        ("SELECT b & vb FROM item", "22026"),
+        ("SELECT avg(v) FROM (VALUES ('[1]'::vector), ('[1,2]')) t(v)", "22000"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    db.reopen();
+    check(&db, &cases);
+    db.check_integrity().unwrap();
+}
+
+/// Kolejność, równość przez indeks i najbliżsi sąsiedzi na losowych danych porównane z modelem w pamięci.
+#[test]
+fn vectors_match_reference_model() {
+    use std::cmp::Ordering;
+    let mut db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, v VECTOR, s SPARSEVEC, b VARBIT)",
+        "CREATE INDEX t_v ON t (v)",
+        "CREATE INDEX t_s ON t (s)",
+        "CREATE INDEX t_b ON t (b)",
+    ]);
+    // kolejność pgvector: elementy po kolei, potem wymiar; bity: bajty wspólnej długości, potem długość
+    let cmp_vec = |a: &Vec<f32>, b: &Vec<f32>| {
+        a.iter().zip(b).map(|(x, y)| x.partial_cmp(y).unwrap()).find(|o| o.is_ne()).unwrap_or(a.len().cmp(&b.len()))
+    };
+    let cmp_bits = |a: &Vec<bool>, b: &Vec<bool>| {
+        let bytes = |v: &Vec<bool>| v.chunks(8).map(|c| c.iter().enumerate().fold(0u8, |x, (i, b)| x | (u8::from(*b) << (7 - i)))).collect::<Vec<_>>();
+        let (x, y) = (bytes(a), bytes(b));
+        let n = x.len().min(y.len());
+        x[..n].cmp(&y[..n]).then(a.len().cmp(&b.len()))
+    };
+    let text = |v: &Vec<f32>| format!("[{}]", v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
+    let bits = |v: &Vec<bool>| v.iter().map(|b| if *b { '1' } else { '0' }).collect::<String>();
+    let mut rng = Rng(0x05EE_D8D1);
+    type Entry = (Vec<f32>, Vec<bool>);
+    let mut model: std::collections::BTreeMap<i32, Entry> = Default::default();
+    for round in 0..300 {
+        let id = rng.below(60) as i32;
+        match rng.below(3) {
+            0 => {
+                db.execute("DELETE FROM t WHERE id = $1", &[id.into()]).unwrap();
+                model.remove(&id);
+            }
+            _ => {
+                let dim = 1 + rng.below(3) as usize;
+                let v: Vec<f32> = (0..dim).map(|_| rng.below(5) as f32 - 2.0).collect();
+                let b: Vec<bool> = (0..rng.below(11)).map(|_| rng.below(2) == 1).collect();
+                db.execute("DELETE FROM t WHERE id = $1", &[id.into()]).unwrap();
+                db.execute(
+                    "INSERT INTO t VALUES ($1, $2::text::vector, $2::text::vector::sparsevec, $3::text::varbit)",
+                    &[id.into(), text(&v).into(), bits(&b).into()],
+                )
+                .unwrap();
+                model.insert(id, (v, b));
+            }
+        }
+        if round % 25 != 0 {
+            continue;
+        }
+        let ids = |mut rows: Vec<(&i32, &Entry)>, f: &dyn Fn(&Entry, &Entry) -> Ordering| {
+            rows.sort_by(|a, b| f(a.1, b.1).then(a.0.cmp(b.0)));
+            rows.iter().map(|r| r.0.to_string()).collect::<Vec<_>>().join("; ")
+        };
+        let all: Vec<_> = model.iter().collect();
+        assert_eq!(show(&db, "SELECT id FROM t ORDER BY v, id"), ids(all.clone(), &|a, b| cmp_vec(&a.0, &b.0)));
+        assert_eq!(show(&db, "SELECT id FROM t ORDER BY s, id"), ids(all.clone(), &|a, b| cmp_vec(&a.0, &b.0)));
+        assert_eq!(show(&db, "SELECT id FROM t ORDER BY b, id"), ids(all.clone(), &|a, b| cmp_bits(&a.1, &b.1)));
+        let probe: Vec<f32> = (0..2).map(|_| rng.below(5) as f32 - 2.0).collect();
+        let same: Vec<_> = model.iter().filter(|r| r.1.0 == probe).collect();
+        let sql = format!("SELECT id FROM t WHERE v = '{}' ORDER BY id", text(&probe));
+        assert_eq!(show(&db, &sql), ids(same.clone(), &|_, _| Ordering::Equal), "{sql}");
+        let sql = format!("SELECT id FROM t WHERE s = '{}'::vector::sparsevec ORDER BY id", text(&probe));
+        assert_eq!(show(&db, &sql), ids(same, &|_, _| Ordering::Equal), "{sql}");
+        // najbliżsi sąsiedzi wśród wektorów o wymiarze 2 (odległość L2 liczona jak w pgvector: suma w f32)
+        let l2 = |v: &Vec<f32>| v.iter().zip(&probe).fold(0f32, |s, (x, y)| s + (x - y) * (x - y));
+        let near: Vec<_> = model.iter().filter(|r| r.1.0.len() == 2).collect();
+        let want = ids(near, &|a, b| l2(&a.0).partial_cmp(&l2(&b.0)).unwrap());
+        let want: Vec<&str> = want.split("; ").filter(|s| !s.is_empty()).take(5).collect();
+        let sql = format!("SELECT id FROM t WHERE vector_dims(v) = 2 ORDER BY v <-> '{}', id LIMIT 5", text(&probe));
+        assert_eq!(show(&db, &sql), want.join("; "), "{sql}");
+        if round % 100 == 0 {
+            db.reopen();
+        }
+        db.check_integrity().unwrap();
+    }
+}
+
+/// Plik zapisany przez wersję z formatem 15 (wektory i ciągi bitów, także w kluczach i indeksach).
+#[test]
+fn vector_format_15_file_still_works() {
+    let mut db = TempDb::new();
+    db.db = None;
+    remove(&db.path);
+    std::fs::write(&db.path, include_bytes!("data/format15.jdt")).unwrap();
+    db.reopen();
+    db.check_integrity().unwrap();
+    check(&db, &[
+        ("SELECT * FROM emb ORDER BY id", "1|[1,2,3]|[0.5,-1]|{1:1,1000:-2.5}/1000|10101|1; 2|[-0,0.25,0.001]|[65504,0]|{}/1000|00000|; 3|NULL|NULL|NULL|NULL|NULL"),
+        ("SELECT v, b FROM vkey ORDER BY v", "[-0,5]|1111111111111111; [1]|1; [1,2]|10"),
+        ("SELECT id FROM emb WHERE s = '{}/1000'", "2"),
+        ("SELECT id FROM emb WHERE h = '[0.5,-1]'", "1"),
+        ("SELECT b FROM vkey WHERE v = '[0,5]'", "1111111111111111"),
+    ]);
+    db.execute("INSERT INTO vkey VALUES ('[2]', B'0')", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT count(*) FROM vkey WHERE b < B'1'"), "1");
+    db.check_integrity().unwrap();
 }

@@ -367,6 +367,12 @@ fn encode_table(t: &Table) -> Vec<u8> {
             DataType::Char(n) => (18, n.unwrap_or(0)),
             // pola << 8 | dokładność + 1 (0 = bez dokładności)
             DataType::Interval(fields, p) => (19, fields.code() << 8 | p.map_or(0, |p| u32::from(p) + 1)),
+            // wymiar albo długość; 0 = bez ograniczenia (format 15)
+            DataType::Vector(n) => (22, n.unwrap_or(0)),
+            DataType::HalfVec(n) => (23, n.unwrap_or(0)),
+            DataType::SparseVec(n) => (24, n.unwrap_or(0)),
+            DataType::Bit(n) => (25, n.unwrap_or(0)),
+            DataType::VarBit(n) => (26, n.unwrap_or(0)),
         };
         out.push(tag);
         put_varint(&mut out, len.into());
@@ -464,6 +470,14 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
             16 => DataType::Jsonb,
             20 => DataType::TsVector,
             21 => DataType::TsQuery,
+            22 | 23 if len as usize > super::vector::MAX_DIM => return Err(corrupt()),
+            24 if len as usize > super::vector::SPARSE_MAX_DIM => return Err(corrupt()),
+            25 | 26 if len as usize > super::bits::MAX_BITS => return Err(corrupt()),
+            22 => DataType::Vector((len > 0).then_some(len)),
+            23 => DataType::HalfVec((len > 0).then_some(len)),
+            24 => DataType::SparseVec((len > 0).then_some(len)),
+            25 => DataType::Bit((len > 0).then_some(len)),
+            26 => DataType::VarBit((len > 0).then_some(len)),
             17 => DataType::Real,
             18 => DataType::Char((len > 0).then_some(len)),
             19 => {

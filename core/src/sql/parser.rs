@@ -44,7 +44,7 @@ const NOT_BARE_ALIAS: &[&str] = &[
 
 /// Typy PostgreSQL, których jeszcze nie ma.
 const FUTURE_TYPES: &[&str] = &[
-    "timetz", "bit", "varbit", "xml", "money", "inet", "cidr", "oid", "name", "nchar", "national",
+    "timetz", "xml", "money", "inet", "cidr", "oid", "name", "nchar", "national",
 ];
 
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
@@ -400,6 +400,29 @@ impl<'a> Parser<'a> {
             "tsvector" => DataType::TsVector,
             "tsquery" => DataType::TsQuery,
             "regconfig" => DataType::RegConfig,
+            "vector" | "halfvec" | "sparsevec" => {
+                let n = self.type_length()?;
+                let max = if word == "sparsevec" { super::vector::SPARSE_MAX_DIM } else { super::vector::MAX_DIM };
+                let n = match n {
+                    None => None,
+                    Some((0, p)) => {
+                        return Err(sql_err_at("22023", format!("dimensions for type {word} must be at least 1"), p));
+                    }
+                    Some((n, p)) if n as usize > max => {
+                        return Err(sql_err_at("22023", format!("dimensions for type {word} cannot exceed {max}"), p));
+                    }
+                    Some((n, _)) => Some(n),
+                };
+                match word.as_str() {
+                    "vector" => DataType::Vector(n),
+                    "halfvec" => DataType::HalfVec(n),
+                    _ => DataType::SparseVec(n),
+                }
+            }
+            // `bit` bez długości to `bit(1)`, `bit varying`/`varbit` – bez limitu (jak w PostgreSQL)
+            "bit" if self.eat_kw("varying") => DataType::VarBit(self.bit_length("varbit")?),
+            "varbit" => DataType::VarBit(self.bit_length("varbit")?),
+            "bit" => DataType::Bit(Some(self.bit_length("bit")?.unwrap_or(1))),
             "date" => DataType::Date,
             "interval" => {
                 let p = if self.is_op("(") { Some(self.precision()?) } else { None };
@@ -436,6 +459,19 @@ impl<'a> Parser<'a> {
             w => return Err(sql_err_at("42704", format!("type \"{w}\" does not exist"), pos)),
         };
         Ok(ty)
+    }
+
+    /// Długość `bit(n)` / `varbit(n)`.
+    fn bit_length(&mut self, name: &str) -> Result<Option<u32>> {
+        match self.type_length()? {
+            None => Ok(None),
+            Some((0, p)) => Err(sql_err_at("22023", format!("length for type {name} must be at least 1"), p)),
+            Some((n, p)) if n as usize > super::bits::MAX_BITS => {
+                let msg = format!("length for type {name} cannot exceed {}", super::bits::MAX_BITS);
+                Err(sql_err_at("22023", msg, p))
+            }
+            Some((n, _)) => Ok(Some(n)),
+        }
     }
 
     /// Liczba w nawiasie po nazwie typu, np. `(100)`.
@@ -1727,7 +1763,7 @@ impl<'a> Parser<'a> {
         Some(match self.peek() {
             Tok::Op(o) => match *o {
                 "=" | "<>" | "<" | "<=" | ">" | ">=" => bp::CMP,
-                "||" | "->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "?" | "?|" | "?&" | "#-" | "@@" | "&&" | "<->" | "&" | "|" | "#" | "<<" | ">>" => bp::OTHER,
+                "||" | "->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "?" | "?|" | "?&" | "#-" | "@@" | "&&" | "<->" | "&" | "|" | "#" | "<<" | ">>" | "<#>" | "<=>" | "<+>" | "<~>" | "<%>" => bp::OTHER,
                 "+" | "-" => bp::ADD,
                 "*" | "/" | "%" => bp::MUL,
                 _ => return None,
@@ -1762,6 +1798,12 @@ impl<'a> Parser<'a> {
                 },
                 e => (Expr::Neg(bx(e), pos), h + 1),
             });
+        }
+        if self.eat_op("~") {
+            // `~ x` (NOT bitowe) – jak `!!` operator przedrostkowy z mocą operatora ogólnego
+            let (e, h) = self.expr_bp(bp::OTHER)?;
+            let call = Expr::Call { name: "~".into(), args: vec![e], star: false, distinct: false, pos };
+            return Ok((call, h + 1));
         }
         if self.eat_op("!!") {
             // `!! zapytanie` = tsquery_not (jak każdy operator przedrostkowy PostgreSQL: moc operatora ogólnego)
@@ -1842,6 +1884,11 @@ impl<'a> Parser<'a> {
                     Tok::Op("#") => BinOp::BitXor,
                     Tok::Op("<<") => BinOp::ShiftLeft,
                     Tok::Op(">>") => BinOp::ShiftRight,
+                    Tok::Op("<#>") => BinOp::NegInner,
+                    Tok::Op("<=>") => BinOp::Cosine,
+                    Tok::Op("<+>") => BinOp::L1Distance,
+                    Tok::Op("<~>") => BinOp::Hamming,
+                    Tok::Op("<%>") => BinOp::Jaccard,
                     Tok::Word(w) => return Err(self.unsupported(&w.to_uppercase())),
                     _ => return Err(self.unexpected()),
                 };
@@ -1937,6 +1984,7 @@ impl<'a> Parser<'a> {
         let e = match self.peek().clone() {
             Tok::Number(n) => Expr::Number(n),
             Tok::String(s) => Expr::String(s),
+            Tok::BitString(s) => Expr::Cast { expr: bx(Expr::String(s)), to: DataType::Bit(None), pos },
             Tok::Param(n) => {
                 self.params = self.params.max(n);
                 Expr::Param(n - 1)
