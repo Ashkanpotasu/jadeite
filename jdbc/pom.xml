@@ -132,6 +132,11 @@
                         <configuration>
                             <!-- hasło klucza tylko ze zmiennej MAVEN_GPG_PASSPHRASE, nigdy z linii poleceń -->
                             <bestPractices>true</bestPractices>
+                            <!-- hasło zawsze przez wtyczkę, nigdy przez okienko pinentry (na serwerze CI go nie ma: „No pinentry”) -->
+                            <gpgArguments>
+                                <arg>--pinentry-mode</arg>
+                                <arg>loopback</arg>
+                            </gpgArguments>
                         </configuration>
                         <executions>
                             <execution>

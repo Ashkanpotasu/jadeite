@@ -235,15 +235,38 @@ jobs:
             ls natives/$p/* >/dev/null || { echo "brak biblioteki dla $p"; exit 1; }
           done
           find natives -type f | sort
+      - name: sekrety wydania
+        # pusty albo źle nazwany sekret = czytelny błąd tutaj, a nie „No pinentry” czy 401 w środku mvn deploy
+        env:
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_TOKEN: ${{ secrets.CENTRAL_TOKEN }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          missing=0
+          for v in CENTRAL_USERNAME CENTRAL_TOKEN GPG_PRIVATE_KEY GPG_PASSPHRASE; do
+            if [ -z "${!v}" ]; then echo "::error::sekret $v jest pusty albo niewidoczny dla środowiska maven-central"; missing=1; fi
+          done
+          exit $missing
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '25'
           cache: maven
           server-id: central
-          server-username: CENTRAL_USERNAME
-          server-password: CENTRAL_TOKEN
+          server-username-env-var: CENTRAL_USERNAME
+          server-password-env-var: CENTRAL_TOKEN
           gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+      - name: klucz GPG i hasło (diagnostyka, bez ujawniania hasła)
+        env:
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          gpg --version | head -1
+          gpg --list-secret-keys --keyid-format long
+          echo "długość hasła: ${#MAVEN_GPG_PASSPHRASE}"
+          # próbny podpis tak, jak robi to Maven: hasło przez wejście, bez okienka
+          echo test | gpg --batch --pinentry-mode loopback --passphrase-fd 3 --clearsign 3<<<"$MAVEN_GPG_PASSPHRASE" > /dev/null \
+            && echo "próbny podpis: OK"
       - name: wersja z tagu
         working-directory: jdbc
         run: |
