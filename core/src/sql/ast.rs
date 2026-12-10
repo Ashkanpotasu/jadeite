@@ -165,15 +165,25 @@ pub enum Statement {
         if_not_exists: bool,
         unique: bool,
         table: Name,
-        /// `USING gin` (inaczej B+drzewo).
-        gin: bool,
+        /// `USING ...`
+        method: AccessMethod,
         parts: Vec<IndexPart>,
         /// Klasa operatorów podana za każdą częścią (`jsonb_path_ops`).
         opclasses: Vec<Option<Name>>,
+        /// Parametry `WITH (nazwa = wartość, ...)`; wartość `None` = sama nazwa.
+        with: Vec<(Name, Option<String>)>,
         /// Indeks częściowy: `WHERE warunek` i jego tekst.
         predicate: Option<(Expr, String)>,
     },
     DropIndex { names: Vec<Name>, if_exists: bool },
+}
+
+/// Rodzaj indeksu w `CREATE INDEX ... USING`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessMethod {
+    BTree,
+    Gin,
+    Hnsw,
 }
 
 /// Część klucza w `CREATE INDEX`: kolumna albo wyrażenie (z tekstem, jak w CHECK).

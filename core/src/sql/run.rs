@@ -21,6 +21,7 @@ use super::plan::{GroupPlan, Join, Node, NodeKind, SelectPlan, SortKey};
 use super::sets::{Recursive, SetPlan};
 use super::srf::Scan;
 use super::types::{DataType, Value, compare, float_overflow, out_of_range, real};
+use super::settings::Settings;
 use super::window;
 use crate::btree::Source;
 use crate::error::{Result, sql_err};
@@ -31,6 +32,8 @@ pub struct Cx<'a> {
     params: Vec<Value>,
     /// Wiersze ostatniego kroku zapytań rekurencyjnych, wg numeru.
     working: RefCell<HashMap<usize, Arc<Vec<Vec<Value>>>>>,
+    /// Ustawienia sesji (`SET hnsw.ef_search`...).
+    settings: Settings,
 }
 
 /// Wynik podzapytania niezależnego od wiersza zewnętrznego.
@@ -53,7 +56,13 @@ impl<'a> Cx<'a> {
 
     /// Dla planu, w którym parametry są jako [`Bound::Param`].
     pub fn with_params(source: Source<'a>, params: &[Value]) -> Cx<'a> {
-        Cx { source: RefCell::new(source), params: params.to_vec(), working: RefCell::default() }
+        Cx { source: RefCell::new(source), params: params.to_vec(), working: RefCell::default(), settings: Settings::default() }
+    }
+
+    /// Ten sam kontekst z ustawieniami sesji.
+    pub fn with_settings(mut self, settings: Settings) -> Cx<'a> {
+        self.settings = settings;
+        self
     }
 
     /// Wartości pierwszej kolumny, najwyżej `limit`.
@@ -145,6 +154,7 @@ impl<'a> Cx<'a> {
 
     pub fn choose(&self, t: &Table, filter: Option<&Bound>, wanted: Wanted) -> Result<Choice> {
         let resolved = filter.map(|f| self.with_results(t, f)).transpose()?.flatten();
+        let wanted = Wanted { settings: self.settings, ..wanted };
         choose_access(t, resolved.as_ref().or(filter), wanted, Some(self), &mut *self.source.borrow_mut())
     }
 
@@ -605,7 +615,7 @@ fn lookup(j: &Join, t: &Table, row: &[Value], cx: &Cx) -> Result<Option<Vec<Vec<
 pub fn wanted(plan: &SelectPlan, limit: Option<u64>, offset: u64) -> Wanted<'_> {
     // DISTINCT odrzuca nieznaną część wierszy, więc LIMIT nic nie mówi o ich liczbie
     let rows = limit.filter(|_| !plan.distinct).map(|n| n as f64 + offset as f64);
-    Wanted { order: &plan.order, rows }
+    Wanted { order: &plan.order, rows, ..Wanted::default() }
 }
 
 /// Wartość LIMIT lub OFFSET; NULL = brak.

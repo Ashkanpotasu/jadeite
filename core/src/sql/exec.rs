@@ -119,7 +119,6 @@ pub(crate) struct Env<'a> {
     /// Transakcja zmieniła schemat, więc nie może używać wspólnej pamięci opisów.
     pub private: bool,
     /// Ustawienia sesji (`SET`) obowiązujące w tej instrukcji.
-    #[allow(dead_code)] // czyta je wyszukiwanie w indeksie HNSW (8d2b)
     pub settings: &'a super::settings::Settings,
 }
 
@@ -160,13 +159,13 @@ pub(crate) fn select<'a>(
 ) -> Result<(Rows<'a>, Vec<Arc<Sequence>>)> {
     if p.reusable && !env.private {
         let shared = shared_plan(&mut source, env, p, s)?;
-        let running = (Cx::with_params(source, env.params), Query::new(shared.plan.clone()));
+        let running = (Cx::with_params(source, env.params).with_settings(*env.settings), Query::new(shared.plan.clone()));
         return Ok((Rows { columns: shared.columns.clone(), state: State::Running(Box::new(running)) }, Vec::new()));
     }
     let session = Session::new(&mut source, &env.shared.objects, env.private, writer);
     let (plan, columns) = plan::select(env.context(&session), s, &[])?;
     let used = session.into_used();
-    let running = (Cx::new(source), Query::new(Arc::new(plan)));
+    let running = (Cx::new(source).with_settings(*env.settings), Query::new(Arc::new(plan)));
     Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)) }, used))
 }
 
@@ -194,7 +193,7 @@ pub(crate) fn explain<'a>(mut source: Source<'_>, env: Env, s: &Select) -> Resul
     let session = Session::new(&mut source, &env.shared.objects, env.private, false);
     let (plan, _) = plan::select(env.context(&session), s, &[])?;
     drop(session);
-    let lines = super::order::explain(&plan, &Cx::new(source))?;
+    let lines = super::order::explain(&plan, &Cx::new(source).with_settings(*env.settings))?;
     let columns = [ColumnInfo { name: "QUERY PLAN".into(), data_type: DataType::Text }];
     Ok(Rows::ready(columns.into(), lines.into_iter().map(|l| vec![Value::Text(l)]).collect()))
 }
@@ -225,8 +224,8 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::DropSequence { names, if_exists } => {
             names.iter().try_for_each(|n| ddl::drop_sequence(w, env, n, *if_exists))?;
         }
-        Statement::CreateIndex { name, if_not_exists, unique, table, gin, parts, opclasses, predicate } => {
-            let def = ddl::IndexDef { unique: *unique, gin: *gin, parts, opclasses, predicate: predicate.as_ref() };
+        Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, opclasses, with, predicate } => {
+            let def = ddl::IndexDef { unique: *unique, method: *method, parts, opclasses, with, predicate: predicate.as_ref() };
             ddl::create_index(w, name.as_ref(), *if_not_exists, table, def)?;
         }
         Statement::DropIndex { names, if_exists } => names.iter().try_for_each(|n| ddl::drop_index(w, n, *if_exists))?,
@@ -333,6 +332,12 @@ pub(super) fn index_key_text(t: &Table, ix: &catalog::Index, row: &[Value]) -> S
 }
 
 pub(super) fn add_index_entry(w: &mut WriteView, t: &Table, ix: &catalog::Index, key: &[u8], row: &[Value]) -> Result<()> {
+    if ix.hnsw.is_some() {
+        for (k, v) in index_entries(ix, row, key)? {
+            super::hnsw::insert(&mut *w, ix, &k, &v)?;
+        }
+        return Ok(());
+    }
     for (k, v) in checked_entries(ix, row, key)? {
         // wpis kończy się kluczem wiersza, więc powtórzyć się może tylko klucz indeksu UNIQUE
         if !BTree::new(&mut *w, Root::Fixed(ix.root)).insert_new(&k, &v)? {
@@ -345,6 +350,12 @@ pub(super) fn add_index_entry(w: &mut WriteView, t: &Table, ix: &catalog::Index,
 }
 
 fn remove_index_entry(w: &mut WriteView, ix: &catalog::Index, key: &[u8], row: &[Value]) -> Result<()> {
+    if ix.hnsw.is_some() {
+        if !index_entries(ix, row, key)?.is_empty() {
+            super::hnsw::delete(&mut *w, ix, key)?;
+        }
+        return Ok(());
+    }
     for (k, _) in index_entries(ix, row, key)? {
         if !BTree::new(&mut *w, Root::Fixed(ix.root)).delete(&k)? {
             return Err(Error::Corruption(format!("index \"{}\" has no entry for an existing row", ix.name)));
@@ -480,7 +491,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
 
     // Podzapytania czytają stan sprzed instrukcji, więc liczymy je, zanim cokolwiek zapiszemy.
     if let Some((plan, _)) = query {
-        let cx = Cx::new(Source::Borrowed(w));
+        let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
         let mut q = Query::new(Arc::new(plan));
         while let Some(row) = q.next(&cx)? {
             rows.push(project(&casts, &row, None)?.into_iter().map(Bound::Const).collect());
@@ -654,7 +665,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, filter: Option<&Expr>, 
     let t = env.table(w, &table.name)?;
     if filter.is_none() && returning.is_empty() && env.shared.objects.referrers(w, env.private, &t.name)?.is_empty() {
         for ix in &t.indexes {
-            BTree::new(&mut *w, Root::Fixed(ix.root)).clear()?;
+            catalog::clear_index_storage(&mut *w, ix)?;
         }
         return Ok(Outcome { count: BTree::new(w, t.tree()).clear()?, rows: None });
     }

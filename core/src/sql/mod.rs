@@ -14,6 +14,7 @@ mod expr;
 mod foreign;
 mod func;
 mod gin;
+mod hnsw;
 mod bits;
 mod vecfn;
 mod vector;
@@ -109,6 +110,8 @@ pub enum IndexMethod {
     BTree,
     /// Indeks odwrócony GIN z klasą operatorów (`tsvector_ops`, `jsonb_ops`, `jsonb_path_ops`).
     Gin { opclass: String },
+    /// Graf HNSW (wyszukiwanie wektorowe jak w pgvector) z klasą operatorów (`vector_l2_ops`, `vector_cosine_ops`...).
+    Hnsw { opclass: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,9 +142,10 @@ pub(crate) fn indexes(p: &mut dyn PageRead) -> Result<Vec<IndexInfo>> {
                 })
                 .collect::<Result<_>>()?;
             let predicate = ix.predicate.as_ref().map(|e| e.text.clone());
-            let method = match ix.gin {
-                None => IndexMethod::BTree,
-                Some(ops) => IndexMethod::Gin { opclass: ops.name().into() },
+            let method = match (ix.gin, ix.hnsw) {
+                (Some(ops), _) => IndexMethod::Gin { opclass: ops.name().into() },
+                (_, Some(spec)) => IndexMethod::Hnsw { opclass: spec.ops.name().into() },
+                _ => IndexMethod::BTree,
             };
             out.push(IndexInfo { table: t.name.clone(), name: ix.name.clone(), unique: ix.unique, primary: false, parts, predicate, method });
         }
@@ -320,7 +324,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P) -> Result<TreeStats> {
     let tables = catalog::load_all(&mut pager)?;
     for t in &tables {
         BTree::new(&mut pager, t.tree()).check(&mut c)?;
-        for ix in &t.indexes {
+        for ix in t.indexes.iter().filter(|ix| ix.hnsw.is_none()) {
             BTree::new(&mut pager, Root::Fixed(ix.root)).check(&mut c)?;
         }
         let (mut entries, mut foreign_keys) = (vec![Vec::new(); t.indexes.len()], Vec::new());
@@ -332,6 +336,9 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P) -> Result<TreeStats> {
                 let broken = |_| Error::Corruption(format!("index \"{}\" cannot be computed for a row of \"{}\"", ix.name, t.name));
                 list.extend(codec::index_entries(ix, &row, &k).map_err(broken)?);
             }
+        }
+        for (ix, list) in t.indexes.iter().zip(&mut entries).filter(|(ix, _)| ix.hnsw.is_some()) {
+            hnsw::check(&mut pager, ix, &mut c, std::mem::take(list))?;
         }
         catalog::check_indexes(&mut pager, t, entries)?;
         for (f, key) in foreign_keys {

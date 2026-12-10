@@ -8,6 +8,8 @@ use super::catalog::{Index, Part, Table};
 use super::codec::{index_target, push_key, push_nullable};
 use super::expr::{Bound, Subqueries, eval};
 use super::gin::{self, Ops, Plan};
+use super::hnsw;
+use super::settings::Settings;
 use super::jsonfn::JsonOp;
 use super::tsfn::TsFn;
 use super::plan::SortKey;
@@ -28,6 +30,8 @@ pub enum Access {
     Index { index: usize, ranges: Vec<(Vec<u8>, Range<Vec<u8>>)>, exact: bool },
     /// Wiersze wskazane przez indeks GIN (rosnąco po kluczu wiersza).
     Gin { index: usize, plan: Box<Plan> },
+    /// Najbliżsi sąsiedzi `query` z indeksu HNSW, od najbliższego (wynik przybliżony, jak w pgvector).
+    Hnsw { index: usize, query: Box<Value>, settings: Settings },
 }
 
 /// Rozbija warunek na części połączone AND.
@@ -159,7 +163,7 @@ impl Candidate {
 fn candidates(table: &Table, parts: &[&Bound], ranges: bool, cx: Subqueries) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
     for (i, ix) in table.indexes.iter().enumerate() {
-        if ix.gin.is_some() || !usable(ix, parts) {
+        if !ix.is_btree() || !usable(ix, parts) {
             continue;
         }
         let mut prefixes = vec![Vec::new()];
@@ -341,6 +345,8 @@ pub struct Choice {
 pub struct Wanted<'a> {
     pub order: &'a [SortKey],
     pub rows: Option<f64>,
+    /// Ustawienia sesji (`hnsw.ef_search`...).
+    pub settings: Settings,
 }
 
 impl Choice {
@@ -384,6 +390,7 @@ pub fn choose_access(table: &Table, filter: Option<&Bound>, wanted: Wanted, cx: 
     if !matches!(primary.access, Access::Range(..)) || table.indexes.is_empty() || (parts.is_empty() && primary.sorted) {
         return Ok(primary);
     }
+    let hnsw = hnsw_choice(table, &parts, wanted, cx)?;
     let mut found = if parts.is_empty() { Vec::new() } else { candidates(table, &parts, true, cx)? };
     if !parts.is_empty() {
         found.extend(gin_candidates(table, &parts, cx)?);
@@ -414,7 +421,7 @@ pub fn choose_access(table: &Table, filter: Option<&Bound>, wanted: Wanted, cx: 
     options.push((all, 1.0, primary));
     if !wanted.order.is_empty() {
         // indeks bez warunku, za to w dobrej kolejności
-        let ordered = |i: &usize| table.indexes[*i].gin.is_none() && !used.contains(i) && usable(&table.indexes[*i], &parts);
+        let ordered = |i: &usize| table.indexes[*i].is_btree() && !used.contains(i) && usable(&table.indexes[*i], &parts);
         for index in (0..table.indexes.len()).filter(ordered) {
             let access = Access::Index { index, ranges: vec![(Vec::new(), Range::Unbounded)], exact: false };
             let c = by_index(table, Candidate { fixed: 0, access }, wanted.order);
@@ -430,7 +437,36 @@ pub fn choose_access(table: &Table, filter: Option<&Bound>, wanted: Wanted, cx: 
         (false, _) => rows * each + matching * SORT_COST,
     };
     let best = options.iter().enumerate().min_by(|a, b| cost(a.1).total_cmp(&cost(b.1))).map_or(0, |b| b.0);
+    if let Some((choice, c)) = hnsw
+        && c < cost(&options[best])
+    {
+        return Ok(choice);
+    }
     Ok(options.swap_remove(best).2)
+}
+
+/// `ORDER BY część <op> stała LIMIT n` przez indeks HNSW (jak w pgvector: tylko operator z indeksowaną częścią
+/// po lewej, rosnąco) i koszt: `ef_search` wierszy przez indeks. Indeks pomija NULL-e i daje wynik przybliżony.
+fn hnsw_choice(table: &Table, parts: &[&Bound], wanted: Wanted, cx: Subqueries) -> Result<Option<(Choice, f64)>> {
+    let ([key], Some(_)) = (wanted.order, wanted.rows) else { return Ok(None) };
+    let Bound::Vec(call) = &key.expr else { return Ok(None) };
+    if key.desc || key.nulls_first || !call.op || call.args.len() != 2 || !call.args[1].is_const() {
+        return Ok(None);
+    }
+    for (index, ix) in table.indexes.iter().enumerate() {
+        let Some(spec) = ix.hnsw else { continue };
+        if spec.ops.distance() != call.f || !is_part(&ix.parts[0], &call.args[0]) || !usable(ix, parts) {
+            continue;
+        }
+        let query = eval(&call.args[1], &[], cx)?.into_owned();
+        if hnsw::Search::new(spec.ops, &query, wanted.settings)?.is_none() {
+            continue; // NULL, wektor zerowy przy cosinusie: zwykłe sortowanie
+        }
+        let cost = f64::from(wanted.settings.ef_search) * LOOKUP_COST;
+        let access = Access::Hnsw { index, query: Box::new(query), settings: wanted.settings };
+        return Ok(Some((Choice { access, fixed: 0, reverse: false, sorted: true }, cost)));
+    }
+    Ok(None)
 }
 
 fn by_index(table: &Table, c: Candidate, order: &[SortKey]) -> Choice {
@@ -459,7 +495,7 @@ fn direction(t: &Table, c: &Choice, order: &[SortKey]) -> Option<bool> {
     let (parts, single) = match &c.access {
         Access::Index { index, ranges, .. } => (&t.indexes[*index].parts[..], ranges.len() <= 1),
         Access::Points(keys) => (&[][..], keys.len() <= 1),
-        Access::Gin { .. } => (&[][..], false),
+        Access::Gin { .. } | Access::Hnsw { .. } => (&[][..], false),
         Access::Range(..) => (&[][..], true),
     };
     let primary: Vec<Part> = t.primary_key.iter().map(|&c| Part::Column(c)).collect();
@@ -503,6 +539,7 @@ pub fn estimate(table: &Table, access: &Access, source: &mut impl PageRead) -> R
         }
         Access::Index { ranges, exact: true, .. } => Ok(ranges.len() as f64),
         Access::Gin { index, plan } => gin::estimate(plan, table.indexes[*index].root, source),
+        Access::Hnsw { settings, .. } => Ok(f64::from(settings.ef_search)),
         Access::Index { index, ranges, .. } => {
             // długa lista IN: wystarczy próbka
             let step = ranges.len().div_ceil(8).max(1);
@@ -585,6 +622,8 @@ pub enum Cursor {
     Index { index: usize, exact: bool, ranges: std::vec::IntoIter<(Vec<u8>, Range<Vec<u8>>)>, scan: Option<Box<Scan>>, reverse: bool },
     /// Klucze wierszy z indeksu GIN – zbierane przy pierwszym odczycie (`plan` znika), potem jak `Points`.
     Gin { index: usize, plan: Option<Box<Plan>>, keys: std::vec::IntoIter<Vec<u8>>, reverse: bool },
+    /// Skan indeksu HNSW – zaczyna się przy pierwszym odczycie (`query` znika).
+    Hnsw { index: usize, query: Option<(Box<Value>, Settings)>, search: Option<Box<hnsw::Search>> },
 }
 
 fn scan(root: Root, start: Range<Vec<u8>>, end: Range<Vec<u8>>, reverse: bool) -> Box<Scan> {
@@ -609,6 +648,7 @@ impl Cursor {
                 Cursor::Index { index, exact, ranges: ranges.into_iter(), scan: None, reverse }
             }
             Access::Gin { index, plan } => Cursor::Gin { index, plan: Some(plan), keys: Vec::new().into_iter(), reverse },
+            Access::Hnsw { index, query, settings } => Cursor::Hnsw { index, query: Some((query, settings)), search: None },
         }
     }
 
@@ -623,6 +663,18 @@ impl Cursor {
                 Ok(None)
             }
             Cursor::Range(scan) => scan.next(source).transpose(),
+            Cursor::Hnsw { index, query, search } => {
+                let ix = &table.indexes[*index];
+                if let Some((q, settings)) = query.take() {
+                    let spec = ix.hnsw.ok_or_else(|| Error::Corruption("not an hnsw index".into()))?;
+                    *search = hnsw::Search::new(spec.ops, &q, settings)?.map(Box::new);
+                }
+                let Some(s) = search else { return Ok(None) };
+                let Some(key) = s.next(ix, source)? else { return Ok(None) };
+                let row = BTree::new(&mut *source, table.tree()).get(&key)?;
+                let row = row.ok_or_else(|| Error::Corruption("index points to a missing row".into()))?;
+                Ok(Some((key, row)))
+            }
             Cursor::Gin { index, plan, keys, reverse } => {
                 if let Some(p) = plan.take() {
                     let mut found = gin::fetch(&p, table.indexes[*index].root, source)?;

@@ -182,15 +182,26 @@ impl IntoIterator for Entries {
 }
 
 /// Wszystkie wpisy indeksu dla wiersza: jeden (B+drzewo), żaden (wiersz poza indeksem częściowym, w GIN – wartość bez
-/// termów) albo po jednym na term (GIN, [`super::gin`]).
+/// termów) albo po jednym na term (GIN, [`super::gin`]). HNSW: jeden wpis (klucz wiersza, wektor w postaci indeksu),
+/// żaden dla NULL i wektora zerowego w `*_cosine_ops` ([`super::hnsw`]).
 pub fn index_entries(ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Entries> {
-    let Some(ops) = ix.gin else { return Ok(Entries { one: index_entry(ix, row, row_key)?, many: Vec::new() }) };
+    if ix.is_btree() {
+        return Ok(Entries { one: index_entry(ix, row, row_key)?, many: Vec::new() });
+    }
     if let Some(p) = &ix.predicate
         && eval_bool(&p.bound, row, None)? != Some(true)
     {
         return Ok(Entries::default());
     }
     let values = part_values(ix, row)?;
+    if let Some(spec) = ix.hnsw {
+        let one = match values.first() {
+            Some(v) => super::hnsw::entry_value(spec.ops, v)?.map(|stored| (row_key.to_vec(), stored)),
+            None => None,
+        };
+        return Ok(Entries { one, many: Vec::new() });
+    }
+    let Some(ops) = ix.gin else { return Ok(Entries::default()) };
     let many = values.first().map_or_else(Vec::new, |v| super::gin::entries(ops, v, row_key));
     Ok(Entries { one: None, many })
 }

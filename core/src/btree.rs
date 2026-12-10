@@ -525,6 +525,21 @@ pub(crate) struct Checker {
 }
 
 impl Checker {
+    /// Strona należąca do struktury spoza B+drzew (np. indeks HNSW); każda może być użyta raz.
+    pub fn mark(&mut self, id: PageId) -> Result<()> {
+        if !self.seen.insert(id) {
+            return Err(Error::Corruption(format!("page {id} referenced more than once")));
+        }
+        Ok(())
+    }
+
+    /// Strona łańcucha przepełnienia spoza B+drzew.
+    pub fn mark_overflow(&mut self, id: PageId) -> Result<()> {
+        self.mark(id)?;
+        self.stats.overflow_pages += 1;
+        Ok(())
+    }
+
     /// Po sprawdzeniu wszystkich drzew: lista wolnych stron i szukanie stron „zgubionych”.
     pub fn finish<P: PageRead>(mut self, mut pager: P) -> Result<TreeStats> {
         let stats = &mut self.stats;

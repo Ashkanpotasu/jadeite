@@ -22,6 +22,9 @@ use crate::error::{Error, Result, sql_err};
 pub struct VecCall {
     pub f: VecFn,
     pub args: Vec<Bound>,
+    /// Zapisane operatorem (`v <-> q`), nie funkcją (`l2_distance(v, q)`): tylko operator może iść
+    /// przez indeks HNSW, jak w pgvector.
+    pub op: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,7 +148,7 @@ pub fn handles(name: &str, args: &[Typed]) -> bool {
 }
 
 fn call(f: VecFn, args: Vec<Bound>, t: DataType) -> Typed {
-    (Bound::Vec(Box::new(VecCall { f, args })), Ty::Is(t))
+    (Bound::Vec(Box::new(VecCall { f, args, op: false })), Ty::Is(t))
 }
 
 /// Wybór wariantu z `candidates` (każdy: wszystkie argumenty wektorowe tego rodzaju).
@@ -298,6 +301,14 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
 
 /// Operatory (wywołać, gdy [`handles_op`] zwraca `true`).
 pub fn bind_op(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
+    let mut out = bind_operator(op, l, r)?;
+    if let Bound::Vec(c) = &mut out.0 {
+        c.op = true;
+    }
+    Ok(out)
+}
+
+fn bind_operator(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     let types = [l.1, r.1];
     let missing = || no_operator(op.symbol(), types[0], types[1]);
     let ambiguous = || sql_err("42725", format!("operator is not unique: {} {} {}", types[0].name(), op.symbol(), types[1].name()));

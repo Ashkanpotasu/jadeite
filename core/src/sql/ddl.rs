@@ -15,6 +15,7 @@ use super::parser::{parse_expr, rename_in_expr};
 use super::types::{DataType, Value};
 use super::codec::{decode_row, encode_row};
 use super::gin::Ops;
+use super::hnsw;
 use crate::btree::{BTree, Iter, Root, Source};
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::WriteView;
@@ -488,7 +489,7 @@ fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: 
     new.bind_indexes()?; // kolumny mogły zmienić numery albo typy
     new.root = BTree::create(w)?;
     for ix in &mut new.indexes {
-        ix.root = BTree::create(w)?;
+        ix.root = catalog::create_index_storage(w, ix)?;
     }
     let checks = bind_checks(&new, env)?;
     let keep_numbers = t.primary_key.is_empty() && new.primary_key.is_empty();
@@ -514,9 +515,10 @@ fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: 
         }
         new.indexes.iter().try_for_each(|ix| add_index_entry(w, &new, ix, &key, &row))
     })?;
-    for root in t.indexes.iter().map(|ix| ix.root).chain([t.root]) {
-        BTree::new(&mut *w, Root::Fixed(root)).destroy()?;
+    for ix in &t.indexes {
+        catalog::destroy_index_storage(&mut *w, ix)?;
     }
+    BTree::new(&mut *w, Root::Fixed(t.root)).destroy()?;
     *t = new;
     Ok(())
 }
@@ -710,8 +712,14 @@ fn duplicated(t: &Table, index: &str, columns: &[usize], row: &[Value]) -> Error
 
 /// Buduje indeks z istniejących wierszy i dopisuje go do opisu tabeli (bez zapisu opisu).
 fn build_index(w: &mut WriteView, t: &mut Table, mut ix: Index) -> Result<()> {
-    ix.root = BTree::create(w)?;
+    ix.root = catalog::create_index_storage(w, &ix)?;
     catalog::register_index(w, &ix.name, &t.name)?;
+    if ix.hnsw.is_some() {
+        // graf powstaje przez kolejne wstawienia (jak przy INSERT)
+        scan_rows(w, t, |w, key, row| add_index_entry(w, t, &ix, key, &row))?;
+        t.indexes.push(ix);
+        return Ok(());
+    }
     let mut entries = Vec::new();
     scan_rows(w, t, |_, key, row| {
         let list = checked_entries(&ix, &row, key)?;
@@ -737,17 +745,33 @@ fn build_index(w: &mut WriteView, t: &mut Table, mut ix: Index) -> Result<()> {
 }
 
 fn destroy_index(w: &mut WriteView, ix: &Index) -> Result<()> {
-    BTree::new(&mut *w, Root::Fixed(ix.root)).destroy()?;
+    catalog::destroy_index_storage(&mut *w, ix)?;
     catalog::unregister_index(w, &ix.name)
 }
 
 /// Treść `CREATE INDEX` poza nazwą i tabelą.
 pub struct IndexDef<'a> {
     pub unique: bool,
-    pub gin: bool,
+    pub method: AccessMethod,
     pub parts: &'a [IndexPart],
     pub opclasses: &'a [Option<Name>],
+    pub with: &'a [(Name, Option<String>)],
     pub predicate: Option<&'a (Expr, String)>,
+}
+
+/// Klasa operatorów części indeksu HNSW: zawsze podana (typy wektorowe nie mają domyślnej, jak w pgvector).
+fn hnsw_ops(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<hnsw::Ops> {
+    let Some(n) = opclass else {
+        let msg = format!("data type {} has no default operator class for access method \"hnsw\"", ty.base_name());
+        return Err(sql_err_at("42704", msg, pos));
+    };
+    match hnsw::Ops::by_name(&n.text) {
+        None => Err(sql_err_at("42704", format!("operator class \"{}\" does not exist for access method \"hnsw\"", n.text), n.pos)),
+        Some(ops) if !ops.accepts(ty) => {
+            Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {}", n.text, ty.base_name()), n.pos))
+        }
+        Some(ops) => Ok(ops),
+    }
 }
 
 /// Klasa operatorów części indeksu: dla B+drzewa żadna (typ musi mieć kolejność), dla GIN podana albo domyślna.
@@ -782,7 +806,8 @@ fn index_ops(gin: bool, ty: DataType, opclass: Option<&Name>, pos: usize) -> Res
 }
 
 pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool, table: &Name, def: IndexDef) -> Result<()> {
-    let IndexDef { unique, gin, parts, opclasses, predicate } = def;
+    let IndexDef { unique, method, parts, opclasses, with, predicate } = def;
+    let (gin, is_hnsw) = (method == AccessMethod::Gin, method == AccessMethod::Hnsw);
     let Some(mut t) = catalog::load(&mut *w, &table.text)? else {
         return Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", table.text), table.pos));
     };
@@ -797,14 +822,24 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
     if gin && parts.len() > 1 {
         return Err(sql_err_at("0A000", "multicolumn GIN indexes are not supported yet", table.pos));
     }
+    if is_hnsw && unique {
+        return Err(sql_err_at("0A000", "access method \"hnsw\" does not support unique indexes", table.pos));
+    }
+    if is_hnsw && parts.len() > 1 {
+        return Err(sql_err_at("0A000", "access method \"hnsw\" does not support multicolumn indexes", table.pos));
+    }
     let mut list = Vec::new();
     let mut names = Vec::new(); // do nazwy wymyślanej jak w PostgreSQL
     let mut ops = None;
+    let mut vector_ops = None;
     for (p, opclass) in parts.iter().zip(opclasses) {
         match p {
             IndexPart::Column(n) => {
                 let c = t.column(&n.text).ok_or_else(|| sql_err_at("42703", format!("column \"{}\" does not exist", n.text), n.pos))?;
-                ops = index_ops(gin, t.columns[c].ty, opclass.as_ref(), n.pos)?;
+                match is_hnsw {
+                    true => vector_ops = Some(hnsw_ops(t.columns[c].ty, opclass.as_ref(), n.pos)?),
+                    false => ops = index_ops(gin, t.columns[c].ty, opclass.as_ref(), n.pos)?,
+                }
                 // powtórzona kolumna w indeksie nic nie wnosi
                 if !list.iter().any(|p| matches!(p, Part::Column(x) if *x == c)) {
                     list.push(Part::Column(c));
@@ -813,7 +848,10 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
             }
             IndexPart::Expr { expr, text, pos } => {
                 let (_, ty) = catalog::bind_index_expr(&t, expr, false).map_err(|e| e.or_at(*pos))?;
-                ops = index_ops(gin, ty, opclass.as_ref(), *pos)?;
+                match is_hnsw {
+                    true => vector_ops = Some(hnsw_ops(ty, opclass.as_ref(), *pos)?),
+                    false => ops = index_ops(gin, ty, opclass.as_ref(), *pos)?,
+                }
                 list.push(Part::Expr(IndexExpr::new(text.clone(), expr.clone())));
                 names.push(match output_name(expr) {
                     n if n == "?column?" => "expr".into(),
@@ -836,6 +874,9 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
     let mut ix = Index::new(name, unique, false, list, predicate);
     if let Some(ops) = ops {
         ix = ix.with_gin(ops);
+    }
+    if let Some(ops) = vector_ops {
+        ix = ix.with_hnsw(hnsw::options(ops, with)?);
     }
     let mut with = t.clone();
     with.indexes.push(ix.clone());

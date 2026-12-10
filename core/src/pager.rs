@@ -53,7 +53,7 @@ use crate::storage::Storage;
 use crate::wal::{FRAME_HDR, FrameRef, WalWriter};
 
 pub const MAGIC: &[u8; 8] = b"JADEITE\0";
-pub const FORMAT_VERSION: u32 = 15;
+pub const FORMAT_VERSION: u32 = 16;
 /// Najstarsza wersja, którą umiemy otworzyć. Wersja 3 nie miała katalogu SQL, a jego pola
 /// w nagłówku były zerami (= „brak tabel”), więc plik nie wymaga przebudowy: pierwszy
 /// zapis nagłówka podbija numer wersji. Wersja 4 miała prostsze opisy tabel w katalogu
@@ -68,6 +68,7 @@ pub const FORMAT_VERSION: u32 = 15;
 /// razem ze zmianą nagłówka). Wersja 12 – `interval`, 13 – `tsvector` i `tsquery` (tak samo).
 /// Wersja 14 dodała indeksy GIN (flaga 8 w opisie indeksu, `sql/catalog.rs`; `CREATE INDEX` zmienia nagłówek).
 /// Wersja 15 – typy `vector`, `halfvec`, `sparsevec`, `bit` i `bit varying` w katalogu (jak przy wersji 9).
+/// Wersja 16 – indeksy HNSW: strony typów 7 i 8 (`sql/hnsw.rs`), flaga 16 indeksu w katalogu (numer przy CREATE INDEX).
 const MIN_FORMAT_VERSION: u32 = 3;
 /// Checkpoint, gdy od poprzedniego przybyło tyle zatwierdzonych ramek (~4 MiB).
 const CHECKPOINT_FRAMES: u64 = 1000;

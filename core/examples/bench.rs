@@ -381,7 +381,7 @@ fn main() -> jadeite::Result<()> {
     }
     tx.commit()?;
     rate("SQL INSERT z indeksem GIN (1 tx)", 10_000, t);
-    // wektory (8d1): 100 tys. × 128 wymiarów, najbliżsi sąsiedzi pełnym skanem (bez indeksu HNSW)
+    // wektory (8d1): 100 tys. × 128 wymiarów, najbliżsi sąsiedzi pełnym skanem
     db.execute("CREATE TABLE emb (id INT PRIMARY KEY, v VECTOR(128))", &[])?;
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut vector = || {
@@ -407,6 +407,42 @@ fn main() -> jadeite::Result<()> {
         assert_eq!(db.query("SELECT id FROM emb ORDER BY v <-> $1 LIMIT 10", &[vector()])?.count(), 10);
     }
     rate("SQL ORDER BY v <-> q LIMIT 10 (wiersze/s)", 20 * 100_000, t);
+
+    // HNSW (8d2b): budowa indeksu, zapytania przez indeks, trafność względem pełnego skanu
+    let queries: Vec<jadeite::Value> = (0..100).map(|_| vector()).collect();
+    let ids = |rows: jadeite::Rows| rows.map(|r| r.map(|r| r[0].to_string())).collect::<jadeite::Result<Vec<_>>>();
+    let mut exact = Vec::new();
+    for q in &queries {
+        exact.push(ids(db.query("SELECT id FROM emb ORDER BY v <-> $1 LIMIT 10", std::slice::from_ref(q))?)?);
+    }
+    let t = Instant::now();
+    db.execute("CREATE INDEX emb_v ON emb USING hnsw (v vector_l2_ops)", &[])?;
+    rate("SQL CREATE INDEX hnsw, 100 tys. × 128", 100_000, t);
+    let s = db.session();
+    for ef in [40, 200] {
+        s.execute(&format!("SET hnsw.ef_search = {ef}"), &[])?;
+        let t = Instant::now();
+        let mut hits = 0;
+        for _ in 0..5 {
+            for (q, want) in queries.iter().zip(&exact) {
+                let got = ids(s.query("SELECT id FROM emb ORDER BY v <-> $1 LIMIT 10", std::slice::from_ref(q))?)?;
+                hits += got.iter().filter(|i| want.contains(i)).count();
+            }
+        }
+        rate(&format!("SQL KNN przez HNSW, ef_search {ef}"), 500, t);
+        println!("{:<40} {:>8.1} %", format!("  trafność (recall@10), ef_search {ef}"), hits as f64 / 50.0);
+    }
+    let t = Instant::now();
+    let mut tx = db.begin()?;
+    for i in 100_000..110_000i32 {
+        tx.execute("INSERT INTO emb VALUES ($1, $2)", &[i.into(), vector()])?;
+    }
+    tx.commit()?;
+    rate("SQL INSERT vector(128) z HNSW (1 tx)", 10_000, t);
+    let t = Instant::now();
+    db.execute("DELETE FROM emb WHERE id % 10 = 0", &[])?;
+    rate("SQL DELETE z naprawą grafu HNSW", 11_000, t);
+    drop(s);
     drop(db);
     remove(&p);
 

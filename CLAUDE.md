@@ -178,6 +178,7 @@ czas i awarie – jak TigerBeetle).
      sesję, także w transakcji tylko do odczytu). Parametry tylko `hnsw.*` (`sql/settings.rs`: wartości jak `parse_int` – `0x10`, `010`,
      `10.5` → 10 – i `parse_real`, nieznany `hnsw.x` → 42602 z „reserved prefix”, inne nazwy → `0A000`). Ustawienia trafiają do
      wykonania przez `Env::settings` (czyta je dopiero HNSW).
+     ✅ 8d2b gotowe (format 16) – graf na stronach typu 7 (główna) i 8 (węzły), `sql/hnsw.rs`; opis w „Ważnych cechach” i w formacie.
    - **8e**: PITR – archiwum WAL + czas commitu w ramkach (WAL w wersji 2).
 9. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
    (Arc + blokada odczytu cache + hash na każdą stronę), get 64 KiB ~4× wolniejszy (16 → 3,5 GiB/s,
@@ -188,7 +189,7 @@ czas i awarie – jak TigerBeetle).
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–7, 8a, 8b, 8c1, 8c2, 8d1, 8d2a, 9a, 9b, 9b+, 9d, 9e)
+## Stan obecny (fazy 1–7, 8a, 8b, 8c1, 8c2, 8d1, 8d2a, 8d2b, 9a, 9b, 9b+, 9d, 9e)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 
@@ -224,6 +225,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/gin.rs` | Indeks GIN (8c2): klasy operatorów (`Ops`), termy z wartości (`terms`, `entries` → wpisy `[term][klucz wiersza]`), plany zapytań (`Plan`: `Term`/`Prefix`/`And`/`Or`/`All` z `@@`, `@>`, `?`, `?\|`, `?&`), szacowanie i zbieranie kluczy wierszy (`estimate`, `fetch`) |
 | `src/sql/vector.rs` | `Vector` (f32), `HalfVec` (f16), `SparseVec` (8d1): tekst jak w pgvector (parser jak `strtof`, błędy jak w pgvector), postać w wierszu i klucz indeksu (format 15), porównanie jak w pgvector, jądra odległości (`dense`, `sparse`: suma w f32 po kolei, jak pgvector bez SIMD), `f16` ↔ `f32` |
 | `src/sql/bits.rs` | `BitString` – `bit(n)` i `bit varying(n)` jak w PostgreSQL (tekst `B'..'`/`X'..'`, `&`, `\|`, `#`, przesunięcia, rzutowania z liczb i na liczby), odległości Hamminga i Jaccarda z pgvector |
+| `src/sql/hnsw.rs` | Indeks HNSW (8d2b): klasy operatorów (`Ops`, 14 jak w pgvector), `WITH` (`options` → `Spec`), postać wektora w węźle (`entry_value`, `Point`, `distance`), strony grafu i rekordy węzłów (`Graph`: wstawianie, usuwanie z naprawą sąsiedztw, `clear`, `destroy`), wyszukiwanie z `iterative_scan` (`Search`), sprawdzanie integralności (`check`) |
 | `src/session.rs`, `src/sql/settings.rs` | Sesja SQL (`Session`, `Db::session`) i jej ustawienia (`SET`/`RESET`/`SHOW`, `SessionHandle`, bloki transakcji, `Scope` transakcji) – parametry `hnsw.*` jak w pgvector |
 | `src/sql/vecfn.rs` | Wiązanie i wykonanie operatorów i funkcji wektorów i bitów (`Bound::Vec(Box<VecCall>)`): wybór wariantu jak w PostgreSQL z pgvector (`resolve`: rzutowania niejawne tylko `vector` → `halfvec` → `sparsevec`, najwięcej dokładnych trafień, remis → 42725), odległości, `+ - * \|\|`, `l2_normalize`, `subvector`, `binary_quantize`, `ARRAY[...]::vector` (`from_array`), agregaty `avg`/`sum` |
 | `src/sql/interval.rs` | `Interval` (miesiące, dni, mikrosekundy jak w PostgreSQL), `IntervalFields`: parsowanie (styl PostgreSQL, słowa, `HH:MM:SS`, ISO 8601), tekst, obcinanie do pól i precyzji, działania z datami (`add_to_timestamp`, `between`, `age`) |
@@ -241,7 +243,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–15 (7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami) |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–16 (7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW – tworzy go test `write_format16_fixture` z `#[ignore]`) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
 | `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`) |
@@ -285,7 +287,7 @@ db.checkpoint()       // WAL -> plik bazy; w trybie Normal także punkt trwało�
 db.close()            // checkpoint ze zwróceniem błędu; Drop robi to samo, ale ignoruje błąd
 db.check_integrity()  // -> TreeStats; odpowiednik PRAGMA integrity_check
 db.indexes() / r.indexes() / tx.indexes()  // -> Vec<IndexInfo>: klucze główne i indeksy (dla JDBC getIndexInfo);
-                                              // IndexInfo::method = IndexMethod::BTree | Gin { opclass } (decyzja właściciela, 8c2)
+                                              // IndexInfo::method = IndexMethod::BTree | Gin { opclass } | Hnsw { opclass } (8c2, 8d2b)
 ```
 Limity: `PAGE_SIZE = 4096`, `MAX_KEY_SIZE = 512`, `MAX_VALUE_SIZE = 1 GiB` (jak SQLite; decyzja
 właściciela, grudzień 2026). Pole długości to `u32`, więc limit można podnieść do 4 GiB bez zmiany formatu.
@@ -317,10 +319,10 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 15; wersje 3–14 otwierają się bez konwersji)
+### Format pliku (wersja formatu 16; wersje 3–15 otwierają się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
-(`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5`). Liczby w little-endian.
+(`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5, HnswMeta=7, HnswNodes=8`). Liczby w little-endian.
 
 Strona 0 – nagłówek:
 ```
@@ -382,6 +384,19 @@ bity – bajty z `00` → `00 FF`, `00 00`, liczba bitów u32 BE. Kolejność kl
 PostgreSQL (`bitcmp`). Klucze wektorów gubią `-0`, więc kolumna wektorowa w kluczu głównym jest też w wierszu; klucz bitów odtwarza wartość
 (też jest w wierszu – `key_is_lossless` traktuje bity ostrożnie). Odczyt sprawdza wszystko (wymiary, NaN, nieskończoność, kolejność numerów,
 zera, nieużyte bity) i zwraca `Corruption`. Numer 15 przy CREATE/ALTER, jak przy wersji 9.
+Wersja 16 dodała indeksy HNSW (`sql/hnsw.rs`). W opisie indeksu flaga `16`, za częściami `[klasa operatorów u8][m u8][ef_construction u16 LE]`
+(klasy 1–4 `vector_l2/ip/cosine/l1_ops`, 5–8 to samo dla `halfvec`, 9–12 dla `sparsevec`, 13 `bit_hamming_ops`, 14 `bit_jaccard_ops`; zakresy
+jak w `WITH`, inaczej `Corruption`); dokładnie jedna część, nie UNIQUE, nie razem z GIN. Numer w katalogu (korzeń) wskazuje stronę główną
+(typ 7): `24` punkt wejścia u64 (0 = pusty) | `32` jego warstwa u8 | `40` pierwsza strona węzłów u64 | `48` strona do wstawiania u64 |
+`56` stos pustych stron węzłów u64 | `64` liczba węzłów u64 | `72` korzeń B+drzewa „klucz wiersza → odwołanie 6 B”. Strona węzłów (typ 8,
+łańcuch od `40` przez pole `24`): `6` liczba slotów u16 | `16` początek obszaru rekordów u16 | `18` bajty w dziurach u16 | `24` następna strona u64 |
+`32` następna pusta strona (stos) u64 | od `40` sloty u16 (0 = wolny, najwyżej 255); rekordy rosną od końca strony. Rekord: `0` warstwa L u8 |
+`1` flagi (1 = wektor w łańcuchu przepełnienia) | `2` długość klucza u16 | `4` długość wektora u32 | `8` liczby sąsiadów warstw 0..=L po u8 |
+sąsiedzi (warstwa 0: miejsce na 2·m, wyższe: na m; odwołanie 6 B LE = strona << 8 | slot) | klucz wiersza | wektor albo pierwsza strona łańcucha
+u64. Wektor w węźle: `vector` f32 LE, `halfvec` f16 LE, `sparsevec` `[wymiar u32][nnz u32][numery u32][wartości f32]`, bity `[liczba bitów u32]
+[bajty]`; w klasach `*_cosine_ops` znormalizowany. Warstwa węzła = funkcja skrótu klucza wiersza (FNV-1a + splitmix, rozkład jak w HNSW:
+`floor(-ln(u) / ln(m))`), obcięta tak, by rekord zmieścił się na stronie – ten sam wiersz zawsze dostaje tę samą warstwę. NULL i wektor
+zerowy (cosinus) nie mają węzła. Numer 16 przy CREATE INDEX.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -645,6 +660,29 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `Access::Gin` zbiera klucze wierszy (część wspólna / suma posortowanych list) przy pierwszym odczycie, potem czyta wiersze jak `Points`,
   rosnąco po kluczu głównym (ORDER BY klucza głównego bez sortowania). Koszt: szacunek drzewa dla termu (AND = minimum, OR = suma) ×
   `LOOKUP_COST` – słowo w ponad ~1/6 wierszy przegrywa ze skanem. `EXPLAIN`: `Bitmap Index Scan using ...`.
+- **Indeks HNSW (8d2b)** – decyzje właściciela: pełne zachowanie pgvector, graf na własnych stronach, usuwanie z naprawą od razu.
+  Błędy jak w pgvector: brak klasy domyślnej (także dla `vector` – pgvector jej nie ma) → 42704, zła klasa → 42704/42804, UNIQUE i wiele
+  kolumn → `0A000`, `bit varying`, kolumna bez wymiaru, za dużo wymiarów (vector 2000, halfvec 4000, bit 64 000) i `sparsevec` z ponad 1000
+  niezerowymi → XX000; `WITH`: `m` 2..100 (16), `ef_construction` 4..1000 (64), `ef_construction ≥ 2·m`, komunikaty 22023 jak w PostgreSQL
+  (wartości przez `settings::parse_int`). `ivfflat` → `0A000`. **Planer** (`access::hnsw_choice`): `ORDER BY część operator stała LIMIT n`
+  rosnąco, operator (nie funkcja – `VecCall::op`) z odległością klasy, indeks częściowy przez `usable`; koszt `ef_search × LOOKUP_COST`
+  porównany z najlepszym innym dostępem, więc na małej tabeli wygrywa skan. Kursor daje wiersze w kolejności odległości (bez sortowania);
+  WHERE sprawdzany na wierszu. Bez `iterative_scan` wynik ma najwyżej `ef_search` wierszy (jak pgvector); `strict_order`/`relaxed_order`
+  szuka dalej od odrzuconych kandydatów, aż do `max_scan_tuples` odwiedzonych albo limitu pamięci `4 MiB × scan_mem_multiplier` (liczony
+  w przybliżeniu: węzły × (64 B + wektor)); `strict_order` pomija wyniki bliższe niż ostatnio zwrócony. **Wstawianie** jak w pgvector:
+  zejście zachłanne, `search_layer` z `ef_construction`, heurystyka wyboru sąsiadów (kandydat odpada, gdy jest bliżej już wybranego niż
+  nowego węzła; odrzuceni dopełniają listę); przy pełnej liście sąsiada sprawdzany jest tylko nowy węzeł (dotychczasowi już przeszli
+  heurystykę) – pełna heurystyka na każdej liście była 3× wolniejsza przy budowie przy trafności wyższej o ~1 punkt. **Usuwanie**: każdy
+  sąsiad Y wskazujący na X dostaje `lista \ {X} ∪ N(X)` przyciętą heurystyką; pozostałe odwołania do X trafiają w wolny slot (pomijany) albo
+  w nowy węzeł w tym slocie (zwykła krawędź); usunięty punkt wejścia zastępuje węzeł z najwyższą warstwą (`top`, przegląd stron). Strony
+  węzłów wracają do pliku tylko przy `DROP INDEX`, przepisaniu tabeli i `DELETE` bez `WHERE` (`catalog::clear_index_storage`), więc odwołanie
+  zawsze trafia w stronę węzłów tego indeksu. `check_database` sprawdza układ stron, punkt wejścia (najwyższa warstwa), liczbę węzłów, mapę ↔
+  węzły i zgodność z tabelą. Odległość w grafie: kwadrat L2, ujemny iloczyn (także cosinus po normalizacji), L1, Hamming, Jaccard; jądro
+  gęstych wektorów (`dense`) sumuje w 8 sumach częściowych (SIMD) – wartość wyjściową liczy i tak wykonanie zapytania z wiersza. Zbiory
+  odwiedzonych węzłów mają własny prosty hasher (`RefHasher`; SipHash był widoczny w profilu). Testy: błędy, każda klasa operatorów
+  z `ef_search` ≥ liczbie wierszy (wynik dokładny), trafność, model losowy z osiągalnością całego grafu po każdej zmianie (`relaxed_order`),
+  wyrażenie i częściowy, uszkodzone strony z poprawną sumą kontrolną. Znane: duplikaty i wektory prawie współliniowe (przy iloczynie
+  i cosinusie) psują połączenia (cecha HNSW, pgvector też); przy `m = 2` model losowy znajdował węzeł bez krawędzi wchodzących.
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
   idzie jako `double precision`, `numeric` zostaje `numeric`; `extract` zwraca `numeric` (sekundy ze skalą 6), `date_part` – `double`;
   `date_trunc(date)` daje `timestamptz`. Składnia specjalna (`extract(f FROM x)`, `substring(x FROM a FOR b)`, `position(a IN b)`,
@@ -730,10 +768,13 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   i indeksy na `to_tsvector(...)` przestają pasować do nowych zapytań (w PostgreSQL to samo dzieje się przy wersji głównej – zalecany REINDEX).
   Dlatego wersja jest przypięta dokładnie (`=1.1.0`). Właściciel chce najnowszego Snowball, więc nową wersję bierzemy, ale świadomie: przed
   pierwszym wydaniem bez ograniczeń, po nim – w wersji głównej Jadeite, z testem zgodności (nowe `.differences`) i informacją o REINDEX.
-- Wektory (8d1): bez indeksu HNSW (8d2) i IVFFlat – najbliżsi sąsiedzi pełnym skanem z sortowaniem z LIMIT; `avg`/`sum` wektorów
+- Wektory (8d1): bez IVFFlat; `avg`/`sum` wektorów
   w oknie z ruchomym początkiem liczone od nowa (suma w f32 zależy od kolejności, `is_double`); brak typu tablicowego, więc nie ma
   `vector::real[]` i funkcji zwracających tablice; `halfvec` z tablicy `double precision` idzie przez `real` (podwójne zaokrąglenie
   w skrajnych przypadkach). Ciągi bitów: brak `substring`, `overlay` i `position`.
+- HNSW (8d2b): budowa jednowątkowa, wiersz po wierszu przez pager (pgvector buduje w pamięci i równolegle; 100 tys. × 128 – patrz wyniki);
+  wolne strony węzłów wracają do pliku tylko przy `DROP INDEX`/przepisaniu/`DELETE` bez `WHERE`; jedna kolumna; koszt w planerze
+  nie zależy od `LIMIT` (zawsze `ef_search` odczytów); limit pamięci `iterative_scan` przybliżony; poza testem zgodności (wynik przybliżony).
 - JSON: brak `jsonpath`, `json_agg`/`json_object_agg`,
   `ORDER BY` w agregacie, `jsonb - text[]`, `jsonb_set_lax`, `jsonb_path_*`; ścieżki tylko jako literał.
 - Indeksy: bez `DESC`, `NULLS`, `COLLATE`, `INCLUDE`, `CONCURRENTLY`; implikacja dla indeksów częściowych tylko prosta
@@ -993,6 +1034,21 @@ Dwudziesta czwarta sesja – 8d1, wektory i bity (mediana z 5, na przemian z 8c2
 Dwudziesta piąta sesja – 8d2a, sesja i `SET` (mediana z 5, na przemian z 8d1): bez regresji (−4,9…+6,4%). Najgorsze „SQL pełny skan
 z filtrem” −4,9% i „select po kluczu” −3,3% – pierwszy to znany skok krótkiego przebiegu (por. sesja 20); `Env` ma jedno pole więcej
 (odwołanie do ustawień), `Value`, `Bound`, `State`, `Query` bez zmian, a `Db::execute`/`query` tworzą ustawienia domyślne bez alokacji.
+
+Dwudziesta szósta sesja – 8d2b, HNSW (mediana z 5, na przemian z 8d2a): bez regresji (−4,8…+3,7%; najgorsze „ORDER BY v <-> q” pełnym skanem
+−4,8% – jeden przebieg 0,8 s, ścieżka skanu nietknięta poza dodatkowym sprawdzeniem `hnsw_choice` w planerze). Pierwsza wersja budowała
+100 tys. × 128 w 104 s: odległość szła przez `&mut dyn Iterator` z `match` na element (→ `dense`, 8 sum częściowych: 8,3 → 4,9 s na 10 tys.),
+pełna heurystyka przy każdej aktualizacji listy sąsiada (→ sprawdzany tylko nowy węzeł jak w pgvector: 4,9 → 1,7 s, trafność −1 punkt)
+i SipHash w zbiorze odwiedzonych (→ `RefHasher` + rezerwacja: 1,7 → 1,3 s, zapytania +20–40%). 100 tys. losowych wektorów `vector(128)`
+(rozkład jednostajny w kostce – najtrudniejszy przypadek dla HNSW; na 10 tys. trafność 63 / 84 / 97% przy `ef_search` 40 / 100 / 400):
+
+| Operacja SQL | 8d2b |
+|---|---|
+| `CREATE INDEX ... USING hnsw` (wiersze/s) | ~5 250 (~19 s) |
+| KNN `LIMIT 10`, `ef_search` 40 (zapytania/s; trafność@10) | ~4 700 (27%) |
+| KNN `LIMIT 10`, `ef_search` 200 (zapytania/s; trafność@10) | ~1 540 (59%) |
+| INSERT z indeksem HNSW (1 tx) | ~3 400 |
+| DELETE 10% wierszy z naprawą grafu (wiersze/s) | ~5 500 |
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

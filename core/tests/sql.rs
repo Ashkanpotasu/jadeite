@@ -1541,7 +1541,7 @@ fn older_file_is_upgraded_by_first_compressed_value() {
     db.reopen();
     db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
     db.db = None;
-    assert_eq!(version(&db.path), 15);
+    assert_eq!(version(&db.path), 16);
     db.reopen();
     assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
     db.check_integrity().unwrap();
@@ -3533,3 +3533,478 @@ fn code_of<T: std::fmt::Debug>(r: Result<T, Error>) -> String {
         Err(e) => e.sqlstate().into(),
     }
 }
+
+/// Wektory `dim`-wymiarowe z deterministycznego generatora, jako tekst pgvector.
+fn random_vectors(rng: &mut Rng, n: usize, dim: usize) -> Vec<Vec<f32>> {
+    (0..n).map(|_| (0..dim).map(|_| rng.below(2001) as f32 / 1000.0 - 1.0).collect()).collect()
+}
+
+fn vector_text(v: &[f32]) -> String {
+    format!("[{}]", v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))
+}
+
+fn ids(rows: jadeite::Rows) -> Vec<i32> {
+    rows.map(|r| match r.unwrap()[0] {
+        Value::Integer(i) => i,
+        ref v => panic!("{v:?}"),
+    })
+    .collect()
+}
+
+/// HNSW (8d2b): plan, trafność względem dokładnego wyniku, ustawienia sesji, utrzymanie przy zmianach.
+#[test]
+fn hnsw_index_finds_nearest_neighbors() {
+    let db = TempDb::new();
+    db.execute("CREATE TABLE item (id INT PRIMARY KEY, v VECTOR(8), tag INT)", &[]).unwrap();
+    let mut rng = Rng(0x8D2B);
+    let data = random_vectors(&mut rng, 1500, 8);
+    let mut tx = db.begin().unwrap();
+    for (i, v) in data.iter().enumerate().take(700) {
+        tx.execute("INSERT INTO item VALUES ($1, $2::vector, $3)", &[(i as i32).into(), vector_text(v).into(), (i as i32 % 10).into()]).unwrap();
+    }
+    tx.commit().unwrap();
+    // indeks na istniejących wierszach, potem wstawiane przez INSERT
+    db.execute("CREATE INDEX item_v ON item USING hnsw (v vector_l2_ops) WITH (m = 8, ef_construction = 32)", &[]).unwrap();
+    let mut tx = db.begin().unwrap();
+    for (i, v) in data.iter().enumerate().skip(700) {
+        tx.execute("INSERT INTO item VALUES ($1, $2::vector, $3)", &[(i as i32).into(), vector_text(v).into(), (i as i32 % 10).into()]).unwrap();
+    }
+    tx.commit().unwrap();
+    db.check_integrity().unwrap();
+    let plan = show(&db, "EXPLAIN SELECT id FROM item ORDER BY v <-> '[0,0,0,0,0,0,0,0]' LIMIT 5");
+    assert!(plan.contains("Index Scan using item_v on item"), "{plan}");
+    // funkcja zamiast operatora, DESC, brak LIMIT – bez indeksu (jak w pgvector)
+    for sql in [
+        "EXPLAIN SELECT id FROM item ORDER BY l2_distance(v, '[0,0,0,0,0,0,0,0]') LIMIT 5",
+        "EXPLAIN SELECT id FROM item ORDER BY v <-> '[0,0,0,0,0,0,0,0]' DESC LIMIT 5",
+        "EXPLAIN SELECT id FROM item ORDER BY v <-> '[0,0,0,0,0,0,0,0]'",
+        "EXPLAIN SELECT id FROM item ORDER BY v <=> '[0,0,0,0,0,0,0,0]' LIMIT 5",
+    ] {
+        assert!(!show(&db, sql).contains("item_v"), "{sql}");
+    }
+    // trafność: indeks vs dokładnie (funkcja nie używa indeksu)
+    let s = db.session();
+    let mut hits = 0;
+    let queries = random_vectors(&mut rng, 30, 8);
+    for q in &queries {
+        let q = Value::from(vector_text(q));
+        let approx = ids(s.query("SELECT id FROM item ORDER BY v <-> $1::vector LIMIT 10", std::slice::from_ref(&q)).unwrap());
+        let exact = ids(s.query("SELECT id FROM item ORDER BY l2_distance(v, $1::vector) LIMIT 10", std::slice::from_ref(&q)).unwrap());
+        assert_eq!(approx.len(), 10);
+        hits += approx.iter().filter(|i| exact.contains(i)).count();
+    }
+    assert!(hits >= 270, "recall {hits}/300");
+    // ef_search ogranicza liczbę wierszy (bez iterative_scan), jak w pgvector
+    s.execute("SET hnsw.ef_search = 15", &[]).unwrap();
+    let many = ids(s.query("SELECT id FROM item ORDER BY v <-> '[0,0,0,0,0,0,0,0]' LIMIT 100", &[]).unwrap());
+    assert_eq!(many.len(), 15);
+    // filtr odrzuca część wyników: bez iterative_scan mniej wierszy, ze strict_order – komplet, po kolei
+    let filtered = "SELECT id FROM item WHERE tag = 3 ORDER BY v <-> '[0,0,0,0,0,0,0,0]' LIMIT 20";
+    assert!(ids(s.query(filtered, &[]).unwrap()).len() < 20);
+    s.execute("SET hnsw.iterative_scan = strict_order", &[]).unwrap();
+    let got = ids(s.query(filtered, &[]).unwrap());
+    assert_eq!(got.len(), 20);
+    let distances: Vec<f64> = got
+        .iter()
+        .map(|i| match db.query("SELECT v <-> '[0,0,0,0,0,0,0,0]' FROM item WHERE id = $1", &[(*i).into()]).unwrap().next().unwrap().unwrap()[0] {
+            Value::Double(d) => d,
+            ref v => panic!("{v:?}"),
+        })
+        .collect();
+    assert!(distances.windows(2).all(|w| w[0] <= w[1]), "{distances:?}");
+    s.execute("SET hnsw.iterative_scan = relaxed_order", &[]).unwrap();
+    assert_eq!(ids(s.query(filtered, &[]).unwrap()).len(), 20);
+    s.execute("SET hnsw.max_scan_tuples = 30", &[]).unwrap();
+    assert!(ids(s.query(filtered, &[]).unwrap()).len() < 20);
+    s.execute("RESET ALL", &[]).unwrap();
+
+    // zmiany: DELETE i UPDATE naprawiają graf od razu
+    db.execute("DELETE FROM item WHERE id % 3 = 0", &[]).unwrap();
+    db.execute("UPDATE item SET v = '[1,1,1,1,1,1,1,1]' WHERE id % 3 = 1 AND id < 300", &[]).unwrap();
+    db.execute("UPDATE item SET tag = 99 WHERE id % 3 = 2", &[]).unwrap(); // wektor bez zmian
+    db.check_integrity().unwrap();
+    let near = ids(db.query("SELECT id FROM item ORDER BY v <-> '[1,1,1,1,1,1,1,1]' LIMIT 5", &[]).unwrap());
+    assert!(near.iter().all(|i| i % 3 == 1 && *i < 300), "{near:?}");
+    let mut hits = 0;
+    for q in &queries {
+        let q = Value::from(vector_text(q));
+        let approx = ids(db.query("SELECT id FROM item ORDER BY v <-> $1::vector LIMIT 10", std::slice::from_ref(&q)).unwrap());
+        let exact = ids(db.query("SELECT id FROM item ORDER BY l2_distance(v, $1::vector) LIMIT 10", std::slice::from_ref(&q)).unwrap());
+        hits += approx.iter().filter(|i| exact.contains(i)).count();
+    }
+    assert!(hits >= 250, "recall after changes {hits}/300");
+
+    // NULL nie trafia do indeksu; wszystko usunięte = pusty graf
+    db.execute("INSERT INTO item VALUES (5000, NULL, 0)", &[]).unwrap();
+    assert!(!ids(db.query("SELECT id FROM item ORDER BY v <-> '[0,0,0,0,0,0,0,0]' LIMIT 2000", &[]).unwrap()).contains(&5000));
+    db.execute("DELETE FROM item", &[]).unwrap();
+    db.check_integrity().unwrap();
+    assert!(ids(db.query("SELECT id FROM item ORDER BY v <-> '[0,0,0,0,0,0,0,0]' LIMIT 5", &[]).unwrap()).is_empty());
+    db.execute("INSERT INTO item VALUES (1, '[1,2,3,4,5,6,7,8]', 0)", &[]).unwrap();
+    assert_eq!(ids(db.query("SELECT id FROM item ORDER BY v <-> '[0,0,0,0,0,0,0,0]' LIMIT 5", &[]).unwrap()), [1]);
+    // wymiar zapytania jak przy pełnym skanie
+    assert_eq!(code(&db, "SELECT id FROM item ORDER BY v <-> '[1,2]' LIMIT 5"), "22000");
+    // ALTER (przepisanie tabeli), DROP INDEX, DROP TABLE – żadna strona nie ginie
+    db.execute("ALTER TABLE item ADD COLUMN extra INT DEFAULT 7", &[]).unwrap();
+    db.check_integrity().unwrap();
+    db.execute("DROP INDEX item_v", &[]).unwrap();
+    db.check_integrity().unwrap();
+    db.execute("CREATE INDEX ON item USING hnsw (v vector_cosine_ops)", &[]).unwrap();
+    db.execute("DROP TABLE item", &[]).unwrap();
+    db.check_integrity().unwrap();
+}
+
+/// HNSW: błędy `CREATE INDEX` i `WITH (...)` jak w pgvector.
+#[test]
+fn hnsw_index_errors_like_pgvector() {
+    let db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, v VECTOR(3), h HALFVEC(3), s SPARSEVEC(5), b BIT(8), vb BIT VARYING(8), u VECTOR, big VECTOR(2001), x TEXT)",
+    ]);
+    for (sql, want, message) in [
+        ("CREATE INDEX ON t USING hnsw (x)", "42704", "data type text has no default operator class for access method \"hnsw\""),
+        ("CREATE INDEX ON t USING hnsw (v)", "42704", "data type vector has no default operator class for access method \"hnsw\""),
+        ("CREATE INDEX ON t USING hnsw (b)", "42704", "data type bit has no default operator class for access method \"hnsw\""),
+        ("CREATE INDEX ON t USING hnsw (v foo_ops)", "42704", "operator class \"foo_ops\" does not exist for access method \"hnsw\""),
+        ("CREATE INDEX ON t USING hnsw (v halfvec_l2_ops)", "42804", "operator class \"halfvec_l2_ops\" does not accept data type vector"),
+        ("CREATE UNIQUE INDEX ON t USING hnsw (v vector_l2_ops)", "0A000", "access method \"hnsw\" does not support unique indexes"),
+        ("CREATE INDEX ON t USING hnsw (v vector_l2_ops, h halfvec_l2_ops)", "0A000", "access method \"hnsw\" does not support multicolumn indexes"),
+        ("CREATE INDEX ON t USING hnsw (vb bit_hamming_ops)", "XX000", "type not supported for hnsw index"),
+        ("CREATE INDEX ON t USING hnsw (u vector_l2_ops)", "XX000", "column does not have dimensions"),
+        ("CREATE INDEX ON t USING hnsw (big vector_l2_ops)", "XX000", "column cannot have more than 2000 dimensions for hnsw index"),
+        ("CREATE INDEX ON t USING hnsw (v vector_l2_ops) WITH (foo = 1)", "22023", "unrecognized parameter \"foo\""),
+        ("CREATE INDEX ON t USING hnsw (v vector_l2_ops) WITH (m = 4, m = 5)", "22023", "parameter \"m\" specified more than once"),
+        ("CREATE INDEX ON t USING hnsw (v vector_l2_ops) WITH (m = abc)", "22023", "invalid value for integer option \"m\": abc"),
+        ("CREATE INDEX ON t USING hnsw (v vector_l2_ops) WITH (m = 1)", "22023", "value 1 out of bounds for option \"m\""),
+        ("CREATE INDEX ON t USING hnsw (v vector_l2_ops) WITH (ef_construction = 1001)", "22023", "value 1001 out of bounds for option \"ef_construction\""),
+        ("CREATE INDEX ON t USING hnsw (v vector_l2_ops) WITH (m = 40)", "22023", "ef_construction must be greater than or equal to 2 * m"),
+        ("CREATE INDEX ON t USING btree (v) WITH (m = 4)", "0A000", ""),
+        ("CREATE INDEX ON t USING ivfflat (v vector_l2_ops)", "0A000", ""),
+    ] {
+        let e = sql_error(db.execute(sql, &[]));
+        assert_eq!((e.code, e.message.as_str()), (want, if message.is_empty() { e.message.as_str() } else { message }), "{sql}");
+    }
+    let e = sql_error(db.execute("CREATE INDEX ON t USING hnsw (v vector_l2_ops) WITH (m = 1)", &[]));
+    assert_eq!(e.detail.as_deref(), Some("Valid values are between \"2\" and \"100\"."));
+    // poprawne: wartości jak w PostgreSQL (`0x10`, napis), sparsevec z wymiarem, bity
+    for sql in [
+        "CREATE INDEX ON t USING hnsw (v vector_l2_ops) WITH (m = '16', ef_construction = 64.4)",
+        "CREATE INDEX ON t USING hnsw (h halfvec_cosine_ops)",
+        "CREATE INDEX ON t USING hnsw (s sparsevec_l1_ops)",
+        "CREATE INDEX ON t USING hnsw (b bit_jaccard_ops)",
+    ] {
+        db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // sparsevec ponad 1000 niezerowych elementów nie wejdzie do indeksu
+    db.execute("CREATE TABLE sp (id INT PRIMARY KEY, s SPARSEVEC(2000))", &[]).unwrap();
+    db.execute("CREATE INDEX ON sp USING hnsw (s sparsevec_l2_ops)", &[]).unwrap();
+    let many = format!("{{{}}}/2000", (1..=1001).map(|i| format!("{i}:1")).collect::<Vec<_>>().join(","));
+    let e = sql_error(db.execute("INSERT INTO sp VALUES (1, $1::sparsevec)", &[many.into()]));
+    assert_eq!((e.code, e.message.as_str()), ("XX000", "sparsevec cannot have more than 1000 non-zero elements for hnsw index"));
+    // ALTER COLUMN TYPE na typ bez tej klasy
+    assert_eq!(code(&db, "ALTER TABLE t ALTER COLUMN h TYPE vector(3)"), "42804");
+    db.check_integrity().unwrap();
+}
+
+/// HNSW: każda klasa operatorów; przy `ef_search` ≥ liczbie wierszy wynik jest dokładny.
+#[test]
+fn hnsw_index_all_operator_classes() {
+    let db = TempDb::new();
+    let s = db.session();
+    s.execute("SET hnsw.ef_search = 1000", &[]).unwrap();
+    let mut rng = Rng(0x0A5E_8D2B);
+    for (ty, cast, ops, op) in [
+        ("vector(4)", "::vector", "vector_l2_ops", "<->"),
+        ("vector(4)", "::vector", "vector_ip_ops", "<#>"),
+        ("vector(4)", "::vector", "vector_cosine_ops", "<=>"),
+        ("vector(4)", "::vector", "vector_l1_ops", "<+>"),
+        ("halfvec(4)", "::vector::halfvec", "halfvec_l2_ops", "<->"),
+        ("halfvec(4)", "::vector::halfvec", "halfvec_ip_ops", "<#>"),
+        ("halfvec(4)", "::vector::halfvec", "halfvec_cosine_ops", "<=>"),
+        ("halfvec(4)", "::vector::halfvec", "halfvec_l1_ops", "<+>"),
+        ("sparsevec(4)", "::vector::sparsevec", "sparsevec_l2_ops", "<->"),
+        ("sparsevec(4)", "::vector::sparsevec", "sparsevec_ip_ops", "<#>"),
+        ("sparsevec(4)", "::vector::sparsevec", "sparsevec_cosine_ops", "<=>"),
+        ("sparsevec(4)", "::vector::sparsevec", "sparsevec_l1_ops", "<+>"),
+        ("bit(16)", "::bit(16)", "bit_hamming_ops", "<~>"),
+        ("bit(16)", "::bit(16)", "bit_jaccard_ops", "<%>"),
+    ] {
+        let bits = ty.starts_with("bit");
+        let value = |rng: &mut Rng| -> String {
+            if bits {
+                (0..16).map(|_| if rng.below(2) == 0 { '0' } else { '1' }).collect()
+            } else {
+                // część elementów zerowa – sparsevec ma wtedy mniej wpisów
+                vector_text(&(0..4).map(|_| if rng.below(3) == 0 { 0.0 } else { rng.below(201) as f32 / 100.0 - 1.0 }).collect::<Vec<_>>())
+            }
+        };
+        db.execute(&format!("CREATE TABLE k (id INT PRIMARY KEY, v {ty})"), &[]).unwrap();
+        db.execute(&format!("CREATE INDEX k_v ON k USING hnsw (v {ops}) WITH (m = 4, ef_construction = 8)"), &[]).unwrap();
+        // wektor zerowy i NULL: w indeksie cosinusowym ich nie ma
+        let zero = if bits { "0".repeat(16) } else { "[0,0,0,0]".into() };
+        db.execute(&format!("INSERT INTO k VALUES (0, $1{cast}), (1, NULL)"), &[zero.into()]).unwrap();
+        for id in 2..80 {
+            db.execute(&format!("INSERT INTO k VALUES ($1, $2{cast})"), &[id.into(), value(&mut rng).into()]).unwrap();
+        }
+        db.check_integrity().unwrap();
+        for _ in 0..5 {
+            let q = Value::from(value(&mut rng));
+            let approx = format!("SELECT id, (v {op} $1{cast})::text FROM k ORDER BY v {op} $1{cast} LIMIT 10");
+            let plan = show(&db, &format!("EXPLAIN {}", approx.replace("$1", &format!("'{q}'"))));
+            assert!(plan.contains("Index Scan using k_v"), "{ops}: {plan}");
+            let exact = format!("SELECT id, (v {op} $1{cast})::text FROM k WHERE v IS NOT NULL ORDER BY (v {op} $1{cast}) * 1, id LIMIT 10");
+            let got: Vec<(i32, String)> = s
+                .query(&approx, std::slice::from_ref(&q))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .map(|r| (r[0].to_string().parse().unwrap(), r[1].to_string()))
+                .collect();
+            let want: Vec<String> = s.query(&exact, std::slice::from_ref(&q)).unwrap().map(|r| r.unwrap()[1].to_string()).collect();
+            let got_d: Vec<String> = got.iter().map(|(_, d)| d.clone()).collect();
+            if ops.contains("cosine") {
+                assert!(got.iter().all(|(id, _)| *id >= 2), "{ops}: {got:?}");
+                let want: Vec<String> = want.into_iter().filter(|d| d != "NaN").collect();
+                assert_eq!(got_d[..want.len().min(10)], want[..want.len().min(10)], "{ops} {q}");
+            } else {
+                assert_eq!(got_d, want, "{ops} {q}");
+            }
+        }
+        db.execute("DROP TABLE k", &[]).unwrap();
+        db.check_integrity().unwrap();
+    }
+}
+
+/// HNSW na wyrażeniu i częściowy (planer jak dla B+drzewa: część i warunek muszą pasować).
+#[test]
+fn hnsw_expression_and_partial_index() {
+    let db = TempDb::with(&[
+        "CREATE TABLE d (id INT PRIMARY KEY, v VECTOR(4), kind INT)",
+        "INSERT INTO d SELECT i, ('[' || (i % 7) || ',' || (i % 5) || ',' || (i % 3) || ',' || (i % 2) || ']')::vector, i % 2 FROM generate_series(1, 200) i",
+        "CREATE INDEX d_bq ON d USING hnsw ((binary_quantize(v)::bit(4)) bit_hamming_ops)",
+        "CREATE INDEX d_part ON d USING hnsw (v vector_l2_ops) WHERE kind = 1",
+    ]);
+    db.check_integrity().unwrap();
+    let plan = show(&db, "EXPLAIN SELECT id FROM d ORDER BY binary_quantize(v)::bit(4) <~> B'1111' LIMIT 5");
+    assert!(plan.contains("d_bq"), "{plan}");
+    let plan = show(&db, "EXPLAIN SELECT id FROM d WHERE kind = 1 ORDER BY v <-> '[1,1,1,1]' LIMIT 5");
+    assert!(plan.contains("d_part"), "{plan}");
+    let plan = show(&db, "EXPLAIN SELECT id FROM d ORDER BY v <-> '[1,1,1,1]' LIMIT 5");
+    assert!(!plan.contains("d_part"), "{plan}");
+    let near = |db: &Db, col: &str| {
+        let q = format!("SELECT id FROM d WHERE kind = 1 ORDER BY {col} <-> '[1,1,1,1]' LIMIT 3");
+        let exact = format!("SELECT id FROM d WHERE kind = 1 ORDER BY ({col} <-> '[1,1,1,1]') * 1, id LIMIT 3");
+        // przy remisach kolejność z grafu może być inna – porównujemy odległości
+        let d = |sql: &str| show(db, &format!("SELECT {col} <-> '[1,1,1,1]' FROM ({sql}) s JOIN d USING (id)"));
+        assert_eq!(d(&q), d(&exact), "{q}");
+        show(db, &q)
+    };
+    let before = near(&db, "v");
+    // wiersz przestaje spełniać warunek – znika z indeksu częściowego
+    let first: i32 = before.split("; ").next().unwrap().parse().unwrap();
+    db.execute("UPDATE d SET kind = 0 WHERE id = $1", &[first.into()]).unwrap();
+    assert!(!near(&db, "v").split("; ").any(|i| i == first.to_string()));
+    // RENAME COLUMN i przepisanie tabeli zachowują indeksy
+    db.execute("ALTER TABLE d RENAME COLUMN v TO w", &[]).unwrap();
+    db.execute("ALTER TABLE d ALTER COLUMN kind TYPE BIGINT", &[]).unwrap();
+    db.check_integrity().unwrap();
+    assert!(show(&db, "EXPLAIN SELECT id FROM d WHERE kind = 1 ORDER BY w <-> '[1,1,1,1]' LIMIT 5").contains("d_part"));
+    near(&db, "w");
+    // DROP COLUMN usuwa oba indeksy
+    db.execute("ALTER TABLE d DROP COLUMN w", &[]).unwrap();
+    db.check_integrity().unwrap();
+    assert_eq!(show(&db, "SELECT count(*) FROM d"), "200");
+}
+
+/// HNSW: losowe zmiany porównywane z dokładnym wynikiem, z ponownym otwieraniem bazy i małym cache.
+#[test]
+fn hnsw_index_matches_exact_model() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE m (id INT PRIMARY KEY, v VECTOR(3))",
+        "CREATE INDEX m_v ON m USING hnsw (v vector_l2_ops) WITH (m = 4, ef_construction = 16)",
+    ]);
+    let mut rng = Rng(0x40DE_8D2B);
+    let mut model: std::collections::BTreeMap<i32, Option<Vec<f32>>> = Default::default();
+    let random = |rng: &mut Rng| (0..3).map(|_| rng.below(21) as f32 / 10.0 - 1.0).collect::<Vec<f32>>();
+    for step in 0..1500 {
+        let id = rng.below(400) as i32;
+        let r = rng.below(10);
+        let mut tx = db.begin().unwrap();
+        if r < 6 {
+            let v = (rng.below(10) != 0).then(|| random(&mut rng));
+            let text = v.as_deref().map(vector_text).map(Value::from).unwrap_or(Value::Null);
+            if model.contains_key(&id) {
+                tx.execute("UPDATE m SET v = $2::vector WHERE id = $1", &[id.into(), text]).unwrap();
+            } else {
+                tx.execute("INSERT INTO m VALUES ($1, $2::vector)", &[id.into(), text]).unwrap();
+            }
+            model.insert(id, v);
+        } else if r < 8 {
+            tx.execute("DELETE FROM m WHERE id = $1", &[id.into()]).unwrap();
+            model.remove(&id);
+        } else {
+            // kilka zmian i rollback – graf musi wrócić do stanu sprzed transakcji
+            tx.execute("DELETE FROM m WHERE id < $1", &[id.into()]).unwrap();
+            tx.execute("INSERT INTO m VALUES (1000, '[0,0,0]')", &[]).unwrap();
+            tx.rollback();
+            continue;
+        }
+        tx.commit().unwrap();
+        if step % 300 == 299 {
+            db.reopen();
+        }
+        if step % 10 == 9 {
+            db.check_integrity().unwrap();
+            // indeks (koszt ef_search × odczyt < skan); relaxed_order przechodzi cały graf, więc każdy wiersz
+            // z wektorem musi być osiągalny – usuwanie naprawia sąsiedztwa od razu
+            let s = db.session();
+            s.execute("SET hnsw.ef_search = 10", &[]).unwrap();
+            s.execute("SET hnsw.iterative_scan = relaxed_order", &[]).unwrap();
+            let q = vector_text(&random(&mut rng));
+            let sql = "SELECT id FROM m ORDER BY v <-> $1::vector LIMIT 100000";
+            let plan: Vec<String> = s.query(&format!("EXPLAIN {}", sql.replace("$1", &format!("'{q}'"))), &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect();
+            let want: Vec<i32> = model.iter().filter(|m| m.1.is_some()).map(|m| *m.0).collect();
+            if !plan.concat().contains("Index Scan using m_v") {
+                assert!(want.len() < 100, "{plan:?}");
+                continue;
+            }
+            let mut got = ids(s.query(sql, &[q.into()]).unwrap());
+            got.sort_unstable();
+            assert_eq!(got, want, "step {step}");
+        }
+    }
+}
+
+
+/// Plik zapisany przez wersję z formatem 16 (indeksy HNSW: wszystkie rodzaje wektorów, częściowy, na wyrażeniu,
+/// wektor w łańcuchu przepełnienia, wiersze usunięte i zmienione). Plik tworzy `write_format16_fixture`.
+#[test]
+fn hnsw_format_16_file_still_works() {
+    let mut db = TempDb::new();
+    db.db = None;
+    remove(&db.path);
+    std::fs::write(&db.path, include_bytes!("data/format16.jdt")).unwrap();
+    db.reopen();
+    db.check_integrity().unwrap();
+    let big = |x: u32| format!("[{}{x}]", format!("{x},").repeat(1099));
+    check(&db, &[
+        ("SELECT count(*) FROM doc", "26"),
+        ("SELECT id FROM doc ORDER BY v <-> '[5,2,-5]' LIMIT 3", "5; 4; 6"),
+        ("SELECT id FROM doc ORDER BY s <#> '{5:1,6:1}/100' LIMIT 2", "5; 4"),
+        ("SELECT id FROM doc ORDER BY b::bit(4) <%> B'1111' LIMIT 3", "15; 11; 13"),
+        (&format!("SELECT id FROM doc ORDER BY big <+> '{}' LIMIT 3", big(2)), "2; 1; 3"),
+    ]);
+    // tyle wierszy, że planer wybiera indeksy; nowe wektory leżą daleko od starych
+    db.execute(
+        &format!("INSERT INTO doc SELECT i, ('[' || i || ',0,0]')::vector, NULL, NULL, B'0001', \
+         CASE WHEN i < 104 THEN '{}'::vector END, 1 FROM generate_series(100, 499) i", big(9)),
+        &[],
+    )
+    .unwrap();
+    db.reopen();
+    db.check_integrity().unwrap();
+    for (sql, ix, want) in [
+        ("SELECT id FROM doc ORDER BY v <-> '[5,2,-5]' LIMIT 3", "doc_v", "5; 4; 6".to_string()),
+        ("SELECT id FROM doc ORDER BY v <-> '[300.2,0,0]' LIMIT 3", "doc_v", "300; 301; 299".into()),
+        ("SELECT id FROM doc ORDER BY s <#> '{5:1,6:1}/100' LIMIT 2", "doc_s", "5; 4".into()),
+        ("SELECT h FROM doc WHERE kind = 1 ORDER BY h <=> '[0,1]' LIMIT 2", "doc_h", "[1,1]; [1,1]".into()),
+        (&format!("SELECT id FROM doc ORDER BY big <+> '{}' LIMIT 3", big(2)), "doc_big", "2; 1; 3".into()),
+    ] {
+        let plan = show(&db, &format!("EXPLAIN {sql}"));
+        assert!(plan.contains(&format!("Index Scan using {ix}")), "{sql}: {plan}");
+        assert_eq!(show(&db, sql), want, "{sql}");
+    }
+    db.execute("DELETE FROM doc WHERE id % 2 = 0", &[]).unwrap();
+    db.execute("DROP INDEX doc_big", &[]).unwrap();
+    db.check_integrity().unwrap();
+    assert_eq!(show(&db, "SELECT id FROM doc ORDER BY v <-> '[300.2,0,0]' LIMIT 3"), "301; 299; 303");
+}
+
+/// Uszkodzone strony HNSW (z poprawną sumą kontrolną, więc psucie dociera do kodu grafu) dają błąd
+/// albo poprawny wynik – nigdy panikę ani pętlę bez końca.
+#[test]
+fn corrupted_hnsw_pages_never_panic() {
+    let original = include_bytes!("data/format16.jdt");
+    let pages: Vec<usize> = (0..original.len() / 4096).filter(|&p| matches!(original[p * 4096 + 4], 7 | 8)).collect();
+    assert!(pages.len() >= 10, "{pages:?}");
+    let mut rng = Rng(0xBAD_8D2B);
+    let rounds = if cfg!(debug_assertions) { 25 } else { 120 };
+    for round in 0..rounds {
+        let mut bytes = original.to_vec();
+        if round == 0 {
+            // bez uszkodzeń: zapytania testu idą przez indeksy
+            let mut db = TempDb::new();
+            db.db = None;
+            std::fs::write(&db.path, &bytes).unwrap();
+            db.reopen();
+            let s = db.session();
+            s.execute("SET hnsw.ef_search = 1", &[]).unwrap();
+            let plan: Vec<String> = s.query("EXPLAIN SELECT id FROM doc ORDER BY s <#> '{5:1}/100' LIMIT 50", &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect();
+            assert!(plan.concat().contains("Index Scan using doc_s"), "{plan:?}");
+        }
+        let page = pages[rng.below(pages.len() as u64) as usize];
+        let buf = &mut bytes[page * 4096..(page + 1) * 4096];
+        for _ in 0..1 + rng.below(4) {
+            // głównie nagłówek strony, sloty i nagłówki rekordów (liczniki sąsiadów, długości)
+            let pos = if rng.below(3) == 0 { 5 + rng.below(4091) } else { 5 + rng.below(200) };
+            let pos = if rng.below(2) == 0 && buf[16] != 0 {
+                // albo początek obszaru rekordów
+                (usize::from(u16::from_le_bytes([buf[16], buf[17]])) + rng.below(64) as usize).min(4095)
+            } else {
+                pos as usize
+            };
+            buf[pos] = rng.below(256) as u8;
+        }
+        let seed = crc32c::crc32c(&(page as u64).to_le_bytes());
+        let crc = crc32c::crc32c_append(seed, &buf[4..]);
+        buf[..4].copy_from_slice(&crc.to_le_bytes());
+        let mut db = TempDb::new();
+        db.db = None;
+        remove(&db.path);
+        std::fs::write(&db.path, &bytes).unwrap();
+        db.reopen();
+        let _ = db.check_integrity();
+        let s = db.session();
+        s.execute("SET hnsw.ef_search = 1", &[]).unwrap(); // koszt indeksu < skanu 26 wierszy
+        s.execute("SET hnsw.iterative_scan = relaxed_order", &[]).unwrap();
+        for sql in [
+            "SELECT id FROM doc ORDER BY v <-> '[5,2,-5]' LIMIT 50",
+            "SELECT id FROM doc WHERE kind = 1 ORDER BY h <=> '[0,1]' LIMIT 50",
+            "SELECT id FROM doc ORDER BY s <#> '{5:1}/100' LIMIT 50",
+            "SELECT id FROM doc ORDER BY b::bit(4) <%> B'1111' LIMIT 50",
+        ] {
+            if let Ok(rows) = s.query(sql, &[]) {
+                rows.for_each(drop);
+            }
+        }
+        let _ = db.execute("INSERT INTO doc (id, v, h, s, b, kind) VALUES (1000, '[1,1,1]', '[1,2]', '{3:1}/100', B'1010', 1)", &[]);
+        let _ = db.execute("DELETE FROM doc WHERE id < 12", &[]);
+        let _ = db.execute("UPDATE doc SET v = '[9,9,9]', s = '{9:9}/100' WHERE id > 20", &[]);
+    }
+}
+
+#[test]
+#[ignore]
+fn write_format16_fixture() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/format16.jdt");
+    remove(&path);
+    let db = Db::open(&path).unwrap();
+    for sql in [
+        "CREATE TABLE doc (id INT PRIMARY KEY, v VECTOR(3), h HALFVEC(2), s SPARSEVEC(100), b BIT(4), big VECTOR(1100), kind INT)",
+        "CREATE INDEX doc_v ON doc USING hnsw (v vector_l2_ops) WITH (m = 4, ef_construction = 10)",
+        "CREATE INDEX doc_h ON doc USING hnsw (h halfvec_cosine_ops) WHERE kind = 1",
+        "CREATE INDEX doc_s ON doc USING hnsw (s sparsevec_ip_ops)",
+        "CREATE INDEX doc_b ON doc USING hnsw ((b::bit(4)) bit_jaccard_ops)",
+        "CREATE INDEX doc_big ON doc USING hnsw (big vector_l1_ops)",
+        "INSERT INTO doc SELECT i, ('[' || i || ',' || (i % 3) || ',' || -i || ']')::vector, ('[' || (i % 4) || ',1]')::halfvec, \
+         ('{' || (i % 100 + 1) || ':' || i || '}/100')::sparsevec, (i % 16)::bit(4), \
+         CASE WHEN i <= 3 THEN ('[' || repeat(i || ',', 1099) || i || ']')::vector END, i % 2 FROM generate_series(1, 30) i",
+        "DELETE FROM doc WHERE id % 7 = 0",
+        "UPDATE doc SET v = '[0,0,0]', big = NULL WHERE id = 10",
+    ] {
+        db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.check_integrity().unwrap();
+    db.close().unwrap();
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+}
+
+

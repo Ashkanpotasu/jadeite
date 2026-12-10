@@ -6,7 +6,7 @@ w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; st
 Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika).
 
 ```bash
-cargo test --release                      # 152 testy (w tym setki symulowanych awarii)
+cargo test --release                      # 158 testów (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
 cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę natywną (cargo), testy JUnit i test Spring Boot
 ```
@@ -158,11 +158,18 @@ CREATE TABLE item (id INT PRIMARY KEY, title TEXT, embedding VECTOR(3));
 INSERT INTO item VALUES (1, 'kot', '[1,0.5,0]'), (2, 'pies', '[0.9,0.6,0.1]'), (3, 'samochód', '[0,0.1,1]');
 -- pięć najbliższych (odległość cosinusowa; `<->` = euklidesowa, `<#>` = ujemny iloczyn skalarny, `<+>` = L1)
 SELECT id, title FROM item ORDER BY embedding <=> '[1,0.5,0.05]' LIMIT 5;
+
+-- indeks HNSW (wynik przybliżony, jak w pgvector): klasa operatorów wybiera odległość
+CREATE INDEX ON item USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);
+SET hnsw.ef_search = 100;                    -- więcej kandydatów: wolniej, ale dokładniej (domyślnie 40)
+SET hnsw.iterative_scan = relaxed_order;     -- z WHERE szukaj dalej, aż zbierze się LIMIT wierszy
+SELECT id, title FROM item WHERE id > 1 ORDER BY embedding <=> '[1,0.5,0.05]' LIMIT 5;
 ```
 
 Z Javy wektor to `float[]`: `ps.setObject(1, new float[] {1, 0.5f, 0})`, `rs.getObject(1, float[].class)`. Te same wyniki, komunikaty
-i kody błędów co pgvector – sprawdza to test zgodności z prawdziwym PostgreSQL z pgvector. Indeks HNSW – w następnym kroku (8d2);
-na razie wyszukiwanie najbliższych czyta całą tabelę.
+i kody błędów co pgvector – sprawdza to test zgodności z prawdziwym PostgreSQL z pgvector. Indeks HNSW działa jak w pgvector:
+planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operator pasuje do klasy indeksu; `SET` działa w sesji
+(`db.session()` w Ruście, każde połączenie JDBC ma własną). Bez indeksu wyszukiwanie najbliższych czyta całą tabelę.
 
 ## Co już działa
 
@@ -176,7 +183,7 @@ na razie wyszukiwanie najbliższych czyta całą tabelę.
 | JSON | jak w PostgreSQL: `jsonb` (postać binarna, klucze posortowane, kolejność i równość – także w kluczu głównym, `UNIQUE` i indeksie) i `json` (sprawdzony tekst); operatory `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?\|`, `?&`, `\|\|`, `-`, `#-`; funkcje `to_jsonb`, `jsonb_build_object/array`, `jsonb_set`, `jsonb_insert`, `jsonb_typeof`, `jsonb_array_length`, `jsonb_strip_nulls`, `jsonb_pretty`, `jsonb_extract_path(_text)` (i odpowiedniki `json_*`), agregaty `jsonb_agg`, `jsonb_object_agg`; indeks GIN (`jsonb_ops` dla `@>`, `?`, `?\|`, `?&`; `jsonb_path_ops` – mniejszy, tylko `@>`); te same komunikaty i kody błędów co PostgreSQL |
 | Funkcje skalarne | jak w PostgreSQL (te same typy wyników i kody błędów): tekst – `substring`/`substr`, `position`/`strpos`, `trim` (`BOTH`/`LEADING`/`TRAILING`), `btrim`/`ltrim`/`rtrim`, `left`, `right`, `lpad`, `rpad`, `repeat`, `reverse`, `replace`, `initcap`, `concat`, `concat_ws`, `split_part`, `starts_with`, `overlay`, `chr`, `ascii`, `octet_length`, `bit_length` (oraz wcześniejsze `upper`, `lower`, `length`, `coalesce`, `nullif`...); liczby – `ceil`, `floor`, `trunc`, `round`, `sign`, `mod`, `power`, `sqrt`, `cbrt`, `exp`, `ln`, `log`, `pi`, funkcje trygonometryczne, `random`, `greatest`, `least`; daty – `extract`, `date_part`, `date_trunc`, `localtime`, `age`, `justify_days`/`justify_hours`/`justify_interval`, `make_interval`; działania na datach jak w PostgreSQL (`now() - interval '1 day'`, `timestamp - timestamp`, `interval * 2`, `sum`/`avg` interwałów) |
 | Pełny tekst | jak w PostgreSQL: typy `tsvector` i `tsquery`, `to_tsvector`, `to_tsquery`, `plainto_tsquery`, `phraseto_tsquery`, `websearch_to_tsquery` (składnia wyszukiwarki: `"fraza"`, `or`, `-słowo`), operator `@@` (też `tekst @@ tekst`), frazy (`<->`, `<N>`), prefiksy (`kot:*`), wagi (`setweight`, `kot:A`); ranking `ts_rank`, `ts_rank_cd` (z wagami i normalizacją); `ts_headline` (fragmenty z zaznaczeniem, opcje `MaxWords`, `MinWords`, `MaxFragments`, `StartSel`...); `length`, `strip`, `numnode`, `querytree`, `ts_delete`, `ts_filter`, `array_to_tsvector`, operatory `\|\|`, `&&`, `!!`; konfiguracje `simple` i 31 języków jak w PostgreSQL 19 (`polish`, `english`, `german`, `french`, `russian`...; stemmery z najnowszego Snowball 3.2), listy stop-słów jak w PostgreSQL – a `polish` ma własną (PostgreSQL 19 nie ma listy dla polskiego); indeks GIN (`CREATE INDEX ... USING gin (v)` albo na `to_tsvector('polish', body)`) dla `@@` |
-| Wektory | jak w pgvector: `vector` (`float4`, do 16 000 wymiarów), `halfvec` (`float2`), `sparsevec` (rzadki, do 16 000 niezerowych elementów) i `bit`; odległości `<->` (L2), `<#>` (ujemny iloczyn skalarny), `<=>` (cosinusowa), `<+>` (L1), `<~>` (Hamminga), `<%>` (Jaccarda) i funkcje `l2_distance`, `inner_product`, `cosine_distance`, `l1_distance`, `hamming_distance`, `jaccard_distance`; `vector_dims`, `vector_norm`, `l2_norm`, `l2_normalize`, `binary_quantize`, `subvector`, `+`, `-`, `*`, `\|\|`; agregaty `avg`, `sum`; rzutowania między rodzajami wektorów i z tablic (`ARRAY[1,2,3]::vector`); porównania, klucz główny, `UNIQUE` i indeks B-drzewa na wektorze |
+| Wektory | jak w pgvector: `vector` (`float4`, do 16 000 wymiarów), `halfvec` (`float2`), `sparsevec` (rzadki, do 16 000 niezerowych elementów) i `bit`; odległości `<->` (L2), `<#>` (ujemny iloczyn skalarny), `<=>` (cosinusowa), `<+>` (L1), `<~>` (Hamminga), `<%>` (Jaccarda) i funkcje `l2_distance`, `inner_product`, `cosine_distance`, `l1_distance`, `hamming_distance`, `jaccard_distance`; `vector_dims`, `vector_norm`, `l2_norm`, `l2_normalize`, `binary_quantize`, `subvector`, `+`, `-`, `*`, `\|\|`; agregaty `avg`, `sum`; rzutowania między rodzajami wektorów i z tablic (`ARRAY[1,2,3]::vector`); porównania, klucz główny, `UNIQUE` i indeks B-drzewa na wektorze; indeks **HNSW** jak w pgvector (`USING hnsw`, klasy `vector_l2_ops`, `vector_ip_ops`, `vector_cosine_ops`, `vector_l1_ops`, te same dla `halfvec` i `sparsevec`, `bit_hamming_ops`, `bit_jaccard_ops`; `WITH (m, ef_construction)`; częściowy i na wyrażeniu, np. `(binary_quantize(v)::bit(1536))`; `hnsw.ef_search`, `hnsw.iterative_scan` = `strict_order`/`relaxed_order`, `hnsw.max_scan_tuples`, `hnsw.scan_mem_multiplier`; usunięcie wiersza od razu naprawia graf, bez `VACUUM`) |
 | Ciągi bitów | jak w PostgreSQL: `bit(n)`, `bit varying(n)`, literały `B'1010'` i `X'A5'`, `&`, `\|`, `#`, `~`, `<<`, `>>`, `\|\|`, `length`, `bit_count`, `get_bit`, `set_bit`, rzutowania na liczby i z liczb |
 | Funkcje w FROM | `generate_series` (liczby całkowite, `numeric` i daty z krokiem `interval`), `unnest`, `jsonb_array_elements(_text)`, `jsonb_each(_text)`, `jsonb_object_keys` (i odpowiedniki `json_*`); `WITH ORDINALITY`, aliasy kolumn; argumenty mogą czytać tabele stojące wcześniej w FROM (jak `LATERAL` w PostgreSQL), np. `FROM doc, jsonb_array_elements(doc.body->'tags') t`; wiersze powstają na bieżąco (`LIMIT` przerywa liczenie); zwykła funkcja w FROM daje jeden wiersz (`FROM doc, to_tsquery('kot') q`) |
 | Cache | współdzielony, 16 części (blokady odczytu), algorytm CLOCK, rozmiar konfigurowalny |
@@ -226,6 +233,9 @@ na razie wyszukiwanie najbliższych czyta całą tabelę.
 | SQL: `v @@ 'słowo'` przez indeks GIN (~100 trafień na zapytanie) | ~9 700 zapytań/s |
 | SQL: INSERT `vector(128)` (1 transakcja) | ~460 000 |
 | SQL: `ORDER BY v <-> $1 LIMIT 10` bez indeksu, 128 wymiarów | ~2 500 000 wierszy/s |
+| SQL: `CREATE INDEX ... USING hnsw` (100 tys. × `vector(128)`, `m = 16`, `ef_construction = 64`) | ~5 200 wierszy/s (~19 s) |
+| SQL: `ORDER BY v <-> $1 LIMIT 10` przez HNSW, `ef_search` 40 / 200 | ~4 700 / ~1 500 zapytań/s |
+| SQL: INSERT / DELETE `vector(128)` z indeksem HNSW | ~3 400 / ~5 500 |
 | JDBC (Java 25): INSERT w 1 transakcji / SELECT po kluczu głównym | ~980 000 / ~740 000 |
 
 ## Ograniczenia obecnej wersji
@@ -236,9 +246,13 @@ na razie wyszukiwanie najbliższych czyta całą tabelę.
   warunki `AND` (`v @@ 'a' AND j ? 'k'` – oba z jednego indeksu), ale nie `OR` między osobnymi warunkami WHERE (`v @@ 'a' OR v @@ 'b'` czyta
   całą tabelę; `v @@ 'a | b'` używa indeksu). Każda para (słowo, wiersz) to osobny wpis w B+drzewie, więc indeks jest większy niż w
   PostgreSQL (tam listy wierszy są kompresowane). Napisy w `jsonb_ops` dłuższe niż 200 B są w indeksie obcinane (wiersz i tak jest sprawdzany).
-- Wektory: bez indeksu HNSW (najbliżsi sąsiedzi pełnym skanem – indeks w 8d2) i bez IVFFlat; `avg`/`sum` wektorów w ruchomym oknie liczone
-  od nowa dla każdej ramki; tablice tylko jako `ARRAY[...]::vector` (bez rzutowania wektora na tablicę). Ciągi bitów bez `substring`,
-  `overlay` i `position`.
+- Wektory: bez IVFFlat; `avg`/`sum` wektorów w ruchomym oknie liczone od nowa dla każdej ramki; tablice tylko jako `ARRAY[...]::vector`
+  (bez rzutowania wektora na tablicę). Ciągi bitów bez `substring`, `overlay` i `position`.
+- HNSW: wynik przybliżony, jak w pgvector (test zgodności go nie obejmuje). Budowa indeksu jest jednowątkowa i idzie wiersz po wierszu przez
+  zwykłe strony (pgvector buduje graf w pamięci, równolegle). Strony usuniętych węzłów są używane ponownie, ale do pliku wracają dopiero po
+  `DROP INDEX` (albo przepisaniu tabeli). Limit pamięci `iterative_scan` jest liczony w przybliżeniu. Jak w każdym HNSW: wiele identycznych
+  albo prawie identycznych wektorów (także leżących na jednej prostej przy iloczynie skalarnym lub cosinusie) psuje połączenia grafu, więc
+  część wierszy może przestać być znajdowana; przy `m = 2` (najmniejsze dozwolone) zdarza się to i na zwykłych danych.
 - JSON: brak `jsonpath`, `json_agg`/`json_object_agg` i `ORDER BY` wewnątrz agregatu; ścieżki (`#>`, `jsonb_set`) i listy kluczy (`?|`) tylko jako literał `'{a,b}'`, bo nie ma jeszcze typu tablicowego.
 - JDBC: brak savepointów, `CallableStatement`, `ParameterMetaData`, `getBlob`/`getClob` (są `getBytes`/`getString`), wyników
   przewijanych i modyfikowalnych, `Statement.cancel` i limitu czasu zapytania, sekwencji `{fn ...}`; brak bazy w pamięci (`jdbc:jadeite:mem:`).
@@ -270,7 +284,7 @@ na razie wyszukiwanie najbliższych czyta całą tabelę.
 5. ✅ Parser SQL, katalog, executor, klucze obce, `ALTER TABLE`, `information_schema`
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
 7. ✅ Szyfrowanie, kompresja dużych wartości
-8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅, indeksy na wyrażeniach i częściowe ✅), wyszukiwanie pełnotekstowe (typy, funkcje, ranking ✅; indeks GIN ✅), wektorowe (typy, operatory, funkcje ✅; sesja i `SET` ✅; indeks HNSW), PITR
+8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅, indeksy na wyrażeniach i częściowe ✅), wyszukiwanie pełnotekstowe (typy, funkcje, ranking ✅; indeks GIN ✅), wektorowe (typy, operatory, funkcje ✅; sesja i `SET` ✅; indeks HNSW ✅), PITR
 9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, Liquibase ✅, `INTERVAL` ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions – przygotowane, czeka na pierwsze wydanie)
 
 ## Licencja

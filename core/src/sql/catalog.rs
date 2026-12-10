@@ -14,6 +14,8 @@
 //!       (od wersji opisu 4) zamiast numerów: [liczba części] i każda [numer kolumny + 1] albo [0][tekst wyrażenia];
 //!       flaga 4 = częściowy ([tekst warunku] na końcu), flaga 8 = GIN (format pliku 14): za częściami [klasa operatorów u8:
 //!       1 tsvector_ops, 2 jsonb_ops, 3 jsonb_path_ops]; GIN ma dokładnie jedną część i nie jest unikalny
+//!       flaga 16 = HNSW (format pliku 16): za częściami [klasa operatorów u8 (`hnsw::Ops`)][m u8][ef_construction u16 LE];
+//!       jedna część, nie unikalny; korzeń = strona główna grafu (`sql/hnsw.rs`)
 //!   (od wersji opisu 2) [liczba warunków CHECK] i na warunek: [nazwa][tekst]
 //!   (od wersji opisu 3) [liczba kluczy obcych] i na klucz:
 //!       [nazwa][liczba kolumn][numery...][tabela docelowa][nazwa kolumny docelowej...]
@@ -35,6 +37,7 @@ use super::ast::{Action, Expr, Identity, SequenceOptions};
 use super::codec::{Reader, key_is_lossless, put_varint};
 use super::expr::{Binder, Bound as BoundExpr, ScopeTable};
 use super::gin::Ops;
+use super::hnsw;
 use super::parser::parse_expr;
 use super::interval::IntervalFields;
 use super::types::DataType;
@@ -53,6 +56,8 @@ const TABLE_VERSION: u8 = 4;
 const PARTIAL: u8 = 4;
 /// Indeks GIN (format 14): za częściami bajt klasy operatorów ([`Ops::code`]).
 const GIN: u8 = 8;
+/// Indeks HNSW (format 16): za częściami [`hnsw::Spec`].
+const HNSW: u8 = 16;
 const ACTIONS: [Action; 5] = [Action::Nothing, Action::Restrict, Action::Cascade, Action::SetNull, Action::SetDefault];
 const SEQUENCE_VERSION: u8 = 1;
 const NOT_NULL: u8 = 1;
@@ -89,6 +94,8 @@ pub struct Index {
     pub columns: Vec<usize>,
     /// Indeks GIN (jedna część) z klasą operatorów; `None` = zwykły indeks B+drzewa.
     pub gin: Option<Ops>,
+    /// Indeks HNSW (jedna część): klasa operatorów i parametry.
+    pub hnsw: Option<hnsw::Spec>,
 }
 
 #[derive(Debug, Clone)]
@@ -115,7 +122,7 @@ impl IndexExpr {
 
 impl Index {
     pub fn new(name: String, unique: bool, constraint: bool, parts: Vec<Part>, predicate: Option<Box<IndexExpr>>) -> Index {
-        let mut ix = Index { name, root: 0, unique, constraint, parts, predicate, columns: Vec::new(), gin: None };
+        let mut ix = Index { name, root: 0, unique, constraint, parts, predicate, columns: Vec::new(), gin: None, hnsw: None };
         ix.refresh();
         ix
     }
@@ -132,9 +139,21 @@ impl Index {
         self
     }
 
+    /// Ten sam indeks jako HNSW.
+    pub fn with_hnsw(mut self, spec: hnsw::Spec) -> Index {
+        self.hnsw = Some(spec);
+        self.refresh();
+        self
+    }
+
+    /// Zwykły indeks B+drzewa (nie GIN, nie HNSW).
+    pub fn is_btree(&self) -> bool {
+        self.gin.is_none() && self.hnsw.is_none()
+    }
+
     /// Odświeża `columns` po zmianie części.
     fn refresh(&mut self) {
-        let plain = self.gin.is_none() && self.predicate.is_none() && self.parts.iter().all(|p| matches!(p, Part::Column(_)));
+        let plain = self.is_btree() && self.predicate.is_none() && self.parts.iter().all(|p| matches!(p, Part::Column(_)));
         self.columns = match plain {
             true => self.parts.iter().filter_map(|p| if let Part::Column(c) = p { Some(*c) } else { None }).collect(),
             false => Vec::new(),
@@ -258,7 +277,7 @@ impl Table {
         // klasa operatorów GIN musi pasować do typu części (po ALTER ... TYPE już nie musi – jak w PostgreSQL błąd 42804;
         // przy wczytaniu z pliku nie powinno się zdarzyć)
         for ix in &self.indexes {
-            if ix.gin.is_none() && (0..ix.parts.len()).any(|i| ix.part_type(self, i) == DataType::Json) {
+            if ix.is_btree() && (0..ix.parts.len()).any(|i| ix.part_type(self, i) == DataType::Json) {
                 return Err(sql_err("42704", "data type json has no default operator class for access method \"btree\""));
             }
             let ty = ix.part_type(self, 0);
@@ -266,6 +285,12 @@ impl Table {
                 && ty != ops.data_type()
             {
                 return Err(sql_err("42804", format!("operator class \"{}\" does not accept data type {ty}", ops.name())));
+            }
+            if let Some(spec) = ix.hnsw {
+                if !spec.ops.accepts(ty) {
+                    return Err(sql_err("42804", format!("operator class \"{}\" does not accept data type {ty}", spec.ops.name())));
+                }
+                hnsw::check_type(spec.ops, ty)?;
             }
         }
         Ok(())
@@ -400,8 +425,8 @@ fn encode_table(t: &Table) -> Vec<u8> {
     for ix in &t.indexes {
         put_str(&mut out, &ix.name);
         out.extend(ix.root.to_le_bytes());
-        let gin = if ix.gin.is_some() { GIN } else { 0 };
-        out.push(u8::from(ix.unique) | u8::from(ix.constraint) << 1 | if ix.predicate.is_some() { PARTIAL } else { 0 } | gin);
+        let method = if ix.gin.is_some() { GIN } else if ix.hnsw.is_some() { HNSW } else { 0 };
+        out.push(u8::from(ix.unique) | u8::from(ix.constraint) << 1 | if ix.predicate.is_some() { PARTIAL } else { 0 } | method);
         // część: numer kolumny + 1 albo 0 i tekst wyrażenia
         put_varint(&mut out, ix.parts.len() as u64);
         for p in &ix.parts {
@@ -415,6 +440,9 @@ fn encode_table(t: &Table) -> Vec<u8> {
         }
         if let Some(ops) = ix.gin {
             out.push(ops.code());
+        }
+        if let Some(spec) = ix.hnsw {
+            spec.encode(&mut out);
         }
         if let Some(p) = &ix.predicate {
             put_str(&mut out, &p.text);
@@ -546,14 +574,24 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
                     0 => None,
                     _ => Some(Ops::from_code(r.u8()?).ok_or_else(corrupt)?),
                 };
+                let hnsw = match flags & HNSW {
+                    0 => None,
+                    _ => Some(hnsw::Spec::decode(r.array()?).ok_or_else(corrupt)?),
+                };
                 let predicate = if flags & PARTIAL != 0 { Some(read_expr(&mut r)?) } else { None };
-                if parts.is_empty() || flags & !(1 | 2 | PARTIAL | GIN) != 0 || (gin.is_some() && (parts.len() != 1 || unique)) {
+                let special = gin.is_some() || hnsw.is_some();
+                if parts.is_empty()
+                    || flags & !(1 | 2 | PARTIAL | GIN | HNSW) != 0
+                    || (gin.is_some() && hnsw.is_some())
+                    || (special && (parts.len() != 1 || unique))
+                {
                     return Err(corrupt());
                 }
                 let ix = Index::new(name, unique, constraint, parts, predicate);
-                match gin {
-                    Some(ops) => ix.with_gin(ops),
-                    None => ix,
+                match (gin, hnsw) {
+                    (Some(ops), _) => ix.with_gin(ops),
+                    (_, Some(spec)) => ix.with_hnsw(spec),
+                    _ => ix,
                 }
             };
             ix.root = root;
@@ -659,10 +697,34 @@ pub fn create<P: PageWrite>(
     Ok(t)
 }
 
+/// Nowe, puste drzewo (albo graf HNSW) indeksu; zwraca numer korzenia.
+pub fn create_index_storage<P: PageWrite>(pager: &mut P, ix: &Index) -> Result<PageId> {
+    match ix.hnsw {
+        Some(_) => hnsw::create(pager),
+        None => BTree::create(pager),
+    }
+}
+
+/// Zwalnia wszystkie strony indeksu.
+pub fn destroy_index_storage<P: PageWrite>(pager: P, ix: &Index) -> Result<()> {
+    match ix.hnsw {
+        Some(_) => hnsw::destroy(pager, ix),
+        None => BTree::new(pager, Root::Fixed(ix.root)).destroy(),
+    }
+}
+
+/// Usuwa wszystkie wpisy indeksu, zostawiając go na tym samym miejscu.
+pub fn clear_index_storage<P: PageWrite>(pager: P, ix: &Index) -> Result<()> {
+    match ix.hnsw {
+        Some(_) => hnsw::clear(pager, ix),
+        None => BTree::new(pager, Root::Fixed(ix.root)).clear().map(drop),
+    }
+}
+
 pub fn drop_table<P: PageWrite>(pager: &mut P, t: &Table) -> Result<()> {
     BTree::new(&mut *pager, t.tree()).destroy()?;
     for ix in &t.indexes {
-        BTree::new(&mut *pager, Root::Fixed(ix.root)).destroy()?;
+        destroy_index_storage(&mut *pager, ix)?;
         unregister_index(pager, &ix.name)?;
     }
     unregister_index(pager, &t.pk_name)?;
@@ -694,6 +756,9 @@ pub fn index_owner<P: PageRead>(pager: P, name: &str) -> Result<Option<String>> 
 /// dla każdego indeksu.
 pub fn check_indexes(pager: &mut dyn PageRead, t: &Table, entries: Vec<Vec<(Vec<u8>, Vec<u8>)>>) -> Result<()> {
     for (ix, mut expected) in t.indexes.iter().zip(entries) {
+        if ix.hnsw.is_some() {
+            continue; // sprawdza `hnsw::check`
+        }
         expected.sort_unstable();
         let expected: Vec<_> = expected.iter().collect();
         let mut found = 0;

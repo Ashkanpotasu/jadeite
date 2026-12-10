@@ -674,17 +674,20 @@ impl<'a> Parser<'a> {
         if self.eat_kw("default") {
             return Ok(Statement::Set { name, values: Vec::new(), local });
         }
-        let values = self.comma_list(|p| {
-            let negative = p.eat_op("-");
-            let v = match p.peek().clone() {
-                Tok::Number(n) => n,
-                Tok::String(s) | Tok::Word(s) | Tok::Quoted(s) if !negative => s,
-                _ => return Err(p.unexpected()),
-            };
-            p.advance();
-            Ok(if negative { format!("-{v}") } else { v })
-        })?;
+        let values = self.comma_list(Self::option_value)?;
         Ok(Statement::Set { name, values, local })
+    }
+
+    /// Wartość ustawienia albo parametru `WITH`: liczba (także ujemna), napis albo słowo.
+    fn option_value(&mut self) -> Result<String> {
+        let negative = self.eat_op("-");
+        let v = match self.peek().clone() {
+            Tok::Number(n) => n,
+            Tok::String(s) | Tok::Word(s) | Tok::Quoted(s) if !negative => s,
+            _ => return Err(self.unexpected()),
+        };
+        self.advance();
+        Ok(if negative { format!("-{v}") } else { v })
     }
 
     /// Nazwa parametru: słowa (także kluczowe) połączone kropką, np. `hnsw.ef_search`.
@@ -777,13 +780,14 @@ impl<'a> Parser<'a> {
         let name = if self.is_kw("on") { None } else { Some(self.name()?) };
         self.expect_kw("on")?;
         let table = self.table_name()?;
-        let mut gin = false;
+        let mut method = AccessMethod::BTree;
         if self.eat_kw("using") {
             let m = self.name()?;
             match m.text.as_str() {
                 "btree" => {}
-                "gin" => gin = true,
-                "hash" | "gist" | "spgist" | "brin" => {
+                "gin" => method = AccessMethod::Gin,
+                "hnsw" => method = AccessMethod::Hnsw,
+                "hash" | "gist" | "spgist" | "brin" | "ivfflat" => {
                     return Err(sql_err_at("0A000", format!("index method \"{}\" is not supported yet", m.text), m.pos));
                 }
                 _ => return Err(sql_err_at("42704", format!("access method \"{}\" does not exist", m.text), m.pos)),
@@ -809,7 +813,18 @@ impl<'a> Parser<'a> {
             Ok(part)
         })?;
         self.expect_op(")")?;
-        self.reject(&["include", "with", "nulls", "tablespace"])?;
+        self.reject(&["include", "nulls"])?;
+        let mut with = Vec::new();
+        if method == AccessMethod::Hnsw && self.eat_kw("with") {
+            self.expect_op("(")?;
+            with = self.comma_list(|p| {
+                let n = p.name()?;
+                let v = if p.eat_op("=") { Some(p.option_value()?) } else { None };
+                Ok((n, v))
+            })?;
+            self.expect_op(")")?;
+        }
+        self.reject(&["with", "tablespace"])?;
         let predicate = match self.eat_kw("where") {
             true => {
                 let start = self.pos();
@@ -818,7 +833,7 @@ impl<'a> Parser<'a> {
             }
             false => None,
         };
-        Ok(Statement::CreateIndex { name, if_not_exists, unique, table, gin, parts, opclasses, predicate })
+        Ok(Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, opclasses, with, predicate })
     }
 
     /// Kolumna, `(wyrażenie)` albo wywołanie funkcji.

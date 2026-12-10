@@ -79,16 +79,18 @@ fn strtol(t: &str) -> Option<i64> {
     Some(if neg { -v } else { v })
 }
 
-/// Liczba całkowita jak `parse_int` w PostgreSQL: także z ułamkiem (zaokrąglenie do parzystej).
-fn int(name: &str, value: &str, min: i32, max: i32) -> Result<i32> {
+/// Liczba całkowita jak `parse_int` w PostgreSQL (ustawienia, parametry `WITH`): także `0x..`, `0..`
+/// i ułamek (zaokrąglenie do parzystej).
+pub(crate) fn parse_int(value: &str) -> Option<i64> {
     let t = value.trim();
-    let v = match strtol(t) {
-        Some(v) => v,
-        None => match t.parse::<f64>() {
-            Ok(f) if f.is_finite() && !t.contains(char::is_alphabetic) => f.round_ties_even().clamp(i64::MIN as f64, i64::MAX as f64) as i64,
-            _ => return Err(invalid(name, value)),
-        },
-    };
+    strtol(t).or_else(|| match t.parse::<f64>() {
+        Ok(f) if f.is_finite() && !t.contains(char::is_alphabetic) => Some(f.round_ties_even().clamp(i64::MIN as f64, i64::MAX as f64) as i64),
+        _ => None,
+    })
+}
+
+fn int(name: &str, value: &str, min: i32, max: i32) -> Result<i32> {
+    let v = parse_int(value).ok_or_else(|| invalid(name, value))?;
     if v < i64::from(min) || v > i64::from(max) {
         return Err(sql_err("22023", format!("{v} is outside the valid range for parameter \"{name}\" ({min} .. {max})")));
     }

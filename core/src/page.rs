@@ -26,6 +26,10 @@ pub enum PageType {
     Overflow = 5,
     /// Blok klucza zaszyfrowanej bazy (patrz `crypto`).
     Key = 6,
+    /// Strona główna indeksu HNSW (format 16, `sql/hnsw.rs`).
+    HnswMeta = 7,
+    /// Strona węzłów grafu HNSW.
+    HnswNodes = 8,
 }
 
 pub fn checksum(buf: &PageBuf, id: PageId) -> u32 {
