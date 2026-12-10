@@ -40,6 +40,7 @@ mod error;
 mod overflow;
 mod page;
 mod pager;
+mod restore;
 mod session;
 mod sql;
 mod storage;
@@ -54,6 +55,7 @@ use std::time::Duration;
 
 pub use btree::{Iter, MAX_KEY_SIZE, MAX_VALUE_SIZE, TreeStats};
 pub use crypto::Password;
+pub use restore::{RestoreOptions, Restored, Until, prune_archive, restore};
 pub use error::{Error, Result, SqlError};
 pub use page::PAGE_SIZE;
 pub use session::Session;
@@ -106,11 +108,23 @@ pub struct Options {
     /// Kompresja wartości większych niż ok. 1 KB (LZ4), gdy faktycznie zmniejsza zajęte
     /// miejsce. Domyślnie włączona; wyłączenie dotyczy tylko nowych zapisów.
     pub compression: bool,
+    /// Katalog archiwum WAL do odtwarzania do chwili (PITR, [`restore`]). Przed każdym czyszczeniem
+    /// WAL-a (checkpoint) jego zatwierdzone transakcje trafiają tam jako plik segmentu `*.jdtwal`.
+    /// Gdy zapis do archiwum się nie uda, WAL nie jest czyszczony (rośnie do udanej próby), a błąd
+    /// zgłasza [`Db::checkpoint`]. Domyślnie brak archiwum.
+    pub wal_archive: Option<PathBuf>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { cache_pages: 4096, sync: SyncMode::Full, busy_timeout: Duration::from_secs(10), password: None, compression: true }
+        Options {
+            cache_pages: 4096,
+            sync: SyncMode::Full,
+            busy_timeout: Duration::from_secs(10),
+            password: None,
+            compression: true,
+            wal_archive: None,
+        }
     }
 }
 
@@ -167,6 +181,13 @@ impl Db {
     pub(crate) fn open_storage(db: Box<dyn Storage>, wal: Box<dyn Storage>, options: Options) -> Result<Db> {
         let pager = Pager::open(db, wal, &options)?;
         Ok(Db { pager, sql: sql::Shared::default() })
+    }
+
+    /// Numer ostatniej zatwierdzonej transakcji widocznej dla nowych odczytów. Rośnie o 1 z każdą transakcją,
+    /// która coś zmieniła (i z każdym punktem przywracania), także po ponownym otwarciu bazy. To cel
+    /// [`Until::Commit`] przy odtwarzaniu z archiwum WAL ([`restore`]).
+    pub fn last_commit(&self) -> u64 {
+        self.pager.last_commit()
     }
 
     /// Rozpoczyna transakcję czytającą: spójny snapshot stanu z chwili startu.

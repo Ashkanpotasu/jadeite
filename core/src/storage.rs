@@ -41,6 +41,11 @@ impl FileStorage {
         }
         Ok(FileStorage { file })
     }
+
+    /// Otwiera istniejący plik tylko do odczytu (np. kopię zapasową przy odtwarzaniu).
+    pub fn open_read(path: &Path) -> Result<FileStorage> {
+        Ok(FileStorage { file: File::open(path)? })
+    }
 }
 
 /// Blokada na wyłączność: drugie otwarcie tej samej bazy (w tym albo innym procesie) daje `Error::Locked`.

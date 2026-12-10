@@ -128,6 +128,16 @@ final class Wire {
             return bytes(s.getBytes(StandardCharsets.UTF_8));
         }
 
+        /** Napis albo jego brak (długość {@code u32::MAX}). */
+        Writer optStr(String s) {
+            return s == null ? u32(-1) : str(s);
+        }
+
+        /** I64 little-endian. */
+        Writer i64(long v) {
+            return u64(v);
+        }
+
         /** Nadpisuje 4 bajty (np. licznik zapisany przed elementami). */
         void putU32(int at, int v) {
             for (int i = 0; i < 4; i++) {

@@ -6,7 +6,7 @@ w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; st
 Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika).
 
 ```bash
-cargo test --release                      # 158 testów (w tym setki symulowanych awarii)
+cargo test --release                      # 171 testów (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
 cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę natywną (cargo), testy JUnit i test Spring Boot
 ```
@@ -128,6 +128,31 @@ db.backup_to("app-kopia.jdt")?; // spójny stan z jednej chwili; inni dalej czyt
 db.backup_with("app-tajna.jdt", BackupOptions { encryption: Encryption::Password("tajne".into()) })?;
 ```
 
+## Przykład: odtwarzanie do chwili (PITR)
+
+Kopia zapasowa + archiwum WAL pozwalają odtworzyć bazę z dowolnej chwili po kopii – np. sprzed omyłkowego `DELETE`.
+
+```rust
+use jadeite::{Options, RestoreOptions, Until};
+
+let db = Db::open_with("app.jdt", Options { wal_archive: Some("archiwum".into()), ..Options::default() })?;
+db.backup_to("kopia.jdt")?;                    // punkt startowy odtwarzania
+// ... praca; przy każdym checkpoincie zatwierdzone transakcje trafiają do archiwum
+db.query("SELECT pg_create_restore_point('przed-migracja')", &[])?;  // nazwany punkt, jak w PostgreSQL
+let n = db.last_commit();                      // numer ostatniej transakcji
+
+let r = jadeite::restore("odtworzona.jdt", RestoreOptions {
+    backup: "kopia.jdt".into(),
+    archive: "archiwum".into(),
+    until: Until::Point("przed-migracja".into()), // albo Until::Time(chwila), Until::Commit(n), Until::Latest
+    password: None,
+})?;
+jadeite::prune_archive("archiwum", "nowsza-kopia.jdt", None)?; // segmenty sprzed nowszej kopii są zbędne
+```
+
+W Javie: `;walArchive=archiwum` w adresie, `JadeiteDriver.restore(cel, kopia, archiwum, RestoreTarget.time(chwila), hasło)`,
+`JadeiteDriver.pruneArchive(...)`, `connection.unwrap(JadeiteConnection.class).lastCommit()`.
+
 ## Przykład: JSON
 
 ```rust
@@ -195,6 +220,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 | Transakcje | ACID: `begin()/commit()/rollback()`, autocommit; WAL z odtwarzaniem po awarii; tryby trwałości `Full` (fsync przy commicie) i `Normal` |
 | Współbieżność | MVCC: czytelnicy widzą spójny snapshot i nie blokują pisarza (ani on ich); jeden pisarz naraz; group commit (wspólny fsync dla commitów z wielu wątków) |
 | Kopia zapasowa | online ze snapshotu (bez blokowania pracy), atomowa (plik pojawia się dopiero gotowy), każda strona sprawdzona; przy okazji zaszyfrowanie, odszyfrowanie lub wymiana klucza |
+| Odtwarzanie do chwili (PITR) | archiwum WAL (`Options::wal_archive`, w JDBC `walArchive`): przy checkpoincie zatwierdzone transakcje trafiają do segmentu (zapis atomowy, w zaszyfrowanej bazie zaszyfrowany); każda transakcja ma numer i czas commitu; `restore` z kopii zapasowej do końca archiwum, do chwili, do numeru transakcji albo do punktu z `pg_create_restore_point`; dziura w archiwum, uszkodzony segment albo nieosiągnięty cel to błąd, nie cichy, niepełny wynik; `prune_archive` usuwa segmenty sprzed kopii |
 | Szyfrowanie | opcjonalne, plik i WAL: XAES-256-GCM (AES-256-GCM z 24-bajtowym nonce) na każdej stronie, wykrywa zmienione i zamienione strony; klucz chroniony hasłem przez Argon2id |
 | Testy awarii | symulowany dysk, awaria przy każdej operacji zapisu (także w trakcie odtwarzania), rozdarte i zgubione zapisy |
 | Bezpieczeństwo | blokada pliku na wyłączność, dekodowanie stron odporne na uszkodzenia (błąd, nigdy panika), `check_integrity()` |
@@ -266,6 +292,12 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
   `sqrt`/`exp`/`ln`/`log`/`power` dla `numeric` – te dają `0A000` (dla `numeric` z podpowiedzią, by rzutować na `double precision`).
 - Tablic nie ma jako typu: `unnest` przyjmuje tylko `ARRAY[...]` i literał `'{...}'::typ[]`. Funkcje zwracające wiersze działają tylko w FROM (nie w liście SELECT); `LATERAL` przed podzapytaniem jeszcze nieobsługiwany.
 - Strefa czasowa zawsze UTC, daty tylko w formacie ISO; `INTERVAL` bez nieskończoności i bez stylów wyjścia innych niż domyślny PostgreSQL; `NUMERIC` bez `NaN` i nieskończoności. Nieobsługiwana składnia PostgreSQL daje błąd `0A000`.
+- PITR: do odtwarzania nadaje się kopia z `backup_to` (z tym samym szyfrowaniem) – kopia z nowym kluczem lub odszyfrowana zaczyna
+  nową „linię” i segmenty starej bazy do niej nie pasują. Segment powstaje przy checkpoincie, więc transakcje od ostatniego
+  checkpointu są tylko w WAL bazy (`Until::Latest` ich nie zobaczy, cel za nimi to błąd); `db.checkpoint()` wymusza segment. Gdy
+  zapis do archiwum się nie uda, commit i tak przechodzi, a WAL rośnie do skutecznego zapisu (jawny `checkpoint()` zgłasza błąd).
+  Długo otwarty czytelnik opóźnia segment (jak reset WAL). Punkt przywracania zostaje także po wycofaniu transakcji, która go
+  utworzyła (jak w PostgreSQL). `pg_create_restore_point` działa tylko w liście zwykłego `SELECT`.
 - Szyfrowanie wybiera się przy tworzeniu bazy; istniejącą można zaszyfrować tylko przez kopię (`backup_with`) i podmianę pliku. Podpis stron nie wykrywa podłożenia starszej wersji tej samej strony.
 - Kompresja razem z szyfrowaniem zdradza, jak dobrze dane się kompresują (rozmiar zajętego miejsca); kto przechowuje sekrety obok danych podawanych przez atakującego, może ją wyłączyć.
 - Kompresowane są tylko duże wartości (> ~1 KB), każda osobno; strony drzewa nie są kompresowane.
@@ -284,7 +316,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 5. ✅ Parser SQL, katalog, executor, klucze obce, `ALTER TABLE`, `information_schema`
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
 7. ✅ Szyfrowanie, kompresja dużych wartości
-8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅, indeksy na wyrażeniach i częściowe ✅), wyszukiwanie pełnotekstowe (typy, funkcje, ranking ✅; indeks GIN ✅), wektorowe (typy, operatory, funkcje ✅; sesja i `SET` ✅; indeks HNSW ✅), PITR
+8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅, indeksy na wyrażeniach i częściowe ✅), wyszukiwanie pełnotekstowe (typy, funkcje, ranking ✅; indeks GIN ✅), wektorowe (typy, operatory, funkcje ✅; sesja i `SET` ✅; indeks HNSW ✅), PITR ✅
 9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, Liquibase ✅, `INTERVAL` ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions – przygotowane, czeka na pierwsze wydanie)
 
 ## Licencja

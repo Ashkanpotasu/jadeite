@@ -30,6 +30,13 @@ pub(crate) fn backup(db: &Db, path: &Path, options: BackupOptions) -> Result<()>
         }
     }
     let pager = &db.pager;
+    // Kopia z tym samym szyfrowaniem zapamiętuje linię bazy (do odtwarzania z archiwum WAL), więc baza
+    // musi ją mieć zapisaną; kopia z innym szyfrowaniem dostaje nową – ramki archiwum do niej nie pasują.
+    let same = matches!(options.encryption, Encryption::Same);
+    if same {
+        pager.ensure_lineage()?;
+    }
+    let lineage = if same { None } else { Some(crate::pager::random_lineage()?) };
     // Postać stron w kopii i jej blok klucza.
     let fresh;
     let (layout, key_block) = match options.encryption {
@@ -43,7 +50,7 @@ pub(crate) fn backup(db: &Db, path: &Path, options: BackupOptions) -> Result<()>
         }
     };
     let partial = partial_path(path);
-    let result = write_copy(db, &partial, layout, key_block.as_deref()).and_then(|()| {
+    let result = write_copy(db, &partial, layout, key_block.as_deref(), lineage).and_then(|()| {
         std::fs::rename(&partial, path)?;
         Ok(storage::sync_parent_dir(path)?)
     });
@@ -53,13 +60,13 @@ pub(crate) fn backup(db: &Db, path: &Path, options: BackupOptions) -> Result<()>
     result
 }
 
-fn partial_path(path: &Path) -> PathBuf {
+pub(crate) fn partial_path(path: &Path) -> PathBuf {
     let mut p = path.as_os_str().to_owned();
     p.push("-partial");
     PathBuf::from(p)
 }
 
-fn write_copy(db: &Db, partial: &Path, layout: &Layout, key_block: Option<&[u8; PAGE_SIZE]>) -> Result<()> {
+fn write_copy(db: &Db, partial: &Path, layout: &Layout, key_block: Option<&[u8; PAGE_SIZE]>, lineage: Option<u64>) -> Result<()> {
     // Pozostałość po przerwanej kopii jest zastępowana.
     let file = OpenOptions::new().write(true).create(true).truncate(true).open(partial)?;
     let page_len = layout.page_len();
@@ -71,11 +78,18 @@ fn write_copy(db: &Db, partial: &Path, layout: &Layout, key_block: Option<&[u8; 
     let mut batch = Vec::with_capacity(BATCH * page_len);
     let mut batch_start = 0;
     let mut out = vec![0u8; page_len];
+    // Nagłówek z numerem ostatniej transakcji snapshotu (w pliku bywa starszy – patrz `Header::commit`).
+    let mut header = *snapshot.header();
+    if let Some(l) = lineage {
+        header.lineage = l;
+    }
+    let mut header_page = Box::new([0u8; PAGE_SIZE]);
+    header.encode(&mut header_page);
     snapshot.each_page(|id, page| {
         if batch.is_empty() {
             batch_start = id;
         }
-        layout.encode(id, page, &mut out)?;
+        layout.encode(id, if id == 0 { &header_page } else { page }, &mut out)?;
         batch.extend_from_slice(&out);
         if batch.len() == BATCH * page_len {
             write_all_at(&file, &batch, crypto::page_offset(page_len, batch_start))?;

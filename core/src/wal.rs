@@ -8,9 +8,19 @@
 //! ```text
 //! nagłówek (32 B): magic "JDTWAL\0\0" | 8 wersja u32 | 12 rozmiar strony na dysku u32 | 16 sól u64
 //!                  | 24 CRC32C bajtów 0..24 u32 | 28 zarezerwowane
-//! ramka (24 B + strona): 0 numer strony u64 | 8 flagi u32 (1 = commit) | 12 suma u32
-//!                  | 16 sól u64 | 24 obraz strony (4096 B, zaszyfrowany 4136 B)
+//! ramka (40 B + strona): 0 numer strony u64 | 8 flagi u32 (1 = commit, 2 = punkt przywracania) | 12 suma u32
+//!                  | 16 sól u64 | 24 numer commitu u64 | 32 czas commitu i64 (µs od 1970, UTC)
+//!                  | 40 obraz strony (4096 B, zaszyfrowany 4136 B)
 //! ```
+//!
+//! Numer i czas commitu (8e, WAL w wersji 2) są tylko w ramce z flagą commit (w pozostałych zera).
+//! Numer rośnie o 1 z każdą transakcją i nie wraca do zera (zapisany też w nagłówku bazy), więc
+//! zarchiwizowane ramki dają się ułożyć w ciąg i odtworzyć do wybranej transakcji albo chwili.
+//! Ramka commitu z tym samym numerem co poprzednia to „odświeżenie” nagłówka bazy (checkpoint
+//! zapisuje w ten sposób aktualny numer), a nie nowa transakcja. Punkt przywracania
+//! (`pg_create_restore_point`) to osobny commit z jedną ramką: strona [`POINT_PAGE`] z nazwą.
+//! WAL w wersji 1 (ramka 24 B, bez numeru i czasu) jest jeszcze odtwarzany po awarii; przy
+//! pierwszym resecie plik dostaje wersję 2.
 //!
 //! Suma ramki jest **łańcuchowa**: CRC32C liczona od sumy poprzedniej ramki przez nagłówek
 //! ramki (bez pola sumy) i stronę; pierwsza ramka zaczyna od CRC soli. Rozdarty zapis albo
@@ -29,20 +39,40 @@ use crate::page::*;
 use crate::storage::Storage;
 
 const MAGIC: &[u8; 8] = b"JDTWAL\0\0";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 pub const WAL_HDR: u64 = 32;
 /// Nagłówek ramki; za nim leży strona.
-pub const FRAME_HDR: usize = 24;
-const FLAG_COMMIT: u32 = 1;
+pub const FRAME_HDR: usize = 40;
+/// Nagłówek ramki w WAL w wersji 1 (bez numeru i czasu commitu).
+const FRAME_HDR_V1: usize = 24;
+pub const FLAG_COMMIT: u32 = 1;
+pub const FLAG_POINT: u32 = 2;
+/// „Strona” ramki punktu przywracania (nie trafia do pliku bazy). `KEY_PAGE` to `u64::MAX`.
+pub const POINT_PAGE: PageId = u64::MAX - 1;
 /// Ile ramek zbieramy w pamięci przed jednym zapisem (1 MiB).
 const BATCH: usize = 256;
 
-/// Ramka zapisana w WAL: strona, offset w pliku, LSN.
+/// Ramka zapisana w WAL: strona, offset obrazu strony w pliku, LSN.
 #[derive(Debug, Clone, Copy)]
 pub struct FrameRef {
     pub page: PageId,
     pub off: u64,
     pub lsn: u64,
+}
+
+/// Numer i czas commitu (µs od 1970, UTC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Commit {
+    pub number: u64,
+    pub time: i64,
+}
+
+/// Wynik odtwarzania WAL przy otwarciu.
+pub struct Recovered {
+    /// Zatwierdzone strony (numer strony, offset obrazu strony) w kolejności zapisu.
+    pub pages: Vec<(PageId, u64)>,
+    /// Ostatni commit w pliku (tylko WAL w wersji 2).
+    pub last: Option<Commit>,
 }
 
 /// Stan dopisywania do WAL (należy do pisarza).
@@ -58,6 +88,14 @@ pub(crate) struct WalWriter {
     committed_crc: u32,
     /// LSN następnej ramki (rośnie zawsze, także po rollbacku i resecie).
     next_lsn: u64,
+    /// Wersja pliku (1 tylko do pierwszego resetu po otwarciu starego WAL) i rozmiar nagłówka ramki.
+    version: u32,
+    frame_hdr: usize,
+    /// Pierwszy i ostatni zatwierdzony commit w pliku (do archiwum); `first` = 0, gdy brak.
+    first: Commit,
+    last: Commit,
+    /// Ostatni commit transakcji przed rollbackiem – tu wraca `last`.
+    committed_last: Commit,
     /// Strony bieżącej transakcji wypchnięte z pamięci pisarza (jeszcze niezatwierdzone).
     pub pending: PageMap<FrameRef>,
 }
@@ -72,20 +110,29 @@ fn chain(prev: u32, frame: &[u8]) -> u32 {
     crc32c::crc32c_append(c, &frame[16..])
 }
 
-/// Sól i rozmiar strony z poprawnego nagłówka albo `None`.
-fn parse_header(h: &[u8]) -> Option<(u64, usize)> {
+/// Sól, rozmiar strony i wersja z poprawnego nagłówka albo `None`.
+fn parse_header(h: &[u8]) -> Option<(u64, usize, u32)> {
     let page_len = get_u32(h, 12) as usize;
+    let version = get_u32(h, 8);
     let ok = &h[0..8] == MAGIC
-        && get_u32(h, 8) == VERSION
+        && (1..=VERSION).contains(&version)
         && [PAGE_SIZE, SEALED_PAGE].contains(&page_len)
         && get_u32(h, 24) == crc32c::crc32c(&h[0..24]);
-    ok.then(|| (get_u64(h, 16), page_len))
+    ok.then(|| (get_u64(h, 16), page_len, version))
+}
+
+/// Bieżący czas w µs od 1970 (UTC).
+pub fn now_micros() -> i64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_micros()).unwrap_or(i64::MAX),
+        Err(e) => -i64::try_from(e.duration().as_micros()).unwrap_or(i64::MAX),
+    }
 }
 
 impl WalWriter {
     /// Otwiera WAL. Zwraca stan pisarza i zatwierdzone ramki z pliku (w kolejności zapisu)
     /// – po awarii trzeba je skopiować do pliku bazy, zanim WAL zostanie wyczyszczony.
-    pub fn open(file: &dyn Storage) -> Result<(WalWriter, Vec<(PageId, u64)>)> {
+    pub fn open(file: &dyn Storage) -> Result<(WalWriter, Recovered)> {
         let size = file.size()?;
         let mut hdr = [0u8; WAL_HDR as usize];
         let found = if size >= WAL_HDR {
@@ -102,16 +149,24 @@ impl WalWriter {
             committed_end: WAL_HDR,
             committed_crc: 0,
             next_lsn: 1,
+            version: found.map_or(VERSION, |f| f.2),
+            frame_hdr: if found.is_some_and(|f| f.2 == 1) { FRAME_HDR_V1 } else { FRAME_HDR },
+            first: Commit::default(),
+            last: Commit::default(),
+            committed_last: Commit::default(),
             pending: PageMap::default(),
         };
-        let mut committed = Vec::new();
+        let mut recovered = Recovered { pages: Vec::new(), last: None };
         match found {
             // Brak lub uszkodzony nagłówek: nagłówek zapisujemy tylko przy resecie, a reset jest
             // dopiero po pełnym checkpoincie – w takim WAL nie ma nic, czego brakuje w bazie.
             None => w.reset(file)?,
-            Some(_) => committed = w.recover(file, size)?,
+            Some(_) => {
+                recovered.pages = w.recover(file, size)?;
+                recovered.last = (w.version >= 2 && w.last.number != 0).then_some(w.last);
+            }
         }
-        Ok((w, committed))
+        Ok((w, recovered))
     }
 
     pub fn page_len(&self) -> usize {
@@ -119,7 +174,12 @@ impl WalWriter {
     }
 
     fn frame_size(&self) -> usize {
-        FRAME_HDR + self.page_len
+        self.frame_hdr + self.page_len
+    }
+
+    /// Ostatni zatwierdzony commit w pliku (numer 0 = żadnego).
+    pub fn last_commit(&self) -> Commit {
+        self.last
     }
 
     /// Przechodzi na inny rozmiar strony (WAL bez ramek, np. nowej zaszyfrowanej bazy).
@@ -146,17 +206,28 @@ impl WalWriter {
             if c != get_u32(&frame, 12) {
                 break;
             }
-            tx.push((get_u64(&frame, 0), off));
+            let flags = get_u32(&frame, 8);
+            if flags & FLAG_POINT == 0 {
+                tx.push((get_u64(&frame, 0), off + self.frame_hdr as u64));
+            }
             crc = c;
             off += frame.len() as u64;
-            if get_u32(&frame, 8) & FLAG_COMMIT != 0 {
+            if flags & FLAG_COMMIT != 0 {
                 committed.append(&mut tx);
                 self.committed_end = off;
                 self.committed_crc = crc;
+                if self.version >= 2 {
+                    let commit = Commit { number: get_u64(&frame, 24), time: get_u64(&frame, 32) as i64 };
+                    if self.first.number == 0 {
+                        self.first = commit;
+                    }
+                    self.last = commit;
+                }
             }
         }
         self.end = self.committed_end;
         self.crc = self.committed_crc;
+        self.committed_last = self.last;
         Ok(committed)
     }
 
@@ -168,6 +239,11 @@ impl WalWriter {
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
             t.map(|d| d.as_nanos() as u64).unwrap_or(1) | 1
         };
+        self.version = VERSION;
+        self.frame_hdr = FRAME_HDR;
+        self.first = Commit::default();
+        self.last = Commit::default();
+        self.committed_last = Commit::default();
         let mut h = [0u8; WAL_HDR as usize];
         h[0..8].copy_from_slice(MAGIC);
         put_u32(&mut h, 8, VERSION);
@@ -186,10 +262,18 @@ impl WalWriter {
         Ok(())
     }
 
-    /// Dopisuje ramki stron. Przy `commit` ostatnia ramka dostaje znacznik commitu, a wynik
-    /// to wszystkie ramki transakcji (wcześniej wypchnięte + nowe) w kolejności LSN.
-    /// Bez `commit` ramki trafiają do `pending`. Strony muszą być zapieczętowane.
-    pub fn append(&mut self, file: &dyn Storage, layout: &Layout, pages: &[(PageId, &PageBuf)], commit: bool) -> Result<Vec<FrameRef>> {
+    /// Dopisuje ramki stron. Przy `commit` ostatnia ramka dostaje znacznik commitu z numerem i czasem,
+    /// a wynik to wszystkie ramki transakcji (wcześniej wypchnięte + nowe) w kolejności LSN. Bez `commit`
+    /// ramki trafiają do `pending`. Strony muszą być zapieczętowane. Ramka strony [`POINT_PAGE`] dostaje
+    /// flagę punktu przywracania.
+    pub fn append(
+        &mut self,
+        file: &dyn Storage,
+        layout: &Layout,
+        pages: &[(PageId, &PageBuf)],
+        commit: Option<Commit>,
+    ) -> Result<Vec<FrameRef>> {
+        debug_assert_eq!(self.version, VERSION, "WAL is reset to the current version on open");
         let size = self.frame_size();
         let mut buf = Vec::with_capacity(pages.len().min(BATCH) * size);
         let (mut end, mut crc, mut lsn) = (self.end, self.crc, self.next_lsn);
@@ -199,12 +283,22 @@ impl WalWriter {
             buf.resize(at + size, 0);
             let frame = &mut buf[at..];
             put_u64(frame, 0, id);
-            put_u32(frame, 8, if commit && i + 1 == pages.len() { FLAG_COMMIT } else { 0 });
+            let mut flags = if id == POINT_PAGE { FLAG_POINT } else { 0 };
+            if let Some(c) = commit
+                && i + 1 == pages.len()
+            {
+                flags |= FLAG_COMMIT;
+                put_u64(frame, 24, c.number);
+                put_u64(frame, 32, c.time as u64);
+            }
+            put_u32(frame, 8, flags);
             put_u64(frame, 16, self.salt);
             layout.encode(id, page, &mut frame[FRAME_HDR..])?;
             crc = chain(crc, frame);
             put_u32(frame, 12, crc);
-            written.push(FrameRef { page: id, off: end + at as u64, lsn });
+            if id != POINT_PAGE {
+                written.push(FrameRef { page: id, off: end + (at + FRAME_HDR) as u64, lsn });
+            }
             lsn += 1;
             if buf.len() >= BATCH * size {
                 file.write_at(&buf, end)?;
@@ -219,10 +313,10 @@ impl WalWriter {
         self.end = end;
         self.crc = crc;
         self.next_lsn = lsn;
-        if !commit {
+        let Some(c) = commit else {
             self.pending.extend(written.iter().map(|f| (f.page, *f)));
             return Ok(Vec::new());
-        }
+        };
         // Wszystkie ramki transakcji: wypchnięte wcześniej + właśnie zapisane.
         // (Strona może być w obu – liczy się ta z większym LSN, więc kolejność ma znaczenie.)
         let mut all: Vec<FrameRef> = self.pending.drain().map(|(_, f)| f).collect();
@@ -230,7 +324,17 @@ impl WalWriter {
         all.sort_unstable_by_key(|f| f.lsn);
         self.committed_end = self.end;
         self.committed_crc = self.crc;
+        if self.first.number == 0 {
+            self.first = c;
+        }
+        self.last = c;
+        self.committed_last = c;
         Ok(all)
+    }
+
+    /// LSN, który dostanie następna ramka.
+    pub fn next_lsn(&self) -> u64 {
+        self.next_lsn
     }
 
     /// Porzuca niezatwierdzone ramki; następny zapis je nadpisze.
@@ -238,10 +342,152 @@ impl WalWriter {
         self.pending.clear();
         self.end = self.committed_end;
         self.crc = self.committed_crc;
+        self.last = self.committed_last;
     }
 
     /// Liczba zatwierdzonych ramek w pliku (miara rozmiaru WAL do decyzji o checkpoincie).
     pub fn committed_frames(&self) -> u64 {
         (self.committed_end - WAL_HDR) / self.frame_size() as u64
+    }
+
+    /// Kopiuje zatwierdzone ramki do archiwum (`dir`) jako segment `<linia>-<pierwszy>-<ostatni>.jdtwal`:
+    /// najpierw `…-partial`, fsync, zmiana nazwy, fsync katalogu. WAL w wersji 1 (bez numerów) i WAL bez
+    /// commitów nie dają segmentu. Wołane przed resetem, gdy wszystko jest już w pliku bazy.
+    pub fn archive(&self, file: &dyn Storage, dir: &std::path::Path, lineage: u64) -> std::io::Result<()> {
+        if self.version < 2 || self.first.number == 0 {
+            return Ok(());
+        }
+        let len = self.committed_end - WAL_HDR;
+        let mut h = [0u8; SEGMENT_HDR];
+        h[0..8].copy_from_slice(SEGMENT_MAGIC);
+        put_u32(&mut h, 8, SEGMENT_VERSION);
+        put_u32(&mut h, 12, self.page_len as u32);
+        put_u64(&mut h, 16, lineage);
+        put_u64(&mut h, 24, self.first.number);
+        put_u64(&mut h, 32, self.last.number);
+        put_u64(&mut h, 40, self.salt);
+        put_u64(&mut h, 48, len);
+        let c = crc32c::crc32c(&h[0..56]);
+        put_u32(&mut h, 56, c);
+        let name = segment_name(lineage, self.first.number, self.last.number);
+        let path = dir.join(&name);
+        let partial = dir.join(format!("{name}-partial"));
+        let out = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&partial)?;
+        let result = (|| {
+            use std::io::Write;
+            let mut w = std::io::BufWriter::with_capacity(1 << 20, &out);
+            w.write_all(&h)?;
+            let mut chunk = vec![0u8; (1 << 20).min(len as usize)];
+            let mut off = 0;
+            while off < len {
+                let n = chunk.len().min((len - off) as usize);
+                file.read_at(&mut chunk[..n], WAL_HDR + off).map_err(std::io::Error::other)?;
+                w.write_all(&chunk[..n])?;
+                off += n as u64;
+            }
+            w.flush()?;
+            drop(w);
+            out.sync_all()?;
+            std::fs::rename(&partial, &path)?;
+            crate::storage::sync_parent_dir(&path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+        result
+    }
+}
+
+// ---------------------------------------------------------------- segmenty archiwum (8e)
+
+/// Segment archiwum: nagłówek (64 B) i ramki WAL w wersji 2 skopiowane bez zmian (od bajtu 32 WAL-a).
+/// ```text
+/// 0 magic "JDTARCH\0" | 8 wersja u32 | 12 rozmiar strony na dysku u32 | 16 linia bazy u64
+/// | 24 pierwszy commit u64 | 32 ostatni commit u64 | 40 sól WAL-a u64 | 48 długość ramek u64
+/// | 56 CRC32C bajtów 0..56 u32 | 60 zarezerwowane
+/// ```
+pub const SEGMENT_HDR: usize = 64;
+const SEGMENT_MAGIC: &[u8; 8] = b"JDTARCH\0";
+const SEGMENT_VERSION: u32 = 1;
+pub const SEGMENT_EXT: &str = "jdtwal";
+
+pub fn segment_name(lineage: u64, first: u64, last: u64) -> String {
+    format!("{lineage:016x}-{first:020}-{last:020}.{SEGMENT_EXT}")
+}
+
+/// Nagłówek segmentu archiwum.
+#[derive(Debug, Clone, Copy)]
+pub struct Segment {
+    pub page_len: usize,
+    pub lineage: u64,
+    pub first: u64,
+    pub last: u64,
+    pub salt: u64,
+    pub len: u64,
+}
+
+impl Segment {
+    pub fn parse(h: &[u8]) -> Option<Segment> {
+        if h.len() < SEGMENT_HDR || &h[0..8] != SEGMENT_MAGIC || get_u32(h, 8) != SEGMENT_VERSION {
+            return None;
+        }
+        if get_u32(h, 56) != crc32c::crc32c(&h[0..56]) {
+            return None;
+        }
+        let page_len = get_u32(h, 12) as usize;
+        let s = Segment {
+            page_len,
+            lineage: get_u64(h, 16),
+            first: get_u64(h, 24),
+            last: get_u64(h, 32),
+            salt: get_u64(h, 40),
+            len: get_u64(h, 48),
+        };
+        let size = (FRAME_HDR + page_len) as u64;
+        let ok = [PAGE_SIZE, SEALED_PAGE].contains(&page_len) && s.first != 0 && s.first <= s.last && s.len.is_multiple_of(size) && s.len > 0;
+        ok.then_some(s)
+    }
+
+    pub fn frame_size(&self) -> usize {
+        FRAME_HDR + self.page_len
+    }
+}
+
+/// Czytnik ramek segmentu: sprawdza sumę łańcuchową każdej ramki.
+pub struct SegmentFrames {
+    crc: u32,
+    salt: u64,
+}
+
+/// Ramka segmentu po sprawdzeniu sumy.
+pub struct Frame<'a> {
+    pub page: PageId,
+    pub flags: u32,
+    pub commit: Commit,
+    /// Obraz strony w postaci dyskowej.
+    pub raw: &'a [u8],
+}
+
+impl SegmentFrames {
+    pub fn new(salt: u64) -> SegmentFrames {
+        SegmentFrames { crc: seed(salt), salt }
+    }
+
+    /// Sprawdza kolejną ramkę (cały bufor `frame`); `None` = zła suma albo sól (uszkodzony segment).
+    pub fn next<'a>(&mut self, frame: &'a [u8]) -> Option<Frame<'a>> {
+        if frame.len() <= FRAME_HDR || get_u64(frame, 16) != self.salt {
+            return None;
+        }
+        let c = chain(self.crc, frame);
+        if c != get_u32(frame, 12) {
+            return None;
+        }
+        self.crc = c;
+        Some(Frame {
+            page: get_u64(frame, 0),
+            flags: get_u32(frame, 8),
+            commit: Commit { number: get_u64(frame, 24), time: get_u64(frame, 32) as i64 },
+            raw: &frame[FRAME_HDR..],
+        })
     }
 }

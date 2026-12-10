@@ -80,7 +80,7 @@ pub struct SharedPlan {
 /// Plan z podzapytaniem lub WITH przechowuje jego wynik, `now()` jest w planie stałą, a tabele systemowe
 /// są w nim gotowymi wierszami – takich planów nie wolno użyć drugi raz.
 const NOT_REUSABLE: &[&str] = &[
-    "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "nextval", "setval", "information_schema", "with",
+    "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "nextval", "setval", "pg_create_restore_point", "information_schema", "with",
 ];
 
 pub fn parse(sql: &str) -> Result<Parsed> {
@@ -2365,7 +2365,7 @@ impl<'a> Parser<'a> {
         if self.is_kw("filter") && matches!(self.peek_at(1), Tok::Op("(")) {
             return Err(self.unsupported("FILTER"));
         }
-        self.sequences |= matches!(name.text.as_str(), "nextval" | "setval");
+        self.sequences |= matches!(name.text.as_str(), "nextval" | "setval" | "pg_create_restore_point");
         let pos = name.pos;
         let call = Expr::Call { name: name.text, args, star, distinct, pos };
         if !self.eat_kw("over") {

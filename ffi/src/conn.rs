@@ -338,6 +338,8 @@ impl Settings {
                 }
                 "busyTimeout" => options.busy_timeout = Duration::from_millis(value.parse().map_err(|_| bad())?),
                 "compression" => options.compression = value.parse().map_err(|_| bad())?,
+                "walArchive" if !value.is_empty() => options.wal_archive = Some(value.into()),
+                "walArchive" => options.wal_archive = None,
                 _ => return Err(sql_error("22023", format!("unknown connection property {key}"))),
             }
         }

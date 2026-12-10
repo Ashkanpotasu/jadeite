@@ -129,6 +129,15 @@ public final class JadeiteConnection implements Connection {
         Native.checkpoint(handle());
     }
 
+    /**
+     * Numer ostatniej zatwierdzonej transakcji (rośnie o 1 z każdym commitem, który coś zmienił). Służy jako cel
+     * odtwarzania: {@link RestoreTarget#commit(long)}. Punkt przywracania tworzy SQL
+     * {@code SELECT pg_create_restore_point('nazwa')}.
+     */
+    public long lastCommit() throws SQLException {
+        return Native.lastCommit(handle());
+    }
+
     // ---- instrukcje ----
 
     @Override

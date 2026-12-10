@@ -32,7 +32,7 @@ import java.util.Locale;
 @SuppressWarnings("restricted") // FFM: ładowanie biblioteki i wywołania natywne – cel tej klasy
 final class Native {
     /** Wersja protokołu – musi być równa {@code PROTOCOL} w {@code ffi/src/lib.rs}. */
-    static final int PROTOCOL = 6;
+    static final int PROTOCOL = 7;
 
     private static final ValueLayout.OfLong U64 = ValueLayout.JAVA_LONG;
     private static final ValueLayout.OfLong SIZE = ValueLayout.JAVA_LONG; // size_t na 64-bitowych systemach
@@ -53,6 +53,9 @@ final class Native {
     private static final MethodHandle CHANGE_PASSWORD;
     private static final MethodHandle CHECKPOINT;
     private static final MethodHandle INDEXES;
+    private static final MethodHandle LAST_COMMIT;
+    private static final MethodHandle RESTORE;
+    private static final MethodHandle PRUNE_ARCHIVE;
 
     static {
         SymbolLookup lib = SymbolLookup.libraryLookup(library(), Arena.global());
@@ -82,6 +85,9 @@ final class Native {
         CHANGE_PASSWORD = handle(linker, lib, "jd_change_password", U64, PTR, SIZE);
         CHECKPOINT = handle(linker, lib, "jd_checkpoint", U64);
         INDEXES = handle(linker, lib, "jd_indexes", U64);
+        LAST_COMMIT = handle(linker, lib, "jd_last_commit", U64);
+        RESTORE = handle(linker, lib, "jd_restore", PTR, SIZE);
+        PRUNE_ARCHIVE = handle(linker, lib, "jd_prune_archive", PTR, SIZE);
     }
 
     private Native() {}
@@ -334,6 +340,39 @@ final class Native {
             MemorySegment len = a.allocate(SIZE);
             MemorySegment r = (MemorySegment) BACKUP.invokeExact(conn, bytes(a, p), (long) p.length, mode, bytes(a, pw), (long) pw.length, len);
             reply(r, len);
+        } catch (SQLException | RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Numer ostatniej zatwierdzonej transakcji. */
+    static long lastCommit(long conn) throws SQLException {
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment len = a.allocate(SIZE);
+            return reply((MemorySegment) LAST_COMMIT.invokeExact(conn, len), len).readLong();
+        } catch (SQLException | RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Odtworzenie bazy ({@code jd_restore}); żądanie zakodowane przez wołającego. */
+    static Wire.Reader restore(byte[] request) throws SQLException {
+        return requestReply(RESTORE, request);
+    }
+
+    /** Czyszczenie archiwum WAL ({@code jd_prune_archive}); zwraca liczbę usuniętych segmentów. */
+    static long pruneArchive(byte[] request) throws SQLException {
+        return requestReply(PRUNE_ARCHIVE, request).readLong();
+    }
+
+    private static Wire.Reader requestReply(MethodHandle h, byte[] request) throws SQLException {
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment len = a.allocate(SIZE);
+            return reply((MemorySegment) h.invokeExact(bytes(a, request), (long) request.length, len), len);
         } catch (SQLException | RuntimeException | Error e) {
             throw e;
         } catch (Throwable e) {

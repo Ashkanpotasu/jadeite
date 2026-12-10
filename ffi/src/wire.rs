@@ -312,6 +312,14 @@ impl<'a> In<'a> {
     pub fn str(&mut self) -> Result<&'a str, Error> {
         std::str::from_utf8(self.bytes()?).map_err(|_| protocol("text is not UTF-8"))
     }
+    /// Napis albo jego brak (długość `u32::MAX`, jak [`Out::opt_str`]).
+    pub fn opt_str(&mut self) -> Result<Option<&'a str>, Error> {
+        if self.buf.get(..4) == Some(&u32::MAX.to_le_bytes()[..]) {
+            self.take(4)?;
+            return Ok(None);
+        }
+        self.str().map(Some)
+    }
 
     pub fn value(&mut self) -> Result<Value, Error> {
         Ok(match self.u8()? {

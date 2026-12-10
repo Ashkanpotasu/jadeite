@@ -1207,3 +1207,258 @@ fn backup_after_password_change_uses_new_password() {
     let copy = Db::open_with(&c.0, Options { password: Some("nowe".into()), ..fast() }).unwrap();
     assert_eq!(copy.get(b"k").unwrap(), Some(b"v".to_vec()));
 }
+
+/// Tymczasowy katalog usuwany po teście.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!("jadeite-{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+
+    fn segments(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(&self.0).unwrap().map(|e| e.unwrap().path()).collect();
+        v.sort();
+        v
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn kv(db: &Db) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    db.iter().map(|r| r.unwrap()).collect()
+}
+
+/// PITR (8e): kopia zapasowa + archiwum WAL odtwarzają dokładnie stan po wybranej transakcji, z chwili
+/// albo z końca archiwum; dziura w archiwum i cel poza archiwum to błąd, nie cichy, niepełny wynik.
+#[test]
+fn point_in_time_recovery_matches_model() {
+    for password in [None, Some("tajne")] {
+        let dir = TempDir::new("archive");
+        let path = TempPath::new("pitr");
+        let options = || Options {
+            cache_pages: 16,
+            sync: SyncMode::Normal,
+            wal_archive: Some(dir.0.clone()),
+            password: password.map(Into::into),
+            ..Options::default()
+        };
+        let mut db = Db::open_with(&path.0, options()).unwrap();
+        let mut rng = Rng(0x0008_E000 + u64::from(password.is_some()));
+        let mut model = BTreeMap::new();
+        let step = |db: &Db, model: &mut BTreeMap<Vec<u8>, Vec<u8>>, rng: &mut Rng| {
+            let mut tx = db.begin().unwrap();
+            for _ in 0..1 + rng.below(20) {
+                let k = rng.bytes(1, 3);
+                if rng.below(4) == 0 {
+                    tx.delete(&k).unwrap();
+                    model.remove(&k);
+                } else {
+                    // czasem duża wartość: łańcuch przepełnienia i wypychanie stron do WAL przed commitem
+                    let v = if rng.below(10) == 0 { vec![rng.below(256) as u8; 30_000] } else { rng.bytes(1, 50) };
+                    tx.put(&k, &v).unwrap();
+                    model.insert(k, v);
+                }
+            }
+            if rng.below(8) == 0 {
+                drop(tx); // rollback – bez numeru
+                *model = kv(db);
+                return;
+            }
+            tx.commit().unwrap();
+        };
+        for _ in 0..20 {
+            step(&db, &mut model, &mut rng);
+        }
+        let backup = TempPath::new("pitr-backup");
+        db.backup_to(&backup.0).unwrap();
+        let start = db.last_commit();
+        assert_eq!(kv(&db), model);
+        // stany po każdej transakcji (numer → zawartość) i chwile między nimi
+        let mut states = vec![(start, model.clone())];
+        let mut moments = Vec::new();
+        for i in 0..120 {
+            step(&db, &mut model, &mut rng);
+            if db.last_commit() != states.last().unwrap().0 {
+                states.push((db.last_commit(), model.clone()));
+            }
+            if i % 30 == 29 {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                moments.push((std::time::SystemTime::now(), states.len() - 1));
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            match i % 25 {
+                10 => db.checkpoint().unwrap(),
+                20 => {
+                    drop(db);
+                    db = Db::open_with(&path.0, options()).unwrap();
+                }
+                _ => {}
+            }
+        }
+        // numery bez przerw: każda zatwierdzona transakcja ze zmianą = +1
+        assert!(states.windows(2).all(|w| w[1].0 == w[0].0 + 1), "{:?}", states.iter().map(|s| s.0).collect::<Vec<_>>());
+        let last = db.last_commit();
+        db.close().unwrap(); // ostatni checkpoint = ostatni segment
+        assert!(dir.segments().len() >= 3, "{:?}", dir.segments());
+
+        let restore = |until: jadeite::Until| {
+            let target = TempPath::new("pitr-restored");
+            let r = jadeite::restore(&target.0, jadeite::RestoreOptions {
+                backup: backup.0.clone(),
+                archive: dir.0.clone(),
+                until,
+                password: password.map(Into::into),
+            });
+            (target, r)
+        };
+        let open = |p: &TempPath| Db::open_with(&p.0, Options { password: password.map(Into::into), ..Options::default() }).unwrap();
+        for i in [0, 1, 2, states.len() / 2, states.len() - 2, states.len() - 1] {
+            let (n, want) = &states[i];
+            let (target, r) = restore(jadeite::Until::Commit(*n));
+            let r = r.unwrap();
+            assert_eq!((r.commit, r.applied), (*n, *n - start));
+            let restored = open(&target);
+            assert_eq!(kv(&restored), *want, "commit {n}");
+            assert_eq!(restored.last_commit(), *n);
+            restored.check_integrity().unwrap();
+        }
+        let (target, r) = restore(jadeite::Until::Latest);
+        assert_eq!(r.unwrap().commit, last);
+        assert_eq!(kv(&open(&target)), model);
+        for (t, i) in &moments {
+            let (target, r) = restore(jadeite::Until::Time(*t));
+            if *i + 1 == states.len() {
+                // po tej chwili nie ma już transakcji: nie wiadomo, czy archiwum jest kompletne (jak w PostgreSQL)
+                assert!(matches!(r, Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound), "{r:?}");
+                continue;
+            }
+            assert_eq!(r.unwrap().commit, states[*i].0);
+            assert_eq!(kv(&open(&target)), states[*i].1);
+        }
+        // cel poza archiwum, cel sprzed kopii
+        let (_, r) = restore(jadeite::Until::Commit(last + 1));
+        assert!(matches!(r, Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound), "{r:?}");
+        if start > 0 {
+            assert!(restore(jadeite::Until::Commit(start - 1)).1.is_err());
+        }
+        // istniejący cel nie jest nadpisywany
+        let r = jadeite::restore(&path.0, jadeite::RestoreOptions {
+            backup: backup.0.clone(),
+            archive: dir.0.clone(),
+            until: jadeite::Until::Latest,
+            password: password.map(Into::into),
+        });
+        assert!(matches!(r, Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::AlreadyExists), "{r:?}");
+        // dziura w archiwum: brak środkowego segmentu
+        let segments = dir.segments();
+        let middle = &segments[segments.len() / 2];
+        let saved = std::fs::read(middle).unwrap();
+        std::fs::remove_file(middle).unwrap();
+        let (_, r) = restore(jadeite::Until::Latest);
+        assert!(matches!(r, Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound && e.to_string().contains("missing")), "{r:?}");
+        // uszkodzony segment
+        let mut bad = saved.clone();
+        let at = bad.len() - 100;
+        bad[at] ^= 1;
+        std::fs::write(middle, &bad).unwrap();
+        let (_, r) = restore(jadeite::Until::Latest);
+        assert!(matches!(r, Err(Error::Corruption(_))), "{r:?}");
+        std::fs::write(middle, &saved).unwrap();
+        // sprzątanie: segmenty całe sprzed nowej kopii znikają, odtwarzanie z niej dalej działa
+        let db = open(&path);
+        let backup2 = TempPath::new("pitr-backup2");
+        db.backup_to(&backup2.0).unwrap();
+        let removed = jadeite::prune_archive(&dir.0, &backup2.0, password.map(Into::into).as_ref()).unwrap();
+        assert!(removed >= 3, "{removed}");
+        drop(db);
+        let target = TempPath::new("pitr-after-prune");
+        let r = jadeite::restore(&target.0, jadeite::RestoreOptions {
+            backup: backup2.0.clone(),
+            archive: dir.0.clone(),
+            until: jadeite::Until::Latest,
+            password: password.map(Into::into),
+        });
+        assert_eq!(r.unwrap().commit, last);
+        assert_eq!(kv(&open(&target)), model);
+        // stara kopia nie ma już segmentów: „do końca archiwum” = sama kopia, a konkretny cel – błąd
+        let (_, r) = restore(jadeite::Until::Latest);
+        assert_eq!(r.unwrap().applied, 0);
+        assert!(restore(jadeite::Until::Commit(start + 1)).1.is_err());
+    }
+}
+
+/// Nazwane punkty przywracania z SQL (8e): `pg_create_restore_point` zwraca pozycję `X/Y`, a odtwarzanie do punktu
+/// kończy się przed transakcją, która go utworzyła – także gdy ta transakcja została wycofana.
+#[test]
+fn restore_points_from_sql() {
+    let dir = TempDir::new("points");
+    let path = TempPath::new("points");
+    let options = Options { sync: SyncMode::Normal, wal_archive: Some(dir.0.clone()), ..Options::default() };
+    let db = Db::open_with(&path.0, options).unwrap();
+    let ids = |db: &Db| -> Vec<i64> {
+        db.query("SELECT id FROM t ORDER BY id", &[]).unwrap().map(|r| r.unwrap()[0].as_i64().unwrap()).collect()
+    };
+    let point = |name: &str| -> String {
+        let mut rows = db.query("SELECT pg_create_restore_point($1)", &[jadeite::Value::Text(name.into())]).unwrap();
+        rows.next().unwrap().unwrap()[0].to_string()
+    };
+    db.execute("CREATE TABLE t (id bigint PRIMARY KEY)", &[]).unwrap();
+    db.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
+    let backup = TempPath::new("points-backup");
+    db.backup_to(&backup.0).unwrap();
+    db.execute("INSERT INTO t VALUES (2)", &[]).unwrap();
+    // autocommit: punkt to osobna transakcja z następnym numerem
+    let n = db.last_commit() + 1;
+    assert_eq!(point("po_dwa"), format!("{:X}/{:X}", n >> 32, n & 0xFFFF_FFFF));
+    assert_eq!(db.last_commit(), n);
+    db.execute("INSERT INTO t VALUES (3)", &[]).unwrap();
+    // w transakcji: punkt przed jej zmianami
+    let mut tx = db.begin().unwrap();
+    tx.execute("INSERT INTO t VALUES (4)", &[]).unwrap();
+    let rows: Vec<_> = tx.query("SELECT pg_create_restore_point('w_tx'), pg_create_restore_point(NULL)", &[]).unwrap().collect();
+    assert_eq!(rows[0].as_ref().unwrap()[1], jadeite::Value::Null);
+    tx.commit().unwrap();
+    // wycofana transakcja: zmiany znikają, punkt zostaje
+    let mut tx = db.begin().unwrap();
+    tx.execute("INSERT INTO t VALUES (5)", &[]).unwrap();
+    tx.query("SELECT pg_create_restore_point('wycofany')", &[]).unwrap().for_each(|r| drop(r.unwrap()));
+    tx.rollback();
+    db.execute("INSERT INTO t VALUES (6)", &[]).unwrap();
+
+    // błędy jak w PostgreSQL
+    let code = |r: Result<jadeite::Rows, Error>| match r.map(|rows| rows.collect::<Result<Vec<_>, _>>()) {
+        Err(Error::Sql(e)) | Ok(Err(Error::Sql(e))) => e.code.to_string(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(code(db.read().query("SELECT pg_create_restore_point('x')", &[])), "25006");
+    assert_eq!(code(db.query(&format!("SELECT pg_create_restore_point('{}')", "a".repeat(64)), &[])), "22023");
+    assert_eq!(code(db.query("INSERT INTO t VALUES (7) RETURNING pg_create_restore_point('x')", &[])), "0A000");
+    point(&"a".repeat(63));
+    db.close().unwrap();
+
+    let restore = |name: &str| {
+        let target = TempPath::new("points-restored");
+        let r = jadeite::restore(&target.0, jadeite::RestoreOptions {
+            backup: backup.0.clone(),
+            archive: dir.0.clone(),
+            until: jadeite::Until::Point(name.into()),
+            password: None,
+        });
+        (target, r)
+    };
+    for (name, want) in [("po_dwa", vec![1, 2]), ("w_tx", vec![1, 2, 3]), ("wycofany", vec![1, 2, 3, 4])] {
+        let (target, r) = restore(name);
+        r.unwrap();
+        assert_eq!(ids(&Db::open(&target.0).unwrap()), want, "{name}");
+    }
+    assert!(matches!(restore("brak").1, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound));
+}

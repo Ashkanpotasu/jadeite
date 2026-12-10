@@ -2,7 +2,7 @@
 
 use std::cell::OnceCell;
 use std::ops::Index;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::Shared;
 use super::ast::*;
@@ -148,25 +148,28 @@ fn scope<'a>(visible: &'a str, table: &'a Table) -> [ScopeTable<'a>; 1] {
     [ScopeTable { visible, table, offset: 0 }]
 }
 
-/// `writer`: SELECT działa w transakcji piszącej, więc może używać sekwencji. Zwraca też
-/// użyte sekwencje.
-pub(crate) fn select<'a>(
-    mut source: Source<'a>,
-    env: Env,
-    p: &Parsed,
-    s: &Select,
-    writer: bool,
-) -> Result<(Rows<'a>, Vec<Arc<Sequence>>)> {
+/// Skutki SELECT w transakcji piszącej, zapisywane po jego wykonaniu.
+#[derive(Default)]
+pub(crate) struct Used {
+    /// Użyte sekwencje.
+    pub sequences: Vec<Arc<Sequence>>,
+    /// Nazwy z `pg_create_restore_point` (wypełniane w trakcie liczenia wierszy).
+    pub points: Option<Arc<Mutex<Vec<String>>>>,
+}
+
+/// `writer`: SELECT działa w transakcji piszącej, więc może używać sekwencji i tworzyć punkty przywracania.
+pub(crate) fn select<'a>(mut source: Source<'a>, env: Env, p: &Parsed, s: &Select, writer: bool) -> Result<(Rows<'a>, Used)> {
     if p.reusable && !env.private {
         let shared = shared_plan(&mut source, env, p, s)?;
         let running = (Cx::with_params(source, env.params).with_settings(*env.settings), Query::new(shared.plan.clone()));
-        return Ok((Rows { columns: shared.columns.clone(), state: State::Running(Box::new(running)) }, Vec::new()));
+        return Ok((Rows { columns: shared.columns.clone(), state: State::Running(Box::new(running)) }, Used::default()));
     }
     let session = Session::new(&mut source, &env.shared.objects, env.private, writer);
+    let (session, points) = if writer { let (s, p) = session.with_points(); (s, Some(p)) } else { (session, None) };
     let (plan, columns) = plan::select(env.context(&session), s, &[])?;
-    let used = session.into_used();
+    let sequences = session.into_used();
     let running = (Cx::new(source).with_settings(*env.settings), Query::new(Arc::new(plan)));
-    Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)) }, used))
+    Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)) }, Used { sequences, points }))
 }
 
 /// Plan z pamięci albo nowy, gdy zmienił się schemat lub typy parametrów.
@@ -237,7 +240,13 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::Select(s) => {
             let (rows, used) = select(Source::Borrowed(w), env, p, s, true)?;
             let rows = rows.into_ready()?;
-            used.iter().try_for_each(|s| catalog::save_sequence(w, s))?;
+            used.sequences.iter().try_for_each(|s| catalog::save_sequence(w, s))?;
+            if let Some(points) = used.points {
+                let names = std::mem::take(&mut *points.lock().unwrap_or_else(|e| e.into_inner()));
+                for name in &names {
+                    w.restore_point(name);
+                }
+            }
             return Ok(Outcome { count: 0, rows: Some(rows) });
         }
     }

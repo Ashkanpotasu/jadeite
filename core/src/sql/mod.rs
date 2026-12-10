@@ -8,6 +8,7 @@ mod ast;
 mod catalog;
 mod codec;
 mod datetime;
+pub(crate) use datetime::timestamp_text;
 mod ddl;
 mod exec;
 mod expr;

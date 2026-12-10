@@ -179,7 +179,13 @@ czas i awarie – jak TigerBeetle).
      `10.5` → 10 – i `parse_real`, nieznany `hnsw.x` → 42602 z „reserved prefix”, inne nazwy → `0A000`). Ustawienia trafiają do
      wykonania przez `Env::settings` (czyta je dopiero HNSW).
      ✅ 8d2b gotowe (format 16) – graf na stronach typu 7 (główna) i 8 (węzły), `sql/hnsw.rs`; opis w „Ważnych cechach” i w formacie.
-   - **8e**: PITR – archiwum WAL + czas commitu w ramkach (WAL w wersji 2).
+   - ✅ **8e**: PITR – archiwum WAL + numer i czas commitu w ramkach (WAL w wersji 2, format 17). Decyzje właściciela (grudzień 2026):
+     archiwum = katalog w `Options::wal_archive` (JDBC `;walArchive=`), segment zapisywany przed każdym resetem WAL; błąd archiwum nie
+     psuje commitu, tylko wstrzymuje reset (jawny `checkpoint()` go zgłasza); segmenty zaszyfrowanej bazy zostają zaszyfrowane.
+     Odtwarzanie = funkcja tworząca nowy plik `jadeite::restore(cel, RestoreOptions { backup, archive, until, password })` (istniejący cel
+     → błąd; w Javie `JadeiteDriver.restore`); cele `Until::Latest | Time | Commit(n) | Point(nazwa)`; sprzątanie `jadeite::prune_archive`
+     (w Javie `JadeiteDriver.pruneArchive`); nazwany punkt przez SQL `pg_create_restore_point(nazwa)` zwracający tekst `X/Y` (numer
+     transakcji, która go zapisze, jak `pg_lsn`). Szczegóły w „Ważnych cechach”.
 9. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
    (Arc + blokada odczytu cache + hash na każdą stronę), get 64 KiB ~4× wolniejszy (16 → 3,5 GiB/s,
    kopia każdej strony łańcucha przez cache). Pomysły: mały cache górnych poziomów drzewa per
@@ -189,7 +195,7 @@ czas i awarie – jak TigerBeetle).
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–7, 8a, 8b, 8c1, 8c2, 8d1, 8d2a, 8d2b, 9a, 9b, 9b+, 9d, 9e)
+## Stan obecny (fazy 1–7, 8a–8e, 9a, 9b, 9b+, 9d, 9e)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 
@@ -203,7 +209,8 @@ czas i awarie – jak TigerBeetle).
 | `src/backup.rs` | Kopia zapasowa online: strony snapshotu (z pominięciem cache) → `<cel>-partial` w wybranej postaci (zwykła/zaszyfrowana) → fsync → zmiana nazwy |
 | `src/compress.rs` | Kompresja wartości: `pack` (bloki 256 KiB, LZ4, blok nieściśliwy zapisany wprost), `unpack` (odporne na uszkodzenia) |
 | `src/crypto.rs` | Szyfrowanie: XAES-256-GCM, hasło (Argon2id), blok klucza, `Layout` = postać strony na dysku |
-| `src/wal.rs` | Plik WAL: ramki z sumą łańcuchową, commit, rollback, odtwarzanie, reset po checkpoincie |
+| `src/wal.rs` | Plik WAL: ramki z sumą łańcuchową, numerem i czasem commitu (wersja 2; wersję 1 odtwarza), commit, rollback, odtwarzanie, reset po checkpoincie; segmenty archiwum (`archive`, `Segment`, `SegmentFrames`) |
+| `src/restore.rs` | PITR (8e): `restore` (kopia → `<cel>-partial`, segmenty archiwum po kolei do celu `Until`, nagłówek z numerem i nową linią, zmiana nazwy), `prune_archive` |
 | `src/crash_tests.rs` | Testy awarii przy każdej operacji zapisu (oba tryby `SyncMode`) + awaria w trakcie odtwarzania |
 | `src/page.rs` | Stałe stron, typy stron, CRC32C, helpery odczytu/zapisu liczb (little-endian) |
 | `src/pager.rs` | Nagłówek, indeks wersji stron (MVCC), snapshoty (`Snapshot`/`View`), pisarz (`WriteView`), commit/rollback, group commit, checkpoint; traity `PageRead`/`PageWrite` |
@@ -243,15 +250,15 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–16 (7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW – tworzy go test `write_format16_fixture` z `#[ignore]`) |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–17 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW – tworzy go test `write_format16_fixture` z `#[ignore]`) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
-| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`) |
+| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`) |
 | `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie, własna sesja (`SET`, blok ustawień na transakcję JDBC); rejestr otwartych baz (jedno `Db` na plik w procesie) |
 | `ffi/src/wire.rs` | Format wymiany z Javą: wartości, typy kolumn, błędy, ustawienia (to samo w `Wire.java`) |
 | `jdbc/…/Native.java` | Ładowanie biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`), wywołania FFM, kontrola wersji protokołu |
 | `jdbc/…/Wire.java`, `SqlText.java` | Kodowanie parametrów i wartości, tekst jak w PostgreSQL (`getString`), wyjątki wg SQLState; `?` → `$n` (z pominięciem napisów i komentarzy, `??` = `?`) |
-| `jdbc/…/Jadeite{Driver,Connection,Statement,PreparedStatement,ResultSet,ResultSetMetaData}.java` | Implementacja JDBC; publiczne tylko `JadeiteDriver` i `JadeiteConnection` (kopia, hasło, checkpoint) |
+| `jdbc/…/Jadeite{Driver,Connection,Statement,PreparedStatement,ResultSet,ResultSetMetaData}.java` | Implementacja JDBC; publiczne tylko `JadeiteDriver` (też `restore`, `pruneArchive`), `JadeiteConnection` (kopia, hasło, checkpoint, `lastCommit`) oraz `RestoreTarget` i `RestoreResult` |
 | `jdbc/…/JadeiteDatabaseMetaData.java` | `DatabaseMetaData`: zapytania SQL do `information_schema` z kolumnami wg JDBC, nazwy typów jak `udt_name` w PostgreSQL; `getIndexInfo` z `jd_indexes` podanego jako `VALUES` |
 | `jdbc/…/hibernate/JadeiteDialect{,Resolver}.java` | Dialekt Hibernate (`PostgreSQLDialect` 16 z poprawkami) i jego wykrywanie (`META-INF/services`) |
 | `jdbc/…/flyway/Jadeite{DatabaseType,Database,Connection,Schema,Table,Parser}.java` | Wtyczka Flyway (`META-INF/services/org.flywaydb.core.extensibility.Plugin`), wzorowana na SQLite |
@@ -263,7 +270,7 @@ czas i awarie – jak TigerBeetle).
 
 ### Publiczne API
 ```rust
-Db::open(path) / Db::open_with(path, Options { cache_pages, sync, busy_timeout, password, compression })
+Db::open(path) / Db::open_with(path, Options { cache_pages, sync, busy_timeout, password, compression, wal_archive })
                                               // 4096 stron = 16 MiB, SyncMode::Full, 10 s, kompresja włączona
 // Db: Send + Sync, wszystkie metody przez &self – współdzielenie przez Arc<Db>
 db.put(key, value) / db.delete(key) -> bool   // autocommit: każde wywołanie = osobna transakcja
@@ -283,7 +290,11 @@ tx.execute / tx.query; r.query                // Rows: iterator Result<Row>; row
 db.change_password("nowe")  // tylko zaszyfrowana baza; trwa tyle co otwarcie
 db.backup_to(path)          // spójna kopia online (to samo szyfrowanie i hasło); istniejący plik = błąd
 db.backup_with(path, BackupOptions { encryption: Encryption::Same | None | Password(p) })
-db.checkpoint()       // WAL -> plik bazy; w trybie Normal także punkt trwałości
+db.checkpoint()       // WAL -> plik bazy (i segment archiwum); w trybie Normal także punkt trwałości
+db.last_commit()      // numer ostatniej zatwierdzonej transakcji (8e)
+jadeite::restore(cel, RestoreOptions { backup, archive, until: Until::Latest | Time(t) | Commit(n) | Point(nazwa), password })
+                      // -> Restored { commit, time, applied }; nowy plik z kopii + archiwum WAL
+jadeite::prune_archive(archiwum, kopia, hasło) // usuwa segmenty sprzed kopii, zwraca ich liczbę
 db.close()            // checkpoint ze zwróceniem błędu; Drop robi to samo, ale ignoruje błąd
 db.check_integrity()  // -> TreeStats; odpowiednik PRAGMA integrity_check
 db.indexes() / r.indexes() / tx.indexes()  // -> Vec<IndexInfo>: klucze główne i indeksy (dla JDBC getIndexInfo);
@@ -319,7 +330,7 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 16; wersje 3–15 otwierają się bez konwersji)
+### Format pliku (wersja formatu 17; wersje 3–16 otwierają się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5, HnswMeta=7, HnswNodes=8`). Liczby w little-endian.
@@ -329,6 +340,7 @@ Strona 0 – nagłówek:
 8  magic "JADEITE\0" | 16 wersja u32 | 20 rozmiar strony u32 | 24 liczba stron u64
 32 głowa listy wolnych u64 (0 = brak) | 40 korzeń drzewa klucz–wartość u64 (0 = puste) | 48 licznik zmian u64
 56 korzeń katalogu SQL u64 (0 = brak tabel) | 64 wersja schematu u64 (rośnie przy CREATE/DROP)
+72 numer ostatniej transakcji u64 (8e) | 80 linia (lineage) u64 (0 = jeszcze brak)
 ```
 Wersja 5 dodała: opis tabeli w wersji 2 (indeksy, CHECK, identity), sekwencje i nazwy indeksów w katalogu,
 drzewa indeksów. Indeks: klucz = kolumny (01 + wartość, 02 = NULL); UNIQUE bez NULL-i ma klucz wiersza
@@ -397,6 +409,9 @@ u64. Wektor w węźle: `vector` f32 LE, `halfvec` f16 LE, `sparsevec` `[wymiar u
 [bajty]`; w klasach `*_cosine_ops` znormalizowany. Warstwa węzła = funkcja skrótu klucza wiersza (FNV-1a + splitmix, rozkład jak w HNSW:
 `floor(-ln(u) / ln(m))`), obcięta tak, by rekord zmieścił się na stronie – ten sam wiersz zawsze dostaje tę samą warstwę. NULL i wektor
 zerowy (cosinus) nie mają węzła. Numer 16 przy CREATE INDEX.
+Wersja 17 dodała w nagłówku numer ostatniej transakcji (`72`) i linię (`80`, losowa u64 nadawana przy pierwszym commicie; kopia z innym
+szyfrowaniem i odtworzona baza dostają nową). Starsze pliki mają tam zera i dostają numer 17 przy pierwszym commicie (każdy commit zmienia
+nagłówek w pamięci; na dysk trafia on z transakcją, która zmienia nagłówek, albo jako „odświeżenie” przy checkpoincie – patrz WAL).
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -422,12 +437,24 @@ Format katalogu opisuje `sql/catalog.rs`, kluczy i wierszy – `sql/codec.rs` (t
 
 **Każda zmiana formatu = podbicie `FORMAT_VERSION` w `pager.rs` i aktualizacja tej sekcji.**
 
-### Format WAL (plik `<baza>-wal`, wersja 1; w zaszyfrowanej bazie rozmiar strony = 4136)
+### Format WAL (plik `<baza>-wal`, wersja 2; w zaszyfrowanej bazie rozmiar strony = 4136)
 ```
 nagłówek (32 B): magic "JDTWAL\0\0" | 8 wersja u32 | 12 rozmiar strony u32 | 16 sól u64
                  | 24 CRC32C bajtów 0..24 | 28 zarezerwowane
-ramka (24 B + 4096 B): 0 numer strony u64 | 8 flagi u32 (1 = commit) | 12 suma u32 | 16 sól u64 | 24 strona
+ramka (40 B + 4096 B): 0 numer strony u64 | 8 flagi u32 (1 = commit, 2 = punkt) | 12 suma u32 | 16 sól u64
+                 | 24 numer transakcji u64 | 32 czas commitu i64 (µs od 1970, UTC) | 40 strona
 ```
+Wersja 1 (ramka 24 B, bez numeru i czasu) jest odtwarzana przy otwarciu i od razu kasowana – dalej zawsze wersja 2. Numer i czas są
+w każdej ramce transakcji (w ramkach wypchniętych przed commitem – zera); czas = `max(teraz, poprzedni)`, więc nie maleje.
+Punkt przywracania = ramka z flagą `2` i numerem strony `u64::MAX − 1` przed stronami transakcji: treść `[długość u16 na 4][nazwa od 8]`,
+zapieczętowana jak strona (CRC albo szyfrowanie), poza indeksem wersji i checkpointem. Wycofana transakcja z punktem zapisuje go jako
+osobny commit bez stron. „Odświeżenie” = ramka samego nagłówka z flagą commit i **tym samym** numerem co ostatnia transakcja – checkpoint
+dopisuje ją przed resetem, gdy nagłówek w pamięci (numer) różni się od zapisanego, więc numer przeżywa reset WAL.
+
+Segment archiwum (plik `{linia:016x}-{pierwszy:020}-{ostatni:020}.jdtwal` w katalogu archiwum): nagłówek 64 B `magic "JDTARCH\0" |
+8 wersja u32 (1) | 12 rozmiar strony u32 | 16 linia u64 | 24 pierwszy numer u64 | 32 ostatni numer u64 | 40 sól WAL u64 | 48 długość ramek u64
+| 56 CRC32C bajtów 0..56 | 60 zarezerwowane`, potem ramki WAL dosłownie (od bajtu 32 WAL-a do ostatniego commitu). Zapis: `-partial`,
+fsync, zmiana nazwy, fsync katalogu.
 Suma ramki jest łańcuchowa (CRC32C od sumy poprzedniej ramki; pierwsza od CRC soli) i obejmuje
 nagłówek ramki bez pola sumy + stronę. Odtwarzanie czyta ramki do pierwszej złej (inna sól albo
 suma) i bierze transakcje do ostatniej ramki z flagą commit. Nagłówek bazy (strona 0) też idzie
@@ -683,6 +710,20 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   z `ef_search` ≥ liczbie wierszy (wynik dokładny), trafność, model losowy z osiągalnością całego grafu po każdej zmianie (`relaxed_order`),
   wyrażenie i częściowy, uszkodzone strony z poprawną sumą kontrolną. Znane: duplikaty i wektory prawie współliniowe (przy iloczynie
   i cosinusie) psują połączenia (cecha HNSW, pgvector też); przy `m = 2` model losowy znajdował węzeł bez krawędzi wchodzących.
+- **PITR (8e)**: numer transakcji rośnie o 1 przy każdym commicie ze zmianą lub punktem (rollback i pusta transakcja go nie zużywają) i jest
+  w nagłówku (pole `72`); w pamięci zawsze aktualny, na dysku – z ostatnią ramką nagłówka (odświeżenie przy checkpoincie). Linia (`80`)
+  odróżnia historie: `backup_to` (`Encryption::Same`) ją zachowuje (`ensure_lineage` nadaje ją przed kopią), kopia z innym szyfrowaniem
+  i `restore` dostają nową (jak „timeline” w PostgreSQL), więc segmenty innej bazy się nie pomieszają. Checkpoint: odświeżenie nagłówka →
+  zapis segmentu (`WalWriter::archive`) → reset WAL; gdy segment się nie uda, reset czeka (WAL rośnie), auto-checkpoint w commicie błąd
+  ignoruje, `checkpoint()` go zwraca. Otwarcie po awarii z WAL-em v2 nie kasuje go przed checkpointem z archiwizacją (zatwierdzone
+  transakcje muszą trafić do segmentu). `restore`: kopia do `<cel>-partial`, segmenty tej linii posortowane po numerach, transakcje
+  grupowane do ramki commitu: numer < bieżący – pomijany (segmenty mogą się zachodzić), = bieżący – odświeżenie, > bieżący + 1 – dziura
+  (`NotFound`, „missing transactions”); cel czasowy/numer/punkt zatrzymuje przed pierwszą transakcją za celem (punkt: przed transakcją, która
+  go zawiera, pierwszy pasujący); cel nieosiągnięty (poza `Latest`) → `NotFound`, jak w PostgreSQL. Każda strona sprawdzana (suma albo
+  podpis) przed zapisem; na końcu nagłówek z numerem i nową linią, fsync, zmiana nazwy. `pg_create_restore_point` (`Bound::RestorePoint`
+  w `Box`): potrzebuje pisarza (flaga `sequences` w parserze, `NOT_REUSABLE`), nazwy zbiera `Session::with_points` tylko w liście zwykłego
+  SELECT (`exec::select` z `writer`), po `into_ready` trafiają do `WriteView::restore_point`; poza tym → `0A000`, w snapshocie → 25006,
+  nazwa ≥ 64 B → 22023, NULL → NULL. Archiwum to zwykłe pliki (`std::fs`), więc testy awarii (symulowany dysk) go nie obejmują.
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
   idzie jako `double precision`, `numeric` zostaje `numeric`; `extract` zwraca `numeric` (sekundy ze skalą 6), `date_part` – `double`;
   `date_trunc(date)` daje `timestamptz`. Składnia specjalna (`extract(f FROM x)`, `substring(x FROM a FOR b)`, `position(a IN b)`,
@@ -785,6 +826,10 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   klucz główny i indeksu
   ≤ 512 B; indeks nieunikalny czytany iteratorem (wolny przy małych wpisach – patrz zadanie 10);
   proste zapytania ~10% wolniejsze niż w 5a (przyczyna nieustalona: nie zegar, nie rozmiar `Value`); UPDATE, DELETE z WHERE, sortowanie i `tx.query` trzymają pasujące wiersze w pamięci.
+- PITR: segment powstaje dopiero przy checkpoincie (transakcje po nim są tylko w WAL bazy); `Until::Latest` nie wykryje braku
+  ostatnich segmentów (nie wie, ile ich było); kopia z innym szyfrowaniem nie nadaje się do PITR (nowa linia); brak `recovery_target_inclusive`
+  (cel numer/czas – włącznie, punkt – wyłącznie, jak domyślnie w PostgreSQL); `prune_archive` tylko po kopii; JDBC: błędy odtwarzania
+  jako `58030` (I/O).
 - Istniejącej bazy nie da się zaszyfrować ani odszyfrować w miejscu ani wymienić klucza danych – tylko przez kopię (`backup_with`) i podmianę pliku.
 - Kopia zapasowa ma ten sam rozmiar co baza (strona po stronie, z wolnymi stronami); kompaktowanie później (decyzja właściciela).
   Długa kopia trzyma snapshot, więc WAL w tym czasie rośnie.
@@ -1049,6 +1094,10 @@ i SipHash w zbiorze odwiedzonych (→ `RefHasher` + rezerwacja: 1,7 → 1,3 s, z
 | KNN `LIMIT 10`, `ef_search` 200 (zapytania/s; trafność@10) | ~1 540 (59%) |
 | INSERT z indeksem HNSW (1 tx) | ~3 400 |
 | DELETE 10% wierszy z naprawą grafu (wiersze/s) | ~5 500 |
+
+Dwudziesta siódma sesja – 8e, PITR (mediana z 5, na przemian z 8d2b): bez regresji (−2,6…+7,1%). Większa ramka WAL (40 zamiast 24 B
+na 4 KiB strony) i odczyt zegaru przy commicie nie są widoczne: autocommit `Full` 253 → 253, `Normal` ~46 300 → ~46 400 commitów/s.
+Benchmark nie mierzy archiwizacji (segment = kopia zatwierdzonej części WAL przy checkpoincie, sekwencyjny zapis + fsync).
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

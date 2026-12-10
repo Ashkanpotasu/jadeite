@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::ast::{BinOp, Expr, Name, Over, Select};
 use super::catalog::{Objects, Sequence, Table};
@@ -59,6 +59,8 @@ pub enum Bound {
     /// `setval(sekwencja, wartość, czy_już_wydana)`
     SetVal(SequenceRef, Box<Bound>, bool),
     RandomUuid,
+    /// `pg_create_restore_point(nazwa)` (8e). W `Box` – rzadkie.
+    RestorePoint(Box<RestorePoint>),
     /// Pary (warunek, wynik) i ELSE. Z `operand` zamiast warunków są wartości do porównania z nim.
     /// W `Box`, żeby nie powiększać każdego węzła wyrażenia.
     Case(Box<Case>),
@@ -166,12 +168,28 @@ impl Aggregate {
     }
 }
 
+/// Punkt przywracania: nazwa trafia do `sink`, a po instrukcji do transakcji piszącej (`WriteView::restore_point`).
+#[derive(Debug, Clone)]
+pub struct RestorePoint {
+    pub name: Bound,
+    pub sink: Arc<Mutex<Vec<String>>>,
+    /// Wynik funkcji: pozycja w postaci `pg_lsn` z PostgreSQL (`X/Y`) – u nas numer transakcji, która zapisze punkt.
+    pub position: String,
+}
+
+impl PartialEq for RestorePoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && Arc::ptr_eq(&self.sink, &other.sink)
+    }
+}
+
 impl Bound {
     fn children_mut(&mut self) -> Vec<&mut Bound> {
         match self {
             Bound::Const(_) | Bound::Param(_) | Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::Window(_) | Bound::NextVal(_) | Bound::RandomUuid => vec![],
             Bound::And(l) | Bound::Or(l) | Bound::Coalesce(l) => l.iter_mut().collect(),
             Bound::Not(e) | Bound::Neg(_, e) | Bound::SetVal(_, e, _) => vec![e],
+            Bound::RestorePoint(r) => vec![&mut r.name],
             Bound::IsNull { expr, .. } | Bound::IsBool { expr, .. } | Bound::Cast { expr, .. } => vec![expr],
             Bound::Func(_, e, arg) => std::iter::once(&mut **e).chain(arg.as_deref_mut()).collect(),
             Bound::Compare(_, l, r) | Bound::Math(_, _, l, r) | Bound::Concat(l, r) | Bound::NullIf(l, r) => vec![l, r],
@@ -220,7 +238,7 @@ impl Bound {
     /// Każde policzenie może dać inny wynik, więc nie wolno zmieniać, ile razy się liczy.
     pub fn is_volatile(&self) -> bool {
         self.any(&|e| match e {
-            Bound::NextVal(_) | Bound::SetVal(..) | Bound::RandomUuid => true,
+            Bound::NextVal(_) | Bound::SetVal(..) | Bound::RandomUuid | Bound::RestorePoint(_) => true,
             Bound::Call(c) => func::is_volatile(c),
             _ => false,
         })
@@ -506,11 +524,20 @@ pub struct Session<'a> {
     /// Transakcja pisząca – tylko w niej wolno używać sekwencji.
     writer: bool,
     used: RefCell<Vec<Arc<Sequence>>>,
+    /// Punkty przywracania (`pg_create_restore_point`) – tylko w SELECT, który zbiera je po wykonaniu.
+    points: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 impl<'a> Session<'a> {
     pub fn new(pager: &'a mut (dyn PageRead + 'a), objects: &'a Objects, private: bool, writer: bool) -> Session<'a> {
-        Session { pager: RefCell::new(pager), objects, private, writer, used: RefCell::default() }
+        Session { pager: RefCell::new(pager), objects, private, writer, used: RefCell::default(), points: None }
+    }
+
+    /// Pozwala na `pg_create_restore_point`; nazwy trafią do zwróconego miejsca.
+    pub fn with_points(mut self) -> (Session<'a>, Arc<Mutex<Vec<String>>>) {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        self.points = Some(sink.clone());
+        (self, sink)
     }
 
     /// Sekwencje użyte w instrukcji – po jej wykonaniu trzeba zapisać ich stan.
@@ -523,6 +550,10 @@ impl<'a> Session<'a> {
 /// pagera – inaczej kompilator uznałby ją za trwającą tak długo, jak samo [`Session`].
 pub trait Lookup {
     fn sequence(&self, name: &str) -> Result<SequenceRef>;
+    /// Miejsce na punkty przywracania i pozycja następnego (tylko SELECT w transakcji piszącej).
+    fn restore_points(&self) -> Result<(Arc<Mutex<Vec<String>>>, u64)> {
+        Err(sql_err("0A000", "pg_create_restore_point() is supported only in the select list of a plain SELECT"))
+    }
     fn table(&self, name: &Name) -> Result<Arc<Table>>;
     /// Tabela z `information_schema` i jej wiersze.
     fn system(&self, name: &Name) -> Result<(Table, Vec<Vec<Value>>)>;
@@ -539,6 +570,16 @@ impl Lookup for Session<'_> {
             let msg = format!("relation \"information_schema.{}\" does not exist or is not supported", name.text);
             sql_err_at("42P01", msg, name.pos)
         })
+    }
+
+    fn restore_points(&self) -> Result<(Arc<Mutex<Vec<String>>>, u64)> {
+        if !self.writer {
+            return Err(sql_err("25006", "cannot execute pg_create_restore_point() in a read-only transaction"));
+        }
+        let Some(sink) = &self.points else {
+            return Err(sql_err("0A000", "pg_create_restore_point() is supported only in the select list of a plain SELECT"));
+        };
+        Ok((sink.clone(), self.pager.borrow().header().commit + 1))
     }
 
     fn sequence(&self, name: &str) -> Result<SequenceRef> {
@@ -724,6 +765,13 @@ impl<'a> Binder<'a> {
             ("current_schema", 0) => constant(Value::Text("public".into()), DataType::Text),
             ("current_catalog" | "current_database", 0) => constant(Value::Text(super::system::CATALOG.into()), DataType::Text),
             ("gen_random_uuid", 0) => Ok((Bound::RandomUuid, Ty::Is(DataType::Uuid))),
+            ("pg_create_restore_point", 1) => {
+                let lookup = self.session.ok_or_else(|| sql_err("0A000", "cannot use pg_create_restore_point() here"))?;
+                let (sink, n) = lookup.restore_points()?;
+                let (name, _) = coerce(bound.remove(0), DataType::Text)?;
+                let position = format!("{:X}/{:X}", n >> 32, n & 0xFFFF_FFFF);
+                Ok((Bound::RestorePoint(Box::new(RestorePoint { name, sink, position })), Ty::Is(DataType::Text)))
+            }
             ("coalesce", 1..) => {
                 let (list, t) = common_type(bound, "COALESCE")?;
                 Ok((Bound::Coalesce(list), Ty::Is(t)))
@@ -1484,12 +1532,27 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
         Bound::Case(_) | Bound::Subquery(_) => return eval_nested(e, row, cx),
         Bound::Outer(..) => unreachable!("outer columns are replaced before evaluation"),
         Bound::RandomUuid => Cow::Owned(Value::Uuid(random_uuid()?)),
+        Bound::RestorePoint(r) => Cow::Owned(restore_point(r, row, cx)?),
         Bound::Json(c) => Cow::Owned(jsonfn::eval_json(c, row, cx)?),
         Bound::Call(c) => Cow::Owned(func::eval_call(c, row, cx)?),
         Bound::Ts(c) => Cow::Owned(tsfn::eval_ts(c, row, cx)?),
         Bound::Vec(c) => Cow::Owned(vecfn::eval_vec(c, row, cx)?),
         _ => unreachable!("handled in eval"),
     })
+}
+
+#[inline(never)]
+fn restore_point<'a>(r: &'a RestorePoint, row: &'a [Value], cx: Subqueries<'a>) -> Result<Value> {
+    let name = match &*eval(&r.name, row, cx)? {
+        Value::Null => return Ok(Value::Null), // funkcja STRICT
+        v => v.as_str().unwrap_or_default().to_string(),
+    };
+    // jak w PostgreSQL: nazwa mieści się w MAXFNAMELEN (64 bajty z końcowym zerem)
+    if name.len() >= 64 {
+        return Err(sql_err("22023", "value too long for restore point (maximum 63 characters)"));
+    }
+    r.sink.lock().unwrap_or_else(|e| e.into_inner()).push(name);
+    Ok(Value::Text(r.position.clone()))
 }
 
 /// Losowy UUID w wersji 4.

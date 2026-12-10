@@ -148,6 +148,14 @@ impl Cipher {
     fn read(&self, file: &dyn Storage, off: u64, id: PageId, buf: &mut PageBuf) -> Result<()> {
         let mut raw = [0u8; SEALED_PAGE];
         file.read_at(&mut raw, off)?;
+        self.open_raw(&raw, id, buf)
+    }
+
+    /// Odszyfrowuje stronę w postaci dyskowej (`raw`, 4136 B) i sprawdza jej podpis.
+    fn open_raw(&self, raw: &[u8], id: PageId, buf: &mut PageBuf) -> Result<()> {
+        if raw.len() != SEALED_PAGE {
+            return Err(Error::Corruption(format!("encrypted page {id} has a wrong length")));
+        }
         buf.copy_from_slice(&raw[NONCE..NONCE + PAGE_SIZE]);
         let nonce = raw[..NONCE].try_into().expect("24 bytes");
         let tag = raw[NONCE + PAGE_SIZE..].try_into().expect("16 bytes");
@@ -268,6 +276,18 @@ impl Layout {
         match self {
             Layout::Plain => Ok(file.read_at(buf, off)?),
             Layout::Encrypted(c) => c.read(file, off, id, buf),
+        }
+    }
+
+    /// Strona z postaci dyskowej w pamięci (np. ramka segmentu archiwum WAL); bez sprawdzania sumy kontrolnej.
+    pub fn decode(&self, id: PageId, raw: &[u8], buf: &mut PageBuf) -> Result<()> {
+        match self {
+            Layout::Plain if raw.len() == PAGE_SIZE => {
+                buf.copy_from_slice(raw);
+                Ok(())
+            }
+            Layout::Plain => Err(Error::Corruption(format!("page {id} has a wrong length"))),
+            Layout::Encrypted(c) => c.open_raw(raw, id, buf),
         }
     }
 }

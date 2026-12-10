@@ -79,3 +79,5 @@ desktop.ini
 *.key
 # Lokalne ustawienia Claude Code (CLAUDE.md commitujemy – to dokumentacja projektu)
 .claude/settings.local.json
+# pliki testowe z niezcheckpointowanym WAL-em (8e)
+!core/tests/data/*.jdt-wal

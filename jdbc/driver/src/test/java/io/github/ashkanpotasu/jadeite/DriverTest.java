@@ -871,6 +871,58 @@ class DriverTest {
     }
 
     @Test
+    void pointInTimeRecovery() throws Exception {
+        Path archive = Files.createDirectory(dir.resolve("archive"));
+        Path file = dir.resolve("pitr.jdt");
+        Path backup = dir.resolve("pitr-backup.jdt");
+        Path latestBackup = dir.resolve("pitr-backup2.jdt");
+        long second;
+        Instant between;
+        try (Connection c = DriverManager.getConnection("jdbc:jadeite:" + file + ";sync=normal;walArchive=" + archive)) {
+            JadeiteConnection j = c.unwrap(JadeiteConnection.class);
+            exec(c, "CREATE TABLE t (id INT PRIMARY KEY)", "INSERT INTO t VALUES (1)");
+            j.backupTo(backup);
+            exec(c, "INSERT INTO t VALUES (2)");
+            second = j.lastCommit();
+            try (PreparedStatement ps = c.prepareStatement("SELECT pg_create_restore_point(?)")) {
+                ps.setString(1, "przed");
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertTrue(rs.next());
+                    long n = second + 1;
+                    assertEquals(Long.toHexString(n >>> 32).toUpperCase() + "/" + Long.toHexString(n & 0xFFFF_FFFFL).toUpperCase(), rs.getString(1));
+                }
+            }
+            assertEquals(second + 1, j.lastCommit());
+            exec(c, "INSERT INTO t VALUES (3)");
+            Thread.sleep(5);
+            between = Instant.now();
+            Thread.sleep(5);
+            exec(c, "INSERT INTO t VALUES (4)");
+            j.backupTo(latestBackup);
+        }
+        for (var e : List.of(
+                java.util.Map.entry(RestoreTarget.commit(second), "2/3"),
+                java.util.Map.entry(RestoreTarget.point("przed"), "2/3"),
+                java.util.Map.entry(RestoreTarget.time(between), "3/6"),
+                java.util.Map.entry(RestoreTarget.latest(), "4/10"))) {
+            Path target = dir.resolve("restored-" + e.getKey().kind + ".jdt");
+            RestoreResult r = JadeiteDriver.restore(target, backup, archive, e.getKey(), null);
+            assertTrue(r.applied() > 0, e.getKey().toString());
+            assertTrue(r.time() != null && !r.time().isAfter(Instant.now()));
+            try (Connection c = DriverManager.getConnection("jdbc:jadeite:" + target)) {
+                assertEquals(e.getValue(), one(c, "SELECT count(*) || '/' || sum(id) FROM t"), e.getKey().toString());
+                assertEquals(r.commit(), c.unwrap(JadeiteConnection.class).lastCommit());
+            }
+        }
+        // istniejący plik i nieznany punkt to błędy
+        assertThrows(SQLException.class, () -> JadeiteDriver.restore(file, backup, archive, RestoreTarget.latest(), null));
+        assertThrows(SQLException.class,
+                () -> JadeiteDriver.restore(dir.resolve("x.jdt"), backup, archive, RestoreTarget.point("brak"), null));
+        // segmenty sprzed nowszej kopii są zbędne
+        assertTrue(JadeiteDriver.pruneArchive(archive, latestBackup, null) > 0);
+    }
+
+    @Test
     void badUrlsAndClosedObjects() throws SQLException {
         assertEquals("08001", assertThrows(SQLNonTransientConnectionException.class,
                 () -> DriverManager.getConnection(url(";cash=1"))).getSQLState());

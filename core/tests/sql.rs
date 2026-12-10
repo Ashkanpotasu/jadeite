@@ -1541,7 +1541,7 @@ fn older_file_is_upgraded_by_first_compressed_value() {
     db.reopen();
     db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
     db.db = None;
-    assert_eq!(version(&db.path), 16);
+    assert_eq!(version(&db.path), 17);
     db.reopen();
     assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
     db.check_integrity().unwrap();
@@ -4008,3 +4008,33 @@ fn write_format16_fixture() {
 }
 
 
+
+/// Baza z niezcheckpointowanym WAL-em w wersji 1 (zapisana przez wersję z formatem 16) i 2 (format 17): odtwarzanie po
+/// „awarii” bierze wszystkie zatwierdzone transakcje, a numery transakcji (8e) idą dalej bez przerw.
+#[test]
+fn wal_versions_1_and_2_are_recovered() {
+    let files: [(&[u8], &[u8], u64); 2] = [
+        (include_bytes!("data/wal1.jdt"), include_bytes!("data/wal1.jdt-wal"), 0),
+        (include_bytes!("data/wal2.jdt"), include_bytes!("data/wal2.jdt-wal"), 6),
+    ];
+    for (base, wal, commit) in files {
+        let mut db = TempDb::new();
+        db.db = None;
+        remove(&db.path);
+        std::fs::write(&db.path, base).unwrap();
+        let mut wal_path = db.path.clone().into_os_string();
+        wal_path.push("-wal");
+        std::fs::write(&wal_path, wal).unwrap();
+        db.reopen();
+        db.check_integrity().unwrap();
+        check(&db, &[("SELECT count(*), sum(id), max(length(v)) FROM t", "72|2880|79")]);
+        assert_eq!(db.get(b"klucz").unwrap(), Some(b"wartosc".to_vec()));
+        assert_eq!(db.last_commit(), commit);
+        db.execute("INSERT INTO t VALUES (100, 'z')", &[]).unwrap();
+        db.reopen();
+        assert_eq!(db.last_commit(), commit + 1);
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 32, "WAL po checkpoincie ma sam nagłówek");
+        let header = std::fs::read(&db.path).unwrap();
+        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 17);
+    }
+}

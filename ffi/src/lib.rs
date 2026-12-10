@@ -11,17 +11,18 @@ mod wire;
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use jadeite::{BackupOptions, Encryption, Error, IndexPart};
+use jadeite::{BackupOptions, Encryption, Error, IndexPart, RestoreOptions, Until};
 
 use conn::{Conn, Cursor, Isolation, Outcome, Settings};
 use wire::{In, Out, sql_error};
 
 /// Wersja protokołu między tą biblioteką a `Native.java`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 6;
+pub const PROTOCOL: u32 = 7;
 
 /// Gdy porcja wierszy przekroczy tyle bajtów, wysyłamy ją wcześniej (duże wartości).
 const BATCH_BYTES: usize = 1 << 20;
@@ -375,6 +376,92 @@ pub unsafe extern "C" fn jd_checkpoint(conn: u64, out_len: *mut usize) -> *mut u
         let db = lock(&c).db_arc();
         db.checkpoint()
     })
+}
+
+/// Numer ostatniej zatwierdzonej transakcji (8e). Odpowiedź: `[numer u64]`.
+///
+/// # Safety
+/// `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_last_commit(conn: u64, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |out| {
+        let c = self::conn(conn)?;
+        let db = lock(&c).db_arc();
+        out.u64(db.last_commit());
+        Ok(())
+    })
+}
+
+/// Odtworzenie bazy z kopii i archiwum WAL (8e), bez połączenia. Żądanie: `[cel str][kopia str][archiwum str]
+/// [hasło opt_str][rodzaj u8]` i dalej dla rodzaju `1` (chwila) `[mikrosekundy od 1970 i64]`, `2` (numer) `[numer i64]`,
+/// `3` (punkt) `[nazwa str]`; `0` = do końca archiwum. Odpowiedź: `[numer u64][chwila: 0 | 1 + mikrosekundy i64][zastosowane u64]`.
+///
+/// # Safety
+/// Wskaźnik z długością opisuje bufor ważny przez czas wywołania; `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_restore(request: *const u8, request_len: usize, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |out| {
+        // SAFETY: jak w opisie funkcji
+        let mut r = In::new(unsafe { bytes(request, request_len) });
+        let target = PathBuf::from(r.str()?);
+        let backup = PathBuf::from(r.str()?);
+        let archive = PathBuf::from(r.str()?);
+        let password = r.opt_str()?.map(Into::into);
+        let until = match r.u8()? {
+            0 => Until::Latest,
+            1 => Until::Time(micros_time(r.i64()?)),
+            2 => Until::Commit(r.i64()? as u64),
+            3 => Until::Point(r.str()?.to_string()),
+            _ => return Err(sql_error("08P01", "invalid message from the JDBC driver: restore target")),
+        };
+        if !r.is_empty() {
+            return Err(sql_error("08P01", "invalid message from the JDBC driver: trailing bytes"));
+        }
+        let restored = jadeite::restore(&target, RestoreOptions { backup, archive, until, password })?;
+        out.u64(restored.commit);
+        match restored.time.map(time_micros) {
+            Some(t) => {
+                out.u8(1);
+                out.i64(t);
+            }
+            None => out.u8(0),
+        }
+        out.u64(restored.applied);
+        Ok(())
+    })
+}
+
+/// Usuwa z archiwum segmenty niepotrzebne do odtwarzania z tej kopii (8e). Żądanie: `[archiwum str][kopia str]
+/// [hasło opt_str]`. Odpowiedź: `[liczba usuniętych u64]`.
+///
+/// # Safety
+/// Wskaźnik z długością opisuje bufor ważny przez czas wywołania; `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_prune_archive(request: *const u8, request_len: usize, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |out| {
+        // SAFETY: jak w opisie funkcji
+        let mut r = In::new(unsafe { bytes(request, request_len) });
+        let archive = PathBuf::from(r.str()?);
+        let backup = PathBuf::from(r.str()?);
+        let password: Option<jadeite::Password> = r.opt_str()?.map(Into::into);
+        if !r.is_empty() {
+            return Err(sql_error("08P01", "invalid message from the JDBC driver: trailing bytes"));
+        }
+        out.u64(jadeite::prune_archive(&archive, &backup, password.as_ref())?);
+        Ok(())
+    })
+}
+
+fn micros_time(us: i64) -> SystemTime {
+    let d = Duration::from_micros(us.unsigned_abs());
+    if us >= 0 { SystemTime::UNIX_EPOCH + d } else { SystemTime::UNIX_EPOCH - d }
+}
+
+fn time_micros(t: SystemTime) -> i64 {
+    match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_micros()).unwrap_or(i64::MAX),
+        Err(e) => -i64::try_from(e.duration().as_micros()).unwrap_or(i64::MAX),
+    }
 }
 
 /// Indeksy wszystkich tabel (dla `DatabaseMetaData.getIndexInfo`), widziane przez to połączenie:

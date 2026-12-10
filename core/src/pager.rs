@@ -50,10 +50,10 @@ use crate::crypto::{self, Cipher, KEY_PAGE, Layout, Password};
 use crate::error::{Error, Result};
 use crate::page::*;
 use crate::storage::Storage;
-use crate::wal::{FRAME_HDR, FrameRef, WalWriter};
+use crate::wal::{Commit, FrameRef, POINT_PAGE, WalWriter, now_micros};
 
 pub const MAGIC: &[u8; 8] = b"JADEITE\0";
-pub const FORMAT_VERSION: u32 = 16;
+pub const FORMAT_VERSION: u32 = 17;
 /// Najstarsza wersja, którą umiemy otworzyć. Wersja 3 nie miała katalogu SQL, a jego pola
 /// w nagłówku były zerami (= „brak tabel”), więc plik nie wymaga przebudowy: pierwszy
 /// zapis nagłówka podbija numer wersji. Wersja 4 miała prostsze opisy tabel w katalogu
@@ -69,6 +69,8 @@ pub const FORMAT_VERSION: u32 = 16;
 /// Wersja 14 dodała indeksy GIN (flaga 8 w opisie indeksu, `sql/catalog.rs`; `CREATE INDEX` zmienia nagłówek).
 /// Wersja 15 – typy `vector`, `halfvec`, `sparsevec`, `bit` i `bit varying` w katalogu (jak przy wersji 9).
 /// Wersja 16 – indeksy HNSW: strony typów 7 i 8 (`sql/hnsw.rs`), flaga 16 indeksu w katalogu (numer przy CREATE INDEX).
+/// Wersja 17 – numer ostatniej transakcji (72) i linia bazy (80) w nagłówku (PITR, 8e). Starsze pliki mają tam zera:
+/// numer 0 = „brak numerowanych transakcji”, linia 0 = „jeszcze nie nadana” (nadaje ją pierwszy commit).
 const MIN_FORMAT_VERSION: u32 = 3;
 /// Checkpoint, gdy od poprzedniego przybyło tyle zatwierdzonych ramek (~4 MiB).
 const CHECKPOINT_FRAMES: u64 = 1000;
@@ -85,14 +87,30 @@ pub struct Header {
     /// Korzeń drzewa katalogu SQL.
     pub catalog_root: PageId,
     pub schema_version: u64,
+    /// Numer ostatniej zatwierdzonej transakcji (8e). W pamięci zawsze aktualny; w pliku – stan z ostatniej
+    /// ramki nagłówka (checkpoint dopisuje „odświeżenie”, zanim wyczyści WAL).
+    pub commit: u64,
+    /// Losowy identyfikator „linii” bazy: ta sama baza i jej kopie `Encryption::Same` mają tę samą, odtworzona
+    /// kopia (`restore`) dostaje nową. Segmenty archiwum WAL są oznaczone linią, więc się nie mieszają.
+    pub lineage: u64,
 }
 
 impl Header {
     pub fn new() -> Header {
-        Header { version: FORMAT_VERSION, page_count: 1, freelist_head: 0, root: 0, change_counter: 0, catalog_root: 0, schema_version: 0 }
+        Header {
+            version: FORMAT_VERSION,
+            page_count: 1,
+            freelist_head: 0,
+            root: 0,
+            change_counter: 0,
+            catalog_root: 0,
+            schema_version: 0,
+            commit: 0,
+            lineage: 0,
+        }
     }
 
-    fn encode(&self, buf: &mut PageBuf) {
+    pub(crate) fn encode(&self, buf: &mut PageBuf) {
         buf.fill(0);
         buf[OFF_TYPE] = PageType::Header as u8;
         buf[8..16].copy_from_slice(MAGIC);
@@ -104,10 +122,12 @@ impl Header {
         put_u64(buf, 48, self.change_counter);
         put_u64(buf, 56, self.catalog_root);
         put_u64(buf, 64, self.schema_version);
+        put_u64(buf, 72, self.commit);
+        put_u64(buf, 80, self.lineage);
         seal(buf, 0);
     }
 
-    fn decode(buf: &PageBuf) -> Result<Header> {
+    pub(crate) fn decode(buf: &PageBuf) -> Result<Header> {
         if &buf[8..16] != MAGIC {
             return Err(Error::Corruption("not a Jadeite database file".into()));
         }
@@ -130,6 +150,8 @@ impl Header {
             change_counter: get_u64(buf, 48),
             catalog_root: get_u64(buf, 56),
             schema_version: get_u64(buf, 64),
+            commit: get_u64(buf, 72),
+            lineage: get_u64(buf, 80),
         };
         if h.page_count == 0 {
             return Err(Error::Corruption("header claims zero pages".into()));
@@ -295,6 +317,11 @@ pub(crate) struct WriterState {
     checkpointed_lsn: u64,
     /// Liczba ramek w WAL przy ostatnim checkpoincie (próg następnego).
     frames_at_checkpoint: u64,
+    /// Nagłówek z ostatniej ramki nagłówka w WAL (albo z pliku bazy). Gdy różni się od `header`
+    /// (numer transakcji rośnie bez zapisu nagłówka), checkpoint najpierw dopisuje „odświeżenie”.
+    on_disk: Header,
+    /// Czas ostatniego commitu (µs) – czasy commitów nie maleją, nawet gdy zegar się cofnie.
+    last_time: i64,
 }
 
 struct SyncState {
@@ -326,6 +353,9 @@ pub(crate) struct Pager {
     /// Ustawiane po błędzie fsync lub checkpointu: stan pliku jest niepewny, więc dalsze
     /// zapisy są odrzucane do ponownego otwarcia bazy.
     poisoned: AtomicBool,
+    /// Katalog archiwum WAL (8e): przed każdym czyszczeniem WAL-a jego zatwierdzone ramki trafiają tam
+    /// jako segment.
+    archive: Option<std::path::PathBuf>,
 }
 
 impl Pager {
@@ -334,7 +364,8 @@ impl Pager {
     pub fn open(db: Box<dyn Storage>, wal: Box<dyn Storage>, options: &Options) -> Result<Pager> {
         let (mut writer, recovered) = WalWriter::open(&*wal)?;
         let mut buf = Box::new([0u8; PAGE_SIZE]);
-        if !recovered.is_empty() {
+        let recovered_any = !recovered.pages.is_empty();
+        if recovered_any {
             // Cudzy WAL obok pliku bazy zniszczyłby ją, więc rodzaj stron musi się zgadzać.
             // (Nie da się go ustalić, gdy awaria przerwała zapis pierwszych bajtów pliku.)
             if let Some(len) = known_page_len(&*db, &mut buf)?
@@ -346,7 +377,7 @@ impl Pager {
             // awarii plik bazy byłby częściowo nowy, a WAL – źródło reszty zmian – mógłby zniknąć).
             wal.sync()?;
             let mut latest = PageMap::default();
-            for (page, off) in recovered {
+            for (page, off) in recovered.pages {
                 latest.insert(page, off);
             }
             let mut pages: Vec<_> = latest.into_iter().collect();
@@ -354,11 +385,15 @@ impl Pager {
             let mut raw = vec![0u8; writer.page_len()];
             for (page, off) in pages {
                 // postać dyskowa jest w WAL i w pliku bazy ta sama – hasło nie jest tu potrzebne
-                wal.read_at(&mut raw, off + FRAME_HDR as u64)?;
+                wal.read_at(&mut raw, off)?;
                 crypto::write_raw(&*db, page, &raw)?;
             }
             db.sync()?;
-            writer.reset(&*wal)?;
+            // WAL w wersji 2 czyści dopiero checkpoint na końcu otwarcia (po archiwizacji i zapisaniu
+            // numeru ostatniej transakcji); do starego WAL-a nie da się dopisać ramek nowej postaci.
+            if writer.last_commit().number == 0 {
+                writer.reset(&*wal)?;
+            }
         }
 
         let db_len = db.size()?;
@@ -388,7 +423,7 @@ impl Pager {
         } else {
             Layout::Plain
         };
-        let header = if fresh {
+        let mut header = if fresh {
             Header::new()
         } else {
             layout.read(&*db, crypto::page_offset(layout.page_len(), 0), 0, &mut buf)?;
@@ -405,6 +440,11 @@ impl Pager {
             )));
         }
         writer.set_page_len(&*wal, layout.page_len())?;
+        let on_disk = header;
+        if let Some(last) = recovered.last {
+            header.commit = header.commit.max(last.number);
+        }
+        let last_time = recovered.last.map_or(0, |c| c.time);
 
         let cache_pages = options.cache_pages.max(8);
         let pager = Pager {
@@ -428,11 +468,14 @@ impl Pager {
                 written_lsn: 0,
                 checkpointed_lsn: 0,
                 frames_at_checkpoint: 0,
+                on_disk,
+                last_time,
             })),
             writer_free: Condvar::new(),
             sync_lock: Mutex::new(()),
             sync_state: Mutex::new(SyncState { durable_lsn: 0, waiting: VecDeque::new() }),
             poisoned: AtomicBool::new(false),
+            archive: options.wal_archive.clone(),
         };
         if fresh {
             // Nagłówek nowej bazy też idzie przez WAL – utworzenie jest atomowe.
@@ -443,7 +486,10 @@ impl Pager {
             }
             w.header_dirty = true;
             w.commit()?;
-            pager.checkpoint()?;
+        }
+        if fresh || recovered_any {
+            // Archiwum (gdy go nie ma albo jest niedostępne, WAL zostaje do następnego checkpointu).
+            pager.checkpoint_quiet()?;
         }
         Ok(pager)
     }
@@ -506,7 +552,7 @@ impl Pager {
         }
         // Czytamy pod blokadą odczytu indeksu: reset WAL (pod blokadą zapisu) nie może
         // w tym czasie nadpisać ramki.
-        let page = self.load(&*self.wal, off + FRAME_HDR as u64, id)?;
+        let page = self.load(&*self.wal, off, id)?;
         drop(v);
         if keep {
             self.cache.insert((id, vlsn), page.clone());
@@ -571,6 +617,7 @@ impl Pager {
             dirty: PageMap::default(),
             header_dirty: false,
             last: None,
+            points: Vec::new(),
         };
         self.check_poisoned()?; // przy błędzie `view` oddaje stan pisarza w Drop
         Ok(view)
@@ -659,8 +706,21 @@ impl Pager {
         lock(&self.key_block).clone()
     }
 
-    /// Jawny checkpoint (czeka na pisarza jak `begin`).
+    /// Jawny checkpoint (czeka na pisarza jak `begin`). Błąd archiwizacji WAL-a jest zgłaszany
+    /// (WAL zostaje do następnej próby), choć sam checkpoint się udał.
     pub fn checkpoint(&self) -> Result<()> {
+        match self.checkpoint_with_archive()? {
+            Some(e) => Err(Error::Io(e)),
+            None => Ok(()),
+        }
+    }
+
+    /// Checkpoint, który nie zgłasza błędu archiwizacji (przy otwarciu – archiwum spróbuje następny checkpoint).
+    fn checkpoint_quiet(&self) -> Result<()> {
+        self.checkpoint_with_archive().map(drop)
+    }
+
+    fn checkpoint_with_archive(&self) -> Result<Option<io::Error>> {
         let mut w = self.begin()?;
         let mut st = w.st.take().expect("fresh write view has writer state");
         drop(w);
@@ -669,10 +729,12 @@ impl Pager {
         result
     }
 
-    fn checkpoint_locked(&self, st: &mut WriterState) -> Result<()> {
+    /// Checkpoint; `Ok(Some(e))` = wszystko skopiowane, ale archiwizacja się nie udała, więc WAL nie
+    /// został wyczyszczony (to nie psuje bazy, w przeciwieństwie do innych błędów).
+    fn checkpoint_locked(&self, st: &mut WriterState) -> Result<Option<io::Error>> {
         self.check_poisoned()?;
         if st.wal.committed_frames() == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let result = self.checkpoint_inner(st);
         if result.is_err() {
@@ -681,7 +743,29 @@ impl Pager {
         result
     }
 
-    fn checkpoint_inner(&self, st: &mut WriterState) -> Result<()> {
+    /// Dopisuje do WAL ramkę nagłówka z bieżącym numerem transakcji (commit bez nowego numeru).
+    fn refresh_header(&self, st: &mut WriterState) -> Result<()> {
+        let mut buf = Box::new([0u8; PAGE_SIZE]);
+        st.header.encode(&mut buf);
+        let commit = Commit { number: st.header.commit, time: st.last_time };
+        let frames = st.wal.append(&*self.wal, &self.layout, &[(0, &buf)], Some(commit))?;
+        self.publish(&frames);
+        let lsn = frames.last().expect("one frame").lsn;
+        self.cache.insert((0, lsn), Arc::from(buf));
+        st.written_lsn = lsn;
+        st.on_disk = st.header;
+        match self.sync {
+            SyncMode::Normal => self.set_visible(lsn, st.header),
+            SyncMode::Full => lock(&self.sync_state).waiting.push_back((lsn, st.header)),
+        }
+        Ok(())
+    }
+
+    fn checkpoint_inner(&self, st: &mut WriterState) -> Result<Option<io::Error>> {
+        // 0. Numer ostatniej transakcji musi przeżyć wyczyszczenie WAL-a: trafia do nagłówka bazy.
+        if st.header != st.on_disk {
+            self.refresh_header(st)?;
+        }
         // 1. Cały WAL trwały (w trybie Normal commit nie robił fsync) i wszystko widoczne.
         {
             let _g = lock(&self.sync_lock);
@@ -720,7 +804,7 @@ impl Pager {
             match cached {
                 Some(page) => crypto::write_raw(&*self.db, id, &page[..])?,
                 None => {
-                    self.wal.read_at(&mut raw, off + FRAME_HDR as u64)?;
+                    self.wal.read_at(&mut raw, off)?;
                     crypto::write_raw(&*self.db, id, &raw)?;
                 }
             }
@@ -728,8 +812,16 @@ impl Pager {
         }
         self.db.sync()?;
         st.checkpointed_lsn = limit;
-        // 4. Reset WAL – tylko gdy skopiowano wszystko (każdy czytelnik widzi to, co plik bazy).
-        if complete {
+        // 4. Reset WAL – tylko gdy skopiowano wszystko (każdy czytelnik widzi to, co plik bazy),
+        //    a przedtem kopia zatwierdzonych ramek do archiwum.
+        let mut archive_error = None;
+        if complete
+            && let Some(dir) = &self.archive
+            && let Err(e) = st.wal.archive(&*self.wal, dir, st.header.lineage)
+        {
+            archive_error = Some(e);
+        }
+        if complete && archive_error.is_none() {
             {
                 let mut v = self.versions.write().unwrap_or_else(|e| e.into_inner());
                 v.pages.clear();
@@ -739,6 +831,32 @@ impl Pager {
             st.frames_at_checkpoint = 0;
         } else {
             st.frames_at_checkpoint = st.wal.committed_frames();
+        }
+        Ok(archive_error)
+    }
+
+    /// Numer ostatniej transakcji widocznej dla nowych czytelników.
+    pub fn last_commit(&self) -> u64 {
+        lock(&self.read_state[reader_shard()]).visible_header.commit
+    }
+
+    /// Nadaje bazie linię (zapisaną w WAL), jeśli jeszcze jej nie ma – przed kopią zapasową, która ją zapamięta.
+    pub fn ensure_lineage(&self) -> Result<()> {
+        if lock(&self.read_state[reader_shard()]).visible_header.lineage != 0 {
+            return Ok(());
+        }
+        let mut w = self.begin()?;
+        if w.header.lineage == 0 {
+            let mut st = w.st.take().expect("fresh write view has writer state");
+            drop(w);
+            st.header.lineage = random_lineage()?;
+            let result = self.refresh_header(&mut st);
+            let lsn = st.written_lsn;
+            self.release(st);
+            result?;
+            if self.sync == SyncMode::Full {
+                self.sync_to(lsn)?;
+            }
         }
         Ok(())
     }
@@ -758,6 +876,10 @@ impl<'a> Snapshot<'a> {
     /// Lekki widok do czytania stron (bez rejestracji – snapshot musi żyć dłużej niż widok).
     pub fn view(&self) -> View<'a> {
         View { pager: self.pager, lsn: self.lsn, header: self.header, last: None }
+    }
+
+    pub fn header(&self) -> &Header {
+        &self.header
     }
 
     /// Przekazuje po kolei wszystkie strony snapshotu (0 = nagłówek), sprawdzone i odszyfrowane,
@@ -815,6 +937,8 @@ pub(crate) struct WriteView<'a> {
     /// Snapshot, na którym transakcja pracuje (ostatni zapisany commit).
     base_lsn: u64,
     last: Option<Arc<PageBuf>>,
+    /// Punkty przywracania utworzone w tej transakcji (`pg_create_restore_point`).
+    points: Vec<String>,
 }
 
 impl WriteView<'_> {
@@ -837,6 +961,14 @@ impl WriteView<'_> {
         Ok(())
     }
 
+    /// Dodaje punkt przywracania; zwraca numer transakcji, która go zapisze. Punkt trafia do WAL przed
+    /// stronami tej transakcji, a odtwarzanie do niego kończy się przed nią (jak w PostgreSQL, gdzie punkt
+    /// leży w WAL przed commitem bieżącej transakcji). Przy rollbacku punkt i tak jest zapisywany.
+    pub fn restore_point(&mut self, name: &str) -> u64 {
+        self.points.push(name.to_string());
+        self.header.commit + 1
+    }
+
     /// Prywatne strony do WAL jako ramki bez znacznika commitu.
     fn spill(&mut self) -> Result<()> {
         let mut pages: Vec<(PageId, Box<PageBuf>)> = self.dirty.drain().collect();
@@ -846,7 +978,7 @@ impl WriteView<'_> {
         }
         let refs: Vec<(PageId, &PageBuf)> = pages.iter().map(|(id, b)| (*id, &**b)).collect();
         let wal = &*self.pager.wal;
-        self.st.as_mut().expect("active").wal.append(wal, &self.pager.layout, &refs, false)?;
+        self.st.as_mut().expect("active").wal.append(wal, &self.pager.layout, &refs, None)?;
         Ok(())
     }
 
@@ -867,7 +999,8 @@ impl WriteView<'_> {
             }
             Ok(Some(lsn)) => {
                 let due = st.wal.committed_frames().saturating_sub(st.frames_at_checkpoint) >= CHECKPOINT_FRAMES;
-                let checkpoint = if due { pager.checkpoint_locked(&mut st) } else { Ok(()) };
+                // błąd archiwum nie dotyczy tej transakcji – zgłosi go jawny checkpoint
+                let checkpoint = if due { pager.checkpoint_locked(&mut st).map(drop) } else { Ok(()) };
                 pager.release(st); // następny pisarz może zaczynać, zanim zrobimy fsync
                 checkpoint?;
                 if pager.sync == SyncMode::Full {
@@ -882,7 +1015,7 @@ impl WriteView<'_> {
     fn commit_inner(&mut self, st: &mut WriterState) -> Result<Option<u64>> {
         let pager = self.pager;
         pager.check_poisoned()?;
-        if self.dirty.is_empty() && !self.header_dirty && st.wal.pending.is_empty() {
+        if self.dirty.is_empty() && !self.header_dirty && st.wal.pending.is_empty() && self.points.is_empty() {
             return Ok(None);
         }
         let mut pages: Vec<(PageId, Box<PageBuf>)> = self.dirty.drain().collect();
@@ -890,22 +1023,34 @@ impl WriteView<'_> {
         for (id, buf) in &mut pages {
             seal(buf, *id);
         }
-        // Znacznik commitu musi być na jakiejś ramce: gdy wszystkie strony zostały wcześniej
-        // wypchnięte do WAL, commit niesie ramka nagłówka.
-        let with_header = self.header_dirty || pages.is_empty();
+        let points = point_pages(&std::mem::take(&mut self.points));
         let mut header = self.header;
+        header.commit += 1;
+        if header.lineage == 0 {
+            header.lineage = random_lineage()?; // pierwszy commit nadaje bazie linię (stary plik albo nowa baza)
+        }
+        // Znacznik commitu musi być na jakiejś ramce: gdy wszystkie strony zostały wcześniej
+        // wypchnięte do WAL, commit niesie ramka nagłówka (albo punktu przywracania).
+        let with_header = self.header_dirty || header.lineage != self.header.lineage || pages.is_empty() && points.is_empty();
         let mut header_buf = Box::new([0u8; PAGE_SIZE]);
         if with_header {
             header.change_counter += 1;
             header.version = FORMAT_VERSION;
             header.encode(&mut header_buf);
         }
-        let mut refs: Vec<(PageId, &PageBuf)> = pages.iter().map(|(id, b)| (*id, &**b)).collect();
+        // punkty przed stronami: odtwarzanie do punktu kończy się przed tą transakcją
+        let mut refs: Vec<(PageId, &PageBuf)> = points.iter().map(|b| (POINT_PAGE, &**b)).collect();
+        refs.extend(pages.iter().map(|(id, b)| (*id, &**b)));
         if with_header {
             refs.push((0, &header_buf));
         }
-        let frames = st.wal.append(&*pager.wal, &pager.layout, &refs, true)?;
-        let commit_lsn = frames.last().expect("commit has frames").lsn;
+        let time = now_micros().max(st.last_time);
+        let frames = st.wal.append(&*pager.wal, &pager.layout, &refs, Some(Commit { number: header.commit, time }))?;
+        st.last_time = time;
+        if with_header {
+            st.on_disk = header;
+        }
+        let commit_lsn = st.wal.next_lsn() - 1;
         pager.publish(&frames);
         // Zatwierdzone strony od razu do cache (bez ponownego czytania z WAL).
         let lsn_of: PageMap<u64> = frames.iter().map(|f| (f.page, f.lsn)).collect();
@@ -928,9 +1073,60 @@ impl Drop for WriteView<'_> {
     fn drop(&mut self) {
         if let Some(mut st) = self.st.take() {
             st.wal.rollback(); // wypchnięte, niezatwierdzone ramki zostaną nadpisane
+            if !self.points.is_empty() {
+                // Jak w PostgreSQL punkt przywracania zostaje mimo rollbacku: osobny commit bez stron.
+                // Błąd zapisu jest tu pomijany (rollback i tak się udał); zatruwa bazę jak każdy błąd commitu.
+                let mut points = WriteView {
+                    pager: self.pager,
+                    st: None,
+                    dirty: PageMap::default(),
+                    header: st.header,
+                    header_dirty: false,
+                    base_lsn: st.written_lsn,
+                    last: None,
+                    points: std::mem::take(&mut self.points),
+                };
+                match points.commit_inner(&mut st) {
+                    Ok(_) => {}
+                    Err(_) => {
+                        st.wal.rollback();
+                        self.pager.poison();
+                    }
+                }
+            }
             self.pager.release(st);
         }
     }
+}
+
+/// Ramki punktów przywracania: `[długość nazwy u16][nazwa UTF-8]`, zapieczętowane jak strona [`POINT_PAGE`].
+fn point_pages(names: &[String]) -> Vec<Box<PageBuf>> {
+    names
+        .iter()
+        .map(|name| {
+            let mut buf = Box::new([0u8; PAGE_SIZE]);
+            let n = name.len().min(PAGE_SIZE - 8);
+            put_u16(&mut buf[..], 4, n as u16); // bajt 4 to typ strony w zwykłych stronach – tu bez znaczenia
+            buf[8..8 + n].copy_from_slice(&name.as_bytes()[..n]);
+            seal(&mut buf, POINT_PAGE);
+            buf
+        })
+        .collect()
+}
+
+/// Nazwa punktu przywracania z obrazu jego strony.
+pub(crate) fn point_name(buf: &PageBuf) -> Option<String> {
+    if !verify(buf, POINT_PAGE) {
+        return None;
+    }
+    let n = usize::from(get_u16(buf, 4));
+    String::from_utf8(buf.get(8..8 + n)?.to_vec()).ok()
+}
+
+pub(crate) fn random_lineage() -> Result<u64> {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
+    Ok(u64::from_le_bytes(b).max(1))
 }
 
 impl PageRead for WriteView<'_> {
@@ -942,7 +1138,7 @@ impl PageRead for WriteView<'_> {
         if let Some(f) = self.st().wal.pending.get(&id).copied() {
             // Strona tej transakcji wypchnięta wcześniej do WAL – wraca do prywatnych.
             let mut buf = Box::new([0u8; PAGE_SIZE]);
-            self.pager.layout.read(&*self.pager.wal, f.off + FRAME_HDR as u64, id, &mut buf)?;
+            self.pager.layout.read(&*self.pager.wal, f.off, id, &mut buf)?;
             if !verify(&buf, id) {
                 return Err(Error::Corruption(format!("checksum mismatch on page {id}")));
             }

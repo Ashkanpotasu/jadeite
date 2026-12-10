@@ -1,5 +1,6 @@
 package io.github.ashkanpotasu.jadeite;
 
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Driver;
 import java.sql.DriverManager;
@@ -8,8 +9,10 @@ import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLNonTransientConnectionException;
 import java.util.LinkedHashMap;
+import java.time.Instant;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
 import java.util.logging.Logger;
 
@@ -23,7 +26,8 @@ import java.util.logging.Logger;
  *   <li>{@code sync} – {@code full} (domyślnie: fsync przy każdym commicie) albo {@code normal},</li>
  *   <li>{@code busyTimeout} – ile milisekund czekać na zakończenie cudzej transakcji piszącej (domyślnie 10000),</li>
  *   <li>{@code cachePages} – rozmiar cache w stronach po 4 KiB (domyślnie 4096 = 16 MiB),</li>
- *   <li>{@code compression} – kompresja dużych wartości, {@code true} (domyślnie) albo {@code false}.</li>
+ *   <li>{@code compression} – kompresja dużych wartości, {@code true} (domyślnie) albo {@code false},</li>
+ *   <li>{@code walArchive} – katalog archiwum WAL do odtwarzania z dokładnością do transakcji ({@link #restore}).</li>
  * </ul>
  * Te same klucze można podać w {@link Properties} (adres ma pierwszeństwo); nieznane klucze z
  * {@code Properties}, np. {@code user}, są pomijane, a nieznane w adresie dają błąd (literówka).
@@ -40,7 +44,8 @@ public final class JadeiteDriver implements Driver {
             "sync", "sync",
             "busytimeout", "busyTimeout",
             "cachepages", "cachePages",
-            "compression", "compression");
+            "compression", "compression",
+            "walarchive", "walArchive");
 
     static {
         try {
@@ -101,6 +106,46 @@ public final class JadeiteDriver implements Driver {
         return new JadeiteConnection(handle, PREFIX + path);
     }
 
+    /**
+     * Odtwarza bazę z kopii zapasowej ({@link JadeiteConnection#backupTo}) i archiwum WAL (klucz {@code walArchive})
+     * w nowym pliku {@code target} (istniejący plik = błąd). Cel inny niż {@link RestoreTarget#latest()}, którego
+     * archiwum nie obejmuje, i dziura w archiwum to błąd, a nie cichy, niepełny wynik.
+     *
+     * @param password hasło zaszyfrowanej kopii albo {@code null}; odtworzona baza ma to samo hasło
+     */
+    public static RestoreResult restore(Path target, Path backup, Path walArchive, RestoreTarget until, String password)
+            throws SQLException {
+        Wire.Writer w = new Wire.Writer()
+                .str(target.toString())
+                .str(backup.toString())
+                .str(walArchive.toString())
+                .optStr(password)
+                .u8(Objects.requireNonNull(until, "until").kind);
+        switch (until.kind) {
+            case 1, 2 -> w.i64(until.number);
+            case 3 -> w.str(until.name);
+            default -> {}
+        }
+        Wire.Reader r = Native.restore(w.toArray());
+        long commit = r.readLong();
+        Instant time = null;
+        if (r.readByte() != 0) {
+            long micros = r.readLong();
+            time = Instant.ofEpochSecond(Math.floorDiv(micros, 1_000_000L), Math.floorMod(micros, 1_000_000L) * 1000);
+        }
+        return new RestoreResult(commit, time, r.readLong());
+    }
+
+    /**
+     * Usuwa z archiwum WAL segmenty starsze niż kopia zapasowa {@code backup} (niepotrzebne do odtwarzania z niej
+     * ani z nowszych kopii). Zwraca liczbę usuniętych plików.
+     *
+     * @param password hasło zaszyfrowanej kopii albo {@code null}
+     */
+    public static long pruneArchive(Path walArchive, Path backup, String password) throws SQLException {
+        return Native.pruneArchive(new Wire.Writer().str(walArchive.toString()).str(backup.toString()).optStr(password).toArray());
+    }
+
     @Override
     public DriverPropertyInfo[] getPropertyInfo(String url, Properties info) {
         String[][] all = {
@@ -109,6 +154,7 @@ public final class JadeiteDriver implements Driver {
                 {"busyTimeout", "Milliseconds to wait for another write transaction (default 10000)"},
                 {"cachePages", "Page cache size in 4 KiB pages (default 4096)"},
                 {"compression", "Compress large values (default true)"},
+                {"walArchive", "Directory for archived WAL segments (point-in-time recovery)"},
         };
         DriverPropertyInfo[] out = new DriverPropertyInfo[all.length];
         for (int i = 0; i < all.length; i++) {
