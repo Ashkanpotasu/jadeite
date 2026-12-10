@@ -1,0 +1,218 @@
+to_tsvector('simple', 'The Fat Rats ate the fat cheese')	'ate':4 'cheese':7 'fat':2,6 'rats':3 'the':1,5
+to_tsvector('simple', '')	
+to_tsvector('simple', '   ')	
+to_tsvector('simple', 'Zażółć gęślą jaźń')	'gęślą':2 'jaźń':3 'zażółć':1
+to_tsvector('simple', 'ÉCOLE École école')	'école':1,2,3
+to_tsvector('simple', 'abc123 123abc a1b2')	'123abc':2 'a1b2':3 'abc123':1
+to_tsvector('simple', '42 -17 +5 3.14 -2.5 1e10 1.5e-3 .5')	'+5':3 '-17':2 '-2.5':5 '1.5e-3':7 '1e10':6 '3.14':4 '42':1 '5':8
+to_tsvector('simple', 'version 1.2.3 and 8.4beta1 v2')	'1.2.3':2 '8.4':4 'and':3 'beta1':5 'v2':6 'version':1
+to_tsvector('simple', 'foo-bar baz-qux-quux self-esteem')	'bar':3 'baz':5 'baz-qux-quux':4 'esteem':10 'foo':2 'foo-bar':1 'quux':7 'qux':6 'self':9 'self-esteem':8
+to_tsvector('simple', 'naïve-café re-élection')	'café':3 'naïve':2 'naïve-café':1 're':5 're-élection':4 'élection':6
+to_tsvector('simple', 'covid-19 x-1-y 1-2-3 a-1')	'-1':4,10 '-19':2 '-2':7 '-3':8 '1':6 'a':9 'covid':1 'x':3 'y':5
+to_tsvector('simple', 'mail me at john.doe@example.com or jane@x.org')	'at':3 'jane@x.org':6 'john.doe@example.com':4 'mail':1 'me':2 'or':5
+to_tsvector('simple', 'http://www.example.com/path/to/page.html?q=1#top')	'/path/to/page.html?q=1#top':3 'www.example.com':2 'www.example.com/path/to/page.html?q=1#top':1
+to_tsvector('simple', 'see https://example.org and ftp://files.example.net/a/b')	'/a/b':6 'and':3 'example.org':2 'files.example.net':5 'files.example.net/a/b':4 'see':1
+to_tsvector('simple', 'host www.postgresql.org:5432 and example.com')	'and':3 'example.com':4 'host':1 'www.postgresql.org:5432':2
+to_tsvector('simple', 'files /usr/local/bin/psql and ~/notes.txt and ./a/b.c')	'/a/b.c':6 '/notes.txt':4 '/usr/local/bin/psql':2 'and':3,5 'files':1
+to_tsvector('simple', 'C:\Windows\system32')	'c':1 'system32':3 'windows':2
+to_tsvector('simple', '<b>bold</b> text <a href="x.html">link</a>')	'bold':1 'link':3 'text':2
+to_tsvector('simple', '<script>var x = 1;</script> visible <style>p{}</style> also')	'also':2 'visible':1
+to_tsvector('simple', 'Tom &amp; Jerry &#169; &#x41; &nbsp;')	'jerry':2 'tom':1
+to_tsvector('simple', '<!-- comment --> after')	'after':1
+to_tsvector('simple', 'snake_case and under_score_name')	'and':3 'case':2 'name':6 'score':5 'snake':1 'under':4
+to_tsvector('simple', 'dots... and commas,,, and semi;colons')	'and':2,4 'colons':6 'commas':3 'dots':1 'semi':5
+to_tsvector('simple', 'apostrophe''s don''t O''Reilly')	'apostrophe':1 'don':3 'o':5 'reilly':6 's':2 't':4
+to_tsvector('simple', 'quotes "inside" and (parens) [brackets] {braces}')	'and':3 'braces':6 'brackets':5 'inside':2 'parens':4 'quotes':1
+to_tsvector('simple', 'emoji 😀 test ✓ check')	'check':3 'emoji':1 'test':2
+to_tsvector('simple', '日本語のテキスト 中文 한국어')	'中文':2 '日本語のテキスト':1 '한국어':3
+to_tsvector('simple', 'Привет мир, как дела?')	'дела':4 'как':3 'мир':2 'привет':1
+to_tsvector('simple', E'tab\tseparated\twords')	'separated':2 'tab':1 'words':3
+to_tsvector('simple', E'line\nbreak')	'break':2 'line':1
+to_tsvector('simple', 'repeat repeat repeat repeat')	'repeat':1,2,3,4
+to_tsvector('simple', 'a b c d e f g h i j k l m n o p q r s t u v w x y z')	'a':1 'b':2 'c':3 'd':4 'e':5 'f':6 'g':7 'h':8 'i':9 'j':10 'k':11 'l':12 'm':13 'n':14 'o':15 'p':16 'q':17 'r':18 's':19 't':20 'u':21 'v':22 'w':23 'x':24 'y':25 'z':26
+to_tsvector('simple', '$100 50% #hashtag @mention')	'100':1 '50':2 'hashtag':3 'mention':4
+to_tsvector('simple', 'IPv4 192.168.0.1 and 10.0.0.1:8080')	'10.0.0.1':4 '192.168.0.1':2 '8080':5 'and':3 'ipv4':1
+to_tsvector('simple', '2026-12-09 12:30:45')	'-09':3 '-12':2 '12':4 '2026':1 '30':5 '45':6
+to_tsvector('simple', 'x+y=z a*b a/b')	'a':4 'a/b':6 'b':5 'x':1 'y':2 'z':3
+to_tsvector('simple', 'end.')	'end':1
+to_tsvector('simple', '-')	
+to_tsvector('simple', 'a-')	'a':1
+to_tsvector('simple', '-a')	'a':1
+to_tsvector('english', 'The Fat Rats ate the fat cheese')	'ate':4 'chees':7 'fat':2,6 'rat':3
+to_tsvector('english', 'running runs ran runner easily fairly')	'easili':5 'fair':6 'ran':3 'run':1,2 'runner':4
+to_tsvector('english', 'a an the of and or but not is are was were be been')	
+to_tsvector('english', 'generalization generalizations generously')	'general':1,2 'generous':3
+to_tsvector('english', 'foo-bar self-esteem covid-19')	'-19':8 'bar':3 'covid':7 'esteem':6 'foo':2 'foo-bar':1 'self':5 'self-esteem':4
+to_tsvector('english', 'Привет мир')	'мир':2 'привет':1
+to_tsvector('english', 'john.doe@example.com http://example.com/x 3.14')	'/x':4 '3.14':5 'example.com':3 'example.com/x':2 'john.doe@example.com':1
+to_tsvector('german', 'Die Häuser und die Bäume wurden größer')	'baum':5 'gross':7 'haus':2 'wurd':6
+to_tsvector('french', 'Les enfants mangeaient des pommes')	'enfant':2 'le':1 'mang':3 'pomm':5
+to_tsvector('spanish', 'Los niños corrían rápidamente')	'corr':3 'niñ':2 'rapid':4
+to_tsvector('russian', 'Мы читали интересные книги and reading')	'read':6 'интересн':3 'книг':4 'чита':2
+to_tsvector('italian', 'Le ragazze cantavano')	'cant':3 'ragazz':2
+to_tsvector('dutch', 'De kinderen speelden buiten')	'buit':4 'kinder':2 'speel':3
+to_tsvector('swedish', 'Barnen lekte ute')	'barn':1 'lekt':2 'ute':3
+to_tsvector('finnish', 'Lapset leikkivät ulkona')	'laps':1 'leikkiv':2 'ulko':3
+to_tsvector('portuguese', 'As crianças brincavam')	'brinc':3 'crianc':2
+to_tsvector('danish', 'Børnene legede udenfor')	'børn':1 'leged':2 'udenfor':3
+to_tsvector('norwegian', 'Barna lekte ute')	'barn':1 'lekt':2 'ute':3
+to_tsvector('hungarian', 'A gyerekek játszottak')	'gyerek':2 'játszott':3
+to_tsvector('turkish', 'Çocuklar oynuyorlardı')	'oynuyor':2 'çocuk':1
+to_tsvector('romanian', 'Copiii se jucau afară')	'afar':4 'copii':1 'jucau':3 'se':2
+to_tsvector('arabic', 'الأطفال يلعبون')	'اطفال':1 'يلعب':2
+to_tsvector('greek', 'Τα παιδιά έπαιζαν')	'επαι':3 'πα':2 'τα':1
+to_tsvector('tamil', 'குழந்தைகள் விளையாடினர்')	'குழந்தை':1 'விளையாடி':2
+to_tsvector('polish', 'Dzieci bawiły się')	'baw':2 'dziec':1 'si':3
+to_tsvector('polish', 'Niepokojące tajemnice, stopniowe odkrywanie sekretów, rozbudowane teorie przyciągnęły tłumy widzów.')	'niepokoj':1 'odkrywan':4 'przyciągnęł':8 'rozbudowan':6 'sekret':5 'stopniow':3 'tajemnic':2 'teor':7 'tłum':9 'widz':10
+to_tsvector('polish', 'Kot koty kotami kotów; Kraków, Gdańsk – ulica Długa 15, mieszkanie 7a')	'15':9 '7a':11 'dług':8 'gdańsk':6 'kot':1,2,3,4 'krak':5 'mieszkan':10 'ulic':7
+to_tsvector('polish', 'Zażółć gęślą jaźń. Najpiękniejszy, piękniejszy, piękny')	'gęśl':2 'jaźn':3 'najpiękn':4 'piękn':5,6 'zażółc':1
+to_tsquery('polish', 'koty & (psami | psów:*)')	'kot' & ( 'psam' | 'psów':* )
+to_tsvector('polish', 'Czytałem książki') @@ to_tsquery('polish', 'książka')	t
+plainto_tsquery('polish', 'kot i pies w domu')	'kot' & 'i' & 'pies' & 'w' & 'dom'
+to_tsvector('armenian', 'Երեխաները խաղում էին')	'երեխ':1 'է':3 'խաղ':2
+to_tsvector('basque', 'Haurrak kanpoan jolasten zeuden')	'haurr':1 'jolas':3 'kanpo':2 'zeud':4
+to_tsvector('catalan', 'Els nens jugaven a fora')	'a':4 'el':1 'for':5 'jug':3 'nen':2
+to_tsvector('esperanto', 'La infanoj ludis ekstere')	'ekster':4 'infan':2 'la':1 'lud':3
+to_tsvector('estonian', 'Lapsed mängisid õues')	'lapse':1 'mängi':2 'õues':3
+to_tsvector('hindi', 'बच्चे बाहर खेल रहे थे running')	'run':6 'खेल':3 'थ':5 'बच्च':1 'बाहर':2 'रह':4
+to_tsvector('indonesian', 'Anak-anak bermain di luar')	'anak':2,3 'anak-anak':1 'di':5 'luar':6 'main':4
+to_tsvector('irish', 'Bhí na páistí ag imirt amuigh')	'ag':4 'amuigh':6 'bí':1 'imirt':5 'na':2 'páistí':3
+to_tsvector('lithuanian', 'Vaikai žaidė lauke')	'lauk':3 'vaik':1 'žaid':2
+to_tsvector('nepali', 'केटाकेटीहरू बाहिर खेलिरहेका थिए')	'केटाकेटी':1 'खेलिरह':3
+to_tsvector('serbian', 'Деца су се играла напољу')	'dec':1 'igra':4 'napolj':5 'se':3 'su':2
+to_tsvector('yiddish', 'די קינדער האָבן געשפּילט')	'די':1 'האב':3 'קינד':2 'שפיל':4
+to_tsvector('dutch_porter', 'x')	ERROR 42704
+to_tsvector('english', 'skis skiing international internal intern internment interval interfered interferes interference')	'interfer':8,9,10 'intern':5 'internal':4 'internat':3 'internment':6 'interval':7 'ski':1,2
+to_tsvector('finnish', 'Bodøhön taloihin maahan')	'bodøhön':1 'maaha':3 'talo':2
+to_tsvector('lithuanian', 'sesers seseris seserimis sesė')	'ses':4 'seser':1,2,3
+to_tsvector('danish', 'hoppe bygge kommer sidde')	'byg':2 'hop':1 'kom':3 'sid':4
+to_tsvector('english'::regconfig, 'cats')	'cat':1
+to_tsvector('pg_catalog.english', 'cats')	'cat':1
+'a fat cat sat on a mat and ate a fat rat'::tsvector	'a' 'and' 'ate' 'cat' 'fat' 'mat' 'on' 'rat' 'sat'
+'a:1 fat:2 cat:3A,4B,5C,6D'::tsvector	'a':1 'cat':3A,4B,5C,6 'fat':2
+'''supernovae stars'':1 sn'::tsvector	'sn' 'supernovae stars':1
+'b:2 a:1 b:3 a:1'::tsvector	'a':1 'b':2,3
+'a:0'::tsvector	ERROR 42601
+'a:16384'::tsvector	'a':16383
+'a:1,1,1'::tsvector	'a':1
+'''with space'' ''quote''''s'' ''back\\slash'''::tsvector	'back\\\\slash' 'quote''s' 'with space'
+''::tsvector	
+'a:1A' || 'b:1B c:2'::tsvector	'a':1A 'b':2B 'c':3
+setweight('a:1 b:2,3'::tsvector, 'A')	'a':1A 'b':2A,3A
+setweight('a:1 b:2,3'::tsvector, 'C', '{a}')	'a':1C 'b':2,3
+strip('a:1A b:2,3'::tsvector)	'a' 'b'
+length('a:1 b:2 c'::tsvector)	3
+tsvector_to_array('b:1 a:2'::tsvector)	{a,b}
+array_to_tsvector('{c,a,b,a}')	'a' 'b' 'c'
+ts_delete('a:1 b:2 c:3'::tsvector, 'b')	'a':1 'c':3
+ts_filter('a:1A b:2B c:3'::tsvector, '{a,b}')	'a':1A 'b':2B
+'a:1 b:2'::tsvector = 'b:2 a:1'::tsvector	t
+'a:1'::tsvector < 'b:1'::tsvector	t
+'fat & rat'::tsquery	'fat' & 'rat'
+'fat & (rat | cat)'::tsquery	'fat' & ( 'rat' | 'cat' )
+'!fat & !(rat | cat)'::tsquery	!'fat' & !( 'rat' | 'cat' )
+'fat <-> rat'::tsquery	'fat' <-> 'rat'
+'fat <2> rat'::tsquery	'fat' <2> 'rat'
+'fat:ab & rat:*'::tsquery	'fat':AB & 'rat':*
+'super:*A'::tsquery	'super':*A
+'a & b | c & d'::tsquery	'a' & 'b' | 'c' & 'd'
+'a | b & c'::tsquery	'a' | 'b' & 'c'
+'(a | b) & c'::tsquery	( 'a' | 'b' ) & 'c'
+'a <-> (b | c)'::tsquery	'a' <-> ( 'b' | 'c' )
+'a <-> b <-> c'::tsquery	'a' <-> 'b' <-> 'c'
+'!a <-> b'::tsquery	!'a' <-> 'b'
+''::tsquery	
+'&'::tsquery	ERROR 42601
+'a &'::tsquery	ERROR 42601
+'a <0> b'::tsquery	'a' <0> 'b'
+'a <16385> b'::tsquery	ERROR 22023
+'fat'::tsquery && 'rat'::tsquery	'fat' & 'rat'
+'fat'::tsquery || 'rat'::tsquery	'fat' | 'rat'
+!! 'fat'::tsquery	!'fat'
+'fat'::tsquery <-> 'rat'::tsquery	'fat' <-> 'rat'
+tsquery_phrase('fat'::tsquery, 'rat'::tsquery, 10)	'fat' <10> 'rat'
+numnode('(fat & rat) | cat'::tsquery)	5
+querytree('fat & !rat'::tsquery)	'fat'
+querytree('!rat'::tsquery)	T
+to_tsquery('simple', 'Fat & Rats')	'fat' & 'rats'
+to_tsquery('english', 'Fat & Rats:*')	'fat' & 'rat':*
+to_tsquery('english', 'the & fat')	'fat'
+to_tsquery('english', 'the')	
+to_tsquery('english', 'fat <-> the <-> rat')	'fat' <2> 'rat'
+to_tsquery('english', 'supernovae:A & stars:BC')	'supernova':A & 'star':BC
+to_tsquery('english', 'foo-bar')	'foo-bar' <-> 'foo' <-> 'bar'
+to_tsquery('english', '''fat rats''')	'fat' <-> 'rat'
+to_tsquery('english', 'fat rat')	ERROR 42601
+plainto_tsquery('english', 'The Fat & Rats:C')	'fat' & 'rat' & 'c'
+plainto_tsquery('english', 'the a an')	
+phraseto_tsquery('english', 'The Fat Rats')	'fat' <-> 'rat'
+phraseto_tsquery('english', 'cat in the hat')	'cat' <3> 'hat'
+phraseto_tsquery('english', 'foo-bar baz')	'foo-bar' <-> 'foo' <-> 'bar' <-> 'baz'
+websearch_to_tsquery('english', 'fat rat')	'fat' & 'rat'
+websearch_to_tsquery('english', '"supernovae stars" -crab')	'supernova' <-> 'star' & !'crab'
+websearch_to_tsquery('english', 'sad or cat')	'sad' | 'cat'
+websearch_to_tsquery('english', 'signal -"segmentation fault"')	'signal' & !( 'segment' <-> 'fault' )
+websearch_to_tsquery('english', '"" or -')	
+websearch_to_tsquery('english', 'or and not')	
+websearch_to_tsquery('english', 'a & b | c')	'b' & 'c'
+websearch_to_tsquery('english', '"fat rat" or "cat dog"')	'fat' <-> 'rat' | 'cat' <-> 'dog'
+websearch_to_tsquery('simple', 'abc def:*')	'abc' & 'def'
+to_tsvector('english', 'a fat cat sat on a mat') @@ to_tsquery('english', 'cat & rat')	f
+to_tsvector('english', 'a fat cat sat on a mat') @@ to_tsquery('english', 'cat & !rat')	t
+to_tsvector('english', 'a fat cat sat on a mat') @@ to_tsquery('english', 'fat <-> cat')	t
+to_tsvector('english', 'a fat cat sat on a mat') @@ to_tsquery('english', 'cat <-> fat')	f
+to_tsvector('english', 'a fat cat sat on a mat') @@ to_tsquery('english', 'fat <2> sat')	t
+to_tsvector('english', 'a fat cat sat on a mat') @@ to_tsquery('english', 'sat <-> mat')	f
+to_tsvector('english', 'a fat cat sat on a mat') @@ phraseto_tsquery('english', 'sat on a mat')	t
+to_tsvector('english', 'a fat cat sat on a mat') @@ to_tsquery('english', 'ca:*')	t
+to_tsvector('english', 'a fat cat sat on a mat') @@ to_tsquery('english', '!dog')	t
+to_tsvector('english', 'a fat cat sat on a mat') @@ to_tsquery('english', 'fat <-> !dog')	t
+to_tsvector('english', 'a fat cat sat on a mat') @@ to_tsquery('english', '!(fat <-> cat)')	f
+setweight(to_tsvector('english', 'fat cat'), 'A') @@ to_tsquery('english', 'cat:A')	t
+setweight(to_tsvector('english', 'fat cat'), 'A') @@ to_tsquery('english', 'cat:B')	f
+strip(to_tsvector('english', 'fat cat')) @@ to_tsquery('english', 'cat <-> fat')	f
+strip(to_tsvector('english', 'fat cat')) @@ to_tsquery('english', 'cat:A')	t
+'fat cat' @@ 'cat'	t
+to_tsvector('english', 'fat cats') @@ 'cats'	f
+to_tsvector('english', 'fat cats') @@ 'cat'	t
+'a:1 b:2'::tsvector @@ ''::tsquery	f
+'a:1 b:3'::tsvector @@ 'a <-> b'::tsquery	f
+'a:1 b:3'::tsvector @@ 'a <2> b'::tsquery	t
+'a:1,5 b:3,6'::tsvector @@ 'a <-> b'::tsquery	t
+'a:1 b:2 c:3'::tsvector @@ '(a <-> b) <-> c'::tsquery	t
+'a:1 b:2 c:3'::tsvector @@ 'a <-> (b | x) <-> c'::tsquery	t
+'a:1 b:2 c:3'::tsvector @@ 'a <2> (c | b)'::tsquery	t
+'a:1 c:2'::tsvector @@ 'a <-> !b'::tsquery	t
+ts_rank(to_tsvector('english', 'a fat cat sat on a mat and ate a fat rat'), to_tsquery('english', 'fat & rat'))	0.13493292
+ts_rank(to_tsvector('english', 'a fat cat sat on a mat and ate a fat rat'), to_tsquery('english', 'fat | rat'))	0.0683918
+ts_rank(to_tsvector('english', 'a fat cat sat on a mat and ate a fat rat'), to_tsquery('english', 'fat <-> rat'))	0.13493292
+ts_rank(to_tsvector('english', 'a fat cat sat on a mat and ate a fat rat'), to_tsquery('english', 'dog'))	0
+ts_rank(to_tsvector('english', 'a fat cat sat on a mat and ate a fat rat'), to_tsquery('english', 'fat & rat'), 1)	0.04497764
+ts_rank(to_tsvector('english', 'a fat cat sat on a mat and ate a fat rat'), to_tsquery('english', 'fat & rat'), 2)	0.019276131
+ts_rank(to_tsvector('english', 'a fat cat sat on a mat and ate a fat rat'), to_tsquery('english', 'fat & rat'), 4)	0.13493292
+ts_rank(to_tsvector('english', 'a fat cat sat on a mat and ate a fat rat'), to_tsquery('english', 'fat & rat'), 8)	0.02248882
+ts_rank(to_tsvector('english', 'a fat cat sat on a mat and ate a fat rat'), to_tsquery('english', 'fat & rat'), 16)	0.048064075
+ts_rank(to_tsvector('english', 'a fat cat sat on a mat and ate a fat rat'), to_tsquery('english', 'fat & rat'), 32)	0.11889066
+ts_rank(to_tsvector('english', 'a fat cat sat on a mat and ate a fat rat'), to_tsquery('english', 'fat & rat'), 1|32)	0.04304172
+ts_rank('{0.1, 0.2, 0.4, 1.0}', setweight(to_tsvector('english', 'fat cat'), 'B'), to_tsquery('english', 'cat'))	0.24317084
+ts_rank('{1, 1, 1, 1}', setweight(to_tsvector('english', 'fat cat'), 'B'), to_tsquery('english', 'cat'))	0.6079271
+ts_rank(strip(to_tsvector('english', 'fat cat fat')), to_tsquery('english', 'fat'))	0.06079271
+ts_rank_cd(to_tsvector('english', 'a fat cat sat on a mat and ate a fat rat'), to_tsquery('english', 'fat & rat'))	0.1
+ts_rank_cd(to_tsvector('english', 'a fat cat sat on a mat and ate a fat rat'), to_tsquery('english', 'fat | rat'))	0.3
+ts_rank_cd(to_tsvector('english', 'a fat cat sat on a mat and ate a fat rat'), to_tsquery('english', 'fat <-> rat'))	0.1
+ts_rank_cd(to_tsvector('english', 'a fat cat sat on a mat and ate a fat rat'), to_tsquery('english', 'cat & mat'), 2)	0.0035714286
+ts_rank_cd(to_tsvector('english', 'a fat cat sat on a mat and ate a fat rat'), to_tsquery('english', 'cat & mat'), 4)	0.025
+ts_rank_cd(to_tsvector('english', 'a fat cat sat on a mat and ate a fat rat'), to_tsquery('english', 'cat & mat'), 8|16|32)	0.0014819971
+ts_rank_cd(strip(to_tsvector('english', 'fat cat')), to_tsquery('english', 'cat'))	0
+ts_headline('english', 'The most common type of search is to find all documents containing given query terms and return them in order of their similarity to the query.', to_tsquery('english', 'query & similarity'))	containing given <b>query</b> terms and return them in order of their <b>similarity</b> to the <b>query</b>.
+ts_headline('english', 'The most common type of search is to find all documents containing given query terms and return them in order of their similarity to the query.', to_tsquery('english', 'search & term'), 'MaxWords=10, MinWords=5')	<b>search</b> is to find all documents containing given query <b>terms</b>
+ts_headline('english', 'The most common type of search is to find all documents containing given query terms and return them in order of their similarity to the query.', to_tsquery('english', 'query'), 'StartSel = <, StopSel = >')	containing given <query> terms and return them in order of their similarity to the <query>.
+ts_headline('english', 'The most common type of search is to find all documents containing given query terms and return them in order of their similarity to the query.', to_tsquery('english', 'query'), 'HighlightAll=true')	The most common type of search is to find all documents containing given <b>query</b> terms and return them in order of their similarity to the <b>query</b>.
+ts_headline('english', 'The most common type of search is to find all documents containing given query terms and return them in order of their similarity to the query.', to_tsquery('english', 'query & order'), 'MaxFragments=2, MaxWords=5, MinWords=2, FragmentDelimiter=" ... "')	containing given <b>query</b> terms ... them in <b>order</b> of their
+ts_headline('english', 'The most common type of search is to find all documents containing given query terms and return them in order of their similarity to the query.', to_tsquery('english', 'documents <-> containing'))	<b>documents</b> <b>containing</b> given query terms and return them in order of their similarity to the query
+ts_headline('english', 'The most common type of search', to_tsquery('english', 'elephant'))	The most common type of search
+ts_headline('english', '<b>Bold</b> fat cat', to_tsquery('english', 'cat'))	 Bold  fat <b>cat</b>
+ts_headline('simple', 'a fat cat', to_tsquery('simple', 'cat'), 'ShortWord=0')	a fat <b>cat</b>
+ts_headline('english', 'one two three four five six seven eight nine ten', to_tsquery('english', 'five'), 'MaxWords=3, MinWords=1')	<b>five</b>
+ts_headline('english', 'fat cat', to_tsquery('english', 'cat'), 'MaxWords=1, MinWords=2')	ERROR 22023
+ts_headline('english', 'fat cat', to_tsquery('english', 'cat'), 'Unknown=1')	ERROR 22023

@@ -138,12 +138,13 @@ czas i awarie – jak TigerBeetle).
      przykładów z wynikami z prawdziwego PostgreSQL zapisanymi w repozytorium (lokalnie nie ma Dockera ani PostgreSQL – wyniki liczy
      zadanie CI na serwerze PostgreSQL). Różnice w rzadkich przypadkach (znaczniki HTML, encje, numery wersji, ścieżki) opisane w dokumentacji.
      Stan (grudzień 2026): ✅ 8c1 gotowe – wszystkie wyrażenia `fts.sql` zgodne z PostgreSQL poza świadomymi różnicami
-     (`fts.differences`); `fts.expected` czeka na ponowne przeliczenie w CI (stara wersja skryptu brała NOTICE za błąd).
+     (`fts.differences`); `fts.expected` policzony na PostgreSQL 19 (CI, 10 grudnia 2026) – 218 wyrażeń, różnice tylko te z listy.
      **Język polski** (decyzja właściciela, grudzień 2026): PostgreSQL 19 (wydany 19.11.2026) ma wbudowaną konfigurację `polish`
      (stemmer Snowball, bez stop-słów) i nowe wersje stemmerów wszystkich języków. Wzorcem pełnego tekstu jest **PostgreSQL 19**:
      wszystkie 31 konfiguracji jak w 19 (w `hindi` i `russian` słowa ASCII po angielsku), zadanie CI `postgres` liczy wyniki na PostgreSQL 19.
-     **Stemmery: najnowszy Snowball** (decyzja właściciela, grudzień 2026), nowszy niż w PostgreSQL 19 (ten ma Snowball ze stycznia 2026);
-     Snowball 3.1–3.2 zmienił m.in. angielski (`skis`, `intern…`), fiński, litewski, duński – różnice wobec PostgreSQL 19 w `fts.differences`
+     **Stemmery: najnowszy Snowball** (decyzja właściciela, grudzień 2026; `snowball_stemmers_rs` w najwyższej wersji). Test zgodności
+     pokazał, że PostgreSQL 19 ma już większość zmian Snowball 3.1–3.2 (angielski `skis`/`intern…`, litewski, duński dają to samo);
+     jedyna różnica to fińskie `-hön` po `ø` (`Bodøhön`), wpisana w `fts.differences`
      (zmiany obsługi apostrofów nas nie dotyczą: tokenizer, jak w PostgreSQL, dzieli słowa na apostrofie). Druga świadoma różnica: `polish` ma **własną listę stop-słów**
      (`stop/polish.stop`, napisana przez nas, bez cudzej licencji: przyimki, spójniki, zaimki, partykuły, formy „być”; bez słów treściowych
      jak „pan”, „rok”, „zł”), wpisy w `fts.differences`. Stemmer nie usuwa przedrostka `naj-` (jak Snowball).
