@@ -40,10 +40,26 @@ i zatwierdzić wynik; CI (`rust`, Linux x64) sprawdza, że plik jest aktualny.
    git tag -a v0.1.0 -m "Jadeite 0.1.0"
    git push origin v0.1.0
    ```
-2. Poczekaj na zielone CI (zadania `rust`, `java`, `java-alpine`, potem `release`).
+2. Poczekaj na zielone CI (zadania `rust`, `java`, `java-alpine`, potem `release`). Zadanie anulowane z braku maszyny
+   (macOS arm64, „not acquired by Runner”) albo inny chwilowy błąd GitHuba: **Re-run failed jobs** w tym samym przebiegu –
+   bez nowego taga. Zmiana w kodzie lub workflow wymaga przesunięcia taga (przebieg buduje commit, na który tag wskazuje):
+   ```sh
+   git tag -d v0.1.0 && git push origin :refs/tags/v0.1.0
+   git tag -a v0.1.0 -m "Jadeite 0.1.0" && git push origin v0.1.0
+   ```
+   Wolno to tylko przed kliknięciem **Publish**. Krok „sekrety wydania” zgłasza pusty sekret, a „klucz GPG i hasło” pokazuje
+   identyfikator klucza, długość hasła i robi próbny podpis – tam szukaj przyczyny błędów podpisu.
 3. Na <https://central.sonatype.com/publishing/deployments> sprawdź zawartość (JAR ma katalogi
    `io/github/ashkanpotasu/jadeite/native/<platforma>/` dla wszystkich 8 platform) i kliknij **Publish**.
-   Po kilkunastu minutach artefakt jest w Maven Central. Coś nie tak – **Drop** i nowy tag.
+   Publikacja wymaga akceptacji warunków Sonatype (raz). **Opublikowanej wersji nie da się zmienić ani usunąć** – coś nie tak:
+   **Drop** zamiast Publish i nowy tag. Po kilkunastu minutach do godziny artefakt jest w Maven Central
+   (<https://repo1.maven.org/maven2/io/github/ashkanpotasu/jadeite/>); wyszukiwarki (mvnrepository.com) pokazują go później.
+
+## Historia wydań
+
+| Wersja | Data | Uwagi |
+|---|---|---|
+| 0.1.0 | 11 grudnia 2026 | pierwsze wydanie: fazy 1–8, sterownik JDBC z Hibernate, Flyway i Liquibase |
 
 ## Platformy
 

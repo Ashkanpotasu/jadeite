@@ -42,7 +42,7 @@ nowoczesnej bazy plikowej. Główne zastosowanie: **aplikacje Java**.
 - Gotowy produkt trafi do **Maven Central** (użytek publiczny): potrzebne będą groupId (np.
   `io.github.<login>`), licencja open source, podpisane artefakty (GPG), javadoc i sources JAR.
   Decyzje właściciela (grudzień 2026): licencja **Apache 2.0**, groupId **`io.github.ashkanpotasu`** (z konta GitHub
-  `Ashkanpotasu`; można zmienić do pierwszej publikacji), budowanie **Maven**, **Java 22+** (FFM bez JNI).
+  `Ashkanpotasu`; od wydania 0.1.0 – 11 grudnia 2026 – już na stałe), artefakt sterownika **`jadeite`** (rodzic `jadeite-parent`), budowanie **Maven**, **Java 22+** (FFM bez JNI).
 
 ## Podjęte decyzje
 
@@ -126,7 +126,7 @@ czas i awarie – jak TigerBeetle).
      LATERAL); indeksy częściowe (`WHERE`) razem z indeksami na wyrażeniach; w API `Value::Jsonb(Jsonb)` (własny typ,
      `Jsonb::parse`, `Display` jak w PostgreSQL) i `Value::Json(..)`. Na później: `jsonpath`. Kroki (osobne commity):
      ✅ 8b1 typy + operatory + funkcje (format 9), ✅ 8b2 funkcje w FROM, ✅ 8b3 indeksy na wyrażeniach i częściowe (format 10).
-   - potem **faza 9** (podział zatwierdzony przez właściciela, grudzień 2026): ✅ **9a** repozytorium jako `core/` (Rust) + `ffi/` (biblioteka natywna z API w C) + `jdbc/` (Maven), wiązania FFM, podstawowy JDBC (Driver, Connection, Statement, PreparedStatement, ResultSet, transakcje, SQLState), biblioteka ładowana z JAR-a, testy JUnit; ✅ **9b** `DatabaseMetaData`, `JadeiteDialect` (Hibernate), wtyczka Flyway, test akceptacyjny Spring Boot + Hibernate + Flyway; ✅ **9b+** luki znalezione testem 9b: funkcje skalarne, `SELECT ... FOR UPDATE`, typy `real` i `char(n)` (format 11); ✅ **9e** `INTERVAL` (format 12, protokół 4; grudzień 2026); ✅ **9d** wtyczka Liquibase (grudzień 2026; test w sterowniku + ta sama aplikacja Spring Boot na Liquibase); **9c** biblioteki dla Linux/macOS/Windows × x64/arm64 (GitHub Actions) i publikacja do Maven Central – workflow napisany (grudzień 2026), czeka na pierwszy przebieg w GitHub Actions i pierwsze wydanie. Tryb serwerowy osobno, na koniec. Wyniki zapytań idą do Javy **strumieniowo** (porcjami wierszy, jak kursor), nie całe naraz (decyzja właściciela).
+   - potem **faza 9** (podział zatwierdzony przez właściciela, grudzień 2026): ✅ **9a** repozytorium jako `core/` (Rust) + `ffi/` (biblioteka natywna z API w C) + `jdbc/` (Maven), wiązania FFM, podstawowy JDBC (Driver, Connection, Statement, PreparedStatement, ResultSet, transakcje, SQLState), biblioteka ładowana z JAR-a, testy JUnit; ✅ **9b** `DatabaseMetaData`, `JadeiteDialect` (Hibernate), wtyczka Flyway, test akceptacyjny Spring Boot + Hibernate + Flyway; ✅ **9b+** luki znalezione testem 9b: funkcje skalarne, `SELECT ... FOR UPDATE`, typy `real` i `char(n)` (format 11); ✅ **9e** `INTERVAL` (format 12, protokół 4; grudzień 2026); ✅ **9d** wtyczka Liquibase (grudzień 2026; test w sterowniku + ta sama aplikacja Spring Boot na Liquibase); ✅ **9c** biblioteki dla Linux/macOS/Windows × x64/arm64 (GitHub Actions) i publikacja do Maven Central – **wersja 0.1.0 opublikowana 11 grudnia 2026** (`io.github.ashkanpotasu:jadeite`). Tryb serwerowy osobno, na koniec. Wyniki zapytań idą do Javy **strumieniowo** (porcjami wierszy, jak kursor), nie całe naraz (decyzja właściciela).
      A po niej:
    - **8c**: pełny tekst (`tsvector`/`tsquery`, `@@`, indeks odwrócony GIN – też dla `jsonb @>`). Decyzje właściciela (grudzień 2026):
      dwa kroki – **8c1** typy `tsvector`/`tsquery`, `to_tsvector`, `to_tsquery`, `plainto_`/`phraseto_`/`websearch_to_tsquery`, `@@`,
@@ -195,7 +195,7 @@ czas i awarie – jak TigerBeetle).
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–7, 8a–8e, 9a, 9b, 9b+, 9d, 9e)
+## Stan obecny (fazy 1–8, 9a–9e; wydanie 0.1.0 w Maven Central)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 
@@ -608,7 +608,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   połączenie między wątkami, także wirtualnymi (dlatego błąd idzie w odpowiedzi, nie przez zmienną wątku jak w SQLite).
   `getString` daje tekst jak PostgreSQL (boolean `t`/`f` jak pgjdbc; test porównuje z `::text`), `getObject` – typy jak pgjdbc
   (smallint → Integer, json → String). Klucze generowane: dopisanie `RETURNING` do INSERT/UPDATE/DELETE (jak pgjdbc).
-- **Platformy i wydanie (9c)** – decyzje (grudzień 2026, do potwierdzenia przez właściciela przy pierwszym wydaniu): 8 bibliotek
+- **Platformy i wydanie (9c)** – decyzje (grudzień 2026, potwierdzone pierwszym wydaniem 0.1.0): 8 bibliotek
   w jednym JAR-ze, katalogi `native/<platforma>/` jak w `Native.platform()` (`linux-musl-*` gdy istnieje `/lib/ld-musl-*`); Linux glibc
   ≥ 2.28 (obraz `manylinux_2_28`), macOS ≥ 11, biblioteki bez symboli (`CARGO_PROFILE_RELEASE_STRIP` tylko w CI). Maven przez wrapper
   (`jdbc/mvnw`, suma SHA-256 dystrybucji). `-Djadeite.native.dir=<katalog>` (profil `prebuilt-native`) bierze gotowe biblioteki
@@ -619,6 +619,11 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   grudzień 2026): prywatne miało limit 2000 minut Actions miesięcznie (Windows ×2, macOS ×10 – pełny przebieg ~200–250 minut).
   GitHubowi bywa brak maszyn macOS arm64 („capacity constraints”, zadanie anulowane po 15 min) – wtedy ponowić; testy Javy
   innych systemów i tak ruszają (`if: !cancelled()`), wydanie wymaga kompletu bibliotek.
+  Lekcje z pierwszego wydania (0.1.0, grudzień 2026): biblioteki macOS budowane na maszynie Intel (`macos-15-intel`, arm64 krzyżowo) –
+  zadanie na arm64 dwa razy anulowano bez maszyny; podpis GPG w CI wymaga `--pinentry-mode loopback` w `maven-gpg-plugin` (bez tego
+  „No pinentry”, choć lokalnie działało); zadanie `release` najpierw sprawdza sekrety i robi próbny podpis (czytelny błąd zamiast „No pinentry”
+  w środku `mvn deploy`). Tag można przesunąć, dopóki wydanie nie jest opublikowane w portalu; po „Publish” wersja jest na zawsze
+  (warunki Sonatype), poprawka = nowa wersja. Po synchronizacji z Central (do ~1 h) artefakt jest w `repo1.maven.org`.
 - **Hibernate i Flyway (9b)** – decyzja właściciela (grudzień 2026): integracja **w JAR-ze sterownika**, wykrywana przez ServiceLoader,
   Hibernate i Flyway jako zależności `provided` (kto ich nie używa, nie potrzebuje ich klas). Kompilacja z najnowszymi (Hibernate 7.4.18,
   Flyway 13.13), test akceptacyjny z wersjami Spring Boot 4.2 (7.4.15, 12.11) – używane API jest takie samo. `DatabaseMetaData` to
