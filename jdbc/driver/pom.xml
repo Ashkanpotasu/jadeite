@@ -13,8 +13,8 @@
     <artifactId>jadeite</artifactId>
     <packaging>jar</packaging>
 
-    <name>Jadeite JDBC</name>
-    <description>Sterownik JDBC wbudowanej bazy danych Jadeite (dialekt PostgreSQL)</description>
+    <name>Jadeite</name>
+    <description>Jadeite: an embedded, file-based SQL database with a PostgreSQL-compatible dialect – JDBC driver with the native engine bundled, Hibernate dialect and Flyway/Liquibase support</description>
 
     <properties>
         <!-- katalog główny workspace Cargo (Rust) -->
