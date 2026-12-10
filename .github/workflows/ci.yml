@@ -100,10 +100,11 @@ jobs:
           # Linux musl (Alpine): biblioteka dynamiczna wymaga wyłączenia statycznego CRT
           - { platform: linux-musl-x86_64, os: ubuntu-latest, image: 'rust:alpine', file: libjadeite_native.so }
           - { platform: linux-musl-aarch64, os: ubuntu-24.04-arm, image: 'rust:alpine', file: libjadeite_native.so }
-          # obie biblioteki macOS z jednej maszyny (x64 krzyżowo): GitHubowi bywa brak maszyn macOS arm64,
-          # więc prosimy o jedną zamiast dwóch. `targets` i `platforms` – pary w tej samej kolejności.
+          # obie biblioteki macOS z jednej maszyny Intel (arm64 krzyżowo): GitHubowi bywa brak maszyn macOS arm64
+          # (zadanie anulowane po 15 min bez maszyny – tak padło pierwsze wydanie), a Intel są dostępne.
+          # `targets` i `platforms` – pary w tej samej kolejności.
           - platform: macos
-            os: macos-latest
+            os: macos-15-intel
             targets: aarch64-apple-darwin x86_64-apple-darwin
             platforms: macos-aarch64 macos-x86_64
             file: libjadeite_native.dylib
