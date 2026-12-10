@@ -10,7 +10,7 @@
         <version>0.1.0-SNAPSHOT</version>
     </parent>
 
-    <artifactId>jadeite-jdbc</artifactId>
+    <artifactId>jadeite</artifactId>
     <packaging>jar</packaging>
 
     <name>Jadeite JDBC</name>

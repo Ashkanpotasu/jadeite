@@ -5,7 +5,7 @@ buduje bibliotekę natywną dla 8 platform, testuje sterownik na każdym systemi
 bibliotek, podpisuje go (GPG) i wysyła do portalu Central. Wysłane wydanie czeka w portalu jako **validated** –
 publikuje się je ręcznie, bo z Maven Central niczego nie da się usunąć ani poprawić.
 
-Publikowane są `io.github.ashkanpotasu:jadeite-parent` (pom) i `io.github.ashkanpotasu:jadeite-jdbc`
+Publikowane są `io.github.ashkanpotasu:jadeite-parent` (pom) i `io.github.ashkanpotasu:jadeite` (sterownik)
 (JAR + `-sources` + `-javadoc`); `jadeite-spring-test` nie.
 
 ## Przygotowanie (raz)

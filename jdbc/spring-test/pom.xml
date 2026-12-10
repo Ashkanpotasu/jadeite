@@ -40,7 +40,7 @@
     <dependencies>
         <dependency>
             <groupId>io.github.ashkanpotasu</groupId>
-            <artifactId>jadeite-jdbc</artifactId>
+            <artifactId>jadeite</artifactId>
             <version>${project.version}</version>
         </dependency>
         <dependency>

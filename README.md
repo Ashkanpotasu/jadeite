@@ -20,6 +20,14 @@ cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę n
 
 ## Przykład: Java (JDBC)
 
+```xml
+<dependency>
+    <groupId>io.github.ashkanpotasu</groupId>
+    <artifactId>jadeite</artifactId>
+    <version>0.1.0</version> <!-- po pierwszym wydaniu -->
+</dependency>
+```
+
 ```java
 // Java 22+; JVM z flagą --enable-native-access=ALL-UNNAMED (bez niej tylko ostrzeżenie)
 try (Connection c = DriverManager.getConnection("jdbc:jadeite:./data/app.jdt;sync=normal")) {

@@ -67,7 +67,7 @@ jadeite/
 ├── core/   ← silnik w Ruście (crate `jadeite`)
 ├── ffi/    ← biblioteka natywna z API w C (crate `jadeite-ffi`, plik `libjadeite_native`)
 ├── jdbc/   ← Maven (rodzic `jadeite-parent`; `./mvnw test` sam woła `cargo build --release -p jadeite-ffi`)
-│   ├── driver/       ← sterownik JDBC (`jadeite-jdbc`) + dialekt Hibernate + wtyczki Flyway i Liquibase
+│   ├── driver/       ← sterownik JDBC (artefakt `jadeite`) + dialekt Hibernate + wtyczki Flyway i Liquibase
 │   └── spring-test/  ← test akceptacyjny Spring Boot + Hibernate + Flyway/Liquibase (niepublikowany)
 └── .github/  ← CI (9c): testy na wszystkich systemach, biblioteki 8 platform, wydanie do Maven Central (RELEASING.md)
 ```
