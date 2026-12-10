@@ -5,8 +5,9 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
 This product includes stop word lists from the Snowball project
 (https://snowballstem.org/), in core/src/sql/stop/ (all files except
-polish.stop, which is part of Jadeite), distributed under the following
-license:
+polish.stop, which is part of Jadeite), and stemmers generated from the
+Snowball stemming algorithms (through the snowball_stemmers_rs crate, see
+THIRD-PARTY-NOTICES), distributed under the following license:
 
   Copyright (c) 2001, Dr Martin Porter
   Copyright (c) 2004,2005, Richard Boulton
@@ -37,3 +38,6 @@ license:
   CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
   OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
   OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+The native library bundled in the JAR also includes the Rust crates listed,
+with their licenses, in THIRD-PARTY-NOTICES.

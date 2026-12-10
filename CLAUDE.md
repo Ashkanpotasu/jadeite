@@ -263,6 +263,7 @@ czas i awarie – jak TigerBeetle).
 | `jdbc/…/hibernate/JadeiteDialect{,Resolver}.java` | Dialekt Hibernate (`PostgreSQLDialect` 16 z poprawkami) i jego wykrywanie (`META-INF/services`) |
 | `jdbc/…/flyway/Jadeite{DatabaseType,Database,Connection,Schema,Table,Parser}.java` | Wtyczka Flyway (`META-INF/services/org.flywaydb.core.extensibility.Plugin`), wzorowana na SQLite |
 | `jdbc/…/liquibase/Jadeite{Database,BlobType,UuidType,IntervalType,CreateIndexGenerator,SequenceSnapshotGenerator,ColumnExistsPrecondition}.java` | Wtyczka Liquibase (pliki `META-INF/services/liquibase.*`): baza z rodziny `AbstractPostgresDatabase` bez `pg_catalog` |
+| `scripts/third-party.py` | `THIRD-PARTY-NOTICES`: biblioteki Rusta wkompilowane w `jadeite-ffi` na 8 platformach (bez makr proceduralnych) z tekstami licencji z ich katalogów; `--check` w CI. **Po każdej zmianie zależności Rusta uruchom go i zatwierdź wynik** |
 | `.github/workflows/ci.yml` | CI: `rust` (testy na 5 systemach, clippy i debug na Linuksie x64), `native` (8 bibliotek: glibc w `manylinux_2_28`, musl w `rust:alpine` z `-crt-static`, macOS x64 krzyżowo z arm64), `java`/`java-alpine` (`./mvnw test` z JAR-em zawierającym wszystkie biblioteki, też Java 22), `release` przy tagu `v*` |
 | `.github/actions/rust/` | Instalacja rustup (gdy obraz go nie ma, np. `windows-11-arm`) + stabilny Rust z clippy |
 | `RELEASING.md` | Wydanie do Maven Central: konto, token, klucz GPG, sekrety, tag, ręczne „Publish” w portalu |
@@ -675,8 +676,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   rzutowaniu; kolumna → `0A000`, `ddl::storable`). Przy okazji operatory bitowe na liczbach całkowitych (`&`, `|`, `#`, `<<`, `>>`; przesunięcie
   ma typ lewego argumentu i zawija się jak w PostgreSQL); `&&`, `<->`, `@@` mają tę samą moc co inne operatory (`'a' && 'b' <-> 'c'` =
   `('a' && 'b') <-> 'c'`). Zwykła funkcja w FROM (`FROM doc, to_tsquery('cat') q`) daje jeden wiersz; agregat → 42803.
-  **Przy wydaniu (9c)**: `NOTICE` (stop-słowa Snowball, BSD – warunek 2 wymaga informacji przy dystrybucji binarnej) musi trafić do
-  JAR-a sterownika, a licencje zależności Rusta wkompilowanych w bibliotekę natywną (MIT/Apache/BSD) – do jego dokumentacji.
+  **Licencje w JAR-ze**: `LICENSE`, `NOTICE` (stop-słowa i stemmery Snowball, BSD – warunek 2 wymaga informacji przy dystrybucji
+  binarnej) i `THIRD-PARTY-NOTICES` (licencje bibliotek Rusta w bibliotece natywnej) trafiają do `META-INF/` (zasoby w `driver/pom.xml`).
 - **Indeks GIN (8c2)**: `CREATE INDEX ... USING gin (część [klasa])`; domyślne klasy `tsvector_ops` i `jsonb_ops` (jak w PostgreSQL),
   `jsonb_path_ops` jawnie. Błędy jak w PostgreSQL: typ bez klasy → 42704 (`data type text has no default operator class for access method
   "gin"`), klasa do innego typu → 42804 (także `ALTER COLUMN TYPE` kolumny z indeksem), UNIQUE → `0A000`; `hash`/`gist`/`spgist`/`brin` → `0A000`,

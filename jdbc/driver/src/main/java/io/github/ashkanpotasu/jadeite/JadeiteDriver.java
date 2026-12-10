@@ -126,7 +126,12 @@ public final class JadeiteDriver implements Driver {
             case 3 -> w.str(until.name);
             default -> {}
         }
-        Wire.Reader r = Native.restore(w.toArray());
+        Wire.Reader r;
+        try {
+            r = Native.restore(w.toArray());
+        } catch (ExceptionInInitializerError | NoClassDefFoundError | UnsatisfiedLinkError e) {
+            throw nativeMissing(e);
+        }
         long commit = r.readLong();
         Instant time = null;
         if (r.readByte() != 0) {
@@ -143,7 +148,16 @@ public final class JadeiteDriver implements Driver {
      * @param password hasło zaszyfrowanej kopii albo {@code null}
      */
     public static long pruneArchive(Path walArchive, Path backup, String password) throws SQLException {
-        return Native.pruneArchive(new Wire.Writer().str(walArchive.toString()).str(backup.toString()).optStr(password).toArray());
+        byte[] request = new Wire.Writer().str(walArchive.toString()).str(backup.toString()).optStr(password).toArray();
+        try {
+            return Native.pruneArchive(request);
+        } catch (ExceptionInInitializerError | NoClassDefFoundError | UnsatisfiedLinkError e) {
+            throw nativeMissing(e);
+        }
+    }
+
+    private static SQLException nativeMissing(Throwable e) {
+        return new SQLNonTransientConnectionException("cannot load the Jadeite native library: " + e, "08001", e);
     }
 
     @Override

@@ -47,6 +47,9 @@ jobs:
       - name: clippy
         if: matrix.os == 'ubuntu-latest'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: THIRD-PARTY-NOTICES aktualne (licencje bibliotek w bibliotece natywnej)
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 scripts/third-party.py --check
       - name: testy (release)
         run: cargo test --locked --workspace --release
       - name: testy (debug, z debug_assert!)

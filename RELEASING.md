@@ -8,6 +8,11 @@ publikuje się je ręcznie, bo z Maven Central niczego nie da się usunąć ani 
 Publikowane są `io.github.ashkanpotasu:jadeite-parent` (pom) i `io.github.ashkanpotasu:jadeite` (sterownik)
 (JAR + `-sources` + `-javadoc`); `jadeite-spring-test` nie.
 
+JAR zawiera w `META-INF/` pliki `LICENSE`, `NOTICE` (Snowball – licencja BSD wymaga informacji przy dystrybucji binarnej)
+i `THIRD-PARTY-NOTICES` (licencje bibliotek Rusta wkompilowanych w bibliotekę natywną). Ten ostatni generuje
+`python3 scripts/third-party.py` – po każdej zmianie zależności Rusta (`cargo update`, `cargo add`) trzeba go uruchomić
+i zatwierdzić wynik; CI (`rust`, Linux x64) sprawdza, że plik jest aktualny.
+
 ## Przygotowanie (raz)
 
 1. **Konto i przestrzeń nazw.** Zaloguj się na <https://central.sonatype.com> przez GitHub (konto `Ashkanpotasu`).
