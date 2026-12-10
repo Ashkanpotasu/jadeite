@@ -11,6 +11,9 @@
 //!   [nazwa klucza głównego][liczba jego kolumn varint][numery kolumn varint...]
 //!   (od wersji opisu 2) [liczba indeksów] i na indeks:
 //!       [nazwa][strona korzenia u64 LE][flagi u8: 1 unikalny, 2 z ograniczenia UNIQUE][liczba kolumn][numery...]
+//!       (od wersji opisu 4) zamiast numerów: [liczba części] i każda [numer kolumny + 1] albo [0][tekst wyrażenia];
+//!       flaga 4 = częściowy ([tekst warunku] na końcu), flaga 8 = GIN (format pliku 14): za częściami [klasa operatorów u8:
+//!       1 tsvector_ops, 2 jsonb_ops, 3 jsonb_path_ops]; GIN ma dokładnie jedną część i nie jest unikalny
 //!   (od wersji opisu 2) [liczba warunków CHECK] i na warunek: [nazwa][tekst]
 //!   (od wersji opisu 3) [liczba kluczy obcych] i na klucz:
 //!       [nazwa][liczba kolumn][numery...][tabela docelowa][nazwa kolumny docelowej...]
@@ -31,6 +34,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use super::ast::{Action, Expr, Identity, SequenceOptions};
 use super::codec::{Reader, key_is_lossless, put_varint};
 use super::expr::{Binder, Bound as BoundExpr, ScopeTable};
+use super::gin::Ops;
 use super::parser::parse_expr;
 use super::interval::IntervalFields;
 use super::types::DataType;
@@ -47,6 +51,8 @@ const INDEX_PREFIX: &[u8] = b"\x04public\0";
 const TABLE_VERSION: u8 = 4;
 /// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
 const PARTIAL: u8 = 4;
+/// Indeks GIN (format 14): za częściami bajt klasy operatorów ([`Ops::code`]).
+const GIN: u8 = 8;
 const ACTIONS: [Action; 5] = [Action::Nothing, Action::Restrict, Action::Cascade, Action::SetNull, Action::SetDefault];
 const SEQUENCE_VERSION: u8 = 1;
 const NOT_NULL: u8 = 1;
@@ -79,8 +85,10 @@ pub struct Index {
     /// Indeks częściowy: wpis mają tylko wiersze, dla których warunek jest prawdą.
     pub predicate: Option<Box<IndexExpr>>,
     /// Kolumny zwykłego indeksu (same kolumny, bez warunku) – tylko taki może być ograniczeniem
-    /// UNIQUE i celem klucza obcego. Puste dla indeksu na wyrażeniach lub częściowego.
+    /// UNIQUE i celem klucza obcego. Puste dla indeksu na wyrażeniach, częściowego i GIN.
     pub columns: Vec<usize>,
+    /// Indeks GIN (jedna część) z klasą operatorów; `None` = zwykły indeks B+drzewa.
+    pub gin: Option<Ops>,
 }
 
 #[derive(Debug, Clone)]
@@ -107,7 +115,7 @@ impl IndexExpr {
 
 impl Index {
     pub fn new(name: String, unique: bool, constraint: bool, parts: Vec<Part>, predicate: Option<Box<IndexExpr>>) -> Index {
-        let mut ix = Index { name, root: 0, unique, constraint, parts, predicate, columns: Vec::new() };
+        let mut ix = Index { name, root: 0, unique, constraint, parts, predicate, columns: Vec::new(), gin: None };
         ix.refresh();
         ix
     }
@@ -117,9 +125,16 @@ impl Index {
         Index::new(name, unique, constraint, columns.into_iter().map(Part::Column).collect(), None)
     }
 
+    /// Ten sam indeks jako GIN z klasą operatorów `ops`.
+    pub fn with_gin(mut self, ops: Ops) -> Index {
+        self.gin = Some(ops);
+        self.refresh();
+        self
+    }
+
     /// Odświeża `columns` po zmianie części.
     fn refresh(&mut self) {
-        let plain = self.predicate.is_none() && self.parts.iter().all(|p| matches!(p, Part::Column(_)));
+        let plain = self.gin.is_none() && self.predicate.is_none() && self.parts.iter().all(|p| matches!(p, Part::Column(_)));
         self.columns = match plain {
             true => self.parts.iter().filter_map(|p| if let Part::Column(c) = p { Some(*c) } else { None }).collect(),
             false => Vec::new(),
@@ -182,9 +197,7 @@ pub fn bind_index_expr(t: &Table, e: &Expr, predicate: bool) -> Result<(BoundExp
     if !bound.is_immutable() || now.get().is_some() {
         return Err(sql_err("42P17", format!("functions in index {what} must be marked IMMUTABLE")));
     }
-    if ty == DataType::Json {
-        return Err(sql_err("42704", "data type json has no default operator class for access method \"btree\""));
-    }
+    // typ części (np. `json` bez kolejności) sprawdza `ddl::create_index`, zależnie od rodzaju indeksu
     Ok((bound, ty))
 }
 
@@ -241,6 +254,19 @@ impl Table {
         let mut bound = bound.into_iter();
         for e in self.indexes.iter_mut().flat_map(Index::exprs_mut) {
             (e.bound, e.ty) = bound.next().expect("one per expression");
+        }
+        // klasa operatorów GIN musi pasować do typu części (po ALTER ... TYPE już nie musi – jak w PostgreSQL błąd 42804;
+        // przy wczytaniu z pliku nie powinno się zdarzyć)
+        for ix in &self.indexes {
+            if ix.gin.is_none() && (0..ix.parts.len()).any(|i| ix.part_type(self, i) == DataType::Json) {
+                return Err(sql_err("42704", "data type json has no default operator class for access method \"btree\""));
+            }
+            let ty = ix.part_type(self, 0);
+            if let Some(ops) = ix.gin
+                && ty != ops.data_type()
+            {
+                return Err(sql_err("42804", format!("operator class \"{}\" does not accept data type {ty}", ops.name())));
+            }
         }
         Ok(())
     }
@@ -368,7 +394,8 @@ fn encode_table(t: &Table) -> Vec<u8> {
     for ix in &t.indexes {
         put_str(&mut out, &ix.name);
         out.extend(ix.root.to_le_bytes());
-        out.push(u8::from(ix.unique) | u8::from(ix.constraint) << 1 | if ix.predicate.is_some() { PARTIAL } else { 0 });
+        let gin = if ix.gin.is_some() { GIN } else { 0 };
+        out.push(u8::from(ix.unique) | u8::from(ix.constraint) << 1 | if ix.predicate.is_some() { PARTIAL } else { 0 } | gin);
         // część: numer kolumny + 1 albo 0 i tekst wyrażenia
         put_varint(&mut out, ix.parts.len() as u64);
         for p in &ix.parts {
@@ -379,6 +406,9 @@ fn encode_table(t: &Table) -> Vec<u8> {
                     put_str(&mut out, &e.text);
                 }
             }
+        }
+        if let Some(ops) = ix.gin {
+            out.push(ops.code());
         }
         if let Some(p) = &ix.predicate {
             put_str(&mut out, &p.text);
@@ -498,11 +528,19 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
                         _ => return Err(corrupt()),
                     });
                 }
+                let gin = match flags & GIN {
+                    0 => None,
+                    _ => Some(Ops::from_code(r.u8()?).ok_or_else(corrupt)?),
+                };
                 let predicate = if flags & PARTIAL != 0 { Some(read_expr(&mut r)?) } else { None };
-                if parts.is_empty() || flags & !(1 | 2 | PARTIAL) != 0 {
+                if parts.is_empty() || flags & !(1 | 2 | PARTIAL | GIN) != 0 || (gin.is_some() && (parts.len() != 1 || unique)) {
                     return Err(corrupt());
                 }
-                Index::new(name, unique, constraint, parts, predicate)
+                let ix = Index::new(name, unique, constraint, parts, predicate);
+                match gin {
+                    Some(ops) => ix.with_gin(ops),
+                    None => ix,
+                }
             };
             ix.root = root;
             indexes.push(ix);

@@ -7,6 +7,9 @@ use super::ast::BinOp;
 use super::catalog::{Index, Part, Table};
 use super::codec::{index_target, push_key, push_nullable};
 use super::expr::{Bound, Subqueries, eval};
+use super::gin::{self, Ops, Plan};
+use super::jsonfn::JsonOp;
+use super::tsfn::TsFn;
 use super::plan::SortKey;
 use super::types::{DataType, Value, cast};
 use crate::btree::{BTree, Root, Scan, prefix_end};
@@ -23,6 +26,8 @@ pub enum Access {
     /// Wpisy indeksu z podanych zakresów (od – włącznie, do), a przez nie wiersze.
     /// `exact` = początki zakresów są całymi kluczami indeksu UNIQUE.
     Index { index: usize, ranges: Vec<(Vec<u8>, Range<Vec<u8>>)>, exact: bool },
+    /// Wiersze wskazane przez indeks GIN (rosnąco po kluczu wiersza).
+    Gin { index: usize, plan: Box<Plan> },
 }
 
 /// Rozbija warunek na części połączone AND.
@@ -154,7 +159,7 @@ impl Candidate {
 fn candidates(table: &Table, parts: &[&Bound], ranges: bool, cx: Subqueries) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
     for (i, ix) in table.indexes.iter().enumerate() {
-        if !usable(ix, parts) {
+        if ix.gin.is_some() || !usable(ix, parts) {
             continue;
         }
         let mut prefixes = vec![Vec::new()];
@@ -221,6 +226,67 @@ fn candidates(table: &Table, parts: &[&Bound], ranges: bool, cx: Subqueries) -> 
         out.push(Candidate { fixed, access: Access::Index { index: i, ranges, exact } });
     }
     Ok(out)
+}
+
+/// Indeksy GIN pomocne dla warunku: `@@`, `@>`, `<@`, `?`, `?|`, `?&` ze stałą po drugiej stronie.
+/// Plany z kilku członów WHERE dla jednego indeksu łączy AND.
+fn gin_candidates(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result<Vec<Candidate>> {
+    let mut out = Vec::new();
+    for (index, ix) in table.indexes.iter().enumerate() {
+        let Some(ops) = ix.gin else { continue };
+        if !usable(ix, parts) {
+            continue;
+        }
+        let mut plans = Vec::new();
+        for p in parts {
+            if let Some(plan) = gin_plan(ops, &ix.parts[0], p, cx)? {
+                plans.push(plan);
+            }
+        }
+        match gin::and(plans) {
+            Plan::All => {}
+            plan => out.push(Candidate { fixed: 0, access: Access::Gin { index, plan: Box::new(plan) } }),
+        }
+    }
+    Ok(out)
+}
+
+/// Plan GIN dla jednego członu WHERE (`None` = człon nie dotyczy indeksu).
+fn gin_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<Plan>> {
+    let constant = |e: &Bound| -> Result<Option<Value>> {
+        Ok(match e.is_const() {
+            true => Some(eval(e, &[], cx)?.into_owned()),
+            false => None,
+        })
+    };
+    Ok(match p {
+        Bound::Ts(c) if c.f == TsFn::Match && is_part(part, &c.args[0]) => match constant(&c.args[1])? {
+            Some(Value::TsQuery(q)) => Some(gin::tsquery(&q)),
+            _ => None,
+        },
+        Bound::Json(c) => {
+            let (doc, other) = match c.op {
+                JsonOp::Contains | JsonOp::Exists | JsonOp::ExistsAny | JsonOp::ExistsAll => (c.args.first(), c.args.get(1)),
+                JsonOp::ContainedBy => (c.args.get(1), c.args.first()),
+                _ => return Ok(None),
+            };
+            if !doc.is_some_and(|d| is_part(part, d)) {
+                return Ok(None);
+            }
+            let value = match other {
+                Some(e) => constant(e)?,
+                None => None,
+            };
+            match (c.op, value) {
+                (JsonOp::Contains | JsonOp::ContainedBy, Some(Value::Jsonb(j))) => Some(gin::contains(ops, &j)),
+                (JsonOp::Exists, Some(v)) => v.as_str().map(|k| gin::exists(ops, k)),
+                (JsonOp::ExistsAny, _) => Some(gin::exists_list(ops, &c.path, false)),
+                (JsonOp::ExistsAll, _) => Some(gin::exists_list(ops, &c.path, true)),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
 }
 
 /// Czy wyrażenie z warunku to ta część klucza indeksu?
@@ -319,6 +385,9 @@ pub fn choose_access(table: &Table, filter: Option<&Bound>, wanted: Wanted, cx: 
         return Ok(primary);
     }
     let mut found = if parts.is_empty() { Vec::new() } else { candidates(table, &parts, true, cx)? };
+    if !parts.is_empty() {
+        found.extend(gin_candidates(table, &parts, cx)?);
+    }
     if let Some(i) = found.iter().position(Candidate::exact) {
         return Ok(by_index(table, found.swap_remove(i), wanted.order));
     }
@@ -345,7 +414,8 @@ pub fn choose_access(table: &Table, filter: Option<&Bound>, wanted: Wanted, cx: 
     options.push((all, 1.0, primary));
     if !wanted.order.is_empty() {
         // indeks bez warunku, za to w dobrej kolejności
-        for index in (0..table.indexes.len()).filter(|i| !used.contains(i) && usable(&table.indexes[*i], &parts)) {
+        let ordered = |i: &usize| table.indexes[*i].gin.is_none() && !used.contains(i) && usable(&table.indexes[*i], &parts);
+        for index in (0..table.indexes.len()).filter(ordered) {
             let access = Access::Index { index, ranges: vec![(Vec::new(), Range::Unbounded)], exact: false };
             let c = by_index(table, Candidate { fixed: 0, access }, wanted.order);
             if c.sorted {
@@ -389,6 +459,7 @@ fn direction(t: &Table, c: &Choice, order: &[SortKey]) -> Option<bool> {
     let (parts, single) = match &c.access {
         Access::Index { index, ranges, .. } => (&t.indexes[*index].parts[..], ranges.len() <= 1),
         Access::Points(keys) => (&[][..], keys.len() <= 1),
+        Access::Gin { .. } => (&[][..], false),
         Access::Range(..) => (&[][..], true),
     };
     let primary: Vec<Part> = t.primary_key.iter().map(|&c| Part::Column(c)).collect();
@@ -431,6 +502,7 @@ pub fn estimate(table: &Table, access: &Access, source: &mut impl PageRead) -> R
             BTree::new(source, table.tree()).estimate(start, end(to))
         }
         Access::Index { ranges, exact: true, .. } => Ok(ranges.len() as f64),
+        Access::Gin { index, plan } => gin::estimate(plan, table.indexes[*index].root, source),
         Access::Index { index, ranges, .. } => {
             // długa lista IN: wystarczy próbka
             let step = ranges.len().div_ceil(8).max(1);
@@ -511,6 +583,8 @@ pub enum Cursor {
     Points(std::vec::IntoIter<Vec<u8>>),
     Range(Box<Scan>),
     Index { index: usize, exact: bool, ranges: std::vec::IntoIter<(Vec<u8>, Range<Vec<u8>>)>, scan: Option<Box<Scan>>, reverse: bool },
+    /// Klucze wierszy z indeksu GIN – zbierane przy pierwszym odczycie (`plan` znika), potem jak `Points`.
+    Gin { index: usize, plan: Option<Box<Plan>>, keys: std::vec::IntoIter<Vec<u8>>, reverse: bool },
 }
 
 fn scan(root: Root, start: Range<Vec<u8>>, end: Range<Vec<u8>>, reverse: bool) -> Box<Scan> {
@@ -534,6 +608,7 @@ impl Cursor {
                 }
                 Cursor::Index { index, exact, ranges: ranges.into_iter(), scan: None, reverse }
             }
+            Access::Gin { index, plan } => Cursor::Gin { index, plan: Some(plan), keys: Vec::new().into_iter(), reverse },
         }
     }
 
@@ -548,6 +623,19 @@ impl Cursor {
                 Ok(None)
             }
             Cursor::Range(scan) => scan.next(source).transpose(),
+            Cursor::Gin { index, plan, keys, reverse } => {
+                if let Some(p) = plan.take() {
+                    let mut found = gin::fetch(&p, table.indexes[*index].root, source)?;
+                    if *reverse {
+                        found.reverse();
+                    }
+                    *keys = found.into_iter();
+                }
+                let Some(key) = keys.next() else { return Ok(None) };
+                let row = BTree::new(&mut *source, table.tree()).get(&key)?;
+                let row = row.ok_or_else(|| Error::Corruption("index points to a missing row".into()))?;
+                Ok(Some((key, row)))
+            }
             Cursor::Index { index, exact, ranges, scan: current, reverse } => {
                 let ix = &table.indexes[*index];
                 let key = loop {

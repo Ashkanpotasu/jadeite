@@ -148,7 +148,11 @@ pub enum Statement {
         if_not_exists: bool,
         unique: bool,
         table: Name,
+        /// `USING gin` (inaczej B+drzewo).
+        gin: bool,
         parts: Vec<IndexPart>,
+        /// Klasa operatorów podana za każdą częścią (`jsonb_path_ops`).
+        opclasses: Vec<Option<Name>>,
         /// Indeks częściowy: `WHERE warunek` i jego tekst.
         predicate: Option<(Expr, String)>,
     },

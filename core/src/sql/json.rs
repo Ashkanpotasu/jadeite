@@ -831,7 +831,7 @@ fn index(i: i64, n: usize) -> Option<usize> {
     usize::try_from(i).ok().filter(|&i| i < n)
 }
 
-fn number(b: &[u8]) -> Numeric {
+pub(crate) fn number(b: &[u8]) -> Numeric {
     Numeric::decode(&mut Reader(b)).unwrap_or_default()
 }
 

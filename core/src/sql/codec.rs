@@ -144,6 +144,19 @@ pub fn part_values<'r>(ix: &Index, row: &'r [Value]) -> Result<Vec<Cow<'r, Value
     Ok(out)
 }
 
+/// Wszystkie wpisy indeksu dla wiersza: jeden (B+drzewo), żaden (wiersz poza indeksem częściowym, w GIN – wartość bez
+/// termów) albo po jednym na term (GIN, [`super::gin`]).
+pub fn index_entries(ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let Some(ops) = ix.gin else { return Ok(index_entry(ix, row, row_key)?.into_iter().collect()) };
+    if let Some(p) = &ix.predicate
+        && eval_bool(&p.bound, row, None)? != Some(true)
+    {
+        return Ok(Vec::new());
+    }
+    let values = part_values(ix, row)?;
+    Ok(values.first().map_or_else(Vec::new, |v| super::gin::entries(ops, v, row_key)))
+}
+
 /// Wpis indeksu dla wiersza: (klucz, wartość). `None`, gdy wiersz nie spełnia warunku indeksu
 /// częściowego. Błąd = wyrażenie indeksu nie dało się policzyć dla tego wiersza.
 pub fn index_entry(ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {

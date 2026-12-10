@@ -354,6 +354,33 @@ fn main() -> jadeite::Result<()> {
         assert_eq!(db.query("SELECT id FROM docs WHERE body->>'email' = $1", &[k.into()])?.count(), 1);
     }
     rate("SQL select przez indeks na wyrażeniu", 100_000, t);
+    // indeks GIN (8c2): 100 tys. dokumentów po 10 słów ze słownika 10 tys. – każde słowo w ~100 dokumentach
+    db.execute("CREATE TABLE fts (id INT PRIMARY KEY, v TSVECTOR)", &[])?;
+    let words = (1..=10).map(|i| format!("'w' || ((g * 7919 + {}) % 10000)", i * 104729)).collect::<Vec<_>>().join(" || ' ' || ");
+    db.execute(&format!("INSERT INTO fts SELECT g, to_tsvector('simple', {words}) FROM generate_series(1, 100000) g"), &[])?;
+    let t = Instant::now();
+    db.execute("CREATE INDEX fts_v ON fts USING gin (v)", &[])?;
+    rate("SQL CREATE INDEX USING gin (dokumenty/s)", 100_000, t);
+    let t = Instant::now();
+    for i in 0..10_000u64 {
+        let q = format!("w{}", i * 7 % 10000);
+        assert!(db.query("SELECT id FROM fts WHERE v @@ $1::tsquery", &[q.into()])?.count() > 0);
+    }
+    rate("SQL @@ przez GIN (~100 trafień)", 10_000, t);
+    let t = Instant::now();
+    for i in 0..10_000u64 {
+        let q = format!("w{} & w{}", i % 10000, (i + 1) % 10000);
+        db.query("SELECT id FROM fts WHERE v @@ $1::tsquery", &[q.into()])?.count();
+    }
+    rate("SQL @@ przez GIN, dwa słowa (AND)", 10_000, t);
+    let t = Instant::now();
+    let mut tx = db.begin()?;
+    for i in 0..10_000u64 {
+        let v = format!("w{} w{} w{} nowe", i % 10000, i * 3 % 10000, i * 11 % 10000);
+        tx.execute("INSERT INTO fts VALUES ($1, to_tsvector('simple', $2))", &[((200_000 + i) as i32).into(), v.into()])?;
+    }
+    tx.commit()?;
+    rate("SQL INSERT z indeksem GIN (1 tx)", 10_000, t);
     drop(db);
     remove(&p);
 

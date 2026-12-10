@@ -7,13 +7,14 @@ use std::ops::Bound as Range;
 
 use super::ast::*;
 use super::catalog::{self, Check, Column, ForeignKey, Index, IndexExpr, Part, Table};
-use super::exec::{Env, add_index_entry, bind_checks, checked_entry, checked_key, default_expr, index_key_text, key_text, set_detail};
+use super::exec::{Env, add_index_entry, bind_checks, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
 use super::plan::output_name;
 use super::expr::{Binder, Bound, ScopeTable, Session, eval, eval_bool};
 use super::foreign::{key_of, missing_parent, parent_exists};
 use super::parser::{parse_expr, rename_in_expr};
 use super::types::{DataType, Value};
 use super::codec::{decode_row, encode_row};
+use super::gin::Ops;
 use crate::btree::{BTree, Iter, Root, Source};
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::WriteView;
@@ -713,9 +714,12 @@ fn build_index(w: &mut WriteView, t: &mut Table, mut ix: Index) -> Result<()> {
     catalog::register_index(w, &ix.name, &t.name)?;
     let mut entries = Vec::new();
     scan_rows(w, t, |_, key, row| {
-        if let Some(entry) = checked_entry(&ix, &row, key)? {
-            // przy duplikacie komunikat potrzebuje wiersza; trzymamy go tylko dla indeksu UNIQUE
-            entries.push((entry, if ix.unique { row } else { Vec::new() }));
+        let list = checked_entries(&ix, &row, key)?;
+        // przy duplikacie komunikat potrzebuje wiersza; trzymamy go tylko dla indeksu UNIQUE
+        if ix.unique && !list.is_empty() {
+            entries.extend(list.into_iter().map(|e| (e, row.clone())));
+        } else {
+            entries.extend(list.into_iter().map(|e| (e, Vec::new())));
         }
         Ok(())
     })?;
@@ -737,15 +741,48 @@ fn destroy_index(w: &mut WriteView, ix: &Index) -> Result<()> {
     catalog::unregister_index(w, &ix.name)
 }
 
-pub fn create_index(
-    w: &mut WriteView,
-    name: Option<&Name>,
-    if_not_exists: bool,
-    unique: bool,
-    table: &Name,
-    parts: &[IndexPart],
-    predicate: Option<&(Expr, String)>,
-) -> Result<()> {
+/// Treść `CREATE INDEX` poza nazwą i tabelą.
+pub struct IndexDef<'a> {
+    pub unique: bool,
+    pub gin: bool,
+    pub parts: &'a [IndexPart],
+    pub opclasses: &'a [Option<Name>],
+    pub predicate: Option<&'a (Expr, String)>,
+}
+
+/// Klasa operatorów części indeksu: dla B+drzewa żadna (typ musi mieć kolejność), dla GIN podana albo domyślna.
+fn index_ops(gin: bool, ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<Option<Ops>> {
+    if !gin {
+        if let Some(n) = opclass {
+            return Err(sql_err_at("0A000", "operator classes for btree indexes are not supported yet", n.pos));
+        }
+        no_btree(ty, pos)?;
+        return Ok(None);
+    }
+    storable(ty, pos)?;
+    let Some(n) = opclass else {
+        return match Ops::default_for(ty) {
+            Some(ops) => Ok(Some(ops)),
+            None => {
+                let msg = format!("data type {ty} has no default operator class for access method \"gin\"");
+                Err(sql_err_at("42704", msg, pos))
+            }
+        };
+    };
+    match Ops::by_name(&n.text) {
+        None => {
+            let msg = format!("operator class \"{}\" does not exist for access method \"gin\"", n.text);
+            Err(sql_err_at("42704", msg, n.pos))
+        }
+        Some(ops) if ops.data_type() != ty => {
+            Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {ty}", n.text), n.pos))
+        }
+        Some(ops) => Ok(Some(ops)),
+    }
+}
+
+pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool, table: &Name, def: IndexDef) -> Result<()> {
+    let IndexDef { unique, gin, parts, opclasses, predicate } = def;
     let Some(mut t) = catalog::load(&mut *w, &table.text)? else {
         return Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", table.text), table.pos));
     };
@@ -754,13 +791,20 @@ pub fn create_index(
     {
         return Ok(());
     }
+    if gin && unique {
+        return Err(sql_err_at("0A000", "access method \"gin\" does not support unique indexes", table.pos));
+    }
+    if gin && parts.len() > 1 {
+        return Err(sql_err_at("0A000", "multicolumn GIN indexes are not supported yet", table.pos));
+    }
     let mut list = Vec::new();
     let mut names = Vec::new(); // do nazwy wymyślanej jak w PostgreSQL
-    for p in parts {
+    let mut ops = None;
+    for (p, opclass) in parts.iter().zip(opclasses) {
         match p {
             IndexPart::Column(n) => {
                 let c = t.column(&n.text).ok_or_else(|| sql_err_at("42703", format!("column \"{}\" does not exist", n.text), n.pos))?;
-                no_btree(t.columns[c].ty, n.pos)?;
+                ops = index_ops(gin, t.columns[c].ty, opclass.as_ref(), n.pos)?;
                 // powtórzona kolumna w indeksie nic nie wnosi
                 if !list.iter().any(|p| matches!(p, Part::Column(x) if *x == c)) {
                     list.push(Part::Column(c));
@@ -768,7 +812,8 @@ pub fn create_index(
                 }
             }
             IndexPart::Expr { expr, text, pos } => {
-                catalog::bind_index_expr(&t, expr, false).map_err(|e| e.or_at(*pos))?;
+                let (_, ty) = catalog::bind_index_expr(&t, expr, false).map_err(|e| e.or_at(*pos))?;
+                ops = index_ops(gin, ty, opclass.as_ref(), *pos)?;
                 list.push(Part::Expr(IndexExpr::new(text.clone(), expr.clone())));
                 names.push(match output_name(expr) {
                     n if n == "?column?" => "expr".into(),
@@ -789,6 +834,9 @@ pub fn create_index(
         None => pick_name(w, &t.name, &format!("{}_{}", t.name, names.join("_")), "idx")?,
     };
     let mut ix = Index::new(name, unique, false, list, predicate);
+    if let Some(ops) = ops {
+        ix = ix.with_gin(ops);
+    }
     let mut with = t.clone();
     with.indexes.push(ix.clone());
     with.bind_indexes()?;

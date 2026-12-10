@@ -1541,7 +1541,7 @@ fn older_file_is_upgraded_by_first_compressed_value() {
     db.reopen();
     db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
     db.db = None;
-    assert_eq!(version(&db.path), 13);
+    assert_eq!(version(&db.path), 14);
     db.reopen();
     assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
     db.check_integrity().unwrap();
@@ -2988,6 +2988,26 @@ fn text_search_format_13_file_still_works() {
     db.check_integrity().unwrap();
 }
 
+#[test]
+fn gin_format_14_file_still_works() {
+    let mut db = TempDb::new();
+    db.db = None;
+    remove(&db.path);
+    std::fs::write(&db.path, include_bytes!("data/format14.jdt")).unwrap();
+    db.reopen();
+    // check_integrity przelicza wpisy z klas operatorów zapisanych w katalogu (jsonb_ops i jsonb_path_ops dają różne)
+    db.check_integrity().unwrap();
+    check(&db, &[
+        ("SELECT id FROM doc WHERE v @@ 'kot:*' ORDER BY id", "1; 100"),
+        ("SELECT id FROM doc WHERE j ? 'kot'", "2"),
+        ("SELECT id FROM doc WHERE j @> '{\"a\": 1}'", "1"),
+        ("SELECT id FROM doc WHERE j->'o' @> '{\"x\": [true]}' AND id < 100", "1"),
+    ]);
+    db.execute("INSERT INTO doc VALUES (4, 'kot:5', '{\"a\": 1}')", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT id FROM doc WHERE j @> '{\"a\": 1}' ORDER BY id"), "1; 4");
+    db.check_integrity().unwrap();
+}
+
 /// Wyszukiwanie pełnotekstowe przez SQL: dokumenty w tabeli, `@@`, ranking, indeks na wyrażeniu.
 #[test]
 fn full_text_search() {
@@ -3054,4 +3074,162 @@ fn full_text_search() {
     db.reopen();
     db.check_integrity().unwrap();
     assert_eq!(show(&db, "SELECT count(*) FROM doc WHERE v @@ 'fat'"), "2");
+}
+
+/// Indeksy GIN (8c2): `tsvector` i `jsonb`, utrzymanie przy zmianach, wybór przez planer, błędy jak w PostgreSQL.
+#[test]
+fn gin_indexes() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE doc (id INT PRIMARY KEY, body TEXT, v TSVECTOR, j JSONB)",
+        "CREATE INDEX doc_v ON doc USING gin (v)",
+        "CREATE INDEX doc_fts ON doc USING gin (to_tsvector('english', body))",
+        "CREATE INDEX doc_j ON doc USING GIN (j)",
+        "CREATE INDEX doc_jp ON doc USING gin (j jsonb_path_ops) WHERE id > 0",
+        "INSERT INTO doc SELECT g, 'number ' || g || CASE WHEN g % 100 = 0 THEN ' rare cats' ELSE ' dogs' END, \
+         to_tsvector('simple', 'w' || (g % 7) || ' x' || (g % 3) || ' id' || g), \
+         jsonb_build_object('n', g % 5, 'tags', jsonb_build_array('t' || (g % 4), g % 2 = 0), 'name', 'n' || g) \
+         FROM generate_series(1, 2000) g",
+        "INSERT INTO doc VALUES (5000, NULL, NULL, NULL), (5001, '', '', '\"top\"'), (5002, 'cat', 'id1', '[1, \"a\", {\"b\": null}]')",
+    ]);
+    let uses = |db: &Db, sql: &str, index: &str| show(db, &format!("EXPLAIN {sql}")).contains(&format!("using {index} "));
+    let cases = [
+        ("SELECT id FROM doc WHERE v @@ 'id17'", "17", "doc_v"),
+        ("SELECT id FROM doc WHERE v @@ 'id17 | id1999 | id199:*' ORDER BY id LIMIT 4", "17; 199; 1990; 1991", "doc_v"),
+        ("SELECT count(*) FROM doc WHERE v @@ 'id5 & w5 & !x1'", "1", "doc_v"),
+        ("SELECT id FROM doc WHERE v @@ 'x2 <-> id5'", "5", "doc_v"),
+        ("SELECT id FROM doc WHERE v @@ 'id5 <-> x2'", "", "doc_v"),
+        ("SELECT id FROM doc WHERE to_tsvector('english', body) @@ to_tsquery('english', 'cat') ORDER BY id DESC LIMIT 3",
+         "5002; 2000; 1900", "doc_fts"),
+        ("SELECT id FROM doc WHERE j @> '{\"n\": 3, \"name\": \"n13\", \"tags\": [\"t1\"]}'", "13", "doc_j"),
+        ("SELECT id FROM doc WHERE j @> '{\"n\": 3, \"name\": \"n13\", \"tags\": [\"t2\"]}'", "", "doc_j"),
+        ("SELECT id FROM doc WHERE j @> '{\"name\": \"n42\"}'", "42", "doc_j"),
+        ("SELECT id FROM doc WHERE j @> '\"top\"'", "5001", "doc_j"),
+        ("SELECT id FROM doc WHERE j @> '[{\"b\": null}]'", "5002", "doc_j"),
+        ("SELECT id FROM doc WHERE '{\"name\": \"n7\", \"n\": 2, \"x\": 1}' <@ j", "", "doc_j"),
+        ("SELECT id FROM doc WHERE j ? 'top'", "5001", "doc_j"),
+        ("SELECT id FROM doc WHERE j ? 'a'", "5002", "doc_j"),
+        ("SELECT count(*) FROM doc WHERE j ?| '{top,nothing}'", "1", "doc_j"),
+        ("SELECT count(*) FROM doc WHERE j ?& '{a,b}'", "0", "doc_j"),
+        ("SELECT id FROM doc WHERE j ?& '{a}'", "5002", "doc_j"),
+    ];
+    for (sql, want, index) in cases {
+        assert_eq!(show(&db, sql), want, "{sql}");
+        assert!(uses(&db, sql, index), "{sql}: {}", show(&db, &format!("EXPLAIN {sql}")));
+    }
+    // jsonb_path_ops: tylko @>, a indeks częściowy – gdy warunek zapytania go obejmuje
+    let path = "SELECT id FROM doc WHERE j @> '{\"tags\": [true]}' AND id > 0 AND j @> '{\"name\": \"n14\"}'";
+    assert_eq!(show(&db, path), "14");
+    assert!(show(&db, &format!("EXPLAIN {path}")).contains("using doc_j"));
+    // częste słowa (co 7. wiersz): indeks droższy niż skan, wynik ten sam
+    assert_eq!(show(&db, "SELECT count(*) FROM doc WHERE v @@ 'w3 & x2 & !id17'"), "94");
+    assert_eq!(show(&db, "SELECT count(*) FROM doc WHERE v @@ 'w3 <-> x2'"), "95");
+    assert_eq!(show(&db, "SELECT count(*) FROM doc WHERE j ?& '{n,name}'"), "2000");
+    // `j <@ stała` – jak w PostgreSQL GIN tu nie pomaga
+    let within = "SELECT id FROM doc WHERE j <@ '{\"name\": \"n7\", \"n\": 2, \"tags\": [\"t3\", false, 1]}'";
+    assert_eq!(show(&db, within), "7");
+    assert!(!uses(&db, within, "doc_j"));
+    // `@@` bez słów do szukania i samo NOT – indeks nic nie da
+    assert!(!uses(&db, "SELECT id FROM doc WHERE v @@ '!w1'", "doc_v"));
+    assert_eq!(show(&db, "SELECT count(*) FROM doc WHERE v @@ '!w1'"), "1716");
+
+    // utrzymanie: zmiany i usunięcia, ponowne otwarcie
+    db.execute("UPDATE doc SET v = 'nowe slowo', j = '{\"n\": 99}' WHERE id IN (17, 42)", &[]).unwrap();
+    db.execute("DELETE FROM doc WHERE id % 100 = 0", &[]).unwrap();
+    db.check_integrity().unwrap();
+    db.reopen();
+    check(&db, &[
+        ("SELECT id FROM doc WHERE v @@ 'id17'", ""),
+        ("SELECT id FROM doc WHERE v @@ 'slowo' ORDER BY id", "17; 42"),
+        ("SELECT id FROM doc WHERE j @> '{\"n\": 99}' ORDER BY id", "17; 42"),
+        ("SELECT id FROM doc WHERE to_tsvector('english', body) @@ 'cat'", "5002"),
+    ]);
+    db.execute("ALTER TABLE doc ADD COLUMN extra INT DEFAULT 1", &[]).unwrap();
+    db.execute("ALTER TABLE doc RENAME COLUMN j TO data", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT id FROM doc WHERE data @> '{\"n\": 99}' ORDER BY id"), "17; 42");
+    assert!(uses(&db, "SELECT id FROM doc WHERE data @> '{\"n\": 99}'", "doc_j"));
+    db.check_integrity().unwrap();
+
+    // błędy jak w PostgreSQL
+    for (sql, want) in [
+        ("CREATE UNIQUE INDEX x ON doc USING gin (v)", "0A000"),
+        ("CREATE INDEX x ON doc USING gin (v, data)", "0A000"),
+        ("CREATE INDEX x ON doc USING gin (body)", "42704"),
+        ("CREATE INDEX x ON doc USING gin (id)", "42704"),
+        ("CREATE INDEX x ON doc USING gin (v jsonb_ops)", "42804"),
+        ("CREATE INDEX x ON doc USING gin (data no_such_ops)", "42704"),
+        ("CREATE INDEX x ON doc USING btree (data jsonb_path_ops)", "0A000"),
+        ("CREATE INDEX x ON doc USING hash (id)", "0A000"),
+        ("CREATE INDEX x ON doc USING fancy (id)", "42704"),
+        ("CREATE INDEX x ON doc USING gin ((data::json))", "42704"),
+        ("CREATE INDEX x ON doc USING gin (to_tsvector(body))", "42P17"),
+        ("ALTER TABLE doc ALTER COLUMN data TYPE TEXT", "42804"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    assert_eq!(show(&db, "SELECT count(*) FROM doc WHERE data ? 'n'"), "1980");
+    db.execute("DROP INDEX doc_j", &[]).unwrap();
+    let path = "SELECT id FROM doc WHERE data @> '{\"name\": \"n14\"}'";
+    assert!(!uses(&db, path, "doc_jp"));
+    assert!(uses(&db, &format!("{path} AND id > 0"), "doc_jp"));
+    assert!(!uses(&db, "SELECT id FROM doc WHERE data ? 'name' AND id > 0", "doc_jp"));
+    assert_eq!(show(&db, &format!("{path} AND id > 0")), "14");
+    db.execute("ALTER TABLE doc DROP COLUMN v", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT count(*) FROM doc WHERE data ? 'n'"), "1980");
+    db.check_integrity().unwrap();
+}
+
+/// Te same losowe zmiany i zapytania na tabeli z indeksami GIN i bez nich: wyniki równe, indeksy zgodne z wierszami.
+#[test]
+fn random_gin_queries_match_plain_table() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE a (id INT PRIMARY KEY, v TSVECTOR, j JSONB)",
+        "CREATE TABLE b (id INT PRIMARY KEY, v TSVECTOR, j JSONB)",
+        "CREATE INDEX b_v ON b USING gin (v)",
+        "CREATE INDEX b_j ON b USING gin (j)",
+        "CREATE INDEX b_jp ON b USING gin ((j->'o') jsonb_path_ops)",
+        "CREATE INDEX b_half ON b USING gin (v) WHERE id % 2 = 0",
+    ]);
+    let words = ["kot", "pies", "ryba", "ko", "kotek", "a", "b"];
+    let docs = ["1", "\"kot\"", "null", "true", "[]", "{}", "[1, 2]", "[\"kot\", [\"a\"]]", "{\"a\": 1}", "{\"a\": [1, \"b\"]}", "{\"b\": {\"a\": null}}", "{\"o\": {\"a\": 1, \"b\": [true]}}", "{\"o\": [1, {\"a\": 1}]}"];
+    let mut r = Rng(0x617_cafe);
+    let mut by_index = 0;
+    for round in 0..1500 {
+        if round % 500 == 499 {
+            db.reopen();
+        }
+        let pick = |r: &mut Rng, list: &[&'static str]| list[r.below(list.len() as u64) as usize];
+        let id = r.below(150);
+        let n = r.below(4);
+        let v: Vec<String> = (0..n).map(|_| format!("{}:{}", pick(&mut r, &words), 1 + r.below(5))).collect();
+        let v = if r.below(10) == 0 { "NULL".to_string() } else { format!("'{}'", v.join(" ")) };
+        let j = if r.below(10) == 0 { "NULL".to_string() } else { format!("'{}'", pick(&mut r, &docs)) };
+        let change = match r.below(4) {
+            0 | 1 => format!("INSERT INTO {{t}} VALUES ({id}, {v}, {j})"),
+            2 => format!("UPDATE {{t}} SET v = {v}, j = {j} WHERE id % 7 = {}", r.below(7)),
+            _ => format!("DELETE FROM {{t}} WHERE id = {id}"),
+        };
+        assert_eq!(code(&db, &change.replace("{t}", "a")), code(&db, &change.replace("{t}", "b")), "{change}");
+        let (w1, w2) = (pick(&mut r, &words), pick(&mut r, &words));
+        let doc = pick(&mut r, &docs);
+        let query = match r.below(9) {
+            0 => format!("v @@ '{w1}'"),
+            1 => format!("v @@ '{w1}:* & !{w2}'"),
+            2 => format!("v @@ '{w1} | {w2}:*' AND id % 2 = 0"),
+            3 => format!("v @@ '{w1} <-> {w2}'"),
+            4 => format!("j @> '{doc}'"),
+            5 => format!("j <@ '{doc}'"),
+            6 => format!("j ? '{w1}' OR j ?| '{{a,b}}'"),
+            7 => format!("j ?& '{{a,{w2}}}' AND j @> '{doc}'"),
+            _ => format!("j->'o' @> '{doc}'"),
+        };
+        let query = format!("SELECT id FROM {{t}} WHERE {query} ORDER BY id");
+        let (qa, qb) = (query.replace("{t}", "a"), query.replace("{t}", "b"));
+        assert_eq!(show(&db, &qa), show(&db, &qb), "{query}");
+        by_index += usize::from(show(&db, &format!("EXPLAIN {qb}")).contains("Bitmap Index Scan"));
+        if round % 300 == 0 {
+            db.check_integrity().unwrap();
+        }
+    }
+    db.check_integrity().unwrap();
+    assert!(by_index > 300, "{by_index}");
 }

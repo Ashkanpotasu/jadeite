@@ -137,7 +137,9 @@ czas i awarie – jak TigerBeetle).
      właściciela, grudzień 2026: kod pisany od zera zamiast tłumaczenia źródeł PostgreSQL), sprawdzany **testem zgodności**: zestaw
      przykładów z wynikami z prawdziwego PostgreSQL zapisanymi w repozytorium (lokalnie nie ma Dockera ani PostgreSQL – wyniki liczy
      zadanie CI na serwerze PostgreSQL). Różnice w rzadkich przypadkach (znaczniki HTML, encje, numery wersji, ścieżki) opisane w dokumentacji.
-     Stan (grudzień 2026): ✅ 8c1 gotowe – wszystkie wyrażenia `fts.sql` zgodne z PostgreSQL poza świadomymi różnicami
+     Stan (grudzień 2026): ✅ 8c2 gotowe (format 14; decyzje właściciela: wpis na parę (term, wiersz) w zwykłym B+drzewie zamiast list
+     wierszy, `jsonb_ops` + `jsonb_path_ops`, jedna kolumna lub wyrażenie + opcjonalne `WHERE`, wielokolumnowy → `0A000`).
+     ✅ 8c1 gotowe – wszystkie wyrażenia `fts.sql` zgodne z PostgreSQL poza świadomymi różnicami
      (`fts.differences`); `fts.expected` policzony na PostgreSQL 19 (CI, 10 grudnia 2026) – 218 wyrażeń, różnice tylko te z listy.
      **Język polski** (decyzja właściciela, grudzień 2026): PostgreSQL 19 (wydany 19.11.2026) ma wbudowaną konfigurację `polish`
      (stemmer Snowball, bez stop-słów) i nowe wersje stemmerów wszystkich języków. Wzorcem pełnego tekstu jest **PostgreSQL 19**:
@@ -159,7 +161,7 @@ czas i awarie – jak TigerBeetle).
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–7, 8a, 8b, 8c1, 9a, 9b, 9b+, 9d, 9e)
+## Stan obecny (fazy 1–7, 8a, 8b, 8c1, 8c2, 9a, 9b, 9b+, 9d, 9e)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 
@@ -192,6 +194,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/tsmatch.rs` | `@@` (logika trójwartościowa, frazy na listach pozycji – z dziwactwami szerokości z PostgreSQL), `ts_rank`, `ts_rank_cd` (te same wzory i to samo f32/f64 co PostgreSQL) |
 | `src/sql/tsfn.rs` | Wiązanie i wykonanie funkcji i operatorów pełnego tekstu (`Bound::Ts(Box<TsCall>)`): `@@`, `\|\|`, `&&`, `!!`, `<->`, `setweight`, `strip`, `length`, `numnode`, `querytree`, `ts_delete`, `ts_filter`, `array_to_tsvector`, ranking, `ts_headline` |
 | `src/sql/tsheadline.rs` | `ts_headline`: opcje, wybór fragmentów (pokrycia jak w PostgreSQL), zaznaczanie |
+| `src/sql/gin.rs` | Indeks GIN (8c2): klasy operatorów (`Ops`), termy z wartości (`terms`, `entries` → wpisy `[term][klucz wiersza]`), plany zapytań (`Plan`: `Term`/`Prefix`/`And`/`Or`/`All` z `@@`, `@>`, `?`, `?\|`, `?&`), szacowanie i zbieranie kluczy wierszy (`estimate`, `fetch`) |
 | `src/sql/interval.rs` | `Interval` (miesiące, dni, mikrosekundy jak w PostgreSQL), `IntervalFields`: parsowanie (styl PostgreSQL, słowa, `HH:MM:SS`, ISO 8601), tekst, obcinanie do pól i precyzji, działania z datami (`add_to_timestamp`, `between`, `age`) |
 | `src/sql/datetime.rs` | Daty i czas: kalendarz, parsowanie ISO, zapis tekstowy (zawsze UTC) |
 | `src/sql/expr.rs` | `Binder` (nazwy i typy → `Bound`), funkcje, agregaty, `Session` (dostęp do katalogu), `Subquery`, `eval` (NULL trójwartościowy, LIKE) |
@@ -207,7 +210,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–13 (7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`) |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–14 (7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
 | `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst) |
@@ -281,7 +284,7 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 13; wersje 3–12 otwierają się bez konwersji)
+### Format pliku (wersja formatu 14; wersje 3–13 otwierają się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5`). Liczby w little-endian.
@@ -331,6 +334,12 @@ waga << 14 (3 = A … 0 = D), rosnąco. `tsquery`: bajt `0` = puste zapytanie, i
 u16 LE][n węzłów]`. Łańcuchy lewostronne są spłaszczone (pierwsze dziecko AND nie jest AND-em itd.), więc równe zapytania mają równe bajty.
 Kolejność obu typów = kolejność bajtów postaci binarnej (nasza, nie PostgreSQL – tam zależy od budowy struktur w pamięci).
 Odczyt sprawdza całość (kolejność, zakresy, głębokość ≤ 1000) i zwraca `Corruption`. Numer 13 przy CREATE/ALTER, jak przy wersji 9.
+Wersja 14 dodała indeksy GIN (`sql/gin.rs`): w opisie indeksu flaga `8`, za częściami bajt klasy operatorów (`1` `tsvector_ops`,
+`2` `jsonb_ops`, `3` `jsonb_path_ops`); GIN ma dokładnie jedną część i nie jest UNIQUE (inaczej `Corruption`). Drzewo indeksu ma wpis na
+każdą parę (term, wiersz): klucz `[term][klucz wiersza]`, wartość pusta. Term = bajt klasy + treść: `1` leksem, `2` klucz obiektu / napis
+w tablicy / napis na górze dokumentu, `7` napis będący wartością w obiekcie (oba: bajty z `00` → `00 FF`, zakończone `00 00`, obcięte do
+200 B), `3` null, `4` false, `5` true, `6` liczba (`Numeric::push_key`, `1.0` = `1`), `8` (`jsonb_path_ops`) skrót FNV-1a 64 ścieżki kluczy
+i wartości (8 B; tablice nie dodają nic do ścieżki). Wartość bez termów (pusty `tsvector`, `{}`) nie ma wpisów. Numer 14 przy CREATE INDEX.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -584,6 +593,16 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `('a' && 'b') <-> 'c'`). Zwykła funkcja w FROM (`FROM doc, to_tsquery('cat') q`) daje jeden wiersz; agregat → 42803.
   **Przy wydaniu (9c)**: `NOTICE` (stop-słowa Snowball, BSD – warunek 2 wymaga informacji przy dystrybucji binarnej) musi trafić do
   JAR-a sterownika, a licencje zależności Rusta wkompilowanych w bibliotekę natywną (MIT/Apache/BSD) – do jego dokumentacji.
+- **Indeks GIN (8c2)**: `CREATE INDEX ... USING gin (część [klasa])`; domyślne klasy `tsvector_ops` i `jsonb_ops` (jak w PostgreSQL),
+  `jsonb_path_ops` jawnie. Błędy jak w PostgreSQL: typ bez klasy → 42704 (`data type text has no default operator class for access method
+  "gin"`), klasa do innego typu → 42804 (także `ALTER COLUMN TYPE` kolumny z indeksem), UNIQUE → `0A000`; `hash`/`gist`/`spgist`/`brin` → `0A000`,
+  nieznana metoda → 42704. Utrzymanie: `codec::index_entries` daje wszystkie wpisy wiersza (B+drzewo: 0 lub 1, GIN: po jednym na term);
+  UPDATE przepisuje wpisy tylko, gdy lista się zmieniła. Planer (`access::gin_candidates`): człony WHERE `część @@ stała`, `część @> stała`,
+  `stała <@ część`, `część ? stała`, `?|`, `?&` dla jednego indeksu łączy AND (`gin::and`); NOT i samo `@> '{}'` dają `Plan::All` (indeks
+  nic nie da). Termy są nadzbiorem (prefiks, wagi, frazy, obcięte napisy, skróty ścieżek), więc **wiersz zawsze sprawdza cały WHERE**.
+  `Access::Gin` zbiera klucze wierszy (część wspólna / suma posortowanych list) przy pierwszym odczycie, potem czyta wiersze jak `Points`,
+  rosnąco po kluczu głównym (ORDER BY klucza głównego bez sortowania). Koszt: szacunek drzewa dla termu (AND = minimum, OR = suma) ×
+  `LOOKUP_COST` – słowo w ponad ~1/6 wierszy przegrywa ze skanem. `EXPLAIN`: `Bitmap Index Scan using ...`.
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
   idzie jako `double precision`, `numeric` zostaje `numeric`; `extract` zwraca `numeric` (sekundy ze skalą 6), `date_part` – `double`;
   `date_trunc(date)` daje `timestamptz`. Składnia specjalna (`extract(f FROM x)`, `substring(x FROM a FOR b)`, `position(a IN b)`,
@@ -657,8 +676,11 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
 - Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`, `LATERAL (SELECT ...)`,
   typu tablicowego (`unnest` tylko z `ARRAY[...]` i literałem `'{...}'::typ[]`).
-- Pełny tekst (8c1): brak indeksu GIN (8c2 – `@@` czyta całą tabelę, indeks na `to_tsvector('english', x)` działa tylko dla `=`),
-  `tsvector_to_array` i innych funkcji z tablicami (`0A000`, wpisane w `fts.differences`), `CREATE TEXT SEARCH CONFIGURATION`/słowników,
+- GIN: tylko jedna część (wielokolumnowy → `0A000`), bez `fastupdate`, parametrów klas operatorów i `gin_pending_list_limit`; `OR` między
+  osobnymi członami WHERE nie używa indeksu (`v @@ 'a' OR v @@ 'b'`; `v @@ 'a | b'` – tak); `j <@ stała` bez indeksu (jak w PostgreSQL);
+  wpis na parę (term, wiersz) – indeks większy niż w PostgreSQL (tam skompresowane listy wierszy); klucze wierszy z indeksu zbierane
+  w pamięci przed odczytem pierwszego wiersza (`LIMIT` nie przerywa zbierania); `IndexInfo` nie mówi, że indeks jest GIN.
+- Pełny tekst (8c1):   `tsvector_to_array` i innych funkcji z tablicami (`0A000`, wpisane w `fts.differences`), `CREATE TEXT SEARCH CONFIGURATION`/słowników,
   `ts_stat`, `ts_rewrite`, `ts_debug`, `ts_lexize`, `ts_parse`; domyślna konfiguracja (`default_text_search_config`) to zawsze `english`.
   Litery spoza ASCII rozpoznajemy wg Unicode (Rust), PostgreSQL – wg locale bazy, więc w rzadkich znakach podział może się różnić.
 - **Wersja stemmerów = część formatu danych**: nowa wersja `snowball_stemmers_rs` może dać inne leksemy, a wtedy zapisane `tsvector`

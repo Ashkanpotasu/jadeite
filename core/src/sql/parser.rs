@@ -679,14 +679,35 @@ impl<'a> Parser<'a> {
         let name = if self.is_kw("on") { None } else { Some(self.name()?) };
         self.expect_kw("on")?;
         let table = self.table_name()?;
-        if self.eat_kw("using") && !self.eat_kw("btree") {
-            return Err(self.unsupported("an index method other than btree"));
+        let mut gin = false;
+        if self.eat_kw("using") {
+            let m = self.name()?;
+            match m.text.as_str() {
+                "btree" => {}
+                "gin" => gin = true,
+                "hash" | "gist" | "spgist" | "brin" => {
+                    return Err(sql_err_at("0A000", format!("index method \"{}\" is not supported yet", m.text), m.pos));
+                }
+                _ => return Err(sql_err_at("42704", format!("access method \"{}\" does not exist", m.text), m.pos)),
+            }
         }
         self.expect_op("(")?;
+        let mut opclasses = Vec::new();
         let parts = self.comma_list(|p| {
             let part = p.index_part()?;
+            p.reject(&["collate"])?;
+            // klasa operatorów: nazwa, która nie jest ASC/DESC/NULLS
+            let named = match p.peek() {
+                Tok::Word(w) => !["asc", "desc", "nulls"].contains(&w.as_str()) && !RESERVED.contains(&w.as_str()),
+                Tok::Quoted(_) => true,
+                _ => false,
+            };
+            opclasses.push(if named { Some(p.name()?) } else { None });
+            if p.is_op("(") {
+                return Err(p.unsupported("operator class parameters"));
+            }
             p.eat_kw("asc");
-            p.reject(&["desc", "nulls", "collate"])?;
+            p.reject(&["desc", "nulls"])?;
             Ok(part)
         })?;
         self.expect_op(")")?;
@@ -699,7 +720,7 @@ impl<'a> Parser<'a> {
             }
             false => None,
         };
-        Ok(Statement::CreateIndex { name, if_not_exists, unique, table, parts, predicate })
+        Ok(Statement::CreateIndex { name, if_not_exists, unique, table, gin, parts, opclasses, predicate })
     }
 
     /// Kolumna, `(wyrażenie)` albo wywołanie funkcji.

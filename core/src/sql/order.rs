@@ -57,7 +57,7 @@ fn size(node: &Node, cx: &Cx) -> Result<(f64, f64, f64)> {
             let all = estimate(t, &Access::Range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded), source)?.max(1.0);
             // warunek, który wybrał klucz lub indeks, jest już policzony
             let rows = if read < all { read } else { all * part };
-            let cost = if matches!(access, Access::Index { .. }) { LOOKUP_COST } else { 1.0 };
+            let cost = if matches!(access, Access::Index { .. } | Access::Gin { .. }) { LOOKUP_COST } else { 1.0 };
             (read * cost, rows.min(all), all)
         }
         NodeKind::Rows(rows) => (rows.len() as f64, rows.len() as f64 * part, rows.len() as f64),
@@ -411,6 +411,7 @@ fn describe_table(t: &Arc<Table>, filter: Option<&Bound>, joined: Option<&[usize
     let whole = || Ok::<_, crate::error::Error>(estimate(t, &Access::Range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded), &mut *cx.source.borrow_mut())?.round());
     Ok(match &access {
         Access::Index { index, .. } => format!("Index Scan{back} using {} on {}  (rows={rows})", t.indexes[*index].name, t.name),
+        Access::Gin { index, .. } => format!("Bitmap Index Scan using {} on {}  (rows={rows})", t.indexes[*index].name, t.name),
         Access::Range(..) if !reverse && rows >= whole()? => format!("Seq Scan on {}  (rows={rows})", t.name),
         _ => format!("Index Scan{back} using {} on {}  (rows={rows})", t.pk_name, t.name),
     })

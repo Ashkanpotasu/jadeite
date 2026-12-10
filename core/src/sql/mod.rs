@@ -13,6 +13,7 @@ mod exec;
 mod expr;
 mod foreign;
 mod func;
+mod gin;
 mod interval;
 mod json;
 mod jsonfn;
@@ -274,7 +275,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P) -> Result<TreeStats> {
             foreign_keys.extend(t.foreign.iter().filter_map(|f| Some((f, foreign::key_of(&row, &f.columns)?))));
             for (ix, list) in t.indexes.iter().zip(&mut entries) {
                 let broken = |_| Error::Corruption(format!("index \"{}\" cannot be computed for a row of \"{}\"", ix.name, t.name));
-                list.extend(codec::index_entry(ix, &row, &k).map_err(broken)?);
+                list.extend(codec::index_entries(ix, &row, &k).map_err(broken)?);
             }
         }
         catalog::check_indexes(&mut pager, t, entries)?;
