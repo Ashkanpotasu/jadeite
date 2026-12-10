@@ -7,7 +7,7 @@
     <parent>
         <groupId>io.github.ashkanpotasu</groupId>
         <artifactId>jadeite-parent</artifactId>
-        <version>0.1.0-SNAPSHOT</version>
+        <version>0.2.0-SNAPSHOT</version>
     </parent>
 
     <artifactId>jadeite</artifactId>
@@ -73,6 +73,11 @@
         <resources>
             <resource>
                 <directory>src/main/resources</directory>
+            </resource>
+            <!-- wersja z pom-a (filtrowany tylko ten katalog – biblioteki natywne i pliki usług bez zmian) -->
+            <resource>
+                <directory>src/main/resources-filtered</directory>
+                <filtering>true</filtering>
             </resource>
             <!-- licencja i informacje o cudzym kodzie (Snowball, biblioteki Rusta w bibliotece natywnej) -->
             <resource>

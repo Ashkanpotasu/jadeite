@@ -109,6 +109,13 @@ class DriverTest {
                     "CREATE TABLE note_x (n TEXT)", "CREATE TABLE note1 (n TEXT)");
             DatabaseMetaData m = c.getMetaData();
             assertEquals("Jadeite", m.getDatabaseProductName());
+            // wersja z pom-a (filtrowany version.properties), nie wpisana na sztywno
+            String version = m.getDatabaseProductVersion();
+            assertTrue(version.matches("\\d+\\.\\d+\\.\\d+(-SNAPSHOT)?"), version);
+            assertEquals(version, m.getDriverVersion());
+            assertTrue(version.startsWith(m.getDatabaseMajorVersion() + "." + m.getDatabaseMinorVersion() + "."), version);
+            assertEquals(m.getDatabaseMajorVersion(), m.getDriverMajorVersion());
+            assertEquals(m.getDatabaseMinorVersion(), m.getDriverMinorVersion());
             assertTrue(m.storesLowerCaseIdentifiers());
             assertEquals(List.of("public|Author|TABLE", "public|book|TABLE", "public|note1|TABLE", "public|note_x|TABLE"),
                     rows(m.getTables(null, null, "%", null), "TABLE_SCHEM", "TABLE_NAME", "TABLE_TYPE"));

@@ -35,7 +35,9 @@ i zatwierdzić wynik; CI (`rust`, Linux x64) sprawdza, że plik jest aktualny.
 
 ## Wydanie
 
-1. Wersja w tagu, bez `-SNAPSHOT` (CI ustawia ją w pom-ach na czas budowania; w repozytorium zostaje `-SNAPSHOT`):
+1. Wersja w tagu, bez `-SNAPSHOT` (CI ustawia ją w pom-ach na czas budowania; w repozytorium zostaje `-SNAPSHOT`).
+   Sterownik czyta wersję z pom-a (`version.properties` filtrowany przez Mavena), więc `DatabaseMetaData` sam pokaże wersję z taga.
+   Po wydaniu podbij w repozytorium następną wersję: trzy pom-y (`X.Y.0-SNAPSHOT`) i `core/Cargo.toml`, `ffi/Cargo.toml`. Tag:
    ```sh
    git tag -a v0.1.0 -m "Jadeite 0.1.0"
    git push origin v0.1.0

@@ -614,7 +614,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   (`jdbc/mvnw`, suma SHA-256 dystrybucji). `-Djadeite.native.dir=<katalog>` (profil `prebuilt-native`) bierze gotowe biblioteki
   zamiast cargo. Wydanie: profil `release` (źródła, javadoc z `doclint all,-missing`, GPG z `MAVEN_GPG_PASSPHRASE`,
   `central-publishing-maven-plugin` z `autoPublish=false` – publikację w portalu zatwierdza człowiek), wersja z tagu przez
-  `versions:set`, w repozytorium zostaje `-SNAPSHOT`. Na Windowsie załadowanej biblioteki nie da się usunąć przy wyjściu, więc
+  `versions:set`, w repozytorium zostaje `-SNAPSHOT` (po 0.1.0: `0.2.0-SNAPSHOT`, crate-y `0.2.0`). Wersję w `DatabaseMetaData` i `Driver`
+  daje `Version.java` z `version.properties` (`src/main/resources-filtered`, filtrowany `${project.version}`), nie stałe w kodzie. Na Windowsie załadowanej biblioteki nie da się usunąć przy wyjściu, więc
   `Native` sprząta stare kopie `jadeite-*` w katalogu tymczasowym (starsze niż godzina). Repozytorium publiczne (decyzja właściciela,
   grudzień 2026): prywatne miało limit 2000 minut Actions miesięcznie (Windows ×2, macOS ×10 – pełny przebieg ~200–250 minut).
   GitHubowi bywa brak maszyn macOS arm64 („capacity constraints”, zadanie anulowane po 15 min) – wtedy ponowić; testy Javy

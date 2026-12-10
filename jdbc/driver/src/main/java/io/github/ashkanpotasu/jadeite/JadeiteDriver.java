@@ -37,7 +37,7 @@ import java.util.logging.Logger;
  */
 public final class JadeiteDriver implements Driver {
     static final String PREFIX = "jdbc:jadeite:";
-    static final int MAJOR = 0, MINOR = 1;
+    static final int MAJOR = Version.MAJOR, MINOR = Version.MINOR;
 
     private static final Map<String, String> KEYS = Map.of(
             "password", "password",

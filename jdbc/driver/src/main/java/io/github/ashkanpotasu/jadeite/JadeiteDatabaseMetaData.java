@@ -19,8 +19,9 @@ import java.util.StringJoiner;
  */
 final class JadeiteDatabaseMetaData implements DatabaseMetaData {
     /** Wersja silnika (taka sama jak w {@code core/Cargo.toml}). */
-    static final String PRODUCT_VERSION = "0.1.0";
-    static final int PRODUCT_MAJOR = 0, PRODUCT_MINOR = 1;
+    // silnik jest w JAR-ze sterownika, więc ma tę samą wersję
+    static final String PRODUCT_VERSION = Version.FULL;
+    static final int PRODUCT_MAJOR = Version.MAJOR, PRODUCT_MINOR = Version.MINOR;
 
     private final JadeiteConnection connection;
 
@@ -460,7 +461,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public String getDriverVersion() {
-        return JadeiteDriver.MAJOR + "." + JadeiteDriver.MINOR;
+        return Version.FULL;
     }
 
     @Override
