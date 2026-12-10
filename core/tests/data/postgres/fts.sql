@@ -87,6 +87,10 @@ to_tsvector('nepali', 'केटाकेटीहरू बाहिर खे�
 to_tsvector('serbian', 'Деца су се играла напољу')
 to_tsvector('yiddish', 'די קינדער האָבן געשפּילט')
 to_tsvector('dutch_porter', 'x')
+to_tsvector('english', 'skis skiing international internal intern internment interval interfered interferes interference')
+to_tsvector('finnish', 'Bodøhön taloihin maahan')
+to_tsvector('lithuanian', 'sesers seseris seserimis sesė')
+to_tsvector('danish', 'hoppe bygge kommer sidde')
 to_tsvector('english'::regconfig, 'cats')
 to_tsvector('pg_catalog.english', 'cats')
 

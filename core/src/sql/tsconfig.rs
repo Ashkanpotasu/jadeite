@@ -1,6 +1,6 @@
 //! Konfiguracje wyszukiwania pełnotekstowego (`regconfig`): `simple` i języki Snowball. Konfiguracja mówi, co zrobić
 //! z każdym rodzajem tokenu z parsera ([`super::tsparse`]): słowa idą przez słownik języka (stop-słowa + stemmer
-//! Snowball 3 z biblioteki `snowball_stemmers_rs` – te same algorytmy co w PostgreSQL 19), liczby, adresy i ścieżki – przez słownik `simple` (same małe litery),
+//! Snowball z biblioteki `snowball_stemmers_rs` – najnowszy Snowball, te same języki co PostgreSQL 19), liczby, adresy i ścieżki – przez słownik `simple` (same małe litery),
 //! a znaczniki, encje, odstępy i protokoły są pomijane. Tak samo jak w konfiguracjach wbudowanych w PostgreSQL.
 //!
 //! Listy stop-słów (`stop/*.stop`) pochodzą z projektu Snowball (licencja BSD) i są tymi samymi plikami, których
@@ -56,7 +56,7 @@ const STOP: [&str; 16] = [
     include_str!("stop/turkish.stop"),
 ];
 
-/// Konfiguracje językowe PostgreSQL 19 (stemmery Snowball 3) i numer listy stop-słów. PostgreSQL nie ma listy dla `polish` –
+/// Konfiguracje językowe PostgreSQL 19 (stemmery z najnowszego Snowball) i numer listy stop-słów. PostgreSQL nie ma listy dla `polish` –
 /// nasza jest własna (świadoma różnica, decyzja właściciela).
 const LANGS: [(&str, Algorithm, Option<usize>); 31] = [
     ("arabic", Algorithm::Arabic, None),
