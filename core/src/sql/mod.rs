@@ -88,6 +88,17 @@ pub struct IndexInfo {
     pub parts: Vec<IndexPart>,
     /// Warunek indeksu częściowego (tekst SQL).
     pub predicate: Option<String>,
+    /// Rodzaj indeksu (`USING ...`).
+    pub method: IndexMethod,
+}
+
+/// Rodzaj indeksu, jak `USING btree` / `USING gin` w `CREATE INDEX`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexMethod {
+    /// B+drzewo (domyślny; także klucz główny i UNIQUE).
+    BTree,
+    /// Indeks odwrócony GIN z klasą operatorów (`tsvector_ops`, `jsonb_ops`, `jsonb_path_ops`).
+    Gin { opclass: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +117,7 @@ pub(crate) fn indexes(p: &mut dyn PageRead) -> Result<Vec<IndexInfo>> {
         };
         if !t.primary_key.is_empty() {
             let parts = t.primary_key.iter().map(column).collect::<Result<_>>()?;
-            out.push(IndexInfo { table: t.name.clone(), name: t.pk_name.clone(), unique: true, primary: true, parts, predicate: None });
+            out.push(IndexInfo { table: t.name.clone(), name: t.pk_name.clone(), unique: true, primary: true, parts, predicate: None, method: IndexMethod::BTree });
         }
         for ix in &t.indexes {
             let parts = ix
@@ -118,7 +129,11 @@ pub(crate) fn indexes(p: &mut dyn PageRead) -> Result<Vec<IndexInfo>> {
                 })
                 .collect::<Result<_>>()?;
             let predicate = ix.predicate.as_ref().map(|e| e.text.clone());
-            out.push(IndexInfo { table: t.name.clone(), name: ix.name.clone(), unique: ix.unique, primary: false, parts, predicate });
+            let method = match ix.gin {
+                None => IndexMethod::BTree,
+                Some(ops) => IndexMethod::Gin { opclass: ops.name().into() },
+            };
+            out.push(IndexInfo { table: t.name.clone(), name: ix.name.clone(), unique: ix.unique, primary: false, parts, predicate, method });
         }
     }
     Ok(out)

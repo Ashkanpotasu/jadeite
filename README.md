@@ -6,7 +6,7 @@ w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; st
 Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika).
 
 ```bash
-cargo test --release                      # 141 testów (w tym setki symulowanych awarii)
+cargo test --release                      # 146 testów (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
 cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę natywną (cargo), testy JUnit i test Spring Boot
 ```
@@ -201,6 +201,8 @@ zgodności z wynikami prawdziwego serwera. Różnice w rzadkich przypadkach opis
 | SQL: `generate_series` | ~26 000 000 wierszy/s |
 | SQL: LATERAL `jsonb_array_elements_text` | ~11 600 000 elementów/s |
 | SQL: SELECT przez indeks na wyrażeniu `(body->>'email')` | ~180 000 |
+| SQL: `CREATE INDEX ... USING gin` na `tsvector` (100 tys. dokumentów po 10 słów) | ~250 000 dokumentów/s |
+| SQL: `v @@ 'słowo'` przez indeks GIN (~100 trafień na zapytanie) | ~9 700 zapytań/s |
 | JDBC (Java 25): INSERT w 1 transakcji / SELECT po kluczu głównym | ~980 000 / ~740 000 |
 
 ## Ograniczenia obecnej wersji

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::Shared;
 use super::ast::*;
 use super::catalog::{self, Sequence, Table};
-use super::codec::{encode_row, index_entries, part_values, row_key};
+use super::codec::{Entries, encode_row, index_entries, part_values, row_key};
 use super::ddl::{self, join_names};
 use super::expr::{Binder, Bound, Lookup, ScopeTable, Session, Ty, assign, eval, eval_bool};
 use super::foreign::Effects;
@@ -306,7 +306,7 @@ pub(super) fn checked_key(t: &Table, row: &[Value]) -> Result<Vec<u8>> {
     Ok(key)
 }
 
-pub(super) fn checked_entries(ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+pub(super) fn checked_entries(ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<Entries> {
     let entries = index_entries(ix, row, key)?;
     if let Some((k, _)) = entries.iter().find(|(k, _)| k.len() > MAX_KEY_SIZE) {
         let msg = format!("index row size {} exceeds maximum {MAX_KEY_SIZE} for index \"{}\"", k.len(), ix.name);

@@ -252,7 +252,8 @@ db.backup_with(path, BackupOptions { encryption: Encryption::Same | None | Passw
 db.checkpoint()       // WAL -> plik bazy; w trybie Normal także punkt trwałości
 db.close()            // checkpoint ze zwróceniem błędu; Drop robi to samo, ale ignoruje błąd
 db.check_integrity()  // -> TreeStats; odpowiednik PRAGMA integrity_check
-db.indexes() / r.indexes() / tx.indexes()  // -> Vec<IndexInfo>: klucze główne i indeksy (dla JDBC getIndexInfo)
+db.indexes() / r.indexes() / tx.indexes()  // -> Vec<IndexInfo>: klucze główne i indeksy (dla JDBC getIndexInfo);
+                                              // IndexInfo::method = IndexMethod::BTree | Gin { opclass } (decyzja właściciela, 8c2)
 ```
 Limity: `PAGE_SIZE = 4096`, `MAX_KEY_SIZE = 512`, `MAX_VALUE_SIZE = 1 GiB` (jak SQLite; decyzja
 właściciela, grudzień 2026). Pole długości to `u32`, więc limit można podnieść do 4 GiB bez zmiany formatu.
@@ -679,7 +680,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - GIN: tylko jedna część (wielokolumnowy → `0A000`), bez `fastupdate`, parametrów klas operatorów i `gin_pending_list_limit`; `OR` między
   osobnymi członami WHERE nie używa indeksu (`v @@ 'a' OR v @@ 'b'`; `v @@ 'a | b'` – tak); `j <@ stała` bez indeksu (jak w PostgreSQL);
   wpis na parę (term, wiersz) – indeks większy niż w PostgreSQL (tam skompresowane listy wierszy); klucze wierszy z indeksu zbierane
-  w pamięci przed odczytem pierwszego wiersza (`LIMIT` nie przerywa zbierania); `IndexInfo` nie mówi, że indeks jest GIN.
+  w pamięci przed odczytem pierwszego wiersza (`LIMIT` nie przerywa zbierania). JDBC `getIndexInfo` nie odróżnia GIN (kolumna `TYPE` =
+  `tableIndexOther` jak w pgjdbc; protokół bez zmian), API Rusta tak (`IndexInfo::method`).
 - Pełny tekst (8c1):   `tsvector_to_array` i innych funkcji z tablicami (`0A000`, wpisane w `fts.differences`), `CREATE TEXT SEARCH CONFIGURATION`/słowników,
   `ts_stat`, `ts_rewrite`, `ts_debug`, `ts_lexize`, `ts_parse`; domyślna konfiguracja (`default_text_search_config`) to zawsze `english`.
   Litery spoza ASCII rozpoznajemy wg Unicode (Rust), PostgreSQL – wg locale bazy, więc w rzadkich znakach podział może się różnić.
@@ -920,6 +922,19 @@ Dwudziesta druga sesja – 8c1, pełny tekst (mediana z 5, na przemian z 9e/8c):
 UPDATE −31%, GROUP BY −10% w każdym przebiegu – ale te same pętle w osobnym programie (1 mln INSERT, 2 mln UPDATE, na przemian po 3 razy)
 dają obie wersje równe (±3%, raz jedna, raz druga szybsza). To skok między kompilacjami (por. sesja 19), nie kod. Gałąź operatorów
 bitowych i tak wydzielona z `binary` do `bitwise` (`#[inline(never)]`) – INSERT/UPDATE wiążą wyrażenia przy każdym wykonaniu.
+
+Dwudziesta trzecia sesja – 8c2, GIN (mediana z 5, na przemian z 8c1): klucz–wartość i SQL bez zmian (−1,4…+1,8%) poza znanymi skokami
+„64 KiB” (do −30% przy nietkniętej ścieżce) i SQL INSERT −13%, UPDATE −26%, INSERT z UNIQUE −10%. Osobny program (1 mln INSERT, 1 mln UPDATE,
+0,5 mln INSERT z UNIQUE, na przemian po 5): INSERT i UPDATE równe, INSERT z UNIQUE −8% w każdej parze – `index_entries` zwracało `Vec`
+(alokacja na każdy wpis zwykłego indeksu). Po `codec::Entries` (`Option` dla B+drzewa + `Vec` dla GIN) −3% (949 → 919 tys./s, w szumie).
+Tabela 100 tys. dokumentów `tsvector` po 10 słów ze słownika 10 tys. (każde słowo w ~100 dokumentach):
+
+| Operacja SQL | 8c2 |
+|---|---|
+| `CREATE INDEX ... USING gin` (dokumenty/s) | ~250 000 |
+| `v @@ 'słowo'` przez GIN, ~100 trafień (zapytania/s) | ~9 700 |
+| `v @@ 'a & b'` przez GIN (zapytania/s) | ~47 000 |
+| INSERT z indeksem GIN, 4 słowa (1 tx) | ~72 000 |
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

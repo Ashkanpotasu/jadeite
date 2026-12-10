@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use jadeite::{DataType, Db, Error, IndexInfo, IndexPart, Options, SyncMode, Value};
+use jadeite::{DataType, Db, Error, IndexInfo, IndexMethod, IndexPart, Options, SyncMode, Value};
 
 struct TempDb {
     path: PathBuf,
@@ -2825,6 +2825,9 @@ fn indexes_are_listed_with_parts_and_predicates() {
         "CREATE TABLE a (id INT PRIMARY KEY, e TEXT UNIQUE, n INT)",
         "CREATE INDEX a_lower ON a (lower(e), n) WHERE n > 0",
         "CREATE TABLE b (x INT)",
+        "CREATE TABLE g (id INT PRIMARY KEY, v TSVECTOR, j JSONB)",
+        "CREATE INDEX g_v ON g USING gin (v)",
+        "CREATE INDEX g_j ON g USING gin ((j->'o') jsonb_path_ops) WHERE id > 0",
     ]);
     let col = |c: &str| IndexPart::Column(c.into());
     let info = |name: &str, unique, primary, parts, predicate: Option<&str>| IndexInfo {
@@ -2834,20 +2837,34 @@ fn indexes_are_listed_with_parts_and_predicates() {
         primary,
         parts,
         predicate: predicate.map(Into::into),
+        method: IndexMethod::BTree,
     };
     let expected = vec![
         info("a_pkey", true, true, vec![col("id")], None),
         info("a_e_key", true, false, vec![col("e")], None),
         info("a_lower", false, false, vec![IndexPart::Expression("lower(e)".into()), col("n")], Some("n > 0")),
     ];
+    let gin = |name: &str, part, predicate: Option<&str>, opclass: &str| IndexInfo {
+        table: "g".into(),
+        name: name.into(),
+        unique: false,
+        primary: false,
+        parts: vec![part],
+        predicate: predicate.map(Into::into),
+        method: IndexMethod::Gin { opclass: opclass.into() },
+    };
+    let mut expected = expected;
+    expected.push(IndexInfo { table: "g".into(), ..info("g_pkey", true, true, vec![col("id")], None) });
+    expected.push(gin("g_v", col("v"), None, "tsvector_ops"));
+    expected.push(gin("g_j", IndexPart::Expression("j->'o'".into()), Some("id > 0"), "jsonb_path_ops"));
     assert_eq!(db.indexes().unwrap(), expected);
     assert_eq!(db.read().indexes().unwrap(), expected);
 
     // transakcja widzi własne zmiany schematu, inni – dopiero po commit
     let mut tx = db.begin().unwrap();
     tx.execute("CREATE INDEX b_x ON b (x)", &[]).unwrap();
-    assert_eq!(tx.indexes().unwrap().len(), 4);
-    assert_eq!(db.indexes().unwrap().len(), 3);
+    assert_eq!(tx.indexes().unwrap().len(), 7);
+    assert_eq!(db.indexes().unwrap().len(), 6);
     tx.rollback();
     assert_eq!(db.indexes().unwrap(), expected);
 }
