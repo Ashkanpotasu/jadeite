@@ -3411,3 +3411,125 @@ fn vector_format_15_file_still_works() {
     assert_eq!(show(&db, "SELECT count(*) FROM vkey WHERE b < B'1'"), "1");
     db.check_integrity().unwrap();
 }
+
+/// Sesja i `SET` (8d2a): zasięg jak w PostgreSQL – sesja, transakcja (`SET LOCAL`), rollback przywraca.
+#[test]
+fn session_settings_like_postgres() {
+    let db = TempDb::new();
+    let s = db.session();
+    let get = |s: &jadeite::Session, name: &str| -> String {
+        let mut rows = s.query(&format!("SHOW {name}"), &[]).unwrap();
+        assert_eq!(rows.columns()[0].name, name.to_lowercase());
+        rows.next().unwrap().unwrap()[0].to_string()
+    };
+    assert_eq!(get(&s, "hnsw.ef_search"), "40");
+    assert_eq!(get(&s, "hnsw.iterative_scan"), "off");
+    assert_eq!(get(&s, "hnsw.max_scan_tuples"), "20000");
+    assert_eq!(get(&s, "HNSW.scan_mem_multiplier"), "1");
+
+    // SET w sesji, różne zapisy wartości
+    s.execute("SET hnsw.ef_search = 100", &[]).unwrap();
+    s.execute("set session hnsw.iterative_scan to 'relaxed_order'", &[]).unwrap();
+    s.execute("SET hnsw.scan_mem_multiplier TO 2.5", &[]).unwrap();
+    assert_eq!(get(&s, "hnsw.ef_search"), "100");
+    assert_eq!(get(&s, "hnsw.iterative_scan"), "relaxed_order");
+    assert_eq!(get(&s, "hnsw.scan_mem_multiplier"), "2.5");
+    // druga sesja ma własne ustawienia, klon – wspólne
+    assert_eq!(get(&db.session(), "hnsw.ef_search"), "40");
+    assert_eq!(get(&s.clone(), "hnsw.ef_search"), "100");
+
+    // SET LOCAL poza transakcją nic nie zmienia
+    s.execute("SET LOCAL hnsw.ef_search = 7", &[]).unwrap();
+    assert_eq!(get(&s, "hnsw.ef_search"), "100");
+
+    // SET LOCAL do końca transakcji, SET zostaje po commit
+    let mut tx = s.begin().unwrap();
+    tx.execute("SET LOCAL hnsw.ef_search = 200", &[]).unwrap();
+    tx.execute("SET hnsw.max_scan_tuples = 5", &[]).unwrap();
+    assert_eq!(tx.query("SHOW hnsw.ef_search", &[]).unwrap().next().unwrap().unwrap()[0], Value::Text("200".into()));
+    assert_eq!(get(&s, "hnsw.ef_search"), "200"); // sesja widzi blok transakcji
+    tx.commit().unwrap();
+    assert_eq!(get(&s, "hnsw.ef_search"), "100");
+    assert_eq!(get(&s, "hnsw.max_scan_tuples"), "5");
+
+    // SET po SET LOCAL wygrywa i zostaje; SET LOCAL po SET znika
+    let mut tx = s.begin().unwrap();
+    tx.execute("SET LOCAL hnsw.ef_search = 1", &[]).unwrap();
+    tx.execute("SET hnsw.ef_search = 2", &[]).unwrap();
+    tx.execute("SET hnsw.max_scan_tuples = 6", &[]).unwrap();
+    tx.execute("SET LOCAL hnsw.max_scan_tuples = 7", &[]).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(get(&s, "hnsw.ef_search"), "2");
+    assert_eq!(get(&s, "hnsw.max_scan_tuples"), "6");
+
+    // rollback (także porzucenie i błąd) przywraca stan sprzed transakcji
+    let mut tx = s.begin().unwrap();
+    tx.execute("SET hnsw.ef_search = 300", &[]).unwrap();
+    tx.rollback();
+    assert_eq!(get(&s, "hnsw.ef_search"), "2");
+    let mut tx = s.begin().unwrap();
+    tx.execute("RESET ALL", &[]).unwrap();
+    assert_eq!(code_of(tx.execute("SET hnsw.ef_search = 0", &[])), "22023");
+    assert!(matches!(tx.commit(), Err(Error::TransactionAborted)));
+    assert_eq!(get(&s, "hnsw.ef_search"), "2");
+
+    // RESET
+    s.execute("RESET hnsw.ef_search", &[]).unwrap();
+    assert_eq!(get(&s, "hnsw.ef_search"), "40");
+    s.execute("SET hnsw.ef_search = DEFAULT", &[]).unwrap();
+    s.execute("RESET ALL", &[]).unwrap();
+    assert_eq!(get(&s, "hnsw.max_scan_tuples"), "20000");
+    assert_eq!(get(&s, "hnsw.iterative_scan"), "off");
+
+    // błędy jak w PostgreSQL; błąd nic nie zmienia
+    s.execute("SET hnsw.ef_search = 50", &[]).unwrap();
+    let e = sql_error(s.execute("SET hnsw.ef_search = 1001", &[]));
+    assert_eq!((e.code, e.message.as_str()), ("22023", "1001 is outside the valid range for parameter \"hnsw.ef_search\" (1 .. 1000)"));
+    assert_eq!(code_of(s.execute("SET hnsw.iterative_scan = on", &[])), "22023");
+    assert_eq!(code_of(s.execute("SET hnsw.ef_search = 1, 2", &[])), "22023");
+    let e = sql_error(s.execute("SET hnsw.nope = 1", &[]));
+    assert_eq!((e.code, e.detail.as_deref()), ("42602", Some("\"hnsw\" is a reserved prefix.")));
+    assert_eq!(code_of(s.execute("SET search_path = public", &[])), "0A000");
+    assert_eq!(code_of(s.execute("SET TIME ZONE 'UTC'", &[])), "0A000");
+    assert_eq!(code_of(s.execute("SHOW ALL", &[])), "0A000");
+    assert_eq!(code_of(s.execute("SHOW hnsw.ef_search", &[])), "0100E"); // wiersze przez execute
+    assert!(s.query("SET hnsw.ef_search = 3", &[]).is_err());
+    assert_eq!(get(&s, "hnsw.ef_search"), "50");
+
+    // bez sesji: SET → czytelny błąd, SHOW daje wartości domyślne
+    let e = sql_error(db.execute("SET hnsw.ef_search = 10", &[]));
+    assert_eq!(e.code, "0A000");
+    assert!(e.message.contains("Db::session()"), "{}", e.message);
+    assert_eq!(show(&db, "SHOW hnsw.ef_search"), "40");
+    assert_eq!(show(&db, "show hnsw.ef_search"), "40");
+    // transakcja bez sesji: tylko SET LOCAL
+    let mut tx = db.begin().unwrap();
+    tx.execute("SET LOCAL hnsw.ef_search = 11", &[]).unwrap();
+    assert_eq!(tx.query("SHOW hnsw.ef_search", &[]).unwrap().next().unwrap().unwrap()[0], Value::Text("11".into()));
+    assert_eq!(code_of(tx.execute("SET hnsw.ef_search = 12", &[])), "0A000");
+    drop(tx);
+    // transakcja czytająca z sesji widzi jej ustawienia
+    assert_eq!(s.read().query("SHOW hnsw.ef_search", &[]).unwrap().next().unwrap().unwrap()[0], Value::Text("50".into()));
+    assert!(s.read().query("SET hnsw.ef_search = 3", &[]).is_err());
+
+    // describe: SET/SHOW nie wymagają pisarza
+    let info = db.describe("SET hnsw.ef_search = 5").unwrap();
+    assert!(info.session && !info.writes && !info.returns_rows);
+    let info = db.describe("SHOW hnsw.ef_search").unwrap();
+    assert!(info.session && !info.writes && info.returns_rows);
+    assert!(!db.describe("SELECT 1").unwrap().session);
+
+    // zwykły SQL przez sesję
+    s.execute("CREATE TABLE t (id INT PRIMARY KEY)", &[]).unwrap();
+    let mut tx = s.begin().unwrap();
+    tx.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(s.query("SELECT count(*) FROM t", &[]).unwrap().next().unwrap().unwrap()[0], Value::BigInt(1));
+}
+
+fn code_of<T: std::fmt::Debug>(r: Result<T, Error>) -> String {
+    match r {
+        Ok(v) => format!("ok {v:?}"),
+        Err(e) => e.sqlstate().into(),
+    }
+}

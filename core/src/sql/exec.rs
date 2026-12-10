@@ -76,7 +76,7 @@ enum State<'a> {
 }
 
 impl<'a> Rows<'a> {
-    fn ready(columns: Arc<[ColumnInfo]>, rows: Vec<Vec<Value>>) -> Rows<'a> {
+    pub(crate) fn ready(columns: Arc<[ColumnInfo]>, rows: Vec<Vec<Value>>) -> Rows<'a> {
         let rows: Vec<Row> = rows.into_iter().map(|values| Row { columns: columns.clone(), values }).collect();
         Rows { columns, state: State::Ready(rows.into_iter()) }
     }
@@ -118,6 +118,9 @@ pub(crate) struct Env<'a> {
     pub now: &'a OnceCell<i64>,
     /// Transakcja zmieniła schemat, więc nie może używać wspólnej pamięci opisów.
     pub private: bool,
+    /// Ustawienia sesji (`SET`) obowiązujące w tej instrukcji.
+    #[allow(dead_code)] // czyta je wyszukiwanie w indeksie HNSW (8d2b)
+    pub settings: &'a super::settings::Settings,
 }
 
 impl Env<'_> {
@@ -231,6 +234,7 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::Update(u) => return update(w, env, u),
         Statement::Delete { table, filter, returning } => return delete(w, env, table, filter.as_ref(), returning),
         Statement::Explain(s) => return Ok(Outcome { count: 0, rows: Some(explain(Source::Borrowed(w), env, s)?) }),
+        Statement::Set { .. } | Statement::Reset { .. } | Statement::Show { .. } => return Err(super::settings::no_session()),
         Statement::Select(s) => {
             let (rows, used) = select(Source::Borrowed(w), env, p, s, true)?;
             let rows = rows.into_ready()?;

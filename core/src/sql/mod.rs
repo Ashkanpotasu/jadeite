@@ -28,6 +28,7 @@ mod parser;
 mod plan;
 mod run;
 mod sets;
+mod settings;
 mod system;
 mod tsearch;
 mod tsconfig;
@@ -48,6 +49,8 @@ pub use interval::{Interval, IntervalFields};
 pub use json::{Json, Jsonb};
 pub use numeric::Numeric;
 pub use bits::BitString;
+pub use settings::SessionHandle;
+pub(crate) use settings::Settings;
 pub use tsearch::{TsQuery, TsVector};
 pub use vector::{HalfVec, SparseVec, Vector};
 pub use types::{DataType, Value};
@@ -78,6 +81,8 @@ pub struct StatementInfo {
     pub writes: bool,
     /// SELECT z blokadą wierszy (`FOR UPDATE`, `FOR SHARE`...).
     pub lock: Option<RowLock>,
+    /// `SET`, `RESET` albo `SHOW`: ustawienia sesji ([`Db::session`](crate::Db::session)), bez transakcji.
+    pub session: bool,
 }
 
 /// Opis indeksu ([`Db::indexes`](crate::Db::indexes)) – dla `DatabaseMetaData.getIndexInfo` w sterowniku JDBC.
@@ -163,14 +168,34 @@ pub struct RowLock {
 pub(crate) struct Prepared(Arc<parser::Parsed>);
 
 impl Prepared {
+    /// Czy instrukcja tylko czyta i zwraca wiersze (SELECT, EXPLAIN, SHOW).
     pub fn is_select(&self) -> bool {
-        matches!(self.0.stmt, ast::Statement::Select(_) | ast::Statement::Explain(_))
+        matches!(self.0.stmt, ast::Statement::Select(_) | ast::Statement::Explain(_) | ast::Statement::Show { .. })
+    }
+
+    /// `SET`, `RESET` albo `SHOW`: zmienia lub czyta ustawienia sesji, bez dotykania bazy.
+    pub fn is_session_command(&self) -> bool {
+        matches!(self.0.stmt, ast::Statement::Set { .. } | ast::Statement::Reset { .. } | ast::Statement::Show { .. })
+    }
+
+    /// Wykonuje `SET`/`RESET`/`SHOW` – patrz [`settings::command`].
+    pub fn session_command(
+        &self,
+        session: Option<&mut Settings>,
+        local: Option<&mut Option<Settings>>,
+    ) -> Result<Option<Rows<'static>>> {
+        settings::command(&self.0.stmt, session, local)
+    }
+
+    /// `SET`/`RESET`/`SHOW` w sesji o uchwycie `handle`.
+    pub fn session_command_in(&self, handle: &SessionHandle) -> Result<Option<Rows<'static>>> {
+        handle.command(&self.0.stmt)
     }
 
     /// Czy instrukcja zwraca wiersze (SELECT albo zmiana z RETURNING).
     pub fn returns_rows(&self) -> bool {
         match &self.0.stmt {
-            ast::Statement::Select(_) | ast::Statement::Explain(_) => true,
+            ast::Statement::Select(_) | ast::Statement::Explain(_) | ast::Statement::Show { .. } => true,
             ast::Statement::Insert(i) => !i.returning.is_empty(),
             ast::Statement::Update(u) => !u.returning.is_empty(),
             ast::Statement::Delete { returning, .. } => !returning.is_empty(),
@@ -180,7 +205,7 @@ impl Prepared {
 
     /// Czy instrukcja wymaga transakcji piszącej (także SELECT z `nextval` albo `FOR UPDATE`).
     pub fn writes(&self) -> bool {
-        !self.is_select() || self.0.sequences || self.lock().is_some()
+        !self.is_select() && !self.is_session_command() || self.0.sequences || self.lock().is_some()
     }
 
     /// Blokada wierszy; `EXPLAIN` niczego nie blokuje (jak w PostgreSQL bez `ANALYZE`).
@@ -196,7 +221,8 @@ impl Shared {
     /// Opis instrukcji bez wykonywania (dla sterownika JDBC: czy otworzyć transakcję piszącą).
     pub fn describe(&self, sql: &str) -> Result<StatementInfo> {
         let p = Prepared(self.parse(sql)?);
-        Ok(StatementInfo { params: p.0.params, returns_rows: p.returns_rows(), writes: p.writes(), lock: p.lock() })
+        let session = p.is_session_command();
+        Ok(StatementInfo { params: p.0.params, returns_rows: p.returns_rows(), writes: p.writes(), lock: p.lock(), session })
     }
 
     pub fn prepare(&self, sql: &str, params: &[Value]) -> Result<Prepared> {
@@ -227,9 +253,17 @@ impl Shared {
     }
 
     /// SELECT bez zmian w bazie (na snapshocie).
-    pub fn query<'a>(&self, source: Source<'a>, p: &Prepared, sql: &str, params: &[Value], started: Option<i64>) -> Result<Rows<'a>> {
+    pub fn query<'a>(
+        &self,
+        source: Source<'a>,
+        p: &Prepared,
+        sql: &str,
+        params: &[Value],
+        started: Option<i64>,
+        settings: &Settings,
+    ) -> Result<Rows<'a>> {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
-        let env = exec::Env { shared: self, params, now: &clock, private: false };
+        let env = exec::Env { shared: self, params, now: &clock, private: false, settings };
         if let Some(l) = p.lock() {
             let msg = format!("cannot execute SELECT {} in a read-only transaction", l.clause);
             return Err(sql_err("25006", msg));
@@ -252,9 +286,10 @@ impl Shared {
         sql: &str,
         params: &[Value],
         started: Option<i64>,
+        settings: &Settings,
     ) -> Result<(u64, Option<Rows<'static>>)> {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
-        let env = exec::Env { shared: self, params, now: &clock, private: w.schema_changed() };
+        let env = exec::Env { shared: self, params, now: &clock, private: w.schema_changed(), settings };
         let out = exec::execute(w, env, &p.0).map_err(|e| e.with_char_position(sql))?;
         Ok((out.count, out.rows))
     }

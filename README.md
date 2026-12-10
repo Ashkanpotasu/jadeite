@@ -6,7 +6,7 @@ w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; st
 Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika).
 
 ```bash
-cargo test --release                      # 150 testów (w tym setki symulowanych awarii)
+cargo test --release                      # 152 testy (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
 cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę natywną (cargo), testy JUnit i test Spring Boot
 ```
@@ -79,6 +79,11 @@ for row in db.query("SELECT name FROM users WHERE id = $1", &[1.into()])? {
 let mut tx = db.begin()?;                // kilka instrukcji: wszystko albo nic
 tx.execute("UPDATE users SET name = 'Ola' WHERE id = 1", &[])?;
 tx.commit()?;
+
+// sesja: jak połączenie z PostgreSQL – pamięta ustawienia `SET` (każde połączenie JDBC ma własną)
+let s = db.session();
+s.execute("SET hnsw.ef_search = 100", &[])?;  // do końca sesji; `SET LOCAL` – do końca transakcji
+let mut tx = s.begin()?;                       // rollback cofa też `SET` z tej transakcji
 ```
 
 ## Przykład: klucz–wartość
@@ -166,6 +171,7 @@ na razie wyszukiwanie najbliższych czyta całą tabelę.
 | Format pliku | strony 4 KiB, nagłówek z magic/wersją, lista wolnych stron; węzły jako strony slotowe (wyszukiwanie binarne, zmiany w miejscu) |
 | Integralność | CRC32C (sprzętowe) na każdej stronie, zasiane numerem strony – wykrywa też zapis pod zły adres |
 | SQL | `CREATE/DROP TABLE`, `INSERT`, `SELECT` (`WHERE`, `ORDER BY`, `LIMIT`, `OFFSET`, `FETCH`), `UPDATE`, `DELETE`, `RETURNING`; `GROUP BY`, `HAVING`, `DISTINCT`, agregaty; `JOIN` (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `USING`); podzapytania (`IN`, `EXISTS`, `ANY`/`ALL`, w `FROM`, zależne od wiersza); `CASE`; `INSERT ... SELECT`; `WITH` (także `RECURSIVE`); `UNION`, `INTERSECT`, `EXCEPT`, `VALUES`; funkcje okna (`row_number`, `rank`, `lag`, `sum(...) OVER` itd., ramki `ROWS`); `EXPLAIN SELECT`; `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`; `IDENTITY`, sekwencje; `CREATE [UNIQUE] INDEX`, także na wyrażeniach (`lower(email)`, `(body->>'email')`) i częściowe (`WHERE deleted_at IS NULL`); indeksy GIN (`USING gin`) dla `tsvector` i `jsonb`; klucze obce (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`); `ALTER TABLE`, `ALTER SEQUENCE`; `SELECT ... FOR UPDATE` (`NOWAIT`, `OF`...); `information_schema`; parametry `$1`; kody błędów SQLState jak w PostgreSQL |
+| Sesja | `db.session()` (w JDBC: każde połączenie) pamięta ustawienia: `SET` (do końca sesji, rollback cofa), `SET LOCAL` (do końca transakcji), `RESET`, `RESET ALL`, `SHOW`; parametry wyszukiwania wektorowego jak w pgvector: `hnsw.ef_search`, `hnsw.iterative_scan`, `hnsw.max_scan_tuples`, `hnsw.scan_mem_multiplier` (zakresy i komunikaty błędów jak w PostgreSQL); `SET` przez `Db::execute` bez sesji → `0A000` |
 | Typy SQL | `SMALLINT`, `INTEGER`, `BIGINT`, `NUMERIC(p,s)`, `REAL`, `DOUBLE PRECISION`, `CHAR(n)`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL` (z polami i precyzją, np. `INTERVAL DAY TO SECOND(3)`), `UUID`, `BOOLEAN`, `TEXT`, `VARCHAR(n)`, `BYTEA`, `JSON`, `JSONB`, `TSVECTOR`, `TSQUERY`, `VECTOR(n)`, `HALFVEC(n)`, `SPARSEVEC(n)`, `BIT(n)`, `BIT VARYING(n)` |
 | JSON | jak w PostgreSQL: `jsonb` (postać binarna, klucze posortowane, kolejność i równość – także w kluczu głównym, `UNIQUE` i indeksie) i `json` (sprawdzony tekst); operatory `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?\|`, `?&`, `\|\|`, `-`, `#-`; funkcje `to_jsonb`, `jsonb_build_object/array`, `jsonb_set`, `jsonb_insert`, `jsonb_typeof`, `jsonb_array_length`, `jsonb_strip_nulls`, `jsonb_pretty`, `jsonb_extract_path(_text)` (i odpowiedniki `json_*`), agregaty `jsonb_agg`, `jsonb_object_agg`; indeks GIN (`jsonb_ops` dla `@>`, `?`, `?\|`, `?&`; `jsonb_path_ops` – mniejszy, tylko `@>`); te same komunikaty i kody błędów co PostgreSQL |
 | Funkcje skalarne | jak w PostgreSQL (te same typy wyników i kody błędów): tekst – `substring`/`substr`, `position`/`strpos`, `trim` (`BOTH`/`LEADING`/`TRAILING`), `btrim`/`ltrim`/`rtrim`, `left`, `right`, `lpad`, `rpad`, `repeat`, `reverse`, `replace`, `initcap`, `concat`, `concat_ws`, `split_part`, `starts_with`, `overlay`, `chr`, `ascii`, `octet_length`, `bit_length` (oraz wcześniejsze `upper`, `lower`, `length`, `coalesce`, `nullif`...); liczby – `ceil`, `floor`, `trunc`, `round`, `sign`, `mod`, `power`, `sqrt`, `cbrt`, `exp`, `ln`, `log`, `pi`, funkcje trygonometryczne, `random`, `greatest`, `least`; daty – `extract`, `date_part`, `date_trunc`, `localtime`, `age`, `justify_days`/`justify_hours`/`justify_interval`, `make_interval`; działania na datach jak w PostgreSQL (`now() - interval '1 day'`, `timestamp - timestamp`, `interval * 2`, `sum`/`avg` interwałów) |
@@ -237,7 +243,8 @@ na razie wyszukiwanie najbliższych czyta całą tabelę.
 - JDBC: brak savepointów, `CallableStatement`, `ParameterMetaData`, `getBlob`/`getClob` (są `getBytes`/`getString`), wyników
   przewijanych i modyfikowalnych, `Statement.cancel` i limitu czasu zapytania, sekwencji `{fn ...}`; brak bazy w pamięci (`jdbc:jadeite:mem:`).
 - Liquibase: brak zmian wymagających widoków, procedur i wyzwalaczy (Jadeite ich nie ma); `diff` i `generateChangelog` nie są testowane.
-- Hibernate: brak tablic i `SET`. Każda z tych rzeczy daje błąd `0A000`, po którym HikariCP zamyka połączenie (tak samo przy PostgreSQL).
+- `SET`: tylko parametry `hnsw.*`; inne (`search_path`, `TIME ZONE`, `TRANSACTION`...) i `SHOW ALL` dają `0A000`.
+- Hibernate: brak tablic – daje błąd `0A000`, po którym HikariCP zamyka połączenie (tak samo przy PostgreSQL).
 - `SELECT ... FOR UPDATE` (także `FOR SHARE`, `OF`, `NOWAIT`, `SKIP LOCKED`) blokuje całą bazę do końca transakcji, a nie pojedyncze
   wiersze – naraz pisze jedna transakcja. Wyniki są takie jak w PostgreSQL (nikt nie zmieni wczytanych wierszy przed `commit`), ale dwie
   transakcje blokujące różne wiersze czekają na siebie, a `SKIP LOCKED` czeka zamiast pomijać.
@@ -263,7 +270,7 @@ na razie wyszukiwanie najbliższych czyta całą tabelę.
 5. ✅ Parser SQL, katalog, executor, klucze obce, `ALTER TABLE`, `information_schema`
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
 7. ✅ Szyfrowanie, kompresja dużych wartości
-8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅, indeksy na wyrażeniach i częściowe ✅), wyszukiwanie pełnotekstowe (typy, funkcje, ranking ✅; indeks GIN ✅), wektorowe (typy, operatory, funkcje ✅; indeks HNSW), PITR
+8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅, indeksy na wyrażeniach i częściowe ✅), wyszukiwanie pełnotekstowe (typy, funkcje, ranking ✅; indeks GIN ✅), wektorowe (typy, operatory, funkcje ✅; sesja i `SET` ✅; indeks HNSW), PITR
 9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, Liquibase ✅, `INTERVAL` ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions – przygotowane, czeka na pierwsze wydanie)
 
 ## Licencja

@@ -1,0 +1,325 @@
+//! Ustawienia sesji zmieniane przez `SET` (8d2): parametry wyszukiwania w indeksie HNSW jak w pgvector.
+//! Nazwy, wartości domyślne, zakresy i komunikaty błędów jak w PostgreSQL z pgvector.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use super::ast::Statement;
+use super::exec::{ColumnInfo, Rows};
+use super::types::{DataType, Value};
+use crate::error::{Error, Result, sql_err};
+
+/// Wartości parametrów jednej sesji (albo transakcji – `SET LOCAL`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Settings {
+    /// `hnsw.ef_search`: ilu kandydatów trzyma wyszukiwanie w grafie (więcej = dokładniej i wolniej).
+    pub(crate) ef_search: i32,
+    pub(crate) iterative_scan: IterativeScan,
+    /// `hnsw.max_scan_tuples`: ile wierszy najwyżej przejrzy skan iteracyjny.
+    pub(crate) max_scan_tuples: i32,
+    /// `hnsw.scan_mem_multiplier`: limit pamięci skanu iteracyjnego (wielokrotność podstawowego).
+    pub(crate) scan_mem_multiplier: f64,
+}
+
+/// `hnsw.iterative_scan`: czy szukać dalej, gdy WHERE odrzuci część znalezionych wierszy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IterativeScan {
+    Off,
+    /// Wyniki mogą przyjść nie całkiem po kolei.
+    RelaxedOrder,
+    /// Wyniki ściśle po kolei odległości.
+    StrictOrder,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings { ef_search: 40, iterative_scan: IterativeScan::Off, max_scan_tuples: 20_000, scan_mem_multiplier: 1.0 }
+    }
+}
+
+/// Parametry, które znamy (nazwy małymi literami, jak w PostgreSQL wielkość liter nie ma znaczenia).
+const NAMES: [&str; 4] = ["hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier"];
+
+/// Nazwa znanego parametru albo błąd jak w PostgreSQL.
+pub(crate) fn lookup(name: &str) -> Result<&'static str> {
+    let lower = name.to_lowercase();
+    if let Some(n) = NAMES.iter().find(|n| **n == lower) {
+        return Ok(n);
+    }
+    // pgvector rezerwuje przedrostek `hnsw` (MarkGUCPrefixReserved)
+    if lower.starts_with("hnsw.") {
+        let mut e = sql_err("42602", format!("invalid configuration parameter name \"{name}\""));
+        if let Error::Sql(s) = &mut e {
+            s.detail = Some("\"hnsw\" is a reserved prefix.".into());
+        }
+        return Err(e);
+    }
+    Err(sql_err("0A000", format!("configuration parameter \"{name}\" is not supported")))
+}
+
+fn invalid(name: &str, value: &str) -> Error {
+    sql_err("22023", format!("invalid value for parameter \"{name}\": \"{value}\""))
+}
+
+/// Liczba całkowita jak `strtol` z podstawą 0: `0x..` szesnastkowo, `0..` ósemkowo.
+fn strtol(t: &str) -> Option<i64> {
+    let (neg, digits) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let (radix, digits) = match digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+        Some(hex) => (16, hex),
+        None if digits.len() > 1 && digits.starts_with('0') => (8, &digits[1..]),
+        None => (10, digits),
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    let v = i64::from_str_radix(digits, radix).ok()?;
+    Some(if neg { -v } else { v })
+}
+
+/// Liczba całkowita jak `parse_int` w PostgreSQL: także z ułamkiem (zaokrąglenie do parzystej).
+fn int(name: &str, value: &str, min: i32, max: i32) -> Result<i32> {
+    let t = value.trim();
+    let v = match strtol(t) {
+        Some(v) => v,
+        None => match t.parse::<f64>() {
+            Ok(f) if f.is_finite() && !t.contains(char::is_alphabetic) => f.round_ties_even().clamp(i64::MIN as f64, i64::MAX as f64) as i64,
+            _ => return Err(invalid(name, value)),
+        },
+    };
+    if v < i64::from(min) || v > i64::from(max) {
+        return Err(sql_err("22023", format!("{v} is outside the valid range for parameter \"{name}\" ({min} .. {max})")));
+    }
+    Ok(v as i32)
+}
+
+fn real(name: &str, value: &str, min: f64, max: f64) -> Result<f64> {
+    let t = value.trim();
+    let v: f64 = match t.parse() {
+        Ok(v) if !t.contains(char::is_alphabetic) || t.contains(['e', 'E']) => v,
+        _ => return Err(invalid(name, value)),
+    };
+    if !(min..=max).contains(&v) {
+        return Err(sql_err("22023", format!("{v} is outside the valid range for parameter \"{name}\" ({min} .. {max})")));
+    }
+    Ok(v)
+}
+
+impl Settings {
+    /// Wartość parametru jako tekst (`SHOW`).
+    pub(crate) fn show(&self, name: &str) -> Result<String> {
+        Ok(match lookup(name)? {
+            "hnsw.ef_search" => self.ef_search.to_string(),
+            "hnsw.iterative_scan" => match self.iterative_scan {
+                IterativeScan::Off => "off",
+                IterativeScan::RelaxedOrder => "relaxed_order",
+                IterativeScan::StrictOrder => "strict_order",
+            }
+            .into(),
+            "hnsw.max_scan_tuples" => self.max_scan_tuples.to_string(),
+            _ => self.scan_mem_multiplier.to_string(),
+        })
+    }
+
+    /// `SET nazwa = wartości` (pusta lista = `DEFAULT`). Przy błędzie nic się nie zmienia.
+    pub(crate) fn set(&mut self, name: &str, values: &[String]) -> Result<()> {
+        let key = lookup(name)?;
+        let default = Settings::default();
+        let value = match values {
+            [] => None,
+            [v] => Some(v.as_str()),
+            _ => return Err(sql_err("22023", format!("SET {key} takes only one argument"))),
+        };
+        match key {
+            "hnsw.ef_search" => self.ef_search = value.map_or(Ok(default.ef_search), |v| int(key, v, 1, 1000))?,
+            "hnsw.max_scan_tuples" => {
+                self.max_scan_tuples = value.map_or(Ok(default.max_scan_tuples), |v| int(key, v, 1, i32::MAX))?;
+            }
+            "hnsw.iterative_scan" => {
+                self.iterative_scan = match value.map(|v| v.trim().to_lowercase()).as_deref() {
+                    None => default.iterative_scan,
+                    Some("off") => IterativeScan::Off,
+                    Some("relaxed_order") => IterativeScan::RelaxedOrder,
+                    Some("strict_order") => IterativeScan::StrictOrder,
+                    Some(_) => {
+                        let mut e = invalid(key, value.unwrap_or_default());
+                        if let Error::Sql(s) = &mut e {
+                            s.detail = Some("Available values: off, relaxed_order, strict_order.".into());
+                        }
+                        return Err(e);
+                    }
+                };
+            }
+            _ => self.scan_mem_multiplier = value.map_or(Ok(default.scan_mem_multiplier), |v| real(key, v, 1.0, 1000.0))?,
+        }
+        Ok(())
+    }
+
+    /// `RESET ALL`.
+    pub(crate) fn reset_all(&mut self) {
+        *self = Settings::default();
+    }
+}
+
+/// `SET` bez sesji (`Db::execute`): ustawienia żyją w sesji, a `Db` sesji nie ma.
+pub(crate) fn no_session() -> Error {
+    sql_err("0A000", "SET and RESET require a session: execute them through Db::session()")
+}
+
+/// Stan ustawień sesji: wartości sesji i otwarty blok transakcji.
+#[derive(Debug, Default)]
+struct State {
+    session: Settings,
+    block: Option<Block>,
+}
+
+/// Ustawienia w trakcie transakcji: stan sprzed niej (do przywrócenia przy rollbacku) i `SET LOCAL`.
+#[derive(Debug)]
+struct Block {
+    saved: Settings,
+    /// Wartości obowiązujące do końca transakcji; `SET` zmienia je razem z wartościami sesji.
+    local: Option<Settings>,
+}
+
+/// Wspólny uchwyt ustawień jednej sesji: sesja, jej transakcje i połączenie JDBC widzą te same wartości.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default)]
+pub struct SessionHandle(Arc<Mutex<State>>);
+
+impl SessionHandle {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wartości dla instrukcji wykonywanej teraz.
+    pub(crate) fn current(&self) -> Settings {
+        let st = self.state();
+        st.block.as_ref().and_then(|b| b.local).unwrap_or(st.session)
+    }
+
+    /// Otwiera blok transakcji; `false` = blok już trwa (transakcja dołącza do niego).
+    pub(crate) fn open_block(&self) -> bool {
+        let mut st = self.state();
+        if st.block.is_some() {
+            return false;
+        }
+        st.block = Some(Block { saved: st.session, local: None });
+        true
+    }
+
+    /// Zamyka blok: `commit` zostawia wartości z `SET`, rollback przywraca stan sprzed transakcji.
+    /// `SET LOCAL` znika w obu przypadkach.
+    pub(crate) fn close_block(&self, commit: bool) {
+        let mut st = self.state();
+        if let Some(b) = st.block.take()
+            && !commit
+        {
+            st.session = b.saved;
+        }
+    }
+
+    /// `SET`, `RESET` albo `SHOW` w tej sesji (w bloku, jeśli trwa).
+    pub(crate) fn command(&self, stmt: &Statement) -> Result<Option<Rows<'static>>> {
+        let mut st = self.state();
+        let State { session, block } = &mut *st;
+        let local = block.as_mut().map(|b| &mut b.local);
+        command(stmt, Some(session), local)
+    }
+}
+
+/// Wykonuje `SET`/`RESET`/`SHOW`. `session` = `None`: bez sesji (`Db::begin`), `local` = `None`: poza transakcją.
+/// Przy błędzie nic się nie zmienia.
+pub(crate) fn command(
+    stmt: &Statement,
+    session: Option<&mut Settings>,
+    local: Option<&mut Option<Settings>>,
+) -> Result<Option<Rows<'static>>> {
+    let base = session.as_deref().copied().unwrap_or_default();
+    match stmt {
+        Statement::Show { name } => {
+            let current = local.and_then(|l| *l).unwrap_or(base);
+            let value = current.show(&name.text)?;
+            let columns = [ColumnInfo { name: lookup(&name.text)?.into(), data_type: DataType::Text }];
+            Ok(Some(Rows::ready(columns.into(), vec![vec![Value::Text(value)]])))
+        }
+        Statement::Set { name, values, local: true } => {
+            // poza transakcją `SET LOCAL` nic nie zmienia (PostgreSQL ostrzega)
+            let mut new = local.as_deref().and_then(|l| *l).unwrap_or(base);
+            new.set(&name.text, values)?;
+            match local {
+                Some(l) => *l = Some(new),
+                None if session.is_none() => return Err(no_session()),
+                None => {}
+            }
+            Ok(None)
+        }
+        Statement::Set { name, local: false, .. } | Statement::Reset { name: Some(name) } => {
+            let session = session.ok_or_else(no_session)?;
+            let values = match stmt {
+                Statement::Set { values, .. } => values.as_slice(),
+                _ => &[], // RESET = SET ... TO DEFAULT
+            };
+            let mut new = *session;
+            new.set(&name.text, values)?;
+            let mut new_local = local.as_deref().and_then(|l| *l);
+            if let Some(l) = &mut new_local {
+                l.set(&name.text, values)?;
+            }
+            *session = new;
+            if let Some(l) = local {
+                *l = new_local;
+            }
+            Ok(None)
+        }
+        Statement::Reset { name: None } => {
+            let session = session.ok_or_else(no_session)?;
+            session.reset_all();
+            if let Some(l) = local {
+                *l = None;
+            }
+            Ok(None)
+        }
+        _ => Err(sql_err("XX000", "not a session command")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(name: &str, v: &str) -> std::result::Result<String, String> {
+        let mut s = Settings::default();
+        s.set(name, &[v.to_string()]).map_err(|e| match e {
+            Error::Sql(e) => format!("{} {}", e.code, e.message),
+            e => e.to_string(),
+        })?;
+        Ok(s.show(name).unwrap())
+    }
+
+    #[test]
+    fn values_ranges_and_errors_like_postgres() {
+        assert_eq!(set("hnsw.ef_search", "100"), Ok("100".into()));
+        assert_eq!(set("HNSW.EF_SEARCH", " 7 "), Ok("7".into()));
+        assert_eq!(set("hnsw.ef_search", "10.5"), Ok("10".into()));
+        assert_eq!(set("hnsw.ef_search", "0x10"), Ok("16".into()));
+        assert_eq!(set("hnsw.ef_search", "010"), Ok("8".into()));
+        assert_eq!(set("hnsw.ef_search", "0"), Err("22023 0 is outside the valid range for parameter \"hnsw.ef_search\" (1 .. 1000)".into()));
+        assert_eq!(set("hnsw.ef_search", "x"), Err("22023 invalid value for parameter \"hnsw.ef_search\": \"x\"".into()));
+        assert_eq!(set("hnsw.iterative_scan", "Strict_Order"), Ok("strict_order".into()));
+        assert!(set("hnsw.iterative_scan", "on").is_err());
+        assert_eq!(set("hnsw.scan_mem_multiplier", "2.5"), Ok("2.5".into()));
+        assert_eq!(
+            set("hnsw.scan_mem_multiplier", "0.5"),
+            Err("22023 0.5 is outside the valid range for parameter \"hnsw.scan_mem_multiplier\" (1 .. 1000)".into())
+        );
+        assert_eq!(set("hnsw.foo", "1").unwrap_err()[..5], *"42602");
+        assert_eq!(set("search_path", "x").unwrap_err()[..5], *"0A000");
+        let mut s = Settings::default();
+        assert!(s.set("hnsw.ef_search", &["1".into(), "2".into()]).is_err());
+        s.set("hnsw.ef_search", &["5".into()]).unwrap();
+        s.set("hnsw.ef_search", &[]).unwrap();
+        assert_eq!(s, Settings::default());
+    }
+}

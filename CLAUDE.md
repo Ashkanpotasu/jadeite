@@ -162,7 +162,22 @@ czas i awarie – jak TigerBeetle).
      z CI, 10 grudnia 2026; zadanie `postgres` instaluje `postgresql-19-pgvector` i robi `CREATE EXTENSION vector` – w Jadeite typy wektorowe
      są zawsze, więc wzorcem jest PostgreSQL z pgvector także dla `'..' <-> '..'` bez typów: 42725, nie `tsquery`). Test znalazł dwie rzeczy:
      liczby w wektorach czyta `strtof`, więc także szesnastkowe (`'[0x10]'` = 16; `scan_hex` z poprawnym zaokrągleniem), a jawne rzutowanie
-     literału na `bit(n)` obcina/dopełnia jak `varchar(n)` (błąd długości tylko przy przypisaniu do kolumny). Zostaje 8d2.
+     literału na `bit(n)` obcina/dopełnia jak `varchar(n)` (błąd długości tylko przy przypisaniu do kolumny)..
+     **8d2** – decyzje właściciela (grudzień 2026): `SET` **jak w PostgreSQL, w sesji** – nowy obiekt API Rusta `db.session()` (execute/query,
+     pamięta ustawienia; każde połączenie JDBC ma swoją sesję), `SET` do końca sesji, `SET LOCAL` do końca transakcji, `RESET`, `SHOW`; `SET`
+     przez `db.execute` bez sesji → czytelny błąd. Usuwanie z grafu HNSW **od razu z naprawą sąsiedztw** (DELETE/UPDATE łączy sąsiadów
+     usuniętego węzła na nowo; pgvector robi to dopiero w VACUUM, którego nie mamy). Kroki: **8d2a** sesja i `SET` (bez zmiany formatu),
+     **8d2b** indeks HNSW (format 16).
+     Stan (grudzień 2026): ✅ 8d2a gotowe – `Session<'db>` (`db.session()`; `execute`, `query`, `begin`, `try_begin`, `read`), ustawienia
+     w `SessionHandle` (`Arc<Mutex<State>>`, ukryty publiczny typ: sterownik JDBC trzyma go w połączeniu i robi `db.attach(&uchwyt)`).
+     Blok transakcji (`open_block`/`close_block`): `saved` (przywracane przy rollbacku) + `local` (`SET LOCAL`); `SET` zmienia sesję
+     i `local`, więc jak w PostgreSQL `SET` po `SET LOCAL` zostaje po commit, a `SET LOCAL` po `SET` znika. Transakcja z sesji otwiera
+     blok albo dołącza do istniejącego (JDBC otwiera blok przy pierwszej instrukcji transakcji – w READ COMMITTED transakcja to wiele
+     snapshotów i dopiero potem pisarz). Transakcja z `Db::begin` przyjmuje tylko `SET LOCAL`; `SET` przez `Db::execute` → `0A000`,
+     `SHOW` bez sesji daje wartości domyślne. `StatementInfo::session` = SET/RESET/SHOW (bez pisarza; JDBC wykonuje je zawsze przez
+     sesję, także w transakcji tylko do odczytu). Parametry tylko `hnsw.*` (`sql/settings.rs`: wartości jak `parse_int` – `0x10`, `010`,
+     `10.5` → 10 – i `parse_real`, nieznany `hnsw.x` → 42602 z „reserved prefix”, inne nazwy → `0A000`). Ustawienia trafiają do
+     wykonania przez `Env::settings` (czyta je dopiero HNSW).
    - **8e**: PITR – archiwum WAL + czas commitu w ramkach (WAL w wersji 2).
 9. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
    (Arc + blokada odczytu cache + hash na każdą stronę), get 64 KiB ~4× wolniejszy (16 → 3,5 GiB/s,
@@ -173,7 +188,7 @@ czas i awarie – jak TigerBeetle).
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 
-## Stan obecny (fazy 1–7, 8a, 8b, 8c1, 8c2, 8d1, 9a, 9b, 9b+, 9d, 9e)
+## Stan obecny (fazy 1–7, 8a, 8b, 8c1, 8c2, 8d1, 8d2a, 9a, 9b, 9b+, 9d, 9e)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 
@@ -209,6 +224,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/gin.rs` | Indeks GIN (8c2): klasy operatorów (`Ops`), termy z wartości (`terms`, `entries` → wpisy `[term][klucz wiersza]`), plany zapytań (`Plan`: `Term`/`Prefix`/`And`/`Or`/`All` z `@@`, `@>`, `?`, `?\|`, `?&`), szacowanie i zbieranie kluczy wierszy (`estimate`, `fetch`) |
 | `src/sql/vector.rs` | `Vector` (f32), `HalfVec` (f16), `SparseVec` (8d1): tekst jak w pgvector (parser jak `strtof`, błędy jak w pgvector), postać w wierszu i klucz indeksu (format 15), porównanie jak w pgvector, jądra odległości (`dense`, `sparse`: suma w f32 po kolei, jak pgvector bez SIMD), `f16` ↔ `f32` |
 | `src/sql/bits.rs` | `BitString` – `bit(n)` i `bit varying(n)` jak w PostgreSQL (tekst `B'..'`/`X'..'`, `&`, `\|`, `#`, przesunięcia, rzutowania z liczb i na liczby), odległości Hamminga i Jaccarda z pgvector |
+| `src/session.rs`, `src/sql/settings.rs` | Sesja SQL (`Session`, `Db::session`) i jej ustawienia (`SET`/`RESET`/`SHOW`, `SessionHandle`, bloki transakcji, `Scope` transakcji) – parametry `hnsw.*` jak w pgvector |
 | `src/sql/vecfn.rs` | Wiązanie i wykonanie operatorów i funkcji wektorów i bitów (`Bound::Vec(Box<VecCall>)`): wybór wariantu jak w PostgreSQL z pgvector (`resolve`: rzutowania niejawne tylko `vector` → `halfvec` → `sparsevec`, najwięcej dokładnych trafień, remis → 42725), odległości, `+ - * \|\|`, `l2_normalize`, `subvector`, `binary_quantize`, `ARRAY[...]::vector` (`from_array`), agregaty `avg`/`sum` |
 | `src/sql/interval.rs` | `Interval` (miesiące, dni, mikrosekundy jak w PostgreSQL), `IntervalFields`: parsowanie (styl PostgreSQL, słowa, `HH:MM:SS`, ISO 8601), tekst, obcinanie do pól i precyzji, działania z datami (`add_to_timestamp`, `between`, `age`) |
 | `src/sql/datetime.rs` | Daty i czas: kalendarz, parsowanie ISO, zapis tekstowy (zawsze UTC) |
@@ -229,7 +245,7 @@ czas i awarie – jak TigerBeetle).
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
 | `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`) |
-| `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie; rejestr otwartych baz (jedno `Db` na plik w procesie) |
+| `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie, własna sesja (`SET`, blok ustawień na transakcję JDBC); rejestr otwartych baz (jedno `Db` na plik w procesie) |
 | `ffi/src/wire.rs` | Format wymiany z Javą: wartości, typy kolumn, błędy, ustawienia (to samo w `Wire.java`) |
 | `jdbc/…/Native.java` | Ładowanie biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`), wywołania FFM, kontrola wersji protokołu |
 | `jdbc/…/Wire.java`, `SqlText.java` | Kodowanie parametrów i wartości, tekst jak w PostgreSQL (`getString`), wyjątki wg SQLState; `?` → `$n` (z pominięciem napisów i komentarzy, `??` = `?`) |
@@ -258,6 +274,7 @@ db.try_begin()?                                // to samo bez czekania (dla FOR 
 tx.put / tx.get / tx.delete / tx.range / tx.iter / tx.prefix   // widzi własne zmiany
 tx.commit()? / tx.rollback() / drop(tx) = rollback
 db.execute(sql, &[Value]) -> u64 / db.query(sql, &[Value]) -> Rows   // parametry $1, $2...
+let s = db.session();                          // Session: execute/query/begin/try_begin/read + ustawienia SET (8d2a)
 // query przyjmuje też INSERT/UPDATE/DELETE ... RETURNING i SELECT z nextval (własna transakcja pisząca)
 tx.execute / tx.query; r.query                // Rows: iterator Result<Row>; row[0], row.get("nazwa")
                                               // Value, DataType, ColumnInfo, SqlError { code, message, detail, position }
@@ -688,7 +705,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   JVM) – pgjdbc wysyła go bez typu i serwer dopasowuje do kolumny; lokalny `./mvnw package` wkłada do JAR-a tylko bibliotekę bieżącego
   systemu (komplet składa CI); nazwy kluczy obcych łączone bez tabeli; `getIndexInfo`: `CARDINALITY`/`PAGES` = 0.
 - Liquibase: brak widoków, procedur i wyzwalaczy (w rdzeniu); `diff`/`generateChangelog` nietestowane.
-- Hibernate (znalezione testem 9b): rdzeń nie ma jeszcze tablic i `SET`.
+- Hibernate (znalezione testem 9b): rdzeń nie ma jeszcze tablic; `SET` tylko dla parametrów `hnsw.*` (8d2a).
 - `INTERVAL`: brak nieskończoności (`infinity`), wyjścia w stylu SQL-standard / ISO i `IntervalStyle`, wejścia ISO w postaci
   `P0001-02-03T04:05:06`, zapisu `interval(p) '...'` (precyzja przed literałem), operatora `date + time`.
 - `real` i `char(n)`: brak `national character` i `char varying` pod nazwą `nchar varying`; wynik działań na `real` liczony w f64
@@ -972,6 +989,10 @@ Dwudziesta czwarta sesja – 8d1, wektory i bity (mediana z 5, na przemian z 8c2
 |---|---|
 | INSERT `vector(128)` z parametru (1 tx) | ~460 000 |
 | `ORDER BY v <-> $1 LIMIT 10` pełnym skanem (wiersze/s) | ~2 490 000 (~25 zapytań/s na 100 tys.) |
+
+Dwudziesta piąta sesja – 8d2a, sesja i `SET` (mediana z 5, na przemian z 8d1): bez regresji (−4,9…+6,4%). Najgorsze „SQL pełny skan
+z filtrem” −4,9% i „select po kluczu” −3,3% – pierwszy to znany skok krótkiego przebiegu (por. sesja 20); `Env` ma jedno pole więcej
+(odwołanie do ustawień), `Value`, `Bound`, `State`, `Query` bez zmian, a `Db::execute`/`query` tworzą ustawienia domyślne bez alokacji.
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

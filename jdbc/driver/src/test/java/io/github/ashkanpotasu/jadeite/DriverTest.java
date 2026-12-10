@@ -406,6 +406,51 @@ class DriverTest {
     }
 
     @Test
+    void sessionSettings() throws SQLException {
+        try (Connection c = open(); Connection other = open()) {
+            assertEquals("40", one(c, "SHOW hnsw.ef_search"));
+            try (Statement s = c.createStatement()) {
+                assertFalse(s.execute("SET hnsw.ef_search = 100"));
+                assertEquals(0, s.getUpdateCount());
+            }
+            assertEquals("100", one(c, "SHOW hnsw.ef_search"));
+            assertEquals("40", one(other, "SHOW hnsw.ef_search")); // każde połączenie ma własną sesję
+
+            // transakcja: rollback przywraca, SET LOCAL kończy się z nią (także w READ COMMITTED bez pisarza)
+            c.setAutoCommit(false);
+            exec(c, "SET hnsw.ef_search = 200");
+            one(c, "SELECT 1");
+            exec(c, "CREATE TABLE s (id INT)");
+            assertEquals("200", one(c, "SHOW hnsw.ef_search"));
+            c.rollback();
+            assertEquals("100", one(c, "SHOW hnsw.ef_search"));
+            exec(c, "SET LOCAL hnsw.ef_search = 7", "SET hnsw.iterative_scan = strict_order");
+            assertEquals("7", one(c, "SHOW hnsw.ef_search"));
+            c.commit();
+            assertEquals("100", one(c, "SHOW hnsw.ef_search"));
+            assertEquals("strict_order", one(c, "SHOW hnsw.iterative_scan"));
+            // błąd SET przerywa transakcję, rollback przywraca
+            exec(c, "SET hnsw.ef_search = 300");
+            assertEquals("22023", assertThrows(SQLException.class, () -> exec(c, "SET hnsw.ef_search = 0")).getSQLState());
+            assertEquals("25P02", assertThrows(SQLException.class, () -> one(c, "SHOW hnsw.ef_search")).getSQLState());
+            c.rollback();
+            assertEquals("100", one(c, "SHOW hnsw.ef_search"));
+            // tylko do odczytu, SERIALIZABLE: SET wolno
+            c.setReadOnly(true);
+            c.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+            one(c, "SELECT 1");
+            exec(c, "SET hnsw.max_scan_tuples = 5");
+            c.commit();
+            c.setReadOnly(false);
+            c.setAutoCommit(true);
+            assertEquals("5", one(c, "SHOW hnsw.max_scan_tuples"));
+            exec(c, "RESET ALL");
+            assertEquals("20000", one(c, "SHOW hnsw.max_scan_tuples"));
+            assertEquals("42602", assertThrows(SQLException.class, () -> exec(c, "SET hnsw.x = 1")).getSQLState());
+        }
+    }
+
+    @Test
     void vectorsAndBits() throws SQLException {
         try (Connection c = open()) {
             exec(c, "CREATE TABLE emb (id INT PRIMARY KEY, v VECTOR(3), h HALFVEC(3), s SPARSEVEC(5), b BIT(4), vb VARBIT)");

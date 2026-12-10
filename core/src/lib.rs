@@ -40,6 +40,7 @@ mod error;
 mod overflow;
 mod page;
 mod pager;
+mod session;
 mod sql;
 mod storage;
 mod wal;
@@ -55,6 +56,9 @@ pub use btree::{Iter, MAX_KEY_SIZE, MAX_VALUE_SIZE, TreeStats};
 pub use crypto::Password;
 pub use error::{Error, Result, SqlError};
 pub use page::PAGE_SIZE;
+pub use session::Session;
+#[doc(hidden)]
+pub use sql::SessionHandle;
 pub use sql::{
     BitString, ColumnInfo, DataType, HalfVec, IndexInfo, IndexMethod, IndexPart, Interval, IntervalFields, Json, Jsonb, Numeric,
     Row, RowLock, Rows, SparseVec, StatementInfo, TsQuery, TsVector, Value, Vector,
@@ -62,6 +66,8 @@ pub use sql::{
 
 use btree::{BTree, Root, Source};
 use pager::{Pager, Snapshot, WriteView};
+use session::Scope;
+use sql::Settings;
 use storage::{FileStorage, Storage};
 
 /// Kiedy commit czeka na fizyczny zapis na nośnik (fsync).
@@ -166,20 +172,20 @@ impl Db {
     /// Rozpoczyna transakcję czytającą: spójny snapshot stanu z chwili startu.
     /// Nie blokuje nikogo i na nikogo nie czeka.
     pub fn read(&self) -> ReadTransaction<'_> {
-        ReadTransaction { snap: self.pager.snapshot(), db: self, started: sql::now() }
+        ReadTransaction { snap: self.pager.snapshot(), db: self, started: sql::now(), session: None }
     }
 
     /// Rozpoczyna transakcję piszącą. Naraz może być tylko jedna – jeśli inna trwa,
     /// czeka do `busy_timeout`, potem zwraca [`Error::Busy`].
     pub fn begin(&self) -> Result<Transaction<'_>> {
-        Ok(Transaction { view: Some(self.pager.begin()?), db: self, started: sql::now() })
+        Ok(Transaction { view: Some(self.pager.begin()?), db: self, started: sql::now(), scope: Scope::Detached(None) })
     }
 
     /// Jak [`begin`](Db::begin), ale bez czekania: gdy pisze ktoś inny, od razu [`Error::Busy`].
     /// Odpowiada `SELECT ... FOR UPDATE NOWAIT` (sterownik JDBC otwiera tak transakcję dla takiej instrukcji).
     pub fn try_begin(&self) -> Result<Transaction<'_>> {
         let view = self.pager.begin_within(Duration::ZERO)?;
-        Ok(Transaction { view: Some(view), db: self, started: sql::now() })
+        Ok(Transaction { view: Some(view), db: self, started: sql::now(), scope: Scope::Detached(None) })
     }
 
     /// Wstawia lub nadpisuje wartość (autocommit).
@@ -215,13 +221,22 @@ impl Db {
     /// # Ok::<(), jadeite::Error>(())
     /// ```
     /// Tabele SQL i dane z [`Db::put`] są od siebie niezależne.
+    ///
+    /// `SET` i `RESET` wymagają sesji ([`Db::session`]); tutaj dają błąd.
     pub fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
         let p = self.sql.prepare(sql, params)?; // błąd składni bez czekania na pisarza
+        if p.is_session_command() && !p.is_select() {
+            p.session_command(None, None)?;
+        }
+        self.execute_prepared(&p, sql, params, &Settings::default())
+    }
+
+    fn execute_prepared(&self, p: &sql::Prepared, sql: &str, params: &[Value], settings: &Settings) -> Result<u64> {
         if p.is_select() {
             return Err(sql::unexpected_rows());
         }
         let mut view = self.pager.begin()?;
-        let (n, _) = self.sql.run(&mut view, &p, sql, params, None)?;
+        let (n, _) = self.sql.run(&mut view, p, sql, params, None, settings)?;
         view.commit()?;
         Ok(n)
     }
@@ -233,6 +248,13 @@ impl Db {
     /// od razu w całości, jako osobna transakcja pisząca.
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Rows<'_>> {
         let p = self.sql.prepare(sql, params)?;
+        if p.is_session_command() {
+            return p.session_command(None, None)?.ok_or_else(sql::no_rows)?.into_ready();
+        }
+        self.query_prepared(&p, sql, params, &Settings::default())
+    }
+
+    fn query_prepared(&self, p: &sql::Prepared, sql: &str, params: &[Value], settings: &Settings) -> Result<Rows<'_>> {
         if !p.returns_rows() {
             return Err(sql::no_rows());
         }
@@ -246,12 +268,12 @@ impl Db {
                 })?,
                 false => self.pager.begin()?,
             };
-            let rows = self.sql.run(&mut view, &p, sql, params, None)?.1.ok_or_else(sql::no_rows)?;
+            let rows = self.sql.run(&mut view, p, sql, params, None, settings)?.1.ok_or_else(sql::no_rows)?;
             view.commit()?;
             return rows.into_ready();
         }
         let snap = self.pager.snapshot();
-        self.sql.query(Source::Snapshot { view: snap.view(), _guard: snap }, &p, sql, params, None)
+        self.sql.query(Source::Snapshot { view: snap.view(), _guard: snap }, p, sql, params, None, settings)
     }
 
     /// Indeksy wszystkich tabel (z kluczami głównymi) w bieżącym stanie bazy.
@@ -360,6 +382,8 @@ pub struct ReadTransaction<'db> {
     db: &'db Db,
     /// Wynik `now()` w całej transakcji.
     started: i64,
+    /// Sesja, z której pochodzi (ustawienia `SET`); `None` = [`Db::read`].
+    session: Option<SessionHandle>,
 }
 
 impl ReadTransaction<'_> {
@@ -389,10 +413,22 @@ impl ReadTransaction<'_> {
         sql::indexes(&mut self.snap.view())
     }
 
-    /// SELECT na tym snapshocie – patrz [`Db::query`].
+    /// SELECT na tym snapshocie – patrz [`Db::query`]. Także `SHOW`; `SET` wykonuje sesja
+    /// ([`Session::execute`]).
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Rows<'_>> {
         let p = self.db.sql.prepare(sql, params)?;
-        self.db.sql.query(Source::View(self.snap.view()), &p, sql, params, Some(self.started))
+        if p.is_session_command() {
+            if !p.is_select() {
+                return Err(sql::no_rows());
+            }
+            let rows = match &self.session {
+                Some(h) => p.session_command_in(h)?,
+                None => p.session_command(None, None)?,
+            };
+            return rows.ok_or_else(sql::no_rows)?.into_ready();
+        }
+        let settings = self.session.as_ref().map(SessionHandle::current).unwrap_or_default();
+        self.db.sql.query(Source::View(self.snap.view()), &p, sql, params, Some(self.started), &settings)
     }
 }
 
@@ -412,6 +448,8 @@ pub struct Transaction<'db> {
     db: &'db Db,
     /// Wynik `now()` w całej transakcji.
     started: i64,
+    /// Ustawienia `SET` w tej transakcji.
+    scope: Scope,
 }
 
 impl Transaction<'_> {
@@ -452,14 +490,21 @@ impl Transaction<'_> {
     ///
     /// Jak w PostgreSQL: **każdy błąd SQL przerywa całą transakcję** (także błąd składni) –
     /// dalsze operacje i `commit` zwracają [`Error::TransactionAborted`].
+    ///
+    /// `SET` zmienia ustawienia sesji (rollback je przywraca), `SET LOCAL` – tylko do końca transakcji.
+    /// Transakcja z [`Db::begin`] nie ma sesji, więc przyjmuje tylko `SET LOCAL`.
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64> {
         let (db, started) = (self.db, self.started);
-        self.sql(|view| {
+        self.sql(|view, scope| {
             let p = db.sql.prepare(sql, params)?;
             if p.is_select() {
                 return Err(sql::unexpected_rows());
             }
-            Ok(db.sql.run(view, &p, sql, params, Some(started))?.0)
+            if p.is_session_command() {
+                scope.command(&p)?;
+                return Ok(0);
+            }
+            Ok(db.sql.run(view, &p, sql, params, Some(started), &scope.current())?.0)
         })
     }
 
@@ -469,23 +514,26 @@ impl Transaction<'_> {
     /// w pętli dane tą samą transakcją.
     pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Rows<'static>> {
         let (db, started) = (self.db, self.started);
-        self.sql(|view| {
+        self.sql(|view, scope| {
             let p = db.sql.prepare(sql, params)?;
             if !p.returns_rows() {
                 return Err(sql::no_rows());
             }
-            db.sql.run(view, &p, sql, params, Some(started))?.1.ok_or_else(sql::no_rows)
+            if p.is_session_command() {
+                return scope.command(&p)?.ok_or_else(sql::no_rows);
+            }
+            db.sql.run(view, &p, sql, params, Some(started), &scope.current())?.1.ok_or_else(sql::no_rows)
         })
     }
 
     /// Indeksy z uwzględnieniem zmian schematu tej transakcji – patrz [`Db::indexes`].
     /// Błąd odczytu przerywa transakcję, jak w [`execute`](Transaction::execute).
     pub fn indexes(&mut self) -> Result<Vec<IndexInfo>> {
-        self.sql(|view| sql::indexes(view))
+        self.sql(|view, _| sql::indexes(view))
     }
 
-    fn sql<T>(&mut self, op: impl FnOnce(&mut WriteView<'_>) -> Result<T>) -> Result<T> {
-        let result = op(self.view.as_mut().ok_or(Error::TransactionAborted)?);
+    fn sql<T>(&mut self, op: impl FnOnce(&mut WriteView<'_>, &mut Scope) -> Result<T>) -> Result<T> {
+        let result = op(self.view.as_mut().ok_or(Error::TransactionAborted)?, &mut self.scope);
         if result.is_err() {
             self.view = None; // Drop widoku = rollback
         }
@@ -496,7 +544,11 @@ impl Transaction<'_> {
     /// [`SyncMode::Full`] są też trwałe. Przy błędzie transakcja jest wycofana.
     pub fn commit(mut self) -> Result<()> {
         match self.view.take() {
-            Some(v) => v.commit(),
+            Some(v) => {
+                v.commit()?;
+                self.scope.commit(); // przy błędzie Drop zakresu przywraca ustawienia sprzed transakcji
+                Ok(())
+            }
             None => Err(Error::TransactionAborted),
         }
     }
@@ -522,6 +574,7 @@ impl Transaction<'_> {
 const _: fn() = || {
     fn send<T: Send>() {}
     send::<Db>();
+    send::<Session<'static>>();
     send::<ReadTransaction<'static>>();
     send::<Transaction<'static>>();
     send::<Rows<'static>>();

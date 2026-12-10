@@ -6,13 +6,20 @@
 //! SERIALIZABLE i REPEATABLE READ: pisarz od pierwszej instrukcji (jeden pisarz naraz = pełna
 //! serializowalność), a w transakcji tylko do odczytu – jeden snapshot na całą transakcję.
 //! Po błędzie w transakcji kolejne instrukcje dają 25P02 aż do `rollback`, jak w PostgreSQL.
+//!
+//! Każde połączenie ma własną sesję (ustawienia `SET`). Transakcja JDBC to jeden blok ustawień sesji,
+//! choć w READ COMMITTED składa się z wielu snapshotów i dopiero potem pisarza: rollback przywraca
+//! wartości sprzed niej, `SET LOCAL` kończy się z nią.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use jadeite::{ColumnInfo, Db, Error, IndexInfo, Options, ReadTransaction, Row, RowLock, Rows, SyncMode, Transaction, Value};
+use jadeite::{
+    ColumnInfo, Db, Error, IndexInfo, Options, ReadTransaction, Row, RowLock, Rows, SessionHandle, StatementInfo, SyncMode, Transaction,
+    Value,
+};
 use self_cell::self_cell;
 use zeroize::Zeroizing;
 
@@ -91,11 +98,25 @@ pub struct Conn {
     reader: Option<Reader>,
     /// Błąd w transakcji – czekamy na rollback.
     failed: bool,
+    /// Ustawienia sesji (`SET`) tego połączenia.
+    session: SessionHandle,
+    /// Otwarty blok ustawień transakcji JDBC (`setAutoCommit(false)`).
+    block: bool,
 }
 
 impl Conn {
     pub fn new(db: Arc<Db>) -> Conn {
-        Conn { db, autocommit: true, read_only: false, isolation: Isolation::ReadCommitted, writer: None, reader: None, failed: false }
+        Conn {
+            db,
+            autocommit: true,
+            read_only: false,
+            isolation: Isolation::ReadCommitted,
+            writer: None,
+            reader: None,
+            failed: false,
+            session: SessionHandle::default(),
+            block: false,
+        }
     }
 
     pub fn db(&self) -> &Db {
@@ -126,6 +147,13 @@ impl Conn {
 
     fn run(&mut self, sql: &str, params: &[Value]) -> Result<Outcome, Error> {
         let info = self.db.describe(sql)?;
+        if !self.autocommit && !self.block {
+            self.db.attach(&self.session).open_block();
+            self.block = true;
+        }
+        if info.session {
+            return self.session_command(sql, params, info);
+        }
         if let Some(w) = &mut self.writer {
             return w.with_dependent_mut(|_, tx| {
                 let tx = tx.as_mut().ok_or(Error::TransactionAborted)?;
@@ -149,7 +177,7 @@ impl Conn {
         }
         if !self.autocommit && self.isolation == Isolation::Serializable {
             if self.read_only {
-                let reader = Reader::new(self.db.clone(), |db| db.read());
+                let reader = Reader::new(self.db.clone(), |db| db.attach(&self.session).read());
                 let result = reader.with_dependent(|_, r| buffered(r.query(sql, params)?));
                 self.reader = Some(reader);
                 return result;
@@ -164,11 +192,24 @@ impl Conn {
         }
         if info.returns_rows {
             // także zmiana z RETURNING w autocommit: `Db::query` wykonuje ją od razu jako osobną transakcję
-            let rows = Streaming::try_new(self.db.clone(), |db| db.query(sql, params))?;
-            let columns = rows.with_dependent(|_, r| r.columns().to_vec());
-            return Ok(Outcome::Rows(columns, Cursor::Streaming(rows)));
+            return self.stream(sql, params);
         }
-        Ok(Outcome::Count(self.db.execute(sql, params)?))
+        Ok(Outcome::Count(self.db.attach(&self.session).execute(sql, params)?))
+    }
+
+    fn stream(&self, sql: &str, params: &[Value]) -> Result<Outcome, Error> {
+        let rows = Streaming::try_new(self.db.clone(), |db| db.attach(&self.session).query(sql, params))?;
+        let columns = rows.with_dependent(|_, r| r.columns().to_vec());
+        Ok(Outcome::Rows(columns, Cursor::Streaming(rows)))
+    }
+
+    /// `SET`, `RESET`, `SHOW`: zawsze przez sesję – w transakcji JDBC trafiają do jej bloku,
+    /// także gdy trwa pisarz albo snapshot tylko do odczytu (PostgreSQL pozwala na `SET` w takiej transakcji).
+    fn session_command(&self, sql: &str, params: &[Value], info: StatementInfo) -> Result<Outcome, Error> {
+        if info.returns_rows {
+            return self.stream(sql, params);
+        }
+        Ok(Outcome::Count(self.db.attach(&self.session).execute(sql, params)?))
     }
 
     /// Indeksy widziane przez to połączenie: w transakcji piszącej razem z jej zmianami schematu.
@@ -192,12 +233,12 @@ impl Conn {
 
     fn begin(&mut self, lock: Option<RowLock>) -> Result<(), Error> {
         let writer = if lock.is_some_and(|l| l.nowait) {
-            Writer::try_new(self.db.clone(), |db| db.try_begin().map(Some)).map_err(|e| match e {
+            Writer::try_new(self.db.clone(), |db| db.attach(&self.session).try_begin().map(Some)).map_err(|e| match e {
                 Error::Busy => sql_error("55P03", "could not obtain lock on row: another transaction is writing"),
                 e => e,
             })?
         } else {
-            Writer::try_new(self.db.clone(), |db| db.begin().map(Some))?
+            Writer::try_new(self.db.clone(), |db| db.attach(&self.session).begin().map(Some))?
         };
         self.writer = Some(writer);
         Ok(())
@@ -207,6 +248,14 @@ impl Conn {
     fn end(&mut self) {
         self.writer = None; // Drop transakcji = rollback
         self.reader = None;
+        self.close_block(false);
+    }
+
+    fn close_block(&mut self, commit: bool) {
+        if self.block {
+            self.db.attach(&self.session).close_block(commit);
+            self.block = false;
+        }
     }
 
     pub fn commit(&mut self) -> Result<(), Error> {
@@ -216,10 +265,12 @@ impl Conn {
             return Err(sql_error("25P02", "the transaction was aborted after an earlier error and has been rolled back"));
         }
         self.reader = None;
-        match self.writer.take() {
+        let result = match self.writer.take() {
             Some(mut w) => w.with_dependent_mut(|_, tx| tx.take().map_or(Ok(()), Transaction::commit)),
             None => Ok(()),
-        }
+        };
+        self.close_block(result.is_ok());
+        result
     }
 
     pub fn rollback(&mut self) {

@@ -50,7 +50,7 @@ const FUTURE_TYPES: &[&str] = &[
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
 const FUTURE_STATEMENTS: &[&str] = &[
     "analyze", "begin", "call", "comment", "commit", "copy", "do", "end", "grant", "lock",
-    "merge", "release", "reset", "revoke", "rollback", "savepoint", "set", "show", "start", "table", "truncate",
+    "merge", "release", "revoke", "rollback", "savepoint", "start", "table", "truncate",
     "vacuum",
 ];
 
@@ -632,6 +632,7 @@ impl<'a> Parser<'a> {
                 };
                 Err(self.unsupported(&format!("{} {}", word.to_uppercase(), what.to_uppercase())))
             }
+            "set" | "reset" | "show" => self.session_command(),
             "begin" | "start" | "commit" | "end" | "rollback" => Err(sql_err_at(
                 "0A000",
                 format!("{} is not supported as SQL; use Db::begin and Transaction::commit", word.to_uppercase()),
@@ -639,6 +640,67 @@ impl<'a> Parser<'a> {
             )),
             w if FUTURE_STATEMENTS.contains(&w) => Err(self.unsupported(&word.to_uppercase())),
             _ => Err(self.unexpected()),
+        }
+    }
+
+    /// `SET`, `RESET`, `SHOW` – ustawienia sesji (wykonuje je [`Session`](crate::Session), nie executor).
+    fn session_command(&mut self) -> Result<Statement> {
+        if self.eat_kw("show") {
+            if self.is_kw("all") {
+                return Err(self.unsupported("SHOW ALL"));
+            }
+            return Ok(Statement::Show { name: self.parameter_name()? });
+        }
+        if self.eat_kw("reset") {
+            if self.eat_kw("all") {
+                return Ok(Statement::Reset { name: None });
+            }
+            return Ok(Statement::Reset { name: Some(self.parameter_name()?) });
+        }
+        self.expect_kw("set")?;
+        let local = self.eat_kw("local");
+        if !local && self.is_kw("session") && !self.is_kw_at(1, "authorization") && !self.is_kw_at(1, "characteristics") {
+            self.advance();
+        }
+        for special in [&["time", "zone"][..], &["transaction"], &["session", "characteristics"], &["session", "authorization"], &["constraints"], &["role"], &["names"], &["schema"]] {
+            if special.iter().enumerate().all(|(n, kw)| self.is_kw_at(n, kw)) {
+                return Err(self.unsupported(&format!("SET {}", special.join(" ").to_uppercase())));
+            }
+        }
+        let name = self.parameter_name()?;
+        if !self.eat_kw("to") {
+            self.expect_op("=")?;
+        }
+        if self.eat_kw("default") {
+            return Ok(Statement::Set { name, values: Vec::new(), local });
+        }
+        let values = self.comma_list(|p| {
+            let negative = p.eat_op("-");
+            let v = match p.peek().clone() {
+                Tok::Number(n) => n,
+                Tok::String(s) | Tok::Word(s) | Tok::Quoted(s) if !negative => s,
+                _ => return Err(p.unexpected()),
+            };
+            p.advance();
+            Ok(if negative { format!("-{v}") } else { v })
+        })?;
+        Ok(Statement::Set { name, values, local })
+    }
+
+    /// Nazwa parametru: słowa (także kluczowe) połączone kropką, np. `hnsw.ef_search`.
+    fn parameter_name(&mut self) -> Result<Name> {
+        let pos = self.pos();
+        let mut text = String::new();
+        loop {
+            match self.peek().clone() {
+                Tok::Word(w) | Tok::Quoted(w) => text.push_str(&w),
+                _ => return Err(self.unexpected()),
+            }
+            self.advance();
+            if !self.eat_op(".") {
+                return Ok(Name { text, pos });
+            }
+            text.push('.');
         }
     }
 

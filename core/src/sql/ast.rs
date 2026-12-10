@@ -144,6 +144,11 @@ impl BinOp {
 pub enum Statement {
     /// Pusty tekst albo sam komentarz.
     Empty,
+    /// `SET [SESSION | LOCAL] nazwa {TO | =} wartość[, ...]`; pusta lista = `DEFAULT`.
+    Set { name: Name, values: Vec<String>, local: bool },
+    /// `RESET nazwa`; `None` = `RESET ALL`.
+    Reset { name: Option<Name> },
+    Show { name: Name },
     CreateTable(CreateTable),
     DropTable { names: Vec<Name>, if_exists: bool, cascade: bool },
     AlterTable { name: Name, if_exists: bool, actions: Vec<Alter> },
