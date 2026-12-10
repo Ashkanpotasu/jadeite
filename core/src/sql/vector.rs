@@ -194,7 +194,7 @@ fn starts_ci(s: &[u8], word: &str) -> bool {
     s.len() >= word.len() && s[..word.len()].eq_ignore_ascii_case(word.as_bytes())
 }
 
-/// Odczyt liczby od `start` jak `strtof` (bez liczb szesnastkowych). `None` = brak liczby.
+/// Odczyt liczby od `start` jak `strtof` (także szesnastkowej: `0x1.8p3`). `None` = brak liczby.
 fn scan_float(text: &str, start: usize) -> Option<Scanned> {
     let s = text.as_bytes();
     let mut i = skip_space(s, start);
@@ -218,6 +218,11 @@ fn scan_float(text: &str, start: usize) -> Option<Scanned> {
             end += close + 1;
         }
         return Some(Scanned { value: f32::NAN, end, literal_inf: false, nonzero: true });
+    }
+    if starts_ci(rest, "0x")
+        && (rest.get(2).is_some_and(u8::is_ascii_hexdigit) || (rest.get(2) == Some(&b'.') && rest.get(3).is_some_and(u8::is_ascii_hexdigit)))
+    {
+        return Some(scan_hex(s, i + 2, negative));
     }
     let digits_start = i;
     let mut nonzero = false;
@@ -250,6 +255,77 @@ fn scan_float(text: &str, start: usize) -> Option<Scanned> {
     }
     let value: f32 = text[num_start..i].parse().ok()?;
     Some(Scanned { value, end: i, literal_inf: false, nonzero })
+}
+
+/// Liczba szesnastkowa `strtof` od `i` (za `0x`): cyfry, opcjonalnie `.` i cyfry, opcjonalnie `p` i wykładnik dziesiętny;
+/// zaokrąglenie do najbliższej `f32` (remis do parzystej), także dla liczb podnormalnych.
+fn scan_hex(s: &[u8], mut i: usize, negative: bool) -> Scanned {
+    let (mut m, mut exp, mut sticky) = (0u64, 0i64, false);
+    let mut digit = |d: u8, fraction: bool, m: &mut u64, exp: &mut i64| {
+        let d = u64::from((d as char).to_digit(16).unwrap_or(0));
+        if *m >> 60 == 0 {
+            *m = *m * 16 + d;
+            if fraction {
+                *exp -= 4;
+            }
+        } else {
+            sticky |= d != 0;
+            if !fraction {
+                *exp += 4;
+            }
+        }
+    };
+    while let Some(&d) = s.get(i).filter(|b| b.is_ascii_hexdigit()) {
+        digit(d, false, &mut m, &mut exp);
+        i += 1;
+    }
+    if s.get(i) == Some(&b'.') {
+        i += 1;
+        while let Some(&d) = s.get(i).filter(|b| b.is_ascii_hexdigit()) {
+            digit(d, true, &mut m, &mut exp);
+            i += 1;
+        }
+    }
+    if matches!(s.get(i), Some(b'p' | b'P')) {
+        let sign = usize::from(matches!(s.get(i + 1), Some(b'+' | b'-')));
+        if s.get(i + 1 + sign).is_some_and(u8::is_ascii_digit) {
+            let minus = s.get(i + 1) == Some(&b'-');
+            i += 1 + sign;
+            let mut p = 0i64;
+            while let Some(b) = s.get(i).filter(|b| b.is_ascii_digit()) {
+                p = (p * 10 + i64::from(b - b'0')).min(1 << 20);
+                i += 1;
+            }
+            exp += if minus { -p } else { p };
+        }
+    }
+    let nonzero = m != 0 || sticky;
+    let magnitude = if m == 0 {
+        0.0
+    } else {
+        let bits = i64::from(64 - m.leading_zeros());
+        let top = exp + bits - 1; // wykładnik najstarszego bitu
+        if top > 127 {
+            f32::INFINITY
+        } else {
+            // bity znaczące: 24, mniej dla liczb podnormalnych (najmniejsza to 2^-149)
+            let keep = (top + 150).min(24);
+            let shift = bits - keep;
+            let (q, e) = if shift <= 0 {
+                (u128::from(m) << -shift, exp + shift)
+            } else if shift > 64 {
+                (0, exp + shift) // poniżej połowy najmniejszej liczby
+            } else {
+                let m = u128::from(m);
+                let (q, rem, half) = (m >> shift, m & ((1u128 << shift) - 1), 1u128 << (shift - 1));
+                let up = rem > half || (rem == half && (sticky || q & 1 == 1));
+                (q + u128::from(up), exp + shift)
+            };
+            // q < 2^25, a 2^e mieści się w f64, więc iloczyn jest dokładny; zamiana na f32 też (albo daje nieskończoność)
+            (q as f64 * f64::from_bits(((e + 1023) as u64) << 52)) as f32
+        }
+    };
+    Scanned { value: if negative { -magnitude } else { magnitude }, end: i, literal_inf: false, nonzero }
 }
 
 fn syntax(kind: Kind, text: &str, detail: Option<&str>) -> Error {
@@ -875,6 +951,23 @@ pub mod sparse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_floats_like_strtof() {
+        let f = |t: &str| scan_float(t, 0).map(|s| (s.value, s.end));
+        assert_eq!(f("0x10"), Some((16.0, 4)));
+        assert_eq!(f("-0X1.8p1"), Some((-3.0, 8)));
+        assert_eq!(f("0x.8"), Some((0.5, 4)));
+        assert_eq!(f("0x1p-149"), Some((f32::from_bits(1), 8)));
+        assert_eq!(f("0x1p-150").map(|v| v.0), Some(0.0)); // dokładnie połowa najmniejszej: remis do parzystej
+        assert_eq!(f("0x1.8p-149").map(|v| v.0), Some(f32::from_bits(2)));
+        assert_eq!(f("0x1.000001p0").map(|v| v.0), Some(1.0));
+        assert_eq!(f("0x1.000003p0").map(|v| v.0), Some(1.0 + 2f32.powi(-22)));
+        assert_eq!(f("0x1.0000010000000000000001p0").map(|v| v.0), Some(1.0 + 2f32.powi(-23))); // ponad połowę (bity za 64)
+        assert_eq!(f("0x1.fffffffp127").map(|v| v.0), Some(f32::INFINITY));
+        assert_eq!(f("0x1p128").map(|v| v.0), Some(f32::INFINITY));
+        assert_eq!(f("0xg"), Some((0.0, 1))); // samo „0”, jak strtof
+    }
 
     fn code(r: Result<impl std::fmt::Debug>) -> String {
         match r {

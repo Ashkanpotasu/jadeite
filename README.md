@@ -6,7 +6,7 @@ w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; st
 Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika).
 
 ```bash
-cargo test --release                      # 149 testów (w tym setki symulowanych awarii)
+cargo test --release                      # 150 testów (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
 cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę natywną (cargo), testy JUnit i test Spring Boot
 ```

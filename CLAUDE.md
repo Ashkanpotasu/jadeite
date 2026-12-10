@@ -158,9 +158,11 @@ czas i awarie – jak TigerBeetle).
      `postgres` doinstaluje `postgresql-19-pgvector`, wyniki w `tests/data/postgres/vector.expected`; HNSW poza testem – przybliżony).
      Kopiujemy zachowanie pgvector (licencja PostgreSQL), nie kod. Kroki: **8d1** typy, operatory, funkcje, agregaty (format 15),
      **8d2** `SET` + indeks HNSW (format 16).
-     Stan (grudzień 2026): ✅ 8d1 gotowe – `vector.sql` (~200 wyrażeń) czeka na pierwszy `vector.expected` z CI (zadanie `postgres`
-     instaluje `postgresql-19-pgvector` i robi `CREATE EXTENSION vector` w bazie testowej – w Jadeite typy wektorowe są zawsze, więc
-     wzorcem jest PostgreSQL z pgvector także dla `'..' <-> '..'` bez typów: 42725, nie `tsquery`). Zostaje 8d2.
+     Stan (grudzień 2026): ✅ 8d1 gotowe – `vector.sql` (196 wyrażeń) zgodny z PostgreSQL 19 + pgvector bez żadnych różnic (`vector.expected`
+     z CI, 10 grudnia 2026; zadanie `postgres` instaluje `postgresql-19-pgvector` i robi `CREATE EXTENSION vector` – w Jadeite typy wektorowe
+     są zawsze, więc wzorcem jest PostgreSQL z pgvector także dla `'..' <-> '..'` bez typów: 42725, nie `tsquery`). Test znalazł dwie rzeczy:
+     liczby w wektorach czyta `strtof`, więc także szesnastkowe (`'[0x10]'` = 16; `scan_hex` z poprawnym zaokrągleniem), a jawne rzutowanie
+     literału na `bit(n)` obcina/dopełnia jak `varchar(n)` (błąd długości tylko przy przypisaniu do kolumny). Zostaje 8d2.
    - **8e**: PITR – archiwum WAL + czas commitu w ramkach (WAL w wersji 2).
 9. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
    (Arc + blokada odczytu cache + hash na każdą stronę), get 64 KiB ~4× wolniejszy (16 → 3,5 GiB/s,

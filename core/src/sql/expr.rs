@@ -1045,8 +1045,9 @@ impl<'a> Binder<'a> {
             Expr::Cast { expr, to, pos } => {
                 let e = self.bind(expr)?;
                 let (e, ty) = match e.1 {
-                    // VARCHAR(n) w jawnym rzutowaniu obcina, więc literał musi przejść przez `cast`
+                    // VARCHAR(n) i BIT(n) w jawnym rzutowaniu obcinają (bit także dopełnia), więc literał musi przejść przez `cast`
                     Ty::Unknown if to.is_string() => at(coerce(e, DataType::Text), *pos)?,
+                    Ty::Unknown if to.is_bits() => at(coerce(e, to.general()), *pos)?,
                     _ => at(coerce(e, *to), *pos)?,
                 };
                 match ty {
