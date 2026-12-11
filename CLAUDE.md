@@ -69,6 +69,7 @@ jadeite/
 ├── jdbc/   ← Maven (rodzic `jadeite-parent`; `./mvnw test` sam woła `cargo build --release -p jadeite-ffi`)
 │   ├── driver/       ← sterownik JDBC (artefakt `jadeite`) + dialekt Hibernate + wtyczki Flyway i Liquibase
 │   └── spring-test/  ← test akceptacyjny Spring Boot + Hibernate + Flyway/Liquibase (niepublikowany)
+├── site/   ← strona projektu (MkDocs Material, po angielsku) → GitHub Pages; włącza `CHANGELOG.md` z katalogu głównego
 └── .github/  ← CI (9c): testy na wszystkich systemach, biblioteki 8 platform, wydanie do Maven Central (RELEASING.md)
 ```
 
@@ -268,6 +269,7 @@ czas i awarie – jak TigerBeetle).
 | `scripts/third-party.py` | `THIRD-PARTY-NOTICES`: biblioteki Rusta wkompilowane w `jadeite-ffi` na 8 platformach (bez makr proceduralnych) z tekstami licencji z ich katalogów; `--check` w CI. **Po każdej zmianie zależności Rusta uruchom go i zatwierdź wynik** |
 | `.github/workflows/ci.yml` | CI: `rust` (testy na 5 systemach, clippy i debug na Linuksie x64), `native` (8 bibliotek: glibc w `manylinux_2_28`, musl w `rust:alpine` z `-crt-static`, macOS arm64 krzyżowo na maszynie Intel `macos-15-intel` – maszyn arm64 bywa brak), `java`/`java-alpine` (`./mvnw test` z JAR-em zawierającym wszystkie biblioteki, też Java 22), `release` przy tagu `v*` |
 | `.github/actions/rust/` | Instalacja rustup (gdy obraz go nie ma, np. `windows-11-arm`) + stabilny Rust z clippy |
+| `CHANGELOG.md`, `site/` | Historia zmian (Keep a Changelog, po angielsku) i strona projektu: MkDocs Material, workflow `.github/workflows/site.yml` → <https://ashkanpotasu.github.io/jadeite/>; Material kończy wsparcie 5 maja 2027 (następca: Zensical, czyta ten sam `mkdocs.yml`) |
 | `RELEASING.md` | Wydanie do Maven Central: konto, token, klucz GPG, sekrety, tag, ręczne „Publish” w portalu |
 | `jdbc/spring-test/` | Aplikacja Spring Boot (encje, repozytoria, migracje); te same scenariusze na schemacie z Flyway (`validate`) i z Hibernate (`create-drop`) |
 
@@ -1147,3 +1149,8 @@ Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 - Generator losowy w testach jest deterministyczny (xorshift) – testy muszą być powtarzalne.
 - Po każdej zmianie struktury uruchamiaj `check_integrity()` w testach.
 - Aktualizuj `README.md` i ten plik po zakończeniu fazy lub zmianie decyzji.
+- **Każda zmiana widoczna dla użytkownika** (nowa funkcja, zmiana API, poprawka błędu) trafia od razu do `CHANGELOG.md`
+  (po angielsku, sekcja `## [X.Y.Z] – unreleased`, podsekcje `Added` / `Changed` / `Fixed` / `Removed`, format Keep a Changelog).
+  Nowa funkcja lub ograniczenie – także strona `site/docs/` (`features.md`, `limitations.md`). Strona i changelog są po angielsku,
+  reszta dokumentacji po polsku (decyzja właściciela, grudzień 2026). Sprawdzenie: `mkdocs build --strict -f site/mkdocs.yml`
+  (zależności w `site/requirements.txt`).

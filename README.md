@@ -5,6 +5,9 @@ z dostępem z Javy (JDBC). Stan: **wersja 0.1.0 w Maven Central** (`io.github.as
 w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; sterownik JDBC dla Javy 22+ z obsługą
 Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika).
 
+Strona projektu (po angielsku): **<https://ashkanpotasu.github.io/jadeite/>** – start, funkcje, porównanie z H2/SQLite, ograniczenia.
+Zmiany w kolejnych wersjach: [CHANGELOG.md](CHANGELOG.md).
+
 ```bash
 cargo test --release                      # 171 testów (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
@@ -16,6 +19,7 @@ cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę n
 | `core/` | silnik bazy w Ruście (crate `jadeite`) |
 | `ffi/` | biblioteka natywna z API w C dla sterownika (crate `jadeite-ffi`, plik `libjadeite_native`) |
 | `jdbc/driver/` | sterownik JDBC w Javie (Maven, Foreign Function & Memory API – bez JNI) z dialektem Hibernate i wtyczkami Flyway i Liquibase |
+| `site/` | strona projektu (MkDocs Material, po angielsku) publikowana na GitHub Pages; historia zmian to `CHANGELOG.md` |
 | `jdbc/spring-test/` | test akceptacyjny: aplikacja Spring Boot + Hibernate + Flyway (oraz ta sama na Liquibase) na Jadeite (nie jest publikowany) |
 
 ## Przykład: Java (JDBC)

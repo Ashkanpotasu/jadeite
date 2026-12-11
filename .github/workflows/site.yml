@@ -1,0 +1,57 @@
+# Strona projektu (site/ + CHANGELOG.md) → GitHub Pages: https://ashkanpotasu.github.io/jadeite/
+# Wymaga jednorazowo: Settings → Pages → Source: „GitHub Actions”.
+name: site
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - site/**
+      - CHANGELOG.md
+      - .github/workflows/site.yml
+  pull_request:
+    paths:
+      - site/**
+      - CHANGELOG.md
+      - .github/workflows/site.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Naraz jedno wdrożenie; nowszy push nie przerywa trwającego (jak w przykładzie GitHuba).
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - run: pip install -r site/requirements.txt
+      # --strict: zły link albo brakujący plik (np. CHANGELOG.md) = błąd, nie ostrzeżenie
+      - run: mkdocs build --strict -f site/mkdocs.yml
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site/build
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

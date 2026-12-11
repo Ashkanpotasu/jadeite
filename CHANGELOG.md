@@ -1,0 +1,116 @@
+# Changelog
+
+All notable changes to Jadeite are listed here, newest first. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/) (before 1.0, a minor version may change public APIs).
+
+Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
+
+## [0.2.0] – unreleased
+
+Focus: the gaps you hit first when you move tests from H2 to Jadeite.
+
+### Added
+
+- **In-memory databases.** `jdbc:jadeite:mem:name` is shared by every connection in the process that uses the
+  same name. `jdbc:jadeite:mem:` with no name is private to one connection.
+    - The database disappears when its last connection closes, unless `;keepAlive=true` keeps it for the life
+      of the process (like `DB_CLOSE_DELAY=-1` in H2).
+    - Transactions, MVCC and SQL work exactly as with a file. `backupTo` writes the database to a file.
+    - In Rust, use `Db::memory()` or `Db::memory_with(options)`.
+- **Savepoints**, with the same semantics as PostgreSQL:
+    - SQL: `SAVEPOINT`, `ROLLBACK TO [SAVEPOINT]`, `RELEASE [SAVEPOINT]`.
+    - Rolling back to a savepoint also undoes DDL and `SET` / `SET LOCAL`.
+    - After an error, the transaction can continue from a savepoint. Without one, it is aborted (`25P02`).
+    - Rust: `Transaction::savepoint`, `rollback_to` and `release`.
+    - JDBC: `Connection.setSavepoint`, `rollback(Savepoint)` and `releaseSavepoint`; `supportsSavepoints()` is now `true`.
+    - Spring `PROPAGATION_NESTED` works with `JdbcTransactionManager`. `JpaTransactionManager` does not support
+      nested transactions with any database.
+
+### Changed
+
+- The JDBC driver reports its version (`Driver.getMajorVersion`, `DatabaseMetaData.getDriverVersion`) from the
+  artifact version instead of constants in the code.
+- Rust API: `StatementInfo` (from `Db::describe`) has a new `savepoint` field and is no longer `Copy`.
+
+## [0.1.0] – 2026-12-11
+
+First public release.
+
+### Storage engine
+
+- **Single-file database** (`.jdt`) with 4 KiB pages. Every page has a CRC32C checksum that also covers the page
+  number, so a page written to the wrong place is detected.
+- **Write-ahead log**: ACID transactions, crash recovery, two durability modes:
+    - `full` (default): fsync on every commit.
+    - `normal`: faster; recent commits can be lost on power failure, but the database never becomes corrupt.
+- **Crash tests**: a simulated disk crashes at every write operation, including during recovery, and loses or
+  tears unsynced writes.
+- **MVCC**: readers work on consistent snapshots and never block the writer, or each other. There is one writer at
+  a time. Group commit shares one fsync between commits from many threads.
+- **Large values** up to 1 GiB, stored in overflow pages.
+- **LZ4 compression** of large values, on by default and used only when it saves space.
+- **Optional encryption** of the database and the WAL: XAES-256-GCM per page, with the data key protected by a
+  password through Argon2id. Changing the password takes a fraction of a second.
+- **Online backup** from a snapshot while the application keeps working. A backup can also encrypt, decrypt or
+  re-key the database.
+- **Point-in-time recovery**: a WAL archive, then restore from a backup to the end of the archive, a moment, a
+  transaction number, or a named point created with `pg_create_restore_point`.
+- **Corruption never causes a crash.** Damaged data produces an error, and `check_integrity()` verifies the
+  whole file.
+
+### SQL (PostgreSQL dialect)
+
+- **Statements:** tables, `INSERT`, `SELECT`, `UPDATE`, `DELETE` and `RETURNING`.
+- **Joins and subqueries:** all join types, subqueries (`IN`, `EXISTS`, `ANY`/`ALL`, correlated), `CASE`.
+- **Queries:** `GROUP BY` and aggregates, `WITH` (also `RECURSIVE`), `UNION` / `INTERSECT` / `EXCEPT`, `VALUES`,
+  window functions, `EXPLAIN`.
+- **Constraints:** primary keys, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`, foreign keys with `CASCADE` /
+  `SET NULL` / `SET DEFAULT` / `RESTRICT`.
+- **Generated values:** `IDENTITY` columns and sequences.
+- **Indexes:** B-tree indexes, including expression indexes and partial indexes.
+- **Schema changes:** `ALTER TABLE`, `ALTER SEQUENCE`.
+- **Row locking:** `SELECT ... FOR UPDATE` / `FOR SHARE` with `NOWAIT`, `SKIP LOCKED` and `OF`.
+- **Metadata:** `information_schema`, as Hibernate, Flyway and Liquibase need it.
+- **Planner:** a cost-based planner chooses keys, ranges and indexes, picks the join order, and reads `ORDER BY ... LIMIT`
+  straight from an index without sorting.
+- **Types:** `smallint`, `integer`, `bigint`, `numeric(p,s)`, `real`, `double precision`, `boolean`, `text`,
+  `varchar(n)`, `char(n)`, `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, `interval`, `json`,
+  `jsonb`, `tsvector`, `tsquery`, `vector`, `halfvec`, `sparsevec`, `bit(n)`, `bit varying(n)`.
+- **PostgreSQL functions** for text, numbers, dates and intervals, with PostgreSQL result types and error codes.
+- **Set-returning functions in `FROM`:** `generate_series`, `unnest`, `jsonb_array_elements`, `jsonb_each`,
+  `jsonb_object_keys`. They are implicitly lateral, as in PostgreSQL.
+- **JSON:** `jsonb` and `json` with PostgreSQL operators and functions, plus GIN indexes (`jsonb_ops`,
+  `jsonb_path_ops`).
+- **Full-text search:**
+    - `to_tsvector`, `to_tsquery`, `websearch_to_tsquery` and the other query constructors.
+    - The `@@` operator, phrases, prefixes and weights.
+    - Ranking with `ts_rank` and `ts_rank_cd`, and `ts_headline`.
+    - Configurations: `simple` plus 31 languages, as in PostgreSQL 19 (Snowball 3.2 stemmers). Polish has its own
+      stop-word list.
+    - GIN indexes.
+- **Vectors, as in pgvector:**
+    - Types `vector`, `halfvec`, `sparsevec` and `bit`.
+    - Distance operators `<->`, `<#>`, `<=>`, `<+>`, `<~>`, `<%>`, plus functions and aggregates.
+    - HNSW indexes with all of pgvector's operator classes, `hnsw.ef_search` and `hnsw.iterative_scan`. Deleted rows are
+      removed from the graph immediately, so no `VACUUM` is needed.
+- **Sessions:** `SET`, `SET LOCAL`, `RESET` and `SHOW` for the `hnsw.*` parameters.
+- **Compatibility tests:** full-text search, vectors and SQLSTATE error codes are checked against a real
+  PostgreSQL 19 server, with pgvector for the vector tests.
+
+### Java
+
+- **JDBC 4.3 driver** for Java 22+. It uses the Foreign Function & Memory API, with no JNI.
+- **One JAR for 8 platforms:** Linux glibc and musl, macOS and Windows, each on x64 and arm64.
+- **URL:** `jdbc:jadeite:<path>;key=value`. The keys are `password`, `sync`, `busyTimeout`, `cachePages`,
+  `compression` and `walArchive`.
+- **Transactions** as in PostgreSQL: READ COMMITTED by default, SERIALIZABLE, read-only.
+- **Streaming results:** rows arrive in batches, like a cursor.
+- **Driver-specific API:** `JadeiteConnection.backupTo`, password change, checkpoint, `lastCommit`.
+  `JadeiteDriver.restore` and `pruneArchive` handle point-in-time recovery.
+- **Frameworks:** `DatabaseMetaData`, a Hibernate 7 dialect (`JadeiteDialect`, detected automatically), and
+  Flyway 12+ and Liquibase 5+ plugins, all inside the driver JAR.
+- **Tested** with a Spring Boot application using Hibernate with Flyway, and the same application with Liquibase.
+
+[0.2.0]: https://github.com/Ashkanpotasu/jadeite/compare/v0.1.0...main
+[0.1.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.1.0

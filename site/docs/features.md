@@ -1,0 +1,141 @@
+# Features
+
+## SQL
+
+Jadeite implements a large part of PostgreSQL's SQL. Where it behaves like PostgreSQL, it does so exactly. Syntax that
+PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature not supported).
+
+| Area | What works |
+|---|---|
+| Statements | `CREATE` / `DROP TABLE`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `RETURNING`, `INSERT ... SELECT`, `ALTER TABLE`, `ALTER SEQUENCE`, `EXPLAIN SELECT` |
+| Queries | `WHERE`, `ORDER BY`, `LIMIT` / `OFFSET` / `FETCH`, `GROUP BY`, `HAVING`, `DISTINCT`, aggregates, `CASE` |
+| Joins | `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `USING` |
+| Subqueries | `IN`, `EXISTS`, `ANY` / `ALL`, in `FROM`, correlated |
+| Composition | `WITH` (also `RECURSIVE`), `UNION`, `INTERSECT`, `EXCEPT`, `VALUES` |
+| Window functions | `row_number`, `rank`, `lag`, `lead`, `sum(...) OVER`, `ROWS` frames and more |
+| Constraints | `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`, foreign keys (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`) |
+| Generated values | `GENERATED ... AS IDENTITY`, sequences (`nextval`, `setval`) |
+| Indexes | `CREATE [UNIQUE] INDEX`, on expressions (`lower(email)`, `(body->>'email')`), partial (`WHERE deleted_at IS NULL`), GIN, HNSW |
+| Transactions | `BEGIN` / `COMMIT` / `ROLLBACK`, savepoints (0.2.0), `SELECT ... FOR UPDATE` / `FOR SHARE` (`NOWAIT`, `SKIP LOCKED`, `OF`) |
+| Sessions | `SET`, `SET LOCAL`, `RESET`, `SHOW` (`hnsw.*` parameters) |
+| Metadata | `information_schema` (tables, columns, constraints, sequences...) |
+| Errors | SQLSTATE codes as in PostgreSQL (`23505`, `23503`, `42P01`, `25P02`...) |
+
+The **planner** estimates costs from the live B+trees (no `ANALYZE` needed). It chooses between the primary key,
+ranges and indexes, orders joins, and reads `ORDER BY ... LIMIT` directly from an index without sorting. Plans are
+cached per SQL text.
+
+### Types
+
+`smallint`, `integer`, `bigint`, `numeric(p,s)`, `real`, `double precision`, `boolean`, `text`, `varchar(n)`,
+`char(n)`, `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, `interval` (with fields and precision, e.g.
+`interval day to second(3)`), `json`, `jsonb`, `tsvector`, `tsquery`, `vector(n)`, `halfvec(n)`, `sparsevec(n)`,
+`bit(n)`, `bit varying(n)`.
+
+### Functions
+
+PostgreSQL functions with PostgreSQL result types and error codes:
+
+- **Text:** `substring`, `position`, `trim`, `left`, `right`, `lpad`, `rpad`, `replace`, `split_part`, `concat`,
+  `concat_ws`, `initcap`, `upper`, `lower`, and more.
+- **Numbers:** `round`, `trunc`, `ceil`, `floor`, `mod`, `power`, `sqrt`, `ln`, `log`, trigonometry, `random`,
+  `greatest`, `least`.
+- **Dates:** `now`, `extract`, `date_part`, `date_trunc`, `age`, `justify_*`, `make_interval`, and arithmetic as in
+  PostgreSQL (`now() - interval '1 day'`).
+- **Set-returning functions in `FROM`:** `generate_series`, `unnest`, `jsonb_array_elements`, `jsonb_each`,
+  `jsonb_object_keys`. They support `WITH ORDINALITY` and are implicitly lateral.
+
+## JSON
+
+`jsonb` (binary, keys sorted, comparable and indexable) and `json` (validated text), with PostgreSQL operators and
+functions:
+
+- **Operators:** `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `||`, `-`, `#-`.
+- **Functions:** `jsonb_set`, `jsonb_insert`, `jsonb_build_object`, `jsonb_strip_nulls`, `jsonb_pretty`, and more.
+- **Aggregates:** `jsonb_agg`, `jsonb_object_agg`.
+- **Indexes:** GIN with `jsonb_ops` (`@>`, `?`, `?|`, `?&`) or the smaller `jsonb_path_ops` (`@>` only).
+
+```sql
+CREATE TABLE doc (id INT PRIMARY KEY, body JSONB);
+CREATE INDEX ON doc USING gin (body);
+CREATE INDEX doc_email ON doc ((body->>'email'));
+SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a"]}';
+```
+
+## Full-text search
+
+PostgreSQL full-text search, checked against a real PostgreSQL 19 server:
+
+- **Search:** `to_tsvector`, `to_tsquery`, `plainto_tsquery`, `phraseto_tsquery` and `websearch_to_tsquery`, matched
+  with the `@@` operator. Queries support phrases (`<->`), prefixes (`cat:*`) and weights.
+- **Ranking:** `ts_rank` and `ts_rank_cd`.
+- **Highlighting:** `ts_headline` with all its options.
+- **Configurations:** `simple` and 31 languages, as in PostgreSQL 19, using the latest Snowball stemmers. Polish
+  has its own stop-word list, which PostgreSQL lacks.
+- **Indexes:** GIN on a `tsvector` column or on an expression such as `to_tsvector('polish', body)`.
+
+```sql
+SELECT id, ts_headline('english', body, q)
+FROM doc, websearch_to_tsquery('english', 'cheap laptops -used') q
+WHERE v @@ q
+ORDER BY ts_rank(v, q) DESC
+LIMIT 10;
+```
+
+## Vectors
+
+Compatible with pgvector (same results, messages and error codes, checked against PostgreSQL with pgvector):
+
+- **Types:** `vector` (float4, up to 16,000 dimensions), `halfvec` (float2), `sparsevec` and `bit`.
+- **Distances:** `<->` (L2), `<#>` (negative inner product), `<=>` (cosine), `<+>` (L1), `<~>` (Hamming) and
+  `<%>` (Jaccard), plus functions, arithmetic, `l2_normalize`, `binary_quantize`, `subvector`, `avg` and `sum`.
+- **HNSW indexes:**
+    - All of pgvector's operator classes, with `WITH (m, ef_construction)`.
+    - Search tuning with `SET hnsw.ef_search` and `hnsw.iterative_scan`.
+    - Partial and expression indexes.
+    - Deleting a row repairs the graph immediately, so `VACUUM` is not needed.
+- **From Java**, a vector is a `float[]`: `setObject(1, new float[] {...})`, `getObject(1, float[].class)`.
+
+```sql
+CREATE TABLE item (id INT PRIMARY KEY, embedding VECTOR(3));
+CREATE INDEX ON item USING hnsw (embedding vector_cosine_ops);
+SET hnsw.ef_search = 100;
+SELECT id FROM item ORDER BY embedding <=> '[1,0.5,0.05]' LIMIT 5;
+```
+
+## Storage and reliability
+
+| Area | Details |
+|---|---|
+| File | One file (`.jdt`) plus a write-ahead log (`.jdt-wal`); 4 KiB pages with CRC32C checksums seeded with the page number |
+| Transactions | ACID; crash recovery from the WAL; durability `full` (fsync per commit) or `normal` |
+| Crash testing | A simulated disk crashes at every write operation, including during recovery, and loses or tears unsynced writes |
+| Concurrency | MVCC: readers see a consistent snapshot and never block the writer; one writer at a time; group commit |
+| Large values | Up to 1 GiB per value; LZ4 compression when it saves space |
+| Encryption | Optional, database and WAL: XAES-256-GCM per page, detects modified and swapped pages; key protected by a password (Argon2id) |
+| Backup | Online, from a snapshot, atomic (the file appears only when complete), every page verified; can encrypt, decrypt or re-key |
+| Point-in-time recovery | WAL archive; restore to the end of the archive, a moment, a transaction number or a named restore point (`pg_create_restore_point`) |
+| Corruption | Damaged data gives an error, never a crash; `check_integrity()` verifies the whole file |
+| In-memory | Same engine without a disk (0.2.0) |
+
+## Performance
+
+Measured on a MacBook Air (Apple Silicon), 1 million rows. These are Jadeite's own numbers;
+comparisons with other databases have not been measured yet.
+
+| Operation | Throughput |
+|---|---|
+| SQL `INSERT`, one transaction | ~1,240,000 rows/s |
+| SQL `SELECT` by primary key | ~1,050,000 /s |
+| SQL `SELECT` by `UNIQUE` column | ~910,000 /s |
+| SQL `UPDATE` by primary key, one transaction | ~480,000 /s |
+| SQL `JOIN` 1M × 1M on the primary key | ~1,070,000 rows/s |
+| SQL `GROUP BY`, 100 groups | ~4,500,000 rows/s |
+| JDBC (Java 25): `INSERT` in one transaction / `SELECT` by primary key | ~980,000 / ~740,000 /s |
+| Autocommit `INSERT`: in memory / file `normal` / file `full` | ~510,000 / ~59,000 / ~260 /s |
+| Key–value `get`, 1 / 8 threads | ~1,350,000 / ~2,800,000 /s |
+| HNSW search, 100k × `vector(128)`, `ef_search` 40 | ~4,700 queries/s |
+
+With `sync=full`, every commit waits for a real fsync. On macOS that limits a single thread to about 250 commits
+per second, and group commit shares one fsync between threads. Use `sync=normal` or batch work into transactions
+when you need more.

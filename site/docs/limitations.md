@@ -1,0 +1,66 @@
+# Limitations
+
+What the current version does not do yet. Unsupported PostgreSQL syntax gives the error `0A000` (feature not
+supported); Jadeite never silently does something different.
+
+## SQL
+
+- **Not yet supported:**
+    - `TRUNCATE` and views (planned for 0.2.0).
+    - Array types (planned for 0.3.0). `unnest` accepts only `ARRAY[...]` and `'{...}'::type[]` literals.
+    - `NATURAL` joins and `LATERAL` before a subquery.
+    - Data-modifying statements inside `WITH`.
+    - `UPDATE ... FROM` and `DELETE ... USING`.
+    - Window frames `RANGE n` and `GROUPS`.
+    - `DEFERRABLE` foreign keys.
+- **Functions:** `to_char`, `to_date`, `format` and regular expressions (`~`, `regexp_*`, `substring(x FROM 'pattern')`)
+  are missing. `sqrt`, `exp`, `ln`, `log` and `power` work on `double precision` but not on `numeric`.
+- **Set-returning functions** work only in `FROM`, not in the select list.
+- **Time:** the time zone is always UTC and dates use ISO format only.
+- **Special values:** `interval` has no infinity, and `numeric` has no `NaN` or infinity.
+- **`SET`** supports only the `hnsw.*` parameters.
+- **Size limits:** a primary key or index key is at most 512 bytes; a value is at most 1 GiB and is held in memory
+  whole (no BLOB streaming).
+
+## Indexes
+
+- **Not supported:** `DESC`, `NULLS FIRST/LAST`, `COLLATE`, `INCLUDE` and `CONCURRENTLY`.
+- **Partial indexes** are used when the query's `WHERE` clearly contains the index condition. PostgreSQL also
+  proves implications such as `x > 10` ⇒ `x > 5`.
+- **GIN:**
+    - Indexes one column or expression only.
+    - `OR` between separate `WHERE` conditions does not use the index (`v @@ 'a | b'` does).
+    - Indexes are larger than PostgreSQL's, because row lists are not compressed.
+- **HNSW:**
+    - Results are approximate, as in pgvector.
+    - The build is single-threaded.
+    - Pages of deleted nodes are reused, but return to the file only after `DROP INDEX`.
+    - Many identical or nearly identical vectors can weaken the graph, as in any HNSW implementation.
+
+## Concurrency
+
+- **One writing transaction at a time**, with any number of readers. Readers never wait.
+- **`SELECT ... FOR UPDATE` locks the whole database** until commit, not single rows. Results are the same as in
+  PostgreSQL. However, two transactions locking different rows wait for each other, and `SKIP LOCKED` waits instead
+  of skipping.
+- **A long-running reader** keeps the WAL file growing until it finishes.
+
+## JDBC
+
+- **Not yet supported:** `CallableStatement`, `ParameterMetaData`, `getBlob` / `getClob` (`getBytes` and
+  `getString` work), scrollable and updatable result sets, `Statement.cancel` and query timeouts.
+- **Settings are per database:** `busyTimeout` and the other settings are taken from the first connection to a
+  database.
+- **In-memory databases** with `keepAlive=true` live until the process ends; there is no `SHUTDOWN` yet.
+
+## Encryption, backup and recovery
+
+- **Encryption is chosen when a database is created.** To encrypt or decrypt an existing database, make a backup
+  with the new setting and replace the file.
+- **Compression and encryption together** reveal how well data compresses. If you store secrets in the same value
+  as data supplied by an attacker, you can turn compression off.
+- **Backups** are page-for-page copies, the same size as the database.
+- **Point-in-time recovery:**
+    - It needs a backup made with the same encryption.
+    - The archive receives transactions at checkpoints, so the newest ones are only in the database's own WAL until
+      the next checkpoint.

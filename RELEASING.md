@@ -35,6 +35,9 @@ i zatwierdzić wynik; CI (`rust`, Linux x64) sprawdza, że plik jest aktualny.
 
 ## Wydanie
 
+0. **Historia zmian i strona.** W `CHANGELOG.md` zmień nagłówek `## [X.Y.Z] – unreleased` na datę wydania i popraw link
+   na dole (`compare/vA...vB`, nowa wersja → `releases/tag/vX.Y.Z`); na stronie (`site/docs/index.md`, `getting-started.md`)
+   wpisz nową wersję w przykładach zależności. Po pushu na `main` workflow `site` sam publikuje stronę.
 1. Wersja w tagu, bez `-SNAPSHOT` (CI ustawia ją w pom-ach na czas budowania; w repozytorium zostaje `-SNAPSHOT`).
    Sterownik czyta wersję z pom-a (`version.properties` filtrowany przez Mavena), więc `DatabaseMetaData` sam pokaże wersję z taga.
    Po wydaniu podbij w repozytorium następną wersję: trzy pom-y (`X.Y.0-SNAPSHOT`) i `core/Cargo.toml`, `ffi/Cargo.toml`. Tag:
@@ -58,6 +61,8 @@ i zatwierdzić wynik; CI (`rust`, Linux x64) sprawdza, że plik jest aktualny.
    (<https://repo1.maven.org/maven2/io/github/ashkanpotasu/jadeite/>); wyszukiwarki (mvnrepository.com) pokazują go później.
 
 ## Historia wydań
+
+Co zawiera każda wersja: [CHANGELOG.md](CHANGELOG.md) (także na stronie <https://ashkanpotasu.github.io/jadeite/changelog/>).
 
 | Wersja | Data | Uwagi |
 |---|---|---|
