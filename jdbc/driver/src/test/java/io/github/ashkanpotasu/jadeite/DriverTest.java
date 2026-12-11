@@ -23,6 +23,7 @@ import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.SQLNonTransientConnectionException;
 import java.sql.SQLSyntaxErrorException;
 import java.sql.SQLTransientException;
+import java.sql.Savepoint;
 import java.sql.Statement;
 import java.sql.Timestamp;
 import java.sql.Types;
@@ -842,6 +843,41 @@ class DriverTest {
                 assertArrayEquals(new int[] {1}, e.getUpdateCounts());
             }
             assertEquals("6", one(c, "SELECT count(*) FROM t"));
+        }
+    }
+
+    @Test
+    void savepoints() throws Exception {
+        try (Connection c = open()) {
+            assertTrue(c.getMetaData().supportsSavepoints());
+            exec(c, "CREATE TABLE t (id INT PRIMARY KEY)");
+            assertEquals("25P01", assertThrows(SQLException.class, c::setSavepoint).getSQLState());
+            c.setAutoCommit(false);
+            exec(c, "INSERT INTO t VALUES (1)");
+            Savepoint unnamed = c.setSavepoint();
+            assertEquals(1, unnamed.getSavepointId());
+            assertThrows(SQLException.class, unnamed::getSavepointName);
+            exec(c, "INSERT INTO t VALUES (2)");
+            Savepoint named = c.setSavepoint("Krok \"2\"");
+            assertEquals("Krok \"2\"", named.getSavepointName());
+            exec(c, "INSERT INTO t VALUES (3)");
+            // błąd: transakcja czeka na powrót do savepointu
+            assertEquals("23505", assertThrows(SQLException.class, () -> exec(c, "INSERT INTO t VALUES (3)")).getSQLState());
+            assertEquals("25P02", assertThrows(SQLException.class, () -> one(c, "SELECT 1")).getSQLState());
+            c.rollback(named);
+            assertEquals("1,2", one(c, "SELECT min(id) || ',' || max(id) FROM t"));
+            c.rollback(unnamed);
+            assertEquals("1", one(c, "SELECT count(*) FROM t"));
+            c.releaseSavepoint(unnamed); // zwalnia też późniejszy „named”
+            assertEquals("3B001", assertThrows(SQLException.class, () -> c.rollback(unnamed)).getSQLState()); // sterownik
+            assertEquals("3B001", assertThrows(SQLException.class, () -> c.rollback(named)).getSQLState()); // baza
+            c.rollback();
+            exec(c, "INSERT INTO t VALUES (1)");
+            Savepoint s = c.setSavepoint("s");
+            exec(c, "INSERT INTO t VALUES (2)");
+            c.releaseSavepoint(s);
+            c.commit();
+            assertEquals("2", one(c, "SELECT count(*) FROM t"));
         }
     }
 

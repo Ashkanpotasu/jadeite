@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use jadeite::{
-    ColumnInfo, Db, Error, IndexInfo, Options, ReadTransaction, Row, RowLock, Rows, SessionHandle, StatementInfo, SyncMode, Transaction,
-    Value,
+    ColumnInfo, Db, Error, IndexInfo, Options, ReadTransaction, Row, RowLock, Rows, SavepointCommand, SessionHandle, SettingsMark,
+    StatementInfo, SyncMode, Transaction, Value,
 };
 use self_cell::self_cell;
 use zeroize::Zeroizing;
@@ -102,6 +102,23 @@ pub struct Conn {
     session: SessionHandle,
     /// Otwarty blok ustawień transakcji JDBC (`setAutoCommit(false)`).
     block: bool,
+    /// Savepointy transakcji JDBC, od najstarszego.
+    savepoints: Vec<Savepoint>,
+    /// Licznik nazw savepointów w transakcji rdzenia (nazwy użytkownika mogą się powtarzać).
+    next_savepoint: u64,
+}
+
+/// Savepoint połączenia. Utworzony przed pierwszym zapisem transakcji (READ COMMITTED bierze pisarza leniwie)
+/// nie ma odpowiednika w transakcji rdzenia: powrót do niego porzuca całego pisarza.
+struct Savepoint {
+    name: String,
+    /// Nazwa w transakcji rdzenia (`None` = sprzed pisarza).
+    core: Option<String>,
+    settings: SettingsMark,
+}
+
+fn aborted() -> Error {
+    sql_error("25P02", "current transaction is aborted, commands ignored until end of transaction block")
 }
 
 impl Conn {
@@ -116,6 +133,8 @@ impl Conn {
             failed: false,
             session: SessionHandle::default(),
             block: false,
+            savepoints: Vec::new(),
+            next_savepoint: 0,
         }
     }
 
@@ -134,23 +153,45 @@ impl Conn {
     }
 
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Outcome, Error> {
-        if self.failed {
-            return Err(sql_error("25P02", "current transaction is aborted, commands ignored until end of transaction block"));
-        }
         let result = self.run(sql, params);
-        if result.is_err() && !self.autocommit {
-            self.failed = true;
-            self.end();
+        if result.is_err() {
+            self.on_error();
         }
         result
     }
 
-    fn run(&mut self, sql: &str, params: &[Value]) -> Result<Outcome, Error> {
-        let info = self.db.describe(sql)?;
-        if !self.autocommit && !self.block {
-            self.db.attach(&self.session).open_block();
-            self.block = true;
+    /// Błąd w transakcji: bez savepointów koniec transakcji (czeka na rollback), z nimi – na `ROLLBACK TO`.
+    fn on_error(&mut self) {
+        if !self.autocommit && !self.failed {
+            self.failed = true;
+            if self.savepoints.is_empty() {
+                self.end();
+            }
         }
+    }
+
+    fn run(&mut self, sql: &str, params: &[Value]) -> Result<Outcome, Error> {
+        let info = match self.db.describe(sql) {
+            Err(_) if self.failed => return Err(aborted()),
+            info => info?,
+        };
+        if self.failed && !matches!(info.savepoint, Some(SavepointCommand::RollbackTo(_))) {
+            return Err(aborted());
+        }
+        if let Some(command) = &info.savepoint {
+            if self.autocommit {
+                let what = match command {
+                    SavepointCommand::Create(_) => "SAVEPOINT",
+                    SavepointCommand::RollbackTo(_) => "ROLLBACK TO SAVEPOINT",
+                    SavepointCommand::Release(_) => "RELEASE SAVEPOINT",
+                };
+                return Err(sql_error("25P01", format!("{what} can only be used in transaction blocks")));
+            }
+            self.open_block();
+            self.savepoint_command(command)?;
+            return Ok(Outcome::Count(0));
+        }
+        self.open_block();
         if info.session {
             return self.session_command(sql, params, info);
         }
@@ -197,6 +238,57 @@ impl Conn {
         Ok(Outcome::Count(self.db.attach(&self.session).execute(sql, params)?))
     }
 
+    fn open_block(&mut self) {
+        if !self.autocommit && !self.block {
+            self.db.attach(&self.session).open_block();
+            self.block = true;
+        }
+    }
+
+    /// `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` w transakcji JDBC.
+    fn savepoint_command(&mut self, command: &SavepointCommand) -> Result<(), Error> {
+        let find = |list: &[Savepoint], name: &str| {
+            list.iter().rposition(|s| s.name == name).ok_or_else(|| sql_error("3B001", format!("savepoint \"{name}\" does not exist")))
+        };
+        match command {
+            SavepointCommand::Create(name) => {
+                let settings = self.session.settings_mark();
+                let core = match &mut self.writer {
+                    Some(w) => {
+                        self.next_savepoint += 1;
+                        let core = format!("jdbc {}", self.next_savepoint);
+                        w.with_dependent_mut(|_, tx| tx.as_mut().ok_or(Error::TransactionAborted)?.savepoint(&core))?;
+                        Some(core)
+                    }
+                    None => None,
+                };
+                self.savepoints.push(Savepoint { name: name.clone(), core, settings });
+            }
+            SavepointCommand::RollbackTo(name) => {
+                let i = find(&self.savepoints, name)?;
+                match (&self.savepoints[i].core, &mut self.writer) {
+                    (Some(core), Some(w)) => {
+                        w.with_dependent_mut(|_, tx| tx.as_mut().ok_or(Error::TransactionAborted)?.rollback_to(core))?
+                    }
+                    // savepoint sprzed pisarza: wszystkie zapisy transakcji są późniejsze
+                    _ => self.writer = None,
+                }
+                self.session.restore_settings(&self.savepoints[i].settings);
+                self.savepoints.truncate(i + 1);
+                self.failed = false;
+            }
+            SavepointCommand::Release(name) => {
+                let i = find(&self.savepoints, name)?;
+                // w rdzeniu zwalniamy najstarszy z zwalnianych, który tam jest (i wszystkie późniejsze)
+                if let (Some(core), Some(w)) = (self.savepoints[i..].iter().find_map(|s| s.core.as_ref()), &mut self.writer) {
+                    w.with_dependent_mut(|_, tx| tx.as_mut().ok_or(Error::TransactionAborted)?.release(core))?;
+                }
+                self.savepoints.truncate(i);
+            }
+        }
+        Ok(())
+    }
+
     fn stream(&self, sql: &str, params: &[Value]) -> Result<Outcome, Error> {
         let rows = Streaming::try_new(self.db.clone(), |db| db.attach(&self.session).query(sql, params))?;
         let columns = rows.with_dependent(|_, r| r.columns().to_vec());
@@ -215,7 +307,7 @@ impl Conn {
     /// Indeksy widziane przez to połączenie: w transakcji piszącej razem z jej zmianami schematu.
     pub fn indexes(&mut self) -> Result<Vec<IndexInfo>, Error> {
         if self.failed {
-            return Err(sql_error("25P02", "current transaction is aborted, commands ignored until end of transaction block"));
+            return Err(aborted());
         }
         let result = if let Some(w) = &mut self.writer {
             w.with_dependent_mut(|_, tx| tx.as_mut().ok_or(Error::TransactionAborted)?.indexes())
@@ -224,9 +316,8 @@ impl Conn {
         } else {
             self.db.indexes()
         };
-        if result.is_err() && !self.autocommit {
-            self.failed = true;
-            self.end();
+        if result.is_err() {
+            self.on_error();
         }
         result
     }
@@ -248,6 +339,7 @@ impl Conn {
     fn end(&mut self) {
         self.writer = None; // Drop transakcji = rollback
         self.reader = None;
+        self.savepoints.clear();
         self.close_block(false);
     }
 
@@ -265,6 +357,7 @@ impl Conn {
             return Err(sql_error("25P02", "the transaction was aborted after an earlier error and has been rolled back"));
         }
         self.reader = None;
+        self.savepoints.clear();
         let result = match self.writer.take() {
             Some(mut w) => w.with_dependent_mut(|_, tx| tx.take().map_or(Ok(()), Transaction::commit)),
             None => Ok(()),

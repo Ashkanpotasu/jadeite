@@ -1576,3 +1576,88 @@ fn memory_database_concurrent_transfers() {
     }
     db.check_integrity().unwrap();
 }
+
+/// Savepointy na API klucz–wartość: losowe zmiany, zagnieżdżone savepointy, powroty i zwolnienia porównane
+/// ze stosem modeli. Mały cache wypycha strony do WAL także między savepointami; po każdej transakcji integralność,
+/// co jakiś czas ponowne otwarcie (odtworzenie z WAL po zamknięciu bez checkpointu nie dotyczy – `close` robi checkpoint).
+#[test]
+fn savepoints_match_reference_model() {
+    type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+    let t = TempPath::new("savepoint-model");
+    let mut model = Model::new();
+    let mut rng = Rng(0x5A7E);
+    let mut db = Db::open_with(&t.0, small_cache()).unwrap();
+    for round in 0..200 {
+        let mut tx = db.begin().unwrap();
+        let mut current = model.clone();
+        // stos: (nazwa, stan w chwili savepointu)
+        let mut stack: Vec<(String, Model)> = Vec::new();
+        for step in 0..1 + rng.below(60) {
+            match rng.below(12) {
+                0 => {
+                    let name = format!("s{}", rng.below(4));
+                    tx.savepoint(&name).unwrap();
+                    stack.push((name, current.clone()));
+                }
+                1 if !stack.is_empty() => {
+                    let name = stack[rng.below(stack.len() as u64) as usize].0.clone();
+                    let i = stack.iter().rposition(|s| s.0 == name).unwrap();
+                    tx.rollback_to(&name).unwrap();
+                    current = stack[i].1.clone();
+                    stack.truncate(i + 1);
+                }
+                2 if !stack.is_empty() => {
+                    let name = stack[rng.below(stack.len() as u64) as usize].0.clone();
+                    let i = stack.iter().rposition(|s| s.0 == name).unwrap();
+                    tx.release(&name).unwrap();
+                    stack.truncate(i);
+                }
+                3 => {
+                    assert_eq!(tx.rollback_to("missing").unwrap_err().sqlstate(), "3B001");
+                    if stack.is_empty() {
+                        break; // bez savepointu błąd wycofał transakcję
+                    }
+                    // po błędzie transakcja czeka na ROLLBACK TO
+                    assert!(matches!(tx.put(b"x", b"y"), Err(Error::TransactionAborted)));
+                    let i = rng.below(stack.len() as u64) as usize;
+                    let name = stack[i].0.clone();
+                    let i = stack.iter().rposition(|s| s.0 == name).unwrap();
+                    tx.rollback_to(&name).unwrap();
+                    current = stack[i].1.clone();
+                    stack.truncate(i + 1);
+                }
+                _ => {
+                    let n = if rng.below(20) == 0 { 300 } else { 1 + rng.below(8) };
+                    for _ in 0..n {
+                        let key = rng.bytes(1, 6);
+                        if rng.below(3) == 0 {
+                            assert_eq!(tx.delete(&key).unwrap(), current.remove(&key).is_some());
+                        } else {
+                            let val = if rng.below(25) == 0 { pattern(6_000, step as u8) } else { rng.bytes(0, 80) };
+                            tx.put(&key, &val).unwrap();
+                            current.insert(key, val);
+                        }
+                    }
+                }
+            }
+            if rng.below(8) == 0 {
+                let expected: Vec<_> = current.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                assert_eq!(collect(tx.iter()), expected, "round {round}");
+            }
+        }
+        if rng.below(5) == 0 || matches!(tx.get(b"probe"), Err(Error::TransactionAborted)) {
+            tx.rollback();
+            // przerwana transakcja (błąd bez savepointu) też się wycofuje
+        } else {
+            tx.commit().unwrap();
+            model = current;
+        }
+        assert_eq!(db.check_integrity().unwrap().entries, model.len() as u64, "round {round}");
+        let expected: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        assert_eq!(collect(db.iter()), expected, "round {round}");
+        if round % 40 == 39 {
+            db.close().unwrap();
+            db = Db::open_with(&t.0, small_cache()).unwrap();
+        }
+    }
+}

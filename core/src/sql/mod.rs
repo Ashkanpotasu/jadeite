@@ -51,7 +51,7 @@ pub use interval::{Interval, IntervalFields};
 pub use json::{Json, Jsonb};
 pub use numeric::Numeric;
 pub use bits::BitString;
-pub use settings::SessionHandle;
+pub use settings::{SessionHandle, SettingsMark};
 pub(crate) use settings::Settings;
 pub use tsearch::{TsQuery, TsVector};
 pub use vector::{HalfVec, SparseVec, Vector};
@@ -72,8 +72,19 @@ pub(crate) struct Shared {
     statements: RwLock<HashMap<String, Arc<parser::Parsed>>>,
 }
 
+/// Instrukcja savepointu (jak w PostgreSQL); nazwa po zamianie na małe litery, jak każdy identyfikator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavepointCommand {
+    /// `SAVEPOINT nazwa`
+    Create(String),
+    /// `ROLLBACK TO [SAVEPOINT] nazwa`
+    RollbackTo(String),
+    /// `RELEASE [SAVEPOINT] nazwa`
+    Release(String),
+}
+
 /// Opis instrukcji SQL bez jej wykonania ([`Db::describe`](crate::Db::describe)).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatementInfo {
     /// Liczba parametrów `$n`.
     pub params: usize,
@@ -85,6 +96,8 @@ pub struct StatementInfo {
     pub lock: Option<RowLock>,
     /// `SET`, `RESET` albo `SHOW`: ustawienia sesji ([`Db::session`](crate::Db::session)), bez transakcji.
     pub session: bool,
+    /// `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT` – tylko w transakcji ([`Transaction::savepoint`](crate::Transaction::savepoint)).
+    pub savepoint: Option<SavepointCommand>,
 }
 
 /// Opis indeksu ([`Db::indexes`](crate::Db::indexes)) – dla `DatabaseMetaData.getIndexInfo` w sterowniku JDBC.
@@ -210,7 +223,15 @@ impl Prepared {
 
     /// Czy instrukcja wymaga transakcji piszącej (także SELECT z `nextval` albo `FOR UPDATE`).
     pub fn writes(&self) -> bool {
-        !self.is_select() && !self.is_session_command() || self.0.sequences || self.lock().is_some()
+        !self.is_select() && !self.is_session_command() && self.savepoint().is_none() || self.0.sequences || self.lock().is_some()
+    }
+
+    /// `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` – wykonuje je transakcja, nie executor.
+    pub fn savepoint(&self) -> Option<&SavepointCommand> {
+        match &self.0.stmt {
+            ast::Statement::Savepoint(c) => Some(c),
+            _ => None,
+        }
     }
 
     /// Blokada wierszy; `EXPLAIN` niczego nie blokuje (jak w PostgreSQL bez `ANALYZE`).
@@ -227,7 +248,8 @@ impl Shared {
     pub fn describe(&self, sql: &str) -> Result<StatementInfo> {
         let p = Prepared(self.parse(sql)?);
         let session = p.is_session_command();
-        Ok(StatementInfo { params: p.0.params, returns_rows: p.returns_rows(), writes: p.writes(), lock: p.lock(), session })
+        let savepoint = p.savepoint().cloned();
+        Ok(StatementInfo { params: p.0.params, returns_rows: p.returns_rows(), writes: p.writes(), lock: p.lock(), session, savepoint })
     }
 
     pub fn prepare(&self, sql: &str, params: &[Value]) -> Result<Prepared> {
@@ -306,6 +328,21 @@ pub(crate) fn now() -> i64 {
         Value::Timestamptz(t) => t,
         _ => 0,
     }
+}
+
+/// Savepoint poza transakcją (`Db::execute`, sesja bez `begin`) – jak w PostgreSQL 25P01.
+pub(crate) fn outside_transaction(c: &SavepointCommand) -> Error {
+    let what = match c {
+        SavepointCommand::Create(_) => "SAVEPOINT",
+        SavepointCommand::RollbackTo(_) => "ROLLBACK TO SAVEPOINT",
+        SavepointCommand::Release(_) => "RELEASE SAVEPOINT",
+    };
+    sql_err("25P01", format!("{what} can only be used in transaction blocks"))
+}
+
+/// Nieznana nazwa w `ROLLBACK TO` / `RELEASE` (3B001, jak w PostgreSQL).
+pub(crate) fn no_savepoint(name: &str) -> Error {
+    sql_err("3B001", format!("savepoint \"{name}\" does not exist"))
 }
 
 pub(crate) fn no_rows() -> Error {

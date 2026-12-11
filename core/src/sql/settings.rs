@@ -185,6 +185,11 @@ struct Block {
     local: Option<Settings>,
 }
 
+/// Zapamiętane ustawienia sesji ([`SessionHandle::settings_mark`]).
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct SettingsMark((Settings, Option<Settings>));
+
 /// Wspólny uchwyt ustawień jednej sesji: sesja, jej transakcje i połączenie JDBC widzą te same wartości.
 #[doc(hidden)]
 #[derive(Debug, Clone, Default)]
@@ -219,6 +224,34 @@ impl SessionHandle {
             && !commit
         {
             st.session = b.saved;
+        }
+    }
+
+    /// Wartości sesji i `SET LOCAL` w chwili savepointu.
+    pub(crate) fn mark(&self) -> (Settings, Option<Settings>) {
+        let st = self.state();
+        (st.session, st.block.as_ref().and_then(|b| b.local))
+    }
+
+    /// Ustawienia do zapamiętania przy savepoincie, który sterownik JDBC tworzy przed pierwszym zapisem
+    /// transakcji (gdy nie ma jeszcze [`Transaction`](crate::Transaction), w której byłby savepoint).
+    #[doc(hidden)]
+    pub fn settings_mark(&self) -> SettingsMark {
+        SettingsMark(self.mark())
+    }
+
+    /// Przywraca ustawienia z [`settings_mark`](Self::settings_mark) (ROLLBACK TO SAVEPOINT).
+    #[doc(hidden)]
+    pub fn restore_settings(&self, mark: &SettingsMark) {
+        self.restore(mark.0);
+    }
+
+    /// ROLLBACK TO SAVEPOINT: `SET` i `SET LOCAL` wykonane po savepoincie znikają (jak w PostgreSQL).
+    pub(crate) fn restore(&self, (session, local): (Settings, Option<Settings>)) {
+        let mut st = self.state();
+        st.session = session;
+        if let Some(b) = &mut st.block {
+            b.local = local;
         }
     }
 

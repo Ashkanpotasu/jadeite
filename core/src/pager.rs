@@ -928,6 +928,14 @@ impl PageRead for View<'_> {
 
 /// Transakcja pisarza: prywatne kopie zmienionych stron + własny nagłówek.
 /// Porzucona bez `commit` wycofuje się i oddaje stan pisarza.
+/// Stan transakcji w chwili savepointu ([`WriteView::savepoint`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Mark {
+    wal: crate::wal::WalMark,
+    header: Header,
+    header_dirty: bool,
+}
+
 pub(crate) struct WriteView<'a> {
     pager: &'a Pager,
     st: Option<WriterState>,
@@ -967,6 +975,26 @@ impl WriteView<'_> {
     pub fn restore_point(&mut self, name: &str) -> u64 {
         self.points.push(name.to_string());
         self.header.commit + 1
+    }
+
+    /// Savepoint: stan transakcji, do którego można wrócić ([`rollback_to`](Self::rollback_to)). Prywatne strony
+    /// idą najpierw do WAL (bez znacznika commitu, bez fsync) – ramki w WAL się nie zmieniają, więc znacznik to tylko
+    /// miejsce w pliku i mapa stron, bez kopii ich treści w pamięci.
+    pub fn savepoint(&mut self) -> Result<Mark> {
+        if !self.dirty.is_empty() {
+            self.spill()?;
+        }
+        Ok(Mark { wal: self.st().wal.mark(), header: self.header, header_dirty: self.header_dirty })
+    }
+
+    /// Wraca do stanu z `mark`: zmiany stron i nagłówka po nim znikają. Punkty przywracania zostają
+    /// (w PostgreSQL też nie są transakcyjne).
+    pub fn rollback_to(&mut self, mark: &Mark) {
+        self.dirty.clear();
+        self.last = None;
+        self.st().wal.rewind(&mark.wal);
+        self.header = mark.header;
+        self.header_dirty = mark.header_dirty;
     }
 
     /// Prywatne strony do WAL jako ramki bez znacznika commitu.

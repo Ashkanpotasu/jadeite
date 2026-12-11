@@ -289,24 +289,55 @@ public final class JadeiteConnection implements Connection {
         return isolation;
     }
 
+    // ---- savepointy: SQL jak w PostgreSQL (pgjdbc robi to samo) ----
+
+    private int nextSavepoint;
+
     @Override
     public Savepoint setSavepoint() throws SQLException {
-        throw unsupported("Savepoints");
+        JadeiteSavepoint s = new JadeiteSavepoint(nextSavepoint + 1, null);
+        savepointCommand("SAVEPOINT ", s);
+        nextSavepoint++; // numer tylko dla udanych
+        return s;
     }
 
     @Override
     public Savepoint setSavepoint(String name) throws SQLException {
-        throw unsupported("Savepoints");
+        if (name == null) {
+            throw new SQLException("the savepoint name must not be null", "22004");
+        }
+        JadeiteSavepoint s = new JadeiteSavepoint(0, name);
+        savepointCommand("SAVEPOINT ", s);
+        return s;
     }
 
     @Override
     public void rollback(Savepoint savepoint) throws SQLException {
-        throw unsupported("Savepoints");
+        savepointCommand("ROLLBACK TO SAVEPOINT ", own(savepoint));
     }
 
     @Override
     public void releaseSavepoint(Savepoint savepoint) throws SQLException {
-        throw unsupported("Savepoints");
+        JadeiteSavepoint s = own(savepoint);
+        savepointCommand("RELEASE SAVEPOINT ", s);
+        s.released = true;
+    }
+
+    private static JadeiteSavepoint own(Savepoint savepoint) throws SQLException {
+        if (!(savepoint instanceof JadeiteSavepoint s)) {
+            throw new SQLException("the savepoint does not come from the Jadeite driver", "3B001");
+        }
+        if (s.released) {
+            throw new SQLException("the savepoint has already been released", "3B001");
+        }
+        return s;
+    }
+
+    private void savepointCommand(String command, JadeiteSavepoint s) throws SQLException {
+        checkOpen();
+        try (Statement st = createStatement()) {
+            st.executeUpdate(command + s.sqlName());
+        }
     }
 
     // ---- zamykanie ----

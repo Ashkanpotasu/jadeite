@@ -60,6 +60,14 @@ pub struct FrameRef {
     pub lsn: u64,
 }
 
+/// Stan niezatwierdzonej części WAL w chwili savepointu ([`WalWriter::mark`]).
+#[derive(Debug, Clone)]
+pub(crate) struct WalMark {
+    end: u64,
+    crc: u32,
+    pending: PageMap<FrameRef>,
+}
+
 /// Numer i czas commitu (µs od 1970, UTC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Commit {
@@ -335,6 +343,20 @@ impl WalWriter {
     /// LSN, który dostanie następna ramka.
     pub fn next_lsn(&self) -> u64 {
         self.next_lsn
+    }
+
+    /// Miejsce w niezatwierdzonej części WAL (savepoint): koniec, suma łańcuchowa i wypchnięte strony.
+    pub fn mark(&self) -> WalMark {
+        WalMark { end: self.end, crc: self.crc, pending: self.pending.clone() }
+    }
+
+    /// Wraca do `mark` (ROLLBACK TO SAVEPOINT): ramki dopisane później zostaną nadpisane, jak przy rollbacku.
+    /// LSN nie wraca – rośnie zawsze.
+    pub fn rewind(&mut self, mark: &WalMark) {
+        debug_assert!(mark.end >= self.committed_end && mark.end <= self.end);
+        self.end = mark.end;
+        self.crc = mark.crc;
+        self.pending = mark.pending.clone();
     }
 
     /// Porzuca niezatwierdzone ramki; następny zapis je nadpisze.

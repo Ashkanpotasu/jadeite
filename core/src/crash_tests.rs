@@ -52,6 +52,20 @@ fn workload(disk: &SimDisk, open: &dyn Fn(&SimDisk) -> crate::Result<Db>, h: &mu
     // Czytelnik ze starym snapshotem, trzymany przez kilka checkpointów: checkpoint nie może
     // nadpisać stron, które on widzi, ani wyczyścić WAL, dopóki czytelnik żyje.
     let mut old_reader = None;
+    // Klucze `a..`, których dalej zmienia tylko część cofana do savepointu: ich liście nie są potem nadpisywane,
+    // więc porzucona ramka w WAL zepsułaby je po awarii.
+    let mut next = model.clone();
+    let mut tx = db.begin()?;
+    for i in 0..40u8 {
+        let (key, val) = (format!("a{i:02}").into_bytes(), vec![i; 150]);
+        tx.put(&key, &val)?;
+        next.insert(key, val);
+    }
+    h.in_flight = Some(next.clone());
+    tx.commit()?;
+    h.in_flight = None;
+    h.committed.push(next.clone());
+    model = next;
     for t in 0..40 {
         if t == 10 {
             old_reader = Some((db.read(), model.clone()));
@@ -62,6 +76,19 @@ fn workload(disk: &SimDisk, open: &dyn Fn(&SimDisk) -> crate::Result<Db>, h: &mu
         }
         let mut next = model.clone();
         let mut tx = db.begin()?;
+        // Co trzecia transakcja: savepoint, sporo zmian (przy cache 8 stron trafiają do WAL) i powrót do niego.
+        // Porzucone ramki zostają w WAL za miejscem savepointu – po awarii nie mogą wejść do bazy.
+        if t % 3 == 1 {
+            tx.savepoint("sp")?;
+            for i in 0..12u8 {
+                tx.put(format!("k{:02}", i * 3).as_bytes(), &vec![i ^ 0xA5; 3_000])?;
+                tx.delete(format!("k{:02}", i * 3 + 1).as_bytes())?;
+            }
+            for i in 0..40u8 {
+                tx.put(format!("a{i:02}").as_bytes(), &[t as u8; 150])?;
+            }
+            tx.rollback_to("sp")?;
+        }
         for _ in 0..1 + rng.below(14) {
             let key = format!("k{:02}", rng.below(40)).into_bytes();
             if rng.below(4) == 0 {

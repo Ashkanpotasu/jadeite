@@ -149,6 +149,8 @@ pub enum Statement {
     /// `RESET nazwa`; `None` = `RESET ALL`.
     Reset { name: Option<Name> },
     Show { name: Name },
+    /// `SAVEPOINT`, `RELEASE [SAVEPOINT]`, `ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT]` – wykonuje je transakcja.
+    Savepoint(crate::sql::SavepointCommand),
     CreateTable(CreateTable),
     DropTable { names: Vec<Name>, if_exists: bool, cascade: bool },
     AlterTable { name: Name, if_exists: bool, actions: Vec<Alter> },

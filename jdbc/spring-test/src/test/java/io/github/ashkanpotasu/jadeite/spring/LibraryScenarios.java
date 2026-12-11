@@ -32,6 +32,8 @@ import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
+import org.springframework.jdbc.support.JdbcTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
@@ -132,6 +134,29 @@ abstract class LibraryScenarios {
 
         assertEquals(1, (int) tx.execute(s -> books.retireOlderThan(LocalDate.of(1960, 1, 1))));
         assertEquals(Boolean.FALSE, jdbc.queryForObject("SELECT available FROM book WHERE title = 'Wołanie do Yeti'", Boolean.class));
+    }
+
+    /**
+     * {@code PROPAGATION_NESTED}: Spring robi z niej savepoint ({@code Connection.setSavepoint}); błąd wewnątrz cofa tylko
+     * zagnieżdżoną część. Menedżer transakcji JPA tego nie umie (dla żadnej bazy), JDBC – tak.
+     */
+    @Test
+    void nestedTransactionsUseSavepoints() {
+        JdbcTransactionManager manager = new JdbcTransactionManager(jdbc.getDataSource());
+        TransactionTemplate outer = new TransactionTemplate(manager);
+        TransactionTemplate nested = new TransactionTemplate(manager);
+        nested.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
+        String insert = "INSERT INTO author (name, status, created_at) VALUES (?, 'ACTIVE', now())";
+        outer.executeWithoutResult(s -> {
+            jdbc.update(insert, "Nested A");
+            assertThrows(DataIntegrityViolationException.class, () -> nested.executeWithoutResult(n -> {
+                jdbc.update(insert, "Nested B");
+                jdbc.update(insert, "Nested A"); // duplikat – cofa się tylko ta część
+            }));
+            nested.executeWithoutResult(n -> jdbc.update(insert, "Nested C"));
+        });
+        assertEquals(List.of("Nested A", "Nested C"),
+                jdbc.queryForList("SELECT name FROM author WHERE name LIKE 'Nested%' ORDER BY name", String.class));
     }
 
     @Test

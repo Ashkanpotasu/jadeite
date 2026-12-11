@@ -112,6 +112,12 @@ impl<'db> Session<'db> {
     }
 }
 
+/// Ustawienia transakcji zapamiętane przez savepoint.
+pub(crate) enum ScopeMark {
+    Detached(Option<Settings>),
+    Session((Settings, Option<Settings>)),
+}
+
 /// Ustawienia widziane przez transakcję piszącą.
 pub(crate) enum Scope {
     /// Transakcja bez sesji ([`Db::begin`]): tylko `SET LOCAL`.
@@ -132,6 +138,23 @@ impl Scope {
         match self {
             Scope::Detached(local) => p.session_command(None, Some(local)),
             Scope::Session { handle, .. } => p.session_command_in(handle),
+        }
+    }
+
+    /// Ustawienia w chwili savepointu.
+    pub(crate) fn mark(&self) -> ScopeMark {
+        match self {
+            Scope::Detached(local) => ScopeMark::Detached(*local),
+            Scope::Session { handle, .. } => ScopeMark::Session(handle.mark()),
+        }
+    }
+
+    /// ROLLBACK TO SAVEPOINT: ustawienia jak w chwili savepointu.
+    pub(crate) fn restore(&mut self, mark: &ScopeMark) {
+        match (self, mark) {
+            (Scope::Detached(local), ScopeMark::Detached(saved)) => *local = *saved,
+            (Scope::Session { handle, .. }, ScopeMark::Session(saved)) => handle.restore(*saved),
+            _ => debug_assert!(false, "a savepoint mark always comes from the same transaction"),
         }
     }
 

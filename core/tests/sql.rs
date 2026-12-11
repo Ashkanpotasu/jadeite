@@ -4064,3 +4064,89 @@ fn sql_on_memory_database() {
     assert_eq!(show(&db, "SELECT id, name FROM author ORDER BY id"), "2|Ola");
     db.check_integrity().unwrap();
 }
+
+/// Savepointy jak w PostgreSQL: powrót, zwolnienie, powtórzone nazwy, błąd i powrót po nim, schemat, ustawienia.
+#[test]
+fn savepoints() {
+    let db = Db::memory().unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY)", &[]).unwrap();
+    let state = |e: Result<u64, Error>| e.map(|_| "ok".to_string()).unwrap_or_else(|e| e.sqlstate().to_string());
+
+    let mut tx = db.begin().unwrap();
+    tx.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
+    tx.execute("SAVEPOINT a", &[]).unwrap();
+    tx.execute("INSERT INTO t VALUES (2)", &[]).unwrap();
+    tx.execute("SAVEPOINT b", &[]).unwrap();
+    tx.execute("INSERT INTO t VALUES (3)", &[]).unwrap();
+    tx.execute("ROLLBACK TO SAVEPOINT b", &[]).unwrap();
+    tx.execute("INSERT INTO t VALUES (4)", &[]).unwrap();
+    tx.execute("ROLLBACK TO b", &[]).unwrap(); // savepoint zostaje po powrocie
+    tx.execute("RELEASE SAVEPOINT a", &[]).unwrap(); // zwalnia też b
+    assert_eq!(state(tx.execute("ROLLBACK TO b", &[])), "3B001");
+    // błąd bez savepointu przerwał transakcję
+    assert_eq!(state(tx.execute("INSERT INTO t VALUES (5)", &[])), "25P02");
+    assert_eq!(tx.commit().unwrap_err().sqlstate(), "25P02");
+    assert_eq!(show(&db, "SELECT count(*) FROM t"), "0");
+
+    let mut tx = db.begin().unwrap();
+    tx.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
+    tx.savepoint("a").unwrap();
+    tx.execute("INSERT INTO t VALUES (2)", &[]).unwrap();
+    tx.savepoint("a").unwrap(); // ta sama nazwa: działa nowszy
+    tx.execute("INSERT INTO t VALUES (3)", &[]).unwrap();
+    assert_eq!(state(tx.execute("INSERT INTO t VALUES (3)", &[])), "23505");
+    // po błędzie tylko ROLLBACK TO
+    for sql in ["SELECT 1", "SAVEPOINT c", "RELEASE a", "INSERT INTO t VALUES (9)", "nonsense"] {
+        assert_eq!(state(tx.execute(sql, &[])), "25P02", "{sql}");
+    }
+    assert_eq!(tx.query("SELECT 1", &[]).err().unwrap().sqlstate(), "25P02");
+    tx.execute("ROLLBACK WORK TO SAVEPOINT a", &[]).unwrap();
+    assert_eq!(tx.query("SELECT 1 / 0", &[]).err().unwrap().sqlstate(), "22012"); // kolejny błąd...
+    tx.rollback_to("a").unwrap(); // ...i znowu powrót
+    tx.execute("RELEASE a", &[]).unwrap(); // zwalnia nowszy, starszy „a” zostaje
+    tx.execute("INSERT INTO t VALUES (4)", &[]).unwrap();
+    tx.execute("ROLLBACK TO a", &[]).unwrap(); // starszy: znika 2 i 4
+    // DDL po savepoincie i powrót: tabela znika, numer wersji schematu wraca
+    tx.execute("SAVEPOINT ddl", &[]).unwrap();
+    tx.execute("CREATE TABLE u (a INT PRIMARY KEY, b TEXT)", &[]).unwrap();
+    tx.execute("INSERT INTO u VALUES (1, 'x')", &[]).unwrap();
+    tx.rollback_to("ddl").unwrap();
+    assert_eq!(state(tx.execute("INSERT INTO u VALUES (1, 'x')", &[])), "42P01");
+    tx.rollback_to("ddl").unwrap();
+    tx.execute("CREATE TABLE u (c BIGINT)", &[]).unwrap();
+    tx.execute("INSERT INTO u VALUES (7)", &[]).unwrap();
+    tx.release("ddl").unwrap();
+    assert_eq!(tx.release("ddl").unwrap_err().sqlstate(), "3B001");
+    tx.rollback_to("a").unwrap(); // błąd 3B001 przerwał transakcję, ale „a” istnieje
+    tx.execute("INSERT INTO t VALUES (5)", &[]).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(show(&db, "SELECT id FROM t ORDER BY id"), "1; 5");
+    assert_eq!(code(&db, "SELECT * FROM u"), "42P01");
+
+    // poza transakcją: 25P01; składnia
+    assert_eq!(code(&db, "SAVEPOINT a"), "25P01");
+    assert_eq!(code(&db, "ROLLBACK TO SAVEPOINT a"), "25P01");
+    assert_eq!(code(&db, "RELEASE a"), "25P01");
+    assert_eq!(code(&db, "ROLLBACK TO"), "42601");
+    assert_eq!(code(&db, "ROLLBACK"), "0A000");
+    let info = db.describe("rollback transaction to savepoint \"X y\"").unwrap();
+    assert_eq!(info.savepoint, Some(jadeite::SavepointCommand::RollbackTo("X y".into())));
+    assert!(!info.writes && !info.returns_rows);
+    assert_eq!(db.describe("SAVEPOINT Abc").unwrap().savepoint, Some(jadeite::SavepointCommand::Create("abc".into())));
+
+    // ustawienia: SET po savepoincie znika po powrocie (także w sesji), zostaje po RELEASE
+    let s = db.session();
+    let mut tx = s.begin().unwrap();
+    tx.execute("SET hnsw.ef_search = 50", &[]).unwrap();
+    tx.savepoint("a").unwrap();
+    tx.execute("SET hnsw.ef_search = 60", &[]).unwrap();
+    tx.execute("SET LOCAL hnsw.max_scan_tuples = 100", &[]).unwrap();
+    tx.rollback_to("a").unwrap();
+    let get = |tx: &mut jadeite::Transaction, name: &str| tx.query(&format!("SHOW {name}"), &[]).unwrap().next().unwrap().unwrap()[0].to_string();
+    assert_eq!(get(&mut tx, "hnsw.ef_search"), "50");
+    assert_eq!(get(&mut tx, "hnsw.max_scan_tuples"), "20000");
+    tx.execute("SET hnsw.ef_search = 70", &[]).unwrap();
+    tx.release("a").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(s.query("SHOW hnsw.ef_search", &[]).unwrap().next().unwrap().unwrap()[0].to_string(), "70");
+}

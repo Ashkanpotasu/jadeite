@@ -232,6 +232,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 | Wydajność | zero-copy przy schodzeniu po drzewie, wyszukiwanie binarne, insert/usuwanie w miejscu bez przebudowy strony, suffix truncation separatorów, podział 100/0 dla rosnących kluczy (99% wypełnienia) |
 | Miejsce na dysku | puste strony wracają na listę wolnych i są używane ponownie; zwolnione strony są zerowane |
 | Transakcje | ACID: `begin()/commit()/rollback()`, autocommit; WAL z odtwarzaniem po awarii; tryby trwałości `Full` (fsync przy commicie) i `Normal` |
+| Savepointy | `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT` jak w PostgreSQL (także cofanie DDL i `SET`; po błędzie w transakcji wolno wrócić do savepointu), w Ruście `tx.savepoint/rollback_to/release`, w JDBC `Connection.setSavepoint` – działa `PROPAGATION_NESTED` w Springu (z `JdbcTransactionManager`) |
 | Baza w pamięci | `Db::memory()`, w JDBC `jdbc:jadeite:mem:nazwa` (wspólna dla połączeń w procesie, `keepAlive`) i `jdbc:jadeite:mem:` (prywatna); te same transakcje, MVCC i SQL co w pliku, bez dysku – autocommit ~510 tys. INSERT/s (plik: ~260/s z `Full`, ~59 tys./s z `Normal`); zapis do pliku przez `backup_to` |
 | Współbieżność | MVCC: czytelnicy widzą spójny snapshot i nie blokują pisarza (ani on ich); jeden pisarz naraz; group commit (wspólny fsync dla commitów z wielu wątków) |
 | Kopia zapasowa | online ze snapshotu (bez blokowania pracy), atomowa (plik pojawia się dopiero gotowy), każda strona sprawdzona; przy okazji zaszyfrowanie, odszyfrowanie lub wymiana klucza |
@@ -296,7 +297,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
   albo prawie identycznych wektorów (także leżących na jednej prostej przy iloczynie skalarnym lub cosinusie) psuje połączenia grafu, więc
   część wierszy może przestać być znajdowana; przy `m = 2` (najmniejsze dozwolone) zdarza się to i na zwykłych danych.
 - JSON: brak `jsonpath`, `json_agg`/`json_object_agg` i `ORDER BY` wewnątrz agregatu; ścieżki (`#>`, `jsonb_set`) i listy kluczy (`?|`) tylko jako literał `'{a,b}'`, bo nie ma jeszcze typu tablicowego.
-- JDBC: brak savepointów, `CallableStatement`, `ParameterMetaData`, `getBlob`/`getClob` (są `getBytes`/`getString`), wyników
+- JDBC: brak `CallableStatement`, `ParameterMetaData`, `getBlob`/`getClob` (są `getBytes`/`getString`), wyników
   przewijanych i modyfikowalnych, `Statement.cancel` i limitu czasu zapytania, sekwencji `{fn ...}`. Bazy w pamięci z `keepAlive=true`
   nie da się usunąć przed końcem procesu (brak odpowiednika `SHUTDOWN` z H2).
 - Liquibase: brak zmian wymagających widoków, procedur i wyzwalaczy (Jadeite ich nie ma); `diff` i `generateChangelog` nie są testowane.

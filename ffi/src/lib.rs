@@ -622,6 +622,50 @@ mod tests {
         assert_eq!(open(&temp("keep"), &[("keepAlive", "true")]), Err("22023".into()));
     }
 
+    /// Savepointy połączenia: przed pierwszym zapisem (bez pisarza) i po nim, błąd i powrót, RELEASE, autocommit.
+    #[test]
+    fn savepoints_in_jdbc_transactions() {
+        let c = open(Path::new("mem:"), &[]).unwrap();
+        let set = |what: u32, value: u32| call(|len| unsafe { jd_set(c, what, value, len) }).unwrap();
+        let run = |sql: &str| execute(c, sql, NO_PARAMS, 10).map(|_| ());
+        run("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+        assert_eq!(run("SAVEPOINT x"), Err("25P01".into()));
+        set(1, 0);
+        run("SAVEPOINT s1").unwrap(); // jeszcze bez pisarza
+        run("INSERT INTO t VALUES (1)").unwrap();
+        run("SAVEPOINT s2").unwrap();
+        run("INSERT INTO t VALUES (2)").unwrap();
+        assert_eq!(run("INSERT INTO t VALUES (2)"), Err("23505".into()));
+        assert_eq!(run("INSERT INTO t VALUES (3)"), Err("25P02".into()));
+        assert_eq!(run("RELEASE s2"), Err("25P02".into()));
+        run("ROLLBACK TO s2").unwrap();
+        run("INSERT INTO t VALUES (2)").unwrap(); // 2 zniknęło razem z s2
+        run("ROLLBACK TO SAVEPOINT s1").unwrap(); // savepoint sprzed pisarza: cała transakcja od nowa
+        run("INSERT INTO t VALUES (1)").unwrap();
+        run("SAVEPOINT a").unwrap();
+        run("RELEASE SAVEPOINT s1").unwrap(); // zwalnia też a
+        assert_eq!(run("ROLLBACK TO a"), Err("3B001".into())); // bez savepointów błąd kończy transakcję
+        assert_eq!(run("SELECT 1"), Err("25P02".into()));
+        call(|len| unsafe { jd_rollback(c, len) }).unwrap();
+        run("INSERT INTO t VALUES (1)").unwrap();
+        run("SAVEPOINT b").unwrap();
+        run("INSERT INTO t VALUES (2)").unwrap();
+        run("RELEASE b").unwrap();
+        call(|len| unsafe { jd_commit(c, len) }).unwrap();
+        set(1, 1);
+        assert_eq!(run("INSERT INTO t VALUES (1)"), Err("23505".into()));
+        assert_eq!(run("INSERT INTO t VALUES (2)"), Err("23505".into()));
+        // transakcja tylko do odczytu: savepoint chroni przed błędem
+        set(2, 1);
+        set(1, 0);
+        run("SAVEPOINT r").unwrap();
+        assert_eq!(run("SELECT 1 / 0"), Err("22012".into()));
+        run("ROLLBACK TO r").unwrap();
+        run("SELECT 1").unwrap();
+        call(|len| unsafe { jd_commit(c, len) }).unwrap();
+        call(|len| unsafe { jd_close(c, len) }).unwrap();
+    }
+
     #[test]
     fn last_connection_closes_the_file() {
         let path = temp("reopen");

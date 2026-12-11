@@ -60,15 +60,15 @@ pub use error::{Error, Result, SqlError};
 pub use page::PAGE_SIZE;
 pub use session::Session;
 #[doc(hidden)]
-pub use sql::SessionHandle;
+pub use sql::{SessionHandle, SettingsMark};
 pub use sql::{
     BitString, ColumnInfo, DataType, HalfVec, IndexInfo, IndexMethod, IndexPart, Interval, IntervalFields, Json, Jsonb, Numeric,
-    Row, RowLock, Rows, SparseVec, StatementInfo, TsQuery, TsVector, Value, Vector,
+    Row, RowLock, Rows, SavepointCommand, SparseVec, StatementInfo, TsQuery, TsVector, Value, Vector,
 };
 
 use btree::{BTree, Root, Source};
 use pager::{Pager, Snapshot, WriteView};
-use session::Scope;
+use session::{Scope, ScopeMark};
 use sql::Settings;
 use storage::{FileStorage, MemStorage, Storage};
 
@@ -230,14 +230,14 @@ impl Db {
     /// Rozpoczyna transakcję piszącą. Naraz może być tylko jedna – jeśli inna trwa,
     /// czeka do `busy_timeout`, potem zwraca [`Error::Busy`].
     pub fn begin(&self) -> Result<Transaction<'_>> {
-        Ok(Transaction { view: Some(self.pager.begin()?), db: self, started: sql::now(), scope: Scope::Detached(None) })
+        Ok(Transaction::new(self.pager.begin()?, self))
     }
 
     /// Jak [`begin`](Db::begin), ale bez czekania: gdy pisze ktoś inny, od razu [`Error::Busy`].
     /// Odpowiada `SELECT ... FOR UPDATE NOWAIT` (sterownik JDBC otwiera tak transakcję dla takiej instrukcji).
     pub fn try_begin(&self) -> Result<Transaction<'_>> {
         let view = self.pager.begin_within(Duration::ZERO)?;
-        Ok(Transaction { view: Some(view), db: self, started: sql::now(), scope: Scope::Detached(None) })
+        Ok(Transaction::new(view, self))
     }
 
     /// Wstawia lub nadpisuje wartość (autocommit).
@@ -495,16 +495,145 @@ impl ReadTransaction<'_> {
 /// lub uszkodzenie danych wycofuje ją od razu; kolejne operacje zwracają
 /// [`Error::TransactionAborted`].
 pub struct Transaction<'db> {
-    /// `None` po przerwaniu przez błąd.
+    /// `None` po przerwaniu przez błąd (bez savepointów – jest tylko rollback).
     view: Option<WriteView<'db>>,
     db: &'db Db,
     /// Wynik `now()` w całej transakcji.
     started: i64,
     /// Ustawienia `SET` w tej transakcji.
     scope: Scope,
+    /// Savepointy od najstarszego; ta sama nazwa może wystąpić kilka razy (działa ostatnia, jak w PostgreSQL).
+    savepoints: Vec<SavepointMark>,
+    /// Błąd przy istniejących savepointach: transakcja czeka na `ROLLBACK TO SAVEPOINT` albo rollback.
+    failed: bool,
 }
 
-impl Transaction<'_> {
+struct SavepointMark {
+    name: String,
+    pages: pager::Mark,
+    settings: ScopeMark,
+}
+
+impl<'db> Transaction<'db> {
+    fn new(view: WriteView<'db>, db: &'db Db) -> Self {
+        Transaction {
+            view: Some(view),
+            db,
+            started: sql::now(),
+            scope: Scope::Detached(None),
+            savepoints: Vec::new(),
+            failed: false,
+        }
+    }
+
+    /// Widok do dalszej pracy albo [`Error::TransactionAborted`] po błędzie.
+    fn view(&mut self) -> Result<&mut WriteView<'db>> {
+        match &mut self.view {
+            Some(v) if !self.failed => Ok(v),
+            _ => Err(Error::TransactionAborted),
+        }
+    }
+
+    /// Po błędzie: bez savepointów rollback od razu, z nimi – czekamy na `ROLLBACK TO SAVEPOINT`
+    /// (drzewo mogło zostać zmienione do połowy, ale powrót do savepointu porzuca te zmiany).
+    fn fail(&mut self) {
+        if self.savepoints.is_empty() {
+            self.view = None; // Drop widoku = rollback
+        } else {
+            self.failed = true;
+        }
+    }
+
+    /// Tworzy savepoint `name` – jak SQL `SAVEPOINT name`. Do niego można później wrócić
+    /// ([`rollback_to`](Transaction::rollback_to)), porzucając późniejsze zmiany (także `SET`), albo go
+    /// zwolnić ([`release`](Transaction::release)). Nazwa może się powtarzać – działa najnowszy savepoint
+    /// o tej nazwie.
+    ///
+    /// Po błędzie SQL transakcja z savepointem nie jest wycofywana od razu: dalsze operacje dają
+    /// [`Error::TransactionAborted`], dopóki `rollback_to` nie przywróci stanu sprzed błędu (jak w PostgreSQL).
+    ///
+    /// ```
+    /// let db = jadeite::Db::memory()?;
+    /// db.execute("CREATE TABLE t (id INT PRIMARY KEY)", &[])?;
+    /// let mut tx = db.begin()?;
+    /// tx.execute("INSERT INTO t VALUES (1)", &[])?;
+    /// tx.savepoint("a")?;
+    /// assert!(tx.execute("INSERT INTO t VALUES (1)", &[]).is_err()); // duplikat
+    /// tx.rollback_to("a")?;
+    /// tx.execute("INSERT INTO t VALUES (2)", &[])?;
+    /// tx.commit()?; // w tabeli 1 i 2
+    /// # Ok::<(), jadeite::Error>(())
+    /// ```
+    pub fn savepoint(&mut self, name: &str) -> Result<()> {
+        let view = self.view()?;
+        match view.savepoint() {
+            Ok(pages) => {
+                let settings = self.scope.mark();
+                self.savepoints.push(SavepointMark { name: name.to_string(), pages, settings });
+                Ok(())
+            }
+            Err(e) => {
+                self.fail();
+                Err(e)
+            }
+        }
+    }
+
+    /// Wraca do savepointu `name` (`ROLLBACK TO SAVEPOINT`): zmiany danych, schematu i ustawień po nim
+    /// znikają, późniejsze savepointy też; sam savepoint zostaje. Działa także po błędzie – transakcja
+    /// znów przyjmuje instrukcje. Nieznana nazwa → błąd `3B001`.
+    pub fn rollback_to(&mut self, name: &str) -> Result<()> {
+        let Some(view) = self.view.as_mut() else { return Err(Error::TransactionAborted) };
+        let Some(i) = self.savepoints.iter().rposition(|s| s.name == name) else {
+            self.fail();
+            return Err(sql::no_savepoint(name));
+        };
+        let mark = &self.savepoints[i];
+        view.rollback_to(&mark.pages);
+        self.scope.restore(&mark.settings);
+        self.savepoints.truncate(i + 1);
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Zwalnia savepoint `name` i późniejsze (`RELEASE SAVEPOINT`); ich zmiany zostają w transakcji.
+    /// Nieznana nazwa → błąd `3B001`.
+    pub fn release(&mut self, name: &str) -> Result<()> {
+        self.view()?;
+        let Some(i) = self.savepoints.iter().rposition(|s| s.name == name) else {
+            self.fail();
+            return Err(sql::no_savepoint(name));
+        };
+        self.savepoints.truncate(i);
+        Ok(())
+    }
+
+    /// Instrukcja savepointu podana jako SQL.
+    fn savepoint_command(&mut self, c: &SavepointCommand) -> Result<()> {
+        match c {
+            SavepointCommand::Create(name) => self.savepoint(name),
+            SavepointCommand::RollbackTo(name) => self.rollback_to(name),
+            SavepointCommand::Release(name) => self.release(name),
+        }
+    }
+
+    /// Przygotowuje instrukcję w transakcji: błąd składni przerywa ją jak każdy błąd, a po błędzie
+    /// przechodzi tylko `ROLLBACK TO SAVEPOINT`.
+    fn prepare(&mut self, sql: &str, params: &[Value]) -> Result<sql::Prepared> {
+        if self.view.is_none() {
+            return Err(Error::TransactionAborted);
+        }
+        match self.db.sql.prepare(sql, params) {
+            Ok(p) if self.failed && !matches!(p.savepoint(), Some(SavepointCommand::RollbackTo(_))) => Err(Error::TransactionAborted),
+            Ok(p) => Ok(p),
+            Err(_) if self.failed => Err(Error::TransactionAborted),
+            Err(e) => {
+                self.fail();
+                Err(e)
+            }
+        }
+    }
+
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.run(|t| t.insert(key, value))
     }
@@ -521,9 +650,9 @@ impl Transaction<'_> {
     /// Iteruje po kluczach w zakresie (widzi zmiany tej transakcji). Iterator przerwanej
     /// transakcji od razu zwraca [`Error::TransactionAborted`].
     pub fn range(&mut self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_> {
-        match &mut self.view {
-            Some(v) => Iter::new(Source::Borrowed(v), Root::Kv, start, end),
-            None => Iter::failed(Error::TransactionAborted),
+        match self.view() {
+            Ok(v) => Iter::new(Source::Borrowed(v), Root::Kv, start, end),
+            Err(e) => Iter::failed(e),
         }
     }
 
@@ -532,23 +661,28 @@ impl Transaction<'_> {
     }
 
     pub fn prefix(&mut self, prefix: &[u8]) -> Iter<'_> {
-        match &mut self.view {
-            Some(v) => prefix_iter(Source::Borrowed(v), prefix),
-            None => Iter::failed(Error::TransactionAborted),
+        match self.view() {
+            Ok(v) => prefix_iter(Source::Borrowed(v), prefix),
+            Err(e) => Iter::failed(e),
         }
     }
 
     /// Instrukcja zmieniająca dane lub schemat w tej transakcji. Zwraca liczbę zmienionych wierszy.
     ///
     /// Jak w PostgreSQL: **każdy błąd SQL przerywa całą transakcję** (także błąd składni) –
-    /// dalsze operacje i `commit` zwracają [`Error::TransactionAborted`].
+    /// dalsze operacje i `commit` zwracają [`Error::TransactionAborted`]. Wyjątek: transakcja
+    /// z savepointem czeka na `ROLLBACK TO SAVEPOINT` ([`savepoint`](Transaction::savepoint)).
     ///
     /// `SET` zmienia ustawienia sesji (rollback je przywraca), `SET LOCAL` – tylko do końca transakcji.
     /// Transakcja z [`Db::begin`] nie ma sesji, więc przyjmuje tylko `SET LOCAL`.
+    /// `SAVEPOINT`, `ROLLBACK TO SAVEPOINT` i `RELEASE SAVEPOINT` działają jak odpowiednie metody.
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64> {
         let (db, started) = (self.db, self.started);
+        let p = self.prepare(sql, params)?;
+        if let Some(c) = p.savepoint() {
+            return self.savepoint_command(c).map(|()| 0);
+        }
         self.sql(|view, scope| {
-            let p = db.sql.prepare(sql, params)?;
             if p.is_select() {
                 return Err(sql::unexpected_rows());
             }
@@ -566,8 +700,8 @@ impl Transaction<'_> {
     /// w pętli dane tą samą transakcją.
     pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Rows<'static>> {
         let (db, started) = (self.db, self.started);
+        let p = self.prepare(sql, params)?;
         self.sql(|view, scope| {
-            let p = db.sql.prepare(sql, params)?;
             if !p.returns_rows() {
                 return Err(sql::no_rows());
             }
@@ -585,9 +719,13 @@ impl Transaction<'_> {
     }
 
     fn sql<T>(&mut self, op: impl FnOnce(&mut WriteView<'_>, &mut Scope) -> Result<T>) -> Result<T> {
-        let result = op(self.view.as_mut().ok_or(Error::TransactionAborted)?, &mut self.scope);
+        let view = match &mut self.view {
+            Some(v) if !self.failed => v,
+            _ => return Err(Error::TransactionAborted),
+        };
+        let result = op(view, &mut self.scope);
         if result.is_err() {
-            self.view = None; // Drop widoku = rollback
+            self.fail();
         }
         result
     }
@@ -596,6 +734,7 @@ impl Transaction<'_> {
     /// [`SyncMode::Full`] są też trwałe. Przy błędzie transakcja jest wycofana.
     pub fn commit(mut self) -> Result<()> {
         match self.view.take() {
+            Some(_) if self.failed => Err(Error::TransactionAborted), // Drop widoku = rollback
             Some(v) => {
                 v.commit()?;
                 self.scope.commit(); // przy błędzie Drop zakresu przywraca ustawienia sprzed transakcji
@@ -609,13 +748,10 @@ impl Transaction<'_> {
     pub fn rollback(self) {}
 
     fn run<T>(&mut self, op: impl FnOnce(&mut BTree<&mut WriteView<'_>>) -> Result<T>) -> Result<T> {
-        let Some(view) = self.view.as_mut() else {
-            return Err(Error::TransactionAborted);
-        };
-        let result = op(&mut BTree::new(view, Root::Kv));
+        let result = op(&mut BTree::new(self.view()?, Root::Kv));
         if let Err(Error::Io(_) | Error::Corruption(_)) = &result {
-            // Drzewo mogło zostać zmienione do połowy – jedyny bezpieczny stan to ostatni commit.
-            self.view = None; // Drop widoku = rollback
+            // Drzewo mogło zostać zmienione do połowy – bezpieczny stan to ostatni commit albo savepoint.
+            self.fail();
         }
         result
     }

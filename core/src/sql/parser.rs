@@ -13,6 +13,7 @@ use super::lexer::{Tok, Token, tokenize};
 use super::plan::SelectPlan;
 use super::interval::IntervalFields;
 use super::types::DataType;
+use super::SavepointCommand;
 use crate::error::{Error, Result, sql_err, sql_err_at};
 
 /// Największe zagnieżdżenie wyrażenia. Chroni stos: głębokie wyrażenie to głęboka rekurencja.
@@ -633,6 +634,26 @@ impl<'a> Parser<'a> {
                 Err(self.unsupported(&format!("{} {}", word.to_uppercase(), what.to_uppercase())))
             }
             "set" | "reset" | "show" => self.session_command(),
+            "savepoint" => {
+                self.advance();
+                Ok(Statement::Savepoint(SavepointCommand::Create(self.name()?.text)))
+            }
+            "release" => {
+                self.advance();
+                self.eat_kw("savepoint");
+                Ok(Statement::Savepoint(SavepointCommand::Release(self.name()?.text)))
+            }
+            "rollback"
+                if self.is_kw_at(1, "to") || (["work", "transaction"].iter().any(|w| self.is_kw_at(1, w)) && self.is_kw_at(2, "to")) =>
+            {
+                self.advance();
+                if !self.eat_kw("work") {
+                    self.eat_kw("transaction");
+                }
+                self.expect_kw("to")?;
+                self.eat_kw("savepoint");
+                Ok(Statement::Savepoint(SavepointCommand::RollbackTo(self.name()?.text)))
+            }
             "begin" | "start" | "commit" | "end" | "rollback" => Err(sql_err_at(
                 "0A000",
                 format!("{} is not supported as SQL; use Db::begin and Transaction::commit", word.to_uppercase()),

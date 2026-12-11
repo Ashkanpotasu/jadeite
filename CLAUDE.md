@@ -195,7 +195,7 @@ czas i awarie – jak TigerBeetle).
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 12. **Wersja 0.2.0** (decyzja właściciela, grudzień 2026: luki, na które trafi każdy przenoszący testy z H2, po kolei, osobne commity):
-   ✅ baza w pamięci (`Db::memory`, `jdbc:jadeite:mem:`), savepointy, `TRUNCATE` i widoki. Tablice (zmiana formatu) – w 0.3.0.
+   ✅ baza w pamięci (`Db::memory`, `jdbc:jadeite:mem:`), ✅ savepointy, `TRUNCATE` i widoki. Tablice (zmiana formatu) – w 0.3.0.
 
 ## Stan obecny (fazy 1–8, 9a–9e; wydanie 0.1.0 w Maven Central)
 
@@ -285,6 +285,7 @@ r.get / r.range / r.iter / r.prefix / r.check_integrity
 let mut tx = db.begin()?;                      // Transaction; drugi pisarz czeka do busy_timeout → Error::Busy
 db.try_begin()?                                // to samo bez czekania (dla FOR UPDATE NOWAIT)
 tx.put / tx.get / tx.delete / tx.range / tx.iter / tx.prefix   // widzi własne zmiany
+tx.savepoint(n)? / tx.rollback_to(n)? / tx.release(n)?   // 0.2.0; też przez SQL (SAVEPOINT, ROLLBACK TO, RELEASE)
 tx.commit()? / tx.rollback() / drop(tx) = rollback
 db.execute(sql, &[Value]) -> u64 / db.query(sql, &[Value]) -> Rows   // parametry $1, $2...
 let s = db.session();                          // Session: execute/query/begin/try_begin/read + ustawienia SET (8d2a)
@@ -611,6 +612,17 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   połączenie między wątkami, także wirtualnymi (dlatego błąd idzie w odpowiedzi, nie przez zmienną wątku jak w SQLite).
   `getString` daje tekst jak PostgreSQL (boolean `t`/`f` jak pgjdbc; test porównuje z `::text`), `getObject` – typy jak pgjdbc
   (smallint → Integer, json → String). Klucze generowane: dopisanie `RETURNING` do INSERT/UPDATE/DELETE (jak pgjdbc).
+- **Savepointy (0.2.0)** – decyzja właściciela: SQL + metody `Transaction::savepoint/rollback_to/release`. Bez zmiany formatu pliku
+  i WAL: savepoint wypycha brudne strony pisarza do WAL (bez flagi commit) i zapamiętuje `pager::Mark` = pozycja WAL (`WalMark`: koniec,
+  suma łańcuchowa, mapa `pending`) + nagłówek; `rollback_to` czyści `dirty` i cofa koniec WAL (LSN nie wraca – rośnie dalej). Cofnięcie
+  końca WAL jest konieczne: porzucone ramki nie mogą znaleźć się przed późniejszą ramką commitu (mutację bez cofania wykrywają testy awarii –
+  scenariusz ma savepoint w co trzeciej transakcji). Semantyka PostgreSQL: `ROLLBACK TO` zostawia savepoint i usuwa późniejsze, `RELEASE`
+  usuwa go z późniejszymi, powtórzona nazwa – wygrywa najnowsza, nieznana → 3B001, poza transakcją → 25P01; po błędzie transakcja z savepointami
+  nie jest wycofywana (`failed`), dozwolone tylko `ROLLBACK TO` (reszta → 25P02), `commit` wycofuje. `SET`/`SET LOCAL` po savepoincie
+  cofane razem z nim (`ScopeMark`, w JDBC `SettingsMark`). `StatementInfo` ma pole `savepoint` (nie jest już `Copy`). JDBC: savepointy
+  połączenia mają w rdzeniu nazwy `jdbc N`; w READ COMMITTED savepoint sprzed pierwszego zapisu nie ma odpowiednika w rdzeniu, więc powrót
+  do niego porzuca pisarza. `JadeiteSavepoint` bez nazwy = `jdbc_savepoint_<id>`. Spring `PROPAGATION_NESTED` działa z
+  `JdbcTransactionManager`; `JpaTransactionManager` go nie obsługuje (ograniczenie Springa dla każdej bazy).
 - **Baza w pamięci (0.2.0)** – decyzje właściciela (grudzień 2026): adres jak w H2 – `jdbc:jadeite:mem:nazwa` (wspólna dla połączeń
   w procesie, rejestr `ffi/src/conn.rs` z kluczem `Key::Memory`) i `jdbc:jadeite:mem:` (prywatna, poza rejestrem); znika z ostatnim
   połączeniem, `;keepAlive=true` trzyma ją do końca procesu (rejestr trzyma wtedy `Arc`, drugie połączenie z `keepAlive` może to włączyć
@@ -794,8 +806,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   ściśliwość danych (atak typu CRIME, gdy w jednej wartości są sekret i dane atakującego) – udokumentowane w README.
 
 ### Znane ograniczenia
-- JDBC: brak savepointów, `CallableStatement`, `ParameterMetaData`, `getBlob`/`getClob`, wyników przewijanych
-  i modyfikowalnych, `cancel`/`setQueryTimeout` (zapamiętany, bez działania), sekwencji `{fn ...}`, bazy w pamięci; `busyTimeout`
+- JDBC: brak `CallableStatement`, `ParameterMetaData`, `getBlob`/`getClob`, wyników przewijanych
+  i modyfikowalnych, `cancel`/`setQueryTimeout` (zapamiętany, bez działania), sekwencji `{fn ...}`; `busyTimeout`
   i inne ustawienia są wspólne dla bazy (bierze je pierwsze połączenie); `java.sql.Timestamp` idzie jako `timestamp` (czas lokalny
   JVM) – pgjdbc wysyła go bez typu i serwer dopasowuje do kolumny; lokalny `./mvnw package` wkłada do JAR-a tylko bibliotekę bieżącego
   systemu (komplet składa CI); nazwy kluczy obcych łączone bez tabeli; `getIndexInfo`: `CARDINALITY`/`PAGES` = 0.
