@@ -55,5 +55,5 @@ their documentation for details.
   write-heavy workloads from many threads queue up.
 - **You need a server.** Jadeite is embedded only for now; a server mode may come later.
 - **You run Java older than 22.** The driver uses the Foreign Function & Memory API.
-- **You need features from the [limitations](limitations.md) list**, such as views (planned for 0.2.0),
+- **You need features from the [limitations](limitations.md) list**, such as writing through views (planned for 0.2.0),
   arrays (planned for 0.3.0) or regular expressions.

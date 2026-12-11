@@ -196,7 +196,8 @@ czas i awarie – jak TigerBeetle).
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 12. **Wersja 0.2.0** (decyzja właściciela, grudzień 2026: luki, na które trafi każdy przenoszący testy z H2, po kolei, osobne commity):
-   ✅ baza w pamięci (`Db::memory`, `jdbc:jadeite:mem:`), ✅ savepointy, ✅ `TRUNCATE` i widoki. Tablice (zmiana formatu) – w 0.3.0.
+   ✅ baza w pamięci (`Db::memory`, `jdbc:jadeite:mem:`), ✅ savepointy, ✅ `TRUNCATE`, widoki (✅ zwykłe; zapis przez widoki
+   i zmaterializowane w toku). Tablice (zmiana formatu) – w 0.3.0.
 
 ## Stan obecny (fazy 1–8, 9a–9e; wydanie 0.1.0 w Maven Central)
 
@@ -249,6 +250,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/run.rs` | Wykonanie planu: `Cx` (źródło stron), `Query`, JOIN-y, podzapytania, grupowanie, sortowanie |
 | `src/sql/exec.rs` | INSERT/UPDATE/DELETE z indeksami i RETURNING, `Rows`, `Row` |
 | `src/sql/ddl.rs` | CREATE/ALTER/DROP; `rebuild` przepisuje tabelę do nowych drzew |
+| `src/sql/view.rs` | Widoki (0.2.0): `Recorder` (relacje, kolumny i gwiazdki zebrane przy planowaniu), normalizacja tekstu, `create_view` (reguły OR REPLACE, cykle), zależności (`before_drop` → 2BP01/CASCADE, `before_type_change`, `before_rename` przepisuje teksty), `check` |
 | `src/sql/foreign.rs` | Klucze obce: `Effects` zbiera kaskady i sprawdzenia, `settle` na końcu instrukcji |
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
@@ -265,7 +267,7 @@ czas i awarie – jak TigerBeetle).
 | `jdbc/…/JadeiteDatabaseMetaData.java` | `DatabaseMetaData`: zapytania SQL do `information_schema` z kolumnami wg JDBC, nazwy typów jak `udt_name` w PostgreSQL; `getIndexInfo` z `jd_indexes` podanego jako `VALUES` |
 | `jdbc/…/hibernate/JadeiteDialect{,Resolver}.java` | Dialekt Hibernate (`PostgreSQLDialect` 16 z poprawkami) i jego wykrywanie (`META-INF/services`) |
 | `jdbc/…/flyway/Jadeite{DatabaseType,Database,Connection,Schema,Table,Parser}.java` | Wtyczka Flyway (`META-INF/services/org.flywaydb.core.extensibility.Plugin`), wzorowana na SQLite |
-| `jdbc/…/liquibase/Jadeite{Database,BlobType,UuidType,IntervalType,CreateIndexGenerator,SequenceSnapshotGenerator,ColumnExistsPrecondition}.java` | Wtyczka Liquibase (pliki `META-INF/services/liquibase.*`): baza z rodziny `AbstractPostgresDatabase` bez `pg_catalog` |
+| `jdbc/…/liquibase/Jadeite{Database,BlobType,UuidType,IntervalType,CreateIndexGenerator,SequenceSnapshotGenerator,ColumnExistsPrecondition,ViewDefinitionGenerator}.java` | Wtyczka Liquibase (pliki `META-INF/services/liquibase.*`): baza z rodziny `AbstractPostgresDatabase` bez `pg_catalog` |
 | `scripts/third-party.py` | `THIRD-PARTY-NOTICES`: biblioteki Rusta wkompilowane w `jadeite-ffi` na 8 platformach (bez makr proceduralnych) z tekstami licencji z ich katalogów; `--check` w CI. **Po każdej zmianie zależności Rusta uruchom go i zatwierdź wynik** |
 | `.github/workflows/ci.yml` | CI: `rust` (testy na 5 systemach, clippy i debug na Linuksie x64), `native` (8 bibliotek: glibc w `manylinux_2_28`, musl w `rust:alpine` z `-crt-static`, macOS arm64 krzyżowo na maszynie Intel `macos-15-intel` – maszyn arm64 bywa brak), `java`/`java-alpine` (`./mvnw test` z JAR-em zawierającym wszystkie biblioteki, też Java 22), `release` przy tagu `v*` |
 | `.github/actions/rust/` | Instalacja rustup (gdy obraz go nie ma, np. `windows-11-arm`) + stabilny Rust z clippy |
@@ -337,7 +339,7 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 17; wersje 3–16 otwierają się bez konwersji)
+### Format pliku (wersja formatu 18; wersje 3–17 otwierają się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5, HnswMeta=7, HnswNodes=8`). Liczby w little-endian.
@@ -419,6 +421,10 @@ zerowy (cosinus) nie mają węzła. Numer 16 przy CREATE INDEX.
 Wersja 17 dodała w nagłówku numer ostatniej transakcji (`72`) i linię (`80`, losowa u64 nadawana przy pierwszym commicie; kopia z innym
 szyfrowaniem i odtworzona baza dostają nową). Starsze pliki mają tam zera i dostają numer 17 przy pierwszym commicie (każdy commit zmienia
 nagłówek w pamięci; na dysk trafia on z transakcją, która zmienia nagłówek, albo jako „odświeżenie” przy checkpoincie – patrz WAL).
+Wersja 18 dodała widoki: w katalogu klucz `[6] "public" 00 nazwa` (`catalog::VIEW_PREFIX`), wartość `[wersja opisu 1][flagi 0]
+[tekst zapytania][liczba kolumn varint; nazwa + typ jak w opisie tabeli][liczba zależności varint; relacja, liczba kolumn, nazwy kolumn]`.
+Tekst jest już znormalizowany (`*` rozwinięte, kolumny tabel z kwalifikatorem), więc przy wczytaniu wystarczy go sparsować. Każda zmiana
+widoku podbija wersję schematu. Numer 18 przy CREATE VIEW (zmienia nagłówek).
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -618,12 +624,22 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Czyści drzewa jak `DELETE` bez `WHERE` (`BTree::clear`, `clear_index_storage`), bez akcji `ON DELETE`; tabela wskazywana przez tabelę
   spoza listy → `0A000` z detalem `Table "x" references "y".`, z `CASCADE` lista rośnie aż do domknięcia. `RESTART IDENTITY` = `ALTER SEQUENCE
   RESTART` sekwencji kolumn (`Column::sequence`), w transakcji (rollback przywraca). Wynik: 0 wierszy (JDBC `executeUpdate` = 0, jak pgjdbc).
-- **Widoki (0.2.0, w toku)** – decyzje właściciela (grudzień 2026): **zależności jak w PostgreSQL** (wariant „A”: widok wiązany przy
+- **Widoki (0.2.0, w toku; krok 1 – zwykłe widoki – gotowy, format 18)** – decyzje właściciela (grudzień 2026): **zależności jak w PostgreSQL** (wariant „A”: widok wiązany przy
   `CREATE VIEW`, `SELECT *` rozwinięte na stałą listę kolumn, w pliku zapisane zależności od tabel i kolumn; `DROP TABLE`/`DROP COLUMN`
   z zależnym widokiem → 2BP01, z `CASCADE` znika też widok; `RENAME` tabeli lub kolumny poprawia tekst widoku; `ALTER COLUMN TYPE` kolumny
   używanej przez widok → błąd; format 18) – wariant „tekst sprawdzany przy użyciu” odrzucony, bo migracja przechodząca na Jadeite padałaby na
   PostgreSQL. **Zapis przez widok od razu** (proste widoki jak w PostgreSQL, z `WITH [LOCAL | CASCADED] CHECK OPTION`) i **widoki
-  zmaterializowane razem ze zwykłymi** (`CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`).
+  zmaterializowane razem ze zwykłymi** (`CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`). Kroki: 1 zwykłe widoki ✅,
+  2 zapis przez widoki + `CHECK OPTION`, 3 widoki zmaterializowane.
+  Krok 1: przy `CREATE VIEW` zapytanie jest planowane z `Recorder`em (w `expr::Session`, `Lookup::recorder()`), który zbiera pozycje
+  w tekście; `view::normalize` rozwija `*` (tylko gwiazdki, które naprawdę są w tekście – planer dodaje własne nad UNION) i dopisuje
+  kwalifikator do kolumn tabel, potem tekst jest planowany drugi raz i typy porównane. Widok w FROM: `plan::Context::table` szuka tabeli,
+  przy 42P01 widoku, i planuje go jak podzapytanie (bez dostępu do zewnętrznych kolumn i WITH, `level + 1`, głębokość ≤ 32 → 54001, typy
+  ≠ zapisane → XX000). Plan z widokiem niezdatnym do pamięci planów (`View::reusable`) nie trafia do niej (`Session::volatile`).
+  `RENAME` tabeli/kolumny planuje zależne widoki z `Recorder`em i podmienia tokeny po pozycjach (`view::apply` – złe pozycje → XX000, nie
+  panika). Zapis przez widok → tymczasowo `0A000`. `information_schema.views.view_definition` = nasz tekst, nie `pg_get_viewdef`.
+  Liquibase czyta tekst widoku z `pg_views` dla całej rodziny PostgreSQL – podmienione `JadeiteViewDefinitionGenerator`em
+  (`information_schema.views`); Flyway `clean` usuwa najpierw widoki (`DROP VIEW IF EXISTS ... CASCADE`).
 - **Savepointy (0.2.0)** – decyzja właściciela: SQL + metody `Transaction::savepoint/rollback_to/release`. Bez zmiany formatu pliku
   i WAL: savepoint wypycha brudne strony pisarza do WAL (bez flagi commit) i zapamiętuje `pager::Mark` = pozycja WAL (`WalMark`: koniec,
   suma łańcuchowa, mapa `pending`) + nagłówek; `rollback_to` czyści `dirty` i cofa koniec WAL (LSN nie wraca – rośnie dalej). Cofnięcie
@@ -823,7 +839,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   i inne ustawienia są wspólne dla bazy (bierze je pierwsze połączenie); `java.sql.Timestamp` idzie jako `timestamp` (czas lokalny
   JVM) – pgjdbc wysyła go bez typu i serwer dopasowuje do kolumny; lokalny `./mvnw package` wkłada do JAR-a tylko bibliotekę bieżącego
   systemu (komplet składa CI); nazwy kluczy obcych łączone bez tabeli; `getIndexInfo`: `CARDINALITY`/`PAGES` = 0.
-- Liquibase: brak widoków, procedur i wyzwalaczy (w rdzeniu); `diff`/`generateChangelog` nietestowane.
+- Liquibase: brak procedur i wyzwalaczy (w rdzeniu); `diff`/`generateChangelog` nietestowane.
 - Hibernate (znalezione testem 9b): rdzeń nie ma jeszcze tablic; `SET` tylko dla parametrów `hnsw.*` (8d2a).
 - `INTERVAL`: brak nieskończoności (`infinity`), wyjścia w stylu SQL-standard / ISO i `IntervalStyle`, wejścia ISO w postaci
   `P0001-02-03T04:05:06`, zapisu `interval(p) '...'` (precyzja przed literałem), operatora `date + time`.
@@ -860,7 +876,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `ORDER BY` w agregacie, `jsonb - text[]`, `jsonb_set_lax`, `jsonb_path_*`; ścieżki tylko jako literał.
 - Indeksy: bez `DESC`, `NULLS`, `COLLATE`, `INCLUDE`, `CONCURRENTLY`; implikacja dla indeksów częściowych tylko prosta
   (PostgreSQL dowodzi też `x > 10` ⇒ `x > 5`).
-- SQL: brak widoków, `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed zmianą danych i zmian danych w `WITH`, `RANGE n`/`GROUPS`/`EXCLUDE`/`FILTER` w oknach, dziedziczenia okien, `NATURAL`, `LATERAL` przed podzapytaniem, `UPDATE FROM`, `DELETE USING`, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
+- Widoki: brak zapisu przez widok (krok 2) i zmaterializowanych (krok 3), `TEMP`/`RECURSIVE`, opcji `WITH (...)`, `ALTER VIEW` poza
+  `RENAME`; `nextval`, parametry i `FOR UPDATE` w widoku → `0A000`; brak podpowiedzi (`hint`) w błędach 42809 (`SqlError` nie ma pola).
+- SQL: brak `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed zmianą danych i zmian danych w `WITH`, `RANGE n`/`GROUPS`/`EXCLUDE`/`FILTER` w oknach, dziedziczenia okien, `NATURAL`, `LATERAL` przed podzapytaniem, `UPDATE FROM`, `DELETE USING`, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);
   klucz główny i indeksu

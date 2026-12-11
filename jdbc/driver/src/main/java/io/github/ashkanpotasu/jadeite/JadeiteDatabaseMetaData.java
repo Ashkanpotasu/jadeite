@@ -160,19 +160,24 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
     @Override
     public ResultSet getTables(String catalog, String schemaPattern, String tableNamePattern, String[] types) throws SQLException {
         boolean tables = types == null;
+        boolean views = types == null;
         if (types != null) {
             for (String t : types) {
                 tables |= "TABLE".equalsIgnoreCase(t);
+                views |= "VIEW".equalsIgnoreCase(t);
             }
         }
         Query q = new Query("SELECT NULL::text AS \"TABLE_CAT\", table_schema AS \"TABLE_SCHEM\", table_name AS \"TABLE_NAME\","
-                + " 'TABLE' AS \"TABLE_TYPE\", NULL::text AS \"REMARKS\", NULL::text AS \"TYPE_CAT\", NULL::text AS \"TYPE_SCHEM\","
-                + " NULL::text AS \"TYPE_NAME\", NULL::text AS \"SELF_REFERENCING_COL_NAME\", NULL::text AS \"REF_GENERATION\""
-                + " FROM information_schema.tables WHERE table_type = 'BASE TABLE'");
-        if (!tables || !catalogMatches(catalog)) {
+                + " CASE table_type WHEN 'VIEW' THEN 'VIEW' ELSE 'TABLE' END AS \"TABLE_TYPE\", NULL::text AS \"REMARKS\","
+                + " NULL::text AS \"TYPE_CAT\", NULL::text AS \"TYPE_SCHEM\", NULL::text AS \"TYPE_NAME\","
+                + " NULL::text AS \"SELF_REFERENCING_COL_NAME\", NULL::text AS \"REF_GENERATION\""
+                + " FROM information_schema.tables WHERE table_type IN ("
+                + (tables ? "'BASE TABLE'" : "''") + ", " + (views ? "'VIEW'" : "''") + ")");
+        if (!catalogMatches(catalog)) {
             q.and("false");
         }
-        return q.like("table_schema", schemaPattern).like("table_name", tableNamePattern).run("2, 3");
+        // jak wymaga JDBC: po typie, potem schemacie i nazwie
+        return q.like("table_schema", schemaPattern).like("table_name", tableNamePattern).run("4, 2, 3");
     }
 
     @Override
@@ -285,7 +290,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public ResultSet getTableTypes() throws SQLException {
-        return execute("SELECT 'TABLE' AS \"TABLE_TYPE\"");
+        return execute("SELECT * FROM (VALUES ('TABLE'), ('VIEW')) AS t (\"TABLE_TYPE\")");
     }
 
     @Override

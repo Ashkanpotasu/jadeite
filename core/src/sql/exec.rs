@@ -15,6 +15,7 @@ use super::parser::{Parsed, SharedPlan};
 use super::plan::{self, Context, bind_items};
 use super::run::{Cx, Query, project};
 use super::types::{DataType, Value};
+use super::view;
 use crate::btree::{BTree, MAX_KEY_SIZE, Root, Source};
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::{PageRead, WriteView};
@@ -123,13 +124,19 @@ pub(crate) struct Env<'a> {
 }
 
 impl Env<'_> {
-    fn context<'b>(&'b self, session: &'b (dyn Lookup + 'b)) -> Context<'b> {
+    pub(super) fn context<'b>(&'b self, session: &'b (dyn Lookup + 'b)) -> Context<'b> {
         Context { session, params: self.params, reusable: false, now: self.now, outer: None, ctes: None, level: 0, deepest: None }
     }
 
     fn table<P: PageRead>(&self, p: &mut P, name: &Name) -> Result<Arc<Table>> {
-        let t = self.shared.objects.table(p, self.private, &name.text)?;
-        t.ok_or_else(|| sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
+        if let Some(t) = self.shared.objects.table(p, self.private, &name.text)? {
+            return Ok(t);
+        }
+        if self.shared.objects.view(p, self.private, &name.text)?.is_some() {
+            let msg = format!("changing data through view \"{}\" is not supported yet", name.text);
+            return Err(sql_err_at("0A000", msg, name.pos));
+        }
+        Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
     }
 
     /// Tabela, która musi istnieć (wskazuje na nią klucz obcy).
@@ -186,7 +193,10 @@ fn shared_plan(source: &mut Source, env: Env, p: &Parsed, s: &Select) -> Result<
     let (plan, columns) = plan::select(Context { reusable: true, ..env.context(&session) }, s, &[])?;
     let types = env.params.iter().map(Value::data_type).collect();
     let new = Arc::new(SharedPlan { schema_version, types, plan: Arc::new(plan), columns: columns.into() });
-    *p.plan.write().unwrap_or_else(|e| e.into_inner()) = Some(new.clone());
+    // widok z `now()`, podzapytaniem itp.: plan tylko na to jedno wykonanie
+    if !session.volatile() {
+        *p.plan.write().unwrap_or_else(|e| e.into_inner()) = Some(new.clone());
+    }
     Ok(new)
 }
 
@@ -216,6 +226,18 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::CreateTable(c) => ddl::create_table(w, env, c)?,
         Statement::DropTable { names, if_exists, cascade } => ddl::drop_tables(w, names, *if_exists, *cascade)?,
         Statement::AlterTable { name, if_exists, actions } => ddl::alter_table(w, env, name, *if_exists, actions)?,
+        Statement::CreateView { name, or_replace, columns, query, text } => {
+            view::create_view(w, env, name, *or_replace, columns, query, text)?;
+        }
+        Statement::DropView { names, if_exists, cascade } => view::drop_views(w, names, *if_exists, *cascade)?,
+        Statement::AlterView { name, if_exists, action } => {
+            let rename = match action {
+                Alter::RenameTable(new) => (None, new),
+                Alter::RenameColumn(old, new) => (Some(old), new),
+                _ => return Err(sql_err("0A000", "this form of ALTER VIEW is not supported yet")),
+            };
+            view::alter_view(w, env, name, *if_exists, rename)?;
+        }
         Statement::CreateSequence { name, if_not_exists, options } => {
             if ddl::free_name(w, name, *if_not_exists)? {
                 catalog::create_sequence(w, &env.shared.objects, &name.text, *options, false)?;

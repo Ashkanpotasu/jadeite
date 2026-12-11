@@ -16,6 +16,7 @@ use super::types::{DataType, Value};
 use super::codec::{decode_row, encode_row};
 use super::gin::Ops;
 use super::hnsw;
+use super::view;
 use crate::btree::{BTree, Iter, Root, Source};
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::WriteView;
@@ -247,7 +248,12 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
 fn add_foreign_key(w: &mut WriteView, t: &mut Table, name: Option<&Name>, reserved: &[&str], r: &References) -> Result<()> {
     let columns = key_columns(&t.columns, &r.columns, "foreign key constraint")?;
     let parent = if r.table.text == t.name { Some(t.clone()) } else { catalog::load(&mut *w, &r.table.text)? };
-    let parent = parent.ok_or_else(|| sql_err_at("42P01", format!("relation \"{}\" does not exist", r.table.text), r.table.pos))?;
+    let Some(parent) = parent else {
+        if catalog::load_view(&mut *w, &r.table.text)?.is_some() {
+            return Err(sql_err_at("42809", format!("referenced relation \"{}\" is not a table", r.table.text), r.table.pos));
+        }
+        return Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", r.table.text), r.table.pos));
+    };
     let target = match r.target.is_empty() {
         true if parent.primary_key.is_empty() => {
             return Err(sql_err_at("42704", format!("there is no primary key for referenced table \"{}\"", parent.name), r.table.pos));
@@ -294,11 +300,16 @@ fn add_foreign_key(w: &mut WriteView, t: &mut Table, name: Option<&Name>, reserv
 pub fn drop_tables(w: &mut WriteView, names: &[Name], if_exists: bool, cascade: bool) -> Result<()> {
     for n in names {
         let Some(t) = catalog::load(&mut *w, &n.text)? else {
+            if catalog::load_view(&mut *w, &n.text)?.is_some() {
+                return Err(view::not_a(n, "table"));
+            }
             if if_exists {
                 continue;
             }
             return Err(sql_err_at("42P01", format!("table \"{}\" does not exist", n.text), n.pos));
         };
+        let going: Vec<String> = names.iter().map(|n| n.text.clone()).collect();
+        view::before_drop(w, &t.name, None, cascade, &going)?;
         for mut other in catalog::load_all(w)? {
             // tabele usuwane tą samą instrukcją nie przeszkadzają
             let goes = names.iter().any(|n| n.text == other.name);
@@ -325,6 +336,9 @@ pub fn truncate(w: &mut WriteView, env: Env, names: &[Name], restart: bool, casc
     let mut tables: Vec<Table> = Vec::new();
     for n in names {
         let Some(t) = catalog::load(&mut *w, &n.text)? else {
+            if catalog::load_view(&mut *w, &n.text)?.is_some() {
+                return Err(view::not_a(n, "table"));
+            }
             return Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", n.text), n.pos));
         };
         if !tables.iter().any(|x| x.name == t.name) {
@@ -369,6 +383,14 @@ pub fn truncate(w: &mut WriteView, env: Env, names: &[Name], restart: bool, casc
 
 pub fn alter_table(w: &mut WriteView, env: Env, name: &Name, if_exists: bool, actions: &[Alter]) -> Result<()> {
     let Some(mut t) = catalog::load(&mut *w, &name.text)? else {
+        if catalog::load_view(&mut *w, &name.text)?.is_some() {
+            // jak w PostgreSQL ALTER TABLE zmienia też nazwy widoku i jego kolumn
+            return match actions {
+                [Alter::RenameTable(new)] => view::alter_view(w, env, name, if_exists, (None, new)),
+                [Alter::RenameColumn(old, new)] => view::alter_view(w, env, name, if_exists, (Some(old), new)),
+                _ => Err(view::not_a(name, "table")),
+            };
+        }
         return match if_exists {
             true => Ok(()),
             false => Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos)),
@@ -417,6 +439,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 return Ok(());
             }
             let c = column(t, name)?;
+            view::before_drop(w, &t.name, Some(&name.text), *cascade, &[])?;
             drop_column(w, env, t, c, *cascade)?;
         }
         Alter::DropConstraint { name, if_exists, cascade } => {
@@ -445,6 +468,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
         Alter::Type { column: name, ty, using } => {
             storable(*ty, name.pos)?;
             let c = column(t, name)?;
+            view::before_type_change(w, &t.name, &name.text)?;
             change_type(w, env, t, c, *ty, using.as_ref())?;
         }
         Alter::Default { column: name, default } => {
@@ -486,6 +510,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
         }
         Alter::RenameTable(new) => {
             free_name(w, new, false)?;
+            view::before_rename(w, env, &t.name, None, &new.text)?;
             let old = t.name.clone();
             rename_in_checks(t, &old, &new.text, true)?;
             for f in t.foreign.iter_mut().filter(|f| f.table == old) {
@@ -500,6 +525,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 let msg = format!("column \"{}\" of relation \"{}\" already exists", new.text, t.name);
                 return Err(sql_err_at("42701", msg, new.pos));
             }
+            view::before_rename(w, env, &t.name, Some(&old.text), &new.text)?;
             t.columns[c].name = new.text.clone();
             rename_in_checks(t, &old.text, &new.text, false)?;
             let rename = |f: &mut ForeignKey| {
@@ -856,6 +882,11 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
     let IndexDef { unique, method, parts, opclasses, with, predicate } = def;
     let (gin, is_hnsw) = (method == AccessMethod::Gin, method == AccessMethod::Hnsw);
     let Some(mut t) = catalog::load(&mut *w, &table.text)? else {
+        if catalog::load_view(&mut *w, &table.text)?.is_some() {
+            let mut e = sql_err_at("42809", format!("cannot create index on relation \"{}\"", table.text), table.pos);
+            set_detail(&mut e, "This operation is not supported for views.".into());
+            return Err(e);
+        }
         return Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", table.text), table.pos));
     };
     if let Some(n) = name

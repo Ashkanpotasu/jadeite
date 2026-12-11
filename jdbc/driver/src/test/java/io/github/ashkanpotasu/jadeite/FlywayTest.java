@@ -50,6 +50,8 @@ class FlywayTest {
                 CREATE TABLE child (id BIGINT PRIMARY KEY, parent_id BIGINT REFERENCES parent (id),
                     note TEXT DEFAULT 'a;b');
                 INSERT INTO parent (name) VALUES ('x'), ('y');
+                CREATE VIEW parent_names AS SELECT name FROM parent;
+                CREATE VIEW child_notes AS SELECT c.note, p.name FROM child c JOIN parent_names p ON p.name = c.note;
                 """);
         String url = "jdbc:jadeite:" + dir.resolve("f.jdt");
 
@@ -74,7 +76,9 @@ class FlywayTest {
         assertEquals(3, count(url, "SELECT count(*) FROM flyway_schema_history WHERE success")); // z baseline
         assertEquals("2", flyway(url, migrations).info().current().getVersion().getVersion());
 
-        // clean usuwa tabele (dziecko przed rodzicem) i sekwencje, potem wszystko od nowa
+        assertEquals(2, count(url, "SELECT count(*) FROM parent_names"));
+
+        // clean usuwa widoki, tabele (dziecko przed rodzicem) i sekwencje, potem wszystko od nowa
         flyway(url, migrations).clean();
         assertEquals(0, count(url, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'"));
         assertEquals(0, count(url, "SELECT count(*) FROM information_schema.sequences"));

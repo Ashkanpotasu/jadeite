@@ -39,6 +39,7 @@ mod tsheadline;
 mod tsmatch;
 mod tsparse;
 mod types;
+mod view;
 mod window;
 
 use std::cell::OnceCell;
@@ -360,6 +361,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P) -> Result<TreeStats> {
     BTree::new(&mut pager, Root::Kv).check(&mut c)?;
     BTree::new(&mut pager, Root::Catalog).check(&mut c)?;
     let tables = catalog::load_all(&mut pager)?;
+    view::check(&mut pager)?;
     for t in &tables {
         BTree::new(&mut pager, t.tree()).check(&mut c)?;
         for ix in t.indexes.iter().filter(|ix| ix.hnsw.is_none()) {

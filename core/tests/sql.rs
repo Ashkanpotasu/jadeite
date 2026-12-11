@@ -1541,7 +1541,7 @@ fn older_file_is_upgraded_by_first_compressed_value() {
     db.reopen();
     db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
     db.db = None;
-    assert_eq!(version(&db.path), 17);
+    assert_eq!(version(&db.path), 18);
     db.reopen();
     assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
     db.check_integrity().unwrap();
@@ -4035,7 +4035,7 @@ fn wal_versions_1_and_2_are_recovered() {
         assert_eq!(db.last_commit(), commit + 1);
         assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 32, "WAL po checkpoincie ma sam nagłówek");
         let header = std::fs::read(&db.path).unwrap();
-        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 17);
+        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 18);
     }
 }
 
@@ -4218,4 +4218,291 @@ fn truncate_like_postgres() {
 
     // tylko do odczytu
     assert_eq!(db.read().query("TRUNCATE tree", &[]).err().unwrap().sqlstate(), "25006");
+}
+
+
+#[test]
+fn views_like_postgres() {
+    let db = Db::memory().unwrap();
+    let run = |sql: &str| db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let err = |sql: &str| sql_error(db.execute(sql, &[]));
+    let definition = |name: &str| show(&db, &format!("SELECT view_definition FROM information_schema.views WHERE table_name = '{name}'"));
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, a TEXT, b INT)",
+        "CREATE TABLE u (id INT PRIMARY KEY, t_id INT, c TEXT)",
+        "INSERT INTO t VALUES (1, 'x', 10), (2, 'y', 20), (3, 'z', 1)",
+        "INSERT INTO u VALUES (1, 1, 'p'), (2, 1, 'q'), (3, 2, 'r')",
+    ] {
+        run(sql);
+    }
+
+    // `*` rozwinięte przy tworzeniu, kolumny z nazwą tabeli; lista nazw kolumn
+    run("CREATE VIEW v AS SELECT * FROM t WHERE b > 5");
+    assert_eq!(definition("v"), "SELECT t.id, t.a, t.b FROM t WHERE t.b > 5");
+    run("CREATE VIEW w (ident, label) AS SELECT t.id, c FROM t JOIN u ON u.t_id = t.id");
+    assert_eq!(definition("w"), "SELECT t.id, u.c FROM t JOIN u ON u.t_id = t.id");
+    run("CREATE VIEW j AS SELECT * FROM t JOIN u USING (id)");
+    assert_eq!(definition("j"), "SELECT id, t.a, t.b, u.t_id, u.c FROM t JOIN u USING (id)");
+    run("CREATE VIEW vv AS SELECT count(*) AS n, max(id) FROM v");
+    assert_eq!(show(&db, "SELECT * FROM v ORDER BY id"), "1|x|10; 2|y|20");
+    assert_eq!(show(&db, "SELECT label, ident FROM w ORDER BY label"), "p|1; q|1; r|2");
+    assert_eq!(show(&db, "SELECT * FROM j ORDER BY id"), "1|x|10|1|p; 2|y|20|1|q; 3|z|1|2|r");
+    assert_eq!(show(&db, "SELECT * FROM vv"), "2|2");
+    // widok w zapytaniu jak tabela: JOIN, WHERE, podzapytanie, alias, schemat
+    assert_eq!(show(&db, "SELECT x.a, w.label FROM public.v x JOIN w ON w.ident = x.id WHERE x.b < 15 ORDER BY 2"), "x|p; x|q");
+    assert_eq!(show(&db, "SELECT a FROM t WHERE id IN (SELECT ident FROM w) ORDER BY a"), "x; y");
+    // nazwa z WITH zapytania nie przesłania tabeli w widoku
+    assert_eq!(show(&db, "WITH t AS (SELECT 99 AS id) SELECT count(*) FROM v"), "2");
+    assert_eq!(show(&db, "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'vv' ORDER BY ordinal_position"), "n|bigint; max|integer");
+    assert_eq!(show(&db, "SELECT table_name, table_type FROM information_schema.tables WHERE table_name IN ('t', 'v') ORDER BY 1"), "t|BASE TABLE; v|VIEW");
+    assert_eq!(show(&db, "SELECT table_name, column_name FROM information_schema.view_column_usage WHERE view_name = 'w' ORDER BY 1, 2"), "t|id; u|c; u|t_id");
+    assert_eq!(show(&db, "SELECT table_name FROM information_schema.view_table_usage WHERE view_name = 'vv'"), "v");
+    assert!(show(&db, "EXPLAIN SELECT * FROM v WHERE id = 1").contains("t"));
+    assert_eq!(show(&db, "SELECT a FROM v WHERE id = 1 FOR UPDATE"), "x");
+
+    // nowa kolumna nie zmienia widoku; kolumna o tej samej nazwie w innej tabeli nie zmienia znaczenia
+    run("CREATE VIEW k AS SELECT b FROM t JOIN u ON u.t_id = t.id WHERE u.id = 3");
+    run("ALTER TABLE t ADD COLUMN z INT DEFAULT 7");
+    run("ALTER TABLE u ADD COLUMN b INT");
+    assert_eq!(show(&db, "SELECT * FROM v ORDER BY id"), "1|x|10; 2|y|20");
+    assert_eq!(show(&db, "SELECT * FROM k"), "20");
+    assert_eq!(err("CREATE VIEW bad AS SELECT b FROM t JOIN u ON true").code, "42702");
+
+    // zmiany nazw poprawiają widoki; nazwy kolumn widoku zostają
+    run("ALTER TABLE t RENAME COLUMN a TO aa");
+    run("ALTER TABLE t RENAME TO tt");
+    assert_eq!(definition("v"), "SELECT tt.id, tt.aa, tt.b FROM tt WHERE tt.b > 5");
+    assert_eq!(show(&db, "SELECT a FROM v ORDER BY id"), "x; y");
+    assert_eq!(show(&db, "SELECT * FROM j ORDER BY id"), "1|x|10|1|p; 2|y|20|1|q; 3|z|1|2|r");
+    run("ALTER VIEW v RENAME TO v2");
+    run("ALTER TABLE v2 RENAME COLUMN a TO letter");
+    assert_eq!(definition("vv"), "SELECT count(*) AS n, max(v2.id) FROM v2");
+    assert_eq!(show(&db, "SELECT letter FROM v2 ORDER BY 1"), "x; y");
+    run("CREATE VIEW al AS SELECT q.letter FROM v2 AS q");
+    run("ALTER VIEW v2 RENAME COLUMN letter TO l");
+    run("ALTER VIEW v2 RENAME TO v");
+    assert_eq!(definition("al"), "SELECT q.l FROM v AS q");
+    assert_eq!(show(&db, "SELECT * FROM al ORDER BY 1"), "x; y");
+    assert_eq!(err("ALTER VIEW v RENAME COLUMN nope TO x").code, "42703");
+    assert_eq!(err("ALTER VIEW v RENAME COLUMN l TO id").code, "42701");
+    assert_eq!(err("ALTER VIEW v RENAME TO u").code, "42P07");
+    assert_eq!(err("ALTER VIEW tt RENAME TO x").code, "42809");
+    assert_eq!(err("ALTER TABLE v ADD COLUMN x INT").code, "42809");
+    run("ALTER VIEW IF EXISTS nope RENAME TO x");
+
+    // zależności blokują DROP i zmianę typu
+    let e = err("DROP TABLE tt");
+    assert_eq!((e.code, e.message.as_str()), ("2BP01", "cannot drop table tt because other objects depend on it"));
+    assert!(e.detail.as_deref().unwrap().contains("view v depends on table tt"), "{e:?}");
+    let e = err("ALTER TABLE tt DROP COLUMN aa");
+    assert_eq!(e.message, "cannot drop column aa of table tt because other objects depend on it");
+    assert!(e.detail.as_deref().unwrap().starts_with("view j depends on column aa of table tt"), "{e:?}");
+    let e = err("ALTER TABLE tt ALTER COLUMN b TYPE BIGINT");
+    assert_eq!((e.code, e.detail.as_deref()), ("0A000", Some("rule _RETURN on view j depends on column \"b\"")));
+    run("ALTER TABLE tt DROP COLUMN z"); // nieużywana
+    run("ALTER TABLE tt ALTER COLUMN aa SET NOT NULL");
+    assert_eq!(err("DROP VIEW v").code, "2BP01");
+    assert_eq!(err("DROP TABLE v").code, "42809");
+    assert_eq!(err("DROP VIEW tt").code, "42809");
+    assert_eq!(err("DROP VIEW nope").code, "42P01");
+    run("DROP VIEW IF EXISTS nope");
+    assert_eq!(err("TRUNCATE v").code, "42809");
+    assert_eq!(err("CREATE INDEX ON v (id)").code, "42809");
+    assert_eq!(err("CREATE TABLE f (x INT REFERENCES v)").code, "42809");
+    assert_eq!(err("INSERT INTO v VALUES (9, 'a', 9)").code, "0A000");
+    assert_eq!(err("CREATE TABLE v (x INT)").code, "42P07");
+    assert_eq!(err("CREATE VIEW tt AS SELECT 1").code, "42P07");
+    assert_eq!(err("CREATE OR REPLACE VIEW tt AS SELECT 1").code, "42809");
+    // zależności usuwane tą samą instrukcją nie przeszkadzają
+    run("DROP VIEW al, vv, v");
+    // CASCADE usuwa widoki zależne, też pośrednio
+    run("CREATE VIEW a1 AS SELECT id FROM tt");
+    run("CREATE VIEW a2 AS SELECT id FROM a1");
+    run("ALTER TABLE tt DROP COLUMN aa CASCADE");
+    assert_eq!(show(&db, "SELECT table_name FROM information_schema.views ORDER BY 1"), "a1; a2; k; w");
+    run("DROP TABLE tt CASCADE");
+    assert_eq!(show(&db, "SELECT table_name FROM information_schema.views ORDER BY 1"), "");
+    assert_eq!(show(&db, "SELECT count(*) FROM u"), "3");
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn view_definitions_like_postgres() {
+    let db = Db::memory().unwrap();
+    let run = |sql: &str| db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let code = |sql: &str| code(&db, sql);
+    run("CREATE TABLE t (id INT PRIMARY KEY, a TEXT, b INT)");
+    run("INSERT INTO t VALUES (1, 'x', 10), (2, 'y', 20)");
+    // OR REPLACE: kolumny można tylko dopisać na końcu
+    run("CREATE VIEW v AS SELECT id, a FROM t");
+    run("CREATE OR REPLACE VIEW v AS SELECT id, a, b FROM t WHERE id > 1");
+    assert_eq!(show(&db, "SELECT * FROM v"), "2|y|20");
+    let e = sql_error(db.execute("CREATE OR REPLACE VIEW v AS SELECT id FROM t", &[]));
+    assert_eq!((e.code, e.message.as_str()), ("42P16", "cannot drop columns from view"));
+    let e = sql_error(db.execute("CREATE OR REPLACE VIEW v AS SELECT id, b, a FROM t", &[]));
+    assert_eq!(e.message, "cannot change name of view column \"a\" to \"b\"");
+    let e = sql_error(db.execute("CREATE OR REPLACE VIEW v AS SELECT id::bigint AS id, a, b FROM t", &[]));
+    assert_eq!(e.message, "cannot change data type of view column \"id\" from integer to bigint");
+    // cykl przez OR REPLACE
+    run("CREATE VIEW v2 AS SELECT id FROM v");
+    assert_eq!(code("CREATE OR REPLACE VIEW v AS SELECT id, 'a'::text AS a, 1 AS b FROM v2"), "42P17");
+    assert_eq!(code("CREATE OR REPLACE VIEW v AS SELECT * FROM v"), "42P17");
+    // błędy jak w PostgreSQL
+    assert_eq!(code("CREATE VIEW c (x, y, z, q) AS SELECT id, a, b FROM t"), "42601");
+    assert_eq!(code("CREATE VIEW c (x, x) AS SELECT id, a FROM t"), "42701");
+    assert_eq!(code("CREATE VIEW c AS SELECT id, id FROM t"), "42701");
+    assert_eq!(code("CREATE VIEW c AS SELECT * FROM nope"), "42P01");
+    assert_eq!(code("CREATE VIEW c AS SELECT $1"), "42P02");
+    assert_eq!(code("CREATE VIEW c AS SELECT nextval('s')"), "0A000");
+    assert_eq!(code("CREATE VIEW c AS SELECT * FROM t FOR UPDATE"), "0A000");
+    assert_eq!(code("CREATE VIEW c AS SELECT * FROM t WITH CHECK OPTION"), "0A000");
+    assert_eq!(code("CREATE TEMP VIEW c AS SELECT 1"), "0A000");
+    assert_eq!(code("CREATE MATERIALIZED VIEW c AS SELECT 1"), "0A000");
+    assert_eq!(code("CREATE OR REPLACE FUNCTION f() RETURNS int AS 'x'"), "0A000");
+    assert_eq!(code("CREATE VIEW c AS SELECT 'english'::regconfig"), "0A000");
+    // literał bez typu to tekst; nazwy kolumn z cudzysłowem; WITH, UNION, GROUP BY, okna, podzapytania
+    run(r#"CREATE VIEW "Big View" AS SELECT 'lit' AS "Col A", t.id AS "select" FROM t"#);
+    assert_eq!(show(&db, r#"SELECT "Col A", "select" FROM "Big View" ORDER BY 2"#), "lit|1; lit|2");
+    assert_eq!(show(&db, "SELECT data_type FROM information_schema.columns WHERE table_name = 'Big View' ORDER BY ordinal_position"), "text; integer");
+    run("CREATE VIEW c AS WITH x AS (SELECT * FROM t) SELECT x.id, (SELECT max(b) FROM t) AS m, row_number() OVER (ORDER BY a DESC) AS r FROM x \
+         UNION ALL SELECT 0, NULL, 0 ORDER BY 1");
+    assert_eq!(show(&db, "SELECT * FROM c"), "0|NULL|0; 1|20|2; 2|20|1");
+    run("CREATE VIEW g AS SELECT b > 15 AS big, count(*) AS n FROM t GROUP BY b > 15");
+    assert_eq!(show(&db, "SELECT * FROM g ORDER BY big"), "false|1; true|1");
+    run("CREATE VIEW e AS SELECT a FROM t WHERE EXISTS (SELECT * FROM t AS t2 WHERE t2.b > t.b)");
+    assert_eq!(show(&db, "SELECT * FROM e"), "x");
+    // plan zapytania z widokiem, który liczy podzapytanie, nie trafia do pamięci planów
+    assert_eq!(show(&db, "SELECT DISTINCT m FROM c WHERE m IS NOT NULL"), "20");
+    run("INSERT INTO t VALUES (3, 'z', 30)");
+    assert_eq!(show(&db, "SELECT DISTINCT m FROM c WHERE m IS NOT NULL"), "30");
+    // za głęboko
+    for i in 0..32 {
+        let from = if i == 0 { "t".to_string() } else { format!("d{}", i - 1) };
+        run(&format!("CREATE VIEW d{i} AS SELECT id FROM {from}"));
+    }
+    assert_eq!(show(&db, "SELECT count(*) FROM d31"), "3");
+    assert_eq!(code("CREATE VIEW d32 AS SELECT id FROM d31"), "54001");
+    // w transakcji: rollback usuwa widok
+    let mut tx = db.begin().unwrap();
+    tx.execute("CREATE VIEW tmp AS SELECT 1 AS one", &[]).unwrap();
+    assert_eq!(tx.query("SELECT one FROM tmp", &[]).unwrap().next().unwrap().unwrap()[0].to_string(), "1");
+    tx.rollback();
+    assert_eq!(code("SELECT * FROM tmp"), "42P01");
+    db.check_integrity().unwrap();
+}
+
+
+/// Losowe zapytania przez widoki dają to samo, co te same zapytania z treścią widoku wpisaną jako podzapytanie
+/// (warunki spychane do widoku, JOIN-y z widokiem, widok na widoku); w trakcie zmiany danych i nazw.
+#[test]
+fn random_queries_through_views_match_inlined_queries() {
+    let db = Db::memory().unwrap();
+    let run = |sql: &str| db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    run("CREATE TABLE a (id INT PRIMARY KEY, g INT, x INT, s TEXT)");
+    run("CREATE TABLE b (id INT PRIMARY KEY, a_id INT, y INT)");
+    run("CREATE INDEX a_g ON a (g)");
+    run("CREATE INDEX b_a ON b (a_id)");
+    let mut rng = Rng(0x5eed_1234);
+    for i in 0..300 {
+        run(&format!("INSERT INTO a VALUES ({i}, {}, {}, 's{}')", rng.below(10), rng.below(100), rng.below(5)));
+        run(&format!("INSERT INTO b VALUES ({i}, {}, {})", rng.below(320), rng.below(50)));
+    }
+    // (nazwa, treść) – treść dla porównania wstawiana jako podzapytanie
+    let mut views: Vec<(String, String)> = Vec::new();
+    for (name, body) in [
+        ("va", "SELECT id, g, x FROM a WHERE x % 3 <> 0"),
+        ("vb", "SELECT b.id, b.y, a.g FROM b JOIN a ON a.id = b.a_id"),
+        ("vl", "SELECT a.id, b.y FROM a LEFT JOIN b ON b.a_id = a.id AND b.y > 25"),
+        ("vg", "SELECT g, count(*) AS n, sum(x) AS total FROM a GROUP BY g"),
+        ("vv", "SELECT va.id, va.g, vg.n FROM va JOIN vg ON vg.g = va.g"),
+        ("vu", "SELECT id, x AS v FROM a WHERE g < 3 UNION ALL SELECT id, y FROM b WHERE y < 5"),
+    ] {
+        run(&format!("CREATE VIEW {name} AS {body}"));
+        views.push((name.into(), body.into()));
+    }
+    let inline = |sql: &str, views: &[(String, String)]| {
+        // widoki od końca: vv korzysta z va i vg
+        let mut out = sql.to_string();
+        for (name, body) in views.iter().rev() {
+            let mut body = body.clone();
+            for (inner, inner_body) in views.iter() {
+                body = body.replace(&format!(" {inner} "), &format!(" ({inner_body}) AS {inner} "));
+                if body.ends_with(&format!(" {inner}")) {
+                    body = format!("{}({inner_body}) AS {inner}", &body[..body.len() - inner.len()]);
+                }
+            }
+            out = out.replace(&format!("FROM {name} "), &format!("FROM ({body}) AS {name} "));
+            out = out.replace(&format!("JOIN {name} "), &format!("JOIN ({body}) AS {name} "));
+        }
+        out
+    };
+    let ops = ["=", "<", ">", "<=", "<>"];
+    for round in 0..400 {
+        let v = rng.below(views.len() as u64) as usize;
+        let name = views[v].0.clone();
+        let column = match name.as_str() {
+            "vg" => "g",
+            "vu" => "v",
+            "vl" => "y",
+            _ => "id",
+        };
+        let op = ops[rng.below(ops.len() as u64) as usize];
+        let value = rng.below(300);
+        let sql = match rng.below(3) {
+            0 => format!("SELECT * FROM {name} WHERE {column} {op} {value} ORDER BY 1, 2"),
+            1 => format!("SELECT count(*), min({column}) FROM {name} WHERE {column} {op} {value} "),
+            _ => format!("SELECT {name}.{column}, a.s FROM {name} JOIN a ON a.id = {name}.{column} WHERE a.x {op} {} ORDER BY 1, 2", value % 100),
+        };
+        let expected = show(&db, &inline(&sql, &views));
+        assert_eq!(show(&db, &sql), expected, "{sql}");
+        if round % 50 == 49 {
+            // zmiany danych i nazw w trakcie
+            run(&format!("UPDATE a SET x = x + 1 WHERE g = {}", rng.below(10)));
+            run(&format!("DELETE FROM b WHERE y = {}", rng.below(50)));
+            run("ALTER TABLE a RENAME COLUMN s TO s2");
+            run("ALTER TABLE a RENAME COLUMN s2 TO s");
+        }
+    }
+    db.check_integrity().unwrap();
+}
+
+/// Plik zapisany przez wersję z formatem 18 (widoki) otwiera się i działa dalej.
+#[test]
+fn views_format_18_file_still_works() {
+    let mut db = TempDb::new();
+    db.db = None;
+    remove(&db.path);
+    std::fs::write(&db.path, include_bytes!("data/format18.jdt")).unwrap();
+    db.reopen();
+    db.check_integrity().unwrap();
+    check(&db, &[
+        ("SELECT * FROM cheap ORDER BY id", "1|kawa|9.50; 3|herbata|7.00"),
+        ("SELECT * FROM summary", "2|16.50"),
+        ("SELECT view_definition FROM information_schema.views WHERE table_name = 'cheap'", "SELECT product.id, product.name, product.price FROM product WHERE product.price < 10"),
+    ]);
+    assert_eq!(code(&db, "DROP TABLE product"), "2BP01");
+    db.execute("ALTER TABLE product RENAME COLUMN name TO title", &[]).unwrap();
+    db.execute("INSERT INTO product VALUES (4, 'woda', 2)", &[]).unwrap();
+    db.reopen();
+    check(&db, &[("SELECT name FROM cheap ORDER BY id", "kawa; herbata; woda"), ("SELECT * FROM summary", "3|18.50")]);
+    db.check_integrity().unwrap();
+}
+
+#[test]
+#[ignore]
+fn write_format18_fixture() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/format18.jdt");
+    remove(&path);
+    let db = Db::open(&path).unwrap();
+    for sql in [
+        "CREATE TABLE product (id INT PRIMARY KEY, name TEXT, price NUMERIC(6,2))",
+        "INSERT INTO product VALUES (1, 'kawa', 9.5), (2, 'wino', 40), (3, 'herbata', 7)",
+        "CREATE VIEW cheap AS SELECT * FROM product WHERE price < 10",
+        "CREATE VIEW summary (n, total) AS SELECT count(*), sum(price) FROM cheap",
+    ] {
+        db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.check_integrity().unwrap();
+    db.close().unwrap();
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
 }

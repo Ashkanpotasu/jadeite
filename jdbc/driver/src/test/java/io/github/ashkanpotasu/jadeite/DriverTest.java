@@ -107,7 +107,8 @@ class DriverTest {
                     + " name VARCHAR(100) NOT NULL UNIQUE)",
                     "CREATE TABLE book (id BIGINT, part INT, author_id BIGINT REFERENCES \"Author\" ON DELETE CASCADE,"
                     + " price NUMERIC(10,2), at TIMESTAMPTZ(3), PRIMARY KEY (id, part))",
-                    "CREATE TABLE note_x (n TEXT)", "CREATE TABLE note1 (n TEXT)");
+                    "CREATE TABLE note_x (n TEXT)", "CREATE TABLE note1 (n TEXT)",
+                    "CREATE VIEW cheap_book AS SELECT id, price FROM book WHERE price < 10");
             DatabaseMetaData m = c.getMetaData();
             assertEquals("Jadeite", m.getDatabaseProductName());
             // wersja z pom-a (filtrowany version.properties), nie wpisana na sztywno
@@ -118,11 +119,15 @@ class DriverTest {
             assertEquals(m.getDatabaseMajorVersion(), m.getDriverMajorVersion());
             assertEquals(m.getDatabaseMinorVersion(), m.getDriverMinorVersion());
             assertTrue(m.storesLowerCaseIdentifiers());
-            assertEquals(List.of("public|Author|TABLE", "public|book|TABLE", "public|note1|TABLE", "public|note_x|TABLE"),
+            // najpierw tabele, potem widoki (kolejność z JDBC: typ, schemat, nazwa)
+            assertEquals(List.of("public|Author|TABLE", "public|book|TABLE", "public|note1|TABLE", "public|note_x|TABLE",
+                    "public|cheap_book|VIEW"),
                     rows(m.getTables(null, null, "%", null), "TABLE_SCHEM", "TABLE_NAME", "TABLE_TYPE"));
+            assertEquals(List.of("TABLE", "VIEW"), rows(m.getTableTypes(), "TABLE_TYPE"));
+            assertEquals(List.of("id|-5", "price|2"), rows(m.getColumns(null, null, "cheap_book", null), "COLUMN_NAME", "DATA_TYPE"));
             // „_” we wzorcu to dowolny znak, „\_” – podkreślnik
             assertEquals(List.of("note_x"), rows(m.getTables(null, "public", "note\\_%", new String[] {"TABLE"}), "TABLE_NAME"));
-            assertEquals(List.of(), rows(m.getTables(null, null, "%", new String[] {"VIEW"}), "TABLE_NAME"));
+            assertEquals(List.of("cheap_book"), rows(m.getTables(null, null, "%", new String[] {"VIEW"}), "TABLE_NAME"));
             assertEquals(List.of(), rows(m.getTables("other", null, "%", null), "TABLE_NAME"));
             assertEquals(List.of("id|-5|int8|19|0|NO|NO", "part|4|int4|10|0|NO|NO", "author_id|-5|int8|19|0|YES|NO",
                     "price|2|numeric|10|2|YES|NO", "at|2014|timestamptz|35|3|YES|NO"),

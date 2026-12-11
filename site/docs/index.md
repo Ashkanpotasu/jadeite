@@ -75,6 +75,6 @@ spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 !!! info "Project status"
 
     Version **0.1.0** is published in Maven Central. Version 0.2.0 is in development: in-memory databases,
-    savepoints and `TRUNCATE` are done, views come next. See the [changelog](changelog.md).
+    savepoints, `TRUNCATE` and views are done; writing through views and materialized views come next. See the [changelog](changelog.md).
 
 Jadeite is open source under the [Apache License 2.0](https://github.com/Ashkanpotasu/jadeite/blob/main/LICENSE).

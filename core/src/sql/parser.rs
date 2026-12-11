@@ -80,6 +80,9 @@ pub struct SharedPlan {
 
 /// Plan z podzapytaniem lub WITH przechowuje jego wynik, `now()` jest w planie stałą, a tabele systemowe
 /// są w nim gotowymi wierszami – takich planów nie wolno użyć drugi raz.
+/// Słowa przed `VIEW` w `CREATE ... VIEW`, których jeszcze nie obsługujemy.
+const VIEW_KINDS: &[&str] = &["temp", "temporary", "recursive", "materialized"];
+
 const NOT_REUSABLE: &[&str] = &[
     "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "nextval", "setval", "pg_create_restore_point", "information_schema", "with",
 ];
@@ -119,16 +122,22 @@ pub fn parse_expr(sql: &str) -> Result<Expr> {
     Ok(e)
 }
 
+/// Nazwa w postaci, w jakiej można ją wpisać do tekstu SQL (w cudzysłowie, gdy trzeba).
+pub fn quote_ident(name: &str) -> String {
+    let simple = !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && !RESERVED.contains(&name);
+    if simple { name.to_string() } else { format!("\"{}\"", name.replace('"', "\"\"")) }
+}
+
 /// Zmienia w tekście wyrażenia nazwę kolumny (`table` = nazwę tabeli przed kropką).
 pub fn rename_in_expr(text: &str, old: &str, new: &str, table: bool) -> Result<String> {
     let mut hits = Vec::new();
     parse_expr(text)?.visit_columns(&mut |t, c| {
         hits.extend(if table { t } else { Some(c) }.filter(|n| n.text == old).map(|n| n.pos));
     });
-    let simple = new.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        && !new.starts_with(|c: char| c.is_ascii_digit())
-        && !RESERVED.contains(&new);
-    let new = if simple { new.to_string() } else { format!("\"{}\"", new.replace('"', "\"\"")) };
+    let new = quote_ident(new);
     let mut out = text.to_string();
     for t in tokenize(text)?.iter().rev().filter(|t| hits.contains(&t.pos)) {
         out.replace_range(t.pos..t.end, &new);
@@ -605,6 +614,21 @@ impl<'a> Parser<'a> {
             "truncate" => self.truncate(),
             "create" if self.is_kw_at(1, "table") => self.create_table().map(Statement::CreateTable),
             "drop" if self.is_kw_at(1, "table") => self.drop_table(),
+            "create"
+                if self.is_kw_at(1, "view")
+                    || self.is_kw_at(1, "or")
+                    || (VIEW_KINDS.iter().any(|w| self.is_kw_at(1, w)) && self.is_kw_at(2, "view")) =>
+            {
+                self.create_view()
+            }
+            "drop" if self.is_kw_at(1, "view") => {
+                self.i += 2;
+                let if_exists = self.eat_kws(&["if", "exists"]);
+                let names = self.comma_list(Self::table_name)?;
+                let cascade = self.cascade();
+                Ok(Statement::DropView { names, if_exists, cascade })
+            }
+            "alter" if self.is_kw_at(1, "view") => self.alter_view(),
             "alter" if self.is_kw_at(1, "table") => self.alter_table(),
             "alter" if self.is_kw_at(1, "sequence") => self.alter_sequence(),
             "create" if self.is_kw_at(1, "sequence") => {
@@ -1076,6 +1100,64 @@ impl<'a> Parser<'a> {
             self.eat_kw("restrict");
         }
         cascade
+    }
+
+    /// `CREATE [OR REPLACE] VIEW nazwa [(kolumny)] AS zapytanie`.
+    fn create_view(&mut self) -> Result<Statement> {
+        self.advance();
+        let or_replace = self.eat_kws(&["or", "replace"]);
+        if let Tok::Word(w) = self.peek().clone()
+            && w != "view"
+        {
+            let what = if VIEW_KINDS.contains(&w.as_str()) { format!("{} VIEW", w.to_uppercase()) } else { w.to_uppercase() };
+            let prefix = if or_replace { "CREATE OR REPLACE" } else { "CREATE" };
+            return Err(self.unsupported(&format!("{prefix} {what}")));
+        }
+        self.expect_kw("view")?;
+        let name = self.table_name()?;
+        let columns = if self.is_op("(") { self.names()? } else { Vec::new() };
+        if self.is_kw("with") && matches!(self.peek_at(1), Tok::Op("(")) {
+            return Err(self.unsupported("CREATE VIEW with options"));
+        }
+        self.expect_kw("as")?;
+        if !self.starts_query() {
+            return Err(self.unexpected());
+        }
+        let start = self.pos();
+        let query = self.select()?;
+        let text = self.sql[start..self.toks[self.i - 1].end].to_string();
+        if self.is_kw("with") {
+            return Err(self.unsupported("WITH CHECK OPTION"));
+        }
+        if self.params > 0 {
+            return Err(sql_err("42P02", "there is no parameter $1"));
+        }
+        if self.sequences {
+            return Err(sql_err("0A000", "a view with nextval(), setval() or pg_create_restore_point() is not supported yet"));
+        }
+        if self.lock.is_some() {
+            return Err(sql_err("0A000", "a view with FOR UPDATE or FOR SHARE is not supported yet"));
+        }
+        Ok(Statement::CreateView { name, or_replace, columns, query: Box::new(query), text })
+    }
+
+    /// `ALTER VIEW [IF EXISTS] nazwa RENAME [COLUMN] ...`
+    fn alter_view(&mut self) -> Result<Statement> {
+        self.i += 2;
+        let if_exists = self.eat_kws(&["if", "exists"]);
+        let name = self.table_name()?;
+        if !self.eat_kw("rename") {
+            return Err(self.unsupported("this form of ALTER VIEW"));
+        }
+        let action = if self.eat_kw("to") {
+            Alter::RenameTable(self.name()?)
+        } else {
+            self.eat_kw("column");
+            let old = self.name()?;
+            self.expect_kw("to")?;
+            Alter::RenameColumn(old, self.name()?)
+        };
+        Ok(Statement::AlterView { name, if_exists, action })
     }
 
     fn alter_table(&mut self) -> Result<Statement> {

@@ -32,6 +32,20 @@ Focus: the gaps you hit first when you move tests from H2 to Jadeite.
     - The tables are emptied without reading their rows, and indexes are cleared along with them.
     - It is transactional: a rollback restores the rows and the identity sequences.
     - A table that is referenced by a foreign key from a table outside the list gives `0A000`, unless `CASCADE` is used.
+- **Views**: `CREATE [OR REPLACE] VIEW`, `DROP VIEW [IF EXISTS] ... [CASCADE]`, `ALTER VIEW ... RENAME`, with
+  dependencies tracked as in PostgreSQL.
+    - The view is checked when it is created: `SELECT *` is expanded to a fixed list of columns, and the names
+      and types of the columns are stored.
+    - Dropping a table, view or column that a view uses gives `2BP01`; with `CASCADE` the dependent views are
+      dropped too. Changing the type of a column that a view uses gives `0A000`.
+    - Renaming a table or column updates the views that use it.
+    - `CREATE OR REPLACE VIEW` follows the PostgreSQL rules: columns can only be added at the end (`42P16`).
+    - `information_schema`: views in `tables` (type `VIEW`) and `columns`, and new tables `views`,
+      `view_table_usage` and `view_column_usage`.
+    - JDBC: `getTables` and `getTableTypes` report views. Flyway `clean` and Liquibase `createView`, `dropView`
+      and `dropAll` work with views.
+    - Writing through a view (`INSERT`, `UPDATE`, `DELETE`) gives `0A000` for now; it comes later in 0.2.0.
+    - The database file format is now version 18. Older files open without conversion.
 
 ### Changed
 

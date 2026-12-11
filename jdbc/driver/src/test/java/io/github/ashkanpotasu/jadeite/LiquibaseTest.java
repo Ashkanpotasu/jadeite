@@ -96,7 +96,7 @@ class LiquibaseTest {
         assertTrue(sql.contains("photo BYTEA") && sql.contains("uid UUID"), sql);
 
         run(url, "update", Map.of());
-        assertEquals(List.of("address", "databasechangelog", "databasechangeloglock", "person"), tables(url));
+        assertEquals(List.of("address", "city_list", "databasechangelog", "databasechangeloglock", "person"), tables(url));
         assertEquals(List.of(
                 "id bigint NO",
                 "full_name character varying(300) NO",
@@ -118,6 +118,7 @@ class LiquibaseTest {
         assertEquals(List.of("Ala 30 12.50 1990-05-01 2f1a9d2e-3c55-4c6e-9b8a-1f0d4c3b2a10"),
                 column(url, "SELECT full_name || ' ' || age || ' ' || score || ' ' || born || ' ' || uid FROM person"));
         assertEquals(List.of("Kraków"), column(url, "SELECT city FROM address"));
+        assertEquals(List.of("Kraków"), column(url, "SELECT city FROM city_list"));
         assertEquals(List.of(), column(url, "SELECT sequence_name FROM information_schema.sequences"));
 
         // drugi raz nic nie robi, a sumy kontrolne się zgadzają
@@ -127,7 +128,7 @@ class LiquibaseTest {
 
         // cofnięcie do tagu: wraca wszystko, co usunął zestaw 6
         run(url, "rollback", Map.of("tag", "before-drops"));
-        assertEquals(List.of("address", "checked", "databasechangelog", "databasechangeloglock", "person"), tables(url));
+        assertEquals(List.of("address", "checked", "city_list", "databasechangelog", "databasechangeloglock", "person"), tables(url));
         assertTrue(columns(url, "person").contains("nick character varying(30) YES"), columns(url, "person").toString());
         assertEquals(List.of("100", "105"), column(url, "SELECT nextval('ticket_seq') FROM generate_series(1, 2)"));
         assertEquals(List.of("address_city_idx city", "address_person_city_uk city", "address_person_city_uk person_id",

@@ -39,11 +39,17 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
         throw new FlywayException("Jadeite has only the schema \"public\"; it cannot be dropped");
     }
 
-    /** Usuwa tabele (najpierw te, które wskazują na inne kluczem obcym) i sekwencje. */
+    /** Usuwa widoki, tabele (najpierw te, które wskazują na inne kluczem obcym) i sekwencje. */
     @Override
     protected void doClean() throws SQLException {
+        // CASCADE usuwa też widoki zbudowane na usuwanym, więc dalsze mogą już nie istnieć
+        for (String v : jdbcTemplate.queryForStringList(
+                "SELECT table_name FROM information_schema.views WHERE table_schema = ? ORDER BY table_name", name)) {
+            jdbcTemplate.execute("DROP VIEW IF EXISTS " + database.quote(name, v) + " CASCADE");
+        }
         List<String> tables = jdbcTemplate.queryForStringList(
-                "SELECT table_name FROM information_schema.tables WHERE table_schema = ? ORDER BY table_name", name);
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_type = 'BASE TABLE'"
+                        + " ORDER BY table_name", name);
         Map<String, Set<String>> referencedBy = new HashMap<>();
         for (var row : jdbcTemplate.queryForList("SELECT fk.table_name AS child, pk.table_name AS parent"
                 + " FROM information_schema.referential_constraints rc"
@@ -79,7 +85,8 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
     @Override
     protected JadeiteTable[] doAllTables() throws SQLException {
         return jdbcTemplate.queryForStringList(
-                        "SELECT table_name FROM information_schema.tables WHERE table_schema = ? ORDER BY table_name", name)
+                        "SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_type = 'BASE TABLE'"
+                                + " ORDER BY table_name", name)
                 .stream().map(t -> new JadeiteTable(jdbcTemplate, database, this, t)).toArray(JadeiteTable[]::new);
     }
 

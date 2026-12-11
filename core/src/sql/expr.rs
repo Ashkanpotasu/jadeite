@@ -8,7 +8,8 @@ use std::cmp::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::ast::{BinOp, Expr, Name, Over, Select};
-use super::catalog::{Objects, Sequence, Table};
+use super::catalog::{Objects, Sequence, Table, View};
+use super::view::Recorder;
 use super::numeric::Numeric;
 use super::plan::{self, Context, SelectPlan};
 use super::run::Results;
@@ -526,11 +527,30 @@ pub struct Session<'a> {
     used: RefCell<Vec<Arc<Sequence>>>,
     /// Punkty przywracania (`pg_create_restore_point`) – tylko w SELECT, który zbiera je po wykonaniu.
     points: Option<Arc<Mutex<Vec<String>>>>,
+    /// Zbiera nazwy przy planowaniu zapytania widoku (`CREATE VIEW`).
+    recorder: Option<Recorder>,
+    /// Użyto widoku, którego planu nie wolno zapamiętać (np. z `now()`).
+    volatile: Cell<bool>,
 }
 
 impl<'a> Session<'a> {
     pub fn new(pager: &'a mut (dyn PageRead + 'a), objects: &'a Objects, private: bool, writer: bool) -> Session<'a> {
-        Session { pager: RefCell::new(pager), objects, private, writer, used: RefCell::default(), points: None }
+        Session { pager: RefCell::new(pager), objects, private, writer, used: RefCell::default(), points: None, recorder: None, volatile: Cell::new(false) }
+    }
+
+    /// Zbiera nazwy i zależności (zapytanie widoku).
+    pub fn with_recorder(mut self) -> Session<'a> {
+        self.recorder = Some(Recorder::default());
+        self
+    }
+
+    pub fn into_recorder(self) -> Recorder {
+        self.recorder.unwrap_or_default()
+    }
+
+    /// Czy plan korzysta z widoku, którego planu nie wolno użyć drugi raz.
+    pub fn volatile(&self) -> bool {
+        self.volatile.get()
     }
 
     /// Pozwala na `pg_create_restore_point`; nazwy trafią do zwróconego miejsca.
@@ -557,9 +577,29 @@ pub trait Lookup {
     fn table(&self, name: &Name) -> Result<Arc<Table>>;
     /// Tabela z `information_schema` i jej wiersze.
     fn system(&self, name: &Name) -> Result<(Table, Vec<Vec<Value>>)>;
+    /// Widok o tej nazwie.
+    fn view(&self, _name: &Name) -> Result<Option<Arc<View>>> {
+        Ok(None)
+    }
+    /// Zbieranie nazw przy `CREATE VIEW`.
+    fn recorder(&self) -> Option<&Recorder> {
+        None
+    }
 }
 
 impl Lookup for Session<'_> {
+    fn view(&self, name: &Name) -> Result<Option<Arc<View>>> {
+        let v = self.objects.view(&mut *self.pager.borrow_mut(), self.private, &name.text)?;
+        if v.as_ref().is_some_and(|v| !v.reusable) {
+            self.volatile.set(true);
+        }
+        Ok(v)
+    }
+
+    fn recorder(&self) -> Option<&Recorder> {
+        self.recorder.as_ref()
+    }
+
     fn table(&self, name: &Name) -> Result<Arc<Table>> {
         let t = self.objects.table(&mut *self.pager.borrow_mut(), self.private, &name.text)?;
         t.ok_or_else(|| sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
@@ -936,19 +976,34 @@ impl<'a> Binder<'a> {
         self.tables.iter().any(|t| t.table.column(name).is_some())
     }
 
-    /// Kolumna z tego zapytania (bez zewnętrznych).
-    fn own_column(&self, table: Option<&Name>, name: &Name) -> Result<Option<(Bound, DataType)>> {
+    /// Kolumna z tego zapytania (bez zewnętrznych). `level` = ile zapytań wyżej jest to zapytanie (dla [`Recorder`]).
+    fn own_column(&self, table: Option<&Name>, name: &Name, level: usize) -> Result<Option<(Bound, DataType)>> {
+        let note = |t: &ScopeTable, i: usize| {
+            if let Some(r) = self.session.and_then(|s| s.recorder()) {
+                r.column(t, i, name, table, level == 0);
+            }
+        };
         let find = |t: &ScopeTable| t.table.column(&name.text).map(|i| (Bound::Column(t.offset + i), t.table.columns[i].ty));
         if let Some(q) = table {
             let Some(t) = self.qualified(q) else { return Ok(None) };
             let missing = || sql_err_at("42703", format!("column {}.{} does not exist", q.text, name.text), q.pos);
-            return find(t).ok_or_else(missing).map(Some);
+            let i = t.table.column(&name.text).ok_or_else(missing)?;
+            note(t, i);
+            return Ok(Some((Bound::Column(t.offset + i), t.table.columns[i].ty)));
         }
         // ostatnie USING obejmuje wcześniejsze o tej samej nazwie
         let merged = self.merged.iter().rev().find(|m| m.name == name.text);
         let hidden = |e: &Bound| matches!((merged, e), (Some(m), Bound::Column(c)) if m.hides.contains(c));
-        let mut found = self.tables.iter().filter_map(find).filter(|(e, _)| !hidden(e));
-        let first = merged.map(|m| (m.expr.clone(), m.ty)).or_else(|| found.next());
+        let mut found = self.tables.iter().filter_map(|t| find(t).map(|f| (t, f))).filter(|(_, (e, _))| !hidden(e));
+        let first = match merged {
+            Some(m) => Some((m.expr.clone(), m.ty)),
+            None => found.next().map(|(t, (e, ty))| {
+                if let Bound::Column(c) = e {
+                    note(t, c - t.offset);
+                }
+                (e, ty)
+            }),
+        };
         if found.next().is_some() {
             return Err(sql_err_at("42702", format!("column reference \"{}\" is ambiguous", name.text), name.pos));
         }
@@ -959,7 +1014,7 @@ impl<'a> Binder<'a> {
         let mut scope = Some(self);
         let mut level = 0;
         while let Some(b) = scope {
-            if let Some((mut e, ty)) = b.own_column(table, name)? {
+            if let Some((mut e, ty)) = b.own_column(table, name, level)? {
                 if level > 0 {
                     e = match e {
                         Bound::Column(c) => Bound::Outer(level, c),

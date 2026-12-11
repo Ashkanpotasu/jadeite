@@ -74,6 +74,7 @@
             <where>full_name = 'Ala'</where>
         </update>
         <delete tableName="person"><where>full_name = 'Olek'</where></delete>
+        <createView viewName="city_list">SELECT id, city FROM address WHERE city IS NOT NULL</createView>
     </changeSet>
 
     <changeSet id="4-preconditions" author="test">

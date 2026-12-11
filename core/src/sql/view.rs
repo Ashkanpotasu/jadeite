@@ -1,0 +1,506 @@
+//! Widoki (0.2.0): `CREATE [OR REPLACE] VIEW`, `DROP VIEW`, `ALTER VIEW ... RENAME` i pilnowanie zależności.
+//!
+//! Jak w PostgreSQL widok jest wiązany przy tworzeniu: `*` zamienia się na stałą listę kolumn, a zapisane
+//! zależności (tabele, widoki i ich kolumny) blokują `DROP` i zmianę typu użytej kolumny. W pliku leży tekst
+//! zapytania; zmiana nazwy tabeli albo kolumny poprawia go (tak jak teksty CHECK). Żeby poprawka była pewna,
+//! przy tworzeniu każda kolumna tabeli dostaje w tekście nazwę tabeli (`a` → `t.a`) – dopisana później do innej
+//! tabeli kolumna o tej samej nazwie nie zmieni znaczenia widoku.
+//!
+//! Gdzie stoją nazwy i do czego się odnoszą, wie planer: [`Recorder`] zbiera to w trakcie planowania zapytania
+//! widoku (wołają go `plan::Context::table`, `Binder::column` i rozwijanie `*`).
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use super::ast::{Name, Select, Statement};
+use super::catalog::{self, Dependency, Table, View};
+use super::exec::{ColumnInfo, Env, set_detail};
+use super::expr::{ScopeTable, Session};
+use super::lexer::{Tok, Token, tokenize};
+use super::parser::{parse, quote_ident};
+use super::plan;
+use super::types::DataType;
+use crate::error::{Error, Result, sql_err, sql_err_at};
+use crate::pager::WriteView;
+
+/// Najwięcej widoków jeden w drugim (ochrona stosu przy planowaniu i wykonaniu).
+pub const MAX_DEPTH: usize = 32;
+
+/// Tabela lub widok w FROM zapytania widoku.
+struct Relation {
+    table: Arc<Table>,
+    name: String,
+    /// Widoczna nazwa (alias albo nazwa).
+    visible: String,
+    /// Miejsce nazwy w tekście.
+    pos: usize,
+    aliased: bool,
+}
+
+/// Odwołanie do kolumny tabeli albo widoku.
+struct ColumnRef {
+    relation: usize,
+    column: String,
+    /// Miejsce nazwy kolumny; `None` = kolumna z rozwinięcia `*` (tylko zależność).
+    pos: Option<usize>,
+    /// Miejsce nazwy tabeli przed kropką (`t.a`).
+    qualifier: Option<usize>,
+    /// Nazwa tabeli do dopisania przed kolumnę (odwołanie bez nazwy tabeli, w tym samym zapytaniu).
+    qualify: Option<String>,
+}
+
+/// Zbiera w trakcie planowania zapytania widoku, z czego ono korzysta i gdzie w tekście stoją nazwy.
+#[derive(Default)]
+pub struct Recorder {
+    /// Głębokość rozwijania innych widoków – zbieramy tylko z samego zapytania (poziom 0).
+    nested: Cell<usize>,
+    /// Kolumny w `JOIN ... USING (...)`: zależność, ale bez dopisywania nazwy tabeli.
+    in_using: Cell<bool>,
+    relations: RefCell<Vec<Relation>>,
+    refs: RefCell<Vec<ColumnRef>>,
+    /// `*` albo `t.*`: miejsce i rozwinięcie.
+    stars: RefCell<Vec<(usize, String)>>,
+}
+
+impl Recorder {
+    fn active(&self) -> bool {
+        self.nested.get() == 0
+    }
+
+    /// Tabela albo widok w FROM.
+    pub fn relation(&self, table: &Arc<Table>, name: &Name, visible: &str, aliased: bool) {
+        if self.active() {
+            let r = Relation { table: table.clone(), name: name.text.clone(), visible: visible.into(), pos: name.pos, aliased };
+            self.relations.borrow_mut().push(r);
+        }
+    }
+
+    fn find(&self, t: &ScopeTable) -> Option<usize> {
+        self.relations.borrow().iter().position(|r| std::ptr::eq(&*r.table, t.table) && r.visible == t.visible)
+    }
+
+    /// Kolumna `column` tabeli `t` wskazana nazwą `name` (`qualifier` = nazwa tabeli przed kropką).
+    /// `same_level` = kolumna z tego samego zapytania, nie zewnętrznego.
+    pub fn column(&self, t: &ScopeTable, column: usize, name: &Name, qualifier: Option<&Name>, same_level: bool) {
+        if !self.active() {
+            return;
+        }
+        let Some(relation) = self.find(t) else { return };
+        let qualify = (qualifier.is_none() && same_level && !self.in_using.get() && !t.visible.is_empty()).then(|| t.visible.to_string());
+        let column = t.table.columns[column].name.clone();
+        let r = ColumnRef { relation, column, pos: Some(name.pos), qualifier: qualifier.map(|q| q.pos), qualify };
+        self.refs.borrow_mut().push(r);
+    }
+
+    /// `*` (albo `t.*`) w miejscu `pos`: kolumny `(tabela, numer kolumny)` albo scalone przez USING (`None`).
+    pub fn star(&self, pos: usize, columns: &[(Option<(&ScopeTable, usize)>, &str)]) {
+        if !self.active() {
+            return;
+        }
+        let mut items = Vec::new();
+        for (source, name) in columns {
+            match source {
+                Some((t, i)) if !t.visible.is_empty() => {
+                    items.push(format!("{}.{}", quote_ident(t.visible), quote_ident(name)));
+                    if let Some(relation) = self.find(t) {
+                        let column = t.table.columns[*i].name.clone();
+                        self.refs.borrow_mut().push(ColumnRef { relation, column, pos: None, qualifier: None, qualify: None });
+                    }
+                }
+                _ => items.push(quote_ident(name)),
+            }
+        }
+        self.stars.borrow_mut().push((pos, items.join(", ")));
+    }
+
+    /// Wykonuje `f` z kolumnami z `USING` (bez dopisywania nazw tabel).
+    pub fn using<T>(&self, f: impl FnOnce() -> T) -> T {
+        let was = self.in_using.replace(true);
+        let out = f();
+        self.in_using.set(was);
+        out
+    }
+
+    /// Wykonuje `f` (planowanie innego widoku) bez zbierania.
+    pub fn nested<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.nested.set(self.nested.get() + 1);
+        let out = f();
+        self.nested.set(self.nested.get() - 1);
+        out
+    }
+
+    /// Zależności: każda relacja z FROM z użytymi kolumnami.
+    fn deps(&self) -> Vec<Dependency> {
+        let relations = self.relations.borrow();
+        let mut out: Vec<Dependency> = Vec::new();
+        for r in relations.iter() {
+            if !out.iter().any(|d| d.relation == r.name) {
+                out.push(Dependency { relation: r.name.clone(), columns: Vec::new() });
+            }
+        }
+        for c in self.refs.borrow().iter() {
+            let d = out.iter_mut().find(|d| d.relation == relations[c.relation].name).expect("relacja jest na liście");
+            if !d.columns.contains(&c.column) {
+                d.columns.push(c.column.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Zmiany tekstu: (początek, koniec, nowy tekst); zakresy rozłączne.
+fn apply(text: &str, mut edits: Vec<(usize, usize, String)>) -> Result<String> {
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
+    edits.dedup_by_key(|e| e.0);
+    let mut out = text.to_string();
+    let mut limit = text.len();
+    for (start, end, new) in edits {
+        if start > end || end > limit || !out.is_char_boundary(start) || !out.is_char_boundary(end) {
+            return Err(sql_err("XX000", "view text does not match its definition"));
+        }
+        out.replace_range(start..end, &new);
+        limit = start;
+    }
+    Ok(out)
+}
+
+fn token_at(tokens: &[Token], pos: usize) -> Result<usize> {
+    tokens.iter().position(|t| t.pos == pos).ok_or_else(|| sql_err("XX000", "view text does not match its definition"))
+}
+
+/// Zakres nazwy relacji w FROM: `t` albo `public.t`.
+fn relation_span(tokens: &[Token], pos: usize) -> Result<(usize, usize)> {
+    let i = token_at(tokens, pos)?;
+    let qualified = matches!(&tokens[i].tok, Tok::Word(w) if w == "public") && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::Op(".")));
+    let last = if qualified { i + 2 } else { i };
+    Ok((pos, tokens.get(last).map_or(tokens[i].end, |t| t.end)))
+}
+
+/// Tekst do zapisania: `*` rozwinięte, kolumny tabel z nazwą tabeli.
+fn normalize(text: &str, rec: &Recorder) -> Result<String> {
+    let tokens = tokenize(text)?;
+    let mut edits = Vec::new();
+    let tok = |i: usize| tokens.get(i).map(|t| &t.tok);
+    let is_name = |i: usize| matches!(tok(i), Some(Tok::Word(_) | Tok::Quoted(_)));
+    // planer dokłada też własne `*` (np. nad UNION) – rozwijamy tylko te, które stoją w tekście
+    for (pos, items) in rec.stars.borrow().iter() {
+        let Some(i) = tokens.iter().position(|t| t.pos == *pos) else { continue };
+        let end = match (tok(i), tok(i + 1), tok(i + 2)) {
+            (Some(Tok::Op("*")), ..) => tokens[i].end,
+            (_, Some(Tok::Op(".")), Some(Tok::Op("*"))) if is_name(i) => tokens[i + 2].end,
+            _ => continue,
+        };
+        edits.push((*pos, end, items.clone()));
+    }
+    for c in rec.refs.borrow().iter() {
+        if let (Some(pos), Some(q)) = (c.pos, &c.qualify) {
+            let Some(i) = tokens.iter().position(|t| t.pos == pos) else { continue };
+            let dot = |j: usize| matches!(tok(j), Some(Tok::Op(".")));
+            if is_name(i) && !dot(i + 1) && (i == 0 || !dot(i - 1)) {
+                edits.push((pos, pos, format!("{}.", quote_ident(q))));
+            }
+        }
+    }
+    apply(text, edits)
+}
+
+/// Planuje zapytanie widoku i zbiera, z czego korzysta.
+fn plan_recorded(w: &mut WriteView, env: Env, query: &Select) -> Result<(Vec<ColumnInfo>, Recorder)> {
+    let session = Session::new(w, &env.shared.objects, env.private, false).with_recorder();
+    // poziom 1: tak głęboko będzie leżało to zapytanie, gdy ktoś przeczyta widok
+    let (_, columns) = plan::select(plan::Context { level: 1, ..env.context(&session) }, query, &[])?;
+    Ok((columns, session.into_recorder()))
+}
+
+fn parse_query(text: &str) -> Result<Select> {
+    match parse(text)?.stmt {
+        Statement::Select(s) => Ok(*s),
+        _ => Err(sql_err("XX000", "view text is not a query")),
+    }
+}
+
+/// Typy wyniku zapytania widoku: literał bez typu staje się tekstem (jak w PostgreSQL od wersji 10).
+fn view_columns(columns: Vec<ColumnInfo>, names: &[Name]) -> Result<Vec<ColumnInfo>> {
+    if names.len() > columns.len() {
+        return Err(sql_err("42601", "CREATE VIEW specifies more column names than columns"));
+    }
+    let mut out: Vec<ColumnInfo> = Vec::with_capacity(columns.len());
+    for (i, c) in columns.into_iter().enumerate() {
+        let name = names.get(i).map_or(c.name, |n| n.text.clone());
+        if out.iter().any(|o| o.name == name) {
+            return Err(sql_err("42701", format!("column \"{name}\" specified more than once")));
+        }
+        if c.data_type == DataType::RegConfig {
+            return Err(sql_err("0A000", "type regconfig is supported only in expressions, not as a stored value"));
+        }
+        out.push(ColumnInfo { name, data_type: c.data_type });
+    }
+    Ok(out)
+}
+
+/// `query` to zapytanie z instrukcji; planujemy jednak `text` sparsowany osobno – pozycje nazw liczą się wtedy
+/// od początku tekstu, który trafi do katalogu.
+pub fn create_view(w: &mut WriteView, env: Env, name: &Name, or_replace: bool, names: &[Name], query: &Select, text: &str) -> Result<()> {
+    let _ = query;
+    let old = catalog::load_view(&mut *w, &name.text)?;
+    if old.is_none() && catalog::name_taken(&mut *w, &name.text)? {
+        if or_replace && catalog::load(&mut *w, &name.text)?.is_some() {
+            return Err(sql_err_at("42809", format!("\"{}\" is not a view", name.text), name.pos));
+        }
+        return Err(sql_err_at("42P07", format!("relation \"{}\" already exists", name.text), name.pos));
+    }
+    if old.is_some() && !or_replace {
+        return Err(sql_err_at("42P07", format!("relation \"{}\" already exists", name.text), name.pos));
+    }
+    let (columns, rec) = plan_recorded(w, env, &parse_query(text)?)?;
+    let columns = view_columns(columns, names)?;
+    // zapisany tekst planujemy jeszcze raz: tak samo będzie wiązany przy każdym użyciu
+    let text = normalize(text, &rec)?;
+    let (again, rec) = plan_recorded(w, env, &parse_query(&text)?)?;
+    if again.len() != columns.len() || again.iter().zip(&columns).any(|(a, c)| a.data_type != c.data_type) {
+        return Err(sql_err("XX000", format!("view \"{}\" changed its columns when its text was normalized", name.text)));
+    }
+    let deps = rec.deps();
+    if let Some(old) = &old {
+        replace_rules(old, &columns)?;
+        if depends_on(w, &deps, &name.text)? {
+            return Err(sql_err("42P17", format!("infinite recursion detected in rules for relation \"{}\"", name.text)));
+        }
+    }
+    let view = View::new(name.text.clone(), text, columns, deps).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
+    catalog::save_view(w, &view)
+}
+
+/// `CREATE OR REPLACE VIEW` może tylko dopisać kolumny na końcu (jak w PostgreSQL).
+fn replace_rules(old: &View, new: &[ColumnInfo]) -> Result<()> {
+    if new.len() < old.columns.len() {
+        return Err(sql_err("42P16", "cannot drop columns from view"));
+    }
+    for (o, n) in old.columns.iter().zip(new) {
+        if o.name != n.name {
+            return Err(sql_err("42P16", format!("cannot change name of view column \"{}\" to \"{}\"", o.name, n.name)));
+        }
+        if o.data_type != n.data_type {
+            let msg = format!("cannot change data type of view column \"{}\" from {} to {}", o.name, o.data_type, n.data_type);
+            return Err(sql_err("42P16", msg));
+        }
+    }
+    Ok(())
+}
+
+/// Czy któraś z zależności prowadzi (także przez inne widoki) do relacji `name`?
+fn depends_on(w: &mut WriteView, deps: &[Dependency], name: &str) -> Result<bool> {
+    let views = catalog::load_all_views(&mut *w)?;
+    let mut seen = HashSet::new();
+    let mut todo: Vec<&str> = deps.iter().map(|d| d.relation.as_str()).collect();
+    while let Some(r) = todo.pop() {
+        if r == name {
+            return Ok(true);
+        }
+        if seen.insert(r.to_string())
+            && let Some(v) = views.iter().find(|v| v.name == r)
+        {
+            todo.extend(v.deps.iter().map(|d| d.relation.as_str()));
+        }
+    }
+    Ok(false)
+}
+
+/// Widoki zależne od relacji `relation` (od kolumny `column`), a potem od nich – w kolejności, w jakiej
+/// trzeba je usuwać (najpierw najdalsze). Bez `exclude` (usuwanych tą samą instrukcją).
+fn dependents(w: &mut WriteView, relation: &str, column: Option<&str>) -> Result<Vec<(String, String)>> {
+    let views = catalog::load_all_views(&mut *w)?;
+    // (widok, od czego zależy)
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut todo = vec![(relation.to_string(), column)];
+    while let Some((r, c)) = todo.pop() {
+        for v in views.iter().filter(|v| v.uses(&r, c)) {
+            if !out.iter().any(|(x, _)| *x == v.name) {
+                out.push((v.name.clone(), r.clone()));
+                todo.push((v.name.clone(), None));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Kogo opisuje nazwa w komunikacie: „table t” albo „view v”.
+fn kind(w: &mut WriteView, name: &str) -> Result<&'static str> {
+    Ok(if catalog::load_view(&mut *w, name)?.is_some() { "view" } else { "table" })
+}
+
+/// Opis zależności jak w PostgreSQL: każda linia „view v depends on table t”.
+fn describe(w: &mut WriteView, list: &[(String, String)], column: Option<(&str, &str)>) -> Result<String> {
+    let mut lines = Vec::new();
+    for (v, on) in list {
+        lines.push(match column {
+            Some((c, t)) if on == t => format!("view {v} depends on column {c} of table {t}"),
+            _ => format!("view {v} depends on {} {on}", kind(w, on)?),
+        });
+    }
+    Ok(lines.join("\n"))
+}
+
+fn blocked(w: &mut WriteView, what: String, list: &[(String, String)], column: Option<(&str, &str)>) -> Result<()> {
+    let mut e = sql_err("2BP01", format!("cannot drop {what} because other objects depend on it"));
+    set_detail(&mut e, describe(w, list, column)?);
+    Err(e)
+}
+
+/// Przed usunięciem relacji (albo jej kolumny): z `cascade` usuwa zależne widoki, bez – zgłasza 2BP01.
+/// `going` = relacje usuwane tą samą instrukcją (zależność od nich nie przeszkadza).
+pub fn before_drop(w: &mut WriteView, relation: &str, column: Option<&str>, cascade: bool, going: &[String]) -> Result<()> {
+    let list: Vec<_> = dependents(w, relation, column)?.into_iter().filter(|(v, _)| !going.contains(v)).collect();
+    if list.is_empty() {
+        return Ok(());
+    }
+    if !cascade {
+        let what = match column {
+            Some(c) => format!("column {c} of table {relation}"),
+            None => format!("{} {relation}", kind(w, relation)?),
+        };
+        return blocked(w, what, &list, column.map(|c| (c, relation)));
+    }
+    for (v, _) in list.iter().rev() {
+        catalog::drop_view(w, v)?;
+    }
+    Ok(())
+}
+
+/// `ALTER COLUMN ... TYPE` kolumny używanej przez widok – w PostgreSQL błąd.
+pub fn before_type_change(w: &mut WriteView, table: &str, column: &str) -> Result<()> {
+    let Some((v, _)) = dependents(w, table, Some(column))?.into_iter().next() else { return Ok(()) };
+    let mut e = sql_err("0A000", "cannot alter type of a column used by a view or rule");
+    set_detail(&mut e, format!("rule _RETURN on view {v} depends on column \"{column}\""));
+    Err(e)
+}
+
+/// Poprawia teksty i zależności widoków przed zmianą nazwy relacji (`column = None`) albo jej kolumny.
+pub fn before_rename(w: &mut WriteView, env: Env, relation: &str, column: Option<&str>, new: &str) -> Result<()> {
+    let views = catalog::load_all_views(&mut *w)?;
+    for v in views.iter().filter(|v| v.uses(relation, column)) {
+        let session = Session::new(w, &env.shared.objects, true, false).with_recorder();
+        plan::select(env.context(&session), &v.query, &[])?;
+        let rec = session.into_recorder();
+        let tokens = tokenize(&v.text)?;
+        let relations = rec.relations.borrow();
+        let mut edits = Vec::new();
+        match column {
+            None => {
+                for r in relations.iter().filter(|r| r.name == relation) {
+                    let (start, end) = relation_span(&tokens, r.pos)?;
+                    edits.push((start, end, quote_ident(new)));
+                }
+                for c in rec.refs.borrow().iter() {
+                    let r = &relations[c.relation];
+                    if let (Some(q), true, false) = (c.qualifier, r.name == relation, r.aliased) {
+                        edits.push((q, tokens[token_at(&tokens, q)?].end, quote_ident(new)));
+                    }
+                }
+            }
+            Some(old) => {
+                for c in rec.refs.borrow().iter() {
+                    if let (Some(pos), true) = (c.pos, relations[c.relation].name == relation && c.column == old) {
+                        edits.push((pos, tokens[token_at(&tokens, pos)?].end, quote_ident(new)));
+                    }
+                }
+            }
+        }
+        let text = apply(&v.text, edits)?;
+        let mut deps = v.deps.clone();
+        for d in deps.iter_mut().filter(|d| d.relation == relation) {
+            match column {
+                None => d.relation = new.to_string(),
+                Some(old) => d.columns.iter_mut().filter(|c| *c == old).for_each(|c| *c = new.to_string()),
+            }
+        }
+        let view = View::new(v.name.clone(), text, v.columns.clone(), deps).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
+        catalog::save_view(w, &view)?;
+    }
+    Ok(())
+}
+
+pub fn drop_views(w: &mut WriteView, names: &[Name], if_exists: bool, cascade: bool) -> Result<()> {
+    let going: Vec<String> = names.iter().map(|n| n.text.clone()).collect();
+    for n in names {
+        if catalog::load_view(&mut *w, &n.text)?.is_none() {
+            if catalog::load(&mut *w, &n.text)?.is_some() {
+                return Err(not_a(n, "view"));
+            }
+            if if_exists {
+                continue;
+            }
+            return Err(sql_err_at("42P01", format!("view \"{}\" does not exist", n.text), n.pos));
+        }
+        before_drop(w, &n.text, None, cascade, &going)?;
+        catalog::drop_view(w, &n.text)?;
+    }
+    Ok(())
+}
+
+/// `ALTER VIEW` (i `ALTER TABLE ... RENAME` na widoku).
+pub fn alter_view(w: &mut WriteView, env: Env, name: &Name, if_exists: bool, rename: (Option<&Name>, &Name)) -> Result<()> {
+    let Some(v) = catalog::load_view(&mut *w, &name.text)? else {
+        if catalog::load(&mut *w, &name.text)?.is_some() {
+            return Err(not_a(name, "view"));
+        }
+        return match if_exists {
+            true => Ok(()),
+            false => Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos)),
+        };
+    };
+    let (old, new) = rename;
+    match old {
+        None => {
+            if catalog::name_taken(&mut *w, &new.text)? {
+                return Err(sql_err_at("42P07", format!("relation \"{}\" already exists", new.text), new.pos));
+            }
+            before_rename(w, env, &v.name, None, &new.text)?;
+            let v = catalog::load_view(&mut *w, &v.name)?.ok_or_else(|| sql_err("XX000", "view disappeared"))?;
+            catalog::drop_view(w, &v.name)?;
+            let renamed = View::new(new.text.clone(), v.text, v.columns, v.deps).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
+            catalog::save_view(w, &renamed)
+        }
+        Some(old) => {
+            let Some(i) = v.columns.iter().position(|c| c.name == old.text) else {
+                let msg = format!("column \"{}\" does not exist", old.text);
+                return Err(sql_err_at("42703", msg, old.pos));
+            };
+            if v.columns.iter().any(|c| c.name == new.text) {
+                let msg = format!("column \"{}\" of relation \"{}\" already exists", new.text, v.name);
+                return Err(sql_err_at("42701", msg, new.pos));
+            }
+            before_rename(w, env, &v.name, Some(&old.text), &new.text)?;
+            let v = catalog::load_view(&mut *w, &v.name)?.ok_or_else(|| sql_err("XX000", "view disappeared"))?;
+            let mut columns = v.columns;
+            columns[i].name = new.text.clone();
+            let renamed = View::new(v.name, v.text, columns, v.deps).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
+            catalog::save_view(w, &renamed)
+        }
+    }
+}
+
+/// `"v" is not a table` (PostgreSQL dodaje podpowiedź, np. `Use DROP VIEW to remove a view.` – u nas nie ma pola na nią).
+pub fn not_a(n: &Name, what: &str) -> Error {
+    sql_err_at("42809", format!("\"{}\" is not a {what}", n.text), n.pos)
+}
+
+/// Sprawdza zapisane widoki (dla `check_database`): tekst, zależności od istniejących relacji i kolumn.
+pub fn check(p: &mut dyn crate::pager::PageRead) -> Result<()> {
+    let tables = catalog::load_all(&mut *p)?;
+    let views = catalog::load_all_views(&mut *p)?;
+    for v in &views {
+        for d in &v.deps {
+            let columns: Vec<&str> = match (tables.iter().find(|t| t.name == d.relation), views.iter().find(|x| x.name == d.relation)) {
+                (Some(t), None) => t.columns.iter().map(|c| c.name.as_str()).collect(),
+                (None, Some(x)) => x.columns.iter().map(|c| c.name.as_str()).collect(),
+                _ => return Err(Error::Corruption(format!("view \"{}\" depends on a missing relation \"{}\"", v.name, d.relation))),
+            };
+            if let Some(c) = d.columns.iter().find(|c| !columns.contains(&c.as_str())) {
+                return Err(Error::Corruption(format!("view \"{}\" depends on a missing column \"{c}\" of \"{}\"", v.name, d.relation)));
+            }
+        }
+    }
+    Ok(())
+}

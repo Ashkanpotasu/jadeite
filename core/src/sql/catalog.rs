@@ -24,6 +24,10 @@
 //!   [wersja u8 = 1][numer u32 LE][krok, minimum, maksimum, start: i64 LE][flagi u8: 1 CYCLE, 2 należy do kolumny]
 //! klucz [4] "public" 00 nazwa      → nazwa indeksu (także klucza głównego) → nazwa jego tabeli
 //! klucz [5] numer u32 BE           → stan sekwencji: [ostatnia wartość i64 LE][1 = już wydana]
+//! klucz [6] "public" 00 nazwa      → opis widoku (format pliku 18):
+//!   [wersja u8 = 1][flagi u8 = 0][tekst zapytania][liczba kolumn varint] i na kolumnę [nazwa][typ jak w tabeli]
+//!   [liczba zależności varint] i na zależność: [nazwa tabeli albo widoku][liczba kolumn varint][nazwy kolumn...]
+//!   Tekst ma rozwinięte `*` i kolumny z nazwą tabeli (`t.a`); kolumny widoku mają nazwy i typy z chwili utworzenia.
 //! (nazwy i teksty: [długość varint][bajty UTF-8])
 //! ```
 //! Parametr typu: długość VARCHAR; NUMERIC: precyzja * 65536 + skala (0 = brak); czas: cyfry ułamka sekundy.
@@ -33,7 +37,8 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use super::ast::{Action, Expr, Identity, SequenceOptions};
+use super::ast::{Action, Expr, Identity, Select, SequenceOptions};
+use super::exec::ColumnInfo;
 use super::codec::{Reader, key_is_lossless, put_varint};
 use super::expr::{Binder, Bound as BoundExpr, ScopeTable};
 use super::gin::Ops;
@@ -51,6 +56,8 @@ const NEXT_ID: &[u8] = &[1];
 const TABLE_PREFIX: &[u8] = b"\x02public\0";
 const SEQUENCE_PREFIX: &[u8] = b"\x03public\0";
 const INDEX_PREFIX: &[u8] = b"\x04public\0";
+const VIEW_PREFIX: &[u8] = b"\x06public\0";
+const VIEW_VERSION: u8 = 1;
 const TABLE_VERSION: u8 = 4;
 /// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
 const PARTIAL: u8 = 4;
@@ -360,6 +367,44 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend(s.as_bytes());
 }
 
+/// Typ kolumny: kod i parametr (długość, precyzja...).
+fn put_type(out: &mut Vec<u8>, ty: DataType) {
+    let (tag, len) = match ty {
+        DataType::Boolean => (1, 0),
+        DataType::SmallInt => (2, 0),
+        DataType::Integer => (3, 0),
+        DataType::BigInt => (4, 0),
+        DataType::Double => (5, 0),
+        DataType::Text => (6, 0),
+        DataType::Varchar(n) => (7, n.unwrap_or(0)),
+        DataType::Bytea => (8, 0),
+        DataType::Numeric(n) => (9, n.map_or(0, |(p, s)| u32::from(p) << 16 | u32::from(s))),
+        DataType::Date => (10, 0),
+        DataType::Time(p) => (11, p.into()),
+        DataType::Timestamp(p) => (12, p.into()),
+        DataType::Timestamptz(p) => (13, p.into()),
+        DataType::Uuid => (14, 0),
+        DataType::Json => (15, 0),
+        DataType::Jsonb => (16, 0),
+        DataType::TsVector => (20, 0),
+        DataType::TsQuery => (21, 0),
+        // `ddl::storable` nie wpuszcza go do tabeli
+        DataType::RegConfig => (6, 0),
+        DataType::Real => (17, 0),
+        DataType::Char(n) => (18, n.unwrap_or(0)),
+        // pola << 8 | dokładność + 1 (0 = bez dokładności)
+        DataType::Interval(fields, p) => (19, fields.code() << 8 | p.map_or(0, |p| u32::from(p) + 1)),
+        // wymiar albo długość; 0 = bez ograniczenia (format 15)
+        DataType::Vector(n) => (22, n.unwrap_or(0)),
+        DataType::HalfVec(n) => (23, n.unwrap_or(0)),
+        DataType::SparseVec(n) => (24, n.unwrap_or(0)),
+        DataType::Bit(n) => (25, n.unwrap_or(0)),
+        DataType::VarBit(n) => (26, n.unwrap_or(0)),
+    };
+    out.push(tag);
+    put_varint(out, len.into());
+}
+
 fn encode_table(t: &Table) -> Vec<u8> {
     let mut out = vec![TABLE_VERSION];
     out.extend(t.id.to_le_bytes());
@@ -367,40 +412,7 @@ fn encode_table(t: &Table) -> Vec<u8> {
     put_varint(&mut out, t.columns.len() as u64);
     for c in &t.columns {
         put_str(&mut out, &c.name);
-        let (tag, len) = match c.ty {
-            DataType::Boolean => (1, 0),
-            DataType::SmallInt => (2, 0),
-            DataType::Integer => (3, 0),
-            DataType::BigInt => (4, 0),
-            DataType::Double => (5, 0),
-            DataType::Text => (6, 0),
-            DataType::Varchar(n) => (7, n.unwrap_or(0)),
-            DataType::Bytea => (8, 0),
-            DataType::Numeric(n) => (9, n.map_or(0, |(p, s)| u32::from(p) << 16 | u32::from(s))),
-            DataType::Date => (10, 0),
-            DataType::Time(p) => (11, p.into()),
-            DataType::Timestamp(p) => (12, p.into()),
-            DataType::Timestamptz(p) => (13, p.into()),
-            DataType::Uuid => (14, 0),
-            DataType::Json => (15, 0),
-            DataType::Jsonb => (16, 0),
-            DataType::TsVector => (20, 0),
-            DataType::TsQuery => (21, 0),
-            // `ddl::storable` nie wpuszcza go do tabeli
-            DataType::RegConfig => (6, 0),
-            DataType::Real => (17, 0),
-            DataType::Char(n) => (18, n.unwrap_or(0)),
-            // pola << 8 | dokładność + 1 (0 = bez dokładności)
-            DataType::Interval(fields, p) => (19, fields.code() << 8 | p.map_or(0, |p| u32::from(p) + 1)),
-            // wymiar albo długość; 0 = bez ograniczenia (format 15)
-            DataType::Vector(n) => (22, n.unwrap_or(0)),
-            DataType::HalfVec(n) => (23, n.unwrap_or(0)),
-            DataType::SparseVec(n) => (24, n.unwrap_or(0)),
-            DataType::Bit(n) => (25, n.unwrap_or(0)),
-            DataType::VarBit(n) => (26, n.unwrap_or(0)),
-        };
-        out.push(tag);
-        put_varint(&mut out, len.into());
+        put_type(&mut out, c.ty);
         let mut flags = 0;
         for (set, bit) in [
             (c.not_null, NOT_NULL),
@@ -464,6 +476,53 @@ fn encode_table(t: &Table) -> Vec<u8> {
     out
 }
 
+/// Typ zapisany przez [`put_type`]; `None` = uszkodzony.
+fn read_type(r: &mut Reader) -> Option<DataType> {
+    let tag = r.u8().ok()?;
+    let len = u32::try_from(r.varint().ok()?).ok()?;
+    Some(match tag {
+        1 => DataType::Boolean,
+        2 => DataType::SmallInt,
+        3 => DataType::Integer,
+        4 => DataType::BigInt,
+        5 => DataType::Double,
+        6 => DataType::Text,
+        7 => DataType::Varchar((len > 0).then_some(len)),
+        8 => DataType::Bytea,
+        9 => DataType::Numeric((len > 0).then_some(((len >> 16) as u16, len as u16))),
+        10 => DataType::Date,
+        11..=13 if len > 6 => return None,
+        11 => DataType::Time(len as u8),
+        12 => DataType::Timestamp(len as u8),
+        13 => DataType::Timestamptz(len as u8),
+        14 => DataType::Uuid,
+        15 => DataType::Json,
+        16 => DataType::Jsonb,
+        20 => DataType::TsVector,
+        21 => DataType::TsQuery,
+        22 | 23 if len as usize > super::vector::MAX_DIM => return None,
+        24 if len as usize > super::vector::SPARSE_MAX_DIM => return None,
+        25 | 26 if len as usize > super::bits::MAX_BITS => return None,
+        22 => DataType::Vector((len > 0).then_some(len)),
+        23 => DataType::HalfVec((len > 0).then_some(len)),
+        24 => DataType::SparseVec((len > 0).then_some(len)),
+        25 => DataType::Bit((len > 0).then_some(len)),
+        26 => DataType::VarBit((len > 0).then_some(len)),
+        17 => DataType::Real,
+        18 => DataType::Char((len > 0).then_some(len)),
+        19 => {
+            let fields = IntervalFields::from_code(len >> 8)?;
+            let p = match len & 0xFF {
+                0 => None,
+                p @ 1..=7 => Some(p as u8 - 1),
+                _ => return None,
+            };
+            DataType::Interval(fields, p)
+        }
+        _ => return None,
+    })
+}
+
 pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
     let corrupt = || Error::Corruption(format!("malformed catalog entry of table \"{name}\""));
     let mut r = Reader(data);
@@ -476,49 +535,7 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
     let mut columns = Vec::new();
     for _ in 0..r.len()? {
         let name = r.string()?;
-        let tag = r.u8()?;
-        let len = u32::try_from(r.varint()?).map_err(|_| corrupt())?;
-        let ty = match tag {
-            1 => DataType::Boolean,
-            2 => DataType::SmallInt,
-            3 => DataType::Integer,
-            4 => DataType::BigInt,
-            5 => DataType::Double,
-            6 => DataType::Text,
-            7 => DataType::Varchar((len > 0).then_some(len)),
-            8 => DataType::Bytea,
-            9 => DataType::Numeric((len > 0).then_some(((len >> 16) as u16, len as u16))),
-            10 => DataType::Date,
-            11..=13 if len > 6 => return Err(corrupt()),
-            11 => DataType::Time(len as u8),
-            12 => DataType::Timestamp(len as u8),
-            13 => DataType::Timestamptz(len as u8),
-            14 => DataType::Uuid,
-            15 => DataType::Json,
-            16 => DataType::Jsonb,
-            20 => DataType::TsVector,
-            21 => DataType::TsQuery,
-            22 | 23 if len as usize > super::vector::MAX_DIM => return Err(corrupt()),
-            24 if len as usize > super::vector::SPARSE_MAX_DIM => return Err(corrupt()),
-            25 | 26 if len as usize > super::bits::MAX_BITS => return Err(corrupt()),
-            22 => DataType::Vector((len > 0).then_some(len)),
-            23 => DataType::HalfVec((len > 0).then_some(len)),
-            24 => DataType::SparseVec((len > 0).then_some(len)),
-            25 => DataType::Bit((len > 0).then_some(len)),
-            26 => DataType::VarBit((len > 0).then_some(len)),
-            17 => DataType::Real,
-            18 => DataType::Char((len > 0).then_some(len)),
-            19 => {
-                let fields = IntervalFields::from_code(len >> 8).ok_or_else(corrupt)?;
-                let p = match len & 0xFF {
-                    0 => None,
-                    p @ 1..=7 => Some(p as u8 - 1),
-                    _ => return Err(corrupt()),
-                };
-                DataType::Interval(fields, p)
-            }
-            _ => return Err(corrupt()),
-        };
+        let ty = read_type(&mut r).ok_or_else(corrupt)?;
         let flags = r.u8()?;
         let default = if flags & HAS_DEFAULT != 0 {
             let text = r.string()?;
@@ -636,10 +653,10 @@ pub fn load_all(pager: &mut dyn PageRead) -> Result<Vec<Table>> {
     .collect()
 }
 
-/// Czy nazwa jest zajęta? Tabele, sekwencje i indeksy dzielą jedną przestrzeń nazw.
+/// Czy nazwa jest zajęta? Tabele, widoki, sekwencje i indeksy dzielą jedną przestrzeń nazw.
 pub fn name_taken<P: PageRead>(pager: P, name: &str) -> Result<bool> {
     let mut cat = BTree::new(pager, Root::Catalog);
-    for prefix in [TABLE_PREFIX, SEQUENCE_PREFIX, INDEX_PREFIX] {
+    for prefix in [TABLE_PREFIX, SEQUENCE_PREFIX, INDEX_PREFIX, VIEW_PREFIX] {
         if cat.get(&named(prefix, name))?.is_some() {
             return Ok(true);
         }
@@ -933,6 +950,117 @@ pub fn save_sequence<P: PageWrite>(pager: &mut P, s: &Sequence) -> Result<()> {
 
 // ---------------------------------------------------------------- pamięć
 
+// ---------------------------------------------------------------- widoki
+
+/// Tabela lub widok, którego kolumn używa widok.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dependency {
+    pub relation: String,
+    /// Użyte kolumny (bez powtórzeń, w kolejności pierwszego użycia).
+    pub columns: Vec<String>,
+}
+
+/// Widok: zapytanie zapisane jako tekst, wiązane przy każdym użyciu, ale z kolumnami i zależnościami
+/// ustalonymi przy `CREATE VIEW` – jak w PostgreSQL zmiana tabel nie zmienia po cichu widoku.
+#[derive(Debug)]
+pub struct View {
+    pub name: String,
+    pub text: String,
+    pub query: Select,
+    pub columns: Vec<ColumnInfo>,
+    pub deps: Vec<Dependency>,
+    /// Plan zapytania z tym widokiem może trafić do pamięci planów (jak [`Parsed`](super::parser::Parsed)).
+    pub reusable: bool,
+}
+
+impl View {
+    /// Parsuje tekst zapytania; błąd = `None`.
+    pub fn new(name: String, text: String, columns: Vec<ColumnInfo>, deps: Vec<Dependency>) -> Option<View> {
+        let parsed = super::parser::parse(&text).ok()?;
+        let reusable = parsed.reusable;
+        let super::ast::Statement::Select(query) = parsed.stmt else { return None };
+        Some(View { name, text, query: *query, columns, deps, reusable })
+    }
+
+    /// Czy widok używa kolumny `column` (`None` = czegokolwiek) z relacji `relation`?
+    pub fn uses(&self, relation: &str, column: Option<&str>) -> bool {
+        self.deps.iter().any(|d| d.relation == relation && column.is_none_or(|c| d.columns.iter().any(|x| x == c)))
+    }
+}
+
+fn encode_view(v: &View) -> Vec<u8> {
+    let mut out = vec![VIEW_VERSION, 0];
+    put_str(&mut out, &v.text);
+    put_varint(&mut out, v.columns.len() as u64);
+    for c in &v.columns {
+        put_str(&mut out, &c.name);
+        put_type(&mut out, c.data_type);
+    }
+    put_varint(&mut out, v.deps.len() as u64);
+    for d in &v.deps {
+        put_str(&mut out, &d.relation);
+        put_varint(&mut out, d.columns.len() as u64);
+        d.columns.iter().for_each(|c| put_str(&mut out, c));
+    }
+    out
+}
+
+pub fn decode_view(name: &str, data: &[u8]) -> Result<View> {
+    let corrupt = || Error::Corruption(format!("malformed catalog entry of view \"{name}\""));
+    let mut r = Reader(data);
+    if r.u8()? != VIEW_VERSION || r.u8()? != 0 {
+        return Err(corrupt());
+    }
+    let text = r.string()?;
+    let mut columns = Vec::new();
+    for _ in 0..r.len()? {
+        let name = r.string()?;
+        let data_type = read_type(&mut r).ok_or_else(corrupt)?;
+        columns.push(ColumnInfo { name, data_type });
+    }
+    let mut deps = Vec::new();
+    for _ in 0..r.len()? {
+        let relation = r.string()?;
+        let columns = (0..r.len()?).map(|_| r.string()).collect::<Result<_>>()?;
+        deps.push(Dependency { relation, columns });
+    }
+    if !r.0.is_empty() || columns.is_empty() {
+        return Err(corrupt());
+    }
+    View::new(name.to_string(), text, columns, deps).ok_or_else(corrupt)
+}
+
+pub fn load_view<P: PageRead>(pager: P, name: &str) -> Result<Option<View>> {
+    let data = BTree::new(pager, Root::Catalog).get(&named(VIEW_PREFIX, name))?;
+    data.map(|d| decode_view(name, &d)).transpose()
+}
+
+/// Wszystkie widoki, w kolejności nazw.
+pub fn load_all_views(pager: &mut dyn PageRead) -> Result<Vec<View>> {
+    let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(VIEW_PREFIX), Bound::Unbounded);
+    it.set_end(prefix_end(VIEW_PREFIX));
+    it.map(|entry| {
+        let (k, v) = entry?;
+        let name = std::str::from_utf8(&k[VIEW_PREFIX.len()..])
+            .map_err(|_| Error::Corruption("view name is not valid UTF-8".into()))?;
+        decode_view(name, &v)
+    })
+    .collect()
+}
+
+/// Zapisuje (nowy lub zmieniony) widok.
+pub fn save_view<P: PageWrite>(pager: &mut P, v: &View) -> Result<()> {
+    BTree::new(&mut *pager, Root::Catalog).insert(&named(VIEW_PREFIX, &v.name), &encode_view(v))?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+pub fn drop_view<P: PageWrite>(pager: &mut P, name: &str) -> Result<()> {
+    BTree::new(&mut *pager, Root::Catalog).delete(&named(VIEW_PREFIX, name))?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
 /// Opisy obiektów w pamięci, ważne dla jednej wersji schematu (numer w nagłówku pliku).
 /// Dzięki temu zapytanie nie czyta katalogu z drzewa za każdym razem.
 #[derive(Default)]
@@ -948,6 +1076,8 @@ struct Known {
     version: u64,
     tables: HashMap<String, Arc<Table>>,
     sequences: HashMap<String, Arc<Sequence>>,
+    /// Widoki; `None` = nie ma takiego (żeby nie szukać go w katalogu przy każdym zapytaniu o tabelę).
+    views: HashMap<String, Option<Arc<View>>>,
     /// Tabela → tabele, które mają do niej klucz obcy. `None` = jeszcze nie policzone.
     referrers: Option<HashMap<String, Arc<[Arc<Table>]>>>,
 }
@@ -980,6 +1110,19 @@ impl Objects {
             self.remember(version, |k| drop(k.tables.insert(name.into(), t.clone())));
         }
         Ok(table)
+    }
+
+    /// Widok o tej nazwie.
+    pub fn view<P: PageRead>(&self, p: &mut P, private: bool, name: &str) -> Result<Option<Arc<View>>> {
+        let version = p.header().schema_version;
+        if !private && let Some(v) = self.known(version, |k| k.views.get(name).cloned()) {
+            return Ok(v);
+        }
+        let view = load_view(p, name)?.map(Arc::new);
+        if !private {
+            self.remember(version, |k| drop(k.views.insert(name.into(), view.clone())));
+        }
+        Ok(view)
     }
 
     /// Tabele z kluczem obcym do tabeli `name` (także ona sama).

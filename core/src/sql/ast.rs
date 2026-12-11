@@ -153,6 +153,11 @@ pub enum Statement {
     Savepoint(crate::sql::SavepointCommand),
     CreateTable(CreateTable),
     DropTable { names: Vec<Name>, if_exists: bool, cascade: bool },
+    /// `CREATE [OR REPLACE] VIEW nazwa [(kolumny)] AS zapytanie`; `text` = tekst zapytania.
+    CreateView { name: Name, or_replace: bool, columns: Vec<Name>, query: Box<Select>, text: String },
+    DropView { names: Vec<Name>, if_exists: bool, cascade: bool },
+    /// `ALTER VIEW ... RENAME [COLUMN] ...` – tylko `Alter::RenameTable` i `Alter::RenameColumn`.
+    AlterView { name: Name, if_exists: bool, action: Alter },
     AlterTable { name: Name, if_exists: bool, actions: Vec<Alter> },
     AlterSequence { name: Name, if_exists: bool, increment: Option<i64>, restart: Option<Option<i64>> },
     Insert(Insert),

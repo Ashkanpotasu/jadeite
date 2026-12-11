@@ -6,7 +6,7 @@ supported); Jadeite never silently does something different.
 ## SQL
 
 - **Not yet supported:**
-    - Views (planned for 0.2.0).
+    - Writing through views and materialized views (planned for 0.2.0).
     - Array types (planned for 0.3.0). `unnest` accepts only `ARRAY[...]` and `'{...}'::type[]` literals.
     - `NATURAL` joins and `LATERAL` before a subquery.
     - Data-modifying statements inside `WITH`.
@@ -15,6 +15,10 @@ supported); Jadeite never silently does something different.
     - `DEFERRABLE` foreign keys.
 - **Functions:** `to_char`, `to_date`, `format` and regular expressions (`~`, `regexp_*`, `substring(x FROM 'pattern')`)
   are missing. `sqrt`, `exp`, `ln`, `log` and `power` work on `double precision` but not on `numeric`.
+- **Views:** no `TEMP` or `RECURSIVE` views and no `WITH (...)` options. `ALTER VIEW` supports only `RENAME`.
+  A view cannot use `nextval`, parameters or `FOR UPDATE`. `information_schema.views.view_definition` is the
+  stored query text (with `*` expanded and columns qualified), not PostgreSQL's reformatted text. Views can be
+  nested up to 32 levels.
 - **Set-returning functions** work only in `FROM`, not in the select list.
 - **Time:** the time zone is always UTC and dates use ISO format only.
 - **Special values:** `interval` has no infinity, and `numeric` has no `NaN` or infinity.

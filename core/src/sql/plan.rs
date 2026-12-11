@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::access::conjuncts;
 use super::ast::*;
-use super::catalog::Table;
+use super::catalog::{Table, View};
 use super::exec::ColumnInfo;
 use super::expr::{self, Aggregate, Binder, Bound, Lookup, Merged, ScopeTable, Typed, coerce, common_type, comparable};
 use super::sets::{Cte, Ctes, Recursive, SetPlan, derived, set_query, with_query};
@@ -356,7 +356,11 @@ impl<'a> Context<'a> {
     /// Kolumna z USING po jednej stronie JOIN-a.
     fn using(&self, n: &Name, tables: &[ScopeTable], merged: &[Merged]) -> Result<Typed> {
         let b = Binder { outer: None, ..self.binder(tables, merged) };
-        b.column(None, n).map_err(|e| match e {
+        let found = match self.session.recorder() {
+            Some(r) => r.using(|| b.column(None, n)),
+            None => b.column(None, n),
+        };
+        found.map_err(|e| match e {
             Error::Sql(s) if s.code == "42703" => {
                 sql_err_at("42703", format!("column \"{}\" specified in USING clause does not exist", n.text), n.pos)
             }
@@ -372,10 +376,39 @@ impl<'a> Context<'a> {
         } else if let Some(found) = if t.qualified { None } else { self.cte(&t.name)? } {
             found
         } else {
-            let table = self.session.table(&t.name)?;
-            (table.clone(), NodeKind::Table(table))
+            let (table, kind) = match self.session.table(&t.name) {
+                Ok(table) => (table.clone(), NodeKind::Table(table)),
+                Err(Error::Sql(e)) if e.code == "42P01" => match self.session.view(&t.name)? {
+                    Some(v) => self.view(&v, visible, t.name.pos)?,
+                    None => return Err(Error::Sql(e)),
+                },
+                Err(e) => return Err(e),
+            };
+            if let Some(r) = self.session.recorder() {
+                r.relation(&table, &t.name, visible, t.alias.is_some());
+            }
+            (table, kind)
         };
         Ok(Leaf { visible, table, kind, pos: t.name.pos })
+    }
+
+    /// Widok w FROM: jego zapytanie jak podzapytanie (bez dostępu do WITH i kolumn zapytania, które go czyta),
+    /// z kolumnami o nazwach i typach z chwili utworzenia.
+    fn view(&self, v: &View, visible: &str, pos: usize) -> Result<(Arc<Table>, NodeKind)> {
+        if self.level >= super::view::MAX_DEPTH {
+            return Err(sql_err_at("54001", "views are nested too deeply", pos));
+        }
+        let cx = Context { outer: None, ctes: None, params: &[], level: self.level + 1, deepest: None, ..*self };
+        let planned = match self.session.recorder() {
+            Some(r) => r.nested(|| select(cx, &v.query, &[])),
+            None => select(cx, &v.query, &[]),
+        };
+        let (plan, columns) = planned?;
+        if columns.len() != v.columns.len() || columns.iter().zip(&v.columns).any(|(a, b)| a.data_type != b.data_type) {
+            return Err(sql_err("XX000", format!("view \"{}\" no longer matches the tables it reads", v.name)));
+        }
+        let table = derived(visible, &[], v.columns.clone(), pos)?;
+        Ok((table, NodeKind::Select(Arc::new(plan))))
     }
 
     /// Tabele z FROM, od lewej do prawej.
@@ -565,17 +598,23 @@ pub fn bind_items(b: &Binder, list: &[SelectItem], targets: &[DataType]) -> Resu
                     return Err(sql_err_at("42601", "SELECT * with no tables specified is not valid", *pos));
                 }
                 let merged = if q.is_none() { b.merged } else { &[] };
+                let mut expanded = Vec::new();
                 for t in tables {
                     for m in merged.iter().filter(|m| m.before == t.offset) {
                         items.push(m.expr.clone());
                         columns.push(ColumnInfo { name: m.name.clone(), data_type: m.ty });
+                        expanded.push((None, m.name.as_str()));
                     }
                     for (i, c) in t.table.columns.iter().enumerate() {
                         if !merged.iter().any(|m| m.hides.contains(&(t.offset + i))) {
                             items.push(Bound::Column(t.offset + i));
                             columns.push(ColumnInfo { name: c.name.clone(), data_type: c.ty });
+                            expanded.push((Some((t, i)), c.name.as_str()));
                         }
                     }
+                }
+                if let Some(r) = b.session.and_then(|s| s.recorder()) {
+                    r.star(*pos, &expanded);
                 }
             }
             SelectItem::Expr { expr: e, alias } => {

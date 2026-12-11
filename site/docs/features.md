@@ -7,7 +7,7 @@ PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature n
 
 | Area | What works |
 |---|---|
-| Statements | `CREATE` / `DROP TABLE`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `RETURNING`, `TRUNCATE` (0.2.0), `INSERT ... SELECT`, `ALTER TABLE`, `ALTER SEQUENCE`, `EXPLAIN SELECT` |
+| Statements | `CREATE` / `DROP TABLE`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `RETURNING`, `TRUNCATE` (0.2.0), `CREATE` / `DROP` / `ALTER VIEW` (0.2.0), `INSERT ... SELECT`, `ALTER TABLE`, `ALTER SEQUENCE`, `EXPLAIN SELECT` |
 | Queries | `WHERE`, `ORDER BY`, `LIMIT` / `OFFSET` / `FETCH`, `GROUP BY`, `HAVING`, `DISTINCT`, aggregates, `CASE` |
 | Joins | `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `USING` |
 | Subqueries | `IN`, `EXISTS`, `ANY` / `ALL`, in `FROM`, correlated |
@@ -18,7 +18,7 @@ PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature n
 | Indexes | `CREATE [UNIQUE] INDEX`, on expressions (`lower(email)`, `(body->>'email')`), partial (`WHERE deleted_at IS NULL`), GIN, HNSW |
 | Transactions | `BEGIN` / `COMMIT` / `ROLLBACK`, savepoints (0.2.0), `SELECT ... FOR UPDATE` / `FOR SHARE` (`NOWAIT`, `SKIP LOCKED`, `OF`) |
 | Sessions | `SET`, `SET LOCAL`, `RESET`, `SHOW` (`hnsw.*` parameters) |
-| Metadata | `information_schema` (tables, columns, constraints, sequences...) |
+| Metadata | `information_schema` (tables, columns, constraints, sequences, views...) |
 | Errors | SQLSTATE codes as in PostgreSQL (`23505`, `23503`, `42P01`, `25P02`...) |
 
 The **planner** estimates costs from the live B+trees (no `ANALYZE` needed). It chooses between the primary key,

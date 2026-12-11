@@ -99,6 +99,12 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
             "sequence_catalog sequence_schema sequence_name data_type #numeric_precision #numeric_precision_radix \
              #numeric_scale start_value minimum_value maximum_value increment cycle_option"
         }
+        "views" => {
+            "table_catalog table_schema table_name view_definition check_option is_updatable is_insertable_into \
+             is_trigger_updatable is_trigger_deletable is_trigger_insertable_into"
+        }
+        "view_table_usage" => "view_catalog view_schema view_name table_catalog table_schema table_name",
+        "view_column_usage" => "view_catalog view_schema view_name table_catalog table_schema table_name column_name",
         _ => return Ok(None),
     };
     let column = |c: &str| Column {
@@ -113,6 +119,7 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
     let view = Table::new(0, 0, name.into(), columns, vec![], String::new(), vec![], vec![]);
 
     let tables = catalog::load_all(p)?;
+    let views = catalog::load_all_views(p)?;
     let find = |name: &str| tables.iter().find(|t| t.name == name);
     let mut rows: Vec<Vec<Value>> = Vec::new();
     match name {
@@ -138,11 +145,40 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                         Some(s) if c.identity.is_some() => catalog::load_sequence(&mut *p, s)?,
                         _ => None,
                     };
-                    rows.push(column_row(t, i, c, sequence.map(|s| s.options)));
+                    rows.push(column_row(&t.name, i, c, sequence.map(|s| s.options), true));
+                }
+            }
+            for v in &views {
+                for (i, c) in v.columns.iter().enumerate() {
+                    let c = Column { name: c.name.clone(), ty: c.data_type, not_null: false, default: None, identity: None, sequence: None };
+                    rows.push(column_row(&v.name, i, &c, None, false));
+                }
+            }
+        }
+        "views" => {
+            for v in &views {
+                let no = || yes(false);
+                let rest = [text(&v.text), text("NONE"), no(), no(), no(), no(), no()];
+                rows.push([&full(&v.name)[..], &rest].concat());
+            }
+        }
+        "view_table_usage" | "view_column_usage" => {
+            for v in &views {
+                for d in &v.deps {
+                    let head = [&full(&v.name)[..], &full(&d.relation)].concat();
+                    match name {
+                        "view_table_usage" => rows.push(head),
+                        _ => rows.extend(d.columns.iter().map(|c| [&head[..], &[text(c)]].concat())),
+                    }
                 }
             }
         }
         _ => {
+            if name == "tables" {
+                for v in &views {
+                    rows.push([&full(&v.name)[..], &[text("VIEW"), yes(false), yes(false)]].concat());
+                }
+            }
             for t in &tables {
                 if name == "tables" {
                     rows.push([&full(&t.name)[..], &[text("BASE TABLE"), yes(true), yes(false)]].concat());
@@ -199,7 +235,8 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
     Ok(Some((view, rows)))
 }
 
-fn column_row(t: &Table, i: usize, c: &Column, identity: Option<super::ast::SequenceOptions>) -> Vec<Value> {
+/// `updatable` = kolumna tabeli (widoki jeszcze nie przyjmują zmian).
+fn column_row(relation: &str, i: usize, c: &Column, identity: Option<super::ast::SequenceOptions>, updatable: bool) -> Vec<Value> {
     let default = match (&c.default, &c.sequence) {
         (Some((_, sql)), _) => text(sql),
         (None, Some(s)) if c.identity.is_none() => text(format!("nextval('{s}'::regclass)")),
@@ -233,7 +270,7 @@ fn column_row(t: &Table, i: usize, c: &Column, identity: Option<super::ast::Sequ
         DataType::Interval(f, _) if f != IntervalFields::All => text(f.to_string().to_uppercase()),
         _ => Value::Null,
     };
-    let mut row = full(&t.name).to_vec();
+    let mut row = full(relation).to_vec();
     // typy pgvector są w PostgreSQL typami rozszerzenia (w schemacie, w którym je zainstalowano – zwykle `public`)
     let (data_type, udt_schema) = match c.ty.is_vector() {
         true => ("USER-DEFINED", "public"),
@@ -250,6 +287,6 @@ fn column_row(t: &Table, i: usize, c: &Column, identity: Option<super::ast::Sequ
     });
     let option = |get: fn(&super::ast::SequenceOptions) -> i64| identity.as_ref().map_or(Value::Null, |o| text(get(o).to_string()));
     row.extend([option(|o| o.start), option(|o| o.increment), option(|o| o.max), option(|o| o.min)]);
-    row.extend([yes(identity.is_some_and(|o| o.cycle)), text("NEVER"), Value::Null, yes(true)]);
+    row.extend([yes(identity.is_some_and(|o| o.cycle)), text("NEVER"), Value::Null, yes(updatable)]);
     row
 }

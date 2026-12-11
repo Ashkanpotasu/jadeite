@@ -1,1 +1,2 @@
 io.github.ashkanpotasu.jadeite.liquibase.JadeiteCreateIndexGenerator
+io.github.ashkanpotasu.jadeite.liquibase.JadeiteViewDefinitionGenerator
