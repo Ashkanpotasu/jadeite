@@ -571,7 +571,7 @@ pub fn output_name(e: &Expr) -> String {
         Expr::Case { .. } => "case".into(),
         Expr::Exists(_) => "exists".into(),
         Expr::Scalar(s, _) => match first_select(s).items.first() {
-            Some(SelectItem::Expr { expr, alias }) => alias.clone().unwrap_or_else(|| output_name(expr)),
+            Some(SelectItem::Expr { expr, alias, .. }) => alias.clone().unwrap_or_else(|| output_name(expr)),
             _ => "?column?".into(),
         },
         Expr::Cast { expr, to, .. } => match output_name(expr) {
@@ -579,6 +579,15 @@ pub fn output_name(e: &Expr) -> String {
             n => n,
         },
         _ => "?column?".into(),
+    }
+}
+
+/// Kolumna, od której element listy bez aliasu bierze nazwę (`t.a`, `a::text`) – jak w [`output_name`].
+fn column_named(e: &Expr) -> Option<&Name> {
+    match e {
+        Expr::Column { name, .. } => Some(name),
+        Expr::Cast { expr, .. } => column_named(expr),
+        _ => None,
     }
 }
 
@@ -622,7 +631,10 @@ pub fn bind_items(b: &Binder, list: &[SelectItem], targets: &[DataType]) -> Resu
                     r.star(*pos, &expanded);
                 }
             }
-            SelectItem::Expr { expr: e, alias } => {
+            SelectItem::Expr { expr: e, alias, end } => {
+                if let (None, Some(r), Some(name)) = (alias, b.session.and_then(|s| s.recorder()), column_named(e)) {
+                    r.item(name.pos, *end);
+                }
                 let mut bound = b.bind(e)?;
                 if let Some(t) = targets.get(items.len()) {
                     bound = coerce(bound, *t)?;

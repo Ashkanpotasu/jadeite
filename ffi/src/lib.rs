@@ -52,31 +52,54 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn conn(id: u64) -> Result<Arc<Mutex<Conn>>, Error> {
+/// Obiekt z tabeli uchwytów na czas jednego wywołania. Gdy inny wątek zamknie w tym czasie uchwyt, ostatnie
+/// odwołanie znika tutaj, a nie w [`close`] – więc też pod blokadą rejestru baz ([`conn::release`]): ostatnie `Db`
+/// zamyka plik, zanim ktoś otworzy go od nowa. `Arc::into_inner` wybiera atomowo jednego ostatniego, więc zwykłe
+/// wywołanie nie dotyka blokady rejestru.
+struct Shared<T>(Option<Arc<Mutex<T>>>);
+
+impl<T> std::ops::Deref for Shared<T> {
+    type Target = Mutex<T>;
+
+    fn deref(&self) -> &Mutex<T> {
+        self.0.as_deref().expect("odwołanie żyje do końca strażnika")
+    }
+}
+
+impl<T> Drop for Shared<T> {
+    fn drop(&mut self) {
+        if let Some(last) = self.0.take().and_then(Arc::into_inner) {
+            conn::release(last);
+        }
+    }
+}
+
+fn conn(id: u64) -> Result<Shared<Conn>, Error> {
     match handles().as_ref().and_then(|h| h.get(&id)) {
-        Some(Handle::Conn(c)) => Ok(c.clone()),
+        Some(Handle::Conn(c)) => Ok(Shared(Some(c.clone()))),
         _ => Err(sql_error("08003", "the connection is closed")),
     }
 }
 
-fn cursor(id: u64) -> Result<Arc<Mutex<Cursor>>, Error> {
+fn cursor(id: u64) -> Result<Shared<Cursor>, Error> {
     match handles().as_ref().and_then(|h| h.get(&id)) {
-        Some(Handle::Cursor(c)) => Ok(c.clone()),
+        Some(Handle::Cursor(c)) => Ok(Shared(Some(c.clone()))),
         _ => Err(sql_error("24000", "the result set is closed")),
     }
 }
 
-/// Usuwa uchwyt; to, co trzymał, jest porzucane pod blokadą rejestru baz ([`conn::release`]).
+/// Usuwa uchwyt; to, co trzymał, jest porzucane pod blokadą rejestru baz (przez [`Shared`] – także wtedy,
+/// gdy ostatnie odwołanie ma jeszcze trwające wywołanie).
 fn close(id: u64) {
     let removed = handles().as_mut().and_then(|h| h.remove(&id));
     match removed {
         Some(Handle::Conn(c)) => {
             drop(lock(&c)); // poczekaj, aż skończy się trwające wywołanie
-            conn::release(c);
+            drop(Shared(Some(c)));
         }
         Some(Handle::Cursor(c)) => {
             drop(lock(&c));
-            conn::release(c);
+            drop(Shared(Some(c)));
         }
         None => {}
     }
@@ -417,7 +440,7 @@ pub unsafe extern "C" fn jd_restore(request: *const u8, request_len: usize, out_
         let password = r.opt_str()?.map(Into::into);
         let until = match r.u8()? {
             0 => Until::Latest,
-            1 => Until::Time(micros_time(r.i64()?)),
+            1 => Until::Time(micros_time(r.i64()?).ok_or_else(|| sql_error("22008", "restore target time out of range"))?),
             2 => Until::Commit(r.i64()? as u64),
             3 => Until::Point(r.str()?.to_string()),
             _ => return Err(sql_error("08P01", "invalid message from the JDBC driver: restore target")),
@@ -460,9 +483,10 @@ pub unsafe extern "C" fn jd_prune_archive(request: *const u8, request_len: usize
     })
 }
 
-fn micros_time(us: i64) -> SystemTime {
+/// Chwila z mikrosekund od 1970; `None`, gdy `SystemTime` jej nie pomieści (na Windowsie tylko lata 1601–30828).
+fn micros_time(us: i64) -> Option<SystemTime> {
     let d = Duration::from_micros(us.unsigned_abs());
-    if us >= 0 { SystemTime::UNIX_EPOCH + d } else { SystemTime::UNIX_EPOCH - d }
+    if us >= 0 { SystemTime::UNIX_EPOCH.checked_add(d) } else { SystemTime::UNIX_EPOCH.checked_sub(d) }
 }
 
 fn time_micros(t: SystemTime) -> i64 {

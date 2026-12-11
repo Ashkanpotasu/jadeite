@@ -257,6 +257,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
 | `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–17 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW – tworzy go test `write_format16_fixture` z `#[ignore]`) |
+| `tests/differential.rs`, `tests/corruption.rs` | Testy losowe bez wzorca z zewnątrz (audyt, grudzień 2026): te same zapytania na tabeli z indeksami i bez nich (każdy sposób dostępu musi dać to co pełny skan; też po zmianach danych i z pamięci planów), zapis przez widoki z `CHECK OPTION` wobec modelu reguł PostgreSQL; strony uszkodzone z poprawną sumą kontrolną – nigdy panika, przepełnienie stosu ani pętla. Rundy i ziarno: `JADEITE_DIFF_ROUNDS`/`JADEITE_DIFF_SEED`, `JADEITE_CORRUPT_ROUNDS`/`JADEITE_CORRUPT_SEED` (dłuższe przebiegi przy zmianach planera lub formatu) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
 | `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`), 8 = baza w pamięci (`mem:` w ścieżce, klucz `keepAlive`), 9 = podpowiedź (`hint`) w błędach, 10 = flagi `jd_execute` (bit 1 = zapytanie `DatabaseMetaData`: widoki zmaterializowane w `information_schema`) |
@@ -615,9 +616,10 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   → 08001, w `Properties` pomijany – Spring podaje `user`), pakiet `io.github.ashkanpotasu.jadeite`, wyniki strumieniowo.
   Połączenia do jednego pliku w procesie dzielą jedno `Db` (rejestr w `ffi/src/conn.rs`; ustawienia poza hasłem bierze pierwsze
   połączenie, hasło musi się zgadzać → 28P01); ostatnie zamknięte połączenie lub wynik zamyka plik pod blokadą rejestru (inaczej
-  ponowne otwarcie mogłoby trafić na jeszcze zablokowany plik). Transakcje: autocommit = każda instrukcja osobno; READ COMMITTED
+  ponowne otwarcie mogłoby trafić na jeszcze zablokowany plik) – także gdy ostatnie odwołanie puszcza wywołanie z innego wątku, bo uchwyt
+  zamknięto w jego trakcie, np. w czasie `backupTo` (`Shared` w `ffi/src/lib.rs`: każde pożyczenie uchwytu oddaje go przez `conn::release`). Transakcje: autocommit = każda instrukcja osobno; READ COMMITTED
   (domyślnie) = odczyty na świeżym snapshocie, pisarz dopiero przy pierwszej zmianie (`StatementInfo::writes` z `Db::describe`);
-  SERIALIZABLE/REPEATABLE READ = pisarz od pierwszej instrukcji, a z `setReadOnly(true)` jeden snapshot na transakcję (wyniki
+  SERIALIZABLE/REPEATABLE READ = pisarz od pierwszej instrukcji (także od `SAVEPOINT`), a z `setReadOnly(true)` jeden snapshot na transakcję (wyniki
   zbierane w pamięci); po błędzie 25P02 aż do rollback, `commit` po błędzie wycofuje i zgłasza 25P02. Wynik czytany w autocommit
   i READ COMMITTED idzie porcjami (domyślnie 256 wierszy albo 1 MiB, `setFetchSize`), w transakcji piszącej jest liczony od razu
   (`tx.query`). Mały wynik mieści się w odpowiedzi na `jd_execute` (jedno wywołanie). Zgubione połączenia i wyniki zamyka `Cleaner`.
@@ -642,7 +644,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   przy 42P01 widoku, i planuje go jak podzapytanie (bez dostępu do zewnętrznych kolumn i WITH, `level + 1`, głębokość ≤ 32 → 54001, typy
   ≠ zapisane → XX000). Plan z widokiem niezdatnym do pamięci planów (`View::reusable`) nie trafia do niej (`Session::volatile`).
   `RENAME` tabeli/kolumny planuje zależne widoki z `Recorder`em i podmienia tokeny po pozycjach (`view::apply` – złe pozycje → XX000, nie
-  panika).
+  panika). Element listy SELECT bez aliasu, którego nazwa pochodzi od zmienianej kolumny, dostaje na końcu `AS stara` (`Recorder::items`,
+  koniec elementu z `SelectItem::Expr::end`) – jak `t.nowa AS stara` w PostgreSQL; także w podzapytaniach i WITH, bo inaczej zmieniłaby się
+  nazwa kolumny czytanej wyżej. Kolumna użyta w `JOIN ... USING` (`ColumnRef::in_using`) → `0A000` (przepisania `USING` jeszcze nie ma).
   Krok 2 (zapis): jak przepisanie w PostgreSQL – `view::writable` sprowadza widok (rekurencyjnie, przez widoki pod nim) do tabeli bazowej
   (`Writable`): zapytanie widoku wiązane z kolumnami relacji w FROM (`bind_level`, powody „not automatically updatable” w kolejności
   PostgreSQL, błąd 0A000 z detalem), kolumna widoku → miejsce w „wierszu rozszerzonym” = wiersz tabeli + kolumny liczone kolejnych widoków
@@ -688,7 +692,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   nie jest wycofywana (`failed`), dozwolone tylko `ROLLBACK TO` (reszta → 25P02), `commit` wycofuje. `SET`/`SET LOCAL` po savepoincie
   cofane razem z nim (`ScopeMark`, w JDBC `SettingsMark`). `StatementInfo` ma pole `savepoint` (nie jest już `Copy`). JDBC: savepointy
   połączenia mają w rdzeniu nazwy `jdbc N`; w READ COMMITTED savepoint sprzed pierwszego zapisu nie ma odpowiednika w rdzeniu, więc powrót
-  do niego porzuca pisarza. `JadeiteSavepoint` bez nazwy = `jdbc_savepoint_<id>`. Spring `PROPAGATION_NESTED` działa z
+  do niego porzuca pisarza. W SERIALIZABLE `SAVEPOINT` jako pierwsza instrukcja bierze pisarza – powrót do savepointu sprzed pisarza
+  zwalniał blokadę bazy w środku transakcji i pozwalał na zgubioną aktualizację (znalezione w audycie). Połączenie z savepointami jest
+  w transakcji: zmiana izolacji albo trybu tylko do odczytu → 25001 (jak pgjdbc, które wysyła `BEGIN` przed `SAVEPOINT`). `JadeiteSavepoint` bez nazwy = `jdbc_savepoint_<id>`. Spring `PROPAGATION_NESTED` działa z
   `JdbcTransactionManager`; `JpaTransactionManager` go nie obsługuje (ograniczenie Springa dla każdej bazy).
 - **Baza w pamięci (0.2.0)** – decyzje właściciela (grudzień 2026): adres jak w H2 – `jdbc:jadeite:mem:nazwa` (wspólna dla połączeń
   w procesie, rejestr `ffi/src/conn.rs` z kluczem `Key::Memory`) i `jdbc:jadeite:mem:` (prywatna, poza rejestrem); znika z ostatnim
@@ -855,6 +861,12 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   zależny od kolejności i zgłasza 23505).
 - Zagnieżdżenie wyrażeń ≤ 100 (`MAX_NESTING`, ochrona stosu; AND/OR są płaskie). Więcej → `54001`.
   Podzapytanie liczy się za 8 poziomów, CASE za 2; drzewo FROM też ma limit (do 99 JOIN-ów).
+- **Stos** (audyt, grudzień 2026): wywołania z Javy działają na stosie wątku JVM (zwykle 1 MiB, część zajmuje Java), a przepełnienie
+  stosu w kodzie natywnym kończy cały proces – nie da się go złapać jak paniki. Najgłębsze dozwolone wejścia (JSON 1000 poziomów, 100
+  poziomów wyrażeń, 99 JOIN-ów, 11 podzapytań, `tsquery` 200 poziomów) muszą się mieścić w 512 KiB w wersji release – pilnuje tego test
+  `deepest_inputs_fit_on_a_small_stack` (`tests/sql.rs`, w debug 8 MiB). Parser JSON (`Parser::value`), `tree()` i `Node::to_tree` są
+  iteracyjne (jawny stos na stercie): rekurencyjny parser brał przy 1000 poziomach ~700 KiB. Dziś najgorzej `@>` na dokumencie 1000
+  poziomów (~360 KiB). **Nowa rekurencja po danych użytkownika = nowy przypadek w tym teście.**
 - Wyłączna blokada pliku → `Error::Locked` przy drugim otwarciu (`storage::lock_exclusive`). Linux/macOS: `File::try_lock` (`flock`,
   umowna – plik da się czytać). Windows (decyzja właściciela, grudzień 2026): blokady są tam twarde, a `try_lock` blokuje cały plik,
   więc otwartej bazy nie dało się nawet skopiować (4 testy padały w CI). Jak SQLite: `LockFileEx` na jednym bajcie pod `1 << 62`,
@@ -919,7 +931,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   w pamięci; `CONCURRENTLY` podmienia wszystkie wiersze (bez różnicowego scalania jak w PostgreSQL). `ALTER TABLE m ADD ...` daje `"m" is not
   a table` zamiast komunikatu PostgreSQL 15+ `ALTER action ... cannot be performed on relation` (tak samo dla widoków).
 - Widoki: brak `TEMP`/`RECURSIVE`, opcji `WITH (...)` poza `check_option`, `ALTER VIEW` poza
-  `RENAME`, wyzwalaczy `INSTEAD OF` i reguł (zapis tylko przez proste widoki), wartości domyślnych kolumn widoku; `nextval`, parametry i `FOR UPDATE` w widoku → `0A000`.
+  `RENAME`, wyzwalaczy `INSTEAD OF` i reguł (zapis tylko przez proste widoki), wartości domyślnych kolumn widoku; `nextval`, parametry i `FOR UPDATE` w widoku → `0A000`; zmiana nazwy kolumny,
+  której widok używa w `JOIN ... USING` → `0A000`.
 - Podpowiedzi (`hint`) są tylko w części błędów (patrz „Podpowiedzi w błędach”); pozostałe podpowiedzi PostgreSQL można dopisać później.
 - SQL: brak `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed zmianą danych i zmian danych w `WITH`, `RANGE n`/`GROUPS`/`EXCLUDE`/`FILTER` w oknach, dziedziczenia okien, `NATURAL`, `LATERAL` przed podzapytaniem, `UPDATE FROM`, `DELETE USING`, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;

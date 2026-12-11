@@ -66,6 +66,31 @@ final class SqlText {
         return words;
     }
 
+    /**
+     * Koniec treści instrukcji: pozycja za ostatnim znakiem, który nie jest białym znakiem, średnikiem ani częścią
+     * komentarza. Tu można dopisać dalszą część instrukcji (np. {@code RETURNING}) – za końcowym komentarzem
+     * {@code --} trafiłaby do komentarza.
+     */
+    static int codeEnd(String sql) {
+        int end = 0, i = 0, len = sql.length();
+        while (i < len) {
+            int next = skip(sql, i);
+            if (next > i) {
+                if (!sql.startsWith("--", i) && !sql.startsWith("/*", i)) {
+                    end = next; // napis albo identyfikator w cudzysłowie
+                }
+                i = next;
+                continue;
+            }
+            char c = sql.charAt(i);
+            if (!Character.isWhitespace(c) && c != ';') {
+                end = i + 1;
+            }
+            i++;
+        }
+        return end;
+    }
+
     /** Koniec napisu, identyfikatora w cudzysłowie albo komentarza zaczynającego się w {@code i}; {@code i}, gdy nic takiego. */
     private static int skip(String s, int i) {
         int len = s.length();
@@ -81,8 +106,12 @@ final class SqlText {
             return quoted(s, i + 1, '"', false);
         }
         if (c == '-' && next == '-') {
-            int end = s.indexOf('\n', i);
-            return end < 0 ? len : end + 1;
+            // jak w rdzeniu (i w PostgreSQL): komentarz kończy też samo \r
+            int j = i + 2;
+            while (j < len && s.charAt(j) != '\n' && s.charAt(j) != '\r') {
+                j++;
+            }
+            return Math.min(j + 1, len);
         }
         if (c == '/' && next == '*') {
             int depth = 1, j = i + 2;

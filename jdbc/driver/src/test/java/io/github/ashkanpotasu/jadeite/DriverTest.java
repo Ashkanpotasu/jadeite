@@ -658,6 +658,25 @@ class DriverTest {
         }
         assertEquals(new SqlText.Translated("SELECT $1, E'\\'?', $$?$$, $tag$ ? $tag$, $2", 2),
                 SqlText.translate("SELECT ?, E'\\'?', $$?$$, $tag$ ? $tag$, ?"));
+        // komentarz `--` kończy też samo \r (jak w rdzeniu i w PostgreSQL)
+        assertEquals(new SqlText.Translated("SELECT $1 -- ?\rFROM t WHERE x = $2", 2),
+                SqlText.translate("SELECT ? -- ?\rFROM t WHERE x = ?"));
+        assertEquals("INSERT INTO t VALUES (';--') RETURNING *",
+                JadeiteStatement.withReturning("INSERT INTO t VALUES (';--') ; -- koniec\n/* i ; to */ ;", new String[0]));
+    }
+
+    @Test
+    void generatedKeysSurviveTrailingComments() throws SQLException {
+        try (Connection c = open(); Statement s = c.createStatement()) {
+            exec(c, "CREATE TABLE t (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v TEXT)");
+            assertEquals(1, s.executeUpdate("INSERT INTO t (v) VALUES ('a') -- nowy wiersz", Statement.RETURN_GENERATED_KEYS));
+            assertEquals(List.of("1"), column(s.getGeneratedKeys()));
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO t (v) VALUES (?); /* drugi */", new String[] {"id"})) {
+                p.setString(1, "b");
+                assertEquals(1, p.executeUpdate());
+                assertEquals(List.of("2"), column(p.getGeneratedKeys()));
+            }
+        }
     }
 
     @Test
@@ -939,6 +958,32 @@ class DriverTest {
     }
 
     @Test
+    void serializableSavepointKeepsTheWriter() throws Exception {
+        // busyTimeout bierze pierwsze połączenie do pliku
+        try (Connection a = DriverManager.getConnection(url(";busyTimeout=50")); Connection b = open()) {
+            exec(a, "CREATE TABLE t (id INT PRIMARY KEY, v INT)", "INSERT INTO t VALUES (1, 100)");
+            a.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+            a.setAutoCommit(false);
+            Savepoint sp = a.setSavepoint();
+            assertEquals("100", one(a, "SELECT v FROM t"));
+            a.rollback(sp);
+            // SERIALIZABLE trzyma pisarza od pierwszej instrukcji (także SAVEPOINT) do końca transakcji
+            assertEquals("55P03", assertThrows(SQLException.class, () -> exec(b, "UPDATE t SET v = 50")).getSQLState());
+            exec(a, "UPDATE t SET v = v - 10");
+            a.commit();
+            assertEquals("90", one(b, "SELECT v FROM t"));
+            // przy savepoincie poziomu izolacji już się nie zmienia
+            a.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            a.setSavepoint();
+            assertEquals("25001", assertThrows(SQLException.class,
+                    () -> a.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE)).getSQLState());
+            a.rollback();
+            a.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+            a.rollback();
+        }
+    }
+
+    @Test
     void inMemoryDatabases() throws Exception {
         String url = "jdbc:jadeite:mem:driver-test";
         try (Connection a = DriverManager.getConnection(url)) {
@@ -1056,6 +1101,12 @@ class DriverTest {
         assertThrows(SQLException.class, () -> JadeiteDriver.restore(file, backup, archive, RestoreTarget.latest(), null));
         assertThrows(SQLException.class,
                 () -> JadeiteDriver.restore(dir.resolve("x.jdt"), backup, archive, RestoreTarget.point("brak"), null));
+        // chwila spoza zakresu: błąd od razu w Javie; skrajna w zakresie – zwykły błąd biblioteki (na Windowsie
+        // 22008, gdzie indziej „cel nieosiągnięty”), nie panika zamieniona na XX000
+        assertThrows(IllegalArgumentException.class, () -> RestoreTarget.time(Instant.MAX));
+        RestoreTarget far = RestoreTarget.time(Instant.ofEpochSecond(Long.MAX_VALUE / 1_000_000L));
+        SQLException e = assertThrows(SQLException.class, () -> JadeiteDriver.restore(dir.resolve("y.jdt"), backup, archive, far, null));
+        assertFalse("XX000".equals(e.getSQLState()), e.toString());
         // segmenty sprzed nowszej kopii są zbędne
         assertTrue(JadeiteDriver.pruneArchive(archive, latestBackup, null) > 0);
     }

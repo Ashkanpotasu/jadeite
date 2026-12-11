@@ -16,7 +16,7 @@ supported); Jadeite never silently does something different.
   are missing. `sqrt`, `exp`, `ln`, `log` and `power` work on `double precision` but not on `numeric`.
 - **Views:** no `TEMP` or `RECURSIVE` views, and the only `WITH (...)` option is `check_option`. `ALTER VIEW` supports
   only `RENAME`. Writing works through simple views only (no `INSTEAD OF` triggers or rules), and view columns
-  have no defaults of their own.
+  have no defaults of their own. A column that a view uses in `JOIN ... USING` cannot be renamed yet (`0A000`).
   A view cannot use `nextval`, parameters or `FOR UPDATE`. `information_schema.views.view_definition` is the
   stored query text (with `*` expanded and columns qualified), not PostgreSQL's reformatted text. Views can be
   nested up to 32 levels.

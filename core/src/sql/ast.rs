@@ -369,7 +369,8 @@ pub struct Update {
 pub enum SelectItem {
     /// `*` albo `t.*`
     All { table: Option<Name>, pos: usize },
-    Expr { expr: Expr, alias: Option<String> },
+    /// `end` = koniec wyrażenia w tekście (widok może tam dopisać alias, gdy zmienia się nazwa kolumny).
+    Expr { expr: Expr, alias: Option<String>, end: usize },
 }
 
 impl Expr {

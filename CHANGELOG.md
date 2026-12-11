@@ -38,7 +38,9 @@ Focus: the gaps you hit first when you move tests from H2 to Jadeite.
       and types of the columns are stored.
     - Dropping a table, view or column that a view uses gives `2BP01`; with `CASCADE` the dependent views are
       dropped too. Changing the type of a column that a view uses gives `0A000`.
-    - Renaming a table or column updates the views that use it.
+    - Renaming a table or column updates the views that use it. The view keeps its column names: as in PostgreSQL,
+      a renamed column appears in the view text as `new AS old`. A column that a view uses in `JOIN ... USING`
+      cannot be renamed yet (`0A000`).
     - `CREATE OR REPLACE VIEW` follows the PostgreSQL rules: columns can only be added at the end (`42P16`).
     - `information_schema`: views in `tables` (type `VIEW`) and `columns`, and new tables `views`,
       `view_table_usage` and `view_column_usage`.
@@ -81,6 +83,26 @@ Focus: the gaps you hit first when you move tests from H2 to Jadeite.
 - Rust API: `StatementInfo` (from `Db::describe`) has a new `savepoint` field and is no longer `Copy`.
 - Rust API: `SqlError` has a new `hint` field and is `#[non_exhaustive]`. Outside the crate, create one with
   `SqlError::new`.
+- JDBC: `RestoreTarget.time` throws `IllegalArgumentException` for a moment that does not fit in microseconds since
+  1970 (about ±292,000 years), like `RestoreTarget.commit` for a negative number. Before, it threw
+  `ArithmeticException`.
+
+### Fixed
+
+- **Deeply nested JSON could crash the application.** Parsing a `json` or `jsonb` value nested close to the limit
+  of 1000 levels needed about 700 KiB of the calling thread's stack. A Java thread has 1 MiB or less, and a stack
+  overflow in native code ends the whole JVM. The parser now keeps the nesting on the heap. The deepest documents
+  allowed now need less than 400 KiB in every operation, and a test checks this on a 512 KiB stack.
+- JDBC: `getGeneratedKeys()` was empty, without an error, when the statement ended with a comment
+  (`INSERT ... -- note`). The driver now adds `RETURNING` before trailing comments and semicolons.
+- JDBC: a `--` comment ended only at a line feed. After a comment that ended with a lone carriage return (`\r`),
+  the next `?` was not counted as a parameter. Now `\r` ends the comment too, as in PostgreSQL and in the database
+  itself.
+- Point-in-time recovery: a target time outside the range that the operating system supports for file times
+  (on Windows, before the year 1601 or after 30828) gave an internal error (`XX000`). It now gives `22008`.
+- JDBC: when one thread closed a connection while another thread was still using it (for example, during
+  `backupTo`), opening the same file right after that could fail with "database is locked". The file is now always
+  closed before a new connection can open it.
 
 ## [0.1.0] – 2026-12-11
 

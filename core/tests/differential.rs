@@ -1,0 +1,441 @@
+//! Testy różnicowe (bez wzorca z zewnątrz): te same losowe dane i zapytania w dwóch postaciach, które muszą dać to samo.
+//!
+//! - Planer: tabela z indeksami (zwykłe, wielokolumnowe, na wyrażeniach, częściowe, GIN) i ta sama tabela bez indeksów
+//!   ani klucza głównego. Każdy sposób dostępu (klucz, zakres, `IN`, indeks, kolejność z drzewa z `LIMIT`, złączenie
+//!   przez indeks, podzapytanie zależne) musi zwrócić to samo co pełny skan. Typy z „równymi, choć różnie zapisanymi”
+//!   wartościami (`interval`, `numeric`, `-0`, `jsonb` 1 i 1.0), stałe innych typów, NULL-e, NaN.
+//! - `WITH CHECK OPTION`: zapis przez łańcuch widoków porównany z modelem reguł PostgreSQL liczonym na tabeli bliźniaczej.
+//!
+//! Liczbę rund i ziarno zmieniają `JADEITE_DIFF_ROUNDS` i `JADEITE_DIFF_SEED` (dłuższe przebiegi przy zmianach planera).
+
+use jadeite::{Db, Error};
+
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545F4914F6CDD1D) % n as u64) as usize
+    }
+
+    fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
+        xs[self.below(xs.len())]
+    }
+}
+
+fn rounds(debug: u64, release: u64) -> (u64, u64) {
+    let env = |name: &str| std::env::var(name).ok().and_then(|s| s.parse().ok());
+    let rounds = env("JADEITE_DIFF_ROUNDS").unwrap_or(if cfg!(debug_assertions) { debug } else { release });
+    (rounds, env("JADEITE_DIFF_SEED").unwrap_or(0x5EED_D1FF))
+}
+
+fn round_rng(seed: u64, round: u64) -> Rng {
+    Rng(seed.wrapping_add(round).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+}
+
+struct Col {
+    name: &'static str,
+    ty: &'static str,
+    values: &'static [&'static str],
+    /// Stałe do porównań – także innych typów (dostęp przez indeks musi je zamienić jak porównanie na wierszu).
+    consts: &'static [&'static str],
+}
+
+/// Kolumny, w których równe wartości mają różny zapis: `min`/`max` i klucz grupy zależą wtedy od kolejności wierszy
+/// (w PostgreSQL też), więc zapytania pokazują je tylko pośrednio.
+fn inexact(c: &Col) -> bool {
+    matches!(c.name, "iv" | "n" | "r" | "d" | "j")
+}
+
+const COLS: &[Col] = &[
+    Col {
+        name: "a",
+        ty: "INT",
+        values: &["NULL", "0", "1", "-1", "2", "7", "100", "-100", "2147483647", "-2147483648"],
+        consts: &["0", "1", "-1", "2", "7", "100", "2147483647", "-2147483648", "1.5", "-0.5", "2147483648", "'7'", "1::bigint", "1.5::real", "0.1::float8", "7.0", "6.99999", "NULL", "2::smallint", "-2147483649"],
+    },
+    Col {
+        name: "b",
+        ty: "BIGINT",
+        values: &["NULL", "0", "1", "-1", "2147483648", "-2147483649", "9223372036854775807", "-9223372036854775808", "5"],
+        consts: &["0", "1", "5", "2147483648", "9223372036854775807", "-9223372036854775808", "4.5", "5.0", "1e19", "-1e19", "'5'", "5::int", "4.9999::float8", "9223372036854775807.5", "NULL"],
+    },
+    Col {
+        name: "r",
+        ty: "REAL",
+        values: &["NULL", "0", "'-0'", "0.1", "1.5", "-2.5", "'NaN'", "'Infinity'", "'-Infinity'", "3.4e38", "1e-45"],
+        consts: &["0", "0.1", "0.1::real", "0.1::float8", "1.5", "-2.5", "'NaN'::real", "'NaN'::float8", "'Infinity'::real", "'-Infinity'::float8", "3.4e38", "1", "'0.1'", "1e-45", "NULL", "'-0'::real"],
+    },
+    Col {
+        name: "d",
+        ty: "DOUBLE PRECISION",
+        values: &["NULL", "0", "'-0'", "0.1", "0.30000000000000004", "1e308", "'NaN'", "'Infinity'", "'-Infinity'", "5e-324", "1.5"],
+        consts: &["0", "0.1", "0.3", "0.1::real", "1.5::real", "'NaN'::float8", "'Infinity'::float8", "1e308", "5e-324", "1", "'1.5'", "NULL", "'-0'::float8", "0.30000000000000004"],
+    },
+    Col {
+        name: "n",
+        ty: "NUMERIC(10,2)",
+        values: &["NULL", "0", "0.01", "-0.01", "1.5", "99999999.99", "-99999999.99", "2", "2.00", "1.005"],
+        consts: &["0", "0.01", "1.5", "1.50", "2", "1.01", "1.005", "1", "1.5::float8", "'2'", "NULL", "99999999.99", "-0.010", "0.1::real"],
+    },
+    Col {
+        name: "s",
+        ty: "TEXT",
+        values: &["NULL", "''", "'a'", "'A'", "'ab'", "'ab '", "'b'", "'żółw'", "'a%'", "'a_b'", "'abc'", "' '"],
+        consts: &["''", "'a'", "'ab'", "'ab '", "'b'", "'żółw'", "'a%'", "'abc'", "' '", "'a'::char(3)", "'ab'::varchar", "NULL", "'ż'"],
+    },
+    Col {
+        name: "c",
+        ty: "CHAR(3)",
+        values: &["NULL", "''", "'a'", "'a '", "'ab'", "'abc'", "' '", "'b'"],
+        consts: &["''", "'a'", "'a '", "'ab'", "'abc'", "' '", "'b'", "'a'::text", "'a  '::text", "'ab'::varchar", "NULL", "'a'::char(1)"],
+    },
+    Col {
+        name: "dt",
+        ty: "DATE",
+        values: &["NULL", "'2024-01-01'", "'2024-02-29'", "'1970-01-01'", "'0001-01-01'", "'9999-12-31'", "'2000-01-01'"],
+        consts: &["'2024-01-01'", "'2024-02-29'", "'1970-01-01'", "'2000-01-01'", "'2024-01-01 00:00:01'::timestamp", "'2024-01-01'::timestamp", "'2023-12-31 23:59:59'::timestamptz", "NULL", "'0001-01-01'"],
+    },
+    Col {
+        name: "ts",
+        ty: "TIMESTAMP",
+        values: &["NULL", "'2024-01-01 00:00:00'", "'2024-01-01 00:00:00.000001'", "'1970-01-01'", "'2024-01-01 12:30'", "'0001-01-01 00:00'"],
+        consts: &["'2024-01-01'", "'2024-01-01 00:00:00.000001'", "'2024-01-01'::date", "'1970-01-01'::date", "'2024-01-01 12:30'", "'2024-01-01 12:30+00'::timestamptz", "NULL"],
+    },
+    Col {
+        name: "iv",
+        ty: "INTERVAL",
+        values: &["NULL", "'1 day'", "'24 hours'", "'1 mon'", "'30 days'", "'0'", "'-1 day'", "'1 year'", "'1 mon -30 days'", "'720 hours'"],
+        consts: &["'1 day'", "'24 hours'", "'1 mon'", "'30 days'", "'0'", "'-1 day'", "'1 year'", "'12 mons'", "'360 days'", "NULL"],
+    },
+    Col {
+        name: "u",
+        ty: "BOOLEAN",
+        values: &["NULL", "true", "false"],
+        consts: &["true", "false", "NULL", "'t'", "'no'"],
+    },
+    Col {
+        name: "j",
+        ty: "JSONB",
+        values: &["NULL", "'{\"k\": \"a\"}'", "'{\"k\": \"b\"}'", "'{\"k\": 1}'", "'{\"k\": 1.0}'", "'{\"k\": null}'", "'{}'", "'[1, 2]'", "'\"k\"'", "'{\"k\": \"A\"}'", "'null'"],
+        consts: &["'{\"k\": \"a\"}'", "'{\"k\": 1}'", "'{\"k\": 1.00}'", "'{}'", "'[1, 2]'", "'\"k\"'", "'null'", "NULL", "'[]'"],
+    },
+];
+
+const INDEXES: &[&str] = &[
+    "CREATE INDEX ON {T} (a)",
+    "CREATE INDEX ON {T} (b)",
+    "CREATE INDEX ON {T} (r)",
+    "CREATE INDEX ON {T} (d)",
+    "CREATE INDEX ON {T} (n)",
+    "CREATE INDEX ON {T} (s)",
+    "CREATE INDEX ON {T} (c)",
+    "CREATE INDEX ON {T} (dt)",
+    "CREATE INDEX ON {T} (ts)",
+    "CREATE INDEX ON {T} (iv)",
+    "CREATE INDEX ON {T} (u)",
+    "CREATE INDEX ON {T} (j)",
+    "CREATE INDEX ON {T} (a, s)",
+    "CREATE INDEX ON {T} (s, a)",
+    "CREATE INDEX ON {T} (dt, ts)",
+    "CREATE INDEX ON {T} (lower(s))",
+    "CREATE INDEX ON {T} ((j->>'k'))",
+    "CREATE INDEX ON {T} ((a::bigint + 1))",
+    "CREATE INDEX ON {T} (b) WHERE a > 0",
+    "CREATE INDEX ON {T} (s) WHERE s IS NOT NULL",
+    "CREATE INDEX ON {T} (n) WHERE u",
+    "CREATE INDEX ON {T} USING gin (j)",
+];
+
+
+fn atom(rng: &mut Rng, q: &str) -> String {
+    if rng.below(8) == 0 {
+        let e = rng.pick(&["lower(s)", "j->>'k'", "a::bigint + 1", "j->'k'"]);
+        let k = match e {
+            "lower(s)" => rng.pick(&["'a'", "'ab'", "'żółw'", "'A'", "''"]),
+            "j->>'k'" => rng.pick(&["'a'", "'1'", "'1.0'", "'b'", "NULL"]),
+            "a::bigint + 1" => rng.pick(&["1", "2", "8", "0", "101", "2.5"]),
+            _ => rng.pick(&["'\"a\"'", "'1'", "'null'"]),
+        };
+        let e = e.replace("s)", &format!("{q}s)")).replace("j-", &format!("{q}j-")).replace("a::", &format!("{q}a::"));
+        return format!("{e} {} {k}", rng.pick(&["=", "<", ">=", "<>"]));
+    }
+    if rng.below(12) == 0 {
+        let ops = ["j @> '{\"k\": \"a\"}'", "j ? 'k'", "j @> '{\"k\": 1}'", "j ?| '{k,x}'", "j @> '[1]'", "j <@ '{\"k\": \"a\", \"x\": 1}'"];
+        return format!("{q}{}", rng.pick(&ops));
+    }
+    let c = &COLS[rng.below(COLS.len())];
+    let name = format!("{q}{}", c.name);
+    let k = |rng: &mut Rng| rng.pick(c.consts);
+    match rng.below(12) {
+        0..=5 => format!("{name} {} {}", rng.pick(&["=", "<>", "<", "<=", ">", ">="]), k(rng)),
+        6 => format!("{name} IN ({}, {}, {})", k(rng), k(rng), k(rng)),
+        7 => format!("{name} NOT IN ({}, {})", k(rng), k(rng)),
+        8 => format!("{name} BETWEEN {} AND {}", k(rng), k(rng)),
+        9 => format!("{name} IS {}NULL", rng.pick(&["", "NOT "])),
+        10 => format!("{name} IS {}DISTINCT FROM {}", rng.pick(&["", "NOT "]), k(rng)),
+        _ if c.name == "s" => format!("{name} LIKE {}", rng.pick(&["'a%'", "'ab%'", "'a\\_%'", "'%'", "'ż%'", "'a'", "'_'"])),
+        _ => format!("{name} = {}", k(rng)),
+    }
+}
+
+/// Warunek z kolumnami z przedrostkiem `q` (`""`, `"x."`, `"y."`).
+fn pred(rng: &mut Rng, depth: u32, q: &str) -> String {
+    if depth == 0 || rng.below(3) == 0 {
+        return atom(rng, q);
+    }
+    match rng.below(4) {
+        0 => format!("({} AND {})", pred(rng, depth - 1, q), pred(rng, depth - 1, q)),
+        1 => format!("({} OR {})", pred(rng, depth - 1, q), pred(rng, depth - 1, q)),
+        2 => format!("NOT ({})", pred(rng, depth - 1, q)),
+        _ => format!("({} AND {} AND {})", atom(rng, q), atom(rng, q), pred(rng, depth - 1, q)),
+    }
+}
+
+/// Warunek na tabeli ze złożonym kluczem głównym `(x, y)`.
+fn pk_pred(rng: &mut Rng) -> String {
+    let atom = |rng: &mut Rng| match rng.below(3) {
+        0 => format!("x {} {}", rng.pick(&["=", "<", ">=", "<>"]), rng.pick(&["-3", "0", "2", "7", "2.5", "NULL"])),
+        1 => format!("y {} {}", rng.pick(&["=", "<", ">=", ">"]), rng.pick(&["''", "'a'", "'ab'", "'b'", "'c'", "'ż'", "'ba'"])),
+        _ => format!("z {} {}", rng.pick(&["=", "<", "IS NOT DISTINCT FROM"]), rng.pick(&["0", "1", "NULL"])),
+    };
+    match rng.below(3) {
+        0 => atom(rng),
+        1 => format!("{} AND {}", atom(rng), atom(rng)),
+        _ => format!("({} OR {}) AND {}", atom(rng), atom(rng), atom(rng)),
+    }
+}
+
+fn run(db: &Db, sql: &str) -> Result<Vec<String>, String> {
+    let rows = db.query(sql, &[]).map_err(code)?;
+    rows.map(|r| r.map(|r| r.values().iter().map(|v| v.to_string()).collect::<Vec<_>>().join("|")).map_err(code)).collect()
+}
+
+fn code(e: Error) -> String {
+    match e {
+        Error::Sql(e) => format!("{} {}", e.code, e.message),
+        e => e.to_string(),
+    }
+}
+
+fn row_values(rng: &mut Rng, id: usize) -> String {
+    let mut vals = vec![(id as i64 - 50).to_string()];
+    vals.extend(COLS.iter().map(|c| rng.pick(c.values).to_string()));
+    vals.join(", ")
+}
+
+/// Zapytanie w postaci ogólnej: `{T}` – tabela z wierszami, `{V}` – widok na niej, `{P}` – tabela ze złożonym kluczem.
+fn random_query(rng: &mut Rng) -> String {
+    let p = pred(rng, 2, "");
+    let px = pred(rng, 2, "x.");
+    let py = pred(rng, 1, "y.");
+    let p2 = pred(rng, 1, "");
+    let c = &COLS[rng.below(COLS.len())];
+    let c2 = if rng.below(2) == 0 { c } else { &COLS[rng.below(COLS.len())] };
+    let (a, b) = (c.name, c2.name);
+    let limit = 1 + rng.below(20);
+    match rng.below(18) {
+        0 => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY id"),
+        1 => format!("SELECT id FROM {{T}} WHERE {a} = {} AND {p} ORDER BY id", rng.pick(c.consts)),
+        2 => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY {a}, id LIMIT {limit}"),
+        3 => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY {a} DESC, id DESC LIMIT {limit}"),
+        4 if inexact(c) => format!("SELECT count(*), count(DISTINCT {a}), min({a}) = max({a}) FROM {{T}} WHERE {p}"),
+        4 => format!("SELECT count(*), min({a}), max({a}) FROM {{T}} WHERE {p}"),
+        5 => format!("SELECT min(id), count(*) FROM {{T}} WHERE {p} GROUP BY {a} ORDER BY 1"),
+        6 => format!("SELECT x.id, y.id FROM {{T}} x JOIN {{T}} y ON x.{a} = y.{b} WHERE {px} ORDER BY 1, 2 LIMIT 200"),
+        7 => {
+            let w = rng.pick(&["y.id IS NULL", "y.a > 0 OR y.a IS NULL", "x.a > 0", "y.s >= 'b'", "true", "NOT (y.u)", "coalesce(y.b, 0) = 0"]);
+            format!("SELECT x.id, y.id FROM {{T}} x LEFT JOIN {{T}} y ON x.{a} = y.{b} AND {py} WHERE {w} ORDER BY 1, 2 LIMIT 300")
+        }
+        8 => format!("SELECT x.id FROM {{T}} x WHERE EXISTS (SELECT 1 FROM {{T}} y WHERE y.{b} = x.{a} AND {py}) AND {px} ORDER BY 1"),
+        9 => format!("SELECT id FROM {{T}} WHERE {a} IN (SELECT {b} FROM {{T}} WHERE {p2}) AND {p} ORDER BY id"),
+        10 => format!("SELECT x.id, (SELECT count(*) FROM {{T}} y WHERE y.{b} = x.{a} AND {py}) FROM {{T}} x WHERE {px} ORDER BY 1"),
+        11 => format!("SELECT id FROM {{V}} WHERE {p} ORDER BY id"),
+        12 => format!("SELECT x, y, z FROM {{P}} WHERE {} ORDER BY x, y", pk_pred(rng)),
+        13 => format!("SELECT x, y FROM {{P}} WHERE {} ORDER BY x DESC, y DESC LIMIT {limit}", pk_pred(rng)),
+        14 if !inexact(c) => format!("SELECT {a} FROM {{T}} WHERE {p} UNION SELECT {a} FROM {{T}} WHERE {p2} ORDER BY 1"),
+        15 => format!("SELECT id, row_number() OVER (PARTITION BY {a} ORDER BY id) FROM {{T}} WHERE {p} ORDER BY id"),
+        16 => format!("WITH w AS (SELECT * FROM {{T}} WHERE {p}) SELECT id FROM w WHERE {p2} ORDER BY id"),
+        _ => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY id"),
+    }
+}
+
+#[test]
+fn random_queries_match_tables_without_indexes() {
+    let (rounds, seed) = rounds(2, 6);
+    let mut failures: Vec<String> = Vec::new();
+    for round in 0..rounds {
+        let mut rng = round_rng(seed, round);
+        let db = Db::memory().unwrap();
+        let cols: Vec<String> = COLS.iter().map(|c| format!("{} {}", c.name, c.ty)).collect();
+        db.execute(&format!("CREATE TABLE ti (id INT PRIMARY KEY, {})", cols.join(", ")), &[]).unwrap();
+        db.execute(&format!("CREATE TABLE tn (id INT, {})", cols.join(", ")), &[]).unwrap();
+        for ix in INDEXES {
+            if rng.below(4) != 0 {
+                db.execute(&ix.replace("{T}", "ti"), &[]).unwrap();
+            }
+        }
+        let n = 20 + rng.below(150);
+        for id in 0..n {
+            let v = row_values(&mut rng, id * 3);
+            for t in ["ti", "tn"] {
+                db.execute(&format!("INSERT INTO {t} VALUES ({v})"), &[]).unwrap();
+            }
+        }
+        for (t, v) in [("ti", "vi"), ("tn", "vn")] {
+            db.execute(&format!("CREATE VIEW {v} AS SELECT * FROM {t} WHERE a IS NOT NULL OR s > 'a'"), &[]).unwrap();
+        }
+        db.execute("CREATE TABLE pi (x INT, y TEXT, z INT, PRIMARY KEY (x, y))", &[]).unwrap();
+        db.execute("CREATE TABLE pn (x INT, y TEXT, z INT)", &[]).unwrap();
+        if rng.below(2) == 0 {
+            db.execute("CREATE INDEX ON pi (z)", &[]).unwrap();
+        }
+        for x in -3..8 {
+            for y in ["", "a", "ab", "b", "ba", "c", "żółw"] {
+                if rng.below(3) != 0 {
+                    let z = rng.pick(&["NULL", "0", "1", "2", "-5"]);
+                    for t in ["pi", "pn"] {
+                        db.execute(&format!("INSERT INTO {t} VALUES ({x}, '{y}', {z})"), &[]).unwrap();
+                    }
+                }
+            }
+        }
+        let mut next = n * 3;
+        for step in 0..400 {
+            if step % 10 == 9 {
+                // zmiana danych w obu tabelach (indeksy muszą nadążać)
+                let p = pred(&mut rng, 1, "");
+                let sql = match rng.below(3) {
+                    0 => {
+                        let c = &COLS[rng.below(COLS.len())];
+                        format!("UPDATE {{T}} SET {} = {} WHERE {p}", c.name, rng.pick(c.values))
+                    }
+                    1 => format!("DELETE FROM {{T}} WHERE {p}"),
+                    _ => {
+                        next += 1;
+                        format!("INSERT INTO {{T}} VALUES ({})", row_values(&mut rng, next))
+                    }
+                };
+                let a = db.execute(&sql.replace("{T}", "ti"), &[]).map_err(code);
+                let b = db.execute(&sql.replace("{T}", "tn"), &[]).map_err(code);
+                if a != b {
+                    failures.push(format!("round {round} step {step}: {sql}\n  indexed: {a:?}\n  plain:   {b:?}"));
+                }
+                continue;
+            }
+            let sql = random_query(&mut rng);
+            let on = |t: &str| sql.replace("{T}", t).replace("{V}", &t.replace('t', "v")).replace("{P}", &t.replace('t', "p"));
+            let indexed = run(&db, &on("ti"));
+            let again = run(&db, &on("ti")); // drugi raz z pamięci planów
+            let plain = run(&db, &on("tn"));
+            if indexed != plain || indexed != again {
+                let plan = run(&db, &format!("EXPLAIN {}", on("ti"))).map(|p| p.join(" / ")).unwrap_or_default();
+                failures.push(format!(
+                    "round {round} step {step}: {sql}\n  indexed: {indexed:?}\n  again:   {again:?}\n  plain:   {plain:?}\n  plan: {plan}"
+                ));
+            }
+        }
+        let all = |t: &str| run(&db, &format!("SELECT * FROM {t} ORDER BY id")).unwrap();
+        if all("ti") != all("tn") {
+            failures.push(format!("round {round}: table contents differ"));
+        }
+        db.check_integrity().unwrap();
+    }
+    assert!(failures.is_empty(), "{} differences, first:\n{}", failures.len(), failures[..failures.len().min(5)].join("\n"));
+}
+
+/// Zapis przez łańcuch 1–3 widoków z losowymi `CHECK OPTION` porównany z modelem reguł PostgreSQL: warunek widoku jest
+/// sprawdzany, gdy widok ma opcję albo leży pod widokiem z `CASCADED` (do widoku, do którego piszemy); liczy się wynik
+/// TRUE (NULL to naruszenie); błąd zgłasza najgłębszy naruszony widok, a instrukcja nie zmienia niczego.
+#[test]
+fn random_check_options_match_model() {
+    let (rounds, seed) = rounds(10, 40);
+    let conds = [
+        "a > 3", "a < 8", "b <> 2", "b IS NOT NULL", "s LIKE 'x%'", "a + b > 6", "coalesce(b, 0) < 5", "a IS NULL OR a > 1",
+        "s >= 'm'", "NOT (a = 5)", "b BETWEEN 1 AND 6",
+    ];
+    for round in 0..rounds {
+        let mut rng = round_rng(seed, round);
+        let real = Db::memory().unwrap();
+        let twin = Db::memory().unwrap();
+        for db in [&real, &twin] {
+            db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, s TEXT)", &[]).unwrap();
+        }
+        if rng.below(2) == 0 {
+            real.execute("CREATE INDEX ON t (a)", &[]).unwrap();
+        }
+        // (nazwa, warunek, opcja: 0 brak, 1 LOCAL, 2 CASCADED); v1 na tabeli, każdy następny na poprzednim
+        let mut views: Vec<(String, &str, usize)> = Vec::new();
+        for i in 0..1 + rng.below(3) {
+            let (cond, opt) = (rng.pick(&conds), rng.below(3));
+            let from = if i == 0 { "t".to_string() } else { format!("v{i}") };
+            let option = ["", " WITH LOCAL CHECK OPTION", " WITH CASCADED CHECK OPTION"][opt];
+            real.execute(&format!("CREATE VIEW v{} AS SELECT * FROM {from} WHERE {cond}{option}", i + 1), &[]).unwrap();
+            views.push((format!("v{}", i + 1), cond, opt));
+        }
+        let vals = |rng: &mut Rng| {
+            let a = rng.pick(&["NULL", "0", "2", "4", "5", "7", "9"]);
+            let b = rng.pick(&["NULL", "0", "1", "2", "5", "7"]);
+            let s = rng.pick(&["NULL", "'x1'", "'a'", "'mm'", "'xz'", "'z'"]);
+            format!("{a}, {b}, {s}")
+        };
+        let mut next = 0;
+        for _ in 0..30 {
+            next += 1;
+            let row = vals(&mut rng);
+            for db in [&real, &twin] {
+                db.execute(&format!("INSERT INTO t VALUES ({next}, {row})"), &[]).unwrap();
+            }
+        }
+        for step in 0..200 {
+            let n = 1 + rng.below(views.len()); // zapis do v{n}
+            let checked: Vec<usize> = (0..n).filter(|&i| views[i].2 != 0 || views[i + 1..n].iter().any(|v| v.2 == 2)).collect();
+            // instrukcja przez widok i jej odpowiednik na tabeli bliźniaczej (lista zmienionych wierszy)
+            let mut tx = twin.begin().unwrap();
+            let (stmt, direct) = if rng.below(2) == 0 {
+                let rows: Vec<String> = (0..1 + rng.below(3))
+                    .map(|_| {
+                        next += 1;
+                        format!("({next}, {})", vals(&mut rng))
+                    })
+                    .collect();
+                (format!("INSERT INTO v{n} VALUES {}", rows.join(", ")), format!("INSERT INTO t VALUES {} RETURNING id", rows.join(", ")))
+            } else {
+                let set = rng.pick(&["a = a + 1", "a = NULL", "b = b - 2", "s = 'q'", "a = 5, b = 3", "s = 'x' || s", "b = 7"]);
+                let p = rng.pick(&["id % 3 = 0", "id < 10", "true", "a = 4", "s IS NULL", "b > 1"]);
+                let conds: Vec<String> = views[..n].iter().map(|v| format!("({})", v.1)).collect();
+                let ids = format!("SELECT id FROM t WHERE {} AND ({p})", conds.join(" AND "));
+                let ids: Vec<String> = tx.query(&ids, &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect();
+                let ids = if ids.is_empty() { "NULL".to_string() } else { ids.join(", ") };
+                (format!("UPDATE v{n} SET {set} WHERE {p}"), format!("UPDATE t SET {set} WHERE id IN ({ids}) RETURNING id"))
+            };
+            let changed: Vec<String> = tx.query(&direct, &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect();
+            // dla każdego zmienionego wiersza: najgłębszy sprawdzany widok, którego warunek nie jest TRUE
+            let mut failing = Vec::new();
+            for id in &changed {
+                let first = checked.iter().find(|&&i| {
+                    let sql = format!("SELECT ({}) IS TRUE FROM t WHERE id = {id}", views[i].1);
+                    tx.query(&sql, &[]).unwrap().next().unwrap().unwrap()[0] != jadeite::Value::Boolean(true)
+                });
+                failing.extend(first.map(|&i| views[i].0.clone()));
+            }
+            if failing.is_empty() {
+                tx.commit().unwrap();
+            } else {
+                tx.rollback();
+            }
+            let got = real.execute(&stmt, &[]);
+            let ok = match (&got, failing.is_empty()) {
+                (Ok(_), true) => true,
+                (Err(Error::Sql(e)), false) => {
+                    e.code == "44000" && failing.iter().any(|v| e.message == format!("new row violates check option for view \"{v}\""))
+                }
+                _ => false,
+            };
+            let views_text: Vec<String> = views.iter().map(|v| format!("{} WHERE {} option {}", v.0, v.1, v.2)).collect();
+            assert!(ok, "round {round} step {step}: {stmt}\n  views: {views_text:?}\n  expected violations: {failing:?}\n  got: {:?}", got.map_err(code));
+            assert_eq!(run(&real, "SELECT * FROM t ORDER BY id"), run(&twin, "SELECT * FROM t ORDER BY id"), "round {round} step {step}: {stmt}");
+        }
+    }
+}

@@ -75,11 +75,8 @@ class JadeiteStatement implements Statement {
         if (words.isEmpty() || !RETURNABLE.contains(words.get(0)) || words.contains("returning")) {
             return sql;
         }
-        String body = sql.strip();
-        while (body.endsWith(";")) {
-            body = body.substring(0, body.length() - 1).strip();
-        }
-        return body + " RETURNING " + (columns.length == 0 ? "*" : String.join(", ", columns));
+        // przed końcowymi komentarzami i średnikami (za `-- ...` RETURNING trafiłby do komentarza)
+        return sql.substring(0, SqlText.codeEnd(sql)) + " RETURNING " + (columns.length == 0 ? "*" : String.join(", ", columns));
     }
 
     void closeResults() throws SQLException {

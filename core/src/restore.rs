@@ -254,7 +254,9 @@ fn replay(out: &dyn Storage, layout: &Layout, backup: &Header, segments: &[(Path
                 // nowa transakcja – czy cel jest przed nią?
                 let stop = match until {
                     Until::Latest => false,
-                    Until::Time(limit) => micros_time(t.time) > *limit,
+                    // w mikrosekundach: czas z ramki to dane z dysku, a `SystemTime` (na Windowsie lata 1601–30828)
+                    // mógłby go nie pomieścić
+                    Until::Time(limit) => t.time > system_micros(*limit),
                     Until::Commit(n) => t.number > *n,
                     Until::Point(name) => t.points.iter().any(|p| p == name),
                 };
@@ -269,7 +271,7 @@ fn replay(out: &dyn Storage, layout: &Layout, backup: &Header, segments: &[(Path
             }
             if t.number == cur + 1 {
                 applied += 1;
-                time = Some(micros_time(t.time));
+                time = micros_time(t.time);
             }
             cur = t.number;
             if matches!(until, Until::Commit(n) if *n == cur) {
@@ -305,17 +307,34 @@ fn gap(cur: u64, next: u64) -> Error {
     ))
 }
 
-fn micros_time(us: i64) -> SystemTime {
-    if us >= 0 {
-        UNIX_EPOCH + Duration::from_micros(us as u64)
-    } else {
-        UNIX_EPOCH - Duration::from_micros(us.unsigned_abs())
-    }
+/// Chwila z mikrosekund od 1970; `None`, gdy `SystemTime` tego systemu jej nie pomieści.
+fn micros_time(us: i64) -> Option<SystemTime> {
+    let d = Duration::from_micros(us.unsigned_abs());
+    if us >= 0 { UNIX_EPOCH.checked_add(d) } else { UNIX_EPOCH.checked_sub(d) }
 }
 
+/// Mikrosekundy od 1970 zaokrąglone w dół (także przed 1970), nasycone na granicach `i64`. Dzięki zaokrągleniu
+/// w dół `czas_ramki > system_micros(cel)` znaczy to samo co porównanie dokładnych chwil.
 fn system_micros(t: SystemTime) -> i64 {
     match t.duration_since(UNIX_EPOCH) {
         Ok(d) => i64::try_from(d.as_micros()).unwrap_or(i64::MAX),
-        Err(e) => -i64::try_from(e.duration().as_micros()).unwrap_or(i64::MAX),
+        Err(e) => i64::try_from(e.duration().as_nanos().div_ceil(1000)).map_or(i64::MIN, |us| -us),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_conversions_round_down_and_never_panic() {
+        for us in [i64::MIN, -1_000_001, -1, 0, 1, 1_765_000_000_000_000, i64::MAX] {
+            if let Some(t) = micros_time(us) {
+                assert_eq!(system_micros(t), us);
+            }
+        }
+        // chwila między mikrosekundami – w dół, także przed 1970
+        assert_eq!(system_micros(UNIX_EPOCH + Duration::from_nanos(1_500)), 1);
+        assert_eq!(system_micros(UNIX_EPOCH - Duration::from_nanos(1_500)), -2);
     }
 }

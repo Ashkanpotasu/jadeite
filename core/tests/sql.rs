@@ -4271,7 +4271,8 @@ fn views_like_postgres() {
     // zmiany nazw poprawiają widoki; nazwy kolumn widoku zostają
     run("ALTER TABLE t RENAME COLUMN a TO aa");
     run("ALTER TABLE t RENAME TO tt");
-    assert_eq!(definition("v"), "SELECT tt.id, tt.aa, tt.b FROM tt WHERE tt.b > 5");
+    // jak w PostgreSQL (`aa AS a`): tekst widoku nadal daje kolumnę o starej nazwie
+    assert_eq!(definition("v"), "SELECT tt.id, tt.aa AS a, tt.b FROM tt WHERE tt.b > 5");
     assert_eq!(show(&db, "SELECT a FROM v ORDER BY id"), "x; y");
     assert_eq!(show(&db, "SELECT * FROM j ORDER BY id"), "1|x|10|1|p; 2|y|20|1|q; 3|z|1|2|r");
     run("ALTER VIEW v RENAME TO v2");
@@ -4281,7 +4282,7 @@ fn views_like_postgres() {
     run("CREATE VIEW al AS SELECT q.letter FROM v2 AS q");
     run("ALTER VIEW v2 RENAME COLUMN letter TO l");
     run("ALTER VIEW v2 RENAME TO v");
-    assert_eq!(definition("al"), "SELECT q.l FROM v AS q");
+    assert_eq!(definition("al"), "SELECT q.l AS letter FROM v AS q");
     assert_eq!(show(&db, "SELECT * FROM al ORDER BY 1"), "x; y");
     assert_eq!(err("ALTER VIEW v RENAME COLUMN nope TO x").code, "42703");
     assert_eq!(err("ALTER VIEW v RENAME COLUMN l TO id").code, "42701");
@@ -4949,4 +4950,222 @@ fn random_refreshes_match_query() {
         }
     }
     db.check_integrity().unwrap();
+}
+
+/// Losowe zmiany nazw tabel, kolumn, widoków i kolumn widoków (także dziwne nazwy) nie zmieniają wyników widoków –
+/// ani przed ponownym otwarciem pliku, ani po nim (tekst widoku jest wtedy czytany i wiązany od nowa).
+#[test]
+fn random_renames_keep_views_working() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b TEXT)",
+        "CREATE TABLE t2 (id INT PRIMARY KEY, t1_id INT, c INT)",
+        "INSERT INTO t1 VALUES (1, 10, 'x'), (2, 20, 'y'), (3, NULL, 'x'), (4, 5, NULL)",
+        "INSERT INTO t2 VALUES (1, 1, 5), (2, 1, 7), (3, 2, 9), (4, 4, NULL)",
+    ]);
+    // {t1}, {t2} = tabele; {t1.a} = kolumna (nazwy z cudzysłowem, jeśli trzeba)
+    let templates = [
+        "SELECT * FROM {t1}",
+        "SELECT s.* FROM (SELECT * FROM {t1}) s",
+        "SELECT x.* FROM {t1} x WHERE x.{t1.id} > 1",
+        "SELECT {t1.a}, {t1.b} FROM {t1} ORDER BY {t1.a} NULLS FIRST LIMIT 3",
+        "SELECT {t1.a} AS {t1.b}, {t1.b} AS {t1.a} FROM {t1} ORDER BY {t1.b}",
+        "WITH w AS (SELECT {t1.a}, {t1.b} FROM {t1}) SELECT * FROM w WHERE {t1.a} > 0",
+        "SELECT {t1.a}, (SELECT max({t2.c}) FROM {t2} WHERE {t2.t1_id} = {t1}.{t1.id}) FROM {t1}",
+        "SELECT (SELECT {t2.c} FROM {t2} WHERE {t2.id} = 1), {t1.a}::text FROM {t1}",
+        "SELECT {t1.b}, count(*), sum({t1.a}) FROM {t1} GROUP BY {t1.b}",
+        "SELECT {t1.a} FROM {t1} UNION SELECT {t2.c} FROM {t2}",
+        "SELECT u.* FROM (SELECT {t1.a} FROM {t1} UNION ALL SELECT {t2.c} FROM {t2}) u",
+        "SELECT {t1.a}, row_number() OVER (PARTITION BY {t1.b} ORDER BY {t1.id}) FROM {t1}",
+        "SELECT {t1}.*, {t2.c} FROM {t1} JOIN {t2} ON {t2.t1_id} = {t1}.{t1.id}",
+        "SELECT {t1.a}, g FROM {t1}, generate_series(1, {t1}.{t1.id}) g",
+        "SELECT {t1.a} FROM {t1} WHERE EXISTS (SELECT 1 FROM {t2} WHERE {t2.t1_id} = {t1}.{t1.id})",
+        "SELECT CAST({t2.c} AS bigint), {t2.c} + 1 FROM {t2} LEFT JOIN {t1} ON {t1}.{t1.id} = {t2.t1_id}",
+        "WITH RECURSIVE r(n) AS (SELECT {t1.id} FROM {t1} WHERE {t1.id} = 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r",
+    ];
+    // nazwy logiczne → bieżące
+    let mut tables = vec![("t1".to_string(), vec!["id", "a", "b"]), ("t2".to_string(), vec!["id", "t1_id", "c"])];
+    let mut columns: Vec<Vec<String>> = tables.iter().map(|(_, c)| c.iter().map(|s| s.to_string()).collect()).collect();
+    let fill = |template: &str, tables: &[(String, Vec<&str>)], columns: &[Vec<String>]| {
+        let mut out = template.to_string();
+        for (i, (name, logical)) in tables.iter().enumerate() {
+            let t = format!("t{}", i + 1);
+            for (j, l) in logical.iter().enumerate() {
+                out = out.replace(&format!("{{{t}.{l}}}"), &quote(&columns[i][j]));
+            }
+            out = out.replace(&format!("{{{t}}}"), &quote(name));
+        }
+        out
+    };
+    fn quote(s: &str) -> String {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    }
+    let sorted = |db: &Db, view: &str| -> String {
+        let rows = db.query(&format!("SELECT * FROM {}", quote(view)), &[]).unwrap_or_else(|e| panic!("{view}: {e}"));
+        let mut rows: Vec<String> = rows.map(|r| r.unwrap().values().iter().map(|v| v.to_string()).collect::<Vec<_>>().join("|")).collect();
+        rows.sort();
+        rows.join("; ")
+    };
+    // widoki: (bieżąca nazwa, oczekiwany wynik)
+    let mut views: Vec<(String, String)> = Vec::new();
+    for (i, t) in templates.iter().enumerate() {
+        let name = format!("v{i}");
+        db.execute(&format!("CREATE VIEW {name} AS {}", fill(t, &tables, &columns)), &[]).unwrap_or_else(|e| panic!("{t}: {e}"));
+        let expected = sorted(&db, &name);
+        views.push((name, expected));
+    }
+    // widoki na widokach i widok zmaterializowany
+    for (name, sql) in [("w_over", "SELECT * FROM v2 WHERE id > 2"), ("w_over2", "SELECT * FROM w_over")] {
+        db.execute(&format!("CREATE VIEW {name} AS {sql}"), &[]).unwrap();
+        let expected = sorted(&db, name);
+        views.push((name.to_string(), expected));
+    }
+    db.execute("CREATE MATERIALIZED VIEW m AS SELECT * FROM v12", &[]).unwrap();
+    db.execute("CREATE VIEW over_m AS SELECT m.c FROM m", &[]).unwrap();
+    for name in ["m", "over_m"] {
+        let expected = sorted(&db, name);
+        views.push((name.to_string(), expected));
+    }
+    let bases = ["Mixed Case", "select", "a", "żółw", "q\"q", "order by", "x"];
+    let mut rng = Rng(0x7e57_ab1e);
+    let mut fresh = 0;
+    let mut next_name = |rng: &mut Rng| {
+        fresh += 1;
+        format!("{}{fresh}", bases[rng.below(bases.len() as u64) as usize])
+    };
+    for step in 0..120 {
+        let sql = match rng.below(9) {
+            0..=3 => {
+                let t = rng.below(2) as usize;
+                let c = rng.below(3) as usize;
+                let new = next_name(&mut rng);
+                let sql = format!("ALTER TABLE {} RENAME COLUMN {} TO {}", quote(&tables[t].0), quote(&columns[t][c]), quote(&new));
+                columns[t][c] = new;
+                sql
+            }
+            4 => {
+                let t = rng.below(2) as usize;
+                let new = next_name(&mut rng);
+                let sql = format!("ALTER TABLE {} RENAME TO {}", quote(&tables[t].0), quote(&new));
+                tables[t].0 = new;
+                sql
+            }
+            5 => {
+                let v = rng.below(views.len() as u64) as usize;
+                let new = next_name(&mut rng);
+                let kind = if v == views.len() - 2 { "MATERIALIZED VIEW" } else { "VIEW" };
+                let sql = format!("ALTER {kind} {} RENAME TO {}", quote(&views[v].0), quote(&new));
+                views[v].0 = new;
+                sql
+            }
+            6 => {
+                // kolumna zwykłego widoku (bez widoku zmaterializowanego – jego kolumn nie ma w information_schema)
+                let v = rng.below(views.len() as u64) as usize;
+                if v == views.len() - 2 {
+                    continue;
+                }
+                let names: Vec<String> = db
+                    .query("SELECT column_name FROM information_schema.columns WHERE table_name = $1 ORDER BY ordinal_position", &[Value::Text(views[v].0.clone())])
+                    .unwrap()
+                    .map(|r| r.unwrap()[0].to_string())
+                    .collect();
+                let old = &names[rng.below(names.len() as u64) as usize];
+                format!("ALTER VIEW {} RENAME COLUMN {} TO {}", quote(&views[v].0), quote(old), quote(&next_name(&mut rng)))
+            }
+            7 => {
+                let t = rng.below(2) as usize;
+                format!("ALTER TABLE {} ADD COLUMN {} INT DEFAULT 1", quote(&tables[t].0), quote(&next_name(&mut rng)))
+            }
+            _ => {
+                db.reopen();
+                db.check_integrity().unwrap();
+                continue;
+            }
+        };
+        db.execute(&sql, &[]).unwrap_or_else(|e| panic!("krok {step}: {sql}: {e}"));
+        for (name, expected) in &views {
+            assert_eq!(&sorted(&db, name), expected, "krok {step}: {sql}; widok {name}");
+        }
+    }
+    db.check_integrity().unwrap();
+    db.reopen();
+    for (name, expected) in &views {
+        assert_eq!(&sorted(&db, name), expected, "po ponownym otwarciu; widok {name}");
+    }
+}
+
+/// Zmiana nazwy kolumny pod widokiem zachowuje nazwy kolumn podzapytań i CTE (jak w PostgreSQL, który pokazuje
+/// wtedy `t.nowa AS stara`); kolumny z `JOIN ... USING` jeszcze nie da się przemianować.
+#[test]
+fn renaming_columns_under_views_keeps_output_names() {
+    let db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+        "CREATE TABLE u (id INT PRIMARY KEY, c INT)",
+        "INSERT INTO t VALUES (1, 10)",
+        "INSERT INTO u VALUES (1, 5)",
+        "CREATE VIEW sub AS SELECT s.a FROM (SELECT * FROM t) s ORDER BY a",
+        "CREATE VIEW cte AS WITH w AS (SELECT a, a::text FROM t) SELECT w.a FROM w",
+        "CREATE VIEW joined AS SELECT * FROM t JOIN u USING (id)",
+    ]);
+    db.execute("ALTER TABLE t RENAME COLUMN a TO amount", &[]).unwrap();
+    let definition = |v: &str| show(&db, &format!("SELECT view_definition FROM information_schema.views WHERE table_name = '{v}'"));
+    assert_eq!(definition("sub"), "SELECT s.a FROM (SELECT t.id, t.amount AS a FROM t) s ORDER BY a");
+    assert_eq!(definition("cte"), "WITH w AS (SELECT t.amount AS a, t.amount::text AS a FROM t) SELECT w.a FROM w");
+    assert_eq!(show(&db, "SELECT * FROM sub"), "10");
+    assert_eq!(show(&db, "SELECT * FROM cte"), "10");
+    let e = sql_error(db.execute("ALTER TABLE u RENAME COLUMN id TO uid", &[]));
+    assert_eq!((e.code, e.message.as_str()), ("0A000", "renaming column \"id\" is not supported yet: view \"joined\" uses it in JOIN ... USING"));
+    db.execute("ALTER TABLE u RENAME COLUMN c TO cc", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT * FROM joined"), "1|10|5");
+}
+
+/// Najgłębsze dozwolone wejścia mieszczą się na małym stosie. Biblioteka jest wołana z wątków JVM (zwykle 1 MiB
+/// stosu, a część zajmują już ramki Javy), a przepełnienie stosu kończy cały proces – także JVM. W release 512 KiB
+/// (najgłębsze z tych zapytań potrzebuje ~360 KiB); debug ma kilka razy większe ramki.
+#[test]
+fn deepest_inputs_fit_on_a_small_stack() {
+    let stack = if cfg!(debug_assertions) { 8 << 20 } else { 512 << 10 };
+    let nest = |n: usize, open: &str, inner: &str, close: &str| format!("{}{inner}{}", open.repeat(n), close.repeat(n));
+    let deep = nest(999, "[", "{\"a\": 1}", "]"); // głębokość 1000 = MAX_DEPTH
+    let mut queries = vec![
+        "CREATE TABLE j (v jsonb, w json)".to_string(),
+        "CREATE INDEX ON j USING gin (v)".to_string(),
+        "CREATE INDEX ON j USING gin (v jsonb_path_ops)".to_string(),
+        format!("INSERT INTO j VALUES ('{deep}', '{deep}')"),
+        "SELECT v::text, w::text, v = v, v @> v, v <@ v, jsonb_set(v, '{0}', '1')::text, (v || v)::text, jsonb_pretty(v), \
+         w -> 0, v #> '{0,0}', jsonb_strip_nulls(v), jsonb_typeof(v) FROM j"
+            .to_string(),
+        "SELECT v FROM j ORDER BY v".to_string(),
+        "SELECT jsonb_agg(v)::text FROM j".to_string(),
+        "SELECT to_jsonb(v)::text FROM j".to_string(),
+        "UPDATE j SET v = jsonb_set(v, '{0}', '2') RETURNING v::text".to_string(),
+        format!("SELECT '{deep}'::jsonb = '{deep}'::jsonb, '{deep}'::json -> 0"),
+        format!("SELECT {}", nest(99, "(", "1", ")")),
+        format!("SELECT {}", nest(99, "lower(", "'a'", ")")),
+        format!("SELECT {}", nest(99, "coalesce(", "1", ", 1)")),
+        format!("SELECT {}", nest(49, "CASE WHEN true THEN ", "1", " END")),
+        format!("SELECT {}", nest(11, "(SELECT ", "1", ")")),
+        format!("SELECT 1 FROM j t0{}", (1..99).map(|i| format!(" JOIN j t{i} ON true")).collect::<String>()),
+        format!("SELECT q, 'a'::tsvector @@ q FROM (SELECT '{}'::tsquery AS q) s", nest(199, "a & (", "a", ")")),
+    ];
+    queries.push("DELETE FROM j".to_string());
+    let db = Db::memory().unwrap();
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn_scoped(s, || {
+                for sql in &queries {
+                    if !sql.starts_with("SELECT") && !sql.contains("RETURNING") {
+                        db.execute(sql, &[]).unwrap_or_else(|e| panic!("{}…: {e}", &sql[..sql.len().min(60)]));
+                        continue;
+                    }
+                    let rows = db.query(sql, &[]).and_then(|r| r.collect::<Result<Vec<_>, _>>());
+                    let rows = rows.unwrap_or_else(|e| panic!("{}…: {e}", &sql[..sql.len().min(60)]));
+                    // tekst wyniku też (sterownik JDBC wysyła jsonb jako tekst)
+                    rows.iter().for_each(|r| r.values().iter().for_each(|v| drop(v.to_string())));
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    });
 }

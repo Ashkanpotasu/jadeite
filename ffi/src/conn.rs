@@ -147,9 +147,10 @@ impl Conn {
         self.db.clone()
     }
 
-    /// Czy trwa transakcja (jest pisarz, snapshot albo błąd czekający na rollback).
+    /// Czy trwa transakcja (jest pisarz, snapshot, savepoint albo błąd czekający na rollback). Savepoint sprzed
+    /// pisarza w READ COMMITTED blokuje zmianę izolacji: w SERIALIZABLE każdy savepoint musi mieć odpowiednik w rdzeniu.
     pub fn in_transaction(&self) -> bool {
-        self.writer.is_some() || self.reader.is_some() || self.failed
+        self.writer.is_some() || self.reader.is_some() || self.failed || !self.savepoints.is_empty()
     }
 
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Outcome, Error> {
@@ -188,6 +189,16 @@ impl Conn {
                 return Err(sql_error("25P01", format!("{what} can only be used in transaction blocks")));
             }
             self.open_block();
+            // SERIALIZABLE: pisarz od pierwszej instrukcji, także od SAVEPOINT. Savepoint sprzed pisarza nie ma
+            // odpowiednika w rdzeniu, więc powrót do niego porzuciłby pisarza razem z blokadą – a transakcja
+            // czytałaby dalej stan zmieniony w międzyczasie przez innych (zgubiona aktualizacja).
+            if matches!(command, SavepointCommand::Create(_))
+                && self.writer.is_none()
+                && self.isolation == Isolation::Serializable
+                && !self.read_only
+            {
+                self.begin(None)?;
+            }
             self.savepoint_command(command)?;
             return Ok(Outcome::Count(0));
         }

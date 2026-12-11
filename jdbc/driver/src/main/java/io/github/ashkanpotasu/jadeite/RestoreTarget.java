@@ -23,10 +23,20 @@ public final class RestoreTarget {
         return new RestoreTarget(0, 0, null);
     }
 
-    /** Stan po ostatniej transakcji zatwierdzonej nie później niż {@code time} (dokładność do mikrosekundy). */
+    /**
+     * Stan po ostatniej transakcji zatwierdzonej nie później niż {@code time} (dokładność do mikrosekundy).
+     *
+     * @throws IllegalArgumentException gdy chwila nie mieści się w mikrosekundach od 1970 w zakresie {@code long}
+     *     (około ±292 tysięcy lat)
+     */
     public static RestoreTarget time(Instant time) {
         Objects.requireNonNull(time, "time");
-        long micros = Math.addExact(Math.multiplyExact(time.getEpochSecond(), 1_000_000L), time.getNano() / 1000);
+        long micros;
+        try {
+            micros = Math.addExact(Math.multiplyExact(time.getEpochSecond(), 1_000_000L), time.getNano() / 1000);
+        } catch (ArithmeticException e) {
+            throw new IllegalArgumentException("restore target time out of range: " + time, e);
+        }
         return new RestoreTarget(1, micros, null);
     }
 

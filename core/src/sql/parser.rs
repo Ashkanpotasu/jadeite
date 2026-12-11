@@ -1692,7 +1692,8 @@ impl<'a> Parser<'a> {
             let mut n = 0;
             let items = p.comma_list(|p| {
                 n += 1;
-                Ok(SelectItem::Expr { expr: p.expr()?, alias: Some(format!("column{n}")) })
+                let expr = p.expr()?;
+                Ok(SelectItem::Expr { expr, alias: Some(format!("column{n}")), end: p.toks[p.i - 1].end })
             })?;
             p.expect_op(")")?;
             Ok(Select { items, ..Select::default() })
@@ -2028,8 +2029,9 @@ impl<'a> Parser<'a> {
             return Ok(SelectItem::All { table, pos });
         }
         let expr = self.expr()?;
+        let end = self.toks[self.i - 1].end;
         let alias = self.alias(NOT_BARE_ALIAS)?;
-        Ok(SelectItem::Expr { expr, alias })
+        Ok(SelectItem::Expr { expr, alias, end })
     }
 
     fn order_item(&mut self) -> Result<OrderItem> {

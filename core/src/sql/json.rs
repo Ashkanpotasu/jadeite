@@ -317,13 +317,102 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// Wartość JSON od bieżącego miejsca. Iteracyjnie, z jawnym stosem otwartych kontenerów: zagnieżdżenie
+    /// (do [`MAX_DEPTH`]) nie zużywa stosu wątku wołającego – przy wywołaniu z Javy to stos wątku JVM, a jego
+    /// przepełnienie kończy cały proces. Kolejność sprawdzeń (i komunikaty) jak w zwykłym parserze zstępującym.
     fn value(&mut self) -> Result<Spanned> {
+        let mut open: Vec<OpenNode> = Vec::new();
+        'value: loop {
+            self.ws();
+            let start = self.i;
+            let Some(&c) = self.b.get(self.i) else { return Err(ended()) };
+            let mut done = match c {
+                b'[' | b'{' => {
+                    self.enter()?;
+                    self.i += 1;
+                    self.ws();
+                    let close = if c == b'[' { b']' } else { b'}' };
+                    if self.b.get(self.i) == Some(&close) {
+                        self.i += 1;
+                        self.depth -= 1;
+                        let node = if c == b'[' { PNode::Array(Vec::new()) } else { PNode::Object(Vec::new()) };
+                        Spanned { start, end: self.i, node }
+                    } else {
+                        open.push(match c {
+                            b'[' => OpenNode::Array { start, items: Vec::new() },
+                            _ => OpenNode::Object { start, pairs: Vec::new(), key: self.key()? },
+                        });
+                        continue 'value;
+                    }
+                }
+                _ => {
+                    let node = self.scalar(c, start)?;
+                    Spanned { start, end: self.i, node }
+                }
+            };
+            // gotowa wartość trafia do kontenera nad nią; zamknięty kontener sam staje się gotową wartością
+            loop {
+                let Some(top) = open.pop() else { return Ok(done) };
+                done = match top {
+                    OpenNode::Array { start, mut items } => {
+                        items.push(done);
+                        self.ws();
+                        match self.b.get(self.i) {
+                            Some(b',') => {
+                                self.i += 1;
+                                open.push(OpenNode::Array { start, items });
+                                continue 'value;
+                            }
+                            Some(b']') => self.i += 1,
+                            None => return Err(ended()),
+                            Some(_) => return Err(self.expected("\",\" or \"]\"")),
+                        }
+                        self.depth -= 1;
+                        Spanned { start, end: self.i, node: PNode::Array(items) }
+                    }
+                    OpenNode::Object { start, mut pairs, key } => {
+                        pairs.push((key, done));
+                        self.ws();
+                        match self.b.get(self.i) {
+                            Some(b',') => {
+                                self.i += 1;
+                                let key = self.key()?;
+                                open.push(OpenNode::Object { start, pairs, key });
+                                continue 'value;
+                            }
+                            Some(b'}') => self.i += 1,
+                            None => return Err(ended()),
+                            Some(_) => return Err(self.expected("\",\" or \"}\"")),
+                        }
+                        self.depth -= 1;
+                        Spanned { start, end: self.i, node: PNode::Object(pairs) }
+                    }
+                };
+            }
+        }
+    }
+
+    /// Klucz obiektu razem z dwukropkiem za nim.
+    fn key(&mut self) -> Result<String> {
         self.ws();
-        let start = self.i;
-        let Some(&c) = self.b.get(self.i) else { return Err(ended()) };
-        let node = match c {
-            b'{' => self.object()?,
-            b'[' => self.array()?,
+        match self.b.get(self.i) {
+            Some(b'"') => {}
+            None => return Err(ended()),
+            Some(_) => return Err(self.expected("string")),
+        }
+        let key = self.string()?;
+        self.ws();
+        match self.b.get(self.i) {
+            Some(b':') => self.i += 1,
+            None => return Err(ended()),
+            Some(_) => return Err(self.expected("\":\"")),
+        }
+        Ok(key)
+    }
+
+    #[inline(never)]
+    fn scalar(&mut self, c: u8, start: usize) -> Result<PNode> {
+        Ok(match c {
             b'"' => PNode::String(self.string()?),
             b'-' | b'0'..=b'9' => {
                 self.number()?;
@@ -343,10 +432,17 @@ impl Parser<'_> {
                 self.i += word.len();
                 node
             }
-        };
-        Ok(Spanned { start, end: self.i, node })
+        })
     }
 
+    /// `Expected <what>, but found "<token>".` w bieżącym miejscu.
+    #[cold]
+    #[inline(never)]
+    fn expected(&self, what: &str) -> Error {
+        invalid(format!("Expected {what}, but found \"{}\".", self.token(self.i)))
+    }
+
+    #[inline(never)]
     fn number(&mut self) -> Result<()> {
         let digits = |b: &[u8], mut i: usize| {
             while matches!(b.get(i), Some(b'0'..=b'9')) {
@@ -385,6 +481,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     fn string(&mut self) -> Result<String> {
         self.i += 1; // otwierający cudzysłów
         let mut out = String::new();
@@ -459,92 +556,84 @@ impl Parser<'_> {
         }
     }
 
-    fn array(&mut self) -> Result<PNode> {
-        self.enter()?;
-        self.i += 1;
-        let mut items = Vec::new();
-        self.ws();
-        if self.b.get(self.i) == Some(&b']') {
-            self.i += 1;
-        } else {
-            loop {
-                items.push(self.value()?);
-                self.ws();
-                match self.b.get(self.i) {
-                    Some(b',') => self.i += 1,
-                    Some(b']') => {
-                        self.i += 1;
-                        break;
-                    }
-                    None => return Err(ended()),
-                    Some(_) => {
-                        return Err(invalid(format!("Expected \",\" or \"]\", but found \"{}\".", self.token(self.i))));
-                    }
-                }
-            }
-        }
-        self.depth -= 1;
-        Ok(PNode::Array(items))
-    }
+}
 
-    fn object(&mut self) -> Result<PNode> {
-        self.enter()?;
-        self.i += 1;
-        let mut pairs = Vec::new();
-        self.ws();
-        if self.b.get(self.i) == Some(&b'}') {
-            self.i += 1;
-        } else {
-            loop {
-                self.ws();
-                match self.b.get(self.i) {
-                    Some(b'"') => {}
-                    None => return Err(ended()),
-                    Some(_) => return Err(invalid(format!("Expected string, but found \"{}\".", self.token(self.i)))),
-                }
-                let key = self.string()?;
-                self.ws();
-                match self.b.get(self.i) {
-                    Some(b':') => self.i += 1,
-                    None => return Err(ended()),
-                    Some(_) => return Err(invalid(format!("Expected \":\", but found \"{}\".", self.token(self.i)))),
-                }
-                pairs.push((key, self.value()?));
-                self.ws();
-                match self.b.get(self.i) {
-                    Some(b',') => self.i += 1,
-                    Some(b'}') => {
-                        self.i += 1;
-                        break;
-                    }
-                    None => return Err(ended()),
-                    Some(_) => {
-                        return Err(invalid(format!("Expected \",\" or \"}}\", but found \"{}\".", self.token(self.i))));
-                    }
-                }
-            }
-        }
-        self.depth -= 1;
-        Ok(PNode::Object(pairs))
-    }
+/// Otwarty kontener w iteracyjnym parserze ([`Parser::value`]).
+enum OpenNode {
+    Array { start: usize, items: Vec<Spanned> },
+    /// `key` – klucz wartości, która jest właśnie parsowana.
+    Object { start: usize, pairs: Vec<(String, Spanned)>, key: String },
 }
 
 fn no_nul(s: String) -> Result<String> {
     if s.contains('\0') { Err(nul_escape()) } else { Ok(s) }
 }
 
-/// Sparsowany tekst → drzewo `jsonb` (liczby jako `NUMERIC`, bez `\u0000`).
-fn tree(text: &str, n: Spanned) -> Result<Tree> {
-    Ok(match n.node {
+/// Sparsowany tekst → drzewo `jsonb` (liczby jako `NUMERIC`, bez `\u0000`). Iteracyjnie, jak [`Parser::value`].
+fn tree(text: &str, root: Spanned) -> Result<Tree> {
+    /// Kontener w budowie: pozostałe elementy, gotowe drzewa i (w obiekcie) klucz bieżącego elementu.
+    enum Open {
+        Array(std::vec::IntoIter<Spanned>, Vec<Tree>),
+        Object(std::vec::IntoIter<(String, Spanned)>, Vec<(String, Tree)>, String),
+    }
+    let mut open: Vec<Open> = Vec::new();
+    let mut next = root;
+    loop {
+        // w dół: kontenery się otwierają, aż trafi się wartość prosta albo pusty kontener
+        let mut ready = loop {
+            match next.node {
+                PNode::Array(items) => {
+                    let n = items.len();
+                    let mut it = items.into_iter();
+                    let Some(first) = it.next() else { break Tree::Array(Vec::new()) };
+                    open.push(Open::Array(it, Vec::with_capacity(n)));
+                    next = first;
+                }
+                PNode::Object(pairs) => {
+                    let n = pairs.len();
+                    let mut it = pairs.into_iter();
+                    let Some((k, v)) = it.next() else { break Tree::object(Vec::new()) };
+                    open.push(Open::Object(it, Vec::with_capacity(n), no_nul(k)?));
+                    next = v;
+                }
+                node => break scalar_tree(&text[next.start..next.end], node)?,
+            }
+        };
+        // w górę: gotowe drzewo do rodzica, potem jego następny element (w dół) albo zamknięcie
+        loop {
+            let Some(top) = open.pop() else { return Ok(ready) };
+            ready = match top {
+                Open::Array(mut it, mut out) => {
+                    out.push(ready);
+                    if let Some(item) = it.next() {
+                        open.push(Open::Array(it, out));
+                        next = item;
+                        break;
+                    }
+                    Tree::Array(out)
+                }
+                Open::Object(mut it, mut out, key) => {
+                    out.push((key, ready));
+                    if let Some((k, v)) = it.next() {
+                        open.push(Open::Object(it, out, no_nul(k)?));
+                        next = v;
+                        break;
+                    }
+                    Tree::object(out)
+                }
+            };
+        }
+    }
+}
+
+#[inline(never)]
+fn scalar_tree(text: &str, node: PNode) -> Result<Tree> {
+    Ok(match node {
         PNode::Null => Tree::Null,
         PNode::Bool(b) => Tree::Bool(b),
-        PNode::Number => Tree::Number(text[n.start..n.end].parse()?),
+        PNode::Number => Tree::Number(text.parse()?),
         PNode::String(s) => Tree::String(no_nul(s)?),
-        PNode::Array(items) => Tree::Array(items.into_iter().map(|i| tree(text, i)).collect::<Result<_>>()?),
-        PNode::Object(pairs) => {
-            let pairs = pairs.into_iter().map(|(k, v)| Ok((no_nul(k)?, tree(text, v)?))).collect::<Result<_>>()?;
-            Tree::object(pairs)
-        }
+        PNode::Array(_) | PNode::Object(_) => unreachable!("kontenery obsługuje tree"),
     })
 }
 
@@ -785,14 +874,58 @@ impl<'a> Node<'a> {
         }
     }
 
+    /// Wartość jako drzewo do zmian. Iteracyjnie, z jawnym stosem (jak [`Parser::value`]): głębokość dokumentu
+    /// nie zużywa stosu wątku wołającego.
     pub fn to_tree(self) -> Tree {
-        match self.kind() {
-            Kind::Null => Tree::Null,
-            Kind::Bool(b) => Tree::Bool(b),
-            Kind::Number(n) => Tree::Number(number(n)),
-            Kind::String(s) => Tree::String(s.to_string()),
-            Kind::Array(a) => Tree::Array(a.iter().map(Node::to_tree).collect()),
-            Kind::Object(o) => Tree::Object((0..o.n).map(|i| (o.key(i).to_string(), o.value(i).to_tree())).collect()),
+        /// Kontener w budowie: numer bieżącego elementu i gotowe drzewa poprzednich.
+        enum Open<'a> {
+            Array(Array<'a>, usize, Vec<Tree>),
+            Object(Object<'a>, usize, Vec<(String, Tree)>),
+        }
+        let mut open: Vec<Open> = Vec::new();
+        let mut next = self;
+        loop {
+            let mut ready = match next.kind() {
+                Kind::Null => Tree::Null,
+                Kind::Bool(b) => Tree::Bool(b),
+                Kind::Number(n) => Tree::Number(number(n)),
+                Kind::String(s) => Tree::String(s.to_string()),
+                Kind::Array(a) if a.n > 0 => {
+                    open.push(Open::Array(a, 0, Vec::with_capacity(a.n)));
+                    next = a.get(0);
+                    continue;
+                }
+                Kind::Array(_) => Tree::Array(Vec::new()),
+                Kind::Object(o) if o.n > 0 => {
+                    open.push(Open::Object(o, 0, Vec::with_capacity(o.n)));
+                    next = o.value(0);
+                    continue;
+                }
+                Kind::Object(_) => Tree::Object(Vec::new()),
+            };
+            loop {
+                let Some(top) = open.pop() else { return ready };
+                ready = match top {
+                    Open::Array(a, i, mut out) => {
+                        out.push(ready);
+                        if i + 1 < a.n {
+                            next = a.get(i + 1);
+                            open.push(Open::Array(a, i + 1, out));
+                            break;
+                        }
+                        Tree::Array(out)
+                    }
+                    Open::Object(o, i, mut out) => {
+                        out.push((o.key(i).to_string(), ready));
+                        if i + 1 < o.n {
+                            next = o.value(i + 1);
+                            open.push(Open::Object(o, i + 1, out));
+                            break;
+                        }
+                        Tree::Object(out)
+                    }
+                };
+            }
         }
     }
 

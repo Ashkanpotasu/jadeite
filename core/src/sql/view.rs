@@ -49,6 +49,8 @@ struct ColumnRef {
     pos: Option<usize>,
     /// Miejsce nazwy tabeli przed kropką (`t.a`).
     qualifier: Option<usize>,
+    /// Kolumna w `JOIN ... USING (...)`.
+    in_using: bool,
     /// Nazwa tabeli do dopisania przed kolumnę (odwołanie bez nazwy tabeli, w tym samym zapytaniu).
     qualify: Option<String>,
 }
@@ -64,6 +66,8 @@ pub struct Recorder {
     refs: RefCell<Vec<ColumnRef>>,
     /// `*` albo `t.*`: miejsce i rozwinięcie.
     stars: RefCell<Vec<(usize, String)>>,
+    /// Elementy listy SELECT bez aliasu nazwane od kolumny: (miejsce nazwy kolumny, koniec elementu).
+    items: RefCell<Vec<(usize, usize)>>,
 }
 
 impl Recorder {
@@ -92,8 +96,16 @@ impl Recorder {
         let Some(relation) = self.find(t) else { return };
         let qualify = (qualifier.is_none() && same_level && !self.in_using.get() && !t.visible.is_empty()).then(|| t.visible.to_string());
         let column = t.table.columns[column].name.clone();
-        let r = ColumnRef { relation, column, pos: Some(name.pos), qualifier: qualifier.map(|q| q.pos), qualify };
+        let in_using = self.in_using.get();
+        let r = ColumnRef { relation, column, pos: Some(name.pos), qualifier: qualifier.map(|q| q.pos), qualify, in_using };
         self.refs.borrow_mut().push(r);
+    }
+
+    /// Element listy SELECT bez aliasu, który bierze nazwę od kolumny w miejscu `name` i kończy się w `end`.
+    pub fn item(&self, name: usize, end: usize) {
+        if self.active() {
+            self.items.borrow_mut().push((name, end));
+        }
     }
 
     /// `*` (albo `t.*`) w miejscu `pos`: kolumny `(tabela, numer kolumny)` albo scalone przez USING (`None`).
@@ -108,7 +120,7 @@ impl Recorder {
                     items.push(format!("{}.{}", quote_ident(t.visible), quote_ident(name)));
                     if let Some(relation) = self.find(t) {
                         let column = t.table.columns[*i].name.clone();
-                        self.refs.borrow_mut().push(ColumnRef { relation, column, pos: None, qualifier: None, qualify: None });
+                        self.refs.borrow_mut().push(ColumnRef { relation, column, pos: None, qualifier: None, qualify: None, in_using: false });
                     }
                 }
                 _ => items.push(quote_ident(name)),
@@ -437,7 +449,16 @@ pub fn before_rename(w: &mut WriteView, env: Env, relation: &str, column: Option
             Some(old) => {
                 for c in rec.refs.borrow().iter() {
                     if let (Some(pos), true) = (c.pos, relations[c.relation].name == relation && c.column == old) {
+                        if c.in_using {
+                            // PostgreSQL dopisuje wtedy listę aliasów kolumn tabeli; my jeszcze nie
+                            let msg = format!("renaming column \"{old}\" is not supported yet: view \"{}\" uses it in JOIN ... USING", v.name);
+                            return Err(sql_err("0A000", msg));
+                        }
                         edits.push((pos, tokens[token_at(&tokens, pos)?].end, quote_ident(new)));
+                        // element listy SELECT nazwany od tej kolumny zachowuje nazwę (jak w PostgreSQL: `t.nowa AS stara`)
+                        if let Some(&(_, end)) = rec.items.borrow().iter().find(|(p, _)| *p == pos) {
+                            edits.push((end, end, format!(" AS {}", quote_ident(old))));
+                        }
                     }
                 }
             }
