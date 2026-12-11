@@ -6,8 +6,8 @@
 use std::ops::Bound as Range;
 
 use super::ast::*;
-use super::catalog::{self, Check, Column, ForeignKey, Index, IndexExpr, Part, Table};
-use super::exec::{Env, add_index_entry, bind_checks, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
+use super::catalog::{self, Check, Column, ForeignKey, Index, IndexExpr, Part, Table, View};
+use super::exec::{ColumnInfo, Env, add_index_entry, bind_checks, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
 use super::plan::output_name;
 use super::expr::{Binder, Bound, ScopeTable, Session, eval, eval_bool};
 use super::foreign::{key_of, missing_parent, parent_exists};
@@ -248,6 +248,7 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
 fn add_foreign_key(w: &mut WriteView, t: &mut Table, name: Option<&Name>, reserved: &[&str], r: &References) -> Result<()> {
     let columns = key_columns(&t.columns, &r.columns, "foreign key constraint")?;
     let parent = if r.table.text == t.name { Some(t.clone()) } else { catalog::load(&mut *w, &r.table.text)? };
+    let parent = parent.filter(|p| p.materialized.is_none());
     let Some(parent) = parent else {
         if catalog::load_view(&mut *w, &r.table.text)?.is_some() {
             return Err(sql_err_at("42809", format!("referenced relation \"{}\" is not a table", r.table.text), r.table.pos));
@@ -311,6 +312,9 @@ pub fn drop_tables(w: &mut WriteView, names: &[Name], if_exists: bool, cascade: 
             }
             return Err(sql_err_at("42P01", format!("table \"{}\" does not exist", n.text), n.pos));
         };
+        if t.materialized.is_some() {
+            return Err(view::not_a(n, "table").with_hint("Use DROP MATERIALIZED VIEW to remove a materialized view."));
+        }
         let going: Vec<String> = names.iter().map(|n| n.text.clone()).collect();
         view::before_drop(w, &t.name, None, cascade, &going)?;
         for mut other in catalog::load_all(w)? {
@@ -344,6 +348,9 @@ pub fn truncate(w: &mut WriteView, env: Env, names: &[Name], restart: bool, casc
             }
             return Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", n.text), n.pos));
         };
+        if t.materialized.is_some() {
+            return Err(view::not_a(n, "table"));
+        }
         if !tables.iter().any(|x| x.name == t.name) {
             tables.push(t);
         }
@@ -389,8 +396,8 @@ pub fn alter_table(w: &mut WriteView, env: Env, name: &Name, if_exists: bool, ac
         if catalog::load_view(&mut *w, &name.text)?.is_some() {
             // jak w PostgreSQL ALTER TABLE zmienia też nazwy widoku i jego kolumn
             return match actions {
-                [Alter::RenameTable(new)] => view::alter_view(w, env, name, if_exists, (None, new)),
-                [Alter::RenameColumn(old, new)] => view::alter_view(w, env, name, if_exists, (Some(old), new)),
+                [Alter::RenameTable(new)] => view::alter_view(w, env, name, if_exists, (None, new), None),
+                [Alter::RenameColumn(old, new)] => view::alter_view(w, env, name, if_exists, (Some(old), new), None),
                 _ => Err(view::not_a(name, "table")),
             };
         }
@@ -399,7 +406,25 @@ pub fn alter_table(w: &mut WriteView, env: Env, name: &Name, if_exists: bool, ac
             false => Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos)),
         };
     };
+    if t.materialized.is_some() {
+        return match actions {
+            [a @ (Alter::RenameTable(_) | Alter::RenameColumn(..))] => alter_matview(w, env, &mut t, a),
+            _ => Err(view::not_a(name, "table")),
+        };
+    }
     actions.iter().try_for_each(|a| alter(w, env, &mut t, a))
+}
+
+/// Zmiana nazwy widoku zmaterializowanego albo jego kolumny: tabela jak zwykła, potem wpis widoku.
+pub(super) fn alter_matview(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<()> {
+    let v = catalog::load_view(&mut *w, &t.name)?.filter(|v| v.materialized);
+    let v = v.ok_or_else(|| Error::Corruption(format!("materialized view \"{}\" has no query", t.name)))?;
+    alter(w, env, t, action)?;
+    // `before_rename` poprawia tylko widoki zależne; zapytanie tego widoku nie czyta jego samego, więc tekst zostaje
+    catalog::drop_view(w, &v.name)?;
+    let columns = v.columns.iter().zip(&t.columns).map(|(c, n)| ColumnInfo { name: n.name.clone(), data_type: c.data_type }).collect();
+    let renamed = View::new(t.name.clone(), v.text, columns, v.deps, None, true).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
+    catalog::save_view(w, &renamed)
 }
 
 fn column(t: &Table, n: &Name) -> Result<usize> {

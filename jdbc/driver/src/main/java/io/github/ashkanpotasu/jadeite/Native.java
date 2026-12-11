@@ -32,7 +32,7 @@ import java.util.Locale;
 @SuppressWarnings("restricted") // FFM: ładowanie biblioteki i wywołania natywne – cel tej klasy
 final class Native {
     /** Wersja protokołu – musi być równa {@code PROTOCOL} w {@code ffi/src/lib.rs}. */
-    static final int PROTOCOL = 9;
+    static final int PROTOCOL = 10;
 
     private static final ValueLayout.OfLong U64 = ValueLayout.JAVA_LONG;
     private static final ValueLayout.OfLong SIZE = ValueLayout.JAVA_LONG; // size_t na 64-bitowych systemach
@@ -74,7 +74,7 @@ final class Native {
         FREE = linker.downcallHandle(find(lib, "jd_free"), FunctionDescriptor.ofVoid(PTR, SIZE));
         OPEN = handle(linker, lib, "jd_open", PTR, SIZE, PTR, SIZE);
         CLOSE = handle(linker, lib, "jd_close", U64);
-        EXECUTE = handle(linker, lib, "jd_execute", U64, PTR, SIZE, PTR, SIZE, U32);
+        EXECUTE = handle(linker, lib, "jd_execute", U64, PTR, SIZE, PTR, SIZE, U32, U32);
         FETCH = handle(linker, lib, "jd_fetch", U64, U32);
         CURSOR_CLOSE = handle(linker, lib, "jd_cursor_close", U64);
         DESCRIBE = handle(linker, lib, "jd_describe", U64, PTR, SIZE);
@@ -215,12 +215,15 @@ final class Native {
         }
     }
 
-    /** Wykonuje instrukcję; odpowiedź czyta {@link Result#read}. */
-    static Wire.Reader execute(long conn, String sql, byte[] params, int fetch) throws SQLException {
+    /** Flaga {@code jd_execute}: zapytanie {@code DatabaseMetaData} (widoki zmaterializowane w {@code information_schema}). */
+    static final int CATALOG = 1;
+
+    /** Wykonuje instrukcję; odpowiedź czyta {@link Result#read}. {@code flags}: {@link #CATALOG}. */
+    static Wire.Reader execute(long conn, String sql, byte[] params, int fetch, int flags) throws SQLException {
         try (Arena a = Arena.ofConfined()) {
             byte[] s = utf8(sql);
             MemorySegment len = a.allocate(SIZE);
-            MemorySegment r = (MemorySegment) EXECUTE.invokeExact(conn, bytes(a, s), (long) s.length, bytes(a, params), (long) params.length, fetch, len);
+            MemorySegment r = (MemorySegment) EXECUTE.invokeExact(conn, bytes(a, s), (long) s.length, bytes(a, params), (long) params.length, fetch, flags, len);
             return reply(r, len);
         } catch (SQLException | RuntimeException | Error e) {
             throw e;

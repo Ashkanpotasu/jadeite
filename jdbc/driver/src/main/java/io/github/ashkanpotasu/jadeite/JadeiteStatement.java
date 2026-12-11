@@ -24,6 +24,8 @@ class JadeiteStatement implements Statement {
     private JadeiteResultSet generatedKeys;
     private int maxRows;
     private int fetchSize;
+    /** Zapytanie {@link JadeiteDatabaseMetaData} (flaga {@link Native#CATALOG}). */
+    boolean catalog;
     private int queryTimeout;
     private boolean closeOnCompletion;
     private final List<String> batch = new ArrayList<>();
@@ -48,7 +50,7 @@ class JadeiteStatement implements Statement {
         closeResults();
         String text = returning == null ? sql : withReturning(sql, returning);
         boolean keysOnly = returning != null && !text.equals(sql);
-        Wire.Reader r = Native.execute(conn.handle(), text, params, fetchSize > 0 ? fetchSize : DEFAULT_FETCH);
+        Wire.Reader r = Native.execute(conn.handle(), text, params, fetchSize > 0 ? fetchSize : DEFAULT_FETCH, catalog ? Native.CATALOG : 0);
         if (r.readByte() == 0) {
             updateCount = r.readLong();
             return false;

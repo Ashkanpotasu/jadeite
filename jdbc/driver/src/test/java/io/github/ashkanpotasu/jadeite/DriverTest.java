@@ -108,7 +108,8 @@ class DriverTest {
                     "CREATE TABLE book (id BIGINT, part INT, author_id BIGINT REFERENCES \"Author\" ON DELETE CASCADE,"
                     + " price NUMERIC(10,2), at TIMESTAMPTZ(3), PRIMARY KEY (id, part))",
                     "CREATE TABLE note_x (n TEXT)", "CREATE TABLE note1 (n TEXT)",
-                    "CREATE VIEW cheap_book AS SELECT id, price FROM book WHERE price < 10");
+                    "CREATE VIEW cheap_book AS SELECT id, price FROM book WHERE price < 10",
+                    "CREATE MATERIALIZED VIEW book_count AS SELECT count(*) AS n FROM book");
             DatabaseMetaData m = c.getMetaData();
             assertEquals("Jadeite", m.getDatabaseProductName());
             // wersja z pom-a (filtrowany version.properties), nie wpisana na sztywno
@@ -119,11 +120,19 @@ class DriverTest {
             assertEquals(m.getDatabaseMajorVersion(), m.getDriverMajorVersion());
             assertEquals(m.getDatabaseMinorVersion(), m.getDriverMinorVersion());
             assertTrue(m.storesLowerCaseIdentifiers());
-            // najpierw tabele, potem widoki (kolejność z JDBC: typ, schemat, nazwa)
-            assertEquals(List.of("public|Author|TABLE", "public|book|TABLE", "public|note1|TABLE", "public|note_x|TABLE",
-                    "public|cheap_book|VIEW"),
+            // kolejność z JDBC: typ, schemat, nazwa (jak w pgjdbc widoki zmaterializowane mają własny typ)
+            assertEquals(List.of("public|book_count|MATERIALIZED VIEW", "public|Author|TABLE", "public|book|TABLE",
+                    "public|note1|TABLE", "public|note_x|TABLE", "public|cheap_book|VIEW"),
                     rows(m.getTables(null, null, "%", null), "TABLE_SCHEM", "TABLE_NAME", "TABLE_TYPE"));
-            assertEquals(List.of("TABLE", "VIEW"), rows(m.getTableTypes(), "TABLE_TYPE"));
+            assertEquals(List.of("MATERIALIZED VIEW", "TABLE", "VIEW"), rows(m.getTableTypes(), "TABLE_TYPE"));
+            assertEquals(List.of("book_count"), rows(m.getTables(null, null, "%", new String[] {"MATERIALIZED VIEW"}), "TABLE_NAME"));
+            assertEquals(List.of("n|-5"), rows(m.getColumns(null, null, "book_count", null), "COLUMN_NAME", "DATA_TYPE"));
+            // zwykłe zapytanie do information_schema – jak w PostgreSQL bez widoków zmaterializowanych
+            try (Statement s = c.createStatement();
+                    ResultSet rs = s.executeQuery("SELECT count(*) FROM information_schema.tables WHERE table_name = 'book_count'")) {
+                assertTrue(rs.next());
+                assertEquals(0, rs.getInt(1));
+            }
             assertEquals(List.of("id|-5", "price|2"), rows(m.getColumns(null, null, "cheap_book", null), "COLUMN_NAME", "DATA_TYPE"));
             // „_” we wzorcu to dowolny znak, „\_” – podkreślnik
             assertEquals(List.of("note_x"), rows(m.getTables(null, "public", "note\\_%", new String[] {"TABLE"}), "TABLE_NAME"));

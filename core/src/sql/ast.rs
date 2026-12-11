@@ -155,9 +155,14 @@ pub enum Statement {
     DropTable { names: Vec<Name>, if_exists: bool, cascade: bool },
     /// `CREATE [OR REPLACE] VIEW nazwa [(kolumny)] AS zapytanie [WITH ... CHECK OPTION]`; `text` = tekst zapytania.
     CreateView { name: Name, or_replace: bool, columns: Vec<Name>, query: Box<Select>, text: String, check: Option<CheckOption> },
-    DropView { names: Vec<Name>, if_exists: bool, cascade: bool },
-    /// `ALTER VIEW ... RENAME [COLUMN] ...` – tylko `Alter::RenameTable` i `Alter::RenameColumn`.
-    AlterView { name: Name, if_exists: bool, action: Alter },
+    /// `CREATE MATERIALIZED VIEW nazwa [(kolumny)] AS zapytanie [WITH [NO] DATA]`; `data` = `WITH DATA`.
+    CreateMatView { name: Name, if_not_exists: bool, columns: Vec<Name>, query: Box<Select>, text: String, data: bool },
+    /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] nazwa [WITH [NO] DATA]`.
+    RefreshMatView { name: Name, concurrently: bool, data: bool },
+    /// `DROP [MATERIALIZED] VIEW`.
+    DropView { names: Vec<Name>, if_exists: bool, cascade: bool, materialized: bool },
+    /// `ALTER [MATERIALIZED] VIEW ... RENAME [COLUMN] ...` – tylko `Alter::RenameTable` i `Alter::RenameColumn`.
+    AlterView { name: Name, if_exists: bool, action: Alter, materialized: bool },
     AlterTable { name: Name, if_exists: bool, actions: Vec<Alter> },
     AlterSequence { name: Name, if_exists: bool, increment: Option<i64>, restart: Option<Option<i64>> },
     Insert(Insert),

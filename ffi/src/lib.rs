@@ -22,7 +22,10 @@ use conn::{Conn, Cursor, Isolation, Outcome, Settings};
 use wire::{In, Out, sql_error};
 
 /// Wersja protokołu między tą biblioteką a `Native.java`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 9;
+pub const PROTOCOL: u32 = 10;
+
+/// Flaga `jd_execute`: zapytanie o metadane (protokół 10).
+const CATALOG: u32 = 1;
 
 /// Gdy porcja wierszy przekroczy tyle bajtów, wysyłamy ją wcześniej (duże wartości).
 const BATCH_BYTES: usize = 1 << 20;
@@ -191,6 +194,7 @@ pub unsafe extern "C" fn jd_close(conn: u64, out_len: *mut usize) -> *mut u8 {
 
 /// Wykonuje instrukcję. `params` = `[n u32][wartości]`. Odpowiedź: `[0][liczba wierszy u64]`
 /// albo `[1][uchwyt wyniku u64, 0 = cały w odpowiedzi][n u32][kolumny][pierwsza porcja wierszy]`.
+/// `flags`: bit [`CATALOG`] = zapytanie `DatabaseMetaData` (widoki zmaterializowane widoczne w `information_schema`).
 ///
 /// # Safety
 /// Wskaźniki z długościami opisują bufory ważne przez czas wywołania; `out_len` wskazuje `size_t`.
@@ -202,6 +206,7 @@ pub unsafe extern "C" fn jd_execute(
     params: *const u8,
     params_len: usize,
     fetch: u32,
+    flags: u32,
     out_len: *mut usize,
 ) -> *mut u8 {
     reply(out_len, |out| {
@@ -209,7 +214,10 @@ pub unsafe extern "C" fn jd_execute(
         let sql = unsafe { text(sql, sql_len)? };
         let params = In::new(unsafe { bytes(params, params_len) }).values()?;
         let c = self::conn(conn)?;
-        let outcome = lock(&c).execute(sql, &params)?;
+        let outcome = match flags & CATALOG != 0 {
+            true => jadeite::catalog_scope(|| lock(&c).execute(sql, &params))?,
+            false => lock(&c).execute(sql, &params)?,
+        };
         match outcome {
             Outcome::Count(n) => {
                 out.u8(0);
@@ -527,8 +535,12 @@ mod tests {
     }
 
     fn execute(conn: u64, sql: &str, params: &[u8], fetch: u32) -> Result<Vec<u8>, String> {
+        execute_with(conn, sql, params, fetch, 0)
+    }
+
+    fn execute_with(conn: u64, sql: &str, params: &[u8], fetch: u32, flags: u32) -> Result<Vec<u8>, String> {
         // SAFETY: bufory żyją do końca wywołania
-        call(|len| unsafe { jd_execute(conn, sql.as_ptr(), sql.len(), params.as_ptr(), params.len(), fetch, len) })
+        call(|len| unsafe { jd_execute(conn, sql.as_ptr(), sql.len(), params.as_ptr(), params.len(), fetch, flags, len) })
     }
 
     const NO_PARAMS: &[u8] = &[0, 0, 0, 0];
@@ -560,13 +572,20 @@ mod tests {
         assert_eq!(execute(c, "SELECT $1", &[1, 0, 0, 0, 99], 10), Err("08P01".into()));
         assert_eq!(execute(c, "SELECT $1", &[1, 0, 0, 0], 10), Err("08P01".into()));
         let bad = [0xff, 0xfe];
-        assert_eq!(call(|len| unsafe { jd_execute(c, bad.as_ptr(), 2, NO_PARAMS.as_ptr(), 4, 10, len) }), Err("08P01".into()));
+        assert_eq!(call(|len| unsafe { jd_execute(c, bad.as_ptr(), 2, NO_PARAMS.as_ptr(), 4, 10, 0, len) }), Err("08P01".into()));
         assert_eq!(call(|len| unsafe { jd_set(c, 9, 9, len) }), Err("08P01".into()));
         assert_eq!(call(|len| unsafe { jd_set(c, 3, 7, len) }), Err("08P01".into()));
         // uchwyt połączenia użyty jako wynik i odwrotnie
         assert_eq!(call(|len| unsafe { jd_fetch(c, 10, len) }), Err("24000".into()));
         assert_eq!(execute(cursor, "SELECT 1", NO_PARAMS, 10), Err("08003".into()));
         assert_eq!(call(|len| unsafe { jd_indexes(cursor, len) }), Err("08003".into()));
+        // flaga katalogu: widoki zmaterializowane w `information_schema` (tylko w tym wywołaniu)
+        execute(c, "CREATE MATERIALIZED VIEW m AS SELECT 1 AS x", NO_PARAMS, 10).unwrap();
+        let types = "SELECT table_type FROM information_schema.tables";
+        let has = |reply: Vec<u8>| reply.windows(17).any(|w| w == b"MATERIALIZED VIEW");
+        assert!(has(execute_with(c, types, NO_PARAMS, 10, CATALOG).unwrap()));
+        assert!(!has(execute(c, types, NO_PARAMS, 10).unwrap()));
+        execute(c, "DROP MATERIALIZED VIEW m", NO_PARAMS, 10).unwrap();
         // [n = 1]["t"]["t_pkey"][unikalny][główny][brak warunku][1 część][kolumna]["id"]
         let ix = call(|len| unsafe { jd_indexes(c, len) }).unwrap();
         assert_eq!(&ix[..4], &[1, 0, 0, 0]);

@@ -75,6 +75,8 @@
         </update>
         <delete tableName="person"><where>full_name = 'Olek'</where></delete>
         <createView viewName="city_list">SELECT id, city FROM address WHERE city IS NOT NULL</createView>
+        <sql>CREATE MATERIALIZED VIEW city_count AS SELECT city, count(*) AS n FROM address GROUP BY city</sql>
+        <sql>CREATE MATERIALIZED VIEW constant AS SELECT 1 AS x</sql>
     </changeSet>
 
     <changeSet id="4-preconditions" author="test">

@@ -4356,7 +4356,6 @@ fn view_definitions_like_postgres() {
     assert_eq!(code("CREATE VIEW c AS SELECT * FROM t FOR UPDATE"), "0A000");
     assert_eq!(code("CREATE VIEW c AS SELECT DISTINCT a FROM t WITH CHECK OPTION"), "0A000");
     assert_eq!(code("CREATE TEMP VIEW c AS SELECT 1"), "0A000");
-    assert_eq!(code("CREATE MATERIALIZED VIEW c AS SELECT 1"), "0A000");
     assert_eq!(code("CREATE OR REPLACE FUNCTION f() RETURNS int AS 'x'"), "0A000");
     assert_eq!(code("CREATE VIEW c AS SELECT 'english'::regconfig"), "0A000");
     // literał bez typu to tekst; nazwy kolumn z cudzysłowem; WITH, UNION, GROUP BY, okna, podzapytania
@@ -4753,4 +4752,201 @@ fn missing_function_and_operator_hints() {
     // bez podpowiedzi tam, gdzie PostgreSQL jej nie daje
     let e = sql_error(db.query("SELECT 1 FROM nope", &[]).map(|_| 0));
     assert_eq!((e.code, e.hint), ("42P01", None));
+}
+
+#[test]
+fn materialized_views_like_postgres() {
+    let mut db = TempDb::new();
+    let run = |db: &TempDb, sql: &str| db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let fails = |db: &TempDb, sql: &str, code: &str, message: &str, hint: Option<&str>| {
+        let e = sql_error(db.execute(sql, &[]));
+        assert_eq!((e.code, e.message.as_str(), e.hint.as_deref()), (code, message, hint), "{sql}");
+    };
+    let select_fails = |db: &TempDb, sql: &str| match db.query(sql, &[]).and_then(|r| r.collect::<Result<Vec<_>, _>>()) {
+        Err(Error::Sql(e)) => *e,
+        other => panic!("{sql}: expected an error, got {other:?}"),
+    };
+    run(&db, "CREATE TABLE t (id INT PRIMARY KEY, g TEXT, n INT)");
+    run(&db, "INSERT INTO t VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 5)");
+    run(&db, "CREATE MATERIALIZED VIEW m AS SELECT g, sum(n) AS total, count(*) FROM t GROUP BY g");
+    assert_eq!(show(&db, "SELECT * FROM m ORDER BY g"), "a|30|2; b|5|1");
+    // dane są kopią: zmiana tabeli nie zmienia widoku do REFRESH
+    run(&db, "INSERT INTO t VALUES (4, 'c', 1)");
+    assert_eq!(show(&db, "SELECT count(*) FROM m"), "2");
+    run(&db, "REFRESH MATERIALIZED VIEW m");
+    assert_eq!(show(&db, "SELECT g, total FROM m ORDER BY g"), "a|30; b|5; c|1");
+    assert_eq!(show(&db, "SELECT m.total + 1 FROM m JOIN t ON t.g = m.g WHERE t.id = 4"), "2");
+
+    // WITH NO DATA: nie wolno czytać do pierwszego REFRESH
+    run(&db, "CREATE MATERIALIZED VIEW IF NOT EXISTS empty (x, y) AS SELECT id, g FROM t WITH NO DATA");
+    run(&db, "CREATE MATERIALIZED VIEW IF NOT EXISTS empty AS SELECT 1"); // już jest – bez błędu
+    let e = select_fails(&db, "SELECT * FROM empty");
+    assert_eq!((e.code, e.message.as_str()), ("55000", "materialized view \"empty\" has not been populated"));
+    assert_eq!(e.hint.as_deref(), Some("Use the REFRESH MATERIALIZED VIEW command."));
+    run(&db, "CREATE VIEW over_empty AS SELECT x FROM empty"); // widok na niewypełnionym wolno utworzyć
+    let concurrently = "CONCURRENTLY cannot be used when the materialized view is not populated";
+    fails(&db, "REFRESH MATERIALIZED VIEW CONCURRENTLY empty", "0A000", concurrently, None);
+    run(&db, "REFRESH MATERIALIZED VIEW empty WITH DATA");
+    assert_eq!(show(&db, "SELECT * FROM over_empty ORDER BY x"), "1; 2; 3; 4");
+    run(&db, "REFRESH MATERIALIZED VIEW empty WITH NO DATA");
+    assert_eq!(select_fails(&db, "SELECT * FROM over_empty").code, "55000");
+    run(&db, "REFRESH MATERIALIZED VIEW empty");
+
+    // CONCURRENTLY: reguły PostgreSQL
+    fails(&db, "REFRESH MATERIALIZED VIEW CONCURRENTLY m WITH NO DATA", "42601", "CONCURRENTLY and WITH NO DATA options cannot be used together", None);
+    let hint = Some("Create a unique index with no WHERE clause on one or more columns of the materialized view.");
+    fails(&db, "REFRESH MATERIALIZED VIEW CONCURRENTLY m", "55000", "cannot refresh materialized view \"public.m\" concurrently", hint);
+    run(&db, "CREATE UNIQUE INDEX m_g_part ON m (g) WHERE total > 0");
+    run(&db, "CREATE UNIQUE INDEX m_lower ON m (lower(g))");
+    fails(&db, "REFRESH MATERIALIZED VIEW CONCURRENTLY m", "55000", "cannot refresh materialized view \"public.m\" concurrently", hint);
+    run(&db, "CREATE UNIQUE INDEX m_g ON m (g)");
+    run(&db, "UPDATE t SET n = 100 WHERE id = 3");
+    run(&db, "REFRESH MATERIALIZED VIEW CONCURRENTLY m");
+    assert_eq!(show(&db, "SELECT total FROM m WHERE g = 'b'"), "100");
+    assert!(show(&db, "EXPLAIN SELECT total FROM m WHERE g = 'b'").contains("m_g"));
+    // powtórzone wiersze; indeks unikalny pilnuje danych także przy zwykłym REFRESH
+    run(&db, "CREATE MATERIALIZED VIEW dup AS SELECT g FROM t");
+    run(&db, "CREATE UNIQUE INDEX dup_g ON dup (g) WHERE g = 'zzz'");
+    let e = sql_error(db.execute("REFRESH MATERIALIZED VIEW CONCURRENTLY dup", &[]));
+    assert_eq!(e.code, "21000");
+    assert_eq!(e.message, "new data for materialized view \"dup\" contains duplicate rows without any null columns");
+    assert_eq!(e.detail.as_deref(), Some("Row: (a)"));
+    run(&db, "DROP INDEX dup_g");
+    assert_eq!(sql_error(db.execute("CREATE UNIQUE INDEX dup_g ON dup (g)", &[])).code, "23505");
+    run(&db, "DROP MATERIALIZED VIEW dup");
+
+    // zmiany danych i DDL tabel
+    fails(&db, "INSERT INTO m VALUES ('x', 1, 1)", "42809", "cannot change materialized view \"m\"", None);
+    fails(&db, "UPDATE m SET total = 0", "42809", "cannot change materialized view \"m\"", None);
+    fails(&db, "DELETE FROM m", "42809", "cannot change materialized view \"m\"", None);
+    fails(&db, "TRUNCATE m", "42809", "\"m\" is not a table", None);
+    fails(&db, "ALTER TABLE m ADD COLUMN z INT", "42809", "\"m\" is not a table", None);
+    fails(&db, "DROP TABLE m", "42809", "\"m\" is not a table", Some("Use DROP MATERIALIZED VIEW to remove a materialized view."));
+    fails(&db, "DROP VIEW m", "42809", "\"m\" is not a view", Some("Use DROP MATERIALIZED VIEW to remove a materialized view."));
+    fails(&db, "DROP MATERIALIZED VIEW over_empty", "42809", "\"over_empty\" is not a materialized view", Some("Use DROP VIEW to remove a view."));
+    fails(&db, "DROP MATERIALIZED VIEW t", "42809", "\"t\" is not a materialized view", Some("Use DROP TABLE to remove a table."));
+    fails(&db, "DROP MATERIALIZED VIEW nope", "42P01", "materialized view \"nope\" does not exist", None);
+    run(&db, "DROP MATERIALIZED VIEW IF EXISTS nope");
+    fails(&db, "REFRESH MATERIALIZED VIEW t", "42809", "\"t\" is not a materialized view", None);
+    fails(&db, "REFRESH MATERIALIZED VIEW over_empty", "42809", "\"over_empty\" is not a materialized view", None);
+    fails(&db, "REFRESH MATERIALIZED VIEW nope", "42P01", "relation \"nope\" does not exist", None);
+    fails(&db, "ALTER VIEW m RENAME TO m2", "42809", "\"m\" is not a view", None);
+    fails(&db, "ALTER MATERIALIZED VIEW over_empty RENAME TO x", "42809", "\"over_empty\" is not a materialized view", None);
+    fails(&db, "CREATE TABLE child (g TEXT REFERENCES m (g))", "42809", "referenced relation \"m\" is not a table", None);
+    fails(&db, "CREATE MATERIALIZED VIEW m AS SELECT 1", "42P07", "relation \"m\" already exists", None);
+    fails(&db, "CREATE MATERIALIZED VIEW c (a, b) AS SELECT 1", "42601", "too many column names were specified", None);
+    assert_eq!(code(&db, "CREATE OR REPLACE MATERIALIZED VIEW x AS SELECT 1"), "42601");
+    assert_eq!(code(&db, "CREATE MATERIALIZED VIEW x WITH (fillfactor = 70) AS SELECT 1"), "0A000");
+    assert_eq!(code(&db, "CREATE MATERIALIZED VIEW x AS SELECT $1::int"), "0A000");
+    // przez widok na widoku zmaterializowanym też nie
+    run(&db, "CREATE VIEW over_m AS SELECT g, total FROM m");
+    let e = sql_error(db.execute("UPDATE over_m SET total = 1", &[]));
+    assert_eq!((e.code, e.detail.as_deref()), ("0A000", Some("Views that do not select from a single table or view are not automatically updatable.")));
+
+    // zależności jak w PostgreSQL
+    let e = sql_error(db.execute("DROP TABLE t", &[]));
+    assert_eq!(e.code, "2BP01");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("materialized view empty depends on table t\nmaterialized view m depends on table t\nview over_m depends on materialized view m\nview over_empty depends on materialized view empty")
+    );
+    let e = sql_error(db.execute("ALTER TABLE t ALTER COLUMN n TYPE BIGINT", &[]));
+    assert_eq!(e.detail.as_deref(), Some("rule _RETURN on materialized view m depends on column \"n\""));
+    // zmiana nazwy: tabela pod spodem, sam widok i jego kolumna
+    run(&db, "ALTER TABLE t RENAME COLUMN g TO grp");
+    run(&db, "ALTER MATERIALIZED VIEW m RENAME TO sums");
+    run(&db, "ALTER MATERIALIZED VIEW sums RENAME COLUMN total TO sum_n");
+    run(&db, "ALTER TABLE sums RENAME COLUMN count TO cnt");
+    run(&db, "ALTER MATERIALIZED VIEW IF EXISTS nope RENAME TO x");
+    assert_eq!(show(&db, "SELECT * FROM over_m ORDER BY g"), "a|30; b|100; c|1");
+    run(&db, "INSERT INTO t VALUES (5, 'a', 1)");
+    run(&db, "REFRESH MATERIALIZED VIEW CONCURRENTLY sums");
+    assert_eq!(show(&db, "SELECT g, sum_n, cnt FROM sums ORDER BY g"), "a|31|3; b|100|1; c|1|1");
+    db.check_integrity().unwrap();
+
+    // information_schema jak w PostgreSQL: bez widoków zmaterializowanych
+    let names = "SELECT table_name FROM information_schema.tables ORDER BY 1";
+    assert_eq!(show(&db, names), "over_empty; over_m; t");
+    assert_eq!(show(&db, "SELECT count(*) FROM information_schema.columns WHERE table_name = 'sums'"), "0");
+    assert_eq!(show(&db, "SELECT table_name FROM information_schema.views ORDER BY 1"), "over_empty; over_m");
+    assert_eq!(show(&db, "SELECT count(*) FROM information_schema.view_table_usage"), "0");
+    // … poza trybem katalogu sterownika JDBC
+    let catalog = jadeite::catalog_scope(|| show(&db, "SELECT table_name, table_type FROM information_schema.tables WHERE table_name IN ('sums', 't') ORDER BY 1"));
+    assert_eq!(catalog, "sums|MATERIALIZED VIEW; t|BASE TABLE");
+    let columns = jadeite::catalog_scope(|| show(&db, "SELECT column_name, data_type, is_updatable FROM information_schema.columns WHERE table_name = 'sums'"));
+    assert_eq!(columns, "g|text|NO; sum_n|bigint|NO; cnt|bigint|NO");
+
+    // trwałość i rollback
+    db.reopen();
+    assert_eq!(show(&db, "SELECT g, sum_n FROM sums ORDER BY g"), "a|31; b|100; c|1");
+    assert_eq!(show(&db, "SELECT count(*) FROM empty"), "4");
+    let mut tx = db.begin().unwrap();
+    tx.execute("REFRESH MATERIALIZED VIEW empty WITH NO DATA", &[]).unwrap();
+    tx.execute("DROP MATERIALIZED VIEW sums CASCADE", &[]).unwrap();
+    drop(tx);
+    assert_eq!(show(&db, "SELECT count(*) FROM empty"), "4");
+    assert_eq!(show(&db, "SELECT count(*) FROM over_m"), "3");
+    // CASCADE z tabeli usuwa widoki zmaterializowane razem z ich danymi i indeksami
+    run(&db, "DROP TABLE t CASCADE");
+    assert_eq!(show(&db, "SELECT count(*) FROM information_schema.tables"), "0");
+    assert_eq!(code(&db, "SELECT * FROM sums"), "42P01");
+    run(&db, "CREATE TABLE sums (x INT)"); // nazwa i indeksy zwolnione
+    run(&db, "CREATE INDEX m_g ON sums (x)");
+    db.check_integrity().unwrap();
+    db.reopen();
+    db.check_integrity().unwrap();
+}
+
+/// Losowe zmiany tabeli i odświeżenia: widok zmaterializowany (także czytany przez swoje indeksy) zawsze
+/// równy swojemu zapytaniu z chwili ostatniego REFRESH.
+#[test]
+fn random_refreshes_match_query() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, g INT, n INT)",
+        "CREATE MATERIALIZED VIEW m AS SELECT g, count(*) AS c, sum(n) AS s FROM t GROUP BY g",
+        "CREATE UNIQUE INDEX m_g ON m (g)",
+        "CREATE INDEX m_c ON m (c)",
+        "CREATE MATERIALIZED VIEW big AS SELECT id, n FROM t WHERE n > 50 WITH NO DATA",
+        "CREATE INDEX big_n ON big (n)",
+    ]);
+    let query = "SELECT g, count(*) AS c, sum(n) AS s FROM t GROUP BY g ORDER BY g";
+    let mut rng = Rng(0x0dd_ba11);
+    let (mut expected, mut big) = (show(&db, query), None::<String>);
+    for step in 0..400 {
+        let id = rng.below(60);
+        let sql = match rng.below(10) {
+            0..=3 => format!("INSERT INTO t VALUES ({id}, {}, {})", rng.below(8), rng.below(100)),
+            4 | 5 => format!("UPDATE t SET n = {}, g = {} WHERE id = {id}", rng.below(100), rng.below(8)),
+            6 => format!("DELETE FROM t WHERE id = {id}"),
+            7 => {
+                expected = show(&db, query);
+                let concurrently = if rng.below(2) == 0 { "CONCURRENTLY " } else { "" };
+                format!("REFRESH MATERIALIZED VIEW {concurrently}m")
+            }
+            8 => {
+                let data = rng.below(3) != 0;
+                big = data.then(|| show(&db, "SELECT id, n FROM t WHERE n > 50 ORDER BY id"));
+                format!("REFRESH MATERIALIZED VIEW big WITH {}DATA", if data { "" } else { "NO " })
+            }
+            _ => {
+                db.reopen();
+                continue;
+            }
+        };
+        let outcome = code(&db, &sql);
+        assert!(outcome == "ok" || (outcome == "23505" && sql.starts_with("INSERT")), "{sql}: {outcome}");
+        assert_eq!(show(&db, "SELECT * FROM m ORDER BY g"), expected, "krok {step}");
+        let g = rng.below(8);
+        let by_index: String = show(&db, &format!("SELECT * FROM m WHERE g = {g}"));
+        let all = show(&db, &format!("SELECT * FROM m WHERE g + 0 = {g}"));
+        assert_eq!(by_index, all, "krok {step}");
+        match &big {
+            Some(rows) => {
+                assert_eq!(&show(&db, "SELECT * FROM big ORDER BY id"), rows, "krok {step}");
+                assert_eq!(show(&db, "SELECT count(*) FROM big WHERE n > 75"), show(&db, "SELECT count(*) FROM big WHERE n + 0 > 75"));
+            }
+            None => assert_eq!(code(&db, "SELECT * FROM big"), "55000"),
+        }
+    }
+    db.check_integrity().unwrap();
 }

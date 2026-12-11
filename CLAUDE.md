@@ -196,8 +196,8 @@ czas i awarie – jak TigerBeetle).
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 12. **Wersja 0.2.0** (decyzja właściciela, grudzień 2026: luki, na które trafi każdy przenoszący testy z H2, po kolei, osobne commity):
-   ✅ baza w pamięci (`Db::memory`, `jdbc:jadeite:mem:`), ✅ savepointy, ✅ `TRUNCATE`, widoki (✅ zwykłe, ✅ zapis przez widoki;
-   zmaterializowane w toku). Tablice (zmiana formatu) – w 0.3.0.
+   ✅ baza w pamięci (`Db::memory`, `jdbc:jadeite:mem:`), ✅ savepointy, ✅ `TRUNCATE`, widoki (✅ zwykłe, ✅ zapis przez widoki,
+   ✅ zmaterializowane). Tablice (zmiana formatu) – w 0.3.0.
 
 ## Stan obecny (fazy 1–8, 9a–9e; wydanie 0.1.0 w Maven Central)
 
@@ -251,6 +251,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/exec.rs` | INSERT/UPDATE/DELETE z indeksami i RETURNING, `Rows`, `Row` |
 | `src/sql/ddl.rs` | CREATE/ALTER/DROP; `rebuild` przepisuje tabelę do nowych drzew |
 | `src/sql/view.rs` | Widoki (0.2.0): `Recorder` (relacje, kolumny i gwiazdki zebrane przy planowaniu), normalizacja tekstu, `create_view` (reguły OR REPLACE, cykle), zależności (`before_drop` → 2BP01/CASCADE, `before_type_change`, `before_rename` przepisuje teksty), `check`; zapis przez widok (`writable` → `Writable`, `CHECK OPTION`, `updatability`) |
+| `src/sql/matview.rs` | Widoki zmaterializowane (0.2.0): `create` (wiązanie jak widok + tabela z wierszami), `refresh` (reguły `CONCURRENTLY`, `exec::replace_rows`) |
 | `src/sql/foreign.rs` | Klucze obce: `Effects` zbiera kaskady i sprawdzenia, `settle` na końcu instrukcji |
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
@@ -258,7 +259,7 @@ czas i awarie – jak TigerBeetle).
 | `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–17 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW – tworzy go test `write_format16_fixture` z `#[ignore]`) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
-| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`), 8 = baza w pamięci (`mem:` w ścieżce, klucz `keepAlive`), 9 = podpowiedź (`hint`) w błędach |
+| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`), 8 = baza w pamięci (`mem:` w ścieżce, klucz `keepAlive`), 9 = podpowiedź (`hint`) w błędach, 10 = flagi `jd_execute` (bit 1 = zapytanie `DatabaseMetaData`: widoki zmaterializowane w `information_schema`) |
 | `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie, własna sesja (`SET`, blok ustawień na transakcję JDBC); rejestr otwartych baz (jedno `Db` na plik albo nazwę `mem:` w procesie) |
 | `ffi/src/wire.rs` | Format wymiany z Javą: wartości, typy kolumn, błędy, ustawienia (to samo w `Wire.java`) |
 | `jdbc/…/Native.java` | Ładowanie biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`), wywołania FFM, kontrola wersji protokołu |
@@ -425,6 +426,10 @@ Wersja 18 dodała widoki: w katalogu klucz `[6] "public" 00 nazwa` (`catalog::VI
 [tekst zapytania][liczba kolumn varint; nazwa + typ jak w opisie tabeli][liczba zależności varint; relacja, liczba kolumn, nazwy kolumn]`.
 Tekst jest już znormalizowany (`*` rozwinięte, kolumny tabel z kwalifikatorem), więc przy wczytaniu wystarczy go sparsować. Każda zmiana
 widoku podbija wersję schematu. Numer 18 przy CREATE VIEW (zmienia nagłówek).
+W tej samej wersji (18 nie była wydana) widoki zmaterializowane: opis tabeli w wersji 5 ma na końcu bajt rodzaju (`0` tabela, `1` widok
+zmaterializowany bez danych, `2` z danymi → `Table::materialized`), a opis widoku – flagę `4` (`MATERIALIZED`, nie razem z CHECK OPTION).
+Widok zmaterializowany = oba wpisy pod tą samą nazwą (tabela bez klucza głównego, kolumny bez NOT NULL, ukryty numer wiersza); `check_database`
+sprawdza, że do siebie pasują.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -624,13 +629,13 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Czyści drzewa jak `DELETE` bez `WHERE` (`BTree::clear`, `clear_index_storage`), bez akcji `ON DELETE`; tabela wskazywana przez tabelę
   spoza listy → `0A000` z detalem `Table "x" references "y".`, z `CASCADE` lista rośnie aż do domknięcia. `RESTART IDENTITY` = `ALTER SEQUENCE
   RESTART` sekwencji kolumn (`Column::sequence`), w transakcji (rollback przywraca). Wynik: 0 wierszy (JDBC `executeUpdate` = 0, jak pgjdbc).
-- **Widoki (0.2.0, w toku; kroki 1–2 gotowe, format 18)** – decyzje właściciela (grudzień 2026): **zależności jak w PostgreSQL** (wariant „A”: widok wiązany przy
+- **Widoki (0.2.0, format 18)** – decyzje właściciela (grudzień 2026): **zależności jak w PostgreSQL** (wariant „A”: widok wiązany przy
   `CREATE VIEW`, `SELECT *` rozwinięte na stałą listę kolumn, w pliku zapisane zależności od tabel i kolumn; `DROP TABLE`/`DROP COLUMN`
   z zależnym widokiem → 2BP01, z `CASCADE` znika też widok; `RENAME` tabeli lub kolumny poprawia tekst widoku; `ALTER COLUMN TYPE` kolumny
   używanej przez widok → błąd; format 18) – wariant „tekst sprawdzany przy użyciu” odrzucony, bo migracja przechodząca na Jadeite padałaby na
   PostgreSQL. **Zapis przez widok od razu** (proste widoki jak w PostgreSQL, z `WITH [LOCAL | CASCADED] CHECK OPTION`) i **widoki
   zmaterializowane razem ze zwykłymi** (`CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`). Kroki: 1 zwykłe widoki ✅,
-  2 zapis przez widoki + `CHECK OPTION` ✅, 3 widoki zmaterializowane.
+  2 zapis przez widoki + `CHECK OPTION` ✅, 3 widoki zmaterializowane ✅.
   Krok 1: przy `CREATE VIEW` zapytanie jest planowane z `Recorder`em (w `expr::Session`, `Lookup::recorder()`), który zbiera pozycje
   w tekście; `view::normalize` rozwija `*` (tylko gwiazdki, które naprawdę są w tekście – planer dodaje własne nad UNION) i dopisuje
   kwalifikator do kolumn tabel, potem tekst jest planowany drugi raz i typy porównane. Widok w FROM: `plan::Context::table` szuka tabeli,
@@ -651,6 +656,22 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   do `information_schema`). Domyślne wartości kolumn widoku (`ALTER VIEW ... SET DEFAULT`) – brak. `information_schema.views.view_definition` = nasz tekst, nie `pg_get_viewdef`.
   Liquibase czyta tekst widoku z `pg_views` dla całej rodziny PostgreSQL – podmienione `JadeiteViewDefinitionGenerator`em
   (`information_schema.views`); Flyway `clean` usuwa najpierw widoki (`DROP VIEW IF EXISTS ... CASCADE`).
+  Krok 3 (widoki zmaterializowane; decyzje właściciela: metadane jak PostgreSQL + pgjdbc, `CONCURRENTLY` przyjmowane z regułami PostgreSQL):
+  dwa wpisy w katalogu (tabela z danymi i indeksami + widok z tekstem i zależnościami), więc zależności, `CASCADE`, `RENAME` i zmiana typu
+  działają jak dla widoku, a SELECT czyta tabelę (planer znajduje ją pierwszą). Tworzenie: wiązanie jak `CREATE VIEW` (`Recorder`, `normalize`),
+  potem `catalog::create` i wiersze zapytania (`WITH NO DATA` – bez). `REFRESH`: zapytanie liczone w całości, potem `exec::replace_rows`
+  (czyści drzewo i indeksy, wstawia z ukrytymi numerami od 1); `save_table` tylko przy zmianie „ma dane”, więc zwykły REFRESH nie unieważnia
+  pamięci planów. `CONCURRENTLY` (jak w PostgreSQL po kolei): bez danych → `0A000`, z `WITH NO DATA` → 42601, powtórzone wiersze bez NULL-i →
+  21000 (`Row: (...)` jak tekst rekordu), brak indeksu unikalnego na samych kolumnach bez WHERE → 55000 z podpowiedzią; wynik jak zwykły REFRESH
+  (jeden pisarz – czytelnicy i tak nie czekają). Odczyt bez danych → 55000 (`plan::Context::table`, poza planowaniem z `Recorder`em – widok
+  na niewypełnionym wolno utworzyć). Zmiany danych → 42809 `cannot change materialized view`, `TRUNCATE`/inne `ALTER TABLE` → `"m" is not a
+  table`, `DROP TABLE`/`DROP VIEW`/`DROP MATERIALIZED VIEW` na złym rodzaju → 42809 z podpowiedzią jak w PostgreSQL, klucz obcy do niego → 42809;
+  `ALTER TABLE`/`ALTER MATERIALIZED VIEW ... RENAME` → `ddl::alter_matview` (tabela jak zwykła, potem wpis widoku). Widok zwykły na
+  zmaterializowanym nie przyjmuje zapisu (jak w PostgreSQL). `information_schema` jak w PostgreSQL bez widoków zmaterializowanych (także
+  jako zależności w `view_*_usage`); sterownik JDBC wysyła zapytania `DatabaseMetaData` z flagą katalogu (`jd_execute`, protokół 10 →
+  `jadeite::catalog_scope`, ukryte), a wtedy `tables` (`MATERIALIZED VIEW`) i `columns` je pokazują – `getTables`/`getTableTypes`/`getColumns`
+  jak w pgjdbc. Flyway `clean` usuwa je najpierw (lista z `getTables`). Liquibase `dropAll` ich nie usuwa (czyta tylko typ `VIEW`; z PostgreSQL tak samo) –
+  znikają tylko przez `CASCADE` tabeli, którą czytają.
 - **Podpowiedzi w błędach (0.2.0)** – decyzja właściciela (grudzień 2026): pole `SqlError::hint` (`HINT` z PostgreSQL), `SqlError` ma
   `#[non_exhaustive]` (kolejne pola nie łamią API; poza crate'em błąd tworzy `SqlError::new`), w protokole z Javą po szczegółach (protokół 9),
   w JDBC w treści wyjątku po `Detail:` jako `Hint:` (jak pgjdbc). `Display` błędu w Ruście podpowiedzi nie pokazuje. Wpisane: 42883 (funkcje
@@ -894,7 +915,10 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `ORDER BY` w agregacie, `jsonb - text[]`, `jsonb_set_lax`, `jsonb_path_*`; ścieżki tylko jako literał.
 - Indeksy: bez `DESC`, `NULLS`, `COLLATE`, `INCLUDE`, `CONCURRENTLY`; implikacja dla indeksów częściowych tylko prosta
   (PostgreSQL dowodzi też `x > 10` ⇒ `x > 5`).
-- Widoki: brak zmaterializowanych (krok 3), `TEMP`/`RECURSIVE`, opcji `WITH (...)` poza `check_option`, `ALTER VIEW` poza
+- Widoki zmaterializowane: brak `WITH (...)`, `USING`, `TABLESPACE`, `ALTER MATERIALIZED VIEW` poza `RENAME`; `REFRESH` trzyma nowe wiersze
+  w pamięci; `CONCURRENTLY` podmienia wszystkie wiersze (bez różnicowego scalania jak w PostgreSQL). `ALTER TABLE m ADD ...` daje `"m" is not
+  a table` zamiast komunikatu PostgreSQL 15+ `ALTER action ... cannot be performed on relation` (tak samo dla widoków).
+- Widoki: brak `TEMP`/`RECURSIVE`, opcji `WITH (...)` poza `check_option`, `ALTER VIEW` poza
   `RENAME`, wyzwalaczy `INSTEAD OF` i reguł (zapis tylko przez proste widoki), wartości domyślnych kolumn widoku; `nextval`, parametry i `FOR UPDATE` w widoku → `0A000`.
 - Podpowiedzi (`hint`) są tylko w części błędów (patrz „Podpowiedzi w błędach”); pozostałe podpowiedzi PostgreSQL można dopisać później.
 - SQL: brak `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed zmianą danych i zmian danych w `WITH`, `RANGE n`/`GROUPS`/`EXCLUDE`/`FILTER` w oknach, dziedziczenia okien, `NATURAL`, `LATERAL` przed podzapytaniem, `UPDATE FROM`, `DELETE USING`, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
@@ -1181,6 +1205,10 @@ Benchmark nie mierzy archiwizacji (segment = kopia zatwierdzonej części WAL pr
 Dwudziesta ósma sesja – 0.2.0, widoki z zapisem (mediana z 5, na przemian z wersją sprzed kroku 2): zmienione ścieżki INSERT/UPDATE
 bez zmian (SQL INSERT −1,8%, UPDATE +0,8%, INSERT z UNIQUE −1,4%; dla tabeli `Target` to tylko dodatkowy `Arc` i `Option`). Najgorsze
 GROUP BY −5,2% i `generate_series` −6% – ścieżki nietknięte (planowanie SELECT bez zmian), znane skoki między kompilacjami.
+
+Dwudziesta dziewiąta sesja – 0.2.0, widoki zmaterializowane (mediana z 5, na przemian z wersją sprzed kroku 3): bez regresji (−5,1…+6,8%).
+Najgorsze `CREATE INDEX USING gin` −5,1%, JOIN po kluczu −4,5% i SELECT po kluczu −4,1% – na gorących ścieżkach doszło tylko sprawdzenie
+`Table::materialized` (planer, cel INSERT/UPDATE/DELETE); część przebiegów nowej wersji nakładała się na testy Mavena (rozrzut do −25%).
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

@@ -63,6 +63,16 @@ class LiquibaseTest {
         return values;
     }
 
+    /** SQLState błędu zapytania (null = bez błędu). */
+    private static String sqlState(String url, String sql) throws SQLException {
+        try (Connection c = DriverManager.getConnection(url); Statement s = c.createStatement()) {
+            s.executeQuery(sql).close();
+            return null;
+        } catch (SQLException e) {
+            return e.getSQLState();
+        }
+    }
+
     private static List<String> tables(String url) throws SQLException {
         return column(url, "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 1");
     }
@@ -119,6 +129,7 @@ class LiquibaseTest {
                 column(url, "SELECT full_name || ' ' || age || ' ' || score || ' ' || born || ' ' || uid FROM person"));
         assertEquals(List.of("Kraków"), column(url, "SELECT city FROM address"));
         assertEquals(List.of("Kraków"), column(url, "SELECT city FROM city_list"));
+        assertEquals(List.of("Kraków 1"), column(url, "SELECT city || ' ' || n FROM city_count"));
         assertEquals(List.of(), column(url, "SELECT sequence_name FROM information_schema.sequences"));
 
         // drugi raz nic nie robi, a sumy kontrolne się zgadzają
@@ -140,6 +151,12 @@ class LiquibaseTest {
         // dropAll (Spring: spring.liquibase.drop-first) czyta schemat i usuwa wszystko
         run(url, "dropAll", Map.of());
         assertEquals(List.of(), tables(url));
+        // city_count znika przez CASCADE tabeli; niezależnego Liquibase nie widzi (czyta tylko typ VIEW – z PostgreSQL tak samo)
+        assertEquals("42P01", sqlState(url, "SELECT * FROM city_count"));
+        assertEquals(null, sqlState(url, "SELECT * FROM constant"));
+        try (Connection c = DriverManager.getConnection(url); Statement s = c.createStatement()) {
+            s.execute("DROP MATERIALIZED VIEW constant");
+        }
         assertEquals(List.of(), column(url, "SELECT sequence_name FROM information_schema.sequences"));
         run(url, "update", Map.of());
         assertEquals(List.of("Ala"), column(url, "SELECT full_name FROM person"));

@@ -20,12 +20,13 @@
 //!   (od wersji opisu 3) [liczba kluczy obcych] i na klucz:
 //!       [nazwa][liczba kolumn][numery...][tabela docelowa][nazwa kolumny docelowej...]
 //!       [ON DELETE u8][ON UPDATE u8] (0 NO ACTION, 1 RESTRICT, 2 CASCADE, 3 SET NULL, 4 SET DEFAULT)
+//!   (od wersji opisu 5, format pliku 18) [rodzaj u8: 0 tabela, 1 widok zmaterializowany bez danych, 2 z danymi]
 //! klucz [3] "public" 00 nazwa      → opis sekwencji:
 //!   [wersja u8 = 1][numer u32 LE][krok, minimum, maksimum, start: i64 LE][flagi u8: 1 CYCLE, 2 należy do kolumny]
 //! klucz [4] "public" 00 nazwa      → nazwa indeksu (także klucza głównego) → nazwa jego tabeli
 //! klucz [5] numer u32 BE           → stan sekwencji: [ostatnia wartość i64 LE][1 = już wydana]
 //! klucz [6] "public" 00 nazwa      → opis widoku (format pliku 18):
-//!   [wersja u8 = 1][flagi u8: 0, 1 = LOCAL CHECK OPTION, 2 = CASCADED][tekst zapytania][liczba kolumn varint] i na kolumnę [nazwa][typ jak w tabeli]
+//!   [wersja u8 = 1][flagi u8: 1 = LOCAL CHECK OPTION, 2 = CASCADED, 4 = zmaterializowany (dane w tabeli o tej nazwie)][tekst zapytania][liczba kolumn varint] i na kolumnę [nazwa][typ jak w tabeli]
 //!   [liczba zależności varint] i na zależność: [nazwa tabeli albo widoku][liczba kolumn varint][nazwy kolumn...]
 //!   Tekst ma rozwinięte `*` i kolumny z nazwą tabeli (`t.a`); kolumny widoku mają nazwy i typy z chwili utworzenia.
 //! (nazwy i teksty: [długość varint][bajty UTF-8])
@@ -61,7 +62,10 @@ const VIEW_VERSION: u8 = 1;
 /// Flagi widoku: `WITH LOCAL CHECK OPTION` albo `WITH CASCADED CHECK OPTION`.
 const CHECK_LOCAL: u8 = 1;
 const CHECK_CASCADED: u8 = 2;
-const TABLE_VERSION: u8 = 4;
+/// Widok zmaterializowany: dane leżą w tabeli o tej samej nazwie, tu są tekst i zależności.
+const MATERIALIZED: u8 = 4;
+/// Wersja 5 (format 18): na końcu bajt rodzaju – 0 tabela, 1 widok zmaterializowany bez danych, 2 z danymi.
+const TABLE_VERSION: u8 = 5;
 /// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
 const PARTIAL: u8 = 4;
 /// Indeks GIN (format 14): za częściami bajt klasy operatorów ([`Ops::code`]).
@@ -264,6 +268,8 @@ pub struct Table {
     /// W kolejności nazw (tak sprawdza je PostgreSQL).
     pub checks: Vec<Check>,
     pub foreign: Vec<ForeignKey>,
+    /// Widok zmaterializowany: `Some(wypełniony)` (dane z ostatniego `REFRESH`); `None` = zwykła tabela.
+    pub materialized: Option<bool>,
 }
 
 impl Table {
@@ -319,7 +325,7 @@ impl Table {
     ) -> Table {
         checks.sort_by(|a, b| a.name.cmp(&b.name));
         let (stored, foreign) = (vec![], vec![]);
-        let mut t = Table { id, root, name, columns, primary_key, pk_name, stored, indexes, checks, foreign };
+        let mut t = Table { id, root, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, materialized: None };
         t.layout();
         t
     }
@@ -476,6 +482,11 @@ fn encode_table(t: &Table) -> Vec<u8> {
         f.target.iter().for_each(|c| put_str(&mut out, c));
         out.extend([f.on_delete, f.on_update].map(|a| ACTIONS.iter().position(|x| *x == a).unwrap_or(0) as u8));
     }
+    out.push(match t.materialized {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    });
     out
 }
 
@@ -631,9 +642,19 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
             foreign.push(ForeignKey { name, columns, table, target, on_delete, on_update });
         }
     }
+    let materialized = match version {
+        ..5 => None,
+        _ => match r.u8()? {
+            0 => None,
+            1 => Some(false),
+            2 => Some(true),
+            _ => return Err(corrupt()),
+        },
+    };
     r.finish()?;
     let mut t = Table::new(id, root, name.to_string(), columns, primary_key, pk_name, indexes, checks);
     t.foreign = foreign;
+    t.materialized = materialized;
     t.bind_indexes().map_err(|_| corrupt())?;
     Ok(t)
 }
@@ -975,15 +996,24 @@ pub struct View {
     /// Plan zapytania z tym widokiem może trafić do pamięci planów (jak [`Parsed`](super::parser::Parsed)).
     pub reusable: bool,
     pub check: Option<CheckOption>,
+    /// Widok zmaterializowany (dane w tabeli o tej samej nazwie).
+    pub materialized: bool,
 }
 
 impl View {
     /// Parsuje tekst zapytania; błąd = `None`.
-    pub fn new(name: String, text: String, columns: Vec<ColumnInfo>, deps: Vec<Dependency>, check: Option<CheckOption>) -> Option<View> {
+    pub fn new(
+        name: String,
+        text: String,
+        columns: Vec<ColumnInfo>,
+        deps: Vec<Dependency>,
+        check: Option<CheckOption>,
+        materialized: bool,
+    ) -> Option<View> {
         let parsed = super::parser::parse(&text).ok()?;
         let reusable = parsed.reusable;
         let super::ast::Statement::Select(query) = parsed.stmt else { return None };
-        Some(View { name, text, query: *query, columns, deps, reusable, check })
+        Some(View { name, text, query: *query, columns, deps, reusable, check, materialized })
     }
 
     /// Czy widok używa kolumny `column` (`None` = czegokolwiek) z relacji `relation`?
@@ -997,7 +1027,7 @@ fn encode_view(v: &View) -> Vec<u8> {
         None => 0,
         Some(CheckOption::Local) => CHECK_LOCAL,
         Some(CheckOption::Cascaded) => CHECK_CASCADED,
-    };
+    } | if v.materialized { MATERIALIZED } else { 0 };
     let mut out = vec![VIEW_VERSION, flags];
     put_str(&mut out, &v.text);
     put_varint(&mut out, v.columns.len() as u64);
@@ -1020,12 +1050,17 @@ pub fn decode_view(name: &str, data: &[u8]) -> Result<View> {
     if r.u8()? != VIEW_VERSION {
         return Err(corrupt());
     }
-    let check = match r.u8()? {
+    let flags = r.u8()?;
+    let check = match flags & !MATERIALIZED {
         0 => None,
         CHECK_LOCAL => Some(CheckOption::Local),
         CHECK_CASCADED => Some(CheckOption::Cascaded),
         _ => return Err(corrupt()),
     };
+    let materialized = flags & MATERIALIZED != 0;
+    if materialized && check.is_some() {
+        return Err(corrupt());
+    }
     let text = r.string()?;
     let mut columns = Vec::new();
     for _ in 0..r.len()? {
@@ -1042,7 +1077,7 @@ pub fn decode_view(name: &str, data: &[u8]) -> Result<View> {
     if !r.0.is_empty() || columns.is_empty() {
         return Err(corrupt());
     }
-    View::new(name.to_string(), text, columns, deps, check).ok_or_else(corrupt)
+    View::new(name.to_string(), text, columns, deps, check, materialized).ok_or_else(corrupt)
 }
 
 pub fn load_view<P: PageRead>(pager: P, name: &str) -> Result<Option<View>> {

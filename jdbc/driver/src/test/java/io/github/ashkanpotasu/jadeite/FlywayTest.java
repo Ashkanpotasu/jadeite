@@ -52,6 +52,9 @@ class FlywayTest {
                 INSERT INTO parent (name) VALUES ('x'), ('y');
                 CREATE VIEW parent_names AS SELECT name FROM parent;
                 CREATE VIEW child_notes AS SELECT c.note, p.name FROM child c JOIN parent_names p ON p.name = c.note;
+                CREATE MATERIALIZED VIEW parent_count AS SELECT count(*) AS n FROM parent;
+                CREATE UNIQUE INDEX parent_count_n ON parent_count (n);
+                CREATE VIEW over_count AS SELECT n FROM parent_count;
                 """);
         String url = "jdbc:jadeite:" + dir.resolve("f.jdt");
 
@@ -77,12 +80,14 @@ class FlywayTest {
         assertEquals("2", flyway(url, migrations).info().current().getVersion().getVersion());
 
         assertEquals(2, count(url, "SELECT count(*) FROM parent_names"));
+        assertEquals(2, count(url, "SELECT n FROM parent_count"));
 
         // clean usuwa widoki, tabele (dziecko przed rodzicem) i sekwencje, potem wszystko od nowa
         flyway(url, migrations).clean();
         assertEquals(0, count(url, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'"));
         assertEquals(0, count(url, "SELECT count(*) FROM information_schema.sequences"));
         assertEquals(2, flyway(url, migrations).migrate().migrationsExecuted);
+        assertEquals(2, count(url, "SELECT n FROM parent_count")); // bez clean widoku zmaterializowanego – 42P07
 
         // nieudana migracja wycofuje się w całości (DDL w transakcji)
         Files.writeString(migrations.resolve("V3__broken.sql"), """

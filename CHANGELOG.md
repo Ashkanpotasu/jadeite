@@ -54,6 +54,20 @@ Focus: the gaps you hit first when you move tests from H2 to Jadeite.
         - `WITH [LOCAL | CASCADED] CHECK OPTION` (also `WITH (check_option = ...)`): a row that is inserted or
           updated through the view must be visible in it, otherwise `44000`.
         - `information_schema` reports `is_updatable`, `is_insertable_into` and `check_option` for views.
+    - **Materialized views**: `CREATE MATERIALIZED VIEW [IF NOT EXISTS] ... [WITH [NO] DATA]`,
+      `REFRESH MATERIALIZED VIEW [CONCURRENTLY] ... [WITH [NO] DATA]`, `DROP MATERIALIZED VIEW` and
+      `ALTER MATERIALIZED VIEW ... RENAME`.
+        - The rows are stored like a table and can have indexes (`CREATE INDEX`, also unique, GIN and HNSW).
+          `REFRESH` runs the query again and replaces all rows in one transaction.
+        - Reading a materialized view created `WITH NO DATA` gives `55000` until the first `REFRESH`.
+        - `CONCURRENTLY` checks the PostgreSQL rules: the view must be populated and have a unique index on plain
+          columns without `WHERE`. Readers never wait for a refresh anyway, because they read a snapshot.
+        - Dependencies work as for views: dropping a table that a materialized view reads gives `2BP01`, or drops
+          the view with `CASCADE`. `INSERT`, `UPDATE`, `DELETE` and `TRUNCATE` on a materialized view are errors.
+        - As in PostgreSQL, materialized views are not in `information_schema`. The JDBC driver reports them in
+          `getTables` (type `MATERIALIZED VIEW`), `getTableTypes` and `getColumns`, like pgjdbc. Flyway `clean`
+          removes them. Liquibase `dropAll` does not (it skips them with PostgreSQL too), except through
+          `CASCADE` from a table they read.
     - The database file format is now version 18. Older files open without conversion.
 
 - **Error hints**, as in PostgreSQL (`HINT`): `SqlError::hint` in Rust, and `Hint:` in the JDBC exception message

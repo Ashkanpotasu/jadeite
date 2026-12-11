@@ -73,6 +73,23 @@ fn rule(a: Action) -> Value {
 thread_local! {
     /// Trwa sprawdzanie, czy przez widoki da się zmieniać dane.
     static BINDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Zapytanie sterownika JDBC o metadane ([`catalog_scope`]).
+    static CATALOG_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Wykonuje `f` w „trybie katalogu”: `tables` i `columns` pokazują też widoki zmaterializowane (typ
+/// `MATERIALIZED VIEW`). W PostgreSQL ich tam nie ma, a pgjdbc czyta je z `pg_class`; nasz sterownik czyta metadane
+/// z `information_schema`, więc włącza ten tryb na czas zapytań `DatabaseMetaData`. Tabele systemowe są liczone przy
+/// planowaniu, więc wystarczy objąć nim wywołanie `execute`/`query`.
+pub fn catalog_scope<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CATALOG_SCOPE.set(self.0);
+        }
+    }
+    let _reset = Reset(CATALOG_SCOPE.replace(true));
+    f()
 }
 
 /// Opis i wiersze tabeli systemowej; `None` = nie ma takiej.
@@ -126,8 +143,20 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
     let columns = columns.split_whitespace().map(column).collect();
     let view = Table::new(0, 0, name.into(), columns, vec![], String::new(), vec![], vec![]);
 
-    let tables = catalog::load_all(p)?;
-    let views = catalog::load_all_views(p)?;
+    let catalog_scope = CATALOG_SCOPE.get();
+    let mut tables = catalog::load_all(p)?;
+    let mut views = catalog::load_all_views(p)?;
+    // jak w PostgreSQL widoki zmaterializowane nie są tabelami ani widokami `information_schema` (także jako zależności)
+    let materialized: Vec<String> = views.iter().filter(|v| v.materialized).map(|v| v.name.clone()).collect();
+    views.retain(|v| !v.materialized);
+    for v in &mut views {
+        v.deps.retain(|d| !materialized.contains(&d.relation));
+    }
+    let matviews: Vec<Table> = match catalog_scope && matches!(name, "tables" | "columns") {
+        true => tables.iter().filter(|t| t.materialized.is_some()).cloned().collect(),
+        false => Vec::new(),
+    };
+    tables.retain(|t| t.materialized.is_none());
     // czy przez widok da się zmieniać dane i które kolumny (jak `pg_relation_is_updatable` w PostgreSQL)
     let updatable: Vec<Option<Vec<bool>>> = match name {
         // wiązanie widoku może sięgnąć do `information_schema` (podzapytanie w WHERE) – bez tej blokady rekurencja bez końca
@@ -172,6 +201,9 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                     rows.push(column_row(&t.name, i, c, sequence.map(|s| s.options), true));
                 }
             }
+            for t in &matviews {
+                rows.extend(t.columns.iter().enumerate().map(|(i, c)| column_row(&t.name, i, c, None, false)));
+            }
             for (n, v) in views.iter().enumerate() {
                 for (i, c) in v.columns.iter().enumerate() {
                     let c = Column { name: c.name.clone(), ty: c.data_type, not_null: false, default: None, identity: None, sequence: None };
@@ -208,6 +240,9 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                 for (n, v) in views.iter().enumerate() {
                     rows.push([&full(&v.name)[..], &[text("VIEW"), yes(columns_of(n).is_some()), yes(false)]].concat());
                 }
+            }
+            for t in &matviews {
+                rows.push([&full(&t.name)[..], &[text("MATERIALIZED VIEW"), yes(false), yes(false)]].concat());
             }
             for t in &tables {
                 if name == "tables" {

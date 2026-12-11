@@ -614,6 +614,16 @@ impl<'a> Parser<'a> {
             "truncate" => self.truncate(),
             "create" if self.is_kw_at(1, "table") => self.create_table().map(Statement::CreateTable),
             "drop" if self.is_kw_at(1, "table") => self.drop_table(),
+            "create" if self.is_kw_at(1, "materialized") && self.is_kw_at(2, "view") => self.create_matview(),
+            "drop" if self.is_kw_at(1, "materialized") && self.is_kw_at(2, "view") => {
+                self.i += 3;
+                self.drop_view(true)
+            }
+            "alter" if self.is_kw_at(1, "materialized") && self.is_kw_at(2, "view") => {
+                self.advance();
+                self.alter_view(true)
+            }
+            "refresh" => self.refresh_matview(),
             "create"
                 if self.is_kw_at(1, "view")
                     || self.is_kw_at(1, "or")
@@ -623,12 +633,9 @@ impl<'a> Parser<'a> {
             }
             "drop" if self.is_kw_at(1, "view") => {
                 self.i += 2;
-                let if_exists = self.eat_kws(&["if", "exists"]);
-                let names = self.comma_list(Self::table_name)?;
-                let cascade = self.cascade();
-                Ok(Statement::DropView { names, if_exists, cascade })
+                self.drop_view(false)
             }
-            "alter" if self.is_kw_at(1, "view") => self.alter_view(),
+            "alter" if self.is_kw_at(1, "view") => self.alter_view(false),
             "alter" if self.is_kw_at(1, "table") => self.alter_table(),
             "alter" if self.is_kw_at(1, "sequence") => self.alter_sequence(),
             "create" if self.is_kw_at(1, "sequence") => {
@@ -1106,6 +1113,9 @@ impl<'a> Parser<'a> {
     fn create_view(&mut self) -> Result<Statement> {
         self.advance();
         let or_replace = self.eat_kws(&["or", "replace"]);
+        if or_replace && self.is_kw("materialized") {
+            return Err(self.unexpected()); // w PostgreSQL nie ma CREATE OR REPLACE MATERIALIZED VIEW
+        }
         if let Tok::Word(w) = self.peek().clone()
             && w != "view"
         {
@@ -1142,6 +1152,12 @@ impl<'a> Parser<'a> {
             }
             check = Some(option);
         }
+        self.view_query_rules()?;
+        Ok(Statement::CreateView { name, or_replace, columns, query: Box::new(query), text, check })
+    }
+
+    /// Czego nie może zawierać zapytanie widoku (także zmaterializowanego).
+    fn view_query_rules(&self) -> Result<()> {
         if self.params > 0 {
             return Err(sql_err("42P02", "there is no parameter $1"));
         }
@@ -1151,7 +1167,66 @@ impl<'a> Parser<'a> {
         if self.lock.is_some() {
             return Err(sql_err("0A000", "a view with FOR UPDATE or FOR SHARE is not supported yet"));
         }
-        Ok(Statement::CreateView { name, or_replace, columns, query: Box::new(query), text, check })
+        Ok(())
+    }
+
+    /// `CREATE MATERIALIZED VIEW [IF NOT EXISTS] nazwa [(kolumny)] AS zapytanie [WITH [NO] DATA]`.
+    fn create_matview(&mut self) -> Result<Statement> {
+        self.i += 3;
+        let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
+        let name = self.table_name()?;
+        let columns = if self.is_op("(") { self.names()? } else { Vec::new() };
+        if self.is_kw("using") {
+            return Err(self.unsupported("USING in CREATE MATERIALIZED VIEW"));
+        }
+        if self.is_kw("with") {
+            return Err(self.unsupported("storage parameters (WITH) of a materialized view"));
+        }
+        if self.is_kw("tablespace") {
+            return Err(self.unsupported("TABLESPACE"));
+        }
+        self.expect_kw("as")?;
+        if !self.starts_query() {
+            return Err(self.unexpected());
+        }
+        let start = self.pos();
+        let query = self.select()?;
+        let text = self.sql[start..self.toks[self.i - 1].end].to_string();
+        let data = self.with_data()?;
+        if self.params > 0 {
+            return Err(sql_err("0A000", "materialized views may not be defined using bound parameters"));
+        }
+        self.view_query_rules()?;
+        Ok(Statement::CreateMatView { name, if_not_exists, columns, query: Box::new(query), text, data })
+    }
+
+    /// `[WITH [NO] DATA]` – domyślnie `WITH DATA`.
+    fn with_data(&mut self) -> Result<bool> {
+        if !self.eat_kw("with") {
+            return Ok(true);
+        }
+        let no = self.eat_kw("no");
+        self.expect_kw("data")?;
+        Ok(!no)
+    }
+
+    /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] nazwa [WITH [NO] DATA]`.
+    fn refresh_matview(&mut self) -> Result<Statement> {
+        self.advance();
+        self.expect_kw("materialized")?;
+        self.expect_kw("view")?;
+        let concurrently = self.eat_kw("concurrently");
+        let name = self.table_name()?;
+        let data = self.with_data()?;
+        Ok(Statement::RefreshMatView { name, concurrently, data })
+    }
+
+    /// `DROP [MATERIALIZED] VIEW` za słowem `VIEW`.
+    fn drop_view(&mut self, materialized: bool) -> Result<Statement> {
+        let if_exists = self.eat_kws(&["if", "exists"]);
+        let names = self.comma_list(Self::table_name)?;
+        let cascade = self.cascade();
+        Ok(Statement::DropView { names, if_exists, cascade, materialized })
     }
 
     /// `WITH (nazwa [= wartość], ...)` widoku: z opcji PostgreSQL tylko `check_option`.
@@ -1199,13 +1274,14 @@ impl<'a> Parser<'a> {
         Ok(check)
     }
 
-    /// `ALTER VIEW [IF EXISTS] nazwa RENAME [COLUMN] ...`
-    fn alter_view(&mut self) -> Result<Statement> {
+    /// `ALTER [MATERIALIZED] VIEW [IF EXISTS] nazwa RENAME [COLUMN] ...` (`MATERIALIZED` już przeczytane).
+    fn alter_view(&mut self, materialized: bool) -> Result<Statement> {
         self.i += 2;
         let if_exists = self.eat_kws(&["if", "exists"]);
         let name = self.table_name()?;
         if !self.eat_kw("rename") {
-            return Err(self.unsupported("this form of ALTER VIEW"));
+            let what = if materialized { "this form of ALTER MATERIALIZED VIEW" } else { "this form of ALTER VIEW" };
+            return Err(self.unsupported(what));
         }
         let action = if self.eat_kw("to") {
             Alter::RenameTable(self.name()?)
@@ -1215,7 +1291,7 @@ impl<'a> Parser<'a> {
             self.expect_kw("to")?;
             Alter::RenameColumn(old, self.name()?)
         };
-        Ok(Statement::AlterView { name, if_exists, action })
+        Ok(Statement::AlterView { name, if_exists, action, materialized })
     }
 
     fn alter_table(&mut self) -> Result<Statement> {

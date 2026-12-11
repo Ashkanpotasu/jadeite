@@ -6,7 +6,6 @@ supported); Jadeite never silently does something different.
 ## SQL
 
 - **Not yet supported:**
-    - Materialized views (planned for 0.2.0).
     - Array types (planned for 0.3.0). `unnest` accepts only `ARRAY[...]` and `'{...}'::type[]` literals.
     - `NATURAL` joins and `LATERAL` before a subquery.
     - Data-modifying statements inside `WITH`.
@@ -21,6 +20,10 @@ supported); Jadeite never silently does something different.
   A view cannot use `nextval`, parameters or `FOR UPDATE`. `information_schema.views.view_definition` is the
   stored query text (with `*` expanded and columns qualified), not PostgreSQL's reformatted text. Views can be
   nested up to 32 levels.
+- **Materialized views:** no storage parameters (`WITH (...)`), `USING` or `TABLESPACE`, and `ALTER MATERIALIZED VIEW`
+  supports only `RENAME`. `REFRESH ... CONCURRENTLY` replaces all rows like a normal `REFRESH` (with one writer at a
+  time, it would not let other writers in anyway). `REFRESH` holds the new rows in memory before writing them. Liquibase `dropAll` does not drop
+  materialized views (it does not with PostgreSQL either), unless they read a table that it drops.
 - **Set-returning functions** work only in `FROM`, not in the select list.
 - **Time:** the time zone is always UTC and dates use ISO format only.
 - **Special values:** `interval` has no infinity, and `numeric` has no `NaN` or infinity.

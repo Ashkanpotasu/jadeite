@@ -377,6 +377,11 @@ impl<'a> Context<'a> {
             found
         } else {
             let (table, kind) = match self.session.table(&t.name) {
+                // jak w PostgreSQL: widok bez danych można wymienić w innym widoku, ale nie czytać
+                Ok(table) if table.materialized == Some(false) && self.session.recorder().is_none() => {
+                    let msg = format!("materialized view \"{}\" has not been populated", table.name);
+                    return Err(sql_err_at("55000", msg, t.name.pos).with_hint("Use the REFRESH MATERIALIZED VIEW command."));
+                }
                 Ok(table) => (table.clone(), NodeKind::Table(table)),
                 Err(Error::Sql(e)) if e.code == "42P01" => match self.session.view(&t.name)? {
                     Some(v) => self.view(&v, visible, t.name.pos)?,

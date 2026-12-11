@@ -1,5 +1,6 @@
 package io.github.ashkanpotasu.jadeite.flyway;
 
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -26,7 +27,19 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
     @Override
     protected boolean doEmpty() throws SQLException {
         return jdbcTemplate.queryForInt("SELECT count(*) FROM information_schema.tables WHERE table_schema = ?", name) == 0
-                && jdbcTemplate.queryForInt("SELECT count(*) FROM information_schema.sequences WHERE sequence_schema = ?", name) == 0;
+                && jdbcTemplate.queryForInt("SELECT count(*) FROM information_schema.sequences WHERE sequence_schema = ?", name) == 0
+                && materializedViews().isEmpty();
+    }
+
+    /** Widoki zmaterializowane schematu: jak w PostgreSQL nie ma ich w {@code information_schema}, widać je w metadanych JDBC. */
+    private List<String> materializedViews() throws SQLException {
+        List<String> out = new ArrayList<>();
+        try (ResultSet rs = jdbcTemplate.getConnection().getMetaData().getTables(null, name, null, new String[] {"MATERIALIZED VIEW"})) {
+            while (rs.next()) {
+                out.add(rs.getString("TABLE_NAME"));
+            }
+        }
+        return out;
     }
 
     @Override
@@ -39,10 +52,13 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
         throw new FlywayException("Jadeite has only the schema \"public\"; it cannot be dropped");
     }
 
-    /** Usuwa widoki, tabele (najpierw te, które wskazują na inne kluczem obcym) i sekwencje. */
+    /** Usuwa widoki zmaterializowane, widoki, tabele (najpierw te, które wskazują na inne kluczem obcym) i sekwencje. */
     @Override
     protected void doClean() throws SQLException {
         // CASCADE usuwa też widoki zbudowane na usuwanym, więc dalsze mogą już nie istnieć
+        for (String v : materializedViews()) {
+            jdbcTemplate.execute("DROP MATERIALIZED VIEW IF EXISTS " + database.quote(name, v) + " CASCADE");
+        }
         for (String v : jdbcTemplate.queryForStringList(
                 "SELECT table_name FROM information_schema.views WHERE table_schema = ? ORDER BY table_name", name)) {
             jdbcTemplate.execute("DROP VIEW IF EXISTS " + database.quote(name, v) + " CASCADE");

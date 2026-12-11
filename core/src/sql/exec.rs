@@ -10,6 +10,7 @@ use super::ast::*;
 use super::catalog::{self, Sequence, Table, View};
 use super::codec::{Entries, encode_row, index_entries, part_values, row_key};
 use super::ddl::{self, join_names};
+use super::matview;
 use super::expr::{Binder, Bound, Lookup, ScopeTable, Session, Subqueries, Ty, assign, eval, eval_bool};
 use super::foreign::Effects;
 use super::parser::{Parsed, SharedPlan};
@@ -132,6 +133,9 @@ impl Env<'_> {
     /// Tabela albo widok zmieniany instrukcją INSERT, UPDATE lub DELETE.
     fn relation<P: PageRead>(&self, p: &mut P, name: &Name) -> Result<Relation> {
         if let Some(t) = self.shared.objects.table(p, self.private, &name.text)? {
+            if t.materialized.is_some() {
+                return Err(sql_err_at("42809", format!("cannot change materialized view \"{}\"", name.text), name.pos));
+            }
             return Ok(Relation::Table(t));
         }
         if let Some(v) = self.shared.objects.view(p, self.private, &name.text)? {
@@ -285,14 +289,18 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::CreateView { name, or_replace, columns, query, text, check } => {
             view::create_view(w, env, name, *or_replace, columns, query, text, *check)?;
         }
-        Statement::DropView { names, if_exists, cascade } => view::drop_views(w, names, *if_exists, *cascade)?,
-        Statement::AlterView { name, if_exists, action } => {
+        Statement::CreateMatView { name, if_not_exists, columns, query: _, text, data } => {
+            matview::create(w, env, name, *if_not_exists, columns, text, *data)?;
+        }
+        Statement::RefreshMatView { name, concurrently, data } => matview::refresh(w, env, name, *concurrently, *data)?,
+        Statement::DropView { names, if_exists, cascade, materialized } => view::drop_views(w, names, *if_exists, *cascade, *materialized)?,
+        Statement::AlterView { name, if_exists, action, materialized } => {
             let rename = match action {
                 Alter::RenameTable(new) => (None, new),
                 Alter::RenameColumn(old, new) => (Some(old), new),
                 _ => return Err(sql_err("0A000", "this form of ALTER VIEW is not supported yet")),
             };
-            view::alter_view(w, env, name, *if_exists, rename)?;
+            view::alter_view(w, env, name, *if_exists, rename, Some(*materialized))?;
         }
         Statement::CreateSequence { name, if_not_exists, options } => {
             if ddl::free_name(w, name, *if_not_exists)? {
@@ -657,6 +665,18 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
         effects.settle(w, env)?;
     }
     returning.finish(w, &used, count)
+}
+
+/// Zastępuje wszystkie wiersze tabeli bez klucza głównego nowymi (odświeżenie widoku zmaterializowanego).
+pub(super) fn replace_rows(w: &mut WriteView, t: &Table, rows: Vec<Vec<Value>>) -> Result<()> {
+    for ix in &t.indexes {
+        catalog::clear_index_storage(&mut *w, ix)?;
+    }
+    BTree::new(&mut *w, t.tree()).clear()?;
+    for (id, row) in (1u64..).zip(rows) {
+        insert_row(w, t, &id.to_be_bytes(), &row)?;
+    }
+    Ok(())
 }
 
 /// Ukryty numer dla nowego wiersza: o jeden większy od największego.
