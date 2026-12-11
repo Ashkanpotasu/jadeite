@@ -27,6 +27,12 @@ Focus: the gaps you hit first when you move tests from H2 to Jadeite.
     - Spring `PROPAGATION_NESTED` works with `JdbcTransactionManager`. `JpaTransactionManager` does not support
       nested transactions with any database.
 
+- **`TRUNCATE`**, as in PostgreSQL: several tables at once, `RESTART IDENTITY` / `CONTINUE IDENTITY`,
+  `CASCADE` / `RESTRICT`, `ONLY`.
+    - The tables are emptied without reading their rows, and indexes are cleared along with them.
+    - It is transactional: a rollback restores the rows and the identity sequences.
+    - A table that is referenced by a foreign key from a table outside the list gives `0A000`, unless `CASCADE` is used.
+
 ### Changed
 
 - The JDBC driver reports its version (`Driver.getMajorVersion`, `DatabaseMetaData.getDriverVersion`) from the

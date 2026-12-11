@@ -847,6 +847,21 @@ class DriverTest {
     }
 
     @Test
+    void truncateBetweenTests() throws Exception {
+        // typowe sprzątanie między testami (np. Spring): TRUNCATE ... RESTART IDENTITY CASCADE
+        try (Connection c = open(); Statement s = c.createStatement()) {
+            exec(c, "CREATE TABLE a (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)",
+                    "CREATE TABLE b (a BIGINT REFERENCES a)",
+                    "INSERT INTO a DEFAULT VALUES", "INSERT INTO a DEFAULT VALUES", "INSERT INTO b VALUES (2)");
+            assertEquals("0A000", assertThrows(SQLException.class, () -> s.executeUpdate("TRUNCATE a")).getSQLState());
+            assertEquals(0, s.executeUpdate("TRUNCATE TABLE a RESTART IDENTITY CASCADE"));
+            exec(c, "INSERT INTO a DEFAULT VALUES");
+            assertEquals("1", one(c, "SELECT id FROM a"));
+            assertEquals("0", one(c, "SELECT count(*) FROM b"));
+        }
+    }
+
+    @Test
     void savepoints() throws Exception {
         try (Connection c = open()) {
             assertTrue(c.getMetaData().supportsSavepoints());

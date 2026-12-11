@@ -51,7 +51,7 @@ const FUTURE_TYPES: &[&str] = &[
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
 const FUTURE_STATEMENTS: &[&str] = &[
     "analyze", "begin", "call", "comment", "commit", "copy", "do", "end", "grant", "lock",
-    "merge", "release", "revoke", "rollback", "savepoint", "start", "table", "truncate",
+    "merge", "release", "revoke", "rollback", "savepoint", "start", "table",
     "vacuum",
 ];
 
@@ -602,6 +602,7 @@ impl<'a> Parser<'a> {
             "insert" => self.insert().map(Statement::Insert),
             "update" => self.update().map(Statement::Update),
             "delete" => self.delete(),
+            "truncate" => self.truncate(),
             "create" if self.is_kw_at(1, "table") => self.create_table().map(Statement::CreateTable),
             "drop" if self.is_kw_at(1, "table") => self.drop_table(),
             "alter" if self.is_kw_at(1, "table") => self.alter_table(),
@@ -1287,6 +1288,26 @@ impl<'a> Parser<'a> {
         self.reject(&["using"])?;
         let filter = self.where_clause()?;
         Ok(Statement::Delete { table, filter, returning: self.returning()? })
+    }
+
+    /// `ONLY` i `*` dotyczą dziedziczenia tabel, którego nie ma – oba warianty znaczą to samo.
+    fn truncate(&mut self) -> Result<Statement> {
+        self.advance();
+        self.eat_kw("table");
+        let names = self.comma_list(|p| {
+            p.eat_kw("only");
+            let name = p.table_name()?;
+            if p.is_op("*") {
+                p.advance();
+            }
+            Ok(name)
+        })?;
+        let restart = self.eat_kws(&["restart", "identity"]);
+        if !restart {
+            self.eat_kws(&["continue", "identity"]);
+        }
+        let cascade = self.cascade();
+        Ok(Statement::Truncate { names, restart, cascade })
     }
 
     fn where_clause(&mut self) -> Result<Option<Expr>> {

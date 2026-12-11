@@ -318,6 +318,53 @@ pub fn drop_tables(w: &mut WriteView, names: &[Name], if_exists: bool, cascade: 
     Ok(())
 }
 
+/// `TRUNCATE`: opróżnia tabele bez czytania wierszy (jak `DELETE` bez `WHERE`, ale też z kluczami obcymi:
+/// tabela wskazywana przez inną tabelę spoza listy to błąd, a z `CASCADE` ta tabela też jest czyszczona).
+/// Jak w PostgreSQL nie uruchamia akcji kluczy obcych (`ON DELETE`) i nie zwraca liczby wierszy.
+pub fn truncate(w: &mut WriteView, env: Env, names: &[Name], restart: bool, cascade: bool) -> Result<()> {
+    let mut tables: Vec<Table> = Vec::new();
+    for n in names {
+        let Some(t) = catalog::load(&mut *w, &n.text)? else {
+            return Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", n.text), n.pos));
+        };
+        if !tables.iter().any(|x| x.name == t.name) {
+            tables.push(t);
+        }
+    }
+    let all = catalog::load_all(&mut *w)?;
+    // dopisuje tabele wskazujące, aż lista przestanie rosnąć (kaskada przez kilka poziomów)
+    let mut i = 0;
+    while i < tables.len() {
+        let target = tables[i].name.clone();
+        for other in &all {
+            if tables.iter().any(|x| x.name == other.name) || !other.foreign.iter().any(|f| f.table == target) {
+                continue;
+            }
+            if !cascade {
+                let mut e = sql_err("0A000", "cannot truncate a table referenced in a foreign key constraint");
+                set_detail(&mut e, format!("Table \"{}\" references \"{}\".", other.name, target));
+                return Err(e);
+            }
+            tables.push(other.clone());
+        }
+        i += 1;
+    }
+    for t in &tables {
+        for ix in &t.indexes {
+            catalog::clear_index_storage(&mut *w, ix)?;
+        }
+        BTree::new(&mut *w, t.tree()).clear()?;
+        if restart {
+            for seq in t.columns.iter().filter_map(|c| c.sequence.as_deref()) {
+                if let Some(seq) = env.shared.objects.sequence(w, true, seq)? {
+                    catalog::alter_sequence(w, &env.shared.objects, &seq, seq.options, Some(seq.options.start))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- ALTER TABLE
 
 pub fn alter_table(w: &mut WriteView, env: Env, name: &Name, if_exists: bool, actions: &[Alter]) -> Result<()> {

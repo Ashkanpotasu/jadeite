@@ -6,7 +6,7 @@ supported); Jadeite never silently does something different.
 ## SQL
 
 - **Not yet supported:**
-    - `TRUNCATE` and views (planned for 0.2.0).
+    - Views (planned for 0.2.0).
     - Array types (planned for 0.3.0). `unnest` accepts only `ARRAY[...]` and `'{...}'::type[]` literals.
     - `NATURAL` joins and `LATERAL` before a subquery.
     - Data-modifying statements inside `WITH`.

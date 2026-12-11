@@ -196,7 +196,7 @@ czas i awarie – jak TigerBeetle).
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 12. **Wersja 0.2.0** (decyzja właściciela, grudzień 2026: luki, na które trafi każdy przenoszący testy z H2, po kolei, osobne commity):
-   ✅ baza w pamięci (`Db::memory`, `jdbc:jadeite:mem:`), ✅ savepointy, `TRUNCATE` i widoki. Tablice (zmiana formatu) – w 0.3.0.
+   ✅ baza w pamięci (`Db::memory`, `jdbc:jadeite:mem:`), ✅ savepointy, ✅ `TRUNCATE` i widoki. Tablice (zmiana formatu) – w 0.3.0.
 
 ## Stan obecny (fazy 1–8, 9a–9e; wydanie 0.1.0 w Maven Central)
 
@@ -614,6 +614,16 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   połączenie między wątkami, także wirtualnymi (dlatego błąd idzie w odpowiedzi, nie przez zmienną wątku jak w SQLite).
   `getString` daje tekst jak PostgreSQL (boolean `t`/`f` jak pgjdbc; test porównuje z `::text`), `getObject` – typy jak pgjdbc
   (smallint → Integer, json → String). Klucze generowane: dopisanie `RETURNING` do INSERT/UPDATE/DELETE (jak pgjdbc).
+- **`TRUNCATE` (0.2.0)**: jak w PostgreSQL (`ONLY`, `*`, `RESTART`/`CONTINUE IDENTITY`, `CASCADE`/`RESTRICT`), bez zmiany formatu.
+  Czyści drzewa jak `DELETE` bez `WHERE` (`BTree::clear`, `clear_index_storage`), bez akcji `ON DELETE`; tabela wskazywana przez tabelę
+  spoza listy → `0A000` z detalem `Table "x" references "y".`, z `CASCADE` lista rośnie aż do domknięcia. `RESTART IDENTITY` = `ALTER SEQUENCE
+  RESTART` sekwencji kolumn (`Column::sequence`), w transakcji (rollback przywraca). Wynik: 0 wierszy (JDBC `executeUpdate` = 0, jak pgjdbc).
+- **Widoki (0.2.0, w toku)** – decyzje właściciela (grudzień 2026): **zależności jak w PostgreSQL** (wariant „A”: widok wiązany przy
+  `CREATE VIEW`, `SELECT *` rozwinięte na stałą listę kolumn, w pliku zapisane zależności od tabel i kolumn; `DROP TABLE`/`DROP COLUMN`
+  z zależnym widokiem → 2BP01, z `CASCADE` znika też widok; `RENAME` tabeli lub kolumny poprawia tekst widoku; `ALTER COLUMN TYPE` kolumny
+  używanej przez widok → błąd; format 18) – wariant „tekst sprawdzany przy użyciu” odrzucony, bo migracja przechodząca na Jadeite padałaby na
+  PostgreSQL. **Zapis przez widok od razu** (proste widoki jak w PostgreSQL, z `WITH [LOCAL | CASCADED] CHECK OPTION`) i **widoki
+  zmaterializowane razem ze zwykłymi** (`CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`).
 - **Savepointy (0.2.0)** – decyzja właściciela: SQL + metody `Transaction::savepoint/rollback_to/release`. Bez zmiany formatu pliku
   i WAL: savepoint wypycha brudne strony pisarza do WAL (bez flagi commit) i zapamiętuje `pager::Mark` = pozycja WAL (`WalMark`: koniec,
   suma łańcuchowa, mapa `pending`) + nagłówek; `rollback_to` czyści `dirty` i cofa koniec WAL (LSN nie wraca – rośnie dalej). Cofnięcie
@@ -850,7 +860,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `ORDER BY` w agregacie, `jsonb - text[]`, `jsonb_set_lax`, `jsonb_path_*`; ścieżki tylko jako literał.
 - Indeksy: bez `DESC`, `NULLS`, `COLLATE`, `INCLUDE`, `CONCURRENTLY`; implikacja dla indeksów częściowych tylko prosta
   (PostgreSQL dowodzi też `x > 10` ⇒ `x > 5`).
-- SQL: brak `TRUNCATE`, widoków, `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed zmianą danych i zmian danych w `WITH`, `RANGE n`/`GROUPS`/`EXCLUDE`/`FILTER` w oknach, dziedziczenia okien, `NATURAL`, `LATERAL` przed podzapytaniem, `UPDATE FROM`, `DELETE USING`, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
+- SQL: brak widoków, `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed zmianą danych i zmian danych w `WITH`, `RANGE n`/`GROUPS`/`EXCLUDE`/`FILTER` w oknach, dziedziczenia okien, `NATURAL`, `LATERAL` przed podzapytaniem, `UPDATE FROM`, `DELETE USING`, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);
   klucz główny i indeksu

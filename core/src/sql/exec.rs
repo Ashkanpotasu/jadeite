@@ -235,6 +235,7 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::Insert(i) => return insert(w, env, i),
         Statement::Update(u) => return update(w, env, u),
         Statement::Delete { table, filter, returning } => return delete(w, env, table, filter.as_ref(), returning),
+        Statement::Truncate { names, restart, cascade } => ddl::truncate(w, env, names, *restart, *cascade)?,
         Statement::Explain(s) => return Ok(Outcome { count: 0, rows: Some(explain(Source::Borrowed(w), env, s)?) }),
         Statement::Set { .. } | Statement::Reset { .. } | Statement::Show { .. } => return Err(super::settings::no_session()),
         Statement::Savepoint(c) => return Err(super::outside_transaction(c)),

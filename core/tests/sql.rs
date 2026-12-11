@@ -4150,3 +4150,72 @@ fn savepoints() {
     tx.commit().unwrap();
     assert_eq!(s.query("SHOW hnsw.ef_search", &[]).unwrap().next().unwrap().unwrap()[0].to_string(), "70");
 }
+
+#[test]
+fn truncate_like_postgres() {
+    let db = Db::memory().unwrap();
+    for sql in [
+        "CREATE TABLE parent (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT UNIQUE)",
+        "CREATE TABLE child (id SERIAL PRIMARY KEY, p INT REFERENCES parent ON DELETE CASCADE)",
+        "CREATE TABLE grandchild (c INT REFERENCES child)",
+        "CREATE TABLE other (v TEXT, doc TSVECTOR)",
+        "CREATE INDEX ON other USING gin (doc)",
+        "CREATE INDEX ON other (v)",
+        "INSERT INTO parent (name) SELECT 'p' || g FROM generate_series(1, 500) g",
+        "INSERT INTO child (p) SELECT id FROM parent",
+        "INSERT INTO grandchild SELECT id FROM child WHERE id <= 10",
+        "INSERT INTO other SELECT 'v' || g, to_tsvector('simple', 'kot ' || g) FROM generate_series(1, 300) g",
+    ] {
+        db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // tabela wskazywana przez inną spoza listy
+    let e = sql_error(db.execute("TRUNCATE parent", &[]));
+    assert_eq!((e.code, e.message.as_str()), ("0A000", "cannot truncate a table referenced in a foreign key constraint"));
+    assert_eq!(e.detail.as_deref(), Some("Table \"child\" references \"parent\"."));
+    assert_eq!(code(&db, "TRUNCATE parent, child"), "0A000"); // grandchild wskazuje child
+    assert_eq!(code(&db, "TRUNCATE nothing"), "42P01");
+    assert_eq!(code(&db, "TRUNCATE other, nothing"), "42P01");
+    assert_eq!(show(&db, "SELECT count(*) FROM other"), "300"); // błąd nie zmienił niczego
+
+    // ONLY, *, TABLE, powtórzona nazwa, CONTINUE IDENTITY; indeksy (B-drzewo i GIN) też puste
+    assert_eq!(db.execute("TRUNCATE TABLE ONLY other, other * CONTINUE IDENTITY RESTRICT", &[]).unwrap(), 0);
+    assert_eq!(show(&db, "SELECT count(*) FROM other"), "0");
+    assert_eq!(show(&db, "SELECT count(*) FROM other WHERE v = 'v1'"), "0");
+    assert_eq!(show(&db, "SELECT count(*) FROM other WHERE doc @@ 'kot'"), "0");
+    db.execute("INSERT INTO other VALUES ('v1', 'kot')", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT v FROM other WHERE doc @@ 'kot' AND v = 'v1'"), "v1");
+
+    // rollback przywraca wiersze i sekwencję
+    let mut tx = db.begin().unwrap();
+    tx.execute("TRUNCATE grandchild, child, parent RESTART IDENTITY", &[]).unwrap();
+    tx.rollback();
+    assert_eq!(show(&db, "SELECT count(*) FROM child"), "500");
+
+    // CASCADE przez dwa poziomy; ON DELETE się nie uruchamia (nic do kaskady), sekwencje bez RESTART idą dalej
+    db.execute("TRUNCATE parent CASCADE", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT (SELECT count(*) FROM parent), (SELECT count(*) FROM child), (SELECT count(*) FROM grandchild)"), "0|0|0");
+    db.execute("INSERT INTO parent (name) VALUES ('a')", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT id FROM parent"), "501");
+    db.execute("INSERT INTO child (p) VALUES (501)", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT id FROM child"), "501");
+
+    // RESTART IDENTITY zeruje IDENTITY i SERIAL (sekwencje należące do kolumn)
+    db.execute("TRUNCATE parent, child RESTART IDENTITY CASCADE", &[]).unwrap();
+    db.execute("INSERT INTO parent (name) VALUES ('a'), ('b')", &[]).unwrap();
+    db.execute("INSERT INTO child (p) VALUES (2)", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT id, name FROM parent ORDER BY id"), "1|a; 2|b");
+    assert_eq!(show(&db, "SELECT id, p FROM child"), "1|2");
+    // klucz obcy nadal sprawdzany, UNIQUE nadal działa
+    assert_eq!(code(&db, "INSERT INTO child (p) VALUES (7)"), "23503");
+    assert_eq!(code(&db, "INSERT INTO parent (name) VALUES ('a')"), "23505");
+
+    // samoodwołanie nie przeszkadza
+    db.execute("CREATE TABLE tree (id INT PRIMARY KEY, up INT REFERENCES tree)", &[]).unwrap();
+    db.execute("INSERT INTO tree VALUES (1, NULL), (2, 1)", &[]).unwrap();
+    db.execute("TRUNCATE tree", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT count(*) FROM tree"), "0");
+    db.check_integrity().unwrap();
+
+    // tylko do odczytu
+    assert_eq!(db.read().query("TRUNCATE tree", &[]).err().unwrap().sqlstate(), "25006");
+}

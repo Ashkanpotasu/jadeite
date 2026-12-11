@@ -160,6 +160,8 @@ pub enum Statement {
     Explain(Box<Select>),
     Update(Update),
     Delete { table: TableRef, filter: Option<Expr>, returning: Vec<SelectItem> },
+    /// `TRUNCATE [TABLE] [ONLY] nazwa [*], ... [RESTART | CONTINUE IDENTITY] [CASCADE | RESTRICT]`.
+    Truncate { names: Vec<Name>, restart: bool, cascade: bool },
     CreateSequence { name: Name, if_not_exists: bool, options: SequenceOptions },
     DropSequence { names: Vec<Name>, if_exists: bool },
     CreateIndex {
