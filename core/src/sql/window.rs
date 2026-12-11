@@ -11,7 +11,7 @@ use super::expr::{Aggregate, Binder, Bound, Subqueries, Ty, Typed, coerce, commo
 use super::plan::{SortKey, row_count};
 use super::run::{self, Accumulator, Cx, compare_keys};
 use super::types::{DataType, Value};
-use crate::error::{Result, sql_err, sql_err_at};
+use crate::error::{Result, sql_err, sql_err_at, no_match};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Window {
@@ -146,7 +146,7 @@ impl Binder<'_> {
         let mut bound = args.iter().map(|a| self.bind(a)).collect::<Result<Vec<_>>>()?;
         let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
         let missing = format!("function {name}({}) does not exist", types.join(", "));
-        let missing = || sql_err("42883", missing.clone());
+        let missing = || no_match(missing.clone());
         let int = |e: Typed| match coerce(e, DataType::Integer)? {
             (e, Ty::Is(DataType::SmallInt | DataType::Integer)) => Ok(e),
             _ => Err(missing()),

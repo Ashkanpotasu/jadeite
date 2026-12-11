@@ -32,7 +32,7 @@ import java.util.Locale;
 @SuppressWarnings("restricted") // FFM: ładowanie biblioteki i wywołania natywne – cel tej klasy
 final class Native {
     /** Wersja protokołu – musi być równa {@code PROTOCOL} w {@code ffi/src/lib.rs}. */
-    static final int PROTOCOL = 8;
+    static final int PROTOCOL = 9;
 
     private static final ValueLayout.OfLong U64 = ValueLayout.JAVA_LONG;
     private static final ValueLayout.OfLong SIZE = ValueLayout.JAVA_LONG; // size_t na 64-bitowych systemach

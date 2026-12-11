@@ -13,7 +13,7 @@ use super::expr::{Binder, Bound, Subqueries, Ty, Typed, coerce, common_type, eva
 use super::json::{self, Json, Jsonb, Kind, PNode, Spanned};
 use super::numeric::Numeric;
 use super::types::{DataType, Value, parse_text};
-use crate::error::{Result, sql_err, sql_err_at};
+use crate::error::{Result, sql_err, sql_err_at, no_match};
 
 pub fn is_srf(name: &str) -> bool {
     matches!(
@@ -128,7 +128,7 @@ fn bind_all(b: &Binder, args: &[Expr]) -> Result<Vec<Typed>> {
 
 fn missing(name: &str, args: &[Typed]) -> crate::error::Error {
     let types: Vec<&str> = args.iter().map(|a| a.1.name()).collect();
-    sql_err("42883", format!("function {name}({}) does not exist", types.join(", ")))
+    no_match(format!("function {name}({}) does not exist", types.join(", ")))
 }
 
 /// `generate_series(start, stop [, step])` dla liczb całkowitych i `numeric`.
@@ -160,13 +160,13 @@ fn series(b: &Binder, name: &str, args: &[Expr]) -> Result<(Vec<Bound>, DataType
         for a in bound {
             let (e, t) = output(coerce(a, ty)?)?;
             if !t.is_moment() {
-                return Err(sql_err("42883", format!("function {name}({}, ...) does not exist", t.base_name())));
+                return Err(no_match(format!("function {name}({}, ...) does not exist", t.base_name())));
             }
             out.push(if t == ty { e } else { Bound::Cast { expr: Box::new(e), to: ty, explicit: false } });
         }
         match output(coerce(step, DataType::Interval(IntervalFields::All, None))?)? {
             (e, DataType::Interval(..)) => out.push(e),
-            (_, t) => return Err(sql_err("42883", format!("function {name}(timestamp, timestamp, {}) does not exist", t.base_name()))),
+            (_, t) => return Err(no_match(format!("function {name}(timestamp, timestamp, {}) does not exist", t.base_name()))),
         }
         return Ok((out, ty));
     } else {
@@ -187,7 +187,7 @@ type Arrays = (Vec<Bound>, Vec<Option<usize>>, Vec<DataType>);
 /// albo literał `'{...}'::typ[]` – elementy stają się zwykłymi wyrażeniami.
 fn unnest(b: &Binder, args: &[Expr]) -> Result<Arrays> {
     if args.is_empty() {
-        return Err(sql_err("42883", "function unnest() does not exist"));
+        return Err(no_match("function unnest() does not exist"));
     }
     let (mut elements, mut arrays, mut types) = (Vec::new(), Vec::new(), Vec::new());
     let unsupported = || sql_err("0A000", "arrays are not supported yet: unnest accepts only ARRAY[...] or a literal '{...}'::type[]");

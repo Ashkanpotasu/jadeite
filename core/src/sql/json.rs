@@ -40,7 +40,9 @@ const T_OBJECT: u8 = 6;
 const MAX_DEPTH: usize = 1000;
 
 pub(crate) fn err(code: &'static str, message: impl Into<String>, detail: Option<String>) -> Error {
-    Error::Sql(Box::new(SqlError { code, message: message.into(), detail, position: None }))
+    let mut e = SqlError::new(code, message);
+    e.detail = detail;
+    Error::Sql(Box::new(e))
 }
 
 fn invalid(detail: impl Into<String>) -> Error {

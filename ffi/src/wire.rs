@@ -30,7 +30,7 @@ use jadeite::{
 
 /// Błąd SQL zbudowany poza rdzeniem.
 pub fn sql_error(code: &'static str, message: impl Into<String>) -> Error {
-    Error::Sql(Box::new(SqlError { code, message: message.into(), detail: None, position: None }))
+    Error::Sql(Box::new(SqlError::new(code, message)))
 }
 
 /// Uszkodzony bufor od Javy – błąd sterownika, nie danych (kod jak „protocol_violation” w PostgreSQL).
@@ -250,7 +250,7 @@ impl Out {
         }
     }
 
-    /// Błąd: `[SQLState 5 B][treść][szczegóły albo brak][pozycja i32, 0 = brak]`.
+    /// Błąd: `[SQLState 5 B][treść][szczegóły albo brak][podpowiedź albo brak][pozycja i32, 0 = brak]`.
     pub fn error(&mut self, e: &Error) {
         let code = e.sqlstate().as_bytes();
         self.0.extend_from_slice(&code[..5]);
@@ -258,10 +258,12 @@ impl Out {
             Error::Sql(s) => {
                 self.str(&s.message);
                 self.opt_str(s.detail.as_deref());
+                self.opt_str(s.hint.as_deref());
                 self.i32(s.position.map_or(0, |p| i32::try_from(p).unwrap_or(i32::MAX)));
             }
             other => {
                 self.str(&other.to_string());
+                self.opt_str(None);
                 self.opt_str(None);
                 self.i32(0);
             }

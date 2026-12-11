@@ -4582,6 +4582,16 @@ fn writing_through_views_like_postgres() {
         };
         fails(&statement, "0A000", &format!("cannot {message} view \"{view}\""), Some(detail));
     }
+    // podpowiedzi jak w PostgreSQL
+    let hint = |sql: &str| sql_error(db.execute(sql, &[])).hint;
+    assert_eq!(hint("INSERT INTO d VALUES (1)").as_deref(), Some("To enable inserting into the view, provide an INSTEAD OF INSERT trigger or an unconditional ON INSERT DO INSTEAD rule."));
+    assert_eq!(hint("UPDATE d SET b = 1").as_deref(), Some("To enable updating the view, provide an INSTEAD OF UPDATE trigger or an unconditional ON UPDATE DO INSTEAD rule."));
+    assert_eq!(hint("DELETE FROM d").as_deref(), Some("To enable deleting from the view, provide an INSTEAD OF DELETE trigger or an unconditional ON DELETE DO INSTEAD rule."));
+    assert_eq!(hint("UPDATE v SET double = 1"), None);
+    assert_eq!(hint("DROP TABLE t").as_deref(), Some("Use DROP ... CASCADE to drop the dependent objects too."));
+    assert_eq!(hint("DROP TABLE v").as_deref(), Some("Use DROP VIEW to remove a view."));
+    assert_eq!(hint("DROP VIEW t").as_deref(), Some("Use DROP TABLE to remove a table."));
+    assert_eq!(hint("CREATE VIEW bad AS SELECT DISTINCT b FROM t WITH CHECK OPTION").as_deref(), Some("Views containing DISTINCT are not automatically updatable."));
     // ...ale bez kolumn do zmiany da się usuwać (jak w PostgreSQL)
     assert_eq!(run("DELETE FROM k WHERE c = 2"), 1);
     assert_eq!(show(&db, "SELECT id FROM t"), "2; 6");
@@ -4722,4 +4732,25 @@ fn random_writes_through_views_match_writes_to_table() {
     }
     assert_eq!(show(&through, "SELECT * FROM a ORDER BY id"), show(&direct, "SELECT * FROM a ORDER BY id"));
     through.check_integrity().unwrap();
+}
+
+
+/// 42883 z podpowiedzią o rzutowaniu, jak w PostgreSQL.
+#[test]
+fn missing_function_and_operator_hints() {
+    let db = Db::memory().unwrap();
+    let hint = |sql: &str| {
+        let e = sql_error(db.query(sql, &[]).map(|_| 0));
+        assert_eq!(e.code, "42883", "{sql}");
+        e.hint
+    };
+    let function = Some("No function matches the given name and argument types. You might need to add explicit type casts.".to_string());
+    let operator = Some("No operator matches the given name and argument types. You might need to add explicit type casts.".to_string());
+    assert_eq!(hint("SELECT lower(1)"), function);
+    assert_eq!(hint("SELECT * FROM generate_series(1, 'a'::text)"), function);
+    assert_eq!(hint("SELECT 1 + 'a'::text"), operator);
+    assert_eq!(hint("SELECT - 'a'::text"), operator);
+    // bez podpowiedzi tam, gdzie PostgreSQL jej nie daje
+    let e = sql_error(db.query("SELECT 1 FROM nope", &[]).map(|_| 0));
+    assert_eq!((e.code, e.hint), ("42P01", None));
 }

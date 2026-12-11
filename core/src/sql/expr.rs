@@ -22,7 +22,7 @@ use super::vecfn::{self, VecCall};
 use super::sets::Ctes;
 use super::window::Window;
 use super::types::{DataType, Value, can_cast, cast, compare, float_overflow, int_value, out_of_range, parse_text, real};
-use crate::error::{Error, Result, sql_err, sql_err_at};
+use crate::error::{Error, Result, sql_err, sql_err_at, no_match};
 use crate::pager::PageRead;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -397,7 +397,7 @@ pub type Typed = (Bound, Ty);
 const BOOL: Ty = Ty::Is(DataType::Boolean);
 
 pub fn no_operator(op: &str, l: Ty, r: Ty) -> Error {
-    sql_err("42883", format!("operator does not exist: {} {op} {}", l.name(), r.name()))
+    no_match(format!("operator does not exist: {} {op} {}", l.name(), r.name()))
 }
 
 /// Zamienia literał bez typu na wartość typu `t`; inne wyrażenia zostawia bez zmian.
@@ -782,7 +782,7 @@ impl<'a> Binder<'a> {
         }
         let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
         let missing = format!("function {name}({}) does not exist or is not supported", types.join(", "));
-        let missing = || sql_err("42883", missing.clone());
+        let missing = || no_match(missing.clone());
         let started = || *self.now.get_or_init(super::now);
         let constant = |v: Value, t| Ok((Bound::Const(v), Ty::Is(t)));
         match (name, bound.len()) {
@@ -910,7 +910,7 @@ impl<'a> Binder<'a> {
                 let (e, t) = self.output(a)?;
                 (Some(e), t)
             }
-            _ => return Err(sql_err("42883", format!("function {name} with these arguments does not exist"))),
+            _ => return Err(no_match(format!("function {name} with these arguments does not exist"))),
         };
         if let Some(e) = &arg
             && self.windows.err() == Some("42803")
@@ -922,7 +922,7 @@ impl<'a> Binder<'a> {
         if distinct {
             ty.require(false)?;
         }
-        let missing = || sql_err("42883", format!("function {name}({}) does not exist", ty.base_name()));
+        let missing = || no_match(format!("function {name}({}) does not exist", ty.base_name()));
         let exact = DataType::Numeric(None);
         let (kind, result) = match name {
             "count" => (AggKind::Count, DataType::BigInt),
@@ -1208,7 +1208,7 @@ impl<'a> Binder<'a> {
         match self.bind(e)? {
             (e, Ty::Is(t)) if t.is_number() || is_interval(t) => Ok((e, t.general())),
             (_, Ty::Unknown) => Err(sql_err_at("42725", format!("operator is not unique: {op} unknown"), pos)),
-            (_, t) => Err(sql_err_at("42883", format!("operator does not exist: {op} {}", t.name()), pos)),
+            (_, t) => Err(no_match(format!("operator does not exist: {op} {}", t.name())).or_at(pos)),
         }
     }
 

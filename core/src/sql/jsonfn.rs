@@ -5,7 +5,7 @@ use super::ast::BinOp;
 use super::expr::{Bound, Subqueries, Ty, Typed, coerce, eval, no_operator, output};
 use super::json::{self, Json, Node, Step, Tree, err};
 use super::types::{DataType, Value};
-use crate::error::{Result, sql_err};
+use crate::error::{Result, sql_err, no_match};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum JsonOp {
@@ -173,7 +173,7 @@ pub fn is_function(name: &str) -> bool {
 /// Funkcje JSON (nazwa sprawdzona przez [`is_function`]).
 pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
     let types: Vec<&str> = args.iter().map(|a| a.1.name()).collect();
-    let missing = || sql_err("42883", format!("function {name}({}) does not exist", types.join(", ")));
+    let missing = || no_match(format!("function {name}({}) does not exist", types.join(", ")));
     // argument konkretnego typu JSON (literał bez typu przyjmuje ten typ)
     let of_type = |a: Typed, t: DataType| -> Result<Option<Bound>> {
         Ok(match coerce(a, t)? {

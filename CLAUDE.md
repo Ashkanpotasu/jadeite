@@ -258,7 +258,7 @@ czas i awarie – jak TigerBeetle).
 | `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–17 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW – tworzy go test `write_format16_fixture` z `#[ignore]`) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
-| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`), 8 = baza w pamięci (`mem:` w ścieżce, klucz `keepAlive`) |
+| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`), 8 = baza w pamięci (`mem:` w ścieżce, klucz `keepAlive`), 9 = podpowiedź (`hint`) w błędach |
 | `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie, własna sesja (`SET`, blok ustawień na transakcję JDBC); rejestr otwartych baz (jedno `Db` na plik albo nazwę `mem:` w procesie) |
 | `ffi/src/wire.rs` | Format wymiany z Javą: wartości, typy kolumn, błędy, ustawienia (to samo w `Wire.java`) |
 | `jdbc/…/Native.java` | Ładowanie biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`), wywołania FFM, kontrola wersji protokołu |
@@ -295,7 +295,7 @@ db.execute(sql, &[Value]) -> u64 / db.query(sql, &[Value]) -> Rows   // parametr
 let s = db.session();                          // Session: execute/query/begin/try_begin/read + ustawienia SET (8d2a)
 // query przyjmuje też INSERT/UPDATE/DELETE ... RETURNING i SELECT z nextval (własna transakcja pisząca)
 tx.execute / tx.query; r.query                // Rows: iterator Result<Row>; row[0], row.get("nazwa")
-                                              // Value, DataType, ColumnInfo, SqlError { code, message, detail, position }
+                                              // Value, DataType, ColumnInfo, SqlError { code, message, detail, hint, position } (#[non_exhaustive], SqlError::new)
 db.change_password("nowe")  // tylko zaszyfrowana baza; trwa tyle co otwarcie
 db.backup_to(path)          // spójna kopia online (to samo szyfrowanie i hasło); istniejący plik = błąd
 db.backup_with(path, BackupOptions { encryption: Encryption::Same | None | Password(p) })
@@ -651,6 +651,13 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   do `information_schema`). Domyślne wartości kolumn widoku (`ALTER VIEW ... SET DEFAULT`) – brak. `information_schema.views.view_definition` = nasz tekst, nie `pg_get_viewdef`.
   Liquibase czyta tekst widoku z `pg_views` dla całej rodziny PostgreSQL – podmienione `JadeiteViewDefinitionGenerator`em
   (`information_schema.views`); Flyway `clean` usuwa najpierw widoki (`DROP VIEW IF EXISTS ... CASCADE`).
+- **Podpowiedzi w błędach (0.2.0)** – decyzja właściciela (grudzień 2026): pole `SqlError::hint` (`HINT` z PostgreSQL), `SqlError` ma
+  `#[non_exhaustive]` (kolejne pola nie łamią API; poza crate'em błąd tworzy `SqlError::new`), w protokole z Javą po szczegółach (protokół 9),
+  w JDBC w treści wyjątku po `Detail:` jako `Hint:` (jak pgjdbc). `Display` błędu w Ruście podpowiedzi nie pokazuje. Wpisane: 42883 (funkcje
+  i operatory, `error::no_match` – każdy nowy błąd „function/operator does not exist” ma iść przez nią), 2BP01 (`ddl::CASCADE_HINT`, przy
+  indeksie ograniczenia „You can drop constraint ...”), `DROP TABLE` widoku / `DROP VIEW` tabeli, widoki bez zapisu i `WITH CHECK OPTION`.
+  **Reszta podpowiedzi PostgreSQL – do dopisania w późniejszym terminie** (przy okazji zmian w danym miejscu; tekst trzeba sprawdzić
+  z PostgreSQL, np. w zadaniu CI `postgres`). Zasada: podpowiedź tylko tam, gdzie daje ją PostgreSQL, i z tym samym tekstem.
 - **Savepointy (0.2.0)** – decyzja właściciela: SQL + metody `Transaction::savepoint/rollback_to/release`. Bez zmiany formatu pliku
   i WAL: savepoint wypycha brudne strony pisarza do WAL (bez flagi commit) i zapamiętuje `pager::Mark` = pozycja WAL (`WalMark`: koniec,
   suma łańcuchowa, mapa `pending`) + nagłówek; `rollback_to` czyści `dirty` i cofa koniec WAL (LSN nie wraca – rośnie dalej). Cofnięcie
@@ -888,7 +895,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Indeksy: bez `DESC`, `NULLS`, `COLLATE`, `INCLUDE`, `CONCURRENTLY`; implikacja dla indeksów częściowych tylko prosta
   (PostgreSQL dowodzi też `x > 10` ⇒ `x > 5`).
 - Widoki: brak zmaterializowanych (krok 3), `TEMP`/`RECURSIVE`, opcji `WITH (...)` poza `check_option`, `ALTER VIEW` poza
-  `RENAME`, wyzwalaczy `INSTEAD OF` i reguł (zapis tylko przez proste widoki), wartości domyślnych kolumn widoku; `nextval`, parametry i `FOR UPDATE` w widoku → `0A000`; brak podpowiedzi (`hint`) w błędach 42809 (`SqlError` nie ma pola).
+  `RENAME`, wyzwalaczy `INSTEAD OF` i reguł (zapis tylko przez proste widoki), wartości domyślnych kolumn widoku; `nextval`, parametry i `FOR UPDATE` w widoku → `0A000`.
+- Podpowiedzi (`hint`) są tylko w części błędów (patrz „Podpowiedzi w błędach”); pozostałe podpowiedzi PostgreSQL można dopisać później.
 - SQL: brak `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed zmianą danych i zmian danych w `WITH`, `RANGE n`/`GROUPS`/`EXCLUDE`/`FILTER` w oknach, dziedziczenia okien, `NATURAL`, `LATERAL` przed podzapytaniem, `UPDATE FROM`, `DELETE USING`, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);

@@ -322,29 +322,36 @@ final class Wire {
             };
         }
 
-        /** Błąd: {@code [SQLState 5 B][treść][szczegóły][pozycja i32]} jako wyjątek z podklasą wg klasy SQLState. */
+        /** Błąd: {@code [SQLState 5 B][treść][szczegóły][podpowiedź][pozycja i32]} jako wyjątek z podklasą wg klasy SQLState. */
         SQLException readError() {
             byte[] code = new byte[5];
             b.get(code);
             String state = new String(code, StandardCharsets.US_ASCII);
             String message = readString();
-            int n = b.getInt(b.position());
-            String detail = null;
-            if (n == -1) {
-                b.getInt();
-            } else {
-                detail = readString();
-            }
+            String detail = readOptionalString();
+            String hint = readOptionalString();
             int position = b.getInt();
-            return exception(state, message, detail, position);
+            return exception(state, message, detail, hint, position);
+        }
+
+        /** Tekst albo {@code null} (długość -1). */
+        private String readOptionalString() {
+            if (b.getInt(b.position()) == -1) {
+                b.getInt();
+                return null;
+            }
+            return readString();
         }
     }
 
-    /** Treść jak w sterowniku PostgreSQL: {@code ERROR}-podobna linia, potem szczegóły i pozycja. */
-    static SQLException exception(String state, String message, String detail, int position) {
+    /** Treść jak w sterowniku PostgreSQL: {@code ERROR}-podobna linia, potem szczegóły, podpowiedź i pozycja. */
+    static SQLException exception(String state, String message, String detail, String hint, int position) {
         StringBuilder text = new StringBuilder(message);
         if (detail != null) {
             text.append("\n  Detail: ").append(detail);
+        }
+        if (hint != null) {
+            text.append("\n  Hint: ").append(hint);
         }
         if (position > 0) {
             text.append("\n  Position: ").append(position);

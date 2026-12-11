@@ -8,7 +8,7 @@ use super::tsconfig::{self, Config};
 use super::tsearch::{Lexeme, MAX_DISTANCE, Node, Op, Position, TsQuery, TsVector};
 use super::tsmatch::{self, WEIGHTS};
 use super::types::{DataType, Value};
-use crate::error::{Error, Result, sql_err};
+use crate::error::{Error, Result, sql_err, no_match};
 
 /// Wywołanie funkcji pełnotekstowej (w `Bound` w `Box`).
 #[derive(Debug, Clone, PartialEq)]
@@ -148,7 +148,7 @@ fn rank_weights(list: Vec<Option<String>>) -> Result<[f32; 4]> {
 /// Funkcja z tego modułu (wywołać, gdy [`handles`] zwraca `true`).
 pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
     let types: Vec<&str> = args.iter().map(|a| a.1.name()).collect();
-    let missing = || sql_err("42883", format!("function {name}({}) does not exist or is not supported", types.join(", ")));
+    let missing = || no_match(format!("function {name}({}) does not exist or is not supported", types.join(", ")));
     let n = args.len();
     match name {
         "to_tsvector" | "to_tsquery" | "plainto_tsquery" | "phraseto_tsquery" | "websearch_to_tsquery" if (1..=2).contains(&n) => {

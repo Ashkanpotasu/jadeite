@@ -882,6 +882,12 @@ class DriverTest {
             }
             assertEquals("44000", assertThrows(SQLException.class,
                     () -> s.executeUpdate("UPDATE cheap SET price = 50")).getSQLState());
+            // podpowiedź po opisie, jak w pgjdbc
+            exec(c, "CREATE VIEW names AS SELECT DISTINCT name FROM item");
+            assertEquals("cannot insert into view \"names\"\n"
+                    + "  Detail: Views containing DISTINCT are not automatically updatable.\n"
+                    + "  Hint: To enable inserting into the view, provide an INSTEAD OF INSERT trigger or an unconditional ON INSERT DO INSTEAD rule.",
+                    assertThrows(SQLException.class, () -> s.executeUpdate("INSERT INTO names VALUES ('x')")).getMessage());
             assertEquals(1, s.executeUpdate("UPDATE cheap SET price = price + 1"));
             assertEquals(1, s.executeUpdate("DELETE FROM cheap WHERE name = 'tea'"));
             assertEquals("0", one(c, "SELECT count(*) FROM item"));

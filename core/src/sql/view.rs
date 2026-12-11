@@ -286,8 +286,8 @@ pub fn create_view(
         // jak w PostgreSQL sprawdzany jest tylko ten poziom (widok pod spodem – dopiero przy zapisie)
         let session = Session::new(w, &env.shared.objects, true, false);
         let b = Binder::plain(&[], env.now, Some(&session));
-        if bind_level(&b, &view.query, true)?.is_err() {
-            return Err(sql_err("0A000", "WITH CHECK OPTION is supported only on automatically updatable views"));
+        if let Err(reason) = bind_level(&b, &view.query, true)? {
+            return Err(sql_err("0A000", "WITH CHECK OPTION is supported only on automatically updatable views").with_hint(reason));
         }
     }
     catalog::save_view(w, &view)
@@ -366,7 +366,7 @@ fn describe(w: &mut WriteView, list: &[(String, String)], column: Option<(&str, 
 fn blocked(w: &mut WriteView, what: String, list: &[(String, String)], column: Option<(&str, &str)>) -> Result<()> {
     let mut e = sql_err("2BP01", format!("cannot drop {what} because other objects depend on it"));
     set_detail(&mut e, describe(w, list, column)?);
-    Err(e)
+    Err(e.with_hint(super::ddl::CASCADE_HINT))
 }
 
 /// Przed usunięciem relacji (albo jej kolumny): z `cascade` usuwa zależne widoki, bez – zgłasza 2BP01.
@@ -447,7 +447,7 @@ pub fn drop_views(w: &mut WriteView, names: &[Name], if_exists: bool, cascade: b
     for n in names {
         if catalog::load_view(&mut *w, &n.text)?.is_none() {
             if catalog::load(&mut *w, &n.text)?.is_some() {
-                return Err(not_a(n, "view"));
+                return Err(not_a(n, "view").with_hint("Use DROP TABLE to remove a table."));
             }
             if if_exists {
                 continue;
@@ -502,7 +502,7 @@ pub fn alter_view(w: &mut WriteView, env: Env, name: &Name, if_exists: bool, ren
     }
 }
 
-/// `"v" is not a table` (PostgreSQL dodaje podpowiedź, np. `Use DROP VIEW to remove a view.` – u nas nie ma pola na nią).
+/// `"v" is not a table` (przy DROP z podpowiedzią, np. `Use DROP VIEW to remove a view.`).
 pub fn not_a(n: &Name, what: &str) -> Error {
     sql_err_at("42809", format!("\"{}\" is not a {what}", n.text), n.pos)
 }
@@ -542,6 +542,15 @@ impl Op {
             Op::Insert => "insert into",
             Op::Update => "update",
             Op::Delete => "delete from",
+        }
+    }
+
+    /// Podpowiedź PostgreSQL przy widoku, przez który nie da się zmieniać danych.
+    fn hint(self) -> &'static str {
+        match self {
+            Op::Insert => "To enable inserting into the view, provide an INSTEAD OF INSERT trigger or an unconditional ON INSERT DO INSTEAD rule.",
+            Op::Update => "To enable updating the view, provide an INSTEAD OF UPDATE trigger or an unconditional ON UPDATE DO INSTEAD rule.",
+            Op::Delete => "To enable deleting from the view, provide an INSTEAD OF DELETE trigger or an unconditional ON DELETE DO INSTEAD rule.",
         }
     }
 
@@ -652,7 +661,7 @@ fn resolve(b: &Binder, v: &View, op: Op, above: bool, depth: usize) -> Result<Wr
     let level = bind_level(b, &v.query, op != Op::Delete)?.map_err(|reason| {
         let mut e = sql_err("0A000", format!("cannot {} view \"{}\"", op.on_view(), v.name));
         set_detail(&mut e, reason.into());
-        e
+        e.with_hint(op.hint())
     })?;
     // jak w PostgreSQL: warunek tego widoku jest sprawdzany, gdy ma on CHECK OPTION albo leży pod CASCADED
     let checked = v.check.is_some() || above;

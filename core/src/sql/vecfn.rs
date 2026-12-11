@@ -15,7 +15,7 @@ use super::vector::{
     self as vecs, HalfVec, Kind, SparseVec, Vector, cosine_distance, dense, f32_to_half, half_is_inf, half_is_zero, half_to_f32,
     sparse,
 };
-use crate::error::{Error, Result, sql_err};
+use crate::error::{Error, Result, sql_err, no_match};
 
 /// Wywołanie funkcji lub operatora z tego modułu (w `Bound` w `Box`).
 #[derive(Debug, Clone, PartialEq)]
@@ -224,7 +224,7 @@ fn bits_result(a: DataType, b: DataType) -> DataType {
 pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
     let types: Vec<Ty> = args.iter().map(|a| a.1).collect();
     let list = types.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ");
-    let missing = || sql_err("42883", format!("function {name}({list}) does not exist or is not supported"));
+    let missing = || no_match(format!("function {name}({list}) does not exist or is not supported"));
     let ambiguous = || sql_err("42725", format!("function {name}({list}) is not unique"));
     let n = args.len();
     let distance = |f, args: Vec<Typed>| -> Result<Typed> {
@@ -292,7 +292,7 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
                 Ty::Unknown => Err(sql_err("42725", "operator is not unique: ~ unknown")),
                 Ty::Is(t) if t.is_int() => Ok(call(VecFn::IntNot, vec![a.0], t)),
                 Ty::Is(t) if t.is_bits() => Ok(call(VecFn::Not, vec![a.0], t.general())),
-                Ty::Is(t) => Err(sql_err("42883", format!("operator does not exist: ~ {}", t.base_name()))),
+                Ty::Is(t) => Err(no_match(format!("operator does not exist: ~ {}", t.base_name()))),
             }
         }
         _ => Err(missing()),

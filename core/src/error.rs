@@ -28,27 +28,46 @@ pub enum Error {
     Sql(Box<SqlError>),
 }
 
-/// Szczegóły błędu SQL – kod, treść i pozycja takie, jakie podałby PostgreSQL.
+/// Szczegóły błędu SQL – kod, treść, opis, podpowiedź i pozycja takie, jakie podałby PostgreSQL.
+///
+/// `#[non_exhaustive]`: mogą dojść nowe pola (jak `hint` w 0.2.0); poza biblioteką błąd tworzy [`SqlError::new`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SqlError {
     /// Pięcioznakowy kod SQLState, np. `23505` (naruszenie unikalności).
     pub code: &'static str,
     pub message: String,
     /// Dodatkowy opis, np. która wartość klucza się powtórzyła.
     pub detail: Option<String>,
+    /// Podpowiedź, co z tym zrobić (`HINT` w PostgreSQL), np. `Use DROP ... CASCADE to drop the dependent objects too.`
+    pub hint: Option<String>,
     /// Miejsce błędu w tekście SQL: numer znaku od 1.
     pub position: Option<usize>,
 }
 
+impl SqlError {
+    /// Błąd z kodem i treścią, bez opisu, podpowiedzi i pozycji.
+    pub fn new(code: &'static str, message: impl Into<String>) -> SqlError {
+        SqlError { code, message: message.into(), detail: None, hint: None, position: None }
+    }
+}
+
 pub(crate) fn sql_err(code: &'static str, message: impl Into<String>) -> Error {
-    Error::Sql(Box::new(SqlError { code, message: message.into(), detail: None, position: None }))
+    Error::Sql(Box::new(SqlError::new(code, message)))
 }
 
 /// Błąd z pozycją. Wewnątrz modułu `sql` pozycja to offset w bajtach; na numer znaku
 /// zamienia ją [`Error::with_char_position`] przy wyjściu do użytkownika.
 pub(crate) fn sql_err_at(code: &'static str, message: impl Into<String>, pos: usize) -> Error {
-    let position = Some(pos);
-    Error::Sql(Box::new(SqlError { code, message: message.into(), detail: None, position }))
+    sql_err(code, message).or_at(pos)
+}
+
+/// 42883 jak w PostgreSQL: nie ma funkcji ani operatora dla tych typów argumentów – z podpowiedzią o rzutowaniu.
+pub(crate) fn no_match(message: impl Into<String>) -> Error {
+    let message = message.into();
+    let what = if message.starts_with("operator") { "operator" } else { "function" };
+    let hint = format!("No {what} matches the given name and argument types. You might need to add explicit type casts.");
+    sql_err("42883", message).with_hint(hint)
 }
 
 impl Error {
@@ -65,6 +84,14 @@ impl Error {
             Error::PasswordRequired | Error::WrongPassword => "28P01",
             Error::NotEncrypted => "55000",
         }
+    }
+
+    /// Ustawia podpowiedź błędu SQL.
+    pub(crate) fn with_hint(mut self, hint: impl Into<String>) -> Error {
+        if let Error::Sql(e) = &mut self {
+            e.hint = Some(hint.into());
+        }
+        self
     }
 
     /// Dodaje pozycję, jeśli błąd SQL jeszcze jej nie ma.

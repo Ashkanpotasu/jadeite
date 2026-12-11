@@ -297,11 +297,14 @@ fn add_foreign_key(w: &mut WriteView, t: &mut Table, name: Option<&Name>, reserv
     Ok(())
 }
 
+/// Podpowiedź PostgreSQL przy 2BP01 („cannot drop ... because other objects depend on it”).
+pub(super) const CASCADE_HINT: &str = "Use DROP ... CASCADE to drop the dependent objects too.";
+
 pub fn drop_tables(w: &mut WriteView, names: &[Name], if_exists: bool, cascade: bool) -> Result<()> {
     for n in names {
         let Some(t) = catalog::load(&mut *w, &n.text)? else {
             if catalog::load_view(&mut *w, &n.text)?.is_some() {
-                return Err(view::not_a(n, "table"));
+                return Err(view::not_a(n, "table").with_hint("Use DROP VIEW to remove a view."));
             }
             if if_exists {
                 continue;
@@ -319,7 +322,7 @@ pub fn drop_tables(w: &mut WriteView, names: &[Name], if_exists: bool, cascade: 
             if !goes && !cascade {
                 let mut e = sql_err_at("2BP01", format!("cannot drop table {} because other objects depend on it", t.name), n.pos);
                 set_detail(&mut e, format!("a foreign key on table {} depends on table {}", other.name, t.name));
-                return Err(e);
+                return Err(e.with_hint(CASCADE_HINT));
             }
             other.foreign.retain(|f| f.table != t.name);
             catalog::save_table(w, &other)?;
@@ -765,7 +768,7 @@ fn release_referrers(w: &mut WriteView, t: &mut Table, cascade: bool, what: &str
     if !cascade && let Some(o) = others.iter().chain([&base]).find(|o| o.foreign.iter().any(broken)) {
         let mut e = sql_err("2BP01", format!("cannot drop {what} because other objects depend on it"));
         set_detail(&mut e, format!("a foreign key on table {} depends on it", o.name));
-        return Err(e);
+        return Err(e.with_hint(CASCADE_HINT));
     }
     t.foreign.retain(|f| !broken(f));
     for mut o in others.into_iter().filter(|o| o.foreign.iter().any(broken)) {
@@ -974,7 +977,8 @@ pub fn drop_index(w: &mut WriteView, n: &Name, if_exists: bool) -> Result<()> {
     let mut t = catalog::load(&mut *w, &owner)?.ok_or_else(|| Error::Corruption(format!("index without table \"{owner}\"")))?;
     let Some(i) = t.indexes.iter().position(|ix| ix.name == n.text && !ix.constraint) else {
         let msg = format!("cannot drop index {0} because constraint {0} on table {owner} requires it", n.text);
-        return Err(sql_err_at("2BP01", msg, n.pos));
+        let hint = format!("You can drop constraint {} on table {owner} instead.", n.text);
+        return Err(sql_err_at("2BP01", msg, n.pos).with_hint(hint));
     };
     let ix = t.indexes.remove(i);
     release_referrers(w, &mut t, false, &format!("index {}", n.text))?;
@@ -990,7 +994,7 @@ pub fn drop_sequence(w: &mut WriteView, env: Env, n: &Name, if_exists: bool) -> 
     let uses = |c: &Column| c.default.as_ref().is_some_and(|(_, text)| quoted.iter().any(|q| text.to_lowercase().contains(&q.to_lowercase())));
     if seq.owned || catalog::load_all(w)?.iter().any(|t| t.columns.iter().any(uses)) {
         let msg = format!("cannot drop sequence {} because other objects depend on it", n.text);
-        return Err(sql_err_at("2BP01", msg, n.pos));
+        return Err(sql_err_at("2BP01", msg, n.pos).with_hint(CASCADE_HINT));
     }
     catalog::drop_sequence(w, &seq)
 }

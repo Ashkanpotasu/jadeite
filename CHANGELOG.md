@@ -56,11 +56,17 @@ Focus: the gaps you hit first when you move tests from H2 to Jadeite.
         - `information_schema` reports `is_updatable`, `is_insertable_into` and `check_option` for views.
     - The database file format is now version 18. Older files open without conversion.
 
+- **Error hints**, as in PostgreSQL (`HINT`): `SqlError::hint` in Rust, and `Hint:` in the JDBC exception message
+  (after `Detail:`, like pgjdbc). For now: unknown functions and operators (`42883`), dropping objects that others
+  depend on (`2BP01`), `DROP TABLE` on a view and `DROP VIEW` on a table, and views that cannot be written to.
+
 ### Changed
 
 - The JDBC driver reports its version (`Driver.getMajorVersion`, `DatabaseMetaData.getDriverVersion`) from the
   artifact version instead of constants in the code.
 - Rust API: `StatementInfo` (from `Db::describe`) has a new `savepoint` field and is no longer `Copy`.
+- Rust API: `SqlError` has a new `hint` field and is `#[non_exhaustive]`. Outside the crate, create one with
+  `SqlError::new`.
 
 ## [0.1.0] – 2026-12-11
 
