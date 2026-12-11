@@ -54,7 +54,7 @@ fn pick_name(w: &mut WriteView, table: &str, base: &str, label: &str) -> Result<
 
 /// Typ, którego nie zapisujemy w tabeli ani indeksie (`regconfig` – tylko w wyrażeniach).
 fn storable(ty: DataType, pos: usize) -> Result<()> {
-    if ty == DataType::RegConfig {
+    if ty == DataType::RegConfig || ty.element() == Some(DataType::RegConfig) {
         return Err(sql_err_at("0A000", "type regconfig is supported only in expressions, not as a stored value", pos));
     }
     Ok(())

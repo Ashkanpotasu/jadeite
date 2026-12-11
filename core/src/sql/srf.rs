@@ -9,10 +9,10 @@
 use super::ast::{Expr, FuncRef};
 use super::exec::ColumnInfo;
 use super::interval::{self, Interval, IntervalFields};
-use super::expr::{Binder, Bound, Subqueries, Ty, Typed, coerce, common_type, eval, output};
+use super::expr::{Binder, Bound, Subqueries, Ty, Typed, coerce, eval, output};
 use super::json::{self, Json, Jsonb, Kind, PNode, Spanned};
 use super::numeric::Numeric;
-use super::types::{DataType, Value, parse_text};
+use super::types::{DataType, Value};
 use crate::error::{Result, sql_err, sql_err_at, no_match};
 
 pub fn is_srf(name: &str) -> bool {
@@ -50,10 +50,8 @@ pub enum Func {
 pub struct FuncScan {
     pub func: Func,
     pub name: String,
-    /// Argumenty; w `unnest` elementy wszystkich tablic po kolei.
+    /// Argumenty (w `unnest` – tablice).
     pub args: Vec<Bound>,
-    /// `unnest`: liczba elementów każdej tablicy (`None` = tablica NULL).
-    pub arrays: Vec<Option<usize>>,
     pub ordinality: bool,
     /// Argumenty czytają kolumny lewej strony JOIN-a (numerowane od początku jej wiersza).
     pub lateral: bool,
@@ -62,7 +60,7 @@ pub struct FuncScan {
 impl FuncScan {
     /// Czy wynik ma jedną kolumnę nazwaną jak funkcja (alias zmienia wtedy też nazwę kolumny).
     pub fn is_scalar(&self) -> bool {
-        matches!(self.func, Func::Series(_) | Func::Keys { .. } | Func::Scalar) || (self.func == Func::Unnest && self.arrays.len() == 1)
+        matches!(self.func, Func::Series(_) | Func::Keys { .. } | Func::Scalar) || (self.func == Func::Unnest && self.args.len() == 1)
     }
 }
 
@@ -72,14 +70,14 @@ pub fn bind(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>)> {
     if !is_srf(name) {
         return scalar(b, f);
     }
-    let (func, args, arrays, columns) = match name {
+    let (func, args, columns) = match name {
         "generate_series" => {
             let (args, ty) = series(b, name, &f.args)?;
-            (Func::Series(ty), args, Vec::new(), vec![column(name, ty)])
+            (Func::Series(ty), args, vec![column(name, ty)])
         }
         "unnest" => {
-            let (args, arrays, types) = unnest(b, &f.args)?;
-            (Func::Unnest, args, arrays, types.into_iter().map(|t| column("unnest", t)).collect())
+            let (args, types) = unnest(b, &f.args)?;
+            (Func::Unnest, args, types.into_iter().map(|t| column("unnest", t)).collect())
         }
         _ => {
             let json = name.starts_with("json_");
@@ -99,10 +97,10 @@ pub fn bind(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>)> {
             if t != Ty::Is(doc) {
                 return Err(wrong());
             }
-            (func, vec![e], Vec::new(), columns)
+            (func, vec![e], columns)
         }
     };
-    let scan = FuncScan { func, name: name.into(), args, arrays, ordinality: f.ordinality, lateral: false };
+    let scan = FuncScan { func, name: name.into(), args, ordinality: f.ordinality, lateral: false };
     Ok((scan, columns))
 }
 
@@ -114,7 +112,7 @@ fn scalar(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>)> {
     }
     let call = Expr::Call { name: name.into(), args: f.args.clone(), star: false, distinct: false, pos: f.name.pos };
     let (e, ty) = b.output(&call)?;
-    let scan = FuncScan { func: Func::Scalar, name: name.into(), args: vec![e], arrays: Vec::new(), ordinality: f.ordinality, lateral: false };
+    let scan = FuncScan { func: Func::Scalar, name: name.into(), args: vec![e], ordinality: f.ordinality, lateral: false };
     Ok((scan, vec![column(name, ty)]))
 }
 
@@ -180,51 +178,24 @@ fn series(b: &Binder, name: &str, args: &[Expr]) -> Result<(Vec<Bound>, DataType
     Ok((out, ty))
 }
 
-/// Elementy wszystkich tablic po kolei, ich liczby (`None` = NULL) i typy elementów.
-type Arrays = (Vec<Bound>, Vec<Option<usize>>, Vec<DataType>);
-
-/// `unnest(tablica, ...)`. Tablic jeszcze nie ma jako typu, więc argument to `ARRAY[...]`
-/// albo literał `'{...}'::typ[]` – elementy stają się zwykłymi wyrażeniami.
-fn unnest(b: &Binder, args: &[Expr]) -> Result<Arrays> {
+/// `unnest(tablica, ...)`: argumenty (tablice) i typy ich elementów.
+fn unnest(b: &Binder, args: &[Expr]) -> Result<(Vec<Bound>, Vec<DataType>)> {
     if args.is_empty() {
         return Err(no_match("function unnest() does not exist"));
     }
-    let (mut elements, mut arrays, mut types) = (Vec::new(), Vec::new(), Vec::new());
-    let unsupported = || sql_err("0A000", "arrays are not supported yet: unnest accepts only ARRAY[...] or a literal '{...}'::type[]");
-    for a in args {
-        let (items, ty): (Option<Vec<Bound>>, DataType) = match a {
-            Expr::Array(list, pos) => {
-                if list.is_empty() {
-                    return Err(sql_err_at("42P18", "cannot determine type of empty array", *pos));
-                }
-                let (items, t) = common_type(bind_all(b, list)?, "ARRAY")?;
-                (Some(items), t)
+    let bound = bind_all(b, args)?;
+    let (mut out, mut types) = (Vec::with_capacity(args.len()), Vec::with_capacity(args.len()));
+    for (e, ty) in bound.iter().cloned() {
+        match ty {
+            Ty::Is(t) if let Some(elem) = t.element() => {
+                out.push(e);
+                types.push(elem);
             }
-            Expr::ArrayCast { expr, to, pos } => match &**expr {
-                Expr::Array(list, _) => {
-                    let cast = |e: &Expr| b.output(&Expr::Cast { expr: Box::new(e.clone()), to: *to, pos: *pos }).map(|o| o.0);
-                    (Some(list.iter().map(cast).collect::<Result<_>>()?), *to)
-                }
-                Expr::String(s) => {
-                    let parse = |v: Option<String>| -> Result<Bound> {
-                        Ok(Bound::Const(match v {
-                            None => Value::Null,
-                            Some(v) => parse_text(&v, *to)?,
-                        }))
-                    };
-                    (Some(json::parse_text_array(s)?.into_iter().map(parse).collect::<Result<_>>()?), *to)
-                }
-                Expr::Null => (None, *to),
-                _ => return Err(unsupported()),
-            },
-            Expr::String(_) | Expr::Null => return Err(sql_err("42725", "function unnest(unknown) is not unique")),
-            _ => return Err(unsupported()),
-        };
-        arrays.push(items.as_ref().map(Vec::len));
-        elements.extend(items.into_iter().flatten());
-        types.push(ty);
+            Ty::Unknown if args.len() == 1 => return Err(sql_err("42725", "function unnest(unknown) is not unique")),
+            _ => return Err(missing("unnest", &bound)),
+        }
     }
-    Ok((elements, arrays, types))
+    Ok((out, types))
 }
 
 // ---------------------------------------------------------------- wykonanie
@@ -261,8 +232,14 @@ impl Scan {
         }
         let rows = match f.func {
             Func::Unnest => {
-                let mut values = args.into_iter();
-                let arrays: Vec<Vec<Value>> = f.arrays.iter().map(|n| values.by_ref().take(n.unwrap_or(0)).collect()).collect();
+                // tablica wielowymiarowa daje elementy po kolei; NULL – żadnego
+                let arrays: Vec<Vec<Value>> = args
+                    .into_iter()
+                    .map(|v| match v {
+                        Value::Array(a) => a.into_elements(),
+                        _ => Vec::new(),
+                    })
+                    .collect();
                 let len = arrays.iter().map(Vec::len).max().unwrap_or(0);
                 Rows::Unnest { arrays, i: 0, len }
             }

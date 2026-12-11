@@ -6,7 +6,8 @@ supported); Jadeite never silently does something different.
 ## SQL
 
 - **Not yet supported:**
-    - Array types (planned for 0.3.0). `unnest` accepts only `ARRAY[...]` and `'{...}'::type[]` literals.
+    - Array functions and operators (`array_agg`, `array_length`, `@>`, `&&`, `||` on arrays…), JDBC `java.sql.Array`
+      and GIN indexes on arrays (planned for the next 0.3.0 steps). Over JDBC, arrays are sent as text for now.
     - `NATURAL` joins and `LATERAL` before a subquery.
     - Data-modifying statements inside `WITH`.
     - `UPDATE ... FROM` and `DELETE ... USING`.

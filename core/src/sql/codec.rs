@@ -57,6 +57,8 @@ pub fn key_is_lossless(t: DataType) -> bool {
         // wektory (`-0` = `0`) i bity: klucz tylko pomijamy przy odczycie, wartość jest w wierszu
         && !t.is_vector()
         && !t.is_bits()
+        // tablica: klucze elementów bywają stratne, a odczyt z klucza tylko przeskakuje elementy
+        && !matches!(t, DataType::Array(_))
 }
 
 /// Dopisuje do klucza jedną wartość (nie NULL).
@@ -99,6 +101,7 @@ pub fn push_key(out: &mut Vec<u8>, v: &Value) {
         Value::HalfVec(v) => v.push_key(out),
         Value::SparseVec(v) => v.push_key(out),
         Value::Bit(b) => b.push_key(out),
+        Value::Array(a) => a.push_key(out),
         // `json` nie ma równości – binder nie dopuści go do kluczy; tu tylko bez paniki
         Value::Json(j) => {
             out.extend(j.as_str().bytes().filter(|&b| b != 0));
@@ -278,60 +281,60 @@ pub fn encode_row(table: &Table, row: &[Value]) -> Vec<u8> {
     for (i, &c) in cols.iter().enumerate() {
         match &row[c] {
             Value::Null => out[nulls + i / 8] |= 1 << (i % 8),
-            Value::Boolean(b) => out.push(*b as u8),
-            Value::Double(d) => out.extend(d.to_le_bytes()),
-            Value::Real(r) => out.extend(r.to_le_bytes()),
-            Value::Text(s) | Value::Char(s) => {
-                put_varint(&mut out, s.len() as u64);
-                out.extend(s.as_bytes());
-            }
-            Value::Bytea(b) => {
-                put_varint(&mut out, b.len() as u64);
-                out.extend(b);
-            }
-            Value::Uuid(u) => out.extend(u),
-            Value::Numeric(n) => n.encode(&mut out),
-            Value::Json(j) => {
-                put_varint(&mut out, j.as_str().len() as u64);
-                out.extend(j.as_str().as_bytes());
-            }
-            Value::Jsonb(j) => {
-                put_varint(&mut out, j.bytes().len() as u64);
-                out.extend(j.bytes());
-            }
-            Value::Interval(i) => {
-                for n in [i.months().into(), i.days().into(), i.micros()] {
-                    put_varint(&mut out, zigzag(n));
-                }
-            }
-            Value::TsVector(t) => {
-                let mut b = Vec::new();
-                t.encode(&mut b);
-                put_varint(&mut out, b.len() as u64);
-                out.extend(b);
-            }
-            Value::TsQuery(q) => {
-                let mut b = Vec::new();
-                q.encode(&mut b);
-                put_varint(&mut out, b.len() as u64);
-                out.extend(b);
-            }
-            Value::Vector(_) | Value::HalfVec(_) | Value::SparseVec(_) | Value::Bit(_) => {
-                let mut b = Vec::new();
-                match &row[c] {
-                    Value::Vector(x) => x.encode(&mut b),
-                    Value::HalfVec(x) => x.encode(&mut b),
-                    Value::SparseVec(x) => x.encode(&mut b),
-                    Value::Bit(x) => x.encode(&mut b),
-                    _ => unreachable!("vector or bit value"),
-                }
-                put_varint(&mut out, b.len() as u64);
-                out.extend(b);
-            }
-            v => put_varint(&mut out, zigzag(integer(v))),
+            v => put_value(&mut out, v),
         }
     }
     out
+}
+
+/// Jedna wartość (nie NULL) w postaci wiersza – także element tablicy.
+pub(crate) fn put_value(out: &mut Vec<u8>, v: &Value) {
+    match v {
+        Value::Null => {}
+        Value::Boolean(b) => out.push(*b as u8),
+        Value::Double(d) => out.extend(d.to_le_bytes()),
+        Value::Real(r) => out.extend(r.to_le_bytes()),
+        Value::Text(s) | Value::Char(s) => {
+            put_varint(out, s.len() as u64);
+            out.extend(s.as_bytes());
+        }
+        Value::Bytea(b) => {
+            put_varint(out, b.len() as u64);
+            out.extend(b);
+        }
+        Value::Uuid(u) => out.extend(u),
+        Value::Numeric(n) => n.encode(out),
+        Value::Json(j) => {
+            put_varint(out, j.as_str().len() as u64);
+            out.extend(j.as_str().as_bytes());
+        }
+        Value::Jsonb(j) => {
+            put_varint(out, j.bytes().len() as u64);
+            out.extend(j.bytes());
+        }
+        Value::Interval(i) => {
+            for n in [i.months().into(), i.days().into(), i.micros()] {
+                put_varint(out, zigzag(n));
+            }
+        }
+        Value::TsVector(_) | Value::TsQuery(_) | Value::Vector(_) | Value::HalfVec(_) | Value::SparseVec(_) | Value::Bit(_)
+        | Value::Array(_) => {
+            let mut b = Vec::new();
+            match v {
+                Value::TsVector(x) => x.encode(&mut b),
+                Value::TsQuery(x) => x.encode(&mut b),
+                Value::Vector(x) => x.encode(&mut b),
+                Value::HalfVec(x) => x.encode(&mut b),
+                Value::SparseVec(x) => x.encode(&mut b),
+                Value::Bit(x) => x.encode(&mut b),
+                Value::Array(x) => super::array::encode(x, &mut b),
+                _ => unreachable!("value with a length prefix"),
+            }
+            put_varint(out, b.len() as u64);
+            out.extend(b);
+        }
+        v => put_varint(out, zigzag(integer(v))),
+    }
 }
 
 fn zigzag(n: i64) -> u64 {
@@ -438,6 +441,23 @@ impl<'a> Reader<'a> {
             }
             DataType::TsVector => TsVector::decode(self).map(Value::TsVector).ok_or_else(corrupt),
             DataType::TsQuery => TsQuery::decode(self).map(Value::TsQuery).ok_or_else(corrupt),
+            // tablica: pełna wartość jest w wierszu (`key_is_lossless`); tu tylko przeskakujemy
+            DataType::Array(a) => {
+                loop {
+                    match self.u8()? {
+                        0 => break,
+                        1 => drop(self.key_value(a.element())?),
+                        2 => {}
+                        _ => return Err(corrupt()),
+                    }
+                }
+                let ndims = self.u8()? as usize;
+                if ndims > super::array::MAX_DIMS {
+                    return Err(corrupt());
+                }
+                self.bytes(ndims * 8)?;
+                Ok(Value::Null)
+            }
             // pełna wartość jest w wierszu (`key_is_lossless`); tu tylko przeskakujemy
             DataType::Vector(_) | DataType::HalfVec(_) => {
                 let width = if matches!(t, DataType::Vector(_)) { 4 } else { 2 };
@@ -504,7 +524,8 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn row_value(&mut self, t: DataType) -> Result<Value> {
+    /// Wartość typu `t` w postaci wiersza (kolumna albo element tablicy).
+    pub(crate) fn value(&mut self, t: DataType) -> Result<Value> {
         match t {
             DataType::Json => self.string().map(|s| Value::Json(Json::from_stored(s))),
             DataType::Jsonb => {
@@ -548,6 +569,14 @@ impl<'a> Reader<'a> {
                     _ => Err(corrupt()),
                 }
             }
+            DataType::Array(a) => {
+                let n = self.len()?;
+                let mut inner = Reader(self.bytes(n)?);
+                match super::array::decode(&mut inner, a.element()) {
+                    Some(v) if inner.0.is_empty() => Ok(Value::Array(Box::new(v))),
+                    _ => Err(corrupt()),
+                }
+            }
             DataType::Interval(..) => {
                 let months = i32::try_from(self.zigzag()?).map_err(|_| corrupt())?;
                 let days = i32::try_from(self.zigzag()?).map_err(|_| corrupt())?;
@@ -578,7 +607,7 @@ pub fn decode_row(table: &Table, key: &[u8], value: &[u8]) -> Result<Vec<Value>>
     let nulls = v.bytes(count.div_ceil(8))?;
     for (i, &c) in table.stored[..count].iter().enumerate() {
         row[c] = match nulls[i / 8] >> (i % 8) & 1 {
-            0 => v.row_value(table.columns[c].ty)?,
+            0 => v.value(table.columns[c].ty)?,
             _ => Value::Null,
         };
     }

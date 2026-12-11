@@ -6,6 +6,7 @@ use std::ops::Index;
 use std::sync::{Arc, Mutex};
 
 use super::Shared;
+use super::arrayfn::{self, Part};
 use super::ast::*;
 use super::catalog::{self, Sequence, Table, View};
 use super::codec::{Entries, encode_row, index_entries, part_values, row_key};
@@ -768,26 +769,56 @@ fn update(w: &mut WriteView, env: Env, u: &Update) -> Result<Outcome> {
     let shape = target.shape();
     let tables = scope(visible(&u.table), shape);
     let b = Binder { tables: &tables, ..plain };
-    let mut set: Vec<(usize, Bound)> = Vec::with_capacity(u.set.len());
-    for (n, e) in &u.set {
+    // (kolumna, wyrażenie, czy przypisanie do elementu tablicy)
+    let mut set: Vec<(usize, Bound, bool)> = Vec::with_capacity(u.set.len());
+    for (n, subs, e) in &u.set {
         let shown = target_column(shape, n)?;
         let c = target.column(shown, view::Op::Update)?;
-        if set.iter().any(|s| s.0 == c) {
+        let ty = t.columns[c].ty;
+        // `SET a[1] = x, a[2] = y` – kolejne przypisania do elementów tej samej kolumny działają po kolei (jak w PostgreSQL)
+        let earlier = set.iter().position(|s| s.0 == c);
+        if let Some(i) = earlier
+            && (subs.is_empty() || !set[i].2)
+        {
             return Err(sql_err_at("42601", format!("multiple assignments to same column \"{}\"", t.columns[c].name), n.pos));
         }
         let e = match e {
             Some(_) if t.columns[c].identity == Some(Identity::Always) => {
                 return Err(sql_err_at("428C9", format!("column \"{}\" can only be updated to DEFAULT", n.text), n.pos));
             }
+            Some(e) if !subs.is_empty() => {
+                let name = &shape.columns[shown].name;
+                let Some(elem) = ty.element() else {
+                    let msg = format!("cannot subscript type {} because it does not support subscripting", ty.base_name());
+                    return Err(sql_err_at("42804", msg, n.pos));
+                };
+                let (parts, bounds) = b.subscripts(subs, true)?;
+                let slice = parts.iter().any(|p| matches!(p, Part::Slice { .. }));
+                let value = b.assign(e, name, if slice { ty } else { elem })?;
+                let old = match earlier {
+                    Some(i) => set.remove(i).1,
+                    None => {
+                        let mut old = b.bind(&Expr::Column { table: None, name: n.clone() })?.0;
+                        target.remap(&mut old);
+                        old
+                    }
+                };
+                let mut bounds = bounds;
+                let mut value = value;
+                bounds.iter_mut().for_each(|e| target.remap(e));
+                target.remap(&mut value);
+                arrayfn::assign(old, parts, bounds, value, ty).0
+            }
             Some(e) => {
-                let mut e = b.assign(e, &shape.columns[shown].name, t.columns[c].ty)?;
+                let mut e = b.assign(e, &shape.columns[shown].name, ty)?;
                 target.remap(&mut e);
                 e
             }
             None => default_expr(&b, &t, c)?,
         };
-        set.push((c, e));
+        set.push((c, e, !subs.is_empty()));
     }
+    let set: Vec<(usize, Bound)> = set.into_iter().map(|(c, e, _)| (c, e)).collect();
     let (filter, rest) = target.filters(u.filter.as_ref().map(|f| b.boolean(f, "WHERE")).transpose()?);
     let mut returning = Returning::new(&b, &target, visible(&u.table), &u.returning)?;
     let used = session.into_used();

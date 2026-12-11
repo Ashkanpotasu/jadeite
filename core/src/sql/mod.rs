@@ -4,6 +4,8 @@
 //! wybór zakresu klucza) → wiersze. Opis tabel trzyma `catalog`, zapis wierszy – `codec`.
 
 mod access;
+mod array;
+mod arrayfn;
 mod ast;
 mod catalog;
 mod codec;
@@ -58,7 +60,8 @@ pub use system::catalog_scope;
 pub(crate) use settings::Settings;
 pub use tsearch::{TsQuery, TsVector};
 pub use vector::{HalfVec, SparseVec, Vector};
-pub use types::{DataType, Value};
+pub use array::{Array, Dimension};
+pub use types::{ArrayType, DataType, Value};
 
 use crate::btree::{BTree, Checker, Iter, Root, Source, TreeStats};
 use crate::error::{Error, Result, sql_err};

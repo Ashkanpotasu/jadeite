@@ -2,7 +2,9 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
 
+use super::array::{self, Array};
 use super::datetime::{self, DAY};
 use super::interval::{self, Interval, IntervalFields};
 use super::json::{self, Json, Jsonb};
@@ -65,6 +67,26 @@ pub enum DataType {
     Bit(Option<u32>),
     /// `bit varying(n)`: najwyżej `n` bitów; `None` = bez limitu.
     VarBit(Option<u32>),
+    /// Tablica (`integer[]`, `varchar(10)[]`): typ elementów z parametrami. Liczba wymiarów nie należy do typu
+    /// (jak w PostgreSQL `int[]` = `int[][]`). Tworzy go [`DataType::array_of`].
+    Array(&'static ArrayType),
+}
+
+/// Typ tablicy: typ elementów i nazwa (`integer[]`). Jeden obiekt na typ elementów na cały proces
+/// ([`DataType::array_of`]), dzięki czemu `DataType` zostaje mały i `Copy`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ArrayType {
+    elem: DataType,
+    name: &'static str,
+    /// Nazwa jak `udt_name` w PostgreSQL (`_int4`).
+    udt: &'static str,
+}
+
+impl ArrayType {
+    /// Typ elementów (z parametrami, np. `varchar(10)`).
+    pub fn element(&self) -> DataType {
+        self.elem
+    }
 }
 
 impl fmt::Display for DataType {
@@ -75,6 +97,7 @@ impl fmt::Display for DataType {
             DataType::Numeric(Some((p, s))) => write!(f, "numeric({p},{s})"),
             DataType::Vector(Some(n)) | DataType::HalfVec(Some(n)) | DataType::SparseVec(Some(n)) | DataType::Bit(Some(n))
             | DataType::VarBit(Some(n)) => write!(f, "{}({n})", self.base_name()),
+            DataType::Array(a) => write!(f, "{}[]", a.elem),
             DataType::Time(p @ 0..6) => write!(f, "time({p}) without time zone"),
             DataType::Timestamp(p @ 0..6) => write!(f, "timestamp({p}) without time zone"),
             DataType::Timestamptz(p @ 0..6) => write!(f, "timestamp({p}) with time zone"),
@@ -94,6 +117,30 @@ impl fmt::Display for DataType {
 }
 
 impl DataType {
+    /// Typ tablicy o elementach tego typu (tablica tablic to ta sama tablica, jak w PostgreSQL).
+    pub fn array_of(self) -> DataType {
+        static TYPES: Mutex<Vec<&'static ArrayType>> = Mutex::new(Vec::new());
+        let elem = self.element().unwrap_or(self);
+        let mut list = TYPES.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(t) = list.iter().find(|t| t.elem == elem) {
+            return DataType::Array(t);
+        }
+        // różnych typów elementów jest mało (typ z parametrami to osobny wpis), więc zostają na zawsze
+        let name = Box::leak(format!("{}[]", elem.base_name()).into_boxed_str());
+        let udt = Box::leak(format!("_{}", elem.internal_name()).into_boxed_str());
+        let t: &'static ArrayType = Box::leak(Box::new(ArrayType { elem, name, udt }));
+        list.push(t);
+        DataType::Array(t)
+    }
+
+    /// Typ elementów tablicy; `None` dla innych typów.
+    pub fn element(self) -> Option<DataType> {
+        match self {
+            DataType::Array(a) => Some(a.elem),
+            _ => None,
+        }
+    }
+
     /// Nazwa bez parametrów (tak PostgreSQL pisze typ w komunikatach o niezgodności).
     pub(crate) fn base_name(self) -> &'static str {
         match self {
@@ -124,10 +171,19 @@ impl DataType {
             DataType::SparseVec(_) => "sparsevec",
             DataType::Bit(_) => "bit",
             DataType::VarBit(_) => "bit varying",
+            DataType::Array(a) => a.name,
         }
     }
 
     /// Wewnętrzna nazwa PostgreSQL (nazwa kolumny wyniku dla `SELECT 1::int`).
+    /// Nazwa jak `udt_name` w `information_schema` (tablica: `_` + nazwa elementu, np. `_int4`).
+    pub(crate) fn udt_name(self) -> &'static str {
+        match self {
+            DataType::Array(a) => a.udt,
+            t => t.internal_name(),
+        }
+    }
+
     pub(crate) fn internal_name(self) -> &'static str {
         match self {
             DataType::Boolean => "bool",
@@ -157,6 +213,8 @@ impl DataType {
             DataType::SparseVec(_) => "sparsevec",
             DataType::Bit(_) => "bit",
             DataType::VarBit(_) => "varbit",
+            // `'{1}'::int[]` ma w PostgreSQL kolumnę `int4` (nazwa z typu w rzutowaniu)
+            DataType::Array(a) => a.elem.internal_name(),
         }
     }
 
@@ -192,6 +250,7 @@ impl DataType {
             DataType::SparseVec(_) => DataType::SparseVec(None),
             DataType::Bit(_) => DataType::Bit(None),
             DataType::VarBit(_) => DataType::VarBit(None),
+            DataType::Array(a) => a.elem.general().array_of(),
             t => t,
         }
     }
@@ -221,18 +280,21 @@ impl DataType {
     /// Sprawdza, czy typ ma kolejność (`ordering`) albo choć równość – potrzebne w ORDER BY,
     /// GROUP BY, DISTINCT, UNION itd. W PostgreSQL nie ma ich tylko `json`.
     pub(crate) fn require(self, ordering: bool) -> crate::error::Result<()> {
-        if self != DataType::Json {
+        if self != DataType::Json && self.element() != Some(DataType::Json) {
             return Ok(());
         }
         let what = if ordering { "an ordering" } else { "an equality" };
-        Err(crate::error::sql_err("42883", format!("could not identify {what} operator for type json")))
+        Err(crate::error::sql_err("42883", format!("could not identify {what} operator for type {}", self.base_name())))
     }
 
     /// Czy wartości obu typów można porównywać operatorami `=`, `<` itd.
     /// `json` nie ma nawet równości (jak w PostgreSQL); `jsonb` porównuje się tylko z `jsonb`.
     pub(crate) fn comparable(self, other: DataType) -> bool {
-        if self == DataType::Json || other == DataType::Json {
+        if self.require(false).is_err() || other.require(false).is_err() {
             return false;
+        }
+        if let (Some(a), Some(b)) = (self.element(), other.element()) {
+            return a.comparable(b);
         }
         (self.is_number() && other.is_number())
             || (self.is_string() && other.is_string())
@@ -286,6 +348,8 @@ pub enum Value {
     SparseVec(SparseVec),
     /// `bit(n)` i `bit varying(n)`.
     Bit(BitString),
+    /// Tablica (`integer[]` itd.). W `Box`, żeby nie powiększać `Value`.
+    Array(Box<Array>),
 }
 
 // `Value` jest w każdym wierszu i wyniku: nowe warianty nie mogą go powiększać (rzadkie i duże – w `Box`).
@@ -304,6 +368,12 @@ value_from!(bool => Boolean, i16 => SmallInt, i32 => Integer, i64 => BigInt, f64
             &str => Text, String => Text, &[u8] => Bytea, Vec<u8> => Bytea, Numeric => Numeric,
             Json => Json, Jsonb => Jsonb, Interval => Interval, TsVector => TsVector, TsQuery => TsQuery,
             Vector => Vector, HalfVec => HalfVec, SparseVec => SparseVec, BitString => Bit);
+
+impl From<Array> for Value {
+    fn from(a: Array) -> Value {
+        Value::Array(Box::new(a))
+    }
+}
 
 /// Chwila w czasie jako `TIMESTAMPTZ`.
 impl From<std::time::SystemTime> for Value {
@@ -355,6 +425,7 @@ impl fmt::Display for Value {
             Value::HalfVec(v) => write!(f, "{v}"),
             Value::SparseVec(v) => write!(f, "{v}"),
             Value::Bit(b) => write!(f, "{b}"),
+            Value::Array(a) => write!(f, "{a}"),
         }
     }
 }
@@ -437,6 +508,20 @@ impl Value {
             Value::Date(d) => datetime::check_date(d.into()).map(drop),
             Value::Time(t) if !(0..=DAY).contains(&t) => Err(sql_err("22008", "time out of range")),
             Value::Timestamp(t) | Value::Timestamptz(t) => datetime::check_timestamp(t).map(drop),
+            Value::Array(ref a) => {
+                let elem = a.element_type();
+                for v in a.elements() {
+                    match v.data_type() {
+                        None => {}
+                        Some(t) if t.general() == elem && t.element().is_none() => v.validate()?,
+                        Some(t) => {
+                            let msg = format!("array element of type {} does not match array type {}", t.base_name(), elem.array_of());
+                            return Err(sql_err("22023", msg));
+                        }
+                    }
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -469,6 +554,7 @@ impl Value {
             Value::HalfVec(_) => DataType::HalfVec(None),
             Value::SparseVec(_) => DataType::SparseVec(None),
             Value::Bit(_) => DataType::Bit(None),
+            Value::Array(a) => a.element_type().array_of(),
         })
     }
 }
@@ -519,6 +605,7 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
         (Value::HalfVec(a), Value::HalfVec(b)) => a.compare(b),
         (Value::SparseVec(a), Value::SparseVec(b)) => a.compare(b),
         (Value::Bit(a), Value::Bit(b)) => a.compare(b),
+        (Value::Array(a), Value::Array(b)) => array::compare_arrays(a, b),
         (Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_), _) => a.as_moment().cmp(&b.as_moment()),
         _ => match (a.as_i64(), b.as_i64()) {
             (Some(a), Some(b)) => a.cmp(&b),
@@ -632,6 +719,7 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         DataType::SparseVec(n) => SparseVec::parse(s, n).map(Value::SparseVec),
         // literał nie jest obcinany: `'101'::bit(1)` to błąd (jak w PostgreSQL), `B'101'::bit(1)` – obcięcie
         DataType::Bit(_) | DataType::VarBit(_) => fit_bits(BitString::parse(s)?, t, false).map(Value::Bit),
+        DataType::Array(a) => array::parse(s, a.element()).map(Value::from),
     }
 }
 
@@ -861,7 +949,10 @@ pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
     let bit_int = explicit
         && ((matches!(from, DataType::Integer | DataType::BigInt) && to == DataType::Bit(to.bit_len()))
             || (from.is_bits() && matches!(to, DataType::Integer | DataType::BigInt)));
+    // tablica → tablica: rzutowanie każdego elementu
+    let arrays = matches!((from.element(), to.element()), (Some(f), Some(t)) if can_cast(f, t, explicit));
     from.general() == to.general()
+        || arrays
         || moments
         || to.is_string()
         || (from.is_number() && to.is_number())
@@ -895,6 +986,10 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
         }
         (Value::Text(s), t) => parse_text(&s, t),
         (Value::Char(s), t) => parse_text(s.trim_end_matches(' '), t),
+        (Value::Array(a), DataType::Array(t)) => {
+            let to = t.element();
+            Ok(Value::from(a.map(to, |v| cast(v, to, explicit))?))
+        }
         (Value::Json(j), DataType::Jsonb) => Jsonb::parse(j.as_str()).map(Value::Jsonb),
         (Value::Jsonb(j), DataType::Json) => Ok(Value::Json(Json::from_stored(j.to_string()))),
         (Value::Jsonb(j), t) if t != DataType::Jsonb => {

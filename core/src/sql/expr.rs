@@ -7,7 +7,8 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::ast::{BinOp, Expr, Name, Over, Select};
+use super::arrayfn::{self, ArrayCall, Part};
+use super::ast::{BinOp, Expr, Name, Over, Select, Subscript};
 use super::catalog::{Objects, Sequence, Table, View};
 use super::view::Recorder;
 use super::numeric::Numeric;
@@ -74,6 +75,8 @@ pub enum Bound {
     Ts(Box<TsCall>),
     /// Funkcja lub operator wektorów albo ciągów bitów.
     Vec(Box<VecCall>),
+    /// `ARRAY[...]`, indeksy i wycinki tablic, `ANY`/`ALL` z tablicą, przypisanie do elementu.
+    Array(Box<ArrayCall>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -100,6 +103,8 @@ pub enum SubqueryKind {
     Exists,
     /// `wyrażenie op ANY/ALL (...)`
     Compare { expr: Bound, op: BinOp, all: bool },
+    /// `ARRAY(SELECT ...)` z typem elementów (bez parametrów typu).
+    Array(DataType),
 }
 
 impl PartialEq for Subquery {
@@ -211,6 +216,7 @@ impl Bound {
             Bound::Call(c) => c.args.iter_mut().collect(),
             Bound::Ts(c) => c.args.iter_mut().collect(),
             Bound::Vec(c) => c.args.iter_mut().collect(),
+            Bound::Array(c) => c.args.iter_mut().collect(),
         }
     }
 
@@ -473,6 +479,13 @@ pub fn comparable(op: &str, l: Typed, r: Typed) -> Result<(Typed, Typed)> {
     let before = (l.1, r.1);
     let (l, r) = unify(l, r)?;
     match (l.1, r.1) {
+        // `int[] = bigint[]`: tablice porównuje się element po elemencie, więc obie strony dostają wspólny typ
+        (Ty::Is(a), Ty::Is(b)) if a != b && a.element().is_some() && a.comparable(b) => {
+            let (mut both, t) = common_type(vec![l, r], "ARRAY")?;
+            let r = both.pop().unwrap_or(Bound::Const(Value::Null));
+            let l = both.pop().unwrap_or(Bound::Const(Value::Null));
+            Ok(((l, Ty::Is(t)), (r, Ty::Is(t))))
+        }
         (Ty::Is(a), Ty::Is(b)) if a.comparable(b) => Ok((l, r)),
         _ => Err(no_operator(op, before.0, before.1)),
     }
@@ -485,7 +498,7 @@ fn at<T>(r: Result<T>, pos: usize) -> Result<T> {
 
 /// Wspólny typ kilku argumentów (COALESCE): najszersza liczba, tekst albo najdokładniejszy czas.
 pub fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType)> {
-    let rank = |t: DataType| match t {
+    let rank = |t: DataType| match t.element().unwrap_or(t) {
         DataType::SmallInt | DataType::Date => 1,
         DataType::Integer | DataType::Timestamp(_) => 2,
         DataType::BigInt | DataType::Timestamptz(_) => 3,
@@ -1054,9 +1067,8 @@ impl<'a> Binder<'a> {
 
     pub fn bind(&self, e: &Expr) -> Result<Typed> {
         Ok(match e {
-            Expr::Array(_, pos) | Expr::ArrayCast { pos, .. } => {
-                return Err(sql_err_at("0A000", "arrays are not supported yet (only as an argument of unnest in FROM)", *pos));
-            }
+            Expr::Array(list, pos) => at(self.array(list, None), *pos)?,
+            Expr::Subscript { .. } | Expr::QuantifiedArray { .. } | Expr::ArraySelect(..) => self.bind_array(e)?,
             Expr::Null => (Bound::Const(Value::Null), Ty::Unknown),
             Expr::String(s) => (Bound::Const(Value::Text(s.clone())), Ty::Unknown),
             Expr::Boolean(b) => (Bound::Const(Value::Boolean(*b)), BOOL),
@@ -1142,65 +1154,110 @@ impl<'a> Binder<'a> {
             }
             Expr::Case { .. } | Expr::Window { .. } | Expr::Scalar(..) | Expr::Exists(_) | Expr::Quantified { .. } => self.bind_nested(e)?,
             Expr::Call { name, args, star, distinct, pos } => at(self.call(name, args, *star, *distinct), *pos)?,
-            Expr::Cast { expr, to, pos } if to.is_vector() && matches!(**expr, Expr::Array(..) | Expr::ArrayCast { .. }) => {
-                at(self.array_to_vector(expr, *to), *pos)?
-            }
-            Expr::Cast { expr, to, pos } => {
-                let e = self.bind(expr)?;
-                let (e, ty) = match e.1 {
-                    // VARCHAR(n) i BIT(n) w jawnym rzutowaniu obcinają (bit także dopełnia), więc literał musi przejść przez `cast`
-                    Ty::Unknown if to.is_string() => at(coerce(e, DataType::Text), *pos)?,
-                    Ty::Unknown if to.is_bits() => at(coerce(e, to.general()), *pos)?,
-                    _ => at(coerce(e, *to), *pos)?,
-                };
-                match ty {
-                    Ty::Is(from) if can_cast(from, *to, true) => {
-                        (Bound::Cast { expr: Box::new(e), to: *to, explicit: true }, Ty::Is(*to))
-                    }
-                    Ty::Is(from) => {
-                        let msg = format!("cannot cast type {} to {}", from.base_name(), to.base_name());
-                        return Err(sql_err_at("42846", msg, *pos));
-                    }
-                    Ty::Unknown => unreachable!("coerce gives every literal a type"),
-                }
-            }
+            Expr::Cast { expr, to, pos } => at(self.cast(expr, *to), *pos)?,
         })
     }
 
-    /// `ARRAY[...]::vector`, `'{...}'::real[]::halfvec` itd. (tablice liczb – jedyne rzutowanie tablic, jakie mamy).
+    /// `x::typ`, `CAST(x AS typ)`. `ARRAY[...]::typ[]` przekazuje typ elementów do literałów w środku (jak w PostgreSQL),
+    /// tablica liczb rzutowana na wektor idzie przez `vecfn::from_array`.
     #[inline(never)]
-    fn array_to_vector(&self, e: &Expr, to: DataType) -> Result<Typed> {
-        let unsupported = || sql_err("0A000", "arrays are not supported yet: only ARRAY[...] or a literal '{...}'::type[] can be cast to a vector");
-        let (items, t): (Vec<Bound>, DataType) = match e {
-            Expr::Array(list, pos) => {
-                if list.is_empty() {
-                    return Err(sql_err_at("42P18", "cannot determine type of empty array", *pos));
-                }
-                common_type(list.iter().map(|e| self.bind(e)).collect::<Result<_>>()?, "ARRAY")?
-            }
-            Expr::ArrayCast { expr, to: elem, pos } => match &**expr {
-                Expr::Array(list, _) => {
-                    let cast = |e: &Expr| self.output(&Expr::Cast { expr: Box::new(e.clone()), to: *elem, pos: *pos }).map(|o| o.0);
-                    (list.iter().map(cast).collect::<Result<_>>()?, *elem)
-                }
-                Expr::String(s) => {
-                    let parse = |v: Option<String>| -> Result<Bound> {
-                        Ok(Bound::Const(match v {
-                            None => Value::Null,
-                            Some(v) => parse_text(&v, *elem)?,
-                        }))
-                    };
-                    (super::json::parse_text_array(s)?.into_iter().map(parse).collect::<Result<_>>()?, *elem)
-                }
-                Expr::Null => return Ok((Bound::Const(Value::Null), Ty::Is(to))),
-                _ => return Err(unsupported()),
-            },
-            _ => return Err(unsupported()),
+    fn cast(&self, expr: &Expr, to: DataType) -> Result<Typed> {
+        let e = match expr {
+            Expr::Array(list, pos) if to.element().is_some() => at(self.array(list, to.element().map(DataType::general)), *pos)?,
+            e => self.bind(e)?,
         };
-        if !t.is_number() {
-            return Err(sql_err("42846", format!("cannot cast type {}[] to {}", t.base_name(), to.base_name())));
+        if to.is_vector()
+            && let Ty::Is(from) = e.1
+            && let Some(elem) = from.element()
+        {
+            if !elem.is_number() {
+                return Err(sql_err("42846", format!("cannot cast type {} to {}", from.base_name(), to.base_name())));
+            }
+            return Ok(vecfn::from_array(e.0, to));
         }
-        Ok(vecfn::from_array(items, to))
+        let string = |t: DataType| t.is_string() || t.is_bits();
+        let (e, ty) = match e.1 {
+            // VARCHAR(n) i BIT(n) w jawnym rzutowaniu obcinają (bit także dopełnia), więc literał musi przejść przez `cast`
+            Ty::Unknown if to.is_string() => coerce(e, DataType::Text)?,
+            Ty::Unknown if to.is_bits() || to.element().is_some_and(string) => coerce(e, to.general())?,
+            _ => coerce(e, to)?,
+        };
+        match ty {
+            Ty::Is(from) if can_cast(from, to, true) => Ok((Bound::Cast { expr: Box::new(e), to, explicit: true }, Ty::Is(to))),
+            Ty::Is(from) => Err(sql_err("42846", format!("cannot cast type {} to {}", from.base_name(), to.base_name()))),
+            Ty::Unknown => unreachable!("coerce gives every literal a type"),
+        }
+    }
+
+    /// `ARRAY[...]`; `hint` = typ elementów z rzutowania wokół (`ARRAY[]::int[]`, `ARRAY['1']::int[]`).
+    fn array(&self, list: &[Expr], hint: Option<DataType>) -> Result<Typed> {
+        if list.is_empty() {
+            return match hint {
+                Some(t) => Ok(arrayfn::build(Vec::new(), t, false)),
+                None => Err(sql_err("42P18", "cannot determine type of empty array")
+                    .with_hint("Explicitly cast to the desired type, for example ARRAY[]::integer[].")),
+            };
+        }
+        let inner = list.iter().any(|e| matches!(e, Expr::Array(..)));
+        let mut items = Vec::with_capacity(list.len());
+        for e in list {
+            let b = match e {
+                Expr::Array(l, pos) => at(self.array(l, hint), *pos)?,
+                e => self.bind(e)?,
+            };
+            items.push(match (hint, b.1) {
+                (Some(t), Ty::Unknown) if !inner => coerce(b, t)?,
+                _ => b,
+            });
+        }
+        let nested = inner || items.iter().any(|(_, t)| matches!(t, Ty::Is(t) if t.element().is_some()));
+        let (items, t) = common_type(items, "ARRAY")?;
+        if nested && t.element().is_none() {
+            return Err(sql_err("42804", format!("ARRAY types {} and {} cannot be matched", t.base_name(), t.array_of().base_name())));
+        }
+        Ok(arrayfn::build(items, t, nested))
+    }
+
+    /// Indeksy, wycinki, `ANY`/`ALL` z tablicą i `ARRAY(SELECT ...)`.
+    #[inline(never)]
+    fn bind_array(&self, e: &Expr) -> Result<Typed> {
+        Ok(match e {
+            Expr::Subscript { expr, subs, pos } => {
+                let array = self.bind(expr)?;
+                let (parts, bounds) = at(self.subscripts(subs, false), *pos)?;
+                at(arrayfn::subscript(array, parts, bounds), *pos)?
+            }
+            Expr::QuantifiedArray { expr, op, all, array, pos } => {
+                at(arrayfn::quantify(*op, *all, self.bind(expr)?, self.bind(array)?), *pos)?
+            }
+            Expr::ArraySelect(s, pos) => {
+                let (plan, ty) = at(self.subquery(s, true), *pos)?;
+                let elem = ty.element().unwrap_or(ty).general();
+                (Bound::Subquery(Box::new(Subquery::new(SubqueryKind::Array(ty.general()), plan))), Ty::Is(elem.array_of()))
+            }
+            _ => unreachable!("called only for array expressions"),
+        })
+    }
+
+    /// Indeksy tablicy: rodzaje części i podane granice (liczby całkowite).
+    pub fn subscripts(&self, subs: &[Subscript], assignment: bool) -> Result<(Vec<Part>, Vec<Bound>)> {
+        let mut parts = Vec::with_capacity(subs.len());
+        let mut bounds = Vec::new();
+        for s in subs {
+            match s {
+                Subscript::Index(e) => {
+                    parts.push(Part::Index);
+                    bounds.push(arrayfn::subscript_index(self.bind(e)?, assignment)?);
+                }
+                Subscript::Slice(l, u) => {
+                    parts.push(Part::Slice { lower: l.is_some(), upper: u.is_some() });
+                    for e in l.iter().chain(u) {
+                        bounds.push(arrayfn::subscript_index(self.bind(e)?, assignment)?);
+                    }
+                }
+            }
+        }
+        Ok((parts, bounds))
     }
 
     /// Argument jednoargumentowego `+` lub `-`.
@@ -1592,6 +1649,7 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
         Bound::Call(c) => Cow::Owned(func::eval_call(c, row, cx)?),
         Bound::Ts(c) => Cow::Owned(tsfn::eval_ts(c, row, cx)?),
         Bound::Vec(c) => Cow::Owned(vecfn::eval_vec(c, row, cx)?),
+        Bound::Array(c) => Cow::Owned(arrayfn::eval_array(c, row, cx)?),
         _ => unreachable!("handled in eval"),
     })
 }

@@ -367,9 +367,9 @@ fn bind_operator(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     }
 }
 
-/// `ARRAY[...]::typ` dla typu wektorowego: wektor z liczb, potem zwykłe rzutowanie (rodzaj i wymiar).
-pub fn from_array(items: Vec<Bound>, to: DataType) -> Typed {
-    let v = call(VecFn::FromArray, items, DataType::Vector(None)).0;
+/// Tablica liczb rzutowana na typ wektorowy: wektor z liczb, potem zwykłe rzutowanie (rodzaj i wymiar).
+pub fn from_array(array: Bound, to: DataType) -> Typed {
+    let v = call(VecFn::FromArray, vec![array], DataType::Vector(None)).0;
     (Bound::Cast { expr: Box::new(v), to, explicit: true }, Ty::Is(to))
 }
 
@@ -446,8 +446,16 @@ pub fn eval_vec(c: &VecCall, row: &[Value], cx: Subqueries) -> Result<Value> {
         a.push(eval(e, row, cx)?.into_owned());
     }
     if c.f == VecFn::FromArray {
-        let mut out = Vec::with_capacity(a.len());
-        for v in a {
+        let array = match a.pop() {
+            Some(Value::Array(array)) => array,
+            Some(Value::Null) => return Ok(Value::Null),
+            _ => return Err(corrupt("array")),
+        };
+        if array.dims().len() > 1 {
+            return Err(sql_err("22000", "array must be 1-D"));
+        }
+        let mut out = Vec::with_capacity(array.elements().len());
+        for v in array.into_elements() {
             match cast(v, DataType::Real, true)? {
                 Value::Real(r) => out.push(r),
                 Value::Null => return Err(sql_err("22004", "array must not contain nulls")),

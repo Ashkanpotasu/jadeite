@@ -94,6 +94,14 @@ impl Error {
         self
     }
 
+    /// Ustawia szczegóły błędu SQL.
+    pub(crate) fn with_detail(mut self, detail: impl Into<String>) -> Error {
+        if let Error::Sql(e) = &mut self {
+            e.detail = Some(detail.into());
+        }
+        self
+    }
+
     /// Dodaje pozycję, jeśli błąd SQL jeszcze jej nie ma.
     pub(crate) fn or_at(mut self, pos: usize) -> Error {
         if let Error::Sql(e) = &mut self {

@@ -54,7 +54,7 @@ use crate::wal::{Commit, FrameRef, POINT_PAGE, WalWriter, now_micros};
 
 pub const MAGIC: &[u8; 8] = b"JADEITE\0";
 /// 18 = widoki w katalogu (`sql/catalog.rs`, klucz [6]).
-pub const FORMAT_VERSION: u32 = 18;
+pub const FORMAT_VERSION: u32 = 19;
 /// Najstarsza wersja, którą umiemy otworzyć. Wersja 3 nie miała katalogu SQL, a jego pola
 /// w nagłówku były zerami (= „brak tabel”), więc plik nie wymaga przebudowy: pierwszy
 /// zapis nagłówka podbija numer wersji. Wersja 4 miała prostsze opisy tabel w katalogu

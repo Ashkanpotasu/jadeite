@@ -152,7 +152,7 @@ fn error_codes() {
         ("CREATE TABLE x (a VARCHAR(0))", "22023"), ("DROP TABLE nope", "42P01"), ("DROP TABLE IF EXISTS nope", "ok"),
         // znane PostgreSQL, u nas jeszcze nie: wyraźny błąd zamiast cichego pominięcia
         ("SELECT * FROM t NATURAL JOIN t x", "0A000"), ("SELECT * FROM t, LATERAL (SELECT 1) x", "0A000"),
-        ("UPDATE t SET n = 1 FROM t x", "0A000"), ("DELETE FROM t USING t x", "0A000"), ("SELECT 1 = ANY ('{1}')", "0A000"),
+        ("UPDATE t SET n = 1 FROM t x", "0A000"), ("DELETE FROM t USING t x", "0A000"), ("SELECT 1 = ANY ('{1}')", "ok"),
         ("CREATE TABLE x (a INT DEFAULT (SELECT 1))", "0A000"), ("CREATE TABLE x (a INT CHECK (a IN (SELECT 1)))", "0A000"),
         ("DELETE FROM t RETURNING (SELECT 1)", "0A000"),
         // JOIN-y i podzapytania
@@ -1541,7 +1541,7 @@ fn older_file_is_upgraded_by_first_compressed_value() {
     db.reopen();
     db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
     db.db = None;
-    assert_eq!(version(&db.path), 18);
+    assert_eq!(version(&db.path), 19);
     db.reopen();
     assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
     db.check_integrity().unwrap();
@@ -2496,9 +2496,9 @@ fn set_returning_functions_in_from() {
         ("SELECT * FROM generate_series(DATE '2026-01-01', DATE '2026-02-01')", "42883"),
         ("SELECT * FROM unnest('{1}')", "42725"),
         ("SELECT * FROM unnest(ARRAY[])", "42P18"),
-        ("SELECT * FROM d, unnest(d.n::int[])", "0A000"),
+        ("SELECT * FROM d, unnest(d.n::int[])", "42846"),
+        ("SELECT * FROM unnest(1)", "42883"),
         ("SELECT * FROM unnest('{1,x}'::int[])", "22P02"),
-        ("SELECT ARRAY[1]", "0A000"),
         ("SELECT generate_series(1, 3)", "0A000"),
         ("SELECT * FROM jsonb_array_elements('{}')", "22023"),
         ("SELECT * FROM jsonb_array_elements('1')", "22023"),
@@ -4035,7 +4035,7 @@ fn wal_versions_1_and_2_are_recovered() {
         assert_eq!(db.last_commit(), commit + 1);
         assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 32, "WAL po checkpoincie ma sam nagłówek");
         let header = std::fs::read(&db.path).unwrap();
-        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 18);
+        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 19);
     }
 }
 
@@ -5168,4 +5168,81 @@ fn deepest_inputs_fit_on_a_small_stack() {
             .join()
             .unwrap();
     });
+}
+
+#[test]
+fn arrays_like_postgres() {
+    let db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT[], b TEXT ARRAY, c VARCHAR(3)[][], d BIGINT ARRAY[4])",
+        "INSERT INTO t VALUES (1, '{1,2,3}', '{x,\"y z\",NULL}', '{{ab,cd},{ef,gh}}', ARRAY[10,20])",
+        "INSERT INTO t VALUES (2, ARRAY[4,NULL,6], ARRAY['a'], NULL, '[0:1]={7,8}')",
+        "INSERT INTO t VALUES (3, '{}', '{}', '{}', NULL)",
+    ]);
+    // tekst wyjścia jak w PostgreSQL
+    assert_eq!(show(&db, "SELECT a, b, c, d FROM t ORDER BY id"),
+        "{1,2,3}|{x,\"y z\",NULL}|{{ab,cd},{ef,gh}}|{10,20}; {4,NULL,6}|{a}|NULL|[0:1]={7,8}; {}|{}|{}|NULL");
+    // indeksy i wycinki
+    assert_eq!(show(&db, "SELECT a[1], a[3], a[4], a[0], c[2][1], c[1], d[0] FROM t WHERE id = 1"), "1|3|NULL|NULL|ef|NULL|NULL");
+    assert_eq!(show(&db, "SELECT d[0], d[1], d[2] FROM t WHERE id = 2"), "7|8|NULL");
+    assert_eq!(show(&db, "SELECT a[2:3], a[:2], a[2:], a[5:9], c[1:2][2:2], c[2:2][1:], c[1:2][2] FROM t WHERE id = 1"),
+        "{2,3}|{1,2}|{2,3}|{}|{{cd},{gh}}|{{ef,gh}}|{{ab,cd},{ef,gh}}");
+    assert_eq!(show(&db, "SELECT a[NULL], a[NULL:2] FROM t WHERE id = 1"), "NULL|NULL");
+    // ARRAY[...] i ARRAY(SELECT ...)
+    assert_eq!(show(&db, "SELECT ARRAY[1,2], ARRAY[[1,2],[3,4]], ARRAY[ARRAY['a'],ARRAY['b']], ARRAY[1, 2.5], ARRAY[]::int[]"),
+        "{1,2}|{{1,2},{3,4}}|{{a},{b}}|{1,2.5}|{}");
+    assert_eq!(show(&db, "SELECT ARRAY(SELECT id FROM t ORDER BY id DESC), ARRAY(SELECT id FROM t WHERE false)"), "{3,2,1}|{}");
+    assert_eq!(show(&db, "SELECT ARRAY(SELECT a FROM t WHERE id < 3 ORDER BY id)"), "{{1,2,3},{4,NULL,6}}");
+    assert_eq!(show(&db, "SELECT ARRAY['1','2']::int[], '{1,2}'::int[] = ARRAY[1,2]::bigint[], '{abcd}'::varchar(2)[]"), "{1,2}|true|{ab}");
+    // ANY / ALL
+    assert_eq!(show(&db, "SELECT id FROM t WHERE 2 = ANY(a) OR 'a' = ANY(b) ORDER BY id"), "1; 2");
+    assert_eq!(show(&db, "SELECT 5 = ANY(a), 5 <> ALL(a), 4 < ALL(a), 1 = ANY('{1,2}') FROM t ORDER BY id"),
+        "false|true|false|true; NULL|NULL|false|true; false|true|true|true");
+    // porównania i sortowanie (array_cmp)
+    assert_eq!(show(&db, "SELECT ARRAY[1,2] < ARRAY[1,3], ARRAY[1,2] < ARRAY[1,2,0], ARRAY[1,NULL] > ARRAY[1,5], ARRAY[1,NULL] = ARRAY[1,NULL]"),
+        "true|true|true|true");
+    assert_eq!(show(&db, "SELECT id FROM t ORDER BY a DESC"), "2; 1; 3");
+    assert_eq!(show(&db, "SELECT count(DISTINCT x) FROM (VALUES (ARRAY[1]), (ARRAY[1]), (ARRAY[2])) v(x)"), "2");
+    // przypisanie do elementów
+    db.execute("UPDATE t SET a[2] = 20, a[5] = 50, b[0] = 'zero' WHERE id = 1", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT a, b FROM t WHERE id = 1"), "{1,20,3,NULL,50}|[0:3]={zero,x,\"y z\",NULL}");
+    db.execute("UPDATE t SET a[1:2] = ARRAY[8,9], c[1][2] = 'zz' WHERE id = 1", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT a, c FROM t WHERE id = 1"), "{8,9,3,NULL,50}|{{ab,zz},{ef,gh}}");
+    db.execute("UPDATE t SET c[1] = 'q' WHERE id = 2", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT c FROM t WHERE id = 2"), "{q}");
+    // unnest kolumny
+    assert_eq!(show(&db, "SELECT x FROM t, unnest(t.a) x WHERE id = 2"), "4; NULL; 6");
+    assert_eq!(show(&db, "SELECT * FROM unnest(ARRAY[1,2], '{a}'::text[])"), "1|a; 2|NULL");
+    // klucz główny i indeks na tablicy
+    db.execute("CREATE TABLE k (a INT[] PRIMARY KEY)", &[]).unwrap();
+    db.execute("INSERT INTO k VALUES ('{2}'), ('{1,2}'), ('{1}'), ('{1,NULL}'), ('[0:0]={1}')", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT a FROM k ORDER BY a"), "[0:0]={1}; {1}; {1,2}; {1,NULL}; {2}");
+    assert_eq!(code(&db, "INSERT INTO k VALUES (ARRAY[1,2])"), "23505");
+    assert_eq!(show(&db, "SELECT a FROM k WHERE a = '{1,2}'"), "{1,2}");
+    db.execute("CREATE INDEX t_b ON t (b)", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT id FROM t WHERE b = '{a}'"), "2");
+    // information_schema
+    assert_eq!(show(&db, "SELECT column_name, data_type, udt_name FROM information_schema.columns WHERE table_name = 't' AND column_name <> 'id' ORDER BY ordinal_position"),
+        "a|ARRAY|_int4; b|ARRAY|_text; c|ARRAY|_varchar; d|ARRAY|_int8");
+    // błędy jak w PostgreSQL
+    for (sql, expected) in [
+        ("SELECT ARRAY[]", "42P18"),
+        ("SELECT '{1,a}'::int[]", "22P02"),
+        ("SELECT '{{1},{2,3}}'::int[]", "22P02"),
+        ("SELECT ARRAY[[1,2],[3]]", "2202E"),
+        ("SELECT a['x'] FROM t", "22P02"),
+        ("SELECT id[1] FROM t", "42804"),
+        ("SELECT 1 = ANY(1)", "42809"),
+        ("SELECT ARRAY[1] = ARRAY['a'::text]", "42883"),
+        ("UPDATE t SET a[NULL] = 1", "22004"),
+        ("UPDATE t SET c[1][1] = 'abcd' WHERE id = 1", "22001"),
+        ("UPDATE t SET c[5][5] = 'a' WHERE id = 1", "2202E"),
+        ("UPDATE t SET a[1] = 1, a = '{}'", "42601"),
+        ("INSERT INTO t (id, a) VALUES (9, ARRAY['x'])", "42804"),
+        ("INSERT INTO t (id, a) VALUES (9, ARRAY[true])", "42804"),
+        ("SELECT ARRAY(SELECT a FROM t)", "2202E"),
+        ("CREATE TABLE r (x regconfig[])", "0A000"),
+    ] {
+        assert_eq!(code(&db, sql), expected, "{sql}");
+    }
+    db.check_integrity().unwrap();
 }

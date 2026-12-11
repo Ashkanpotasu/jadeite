@@ -6,6 +6,30 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
+## [0.3.0] – unreleased
+
+Focus: arrays, as in PostgreSQL.
+
+### Added
+
+- **Array types**, with the same behaviour as PostgreSQL. Any type Jadeite has can be an element type.
+    - Columns: `int[]`, `text[]`, `uuid[][]`, `INTEGER ARRAY`. Sizes like `int[3]` are accepted and ignored, as in PostgreSQL.
+    - Multi-dimensional arrays (up to 6 dimensions), lower bounds other than 1 (`'[0:2]={a,b,c}'`) and `NULL` elements.
+    - Input and output text exactly as in PostgreSQL: `'{1,2,NULL}'`, `'{{1,2},{3,4}}'`, quoting rules.
+    - `ARRAY[...]` (also nested: `ARRAY[[1,2],[3,4]]`) and `ARRAY(SELECT ...)`.
+    - Subscripts and slices: `a[1]`, `a[2][1]`, `a[2:3]`, `a[:2]`, `a[2:]`. Out of range gives `NULL` or an empty array.
+    - Assigning elements and slices: `UPDATE t SET a[2] = 5, a[5:6] = '{7,8}'`. A one-dimensional array grows and
+      the gap is filled with `NULL`.
+    - Comparison and ordering as `array_cmp`. Arrays work in `ORDER BY`, `GROUP BY`, `DISTINCT`, primary keys,
+      `UNIQUE` and B-tree indexes.
+    - `x = ANY(array)` and `x <> ALL(array)`.
+    - Casts between array types (`'{1.5}'::numeric[]::int[]`) and from numeric arrays to vectors.
+    - `unnest` accepts any array expression, including columns (`FROM t, unnest(t.tags) tag`).
+    - `information_schema.columns` reports `ARRAY` and `udt_name` like `_int4`.
+    - In the Rust API, `Value::Array` holds an `Array` (element type, dimensions, elements).
+    - Over JDBC, arrays are still sent as text in this version.
+- The file format is now version 19. Files from versions 3–18 open without conversion.
+
 ## [0.2.0] – 2026-12-11
 
 Focus: the gaps you hit first when you move tests from H2 to Jadeite.

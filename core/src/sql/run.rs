@@ -20,6 +20,7 @@ use super::numeric::Numeric;
 use super::plan::{GroupPlan, Join, Node, NodeKind, SelectPlan, SortKey};
 use super::sets::{Recursive, SetPlan};
 use super::srf::Scan;
+use super::array::{self, Array};
 use super::types::{DataType, Value, compare, float_overflow, out_of_range, real};
 use super::settings::Settings;
 use super::window;
@@ -85,7 +86,7 @@ impl<'a> Cx<'a> {
         let limit = match q.kind {
             SubqueryKind::Exists => 1,
             SubqueryKind::Scalar => 2,
-            SubqueryKind::Compare { .. } => usize::MAX,
+            SubqueryKind::Compare { .. } | SubqueryKind::Array(_) => usize::MAX,
         };
         let values = self.values(q.plan.clone(), limit)?;
         let mut r = Results { has_null: values.iter().any(Value::is_null), values, index: HashMap::new() };
@@ -198,13 +199,24 @@ impl RunSubquery for Cx<'_> {
             let limit = match q.kind {
                 SubqueryKind::Exists => 1,
                 SubqueryKind::Scalar => 2,
-                SubqueryKind::Compare { .. } => usize::MAX,
+                SubqueryKind::Compare { .. } | SubqueryKind::Array(_) => usize::MAX,
             };
             fresh = self.values(q.plan_for(row), limit)?;
             &fresh
         };
         match (&q.kind, left) {
             (SubqueryKind::Exists, _) => Ok(Value::Boolean(!values.is_empty())),
+            (SubqueryKind::Array(elem), _) => Ok(match elem.element() {
+                // podzapytanie zwraca tablice: wynik ma o wymiar więcej
+                Some(inner) => {
+                    let parts = values.iter().map(|v| match v {
+                        Value::Array(a) => Some((**a).clone()),
+                        _ => None,
+                    });
+                    array::stack(inner, parts.collect(), true)?.into()
+                }
+                None => Array::new(*elem, values.to_vec()).into(),
+            }),
             (SubqueryKind::Compare { op, all, .. }, Some(left)) => Ok(quantified(left, *op, *all, values.iter())),
             _ if values.len() > 1 => Err(sql_err("21000", "more than one row returned by a subquery used as an expression")),
             _ => Ok(values.first().cloned().unwrap_or(Value::Null)),

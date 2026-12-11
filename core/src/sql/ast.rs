@@ -37,10 +37,12 @@ pub enum Expr {
     In { expr: Box<Expr>, list: Vec<Expr>, not: bool, pos: usize },
     Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr>, not: bool, pos: usize },
     Cast { expr: Box<Expr>, to: DataType, pos: usize },
-    /// `ARRAY[a, b]` – na razie tylko jako argument `unnest` w FROM.
+    /// `ARRAY[a, b]`; wewnętrzne `[...]` w `ARRAY[[1, 2], [3, 4]]` też są `Array`.
     Array(Vec<Expr>, usize),
-    /// `x::typ[]`, `CAST(x AS typ[])` – jak wyżej.
-    ArrayCast { expr: Box<Expr>, to: DataType, pos: usize },
+    /// `ARRAY(SELECT ...)`
+    ArraySelect(Box<Select>, usize),
+    /// `a[i]`, `a[i:j]`, `a[1][2:3]`
+    Subscript { expr: Box<Expr>, subs: Vec<Subscript>, pos: usize },
     /// `CASE [operand] WHEN ... THEN ... [ELSE ...] END`
     Case { operand: Option<Box<Expr>>, whens: Vec<(Expr, Expr)>, otherwise: Option<Box<Expr>>, pos: usize },
     /// `(SELECT ...)` jako wartość
@@ -48,10 +50,19 @@ pub enum Expr {
     Exists(Box<Select>),
     /// `expr op ANY (SELECT ...)`, `expr op ALL (SELECT ...)`; IN to `= ANY`, NOT IN to `<> ALL`.
     Quantified { expr: Box<Expr>, op: BinOp, all: bool, select: Box<Select>, pos: usize },
+    /// `expr op ANY (tablica)`, `expr op ALL (tablica)`
+    QuantifiedArray { expr: Box<Expr>, op: BinOp, all: bool, array: Box<Expr>, pos: usize },
     /// Funkcja zwykła lub agregująca; `star` = `count(*)`.
     /// Funkcja (zawsze `Call`) z OVER.
     Window { call: Box<Expr>, over: Box<Over>, pos: usize },
     Call { name: String, args: Vec<Expr>, star: bool, distinct: bool, pos: usize },
+}
+
+/// Indeks tablicy: `[i]` albo wycinek `[l:u]` (granice można pominąć).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Subscript {
+    Index(Expr),
+    Slice(Option<Expr>, Option<Expr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -359,8 +370,8 @@ pub struct Insert {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Update {
     pub table: TableRef,
-    /// `None` = `DEFAULT`
-    pub set: Vec<(Name, Option<Expr>)>,
+    /// Kolumna, indeksy (`SET a[2] = ...`) i wartość; `None` = `DEFAULT`.
+    pub set: Vec<(Name, Vec<Subscript>, Option<Expr>)>,
     pub filter: Option<Expr>,
     pub returning: Vec<SelectItem>,
 }
@@ -386,7 +397,7 @@ impl Expr {
             }
             Expr::And(l) | Expr::Or(l) | Expr::Call { args: l, .. } | Expr::Array(l, _) => l.iter().for_each(|e| e.visit_columns(f)),
             Expr::Not(e) | Expr::Neg(e, _) | Expr::Plus(e, _) => e.visit_columns(f),
-            Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } | Expr::IsUnknown { expr, .. } | Expr::Cast { expr, .. } | Expr::ArrayCast { expr, .. } => {
+            Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } | Expr::IsUnknown { expr, .. } | Expr::Cast { expr, .. } => {
                 expr.visit_columns(f);
             }
             Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {
@@ -411,8 +422,21 @@ impl Expr {
                     then.visit_columns(f);
                 }
             }
-            Expr::Scalar(..) | Expr::Exists(_) => {}
+            Expr::Scalar(..) | Expr::Exists(_) | Expr::ArraySelect(..) => {}
             Expr::Quantified { expr, .. } => expr.visit_columns(f),
+            Expr::QuantifiedArray { expr, array, .. } => {
+                expr.visit_columns(f);
+                array.visit_columns(f);
+            }
+            Expr::Subscript { expr, subs, .. } => {
+                expr.visit_columns(f);
+                for s in subs {
+                    match s {
+                        Subscript::Index(e) => e.visit_columns(f),
+                        Subscript::Slice(l, u) => l.iter().chain(u).for_each(|e| e.visit_columns(f)),
+                    }
+                }
+            }
             Expr::Between { expr, low, high, .. } => [expr, low, high].iter().for_each(|e| e.visit_columns(f)),
         }
     }

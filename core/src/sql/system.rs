@@ -337,14 +337,15 @@ fn column_row(relation: &str, i: usize, c: &Column, identity: Option<super::ast:
     };
     let mut row = full(relation).to_vec();
     // typy pgvector są w PostgreSQL typami rozszerzenia (w schemacie, w którym je zainstalowano – zwykle `public`)
-    let (data_type, udt_schema) = match c.ty.is_vector() {
-        true => ("USER-DEFINED", "public"),
-        false => (c.ty.base_name(), "pg_catalog"),
+    let (data_type, udt_schema) = match (c.ty.element(), c.ty.is_vector()) {
+        (Some(e), _) => ("ARRAY", if e.is_vector() { "public" } else { "pg_catalog" }),
+        (None, true) => ("USER-DEFINED", "public"),
+        (None, false) => (c.ty.base_name(), "pg_catalog"),
     };
     row.extend([text(&c.name), int(Some(i as u32 + 1)), default, yes(!c.not_null), text(data_type)]);
     row.extend([length, octets, precision, radix, scale, time].map(int));
     row.extend([interval_type, Value::Null]);
-    row.extend([text(CATALOG), text(udt_schema), text(c.ty.internal_name()), yes(c.identity.is_some())]);
+    row.extend([text(CATALOG), text(udt_schema), text(c.ty.udt_name()), yes(c.identity.is_some())]);
     row.push(match c.identity {
         None => Value::Null,
         Some(Identity::Always) => text("ALWAYS"),

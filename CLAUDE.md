@@ -198,6 +198,17 @@ czas i awarie – jak TigerBeetle).
 12. ✅ **Wersja 0.2.0 – opublikowana 11 grudnia 2026** (decyzja właściciela, grudzień 2026: luki, na które trafi każdy przenoszący testy z H2, po kolei, osobne commity):
    ✅ baza w pamięci (`Db::memory`, `jdbc:jadeite:mem:`), ✅ savepointy, ✅ `TRUNCATE`, widoki (✅ zwykłe, ✅ zapis przez widoki,
    ✅ zmaterializowane). Tablice (zmiana formatu) – w 0.3.0.
+13. **Wersja 0.3.0: tablice** – decyzje właściciela (grudzień 2026): **pełne jak w PostgreSQL** (wiele wymiarów, własne dolne indeksy
+   `'[0:2]={...}'`, NULL-e w środku), **elementy wszystkich typów**, które mamy, zachowanie sprawdzane testem zgodności `array.sql`
+   (zadanie CI `postgres`), JDBC **jak pgjdbc** (`createArrayOf`/`setArray`/`getArray`, `setObject` z tablicami Javy, `getObject` →
+   `java.sql.Array`), **GIN na tablicach w 0.3.0**. Kroki (osobne commity): 1 typ, zapis (format 19), literały, `ARRAY[...]`/`ARRAY(SELECT)`,
+   `a[i]`, `a[i:j]`, przypisanie do elementu, porównania i sortowanie, `ANY`/`ALL`, `Value::Array` (w `Box` – `Value` zostaje 32 B);
+   2 funkcje i operatory (`array_agg`, `unnest(kolumna)`, `||`, `@>`, `<@`, `&&`, `array_*`, `string_to_array`…) + dziury czekające
+   na tablice (ścieżki JSON z parametru, `jsonb - text[]`, `tsvector_to_array`, `vector::real[]`); 3 JDBC (nowy protokół),
+   `information_schema`/`DatabaseMetaData`, Hibernate (`List<String>`, `String[]`) z testem w aplikacji Spring Boot, Flyway/Liquibase;
+   4 GIN `array_ops` (`@>`, `<@`, `&&`, `=`).
+   Stan (grudzień 2026): ✅ krok 1 (format 19) – `array.rs` (wartość, tekst, zapis, klucz), `arrayfn.rs` (wyrażenia), test zgodności
+   `tests/data/postgres/array.sql` (`.expected` policzy CI). Tablice w JDBC idą na razie jako tekst (wire bez zmian – krok 3).
 
 ## Stan obecny (fazy 1–8, 9a–9e; wydania 0.1.0 i 0.2.0 w Maven Central)
 
@@ -221,6 +232,8 @@ czas i awarie – jak TigerBeetle).
 | `src/btree.rs` | B+drzewo, iterator zakresowy, sprawdzanie integralności |
 | `src/overflow.rs` | Łańcuchy stron przepełnienia dla dużych wartości (zapis, odczyt, zwalnianie, walidacja) |
 | `src/sql/lexer.rs`, `parser.rs`, `ast.rs` | Tekst SQL → tokeny → AST (parser własny, wyrażenia metodą Pratta) |
+| `src/sql/array.rs` | `Array` (0.3.0): typ elementów, wymiary (`Dimension`: długość, dolny indeks), elementy; tekst jak `array_in`/`array_out`, porównanie jak `array_cmp`, indeksy/wycinki/przypisanie (`get`, `slice`, `set`, `set_slice`), łączenie w tablicę o wymiar większą (`stack`), zapis w wierszu i klucz |
+| `src/sql/arrayfn.rs` | Wyrażenia tablicowe (`Bound::Array(Box<ArrayCall>)`): `ARRAY[...]` (`Build`), `a[...]` (`Subscript` z `Part` na wymiar), `ANY`/`ALL` z tablicą, `SET a[i] = v` (`Assign`) |
 | `src/sql/types.rs` | `DataType`, `Value` (32 B, sprawdzane przy kompilacji), rzutowania, porównania, zapis tekstowy jak w PostgreSQL |
 | `src/sql/numeric.rs` | `Numeric`: dokładne liczby dziesiętne (podstawa 10⁹), skale wyników jak w PostgreSQL |
 | `src/sql/json.rs` | `Jsonb` (postać binarna), `Json` (sprawdzony tekst): parser z błędami jak w PostgreSQL, nawigacja bez kopiowania (`Node`), kolejność i klucz indeksu, `@>`, `\|\|`, `jsonb_set` itd. |
@@ -341,7 +354,7 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 18; wersje 3–17 otwierają się bez konwersji)
+### Format pliku (wersja formatu 19; wersje 3–18 otwierają się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5, HnswMeta=7, HnswNodes=8`). Liczby w little-endian.
@@ -431,6 +444,13 @@ W tej samej wersji (18 nie była wydana) widoki zmaterializowane: opis tabeli w 
 zmaterializowany bez danych, `2` z danymi → `Table::materialized`), a opis widoku – flagę `4` (`MATERIALIZED`, nie razem z CHECK OPTION).
 Widok zmaterializowany = oba wpisy pod tą samą nazwą (tabela bez klucza głównego, kolumny bez NOT NULL, ukryty numer wiersza); `check_database`
 sprawdza, że do siebie pasują.
+Wersja 19 dodała tablice (`sql/array.rs`): typ w katalogu `[27][0]` + typ elementu (z parametrami, np. `varchar(3)`; tablica tablic → `Corruption`).
+W wierszu `[długość varint][liczba wymiarów u8][na wymiar: długość varint, dolny indeks zigzag varint][bitmapa NULL-i, bit na element]
+[elementy różne od NULL jak kolumna typu elementu]`; typ elementów wartości bez parametrów (`general`). Klucz: elementy po kolei (`01` + klucz
+elementu, `02` = NULL), `00`, liczba wymiarów u8, długości wszystkich wymiarów u32 BE, potem ich dolne indeksy i32 BE z odwróconym bitem
+znaku – kolejność `array_cmp` (NULL największy, krótsza mniejsza, potem wymiary). Klucz nie odtwarza wartości (`key_is_lossless`), więc kolumna
+tablicowa w kluczu głównym jest też w wierszu. Odczyt sprawdza wymiary (≤ 6, iloczyn = liczba elementów, górny indeks ≤ `i32::MAX`) → `Corruption`.
+Numer 19 przy CREATE/ALTER, jak przy wersji 9.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -850,8 +870,15 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   wyjątki z postacią wyjściową (ze spacjami): `Display`, `concat`, `octet_length`, `to_jsonb`. Porównanie `text = char`: char bez spacji,
   tekst bez zmian (jak `texteq`). `ALTER ... TYPE` z `char` lub na `char` zawsze przepisuje tabelę (`wider_text`). JDBC (protokół 2):
   `setFloat` wysyła `real` (jak pgjdbc), `getObject` daje `Float`/`String` ze spacjami, `getDouble(real)` przez tekst (0.1, nie 0.1000000015).
-- **Tablice** istnieją tylko w składni (`Expr::Array`, `Expr::ArrayCast`): `unnest` zamienia je na listę wyrażeń; gdzie indziej
-  `0A000`. Nazwa kolumny jak w PostgreSQL: funkcja z jedną kolumną bez nazwanego wyniku (`generate_series`, `unnest`, `*_object_keys`)
+- **Tablice (0.3.0, krok 1)**: `DataType::Array(&'static ArrayType)` – typy tablic są internowane (`array_of`, globalna lista, nazwy
+  `integer[]` i `_int4` wyciekają raz na typ), więc `DataType` zostaje `Copy`; `Value::Array(Box<Array>)` (`Value` 32 B). Parser: typ `t[]`,
+  `t[n][]`, `t ARRAY[n]` (rozmiary ignorowane), indeksy tylko za kolumną, parametrem i nawiasem (jak gramatyka PostgreSQL), `ARRAY[[..]]`,
+  `ARRAY(SELECT)` (`SubqueryKind::Array`), `op ANY/ALL (wyrażenie)` (`Expr::QuantifiedArray`), `UPDATE SET a[i] = v` (kilka przypisań do
+  elementów tej samej kolumny działa po kolei). Wiązanie: `ARRAY[...]::t[]` przekazuje typ elementu literałom (`array` z `hint`); indeks
+  przez rzutowanie przy przypisaniu na `integer` (`'2'`, `1.6` → 2); wycinek, gdy któraś część ma `:` – wtedy samo `[i]` to `[1:i]`;
+  `int[] = bigint[]` dostaje wspólny typ (`comparable` → `common_type`, który porównuje rangi typów elementów). `unnest` w FROM przyjmuje
+  dowolne wyrażenie tablicowe (elementy w kolejności wierszowej). Rzutowanie tablicy liczb na wektor: `vecfn::from_array` (1 argument –
+  tablica). Nazwa kolumny jak w PostgreSQL: funkcja z jedną kolumną bez nazwanego wyniku (`generate_series`, `unnest`, `*_object_keys`)
   bierze nazwę od aliasu; `*_elements` mają `value`, `*_each` – `key`, `value`.
 - `free` na macOS jest drogie (czyta zegar), więc proste zapytania kosztują głównie alokacje. Zapytanie z jedną
   tabelą ma w `plan::select` drogę bez list; `Bound` ma zostać mały (40 B). Duże gałęzie `bind`/`eval`
@@ -902,8 +929,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Funkcje skalarne: brak `to_char`/`to_date`/`format`, wyrażeń regularnych (`substring(x FROM 'wzorzec')`, `~`, `regexp_*` → `0A000`),
   `sqrt`/`exp`/`ln`/`log`/`power` dla `numeric` (`0A000` z podpowiedzią rzutowania na `double precision`), `log(b, x)`, `width_bucket`;
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
-- Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`, `LATERAL (SELECT ...)`,
-  typu tablicowego (`unnest` tylko z `ARRAY[...]` i literałem `'{...}'::typ[]`).
+- Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`, `LATERAL (SELECT ...)`.
+- Tablice (po kroku 1): brak funkcji i operatorów tablicowych (krok 2), `java.sql.Array` w JDBC (krok 3, dziś tekst) i GIN `array_ops` (krok 4);
+  brak pliku testowego formatu 19 (`tests/data/`) – dopisać przy wydaniu 0.3.0, gdy format będzie ostateczny.
 - GIN: tylko jedna część (wielokolumnowy → `0A000`), bez `fastupdate`, parametrów klas operatorów i `gin_pending_list_limit`; `OR` między
   osobnymi członami WHERE nie używa indeksu (`v @@ 'a' OR v @@ 'b'`; `v @@ 'a | b'` – tak); `j <@ stała` bez indeksu (jak w PostgreSQL);
   wpis na parę (term, wiersz) – indeks większy niż w PostgreSQL (tam skompresowane listy wierszy); klucze wierszy z indeksu zbierane

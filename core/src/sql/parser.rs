@@ -356,28 +356,31 @@ impl<'a> Parser<'a> {
         Ok(TableRef { name, system, qualified, alias })
     }
 
+    /// Typ kolumny albo rzutowania; `typ[]`, `typ[n][]`, `typ ARRAY`, `typ ARRAY[n]` to tablica (rozmiary
+    /// i liczba wymiarów nic nie zmieniają – jak w PostgreSQL).
     fn type_name(&mut self) -> Result<DataType> {
         let ty = self.base_type()?;
-        if self.is_op("[") || self.is_kw("array") {
-            return Err(self.unsupported("an array type"));
+        let mut array = false;
+        if self.eat_kw("array") {
+            array = true;
+            if self.eat_op("[") {
+                self.array_size()?;
+            }
+        } else {
+            while self.eat_op("[") {
+                array = true;
+                self.array_size()?;
+            }
         }
-        Ok(ty)
+        Ok(if array { ty.array_of() } else { ty })
     }
 
-    /// Typ w rzutowaniu: `true` = tablica (`typ[]`, `typ ARRAY`).
-    fn cast_type(&mut self) -> Result<(DataType, bool)> {
-        let ty = self.base_type()?;
-        if self.eat_op("[") {
-            if !self.eat_op("]") {
-                return Err(self.unsupported("an array type with a size"));
-            }
-        } else if !self.eat_kw("array") {
-            return Ok((ty, false));
+    /// `n]` albo `]` w typie tablicy.
+    fn array_size(&mut self) -> Result<()> {
+        if let Tok::Number(_) = self.peek() {
+            self.advance();
         }
-        if self.is_op("[") {
-            return Err(self.unsupported("a multidimensional array type"));
-        }
-        Ok((ty, true))
+        self.expect_op("]")
     }
 
     fn base_type(&mut self) -> Result<DataType> {
@@ -1489,8 +1492,18 @@ impl<'a> Parser<'a> {
                 return Err(p.unsupported("a multi-column assignment"));
             }
             let name = p.name()?;
+            let mut subs = Vec::new();
+            if p.is_op("[") {
+                let pos = p.pos();
+                let Expr::Subscript { subs: s, .. } = p.subscripts((Expr::Null, 1), pos)?.0 else { unreachable!() };
+                subs = s;
+            }
             p.expect_op("=")?;
-            Ok((name, p.expr_or_default()?))
+            let value = p.expr_or_default()?;
+            if value.is_none() && !subs.is_empty() {
+                return Err(sql_err_at("42601", "cannot set an array element to DEFAULT", name.pos));
+            }
+            Ok((name, subs, value))
         })?;
         self.reject(&["from"])?;
         let filter = self.where_clause()?;
@@ -2064,6 +2077,60 @@ impl<'a> Parser<'a> {
         Ok(h)
     }
 
+    /// Elementy `ARRAY[...]` za otwartym `[`; `[...]` w środku to tablica zagnieżdżona (`ARRAY[[1, 2], [3, 4]]`).
+    fn array_items(&mut self, pos: usize) -> Result<Tall> {
+        let mut height = 0;
+        let items = match self.is_op("]") {
+            true => Vec::new(),
+            false => self.comma_list(|p| {
+                let (e, h) = match p.is_op("[") {
+                    true => {
+                        let pos = p.pos();
+                        p.advance();
+                        p.depth += 1;
+                        p.check_height(p.depth)?;
+                        let r = p.array_items(pos);
+                        p.depth -= 1;
+                        r?
+                    }
+                    false => p.expr_bp(0)?,
+                };
+                height = height.max(h);
+                Ok(e)
+            })?,
+        };
+        self.expect_op("]")?;
+        Ok((Expr::Array(items, pos), self.check_height(height + 1)?))
+    }
+
+    /// `[i]`, `[l:u]`, `[:u]`, `[l:]`, `[:]` za wyrażeniem (kilka po kolei – po jednym na wymiar).
+    fn subscripts(&mut self, (e, mut height): Tall, pos: usize) -> Result<Tall> {
+        let mut subs = Vec::new();
+        while self.eat_op("[") {
+            let mut bound = |p: &mut Self| -> Result<Option<Expr>> {
+                if p.is_op(":") || p.is_op("]") {
+                    return Ok(None);
+                }
+                let (e, h) = p.expr_bp(0)?;
+                height = height.max(h);
+                Ok(Some(e))
+            };
+            let lower = bound(self)?;
+            subs.push(if self.eat_op(":") {
+                Subscript::Slice(lower, bound(self)?)
+            } else {
+                Subscript::Index(lower.ok_or_else(|| self.unexpected())?)
+            });
+            self.expect_op("]")?;
+        }
+        if subs.len() > super::array::MAX_DIMS {
+            let msg = format!("number of array dimensions ({}) exceeds the maximum allowed ({})", subs.len(), super::array::MAX_DIMS);
+            return Err(sql_err_at("54000", msg, pos));
+        }
+        let e = Expr::Subscript { expr: bx(e), subs, pos };
+        Ok((e, self.check_height(height + 1)?))
+    }
+
     /// Wyrażenie z operatorami silniejszymi niż `min`.
     fn expr_bp(&mut self, min: u8) -> Result<Tall> {
         self.depth += 1;
@@ -2155,18 +2222,17 @@ impl<'a> Parser<'a> {
                 e => (Expr::Plus(bx(e), pos), h + 1),
             });
         }
+        // indeksy tablicy tylko za kolumną, parametrem i nawiasem (jak w gramatyce PostgreSQL)
+        let paren = self.is_op("(");
         let mut e = self.primary()?;
+        let subscriptable = paren || matches!(e.0, Expr::Column { .. } | Expr::Param(_));
         loop {
             let pos = self.pos();
             if self.eat_op("::") {
-                let (to, array) = self.cast_type()?;
-                let cast = match array {
-                    true => Expr::ArrayCast { expr: bx(e.0), to, pos },
-                    false => Expr::Cast { expr: bx(e.0), to, pos },
-                };
-                e = (cast, self.check_height(e.1 + 1)?);
-            } else if self.is_op("[") {
-                return Err(self.unsupported("an array subscript"));
+                let to = self.type_name()?;
+                e = (Expr::Cast { expr: bx(e.0), to, pos }, self.check_height(e.1 + 1)?);
+            } else if self.is_op("[") && subscriptable {
+                e = self.subscripts(e, pos)?;
             } else {
                 return Ok(e);
             }
@@ -2235,7 +2301,10 @@ impl<'a> Parser<'a> {
                     self.advance();
                     self.expect_op("(")?;
                     if !self.inner_query() {
-                        return Err(self.unsupported("ANY/ALL with an array"));
+                        let (array, h) = self.expr_bp(0)?;
+                        self.expect_op(")")?;
+                        let e = Expr::QuantifiedArray { expr: bx(left), op, all, array: bx(array), pos };
+                        return Ok((e, self.check_height(lh.max(h) + 1)?));
                     }
                     let (select, h) = self.subquery()?;
                     return Ok((Expr::Quantified { expr: bx(left), op, all, select, pos }, lh.max(h) + 1));
@@ -2348,12 +2417,9 @@ impl<'a> Parser<'a> {
                     self.expect_op("(")?;
                     let (e, h) = self.expr_bp(0)?;
                     self.expect_kw("as")?;
-                    let (to, array) = self.cast_type()?;
+                    let to = self.type_name()?;
                     self.expect_op(")")?;
-                    return Ok(match array {
-                        true => (Expr::ArrayCast { expr: bx(e), to, pos }, h + 1),
-                        false => (Expr::Cast { expr: bx(e), to, pos }, h + 1),
-                    });
+                    return Ok((Expr::Cast { expr: bx(e), to, pos }, h + 1));
                 }
                 "current_date" | "current_timestamp" | "localtimestamp" | "localtime" => {
                     self.advance();
@@ -2379,21 +2445,16 @@ impl<'a> Parser<'a> {
                     let (select, h) = self.subquery()?;
                     return Ok((Expr::Exists(select), h + 1));
                 }
-"array" if matches!(self.peek_at(1), Tok::Op("[")) => {
+                "array" if matches!(self.peek_at(1), Tok::Op("[")) => {
                     self.i += 2;
-                    let mut height = 0;
-                    let items = match self.is_op("]") {
-                        true => Vec::new(),
-                        false => self.comma_list(|p| {
-                            let (e, h) = p.expr_bp(0)?;
-                            height = height.max(h);
-                            Ok(e)
-                        })?,
-                    };
-                    self.expect_op("]")?;
-                    return Ok((Expr::Array(items, pos), self.check_height(height + 1)?));
+                    return self.array_items(pos);
                 }
-                "array" | "current_time" | "current_user" | "session_user" | "user" => {
+                "array" if matches!(self.peek_at(1), Tok::Op("(")) => {
+                    self.i += 2;
+                    let (select, h) = self.subquery()?;
+                    return Ok((Expr::ArraySelect(select, pos), self.check_height(h + 1)?));
+                }
+                "current_time" | "current_user" | "session_user" | "user" => {
                     return Err(self.unsupported(&w.to_uppercase()));
                 }
                 "row" | "interval" if matches!(self.peek_at(1), Tok::Op("(")) => {

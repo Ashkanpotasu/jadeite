@@ -35,9 +35,10 @@ const SETUP: &[&str] = &[
      born DATE, score NUMERIC(10,2) CHECK (score >= 0), ratio REAL, code CHAR(4), wake INTERVAL, uid UUID, photo BYTEA)",
     "CREATE INDEX person_lower ON person (lower(name))",
     "CREATE INDEX person_young ON person (born) WHERE born > '2000-01-01'",
-    "CREATE TABLE address (id INT PRIMARY KEY, person_id BIGINT REFERENCES person (id) ON DELETE CASCADE, city TEXT, tags JSONB)",
+    "CREATE TABLE address (id INT PRIMARY KEY, person_id BIGINT REFERENCES person (id) ON DELETE CASCADE, city TEXT, tags JSONB, codes INT[])",
     "CREATE INDEX address_person ON address (person_id)",
     "CREATE INDEX address_tags ON address USING gin (tags)",
+    "CREATE INDEX address_codes ON address (codes)",
     "CREATE TABLE doc (body TEXT, v TSVECTOR, j JSON, e VECTOR(3), h HALFVEC(2), s SPARSEVEC(10), b BIT(4))",
     "CREATE INDEX doc_v ON doc USING gin (v)",
     "CREATE INDEX doc_e ON doc USING hnsw (e vector_l2_ops) WITH (m = 4, ef_construction = 8)",
@@ -58,6 +59,8 @@ const QUERIES: &[&str] = &[
     "SELECT * FROM address a JOIN person p ON p.id = a.person_id WHERE a.city = 'c3'",
     "SELECT id FROM address WHERE tags @> '{\"k\": 3}'",
     "SELECT id FROM address WHERE tags ? 'k'",
+    "SELECT codes[1][1], codes[2:2], codes FROM address WHERE 3 = ANY(codes) ORDER BY codes",
+    "SELECT id FROM address WHERE codes = '{{5,NULL},{6,2}}'",
     "SELECT body FROM doc WHERE v @@ to_tsquery('word5 & word7')",
     "SELECT body FROM doc ORDER BY e <-> '[1,2,3]' LIMIT 5",
     "SELECT * FROM doc",
@@ -76,8 +79,9 @@ const WRITES: &[&str] = &[
     "UPDATE person SET score = score + 1, photo = NULL WHERE id % 3 = 0",
     "UPDATE person SET email = 'moved' || id WHERE id < 10",
     "DELETE FROM person WHERE id % 5 = 0",
-    "INSERT INTO address VALUES (1000, 1, 'c9', '{\"k\": 1}')",
+    "INSERT INTO address VALUES (1000, 1, 'c9', '{\"k\": 1}', '[0:1]={1,2}')",
     "UPDATE address SET tags = '{\"z\": [1,2]}' WHERE id < 20",
+    "UPDATE address SET codes[1][2] = 7 WHERE id < 30",
     "DELETE FROM doc WHERE body LIKE '%3%'",
     "INSERT INTO doc VALUES ('fresh word1', 'word1', '{}', '[3,2,1]', '[1,1]', '{1:1}/10', B'1100')",
     "REFRESH MATERIALIZED VIEW CONCURRENTLY per_city",
@@ -118,7 +122,7 @@ fn build(path: &std::path::Path) {
         )
         .unwrap();
         let tags = format!("{{\"k\": {}, \"list\": [{}, \"s{}\"]}}", i % 5, i, i % 3);
-        tx.execute("INSERT INTO address VALUES ($1, $2, $3, $4::jsonb)", &[Value::Integer(i as i32), Value::BigInt(i), Value::Text(format!("c{}", i % 6)), Value::Text(tags)])
+        tx.execute("INSERT INTO address VALUES ($1, $2, $3, $4::jsonb, ARRAY[[$1, NULL], [$1 + 1, 2]])", &[Value::Integer(i as i32), Value::BigInt(i), Value::Text(format!("c{}", i % 6)), Value::Text(tags)])
             .unwrap();
         let words: Vec<String> = (0..12).map(|k| format!("word{}", (i * 7 + k * 3) % 40)).collect();
         let body = words.join(" ") + &" padding text that compresses well".repeat(if i % 15 == 0 { 200 } else { 1 });

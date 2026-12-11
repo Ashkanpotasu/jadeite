@@ -321,6 +321,7 @@ fn describe_subqueries(list: Vec<Subquery>, depth: usize, cx: &Cx, out: &mut Vec
             SubqueryKind::Exists => "EXISTS",
             SubqueryKind::Scalar => "scalar",
             SubqueryKind::Compare { .. } => "IN/ANY/ALL",
+            SubqueryKind::Array(_) => "ARRAY",
         };
         let when = if q.outer.is_empty() { "once" } else { "for each row" };
         line(out, depth + 1, format!("SubPlan ({kind}, {when})"));

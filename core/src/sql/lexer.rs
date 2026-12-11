@@ -162,6 +162,11 @@ impl Lexer<'_> {
             self.i += 2;
             return Ok(Tok::Op("::"));
         }
+        if c == b':' {
+            // granica wycinka tablicy: `a[1:2]`
+            self.i += 1;
+            return Ok(Tok::Op(":"));
+        }
         if OP_CHARS.contains(&c) {
             return self.operator(pos);
         }

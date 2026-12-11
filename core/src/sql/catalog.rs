@@ -409,6 +409,11 @@ fn put_type(out: &mut Vec<u8>, ty: DataType) {
         DataType::SparseVec(n) => (24, n.unwrap_or(0)),
         DataType::Bit(n) => (25, n.unwrap_or(0)),
         DataType::VarBit(n) => (26, n.unwrap_or(0)),
+        // tablica (format 19): kod 27, długość 0, potem typ elementów (nigdy tablica)
+        DataType::Array(a) => {
+            out.extend([27, 0]);
+            return put_type(out, a.element());
+        }
     };
     out.push(tag);
     put_varint(out, len.into());
@@ -522,6 +527,11 @@ fn read_type(r: &mut Reader) -> Option<DataType> {
         24 => DataType::SparseVec((len > 0).then_some(len)),
         25 => DataType::Bit((len > 0).then_some(len)),
         26 => DataType::VarBit((len > 0).then_some(len)),
+        // uszkodzony łańcuch `27 0 27 0 ...` nie może zejść w głęboką rekurencję
+        27 if len == 0 && r.0.first() != Some(&27) => match read_type(r)? {
+            DataType::Array(_) => return None,
+            elem => elem.array_of(),
+        },
         17 => DataType::Real,
         18 => DataType::Char((len > 0).then_some(len)),
         19 => {

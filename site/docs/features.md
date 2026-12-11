@@ -30,7 +30,24 @@ cached per SQL text.
 `smallint`, `integer`, `bigint`, `numeric(p,s)`, `real`, `double precision`, `boolean`, `text`, `varchar(n)`,
 `char(n)`, `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, `interval` (with fields and precision, e.g.
 `interval day to second(3)`), `json`, `jsonb`, `tsvector`, `tsquery`, `vector(n)`, `halfvec(n)`, `sparsevec(n)`,
-`bit(n)`, `bit varying(n)`.
+`bit(n)`, `bit varying(n)`, and arrays of any of them (0.3.0).
+
+### Arrays
+
+Arrays behave as in PostgreSQL: up to 6 dimensions, custom lower bounds and `NULL` elements.
+
+```sql
+CREATE TABLE post (id INT PRIMARY KEY, tags TEXT[], grid INT[][]);
+INSERT INTO post VALUES (1, '{rust,"embedded db"}', ARRAY[[1,2],[3,4]]);
+SELECT tags[1], grid[2][1], grid[1:2][2:2] FROM post;           -- rust | 3 | {{2},{4}}
+SELECT id FROM post WHERE 'rust' = ANY(tags);
+UPDATE post SET tags[3] = 'sql' WHERE id = 1;                    -- {rust,"embedded db",sql}
+SELECT tag FROM post, unnest(post.tags) tag;
+```
+
+- `ARRAY[...]`, `ARRAY(SELECT ...)`, subscripts, slices and element assignment.
+- Comparison and ordering as in PostgreSQL. Arrays can be in keys and B-tree indexes.
+- `= ANY(array)`, `<> ALL(array)`.
 
 ### Functions
 
