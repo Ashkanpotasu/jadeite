@@ -20,17 +20,22 @@ import java.util.logging.Logger;
  * Sterownik JDBC wbudowanej bazy Jadeite.
  *
  * <p>Adres: {@code jdbc:jadeite:<ścieżka>[;klucz=wartość]...}, np.
- * {@code jdbc:jadeite:./data/app.jdt;sync=normal;busyTimeout=5000}. Klucze (wielkość liter bez znaczenia):
+ * {@code jdbc:jadeite:./data/app.jdt;sync=normal;busyTimeout=5000}. Baza w pamięci: {@code jdbc:jadeite:mem:<nazwa>}
+ * (połączenia z tą samą nazwą w tym procesie widzą tę samą bazę; znika z ostatnim połączeniem, chyba że
+ * {@code keepAlive=true}) albo {@code jdbc:jadeite:mem:} (prywatna baza jednego połączenia).
+ * Klucze (wielkość liter bez znaczenia):
  * <ul>
  *   <li>{@code password} – hasło; nowa baza z hasłem jest szyfrowana,</li>
  *   <li>{@code sync} – {@code full} (domyślnie: fsync przy każdym commicie) albo {@code normal},</li>
  *   <li>{@code busyTimeout} – ile milisekund czekać na zakończenie cudzej transakcji piszącej (domyślnie 10000),</li>
  *   <li>{@code cachePages} – rozmiar cache w stronach po 4 KiB (domyślnie 4096 = 16 MiB),</li>
  *   <li>{@code compression} – kompresja dużych wartości, {@code true} (domyślnie) albo {@code false},</li>
- *   <li>{@code walArchive} – katalog archiwum WAL do odtwarzania z dokładnością do transakcji ({@link #restore}).</li>
+ *   <li>{@code walArchive} – katalog archiwum WAL do odtwarzania z dokładnością do transakcji ({@link #restore}),</li>
+ *   <li>{@code keepAlive} – tylko nazwana baza w pamięci: {@code true} trzyma ją do końca procesu, także bez połączeń.</li>
  * </ul>
  * Te same klucze można podać w {@link Properties} (adres ma pierwszeństwo); nieznane klucze z
- * {@code Properties}, np. {@code user}, są pomijane, a nieznane w adresie dają błąd (literówka).
+ * {@code Properties}, np. {@code user}, są pomijane, a nieznane w adresie dają błąd (literówka). Baza w pamięci
+ * nie przyjmuje {@code password} ani {@code walArchive} (błąd 22023).
  *
  * <p>Wszystkie połączenia do jednego pliku w tym procesie dzielą jedną otwartą bazę; ustawienia poza
  * hasłem bierze pierwsze połączenie. Plik zamyka się, gdy zamknie się ostatnie połączenie.
@@ -45,7 +50,8 @@ public final class JadeiteDriver implements Driver {
             "busytimeout", "busyTimeout",
             "cachepages", "cachePages",
             "compression", "compression",
-            "walarchive", "walArchive");
+            "walarchive", "walArchive",
+            "keepalive", "keepAlive");
 
     static {
         try {
@@ -169,6 +175,7 @@ public final class JadeiteDriver implements Driver {
                 {"cachePages", "Page cache size in 4 KiB pages (default 4096)"},
                 {"compression", "Compress large values (default true)"},
                 {"walArchive", "Directory for archived WAL segments (point-in-time recovery)"},
+                {"keepAlive", "Keep a named in-memory database (jdbc:jadeite:mem:<name>) until the JVM exits (default false)"},
         };
         DriverPropertyInfo[] out = new DriverPropertyInfo[all.length];
         for (int i = 0; i < all.length; i++) {

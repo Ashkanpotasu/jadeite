@@ -194,6 +194,8 @@ czas i awarie – jak TigerBeetle).
    przed slotami, bo `Node::decode` idzie przez sloty.
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
+12. **Wersja 0.2.0** (decyzja właściciela, grudzień 2026: luki, na które trafi każdy przenoszący testy z H2, po kolei, osobne commity):
+   ✅ baza w pamięci (`Db::memory`, `jdbc:jadeite:mem:`), savepointy, `TRUNCATE` i widoki. Tablice (zmiana formatu) – w 0.3.0.
 
 ## Stan obecny (fazy 1–8, 9a–9e; wydanie 0.1.0 w Maven Central)
 
@@ -205,7 +207,7 @@ czas i awarie – jak TigerBeetle).
 | `src/lib.rs` | Publiczne API: `Db`, `ReadTransaction`, `Transaction`, `Options`, `SyncMode` (+ re-eksport typów SQL) |
 | `src/error.rs` | `Error` (`Io`, `Corruption`, `KeyTooLarge`, `ValueTooLarge`, `Locked`, `TransactionAborted`, `Busy`, `PasswordRequired`, `WrongPassword`, `NotEncrypted`, `Sql(Box<SqlError>)`), `Error::sqlstate()`, `Result` |
 | `src/cache.rs` | Współdzielony cache niezmiennych wersji stron: klucz (strona, LSN), 16 części z `RwLock`, CLOCK |
-| `src/storage.rs` | Trait `Storage` (plik o dostępie swobodnym), `FileStorage` (prawdziwy plik + blokada + fsync katalogu), `sim::SimDisk` (symulowany dysk z awariami, tylko testy) |
+| `src/storage.rs` | Trait `Storage` (plik o dostępie swobodnym), `FileStorage` (prawdziwy plik + blokada + fsync katalogu), `MemStorage` (baza w pamięci: kawałki po 1 MiB, `sync` bez działania), `sim::SimDisk` (symulowany dysk z awariami, tylko testy) |
 | `src/backup.rs` | Kopia zapasowa online: strony snapshotu (z pominięciem cache) → `<cel>-partial` w wybranej postaci (zwykła/zaszyfrowana) → fsync → zmiana nazwy |
 | `src/compress.rs` | Kompresja wartości: `pack` (bloki 256 KiB, LZ4, blok nieściśliwy zapisany wprost), `unpack` (odporne na uszkodzenia) |
 | `src/crypto.rs` | Szyfrowanie: XAES-256-GCM, hasło (Argon2id), blok klucza, `Layout` = postać strony na dysku |
@@ -253,8 +255,8 @@ czas i awarie – jak TigerBeetle).
 | `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–17 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW – tworzy go test `write_format16_fixture` z `#[ignore]`) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
-| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`) |
-| `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie, własna sesja (`SET`, blok ustawień na transakcję JDBC); rejestr otwartych baz (jedno `Db` na plik w procesie) |
+| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`), 8 = baza w pamięci (`mem:` w ścieżce, klucz `keepAlive`) |
+| `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie, własna sesja (`SET`, blok ustawień na transakcję JDBC); rejestr otwartych baz (jedno `Db` na plik albo nazwę `mem:` w procesie) |
 | `ffi/src/wire.rs` | Format wymiany z Javą: wartości, typy kolumn, błędy, ustawienia (to samo w `Wire.java`) |
 | `jdbc/…/Native.java` | Ładowanie biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`), wywołania FFM, kontrola wersji protokołu |
 | `jdbc/…/Wire.java`, `SqlText.java` | Kodowanie parametrów i wartości, tekst jak w PostgreSQL (`getString`), wyjątki wg SQLState; `?` → `$n` (z pominięciem napisów i komentarzy, `??` = `?`) |
@@ -272,6 +274,7 @@ czas i awarie – jak TigerBeetle).
 ### Publiczne API
 ```rust
 Db::open(path) / Db::open_with(path, Options { cache_pages, sync, busy_timeout, password, compression, wal_archive })
+Db::memory() / Db::memory_with(options)      // baza w pamięci (0.2.0); password/wal_archive → Io(InvalidInput)
                                               // 4096 stron = 16 MiB, SyncMode::Full, 10 s, kompresja włączona
 // Db: Send + Sync, wszystkie metody przez &self – współdzielenie przez Arc<Db>
 db.put(key, value) / db.delete(key) -> bool   // autocommit: każde wywołanie = osobna transakcja
@@ -608,6 +611,12 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   połączenie między wątkami, także wirtualnymi (dlatego błąd idzie w odpowiedzi, nie przez zmienną wątku jak w SQLite).
   `getString` daje tekst jak PostgreSQL (boolean `t`/`f` jak pgjdbc; test porównuje z `::text`), `getObject` – typy jak pgjdbc
   (smallint → Integer, json → String). Klucze generowane: dopisanie `RETURNING` do INSERT/UPDATE/DELETE (jak pgjdbc).
+- **Baza w pamięci (0.2.0)** – decyzje właściciela (grudzień 2026): adres jak w H2 – `jdbc:jadeite:mem:nazwa` (wspólna dla połączeń
+  w procesie, rejestr `ffi/src/conn.rs` z kluczem `Key::Memory`) i `jdbc:jadeite:mem:` (prywatna, poza rejestrem); znika z ostatnim
+  połączeniem, `;keepAlive=true` trzyma ją do końca procesu (rejestr trzyma wtedy `Arc`, drugie połączenie z `keepAlive` może to włączyć
+  później); `password`/`walArchive` przy `mem:` i `keepAlive` przy pliku lub `mem:` bez nazwy → 22023. W Ruście `Db::memory()` /
+  `memory_with` (bez nazw – współdzielenie przez `Arc`). Cała reszta (WAL, MVCC, checkpoint, `backup_to`) bez zmian, tylko `Storage`
+  to `MemStorage`; `HibernateDdlTest` w `spring-test` działa na `jdbc:jadeite:mem:hibernate` (typowy zamiennik `jdbc:h2:mem:`).
 - **Platformy i wydanie (9c)** – decyzje (grudzień 2026, potwierdzone pierwszym wydaniem 0.1.0): 8 bibliotek
   w jednym JAR-ze, katalogi `native/<platforma>/` jak w `Native.platform()` (`linux-musl-*` gdy istnieje `/lib/ld-musl-*`); Linux glibc
   ≥ 2.28 (obraz `manylinux_2_28`), macOS ≥ 11, biblioteki bez symboli (`CARGO_PROFILE_RELEASE_STRIP` tylko w CI). Maven przez wrapper
@@ -838,6 +847,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   (cel numer/czas – włącznie, punkt – wyłącznie, jak domyślnie w PostgreSQL); `prune_archive` tylko po kopii; JDBC: błędy odtwarzania
   jako `58030` (I/O).
 - Istniejącej bazy nie da się zaszyfrować ani odszyfrować w miejscu ani wymienić klucza danych – tylko przez kopię (`backup_with`) i podmianę pliku.
+- Baza w pamięci: `keepAlive=true` trzyma ją do końca procesu (brak `SHUTDOWN` jak w H2); dane leżą w „pliku” w pamięci i dodatkowo
+  w cache (do `cache_pages`) i WAL-u (do checkpointu), więc zajmuje trochę więcej niż same dane; WAL i checkpoint działają jak dla pliku.
 - Kopia zapasowa ma ten sam rozmiar co baza (strona po stronie, z wolnymi stronami); kompaktowanie później (decyzja właściciela).
   Długa kopia trzyma snapshot, więc WAL w tym czasie rośnie.
 - Kompresja tylko dużych wartości, każdej osobno (bez słownika wspólnego dla wielu wierszy); strony drzewa niekompresowane. Istniejące

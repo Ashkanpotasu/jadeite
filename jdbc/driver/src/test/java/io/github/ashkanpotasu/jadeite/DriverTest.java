@@ -846,6 +846,44 @@ class DriverTest {
     }
 
     @Test
+    void inMemoryDatabases() throws Exception {
+        String url = "jdbc:jadeite:mem:driver-test";
+        try (Connection a = DriverManager.getConnection(url)) {
+            exec(a, "CREATE TABLE t (id INT PRIMARY KEY)", "INSERT INTO t VALUES (1)");
+            try (Connection b = DriverManager.getConnection(url + ";cachePages=64")) {
+                assertEquals("1", one(b, "SELECT count(*) FROM t"));
+            }
+            // inna nazwa i baza bez nazwy (prywatna dla połączenia) to osobne bazy
+            for (String other : List.of(url + "-other", "jdbc:jadeite:mem:")) {
+                try (Connection c = DriverManager.getConnection(other)) {
+                    assertEquals("42P01", assertThrows(SQLException.class, () -> one(c, "SELECT count(*) FROM t")).getSQLState());
+                }
+            }
+            // kopia bazy z pamięci do pliku
+            a.unwrap(JadeiteConnection.class).backupTo(dir.resolve("from-memory.jdt"));
+        }
+        // ostatnie połączenie zamknięte – baza znikła
+        try (Connection a = DriverManager.getConnection(url + ";keepAlive=true")) {
+            assertEquals("42P01", assertThrows(SQLException.class, () -> one(a, "SELECT count(*) FROM t")).getSQLState());
+            exec(a, "CREATE TABLE t (id INT PRIMARY KEY)", "INSERT INTO t VALUES (2)");
+        }
+        // keepAlive – przetrwała bez połączeń
+        try (Connection a = DriverManager.getConnection(url)) {
+            assertEquals("2", one(a, "SELECT id FROM t"));
+        }
+        try (Connection c = DriverManager.getConnection("jdbc:jadeite:" + dir.resolve("from-memory.jdt"))) {
+            assertEquals("1", one(c, "SELECT id FROM t"));
+        }
+        for (String bad : List.of(url + ";password=x", "jdbc:jadeite:mem:;keepAlive=true", url() + ";keepAlive=true")) {
+            assertEquals("22023", assertThrows(SQLException.class, () -> DriverManager.getConnection(bad)).getSQLState(), bad);
+        }
+    }
+
+    private String url() {
+        return url("");
+    }
+
+    @Test
     void connectionsShareOneDatabaseAndPasswordsMustMatch() throws Exception {
         Path file = dir.resolve("secret.jdt");
         String url = "jdbc:jadeite:" + file;

@@ -314,6 +314,8 @@ fn buffered(rows: Rows<'_>) -> Result<Outcome, Error> {
 pub struct Settings {
     pub options: Options,
     password: Option<Zeroizing<String>>,
+    /// `keepAlive=true`: nazwana baza w pamięci żyje do końca procesu, nie do zamknięcia ostatniego połączenia.
+    keep_alive: bool,
 }
 
 impl Settings {
@@ -322,6 +324,7 @@ impl Settings {
         let mut r = In::new(buf);
         let mut options = Options::default();
         let mut password = None;
+        let mut keep_alive = false;
         for _ in 0..r.u32()? {
             let (key, value) = (r.str()?, r.str()?);
             let bad = || sql_error("22023", format!("invalid value for connection property {key}: \"{value}\""));
@@ -340,6 +343,7 @@ impl Settings {
                 "compression" => options.compression = value.parse().map_err(|_| bad())?,
                 "walArchive" if !value.is_empty() => options.wal_archive = Some(value.into()),
                 "walArchive" => options.wal_archive = None,
+                "keepAlive" => keep_alive = value.parse().map_err(|_| bad())?,
                 _ => return Err(sql_error("22023", format!("unknown connection property {key}"))),
             }
         }
@@ -347,21 +351,33 @@ impl Settings {
             return Err(sql_error("08P01", "invalid message from the JDBC driver: trailing bytes"));
         }
         options.password = password.as_ref().map(|p| p.as_str().into());
-        Ok(Settings { options, password })
+        Ok(Settings { options, password, keep_alive })
     }
 }
 
 /// Bazy otwarte w tym procesie: wiele połączeń do jednego pliku dzieli jedną instancję `Db`
-/// (plik jest zablokowany na wyłączność, drugie `Db::open` dałoby `Locked`).
+/// (plik jest zablokowany na wyłączność, drugie `Db::open` dałoby `Locked`). Tak samo połączenia
+/// do nazwanej bazy w pamięci (`mem:nazwa`) – inaczej każde widziałoby własną, pustą bazę.
 struct Open {
     db: Weak<Db>,
     password: Option<Zeroizing<String>>,
+    /// Odwołanie trzymające bazę w pamięci przy życiu bez połączeń (`keepAlive=true`).
+    keep: Option<Arc<Db>>,
 }
 
-static OPEN: Mutex<Option<HashMap<PathBuf, Open>>> = Mutex::new(None);
+#[derive(PartialEq, Eq, Hash)]
+enum Key {
+    File(PathBuf),
+    Memory(String),
+}
+
+static OPEN: Mutex<Option<HashMap<Key, Open>>> = Mutex::new(None);
+
+/// Przedrostek bazy w pamięci w adresie: `jdbc:jadeite:mem:nazwa` (bez nazwy – prywatna baza połączenia).
+const MEMORY: &str = "mem:";
 
 /// Ścieżka jako klucz rejestru: bezwzględna, bez `..` i dowiązań (plik może jeszcze nie istnieć).
-fn key(path: &Path) -> Result<PathBuf, Error> {
+fn file_key(path: &Path) -> Result<PathBuf, Error> {
     if let Ok(p) = path.canonicalize() {
         return Ok(p);
     }
@@ -373,20 +389,55 @@ fn key(path: &Path) -> Result<PathBuf, Error> {
     Ok(parent.join(name))
 }
 
-pub fn open(path: &Path, settings: Settings) -> Result<Arc<Db>, Error> {
-    let key = key(path)?;
+/// Otwiera bazę z adresu JDBC (ścieżka pliku albo `mem:[nazwa]`) albo zwraca już otwartą w tym procesie.
+pub fn open(path: &str, settings: Settings) -> Result<Arc<Db>, Error> {
+    let invalid = |message: &str| Err(sql_error("22023", message));
+    let key = match path.strip_prefix(MEMORY) {
+        Some(name) => {
+            if settings.password.is_some() {
+                return invalid("an in-memory database cannot have a password");
+            }
+            if settings.options.wal_archive.is_some() {
+                return invalid("an in-memory database cannot have a WAL archive");
+            }
+            if name.is_empty() {
+                if settings.keep_alive {
+                    return invalid("keepAlive needs a named in-memory database (jdbc:jadeite:mem:<name>)");
+                }
+                // prywatna baza tego połączenia: nikt inny jej nie znajdzie, znika razem z nim
+                return Ok(Arc::new(Db::memory_with(settings.options)?));
+            }
+            Key::Memory(name.to_string())
+        }
+        None => {
+            if settings.keep_alive {
+                return invalid("keepAlive applies only to in-memory databases (jdbc:jadeite:mem:<name>)");
+            }
+            Key::File(file_key(Path::new(path))?)
+        }
+    };
     let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
     let open = open.get_or_insert_with(HashMap::new);
-    if let Some(o) = open.get(&key)
+    if let Some(o) = open.get_mut(&key)
         && let Some(db) = o.db.upgrade()
     {
         // to samo hasło co przy pierwszym otwarciu (inaczej każdy w procesie by je ominął)
         let same = o.password.as_ref().map(|p| p.as_bytes()) == settings.password.as_ref().map(|p| p.as_bytes());
-        return if same { Ok(db) } else { Err(Error::WrongPassword) };
+        if !same {
+            return Err(Error::WrongPassword);
+        }
+        if settings.keep_alive {
+            o.keep = Some(db.clone());
+        }
+        return Ok(db);
     }
-    let db = Arc::new(Db::open_with(&key, settings.options)?);
+    let db = Arc::new(match &key {
+        Key::File(path) => Db::open_with(path, settings.options)?,
+        Key::Memory(_) => Db::memory_with(settings.options)?,
+    });
     open.retain(|_, o| o.db.strong_count() > 0);
-    open.insert(key, Open { db: Arc::downgrade(&db), password: settings.password });
+    let keep = settings.keep_alive.then(|| db.clone());
+    open.insert(key, Open { db: Arc::downgrade(&db), password: settings.password, keep });
     Ok(db)
 }
 

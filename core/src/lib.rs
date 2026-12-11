@@ -70,7 +70,7 @@ use btree::{BTree, Root, Source};
 use pager::{Pager, Snapshot, WriteView};
 use session::Scope;
 use sql::Settings;
-use storage::{FileStorage, Storage};
+use storage::{FileStorage, MemStorage, Storage};
 
 /// Kiedy commit czeka na fizyczny zapis na nośnik (fsync).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -176,6 +176,37 @@ impl Db {
         let db = FileStorage::open(path, true)?; // najpierw blokada, potem WAL
         let wal = FileStorage::open(&wal_path(path), false)?;
         Self::open_storage(Box::new(db), Box::new(wal), options)
+    }
+
+    /// Tworzy pustą bazę w pamięci: wszystko (SQL, transakcje, MVCC) działa jak w pliku, ale dane
+    /// znikają razem z `Db`. Do testów i danych tymczasowych; współdzielenie między wątkami przez `Arc<Db>`.
+    /// Zawartość można zapisać do pliku przez [`Db::backup_to`].
+    ///
+    /// ```
+    /// let db = jadeite::Db::memory()?;
+    /// db.execute("CREATE TABLE t (id INT PRIMARY KEY)", &[])?;
+    /// # Ok::<(), jadeite::Error>(())
+    /// ```
+    pub fn memory() -> Result<Db> {
+        Self::memory_with(Options::default())
+    }
+
+    /// Jak [`Db::memory`], z opcjami. `password` i `wal_archive` nie mają tu sensu (nic nie trafia na dysk)
+    /// i dają błąd `InvalidInput`; `sync` nie ma znaczenia.
+    pub fn memory_with(options: Options) -> Result<Db> {
+        let unsupported = |what: &str| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("an in-memory database cannot have {what}"),
+            ))
+        };
+        if options.password.is_some() {
+            return Err(unsupported("a password"));
+        }
+        if options.wal_archive.is_some() {
+            return Err(unsupported("a WAL archive"));
+        }
+        Self::open_storage(Box::new(MemStorage::new()), Box::new(MemStorage::new()), options)
     }
 
     pub(crate) fn open_storage(db: Box<dyn Storage>, wal: Box<dyn Storage>, options: Options) -> Result<Db> {

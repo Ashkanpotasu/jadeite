@@ -1462,3 +1462,117 @@ fn restore_points_from_sql() {
     }
     assert!(matches!(restore("brak").1, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound));
 }
+
+/// Baza w pamięci: losowe transakcje (z rollbackami, dużymi i skompresowanymi wartościami, małym cache
+/// i checkpointami) porównane z modelem; na końcu kopia do pliku ma dokładnie tę samą zawartość.
+#[test]
+fn memory_database_matches_reference_model_and_backs_up_to_file() {
+    let mut model = BTreeMap::new();
+    let mut rng = Rng(0x3E30);
+    let db = Db::memory_with(small_cache()).unwrap();
+    for round in 0..300 {
+        let mut next = model.clone();
+        let mut tx = db.begin().unwrap();
+        let ops = if rng.below(10) == 0 { 2_000 } else { 1 + rng.below(40) };
+        for _ in 0..ops {
+            let key = rng.bytes(1, 6);
+            if rng.below(3) == 0 {
+                assert_eq!(tx.delete(&key).unwrap(), next.remove(&key).is_some());
+            } else {
+                let val = match rng.below(40) {
+                    0 => pattern(5_000, 3),
+                    1 => json_like(3_000, rng.next()),
+                    _ => rng.bytes(0, 100),
+                };
+                tx.put(&key, &val).unwrap();
+                next.insert(key, val);
+            }
+        }
+        if rng.below(4) == 0 {
+            tx.rollback();
+        } else {
+            tx.commit().unwrap();
+            model = next;
+        }
+        if round % 50 == 49 {
+            assert_eq!(db.check_integrity().unwrap().entries, model.len() as u64);
+            db.checkpoint().unwrap();
+        }
+        if round % 7 == 0 {
+            let expected: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            assert_eq!(collect(db.iter()), expected);
+        }
+    }
+    let expected: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let t = TempPath::new("memory-backup");
+    db.backup_to(&t.0).unwrap();
+    drop(db);
+    let file = Db::open(&t.0).unwrap();
+    assert_eq!(collect(file.iter()), expected);
+    file.check_integrity().unwrap();
+}
+
+/// Dwie bazy w pamięci są od siebie niezależne, a dane znikają z `Db`.
+#[test]
+fn memory_databases_are_separate_and_temporary() {
+    let a = Db::memory().unwrap();
+    let b = Db::memory().unwrap();
+    a.put(b"k", b"a").unwrap();
+    assert_eq!(b.get(b"k").unwrap(), None);
+    drop(a);
+    assert_eq!(Db::memory().unwrap().get(b"k").unwrap(), None);
+}
+
+#[test]
+fn memory_database_rejects_password_and_wal_archive() {
+    for options in [
+        Options { password: Some("x".into()), ..Options::default() },
+        Options { wal_archive: Some(std::env::temp_dir()), ..Options::default() },
+    ] {
+        match Db::memory_with(options) {
+            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput),
+            other => panic!("expected InvalidInput, got {:?}", other.err()),
+        }
+    }
+}
+
+/// Przelewy z wielu wątków na bazie w pamięci: snapshoty spójne jak w pliku.
+#[test]
+fn memory_database_concurrent_transfers() {
+    use std::sync::Arc;
+    const ACCOUNTS: u64 = 10;
+    let db = Arc::new(Db::memory_with(Options { cache_pages: 32, ..Options::default() }).unwrap());
+    for a in 0..ACCOUNTS {
+        db.put(&a.to_be_bytes(), &100i64.to_le_bytes()).unwrap();
+    }
+    let workers: Vec<_> = (0..4u64)
+        .map(|w| {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                let mut rng = Rng(w + 7);
+                for i in 0..300 {
+                    if w == 0 {
+                        // czytelnik: suma w każdym snapshocie stała
+                        let sum: i64 = db.read().iter().map(|e| balance(&e.unwrap().1)).sum();
+                        assert_eq!(sum, ACCOUNTS as i64 * 100);
+                        continue;
+                    }
+                    let (from, to) = (rng.below(ACCOUNTS), rng.below(ACCOUNTS));
+                    let mut tx = db.begin().unwrap();
+                    let a = balance(&tx.get(&from.to_be_bytes()).unwrap().unwrap());
+                    tx.put(&from.to_be_bytes(), &(a - 1).to_le_bytes()).unwrap();
+                    let b = balance(&tx.get(&to.to_be_bytes()).unwrap().unwrap());
+                    tx.put(&to.to_be_bytes(), &(b + 1).to_le_bytes()).unwrap();
+                    tx.commit().unwrap();
+                    if i % 100 == 99 {
+                        db.checkpoint().unwrap();
+                    }
+                }
+            })
+        })
+        .collect();
+    for w in workers {
+        w.join().unwrap();
+    }
+    db.check_integrity().unwrap();
+}

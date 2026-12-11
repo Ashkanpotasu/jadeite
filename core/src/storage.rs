@@ -176,6 +176,100 @@ impl Storage for FileStorage {
     }
 }
 
+/// „Plik” w pamięci – baza w pamięci ([`crate::Db::memory`]). Bajty leżą w kawałkach po 1 MiB, więc
+/// wzrost nie kopiuje całości (jak `Vec` przy podwojeniu), a nowe kawałki są zerami (`calloc` – system
+/// daje strony dopiero przy pierwszym zapisie). `sync` nic nie robi: nie ma czego utrwalać.
+pub(crate) struct MemStorage {
+    inner: std::sync::RwLock<Mem>,
+}
+
+#[derive(Default)]
+struct Mem {
+    chunks: Vec<Box<[u8]>>,
+    len: u64,
+}
+
+const CHUNK: usize = 1 << 20;
+
+impl MemStorage {
+    pub fn new() -> MemStorage {
+        MemStorage { inner: std::sync::RwLock::new(Mem::default()) }
+    }
+}
+
+/// Pętla po kawałkach dla zakresu `off..off + len`: `(numer kawałka, początek w nim, długość, początek w buforze)`.
+fn chunk_spans(off: u64, len: usize) -> impl Iterator<Item = (usize, usize, usize, usize)> {
+    let mut done = 0;
+    std::iter::from_fn(move || {
+        if done == len {
+            return None;
+        }
+        let pos = off + done as u64;
+        let (idx, start) = ((pos / CHUNK as u64) as usize, (pos % CHUNK as u64) as usize);
+        let n = (CHUNK - start).min(len - done);
+        let span = (idx, start, n, done);
+        done += n;
+        Some(span)
+    })
+}
+
+impl Storage for MemStorage {
+    fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
+        let mem = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if off.checked_add(buf.len() as u64).is_none_or(|end| end > mem.len) {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        for (idx, start, n, at) in chunk_spans(off, buf.len()) {
+            buf[at..at + n].copy_from_slice(&mem.chunks[idx][start..start + n]);
+        }
+        Ok(())
+    }
+
+    fn write_at(&self, buf: &[u8], off: u64) -> io::Result<()> {
+        let end = off.checked_add(buf.len() as u64).ok_or(io::ErrorKind::InvalidInput)?;
+        let mut mem = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let need = end.div_ceil(CHUNK as u64) as usize;
+        while mem.chunks.len() < need {
+            mem.chunks.push(vec![0u8; CHUNK].into_boxed_slice());
+        }
+        for (idx, start, n, at) in chunk_spans(off, buf.len()) {
+            mem.chunks[idx][start..start + n].copy_from_slice(&buf[at..at + n]);
+        }
+        mem.len = mem.len.max(end);
+        Ok(())
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.inner.read().unwrap_or_else(|e| e.into_inner()).len)
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        let mut mem = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if len < mem.len {
+            // skracanie: zbędne kawałki oddajemy, a koniec ostatniego zerujemy (późniejsze wydłużenie
+            // ma dać zera, jak w prawdziwym pliku)
+            mem.chunks.truncate(len.div_ceil(CHUNK as u64) as usize);
+            let tail = (len % CHUNK as u64) as usize;
+            if tail != 0
+                && let Some(last) = mem.chunks.last_mut()
+            {
+                last[tail..].fill(0);
+            }
+        } else {
+            let need = len.div_ceil(CHUNK as u64) as usize;
+            while mem.chunks.len() < need {
+                mem.chunks.push(vec![0u8; CHUNK].into_boxed_slice());
+            }
+        }
+        mem.len = len;
+        Ok(())
+    }
+}
+
 /// Symulowany dysk do testów awarii.
 ///
 /// Każdy plik ma dwie wersje: „bieżącą” (to, co widzi program) i „trwałą” (to, co przetrwa
@@ -355,5 +449,64 @@ pub(crate) mod sim {
             f.unsynced.push(op);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CHUNK, MemStorage, Storage};
+
+    /// Losowe zapisy, odczyty i zmiany długości (także przez granice kawałków) porównane z `Vec<u8>`.
+    #[test]
+    fn mem_storage_matches_vec() {
+        let mem = MemStorage::new();
+        let mut model: Vec<u8> = Vec::new();
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = |n: u64| {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            x.wrapping_mul(0x2545F4914F6CDD1D) % n
+        };
+        let span = 3 * CHUNK as u64;
+        for step in 0..2_000u64 {
+            match rnd(4) {
+                0 | 1 => {
+                    let off = rnd(span);
+                    let len = rnd(10_000) as usize;
+                    let bytes: Vec<u8> = (0..len).map(|i| (step as usize + i) as u8 | 1).collect();
+                    mem.write_at(&bytes, off).unwrap();
+                    let end = off as usize + len;
+                    if model.len() < end {
+                        model.resize(end, 0);
+                    }
+                    model[off as usize..end].copy_from_slice(&bytes);
+                }
+                2 => {
+                    let len = rnd(span);
+                    mem.set_len(len).unwrap();
+                    model.resize(len as usize, 0);
+                }
+                _ => {
+                    let off = rnd(span);
+                    let len = rnd(10_000) as usize;
+                    let mut buf = vec![0u8; len];
+                    let r = mem.read_at(&mut buf, off);
+                    if off as usize + len <= model.len() {
+                        r.unwrap();
+                        assert_eq!(buf, model[off as usize..off as usize + len]);
+                    } else {
+                        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+                    }
+                }
+            }
+            assert_eq!(mem.size().unwrap(), model.len() as u64);
+        }
+        // całość na końcu
+        let mut all = vec![0u8; model.len()];
+        mem.read_at(&mut all, 0).unwrap();
+        assert_eq!(all, model);
+        assert!(mem.read_at(&mut [0u8; 1], u64::MAX).is_err());
+        assert!(mem.write_at(&[1], u64::MAX).is_err());
     }
 }

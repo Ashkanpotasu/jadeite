@@ -42,8 +42,14 @@ try (Connection c = DriverManager.getConnection("jdbc:jadeite:./data/app.jdt;syn
 ```
 
 Ustawienia w adresie po średnikach (jak w H2), wielkość liter w kluczach bez znaczenia: `password`, `sync` (`full`/`normal`),
-`busyTimeout` (ms), `cachePages`, `compression`. Te same klucze można podać w `Properties`. Połączenia do jednego pliku w procesie
-dzielą jedną otwartą bazę; transakcje jak w PostgreSQL (READ COMMITTED – transakcja, która tylko czyta, nie blokuje piszących).
+`busyTimeout` (ms), `cachePages`, `compression`, `walArchive`, `keepAlive`. Te same klucze można podać w `Properties`. Połączenia do
+jednego pliku w procesie dzielą jedną otwartą bazę; transakcje jak w PostgreSQL (READ COMMITTED – transakcja, która tylko czyta,
+nie blokuje piszących).
+
+**Baza w pamięci** (testy, dane tymczasowe), jak w H2: `jdbc:jadeite:mem:nazwa` – połączenia z tą samą nazwą w jednym procesie widzą
+tę samą bazę, która znika po zamknięciu ostatniego połączenia (pula połączeń, np. HikariCP, trzyma ją przy życiu); z `;keepAlive=true`
+żyje do końca procesu (jak `DB_CLOSE_DELAY=-1` w H2). `jdbc:jadeite:mem:` bez nazwy to prywatna baza jednego połączenia. Działa
+wszystko poza hasłem i archiwum WAL; `backupTo` zapisuje bazę z pamięci do pliku. W Ruście: `Db::memory()`.
 
 Jeden JAR działa na Linuksie (glibc 2.28+ i Alpine/musl), macOS 11+ i Windowsie, każdy na x64 i arm64 – biblioteka natywna dla
 bieżącego systemu jest wypakowywana z JAR-a przy pierwszym połączeniu. Wydania opisuje [RELEASING.md](RELEASING.md).
@@ -57,7 +63,7 @@ spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 
 Nic więcej: Hibernate (7+) sam wybiera `JadeiteDialect`, a Flyway (12+) – obsługę Jadeite; oba znajdują je w JAR-ze sterownika.
 Klasę sterownika trzeba podać, bo Spring Boot zgaduje ją z adresu tylko dla baz ze swojej listy. Migracje pisze się jak dla
-PostgreSQL; `ddl-auto=validate` i `create-drop` działają. Jedyna różnica w schemacie tworzonym przez Hibernate: `@Lob` to `text`/`bytea`
+PostgreSQL; `ddl-auto=validate` i `create-drop` działają. W testach zamiast `jdbc:h2:mem:testdb` wystarczy `jdbc:jadeite:mem:testdb`. Jedyna różnica w schemacie tworzonym przez Hibernate: `@Lob` to `text`/`bytea`
 (Jadeite nie ma typu `oid`). `Duration` Hibernate zapisuje domyślnie jako `numeric(21)` (tak samo dla PostgreSQL); kolumna `interval`
 wymaga `@JdbcTypeCode(SqlTypes.INTERVAL_SECOND)` albo `hibernate.type.preferred_duration_jdbc_type=INTERVAL_SECOND`. W JDBC interwał
 to tekst jak w PostgreSQL (`getString`/`getObject`) albo `getObject(i, Duration.class)` / `getObject(i, Period.class)`
@@ -226,6 +232,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 | Wydajność | zero-copy przy schodzeniu po drzewie, wyszukiwanie binarne, insert/usuwanie w miejscu bez przebudowy strony, suffix truncation separatorów, podział 100/0 dla rosnących kluczy (99% wypełnienia) |
 | Miejsce na dysku | puste strony wracają na listę wolnych i są używane ponownie; zwolnione strony są zerowane |
 | Transakcje | ACID: `begin()/commit()/rollback()`, autocommit; WAL z odtwarzaniem po awarii; tryby trwałości `Full` (fsync przy commicie) i `Normal` |
+| Baza w pamięci | `Db::memory()`, w JDBC `jdbc:jadeite:mem:nazwa` (wspólna dla połączeń w procesie, `keepAlive`) i `jdbc:jadeite:mem:` (prywatna); te same transakcje, MVCC i SQL co w pliku, bez dysku – autocommit ~510 tys. INSERT/s (plik: ~260/s z `Full`, ~59 tys./s z `Normal`); zapis do pliku przez `backup_to` |
 | Współbieżność | MVCC: czytelnicy widzą spójny snapshot i nie blokują pisarza (ani on ich); jeden pisarz naraz; group commit (wspólny fsync dla commitów z wielu wątków) |
 | Kopia zapasowa | online ze snapshotu (bez blokowania pracy), atomowa (plik pojawia się dopiero gotowy), każda strona sprawdzona; przy okazji zaszyfrowanie, odszyfrowanie lub wymiana klucza |
 | Odtwarzanie do chwili (PITR) | archiwum WAL (`Options::wal_archive`, w JDBC `walArchive`): przy checkpoincie zatwierdzone transakcje trafiają do segmentu (zapis atomowy, w zaszyfrowanej bazie zaszyfrowany); każda transakcja ma numer i czas commitu; `restore` z kopii zapasowej do końca archiwum, do chwili, do numeru transakcji albo do punktu z `pg_create_restore_point`; dziura w archiwum, uszkodzony segment albo nieosiągnięty cel to błąd, nie cichy, niepełny wynik; `prune_archive` usuwa segmenty sprzed kopii |
@@ -270,6 +277,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 | SQL: `CREATE INDEX ... USING hnsw` (100 tys. × `vector(128)`, `m = 16`, `ef_construction = 64`) | ~5 200 wierszy/s (~19 s) |
 | SQL: `ORDER BY v <-> $1 LIMIT 10` przez HNSW, `ef_search` 40 / 200 | ~4 700 / ~1 500 zapytań/s |
 | SQL: INSERT / DELETE `vector(128)` z indeksem HNSW | ~3 400 / ~5 500 |
+| SQL autocommit INSERT: baza w pamięci / plik `Normal` / plik `Full` | ~510 000 / ~59 000 / ~260 |
 | JDBC (Java 25): INSERT w 1 transakcji / SELECT po kluczu głównym | ~980 000 / ~740 000 |
 
 ## Ograniczenia obecnej wersji
@@ -289,7 +297,8 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
   część wierszy może przestać być znajdowana; przy `m = 2` (najmniejsze dozwolone) zdarza się to i na zwykłych danych.
 - JSON: brak `jsonpath`, `json_agg`/`json_object_agg` i `ORDER BY` wewnątrz agregatu; ścieżki (`#>`, `jsonb_set`) i listy kluczy (`?|`) tylko jako literał `'{a,b}'`, bo nie ma jeszcze typu tablicowego.
 - JDBC: brak savepointów, `CallableStatement`, `ParameterMetaData`, `getBlob`/`getClob` (są `getBytes`/`getString`), wyników
-  przewijanych i modyfikowalnych, `Statement.cancel` i limitu czasu zapytania, sekwencji `{fn ...}`; brak bazy w pamięci (`jdbc:jadeite:mem:`).
+  przewijanych i modyfikowalnych, `Statement.cancel` i limitu czasu zapytania, sekwencji `{fn ...}`. Bazy w pamięci z `keepAlive=true`
+  nie da się usunąć przed końcem procesu (brak odpowiednika `SHUTDOWN` z H2).
 - Liquibase: brak zmian wymagających widoków, procedur i wyzwalaczy (Jadeite ich nie ma); `diff` i `generateChangelog` nie są testowane.
 - `SET`: tylko parametry `hnsw.*`; inne (`search_path`, `TIME ZONE`, `TRANSACTION`...) i `SHOW ALL` dają `0A000`.
 - Hibernate: brak tablic – daje błąd `0A000`, po którym HikariCP zamyka połączenie (tak samo przy PostgreSQL).
