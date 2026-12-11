@@ -15,7 +15,7 @@ same way in tests and in embedded deployments.
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
 </dependency>
 ```
 
@@ -74,7 +74,7 @@ spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 
 !!! info "Project status"
 
-    Version **0.1.0** is published in Maven Central. Version 0.2.0 is in development: in-memory databases,
-    savepoints, `TRUNCATE` and views (including writing through views and materialized views) are done. See the [changelog](changelog.md).
+    Version **0.2.0** is published in Maven Central. It adds in-memory databases, savepoints, `TRUNCATE` and views
+    (including writing through views and materialized views). See the [changelog](changelog.md).
 
 Jadeite is open source under the [Apache License 2.0](https://github.com/Ashkanpotasu/jadeite/blob/main/LICENSE).

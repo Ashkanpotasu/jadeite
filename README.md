@@ -1,7 +1,7 @@
 # Jadeite
 
 Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
-z dostępem z Javy (JDBC). Stan: **wersja 0.1.0 w Maven Central** (`io.github.ashkanpotasu:jadeite`); fazy 1–8 gotowe, w fazie 9 zostaje opcjonalny tryb serwerowy – tabele, indeksy, klucze obce i SQL
+z dostępem z Javy (JDBC). Stan: **wersja 0.2.0 w Maven Central** (`io.github.ashkanpotasu:jadeite`); fazy 1–8 gotowe, w fazie 9 zostaje opcjonalny tryb serwerowy – tabele, indeksy, klucze obce i SQL
 w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; sterownik JDBC dla Javy 22+ z obsługą
 Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika).
 
@@ -28,7 +28,7 @@ cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę n
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
 </dependency>
 ```
 
@@ -341,7 +341,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
 7. ✅ Szyfrowanie, kompresja dużych wartości
 8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅, indeksy na wyrażeniach i częściowe ✅), wyszukiwanie pełnotekstowe (typy, funkcje, ranking ✅; indeks GIN ✅), wektorowe (typy, operatory, funkcje ✅; sesja i `SET` ✅; indeks HNSW ✅), PITR ✅
-9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, Liquibase ✅, `INTERVAL` ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions ✅ – 0.1.0; tryb serwerowy – opcjonalnie, później)
+9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, Liquibase ✅, `INTERVAL` ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions ✅ – 0.1.0, 0.2.0; tryb serwerowy – opcjonalnie, później)
 
 ## Licencja
 

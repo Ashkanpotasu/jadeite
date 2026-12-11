@@ -7,7 +7,7 @@
     <parent>
         <groupId>io.github.ashkanpotasu</groupId>
         <artifactId>jadeite-parent</artifactId>
-        <version>0.2.0-SNAPSHOT</version>
+        <version>0.3.0-SNAPSHOT</version>
     </parent>
 
     <!-- Test akceptacyjny: typowa aplikacja Spring Boot + Hibernate + Flyway, w której zmieniono tylko URL JDBC.

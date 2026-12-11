@@ -195,11 +195,11 @@ czas i awarie – jak TigerBeetle).
    przed slotami, bo `Node::decode` idzie przez sloty.
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
-12. **Wersja 0.2.0** (decyzja właściciela, grudzień 2026: luki, na które trafi każdy przenoszący testy z H2, po kolei, osobne commity):
+12. ✅ **Wersja 0.2.0 – opublikowana 11 grudnia 2026** (decyzja właściciela, grudzień 2026: luki, na które trafi każdy przenoszący testy z H2, po kolei, osobne commity):
    ✅ baza w pamięci (`Db::memory`, `jdbc:jadeite:mem:`), ✅ savepointy, ✅ `TRUNCATE`, widoki (✅ zwykłe, ✅ zapis przez widoki,
    ✅ zmaterializowane). Tablice (zmiana formatu) – w 0.3.0.
 
-## Stan obecny (fazy 1–8, 9a–9e; wydanie 0.1.0 w Maven Central)
+## Stan obecny (fazy 1–8, 9a–9e; wydania 0.1.0 i 0.2.0 w Maven Central)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 
@@ -708,7 +708,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   (`jdbc/mvnw`, suma SHA-256 dystrybucji). `-Djadeite.native.dir=<katalog>` (profil `prebuilt-native`) bierze gotowe biblioteki
   zamiast cargo. Wydanie: profil `release` (źródła, javadoc z `doclint all,-missing`, GPG z `MAVEN_GPG_PASSPHRASE`,
   `central-publishing-maven-plugin` z `autoPublish=false` – publikację w portalu zatwierdza człowiek), wersja z tagu przez
-  `versions:set`, w repozytorium zostaje `-SNAPSHOT` (po 0.1.0: `0.2.0-SNAPSHOT`, crate-y `0.2.0`). Wersję w `DatabaseMetaData` i `Driver`
+  `versions:set`, w repozytorium zostaje `-SNAPSHOT` (po 0.2.0: `0.3.0-SNAPSHOT`, crate-y `0.3.0`). Wersję w `DatabaseMetaData` i `Driver`
   daje `Version.java` z `version.properties` (`src/main/resources-filtered`, filtrowany `${project.version}`), nie stałe w kodzie. Na Windowsie załadowanej biblioteki nie da się usunąć przy wyjściu, więc
   `Native` sprząta stare kopie `jadeite-*` w katalogu tymczasowym (starsze niż godzina). Repozytorium publiczne (decyzja właściciela,
   grudzień 2026): prywatne miało limit 2000 minut Actions miesięcznie (Windows ×2, macOS ×10 – pełny przebieg ~200–250 minut).

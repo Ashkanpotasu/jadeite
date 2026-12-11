@@ -7,7 +7,7 @@
     <!-- Część Java: sterownik (publikowany) i test akceptacyjny Spring Boot + Hibernate + Flyway (niepublikowany). -->
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite-parent</artifactId>
-    <version>0.2.0-SNAPSHOT</version>
+    <version>0.3.0-SNAPSHOT</version>
     <packaging>pom</packaging>
 
     <name>Jadeite Parent</name>
