@@ -1,15 +1,16 @@
 //! Wykonywanie instrukcji SQL na widoku stron (snapshot czytelnika albo transakcja pisarza).
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::ops::Index;
 use std::sync::{Arc, Mutex};
 
 use super::Shared;
 use super::ast::*;
-use super::catalog::{self, Sequence, Table};
+use super::catalog::{self, Sequence, Table, View};
 use super::codec::{Entries, encode_row, index_entries, part_values, row_key};
 use super::ddl::{self, join_names};
-use super::expr::{Binder, Bound, Lookup, ScopeTable, Session, Ty, assign, eval, eval_bool};
+use super::expr::{Binder, Bound, Lookup, ScopeTable, Session, Subqueries, Ty, assign, eval, eval_bool};
 use super::foreign::Effects;
 use super::parser::{Parsed, SharedPlan};
 use super::plan::{self, Context, bind_items};
@@ -128,13 +129,13 @@ impl Env<'_> {
         Context { session, params: self.params, reusable: false, now: self.now, outer: None, ctes: None, level: 0, deepest: None }
     }
 
-    fn table<P: PageRead>(&self, p: &mut P, name: &Name) -> Result<Arc<Table>> {
+    /// Tabela albo widok zmieniany instrukcją INSERT, UPDATE lub DELETE.
+    fn relation<P: PageRead>(&self, p: &mut P, name: &Name) -> Result<Relation> {
         if let Some(t) = self.shared.objects.table(p, self.private, &name.text)? {
-            return Ok(t);
+            return Ok(Relation::Table(t));
         }
-        if self.shared.objects.view(p, self.private, &name.text)?.is_some() {
-            let msg = format!("changing data through view \"{}\" is not supported yet", name.text);
-            return Err(sql_err_at("0A000", msg, name.pos));
+        if let Some(v) = self.shared.objects.view(p, self.private, &name.text)? {
+            return Ok(Relation::View(v));
         }
         Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
     }
@@ -143,6 +144,61 @@ impl Env<'_> {
     pub(super) fn existing<P: PageRead>(&self, p: &mut P, name: &str) -> Result<Arc<Table>> {
         let t = self.shared.objects.table(p, self.private, name)?;
         t.ok_or_else(|| Error::Corruption(format!("foreign key points to a missing table \"{name}\"")))
+    }
+}
+
+enum Relation {
+    Table(Arc<Table>),
+    View(Arc<View>),
+}
+
+/// Cel zmiany danych: tabela albo widok sprowadzony do swojej tabeli bazowej ([`view::Writable`]).
+struct Target {
+    table: Arc<Table>,
+    view: Option<Box<view::Writable>>,
+}
+
+impl Target {
+    fn new(r: Relation, b: &Binder, op: view::Op) -> Result<Target> {
+        Ok(match r {
+            Relation::Table(table) => Target { table, view: None },
+            Relation::View(v) => {
+                let w = view::writable(b, &v, op)?;
+                Target { table: w.table.clone(), view: Some(Box::new(w)) }
+            }
+        })
+    }
+
+    /// Kolumny widoczne dla instrukcji (z nimi wiąże się wyrażenia).
+    fn shape(&self) -> &Table {
+        self.view.as_ref().map_or(&self.table, |v| &v.shape)
+    }
+
+    /// Widoczna kolumna → kolumna tabeli.
+    fn column(&self, i: usize, op: view::Op) -> Result<usize> {
+        self.view.as_ref().map_or(Ok(i), |v| v.base_column(i, op))
+    }
+
+    fn remap(&self, e: &mut Bound) {
+        if let Some(v) = &self.view {
+            v.remap(e);
+        }
+    }
+
+    fn extend<'r>(&self, row: &'r [Value], cx: Subqueries) -> Result<Cow<'r, [Value]>> {
+        self.view.as_ref().map_or(Ok(Cow::Borrowed(row)), |v| v.extend(row, cx))
+    }
+
+    /// Warunek WHERE instrukcji (po wiązaniu z kolumnami widocznymi) razem z warunkami widoków: część do wyboru
+    /// wierszy tabeli (może użyć indeksu) i reszta, sprawdzana na wierszu rozszerzonym.
+    fn filters(&self, user: Option<Bound>) -> (Option<Bound>, Option<Bound>) {
+        match &self.view {
+            None => (user, None),
+            Some(v) => v.filters(user.map(|mut f| {
+                v.remap(&mut f);
+                f
+            })),
+        }
     }
 }
 
@@ -226,8 +282,8 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::CreateTable(c) => ddl::create_table(w, env, c)?,
         Statement::DropTable { names, if_exists, cascade } => ddl::drop_tables(w, names, *if_exists, *cascade)?,
         Statement::AlterTable { name, if_exists, actions } => ddl::alter_table(w, env, name, *if_exists, actions)?,
-        Statement::CreateView { name, or_replace, columns, query, text } => {
-            view::create_view(w, env, name, *or_replace, columns, query, text)?;
+        Statement::CreateView { name, or_replace, columns, query, text, check } => {
+            view::create_view(w, env, name, *or_replace, columns, query, text, *check)?;
         }
         Statement::DropView { names, if_exists, cascade } => view::drop_views(w, names, *if_exists, *cascade)?,
         Statement::AlterView { name, if_exists, action } => {
@@ -298,17 +354,22 @@ fn duplicate(t: &Table, name: &str, columns: &[usize], row: &[Value]) -> Error {
 }
 
 /// Sprawdza NOT NULL (w kolejności kolumn) i CHECK (w kolejności nazw; NULL przechodzi).
+/// `Failing row contains (...).` – opis wiersza w błędach ograniczeń, jak w PostgreSQL.
+pub(super) fn failing_row(row: &[Value]) -> String {
+    let cut = |v: &Value| match v {
+        Value::Null => "null".to_string(),
+        v => {
+            let s = v.to_string();
+            if s.len() > 64 { format!("{}...", &s[..s.floor_char_boundary(64)]) } else { s }
+        }
+    };
+    format!("Failing row contains ({}).", row.iter().map(cut).collect::<Vec<_>>().join(", "))
+}
+
 fn check_row(t: &Table, checks: &[Bound], row: &[Value]) -> Result<()> {
     let failed = |code, msg: String| {
-        let cut = |v: &Value| match v {
-            Value::Null => "null".to_string(),
-            v => {
-                let s = v.to_string();
-                if s.len() > 64 { format!("{}...", &s[..s.floor_char_boundary(64)]) } else { s }
-            }
-        };
         let mut e = sql_err(code, msg);
-        set_detail(&mut e, format!("Failing row contains ({}).", row.iter().map(cut).collect::<Vec<_>>().join(", ")));
+        set_detail(&mut e, failing_row(row));
         Err(e)
     };
     if let Some((c, _)) = t.columns.iter().zip(row).find(|(c, v)| c.not_null && v.is_null()) {
@@ -429,8 +490,10 @@ struct Returning {
 }
 
 impl Returning {
-    fn new(b: &Binder, t: &Table, visible: &str, list: &[SelectItem]) -> Result<Returning> {
-        let (items, columns, _) = bind_items(&Binder { tables: &scope(visible, t), ..*b }, list, &[])?;
+    /// Wiązanie z kolumnami celu; wiersze podaje się rozszerzone ([`Target::extend`]).
+    fn new(b: &Binder, target: &Target, visible: &str, list: &[SelectItem]) -> Result<Returning> {
+        let (mut items, columns, _) = bind_items(&Binder { tables: &scope(visible, target.shape()), ..*b }, list, &[])?;
+        items.iter_mut().for_each(|e| target.remap(e));
         Ok(Returning { items, columns, rows: Vec::new() })
     }
 
@@ -450,13 +513,18 @@ impl Returning {
 }
 
 fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
-    let t = env.table(w, &ins.table.name)?;
-    let targets = match &ins.columns {
-        None => (0..t.columns.len()).collect(),
+    let relation = env.relation(w, &ins.table.name)?;
+    let session = Session::new(w, &env.shared.objects, env.private, true);
+    let b = Binder::plain(env.params, env.now, Some(&session));
+    let target = Target::new(relation, &b, view::Op::Insert)?;
+    let t = target.table.clone();
+    let shape = target.shape();
+    let mut targets: Vec<usize> = match &ins.columns {
+        None => (0..shape.columns.len()).collect(),
         Some(names) => {
             let mut out = Vec::with_capacity(names.len());
             for n in names {
-                let c = target_column(&t, n)?;
+                let c = target_column(shape, n)?;
                 if out.contains(&c) {
                     return Err(sql_err_at("42701", format!("column \"{}\" specified more than once", n.text), n.pos));
                 }
@@ -465,11 +533,9 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
             out
         }
     };
-    let session = Session::new(w, &env.shared.objects, env.private, true);
-    let b = Binder::plain(env.params, env.now, Some(&session));
     let query = match &ins.select {
         Some(s) => {
-            let types: Vec<DataType> = targets.iter().map(|&c| t.columns[c].ty).collect();
+            let types: Vec<DataType> = targets.iter().map(|&c| shape.columns[c].ty).collect();
             Some(plan::select(env.context(&session), s, &types)?)
         }
         None => None,
@@ -481,6 +547,19 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
     if given < targets.len() && ins.columns.is_some() {
         return Err(sql_err("42601", "INSERT has more target columns than expressions"));
     }
+    // od tej chwili kolumny tabeli; nazwy widoczne (widoku) zostają do komunikatów
+    targets.truncate(given);
+    let shown = target.view.is_some().then(|| targets.clone());
+    if shown.is_some() {
+        for i in 0..targets.len() {
+            let c = target.column(targets[i], view::Op::Insert)?;
+            if targets[..i].contains(&c) {
+                return Err(sql_err("42601", format!("multiple assignments to same column \"{}\"", t.columns[c].name)));
+            }
+            targets[i] = c;
+        }
+    }
+    let label = |i: usize| shown.as_ref().map_or(&t.columns[targets[i]].name, |s| &shape.columns[s[i]].name);
     let always = |c: usize| {
         let col = &t.columns[c];
         if col.identity != Some(Identity::Always) || ins.overriding {
@@ -494,12 +573,12 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
     let mut rows = Vec::with_capacity(ins.rows.len());
     for exprs in &ins.rows {
         let mut bound = Vec::with_capacity(given);
-        for (e, &c) in exprs.iter().zip(&targets) {
+        for (i, (e, &c)) in exprs.iter().zip(&targets).enumerate() {
             let col = &t.columns[c];
             bound.push(match e {
                 Some(e) => {
                     always(c)?;
-                    b.assign(e, &col.name, col.ty)?
+                    b.assign(e, label(i), col.ty)?
                 }
                 None => default_expr(&b, &t, c)?,
             });
@@ -511,14 +590,14 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
     if let Some((_, columns)) = &query {
         for ((i, from), &c) in columns.iter().enumerate().zip(&targets) {
             always(c)?;
-            casts.push(assign((Bound::Column(i), Ty::Is(from.data_type)), &t.columns[c].name, t.columns[c].ty)?);
+            casts.push(assign((Bound::Column(i), Ty::Is(from.data_type)), label(i), t.columns[c].ty)?);
         }
     }
     let omitted: Vec<(usize, Bound)> = (0..t.columns.len())
-        .filter(|c| !targets[..given].contains(c))
+        .filter(|c| !targets.contains(c))
         .map(|c| Ok((c, default_expr(&b, &t, c)?)))
         .collect::<Result<_>>()?;
-    let mut returning = Returning::new(&b, &t, visible(&ins.table), &ins.returning)?;
+    let mut returning = Returning::new(&b, &target, visible(&ins.table), &ins.returning)?;
     let used = session.into_used();
     let checks = bind_checks(&t, env)?;
 
@@ -558,7 +637,16 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
             checked_key(&t, &row)?
         };
         insert_row(w, &t, &key, &row)?;
-        returning.add(&row)?;
+        match &target.view {
+            None => returning.add(&row)?,
+            Some(v) => {
+                // jak w PostgreSQL: CHECK OPTION po zapisie wiersza (po ograniczeniach tabeli)
+                let cx = Cx::new(Source::Borrowed(w));
+                let extended = v.extend(&row, Some(&cx))?;
+                v.check(&extended, &row, Some(&cx))?;
+                returning.add(&extended)?;
+            }
+        }
         if !t.foreign.is_empty() {
             written.push(row.clone());
         }
@@ -652,65 +740,115 @@ pub(super) fn update_rows(
 }
 
 fn update(w: &mut WriteView, env: Env, u: &Update) -> Result<Outcome> {
-    let t = env.table(w, &u.table.name)?;
+    let relation = env.relation(w, &u.table.name)?;
     let session = Session::new(w, &env.shared.objects, env.private, true);
-    let tables = scope(visible(&u.table), &t);
-    let b = Binder { tables: &tables, ..Binder::plain(env.params, env.now, Some(&session)) };
+    let plain = Binder::plain(env.params, env.now, Some(&session));
+    let target = Target::new(relation, &plain, view::Op::Update)?;
+    let t = target.table.clone();
+    let shape = target.shape();
+    let tables = scope(visible(&u.table), shape);
+    let b = Binder { tables: &tables, ..plain };
     let mut set: Vec<(usize, Bound)> = Vec::with_capacity(u.set.len());
     for (n, e) in &u.set {
-        let c = target_column(&t, n)?;
+        let shown = target_column(shape, n)?;
+        let c = target.column(shown, view::Op::Update)?;
         if set.iter().any(|s| s.0 == c) {
-            return Err(sql_err_at("42601", format!("multiple assignments to same column \"{}\"", n.text), n.pos));
+            return Err(sql_err_at("42601", format!("multiple assignments to same column \"{}\"", t.columns[c].name), n.pos));
         }
         let e = match e {
             Some(_) if t.columns[c].identity == Some(Identity::Always) => {
                 return Err(sql_err_at("428C9", format!("column \"{}\" can only be updated to DEFAULT", n.text), n.pos));
             }
-            Some(e) => b.assign(e, &t.columns[c].name, t.columns[c].ty)?,
+            Some(e) => {
+                let mut e = b.assign(e, &shape.columns[shown].name, t.columns[c].ty)?;
+                target.remap(&mut e);
+                e
+            }
             None => default_expr(&b, &t, c)?,
         };
         set.push((c, e));
     }
-    let filter = u.filter.as_ref().map(|f| b.boolean(f, "WHERE")).transpose()?;
-    let mut returning = Returning::new(&b, &t, visible(&u.table), &u.returning)?;
+    let (filter, rest) = target.filters(u.filter.as_ref().map(|f| b.boolean(f, "WHERE")).transpose()?);
+    let mut returning = Returning::new(&b, &target, visible(&u.table), &u.returning)?;
     let used = session.into_used();
     let mut rows = Vec::new();
     // Wszystkie pasujące wiersze naraz – dopiero potem zmieniamy drzewo. Inaczej UPDATE mógłby
     // trafić na wiersz, który sam przed chwilą przesunął, i zmienić go drugi raz.
     let cx = Cx::new(Source::Borrowed(w));
     for (key, old) in cx.matching(&t, filter.as_ref(), &|_| true, usize::MAX)? {
+        let extended = target.extend(&old, Some(&cx))?;
+        if let Some(r) = &rest
+            && eval_bool(r, &extended, Some(&cx))? != Some(true)
+        {
+            continue;
+        }
         let mut new = old.clone();
         for (c, e) in &set {
-            new[*c] = eval(e, &old, Some(&cx))?.into_owned();
+            new[*c] = eval(e, &extended, Some(&cx))?.into_owned();
         }
-        returning.add(&new)?;
+        drop(extended);
+        returning.add(&target.extend(&new, Some(&cx))?)?;
         rows.push((key, old, new));
     }
     drop(cx);
     let count = rows.len() as u64;
+    let checked = match &target.view {
+        Some(v) if v.has_checks() => rows.iter().map(|r| r.2.clone()).collect(),
+        _ => Vec::new(),
+    };
     let mut effects = Effects::default();
     update_rows(w, env, &t, rows, &mut effects)?;
+    if let Some(v) = &target.view {
+        let cx = Cx::new(Source::Borrowed(w));
+        for row in &checked {
+            v.check(&v.extend(row, Some(&cx))?, row, Some(&cx))?;
+        }
+    }
     effects.settle(w, env)?;
     returning.finish(w, &used, count)
 }
 
 fn delete(w: &mut WriteView, env: Env, table: &TableRef, filter: Option<&Expr>, returning: &[SelectItem]) -> Result<Outcome> {
-    let t = env.table(w, &table.name)?;
-    if filter.is_none() && returning.is_empty() && env.shared.objects.referrers(w, env.private, &t.name)?.is_empty() {
+    let relation = env.relation(w, &table.name)?;
+    if let Relation::Table(t) = &relation
+        && filter.is_none()
+        && returning.is_empty()
+        && env.shared.objects.referrers(w, env.private, &t.name)?.is_empty()
+    {
         for ix in &t.indexes {
             catalog::clear_index_storage(&mut *w, ix)?;
         }
         return Ok(Outcome { count: BTree::new(w, t.tree()).clear()?, rows: None });
     }
     let session = Session::new(w, &env.shared.objects, env.private, true);
-    let tables = scope(visible(table), &t);
-    let b = Binder { tables: &tables, ..Binder::plain(env.params, env.now, Some(&session)) };
-    let filter = filter.map(|f| b.boolean(f, "WHERE")).transpose()?;
-    let mut returning = Returning::new(&b, &t, visible(table), returning)?;
+    let plain = Binder::plain(env.params, env.now, Some(&session));
+    let target = Target::new(relation, &plain, view::Op::Delete)?;
+    let t = target.table.clone();
+    let tables = scope(visible(table), target.shape());
+    let b = Binder { tables: &tables, ..plain };
+    let (filter, rest) = target.filters(filter.map(|f| b.boolean(f, "WHERE")).transpose()?);
+    let mut returning = Returning::new(&b, &target, visible(table), returning)?;
     let used = session.into_used();
-    let rows = matching_up_to(w, &t, filter.as_ref(), &|_| true, usize::MAX)?;
+    let mut rows = matching_up_to(w, &t, filter.as_ref(), &|_| true, usize::MAX)?;
+    if target.view.is_some() {
+        let cx = Cx::new(Source::Borrowed(w));
+        let mut kept = Vec::with_capacity(rows.len());
+        for (key, row) in rows {
+            let extended = target.extend(&row, Some(&cx))?;
+            if let Some(r) = &rest
+                && eval_bool(r, &extended, Some(&cx))? != Some(true)
+            {
+                continue;
+            }
+            returning.add(&extended)?;
+            drop(extended);
+            kept.push((key, row));
+        }
+        rows = kept;
+    } else {
+        rows.iter().try_for_each(|(_, row)| returning.add(row))?;
+    }
     let count = rows.len() as u64;
-    rows.iter().try_for_each(|(_, row)| returning.add(row))?;
     let mut effects = Effects::default();
     delete_rows(w, env, &t, rows, &mut effects)?;
     effects.settle(w, env)?;

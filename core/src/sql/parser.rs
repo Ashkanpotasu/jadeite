@@ -1116,8 +1116,10 @@ impl<'a> Parser<'a> {
         self.expect_kw("view")?;
         let name = self.table_name()?;
         let columns = if self.is_op("(") { self.names()? } else { Vec::new() };
+        let mut check = None;
         if self.is_kw("with") && matches!(self.peek_at(1), Tok::Op("(")) {
-            return Err(self.unsupported("CREATE VIEW with options"));
+            self.advance();
+            check = self.view_options()?;
         }
         self.expect_kw("as")?;
         if !self.starts_query() {
@@ -1126,8 +1128,19 @@ impl<'a> Parser<'a> {
         let start = self.pos();
         let query = self.select()?;
         let text = self.sql[start..self.toks[self.i - 1].end].to_string();
-        if self.is_kw("with") {
-            return Err(self.unsupported("WITH CHECK OPTION"));
+        if self.eat_kw("with") {
+            let option = if self.eat_kw("local") {
+                CheckOption::Local
+            } else {
+                self.eat_kw("cascaded");
+                CheckOption::Cascaded
+            };
+            self.expect_kw("check")?;
+            self.expect_kw("option")?;
+            if check.is_some() {
+                return Err(sql_err("22023", "parameter \"check_option\" specified more than once"));
+            }
+            check = Some(option);
         }
         if self.params > 0 {
             return Err(sql_err("42P02", "there is no parameter $1"));
@@ -1138,7 +1151,52 @@ impl<'a> Parser<'a> {
         if self.lock.is_some() {
             return Err(sql_err("0A000", "a view with FOR UPDATE or FOR SHARE is not supported yet"));
         }
-        Ok(Statement::CreateView { name, or_replace, columns, query: Box::new(query), text })
+        Ok(Statement::CreateView { name, or_replace, columns, query: Box::new(query), text, check })
+    }
+
+    /// `WITH (nazwa [= wartość], ...)` widoku: z opcji PostgreSQL tylko `check_option`.
+    fn view_options(&mut self) -> Result<Option<CheckOption>> {
+        self.expect_op("(")?;
+        let mut check = None;
+        loop {
+            let pos = self.pos();
+            let name = self.name()?;
+            let value = if self.eat_op("=") {
+                let v = match self.peek().clone() {
+                    Tok::Word(w) | Tok::String(w) | Tok::Number(w) => w,
+                    _ => return Err(self.unexpected()),
+                };
+                self.advance();
+                Some(v)
+            } else {
+                None
+            };
+            match name.text.as_str() {
+                "check_option" => {
+                    if check.is_some() {
+                        return Err(sql_err("22023", "parameter \"check_option\" specified more than once"));
+                    }
+                    check = Some(match value.as_deref() {
+                        Some("local") => CheckOption::Local,
+                        Some("cascaded") => CheckOption::Cascaded,
+                        v => {
+                            let mut e = sql_err("22023", format!("invalid value for enum option \"check_option\": {}", v.unwrap_or("true")));
+                            super::exec::set_detail(&mut e, "Valid values are \"local\" and \"cascaded\".".into());
+                            return Err(e);
+                        }
+                    });
+                }
+                "security_barrier" | "security_invoker" => {
+                    return Err(sql_err_at("0A000", format!("view option \"{}\" is not supported yet", name.text), pos));
+                }
+                other => return Err(sql_err("22023", format!("unrecognized parameter \"{other}\""))),
+            }
+            if !self.eat_op(",") {
+                break;
+            }
+        }
+        self.expect_op(")")?;
+        Ok(check)
     }
 
     /// `ALTER VIEW [IF EXISTS] nazwa RENAME [COLUMN] ...`

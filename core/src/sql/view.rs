@@ -9,14 +9,17 @@
 //! Gdzie stoją nazwy i do czego się odnoszą, wie planer: [`Recorder`] zbiera to w trakcie planowania zapytania
 //! widoku (wołają go `plan::Context::table`, `Binder::column` i rozwijanie `*`).
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::ast::{Name, Select, Statement};
+use super::ast::{CheckOption, From, Name, Select, Statement};
 use super::catalog::{self, Dependency, Table, View};
-use super::exec::{ColumnInfo, Env, set_detail};
-use super::expr::{ScopeTable, Session};
+use super::exec::{ColumnInfo, Env, failing_row, set_detail};
+use super::expr::{Binder, Bound, ScopeTable, Session, Subqueries, eval, eval_bool};
+use super::sets;
+use super::types::Value;
 use super::lexer::{Tok, Token, tokenize};
 use super::parser::{parse, quote_ident};
 use super::plan;
@@ -241,7 +244,17 @@ fn view_columns(columns: Vec<ColumnInfo>, names: &[Name]) -> Result<Vec<ColumnIn
 
 /// `query` to zapytanie z instrukcji; planujemy jednak `text` sparsowany osobno – pozycje nazw liczą się wtedy
 /// od początku tekstu, który trafi do katalogu.
-pub fn create_view(w: &mut WriteView, env: Env, name: &Name, or_replace: bool, names: &[Name], query: &Select, text: &str) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+pub fn create_view(
+    w: &mut WriteView,
+    env: Env,
+    name: &Name,
+    or_replace: bool,
+    names: &[Name],
+    query: &Select,
+    text: &str,
+    check: Option<CheckOption>,
+) -> Result<()> {
     let _ = query;
     let old = catalog::load_view(&mut *w, &name.text)?;
     if old.is_none() && catalog::name_taken(&mut *w, &name.text)? {
@@ -268,7 +281,15 @@ pub fn create_view(w: &mut WriteView, env: Env, name: &Name, or_replace: bool, n
             return Err(sql_err("42P17", format!("infinite recursion detected in rules for relation \"{}\"", name.text)));
         }
     }
-    let view = View::new(name.text.clone(), text, columns, deps).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
+    let view = View::new(name.text.clone(), text, columns, deps, check).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
+    if check.is_some() {
+        // jak w PostgreSQL sprawdzany jest tylko ten poziom (widok pod spodem – dopiero przy zapisie)
+        let session = Session::new(w, &env.shared.objects, true, false);
+        let b = Binder::plain(&[], env.now, Some(&session));
+        if bind_level(&b, &view.query, true)?.is_err() {
+            return Err(sql_err("0A000", "WITH CHECK OPTION is supported only on automatically updatable views"));
+        }
+    }
     catalog::save_view(w, &view)
 }
 
@@ -415,7 +436,7 @@ pub fn before_rename(w: &mut WriteView, env: Env, relation: &str, column: Option
                 Some(old) => d.columns.iter_mut().filter(|c| *c == old).for_each(|c| *c = new.to_string()),
             }
         }
-        let view = View::new(v.name.clone(), text, v.columns.clone(), deps).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
+        let view = View::new(v.name.clone(), text, v.columns.clone(), deps, v.check).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
         catalog::save_view(w, &view)?;
     }
     Ok(())
@@ -459,7 +480,7 @@ pub fn alter_view(w: &mut WriteView, env: Env, name: &Name, if_exists: bool, ren
             before_rename(w, env, &v.name, None, &new.text)?;
             let v = catalog::load_view(&mut *w, &v.name)?.ok_or_else(|| sql_err("XX000", "view disappeared"))?;
             catalog::drop_view(w, &v.name)?;
-            let renamed = View::new(new.text.clone(), v.text, v.columns, v.deps).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
+            let renamed = View::new(new.text.clone(), v.text, v.columns, v.deps, v.check).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
             catalog::save_view(w, &renamed)
         }
         Some(old) => {
@@ -475,7 +496,7 @@ pub fn alter_view(w: &mut WriteView, env: Env, name: &Name, if_exists: bool, ren
             let v = catalog::load_view(&mut *w, &v.name)?.ok_or_else(|| sql_err("XX000", "view disappeared"))?;
             let mut columns = v.columns;
             columns[i].name = new.text.clone();
-            let renamed = View::new(v.name, v.text, columns, v.deps).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
+            let renamed = View::new(v.name, v.text, columns, v.deps, v.check).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
             catalog::save_view(w, &renamed)
         }
     }
@@ -503,4 +524,247 @@ pub fn check(p: &mut dyn crate::pager::PageRead) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// ------------------------------------------------------------ zapis przez widok (krok 2)
+
+/// Rodzaj zmiany danych przez widok (do komunikatów jak w PostgreSQL).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Insert,
+    Update,
+    Delete,
+}
+
+impl Op {
+    fn on_view(self) -> &'static str {
+        match self {
+            Op::Insert => "insert into",
+            Op::Update => "update",
+            Op::Delete => "delete from",
+        }
+    }
+
+    fn on_column(self) -> &'static str {
+        match self {
+            Op::Insert => "insert into",
+            _ => "update",
+        }
+    }
+}
+
+/// Widok, przez który zmieniamy dane, sprowadzony do jego tabeli bazowej (jak przepisanie w PostgreSQL).
+///
+/// Wyrażenia instrukcji wiąże się z kolumnami widoku (`shape`), potem [`Writable::remap`] zamienia je na wyrażenia
+/// nad „wierszem rozszerzonym”: kolumny tabeli bazowej, a za nimi kolumny liczone (`computed`) kolejnych widoków,
+/// od najgłębszego. Kolumna widoku, która jest zwykłą kolumną tabeli, wskazuje na nią i tylko taką można zmieniać.
+pub struct Writable {
+    pub table: Arc<Table>,
+    /// Kolumny widoku jako tabela (nazwa = nazwa widoku).
+    pub shape: Arc<Table>,
+    /// Kolumna widoku → miejsce w wierszu rozszerzonym.
+    map: Vec<usize>,
+    /// Kolumny liczone; każda czyta tylko wcześniejsze miejsca wiersza rozszerzonego.
+    computed: Vec<Bound>,
+    /// Skąd jest kolumna liczona: (widok, kolumna) – do komunikatu o kolumnie, której nie da się zmienić.
+    origin: Vec<(String, String)>,
+    /// Warunki WHERE widoków (wszystkich poziomów) nad wierszem rozszerzonym.
+    filter: Vec<Bound>,
+    /// Warunki `CHECK OPTION`: (widok, warunek), od najgłębszego widoku – w tej kolejności sprawdza je PostgreSQL.
+    checks: Vec<(String, Bound)>,
+}
+
+/// Z czego czyta zapytanie widoku.
+enum Base {
+    Table(Arc<Table>),
+    View(Arc<View>),
+}
+
+/// Zapytanie jednego widoku związane z kolumnami jego relacji w FROM.
+struct Level {
+    base: Base,
+    items: Vec<Bound>,
+    filter: Option<Bound>,
+}
+
+/// Wiąże zapytanie widoku, jeśli da się przez nie zmieniać dane; `Ok(Err(powód))` = nie da się (powód jak w PostgreSQL).
+/// `columns`: zmiana wymaga choć jednej kolumny, którą można zmienić (INSERT, UPDATE).
+fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Result<Level, &'static str>> {
+    let session = b.session.ok_or_else(|| sql_err("XX000", "view binding without a session"))?;
+    let reason = if !q.with.is_empty() {
+        Some("Views containing WITH are not automatically updatable.")
+    } else if q.set.is_some() {
+        Some("Views containing UNION, INTERSECT, or EXCEPT are not automatically updatable.")
+    } else if q.distinct {
+        Some("Views containing DISTINCT are not automatically updatable.")
+    } else if !q.group.is_empty() {
+        Some("Views containing GROUP BY are not automatically updatable.")
+    } else if q.having.is_some() {
+        Some("Views containing HAVING are not automatically updatable.")
+    } else if q.limit.is_some() || q.offset.is_some() {
+        Some("Views containing LIMIT or OFFSET are not automatically updatable.")
+    } else {
+        None
+    };
+    if let Some(r) = reason {
+        return Ok(Err(r));
+    }
+    const SINGLE: &str = "Views that do not select from a single table or view are not automatically updatable.";
+    let Some(From::Table(r)) = &q.from else { return Ok(Err(SINGLE)) };
+    if r.system {
+        return Ok(Err(SINGLE));
+    }
+    let (base, shape) = match session.view(&r.name)? {
+        Some(v) => {
+            let shape = sets::derived(&v.name, &[], v.columns.clone(), 0)?;
+            (Base::View(v), shape)
+        }
+        None => {
+            let t = session.table(&r.name)?;
+            (Base::Table(t.clone()), t)
+        }
+    };
+    let visible = r.alias.as_deref().unwrap_or(&r.name.text);
+    let tables = [ScopeTable { visible, table: &shape, offset: 0 }];
+    let aggregates = RefCell::new(Vec::new());
+    let windows = RefCell::new(Vec::new());
+    let b = Binder { tables: &tables, aggregates: Some(&aggregates), windows: Ok(&windows), named_windows: &q.windows, ..*b };
+    let (items, _, _) = plan::bind_items(&b, &q.items, &[])?;
+    if !aggregates.borrow().is_empty() {
+        return Ok(Err("Views that return aggregate functions are not automatically updatable."));
+    }
+    if !windows.borrow().is_empty() {
+        return Ok(Err("Views that return window functions are not automatically updatable."));
+    }
+    if columns && !items.iter().any(|e| matches!(e, Bound::Column(_))) {
+        return Ok(Err("Views that have no updatable columns are not automatically updatable."));
+    }
+    let b = Binder { aggregates: None, ..b };
+    let filter = q.filter.as_ref().map(|f| b.boolean(f, "WHERE")).transpose()?;
+    Ok(Ok(Level { base, items, filter }))
+}
+
+/// `above`: widok nad tym ma `CASCADED CHECK OPTION` (albo sam jest pod takim).
+fn resolve(b: &Binder, v: &View, op: Op, above: bool, depth: usize) -> Result<Writable> {
+    if depth >= MAX_DEPTH {
+        return Err(sql_err("54001", format!("views nested more than {MAX_DEPTH} levels deep")));
+    }
+    let level = bind_level(b, &v.query, op != Op::Delete)?.map_err(|reason| {
+        let mut e = sql_err("0A000", format!("cannot {} view \"{}\"", op.on_view(), v.name));
+        set_detail(&mut e, reason.into());
+        e
+    })?;
+    // jak w PostgreSQL: warunek tego widoku jest sprawdzany, gdy ma on CHECK OPTION albo leży pod CASCADED
+    let checked = v.check.is_some() || above;
+    let cascaded = v.check == Some(CheckOption::Cascaded) || above;
+    let mut w = match level.base {
+        Base::Table(t) => {
+            Writable { map: (0..t.columns.len()).collect(), shape: t.clone(), table: t, computed: vec![], origin: vec![], filter: vec![], checks: vec![] }
+        }
+        Base::View(inner) => resolve(b, &inner, op, cascaded, depth + 1)?,
+    };
+    if level.items.len() != v.columns.len() {
+        return Err(sql_err("XX000", format!("view \"{}\" has a different number of columns than its query", v.name)));
+    }
+    let width = w.table.columns.len();
+    let below = std::mem::take(&mut w.map);
+    let remap = |e: &mut Bound| e.map_columns(0, &mut |c| Bound::Column(below[c]));
+    for (mut e, c) in level.items.into_iter().zip(&v.columns) {
+        remap(&mut e);
+        w.map.push(match e {
+            Bound::Column(p) => p,
+            e => {
+                w.computed.push(e);
+                w.origin.push((v.name.clone(), c.name.clone()));
+                width + w.computed.len() - 1
+            }
+        });
+    }
+    if let Some(mut f) = level.filter {
+        remap(&mut f);
+        if checked {
+            w.checks.push((v.name.clone(), f.clone()));
+        }
+        w.filter.push(f);
+    }
+    w.shape = sets::derived(&v.name, &[], v.columns.clone(), 0)?;
+    Ok(w)
+}
+
+/// Widok jako cel INSERT, UPDATE albo DELETE; błąd 0A000, gdy nie da się przez niego zmieniać danych.
+pub fn writable(b: &Binder, v: &View, op: Op) -> Result<Writable> {
+    resolve(b, v, op, false, 0)
+}
+
+/// Czy przez widok da się zmieniać dane (`None` = nie) i które kolumny można zmieniać – dla `information_schema`.
+pub fn updatability(b: &Binder, v: &View) -> Result<Option<Vec<bool>>> {
+    match resolve(b, v, Op::Delete, false, 0) {
+        Ok(w) => Ok(Some(w.map.iter().map(|&p| p < w.table.columns.len()).collect())),
+        Err(e) if e.sqlstate() == "0A000" => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+impl Writable {
+    /// Kolumna tabeli dla kolumny widoku `i`; kolumna liczona → 0A000 jak w PostgreSQL.
+    pub fn base_column(&self, i: usize, op: Op) -> Result<usize> {
+        let p = self.map[i];
+        let width = self.table.columns.len();
+        if p < width {
+            return Ok(p);
+        }
+        let (view, column) = &self.origin[p - width];
+        let mut e = sql_err("0A000", format!("cannot {} column \"{column}\" of view \"{view}\"", op.on_column()));
+        set_detail(&mut e, "View columns that are not columns of their base relation are not updatable.".into());
+        Err(e)
+    }
+
+    /// Wyrażenie nad kolumnami widoku → wyrażenie nad wierszem rozszerzonym.
+    pub fn remap(&self, e: &mut Bound) {
+        e.map_columns(0, &mut |c| Bound::Column(self.map[c]));
+    }
+
+    /// Wiersz rozszerzony: wiersz tabeli i kolumny liczone (bez nich – sam wiersz, bez kopii).
+    pub fn extend<'r>(&self, row: &'r [Value], cx: Subqueries) -> Result<Cow<'r, [Value]>> {
+        if self.computed.is_empty() {
+            return Ok(Cow::Borrowed(row));
+        }
+        let mut out = row.to_vec();
+        for e in &self.computed {
+            let v = eval(e, &out, cx)?.into_owned();
+            out.push(v);
+        }
+        Ok(Cow::Owned(out))
+    }
+
+    /// Warunki widoków razem z `user` (już po [`Writable::remap`]): część czytająca tylko kolumny tabeli (może
+    /// użyć indeksu) i reszta, sprawdzana na wierszu rozszerzonym.
+    pub fn filters(&self, user: Option<Bound>) -> (Option<Bound>, Option<Bound>) {
+        let width = self.table.columns.len();
+        let (mut table, mut rest) = (None, None);
+        for e in self.filter.iter().cloned().chain(user) {
+            for part in plan::split(e) {
+                let mut used = Vec::new();
+                part.columns(&mut used);
+                plan::add(if used.iter().all(|&c| c < width) { &mut table } else { &mut rest }, part);
+            }
+        }
+        (table, rest)
+    }
+
+    /// `CHECK OPTION`: nowy wiersz (rozszerzony) musi spełniać warunki; `row` = wiersz tabeli do komunikatu.
+    pub fn check(&self, extended: &[Value], row: &[Value], cx: Subqueries) -> Result<()> {
+        for (view, e) in &self.checks {
+            if eval_bool(e, extended, cx)? != Some(true) {
+                let mut e = sql_err("44000", format!("new row violates check option for view \"{view}\""));
+                set_detail(&mut e, failing_row(row));
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has_checks(&self) -> bool {
+        !self.checks.is_empty()
+    }
 }

@@ -153,8 +153,8 @@ pub enum Statement {
     Savepoint(crate::sql::SavepointCommand),
     CreateTable(CreateTable),
     DropTable { names: Vec<Name>, if_exists: bool, cascade: bool },
-    /// `CREATE [OR REPLACE] VIEW nazwa [(kolumny)] AS zapytanie`; `text` = tekst zapytania.
-    CreateView { name: Name, or_replace: bool, columns: Vec<Name>, query: Box<Select>, text: String },
+    /// `CREATE [OR REPLACE] VIEW nazwa [(kolumny)] AS zapytanie [WITH ... CHECK OPTION]`; `text` = tekst zapytania.
+    CreateView { name: Name, or_replace: bool, columns: Vec<Name>, query: Box<Select>, text: String, check: Option<CheckOption> },
     DropView { names: Vec<Name>, if_exists: bool, cascade: bool },
     /// `ALTER VIEW ... RENAME [COLUMN] ...` – tylko `Alter::RenameTable` i `Alter::RenameColumn`.
     AlterView { name: Name, if_exists: bool, action: Alter },
@@ -280,6 +280,15 @@ pub struct ColumnSpec {
     pub default: Option<(Expr, String)>,
     /// `None` w parze = SERIAL (zwykła wartość domyślna z własnej sekwencji).
     pub sequence: Option<(Option<Identity>, SequenceOptions)>,
+}
+
+/// `WITH [LOCAL | CASCADED] CHECK OPTION` widoku: nowy wiersz zapisany przez widok musi być w nim widoczny.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckOption {
+    /// Tylko warunek tego widoku (i widoków pod nim, które same mają CHECK OPTION).
+    Local,
+    /// Warunki tego widoku i wszystkich widoków pod nim.
+    Cascaded,
 }
 
 #[derive(Debug, Clone, PartialEq)]

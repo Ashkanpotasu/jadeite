@@ -7,7 +7,7 @@ PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature n
 
 | Area | What works |
 |---|---|
-| Statements | `CREATE` / `DROP TABLE`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `RETURNING`, `TRUNCATE` (0.2.0), `CREATE` / `DROP` / `ALTER VIEW` (0.2.0), `INSERT ... SELECT`, `ALTER TABLE`, `ALTER SEQUENCE`, `EXPLAIN SELECT` |
+| Statements | `CREATE` / `DROP TABLE`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `RETURNING`, `TRUNCATE` (0.2.0), `CREATE` / `DROP` / `ALTER VIEW` with writing through simple views and `CHECK OPTION` (0.2.0), `INSERT ... SELECT`, `ALTER TABLE`, `ALTER SEQUENCE`, `EXPLAIN SELECT` |
 | Queries | `WHERE`, `ORDER BY`, `LIMIT` / `OFFSET` / `FETCH`, `GROUP BY`, `HAVING`, `DISTINCT`, aggregates, `CASE` |
 | Joins | `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `USING` |
 | Subqueries | `IN`, `EXISTS`, `ANY` / `ALL`, in `FROM`, correlated |

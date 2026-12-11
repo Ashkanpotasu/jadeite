@@ -111,7 +111,7 @@ pub fn add(slot: &mut Option<Bound>, e: Bound) {
 }
 
 /// Rozbija warunek na części połączone AND.
-fn split(e: Bound) -> Vec<Bound> {
+pub(super) fn split(e: Bound) -> Vec<Bound> {
     let mut parts = Vec::new();
     conjuncts(&e, &mut parts);
     parts.into_iter().cloned().collect()

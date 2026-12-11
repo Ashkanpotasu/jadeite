@@ -25,7 +25,7 @@
 //! klucz [4] "public" 00 nazwa      → nazwa indeksu (także klucza głównego) → nazwa jego tabeli
 //! klucz [5] numer u32 BE           → stan sekwencji: [ostatnia wartość i64 LE][1 = już wydana]
 //! klucz [6] "public" 00 nazwa      → opis widoku (format pliku 18):
-//!   [wersja u8 = 1][flagi u8 = 0][tekst zapytania][liczba kolumn varint] i na kolumnę [nazwa][typ jak w tabeli]
+//!   [wersja u8 = 1][flagi u8: 0, 1 = LOCAL CHECK OPTION, 2 = CASCADED][tekst zapytania][liczba kolumn varint] i na kolumnę [nazwa][typ jak w tabeli]
 //!   [liczba zależności varint] i na zależność: [nazwa tabeli albo widoku][liczba kolumn varint][nazwy kolumn...]
 //!   Tekst ma rozwinięte `*` i kolumny z nazwą tabeli (`t.a`); kolumny widoku mają nazwy i typy z chwili utworzenia.
 //! (nazwy i teksty: [długość varint][bajty UTF-8])
@@ -37,7 +37,7 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use super::ast::{Action, Expr, Identity, Select, SequenceOptions};
+use super::ast::{Action, CheckOption, Expr, Identity, Select, SequenceOptions};
 use super::exec::ColumnInfo;
 use super::codec::{Reader, key_is_lossless, put_varint};
 use super::expr::{Binder, Bound as BoundExpr, ScopeTable};
@@ -58,6 +58,9 @@ const SEQUENCE_PREFIX: &[u8] = b"\x03public\0";
 const INDEX_PREFIX: &[u8] = b"\x04public\0";
 const VIEW_PREFIX: &[u8] = b"\x06public\0";
 const VIEW_VERSION: u8 = 1;
+/// Flagi widoku: `WITH LOCAL CHECK OPTION` albo `WITH CASCADED CHECK OPTION`.
+const CHECK_LOCAL: u8 = 1;
+const CHECK_CASCADED: u8 = 2;
 const TABLE_VERSION: u8 = 4;
 /// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
 const PARTIAL: u8 = 4;
@@ -971,15 +974,16 @@ pub struct View {
     pub deps: Vec<Dependency>,
     /// Plan zapytania z tym widokiem może trafić do pamięci planów (jak [`Parsed`](super::parser::Parsed)).
     pub reusable: bool,
+    pub check: Option<CheckOption>,
 }
 
 impl View {
     /// Parsuje tekst zapytania; błąd = `None`.
-    pub fn new(name: String, text: String, columns: Vec<ColumnInfo>, deps: Vec<Dependency>) -> Option<View> {
+    pub fn new(name: String, text: String, columns: Vec<ColumnInfo>, deps: Vec<Dependency>, check: Option<CheckOption>) -> Option<View> {
         let parsed = super::parser::parse(&text).ok()?;
         let reusable = parsed.reusable;
         let super::ast::Statement::Select(query) = parsed.stmt else { return None };
-        Some(View { name, text, query: *query, columns, deps, reusable })
+        Some(View { name, text, query: *query, columns, deps, reusable, check })
     }
 
     /// Czy widok używa kolumny `column` (`None` = czegokolwiek) z relacji `relation`?
@@ -989,7 +993,12 @@ impl View {
 }
 
 fn encode_view(v: &View) -> Vec<u8> {
-    let mut out = vec![VIEW_VERSION, 0];
+    let flags = match v.check {
+        None => 0,
+        Some(CheckOption::Local) => CHECK_LOCAL,
+        Some(CheckOption::Cascaded) => CHECK_CASCADED,
+    };
+    let mut out = vec![VIEW_VERSION, flags];
     put_str(&mut out, &v.text);
     put_varint(&mut out, v.columns.len() as u64);
     for c in &v.columns {
@@ -1008,9 +1017,15 @@ fn encode_view(v: &View) -> Vec<u8> {
 pub fn decode_view(name: &str, data: &[u8]) -> Result<View> {
     let corrupt = || Error::Corruption(format!("malformed catalog entry of view \"{name}\""));
     let mut r = Reader(data);
-    if r.u8()? != VIEW_VERSION || r.u8()? != 0 {
+    if r.u8()? != VIEW_VERSION {
         return Err(corrupt());
     }
+    let check = match r.u8()? {
+        0 => None,
+        CHECK_LOCAL => Some(CheckOption::Local),
+        CHECK_CASCADED => Some(CheckOption::Cascaded),
+        _ => return Err(corrupt()),
+    };
     let text = r.string()?;
     let mut columns = Vec::new();
     for _ in 0..r.len()? {
@@ -1027,7 +1042,7 @@ pub fn decode_view(name: &str, data: &[u8]) -> Result<View> {
     if !r.0.is_empty() || columns.is_empty() {
         return Err(corrupt());
     }
-    View::new(name.to_string(), text, columns, deps).ok_or_else(corrupt)
+    View::new(name.to_string(), text, columns, deps, check).ok_or_else(corrupt)
 }
 
 pub fn load_view<P: PageRead>(pager: P, name: &str) -> Result<Option<View>> {

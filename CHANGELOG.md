@@ -44,7 +44,16 @@ Focus: the gaps you hit first when you move tests from H2 to Jadeite.
       `view_table_usage` and `view_column_usage`.
     - JDBC: `getTables` and `getTableTypes` report views. Flyway `clean` and Liquibase `createView`, `dropView`
       and `dropAll` work with views.
-    - Writing through a view (`INSERT`, `UPDATE`, `DELETE`) gives `0A000` for now; it comes later in 0.2.0.
+    - **Writing through views**: `INSERT`, `UPDATE` and `DELETE` (with `RETURNING`) on simple views change the
+      underlying table, as in PostgreSQL. A simple view reads from a single table or view, without `DISTINCT`,
+      `GROUP BY`, `HAVING`, `LIMIT`, `UNION`, `WITH`, aggregates or window functions.
+        - `UPDATE` and `DELETE` see only the rows of the view. Columns that are not plain columns of the table
+          (for example `price * 2`) can be read but not written.
+        - Other views give `0A000` with the same message and detail as PostgreSQL, for example
+          `Views containing DISTINCT are not automatically updatable.`
+        - `WITH [LOCAL | CASCADED] CHECK OPTION` (also `WITH (check_option = ...)`): a row that is inserted or
+          updated through the view must be visible in it, otherwise `44000`.
+        - `information_schema` reports `is_updatable`, `is_insertable_into` and `check_option` for views.
     - The database file format is now version 18. Older files open without conversion.
 
 ### Changed

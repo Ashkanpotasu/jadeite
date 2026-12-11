@@ -196,8 +196,8 @@ czas i awarie – jak TigerBeetle).
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 12. **Wersja 0.2.0** (decyzja właściciela, grudzień 2026: luki, na które trafi każdy przenoszący testy z H2, po kolei, osobne commity):
-   ✅ baza w pamięci (`Db::memory`, `jdbc:jadeite:mem:`), ✅ savepointy, ✅ `TRUNCATE`, widoki (✅ zwykłe; zapis przez widoki
-   i zmaterializowane w toku). Tablice (zmiana formatu) – w 0.3.0.
+   ✅ baza w pamięci (`Db::memory`, `jdbc:jadeite:mem:`), ✅ savepointy, ✅ `TRUNCATE`, widoki (✅ zwykłe, ✅ zapis przez widoki;
+   zmaterializowane w toku). Tablice (zmiana formatu) – w 0.3.0.
 
 ## Stan obecny (fazy 1–8, 9a–9e; wydanie 0.1.0 w Maven Central)
 
@@ -250,7 +250,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/run.rs` | Wykonanie planu: `Cx` (źródło stron), `Query`, JOIN-y, podzapytania, grupowanie, sortowanie |
 | `src/sql/exec.rs` | INSERT/UPDATE/DELETE z indeksami i RETURNING, `Rows`, `Row` |
 | `src/sql/ddl.rs` | CREATE/ALTER/DROP; `rebuild` przepisuje tabelę do nowych drzew |
-| `src/sql/view.rs` | Widoki (0.2.0): `Recorder` (relacje, kolumny i gwiazdki zebrane przy planowaniu), normalizacja tekstu, `create_view` (reguły OR REPLACE, cykle), zależności (`before_drop` → 2BP01/CASCADE, `before_type_change`, `before_rename` przepisuje teksty), `check` |
+| `src/sql/view.rs` | Widoki (0.2.0): `Recorder` (relacje, kolumny i gwiazdki zebrane przy planowaniu), normalizacja tekstu, `create_view` (reguły OR REPLACE, cykle), zależności (`before_drop` → 2BP01/CASCADE, `before_type_change`, `before_rename` przepisuje teksty), `check`; zapis przez widok (`writable` → `Writable`, `CHECK OPTION`, `updatability`) |
 | `src/sql/foreign.rs` | Klucze obce: `Effects` zbiera kaskady i sprawdzenia, `settle` na końcu instrukcji |
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
@@ -421,7 +421,7 @@ zerowy (cosinus) nie mają węzła. Numer 16 przy CREATE INDEX.
 Wersja 17 dodała w nagłówku numer ostatniej transakcji (`72`) i linię (`80`, losowa u64 nadawana przy pierwszym commicie; kopia z innym
 szyfrowaniem i odtworzona baza dostają nową). Starsze pliki mają tam zera i dostają numer 17 przy pierwszym commicie (każdy commit zmienia
 nagłówek w pamięci; na dysk trafia on z transakcją, która zmienia nagłówek, albo jako „odświeżenie” przy checkpoincie – patrz WAL).
-Wersja 18 dodała widoki: w katalogu klucz `[6] "public" 00 nazwa` (`catalog::VIEW_PREFIX`), wartość `[wersja opisu 1][flagi 0]
+Wersja 18 dodała widoki: w katalogu klucz `[6] "public" 00 nazwa` (`catalog::VIEW_PREFIX`), wartość `[wersja opisu 1][flagi: 0, 1 = LOCAL CHECK OPTION, 2 = CASCADED]
 [tekst zapytania][liczba kolumn varint; nazwa + typ jak w opisie tabeli][liczba zależności varint; relacja, liczba kolumn, nazwy kolumn]`.
 Tekst jest już znormalizowany (`*` rozwinięte, kolumny tabel z kwalifikatorem), więc przy wczytaniu wystarczy go sparsować. Każda zmiana
 widoku podbija wersję schematu. Numer 18 przy CREATE VIEW (zmienia nagłówek).
@@ -624,20 +624,31 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Czyści drzewa jak `DELETE` bez `WHERE` (`BTree::clear`, `clear_index_storage`), bez akcji `ON DELETE`; tabela wskazywana przez tabelę
   spoza listy → `0A000` z detalem `Table "x" references "y".`, z `CASCADE` lista rośnie aż do domknięcia. `RESTART IDENTITY` = `ALTER SEQUENCE
   RESTART` sekwencji kolumn (`Column::sequence`), w transakcji (rollback przywraca). Wynik: 0 wierszy (JDBC `executeUpdate` = 0, jak pgjdbc).
-- **Widoki (0.2.0, w toku; krok 1 – zwykłe widoki – gotowy, format 18)** – decyzje właściciela (grudzień 2026): **zależności jak w PostgreSQL** (wariant „A”: widok wiązany przy
+- **Widoki (0.2.0, w toku; kroki 1–2 gotowe, format 18)** – decyzje właściciela (grudzień 2026): **zależności jak w PostgreSQL** (wariant „A”: widok wiązany przy
   `CREATE VIEW`, `SELECT *` rozwinięte na stałą listę kolumn, w pliku zapisane zależności od tabel i kolumn; `DROP TABLE`/`DROP COLUMN`
   z zależnym widokiem → 2BP01, z `CASCADE` znika też widok; `RENAME` tabeli lub kolumny poprawia tekst widoku; `ALTER COLUMN TYPE` kolumny
   używanej przez widok → błąd; format 18) – wariant „tekst sprawdzany przy użyciu” odrzucony, bo migracja przechodząca na Jadeite padałaby na
   PostgreSQL. **Zapis przez widok od razu** (proste widoki jak w PostgreSQL, z `WITH [LOCAL | CASCADED] CHECK OPTION`) i **widoki
   zmaterializowane razem ze zwykłymi** (`CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`). Kroki: 1 zwykłe widoki ✅,
-  2 zapis przez widoki + `CHECK OPTION`, 3 widoki zmaterializowane.
+  2 zapis przez widoki + `CHECK OPTION` ✅, 3 widoki zmaterializowane.
   Krok 1: przy `CREATE VIEW` zapytanie jest planowane z `Recorder`em (w `expr::Session`, `Lookup::recorder()`), który zbiera pozycje
   w tekście; `view::normalize` rozwija `*` (tylko gwiazdki, które naprawdę są w tekście – planer dodaje własne nad UNION) i dopisuje
   kwalifikator do kolumn tabel, potem tekst jest planowany drugi raz i typy porównane. Widok w FROM: `plan::Context::table` szuka tabeli,
   przy 42P01 widoku, i planuje go jak podzapytanie (bez dostępu do zewnętrznych kolumn i WITH, `level + 1`, głębokość ≤ 32 → 54001, typy
   ≠ zapisane → XX000). Plan z widokiem niezdatnym do pamięci planów (`View::reusable`) nie trafia do niej (`Session::volatile`).
   `RENAME` tabeli/kolumny planuje zależne widoki z `Recorder`em i podmienia tokeny po pozycjach (`view::apply` – złe pozycje → XX000, nie
-  panika). Zapis przez widok → tymczasowo `0A000`. `information_schema.views.view_definition` = nasz tekst, nie `pg_get_viewdef`.
+  panika).
+  Krok 2 (zapis): jak przepisanie w PostgreSQL – `view::writable` sprowadza widok (rekurencyjnie, przez widoki pod nim) do tabeli bazowej
+  (`Writable`): zapytanie widoku wiązane z kolumnami relacji w FROM (`bind_level`, powody „not automatically updatable” w kolejności
+  PostgreSQL, błąd 0A000 z detalem), kolumna widoku → miejsce w „wierszu rozszerzonym” = wiersz tabeli + kolumny liczone kolejnych widoków
+  (tylko miejsce < liczby kolumn tabeli można zmieniać; inaczej `cannot insert into column ... of view ...` z nazwą widoku, w którym kolumna
+  jest liczona). Wyrażenia instrukcji wiąże się z kolumnami widoku (`shape`), potem `remap`. Warunki widoków + WHERE dzielone na część nad
+  kolumnami tabeli (indeksy, `matching`) i resztę na wierszu rozszerzonym. `CHECK OPTION` jak `rewriteTargetView`: warunek widoku sprawdzany,
+  gdy widok ma opcję albo leży pod CASCADED; kolejność od najgłębszego; po zapisie wiersza (po ograniczeniach tabeli) → 44000 z
+  `Failing row contains` (wiersz tabeli); UPDATE sprawdza po `update_rows`. W katalogu bajt flag opisu (1 LOCAL, 2 CASCADED) – format 18 bez
+  zmiany numeru (nie był wydany). `CREATE VIEW ... WITH CHECK OPTION` sprawdza tylko swój poziom (jak PostgreSQL). `information_schema`:
+  `view::updatability` (wiązanie przez `Session` z pustym `Objects`; blokada `BINDING` w `system.rs` przed rekurencją przez podzapytanie
+  do `information_schema`). Domyślne wartości kolumn widoku (`ALTER VIEW ... SET DEFAULT`) – brak. `information_schema.views.view_definition` = nasz tekst, nie `pg_get_viewdef`.
   Liquibase czyta tekst widoku z `pg_views` dla całej rodziny PostgreSQL – podmienione `JadeiteViewDefinitionGenerator`em
   (`information_schema.views`); Flyway `clean` usuwa najpierw widoki (`DROP VIEW IF EXISTS ... CASCADE`).
 - **Savepointy (0.2.0)** – decyzja właściciela: SQL + metody `Transaction::savepoint/rollback_to/release`. Bez zmiany formatu pliku
@@ -876,8 +887,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `ORDER BY` w agregacie, `jsonb - text[]`, `jsonb_set_lax`, `jsonb_path_*`; ścieżki tylko jako literał.
 - Indeksy: bez `DESC`, `NULLS`, `COLLATE`, `INCLUDE`, `CONCURRENTLY`; implikacja dla indeksów częściowych tylko prosta
   (PostgreSQL dowodzi też `x > 10` ⇒ `x > 5`).
-- Widoki: brak zapisu przez widok (krok 2) i zmaterializowanych (krok 3), `TEMP`/`RECURSIVE`, opcji `WITH (...)`, `ALTER VIEW` poza
-  `RENAME`; `nextval`, parametry i `FOR UPDATE` w widoku → `0A000`; brak podpowiedzi (`hint`) w błędach 42809 (`SqlError` nie ma pola).
+- Widoki: brak zmaterializowanych (krok 3), `TEMP`/`RECURSIVE`, opcji `WITH (...)` poza `check_option`, `ALTER VIEW` poza
+  `RENAME`, wyzwalaczy `INSTEAD OF` i reguł (zapis tylko przez proste widoki), wartości domyślnych kolumn widoku; `nextval`, parametry i `FOR UPDATE` w widoku → `0A000`; brak podpowiedzi (`hint`) w błędach 42809 (`SqlError` nie ma pola).
 - SQL: brak `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed zmianą danych i zmian danych w `WITH`, `RANGE n`/`GROUPS`/`EXCLUDE`/`FILTER` w oknach, dziedziczenia okien, `NATURAL`, `LATERAL` przed podzapytaniem, `UPDATE FROM`, `DELETE USING`, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);
@@ -1158,6 +1169,10 @@ i SipHash w zbiorze odwiedzonych (→ `RefHasher` + rezerwacja: 1,7 → 1,3 s, z
 Dwudziesta siódma sesja – 8e, PITR (mediana z 5, na przemian z 8d2b): bez regresji (−2,6…+7,1%). Większa ramka WAL (40 zamiast 24 B
 na 4 KiB strony) i odczyt zegaru przy commicie nie są widoczne: autocommit `Full` 253 → 253, `Normal` ~46 300 → ~46 400 commitów/s.
 Benchmark nie mierzy archiwizacji (segment = kopia zatwierdzonej części WAL przy checkpoincie, sekwencyjny zapis + fsync).
+
+Dwudziesta ósma sesja – 0.2.0, widoki z zapisem (mediana z 5, na przemian z wersją sprzed kroku 2): zmienione ścieżki INSERT/UPDATE
+bez zmian (SQL INSERT −1,8%, UPDATE +0,8%, INSERT z UNIQUE −1,4%; dla tabeli `Target` to tylko dodatkowy `Arc` i `Option`). Najgorsze
+GROUP BY −5,2% i `generate_series` −6% – ścieżki nietknięte (planowanie SELECT bez zmian), znane skoki między kompilacjami.
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

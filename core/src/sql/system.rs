@@ -1,8 +1,11 @@
 //! `information_schema`: tabele wirtualne, liczone z katalogu przy każdym zapytaniu.
 //! Kolumny i wartości jak w PostgreSQL (tylko te, które mają u nas sens).
 
-use super::ast::{Action, Identity};
+use std::cell::OnceCell;
+
+use super::ast::{Action, CheckOption, Identity};
 use super::catalog::{self, Column, Table};
+use super::expr::{Binder, Session};
 use super::interval::IntervalFields;
 use super::types::{DataType, Value};
 use crate::error::Result;
@@ -67,6 +70,11 @@ fn rule(a: Action) -> Value {
     })
 }
 
+thread_local! {
+    /// Trwa sprawdzanie, czy przez widoki da się zmieniać dane.
+    static BINDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Opis i wiersze tabeli systemowej; `None` = nie ma takiej.
 pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<Value>>)>> {
     // `#` przed nazwą kolumny = liczba całkowita, reszta to tekst
@@ -120,6 +128,22 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
 
     let tables = catalog::load_all(p)?;
     let views = catalog::load_all_views(p)?;
+    // czy przez widok da się zmieniać dane i które kolumny (jak `pg_relation_is_updatable` w PostgreSQL)
+    let updatable: Vec<Option<Vec<bool>>> = match name {
+        // wiązanie widoku może sięgnąć do `information_schema` (podzapytanie w WHERE) – bez tej blokady rekurencja bez końca
+        "tables" | "columns" | "views" if !views.is_empty() && !BINDING.get() => {
+            BINDING.set(true);
+            let objects = catalog::Objects::default();
+            let session = Session::new(&mut *p, &objects, true, false);
+            let now = OnceCell::new();
+            let b = Binder::plain(&[], &now, Some(&session));
+            let out = views.iter().map(|v| super::view::updatability(&b, v)).collect::<Result<_>>();
+            BINDING.set(false);
+            out?
+        }
+        _ => Vec::new(),
+    };
+    let columns_of = |i: usize| updatable.get(i).and_then(Option::as_ref);
     let find = |name: &str| tables.iter().find(|t| t.name == name);
     let mut rows: Vec<Vec<Value>> = Vec::new();
     match name {
@@ -148,17 +172,23 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                     rows.push(column_row(&t.name, i, c, sequence.map(|s| s.options), true));
                 }
             }
-            for v in &views {
+            for (n, v) in views.iter().enumerate() {
                 for (i, c) in v.columns.iter().enumerate() {
                     let c = Column { name: c.name.clone(), ty: c.data_type, not_null: false, default: None, identity: None, sequence: None };
-                    rows.push(column_row(&v.name, i, &c, None, false));
+                    rows.push(column_row(&v.name, i, &c, None, columns_of(n).is_some_and(|u| u[i])));
                 }
             }
         }
         "views" => {
-            for v in &views {
+            for (n, v) in views.iter().enumerate() {
                 let no = || yes(false);
-                let rest = [text(&v.text), text("NONE"), no(), no(), no(), no(), no()];
+                let check = match v.check {
+                    None => "NONE",
+                    Some(CheckOption::Local) => "LOCAL",
+                    Some(CheckOption::Cascaded) => "CASCADED",
+                };
+                let can = columns_of(n).is_some();
+                let rest = [text(&v.text), text(check), yes(can), yes(can), no(), no(), no()];
                 rows.push([&full(&v.name)[..], &rest].concat());
             }
         }
@@ -175,8 +205,8 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         }
         _ => {
             if name == "tables" {
-                for v in &views {
-                    rows.push([&full(&v.name)[..], &[text("VIEW"), yes(false), yes(false)]].concat());
+                for (n, v) in views.iter().enumerate() {
+                    rows.push([&full(&v.name)[..], &[text("VIEW"), yes(columns_of(n).is_some()), yes(false)]].concat());
                 }
             }
             for t in &tables {
