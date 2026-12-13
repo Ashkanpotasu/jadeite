@@ -14,7 +14,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.sql.SQLException;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
@@ -215,10 +214,7 @@ final class Native {
         }
     }
 
-    /** Flaga {@code jd_execute}: zapytanie {@code DatabaseMetaData} (widoki zmaterializowane w {@code information_schema}). */
-    static final int CATALOG = 1;
-
-    /** Wykonuje instrukcję; odpowiedź czyta {@link Result#read}. {@code flags}: {@link #CATALOG}. */
+    /** Wykonuje instrukcję. {@code flags}: {@link Engine#CATALOG}. */
     static Wire.Reader execute(long conn, String sql, byte[] params, int fetch, int flags) throws SQLException {
         try (Arena a = Arena.ofConfined()) {
             byte[] s = utf8(sql);
@@ -279,11 +275,8 @@ final class Native {
         simple(CHECKPOINT, conn);
     }
 
-    /** Opis indeksu z {@code jd_indexes}; część klucza to nazwa kolumny albo tekst wyrażenia. */
-    record Index(String table, String name, boolean unique, boolean primary, String predicate, List<String> parts) {}
-
     /** Indeksy wszystkich tabel widziane przez połączenie (z jego niezatwierdzonymi zmianami). */
-    static List<Index> indexes(long conn) throws SQLException {
+    static List<Engine.Index> indexes(long conn) throws SQLException {
         Wire.Reader r;
         try (Arena a = Arena.ofConfined()) {
             MemorySegment len = a.allocate(SIZE);
@@ -293,23 +286,7 @@ final class Native {
         } catch (Throwable e) {
             throw new IllegalStateException(e);
         }
-        int n = r.readInt();
-        List<Index> out = new ArrayList<>(n);
-        for (int i = 0; i < n; i++) {
-            String table = r.readString();
-            String name = r.readString();
-            boolean unique = r.readByte() != 0;
-            boolean primary = r.readByte() != 0;
-            String predicate = r.readOptString();
-            int k = r.readInt();
-            List<String> parts = new ArrayList<>(k);
-            for (int j = 0; j < k; j++) {
-                r.readByte(); // 0 = kolumna, 1 = wyrażenie – JDBC podaje jedno i drugie w COLUMN_NAME
-                parts.add(r.readString());
-            }
-            out.add(new Index(table, name, unique, primary, predicate, parts));
-        }
-        return out;
+        return Engine.readIndexes(r);
     }
 
     private static void simple(MethodHandle h, long conn) throws SQLException {

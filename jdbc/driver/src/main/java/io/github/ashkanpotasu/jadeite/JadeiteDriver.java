@@ -104,12 +104,13 @@ public final class JadeiteDriver implements Driver {
             w.str(e.getKey()).str(e.getValue());
         }
         long handle;
+        Engine engine = LocalEngine.INSTANCE;
         try {
-            handle = Native.open(path, w.toArray());
+            handle = engine.open(path, w.toArray());
         } catch (IllegalStateException | ExceptionInInitializerError | NoClassDefFoundError | UnsatisfiedLinkError e) {
             throw new SQLNonTransientConnectionException("cannot load the Jadeite native library: " + e, "08001", e);
         }
-        return new JadeiteConnection(handle, PREFIX + path);
+        return new JadeiteConnection(engine, handle, PREFIX + path);
     }
 
     /**
@@ -134,7 +135,7 @@ public final class JadeiteDriver implements Driver {
         }
         Wire.Reader r;
         try {
-            r = Native.restore(w.toArray());
+            r = LocalEngine.INSTANCE.restore(w.toArray());
         } catch (ExceptionInInitializerError | NoClassDefFoundError | UnsatisfiedLinkError e) {
             throw nativeMissing(e);
         }
@@ -156,7 +157,7 @@ public final class JadeiteDriver implements Driver {
     public static long pruneArchive(Path walArchive, Path backup, String password) throws SQLException {
         byte[] request = new Wire.Writer().str(walArchive.toString()).str(backup.toString()).optStr(password).toArray();
         try {
-            return Native.pruneArchive(request);
+            return LocalEngine.INSTANCE.pruneArchive(request);
         } catch (ExceptionInInitializerError | NoClassDefFoundError | UnsatisfiedLinkError e) {
             throw nativeMissing(e);
         }

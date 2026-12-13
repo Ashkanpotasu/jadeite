@@ -1,0 +1,76 @@
+package io.github.ashkanpotasu.jadeite;
+
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Silnik, z którym rozmawia sterownik: lokalny ({@link LocalEngine}, wywołania FFM – tryb wbudowany)
+ * albo zdalny (połączenie TCP z serwerem – tryb serwerowy). Odpowiedzi mają format {@link Wire},
+ * ten sam co bufory biblioteki natywnej, więc kodowanie wartości i błędów jest wspólne dla obu trybów.
+ */
+interface Engine {
+    /** Flaga {@link #execute}: zapytanie {@code DatabaseMetaData} (widoki zmaterializowane w {@code information_schema}). */
+    int CATALOG = 1;
+
+    long open(String path, byte[] settings) throws SQLException;
+
+    void close(long conn) throws SQLException;
+
+    /** Wykonuje instrukcję; {@code flags}: {@link #CATALOG}. */
+    Wire.Reader execute(long conn, String sql, byte[] params, int fetch, int flags) throws SQLException;
+
+    Wire.Reader fetch(long cursor, int fetch) throws SQLException;
+
+    void closeCursor(long cursor) throws SQLException;
+
+    void commit(long conn) throws SQLException;
+
+    void rollback(long conn) throws SQLException;
+
+    /** Ustawienie połączenia: 1 autocommit, 2 tylko do odczytu, 3 izolacja (0 READ COMMITTED, 1 SERIALIZABLE). */
+    void set(long conn, int what, int value) throws SQLException;
+
+    /** Kopia zapasowa; {@code mode}: 0 to samo szyfrowanie, 1 bez szyfrowania, 2 nowe hasło. */
+    void backup(long conn, String path, int mode, String password) throws SQLException;
+
+    void changePassword(long conn, String password) throws SQLException;
+
+    void checkpoint(long conn) throws SQLException;
+
+    /** Numer ostatniej zatwierdzonej transakcji. */
+    long lastCommit(long conn) throws SQLException;
+
+    /** Indeksy wszystkich tabel widziane przez połączenie (z jego niezatwierdzonymi zmianami). */
+    List<Index> indexes(long conn) throws SQLException;
+
+    /** Odtworzenie bazy; żądanie zakodowane przez wołającego. */
+    Wire.Reader restore(byte[] request) throws SQLException;
+
+    /** Czyszczenie archiwum WAL; zwraca liczbę usuniętych segmentów. */
+    long pruneArchive(byte[] request) throws SQLException;
+
+    /** Opis indeksu z {@code jd_indexes}; część klucza to nazwa kolumny albo tekst wyrażenia. */
+    record Index(String table, String name, boolean unique, boolean primary, String predicate, List<String> parts) {}
+
+    /** Czyta indeksy z odpowiedzi {@code jd_indexes} – wspólne dla silnika lokalnego i zdalnego. */
+    static List<Index> readIndexes(Wire.Reader r) {
+        int n = r.readInt();
+        List<Index> out = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            String table = r.readString();
+            String name = r.readString();
+            boolean unique = r.readByte() != 0;
+            boolean primary = r.readByte() != 0;
+            String predicate = r.readOptString();
+            int k = r.readInt();
+            List<String> parts = new ArrayList<>(k);
+            for (int j = 0; j < k; j++) {
+                r.readByte(); // 0 = kolumna, 1 = wyrażenie – JDBC podaje jedno i drugie w COLUMN_NAME
+                parts.add(r.readString());
+            }
+            out.add(new Index(table, name, unique, primary, predicate, parts));
+        }
+        return out;
+    }
+}

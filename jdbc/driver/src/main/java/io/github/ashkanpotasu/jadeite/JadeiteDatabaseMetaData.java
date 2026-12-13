@@ -251,7 +251,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
         // żeby filtrowanie, kolejność i typy kolumn szły tą samą drogą co w pozostałych metodach
         List<String> rows = new ArrayList<>();
         List<String> values = new ArrayList<>();
-        for (Native.Index ix : Native.indexes(connection.handle())) {
+        for (Engine.Index ix : connection.engine().indexes(connection.handle())) {
             for (int i = 0; i < ix.parts().size(); i++) {
                 rows.add("(?, ?, ?, ?, ?, ?)");
                 values.addAll(Arrays.asList(ix.table(), ix.unique() ? "f" : "t", ix.name(), Integer.toString(i + 1),

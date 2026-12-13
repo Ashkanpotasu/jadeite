@@ -42,6 +42,7 @@ import java.util.concurrent.Executor;
 public final class JadeiteConnection implements Connection {
     private static final Cleaner CLEANER = Cleaner.create();
 
+    private final Engine engine;
     private final long handle;
     private final String url;
     private final Cleaner.Cleanable cleanable;
@@ -51,22 +52,27 @@ public final class JadeiteConnection implements Connection {
     private boolean readOnly;
     private int isolation = TRANSACTION_READ_COMMITTED;
 
-    /** Zamknięcie uchwytu natywnego, także gdy połączenie zgubiono bez {@code close()}. */
-    private record Closer(long handle) implements Runnable {
+    /** Zamknięcie uchwytu silnika, także gdy połączenie zgubiono bez {@code close()}. */
+    private record Closer(Engine engine, long handle) implements Runnable {
         @Override
         public void run() {
             try {
-                Native.close(handle);
+                engine.close(handle);
             } catch (SQLException ignored) {
                 // zamknięcie nie zgłasza błędów, a z wątku Cleanera i tak nie ma komu ich oddać
             }
         }
     }
 
-    JadeiteConnection(long handle, String url) {
+    JadeiteConnection(Engine engine, long handle, String url) {
+        this.engine = engine;
         this.handle = handle;
         this.url = url;
-        this.cleanable = CLEANER.register(this, new Closer(handle));
+        this.cleanable = CLEANER.register(this, new Closer(engine, handle));
+    }
+
+    Engine engine() {
+        return engine;
     }
 
     long handle() throws SQLException {
@@ -104,29 +110,29 @@ public final class JadeiteConnection implements Connection {
      * Nie blokuje innych połączeń.
      */
     public void backupTo(Path target) throws SQLException {
-        Native.backup(handle(), target.toString(), 0, null);
+        engine.backup(handle(), target.toString(), 0, null);
     }
 
     /** Kopia zapasowa bez szyfrowania (np. odszyfrowanie bazy przez kopię). */
     public void backupUnencrypted(Path target) throws SQLException {
-        Native.backup(handle(), target.toString(), 1, null);
+        engine.backup(handle(), target.toString(), 1, null);
     }
 
     /** Kopia zapasowa zaszyfrowana nowym kluczem chronionym tym hasłem (zaszyfrowanie bazy albo wymiana klucza). */
     public void backupEncrypted(Path target, String password) throws SQLException {
         Objects.requireNonNull(password, "password");
-        Native.backup(handle(), target.toString(), 2, password);
+        engine.backup(handle(), target.toString(), 2, password);
     }
 
     /** Zmienia hasło zaszyfrowanej bazy (kolejne połączenia podają już nowe). */
     public void changePassword(String password) throws SQLException {
         Objects.requireNonNull(password, "password");
-        Native.changePassword(handle(), password);
+        engine.changePassword(handle(), password);
     }
 
     /** Przepisuje dziennik WAL do pliku bazy. */
     public void checkpoint() throws SQLException {
-        Native.checkpoint(handle());
+        engine.checkpoint(handle());
     }
 
     /**
@@ -135,7 +141,7 @@ public final class JadeiteConnection implements Connection {
      * {@code SELECT pg_create_restore_point('nazwa')}.
      */
     public long lastCommit() throws SQLException {
-        return Native.lastCommit(handle());
+        return engine.lastCommit(handle());
     }
 
     // ---- instrukcje ----
@@ -232,7 +238,7 @@ public final class JadeiteConnection implements Connection {
 
     @Override
     public void setAutoCommit(boolean on) throws SQLException {
-        Native.set(handle(), 1, on ? 1 : 0);
+        engine.set(handle(), 1, on ? 1 : 0);
         autoCommit = on;
     }
 
@@ -248,7 +254,7 @@ public final class JadeiteConnection implements Connection {
         if (autoCommit) {
             throw new SQLException("cannot commit when autoCommit is enabled", "25000");
         }
-        Native.commit(h);
+        engine.commit(h);
     }
 
     @Override
@@ -257,12 +263,12 @@ public final class JadeiteConnection implements Connection {
         if (autoCommit) {
             throw new SQLException("cannot rollback when autoCommit is enabled", "25000");
         }
-        Native.rollback(h);
+        engine.rollback(h);
     }
 
     @Override
     public void setReadOnly(boolean on) throws SQLException {
-        Native.set(handle(), 2, on ? 1 : 0);
+        engine.set(handle(), 2, on ? 1 : 0);
         readOnly = on;
     }
 
@@ -279,7 +285,7 @@ public final class JadeiteConnection implements Connection {
             case TRANSACTION_REPEATABLE_READ, TRANSACTION_SERIALIZABLE -> 1;
             default -> throw new SQLException("invalid transaction isolation level " + level, "HY024");
         };
-        Native.set(handle(), 3, mode);
+        engine.set(handle(), 3, mode);
         isolation = level;
     }
 

@@ -20,7 +20,8 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan: brak przerwanej pracy. Wersja 0.3.0 opublikowana w Maven Central 13 grudnia 2026; dokumentacja po wydaniu zaktualizowana,
-w repozytorium wersja 0.4.0-SNAPSHOT (pom-y) / 0.4.0 (Cargo). Zakres 0.4.0 nieustalony – zapytać właściciela.
+w repozytorium wersja 0.4.0-SNAPSHOT (pom-y) / 0.4.0 (Cargo). Zakres 0.4.0: tryb serwerowy (punkt 14). Krok 14a gotowy i zielony;
+niezacommitowane: dokumentacja po wydaniu 0.3.0 i 14a – czekają na commity właściciela (opisy proponowane w czacie).
 
 ## Cel
 
@@ -234,6 +235,36 @@ czas i awarie – jak TigerBeetle).
    ✅ krok 4 – GIN `array_ops` (kod `4` w katalogu, term `9` = 8 B FNV-1a 64 z `codec::push_key` elementu, term `10` = pusta tablica `{}`
    dla `<@` i `= '{}'`; `Plan::Empty` dla niemożliwych warunków jak `@> ARRAY[NULL]` czy `&& '{}'`; obsługuje `@>`, `<@`, `&&`, `=`
    w obu kierunkach oraz indeksy na wyrażeniach i częściowe). Wszystkie 4 kroki 0.3.0 gotowe; wydanie w Maven Central 13 grudnia 2026.
+14. **Wersja 0.4.0: tryb serwerowy** (decyzja właściciela, 13 grudnia 2026; ostatnia, opcjonalna część fazy 9, „jak w H2").
+   Decyzje właściciela (13 grudnia 2026): serwer to **klasa z `main()` w JAR-ze sterownika** (Java, woła silnik przez istniejące FFM –
+   zero nowej dystrybucji, jak `org.h2.tools.Server`); bezpieczeństwo od pierwszej wersji: **hasło + TLS**.
+   **Protokół: własny** (decyzja właściciela, 13 grudnia 2026) – format z `ffi/src/wire.rs` na TCP; łączy się tylko nasz sterownik
+   JDBC (DBeaver/DataGrip po ręcznym dodaniu sterownika; psql/pgAdmin nie – protokół PostgreSQL z `pg_catalog` ewentualnie później, osobno).
+   Architektura: `Native.java` (fasada ~17 metod = funkcje `jd_*`) rozdzielona na interfejs `Engine` z dwiema implementacjami:
+   lokalna (FFM, jak dziś) i zdalna (klient TCP). Serwer woła `Native` po stronie serwera; odpowiedzi FFI `[status][treść]`
+   idą przez socket wprost (ramka `[długość u32][typ u8][treść]`), więc `Wire.java` i kodowanie wartości bez zmian.
+   Jeden socket = jedno połączenie JDBC = jeden uchwyt `jd_open` (rejestr w `ffi/src/conn.rs` już współdzieli `Db` na plik/nazwę `mem:`);
+   Żądanie/odpowiedź synchronicznie, wiersze porcjami (`jd_fetch`), MVCC i jeden pisarz jak w silniku.
+   Plan kroków (osobne commity, **zatwierdzony przez właściciela 13 grudnia 2026**, z propozycjami: port 9137, nazwy kluczy/flag,
+   plaintext tylko na loopback, `restore`/`pruneArchive` zdalnie nieobsługiwane w 0.4.0):
+   - ✅ **14a** szew w sterowniku: interfejs `Engine` wyciągnięty z `Native` (implementacja `LocalEngine` = FFM), wstrzyknięty do
+     Connection/Statement/ResultSet/MetaData/Driver; rekord `Index`, flaga `CATALOG` i czytanie indeksów (`readIndexes`) przeniesione
+     do `Engine`, żeby implementacja zdalna nie ładowała biblioteki natywnej; zero zmiany zachowania, testy zielone
+     (35 sterownika + 16 Spring Boot, 13 grudnia 2026).
+   - **14b** serwer + protokół + klient: publiczna klasa `JadeiteServer` z `main()` (flagi: port, katalog baz, hasło, bind, TLS),
+     wątek na połączenie, handshake z wersją protokołu (`PROTOCOL` jak w FFM), komunikaty dla wszystkich `jd_*` poza `restore`/`prune`,
+     URL `jdbc:jadeite:tcp://host:port/ścieżka;klucze...` (ścieżka względem katalogu serwera, ograniczona do niego; `mem:` działa
+     semantyką rejestru serwera), zdalny `Engine`, błędy sieci → 08xxx, rozłączenie → `jd_close` (rollback); testy JUnit
+     (w tym wielu klientów, MVCC, streaming, `mem:`, sprzątanie po rozłączeniu).
+   - **14c** bezpieczeństwo: hasło serwera (URL `serverPassword`, porównanie stałoczasowe; `password` zostaje hasłem szyfrowania bazy),
+     TLS (`SSLContext`, keystore PKCS12/JKS podawany przy starcie; klient `tls=true` + `sslTrustStore`/`sslTrustStorePassword`),
+     bind domyślnie 127.0.0.1, plaintext wolno tylko na loopback; testy (złe hasło, TLS, odrzucenie zdalnego plaintextu, wyjście ścieżką poza katalog).
+   - **14d** metody sterownika i frameworki przez TCP: `backupTo` (ścieżka ograniczona do katalogu serwera), `checkpoint`,
+     `changePassword`, `lastCommit`, `getIndexInfo`; `restore`/`pruneArchive` zdalnie → czytelny `0A000`; test akceptacyjny
+     Spring Boot na `tcp://` (Flyway, Liquibase, Hibernate DDL); opcjonalnie istniejący zestaw testów JUnit także w trybie zdalnym.
+   - **14e** dokumentacja: README, strona, CHANGELOG 0.4.0, CLAUDE.md.
+   Propozycje do zatwierdzenia przy planie: domyślny port **9137**, nazwy kluczy/flag jak wyżej, plaintext tylko na loopback,
+   `restore`/`pruneArchive` zdalnie nieobsługiwane w 0.4.0.
 
 ## Stan obecny (fazy 1–8, 9a–9e; wydania 0.1.0, 0.2.0 i 0.3.0 w Maven Central)
 
@@ -302,6 +333,7 @@ czas i awarie – jak TigerBeetle).
 | `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie, własna sesja (`SET`, blok ustawień na transakcję JDBC); rejestr otwartych baz (jedno `Db` na plik albo nazwę `mem:` w procesie) |
 | `ffi/src/wire.rs` | Format wymiany z Javą: wartości, typy kolumn, błędy, ustawienia (to samo w `Wire.java`) |
 | `jdbc/…/Native.java` | Ładowanie biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`), wywołania FFM, kontrola wersji protokołu |
+| `jdbc/…/Engine.java`, `LocalEngine.java` | Szew silnika (0.4.0, 14a): interfejs `Engine` (wywołania jak `jd_*`, rekord `Index`, flaga `CATALOG`, `readIndexes`) i implementacja lokalna (FFM przez `Native`); `JadeiteConnection` dostaje `Engine` w konstruktorze, klasy JDBC wołają go przez `connection.engine()`; implementacja zdalna (TCP) dojdzie w 14b |
 | `jdbc/…/Wire.java`, `SqlText.java` | Kodowanie parametrów i wartości, tekst jak w PostgreSQL (`getString`), wyjątki wg SQLState; `?` → `$n` (z pominięciem napisów i komentarzy, `??` = `?`) |
 | `jdbc/…/Jadeite{Driver,Connection,Statement,PreparedStatement,ResultSet,ResultSetMetaData,Array}.java` | Implementacja JDBC; publiczne tylko `JadeiteDriver` (też `restore`, `pruneArchive`), `JadeiteConnection` (kopia, hasło, checkpoint, `lastCommit`) oraz `RestoreTarget` i `RestoreResult` |
 | `jdbc/…/JadeiteDatabaseMetaData.java` | `DatabaseMetaData`: zapytania SQL do `information_schema` z kolumnami wg JDBC, nazwy typów jak `udt_name` w PostgreSQL; `getIndexInfo` z `jd_indexes` podanego jako `VALUES` |

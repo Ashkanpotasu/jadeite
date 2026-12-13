@@ -53,6 +53,7 @@ final class JadeiteResultSet implements ResultSet {
     private static final Cleaner CLEANER = Cleaner.create();
 
     private final JadeiteStatement stmt;
+    private final Engine engine;
     private final Wire.Column[] columns;
     private final int fetch;
     private final int maxRows;
@@ -66,11 +67,11 @@ final class JadeiteResultSet implements ResultSet {
     private boolean closed;
     private boolean wasNull;
 
-    private record CursorCloser(long cursor) implements Runnable {
+    private record CursorCloser(Engine engine, long cursor) implements Runnable {
         @Override
         public void run() {
             try {
-                Native.closeCursor(cursor);
+                engine.closeCursor(cursor);
             } catch (SQLException ignored) {
                 // zamknięcie wyniku nie zgłasza błędów
             }
@@ -80,11 +81,12 @@ final class JadeiteResultSet implements ResultSet {
     /** Wynik z odpowiedzi {@code jd_execute}: {@code [uchwyt][kolumny][pierwsza porcja]}. */
     JadeiteResultSet(JadeiteStatement stmt, Wire.Reader r, int maxRows) throws SQLException {
         this.stmt = stmt;
+        this.engine = stmt.conn.engine();
         this.maxRows = maxRows;
         this.fetch = stmt.getFetchSize() > 0 ? stmt.getFetchSize() : JadeiteStatement.DEFAULT_FETCH;
         this.cursor = r.readLong();
         if (cursor != 0) {
-            cleanable = CLEANER.register(this, new CursorCloser(cursor));
+            cleanable = CLEANER.register(this, new CursorCloser(engine, cursor));
         }
         columns = new Wire.Column[r.readInt()];
         for (int i = 0; i < columns.length; i++) {
@@ -95,6 +97,7 @@ final class JadeiteResultSet implements ResultSet {
 
     private JadeiteResultSet(JadeiteStatement stmt) {
         this.stmt = stmt;
+        this.engine = null;
         this.columns = new Wire.Column[0];
         this.fetch = JadeiteStatement.DEFAULT_FETCH;
         this.maxRows = 0;
@@ -114,6 +117,7 @@ final class JadeiteResultSet implements ResultSet {
 
     private JadeiteResultSet(JadeiteStatement stmt, Wire.Column[] columns) {
         this.stmt = stmt;
+        this.engine = null;
         this.columns = columns;
         this.fetch = JadeiteStatement.DEFAULT_FETCH;
         this.maxRows = 0;
@@ -148,7 +152,7 @@ final class JadeiteResultSet implements ResultSet {
     void loadAll() throws SQLException {
         List<Object[]> all = new ArrayList<>(rows);
         while (cursor != 0) {
-            readBatch(Native.fetch(cursor, fetch));
+            readBatch(engine.fetch(cursor, fetch));
             all.addAll(rows);
         }
         rows.clear();
@@ -190,7 +194,7 @@ final class JadeiteResultSet implements ResultSet {
             if (cursor == 0) {
                 return finish();
             }
-            readBatch(Native.fetch(cursor, fetch));
+            readBatch(engine.fetch(cursor, fetch));
             if (rows.isEmpty()) {
                 return finish();
             }
