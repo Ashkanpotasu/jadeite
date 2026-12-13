@@ -10,14 +10,14 @@ Jadeite needs **Java 22 or newer**. Add the driver:
     <dependency>
         <groupId>io.github.ashkanpotasu</groupId>
         <artifactId>jadeite</artifactId>
-        <version>0.3.0</version>
+        <version>0.4.0</version>
     </dependency>
     ```
 
 === "Gradle"
 
     ```kotlin
-    implementation("io.github.ashkanpotasu:jadeite:0.3.0")
+    implementation("io.github.ashkanpotasu:jadeite:0.4.0")
     ```
 
 The JAR contains the native library for Linux (glibc 2.28+ and Alpine/musl), macOS 11+ and Windows, each on x64
@@ -161,7 +161,7 @@ The crate is not on crates.io yet; use it from Git:
 
 ```toml
 [dependencies]
-jadeite = { git = "https://github.com/Ashkanpotasu/jadeite", tag = "v0.3.0" }
+jadeite = { git = "https://github.com/Ashkanpotasu/jadeite", tag = "v0.4.0" }
 ```
 
 ```rust

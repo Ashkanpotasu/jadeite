@@ -66,6 +66,7 @@ Co zawiera każda wersja: [CHANGELOG.md](CHANGELOG.md) (także na stronie <https
 
 | Wersja | Data | Uwagi |
 |---|---|---|
+| 0.4.0 | 13 grudnia 2026 | tryb serwerowy jak w H2: `JadeiteServer` w JAR-ze sterownika, URL `jdbc:jadeite:tcp://...`, własny protokół, hasło + TLS |
 | 0.3.0 | 13 grudnia 2026 | tablice jak w PostgreSQL (wielowymiarowe, elementy każdego typu), JDBC `java.sql.Array`, tablice w Hibernate, indeksy GIN `array_ops` |
 | 0.2.0 | 11 grudnia 2026 | baza w pamięci, savepointy, `TRUNCATE`, widoki (zapis przez widoki, widoki zmaterializowane), podpowiedzi w błędach |
 | 0.1.0 | 11 grudnia 2026 | pierwsze wydanie: fazy 1–8, sterownik JDBC z Hibernate, Flyway i Liquibase |

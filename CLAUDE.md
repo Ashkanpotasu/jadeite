@@ -19,11 +19,12 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść. Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan: brak przerwanej pracy. Wersja 0.3.0 opublikowana w Maven Central 13 grudnia 2026. Zakres 0.4.0: tryb serwerowy
-(punkt 14) – **wszystkie kroki 14a–14e gotowe + audyt z poprawkami**, 99 testów JUnit zielonych; 14a–14d zacommitowane
-przez właściciela, **14e (dokumentacja) i poprawki audytu czekają na commit** (opisy proponowane w czacie).
-0.4.0 gotowa do wydania – decyzja właściciela (RELEASING.md: tag `v0.4.0`, CI, Publish w portalu; potem podbicie
-wersji do 0.5.0-SNAPSHOT).
+Stan: brak przerwanej pracy. **Wersja 0.4.0 opublikowana w Maven Central 13 grudnia 2026** (tryb serwerowy, punkt 14 –
+wszystkie kroki 14a–14e + audyt z poprawkami, 99 testów JUnit). Dokumentacja po wydaniu zaktualizowana, w repozytorium
+wersja 0.5.0-SNAPSHOT (pom-y) / 0.5.0 (Cargo) – **czeka na commit właściciela** (opis proponowany w czacie).
+Zakres 0.5.0: utwardzenie serwera → luki SQL → wydajność (punkt 15, **plan zatwierdzony**; regex = własny silnik ARE).
+Krok **15a gotowy i zielony** (103 testy); niezacommitowane: dokumentacja po wydaniu 0.4.0 i 15a – czekają na commity
+właściciela (opisy proponowane w czacie). Następny krok: **15b** (rate-limiting prób hasła, confine odporne na symlinki).
 
 ## Cel
 
@@ -237,7 +238,7 @@ czas i awarie – jak TigerBeetle).
    ✅ krok 4 – GIN `array_ops` (kod `4` w katalogu, term `9` = 8 B FNV-1a 64 z `codec::push_key` elementu, term `10` = pusta tablica `{}`
    dla `<@` i `= '{}'`; `Plan::Empty` dla niemożliwych warunków jak `@> ARRAY[NULL]` czy `&& '{}'`; obsługuje `@>`, `<@`, `&&`, `=`
    w obu kierunkach oraz indeksy na wyrażeniach i częściowe). Wszystkie 4 kroki 0.3.0 gotowe; wydanie w Maven Central 13 grudnia 2026.
-14. **Wersja 0.4.0: tryb serwerowy** (decyzja właściciela, 13 grudnia 2026; ostatnia, opcjonalna część fazy 9, „jak w H2").
+14. ✅ **Wersja 0.4.0 – opublikowana 13 grudnia 2026: tryb serwerowy** (decyzja właściciela, 13 grudnia 2026; ostatnia, opcjonalna część fazy 9, „jak w H2").
    Decyzje właściciela (13 grudnia 2026): serwer to **klasa z `main()` w JAR-ze sterownika** (Java, woła silnik przez istniejące FFM –
    zero nowej dystrybucji, jak `org.h2.tools.Server`); bezpieczeństwo od pierwszej wersji: **hasło + TLS**.
    **Protokół: własny** (decyzja właściciela, 13 grudnia 2026) – format z `ffi/src/wire.rs` na TCP; łączy się tylko nasz sterownik
@@ -285,8 +286,8 @@ czas i awarie – jak TigerBeetle).
    - ✅ **14e** dokumentacja (13 grudnia 2026): CHANGELOG (sekcja 0.4.0 – unreleased), README (stan „fazy 1–9 gotowe",
      sekcja „Tryb serwerowy (0.4.0)" z przykładami i keytool, wiersz w tabeli funkcji, ograniczenia, plan),
      strona: `getting-started.md` (sekcja Server mode + Security), `features.md` (sekcja), `limitations.md` (sekcja),
-     `comparison.md` (wiersz tabeli i intro), `index.md` (notka statusu i karta). **0.4.0 gotowa do wydania** –
-     decyzja i tag należą do właściciela (RELEASING.md).
+     `comparison.md` (wiersz tabeli i intro), `index.md` (notka statusu i karta). **0.4.0 opublikowana 13 grudnia 2026**
+     (tag i Publish właściciela; wersje podbite do 0.5.0-SNAPSHOT / 0.5.0).
    - ✅ **Audyt 0.4.0** (13 grudnia 2026; zakres: commity 14a–14d + dokumentacja 14e). Naprawione 4 błędy:
      (1) **zbiór śledzonych kursorów rósł bez końca** na długich połączeniach – kursor ukończony przez FETCH
      (natywa zamyka go sama) zostawał w zbiorze; teraz usuwany po ostatnim bajcie porcji = 0 i po błędzie FETCH;
@@ -301,8 +302,34 @@ czas i awarie – jak TigerBeetle).
      bez FIN wykrywa dopiero TCP keepalive (jak pgjdbc z domyślnym socketTimeout=0).
    Propozycje do zatwierdzenia przy planie: domyślny port **9137**, nazwy kluczy/flag jak wyżej, plaintext tylko na loopback,
    `restore`/`pruneArchive` zdalnie nieobsługiwane w 0.4.0.
+15. **Wersja 0.5.0** (decyzja właściciela, 13 grudnia 2026): **utwardzenie serwera → luki SQL → wydajność**, w tej kolejności.
+   Plan kroków (**zatwierdzony przez właściciela 13 grudnia 2026**):
+   - ✅ **15a** utwardzenie serwera I (13 grudnia 2026): limit połączeń (`setMaxConnections`/`--max-connections`,
+     domyślnie 100; nadmiar dostaje 53300 po odczytaniu handshake), czytanie ramek **przyrostowe** po obu stronach
+     (zadeklarowana długość nie alokuje pamięci, dopóki bajty nie napłyną – koniec ryzyka OOM przy `readNBytes`),
+     TCP keepalive po obu stronach, klucz klienta `socketTimeout` (ms, 0 = bez limitu jak pgjdbc; przekroczenie → 08006
+     i zerwane połączenie). Testy: limit i zwolnienie miejsca, ramka ~2 GiB z 10 bajtami, milczący serwer + timeout,
+     złe wartości klucza. Pełny zestaw zielony: 103 testy (71 + 32).
+   - **15b** utwardzenie serwera II: rate-limiting nieudanych prób hasła (opóźnienie per adres źródłowy), `confine()` odporne
+     na symlinki (realpath istniejącego przodka). Testy dla każdego.
+   - **16a** `UPDATE ... FROM`, `DELETE ... USING` (test zgodności CI).
+   - **16b** `to_char`, `to_date`, `to_timestamp`, `format` (wzorce jak w PostgreSQL; test zgodności CI).
+   - **16c** `LATERAL` przed podzapytaniem (SRF już są niejawnie lateral).
+   - **16d** indeksy `DESC`/`NULLS FIRST/LAST` + `INCLUDE` (**format 20**; planer: dopasowanie kierunku i kolejności NULL-i).
+   - **16e** wyrażenia regularne: `~`, `~*`, `!~`, `!~*`, `regexp_replace/match/matches/split_to_array/split_to_table`,
+     `substring(x FROM pattern)` – **własny silnik ARE** (decyzja właściciela, 13 grudnia 2026: pełna zgodność z PostgreSQL,
+     backreferencje i lookahead; kod pisany od zera jak tokenizer FTS, sprawdzany testem zgodności CI; bardzo duży krok).
+     Podział: **16e1** silnik + operatory dopasowania, **16e2** funkcje `regexp_*` i `substring(x FROM pattern)`.
+   - **16f** `jsonpath`: typ `jsonpath`, operatory `@?`, `@@`, `jsonb_path_query[_first][_array][_exists]`, tryby strict/lax,
+     filtry, zmienne (**format 21**; własny parser/ewaluator, bez zależności).
+   - **17a** wydajność odczytu: łańcuch przepełnienia z pominięciem cache + mały cache górnych poziomów drzewa per widok
+     (dziś get ~15% wolniejszy niż w fazie 3, wartości 64 KiB ~4× wolniejsze).
+   - **17b** iterator bez dekodowania całego liścia (pełny skan ~10% wolniejszy niż przed slotami).
+   - **17c** checkpoint przyrostowy / większy próg dla dużych transakcji (duża transakcja zapisuje dane dwa razy, ~−25% masowego insertu).
+   Każdy krok z benchmarkiem/testami; luki SQL spoza listy (NATURAL, WITH ze zmianą danych, ramki RANGE/GROUPS, DEFERRABLE,
+   matematyka numeric) – świadomie poza 0.5.0.
 
-## Stan obecny (fazy 1–9; wydania 0.1.0, 0.2.0 i 0.3.0 w Maven Central; 0.4.0 gotowa do wydania)
+## Stan obecny (fazy 1–9; wydania 0.1.0, 0.2.0, 0.3.0 i 0.4.0 w Maven Central)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 
@@ -370,8 +397,8 @@ czas i awarie – jak TigerBeetle).
 | `ffi/src/wire.rs` | Format wymiany z Javą: wartości, typy kolumn, błędy, ustawienia (to samo w `Wire.java`) |
 | `jdbc/…/Native.java` | Ładowanie biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`), wywołania FFM, kontrola wersji protokołu |
 | `jdbc/…/Engine.java`, `LocalEngine.java` | Szew silnika (0.4.0, 14a): interfejs `Engine` (wywołania jak `jd_*`, `PROTOCOL`, rodzaje komunikatów TCP, rekord `Index`, flaga `CATALOG`, `readIndexes`, `ping`); `LocalEngine` = FFM przez `Native`; `JadeiteConnection` dostaje `Engine` w konstruktorze, klasy JDBC wołają go przez `connection.engine()` |
-| `jdbc/…/RemoteEngine.java` | Silnik zdalny (0.4.0, 14b–c): klient TCP (też TLS z weryfikacją hosta), ramki pytanie–odpowiedź szeregowane na połączenie, handshake z wersją protokołu i hasłem, błędy sieci → 08006/08003, `dispose()` zamyka socket bez komunikatów |
-| `jdbc/…/JadeiteServer.java` | Serwer (0.4.0, 14b–c): publiczna klasa z `main()` (`--port`, `--dir`, `--password`, `--bind`, `--tls-keystore`, `--tls-password`), poza loopback wymaga TLS i hasła, ścieżki baz ograniczone do katalogu, śledzenie kursorów i sprzątanie po rozłączeniu (rollback); `ServerTest`/`ServerSecurityTest` = testy TCP |
+| `jdbc/…/RemoteEngine.java` | Silnik zdalny (0.4.0, 14b–c; 0.5.0, 15a): klient TCP (też TLS z weryfikacją hosta), ramki pytanie–odpowiedź szeregowane na połączenie (czytanie przyrostowe), handshake z wersją protokołu i hasłem, `socketTimeout` (0 = bez limitu), keepalive, błędy sieci → 08006/08003, `dispose()` zamyka socket bez komunikatów |
+| `jdbc/…/JadeiteServer.java` | Serwer (0.4.0, 14b–c; 0.5.0, 15a): publiczna klasa z `main()` (`--port`, `--dir`, `--password`, `--bind`, `--tls-keystore`, `--tls-password`, `--max-connections`), poza loopback wymaga TLS i hasła, limit połączeń (53300), ścieżki baz ograniczone do katalogu, śledzenie kursorów i sprzątanie po rozłączeniu (rollback); `ServerTest`/`ServerSecurityTest` = testy TCP |
 | `jdbc/…/Wire.java`, `SqlText.java` | Kodowanie parametrów i wartości, tekst jak w PostgreSQL (`getString`), wyjątki wg SQLState; `?` → `$n` (z pominięciem napisów i komentarzy, `??` = `?`) |
 | `jdbc/…/Jadeite{Driver,Connection,Statement,PreparedStatement,ResultSet,ResultSetMetaData,Array}.java` | Implementacja JDBC; publiczne tylko `JadeiteDriver` (też `restore`, `pruneArchive`), `JadeiteConnection` (kopia, hasło, checkpoint, `lastCommit`) oraz `RestoreTarget` i `RestoreResult` |
 | `jdbc/…/JadeiteDatabaseMetaData.java` | `DatabaseMetaData`: zapytania SQL do `information_schema` z kolumnami wg JDBC, nazwy typów jak `udt_name` w PostgreSQL; `getIndexInfo` z `jd_indexes` podanego jako `VALUES` |

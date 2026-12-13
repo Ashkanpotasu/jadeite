@@ -1,10 +1,10 @@
 # Jadeite
 
 Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
-z dostępem z Javy (JDBC). Stan: **wersja 0.3.0 w Maven Central** (`io.github.ashkanpotasu:jadeite`); fazy 1–9 gotowe – tabele, indeksy, klucze obce, tablice i SQL
+z dostępem z Javy (JDBC). Stan: **wersja 0.4.0 w Maven Central** (`io.github.ashkanpotasu:jadeite`); fazy 1–9 gotowe – tabele, indeksy, klucze obce, tablice i SQL
 w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; sterownik JDBC dla Javy 22+ z obsługą
 Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika);
-tryb serwerowy jak w H2 – w niewydanej jeszcze wersji 0.4.0.
+tryb serwerowy jak w H2 (`JadeiteServer`, URL `jdbc:jadeite:tcp://...`).
 
 Strona projektu (po angielsku): **<https://ashkanpotasu.github.io/jadeite/>** – start, funkcje, porównanie z H2/SQLite, ograniczenia.
 Zmiany w kolejnych wersjach: [CHANGELOG.md](CHANGELOG.md).
@@ -29,7 +29,7 @@ cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę n
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.3.0</version>
+    <version>0.4.0</version>
 </dependency>
 ```
 
@@ -383,7 +383,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
 7. ✅ Szyfrowanie, kompresja dużych wartości
 8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅, indeksy na wyrażeniach i częściowe ✅), wyszukiwanie pełnotekstowe (typy, funkcje, ranking ✅; indeks GIN ✅), wektorowe (typy, operatory, funkcje ✅; sesja i `SET` ✅; indeks HNSW ✅), PITR ✅
-9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, Liquibase ✅, `INTERVAL` ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions ✅ – 0.1.0, 0.2.0, 0.3.0; tryb serwerowy ✅ – 0.4.0, niewydany)
+9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, Liquibase ✅, `INTERVAL` ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions ✅ – 0.1.0, 0.2.0, 0.3.0, 0.4.0; tryb serwerowy ✅ – 0.4.0)
 
 ## Licencja
 
