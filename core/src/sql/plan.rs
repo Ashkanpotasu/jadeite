@@ -68,6 +68,9 @@ pub enum NodeKind {
     /// Tabela systemowa: gotowe wiersze.
     Rows(Arc<Vec<Vec<Value>>>),
     Select(Arc<SelectPlan>),
+    /// Podzapytanie LATERAL: liczone od nowa dla każdego lewego wiersza (jego kolumny zewnętrzne
+    /// to kolumny lewego wiersza, przenumerowane od zera).
+    LateralSelect(Arc<SelectPlan>),
     Set(Arc<SetPlan>),
     Recursive(Arc<Recursive>),
     /// Wiersze poprzedniego kroku zapytania rekurencyjnego o tym numerze.
@@ -92,9 +95,10 @@ pub struct Join {
 }
 
 impl Join {
-    /// Prawa strona to funkcja liczona od nowa dla każdego lewego wiersza.
+    /// Prawa strona to funkcja albo podzapytanie liczona od nowa dla każdego lewego wiersza.
     pub fn lateral(&self) -> bool {
         matches!(&self.right.kind, NodeKind::Function(f) if f.lateral)
+            || matches!(&self.right.kind, NodeKind::LateralSelect(_))
     }
 }
 
@@ -196,6 +200,8 @@ impl Node {
             NodeKind::Function(func) => Arc::make_mut(func).args.iter_mut().for_each(&mut *f),
             // podzapytanie w FROM widzi te same zapytania zewnętrzne, co całe zapytanie
             NodeKind::Select(p) => each_dependent(p, f, copies),
+            // LATERAL: odwołania do lewego wiersza wiąże złączenie przy wykonaniu, nie mapery planu
+            NodeKind::LateralSelect(p) => each_dependent(p, f, copies),
             NodeKind::Set(s) => Arc::make_mut(s).inputs.iter_mut().for_each(|i| each_dependent(&mut i.0, f, copies)),
             NodeKind::Recursive(r) => {
                 let Recursive { base, step, .. } = Arc::make_mut(r);
@@ -234,6 +240,9 @@ impl Node {
             NodeKind::Table(_) | NodeKind::Rows(_) | NodeKind::Working(_) => {}
             NodeKind::Function(func) => func.args.iter().for_each(&mut *f),
             NodeKind::Select(p) => p.visit(f, cte),
+            // odwołania LATERAL do lewego wiersza nie są zewnętrznymi tego planu (wiąże je złączenie);
+            // WITH w środku nadal trzeba odwiedzić
+            NodeKind::LateralSelect(p) => p.visit(&mut |_| {}, cte),
             NodeKind::Set(s) => s.inputs.iter().for_each(|i| i.0.visit(f, cte)),
             NodeKind::Recursive(r) => r.base.iter().chain([&r.step]).for_each(|i| i.0.visit(f, cte)),
             NodeKind::Cte(c) => cte(c),
@@ -427,12 +436,33 @@ impl<'a> Context<'a> {
                 out.push(self.table(t)?);
                 Ok(())
             }
-            From::Select { select: s, alias, columns: names } => {
-                let (plan, columns) = select(*self, s, &[])?;
+            From::Select { select: s, alias, columns: names, lateral } => {
+                let (plan, columns) = if *lateral {
+                    // LATERAL: podzapytanie widzi tabele stojące wcześniej (jak argumenty funkcji)
+                    let mut offset = 0;
+                    let scope: Vec<ScopeTable> = out
+                        .iter()
+                        .map(|l| {
+                            offset += l.table.columns.len();
+                            ScopeTable { visible: l.visible, table: &l.table, offset: offset - l.table.columns.len() }
+                        })
+                        .collect();
+                    let outer = self.binder(&scope, &[]);
+                    let (plan, columns) = select(Context { outer: Some(&outer), ..*self }, s, &[])?;
+                    // odwołania dalej niż do tabel po lewej (poziom > 1) – jeszcze nieobsługiwane
+                    if plan.outer_columns().iter().any(|(l, _)| *l > 1) {
+                        return Err(sql_err("0A000", "a LATERAL subquery cannot refer to an outer query yet"));
+                    }
+                    (plan, columns)
+                } else {
+                    select(*self, s, &[])?
+                };
                 let visible = alias.as_ref().map_or("", |a| &a.text);
                 let pos = alias.as_ref().map_or(0, |a| a.pos);
                 let table = derived(visible, names, columns, pos)?;
-                out.push(Leaf { visible, table, kind: NodeKind::Select(Arc::new(plan)), pos });
+                let plan = Arc::new(plan);
+                let kind = if *lateral { NodeKind::LateralSelect(plan) } else { NodeKind::Select(plan) };
+                out.push(Leaf { visible, table, kind, pos });
                 Ok(())
             }
             From::Function(f) => {
@@ -526,31 +556,53 @@ impl<'a> Context<'a> {
 }
 
 /// Funkcja po prawej stronie JOIN-a, której argumenty czytają lewą stronę (zaczynającą się
-/// od kolumny `base`), dostaje kolumny w numeracji lewego wiersza.
+/// od kolumny `base`), dostaje kolumny w numeracji lewego wiersza. Podzapytanie LATERAL – tak samo.
 fn lateral(right: &mut Node, base: usize, kind: JoinKind, me: &ScopeTable) -> Result<()> {
-    let NodeKind::Function(f) = &mut right.kind else { return Ok(()) };
-    let mut columns = Vec::new();
-    f.args.iter().for_each(|a| a.columns(&mut columns));
-    if columns.is_empty() {
-        return Ok(());
-    }
-    if columns.iter().any(|c| *c < base) {
-        let msg = "a function in FROM may refer only to tables in the same JOIN on its left";
-        return Err(sql_err("0A000", msg));
-    }
-    if !matches!(kind, JoinKind::Inner | JoinKind::Left) {
-        let msg = format!("invalid reference to FROM-clause entry for function \"{}\"", me.visible);
+    let bad_kind = || {
+        let msg = format!("invalid reference to FROM-clause entry for table \"{}\"", me.visible);
         let mut e = sql_err("42P10", msg);
         if let Error::Sql(s) = &mut e {
             s.detail = Some("The combining JOIN type must be INNER or LEFT for a LATERAL reference.".into());
         }
-        return Err(e);
+        e
+    };
+    match &mut right.kind {
+        NodeKind::Function(f) => {
+            let mut columns = Vec::new();
+            f.args.iter().for_each(|a| a.columns(&mut columns));
+            if columns.is_empty() {
+                return Ok(());
+            }
+            if columns.iter().any(|c| *c < base) {
+                let msg = "a function in FROM may refer only to tables in the same JOIN on its left";
+                return Err(sql_err("0A000", msg));
+            }
+            if !matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                return Err(bad_kind());
+            }
+            let f = Arc::make_mut(f);
+            for a in &mut f.args {
+                a.map_columns(0, &mut |c| Bound::Column(c - base));
+            }
+            f.lateral = true;
+        }
+        NodeKind::LateralSelect(p) => {
+            let columns = p.outer_columns();
+            if columns.is_empty() {
+                return Ok(());
+            }
+            if columns.iter().any(|(_, c)| *c < base) {
+                let msg = "a subquery in FROM may refer only to tables in the same JOIN on its left";
+                return Err(sql_err("0A000", msg));
+            }
+            if !matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                return Err(bad_kind());
+            }
+            // kolumny zewnętrzne (poziom 1, także w zagnieżdżonych podzapytaniach) → numeracja lewego wiersza
+            Arc::make_mut(p).each_expr(&mut |e| e.map_columns(1, &mut |c| Bound::Column(c - base)));
+        }
+        _ => {}
     }
-    let f = Arc::make_mut(f);
-    for a in &mut f.args {
-        a.map_columns(0, &mut |c| Bound::Column(c - base));
-    }
-    f.lateral = true;
     Ok(())
 }
 

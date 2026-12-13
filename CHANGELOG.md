@@ -36,6 +36,10 @@ Focus: server hardening, SQL gaps, performance (in that order).
     - Not supported yet (clear `0A000`): `to_char(interval, ...)` and the `SP` suffix. Without a year in the pattern
       PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008` (recorded in `format.differences`).
     - Checked against a real PostgreSQL: ~160 expressions in `tests/data/postgres/format.sql` (CI job `postgres`).
+- **`LATERAL` before a subquery in FROM**: the subquery sees the tables to its left and is re-evaluated for each left
+  row (as set-returning functions already were). Works with comma joins and `LEFT JOIN ... ON true`; a referencing
+  `RIGHT`/`FULL JOIN` gives PostgreSQL's `42P10` with its hint. A `LATERAL` subquery referring to an outer query
+  beyond its own FROM gives a clear `0A000` for now.
 
 ## [0.4.0] – 2026-12-13
 

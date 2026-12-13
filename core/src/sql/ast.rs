@@ -322,8 +322,8 @@ pub struct TableRef {
 #[derive(Debug, Clone, PartialEq)]
 pub enum From {
     Table(TableRef),
-    /// `(SELECT ...) [AS] alias (kolumny)`
-    Select { select: Box<Select>, alias: Option<Name>, columns: Vec<Name> },
+    /// `(SELECT ...) [AS] alias (kolumny)`; `lateral` = podzapytanie widzi tabele po lewej.
+    Select { select: Box<Select>, alias: Option<Name>, columns: Vec<Name>, lateral: bool },
     Join { left: Box<From>, right: Box<From>, kind: JoinKind, on: JoinOn },
     /// Funkcja zwracająca wiersze, np. `generate_series(1, 10) AS g(n)`.
     Function(Box<FuncRef>),

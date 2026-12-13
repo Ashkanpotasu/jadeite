@@ -1894,9 +1894,14 @@ impl<'a> Parser<'a> {
     }
 
     fn table_item(&mut self) -> Result<(From, usize)> {
-        // LATERAL przed funkcją niczego nie zmienia (funkcja i tak widzi tabele po lewej)
+        // LATERAL przed funkcją niczego nie zmienia (funkcja i tak widzi tabele po lewej);
+        // przed podzapytaniem pozwala mu czytać tabele po lewej
+        let mut lateral = false;
         if self.is_kw("lateral") && matches!(self.peek_at(1), Tok::Word(_) | Tok::Quoted(_)) {
             self.advance();
+        } else if self.is_kw("lateral") && matches!(self.peek_at(1), Tok::Op("(")) {
+            self.advance();
+            lateral = true;
         }
         self.reject(&["lateral", "only"])?;
         if self.eat_op("(") {
@@ -1915,7 +1920,7 @@ impl<'a> Parser<'a> {
                 false => self.alias(&[])?.map(|text| Name { text, pos }),
             };
             let columns = if alias.is_some() && self.is_op("(") { self.names()? } else { Vec::new() };
-            return Ok((From::Select { select, alias, columns }, height));
+            return Ok((From::Select { select, alias, columns, lateral }, height));
         }
         let schema = matches!(self.peek(), Tok::Word(w) | Tok::Quoted(w) if w == "information_schema");
         let table = match schema && matches!(self.peek_at(1), Tok::Op(".")) {

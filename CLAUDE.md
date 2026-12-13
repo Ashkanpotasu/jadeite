@@ -23,9 +23,8 @@ Stan: brak przerwanej pracy. **Wersja 0.4.0 opublikowana w Maven Central 13 grud
 wszystkie kroki 14a–14e + audyt z poprawkami, 99 testów JUnit). Dokumentacja po wydaniu zaktualizowana, w repozytorium
 wersja 0.5.0-SNAPSHOT (pom-y) / 0.5.0 (Cargo) – **czeka na commit właściciela** (opis proponowany w czacie).
 Zakres 0.5.0: utwardzenie serwera → luki SQL → wydajność (punkt 15, **plan zatwierdzony**; regex = własny silnik ARE).
-Kroki **15a, 15b, 16a i 16b gotowe**; 16b zacommitowana, a **poprawki zgodności CI** (41 rozjazdów naprawionych,
-`format.expected` z artefaktu pobranego przez właściciela, `format.differences` – 1 świadoma różnica BC)
-**czekają na commit** (opis proponowany w czacie). Następny krok: **16c** (`LATERAL` przed podzapytaniem).
+Kroki **15a–16c gotowe**; 16b z poprawkami zgodności CI zacommitowana, **16c (LATERAL) czeka na commit**
+(opis proponowany w czacie). Następny krok: **16d** (indeksy `DESC`/`NULLS FIRST/LAST` + `INCLUDE`, **format 20**).
 
 ## Cel
 
@@ -347,7 +346,16 @@ czas i awarie – jak TigerBeetle).
      YY pivot >69 → 1900, Y/I wspierane przez ukryty argument bieżącego roku wstrzyknięty w expr.rs jak `age`,
      format %s boolean → `t`). Jedna świadoma różnica w `format.differences`: brak roku → PostgreSQL daje datę BC,
      Jadeite `22008` (nie ma lat BC).
-   - **16c** `LATERAL` przed podzapytaniem (SRF już są niejawnie lateral).
+   - ✅ **16c** `LATERAL` przed podzapytaniem (13 grudnia 2026): parser (`From::Select.lateral`), planer – podzapytanie
+     wiązane z `Context.outer` = binder tabel po lewej (jak argumenty SRF), nowy węzeł `NodeKind::LateralSelect`;
+     `lateral()` przenumerowuje `Outer(1, c)` o `base` i wymaga INNER/LEFT (RIGHT/FULL z odwołaniem → 42P10 z hintem PG).
+     Wykonanie: `Candidates::Lateral` – dla każdego lewego wiersza klon planu z `Outer(1)→Const(row[c])` (jak `plan_for`)
+     i `Query`; `Join::lateral()` blokuje przestawianie w order.rs; EXPLAIN: „Subquery Scan (lateral)”.
+     **Mapery planu nie wchodzą w odwołania LATERAL** (`Node::visit` omija wyrażenia, WITH odwiedza; `each_dependent`
+     jak dla Select) – dzięki temu `outer_columns`/`plan_for` zewnętrznych podzapytań nie psują wewnętrznych `Outer(1)`.
+     Guard: odwołanie dalej niż tabele po lewej (poziom > 1) → czytelne `0A000` (PG pozwala – świadoma luka).
+     Test `lateral_subqueries` (10 scenariuszy + 4 błędy, w tym LEFT JOIN LATERAL, agregat/EXISTS wewnątrz,
+     lateral czytający lateral, regresja SRF).
    - **16d** indeksy `DESC`/`NULLS FIRST/LAST` + `INCLUDE` (**format 20**; planer: dopasowanie kierunku i kolejności NULL-i).
    - **16e** wyrażenia regularne: `~`, `~*`, `!~`, `!~*`, `regexp_replace/match/matches/split_to_array/split_to_table`,
      `substring(x FROM pattern)` – **własny silnik ARE** (decyzja właściciela, 13 grudnia 2026: pełna zgodność z PostgreSQL,

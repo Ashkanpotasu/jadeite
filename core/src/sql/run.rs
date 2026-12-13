@@ -393,6 +393,8 @@ enum Candidates {
     Hits(Arc<[usize]>, usize),
     /// Wiersze funkcji liczonej dla tego lewego wiersza (LATERAL).
     Function(Box<Scan>),
+    /// Wiersze podzapytania LATERAL liczonego dla tego lewego wiersza.
+    Lateral(Box<Query>),
 }
 
 /// Jak szukać pasujących wierszy prawej strony.
@@ -409,7 +411,7 @@ impl State {
         match &n.kind {
             NodeKind::Table(_) => State::Table(None),
             NodeKind::Rows(_) => State::Rows(0),
-            NodeKind::Select(p) => State::Select(Box::new(Query::new(p.clone()))),
+            NodeKind::Select(p) | NodeKind::LateralSelect(p) => State::Select(Box::new(Query::new(p.clone()))),
             NodeKind::Set(_) => State::Set(Box::default()),
             NodeKind::Recursive(_) => State::Recursive(Box::default()),
             NodeKind::Working(_) => State::Working(None, 0),
@@ -512,6 +514,11 @@ impl JoinState {
                                 None => break,
                             }
                         }
+                        (Candidates::Lateral(q), _) => match q.next(cx)? {
+                            Some(r) if cx.accepts(j.right.filter.as_ref(), &r)? => (None, r),
+                            Some(_) => continue,
+                            None => break,
+                        },
                         (c, Right::Loaded { rows, .. }) => {
                             let i = match c {
                                 Candidates::All(range) => range.next(),
@@ -519,7 +526,7 @@ impl JoinState {
                                     *at += 1;
                                     hits.get(*at - 1).copied()
                                 }
-                                Candidates::Rows(_) | Candidates::Function(_) => None,
+                                Candidates::Rows(_) | Candidates::Function(_) | Candidates::Lateral(_) => None,
                             };
                             let Some(i) = i else { break };
                             (Some(i), rows[i].clone())
@@ -562,6 +569,12 @@ impl JoinState {
             && f.lateral
         {
             return Ok(Candidates::Function(Box::new(Scan::start(f, row, Some(cx))?)));
+        }
+        if let NodeKind::LateralSelect(p) = &j.right.kind {
+            // kolumny lewego wiersza stają się stałymi (jak plan_for podzapytań skorelowanych)
+            let mut plan = (**p).clone();
+            plan.each_expr(&mut |e| e.map_columns(1, &mut |c| Bound::Const(row[c].clone())));
+            return Ok(Candidates::Lateral(Box::new(Query::new(Arc::new(plan)))));
         }
         if matches!(self.right, Right::Undecided | Right::Lookup) {
             if let (NodeKind::Table(t), JoinKind::Inner | JoinKind::Left) = (&j.right.kind, j.kind)

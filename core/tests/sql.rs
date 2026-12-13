@@ -285,6 +285,47 @@ fn to_char_to_date_format() {
     }
 }
 
+/// `LATERAL` przed podzapytaniem: widzi tabele po lewej, liczone od nowa dla każdego lewego wiersza.
+#[test]
+fn lateral_subqueries() {
+    let db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT)",
+        "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+        "CREATE TABLE u (id INT, v INT)",
+        "INSERT INTO u VALUES (1, 100), (1, 200), (2, 300)",
+    ]);
+    assert_eq!(show(&db, "SELECT t.id, x.d FROM t, LATERAL (SELECT t.n * 2 AS d) x ORDER BY t.id"), "1|20; 2|40; 3|60");
+    // wiele wierszy z podzapytania (złączenie)
+    assert_eq!(show(&db, "SELECT t.id, x.v FROM t, LATERAL (SELECT v FROM u WHERE u.id = t.id) x ORDER BY t.id, x.v"), "1|100; 1|200; 2|300");
+    // LEFT JOIN LATERAL: brak dopasowania → NULL
+    assert_eq!(show(&db, "SELECT t.id, x.v FROM t LEFT JOIN LATERAL (SELECT v FROM u WHERE u.id = t.id AND v > 250) x ON true ORDER BY t.id"), "1|NULL; 2|300; 3|NULL");
+    // odwołania do kilku tabel po lewej
+    assert_eq!(show(&db, "SELECT x.s FROM t, u, LATERAL (SELECT t.n + u.v AS s) x WHERE t.id = 1 AND u.id = 2"), "310");
+    // agregat wewnątrz LATERAL
+    assert_eq!(show(&db, "SELECT t.id, x.c FROM t, LATERAL (SELECT count(*) AS c FROM u WHERE u.id = t.id) x ORDER BY t.id"), "1|2; 2|1; 3|0");
+    // EXISTS wewnątrz LATERAL czytający lewą tabelę
+    assert_eq!(show(&db, "SELECT t.id FROM t, LATERAL (SELECT 1 AS one WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.id)) x ORDER BY t.id"), "1; 2");
+    // LATERAL czytający wcześniejszy LATERAL
+    assert_eq!(show(&db, "SELECT z.y FROM t, LATERAL (SELECT t.n + 1 AS a) x, LATERAL (SELECT x.a * 2 AS y) z ORDER BY z.y"), "22; 42; 62");
+    // bez odwołań – zwykłe podzapytanie
+    assert_eq!(show(&db, "SELECT t.id, x.c FROM t, LATERAL (SELECT 1 AS c) x ORDER BY t.id"), "1|1; 2|1; 3|1");
+    // funkcje SRF nadal niejawnie lateral (regresja)
+    assert_eq!(show(&db, "SELECT t.id, g.n FROM t, generate_series(1, 2) g(n) WHERE t.id = 1 ORDER BY g.n"), "1|1; 1|2");
+    // EXPLAIN pokazuje lateralne podzapytanie
+    assert!(show(&db, "EXPLAIN SELECT t.id, x.d FROM t, LATERAL (SELECT t.n AS d) x").contains("Subquery Scan (lateral)"));
+    for (sql, want) in [
+        // bez LATERAL podzapytanie nie widzi tabel po lewej
+        ("SELECT * FROM t, (SELECT t.n) x", "42P01"),
+        // RIGHT/FULL JOIN z odwołaniem lateralnym
+        ("SELECT * FROM t RIGHT JOIN LATERAL (SELECT t.n) x ON true", "42P10"),
+        ("SELECT * FROM t FULL JOIN LATERAL (SELECT t.n) x ON true", "42P10"),
+        // odwołanie do zapytania zewnętrznego (dalej niż tabele po lewej) – jeszcze nie
+        ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM LATERAL (SELECT t.id) x)", "0A000"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+}
+
 #[test]
 fn expressions() {
     let db = TempDb::new();
@@ -349,7 +390,7 @@ fn error_codes() {
         ("CREATE TABLE x (a INT NULL NOT NULL)", "42601"), ("CREATE TABLE x (a BOOL DEFAULT NOT NULL)", "42601"), ("CREATE TABLE user (a INT)", "42601"),
         ("CREATE TABLE x (a VARCHAR(0))", "22023"), ("DROP TABLE nope", "42P01"), ("DROP TABLE IF EXISTS nope", "ok"),
         // znane PostgreSQL, u nas jeszcze nie: wyraźny błąd zamiast cichego pominięcia
-        ("SELECT * FROM t NATURAL JOIN t x", "0A000"), ("SELECT * FROM t, LATERAL (SELECT 1) x", "0A000"),
+        ("SELECT * FROM t NATURAL JOIN t x", "0A000"),
         ("UPDATE t SET n = 1 FROM t", "42712"), ("DELETE FROM t USING t", "42712"), ("SELECT 1 = ANY ('{1}')", "ok"),
         ("CREATE TABLE x (a INT DEFAULT (SELECT 1))", "0A000"), ("CREATE TABLE x (a INT CHECK (a IN (SELECT 1)))", "0A000"),
         ("DELETE FROM t RETURNING (SELECT 1)", "0A000"),

@@ -6,10 +6,11 @@ supported); Jadeite never silently does something different.
 ## SQL
 
 - **Not yet supported:**
-    - `NATURAL` joins and `LATERAL` before a subquery.
+    - `NATURAL` joins.
     - Data-modifying statements inside `WITH`.
     - Window frames `RANGE n` and `GROUPS`.
     - `DEFERRABLE` foreign keys.
+    - A `LATERAL` subquery referring to an outer query beyond the tables to its left (clear `0A000`).
 - **Functions:** regular expressions (`~`, `regexp_*`, `substring(x FROM 'pattern')`) are missing.
   `to_char(interval, ...)` and the `SP` format suffix give `0A000`. Without a year in a `to_date`/`to_timestamp`
   pattern PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008`. `sqrt`, `exp`, `ln`, `log` and

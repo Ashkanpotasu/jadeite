@@ -75,7 +75,7 @@ fn size(node: &Node, cx: &Cx) -> Result<(f64, f64, f64)> {
             let (read, rows) = sizes.collect::<Result<Vec<_>>>()?.iter().fold((0.0, 0.0), |a, s| (a.0 + s.0, a.1 + s.1));
             (read, rows * part, rows)
         }
-        NodeKind::Cte(_) | NodeKind::Recursive(_) | NodeKind::Working(_) | NodeKind::Function(_) => {
+        NodeKind::Cte(_) | NodeKind::Recursive(_) | NodeKind::Working(_) | NodeKind::Function(_) | NodeKind::LateralSelect(_) => {
             (UNKNOWN_ROWS, UNKNOWN_ROWS * part, UNKNOWN_ROWS)
         }
         NodeKind::Join(j) => {
@@ -337,6 +337,10 @@ fn describe_node(n: &Node, depth: usize, joined: Option<&[usize]>, hint: Wanted,
         NodeKind::Rows(rows) => line(out, depth, format!("Values Scan  (rows={})", rows.len())),
         NodeKind::Select(p) => {
             line(out, depth, "Subquery Scan".into());
+            describe(p, depth + 1, cx, out)?;
+        }
+        NodeKind::LateralSelect(p) => {
+            line(out, depth, "Subquery Scan (lateral)".into());
             describe(p, depth + 1, cx, out)?;
         }
         NodeKind::Set(s) => {
