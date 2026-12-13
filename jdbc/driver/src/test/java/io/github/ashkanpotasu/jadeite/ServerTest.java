@@ -1,0 +1,326 @@
+package io.github.ashkanpotasu.jadeite;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.SQLIntegrityConstraintViolationException;
+import java.sql.SQLSyntaxErrorException;
+import java.sql.Statement;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/** Tryb serwerowy: sterownik przez TCP przeciwko {@link JadeiteServer} w tym samym procesie. */
+class ServerTest {
+    @TempDir
+    Path dir;
+
+    private JadeiteServer server;
+
+    @BeforeEach
+    void startServer() throws SQLException {
+        server = new JadeiteServer(0, dir); // port 0 = przydzielony przez system
+        server.start();
+    }
+
+    @AfterEach
+    void stopServer() throws SQLException {
+        server.stop();
+    }
+
+    private String url(String db, String settings) {
+        return "jdbc:jadeite:tcp://127.0.0.1:" + server.port() + "/" + db + settings;
+    }
+
+    private Connection open(String db) throws SQLException {
+        return DriverManager.getConnection(url(db, ""));
+    }
+
+    private Connection open(String db, String settings) throws SQLException {
+        return DriverManager.getConnection(url(db, settings));
+    }
+
+    private static int count(Connection c, String table) throws SQLException {
+        try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT count(*) FROM " + table)) {
+            rs.next();
+            return rs.getInt(1);
+        }
+    }
+
+    @Test
+    void crudAndTransactions() throws SQLException {
+        try (Connection c = open("test.jdt"); Statement s = c.createStatement()) {
+            s.executeUpdate("CREATE TABLE t (id INT PRIMARY KEY, name TEXT)");
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO t VALUES (?, ?)")) {
+                p.setInt(1, 1);
+                p.setString(2, "Ala");
+                assertEquals(1, p.executeUpdate());
+            }
+            c.setAutoCommit(false);
+            s.executeUpdate("INSERT INTO t VALUES (2, 'Ola')");
+            assertEquals(2, count(c, "t"));
+            c.rollback();
+            assertEquals(1, count(c, "t"));
+            s.executeUpdate("UPDATE t SET name = 'Ala2' WHERE id = 1");
+            c.commit();
+            try (ResultSet rs = s.executeQuery("SELECT name FROM t WHERE id = 1")) {
+                assertTrue(rs.next());
+                assertEquals("Ala2", rs.getString(1));
+            }
+            // savepointy jak w PostgreSQL
+            c.setAutoCommit(false);
+            s.executeUpdate("INSERT INTO t VALUES (3, 'Ela')");
+            java.sql.Savepoint sp = c.setSavepoint("sp");
+            s.executeUpdate("DELETE FROM t WHERE id = 1");
+            c.rollback(sp);
+            c.commit();
+            assertEquals(2, count(c, "t"));
+        }
+    }
+
+    @Test
+    void streamingWithSmallFetch() throws SQLException {
+        try (Connection c = open("stream.jdt")) {
+            try (Statement s = c.createStatement()) {
+                s.executeUpdate("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)");
+                c.setAutoCommit(false);
+                try (PreparedStatement p = c.prepareStatement("INSERT INTO t VALUES (?, ?)")) {
+                    for (int i = 1; i <= 2000; i++) {
+                        p.setInt(1, i);
+                        p.setString(2, "v" + i);
+                        p.addBatch();
+                    }
+                    p.executeBatch();
+                }
+                c.commit();
+                s.setFetchSize(13);
+                try (ResultSet rs = s.executeQuery("SELECT id FROM t ORDER BY id")) {
+                    int n = 0;
+                    while (rs.next()) {
+                        assertEquals(++n, rs.getInt(1));
+                    }
+                    assertEquals(2000, n);
+                }
+            }
+        }
+    }
+
+    @Test
+    void sqlErrorsPreserved() throws SQLException {
+        try (Connection c = open("errors.jdt"); Statement s = c.createStatement()) {
+            s.executeUpdate("CREATE TABLE t (id INT PRIMARY KEY, name TEXT UNIQUE)");
+            s.executeUpdate("INSERT INTO t VALUES (1, 'a')");
+            SQLIntegrityConstraintViolationException dup = assertThrows(SQLIntegrityConstraintViolationException.class,
+                    () -> s.executeUpdate("INSERT INTO t VALUES (2, 'a')"));
+            assertEquals("23505", dup.getSQLState());
+            assertTrue(dup.getMessage().contains("duplicate key"));
+            SQLSyntaxErrorException syntax = assertThrows(SQLSyntaxErrorException.class, () -> s.executeQuery("SELECT FROM"));
+            assertEquals("42601", syntax.getSQLState());
+            c.setAutoCommit(false);
+            assertThrows(SQLException.class, () -> s.executeUpdate("INSERT INTO t VALUES (1, 'x')"));
+            SQLException aborted = assertThrows(SQLException.class, () -> s.executeUpdate("INSERT INTO t VALUES (9, 'y')"));
+            assertEquals("25P02", aborted.getSQLState());
+            c.rollback();
+        }
+    }
+
+    @Test
+    void mvccBetweenClients() throws SQLException {
+        try (Connection a = open("mvcc.jdt"); Connection b = open("mvcc.jdt")) {
+            a.createStatement().executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+            a.createStatement().executeUpdate("INSERT INTO t VALUES (1)");
+            b.setAutoCommit(false);
+            assertEquals(1, count(b, "t"));
+            a.createStatement().executeUpdate("INSERT INTO t VALUES (2)");
+            assertEquals(2, count(b, "t")); // READ COMMITTED: świeży snapshot przy każdej instrukcji
+            b.commit();
+        }
+    }
+
+    @Test
+    void secondWriterWaits() throws SQLException {
+        try (Connection a = open("lock.jdt"); Connection b = open("lock.jdt", ";busyTimeout=300")) {
+            a.setAutoCommit(false);
+            a.createStatement().executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+            a.createStatement().executeUpdate("INSERT INTO t VALUES (1)");
+            b.setAutoCommit(false);
+            SQLException busy = assertThrows(SQLException.class,
+                    () -> b.createStatement().executeUpdate("INSERT INTO t VALUES (2)"));
+            assertEquals("55P03", busy.getSQLState());
+            a.rollback();
+            b.rollback();
+        }
+    }
+
+    @Test
+    void sharedAndPrivateMemory() throws SQLException {
+        try (Connection a = open("mem:shared"); Connection b = open("mem:shared")) {
+            a.createStatement().executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+            a.createStatement().executeUpdate("INSERT INTO t VALUES (1)");
+            assertEquals(1, count(b, "t"));
+        }
+        try (Connection a = open("mem:"); Connection b = open("mem:")) {
+            a.createStatement().executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+            try (Statement s = b.createStatement();
+                 ResultSet rs = s.executeQuery("SELECT count(*) FROM information_schema.tables WHERE table_name = 't'")) {
+                rs.next();
+                assertEquals(0, rs.getInt(1));
+            }
+        }
+    }
+
+    @Test
+    void disconnectRollsBackAndServerSurvives() throws Exception {
+        Connection a = open("disc.jdt");
+        a.setAutoCommit(false);
+        try (Statement s = a.createStatement()) {
+            s.executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+            s.executeUpdate("INSERT INTO t VALUES (1)");
+        }
+        ((RemoteEngine) ((JadeiteConnection) a).engine()).dispose(); // socket znika bez CLOSE – serwer widzi EOF
+        // serwer sprząta asynchronicznie: ponawiamy, aż pisarz będzie wolny, a tabela wycofana
+        SQLException last = null;
+        long deadline = System.currentTimeMillis() + 5_000;
+        while (System.currentTimeMillis() < deadline) {
+            try (Connection b = open("disc.jdt", ";busyTimeout=100"); Statement s = b.createStatement()) {
+                s.executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+                s.executeUpdate("INSERT INTO t VALUES (5)");
+                last = null;
+                break;
+            } catch (SQLException e) {
+                last = e;
+                Thread.sleep(50);
+            }
+        }
+        assertNull(last, "server did not roll back the disconnected transaction: " + last);
+        try (Connection b = open("disc.jdt")) {
+            assertEquals(1, count(b, "t"));
+        }
+    }
+
+    @Test
+    void pathCannotEscapeServerDirectory() throws SQLException {
+        SQLException relative = assertThrows(SQLException.class, () -> open("../evil.jdt"));
+        assertEquals("08001", relative.getSQLState());
+        assertFalse(Files.exists(dir.getParent().resolve("evil.jdt")));
+        SQLException absolute = assertThrows(SQLException.class, () -> open(dir.getParent().resolve("evil.jdt").toString()));
+        assertEquals("08001", absolute.getSQLState());
+    }
+
+    @Test
+    void protocolMismatchRejected() throws Exception {
+        try (Socket s = new Socket()) {
+            s.connect(new InetSocketAddress("127.0.0.1", server.port()));
+            OutputStream out = s.getOutputStream();
+            byte[] payload = {Engine.HANDSHAKE, 99, 0, 0, 0}; // wersja protokołu 99
+            out.write(new byte[] {(byte) payload.length, 0, 0, 0});
+            out.write(payload);
+            out.flush();
+            InputStream in = s.getInputStream();
+            byte[] head = in.readNBytes(4);
+            assertEquals(4, head.length);
+            int len = (head[0] & 0xff) | (head[1] & 0xff) << 8 | (head[2] & 0xff) << 16 | (head[3] & 0xff) << 24;
+            byte[] reply = in.readNBytes(len);
+            assertEquals(1, reply[0]); // status błędu
+            assertEquals("08001", new String(reply, 1, 5, StandardCharsets.US_ASCII));
+        }
+    }
+
+    @Test
+    void metadataAndIndexes() throws SQLException {
+        try (Connection c = open("meta.jdt"); Statement s = c.createStatement()) {
+            s.executeUpdate("CREATE TABLE t (id INT PRIMARY KEY, email TEXT)");
+            s.executeUpdate("CREATE UNIQUE INDEX t_email ON t (email)");
+            DatabaseMetaData md = c.getMetaData();
+            boolean found = false;
+            try (ResultSet rs = md.getIndexInfo(null, null, "t", false, false)) {
+                while (rs.next()) {
+                    if ("t_email".equals(rs.getString("INDEX_NAME"))) {
+                        found = true;
+                    }
+                }
+            }
+            assertTrue(found, "getIndexInfo did not report t_email");
+            try (ResultSet rs = md.getTables(null, null, "t", null)) {
+                assertTrue(rs.next());
+            }
+        }
+    }
+
+    @Test
+    void backupCheckpointLastCommit() throws SQLException {
+        try (JadeiteConnection c = (JadeiteConnection) open("app.jdt"); Statement s = c.createStatement()) {
+            s.executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+            s.executeUpdate("INSERT INTO t VALUES (1)");
+            assertTrue(c.lastCommit() > 0);
+            c.checkpoint();
+            c.backupTo(dir.resolve("copy.jdt"));
+        }
+        try (Connection copy = open("copy.jdt")) {
+            assertEquals(1, count(copy, "t"));
+        }
+    }
+
+    @Test
+    void dataSurvivesServerRestart() throws SQLException {
+        try (Connection c = open("persist.jdt"); Statement s = c.createStatement()) {
+            s.executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+            s.executeUpdate("INSERT INTO t VALUES (7)");
+        }
+        server.stop();
+        server = new JadeiteServer(0, dir);
+        server.start();
+        try (Connection c = open("persist.jdt")) {
+            assertEquals(1, count(c, "t"));
+            try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT id FROM t")) {
+                assertTrue(rs.next());
+                assertEquals(7, rs.getInt(1));
+            }
+        }
+    }
+
+    @Test
+    void isValidReflectsConnection() throws SQLException {
+        try (JadeiteConnection c = (JadeiteConnection) open("valid.jdt")) {
+            assertTrue(c.isValid(1));
+            ((RemoteEngine) c.engine()).dispose();
+            assertFalse(c.isValid(1));
+        }
+    }
+
+    @Test
+    void arraysRoundTrip() throws SQLException {
+        try (Connection c = open("arrays.jdt"); Statement s = c.createStatement()) {
+            s.executeUpdate("CREATE TABLE t (id INT PRIMARY KEY, tags TEXT[], nums INT[])");
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO t VALUES (?, ?, ?)")) {
+                p.setInt(1, 1);
+                p.setArray(2, c.createArrayOf("text", new String[] {"a", "b"}));
+                p.setArray(3, c.createArrayOf("integer", new Integer[] {1, 2, 3}));
+                p.executeUpdate();
+            }
+            try (ResultSet rs = s.executeQuery("SELECT tags, nums FROM t WHERE id = 1")) {
+                assertTrue(rs.next());
+                assertArrayEquals(new String[] {"a", "b"}, (String[]) rs.getArray(1).getArray());
+                assertArrayEquals(new Integer[] {1, 2, 3}, (Integer[]) rs.getArray(2).getArray());
+            }
+        }
+    }
+}

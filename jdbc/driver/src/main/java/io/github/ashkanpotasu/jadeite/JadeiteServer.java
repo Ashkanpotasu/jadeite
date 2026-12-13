@@ -1,0 +1,385 @@
+package io.github.ashkanpotasu.jadeite;
+
+import static io.github.ashkanpotasu.jadeite.Engine.BACKUP;
+import static io.github.ashkanpotasu.jadeite.Engine.CHANGE_PASSWORD;
+import static io.github.ashkanpotasu.jadeite.Engine.CHECKPOINT;
+import static io.github.ashkanpotasu.jadeite.Engine.CLOSE;
+import static io.github.ashkanpotasu.jadeite.Engine.COMMIT;
+import static io.github.ashkanpotasu.jadeite.Engine.CURSOR_CLOSE;
+import static io.github.ashkanpotasu.jadeite.Engine.EXECUTE;
+import static io.github.ashkanpotasu.jadeite.Engine.FETCH;
+import static io.github.ashkanpotasu.jadeite.Engine.HANDSHAKE;
+import static io.github.ashkanpotasu.jadeite.Engine.INDEXES;
+import static io.github.ashkanpotasu.jadeite.Engine.LAST_COMMIT;
+import static io.github.ashkanpotasu.jadeite.Engine.OPEN;
+import static io.github.ashkanpotasu.jadeite.Engine.PING;
+import static io.github.ashkanpotasu.jadeite.Engine.ROLLBACK;
+import static io.github.ashkanpotasu.jadeite.Engine.SET;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.SQLException;
+import java.sql.SQLNonTransientConnectionException;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Serwer Jadeite (tryb serwerowy): przyjmuje połączenia TCP od sterownika JDBC
+ * ({@code jdbc:jadeite:tcp://host:port/ścieżka}) i wykonuje wywołania {@link Engine} na bibliotece natywnej.
+ * Protokół to ramki {@code [długość u32][rodzaj u8][treść]} z odpowiedziami w postaci buforów biblioteki
+ * natywnej ({@code [status][treść]}, kodowanie {@link Wire}) – ten sam format co FFM w trybie wbudowanym.
+ *
+ * <p>Uruchomienie z JAR-a sterownika (Java 22+):
+ * <pre>java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteServer --dir ./data --port 9137</pre>
+ *
+ * <p>Serwer słucha tylko na pętli zwrotnej (127.0.0.1). Ścieżki baz są względem katalogu {@code --dir}
+ * i nie mogą z niego wychodzić; {@code mem:nazwa} działa jak w trybie wbudowanym, tylko w procesie serwera
+ * (połączenia z tą samą nazwą widzą jedną bazę). Jeden socket = jedno połączenie JDBC = jeden uchwyt silnika;
+ * po rozłączeniu klienta serwer zamyka jego uchwyty (trwająca transakcja jest wycofywana). Wątki połączeń
+ * są wątkami platformy, bo wywołania FFM i tak przypinają wątek nośny.
+ */
+public final class JadeiteServer implements AutoCloseable {
+    /** Domyślny port (H2 ma 9092, PostgreSQL 5432). */
+    public static final int DEFAULT_PORT = 9137;
+    private static final int MAX_FRAME = Integer.MAX_VALUE - 8;
+
+    private final int port;
+    private final Path baseDir;
+    private final Set<Handler> handlers = ConcurrentHashMap.newKeySet();
+    private ServerSocket serverSocket;
+    private Thread acceptThread;
+    private volatile boolean running;
+
+    public JadeiteServer(int port, Path baseDir) {
+        this.port = port;
+        this.baseDir = baseDir.toAbsolutePath().normalize();
+    }
+
+    /** Zaczyna nasłuch; {@code port} 0 = port przydzielony przez system (odczytać przez {@link #port()}). */
+    public synchronized void start() throws SQLException {
+        if (running) {
+            throw new SQLException("the server is already running", "55000");
+        }
+        try {
+            Files.createDirectories(baseDir);
+            serverSocket = new ServerSocket();
+            serverSocket.setReuseAddress(true);
+            serverSocket.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), port));
+        } catch (IOException e) {
+            throw new SQLNonTransientConnectionException("cannot start the Jadeite server: " + e, "08001", e);
+        }
+        running = true;
+        acceptThread = new Thread(this::acceptLoop, "jadeite-server-" + port());
+        acceptThread.start();
+    }
+
+    /** Zatrzymuje serwer: zamyka nasłuch i połączenia klientów, czeka na sprzątanie uchwytów. */
+    public synchronized void stop() throws SQLException {
+        if (!running) {
+            return;
+        }
+        running = false;
+        try {
+            serverSocket.close();
+        } catch (IOException ignored) {
+            // zamykanie nasłuchu nie ma błędu, który dałoby się obsłużyć
+        }
+        List<Handler> open = List.copyOf(handlers);
+        for (Handler h : open) {
+            try {
+                h.socket.close();
+            } catch (IOException ignored) {
+                // jak wyżej
+            }
+        }
+        try {
+            acceptThread.join(5_000);
+            for (Handler h : open) {
+                h.thread.join(5_000);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** Port nasłuchu (przy {@code port} 0 – przydzielony przez system). */
+    public int port() {
+        return serverSocket == null ? port : serverSocket.getLocalPort();
+    }
+
+    @Override
+    public void close() throws SQLException {
+        stop();
+    }
+
+    public static void main(String[] args) throws SQLException {
+        int port = DEFAULT_PORT;
+        Path dir = Path.of(".");
+        try {
+            for (int i = 0; i < args.length; i++) {
+                switch (args[i]) {
+                    case "--port" -> port = Integer.parseInt(args[++i]);
+                    case "--dir" -> dir = Path.of(args[++i]);
+                    default -> throw new IllegalArgumentException("unknown option " + args[i]);
+                }
+            }
+        } catch (RuntimeException e) {
+            System.err.println("usage: JadeiteServer [--port <n>] [--dir <directory>]");
+            System.exit(1);
+        }
+        JadeiteServer server = new JadeiteServer(port, dir);
+        server.start();
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            try {
+                server.stop();
+            } catch (SQLException ignored) {
+                // sprzątanie przy zamykaniu JVM nie ma komu zgłosić błędu
+            }
+        }));
+        System.out.println("Jadeite server listening on 127.0.0.1:" + server.port() + ", databases in " + server.baseDir);
+        // wątek nasłuchu nie jest demonem, więc JVM zostaje przy życiu po powrocie z main
+    }
+
+    private void acceptLoop() {
+        while (running) {
+            try {
+                Socket socket = serverSocket.accept();
+                Handler h = new Handler(socket);
+                handlers.add(h);
+                h.thread.start();
+            } catch (IOException e) {
+                return; // nasłuch zamknięty przez stop() albo błąd accept – kończymy
+            }
+        }
+    }
+
+    /** Ścieżka z adresu ograniczona do katalogu serwera; {@code mem:} przechodzi bez zmian (rejestr serwera). */
+    private String resolve(String path) throws SQLException {
+        if (path.startsWith("mem:")) {
+            return path;
+        }
+        Path p = baseDir.resolve(path).normalize();
+        if (!p.startsWith(baseDir)) {
+            throw new SQLNonTransientConnectionException("the database path escapes the server directory: " + path, "08001");
+        }
+        return p.toString();
+    }
+
+    /** Jedno połączenie klienta: wątek czytający ramki i wołający silnik; sprzątanie po EOF/błędzie. */
+    private final class Handler implements Runnable {
+        final Socket socket;
+        final Thread thread;
+        private final InputStream in;
+        private final OutputStream out;
+        private long conn; // 0 = jeszcze nie otwarto
+        private final Set<Long> cursors = new HashSet<>();
+
+        Handler(Socket socket) throws IOException {
+            this.socket = socket;
+            socket.setTcpNoDelay(true);
+            in = new BufferedInputStream(socket.getInputStream());
+            out = new BufferedOutputStream(socket.getOutputStream());
+            thread = new Thread(this, "jadeite-connection");
+            thread.setDaemon(true);
+        }
+
+        @Override
+        public void run() {
+            try {
+                if (!handshake()) {
+                    return;
+                }
+                while (true) {
+                    byte[] frame = readFrame();
+                    if (frame == null) {
+                        return; // EOF – klient się rozłączył
+                    }
+                    byte[] reply;
+                    try {
+                        reply = dispatch(frame);
+                    } catch (SQLException e) {
+                        reply = new Wire.Writer().error(e).toArray(); // błąd SQL nie zrywa połączenia
+                    } catch (RuntimeException e) {
+                        // uszkodzony komunikat (np. ucięta treść) – błąd protokołu i koniec
+                        writeFrame(new Wire.Writer().error(
+                                new SQLException("invalid message from the JDBC driver: " + e, "08P01")).toArray());
+                        return;
+                    }
+                    writeFrame(reply);
+                }
+            } catch (IOException e) {
+                // rozłączenie albo błąd socketu – sprzątanie w finally
+            } finally {
+                cleanup();
+            }
+        }
+
+        private boolean handshake() throws IOException {
+            byte[] frame = readFrame();
+            if (frame == null) {
+                return false;
+            }
+            SQLException error = null;
+            try {
+                Wire.Reader r = new Wire.Reader(frame);
+                if (r.readByte() != HANDSHAKE) {
+                    throw new SQLException("expected a handshake message", "08P01");
+                }
+                int version = r.readInt();
+                if (version != Engine.PROTOCOL) {
+                    throw new SQLException("Jadeite server speaks protocol " + Engine.PROTOCOL + ", the driver expects "
+                            + version + " (the driver and the server come from different versions)", "08001");
+                }
+            } catch (SQLException e) {
+                error = e;
+            } catch (RuntimeException e) {
+                error = new SQLException("invalid handshake message", "08P01");
+            }
+            writeFrame(error == null ? new Wire.Writer().u8(0).toArray() : new Wire.Writer().error(error).toArray());
+            return error == null;
+        }
+
+        private byte[] dispatch(byte[] frame) throws SQLException {
+            Wire.Reader r = new Wire.Reader(frame);
+            int type = r.readByte();
+            Wire.Writer w = new Wire.Writer().u8(0);
+            switch (type) {
+                case OPEN -> {
+                    if (conn != 0) {
+                        throw new SQLException("the connection is already opened", "08P01");
+                    }
+                    String path = r.readString();
+                    byte[] settings = r.readBytes();
+                    conn = Native.open(resolve(path), settings);
+                    w.u64(conn);
+                }
+                case CLOSE -> {
+                    Native.close(conn);
+                    conn = 0;
+                }
+                case EXECUTE -> {
+                    long c = r.readLong();
+                    String sql = r.readString();
+                    byte[] params = r.readBytes();
+                    int fetch = r.readInt();
+                    int flags = r.readInt();
+                    Wire.Reader res = Native.execute(c, sql, params, fetch, flags);
+                    int kind = res.readByte();
+                    w.u8(kind);
+                    if (kind == 1) {
+                        long cursor = res.readLong();
+                        if (cursor != 0) {
+                            cursors.add(cursor); // sprzątanie po rozłączeniu; zamknięte wcześniej uchwyty to no-op
+                        }
+                        w.u64(cursor);
+                    }
+                    w.raw(res.rest());
+                }
+                case FETCH -> {
+                    long cursor = r.readLong();
+                    int fetch = r.readInt();
+                    w.raw(Native.fetch(cursor, fetch).rest());
+                }
+                case CURSOR_CLOSE -> {
+                    long cursor = r.readLong();
+                    Native.closeCursor(cursor);
+                    cursors.remove(cursor);
+                }
+                case COMMIT -> Native.commit(r.readLong());
+                case ROLLBACK -> Native.rollback(r.readLong());
+                case SET -> {
+                    long c = r.readLong();
+                    int what = r.readInt();
+                    int value = r.readInt();
+                    Native.set(c, what, value);
+                }
+                case BACKUP -> {
+                    long c = r.readLong();
+                    String path = r.readString();
+                    int mode = r.readInt();
+                    String password = r.readOptString();
+                    Native.backup(c, path, mode, password);
+                }
+                case CHANGE_PASSWORD -> {
+                    long c = r.readLong();
+                    String password = r.readString();
+                    Native.changePassword(c, password);
+                }
+                case CHECKPOINT -> Native.checkpoint(r.readLong());
+                case LAST_COMMIT -> w.u64(Native.lastCommit(r.readLong()));
+                case INDEXES -> w.raw(Native.indexesRaw(r.readLong()).rest());
+                case PING -> { }
+                default -> throw new IllegalStateException("unknown message type " + type);
+            }
+            return w.toArray();
+        }
+
+        /** Ramka albo {@code null} przy EOF; ucięta ramka albo zła długość to błąd sieci. */
+        private byte[] readFrame() throws IOException {
+            byte[] head = in.readNBytes(4);
+            if (head.length == 0) {
+                return null;
+            }
+            if (head.length != 4) {
+                throw new IOException("truncated frame length");
+            }
+            int len = le(head);
+            if (len < 1 || len > MAX_FRAME) {
+                throw new IOException("invalid frame length " + len);
+            }
+            byte[] frame = in.readNBytes(len);
+            if (frame.length != len) {
+                throw new IOException("truncated frame");
+            }
+            return frame;
+        }
+
+        private void writeFrame(byte[] body) throws IOException {
+            out.write(le(body.length));
+            out.write(body);
+            out.flush();
+        }
+
+        private void cleanup() {
+            for (long cursor : cursors) {
+                try {
+                    Native.closeCursor(cursor);
+                } catch (SQLException ignored) {
+                    // sprzątanie nie zgłasza błędów
+                }
+            }
+            if (conn != 0) {
+                try {
+                    Native.close(conn); // trwająca transakcja jest wycofywana
+                } catch (SQLException ignored) {
+                    // jak wyżej
+                }
+            }
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+                // jak wyżej
+            }
+            handlers.remove(this);
+        }
+    }
+
+    private static byte[] le(int v) {
+        return new byte[] {(byte) v, (byte) (v >>> 8), (byte) (v >>> 16), (byte) (v >>> 24)};
+    }
+
+    private static int le(byte[] b) {
+        return (b[0] & 0xff) | (b[1] & 0xff) << 8 | (b[2] & 0xff) << 16 | (b[3] & 0xff) << 24;
+    }
+}

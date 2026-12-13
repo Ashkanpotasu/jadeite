@@ -10,8 +10,15 @@ import java.util.List;
  * ten sam co bufory biblioteki natywnej, więc kodowanie wartości i błędów jest wspólne dla obu trybów.
  */
 interface Engine {
+    /** Wersja protokołu – musi być równa {@code PROTOCOL} w {@code ffi/src/lib.rs} (FFM i TCP). */
+    int PROTOCOL = 11;
+
     /** Flaga {@link #execute}: zapytanie {@code DatabaseMetaData} (widoki zmaterializowane w {@code information_schema}). */
     int CATALOG = 1;
+
+    // Rodzaje komunikatów TCP (klient → serwer); odpowiedź ma postać bufora biblioteki natywnej: [status][treść].
+    int HANDSHAKE = 0, OPEN = 1, CLOSE = 2, EXECUTE = 3, FETCH = 4, CURSOR_CLOSE = 5, COMMIT = 6, ROLLBACK = 7,
+            SET = 8, BACKUP = 9, CHANGE_PASSWORD = 10, CHECKPOINT = 11, LAST_COMMIT = 12, INDEXES = 13, PING = 14;
 
     long open(String path, byte[] settings) throws SQLException;
 
@@ -49,6 +56,9 @@ interface Engine {
 
     /** Czyszczenie archiwum WAL; zwraca liczbę usuniętych segmentów. */
     long pruneArchive(byte[] request) throws SQLException;
+
+    /** Sprawdzenie, że połączenie żyje ({@code Connection.isValid}); silnik lokalny zawsze odpowiada {@code true}. */
+    boolean ping(long conn);
 
     /** Opis indeksu z {@code jd_indexes}; część klucza to nazwa kolumny albo tekst wyrażenia. */
     record Index(String table, String name, boolean unique, boolean primary, String predicate, List<String> parts) {}

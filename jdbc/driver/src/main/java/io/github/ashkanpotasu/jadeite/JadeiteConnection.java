@@ -383,7 +383,7 @@ public final class JadeiteConnection implements Connection {
         if (timeout < 0) {
             throw new SQLException("timeout is negative", "HY092");
         }
-        return !closed; // baza wbudowana: otwarte połączenie zawsze działa
+        return !closed && engine.ping(handle); // wbudowana: zawsze true; zdalna: pyta serwer
     }
 
     // ---- reszta Connection ----

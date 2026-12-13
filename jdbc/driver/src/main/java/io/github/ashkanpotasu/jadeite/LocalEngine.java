@@ -83,4 +83,9 @@ final class LocalEngine implements Engine {
     public long pruneArchive(byte[] request) throws SQLException {
         return Native.pruneArchive(request);
     }
+
+    @Override
+    public boolean ping(long conn) {
+        return true; // baza wbudowana: otwarte połączenie zawsze działa
+    }
 }

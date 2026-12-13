@@ -194,6 +194,26 @@ final class Wire {
             }
         }
 
+        /** Bajty bez przedrostka długości (np. SQLState w błędzie). */
+        Writer raw(byte[] b) {
+            ensure(b.length);
+            System.arraycopy(b, 0, buf, len, b.length);
+            len += b.length;
+            return this;
+        }
+
+        /**
+         * Błąd jak w buforze biblioteki natywnej: {@code [1][SQLState 5 B][treść][szczegóły][podpowiedź][pozycja]}.
+         * Wyjątek ma treść ze szczegółami i podpowiedzią już w tekście ({@link Wire#exception}), więc piszemy je
+         * jako treść z pustymi szczegółami i podpowiedzią – po odczycie po drugiej stronie tekst, SQLState
+         * i podklasa wyjątku są identyczne.
+         */
+        Writer error(SQLException e) {
+            String state = e.getSQLState() == null ? "XX000" : e.getSQLState();
+            return u8(1).raw(state.getBytes(StandardCharsets.US_ASCII))
+                    .str(String.valueOf(e.getMessage())).optStr(null).optStr(null).u32(0);
+        }
+
         int size() {
             return len;
         }
@@ -421,6 +441,13 @@ final class Wire {
                 return null;
             }
             return readString();
+        }
+
+        /** Pozostałe bajty bufora (od bieżącej pozycji) – np. do przekazania odpowiedzi dalej przez socket. */
+        byte[] rest() {
+            byte[] out = new byte[b.remaining()];
+            b.get(out);
+            return out;
         }
     }
 

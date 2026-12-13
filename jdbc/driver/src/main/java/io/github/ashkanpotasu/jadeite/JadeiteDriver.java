@@ -39,6 +39,10 @@ import java.util.logging.Logger;
  *
  * <p>Wszystkie połączenia do jednego pliku w tym procesie dzielą jedną otwartą bazę; ustawienia poza
  * hasłem bierze pierwsze połączenie. Plik zamyka się, gdy zamknie się ostatnie połączenie.
+ *
+ * <p>Tryb serwerowy: {@code jdbc:jadeite:tcp://host:port/ścieżka} łączy się z {@link JadeiteServer}
+ * (domyślny port {@value JadeiteServer#DEFAULT_PORT}); ścieżka jest względem katalogu serwera,
+ * {@code mem:} działa jak w trybie wbudowanym, tylko w procesie serwera.
  */
 public final class JadeiteDriver implements Driver {
     static final String PREFIX = "jdbc:jadeite:";
@@ -103,14 +107,69 @@ public final class JadeiteDriver implements Driver {
         for (Map.Entry<String, String> e : settings.entrySet()) {
             w.str(e.getKey()).str(e.getValue());
         }
+        byte[] encoded = w.toArray();
+        if (path.regionMatches(true, 0, "tcp://", 0, 6)) {
+            return connectTcp(path, encoded);
+        }
         long handle;
         Engine engine = LocalEngine.INSTANCE;
         try {
-            handle = engine.open(path, w.toArray());
+            handle = engine.open(path, encoded);
         } catch (IllegalStateException | ExceptionInInitializerError | NoClassDefFoundError | UnsatisfiedLinkError e) {
             throw new SQLNonTransientConnectionException("cannot load the Jadeite native library: " + e, "08001", e);
         }
         return new JadeiteConnection(engine, handle, PREFIX + path);
+    }
+
+    /** Adres {@code jdbc:jadeite:tcp://host:port/ścieżka} – połączenie z {@link JadeiteServer}; ścieżka względem katalogu serwera. */
+    private static Connection connectTcp(String path, byte[] settings) throws SQLException {
+        String rest = path.substring("tcp://".length());
+        int slash = rest.indexOf('/');
+        String authority = slash < 0 ? rest : rest.substring(0, slash);
+        String dbPath = slash < 0 ? "" : rest.substring(slash + 1);
+        if (dbPath.isEmpty()) {
+            throw new SQLNonTransientConnectionException(
+                    "the JDBC URL has no database path (expected jdbc:jadeite:tcp://host:port/<path>)", "08001");
+        }
+        String host;
+        int port;
+        if (authority.startsWith("[")) { // IPv6, np. [::1]:9137
+            int close = authority.indexOf(']');
+            String after = close < 0 ? null : authority.substring(close + 1);
+            if (close < 0 || (!after.isEmpty() && !after.startsWith(":"))) {
+                throw new SQLNonTransientConnectionException("invalid server address in the JDBC URL: " + authority, "08001");
+            }
+            host = authority.substring(1, close);
+            port = after.isEmpty() ? JadeiteServer.DEFAULT_PORT : parsePort(after.substring(1));
+        } else {
+            int colon = authority.lastIndexOf(':');
+            host = colon < 0 ? authority : authority.substring(0, colon);
+            port = colon < 0 ? JadeiteServer.DEFAULT_PORT : parsePort(authority.substring(colon + 1));
+        }
+        if (host.isEmpty()) {
+            throw new SQLNonTransientConnectionException("the JDBC URL has no server host", "08001");
+        }
+        RemoteEngine engine = new RemoteEngine(host, port);
+        long handle;
+        try {
+            handle = engine.open(dbPath, settings);
+        } catch (SQLException | RuntimeException e) {
+            engine.dispose();
+            throw e;
+        }
+        return new JadeiteConnection(engine, handle, PREFIX + path);
+    }
+
+    private static int parsePort(String s) throws SQLException {
+        try {
+            int port = Integer.parseInt(s);
+            if (port < 1 || port > 65535) {
+                throw new NumberFormatException();
+            }
+            return port;
+        } catch (RuntimeException e) {
+            throw new SQLNonTransientConnectionException("invalid port in the JDBC URL: " + s, "08001");
+        }
     }
 
     /**

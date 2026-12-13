@@ -30,9 +30,6 @@ import java.util.Locale;
  */
 @SuppressWarnings("restricted") // FFM: ładowanie biblioteki i wywołania natywne – cel tej klasy
 final class Native {
-    /** Wersja protokołu – musi być równa {@code PROTOCOL} w {@code ffi/src/lib.rs}. */
-    static final int PROTOCOL = 11;
-
     private static final ValueLayout.OfLong U64 = ValueLayout.JAVA_LONG;
     private static final ValueLayout.OfLong SIZE = ValueLayout.JAVA_LONG; // size_t na 64-bitowych systemach
     private static final ValueLayout.OfInt U32 = ValueLayout.JAVA_INT;
@@ -66,9 +63,9 @@ final class Native {
         } catch (Throwable e) {
             throw new IllegalStateException(e);
         }
-        if (version != PROTOCOL) {
+        if (version != Engine.PROTOCOL) {
             throw new IllegalStateException("Jadeite native library speaks protocol " + version + ", the driver expects "
-                    + PROTOCOL + " (the JAR and the native library come from different versions)");
+                    + Engine.PROTOCOL + " (the JAR and the native library come from different versions)");
         }
         FREE = linker.downcallHandle(find(lib, "jd_free"), FunctionDescriptor.ofVoid(PTR, SIZE));
         OPEN = handle(linker, lib, "jd_open", PTR, SIZE, PTR, SIZE);
@@ -277,16 +274,19 @@ final class Native {
 
     /** Indeksy wszystkich tabel widziane przez połączenie (z jego niezatwierdzonymi zmianami). */
     static List<Engine.Index> indexes(long conn) throws SQLException {
-        Wire.Reader r;
+        return Engine.readIndexes(indexesRaw(conn));
+    }
+
+    /** Surowa odpowiedź {@code jd_indexes} – dla serwera, który przekazuje ją dalej bez parsowania. */
+    static Wire.Reader indexesRaw(long conn) throws SQLException {
         try (Arena a = Arena.ofConfined()) {
             MemorySegment len = a.allocate(SIZE);
-            r = reply((MemorySegment) INDEXES.invokeExact(conn, len), len);
+            return reply((MemorySegment) INDEXES.invokeExact(conn, len), len);
         } catch (SQLException | RuntimeException | Error e) {
             throw e;
         } catch (Throwable e) {
             throw new IllegalStateException(e);
         }
-        return Engine.readIndexes(r);
     }
 
     private static void simple(MethodHandle h, long conn) throws SQLException {

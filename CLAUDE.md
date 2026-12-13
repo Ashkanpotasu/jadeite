@@ -20,8 +20,9 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan: brak przerwanej pracy. Wersja 0.3.0 opublikowana w Maven Central 13 grudnia 2026; dokumentacja po wydaniu zaktualizowana,
-w repozytorium wersja 0.4.0-SNAPSHOT (pom-y) / 0.4.0 (Cargo). Zakres 0.4.0: tryb serwerowy (punkt 14). Krok 14a gotowy i zielony;
-niezacommitowane: dokumentacja po wydaniu 0.3.0 i 14a – czekają na commity właściciela (opisy proponowane w czacie).
+w repozytorium wersja 0.4.0-SNAPSHOT (pom-y) / 0.4.0 (Cargo). Zakres 0.4.0: tryb serwerowy (punkt 14). Kroki 14a i 14b gotowe
+i zielone (65 testów JUnit); 14a zacommitowana przez właściciela, **14b czeka na commit** (opis proponowany w czacie).
+Następny krok: 14c (hasło + TLS + reguły bind).
 
 ## Cel
 
@@ -251,11 +252,16 @@ czas i awarie – jak TigerBeetle).
      Connection/Statement/ResultSet/MetaData/Driver; rekord `Index`, flaga `CATALOG` i czytanie indeksów (`readIndexes`) przeniesione
      do `Engine`, żeby implementacja zdalna nie ładowała biblioteki natywnej; zero zmiany zachowania, testy zielone
      (35 sterownika + 16 Spring Boot, 13 grudnia 2026).
-   - **14b** serwer + protokół + klient: publiczna klasa `JadeiteServer` z `main()` (flagi: port, katalog baz, hasło, bind, TLS),
-     wątek na połączenie, handshake z wersją protokołu (`PROTOCOL` jak w FFM), komunikaty dla wszystkich `jd_*` poza `restore`/`prune`,
-     URL `jdbc:jadeite:tcp://host:port/ścieżka;klucze...` (ścieżka względem katalogu serwera, ograniczona do niego; `mem:` działa
-     semantyką rejestru serwera), zdalny `Engine`, błędy sieci → 08xxx, rozłączenie → `jd_close` (rollback); testy JUnit
-     (w tym wielu klientów, MVCC, streaming, `mem:`, sprzątanie po rozłączeniu).
+   - ✅ **14b** serwer + protokół + klient (13 grudnia 2026): publiczna klasa `JadeiteServer` z `main()` (`--port`, `--dir`;
+     domyślny port 9137, nasłuch tylko 127.0.0.1, wątek platformy na połączenie – FFM przypina wątki wirtualne),
+     ramki `[długość u32][rodzaj u8][treść]`, odpowiedzi = bufory FFI `[status][treść]` przekazywane wprost
+     (`Wire.Reader.rest()`, `Wire.Writer.error()`); handshake z `Engine.PROTOCOL` (stała przeniesiona z `Native`),
+     komunikaty dla wszystkich `jd_*` poza `restore`/`prune` (zdalnie → `0A000`) oraz `PING` (`isValid` pyta serwer);
+     URL `jdbc:jadeite:tcp://host:port/ścieżka;klucze...` (IPv6 w nawiasach, port domyślny 9137, ścieżka ograniczona do katalogu
+     serwera, `mem:` = rejestr serwera); serwer śledzi kursory połączenia i sprząta po EOF (`jd_close` = rollback);
+     błędy sieci → 08006/08003, błędy SQL nie zrywają połączenia; `ServerTest` (14 testów: MVCC wielu klientów, streaming,
+     `mem:`, rollback po rozłączeniu, ucieczka ścieżki, zła wersja protokołu, backup/restart) + pełny zestaw zielony
+     (65 testów) + smoke z CLI i jshell. Hasło, TLS i `--bind` – w 14c.
    - **14c** bezpieczeństwo: hasło serwera (URL `serverPassword`, porównanie stałoczasowe; `password` zostaje hasłem szyfrowania bazy),
      TLS (`SSLContext`, keystore PKCS12/JKS podawany przy starcie; klient `tls=true` + `sslTrustStore`/`sslTrustStorePassword`),
      bind domyślnie 127.0.0.1, plaintext wolno tylko na loopback; testy (złe hasło, TLS, odrzucenie zdalnego plaintextu, wyjście ścieżką poza katalog).
@@ -333,7 +339,9 @@ czas i awarie – jak TigerBeetle).
 | `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie, własna sesja (`SET`, blok ustawień na transakcję JDBC); rejestr otwartych baz (jedno `Db` na plik albo nazwę `mem:` w procesie) |
 | `ffi/src/wire.rs` | Format wymiany z Javą: wartości, typy kolumn, błędy, ustawienia (to samo w `Wire.java`) |
 | `jdbc/…/Native.java` | Ładowanie biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`), wywołania FFM, kontrola wersji protokołu |
-| `jdbc/…/Engine.java`, `LocalEngine.java` | Szew silnika (0.4.0, 14a): interfejs `Engine` (wywołania jak `jd_*`, rekord `Index`, flaga `CATALOG`, `readIndexes`) i implementacja lokalna (FFM przez `Native`); `JadeiteConnection` dostaje `Engine` w konstruktorze, klasy JDBC wołają go przez `connection.engine()`; implementacja zdalna (TCP) dojdzie w 14b |
+| `jdbc/…/Engine.java`, `LocalEngine.java` | Szew silnika (0.4.0, 14a): interfejs `Engine` (wywołania jak `jd_*`, `PROTOCOL`, rodzaje komunikatów TCP, rekord `Index`, flaga `CATALOG`, `readIndexes`, `ping`); `LocalEngine` = FFM przez `Native`; `JadeiteConnection` dostaje `Engine` w konstruktorze, klasy JDBC wołają go przez `connection.engine()` |
+| `jdbc/…/RemoteEngine.java` | Silnik zdalny (0.4.0, 14b): klient TCP, ramki pytanie–odpowiedź szeregowane na połączenie, handshake z wersją protokołu, błędy sieci → 08006/08003, `dispose()` zamyka socket bez komunikatów |
+| `jdbc/…/JadeiteServer.java` | Serwer (0.4.0, 14b): publiczna klasa z `main()` (`--port`, `--dir`), nasłuch na 127.0.0.1, wątek na połączenie, ścieżki baz ograniczone do katalogu, śledzenie kursorów i sprzątanie po rozłączeniu (rollback); `ServerTest` = testy TCP |
 | `jdbc/…/Wire.java`, `SqlText.java` | Kodowanie parametrów i wartości, tekst jak w PostgreSQL (`getString`), wyjątki wg SQLState; `?` → `$n` (z pominięciem napisów i komentarzy, `??` = `?`) |
 | `jdbc/…/Jadeite{Driver,Connection,Statement,PreparedStatement,ResultSet,ResultSetMetaData,Array}.java` | Implementacja JDBC; publiczne tylko `JadeiteDriver` (też `restore`, `pruneArchive`), `JadeiteConnection` (kopia, hasło, checkpoint, `lastCommit`) oraz `RestoreTarget` i `RestoreResult` |
 | `jdbc/…/JadeiteDatabaseMetaData.java` | `DatabaseMetaData`: zapytania SQL do `information_schema` z kolumnami wg JDBC, nazwy typów jak `udt_name` w PostgreSQL; `getIndexInfo` z `jd_indexes` podanego jako `VALUES` |
