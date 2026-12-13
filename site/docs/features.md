@@ -56,6 +56,7 @@ SELECT tag FROM post, unnest(post.tags) tag;
   (`vector::real[]`, `halfvec::real[]`, numeric arrays to vectors).
 - Full JDBC support (`createArrayOf`, `setArray`, `getArray`, `setObject`/`getObject` with Java arrays) and Hibernate
   array mappings (`List<String>`, `String[]`, `int[]`) with Flyway and Liquibase.
+- GIN indexes (`USING gin (tags)` / `array_ops`) for `@>`, `<@`, `&&` and `=`.
 
 ### Functions
 

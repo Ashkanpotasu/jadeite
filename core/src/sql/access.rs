@@ -3,6 +3,7 @@
 
 use std::ops::Bound as Range;
 
+use super::arrayfn::ArrayFn;
 use super::ast::BinOp;
 use super::catalog::{Index, Part, Table};
 use super::codec::{index_target, push_key, push_nullable};
@@ -232,7 +233,7 @@ fn candidates(table: &Table, parts: &[&Bound], ranges: bool, cx: Subqueries) -> 
     Ok(out)
 }
 
-/// Indeksy GIN pomocne dla warunku: `@@`, `@>`, `<@`, `?`, `?|`, `?&` ze stałą po drugiej stronie.
+/// Indeksy GIN pomocne dla warunku: `@@`, `@>`, `<@`, `?`, `?|`, `?&`, `&&`, `=` ze stałą po drugiej stronie.
 /// Plany z kilku członów WHERE dla jednego indeksu łączy AND.
 fn gin_candidates(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
@@ -264,11 +265,11 @@ fn gin_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<P
         })
     };
     Ok(match p {
-        Bound::Ts(c) if c.f == TsFn::Match && is_part(part, &c.args[0]) => match constant(&c.args[1])? {
+        Bound::Ts(c) if ops == Ops::TsVector && c.f == TsFn::Match && is_part(part, &c.args[0]) => match constant(&c.args[1])? {
             Some(Value::TsQuery(q)) => Some(gin::tsquery(&q)),
             _ => None,
         },
-        Bound::Json(c) => {
+        Bound::Json(c) if matches!(ops, Ops::Jsonb | Ops::JsonbPath) => {
             let (doc, other) = match c.op {
                 JsonOp::Contains | JsonOp::Exists | JsonOp::ExistsAny | JsonOp::ExistsAll => (c.args.first(), c.args.get(1)),
                 JsonOp::ContainedBy => (c.args.get(1), c.args.first()),
@@ -293,6 +294,62 @@ fn gin_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<P
                     Some(gin::exists_list(ops, &keys, true))
                 }
                 _ => None,
+            }
+        }
+        Bound::Array(c) if ops == Ops::Array => match c.f {
+            ArrayFn::Contains { flip } => {
+                // `left @> right` (flip = false) albo `left <@ right` (flip = true)
+                let (a, b) = (&c.args[0], &c.args[1]);
+                if is_part(part, a) {
+                    match constant(b)? {
+                        Some(Value::Array(arr)) => Some(if flip { gin::array_contained_by(&arr) } else { gin::array_contains(&arr) }),
+                        Some(Value::Null) => Some(Plan::Empty),
+                        _ => None,
+                    }
+                } else if is_part(part, b) {
+                    match constant(a)? {
+                        Some(Value::Array(arr)) => Some(if flip { gin::array_contains(&arr) } else { gin::array_contained_by(&arr) }),
+                        Some(Value::Null) => Some(Plan::Empty),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            ArrayFn::Overlaps => {
+                let other = if is_part(part, &c.args[0]) {
+                    Some(&c.args[1])
+                } else if is_part(part, &c.args[1]) {
+                    Some(&c.args[0])
+                } else {
+                    None
+                };
+                match other {
+                    Some(e) => match constant(e)? {
+                        Some(Value::Array(arr)) => Some(gin::array_overlaps(&arr)),
+                        Some(Value::Null) => Some(Plan::Empty),
+                        _ => None,
+                    },
+                    None => None,
+                }
+            }
+            _ => None,
+        },
+        Bound::Compare(BinOp::Eq, l, r) if ops == Ops::Array => {
+            let other = if is_part(part, l) {
+                Some(r.as_ref())
+            } else if is_part(part, r) {
+                Some(l.as_ref())
+            } else {
+                None
+            };
+            match other {
+                Some(e) => match constant(e)? {
+                    Some(Value::Array(arr)) => Some(gin::array_eq(&arr)),
+                    Some(Value::Null) => Some(Plan::Empty),
+                    _ => None,
+                },
+                None => None,
             }
         }
         _ => None,

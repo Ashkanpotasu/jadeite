@@ -121,6 +121,12 @@ const COLS: &[Col] = &[
         values: &["NULL", "'{\"k\": \"a\"}'", "'{\"k\": \"b\"}'", "'{\"k\": 1}'", "'{\"k\": 1.0}'", "'{\"k\": null}'", "'{}'", "'[1, 2]'", "'\"k\"'", "'{\"k\": \"A\"}'", "'null'"],
         consts: &["'{\"k\": \"a\"}'", "'{\"k\": 1}'", "'{\"k\": 1.00}'", "'{}'", "'[1, 2]'", "'\"k\"'", "'null'", "NULL", "'[]'"],
     },
+    Col {
+        name: "ar",
+        ty: "INT[]",
+        values: &["NULL", "'{}'", "'{1}'", "'{1,2}'", "'{2,3}'", "'{1,NULL}'", "'{NULL}'", "'{{1,2},{3,4}}'", "'[0:1]={1,2}'", "'{3,1}'"],
+        consts: &["'{}'::int[]", "'{1}'::int[]", "'{1,2}'::int[]", "'{2,3}'::int[]", "'{1,NULL}'::int[]", "'{NULL}'::int[]", "'[0:1]={1,2}'::int[]", "NULL::int[]"],
+    },
 ];
 
 const INDEXES: &[&str] = &[
@@ -146,6 +152,7 @@ const INDEXES: &[&str] = &[
     "CREATE INDEX ON {T} (s) WHERE s IS NOT NULL",
     "CREATE INDEX ON {T} (n) WHERE u",
     "CREATE INDEX ON {T} USING gin (j)",
+    "CREATE INDEX ON {T} USING gin (ar)",
 ];
 
 
@@ -161,9 +168,19 @@ fn atom(rng: &mut Rng, q: &str) -> String {
         let e = e.replace("s)", &format!("{q}s)")).replace("j-", &format!("{q}j-")).replace("a::", &format!("{q}a::"));
         return format!("{e} {} {k}", rng.pick(&["=", "<", ">=", "<>"]));
     }
-    if rng.below(12) == 0 {
-        let ops = ["j @> '{\"k\": \"a\"}'", "j ? 'k'", "j @> '{\"k\": 1}'", "j ?| '{k,x}'", "j @> '[1]'", "j <@ '{\"k\": \"a\", \"x\": 1}'"];
-        return format!("{q}{}", rng.pick(&ops));
+    if rng.below(10) == 0 {
+        let ops = [
+            "j @> '{\"k\": \"a\"}'", "j ? 'k'", "j @> '{\"k\": 1}'", "j ?| '{k,x}'", "j @> '[1]'", "j <@ '{\"k\": \"a\", \"x\": 1}'",
+            "ar @> '{1}'", "ar @> '{1,2}'", "ar @> '{}'", "ar @> '{1,NULL}'",
+            "ar <@ '{1,2,3}'", "ar <@ '{}'", "ar && '{2,3}'", "ar && '{}'",
+            "ar = '{1,2}'", "ar = '{}'", "ar = '{NULL}'", "'{1,2,3}'::int[] @> ar", "'{1}'::int[] <@ ar",
+        ];
+        let expr = rng.pick(&ops);
+        return if expr.starts_with('\'') {
+            expr.replace(" ar", &format!(" {q}ar"))
+        } else {
+            format!("{q}{expr}")
+        };
     }
     let c = &COLS[rng.below(COLS.len())];
     let name = format!("{q}{}", c.name);

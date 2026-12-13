@@ -298,7 +298,7 @@ impl Table {
             }
             let ty = ix.part_type(self, 0);
             if let Some(ops) = ix.gin
-                && ty != ops.data_type()
+                && !ops.accepts(ty)
             {
                 return Err(sql_err("42804", format!("operator class \"{}\" does not accept data type {ty}", ops.name())));
             }

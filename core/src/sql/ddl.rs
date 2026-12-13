@@ -899,7 +899,7 @@ fn index_ops(gin: bool, ty: DataType, opclass: Option<&Name>, pos: usize) -> Res
             let msg = format!("operator class \"{}\" does not exist for access method \"gin\"", n.text);
             Err(sql_err_at("42704", msg, n.pos))
         }
-        Some(ops) if ops.data_type() != ty => {
+        Some(ops) if !ops.accepts(ty) => {
             Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {ty}", n.text), n.pos))
         }
         Some(ops) => Ok(Some(ops)),

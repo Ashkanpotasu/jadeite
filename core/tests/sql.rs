@@ -5426,3 +5426,143 @@ fn arrays_in_json_fts_and_vectors() {
     }
     db.check_integrity().unwrap();
 }
+
+#[test]
+fn gin_array_ops() {
+    use jadeite::Array;
+    let mut db = TempDb::new();
+    let long = "x".repeat(1200);
+    {
+        db.execute("CREATE TABLE plain (id INT PRIMARY KEY, tags TEXT[], nums NUMERIC[], ch CHAR(4)[], body TEXT)", &[]).unwrap();
+        db.execute("CREATE TABLE indexed (id INT PRIMARY KEY, tags TEXT[], nums NUMERIC[], ch CHAR(4)[], body TEXT)", &[]).unwrap();
+        // ~150 wierszy tła, żeby planer kosztowy zawsze wybierał GIN
+        let rows: Vec<(&str, &str, &str, &str)> = vec![
+            ("ARRAY['rust','db']", "ARRAY[1.0, 2.5]", "ARRAY['ab','cd']", "alpha beta"),
+            ("ARRAY['rust','sql',NULL]", "ARRAY[1.00, 3]", "ARRAY['ab  ']", "beta gamma"),
+            ("ARRAY['java','jdbc']", "ARRAY[2.50, 4]", "ARRAY['ef']", "gamma delta"),
+            ("'{}'::text[]", "'{}'::numeric[]", "'{}'::char(4)[]", "empty"),
+            ("ARRAY[NULL]::text[]", "ARRAY[NULL]::numeric[]", "ARRAY[NULL]::char(4)[]", "onlynull"),
+            ("NULL", "NULL", "NULL", "allnull"),
+            ("'[0:1]={rust,go}'::text[]", "ARRAY[10, 20]", "ARRAY['xy']", "custom"),
+            ("ARRAY[['a','b'],['c','d']]", "ARRAY[[1,2],[3,4]]", "ARRAY['ab','xy']", "matrix"),
+        ];
+        for (i, (t, n, c, b)) in rows.iter().enumerate() {
+            let id = i + 1;
+            for tbl in ["plain", "indexed"] {
+                db.execute(&format!("INSERT INTO {tbl} VALUES ({id}, {t}, {n}, {c}, '{b}')"), &[]).unwrap();
+            }
+        }
+        // długi element (> 512 B) – term ma stałe 9 B, więc mieści się w kluczu B+drzewa
+        for tbl in ["plain", "indexed"] {
+            db.execute(
+                &format!("INSERT INTO {tbl} VALUES (9, $1, ARRAY[99], ARRAY['zz'], 'long')"),
+                &[Value::from(Array::new(DataType::Text, vec![Value::Text(long.clone()), Value::Text("needle".into())]))],
+            )
+            .unwrap();
+            db.execute(
+                &format!("INSERT INTO {tbl} SELECT i, ARRAY['filler' || i], ARRAY[i::numeric], ARRAY['f'], 'filler' FROM generate_series(10, 160) i"),
+                &[],
+            )
+            .unwrap();
+        }
+        db.execute("CREATE INDEX ix_tags ON indexed USING gin (tags)", &[]).unwrap();
+        db.execute("CREATE INDEX ix_nums ON indexed USING gin (nums array_ops)", &[]).unwrap();
+        db.execute("CREATE INDEX ix_ch ON indexed USING gin (ch)", &[]).unwrap();
+        db.execute("CREATE INDEX ix_words ON indexed USING gin ((string_to_array(body, ' '))) WHERE id < 50", &[]).unwrap();
+
+        let ix = db.indexes().unwrap();
+        assert!(ix.iter().any(|i| i.name == "ix_tags" && i.method == IndexMethod::Gin { opclass: "array_ops".into() }));
+
+        let explain = |sql: &str, params: &[Value]| -> String {
+            db.query(&format!("EXPLAIN {sql}"), params)
+                .unwrap()
+                .map(|r| r.unwrap()[0].to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        // planer wybiera GIN dla @>, <@, &&, = (także w odwrotnej kolejności i dla wyrażeń/częściowego)
+        for q in [
+            "SELECT id FROM indexed WHERE tags @> ARRAY['rust']",
+            "SELECT id FROM indexed WHERE tags <@ ARRAY['rust','db']",
+            "SELECT id FROM indexed WHERE tags && ARRAY['rust','jdbc']",
+            "SELECT id FROM indexed WHERE tags = ARRAY['rust','db']",
+            "SELECT id FROM indexed WHERE tags = '{}'::text[]",
+            "SELECT id FROM indexed WHERE ARRAY['rust','db'] @> tags",
+            "SELECT id FROM indexed WHERE ARRAY['rust'] <@ tags",
+            "SELECT id FROM indexed WHERE nums @> ARRAY[1.00]",
+            "SELECT id FROM indexed WHERE ch @> ARRAY['ab'::char(4)]",
+            "SELECT id FROM indexed WHERE string_to_array(body, ' ') @> ARRAY['beta'] AND id < 50",
+        ] {
+            let plan = explain(q, &[]);
+            assert!(plan.contains("Bitmap Index Scan"), "{q}\n{plan}");
+        }
+        let p_long = Value::from(Array::new(DataType::Text, vec![Value::Text(long.clone())]));
+        assert!(explain("SELECT id FROM indexed WHERE tags @> $1", std::slice::from_ref(&p_long)).contains("ix_tags"));
+
+        // porównanie z tabelą bez indeksów dla każdego operatora i przypadków brzegowych
+        for cond in [
+            "tags @> ARRAY['rust']",
+            "tags @> ARRAY['rust','db']",
+            "tags @> ARRAY['rust',NULL]",
+            "tags @> '{}'::text[]",
+            "tags @> NULL::text[]",
+            "tags <@ ARRAY['rust','db']",
+            "tags <@ ARRAY['rust','sql',NULL]",
+            "tags <@ '{}'::text[]",
+            "tags && ARRAY['rust','jdbc']",
+            "tags && ARRAY['a','needle']",
+            "tags && '{}'::text[]",
+            "tags && ARRAY[NULL]::text[]",
+            "tags = ARRAY['rust','db']",
+            "tags = '{}'::text[]",
+            "tags = ARRAY[NULL]::text[]",
+            "tags = '[0:1]={rust,go}'::text[]",
+            "tags = ARRAY[['a','b'],['c','d']]",
+            "ARRAY['rust','db'] @> tags",
+            "ARRAY['rust'] <@ tags",
+            "ARRAY['rust','jdbc'] && tags",
+            "tags @> ARRAY['rust'] AND tags && ARRAY['db','go']",
+            "nums @> ARRAY[1.00]",
+            "nums && ARRAY[2.50, 99]",
+            "nums <@ ARRAY[1, 2.5, 3, 4]",
+            "ch @> ARRAY['ab'::char(4)]",
+            "ch @> ARRAY['ab  '::char(4)]",
+            "string_to_array(body, ' ') @> ARRAY['beta'] AND id < 50",
+        ] {
+            let got = show(&db, &format!("SELECT id FROM indexed WHERE {cond} ORDER BY id"));
+            let want = show(&db, &format!("SELECT id FROM plain WHERE {cond} ORDER BY id"));
+            assert_eq!(got, want, "WHERE {cond}");
+        }
+        let got_long: Vec<String> = db
+            .query("SELECT id FROM indexed WHERE tags @> $1 ORDER BY id", &[p_long])
+            .unwrap()
+            .map(|r| r.unwrap()[0].to_string())
+            .collect();
+        assert_eq!(got_long, vec!["9"]);
+
+        // UPDATE, DELETE, check_integrity i błędy DDL
+        db.execute("UPDATE indexed SET tags = ARRAY['rust','new'] WHERE id = 4", &[]).unwrap();
+        db.execute("UPDATE plain SET tags = ARRAY['rust','new'] WHERE id = 4", &[]).unwrap();
+        db.execute("DELETE FROM indexed WHERE id = 1", &[]).unwrap();
+        db.execute("DELETE FROM plain WHERE id = 1", &[]).unwrap();
+        assert_eq!(
+            show(&db, "SELECT id FROM indexed WHERE tags @> ARRAY['rust'] ORDER BY id"),
+            show(&db, "SELECT id FROM plain WHERE tags @> ARRAY['rust'] ORDER BY id")
+        );
+        assert_eq!(
+            show(&db, "SELECT id FROM indexed WHERE tags = '{}'::text[] ORDER BY id"),
+            show(&db, "SELECT id FROM plain WHERE tags = '{}'::text[] ORDER BY id")
+        );
+
+        db.execute("CREATE TABLE bad (id INT PRIMARY KEY, j JSON[])", &[]).unwrap();
+        assert_eq!(code(&db, "CREATE INDEX ON bad USING gin (j)"), "42704");
+        assert_eq!(code(&db, "CREATE INDEX ON bad USING gin (id array_ops)"), "42804");
+        assert_eq!(code(&db, "CREATE INDEX ON indexed USING gin (tags jsonb_ops)"), "42804");
+        assert_eq!(code(&db, "CREATE UNIQUE INDEX ON indexed USING gin (tags)"), "0A000");
+        db.check_integrity().unwrap();
+    }
+    // ponowne otwarcie z dysku: opis array_ops i wpisy GIN przeżywają restart
+    db.reopen();
+    assert_eq!(show(&db, "SELECT id FROM indexed WHERE tags @> ARRAY['rust','new']"), "4");
+    db.check_integrity().unwrap();
+}

@@ -19,7 +19,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią obu.
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść. Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan: brak przerwanej pracy (kroki 1, 2a, 2b i 3 tablic gotowe; `array.expected` z PostgreSQL 19 w repozytorium i wszystkie testy Rust + JDBC + Spring Boot przechodzą).
+Stan: brak przerwanej pracy (wszystkie 4 kroki 0.3.0 gotowe: tablice, funkcje/operatory, JSON/FTS/wektory, JDBC/Hibernate/Flyway/Liquibase oraz GIN `array_ops`).
 
 ## Cel
 
@@ -229,8 +229,10 @@ czas i awarie – jak TigerBeetle).
    tablica liczb → wektor także przy przypisaniu); ✅ krok 3 – JDBC `java.sql.Array` (`JadeiteArray`, `createArrayOf`, `setArray`,
    `getArray`, `setObject`/`getObject` z tablicami Javy, `getResultSet`, protokół 11 w `ffi/src/wire.rs` i `Wire.java`),
    `ResultSetMetaData`/`DatabaseMetaData` (`Types.ARRAY`, `_int4`, `_varchar`…), Hibernate (`String[]`, `List<String>`, `int[]`
-   + zapytania HQL `array_length`/`array_position`/`array_contains`) z testem w Spring Boot na Flyway, Liquibase i Hibernate DDL.
-   Następny: krok 4 (GIN `array_ops` dla `@>`, `<@`, `&&`, `=`).
+   + zapytania HQL `array_length`/`array_position`/`array_contains`) z testem w Spring Boot na Flyway, Liquibase i Hibernate DDL;
+   ✅ krok 4 – GIN `array_ops` (kod `4` w katalogu, term `9` = 8 B FNV-1a 64 z `codec::push_key` elementu, term `10` = pusta tablica `{}`
+   dla `<@` i `= '{}'`; `Plan::Empty` dla niemożliwych warunków jak `@> ARRAY[NULL]` czy `&& '{}'`; obsługuje `@>`, `<@`, `&&`, `=`
+   w obu kierunkach oraz indeksy na wyrażeniach i częściowe). Wszystkie 4 kroki 0.3.0 gotowe.
 
 ## Stan obecny (fazy 1–8, 9a–9e; wydania 0.1.0 i 0.2.0 w Maven Central)
 
@@ -268,7 +270,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/tsmatch.rs` | `@@` (logika trójwartościowa, frazy na listach pozycji – z dziwactwami szerokości z PostgreSQL), `ts_rank`, `ts_rank_cd` (te same wzory i to samo f32/f64 co PostgreSQL) |
 | `src/sql/tsfn.rs` | Wiązanie i wykonanie funkcji i operatorów pełnego tekstu (`Bound::Ts(Box<TsCall>)`): `@@`, `\|\|`, `&&`, `!!`, `<->`, `setweight`, `strip`, `length`, `numnode`, `querytree`, `ts_delete`, `ts_filter`, `array_to_tsvector`, ranking, `ts_headline` |
 | `src/sql/tsheadline.rs` | `ts_headline`: opcje, wybór fragmentów (pokrycia jak w PostgreSQL), zaznaczanie |
-| `src/sql/gin.rs` | Indeks GIN (8c2): klasy operatorów (`Ops`), termy z wartości (`terms`, `entries` → wpisy `[term][klucz wiersza]`), plany zapytań (`Plan`: `Term`/`Prefix`/`And`/`Or`/`All` z `@@`, `@>`, `?`, `?\|`, `?&`), szacowanie i zbieranie kluczy wierszy (`estimate`, `fetch`) |
+| `src/sql/gin.rs` | Indeks GIN (8c2, 0.3.0): klasy operatorów (`Ops`: `tsvector_ops`, `jsonb_ops`, `jsonb_path_ops`, `array_ops`), termy z wartości (`terms`, `entries` → wpisy `[term][klucz wiersza]`), plany zapytań (`Plan`: `Term`/`Prefix`/`And`/`Or`/`Empty`/`All` z `@@`, `@>`, `<@`, `?`, `?\|`, `?&`, `&&`, `=`), szacowanie i zbieranie kluczy wierszy (`estimate`, `fetch`) |
 | `src/sql/vector.rs` | `Vector` (f32), `HalfVec` (f16), `SparseVec` (8d1): tekst jak w pgvector (parser jak `strtof`, błędy jak w pgvector), postać w wierszu i klucz indeksu (format 15), porównanie jak w pgvector, jądra odległości (`dense`, `sparse`: suma w f32 po kolei, jak pgvector bez SIMD), `f16` ↔ `f32` |
 | `src/sql/bits.rs` | `BitString` – `bit(n)` i `bit varying(n)` jak w PostgreSQL (tekst `B'..'`/`X'..'`, `&`, `\|`, `#`, przesunięcia, rzutowania z liczb i na liczby), odległości Hamminga i Jaccarda z pgvector |
 | `src/sql/hnsw.rs` | Indeks HNSW (8d2b): klasy operatorów (`Ops`, 14 jak w pgvector), `WITH` (`options` → `Spec`), postać wektora w węźle (`entry_value`, `Point`, `distance`), strony grafu i rekordy węzłów (`Graph`: wstawianie, usuwanie z naprawą sąsiedztw, `clear`, `destroy`), wyszukiwanie z `iterative_scan` (`Search`), sprawdzanie integralności (`check`) |
@@ -472,7 +474,8 @@ W wierszu `[długość varint][liczba wymiarów u8][na wymiar: długość varint
 elementu, `02` = NULL), `00`, liczba wymiarów u8, długości wszystkich wymiarów u32 BE, potem ich dolne indeksy i32 BE z odwróconym bitem
 znaku – kolejność `array_cmp` (NULL największy, krótsza mniejsza, potem wymiary). Klucz nie odtwarza wartości (`key_is_lossless`), więc kolumna
 tablicowa w kluczu głównym jest też w wierszu. Odczyt sprawdza wymiary (≤ 6, iloczyn = liczba elementów, górny indeks ≤ `i32::MAX`) → `Corruption`.
-Numer 19 przy CREATE/ALTER, jak przy wersji 9.
+Numer 19 przy CREATE/ALTER, jak przy wersji 9. W tej samej wersji (19 nie była wydana) GIN `array_ops` (klasa operatorów `4` w opisie
+indeksu; term `9` = 8 B skrótu FNV-1a 64 z `codec::push_key` nie-NULL elementu tablicy, term `10` = pusta tablica `{}`).
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -952,8 +955,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `sqrt`/`exp`/`ln`/`log`/`power` dla `numeric` (`0A000` z podpowiedzią rzutowania na `double precision`), `log(b, x)`, `width_bucket`;
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
 - Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`, `LATERAL (SELECT ...)`.
-- Tablice (po kroku 3): brak GIN `array_ops` (krok 4);
-  brak pliku testowego formatu 19 (`tests/data/`) – dopisać przy wydaniu 0.3.0, gdy format będzie ostateczny.
+- Tablice (0.3.0): brak pliku testowego formatu 19 (`tests/data/`) – dopisać przy wydaniu 0.3.0, gdy format będzie ostateczny.
 - GIN: tylko jedna część (wielokolumnowy → `0A000`), bez `fastupdate`, parametrów klas operatorów i `gin_pending_list_limit`; `OR` między
   osobnymi członami WHERE nie używa indeksu (`v @@ 'a' OR v @@ 'b'`; `v @@ 'a | b'` – tak); `j <@ stała` bez indeksu (jak w PostgreSQL);
   wpis na parę (term, wiersz) – indeks większy niż w PostgreSQL (tam skompresowane listy wierszy); klucze wierszy z indeksu zbierane

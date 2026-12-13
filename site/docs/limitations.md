@@ -6,7 +6,6 @@ supported); Jadeite never silently does something different.
 ## SQL
 
 - **Not yet supported:**
-    - GIN indexes on arrays (`array_ops`, planned for step 4 of 0.3.0).
     - `NATURAL` joins and `LATERAL` before a subquery.
     - Data-modifying statements inside `WITH`.
     - `UPDATE ... FROM` and `DELETE ... USING`.

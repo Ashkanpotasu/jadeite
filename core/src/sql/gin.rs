@@ -1,25 +1,29 @@
-//! Indeks GIN (8c2): odwrócony indeks dla `tsvector` (`@@`) i `jsonb` (`@>`, `<@`, `?`, `?|`, `?&`).
+//! Indeks GIN (8c2, 0.3.0): odwrócony indeks dla `tsvector` (`@@`), `jsonb` (`@>`, `<@`, `?`, `?|`, `?&`)
+//! oraz tablic (`array_ops`: `@>`, `<@`, `&&`, `=`).
 //!
-//! Jak skorowidz w książce: każda wartość kolumny rozpada się na **termy** (leksemy, klucze i wartości JSON albo
-//! skróty ścieżek JSON), a indeks pamięta, w których wierszach dany term występuje. Wpis to zwykły klucz B+drzewa
+//! Jak skorowidz w książce: każda wartość kolumny rozpada się na **termy** (leksemy, klucze i wartości JSON,
+//! skróty ścieżek JSON albo skróty elementów tablicy), a indeks pamięta, w których wierszach dany term występuje. Wpis to zwykły klucz B+drzewa
 //! `[term][klucz wiersza]` z pustą wartością (decyzja właściciela, grudzień 2026: wpis na parę, nie listy wierszy jak
 //! w PostgreSQL), więc wpisy jednego termu leżą obok siebie, posortowane po kluczu wiersza.
 //!
 //! Zapytanie zamienia się w [`Plan`]: AND = część wspólna list wierszy, OR = suma, prefiks = zakres termów. Indeks tylko
 //! zawęża odczyt – wiersz i tak przechodzi przez cały warunek WHERE, więc wagi, frazy, negacje i dokładna semantyka `@>`
-//! są sprawdzane na wierszu. Dzięki temu termy mogą być „za szerokie” (obcięte długie napisy, skróty ścieżek), byle każdy
+//! są sprawdzane na wierszu. Dzięki temu termy mogą być „za szerokie” (obcięte długie napisy, skróty ścieżek/elementów), byle każdy
 //! pasujący wiersz miał wszystkie termy, których plan wymaga.
 //!
-//! Term (część formatu pliku, wersja 14): bajt rodzaju + treść.
+//! Term (część formatu pliku, wersja 14; `9`/`10` od wersji 19): bajt rodzaju + treść.
 //! - `1` leksem, `2` klucz JSON (też napis będący elementem tablicy albo samą wartością dokumentu – jak flaga KEY
 //!   w PostgreSQL, żeby `?` znalazło oba), `7` napis będący wartością w obiekcie: tekst, w którym bajt `0` zapisany jest jako
 //!   `0 FF`, zakończony `0 0`; dłuższy niż [`TEXT_MAX`] bajtów – obcięty (bez zmiany zakończenia);
 //! - `3` null, `4` false, `5` true – bez treści;
 //! - `6` liczba: klucz `Numeric::push_key` (równe liczby, np. `1` i `1.0`, mają równe klucze; sam wyznacza swój koniec);
-//! - `8` (`jsonb_path_ops`) wartość prosta razem ze ścieżką kluczy od korzenia: 8 B skrótu FNV-1a 64 (big-endian).
+//! - `8` (`jsonb_path_ops`) wartość prosta razem ze ścieżką kluczy od korzenia: 8 B skrótu FNV-1a 64 (big-endian);
+//! - `9` (`array_ops`) nie-NULL element tablicy: 8 B skrótu FNV-1a 64 (big-endian) z `codec::push_key` elementu;
+//! - `10` (`array_ops`) pusta tablica (`{}`) – bez treści (potrzebne dla `<@` i `= '{}'`).
 
 use std::ops::Bound as Range;
 
+use super::array::Array;
 use super::json::{self, Jsonb, Kind, Node as JsonNode};
 use super::tsearch::{Node, TsQuery, TsVector};
 use super::types::{DataType, Value};
@@ -36,6 +40,8 @@ pub enum Ops {
     Jsonb,
     /// `jsonb_path_ops`: wartości razem ze ścieżką; tylko `@>`, mniejszy i dokładniejszy.
     JsonbPath,
+    /// `array_ops` (domyślna dla tablic o elementach z równością): `@>`, `<@`, `&&`, `=`.
+    Array,
 }
 
 impl Ops {
@@ -45,11 +51,12 @@ impl Ops {
             Ops::TsVector => 1,
             Ops::Jsonb => 2,
             Ops::JsonbPath => 3,
+            Ops::Array => 4,
         }
     }
 
     pub fn from_code(c: u8) -> Option<Ops> {
-        [Ops::TsVector, Ops::Jsonb, Ops::JsonbPath].into_iter().find(|o| o.code() == c)
+        [Ops::TsVector, Ops::Jsonb, Ops::JsonbPath, Ops::Array].into_iter().find(|o| o.code() == c)
     }
 
     pub fn name(self) -> &'static str {
@@ -57,19 +64,22 @@ impl Ops {
             Ops::TsVector => "tsvector_ops",
             Ops::Jsonb => "jsonb_ops",
             Ops::JsonbPath => "jsonb_path_ops",
+            Ops::Array => "array_ops",
         }
     }
 
-    pub fn data_type(self) -> DataType {
+    /// Czy klasa operatorów przyjmuje ten typ kolumny lub wyrażenia.
+    pub fn accepts(self, ty: DataType) -> bool {
         match self {
-            Ops::TsVector => DataType::TsVector,
-            Ops::Jsonb | Ops::JsonbPath => DataType::Jsonb,
+            Ops::TsVector => ty == DataType::TsVector,
+            Ops::Jsonb | Ops::JsonbPath => ty == DataType::Jsonb,
+            Ops::Array => ty.element().is_some_and(|e| e.require(false).is_ok()),
         }
     }
 
     /// Klasa po nazwie (`None` = nie ma takiej).
     pub fn by_name(name: &str) -> Option<Ops> {
-        [Ops::TsVector, Ops::Jsonb, Ops::JsonbPath].into_iter().find(|o| o.name() == name)
+        [Ops::TsVector, Ops::Jsonb, Ops::JsonbPath, Ops::Array].into_iter().find(|o| o.name() == name)
     }
 
     /// Klasa domyślna dla typu (`None` = typ nie ma klasy dla GIN).
@@ -77,6 +87,7 @@ impl Ops {
         match t {
             DataType::TsVector => Some(Ops::TsVector),
             DataType::Jsonb => Some(Ops::Jsonb),
+            t if Ops::Array.accepts(t) => Some(Ops::Array),
             _ => None,
         }
     }
@@ -93,6 +104,8 @@ const TRUE: u8 = 5;
 const NUMBER: u8 = 6;
 const STRING: u8 = 7;
 const PATH: u8 = 8;
+const ELEM: u8 = 9;
+const EMPTY: u8 = 10;
 
 /// Napis w termie: bajty (`0` jako `0 FF`), bez zakończenia – początek zakresu dla prefiksu.
 fn push_text_body(out: &mut Vec<u8>, s: &[u8]) {
@@ -125,7 +138,7 @@ fn term_len(entry: &[u8]) -> Option<usize> {
                 }
             }
         }
-        NULL | FALSE | TRUE => Some(1),
+        NULL | FALSE | TRUE | EMPTY => Some(1),
         NUMBER => match *entry.get(1)? {
             1 => Some(2),
             sign @ (0 | 2) => {
@@ -135,7 +148,7 @@ fn term_len(entry: &[u8]) -> Option<usize> {
             }
             _ => None,
         },
-        PATH => (entry.len() >= 9).then_some(9),
+        PATH | ELEM => (entry.len() >= 9).then_some(9),
         _ => None,
     }
 }
@@ -147,6 +160,7 @@ pub fn terms(ops: Ops, v: &Value) -> Vec<Vec<u8>> {
         (Ops::TsVector, Value::TsVector(t)) => vector_terms(t, &mut out),
         (Ops::Jsonb, Value::Jsonb(j)) => json_terms(j.root(), true, &mut out),
         (Ops::JsonbPath, Value::Jsonb(j)) => path_terms(j.root(), FNV_START, &mut out),
+        (Ops::Array, Value::Array(a)) => array_terms(a, &mut out),
         _ => {}
     }
     out.sort_unstable();
@@ -156,6 +170,29 @@ pub fn terms(ops: Ops, v: &Value) -> Vec<Vec<u8>> {
 
 fn vector_terms(t: &TsVector, out: &mut Vec<Vec<u8>>) {
     out.extend(t.lexemes().iter().map(|l| text_term(LEXEME, &l.word)));
+}
+
+/// Term dla pojedynczego (nie-NULL) elementu tablicy: skrót FNV-1a 64 klucza z `codec::push_key`.
+fn array_elem_term(v: &Value) -> Vec<u8> {
+    let mut key = Vec::new();
+    super::codec::push_key(&mut key, v);
+    let mut t = Vec::with_capacity(9);
+    t.push(ELEM);
+    t.extend(fnv(FNV_START, &key).to_be_bytes());
+    t
+}
+
+/// `array_ops`: term na każdy nie-NULL element, a dla pustej tablicy `{}` – znacznik `EMPTY`.
+fn array_terms(a: &Array, out: &mut Vec<Vec<u8>>) {
+    if a.is_empty() {
+        out.push(vec![EMPTY]);
+        return;
+    }
+    for v in a.elements() {
+        if !v.is_null() {
+            out.push(array_elem_term(v));
+        }
+    }
 }
 
 /// `element` = wartość jest elementem tablicy albo samym dokumentem (napis staje się wtedy kluczem).
@@ -239,9 +276,11 @@ pub fn entries(ops: Ops, v: &Value, row_key: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
 // ---------------------------------------------------------------- zapytania
 
 /// Które wiersze mogą spełnić warunek. `All` = indeks nie pomoże (np. samo `!kot`, `@> '{}'`).
+/// `Empty` = żaden wiersz nie może spełnić warunku (np. `a @> ARRAY[NULL]`, `a && '{}'`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Plan {
     All,
+    Empty,
     /// Wiersze z tym termem.
     Term(Vec<u8>),
     /// Wiersze z termem zaczynającym się od tych bajtów.
@@ -250,8 +289,11 @@ pub enum Plan {
     Or(Vec<Plan>),
 }
 
-/// Część wspólna: warunki bez użytku znikają.
+/// Część wspólna: warunki bez użytku znikają, `Empty` zeruje całość.
 pub fn and(list: Vec<Plan>) -> Plan {
+    if list.contains(&Plan::Empty) {
+        return Plan::Empty;
+    }
     let mut list: Vec<Plan> = list.into_iter().filter(|p| *p != Plan::All).collect();
     match list.len() {
         0 => Plan::All,
@@ -260,13 +302,15 @@ pub fn and(list: Vec<Plan>) -> Plan {
     }
 }
 
-/// Suma: jedna gałąź bez użytku = cała suma bez użytku.
-fn or(mut list: Vec<Plan>) -> Plan {
+/// Suma: jedna gałąź bez użytku = cała suma bez użytku; `Empty` znika.
+fn or(list: Vec<Plan>) -> Plan {
     if list.is_empty() || list.contains(&Plan::All) {
         return Plan::All;
     }
+    let mut list: Vec<Plan> = list.into_iter().filter(|p| *p != Plan::Empty).collect();
     match list.len() {
-        1 => list.pop().unwrap_or(Plan::All),
+        0 => Plan::Empty,
+        1 => list.pop().unwrap_or(Plan::Empty),
         _ => Plan::Or(list),
     }
 }
@@ -293,7 +337,7 @@ pub fn tsquery(q: &TsQuery) -> Plan {
 /// `kolumna @> dokument`: wiersz musi mieć wszystkie termy dokumentu.
 pub fn contains(ops: Ops, doc: &Jsonb) -> Plan {
     let list = match ops {
-        Ops::TsVector => return Plan::All,
+        Ops::TsVector | Ops::Array => return Plan::All,
         ops => terms(ops, &Value::Jsonb(doc.clone())),
     };
     and(list.into_iter().map(Plan::Term).collect())
@@ -313,6 +357,46 @@ pub fn exists_list(ops: Ops, keys: &[Option<String>], all: bool) -> Plan {
     if all { and(list) } else { or(list) }
 }
 
+fn array_elem_terms(a: &Array) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = a.elements().iter().filter(|v| !v.is_null()).map(array_elem_term).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// `kolumna @> stała` (`array_ops`): NULL w stałej = zawsze false; `{}` = pełny skan; inaczej AND wszystkich elementów.
+pub fn array_contains(a: &Array) -> Plan {
+    if a.elements().iter().any(Value::is_null) {
+        return Plan::Empty;
+    }
+    if a.is_empty() {
+        return Plan::All;
+    }
+    and(array_elem_terms(a).into_iter().map(Plan::Term).collect())
+}
+
+/// `kolumna && stała` (`array_ops`): brak nie-NULL elementów = zawsze false; inaczej OR wszystkich nie-NULL elementów.
+pub fn array_overlaps(a: &Array) -> Plan {
+    let list: Vec<Plan> = array_elem_terms(a).into_iter().map(Plan::Term).collect();
+    if list.is_empty() { Plan::Empty } else { or(list) }
+}
+
+/// `kolumna <@ stała` (`array_ops`): pusta tablica też pasuje (`EMPTY`), albo którykolwiek nie-NULL element ze stałej.
+pub fn array_contained_by(a: &Array) -> Plan {
+    let mut list = vec![Plan::Term(vec![EMPTY])];
+    list.extend(array_elem_terms(a).into_iter().map(Plan::Term));
+    or(list)
+}
+
+/// `kolumna = stała` (`array_ops`): `{}` szuka `EMPTY`, niepusta z nie-NULL elementami – AND po nich, same NULL-e – pełny skan.
+pub fn array_eq(a: &Array) -> Plan {
+    if a.is_empty() {
+        return Plan::Term(vec![EMPTY]);
+    }
+    let list: Vec<Plan> = array_elem_terms(a).into_iter().map(Plan::Term).collect();
+    if list.is_empty() { Plan::All } else { and(list) }
+}
+
 fn term_range(p: &Plan) -> (Vec<u8>, Range<Vec<u8>>) {
     match p {
         Plan::Term(t) | Plan::Prefix(t) => (t.clone(), prefix_end(t)),
@@ -324,6 +408,7 @@ fn term_range(p: &Plan) -> (Vec<u8>, Range<Vec<u8>>) {
 pub fn estimate(plan: &Plan, root: u64, source: &mut impl PageRead) -> Result<f64> {
     Ok(match plan {
         Plan::All => f64::INFINITY,
+        Plan::Empty => 0.0,
         Plan::Term(_) | Plan::Prefix(_) => {
             let (start, end) = term_range(plan);
             let end = match &end {
@@ -342,6 +427,7 @@ pub fn fetch(plan: &Plan, root: u64, source: &mut impl PageRead) -> Result<Vec<V
     let corrupt = || Error::Corruption("malformed GIN index entry".into());
     Ok(match plan {
         Plan::All => return Err(Error::Corruption("GIN plan without terms".into())),
+        Plan::Empty => Vec::new(),
         Plan::Term(t) => {
             let (start, end) = term_range(plan);
             let mut scan = Scan::new(Root::Fixed(root), Range::Included(start), end);
@@ -433,6 +519,16 @@ mod tests {
         // długi napis obcięty
         let long = "x".repeat(1000);
         assert_eq!(text_term(KEY, &long).len(), 1 + TEXT_MAX + 2);
+        // tablice (`array_ops`): stały term 9 B na element, `EMPTY` (1 B) dla `{}`, równe wartości → ten sam term
+        let a1 = Value::from(Array::new(DataType::Numeric(None), vec![Value::Numeric("1.0".parse().unwrap()), Value::Null]));
+        let a2 = Value::from(Array::new(DataType::Numeric(None), vec![Value::Numeric("1.00".parse().unwrap())]));
+        assert_eq!(terms(Ops::Array, &a1), terms(Ops::Array, &a2));
+        assert!(terms(Ops::Array, &a1).iter().all(|t| term_len(t) == Some(9)));
+        let empty = Value::from(Array::empty(DataType::Integer));
+        assert_eq!(terms(Ops::Array, &empty), vec![vec![EMPTY]]);
+        assert_eq!(term_len(&[EMPTY]), Some(1));
+        let long_arr = Value::from(Array::new(DataType::Text, vec![Value::Text(long)]));
+        assert_eq!(terms(Ops::Array, &long_arr)[0].len(), 9);
     }
 
     #[test]
@@ -445,5 +541,18 @@ mod tests {
         assert_eq!(contains(Ops::Jsonb, &Jsonb::parse("{}").unwrap()), Plan::All);
         assert_eq!(exists(Ops::JsonbPath, "a"), Plan::All);
         assert_eq!(intersect(vec![vec![1], vec![3], vec![5]], vec![vec![2], vec![3], vec![5], vec![6]]), vec![vec![3], vec![5]]);
+        // plany array_ops
+        let empty = Array::empty(DataType::Integer);
+        let with_null = Array::new(DataType::Integer, vec![Value::Integer(1), Value::Null]);
+        let pair = Array::new(DataType::Integer, vec![Value::Integer(1), Value::Integer(2)]);
+        assert_eq!(array_contains(&empty), Plan::All);
+        assert_eq!(array_contains(&with_null), Plan::Empty);
+        assert!(matches!(array_contains(&pair), Plan::And(l) if l.len() == 2));
+        assert_eq!(array_overlaps(&empty), Plan::Empty);
+        assert!(matches!(array_overlaps(&pair), Plan::Or(l) if l.len() == 2));
+        assert_eq!(array_contained_by(&empty), Plan::Term(vec![EMPTY]));
+        assert!(matches!(array_contained_by(&pair), Plan::Or(l) if l.len() == 3 && l.contains(&Plan::Term(vec![EMPTY]))));
+        assert_eq!(array_eq(&empty), Plan::Term(vec![EMPTY]));
+        assert_eq!(array_eq(&Array::new(DataType::Integer, vec![Value::Null])), Plan::All);
     }
 }

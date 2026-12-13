@@ -45,6 +45,8 @@ Focus: arrays, as in PostgreSQL.
       `ResultSetMetaData` (`Types.ARRAY`, `_int4`, `_text`, …) and `DatabaseMetaData.getColumns`/`getTypeInfo`.
     - Hibernate array columns (`String[]`, `List<String>`, `int[]`…) and HQL array functions (`array_length`,
       `array_position`, `array_contains`) work out of the box with Flyway, Liquibase and Hibernate DDL.
+    - **GIN indexes on arrays** (`USING gin (col)` / `array_ops`, including expression and partial indexes) accelerating
+      `@>`, `<@`, `&&` and `=`, for any array whose element type supports equality.
 - The file format is now version 19. Files from versions 3–18 open without conversion.
 
 ## [0.2.0] – 2026-12-11
