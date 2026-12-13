@@ -1,0 +1,161 @@
+to_char(timestamp '2024-02-29 13:05:09.123456', 'YYYY-MM-DD HH24:MI:SS')	2024-02-29 13:05:09
+to_char(timestamp '2024-02-29 13:05:09.123456', 'YYYY-MM-DD HH24:MI:SS.MS')	2024-02-29 13:05:09.123
+to_char(timestamp '2024-02-29 13:05:09.123456', 'YYYY-MM-DD HH24:MI:SS.US')	2024-02-29 13:05:09.123456
+to_char(timestamp '2024-02-29 13:05:09', 'YYYY-MM-DD HH12:MI:SS AM')	2024-02-29 01:05:09 PM
+to_char(timestamp '2024-02-29 00:05:09', 'HH12 AM')	12 AM
+to_char(timestamp '2024-02-29 12:05:09', 'HH12 PM')	12 PM
+to_char(timestamp '2024-02-29 13:05:09', 'HH:MI A.M.')	01:05 P.M.
+to_char(timestamp '2024-02-29 13:05:09', 'hh:mi p.m.')	01:05 p.m.
+to_char(timestamp '2024-02-29', 'FMDay, FMDD FMMonth YYYY')	Thursday, 29 February 2024
+to_char(timestamp '2024-02-29', 'Day, DD Month YYYY')	Thursday , 29 February  2024
+to_char(timestamp '2024-02-29', 'Dy Mon')	Thu Feb
+to_char(timestamp '2024-02-29', 'DY MON')	THU FEB
+to_char(timestamp '2024-02-29', 'dy mon')	thu feb
+to_char(timestamp '2024-02-29', 'DDTH')	29TH
+to_char(timestamp '2024-02-01', 'FMDDTH')	1ST
+to_char(timestamp '2024-02-02', 'DDTH')	02ND
+to_char(timestamp '2024-02-03', 'DDTH')	03RD
+to_char(timestamp '2024-02-11', 'DDTH')	11TH
+to_char(timestamp '2024-02-22', 'FMDDTH')	22ND
+to_char(timestamp '2024-02-29', 'FMMM/DD/YYYY')	2/29/2024
+to_char(timestamp '2024-02-29', 'MM/DD/YY')	02/29/24
+to_char(timestamp '2024-02-29', 'Y,YYY')	2,024
+to_char(timestamp '2024-02-29', 'YYY YY Y')	024 24 4
+to_char(timestamp '2024-02-29', 'IYYY IW ID')	2024 09 4
+to_char(timestamp '2021-01-01', 'IYYY IW ID')	2020 53 5
+to_char(timestamp '2024-02-29', 'Q WW W DDD D J CC')	1 09 5 060 5 2460370 21
+to_char(timestamp '2024-02-29', 'RM rm')	II   ii  
+to_char(timestamp '2024-02-29 13:05:09', 'SSSS')	47109
+to_char(timestamp '2024-02-29', 'TZ tz OF')	  +00
+to_char(timestamp '2024-02-29', 'YYYY"rok" MM"miesiac"')	2024rok 02miesiac
+to_char(timestamp '2024-02-29', 'YYYY\MM\DD')	2024\\02\\29
+to_char(date '2024-02-29', 'YYYY-MM-DD')	2024-02-29
+to_char(date '2024-02-29', 'Day')	Thursday 
+to_char(time '13:05:09.123', 'HH24:MI:SS.MS')	13:05:09.123
+to_char(time '13:05:09', 'HH12:MI AM')	01:05 PM
+to_char(timestamptz '2024-02-29 13:05:09+00', 'YYYY-MM-DD HH24:MI:SS TZ')	2024-02-29 13:05:09 UTC
+to_char(timestamp '2024-12-31 23:59:59.999999', 'YYYY-MM-DD HH24:MI:SS.US')	2024-12-31 23:59:59.999999
+to_char(timestamp '0001-01-01', 'YYYY-MM-DD Day')	0001-01-01 Monday   
+to_char(timestamp '2024-01-01', 'WW IW')	01 01
+to_char(123, '999')	 123
+to_char(123, '000')	 123
+to_char(1234, '999')	 ###
+to_char(1234, '9999')	 1234
+to_char(123.456, '999.99')	 123.46
+to_char(123.454, '999.99')	 123.45
+to_char(123.455, '999.99')	 123.46
+to_char(-123.456, '999.99')	-123.46
+to_char(0, '9')	 0
+to_char(0, '99')	  0
+to_char(0, '0')	 0
+to_char(0, '00')	 00
+to_char(0, '9.9')	  .0
+to_char(0, '9.99')	  .00
+to_char(0.5, '9.9')	  .5
+to_char(0.05, '9.99')	  .05
+to_char(-123, '999')	-123
+to_char(123, 'S999')	+123
+to_char(-123, 'S999')	-123
+to_char(123, '999S')	123+
+to_char(-123, '999S')	123-
+to_char(123, 'FM999')	123
+to_char(123.40, 'FM999.99')	123.4
+to_char(123.00, 'FM999.99')	123.
+to_char(0, 'FM999')	0
+to_char(1234567, '9,999,999')	 1,234,567
+to_char(1234567, '9G999G999')	 1,234,567
+to_char(1234.5, '9,999.99')	 1,234.50
+to_char(12, 'RN')	            XII
+to_char(12, 'rn')	            xii
+to_char(2024, 'RN')	         MMXXIV
+to_char(0, 'RN')	###############
+to_char(4000, 'RN')	###############
+to_char(123, '999MI')	123 
+to_char(-123, '999MI')	123-
+to_char(123, 'FM999MI')	123
+to_char(-123, '999PR')	<123>
+to_char(123, '999PR')	 123 
+to_char(0, 'B999')	   0
+to_char(0, 'B000')	 000
+to_char(1, 'B999')	   1
+to_char(12.34, '99V9')	 123
+to_char(12.34, '99V99')	 1234
+to_char(1234, '9.99EEEE')	 1.23e+03
+to_char(0.001234, '9.99EEEE')	 1.23e-03
+to_char(0, '9.99EEEE')	 0.00e+00
+to_char(123456789, '9.99EEEE')	 1.23e+08
+to_char(0.1, '.9')	 .#
+to_char(0.1, '.99')	 .##
+to_char(123.45::numeric(10,2), '999.99')	 123.45
+to_char(123.45::numeric(10,2), 'FM999.99')	123.45
+to_char(0.1::float8, '9.99')	  .10
+to_char(123::bigint, '999')	 123
+to_char(123::smallint, '999')	 123
+to_char(999.995, '999.99')	 ###.##
+to_char(-0.5, '9')	-1
+to_char(5, '9')	 5
+to_char(15, '99')	 15
+to_date('2024-02-29', 'YYYY-MM-DD')	2024-02-29
+to_date('29 Feb 2024', 'DD Mon YYYY')	2024-02-29
+to_date('29 FEBRUARY 2024', 'DD Month YYYY')	2024-02-29
+to_date('2024/02/29', 'YYYY-MM-DD')	2024-02-29
+to_date('20240229', 'YYYYMMDD')	2024-02-29
+to_date('2024-060', 'YYYY-DDD')	2024-02-29
+to_date('24', 'YY')	2024-01-01
+to_date('68', 'YY')	2068-01-01
+to_date('69', 'YY')	2069-01-01
+to_date('99', 'YY')	1999-01-01
+to_date('00', 'YY')	2000-01-01
+to_date('2024-02-29', 'FXYYYY-MM-DD')	2024-02-29
+to_date('29.02.2024', 'DD.MM.YYYY')	2024-02-29
+to_date('February 29, 2024', 'Month DD, YYYY')	2024-02-29
+to_date('2024 II 29', 'YYYY RM DD')	2024-02-29
+to_date('2024-02-29', 'YYYY-MM-DDTH')	2024-02-29
+to_date('2024-02-29 13:05', 'YYYY-MM-DD HH24:MI')	2024-02-29
+to_date('2024-02-31', 'YYYY-MM-DD')	ERROR 22008
+to_date('2024-13-01', 'YYYY-MM-DD')	ERROR 22008
+to_date('2024-00-10', 'YYYY-MM-DD')	2024-01-10
+to_date('2024-02-29', 'FXYYYY-MM-DD')	2024-02-29
+to_date('2024-2-29', 'FXYYYY-MM-DD')	2024-02-29
+to_date('2024-01-01xyz', 'YYYY-MM-DD')	2024-01-01
+to_date('abc', 'YYYY-MM-DD')	ERROR 22007
+to_date('2024', 'YYYY')	2024-01-01
+to_date('02', 'MM')	0001-02-01 BC
+to_timestamp('2024-02-29 13:05:09', 'YYYY-MM-DD HH24:MI:SS')	2024-02-29 13:05:09+00
+to_timestamp('2024-02-29 01:05:09 PM', 'YYYY-MM-DD HH12:MI:SS AM')	2024-02-29 13:05:09+00
+to_timestamp('2024-02-29 12:05:09 AM', 'YYYY-MM-DD HH12:MI:SS AM')	2024-02-29 00:05:09+00
+to_timestamp('2024-02-29 13:05:09+02', 'YYYY-MM-DD HH24:MI:SSOF')	2024-02-29 11:05:09+00
+to_timestamp('2024-02-29 13:05:09-05:30', 'YYYY-MM-DD HH24:MI:SSOF')	2024-02-29 18:35:09+00
+to_timestamp('2024-02-29 13:05:09 UTC', 'YYYY-MM-DD HH24:MI:SSTZ')	2024-02-29 13:05:09+00
+to_timestamp('29 Feb 2024 13:05', 'DD Mon YYYY HH24:MI')	2024-02-29 13:05:00+00
+to_timestamp('2024-02-29 13:05:09.123456', 'YYYY-MM-DD HH24:MI:SS.US')	2024-02-29 13:05:09.123456+00
+to_timestamp('2024-02-29 13:05:09.123', 'YYYY-MM-DD HH24:MI:SS.MS')	2024-02-29 13:05:09.123+00
+to_timestamp(1709211909)	2024-02-29 13:05:09+00
+to_timestamp(1709211909.5)	2024-02-29 13:05:09.5+00
+to_timestamp(0)	1970-01-01 00:00:00+00
+to_timestamp(-1)	1969-12-31 23:59:59+00
+to_timestamp('2024-02-29 25:00:00', 'YYYY-MM-DD HH24:MI:SS')	ERROR 22008
+to_timestamp('2024-02-29 13:61:00', 'YYYY-MM-DD HH24:MI:SS')	ERROR 22008
+format('Hello %s', 'world')	Hello world
+format('%s %s', 'a', 'b')	a b
+format('%2$s %1$s', 'a', 'b')	b a
+format('%1$s %1$s', 'a')	a a
+format('%I', 'my table')	"my table"
+format('%I', 'a"b')	"a""b"
+format('%L', 'it''s')	'it''s'
+format('%L', 'a\b')	E'a\\\\b'
+format('%L', NULL)	NULL
+format('[%s]', NULL)	[]
+format('%10s|', 'abc')	       abc|
+format('%-10s|', 'abc')	abc       |
+format('%3s|', 'abcdef')	abcdef|
+format('%%')	%
+format('%s', 42)	42
+format('%s', true)	t
+format('%s', 1.5)	1.5
+format('%s %s %s', 'a', 'b', 'c', 'd')	a b c
+format('%I', NULL)	ERROR 22004
+format('%s %s', 'a')	ERROR 22023
+format('%q', 1)	ERROR 22023
+format('%0$s', 'a')	ERROR 22023
+format('%', 'a')	ERROR 22023

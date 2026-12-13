@@ -517,8 +517,8 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             out.push(text(args.remove(0))?);
             for a in args {
                 let (e, t) = output(a).ok()?;
-                // %s podaje tekst jak wynik zapytania (boolean → `true`, nie `t` jak w concat)
-                out.push(if t.is_string() { e } else { Bound::Cast { expr: Box::new(e), to: TEXT, explicit: true } });
+                // %s podaje tekst jak concat: boolean zostaje (`t`/`f`), reszta rzutowana na text
+                out.push(if t.is_string() || t == DataType::Boolean { e } else { Bound::Cast { expr: Box::new(e), to: TEXT, explicit: true } });
             }
             call(S::Format, out, TEXT)
         }
@@ -696,8 +696,8 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         }
         Scalar::ToCharMoment => Value::Text(super::format::to_char_moment(&v[0], s(1))?),
         Scalar::ToCharNumber => Value::Text(super::format::to_char_number(&v[0], s(1))?),
-        Scalar::ToDate => Value::Date(super::format::to_date(s(0), s(1))?),
-        Scalar::ToTimestamp => Value::Timestamptz(super::format::to_timestamp(s(0), s(1))?),
+        Scalar::ToDate => Value::Date(super::format::to_date(s(0), s(1), int(2))?),
+        Scalar::ToTimestamp => Value::Timestamptz(super::format::to_timestamp(s(0), s(1), int(2))?),
         Scalar::ToTimestampEpoch => Value::Timestamptz(super::format::to_timestamp_epoch(f(0))?),
         Scalar::Concat
         | Scalar::ConcatWs

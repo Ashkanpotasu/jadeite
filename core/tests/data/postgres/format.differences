@@ -1,0 +1,4 @@
+# Świadome różnice względem PostgreSQL (wyrażenie<TAB>wynik w Jadeite).
+# Jadeite nie ma lat BC (kalendarz 1–294246). PostgreSQL przy braku roku we wzorcu
+# podstawia rok 0 (1 BC) – u nas czytelny błąd zakresu zamiast cichej innej daty.
+to_date('02', 'MM')	ERROR 22008

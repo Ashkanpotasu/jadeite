@@ -30,10 +30,12 @@ Focus: server hardening, SQL gaps, performance (in that order).
     - Datetime patterns: `YYYY`, `Y,YYY`, `YYY`, `YY`, `Y`, ISO (`IYYY`, `IY`, `IW`, `ID`, `IDDD`), `MM`, `MON`/`Mon`/`mon`,
       `MONTH`/`Month`/`month`, `RM`/`rm`, `DD`, `DDD`, `DY`, `DAY`, `D`, `W`, `WW`, `Q`, `CC`, `J`, `HH`/`HH12`/`HH24`,
       `MI`, `SS`, `MS`, `US`, `SSSS`, `AM`/`PM` (also with dots), `TZ`, `OF`, fill mode `FM`, ordinals `TH`,
-      quoted literals and backslash escapes; input parsing also `FX` (exact match).
+      quoted literals and backslash escapes; input parsing also `FX` (exact literals). `YY`/`Y` in input patterns
+      use the current year (pivot 00–69 → 2000–2069, 70–99 → 1970–1999), as in PostgreSQL.
     - Number patterns: `9`, `0`, `B`, `S`, `MI`, `PR`, `V`, `RN`/`rn`, `EEEE`, `.`/`D`, `,`/`G`, `FM`, quoted literals.
-    - Not supported yet (clear `0A000`): `to_char(interval, ...)`, the `SP` suffix, and single-digit `Y`/`I` year in
-      input patterns (they depend on the current year).
+    - Not supported yet (clear `0A000`): `to_char(interval, ...)` and the `SP` suffix. Without a year in the pattern
+      PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008` (recorded in `format.differences`).
+    - Checked against a real PostgreSQL: ~160 expressions in `tests/data/postgres/format.sql` (CI job `postgres`).
 
 ## [0.4.0] – 2026-12-13
 

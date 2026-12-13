@@ -1,7 +1,8 @@
 //! Funkcje formatowania PostgreSQL: `to_char`, `to_date`, `to_timestamp` i `format`.
 //! Wspólny tokenizer wzorców (słowa kluczowe jak w DCH PostgreSQL, literały w cudzysłowach, `FM`, `TH`, `FX`).
-//! Strefa sesji to zawsze UTC, nazwy dni i miesięcy po angielsku (locale C). `to_char(interval)` i pojedyncze `Y`/`I`
-//! oraz `RR` we wzorcu wejściowym (zależne od bieżącego roku) dają czytelny `0A000`.
+//! Strefa sesji to zawsze UTC, nazwy dni i miesięcy po angielsku (locale C). `to_date`/`to_timestamp` dostają
+//! bieżący rok jako ukryty argument (YY/Y/I, STABLE). Czytelny `0A000`: `to_char(interval)` i sufiks `SP`.
+//! Wyniki sprawdzone z prawdziwym PostgreSQL przez CI (`tests/data/postgres/format.sql`, `format.differences`).
 
 use super::datetime::{DAY, civil_from_days, days_from_civil};
 use super::types::Value;
@@ -30,11 +31,11 @@ enum Key {
 enum Case { Upper, Lower, Title }
 
 fn case_of(s: &str) -> Case {
-    let mut chars = s.chars();
-    let first = chars.next().unwrap_or('A');
-    if first.is_lowercase() && chars.clone().all(|c| c.is_lowercase()) {
+    // tylko litery – kropki w `A.M.`/`p.m.` nie psują rozpoznania wielkości
+    let letters: Vec<char> = s.chars().filter(|c| c.is_alphabetic()).collect();
+    if letters.iter().all(|c| c.is_lowercase()) {
         Case::Lower
-    } else if first.is_uppercase() && chars.all(|c| c.is_lowercase()) {
+    } else if letters.first().is_some_and(|c| c.is_uppercase()) && letters[1..].iter().all(|c| c.is_lowercase()) {
         Case::Title
     } else {
         Case::Upper
@@ -110,15 +111,9 @@ fn tokenize(pattern: &str, numeric: bool) -> Result<Vec<Node>> {
             continue;
         }
         if c == '\\' {
-            flush(&mut lit, &mut out);
+            // poza cudzysłowem backslash jest zwykłym literałem (YYYY\MM\DD → 2024\02\29)
+            lit.push('\\');
             rest = &rest[1..];
-            match rest.chars().next() {
-                Some(esc) => {
-                    out.push(Node::Lit(esc.to_string()));
-                    rest = &rest[esc.len_utf8()..];
-                }
-                None => out.push(Node::Lit("\\".to_string())),
-            }
             continue;
         }
         if !numeric && rest.len() >= 2 && rest.is_char_boundary(2) && rest[..2].eq_ignore_ascii_case("SP") {
@@ -223,7 +218,7 @@ fn padded(n: i64, width: usize, fm: bool) -> (String, Option<i64>) {
     (s, Some(n))
 }
 
-fn render_key(k: Key, case: Case, f: &Fields, fm: bool) -> Result<(String, Option<i64>)> {
+fn render_key(k: Key, case: Case, f: &Fields, fm: bool, tz: bool) -> Result<(String, Option<i64>)> {
     let name = |s: &str, pad: bool| {
         let mut out = apply_case(s, case);
         if pad && !fm {
@@ -249,7 +244,15 @@ fn render_key(k: Key, case: Case, f: &Fields, fm: bool) -> Result<(String, Optio
         Key::Mm => padded(f.m, 2, fm),
         Key::Mon => name(&MONTHS[(f.m - 1) as usize][..3], false),
         Key::Month => name(MONTHS[(f.m - 1) as usize], true),
-        Key::Rm => (apply_case(&roman(f.m), case), Some(f.m)),
+        Key::Rm => {
+            let mut s = apply_case(&roman(f.m), case);
+            if !fm {
+                while s.chars().count() < 4 {
+                    s.push(' ');
+                }
+            }
+            (s, Some(f.m))
+        }
         Key::Dd => padded(f.d, 2, fm),
         Key::Ddd => padded(f.doy, 3, fm),
         Key::Dy => name(&DAYS[(f.dow - 1) as usize][..3], false),
@@ -274,7 +277,14 @@ fn render_key(k: Key, case: Case, f: &Fields, fm: bool) -> Result<(String, Optio
         Key::Pm => name(if f.hh < 12 { "AM" } else { "PM" }, false),
         Key::AmDot => name(if f.hh < 12 { "A.M." } else { "P.M." }, false),
         Key::PmDot => name(if f.hh < 12 { "A.M." } else { "P.M." }, false),
-        Key::Tz => name("UTC", false),
+        // sesja jest UTC: timestamptz podaje „UTC”, timestamp bez strefy – pusty tekst
+        Key::Tz => {
+            if tz {
+                name("UTC", false)
+            } else {
+                (String::new(), None)
+            }
+        }
         Key::Of => ("+00".to_string(), None),
         Key::Fm | Key::Th | Key::Fx => (String::new(), None),
         _ => return Err(sql_err("0A000", "numeric format in to_char of a datetime")),
@@ -283,6 +293,7 @@ fn render_key(k: Key, case: Case, f: &Fields, fm: bool) -> Result<(String, Optio
 
 pub fn to_char_moment(v: &Value, pattern: &str) -> Result<String> {
     let nodes = tokenize(pattern, false)?;
+    let tz = matches!(v, Value::Timestamptz(_));
     let (days, time, time_only) = match v {
         Value::Date(d) => (i64::from(*d), 0, false),
         Value::Timestamp(us) | Value::Timestamptz(us) => (us.div_euclid(DAY), us.rem_euclid(DAY), false),
@@ -300,9 +311,9 @@ pub fn to_char_moment(v: &Value, pattern: &str) -> Result<String> {
                 last_num = None;
             }
             Node::Key(Key::Fm, _) => fm = !fm,
-            Node::Key(Key::Th, _) => {
+            Node::Key(Key::Th, case) => {
                 if let Some(n) = last_num {
-                    out.push_str(ordinal(n));
+                    out.push_str(&apply_case(ordinal(n), case));
                 }
             }
             Node::Key(Key::Fx, _) => {}
@@ -310,7 +321,7 @@ pub fn to_char_moment(v: &Value, pattern: &str) -> Result<String> {
                 if time_only && is_date_key(k) {
                     return Err(sql_err("0A000", "date fields in to_char of time are not supported yet"));
                 }
-                let (text, num) = render_key(k, case, &f, fm)?;
+                let (text, num) = render_key(k, case, &f, fm, tz)?;
                 out.push_str(&text);
                 last_num = num;
             }
@@ -387,11 +398,11 @@ pub fn to_char_number(v: &Value, pattern: &str) -> Result<String> {
     };
     let (neg, mut int, frac) = split_decimal(&s);
 
-    // RN: rzymskie 1..3999
+    // RN: rzymskie 1..3999, wyrównane do prawej w polu 15 znaków; poza zakresem – 15 #
     if let Some(Node::Key(_, case)) = nodes.iter().find(|n| matches!(n, Node::Key(Key::Rn, _))) {
         let n: i64 = if frac.bytes().all(|b| b == b'0') { int.parse().unwrap_or(0) } else { 0 };
-        let out = if (1..=3999).contains(&n) { apply_case(&roman(n), *case) } else { "####".to_string() };
-        return Ok(out);
+        let out = if (1..=3999).contains(&n) { apply_case(&roman(n), *case) } else { "#".repeat(15) };
+        return Ok(if fm_flag(&nodes) { out } else { format!("{out:>15}") });
     }
 
     let mut before = 0usize;
@@ -400,45 +411,31 @@ pub fn to_char_number(v: &Value, pattern: &str) -> Result<String> {
     let mut v_shift = 0usize;
     let mut in_v = false;
     let mut sign = ' '; // ' ' = domyślny (spacja/-), 'S', 'M' (MI), 'P' (PR)
-    let mut has_nine = false;
+    let mut eeee = false;
+    let mut fm = false;
     let mut last_digit = 0usize;
     let mut s_at = usize::MAX;
     for (i, node) in nodes.iter().enumerate() {
         if let Node::Key(k, _) = node {
             match k {
-                Key::Nine | Key::Zero | Key::Decimal => last_digit = i,
-                Key::S => s_at = i,
-                _ => {}
-            }
-        }
-    }
-    let s_trailing = s_at != usize::MAX && s_at > last_digit;
-    let mut blank_zero = false;
-    let mut eeee = false;
-    let mut fm = false;
-    let mut width = 1usize; // miejsce na znak
-    for node in &nodes {
-        if let Node::Key(k, _) = node {
-            match k {
                 Key::Nine | Key::Zero => {
-                    width += 1;
-                    has_nine |= matches!(k, Key::Nine);
+                    last_digit = i;
                     if seen_dot { after += 1 } else { before += 1 }
                     if in_v { v_shift += 1 }
                 }
-                Key::Decimal => { seen_dot = true; width += 1; in_v = false; }
-                Key::Group => { width += 1; in_v = false; }
+                Key::Decimal => { seen_dot = true; last_digit = i; in_v = false; }
+                Key::Group => in_v = false,
                 Key::V => in_v = true,
-                Key::S => sign = 'S',
+                Key::S => { sign = 'S'; s_at = i; }
                 Key::Mi => sign = 'M',
                 Key::Pr => sign = 'P',
-                Key::B => blank_zero = true,
                 Key::Eeee => eeee = true,
                 Key::Fm => fm = !fm,
                 _ => {}
             }
         }
     }
+    let s_trailing = s_at != usize::MAX && s_at > last_digit;
 
     // V: cyfry za V to całkowite cyfry przesuniętej wartości (V zastępuje kropkę)
     if v_shift > 0 {
@@ -446,8 +443,6 @@ pub fn to_char_number(v: &Value, pattern: &str) -> Result<String> {
         after = 0;
         seen_dot = false;
     }
-
-    // V: przesunięcie kropki o liczbę cyfr za V
     let mut frac = frac;
     for _ in 0..v_shift {
         let c = frac.chars().next().unwrap_or('0');
@@ -455,10 +450,6 @@ pub fn to_char_number(v: &Value, pattern: &str) -> Result<String> {
             frac.remove(0);
         }
         int.push(c);
-    }
-    let zero = int.bytes().all(|b| b == b'0') && frac.bytes().all(|b| b == b'0');
-    if blank_zero && zero {
-        return Ok(" ".repeat(width));
     }
 
     let mut exp = 0i64;
@@ -482,15 +473,38 @@ pub fn to_char_number(v: &Value, pattern: &str) -> Result<String> {
     }
     let frac = round_frac(&mut int, &frac, after);
 
-    // przepełnienie: same # (także gdy wzorzec nie ma miejsca na część całkowitą)
-    if (before == 0 && int != "0") || (before > 0 && int.len() > before) {
-        return Ok("#".repeat(width));
+    // znak: domyślnie spacja dla dodatnich i minus dla ujemnych (także przy samych 0);
+    // S na końcu wzorca → przyrostek; MI → przyrostek; PR → nawiasy
+    let apply_sign = |out: &mut String| match sign {
+        'S' if s_trailing => out.push(if neg { '-' } else { '+' }),
+        'S' => out.insert(0, if neg { '-' } else { '+' }),
+        'M' => out.push(if neg { '-' } else { ' ' }),
+        'P' => *out = if neg { format!("<{out}>") } else { format!(" {out} ") },
+        _ => out.insert(0, if neg { '-' } else { ' ' }),
+    };
+
+    // przepełnienie (także brak miejsca na część całkowitą): # na pozycjach cyfr, literały zostają
+    if before == 0 || int.len() > before {
+        let mut out = String::new();
+        for node in &nodes {
+            match node {
+                Node::Lit(s) => out.push_str(s),
+                Node::Key(Key::Nine | Key::Zero, _) => out.push('#'),
+                Node::Key(Key::Decimal, _) => out.push('.'),
+                Node::Key(Key::Group, _) => out.push(','),
+                _ => {}
+            }
+        }
+        apply_sign(&mut out);
+        if fm {
+            out = out.trim_start_matches(' ').to_string();
+        }
+        return Ok(out);
     }
 
-    // część całkowita: dopełnienie do `before`; zera wiodące → spacje (chyba że slot to 0)
-    let int_digits: Vec<char> = if before == 0 {
-        Vec::new()
-    } else {
+    // część całkowita: dopełnienie do `before`; zera wiodące → spacje, ale ostatnia cyfra zawsze
+    // widoczna bez kropki dziesiętnej (to_char(0, '9') = ' 0'); z kropką – zera wiodące znikają (to_char(0, '9.9') = '  .0')
+    let int_digits: Vec<char> = {
         let mut d = vec!['0'; before - int.len()];
         d.extend(int.chars());
         d
@@ -508,6 +522,7 @@ pub fn to_char_number(v: &Value, pattern: &str) -> Result<String> {
         }
         z
     };
+    let force_last = !seen_dot || eeee;
     let mut int_out = String::new();
     let mut significant = false;
     for (i, d) in int_digits.iter().enumerate() {
@@ -515,7 +530,8 @@ pub fn to_char_number(v: &Value, pattern: &str) -> Result<String> {
             significant = true;
         }
         let keep_zero = zero_slots.get(i).copied().unwrap_or(false);
-        int_out.push(if !significant && !keep_zero { ' ' } else { *d });
+        let last = i + 1 == int_digits.len();
+        int_out.push(if !significant && !keep_zero && !(force_last && last) { ' ' } else { *d });
     }
 
     // renderowanie w kolejności węzłów: cyfry całkowite, kropka, cyfry ułamkowe, literały
@@ -539,40 +555,37 @@ pub fn to_char_number(v: &Value, pattern: &str) -> Result<String> {
             _ => {}
         }
     }
-
-    // znak
-    match sign {
-        'S' if s_trailing => out.push(if neg { '-' } else { '+' }),
-        'S' => out.insert(0, if neg { '-' } else { '+' }),
-        'M' => out.push(if neg { '-' } else { ' ' }),
-        'P' => out = if neg { format!("<{out}>") } else { format!(" {out} ") },
-        // domyślnie: minus dla ujemnych; spacja dla dodatnich niezerowych tylko gdy wzorzec ma pozycje 9
-        // (to_char(123, '000') = '123', to_char(123, '999') = ' 123', to_char(0, '9') = ' ')
-        _ => {
-            if neg {
-                out.insert(0, '-');
-            } else if has_nine && !zero {
-                out.insert(0, ' ');
-            }
-        }
-    }
+    apply_sign(&mut out);
     if eeee {
-        out.push_str(&format!("E{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs()));
+        out.push_str(&format!("e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs()));
     }
     if fm {
-        // FM: bez spacji wiodących i bez zer końcowych ułamka
+        // FM: bez spacji wiodących, bez zer końcowych ułamka (kropka zostaje), bez końcowej spacji MI
         let mut t = out.trim_start_matches(' ').to_string();
         if seen_dot && !eeee {
             while t.ends_with('0') {
                 t.pop();
             }
-            if t.ends_with('.') {
+        }
+        if sign == 'M' {
+            while t.ends_with(' ') {
                 t.pop();
             }
         }
         out = t;
     }
     Ok(out)
+}
+
+/// Czy wzorzec kończy się z włączonym FM (ostatni węzeł FM przełącza tryb).
+fn fm_flag(nodes: &[Node]) -> bool {
+    let mut fm = false;
+    for node in nodes {
+        if matches!(node, Node::Key(Key::Fm, _)) {
+            fm = !fm;
+        }
+    }
+    fm
 }
 
 // ---------------------------------------------------------------- to_date / to_timestamp
@@ -601,9 +614,10 @@ impl<'a> In<'a> {
 
     fn digits(&mut self, width: usize, key: &str) -> Result<i64> {
         self.skip_ws();
+        // FX dotyczy literałów, nie szerokości pól – cyfry zawsze od 1 do width
         let n = self.rest.bytes().take_while(u8::is_ascii_digit).count();
-        let take = if self.fx { width } else { n.min(width).max(1) };
-        if n < take || (self.fx && n != width) {
+        let take = n.min(width).max(1);
+        if n < take {
             return Err(sql_err("22007", format!("invalid value \"{}\" for \"{key}\"", self.rest)));
         }
         let (d, rest) = self.rest.split_at(take);
@@ -664,7 +678,7 @@ fn roman_parse(s: &str) -> Option<i64> {
     Some(total)
 }
 
-fn parse_fields(input: &str, pattern: &str) -> Result<DateParse> {
+fn parse_fields(input: &str, pattern: &str, year: i64) -> Result<DateParse> {
     let nodes = tokenize(pattern, false)?;
     let mut p = DateParse::default();
     let mut in_ = In { rest: input.trim(), fx: false };
@@ -704,9 +718,12 @@ fn parse_fields(input: &str, pattern: &str) -> Result<DateParse> {
             Key::Yy => p.yy = Some(in_.digits(2, "YY")?),
             Key::Iyyy => p.iso_y = Some(in_.digits(4, "IYYY")?),
             Key::Iy => p.iso_y = Some(2000 + in_.digits(2, "IY")?),
-            Key::Y | Key::I => return Err(sql_err("0A000", "single-digit year (Y/RR) in to_date/to_timestamp is not supported yet")),
+            Key::Y => p.y = Some(year.div_euclid(10) * 10 + in_.digits(1, "Y")?),
+            Key::I => p.iso_y = Some(year.div_euclid(10) * 10 + in_.digits(1, "I")?),
             Key::Mm => {
                 let m = in_.digits(2, "MM")?;
+                // PostgreSQL: miesiąc 0 przechodzi na styczeń
+                let m = if m == 0 { 1 } else { m };
                 if !(1..=12).contains(&m) {
                     return Err(sql_err("22008", format!("date/time field value out of range: \"{m}\"")));
                 }
@@ -789,9 +806,7 @@ fn parse_fields(input: &str, pattern: &str) -> Result<DateParse> {
             _ => return Err(sql_err("0A000", format!("numeric format key {key} in a datetime pattern"))),
         }
     }
-    if !in_.rest.trim().is_empty() {
-        return Err(sql_err("22007", format!("invalid value \"{}\" for the format", in_.rest)));
-    }
+    // PostgreSQL ignoruje nadmiarowe wejście po wyczerpaniu wzorca
     Ok(p)
 }
 
@@ -808,11 +823,15 @@ fn assemble_days(p: &DateParse) -> Result<i64> {
         let start = jan4 - ((jan4 + 3).rem_euclid(7));
         start + doy - 1
     } else {
+        // bez roku PostgreSQL daje rok 0 (1 BC) – Jadeite nie ma lat BC
+        if p.y.is_none() && p.iso_y.is_none() && p.yy.is_none() {
+            return Err(sql_err("22008", "date/time field value out of range: year 0 (BC) is not supported"));
+        }
         let mut y = p.y.or(p.iso_y).unwrap_or(1);
         if let Some(yy) = p.yy {
             let base = match p.cc {
                 Some(cc) => (cc - 1) * 100,
-                None => if yy <= 68 { 2000 } else { 1900 },
+                None => if yy > 69 { 1900 } else { 2000 }, // PostgreSQL: 00–69 → 2000–2069, 70–99 → 1970–1999
             };
             y = base + yy;
         }
@@ -860,14 +879,14 @@ fn assemble_time(p: &DateParse) -> Result<i64> {
     Ok(((hh * 60 + mi) * 60 + ss) * 1_000_000 + us)
 }
 
-pub fn to_date(input: &str, pattern: &str) -> Result<i32> {
-    let p = parse_fields(input, pattern)?;
+pub fn to_date(input: &str, pattern: &str, year: i64) -> Result<i32> {
+    let p = parse_fields(input, pattern, year)?;
     let days = assemble_days(&p)?;
     super::datetime::check_date(days)
 }
 
-pub fn to_timestamp(input: &str, pattern: &str) -> Result<i64> {
-    let p = parse_fields(input, pattern)?;
+pub fn to_timestamp(input: &str, pattern: &str, year: i64) -> Result<i64> {
+    let p = parse_fields(input, pattern, year)?;
     let days = assemble_days(&p)?;
     let time = assemble_time(&p)?;
     let local = days * DAY + time;
@@ -884,6 +903,15 @@ pub fn to_timestamp_epoch(seconds: f64) -> Result<i64> {
 }
 
 // ---------------------------------------------------------------- format()
+
+/// Tekst wartości jak w `concat`: boolean to `t`/`f` (nie `true`/`false`), `char(n)` ze spacjami.
+fn piece(v: &Value) -> String {
+    match v {
+        Value::Boolean(b) => if *b { "t" } else { "f" }.to_string(),
+        Value::Char(s) => s.clone(),
+        v => v.to_string(),
+    }
+}
 
 pub fn format(fmt: &str, args: &[Value]) -> Result<String> {
     let mut out = String::new();
@@ -920,18 +948,18 @@ pub fn format(fmt: &str, args: &[Value]) -> Result<String> {
         };
         let v = args.get(idx).ok_or_else(|| sql_err("22023", "too few arguments for format()"))?;
         let piece = match conv {
-            's' => if v.is_null() { String::new() } else { v.to_string() },
+            's' => if v.is_null() { String::new() } else { piece(v) },
             'I' => {
                 if v.is_null() {
                     return Err(sql_err("22004", "null values cannot be formatted as an SQL identifier"));
                 }
-                format!("\"{}\"", v.to_string().replace('"', "\"\""))
+                format!("\"{}\"", piece(v).replace('"', "\"\""))
             }
             'L' => {
                 if v.is_null() {
                     "NULL".to_string()
                 } else {
-                    let s = v.to_string();
+                    let s = piece(v);
                     if s.contains('\\') {
                         format!("E'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
                     } else {

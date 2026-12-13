@@ -11,9 +11,9 @@ supported); Jadeite never silently does something different.
     - Window frames `RANGE n` and `GROUPS`.
     - `DEFERRABLE` foreign keys.
 - **Functions:** regular expressions (`~`, `regexp_*`, `substring(x FROM 'pattern')`) are missing.
-  `to_char(interval, ...)` and the `SP` format suffix give `0A000`; single-digit `Y`/`I` year in `to_date` /
-  `to_timestamp` patterns (current-year dependent) gives `0A000`. `sqrt`, `exp`, `ln`, `log` and `power` work on
-  `double precision` but not on `numeric`.
+  `to_char(interval, ...)` and the `SP` format suffix give `0A000`. Without a year in a `to_date`/`to_timestamp`
+  pattern PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008`. `sqrt`, `exp`, `ln`, `log` and
+  `power` work on `double precision` but not on `numeric`.
 - **Views:** no `TEMP` or `RECURSIVE` views, and the only `WITH (...)` option is `check_option`. `ALTER VIEW` supports
   only `RENAME`. Writing works through simple views only (no `INSTEAD OF` triggers or rules), and view columns
   have no defaults of their own. A column that a view uses in `JOIN ... USING` cannot be renamed yet (`0A000`).

@@ -356,7 +356,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
   transakcje blokujące różne wiersze czekają na siebie, a `SKIP LOCKED` czeka zamiast pomijać.
 - Funkcje skalarne: brak wyrażeń regularnych (`substring(x FROM 'wzorzec')`, `regexp_*`) oraz
   `sqrt`/`exp`/`ln`/`log`/`power` dla `numeric` – te dają `0A000` (dla `numeric` z podpowiedzią, by rzutować na `double precision`).
-  `to_char(interval, ...)`, sufiks `SP` i jednocyfrowy rok `Y`/`I` we wzorcach wejściowych też dają `0A000`.
+  `to_char(interval, ...)` i sufiks `SP` też dają `0A000`; brak roku we wzorcu `to_date` daje `22008` (PostgreSQL zwraca datę BC, której Jadeite nie ma).
 - Funkcje zwracające wiersze działają tylko w FROM (nie w liście SELECT); `LATERAL` przed podzapytaniem jeszcze nieobsługiwany.
 - Strefa czasowa zawsze UTC, daty tylko w formacie ISO; `INTERVAL` bez nieskończoności i bez stylów wyjścia innych niż domyślny PostgreSQL; `NUMERIC` bez `NaN` i nieskończoności. Nieobsługiwana składnia PostgreSQL daje błąd `0A000`.
 - PITR: do odtwarzania nadaje się kopia z `backup_to` (z tym samym szyfrowaniem) – kopia z nowym kluczem lub odszyfrowana zaczyna
