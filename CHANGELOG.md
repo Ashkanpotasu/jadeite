@@ -6,6 +6,35 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
+## [0.4.0] – unreleased
+
+Focus: server mode, as in H2.
+
+### Added
+
+- **Server mode.** `JadeiteServer`, a class with `main()` in the driver JAR, accepts TCP connections from the JDBC
+  driver. The application only changes its URL: `jdbc:jadeite:tcp://host:port/path`.
+    - Start it with `java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteServer --dir ./data --port 9137`.
+    - The protocol is Jadeite's own (the embedded FFI format framed over TCP), not PostgreSQL's: psql and pgAdmin do
+      not connect. JDBC tools such as DBeaver or DataGrip work with the driver JAR added manually.
+    - One server serves many databases. Paths are relative to `--dir` and cannot escape it; backup targets and the
+      WAL archive directory are confined the same way (the server creates the archive directory).
+    - `jdbc:jadeite:tcp://host:port/mem:name` is an in-memory database in the server process, shared by connections
+      that use the same name.
+    - Transactions, MVCC, savepoints, streaming, arrays and all SQL work exactly as embedded. When a client
+      disconnects, its open transaction is rolled back and its cursors are closed.
+    - Driver methods work over TCP: `backupTo`, `checkpoint`, `changePassword`, `lastCommit`, `getIndexInfo`.
+      `restore` and `pruneArchive` are local file operations — run them on the server host (`0A000` remotely).
+    - Tested with the same Spring Boot acceptance scenarios over TCP: Flyway, Liquibase and Hibernate DDL.
+- **Server security**: password authentication and TLS.
+    - `--password` on the server, `serverPassword` in the URL; constant-time comparison, `28000` on mismatch.
+      `password` remains the database encryption password.
+    - `--tls-keystore` (PKCS12/JKS) with `--tls-password` on the server; `tls=true`, `sslTrustStore` and
+      `sslTrustStorePassword` in the URL. The client verifies the certificate chain (without a truststore: the JVM's
+      trusted CAs) and the hostname, so the certificate needs a SAN for the address.
+    - The server listens on loopback by default, where the password and TLS are optional. `--bind` on another
+      interface requires both.
+
 ## [0.3.0] – 2026-12-13
 
 Focus: arrays, as in PostgreSQL.
@@ -226,6 +255,7 @@ First public release.
   Flyway 12+ and Liquibase 5+ plugins, all inside the driver JAR.
 - **Tested** with a Spring Boot application using Hibernate with Flyway, and the same application with Liquibase.
 
+[0.4.0]: https://github.com/Ashkanpotasu/jadeite/compare/v0.3.0...main
 [0.3.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Ashkanpotasu/jadeite/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.1.0

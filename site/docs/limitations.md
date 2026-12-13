@@ -61,6 +61,16 @@ supported); Jadeite never silently does something different.
   database.
 - **In-memory databases** with `keepAlive=true` live until the process ends; there is no `SHUTDOWN` yet.
 
+## Server mode
+
+- **The protocol is Jadeite's own**, not PostgreSQL's: psql and pgAdmin do not connect. JDBC tools (DBeaver,
+  DataGrip) work with the driver JAR added manually.
+- **`restore` and `pruneArchive` are local operations** — run them on the server host; over a server connection
+  they give `0A000`.
+- **One writer per database**, as embedded; `busyTimeout` applies on the server.
+- **No query timeouts or cancellation over the network** (as in embedded JDBC).
+- Backup targets and the WAL archive directory are confined to the server directory.
+
 ## Encryption, backup and recovery
 
 - **Encryption is chosen when a database is created.** To encrypt or decrypt an existing database, make a backup

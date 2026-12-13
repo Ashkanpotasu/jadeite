@@ -107,6 +107,54 @@ JadeiteDriver.restore(Path.of("restored.jdt"), Path.of("./backup/app.jdt"), Path
         RestoreTarget.time(Instant.parse("2026-12-24T18:00:00Z")), null);
 ```
 
+## Server mode <small>0.4.0</small>
+
+Like H2, Jadeite can run as a server that applications connect to over TCP. The server is a class in the driver JAR:
+
+```bash
+java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteServer --dir ./data --port 9137
+```
+
+Only the URL changes — Hibernate, Flyway, Liquibase and transactions work as embedded:
+
+```properties
+spring.datasource.url=jdbc:jadeite:tcp://localhost:9137/app.jdt
+```
+
+- Paths are relative to `--dir` and cannot escape it; one server serves many databases.
+- `jdbc:jadeite:tcp://host:port/mem:name` is an in-memory database in the server process, shared by connections
+  that use the same name.
+- Transactions, MVCC and streaming work as embedded; when a client disconnects, its open transaction is rolled back.
+- `backupTo` (the target stays inside the server directory), `checkpoint`, `changePassword` and `lastCommit` work
+  over TCP. `restore` and `pruneArchive` are local file operations — run them on the server host.
+- The protocol is Jadeite's own, not PostgreSQL's: psql and pgAdmin do not connect. JDBC tools such as DBeaver or
+  DataGrip work after adding the driver JAR manually.
+
+### Security
+
+By default the server listens on loopback only, where a password and TLS are optional. Listening on another
+interface (`--bind`) requires both:
+
+```bash
+# self-signed certificate for localhost (the SAN must match the address clients use)
+keytool -genkeypair -alias jadeite -keyalg RSA -keysize 2048 -validity 365 \
+    -dname "CN=localhost" -ext "SAN=dns:localhost,ip:127.0.0.1" \
+    -keystore server.p12 -storetype PKCS12 -storepass changeit
+keytool -exportcert -alias jadeite -keystore server.p12 -storepass changeit -file server.cer
+keytool -importcert -alias jadeite -file server.cer -keystore trust.p12 -storetype PKCS12 -storepass changeit -noprompt
+
+java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteServer --dir ./data \
+    --password *** --tls-keystore server.p12 --tls-password changeit
+```
+
+```properties
+spring.datasource.url=jdbc:jadeite:tcp://localhost:9137/app.jdt;serverPassword=secret;tls=true;sslTrustStore=trust.p12;sslTrustStorePassword=changeit
+```
+
+The client verifies the certificate chain against the truststore (without `sslTrustStore`: the JVM's trusted CAs)
+and the hostname, so the certificate needs a SAN for the address. A wrong server password gives `28000`.
+`password` in the URL remains the database encryption password, separate from `serverPassword`.
+
 ## Rust
 
 The crate is not on crates.io yet; use it from Git:

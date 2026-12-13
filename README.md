@@ -1,9 +1,10 @@
 # Jadeite
 
 Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
-z dostępem z Javy (JDBC). Stan: **wersja 0.3.0 w Maven Central** (`io.github.ashkanpotasu:jadeite`); fazy 1–8 gotowe, w fazie 9 zostaje opcjonalny tryb serwerowy – tabele, indeksy, klucze obce, tablice i SQL
+z dostępem z Javy (JDBC). Stan: **wersja 0.3.0 w Maven Central** (`io.github.ashkanpotasu:jadeite`); fazy 1–9 gotowe – tabele, indeksy, klucze obce, tablice i SQL
 w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; sterownik JDBC dla Javy 22+ z obsługą
-Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika).
+Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika);
+tryb serwerowy jak w H2 – w niewydanej jeszcze wersji 0.4.0.
 
 Strona projektu (po angielsku): **<https://ashkanpotasu.github.io/jadeite/>** – start, funkcje, porównanie z H2/SQLite, ograniczenia.
 Zmiany w kolejnych wersjach: [CHANGELOG.md](CHANGELOG.md).
@@ -78,6 +79,45 @@ Liquibase (5+) też znajduje obsługę Jadeite w JAR-ze sterownika (w changelogu
 `update`, `rollback`, `validate`, `dropAll` (`spring.liquibase.drop-first`) i warunki (`tableExists`, `columnExists`, `indexExists`,
 `sequenceExists`, `foreignKeyConstraintExists`, `sqlCheck`...). Liquibase od wersji 5 ma licencję FSL (nie Apache) – sterownik
 jej nie dołącza, aplikacja dodaje Liquibase sama (np. `spring-boot-starter-liquibase`).
+
+## Tryb serwerowy (0.4.0)
+
+Jak w H2: serwer to klasa z `main()` w JAR-ze sterownika, a aplikacja zmienia tylko adres JDBC.
+
+```bash
+java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteServer --dir ./data --port 9137
+```
+```properties
+spring.datasource.url=jdbc:jadeite:tcp://localhost:9137/app.jdt
+spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
+```
+
+- Ścieżki są względem `--dir` i nie mogą z niego wychodzić (także cel kopii zapasowej i katalog `walArchive`);
+  jeden serwer obsługuje wiele baz. `jdbc:jadeite:tcp://host:port/mem:nazwa` to baza w pamięci procesu serwera.
+- Transakcje, MVCC, savepointy, streaming, tablice i cały SQL działają jak w trybie wbudowanym; rozłączenie klienta
+  wycofuje jego otwartą transakcję. Metody sterownika (`backupTo`, `checkpoint`, `changePassword`, `lastCommit`)
+  działają po TCP; `restore`/`pruneArchive` to operacje lokalne – uruchamiaj je na hoście serwera.
+- Protokół jest **własny, nie PostgreSQL**: psql i pgAdmin się nie połączą; DBeaver/DataGrip działają po ręcznym
+  dodaniu sterownika.
+- Bezpieczeństwo: domyślnie nasłuch tylko na 127.0.0.1 (hasło i TLS opcjonalne); `--bind` na inny interfejs wymaga
+  hasła (`--password`, w adresie `serverPassword`) **i** TLS (`--tls-keystore` PKCS12/JKS + `--tls-password`;
+  w adresie `tls=true`, `sslTrustStore`, `sslTrustStorePassword`). Klient sprawdza łańcuch certyfikatu i nazwę hosta
+  (certyfikat musi mieć SAN dla adresu). Złe hasło → `28000`.
+
+```bash
+# certyfikat self-signed dla localhost (SAN musi pasować do adresu, którego używa klient)
+keytool -genkeypair -alias jadeite -keyalg RSA -keysize 2048 -validity 365 \
+    -dname "CN=localhost" -ext "SAN=dns:localhost,ip:127.0.0.1" \
+    -keystore serwer.p12 -storetype PKCS12 -storepass changeit
+keytool -exportcert -alias jadeite -keystore serwer.p12 -storepass changeit -file serwer.cer
+keytool -importcert -alias jadeite -file serwer.cer -keystore trust.p12 -storetype PKCS12 -storepass changeit -noprompt
+
+java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteServer --dir ./data \
+    --password *** --tls-keystore serwer.p12 --tls-password changeit
+```
+```properties
+spring.datasource.url=jdbc:jadeite:tcp://localhost:9137/app.jdt;serverPassword=secret;tls=true;sslTrustStore=trust.p12;sslTrustStorePassword=changeit
+```
 
 ## Przykład: SQL
 
@@ -239,6 +279,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 | Transakcje | ACID: `begin()/commit()/rollback()`, autocommit; WAL z odtwarzaniem po awarii; tryby trwałości `Full` (fsync przy commicie) i `Normal` |
 | Savepointy | `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT` jak w PostgreSQL (także cofanie DDL i `SET`; po błędzie w transakcji wolno wrócić do savepointu), w Ruście `tx.savepoint/rollback_to/release`, w JDBC `Connection.setSavepoint` – działa `PROPAGATION_NESTED` w Springu (z `JdbcTransactionManager`) |
 | Baza w pamięci | `Db::memory()`, w JDBC `jdbc:jadeite:mem:nazwa` (wspólna dla połączeń w procesie, `keepAlive`) i `jdbc:jadeite:mem:` (prywatna); te same transakcje, MVCC i SQL co w pliku, bez dysku – autocommit ~510 tys. INSERT/s (plik: ~260/s z `Full`, ~59 tys./s z `Normal`); zapis do pliku przez `backup_to` |
+| Tryb serwerowy | jak w H2 (0.4.0): `JadeiteServer` z `main()` w JAR-ze sterownika, URL `jdbc:jadeite:tcp://host:port/ścieżka`; własny protokół (nie PostgreSQL – psql/pgAdmin się nie połączą, DBeaver/DataGrip po dodaniu sterownika); wiele baz na serwerze, ścieżki ograniczone do katalogu; hasło + TLS (poza loopback wymagane); transakcje, MVCC, streaming i metody sterownika jak wbudowane; rozłączenie klienta = rollback |
 | Współbieżność | MVCC: czytelnicy widzą spójny snapshot i nie blokują pisarza (ani on ich); jeden pisarz naraz; group commit (wspólny fsync dla commitów z wielu wątków) |
 | Kopia zapasowa | online ze snapshotu (bez blokowania pracy), atomowa (plik pojawia się dopiero gotowy), każda strona sprawdzona; przy okazji zaszyfrowanie, odszyfrowanie lub wymiana klucza |
 | Odtwarzanie do chwili (PITR) | archiwum WAL (`Options::wal_archive`, w JDBC `walArchive`): przy checkpoincie zatwierdzone transakcje trafiają do segmentu (zapis atomowy, w zaszyfrowanej bazie zaszyfrowany); każda transakcja ma numer i czas commitu; `restore` z kopii zapasowej do końca archiwum, do chwili, do numeru transakcji albo do punktu z `pg_create_restore_point`; dziura w archiwum, uszkodzony segment albo nieosiągnięty cel to błąd, nie cichy, niepełny wynik; `prune_archive` usuwa segmenty sprzed kopii |
@@ -306,6 +347,8 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 - JDBC: brak `CallableStatement`, `ParameterMetaData`, `getBlob`/`getClob` (są `getBytes`/`getString`), wyników
   przewijanych i modyfikowalnych, `Statement.cancel` i limitu czasu zapytania, sekwencji `{fn ...}`. Bazy w pamięci z `keepAlive=true`
   nie da się usunąć przed końcem procesu (brak odpowiednika `SHUTDOWN` z H2).
+- Tryb serwerowy: własny protokół (psql/pgAdmin się nie połączą); `restore`/`pruneArchive` tylko lokalnie na hoście serwera
+  (`0A000` zdalnie); jeden pisarz na bazę jak w trybie wbudowanym; brak limitu czasu zapytań i anulowania po sieci.
 - Liquibase: brak zmian wymagających procedur i wyzwalaczy (Jadeite ich nie ma); `diff` i `generateChangelog` nie są testowane.
 - `SET`: tylko parametry `hnsw.*`; inne (`search_path`, `TIME ZONE`, `TRANSACTION`...) i `SHOW ALL` dają `0A000`.
 - `SELECT ... FOR UPDATE` (także `FOR SHARE`, `OF`, `NOWAIT`, `SKIP LOCKED`) blokuje całą bazę do końca transakcji, a nie pojedyncze
@@ -340,7 +383,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
 7. ✅ Szyfrowanie, kompresja dużych wartości
 8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅, indeksy na wyrażeniach i częściowe ✅), wyszukiwanie pełnotekstowe (typy, funkcje, ranking ✅; indeks GIN ✅), wektorowe (typy, operatory, funkcje ✅; sesja i `SET` ✅; indeks HNSW ✅), PITR ✅
-9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, Liquibase ✅, `INTERVAL` ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions ✅ – 0.1.0, 0.2.0, 0.3.0; tryb serwerowy – opcjonalnie, później)
+9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, Liquibase ✅, `INTERVAL` ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions ✅ – 0.1.0, 0.2.0, 0.3.0; tryb serwerowy ✅ – 0.4.0, niewydany)
 
 ## Licencja
 

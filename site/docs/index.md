@@ -40,7 +40,8 @@ spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
     ---
 
     A JDBC driver for Java 22+ (Foreign Function & Memory API, no JNI) with a Hibernate dialect and Flyway and
-    Liquibase plugins in the same JAR. One JAR runs on Linux, macOS and Windows, x64 and arm64.
+    Liquibase plugins in the same JAR. One JAR runs on Linux, macOS and Windows, x64 and arm64. Run embedded, or
+    connect to a server started from the same JAR (0.4.0).
 
 -   :material-shield-check: **Durable by design**
 
@@ -75,6 +76,7 @@ spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 !!! info "Project status"
 
     Version **0.3.0** is published in Maven Central: PostgreSQL arrays, JDBC `java.sql.Array`, Hibernate array
-    mappings and GIN `array_ops` indexes. See the [changelog](changelog.md).
+    mappings and GIN `array_ops` indexes. Version 0.4.0 adds server mode (TCP connections to a server started from
+    the driver JAR, as in H2) and is ready for release. See the [changelog](changelog.md).
 
 Jadeite is open source under the [Apache License 2.0](https://github.com/Ashkanpotasu/jadeite/blob/main/LICENSE).

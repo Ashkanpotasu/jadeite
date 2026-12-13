@@ -1,6 +1,7 @@
 # Why Jadeite
 
 Jadeite is an embedded database, like **H2** and **SQLite**. It runs inside your process, with no server to install.
+Like H2, it can also run as a server when you want one (0.4.0).
 It is not a copy of either. The goal is a better embedded database for Java applications whose production database
 is PostgreSQL, or which want PostgreSQL's SQL without running a server.
 
@@ -44,7 +45,7 @@ their documentation for details.
 | JSON | `jsonb` and `json` with PostgreSQL operators and GIN indexes | `JSON` type with basic functions | JSON functions, JSONB storage |
 | Full-text search | PostgreSQL `tsvector` / `tsquery`, 31 languages, GIN | Built-in or Lucene-based | FTS5 extension |
 | Vector search | pgvector-compatible, HNSW | No | Through extensions |
-| Server mode | Not yet | Yes | No |
+| Server mode | Yes (0.4.0), own protocol | Yes | No |
 | Maturity | Young (0.x) | Mature | Extremely mature, very widely deployed |
 
 ## When to choose something else
@@ -53,6 +54,7 @@ their documentation for details.
   at version 0.x.
 - **You need many concurrent writers.** Jadeite allows one writing transaction at a time. Reads never wait, but
   write-heavy workloads from many threads queue up.
-- **You need a server.** Jadeite is embedded only for now; a server mode may come later.
+- **You need PostgreSQL wire-protocol tools.** Jadeite's server speaks its own protocol: psql and pgAdmin do not
+  connect. JDBC tools such as DBeaver work with the driver JAR.
 - **You run Java older than 22.** The driver uses the Foreign Function & Memory API.
 - **You need features from the [limitations](limitations.md) list**, such as regular expressions or `UPDATE ... FROM`.

@@ -19,10 +19,10 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść. Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan: brak przerwanej pracy. Wersja 0.3.0 opublikowana w Maven Central 13 grudnia 2026; dokumentacja po wydaniu zaktualizowana,
-w repozytorium wersja 0.4.0-SNAPSHOT (pom-y) / 0.4.0 (Cargo). Zakres 0.4.0: tryb serwerowy (punkt 14). Kroki 14a–14d gotowe
-i zielone (96 testów JUnit); 14a–14c zacommitowane przez właściciela, **14d czeka na commit** (opis proponowany w czacie).
-Następny krok: 14e (dokumentacja: README, strona, CHANGELOG 0.4.0, CLAUDE.md).
+Stan: brak przerwanej pracy. Wersja 0.3.0 opublikowana w Maven Central 13 grudnia 2026. Zakres 0.4.0: tryb serwerowy
+(punkt 14) – **wszystkie kroki 14a–14e gotowe**, 96 testów JUnit zielonych; 14a–14d zacommitowane przez właściciela,
+**14e (dokumentacja) czeka na commit** (opis proponowany w czacie). 0.4.0 gotowa do wydania – decyzja właściciela
+(RELEASING.md: tag `v0.4.0`, CI, Publish w portalu; potem podbicie wersji do 0.5.0-SNAPSHOT).
 
 ## Cel
 
@@ -96,7 +96,7 @@ jadeite/
 6. ✅ JOIN-y i podzapytania (6a), planer kosztowy (6b), CTE, UNION, funkcje okna (6c) – grudzień 2026
 7. ✅ Szyfrowanie (7a, grudzień 2026: XAES-256-GCM na stronę, klucz z hasła przez Argon2id, szyfrowany też WAL) i kompresja dużych wartości (7b, grudzień 2026: LZ4)
 8. JSON z indeksowaniem, wyszukiwanie pełnotekstowe, wyszukiwanie wektorowe (HNSW), backup online, point-in-time recovery
-9. Sterownik JDBC (FFM) + tryb serwerowy (opcjonalny, jak w H2)
+9. ✅ Sterownik JDBC (FFM) + tryb serwerowy (jak w H2; 0.4.0, grudzień 2026)
 
 **Kolejność od fazy 8 (decyzja właściciela, grudzień 2026): 8a → 8b → faza 9 → 8c–8e.** Pierwsze wydanie do Maven Central (9c) – **na sam koniec**, po 8c–8e (decyzja właściciela, grudzień 2026: nie wypuszczamy nieukończonej bazy; workflow CI zostaje i testuje każdy commit). Powód: testem akceptacyjnym
 jest aplikacja Spring Boot + Hibernate + Flyway, a dopiero sterownik JDBC pokaże, czego naprawdę brakuje.
@@ -140,7 +140,7 @@ czas i awarie – jak TigerBeetle).
      LATERAL); indeksy częściowe (`WHERE`) razem z indeksami na wyrażeniach; w API `Value::Jsonb(Jsonb)` (własny typ,
      `Jsonb::parse`, `Display` jak w PostgreSQL) i `Value::Json(..)`. Na później: `jsonpath`. Kroki (osobne commity):
      ✅ 8b1 typy + operatory + funkcje (format 9), ✅ 8b2 funkcje w FROM, ✅ 8b3 indeksy na wyrażeniach i częściowe (format 10).
-   - potem **faza 9** (podział zatwierdzony przez właściciela, grudzień 2026): ✅ **9a** repozytorium jako `core/` (Rust) + `ffi/` (biblioteka natywna z API w C) + `jdbc/` (Maven), wiązania FFM, podstawowy JDBC (Driver, Connection, Statement, PreparedStatement, ResultSet, transakcje, SQLState), biblioteka ładowana z JAR-a, testy JUnit; ✅ **9b** `DatabaseMetaData`, `JadeiteDialect` (Hibernate), wtyczka Flyway, test akceptacyjny Spring Boot + Hibernate + Flyway; ✅ **9b+** luki znalezione testem 9b: funkcje skalarne, `SELECT ... FOR UPDATE`, typy `real` i `char(n)` (format 11); ✅ **9e** `INTERVAL` (format 12, protokół 4; grudzień 2026); ✅ **9d** wtyczka Liquibase (grudzień 2026; test w sterowniku + ta sama aplikacja Spring Boot na Liquibase); ✅ **9c** biblioteki dla Linux/macOS/Windows × x64/arm64 (GitHub Actions) i publikacja do Maven Central – **wersja 0.1.0 opublikowana 11 grudnia 2026** (`io.github.ashkanpotasu:jadeite`). Tryb serwerowy osobno, na koniec. Wyniki zapytań idą do Javy **strumieniowo** (porcjami wierszy, jak kursor), nie całe naraz (decyzja właściciela).
+   - potem **faza 9** (podział zatwierdzony przez właściciela, grudzień 2026): ✅ **9a** repozytorium jako `core/` (Rust) + `ffi/` (biblioteka natywna z API w C) + `jdbc/` (Maven), wiązania FFM, podstawowy JDBC (Driver, Connection, Statement, PreparedStatement, ResultSet, transakcje, SQLState), biblioteka ładowana z JAR-a, testy JUnit; ✅ **9b** `DatabaseMetaData`, `JadeiteDialect` (Hibernate), wtyczka Flyway, test akceptacyjny Spring Boot + Hibernate + Flyway; ✅ **9b+** luki znalezione testem 9b: funkcje skalarne, `SELECT ... FOR UPDATE`, typy `real` i `char(n)` (format 11); ✅ **9e** `INTERVAL` (format 12, protokół 4; grudzień 2026); ✅ **9d** wtyczka Liquibase (grudzień 2026; test w sterowniku + ta sama aplikacja Spring Boot na Liquibase); ✅ **9c** biblioteki dla Linux/macOS/Windows × x64/arm64 (GitHub Actions) i publikacja do Maven Central – **wersja 0.1.0 opublikowana 11 grudnia 2026** (`io.github.ashkanpotasu:jadeite`). Tryb serwerowy ✅ w 0.4.0 (punkt 14; grudzień 2026). Wyniki zapytań idą do Javy **strumieniowo** (porcjami wierszy, jak kursor), nie całe naraz (decyzja właściciela).
      A po niej:
    - **8c**: pełny tekst (`tsvector`/`tsquery`, `@@`, indeks odwrócony GIN – też dla `jsonb @>`). Decyzje właściciela (grudzień 2026):
      dwa kroki – **8c1** typy `tsvector`/`tsquery`, `to_tsvector`, `to_tsquery`, `plainto_`/`phraseto_`/`websearch_to_tsquery`, `@@`,
@@ -281,11 +281,15 @@ czas i awarie – jak TigerBeetle).
      pożyczał połączenie z puli, która łączyła się z ubitym serwerem, i `borrow` czekał 30 s (surefire ubijał JVM); diagnoza z `jstack`.
      Pełny `DriverTest` w trybie zdalnym pominięty (opcja w planie; testy PITR/plikowe są z natury lokalne).
      Pełny zestaw zielony: 96 testów (64 sterownika + 32 Spring).
-   - **14e** dokumentacja: README, strona, CHANGELOG 0.4.0, CLAUDE.md.
+   - ✅ **14e** dokumentacja (13 grudnia 2026): CHANGELOG (sekcja 0.4.0 – unreleased), README (stan „fazy 1–9 gotowe",
+     sekcja „Tryb serwerowy (0.4.0)" z przykładami i keytool, wiersz w tabeli funkcji, ograniczenia, plan),
+     strona: `getting-started.md` (sekcja Server mode + Security), `features.md` (sekcja), `limitations.md` (sekcja),
+     `comparison.md` (wiersz tabeli i intro), `index.md` (notka statusu i karta). **0.4.0 gotowa do wydania** –
+     decyzja i tag należą do właściciela (RELEASING.md).
    Propozycje do zatwierdzenia przy planie: domyślny port **9137**, nazwy kluczy/flag jak wyżej, plaintext tylko na loopback,
    `restore`/`pruneArchive` zdalnie nieobsługiwane w 0.4.0.
 
-## Stan obecny (fazy 1–8, 9a–9e; wydania 0.1.0, 0.2.0 i 0.3.0 w Maven Central)
+## Stan obecny (fazy 1–9; wydania 0.1.0, 0.2.0 i 0.3.0 w Maven Central; 0.4.0 gotowa do wydania)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 

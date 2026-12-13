@@ -144,6 +144,19 @@ SELECT id FROM item ORDER BY embedding <=> '[1,0.5,0.05]' LIMIT 5;
 | Corruption | Damaged data gives an error, never a crash; `check_integrity()` verifies the whole file |
 | In-memory | Same engine without a disk (0.2.0) |
 
+## Server mode <small>0.4.0</small>
+
+Like H2: a server started from the driver JAR (`JadeiteServer` with `main()`; flags `--dir`, `--port`, `--password`,
+`--bind`, `--tls-keystore`, `--tls-password`), and the application only changes its URL to
+`jdbc:jadeite:tcp://host:port/path`.
+
+- Jadeite's own protocol over TCP (the embedded FFI format framed), not PostgreSQL's.
+- One server, many databases; paths confined to the server directory; `mem:` databases in the server process.
+- Password authentication (constant-time comparison) and TLS with certificate and hostname verification;
+  loopback by default, other interfaces require both.
+- Everything works as embedded: transactions, MVCC, savepoints, streaming, arrays, Hibernate/Flyway/Liquibase,
+  `backupTo`, `checkpoint`, `changePassword`, `lastCommit`. A disconnected client's transaction is rolled back.
+
 ## Performance
 
 Measured on a MacBook Air (Apple Silicon), 1 million rows. These are Jadeite's own numbers;
