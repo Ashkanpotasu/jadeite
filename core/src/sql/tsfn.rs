@@ -470,7 +470,7 @@ pub fn eval_ts(c: &TsCall, row: &[Value], cx: Subqueries) -> Result<Value> {
                     v => string(v)?,
                 };
                 if w.is_empty() {
-                    return Err(sql_err("22023", "lexeme array may not contain empty strings"));
+                    return Err(sql_err("2200F", "lexeme array may not contain empty strings"));
                 }
                 lexemes.push(Lexeme { word: w.into(), positions: Box::new([]) });
             }

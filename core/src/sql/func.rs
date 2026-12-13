@@ -509,12 +509,12 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
             return Ok(Value::Text(v[1..].iter().filter_map(piece).collect::<Vec<_>>().join(sep)));
         }
         Scalar::ConcatVariadic => {
-            let Value::Array(arr) = &v[0] else { return Ok(Value::Text(String::new())) };
+            let Value::Array(arr) = &v[0] else { return Ok(Value::Null) };
             return Ok(Value::Text(arr.to_string_with("", None)));
         }
         Scalar::ConcatWsVariadic => {
             let Some(sep) = v[0].as_str() else { return Ok(Value::Null) };
-            let Value::Array(arr) = &v[1] else { return Ok(Value::Text(String::new())) };
+            let Value::Array(arr) = &v[1] else { return Ok(Value::Null) };
             return Ok(Value::Text(arr.to_string_with(sep, None)));
         }
         Scalar::Greatest | Scalar::Least => {

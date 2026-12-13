@@ -5192,7 +5192,7 @@ fn arrays_like_postgres() {
         "{1,2}|{{1,2},{3,4}}|{{a},{b}}|{1,2.5}|{}");
     assert_eq!(show(&db, "SELECT ARRAY(SELECT id FROM t ORDER BY id DESC), ARRAY(SELECT id FROM t WHERE false)"), "{3,2,1}|{}");
     assert_eq!(show(&db, "SELECT ARRAY(SELECT a FROM t WHERE id < 3 ORDER BY id)"), "{{1,2,3},{4,NULL,6}}");
-    assert_eq!(show(&db, "SELECT ARRAY['1','2']::int[], '{1,2}'::int[] = ARRAY[1,2]::bigint[], '{abcd}'::varchar(2)[]"), "{1,2}|true|{ab}");
+    assert_eq!(show(&db, "SELECT ARRAY['1','2']::int[], '{1,2}'::int[]::bigint[] = ARRAY[1,2]::bigint[], '{abcd}'::varchar(2)[]"), "{1,2}|true|{ab}");
     // ANY / ALL
     assert_eq!(show(&db, "SELECT id FROM t WHERE 2 = ANY(a) OR 'a' = ANY(b) ORDER BY id"), "1; 2");
     assert_eq!(show(&db, "SELECT 5 = ANY(a), 5 <> ALL(a), 4 < ALL(a), 1 = ANY('{1,2}') FROM t ORDER BY id"),
@@ -5252,7 +5252,7 @@ fn array_functions_and_operators() {
     let db = Db::memory().unwrap();
     // operatory ||, @>, <@, &&
     assert_eq!(
-        show(&db, "SELECT ARRAY[1,2] || ARRAY[3,4], ARRAY[1,2] || 3, 0 || ARRAY[1,2], ARRAY['a'] || 'b', 'x' || ARRAY['a']"),
+        show(&db, "SELECT ARRAY[1,2] || ARRAY[3,4], ARRAY[1,2] || 3, 0 || ARRAY[1,2], ARRAY['a'] || 'b'::text, 'x'::text || ARRAY['a']"),
         "{1,2,3,4}|{1,2,3}|{0,1,2}|{a,b}|{x,a}"
     );
     assert_eq!(
@@ -5305,9 +5305,14 @@ fn array_functions_and_operators() {
     db.execute("CREATE TABLE items (grp INT, v INT, arr INT[])", &[]).unwrap();
     db.execute("INSERT INTO items VALUES (1, 10, ARRAY[1,2]), (1, NULL, NULL), (1, 20, ARRAY[3,4]), (2, 5, ARRAY[9,8])", &[]).unwrap();
     assert_eq!(
-        show(&db, "SELECT grp, array_agg(v), array_agg(arr) FROM items GROUP BY grp ORDER BY grp"),
-        "1|{10,NULL,20}|{{1,2},{3,4}}; 2|{5}|{{9,8}}"
+        show(&db, "SELECT grp, array_agg(v) FROM items GROUP BY grp ORDER BY grp"),
+        "1|{10,NULL,20}; 2|{5}"
     );
+    assert_eq!(
+        show(&db, "SELECT grp, array_agg(arr) FROM items WHERE arr IS NOT NULL GROUP BY grp ORDER BY grp"),
+        "1|{{1,2},{3,4}}; 2|{{9,8}}"
+    );
+    assert_eq!(code(&db, "SELECT array_agg(arr) FROM items WHERE grp = 1"), "22004");
     assert_eq!(
         show(&db, "SELECT array_agg(v) FROM items WHERE false"),
         "NULL"
@@ -5326,12 +5331,12 @@ fn array_functions_and_operators() {
     );
     // błędy (w tym VOLATILE w indeksie)
     for (sql, expected) in [
-        ("SELECT ARRAY[[1,2]] || 3", "2202E"),
+        ("SELECT ARRAY[[1,2]] || 3", "22000"),
         ("SELECT ARRAY[[1,2],[3,4]] || ARRAY[5,6,7]", "2202E"),
         ("SELECT ARRAY[1] @> ARRAY[1::bigint]", "42883"),
-        ("SELECT array_position(ARRAY[[1,2]], 1)", "2202E"),
-        ("SELECT array_remove(ARRAY[[1,2]], 1)", "2202E"),
-        ("SELECT array_fill(1, ARRAY[-1])", "2202E"),
+        ("SELECT array_position(ARRAY[[1,2]], 1)", "0A000"),
+        ("SELECT array_remove(ARRAY[[1,2]], 1)", "0A000"),
+        ("SELECT array_fill(1, ARRAY[-1])", "54000"),
         ("SELECT array_fill(1, ARRAY[2,NULL])", "22004"),
         ("SELECT trim_array(ARRAY[1,2], 3)", "2202E"),
         ("SELECT array_sample(ARRAY[1,2], -1)", "22023"),
@@ -5415,7 +5420,7 @@ fn arrays_in_json_fts_and_vectors() {
         ("SELECT '{1:1}/2'::sparsevec::real[]", "42846"),
         ("SELECT jsonb_build_object(ARRAY[1], 2)", "22023"),
         ("SELECT array_to_tsvector(ARRAY['a',NULL])", "22004"),
-        ("SELECT array_to_tsvector(ARRAY['a',''])", "22023"),
+        ("SELECT array_to_tsvector(ARRAY['a',''])", "2200F"),
     ] {
         assert_eq!(code(&db, sql), expected, "{sql}");
     }

@@ -19,7 +19,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią obu.
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść. Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan: brak przerwanej pracy (krok 1 tablic zatwierdzony i wypchnięty jako `a1f528d`; `array.expected` jeszcze niepobrany z CI).
+Stan: brak przerwanej pracy (kroki 1, 2a i 2b tablic gotowe; `array.expected` z PostgreSQL 19 w repozytorium i wszystkie 786 wyrażeń testu zgodności przechodzą).
 
 ## Cel
 
@@ -218,7 +218,8 @@ czas i awarie – jak TigerBeetle).
    `information_schema`/`DatabaseMetaData`, Hibernate (`List<String>`, `String[]`) z testem w aplikacji Spring Boot, Flyway/Liquibase;
    4 GIN `array_ops` (`@>`, `<@`, `&&`, `=`).
    Stan (grudzień 2026): ✅ krok 1 (format 19) – `array.rs` (wartość, tekst, zapis, klucz), `arrayfn.rs` (wyrażenia), test zgodności
-   `tests/data/postgres/array.sql` (`.expected` policzy CI); ✅ krok 2a – operatory (`||`, `@>`, `<@`, `&&`), funkcje
+   `tests/data/postgres/array.sql` + `array.expected` (policzony na PostgreSQL 19 w CI; 372 wyrażenia, jedyna świadoma różnica
+   w `array.differences`: `ts_filter` z `char[]` zamiast wewnętrznego `"char"[]`); ✅ krok 2a – operatory (`||`, `@>`, `<@`, `&&`), funkcje
    (`array_append/prepend/cat`, `array_ndims/dims/lower/upper/length`, `cardinality`, `array_position(s)`, `array_remove/replace`,
    `array_to_string`, `string_to_array`, `array_fill`, `trim_array`, `array_reverse`, `array_sort`, `array_shuffle`, `array_sample`,
    `generate_subscripts`), agregat `array_agg` (skalary, tablice, okna; bez powiększania `Accumulator`), `VARIADIC` (`concat`,

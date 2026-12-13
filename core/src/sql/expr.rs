@@ -155,7 +155,7 @@ pub enum AggKind {
     /// `jsonb_object_agg`: argument to para z `jsonfn::agg_pair`.
     JsonbObjectAgg,
     /// `array_agg`: zbiera elementy (także NULL) albo tablice o wymiar mniejsze (`array = true`).
-    ArrayAgg { elem: DataType, array: bool },
+    ArrayAgg { elem: DataType, array: bool, distinct: bool },
 }
 
 pub fn is_aggregate(name: &str) -> bool {
@@ -482,12 +482,14 @@ pub fn comparable(op: &str, l: Typed, r: Typed) -> Result<(Typed, Typed)> {
     let before = (l.1, r.1);
     let (l, r) = unify(l, r)?;
     match (l.1, r.1) {
-        // `int[] = bigint[]`: tablice porównuje się element po elemencie, więc obie strony dostają wspólny typ
-        (Ty::Is(a), Ty::Is(b)) if a != b && a.element().is_some() && a.comparable(b) => {
-            let (mut both, t) = common_type(vec![l, r], "ARRAY")?;
-            let r = both.pop().unwrap_or(Bound::Const(Value::Null));
-            let l = both.pop().unwrap_or(Bound::Const(Value::Null));
-            Ok(((l, Ty::Is(t)), (r, Ty::Is(t))))
+        // w PostgreSQL porównania tablic wymagają tego samego typu elementów (`anyarray = anyarray`)
+        (Ty::Is(a), Ty::Is(b)) if a.is_array() || b.is_array() => {
+            let (Some(ea), Some(eb)) = (a.element(), b.element()) else { return Err(no_operator(op, before.0, before.1)) };
+            let same = ea.general() == eb.general() || (ea.is_string() && eb.is_string());
+            if !same || !a.comparable(b) {
+                return Err(no_operator(op, before.0, before.1));
+            }
+            Ok((l, r))
         }
         (Ty::Is(a), Ty::Is(b)) if a.comparable(b) => Ok((l, r)),
         _ => Err(no_operator(op, before.0, before.1)),
@@ -989,7 +991,7 @@ impl<'a> Binder<'a> {
                     Some(e) => (e.general(), true, ty.general()),
                     None => (ty.general(), false, ty.general().array_of()),
                 };
-                (AggKind::ArrayAgg { elem, array }, res)
+                (AggKind::ArrayAgg { elem, array, distinct }, res)
             }
             _ => return Err(missing()),
         };

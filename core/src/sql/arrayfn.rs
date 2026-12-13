@@ -157,26 +157,16 @@ pub fn bind_op(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
                 let arr_ty = elem.array_of();
                 Ok(call(ArrayFn::Cat, vec![cast_if(l.0, a, arr_ty), cast_if(r.0, b, arr_ty)], arr_ty))
             }
-            // tablica || unknown: dla napisów (poza NULL) append (kategoria string wygrywa w PG), inaczej cat
+            // tablica || unknown: jak w PostgreSQL zawsze `array_cat` (parsuje literał jako tablicę)
             (Ty::Is(a), Ty::Unknown) if a.is_array() => {
                 let ea = a.element().unwrap().general();
-                if ea.is_string() && !matches!(r.0, Bound::Const(Value::Null)) {
-                    let r = coerce(r, ea)?;
-                    Ok(call(ArrayFn::Append(ea), vec![l.0, r.0], ea.array_of()))
-                } else {
-                    let r = coerce(r, a)?;
-                    Ok(call(ArrayFn::Cat, vec![l.0, r.0], ea.array_of()))
-                }
+                let r = coerce(r, a)?;
+                Ok(call(ArrayFn::Cat, vec![l.0, r.0], ea.array_of()))
             }
             (Ty::Unknown, Ty::Is(b)) if b.is_array() => {
                 let eb = b.element().unwrap().general();
-                if eb.is_string() && !matches!(l.0, Bound::Const(Value::Null)) {
-                    let l = coerce(l, eb)?;
-                    Ok(call(ArrayFn::Prepend(eb), vec![l.0, r.0], eb.array_of()))
-                } else {
-                    let l = coerce(l, b)?;
-                    Ok(call(ArrayFn::Cat, vec![l.0, r.0], eb.array_of()))
-                }
+                let l = coerce(l, b)?;
+                Ok(call(ArrayFn::Cat, vec![l.0, r.0], eb.array_of()))
             }
             // tablica || skalar → array_append
             (Ty::Is(a), Ty::Is(b)) if a.is_array() => {

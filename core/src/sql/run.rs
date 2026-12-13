@@ -843,7 +843,7 @@ impl Accumulator {
             return Ok(());
         };
         let v = eval(arg, row, cx)?;
-        let keeps_null = matches!(a.kind, AggKind::JsonbAgg | AggKind::ArrayAgg { array: false, .. });
+        let keeps_null = matches!(a.kind, AggKind::JsonbAgg | AggKind::ArrayAgg { .. });
         if (v.is_null() && !keeps_null) || (a.distinct && !self.seen.insert(group_key(std::slice::from_ref(&*v)))) {
             return Ok(());
         }
@@ -853,7 +853,10 @@ impl Accumulator {
             AggKind::JsonbObjectAgg => {
                 self.items.push(jsonfn::split_pair(&v).ok_or_else(|| crate::error::Error::Corruption("bad aggregate pair".into()))?);
             }
-            AggKind::ArrayAgg { elem, array } => {
+            AggKind::ArrayAgg { elem, array, .. } => {
+                if array && v.is_null() {
+                    return Err(crate::error::sql_err("22004", "cannot accumulate null arrays"));
+                }
                 if !matches!(self.best, Value::Array(_)) {
                     self.best = Value::Array(Box::new(super::array::Array::empty(elem)));
                 }
@@ -963,6 +966,10 @@ impl Accumulator {
                 let sum = self.exact.add(&self.int.into())?;
                 Value::Numeric(sum.div(&count).unwrap_or(Ok(sum))?)
             }
+            AggKind::ArrayAgg { elem, array: false, distinct: true } if elem.require(true).is_ok() => match &self.best {
+                Value::Array(arr) => Value::from(arr.sort(false, false)),
+                v => v.clone(),
+            },
             _ => self.best.clone(),
         })
     }

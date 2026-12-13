@@ -283,7 +283,7 @@ impl Array {
     /// `array_append(a, v)` / `a || v`: dopisuje element na końcu tablicy jednowymiarowej (lub pustej).
     pub(crate) fn append(&self, v: Value) -> Result<Array> {
         if self.dims.len() > 1 {
-            return Err(sql_err("2202E", "argument must be empty or one-dimensional array"));
+            return Err(sql_err("22000", "argument must be empty or one-dimensional array"));
         }
         let lower = self.dims.first().map_or(1, |d| d.lower);
         let mut items = self.items.clone();
@@ -295,7 +295,7 @@ impl Array {
     /// `array_prepend(v, a)` / `v || a`: dopisuje element na początku tablicy jednowymiarowej (zachowuje dolny indeks).
     pub(crate) fn prepend(&self, v: Value) -> Result<Array> {
         if self.dims.len() > 1 {
-            return Err(sql_err("2202E", "argument must be empty or one-dimensional array"));
+            return Err(sql_err("22000", "argument must be empty or one-dimensional array"));
         }
         let lower = self.dims.first().map_or(1, |d| d.lower);
         let mut items = Vec::with_capacity(self.items.len() + 1);
@@ -398,7 +398,7 @@ impl Array {
     /// `array_position(a, elem [, start])`: pierwszy indeks elementu w tablicy 1D (NULL pasuje do NULL).
     pub(crate) fn position(&self, needle: &Value, start: Option<i32>) -> Result<Option<i32>> {
         if self.dims.len() > 1 {
-            return Err(sql_err("2202E", "searching for elements in multidimensional arrays is not supported"));
+            return Err(sql_err("0A000", "searching for elements in multidimensional arrays is not supported"));
         }
         let Some(d) = self.dims.first() else { return Ok(None) };
         let skip = match start {
@@ -416,7 +416,7 @@ impl Array {
     /// `array_positions(a, elem)`: wszystkie indeksy pasujących elementów w tablicy 1D (jako `int[]`).
     pub(crate) fn positions(&self, needle: &Value) -> Result<Array> {
         if self.dims.len() > 1 {
-            return Err(sql_err("2202E", "searching for elements in multidimensional arrays is not supported"));
+            return Err(sql_err("0A000", "searching for elements in multidimensional arrays is not supported"));
         }
         let Some(d) = self.dims.first() else { return Ok(Array::empty(DataType::Integer)) };
         let mut out = Vec::new();
@@ -428,13 +428,17 @@ impl Array {
         Ok(Array::new(DataType::Integer, out))
     }
 
-    /// `array_remove(a, elem)`: usuwa wszystkie wystąpienia `elem` z tablicy 1D (dolny indeks wyniku = 1).
+    /// `array_remove(a, elem)`: usuwa wszystkie wystąpienia `elem` z tablicy 1D (zachowuje dolny indeks).
     pub(crate) fn remove(&self, needle: &Value) -> Result<Array> {
         if self.dims.len() > 1 {
-            return Err(sql_err("2202E", "removing elements from multidimensional arrays is not supported"));
+            return Err(sql_err("0A000", "removing elements from multidimensional arrays is not supported"));
         }
+        let Some(d) = self.dims.first() else { return Ok(Array::empty(self.elem)) };
         let items: Vec<Value> = self.items.iter().filter(|v| !same_element(v, needle)).cloned().collect();
-        Ok(Array::new(self.elem, items))
+        if items.is_empty() {
+            return Ok(Array::empty(self.elem));
+        }
+        Array::with_dims(self.elem, vec![Dimension { len: items.len() as u32, lower: d.lower }], items)
     }
 
     /// `array_replace(a, old, new)`: zamienia wszystkie wystąpienia `old` na `new` (dowolne wymiary).
@@ -505,7 +509,7 @@ impl Array {
                 return Err(sql_err("22004", "dimension values cannot be null"));
             };
             if len < 0 {
-                return Err(sql_err("2202E", "dimension value cannot be negative"));
+                return Err(sql_err("54000", "dimension value cannot be negative"));
             }
             let lower = match lowers_arr {
                 None => 1,
@@ -544,6 +548,10 @@ impl Array {
         let stride = self.items.len() / self.dims[0].len as usize;
         let mut dims = self.dims.clone();
         dims[0].len = new_len;
+        // jak w PostgreSQL (`trim_array` używa wycinka): wynik ma dolne indeksy 1
+        for d in &mut dims {
+            d.lower = 1;
+        }
         let items = self.items[..new_len as usize * stride].to_vec();
         Ok(Array { elem: self.elem, dims, items })
     }
@@ -984,8 +992,8 @@ impl TextParser<'_> {
             if !self.eat(']') {
                 return Err(self.malformed("Missing \"]\" after array dimensions."));
             }
-            if i64::from(upper) < i64::from(lower) - 1 {
-                return Err(sql_err("2202E", "upper bound cannot be less than lower bound minus one"));
+            if upper < lower {
+                return Err(sql_err("2202E", "upper bound cannot be less than lower bound"));
             }
             dims.push(Dimension { len: (i64::from(upper) - i64::from(lower) + 1) as u32, lower });
         }

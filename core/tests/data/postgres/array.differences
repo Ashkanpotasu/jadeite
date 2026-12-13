@@ -1,0 +1,5 @@
+# Świadome różnice wobec PostgreSQL: wyrażenie<TAB>wynik w Jadeite. Każda z powodem.
+
+# W PostgreSQL ts_filter przyjmuje wewnętrzny jednobajtowy typ "char"[] (inny niż character(1)[]),
+# którego Jadeite nie wprowadza – u nas ts_filter przyjmuje tablice napisów (char[]/text[]).
+ts_filter('a:1A b:2B c:3C'::tsvector, ARRAY['a','c']::char[])	'a':1A 'c':3C

@@ -2082,22 +2082,31 @@ impl<'a> Parser<'a> {
         let mut height = 0;
         let items = match self.is_op("]") {
             true => Vec::new(),
-            false => self.comma_list(|p| {
-                let (e, h) = match p.is_op("[") {
-                    true => {
-                        let pos = p.pos();
-                        p.advance();
-                        p.depth += 1;
-                        p.check_height(p.depth)?;
-                        let r = p.array_items(pos);
-                        p.depth -= 1;
-                        r?
+            false => {
+                let mut nested: Option<bool> = None;
+                self.comma_list(|p| {
+                    let is_sub = p.is_op("[");
+                    match nested {
+                        None => nested = Some(is_sub),
+                        Some(n) if n != is_sub => return Err(p.unexpected()),
+                        _ => {}
                     }
-                    false => p.expr_bp(0)?,
-                };
-                height = height.max(h);
-                Ok(e)
-            })?,
+                    let (e, h) = match is_sub {
+                        true => {
+                            let pos = p.pos();
+                            p.advance();
+                            p.depth += 1;
+                            p.check_height(p.depth)?;
+                            let r = p.array_items(pos);
+                            p.depth -= 1;
+                            r?
+                        }
+                        false => p.expr_bp(0)?,
+                    };
+                    height = height.max(h);
+                    Ok(e)
+                })?
+            }
         };
         self.expect_op("]")?;
         Ok((Expr::Array(items, pos), self.check_height(height + 1)?))
