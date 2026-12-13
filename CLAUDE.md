@@ -955,7 +955,6 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `sqrt`/`exp`/`ln`/`log`/`power` dla `numeric` (`0A000` z podpowiedzią rzutowania na `double precision`), `log(b, x)`, `width_bucket`;
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
 - Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`, `LATERAL (SELECT ...)`.
-- Tablice (0.3.0): brak pliku testowego formatu 19 (`tests/data/`) – dopisać przy wydaniu 0.3.0, gdy format będzie ostateczny.
 - GIN: tylko jedna część (wielokolumnowy → `0A000`), bez `fastupdate`, parametrów klas operatorów i `gin_pending_list_limit`; `OR` między
   osobnymi członami WHERE nie używa indeksu (`v @@ 'a' OR v @@ 'b'`; `v @@ 'a | b'` – tak); `j <@ stała` bez indeksu (jak w PostgreSQL);
   wpis na parę (term, wiersz) – indeks większy niż w PostgreSQL (tam skompresowane listy wierszy); klucze wierszy z indeksu zbierane
@@ -1278,6 +1277,12 @@ Trzydziesta sesja – 0.3.0, tablice krok 1 (mediana z 5, na przemian z `7d7cba8
 `SQL insert` −4,0%, `SQL select po kluczu` −4,7%, `SQL update` −2,6%, `GROUP BY` −2,1%), poza znanymi skokami krótkich przebiegów
 (`generate_series` −6,9%, `WITH RECURSIVE` −5,2%) oraz znanym skokiem między kompilacjami dla nietkniętej ścieżki `get 64 KiB` z kompresją
 (−19,3%). `Value` zostaje 32 B, `Bound` 40 B.
+
+Trzydziesta pierwsza sesja – 0.3.0, całość po krokach 1–4 (mediana z 5, na przemian z `7d7cba8` / 0.2.0): bez regresji. Gorące ścieżki SQL
+bez zmian (`SQL select po kluczu` −0,1%, `SQL pełny skan z filtrem` −0,0%, `SQL insert` −2,3%, `IDENTITY + UNIQUE` +0,6%, `SQL select przez indeks`
++0,2%, `JOIN po kluczu` −0,1%, `CREATE INDEX USING gin` +3,6%, `@@ przez GIN` +1,4…+1,5%, `INSERT z GIN` +2,7%, HNSW −2,2…+2,8%);
+`SQL update po kluczu` −5,5%, `generate_series` −6,6% (krótki przebieg) oraz ten sam znany skok między kompilacjami dla nietkniętej kompresji
+`get spoza cache 65536 B / 2000 B` (−19,8% / −8,6%).
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

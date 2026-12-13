@@ -9,7 +9,7 @@ is PostgreSQL, or which want PostgreSQL's SQL without running a server.
 **PostgreSQL behaviour, exactly, or a clear error.** H2 offers compatibility modes (`MODE=PostgreSQL`) that imitate
 parts of other databases. Tests can pass on H2 and fail on the real database, or the other way round. Jadeite has one
 dialect, close to PostgreSQL. Where it supports something, it matches PostgreSQL in syntax, types, `NULL` semantics
-and SQLSTATE codes. Where it does not, it fails with `0A000` instead of doing something almost the same. Full-text
+and SQLSTATE codes. Where it does not, it fails with `0A000` instead of doing something almost the same. Arrays, full-text
 search and vectors are checked automatically against a real PostgreSQL server, with pgvector for the vector tests.
 
 **Compatible on the outside, our own on the inside.** Compatibility covers what applications, Hibernate, Flyway and
@@ -24,7 +24,7 @@ an error instead of a crash.
 required exporting and re-importing data. Jadeite aims to avoid that: new versions read old files, and convert
 them automatically if ever needed.
 
-**Modern features built in.** Encryption, online backup, point-in-time recovery, JSON with indexes, full-text search
+**Modern features built in.** Encryption, online backup, point-in-time recovery, PostgreSQL arrays, JSON with indexes, full-text search
 and vector search are part of the database. They are not extensions you build or license separately.
 
 ## Compared with H2 and SQLite
@@ -55,5 +55,4 @@ their documentation for details.
   write-heavy workloads from many threads queue up.
 - **You need a server.** Jadeite is embedded only for now; a server mode may come later.
 - **You run Java older than 22.** The driver uses the Foreign Function & Memory API.
-- **You need features from the [limitations](limitations.md) list**, such as arrays (planned for 0.3.0) or
-  regular expressions.
+- **You need features from the [limitations](limitations.md) list**, such as regular expressions or `UPDATE ... FROM`.

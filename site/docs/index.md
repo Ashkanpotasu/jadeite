@@ -56,12 +56,12 @@ spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
     Optional per-page encryption (XAES-256-GCM, password via Argon2id), online backups while the application keeps
     working, and restore to any moment covered by the WAL archive.
 
--   :material-magnify: **JSON, full-text search and vectors**
+-   :material-magnify: **Arrays, JSON, full-text search and vectors**
 
     ---
 
-    `jsonb` with GIN indexes, PostgreSQL full-text search in 31 languages including Polish, and pgvector-compatible
-    vectors with HNSW indexes.
+    Multi-dimensional PostgreSQL arrays and `jsonb` with GIN indexes, PostgreSQL full-text search in 31 languages
+    including Polish, and pgvector-compatible vectors with HNSW indexes.
 
 -   :material-flash: **Fast for OLTP**
 
@@ -74,7 +74,7 @@ spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 
 !!! info "Project status"
 
-    Version **0.2.0** is published in Maven Central. It adds in-memory databases, savepoints, `TRUNCATE` and views
-    (including writing through views and materialized views). See the [changelog](changelog.md).
+    Version **0.2.0** is published in Maven Central. Version 0.3.0 (PostgreSQL arrays, JDBC `java.sql.Array`,
+    Hibernate array mappings and GIN `array_ops` indexes) is ready for release. See the [changelog](changelog.md).
 
 Jadeite is open source under the [Apache License 2.0](https://github.com/Ashkanpotasu/jadeite/blob/main/LICENSE).

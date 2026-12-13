@@ -5566,3 +5566,63 @@ fn gin_array_ops() {
     assert_eq!(show(&db, "SELECT id FROM indexed WHERE tags @> ARRAY['rust','new']"), "4");
     db.check_integrity().unwrap();
 }
+
+/// Plik zapisany przez wersję z formatem 19 (kolumny tablicowe, klucze B-drzewa i GIN array_ops) otwiera się i działa dalej.
+#[test]
+fn arrays_format_19_file_still_works() {
+    let mut db = TempDb::new();
+    db.db = None;
+    remove(&db.path);
+    std::fs::write(&db.path, include_bytes!("data/format19.jdt")).unwrap();
+    db.reopen();
+    db.check_integrity().unwrap();
+    check(&db, &[
+        ("SELECT id, tags, nums, grid FROM item ORDER BY id",
+         "1|{rust,db}|{1.00,2.50}|{{1,2},{3,4}}; 2|[0:2]={a,NULL,c}|{}|NULL; 3|{}|{1.00}|NULL; 4|NULL|NULL|NULL"),
+        ("SELECT array_dims(tags), array_lower(tags, 1) FROM item WHERE id = 2", "[0:2]|0"),
+        ("SELECT id FROM item WHERE tags @> ARRAY['rust'] ORDER BY id", "1"),
+        ("SELECT id FROM item WHERE tags <@ ARRAY['a','c'] ORDER BY id", "3"),
+        ("SELECT id FROM item WHERE tags && ARRAY['c','db'] ORDER BY id", "1; 2"),
+        ("SELECT id FROM item WHERE tags = '{}'::text[] ORDER BY id", "3"),
+        ("SELECT id FROM item WHERE nums @> ARRAY[1.0] ORDER BY id", "1; 3"),
+        ("SELECT id FROM item ORDER BY tags NULLS LAST, id", "3; 2; 1; 4"),
+        ("SELECT k, label FROM arr_pk ORDER BY k", "{1,2}|first; {1,2,3}|second"),
+    ]);
+    assert!(show(&db, "EXPLAIN SELECT id FROM item WHERE tags @> ARRAY['rust']").contains("Bitmap Index Scan"));
+    assert!(show(&db, "EXPLAIN SELECT id FROM item WHERE nums @> ARRAY[2.5]").contains("Bitmap Index Scan"));
+    db.execute("UPDATE item SET tags[2] = 'sql' WHERE id = 1", &[]).unwrap();
+    db.execute("INSERT INTO item VALUES (5, ARRAY['rust','gin'], ARRAY[3.00], NULL)", &[]).unwrap();
+    db.execute("DELETE FROM item WHERE id = 3", &[]).unwrap();
+    db.reopen();
+    check(&db, &[
+        ("SELECT id, tags FROM item WHERE tags @> ARRAY['rust'] ORDER BY id", "1|{rust,sql}; 5|{rust,gin}"),
+        ("SELECT id FROM item WHERE tags = '{}'::text[] ORDER BY id", ""),
+        ("SELECT id FROM item WHERE nums @> ARRAY[1.0] ORDER BY id", "1"),
+    ]);
+    db.check_integrity().unwrap();
+}
+
+#[test]
+#[ignore]
+fn write_format19_fixture() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/format19.jdt");
+    remove(&path);
+    let db = Db::open(&path).unwrap();
+    for sql in [
+        "CREATE TABLE item (id INT PRIMARY KEY, tags TEXT[], nums NUMERIC(6,2)[], grid INT[][])",
+        "CREATE INDEX item_tags_btree ON item (tags)",
+        "CREATE INDEX item_tags_gin ON item USING gin (tags)",
+        "CREATE INDEX item_nums_gin ON item USING gin (nums)",
+        "INSERT INTO item VALUES (1, ARRAY['rust','db'], ARRAY[1.00, 2.50], ARRAY[[1,2],[3,4]])",
+        "INSERT INTO item VALUES (2, '[0:2]={a,NULL,c}', '{}', NULL)",
+        "INSERT INTO item VALUES (3, '{}', ARRAY[1.00], NULL)",
+        "INSERT INTO item VALUES (4, NULL, NULL, NULL)",
+        "CREATE TABLE arr_pk (k INT[] PRIMARY KEY, label TEXT)",
+        "INSERT INTO arr_pk VALUES (ARRAY[1,2,3], 'second'), (ARRAY[1,2], 'first')",
+    ] {
+        db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.check_integrity().unwrap();
+    db.close().unwrap();
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+}
