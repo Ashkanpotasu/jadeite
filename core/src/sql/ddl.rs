@@ -63,10 +63,10 @@ fn storable(ty: DataType, pos: usize) -> Result<()> {
 /// Typ bez kolejności nie może być w kluczu ani indeksie (jak w PostgreSQL).
 fn no_btree(ty: DataType, pos: usize) -> Result<()> {
     storable(ty, pos)?;
-    if ty != DataType::Json {
+    if ty.require(true).is_ok() {
         return Ok(());
     }
-    Err(sql_err_at("42704", "data type json has no default operator class for access method \"btree\"", pos))
+    Err(sql_err_at("42704", format!("data type {} has no default operator class for access method \"btree\"", ty.base_name()), pos))
 }
 
 /// Numery kolumn z listy nazw (klucz główny, UNIQUE, klucz obcy).
@@ -699,6 +699,9 @@ fn wider_text(from: DataType, to: DataType) -> bool {
 
 fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataType, using: Option<&Expr>) -> Result<()> {
     let old = t.columns[c].clone();
+    if t.primary_key.contains(&c) {
+        no_btree(ty, 0)?;
+    }
     if old.sequence.is_some() && !ty.is_int() {
         return Err(sql_err("22023", "identity column type must be smallint, integer, or bigint"));
     }

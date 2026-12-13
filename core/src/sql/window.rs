@@ -394,8 +394,8 @@ impl Partition<'_, '_> {
         let mut acc = Accumulator::new(a);
         let mut seen = 0..0;
         let cx: Subqueries = Some(self.cx);
-        // od końca: ramka tylko rośnie. Suma DOUBLE zależy od kolejności, więc idzie zwykłą drogą.
-        if end == At::Last && start != At::First && !a.is_double() {
+        // od końca: ramka tylko rośnie. Agregaty zależne od kolejności (DOUBLE, array_agg, jsonb_agg...) idą zwykłą drogą.
+        if end == At::Last && start != At::First && !a.order_sensitive() {
             seen = len..len;
             for i in (0..len).rev() {
                 for r in (frame(i).start..seen.start).rev() {

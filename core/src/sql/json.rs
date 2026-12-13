@@ -1256,6 +1256,9 @@ pub(crate) fn delete_path(a: Node, path: &[Option<String>]) -> Result<Jsonb> {
     if a.is_scalar() {
         return Err(scalar_err("delete path in"));
     }
+    for i in 0..path.len() {
+        path_step(path, i)?;
+    }
     let mut t = a.to_tree();
     if !path.is_empty() {
         remove_at(&mut t, path, 0)?;
@@ -1295,6 +1298,9 @@ fn remove_at(t: &mut Tree, path: &[Option<String>], pos: usize) -> Result<()> {
 pub(crate) fn set(a: Node, path: &[Option<String>], new: Tree, create: bool, insert: Option<bool>) -> Result<Jsonb> {
     if a.is_scalar() {
         return Err(scalar_err("set path in"));
+    }
+    for i in 0..path.len() {
+        path_step(path, i)?;
     }
     let mut t = a.to_tree();
     if !path.is_empty() {

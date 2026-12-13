@@ -515,11 +515,13 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
 
     @Override
     public void setArray(int i, Array x) throws SQLException {
+        checkOpen();
         if (x == null) {
             set(i, null);
             return;
         }
         if (x instanceof JadeiteArray a) {
+            a.checkNotFreed();
             set(i, a);
             return;
         }

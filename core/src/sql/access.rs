@@ -293,6 +293,7 @@ fn gin_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<P
                     let keys: Vec<Option<String>> = a.elements().iter().map(|v| v.as_str().map(str::to_string)).collect();
                     Some(gin::exists_list(ops, &keys, true))
                 }
+                (_, Some(Value::Null)) => Some(Plan::Empty),
                 _ => None,
             }
         }

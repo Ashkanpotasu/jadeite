@@ -353,7 +353,13 @@ pub fn exists(ops: Ops, key: &str) -> Plan {
 
 /// `?|` (`all` = false) i `?&` (`all` = true).
 pub fn exists_list(ops: Ops, keys: &[Option<String>], all: bool) -> Plan {
+    if all && keys.iter().any(Option::is_none) {
+        return Plan::Empty;
+    }
     let list: Vec<Plan> = keys.iter().flatten().map(|k| exists(ops, k)).collect();
+    if !all && list.is_empty() {
+        return Plan::Empty;
+    }
     if all { and(list) } else { or(list) }
 }
 

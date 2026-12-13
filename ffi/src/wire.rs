@@ -389,6 +389,8 @@ impl<'a> In<'a> {
     }
 
     fn read_array(&mut self) -> Result<Value, Error> {
+        // limit zgodny z `core/src/sql/array.rs::MAX_ITEMS`
+        const MAX_ITEMS: usize = 1 << 23;
         let elem = elem_type(self.u8()?)?;
         let ndims = self.u8()? as usize;
         if ndims > 6 {
@@ -396,22 +398,33 @@ impl<'a> In<'a> {
         }
         let mut dims = Vec::with_capacity(ndims);
         let mut total = 1usize;
-        let mut zero = false;
         for _ in 0..ndims {
             let len = self.u32()?;
             let lower = i32::from_le_bytes(self.array()?);
             if len == 0 {
-                zero = true;
+                return Err(protocol("zero-length array dimension"));
+            }
+            let d = Dimension { len, lower };
+            if d.upper() > i64::from(i32::MAX) {
+                return Err(protocol("array subscript out of range"));
             }
             total = total.checked_mul(len as usize).ok_or_else(|| protocol("array size overflow"))?;
-            dims.push(Dimension { len, lower });
+            if total > MAX_ITEMS {
+                return Err(protocol("too many array elements"));
+            }
+            dims.push(d);
         }
-        let total = if ndims == 0 || zero { 0 } else { total };
+        let total = if ndims == 0 { 0 } else { total };
         if total > self.buf.len() {
             return Err(protocol("too many array elements"));
         }
-        let mut items = Vec::with_capacity(total);
+        let mut items = Vec::new();
+        items.try_reserve_exact(total).map_err(|_| protocol("too many array elements"))?;
         for _ in 0..total {
+            // sprawdź przed zejściem w `self.value()`, żeby łańcuch tagów `25` nie przepełnił stosu
+            if self.buf.first() == Some(&25) {
+                return Err(protocol("nested array value"));
+            }
             let v = match (elem, self.value()?) {
                 (_, Value::Null) => Value::Null,
                 (_, Value::Array(_)) => return Err(protocol("nested array value")),
@@ -616,5 +629,33 @@ mod tests {
         bad.i32(1);
         bad.value(&Value::Text("oops".into()));
         assert_eq!(In::new(&bad.0).values().unwrap_err().sqlstate(), "08P01");
+
+        // zagnieżdżone tagi `25` nie mogą przepełnić stosu – natychmiast 08P01
+        let mut nested = vec![1, 0, 0, 0];
+        for _ in 0..20_000 {
+            nested.extend_from_slice(&[25, 2, 1, 1, 0, 0, 0, 1, 0, 0, 0]);
+        }
+        nested.push(0);
+        assert_eq!(In::new(&nested).values().unwrap_err().sqlstate(), "08P01");
+
+        // wymiar długości 0 przy ndims > 0 → 08P01
+        let mut zero_dim = Out::default();
+        zero_dim.u32(1);
+        zero_dim.u8(25);
+        zero_dim.u8(2);
+        zero_dim.u8(1);
+        zero_dim.u32(0);
+        zero_dim.i32(1);
+        assert_eq!(In::new(&zero_dim.0).values().unwrap_err().sqlstate(), "08P01");
+
+        // przekroczenie zakresu górnego indeksu przed alokacją → 08P01
+        let mut huge_upper = Out::default();
+        huge_upper.u32(1);
+        huge_upper.u8(25);
+        huge_upper.u8(2);
+        huge_upper.u8(1);
+        huge_upper.u32(10);
+        huge_upper.i32(i32::MAX);
+        assert_eq!(In::new(&huge_upper.0).values().unwrap_err().sqlstate(), "08P01");
     }
 }

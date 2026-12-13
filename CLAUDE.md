@@ -895,8 +895,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   wyjątki z postacią wyjściową (ze spacjami): `Display`, `concat`, `octet_length`, `to_jsonb`. Porównanie `text = char`: char bez spacji,
   tekst bez zmian (jak `texteq`). `ALTER ... TYPE` z `char` lub na `char` zawsze przepisuje tabelę (`wider_text`). JDBC (protokół 2):
   `setFloat` wysyła `real` (jak pgjdbc), `getObject` daje `Float`/`String` ze spacjami, `getDouble(real)` przez tekst (0.1, nie 0.1000000015).
-- **Tablice (0.3.0, krok 1)**: `DataType::Array(&'static ArrayType)` – typy tablic są internowane (`array_of`, globalna lista, nazwy
-  `integer[]` i `_int4` wyciekają raz na typ), więc `DataType` zostaje `Copy`; `Value::Array(Box<Array>)` (`Value` 32 B). Parser: typ `t[]`,
+- **Tablice (0.3.0, krok 1)**: `DataType::Array(ArrayType)` – typ elementów (`ScalarType`) trzymany wprost w enumie (bez globalnego
+  mutexu ani `Box::leak`), więc `DataType` jest `Copy` i mały; `Value::Array(Box<Array>)` (`Value` 32 B). Parser: typ `t[]`,
   `t[n][]`, `t ARRAY[n]` (rozmiary ignorowane), indeksy tylko za kolumną, parametrem i nawiasem (jak gramatyka PostgreSQL), `ARRAY[[..]]`,
   `ARRAY(SELECT)` (`SubqueryKind::Array`), `op ANY/ALL (wyrażenie)` (`Expr::QuantifiedArray`), `UPDATE SET a[i] = v` (kilka przypisań do
   elementów tej samej kolumny działa po kolei). Wiązanie: `ARRAY[...]::t[]` przekazuje typ elementu literałom (`array` z `hint`); indeks

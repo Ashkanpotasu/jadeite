@@ -352,14 +352,7 @@ pub fn eval_json(c: &JsonCall, row: &[Value], cx: Subqueries) -> Result<Value> {
     for a in &c.args {
         v.push(eval(a, row, cx)?.into_owned());
     }
-    let strict = !matches!(
-        c.op,
-        JsonOp::BuildObject { .. }
-            | JsonOp::BuildArray { .. }
-            | JsonOp::BuildObjectVariadic { .. }
-            | JsonOp::BuildArrayVariadic { .. }
-            | JsonOp::AggPair
-    );
+    let strict = !matches!(c.op, JsonOp::BuildObject { .. } | JsonOp::BuildArray { .. } | JsonOp::AggPair);
     if strict && v.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
@@ -413,7 +406,7 @@ pub fn eval_json(c: &JsonCall, row: &[Value], cx: Subqueries) -> Result<Value> {
             Value::Boolean(arr.elements().iter().filter_map(Value::as_str).any(|k| json::exists(a.root(), k)))
         }
         (JsonOp::ExistsAll, [Value::Jsonb(a), Value::Array(arr)]) => {
-            Value::Boolean(arr.elements().iter().filter_map(Value::as_str).all(|k| json::exists(a.root(), k)))
+            Value::Boolean(arr.elements().iter().all(|v| v.as_str().is_some_and(|k| json::exists(a.root(), k))))
         }
         (JsonOp::Concat, [Value::Jsonb(a), Value::Jsonb(b)]) => Value::Jsonb(json::concat(a.root(), b.root())),
         (JsonOp::Delete, [Value::Jsonb(a), Value::Array(arr)]) => {

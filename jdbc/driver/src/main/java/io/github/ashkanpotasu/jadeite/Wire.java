@@ -77,6 +77,50 @@ final class Wire {
             }
             return Period.of(months / 12, months % 12, days);
         }
+
+        static Interval ofDuration(Duration d) throws SQLException {
+            long us = Writer.durationMicros(d);
+            return new Interval(0, 0, us, formatInterval(0, 0, us));
+        }
+
+        static Interval ofPeriod(Period p) throws SQLException {
+            int months = Writer.periodMonths(p);
+            int days = p.getDays();
+            return new Interval(months, days, 0, formatInterval(months, days, 0));
+        }
+
+        private static String formatInterval(int months, int days, long micros) {
+            StringBuilder sb = new StringBuilder();
+            int years = months / 12;
+            int mons = months % 12;
+            if (years != 0) {
+                sb.append(years).append(Math.abs(years) == 1 ? " year" : " years");
+            }
+            if (mons != 0) {
+                if (!sb.isEmpty()) sb.append(' ');
+                sb.append(mons).append(Math.abs(mons) == 1 ? " mon" : " mons");
+            }
+            if (days != 0) {
+                if (!sb.isEmpty()) sb.append(' ');
+                sb.append(days).append(Math.abs(days) == 1 ? " day" : " days");
+            }
+            if (micros != 0 || sb.isEmpty()) {
+                if (!sb.isEmpty()) sb.append(' ');
+                boolean neg = micros < 0;
+                long abs = neg ? (micros == Long.MIN_VALUE ? Long.MAX_VALUE : -micros) : micros;
+                long totalSec = abs / 1_000_000L;
+                long remUs = abs % 1_000_000L;
+                long h = totalSec / 3600;
+                long m = (totalSec % 3600) / 60;
+                long s = totalSec % 60;
+                if (neg) sb.append('-');
+                sb.append(String.format("%02d:%02d:%02d", h, m, s));
+                if (remUs != 0) {
+                    sb.append('.').append(String.format("%06d", remUs).replaceAll("0+$", ""));
+                }
+            }
+            return sb.toString();
+        }
     }
 
     // ---- zapis (parametry, ustawienia) ----
@@ -460,7 +504,10 @@ final class Wire {
             case LocalDate d -> dateText(d);
             case LocalTime t -> timeText(t);
             case LocalDateTime t -> dateText(t.toLocalDate()) + " " + timeText(t.toLocalTime());
-            case OffsetDateTime t -> dateText(t.toLocalDate()) + " " + timeText(t.toLocalTime()) + "+00";
+            case OffsetDateTime t -> {
+                OffsetDateTime utc = t.withOffsetSameInstant(ZoneOffset.UTC);
+                yield dateText(utc.toLocalDate()) + " " + timeText(utc.toLocalTime()) + "+00";
+            }
             default -> v.toString();
         };
     }

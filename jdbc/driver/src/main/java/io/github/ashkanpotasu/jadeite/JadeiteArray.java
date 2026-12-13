@@ -51,6 +51,11 @@ final class JadeiteArray implements Array {
         return new JadeiteArray(elemKind, dims, lowers, items, text);
     }
 
+    /** Lekka kopia z własną flagą {@code freed}, żeby {@link #free()} nie psuło bieżącego wiersza {@link JadeiteResultSet}. */
+    JadeiteArray copy() {
+        return new JadeiteArray(elemKind, dims, lowers, items, text);
+    }
+
     /** {@code Connection.createArrayOf(typeName, elements)}. */
     static JadeiteArray create(String typeName, Object[] elements) throws SQLException {
         if (typeName == null) {
@@ -62,7 +67,8 @@ final class JadeiteArray implements Array {
         }
         List<Integer> shape = new ArrayList<>();
         List<Object> flat = new ArrayList<>();
-        collect(elements, kind, 0, shape, flat);
+        int[] leafDepth = {-1};
+        collect(elements, kind, 0, shape, flat, leafDepth);
         int[] dims = new int[shape.size()];
         int[] lowers = new int[shape.size()];
         for (int i = 0; i < dims.length; i++) {
@@ -84,8 +90,8 @@ final class JadeiteArray implements Array {
         Class<?> cls = array.getClass();
         Class<?> leaf = cls;
         while (leaf.isArray()) {
-            // byte[] to wartość BYTEA, a nie dodatkowy wymiar tablicy bajtów
-            if (leaf == byte[].class) {
+            // byte[][] → bytea[], ale jednowymiarowe byte[] z Types.ARRAY to int2[]
+            if (leaf == byte[].class && leaf != cls) {
                 break;
             }
             leaf = leaf.getComponentType();
@@ -99,7 +105,8 @@ final class JadeiteArray implements Array {
         }
         List<Integer> shape = new ArrayList<>();
         List<Object> flat = new ArrayList<>();
-        collect(array, kind, 0, shape, flat);
+        int[] leafDepth = {-1};
+        collect(array, kind, 0, shape, flat, leafDepth);
         if (flat.isEmpty()) {
             return new JadeiteArray(kind, new int[0], new int[0], new Object[0], "{}");
         }
@@ -133,8 +140,14 @@ final class JadeiteArray implements Array {
         return -1;
     }
 
-    /** Spłaszcza zagnieżdżoną tablicę Javy, pilnując równych wymiarów na każdym poziomie. */
-    private static void collect(Object arr, int elemKind, int depth, List<Integer> shape, List<Object> flat) throws SQLException {
+    /** Czy klasa tablicy Javy jest pojedynczym elementem (nie kolejnym wymiarem) dla danego {@code elemKind}. */
+    private static boolean isLeafArrayClass(Class<?> cls, int elemKind) {
+        return (elemKind == Wire.BYTEA && cls == byte[].class)
+                || ((elemKind == Wire.VECTOR || elemKind == Wire.HALFVEC) && cls == float[].class);
+    }
+
+    /** Spłaszcza zagnieżdżoną tablicę Javy, pilnując równych wymiarów i tej samej głębokości w całej tablicy. */
+    private static void collect(Object arr, int elemKind, int depth, List<Integer> shape, List<Object> flat, int[] leafDepth) throws SQLException {
         if (depth >= 6) {
             throw new SQLDataException("number of array dimensions exceeds the maximum allowed (6)", "54000");
         }
@@ -144,16 +157,27 @@ final class JadeiteArray implements Array {
         } else if (shape.get(depth) != len) {
             throw new SQLDataException("multidimensional arrays must have sub-arrays with matching dimensions", "2202E");
         }
-        boolean subArrays = isSubArrayLevel(arr, elemKind);
+        boolean subArrays = isSubArrayLevel(arr, elemKind, depth, leafDepth[0]);
+        if (subArrays) {
+            if (leafDepth[0] != -1 && depth >= leafDepth[0]) {
+                throw new SQLDataException("multidimensional arrays must have sub-arrays with matching dimensions", "2202E");
+            }
+        } else {
+            if (leafDepth[0] == -1) {
+                leafDepth[0] = depth;
+            } else if (leafDepth[0] != depth) {
+                throw new SQLDataException("multidimensional arrays must have sub-arrays with matching dimensions", "2202E");
+            }
+        }
         for (int i = 0; i < len; i++) {
             Object el = java.lang.reflect.Array.get(arr, i);
             if (subArrays) {
-                if (el == null || !el.getClass().isArray() || (elemKind == Wire.BYTEA && el instanceof byte[])) {
+                if (el == null || !el.getClass().isArray() || isLeafArrayClass(el.getClass(), elemKind)) {
                     throw new SQLDataException("multidimensional arrays must have sub-arrays with matching dimensions", "2202E");
                 }
-                collect(el, elemKind, depth + 1, shape, flat);
+                collect(el, elemKind, depth + 1, shape, flat, leafDepth);
             } else {
-                if (el != null && el.getClass().isArray() && !(elemKind == Wire.BYTEA && el instanceof byte[])) {
+                if (el != null && el.getClass().isArray() && !isLeafArrayClass(el.getClass(), elemKind)) {
                     throw new SQLDataException("multidimensional arrays must have sub-arrays with matching dimensions", "2202E");
                 }
                 flat.add(coerceElement(el, elemKind));
@@ -161,18 +185,21 @@ final class JadeiteArray implements Array {
         }
     }
 
-    private static boolean isSubArrayLevel(Object arr, int elemKind) {
+    private static boolean isSubArrayLevel(Object arr, int elemKind, int depth, int knownLeafDepth) {
         Class<?> comp = arr.getClass().getComponentType();
         if (comp.isArray()) {
-            return !(elemKind == Wire.BYTEA && comp == byte[].class);
+            return !isLeafArrayClass(comp, elemKind);
         }
         if (comp == Object.class) {
             int len = java.lang.reflect.Array.getLength(arr);
             for (int i = 0; i < len; i++) {
                 Object el = java.lang.reflect.Array.get(arr, i);
                 if (el != null) {
-                    return el.getClass().isArray() && !(elemKind == Wire.BYTEA && el instanceof byte[]);
+                    return el.getClass().isArray() && !isLeafArrayClass(el.getClass(), elemKind);
                 }
+            }
+            if (knownLeafDepth != -1 && depth < knownLeafDepth) {
+                return true;
             }
         }
         return false;
@@ -261,19 +288,20 @@ final class JadeiteArray implements Array {
                     default -> throw new SQLDataException("cannot convert " + el.getClass().getName() + " to timestamp", "22023");
                 };
                 case Wire.TIMESTAMPTZ -> switch (el) {
-                    case OffsetDateTime t -> t;
+                    case OffsetDateTime t -> t.withOffsetSameInstant(ZoneOffset.UTC);
                     case Instant t -> t.atOffset(ZoneOffset.UTC);
-                    case ZonedDateTime t -> t.toOffsetDateTime();
+                    case ZonedDateTime t -> t.withZoneSameInstant(ZoneOffset.UTC).toOffsetDateTime();
                     case Timestamp t -> t.toInstant().atOffset(ZoneOffset.UTC);
+                    case Date _, Time _ -> throw new SQLDataException("cannot convert " + el.getClass().getName() + " to timestamptz", "22023");
                     case java.util.Date d -> d.toInstant().atOffset(ZoneOffset.UTC);
                     case LocalDateTime t -> t.atOffset(ZoneOffset.UTC);
-                    case String s -> OffsetDateTime.parse(s.strip().replace(' ', 'T'));
+                    case String s -> parseOffsetDateTime(s);
                     default -> throw new SQLDataException("cannot convert " + el.getClass().getName() + " to timestamptz", "22023");
                 };
                 case Wire.INTERVAL -> switch (el) {
                     case Wire.Interval iv -> iv;
-                    case java.time.Duration d -> d;
-                    case java.time.Period p -> p;
+                    case java.time.Duration d -> Wire.Interval.ofDuration(d);
+                    case java.time.Period p -> Wire.Interval.ofPeriod(p);
                     default -> throw new SQLDataException("cannot convert " + el.getClass().getName() + " to interval", "22023");
                 };
                 default -> throw new SQLDataException("unsupported array element kind " + kind, "22023");
@@ -281,6 +309,17 @@ final class JadeiteArray implements Array {
         } catch (ArithmeticException | IllegalArgumentException | java.time.format.DateTimeParseException e) {
             throw new SQLDataException("cannot convert \"" + el + "\" to " + typeName(kind), "22P02", e);
         }
+    }
+
+    private static OffsetDateTime parseOffsetDateTime(String raw) {
+        String s = raw.strip().replace(' ', 'T');
+        // PostgreSQL zapisuje przesunięcie w postaci `+00` / `-05`, a ISO_OFFSET_DATE_TIME wymaga `+00:00`
+        int n = s.length();
+        if (n >= 3 && (s.charAt(n - 3) == '+' || s.charAt(n - 3) == '-')
+                && Character.isDigit(s.charAt(n - 2)) && Character.isDigit(s.charAt(n - 1))) {
+            s = s + ":00";
+        }
+        return OffsetDateTime.parse(s).withOffsetSameInstant(ZoneOffset.UTC);
     }
 
     private static boolean parseBool(String s) throws SQLException {
@@ -342,7 +381,15 @@ final class JadeiteArray implements Array {
     // ---- nazwy i kody typów (zgodne z JadeiteResultSetMetaData i pgjdbc) ----
 
     static int parseTypeName(String raw) throws SQLException {
-        String s = raw.strip().toLowerCase(Locale.ROOT);
+        String s = raw.strip().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
+        if (s.startsWith("pg_catalog.")) {
+            s = s.substring("pg_catalog.".length()).strip();
+        } else if (s.startsWith("public.")) {
+            s = s.substring("public.".length()).strip();
+        }
+        if (s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+            s = s.substring(1, s.length() - 1).strip();
+        }
         while (s.endsWith("[]")) {
             s = s.substring(0, s.length() - 2).strip();
         }
@@ -354,6 +401,9 @@ final class JadeiteArray implements Array {
         }
         // usuń parametry np. varchar(255), numeric(10, 2), timestamp(6) with time zone
         s = s.replaceAll("\\([^)]*\\)", "").replaceAll("\\s+", " ").strip();
+        if (s.equals("interval") || s.startsWith("interval ")) {
+            return Wire.INTERVAL;
+        }
         return switch (s) {
             case "bool", "boolean" -> Wire.BOOLEAN;
             case "int2", "smallint" -> Wire.SMALLINT;
@@ -361,10 +411,10 @@ final class JadeiteArray implements Array {
             case "int8", "bigint" -> Wire.BIGINT;
             case "float4", "real" -> Wire.REAL;
             case "float8", "double", "double precision", "float" -> Wire.DOUBLE;
-            case "numeric", "decimal" -> Wire.NUMERIC;
+            case "numeric", "decimal", "dec" -> Wire.NUMERIC;
             case "text" -> Wire.TEXT;
             case "varchar", "character varying", "nvarchar" -> Wire.VARCHAR;
-            case "bpchar", "char", "character" -> Wire.CHAR;
+            case "bpchar", "char", "character", "nchar" -> Wire.CHAR;
             case "bytea", "binary", "varbinary" -> Wire.BYTEA;
             case "date" -> Wire.DATE;
             case "time", "time without time zone" -> Wire.TIME;
@@ -373,7 +423,6 @@ final class JadeiteArray implements Array {
             case "uuid" -> Wire.UUID_TYPE;
             case "json" -> Wire.JSON;
             case "jsonb" -> Wire.JSONB;
-            case "interval", "interval second", "interval year to month", "interval day to second" -> Wire.INTERVAL;
             case "tsvector" -> Wire.TSVECTOR;
             case "tsquery" -> Wire.TSQUERY;
             case "vector" -> Wire.VECTOR;
@@ -511,6 +560,9 @@ final class JadeiteArray implements Array {
             if (leaf == byte[].class && elemKind == Wire.BYTEA) {
                 break;
             }
+            if (leaf == float[].class && (elemKind == Wire.VECTOR || elemKind == Wire.HALFVEC || elemKind == Wire.SPARSEVEC)) {
+                break;
+            }
             targetDepth++;
             leaf = leaf.getComponentType();
         }
@@ -553,12 +605,45 @@ final class JadeiteArray implements Array {
     private static Object convertElement(Object v, Class<?> leaf) throws SQLException {
         if (leaf == Object.class) return jdbcValue(v);
         if (leaf == String.class) return Wire.text(v);
-        if (leaf == int.class || leaf == Integer.class) return toNumber(v, leaf).intValueExact();
-        if (leaf == long.class || leaf == Long.class) return toNumber(v, leaf).longValueExact();
-        if (leaf == short.class || leaf == Short.class) return toNumber(v, leaf).shortValueExact();
-        if (leaf == byte.class || leaf == Byte.class) return toNumber(v, leaf).byteValueExact();
-        if (leaf == float.class || leaf == Float.class) return toNumber(v, leaf).floatValue();
-        if (leaf == double.class || leaf == Double.class) return toNumber(v, leaf).doubleValue();
+        if (leaf == char.class || leaf == Character.class) {
+            String s = Wire.text(v);
+            if (s.length() == 1) return s.charAt(0);
+            throw new SQLDataException("cannot convert \"" + s + "\" to " + leaf.getName(), "22003");
+        }
+        try {
+            if (leaf == int.class || leaf == Integer.class) return toNumber(v, leaf).intValueExact();
+            if (leaf == long.class || leaf == Long.class) return toNumber(v, leaf).longValueExact();
+            if (leaf == short.class || leaf == Short.class) return toNumber(v, leaf).shortValueExact();
+            if (leaf == byte.class || leaf == Byte.class) return toNumber(v, leaf).byteValueExact();
+        } catch (ArithmeticException e) {
+            throw new SQLDataException("cannot convert \"" + v + "\" to " + leaf.getName(), "22003", e);
+        }
+        if (leaf == float.class || leaf == Float.class) {
+            if (v instanceof Float f) return f;
+            if (v instanceof Double d) return d.floatValue();
+            if (v instanceof Number n) return n.floatValue();
+            if (v instanceof String s) {
+                try {
+                    return Float.parseFloat(s.strip());
+                } catch (NumberFormatException e) {
+                    throw new SQLDataException("cannot convert \"" + v + "\" to " + leaf.getName(), "22003", e);
+                }
+            }
+            throw new SQLDataException("cannot convert " + v.getClass().getName() + " to " + leaf.getName(), "22003");
+        }
+        if (leaf == double.class || leaf == Double.class) {
+            if (v instanceof Double d) return d;
+            if (v instanceof Float f) return Float.isFinite(f) ? Double.parseDouble(Float.toString(f)) : f.doubleValue();
+            if (v instanceof Number n) return n.doubleValue();
+            if (v instanceof String s) {
+                try {
+                    return Double.parseDouble(s.strip());
+                } catch (NumberFormatException e) {
+                    throw new SQLDataException("cannot convert \"" + v + "\" to " + leaf.getName(), "22003", e);
+                }
+            }
+            throw new SQLDataException("cannot convert " + v.getClass().getName() + " to " + leaf.getName(), "22003");
+        }
         if (leaf == BigDecimal.class) return toNumber(v, leaf);
         if (leaf == BigInteger.class) return toNumber(v, leaf).toBigInteger();
         if (leaf == boolean.class || leaf == Boolean.class) {
@@ -567,14 +652,28 @@ final class JadeiteArray implements Array {
         }
         if (leaf == UUID.class && v instanceof UUID u) return u;
         if (leaf == byte[].class && v instanceof byte[] b) return b.clone();
+        if (leaf == float[].class) return Wire.parseVector(Wire.text(v));
         if (leaf == LocalDate.class && v instanceof LocalDate d) return d;
         if (leaf == Date.class && v instanceof LocalDate d) return Date.valueOf(d);
         if (leaf == LocalTime.class && v instanceof LocalTime t) return t;
         if (leaf == Time.class && v instanceof LocalTime t) return jdbcValue(t);
-        if (leaf == LocalDateTime.class && v instanceof LocalDateTime t) return t;
+        if (leaf == LocalDateTime.class) {
+            if (v instanceof LocalDateTime t) return t;
+            if (v instanceof OffsetDateTime t) return t.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
+        }
         if (leaf == Timestamp.class && (v instanceof LocalDateTime || v instanceof OffsetDateTime)) return jdbcValue(v);
-        if (leaf == OffsetDateTime.class && v instanceof OffsetDateTime t) return t;
-        if (leaf == Instant.class && v instanceof OffsetDateTime t) return t.toInstant();
+        if (leaf == OffsetDateTime.class) {
+            if (v instanceof OffsetDateTime t) return t;
+            if (v instanceof LocalDateTime t) return t.atOffset(ZoneOffset.UTC);
+        }
+        if (leaf == ZonedDateTime.class) {
+            if (v instanceof OffsetDateTime t) return t.toZonedDateTime();
+            if (v instanceof LocalDateTime t) return t.atOffset(ZoneOffset.UTC).toZonedDateTime();
+        }
+        if (leaf == Instant.class) {
+            if (v instanceof OffsetDateTime t) return t.toInstant();
+            if (v instanceof LocalDateTime t) return t.toInstant(ZoneOffset.UTC);
+        }
         if (leaf == java.time.Duration.class && v instanceof Wire.Interval iv) return iv.toDuration();
         if (leaf == java.time.Period.class && v instanceof Wire.Interval iv) return iv.toPeriod();
         Object jv = jdbcValue(v);
@@ -596,7 +695,7 @@ final class JadeiteArray implements Array {
 
     // ---- metody java.sql.Array ----
 
-    private void checkNotFreed() throws SQLException {
+    void checkNotFreed() throws SQLException {
         if (freed) {
             throw new SQLException("This Array has been freed.", "HY010");
         }
@@ -608,7 +707,7 @@ final class JadeiteArray implements Array {
         if (count < 0) {
             throw new SQLDataException("array slice count must not be negative: " + count, "2202E");
         }
-        if (index < 1 || (count > 0 && index - 1 + count > len) || (count == 0 && index > len + 1)) {
+        if (index < 1 || index - 1 > (long) len - count) {
             throw new SQLDataException("array slice out of bounds: index=" + index + ", count=" + count + ", length=" + len, "2202E");
         }
         return (int) (index - 1);

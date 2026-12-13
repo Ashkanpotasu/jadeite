@@ -9,7 +9,7 @@ Strona projektu (po angielsku): **<https://ashkanpotasu.github.io/jadeite/>** �
 Zmiany w kolejnych wersjach: [CHANGELOG.md](CHANGELOG.md).
 
 ```bash
-cargo test --release                      # 209 testów (w tym setki symulowanych awarii)
+cargo test --release                      # 210 testów (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
 cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę natywną (cargo), testy JUnit i test Spring Boot
 ```

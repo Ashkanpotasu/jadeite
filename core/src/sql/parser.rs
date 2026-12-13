@@ -84,7 +84,7 @@ pub struct SharedPlan {
 const VIEW_KINDS: &[&str] = &["temp", "temporary", "recursive", "materialized"];
 
 const NOT_REUSABLE: &[&str] = &[
-    "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "nextval", "setval", "pg_create_restore_point", "information_schema", "with",
+    "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "nextval", "setval", "pg_create_restore_point", "information_schema", "with", "values",
 ];
 
 pub fn parse(sql: &str) -> Result<Parsed> {

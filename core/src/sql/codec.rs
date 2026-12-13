@@ -486,6 +486,7 @@ impl<'a> Reader<'a> {
                 self.bytes(4)?;
                 Ok(Value::Null)
             }
+            DataType::Json => Err(corrupt()),
             t if !t.is_string() && t != DataType::Bytea => {
                 from_integer((u64::from_be_bytes(self.array()?) ^ SIGN) as i64, t)
             }
@@ -612,6 +613,9 @@ pub fn decode_row(table: &Table, key: &[u8], value: &[u8]) -> Result<Vec<Value>>
         };
     }
     v.finish()?;
+    if table.primary_key.iter().any(|&c| row[c].is_null()) {
+        return Err(corrupt());
+    }
     Ok(row)
 }
 

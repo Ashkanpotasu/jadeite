@@ -863,7 +863,7 @@ impl Accumulator {
                 if let Value::Array(acc) = &mut self.best {
                     if array {
                         if let Value::Array(other) = &*v {
-                            acc.push_array(other)?;
+                            acc.push_array(other, self.count == 1)?;
                         }
                     } else {
                         acc.push_scalar(v.into_owned())?;
@@ -922,7 +922,7 @@ impl Accumulator {
             (AggKind::Sum(_) | AggKind::Avg(_), _) if let Value::Interval(i) = &*v => {
                 self.best = Value::Interval(self.interval_sum().sub(i)?);
             }
-            (AggKind::Sum(_) | AggKind::Avg(_), Some(n)) if !a.is_double() => self.int -= i128::from(n),
+            (AggKind::Sum(_) | AggKind::Avg(_), Some(n)) if !a.order_sensitive() => self.int -= i128::from(n),
             _ => return Ok(false),
         }
         self.count -= 1;

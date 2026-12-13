@@ -143,13 +143,18 @@ fn weight_code(c: char) -> Result<u8> {
 }
 
 fn rank_weights(arr: &Array) -> Result<[f32; 4]> {
+    if arr.dims().len() > 1 {
+        return Err(sql_err("2202E", "array of weight must be one-dimensional"));
+    }
     if arr.elements().len() < 4 {
         return Err(sql_err("2202E", "array of weight is too short"));
+    }
+    if arr.elements().iter().any(Value::is_null) {
+        return Err(sql_err("22004", "array of weight must not contain nulls"));
     }
     let mut w = WEIGHTS;
     for (i, x) in arr.elements().iter().take(4).enumerate() {
         let v = match x {
-            Value::Null => return Err(sql_err("22004", "array of weight must not contain nulls")),
             Value::Real(r) => *r,
             _ => return Err(Error::Corruption("real weight expected".into())),
         };
@@ -161,6 +166,13 @@ fn rank_weights(arr: &Array) -> Result<[f32; 4]> {
         }
     }
     Ok(w)
+}
+
+fn require_1d(arr: &Array) -> Result<()> {
+    if arr.dims().len() > 1 {
+        return Err(sql_err("2202E", "wrong number of array subscripts"));
+    }
+    Ok(())
 }
 
 /// Funkcja z tego modułu (wywołać, gdy [`handles`] zwraca `true`).
@@ -406,7 +418,10 @@ pub fn eval_ts(c: &TsCall, row: &[Value], cx: Subqueries) -> Result<Value> {
             let w = string(&a[1])?;
             let code = weight_code(w.chars().next().unwrap_or('\0'))?;
             let list: Option<Vec<&str>> = match a.get(2) {
-                Some(Value::Array(arr)) => Some(arr.elements().iter().filter_map(Value::as_str).collect()),
+                Some(Value::Array(arr)) => {
+                    require_1d(arr)?;
+                    Some(arr.elements().iter().filter_map(Value::as_str).collect())
+                }
                 Some(_) => return Err(Error::Corruption("text[] argument expected".into())),
                 None => None,
             };
@@ -434,6 +449,7 @@ pub fn eval_ts(c: &TsCall, row: &[Value], cx: Subqueries) -> Result<Value> {
         }),
         TsFn::Delete => match &a[1] {
             Value::Array(arr) => {
+                require_1d(arr)?;
                 let drop: Vec<&str> = arr.elements().iter().filter_map(Value::as_str).collect();
                 map_lexemes(vector(&a[0])?, |l| (!drop.contains(&l.word.as_ref())).then(|| l.clone()))?
             }
@@ -444,6 +460,7 @@ pub fn eval_ts(c: &TsCall, row: &[Value], cx: Subqueries) -> Result<Value> {
         },
         TsFn::Filter => {
             let Value::Array(arr) = &a[1] else { return Err(Error::Corruption("text[] argument expected".into())) };
+            require_1d(arr)?;
             let mut mask = 0u8;
             for item in arr.elements() {
                 let w = match item {
@@ -463,6 +480,7 @@ pub fn eval_ts(c: &TsCall, row: &[Value], cx: Subqueries) -> Result<Value> {
         }
         TsFn::ArrayToTsvector => {
             let Value::Array(arr) = &a[0] else { return Err(Error::Corruption("text[] argument expected".into())) };
+            require_1d(arr)?;
             let mut lexemes = Vec::with_capacity(arr.elements().len());
             for item in arr.elements() {
                 let w = match item {

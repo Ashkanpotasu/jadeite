@@ -585,6 +585,7 @@ final class JadeiteResultSet implements ResultSet {
             case LocalDateTime t -> Timestamp.valueOf(t);
             case OffsetDateTime t -> Timestamp.from(t.toInstant());
             case Wire.Interval iv -> iv.text(); // sterownik PostgreSQL daje PGInterval; my – tekst (bez własnej klasy)
+            case JadeiteArray a -> a.copy();
             default -> v;
         };
     }
@@ -776,7 +777,7 @@ final class JadeiteResultSet implements ResultSet {
             return null;
         }
         if (v instanceof JadeiteArray a) {
-            return a;
+            return a.copy();
         }
         throw bad("array", v);
     }

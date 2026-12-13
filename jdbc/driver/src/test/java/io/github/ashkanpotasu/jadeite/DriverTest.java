@@ -1335,15 +1335,82 @@ class DriverTest {
                 }
             }
 
-            // błędy
+            // błędy i przypadki brzegowe z audytu 0.3.0
             assertEquals("42704", assertThrows(SQLException.class, () -> c.createArrayOf("no_such_type", new Object[0])).getSQLState());
             assertEquals("2202E", assertThrows(SQLException.class,
                     () -> c.createArrayOf("int4", new Object[] {new Integer[] {1, 2}, new Integer[] {3}})).getSQLState());
+            assertEquals("2202E", assertThrows(SQLException.class, () -> c.createArrayOf("int4", new Object[] {
+                    new Object[] {1, 2},
+                    new Object[] {new Integer[] {3, 4}, new Integer[] {5, 6}}
+            })).getSQLState());
             try (Statement st = c.createStatement(); ResultSet rs = st.executeQuery("SELECT ARRAY[1, NULL]")) {
                 assertTrue(rs.next());
                 assertEquals("22002", assertThrows(SQLException.class, () -> rs.getObject(1, int[].class)).getSQLState());
                 java.sql.Array a = rs.getArray(1);
                 assertEquals("2202E", assertThrows(SQLException.class, () -> a.getArray(5, 1)).getSQLState());
+                assertEquals("2202E", assertThrows(SQLException.class, () -> a.getArray(Long.MAX_VALUE, 2)).getSQLState());
+                // free() nie psuje ponownego odczytu tego samego wiersza, a setArray odrzuca zwolnioną tablicę
+                a.free();
+                assertArrayEquals(new Integer[] {1, null}, (Integer[]) rs.getArray(1).getArray());
+                try (PreparedStatement p = c.prepareStatement("SELECT ?")) {
+                    assertEquals("HY010", assertThrows(SQLException.class, () -> p.setArray(1, a)).getSQLState());
+                }
+            }
+
+            // vector[] z float[][], interval[] z Duration/Period, timestamptz[] (UTC, "+00", bez sql.Date), NaN/Infinity, overflow 22003, byte[] jako Types.ARRAY
+            java.sql.Array vecArr = c.createArrayOf("vector", new float[][] {{1, 2}, {3, 4}});
+            try (PreparedStatement p = c.prepareStatement("SELECT ?::vector(2)[]")) {
+                p.setArray(1, vecArr);
+                try (ResultSet rs = p.executeQuery()) {
+                    assertTrue(rs.next());
+                    float[][] got = rs.getObject(1, float[][].class);
+                    assertArrayEquals(new float[] {1, 2}, got[0]);
+                    assertArrayEquals(new float[] {3, 4}, got[1]);
+                }
+            }
+            java.sql.Array ivArr = c.createArrayOf("interval day to hour", new Object[] {Duration.ofHours(2), Period.ofDays(3)});
+            assertEquals("{02:00:00,\"3 days\"}", ivArr.toString());
+            assertArrayEquals(new String[] {"02:00:00", "3 days"}, (String[]) ivArr.getArray());
+            try (ResultSet irs = ivArr.getResultSet()) {
+                assertTrue(irs.next());
+                assertEquals(Duration.ofHours(2), irs.getObject(2, Duration.class));
+                assertTrue(irs.next());
+                assertEquals(Period.ofDays(3), irs.getObject(2, Period.class));
+            }
+            OffsetDateTime plus2 = OffsetDateTime.of(2024, 1, 31, 10, 0, 0, 0, ZoneOffset.ofHours(2));
+            java.sql.Array tsArr = c.createArrayOf("pg_catalog.timestamptz", new Object[] {plus2, "2024-01-31 08:00:00+00"});
+            assertEquals("{\"2024-01-31 08:00:00+00\",\"2024-01-31 08:00:00+00\"}", tsArr.toString());
+            assertEquals("22023", assertThrows(SQLException.class,
+                    () -> c.createArrayOf("timestamptz", new Object[] {java.sql.Date.valueOf("2024-01-31")})).getSQLState());
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT ARRAY[40000], ARRAY['NaN'::real, 'Infinity'::real], ARRAY['2024-01-31 08:00:00+00'::timestamptz]")) {
+                assertTrue(rs.next());
+                assertEquals("22003", assertThrows(SQLException.class, () -> rs.getObject(1, short[].class)).getSQLState());
+                float[] fs = rs.getObject(2, float[].class);
+                assertTrue(Float.isNaN(fs[0]));
+                assertEquals(Float.POSITIVE_INFINITY, fs[1]);
+                double[] ds = rs.getObject(2, double[].class);
+                assertTrue(Double.isNaN(ds[0]));
+                assertEquals(Double.POSITIVE_INFINITY, ds[1]);
+                java.time.ZonedDateTime[] zs = rs.getObject(3, java.time.ZonedDateTime[].class);
+                assertEquals(Instant.parse("2024-01-31T08:00:00Z"), zs[0].toInstant());
+            }
+            try (PreparedStatement p = c.prepareStatement("SELECT ?")) {
+                p.setObject(1, new byte[] {1, 2}, Types.ARRAY);
+                try (ResultSet rs = p.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertArrayEquals(new short[] {1, 2}, rs.getObject(1, short[].class));
+                }
+            }
+            // getTypeInfo zawiera też _vector, _tsvector itd.
+            try (ResultSet ti = c.getMetaData().getTypeInfo()) {
+                List<String> names = new ArrayList<>();
+                while (ti.next()) {
+                    names.add(ti.getString("TYPE_NAME"));
+                }
+                assertTrue(names.contains("_vector"));
+                assertTrue(names.contains("_tsvector"));
+                assertTrue(names.contains("_bit"));
             }
         }
     }

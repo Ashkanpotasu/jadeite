@@ -132,13 +132,13 @@ pub fn bind_op(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     match op {
         BinOp::Contains | BinOp::ContainedBy | BinOp::TsAnd => {
             let (l, r) = match (l.1, r.1) {
-                (Ty::Is(a), Ty::Unknown) if a.is_array() => (l, coerce(r, a)?),
-                (Ty::Unknown, Ty::Is(b)) if b.is_array() => (coerce(l, b)?, r),
+                (Ty::Is(a), Ty::Unknown) if a.is_array() => (l, coerce(r, a.general())?),
+                (Ty::Unknown, Ty::Is(b)) if b.is_array() => (coerce(l, b.general())?, r),
                 _ => (l, r),
             };
             let (Ty::Is(a), Ty::Is(b)) = (l.1, r.1) else { return Err(missing()) };
             let (Some(ea), Some(eb)) = (a.element(), b.element()) else { return Err(missing()) };
-            if ea.general() != eb.general() {
+            if ea.general() != eb.general() && !(ea.is_string() && eb.is_string()) {
                 return Err(missing());
             }
             ea.require(false)?;
@@ -160,12 +160,12 @@ pub fn bind_op(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
             // tablica || unknown: jak w PostgreSQL zawsze `array_cat` (parsuje literał jako tablicę)
             (Ty::Is(a), Ty::Unknown) if a.is_array() => {
                 let ea = a.element().unwrap().general();
-                let r = coerce(r, a)?;
+                let r = coerce(r, a.general())?;
                 Ok(call(ArrayFn::Cat, vec![l.0, r.0], ea.array_of()))
             }
             (Ty::Unknown, Ty::Is(b)) if b.is_array() => {
                 let eb = b.element().unwrap().general();
-                let l = coerce(l, b)?;
+                let l = coerce(l, b.general())?;
                 Ok(call(ArrayFn::Cat, vec![l.0, r.0], eb.array_of()))
             }
             // tablica || skalar → array_append
@@ -263,8 +263,8 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
             let (l, r) = (args.remove(0), args.remove(0));
             let (l, r, elem) = match (l.1, r.1) {
                 (Ty::Unknown, Ty::Unknown) => return Err(poly_unknown()),
-                (Ty::Is(a), Ty::Unknown) if let Some(ea) = a.element() => (l.0, coerce(r, a)?.0, ea.general()),
-                (Ty::Unknown, Ty::Is(b)) if let Some(eb) = b.element() => (coerce(l, b)?.0, r.0, eb.general()),
+                (Ty::Is(a), Ty::Unknown) if let Some(ea) = a.element() => (l.0, coerce(r, a.general())?.0, ea.general()),
+                (Ty::Unknown, Ty::Is(b)) if let Some(eb) = b.element() => (coerce(l, b.general())?.0, r.0, eb.general()),
                 (Ty::Is(a), Ty::Is(b)) if let (Some(ea), Some(eb)) = (a.element(), b.element()) => {
                     let t = compat_elem(ea, eb).ok_or_else(missing)?;
                     let arr = t.array_of();
@@ -485,10 +485,7 @@ fn as_i32(v: &Value) -> Option<i32> {
 }
 
 fn as_str(v: &Value) -> Option<&str> {
-    match v {
-        Value::Text(s) | Value::Char(s) => Some(s),
-        _ => None,
-    }
+    v.as_str()
 }
 
 /// Granice wycinka; `None` = któraś podana granica to NULL.
@@ -552,9 +549,9 @@ pub fn eval_array(c: &ArrayCall, row: &[Value], cx: Subqueries) -> Result<Value>
             let value = a.pop().unwrap_or(Value::Null);
             let mut a = a.into_iter();
             let old = as_array(a.next().unwrap_or(Value::Null))?;
-            let mut array = old.unwrap_or_else(|| Array::empty(*elem));
             let null = || sql_err("22004", "array subscript in assignment must not be null");
             if parts.iter().all(|p| *p == Part::Index) {
+                let mut array = old.unwrap_or_else(|| Array::empty(*elem));
                 let mut index = Vec::with_capacity(parts.len());
                 for v in a {
                     index.push(v.as_i64().ok_or_else(null)?);
@@ -563,10 +560,12 @@ pub fn eval_array(c: &ArrayCall, row: &[Value], cx: Subqueries) -> Result<Value>
                 return Ok(array.into());
             }
             let bounds = slice_bounds(parts, &mut a).ok_or_else(null)?;
-            // NULL w miejsce wycinka nic nie zmienia (jak w PostgreSQL)
-            if let Some(source) = as_array(value)? {
-                array.set_slice(&bounds, &source)?;
-            }
+            // NULL w miejsce wycinka nic nie zmienia (także gdy stara wartość to NULL, jak w PostgreSQL)
+            let Some(source) = as_array(value)? else {
+                return Ok(old.map_or(Value::Null, Value::from));
+            };
+            let mut array = old.unwrap_or_else(|| Array::empty(*elem));
+            array.set_slice(&bounds, &source)?;
             Ok(array.into())
         }
         ArrayFn::Append(elem) => {
@@ -632,14 +631,14 @@ pub fn eval_array(c: &ArrayCall, row: &[Value], cx: Subqueries) -> Result<Value>
             })
         }
         ArrayFn::Position => {
-            let start = if a.len() == 3 {
-                let Some(s) = as_i32(&a[2]) else { return Ok(Value::Null) };
+            let Some(arr) = as_array(a.remove(0))? else { return Ok(Value::Null) };
+            let needle = a.remove(0);
+            let start = if !a.is_empty() {
+                let s = as_i32(&a[0]).ok_or_else(|| sql_err("22004", "initial position must not be null"))?;
                 Some(s)
             } else {
                 None
             };
-            let needle = a[1].clone();
-            let Some(arr) = as_array(a.remove(0))? else { return Ok(Value::Null) };
             Ok(arr.position(&needle, start)?.map_or(Value::Null, Value::Integer))
         }
         ArrayFn::Positions => {
@@ -668,16 +667,16 @@ pub fn eval_array(c: &ArrayCall, row: &[Value], cx: Subqueries) -> Result<Value>
             let Some(s) = as_str(&a[0]) else { return Ok(Value::Null) };
             let delim = as_str(&a[1]);
             let null_str = a.get(2).and_then(as_str);
-            Ok(Array::from_string(s, delim, null_str).into())
+            Ok(Array::from_string(s, delim, null_str)?.into())
         }
         ArrayFn::Fill(elem) => {
+            let null_err = || sql_err("22004", "dimension array or low bound array cannot be null");
             let lowers = if a.len() == 3 {
-                let Some(l) = as_array(a.pop().unwrap_or(Value::Null))? else { return Ok(Value::Null) };
-                Some(l)
+                Some(as_array(a.pop().unwrap_or(Value::Null))?.ok_or_else(null_err)?)
             } else {
                 None
             };
-            let Some(dims) = as_array(a.pop().unwrap_or(Value::Null))? else { return Ok(Value::Null) };
+            let dims = as_array(a.pop().unwrap_or(Value::Null))?.ok_or_else(null_err)?;
             let val = a.pop().unwrap_or(Value::Null);
             Ok(Array::fill(*elem, val, &dims, lowers.as_ref())?.into())
         }

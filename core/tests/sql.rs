@@ -4008,7 +4008,6 @@ fn write_format16_fixture() {
 }
 
 
-
 /// Baza z niezcheckpointowanym WAL-em w wersji 1 (zapisana przez wersję z formatem 16) i 2 (format 17): odtwarzanie po
 /// „awarii” bierze wszystkie zatwierdzone transakcje, a numery transakcji (8e) idą dalej bez przerw.
 #[test]
@@ -5625,4 +5624,124 @@ fn write_format19_fixture() {
     db.check_integrity().unwrap();
     db.close().unwrap();
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+}
+
+/// Poprawki z audytu 0.3.0: json[] w B-drzewie, typmody w @>/<@/&&, varchar[] @> text[], okna UNBOUNDED FOLLOWING,
+/// jsonb ?& z NULL, VARIADIC NULL, ARRAY(VALUES ($1)), array_agg z pustą tablicą, set_slice na NULL i 2D,
+/// rzutowania na halfvec/sparsevec, ścieżki JSON z NULL po brakującym prefiksie, FTS 2D, parser tekstu i limity pamięci.
+#[test]
+fn arrays_audit_fixes() {
+    let db = Db::memory().unwrap();
+    // 1. json[] nie może być w PK, UNIQUE, B-drzewie ani po ALTER COLUMN TYPE na PK
+    assert_eq!(code(&db, "CREATE TABLE bad_pk (a JSON[] PRIMARY KEY)"), "42704");
+    db.execute("CREATE TABLE j_tbl (id INT PRIMARY KEY, j JSON[])", &[]).unwrap();
+    assert_eq!(code(&db, "CREATE INDEX ON j_tbl (j)"), "42704");
+    assert_eq!(code(&db, "CREATE TABLE j_uq (a JSON[] UNIQUE)"), "42704");
+    assert_eq!(code(&db, "ALTER TABLE j_tbl ALTER COLUMN id TYPE JSON[] USING ARRAY['1'::json]"), "42704");
+
+    // 2. varchar(n)[] @> text[] (Hibernate!) oraz nietypowane literały bez obcinania typmodem
+    db.execute("CREATE TABLE vc (id INT PRIMARY KEY, tags VARCHAR(3)[], n NUMERIC(4,2)[], ts TIMESTAMP(0)[])", &[]).unwrap();
+    db.execute("CREATE INDEX ON vc USING gin (tags)", &[]).unwrap();
+    db.execute("CREATE INDEX ON vc USING gin (n)", &[]).unwrap();
+    db.execute("INSERT INTO vc VALUES (1, ARRAY['abc'], ARRAY[1.23], ARRAY['2020-01-01 00:00:00'::timestamp])", &[]).unwrap();
+    check(&db, &[
+        ("SELECT id FROM vc WHERE tags @> ARRAY['abc']", "1"),
+        ("SELECT id FROM vc WHERE tags && ARRAY['abc','xyz']", "1"),
+        ("SELECT id FROM vc WHERE tags @> '{abcd}'", ""),
+        ("SELECT id FROM vc WHERE n @> '{1.234}'", ""),
+        ("SELECT id FROM vc WHERE n @> '{1.23}'", "1"),
+        ("SELECT id FROM vc WHERE ts @> '{2020-01-01 00:00:00.4}'", ""),
+    ]);
+
+    // 3. array_agg / jsonb_agg / jsonb_object_agg w oknach z UNBOUNDED FOLLOWING zachowują kolejność
+    check(&db, &[
+        ("SELECT x, array_agg(x) OVER (ORDER BY x ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM (VALUES (1),(2),(3)) t(x)",
+         "1|{1,2,3}; 2|{2,3}; 3|{3}"),
+        ("SELECT x, jsonb_agg(x) OVER (ORDER BY x ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM (VALUES (1),(2),(3)) t(x)",
+         "1|[1, 2, 3]; 2|[2, 3]; 3|[3]"),
+    ]);
+
+    // 4. jsonb ?& z NULL (także przez GIN) i json(b)_build_array/object(VARIADIC NULL)
+    db.execute("CREATE TABLE docs (id INT PRIMARY KEY, b JSONB)", &[]).unwrap();
+    db.execute("CREATE INDEX ON docs USING gin (b)", &[]).unwrap();
+    db.execute("INSERT INTO docs VALUES (1, '{\"a\": 1}')", &[]).unwrap();
+    check(&db, &[
+        ("SELECT '{\"a\": 1}'::jsonb ?& ARRAY['a', NULL]", "false"),
+        ("SELECT '{\"a\": 1}'::jsonb ?& ARRAY[NULL::text]", "false"),
+        ("SELECT id FROM docs WHERE b ?& ARRAY['a', NULL]", ""),
+        ("SELECT id FROM docs WHERE b ?| '{}'::text[]", ""),
+        ("SELECT id FROM docs WHERE b ?| ARRAY[NULL::text]", ""),
+        ("SELECT jsonb_build_array(VARIADIC NULL::int[])", "NULL"),
+        ("SELECT json_build_array(VARIADIC NULL::int[])", "NULL"),
+        ("SELECT jsonb_build_object(VARIADIC NULL::text[])", "NULL"),
+        ("SELECT json_build_object(VARIADIC NULL::text[])", "NULL"),
+    ]);
+
+    // 5. ARRAY(VALUES ($1), ($2)) nie może zwracać starych parametrów z cache planu
+    let q1: Vec<String> = db.query("SELECT ARRAY(VALUES ($1), ($2))", &[1.into(), 2.into()]).unwrap().map(|r| r.unwrap()[0].to_string()).collect();
+    let q2: Vec<String> = db.query("SELECT ARRAY(VALUES ($1), ($2))", &[3.into(), 4.into()]).unwrap().map(|r| r.unwrap()[0].to_string()).collect();
+    assert_eq!(q1, vec!["{1,2}"]);
+    assert_eq!(q2, vec!["{3,4}"]);
+
+    // 6. array_agg(tablica) nie gubi początkowej pustej tablicy
+    assert_eq!(code(&db, "SELECT array_agg(a) FROM (VALUES (ARRAY[]::int[]), (ARRAY[1,2])) t(a)"), "2202E");
+
+    // 7. UPDATE SET a[1:2] = NULL zostawia NULL; 2D slice na NULL i na 2D z pominiętym końcowym wymiarem
+    db.execute("CREATE TABLE sl (id INT PRIMARY KEY, a INT[])", &[]).unwrap();
+    db.execute("INSERT INTO sl VALUES (1, NULL), (2, ARRAY[[1,2],[3,4]])", &[]).unwrap();
+    db.execute("UPDATE sl SET a[1:2] = NULL WHERE id = 1", &[]).unwrap();
+    check(&db, &[("SELECT a IS NULL FROM sl WHERE id = 1", "true")]);
+    db.execute("UPDATE sl SET a[1:2][1:2] = '{{10,20},{30,40}}' WHERE id = 1", &[]).unwrap();
+    db.execute("UPDATE sl SET a[1:1] = '{{9,8}}' WHERE id = 2", &[]).unwrap();
+    check(&db, &[
+        ("SELECT a FROM sl WHERE id = 1", "{{10,20},{30,40}}"),
+        ("SELECT a FROM sl WHERE id = 2", "{{9,8},{3,4}}"),
+    ]);
+
+    // 8. ARRAY[...]::sparsevec > 16000 i nazwy typów w błędach halfvec
+    check(&db, &[("SELECT array_fill(0.0::real, ARRAY[20000])::sparsevec", "{}/20000")]);
+    let e = sql_error(db.query("SELECT ARRAY[]::int[]::halfvec", &[]).and_then(|rows| rows.collect::<Result<Vec<_>, _>>()).map(|_| 0));
+    assert_eq!(e.code, "22000");
+    assert!(e.message.contains("halfvec"), "got: {}", e.message);
+
+    // 9. ARRAY['{1,2}'::int[], '{3,4}']::int[] oraz NULL
+    check(&db, &[("SELECT ARRAY['{1,2}'::int[], '{3,4}']::int[]", "{{1,2},{3,4}}")]);
+    assert_eq!(code(&db, "SELECT ARRAY['{1,2}'::int[], NULL]::int[]"), "2202E");
+
+    // 10. #- / jsonb_set / jsonb_insert z NULL po brakującym prefiksie
+    assert_eq!(code(&db, "SELECT '{\"a\": 1}'::jsonb #- ARRAY['missing', NULL]"), "22004");
+    assert_eq!(code(&db, "SELECT jsonb_set('{\"a\": 1}'::jsonb, ARRAY['missing', NULL], '2'::jsonb)"), "22004");
+    assert_eq!(code(&db, "SELECT jsonb_insert('{\"a\": 1}'::jsonb, ARRAY['missing', NULL], '2'::jsonb)"), "22004");
+
+    // 11. FTS odrzuca tablice 2D i NULL w wagach po indeksie 3
+    assert_eq!(code(&db, "SELECT ts_rank(ARRAY[[0.1,0.2],[0.3,0.4]], to_tsvector('a'), to_tsquery('a'))"), "2202E");
+    assert_eq!(code(&db, "SELECT ts_rank(ARRAY[0.1,0.2,0.3,0.4,NULL], to_tsvector('a'), to_tsquery('a'))"), "22004");
+    assert_eq!(code(&db, "SELECT array_to_tsvector(ARRAY[['a','b'],['c','d']])"), "2202E");
+    assert_eq!(code(&db, "SELECT ts_delete(to_tsvector('a b'), ARRAY[['a'],['b']])"), "2202E");
+    assert_eq!(code(&db, "SELECT setweight(to_tsvector('a'), 'A', ARRAY[['a'],['b']])"), "2202E");
+    assert_eq!(code(&db, "SELECT ts_filter(to_tsvector('a'), ARRAY[['a'],['b']])"), "2202E");
+
+    // 12. array_position/array_fill z NULL, array_fill z 0 na końcu, CHAR(n) w array_to_string/string_to_array
+    assert_eq!(code(&db, "SELECT array_position(ARRAY[1,2,3], 2, NULL)"), "22004");
+    assert_eq!(code(&db, "SELECT array_fill(1, NULL)"), "22004");
+    assert_eq!(code(&db, "SELECT array_fill(1, ARRAY[2], NULL)"), "22004");
+    check(&db, &[
+        ("SELECT array_fill(1, ARRAY[2147483647, 0])", "{}"),
+        ("SELECT array_to_string(ARRAY[1,2], ','::char(3))", "1,2"),
+        ("SELECT string_to_array('a,b'::char(5), ','::char(3))", "{a,b}"),
+    ]);
+
+    // 13. Parser tekstu: przekroczenie i32 w [MIN:MAX]={} oraz puste podtablice {{}}
+    assert_eq!(code(&db, "SELECT '[-2147483648:2147483647]={}'::int[]"), "54000");
+    assert_eq!(code(&db, "SELECT '{{}}'::int[]"), "22P02");
+    assert_eq!(code(&db, "SELECT '{{},{}}'::int[]"), "22P02");
+    assert_eq!(code(&db, "SELECT '{{},1}'::int[]"), "22P02");
+
+    // 14. Ochrona przed OOM: ogromne array_fill / rozszerzenie tablicy dają błąd 54000
+    assert_eq!(code(&db, "SELECT array_fill(1, ARRAY[134217727])"), "54000");
+    assert_eq!(code(&db, "SELECT array_fill(repeat('a', 10000), ARRAY[100000])"), "54000");
+    db.execute("CREATE TABLE big (a INT[])", &[]).unwrap();
+    db.execute("INSERT INTO big VALUES ('{1}')", &[]).unwrap();
+    assert_eq!(code(&db, "UPDATE big SET a[134217727] = 1"), "54000");
+    db.check_integrity().unwrap();
 }

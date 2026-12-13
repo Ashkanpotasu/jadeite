@@ -365,8 +365,8 @@ fn bind_operator(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     }
 }
 
-/// Jednowymiarowa tablica liczb bez NULL-i → `vector` (dla `ARRAY[...]::vector` i przypisań z kolumny).
-pub(crate) fn array_to_vector(array: super::array::Array) -> Result<Value> {
+/// Jednowymiarowa tablica liczb bez NULL-i → `vector` / `halfvec` / `sparsevec` (dla `ARRAY[...]::vector` i przypisań z kolumny).
+pub(crate) fn array_to_vector(array: super::array::Array, target: DataType) -> Result<Value> {
     if array.dims().len() > 1 {
         return Err(sql_err("22000", "array must be 1-D"));
     }
@@ -378,7 +378,24 @@ pub(crate) fn array_to_vector(array: super::array::Array) -> Result<Value> {
             _ => return Err(corrupt("number")),
         }
     }
-    Ok(Value::Vector(Vector::new(out)?))
+    match target {
+        DataType::Vector(n) => {
+            let v = Vector::new(out)?;
+            super::vector::check_expected(n, v.dim())?;
+            Ok(Value::Vector(v))
+        }
+        DataType::HalfVec(n) => {
+            let v = HalfVec::from_f32(&out)?;
+            super::vector::check_expected(n, v.dim())?;
+            Ok(Value::HalfVec(v))
+        }
+        DataType::SparseVec(n) => {
+            let v = SparseVec::from_dense(&out)?;
+            super::vector::check_expected(n, v.dim())?;
+            Ok(Value::SparseVec(v))
+        }
+        _ => Err(corrupt("vector")),
+    }
 }
 
 // ---------------------------------------------------------------- wykonanie

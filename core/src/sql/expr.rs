@@ -166,12 +166,15 @@ pub fn is_aggregate(name: &str) -> bool {
 }
 
 impl Aggregate {
-    /// Suma liczb zmiennoprzecinkowych (także wektorów), której wynik zależy od kolejności dodawania.
-    pub fn is_double(&self) -> bool {
+    /// Agregat, którego wynik zależy od kolejności dodawania wierszy (liczby zmiennoprzecinkowe, wektory, tablice, JSON).
+    pub fn order_sensitive(&self) -> bool {
         matches!(
             self.kind,
             AggKind::Sum(DataType::Double | DataType::Real | DataType::Vector(_) | DataType::HalfVec(_))
                 | AggKind::Avg(DataType::Double | DataType::Vector(_) | DataType::HalfVec(_))
+                | AggKind::ArrayAgg { .. }
+                | AggKind::JsonbAgg
+                | AggKind::JsonbObjectAgg
         )
     }
 }
@@ -1221,12 +1224,18 @@ impl<'a> Binder<'a> {
                 Expr::Array(l, pos) => at(self.array(l, hint), *pos)?,
                 e => self.bind(e)?,
             };
-            items.push(match (hint, b.1) {
-                (Some(t), Ty::Unknown) if !inner => coerce(b, t)?,
-                _ => b,
-            });
+            items.push(b);
         }
         let nested = inner || items.iter().any(|(_, t)| matches!(t, Ty::Is(t) if t.element().is_some()));
+        if let Some(t) = hint {
+            let target = if nested { t.array_of() } else { t };
+            for item in &mut items {
+                if matches!(item.1, Ty::Unknown) {
+                    let prev = std::mem::replace(item, (Bound::Const(Value::Null), Ty::Unknown));
+                    *item = coerce(prev, target)?;
+                }
+            }
+        }
         let (items, t) = common_type(items, "ARRAY")?;
         if nested && t.element().is_none() {
             return Err(sql_err("42804", format!("ARRAY types {} and {} cannot be matched", t.base_name(), t.array_of().base_name())));

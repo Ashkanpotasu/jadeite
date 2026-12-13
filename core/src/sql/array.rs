@@ -23,8 +23,34 @@ use crate::error::{Error, Result, sql_err};
 
 /// Najwięcej wymiarów (jak `MAXDIM` w PostgreSQL).
 pub const MAX_DIMS: usize = 6;
-/// Najwięcej elementów (jak `MaxArraySize` w PostgreSQL: 1 GiB / 8 B).
-pub const MAX_ITEMS: usize = (1 << 27) - 1;
+/// Najwięcej elementów jednej tablicy (256 MiB na same sloty `Value`, bez ryzyka OOM w jednym zapytaniu).
+pub const MAX_ITEMS: usize = 1 << 23;
+/// Limit pamięci pojedynczej alokacji tablicy (np. `array_fill` z długim napisem).
+const MAX_ARRAY_BYTES: usize = 256 * 1024 * 1024;
+
+fn alloc_vec(n: usize) -> Result<Vec<Value>> {
+    if n > MAX_ITEMS {
+        return Err(too_many(n));
+    }
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| sql_err("53200", "out of memory"))?;
+    Ok(v)
+}
+
+fn value_bytes(v: &Value) -> usize {
+    let extra = match v {
+        Value::Text(s) | Value::Char(s) => s.len(),
+        Value::Bytea(b) => b.len(),
+        Value::Json(j) => j.as_str().len(),
+        Value::Jsonb(j) => j.bytes().len(),
+        Value::Vector(v) => v.values().len() * 4,
+        Value::HalfVec(v) => v.halves().len() * 2,
+        Value::SparseVec(v) => v.values().len() * 8,
+        Value::Bit(b) => b.len().div_ceil(8),
+        _ => 0,
+    };
+    std::mem::size_of::<Value>().saturating_add(extra)
+}
 
 /// Wymiar tablicy: liczba elementów i dolny indeks (domyślnie 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,10 +214,12 @@ impl Array {
             return Err(subscript_range());
         }
         let len = upper - i64::from(lower) + 1;
-        if len as usize > MAX_ITEMS {
+        if len > MAX_ITEMS as i64 {
             return Err(too_many(len as usize));
         }
-        let mut items = vec![Value::Null; len as usize];
+        let len_usize = len as usize;
+        let mut items = alloc_vec(len_usize)?;
+        items.resize(len_usize, Value::Null);
         let start = (i64::from(d.lower) - i64::from(lower)) as usize;
         for (i, x) in std::mem::take(&mut self.items).into_iter().enumerate() {
             items[start + i] = x;
@@ -204,16 +232,54 @@ impl Array {
 
     /// Przypisanie wycinka `a[l:u] = b` (elementy `b` po kolei). Tablicę jednowymiarową rozszerza jak [`Array::set`].
     pub(crate) fn set_slice(&mut self, bounds: &[(Option<i64>, Option<i64>)], source: &Array) -> Result<()> {
+        if self.dims.is_empty() && bounds.len() > 1 {
+            if bounds.len() > MAX_DIMS {
+                let n = bounds.len();
+                return Err(sql_err("54000", format!("number of array dimensions ({n}) exceeds the maximum allowed ({MAX_DIMS})")));
+            }
+            let mut dims = Vec::with_capacity(bounds.len());
+            let mut total = 1usize;
+            for &(l, u) in bounds {
+                let (Some(l), Some(u)) = (l, u) else {
+                    return Err(sql_err("2202E", "array slice subscript must provide both boundaries"));
+                };
+                if u < l {
+                    return Err(sql_err("2202E", "upper bound cannot be less than lower bound"));
+                }
+                let lower = i32::try_from(l).map_err(|_| subscript_range())?;
+                if i32::try_from(u).is_err() {
+                    return Err(subscript_range());
+                }
+                let len = u - l + 1;
+                if len > MAX_ITEMS as i64 {
+                    return Err(too_many(len as usize));
+                }
+                total = total.checked_mul(len as usize).filter(|&n| n <= MAX_ITEMS).ok_or_else(|| too_many(MAX_ITEMS + 1))?;
+                dims.push(Dimension { len: len as u32, lower });
+            }
+            if source.items.len() < total {
+                return Err(sql_err("2202E", "source array too small"));
+            }
+            let mut items = alloc_vec(total)?;
+            items.extend(source.items.iter().take(total).cloned());
+            self.dims = dims;
+            self.items = items;
+            return Ok(());
+        }
         if self.dims.len() > 1 || bounds.len() != 1 {
-            if bounds.len() != self.dims.len() {
+            if bounds.len() > self.dims.len() || bounds.is_empty() {
                 return Err(sql_err("2202E", "wrong number of array subscripts"));
             }
-            // wielowymiarowa: wycinek musi leżeć w tablicy
+            // wielowymiarowa: wycinek musi leżeć w tablicy; brakujące końcowe wymiary biorą cały zakres (jak w PostgreSQL)
             let mut targets = Vec::new();
-            let ranges: Vec<(i64, i64)> = bounds
+            let ranges: Vec<(i64, i64)> = self
+                .dims
                 .iter()
-                .zip(&self.dims)
-                .map(|(&(l, u), d)| (l.unwrap_or(d.lower.into()), u.unwrap_or(d.upper())))
+                .enumerate()
+                .map(|(i, d)| {
+                    let (l, u) = bounds.get(i).copied().unwrap_or((None, None));
+                    (l.unwrap_or(d.lower.into()), u.unwrap_or(d.upper()))
+                })
                 .collect();
             if ranges.iter().zip(&self.dims).any(|(&(l, u), d)| l < d.lower.into() || u > d.upper() || l > u) {
                 return Err(sql_err("2202E", "array subscript out of range"));
@@ -253,12 +319,56 @@ impl Array {
         if u < l {
             return Err(sql_err("2202E", "upper bound cannot be less than lower bound"));
         }
-        let count = (u - l + 1) as usize;
+        let lower_bound = i32::try_from(l).map_err(|_| subscript_range())?;
+        if i32::try_from(u).is_err() {
+            return Err(subscript_range());
+        }
+        let count_i64 = u - l + 1;
+        if count_i64 > MAX_ITEMS as i64 {
+            return Err(too_many(count_i64 as usize));
+        }
+        let count = count_i64 as usize;
         if source.items.len() < count {
             return Err(sql_err("2202E", "source array too small"));
         }
-        for (k, v) in source.items.iter().take(count).enumerate() {
-            self.set(&[l + k as i64], v.clone())?;
+        match self.dims.first().copied() {
+            None => {
+                let mut items = alloc_vec(count)?;
+                items.extend(source.items.iter().take(count).cloned());
+                self.dims = vec![Dimension { len: count as u32, lower: lower_bound }];
+                self.items = items;
+            }
+            Some(d) if l >= i64::from(d.lower) && u <= d.upper() => {
+                let start = (l - i64::from(d.lower)) as usize;
+                for (k, v) in source.items.iter().take(count).enumerate() {
+                    self.items[start + k] = v.clone();
+                }
+            }
+            Some(d) => {
+                let new_lower = l.min(d.lower.into());
+                let new_upper = u.max(d.upper());
+                let new_lower_i32 = i32::try_from(new_lower).map_err(|_| subscript_range())?;
+                if i32::try_from(new_upper).is_err() {
+                    return Err(subscript_range());
+                }
+                let new_len_i64 = new_upper - new_lower + 1;
+                if new_len_i64 > MAX_ITEMS as i64 {
+                    return Err(too_many(new_len_i64 as usize));
+                }
+                let new_len = new_len_i64 as usize;
+                let mut items = alloc_vec(new_len)?;
+                items.resize(new_len, Value::Null);
+                let old_start = (i64::from(d.lower) - new_lower) as usize;
+                for (i, x) in std::mem::take(&mut self.items).into_iter().enumerate() {
+                    items[old_start + i] = x;
+                }
+                let dst_start = (l - new_lower) as usize;
+                for (k, v) in source.items.iter().take(count).enumerate() {
+                    items[dst_start + k] = v.clone();
+                }
+                self.dims = vec![Dimension { len: new_len as u32, lower: new_lower_i32 }];
+                self.items = items;
+            }
         }
         Ok(())
     }
@@ -339,7 +449,8 @@ impl Array {
         } else {
             return Err(mismatch());
         };
-        let mut items = Vec::with_capacity(self.items.len() + other.items.len());
+        let total = self.items.len().checked_add(other.items.len()).ok_or_else(|| too_many(MAX_ITEMS + 1))?;
+        let mut items = alloc_vec(total)?;
         items.extend(self.items.iter().cloned());
         items.extend(other.items.iter().cloned());
         Array::with_dims(self.elem, dims, items)
@@ -468,23 +579,36 @@ impl Array {
     }
 
     /// `string_to_array(s, delim [, null_str])`.
-    pub(crate) fn from_string(s: &str, delim: Option<&str>, null_str: Option<&str>) -> Array {
+    pub(crate) fn from_string(s: &str, delim: Option<&str>, null_str: Option<&str>) -> Result<Array> {
         if s.is_empty() {
-            return Array::empty(DataType::Text);
+            return Ok(Array::empty(DataType::Text));
         }
         let to_val = |part: &str| match null_str {
             Some(n) if part == n => Value::Null,
             _ => Value::Text(part.to_string()),
         };
-        let items: Vec<Value> = match delim {
-            None => s.chars().map(|c| {
-                let mut buf = [0u8; 4];
-                to_val(c.encode_utf8(&mut buf))
-            }).collect(),
-            Some("") => vec![to_val(s)],
-            Some(d) => s.split(d).map(to_val).collect(),
-        };
-        Array::new(DataType::Text, items)
+        let mut items = Vec::new();
+        match delim {
+            None => {
+                for c in s.chars() {
+                    if items.len() >= MAX_ITEMS {
+                        return Err(too_many(items.len() + 1));
+                    }
+                    let mut buf = [0u8; 4];
+                    items.push(to_val(c.encode_utf8(&mut buf)));
+                }
+            }
+            Some("") => items.push(to_val(s)),
+            Some(d) => {
+                for part in s.split(d) {
+                    if items.len() >= MAX_ITEMS {
+                        return Err(too_many(items.len() + 1));
+                    }
+                    items.push(to_val(part));
+                }
+            }
+        }
+        Ok(Array::new(DataType::Text, items))
     }
 
     /// `array_fill(val, dims [, lowers])`.
@@ -501,8 +625,7 @@ impl Array {
             let n = dims_arr.items.len();
             return Err(sql_err("54000", format!("number of array dimensions ({n}) exceeds the maximum allowed ({MAX_DIMS})")));
         }
-        let mut dims = Vec::with_capacity(dims_arr.items.len());
-        let mut total = 1usize;
+        let mut raw = Vec::with_capacity(dims_arr.items.len());
         let mut zero = false;
         for (i, d) in dims_arr.items.iter().enumerate() {
             let Some(len) = d.as_i64() else {
@@ -521,15 +644,25 @@ impl Array {
             if len == 0 {
                 zero = true;
             }
+            raw.push((len, lower));
+        }
+        if raw.is_empty() || zero {
+            return Ok(Array::empty(elem));
+        }
+        let mut dims = Vec::with_capacity(raw.len());
+        let mut total = 1usize;
+        for (len, lower) in raw {
             let len_u32 = u32::try_from(len).map_err(|_| too_many(MAX_ITEMS + 1))?;
             total = total.checked_mul(len as usize).filter(|&n| n <= MAX_ITEMS).ok_or_else(|| too_many(MAX_ITEMS + 1))?;
             dims.push(Dimension { len: len_u32, lower });
         }
-        if dims.is_empty() || zero {
-            return Ok(Array::empty(elem));
-        }
         check_dims(&dims, total)?;
-        Ok(Array { elem: elem.element().unwrap_or(elem).general(), dims, items: vec![val; total] })
+        if total.saturating_mul(value_bytes(&val)) > MAX_ARRAY_BYTES {
+            return Err(too_many(total));
+        }
+        let mut items = alloc_vec(total)?;
+        items.resize(total, val);
+        Ok(Array { elem: elem.element().unwrap_or(elem).general(), dims, items })
     }
 
     /// `trim_array(a, n)`: usuwa `n` ostatnich elementów wzdłuż pierwszego wymiaru.
@@ -656,7 +789,7 @@ impl Array {
     }
 
     /// Dokłada tablicę o wymiar mniejszą (używane przez `array_agg(tablica)`).
-    pub(crate) fn push_array(&mut self, other: &Array) -> Result<()> {
+    pub(crate) fn push_array(&mut self, other: &Array, first: bool) -> Result<()> {
         if other.dims.is_empty() {
             return if self.dims.is_empty() {
                 Ok(())
@@ -665,6 +798,9 @@ impl Array {
             };
         }
         if self.dims.is_empty() {
+            if !first {
+                return Err(sql_err("2202E", "cannot accumulate arrays of different dimensionality"));
+            }
             if other.dims.len() + 1 > MAX_DIMS {
                 let n = other.dims.len() + 1;
                 return Err(sql_err("54000", format!("number of array dimensions ({n}) exceeds the maximum allowed ({MAX_DIMS})")));
@@ -679,7 +815,7 @@ impl Array {
         if self.dims[1..] != other.dims[..] {
             return Err(sql_err("2202E", "cannot accumulate arrays of different dimensionality"));
         }
-        let total = self.items.len() + other.items.len();
+        let total = self.items.len().checked_add(other.items.len()).ok_or_else(|| too_many(MAX_ITEMS + 1))?;
         if total > MAX_ITEMS {
             return Err(too_many(total));
         }
@@ -760,6 +896,10 @@ pub(crate) fn stack(elem: DataType, parts: Vec<Option<Array>>, select: bool) -> 
             }
             Some(d) if *d != a.dims => return Err(mismatch()),
             Some(_) => {}
+        }
+        let next = items.len().checked_add(a.items.len()).ok_or_else(|| too_many(MAX_ITEMS + 1))?;
+        if next > MAX_ITEMS {
+            return Err(too_many(next));
         }
         items.extend(a.items);
     }
@@ -995,7 +1135,11 @@ impl TextParser<'_> {
             if upper < lower {
                 return Err(sql_err("2202E", "upper bound cannot be less than lower bound"));
             }
-            dims.push(Dimension { len: (i64::from(upper) - i64::from(lower) + 1) as u32, lower });
+            let len = i64::from(upper) - i64::from(lower) + 1;
+            if len > MAX_ITEMS as i64 {
+                return Err(too_many(len as usize));
+            }
+            dims.push(Dimension { len: len as u32, lower });
         }
         if !self.eat('=') {
             return Err(self.malformed("Missing \"=\" after array dimensions."));
@@ -1028,7 +1172,7 @@ impl TextParser<'_> {
             None => Ok((found, items)),
             Some(d) => {
                 let matches = d.len() == found.len() && d.iter().zip(&found).all(|(a, b)| a.len == b.len);
-                if !matches && !(items.is_empty() && d.iter().all(|x| x.len == 0)) {
+                if !matches {
                     return Err(self.malformed("Specified array dimensions do not match array contents."));
                 }
                 Ok((d, items))
@@ -1074,10 +1218,7 @@ impl TextParser<'_> {
             }
         }
         if count == 0 && depth > 0 {
-            // `{{}}`: pusta podtablica pasuje tylko do pustej całości
-            if leaf.is_some() {
-                return Err(self.malformed("Multidimensional arrays must have sub-arrays with matching dimensions."));
-            }
+            return Err(self.malformed("Unexpected \"}\" character."));
         }
         match shape[depth] {
             None => shape[depth] = Some(count),

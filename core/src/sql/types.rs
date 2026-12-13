@@ -2,7 +2,6 @@
 
 use std::cmp::Ordering;
 use std::fmt;
-use std::sync::{Mutex, PoisonError};
 
 use super::array::{self, Array};
 use super::datetime::{self, DAY};
@@ -69,23 +68,142 @@ pub enum DataType {
     VarBit(Option<u32>),
     /// Tablica (`integer[]`, `varchar(10)[]`): typ elementów z parametrami. Liczba wymiarów nie należy do typu
     /// (jak w PostgreSQL `int[]` = `int[][]`). Tworzy go [`DataType::array_of`].
-    Array(&'static ArrayType),
+    Array(ArrayType),
 }
 
-/// Typ tablicy: typ elementów i nazwa (`integer[]`). Jeden obiekt na typ elementów na cały proces
-/// ([`DataType::array_of`]), dzięki czemu `DataType` zostaje mały i `Copy`.
-#[derive(Debug, PartialEq, Eq)]
-pub struct ArrayType {
-    elem: DataType,
-    name: &'static str,
-    /// Nazwa jak `udt_name` w PostgreSQL (`_int4`).
-    udt: &'static str,
+/// Typ elementów tablicy (każdy typ poza samą tablicą, bo w PostgreSQL `int[]` = `int[][]`).
+/// Trzymany wprost w [`DataType::Array`] – bez globalnego mutexu ani wycieków pamięci.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarType {
+    Boolean,
+    SmallInt,
+    Integer,
+    BigInt,
+    Double,
+    Real,
+    Text,
+    Char(Option<u32>),
+    Varchar(Option<u32>),
+    Bytea,
+    Numeric(Option<(u16, u16)>),
+    Date,
+    Time(u8),
+    Timestamp(u8),
+    Timestamptz(u8),
+    Uuid,
+    Json,
+    Jsonb,
+    Interval(IntervalFields, Option<u8>),
+    TsVector,
+    TsQuery,
+    RegConfig,
+    Vector(Option<u32>),
+    HalfVec(Option<u32>),
+    SparseVec(Option<u32>),
+    Bit(Option<u32>),
+    VarBit(Option<u32>),
 }
+
+/// Typ tablicy: typ elementów z parametrami (np. `varchar(10)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArrayType(ScalarType);
 
 impl ArrayType {
     /// Typ elementów (z parametrami, np. `varchar(10)`).
-    pub fn element(&self) -> DataType {
-        self.elem
+    pub fn element(self) -> DataType {
+        match self.0 {
+            ScalarType::Boolean => DataType::Boolean,
+            ScalarType::SmallInt => DataType::SmallInt,
+            ScalarType::Integer => DataType::Integer,
+            ScalarType::BigInt => DataType::BigInt,
+            ScalarType::Double => DataType::Double,
+            ScalarType::Real => DataType::Real,
+            ScalarType::Text => DataType::Text,
+            ScalarType::Char(n) => DataType::Char(n),
+            ScalarType::Varchar(n) => DataType::Varchar(n),
+            ScalarType::Bytea => DataType::Bytea,
+            ScalarType::Numeric(p) => DataType::Numeric(p),
+            ScalarType::Date => DataType::Date,
+            ScalarType::Time(p) => DataType::Time(p),
+            ScalarType::Timestamp(p) => DataType::Timestamp(p),
+            ScalarType::Timestamptz(p) => DataType::Timestamptz(p),
+            ScalarType::Uuid => DataType::Uuid,
+            ScalarType::Json => DataType::Json,
+            ScalarType::Jsonb => DataType::Jsonb,
+            ScalarType::Interval(f, p) => DataType::Interval(f, p),
+            ScalarType::TsVector => DataType::TsVector,
+            ScalarType::TsQuery => DataType::TsQuery,
+            ScalarType::RegConfig => DataType::RegConfig,
+            ScalarType::Vector(n) => DataType::Vector(n),
+            ScalarType::HalfVec(n) => DataType::HalfVec(n),
+            ScalarType::SparseVec(n) => DataType::SparseVec(n),
+            ScalarType::Bit(n) => DataType::Bit(n),
+            ScalarType::VarBit(n) => DataType::VarBit(n),
+        }
+    }
+
+    fn base_name(self) -> &'static str {
+        match self.0 {
+            ScalarType::Boolean => "boolean[]",
+            ScalarType::SmallInt => "smallint[]",
+            ScalarType::Integer => "integer[]",
+            ScalarType::BigInt => "bigint[]",
+            ScalarType::Double => "double precision[]",
+            ScalarType::Real => "real[]",
+            ScalarType::Text => "text[]",
+            ScalarType::Char(_) => "character[]",
+            ScalarType::Varchar(_) => "character varying[]",
+            ScalarType::Bytea => "bytea[]",
+            ScalarType::Numeric(_) => "numeric[]",
+            ScalarType::Date => "date[]",
+            ScalarType::Time(_) => "time without time zone[]",
+            ScalarType::Timestamp(_) => "timestamp without time zone[]",
+            ScalarType::Timestamptz(_) => "timestamp with time zone[]",
+            ScalarType::Uuid => "uuid[]",
+            ScalarType::Json => "json[]",
+            ScalarType::Jsonb => "jsonb[]",
+            ScalarType::Interval(..) => "interval[]",
+            ScalarType::TsVector => "tsvector[]",
+            ScalarType::TsQuery => "tsquery[]",
+            ScalarType::RegConfig => "regconfig[]",
+            ScalarType::Vector(_) => "vector[]",
+            ScalarType::HalfVec(_) => "halfvec[]",
+            ScalarType::SparseVec(_) => "sparsevec[]",
+            ScalarType::Bit(_) => "bit[]",
+            ScalarType::VarBit(_) => "bit varying[]",
+        }
+    }
+
+    fn udt_name(self) -> &'static str {
+        match self.0 {
+            ScalarType::Boolean => "_bool",
+            ScalarType::SmallInt => "_int2",
+            ScalarType::Integer => "_int4",
+            ScalarType::BigInt => "_int8",
+            ScalarType::Double => "_float8",
+            ScalarType::Real => "_float4",
+            ScalarType::Text => "_text",
+            ScalarType::Char(_) => "_bpchar",
+            ScalarType::Varchar(_) => "_varchar",
+            ScalarType::Bytea => "_bytea",
+            ScalarType::Numeric(_) => "_numeric",
+            ScalarType::Date => "_date",
+            ScalarType::Time(_) => "_time",
+            ScalarType::Timestamp(_) => "_timestamp",
+            ScalarType::Timestamptz(_) => "_timestamptz",
+            ScalarType::Uuid => "_uuid",
+            ScalarType::Json => "_json",
+            ScalarType::Jsonb => "_jsonb",
+            ScalarType::Interval(..) => "_interval",
+            ScalarType::TsVector => "_tsvector",
+            ScalarType::TsQuery => "_tsquery",
+            ScalarType::RegConfig => "_regconfig",
+            ScalarType::Vector(_) => "_vector",
+            ScalarType::HalfVec(_) => "_halfvec",
+            ScalarType::SparseVec(_) => "_sparsevec",
+            ScalarType::Bit(_) => "_bit",
+            ScalarType::VarBit(_) => "_varbit",
+        }
     }
 }
 
@@ -97,7 +215,7 @@ impl fmt::Display for DataType {
             DataType::Numeric(Some((p, s))) => write!(f, "numeric({p},{s})"),
             DataType::Vector(Some(n)) | DataType::HalfVec(Some(n)) | DataType::SparseVec(Some(n)) | DataType::Bit(Some(n))
             | DataType::VarBit(Some(n)) => write!(f, "{}({n})", self.base_name()),
-            DataType::Array(a) => write!(f, "{}[]", a.elem),
+            DataType::Array(a) => write!(f, "{}[]", a.element()),
             DataType::Time(p @ 0..6) => write!(f, "time({p}) without time zone"),
             DataType::Timestamp(p @ 0..6) => write!(f, "timestamp({p}) without time zone"),
             DataType::Timestamptz(p @ 0..6) => write!(f, "timestamp({p}) with time zone"),
@@ -119,24 +237,43 @@ impl fmt::Display for DataType {
 impl DataType {
     /// Typ tablicy o elementach tego typu (tablica tablic to ta sama tablica, jak w PostgreSQL).
     pub fn array_of(self) -> DataType {
-        static TYPES: Mutex<Vec<&'static ArrayType>> = Mutex::new(Vec::new());
-        let elem = self.element().unwrap_or(self);
-        let mut list = TYPES.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(t) = list.iter().find(|t| t.elem == elem) {
-            return DataType::Array(t);
-        }
-        // różnych typów elementów jest mało (typ z parametrami to osobny wpis), więc zostają na zawsze
-        let name = Box::leak(format!("{}[]", elem.base_name()).into_boxed_str());
-        let udt = Box::leak(format!("_{}", elem.internal_name()).into_boxed_str());
-        let t: &'static ArrayType = Box::leak(Box::new(ArrayType { elem, name, udt }));
-        list.push(t);
-        DataType::Array(t)
+        let s = match self {
+            DataType::Array(a) => return DataType::Array(a),
+            DataType::Boolean => ScalarType::Boolean,
+            DataType::SmallInt => ScalarType::SmallInt,
+            DataType::Integer => ScalarType::Integer,
+            DataType::BigInt => ScalarType::BigInt,
+            DataType::Double => ScalarType::Double,
+            DataType::Real => ScalarType::Real,
+            DataType::Text => ScalarType::Text,
+            DataType::Char(n) => ScalarType::Char(n),
+            DataType::Varchar(n) => ScalarType::Varchar(n),
+            DataType::Bytea => ScalarType::Bytea,
+            DataType::Numeric(p) => ScalarType::Numeric(p),
+            DataType::Date => ScalarType::Date,
+            DataType::Time(p) => ScalarType::Time(p),
+            DataType::Timestamp(p) => ScalarType::Timestamp(p),
+            DataType::Timestamptz(p) => ScalarType::Timestamptz(p),
+            DataType::Uuid => ScalarType::Uuid,
+            DataType::Json => ScalarType::Json,
+            DataType::Jsonb => ScalarType::Jsonb,
+            DataType::Interval(f, p) => ScalarType::Interval(f, p),
+            DataType::TsVector => ScalarType::TsVector,
+            DataType::TsQuery => ScalarType::TsQuery,
+            DataType::RegConfig => ScalarType::RegConfig,
+            DataType::Vector(n) => ScalarType::Vector(n),
+            DataType::HalfVec(n) => ScalarType::HalfVec(n),
+            DataType::SparseVec(n) => ScalarType::SparseVec(n),
+            DataType::Bit(n) => ScalarType::Bit(n),
+            DataType::VarBit(n) => ScalarType::VarBit(n),
+        };
+        DataType::Array(ArrayType(s))
     }
 
     /// Typ elementów tablicy; `None` dla innych typów.
     pub fn element(self) -> Option<DataType> {
         match self {
-            DataType::Array(a) => Some(a.elem),
+            DataType::Array(a) => Some(a.element()),
             _ => None,
         }
     }
@@ -175,7 +312,7 @@ impl DataType {
             DataType::SparseVec(_) => "sparsevec",
             DataType::Bit(_) => "bit",
             DataType::VarBit(_) => "bit varying",
-            DataType::Array(a) => a.name,
+            DataType::Array(a) => a.base_name(),
         }
     }
 
@@ -183,7 +320,7 @@ impl DataType {
     /// Nazwa jak `udt_name` w `information_schema` (tablica: `_` + nazwa elementu, np. `_int4`).
     pub(crate) fn udt_name(self) -> &'static str {
         match self {
-            DataType::Array(a) => a.udt,
+            DataType::Array(a) => a.udt_name(),
             t => t.internal_name(),
         }
     }
@@ -218,7 +355,7 @@ impl DataType {
             DataType::Bit(_) => "bit",
             DataType::VarBit(_) => "varbit",
             // `'{1}'::int[]` ma w PostgreSQL kolumnę `int4` (nazwa z typu w rzutowaniu)
-            DataType::Array(a) => a.elem.internal_name(),
+            DataType::Array(a) => a.element().internal_name(),
         }
     }
 
@@ -254,7 +391,7 @@ impl DataType {
             DataType::SparseVec(_) => DataType::SparseVec(None),
             DataType::Bit(_) => DataType::Bit(None),
             DataType::VarBit(_) => DataType::VarBit(None),
-            DataType::Array(a) => a.elem.general().array_of(),
+            DataType::Array(a) => a.element().general().array_of(),
             t => t,
         }
     }
@@ -514,6 +651,10 @@ impl Value {
             Value::Timestamp(t) | Value::Timestamptz(t) => datetime::check_timestamp(t).map(drop),
             Value::Array(ref a) => {
                 let elem = a.element_type();
+                if elem == DataType::RegConfig {
+                    return Err(sql_err("0A000", "type regconfig is supported only in expressions, not as a stored value"));
+                }
+                array::check_dims(a.dims(), a.elements().len())?;
                 let matches = |t: DataType| {
                     t.element().is_none()
                         && (t.general() == elem
@@ -1010,7 +1151,7 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
         (Value::HalfVec(v), DataType::Array(t)) if t.element() == DataType::Real => {
             Ok(Value::from(Array::new(DataType::Real, v.to_f32().into_iter().map(Value::Real).collect())))
         }
-        (Value::Array(a), t) if t.is_vector() => cast_vector(super::vecfn::array_to_vector(*a)?, t),
+        (Value::Array(a), t) if t.is_vector() => super::vecfn::array_to_vector(*a, t),
         (Value::Json(j), DataType::Jsonb) => Jsonb::parse(j.as_str()).map(Value::Jsonb),
         (Value::Jsonb(j), DataType::Json) => Ok(Value::Json(Json::from_stored(j.to_string()))),
         (Value::Jsonb(j), t) if t != DataType::Jsonb => {

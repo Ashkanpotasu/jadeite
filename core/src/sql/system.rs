@@ -308,7 +308,7 @@ fn column_row(relation: &str, i: usize, c: &Column, identity: Option<super::ast:
         _ => Value::Null,
     };
     let (length, octets) = match c.ty {
-        DataType::Varchar(Some(n)) | DataType::Char(Some(n)) => (Some(n), Some(n * 4)),
+        DataType::Varchar(Some(n)) | DataType::Char(Some(n)) => (Some(n), Some(n.saturating_mul(4))),
         DataType::Text | DataType::Varchar(None) | DataType::Char(None) => (None, Some(1 << 30)),
         // jak w PostgreSQL: długość ciągu bitów w `character_maximum_length`, bez długości w bajtach
         DataType::Bit(n) | DataType::VarBit(n) => (n, None),

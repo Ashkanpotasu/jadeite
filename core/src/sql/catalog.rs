@@ -293,8 +293,13 @@ impl Table {
         // klasa operatorów GIN musi pasować do typu części (po ALTER ... TYPE już nie musi – jak w PostgreSQL błąd 42804;
         // przy wczytaniu z pliku nie powinno się zdarzyć)
         for ix in &self.indexes {
-            if ix.is_btree() && (0..ix.parts.len()).any(|i| ix.part_type(self, i) == DataType::Json) {
-                return Err(sql_err("42704", "data type json has no default operator class for access method \"btree\""));
+            if ix.is_btree()
+                && let Some(bad) = (0..ix.parts.len()).map(|i| ix.part_type(self, i)).find(|t| t.require(true).is_err())
+            {
+                return Err(sql_err(
+                    "42704",
+                    format!("data type {} has no default operator class for access method \"btree\"", bad.base_name()),
+                ));
             }
             let ty = ix.part_type(self, 0);
             if let Some(ops) = ix.gin
@@ -506,9 +511,17 @@ fn read_type(r: &mut Reader) -> Option<DataType> {
         4 => DataType::BigInt,
         5 => DataType::Double,
         6 => DataType::Text,
+        7 if len > 10_485_760 => return None,
         7 => DataType::Varchar((len > 0).then_some(len)),
         8 => DataType::Bytea,
-        9 => DataType::Numeric((len > 0).then_some(((len >> 16) as u16, len as u16))),
+        9 if len > 0 => {
+            let (p, s) = ((len >> 16) as u16, len as u16);
+            if !(1..=1000).contains(&p) || s > p {
+                return None;
+            }
+            DataType::Numeric(Some((p, s)))
+        }
+        9 => DataType::Numeric(None),
         10 => DataType::Date,
         11..=13 if len > 6 => return None,
         11 => DataType::Time(len as u8),
@@ -533,6 +546,7 @@ fn read_type(r: &mut Reader) -> Option<DataType> {
             elem => elem.array_of(),
         },
         17 => DataType::Real,
+        18 if len > 10_485_760 => return None,
         18 => DataType::Char((len > 0).then_some(len)),
         19 => {
             let fields = IntervalFields::from_code(len >> 8)?;
@@ -588,6 +602,9 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
         Ok(list)
     };
     let primary_key = column_list(&mut r)?;
+    if primary_key.iter().any(|&c| !columns[c].not_null || columns[c].ty.require(true).is_err()) {
+        return Err(corrupt());
+    }
     let (mut indexes, mut checks, mut foreign) = (Vec::new(), Vec::new(), Vec::new());
     if version >= 2 {
         for _ in 0..r.len()? {
@@ -596,7 +613,11 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
             let flags = r.u8()?;
             let (unique, constraint) = (flags & 1 != 0, flags & 2 != 0);
             let mut ix = if version < 4 {
-                Index::plain(name, unique, constraint, column_list(&mut r)?)
+                let cols = column_list(&mut r)?;
+                if cols.is_empty() {
+                    return Err(corrupt());
+                }
+                Index::plain(name, unique, constraint, cols)
             } else {
                 let read_expr = |r: &mut Reader| -> Result<Box<IndexExpr>> {
                     let text = r.string()?;
