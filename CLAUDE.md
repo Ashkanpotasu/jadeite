@@ -10,6 +10,7 @@ i aktualizuj, gdy zapadnie nowa decyzja albo zakończy się faza.
 - Właściciel na co dzień programuje w **Javie**, Rusta się uczy. Projekt jest też projektem do nauki.
   Tłumacz decyzje prosto, bez zakładania znajomości wnętrza baz danych; używaj analogii.
 - Przy decyzjach, których trudno się wycofać (format pliku, publiczne API), najpierw zapytaj.
+- **Commity robi zawsze właściciel** – nigdy nie rób `git commit` ani `git push` sam; po zakończeniu kroku zaproponuj gotowy opis commita.
 
 ## Przekazanie pracy
 
@@ -217,7 +218,12 @@ czas i awarie – jak TigerBeetle).
    `information_schema`/`DatabaseMetaData`, Hibernate (`List<String>`, `String[]`) z testem w aplikacji Spring Boot, Flyway/Liquibase;
    4 GIN `array_ops` (`@>`, `<@`, `&&`, `=`).
    Stan (grudzień 2026): ✅ krok 1 (format 19) – `array.rs` (wartość, tekst, zapis, klucz), `arrayfn.rs` (wyrażenia), test zgodności
-   `tests/data/postgres/array.sql` (`.expected` policzy CI). Tablice w JDBC idą na razie jako tekst (wire bez zmian – krok 3).
+   `tests/data/postgres/array.sql` (`.expected` policzy CI); ✅ krok 2a – operatory (`||`, `@>`, `<@`, `&&`), funkcje
+   (`array_append/prepend/cat`, `array_ndims/dims/lower/upper/length`, `cardinality`, `array_position(s)`, `array_remove/replace`,
+   `array_to_string`, `string_to_array`, `array_fill`, `trim_array`, `array_reverse`, `array_sort`, `array_shuffle`, `array_sample`,
+   `generate_subscripts`), agregat `array_agg` (skalary, tablice, okna; bez powiększania `Accumulator`), `VARIADIC` (`concat`,
+   `concat_ws`, `json(b)_build_array/object`, `json(b)_extract_path(_text)`). Następny: krok 2b (dziury w JSON, pełnym tekście i wektorach).
+   Tablice w JDBC idą na razie jako tekst (wire bez zmian – krok 3).
 
 ## Stan obecny (fazy 1–8, 9a–9e; wydania 0.1.0 i 0.2.0 w Maven Central)
 
@@ -242,7 +248,7 @@ czas i awarie – jak TigerBeetle).
 | `src/overflow.rs` | Łańcuchy stron przepełnienia dla dużych wartości (zapis, odczyt, zwalnianie, walidacja) |
 | `src/sql/lexer.rs`, `parser.rs`, `ast.rs` | Tekst SQL → tokeny → AST (parser własny, wyrażenia metodą Pratta) |
 | `src/sql/array.rs` | `Array` (0.3.0): typ elementów, wymiary (`Dimension`: długość, dolny indeks), elementy; tekst jak `array_in`/`array_out`, porównanie jak `array_cmp`, indeksy/wycinki/przypisanie (`get`, `slice`, `set`, `set_slice`), łączenie w tablicę o wymiar większą (`stack`), zapis w wierszu i klucz |
-| `src/sql/arrayfn.rs` | Wyrażenia tablicowe (`Bound::Array(Box<ArrayCall>)`): `ARRAY[...]` (`Build`), `a[...]` (`Subscript` z `Part` na wymiar), `ANY`/`ALL` z tablicą, `SET a[i] = v` (`Assign`) |
+| `src/sql/arrayfn.rs` | Wyrażenia, operatory i funkcje tablicowe (`Bound::Array(Box<ArrayCall>)`): `ARRAY[...]` (`Build`), `a[...]` (`Subscript`), `ANY`/`ALL`, `SET a[i] = v` (`Assign`), `\|\|`, `@>`, `<@`, `&&`, `array_*`, `cardinality`, `string_to_array`, `trim_array` |
 | `src/sql/types.rs` | `DataType`, `Value` (32 B, sprawdzane przy kompilacji), rzutowania, porównania, zapis tekstowy jak w PostgreSQL |
 | `src/sql/numeric.rs` | `Numeric`: dokładne liczby dziesiętne (podstawa 10⁹), skale wyników jak w PostgreSQL |
 | `src/sql/json.rs` | `Jsonb` (postać binarna), `Json` (sprawdzony tekst): parser z błędami jak w PostgreSQL, nawigacja bez kopiowania (`Node`), kolejność i klucz indeksu, `@>`, `\|\|`, `jsonb_set` itd. |
@@ -1259,6 +1265,11 @@ GROUP BY −5,2% i `generate_series` −6% – ścieżki nietknięte (planowanie
 Dwudziesta dziewiąta sesja – 0.2.0, widoki zmaterializowane (mediana z 5, na przemian z wersją sprzed kroku 3): bez regresji (−5,1…+6,8%).
 Najgorsze `CREATE INDEX USING gin` −5,1%, JOIN po kluczu −4,5% i SELECT po kluczu −4,1% – na gorących ścieżkach doszło tylko sprawdzenie
 `Table::materialized` (planer, cel INSERT/UPDATE/DELETE); część przebiegów nowej wersji nakładała się na testy Mavena (rozrzut do −25%).
+
+Trzydziesta sesja – 0.3.0, tablice krok 1 (mediana z 5, na przemian z `7d7cba8`): bez regresji. SQL w granicach szumu (−4,7…+6,4%;
+`SQL insert` −4,0%, `SQL select po kluczu` −4,7%, `SQL update` −2,6%, `GROUP BY` −2,1%), poza znanymi skokami krótkich przebiegów
+(`generate_series` −6,9%, `WITH RECURSIVE` −5,2%) oraz znanym skokiem między kompilacjami dla nietkniętej ścieżki `get 64 KiB` z kompresją
+(−19,3%). `Value` zostaje 32 B, `Bound` 40 B.
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

@@ -19,6 +19,7 @@ pub fn is_srf(name: &str) -> bool {
     matches!(
         name,
         "generate_series"
+            | "generate_subscripts"
             | "unnest"
             | "jsonb_array_elements"
             | "jsonb_array_elements_text"
@@ -42,6 +43,8 @@ pub enum Func {
     Each { json: bool, text: bool },
     Keys { json: bool },
     Unnest,
+    /// `generate_subscripts(tablica, wymiar [, wstecz])`
+    Subscripts,
     /// Zwykła funkcja skalarna w FROM (np. `to_tsquery(...) q`): jeden wiersz z jej wynikiem (`args[0]`).
     Scalar,
 }
@@ -60,7 +63,8 @@ pub struct FuncScan {
 impl FuncScan {
     /// Czy wynik ma jedną kolumnę nazwaną jak funkcja (alias zmienia wtedy też nazwę kolumny).
     pub fn is_scalar(&self) -> bool {
-        matches!(self.func, Func::Series(_) | Func::Keys { .. } | Func::Scalar) || (self.func == Func::Unnest && self.args.len() == 1)
+        matches!(self.func, Func::Series(_) | Func::Subscripts | Func::Keys { .. } | Func::Scalar)
+            || (self.func == Func::Unnest && self.args.len() == 1)
     }
 }
 
@@ -74,6 +78,10 @@ pub fn bind(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>)> {
         "generate_series" => {
             let (args, ty) = series(b, name, &f.args)?;
             (Func::Series(ty), args, vec![column(name, ty)])
+        }
+        "generate_subscripts" => {
+            let args = subscripts(b, &f.args)?;
+            (Func::Subscripts, args, vec![column(name, DataType::Integer)])
         }
         "unnest" => {
             let (args, types) = unnest(b, &f.args)?;
@@ -110,7 +118,7 @@ fn scalar(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>)> {
     if super::expr::is_aggregate(name) {
         return Err(sql_err_at("42803", "aggregate functions are not allowed in functions in FROM", f.name.pos));
     }
-    let call = Expr::Call { name: name.into(), args: f.args.clone(), star: false, distinct: false, pos: f.name.pos };
+    let call = Expr::Call { name: name.into(), args: f.args.clone(), star: false, distinct: false, variadic: false, pos: f.name.pos };
     let (e, ty) = b.output(&call)?;
     let scan = FuncScan { func: Func::Scalar, name: name.into(), args: vec![e], ordinality: f.ordinality, lateral: false };
     Ok((scan, vec![column(name, ty)]))
@@ -198,6 +206,32 @@ fn unnest(b: &Binder, args: &[Expr]) -> Result<(Vec<Bound>, Vec<DataType>)> {
     Ok((out, types))
 }
 
+/// `generate_subscripts(tablica, wymiar [, reverse])`.
+fn subscripts(b: &Binder, args: &[Expr]) -> Result<Vec<Bound>> {
+    let bound = bind_all(b, args)?;
+    if !(2..=3).contains(&bound.len()) {
+        return Err(missing("generate_subscripts", &bound));
+    }
+    let arr = match bound[0].1 {
+        Ty::Is(t) if t.is_array() => bound[0].0.clone(),
+        Ty::Unknown => return Err(sql_err("42P18", "could not determine polymorphic type because input has type unknown")),
+        _ => return Err(missing("generate_subscripts", &bound)),
+    };
+    let dim = match coerce(bound[1].clone(), DataType::Integer)? {
+        (e, Ty::Is(DataType::Integer)) => e,
+        (e, Ty::Is(DataType::SmallInt)) => Bound::Cast { expr: Box::new(e), to: DataType::Integer, explicit: false },
+        _ => return Err(missing("generate_subscripts", &bound)),
+    };
+    let mut out = vec![arr, dim];
+    if let Some(rev) = bound.get(2) {
+        match coerce(rev.clone(), DataType::Boolean)? {
+            (e, Ty::Is(DataType::Boolean)) => out.push(e),
+            _ => return Err(missing("generate_subscripts", &bound)),
+        }
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------- wykonanie
 
 /// Odczyt wierszy jednej funkcji dla jednego zestawu argumentów.
@@ -246,6 +280,16 @@ impl Scan {
             // jeden wiersz, także z NULL-em (jak w PostgreSQL)
             Func::Scalar => Rows::One(args.pop()),
             _ if args.iter().any(Value::is_null) => Rows::Done,
+            Func::Subscripts => {
+                let Value::Array(arr) = &args[0] else { return Ok(Scan { rows: Rows::Done, n: 0 }) };
+                let dim = args[1].as_i64().and_then(|n| i32::try_from(n).ok()).unwrap_or(0);
+                let rev = args.get(2).and_then(Value::as_bool).unwrap_or(false);
+                match (arr.lower(dim), arr.upper(dim)) {
+                    (Some(lo), Some(hi)) if rev => Rows::Ints { cur: hi.into(), stop: lo.into(), step: -1, big: false },
+                    (Some(lo), Some(hi)) => Rows::Ints { cur: lo.into(), stop: hi.into(), step: 1, big: false },
+                    _ => Rows::Done,
+                }
+            }
             Func::Series(ty) => {
                 let zero = || invalid("step size cannot equal zero".into());
                 match ty {

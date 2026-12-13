@@ -1,12 +1,14 @@
-//! Wyrażenia na tablicach (0.3.0, krok 1): `ARRAY[...]`, `a[i]`, `a[l:u]`, `x op ANY/ALL (tablica)`
-//! i przypisanie do elementu w UPDATE (`SET a[2] = 5`). Semantyka jak w PostgreSQL: indeks poza tablicą
-//! albo NULL daje NULL, wycinek poza tablicą – pustą tablicę.
+//! Wyrażenia, operatory i funkcje na tablicach (0.3.0):
+//! - krok 1: `ARRAY[...]`, `a[i]`, `a[l:u]`, `x op ANY/ALL (tablica)`, `SET a[i] = v`;
+//! - krok 2a: `||`, `@>`, `<@`, `&&`, `array_append/prepend/cat`, `array_length/lower/upper/ndims/dims`,
+//!   `cardinality`, `array_position(s)`, `array_remove/replace`, `array_to_string`, `string_to_array`,
+//!   `array_fill`, `trim_array`, `array_reverse`, `array_sort`, `array_shuffle`, `array_sample`.
 
 use super::array::{self, Array};
 use super::ast::BinOp;
-use super::expr::{Bound, Subqueries, Ty, Typed, coerce, comparable, eval, quantified};
+use super::expr::{Bound, Subqueries, Ty, Typed, coerce, common_type, comparable, eval, no_operator, output, quantified};
 use super::types::{DataType, Value, can_cast};
-use crate::error::{Error, Result, sql_err};
+use crate::error::{Error, Result, no_match, sql_err};
 
 /// Część indeksu jednego wymiaru: sam indeks albo wycinek z (ewentualnie pominiętymi) granicami.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,6 +27,34 @@ pub enum ArrayFn {
     Quantified { op: BinOp, all: bool },
     /// `SET a[...] = v`: `args` = [stara wartość, granice..., v]; `elem` = typ elementów nowej tablicy (gdy stara to NULL).
     Assign { parts: Vec<Part>, elem: DataType },
+    /// `array_append(a, v)` / `a || v`
+    Append(DataType),
+    /// `array_prepend(v, a)` / `v || a`
+    Prepend(DataType),
+    /// `array_cat(a, b)` / `a || b`
+    Cat,
+    /// `a @> b` (`flip = false`) albo `a <@ b` (`flip = true`)
+    Contains { flip: bool },
+    /// `a && b`
+    Overlaps,
+    Ndims,
+    Dims,
+    Lower,
+    Upper,
+    Length,
+    Cardinality,
+    Position,
+    Positions,
+    Remove,
+    Replace,
+    ToString,
+    FromString,
+    Fill(DataType),
+    Trim,
+    Reverse,
+    Sort,
+    Shuffle,
+    Sample,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,8 +63,361 @@ pub struct ArrayCall {
     pub args: Vec<Bound>,
 }
 
+pub fn is_volatile(c: &ArrayCall) -> bool {
+    matches!(c.f, ArrayFn::Shuffle | ArrayFn::Sample)
+}
+
+pub fn is_function(name: &str) -> bool {
+    matches!(
+        name,
+        "array_append"
+            | "array_prepend"
+            | "array_cat"
+            | "array_ndims"
+            | "array_dims"
+            | "array_lower"
+            | "array_upper"
+            | "array_length"
+            | "cardinality"
+            | "array_position"
+            | "array_positions"
+            | "array_remove"
+            | "array_replace"
+            | "array_to_string"
+            | "string_to_array"
+            | "array_fill"
+            | "trim_array"
+            | "array_reverse"
+            | "array_sort"
+            | "array_shuffle"
+            | "array_sample"
+    )
+}
+
 fn call(f: ArrayFn, args: Vec<Bound>, ty: DataType) -> Typed {
     (Bound::Array(Box::new(ArrayCall { f, args })), Ty::Is(ty))
+}
+
+fn is_array(t: Ty) -> bool {
+    matches!(t, Ty::Is(t) if t.is_array())
+}
+
+fn cast_if(e: Bound, from: DataType, to: DataType) -> Bound {
+    if from.general() == to.general() {
+        e
+    } else {
+        Bound::Cast { expr: Box::new(e), to, explicit: false }
+    }
+}
+
+/// Wspólny typ elementów dla operacji `anycompatible*` (np. `int` + `bigint` → `bigint`).
+fn compat_elem(a: DataType, b: DataType) -> Option<DataType> {
+    let dummy = |t| (Bound::Agg(0), Ty::Is(t));
+    common_type(vec![dummy(a.general()), dummy(b.general())], "array").ok().map(|(_, t)| t.general())
+}
+
+fn poly_unknown() -> Error {
+    sql_err("42P18", "could not determine polymorphic type because input has type unknown")
+}
+
+/// Czy operator binarny dotyczy tablic (wywoływane przed JSON/FTS w `expr::binary`).
+pub fn handles_op(op: BinOp, l: Ty, r: Ty) -> bool {
+    matches!(op, BinOp::Concat | BinOp::Contains | BinOp::ContainedBy | BinOp::TsAnd) && (is_array(l) || is_array(r))
+}
+
+/// Operatory tablicowe: `||`, `@>`, `<@`, `&&`.
+pub fn bind_op(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
+    let types = (l.1, r.1);
+    let missing = || no_operator(op.symbol(), types.0, types.1);
+    match op {
+        BinOp::Contains | BinOp::ContainedBy | BinOp::TsAnd => {
+            let (l, r) = match (l.1, r.1) {
+                (Ty::Is(a), Ty::Unknown) if a.is_array() => (l, coerce(r, a)?),
+                (Ty::Unknown, Ty::Is(b)) if b.is_array() => (coerce(l, b)?, r),
+                _ => (l, r),
+            };
+            let (Ty::Is(a), Ty::Is(b)) = (l.1, r.1) else { return Err(missing()) };
+            let (Some(ea), Some(eb)) = (a.element(), b.element()) else { return Err(missing()) };
+            if ea.general() != eb.general() {
+                return Err(missing());
+            }
+            ea.require(false)?;
+            let f = match op {
+                BinOp::Contains => ArrayFn::Contains { flip: false },
+                BinOp::ContainedBy => ArrayFn::Contains { flip: true },
+                _ => ArrayFn::Overlaps,
+            };
+            Ok(call(f, vec![l.0, r.0], DataType::Boolean))
+        }
+        BinOp::Concat => match (l.1, r.1) {
+            // dwie tablice → array_cat (z dopasowaniem typów jak anycompatiblearray)
+            (Ty::Is(a), Ty::Is(b)) if a.is_array() && b.is_array() => {
+                let (ea, eb) = (a.element().unwrap(), b.element().unwrap());
+                let elem = compat_elem(ea, eb).ok_or_else(missing)?;
+                let arr_ty = elem.array_of();
+                Ok(call(ArrayFn::Cat, vec![cast_if(l.0, a, arr_ty), cast_if(r.0, b, arr_ty)], arr_ty))
+            }
+            // tablica || unknown: dla napisów (poza NULL) append (kategoria string wygrywa w PG), inaczej cat
+            (Ty::Is(a), Ty::Unknown) if a.is_array() => {
+                let ea = a.element().unwrap().general();
+                if ea.is_string() && !matches!(r.0, Bound::Const(Value::Null)) {
+                    let r = coerce(r, ea)?;
+                    Ok(call(ArrayFn::Append(ea), vec![l.0, r.0], ea.array_of()))
+                } else {
+                    let r = coerce(r, a)?;
+                    Ok(call(ArrayFn::Cat, vec![l.0, r.0], ea.array_of()))
+                }
+            }
+            (Ty::Unknown, Ty::Is(b)) if b.is_array() => {
+                let eb = b.element().unwrap().general();
+                if eb.is_string() && !matches!(l.0, Bound::Const(Value::Null)) {
+                    let l = coerce(l, eb)?;
+                    Ok(call(ArrayFn::Prepend(eb), vec![l.0, r.0], eb.array_of()))
+                } else {
+                    let l = coerce(l, b)?;
+                    Ok(call(ArrayFn::Cat, vec![l.0, r.0], eb.array_of()))
+                }
+            }
+            // tablica || skalar → array_append
+            (Ty::Is(a), Ty::Is(b)) if a.is_array() => {
+                let ea = a.element().unwrap();
+                let elem = compat_elem(ea, b).ok_or_else(missing)?;
+                let arr_ty = elem.array_of();
+                Ok(call(ArrayFn::Append(elem), vec![cast_if(l.0, a, arr_ty), cast_if(r.0, b, elem)], arr_ty))
+            }
+            // skalar || tablica → array_prepend
+            (Ty::Is(a), Ty::Is(b)) if b.is_array() => {
+                let eb = b.element().unwrap();
+                let elem = compat_elem(a, eb).ok_or_else(missing)?;
+                let arr_ty = elem.array_of();
+                Ok(call(ArrayFn::Prepend(elem), vec![cast_if(l.0, a, elem), cast_if(r.0, b, arr_ty)], arr_ty))
+            }
+            _ => Err(missing()),
+        },
+        _ => Err(missing()),
+    }
+}
+
+/// Liczba całkowita `integer` (z niejawnym rzutowaniem mniejszych całkowitych).
+fn int_arg(a: Typed) -> Result<Option<Bound>> {
+    match coerce(a, DataType::Integer)? {
+        (e, Ty::Is(DataType::Integer)) => Ok(Some(e)),
+        (e, Ty::Is(DataType::SmallInt)) => Ok(Some(Bound::Cast { expr: Box::new(e), to: DataType::Integer, explicit: false })),
+        _ => Ok(None),
+    }
+}
+
+fn text_arg(a: Typed) -> Result<Option<Bound>> {
+    match output(a)? {
+        (e, t) if t.is_string() => Ok(Some(e)),
+        _ => Ok(None),
+    }
+}
+
+fn bool_arg(a: Typed) -> Result<Option<Bound>> {
+    match coerce(a, DataType::Boolean)? {
+        (e, Ty::Is(DataType::Boolean)) => Ok(Some(e)),
+        _ => Ok(None),
+    }
+}
+
+/// Pierwszy argument musi być tablicą; `Ty::Unknown` → `42P18` (jak w PostgreSQL dla `anyarray`).
+fn require_array(a: Typed, missing: &impl Fn() -> Error) -> Result<(Bound, DataType)> {
+    match a.1 {
+        Ty::Is(t) if let Some(elem) = t.element() => Ok((a.0, elem.general())),
+        Ty::Unknown => Err(poly_unknown()),
+        _ => Err(missing()),
+    }
+}
+
+/// Dopasowanie `(tablica, element)` jak `anycompatiblearray` / `anycompatible`.
+fn compat_array_elem(arr: Typed, elem: Typed, missing: &impl Fn() -> Error) -> Result<(Bound, Bound, DataType)> {
+    match (arr.1, elem.1) {
+        (Ty::Unknown, Ty::Unknown) => Err(poly_unknown()),
+        (Ty::Is(a), Ty::Unknown) if let Some(ea) = a.element() => {
+            let ea = ea.general();
+            let elem = coerce(elem, ea)?;
+            Ok((arr.0, elem.0, ea))
+        }
+        (Ty::Unknown, Ty::Is(b)) if !b.is_array() => {
+            let b = b.general();
+            let arr = coerce(arr, b.array_of())?;
+            Ok((arr.0, elem.0, b))
+        }
+        (Ty::Is(a), Ty::Is(b)) if let Some(ea) = a.element() && !b.is_array() => {
+            let t = compat_elem(ea, b).ok_or_else(missing)?;
+            Ok((cast_if(arr.0, a, t.array_of()), cast_if(elem.0, b, t), t))
+        }
+        _ => Err(missing()),
+    }
+}
+
+/// Wiązanie wywołania funkcji tablicowej.
+pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
+    let types: Vec<&str> = args.iter().map(|a| a.1.name()).collect();
+    let missing_msg = format!("function {name}({}) does not exist", types.join(", "));
+    let missing = || no_match(missing_msg.clone());
+    let n = args.len();
+    match (name, n) {
+        ("array_append", 2) => {
+            let (a, v, elem) = compat_array_elem(args.remove(0), args.remove(0), &missing)?;
+            Ok(call(ArrayFn::Append(elem), vec![a, v], elem.array_of()))
+        }
+        ("array_prepend", 2) => {
+            let v = args.remove(0);
+            let a = args.remove(0);
+            let (a, v, elem) = compat_array_elem(a, v, &missing)?;
+            Ok(call(ArrayFn::Prepend(elem), vec![v, a], elem.array_of()))
+        }
+        ("array_cat", 2) => {
+            let (l, r) = (args.remove(0), args.remove(0));
+            let (l, r, elem) = match (l.1, r.1) {
+                (Ty::Unknown, Ty::Unknown) => return Err(poly_unknown()),
+                (Ty::Is(a), Ty::Unknown) if let Some(ea) = a.element() => (l.0, coerce(r, a)?.0, ea.general()),
+                (Ty::Unknown, Ty::Is(b)) if let Some(eb) = b.element() => (coerce(l, b)?.0, r.0, eb.general()),
+                (Ty::Is(a), Ty::Is(b)) if let (Some(ea), Some(eb)) = (a.element(), b.element()) => {
+                    let t = compat_elem(ea, eb).ok_or_else(missing)?;
+                    let arr = t.array_of();
+                    (cast_if(l.0, a, arr), cast_if(r.0, b, arr), t)
+                }
+                _ => return Err(missing()),
+            };
+            Ok(call(ArrayFn::Cat, vec![l, r], elem.array_of()))
+        }
+        ("array_ndims" | "array_dims" | "cardinality", 1) => {
+            let (a, _) = require_array(args.remove(0), &missing)?;
+            let (f, ty) = match name {
+                "array_ndims" => (ArrayFn::Ndims, DataType::Integer),
+                "array_dims" => (ArrayFn::Dims, DataType::Text),
+                _ => (ArrayFn::Cardinality, DataType::Integer),
+            };
+            Ok(call(f, vec![a], ty))
+        }
+        ("array_lower" | "array_upper" | "array_length", 2) => {
+            let (a, _) = require_array(args.remove(0), &missing)?;
+            let dim = int_arg(args.remove(0))?.ok_or_else(missing)?;
+            let f = match name {
+                "array_lower" => ArrayFn::Lower,
+                "array_upper" => ArrayFn::Upper,
+                _ => ArrayFn::Length,
+            };
+            Ok(call(f, vec![a, dim], DataType::Integer))
+        }
+        ("array_position", 2 | 3) => {
+            let start = if n == 3 { Some(int_arg(args.pop().unwrap())?.ok_or_else(missing)?) } else { None };
+            let (a, v, elem) = compat_array_elem(args.remove(0), args.remove(0), &missing)?;
+            elem.require(false)?;
+            let mut out = vec![a, v];
+            if let Some(s) = start {
+                out.push(s);
+            }
+            Ok(call(ArrayFn::Position, out, DataType::Integer))
+        }
+        ("array_positions", 2) => {
+            let (a, v, elem) = compat_array_elem(args.remove(0), args.remove(0), &missing)?;
+            elem.require(false)?;
+            Ok(call(ArrayFn::Positions, vec![a, v], DataType::Integer.array_of()))
+        }
+        ("array_remove", 2) => {
+            let (a, v, elem) = compat_array_elem(args.remove(0), args.remove(0), &missing)?;
+            elem.require(false)?;
+            Ok(call(ArrayFn::Remove, vec![a, v], elem.array_of()))
+        }
+        ("array_replace", 3) => {
+            let arr = args.remove(0);
+            let old = args.remove(0);
+            let new = args.remove(0);
+            let elem_ty = |t: Ty| match t {
+                Ty::Is(t) => Some(t.element().unwrap_or(t).general()),
+                Ty::Unknown => None,
+            };
+            if matches!(arr.1, Ty::Is(t) if !t.is_array())
+                || matches!(old.1, Ty::Is(t) if t.is_array())
+                || matches!(new.1, Ty::Is(t) if t.is_array())
+            {
+                return Err(missing());
+            }
+            let known: Vec<DataType> = [arr.1, old.1, new.1].into_iter().filter_map(elem_ty).collect();
+            if known.is_empty() {
+                return Err(poly_unknown());
+            }
+            let dummy: Vec<Typed> = known.into_iter().map(|t| (Bound::Agg(0), Ty::Is(t))).collect();
+            let (_, elem) = common_type(dummy, "array_replace").map_err(|_| missing())?;
+            let elem = elem.general();
+            elem.require(false)?;
+            let arr_ty = elem.array_of();
+            let a = match arr.1 {
+                Ty::Unknown => coerce(arr, arr_ty)?.0,
+                Ty::Is(t) => cast_if(arr.0, t, arr_ty),
+            };
+            let o = match old.1 {
+                Ty::Unknown => coerce(old, elem)?.0,
+                Ty::Is(t) => cast_if(old.0, t, elem),
+            };
+            let nw = match new.1 {
+                Ty::Unknown => coerce(new, elem)?.0,
+                Ty::Is(t) => cast_if(new.0, t, elem),
+            };
+            Ok(call(ArrayFn::Replace, vec![a, o, nw], arr_ty))
+        }
+        ("array_to_string", 2 | 3) => {
+            let (a, _) = require_array(args.remove(0), &missing)?;
+            let mut out = vec![a];
+            for arg in args {
+                out.push(text_arg(arg)?.ok_or_else(missing)?);
+            }
+            Ok(call(ArrayFn::ToString, out, DataType::Text))
+        }
+        ("string_to_array", 2 | 3) => {
+            let mut out = Vec::with_capacity(n);
+            for arg in args {
+                out.push(text_arg(arg)?.ok_or_else(missing)?);
+            }
+            Ok(call(ArrayFn::FromString, out, DataType::Text.array_of()))
+        }
+        ("array_fill", 2 | 3) => {
+            let val = args.remove(0);
+            let elem = match val.1 {
+                Ty::Is(t) if !t.is_array() => t.general(),
+                Ty::Unknown => return Err(poly_unknown()),
+                _ => return Err(missing()),
+            };
+            let int_arr = DataType::Integer.array_of();
+            let mut out = vec![val.0];
+            for arg in args {
+                let coerced = coerce(arg, int_arr)?;
+                match coerced.1 {
+                    Ty::Is(t) if t.element() == Some(DataType::Integer) => out.push(coerced.0),
+                    Ty::Is(t) if t.element() == Some(DataType::SmallInt) => {
+                        out.push(Bound::Cast { expr: Box::new(coerced.0), to: int_arr, explicit: false });
+                    }
+                    _ => return Err(missing()),
+                }
+            }
+            Ok(call(ArrayFn::Fill(elem), out, elem.array_of()))
+        }
+        ("trim_array" | "array_sample", 2) => {
+            let (a, elem) = require_array(args.remove(0), &missing)?;
+            let k = int_arg(args.remove(0))?.ok_or_else(missing)?;
+            let f = if name == "trim_array" { ArrayFn::Trim } else { ArrayFn::Sample };
+            Ok(call(f, vec![a, k], elem.array_of()))
+        }
+        ("array_reverse" | "array_shuffle", 1) => {
+            let (a, elem) = require_array(args.remove(0), &missing)?;
+            let f = if name == "array_reverse" { ArrayFn::Reverse } else { ArrayFn::Shuffle };
+            Ok(call(f, vec![a], elem.array_of()))
+        }
+        ("array_sort", 1..=3) => {
+            let (a, elem) = require_array(args.remove(0), &missing)?;
+            elem.require(true)?;
+            let mut out = vec![a];
+            for arg in args {
+                out.push(bool_arg(arg)?.ok_or_else(missing)?);
+            }
+            Ok(call(ArrayFn::Sort, out, elem.array_of()))
+        }
+        _ => Err(missing()),
+    }
 }
 
 /// `ARRAY[...]` z elementami już związanymi. `nested` = elementy to tablice (z zagnieżdżonego `[...]` albo typu tablicowego).
@@ -104,6 +487,17 @@ fn as_array(v: Value) -> Result<Option<Array>> {
         Value::Null => Ok(None),
         Value::Array(a) => Ok(Some(*a)),
         _ => Err(Error::Corruption("array argument expected".into())),
+    }
+}
+
+fn as_i32(v: &Value) -> Option<i32> {
+    v.as_i64().and_then(|n| i32::try_from(n).ok())
+}
+
+fn as_str(v: &Value) -> Option<&str> {
+    match v {
+        Value::Text(s) | Value::Char(s) => Some(s),
+        _ => None,
     }
 }
 
@@ -184,6 +578,142 @@ pub fn eval_array(c: &ArrayCall, row: &[Value], cx: Subqueries) -> Result<Value>
                 array.set_slice(&bounds, &source)?;
             }
             Ok(array.into())
+        }
+        ArrayFn::Append(elem) => {
+            let v = a.pop().unwrap_or(Value::Null);
+            let arr = as_array(a.pop().unwrap_or(Value::Null))?.unwrap_or_else(|| Array::empty(*elem));
+            Ok(arr.append(v)?.into())
+        }
+        ArrayFn::Prepend(elem) => {
+            let arr = as_array(a.pop().unwrap_or(Value::Null))?.unwrap_or_else(|| Array::empty(*elem));
+            let v = a.pop().unwrap_or(Value::Null);
+            Ok(arr.prepend(v)?.into())
+        }
+        ArrayFn::Cat => {
+            let right = as_array(a.pop().unwrap_or(Value::Null))?;
+            let left = as_array(a.pop().unwrap_or(Value::Null))?;
+            Ok(match (left, right) {
+                (None, None) => Value::Null,
+                (Some(x), None) | (None, Some(x)) => x.into(),
+                (Some(l), Some(r)) => l.cat(&r)?.into(),
+            })
+        }
+        ArrayFn::Contains { flip } => {
+            let right = as_array(a.pop().unwrap_or(Value::Null))?;
+            let left = as_array(a.pop().unwrap_or(Value::Null))?;
+            Ok(match (left, right) {
+                (Some(l), Some(r)) => Value::Boolean(if *flip { r.contains(&l) } else { l.contains(&r) }),
+                _ => Value::Null,
+            })
+        }
+        ArrayFn::Overlaps => {
+            let right = as_array(a.pop().unwrap_or(Value::Null))?;
+            let left = as_array(a.pop().unwrap_or(Value::Null))?;
+            Ok(match (left, right) {
+                (Some(l), Some(r)) => Value::Boolean(l.overlaps(&r)),
+                _ => Value::Null,
+            })
+        }
+        ArrayFn::Ndims => Ok(match as_array(a.pop().unwrap_or(Value::Null))? {
+            Some(arr) => arr.ndims().map_or(Value::Null, Value::Integer),
+            None => Value::Null,
+        }),
+        ArrayFn::Dims => Ok(match as_array(a.pop().unwrap_or(Value::Null))? {
+            Some(arr) => arr.dims_text().map_or(Value::Null, Value::Text),
+            None => Value::Null,
+        }),
+        ArrayFn::Cardinality => Ok(match as_array(a.pop().unwrap_or(Value::Null))? {
+            Some(arr) => Value::Integer(arr.cardinality()),
+            None => Value::Null,
+        }),
+        ArrayFn::Lower | ArrayFn::Upper | ArrayFn::Length => {
+            let dim = as_i32(&a[1]);
+            let arr = as_array(a.remove(0))?;
+            Ok(match (arr, dim) {
+                (Some(arr), Some(d)) => {
+                    let r = match c.f {
+                        ArrayFn::Lower => arr.lower(d),
+                        ArrayFn::Upper => arr.upper(d),
+                        _ => arr.length(d),
+                    };
+                    r.map_or(Value::Null, Value::Integer)
+                }
+                _ => Value::Null,
+            })
+        }
+        ArrayFn::Position => {
+            let start = if a.len() == 3 {
+                let Some(s) = as_i32(&a[2]) else { return Ok(Value::Null) };
+                Some(s)
+            } else {
+                None
+            };
+            let needle = a[1].clone();
+            let Some(arr) = as_array(a.remove(0))? else { return Ok(Value::Null) };
+            Ok(arr.position(&needle, start)?.map_or(Value::Null, Value::Integer))
+        }
+        ArrayFn::Positions => {
+            let needle = a.pop().unwrap_or(Value::Null);
+            let Some(arr) = as_array(a.pop().unwrap_or(Value::Null))? else { return Ok(Value::Null) };
+            Ok(arr.positions(&needle)?.into())
+        }
+        ArrayFn::Remove => {
+            let needle = a.pop().unwrap_or(Value::Null);
+            let Some(arr) = as_array(a.pop().unwrap_or(Value::Null))? else { return Ok(Value::Null) };
+            Ok(arr.remove(&needle)?.into())
+        }
+        ArrayFn::Replace => {
+            let new = a.pop().unwrap_or(Value::Null);
+            let old = a.pop().unwrap_or(Value::Null);
+            let Some(arr) = as_array(a.pop().unwrap_or(Value::Null))? else { return Ok(Value::Null) };
+            Ok(arr.replace(&old, &new).into())
+        }
+        ArrayFn::ToString => {
+            let null_str = a.get(2).and_then(as_str).map(str::to_string);
+            let Some(delim) = as_str(&a[1]).map(str::to_string) else { return Ok(Value::Null) };
+            let Some(arr) = as_array(a.remove(0))? else { return Ok(Value::Null) };
+            Ok(Value::Text(arr.to_string_with(&delim, null_str.as_deref())))
+        }
+        ArrayFn::FromString => {
+            let Some(s) = as_str(&a[0]) else { return Ok(Value::Null) };
+            let delim = as_str(&a[1]);
+            let null_str = a.get(2).and_then(as_str);
+            Ok(Array::from_string(s, delim, null_str).into())
+        }
+        ArrayFn::Fill(elem) => {
+            let lowers = if a.len() == 3 {
+                let Some(l) = as_array(a.pop().unwrap_or(Value::Null))? else { return Ok(Value::Null) };
+                Some(l)
+            } else {
+                None
+            };
+            let Some(dims) = as_array(a.pop().unwrap_or(Value::Null))? else { return Ok(Value::Null) };
+            let val = a.pop().unwrap_or(Value::Null);
+            Ok(Array::fill(*elem, val, &dims, lowers.as_ref())?.into())
+        }
+        ArrayFn::Trim => {
+            let Some(n) = as_i32(&a[1]) else { return Ok(Value::Null) };
+            let Some(arr) = as_array(a.remove(0))? else { return Ok(Value::Null) };
+            Ok(arr.trim(n)?.into())
+        }
+        ArrayFn::Reverse => {
+            let Some(arr) = as_array(a.pop().unwrap_or(Value::Null))? else { return Ok(Value::Null) };
+            Ok(arr.reverse().into())
+        }
+        ArrayFn::Sort => {
+            let desc = a.get(1).and_then(Value::as_bool).unwrap_or(false);
+            let nulls_first = a.get(2).and_then(Value::as_bool).unwrap_or(desc);
+            let Some(arr) = as_array(a.remove(0))? else { return Ok(Value::Null) };
+            Ok(arr.sort(desc, nulls_first).into())
+        }
+        ArrayFn::Shuffle => {
+            let Some(arr) = as_array(a.pop().unwrap_or(Value::Null))? else { return Ok(Value::Null) };
+            Ok(arr.shuffle()?.into())
+        }
+        ArrayFn::Sample => {
+            let Some(n) = as_i32(&a[1]) else { return Ok(Value::Null) };
+            let Some(arr) = as_array(a.remove(0))? else { return Ok(Value::Null) };
+            Ok(arr.sample(n)?.into())
         }
     }
 }

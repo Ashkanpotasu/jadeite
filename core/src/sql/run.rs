@@ -843,7 +843,7 @@ impl Accumulator {
             return Ok(());
         };
         let v = eval(arg, row, cx)?;
-        let keeps_null = a.kind == AggKind::JsonbAgg;
+        let keeps_null = matches!(a.kind, AggKind::JsonbAgg | AggKind::ArrayAgg { array: false, .. });
         if (v.is_null() && !keeps_null) || (a.distinct && !self.seen.insert(group_key(std::slice::from_ref(&*v)))) {
             return Ok(());
         }
@@ -852,6 +852,20 @@ impl Accumulator {
             AggKind::JsonbAgg => self.items.push((String::new(), json::from_value(&v)?)),
             AggKind::JsonbObjectAgg => {
                 self.items.push(jsonfn::split_pair(&v).ok_or_else(|| crate::error::Error::Corruption("bad aggregate pair".into()))?);
+            }
+            AggKind::ArrayAgg { elem, array } => {
+                if !matches!(self.best, Value::Array(_)) {
+                    self.best = Value::Array(Box::new(super::array::Array::empty(elem)));
+                }
+                if let Value::Array(acc) = &mut self.best {
+                    if array {
+                        if let Value::Array(other) = &*v {
+                            acc.push_array(other)?;
+                        }
+                    } else {
+                        acc.push_scalar(v.into_owned())?;
+                    }
+                }
             }
             AggKind::Count => {}
             AggKind::Sum(_) | AggKind::Avg(_) => match (&*v, v.as_i64()) {
@@ -889,7 +903,7 @@ impl Accumulator {
     /// Cofa `add` (okno przesunęło się dalej). `false` = nie da się, trzeba policzyć od nowa:
     /// min/max nie pamiętają poprzednich wartości, a NUMERIC pamiętałby za dużą skalę.
     pub fn remove(&mut self, a: &Aggregate, row: &[Value], cx: Subqueries) -> Result<bool> {
-        if matches!(a.kind, AggKind::JsonbAgg | AggKind::JsonbObjectAgg) {
+        if matches!(a.kind, AggKind::JsonbAgg | AggKind::JsonbObjectAgg | AggKind::ArrayAgg { .. }) {
             return Ok(false);
         }
         let Some(arg) = &a.arg else {
@@ -923,7 +937,15 @@ impl Accumulator {
         let count = Numeric::from(self.count);
         Ok(match kind {
             AggKind::Count => Value::BigInt(self.count),
-            AggKind::Sum(_) | AggKind::Avg(_) | AggKind::JsonbAgg | AggKind::JsonbObjectAgg if self.count == 0 => Value::Null,
+            AggKind::Sum(_)
+            | AggKind::Avg(_)
+            | AggKind::JsonbAgg
+            | AggKind::JsonbObjectAgg
+            | AggKind::ArrayAgg { .. }
+                if self.count == 0 =>
+            {
+                Value::Null
+            }
             AggKind::JsonbAgg => jsonfn::agg_array(self.items.iter().map(|i| i.1.clone()).collect()),
             AggKind::JsonbObjectAgg => jsonfn::agg_object(self.items.clone()),
             AggKind::Sum(DataType::Vector(_) | DataType::HalfVec(_)) => self.best.clone(),

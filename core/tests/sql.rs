@@ -5246,3 +5246,100 @@ fn arrays_like_postgres() {
     }
     db.check_integrity().unwrap();
 }
+
+#[test]
+fn array_functions_and_operators() {
+    let db = Db::memory().unwrap();
+    // operatory ||, @>, <@, &&
+    assert_eq!(
+        show(&db, "SELECT ARRAY[1,2] || ARRAY[3,4], ARRAY[1,2] || 3, 0 || ARRAY[1,2], ARRAY['a'] || 'b', 'x' || ARRAY['a']"),
+        "{1,2,3,4}|{1,2,3}|{0,1,2}|{a,b}|{x,a}"
+    );
+    assert_eq!(
+        show(&db, "SELECT ARRAY[1,2] || 3::bigint, ARRAY[1,2] || NULL::int, ARRAY[1,2] || NULL::int[], NULL::int[] || 5"),
+        "{1,2,3}|{1,2,NULL}|{1,2}|{5}"
+    );
+    assert_eq!(
+        show(&db, "SELECT ARRAY[[1,2],[3,4]] || ARRAY[5,6], ARRAY[5,6] || ARRAY[[1,2],[3,4]], '[0:1]={1,2}'::int[] || 3, 0 || '[2:3]={1,2}'::int[]"),
+        "{{1,2},{3,4},{5,6}}|{{5,6},{1,2},{3,4}}|[0:2]={1,2,3}|[2:4]={0,1,2}"
+    );
+    assert_eq!(
+        show(&db, "SELECT ARRAY[1,2,3] @> ARRAY[1,1,3], ARRAY[1,3] <@ ARRAY[1,2,3], ARRAY[1,2] && ARRAY[2,3], ARRAY[1,2] && ARRAY[3,4]"),
+        "true|true|true|false"
+    );
+    assert_eq!(
+        show(&db, "SELECT ARRAY[1,NULL] @> ARRAY[NULL]::int[], ARRAY[1,NULL] @> ARRAY[1], ARRAY[NULL]::int[] && ARRAY[NULL]::int[], ARRAY[1] @> '{}'::int[]"),
+        "false|true|false|true"
+    );
+    // funkcje wymiarów, wyszukiwania, modyfikacji i tekstu
+    assert_eq!(
+        show(&db, "SELECT array_ndims(ARRAY[[1,2],[3,4]]), array_ndims('{}'::int[]), array_dims('[0:2]={a,b,c}'::text[]), array_lower('[0:2]={a,b,c}'::text[], 1), array_upper('[0:2]={a,b,c}'::text[], 1), array_length(ARRAY[[1,2,3],[4,5,6]], 2), cardinality(ARRAY[[1,2,3],[4,5,6]]), cardinality('{}'::int[])"),
+        "2|NULL|[0:2]|0|2|3|6|0"
+    );
+    assert_eq!(
+        show(&db, "SELECT array_position(ARRAY['a','b','c','b'], 'b'), array_position(ARRAY['a','b','c','b'], 'b', 3), array_position(ARRAY[1,NULL,3], NULL), array_positions('[0:2]={10,20,10}'::int[], 10)"),
+        "2|4|2|{0,2}"
+    );
+    assert_eq!(
+        show(&db, "SELECT array_remove(ARRAY[1,2,3,2], 2), array_remove(ARRAY[1,NULL,2], NULL), array_replace(ARRAY[1,NULL,3], NULL, 9), array_replace('[0:1][1:2]={{1,2},{2,3}}'::int[], 2, 0)"),
+        "{1,3}|{1,2}|{1,9,3}|[0:1][1:2]={{1,0},{0,3}}"
+    );
+    assert_eq!(
+        show(&db, "SELECT array_to_string(ARRAY[1,NULL,3], ','), array_to_string(ARRAY[1,NULL,3], ',', '*'), string_to_array('a,,c', ',', ''), string_to_array('abc', NULL), string_to_array('', ',')"),
+        "1,3|1,*,3|{a,NULL,c}|{a,b,c}|{}"
+    );
+    assert_eq!(
+        show(&db, "SELECT array_fill(7, ARRAY[2,2], ARRAY[0,5]), trim_array(ARRAY[1,2,3,4], 2), array_reverse(ARRAY[[1,2],[3,4]]), array_sort(ARRAY[3,1,NULL,2]), array_sort(ARRAY[3,1,NULL,2], true), array_sort(ARRAY[3,1,NULL,2], false, true)"),
+        "[0:1][5:6]={{7,7},{7,7}}|{1,2}|{{3,4},{1,2}}|{1,2,3,NULL}|{NULL,3,2,1}|{NULL,1,2,3}"
+    );
+    assert_eq!(
+        show(&db, "SELECT array_sort(array_shuffle(ARRAY[3,1,2,4])), cardinality(array_sample(ARRAY[1,2,3,4,5], 3)), array_sample(ARRAY[1,2], 0)"),
+        "{1,2,3,4}|3|{}"
+    );
+    // VARIADIC
+    assert_eq!(
+        show(&db, "SELECT concat(VARIADIC ARRAY['a',NULL,'b']), concat_ws('-', VARIADIC ARRAY[1,NULL,3]), jsonb_build_array(VARIADIC ARRAY[1,2]), jsonb_build_object(VARIADIC ARRAY['k','v']), jsonb_extract_path_text('{\"a\":{\"b\":\"ok\"}}'::jsonb, VARIADIC ARRAY['a','b'])"),
+        "ab|1-3|[1, 2]|{\"k\": \"v\"}|ok"
+    );
+    // array_agg, GROUP BY, okna, generate_subscripts, wieloargumentowy unnest WITH ORDINALITY
+    db.execute("CREATE TABLE items (grp INT, v INT, arr INT[])", &[]).unwrap();
+    db.execute("INSERT INTO items VALUES (1, 10, ARRAY[1,2]), (1, NULL, NULL), (1, 20, ARRAY[3,4]), (2, 5, ARRAY[9,8])", &[]).unwrap();
+    assert_eq!(
+        show(&db, "SELECT grp, array_agg(v), array_agg(arr) FROM items GROUP BY grp ORDER BY grp"),
+        "1|{10,NULL,20}|{{1,2},{3,4}}; 2|{5}|{{9,8}}"
+    );
+    assert_eq!(
+        show(&db, "SELECT array_agg(v) FROM items WHERE false"),
+        "NULL"
+    );
+    assert_eq!(
+        show(&db, "SELECT grp, v, array_agg(v) OVER (PARTITION BY grp ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM items WHERE v IS NOT NULL ORDER BY grp, v"),
+        "1|10|{10}; 1|20|{10,20}; 2|5|{5}"
+    );
+    assert_eq!(
+        show(&db, "SELECT grp, s, arr[s] FROM items, generate_subscripts(arr, 1, true) s WHERE grp = 2 ORDER BY s DESC"),
+        "2|2|8; 2|1|9"
+    );
+    assert_eq!(
+        show(&db, "SELECT a, b, ord FROM unnest(ARRAY[10,20], ARRAY['x','y','z']) WITH ORDINALITY u(a, b, ord) ORDER BY ord"),
+        "10|x|1; 20|y|2; NULL|z|3"
+    );
+    // błędy (w tym VOLATILE w indeksie)
+    for (sql, expected) in [
+        ("SELECT ARRAY[[1,2]] || 3", "2202E"),
+        ("SELECT ARRAY[[1,2],[3,4]] || ARRAY[5,6,7]", "2202E"),
+        ("SELECT ARRAY[1] @> ARRAY[1::bigint]", "42883"),
+        ("SELECT array_position(ARRAY[[1,2]], 1)", "2202E"),
+        ("SELECT array_remove(ARRAY[[1,2]], 1)", "2202E"),
+        ("SELECT array_fill(1, ARRAY[-1])", "2202E"),
+        ("SELECT array_fill(1, ARRAY[2,NULL])", "22004"),
+        ("SELECT trim_array(ARRAY[1,2], 3)", "2202E"),
+        ("SELECT array_sample(ARRAY[1,2], -1)", "22023"),
+        ("SELECT concat(VARIADIC ARRAY['a'], 'b')", "42601"),
+        ("SELECT concat(VARIADIC 1)", "42804"),
+        ("CREATE INDEX bad_vol ON items ((array_shuffle(arr)))", "42P17"),
+    ] {
+        assert_eq!(code(&db, sql), expected, "{sql}");
+    }
+    db.check_integrity().unwrap();
+}

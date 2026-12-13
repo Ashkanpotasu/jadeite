@@ -158,3 +158,191 @@ NULL::int = ALL('{}'::int[])
 1 = ANY('{a}'::text[])
 'x'::text = ANY(ARRAY['x','y'])
 '{1}'::int[] = ANY(ARRAY['{1}'::int[]])
+-- krok 2a: operatory ||, @>, <@, &&
+ARRAY[1,2] || ARRAY[3,4]
+ARRAY[1,2] || 3
+0 || ARRAY[1,2]
+ARRAY[1,2] || ARRAY[3::bigint,4]
+ARRAY[1,2] || 3::bigint
+3::bigint || ARRAY[1,2]
+ARRAY['a','b'] || 'c'
+'x' || ARRAY['a','b']
+ARRAY[1,2] || NULL::int
+ARRAY[1,2] || NULL::int[]
+NULL::int[] || ARRAY[1,2]
+NULL::int[] || 1
+1 || NULL::int[]
+'[0:1]={1,2}'::int[] || 3
+0 || '[2:3]={1,2}'::int[]
+'[0:1]={1,2}'::int[] || '{3,4}'::int[]
+'{}'::int[] || ARRAY[1,2]
+ARRAY[1,2] || '{}'::int[]
+ARRAY[[1,2],[3,4]] || ARRAY[[5,6]]
+ARRAY[[1,2],[3,4]] || ARRAY[5,6]
+ARRAY[5,6] || ARRAY[[1,2],[3,4]]
+ARRAY[[1,2],[3,4]] || ARRAY[5,6,7]
+ARRAY[[1,2]] || 3
+ARRAY[1,2] || 'abc'::text
+ARRAY[1,2,3] @> ARRAY[1,3]
+ARRAY[1,2,3] @> ARRAY[1,1,2]
+ARRAY[1,2,3] @> ARRAY[1,4]
+ARRAY[1,3] <@ ARRAY[1,2,3]
+ARRAY[1,4] <@ ARRAY[1,2,3]
+ARRAY[1,2] && ARRAY[2,3]
+ARRAY[1,2] && ARRAY[3,4]
+ARRAY[[1,2],[3,4]] @> ARRAY[2,4]
+ARRAY[1,NULL] @> ARRAY[NULL]::int[]
+ARRAY[1,NULL] @> ARRAY[1]
+ARRAY[1,2] @> ARRAY[1,NULL]
+ARRAY[NULL]::int[] && ARRAY[NULL]::int[]
+ARRAY[1,NULL] && ARRAY[1]
+ARRAY[1] @> '{}'::int[]
+'{}'::int[] @> '{}'::int[]
+'{}'::int[] && '{}'::int[]
+ARRAY[1,2] @> '{2}'
+NULL::int[] @> ARRAY[1]
+ARRAY[1] && NULL::int[]
+ARRAY[1] @> ARRAY[1::bigint]
+'{"{}"}'::json[] @> '{"{}"}'::json[]
+-- array_append, array_prepend, array_cat
+array_append(ARRAY[1,2], 3)
+array_append(NULL::int[], 1)
+array_append(NULL::int[], NULL::int)
+array_append('[2:3]={1,2}'::int[], 3)
+array_append(ARRAY[[1,2]], 3)
+array_prepend(0, ARRAY[1,2])
+array_prepend(1, NULL::int[])
+array_prepend(NULL::int, NULL::int[])
+array_prepend(0, '[2:3]={1,2}'::int[])
+array_cat(ARRAY[1,2], ARRAY[3,4])
+array_cat(NULL::int[], ARRAY[1,2])
+array_cat(ARRAY[1,2], NULL::int[])
+array_cat(NULL::int[], NULL::int[])
+array_cat(ARRAY[[1,2]], ARRAY[3,4])
+-- wymiary i cardinality
+array_ndims(ARRAY[1,2,3])
+array_ndims(ARRAY[[1,2],[3,4]])
+array_ndims('{}'::int[])
+array_ndims(NULL::int[])
+array_dims(ARRAY[1,2,3])
+array_dims(ARRAY[[1,2],[3,4]])
+array_dims('[0:2]={a,b,c}'::text[])
+array_dims('{}'::int[])
+array_dims(NULL::int[])
+array_lower('[0:2]={a,b,c}'::text[], 1)
+array_lower('[0:2]={a,b,c}'::text[], 2)
+array_lower('{}'::int[], 1)
+array_upper('[0:2]={a,b,c}'::text[], 1)
+array_upper('{{1,2,3},{4,5,6}}'::int[], 2)
+array_upper('{}'::int[], 1)
+array_length(ARRAY[1,2,3], 1)
+array_length(ARRAY[[1,2,3],[4,5,6]], 1)
+array_length(ARRAY[[1,2,3],[4,5,6]], 2)
+array_length(ARRAY[[1,2,3],[4,5,6]], 3)
+array_length('{}'::int[], 1)
+array_length(NULL::int[], 1)
+cardinality(ARRAY[1,2,3])
+cardinality(ARRAY[[1,2,3],[4,5,6]])
+cardinality('{}'::int[])
+cardinality(NULL::int[])
+-- array_position, array_positions
+array_position(ARRAY['a','b','c','b'], 'b')
+array_position(ARRAY['a','b','c','b'], 'b', 3)
+array_position(ARRAY['a','b','c','b'], 'z')
+array_position(ARRAY[1,NULL,3,NULL], NULL)
+array_position(ARRAY[1,NULL,3,NULL], NULL, 3)
+array_position('[0:2]={10,20,30}'::int[], 20)
+array_position('[0:2]={10,20,30}'::int[], 10, 1)
+array_position('{}'::int[], 1)
+array_position(ARRAY[[1,2],[3,4]], 2)
+array_positions(ARRAY['a','b','c','b'], 'b')
+array_positions(ARRAY[1,NULL,3,NULL], NULL)
+array_positions('[0:2]={10,20,10}'::int[], 10)
+array_positions(ARRAY[1,2], 9)
+array_positions('{}'::int[], 1)
+array_positions(ARRAY[[1,2]], 1)
+-- array_remove, array_replace
+array_remove(ARRAY[1,2,3,2], 2)
+array_remove(ARRAY[1,NULL,2,NULL], NULL)
+array_remove('[0:2]={1,2,3}'::int[], 2)
+array_remove(ARRAY[1,1], 1)
+array_remove(ARRAY[[1,2]], 1)
+array_replace(ARRAY[1,2,3,2], 2, 9)
+array_replace(ARRAY[1,NULL,3], NULL, 0)
+array_replace(ARRAY[1,2,3], 2, NULL)
+array_replace('[0:1][1:2]={{1,2},{2,3}}'::int[], 2, 9)
+-- array_to_string, string_to_array
+array_to_string(ARRAY[1,2,3], ',')
+array_to_string(ARRAY[1,NULL,3], ',')
+array_to_string(ARRAY[1,NULL,3], ',', '*')
+array_to_string(ARRAY[[1,2],[3,4]], '-')
+array_to_string(ARRAY[true,false], ',')
+array_to_string('{}'::int[], ',')
+array_to_string(ARRAY[1,2], NULL)
+string_to_array('a,b,c', ',')
+string_to_array('a,,c', ',', '')
+string_to_array('a,NULL,c', ',', 'NULL')
+string_to_array('abc', NULL)
+string_to_array('abc', '')
+string_to_array('', ',')
+string_to_array('', NULL)
+string_to_array(NULL, ',')
+-- array_fill, trim_array
+array_fill(7, ARRAY[3])
+array_fill(7, ARRAY[2,3])
+array_fill(7, ARRAY[2,2], ARRAY[0,5])
+array_fill(NULL::int, ARRAY[2])
+array_fill(7, ARRAY[0])
+array_fill(7, ARRAY[]::int[])
+array_fill(7, ARRAY[-1])
+array_fill(7, ARRAY[2,NULL])
+array_fill(7, ARRAY[2], ARRAY[1,2])
+trim_array(ARRAY[1,2,3,4], 2)
+trim_array('[0:3]={1,2,3,4}'::int[], 2)
+trim_array(ARRAY[[1,2],[3,4],[5,6]], 1)
+trim_array(ARRAY[1,2], 2)
+trim_array(ARRAY[1,2], 0)
+trim_array(ARRAY[1,2], 3)
+trim_array(ARRAY[1,2], -1)
+-- array_reverse, array_sort, array_shuffle, array_sample
+array_reverse(ARRAY[1,2,3])
+array_reverse('[0:2]={1,2,3}'::int[])
+array_reverse(ARRAY[[1,2],[3,4],[5,6]])
+array_reverse('{}'::int[])
+array_sort(ARRAY[3,1,2])
+array_sort(ARRAY[3,1,NULL,2])
+array_sort(ARRAY[3,1,NULL,2], true)
+array_sort(ARRAY[3,1,NULL,2], false, true)
+array_sort(ARRAY[3,1,NULL,2], true, false)
+array_sort('[0:2]={3,1,2}'::int[])
+array_sort(ARRAY[[3,4],[1,2],[1,1]])
+array_sort('{}'::int[])
+array_sort(ARRAY[3,1,2]::int[] || 0)
+array_sort(array_shuffle(ARRAY[3,1,2]))
+cardinality(array_sample(ARRAY[1,2,3,4], 2))
+array_sample(ARRAY[1,2,3], 0)
+array_sample(ARRAY[1,2,3], -1)
+-- VARIADIC
+concat(VARIADIC ARRAY['a',NULL,'b'])
+concat(VARIADIC ARRAY[1,2,3])
+concat(VARIADIC NULL::text[])
+concat_ws(',', VARIADIC ARRAY['a',NULL,'b'])
+concat_ws(NULL, VARIADIC ARRAY['a','b'])
+concat_ws(',', VARIADIC NULL::text[])
+jsonb_build_array(VARIADIC ARRAY[1,2,3])
+jsonb_build_object(VARIADIC ARRAY['a','1','b','2'])
+jsonb_extract_path('{"a":{"b":42}}'::jsonb, VARIADIC ARRAY['a','b'])
+jsonb_extract_path_text('{"a":{"b":"hi"}}'::jsonb, VARIADIC ARRAY['a','b'])
+-- array_agg i generate_subscripts
+(SELECT array_agg(x) FROM (VALUES (1), (NULL), (3)) v(x))
+(SELECT array_agg(x) FROM (VALUES (1)) v(x) WHERE false)
+(SELECT array_agg(DISTINCT x) FROM (VALUES (2), (1), (2), (NULL)) v(x))
+(SELECT array_agg(x) FROM (VALUES (ARRAY[1,2]), (ARRAY[3,4])) v(x))
+(SELECT array_agg(x) FROM (VALUES (ARRAY[1,2]), (NULL), (ARRAY[3,4])) v(x))
+(SELECT array_agg(x) FROM (VALUES (NULL::int[]), (NULL::int[])) v(x))
+(SELECT array_agg(x) FROM (VALUES (ARRAY[1]), (ARRAY[1,2])) v(x))
+ARRAY(SELECT s FROM generate_subscripts('[0:2]={a,b,c}'::text[], 1) s)
+ARRAY(SELECT s FROM generate_subscripts('[0:2]={a,b,c}'::text[], 1, true) s)
+ARRAY(SELECT s FROM generate_subscripts('{{1,2},{3,4}}'::int[], 2) s)
+ARRAY(SELECT s FROM generate_subscripts('{}'::int[], 1) s)
+ARRAY(SELECT a || ':' || coalesce(b, '-') FROM unnest(ARRAY[1,2,3], ARRAY['x','y']) u(a, b))

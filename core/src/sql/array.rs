@@ -277,6 +277,447 @@ impl Array {
             out.extend((d.lower as u32 ^ 1 << 31).to_be_bytes());
         }
     }
+
+    // ------------------------------------------------------------ funkcje i operatory (krok 2a)
+
+    /// `array_append(a, v)` / `a || v`: dopisuje element na końcu tablicy jednowymiarowej (lub pustej).
+    pub(crate) fn append(&self, v: Value) -> Result<Array> {
+        if self.dims.len() > 1 {
+            return Err(sql_err("2202E", "argument must be empty or one-dimensional array"));
+        }
+        let lower = self.dims.first().map_or(1, |d| d.lower);
+        let mut items = self.items.clone();
+        items.push(v);
+        let dims = vec![Dimension { len: u32::try_from(items.len()).map_err(|_| too_many(items.len()))?, lower }];
+        Array::with_dims(self.elem, dims, items)
+    }
+
+    /// `array_prepend(v, a)` / `v || a`: dopisuje element na początku tablicy jednowymiarowej (zachowuje dolny indeks).
+    pub(crate) fn prepend(&self, v: Value) -> Result<Array> {
+        if self.dims.len() > 1 {
+            return Err(sql_err("2202E", "argument must be empty or one-dimensional array"));
+        }
+        let lower = self.dims.first().map_or(1, |d| d.lower);
+        let mut items = Vec::with_capacity(self.items.len() + 1);
+        items.push(v);
+        items.extend(self.items.iter().cloned());
+        let dims = vec![Dimension { len: u32::try_from(items.len()).map_err(|_| too_many(items.len()))?, lower }];
+        Array::with_dims(self.elem, dims, items)
+    }
+
+    /// `array_cat(a, b)` / `a || b`: łączy dwie tablice o zgodnych wymiarach (lub różniących się o 1).
+    pub(crate) fn cat(&self, other: &Array) -> Result<Array> {
+        if self.dims.is_empty() {
+            return Ok(other.clone());
+        }
+        if other.dims.is_empty() {
+            return Ok(self.clone());
+        }
+        let mismatch = || sql_err("2202E", "cannot concatenate incompatible arrays");
+        let same_lens = |a: &[Dimension], b: &[Dimension]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.len == y.len);
+        let dims = if self.dims.len() == other.dims.len() {
+            if !same_lens(&self.dims[1..], &other.dims[1..]) {
+                return Err(mismatch());
+            }
+            let mut d = self.dims.clone();
+            d[0].len = d[0].len.checked_add(other.dims[0].len).ok_or_else(|| too_many(MAX_ITEMS + 1))?;
+            d
+        } else if self.dims.len() == other.dims.len() + 1 {
+            if !same_lens(&self.dims[1..], &other.dims) {
+                return Err(mismatch());
+            }
+            let mut d = self.dims.clone();
+            d[0].len = d[0].len.checked_add(1).ok_or_else(|| too_many(MAX_ITEMS + 1))?;
+            d
+        } else if self.dims.len() + 1 == other.dims.len() {
+            if !same_lens(&self.dims, &other.dims[1..]) {
+                return Err(mismatch());
+            }
+            let mut d = other.dims.clone();
+            d[0].len = d[0].len.checked_add(1).ok_or_else(|| too_many(MAX_ITEMS + 1))?;
+            d
+        } else {
+            return Err(mismatch());
+        };
+        let mut items = Vec::with_capacity(self.items.len() + other.items.len());
+        items.extend(self.items.iter().cloned());
+        items.extend(other.items.iter().cloned());
+        Array::with_dims(self.elem, dims, items)
+    }
+
+    /// `a @> b`: każdy element `b` występuje w `a` (NULL nigdy nie jest równy niczemu, jak w PostgreSQL).
+    pub(crate) fn contains(&self, other: &Array) -> bool {
+        other.items.iter().all(|y| !y.is_null() && self.items.iter().any(|x| !x.is_null() && compare(x, y) == Ordering::Equal))
+    }
+
+    /// `a && b`: istnieje element różny od NULL wspólny dla obu tablic.
+    pub(crate) fn overlaps(&self, other: &Array) -> bool {
+        self.items
+            .iter()
+            .any(|x| !x.is_null() && other.items.iter().any(|y| !y.is_null() && compare(x, y) == Ordering::Equal))
+    }
+
+    /// `array_ndims(a)`: liczba wymiarów albo `None` dla pustej tablicy.
+    pub(crate) fn ndims(&self) -> Option<i32> {
+        (!self.dims.is_empty()).then_some(self.dims.len() as i32)
+    }
+
+    /// `array_dims(a)`: tekst jak `[1:3]` lub `[1:2][1:3]`, albo `None` dla pustej tablicy.
+    pub(crate) fn dims_text(&self) -> Option<String> {
+        if self.dims.is_empty() {
+            return None;
+        }
+        let mut s = String::new();
+        for d in &self.dims {
+            use fmt::Write;
+            let _ = write!(s, "[{}:{}]", d.lower, d.upper());
+        }
+        Some(s)
+    }
+
+    fn dim(&self, n: i32) -> Option<Dimension> {
+        usize::try_from(n.checked_sub(1)?).ok().and_then(|i| self.dims.get(i).copied())
+    }
+
+    pub(crate) fn lower(&self, dim: i32) -> Option<i32> {
+        self.dim(dim).map(|d| d.lower)
+    }
+
+    pub(crate) fn upper(&self, dim: i32) -> Option<i32> {
+        self.dim(dim).map(|d| d.upper() as i32)
+    }
+
+    pub(crate) fn length(&self, dim: i32) -> Option<i32> {
+        self.dim(dim).map(|d| d.len as i32)
+    }
+
+    pub(crate) fn cardinality(&self) -> i32 {
+        self.items.len() as i32
+    }
+
+    /// `array_position(a, elem [, start])`: pierwszy indeks elementu w tablicy 1D (NULL pasuje do NULL).
+    pub(crate) fn position(&self, needle: &Value, start: Option<i32>) -> Result<Option<i32>> {
+        if self.dims.len() > 1 {
+            return Err(sql_err("2202E", "searching for elements in multidimensional arrays is not supported"));
+        }
+        let Some(d) = self.dims.first() else { return Ok(None) };
+        let skip = match start {
+            Some(s) if i64::from(s) > i64::from(d.lower) => (i64::from(s) - i64::from(d.lower)) as usize,
+            _ => 0,
+        };
+        for (i, v) in self.items.iter().enumerate().skip(skip) {
+            if same_element(v, needle) {
+                return Ok(Some((i64::from(d.lower) + i as i64) as i32));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `array_positions(a, elem)`: wszystkie indeksy pasujących elementów w tablicy 1D (jako `int[]`).
+    pub(crate) fn positions(&self, needle: &Value) -> Result<Array> {
+        if self.dims.len() > 1 {
+            return Err(sql_err("2202E", "searching for elements in multidimensional arrays is not supported"));
+        }
+        let Some(d) = self.dims.first() else { return Ok(Array::empty(DataType::Integer)) };
+        let mut out = Vec::new();
+        for (i, v) in self.items.iter().enumerate() {
+            if same_element(v, needle) {
+                out.push(Value::Integer((i64::from(d.lower) + i as i64) as i32));
+            }
+        }
+        Ok(Array::new(DataType::Integer, out))
+    }
+
+    /// `array_remove(a, elem)`: usuwa wszystkie wystąpienia `elem` z tablicy 1D (dolny indeks wyniku = 1).
+    pub(crate) fn remove(&self, needle: &Value) -> Result<Array> {
+        if self.dims.len() > 1 {
+            return Err(sql_err("2202E", "removing elements from multidimensional arrays is not supported"));
+        }
+        let items: Vec<Value> = self.items.iter().filter(|v| !same_element(v, needle)).cloned().collect();
+        Ok(Array::new(self.elem, items))
+    }
+
+    /// `array_replace(a, old, new)`: zamienia wszystkie wystąpienia `old` na `new` (dowolne wymiary).
+    pub(crate) fn replace(&self, old: &Value, new: &Value) -> Array {
+        let items = self.items.iter().map(|v| if same_element(v, old) { new.clone() } else { v.clone() }).collect();
+        Array { elem: self.elem, dims: self.dims.clone(), items }
+    }
+
+    /// `array_to_string(a, delim [, null_str])`.
+    pub(crate) fn to_string_with(&self, delim: &str, null_str: Option<&str>) -> String {
+        let mut out = String::new();
+        let mut first = true;
+        for v in &self.items {
+            let piece: Cow<'_, str> = if v.is_null() {
+                let Some(n) = null_str else { continue };
+                Cow::Borrowed(n)
+            } else {
+                element_text(v)
+            };
+            if !first {
+                out.push_str(delim);
+            }
+            first = false;
+            out.push_str(&piece);
+        }
+        out
+    }
+
+    /// `string_to_array(s, delim [, null_str])`.
+    pub(crate) fn from_string(s: &str, delim: Option<&str>, null_str: Option<&str>) -> Array {
+        if s.is_empty() {
+            return Array::empty(DataType::Text);
+        }
+        let to_val = |part: &str| match null_str {
+            Some(n) if part == n => Value::Null,
+            _ => Value::Text(part.to_string()),
+        };
+        let items: Vec<Value> = match delim {
+            None => s.chars().map(|c| {
+                let mut buf = [0u8; 4];
+                to_val(c.encode_utf8(&mut buf))
+            }).collect(),
+            Some("") => vec![to_val(s)],
+            Some(d) => s.split(d).map(to_val).collect(),
+        };
+        Array::new(DataType::Text, items)
+    }
+
+    /// `array_fill(val, dims [, lowers])`.
+    pub(crate) fn fill(elem: DataType, val: Value, dims_arr: &Array, lowers_arr: Option<&Array>) -> Result<Array> {
+        if dims_arr.dims.len() > 1 {
+            return Err(sql_err("2202E", "wrong number of array subscripts"));
+        }
+        if let Some(l) = lowers_arr
+            && (l.dims.len() > 1 || l.items.len() != dims_arr.items.len())
+        {
+            return Err(sql_err("2202E", "wrong number of array subscripts"));
+        }
+        if dims_arr.items.len() > MAX_DIMS {
+            let n = dims_arr.items.len();
+            return Err(sql_err("54000", format!("number of array dimensions ({n}) exceeds the maximum allowed ({MAX_DIMS})")));
+        }
+        let mut dims = Vec::with_capacity(dims_arr.items.len());
+        let mut total = 1usize;
+        let mut zero = false;
+        for (i, d) in dims_arr.items.iter().enumerate() {
+            let Some(len) = d.as_i64() else {
+                return Err(sql_err("22004", "dimension values cannot be null"));
+            };
+            if len < 0 {
+                return Err(sql_err("2202E", "dimension value cannot be negative"));
+            }
+            let lower = match lowers_arr {
+                None => 1,
+                Some(l) => match l.items[i].as_i64() {
+                    Some(v) => i32::try_from(v).map_err(|_| subscript_range())?,
+                    None => return Err(sql_err("22004", "dimension values cannot be null")),
+                },
+            };
+            if len == 0 {
+                zero = true;
+            }
+            let len_u32 = u32::try_from(len).map_err(|_| too_many(MAX_ITEMS + 1))?;
+            total = total.checked_mul(len as usize).filter(|&n| n <= MAX_ITEMS).ok_or_else(|| too_many(MAX_ITEMS + 1))?;
+            dims.push(Dimension { len: len_u32, lower });
+        }
+        if dims.is_empty() || zero {
+            return Ok(Array::empty(elem));
+        }
+        check_dims(&dims, total)?;
+        Ok(Array { elem: elem.element().unwrap_or(elem).general(), dims, items: vec![val; total] })
+    }
+
+    /// `trim_array(a, n)`: usuwa `n` ostatnich elementów wzdłuż pierwszego wymiaru.
+    pub(crate) fn trim(&self, n: i32) -> Result<Array> {
+        let len = self.dims.first().map_or(0, |d| d.len as i64);
+        if i64::from(n) < 0 || i64::from(n) > len {
+            return Err(sql_err("2202E", format!("number of elements to trim must be between 0 and {len}")));
+        }
+        if n == 0 || self.dims.is_empty() {
+            return Ok(self.clone());
+        }
+        let new_len = (len - i64::from(n)) as u32;
+        if new_len == 0 {
+            return Ok(Array::empty(self.elem));
+        }
+        let stride = self.items.len() / self.dims[0].len as usize;
+        let mut dims = self.dims.clone();
+        dims[0].len = new_len;
+        let items = self.items[..new_len as usize * stride].to_vec();
+        Ok(Array { elem: self.elem, dims, items })
+    }
+
+    /// `array_reverse(a)`: odwraca plastry wzdłuż pierwszego wymiaru.
+    pub(crate) fn reverse(&self) -> Array {
+        if self.dims.is_empty() || self.dims[0].len <= 1 {
+            return self.clone();
+        }
+        let stride = self.items.len() / self.dims[0].len as usize;
+        let mut items = Vec::with_capacity(self.items.len());
+        for chunk in self.items.chunks_exact(stride).rev() {
+            items.extend_from_slice(chunk);
+        }
+        Array { elem: self.elem, dims: self.dims.clone(), items }
+    }
+
+    /// `array_sort(a, desc, nulls_first)`: sortuje plastry wzdłuż pierwszego wymiaru.
+    pub(crate) fn sort(&self, desc: bool, nulls_first: bool) -> Array {
+        if self.dims.is_empty() || self.dims[0].len <= 1 {
+            return self.clone();
+        }
+        if self.dims.len() == 1 {
+            let mut items = self.items.clone();
+            items.sort_by(|a, b| match (a.is_null(), b.is_null()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => if nulls_first { Ordering::Less } else { Ordering::Greater },
+                (false, true) => if nulls_first { Ordering::Greater } else { Ordering::Less },
+                (false, false) => if desc { compare(b, a) } else { compare(a, b) },
+            });
+            return Array { elem: self.elem, dims: self.dims.clone(), items };
+        }
+        let stride = self.items.len() / self.dims[0].len as usize;
+        let mut slices: Vec<&[Value]> = self.items.chunks_exact(stride).collect();
+        slices.sort_by(|a, b| {
+            let o = compare_slice(a, b);
+            if desc { o.reverse() } else { o }
+        });
+        let mut items = Vec::with_capacity(self.items.len());
+        for s in slices {
+            items.extend_from_slice(s);
+        }
+        Array { elem: self.elem, dims: self.dims.clone(), items }
+    }
+
+    /// `array_shuffle(a)`: losowo tasuje plastry wzdłuż pierwszego wymiaru.
+    pub(crate) fn shuffle(&self) -> Result<Array> {
+        if self.dims.is_empty() || self.dims[0].len <= 1 {
+            return Ok(self.clone());
+        }
+        let count = self.dims[0].len as usize;
+        let stride = self.items.len() / count;
+        let mut order: Vec<usize> = (0..count).collect();
+        for i in (1..count).rev() {
+            let j = random_below(i + 1)?;
+            order.swap(i, j);
+        }
+        let mut items = Vec::with_capacity(self.items.len());
+        for idx in order {
+            items.extend_from_slice(&self.items[idx * stride..(idx + 1) * stride]);
+        }
+        Ok(Array { elem: self.elem, dims: self.dims.clone(), items })
+    }
+
+    /// `array_sample(a, n)`: losuje `n` plastrów bez powtórzeń wzdłuż pierwszego wymiaru.
+    pub(crate) fn sample(&self, n: i32) -> Result<Array> {
+        if n < 0 {
+            return Err(sql_err("22023", "sample size must not be negative"));
+        }
+        if n == 0 || self.dims.is_empty() {
+            return Ok(Array::empty(self.elem));
+        }
+        let count = self.dims[0].len as usize;
+        let take = (n as usize).min(count);
+        let stride = self.items.len() / count;
+        let mut order: Vec<usize> = (0..count).collect();
+        for i in 0..take {
+            let j = i + random_below(count - i)?;
+            order.swap(i, j);
+        }
+        let mut items = Vec::with_capacity(take * stride);
+        for &idx in &order[..take] {
+            items.extend_from_slice(&self.items[idx * stride..(idx + 1) * stride]);
+        }
+        let mut dims = self.dims.clone();
+        dims[0] = Dimension { len: take as u32, lower: 1 };
+        Ok(Array { elem: self.elem, dims, items })
+    }
+
+    /// Dokłada skalarny element (używane przez `array_agg(skalar)`).
+    pub(crate) fn push_scalar(&mut self, v: Value) -> Result<()> {
+        if self.items.len() >= MAX_ITEMS {
+            return Err(too_many(self.items.len() + 1));
+        }
+        self.items.push(v);
+        if self.dims.is_empty() {
+            self.dims.push(Dimension { len: 1, lower: 1 });
+        } else {
+            self.dims[0].len += 1;
+        }
+        Ok(())
+    }
+
+    /// Dokłada tablicę o wymiar mniejszą (używane przez `array_agg(tablica)`).
+    pub(crate) fn push_array(&mut self, other: &Array) -> Result<()> {
+        if other.dims.is_empty() {
+            return if self.dims.is_empty() {
+                Ok(())
+            } else {
+                Err(sql_err("2202E", "cannot accumulate arrays of different dimensionality"))
+            };
+        }
+        if self.dims.is_empty() {
+            if other.dims.len() + 1 > MAX_DIMS {
+                let n = other.dims.len() + 1;
+                return Err(sql_err("54000", format!("number of array dimensions ({n}) exceeds the maximum allowed ({MAX_DIMS})")));
+            }
+            let mut dims = Vec::with_capacity(other.dims.len() + 1);
+            dims.push(Dimension { len: 1, lower: 1 });
+            dims.extend_from_slice(&other.dims);
+            self.dims = dims;
+            self.items.extend(other.items.iter().cloned());
+            return Ok(());
+        }
+        if self.dims[1..] != other.dims[..] {
+            return Err(sql_err("2202E", "cannot accumulate arrays of different dimensionality"));
+        }
+        let total = self.items.len() + other.items.len();
+        if total > MAX_ITEMS {
+            return Err(too_many(total));
+        }
+        self.dims[0].len += 1;
+        self.items.extend(other.items.iter().cloned());
+        Ok(())
+    }
+}
+
+/// Równość elementów jak `IS NOT DISTINCT FROM` (NULL równy NULL).
+fn same_element(a: &Value, b: &Value) -> bool {
+    match (a.is_null(), b.is_null()) {
+        (true, true) => true,
+        (false, false) => compare(a, b) == Ordering::Equal,
+        _ => false,
+    }
+}
+
+/// Porównanie dwóch równych długością plastrów (NULL większy od wartości, jak w `array_cmp`).
+fn compare_slice(a: &[Value], b: &[Value]) -> Ordering {
+    for (x, y) in a.iter().zip(b) {
+        let o = match (x.is_null(), y.is_null()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => compare(x, y),
+        };
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Losowa liczba z `0..bound` z `getrandom` (bez biasu modulo).
+fn random_below(bound: usize) -> Result<usize> {
+    let b = bound as u64;
+    let limit = u64::MAX - (u64::MAX % b);
+    let mut buf = [0u8; 8];
+    loop {
+        getrandom::fill(&mut buf).map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+        let v = u64::from_le_bytes(buf);
+        if v < limit {
+            return Ok((v % b) as usize);
+        }
+    }
 }
 
 /// Tablica o wymiar większa z tablic `parts` (`ARRAY[ARRAY[1, 2], ARRAY[3, 4]]` i `ARRAY(SELECT tablica ...)`).

@@ -26,6 +26,8 @@ pub enum JsonOp {
     ToJson,
     BuildObject { json: bool },
     BuildArray { json: bool },
+    BuildObjectVariadic { json: bool },
+    BuildArrayVariadic { json: bool },
     Typeof,
     ArrayLength,
     Set,
@@ -33,6 +35,7 @@ pub enum JsonOp {
     StripNulls,
     Pretty,
     ExtractPath { text: bool },
+    ExtractPathVariadic { text: bool },
     /// Para (klucz, wartość) dla `jsonb_object_agg`.
     AggPair,
 }
@@ -259,6 +262,48 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
     }
 }
 
+/// Wywołanie funkcji JSON z `VARIADIC` (`json(b)_build_array`, `json(b)_build_object`, `json(b)_extract_path(_text)`).
+pub fn bind_variadic(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
+    let types: Vec<&str> = args.iter().map(|a| a.1.name()).collect();
+    let missing = || no_match(format!("function {name}({}) does not exist", types.join(", ")));
+    let doc_type = if name.starts_with("jsonb") { DataType::Jsonb } else { DataType::Json };
+    match (name, args.len()) {
+        ("jsonb_build_array" | "json_build_array", 1) => {
+            if !matches!(args[0].1, Ty::Is(t) if t.is_array()) {
+                return Err(sql_err("42804", "VARIADIC argument must be an array"));
+            }
+            let json = name == "json_build_array";
+            let ty = if json { Ty::Is(DataType::Json) } else { JSONB };
+            Ok(call(JsonOp::BuildArrayVariadic { json }, vec![args.remove(0).0], vec![], ty))
+        }
+        ("jsonb_build_object" | "json_build_object", 1) => {
+            let Ty::Is(t) = args[0].1 else { return Err(sql_err("42804", "VARIADIC argument must be an array")) };
+            let Some(elem) = t.element() else { return Err(sql_err("42804", "VARIADIC argument must be an array")) };
+            if matches!(elem, DataType::Json | DataType::Jsonb) {
+                return Err(err("22023", "argument 1: key must be scalar, not array, composite, or json", None));
+            }
+            let json = name == "json_build_object";
+            let ty = if json { Ty::Is(DataType::Json) } else { JSONB };
+            Ok(call(JsonOp::BuildObjectVariadic { json }, vec![args.remove(0).0], vec![], ty))
+        }
+        ("jsonb_extract_path" | "jsonb_extract_path_text" | "json_extract_path" | "json_extract_path_text", 2) => {
+            let doc = match coerce(args.remove(0), doc_type)? {
+                (e, Ty::Is(x)) if x == doc_type => e,
+                _ => return Err(missing()),
+            };
+            let arr = coerce(args.remove(0), DataType::Text.array_of())?;
+            let Ty::Is(t) = arr.1 else { return Err(sql_err("42804", "VARIADIC argument must be an array")) };
+            if !t.element().is_some_and(DataType::is_string) {
+                return Err(missing());
+            }
+            let text = name.ends_with("_text");
+            let ty = if text { TEXT } else { Ty::Is(doc_type) };
+            Ok(call(JsonOp::ExtractPathVariadic { text }, vec![doc, arr.0], vec![], ty))
+        }
+        _ => Err(missing()),
+    }
+}
+
 /// Argument agregatu `jsonb_object_agg`: para (klucz, wartość) w jednym wyrażeniu.
 pub fn agg_pair(key: Bound, value: Bound) -> Bound {
     Bound::Json(Box::new(JsonCall { op: JsonOp::AggPair, args: vec![key, value], path: vec![] }))
@@ -316,7 +361,14 @@ pub fn eval_json(c: &JsonCall, row: &[Value], cx: Subqueries) -> Result<Value> {
     for a in &c.args {
         v.push(eval(a, row, cx)?.into_owned());
     }
-    let strict = !matches!(c.op, JsonOp::BuildObject { .. } | JsonOp::BuildArray { .. } | JsonOp::AggPair);
+    let strict = !matches!(
+        c.op,
+        JsonOp::BuildObject { .. }
+            | JsonOp::BuildArray { .. }
+            | JsonOp::BuildObjectVariadic { .. }
+            | JsonOp::BuildArrayVariadic { .. }
+            | JsonOp::AggPair
+    );
     if strict && v.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
@@ -411,6 +463,75 @@ pub fn eval_json(c: &JsonCall, row: &[Value], cx: Subqueries) -> Result<Value> {
                 Value::Json(Json::from_stored(s))
             } else {
                 jsonb(Tree::Array(args.iter().map(json::from_value).collect::<Result<_>>()?))
+            }
+        }
+        (JsonOp::ExtractPathVariadic { text }, [doc, Value::Array(arr)]) => {
+            let mut path = Vec::with_capacity(arr.elements().len());
+            for k in arr.elements() {
+                let Some(s) = k.as_str() else { return Ok(Value::Null) };
+                path.push(Some(s.to_string()));
+            }
+            match doc {
+                Value::Jsonb(j) => {
+                    let n = j.root().path(&path);
+                    if text { text_value(n.and_then(Node::as_text)) } else { node_value(n) }
+                }
+                Value::Json(j) => {
+                    let steps: Vec<Step> = path.iter().filter_map(|p| p.as_deref().map(Step::Path)).collect();
+                    json_at(j, &steps, text)?
+                }
+                _ => Value::Null,
+            }
+        }
+        (JsonOp::BuildObjectVariadic { json }, [arg]) => {
+            let items: &[Value] = match arg {
+                Value::Array(a) => a.elements(),
+                _ => &[],
+            };
+            if items.len() % 2 == 1 {
+                return Err(err("22023", "argument list must have even number of elements", None));
+            }
+            let mut pairs = Vec::with_capacity(items.len() / 2);
+            for (i, kv) in items.chunks(2).enumerate() {
+                if kv[0].is_null() {
+                    return Err(err("22004", format!("argument {}: key must not be null", 2 * i + 1), None));
+                }
+                pairs.push((key_text(&kv[0]), &kv[1]));
+            }
+            if json {
+                let mut s = String::from("{");
+                for (i, (k, v)) in pairs.iter().enumerate() {
+                    if i > 0 {
+                        s.push_str(", ");
+                    }
+                    json::escape(k, &mut s);
+                    s.push_str(" : ");
+                    json::write_value(v, &mut s)?;
+                }
+                s.push('}');
+                Value::Json(Json::from_stored(s))
+            } else {
+                let pairs = pairs.into_iter().map(|(k, v)| Ok((k, json::from_value(v)?))).collect::<Result<_>>()?;
+                jsonb(Tree::object(pairs))
+            }
+        }
+        (JsonOp::BuildArrayVariadic { json }, [arg]) => {
+            let items: &[Value] = match arg {
+                Value::Array(a) => a.elements(),
+                _ => &[],
+            };
+            if json {
+                let mut s = String::from("[");
+                for (i, v) in items.iter().enumerate() {
+                    if i > 0 {
+                        s.push_str(", ");
+                    }
+                    json::write_value(v, &mut s)?;
+                }
+                s.push(']');
+                Value::Json(Json::from_stored(s))
+            } else {
+                jsonb(Tree::Array(items.iter().map(json::from_value).collect::<Result<_>>()?))
             }
         }
         (JsonOp::Typeof, [Value::Jsonb(j)]) => Value::Text(j.root().type_name().into()),

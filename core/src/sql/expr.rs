@@ -154,12 +154,14 @@ pub enum AggKind {
     JsonbAgg,
     /// `jsonb_object_agg`: argument to para z `jsonfn::agg_pair`.
     JsonbObjectAgg,
+    /// `array_agg`: zbiera elementy (także NULL) albo tablice o wymiar mniejsze (`array = true`).
+    ArrayAgg { elem: DataType, array: bool },
 }
 
 pub fn is_aggregate(name: &str) -> bool {
     matches!(
         name,
-        "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every" | "jsonb_agg" | "jsonb_object_agg"
+        "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every" | "jsonb_agg" | "jsonb_object_agg" | "array_agg"
     )
 }
 
@@ -247,6 +249,7 @@ impl Bound {
         self.any(&|e| match e {
             Bound::NextVal(_) | Bound::SetVal(..) | Bound::RandomUuid | Bound::RestorePoint(_) => true,
             Bound::Call(c) => func::is_volatile(c),
+            Bound::Array(c) => arrayfn::is_volatile(c),
             _ => false,
         })
     }
@@ -773,8 +776,8 @@ impl<'a> Binder<'a> {
         })
     }
 
-    fn call(&self, name: &str, args: &[Expr], star: bool, distinct: bool) -> Result<Typed> {
-        if is_aggregate(name) {
+    fn call(&self, name: &str, args: &[Expr], star: bool, distinct: bool, variadic: bool) -> Result<Typed> {
+        if is_aggregate(name) && !variadic {
             return self.aggregate(name, args, star, distinct);
         }
         if super::window::is_window_function(name) {
@@ -787,6 +790,17 @@ impl<'a> Binder<'a> {
             return Err(sql_err("0A000", format!("set-returning function {name} is supported only in FROM")));
         }
         let mut bound = args.iter().map(|a| self.bind(a)).collect::<Result<Vec<_>>>()?;
+        if variadic {
+            let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
+            let missing = || no_match(format!("function {name}({}) does not exist or is not supported", types.join(", ")));
+            if let Some(r) = func::bind_variadic(name, bound.clone()) {
+                return r;
+            }
+            if jsonfn::is_function(name) {
+                return jsonfn::bind_variadic(name, bound);
+            }
+            return Err(missing());
+        }
         if tsfn::handles(name, &bound) {
             return tsfn::bind_call(name, bound);
         }
@@ -893,6 +907,7 @@ impl<'a> Binder<'a> {
             }
             _ if func::is_function(name) => func::bind(name, bound).unwrap_or_else(|| Err(missing())),
             _ if jsonfn::is_function(name) => jsonfn::bind_call(name, bound),
+            _ if arrayfn::is_function(name) => arrayfn::bind_call(name, bound),
             _ => Err(missing()),
         }
     }
@@ -969,6 +984,13 @@ impl<'a> Binder<'a> {
             "bool_or" if ty == DataType::Boolean => (AggKind::BoolOr, ty),
             "jsonb_agg" => (AggKind::JsonbAgg, DataType::Jsonb),
             "jsonb_object_agg" if args.len() == 2 => (AggKind::JsonbObjectAgg, DataType::Jsonb),
+            "array_agg" => {
+                let (elem, array, res) = match ty.element() {
+                    Some(e) => (e.general(), true, ty.general()),
+                    None => (ty.general(), false, ty.general().array_of()),
+                };
+                (AggKind::ArrayAgg { elem, array }, res)
+            }
             _ => return Err(missing()),
         };
         Ok((Aggregate { kind, arg, distinct }, result))
@@ -1153,7 +1175,9 @@ impl<'a> Binder<'a> {
                 (Bound::Between { expr: Box::new(e.0), low, high, not: *not }, BOOL)
             }
             Expr::Case { .. } | Expr::Window { .. } | Expr::Scalar(..) | Expr::Exists(_) | Expr::Quantified { .. } => self.bind_nested(e)?,
-            Expr::Call { name, args, star, distinct, pos } => at(self.call(name, args, *star, *distinct), *pos)?,
+            Expr::Call { name, args, star, distinct, variadic, pos } => {
+                at(self.call(name, args, *star, *distinct, *variadic), *pos)?
+            }
             Expr::Cast { expr, to, pos } => at(self.cast(expr, *to), *pos)?,
         })
     }
@@ -1340,6 +1364,9 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     let jsonb = Ty::Is(DataType::Jsonb);
     if vecfn::handles_op(op, l.1, r.1) {
         return vecfn::bind_op(op, l, r);
+    }
+    if arrayfn::handles_op(op, l.1, r.1) {
+        return arrayfn::bind_op(op, l, r);
     }
     match op {
         BinOp::Get

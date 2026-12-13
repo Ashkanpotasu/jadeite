@@ -2206,13 +2206,13 @@ impl<'a> Parser<'a> {
         if self.eat_op("~") {
             // `~ x` (NOT bitowe) – jak `!!` operator przedrostkowy z mocą operatora ogólnego
             let (e, h) = self.expr_bp(bp::OTHER)?;
-            let call = Expr::Call { name: "~".into(), args: vec![e], star: false, distinct: false, pos };
+            let call = Expr::Call { name: "~".into(), args: vec![e], star: false, distinct: false, variadic: false, pos };
             return Ok((call, h + 1));
         }
         if self.eat_op("!!") {
             // `!! zapytanie` = tsquery_not (jak każdy operator przedrostkowy PostgreSQL: moc operatora ogólnego)
             let (e, h) = self.expr_bp(bp::OTHER)?;
-            let call = Expr::Call { name: "tsquery_not".into(), args: vec![e], star: false, distinct: false, pos };
+            let call = Expr::Call { name: "tsquery_not".into(), args: vec![e], star: false, distinct: false, variadic: false, pos };
             return Ok((call, h + 1));
         }
         if self.eat_op("+") {
@@ -2424,7 +2424,7 @@ impl<'a> Parser<'a> {
                 "current_date" | "current_timestamp" | "localtimestamp" | "localtime" => {
                     self.advance();
                     let precision = if w == "current_date" { 6 } else { self.precision()? };
-                    let e = Expr::Call { name: w.clone(), args: vec![], star: false, distinct: false, pos };
+                    let e = Expr::Call { name: w.clone(), args: vec![], star: false, distinct: false, variadic: false, pos };
                     let to = match w.as_str() {
                         "localtimestamp" => DataType::Timestamp(precision),
                         "localtime" => DataType::Time(precision),
@@ -2437,7 +2437,7 @@ impl<'a> Parser<'a> {
                     if w == "current_schema" && self.eat_op("(") {
                         self.expect_op(")")?;
                     }
-                    return Ok((Expr::Call { name: w.clone(), args: vec![], star: false, distinct: false, pos }, 1));
+                    return Ok((Expr::Call { name: w.clone(), args: vec![], star: false, distinct: false, variadic: false, pos }, 1));
                 }
                 "case" => return self.case(),
                 "exists" if matches!(self.peek_at(1), Tok::Op("(")) => {
@@ -2663,7 +2663,7 @@ impl<'a> Parser<'a> {
             }
         };
         self.expect_op(")")?;
-        let call = Expr::Call { name: name.into(), args, star: false, distinct: false, pos };
+        let call = Expr::Call { name: name.into(), args, star: false, distinct: false, variadic: false, pos };
         Ok((call, self.check_height(height + 1)?))
     }
 
@@ -2672,9 +2672,16 @@ impl<'a> Parser<'a> {
         let mut height = 0;
         let star = self.eat_op("*");
         let distinct = !star && self.eat_kw("distinct");
+        let mut variadic = false;
         if !star && !self.is_op(")") {
-            self.reject(&["all", "variadic"])?;
+            self.reject(&["all"])?;
             args = self.comma_list(|p| {
+                if variadic {
+                    return Err(sql_err_at("42601", "VARIADIC parameter must be the last input parameter", p.pos()));
+                }
+                if p.eat_kw("variadic") {
+                    variadic = true;
+                }
                 let (e, h) = p.expr_bp(0)?;
                 height = height.max(h);
                 Ok(e)
@@ -2688,7 +2695,7 @@ impl<'a> Parser<'a> {
         }
         self.sequences |= matches!(name.text.as_str(), "nextval" | "setval" | "pg_create_restore_point");
         let pos = name.pos;
-        let call = Expr::Call { name: name.text, args, star, distinct, pos };
+        let call = Expr::Call { name: name.text, args, star, distinct, variadic, pos };
         if !self.eat_kw("over") {
             return Ok((call, height + 1));
         }

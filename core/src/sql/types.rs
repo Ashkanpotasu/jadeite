@@ -141,6 +141,10 @@ impl DataType {
         }
     }
 
+    pub fn is_array(self) -> bool {
+        matches!(self, DataType::Array(_))
+    }
+
     /// Nazwa bez parametrów (tak PostgreSQL pisze typ w komunikatach o niezgodności).
     pub(crate) fn base_name(self) -> &'static str {
         match self {

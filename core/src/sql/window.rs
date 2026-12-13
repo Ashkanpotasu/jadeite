@@ -95,7 +95,12 @@ impl Binder<'_> {
     /// Wywołanie z OVER.
     pub fn window(&self, call: &Expr, over: &Over, pos: usize) -> Result<Typed> {
         let list = self.windows.map_err(|code| sql_err(code, "window functions are not allowed here"))?;
-        let Expr::Call { name, args, star, distinct, .. } = call else { return Err(sql_err("XX000", "OVER without a function")) };
+        let Expr::Call { name, args, star, distinct, variadic, .. } = call else {
+            return Err(sql_err("XX000", "OVER without a function"));
+        };
+        if *variadic {
+            return Err(crate::error::no_match(format!("window function {name} does not support VARIADIC")));
+        }
         // agregaty wolno mieszać z oknami (okno działa na wyniku GROUP BY), okna w oknie – nie
         let inner = Binder { windows: Err("42P20"), ..*self };
         if *distinct {

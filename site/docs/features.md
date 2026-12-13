@@ -47,7 +47,10 @@ SELECT tag FROM post, unnest(post.tags) tag;
 
 - `ARRAY[...]`, `ARRAY(SELECT ...)`, subscripts, slices and element assignment.
 - Comparison and ordering as in PostgreSQL. Arrays can be in keys and B-tree indexes.
-- `= ANY(array)`, `<> ALL(array)`.
+- `= ANY(array)`, `<> ALL(array)`, and array operators `||`, `@>`, `<@`, `&&`.
+- Array functions: `array_append/prepend/cat`, `array_length/lower/upper/ndims/dims`, `cardinality`,
+  `array_position(s)`, `array_remove/replace`, `array_to_string`, `string_to_array`, `array_fill`, `trim_array`,
+  `array_reverse`, `array_sort`, `array_shuffle`, `array_sample`, `array_agg`, and `VARIADIC` calls.
 
 ### Functions
 
@@ -59,7 +62,7 @@ PostgreSQL functions with PostgreSQL result types and error codes:
   `greatest`, `least`.
 - **Dates:** `now`, `extract`, `date_part`, `date_trunc`, `age`, `justify_*`, `make_interval`, and arithmetic as in
   PostgreSQL (`now() - interval '1 day'`).
-- **Set-returning functions in `FROM`:** `generate_series`, `unnest`, `jsonb_array_elements`, `jsonb_each`,
+- **Set-returning functions in `FROM`:** `generate_series`, `generate_subscripts`, `unnest`, `jsonb_array_elements`, `jsonb_each`,
   `jsonb_object_keys`. They support `WITH ORDINALITY` and are implicitly lateral.
 
 ## JSON

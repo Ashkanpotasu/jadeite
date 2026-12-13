@@ -38,6 +38,8 @@ pub enum Scalar {
     Initcap,
     Concat,
     ConcatWs,
+    ConcatVariadic,
+    ConcatWsVariadic,
     SplitPart,
     StartsWith,
     Chr,
@@ -175,7 +177,8 @@ fn moment_arg(fail: &Fail, a: Typed) -> Option<(Bound, bool)> {
 }
 
 fn call(f: Scalar, args: Vec<Bound>, t: DataType) -> Result<Typed> {
-    Ok((Bound::Call(Box::new(Call { f, args, stable: matches!(f, Scalar::Concat | Scalar::ConcatWs) })), Ty::Is(t)))
+    let stable = matches!(f, Scalar::Concat | Scalar::ConcatWs | Scalar::ConcatVariadic | Scalar::ConcatWsVariadic);
+    Ok((Bound::Call(Box::new(Call { f, args, stable })), Ty::Is(t)))
 }
 
 /// Jak `call`, ale dla funkcji STABLE (daty ze strefą czasową).
@@ -233,6 +236,27 @@ fn number(fail: &Fail, a: Typed) -> Option<(Bound, bool)> {
 pub fn bind(name: &str, args: Vec<Typed>) -> Option<Result<Typed>> {
     let fail = Fail(Cell::new(None));
     bind_with(&fail, name, args).or_else(|| fail.0.take().map(Err))
+}
+
+/// Wywołanie z `VARIADIC` (tylko `concat(VARIADIC arr)` i `concat_ws(sep, VARIADIC arr)`).
+pub fn bind_variadic(name: &str, mut args: Vec<Typed>) -> Option<Result<Typed>> {
+    let is_arr = |t: Ty| matches!(t, Ty::Is(t) if t.is_array());
+    match (name, args.len()) {
+        ("concat", 1) => {
+            if !is_arr(args[0].1) {
+                return Some(Err(sql_err("42804", "VARIADIC argument must be an array")));
+            }
+            Some(call(Scalar::ConcatVariadic, vec![args.remove(0).0], TEXT))
+        }
+        ("concat_ws", 2) => {
+            let sep = text(args.remove(0))?;
+            if !is_arr(args[0].1) {
+                return Some(Err(sql_err("42804", "VARIADIC argument must be an array")));
+            }
+            Some(call(Scalar::ConcatWsVariadic, vec![sep, args.remove(0).0], TEXT))
+        }
+        _ => None,
+    }
 }
 
 fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typed>> {
@@ -484,6 +508,15 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
             let Some(sep) = v[0].as_str() else { return Ok(Value::Null) };
             return Ok(Value::Text(v[1..].iter().filter_map(piece).collect::<Vec<_>>().join(sep)));
         }
+        Scalar::ConcatVariadic => {
+            let Value::Array(arr) = &v[0] else { return Ok(Value::Text(String::new())) };
+            return Ok(Value::Text(arr.to_string_with("", None)));
+        }
+        Scalar::ConcatWsVariadic => {
+            let Some(sep) = v[0].as_str() else { return Ok(Value::Null) };
+            let Value::Array(arr) = &v[1] else { return Ok(Value::Text(String::new())) };
+            return Ok(Value::Text(arr.to_string_with(sep, None)));
+        }
         Scalar::Greatest | Scalar::Least => {
             let want = if c.f == Scalar::Greatest { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
             let mut best: Option<Value> = None;
@@ -607,7 +640,13 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
             let fit = |x: i64| i32::try_from(x).map_err(|_| interval::out_of_range());
             Value::Interval(Interval::new(fit(months)?, fit(days)?, time))
         }
-        Scalar::Concat | Scalar::ConcatWs | Scalar::Greatest | Scalar::Least | Scalar::Random => unreachable!("handled above"),
+        Scalar::Concat
+        | Scalar::ConcatWs
+        | Scalar::ConcatVariadic
+        | Scalar::ConcatWsVariadic
+        | Scalar::Greatest
+        | Scalar::Least
+        | Scalar::Random => unreachable!("handled above"),
     })
 }
 

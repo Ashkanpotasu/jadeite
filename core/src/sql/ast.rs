@@ -55,7 +55,8 @@ pub enum Expr {
     /// Funkcja zwykła lub agregująca; `star` = `count(*)`.
     /// Funkcja (zawsze `Call`) z OVER.
     Window { call: Box<Expr>, over: Box<Over>, pos: usize },
-    Call { name: String, args: Vec<Expr>, star: bool, distinct: bool, pos: usize },
+    /// Funkcja zwykła lub agregująca; `star` = `count(*)`, `variadic` = ostatni argument z `VARIADIC`.
+    Call { name: String, args: Vec<Expr>, star: bool, distinct: bool, variadic: bool, pos: usize },
 }
 
 /// Indeks tablicy: `[i]` albo wycinek `[l:u]` (granice można pominąć).

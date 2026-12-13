@@ -24,7 +24,13 @@ Focus: arrays, as in PostgreSQL.
       `UNIQUE` and B-tree indexes.
     - `x = ANY(array)` and `x <> ALL(array)`.
     - Casts between array types (`'{1.5}'::numeric[]::int[]`) and from numeric arrays to vectors.
-    - `unnest` accepts any array expression, including columns (`FROM t, unnest(t.tags) tag`).
+    - `unnest` accepts any array expression, including columns (`FROM t, unnest(t.tags) tag`) and multiple arrays.
+    - Array operators (`||`, `@>`, `<@`, `&&`), functions (`array_append`, `array_prepend`, `array_cat`, `array_ndims`,
+      `array_dims`, `array_lower`, `array_upper`, `array_length`, `cardinality`, `array_position`, `array_positions`,
+      `array_remove`, `array_replace`, `array_to_string`, `string_to_array`, `array_fill`, `trim_array`,
+      `array_reverse`, `array_sort`, `array_shuffle`, `array_sample`, `generate_subscripts`), aggregate `array_agg`
+      (including arrays and window frames), and `VARIADIC` for `concat`, `concat_ws`, `json(b)_build_array/object` and
+      `json(b)_extract_path(_text)`.
     - `information_schema.columns` reports `ARRAY` and `udt_name` like `_int4`.
     - In the Rust API, `Value::Array` holds an `Array` (element type, dimensions, elements).
     - Over JDBC, arrays are still sent as text in this version.
