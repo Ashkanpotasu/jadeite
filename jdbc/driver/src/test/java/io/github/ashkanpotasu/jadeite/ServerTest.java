@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
@@ -27,6 +28,7 @@ import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.SQLSyntaxErrorException;
 import java.sql.Statement;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -515,5 +517,30 @@ class ServerTest {
                 () -> DriverManager.getConnection(url("x.jdt", ";socketTimeout=-5"))).getSQLState());
         assertEquals("08001", assertThrows(SQLException.class,
                 () -> DriverManager.getConnection(url("x.jdt", ";socketTimeout=abc"))).getSQLState());
+    }
+
+    @Test
+    void symlinkCannotEscapeServerDirectory() throws Exception {
+        Path outside = Files.createTempDirectory("jadeite-outside");
+        Path link = dir.resolve("link");
+        try {
+            Files.createSymbolicLink(link, outside);
+        } catch (IOException | UnsupportedOperationException e) {
+            Assumptions.abort("symbolic links not supported here: " + e); // np. Windows bez uprawnień
+        }
+        try {
+            assertEquals("08001", assertThrows(SQLException.class, () -> open("link/evil.jdt")).getSQLState());
+            try (JadeiteConnection c = (JadeiteConnection) open("app.jdt")) {
+                c.createStatement().executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+                assertEquals("08001", assertThrows(SQLException.class,
+                        () -> c.backupTo(Path.of("link/evil.jdt"))).getSQLState());
+            }
+            assertEquals("08001", assertThrows(SQLException.class,
+                    () -> open("arch3.jdt", ";walArchive=link/evil-arch")).getSQLState());
+            assertFalse(Files.exists(outside.resolve("evil.jdt")));
+        } finally {
+            Files.deleteIfExists(link);
+            Files.deleteIfExists(outside);
+        }
     }
 }

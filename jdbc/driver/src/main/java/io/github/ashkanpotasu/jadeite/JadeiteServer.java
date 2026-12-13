@@ -28,6 +28,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
@@ -35,6 +36,7 @@ import java.security.MessageDigest;
 import java.sql.SQLException;
 import java.sql.SQLNonTransientConnectionException;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.net.ssl.KeyManagerFactory;
@@ -66,6 +68,12 @@ public final class JadeiteServer implements AutoCloseable {
     /** Domyślny limit jednoczesnych połączeń. */
     public static final int DEFAULT_MAX_CONNECTIONS = 100;
     private static final int MAX_FRAME = Integer.MAX_VALUE - 8;
+    // rate-limiting prób hasła: opóźnienie rośnie wykładniczo per adres, reset po sukcesie albo 60 s ciszy
+    private static final long AUTH_BASE_DELAY_MS = 250;
+    private static final long AUTH_MAX_DELAY_MS = 5_000;
+    private static final long AUTH_RESET_WINDOW_NANOS = 60_000_000_000L;
+
+    private record AuthFailures(long count, long lastNanos) {}
 
     private final int port;
     private final Path baseDir;
@@ -75,6 +83,7 @@ public final class JadeiteServer implements AutoCloseable {
     private final String tlsPassword;
     private volatile int maxConnections = DEFAULT_MAX_CONNECTIONS;
     private final Set<Handler> handlers = ConcurrentHashMap.newKeySet();
+    private final Map<InetAddress, AuthFailures> authFailures = new ConcurrentHashMap<>();
     private ServerSocket serverSocket;
     private Thread acceptThread;
     private volatile boolean running;
@@ -279,9 +288,53 @@ public final class JadeiteServer implements AutoCloseable {
     private String confine(String path) throws SQLException {
         Path p = baseDir.resolve(path).normalize();
         if (!p.startsWith(baseDir)) {
-            throw new SQLNonTransientConnectionException("the path escapes the server directory: " + path, "08001");
+            throw escape(path);
+        }
+        // symlinki: realpath najgłębszego istniejącego przodka musi zostać w katalogu serwera
+        // (nieistniejąca końcówka nie może zawierać symlinków)
+        try {
+            Path existing = p;
+            while (!Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) {
+                existing = existing.getParent();
+            }
+            if (!existing.toRealPath().startsWith(baseDir.toRealPath())) {
+                throw escape(path);
+            }
+        } catch (IOException e) {
+            throw new SQLException("I/O error: " + e, "58030", e);
         }
         return p.toString();
+    }
+
+    private static SQLNonTransientConnectionException escape(String path) {
+        return new SQLNonTransientConnectionException("the path escapes the server directory: " + path, "08001");
+    }
+
+    /** Opóźnienie przed handshake dla adresu z nieudanymi próbami hasła (ochrona przed zgadywaniem). */
+    private void authDelay(Socket socket) {
+        AuthFailures f = authFailures.get(socket.getInetAddress());
+        if (f == null) {
+            return;
+        }
+        long now = System.nanoTime();
+        if (now - f.lastNanos() > AUTH_RESET_WINDOW_NANOS) {
+            authFailures.remove(socket.getInetAddress());
+            return;
+        }
+        long delay = Math.min(AUTH_BASE_DELAY_MS << Math.min(f.count() - 1, 20), AUTH_MAX_DELAY_MS);
+        try {
+            Thread.sleep(delay);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void authFailed(Socket socket) {
+        long now = System.nanoTime();
+        authFailures.compute(socket.getInetAddress(), (addr, f) ->
+                f == null || now - f.lastNanos() > AUTH_RESET_WINDOW_NANOS
+                        ? new AuthFailures(1, now)
+                        : new AuthFailures(f.count() + 1, now));
     }
 
     /** Ścieżka bazy: {@code mem:} przechodzi bez zmian (rejestr serwera), pliki ograniczone do katalogu. */
@@ -344,6 +397,7 @@ public final class JadeiteServer implements AutoCloseable {
         @Override
         public void run() {
             try {
+                authDelay(socket);
                 if (!handshake()) {
                     return;
                 }
@@ -392,8 +446,10 @@ public final class JadeiteServer implements AutoCloseable {
                 String given = r.readString();
                 if (password != null && !MessageDigest.isEqual(
                         password.getBytes(StandardCharsets.UTF_8), given.getBytes(StandardCharsets.UTF_8))) {
+                    authFailed(socket);
                     throw new SQLException("invalid server password", "28000");
                 }
+                authFailures.remove(socket.getInetAddress()); // sukces czyści licznik prób
             } catch (SQLException e) {
                 error = e;
             } catch (RuntimeException e) {

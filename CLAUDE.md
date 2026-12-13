@@ -23,8 +23,8 @@ Stan: brak przerwanej pracy. **Wersja 0.4.0 opublikowana w Maven Central 13 grud
 wszystkie kroki 14a–14e + audyt z poprawkami, 99 testów JUnit). Dokumentacja po wydaniu zaktualizowana, w repozytorium
 wersja 0.5.0-SNAPSHOT (pom-y) / 0.5.0 (Cargo) – **czeka na commit właściciela** (opis proponowany w czacie).
 Zakres 0.5.0: utwardzenie serwera → luki SQL → wydajność (punkt 15, **plan zatwierdzony**; regex = własny silnik ARE).
-Krok **15a gotowy i zielony** (103 testy); niezacommitowane: dokumentacja po wydaniu 0.4.0 i 15a – czekają na commity
-właściciela (opisy proponowane w czacie). Następny krok: **15b** (rate-limiting prób hasła, confine odporne na symlinki).
+Kroki **15a i 15b gotowe i zielone** (105 testów); 15a zacommitowana przez właściciela, **15b czeka na commit**
+(opis proponowany w czacie). Następny krok: **16a** (`UPDATE ... FROM`, `DELETE ... USING` – rdzeń Rust, test zgodności CI).
 
 ## Cel
 
@@ -310,8 +310,12 @@ czas i awarie – jak TigerBeetle).
      TCP keepalive po obu stronach, klucz klienta `socketTimeout` (ms, 0 = bez limitu jak pgjdbc; przekroczenie → 08006
      i zerwane połączenie). Testy: limit i zwolnienie miejsca, ramka ~2 GiB z 10 bajtami, milczący serwer + timeout,
      złe wartości klucza. Pełny zestaw zielony: 103 testy (71 + 32).
-   - **15b** utwardzenie serwera II: rate-limiting nieudanych prób hasła (opóźnienie per adres źródłowy), `confine()` odporne
-     na symlinki (realpath istniejącego przodka). Testy dla każdego.
+   - ✅ **15b** utwardzenie serwera II (13 grudnia 2026): rate-limiting nieudanych prób hasła per adres źródłowy
+     (opóźnienie wykładnicze 250 ms × 2^prób, sufit 5 s, reset po sukcesie albo 60 s ciszy; delay przed handshake
+     w wątku połączenia, nie w accept), `confine()` odporne na symlinki (realpath najgłębszego istniejącego przodka
+     musi zostać w katalogu serwera; nieistniejąca końcówka nie może zawierać symlinków). Testy: druga nieudana próba
+     opóźniona, sukces czyści licznik; symlink na zewnątrz odrzucany dla bazy, kopii i `walArchive` (na Windows bez
+     uprawnień test się pomija – `Assumptions`). Pełny zestaw zielony: 105 testów (73 + 32).
    - **16a** `UPDATE ... FROM`, `DELETE ... USING` (test zgodności CI).
    - **16b** `to_char`, `to_date`, `to_timestamp`, `format` (wzorce jak w PostgreSQL; test zgodności CI).
    - **16c** `LATERAL` przed podzapytaniem (SRF już są niejawnie lateral).
@@ -398,7 +402,7 @@ czas i awarie – jak TigerBeetle).
 | `jdbc/…/Native.java` | Ładowanie biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`), wywołania FFM, kontrola wersji protokołu |
 | `jdbc/…/Engine.java`, `LocalEngine.java` | Szew silnika (0.4.0, 14a): interfejs `Engine` (wywołania jak `jd_*`, `PROTOCOL`, rodzaje komunikatów TCP, rekord `Index`, flaga `CATALOG`, `readIndexes`, `ping`); `LocalEngine` = FFM przez `Native`; `JadeiteConnection` dostaje `Engine` w konstruktorze, klasy JDBC wołają go przez `connection.engine()` |
 | `jdbc/…/RemoteEngine.java` | Silnik zdalny (0.4.0, 14b–c; 0.5.0, 15a): klient TCP (też TLS z weryfikacją hosta), ramki pytanie–odpowiedź szeregowane na połączenie (czytanie przyrostowe), handshake z wersją protokołu i hasłem, `socketTimeout` (0 = bez limitu), keepalive, błędy sieci → 08006/08003, `dispose()` zamyka socket bez komunikatów |
-| `jdbc/…/JadeiteServer.java` | Serwer (0.4.0, 14b–c; 0.5.0, 15a): publiczna klasa z `main()` (`--port`, `--dir`, `--password`, `--bind`, `--tls-keystore`, `--tls-password`, `--max-connections`), poza loopback wymaga TLS i hasła, limit połączeń (53300), ścieżki baz ograniczone do katalogu, śledzenie kursorów i sprzątanie po rozłączeniu (rollback); `ServerTest`/`ServerSecurityTest` = testy TCP |
+| `jdbc/…/JadeiteServer.java` | Serwer (0.4.0, 14b–c; 0.5.0, 15a–b): publiczna klasa z `main()` (`--port`, `--dir`, `--password`, `--bind`, `--tls-keystore`, `--tls-password`, `--max-connections`), poza loopback wymaga TLS i hasła, limit połączeń (53300), rate-limiting prób hasła per adres, ścieżki ograniczone do katalogu (też realpath pod symlinkami), śledzenie kursorów i sprzątanie po rozłączeniu (rollback); `ServerTest`/`ServerSecurityTest` = testy TCP |
 | `jdbc/…/Wire.java`, `SqlText.java` | Kodowanie parametrów i wartości, tekst jak w PostgreSQL (`getString`), wyjątki wg SQLState; `?` → `$n` (z pominięciem napisów i komentarzy, `??` = `?`) |
 | `jdbc/…/Jadeite{Driver,Connection,Statement,PreparedStatement,ResultSet,ResultSetMetaData,Array}.java` | Implementacja JDBC; publiczne tylko `JadeiteDriver` (też `restore`, `pruneArchive`), `JadeiteConnection` (kopia, hasło, checkpoint, `lastCommit`) oraz `RestoreTarget` i `RestoreResult` |
 | `jdbc/…/JadeiteDatabaseMetaData.java` | `DatabaseMetaData`: zapytania SQL do `information_schema` z kolumnami wg JDBC, nazwy typów jak `udt_name` w PostgreSQL; `getIndexInfo` z `jd_indexes` podanego jako `VALUES` |

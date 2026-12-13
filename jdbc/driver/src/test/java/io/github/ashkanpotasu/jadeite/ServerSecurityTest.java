@@ -134,6 +134,23 @@ class ServerSecurityTest {
     }
 
     @Test
+    void repeatedAuthFailuresAreDelayed() throws SQLException {
+        server = new JadeiteServer(0, dir, "secret", null, null, null);
+        server.start();
+        assertThrows(SQLInvalidAuthorizationSpecException.class,
+                () -> DriverManager.getConnection(url(";serverPassword=wrong")));
+        long start = System.nanoTime();
+        assertThrows(SQLInvalidAuthorizationSpecException.class,
+                () -> DriverManager.getConnection(url(";serverPassword=wrong")));
+        long ms = (System.nanoTime() - start) / 1_000_000;
+        assertTrue(ms >= 200, "expected an auth backoff delay, got " + ms + " ms");
+        // poprawne hasło działa i czyści licznik prób
+        try (Connection c = DriverManager.getConnection(url(";serverPassword=secret"))) {
+            smoke(c);
+        }
+    }
+
+    @Test
     void tlsClientAgainstPlaintextServerFails() throws SQLException {
         server = new JadeiteServer(0, dir);
         server.start();
