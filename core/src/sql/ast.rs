@@ -181,7 +181,7 @@ pub enum Statement {
     Select(Box<Select>),
     Explain(Box<Select>),
     Update(Update),
-    Delete { table: TableRef, filter: Option<Expr>, returning: Vec<SelectItem> },
+    Delete { table: TableRef, using: Option<From>, filter: Option<Expr>, returning: Vec<SelectItem> },
     /// `TRUNCATE [TABLE] [ONLY] nazwa [*], ... [RESTART | CONTINUE IDENTITY] [CASCADE | RESTRICT]`.
     Truncate { names: Vec<Name>, restart: bool, cascade: bool },
     CreateSequence { name: Name, if_not_exists: bool, options: SequenceOptions },
@@ -373,6 +373,8 @@ pub struct Update {
     pub table: TableRef,
     /// Kolumna, indeksy (`SET a[2] = ...`) i wartość; `None` = `DEFAULT`.
     pub set: Vec<(Name, Vec<Subscript>, Option<Expr>)>,
+    /// `UPDATE ... FROM` – dodatkowe źródła złączone z celem (każdy wiersz celu zmienia się co najwyżej raz).
+    pub from: Option<From>,
     pub filter: Option<Expr>,
     pub returning: Vec<SelectItem>,
 }

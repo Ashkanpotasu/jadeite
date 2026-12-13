@@ -8,7 +8,6 @@ supported); Jadeite never silently does something different.
 - **Not yet supported:**
     - `NATURAL` joins and `LATERAL` before a subquery.
     - Data-modifying statements inside `WITH`.
-    - `UPDATE ... FROM` and `DELETE ... USING`.
     - Window frames `RANGE n` and `GROUPS`.
     - `DEFERRABLE` foreign keys.
 - **Functions:** `to_char`, `to_date`, `format` and regular expressions (`~`, `regexp_*`, `substring(x FROM 'pattern')`)

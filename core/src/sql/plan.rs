@@ -318,11 +318,11 @@ impl SelectPlan {
 // ---------------------------------------------------------------- FROM
 
 /// Liść FROM znaleziony w katalogu.
-struct Leaf<'s> {
-    visible: &'s str,
-    table: Arc<Table>,
-    kind: NodeKind,
-    pos: usize,
+pub(crate) struct Leaf<'s> {
+    pub(crate) visible: &'s str,
+    pub(crate) table: Arc<Table>,
+    pub(crate) kind: NodeKind,
+    pub(crate) pos: usize,
 }
 
 /// Wspólne dane analizy jednego SELECT.
@@ -417,7 +417,7 @@ impl<'a> Context<'a> {
     }
 
     /// Tabele z FROM, od lewej do prawej.
-    fn leaves<'s>(&self, from: &'s From, out: &mut Vec<Leaf<'s>>) -> Result<()> {
+    pub(crate) fn leaves<'s>(&self, from: &'s From, out: &mut Vec<Leaf<'s>>) -> Result<()> {
         match from {
             From::Join { left, right, .. } => {
                 self.leaves(left, out)?;
@@ -463,7 +463,7 @@ impl<'a> Context<'a> {
 
     /// Buduje drzewo. `tables` to wszystkie tabele zapytania, `next` – numer pierwszej tabeli
     /// tego fragmentu. ON widzi tylko tabele ze swojego JOIN-a.
-    fn node(&self, from: &From, tables: &[ScopeTable], kinds: &mut Vec<NodeKind>, next: &mut usize) -> Result<(Node, Vec<Merged>)> {
+    pub(crate) fn node(&self, from: &From, tables: &[ScopeTable], kinds: &mut Vec<NodeKind>, next: &mut usize) -> Result<(Node, Vec<Merged>)> {
         let From::Join { left, right, kind, on } = from else {
             let width = tables[*next].table.columns.len();
             *next += 1;

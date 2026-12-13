@@ -12,7 +12,7 @@ use super::catalog::{self, Sequence, Table, View};
 use super::codec::{Entries, encode_row, index_entries, part_values, row_key};
 use super::ddl::{self, join_names};
 use super::matview;
-use super::expr::{Binder, Bound, Lookup, ScopeTable, Session, Subqueries, Ty, assign, eval, eval_bool};
+use super::expr::{Binder, Bound, Lookup, Merged, ScopeTable, Session, Subqueries, Ty, assign, eval, eval_bool};
 use super::foreign::Effects;
 use super::parser::{Parsed, SharedPlan};
 use super::plan::{self, Context, bind_items};
@@ -190,6 +190,11 @@ impl Target {
         }
     }
 
+    /// Długość wiersza rozszerzonego (kolumny tabeli i kolumny liczone widoków).
+    fn extended_width(&self) -> usize {
+        self.view.as_ref().map_or(self.table.columns.len(), |v| v.extended_width())
+    }
+
     fn extend<'r>(&self, row: &'r [Value], cx: Subqueries) -> Result<Cow<'r, [Value]>> {
         self.view.as_ref().map_or(Ok(Cow::Borrowed(row)), |v| v.extend(row, cx))
     }
@@ -214,6 +219,101 @@ fn visible(t: &TableRef) -> &str {
 /// Tabela zmienianej instrukcją UPDATE, DELETE albo INSERT (RETURNING).
 fn scope<'a>(visible: &'a str, table: &'a Table) -> [ScopeTable<'a>; 1] {
     [ScopeTable { visible, table, offset: 0 }]
+}
+
+/// Jak [`Target::remap`], ale tylko kolumny celu – kolumny źródeł FROM (za wierszem rozszerzonym) zostają na miejscu.
+fn remap_target(target: &Target, e: &mut Bound, width: usize) {
+    if let Some(v) = &target.view {
+        e.map_columns(0, &mut |c| {
+            if c >= width {
+                return Bound::Column(c);
+            }
+            let mut one = Bound::Column(c);
+            v.remap(&mut one);
+            one
+        });
+    }
+}
+
+/// Źródła `UPDATE ... FROM` / `DELETE ... USING`: plan materializacji i zakres kolumn. Wiersze liczy się
+/// dopiero po `session.into_used()` (jak INSERT ... SELECT), ze stanu sprzed instrukcji. Cel łączy się z nimi
+/// pętlą zagnieżdżoną; pierwszy wiersz spełniający WHERE wygrywa – każdy wiersz celu zmienia się co najwyżej raz
+/// (PostgreSQL: przy wielu pasujących wybór jest dowolny).
+struct FromSide<'s> {
+    leaves: Vec<plan::Leaf<'s>>,
+    merged: Vec<Merged>,
+    plan: Arc<plan::SelectPlan>,
+}
+
+fn from_side<'s>(env: Env, session: &Session, from: &'s From, target: &str) -> Result<FromSide<'s>> {
+    // Odwołanie do celu w źródle FROM bez LATERAL: komunikat jak w PostgreSQL (cel jest, ale nie z tego miejsca).
+    let refer = |e: Error| match &e {
+        Error::Sql(s) if s.code == "42P01" && s.message.contains(&format!("table \"{target}\"")) => {
+            sql_err("42P01", format!("invalid reference to FROM-clause entry for table \"{target}\""))
+                .with_hint(format!("There is an entry for table \"{target}\", but it cannot be referenced from this part of the query."))
+        }
+        _ => e,
+    };
+    let cx = env.context(session);
+    let mut leaves = Vec::new();
+    cx.leaves(from, &mut leaves).map_err(refer)?;
+    let mut tables: Vec<ScopeTable> = Vec::with_capacity(leaves.len());
+    let mut kinds = Vec::with_capacity(leaves.len());
+    let mut width = 0;
+    for l in &mut leaves {
+        if !l.visible.is_empty() && (l.visible == target || tables.iter().any(|t| t.visible == l.visible)) {
+            return Err(sql_err_at("42712", format!("table name \"{}\" specified more than once", l.visible), l.pos));
+        }
+        tables.push(ScopeTable { visible: l.visible, table: &l.table, offset: width });
+        kinds.push(std::mem::replace(&mut l.kind, plan::NodeKind::Rows(Arc::default())));
+        width += l.table.columns.len();
+    }
+    let (node, merged) = cx.node(from, &tables, &mut kinds, &mut 0).map_err(refer)?;
+    let s = Select { items: vec![SelectItem::All { table: None, pos: 0 }], ..Select::default() };
+    let (mut plan, _) = cx.select(&s, &[], &tables, &merged, Some(node)).map_err(refer)?;
+    plan.items = (0..width).map(Bound::Column).collect(); // wszystkie kolumny w kolejności liści; `*` ukrywa kolumny USING
+    Ok(FromSide { leaves, merged, plan: Arc::new(plan) })
+}
+
+/// Wiersze źródeł FROM – ze stanu sprzed instrukcji (przed jakimkolwiek zapisem).
+fn materialize(w: &mut WriteView, env: Env, from: &FromSide<'_>) -> Result<Vec<Vec<Value>>> {
+    let run = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+    let mut q = Query::new(from.plan.clone());
+    let mut rows = Vec::new();
+    while let Some(row) = q.next(&run)? {
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// Zakres UPDATE/DELETE ze źródłami FROM: kolumny celu, potem kolumny źródeł (za wierszem rozszerzonym celu).
+fn combined<'a>(target: &'a Target, visible: &'a str, from: &'a FromSide<'_>, base: usize) -> (Vec<ScopeTable<'a>>, Vec<Merged>) {
+    let mut tables = vec![ScopeTable { visible, table: target.shape(), offset: 0 }];
+    let mut offset = base;
+    for l in &from.leaves {
+        tables.push(ScopeTable { visible: l.visible, table: &l.table, offset });
+        offset += l.table.columns.len();
+    }
+    let merged = from.merged.iter().map(|m| {
+        let mut expr = m.expr.clone();
+        expr.map_columns(0, &mut |c| Bound::Column(c + base));
+        Merged { name: m.name.clone(), expr, ty: m.ty, hides: m.hides.iter().map(|h| h + base).collect(), before: m.before + base }
+    }).collect();
+    (tables, merged)
+}
+
+/// WHERE przy źródłach FROM: części czytające tylko cel wybierają wiersze (mogą użyć indeksu),
+/// reszta sprawdza się na wierszu połączonym. Warunki widoków dochodzą jak zwykle.
+fn split_where(target: &Target, user: Option<Bound>, width: usize) -> (Option<Bound>, Option<Bound>) {
+    let (mut push, mut rest) = target.filters(None);
+    for mut part in user.into_iter().flat_map(plan::split) {
+        let mut used = Vec::new();
+        part.columns(&mut used);
+        let target_only = !part.is_volatile() && used.iter().all(|&c| c < width);
+        remap_target(target, &mut part, width);
+        plan::add(if target_only { &mut push } else { &mut rest }, part);
+    }
+    (push, rest)
 }
 
 /// Skutki SELECT w transakcji piszącej, zapisywane po jego wykonaniu.
@@ -321,7 +421,9 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::DropIndex { names, if_exists } => names.iter().try_for_each(|n| ddl::drop_index(w, n, *if_exists))?,
         Statement::Insert(i) => return insert(w, env, i),
         Statement::Update(u) => return update(w, env, u),
-        Statement::Delete { table, filter, returning } => return delete(w, env, table, filter.as_ref(), returning),
+        Statement::Delete { table, using, filter, returning } => {
+            return delete(w, env, table, using.as_ref(), filter.as_ref(), returning);
+        }
         Statement::Truncate { names, restart, cascade } => ddl::truncate(w, env, names, *restart, *cascade)?,
         Statement::Explain(s) => return Ok(Outcome { count: 0, rows: Some(explain(Source::Borrowed(w), env, s)?) }),
         Statement::Set { .. } | Statement::Reset { .. } | Statement::Show { .. } => return Err(super::settings::no_session()),
@@ -767,8 +869,16 @@ fn update(w: &mut WriteView, env: Env, u: &Update) -> Result<Outcome> {
     let target = Target::new(relation, &plain, view::Op::Update)?;
     let t = target.table.clone();
     let shape = target.shape();
-    let tables = scope(visible(&u.table), shape);
-    let b = Binder { tables: &tables, ..plain };
+    let width = shape.columns.len();
+    let from = match &u.from {
+        Some(f) => Some(from_side(env, &session, f, visible(&u.table))?),
+        None => None,
+    };
+    let (tables, merged) = match &from {
+        Some(f) => combined(&target, visible(&u.table), f, target.extended_width()),
+        None => (scope(visible(&u.table), shape).to_vec(), Vec::new()),
+    };
+    let b = Binder { tables: &tables, merged: &merged, ..plain };
     // (kolumna, wyrażenie, czy przypisanie do elementu tablicy)
     let mut set: Vec<(usize, Bound, bool)> = Vec::with_capacity(u.set.len());
     for (n, subs, e) in &u.set {
@@ -799,19 +909,19 @@ fn update(w: &mut WriteView, env: Env, u: &Update) -> Result<Outcome> {
                     Some(i) => set.remove(i).1,
                     None => {
                         let mut old = b.bind(&Expr::Column { table: None, name: n.clone() })?.0;
-                        target.remap(&mut old);
+                        remap_target(&target, &mut old, width);
                         old
                     }
                 };
                 let mut bounds = bounds;
                 let mut value = value;
-                bounds.iter_mut().for_each(|e| target.remap(e));
-                target.remap(&mut value);
+                bounds.iter_mut().for_each(|e| remap_target(&target, e, width));
+                remap_target(&target, &mut value, width);
                 arrayfn::assign(old, parts, bounds, value, ty).0
             }
             Some(e) => {
                 let mut e = b.assign(e, &shape.columns[shown].name, ty)?;
-                target.remap(&mut e);
+                remap_target(&target, &mut e, width);
                 e
             }
             None => default_expr(&b, &t, c)?,
@@ -819,27 +929,69 @@ fn update(w: &mut WriteView, env: Env, u: &Update) -> Result<Outcome> {
         set.push((c, e, !subs.is_empty()));
     }
     let set: Vec<(usize, Bound)> = set.into_iter().map(|(c, e, _)| (c, e)).collect();
-    let (filter, rest) = target.filters(u.filter.as_ref().map(|f| b.boolean(f, "WHERE")).transpose()?);
-    let mut returning = Returning::new(&b, &target, visible(&u.table), &u.returning)?;
+    let user = u.filter.as_ref().map(|f| b.boolean(f, "WHERE")).transpose()?;
+    let (filter, rest) = match &from {
+        Some(_) => split_where(&target, user, width),
+        None => target.filters(user),
+    };
+    let mut returning = match &from {
+        Some(_) => {
+            let (mut items, columns, _) = bind_items(&b, &u.returning, &[])?;
+            items.iter_mut().for_each(|e| remap_target(&target, e, width));
+            Returning { items, columns, rows: Vec::new() }
+        }
+        None => Returning::new(&b, &target, visible(&u.table), &u.returning)?,
+    };
     let used = session.into_used();
+    let side_rows = match &from {
+        Some(f) => materialize(w, env, f)?,
+        None => Vec::new(),
+    };
     let mut rows = Vec::new();
     // Wszystkie pasujące wiersze naraz – dopiero potem zmieniamy drzewo. Inaczej UPDATE mógłby
     // trafić na wiersz, który sam przed chwilą przesunął, i zmienić go drugi raz.
     let cx = Cx::new(Source::Borrowed(w));
-    for (key, old) in cx.matching(&t, filter.as_ref(), &|_| true, usize::MAX)? {
-        let extended = target.extend(&old, Some(&cx))?;
-        if let Some(r) = &rest
-            && eval_bool(r, &extended, Some(&cx))? != Some(true)
-        {
-            continue;
+    match &from {
+        None => {
+            for (key, old) in cx.matching(&t, filter.as_ref(), &|_| true, usize::MAX)? {
+                let extended = target.extend(&old, Some(&cx))?;
+                if let Some(r) = &rest
+                    && eval_bool(r, &extended, Some(&cx))? != Some(true)
+                {
+                    continue;
+                }
+                let mut new = old.clone();
+                for (c, e) in &set {
+                    new[*c] = eval(e, &extended, Some(&cx))?.into_owned();
+                }
+                drop(extended);
+                returning.add(&target.extend(&new, Some(&cx))?)?;
+                rows.push((key, old, new));
+            }
         }
-        let mut new = old.clone();
-        for (c, e) in &set {
-            new[*c] = eval(e, &extended, Some(&cx))?.into_owned();
+        Some(_) => {
+            for (key, old) in cx.matching(&t, filter.as_ref(), &|_| true, usize::MAX)? {
+                let extended = target.extend(&old, Some(&cx))?;
+                let base_len = extended.len();
+                let mut joined = extended.to_vec();
+                for fr in &side_rows {
+                    joined.truncate(base_len);
+                    joined.extend_from_slice(fr);
+                    if let Some(r) = &rest
+                        && eval_bool(r, &joined, Some(&cx))? != Some(true)
+                    {
+                        continue;
+                    }
+                    let mut new = old.clone();
+                    for (c, e) in &set {
+                        new[*c] = eval(e, &joined, Some(&cx))?.into_owned();
+                    }
+                    returning.add(&joined)?;
+                    rows.push((key, old, new));
+                    break; // wiersz celu zmienia się co najwyżej raz; PostgreSQL wybiera dowolny pasujący wiersz
+                }
+            }
         }
-        drop(extended);
-        returning.add(&target.extend(&new, Some(&cx))?)?;
-        rows.push((key, old, new));
     }
     drop(cx);
     let count = rows.len() as u64;
@@ -859,9 +1011,10 @@ fn update(w: &mut WriteView, env: Env, u: &Update) -> Result<Outcome> {
     returning.finish(w, &used, count)
 }
 
-fn delete(w: &mut WriteView, env: Env, table: &TableRef, filter: Option<&Expr>, returning: &[SelectItem]) -> Result<Outcome> {
+fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, filter: Option<&Expr>, returning: &[SelectItem]) -> Result<Outcome> {
     let relation = env.relation(w, &table.name)?;
-    if let Relation::Table(t) = &relation
+    if using.is_none()
+        && let Relation::Table(t) = &relation
         && filter.is_none()
         && returning.is_empty()
         && env.shared.objects.referrers(w, env.private, &t.name)?.is_empty()
@@ -875,30 +1028,77 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, filter: Option<&Expr>, 
     let plain = Binder::plain(env.params, env.now, Some(&session));
     let target = Target::new(relation, &plain, view::Op::Delete)?;
     let t = target.table.clone();
-    let tables = scope(visible(table), target.shape());
-    let b = Binder { tables: &tables, ..plain };
-    let (filter, rest) = target.filters(filter.map(|f| b.boolean(f, "WHERE")).transpose()?);
-    let mut returning = Returning::new(&b, &target, visible(table), returning)?;
-    let used = session.into_used();
-    let mut rows = matching_up_to(w, &t, filter.as_ref(), &|_| true, usize::MAX)?;
-    if target.view.is_some() {
-        let cx = Cx::new(Source::Borrowed(w));
-        let mut kept = Vec::with_capacity(rows.len());
-        for (key, row) in rows {
-            let extended = target.extend(&row, Some(&cx))?;
-            if let Some(r) = &rest
-                && eval_bool(r, &extended, Some(&cx))? != Some(true)
-            {
-                continue;
-            }
-            returning.add(&extended)?;
-            drop(extended);
-            kept.push((key, row));
+    let width = target.shape().columns.len();
+    let from = match using {
+        Some(f) => Some(from_side(env, &session, f, visible(table))?),
+        None => None,
+    };
+    let (tables, merged) = match &from {
+        Some(f) => combined(&target, visible(table), f, target.extended_width()),
+        None => (scope(visible(table), target.shape()).to_vec(), Vec::new()),
+    };
+    let b = Binder { tables: &tables, merged: &merged, ..plain };
+    let user = filter.map(|f| b.boolean(f, "WHERE")).transpose()?;
+    let (filter, rest) = match &from {
+        Some(_) => split_where(&target, user, width),
+        None => target.filters(user),
+    };
+    let mut returning = match &from {
+        Some(_) => {
+            let (mut items, columns, _) = bind_items(&b, returning, &[])?;
+            items.iter_mut().for_each(|e| remap_target(&target, e, width));
+            Returning { items, columns, rows: Vec::new() }
         }
-        rows = kept;
-    } else {
-        rows.iter().try_for_each(|(_, row)| returning.add(row))?;
-    }
+        None => Returning::new(&b, &target, visible(table), returning)?,
+    };
+    let used = session.into_used();
+    let rows = match &from {
+        Some(f) => {
+            let side_rows = materialize(w, env, f)?;
+            let cx = Cx::new(Source::Borrowed(w));
+            let mut kept = Vec::new();
+            for (key, row) in cx.matching(&t, filter.as_ref(), &|_| true, usize::MAX)? {
+                let extended = target.extend(&row, Some(&cx))?;
+                let base_len = extended.len();
+                let mut joined = extended.to_vec();
+                for fr in &side_rows {
+                    joined.truncate(base_len);
+                    joined.extend_from_slice(fr);
+                    if let Some(r) = &rest
+                        && eval_bool(r, &joined, Some(&cx))? != Some(true)
+                    {
+                        continue;
+                    }
+                    returning.add(&joined)?;
+                    kept.push((key, row));
+                    break; // wiersz celu usuwa się co najwyżej raz
+                }
+            }
+            kept
+        }
+        None => {
+            let mut rows = matching_up_to(w, &t, filter.as_ref(), &|_| true, usize::MAX)?;
+            if target.view.is_some() {
+                let cx = Cx::new(Source::Borrowed(w));
+                let mut kept = Vec::with_capacity(rows.len());
+                for (key, row) in rows {
+                    let extended = target.extend(&row, Some(&cx))?;
+                    if let Some(r) = &rest
+                        && eval_bool(r, &extended, Some(&cx))? != Some(true)
+                    {
+                        continue;
+                    }
+                    returning.add(&extended)?;
+                    drop(extended);
+                    kept.push((key, row));
+                }
+                rows = kept;
+            } else {
+                rows.iter().try_for_each(|(_, row)| returning.add(row))?;
+            }
+            rows
+        }
+    };
     let count = rows.len() as u64;
     let mut effects = Effects::default();
     delete_rows(w, env, &t, rows, &mut effects)?;

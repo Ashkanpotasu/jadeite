@@ -6,6 +6,26 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
+## [0.5.0] – unreleased
+
+Focus: server hardening, SQL gaps, performance (in that order).
+
+### Added
+
+- **Server hardening.**
+    - Connection limit: `--max-connections` / `setMaxConnections` (default 100); excess clients get `53300`.
+    - Frames are read incrementally on both sides — a declared length no longer allocates memory before the bytes arrive.
+    - TCP keepalive on both sides; client `socketTimeout` URL key (milliseconds, 0 = no limit, as in pgjdbc;
+      expiry gives `08006` and closes the connection).
+    - Failed server passwords delay subsequent handshakes from the same address (250 ms exponential backoff, 5 s cap,
+      reset on success or 60 s of quiet).
+    - Path confinement resolves the real path of the deepest existing ancestor, so a symlink inside the server
+      directory cannot point database, backup or WAL-archive paths outside it.
+- **`UPDATE ... FROM` and `DELETE ... USING`**, with PostgreSQL semantics: the target joins the sources, each target
+  row changes at most once (with several matching rows the choice is arbitrary), `RETURNING` can read source columns,
+  updatable views work, and a non-`LATERAL` reference to the target inside a source gives PostgreSQL's
+  `invalid reference to FROM-clause entry` error with its hint.
+
 ## [0.4.0] – 2026-12-13
 
 Focus: server mode, as in H2.
@@ -255,6 +275,7 @@ First public release.
   Flyway 12+ and Liquibase 5+ plugins, all inside the driver JAR.
 - **Tested** with a Spring Boot application using Hibernate with Flyway, and the same application with Liquibase.
 
+[0.5.0]: https://github.com/Ashkanpotasu/jadeite/compare/v0.4.0...main
 [0.4.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Ashkanpotasu/jadeite/compare/v0.1.0...v0.2.0

@@ -1505,18 +1505,18 @@ impl<'a> Parser<'a> {
             }
             Ok((name, subs, value))
         })?;
-        self.reject(&["from"])?;
+        let from = if self.eat_kw("from") { Some(self.parse_from()?) } else { None };
         let filter = self.where_clause()?;
-        Ok(Update { table, set, filter, returning: self.returning()? })
+        Ok(Update { table, set, from, filter, returning: self.returning()? })
     }
 
     fn delete(&mut self) -> Result<Statement> {
         self.advance();
         self.expect_kw("from")?;
         let table = self.table_ref()?;
-        self.reject(&["using"])?;
+        let using = if self.eat_kw("using") { Some(self.parse_from()?) } else { None };
         let filter = self.where_clause()?;
-        Ok(Statement::Delete { table, filter, returning: self.returning()? })
+        Ok(Statement::Delete { table, using, filter, returning: self.returning()? })
     }
 
     /// `ONLY` i `*` dotyczą dziedziczenia tabel, którego nie ma – oba warianty znaczą to samo.
@@ -1719,6 +1719,19 @@ impl<'a> Parser<'a> {
         Ok(Select { set: Some(Box::new(set)), ..Select::default() })
     }
 
+    /// Lista źródeł: `joined` i przecinki (przecinek to CROSS JOIN, jak w PostgreSQL).
+    /// Używana przez SELECT, `UPDATE ... FROM` i `DELETE ... USING`.
+    fn parse_from(&mut self) -> Result<From> {
+        let (mut item, mut height) = self.joined()?;
+        while self.eat_op(",") {
+            let (right, h) = self.joined()?;
+            height = self.check_height(height.max(h) + 1)?;
+            item = From::Join { left: Box::new(item), right: Box::new(right), kind: JoinKind::Inner, on: JoinOn::Nothing };
+        }
+        self.tallest = self.tallest.max(height);
+        Ok(item)
+    }
+
     /// Od SELECT do HAVING.
     fn simple_select(&mut self) -> Result<Select> {
         self.advance();
@@ -1732,14 +1745,7 @@ impl<'a> Parser<'a> {
         self.reject(&["into"])?;
         let mut from = None;
         if self.eat_kw("from") {
-            let (mut item, mut height) = self.joined()?;
-            while self.eat_op(",") {
-                let (right, h) = self.joined()?;
-                height = self.check_height(height.max(h) + 1)?;
-                item = From::Join { left: Box::new(item), right: Box::new(right), kind: JoinKind::Inner, on: JoinOn::Nothing };
-            }
-            self.tallest = self.tallest.max(height);
-            from = Some(item);
+            from = Some(self.parse_from()?);
         }
         let filter = self.where_clause()?;
         let mut group = Vec::new();

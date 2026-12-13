@@ -23,8 +23,8 @@ Stan: brak przerwanej pracy. **Wersja 0.4.0 opublikowana w Maven Central 13 grud
 wszystkie kroki 14a–14e + audyt z poprawkami, 99 testów JUnit). Dokumentacja po wydaniu zaktualizowana, w repozytorium
 wersja 0.5.0-SNAPSHOT (pom-y) / 0.5.0 (Cargo) – **czeka na commit właściciela** (opis proponowany w czacie).
 Zakres 0.5.0: utwardzenie serwera → luki SQL → wydajność (punkt 15, **plan zatwierdzony**; regex = własny silnik ARE).
-Kroki **15a i 15b gotowe i zielone** (105 testów); 15a zacommitowana przez właściciela, **15b czeka na commit**
-(opis proponowany w czacie). Następny krok: **16a** (`UPDATE ... FROM`, `DELETE ... USING` – rdzeń Rust, test zgodności CI).
+Kroki **15a, 15b i 16a gotowe i zielone** (Rust 211 testów, JDBC 105); 15a–15b zacommitowane przez właściciela,
+**16a czeka na commit** (opis proponowany w czacie). Następny krok: **16b** (`to_char`, `to_date`, `to_timestamp`, `format`).
 
 ## Cel
 
@@ -316,7 +316,16 @@ czas i awarie – jak TigerBeetle).
      musi zostać w katalogu serwera; nieistniejąca końcówka nie może zawierać symlinków). Testy: druga nieudana próba
      opóźniona, sukces czyści licznik; symlink na zewnątrz odrzucany dla bazy, kopii i `walArchive` (na Windows bez
      uprawnień test się pomija – `Assumptions`). Pełny zestaw zielony: 105 testów (73 + 32).
-   - **16a** `UPDATE ... FROM`, `DELETE ... USING` (test zgodności CI).
+   - ✅ **16a** `UPDATE ... FROM`, `DELETE ... USING` (13 grudnia 2026): parser (`parse_from` wydzielone z SELECT),
+     `Update.from` / `Delete.using` w AST. Wykonanie: źródła FROM materializowane **przed zapisem** (jak INSERT ... SELECT;
+     plan z sesją, wykonanie po `session.into_used()` – Session trzyma `&mut w`), cel łączony pętlą zagnieżdżoną,
+     pierwszy pasujący wiersz wygrywa (każdy wiersz celu co najwyżej raz – jak PostgreSQL). Zakres wiązania: kolumny celu
+     + kolumny źródeł za **wierszem rozszerzonym** (`Target::extended_width`, `remap_target` remapuje tylko kolumny celu);
+     WHERE dzielone: części czytające tylko cel idą do wyboru wierszy (indeks), reszta na wierszu połączonym (`split_where`);
+     RETURNING czyta kolumny źródeł; widoki (też z kolumnami liczonymi), tablice (`SET a[1] = x.v`), FK CASCADE działają.
+     Błędy jak w PostgreSQL: powtórzona nazwa celu → 42712, odwołanie do celu w źródle bez LATERAL → 42P01
+     „invalid reference to FROM-clause entry” + hint. Testy integracyjne w `sql.rs` (harness zgodności wykonuje same
+     wyrażenia, nie instrukcje – precedent 0.2.0). `cargo test --release` 211 testów + clippy czyste; JDBC 105 zielonych.
    - **16b** `to_char`, `to_date`, `to_timestamp`, `format` (wzorce jak w PostgreSQL; test zgodności CI).
    - **16c** `LATERAL` przed podzapytaniem (SRF już są niejawnie lateral).
    - **16d** indeksy `DESC`/`NULLS FIRST/LAST` + `INCLUDE` (**format 20**; planer: dopasowanie kierunku i kolejności NULL-i).
@@ -1393,10 +1402,12 @@ Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 - Przed zakończeniem zadania: `cargo clippy --all-targets` **bez ostrzeżeń**, `cargo test --release`
   i `cargo test` (debug – włącza `debug_assert!`) **zielone**; po zmianie w `ffi/` lub `jdbc/` także `./mvnw -q test` w `jdbc/` (sterownik + test Spring Boot)
   (javac z `-Xlint:all -Werror`).
+- **fmt nie jest w CI**, a rustfmt 1.11 zawija importy inaczej niż styl repo (`cargo fmt --check` zgłasza tysiące diffów
+  w nietkniętych plikach). Nie uruchamiać `cargo fmt` na całym repo – dopasowywać się do stylu sąsiedniego kodu.
 - Kod zależny od systemu (`cfg(unix)`/`cfg(windows)`) sprawdzaj lokalnie przynajmniej kompilacją:
   `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc` (i `x86_64-unknown-linux-gnu`); testy na tych systemach robi CI.
 - **Protokół Rust ↔ Java** (`ffi/src/wire.rs` i `Wire.java`) zmieniamy w obu miejscach naraz i podbijamy `PROTOCOL`
-  (`ffi/src/lib.rs`) oraz `Native.PROTOCOL`. Nic z Javy nie może wywołać paniki ani UB: zły bufor → 08P01, zły uchwyt → 08003/24000.
+  (`ffi/src/lib.rs`) oraz `Engine.PROTOCOL` (stała przeniesiona z `Native` w 0.4.0). Nic z Javy nie może wywołać paniki ani UB: zły bufor → 08P01, zły uchwyt → 08003/24000.
 - **Uszkodzone dane nigdy nie mogą wywołać paniki** – tylko `Error::Corruption`. Każdy odczyt
   z bufora strony sprawdza granice.
 - Testy modelowe: losowe operacje porównywane z `std::collections::BTreeMap`, z małym cache

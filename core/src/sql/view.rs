@@ -811,6 +811,11 @@ impl Writable {
         e.map_columns(0, &mut |c| Bound::Column(self.map[c]));
     }
 
+    /// Długość wiersza rozszerzonego: kolumny tabeli bazowej i kolumny liczone.
+    pub fn extended_width(&self) -> usize {
+        self.table.columns.len() + self.computed.len()
+    }
+
     /// Wiersz rozszerzony: wiersz tabeli i kolumny liczone (bez nich – sam wiersz, bez kopii).
     pub fn extend<'r>(&self, row: &'r [Value], cx: Subqueries) -> Result<Cow<'r, [Value]>> {
         if self.computed.is_empty() {

@@ -87,6 +87,88 @@ fn sql_error(r: Result<u64, Error>) -> jadeite::SqlError {
     }
 }
 
+/// `UPDATE ... FROM` i `DELETE ... USING`: semantyka jak w PostgreSQL (złączenie z celem, każdy wiersz celu
+/// zmieniany co najwyżej raz, przy wielu pasujących wybór dowolny). Testy integracyjne – harness zgodności
+/// (`tests/postgres.rs`) wykonuje same wyrażenia, nie instrukcje.
+#[test]
+fn update_from_delete_using() {
+    let db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT, tag TEXT)",
+        "CREATE TABLE s (id INT PRIMARY KEY, n INT)",
+        "INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')",
+        "INSERT INTO s VALUES (1, 100), (2, 200), (4, 400)",
+    ]);
+    // tylko dopasowane wiersze; WHERE czyta obie strony
+    assert_eq!(db.execute("UPDATE t SET n = s.n FROM s WHERE t.id = s.id", &[]).unwrap(), 2);
+    assert_eq!(show(&db, "SELECT id, n FROM t ORDER BY id"), "1|100; 2|200; 3|30");
+    // RETURNING z kolumnami źródła
+    assert_eq!(show(&db, "UPDATE t SET n = s.n FROM s WHERE t.id = s.id RETURNING t.id, s.n"), "1|100; 2|200");
+    // brak dopasowania → zero zmian
+    assert_eq!(db.execute("UPDATE t SET n = 99 FROM s WHERE t.id = 999", &[]).unwrap(), 0);
+    // wiele pasujących wierszy: wiersz celu zmienia się co najwyżej raz (PostgreSQL: wybór dowolny)
+    db.execute("CREATE TABLE m (id INT, n INT)", &[]).unwrap();
+    db.execute("INSERT INTO m VALUES (3, 1), (3, 2)", &[]).unwrap();
+    assert_eq!(db.execute("UPDATE t SET n = m.n FROM m WHERE t.id = m.id", &[]).unwrap(), 1);
+    let n = show(&db, "SELECT n FROM t WHERE id = 3");
+    assert!(n == "1" || n == "2", "expected one of the matching rows, got {n}");
+    // alias celu i self-join z aliasem
+    assert_eq!(db.execute("UPDATE t AS a SET n = a.n + x.n FROM t x WHERE a.id = 1 AND x.id = 2", &[]).unwrap(), 1);
+    assert_eq!(show(&db, "SELECT n FROM t WHERE id = 1"), "300");
+    // podzapytanie i złączenie w FROM
+    assert_eq!(db.execute("UPDATE t SET n = x.n FROM (SELECT n FROM s WHERE id = 2) x WHERE t.id = 3", &[]).unwrap(), 1);
+    assert_eq!(show(&db, "SELECT n FROM t WHERE id = 3"), "200");
+    assert_eq!(db.execute("UPDATE t SET n = a.n + b.n FROM s a JOIN s b ON a.id = b.id WHERE t.id = a.id AND t.id = 2", &[]).unwrap(), 1);
+    assert_eq!(show(&db, "SELECT n FROM t WHERE id = 2"), "400");
+    // część WHERE czytająca tylko cel (może użyć indeksu)
+    db.execute("CREATE INDEX t_n ON t (n)", &[]).unwrap();
+    assert_eq!(db.execute("UPDATE t SET n = s.n FROM s WHERE t.id = s.id AND t.n > 350", &[]).unwrap(), 1);
+    assert_eq!(show(&db, "SELECT n FROM t WHERE id = 2"), "200");
+    // przypisanie do elementu tablicy z wartością ze źródła
+    db.execute("CREATE TABLE arr (id INT PRIMARY KEY, a INT[])", &[]).unwrap();
+    db.execute("INSERT INTO arr VALUES (1, '{1,2,3}')", &[]).unwrap();
+    assert_eq!(db.execute("UPDATE arr SET a[1] = s.n FROM s WHERE arr.id = s.id AND s.id = 1", &[]).unwrap(), 1);
+    assert_eq!(show(&db, "SELECT a FROM arr"), "{100,2,3}");
+    // DELETE ... USING
+    assert_eq!(show(&db, "DELETE FROM t USING s WHERE t.id = s.id RETURNING t.id, s.n"), "1|100; 2|200");
+    assert_eq!(show(&db, "SELECT id FROM t ORDER BY id"), "3");
+    db.execute("INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b')", &[]).unwrap();
+    db.execute("CREATE TABLE m2 (id INT, n INT)", &[]).unwrap();
+    db.execute("INSERT INTO m2 VALUES (1, 9), (1, 8)", &[]).unwrap();
+    assert_eq!(db.execute("DELETE FROM t USING m2 WHERE t.id = m2.id", &[]).unwrap(), 1); // usuwa się raz
+    assert_eq!(show(&db, "SELECT id FROM t ORDER BY id"), "2; 3");
+    // błędy jak w PostgreSQL
+    for (sql, want) in [
+        ("UPDATE t SET n = 1 FROM t", "42712"),
+        ("DELETE FROM t USING t", "42712"),
+        ("UPDATE t SET n = 1 FROM (SELECT t.id) x", "42P01"),
+        ("UPDATE t SET n = nope FROM s", "42703"),
+        ("UPDATE t SET n = id FROM s", "42702"),
+        ("DELETE FROM t USING nope", "42P01"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    let e = sql_error(db.execute("UPDATE t SET n = 1 FROM (SELECT t.id) x", &[]));
+    assert!(e.message.contains("invalid reference to FROM-clause entry for table \"t\""), "{}", e.message);
+    assert!(e.hint.unwrap().contains("cannot be referenced from this part of the query"));
+    // widok prosty i widok z kolumną liczoną (wiersz rozszerzony dłuższy niż kolumny widoku)
+    db.execute("CREATE VIEW v AS SELECT id, n FROM t WHERE id <= 2", &[]).unwrap();
+    assert_eq!(db.execute("UPDATE v SET n = s.n FROM s WHERE v.id = s.id AND s.id = 2", &[]).unwrap(), 1);
+    assert_eq!(show(&db, "SELECT n FROM t WHERE id = 2"), "200");
+    db.execute("CREATE VIEW vc AS SELECT id, n, n * 2 AS d FROM t", &[]).unwrap();
+    assert_eq!(show(&db, "UPDATE vc SET n = s.n FROM s WHERE vc.id = s.id AND s.id = 2 RETURNING vc.d, s.n"), "400|200");
+    assert_eq!(show(&db, "SELECT d FROM vc WHERE id = 2"), "400");
+    assert_eq!(db.execute("DELETE FROM vc USING s WHERE vc.id = s.id AND s.id = 2", &[]).unwrap(), 1);
+    // klucz obcy z ON UPDATE CASCADE: zmiana klucza przez FROM ciągnie dzieci
+    db.execute("CREATE TABLE p (id INT PRIMARY KEY)", &[]).unwrap();
+    db.execute("CREATE TABLE c (id INT PRIMARY KEY, p INT REFERENCES p (id) ON UPDATE CASCADE)", &[]).unwrap();
+    db.execute("INSERT INTO p VALUES (1)", &[]).unwrap();
+    db.execute("INSERT INTO c VALUES (10, 1)", &[]).unwrap();
+    db.execute("CREATE TABLE q (id INT, new_id INT)", &[]).unwrap();
+    db.execute("INSERT INTO q VALUES (1, 5)", &[]).unwrap();
+    assert_eq!(db.execute("UPDATE p SET id = q.new_id FROM q WHERE p.id = q.id", &[]).unwrap(), 1);
+    assert_eq!(show(&db, "SELECT p FROM c"), "5");
+}
+
 #[test]
 fn expressions() {
     let db = TempDb::new();
@@ -152,7 +234,7 @@ fn error_codes() {
         ("CREATE TABLE x (a VARCHAR(0))", "22023"), ("DROP TABLE nope", "42P01"), ("DROP TABLE IF EXISTS nope", "ok"),
         // znane PostgreSQL, u nas jeszcze nie: wyraźny błąd zamiast cichego pominięcia
         ("SELECT * FROM t NATURAL JOIN t x", "0A000"), ("SELECT * FROM t, LATERAL (SELECT 1) x", "0A000"),
-        ("UPDATE t SET n = 1 FROM t x", "0A000"), ("DELETE FROM t USING t x", "0A000"), ("SELECT 1 = ANY ('{1}')", "ok"),
+        ("UPDATE t SET n = 1 FROM t", "42712"), ("DELETE FROM t USING t", "42712"), ("SELECT 1 = ANY ('{1}')", "ok"),
         ("CREATE TABLE x (a INT DEFAULT (SELECT 1))", "0A000"), ("CREATE TABLE x (a INT CHECK (a IN (SELECT 1)))", "0A000"),
         ("DELETE FROM t RETURNING (SELECT 1)", "0A000"),
         // JOIN-y i podzapytania
