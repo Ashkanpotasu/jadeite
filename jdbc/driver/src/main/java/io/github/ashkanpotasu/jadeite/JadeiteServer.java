@@ -25,14 +25,20 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
+import java.security.MessageDigest;
 import java.sql.SQLException;
 import java.sql.SQLNonTransientConnectionException;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
 
 /**
  * Serwer Jadeite (tryb serwerowy): przyjmuje połączenia TCP od sterownika JDBC
@@ -41,13 +47,18 @@ import java.util.concurrent.ConcurrentHashMap;
  * natywnej ({@code [status][treść]}, kodowanie {@link Wire}) – ten sam format co FFM w trybie wbudowanym.
  *
  * <p>Uruchomienie z JAR-a sterownika (Java 22+):
- * <pre>java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteServer --dir ./data --port 9137</pre>
+ * <pre>java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteServer --dir ./data --port 9137 \
+ *      --password *** --tls-keystore serwer.p12 --tls-password ...</pre>
  *
- * <p>Serwer słucha tylko na pętli zwrotnej (127.0.0.1). Ścieżki baz są względem katalogu {@code --dir}
- * i nie mogą z niego wychodzić; {@code mem:nazwa} działa jak w trybie wbudowanym, tylko w procesie serwera
- * (połączenia z tą samą nazwą widzą jedną bazę). Jeden socket = jedno połączenie JDBC = jeden uchwyt silnika;
- * po rozłączeniu klienta serwer zamyka jego uchwyty (trwająca transakcja jest wycofywana). Wątki połączeń
- * są wątkami platformy, bo wywołania FFM i tak przypinają wątek nośny.
+ * <p>Bezpieczeństwo: serwer domyślnie słucha tylko na pętli zwrotnej (127.0.0.1), gdzie hasło i TLS są opcjonalne
+ * (wygoda lokalnych testów). Nasłuch na innym interfejsie ({@code --bind}) wymaga TLS (keystore PKCS12/JKS
+ * z certyfikatem serwera) i hasła; klient podaje je w adresie ({@code serverPassword}, {@code tls=true},
+ * {@code sslTrustStore}). Hasło porównujemy w czasie stałym ({@link MessageDigest#isEqual}).
+ *
+ * <p>Ścieżki baz są względem katalogu {@code --dir} i nie mogą z niego wychodzić; {@code mem:nazwa} działa jak
+ * w trybie wbudowanym, tylko w procesie serwera (połączenia z tą samą nazwą widzą jedną bazę). Jeden socket =
+ * jedno połączenie JDBC = jeden uchwyt silnika; po rozłączeniu klienta serwer zamyka jego uchwyty (trwająca
+ * transakcja jest wycofywana). Wątki połączeń są wątkami platformy, bo wywołania FFM i tak przypinają wątek nośny.
  */
 public final class JadeiteServer implements AutoCloseable {
     /** Domyślny port (H2 ma 9092, PostgreSQL 5432). */
@@ -56,14 +67,33 @@ public final class JadeiteServer implements AutoCloseable {
 
     private final int port;
     private final Path baseDir;
+    private final String password; // null = bez uwierzytelniania (wolno tylko na loopback)
+    private final String bind;
+    private final Path tlsKeystore; // null = plaintext (wolno tylko na loopback)
+    private final String tlsPassword;
     private final Set<Handler> handlers = ConcurrentHashMap.newKeySet();
     private ServerSocket serverSocket;
     private Thread acceptThread;
     private volatile boolean running;
 
+    /** Serwer na pętli zwrotnej, bez hasła i TLS (lokalny). */
     public JadeiteServer(int port, Path baseDir) {
+        this(port, baseDir, null, null, null, null);
+    }
+
+    /**
+     * @param password hasło serwera ({@code null} = brak); wymagane przy nasłuchu poza pętlą zwrotną
+     * @param bind adres nasłuchu ({@code null} = 127.0.0.1)
+     * @param tlsKeystore keystore PKCS12/JKS z certyfikatem serwera ({@code null} = plaintext); wymagany poza pętlą zwrotną
+     * @param tlsPassword hasło keystore
+     */
+    public JadeiteServer(int port, Path baseDir, String password, String bind, Path tlsKeystore, String tlsPassword) {
         this.port = port;
         this.baseDir = baseDir.toAbsolutePath().normalize();
+        this.password = password;
+        this.bind = bind == null ? "127.0.0.1" : bind;
+        this.tlsKeystore = tlsKeystore;
+        this.tlsPassword = tlsPassword;
     }
 
     /** Zaczyna nasłuch; {@code port} 0 = port przydzielony przez system (odczytać przez {@link #port()}). */
@@ -71,17 +101,47 @@ public final class JadeiteServer implements AutoCloseable {
         if (running) {
             throw new SQLException("the server is already running", "55000");
         }
+        InetAddress address;
+        try {
+            address = InetAddress.getByName(bind);
+        } catch (IOException e) {
+            throw new SQLNonTransientConnectionException("cannot resolve the bind address " + bind + ": " + e, "08001", e);
+        }
+        if (!address.isLoopbackAddress()) {
+            if (tlsKeystore == null) {
+                throw new SQLNonTransientConnectionException(
+                        "TLS (--tls-keystore) is required when listening on a non-loopback address", "08001");
+            }
+            if (password == null) {
+                throw new SQLNonTransientConnectionException(
+                        "a password (--password) is required when listening on a non-loopback address", "08001");
+            }
+        }
+        if (tlsKeystore != null && tlsPassword == null) {
+            throw new SQLNonTransientConnectionException("the TLS keystore needs a password (--tls-password)", "08001");
+        }
         try {
             Files.createDirectories(baseDir);
-            serverSocket = new ServerSocket();
+            serverSocket = tlsKeystore == null ? new ServerSocket() : tlsServerSocket();
             serverSocket.setReuseAddress(true);
-            serverSocket.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), port));
+            serverSocket.bind(new InetSocketAddress(address, port));
         } catch (IOException e) {
             throw new SQLNonTransientConnectionException("cannot start the Jadeite server: " + e, "08001", e);
+        } catch (GeneralSecurityException e) {
+            throw new SQLNonTransientConnectionException("cannot set up TLS: " + e, "08001", e);
         }
         running = true;
         acceptThread = new Thread(this::acceptLoop, "jadeite-server-" + port());
         acceptThread.start();
+    }
+
+    private ServerSocket tlsServerSocket() throws IOException, GeneralSecurityException {
+        KeyStore ks = KeyStore.getInstance(tlsKeystore.toFile(), tlsPassword.toCharArray());
+        KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        kmf.init(ks, tlsPassword.toCharArray());
+        SSLContext ctx = SSLContext.getInstance("TLS");
+        ctx.init(kmf.getKeyManagers(), null, null);
+        return ctx.getServerSocketFactory().createServerSocket();
     }
 
     /** Zatrzymuje serwer: zamyka nasłuch i połączenia klientów, czeka na sprzątanie uchwytów. */
@@ -126,19 +186,28 @@ public final class JadeiteServer implements AutoCloseable {
     public static void main(String[] args) throws SQLException {
         int port = DEFAULT_PORT;
         Path dir = Path.of(".");
+        String password = null;
+        String bind = null;
+        Path tlsKeystore = null;
+        String tlsPassword = null;
         try {
             for (int i = 0; i < args.length; i++) {
                 switch (args[i]) {
                     case "--port" -> port = Integer.parseInt(args[++i]);
                     case "--dir" -> dir = Path.of(args[++i]);
+                    case "--password" -> password = args[++i];
+                    case "--bind" -> bind = args[++i];
+                    case "--tls-keystore" -> tlsKeystore = Path.of(args[++i]);
+                    case "--tls-password" -> tlsPassword = args[++i];
                     default -> throw new IllegalArgumentException("unknown option " + args[i]);
                 }
             }
         } catch (RuntimeException e) {
-            System.err.println("usage: JadeiteServer [--port <n>] [--dir <directory>]");
+            System.err.println("usage: JadeiteServer [--port <n>] [--dir <directory>] [--password <secret>] [--bind <address>]"
+                    + " [--tls-keystore <file> --tls-password <secret>]");
             System.exit(1);
         }
-        JadeiteServer server = new JadeiteServer(port, dir);
+        JadeiteServer server = new JadeiteServer(port, dir, password, bind, tlsKeystore, tlsPassword);
         server.start();
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             try {
@@ -188,6 +257,7 @@ public final class JadeiteServer implements AutoCloseable {
         Handler(Socket socket) throws IOException {
             this.socket = socket;
             socket.setTcpNoDelay(true);
+            socket.setSoTimeout(10_000); // tylko na czas handshake; potem długie zapytania i idle w puli bez limitu
             in = new BufferedInputStream(socket.getInputStream());
             out = new BufferedOutputStream(socket.getOutputStream());
             thread = new Thread(this, "jadeite-connection");
@@ -200,6 +270,7 @@ public final class JadeiteServer implements AutoCloseable {
                 if (!handshake()) {
                     return;
                 }
+                socket.setSoTimeout(0);
                 while (true) {
                     byte[] frame = readFrame();
                     if (frame == null) {
@@ -240,6 +311,11 @@ public final class JadeiteServer implements AutoCloseable {
                 if (version != Engine.PROTOCOL) {
                     throw new SQLException("Jadeite server speaks protocol " + Engine.PROTOCOL + ", the driver expects "
                             + version + " (the driver and the server come from different versions)", "08001");
+                }
+                String given = r.readString();
+                if (password != null && !MessageDigest.isEqual(
+                        password.getBytes(StandardCharsets.UTF_8), given.getBytes(StandardCharsets.UTF_8))) {
+                    throw new SQLException("invalid server password", "28000");
                 }
             } catch (SQLException e) {
                 error = e;

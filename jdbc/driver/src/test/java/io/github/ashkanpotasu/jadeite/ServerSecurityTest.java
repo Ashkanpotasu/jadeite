@@ -1,0 +1,179 @@
+package io.github.ashkanpotasu.jadeite;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.SQLInvalidAuthorizationSpecException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/** Bezpieczeństwo trybu serwerowego: hasło, TLS i reguły nasłuchu poza pętlą zwrotną. */
+class ServerSecurityTest {
+    private static final String STORE_PASSWORD = "changeit";
+
+    @TempDir
+    static Path shared;
+    private static Path keystore;
+    private static Path truststore;
+
+    @TempDir
+    Path dir;
+    private JadeiteServer server;
+
+    /** Self-signed certyfikat z SAN dla localhost i 127.0.0.1 (keytool z JDK, którym działają testy). */
+    @BeforeAll
+    static void certificates() throws Exception {
+        Path keytool = Path.of(System.getProperty("java.home"), "bin", "keytool");
+        keystore = shared.resolve("server.p12");
+        truststore = shared.resolve("trust.p12");
+        Path cert = shared.resolve("server.cer");
+        run(keytool, "-genkeypair", "-alias", "jadeite", "-keyalg", "RSA", "-keysize", "2048", "-validity", "1",
+                "-dname", "CN=localhost", "-ext", "SAN=dns:localhost,ip:127.0.0.1",
+                "-keystore", keystore.toString(), "-storetype", "PKCS12", "-storepass", STORE_PASSWORD);
+        run(keytool, "-exportcert", "-alias", "jadeite", "-keystore", keystore.toString(),
+                "-storepass", STORE_PASSWORD, "-file", cert.toString());
+        run(keytool, "-importcert", "-alias", "jadeite", "-file", cert.toString(),
+                "-keystore", truststore.toString(), "-storetype", "PKCS12", "-storepass", STORE_PASSWORD, "-noprompt");
+    }
+
+    private static void run(Path keytool, String... args) throws Exception {
+        List<String> command = new ArrayList<>();
+        command.add(keytool.toString());
+        command.addAll(Arrays.asList(args));
+        Process p = new ProcessBuilder(command).redirectErrorStream(true).start();
+        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertEquals(0, p.waitFor(), "keytool failed: " + out);
+    }
+
+    @AfterEach
+    void stopServer() throws SQLException {
+        if (server != null) {
+            server.stop();
+        }
+    }
+
+    private String url(String settings) {
+        return "jdbc:jadeite:tcp://127.0.0.1:" + server.port() + "/test.jdt" + settings;
+    }
+
+    private String tlsSettings(String password) {
+        return ";serverPassword=" + password + ";tls=true;sslTrustStore=" + truststore
+                + ";sslTrustStorePassword=" + STORE_PASSWORD;
+    }
+
+    private static void smoke(Connection c) throws SQLException {
+        try (Statement s = c.createStatement()) {
+            s.executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+            s.executeUpdate("INSERT INTO t VALUES (1)");
+            try (ResultSet rs = s.executeQuery("SELECT id FROM t")) {
+                assertTrue(rs.next());
+                assertEquals(1, rs.getInt(1));
+            }
+        }
+    }
+
+    @Test
+    void tlsAndPasswordWork() throws SQLException {
+        server = new JadeiteServer(0, dir, "secret", null, keystore, STORE_PASSWORD);
+        server.start();
+        try (Connection c = DriverManager.getConnection(url(tlsSettings("secret")))) {
+            smoke(c);
+        }
+    }
+
+    @Test
+    void passwordWithoutTlsWorksOnLoopback() throws SQLException {
+        server = new JadeiteServer(0, dir, "secret", null, null, null);
+        server.start();
+        try (Connection c = DriverManager.getConnection(url(";serverPassword=secret"))) {
+            smoke(c);
+        }
+    }
+
+    @Test
+    void wrongPasswordRejected() throws SQLException {
+        server = new JadeiteServer(0, dir, "secret", null, keystore, STORE_PASSWORD);
+        server.start();
+        SQLInvalidAuthorizationSpecException e = assertThrows(SQLInvalidAuthorizationSpecException.class,
+                () -> DriverManager.getConnection(url(tlsSettings("wrong"))));
+        assertEquals("28000", e.getSQLState());
+    }
+
+    @Test
+    void missingPasswordRejected() throws SQLException {
+        server = new JadeiteServer(0, dir, "secret", null, null, null);
+        server.start();
+        SQLInvalidAuthorizationSpecException e = assertThrows(SQLInvalidAuthorizationSpecException.class,
+                () -> DriverManager.getConnection(url("")));
+        assertEquals("28000", e.getSQLState());
+    }
+
+    @Test
+    void tlsClientAgainstPlaintextServerFails() throws SQLException {
+        server = new JadeiteServer(0, dir);
+        server.start();
+        SQLException e = assertThrows(SQLException.class, () -> DriverManager.getConnection(url(tlsSettings(""))));
+        assertEquals("08001", e.getSQLState());
+    }
+
+    @Test
+    void plaintextClientAgainstTlsServerFails() throws SQLException {
+        server = new JadeiteServer(0, dir, null, null, keystore, STORE_PASSWORD);
+        server.start();
+        SQLException e = assertThrows(SQLException.class, () -> DriverManager.getConnection(url("")));
+        assertTrue(e.getSQLState().startsWith("08"), "expected a connection error, got " + e.getSQLState());
+    }
+
+    @Test
+    void untrustedCertificateRejected() throws SQLException {
+        server = new JadeiteServer(0, dir, null, null, keystore, STORE_PASSWORD);
+        server.start();
+        // bez sslTrustStore klient ufa tylko CA Javy – self-signed certyfikat nie przejdzie
+        SQLException e = assertThrows(SQLException.class, () -> DriverManager.getConnection(url(";tls=true")));
+        assertEquals("08001", e.getSQLState());
+    }
+
+    @Test
+    void wrongTruststorePasswordRejected() throws SQLException {
+        server = new JadeiteServer(0, dir, null, null, keystore, STORE_PASSWORD);
+        server.start();
+        SQLException e = assertThrows(SQLException.class,
+                () -> DriverManager.getConnection(url(";tls=true;sslTrustStore=" + truststore + ";sslTrustStorePassword=wrong")));
+        assertEquals("08001", e.getSQLState());
+    }
+
+    @Test
+    void nonLoopbackRequiresTls() {
+        server = new JadeiteServer(0, dir, "secret", "0.0.0.0", null, null);
+        SQLException e = assertThrows(SQLException.class, server::start);
+        assertTrue(e.getMessage().contains("TLS"));
+    }
+
+    @Test
+    void nonLoopbackRequiresPassword() {
+        server = new JadeiteServer(0, dir, null, "0.0.0.0", keystore, STORE_PASSWORD);
+        SQLException e = assertThrows(SQLException.class, server::start);
+        assertTrue(e.getMessage().contains("password"));
+    }
+
+    @Test
+    void clientKeysRejectedOnEmbeddedUrl() {
+        SQLException e = assertThrows(SQLException.class,
+                () -> DriverManager.getConnection("jdbc:jadeite:mem:clientkeys;tls=true"));
+        assertEquals("08001", e.getSQLState());
+        assertTrue(e.getMessage().contains("tcp://"));
+    }
+}

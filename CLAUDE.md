@@ -20,9 +20,9 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan: brak przerwanej pracy. Wersja 0.3.0 opublikowana w Maven Central 13 grudnia 2026; dokumentacja po wydaniu zaktualizowana,
-w repozytorium wersja 0.4.0-SNAPSHOT (pom-y) / 0.4.0 (Cargo). Zakres 0.4.0: tryb serwerowy (punkt 14). Kroki 14a i 14b gotowe
-i zielone (65 testów JUnit); 14a zacommitowana przez właściciela, **14b czeka na commit** (opis proponowany w czacie).
-Następny krok: 14c (hasło + TLS + reguły bind).
+w repozytorium wersja 0.4.0-SNAPSHOT (pom-y) / 0.4.0 (Cargo). Zakres 0.4.0: tryb serwerowy (punkt 14). Kroki 14a–14c gotowe
+i zielone (76 testów JUnit); 14a i 14b zacommitowane przez właściciela, **14c czeka na commit** (opis proponowany w czacie).
+Następny krok: 14d (metody sterownika przez TCP + test akceptacyjny Spring Boot na `tcp://`).
 
 ## Cel
 
@@ -262,9 +262,14 @@ czas i awarie – jak TigerBeetle).
      błędy sieci → 08006/08003, błędy SQL nie zrywają połączenia; `ServerTest` (14 testów: MVCC wielu klientów, streaming,
      `mem:`, rollback po rozłączeniu, ucieczka ścieżki, zła wersja protokołu, backup/restart) + pełny zestaw zielony
      (65 testów) + smoke z CLI i jshell. Hasło, TLS i `--bind` – w 14c.
-   - **14c** bezpieczeństwo: hasło serwera (URL `serverPassword`, porównanie stałoczasowe; `password` zostaje hasłem szyfrowania bazy),
-     TLS (`SSLContext`, keystore PKCS12/JKS podawany przy starcie; klient `tls=true` + `sslTrustStore`/`sslTrustStorePassword`),
-     bind domyślnie 127.0.0.1, plaintext wolno tylko na loopback; testy (złe hasło, TLS, odrzucenie zdalnego plaintextu, wyjście ścieżką poza katalog).
+   - ✅ **14c** bezpieczeństwo (13 grudnia 2026): hasło serwera (`--password`, URL `serverPassword`, porównanie stałoczasowe
+     `MessageDigest.isEqual`; `password` zostaje hasłem szyfrowania bazy), TLS (`--tls-keystore` PKCS12/JKS + `--tls-password`;
+     klient `tls=true` + `sslTrustStore`/`sslTrustStorePassword`, domyślnie CA Javy; weryfikacja nazwy hosta – certyfikat musi mieć SAN),
+     `--bind` (domyślnie 127.0.0.1): nasłuch poza loopback wymaga TLS **i** hasła, plaintext wolno tylko na loopback;
+     klucze klienckie (`serverPassword`, `tls`, `sslTrustStore*`) nie idą do silnika, w trybie wbudowanym dają błąd;
+     **SoTimeout 10 s na czas handshake po obu stronach** (bez tego niezgodność TLS/plaintext zakleszczała: serwer czytał
+     ClientHello jako długość ramki), potem 0 – długie zapytania i idle w puli bez limitu; `ServerSecurityTest` (11 testów,
+     certyfikat self-signed z SAN generuje `keytool` z JDK w `@BeforeAll`); pełny zestaw zielony (76 testów).
    - **14d** metody sterownika i frameworki przez TCP: `backupTo` (ścieżka ograniczona do katalogu serwera), `checkpoint`,
      `changePassword`, `lastCommit`, `getIndexInfo`; `restore`/`pruneArchive` zdalnie → czytelny `0A000`; test akceptacyjny
      Spring Boot na `tcp://` (Flyway, Liquibase, Hibernate DDL); opcjonalnie istniejący zestaw testów JUnit także w trybie zdalnym.
@@ -340,8 +345,8 @@ czas i awarie – jak TigerBeetle).
 | `ffi/src/wire.rs` | Format wymiany z Javą: wartości, typy kolumn, błędy, ustawienia (to samo w `Wire.java`) |
 | `jdbc/…/Native.java` | Ładowanie biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`), wywołania FFM, kontrola wersji protokołu |
 | `jdbc/…/Engine.java`, `LocalEngine.java` | Szew silnika (0.4.0, 14a): interfejs `Engine` (wywołania jak `jd_*`, `PROTOCOL`, rodzaje komunikatów TCP, rekord `Index`, flaga `CATALOG`, `readIndexes`, `ping`); `LocalEngine` = FFM przez `Native`; `JadeiteConnection` dostaje `Engine` w konstruktorze, klasy JDBC wołają go przez `connection.engine()` |
-| `jdbc/…/RemoteEngine.java` | Silnik zdalny (0.4.0, 14b): klient TCP, ramki pytanie–odpowiedź szeregowane na połączenie, handshake z wersją protokołu, błędy sieci → 08006/08003, `dispose()` zamyka socket bez komunikatów |
-| `jdbc/…/JadeiteServer.java` | Serwer (0.4.0, 14b): publiczna klasa z `main()` (`--port`, `--dir`), nasłuch na 127.0.0.1, wątek na połączenie, ścieżki baz ograniczone do katalogu, śledzenie kursorów i sprzątanie po rozłączeniu (rollback); `ServerTest` = testy TCP |
+| `jdbc/…/RemoteEngine.java` | Silnik zdalny (0.4.0, 14b–c): klient TCP (też TLS z weryfikacją hosta), ramki pytanie–odpowiedź szeregowane na połączenie, handshake z wersją protokołu i hasłem, błędy sieci → 08006/08003, `dispose()` zamyka socket bez komunikatów |
+| `jdbc/…/JadeiteServer.java` | Serwer (0.4.0, 14b–c): publiczna klasa z `main()` (`--port`, `--dir`, `--password`, `--bind`, `--tls-keystore`, `--tls-password`), poza loopback wymaga TLS i hasła, ścieżki baz ograniczone do katalogu, śledzenie kursorów i sprzątanie po rozłączeniu (rollback); `ServerTest`/`ServerSecurityTest` = testy TCP |
 | `jdbc/…/Wire.java`, `SqlText.java` | Kodowanie parametrów i wartości, tekst jak w PostgreSQL (`getString`), wyjątki wg SQLState; `?` → `$n` (z pominięciem napisów i komentarzy, `??` = `?`) |
 | `jdbc/…/Jadeite{Driver,Connection,Statement,PreparedStatement,ResultSet,ResultSetMetaData,Array}.java` | Implementacja JDBC; publiczne tylko `JadeiteDriver` (też `restore`, `pruneArchive`), `JadeiteConnection` (kopia, hasło, checkpoint, `lastCommit`) oraz `RestoreTarget` i `RestoreResult` |
 | `jdbc/…/JadeiteDatabaseMetaData.java` | `DatabaseMetaData`: zapytania SQL do `information_schema` z kolumnami wg JDBC, nazwy typów jak `udt_name` w PostgreSQL; `getIndexInfo` z `jd_indexes` podanego jako `VALUES` |

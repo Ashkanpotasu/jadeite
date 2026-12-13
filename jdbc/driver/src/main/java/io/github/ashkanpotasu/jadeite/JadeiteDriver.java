@@ -42,7 +42,10 @@ import java.util.logging.Logger;
  *
  * <p>Tryb serwerowy: {@code jdbc:jadeite:tcp://host:port/ścieżka} łączy się z {@link JadeiteServer}
  * (domyślny port {@value JadeiteServer#DEFAULT_PORT}); ścieżka jest względem katalogu serwera,
- * {@code mem:} działa jak w trybie wbudowanym, tylko w procesie serwera.
+ * {@code mem:} działa jak w trybie wbudowanym, tylko w procesie serwera. Klucze klienta (nie idą do silnika):
+ * {@code serverPassword} – hasło serwera, {@code tls} – TLS ({@code true}/{@code false}),
+ * {@code sslTrustStore}/{@code sslTrustStorePassword} – magazyn zaufanych certyfikatów (domyślnie: CA Javy);
+ * certyfikat musi pasować do adresu (SAN). W trybie wbudowanym te klucze dają błąd.
  */
 public final class JadeiteDriver implements Driver {
     static final String PREFIX = "jdbc:jadeite:";
@@ -56,6 +59,13 @@ public final class JadeiteDriver implements Driver {
             "compression", "compression",
             "walarchive", "walArchive",
             "keepalive", "keepAlive");
+
+    /** Klucze klienta trybu serwerowego – działają po stronie sterownika, nie idą do silnika. */
+    private static final Map<String, String> TCP_KEYS = Map.of(
+            "serverpassword", "serverPassword",
+            "tls", "tls",
+            "ssltruststore", "sslTrustStore",
+            "ssltruststorepassword", "sslTrustStorePassword");
 
     static {
         try {
@@ -81,11 +91,15 @@ public final class JadeiteDriver implements Driver {
             throw new SQLNonTransientConnectionException("the JDBC URL has no database path (expected jdbc:jadeite:<path>)", "08001");
         }
         Map<String, String> settings = new LinkedHashMap<>();
+        Map<String, String> client = new LinkedHashMap<>();
         if (info != null) {
             for (String name : info.stringPropertyNames()) {
-                String key = KEYS.get(name.toLowerCase(Locale.ROOT));
+                String lower = name.toLowerCase(Locale.ROOT);
+                String key = KEYS.get(lower);
                 if (key != null) {
                     settings.put(key, info.getProperty(name));
+                } else if ((key = TCP_KEYS.get(lower)) != null) {
+                    client.put(key, info.getProperty(name));
                 }
             }
         }
@@ -96,12 +110,18 @@ public final class JadeiteDriver implements Driver {
             }
             int eq = part.indexOf('=');
             String name = (eq < 0 ? part : part.substring(0, eq)).strip();
-            String key = KEYS.get(name.toLowerCase(Locale.ROOT));
+            String lower = name.toLowerCase(Locale.ROOT);
+            String key = KEYS.get(lower);
+            Map<String, String> into = settings;
+            if (key == null) {
+                key = TCP_KEYS.get(lower);
+                into = client;
+            }
             if (key == null || eq < 0) {
                 throw new SQLNonTransientConnectionException(
                         (key == null ? "unknown setting " : "missing value for setting ") + name + " in the JDBC URL", "08001");
             }
-            settings.put(key, part.substring(eq + 1).strip());
+            into.put(key, part.substring(eq + 1).strip());
         }
         Wire.Writer w = new Wire.Writer().u32(settings.size());
         for (Map.Entry<String, String> e : settings.entrySet()) {
@@ -109,7 +129,11 @@ public final class JadeiteDriver implements Driver {
         }
         byte[] encoded = w.toArray();
         if (path.regionMatches(true, 0, "tcp://", 0, 6)) {
-            return connectTcp(path, encoded);
+            return connectTcp(path, encoded, client);
+        }
+        if (!client.isEmpty()) {
+            throw new SQLNonTransientConnectionException(
+                    "setting " + client.keySet().iterator().next() + " applies only to tcp:// connections", "08001");
         }
         long handle;
         Engine engine = LocalEngine.INSTANCE;
@@ -122,7 +146,13 @@ public final class JadeiteDriver implements Driver {
     }
 
     /** Adres {@code jdbc:jadeite:tcp://host:port/ścieżka} – połączenie z {@link JadeiteServer}; ścieżka względem katalogu serwera. */
-    private static Connection connectTcp(String path, byte[] settings) throws SQLException {
+    private static Connection connectTcp(String path, byte[] settings, Map<String, String> client) throws SQLException {
+        boolean tls = bool(client.get("tls"), "tls");
+        String trustStore = client.get("sslTrustStore");
+        String trustStorePassword = client.get("sslTrustStorePassword");
+        if (trustStore != null && trustStorePassword == null) {
+            throw new SQLNonTransientConnectionException("sslTrustStorePassword is required with sslTrustStore", "08001");
+        }
         String rest = path.substring("tcp://".length());
         int slash = rest.indexOf('/');
         String authority = slash < 0 ? rest : rest.substring(0, slash);
@@ -149,7 +179,7 @@ public final class JadeiteDriver implements Driver {
         if (host.isEmpty()) {
             throw new SQLNonTransientConnectionException("the JDBC URL has no server host", "08001");
         }
-        RemoteEngine engine = new RemoteEngine(host, port);
+        RemoteEngine engine = new RemoteEngine(host, port, client.get("serverPassword"), tls, trustStore, trustStorePassword);
         long handle;
         try {
             handle = engine.open(dbPath, settings);
@@ -158,6 +188,16 @@ public final class JadeiteDriver implements Driver {
             throw e;
         }
         return new JadeiteConnection(engine, handle, PREFIX + path);
+    }
+
+    private static boolean bool(String value, String key) throws SQLException {
+        if (value == null || value.equalsIgnoreCase("false")) {
+            return false;
+        }
+        if (value.equalsIgnoreCase("true")) {
+            return true;
+        }
+        throw new SQLNonTransientConnectionException("setting " + key + " must be true or false, got " + value, "08001");
     }
 
     private static int parsePort(String s) throws SQLException {
@@ -236,6 +276,10 @@ public final class JadeiteDriver implements Driver {
                 {"compression", "Compress large values (default true)"},
                 {"walArchive", "Directory for archived WAL segments (point-in-time recovery)"},
                 {"keepAlive", "Keep a named in-memory database (jdbc:jadeite:mem:<name>) until the JVM exits (default false)"},
+                {"serverPassword", "Password of the JadeiteServer (tcp:// connections)"},
+                {"tls", "Connect with TLS (tcp:// connections, default false)"},
+                {"sslTrustStore", "Truststore (PKCS12/JKS) with the server certificate; default: the JVM's trusted CAs"},
+                {"sslTrustStorePassword", "Password of sslTrustStore"},
         };
         DriverPropertyInfo[] out = new DriverPropertyInfo[all.length];
         for (int i = 0; i < all.length; i++) {

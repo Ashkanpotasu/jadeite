@@ -2,14 +2,22 @@ package io.github.ashkanpotasu.jadeite;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
 import java.sql.SQLException;
 import java.sql.SQLNonTransientConnectionException;
 import java.util.List;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManagerFactory;
 
 /**
  * Silnik zdalny: połączenie TCP z {@link JadeiteServer} (tryb serwerowy). Wywołania {@link Engine} idą jako
@@ -22,20 +30,38 @@ import java.util.List;
 final class RemoteEngine implements Engine {
     private static final int MAX_FRAME = Integer.MAX_VALUE - 8;
 
-    private final Socket socket;
+    private Socket socket; // null, dopóki nie powstanie (błąd TLS przed tworzeniem socketu)
     private final InputStream in;
     private final OutputStream out;
     private boolean broken;
 
-    /** Łączy się i uzgadnia wersję protokołu (jak kontrola {@code jd_protocol} w trybie wbudowanym). */
-    RemoteEngine(String host, int port) throws SQLException {
-        socket = new Socket();
+    /**
+     * Łączy się i uzgadnia wersję protokołu (jak kontrola {@code jd_protocol} w trybie wbudowanym).
+     * {@code tls}: certyfikat serwera sprawdzany z {@code trustStore} (null = domyślny zaufane CA Javy)
+     * i musi pasować do adresu (weryfikacja nazwy hosta, SAN w certyfikacie).
+     */
+    RemoteEngine(String host, int port, String serverPassword, boolean tls, String trustStore, String trustStorePassword)
+            throws SQLException {
         try {
-            socket.connect(new InetSocketAddress(host, port), 10_000);
+            if (tls) {
+                SSLSocket s = (SSLSocket) sslFactory(trustStore, trustStorePassword).createSocket();
+                socket = s; // od razu, żeby dispose() zamknął socket także przy błędzie handshake
+                SSLParameters p = s.getSSLParameters();
+                p.setEndpointIdentificationAlgorithm("HTTPS");
+                s.setSSLParameters(p);
+                s.connect(new InetSocketAddress(host, port), 10_000);
+                s.setSoTimeout(10_000); // tylko na czas handshake; potem długie zapytania bez limitu
+                s.startHandshake();
+            } else {
+                socket = new Socket();
+                socket.connect(new InetSocketAddress(host, port), 10_000);
+                socket.setSoTimeout(10_000);
+            }
             socket.setTcpNoDelay(true);
             in = new BufferedInputStream(socket.getInputStream());
             out = new BufferedOutputStream(socket.getOutputStream());
-            request(new Wire.Writer().u8(HANDSHAKE).u32(PROTOCOL));
+            request(new Wire.Writer().u8(HANDSHAKE).u32(PROTOCOL).str(serverPassword == null ? "" : serverPassword));
+            socket.setSoTimeout(0);
         } catch (IOException e) {
             dispose();
             throw new SQLNonTransientConnectionException(
@@ -43,6 +69,22 @@ final class RemoteEngine implements Engine {
         } catch (SQLException | RuntimeException e) {
             dispose();
             throw e;
+        }
+    }
+
+    private static SSLSocketFactory sslFactory(String trustStore, String trustStorePassword) throws SQLException {
+        try {
+            TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            if (trustStore == null) {
+                tmf.init((KeyStore) null); // domyślny magazyn zaufanych CA Javy
+            } else {
+                tmf.init(KeyStore.getInstance(new File(trustStore), trustStorePassword.toCharArray()));
+            }
+            SSLContext ctx = SSLContext.getInstance("TLS");
+            ctx.init(null, tmf.getTrustManagers(), null);
+            return ctx.getSocketFactory();
+        } catch (GeneralSecurityException | IOException e) {
+            throw new SQLNonTransientConnectionException("cannot set up TLS: " + e, "08001", e);
         }
     }
 
@@ -139,6 +181,9 @@ final class RemoteEngine implements Engine {
 
     /** Zamyka socket bez komunikatów protokołu (także po błędzie); serwer sprząta uchwyty po EOF. */
     void dispose() {
+        if (socket == null) {
+            return;
+        }
         try {
             socket.close();
         } catch (IOException ignored) {
