@@ -22,7 +22,7 @@ use conn::{Conn, Cursor, Isolation, Outcome, Settings};
 use wire::{In, Out, sql_error};
 
 /// Wersja protokołu między tą biblioteką a `Native.java`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 10;
+pub const PROTOCOL: u32 = 11;
 
 /// Flaga `jd_execute`: zapytanie o metadane (protokół 10).
 const CATALOG: u32 = 1;

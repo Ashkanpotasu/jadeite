@@ -468,7 +468,8 @@ public final class JadeiteConnection implements Connection {
 
     @Override
     public Array createArrayOf(String typeName, Object[] elements) throws SQLException {
-        throw unsupported("Arrays");
+        checkOpen();
+        return JadeiteArray.create(typeName, elements);
     }
 
     @Override

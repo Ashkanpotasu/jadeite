@@ -12,6 +12,8 @@
 //! 18 interval [miesiące i32][dni i32][mikrosekundy i64] – od Rusta do Javy jeszcze tekst jak w PostgreSQL (napis)
 //! 19 tsvector napis | 20 tsquery napis (tekst jak w PostgreSQL)
 //! 21 vector napis | 22 halfvec napis | 23 sparsevec napis (tekst jak w pgvector) | 24 bit napis (`0` i `1`)
+//! 25 array [typ elementu u8][ndims u8][ndims × (len u32, lower i32)][elementy jako wartości]
+//!          – od Rusta do Javy jeszcze tekst jak w PostgreSQL (napis)
 //! ```
 //! Typ kolumny: bajt rodzaju + parametry.
 //! ```text
@@ -20,12 +22,12 @@
 //! 11 timestamp [u8] | 12 timestamptz [u8] | 13 uuid | 14 json | 15 jsonb | 16 real | 17 char [n u32, 0 = bez limitu]
 //! 18 interval [u8 cyfry ułamka, 0xFF = bez][pola napis, np. "day to second", pusty = wszystkie]
 //! 19 tsvector | 20 tsquery | 21 vector [wymiar u32, 0 = bez] | 22 halfvec [u32] | 23 sparsevec [u32]
-//! 24 bit [długość u32, 0 = bez] | 25 bit varying [u32]
+//! 24 bit [długość u32, 0 = bez] | 25 bit varying [u32] | 26 array [typ elementu]
 //! ```
 
 use jadeite::{
-    BitString, ColumnInfo, DataType, Error, HalfVec, Interval, Json, Jsonb, Numeric, SparseVec, SqlError, TsQuery, TsVector, Value,
-    Vector,
+    Array, BitString, ColumnInfo, DataType, Dimension, Error, HalfVec, Interval, IntervalFields, Json, Jsonb, Numeric, SparseVec,
+    SqlError, TsQuery, TsVector, Value, Vector,
 };
 
 /// Błąd SQL zbudowany poza rdzeniem.
@@ -180,6 +182,20 @@ impl Out {
                 self.u8(24);
                 self.str(&b.to_string());
             }
+            Value::Array(a) => {
+                self.u8(25);
+                self.u8(elem_kind(a.element_type()));
+                self.u8(a.dims().len() as u8);
+                for d in a.dims() {
+                    self.u32(d.len);
+                    self.i32(d.lower);
+                }
+                for v in a.elements() {
+                    self.value(v);
+                }
+                // tekst liczy rdzeń, żeby Java nie powtarzała reguł cytowania i indeksów array_out
+                self.str(&a.to_string());
+            }
             // typ dodany w rdzeniu później, a jeszcze nie tutaj – jako tekst
             other => {
                 self.u8(6);
@@ -190,7 +206,11 @@ impl Out {
 
     pub fn column(&mut self, c: &ColumnInfo) {
         self.str(&c.name);
-        match c.data_type {
+        self.data_type(c.data_type);
+    }
+
+    fn data_type(&mut self, ty: DataType) {
+        match ty {
             DataType::Boolean => self.u8(0),
             DataType::SmallInt => self.u8(1),
             DataType::Integer => self.u8(2),
@@ -237,7 +257,7 @@ impl Out {
             DataType::TsVector => self.u8(19),
             DataType::TsQuery => self.u8(20),
             DataType::Vector(n) | DataType::HalfVec(n) | DataType::SparseVec(n) | DataType::Bit(n) | DataType::VarBit(n) => {
-                self.u8(match c.data_type {
+                self.u8(match ty {
                     DataType::Vector(_) => 21,
                     DataType::HalfVec(_) => 22,
                     DataType::SparseVec(_) => 23,
@@ -245,6 +265,10 @@ impl Out {
                     _ => 25,
                 });
                 self.u32(n.unwrap_or(0));
+            }
+            DataType::Array(a) => {
+                self.u8(26);
+                self.data_type(a.element());
             }
             _ => self.u8(5),
         }
@@ -359,8 +383,46 @@ impl<'a> In<'a> {
             22 => Value::HalfVec(HalfVec::parse(self.str()?, None)?),
             23 => Value::SparseVec(SparseVec::parse(self.str()?, None)?),
             24 => Value::Bit(BitString::parse(self.str()?)?),
+            25 => self.read_array()?,
             t => return Err(protocol(&format!("unknown value type {t}"))),
         })
+    }
+
+    fn read_array(&mut self) -> Result<Value, Error> {
+        let elem = elem_type(self.u8()?)?;
+        let ndims = self.u8()? as usize;
+        if ndims > 6 {
+            return Err(protocol("too many array dimensions"));
+        }
+        let mut dims = Vec::with_capacity(ndims);
+        let mut total = 1usize;
+        let mut zero = false;
+        for _ in 0..ndims {
+            let len = self.u32()?;
+            let lower = i32::from_le_bytes(self.array()?);
+            if len == 0 {
+                zero = true;
+            }
+            total = total.checked_mul(len as usize).ok_or_else(|| protocol("array size overflow"))?;
+            dims.push(Dimension { len, lower });
+        }
+        let total = if ndims == 0 || zero { 0 } else { total };
+        if total > self.buf.len() {
+            return Err(protocol("too many array elements"));
+        }
+        let mut items = Vec::with_capacity(total);
+        for _ in 0..total {
+            let v = match (elem, self.value()?) {
+                (_, Value::Null) => Value::Null,
+                (_, Value::Array(_)) => return Err(protocol("nested array value")),
+                (DataType::Char(_), Value::Text(s)) => Value::Char(s),
+                (DataType::Text | DataType::Varchar(_), Value::Char(s)) => Value::Text(s),
+                (e, v) if value_matches(e, &v) => v,
+                _ => return Err(protocol("array element type mismatch")),
+            };
+            items.push(v);
+        }
+        Ok(Value::from(Array::with_dims(elem, if total == 0 { Vec::new() } else { dims }, items)?))
     }
 
     /// Lista parametrów: `[n u32][wartości]`.
@@ -376,6 +438,100 @@ impl<'a> In<'a> {
         }
         Ok(values)
     }
+}
+
+fn elem_kind(t: DataType) -> u8 {
+    match t {
+        DataType::Boolean => 0,
+        DataType::SmallInt => 1,
+        DataType::Integer => 2,
+        DataType::BigInt => 3,
+        DataType::Double => 4,
+        DataType::Text => 5,
+        DataType::Varchar(_) => 6,
+        DataType::Bytea => 7,
+        DataType::Numeric(_) => 8,
+        DataType::Date => 9,
+        DataType::Time(_) => 10,
+        DataType::Timestamp(_) => 11,
+        DataType::Timestamptz(_) => 12,
+        DataType::Uuid => 13,
+        DataType::Json => 14,
+        DataType::Jsonb => 15,
+        DataType::Real => 16,
+        DataType::Char(_) => 17,
+        DataType::Interval(..) => 18,
+        DataType::TsVector => 19,
+        DataType::TsQuery => 20,
+        DataType::Vector(_) => 21,
+        DataType::HalfVec(_) => 22,
+        DataType::SparseVec(_) => 23,
+        DataType::Bit(_) => 24,
+        DataType::VarBit(_) => 25,
+        _ => 5,
+    }
+}
+
+fn elem_type(kind: u8) -> Result<DataType, Error> {
+    Ok(match kind {
+        0 => DataType::Boolean,
+        1 => DataType::SmallInt,
+        2 => DataType::Integer,
+        3 => DataType::BigInt,
+        4 => DataType::Double,
+        5 => DataType::Text,
+        6 => DataType::Varchar(None),
+        7 => DataType::Bytea,
+        8 => DataType::Numeric(None),
+        9 => DataType::Date,
+        10 => DataType::Time(6),
+        11 => DataType::Timestamp(6),
+        12 => DataType::Timestamptz(6),
+        13 => DataType::Uuid,
+        14 => DataType::Json,
+        15 => DataType::Jsonb,
+        16 => DataType::Real,
+        17 => DataType::Char(None),
+        18 => DataType::Interval(IntervalFields::All, None),
+        19 => DataType::TsVector,
+        20 => DataType::TsQuery,
+        21 => DataType::Vector(None),
+        22 => DataType::HalfVec(None),
+        23 => DataType::SparseVec(None),
+        24 => DataType::Bit(None),
+        25 => DataType::VarBit(None),
+        k => return Err(protocol(&format!("unknown array element type {k}"))),
+    })
+}
+
+fn value_matches(elem: DataType, v: &Value) -> bool {
+    matches!(
+        (elem, v),
+        (DataType::Boolean, Value::Boolean(_))
+            | (DataType::SmallInt, Value::SmallInt(_))
+            | (DataType::Integer, Value::Integer(_))
+            | (DataType::BigInt, Value::BigInt(_))
+            | (DataType::Double, Value::Double(_))
+            | (DataType::Real, Value::Real(_))
+            | (DataType::Text | DataType::Varchar(_), Value::Text(_))
+            | (DataType::Char(_), Value::Char(_))
+            | (DataType::Bytea, Value::Bytea(_))
+            | (DataType::Numeric(_), Value::Numeric(_))
+            | (DataType::Date, Value::Date(_))
+            | (DataType::Time(_), Value::Time(_))
+            | (DataType::Timestamp(_), Value::Timestamp(_))
+            | (DataType::Timestamptz(_), Value::Timestamptz(_))
+            | (DataType::Uuid, Value::Uuid(_))
+            | (DataType::Json, Value::Json(_))
+            | (DataType::Jsonb, Value::Jsonb(_))
+            | (DataType::Interval(..), Value::Interval(_))
+            | (DataType::TsVector, Value::TsVector(_))
+            | (DataType::TsQuery, Value::TsQuery(_))
+            | (DataType::Vector(_), Value::Vector(_))
+            | (DataType::HalfVec(_), Value::HalfVec(_))
+            | (DataType::SparseVec(_), Value::SparseVec(_))
+            | (DataType::Bit(_) | DataType::VarBit(_), Value::Bit(_))
+    )
 }
 
 #[cfg(test)]
@@ -422,5 +578,43 @@ mod tests {
         }
         let e = In::new(&[1, 0, 0, 0, 8, 1, 0, 0, 0, b'x']).values().unwrap_err();
         assert_eq!(e.sqlstate(), "22P02");
+    }
+
+    #[test]
+    fn arrays_wire_decode_and_validation() {
+        let mut out = Out::default();
+        out.u32(2);
+        // 2D int[] z dolnym indeksem 0 i NULL-em: [0:1][1:2]={{1,NULL},{3,4}}
+        out.u8(25);
+        out.u8(2); // integer
+        out.u8(2); // 2 wymiary
+        out.u32(2);
+        out.i32(0);
+        out.u32(2);
+        out.i32(1);
+        out.value(&Value::Integer(1));
+        out.value(&Value::Null);
+        out.value(&Value::Integer(3));
+        out.value(&Value::Integer(4));
+        // pusta tablica text[]
+        out.u8(25);
+        out.u8(5);
+        out.u8(0);
+        let decoded = In::new(&out.0).values().unwrap();
+        assert_eq!(decoded[0].to_string(), "[0:1][1:2]={{1,NULL},{3,4}}");
+        assert_eq!(decoded[1].to_string(), "{}");
+        for n in 0..out.0.len() {
+            assert!(In::new(&out.0[..n]).values().is_err(), "{n}");
+        }
+        // zły typ elementu (text w int[]) → 08P01
+        let mut bad = Out::default();
+        bad.u32(1);
+        bad.u8(25);
+        bad.u8(2); // integer
+        bad.u8(1);
+        bad.u32(1);
+        bad.i32(1);
+        bad.value(&Value::Text("oops".into()));
+        assert_eq!(In::new(&bad.0).values().unwrap_err().sqlstate(), "08P01");
     }
 }

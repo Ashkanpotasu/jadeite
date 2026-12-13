@@ -1180,4 +1180,171 @@ class DriverTest {
             assertEquals(Integer.toString(threads), one(c, "SELECT count(DISTINCT thread) FROM t"));
         }
     }
+
+    @Test
+    void arraysFollowThePostgresDriver() throws Exception {
+        try (Connection c = open()) {
+            exec(c, "CREATE TABLE arr ("
+                    + "id INT PRIMARY KEY, "
+                    + "ints INT[], "
+                    + "tags TEXT[], "
+                    + "varchars VARCHAR(10)[], "
+                    + "mat INT[][], "
+                    + "reals REAL[], "
+                    + "smalls SMALLINT[], "
+                    + "nums NUMERIC(6,2)[], "
+                    + "uuids UUID[], "
+                    + "bins BYTEA[], "
+                    + "dates DATE[], "
+                    + "bools BOOLEAN[])");
+
+            // DatabaseMetaData: DATA_TYPE = Types.ARRAY, TYPE_NAME = _int4, _text, _varchar...
+            DatabaseMetaData meta = c.getMetaData();
+            try (ResultSet cols = meta.getColumns(null, "public", "arr", null)) {
+                int found = 0;
+                while (cols.next()) {
+                    String col = cols.getString("COLUMN_NAME");
+                    if (col.equals("id")) {
+                        continue;
+                    }
+                    assertEquals(Types.ARRAY, cols.getInt("DATA_TYPE"), col);
+                    assertTrue(cols.getString("TYPE_NAME").startsWith("_"), col);
+                    if (col.equals("ints")) assertEquals("_int4", cols.getString("TYPE_NAME"));
+                    if (col.equals("varchars")) assertEquals("_varchar", cols.getString("TYPE_NAME"));
+                    found++;
+                }
+                assertEquals(11, found);
+            }
+            try (ResultSet types = meta.getTypeInfo()) {
+                boolean hasInt4Arr = false;
+                while (types.next()) {
+                    if ("_int4".equals(types.getString("TYPE_NAME"))) {
+                        assertEquals(Types.ARRAY, types.getInt("DATA_TYPE"));
+                        hasInt4Arr = true;
+                    }
+                }
+                assertTrue(hasInt4Arr);
+            }
+
+            UUID u1 = UUID.randomUUID();
+            try (PreparedStatement p = c.prepareStatement(
+                    "INSERT INTO arr VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                p.setInt(1, 1);
+                p.setArray(2, c.createArrayOf("int4", new Integer[] {10, null, 30}));
+                p.setObject(3, new String[] {"a b", "c,d", null, "NULL"});
+                p.setArray(4, c.createArrayOf("varchar(10)", new Object[] {"ok", "yes"}));
+                p.setObject(5, new int[][] {{1, 2}, {3, 4}});
+                p.setObject(6, new float[] {1.5f, -2.25f}, Types.ARRAY);
+                p.setArray(7, c.createArrayOf("int2", new Short[] {1, 2}));
+                p.setArray(8, c.createArrayOf("numeric", new BigDecimal[] {new BigDecimal("1.50"), new BigDecimal("2.00")}));
+                p.setObject(9, new UUID[] {u1});
+                p.setObject(10, new byte[][] {{1, 2}, null, {3}});
+                p.setObject(11, new LocalDate[] {LocalDate.of(2026, 12, 13)});
+                p.setObject(12, new boolean[] {true, false});
+                p.executeUpdate();
+
+                // pusty wiersz i NULL-e
+                p.setInt(1, 2);
+                p.setArray(2, c.createArrayOf("integer", new Object[0]));
+                p.setArray(3, null);
+                p.setArray(4, c.createArrayOf("varchar", new Object[0]));
+                p.setArray(5, null);
+                p.setArray(6, null);
+                p.setArray(7, null);
+                p.setArray(8, null);
+                p.setArray(9, null);
+                p.setArray(10, null);
+                p.setArray(11, null);
+                p.setArray(12, null);
+                p.executeUpdate();
+            }
+
+            try (Statement st = c.createStatement(); ResultSet rs = st.executeQuery("SELECT * FROM arr ORDER BY id")) {
+                ResultSetMetaData md = rs.getMetaData();
+                assertEquals(Types.ARRAY, md.getColumnType(2));
+                assertEquals("_int4", md.getColumnTypeName(2));
+                assertEquals("java.sql.Array", md.getColumnClassName(2));
+                assertEquals("_varchar", md.getColumnTypeName(4));
+
+                assertTrue(rs.next());
+                // getObject -> java.sql.Array, getString -> tekst PostgreSQL
+                Object obj = rs.getObject("ints");
+                assertInstanceOf(java.sql.Array.class, obj);
+                java.sql.Array ints = rs.getArray("ints");
+                assertEquals("int4", ints.getBaseTypeName());
+                assertEquals(Types.INTEGER, ints.getBaseType());
+                assertArrayEquals(new Integer[] {10, null, 30}, (Integer[]) ints.getArray());
+                assertArrayEquals(new Integer[] {null, 30}, (Integer[]) ints.getArray(2, 2));
+                assertEquals("{10,NULL,30}", rs.getString("ints"));
+                assertEquals("{10,NULL,30}", ints.toString());
+
+                // getResultSet na java.sql.Array (1-based INDEX + VALUE)
+                try (ResultSet ars = ints.getResultSet(2, 2)) {
+                    assertTrue(ars.next());
+                    assertEquals(2, ars.getInt(1));
+                    assertNull(ars.getObject(2));
+                    assertTrue(ars.wasNull());
+                    assertTrue(ars.next());
+                    assertEquals(3, ars.getInt(1));
+                    assertEquals(30, ars.getInt(2));
+                    assertFalse(ars.next());
+                }
+
+                // cytowanie tekstu, 2D, typy prymitywne i obiektowe
+                assertEquals("{\"a b\",\"c,d\",NULL,\"NULL\"}", rs.getString("tags"));
+                assertArrayEquals(new String[] {"a b", "c,d", null, "NULL"}, rs.getObject("tags", String[].class));
+                assertArrayEquals(new String[] {"ok", "yes"}, (String[]) rs.getArray("varchars").getArray());
+                Integer[][] mat = (Integer[][]) rs.getArray("mat").getArray();
+                assertArrayEquals(new Integer[] {1, 2}, mat[0]);
+                assertArrayEquals(new Integer[] {3, 4}, mat[1]);
+                assertArrayEquals(new int[][] {{1, 2}, {3, 4}}, rs.getObject("mat", int[][].class));
+                assertArrayEquals(new float[] {1.5f, -2.25f}, rs.getObject("reals", float[].class));
+                assertArrayEquals(new Short[] {1, 2}, (Short[]) rs.getArray("smalls").getArray());
+                assertArrayEquals(new BigDecimal[] {new BigDecimal("1.50"), new BigDecimal("2.00")},
+                        (BigDecimal[]) rs.getArray("nums").getArray());
+                assertArrayEquals(new UUID[] {u1}, (UUID[]) rs.getArray("uuids").getArray());
+                byte[][] bins = (byte[][]) rs.getArray("bins").getArray();
+                assertArrayEquals(new byte[] {1, 2}, bins[0]);
+                assertNull(bins[1]);
+                assertArrayEquals(new byte[] {3}, bins[2]);
+                assertArrayEquals(new java.sql.Date[] {java.sql.Date.valueOf(LocalDate.of(2026, 12, 13))},
+                        (java.sql.Date[]) rs.getArray("dates").getArray());
+                assertArrayEquals(new Boolean[] {true, false}, (Boolean[]) rs.getArray("bools").getArray());
+                assertArrayEquals(new boolean[] {true, false}, rs.getObject("bools", boolean[].class));
+
+                // free()
+                ints.free();
+                assertThrows(SQLException.class, ints::getArray);
+
+                // wiersz 2: pusta tablica i NULL
+                assertTrue(rs.next());
+                assertEquals("{}", rs.getString("ints"));
+                assertArrayEquals(new Integer[0], (Integer[]) rs.getArray("ints").getArray());
+                assertNull(rs.getArray("tags"));
+                assertTrue(rs.wasNull());
+            }
+
+            // własne dolne indeksy z SQL oraz parametry w operatorach tablicowych
+            try (PreparedStatement p = c.prepareStatement("SELECT '[0:2]={a,b,c}'::text[], ? && ARRAY[2, 5]")) {
+                p.setObject(1, new int[] {1, 2, 3});
+                try (ResultSet rs = p.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals("[0:2]={a,b,c}", rs.getString(1));
+                    assertArrayEquals(new String[] {"a", "b", "c"}, (String[]) rs.getArray(1).getArray());
+                    assertTrue(rs.getBoolean(2));
+                }
+            }
+
+            // błędy
+            assertEquals("42704", assertThrows(SQLException.class, () -> c.createArrayOf("no_such_type", new Object[0])).getSQLState());
+            assertEquals("2202E", assertThrows(SQLException.class,
+                    () -> c.createArrayOf("int4", new Object[] {new Integer[] {1, 2}, new Integer[] {3}})).getSQLState());
+            try (Statement st = c.createStatement(); ResultSet rs = st.executeQuery("SELECT ARRAY[1, NULL]")) {
+                assertTrue(rs.next());
+                assertEquals("22002", assertThrows(SQLException.class, () -> rs.getObject(1, int[].class)).getSQLState());
+                java.sql.Array a = rs.getArray(1);
+                assertEquals("2202E", assertThrows(SQLException.class, () -> a.getArray(5, 1)).getSQLState());
+            }
+        }
+    }
 }

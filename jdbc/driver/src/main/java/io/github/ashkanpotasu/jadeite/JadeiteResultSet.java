@@ -105,6 +105,20 @@ final class JadeiteResultSet implements ResultSet {
         return new JadeiteResultSet(stmt);
     }
 
+    /** Wynik w pamięci bez kursora natywnego (dla {@link JadeiteArray#getResultSet()}). */
+    static JadeiteResultSet inMemory(Wire.Column[] columns, List<Object[]> data) {
+        JadeiteResultSet rs = new JadeiteResultSet(null, columns);
+        rs.rows.addAll(data);
+        return rs;
+    }
+
+    private JadeiteResultSet(JadeiteStatement stmt, Wire.Column[] columns) {
+        this.stmt = stmt;
+        this.columns = columns;
+        this.fetch = JadeiteStatement.DEFAULT_FETCH;
+        this.maxRows = 0;
+    }
+
     private void readBatch(Wire.Reader r) throws SQLException {
         rows.clear();
         index = -1;
@@ -211,7 +225,9 @@ final class JadeiteResultSet implements ResultSet {
             cleanable = null;
             cursor = 0;
         }
-        stmt.resultClosed(this);
+        if (stmt != null) {
+            stmt.resultClosed(this);
+        }
     }
 
     @Override
@@ -676,8 +692,16 @@ final class JadeiteResultSet implements ResultSet {
                 case Wire.Interval iv -> iv.toPeriod();
                 default -> throw bad("interval", v);
             };
+        } else if (type == Array.class) {
+            out = getArray(i);
         } else if (type == float[].class) {
-            out = Wire.parseVector(Wire.text(v));
+            out = v instanceof JadeiteArray a ? a.toTypedArray(float[].class) : Wire.parseVector(Wire.text(v));
+        } else if (type.isArray()) {
+            if (v instanceof JadeiteArray a) {
+                out = a.toTypedArray(type);
+            } else {
+                throw bad(type.getSimpleName(), v);
+            }
         } else if (type == Object.class) {
             out = getObject(i);
         } else {
@@ -747,7 +771,14 @@ final class JadeiteResultSet implements ResultSet {
 
     @Override
     public Array getArray(int i) throws SQLException {
-        throw JadeiteConnection.unsupported("Arrays");
+        Object v = value(i);
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof JadeiteArray a) {
+            return a;
+        }
+        throw bad("array", v);
     }
 
     @Override

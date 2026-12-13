@@ -98,6 +98,9 @@ databaseChangeLog:
               - column: { name: thumbnail, type: BLOB }
               - column: { name: city, type: VARCHAR(255) }
               - column: { name: street, type: VARCHAR(255) }
+              - column: { name: keywords, type: 'VARCHAR(255) ARRAY' }
+              - column: { name: speakers, type: 'VARCHAR(255) ARRAY' }
+              - column: { name: scores, type: 'INTEGER[]' }
         - sql:
             sql: ALTER TABLE event ADD CONSTRAINT event_kind_check CHECK (kind BETWEEN 0 AND 2)
         - createTable:

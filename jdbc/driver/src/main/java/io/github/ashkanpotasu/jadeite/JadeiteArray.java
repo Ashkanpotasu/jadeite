@@ -1,0 +1,787 @@
+package io.github.ashkanpotasu.jadeite;
+
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.sql.Array;
+import java.sql.Date;
+import java.sql.ResultSet;
+import java.sql.SQLDataException;
+import java.sql.SQLException;
+import java.sql.Time;
+import java.sql.Timestamp;
+import java.sql.Types;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+
+/**
+ * Tablica SQL ({@link Array}) w sterowniku JDBC – zachowanie jak {@code PgArray} w pgjdbc:
+ * wiele wymiarów, elementy {@code null}, własne dolne indeksy z rdzenia, konwersja do tablic Javy
+ * ({@link #getArray()}) i {@link #getResultSet()}.
+ */
+final class JadeiteArray implements Array {
+    private final int elemKind;
+    private final int[] dims;
+    private final int[] lowers;
+    /** Elementy w kolejności wierszowej w wewnętrznych typach {@link Wire}. */
+    private final Object[] items;
+    /** Tekst z rdzenia (dla wyników) albo policzony leniwie (dla tablic utworzonych przez {@code createArrayOf}). */
+    private String text;
+    private boolean freed;
+
+    private JadeiteArray(int elemKind, int[] dims, int[] lowers, Object[] items, String text) {
+        this.elemKind = elemKind;
+        this.dims = dims;
+        this.lowers = lowers;
+        this.items = items;
+        this.text = text;
+    }
+
+    static JadeiteArray fromWire(int elemKind, int[] dims, int[] lowers, Object[] items, String text) {
+        return new JadeiteArray(elemKind, dims, lowers, items, text);
+    }
+
+    /** {@code Connection.createArrayOf(typeName, elements)}. */
+    static JadeiteArray create(String typeName, Object[] elements) throws SQLException {
+        if (typeName == null) {
+            throw new SQLDataException("array element type name must not be null", "22023");
+        }
+        int kind = parseTypeName(typeName);
+        if (elements == null || elements.length == 0) {
+            return new JadeiteArray(kind, new int[0], new int[0], new Object[0], "{}");
+        }
+        List<Integer> shape = new ArrayList<>();
+        List<Object> flat = new ArrayList<>();
+        collect(elements, kind, 0, shape, flat);
+        int[] dims = new int[shape.size()];
+        int[] lowers = new int[shape.size()];
+        for (int i = 0; i < dims.length; i++) {
+            dims[i] = shape.get(i);
+            lowers[i] = 1;
+        }
+        if (flat.isEmpty()) {
+            return new JadeiteArray(kind, new int[0], new int[0], new Object[0], "{}");
+        }
+        return new JadeiteArray(kind, dims, lowers, flat.toArray(), null);
+    }
+
+    /**
+     * Zamienia tablicę Javy (jednowymiarową albo wielowymiarową, obiektową lub prymitywną) na {@link JadeiteArray}.
+     * Dla {@code float[]}: przy {@code allowFloatAsReal = false} (zwykłe {@code setObject}) to nadal wektor pgvector,
+     * a przy {@code true} ({@code setObject(i, f, Types.ARRAY)}) – {@code real[]}.
+     */
+    static JadeiteArray fromJavaArray(Object array, boolean allowFloatAsReal) throws SQLException {
+        Class<?> cls = array.getClass();
+        Class<?> leaf = cls;
+        while (leaf.isArray()) {
+            // byte[] to wartość BYTEA, a nie dodatkowy wymiar tablicy bajtów
+            if (leaf == byte[].class) {
+                break;
+            }
+            leaf = leaf.getComponentType();
+        }
+        if (array instanceof float[] && !allowFloatAsReal) {
+            throw new SQLDataException("float[] is encoded as vector; use createArrayOf(\"float4\", ...) or Types.ARRAY", "22023");
+        }
+        int kind = kindForClass(leaf);
+        if (kind < 0) {
+            throw new SQLDataException("cannot convert " + cls.getName() + " to a SQL array", "22023");
+        }
+        List<Integer> shape = new ArrayList<>();
+        List<Object> flat = new ArrayList<>();
+        collect(array, kind, 0, shape, flat);
+        if (flat.isEmpty()) {
+            return new JadeiteArray(kind, new int[0], new int[0], new Object[0], "{}");
+        }
+        int[] dims = new int[shape.size()];
+        int[] lowers = new int[shape.size()];
+        for (int i = 0; i < dims.length; i++) {
+            dims[i] = shape.get(i);
+            lowers[i] = 1;
+        }
+        return new JadeiteArray(kind, dims, lowers, flat.toArray(), null);
+    }
+
+    private static int kindForClass(Class<?> leaf) {
+        if (leaf == String.class || leaf == Character.class || leaf == char.class) return Wire.TEXT;
+        if (leaf == Integer.class || leaf == int.class) return Wire.INTEGER;
+        if (leaf == Long.class || leaf == long.class) return Wire.BIGINT;
+        if (leaf == Short.class || leaf == short.class || leaf == Byte.class || leaf == byte.class) return Wire.SMALLINT;
+        if (leaf == Boolean.class || leaf == boolean.class) return Wire.BOOLEAN;
+        if (leaf == Double.class || leaf == double.class) return Wire.DOUBLE;
+        if (leaf == Float.class || leaf == float.class) return Wire.REAL;
+        if (leaf == BigDecimal.class || leaf == BigInteger.class) return Wire.NUMERIC;
+        if (leaf == UUID.class) return Wire.UUID_TYPE;
+        if (leaf == byte[].class) return Wire.BYTEA;
+        if (leaf == LocalDate.class || leaf == Date.class) return Wire.DATE;
+        if (leaf == LocalTime.class || leaf == Time.class) return Wire.TIME;
+        if (leaf == LocalDateTime.class || leaf == Timestamp.class) return Wire.TIMESTAMP;
+        if (leaf == OffsetDateTime.class || leaf == Instant.class || leaf == ZonedDateTime.class || leaf == java.util.Date.class) {
+            return Wire.TIMESTAMPTZ;
+        }
+        if (leaf == java.time.Duration.class || leaf == java.time.Period.class) return Wire.INTERVAL;
+        return -1;
+    }
+
+    /** Spłaszcza zagnieżdżoną tablicę Javy, pilnując równych wymiarów na każdym poziomie. */
+    private static void collect(Object arr, int elemKind, int depth, List<Integer> shape, List<Object> flat) throws SQLException {
+        if (depth >= 6) {
+            throw new SQLDataException("number of array dimensions exceeds the maximum allowed (6)", "54000");
+        }
+        int len = java.lang.reflect.Array.getLength(arr);
+        if (shape.size() == depth) {
+            shape.add(len);
+        } else if (shape.get(depth) != len) {
+            throw new SQLDataException("multidimensional arrays must have sub-arrays with matching dimensions", "2202E");
+        }
+        boolean subArrays = isSubArrayLevel(arr, elemKind);
+        for (int i = 0; i < len; i++) {
+            Object el = java.lang.reflect.Array.get(arr, i);
+            if (subArrays) {
+                if (el == null || !el.getClass().isArray() || (elemKind == Wire.BYTEA && el instanceof byte[])) {
+                    throw new SQLDataException("multidimensional arrays must have sub-arrays with matching dimensions", "2202E");
+                }
+                collect(el, elemKind, depth + 1, shape, flat);
+            } else {
+                if (el != null && el.getClass().isArray() && !(elemKind == Wire.BYTEA && el instanceof byte[])) {
+                    throw new SQLDataException("multidimensional arrays must have sub-arrays with matching dimensions", "2202E");
+                }
+                flat.add(coerceElement(el, elemKind));
+            }
+        }
+    }
+
+    private static boolean isSubArrayLevel(Object arr, int elemKind) {
+        Class<?> comp = arr.getClass().getComponentType();
+        if (comp.isArray()) {
+            return !(elemKind == Wire.BYTEA && comp == byte[].class);
+        }
+        if (comp == Object.class) {
+            int len = java.lang.reflect.Array.getLength(arr);
+            for (int i = 0; i < len; i++) {
+                Object el = java.lang.reflect.Array.get(arr, i);
+                if (el != null) {
+                    return el.getClass().isArray() && !(elemKind == Wire.BYTEA && el instanceof byte[]);
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Zamienia element tablicy Javy na wewnętrzną wartość zgodną z {@code elemKind}. */
+    private static Object coerceElement(Object el, int kind) throws SQLException {
+        if (el == null) {
+            return null;
+        }
+        try {
+            return switch (kind) {
+                case Wire.BOOLEAN -> switch (el) {
+                    case Boolean b -> b;
+                    case Number n -> n.doubleValue() != 0;
+                    default -> parseBool(el.toString());
+                };
+                case Wire.SMALLINT -> switch (el) {
+                    case Short s -> s;
+                    case Byte b -> (short) b;
+                    case Number n -> Short.valueOf(numberOf(n).shortValueExact());
+                    default -> Short.valueOf(el.toString().strip());
+                };
+                case Wire.INTEGER -> switch (el) {
+                    case Integer i -> i;
+                    case Short s -> s.intValue();
+                    case Byte b -> b.intValue();
+                    case Number n -> Integer.valueOf(numberOf(n).intValueExact());
+                    default -> Integer.valueOf(el.toString().strip());
+                };
+                case Wire.BIGINT -> switch (el) {
+                    case Long l -> l;
+                    case Integer i -> i.longValue();
+                    case Short s -> s.longValue();
+                    case Byte b -> b.longValue();
+                    case Number n -> Long.valueOf(numberOf(n).longValueExact());
+                    default -> Long.valueOf(el.toString().strip());
+                };
+                case Wire.REAL -> switch (el) {
+                    case Float f -> f;
+                    case Number n -> n.floatValue();
+                    default -> Float.valueOf(el.toString().strip());
+                };
+                case Wire.DOUBLE -> switch (el) {
+                    case Double d -> d;
+                    case Number n -> n.doubleValue();
+                    default -> Double.valueOf(el.toString().strip());
+                };
+                case Wire.NUMERIC -> switch (el) {
+                    case BigDecimal d -> d;
+                    case BigInteger i -> new BigDecimal(i);
+                    case Number n -> numberOf(n);
+                    default -> new BigDecimal(el.toString().strip());
+                };
+                case Wire.TEXT, Wire.VARCHAR, Wire.CHAR, Wire.JSON, Wire.JSONB, Wire.TSVECTOR, Wire.TSQUERY,
+                        Wire.VECTOR, Wire.HALFVEC, Wire.SPARSEVEC, Wire.BIT, Wire.VARBIT ->
+                        el instanceof float[] f && (kind == Wire.VECTOR || kind == Wire.HALFVEC)
+                                ? Wire.vectorText(f) : el.toString();
+                case Wire.BYTEA -> {
+                    if (el instanceof byte[] b) yield b.clone();
+                    throw new SQLDataException("cannot convert " + el.getClass().getName() + " to bytea", "22023");
+                }
+                case Wire.UUID_TYPE -> switch (el) {
+                    case UUID u -> u;
+                    case String s -> UUID.fromString(s.strip());
+                    default -> throw new SQLDataException("cannot convert " + el.getClass().getName() + " to uuid", "22023");
+                };
+                case Wire.DATE -> switch (el) {
+                    case LocalDate d -> d;
+                    case Date d -> d.toLocalDate();
+                    case LocalDateTime t -> t.toLocalDate();
+                    case String s -> LocalDate.parse(s.strip());
+                    default -> throw new SQLDataException("cannot convert " + el.getClass().getName() + " to date", "22023");
+                };
+                case Wire.TIME -> switch (el) {
+                    case LocalTime t -> t;
+                    case Time t -> Instant.ofEpochMilli(t.getTime()).atZone(ZoneId.systemDefault()).toLocalTime();
+                    case String s -> LocalTime.parse(s.strip());
+                    default -> throw new SQLDataException("cannot convert " + el.getClass().getName() + " to time", "22023");
+                };
+                case Wire.TIMESTAMP -> switch (el) {
+                    case LocalDateTime t -> t;
+                    case Timestamp t -> t.toLocalDateTime();
+                    case LocalDate d -> d.atStartOfDay();
+                    case String s -> LocalDateTime.parse(s.strip().replace(' ', 'T'));
+                    default -> throw new SQLDataException("cannot convert " + el.getClass().getName() + " to timestamp", "22023");
+                };
+                case Wire.TIMESTAMPTZ -> switch (el) {
+                    case OffsetDateTime t -> t;
+                    case Instant t -> t.atOffset(ZoneOffset.UTC);
+                    case ZonedDateTime t -> t.toOffsetDateTime();
+                    case Timestamp t -> t.toInstant().atOffset(ZoneOffset.UTC);
+                    case java.util.Date d -> d.toInstant().atOffset(ZoneOffset.UTC);
+                    case LocalDateTime t -> t.atOffset(ZoneOffset.UTC);
+                    case String s -> OffsetDateTime.parse(s.strip().replace(' ', 'T'));
+                    default -> throw new SQLDataException("cannot convert " + el.getClass().getName() + " to timestamptz", "22023");
+                };
+                case Wire.INTERVAL -> switch (el) {
+                    case Wire.Interval iv -> iv;
+                    case java.time.Duration d -> d;
+                    case java.time.Period p -> p;
+                    default -> throw new SQLDataException("cannot convert " + el.getClass().getName() + " to interval", "22023");
+                };
+                default -> throw new SQLDataException("unsupported array element kind " + kind, "22023");
+            };
+        } catch (ArithmeticException | IllegalArgumentException | java.time.format.DateTimeParseException e) {
+            throw new SQLDataException("cannot convert \"" + el + "\" to " + typeName(kind), "22P02", e);
+        }
+    }
+
+    private static boolean parseBool(String s) throws SQLException {
+        return switch (s.strip().toLowerCase(Locale.ROOT)) {
+            case "1", "true", "t", "yes", "y", "on" -> true;
+            case "0", "false", "f", "no", "n", "off" -> false;
+            default -> throw new SQLDataException("invalid input syntax for type boolean: \"" + s + "\"", "22P02");
+        };
+    }
+
+    private static BigDecimal numberOf(Number n) {
+        return switch (n) {
+            case BigDecimal d -> d;
+            case BigInteger i -> new BigDecimal(i);
+            case Double d -> new BigDecimal(Double.toString(d));
+            case Float f -> new BigDecimal(Float.toString(f));
+            default -> BigDecimal.valueOf(n.longValue());
+        };
+    }
+
+    /** Zapisuje wartość tablicową w protokole 11 (Java → Rust). */
+    void writeTo(Wire.Writer w) throws SQLException {
+        checkNotFreed();
+        w.u8(25).u8(elemKind).u8(dims.length);
+        for (int i = 0; i < dims.length; i++) {
+            w.u32(dims[i]).u32(lowers[i]);
+        }
+        for (Object item : items) {
+            writeElement(w, item);
+        }
+    }
+
+    private void writeElement(Wire.Writer w, Object item) throws SQLException {
+        if (item == null) {
+            w.u8(0);
+            return;
+        }
+        switch (elemKind) {
+            case Wire.JSON -> w.u8(14).str(item.toString());
+            case Wire.JSONB -> w.u8(15).str(item.toString());
+            case Wire.CHAR -> w.u8(17).str(item.toString());
+            case Wire.TSVECTOR -> w.u8(19).str(item.toString());
+            case Wire.TSQUERY -> w.u8(20).str(item.toString());
+            case Wire.VECTOR -> w.u8(21).str(item.toString());
+            case Wire.HALFVEC -> w.u8(22).str(item.toString());
+            case Wire.SPARSEVEC -> w.u8(23).str(item.toString());
+            case Wire.BIT, Wire.VARBIT -> w.u8(24).str(item.toString());
+            case Wire.INTERVAL -> {
+                if (item instanceof Wire.Interval iv) {
+                    w.u8(18).u32(iv.months()).u32(iv.days()).i64(iv.micros());
+                } else {
+                    w.value(item);
+                }
+            }
+            default -> w.value(item);
+        }
+    }
+
+    // ---- nazwy i kody typów (zgodne z JadeiteResultSetMetaData i pgjdbc) ----
+
+    static int parseTypeName(String raw) throws SQLException {
+        String s = raw.strip().toLowerCase(Locale.ROOT);
+        while (s.endsWith("[]")) {
+            s = s.substring(0, s.length() - 2).strip();
+        }
+        if (s.endsWith(" array")) {
+            s = s.substring(0, s.length() - 6).strip();
+        }
+        if (s.startsWith("_")) {
+            s = s.substring(1);
+        }
+        // usuń parametry np. varchar(255), numeric(10, 2), timestamp(6) with time zone
+        s = s.replaceAll("\\([^)]*\\)", "").replaceAll("\\s+", " ").strip();
+        return switch (s) {
+            case "bool", "boolean" -> Wire.BOOLEAN;
+            case "int2", "smallint" -> Wire.SMALLINT;
+            case "int4", "int", "integer" -> Wire.INTEGER;
+            case "int8", "bigint" -> Wire.BIGINT;
+            case "float4", "real" -> Wire.REAL;
+            case "float8", "double", "double precision", "float" -> Wire.DOUBLE;
+            case "numeric", "decimal" -> Wire.NUMERIC;
+            case "text" -> Wire.TEXT;
+            case "varchar", "character varying", "nvarchar" -> Wire.VARCHAR;
+            case "bpchar", "char", "character" -> Wire.CHAR;
+            case "bytea", "binary", "varbinary" -> Wire.BYTEA;
+            case "date" -> Wire.DATE;
+            case "time", "time without time zone" -> Wire.TIME;
+            case "timestamp", "timestamp without time zone" -> Wire.TIMESTAMP;
+            case "timestamptz", "timestamp with time zone" -> Wire.TIMESTAMPTZ;
+            case "uuid" -> Wire.UUID_TYPE;
+            case "json" -> Wire.JSON;
+            case "jsonb" -> Wire.JSONB;
+            case "interval", "interval second", "interval year to month", "interval day to second" -> Wire.INTERVAL;
+            case "tsvector" -> Wire.TSVECTOR;
+            case "tsquery" -> Wire.TSQUERY;
+            case "vector" -> Wire.VECTOR;
+            case "halfvec" -> Wire.HALFVEC;
+            case "sparsevec" -> Wire.SPARSEVEC;
+            case "bit" -> Wire.BIT;
+            case "varbit", "bit varying" -> Wire.VARBIT;
+            default -> throw new SQLDataException("Unable to find server array type for provided name " + raw + ".", "42704");
+        };
+    }
+
+    static String typeName(int kind) {
+        return switch (kind) {
+            case Wire.BOOLEAN -> "bool";
+            case Wire.SMALLINT -> "int2";
+            case Wire.INTEGER -> "int4";
+            case Wire.BIGINT -> "int8";
+            case Wire.DOUBLE -> "float8";
+            case Wire.REAL -> "float4";
+            case Wire.TEXT -> "text";
+            case Wire.CHAR -> "bpchar";
+            case Wire.VARCHAR -> "varchar";
+            case Wire.BYTEA -> "bytea";
+            case Wire.NUMERIC -> "numeric";
+            case Wire.DATE -> "date";
+            case Wire.TIME -> "time";
+            case Wire.TIMESTAMP -> "timestamp";
+            case Wire.TIMESTAMPTZ -> "timestamptz";
+            case Wire.UUID_TYPE -> "uuid";
+            case Wire.JSON -> "json";
+            case Wire.JSONB -> "jsonb";
+            case Wire.INTERVAL -> "interval";
+            case Wire.TSVECTOR -> "tsvector";
+            case Wire.TSQUERY -> "tsquery";
+            case Wire.VECTOR -> "vector";
+            case Wire.HALFVEC -> "halfvec";
+            case Wire.SPARSEVEC -> "sparsevec";
+            case Wire.BIT -> "bit";
+            case Wire.VARBIT -> "varbit";
+            default -> "unknown";
+        };
+    }
+
+    static int jdbcType(int kind) {
+        return switch (kind) {
+            case Wire.BOOLEAN -> Types.BOOLEAN;
+            case Wire.SMALLINT -> Types.SMALLINT;
+            case Wire.INTEGER -> Types.INTEGER;
+            case Wire.BIGINT -> Types.BIGINT;
+            case Wire.DOUBLE -> Types.DOUBLE;
+            case Wire.REAL -> Types.REAL;
+            case Wire.TEXT, Wire.VARCHAR -> Types.VARCHAR;
+            case Wire.CHAR -> Types.CHAR;
+            case Wire.BYTEA -> Types.BINARY;
+            case Wire.NUMERIC -> Types.NUMERIC;
+            case Wire.DATE -> Types.DATE;
+            case Wire.TIME -> Types.TIME;
+            case Wire.TIMESTAMP -> Types.TIMESTAMP;
+            case Wire.TIMESTAMPTZ -> Types.TIMESTAMP_WITH_TIMEZONE;
+            case Wire.BIT -> Types.BIT;
+            case Wire.ARRAY -> Types.ARRAY;
+            default -> Types.OTHER;
+        };
+    }
+
+    private static Class<?> elementClass(int kind) {
+        return switch (kind) {
+            case Wire.BOOLEAN -> Boolean.class;
+            case Wire.SMALLINT -> Short.class;
+            case Wire.INTEGER -> Integer.class;
+            case Wire.BIGINT -> Long.class;
+            case Wire.DOUBLE -> Double.class;
+            case Wire.REAL -> Float.class;
+            case Wire.BYTEA -> byte[].class;
+            case Wire.NUMERIC -> BigDecimal.class;
+            case Wire.DATE -> Date.class;
+            case Wire.TIME -> Time.class;
+            case Wire.TIMESTAMP, Wire.TIMESTAMPTZ -> Timestamp.class;
+            case Wire.UUID_TYPE -> UUID.class;
+            default -> String.class;
+        };
+    }
+
+    /** Wartość elementu jak {@code getObject} w pgjdbc (z tym że {@code smallint[]} oddaje {@code Short}). */
+    private static Object jdbcValue(Object v) {
+        return switch (v) {
+            case null -> null;
+            case byte[] b -> b.clone();
+            case LocalDate d -> Date.valueOf(d);
+            case LocalTime t -> new Time(t.atDate(LocalDate.EPOCH).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
+            case LocalDateTime t -> Timestamp.valueOf(t);
+            case OffsetDateTime t -> Timestamp.from(t.toInstant());
+            case Wire.Interval iv -> iv.text();
+            default -> v;
+        };
+    }
+
+    // ---- konwersja na tablicę Javy (getArray / getObject(i, T[].class)) ----
+
+    private Object buildJavaArray(int startSlice, int count) {
+        Class<?> base = elementClass(elemKind);
+        if (dims.length == 0) {
+            return java.lang.reflect.Array.newInstance(base, 0);
+        }
+        int[] sliceDims = dims.clone();
+        sliceDims[0] = count;
+        int stride = items.length / dims[0];
+        int[] cursor = {startSlice * stride};
+        return buildLevel(base, sliceDims, 0, cursor);
+    }
+
+    private Object buildLevel(Class<?> base, int[] shape, int depth, int[] cursor) {
+        if (depth + 1 == shape.length) {
+            Object arr = java.lang.reflect.Array.newInstance(base, shape[depth]);
+            for (int i = 0; i < shape[depth]; i++) {
+                java.lang.reflect.Array.set(arr, i, jdbcValue(items[cursor[0]++]));
+            }
+            return arr;
+        }
+        int[] rest = new int[shape.length - depth];
+        System.arraycopy(shape, depth, rest, 0, rest.length);
+        Object arr = java.lang.reflect.Array.newInstance(base, rest);
+        for (int i = 0; i < shape[depth]; i++) {
+            java.lang.reflect.Array.set(arr, i, buildLevel(base, shape, depth + 1, cursor));
+        }
+        return arr;
+    }
+
+    /** Konwersja dla {@code ResultSet.getObject(i, T[].class)} (także tablice prymitywne i wielowymiarowe). */
+    Object toTypedArray(Class<?> targetType) throws SQLException {
+        checkNotFreed();
+        int targetDepth = 0;
+        Class<?> leaf = targetType;
+        while (leaf.isArray()) {
+            if (leaf == byte[].class && elemKind == Wire.BYTEA) {
+                break;
+            }
+            targetDepth++;
+            leaf = leaf.getComponentType();
+        }
+        if (dims.length == 0) {
+            int[] empty = new int[targetDepth];
+            return java.lang.reflect.Array.newInstance(leaf, empty);
+        }
+        if (dims.length != targetDepth) {
+            throw new SQLDataException("cannot convert " + dims.length + "-D array to " + targetType.getName(), "2202E");
+        }
+        int[] cursor = {0};
+        return buildTypedLevel(leaf, dims, 0, cursor);
+    }
+
+    private Object buildTypedLevel(Class<?> leaf, int[] shape, int depth, int[] cursor) throws SQLException {
+        if (depth + 1 == shape.length) {
+            Object arr = java.lang.reflect.Array.newInstance(leaf, shape[depth]);
+            for (int i = 0; i < shape[depth]; i++) {
+                Object v = items[cursor[0]++];
+                if (v == null) {
+                    if (leaf.isPrimitive()) {
+                        throw new SQLDataException("cannot convert NULL array element to " + leaf.getName(), "22002");
+                    }
+                    java.lang.reflect.Array.set(arr, i, null);
+                } else {
+                    java.lang.reflect.Array.set(arr, i, convertElement(v, leaf));
+                }
+            }
+            return arr;
+        }
+        int[] rest = new int[shape.length - depth];
+        System.arraycopy(shape, depth, rest, 0, rest.length);
+        Object arr = java.lang.reflect.Array.newInstance(leaf, rest);
+        for (int i = 0; i < shape[depth]; i++) {
+            java.lang.reflect.Array.set(arr, i, buildTypedLevel(leaf, shape, depth + 1, cursor));
+        }
+        return arr;
+    }
+
+    private static Object convertElement(Object v, Class<?> leaf) throws SQLException {
+        if (leaf == Object.class) return jdbcValue(v);
+        if (leaf == String.class) return Wire.text(v);
+        if (leaf == int.class || leaf == Integer.class) return toNumber(v, leaf).intValueExact();
+        if (leaf == long.class || leaf == Long.class) return toNumber(v, leaf).longValueExact();
+        if (leaf == short.class || leaf == Short.class) return toNumber(v, leaf).shortValueExact();
+        if (leaf == byte.class || leaf == Byte.class) return toNumber(v, leaf).byteValueExact();
+        if (leaf == float.class || leaf == Float.class) return toNumber(v, leaf).floatValue();
+        if (leaf == double.class || leaf == Double.class) return toNumber(v, leaf).doubleValue();
+        if (leaf == BigDecimal.class) return toNumber(v, leaf);
+        if (leaf == BigInteger.class) return toNumber(v, leaf).toBigInteger();
+        if (leaf == boolean.class || leaf == Boolean.class) {
+            if (v instanceof Boolean b) return b;
+            return parseBool(Wire.text(v));
+        }
+        if (leaf == UUID.class && v instanceof UUID u) return u;
+        if (leaf == byte[].class && v instanceof byte[] b) return b.clone();
+        if (leaf == LocalDate.class && v instanceof LocalDate d) return d;
+        if (leaf == Date.class && v instanceof LocalDate d) return Date.valueOf(d);
+        if (leaf == LocalTime.class && v instanceof LocalTime t) return t;
+        if (leaf == Time.class && v instanceof LocalTime t) return jdbcValue(t);
+        if (leaf == LocalDateTime.class && v instanceof LocalDateTime t) return t;
+        if (leaf == Timestamp.class && (v instanceof LocalDateTime || v instanceof OffsetDateTime)) return jdbcValue(v);
+        if (leaf == OffsetDateTime.class && v instanceof OffsetDateTime t) return t;
+        if (leaf == Instant.class && v instanceof OffsetDateTime t) return t.toInstant();
+        if (leaf == java.time.Duration.class && v instanceof Wire.Interval iv) return iv.toDuration();
+        if (leaf == java.time.Period.class && v instanceof Wire.Interval iv) return iv.toPeriod();
+        Object jv = jdbcValue(v);
+        if (leaf.isInstance(jv)) {
+            return jv;
+        }
+        throw new SQLDataException("cannot convert array element " + v.getClass().getName() + " to " + leaf.getName(), "22003");
+    }
+
+    private static BigDecimal toNumber(Object v, Class<?> target) throws SQLException {
+        try {
+            if (v instanceof Number n) return numberOf(n);
+            if (v instanceof String s) return new BigDecimal(s.strip());
+        } catch (NumberFormatException e) {
+            throw new SQLDataException("cannot convert \"" + v + "\" to " + target.getName(), "22003", e);
+        }
+        throw new SQLDataException("cannot convert " + v.getClass().getName() + " to " + target.getName(), "22003");
+    }
+
+    // ---- metody java.sql.Array ----
+
+    private void checkNotFreed() throws SQLException {
+        if (freed) {
+            throw new SQLException("This Array has been freed.", "HY010");
+        }
+    }
+
+    private int sliceRange(long index, int count) throws SQLException {
+        checkNotFreed();
+        int len = dims.length == 0 ? 0 : dims[0];
+        if (count < 0) {
+            throw new SQLDataException("array slice count must not be negative: " + count, "2202E");
+        }
+        if (index < 1 || (count > 0 && index - 1 + count > len) || (count == 0 && index > len + 1)) {
+            throw new SQLDataException("array slice out of bounds: index=" + index + ", count=" + count + ", length=" + len, "2202E");
+        }
+        return (int) (index - 1);
+    }
+
+    @Override
+    public String getBaseTypeName() throws SQLException {
+        checkNotFreed();
+        return typeName(elemKind);
+    }
+
+    @Override
+    public int getBaseType() throws SQLException {
+        checkNotFreed();
+        return jdbcType(elemKind);
+    }
+
+    @Override
+    public Object getArray() throws SQLException {
+        checkNotFreed();
+        return buildJavaArray(0, dims.length == 0 ? 0 : dims[0]);
+    }
+
+    @Override
+    public Object getArray(Map<String, Class<?>> map) throws SQLException {
+        if (map != null && !map.isEmpty()) {
+            throw JadeiteConnection.unsupported("Type maps");
+        }
+        return getArray();
+    }
+
+    @Override
+    public Object getArray(long index, int count) throws SQLException {
+        int start = sliceRange(index, count);
+        return buildJavaArray(start, count);
+    }
+
+    @Override
+    public Object getArray(long index, int count, Map<String, Class<?>> map) throws SQLException {
+        if (map != null && !map.isEmpty()) {
+            throw JadeiteConnection.unsupported("Type maps");
+        }
+        return getArray(index, count);
+    }
+
+    @Override
+    public ResultSet getResultSet() throws SQLException {
+        checkNotFreed();
+        return buildResultSet(0, dims.length == 0 ? 0 : dims[0]);
+    }
+
+    @Override
+    public ResultSet getResultSet(Map<String, Class<?>> map) throws SQLException {
+        if (map != null && !map.isEmpty()) {
+            throw JadeiteConnection.unsupported("Type maps");
+        }
+        return getResultSet();
+    }
+
+    @Override
+    public ResultSet getResultSet(long index, int count) throws SQLException {
+        int start = sliceRange(index, count);
+        return buildResultSet(start, count);
+    }
+
+    @Override
+    public ResultSet getResultSet(long index, int count, Map<String, Class<?>> map) throws SQLException {
+        if (map != null && !map.isEmpty()) {
+            throw JadeiteConnection.unsupported("Type maps");
+        }
+        return getResultSet(index, count);
+    }
+
+    private ResultSet buildResultSet(int startSlice, int count) {
+        Wire.Column elemCol = new Wire.Column("", elemKind, 0, -1, -1);
+        Wire.Column valCol = dims.length > 1
+                ? new Wire.Column("VALUE", Wire.ARRAY, 0, -1, -1, elemCol)
+                : new Wire.Column("VALUE", elemKind, 0, -1, -1);
+        Wire.Column[] cols = {new Wire.Column("INDEX", Wire.INTEGER, 0, -1, -1), valCol};
+        List<Object[]> rows = new ArrayList<>(count);
+        if (dims.length == 1) {
+            for (int i = 0; i < count; i++) {
+                rows.add(new Object[] {startSlice + i + 1, items[startSlice + i]});
+            }
+        } else if (dims.length > 1) {
+            int stride = items.length / dims[0];
+            int[] subDims = new int[dims.length - 1];
+            int[] subLowers = new int[lowers.length - 1];
+            System.arraycopy(dims, 1, subDims, 0, subDims.length);
+            System.arraycopy(lowers, 1, subLowers, 0, subLowers.length);
+            for (int i = 0; i < count; i++) {
+                Object[] subItems = new Object[stride];
+                System.arraycopy(items, (startSlice + i) * stride, subItems, 0, stride);
+                rows.add(new Object[] {startSlice + i + 1, new JadeiteArray(elemKind, subDims, subLowers, subItems, null)});
+            }
+        }
+        return JadeiteResultSet.inMemory(cols, rows);
+    }
+
+    @Override
+    public void free() {
+        freed = true;
+    }
+
+    @Override
+    public String toString() {
+        if (text != null) {
+            return text;
+        }
+        if (dims.length == 0) {
+            return "{}";
+        }
+        StringBuilder sb = new StringBuilder();
+        boolean customLower = false;
+        for (int l : lowers) {
+            if (l != 1) {
+                customLower = true;
+                break;
+            }
+        }
+        if (customLower) {
+            for (int i = 0; i < dims.length; i++) {
+                sb.append('[').append(lowers[i]).append(':').append((long) lowers[i] + dims[i] - 1).append(']');
+            }
+            sb.append('=');
+        }
+        int[] cursor = {0};
+        formatLevel(sb, 0, cursor);
+        text = sb.toString();
+        return text;
+    }
+
+    private void formatLevel(StringBuilder sb, int depth, int[] cursor) {
+        sb.append('{');
+        for (int i = 0; i < dims[depth]; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            if (depth + 1 < dims.length) {
+                formatLevel(sb, depth + 1, cursor);
+                continue;
+            }
+            Object v = items[cursor[0]++];
+            if (v == null) {
+                sb.append("NULL");
+                continue;
+            }
+            String s = Wire.text(v);
+            boolean quote = s.isEmpty() || s.equalsIgnoreCase("null") || needsQuoting(s);
+            if (!quote) {
+                sb.append(s);
+            } else {
+                sb.append('"');
+                for (int k = 0; k < s.length(); k++) {
+                    char c = s.charAt(k);
+                    if (c == '"' || c == '\\') {
+                        sb.append('\\');
+                    }
+                    sb.append(c);
+                }
+                sb.append('"');
+            }
+        }
+        sb.append('}');
+    }
+
+    private static boolean needsQuoting(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '"' || c == '\\' || c == '{' || c == '}' || c == ',' || Character.isWhitespace(c)) {
+                return true;
+            }
+        }
+        return false;
+    }
+}

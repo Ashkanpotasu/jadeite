@@ -42,10 +42,15 @@ final class Wire {
     // rodzaje kolumn (typy SQL) – kolejność jak w ffi/src/wire.rs
     static final int BOOLEAN = 0, SMALLINT = 1, INTEGER = 2, BIGINT = 3, DOUBLE = 4, TEXT = 5, VARCHAR = 6, BYTEA = 7,
             NUMERIC = 8, DATE = 9, TIME = 10, TIMESTAMP = 11, TIMESTAMPTZ = 12, UUID_TYPE = 13, JSON = 14, JSONB = 15, REAL = 16,
-            CHAR = 17, INTERVAL = 18, TSVECTOR = 19, TSQUERY = 20, VECTOR = 21, HALFVEC = 22, SPARSEVEC = 23, BIT = 24, VARBIT = 25;
+            CHAR = 17, INTERVAL = 18, TSVECTOR = 19, TSQUERY = 20, VECTOR = 21, HALFVEC = 22, SPARSEVEC = 23, BIT = 24, VARBIT = 25,
+            ARRAY = 26;
 
-    /** Kolumna wyniku. {@code length} – limit VARCHAR i CHAR, wymiar wektora, długość ciągu bitów (0 = brak), {@code precision}/{@code scale} – NUMERIC (-1 = brak), czasy: cyfry ułamka. */
-    record Column(String name, int kind, int length, int precision, int scale) {}
+    /** Kolumna wyniku. {@code length} – limit VARCHAR i CHAR, wymiar wektora, długość ciągu bitów (0 = brak), {@code precision}/{@code scale} – NUMERIC (-1 = brak), czasy: cyfry ułamka; dla {@code ARRAY} {@code element} opisuje typ elementów. */
+    record Column(String name, int kind, int length, int precision, int scale, Column element) {
+        Column(String name, int kind, int length, int precision, int scale) {
+            this(name, kind, length, precision, scale, null);
+        }
+    }
 
     /**
      * Wartość {@code interval}: części jak w PostgreSQL (miesiące, dni i mikrosekundy osobno) i tekst policzony przez rdzeń.
@@ -184,8 +189,15 @@ final class Wire {
                 // Duration jak w Hibernate dla PostgreSQL: same sekundy, bez zamiany na dni ('36:00:00', nie '1 day 12:00:00')
                 case Duration d -> u8(18).u32(0).u32(0).u64(durationMicros(d));
                 case Period p -> u8(18).u32(periodMonths(p)).u32(p.getDays()).u64(0);
+                case JadeiteArray a -> a.writeTo(this);
                 case OffsetTime _ -> throw new SQLFeatureNotSupportedException("time with time zone is not supported", "0A000");
-                default -> throw new SQLDataException("cannot convert " + o.getClass().getName() + " to a SQL value", "22023");
+                default -> {
+                    if (o.getClass().isArray()) {
+                        JadeiteArray.fromJavaArray(o, false).writeTo(this);
+                    } else {
+                        throw new SQLDataException("cannot convert " + o.getClass().getName() + " to a SQL value", "22023");
+                    }
+                }
             }
             return this;
         }
@@ -269,7 +281,10 @@ final class Wire {
         }
 
         Column readColumn() {
-            String name = readString();
+            return readType(readString());
+        }
+
+        private Column readType(String name) {
             int kind = readByte();
             return switch (kind) {
                 case VARCHAR, CHAR, VECTOR, HALFVEC, SPARSEVEC, BIT, VARBIT -> new Column(name, kind, b.getInt(), -1, -1);
@@ -283,6 +298,7 @@ final class Wire {
                     readString(); // pola („day to second”) – na razie niepotrzebne po stronie Javy
                     yield new Column(name, kind, 0, -1, p == 0xff ? -1 : p);
                 }
+                case ARRAY -> new Column(name, ARRAY, 0, -1, -1, readType(""));
                 default -> new Column(name, kind, 0, -1, -1);
             };
         }
@@ -318,8 +334,28 @@ final class Wire {
                 case 16 -> b.getFloat();
                 case 17 -> readString(); // char(n): ze spacjami dopełnienia, jak w sterowniku PostgreSQL
                 case 18 -> new Interval(b.getInt(), b.getInt(), b.getLong(), readString());
+                case 25 -> readArray();
                 default -> throw new IllegalStateException("unknown value type from the native library");
             };
+        }
+
+        private JadeiteArray readArray() {
+            int elemKind = readByte();
+            int ndims = readByte();
+            int[] dims = new int[ndims];
+            int[] lowers = new int[ndims];
+            int total = ndims == 0 ? 0 : 1;
+            for (int d = 0; d < ndims; d++) {
+                dims[d] = b.getInt();
+                lowers[d] = b.getInt();
+                total *= dims[d];
+            }
+            Object[] items = new Object[total];
+            for (int i = 0; i < total; i++) {
+                items[i] = readValue();
+            }
+            String text = readString();
+            return JadeiteArray.fromWire(elemKind, dims, lowers, items, text);
         }
 
         /** Błąd: {@code [SQLState 5 B][treść][szczegóły][podpowiedź][pozycja i32]} jako wyjątek z podklasą wg klasy SQLState. */

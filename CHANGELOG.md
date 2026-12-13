@@ -38,7 +38,13 @@ Focus: arrays, as in PostgreSQL.
       expressions, and casts `vector::real[]` / `halfvec::real[]` and numeric arrays to vectors on assignment.
     - `information_schema.columns` reports `ARRAY` and `udt_name` like `_int4`.
     - In the Rust API, `Value::Array` holds an `Array` (element type, dimensions, elements).
-    - Over JDBC, arrays are still sent as text in this version.
+    - **JDBC arrays**, matching pgjdbc (wire protocol 11): `Connection.createArrayOf`, `PreparedStatement.setArray`,
+      `PreparedStatement.setObject` with Java arrays (1-D and multi-dimensional; `float[]` remains `vector` unless
+      passed with `Types.ARRAY`), `ResultSet.getArray`, `ResultSet.getObject` returning `java.sql.Array`,
+      `ResultSet.getObject(col, T[].class)`, `Array.getArray` (with slices) and `Array.getResultSet`,
+      `ResultSetMetaData` (`Types.ARRAY`, `_int4`, `_text`, …) and `DatabaseMetaData.getColumns`/`getTypeInfo`.
+    - Hibernate array columns (`String[]`, `List<String>`, `int[]`…) and HQL array functions (`array_length`,
+      `array_position`, `array_contains`) work out of the box with Flyway, Liquibase and Hibernate DDL.
 - The file format is now version 19. Files from versions 3–18 open without conversion.
 
 ## [0.2.0] – 2026-12-11

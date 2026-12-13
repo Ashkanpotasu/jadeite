@@ -33,11 +33,13 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
 
     /** Kod {@code java.sql.Types} dla kolumny z nazwą typu {@code udt} (zgodny z {@link JadeiteResultSetMetaData}). */
     private static String jdbcType(String udt) {
-        return "CASE " + udt + " WHEN 'bool' THEN 16 WHEN 'int2' THEN 5 WHEN 'int4' THEN 4 WHEN 'int8' THEN -5"
-                + " WHEN 'float8' THEN 8 WHEN 'float4' THEN 7 WHEN 'text' THEN 12 WHEN 'varchar' THEN 12 WHEN 'bpchar' THEN 1"
-                + " WHEN 'bytea' THEN -2 WHEN 'bit' THEN -7"
-                + " WHEN 'numeric' THEN 2 WHEN 'date' THEN 91 WHEN 'time' THEN 92 WHEN 'timestamp' THEN 93"
-                + " WHEN 'timestamptz' THEN 2014 ELSE 1111 END";
+        return "CASE WHEN left(" + udt + ", 1) = '_' THEN 2003"
+                + " WHEN " + udt + " = 'bool' THEN 16 WHEN " + udt + " = 'int2' THEN 5 WHEN " + udt + " = 'int4' THEN 4"
+                + " WHEN " + udt + " = 'int8' THEN -5 WHEN " + udt + " = 'float8' THEN 8 WHEN " + udt + " = 'float4' THEN 7"
+                + " WHEN " + udt + " IN ('text', 'varchar') THEN 12 WHEN " + udt + " = 'bpchar' THEN 1"
+                + " WHEN " + udt + " = 'bytea' THEN -2 WHEN " + udt + " = 'bit' THEN -7"
+                + " WHEN " + udt + " = 'numeric' THEN 2 WHEN " + udt + " = 'date' THEN 91 WHEN " + udt + " = 'time' THEN 92"
+                + " WHEN " + udt + " = 'timestamp' THEN 93 WHEN " + udt + " = 'timestamptz' THEN 2014 ELSE 1111 END";
     }
 
     /** Część wspólna wyniku: od {@code FROM} kolumny {@code c} z {@code information_schema.columns}. */
@@ -328,6 +330,25 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             {"vector", "1111", "16000", "'", "'", "dimensions", "f", "t", "0", "0"},
             {"halfvec", "1111", "16000", "'", "'", "dimensions", "f", "t", "0", "0"},
             {"sparsevec", "1111", "1000000000", "'", "'", "dimensions", "f", "t", "0", "0"},
+            {"_bool", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"_int2", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"_int4", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"_int8", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"_float4", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"_float8", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"_numeric", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"_text", "2003", "2147483647", "'", "'", null, "t", "t", "0", "0"},
+            {"_varchar", "2003", "2147483647", "'", "'", null, "t", "t", "0", "0"},
+            {"_bpchar", "2003", "2147483647", "'", "'", null, "t", "t", "0", "0"},
+            {"_bytea", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"_date", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"_time", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"_timestamp", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"_timestamptz", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"_uuid", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"_json", "2003", "2147483647", "'", "'", null, "t", "t", "0", "0"},
+            {"_jsonb", "2003", "2147483647", "'", "'", null, "t", "t", "0", "0"},
+            {"_interval", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
         };
         StringJoiner values = new StringJoiner(", ");
         List<String> params = new ArrayList<>();

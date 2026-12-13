@@ -301,9 +301,11 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
             case Time t -> setTime(i, t);
             case Timestamp t -> setTimestamp(i, t);
             case byte[] b -> setBytes(i, b);
+            case Array a -> setArray(i, a);
             default -> {
-                new Wire.Writer().value(x); // nieobsługiwany typ – błąd już teraz, nie przy wykonaniu
-                set(i, x);
+                Object v = x.getClass().isArray() && !(x instanceof float[]) ? JadeiteArray.fromJavaArray(x, false) : x;
+                new Wire.Writer().value(v); // nieobsługiwany typ – błąd już teraz, nie przy wykonaniu
+                set(i, v);
             }
         }
     }
@@ -350,6 +352,7 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
                 case Types.TIME -> x instanceof String s ? LocalTime.parse(s.strip()) : x;
                 case Types.TIMESTAMP -> x instanceof String s ? LocalDateTime.parse(s.strip().replace(' ', 'T')) : x;
                 case Types.TIMESTAMP_WITH_TIMEZONE -> x instanceof String s ? OffsetDateTime.parse(s.strip().replace(' ', 'T')) : x;
+                case Types.ARRAY -> x instanceof Array ? x : (x.getClass().isArray() ? JadeiteArray.fromJavaArray(x, true) : x);
                 default -> x;
             };
         } catch (ArithmeticException | NumberFormatException | java.time.format.DateTimeParseException e) {
@@ -512,7 +515,29 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
 
     @Override
     public void setArray(int i, Array x) throws SQLException {
-        throw JadeiteConnection.unsupported("Arrays");
+        if (x == null) {
+            set(i, null);
+            return;
+        }
+        if (x instanceof JadeiteArray a) {
+            set(i, a);
+            return;
+        }
+        Object raw = x.getArray();
+        Object[] elements = raw instanceof Object[] o ? o : toObjectArray(raw);
+        set(i, JadeiteArray.create(x.getBaseTypeName(), elements));
+    }
+
+    private static Object[] toObjectArray(Object raw) {
+        if (raw == null) {
+            return null;
+        }
+        int len = java.lang.reflect.Array.getLength(raw);
+        Object[] out = new Object[len];
+        for (int k = 0; k < len; k++) {
+            out[k] = java.lang.reflect.Array.get(raw, k);
+        }
+        return out;
     }
 
     @Override

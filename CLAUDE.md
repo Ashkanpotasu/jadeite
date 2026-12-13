@@ -19,7 +19,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią obu.
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść. Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan: brak przerwanej pracy (kroki 1, 2a i 2b tablic gotowe; `array.expected` z PostgreSQL 19 w repozytorium i wszystkie 786 wyrażeń testu zgodności przechodzą).
+Stan: brak przerwanej pracy (kroki 1, 2a, 2b i 3 tablic gotowe; `array.expected` z PostgreSQL 19 w repozytorium i wszystkie testy Rust + JDBC + Spring Boot przechodzą).
 
 ## Cel
 
@@ -226,8 +226,11 @@ czas i awarie – jak TigerBeetle).
    `concat_ws`, `json(b)_build_array/object`, `json(b)_extract_path(_text)`); ✅ krok 2b – integracja z JSON (`to_jsonb`/`to_json`
    tablic, ścieżki i listy kluczy z dowolnego `text[]` także w GIN `?|`/`?&`, `jsonb - text[]`), pełnym tekstem (`tsvector_to_array`,
    `array_to_tsvector`, `ts_delete`/`setweight`/`ts_filter`/`ts_rank` z tablicą) i wektorami (`vector::real[]`, `halfvec::real[]`,
-   tablica liczb → wektor także przy przypisaniu). Następny: krok 3 (JDBC `java.sql.Array`, nowy protokół, Hibernate/Flyway/Liquibase).
-   Tablice w JDBC idą na razie jako tekst (wire bez zmian – krok 3).
+   tablica liczb → wektor także przy przypisaniu); ✅ krok 3 – JDBC `java.sql.Array` (`JadeiteArray`, `createArrayOf`, `setArray`,
+   `getArray`, `setObject`/`getObject` z tablicami Javy, `getResultSet`, protokół 11 w `ffi/src/wire.rs` i `Wire.java`),
+   `ResultSetMetaData`/`DatabaseMetaData` (`Types.ARRAY`, `_int4`, `_varchar`…), Hibernate (`String[]`, `List<String>`, `int[]`
+   + zapytania HQL `array_length`/`array_position`/`array_contains`) z testem w Spring Boot na Flyway, Liquibase i Hibernate DDL.
+   Następny: krok 4 (GIN `array_ops` dla `@>`, `<@`, `&&`, `=`).
 
 ## Stan obecny (fazy 1–8, 9a–9e; wydania 0.1.0 i 0.2.0 w Maven Central)
 
@@ -292,12 +295,12 @@ czas i awarie – jak TigerBeetle).
 | `tests/differential.rs`, `tests/corruption.rs` | Testy losowe bez wzorca z zewnątrz (audyt, grudzień 2026): te same zapytania na tabeli z indeksami i bez nich (każdy sposób dostępu musi dać to co pełny skan; też po zmianach danych i z pamięci planów), zapis przez widoki z `CHECK OPTION` wobec modelu reguł PostgreSQL; strony uszkodzone z poprawną sumą kontrolną – nigdy panika, przepełnienie stosu ani pętla. Rundy i ziarno: `JADEITE_DIFF_ROUNDS`/`JADEITE_DIFF_SEED`, `JADEITE_CORRUPT_ROUNDS`/`JADEITE_CORRUPT_SEED` (dłuższe przebiegi przy zmianach planera lub formatu) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
-| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`), 8 = baza w pamięci (`mem:` w ścieżce, klucz `keepAlive`), 9 = podpowiedź (`hint`) w błędach, 10 = flagi `jd_execute` (bit 1 = zapytanie `DatabaseMetaData`: widoki zmaterializowane w `information_schema`) |
+| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`), 8 = baza w pamięci (`mem:` w ścieżce, klucz `keepAlive`), 9 = podpowiedź (`hint`) w błędach, 10 = flagi `jd_execute` (bit 1 = zapytanie `DatabaseMetaData`: widoki zmaterializowane w `information_schema`), 11 = tablice (`Value::Array` tag 25, kolumna `ARRAY` tag 26) |
 | `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie, własna sesja (`SET`, blok ustawień na transakcję JDBC); rejestr otwartych baz (jedno `Db` na plik albo nazwę `mem:` w procesie) |
 | `ffi/src/wire.rs` | Format wymiany z Javą: wartości, typy kolumn, błędy, ustawienia (to samo w `Wire.java`) |
 | `jdbc/…/Native.java` | Ładowanie biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`), wywołania FFM, kontrola wersji protokołu |
 | `jdbc/…/Wire.java`, `SqlText.java` | Kodowanie parametrów i wartości, tekst jak w PostgreSQL (`getString`), wyjątki wg SQLState; `?` → `$n` (z pominięciem napisów i komentarzy, `??` = `?`) |
-| `jdbc/…/Jadeite{Driver,Connection,Statement,PreparedStatement,ResultSet,ResultSetMetaData}.java` | Implementacja JDBC; publiczne tylko `JadeiteDriver` (też `restore`, `pruneArchive`), `JadeiteConnection` (kopia, hasło, checkpoint, `lastCommit`) oraz `RestoreTarget` i `RestoreResult` |
+| `jdbc/…/Jadeite{Driver,Connection,Statement,PreparedStatement,ResultSet,ResultSetMetaData,Array}.java` | Implementacja JDBC; publiczne tylko `JadeiteDriver` (też `restore`, `pruneArchive`), `JadeiteConnection` (kopia, hasło, checkpoint, `lastCommit`) oraz `RestoreTarget` i `RestoreResult` |
 | `jdbc/…/JadeiteDatabaseMetaData.java` | `DatabaseMetaData`: zapytania SQL do `information_schema` z kolumnami wg JDBC, nazwy typów jak `udt_name` w PostgreSQL; `getIndexInfo` z `jd_indexes` podanego jako `VALUES` |
 | `jdbc/…/hibernate/JadeiteDialect{,Resolver}.java` | Dialekt Hibernate (`PostgreSQLDialect` 16 z poprawkami) i jego wykrywanie (`META-INF/services`) |
 | `jdbc/…/flyway/Jadeite{DatabaseType,Database,Connection,Schema,Table,Parser}.java` | Wtyczka Flyway (`META-INF/services/org.flywaydb.core.extensibility.Plugin`), wzorowana na SQLite |
@@ -937,7 +940,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   JVM) – pgjdbc wysyła go bez typu i serwer dopasowuje do kolumny; lokalny `./mvnw package` wkłada do JAR-a tylko bibliotekę bieżącego
   systemu (komplet składa CI); nazwy kluczy obcych łączone bez tabeli; `getIndexInfo`: `CARDINALITY`/`PAGES` = 0.
 - Liquibase: brak procedur i wyzwalaczy (w rdzeniu); `diff`/`generateChangelog` nietestowane.
-- Hibernate (znalezione testem 9b): rdzeń nie ma jeszcze tablic; `SET` tylko dla parametrów `hnsw.*` (8d2a).
+- Hibernate (znalezione testem 9b): `SET` tylko dla parametrów `hnsw.*` (8d2a).
 - `INTERVAL`: brak nieskończoności (`infinity`), wyjścia w stylu SQL-standard / ISO i `IntervalStyle`, wejścia ISO w postaci
   `P0001-02-03T04:05:06`, zapisu `interval(p) '...'` (precyzja przed literałem), operatora `date + time`.
 - `real` i `char(n)`: brak `national character` i `char varying` pod nazwą `nchar varying`; wynik działań na `real` liczony w f64
@@ -949,7 +952,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `sqrt`/`exp`/`ln`/`log`/`power` dla `numeric` (`0A000` z podpowiedzią rzutowania na `double precision`), `log(b, x)`, `width_bucket`;
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
 - Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`, `LATERAL (SELECT ...)`.
-- Tablice (po kroku 2b): brak `java.sql.Array` w JDBC (krok 3, dziś tekst) i GIN `array_ops` (krok 4);
+- Tablice (po kroku 3): brak GIN `array_ops` (krok 4);
   brak pliku testowego formatu 19 (`tests/data/`) – dopisać przy wydaniu 0.3.0, gdy format będzie ostateczny.
 - GIN: tylko jedna część (wielokolumnowy → `0A000`), bez `fastupdate`, parametrów klas operatorów i `gin_pending_list_limit`; `OR` między
   osobnymi członami WHERE nie używa indeksu (`v @@ 'a' OR v @@ 'b'`; `v @@ 'a | b'` – tak); `j <@ stała` bez indeksu (jak w PostgreSQL);

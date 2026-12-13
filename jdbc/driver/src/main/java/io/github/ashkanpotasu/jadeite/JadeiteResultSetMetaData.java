@@ -52,41 +52,18 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.TIMESTAMP -> Types.TIMESTAMP;
             case Wire.TIMESTAMPTZ -> Types.TIMESTAMP_WITH_TIMEZONE;
             case Wire.BIT -> Types.BIT; // jak sterownik PostgreSQL
+            case Wire.ARRAY -> Types.ARRAY;
             default -> Types.OTHER; // uuid, json, jsonb, interval, tsvector, tsquery, wektory, bit varying
         };
     }
 
     @Override
     public String getColumnTypeName(int i) throws SQLException {
-        return switch (column(i).kind()) {
-            case Wire.BOOLEAN -> "bool";
-            case Wire.SMALLINT -> "int2";
-            case Wire.INTEGER -> "int4";
-            case Wire.BIGINT -> "int8";
-            case Wire.DOUBLE -> "float8";
-            case Wire.REAL -> "float4";
-            case Wire.TEXT -> "text";
-            case Wire.CHAR -> "bpchar";
-            case Wire.VARCHAR -> "varchar";
-            case Wire.BYTEA -> "bytea";
-            case Wire.NUMERIC -> "numeric";
-            case Wire.DATE -> "date";
-            case Wire.TIME -> "time";
-            case Wire.TIMESTAMP -> "timestamp";
-            case Wire.TIMESTAMPTZ -> "timestamptz";
-            case Wire.UUID_TYPE -> "uuid";
-            case Wire.JSON -> "json";
-            case Wire.JSONB -> "jsonb";
-            case Wire.INTERVAL -> "interval";
-            case Wire.TSVECTOR -> "tsvector";
-            case Wire.TSQUERY -> "tsquery";
-            case Wire.VECTOR -> "vector";
-            case Wire.HALFVEC -> "halfvec";
-            case Wire.SPARSEVEC -> "sparsevec";
-            case Wire.BIT -> "bit";
-            case Wire.VARBIT -> "varbit";
-            default -> "unknown";
-        };
+        Wire.Column c = column(i);
+        if (c.kind() == Wire.ARRAY) {
+            return "_" + (c.element() == null ? "unknown" : JadeiteArray.typeName(c.element().kind()));
+        }
+        return JadeiteArray.typeName(c.kind());
     }
 
     @Override
@@ -103,6 +80,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.TIME -> "java.sql.Time";
             case Wire.TIMESTAMP, Wire.TIMESTAMPTZ -> "java.sql.Timestamp";
             case Wire.UUID_TYPE -> "java.util.UUID";
+            case Wire.ARRAY -> "java.sql.Array";
             default -> "java.lang.String";
         };
     }

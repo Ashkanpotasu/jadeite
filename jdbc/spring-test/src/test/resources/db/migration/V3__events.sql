@@ -16,7 +16,10 @@ CREATE TABLE event (
     poster      BYTEA,
     thumbnail   BYTEA,
     city        VARCHAR(255),
-    street      VARCHAR(255)
+    street      VARCHAR(255),
+    keywords    VARCHAR(255)[],
+    speakers    VARCHAR(255)[],
+    scores      INTEGER[]
 );
 
 CREATE TABLE event_label (

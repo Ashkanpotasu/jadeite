@@ -54,6 +54,8 @@ SELECT tag FROM post, unnest(post.tags) tag;
 - Works with JSON (`to_jsonb(array)`, `jsonb - text[]`, paths and key lists from `text[]`), full-text search
   (`tsvector_to_array`, `array_to_tsvector`, `ts_delete`, `setweight`, `ts_filter`, `ts_rank`) and vectors
   (`vector::real[]`, `halfvec::real[]`, numeric arrays to vectors).
+- Full JDBC support (`createArrayOf`, `setArray`, `getArray`, `setObject`/`getObject` with Java arrays) and Hibernate
+  array mappings (`List<String>`, `String[]`, `int[]`) with Flyway and Liquibase.
 
 ### Functions
 

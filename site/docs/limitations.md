@@ -6,8 +6,7 @@ supported); Jadeite never silently does something different.
 ## SQL
 
 - **Not yet supported:**
-    - JDBC `java.sql.Array` and GIN indexes on arrays (planned for the next 0.3.0 steps). Over JDBC, arrays are
-      sent as text for now.
+    - GIN indexes on arrays (`array_ops`, planned for step 4 of 0.3.0).
     - `NATURAL` joins and `LATERAL` before a subquery.
     - Data-modifying statements inside `WITH`.
     - `UPDATE ... FROM` and `DELETE ... USING`.

@@ -19,6 +19,7 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 /** Encja z typami i konstrukcjami, których nie ma w {@link Book}. */
@@ -63,4 +64,12 @@ public class Event {
     @CollectionTable(name = "event_label", joinColumns = @JoinColumn(name = "event_id"))
     @Column(name = "label")
     public Set<String> labels = new HashSet<>();
+
+    /** Kolumny tablicowe PostgreSQL: tablica Javy, prymitywna tablica i lista. */
+    public String[] keywords;
+
+    @JdbcTypeCode(SqlTypes.ARRAY)
+    public List<String> speakers;
+
+    public int[] scores;
 }

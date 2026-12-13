@@ -1,5 +1,6 @@
 package io.github.ashkanpotasu.jadeite.spring;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -199,6 +200,9 @@ abstract class LibraryScenarios {
         e.thumbnail = new byte[] {1, 2, 3};
         e.place = new Event.Place("Kraków", "Rynek Główny 1");
         e.labels.addAll(List.of("muzyka", "plener"));
+        e.keywords = new String[] {"jazz", "live", null};
+        e.speakers = List.of("Anna", "Piotr");
+        e.scores = new int[] {10, 20, 30};
         Long id = events.save(e).id;
 
         tx.executeWithoutResult(s -> {
@@ -217,6 +221,20 @@ abstract class LibraryScenarios {
             assertEquals(3, r.thumbnail.length);
             assertEquals(e.place, r.place);
             assertEquals(Set.of("muzyka", "plener"), r.labels);
+            assertArrayEquals(new String[] {"jazz", "live", null}, r.keywords);
+            assertEquals(List.of("Anna", "Piotr"), r.speakers);
+            assertArrayEquals(new int[] {10, 20, 30}, r.scores);
+        });
+
+        // zapytania HQL na kolumnach tablicowych (Hibernate tłumaczy na array_length, @>, array_position...)
+        tx.executeWithoutResult(s -> {
+            Object[] arr = em.createQuery(
+                    "select array_length(e.scores), array_position(e.speakers, 'Piotr'), array_contains(e.keywords, 'jazz')"
+                            + " from Event e where e.id = :id and array_contains(e.scores, 20)",
+                    Object[].class).setParameter("id", id).getSingleResult();
+            assertEquals(3, ((Number) arr[0]).intValue());
+            assertEquals(2, ((Number) arr[1]).intValue());
+            assertEquals(Boolean.TRUE, arr[2]);
         });
 
         tx.executeWithoutResult(s -> {

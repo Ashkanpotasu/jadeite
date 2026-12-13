@@ -514,10 +514,16 @@ impl Value {
             Value::Timestamp(t) | Value::Timestamptz(t) => datetime::check_timestamp(t).map(drop),
             Value::Array(ref a) => {
                 let elem = a.element_type();
+                let matches = |t: DataType| {
+                    t.element().is_none()
+                        && (t.general() == elem
+                            || (t == DataType::Text && matches!(elem, DataType::Varchar(_)))
+                            || (matches!(t, DataType::Bit(_)) && matches!(elem, DataType::VarBit(_))))
+                };
                 for v in a.elements() {
                     match v.data_type() {
                         None => {}
-                        Some(t) if t.general() == elem && t.element().is_none() => v.validate()?,
+                        Some(t) if matches(t) => v.validate()?,
                         Some(t) => {
                             let msg = format!("array element of type {} does not match array type {}", t.base_name(), elem.array_of());
                             return Err(sql_err("22023", msg));
