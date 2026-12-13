@@ -16,6 +16,7 @@ mod exec;
 mod expr;
 mod foreign;
 mod func;
+mod format;
 mod gin;
 mod hnsw;
 mod bits;

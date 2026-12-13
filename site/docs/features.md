@@ -67,7 +67,9 @@ PostgreSQL functions with PostgreSQL result types and error codes:
 - **Numbers:** `round`, `trunc`, `ceil`, `floor`, `mod`, `power`, `sqrt`, `ln`, `log`, trigonometry, `random`,
   `greatest`, `least`.
 - **Dates:** `now`, `extract`, `date_part`, `date_trunc`, `age`, `justify_*`, `make_interval`, and arithmetic as in
-  PostgreSQL (`now() - interval '1 day'`).
+  PostgreSQL (`now() - interval '1 day'`). Formatting: `to_char` (datetimes and numbers), `to_date`, `to_timestamp`
+  (pattern and epoch seconds) with PostgreSQL template patterns (0.5.0).
+- **Formatting:** `format` with `%s`, `%I`, `%L`, positional `%n$` and width specifiers (0.5.0).
 - **Set-returning functions in `FROM`:** `generate_series`, `generate_subscripts`, `unnest`, `jsonb_array_elements`, `jsonb_each`,
   `jsonb_object_keys`. They support `WITH ORDINALITY` and are implicitly lateral.
 

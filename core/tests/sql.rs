@@ -169,6 +169,104 @@ fn update_from_delete_using() {
     assert_eq!(show(&db, "SELECT p FROM c"), "5");
 }
 
+/// `to_char`, `to_date`, `to_timestamp`, `format` – wyniki i kody błędów jak w PostgreSQL.
+/// Szerszy zestaw wyrażeń (też brzegowych) liczy zadanie CI `postgres` w `data/postgres/format.sql`.
+#[test]
+fn to_char_to_date_format() {
+    let db = TempDb::new();
+    for (e, want) in [
+        // to_char chwili
+        ("to_char(timestamp '2024-02-29 13:05:09.123456', 'YYYY-MM-DD HH24:MI:SS')", "2024-02-29 13:05:09"),
+        ("to_char(timestamp '2024-02-29 13:05:09', 'YYYY-MM-DD HH12:MI:SS AM')", "2024-02-29 01:05:09 PM"),
+        ("to_char(timestamp '2024-02-29 00:05:09', 'HH12 AM')", "12 AM"),
+        ("to_char(timestamp '2024-02-29 13:05:09', 'FMDay, FMDD FMMonth YYYY')", "Thursday, 29 February 2024"),
+        ("to_char(timestamp '2024-02-29', 'Day')", "Thursday "),
+        ("to_char(timestamp '2024-02-29', 'Month')", "February "),
+        ("to_char(timestamp '2024-02-29', 'Mon DY')", "Feb THU"),
+        ("to_char(timestamp '2024-02-29', 'DDTH')", "29th"),
+        ("to_char(timestamp '2024-02-01', 'FMDDTH')", "1st"),
+        ("to_char(timestamp '2024-02-29', 'FMMM/DD/YYYY')", "2/29/2024"),
+        ("to_char(timestamp '2024-02-29', 'Y,YYY')", "2,024"),
+        ("to_char(timestamp '2024-02-29', 'Q WW IW DDD J CC')", "1 09 09 060 2460370 21"),
+        ("to_char(timestamp '2024-02-29 13:05:09.123456', 'MS US')", "123 123456"),
+        ("to_char(timestamp '2024-02-29 13:05:09', 'SSSS')", "47109"),
+        ("to_char(timestamp '2024-02-29', 'TZ OF')", "UTC +00"),
+        ("to_char(timestamp '2024-02-29', 'YYYY\"rok\"')", "2024rok"),
+        ("to_char(date '2024-02-29', 'YYYY-MM-DD')", "2024-02-29"),
+        ("to_char(time '13:05:09', 'HH24:MI:SS')", "13:05:09"),
+        ("to_char(timestamptz '2024-02-29 13:05:09+00', 'YYYY-MM-DD HH24:MI:SS')", "2024-02-29 13:05:09"),
+        // to_char liczby
+        ("to_char(123, '999')", " 123"),
+        ("to_char(123, '000')", "123"),
+        ("to_char(1234, '999')", "####"),
+        ("to_char(123.456, '999.99')", " 123.46"),
+        ("to_char(0, '9')", " "),
+        ("to_char(0, '0')", "0"),
+        ("to_char(-123, '999')", "-123"),
+        ("to_char(123, 'S999')", "+123"),
+        ("to_char(123, '999S')", "123+"),
+        ("to_char(123, 'FM999')", "123"),
+        ("to_char(123.40, 'FM999.99')", "123.4"),
+        ("to_char(1234567, '9,999,999')", " 1,234,567"),
+        ("to_char(12, 'RN')", "XII"),
+        ("to_char(12, 'rn')", "xii"),
+        ("to_char(123, '999MI')", "123 "),
+        ("to_char(-123, '999MI')", "123-"),
+        ("to_char(-123, '999PR')", "<123>"),
+        ("to_char(0, 'B999')", "    "),
+        ("to_char(12.34, '99V9')", " 123"),
+        ("to_char(1234, '9.99EEEE')", " 1.23E+03"),
+        ("to_char(0.1, '.9')", " .1"),
+        ("to_char(123.45::numeric(10,2), '999.99')", " 123.45"),
+        // to_date
+        ("to_date('2024-02-29', 'YYYY-MM-DD')", "2024-02-29"),
+        ("to_date('29 Feb 2024', 'DD Mon YYYY')", "2024-02-29"),
+        ("to_date('2024/02/29', 'YYYY-MM-DD')", "2024-02-29"),
+        ("to_date('20240229', 'YYYYMMDD')", "2024-02-29"),
+        ("to_date('2024-060', 'YYYY-DDD')", "2024-02-29"),
+        ("to_date('24', 'YY')", "2024-01-01"),
+        ("to_date('69', 'YY')", "1969-01-01"),
+        ("to_date('2024-02-29', 'FXYYYY-MM-DD')", "2024-02-29"),
+        // to_timestamp
+        ("to_timestamp('2024-02-29 13:05:09', 'YYYY-MM-DD HH24:MI:SS')", "2024-02-29 13:05:09+00"),
+        ("to_timestamp('2024-02-29 01:05:09 PM', 'YYYY-MM-DD HH12:MI:SS AM')", "2024-02-29 13:05:09+00"),
+        ("to_timestamp('2024-02-29 13:05:09+02', 'YYYY-MM-DD HH24:MI:SSOF')", "2024-02-29 11:05:09+00"),
+        ("to_timestamp(1709211909)", "2024-02-29 13:05:09+00"),
+        ("to_timestamp('29 Feb 2024 13:05', 'DD Mon YYYY HH24:MI')", "2024-02-29 13:05:00+00"),
+        // format
+        ("format('Hello %s', 'world')", "Hello world"),
+        ("format('%s %s', 'a', 'b')", "a b"),
+        ("format('%2$s %1$s', 'a', 'b')", "b a"),
+        ("format('%I', 'my table')", "\"my table\""),
+        ("format('%L', 'it''s')", "'it''s'"),
+        ("format('%L', NULL)", "NULL"),
+        ("format('[%s]', NULL)", "[]"),
+        ("format('%10s|', 'abc')", "       abc|"),
+        ("format('%-10s|', 'abc')", "abc       |"),
+        ("format('%%')", "%"),
+        ("format('%s', 42)", "42"),
+        ("format('%s', true)", "true"),
+    ] {
+        assert_eq!(show(&db, &format!("SELECT {e}")), want, "{e}");
+    }
+    for (sql, want) in [
+        ("SELECT to_char(interval '1 day', 'DD')", "0A000"),
+        ("SELECT to_date('5', 'Y')", "0A000"),
+        ("SELECT to_char(timestamp '2024-01-01', 'SP')", "0A000"),
+        ("SELECT to_date('2024-02-31', 'YYYY-MM-DD')", "22008"),
+        ("SELECT to_date('2024-13-01', 'YYYY-MM-DD')", "22008"),
+        ("SELECT to_date('2024-2-29', 'FXYYYY-MM-DD')", "22007"),
+        ("SELECT to_date('2024-01-01xyz', 'YYYY-MM-DD')", "22007"),
+        ("SELECT format('%I', NULL)", "22004"),
+        ("SELECT format('%s %s', 'a')", "22023"),
+        ("SELECT format('%q', 1)", "22023"),
+        ("SELECT to_char(123)", "42883"),
+        ("SELECT to_date('2024-01-01')", "42883"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+}
+
 #[test]
 fn expressions() {
     let db = TempDb::new();

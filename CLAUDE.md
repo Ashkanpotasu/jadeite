@@ -23,8 +23,10 @@ Stan: brak przerwanej pracy. **Wersja 0.4.0 opublikowana w Maven Central 13 grud
 wszystkie kroki 14a–14e + audyt z poprawkami, 99 testów JUnit). Dokumentacja po wydaniu zaktualizowana, w repozytorium
 wersja 0.5.0-SNAPSHOT (pom-y) / 0.5.0 (Cargo) – **czeka na commit właściciela** (opis proponowany w czacie).
 Zakres 0.5.0: utwardzenie serwera → luki SQL → wydajność (punkt 15, **plan zatwierdzony**; regex = własny silnik ARE).
-Kroki **15a, 15b i 16a gotowe i zielone** (Rust 211 testów, JDBC 105); 15a–15b zacommitowane przez właściciela,
-**16a czeka na commit** (opis proponowany w czacie). Następny krok: **16b** (`to_char`, `to_date`, `to_timestamp`, `format`).
+Kroki **15a, 15b, 16a i 16b gotowe**; 15a–16a zacommitowane przez właściciela, **16b czeka na commit**
+(opis proponowany w czacie). Po pushu 16b: zadanie CI `postgres` policzy `format.expected` – pobrać artefakt
+(`gh run download -n postgres-expected -D core/tests/data/postgres`), zatwierdzić i ewentualnie poprawić rozjazdy.
+Następny krok: **16c** (`LATERAL` przed podzapytaniem).
 
 ## Cel
 
@@ -326,7 +328,19 @@ czas i awarie – jak TigerBeetle).
      Błędy jak w PostgreSQL: powtórzona nazwa celu → 42712, odwołanie do celu w źródle bez LATERAL → 42P01
      „invalid reference to FROM-clause entry” + hint. Testy integracyjne w `sql.rs` (harness zgodności wykonuje same
      wyrażenia, nie instrukcje – precedent 0.2.0). `cargo test --release` 211 testów + clippy czyste; JDBC 105 zielonych.
-   - **16b** `to_char`, `to_date`, `to_timestamp`, `format` (wzorce jak w PostgreSQL; test zgodności CI).
+   - ✅ **16b** `to_char`, `to_date`, `to_timestamp`, `format` (13 grudnia 2026): nowy moduł `sql/format.rs` –
+     wspólny tokenizer wzorców (słowa kluczowe DCH najdłuższe-dopasowanie, wielkość liter z tekstu wzorca: UPPER/lower/Title,
+     literały w `"..."`, eskapy `\`, FM toggle, TH, FX). `to_char` chwil (YYYY/Y,YYY/YYY/YY/Y, ISO IYYY/IY/IW/ID/IDDD,
+     MM/MON/MONTH/RM, DD/DDD/DY/DAY/D/W/WW/Q/CC/J, HH/HH12/HH24/MI/SS/MS/US/SSSS, AM/PM z kropkami, TZ/OF – sesja UTC)
+     i liczb (9/0/B/S/MI/PR/V/RN/EEEE/./D/,/G/FM; znak: spacja tylko dla niezerowych z pozycjami 9, `000` bez spacji,
+     `S` na końcu → przyrostek, przepełnienie `#`, V przesuwa kropkę, RN rzymskie 1–3999). `to_date`/`to_timestamp`:
+     parsowanie pól (lenient: interpunkcja/whitespace luźno, FX dokładnie; YY pivot 69; miesiące po nazwie i rzymskie;
+     J/ISO/DDD; AM/PM konsumuje litery; OF ±HH[:MM]; walidacja zakresów → 22008, śmieci → 22007). `to_timestamp(epoch)`
+     (NaN/inf → 22008). `format`: %s/%I/%L, %n$, szerokość z '-', %% ; **nieścisły wobec argumentów** (NULL wzorca → NULL,
+     NULL w %s → '', %L → 'NULL', %I → 22004; za mało argumentów / zły konwerter → 22023). Czytelne `0A000`:
+     `to_char(interval)`, sufiks SP, jednocyfrowy Y/I we wzorcu wejściowym (zależne od bieżącego roku).
+     Test integracyjny `to_char_to_date_format` + **`data/postgres/format.sql`** (~170 wyrażeń, `.expected` policzy CI
+     `postgres` po pushu – pobrać artefakt i zatwierdzić; brakujący `.expected` test pomija z notatką).
    - **16c** `LATERAL` przed podzapytaniem (SRF już są niejawnie lateral).
    - **16d** indeksy `DESC`/`NULLS FIRST/LAST` + `INCLUDE` (**format 20**; planer: dopasowanie kierunku i kolejności NULL-i).
    - **16e** wyrażenia regularne: `~`, `~*`, `!~`, `!~*`, `regexp_replace/match/matches/split_to_array/split_to_table`,
@@ -371,6 +385,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/json.rs` | `Jsonb` (postać binarna), `Json` (sprawdzony tekst): parser z błędami jak w PostgreSQL, nawigacja bez kopiowania (`Node`), kolejność i klucz indeksu, `@>`, `\|\|`, `jsonb_set` itd. |
 | `src/sql/jsonfn.rs` | Operatory i funkcje JSON w SQL: wiązanie typów (`bind_op`, `bind_call`) → `Bound::Json(JsonCall)`, wykonanie (`eval_json`), agregaty `jsonb_agg`/`jsonb_object_agg` |
 | `src/sql/func.rs` | Funkcje skalarne jak w PostgreSQL (tekst, liczby, `extract`/`date_part`/`date_trunc`, `greatest`/`least`, `random`): wiązanie (`bind` → `Bound::Call(Call)`, wybór wariantu jak w PostgreSQL) i wykonanie (`eval_call`); `Call::stable` = funkcja STABLE (nie do indeksu) |
+| `src/sql/format.rs` | `to_char` (chwil i liczb), `to_date`, `to_timestamp` (wzorzec i epoka), `format` (0.5.0, 16b): tokenizer wzorców DCH (FM/TH/FX, wielkość liter z tekstu), nazwy dni/miesięcy (locale C), rzymskie, ISO tygodnie; `format` nieścisły wobec argumentów; zgodność CI w `data/postgres/format.sql` |
 | `src/sql/srf.rs` | Funkcje zwracające wiersze w FROM (`generate_series`, `unnest`, `jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys` + `json_*`): wiązanie (`bind` → `FuncScan`) i wiersze po jednym (`Scan`); każda inna funkcja skalarna (`Func::Scalar`) = jeden wiersz z jej wynikiem |
 | `src/sql/tsearch.rs` | `TsVector`, `TsQuery` (pełny tekst, 8c): tekst wejścia/wyjścia jak w PostgreSQL, postać binarna (format 13), parser zapytań (`parse_query`, tryby `Vector`/`Query`/`Web`, z pomijaniem stop-słów jak w PostgreSQL), składnia `websearch_to_tsquery` (`parse_web`) |
 | `src/sql/tsparse.rs` | Podział tekstu na tokeny (`tokenize` → `Token { kind, text }`, rodzaje jak w PostgreSQL: słowa, słowa z łącznikiem i ich części, liczby, e-maile, URL-e, hosty, ścieżki, znaczniki, encje) – kod własny, sprawdzany testem zgodności |

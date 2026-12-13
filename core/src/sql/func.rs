@@ -67,6 +67,13 @@ pub enum Scalar {
     Age,
     /// `make_interval(lata, miesiące, tygodnie, dni, godziny, minuty, sekundy)` – brakujące na końcu = 0.
     MakeInterval,
+    /// `to_char` chwili (data/czas/znacznik) albo liczby; `to_date`/`to_timestamp` z wzorca; `format`.
+    ToCharMoment,
+    ToCharNumber,
+    ToDate,
+    ToTimestamp,
+    ToTimestampEpoch,
+    Format,
 }
 
 /// Funkcje `double precision` → `double precision`.
@@ -150,6 +157,10 @@ pub fn is_function(name: &str) -> bool {
             | "justify_interval"
             | "age"
             | "make_interval"
+            | "to_char"
+            | "to_date"
+            | "to_timestamp"
+            | "format"
     )
 }
 
@@ -476,6 +487,41 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             };
             if t == DataType::Timestamptz(6) { stable_call(S::DateTrunc, vec![field, e], t) } else { call(S::DateTrunc, vec![field, e], t) }
         }
+        ("to_char", 2) => {
+            let pattern = text(args.pop()?)?;
+            let (e, t) = output(args.remove(0)).ok()?;
+            match t {
+                DataType::Timestamp(_) => call(S::ToCharMoment, vec![e, pattern], TEXT),
+                DataType::Timestamptz(_) => stable_call(S::ToCharMoment, vec![e, pattern], TEXT),
+                DataType::Date => {
+                    let e = Bound::Cast { expr: Box::new(e), to: DataType::Timestamp(6), explicit: false };
+                    call(S::ToCharMoment, vec![e, pattern], TEXT)
+                }
+                DataType::Time(_) => call(S::ToCharMoment, vec![e, pattern], TEXT),
+                DataType::Interval(..) => return Some(Err(sql_err("0A000", "to_char(interval, text) is not supported yet"))),
+                t if t.is_int() || t == DataType::Numeric(None) || matches!(t, DataType::Numeric(_)) || t == DOUBLE || t == DataType::Real => {
+                    let e = if matches!(t, DataType::Numeric(_)) { e } else { Bound::Cast { expr: Box::new(e), to: NUMERIC, explicit: false } };
+                    call(S::ToCharNumber, vec![e, pattern], TEXT)
+                }
+                _ => return None,
+            }
+        }
+        ("to_date", 2) => call(S::ToDate, texts(args)?, DataType::Date),
+        ("to_timestamp", 2) => stable_call(S::ToTimestamp, texts(args)?, DataType::Timestamptz(6)),
+        ("to_timestamp", 1) => {
+            let (e, _) = number(fail, args.remove(0))?;
+            stable_call(S::ToTimestampEpoch, vec![e], DataType::Timestamptz(6))
+        }
+        ("format", 1..) => {
+            let mut out = Vec::with_capacity(n);
+            out.push(text(args.remove(0))?);
+            for a in args {
+                let (e, t) = output(a).ok()?;
+                // %s podaje tekst jak wynik zapytania (boolean → `true`, nie `t` jak w concat)
+                out.push(if t.is_string() { e } else { Bound::Cast { expr: Box::new(e), to: TEXT, explicit: true } });
+            }
+            call(S::Format, out, TEXT)
+        }
         _ => return None,
     };
     Some(r)
@@ -529,6 +575,14 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
             return Ok(best.unwrap_or(Value::Null));
         }
         Scalar::Random => return Ok(Value::Double(random()?)),
+        // format nie jest ścisły wobec argumentów: NULL w %s daje pusty tekst, w %L – `NULL`;
+        // NULL jako sam wzorzec daje NULL
+        Scalar::Format => {
+            if v[0].is_null() {
+                return Ok(Value::Null);
+            }
+            return Ok(Value::Text(super::format::format(v[0].as_str().unwrap_or_default(), &v[1..])?));
+        }
         _ => {}
     }
     if v.iter().any(Value::is_null) {
@@ -640,12 +694,18 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
             let fit = |x: i64| i32::try_from(x).map_err(|_| interval::out_of_range());
             Value::Interval(Interval::new(fit(months)?, fit(days)?, time))
         }
+        Scalar::ToCharMoment => Value::Text(super::format::to_char_moment(&v[0], s(1))?),
+        Scalar::ToCharNumber => Value::Text(super::format::to_char_number(&v[0], s(1))?),
+        Scalar::ToDate => Value::Date(super::format::to_date(s(0), s(1))?),
+        Scalar::ToTimestamp => Value::Timestamptz(super::format::to_timestamp(s(0), s(1))?),
+        Scalar::ToTimestampEpoch => Value::Timestamptz(super::format::to_timestamp_epoch(f(0))?),
         Scalar::Concat
         | Scalar::ConcatWs
         | Scalar::ConcatVariadic
         | Scalar::ConcatWsVariadic
         | Scalar::Greatest
         | Scalar::Least
+        | Scalar::Format
         | Scalar::Random => unreachable!("handled above"),
     })
 }

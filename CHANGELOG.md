@@ -25,6 +25,15 @@ Focus: server hardening, SQL gaps, performance (in that order).
   row changes at most once (with several matching rows the choice is arbitrary), `RETURNING` can read source columns,
   updatable views work, and a non-`LATERAL` reference to the target inside a source gives PostgreSQL's
   `invalid reference to FROM-clause entry` error with its hint.
+- **Formatting functions**: `to_char` (timestamps, dates, times and numbers), `to_date`, `to_timestamp` (text pattern
+  and epoch seconds) and `format` (`%s`, `%I`, `%L`, positional `%n$`, width and `%%`).
+    - Datetime patterns: `YYYY`, `Y,YYY`, `YYY`, `YY`, `Y`, ISO (`IYYY`, `IY`, `IW`, `ID`, `IDDD`), `MM`, `MON`/`Mon`/`mon`,
+      `MONTH`/`Month`/`month`, `RM`/`rm`, `DD`, `DDD`, `DY`, `DAY`, `D`, `W`, `WW`, `Q`, `CC`, `J`, `HH`/`HH12`/`HH24`,
+      `MI`, `SS`, `MS`, `US`, `SSSS`, `AM`/`PM` (also with dots), `TZ`, `OF`, fill mode `FM`, ordinals `TH`,
+      quoted literals and backslash escapes; input parsing also `FX` (exact match).
+    - Number patterns: `9`, `0`, `B`, `S`, `MI`, `PR`, `V`, `RN`/`rn`, `EEEE`, `.`/`D`, `,`/`G`, `FM`, quoted literals.
+    - Not supported yet (clear `0A000`): `to_char(interval, ...)`, the `SP` suffix, and single-digit `Y`/`I` year in
+      input patterns (they depend on the current year).
 
 ## [0.4.0] – 2026-12-13
 
