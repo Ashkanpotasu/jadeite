@@ -223,6 +223,11 @@ final class RemoteEngine implements Engine {
                 broken = true;
                 dispose();
                 throw new SQLNonTransientConnectionException("the connection to the Jadeite server failed: " + e, "08006", e);
+            } catch (RuntimeException e) {
+                // uszkodzona odpowiedź (np. ucięty błąd) – błąd protokołu, nie niekontrolowany wyjątek
+                broken = true;
+                dispose();
+                throw new SQLNonTransientConnectionException("invalid response from the Jadeite server: " + e, "08P01", e);
             }
         }
     }

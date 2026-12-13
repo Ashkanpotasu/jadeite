@@ -373,4 +373,71 @@ class ServerTest {
             assertThrows(SQLFeatureNotSupportedException.class, () -> engine.pruneArchive(new byte[0]));
         }
     }
+
+    @Test
+    void largeValuesAndBatchesOverTcp() throws SQLException {
+        try (Connection c = open("large.jdt"); Statement s = c.createStatement()) {
+            s.executeUpdate("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)");
+            String big = "x".repeat(2 * 1024 * 1024); // 2 MiB – ramka większa niż porcja natywy (1 MiB)
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO t VALUES (?, ?)")) {
+                p.setInt(1, 1);
+                p.setString(2, big);
+                p.executeUpdate();
+            }
+            try (ResultSet rs = s.executeQuery("SELECT v FROM t WHERE id = 1")) {
+                assertTrue(rs.next());
+                assertEquals(big, rs.getString(1));
+            }
+            c.setAutoCommit(false);
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO t VALUES (?, ?)")) {
+                String kb = "y".repeat(1024);
+                for (int i = 2; i <= 3001; i++) {
+                    p.setInt(1, i);
+                    p.setString(2, kb);
+                    p.addBatch();
+                }
+                p.executeBatch();
+            }
+            c.commit();
+            s.setFetchSize(512); // wynik ~3 MiB idzie w wielu porcjach, część > 1 MiB
+            try (ResultSet rs = s.executeQuery("SELECT v FROM t ORDER BY id")) {
+                int n = 0;
+                while (rs.next()) {
+                    n++;
+                    assertEquals(n == 1 ? big.length() : 1024, rs.getString(1).length());
+                }
+                assertEquals(3001, n);
+            }
+        }
+    }
+
+    @Test
+    void completedCursorsAreNotTracked() throws SQLException {
+        try (Connection c = open("cursors.jdt"); Statement s = c.createStatement()) {
+            s.executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+            c.setAutoCommit(false);
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO t VALUES (?)")) {
+                for (int i = 1; i <= 100; i++) {
+                    p.setInt(1, i);
+                    p.addBatch();
+                }
+                p.executeBatch();
+            }
+            c.commit();
+            s.setFetchSize(10);
+            for (int i = 0; i < 50; i++) {
+                try (ResultSet rs = s.executeQuery("SELECT id FROM t ORDER BY id")) {
+                    while (rs.next()) {
+                        rs.getInt(1);
+                    }
+                }
+            }
+            assertEquals(0, server.trackedCursors()); // skończone wyniki nie zostają w śledzeniu
+            ResultSet open = s.executeQuery("SELECT id FROM t ORDER BY id");
+            assertTrue(open.next());
+            assertEquals(1, server.trackedCursors()); // otwarty wynik jest śledzony do sprzątania
+            open.close();
+            assertEquals(0, server.trackedCursors());
+        }
+    }
 }

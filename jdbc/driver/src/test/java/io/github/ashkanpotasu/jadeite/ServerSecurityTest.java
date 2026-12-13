@@ -28,6 +28,8 @@ class ServerSecurityTest {
     static Path shared;
     private static Path keystore;
     private static Path truststore;
+    private static Path keystoreNoSan;
+    private static Path truststoreNoSan;
 
     @TempDir
     Path dir;
@@ -47,6 +49,16 @@ class ServerSecurityTest {
                 "-storepass", STORE_PASSWORD, "-file", cert.toString());
         run(keytool, "-importcert", "-alias", "jadeite", "-file", cert.toString(),
                 "-keystore", truststore.toString(), "-storetype", "PKCS12", "-storepass", STORE_PASSWORD, "-noprompt");
+        // drugi certyfikat: zaufany, ale bez SAN – weryfikacja nazwy hosta musi go odrzucić dla 127.0.0.1
+        keystoreNoSan = shared.resolve("nosan.p12");
+        truststoreNoSan = shared.resolve("nosan-trust.p12");
+        Path certNoSan = shared.resolve("nosan.cer");
+        run(keytool, "-genkeypair", "-alias", "jadeite", "-keyalg", "RSA", "-keysize", "2048", "-validity", "1",
+                "-dname", "CN=localhost", "-keystore", keystoreNoSan.toString(), "-storetype", "PKCS12", "-storepass", STORE_PASSWORD);
+        run(keytool, "-exportcert", "-alias", "jadeite", "-keystore", keystoreNoSan.toString(),
+                "-storepass", STORE_PASSWORD, "-file", certNoSan.toString());
+        run(keytool, "-importcert", "-alias", "jadeite", "-file", certNoSan.toString(),
+                "-keystore", truststoreNoSan.toString(), "-storetype", "PKCS12", "-storepass", STORE_PASSWORD, "-noprompt");
     }
 
     private static void run(Path keytool, String... args) throws Exception {
@@ -143,6 +155,16 @@ class ServerSecurityTest {
         server.start();
         // bez sslTrustStore klient ufa tylko CA Javy – self-signed certyfikat nie przejdzie
         SQLException e = assertThrows(SQLException.class, () -> DriverManager.getConnection(url(";tls=true")));
+        assertEquals("08001", e.getSQLState());
+    }
+
+    @Test
+    void hostnameMismatchRejected() throws SQLException {
+        server = new JadeiteServer(0, dir, null, null, keystoreNoSan, STORE_PASSWORD);
+        server.start();
+        // certyfikat jest w truststore, ale nie ma SAN dla 127.0.0.1 – weryfikacja nazwy hosta odrzuca
+        SQLException e = assertThrows(SQLException.class, () -> DriverManager.getConnection(
+                url(";tls=true;sslTrustStore=" + truststoreNoSan + ";sslTrustStorePassword=" + STORE_PASSWORD)));
         assertEquals("08001", e.getSQLState());
     }
 

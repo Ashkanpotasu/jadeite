@@ -33,7 +33,6 @@ import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.sql.SQLException;
 import java.sql.SQLNonTransientConnectionException;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -228,7 +227,11 @@ public final class JadeiteServer implements AutoCloseable {
                 handlers.add(h);
                 h.thread.start();
             } catch (IOException e) {
-                return; // nasłuch zamknięty przez stop() albo błąd accept – kończymy
+                if (running) {
+                    // nie stop(): np. wyczerpane deskryptory – bez śladu serwer wyglądałby na żywy, a nie przyjmował połączeń
+                    System.err.println("Jadeite server stopped accepting connections: " + e);
+                }
+                return;
             }
         }
     }
@@ -248,7 +251,7 @@ public final class JadeiteServer implements AutoCloseable {
     }
 
     /** Ustawienia otwarcia: {@code walArchive} też ograniczamy do katalogu serwera i tworzymy go (rdzeń wymaga istniejącego). */
-    private byte[] confineSettings(byte[] settings) throws SQLException {
+    private byte[] confineSettings(byte[] settings, String dbPath) throws SQLException {
         Wire.Reader in = new Wire.Reader(settings);
         int n = in.readInt();
         Wire.Writer out = new Wire.Writer().u32(n);
@@ -257,15 +260,26 @@ public final class JadeiteServer implements AutoCloseable {
             String value = in.readString();
             if (key.equals("walArchive")) {
                 value = confine(value);
-                try {
-                    Files.createDirectories(Path.of(value));
-                } catch (IOException e) {
-                    throw new SQLException("I/O error: " + e, "58030", e);
+                if (!dbPath.startsWith("mem:")) { // baza w pamięci i tak odrzuci walArchive (22023) – nie tworzymy katalogu
+                    try {
+                        Files.createDirectories(Path.of(value));
+                    } catch (IOException e) {
+                        throw new SQLException("I/O error: " + e, "58030", e);
+                    }
                 }
             }
             out.str(key).str(value);
         }
         return out.toArray();
+    }
+
+    /** Liczba kursorów śledzonych do sprzątania po rozłączeniu (testy). */
+    int trackedCursors() {
+        int n = 0;
+        for (Handler h : handlers) {
+            n += h.cursors.size();
+        }
+        return n;
     }
 
     /** Jedno połączenie klienta: wątek czytający ramki i wołający silnik; sprzątanie po EOF/błędzie. */
@@ -275,7 +289,7 @@ public final class JadeiteServer implements AutoCloseable {
         private final InputStream in;
         private final OutputStream out;
         private long conn; // 0 = jeszcze nie otwarto
-        private final Set<Long> cursors = new HashSet<>();
+        private final Set<Long> cursors = ConcurrentHashMap.newKeySet(); // czytane też z trackedCursors()
 
         Handler(Socket socket) throws IOException {
             this.socket = socket;
@@ -359,7 +373,7 @@ public final class JadeiteServer implements AutoCloseable {
                         throw new SQLException("the connection is already opened", "08P01");
                     }
                     String path = r.readString();
-                    byte[] settings = confineSettings(r.readBytes());
+                    byte[] settings = confineSettings(r.readBytes(), path);
                     conn = Native.open(resolve(path), settings);
                     w.u64(conn);
                 }
@@ -388,7 +402,17 @@ public final class JadeiteServer implements AutoCloseable {
                 case FETCH -> {
                     long cursor = r.readLong();
                     int fetch = r.readInt();
-                    w.raw(Native.fetch(cursor, fetch).rest());
+                    try {
+                        byte[] content = Native.fetch(cursor, fetch).rest();
+                        // ostatni bajt porcji: 0 = wynik skończony; natywa zamknęła uchwyt sama
+                        if (content[content.length - 1] == 0) {
+                            cursors.remove(cursor);
+                        }
+                        w.raw(content);
+                    } catch (SQLException e) {
+                        cursors.remove(cursor); // błędny wynik natywa też zamyka
+                        throw e;
+                    }
                 }
                 case CURSOR_CLOSE -> {
                     long cursor = r.readLong();

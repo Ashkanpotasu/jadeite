@@ -20,9 +20,10 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan: brak przerwanej pracy. Wersja 0.3.0 opublikowana w Maven Central 13 grudnia 2026. Zakres 0.4.0: tryb serwerowy
-(punkt 14) – **wszystkie kroki 14a–14e gotowe**, 96 testów JUnit zielonych; 14a–14d zacommitowane przez właściciela,
-**14e (dokumentacja) czeka na commit** (opis proponowany w czacie). 0.4.0 gotowa do wydania – decyzja właściciela
-(RELEASING.md: tag `v0.4.0`, CI, Publish w portalu; potem podbicie wersji do 0.5.0-SNAPSHOT).
+(punkt 14) – **wszystkie kroki 14a–14e gotowe + audyt z poprawkami**, 99 testów JUnit zielonych; 14a–14d zacommitowane
+przez właściciela, **14e (dokumentacja) i poprawki audytu czekają na commit** (opisy proponowane w czacie).
+0.4.0 gotowa do wydania – decyzja właściciela (RELEASING.md: tag `v0.4.0`, CI, Publish w portalu; potem podbicie
+wersji do 0.5.0-SNAPSHOT).
 
 ## Cel
 
@@ -286,6 +287,18 @@ czas i awarie – jak TigerBeetle).
      strona: `getting-started.md` (sekcja Server mode + Security), `features.md` (sekcja), `limitations.md` (sekcja),
      `comparison.md` (wiersz tabeli i intro), `index.md` (notka statusu i karta). **0.4.0 gotowa do wydania** –
      decyzja i tag należą do właściciela (RELEASING.md).
+   - ✅ **Audyt 0.4.0** (13 grudnia 2026; zakres: commity 14a–14d + dokumentacja 14e). Naprawione 4 błędy:
+     (1) **zbiór śledzonych kursorów rósł bez końca** na długich połączeniach – kursor ukończony przez FETCH
+     (natywa zamyka go sama) zostawał w zbiorze; teraz usuwany po ostatnim bajcie porcji = 0 i po błędzie FETCH;
+     (2) cicha śmierć pętli `accept` przy nieoczekiwanym błędzie (serwer wyglądał na żywy, a nie przyjmował połączeń)
+     – komunikat na stderr; (3) uszkodzona odpowiedź serwera dawała niekontrolowany wyjątek zamiast SQLException
+     – teraz 08P01; (4) katalog `walArchive` tworzony także dla baz `mem:` (które i tak odrzucają archiwum, 22023)
+     – teraz pomijany. Nowe testy: ramki > 1 MiB (wartość 2 MiB + wynik w wielu porcjach), śledzenie kursorów
+     (`trackedCursors()`), certyfikat bez SAN odrzucany (weryfikacja hosta). **99 testów zielonych** (67 + 32).
+     Świadomie nienaprawiane (model zagrożeń): `confine()` sprawdza ścieżki leksykalnie – symlink w katalogu serwera
+     wskazujący na zewnątrz wymagałby już dostępu do hosta; brak limitu liczby połączeń i rozmiaru ramek oraz
+     rate-limitingu prób hasła (zaufany uwierzytelniony klient, jak w H2); klient bez `socketTimeout` – martwy serwer
+     bez FIN wykrywa dopiero TCP keepalive (jak pgjdbc z domyślnym socketTimeout=0).
    Propozycje do zatwierdzenia przy planie: domyślny port **9137**, nazwy kluczy/flag jak wyżej, plaintext tylko na loopback,
    `restore`/`pruneArchive` zdalnie nieobsługiwane w 0.4.0.
 
