@@ -2,6 +2,7 @@ package io.github.ashkanpotasu.jadeite;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -39,9 +40,11 @@ final class RemoteEngine implements Engine {
      * Łączy się i uzgadnia wersję protokołu (jak kontrola {@code jd_protocol} w trybie wbudowanym).
      * {@code tls}: certyfikat serwera sprawdzany z {@code trustStore} (null = domyślny zaufane CA Javy)
      * i musi pasować do adresu (weryfikacja nazwy hosta, SAN w certyfikacie).
+     * {@code socketTimeout}: limit odczytu w milisekundach (0 = bez limitu, jak socketTimeout w pgjdbc);
+     * przekroczenie zrywa połączenie (08006).
      */
-    RemoteEngine(String host, int port, String serverPassword, boolean tls, String trustStore, String trustStorePassword)
-            throws SQLException {
+    RemoteEngine(String host, int port, String serverPassword, boolean tls, String trustStore, String trustStorePassword,
+            int socketTimeout) throws SQLException {
         try {
             if (tls) {
                 SSLSocket s = (SSLSocket) sslFactory(trustStore, trustStorePassword).createSocket();
@@ -58,10 +61,11 @@ final class RemoteEngine implements Engine {
                 socket.setSoTimeout(10_000);
             }
             socket.setTcpNoDelay(true);
+            socket.setKeepAlive(true); // martwy serwer bez FIN: wykrycie na poziomie TCP
             in = new BufferedInputStream(socket.getInputStream());
             out = new BufferedOutputStream(socket.getOutputStream());
             request(new Wire.Writer().u8(HANDSHAKE).u32(PROTOCOL).str(serverPassword == null ? "" : serverPassword));
-            socket.setSoTimeout(0);
+            socket.setSoTimeout(socketTimeout);
         } catch (IOException e) {
             dispose();
             throw new SQLNonTransientConnectionException(
@@ -210,11 +214,17 @@ final class RemoteEngine implements Engine {
                 if (len < 1 || len > MAX_FRAME) {
                     throw new IOException("invalid frame length " + len);
                 }
-                byte[] reply = in.readNBytes(len);
-                if (reply.length != len) {
-                    throw new IOException("the server closed the connection mid-response");
+                // przyrostowo: zadeklarowana długość nie alokuje pamięci, dopóki bajty nie napłyną
+                ByteArrayOutputStream buf = new ByteArrayOutputStream(Math.min(len, 64 * 1024));
+                byte[] chunk = new byte[64 * 1024];
+                while (buf.size() < len) {
+                    int n = in.read(chunk, 0, Math.min(chunk.length, len - buf.size()));
+                    if (n < 0) {
+                        throw new IOException("the server closed the connection mid-response");
+                    }
+                    buf.write(chunk, 0, n);
                 }
-                Wire.Reader r = new Wire.Reader(reply);
+                Wire.Reader r = new Wire.Reader(buf.toByteArray());
                 if (r.readByte() != 0) {
                     throw r.readError();
                 }

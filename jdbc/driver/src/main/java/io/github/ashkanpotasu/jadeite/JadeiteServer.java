@@ -18,6 +18,7 @@ import static io.github.ashkanpotasu.jadeite.Engine.SET;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -62,6 +63,8 @@ import javax.net.ssl.SSLContext;
 public final class JadeiteServer implements AutoCloseable {
     /** Domyślny port (H2 ma 9092, PostgreSQL 5432). */
     public static final int DEFAULT_PORT = 9137;
+    /** Domyślny limit jednoczesnych połączeń. */
+    public static final int DEFAULT_MAX_CONNECTIONS = 100;
     private static final int MAX_FRAME = Integer.MAX_VALUE - 8;
 
     private final int port;
@@ -70,6 +73,7 @@ public final class JadeiteServer implements AutoCloseable {
     private final String bind;
     private final Path tlsKeystore; // null = plaintext (wolno tylko na loopback)
     private final String tlsPassword;
+    private volatile int maxConnections = DEFAULT_MAX_CONNECTIONS;
     private final Set<Handler> handlers = ConcurrentHashMap.newKeySet();
     private ServerSocket serverSocket;
     private Thread acceptThread;
@@ -177,6 +181,14 @@ public final class JadeiteServer implements AutoCloseable {
         return serverSocket == null ? port : serverSocket.getLocalPort();
     }
 
+    /** Limit jednoczesnych połączeń (domyślnie {@value #DEFAULT_MAX_CONNECTIONS}); nadmiar dostaje 53300. */
+    public void setMaxConnections(int maxConnections) {
+        if (maxConnections < 1) {
+            throw new IllegalArgumentException("maxConnections must be at least 1");
+        }
+        this.maxConnections = maxConnections;
+    }
+
     @Override
     public void close() throws SQLException {
         stop();
@@ -189,6 +201,7 @@ public final class JadeiteServer implements AutoCloseable {
         String bind = null;
         Path tlsKeystore = null;
         String tlsPassword = null;
+        int maxConnections = DEFAULT_MAX_CONNECTIONS;
         try {
             for (int i = 0; i < args.length; i++) {
                 switch (args[i]) {
@@ -198,15 +211,17 @@ public final class JadeiteServer implements AutoCloseable {
                     case "--bind" -> bind = args[++i];
                     case "--tls-keystore" -> tlsKeystore = Path.of(args[++i]);
                     case "--tls-password" -> tlsPassword = args[++i];
+                    case "--max-connections" -> maxConnections = Integer.parseInt(args[++i]);
                     default -> throw new IllegalArgumentException("unknown option " + args[i]);
                 }
             }
         } catch (RuntimeException e) {
             System.err.println("usage: JadeiteServer [--port <n>] [--dir <directory>] [--password <secret>] [--bind <address>]"
-                    + " [--tls-keystore <file> --tls-password <secret>]");
+                    + " [--tls-keystore <file> --tls-password <secret>] [--max-connections <n>]");
             System.exit(1);
         }
         JadeiteServer server = new JadeiteServer(port, dir, password, bind, tlsKeystore, tlsPassword);
+        server.setMaxConnections(maxConnections);
         server.start();
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             try {
@@ -223,6 +238,10 @@ public final class JadeiteServer implements AutoCloseable {
         while (running) {
             try {
                 Socket socket = serverSocket.accept();
+                if (handlers.size() >= maxConnections) {
+                    reject(socket);
+                    continue;
+                }
                 Handler h = new Handler(socket);
                 handlers.add(h);
                 h.thread.start();
@@ -233,6 +252,26 @@ public final class JadeiteServer implements AutoCloseable {
                 }
                 return;
             }
+        }
+    }
+
+    /** Odmowa przy limicie połączeń: czyta handshake (żeby klient zdążył go wysłać), odsyła 53300 i zamyka. */
+    private void reject(Socket socket) {
+        try (Socket s = socket) {
+            s.setSoTimeout(10_000);
+            InputStream in = s.getInputStream();
+            byte[] head = in.readNBytes(4);
+            if (head.length == 4) {
+                in.readNBytes(le(head)); // treść handshake – pomijana
+            }
+            byte[] body = new Wire.Writer().error(new SQLException(
+                    "too many connections to the Jadeite server (limit " + maxConnections + ")", "53300")).toArray();
+            OutputStream out = s.getOutputStream();
+            out.write(le(body.length));
+            out.write(body);
+            out.flush();
+        } catch (IOException | RuntimeException ignored) {
+            // odmowa nie ma komu zgłosić błędu
         }
     }
 
@@ -294,6 +333,7 @@ public final class JadeiteServer implements AutoCloseable {
         Handler(Socket socket) throws IOException {
             this.socket = socket;
             socket.setTcpNoDelay(true);
+            socket.setKeepAlive(true); // martwy klient bez FIN: wykrycie na poziomie TCP
             socket.setSoTimeout(10_000); // tylko na czas handshake; potem długie zapytania i idle w puli bez limitu
             in = new BufferedInputStream(socket.getInputStream());
             out = new BufferedOutputStream(socket.getOutputStream());
@@ -461,11 +501,17 @@ public final class JadeiteServer implements AutoCloseable {
             if (len < 1 || len > MAX_FRAME) {
                 throw new IOException("invalid frame length " + len);
             }
-            byte[] frame = in.readNBytes(len);
-            if (frame.length != len) {
-                throw new IOException("truncated frame");
+            // przyrostowo: zadeklarowana długość nie alokuje pamięci, dopóki bajty nie napłyną
+            ByteArrayOutputStream buf = new ByteArrayOutputStream(Math.min(len, 64 * 1024));
+            byte[] chunk = new byte[64 * 1024];
+            while (buf.size() < len) {
+                int n = in.read(chunk, 0, Math.min(chunk.length, len - buf.size()));
+                if (n < 0) {
+                    throw new IOException("truncated frame");
+                }
+                buf.write(chunk, 0, n);
             }
-            return frame;
+            return buf.toByteArray();
         }
 
         private void writeFrame(byte[] body) throws IOException {

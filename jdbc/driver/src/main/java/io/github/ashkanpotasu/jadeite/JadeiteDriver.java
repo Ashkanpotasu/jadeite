@@ -45,7 +45,8 @@ import java.util.logging.Logger;
  * {@code mem:} działa jak w trybie wbudowanym, tylko w procesie serwera. Klucze klienta (nie idą do silnika):
  * {@code serverPassword} – hasło serwera, {@code tls} – TLS ({@code true}/{@code false}),
  * {@code sslTrustStore}/{@code sslTrustStorePassword} – magazyn zaufanych certyfikatów (domyślnie: CA Javy);
- * certyfikat musi pasować do adresu (SAN). W trybie wbudowanym te klucze dają błąd.
+ * certyfikat musi pasować do adresu (SAN), {@code socketTimeout} – limit odczytu w ms (0 = bez limitu, jak w pgjdbc).
+ * W trybie wbudowanym te klucze dają błąd.
  */
 public final class JadeiteDriver implements Driver {
     static final String PREFIX = "jdbc:jadeite:";
@@ -65,7 +66,8 @@ public final class JadeiteDriver implements Driver {
             "serverpassword", "serverPassword",
             "tls", "tls",
             "ssltruststore", "sslTrustStore",
-            "ssltruststorepassword", "sslTrustStorePassword");
+            "ssltruststorepassword", "sslTrustStorePassword",
+            "sockettimeout", "socketTimeout");
 
     static {
         try {
@@ -153,6 +155,18 @@ public final class JadeiteDriver implements Driver {
         if (trustStore != null && trustStorePassword == null) {
             throw new SQLNonTransientConnectionException("sslTrustStorePassword is required with sslTrustStore", "08001");
         }
+        int socketTimeout = 0;
+        String timeout = client.get("socketTimeout");
+        if (timeout != null) {
+            try {
+                socketTimeout = Integer.parseInt(timeout);
+            } catch (NumberFormatException e) {
+                throw new SQLNonTransientConnectionException("invalid socketTimeout in the JDBC URL: " + timeout, "08001");
+            }
+            if (socketTimeout < 0) {
+                throw new SQLNonTransientConnectionException("socketTimeout must not be negative: " + timeout, "08001");
+            }
+        }
         String rest = path.substring("tcp://".length());
         int slash = rest.indexOf('/');
         String authority = slash < 0 ? rest : rest.substring(0, slash);
@@ -179,7 +193,8 @@ public final class JadeiteDriver implements Driver {
         if (host.isEmpty()) {
             throw new SQLNonTransientConnectionException("the JDBC URL has no server host", "08001");
         }
-        RemoteEngine engine = new RemoteEngine(host, port, client.get("serverPassword"), tls, trustStore, trustStorePassword);
+        RemoteEngine engine = new RemoteEngine(host, port, client.get("serverPassword"), tls, trustStore, trustStorePassword,
+                socketTimeout);
         long handle;
         try {
             handle = engine.open(dbPath, settings);
@@ -280,6 +295,7 @@ public final class JadeiteDriver implements Driver {
                 {"tls", "Connect with TLS (tcp:// connections, default false)"},
                 {"sslTrustStore", "Truststore (PKCS12/JKS) with the server certificate; default: the JVM's trusted CAs"},
                 {"sslTrustStorePassword", "Password of sslTrustStore"},
+                {"socketTimeout", "Read timeout in milliseconds for tcp:// connections; 0 (default) means no limit"},
         };
         DriverPropertyInfo[] out = new DriverPropertyInfo[all.length];
         for (int i = 0; i < all.length; i++) {

@@ -9,7 +9,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -439,5 +441,79 @@ class ServerTest {
             open.close();
             assertEquals(0, server.trackedCursors());
         }
+    }
+
+    @Test
+    void connectionLimitRejected() throws Exception {
+        server.setMaxConnections(1);
+        try (Connection first = open("limit.jdt")) {
+            assertFalse(first.isClosed());
+            SQLException e = assertThrows(SQLException.class, () -> open("limit.jdt"));
+            assertEquals("53300", e.getSQLState());
+        }
+        // zwolnienie miejsca jest asynchroniczne (sprzątanie po EOF) – ponawiamy
+        SQLException last = null;
+        long deadline = System.currentTimeMillis() + 5_000;
+        while (System.currentTimeMillis() < deadline) {
+            try (Connection c = open("limit.jdt")) {
+                assertFalse(c.isClosed());
+                last = null;
+                break;
+            } catch (SQLException e) {
+                last = e;
+                Thread.sleep(50);
+            }
+        }
+        assertNull(last, "the server did not free the connection slot: " + last);
+    }
+
+    @Test
+    void hugeDeclaredFrameDoesNotPreallocate() throws Exception {
+        try (Socket s = new Socket()) {
+            s.connect(new InetSocketAddress("127.0.0.1", server.port()));
+            OutputStream out = s.getOutputStream();
+            out.write(new byte[] {(byte) 0xf8, (byte) 0xff, (byte) 0xff, (byte) 0x7f}); // len = Integer.MAX_VALUE - 8
+            out.write(new byte[10]); // tylko 10 bajtów z zadeklarowanych ~2 GiB
+            out.flush();
+            s.shutdownOutput();
+            assertEquals(-1, s.getInputStream().read()); // serwer zamyka po uciętej ramce, bez alokacji 2 GiB
+        }
+        try (Connection c = open("alive.jdt")) { // serwer żyje
+            c.createStatement().executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+        }
+    }
+
+    @Test
+    void socketTimeoutTimesOutSilentServer() throws Exception {
+        try (ServerSocket fake = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            Thread t = new Thread(() -> {
+                try (Socket s = fake.accept()) {
+                    s.setSoTimeout(5_000);
+                    InputStream in = s.getInputStream();
+                    byte[] head = in.readNBytes(4);
+                    int len = (head[0] & 0xff) | (head[1] & 0xff) << 8 | (head[2] & 0xff) << 16 | (head[3] & 0xff) << 24;
+                    in.readNBytes(len); // handshake
+                    OutputStream out = s.getOutputStream();
+                    out.write(new byte[] {1, 0, 0, 0, 0}); // ramka [len=1][status 0]
+                    out.flush();
+                    Thread.sleep(1_500); // na OPEN nie odpowiada
+                } catch (Exception ignored) {
+                    // fałszywy serwer nie ma komu zgłosić błędu
+                }
+            });
+            t.setDaemon(true);
+            t.start();
+            SQLException e = assertThrows(SQLException.class, () -> DriverManager.getConnection(
+                    "jdbc:jadeite:tcp://127.0.0.1:" + fake.getLocalPort() + "/x.jdt;socketTimeout=300"));
+            assertEquals("08006", e.getSQLState());
+        }
+    }
+
+    @Test
+    void invalidSocketTimeoutRejected() {
+        assertEquals("08001", assertThrows(SQLException.class,
+                () -> DriverManager.getConnection(url("x.jdt", ";socketTimeout=-5"))).getSQLState());
+        assertEquals("08001", assertThrows(SQLException.class,
+                () -> DriverManager.getConnection(url("x.jdt", ";socketTimeout=abc"))).getSQLState());
     }
 }
