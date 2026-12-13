@@ -233,16 +233,39 @@ public final class JadeiteServer implements AutoCloseable {
         }
     }
 
-    /** Ścieżka z adresu ograniczona do katalogu serwera; {@code mem:} przechodzi bez zmian (rejestr serwera). */
-    private String resolve(String path) throws SQLException {
-        if (path.startsWith("mem:")) {
-            return path;
-        }
+    /** Ścieżka ograniczona do katalogu serwera (baza, kopia zapasowa, archiwum WAL – serwer nie pisze poza nim). */
+    private String confine(String path) throws SQLException {
         Path p = baseDir.resolve(path).normalize();
         if (!p.startsWith(baseDir)) {
-            throw new SQLNonTransientConnectionException("the database path escapes the server directory: " + path, "08001");
+            throw new SQLNonTransientConnectionException("the path escapes the server directory: " + path, "08001");
         }
         return p.toString();
+    }
+
+    /** Ścieżka bazy: {@code mem:} przechodzi bez zmian (rejestr serwera), pliki ograniczone do katalogu. */
+    private String resolve(String path) throws SQLException {
+        return path.startsWith("mem:") ? path : confine(path);
+    }
+
+    /** Ustawienia otwarcia: {@code walArchive} też ograniczamy do katalogu serwera i tworzymy go (rdzeń wymaga istniejącego). */
+    private byte[] confineSettings(byte[] settings) throws SQLException {
+        Wire.Reader in = new Wire.Reader(settings);
+        int n = in.readInt();
+        Wire.Writer out = new Wire.Writer().u32(n);
+        for (int i = 0; i < n; i++) {
+            String key = in.readString();
+            String value = in.readString();
+            if (key.equals("walArchive")) {
+                value = confine(value);
+                try {
+                    Files.createDirectories(Path.of(value));
+                } catch (IOException e) {
+                    throw new SQLException("I/O error: " + e, "58030", e);
+                }
+            }
+            out.str(key).str(value);
+        }
+        return out.toArray();
     }
 
     /** Jedno połączenie klienta: wątek czytający ramki i wołający silnik; sprzątanie po EOF/błędzie. */
@@ -336,7 +359,7 @@ public final class JadeiteServer implements AutoCloseable {
                         throw new SQLException("the connection is already opened", "08P01");
                     }
                     String path = r.readString();
-                    byte[] settings = r.readBytes();
+                    byte[] settings = confineSettings(r.readBytes());
                     conn = Native.open(resolve(path), settings);
                     w.u64(conn);
                 }
@@ -385,7 +408,7 @@ public final class JadeiteServer implements AutoCloseable {
                     String path = r.readString();
                     int mode = r.readInt();
                     String password = r.readOptString();
-                    Native.backup(c, path, mode, password);
+                    Native.backup(c, confine(path), mode, password);
                 }
                 case CHANGE_PASSWORD -> {
                     long c = r.readLong();

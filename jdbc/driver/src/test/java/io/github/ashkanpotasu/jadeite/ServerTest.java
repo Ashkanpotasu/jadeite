@@ -20,6 +20,7 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.SQLSyntaxErrorException;
 import java.sql.Statement;
@@ -321,6 +322,55 @@ class ServerTest {
                 assertArrayEquals(new String[] {"a", "b"}, (String[]) rs.getArray(1).getArray());
                 assertArrayEquals(new Integer[] {1, 2, 3}, (Integer[]) rs.getArray(2).getArray());
             }
+        }
+    }
+
+    @Test
+    void backupCannotEscapeServerDirectory() throws SQLException {
+        try (JadeiteConnection c = (JadeiteConnection) open("app.jdt")) {
+            c.createStatement().executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+            SQLException e = assertThrows(SQLException.class, () -> c.backupTo(dir.getParent().resolve("evil.jdt")));
+            assertEquals("08001", e.getSQLState());
+            assertFalse(Files.exists(dir.getParent().resolve("evil.jdt")));
+            c.backupTo(Path.of("relative.jdt")); // ścieżka względna = względem katalogu serwera
+            assertTrue(Files.exists(dir.resolve("relative.jdt")));
+        }
+    }
+
+    @Test
+    void walArchiveConfinedToServerDirectory() throws SQLException {
+        try (Connection c = open("arch.jdt", ";walArchive=arch")) {
+            c.createStatement().executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+            c.createStatement().executeUpdate("INSERT INTO t VALUES (1)");
+            ((JadeiteConnection) c).checkpoint();
+        }
+        assertTrue(Files.isDirectory(dir.resolve("arch")));
+        SQLException e = assertThrows(SQLException.class, () -> open("arch2.jdt", ";walArchive=../evil-arch"));
+        assertEquals("08001", e.getSQLState());
+        assertFalse(Files.exists(dir.getParent().resolve("evil-arch")));
+    }
+
+    @Test
+    void changePasswordOverTcp() throws SQLException {
+        try (Connection c = open("enc.jdt", ";password=stare")) {
+            c.createStatement().executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+            c.createStatement().executeUpdate("INSERT INTO t VALUES (1)");
+            ((JadeiteConnection) c).changePassword("nowe");
+        }
+        assertEquals("28P01", assertThrows(SQLException.class, () -> open("enc.jdt", ";password=stare")).getSQLState());
+        try (Connection c = open("enc.jdt", ";password=nowe")) {
+            assertEquals(1, count(c, "t"));
+        }
+    }
+
+    @Test
+    void restoreUnsupportedOverTcp() throws SQLException {
+        try (JadeiteConnection c = (JadeiteConnection) open("rest.jdt")) {
+            RemoteEngine engine = (RemoteEngine) c.engine();
+            SQLFeatureNotSupportedException e = assertThrows(SQLFeatureNotSupportedException.class,
+                    () -> engine.restore(new byte[0]));
+            assertEquals("0A000", e.getSQLState());
+            assertThrows(SQLFeatureNotSupportedException.class, () -> engine.pruneArchive(new byte[0]));
         }
     }
 }

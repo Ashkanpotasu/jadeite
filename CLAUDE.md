@@ -20,9 +20,9 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan: brak przerwanej pracy. Wersja 0.3.0 opublikowana w Maven Central 13 grudnia 2026; dokumentacja po wydaniu zaktualizowana,
-w repozytorium wersja 0.4.0-SNAPSHOT (pom-y) / 0.4.0 (Cargo). Zakres 0.4.0: tryb serwerowy (punkt 14). Kroki 14a–14c gotowe
-i zielone (76 testów JUnit); 14a i 14b zacommitowane przez właściciela, **14c czeka na commit** (opis proponowany w czacie).
-Następny krok: 14d (metody sterownika przez TCP + test akceptacyjny Spring Boot na `tcp://`).
+w repozytorium wersja 0.4.0-SNAPSHOT (pom-y) / 0.4.0 (Cargo). Zakres 0.4.0: tryb serwerowy (punkt 14). Kroki 14a–14d gotowe
+i zielone (96 testów JUnit); 14a–14c zacommitowane przez właściciela, **14d czeka na commit** (opis proponowany w czacie).
+Następny krok: 14e (dokumentacja: README, strona, CHANGELOG 0.4.0, CLAUDE.md).
 
 ## Cel
 
@@ -270,9 +270,17 @@ czas i awarie – jak TigerBeetle).
      **SoTimeout 10 s na czas handshake po obu stronach** (bez tego niezgodność TLS/plaintext zakleszczała: serwer czytał
      ClientHello jako długość ramki), potem 0 – długie zapytania i idle w puli bez limitu; `ServerSecurityTest` (11 testów,
      certyfikat self-signed z SAN generuje `keytool` z JDK w `@BeforeAll`); pełny zestaw zielony (76 testów).
-   - **14d** metody sterownika i frameworki przez TCP: `backupTo` (ścieżka ograniczona do katalogu serwera), `checkpoint`,
-     `changePassword`, `lastCommit`, `getIndexInfo`; `restore`/`pruneArchive` zdalnie → czytelny `0A000`; test akceptacyjny
-     Spring Boot na `tcp://` (Flyway, Liquibase, Hibernate DDL); opcjonalnie istniejący zestaw testów JUnit także w trybie zdalnym.
+   - ✅ **14d** metody sterownika i frameworki przez TCP (13 grudnia 2026): ścieżka `backupTo`/`backupUnencrypted`/`backupEncrypted`
+     ograniczona do katalogu serwera (`confine`, też ścieżki względne = względem katalogu); `walArchive` w ustawieniach też ograniczony
+     i **tworzony przez serwer** (rdzeń wymaga istniejącego katalogu, klient nie ma jak go utworzyć; błąd I/O → 58030);
+     `checkpoint`, `changePassword` (test: stare hasło → 28P01), `lastCommit`, `getIndexInfo` działają przez komunikaty z 14b;
+     `restore`/`pruneArchive` zdalnie → `0A000` (statyczne `JadeiteDriver.restore`/`pruneArchive` to operacje lokalne – na hoście serwera);
+     test akceptacyjny Spring Boot po TCP: helper `TcpServer` (jedna instancja na JVM, bazy w `target/databases/tcp`, unikalny podkatalog
+     na test) + `TcpFlywayAppTest`/`TcpLiquibaseTest`/`TcpHibernateDdlTest` na tych samych `LibraryScenarios` (mem:hibernate-tcp).
+     **Helper bez shutdown hooka**: hook zatrzymujący serwer ścigał się z hookiem Springa – opóźniony DROP Hibernate (`create-drop`)
+     pożyczał połączenie z puli, która łączyła się z ubitym serwerem, i `borrow` czekał 30 s (surefire ubijał JVM); diagnoza z `jstack`.
+     Pełny `DriverTest` w trybie zdalnym pominięty (opcja w planie; testy PITR/plikowe są z natury lokalne).
+     Pełny zestaw zielony: 96 testów (64 sterownika + 32 Spring).
    - **14e** dokumentacja: README, strona, CHANGELOG 0.4.0, CLAUDE.md.
    Propozycje do zatwierdzenia przy planie: domyślny port **9137**, nazwy kluczy/flag jak wyżej, plaintext tylko na loopback,
    `restore`/`pruneArchive` zdalnie nieobsługiwane w 0.4.0.
@@ -358,7 +366,7 @@ czas i awarie – jak TigerBeetle).
 | `.github/actions/rust/` | Instalacja rustup (gdy obraz go nie ma, np. `windows-11-arm`) + stabilny Rust z clippy |
 | `CHANGELOG.md`, `site/` | Historia zmian (Keep a Changelog, po angielsku) i strona projektu: MkDocs Material, workflow `.github/workflows/site.yml` → <https://ashkanpotasu.github.io/jadeite/>; Material kończy wsparcie 5 maja 2027 (następca: Zensical, czyta ten sam `mkdocs.yml`) |
 | `RELEASING.md` | Wydanie do Maven Central: konto, token, klucz GPG, sekrety, tag, ręczne „Publish” w portalu |
-| `jdbc/spring-test/` | Aplikacja Spring Boot (encje, repozytoria, migracje); te same scenariusze na schemacie z Flyway (`validate`) i z Hibernate (`create-drop`) |
+| `jdbc/spring-test/` | Aplikacja Spring Boot (encje, repozytoria, migracje); te same scenariusze na schemacie z Flyway (`validate`) i z Hibernate (`create-drop`), także przez TCP (`TcpServer` + `Tcp*Test`, 0.4.0) |
 
 ### Publiczne API
 ```rust
