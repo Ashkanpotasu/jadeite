@@ -14,12 +14,13 @@ i aktualizuj, gdy zapadnie nowa decyzja albo zakończy się faza.
 
 ## Przekazanie pracy
 
-Projekt rozwijają na zmianę **Claude Code** (VS Code) i **Antigravity** (czyta `AGENTS.md`, który odsyła tutaj) – od grudnia 2026,
-bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią obu. Gdy praca zostaje przerwana w połowie kroku (koniec limitu,
+Projekt rozwijają na zmianę **Claude Code** (VS Code), **Antigravity** i **Qwen Code** (czytają `AGENTS.md`, który odsyła tutaj) – od grudnia 2026,
+bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszystkich trzech. Gdy praca zostaje przerwana w połowie kroku (koniec limitu,
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść. Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan: brak przerwanej pracy (wszystkie 4 kroki 0.3.0 gotowe: tablice, funkcje/operatory, JSON/FTS/wektory, JDBC/Hibernate/Flyway/Liquibase oraz GIN `array_ops`).
+Stan: brak przerwanej pracy. Wersja 0.3.0 opublikowana w Maven Central 13 grudnia 2026; dokumentacja po wydaniu zaktualizowana,
+w repozytorium wersja 0.4.0-SNAPSHOT (pom-y) / 0.4.0 (Cargo). Zakres 0.4.0 nieustalony – zapytać właściciela.
 
 ## Cel
 
@@ -208,7 +209,7 @@ czas i awarie – jak TigerBeetle).
 12. ✅ **Wersja 0.2.0 – opublikowana 11 grudnia 2026** (decyzja właściciela, grudzień 2026: luki, na które trafi każdy przenoszący testy z H2, po kolei, osobne commity):
    ✅ baza w pamięci (`Db::memory`, `jdbc:jadeite:mem:`), ✅ savepointy, ✅ `TRUNCATE`, widoki (✅ zwykłe, ✅ zapis przez widoki,
    ✅ zmaterializowane). Tablice (zmiana formatu) – w 0.3.0.
-13. **Wersja 0.3.0: tablice** – decyzje właściciela (grudzień 2026): **pełne jak w PostgreSQL** (wiele wymiarów, własne dolne indeksy
+13. ✅ **Wersja 0.3.0 – opublikowana 13 grudnia 2026: tablice** – decyzje właściciela (grudzień 2026): **pełne jak w PostgreSQL** (wiele wymiarów, własne dolne indeksy
    `'[0:2]={...}'`, NULL-e w środku), **elementy wszystkich typów**, które mamy, zachowanie sprawdzane testem zgodności `array.sql`
    (zadanie CI `postgres`), JDBC **jak pgjdbc** (`createArrayOf`/`setArray`/`getArray`, `setObject` z tablicami Javy, `getObject` →
    `java.sql.Array`), **GIN na tablicach w 0.3.0**. Kroki (osobne commity): 1 typ, zapis (format 19), literały, `ARRAY[...]`/`ARRAY(SELECT)`,
@@ -232,9 +233,9 @@ czas i awarie – jak TigerBeetle).
    + zapytania HQL `array_length`/`array_position`/`array_contains`) z testem w Spring Boot na Flyway, Liquibase i Hibernate DDL;
    ✅ krok 4 – GIN `array_ops` (kod `4` w katalogu, term `9` = 8 B FNV-1a 64 z `codec::push_key` elementu, term `10` = pusta tablica `{}`
    dla `<@` i `= '{}'`; `Plan::Empty` dla niemożliwych warunków jak `@> ARRAY[NULL]` czy `&& '{}'`; obsługuje `@>`, `<@`, `&&`, `=`
-   w obu kierunkach oraz indeksy na wyrażeniach i częściowe). Wszystkie 4 kroki 0.3.0 gotowe.
+   w obu kierunkach oraz indeksy na wyrażeniach i częściowe). Wszystkie 4 kroki 0.3.0 gotowe; wydanie w Maven Central 13 grudnia 2026.
 
-## Stan obecny (fazy 1–8, 9a–9e; wydania 0.1.0 i 0.2.0 w Maven Central)
+## Stan obecny (fazy 1–8, 9a–9e; wydania 0.1.0, 0.2.0 i 0.3.0 w Maven Central)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 
@@ -293,7 +294,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–17 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW – tworzy go test `write_format16_fixture` z `#[ignore]`) |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–19 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture` z `#[ignore]`) |
 | `tests/differential.rs`, `tests/corruption.rs` | Testy losowe bez wzorca z zewnątrz (audyt, grudzień 2026): te same zapytania na tabeli z indeksami i bez nich (każdy sposób dostępu musi dać to co pełny skan; też po zmianach danych i z pamięci planów), zapis przez widoki z `CHECK OPTION` wobec modelu reguł PostgreSQL; strony uszkodzone z poprawną sumą kontrolną – nigdy panika, przepełnienie stosu ani pętla. Rundy i ziarno: `JADEITE_DIFF_ROUNDS`/`JADEITE_DIFF_SEED`, `JADEITE_CORRUPT_ROUNDS`/`JADEITE_CORRUPT_SEED` (dłuższe przebiegi przy zmianach planera lub formatu) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
