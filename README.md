@@ -296,7 +296,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
   warunki `AND` (`v @@ 'a' AND j ? 'k'` – oba z jednego indeksu), ale nie `OR` między osobnymi warunkami WHERE (`v @@ 'a' OR v @@ 'b'` czyta
   całą tabelę; `v @@ 'a | b'` używa indeksu). Każda para (słowo, wiersz) to osobny wpis w B+drzewie, więc indeks jest większy niż w
   PostgreSQL (tam listy wierszy są kompresowane). Napisy w `jsonb_ops` dłuższe niż 200 B są w indeksie obcinane (wiersz i tak jest sprawdzany).
-- Wektory: bez IVFFlat; `avg`/`sum` wektorów w ruchomym oknie liczone od nowa dla każdej ramki; tablice tylko jako `ARRAY[...]::vector`
+- Wektory: bez IVFFlat; `avg`/`sum` wektorów w ruchomym oknie liczone od nowa dla każdej ramki
   (bez rzutowania wektora na tablicę). Ciągi bitów bez `substring`, `overlay` i `position`.
 - HNSW: wynik przybliżony, jak w pgvector (test zgodności go nie obejmuje). Budowa indeksu jest jednowątkowa i idzie wiersz po wierszu przez
   zwykłe strony (pgvector buduje graf w pamięci, równolegle). Strony usuniętych węzłów są używane ponownie, ale do pliku wracają dopiero po
@@ -315,7 +315,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
   transakcje blokujące różne wiersze czekają na siebie, a `SKIP LOCKED` czeka zamiast pomijać.
 - Funkcje skalarne: brak `to_char`/`to_date`/`format`, wyrażeń regularnych (`substring(x FROM 'wzorzec')`, `regexp_*`) oraz
   `sqrt`/`exp`/`ln`/`log`/`power` dla `numeric` – te dają `0A000` (dla `numeric` z podpowiedzią, by rzutować na `double precision`).
-- Tablice (0.3.0, w toku): są typy, literały, `ARRAY[...]`, indeksy i wycinki, `ANY`/`ALL`, funkcje i operatory (`array_agg`, `@>`, `&&`, `\|\|`…), `VARIADIC`; brak jeszcze integracji z JSON/pełnym tekstem/wektorami (krok 2b), `java.sql.Array` w JDBC (tablice idą jako tekst) i GIN na tablicach. Funkcje zwracające wiersze działają tylko w FROM (nie w liście SELECT); `LATERAL` przed podzapytaniem jeszcze nieobsługiwany.
+- Tablice (0.3.0, w toku): są typy, literały, `ARRAY[...]`, indeksy i wycinki, `ANY`/`ALL`, funkcje i operatory (`array_agg`, `@>`, `&&`, `\|\|`…), `VARIADIC` oraz integracja z JSON, pełnym tekstem i wektorami (`vector::real[]`); brak jeszcze `java.sql.Array` w JDBC (tablice idą jako tekst) i GIN na tablicach. Funkcje zwracające wiersze działają tylko w FROM (nie w liście SELECT); `LATERAL` przed podzapytaniem jeszcze nieobsługiwany.
 - Strefa czasowa zawsze UTC, daty tylko w formacie ISO; `INTERVAL` bez nieskończoności i bez stylów wyjścia innych niż domyślny PostgreSQL; `NUMERIC` bez `NaN` i nieskończoności. Nieobsługiwana składnia PostgreSQL daje błąd `0A000`.
 - PITR: do odtwarzania nadaje się kopia z `backup_to` (z tym samym szyfrowaniem) – kopia z nowym kluczem lub odszyfrowana zaczyna
   nową „linię” i segmenty starej bazy do niej nie pasują. Segment powstaje przy checkpoincie, więc transakcje od ostatniego

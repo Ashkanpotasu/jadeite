@@ -31,6 +31,11 @@ Focus: arrays, as in PostgreSQL.
       `array_reverse`, `array_sort`, `array_shuffle`, `array_sample`, `generate_subscripts`), aggregate `array_agg`
       (including arrays and window frames), and `VARIADIC` for `concat`, `concat_ws`, `json(b)_build_array/object` and
       `json(b)_extract_path(_text)`.
+    - Array integration with JSON, full-text search and vectors: `to_jsonb(array)` / `to_json(array)`, JSON paths and
+      key lists from any `text[]` expression (`#>`, `#>>`, `?|`, `?&`, `#-`, `jsonb - text[]`, `jsonb_set`,
+      `jsonb_insert`, including GIN index support for `?|`/`?&` with parameters), `tsvector_to_array`,
+      `array_to_tsvector`, `ts_delete(tsvector, text[])`, `setweight`/`ts_filter`/`ts_rank`/`ts_rank_cd` with array
+      expressions, and casts `vector::real[]` / `halfvec::real[]` and numeric arrays to vectors on assignment.
     - `information_schema.columns` reports `ARRAY` and `udt_name` like `_int4`.
     - In the Rust API, `Value::Array` holds an `Array` (element type, dimensions, elements).
     - Over JDBC, arrays are still sent as text in this version.

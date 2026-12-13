@@ -5343,3 +5343,81 @@ fn array_functions_and_operators() {
     }
     db.check_integrity().unwrap();
 }
+
+#[test]
+fn arrays_in_json_fts_and_vectors() {
+    use jadeite::Array;
+    let db = Db::memory().unwrap();
+    // JSON: to_jsonb/to_json, ścieżki i klucze z kolumny, parametru $1 i wyrażeń tablicowych
+    assert_eq!(
+        show(&db, "SELECT to_jsonb(ARRAY[1,NULL,3]), to_jsonb(ARRAY[[1,2],[3,4]]), to_json(ARRAY[[1,2],[3,4]]), to_jsonb('{}'::int[])"),
+        "[1, null, 3]|[[1, 2], [3, 4]]|[[1,2],[3,4]]|[]"
+    );
+    db.execute("CREATE TABLE docs (id INT PRIMARY KEY, body JSONB, p TEXT[])", &[]).unwrap();
+    db.execute(
+        r#"INSERT INTO docs VALUES (1, '{"a":{"b":42,"c":1},"x":true}', ARRAY['a','b']), (2, '{"a":1,"y":2}', ARRAY['a'])"#,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(show(&db, "SELECT id, body #> p, body #>> p FROM docs ORDER BY id"), "1|42|42; 2|1|1");
+    assert_eq!(
+        show(&db, "SELECT body - ARRAY['x','missing'], body #- p, jsonb_set(body, p, '99'::jsonb) FROM docs WHERE id = 1"),
+        r#"{"a": {"b": 42, "c": 1}}|{"a": {"c": 1}, "x": true}|{"a": {"b": 99, "c": 1}, "x": true}"#
+    );
+    assert_eq!(
+        show(&db, r#"SELECT '["a","b","c"]'::jsonb - ARRAY['a','c'], jsonb_insert('{"a":[1,2]}'::jsonb, ARRAY['a','1'], '9'::jsonb)"#),
+        r#"["b"]|{"a": [1, 9, 2]}"#
+    );
+    // parametr $1 jako text[] oraz indeks GIN z ?| i ?& (100 wierszy, żeby planer wybrał GIN)
+    db.execute("INSERT INTO docs SELECT i, '{\"z\":1}', NULL FROM generate_series(10, 109) i", &[]).unwrap();
+    db.execute("CREATE INDEX docs_gin ON docs USING gin (body)", &[]).unwrap();
+    let param = Value::from(Array::new(DataType::Text, vec![Value::Text("x".into()), Value::Text("y".into())]));
+    let plan: String = db
+        .query("EXPLAIN SELECT id FROM docs WHERE body ?| $1", std::slice::from_ref(&param))
+        .unwrap()
+        .map(|r| r.unwrap()[0].to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plan.contains("docs_gin"), "{plan}");
+    let ids: Vec<String> = db
+        .query("SELECT id FROM docs WHERE body ?| $1 ORDER BY id", &[param])
+        .unwrap()
+        .map(|r| r.unwrap()[0].to_string())
+        .collect();
+    assert_eq!(ids, vec!["1", "2"]);
+    assert_eq!(show(&db, "SELECT id FROM docs WHERE body ?& ARRAY['a','y']"), "2");
+
+    // pełny tekst z kolumną tablicową i parametrem
+    db.execute("CREATE TABLE fts (id INT PRIMARY KEY, v TSVECTOR, words TEXT[], w REAL[])", &[]).unwrap();
+    db.execute(
+        "INSERT INTO fts VALUES (1, 'a:1A b:2B c:3D'::tsvector, ARRAY['a','c'], ARRAY[0.1,0.2,0.4,1.0]::real[])",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        show(&db, "SELECT tsvector_to_array(v), array_to_tsvector(words), ts_delete(v, words), setweight(v, 'A', words), ts_filter(v, ARRAY['a','b']::char[]) FROM fts"),
+        "{a,b,c}|'a' 'c'|'b':2B|'a':1A 'b':2B 'c':3A|'a':1A 'b':2B"
+    );
+    assert_eq!(
+        show(&db, "SELECT ts_rank(w, v, 'a'::tsquery) = ts_rank('{0.1,0.2,0.4,1.0}', v, 'a'::tsquery) FROM fts"),
+        "true"
+    );
+
+    // wektory: rzutowanie w obie strony i przypisanie tablicy liczb do kolumny wektorowej
+    db.execute("CREATE TABLE vecs (id INT PRIMARY KEY, v VECTOR(3), h HALFVEC(2), a INT[])", &[]).unwrap();
+    db.execute("INSERT INTO vecs VALUES (1, ARRAY[1,2,3], ARRAY[1.5,2.5], ARRAY[4,5,6])", &[]).unwrap();
+    assert_eq!(
+        show(&db, "SELECT v::real[], h::real[], a::vector, a::vector::real[] FROM vecs"),
+        "{1,2,3}|{1.5,2.5}|[4,5,6]|{4,5,6}"
+    );
+    for (sql, expected) in [
+        ("SELECT '[1,2]'::vector::int[]", "42846"),
+        ("SELECT '{1:1}/2'::sparsevec::real[]", "42846"),
+        ("SELECT jsonb_build_object(ARRAY[1], 2)", "22023"),
+        ("SELECT array_to_tsvector(ARRAY['a',NULL])", "22004"),
+        ("SELECT array_to_tsvector(ARRAY['a',''])", "22023"),
+    ] {
+        assert_eq!(code(&db, sql), expected, "{sql}");
+    }
+    db.check_integrity().unwrap();
+}

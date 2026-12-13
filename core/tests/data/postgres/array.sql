@@ -346,3 +346,44 @@ ARRAY(SELECT s FROM generate_subscripts('[0:2]={a,b,c}'::text[], 1, true) s)
 ARRAY(SELECT s FROM generate_subscripts('{{1,2},{3,4}}'::int[], 2) s)
 ARRAY(SELECT s FROM generate_subscripts('{}'::int[], 1) s)
 ARRAY(SELECT a || ':' || coalesce(b, '-') FROM unnest(ARRAY[1,2,3], ARRAY['x','y']) u(a, b))
+-- krok 2b: JSON, pełny tekst i wektory z tablicami
+to_jsonb(ARRAY[1,2,3])
+to_jsonb(ARRAY[[1,2],[3,4]])
+to_jsonb(ARRAY[1,NULL,2])
+to_jsonb('{}'::int[])
+to_json(ARRAY[1,2,3])
+to_json(ARRAY[[1,2],[3,4]])
+to_json('{}'::int[])
+'{"a":{"b":1}}'::jsonb #> ARRAY['a','b']
+'{"a":{"b":"hi"}}'::jsonb #>> ARRAY['a','b']
+'{"a":{"b":1}}'::json #> ARRAY['a','b']
+'{"a":{"b":"hi"}}'::json #>> ARRAY['a','b']
+'{"a":1,"b":2}'::jsonb ?| ARRAY['b','c']
+'{"a":1,"b":2}'::jsonb ?& ARRAY['a','b']
+'{"a":1,"b":2}'::jsonb ?& ARRAY['a','c']
+'{"a":1,"b":2,"c":3}'::jsonb - ARRAY['a','c']
+'["a","b","c"]'::jsonb - ARRAY['a','c']
+'{"a":1,"b":2}'::jsonb - ARRAY['a',NULL]
+'{"a":{"b":1,"c":2}}'::jsonb #- ARRAY['a','b']
+jsonb_set('{"a":{"b":1}}'::jsonb, ARRAY['a','b'], '99'::jsonb)
+jsonb_insert('{"a":[1,2]}'::jsonb, ARRAY['a','1'], '99'::jsonb)
+jsonb_build_object(ARRAY[1], 2)
+tsvector_to_array('b:1 a:2 c'::tsvector)
+tsvector_to_array(''::tsvector)
+tsvector_to_array(NULL::tsvector)
+array_to_tsvector(ARRAY['b','a','b'])
+array_to_tsvector('{}'::text[])
+array_to_tsvector(ARRAY['a',NULL])
+array_to_tsvector(ARRAY['a',''])
+ts_delete('a:1 b:2 c:3'::tsvector, ARRAY['a','c'])
+ts_delete('a:1 b:2'::tsvector, ARRAY['a',NULL])
+setweight('a:1 b:2 c:3'::tsvector, 'A', ARRAY['a','c'])
+ts_filter('a:1A b:2B c:3C'::tsvector, ARRAY['a','c']::char[])
+ts_rank(ARRAY[0.1,0.2,0.4,1.0]::real[], 'a:1A b:2D'::tsvector, 'a'::tsquery)
+ts_rank(ARRAY[0.1,0.2,0.4,1.0], 'a:1A b:2D'::tsvector, 'a'::tsquery)
+'[1,2,3]'::vector::real[]
+'[1.5,2.5]'::halfvec::real[]
+ARRAY[1,2,3]::real[]::vector
+ARRAY[1,2,3]::int[]::halfvec
+'[1,2]'::vector::int[]
+'{1:1}/2'::sparsevec::real[]

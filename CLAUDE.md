@@ -222,7 +222,10 @@ czas i awarie – jak TigerBeetle).
    (`array_append/prepend/cat`, `array_ndims/dims/lower/upper/length`, `cardinality`, `array_position(s)`, `array_remove/replace`,
    `array_to_string`, `string_to_array`, `array_fill`, `trim_array`, `array_reverse`, `array_sort`, `array_shuffle`, `array_sample`,
    `generate_subscripts`), agregat `array_agg` (skalary, tablice, okna; bez powiększania `Accumulator`), `VARIADIC` (`concat`,
-   `concat_ws`, `json(b)_build_array/object`, `json(b)_extract_path(_text)`). Następny: krok 2b (dziury w JSON, pełnym tekście i wektorach).
+   `concat_ws`, `json(b)_build_array/object`, `json(b)_extract_path(_text)`); ✅ krok 2b – integracja z JSON (`to_jsonb`/`to_json`
+   tablic, ścieżki i listy kluczy z dowolnego `text[]` także w GIN `?|`/`?&`, `jsonb - text[]`), pełnym tekstem (`tsvector_to_array`,
+   `array_to_tsvector`, `ts_delete`/`setweight`/`ts_filter`/`ts_rank` z tablicą) i wektorami (`vector::real[]`, `halfvec::real[]`,
+   tablica liczb → wektor także przy przypisaniu). Następny: krok 3 (JDBC `java.sql.Array`, nowy protokół, Hibernate/Flyway/Liquibase).
    Tablice w JDBC idą na razie jako tekst (wire bez zmian – krok 3).
 
 ## Stan obecny (fazy 1–8, 9a–9e; wydania 0.1.0 i 0.2.0 w Maven Central)
@@ -629,8 +632,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   jak w PostgreSQL (`compare` = porównanie kluczy z `top_key`; na górze pusta tablica jest mniejsza od `null`, klucze obiektu
   w kolejności zapisu). `json` nie ma równości ani kolejności: ORDER BY, GROUP BY, DISTINCT, UNION, okna i `count(DISTINCT)`
   dają 42883 (`DataType::require`), klucz i indeks – 42704 (`no_btree`). Operatory mają moc `bp::OTHER` (jak w PostgreSQL:
-  `j->'a' = 'x'` to `(j->'a') = 'x'`). Ścieżki i listy kluczy tylko jako literał tekstowy `'{a,b}'` (brak typu tablicowego;
-  parametr albo kolumna → `0A000`). `jsonb_agg` bierze też NULL (jako `null`), oba agregaty nie są przesuwne w oknach
+  `j->'a' = 'x'` to `(j->'a') = 'x'`). Ścieżki i listy kluczy (`#>`, `#>>`, `?|`, `?&`, `#-`, `- text[]`, `jsonb_set`/`insert`)
+  przyjmują dowolne wyrażenie `text[]` (0.3.0 krok 2b). `jsonb_agg` bierze też NULL (jako `null`), oba agregaty nie są przesuwne w oknach
   (liczone od nowa). `json_agg` i `json_object_agg` pominięte – formatowania wyniku nie dało się sprawdzić w PostgreSQL.
 - **Funkcje w FROM** (`NodeKind::Function`): argumenty wiąże się w `leaves` z tabelami stojącymi wcześniej (jak w PostgreSQL
   zawsze LATERAL). Gdy czytają kolumny, funkcja musi być prawą stroną INNER/LEFT JOIN-a, którego lewa strona zawiera te
@@ -945,14 +948,14 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `sqrt`/`exp`/`ln`/`log`/`power` dla `numeric` (`0A000` z podpowiedzią rzutowania na `double precision`), `log(b, x)`, `width_bucket`;
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
 - Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`, `LATERAL (SELECT ...)`.
-- Tablice (po kroku 1): brak funkcji i operatorów tablicowych (krok 2), `java.sql.Array` w JDBC (krok 3, dziś tekst) i GIN `array_ops` (krok 4);
+- Tablice (po kroku 2b): brak `java.sql.Array` w JDBC (krok 3, dziś tekst) i GIN `array_ops` (krok 4);
   brak pliku testowego formatu 19 (`tests/data/`) – dopisać przy wydaniu 0.3.0, gdy format będzie ostateczny.
 - GIN: tylko jedna część (wielokolumnowy → `0A000`), bez `fastupdate`, parametrów klas operatorów i `gin_pending_list_limit`; `OR` między
   osobnymi członami WHERE nie używa indeksu (`v @@ 'a' OR v @@ 'b'`; `v @@ 'a | b'` – tak); `j <@ stała` bez indeksu (jak w PostgreSQL);
   wpis na parę (term, wiersz) – indeks większy niż w PostgreSQL (tam skompresowane listy wierszy); klucze wierszy z indeksu zbierane
   w pamięci przed odczytem pierwszego wiersza (`LIMIT` nie przerywa zbierania). JDBC `getIndexInfo` nie odróżnia GIN (kolumna `TYPE` =
   `tableIndexOther` jak w pgjdbc; protokół bez zmian), API Rusta tak (`IndexInfo::method`).
-- Pełny tekst (8c1):   `tsvector_to_array` i innych funkcji z tablicami (`0A000`, wpisane w `fts.differences`), `CREATE TEXT SEARCH CONFIGURATION`/słowników,
+- Pełny tekst (8c1): brak `CREATE TEXT SEARCH CONFIGURATION`/słowników,
   `ts_stat`, `ts_rewrite`, `ts_debug`, `ts_lexize`, `ts_parse`; domyślna konfiguracja (`default_text_search_config`) to zawsze `english`.
   Litery spoza ASCII rozpoznajemy wg Unicode (Rust), PostgreSQL – wg locale bazy, więc w rzadkich znakach podział może się różnić.
 - **Wersja stemmerów = część formatu danych**: nowa wersja `snowball_stemmers_rs` może dać inne leksemy, a wtedy zapisane `tsvector`
@@ -960,14 +963,13 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Dlatego wersja jest przypięta dokładnie (`=1.1.0`). Właściciel chce najnowszego Snowball, więc nową wersję bierzemy, ale świadomie: przed
   pierwszym wydaniem bez ograniczeń, po nim – w wersji głównej Jadeite, z testem zgodności (nowe `.differences`) i informacją o REINDEX.
 - Wektory (8d1): bez IVFFlat; `avg`/`sum` wektorów
-  w oknie z ruchomym początkiem liczone od nowa (suma w f32 zależy od kolejności, `is_double`); brak typu tablicowego, więc nie ma
-  `vector::real[]` i funkcji zwracających tablice; `halfvec` z tablicy `double precision` idzie przez `real` (podwójne zaokrąglenie
-  w skrajnych przypadkach). Ciągi bitów: brak `substring`, `overlay` i `position`.
+  w oknie z ruchomym początkiem liczone od nowa (suma w f32 zależy od kolejności, `is_double`); `halfvec` z tablicy `double precision`
+  idzie przez `real` (podwójne zaokrąglenie w skrajnych przypadkach). Ciągi bitów: brak `substring`, `overlay` i `position`.
 - HNSW (8d2b): budowa jednowątkowa, wiersz po wierszu przez pager (pgvector buduje w pamięci i równolegle; 100 tys. × 128 – patrz wyniki);
   wolne strony węzłów wracają do pliku tylko przy `DROP INDEX`/przepisaniu/`DELETE` bez `WHERE`; jedna kolumna; koszt w planerze
   nie zależy od `LIMIT` (zawsze `ef_search` odczytów); limit pamięci `iterative_scan` przybliżony; poza testem zgodności (wynik przybliżony).
 - JSON: brak `jsonpath`, `json_agg`/`json_object_agg`,
-  `ORDER BY` w agregacie, `jsonb - text[]`, `jsonb_set_lax`, `jsonb_path_*`; ścieżki tylko jako literał.
+  `ORDER BY` w agregacie, `jsonb_set_lax`, `jsonb_path_*`.
 - Indeksy: bez `DESC`, `NULLS`, `COLLATE`, `INCLUDE`, `CONCURRENTLY`; implikacja dla indeksów częściowych tylko prosta
   (PostgreSQL dowodzi też `x > 10` ⇒ `x > 5`).
 - Widoki zmaterializowane: brak `WITH (...)`, `USING`, `TABLESPACE`, `ALTER MATERIALIZED VIEW` poza `RENAME`; `REFRESH` trzyma nowe wiersze

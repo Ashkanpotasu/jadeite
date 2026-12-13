@@ -1182,23 +1182,13 @@ impl<'a> Binder<'a> {
         })
     }
 
-    /// `x::typ`, `CAST(x AS typ)`. `ARRAY[...]::typ[]` przekazuje typ elementów do literałów w środku (jak w PostgreSQL),
-    /// tablica liczb rzutowana na wektor idzie przez `vecfn::from_array`.
+    /// `x::typ`, `CAST(x AS typ)`. `ARRAY[...]::typ[]` przekazuje typ elementów do literałów w środku (jak w PostgreSQL).
     #[inline(never)]
     fn cast(&self, expr: &Expr, to: DataType) -> Result<Typed> {
         let e = match expr {
             Expr::Array(list, pos) if to.element().is_some() => at(self.array(list, to.element().map(DataType::general)), *pos)?,
             e => self.bind(e)?,
         };
-        if to.is_vector()
-            && let Ty::Is(from) = e.1
-            && let Some(elem) = from.element()
-        {
-            if !elem.is_number() {
-                return Err(sql_err("42846", format!("cannot cast type {} to {}", from.base_name(), to.base_name())));
-            }
-            return Ok(vecfn::from_array(e.0, to));
-        }
         let string = |t: DataType| t.is_string() || t.is_bits();
         let (e, ty) = match e.1 {
             // VARCHAR(n) i BIT(n) w jawnym rzutowaniu obcinają (bit także dopełnia), więc literał musi przejść przez `cast`

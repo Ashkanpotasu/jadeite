@@ -955,8 +955,12 @@ pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
             || (from.is_bits() && matches!(to, DataType::Integer | DataType::BigInt)));
     // tablica → tablica: rzutowanie każdego elementu
     let arrays = matches!((from.element(), to.element()), (Some(f), Some(t)) if can_cast(f, t, explicit));
+    // vector/halfvec → real[] oraz tablica liczb → wektor (jak w pgvector: jawnie i przy przypisaniu)
+    let vec_array = (matches!(from, DataType::Vector(_) | DataType::HalfVec(_)) && to.element() == Some(DataType::Real))
+        || (from.element().is_some_and(DataType::is_number) && to.is_vector());
     from.general() == to.general()
         || arrays
+        || vec_array
         || moments
         || to.is_string()
         || (from.is_number() && to.is_number())
@@ -994,6 +998,13 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
             let to = t.element();
             Ok(Value::from(a.map(to, |v| cast(v, to, explicit))?))
         }
+        (Value::Vector(v), DataType::Array(t)) if t.element() == DataType::Real => {
+            Ok(Value::from(Array::new(DataType::Real, v.values().iter().copied().map(Value::Real).collect())))
+        }
+        (Value::HalfVec(v), DataType::Array(t)) if t.element() == DataType::Real => {
+            Ok(Value::from(Array::new(DataType::Real, v.to_f32().into_iter().map(Value::Real).collect())))
+        }
+        (Value::Array(a), t) if t.is_vector() => cast_vector(super::vecfn::array_to_vector(*a)?, t),
         (Value::Json(j), DataType::Jsonb) => Jsonb::parse(j.as_str()).map(Value::Jsonb),
         (Value::Jsonb(j), DataType::Json) => Ok(Value::Json(Json::from_stored(j.to_string()))),
         (Value::Jsonb(j), t) if t != DataType::Jsonb => {

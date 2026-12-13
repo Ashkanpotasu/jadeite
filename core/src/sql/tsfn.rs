@@ -1,8 +1,8 @@
 //! Funkcje i operatory wyszukiwania pełnotekstowego w SQL: wiązanie typów (wybór wariantu jak w PostgreSQL)
 //! i wykonanie. Wszystkie dają NULL dla argumentu NULL.
 
+use super::array::Array;
 use super::expr::{Bound, Subqueries, Ty, Typed, coerce, eval, no_operator};
-use super::json::parse_text_array;
 use super::ast::BinOp;
 use super::tsconfig::{self, Config};
 use super::tsearch::{Lexeme, MAX_DISTANCE, Node, Op, Position, TsQuery, TsVector};
@@ -35,19 +35,21 @@ pub enum TsFn {
     QueryNot,
     /// `[a, b]` albo `[a, b, odległość]`
     QueryPhrase,
-    /// `[tsvector, waga]`; lista leksemów (literał) albo wszystkie
-    SetWeight(Option<Box<[String]>>),
+    /// `[tsvector, waga]` albo `[tsvector, waga, text[]]`
+    SetWeight,
     Strip,
     Length,
+    TsvectorToArray,
     NumNode,
     QueryTree,
-    /// `[tsvector, leksem]`
+    /// `[tsvector, leksem | text[]]`
     Delete,
-    /// maska wag (A = 8 ... D = 1)
-    Filter(u8),
-    ArrayToTsvector(Box<[String]>),
-    /// `[tsvector, tsquery]` albo z normalizacją na końcu
-    Rank { cd: bool, weights: [f32; 4] },
+    /// `[tsvector, char[]]`
+    Filter,
+    /// `[text[]]`
+    ArrayToTsvector,
+    /// `[tsvector, tsquery [, norm]]` albo `[real[], tsvector, tsquery [, norm]]` (`has_weights = true`)
+    Rank { cd: bool, has_weights: bool },
     /// `[konfiguracja, tekst, tsquery]` albo z opcjami na końcu
     Headline,
 }
@@ -108,13 +110,26 @@ fn text(a: Typed) -> Result<Option<Bound>> {
     })
 }
 
-/// Lista z literału tablicy (`'{a,b}'`); tablic jako typu jeszcze nie ma.
-fn literal_list(a: &Typed, what: &str) -> Result<Option<Vec<Option<String>>>> {
-    match a {
-        (Bound::Const(Value::Null), _) => Ok(None),
-        (Bound::Const(Value::Text(s)), Ty::Unknown) => parse_text_array(s).map(Some),
-        _ => Err(sql_err("0A000", format!("only a literal array ('{{...}}') is supported as {what}: arrays are not supported yet"))),
-    }
+/// Argument `text[]` (literał `'{a,b}'` lub dowolne wyrażenie tablicowe o elementach napisowych).
+fn text_array(a: Typed) -> Result<Option<Bound>> {
+    let coerced = coerce(a, DataType::Text.array_of())?;
+    Ok(match coerced.1 {
+        Ty::Is(t) if t.element().is_some_and(DataType::is_string) => Some(coerced.0),
+        _ => None,
+    })
+}
+
+/// Argument `real[]` dla wag `ts_rank` (przyjmuje też inne tablice liczb przez niejawne rzutowanie).
+fn real_array(a: Typed) -> Result<Option<Bound>> {
+    let real_arr = DataType::Real.array_of();
+    let coerced = coerce(a, real_arr)?;
+    Ok(match coerced.1 {
+        Ty::Is(t) if t.element() == Some(DataType::Real) => Some(coerced.0),
+        Ty::Is(t) if t.element().is_some_and(DataType::is_number) => {
+            Some(Bound::Cast { expr: Box::new(coerced.0), to: real_arr, explicit: false })
+        }
+        _ => None,
+    })
 }
 
 fn weight_code(c: char) -> Result<u8> {
@@ -127,18 +142,21 @@ fn weight_code(c: char) -> Result<u8> {
     }
 }
 
-fn rank_weights(list: Vec<Option<String>>) -> Result<[f32; 4]> {
-    if list.len() < 4 {
+fn rank_weights(arr: &Array) -> Result<[f32; 4]> {
+    if arr.elements().len() < 4 {
         return Err(sql_err("2202E", "array of weight is too short"));
     }
     let mut w = WEIGHTS;
-    for (i, x) in list.into_iter().take(4).enumerate() {
-        let Some(x) = x else { return Err(sql_err("22004", "array of weight must not contain nulls")) };
-        let v: f32 = x.trim().parse().map_err(|_| sql_err("22P02", format!("invalid input syntax for type real: \"{x}\"")))?;
+    for (i, x) in arr.elements().iter().take(4).enumerate() {
+        let v = match x {
+            Value::Null => return Err(sql_err("22004", "array of weight must not contain nulls")),
+            Value::Real(r) => *r,
+            _ => return Err(Error::Corruption("real weight expected".into())),
+        };
         if v >= 0.0 {
             w[i] = v;
         }
-        if w[i] > 1.0 {
+        if v.is_nan() || w[i] > 1.0 {
             return Err(sql_err("22023", "weight out of range"));
         }
     }
@@ -172,26 +190,19 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
         }
         "setweight" if n == 2 || n == 3 => {
             let list = match n {
-                3 => {
-                    let l = literal_list(&args[2], "the lexeme list")?;
-                    args.pop();
-                    match l {
-                        None => return Ok((Bound::Const(Value::Null), TSVECTOR)),
-                        Some(l) => Some(l.into_iter().flatten().collect()),
-                    }
-                }
+                3 => Some(text_array(args.pop().ok_or_else(missing)?)?.ok_or_else(missing)?),
                 _ => None,
             };
             let w = text(args.pop().ok_or_else(missing)?)?.ok_or_else(missing)?;
             let v = of(args.pop().ok_or_else(missing)?, DataType::TsVector)?.ok_or_else(missing)?;
-            Ok(call(TsFn::SetWeight(list), vec![v, w], DataType::TsVector))
+            Ok(call(TsFn::SetWeight, [v, w].into_iter().chain(list).collect(), DataType::TsVector))
         }
         "strip" | "length" | "tsvector_to_array" if n == 1 => {
             let v = of(args.remove(0), DataType::TsVector)?.ok_or_else(missing)?;
             match name {
                 "strip" => Ok(call(TsFn::Strip, vec![v], DataType::TsVector)),
                 "length" => Ok(call(TsFn::Length, vec![v], DataType::Integer)),
-                _ => Err(sql_err("0A000", "tsvector_to_array is not supported: arrays are not supported yet")),
+                _ => Ok(call(TsFn::TsvectorToArray, vec![v], DataType::Text.array_of())),
             }
         }
         "numnode" | "querytree" | "tsquery_not" if n == 1 => {
@@ -212,52 +223,30 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
             Ok(call(TsFn::QueryPhrase, [a, b].into_iter().chain(d).collect(), DataType::TsQuery))
         }
         "ts_delete" if n == 2 => {
-            let word = text(args.pop().ok_or_else(missing)?)?.ok_or_else(missing)?;
+            let arg = args.pop().ok_or_else(missing)?;
+            let what = match arg.1 {
+                Ty::Is(t) if t.element().is_some_and(DataType::is_string) => arg.0,
+                _ => text(arg)?.ok_or_else(missing)?,
+            };
             let v = of(args.pop().ok_or_else(missing)?, DataType::TsVector)?.ok_or_else(missing)?;
-            Ok(call(TsFn::Delete, vec![v, word], DataType::TsVector))
+            Ok(call(TsFn::Delete, vec![v, what], DataType::TsVector))
         }
         "ts_filter" if n == 2 => {
-            let Some(list) = literal_list(&args[1], "the weight list")? else {
-                return Ok((Bound::Const(Value::Null), TSVECTOR));
-            };
-            let mut mask = 0u8;
-            for w in list {
-                let w = w.ok_or_else(|| sql_err("22004", "weight array may not contain nulls"))?;
-                let mut chars = w.chars();
-                match (chars.next(), chars.next()) {
-                    (Some(c), None) => mask |= 1 << weight_code(c)?,
-                    _ => return Err(sql_err("22023", format!("unrecognized weight: \"{w}\""))),
-                }
-            }
-            args.pop();
+            let list = text_array(args.pop().ok_or_else(missing)?)?.ok_or_else(missing)?;
             let v = of(args.pop().ok_or_else(missing)?, DataType::TsVector)?.ok_or_else(missing)?;
-            Ok(call(TsFn::Filter(mask), vec![v], DataType::TsVector))
+            Ok(call(TsFn::Filter, vec![v, list], DataType::TsVector))
         }
         "array_to_tsvector" if n == 1 => {
-            let Some(list) = literal_list(&args[0], "the lexeme list")? else {
-                return Ok((Bound::Const(Value::Null), TSVECTOR));
-            };
-            let mut words = Vec::with_capacity(list.len());
-            for w in list {
-                let w = w.ok_or_else(|| sql_err("22004", "lexeme array may not contain nulls"))?;
-                if w.is_empty() {
-                    return Err(sql_err("22023", "lexeme array may not contain empty strings"));
-                }
-                words.push(w);
-            }
-            Ok(call(TsFn::ArrayToTsvector(words.into()), vec![], DataType::TsVector))
+            let list = text_array(args.remove(0))?.ok_or_else(missing)?;
+            Ok(call(TsFn::ArrayToTsvector, vec![list], DataType::TsVector))
         }
         "ts_rank" | "ts_rank_cd" if (2..=4).contains(&n) => {
             // ([wagi,] dokument, zapytanie [, normalizacja])
-            let weights_first = n == 4 || (n == 3 && args[1].1 == TSVECTOR);
+            let weights_first = n == 4 || (n == 3 && (args[1].1 == TSVECTOR || matches!(args[0].1, Ty::Is(t) if t.is_array())));
             let weights = if weights_first {
-                let w = args.remove(0);
-                match literal_list(&w, "the weight array")? {
-                    None => return Ok((Bound::Const(Value::Null), Ty::Is(DataType::Real))),
-                    Some(l) => rank_weights(l)?,
-                }
+                Some(real_array(args.remove(0))?.ok_or_else(missing)?)
             } else {
-                WEIGHTS
+                None
             };
             let norm = match args.len() {
                 3 => Some(of(args.pop().ok_or_else(missing)?, DataType::Integer)?.ok_or_else(missing)?),
@@ -265,8 +254,9 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
             };
             let q = of(args.pop().ok_or_else(missing)?, DataType::TsQuery)?.ok_or_else(missing)?;
             let v = of(args.pop().ok_or_else(missing)?, DataType::TsVector)?.ok_or_else(missing)?;
-            let f = TsFn::Rank { cd: name == "ts_rank_cd", weights };
-            Ok(call(f, [v, q].into_iter().chain(norm).collect(), DataType::Real))
+            let f = TsFn::Rank { cd: name == "ts_rank_cd", has_weights: weights.is_some() };
+            let out: Vec<Bound> = weights.into_iter().chain([v, q]).chain(norm).collect();
+            Ok(call(f, out, DataType::Real))
         }
         "ts_headline" if (2..=4).contains(&n) => {
             // ([konfiguracja,] dokument, zapytanie [, opcje])
@@ -412,10 +402,15 @@ pub fn eval_ts(c: &TsCall, row: &[Value], cx: Subqueries) -> Result<Value> {
             let q = query(&a[0])?;
             Value::TsQuery(TsQuery::new(q.root().map(|n| Node::Not(Box::new(n.clone()))))?)
         }
-        TsFn::SetWeight(list) => {
+        TsFn::SetWeight => {
             let w = string(&a[1])?;
             let code = weight_code(w.chars().next().unwrap_or('\0'))?;
-            let listed = |word: &str| list.as_ref().is_none_or(|l| l.iter().any(|x| x == word));
+            let list: Option<Vec<&str>> = match a.get(2) {
+                Some(Value::Array(arr)) => Some(arr.elements().iter().filter_map(Value::as_str).collect()),
+                Some(_) => return Err(Error::Corruption("text[] argument expected".into())),
+                None => None,
+            };
+            let listed = |word: &str| list.as_ref().is_none_or(|l| l.contains(&word));
             map_lexemes(vector(&a[0])?, |l| {
                 if !listed(&l.word) {
                     return Some(l.clone());
@@ -425,6 +420,10 @@ pub fn eval_ts(c: &TsCall, row: &[Value], cx: Subqueries) -> Result<Value> {
         }
         TsFn::Strip => map_lexemes(vector(&a[0])?, |l| Some(Lexeme { word: l.word.clone(), positions: Box::new([]) }))?,
         TsFn::Length => Value::Integer(vector(&a[0])?.lexemes().len() as i32),
+        TsFn::TsvectorToArray => {
+            let items = vector(&a[0])?.lexemes().iter().map(|l| Value::Text(l.word.to_string())).collect();
+            Array::new(DataType::Text, items).into()
+        }
         TsFn::NumNode => Value::Integer(query(&a[0])?.root().map_or(0, Node::count) as i32),
         TsFn::QueryTree => Value::Text(match query(&a[0])?.root() {
             None => String::new(),
@@ -433,24 +432,63 @@ pub fn eval_ts(c: &TsCall, row: &[Value], cx: Subqueries) -> Result<Value> {
                 None => "T".into(),
             },
         }),
-        TsFn::Delete => {
-            let word = string(&a[1])?;
-            map_lexemes(vector(&a[0])?, |l| (&*l.word != word).then(|| l.clone()))?
+        TsFn::Delete => match &a[1] {
+            Value::Array(arr) => {
+                let drop: Vec<&str> = arr.elements().iter().filter_map(Value::as_str).collect();
+                map_lexemes(vector(&a[0])?, |l| (!drop.contains(&l.word.as_ref())).then(|| l.clone()))?
+            }
+            other => {
+                let word = string(other)?;
+                map_lexemes(vector(&a[0])?, |l| (&*l.word != word).then(|| l.clone()))?
+            }
+        },
+        TsFn::Filter => {
+            let Value::Array(arr) = &a[1] else { return Err(Error::Corruption("text[] argument expected".into())) };
+            let mut mask = 0u8;
+            for item in arr.elements() {
+                let w = match item {
+                    Value::Null => return Err(sql_err("22004", "weight array may not contain nulls")),
+                    v => string(v)?,
+                };
+                let mut chars = w.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => mask |= 1 << weight_code(c)?,
+                    _ => return Err(sql_err("22023", format!("unrecognized weight: \"{w}\""))),
+                }
+            }
+            map_lexemes(vector(&a[0])?, |l| {
+                let positions: Box<[Position]> = l.positions.iter().copied().filter(|p| mask & (1 << p.weight()) != 0).collect();
+                (!positions.is_empty()).then(|| Lexeme { word: l.word.clone(), positions })
+            })?
         }
-        TsFn::Filter(mask) => map_lexemes(vector(&a[0])?, |l| {
-            let positions: Box<[Position]> = l.positions.iter().copied().filter(|p| mask & (1 << p.weight()) != 0).collect();
-            (!positions.is_empty()).then(|| Lexeme { word: l.word.clone(), positions })
-        })?,
-        TsFn::ArrayToTsvector(words) => Value::TsVector(TsVector::build(
-            words.iter().map(|w| Lexeme { word: w.as_str().into(), positions: Box::new([]) }).collect(),
-        )?),
-        TsFn::Rank { cd, weights } => {
-            let norm = match a.get(2) {
+        TsFn::ArrayToTsvector => {
+            let Value::Array(arr) = &a[0] else { return Err(Error::Corruption("text[] argument expected".into())) };
+            let mut lexemes = Vec::with_capacity(arr.elements().len());
+            for item in arr.elements() {
+                let w = match item {
+                    Value::Null => return Err(sql_err("22004", "lexeme array may not contain nulls")),
+                    v => string(v)?,
+                };
+                if w.is_empty() {
+                    return Err(sql_err("22023", "lexeme array may not contain empty strings"));
+                }
+                lexemes.push(Lexeme { word: w.into(), positions: Box::new([]) });
+            }
+            Value::TsVector(TsVector::build(lexemes)?)
+        }
+        TsFn::Rank { cd, has_weights } => {
+            let (weights, off) = if *has_weights {
+                let Value::Array(arr) = &a[0] else { return Err(Error::Corruption("real[] argument expected".into())) };
+                (rank_weights(arr)?, 1)
+            } else {
+                (WEIGHTS, 0)
+            };
+            let norm = match a.get(off + 2) {
                 Some(n) => int(n)? as i32,
                 None => 0,
             };
-            let (v, q) = (vector(&a[0])?, query(&a[1])?);
-            Value::Real(if *cd { tsmatch::rank_cd(weights, v, q, norm) } else { tsmatch::rank(weights, v, q, norm) })
+            let (v, q) = (vector(&a[off])?, query(&a[off + 1])?);
+            Value::Real(if *cd { tsmatch::rank_cd(&weights, v, q, norm) } else { tsmatch::rank(&weights, v, q, norm) })
         }
         TsFn::Headline => {
             let options = match a.get(3) {

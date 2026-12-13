@@ -40,33 +40,31 @@ pub enum JsonOp {
     AggPair,
 }
 
-/// Wywołanie operatora lub funkcji JSON. `path` = stała tablica tekstów (ścieżka albo lista
-/// kluczy), bo typów tablicowych jeszcze nie ma – podaje się je tylko literałem `'{a,b}'`.
+/// Wywołanie operatora lub funkcji JSON.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JsonCall {
     pub op: JsonOp,
     pub args: Vec<Bound>,
-    pub path: Vec<Option<String>>,
 }
 
 const JSONB: Ty = Ty::Is(DataType::Jsonb);
 const TEXT: Ty = Ty::Is(DataType::Text);
 
-fn call(op: JsonOp, args: Vec<Bound>, path: Vec<Option<String>>, ty: Ty) -> Typed {
-    (Bound::Json(Box::new(JsonCall { op, args, path })), ty)
+fn call(op: JsonOp, args: Vec<Bound>, ty: Ty) -> Typed {
+    (Bound::Json(Box::new(JsonCall { op, args })), ty)
 }
 
 fn is_text(t: Ty) -> bool {
     matches!(t, Ty::Is(t) if t.is_string())
 }
 
-/// Literał tablicy tekstów; `Ok(None)` dla NULL.
-fn literal_array(a: &Typed) -> Result<Option<Vec<Option<String>>>> {
-    match a {
-        (Bound::Const(Value::Null), _) => Ok(None),
-        (Bound::Const(Value::Text(s)), Ty::Unknown) => json::parse_text_array(s).map(Some),
-        _ => Err(sql_err("0A000", "only a literal text array ('{a,b}') is supported here: arrays are not supported yet")),
-    }
+/// Argument `text[]` (literał `'{a,b}'` jest parsowany jako tablica tekstów; inne tablice napisów też pasują).
+fn text_array(a: Typed) -> Result<Option<Bound>> {
+    let coerced = coerce(a, DataType::Text.array_of())?;
+    Ok(match coerced.1 {
+        Ty::Is(t) if t.element().is_some_and(DataType::is_string) => Some(coerced.0),
+        _ => None,
+    })
 }
 
 /// `jsonb || jsonb` (literał bez typu po drugiej stronie też jest `jsonb`).
@@ -80,7 +78,7 @@ pub fn bind_op(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     let missing = || no_operator(op.symbol(), types.0, types.1);
     if op == BinOp::Concat {
         let (l, r) = (coerce(l, DataType::Jsonb)?, coerce(r, DataType::Jsonb)?);
-        return Ok(call(JsonOp::Concat, vec![l.0, r.0], vec![], JSONB));
+        return Ok(call(JsonOp::Concat, vec![l.0, r.0], JSONB));
     }
     // literał bez typu obok jsonb w operatorze (jsonb, jsonb) przyjmuje typ jsonb
     let l = match (op, l.1, r.1) {
@@ -95,8 +93,8 @@ pub fn bind_op(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
         }
         _ => return Err(missing()),
     };
-    let jsonb_only = |op: JsonOp, args: Vec<Bound>, path, ty| {
-        if left == DataType::Jsonb { Ok(call(op, args, path, ty)) } else { Err(missing()) }
+    let jsonb_only = |op: JsonOp, args: Vec<Bound>, ty| {
+        if left == DataType::Jsonb { Ok(call(op, args, ty)) } else { Err(missing()) }
     };
     let bool_ty = Ty::Is(DataType::Boolean);
     match op {
@@ -105,18 +103,17 @@ pub fn bind_op(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
                 Ty::Unknown => coerce(r, DataType::Text)?,
                 Ty::Is(DataType::Integer | DataType::SmallInt) => r,
                 t if is_text(t) => r,
+                Ty::Is(t) if op == BinOp::Sub && t.element().is_some_and(DataType::is_string) => r,
                 _ => return Err(missing()),
             };
             match op {
-                BinOp::Get => Ok(call(JsonOp::Get, vec![l.0, r.0], vec![], Ty::Is(left))),
-                BinOp::GetText => Ok(call(JsonOp::GetText, vec![l.0, r.0], vec![], TEXT)),
-                _ => jsonb_only(JsonOp::Delete, vec![l.0, r.0], vec![], JSONB),
+                BinOp::Get => Ok(call(JsonOp::Get, vec![l.0, r.0], Ty::Is(left))),
+                BinOp::GetText => Ok(call(JsonOp::GetText, vec![l.0, r.0], TEXT)),
+                _ => jsonb_only(JsonOp::Delete, vec![l.0, r.0], JSONB),
             }
         }
         BinOp::Path | BinOp::PathText | BinOp::ExistsAny | BinOp::ExistsAll | BinOp::DeletePath => {
-            if r.1 != Ty::Unknown {
-                return Err(missing());
-            }
+            let Some(path) = text_array(r)? else { return Err(missing()) };
             let (json_op, ty) = match op {
                 BinOp::Path => (JsonOp::Path, Ty::Is(left)),
                 BinOp::PathText => (JsonOp::PathText, TEXT),
@@ -124,10 +121,9 @@ pub fn bind_op(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
                 BinOp::ExistsAll => (JsonOp::ExistsAll, bool_ty),
                 _ => (JsonOp::DeletePath, JSONB),
             };
-            let Some(path) = literal_array(&r)? else { return Ok((Bound::Const(Value::Null), ty)) };
             match json_op {
-                JsonOp::Path | JsonOp::PathText => Ok(call(json_op, vec![l.0], path, ty)),
-                _ => jsonb_only(json_op, vec![l.0], path, ty),
+                JsonOp::Path | JsonOp::PathText => Ok(call(json_op, vec![l.0, path], ty)),
+                _ => jsonb_only(json_op, vec![l.0, path], ty),
             }
         }
         BinOp::Contains | BinOp::ContainedBy => {
@@ -136,14 +132,14 @@ pub fn bind_op(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
                 return Err(missing());
             }
             let op = if op == BinOp::Contains { JsonOp::Contains } else { JsonOp::ContainedBy };
-            jsonb_only(op, vec![l.0, r.0], vec![], bool_ty)
+            jsonb_only(op, vec![l.0, r.0], bool_ty)
         }
         BinOp::Exists => {
             let r = coerce(r, DataType::Text)?;
             if !is_text(r.1) {
                 return Err(missing());
             }
-            jsonb_only(JsonOp::Exists, vec![l.0, r.0], vec![], bool_ty)
+            jsonb_only(JsonOp::Exists, vec![l.0, r.0], bool_ty)
         }
         _ => Err(missing()),
     }
@@ -192,8 +188,8 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
             if a.1 == Ty::Unknown {
                 return Err(sql_err("42804", "could not determine polymorphic type because input has type unknown"));
             }
-            Ok(if name == "to_jsonb" { call(JsonOp::ToJsonb, vec![a.0], vec![], JSONB) } else {
-                call(JsonOp::ToJson, vec![a.0], vec![], Ty::Is(DataType::Json))
+            Ok(if name == "to_jsonb" { call(JsonOp::ToJsonb, vec![a.0], JSONB) } else {
+                call(JsonOp::ToJson, vec![a.0], Ty::Is(DataType::Json))
             })
         }
         "jsonb_build_object" | "json_build_object" => {
@@ -201,17 +197,17 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
                 return Err(err("22023", "argument list must have even number of elements", None));
             }
             for (i, a) in args.iter().enumerate().step_by(2) {
-                if matches!(a.1, Ty::Is(DataType::Json | DataType::Jsonb)) {
+                if matches!(a.1, Ty::Is(t) if matches!(t, DataType::Json | DataType::Jsonb) || t.is_array()) {
                     let msg = format!("argument {}: key must be scalar, not array, composite, or json", i + 1);
                     return Err(err("22023", msg, None));
                 }
             }
             let json = name == "json_build_object";
-            Ok(call(JsonOp::BuildObject { json }, any(args)?, vec![], if json { Ty::Is(DataType::Json) } else { JSONB }))
+            Ok(call(JsonOp::BuildObject { json }, any(args)?, if json { Ty::Is(DataType::Json) } else { JSONB }))
         }
         "jsonb_build_array" | "json_build_array" => {
             let json = name == "json_build_array";
-            Ok(call(JsonOp::BuildArray { json }, any(args)?, vec![], if json { Ty::Is(DataType::Json) } else { JSONB }))
+            Ok(call(JsonOp::BuildArray { json }, any(args)?, if json { Ty::Is(DataType::Json) } else { JSONB }))
         }
         "jsonb_typeof" | "json_typeof" | "jsonb_array_length" | "json_array_length" | "jsonb_strip_nulls" | "jsonb_pretty" => {
             let [a] = <[Typed; 1]>::try_from(args).map_err(|_| missing())?;
@@ -222,25 +218,24 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
                 "jsonb_strip_nulls" => (JsonOp::StripNulls, JSONB),
                 _ => (JsonOp::Pretty, TEXT),
             };
-            Ok(call(op, vec![e], vec![], ty))
+            Ok(call(op, vec![e], ty))
         }
         "jsonb_set" | "jsonb_insert" => {
             if !(3..=4).contains(&args.len()) {
                 return Err(missing());
             }
             let flag = if args.len() == 4 { Some(coerce(args.remove(3), DataType::Boolean)?) } else { None };
-            let new = of_type(args.remove(2), DataType::Jsonb)?.ok_or(missing())?;
-            let path = literal_array(&args[1])?;
-            let target = of_type(args.remove(0), DataType::Jsonb)?.ok_or(missing())?;
-            let mut list = vec![target, new];
+            let new = of_type(args.remove(2), DataType::Jsonb)?.ok_or_else(missing)?;
+            let path = text_array(args.remove(1))?.ok_or_else(missing)?;
+            let target = of_type(args.remove(0), DataType::Jsonb)?.ok_or_else(missing)?;
+            let mut list = vec![target, path, new];
             match flag {
                 Some((e, Ty::Is(DataType::Boolean))) => list.push(e),
                 Some(_) => return Err(missing()),
                 None => list.push(Bound::Const(Value::Boolean(name == "jsonb_set"))),
             }
-            let Some(path) = path else { return Ok((Bound::Const(Value::Null), JSONB)) };
             let op = if name == "jsonb_set" { JsonOp::Set } else { JsonOp::Insert };
-            Ok(call(op, list, path, JSONB))
+            Ok(call(op, list, JSONB))
         }
         _ => {
             // json(b)_extract_path(_text)(dokument, VARIADIC tekst)
@@ -257,7 +252,7 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
             }
             let text = name.ends_with("_text");
             let ty = if text { TEXT } else { Ty::Is(doc_type) };
-            Ok(call(JsonOp::ExtractPath { text }, list, vec![], ty))
+            Ok(call(JsonOp::ExtractPath { text }, list, ty))
         }
     }
 }
@@ -274,7 +269,7 @@ pub fn bind_variadic(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
             }
             let json = name == "json_build_array";
             let ty = if json { Ty::Is(DataType::Json) } else { JSONB };
-            Ok(call(JsonOp::BuildArrayVariadic { json }, vec![args.remove(0).0], vec![], ty))
+            Ok(call(JsonOp::BuildArrayVariadic { json }, vec![args.remove(0).0], ty))
         }
         ("jsonb_build_object" | "json_build_object", 1) => {
             let Ty::Is(t) = args[0].1 else { return Err(sql_err("42804", "VARIADIC argument must be an array")) };
@@ -284,21 +279,17 @@ pub fn bind_variadic(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
             }
             let json = name == "json_build_object";
             let ty = if json { Ty::Is(DataType::Json) } else { JSONB };
-            Ok(call(JsonOp::BuildObjectVariadic { json }, vec![args.remove(0).0], vec![], ty))
+            Ok(call(JsonOp::BuildObjectVariadic { json }, vec![args.remove(0).0], ty))
         }
         ("jsonb_extract_path" | "jsonb_extract_path_text" | "json_extract_path" | "json_extract_path_text", 2) => {
             let doc = match coerce(args.remove(0), doc_type)? {
                 (e, Ty::Is(x)) if x == doc_type => e,
                 _ => return Err(missing()),
             };
-            let arr = coerce(args.remove(0), DataType::Text.array_of())?;
-            let Ty::Is(t) = arr.1 else { return Err(sql_err("42804", "VARIADIC argument must be an array")) };
-            if !t.element().is_some_and(DataType::is_string) {
-                return Err(missing());
-            }
+            let Some(arr) = text_array(args.remove(0))? else { return Err(missing()) };
             let text = name.ends_with("_text");
             let ty = if text { TEXT } else { Ty::Is(doc_type) };
-            Ok(call(JsonOp::ExtractPathVariadic { text }, vec![doc, arr.0], vec![], ty))
+            Ok(call(JsonOp::ExtractPathVariadic { text }, vec![doc, arr], ty))
         }
         _ => Err(missing()),
     }
@@ -306,7 +297,7 @@ pub fn bind_variadic(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
 
 /// Argument agregatu `jsonb_object_agg`: para (klucz, wartość) w jednym wyrażeniu.
 pub fn agg_pair(key: Bound, value: Bound) -> Bound {
-    Bound::Json(Box::new(JsonCall { op: JsonOp::AggPair, args: vec![key, value], path: vec![] }))
+    Bound::Json(Box::new(JsonCall { op: JsonOp::AggPair, args: vec![key, value] }))
 }
 
 /// Klucz i wartość z [`agg_pair`].
@@ -372,7 +363,9 @@ pub fn eval_json(c: &JsonCall, row: &[Value], cx: Subqueries) -> Result<Value> {
     if strict && v.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
-    let path_steps = || c.path.iter().map(|p| p.as_deref().map(Step::Path)).collect::<Option<Vec<_>>>();
+    let array_path = |arr: &super::array::Array| -> Vec<Option<String>> {
+        arr.elements().iter().map(|v| v.as_str().map(str::to_string)).collect()
+    };
     Ok(match (c.op, v.as_slice()) {
         (JsonOp::Get | JsonOp::GetText, [Value::Jsonb(j), key]) => {
             let n = match key.as_i64() {
@@ -388,12 +381,17 @@ pub fn eval_json(c: &JsonCall, row: &[Value], cx: Subqueries) -> Result<Value> {
             };
             json_at(j, &[step], c.op == JsonOp::GetText)?
         }
-        (JsonOp::Path, [Value::Jsonb(j)]) => node_value(j.root().path(&c.path)),
-        (JsonOp::PathText, [Value::Jsonb(j)]) => text_value(j.root().path(&c.path).and_then(Node::as_text)),
-        (JsonOp::Path | JsonOp::PathText, [Value::Json(j)]) => match path_steps() {
-            Some(steps) => json_at(j, &steps, c.op == JsonOp::PathText)?,
-            None => Value::Null,
-        },
+        (JsonOp::Path, [Value::Jsonb(j), Value::Array(arr)]) => node_value(j.root().path(&array_path(arr))),
+        (JsonOp::PathText, [Value::Jsonb(j), Value::Array(arr)]) => {
+            text_value(j.root().path(&array_path(arr)).and_then(Node::as_text))
+        }
+        (JsonOp::Path | JsonOp::PathText, [Value::Json(j), Value::Array(arr)]) => {
+            let path = array_path(arr);
+            match path.iter().map(|p| p.as_deref().map(Step::Path)).collect::<Option<Vec<_>>>() {
+                Some(steps) => json_at(j, &steps, c.op == JsonOp::PathText)?,
+                None => Value::Null,
+            }
+        }
         (JsonOp::ExtractPath { text }, [doc, keys @ ..]) => {
             let path: Vec<Option<String>> = keys.iter().map(|k| k.as_str().map(str::to_string)).collect();
             match doc {
@@ -411,14 +409,24 @@ pub fn eval_json(c: &JsonCall, row: &[Value], cx: Subqueries) -> Result<Value> {
         (JsonOp::Contains, [Value::Jsonb(a), Value::Jsonb(b)]) => Value::Boolean(json::contains(a.root(), b.root())),
         (JsonOp::ContainedBy, [Value::Jsonb(a), Value::Jsonb(b)]) => Value::Boolean(json::contains(b.root(), a.root())),
         (JsonOp::Exists, [Value::Jsonb(a), key]) => Value::Boolean(json::exists(a.root(), key.as_str().unwrap_or_default())),
-        (JsonOp::ExistsAny, [Value::Jsonb(a)]) => Value::Boolean(c.path.iter().flatten().any(|k| json::exists(a.root(), k))),
-        (JsonOp::ExistsAll, [Value::Jsonb(a)]) => Value::Boolean(c.path.iter().flatten().all(|k| json::exists(a.root(), k))),
+        (JsonOp::ExistsAny, [Value::Jsonb(a), Value::Array(arr)]) => {
+            Value::Boolean(arr.elements().iter().filter_map(Value::as_str).any(|k| json::exists(a.root(), k)))
+        }
+        (JsonOp::ExistsAll, [Value::Jsonb(a), Value::Array(arr)]) => {
+            Value::Boolean(arr.elements().iter().filter_map(Value::as_str).all(|k| json::exists(a.root(), k)))
+        }
         (JsonOp::Concat, [Value::Jsonb(a), Value::Jsonb(b)]) => Value::Jsonb(json::concat(a.root(), b.root())),
+        (JsonOp::Delete, [Value::Jsonb(a), Value::Array(arr)]) => {
+            let keys: Vec<&str> = arr.elements().iter().filter_map(Value::as_str).collect();
+            Value::Jsonb(json::delete_keys(a.root(), &keys)?)
+        }
         (JsonOp::Delete, [Value::Jsonb(a), key]) => Value::Jsonb(match key.as_i64() {
             Some(i) => json::delete_index(a.root(), i)?,
             None => json::delete_keys(a.root(), &[key.as_str().unwrap_or_default()])?,
         }),
-        (JsonOp::DeletePath, [Value::Jsonb(a)]) => Value::Jsonb(json::delete_path(a.root(), &c.path)?),
+        (JsonOp::DeletePath, [Value::Jsonb(a), Value::Array(arr)]) => {
+            Value::Jsonb(json::delete_path(a.root(), &array_path(arr))?)
+        }
         (JsonOp::ToJsonb, [v]) => jsonb(json::from_value(v)?),
         (JsonOp::ToJson, [v]) => {
             let mut s = String::new();
@@ -545,12 +553,13 @@ pub fn eval_json(c: &JsonCall, row: &[Value], cx: Subqueries) -> Result<Value> {
                 _ => return Err(err("22023", "cannot get array length of a scalar", None)),
             }
         }
-        (JsonOp::Set | JsonOp::Insert, [Value::Jsonb(target), Value::Jsonb(new), Value::Boolean(flag)]) => {
+        (JsonOp::Set | JsonOp::Insert, [Value::Jsonb(target), Value::Array(arr), Value::Jsonb(new), Value::Boolean(flag)]) => {
+            let path = array_path(arr);
             let new = new.root().to_tree();
             Value::Jsonb(if c.op == JsonOp::Set {
-                json::set(target.root(), &c.path, new, *flag, None)?
+                json::set(target.root(), &path, new, *flag, None)?
             } else {
-                json::set(target.root(), &c.path, new, true, Some(*flag))?
+                json::set(target.root(), &path, new, true, Some(*flag))?
             })
         }
         (JsonOp::StripNulls, [Value::Jsonb(j)]) => jsonb(json::strip_nulls(j.root().to_tree())),

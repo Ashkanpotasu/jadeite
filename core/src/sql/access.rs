@@ -284,8 +284,14 @@ fn gin_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<P
             match (c.op, value) {
                 (JsonOp::Contains | JsonOp::ContainedBy, Some(Value::Jsonb(j))) => Some(gin::contains(ops, &j)),
                 (JsonOp::Exists, Some(v)) => v.as_str().map(|k| gin::exists(ops, k)),
-                (JsonOp::ExistsAny, _) => Some(gin::exists_list(ops, &c.path, false)),
-                (JsonOp::ExistsAll, _) => Some(gin::exists_list(ops, &c.path, true)),
+                (JsonOp::ExistsAny, Some(Value::Array(a))) => {
+                    let keys: Vec<Option<String>> = a.elements().iter().map(|v| v.as_str().map(str::to_string)).collect();
+                    Some(gin::exists_list(ops, &keys, false))
+                }
+                (JsonOp::ExistsAll, Some(Value::Array(a))) => {
+                    let keys: Vec<Option<String>> = a.elements().iter().map(|v| v.as_str().map(str::to_string)).collect();
+                    Some(gin::exists_list(ops, &keys, true))
+                }
                 _ => None,
             }
         }

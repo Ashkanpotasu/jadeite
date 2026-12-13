@@ -1382,11 +1382,53 @@ pub(crate) fn from_value(v: &Value) -> Result<Tree> {
             tree(j.as_str(), parsed)?
         }
         Value::Date(_) | Value::Time(_) | Value::Timestamp(_) | Value::Timestamptz(_) => Tree::String(moment_text(v)),
+        Value::Array(a) => array_to_tree(a.dims(), a.elements())?,
         v => match v.as_i64() {
             Some(n) => Tree::Number(n.into()),
             None => Tree::String(v.to_string()), // bytea, uuid, NaN/nieskończoność
         },
     })
+}
+
+fn array_to_tree(dims: &[super::array::Dimension], items: &[Value]) -> Result<Tree> {
+    let Some((first, rest)) = dims.split_first() else {
+        return Ok(Tree::Array(Vec::new()));
+    };
+    let n = first.len as usize;
+    if rest.is_empty() {
+        return Ok(Tree::Array(items.iter().map(from_value).collect::<Result<_>>()?));
+    }
+    let stride = items.len() / n;
+    let mut out = Vec::with_capacity(n);
+    for chunk in items.chunks_exact(stride) {
+        out.push(array_to_tree(rest, chunk)?);
+    }
+    Ok(Tree::Array(out))
+}
+
+fn write_array(dims: &[super::array::Dimension], items: &[Value], out: &mut String) -> Result<()> {
+    out.push('[');
+    if let Some((first, rest)) = dims.split_first() {
+        let n = first.len as usize;
+        if rest.is_empty() {
+            for (i, v) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_value(v, out)?;
+            }
+        } else {
+            let stride = items.len() / n;
+            for (i, chunk) in items.chunks_exact(stride).enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_array(rest, chunk, out)?;
+            }
+        }
+    }
+    out.push(']');
+    Ok(())
 }
 
 /// Wartość SQL jako tekst JSON (`to_json`, `json_build_*`): `json` i `jsonb` bez zmian.
@@ -1398,73 +1440,10 @@ pub(crate) fn write_value(v: &Value, out: &mut String) -> Result<()> {
         Value::Double(d) if d.is_finite() => out.push_str(&v.to_string()),
         Value::Real(r) if r.is_finite() => out.push_str(&v.to_string()),
         Value::Text(s) => escape(s, out),
+        Value::Array(a) => write_array(a.dims(), a.elements(), out)?,
         _ => from_value(v)?.encode().root().write(out),
     }
     Ok(())
-}
-
-/// Tablica tekstów w zapisie PostgreSQL (`{a,"b c",NULL}`) – ścieżki i listy kluczy.
-pub(crate) fn parse_text_array(s: &str) -> Result<Vec<Option<String>>> {
-    let malformed = |detail: &str| {
-        err("22P02", format!("malformed array literal: \"{s}\""), Some(detail.into()))
-    };
-    let body = s.trim_matches(|c: char| c.is_ascii_whitespace());
-    let Some(inner) = body.strip_prefix('{') else {
-        return Err(malformed("Array value must start with \"{\" or dimension information."));
-    };
-    let Some(inner) = inner.strip_suffix('}') else { return Err(malformed("Unexpected end of input.")) };
-    if inner.contains(['{', '}']) && !inner.contains('"') {
-        return Err(err("0A000", "multidimensional arrays are not supported", None));
-    }
-    let mut out = Vec::new();
-    if inner.trim_matches(|c: char| c.is_ascii_whitespace()).is_empty() {
-        return Ok(out);
-    }
-    let mut chars = inner.chars().peekable();
-    loop {
-        while chars.next_if(|c| c.is_ascii_whitespace()).is_some() {}
-        let mut item = String::new();
-        let mut quoted = false;
-        let mut raw = String::new(); // niecytowany tekst (do rozpoznania NULL)
-        if chars.next_if_eq(&'"').is_some() {
-            quoted = true;
-            loop {
-                match chars.next() {
-                    Some('"') => break,
-                    Some('\\') => item.push(chars.next().ok_or_else(|| malformed("Unexpected end of input."))?),
-                    Some(c) => item.push(c),
-                    None => return Err(malformed("Unexpected end of input.")),
-                }
-            }
-            while chars.next_if(|c| c.is_ascii_whitespace()).is_some() {}
-        } else {
-            while let Some(c) = chars.next_if(|c| *c != ',') {
-                match c {
-                    '\\' => {
-                        let e = chars.next().ok_or_else(|| malformed("Unexpected end of input."))?;
-                        item.push(e);
-                        raw.push('\\');
-                    }
-                    '"' => return Err(malformed("Unexpected array element.")),
-                    c => {
-                        item.push(c);
-                        raw.push(c);
-                    }
-                }
-            }
-            let trimmed = item.trim_end_matches(|c: char| c.is_ascii_whitespace()).len();
-            item.truncate(trimmed);
-            if item.is_empty() {
-                return Err(malformed("Unexpected \",\" character."));
-            }
-        }
-        out.push(if !quoted && raw.trim().eq_ignore_ascii_case("null") { None } else { Some(item) });
-        match chars.next() {
-            Some(',') => {}
-            None => return Ok(out),
-            Some(_) => return Err(malformed("Unexpected array element.")),
-        }
-    }
 }
 
 // ---------------------------------------------------------------- typ json (tekst)
@@ -1579,7 +1558,8 @@ mod tests {
         let doc = j(r#"{"a": {"b": [1, 2, {"c": "x"}]}, "d": null}"#);
         let r = doc.root();
         assert_eq!(r.field("a").and_then(|a| a.field("b")).and_then(|b| b.element(-1)).map(Node::text).as_deref(), Some(r#"{"c": "x"}"#));
-        let path = parse_text_array("{a,b,2,c}").unwrap();
+        let p = |s: &[&str]| s.iter().map(|x| Some((*x).to_string())).collect::<Vec<_>>();
+        let path = p(&["a", "b", "2", "c"]);
         assert_eq!(r.path(&path).and_then(Node::as_text).as_deref(), Some("x"));
         assert!(r.field("d").and_then(Node::as_text).is_none());
         assert!(contains(r, j(r#"{"a": {"b": [{"c": "x"}, 1]}}"#).root()));
@@ -1590,26 +1570,15 @@ mod tests {
         assert_eq!(concat(j("[1]").root(), j("2").root()).to_string(), "[1, 2]");
         assert_eq!(concat(j(r#"{"a":1}"#).root(), j("[2]").root()).to_string(), r#"[{"a": 1}, 2]"#);
         assert_eq!(concat(j(r#"{"a":1,"b":2}"#).root(), j(r#"{"a":3}"#).root()).to_string(), r#"{"a": 3, "b": 2}"#);
-        assert_eq!(delete_path(r, &parse_text_array("{a,b,0}").unwrap()).unwrap().to_string(), r#"{"a": {"b": [2, {"c": "x"}]}, "d": null}"#);
+        assert_eq!(delete_path(r, &p(&["a", "b", "0"])).unwrap().to_string(), r#"{"a": {"b": [2, {"c": "x"}]}, "d": null}"#);
         let new = Tree::Bool(true);
-        assert_eq!(set(j("[1,2]").root(), &parse_text_array("{5}").unwrap(), new.clone(), true, None).unwrap().to_string(), "[1, 2, true]");
-        assert_eq!(set(j("[1,2]").root(), &parse_text_array("{-9}").unwrap(), new.clone(), true, None).unwrap().to_string(), "[true, 1, 2]");
-        assert_eq!(set(j("[1,2]").root(), &parse_text_array("{0}").unwrap(), new.clone(), true, Some(true)).unwrap().to_string(), "[1, true, 2]");
+        assert_eq!(set(j("[1,2]").root(), &p(&["5"]), new.clone(), true, None).unwrap().to_string(), "[1, 2, true]");
+        assert_eq!(set(j("[1,2]").root(), &p(&["-9"]), new.clone(), true, None).unwrap().to_string(), "[true, 1, 2]");
+        assert_eq!(set(j("[1,2]").root(), &p(&["0"]), new.clone(), true, Some(true)).unwrap().to_string(), "[1, true, 2]");
         assert_eq!(strip_nulls(r.to_tree()).encode().to_string(), r#"{"a": {"b": [1, 2, {"c": "x"}]}}"#);
         let mut p = String::new();
         j(r#"{"a":[],"b":[1]}"#).root().pretty(&mut p, 0);
         assert_eq!(p, "{\n    \"a\": [\n    ],\n    \"b\": [\n        1\n    ]\n}");
-    }
-
-    #[test]
-    fn text_arrays() {
-        assert_eq!(parse_text_array(r#" { a , "b,\"c" , NULL, "NULL" } "#).unwrap(), [
-            Some("a".into()), Some("b,\"c".into()), None, Some("NULL".into())
-        ]);
-        assert_eq!(parse_text_array("{}").unwrap(), Vec::<Option<String>>::new());
-        for bad in ["a", "{a", "{a,,b}", "{a\"b}"] {
-            assert_eq!(parse_text_array(bad).unwrap_err().sqlstate(), "22P02", "{bad}");
-        }
     }
 
     #[test]

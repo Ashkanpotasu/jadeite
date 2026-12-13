@@ -51,6 +51,9 @@ SELECT tag FROM post, unnest(post.tags) tag;
 - Array functions: `array_append/prepend/cat`, `array_length/lower/upper/ndims/dims`, `cardinality`,
   `array_position(s)`, `array_remove/replace`, `array_to_string`, `string_to_array`, `array_fill`, `trim_array`,
   `array_reverse`, `array_sort`, `array_shuffle`, `array_sample`, `array_agg`, and `VARIADIC` calls.
+- Works with JSON (`to_jsonb(array)`, `jsonb - text[]`, paths and key lists from `text[]`), full-text search
+  (`tsvector_to_array`, `array_to_tsvector`, `ts_delete`, `setweight`, `ts_filter`, `ts_rank`) and vectors
+  (`vector::real[]`, `halfvec::real[]`, numeric arrays to vectors).
 
 ### Functions
 

@@ -64,8 +64,6 @@ pub enum VecFn {
     SetBit,
     /// `~` na liczbie całkowitej (typ wyniku = typ argumentu)
     IntNot,
-    /// Elementy tablicy liczb → `vector` (dalej rzutowanie na docelowy typ); NULL w środku to błąd.
-    FromArray,
 }
 
 /// Rodzaj wektora typu `t`.
@@ -367,10 +365,20 @@ fn bind_operator(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     }
 }
 
-/// Tablica liczb rzutowana na typ wektorowy: wektor z liczb, potem zwykłe rzutowanie (rodzaj i wymiar).
-pub fn from_array(array: Bound, to: DataType) -> Typed {
-    let v = call(VecFn::FromArray, vec![array], DataType::Vector(None)).0;
-    (Bound::Cast { expr: Box::new(v), to, explicit: true }, Ty::Is(to))
+/// Jednowymiarowa tablica liczb bez NULL-i → `vector` (dla `ARRAY[...]::vector` i przypisań z kolumny).
+pub(crate) fn array_to_vector(array: super::array::Array) -> Result<Value> {
+    if array.dims().len() > 1 {
+        return Err(sql_err("22000", "array must be 1-D"));
+    }
+    let mut out = Vec::with_capacity(array.elements().len());
+    for v in array.into_elements() {
+        match cast(v, DataType::Real, true)? {
+            Value::Real(r) => out.push(r),
+            Value::Null => return Err(sql_err("22004", "array must not contain nulls")),
+            _ => return Err(corrupt("number")),
+        }
+    }
+    Ok(Value::Vector(Vector::new(out)?))
 }
 
 // ---------------------------------------------------------------- wykonanie
@@ -444,25 +452,6 @@ pub fn eval_vec(c: &VecCall, row: &[Value], cx: Subqueries) -> Result<Value> {
     let mut a = Vec::with_capacity(c.args.len());
     for e in &c.args {
         a.push(eval(e, row, cx)?.into_owned());
-    }
-    if c.f == VecFn::FromArray {
-        let array = match a.pop() {
-            Some(Value::Array(array)) => array,
-            Some(Value::Null) => return Ok(Value::Null),
-            _ => return Err(corrupt("array")),
-        };
-        if array.dims().len() > 1 {
-            return Err(sql_err("22000", "array must be 1-D"));
-        }
-        let mut out = Vec::with_capacity(array.elements().len());
-        for v in array.into_elements() {
-            match cast(v, DataType::Real, true)? {
-                Value::Real(r) => out.push(r),
-                Value::Null => return Err(sql_err("22004", "array must not contain nulls")),
-                _ => return Err(corrupt("number")),
-            }
-        }
-        return Ok(Value::Vector(Vector::new(out)?));
     }
     if a.iter().any(Value::is_null) {
         return Ok(Value::Null);
@@ -540,7 +529,6 @@ pub fn eval_vec(c: &VecCall, row: &[Value], cx: Subqueries) -> Result<Value> {
             Value::Integer(v) => Value::Integer(!v),
             v => Value::BigInt(!int_of(v)?),
         },
-        VecFn::FromArray => unreachable!("handled above"),
     })
 }
 

@@ -6,8 +6,8 @@ supported); Jadeite never silently does something different.
 ## SQL
 
 - **Not yet supported:**
-    - Array integration with JSON paths, full-text search and vectors (`vector::real[]`), JDBC `java.sql.Array`
-      and GIN indexes on arrays (planned for the next 0.3.0 steps). Over JDBC, arrays are sent as text for now.
+    - JDBC `java.sql.Array` and GIN indexes on arrays (planned for the next 0.3.0 steps). Over JDBC, arrays are
+      sent as text for now.
     - `NATURAL` joins and `LATERAL` before a subquery.
     - Data-modifying statements inside `WITH`.
     - `UPDATE ... FROM` and `DELETE ... USING`.
