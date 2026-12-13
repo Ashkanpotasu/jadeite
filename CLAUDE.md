@@ -11,6 +11,15 @@ i aktualizuj, gdy zapadnie nowa decyzja albo zakończy się faza.
   Tłumacz decyzje prosto, bez zakładania znajomości wnętrza baz danych; używaj analogii.
 - Przy decyzjach, których trudno się wycofać (format pliku, publiczne API), najpierw zapytaj.
 
+## Przekazanie pracy
+
+Projekt rozwijają na zmianę **Claude Code** (VS Code) i **Antigravity** (czyta `AGENTS.md`, który odsyła tutaj) – od grudnia 2026,
+bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią obu. Gdy praca zostaje przerwana w połowie kroku (koniec limitu,
+ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść. Na starcie sprawdź tę
+sekcję oraz `git status`/`git log`.
+
+Stan: brak przerwanej pracy (krok 1 tablic zatwierdzony i wypchnięty jako `a1f528d`; `array.expected` jeszcze niepobrany z CI).
+
 ## Cel
 
 Wbudowana, plikowa baza danych w stylu H2/SQLite: **szybka, wydajna, bezpieczna**, z funkcjami
