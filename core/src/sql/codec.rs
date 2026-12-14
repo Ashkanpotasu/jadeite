@@ -275,13 +275,13 @@ pub fn index_entry(ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Option<(
     Ok(Some((key, value)))
 }
 
-/// Klucz wiersza, na który wskazuje wpis indeksu.
-pub fn index_target(t: &Table, ix: &Index, key: &[u8], value: Vec<u8>) -> Result<Vec<u8>> {
+/// Klucz wiersza, na który wskazuje wpis indeksu (wycinek z `key` lub `value`, bez alokacji).
+pub fn index_target<'a>(t: &Table, ix: &Index, key: &'a [u8], value: &'a [u8]) -> Result<&'a [u8]> {
     if !ix.include.is_empty() {
         // wpis INCLUDE: [długość klucza wiersza][klucz wiersza][kolumny INCLUDE]
-        let mut v = Reader(&value);
+        let mut v = Reader(value);
         let len = v.len()?;
-        return Ok(v.bytes(len)?.to_vec());
+        return v.bytes(len);
     }
     if !value.is_empty() {
         return Ok(value);
@@ -311,7 +311,7 @@ pub fn index_target(t: &Table, ix: &Index, key: &[u8], value: Vec<u8>) -> Result
             }
         }
     }
-    Ok(r.0.to_vec())
+    Ok(r.0)
 }
 
 /// Klucz wiersza (tabela z kluczem głównym).

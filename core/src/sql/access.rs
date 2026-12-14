@@ -699,8 +699,33 @@ pub fn lookup_path<'t>(t: &'t Table, columns: &[usize]) -> Option<(&'t str, bool
     unique.map(|ix| (&ix.name[..], true)).or_else(|| any().map(|ix| (&ix.name[..], false)))
 }
 
-/// Wpis drzewa: (klucz, wartość).
-type Entry = (Vec<u8>, Vec<u8>);
+/// Krótki klucz wiersza trzymany na stosie (do 64 B: BIGINT, UUID, klucze złożone), żeby odczyt
+/// przez indeks nie alokował bufora przy każdym trafieniu.
+enum SmallKey {
+    Inline([u8; 64], u8),
+    Heap(Vec<u8>),
+}
+
+impl SmallKey {
+    #[inline]
+    fn from_slice(s: &[u8]) -> Self {
+        if s.len() <= 64 {
+            let mut buf = [0u8; 64];
+            buf[..s.len()].copy_from_slice(s);
+            SmallKey::Inline(buf, s.len() as u8)
+        } else {
+            SmallKey::Heap(s.to_vec())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            SmallKey::Inline(b, n) => &b[..*n as usize],
+            SmallKey::Heap(v) => v,
+        }
+    }
+}
 
 /// Pozycja odczytu tabeli. Nie trzyma źródła stron – dostaje je przy każdym kroku, więc kilka
 /// kursorów (JOIN, podzapytania) może na zmianę czytać z jednej transakcji.
@@ -740,17 +765,27 @@ impl Cursor {
         }
     }
 
-    pub fn next(&mut self, table: &Table, source: &mut impl PageRead) -> Result<Option<Entry>> {
+    /// Czyta kolejny wpis tabeli i przekazuje `(klucz, wartość)` do `f`. Gdy wartość mieści się
+    /// na stronie liścia (bez kompresji i łańcucha przepełnienia), `f` dostaje wycinki bez alokacji.
+    pub fn next_with<R>(
+        &mut self,
+        table: &Table,
+        source: &mut impl PageRead,
+        f: impl FnOnce(&[u8], &[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
         match self {
             Cursor::Points(keys) => {
+                let mut f = Some(f);
                 for k in keys.by_ref() {
-                    if let Some(v) = BTree::new(&mut *source, table.tree()).get(&k)? {
-                        return Ok(Some((k, v)));
+                    if let Some(r) = BTree::new(&mut *source, table.tree())
+                        .get_with(&k, |v| (f.take().expect("called once"))(&k, v))?
+                    {
+                        return Ok(Some(r));
                     }
                 }
                 Ok(None)
             }
-            Cursor::Range(scan) => scan.next(source).transpose(),
+            Cursor::Range(scan) => scan.next_entry(source, f).transpose(),
             Cursor::Hnsw { index, query, search } => {
                 let ix = &table.indexes[*index];
                 if let Some((q, settings)) = query.take() {
@@ -759,9 +794,10 @@ impl Cursor {
                 }
                 let Some(s) = search else { return Ok(None) };
                 let Some(key) = s.next(ix, source)? else { return Ok(None) };
-                let row = BTree::new(&mut *source, table.tree()).get(&key)?;
-                let row = row.ok_or_else(|| Error::Corruption("index points to a missing row".into()))?;
-                Ok(Some((key, row)))
+                BTree::new(&mut *source, table.tree())
+                    .get_with(&key, |v| f(&key, v))?
+                    .ok_or_else(|| Error::Corruption("index points to a missing row".into()))
+                    .map(Some)
             }
             Cursor::Gin { index, plan, keys, reverse } => {
                 if let Some(p) = plan.take() {
@@ -772,16 +808,20 @@ impl Cursor {
                     *keys = found.into_iter();
                 }
                 let Some(key) = keys.next() else { return Ok(None) };
-                let row = BTree::new(&mut *source, table.tree()).get(&key)?;
-                let row = row.ok_or_else(|| Error::Corruption("index points to a missing row".into()))?;
-                Ok(Some((key, row)))
+                BTree::new(&mut *source, table.tree())
+                    .get_with(&key, |v| f(&key, v))?
+                    .ok_or_else(|| Error::Corruption("index points to a missing row".into()))
+                    .map(Some)
             }
             Cursor::Index { index, exact, ranges, scan: current, reverse } => {
                 let ix = &table.indexes[*index];
                 let key = loop {
                     if let Some(s) = current {
-                        if let Some((k, v)) = s.next(source).transpose()? {
-                            break index_target(table, ix, &k, v)?;
+                        if let Some(target) = s
+                            .next_entry(source, |k, v| Ok(SmallKey::from_slice(index_target(table, ix, k, v)?)))
+                            .transpose()?
+                        {
+                            break target;
                         }
                         *current = None;
                     }
@@ -789,13 +829,17 @@ impl Cursor {
                     if !*exact {
                         *current = Some(scan(Root::Fixed(ix.root), Range::Included(start), end, *reverse));
                     // cały klucz UNIQUE: najwyżej jeden wpis, więc zwykły odczyt zamiast iteratora
-                    } else if let Some(v) = BTree::new(&mut *source, Root::Fixed(ix.root)).get(&start)? {
-                        break index_target(table, ix, &start, v)?;
+                    } else if let Some(target) = BTree::new(&mut *source, Root::Fixed(ix.root))
+                        .get_with(&start, |v| Ok(SmallKey::from_slice(index_target(table, ix, &start, v)?)))?
+                    {
+                        break target;
                     }
                 };
-                let row = BTree::new(&mut *source, table.tree()).get(&key)?;
-                let row = row.ok_or_else(|| Error::Corruption("index points to a missing row".into()))?;
-                Ok(Some((key, row)))
+                let k = key.as_slice();
+                BTree::new(&mut *source, table.tree())
+                    .get_with(k, |v| f(k, v))?
+                    .ok_or_else(|| Error::Corruption("index points to a missing row".into()))
+                    .map(Some)
             }
         }
     }

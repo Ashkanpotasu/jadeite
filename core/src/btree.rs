@@ -407,6 +407,7 @@ fn check_layout(buf: &PageBuf, id: PageId) -> Result<()> {
 }
 
 /// Indeks dziecka, w którym może leżeć `key`.
+#[cfg(test)]
 fn child_index(keys: &[Vec<u8>], key: &[u8]) -> usize {
     keys.partition_point(|k| k.as_slice() <= key)
 }
@@ -466,7 +467,33 @@ fn leaf_search(buf: &PageBuf, id: PageId, l: &Layout, key: &[u8]) -> Result<std:
     Ok(Err(lo))
 }
 
+/// i-te dziecko węzła wewnętrznego (`0..=l.n`).
+fn int_child_at(buf: &PageBuf, id: PageId, l: &Layout, i: usize) -> Result<PageId> {
+    if i == 0 {
+        Ok(get_u64(buf, OFF_CHILD0))
+    } else if i <= l.n {
+        Ok(int_cell_at(buf, id, l, i - 1)?.2)
+    } else {
+        Err(corrupt(id, "child index out of bounds"))
+    }
+}
+
+/// Pierwszy indeks `0..=l.n`, dla którego `pred(klucz)` jest fałszywe (jak `slice::partition_point`).
+fn leaf_partition_point(buf: &PageBuf, id: PageId, l: &Layout, mut pred: impl FnMut(&[u8]) -> bool) -> Result<usize> {
+    let (mut lo, mut hi) = (0, l.n);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if pred(leaf_cell_at(buf, id, l, mid)?.key) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(lo)
+}
+
 /// Wyszukuje klucz w liściu bez dekodowania całej strony.
+#[cfg(test)]
 fn raw_leaf_get(buf: &PageBuf, id: PageId, key: &[u8]) -> Result<Option<Payload>> {
     let l = Layout::read(buf, id, LEAF_HDR)?;
     match leaf_search(buf, id, &l, key)? {
@@ -591,10 +618,18 @@ impl<P: PageRead> BTree<P> {
         if id == 0 {
             return Ok(None);
         }
-        for _ in 0..MAX_DEPTH {
-            match self.load(id)? {
-                Node::Internal { children, .. } => id = *children.last().expect("internal node has a child"),
-                Node::Leaf { mut keys, .. } => return Ok(keys.pop()),
+        for _ in 0..=MAX_DEPTH {
+            let buf = self.pager.read(id)?;
+            match buf[OFF_TYPE] {
+                t if t == PageType::Internal as u8 => {
+                    let l = Layout::read(buf, id, INT_HDR)?;
+                    id = int_child_at(buf, id, &l, l.n)?;
+                }
+                t if t == PageType::Leaf as u8 => {
+                    let l = Layout::read(buf, id, LEAF_HDR)?;
+                    return Ok(if l.n == 0 { None } else { Some(leaf_cell_at(buf, id, &l, l.n - 1)?.key.to_vec()) });
+                }
+                other => return Err(corrupt(id, &format!("unexpected page type {other}"))),
             }
         }
         Err(Error::Corruption("tree too deep (cycle?)".into()))
@@ -702,31 +737,57 @@ impl<P: PageRead> BTree<P> {
         }
     }
 
-    pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        enum Step {
+    /// Odczytuje wartość dla `key` i przekazuje ją do `f`. Dla wartości mieszczącej się na stronie
+    /// liścia (bez kompresji i łańcucha przepełnienia) `f` dostaje wycinek wprost ze strony.
+    pub fn get_with<R>(&mut self, key: &[u8], f: impl FnOnce(&[u8]) -> Result<R>) -> Result<Option<R>> {
+        enum Step<R> {
             Next(PageId),
-            Found(Option<Payload>),
+            Done(Option<R>),
+            Materialize(Payload),
         }
         let mut id = self.root();
         if id == 0 {
             return Ok(None);
         }
+        let mut f = Some(f);
         for _ in 0..=MAX_DEPTH {
-            let mut step: Result<Step> = Ok(Step::Found(None));
+            let mut step: Result<Step<R>> = Ok(Step::Done(None));
             self.pager.visit_page(id, &mut |buf| {
                 step = match buf[OFF_TYPE] {
                     t if t == PageType::Internal as u8 => raw_child(buf, id, key).map(|(c, _, _)| Step::Next(c)),
-                    t if t == PageType::Leaf as u8 => raw_leaf_get(buf, id, key).map(Step::Found),
+                    t if t == PageType::Leaf as u8 => (|| {
+                        let l = Layout::read(buf, id, LEAF_HDR)?;
+                        match leaf_search(buf, id, &l, key)? {
+                            Ok(i) => {
+                                let c = leaf_cell_at(buf, id, &l, i)?;
+                                if c.len_field & (OVERFLOW_FLAG | PACKED_FLAG) == 0 {
+                                    let f = f.take().expect("leaf visited once");
+                                    Ok(Step::Done(Some(f(c.local)?)))
+                                } else {
+                                    Ok(Step::Materialize(c.payload()))
+                                }
+                            }
+                            Err(_) => Ok(Step::Done(None)),
+                        }
+                    })(),
                     other => Err(Error::Corruption(format!("page {id}: unexpected page type {other}"))),
                 };
             })?;
             match step? {
                 Step::Next(child) => id = child,
-                Step::Found(Some(p)) => return Ok(Some(self.materialize(p)?)),
-                Step::Found(None) => return Ok(None),
+                Step::Done(out) => return Ok(out),
+                Step::Materialize(p) => {
+                    let val = self.materialize(p)?;
+                    let f = f.take().expect("not called yet");
+                    return Ok(Some(f(&val)?));
+                }
             }
         }
         Err(Error::Corruption("tree too deep (cycle?)".into()))
+    }
+
+    pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.get_with(key, |v| Ok(v.to_vec()))
     }
 
     /// Zamienia wartość z liścia na pełne bajty (dla przepełnienia czyta łańcuch).
@@ -1193,14 +1254,15 @@ pub struct Iter<'a> {
 
 /// Pozycja iteratora bez źródła stron: dostaje je przy każdym kroku, więc kilka skanów (JOIN,
 /// podzapytania) może na zmianę czytać z jednej transakcji. Drzewo nie może się w trakcie zmieniać.
+/// Nie dekoduje ani węzłów wewnętrznych, ani całych liści – czyta po jednej komórce wprost ze strony.
 pub(crate) struct Scan {
     root: Root,
     start: Bound<Vec<u8>>,
     end: Bound<Vec<u8>>,
-    /// Ścieżka od korzenia: (dzieci węzła, indeks bieżącego dziecka).
-    stack: Vec<(Vec<PageId>, usize)>,
-    keys: Vec<Vec<u8>>,
-    vals: Vec<Payload>,
+    /// Ścieżka od korzenia: (strona wewnętrzna, liczba dzieci, indeks bieżącego dziecka).
+    stack: Vec<(PageId, usize, usize)>,
+    leaf: PageId,
+    leaf_layout: Layout,
     pos: usize,
     /// Od końca zakresu. Wtedy `pos` = ile wpisów liścia zostało (zwracamy ten przed `pos`).
     reverse: bool,
@@ -1284,8 +1346,19 @@ impl Iterator for Iter<'_> {
 
 impl Scan {
     pub fn new(root: Root, start: Bound<Vec<u8>>, end: Bound<Vec<u8>>) -> Scan {
-        let (keys, vals, stack) = (Vec::new(), Vec::new(), Vec::new());
-        Scan { root, start, end, stack, keys, vals, pos: 0, reverse: false, started: false, done: false }
+        let leaf_layout = Layout { hdr: LEAF_HDR, n: 0, content: PAGE_SIZE, frag: 0 };
+        Scan {
+            root,
+            start,
+            end,
+            stack: Vec::new(),
+            leaf: 0,
+            leaf_layout,
+            pos: 0,
+            reverse: false,
+            started: false,
+            done: false,
+        }
     }
 
     /// Te same wpisy w kolejności malejącej.
@@ -1294,70 +1367,106 @@ impl Scan {
     }
 
     fn seek(&mut self, source: &mut impl PageRead) -> Result<()> {
-        let mut tree = BTree::new(source, self.root);
-        let mut id = tree.root();
+        let mut id = BTree::new(&mut *source, self.root).root();
         if id == 0 {
             self.done = true;
             return Ok(());
         }
-        loop {
-            match tree.load(id)? {
-                Node::Internal { keys, children } => {
-                    let idx = match if self.reverse { &self.end } else { &self.start } {
-                        Bound::Unbounded if self.reverse => children.len() - 1,
-                        Bound::Unbounded => 0,
-                        Bound::Included(k) | Bound::Excluded(k) => child_index(&keys, k),
+        for _ in 0..=MAX_DEPTH {
+            let buf = source.read(id)?;
+            match buf[OFF_TYPE] {
+                t if t == PageType::Internal as u8 => {
+                    let (child, idx, n_children) = match if self.reverse { &self.end } else { &self.start } {
+                        Bound::Unbounded if self.reverse => {
+                            let l = Layout::read(buf, id, INT_HDR)?;
+                            (int_child_at(buf, id, &l, l.n)?, l.n, l.n + 1)
+                        }
+                        Bound::Unbounded => {
+                            let l = Layout::read(buf, id, INT_HDR)?;
+                            (get_u64(buf, OFF_CHILD0), 0, l.n + 1)
+                        }
+                        Bound::Included(k) | Bound::Excluded(k) => {
+                            let (c, i, n) = raw_child(buf, id, k)?;
+                            (c, i, n + 1)
+                        }
                     };
-                    id = children[idx];
-                    self.stack.push((children, idx));
+                    self.stack.push((id, n_children, idx));
+                    id = child;
                 }
-                Node::Leaf { keys, vals } => {
+                t if t == PageType::Leaf as u8 => {
+                    let l = Layout::read(buf, id, LEAF_HDR)?;
                     self.pos = match (&self.start, &self.end) {
-                        (_, Bound::Unbounded) if self.reverse => keys.len(),
-                        (_, Bound::Included(e)) if self.reverse => keys.partition_point(|k| k <= e),
-                        (_, Bound::Excluded(e)) if self.reverse => keys.partition_point(|k| k < e),
+                        (_, Bound::Unbounded) if self.reverse => l.n,
+                        (_, Bound::Included(e)) if self.reverse => {
+                            leaf_partition_point(buf, id, &l, |k| k <= e.as_slice())?
+                        }
+                        (_, Bound::Excluded(e)) if self.reverse => {
+                            leaf_partition_point(buf, id, &l, |k| k < e.as_slice())?
+                        }
                         (Bound::Unbounded, _) => 0,
-                        (Bound::Included(s), _) => keys.partition_point(|k| k < s),
-                        (Bound::Excluded(s), _) => keys.partition_point(|k| k <= s),
+                        (Bound::Included(s), _) => leaf_partition_point(buf, id, &l, |k| k < s.as_slice())?,
+                        (Bound::Excluded(s), _) => leaf_partition_point(buf, id, &l, |k| k <= s.as_slice())?,
                     };
-                    self.keys = keys;
-                    self.vals = vals;
+                    self.leaf = id;
+                    self.leaf_layout = l;
                     return Ok(());
                 }
+                other => return Err(corrupt(id, &format!("unexpected page type {other}"))),
             }
         }
+        Err(Error::Corruption("tree too deep (cycle?)".into()))
     }
 
     /// Przechodzi do następnego liścia (poprzedniego przy `reverse`). `false` = koniec drzewa.
     fn next_leaf(&mut self, source: &mut impl PageRead) -> Result<bool> {
-        let mut tree = BTree::new(source, self.root);
         let mut id = loop {
-            let Some((children, idx)) = self.stack.last_mut() else { return Ok(false) };
+            let Some((parent, n_children, idx)) = self.stack.last_mut() else { return Ok(false) };
             let next = if self.reverse { idx.checked_sub(1) } else { Some(*idx + 1) };
-            if let Some(next) = next.filter(|n| *n < children.len()) {
+            if let Some(next) = next.filter(|n| *n < *n_children) {
                 *idx = next;
-                break children[next];
+                let parent = *parent;
+                let mut child = Ok(0);
+                source.visit_page(parent, &mut |buf| {
+                    child = if buf[OFF_TYPE] != PageType::Internal as u8 {
+                        Err(corrupt(parent, &format!("unexpected page type {}", buf[OFF_TYPE])))
+                    } else {
+                        Layout::read(buf, parent, INT_HDR).and_then(|l| int_child_at(buf, parent, &l, next))
+                    };
+                })?;
+                break child?;
             }
             self.stack.pop();
         };
-        loop {
-            match tree.load(id)? {
-                Node::Internal { children, .. } => {
-                    let idx = if self.reverse { children.len() - 1 } else { 0 };
-                    id = children[idx];
-                    self.stack.push((children, idx));
+        for _ in 0..=MAX_DEPTH {
+            let buf = source.read(id)?;
+            match buf[OFF_TYPE] {
+                t if t == PageType::Internal as u8 => {
+                    let l = Layout::read(buf, id, INT_HDR)?;
+                    let idx = if self.reverse { l.n } else { 0 };
+                    let child = int_child_at(buf, id, &l, idx)?;
+                    self.stack.push((id, l.n + 1, idx));
+                    id = child;
                 }
-                Node::Leaf { keys, vals } => {
-                    self.pos = if self.reverse { keys.len() } else { 0 };
-                    self.keys = keys;
-                    self.vals = vals;
+                t if t == PageType::Leaf as u8 => {
+                    let l = Layout::read(buf, id, LEAF_HDR)?;
+                    self.leaf = id;
+                    self.leaf_layout = l;
+                    self.pos = if self.reverse { l.n } else { 0 };
                     return Ok(true);
                 }
+                other => return Err(corrupt(id, &format!("unexpected page type {other}"))),
             }
         }
+        Err(Error::Corruption("tree too deep (cycle?)".into()))
     }
 
-    pub fn next(&mut self, source: &mut impl PageRead) -> Option<Result<(Vec<u8>, Vec<u8>)>> {
+    /// Czyta kolejny wpis z zakresu i przekazuje `(klucz, wartość)` do `f`. Dla wartości mieszczącej
+    /// się w liściu (bez kompresji i łańcucha przepełnienia) `f` dostaje wycinki wprost ze strony.
+    pub fn next_entry<R>(
+        &mut self,
+        source: &mut impl PageRead,
+        f: impl FnOnce(&[u8], &[u8]) -> Result<R>,
+    ) -> Option<Result<R>> {
         if !self.started {
             self.started = true;
             if let Err(e) = self.seek(source) {
@@ -1370,24 +1479,52 @@ impl Scan {
                 return None;
             }
             let at = if self.reverse { self.pos.checked_sub(1) } else { Some(self.pos) };
-            if let Some(at) = at.filter(|i| *i < self.keys.len()) {
-                let k = &self.keys[at];
+            if let Some(at) = at.filter(|i| *i < self.leaf_layout.n) {
+                let leaf = self.leaf;
+                let layout = self.leaf_layout;
+                let buf = match source.read(leaf) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.done = true;
+                        return Some(Err(e));
+                    }
+                };
+                let cell = match leaf_cell_at(buf, leaf, &layout, at) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        self.done = true;
+                        return Some(Err(e));
+                    }
+                };
                 let past_end = match (&self.start, &self.end) {
-                    (Bound::Included(s), _) if self.reverse => k < s,
-                    (Bound::Excluded(s), _) if self.reverse => k <= s,
-                    (_, Bound::Included(e)) if !self.reverse => k > e,
-                    (_, Bound::Excluded(e)) if !self.reverse => k >= e,
+                    (Bound::Included(s), _) if self.reverse => cell.key < s.as_slice(),
+                    (Bound::Excluded(s), _) if self.reverse => cell.key <= s.as_slice(),
+                    (_, Bound::Included(e)) if !self.reverse => cell.key > e.as_slice(),
+                    (_, Bound::Excluded(e)) if !self.reverse => cell.key >= e.as_slice(),
                     _ => false,
                 };
                 if past_end {
                     self.done = true;
                     return None;
                 }
-                let key = std::mem::take(&mut self.keys[at]);
-                let val = std::mem::replace(&mut self.vals[at], Payload::Inline(Vec::new()));
                 self.pos = if self.reverse { at } else { at + 1 };
-                return match BTree::new(&mut *source, self.root).materialize(val) {
-                    Ok(val) => Some(Ok((key, val))),
+                if cell.len_field & (OVERFLOW_FLAG | PACKED_FLAG) == 0 {
+                    let res = f(cell.key, cell.local);
+                    if res.is_err() {
+                        self.done = true;
+                    }
+                    return Some(res);
+                }
+                let key = cell.key.to_vec();
+                let payload = cell.payload();
+                return match BTree::new(&mut *source, self.root).materialize(payload) {
+                    Ok(val) => {
+                        let res = f(&key, &val);
+                        if res.is_err() {
+                            self.done = true;
+                        }
+                        Some(res)
+                    }
                     Err(e) => {
                         self.done = true;
                         Some(Err(e))
@@ -1403,6 +1540,10 @@ impl Scan {
                 }
             }
         }
+    }
+
+    pub fn next(&mut self, source: &mut impl PageRead) -> Option<Result<(Vec<u8>, Vec<u8>)>> {
+        self.next_entry(source, |k, v| Ok((k.to_vec(), v.to_vec())))
     }
 }
 
@@ -1498,6 +1639,12 @@ mod tests {
             let _ = check_layout(&buf, 7);
             let _ = raw_leaf_get(&buf, 7, b"key-0012");
             let _ = raw_child(&buf, 7, b"sep-0012");
+            if let Ok(l) = Layout::read(&buf, 7, LEAF_HDR) {
+                let _ = leaf_partition_point(&buf, 7, &l, |k| k < b"key-0012".as_slice());
+            }
+            if let Ok(l) = Layout::read(&buf, 7, INT_HDR) {
+                let _ = int_child_at(&buf, 7, &l, l.n);
+            }
         }
     }
 

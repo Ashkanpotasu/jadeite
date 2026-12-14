@@ -144,7 +144,7 @@ impl<'a> Cx<'a> {
         let mut cursor = Cursor::new(t, self.choose(t, filter, Wanted::default())?.access, false);
         let mut out = Vec::new();
         while out.len() < limit
-            && let Some(m) = self.next_row(&mut cursor, t, filter)?
+            && let Some(m) = self.next_keyed_row(&mut cursor, t, filter)?
         {
             if hit(&m.1) {
                 out.push(m);
@@ -159,10 +159,24 @@ impl<'a> Cx<'a> {
         choose_access(t, resolved.as_ref().or(filter), wanted, Some(self), &mut *self.source.borrow_mut())
     }
 
-    fn next_row(&self, cursor: &mut Cursor, t: &Table, filter: Option<&Bound>) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
+    fn next_row(&self, cursor: &mut Cursor, t: &Table, filter: Option<&Bound>) -> Result<Option<Vec<Value>>> {
         loop {
-            let Some((key, value)) = cursor.next(t, &mut *self.source.borrow_mut())? else { return Ok(None) };
-            let row = decode_row(t, &key, &value)?;
+            let Some(row) = cursor.next_with(t, &mut *self.source.borrow_mut(), |k, v| decode_row(t, k, v))? else {
+                return Ok(None);
+            };
+            if self.accepts(filter, &row)? {
+                return Ok(Some(row));
+            }
+        }
+    }
+
+    fn next_keyed_row(&self, cursor: &mut Cursor, t: &Table, filter: Option<&Bound>) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
+        loop {
+            let Some((key, row)) = cursor.next_with(t, &mut *self.source.borrow_mut(), |k, v| {
+                Ok((k.to_vec(), decode_row(t, k, v)?))
+            })? else {
+                return Ok(None);
+            };
             if self.accepts(filter, &row)? {
                 return Ok(Some((key, row)));
             }
@@ -434,7 +448,7 @@ impl State {
                 Some(c) => c,
                 None => cursor.insert(Cursor::new(t, cx.choose(t, filter, Wanted::default())?.access, false)),
             };
-            return Ok(cx.next_row(cursor, t, filter)?.map(|(_, row)| row));
+            return cx.next_row(cursor, t, filter);
         }
         loop {
             let row = match (&mut *self, &n.kind) {
@@ -628,7 +642,7 @@ fn lookup(j: &Join, t: &Table, row: &[Value], cx: &Cx) -> Result<Option<Vec<Vec<
     let Some(access) = equality_access(t, &Bound::And(parts), Some(cx))? else { return Ok(None) };
     let mut cursor = Cursor::new(t, access, false);
     let mut out = Vec::new();
-    while let Some((_, row)) = cx.next_row(&mut cursor, t, j.right.filter.as_ref())? {
+    while let Some(row) = cx.next_row(&mut cursor, t, j.right.filter.as_ref())? {
         out.push(row);
     }
     Ok(Some(out))

@@ -438,9 +438,8 @@ pub fn fetch(plan: &Plan, root: u64, source: &mut impl PageRead) -> Result<Vec<V
             let (start, end) = term_range(plan);
             let mut scan = Scan::new(Root::Fixed(root), Range::Included(start), end);
             let mut keys = Vec::new();
-            while let Some(e) = scan.next(source) {
-                let (k, _) = e?;
-                keys.push(k.get(t.len()..).ok_or_else(corrupt)?.to_vec());
+            while let Some(e) = scan.next_entry(source, |k, _| Ok(k.get(t.len()..).ok_or_else(corrupt)?.to_vec())) {
+                keys.push(e?);
             }
             keys
         }
@@ -448,10 +447,11 @@ pub fn fetch(plan: &Plan, root: u64, source: &mut impl PageRead) -> Result<Vec<V
             let (start, end) = term_range(plan);
             let mut scan = Scan::new(Root::Fixed(root), Range::Included(start), end);
             let mut keys = Vec::new();
-            while let Some(e) = scan.next(source) {
-                let (k, _) = e?;
-                let n = term_len(&k).ok_or_else(corrupt)?;
-                keys.push(k[n..].to_vec());
+            while let Some(e) = scan.next_entry(source, |k, _| {
+                let n = term_len(k).ok_or_else(corrupt)?;
+                Ok(k[n..].to_vec())
+            }) {
+                keys.push(e?);
             }
             keys.sort_unstable();
             keys.dedup();
