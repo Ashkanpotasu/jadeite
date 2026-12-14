@@ -89,6 +89,12 @@ Focus: server hardening, SQL gaps, performance (in that order).
       without `BTreeMap` allocations: ~12% faster single-threaded and ~21% faster 8-thread random reads.
     - Long-lived read and write views lazily enable a small 256-slot direct-mapped cache for internal B-tree nodes,
       speeding up primary-key joins by ~7%.
+- **Zero-copy B-tree scans and SQL cursors.**
+    - Range iterators (`Scan`) now read individual cells directly from leaf and internal pages instead of decoding whole
+      nodes into heap vectors, and pass inline key/value slices directly to SQL row decoders, index target extraction
+      (with a stack buffer for row keys up to 64 B) and GIN lookups: ~174% faster expression-index lookups, ~161% faster
+      multi-term GIN `AND` queries, ~45–52% faster short index range / `ORDER BY ... LIMIT 20` scans, ~25% faster filtered
+      full table scans, ~17% faster `GROUP BY`, ~14% faster brute-force vector KNN scans, and ~3–5% faster raw KV scans.
 
 ## [0.4.0] – 2026-12-13
 

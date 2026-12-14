@@ -493,7 +493,6 @@ fn leaf_partition_point(buf: &PageBuf, id: PageId, l: &Layout, mut pred: impl Fn
 }
 
 /// Wyszukuje klucz w liściu bez dekodowania całej strony.
-#[cfg(test)]
 fn raw_leaf_get(buf: &PageBuf, id: PageId, key: &[u8]) -> Result<Option<Payload>> {
     let l = Layout::read(buf, id, LEAF_HDR)?;
     match leaf_search(buf, id, &l, key)? {
@@ -787,7 +786,30 @@ impl<P: PageRead> BTree<P> {
     }
 
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.get_with(key, |v| Ok(v.to_vec()))
+        enum Step {
+            Next(PageId),
+            Found(Option<Payload>),
+        }
+        let mut id = self.root();
+        if id == 0 {
+            return Ok(None);
+        }
+        for _ in 0..=MAX_DEPTH {
+            let mut step: Result<Step> = Ok(Step::Found(None));
+            self.pager.visit_page(id, &mut |buf| {
+                step = match buf[OFF_TYPE] {
+                    t if t == PageType::Internal as u8 => raw_child(buf, id, key).map(|(c, _, _)| Step::Next(c)),
+                    t if t == PageType::Leaf as u8 => raw_leaf_get(buf, id, key).map(Step::Found),
+                    other => Err(Error::Corruption(format!("page {id}: unexpected page type {other}"))),
+                };
+            })?;
+            match step? {
+                Step::Next(child) => id = child,
+                Step::Found(Some(p)) => return Ok(Some(self.materialize(p)?)),
+                Step::Found(None) => return Ok(None),
+            }
+        }
+        Err(Error::Corruption("tree too deep (cycle?)".into()))
     }
 
     /// Zamienia wartość z liścia na pełne bajty (dla przepełnienia czyta łańcuch).
@@ -1666,5 +1688,75 @@ mod tests {
             put_u16(&mut buf, cell + 2, bad);
             assert!(matches!(Node::decode(&buf, 7), Err(Error::Corruption(_))), "{bad:#x}");
         }
+    }
+
+    /// Wielo-poziomowy `Scan` (w przód i w tył, wszystkie rodzaje granic, wartości inline,
+    /// skompresowane i przepełnienia) oraz `BTree::get_with` i `last_key`.
+    #[test]
+    fn scan_bounds_reverse_packed_and_overflow() {
+        let dir = std::env::temp_dir().join(format!("jadeite-scan-test-{}", std::process::id()));
+        let path = dir.with_extension("jdt");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let db = crate::Db::open_with(&path, crate::Options { compression: true, ..crate::Options::default() }).unwrap();
+
+        // 400 wpisów: wystarczająco dużo na wielopoziomowe B+drzewo (wiele liści + strony wewnętrzne)
+        let mut expected = Vec::new();
+        let mut tx = db.begin().unwrap();
+        for i in 0u32..400 {
+            let k = format!("k-{i:04}").into_bytes();
+            let v = match i % 4 {
+                0 => format!("inline-{i}").into_bytes(),
+                1 => b"compressible-block-".repeat(40), // packed inline
+                2 => (0..6000).map(|j| ((i as usize * 31 + j * 17) & 0xff) as u8).collect(), // overflow raw
+                _ => b"compressible-overflow-".repeat(400), // overflow packed
+            };
+            tx.put(&k, &v).unwrap();
+            expected.push((k, v));
+        }
+        tx.commit().unwrap();
+
+        let snap = db.pager.snapshot();
+        let mut view = snap.view();
+
+        // last_key i get_with na wszystkich wariantach (inline, packed, overflow raw/packed, brak)
+        assert_eq!(BTree::new(&mut view, Root::Kv).last_key().unwrap(), Some(expected.last().unwrap().0.clone()));
+        for (k, v) in expected.iter().take(16) {
+            let got = BTree::new(&mut view, Root::Kv).get_with(k, |b| Ok(b.to_vec())).unwrap();
+            assert_eq!(got.as_ref(), Some(v));
+        }
+        assert_eq!(BTree::new(&mut view, Root::Kv).get_with(b"missing", |b| Ok(b.len())).unwrap(), None);
+
+        // Wszystkie kombinacje granic w przód i w tył
+        let bounds = [
+            (Bound::Unbounded, Bound::Unbounded, 0, 400),
+            (Bound::Included(b"k-0050".to_vec()), Bound::Included(b"k-0250".to_vec()), 50, 251),
+            (Bound::Excluded(b"k-0050".to_vec()), Bound::Excluded(b"k-0250".to_vec()), 51, 250),
+            (Bound::Included(b"k-0100x".to_vec()), Bound::Excluded(b"k-0105".to_vec()), 101, 105),
+            (Bound::Excluded(b"k-0399".to_vec()), Bound::Unbounded, 400, 400),
+            (Bound::Included(b"k-0200".to_vec()), Bound::Included(b"k-0100".to_vec()), 0, 0),
+        ];
+        for (lo, hi, from, to) in bounds {
+            let mut fwd = Scan::new(Root::Kv, lo.clone(), hi.clone());
+            let mut got_fwd = Vec::new();
+            while let Some(item) = fwd.next_entry(&mut view, |k, v| Ok((k.to_vec(), v.to_vec()))) {
+                got_fwd.push(item.unwrap());
+            }
+            assert_eq!(got_fwd, expected[from..to]);
+
+            let mut rev = Scan::new(Root::Kv, lo, hi).reversed();
+            let mut got_rev = Vec::new();
+            while let Some(item) = rev.next_entry(&mut view, |k, v| Ok((k.to_vec(), v.to_vec()))) {
+                got_rev.push(item.unwrap());
+            }
+            got_rev.reverse();
+            assert_eq!(got_rev, expected[from..to]);
+        }
+
+        drop(view);
+        drop(snap);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     }
 }

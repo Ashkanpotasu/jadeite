@@ -47,7 +47,7 @@ w cudzysłowach (`$."a"`, `$"x"`), filtr `?(...)` bez spacji, arytmetyka/unary w
 są dozwolone jako klucze; `$1` to zmienna. Kody: składnia **42601** (puste wejście 22P02), brak zmiennej **42704**
 twardo (nietłumiony przy `silent`). Sondy w `data/postgres/jsonpath.sql` (SRF `jsonb_path_query` pominięty, bo
 w Jadeite SRF tylko w FROM). Niezrobione: `.**{n}` (poziomy) i metody datetime (`.datetime()`, `.date()`, ...).
-Następny krok: **17b** (wydajność: iterator B+drzewa bez dekodowania całego liścia). **Krok 17a gotowy** (czeka na commit właściciela): odczyt łańcuchów przepełnienia i backupu prosto do bufora bez współdzielonego cache (`PageRead::read_uncached`), bezalokacyjny `current_readers` w `ReadState`, `BTree::get` przez `PageRead::visit_page`/`PageCache::with_page` (bez `descend`/`Vec`, bez 4. odczytu liścia i bez atomowego `Arc::clone/drop`), `UpperCache` (256 slotów stron wewnętrznych per widok powyżej 64 odczytów) i `Db::get` bez `sql::now()`.
+Następny krok: **17c** (wydajność: checkpoint przyrostowy / większy próg dla dużych transakcji). **Krok 17a zacommitowany (`3da8ea5`), krok 17b gotowy** (pierwsza wersja `3cf3628` + poprawka podwójnej kopii w `BTree::get`, testy i dokumentacja – czekają na commit właściciela): `Scan` bez dekodowania węzłów wewnętrznych i całych liści (`int_child_at`, `leaf_partition_point`, `leaf_cell_at` z kontrolą `MAX_DEPTH`), `Scan::next_entry`, `BTree::get_with`, bezalokacyjne `BTree::last_key`, `Cursor::next_with`, `index_target` jako wycinek z buforem stosowym `SmallKey` i bezkopiowy skan w `gin::fetch`.
 
 ## Cel
 
@@ -228,8 +228,9 @@ czas i awarie – jak TigerBeetle).
 9. ✅ Szybszy odczyt po fazie 4 (zrobione w 0.5.0 jako **17a**, 14 grudnia 2026): odczyt łańcuchów
    przepełnienia z pominięciem cache, `PageCache::with_page` bez `Arc::clone/drop`, bezalokacyjny
    `ReadState::current_readers`, `UpperCache` górnych poziomów drzewa per widok.
-10. (opcjonalnie) Iterator bez dekodowania całego liścia – pełny skan jest ~10% wolniejszy niż
-   przed slotami, bo `Node::decode` idzie przez sloty.
+10. ✅ Iterator bez dekodowania całego liścia (zrobione w 0.5.0 jako **17b**, 14 grudnia 2026):
+   `Scan` czyta komórki wprost ze strony (bez `Node::decode` na liściach i węzłach wewnętrznych),
+   `Scan::next_entry`, `BTree::get_with`, `Cursor::next_with`, bezalokacyjny `index_target` (`SmallKey`) i `gin::fetch`.
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
    transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
 12. ✅ **Wersja 0.2.0 – opublikowana 11 grudnia 2026** (decyzja właściciela, grudzień 2026: luki, na które trafi każdy przenoszący testy z H2, po kolei, osobne commity):
@@ -447,7 +448,20 @@ czas i awarie – jak TigerBeetle).
      Benchmark (mediana z 5 par vs `7fdb19d`): `get 64 KiB` **+64,8%** (54,7 → 90,1 tys./s ≈ 5,6 GiB/s),
      `get spoza cache 65536 B` **+26,0% / +33,5%** (bez/z kompresją), `get losowy` 1/2/4/8 wątków **+12,4% / +11,1% / +12,3% / +20,6%**
      (8 wątków: 3,04 → 3,66 mln/s), `SQL JOIN po kluczu` **+7,3%**. Test `read_optimizations_preserve_mvcc_and_savepoints`.
-   - **17b** iterator bez dekodowania całego liścia (pełny skan ~10% wolniejszy niż przed slotami).
+   - ✅ **17b** iterator B+drzewa bez dekodowania całego liścia (14 grudnia 2026):
+     `Scan` przechowuje na stosie `(PageId, n_children, idx)` i bieżący `(leaf, leaf_layout)` zamiast zdekodowanych
+     wektorów `Node::Internal`/`Node::Leaf` (`int_child_at`, `leaf_partition_point`, `leaf_cell_at`, z kontrolą
+     `MAX_DEPTH`); nowe `Scan::next_entry` i `BTree::get_with` podają wartości inline jako wycinki wprost ze strony
+     (bezpośrednie `BTree::get` bez podwójnej kopii dla przepełnień); bezalokacyjne `BTree::last_key`; `Cursor::next_with`
+     i `Cx::next_row` dekodują wiersze prosto z bufora strony bez alokowania klucza (dla `SELECT`) ani wartości;
+     `index_target` zwraca wycinek kopiowany na stos (`SmallKey` ≤ 64 B); `gin::fetch` używa `Scan::next_entry`.
+     Benchmark (mediana z 5 par vs `3da8ea5`): `SQL select przez indeks na wyrażeniu` **+173,9%** (219 → 600 tys./s),
+     `SQL @@ przez GIN (AND)` **+161,4%** (61,3 → 160,3 tys./s), `SQL ORDER BY k DESC LIMIT 20` **+51,9%** (81,1 → 123,2 tys./s),
+     `SQL zakres 20 wierszy przez indeks` **+45,4%** (61,4 → 89,2 tys./s), `SQL pełny skan z filtrem` **+25,0%** (7,05 → 8,81 mln/s),
+     `SQL GROUP BY` **+16,6%** (5,14 → 6,00 mln/s), `SQL ORDER BY v <-> q LIMIT 10` **+13,6%** (2,64 → 2,99 mln/s),
+     `SQL to samo bez indeksu` **+12,6%**, `SQL UNION` **+7,8%**, `SQL @@ przez GIN (~100 trafień)` **+6,5%**,
+     `pełny skan` **+3,0%** (17,6 → 18,1 mln/s), `pełny skan spoza cache` **+5,4%** (21,2 → 22,4 mln/s).
+     Test `btree::tests::scan_bounds_reverse_packed_and_overflow` + rozszerzone `corrupted_nodes_never_panic`.
    - **17c** checkpoint przyrostowy / większy próg dla dużych transakcji (duża transakcja zapisuje dane dwa razy, ~−25% masowego insertu).
    Każdy krok z benchmarkiem/testami; luki SQL spoza listy (NATURAL, WITH ze zmianą danych, ramki RANGE/GROUPS, DEFERRABLE,
    matematyka numeric) – świadomie poza 0.5.0.
@@ -1514,6 +1528,17 @@ Trzydziesta druga sesja – 0.5.0, krok 17a (mediana z 5, na przemian z `7fdb19d
 `get spoza cache 2000 B` z kompresją +8,2%, `get losowy` 1/2/4/8 wątków +12,4% / +11,1% / +12,3% / +20,6% (1 wątek 1,25 → 1,41 mln/s,
 8 wątków 3,04 → 3,66 mln/s), `SQL JOIN po kluczu głównym` +7,3% (1,14 → 1,22 mln/s), `SQL select przez indeks` +2,0%, `insert 64 KiB` +5,2%,
 `CREATE INDEX USING gin` +4,5%. (Próg `UpperCache` podniesiony z 16 do 64 stron wewnętrznych, żeby krótkie zapytania zakresowe 20 wierszy nie alokowały tablicy.)
+
+Trzydziesta trzecia sesja – 0.5.0, krok 17b (mediana z 5, na przemian z `3da8ea5`): duże przyspieszenie skanów i indeksów bez regresji.
+`SQL select przez indeks na wyrażeniu` +173,9% (219 → 600 tys./s), `SQL @@ przez GIN, dwa słowa (AND)` +161,4% (61,3 → 160,3 tys./s),
+`SQL ORDER BY k DESC LIMIT 20` +51,9% (81,1 → 123,2 tys./s), `SQL zakres 20 wierszy przez indeks` +45,4% (61,4 → 89,2 tys./s),
+`SQL pełny skan z filtrem` +25,0% (7,05 → 8,81 mln/s), `SQL GROUP BY` +16,6% (5,14 → 6,00 mln/s),
+`SQL ORDER BY v <-> q LIMIT 10` +13,6% (2,64 → 2,99 mln/s), `SQL to samo bez indeksu` +12,6% (6,52 → 7,34 mln/s),
+`SQL UNION` +7,8% (3,77 → 4,06 mln/s), `SQL @@ przez GIN (~100 trafień)` +6,5% (11,5 → 12,3 tys./s),
+`SQL EXISTS` +4,6%, `SQL update po kluczu` +4,5%, `SQL select po kluczu` +2,8% (1,10 → 1,13 mln/s),
+`pełny skan` +3,0% (17,6 → 18,1 mln/s), `pełny skan spoza cache` bez/z szyfrowaniem +5,4% / +2,8% (21,2 → 22,4 mln/s).
+`get 64 KiB` bez zmian (−0,2%, 90,4 → 90,3 tys./s po przywróceniu bezpośredniego `BTree::get` bez podwójnej kopii);
+znany skok między kompilacjami dla nietkniętej ścieżki kompresji `get spoza cache 65536 B / 2000 B` (−20,2% / −6,6%, por. sesje 30–31).
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 
