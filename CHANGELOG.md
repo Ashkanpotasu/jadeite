@@ -53,7 +53,12 @@ Focus: server hardening, SQL gaps, performance (in that order).
   backreferences `\1`–`\9`, lookahead `(?=...)`/`(?!...)`, embedded options `(?i)`, `(?n)`, `(?q)`, `(?x)`, `(?w)`
   and the `***:` literal prefix. Invalid patterns give `2201B`. Lookbehind is unsupported (as in PostgreSQL).
   The matcher is backtracking (not an NFA like Spencer's), so pathological patterns can be slow; results match.
-  `regexp_*` functions and `substring(x FROM pattern)` follow in the next step.
+- **Regular expression functions**: `regexp_replace` (with `\1`–`\9`, `\&`, `\\` in the replacement and the `g`
+  flag), `regexp_match`, `regexp_matches` and `regexp_split_to_table` (set-returning, in `FROM`, with
+  `WITH ORDINALITY` and lateral references), `regexp_split_to_array`, plus the PostgreSQL 15 additions
+  `regexp_count`, `regexp_instr`, `regexp_like`, `regexp_substr`. Flags `i`, `g`, `c`, `n`, `x`, `w`, `q`
+  (invalid flag → `22023`). `substring(x FROM pattern)` and `substring(x, pattern)` extract the first match
+  (or first capture); `substring(... FOR escape)` (SQL:2003 regular expressions, as `SIMILAR TO`) gives `0A000`.
 
 ## [0.4.0] – 2026-12-13
 

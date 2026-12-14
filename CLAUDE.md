@@ -23,9 +23,9 @@ Stan: brak przerwanej pracy. **Wersja 0.4.0 opublikowana w Maven Central 13 grud
 wszystkie kroki 14a–14e + audyt z poprawkami, 99 testów JUnit). Dokumentacja po wydaniu zaktualizowana, w repozytorium
 wersja 0.5.0-SNAPSHOT (pom-y) / 0.5.0 (Cargo) – **czeka na commit właściciela** (opis proponowany w czacie).
 Zakres 0.5.0: utwardzenie serwera → luki SQL → wydajność (punkt 15, **plan zatwierdzony**; regex = własny silnik ARE).
-Kroki **15a–16d2 zacommitowane**; **16e1 (silnik ARE + operatory ~) gotowy i czeka na commit**
-(opis proponowany w czacie). Po pushu: CI `postgres` policzy `regex.expected` – pobrać artefakt, zatwierdzić,
-naprawić ewentualne rozjazdy. Następny krok: **16e2** (funkcje `regexp_*`, `substring(x FROM pattern)`).
+Kroki **15a–16e1 zacommitowane**; **16e2 (funkcje regexp_* + substring z wzorcem) gotowy i czeka na commit**
+(opis proponowany w czacie). Po pushu: CI `postgres` policzy `regex.expected` i `regexp.expected` – pobrać artefakt,
+zatwierdzić, naprawić ewentualne rozjazdy. Następny krok: **16f** (`jsonpath`, **format 21**).
 
 ## Cel
 
@@ -389,6 +389,16 @@ czas i awarie – jak TigerBeetle).
      (lekser `~*`/`!~`/`!~*`, moc OTHER), `binary()` → `Bound::Call(Scalar::Regex{ic,neg})` na tekstach
      (unknown → text; inne typy → 42883); NULL ścisły. Błędy wzorca → 2201B. Testy: jednostkowe w `regex.rs`,
      integracyjny `regex_operators`, **`data/postgres/regex.sql`** (~130 wyrażeń, `.expected` policzy CI po pushu).
+   - ✅ **16e2** funkcje `regexp_*` + `substring(x FROM wzorzec)` (14 grudnia 2026): silnik rozszerzony
+     o pozycje bajtowe (`Match.start/end/caps`), `find_from`/`find_all_from` (puste dopasowanie przesuwa o znak),
+     `parse_flags` (i/g/c/n/x/w/q, zły → 22023), `compile_with`, `replace` (rozwinięcie `\1..\9`, `\&`, `\\`;
+     puste dopasowanie kopiuje znak za nim), `split` (pusty wzorzec → znaki), `count`/`instr`/`like`/`substr`
+     (start/occurrence ≥ 1 → 22023; instr zwraca pozycję w znakach), `substring_regex` (pierwszy przechwyt).
+     Skalarki: `RegexpReplace/Match/SplitArray/Count/Instr/Like/Substr/SubstringRegex` (wyniki `text[]` przez
+     `DataType::Text.array_of()`); SRF w FROM: `regexp_matches` (kolumna `text[]`) i `regexp_split_to_table`
+     (`Rows::Regexp`, WITH ORDINALITY, lateral). `substring(x, wzorzec)` i `FROM wzorzec` → wariant regex;
+     `FOR escape` (dialect SQL:2003 jak SIMILAR TO) → 0A000. Test `regexp_functions` (~45 asercji + 7 błędów,
+     w tym lateral i ORDINALITY), **`data/postgres/regexp.sql`** (~75 wyrażeń dla CI).
    - **16f** `jsonpath`: typ `jsonpath`, operatory `@?`, `@@`, `jsonb_path_query[_first][_array][_exists]`, tryby strict/lax,
      filtry, zmienne (**format 21**; własny parser/ewaluator, bez zależności).
    - **17a** wydajność odczytu: łańcuch przepełnienia z pominięciem cache + mały cache górnych poziomów drzewa per widok

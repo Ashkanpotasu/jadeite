@@ -8,6 +8,7 @@ use super::interval::{self, Interval, IntervalFields, MINUTE, SECOND};
 use super::expr::{Bound, Subqueries, Ty, Typed, coerce, common_type, eval, output};
 use super::numeric::Numeric;
 use super::types::{DataType, Value};
+use super::array::Array;
 use crate::error::{Error, Result, sql_err};
 use std::cell::Cell;
 
@@ -76,6 +77,15 @@ pub enum Scalar {
     Format,
     /// Operatory wyrażeń regularnych `~`/`~*`/`!~`/`!~*` na tekstach.
     Regex { ic: bool, neg: bool },
+    /// Funkcje `regexp_*` i `substring(x FROM wzorzec)` (0.5.0, 16e2).
+    RegexpReplace,
+    RegexpMatch,
+    RegexpSplitArray,
+    RegexpCount,
+    RegexpInstr,
+    RegexpLike,
+    RegexpSubstr,
+    SubstringRegex,
 }
 
 /// Funkcje `double precision` → `double precision`.
@@ -163,6 +173,13 @@ pub fn is_function(name: &str) -> bool {
             | "to_date"
             | "to_timestamp"
             | "format"
+            | "regexp_replace"
+            | "regexp_match"
+            | "regexp_split_to_array"
+            | "regexp_count"
+            | "regexp_instr"
+            | "regexp_like"
+            | "regexp_substr"
     )
 }
 
@@ -194,13 +211,18 @@ fn call(f: Scalar, args: Vec<Bound>, t: DataType) -> Result<Typed> {
     Ok((Bound::Call(Box::new(Call { f, args, stable })), Ty::Is(t)))
 }
 
+/// Wynik `text[]` (regexp_match, regexp_split_to_array).
+fn text_array() -> DataType {
+    DataType::Text.array_of()
+}
+
 /// Jak `call`, ale dla funkcji STABLE (daty ze strefą czasową).
 fn stable_call(f: Scalar, args: Vec<Bound>, t: DataType) -> Result<Typed> {
     Ok((Bound::Call(Box::new(Call { f, args, stable: true })), Ty::Is(t)))
 }
 
 /// Argument tekstowy: literał bez typu staje się tekstem; inny typ – brak takiej funkcji.
-fn text(a: Typed) -> Option<Bound> {
+pub(crate) fn text(a: Typed) -> Option<Bound> {
     match output(a).ok()? {
         (e, t) if t.is_string() => Some(e),
         _ => None,
@@ -280,8 +302,11 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
         ("substring" | "substr", 2 | 3) => {
             // substring(x FROM 'wzorzec'): literał bez typu PostgreSQL też wybiera wariant z wyrażeniem regularnym
             let regex = |t: Ty| t == Ty::Unknown || matches!(t, Ty::Is(t) if t.is_string());
-            if name == "substring" && regex(args[1].1) && !matches!(args[1].0, Bound::Const(Value::Null)) {
-                return Some(Err(sql_err("0A000", "substring with a regular expression is not supported yet")));
+            if name == "substring" && regex(args[1].1) {
+                if n == 3 {
+                    return Some(Err(sql_err("0A000", "substring with FOR escape (SQL regular expressions) is not supported yet")));
+                }
+                return Some(call(S::SubstringRegex, vec![text(args.remove(0))?, text(args.remove(0))?], TEXT));
             }
             let mut out = vec![text(args.remove(0))?];
             for a in args {
@@ -524,6 +549,49 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             }
             call(S::Format, out, TEXT)
         }
+        ("regexp_replace", 3 | 4) => call(S::RegexpReplace, texts(args)?, TEXT),
+        ("regexp_match", 2 | 3) => call(S::RegexpMatch, texts(args)?, text_array()),
+        ("regexp_split_to_array", 2 | 3) => call(S::RegexpSplitArray, texts(args)?, text_array()),
+        ("regexp_like", 2 | 3) => call(S::RegexpLike, texts(args)?, DataType::Boolean),
+        ("regexp_count", 2..=4) => {
+            let mut it = args.into_iter();
+            let mut out = vec![text(it.next().unwrap())?, text(it.next().unwrap())?];
+            if let Some(a) = it.next() {
+                out.push(of(fail, a, INT)?);
+            }
+            if let Some(a) = it.next() {
+                out.push(text(a)?);
+            }
+            call(S::RegexpCount, out, INT)
+        }
+        ("regexp_instr", 2..=5) => {
+            let mut it = args.into_iter();
+            let mut out = vec![text(it.next().unwrap())?, text(it.next().unwrap())?];
+            if let Some(a) = it.next() {
+                out.push(of(fail, a, INT)?);
+            }
+            if let Some(a) = it.next() {
+                out.push(of(fail, a, INT)?);
+            }
+            if let Some(a) = it.next() {
+                out.push(text(a)?);
+            }
+            call(S::RegexpInstr, out, INT)
+        }
+        ("regexp_substr", 2..=5) => {
+            let mut it = args.into_iter();
+            let mut out = vec![text(it.next().unwrap())?, text(it.next().unwrap())?];
+            if let Some(a) = it.next() {
+                out.push(of(fail, a, INT)?);
+            }
+            if let Some(a) = it.next() {
+                out.push(of(fail, a, INT)?);
+            }
+            if let Some(a) = it.next() {
+                out.push(text(a)?);
+            }
+            call(S::RegexpSubstr, out, TEXT)
+        }
         _ => return None,
     };
     Some(r)
@@ -705,6 +773,45 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
             let re = super::regex::compile(s(1), ic)?;
             Value::Boolean(re.is_match(s(0)) != neg)
         }
+        Scalar::RegexpReplace => {
+            Value::Text(super::regex::replace(s(0), s(1), s(2), v.get(3).map(|_| s(3)).unwrap_or(""))?)
+        }
+        Scalar::RegexpMatch => {
+            let (f, _) = super::regex::parse_flags(v.get(2).map(|_| s(2)).unwrap_or(""))?;
+            let re = super::regex::compile_with(s(1), f)?;
+            match re.find_from(s(0), 0) {
+                Some(m) => Value::Array(Box::new(Array::new(
+                    DataType::Text,
+                    m.captures(s(0), re.ncap()).into_iter().map(|o| o.map(Value::Text).unwrap_or(Value::Null)).collect(),
+                ))),
+                None => Value::Null,
+            }
+        }
+        Scalar::RegexpSplitArray => {
+            let pieces = super::regex::split(s(0), s(1), v.get(2).map(|_| s(2)).unwrap_or(""))?;
+            Value::Array(Box::new(Array::new(DataType::Text, pieces.into_iter().map(Value::Text).collect())))
+        }
+        Scalar::RegexpCount => Value::Integer(
+            super::regex::count(s(0), s(1), v.get(2).map(|_| int(2)).unwrap_or(1), v.get(3).map(|_| s(3)).unwrap_or(""))? as i32,
+        ),
+        Scalar::RegexpInstr => Value::Integer(
+            super::regex::instr(
+                s(0), s(1),
+                v.get(2).map(|_| int(2)).unwrap_or(1),
+                v.get(3).map(|_| int(3)).unwrap_or(0),
+                v.get(4).map(|_| s(4)).unwrap_or(""),
+            )? as i32,
+        ),
+        Scalar::RegexpLike => Value::Boolean(super::regex::like(s(0), s(1), v.get(2).map(|_| s(2)).unwrap_or(""))?),
+        Scalar::RegexpSubstr => super::regex::substr(
+            s(0), s(1),
+            v.get(2).map(|_| int(2)).unwrap_or(1),
+            v.get(3).map(|_| int(3)).unwrap_or(1),
+            v.get(4).map(|_| s(4)).unwrap_or(""),
+        )?
+        .map(Value::Text)
+        .unwrap_or(Value::Null),
+        Scalar::SubstringRegex => super::regex::substring_regex(s(0), s(1))?.map(Value::Text).unwrap_or(Value::Null),
         Scalar::Concat
         | Scalar::ConcatWs
         | Scalar::ConcatVariadic

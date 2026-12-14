@@ -19,16 +19,16 @@ fn err(detail: &str) -> Error {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Flags {
-    icase: bool,
+pub struct Flags {
+    pub icase: bool,
     /// `(?n)`: `.` i `[^...]` bez nowej linii, `^`/`$` na granicach linii
-    newline: bool,
+    pub newline: bool,
     /// `(?w)`: `^`/`$` na granicach linii, ale `.` z nową linią
-    weird: bool,
+    pub weird: bool,
     /// `(?x)`: białe znaki i komentarze `#` pomijane
-    extended: bool,
+    pub extended: bool,
     /// `(?q)`: reszta literałem
-    quoted: bool,
+    pub quoted: bool,
 }
 
 impl Flags {
@@ -618,12 +618,29 @@ impl<F: FnMut(usize, &mut Caps) -> bool> Cont for F {
     }
 }
 
-#[allow(dead_code)] // pozycje i przechwyty czyta dopiero 16e2 (regexp_*, substring z wzorca)
 pub struct Match {
-    /// pozycje w znakach (nie bajtach)
+    /// pozycje w bajtach
     pub start: usize,
     pub end: usize,
     pub caps: Caps,
+}
+
+impl Match {
+    pub fn whole<'a>(&self, s: &'a str) -> &'a str {
+        &s[self.start..self.end]
+    }
+
+    pub fn cap<'a>(&self, s: &'a str, n: usize) -> Option<&'a str> {
+        self.caps.get(n).copied().flatten().map(|(a, b)| &s[a..b])
+    }
+
+    /// Przechwyty jako tekst: brak grup → całe dopasowanie; nieustawiona grupa → `None` (NULL).
+    pub fn captures(&self, s: &str, ncap: usize) -> Vec<Option<String>> {
+        if ncap == 0 {
+            return vec![Some(self.whole(s).to_string())];
+        }
+        (1..=ncap).map(|n| self.cap(s, n).map(str::to_string)).collect()
+    }
 }
 
 pub struct Regex {
@@ -633,8 +650,31 @@ pub struct Regex {
 }
 
 pub fn compile(pattern: &str, icase: bool) -> Result<Regex> {
+    compile_with(pattern, Flags { icase, ..Flags::default() })
+}
+
+/// Flagi funkcji `regexp_*`: `i`, `g` (globalnie), `c`, `n`, `x`, `w`, `q`; zwraca też `global`.
+pub fn parse_flags(flags: &str) -> Result<(Flags, bool)> {
+    let mut f = Flags::default();
+    let mut g = false;
+    for c in flags.chars() {
+        match c {
+            'i' => f.icase = true,
+            'c' => f.icase = false,
+            'g' => g = true,
+            'n' => f.newline = true,
+            'x' => f.extended = true,
+            'w' => f.weird = true,
+            'q' => f.quoted = true,
+            _ => return Err(sql_err("22023", format!("invalid regexp option: \"{c}\""))),
+        }
+    }
+    Ok((f, g))
+}
+
+pub fn compile_with(pattern: &str, flags: Flags) -> Result<Regex> {
     let mut chars: Vec<char> = pattern.chars().collect();
-    let mut flags = Flags { icase, ..Flags::default() };
+    let mut flags = flags;
     // prefiks ***: (literał) albo ***= (ARE, domyślne)
     if chars.starts_with(&['*', '*', '*']) {
         match chars.get(3) {
@@ -669,24 +709,53 @@ fn check_backrefs(node: &Node, ncap: usize) -> Result<()> {
 }
 
 impl Regex {
+    pub fn ncap(&self) -> usize {
+        self.ncap
+    }
+
     pub fn is_match(&self, s: &str) -> bool {
         self.find(s).is_some()
     }
 
     /// Najdłuższe dopasowanie na najwcześniejszej pozycji; przechwyty wg preferencji.
     pub fn find(&self, s: &str) -> Option<Match> {
+        self.find_from(s, 0)
+    }
+
+    /// Dopasowanie od pozycji `start` (w znakach).
+    pub fn find_from(&self, s: &str, start: usize) -> Option<Match> {
         let chars: Vec<char> = s.chars().collect();
-        for start in 0..=chars.len() {
+        let offs = byte_offsets(s);
+        let (a, b, caps) = self.find_at(&chars, start.min(chars.len()))?;
+        Some(Match { start: offs[a], end: offs[b], caps: caps.iter().map(|c| c.map(|(x, y)| (offs[x], offs[y]))).collect() })
+    }
+
+    /// Wszystkie dopasowania od `start` (w znakach); puste dopasowanie przesuwa o jeden znak.
+    pub fn find_all_from(&self, s: &str, start: usize) -> Vec<Match> {
+        let chars: Vec<char> = s.chars().collect();
+        let offs = byte_offsets(s);
+        let mut out = Vec::new();
+        let mut at = start.min(chars.len());
+        while at <= chars.len() {
+            let Some((a, b, caps)) = self.find_at(&chars, at) else { break };
+            out.push(Match { start: offs[a], end: offs[b], caps: caps.iter().map(|c| c.map(|(x, y)| (offs[x], offs[y]))).collect() });
+            at = if a == b { b + 1 } else { b };
+        }
+        out
+    }
+
+    fn find_at(&self, chars: &[char], start: usize) -> Option<(usize, usize, Caps)> {
+        for st in start..=chars.len() {
             let mut best: Option<(usize, Caps)> = None;
             let mut caps = vec![None; self.ncap + 1];
-            self.seq(std::slice::from_ref(&self.root), &chars, start, &mut caps, &mut |end: usize, c: &mut Caps| {
+            self.seq(std::slice::from_ref(&self.root), chars, st, &mut caps, &mut |end: usize, c: &mut Caps| {
                 if best.as_ref().is_none_or(|(e, _)| end > *e) {
                     best = Some((end, c.clone()));
                 }
                 false // szukamy wszystkich możliwości, żeby wybrać najdłuższą
             });
             if let Some((end, caps)) = best {
-                return Some(Match { start, end, caps });
+                return Some((st, end, caps));
             }
         }
         None
@@ -816,6 +885,143 @@ impl Regex {
         }
         !greedy && try_more(caps, k)
     }
+}
+
+// ---------------------------------------------------------------- funkcje SQL
+
+/// Pozycje bajtowe początku każdego znaku (+ koniec tekstu).
+fn byte_offsets(s: &str) -> Vec<usize> {
+    let mut offs: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
+    offs.push(s.len());
+    offs
+}
+
+/// Rozwinięcie ciągu zastępującego: `\1`–`\9` (także wielocyfrowe) = przechwyt, `\&` = całość, `\\` = backslash.
+fn expand_replacement(re: &Regex, m: &Match, s: &str, repl: &str) -> Result<String> {
+    let mut out = String::new();
+    let mut cs = repl.chars().peekable();
+    while let Some(c) = cs.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match cs.next() {
+            Some('&') => out.push_str(m.whole(s)),
+            Some('\\') => out.push('\\'),
+            Some(d @ '0'..='9') => {
+                let mut n = d as usize - '0' as usize;
+                while let Some(d2 @ '0'..='9') = cs.peek().copied() {
+                    n = n * 10 + (d2 as usize - '0' as usize);
+                    cs.next();
+                }
+                if n == 0 || n > re.ncap() {
+                    return Err(err("invalid backreference number"));
+                }
+                out.push_str(m.cap(s, n).unwrap_or(""));
+            }
+            Some(x) => return Err(err(&format!("invalid escape \\{x}"))),
+            None => return Err(err("\\ at end of replacement")),
+        }
+    }
+    Ok(out)
+}
+
+pub fn replace(source: &str, pattern: &str, repl: &str, flags: &str) -> Result<String> {
+    let (f, g) = parse_flags(flags)?;
+    let re = compile_with(pattern, f)?;
+    let matches = if g { re.find_all_from(source, 0) } else { re.find_from(source, 0).into_iter().collect() };
+    let mut out = String::new();
+    let mut last = 0;
+    for m in &matches {
+        out.push_str(&source[last..m.start]);
+        out.push_str(&expand_replacement(&re, m, source, repl)?);
+        last = m.end;
+        if m.start == m.end
+            && let Some(c) = source[m.end..].chars().next()
+        {
+            // puste dopasowanie: znak za nim przechodzi dosłownie (jak w PostgreSQL)
+            out.push(c);
+            last = m.end + c.len_utf8();
+        }
+    }
+    out.push_str(&source[last..]);
+    Ok(out)
+}
+
+pub fn split(source: &str, pattern: &str, flags: &str) -> Result<Vec<String>> {
+    let (f, _) = parse_flags(flags)?;
+    let re = compile_with(pattern, f)?;
+    if pattern.is_empty() {
+        return Ok(source.chars().map(|c| c.to_string()).collect());
+    }
+    let matches = re.find_all_from(source, 0);
+    let mut out = Vec::new();
+    let mut last = 0;
+    for m in &matches {
+        out.push(source[last..m.start].to_string());
+        last = m.end;
+        if m.start == m.end
+            && let Some(c) = source[m.end..].chars().next()
+        {
+            out.push(c.to_string());
+            last = m.end + c.len_utf8();
+        }
+    }
+    out.push(source[last..].to_string());
+    Ok(out)
+}
+
+fn start_param(start: i64) -> Result<usize> {
+    if start < 1 {
+        return Err(sql_err("22023", format!("invalid value for parameter start: {start}")));
+    }
+    Ok((start - 1) as usize)
+}
+
+pub fn count(source: &str, pattern: &str, start: i64, flags: &str) -> Result<i64> {
+    let (f, _) = parse_flags(flags)?;
+    let re = compile_with(pattern, f)?;
+    Ok(re.find_all_from(source, start_param(start)?).len() as i64)
+}
+
+pub fn instr(source: &str, pattern: &str, start: i64, end: i64, flags: &str) -> Result<i64> {
+    if !(0..=1).contains(&end) {
+        return Err(sql_err("22023", format!("invalid value for parameter end: {end}")));
+    }
+    let (f, _) = parse_flags(flags)?;
+    let re = compile_with(pattern, f)?;
+    Ok(match re.find_from(source, start_param(start)?) {
+        Some(m) => {
+            let byte = if end == 0 { m.start } else { m.end };
+            source[..byte].chars().count() as i64 + 1
+        }
+        None => 0,
+    })
+}
+
+pub fn like(source: &str, pattern: &str, flags: &str) -> Result<bool> {
+    let (f, _) = parse_flags(flags)?;
+    Ok(compile_with(pattern, f)?.is_match(source))
+}
+
+pub fn substr(source: &str, pattern: &str, start: i64, occurrence: i64, flags: &str) -> Result<Option<String>> {
+    if occurrence < 1 {
+        return Err(sql_err("22023", format!("invalid value for parameter occurrence: {occurrence}")));
+    }
+    let (f, _) = parse_flags(flags)?;
+    let re = compile_with(pattern, f)?;
+    let matches = re.find_all_from(source, start_param(start)?);
+    Ok(matches.get(occurrence as usize - 1).map(|m| m.whole(source).to_string()))
+}
+
+/// `substring(x FROM wzorzec)`: pierwsze dopasowanie; z grupami – pierwszy przechwyt.
+pub fn substring_regex(source: &str, pattern: &str) -> Result<Option<String>> {
+    let re = compile(pattern, false)?;
+    Ok(match re.find_from(source, 0) {
+        Some(m) if re.ncap() > 0 => m.cap(source, 1).map(str::to_string),
+        Some(m) => Some(m.whole(source).to_string()),
+        None => None,
+    })
 }
 
 #[cfg(test)]

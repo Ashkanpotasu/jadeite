@@ -31,6 +31,8 @@ pub fn is_srf(name: &str) -> bool {
             | "json_each_text"
             | "jsonb_object_keys"
             | "json_object_keys"
+            | "regexp_matches"
+            | "regexp_split_to_table"
     )
 }
 
@@ -45,6 +47,10 @@ pub enum Func {
     Unnest,
     /// `generate_subscripts(tablica, wymiar [, wstecz])`
     Subscripts,
+    /// `regexp_matches(tekst, wzorzec [, flagi])` – wiersz na dopasowanie (tablica przechwytów).
+    RegexpMatches,
+    /// `regexp_split_to_table(tekst, wzorzec [, flagi])` – wiersz na kawałek.
+    RegexpSplitTable,
     /// Zwykła funkcja skalarna w FROM (np. `to_tsquery(...) q`): jeden wiersz z jej wynikiem (`args[0]`).
     Scalar,
 }
@@ -63,7 +69,7 @@ pub struct FuncScan {
 impl FuncScan {
     /// Czy wynik ma jedną kolumnę nazwaną jak funkcja (alias zmienia wtedy też nazwę kolumny).
     pub fn is_scalar(&self) -> bool {
-        matches!(self.func, Func::Series(_) | Func::Subscripts | Func::Keys { .. } | Func::Scalar)
+        matches!(self.func, Func::Series(_) | Func::Subscripts | Func::Keys { .. } | Func::Scalar | Func::RegexpMatches | Func::RegexpSplitTable)
             || (self.func == Func::Unnest && self.args.len() == 1)
     }
 }
@@ -86,6 +92,18 @@ pub fn bind(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>)> {
         "unnest" => {
             let (args, types) = unnest(b, &f.args)?;
             (Func::Unnest, args, types.into_iter().map(|t| column("unnest", t)).collect())
+        }
+        "regexp_matches" | "regexp_split_to_table" => {
+            let bound = bind_all(b, &f.args)?;
+            if !(2..=3).contains(&bound.len()) || bound.iter().any(|a| super::func::text(a.clone()).is_none()) {
+                return Err(missing(name, &bound));
+            }
+            let args: Vec<Bound> = bound.into_iter().map(|a| super::func::text(a).unwrap()).collect();
+            let (func, ty) = match name {
+                "regexp_matches" => (Func::RegexpMatches, DataType::Text.array_of()),
+                _ => (Func::RegexpSplitTable, DataType::Text),
+            };
+            (func, args, vec![column(name, ty)])
         }
         _ => {
             let json = name.starts_with("json_");
@@ -250,6 +268,7 @@ enum Rows {
     Jsonb { doc: Jsonb, i: usize },
     Json { text: Json, items: Vec<(Option<String>, Spanned)>, i: usize },
     Unnest { arrays: Vec<Vec<Value>>, i: usize, len: usize },
+    Regexp { rows: Vec<Vec<Value>>, i: usize },
     One(Option<Value>),
 }
 
@@ -280,6 +299,25 @@ impl Scan {
             // jeden wiersz, także z NULL-em (jak w PostgreSQL)
             Func::Scalar => Rows::One(args.pop()),
             _ if args.iter().any(Value::is_null) => Rows::Done,
+            Func::RegexpMatches | Func::RegexpSplitTable => {
+                let source = args[0].as_str().unwrap_or_default();
+                let pattern = args[1].as_str().unwrap_or_default();
+                let flags = args.get(2).and_then(Value::as_str).unwrap_or("");
+                let rows = if f.func == Func::RegexpMatches {
+                    let (fl, g) = super::regex::parse_flags(flags)?;
+                    let re = super::regex::compile_with(pattern, fl)?;
+                    let ms = if g { re.find_all_from(source, 0) } else { re.find_from(source, 0).into_iter().collect() };
+                    ms.iter()
+                        .map(|m| {
+                            let caps = m.captures(source, re.ncap()).into_iter().map(|o| o.map(Value::Text).unwrap_or(Value::Null)).collect();
+                            vec![Value::Array(Box::new(super::array::Array::new(DataType::Text, caps)))]
+                        })
+                        .collect()
+                } else {
+                    super::regex::split(source, pattern, flags)?.into_iter().map(|p| vec![Value::Text(p)]).collect()
+                };
+                Rows::Regexp { rows, i: 0 }
+            }
             Func::Subscripts => {
                 let Value::Array(arr) = &args[0] else { return Ok(Scan { rows: Rows::Done, n: 0 }) };
                 let dim = args[1].as_i64().and_then(|n| i32::try_from(n).ok()).unwrap_or(0);
@@ -446,6 +484,11 @@ impl Rows {
                 }
                 *i += 1;
                 arrays.iter_mut().map(|a| a.get_mut(*i - 1).map_or(Value::Null, |v| std::mem::replace(v, Value::Null))).collect()
+            }
+            Rows::Regexp { rows, i } => {
+                let Some(row) = rows.get(*i) else { return Ok(None) };
+                *i += 1;
+                row.clone()
             }
         };
         Ok(Some(row))
