@@ -253,18 +253,18 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
         List<String> values = new ArrayList<>();
         for (Engine.Index ix : connection.engine().indexes(connection.handle())) {
             for (int i = 0; i < ix.parts().size(); i++) {
-                rows.add("(?, ?, ?, ?, ?, ?)");
+                rows.add("(?, ?, ?, ?, ?, ?, ?)");
                 values.addAll(Arrays.asList(ix.table(), ix.unique() ? "f" : "t", ix.name(), Integer.toString(i + 1),
-                        ix.parts().get(i), ix.predicate()));
+                        ix.parts().get(i).text(), ix.parts().get(i).desc() ? "t" : "f", ix.predicate()));
             }
         }
-        String from = rows.isEmpty() ? "(VALUES (NULL, NULL, NULL, NULL, NULL, NULL))" : "(VALUES " + String.join(", ", rows) + ")";
+        String from = rows.isEmpty() ? "(VALUES (NULL, NULL, NULL, NULL, NULL, NULL, NULL))" : "(VALUES " + String.join(", ", rows) + ")";
         Query q = new Query("SELECT NULL::text AS \"TABLE_CAT\", 'public'::text AS \"TABLE_SCHEM\", v.t::text AS \"TABLE_NAME\","
                 + " v.nu::boolean AS \"NON_UNIQUE\", NULL::text AS \"INDEX_QUALIFIER\", v.n::text AS \"INDEX_NAME\","
                 + " " + tableIndexOther + "::smallint AS \"TYPE\", v.o::smallint AS \"ORDINAL_POSITION\","
-                + " v.c::text AS \"COLUMN_NAME\", 'A' AS \"ASC_OR_DESC\", 0::bigint AS \"CARDINALITY\","
-                + " 0::bigint AS \"PAGES\", v.f::text AS \"FILTER_CONDITION\""
-                + " FROM " + from + " AS v(t, nu, n, o, c, f) WHERE " + (rows.isEmpty() ? "false" : "true"));
+                + " v.c::text AS \"COLUMN_NAME\", CASE WHEN v.d::boolean THEN 'D' ELSE 'A' END AS \"ASC_OR_DESC\","
+                + " 0::bigint AS \"CARDINALITY\", 0::bigint AS \"PAGES\", v.f::text AS \"FILTER_CONDITION\""
+                + " FROM " + from + " AS v(t, nu, n, o, c, d, f) WHERE " + (rows.isEmpty() ? "false" : "true"));
         q.params.addAll(values);
         if (!catalogMatches(catalog)) {
             q.and("false");

@@ -22,7 +22,7 @@ use conn::{Conn, Cursor, Isolation, Outcome, Settings};
 use wire::{In, Out, sql_error};
 
 /// Wersja protokołu między tą biblioteką a `Native.java`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 11;
+pub const PROTOCOL: u32 = 12;
 
 /// Flaga `jd_execute`: zapytanie o metadane (protokół 10).
 const CATALOG: u32 = 1;
@@ -498,7 +498,7 @@ fn time_micros(t: SystemTime) -> i64 {
 
 /// Indeksy wszystkich tabel (dla `DatabaseMetaData.getIndexInfo`), widziane przez to połączenie:
 /// `[n u32]`, każdy `[tabela str][nazwa str][unikalny u8][klucz główny u8][warunek opt_str][k u32]`
-/// i `k` części `[0 = kolumna, 1 = wyrażenie u8][tekst str]`.
+/// i `k` części `[0 = kolumna, 1 = wyrażenie u8][tekst str][opcje u8: bit 0 = DESC, bit 1 = NULLS FIRST]`.
 ///
 /// # Safety
 /// `out_len` wskazuje `size_t`.
@@ -515,13 +515,14 @@ pub unsafe extern "C" fn jd_indexes(conn: u64, out_len: *mut usize) -> *mut u8 {
             out.u8(u8::from(ix.primary));
             out.opt_str(ix.predicate.as_deref());
             out.u32(ix.parts.len() as u32);
-            for part in &ix.parts {
+            for (i, part) in ix.parts.iter().enumerate() {
                 let (kind, text) = match part {
                     IndexPart::Column(name) => (0, name),
                     IndexPart::Expression(text) => (1, text),
                 };
                 out.u8(kind);
                 out.str(text);
+                out.u8(ix.options.get(i).map_or(0, |o| o.code()));
             }
         }
         Ok(())
@@ -610,10 +611,10 @@ mod tests {
         assert!(has(execute_with(c, types, NO_PARAMS, 10, CATALOG).unwrap()));
         assert!(!has(execute(c, types, NO_PARAMS, 10).unwrap()));
         execute(c, "DROP MATERIALIZED VIEW m", NO_PARAMS, 10).unwrap();
-        // [n = 1]["t"]["t_pkey"][unikalny][główny][brak warunku][1 część][kolumna]["id"]
+        // [n = 1]["t"]["t_pkey"][unikalny][główny][brak warunku][1 część][kolumna]["id"][opcje]
         let ix = call(|len| unsafe { jd_indexes(c, len) }).unwrap();
         assert_eq!(&ix[..4], &[1, 0, 0, 0]);
-        assert_eq!(ix.len(), 4 + 5 + 10 + 2 + 4 + 4 + 1 + 6);
+        assert_eq!(ix.len(), 4 + 5 + 10 + 2 + 4 + 4 + 1 + 6 + 1);
         assert!(call(|len| unsafe { jd_close(c, len) }).is_ok());
         assert!(call(|len| unsafe { jd_close(c, len) }).is_ok());
         assert_eq!(execute(c, "SELECT 1", NO_PARAMS, 10), Err("08003".into()));

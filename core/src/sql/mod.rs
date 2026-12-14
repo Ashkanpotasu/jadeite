@@ -52,6 +52,7 @@ use std::ops::Bound;
 use std::sync::{Arc, RwLock};
 
 pub use exec::{ColumnInfo, Row, Rows};
+pub use catalog::KeyOpt;
 pub use interval::{Interval, IntervalFields};
 pub use json::{Json, Jsonb};
 pub use numeric::Numeric;
@@ -118,6 +119,8 @@ pub struct IndexInfo {
     pub primary: bool,
     /// Części klucza po kolei: nazwa kolumny albo tekst wyrażenia.
     pub parts: Vec<IndexPart>,
+    /// Kierunek i NULL-e każdej części (jak w `CREATE INDEX`).
+    pub options: Vec<catalog::KeyOpt>,
     /// Warunek indeksu częściowego (tekst SQL).
     pub predicate: Option<String>,
     /// Rodzaj indeksu (`USING ...`).
@@ -150,8 +153,9 @@ pub(crate) fn indexes(p: &mut dyn PageRead) -> Result<Vec<IndexInfo>> {
             None => Err(Error::Corruption(format!("index of table \"{}\" points to a missing column", t.name))),
         };
         if !t.primary_key.is_empty() {
-            let parts = t.primary_key.iter().map(column).collect::<Result<_>>()?;
-            out.push(IndexInfo { table: t.name.clone(), name: t.pk_name.clone(), unique: true, primary: true, parts, predicate: None, method: IndexMethod::BTree });
+            let parts = t.primary_key.iter().map(column).collect::<Result<Vec<IndexPart>>>()?;
+            let options = vec![catalog::KeyOpt::ASC; parts.len()];
+            out.push(IndexInfo { table: t.name.clone(), name: t.pk_name.clone(), unique: true, primary: true, parts, options, predicate: None, method: IndexMethod::BTree });
         }
         for ix in &t.indexes {
             let parts = ix
@@ -168,7 +172,7 @@ pub(crate) fn indexes(p: &mut dyn PageRead) -> Result<Vec<IndexInfo>> {
                 (_, Some(spec)) => IndexMethod::Hnsw { opclass: spec.ops.name().into() },
                 _ => IndexMethod::BTree,
             };
-            out.push(IndexInfo { table: t.name.clone(), name: ix.name.clone(), unique: ix.unique, primary: false, parts, predicate, method });
+            out.push(IndexInfo { table: t.name.clone(), name: ix.name.clone(), unique: ix.unique, primary: false, parts, options: ix.options.clone(), predicate, method });
         }
     }
     Ok(out)

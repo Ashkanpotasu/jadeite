@@ -250,15 +250,39 @@ pub fn index_entry(ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Option<(
             push_part(&mut key, &row[c], ix.opt(i));
         }
     }
+    // INCLUDE: kolumny przechowywane we wpisie (nie w kluczu); klucz wiersza z przedrostkiem długości
+    let value = if ix.include.is_empty() {
+        Vec::new()
+    } else {
+        let mut v = Vec::new();
+        put_varint(&mut v, row_key.len() as u64);
+        v.extend(row_key);
+        for &c in &ix.include {
+            match &row[c] {
+                Value::Null => v.push(0),
+                x => {
+                    v.push(1);
+                    put_value(&mut v, x);
+                }
+            }
+        }
+        v
+    };
     if ix.unique && !nulls {
-        return Ok(Some((key, row_key.to_vec())));
+        return Ok(Some((key, if ix.include.is_empty() { row_key.to_vec() } else { value })));
     }
     key.extend(row_key);
-    Ok(Some((key, Vec::new())))
+    Ok(Some((key, value)))
 }
 
 /// Klucz wiersza, na który wskazuje wpis indeksu.
 pub fn index_target(t: &Table, ix: &Index, key: &[u8], value: Vec<u8>) -> Result<Vec<u8>> {
+    if !ix.include.is_empty() {
+        // wpis INCLUDE: [długość klucza wiersza][klucz wiersza][kolumny INCLUDE]
+        let mut v = Reader(&value);
+        let len = v.len()?;
+        return Ok(v.bytes(len)?.to_vec());
+    }
     if !value.is_empty() {
         return Ok(value);
     }

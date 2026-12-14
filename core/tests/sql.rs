@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use jadeite::{DataType, Db, Error, IndexInfo, IndexMethod, IndexPart, Options, SyncMode, Value};
+use jadeite::{DataType, Db, Error, IndexInfo, IndexMethod, IndexPart, KeyOpt, Options, SyncMode, Value};
 
 struct TempDb {
     path: PathBuf,
@@ -398,6 +398,43 @@ fn index_desc_nulls() {
     db.check_integrity().unwrap();
 }
 
+/// INCLUDE (0.5.0, 16d2): kolumny przechowywane we wpisie, unikalność tylko na kluczu.
+#[test]
+fn index_include() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT, c INT)",
+        "INSERT INTO t VALUES (1, 10, 'x', 100), (2, 20, 'y', 200), (3, NULL, 'z', 300)",
+    ]);
+    db.execute("CREATE INDEX t_inc ON t (a) INCLUDE (b, c)", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT id, b, c FROM t WHERE a = 10"), "1|x|100");
+    assert_eq!(show(&db, "SELECT id FROM t ORDER BY a, id"), "1; 2; 3");
+    // unikalność tylko na kluczu: ten sam a, inne INCLUDE → duplikat
+    db.execute("CREATE UNIQUE INDEX t_u ON t (a) INCLUDE (b)", &[]).unwrap();
+    assert_eq!(code(&db, "INSERT INTO t VALUES (4, 10, 'inne', 400)"), "23505");
+    db.execute("INSERT INTO t VALUES (4, 30, 'x', 400)", &[]).unwrap();
+    // wiele NULL-i w kluczu unikalnym z INCLUDE
+    db.execute("INSERT INTO t VALUES (5, NULL, 'q', 500)", &[]).unwrap();
+    // wyrażenie + INCLUDE
+    db.execute("CREATE INDEX t_expr ON t (lower(b)) INCLUDE (c)", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT id FROM t WHERE lower(b) = 'X'"), "");
+    assert_eq!(show(&db, "SELECT id FROM t WHERE lower(b) = 'x' ORDER BY id"), "1; 4");
+    // UPDATE/DELETE przebudowują wpisy
+    db.execute("UPDATE t SET b = 'nowe', c = 999 WHERE id = 1", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT id FROM t WHERE lower(b) = 'nowe'"), "1");
+    db.execute("DELETE FROM t WHERE id = 4", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT id FROM t WHERE a = 30"), "");
+    // błędy
+    assert_eq!(code(&db, "CREATE INDEX bad1 ON t (a) INCLUDE (a, a)"), "42701");
+    assert_eq!(code(&db, "CREATE INDEX bad2 ON t (a) INCLUDE (nope)"), "42703");
+    db.execute("CREATE TABLE g (j JSONB)", &[]).unwrap();
+    assert_eq!(code(&db, "CREATE INDEX g_inc ON g USING gin (j) INCLUDE (j)"), "0A000");
+    // trwałość
+    db.reopen();
+    assert_eq!(show(&db, "SELECT id, b, c FROM t WHERE a = 10"), "1|nowe|999");
+    assert_eq!(show(&db, "SELECT id FROM t ORDER BY a, id"), "1; 2; 3; 5");
+    db.check_integrity().unwrap();
+}
+
 /// Plik zapisany przez wersję z formatem 20 (DESC/NULLS w indeksach) otwiera się i działa dalej.
 #[test]
 fn desc_format_20_file_still_works() {
@@ -412,6 +449,8 @@ fn desc_format_20_file_still_works() {
         ("SELECT id FROM t ORDER BY a, b DESC NULLS LAST, id", "1; 4; 2; 5; 3"),
         ("SELECT id FROM t WHERE a > 10 ORDER BY id", "2; 5"),
         ("SELECT k FROM c", "1"),
+        ("SELECT id, b FROM inc WHERE a = 10", "1|x"),
+        ("SELECT id FROM inc ORDER BY a DESC, id", "2; 1"),
     ]);
     db.execute("UPDATE p SET k = 9 WHERE k = 1", &[]).unwrap();
     check(&db, &[("SELECT k FROM c", "9")]);
@@ -437,6 +476,9 @@ fn write_format20_fixture() {
         "INSERT INTO p VALUES (1), (2)",
         "CREATE TABLE c (id INT PRIMARY KEY, k INT REFERENCES p (k) ON UPDATE CASCADE)",
         "INSERT INTO c VALUES (10, 1)",
+        "CREATE TABLE inc (id INT PRIMARY KEY, a INT, b TEXT)",
+        "CREATE INDEX inc_a ON inc (a DESC) INCLUDE (b)",
+        "INSERT INTO inc VALUES (1, 10, 'x'), (2, NULL, 'y')",
     ] {
         db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
@@ -3188,11 +3230,12 @@ fn indexes_are_listed_with_parts_and_predicates() {
         "CREATE INDEX g_j ON g USING gin ((j->'o') jsonb_path_ops) WHERE id > 0",
     ]);
     let col = |c: &str| IndexPart::Column(c.into());
-    let info = |name: &str, unique, primary, parts, predicate: Option<&str>| IndexInfo {
+    let info = |name: &str, unique, primary, parts: Vec<IndexPart>, predicate: Option<&str>| IndexInfo {
         table: "a".into(),
         name: name.into(),
         unique,
         primary,
+        options: vec![KeyOpt::ASC; parts.len()],
         parts,
         predicate: predicate.map(Into::into),
         method: IndexMethod::BTree,
@@ -3208,6 +3251,7 @@ fn indexes_are_listed_with_parts_and_predicates() {
         unique: false,
         primary: false,
         parts: vec![part],
+        options: vec![KeyOpt::ASC],
         predicate: predicate.map(Into::into),
         method: IndexMethod::Gin { opclass: opclass.into() },
     };

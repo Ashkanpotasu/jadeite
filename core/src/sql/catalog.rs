@@ -74,6 +74,8 @@ const GIN: u8 = 8;
 const HNSW: u8 = 16;
 /// Format 20: za częściami bajt kierunku/NULL-i każdej części ([`KeyOpt`]).
 const OPTS: u8 = 32;
+/// Format 20: kolumny INCLUDE (przechowywane we wpisie, nie w kluczu); za opcjami lista kolumn.
+const INCLUDE: u8 = 64;
 const ACTIONS: [Action; 5] = [Action::Nothing, Action::Restrict, Action::Cascade, Action::SetNull, Action::SetDefault];
 const SEQUENCE_VERSION: u8 = 1;
 const NOT_NULL: u8 = 1;
@@ -96,7 +98,7 @@ pub struct Column {
 
 /// Kierunek i kolejność NULL-i części klucza indeksu (jak w PostgreSQL: ASC domyślnie NULLS LAST,
 /// DESC domyślnie NULLS FIRST).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KeyOpt {
     pub desc: bool,
     pub nulls_first: bool,
@@ -128,6 +130,8 @@ pub struct Index {
     pub parts: Vec<Part>,
     /// Kierunek i NULL-e każdej części (zawsze tyle, co części).
     pub options: Vec<KeyOpt>,
+    /// Kolumny INCLUDE: przechowywane we wpisie indeksu, nie w kluczu (unikalność tylko na kluczu).
+    pub include: Vec<usize>,
     /// Indeks częściowy: wpis mają tylko wiersze, dla których warunek jest prawdą.
     pub predicate: Option<Box<IndexExpr>>,
     /// Kolumny zwykłego indeksu (same kolumny, bez warunku) – tylko taki może być ograniczeniem
@@ -164,7 +168,7 @@ impl IndexExpr {
 impl Index {
     pub fn new(name: String, unique: bool, constraint: bool, parts: Vec<Part>, predicate: Option<Box<IndexExpr>>) -> Index {
         let options = vec![KeyOpt::ASC; parts.len()];
-        let mut ix = Index { name, root: 0, unique, constraint, parts, options, predicate, columns: Vec::new(), gin: None, hnsw: None };
+        let mut ix = Index { name, root: 0, unique, constraint, parts, options, include: Vec::new(), predicate, columns: Vec::new(), gin: None, hnsw: None };
         ix.refresh();
         ix
     }
@@ -498,7 +502,7 @@ fn encode_table(t: &Table) -> Vec<u8> {
         let method = if ix.gin.is_some() { GIN } else if ix.hnsw.is_some() { HNSW } else { 0 };
         let opts = ix.options.iter().any(|o| *o != KeyOpt::ASC);
         out.push(u8::from(ix.unique) | u8::from(ix.constraint) << 1 | if ix.predicate.is_some() { PARTIAL } else { 0 } | method
-            | if opts { OPTS } else { 0 });
+            | if opts { OPTS } else { 0 } | if ix.include.is_empty() { 0 } else { INCLUDE });
         // część: numer kolumny + 1 albo 0 i tekst wyrażenia
         put_varint(&mut out, ix.parts.len() as u64);
         for p in &ix.parts {
@@ -514,6 +518,9 @@ fn encode_table(t: &Table) -> Vec<u8> {
             for o in &ix.options {
                 out.push(o.code());
             }
+        }
+        if !ix.include.is_empty() {
+            put_list(&mut out, &ix.include);
         }
         if let Some(ops) = ix.gin {
             out.push(ops.code());
@@ -688,6 +695,10 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
                         opts
                     }
                 };
+                let include = match flags & INCLUDE {
+                    0 => Vec::new(),
+                    _ => column_list(&mut r)?,
+                };
                 let gin = match flags & GIN {
                     0 => None,
                     _ => Some(Ops::from_code(r.u8()?).ok_or_else(corrupt)?),
@@ -699,13 +710,14 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
                 let predicate = if flags & PARTIAL != 0 { Some(read_expr(&mut r)?) } else { None };
                 let special = gin.is_some() || hnsw.is_some();
                 if parts.is_empty()
-                    || flags & !(1 | 2 | PARTIAL | GIN | HNSW | OPTS) != 0
+                    || flags & !(1 | 2 | PARTIAL | GIN | HNSW | OPTS | INCLUDE) != 0
                     || (gin.is_some() && hnsw.is_some())
-                    || (special && (parts.len() != 1 || unique || flags & OPTS != 0))
+                    || (special && (parts.len() != 1 || unique || flags & (OPTS | INCLUDE) != 0))
                 {
                     return Err(corrupt());
                 }
-                let ix = Index::new(name, unique, constraint, parts, predicate).with_options(options);
+                let mut ix = Index::new(name, unique, constraint, parts, predicate).with_options(options);
+                ix.include = include;
                 match (gin, hnsw) {
                     (Some(ops), _) => ix.with_gin(ops),
                     (_, Some(spec)) => ix.with_hnsw(spec),

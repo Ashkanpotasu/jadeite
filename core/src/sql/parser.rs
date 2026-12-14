@@ -881,7 +881,8 @@ impl<'a> Parser<'a> {
             Ok(part)
         })?;
         self.expect_op(")")?;
-        self.reject(&["include", "nulls"])?;
+        let include = if self.eat_kw("include") { self.names()? } else { Vec::new() };
+        self.reject(&["nulls"])?;
         let mut with = Vec::new();
         if method == AccessMethod::Hnsw && self.eat_kw("with") {
             self.expect_op("(")?;
@@ -901,7 +902,7 @@ impl<'a> Parser<'a> {
             }
             false => None,
         };
-        Ok(Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, options, opclasses, with, predicate })
+        Ok(Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, options, include, opclasses, with, predicate })
     }
 
     /// Kolumna, `(wyrażenie)` albo wywołanie funkcji.

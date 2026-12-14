@@ -44,6 +44,9 @@ Focus: server hardening, SQL gaps, performance (in that order).
   (`ASC` → `NULLS LAST`, `DESC` → `NULLS FIRST`). The planner matches `ORDER BY` to the index direction, forward or
   backward, including mixed `ASC`/`DESC` indexes; equality and range probes use the encoded direction. Unique
   indexes and foreign keys work with `DESC` key columns. GIN and HNSW give a clear `0A000` for these options.
+- **Index `INCLUDE` columns** (btree only): stored in the index entry, not in the key — uniqueness applies to the
+  key columns only. `DatabaseMetaData.getIndexInfo` reports `ASC_OR_DESC` (`A`/`D`) per key column; `INCLUDE`
+  columns are not key columns and are not listed (as in pgjdbc). The Rust↔Java protocol is version 12.
 
 ## [0.4.0] – 2026-12-13
 

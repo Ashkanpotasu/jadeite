@@ -34,7 +34,7 @@ supported); Jadeite never silently does something different.
 
 ## Indexes
 
-- **Not supported:** `COLLATE`, `INCLUDE` and `CONCURRENTLY`. `ASC`/`DESC` and `NULLS FIRST/LAST` work per key column
+- **Not supported:** `COLLATE` and `CONCURRENTLY`. `ASC`/`DESC`, `NULLS FIRST/LAST` and `INCLUDE` work per key column
   (0.5.0); GIN and HNSW do not take these options.
 - **Partial indexes** are used when the query's `WHERE` clearly contains the index condition. PostgreSQL also
   proves implications such as `x > 10` ⇒ `x > 5`.

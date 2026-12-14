@@ -23,8 +23,9 @@ Stan: brak przerwanej pracy. **Wersja 0.4.0 opublikowana w Maven Central 13 grud
 wszystkie kroki 14a–14e + audyt z poprawkami, 99 testów JUnit). Dokumentacja po wydaniu zaktualizowana, w repozytorium
 wersja 0.5.0-SNAPSHOT (pom-y) / 0.5.0 (Cargo) – **czeka na commit właściciela** (opis proponowany w czacie).
 Zakres 0.5.0: utwardzenie serwera → luki SQL → wydajność (punkt 15, **plan zatwierdzony**; regex = własny silnik ARE).
-Kroki **15a–16c zacommitowane**; **16d1 (indeksy DESC/NULLS, format 20) gotowy i czeka na commit**
-(opis proponowany w czacie). Następny krok: **16d2** (`INCLUDE` + JDBC `ASC_OR_DESC`, podbicie `PROTOCOL`).
+Kroki **15a–16d1 zacommitowane**; **16d2 (INCLUDE + JDBC ASC_OR_DESC, PROTOCOL 12) gotowy i czeka na commit**
+(opis proponowany w czacie; fixture `format20.jdt` zregenerowany – dołączyć do commita).
+Następny krok: **16e1** (własny silnik ARE + operatory dopasowania).
 
 ## Cel
 
@@ -366,8 +367,15 @@ czas i awarie – jak TigerBeetle).
      Testy: `index_desc_nulls` (kolejność, EXPLAIN bez Sort, próbkowanie equality/range/BETWEEN/IN na dużej tabeli,
      mieszany ASC/DESC, unikalność DESC, FK do rodzica z DESC, wyrażenie DESC, trwałość), jednostkowy
      `part_keys_sort_as_declared`, fixture `format20.jdt` (`write_format20_fixture` z `#[ignore]`).
-   - **16d2** `INCLUDE` (kolumny przechowywane we wpisie, unikalność tylko na kluczu) + JDBC `ASC_OR_DESC`
-     (wymaga podbicia `PROTOCOL` i rozszerzenia ramki `jd_indexes`).
+   - ✅ **16d2** `INCLUDE` + JDBC `ASC_OR_DESC` (14 grudnia 2026): flaga 64 opisu indeksu + lista kolumn;
+     wpis z INCLUDE: wartość = `[długość klucza wiersza][klucz][kolumny INCLUDE z znacznikami NULL]`,
+     `index_target` czyta klucz z przedrostka; unikalność tylko na kluczu (wiele NULL-i dozwolone);
+     GIN/HNSW z INCLUDE → 0A000, powtórzona kolumna → 42701, nieistniejąca → 42703.
+     **PROTOCOL 11 → 12** (`ffi/src/lib.rs` + `Engine.PROTOCOL`): ramka `jd_indexes` ma za każdą częścią
+     bajt opcji (bit 0 = DESC, bit 1 = NULLS FIRST); `Engine.Index.parts` to teraz `List<Part(text, desc)>`;
+     `getIndexInfo` podaje `ASC_OR_DESC` = A/D (kolumny INCLUDE nie są częściami klucza – jak w pgjdbc).
+     `IndexInfo.options` w publicznym API (`KeyOpt` re-eksportowany z `lib.rs`). Testy: `index_include`,
+     rozszerzony fixture `format20.jdt` (regeneracja), `DriverTest.getIndexInfo` z DESC/INCLUDE.
    - **16e** wyrażenia regularne: `~`, `~*`, `!~`, `!~*`, `regexp_replace/match/matches/split_to_array/split_to_table`,
      `substring(x FROM pattern)` – **własny silnik ARE** (decyzja właściciela, 13 grudnia 2026: pełna zgodność z PostgreSQL,
      backreferencje i lookahead; kod pisany od zera jak tokenizer FTS, sprawdzany testem zgodności CI; bardzo duży krok).

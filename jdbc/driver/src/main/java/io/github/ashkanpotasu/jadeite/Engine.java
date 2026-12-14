@@ -11,7 +11,7 @@ import java.util.List;
  */
 interface Engine {
     /** Wersja protokołu – musi być równa {@code PROTOCOL} w {@code ffi/src/lib.rs} (FFM i TCP). */
-    int PROTOCOL = 11;
+    int PROTOCOL = 12;
 
     /** Flaga {@link #execute}: zapytanie {@code DatabaseMetaData} (widoki zmaterializowane w {@code information_schema}). */
     int CATALOG = 1;
@@ -60,8 +60,11 @@ interface Engine {
     /** Sprawdzenie, że połączenie żyje ({@code Connection.isValid}); silnik lokalny zawsze odpowiada {@code true}. */
     boolean ping(long conn);
 
-    /** Opis indeksu z {@code jd_indexes}; część klucza to nazwa kolumny albo tekst wyrażenia. */
-    record Index(String table, String name, boolean unique, boolean primary, String predicate, List<String> parts) {}
+    /** Część klucza indeksu: nazwa kolumny albo tekst wyrażenia; {@code desc} = kierunek DESC. */
+    record Part(String text, boolean desc) {}
+
+    /** Opis indeksu z {@code jd_indexes}. */
+    record Index(String table, String name, boolean unique, boolean primary, String predicate, List<Part> parts) {}
 
     /** Czyta indeksy z odpowiedzi {@code jd_indexes} – wspólne dla silnika lokalnego i zdalnego. */
     static List<Index> readIndexes(Wire.Reader r) {
@@ -74,10 +77,11 @@ interface Engine {
             boolean primary = r.readByte() != 0;
             String predicate = r.readOptString();
             int k = r.readInt();
-            List<String> parts = new ArrayList<>(k);
+            List<Part> parts = new ArrayList<>(k);
             for (int j = 0; j < k; j++) {
                 r.readByte(); // 0 = kolumna, 1 = wyrażenie – JDBC podaje jedno i drugie w COLUMN_NAME
-                parts.add(r.readString());
+                String text = r.readString();
+                parts.add(new Part(text, (r.readByte() & 1) != 0));
             }
             out.add(new Index(table, name, unique, primary, predicate, parts));
         }

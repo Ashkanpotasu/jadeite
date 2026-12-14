@@ -156,12 +156,18 @@ class DriverTest {
                     rows(m.getIndexInfo(null, null, "Author", false, true), "INDEX_NAME", "COLUMN_NAME"));
             // zwykłe indeksy, na wyrażeniach i częściowe (jak pgjdbc: wyrażenie w COLUMN_NAME, warunek w FILTER_CONDITION)
             exec(c, "CREATE INDEX book_price ON book (price, author_id)",
-                    "CREATE UNIQUE INDEX author_lower ON \"Author\" (lower(name)) WHERE id > 0");
+                    "CREATE UNIQUE INDEX author_lower ON \"Author\" (lower(name)) WHERE id > 0",
+                    "CREATE INDEX book_price_desc ON book (price DESC) INCLUDE (part)");
             String[] ixColumns = {"INDEX_NAME", "NON_UNIQUE", "ORDINAL_POSITION", "COLUMN_NAME", "FILTER_CONDITION", "TYPE"};
             // kolejność wg JDBC: najpierw unikalne (NON_UNIQUE = false), potem nazwa i pozycja; boolean jak w pgjdbc: t/f
             assertEquals(List.of("book_pkey|f|1|id|null|3", "book_pkey|f|2|part|null|3",
-                    "book_price|t|1|price|null|3", "book_price|t|2|author_id|null|3"),
+                    "book_price|t|1|price|null|3", "book_price|t|2|author_id|null|3",
+                    "book_price_desc|t|1|price|null|3"),
                     rows(m.getIndexInfo(null, "public", "book", false, true), ixColumns));
+            // ASC_OR_DESC: DESC = D; kolumny INCLUDE nie są częściami klucza (nie ma ich w wyniku)
+            assertEquals(List.of("book_price|1|price|A", "book_price|2|author_id|A", "book_price_desc|1|price|D"),
+                    rows(m.getIndexInfo(null, null, "book", false, true), "INDEX_NAME", "ORDINAL_POSITION", "COLUMN_NAME", "ASC_OR_DESC")
+                            .stream().filter(r -> r.startsWith("book_price")).toList());
             assertEquals(List.of("book_pkey"), rows(m.getIndexInfo(null, null, "book", true, true), "INDEX_NAME").stream()
                     .distinct().toList());
             assertEquals(List.of("Author_name_key|name|null", "Author_pkey|id|null", "author_lower|lower(name)|id > 0"),

@@ -860,6 +860,8 @@ pub struct IndexDef<'a> {
     pub parts: &'a [IndexPart],
     /// `(DESC, NULLS FIRST)` każdej części (jak w PostgreSQL: ASC → NULLS LAST, DESC → NULLS FIRST).
     pub options: &'a [(bool, bool)],
+    /// Kolumny INCLUDE (tylko B+drzewo).
+    pub include: &'a [Name],
     pub opclasses: &'a [Option<Name>],
     pub with: &'a [(Name, Option<String>)],
     pub predicate: Option<&'a (Expr, String)>,
@@ -912,7 +914,7 @@ fn index_ops(gin: bool, ty: DataType, opclass: Option<&Name>, pos: usize) -> Res
 }
 
 pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool, table: &Name, def: IndexDef) -> Result<()> {
-    let IndexDef { unique, method, parts, options, opclasses, with, predicate } = def;
+    let IndexDef { unique, method, parts, options, include, opclasses, with, predicate } = def;
     let (gin, is_hnsw) = (method == AccessMethod::Gin, method == AccessMethod::Hnsw);
     let Some(mut t) = catalog::load(&mut *w, &table.text)? else {
         if catalog::load_view(&mut *w, &table.text)?.is_some() {
@@ -943,6 +945,18 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
         let m = if gin { "gin" } else { "hnsw" };
         let msg = format!("access method \"{m}\" does not support ASC/DESC or NULLS FIRST/LAST options");
         return Err(sql_err_at("0A000", msg, table.pos));
+    }
+    if (gin || is_hnsw) && !include.is_empty() {
+        return Err(sql_err_at("0A000", "INCLUDE is supported only for btree indexes", table.pos));
+    }
+    let mut include_cols = Vec::new();
+    for n in include {
+        let c = t.column(&n.text).ok_or_else(|| sql_err_at("42703", format!("column \"{}\" does not exist", n.text), n.pos))?;
+        if include_cols.contains(&c) {
+            let msg = format!("column \"{}\" specified twice in INCLUDE clause", n.text);
+            return Err(sql_err_at("42701", msg, n.pos));
+        }
+        include_cols.push(c);
     }
     let mut list = Vec::new();
     let mut opts = Vec::new();
@@ -992,6 +1006,7 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
         None => pick_name(w, &t.name, &format!("{}_{}", t.name, names.join("_")), "idx")?,
     };
     let mut ix = Index::new(name, unique, false, list, predicate).with_options(opts);
+    ix.include = include_cols;
     if let Some(ops) = ops {
         ix = ix.with_gin(ops);
     }
