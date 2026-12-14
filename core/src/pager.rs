@@ -53,8 +53,8 @@ use crate::storage::Storage;
 use crate::wal::{Commit, FrameRef, POINT_PAGE, WalWriter, now_micros};
 
 pub const MAGIC: &[u8; 8] = b"JADEITE\0";
-/// 18 = widoki w katalogu (`sql/catalog.rs`, klucz [6]).
-pub const FORMAT_VERSION: u32 = 19;
+/// 20 = kierunek i NULL-e części klucza indeksu (flaga 32 w opisie indeksu, `sql/catalog.rs`).
+pub const FORMAT_VERSION: u32 = 20;
 /// Najstarsza wersja, którą umiemy otworzyć. Wersja 3 nie miała katalogu SQL, a jego pola
 /// w nagłówku były zerami (= „brak tabel”), więc plik nie wymaga przebudowy: pierwszy
 /// zapis nagłówka podbija numer wersji. Wersja 4 miała prostsze opisy tabel w katalogu
@@ -72,6 +72,8 @@ pub const FORMAT_VERSION: u32 = 19;
 /// Wersja 16 – indeksy HNSW: strony typów 7 i 8 (`sql/hnsw.rs`), flaga 16 indeksu w katalogu (numer przy CREATE INDEX).
 /// Wersja 17 – numer ostatniej transakcji (72) i linia bazy (80) w nagłówku (PITR, 8e). Starsze pliki mają tam zera:
 /// numer 0 = „brak numerowanych transakcji”, linia 0 = „jeszcze nie nadana” (nadaje ją pierwszy commit).
+/// Wersja 18 – widoki w katalogu; 19 – tablice; 20 – DESC/NULLS FIRST/LAST części klucza indeksu
+/// (flaga 32; `CREATE INDEX` zmienia nagłówek, więc taki indeks nie trafi do pliku ze starszym numerem).
 const MIN_FORMAT_VERSION: u32 = 3;
 /// Checkpoint, gdy od poprzedniego przybyło tyle zatwierdzonych ramek (~4 MiB).
 const CHECKPOINT_FRAMES: u64 = 1000;

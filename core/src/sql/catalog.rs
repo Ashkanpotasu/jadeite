@@ -72,6 +72,8 @@ const PARTIAL: u8 = 4;
 const GIN: u8 = 8;
 /// Indeks HNSW (format 16): za częściami [`hnsw::Spec`].
 const HNSW: u8 = 16;
+/// Format 20: za częściami bajt kierunku/NULL-i każdej części ([`KeyOpt`]).
+const OPTS: u8 = 32;
 const ACTIONS: [Action; 5] = [Action::Nothing, Action::Restrict, Action::Cascade, Action::SetNull, Action::SetDefault];
 const SEQUENCE_VERSION: u8 = 1;
 const NOT_NULL: u8 = 1;
@@ -92,6 +94,29 @@ pub struct Column {
     pub sequence: Option<String>,
 }
 
+/// Kierunek i kolejność NULL-i części klucza indeksu (jak w PostgreSQL: ASC domyślnie NULLS LAST,
+/// DESC domyślnie NULLS FIRST).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct KeyOpt {
+    pub desc: bool,
+    pub nulls_first: bool,
+}
+
+impl KeyOpt {
+    pub const ASC: KeyOpt = KeyOpt { desc: false, nulls_first: false };
+
+    pub fn code(self) -> u8 {
+        u8::from(self.desc) | u8::from(self.nulls_first) << 1
+    }
+
+    pub fn from_code(b: u8) -> Option<KeyOpt> {
+        match b & !3 {
+            0 => Some(KeyOpt { desc: b & 1 != 0, nulls_first: b & 2 != 0 }),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Index {
     pub name: String,
@@ -101,6 +126,8 @@ pub struct Index {
     pub constraint: bool,
     /// Części klucza: kolumny albo wyrażenia.
     pub parts: Vec<Part>,
+    /// Kierunek i NULL-e każdej części (zawsze tyle, co części).
+    pub options: Vec<KeyOpt>,
     /// Indeks częściowy: wpis mają tylko wiersze, dla których warunek jest prawdą.
     pub predicate: Option<Box<IndexExpr>>,
     /// Kolumny zwykłego indeksu (same kolumny, bez warunku) – tylko taki może być ograniczeniem
@@ -136,9 +163,21 @@ impl IndexExpr {
 
 impl Index {
     pub fn new(name: String, unique: bool, constraint: bool, parts: Vec<Part>, predicate: Option<Box<IndexExpr>>) -> Index {
-        let mut ix = Index { name, root: 0, unique, constraint, parts, predicate, columns: Vec::new(), gin: None, hnsw: None };
+        let options = vec![KeyOpt::ASC; parts.len()];
+        let mut ix = Index { name, root: 0, unique, constraint, parts, options, predicate, columns: Vec::new(), gin: None, hnsw: None };
         ix.refresh();
         ix
+    }
+
+    /// Kierunek i NULL-e części (DESC/NULLS FIRST/LAST).
+    pub fn with_options(mut self, options: Vec<KeyOpt>) -> Index {
+        self.options = options;
+        self
+    }
+
+    /// Opcje i-tej części klucza.
+    pub fn opt(&self, i: usize) -> KeyOpt {
+        self.options.get(i).copied().unwrap_or(KeyOpt::ASC)
     }
 
     /// Indeks z samych kolumn.
@@ -457,7 +496,9 @@ fn encode_table(t: &Table) -> Vec<u8> {
         put_str(&mut out, &ix.name);
         out.extend(ix.root.to_le_bytes());
         let method = if ix.gin.is_some() { GIN } else if ix.hnsw.is_some() { HNSW } else { 0 };
-        out.push(u8::from(ix.unique) | u8::from(ix.constraint) << 1 | if ix.predicate.is_some() { PARTIAL } else { 0 } | method);
+        let opts = ix.options.iter().any(|o| *o != KeyOpt::ASC);
+        out.push(u8::from(ix.unique) | u8::from(ix.constraint) << 1 | if ix.predicate.is_some() { PARTIAL } else { 0 } | method
+            | if opts { OPTS } else { 0 });
         // część: numer kolumny + 1 albo 0 i tekst wyrażenia
         put_varint(&mut out, ix.parts.len() as u64);
         for p in &ix.parts {
@@ -467,6 +508,11 @@ fn encode_table(t: &Table) -> Vec<u8> {
                     out.push(0);
                     put_str(&mut out, &e.text);
                 }
+            }
+        }
+        if opts {
+            for o in &ix.options {
+                out.push(o.code());
             }
         }
         if let Some(ops) = ix.gin {
@@ -632,6 +678,16 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
                         _ => return Err(corrupt()),
                     });
                 }
+                let options = match flags & OPTS {
+                    0 => vec![KeyOpt::ASC; parts.len()],
+                    _ => {
+                        let mut opts = Vec::with_capacity(parts.len());
+                        for _ in 0..parts.len() {
+                            opts.push(KeyOpt::from_code(r.u8()?).ok_or_else(corrupt)?);
+                        }
+                        opts
+                    }
+                };
                 let gin = match flags & GIN {
                     0 => None,
                     _ => Some(Ops::from_code(r.u8()?).ok_or_else(corrupt)?),
@@ -643,13 +699,13 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
                 let predicate = if flags & PARTIAL != 0 { Some(read_expr(&mut r)?) } else { None };
                 let special = gin.is_some() || hnsw.is_some();
                 if parts.is_empty()
-                    || flags & !(1 | 2 | PARTIAL | GIN | HNSW) != 0
+                    || flags & !(1 | 2 | PARTIAL | GIN | HNSW | OPTS) != 0
                     || (gin.is_some() && hnsw.is_some())
-                    || (special && (parts.len() != 1 || unique))
+                    || (special && (parts.len() != 1 || unique || flags & OPTS != 0))
                 {
                     return Err(corrupt());
                 }
-                let ix = Index::new(name, unique, constraint, parts, predicate);
+                let ix = Index::new(name, unique, constraint, parts, predicate).with_options(options);
                 match (gin, hnsw) {
                     (Some(ops), _) => ix.with_gin(ops),
                     (_, Some(spec)) => ix.with_hnsw(spec),

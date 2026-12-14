@@ -414,8 +414,8 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::DropSequence { names, if_exists } => {
             names.iter().try_for_each(|n| ddl::drop_sequence(w, env, n, *if_exists))?;
         }
-        Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, opclasses, with, predicate } => {
-            let def = ddl::IndexDef { unique: *unique, method: *method, parts, opclasses, with, predicate: predicate.as_ref() };
+        Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, options, opclasses, with, predicate } => {
+            let def = ddl::IndexDef { unique: *unique, method: *method, parts, options, opclasses, with, predicate: predicate.as_ref() };
             ddl::create_index(w, name.as_ref(), *if_not_exists, table, def)?;
         }
         Statement::DropIndex { names, if_exists } => names.iter().try_for_each(|n| ddl::drop_index(w, n, *if_exists))?,

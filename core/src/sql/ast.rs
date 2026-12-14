@@ -194,6 +194,8 @@ pub enum Statement {
         /// `USING ...`
         method: AccessMethod,
         parts: Vec<IndexPart>,
+        /// Kierunek i NULL-e każdej części: `(DESC, NULLS FIRST)`; domyślnie ASC NULLS LAST, DESC NULLS FIRST.
+        options: Vec<(bool, bool)>,
         /// Klasa operatorów podana za każdą częścią (`jsonb_path_ops`).
         opclasses: Vec<Option<Name>>,
         /// Parametry `WITH (nazwa = wartość, ...)`; wartość `None` = sama nazwa.

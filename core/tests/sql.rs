@@ -326,6 +326,125 @@ fn lateral_subqueries() {
     }
 }
 
+/// Indeksy DESC/NULLS FIRST/LAST (0.5.0, 16d1): kodowanie klucza, dopasowanie ORDER BY,
+/// próbkowanie (równość/zakresy), unikalność, klucze obce, trwałość.
+#[test]
+fn index_desc_nulls() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT)",
+        "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, NULL, 'z'), (4, 10, 'w'), (5, 30, NULL)",
+    ]);
+    // DESC: domyślnie NULLS FIRST (NULL jest „największy”, jak w PostgreSQL)
+    db.execute("CREATE INDEX t_a_desc ON t (a DESC)", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT id FROM t ORDER BY a DESC, id"), "3; 5; 2; 1; 4");
+    let plan = show(&db, "EXPLAIN SELECT id FROM t ORDER BY a DESC, id LIMIT 3");
+    assert!(plan.contains("Index Scan"), "{plan}");
+    assert!(!plan.contains("Sort"), "{plan}");
+    // ASC na indeksie DESC = skan od końca
+    assert_eq!(show(&db, "SELECT id FROM t ORDER BY a ASC, id"), "1; 4; 2; 5; 3");
+    // jawne NULLS
+    assert_eq!(show(&db, "SELECT id FROM t ORDER BY a DESC NULLS LAST, id"), "5; 2; 1; 4; 3");
+    assert_eq!(show(&db, "SELECT id FROM t ORDER BY a ASC NULLS FIRST, id"), "3; 1; 4; 2; 5");
+    // próbkowanie: równość, zakresy, BETWEEN, IN na indeksie DESC
+    assert_eq!(show(&db, "SELECT id FROM t WHERE a = 10 ORDER BY id"), "1; 4");
+    assert_eq!(show(&db, "SELECT id FROM t WHERE a > 10 ORDER BY id"), "2; 5");
+    assert_eq!(show(&db, "SELECT id FROM t WHERE a >= 20 AND a < 30 ORDER BY id"), "2");
+    assert_eq!(show(&db, "SELECT id FROM t WHERE a BETWEEN 10 AND 20 ORDER BY id"), "1; 2; 4");
+    assert_eq!(show(&db, "SELECT id FROM t WHERE a IN (10, 30) ORDER BY id"), "1; 4; 5");
+    // zakres na indeksie DESC wybiera ścieżkę indeksową, gdy jest selektywny (duża tabela)
+    db.execute("CREATE TABLE big (id INT PRIMARY KEY, a INT)", &[]).unwrap();
+    db.execute("INSERT INTO big SELECT g, g FROM generate_series(1, 1000) g", &[]).unwrap();
+    db.execute("CREATE INDEX big_a ON big (a DESC)", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT count(*) FROM big WHERE a > 990"), "10");
+    assert!(show(&db, "EXPLAIN SELECT id FROM big WHERE a > 990").contains("Index Scan"));
+    assert_eq!(show(&db, "SELECT id FROM big WHERE a BETWEEN 990 AND 995 ORDER BY id"), "990; 991; 992; 993; 994; 995");
+    assert_eq!(show(&db, "SELECT id FROM big WHERE a = 500"), "500");
+    // mieszany ASC/DESC: prosto i od końca
+    db.execute("CREATE INDEX t_mix ON t (a ASC, b DESC)", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT id FROM t ORDER BY a, b DESC, id"), "1; 4; 2; 5; 3");
+    assert_eq!(show(&db, "SELECT id FROM t ORDER BY a DESC, b ASC"), "3; 5; 2; 4; 1");
+    // NULLS FIRST na indeksie ASC
+    db.execute("CREATE INDEX t_a_nf ON t (a NULLS FIRST)", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT id FROM t ORDER BY a NULLS FIRST, id"), "3; 1; 4; 2; 5");
+    // unikalność na DESC: duplikat wykryty, wiele NULL-i dozwolone
+    assert_eq!(code(&db, "CREATE UNIQUE INDEX t_a_uniq ON t (a DESC)"), "23505");
+    db.execute("CREATE UNIQUE INDEX t_b_uniq ON t (b DESC)", &[]).unwrap();
+    assert_eq!(code(&db, "INSERT INTO t VALUES (6, 40, 'x')"), "23505");
+    db.execute("INSERT INTO t VALUES (6, 40, NULL)", &[]).unwrap();
+    db.execute("DELETE FROM t WHERE id = 6", &[]).unwrap();
+    // klucz obcy do rodzica z unikalnym indeksem DESC
+    db.execute("CREATE TABLE p (k INT)", &[]).unwrap();
+    db.execute("CREATE UNIQUE INDEX p_k ON p (k DESC)", &[]).unwrap();
+    db.execute("INSERT INTO p VALUES (1), (2)", &[]).unwrap();
+    db.execute("CREATE TABLE c (id INT PRIMARY KEY, k INT REFERENCES p (k) ON UPDATE CASCADE)", &[]).unwrap();
+    db.execute("INSERT INTO c VALUES (10, 1)", &[]).unwrap();
+    assert_eq!(code(&db, "INSERT INTO c VALUES (11, 99)"), "23503");
+    db.execute("UPDATE p SET k = 9 WHERE k = 1", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT k FROM c"), "9");
+    // wyrażenie DESC
+    db.execute("CREATE INDEX t_lower ON t (lower(b) DESC)", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT id FROM t WHERE lower(b) = 'x'"), "1");
+    assert_eq!(show(&db, "SELECT id FROM t ORDER BY lower(b) DESC, id"), "5; 3; 2; 1; 4");
+    // GIN/HNSW nie mają kierunku
+    db.execute("CREATE TABLE g (j JSONB)", &[]).unwrap();
+    assert_eq!(code(&db, "CREATE INDEX g_j ON g USING gin (j DESC)"), "0A000");
+    db.execute("CREATE TABLE v (x VECTOR(2))", &[]).unwrap();
+    assert_eq!(code(&db, "CREATE INDEX v_x ON v USING hnsw (x DESC)"), "0A000");
+    // trwałość: ponowne otwarcie pliku (format 20)
+    db.reopen();
+    assert_eq!(show(&db, "SELECT id FROM t ORDER BY a DESC, id"), "3; 5; 2; 1; 4");
+    assert_eq!(show(&db, "SELECT id FROM t WHERE a > 10 ORDER BY id"), "2; 5");
+    assert_eq!(show(&db, "SELECT k FROM c"), "9");
+    db.check_integrity().unwrap();
+}
+
+/// Plik zapisany przez wersję z formatem 20 (DESC/NULLS w indeksach) otwiera się i działa dalej.
+#[test]
+fn desc_format_20_file_still_works() {
+    let mut db = TempDb::new();
+    db.db = None;
+    remove(&db.path);
+    std::fs::write(&db.path, include_bytes!("data/format20.jdt")).unwrap();
+    db.reopen();
+    db.check_integrity().unwrap();
+    check(&db, &[
+        ("SELECT id FROM t ORDER BY a DESC, id", "3; 5; 2; 1; 4"),
+        ("SELECT id FROM t ORDER BY a, b DESC NULLS LAST, id", "1; 4; 2; 5; 3"),
+        ("SELECT id FROM t WHERE a > 10 ORDER BY id", "2; 5"),
+        ("SELECT k FROM c", "1"),
+    ]);
+    db.execute("UPDATE p SET k = 9 WHERE k = 1", &[]).unwrap();
+    check(&db, &[("SELECT k FROM c", "9")]);
+    db.reopen();
+    check(&db, &[("SELECT id FROM t ORDER BY a DESC, id", "3; 5; 2; 1; 4")]);
+    db.check_integrity().unwrap();
+}
+
+#[test]
+#[ignore]
+fn write_format20_fixture() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/format20.jdt");
+    remove(&path);
+    let db = Db::open(&path).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT)",
+        "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, NULL, 'z'), (4, 10, 'w'), (5, 30, NULL)",
+        "CREATE INDEX t_a_desc ON t (a DESC)",
+        "CREATE INDEX t_mix ON t (a, b DESC NULLS LAST)",
+        "CREATE UNIQUE INDEX t_b_uniq ON t (b DESC)",
+        "CREATE TABLE p (k INT)",
+        "CREATE UNIQUE INDEX p_k ON p (k DESC)",
+        "INSERT INTO p VALUES (1), (2)",
+        "CREATE TABLE c (id INT PRIMARY KEY, k INT REFERENCES p (k) ON UPDATE CASCADE)",
+        "INSERT INTO c VALUES (10, 1)",
+    ] {
+        db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.check_integrity().unwrap();
+    db.close().unwrap();
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+}
+
 #[test]
 fn expressions() {
     let db = TempDb::new();
@@ -1780,7 +1899,7 @@ fn older_file_is_upgraded_by_first_compressed_value() {
     db.reopen();
     db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
     db.db = None;
-    assert_eq!(version(&db.path), 19);
+    assert_eq!(version(&db.path), 20);
     db.reopen();
     assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
     db.check_integrity().unwrap();
@@ -4273,7 +4392,7 @@ fn wal_versions_1_and_2_are_recovered() {
         assert_eq!(db.last_commit(), commit + 1);
         assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 32, "WAL po checkpoincie ma sam nagłówek");
         let header = std::fs::read(&db.path).unwrap();
-        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 19);
+        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 20);
     }
 }
 

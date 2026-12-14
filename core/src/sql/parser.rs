@@ -851,6 +851,7 @@ impl<'a> Parser<'a> {
         }
         self.expect_op("(")?;
         let mut opclasses = Vec::new();
+        let mut options = Vec::new();
         let parts = self.comma_list(|p| {
             let part = p.index_part()?;
             p.reject(&["collate"])?;
@@ -864,8 +865,19 @@ impl<'a> Parser<'a> {
             if p.is_op("(") {
                 return Err(p.unsupported("operator class parameters"));
             }
-            p.eat_kw("asc");
-            p.reject(&["desc", "nulls"])?;
+            let asc = p.eat_kw("asc");
+            let desc = !asc && p.eat_kw("desc");
+            let nulls_first = if p.eat_kw("nulls") {
+                if p.eat_kw("first") {
+                    true
+                } else {
+                    p.expect_kw("last")?;
+                    false
+                }
+            } else {
+                desc // jak w PostgreSQL: NULL jest „największy”
+            };
+            options.push((desc, nulls_first));
             Ok(part)
         })?;
         self.expect_op(")")?;
@@ -889,7 +901,7 @@ impl<'a> Parser<'a> {
             }
             false => None,
         };
-        Ok(Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, opclasses, with, predicate })
+        Ok(Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, options, opclasses, with, predicate })
     }
 
     /// Kolumna, `(wyrażenie)` albo wywołanie funkcji.

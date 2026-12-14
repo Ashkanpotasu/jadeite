@@ -23,8 +23,8 @@ Stan: brak przerwanej pracy. **Wersja 0.4.0 opublikowana w Maven Central 13 grud
 wszystkie kroki 14a–14e + audyt z poprawkami, 99 testów JUnit). Dokumentacja po wydaniu zaktualizowana, w repozytorium
 wersja 0.5.0-SNAPSHOT (pom-y) / 0.5.0 (Cargo) – **czeka na commit właściciela** (opis proponowany w czacie).
 Zakres 0.5.0: utwardzenie serwera → luki SQL → wydajność (punkt 15, **plan zatwierdzony**; regex = własny silnik ARE).
-Kroki **15a–16c gotowe**; 16b z poprawkami zgodności CI zacommitowana, **16c (LATERAL) czeka na commit**
-(opis proponowany w czacie). Następny krok: **16d** (indeksy `DESC`/`NULLS FIRST/LAST` + `INCLUDE`, **format 20**).
+Kroki **15a–16c zacommitowane**; **16d1 (indeksy DESC/NULLS, format 20) gotowy i czeka na commit**
+(opis proponowany w czacie). Następny krok: **16d2** (`INCLUDE` + JDBC `ASC_OR_DESC`, podbicie `PROTOCOL`).
 
 ## Cel
 
@@ -356,7 +356,18 @@ czas i awarie – jak TigerBeetle).
      Guard: odwołanie dalej niż tabele po lewej (poziom > 1) → czytelne `0A000` (PG pozwala – świadoma luka).
      Test `lateral_subqueries` (10 scenariuszy + 4 błędy, w tym LEFT JOIN LATERAL, agregat/EXISTS wewnątrz,
      lateral czytający lateral, regresja SRF).
-   - **16d** indeksy `DESC`/`NULLS FIRST/LAST` + `INCLUDE` (**format 20**; planer: dopasowanie kierunku i kolejności NULL-i).
+   - **16d** indeksy `DESC`/`NULLS FIRST/LAST` + `INCLUDE` (**format 20**). Podział: **16d1** DESC/NULLS, **16d2** INCLUDE + JDBC.
+   - ✅ **16d1** DESC/NULLS FIRST/LAST części klucza (14 grudnia 2026): `catalog::KeyOpt` (flaga 32 opisu indeksu,
+     bajt na część), `FORMAT_VERSION` 20, `codec::push_part` (znacznik NULL 0/2 dobrany do kierunku, DESC odwraca
+     bajty części), `index_target` czyta odwrócone części z kopii, próbkowanie w `access.rs` (prefiksy `push_part`,
+     zakresy DESC: znacznik `!1`, granice zamienione i odwrócone), `direction()` dopasowuje ORDER BY per część
+     z jednolitym odwróceniem (ogon klucza głównego zawsze ASC), FK (`foreign.rs`) próbuje przez `push_part`.
+     Domyślne jak w PostgreSQL: ASC → NULLS LAST, DESC → NULLS FIRST. GIN/HNSW z opcjami → 0A000.
+     Testy: `index_desc_nulls` (kolejność, EXPLAIN bez Sort, próbkowanie equality/range/BETWEEN/IN na dużej tabeli,
+     mieszany ASC/DESC, unikalność DESC, FK do rodzica z DESC, wyrażenie DESC, trwałość), jednostkowy
+     `part_keys_sort_as_declared`, fixture `format20.jdt` (`write_format20_fixture` z `#[ignore]`).
+   - **16d2** `INCLUDE` (kolumny przechowywane we wpisie, unikalność tylko na kluczu) + JDBC `ASC_OR_DESC`
+     (wymaga podbicia `PROTOCOL` i rozszerzenia ramki `jd_indexes`).
    - **16e** wyrażenia regularne: `~`, `~*`, `!~`, `!~*`, `regexp_replace/match/matches/split_to_array/split_to_table`,
      `substring(x FROM pattern)` – **własny silnik ARE** (decyzja właściciela, 13 grudnia 2026: pełna zgodność z PostgreSQL,
      backreferencje i lookahead; kod pisany od zera jak tokenizer FTS, sprawdzany testem zgodności CI; bardzo duży krok).
@@ -430,7 +441,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–19 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture` z `#[ignore]`) |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–20 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture`/`write_format20_fixture` z `#[ignore]`) |
 | `tests/differential.rs`, `tests/corruption.rs` | Testy losowe bez wzorca z zewnątrz (audyt, grudzień 2026): te same zapytania na tabeli z indeksami i bez nich (każdy sposób dostępu musi dać to co pełny skan; też po zmianach danych i z pamięci planów), zapis przez widoki z `CHECK OPTION` wobec modelu reguł PostgreSQL; strony uszkodzone z poprawną sumą kontrolną – nigdy panika, przepełnienie stosu ani pętla. Rundy i ziarno: `JADEITE_DIFF_ROUNDS`/`JADEITE_DIFF_SEED`, `JADEITE_CORRUPT_ROUNDS`/`JADEITE_CORRUPT_SEED` (dłuższe przebiegi przy zmianach planera lub formatu) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |

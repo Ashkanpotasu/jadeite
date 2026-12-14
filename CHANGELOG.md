@@ -40,6 +40,10 @@ Focus: server hardening, SQL gaps, performance (in that order).
   row (as set-returning functions already were). Works with comma joins and `LEFT JOIN ... ON true`; a referencing
   `RIGHT`/`FULL JOIN` gives PostgreSQL's `42P10` with its hint. A `LATERAL` subquery referring to an outer query
   beyond its own FROM gives a clear `0A000` for now.
+- **Index `ASC`/`DESC` and `NULLS FIRST`/`NULLS LAST` per key column** (file format 20), with PostgreSQL defaults
+  (`ASC` → `NULLS LAST`, `DESC` → `NULLS FIRST`). The planner matches `ORDER BY` to the index direction, forward or
+  backward, including mixed `ASC`/`DESC` indexes; equality and range probes use the encoded direction. Unique
+  indexes and foreign keys work with `DESC` key columns. GIN and HNSW give a clear `0A000` for these options.
 
 ## [0.4.0] – 2026-12-13
 

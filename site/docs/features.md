@@ -15,7 +15,7 @@ PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature n
 | Window functions | `row_number`, `rank`, `lag`, `lead`, `sum(...) OVER`, `ROWS` frames and more |
 | Constraints | `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`, foreign keys (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`) |
 | Generated values | `GENERATED ... AS IDENTITY`, sequences (`nextval`, `setval`) |
-| Indexes | `CREATE [UNIQUE] INDEX`, on expressions (`lower(email)`, `(body->>'email')`), partial (`WHERE deleted_at IS NULL`), GIN, HNSW |
+| Indexes | `CREATE [UNIQUE] INDEX`, per-column `ASC`/`DESC` and `NULLS FIRST/LAST` (0.5.0), on expressions (`lower(email)`, `(body->>'email')`), partial (`WHERE deleted_at IS NULL`), GIN, HNSW |
 | Transactions | `BEGIN` / `COMMIT` / `ROLLBACK`, savepoints (0.2.0), `SELECT ... FOR UPDATE` / `FOR SHARE` (`NOWAIT`, `SKIP LOCKED`, `OF`) |
 | Sessions | `SET`, `SET LOCAL`, `RESET`, `SHOW` (`hnsw.*` parameters) |
 | Metadata | `information_schema` (tables, columns, constraints, sequences, views...) |

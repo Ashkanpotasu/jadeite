@@ -36,7 +36,7 @@
 
 use std::borrow::Cow;
 
-use super::catalog::{Index, Part, Table};
+use super::catalog::{Index, KeyOpt, Part, Table};
 use super::expr::{eval, eval_bool};
 use super::interval::Interval;
 use super::json::{self, Json, Jsonb};
@@ -144,6 +144,25 @@ pub fn push_nullable(out: &mut Vec<u8>, v: &Value) {
     }
 }
 
+/// Dopisuje część klucza indeksu z jej kierunkiem i kolejnością NULL-i. NULL przed wartościami: znacznik 0,
+/// po wartościach: 2 (wartość: 1). DESC odwraca bajty części, więc odwraca się też kolejność znaczników –
+/// znacznik NULL dobieramy tak, żeby po odwróceniu NULL-e były po właściwej stronie.
+pub fn push_part(out: &mut Vec<u8>, v: &Value, opt: KeyOpt) {
+    let start = out.len();
+    match v {
+        Value::Null => out.push(if opt.nulls_first != opt.desc { 0 } else { 2 }),
+        v => {
+            out.push(1);
+            push_key(out, v);
+        }
+    }
+    if opt.desc {
+        for b in &mut out[start..] {
+            *b = !*b;
+        }
+    }
+}
+
 /// Wartości części klucza indeksu dla wiersza (kolumny albo policzone wyrażenia).
 pub fn part_values<'r>(ix: &Index, row: &'r [Value]) -> Result<Vec<Cow<'r, Value>>> {
     let mut out = Vec::with_capacity(ix.parts.len());
@@ -220,15 +239,15 @@ pub fn index_entry(ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Option<(
     let mut key = Vec::with_capacity(32);
     let mut nulls = false;
     if ix.columns.is_empty() {
-        for v in part_values(ix, row)? {
+        for (i, v) in part_values(ix, row)?.iter().enumerate() {
             nulls |= v.is_null();
-            push_nullable(&mut key, &v);
+            push_part(&mut key, v, ix.opt(i));
         }
     } else {
         // zwykły indeks bez kopii wartości
-        for &c in &ix.columns {
+        for (i, &c) in ix.columns.iter().enumerate() {
             nulls |= row[c].is_null();
-            push_nullable(&mut key, &row[c]);
+            push_part(&mut key, &row[c], ix.opt(i));
         }
     }
     if ix.unique && !nulls {
@@ -245,10 +264,27 @@ pub fn index_target(t: &Table, ix: &Index, key: &[u8], value: Vec<u8>) -> Result
     }
     let mut r = Reader(key);
     for i in 0..ix.parts.len() {
-        match r.u8()? {
-            1 => drop(r.key_value(ix.part_type(t, i))?),
-            2 => {}
-            _ => return Err(corrupt()),
+        let ty = ix.part_type(t, i);
+        if ix.opt(i).desc {
+            // część odwrócona: czytamy z kopii z odwróconymi bajtami i przesuwamy się o tyle samo bajtów
+            let mut buf = r.0.to_vec();
+            for b in &mut buf {
+                *b = !*b;
+            }
+            let mut inv = Reader(&buf);
+            match inv.u8()? {
+                1 => drop(inv.key_value(ty)?),
+                0 | 2 => {}
+                _ => return Err(corrupt()),
+            }
+            let used = buf.len() - inv.0.len();
+            r.bytes(used)?;
+        } else {
+            match r.u8()? {
+                1 => drop(r.key_value(ty)?),
+                0 | 2 => {}
+                _ => return Err(corrupt()),
+            }
         }
     }
     Ok(r.0.to_vec())
@@ -633,6 +669,43 @@ mod tests {
             .map(|(i, &ty)| Column { name: format!("c{i}"), ty, not_null: false, default: None, identity: None, sequence: None })
             .collect();
         Table::new(1, 1, "t".into(), columns, primary_key, "t_pkey".into(), vec![], vec![])
+    }
+
+    /// Klucz części indeksu sortuje się jak zadeklarowany kierunek i kolejność NULL-i.
+    #[test]
+    fn part_keys_sort_as_declared() {
+        let vals = [
+            Value::Null,
+            Value::Integer(-1),
+            Value::Integer(0),
+            Value::Integer(2),
+            Value::Text("a".into()),
+            Value::Text("ab".into()),
+        ];
+        for (desc, nulls_first) in [(false, false), (false, true), (true, false), (true, true)] {
+            let opt = KeyOpt { desc, nulls_first };
+            let mut keyed: Vec<(Vec<u8>, Option<&Value>)> = vals
+                .iter()
+                .map(|v| {
+                    let mut k = Vec::new();
+                    push_part(&mut k, v, opt);
+                    (k, if v.is_null() { None } else { Some(v) })
+                })
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut expected: Vec<Option<&Value>> = vals.iter().map(|v| if v.is_null() { None } else { Some(v) }).collect();
+            expected.sort_by(|a, b| match (a, b) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => if nulls_first { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater },
+                (Some(_), None) => if nulls_first { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less },
+                (Some(x), Some(y)) => {
+                    let c = compare(x, y);
+                    if desc { c.reverse() } else { c }
+                }
+            });
+            let got: Vec<Option<&Value>> = keyed.iter().map(|(_, v)| *v).collect();
+            assert_eq!(got, expected, "{opt:?}");
+        }
     }
 
     /// Dla każdej pary wartości kolejność kluczy = kolejność wartości; odczyt daje to samo.

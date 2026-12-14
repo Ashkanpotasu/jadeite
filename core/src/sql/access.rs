@@ -5,8 +5,8 @@ use std::ops::Bound as Range;
 
 use super::arrayfn::ArrayFn;
 use super::ast::BinOp;
-use super::catalog::{Index, Part, Table};
-use super::codec::{index_target, push_key, push_nullable};
+use super::catalog::{Index, KeyOpt, Part, Table};
+use super::codec::{index_target, push_key, push_part};
 use super::expr::{Bound, Subqueries, eval};
 use super::gin::{self, Ops, Plan};
 use super::hnsw;
@@ -204,7 +204,7 @@ fn candidates(table: &Table, parts: &[&Bound], ranges: bool, cx: Subqueries) -> 
                 .flat_map(|p: &Vec<u8>| {
                     options.iter().filter(|v| !v.is_null()).map(move |v| {
                         let mut k = p.clone();
-                        push_nullable(&mut k, v);
+                        push_part(&mut k, v, ix.opt(n));
                         k
                     })
                 })
@@ -221,6 +221,19 @@ fn candidates(table: &Table, parts: &[&Bound], ranges: bool, cx: Subqueries) -> 
             None => {
                 let end = prefix_end(&p);
                 Some((p, end))
+            }
+            Some(l) if ix.opt(fixed).desc => {
+                // część DESC: znacznik wartości odwrócony, granice zamienione i odwrócone
+                p.push(!1);
+                let flipped = Limits { equal: l.equal.clone(), lower: l.upper.clone(), upper: l.lower.clone() };
+                let push = |out: &mut Vec<u8>, v: &Value| {
+                    let start = out.len();
+                    push_key(out, v);
+                    for b in &mut out[start..] {
+                        *b = !*b;
+                    }
+                };
+                flipped.range(&p, push)
             }
             Some(l) => {
                 p.push(1); // tylko wartości: wpisy NULL zaczynają się od 2
@@ -549,39 +562,50 @@ pub fn selectivity(filter: Option<&Bound>) -> f64 {
 }
 
 /// Czy wiersze czytane tym sposobem są już posortowane tak, jak trzeba: `Some(false)` – tak,
-/// `Some(true)` – tak, ale czytane od końca, `None` – nie.
+/// `Some(true)` – tak, ale czytane od końca, `None` – nie. Części indeksu mają swój kierunek
+/// i kolejność NULL-i; skan od końca odwraca jedno i drugie.
 fn direction(t: &Table, c: &Choice, order: &[SortKey]) -> Option<bool> {
     if order.is_empty() {
         return None;
     }
-    let mut desc = None;
     // wpis indeksu kończy się kluczem wiersza, więc przy równych wartościach decyduje klucz główny
-    let (parts, single) = match &c.access {
-        Access::Index { index, ranges, .. } => (&t.indexes[*index].parts[..], ranges.len() <= 1),
-        Access::Points(keys) => (&[][..], keys.len() <= 1),
-        Access::Gin { .. } | Access::Hnsw { .. } => (&[][..], false),
-        Access::Range(..) => (&[][..], true),
+    let (parts, opts, single) = match &c.access {
+        Access::Index { index, ranges, .. } => {
+            let ix = &t.indexes[*index];
+            (&ix.parts[..], &ix.options[..], ranges.len() <= 1)
+        }
+        Access::Points(keys) => (&[][..], &[][..], keys.len() <= 1),
+        Access::Gin { .. } | Access::Hnsw { .. } => (&[][..], &[][..], false),
+        Access::Range(..) => (&[][..], &[][..], true),
     };
     let primary: Vec<Part> = t.primary_key.iter().map(|&c| Part::Column(c)).collect();
-    let key: Vec<&Part> = parts.iter().chain(&primary).collect();
+    let mut key: Vec<(&Part, KeyOpt)> = parts.iter().enumerate().map(|(i, p)| (p, opts.get(i).copied().unwrap_or(KeyOpt::ASC))).collect();
+    key.extend(primary.iter().map(|p| (p, KeyOpt::ASC)));
     let fixed = if single { c.fixed } else { 0 };
     let mut at = fixed;
+    let mut rev: Option<bool> = None;
     for o in order {
-        if key[..fixed].iter().any(|p| is_part(p, &o.expr)) {
+        if key[..fixed].iter().any(|(p, _)| is_part(p, &o.expr)) {
             continue; // w całym wyniku jedna wartość
         }
         if !t.primary_key.is_empty() && at == key.len() {
             break; // cały klucz główny: dalej nie ma już remisów
         }
-        // w drzewie NULL jest po wszystkich wartościach
+        let (p, opt) = key.get(at)?;
+        if !is_part(p, &o.expr) {
+            return None;
+        }
+        let r = *rev.get_or_insert(o.desc != opt.desc);
+        if o.desc != (opt.desc ^ r) {
+            return None;
+        }
         let not_null = matches!(o.expr, Bound::Column(column) if t.columns[column].not_null);
-        let nulls = not_null || o.nulls_first == o.desc;
-        if !key.get(at).is_some_and(|p| is_part(p, &o.expr)) || *desc.get_or_insert(o.desc) != o.desc || !nulls {
+        if !not_null && o.nulls_first != (opt.nulls_first ^ r) {
             return None;
         }
         at += 1;
     }
-    Some(desc.unwrap_or(false))
+    Some(rev.unwrap_or(false))
 }
 
 /// Szacowana liczba wierszy do przeczytania.

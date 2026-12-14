@@ -858,6 +858,8 @@ pub struct IndexDef<'a> {
     pub unique: bool,
     pub method: AccessMethod,
     pub parts: &'a [IndexPart],
+    /// `(DESC, NULLS FIRST)` każdej części (jak w PostgreSQL: ASC → NULLS LAST, DESC → NULLS FIRST).
+    pub options: &'a [(bool, bool)],
     pub opclasses: &'a [Option<Name>],
     pub with: &'a [(Name, Option<String>)],
     pub predicate: Option<&'a (Expr, String)>,
@@ -910,7 +912,7 @@ fn index_ops(gin: bool, ty: DataType, opclass: Option<&Name>, pos: usize) -> Res
 }
 
 pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool, table: &Name, def: IndexDef) -> Result<()> {
-    let IndexDef { unique, method, parts, opclasses, with, predicate } = def;
+    let IndexDef { unique, method, parts, options, opclasses, with, predicate } = def;
     let (gin, is_hnsw) = (method == AccessMethod::Gin, method == AccessMethod::Hnsw);
     let Some(mut t) = catalog::load(&mut *w, &table.text)? else {
         if catalog::load_view(&mut *w, &table.text)?.is_some() {
@@ -937,11 +939,18 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
     if is_hnsw && parts.len() > 1 {
         return Err(sql_err_at("0A000", "access method \"hnsw\" does not support multicolumn indexes", table.pos));
     }
+    if (gin || is_hnsw) && options.iter().any(|&(desc, nulls_first)| desc || nulls_first) {
+        let m = if gin { "gin" } else { "hnsw" };
+        let msg = format!("access method \"{m}\" does not support ASC/DESC or NULLS FIRST/LAST options");
+        return Err(sql_err_at("0A000", msg, table.pos));
+    }
     let mut list = Vec::new();
+    let mut opts = Vec::new();
     let mut names = Vec::new(); // do nazwy wymyślanej jak w PostgreSQL
     let mut ops = None;
     let mut vector_ops = None;
-    for (p, opclass) in parts.iter().zip(opclasses) {
+    for (i, (p, opclass)) in parts.iter().zip(opclasses).enumerate() {
+        let opt = catalog::KeyOpt { desc: options[i].0, nulls_first: options[i].1 };
         match p {
             IndexPart::Column(n) => {
                 let c = t.column(&n.text).ok_or_else(|| sql_err_at("42703", format!("column \"{}\" does not exist", n.text), n.pos))?;
@@ -952,6 +961,7 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
                 // powtórzona kolumna w indeksie nic nie wnosi
                 if !list.iter().any(|p| matches!(p, Part::Column(x) if *x == c)) {
                     list.push(Part::Column(c));
+                    opts.push(opt);
                     names.push(n.text.clone());
                 }
             }
@@ -962,6 +972,7 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
                     false => ops = index_ops(gin, ty, opclass.as_ref(), *pos)?,
                 }
                 list.push(Part::Expr(IndexExpr::new(text.clone(), expr.clone())));
+                opts.push(opt);
                 names.push(match output_name(expr) {
                     n if n == "?column?" => "expr".into(),
                     n => n,
@@ -980,7 +991,7 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
         Some(n) => n.text.clone(),
         None => pick_name(w, &t.name, &format!("{}_{}", t.name, names.join("_")), "idx")?,
     };
-    let mut ix = Index::new(name, unique, false, list, predicate);
+    let mut ix = Index::new(name, unique, false, list, predicate).with_options(opts);
     if let Some(ops) = ops {
         ix = ix.with_gin(ops);
     }

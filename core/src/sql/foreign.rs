@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::ast::{Action, BinOp};
 use super::catalog::{self, ForeignKey, Table};
-use super::codec::{push_key, push_nullable};
+use super::codec::{push_key, push_part};
 use super::access::equality_access;
 use super::exec::{Env, default_expr, delete_rows, key_text, matching_up_to, set_detail, update_rows};
 use super::run::group_key;
@@ -53,9 +53,9 @@ pub fn parent_exists<P: PageRead>(p: P, parent: &Table, f: &ForeignKey, key: &[V
         .unique_key(&target)
         .ok_or_else(|| Error::Corruption(format!("foreign key \"{}\" points to columns that are not unique", f.name)))?;
     let mut k = Vec::with_capacity(16);
-    for (v, _) in order.iter().filter_map(|c| key.iter().zip(&target).find(|(_, t)| *t == c)) {
+    for (i, (v, _)) in order.iter().filter_map(|c| key.iter().zip(&target).find(|(_, t)| *t == c)).enumerate() {
         match index {
-            Some(_) => push_nullable(&mut k, v),
+            Some(ix) => push_part(&mut k, v, ix.opt(i)),
             None => push_key(&mut k, v),
         }
     }
