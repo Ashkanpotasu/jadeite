@@ -5,6 +5,7 @@
 
 use super::datetime::{self, DAY};
 use super::interval::{self, Interval, IntervalFields, MINUTE, SECOND};
+use super::json::Jsonb;
 use super::expr::{Bound, Subqueries, Ty, Typed, coerce, common_type, eval, output};
 use super::numeric::Numeric;
 use super::types::{DataType, Value};
@@ -89,6 +90,13 @@ pub enum Scalar {
     /// `x SIMILAR TO wzorzec` (SQL:2003 → ARE) i `substring(x FROM wzorzec FOR escape)`.
     SimilarTo { neg: bool },
     SubstringEscape,
+    /// Operatory `jsonb @? jsonpath` / `jsonb @@ jsonpath` i funkcje `jsonb_path_*` (0.5.0, 16f).
+    JsonpathExistsOp,
+    JsonpathMatchOp,
+    PathExists,
+    PathMatch,
+    PathFirst,
+    PathArray,
 }
 
 /// Funkcje `double precision` → `double precision`.
@@ -183,6 +191,10 @@ pub fn is_function(name: &str) -> bool {
             | "regexp_instr"
             | "regexp_like"
             | "regexp_substr"
+            | "jsonb_path_exists"
+            | "jsonb_path_match"
+            | "jsonb_path_query_first"
+            | "jsonb_path_query_array"
     )
 }
 
@@ -217,6 +229,44 @@ fn call(f: Scalar, args: Vec<Bound>, t: DataType) -> Result<Typed> {
 /// Wynik `text[]` (regexp_match, regexp_split_to_array).
 fn text_array() -> DataType {
     DataType::Text.array_of()
+}
+
+/// Argumenty `jsonb_path_*`: jsonb, jsonpath [, jsonb vars [, bool silent]].
+pub(crate) fn path_args(args: Vec<Typed>) -> Option<Vec<Bound>> {
+    if !(2..=4).contains(&args.len()) {
+        return None;
+    }
+    let mut it = args.into_iter();
+    let of_type = |a: Typed, t: DataType| match a.1 {
+        Ty::Is(x) if x == t => Some(a.0),
+        Ty::Unknown => coerce(a, t).ok().map(|(e, _)| e),
+        _ => None,
+    };
+    let mut out = vec![of_type(it.next().unwrap(), DataType::Jsonb)?, of_type(it.next().unwrap(), DataType::Jsonpath)?];
+    if let Some(v) = it.next() {
+        out.push(of_type(v, DataType::Jsonb)?);
+    }
+    if let Some(s) = it.next() {
+        out.push(of_type(s, DataType::Boolean)?);
+    }
+    Some(out)
+}
+
+/// Rozparsowanie ścieżki i argumentów wykonania `jsonb_path_*`.
+fn path_of(v: &[Value]) -> Result<(Jsonb, super::jsonpath::Path, Option<Jsonb>, bool)> {
+    let Value::Jsonb(root) = &v[0] else { unreachable!("jsonb argument") };
+    let text = match &v[1] {
+        Value::Jsonpath(p) => p.as_str(),
+        other => other.as_str().unwrap_or_default(),
+    };
+    let path = super::jsonpath::parse(text)?;
+    let vars = match v.get(2) {
+        Some(Value::Jsonb(j)) => Some(j.clone()),
+        _ => None,
+    };
+    super::jsonpath::check_vars(vars.as_ref())?;
+    let silent = v.get(3).and_then(Value::as_bool).unwrap_or(false);
+    Ok((root.clone(), path, vars, silent))
 }
 
 /// Jak `call`, ale dla funkcji STABLE (daty ze strefą czasową).
@@ -595,6 +645,10 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             }
             call(S::RegexpSubstr, out, TEXT)
         }
+        ("jsonb_path_exists", 2..=4) => call(S::PathExists, path_args(args)?, DataType::Boolean),
+        ("jsonb_path_match", 2..=4) => call(S::PathMatch, path_args(args)?, DataType::Boolean),
+        ("jsonb_path_query_first", 2..=4) => call(S::PathFirst, path_args(args)?, DataType::Jsonb),
+        ("jsonb_path_query_array", 2..=4) => call(S::PathArray, path_args(args)?, DataType::Jsonb),
         _ => return None,
     };
     Some(r)
@@ -830,6 +884,30 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
                 Some(m) => Value::Text(m.whole(s(0)).to_string()),
                 None => Value::Null,
             }
+        }
+        Scalar::JsonpathExistsOp => {
+            let (root, path, vars, _) = path_of(&v)?;
+            super::jsonpath::path_exists(&path, root, vars.as_ref(), true)?.map(Value::Boolean).unwrap_or(Value::Null)
+        }
+        Scalar::JsonpathMatchOp => {
+            let (root, path, vars, _) = path_of(&v)?;
+            super::jsonpath::path_match(&path, root, vars.as_ref(), false)?.map(Value::Boolean).unwrap_or(Value::Null)
+        }
+        Scalar::PathExists => {
+            let (root, path, vars, silent) = path_of(&v)?;
+            super::jsonpath::path_exists(&path, root, vars.as_ref(), silent)?.map(Value::Boolean).unwrap_or(Value::Null)
+        }
+        Scalar::PathMatch => {
+            let (root, path, vars, silent) = path_of(&v)?;
+            super::jsonpath::path_match(&path, root, vars.as_ref(), silent)?.map(Value::Boolean).unwrap_or(Value::Null)
+        }
+        Scalar::PathFirst => {
+            let (root, path, vars, silent) = path_of(&v)?;
+            super::jsonpath::path_first(&path, root, vars.as_ref(), silent)?.map(Value::Jsonb).unwrap_or(Value::Null)
+        }
+        Scalar::PathArray => {
+            let (root, path, vars, silent) = path_of(&v)?;
+            Value::Jsonb(super::jsonpath::path_array(&path, root, vars.as_ref(), silent)?)
         }
         Scalar::Concat
         | Scalar::ConcatWs

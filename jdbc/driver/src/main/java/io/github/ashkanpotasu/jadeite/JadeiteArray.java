@@ -254,7 +254,7 @@ final class JadeiteArray implements Array {
                     case Number n -> numberOf(n);
                     default -> new BigDecimal(el.toString().strip());
                 };
-                case Wire.TEXT, Wire.VARCHAR, Wire.CHAR, Wire.JSON, Wire.JSONB, Wire.TSVECTOR, Wire.TSQUERY,
+                case Wire.TEXT, Wire.VARCHAR, Wire.CHAR, Wire.JSON, Wire.JSONB, Wire.JSONPATH, Wire.TSVECTOR, Wire.TSQUERY,
                         Wire.VECTOR, Wire.HALFVEC, Wire.SPARSEVEC, Wire.BIT, Wire.VARBIT ->
                         el instanceof float[] f && (kind == Wire.VECTOR || kind == Wire.HALFVEC)
                                 ? Wire.vectorText(f) : el.toString();
@@ -360,6 +360,7 @@ final class JadeiteArray implements Array {
         switch (elemKind) {
             case Wire.JSON -> w.u8(14).str(item.toString());
             case Wire.JSONB -> w.u8(15).str(item.toString());
+            case Wire.JSONPATH -> w.u8(26).str(item.toString());
             case Wire.CHAR -> w.u8(17).str(item.toString());
             case Wire.TSVECTOR -> w.u8(19).str(item.toString());
             case Wire.TSQUERY -> w.u8(20).str(item.toString());
@@ -423,6 +424,7 @@ final class JadeiteArray implements Array {
             case "uuid" -> Wire.UUID_TYPE;
             case "json" -> Wire.JSON;
             case "jsonb" -> Wire.JSONB;
+            case "jsonpath" -> Wire.JSONPATH;
             case "tsvector" -> Wire.TSVECTOR;
             case "tsquery" -> Wire.TSQUERY;
             case "vector" -> Wire.VECTOR;
@@ -454,6 +456,7 @@ final class JadeiteArray implements Array {
             case Wire.UUID_TYPE -> "uuid";
             case Wire.JSON -> "json";
             case Wire.JSONB -> "jsonb";
+            case Wire.JSONPATH -> "jsonpath";
             case Wire.INTERVAL -> "interval";
             case Wire.TSVECTOR -> "tsvector";
             case Wire.TSQUERY -> "tsquery";

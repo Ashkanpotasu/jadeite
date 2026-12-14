@@ -32,8 +32,16 @@ przez tłumaczenie SQL:2003 → ARE (`regex::sql_regex`)). **Sondy do następnej
 `regexp.sql` razem z nowym artefaktem, bo harness wymaga zgodności linii): lookbehind `(?<=a)b`/`(?<!a)b`,
 `***:a\.b` vs `***=a\.b` (dwuznaczność prefiksu), `(?#komentarz)`, `a{1`/`a{`/`a{2}`, SIMILAR TO (%, _, klasy,
 grupy, `{n}`, eskap), `substring FOR` (z/bez markerów, zły escape), `regexp_instr` occurrence 2/3, split/count
-z `g`, replacement `\0`/`\1\2`. Wszystko czeka na commit właściciela (opis w czacie). Następny krok: **16f**
-(`jsonpath`, **format 21**).
+z `g`, replacement `\0`/`\1\2`. **Krok 16f (`jsonpath`, format 21) zrobiony 14 grudnia 2026** – czeka na commit
+właściciela (opis w czacie): typ `jsonpath` (kod katalogu 28, `Value::Jsonpath`, kanoniczny druk jak `jsonpath_out`),
+operatory `@?`/`@@`, funkcje `jsonb_path_exists/match/query_first/query_array/query` (SRF w FROM), parser + ewaluator
+w `core/src/sql/jsonpath.rs` (predykaty z semantyką istnienia i logiką trójwartościową jak `executePredicate`/
+`compareItems` w PG; `@@`/`match` wymagają pojedynczego booleana → `22038` albo NULL przy `silent`; `@?`/`exists`
+zwracają NULL przy błędzie tłumionym przed pierwszym elementem; wyniki częściowe przy `silent`). **PROTOCOL 12 → 13**
+(wire: wartość 26, kolumna 27 = jsonpath; `Wire.java`, `JadeiteArray`, metadata, liquibase). Fixture `format21.jdt`
++ testy; sondy CI w `data/postgres/jsonpath.sql` (bez `.expected` – policzy je CI; SRF `jsonb_path_query` pominięty
+w sondach, bo w Jadeite SRF tylko w FROM). Niezrobione: `.**{n}` (poziomy) i metody datetime (`.datetime()`, `.date()`,
+...). Następny krok: **17a** (wydajność: odczyty overflow z pominięciem cache + cache wyższych poziomów).
 
 ## Cel
 
@@ -407,8 +415,20 @@ czas i awarie – jak TigerBeetle).
      (`Rows::Regexp`, WITH ORDINALITY, lateral). `substring(x, wzorzec)` i `FROM wzorzec` → wariant regex;
      `FOR escape` (dialect SQL:2003 jak SIMILAR TO) → 0A000. Test `regexp_functions` (~45 asercji + 7 błędów,
      w tym lateral i ORDINALITY), **`data/postgres/regexp.sql`** (~75 wyrażeń dla CI).
-   - **16f** `jsonpath`: typ `jsonpath`, operatory `@?`, `@@`, `jsonb_path_query[_first][_array][_exists]`, tryby strict/lax,
-     filtry, zmienne (**format 21**; własny parser/ewaluator, bez zależności).
+   - ✅ **16f** `jsonpath` (14 grudnia 2026): typ `jsonpath` (kod katalogu 28, `Value::Jsonpath(String)` kanoniczny,
+     `DataType::Jsonpath`/`ScalarType::Jsonpath`, rzut na tekst, `parse_text` przez `jsonpath::parse`+`to_string`),
+     operatory `@?`/`@@` (`BinOp::JsonpathExists`/`Match` w `expr::binary` przed `tsfn`), funkcje
+     `jsonb_path_exists/match/query_first/query_array` (`func::Scalar::Path*`, `path_args`/`path_of`) i SRF
+     `jsonb_path_query` (`srf::Func::JsonpathQuery`, `Rows::Buffered`). Parser/ewaluator `core/src/sql/jsonpath.rs`:
+     predykaty = semantyka istnienia na parach sekwencji + logika trójwartościowa (`B3`, `eval_bool`, `predicate`,
+     `cmp_pair` jak `compareItems`); `@@`/`match` singleton boolean → `22038`/NULL; `@?`/`exists` NULL przy błędzie
+     tłumionym; wyniki częściowe przy `silent` (`run`/`Outcome`); lax rozwija tablice (member/filtr/operand),
+     `[*]`/`[i]` na skalarze = tablica 1-elementowa; zakresy przycinane w lax. Kody: składnia 22P02, wykonanie 22023,
+     member 2203A, wildcard member 2203C, array 22039, subscript 22033, arithmetic singleton 22038, unary numeric 22036,
+     div zero 22012, brak zmiennej 42704. **PROTOCOL 13** (wire wartość 26/kolumna 27). Testy: jednostkowe
+     `canonical_output`/`syntax_errors`, integracyjny `jsonpath` + `jsonpath_format_21_file_still_works` (fixture
+     `format21.jdt`, writer `write_format21_fixture`), JDBC `jsonpathTypeAndOperators`, sondy `data/postgres/jsonpath.sql`.
+     Poza zakresem: `.**{n}` i metody datetime.
    - **17a** wydajność odczytu: łańcuch przepełnienia z pominięciem cache + mały cache górnych poziomów drzewa per widok
      (dziś get ~15% wolniejszy niż w fazie 3, wartości 64 KiB ~4× wolniejsze).
    - **17b** iterator bez dekodowania całego liścia (pełny skan ~10% wolniejszy niż przed slotami).
@@ -447,6 +467,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/func.rs` | Funkcje skalarne jak w PostgreSQL (tekst, liczby, `extract`/`date_part`/`date_trunc`, `greatest`/`least`, `random`): wiązanie (`bind` → `Bound::Call(Call)`, wybór wariantu jak w PostgreSQL) i wykonanie (`eval_call`); `Call::stable` = funkcja STABLE (nie do indeksu) |
 | `src/sql/format.rs` | `to_char` (chwil i liczb), `to_date`, `to_timestamp` (wzorzec i epoka), `format` (0.5.0, 16b): tokenizer wzorców DCH (FM/TH/FX, wielkość liter z tekstu), nazwy dni/miesięcy (locale C), rzymskie, ISO tygodnie; `format` nieścisły wobec argumentów; zgodność CI w `data/postgres/format.sql` |
 | `src/sql/regex.rs` | Własny silnik ARE (0.5.0, 16e1): parser wzorców + matcher CPS (najdłuższe na najwcześniejszej pozycji, backtracking); operatory `~`/`~*`/`!~`/`!~*` przez `Scalar::Regex`; zgodność CI w `data/postgres/regex.sql` |
+| `src/sql/jsonpath.rs` | Ścieżki SQL/JSON (0.5.0, 16f): parser (`parse` → `Path`), druk kanoniczny (`to_string` jak `jsonpath_out`), ewaluator (`run`/`Outcome`, `eval_bool`/`predicate` z semantyką istnienia i logiką trójwartościową jak PG, `cmp_pair` jak `compareItems`); typ `jsonpath` (kod katalogu 28), operatory `@?`/`@@` i `jsonb_path_*`; zgodność CI w `data/postgres/jsonpath.sql` |
 | `src/sql/srf.rs` | Funkcje zwracające wiersze w FROM (`generate_series`, `unnest`, `jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys` + `json_*`): wiązanie (`bind` → `FuncScan`) i wiersze po jednym (`Scan`); każda inna funkcja skalarna (`Func::Scalar`) = jeden wiersz z jej wynikiem |
 | `src/sql/tsearch.rs` | `TsVector`, `TsQuery` (pełny tekst, 8c): tekst wejścia/wyjścia jak w PostgreSQL, postać binarna (format 13), parser zapytań (`parse_query`, tryby `Vector`/`Query`/`Web`, z pomijaniem stop-słów jak w PostgreSQL), składnia `websearch_to_tsquery` (`parse_web`) |
 | `src/sql/tsparse.rs` | Podział tekstu na tokeny (`tokenize` → `Token { kind, text }`, rodzaje jak w PostgreSQL: słowa, słowa z łącznikiem i ich części, liczby, e-maile, URL-e, hosty, ścieżki, znaczniki, encje) – kod własny, sprawdzany testem zgodności |
@@ -477,7 +498,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–20 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture`/`write_format20_fixture` z `#[ignore]`) |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–21 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS, 21 z typem `jsonpath` – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture`/`write_format20_fixture`/`write_format21_fixture` z `#[ignore]`) |
 | `tests/differential.rs`, `tests/corruption.rs` | Testy losowe bez wzorca z zewnątrz (audyt, grudzień 2026): te same zapytania na tabeli z indeksami i bez nich (każdy sposób dostępu musi dać to co pełny skan; też po zmianach danych i z pamięci planów), zapis przez widoki z `CHECK OPTION` wobec modelu reguł PostgreSQL; strony uszkodzone z poprawną sumą kontrolną – nigdy panika, przepełnienie stosu ani pętla. Rundy i ziarno: `JADEITE_DIFF_ROUNDS`/`JADEITE_DIFF_SEED`, `JADEITE_CORRUPT_ROUNDS`/`JADEITE_CORRUPT_SEED` (dłuższe przebiegi przy zmianach planera lub formatu) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
@@ -1160,8 +1181,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - HNSW (8d2b): budowa jednowątkowa, wiersz po wierszu przez pager (pgvector buduje w pamięci i równolegle; 100 tys. × 128 – patrz wyniki);
   wolne strony węzłów wracają do pliku tylko przy `DROP INDEX`/przepisaniu/`DELETE` bez `WHERE`; jedna kolumna; koszt w planerze
   nie zależy od `LIMIT` (zawsze `ef_search` odczytów); limit pamięci `iterative_scan` przybliżony; poza testem zgodności (wynik przybliżony).
-- JSON: brak `jsonpath`, `json_agg`/`json_object_agg`,
-  `ORDER BY` w agregacie, `jsonb_set_lax`, `jsonb_path_*`.
+- JSON: `jsonpath` i `jsonb_path_*` działają (16f); brak `.**{n}` (poziomy zstępne) i metod datetime (`.datetime()`, `.date()`, ...),
+  `json_agg`/`json_object_agg`,
+  `ORDER BY` w agregacie, `jsonb_set_lax`.
 - Indeksy: bez `DESC`, `NULLS`, `COLLATE`, `INCLUDE`, `CONCURRENTLY`; implikacja dla indeksów częściowych tylko prosta
   (PostgreSQL dowodzi też `x > 10` ⇒ `x > 5`).
 - Widoki zmaterializowane: brak `WITH (...)`, `USING`, `TABLESPACE`, `ALTER MATERIALIZED VIEW` poza `RENAME`; `REFRESH` trzyma nowe wiersze

@@ -2061,7 +2061,7 @@ fn older_file_is_upgraded_by_first_compressed_value() {
     db.reopen();
     db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
     db.db = None;
-    assert_eq!(version(&db.path), 20);
+    assert_eq!(version(&db.path), 21);
     db.reopen();
     assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
     db.check_integrity().unwrap();
@@ -4556,7 +4556,7 @@ fn wal_versions_1_and_2_are_recovered() {
         assert_eq!(db.last_commit(), commit + 1);
         assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 32, "WAL po checkpoincie ma sam nagłówek");
         let header = std::fs::read(&db.path).unwrap();
-        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 20);
+        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 21);
     }
 }
 
@@ -6266,4 +6266,149 @@ fn arrays_audit_fixes() {
     db.execute("INSERT INTO big VALUES ('{1}')", &[]).unwrap();
     assert_eq!(code(&db, "UPDATE big SET a[134217727] = 1"), "54000");
     db.check_integrity().unwrap();
+}
+
+/// Ścieżki SQL/JSON: typ `jsonpath`, operatory `@?`/`@@` i funkcje `jsonb_path_*` (0.5.0, 16f).
+#[test]
+fn jsonpath() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE d (id INT PRIMARY KEY, j JSONB)",
+        r#"INSERT INTO d VALUES (1, '{"a": [1, 2, 3], "b": {"c": "x"}}'), (2, '[{"a": 1}, {"a": 2}]'), (3, NULL)"#,
+    ]);
+    check(&db, &[
+        // operatory @? / @@
+        (r#"SELECT '{"a": [1, 2, 3]}'::jsonb @? '$.a[*] ? (@ > 2)'"#, "true"),
+        (r#"SELECT '{"a": [1, 2, 3]}'::jsonb @? '$.a[*] ? (@ > 5)'"#, "false"),
+        (r#"SELECT '{"a": [1, 2, 3, 4, 5]}'::jsonb @@ '$.a[*] > 2'"#, "true"),
+        (r#"SELECT '{"a": [1, 2, 3, 4, 5]}'::jsonb @@ '$.a[*] > 5'"#, "false"),
+        ("SELECT j @? '$.a[0]' FROM d WHERE id = 1", "true"),
+        ("SELECT j @? '$.a[0]' FROM d WHERE id = 3", "NULL"),
+        ("SELECT j @@ '$.a[0] == 1' FROM d WHERE id = 1", "true"),
+        // funkcje jsonb_path_*
+        (r#"SELECT jsonb_path_exists('{"a": [1, 2, 3]}', '$.a[*] ? (@ > 2)')"#, "true"),
+        (r#"SELECT jsonb_path_exists('{"a": [1, 2, 3]}', '$.a[*] ? (@ > 5)')"#, "false"),
+        (r#"SELECT jsonb_path_match('{"a": [1, 2, 3]}', '$.a[0] == 1')"#, "true"),
+        (r#"SELECT jsonb_path_query_first('{"a": [1, 2, 3]}', '$.a[*]')"#, "1"),
+        (r#"SELECT jsonb_path_query_array('{"a": [1, 2, 3]}', '$.a[*] ? (@ > 1)')"#, "[2, 3]"),
+        (r#"SELECT jsonb_path_query_array('{"a": [1, 2, 3]}', '$.a[*] ? (@ > 5)')"#, "[]"),
+        (r#"SELECT jsonb_path_query_first('{"a": [1, 2, 3]}', '$.a[*] ? (@ > 5)')"#, "NULL"),
+        // zmienne
+        (r#"SELECT jsonb_path_exists('{"a": [1, 2, 3]}', '$.a[*] ? (@ > $x)', '{"x": 2}')"#, "true"),
+        (r#"SELECT jsonb_path_query_array('{"a": [1, 2, 3]}', '$.a[*] ? (@ >= $lo && @ <= $hi)', '{"lo": 2, "hi": 3}')"#, "[2, 3]"),
+        // lax: automatyczne rozwijanie tablic
+        (r#"SELECT jsonb_path_query_array('[{"a": 1}, {"a": 2}]', '$.a')"#, "[1, 2]"),
+        (r#"SELECT jsonb_path_query_array('[1, 2, 3]', '$ ? (@ > 1)')"#, "[2, 3]"),
+        // last / zakres
+        (r#"SELECT jsonb_path_query_first('{"a": [1, 2, 3]}', '$.a[last]')"#, "3"),
+        (r#"SELECT jsonb_path_query_array('{"a": [1, 2, 3]}', '$.a[1 to last]')"#, "[2, 3]"),
+        (r#"SELECT jsonb_path_query_array('[1, 2, 3]', '$[1 to 5]')"#, "[2, 3]"),
+        (r#"SELECT jsonb_path_query_array('[1, 2, 3]', '$[5]')"#, "[]"),
+        // metody
+        (r#"SELECT jsonb_path_query_first('{"a": [1, 2, 3]}', '$.a.size()')"#, "3"),
+        (r#"SELECT jsonb_path_query_first('{"a": 1.5}', '$.a.floor()')"#, "1"),
+        (r#"SELECT jsonb_path_query_first('{"a": 1.5}', '$.a.ceiling()')"#, "2"),
+        (r#"SELECT jsonb_path_query_first('{"a": -1.5}', '$.a.abs()')"#, "1.5"),
+        (r#"SELECT jsonb_path_query_first('{"a": "1.5"}', '$.a.double()')"#, "1.5"),
+        (r#"SELECT jsonb_path_query_first('{"a": 1}', '$.a.type()')"#, "\"number\""),
+        // filtry: exists / like_regex / starts with
+        (r#"SELECT jsonb_path_exists('{"a": {"b": 1}}', '$.a ? (exists(@.b))')"#, "true"),
+        (r#"SELECT jsonb_path_exists('{"a": "abc"}', '$.a ? (@ like_regex "^a")')"#, "true"),
+        (r#"SELECT jsonb_path_exists('{"a": "abc"}', '$.a ? (@ starts with "ab")')"#, "true"),
+        // arytmetyka
+        (r#"SELECT jsonb_path_query_first('{"a": 2}', '$.a + 3')"#, "5"),
+        (r#"SELECT jsonb_path_query_first('{"a": 2}', '$.a * 3')"#, "6"),
+        // porównania z null i trójwartościowość
+        (r#"SELECT jsonb_path_query_first('{"a": null}', '$.a == null')"#, "true"),
+        (r#"SELECT jsonb_path_query_first('{"a": null}', '$.a != 1')"#, "true"),
+        (r#"SELECT jsonb_path_query_first('{"a": null}', '$.a > 1')"#, "false"),
+        (r#"SELECT jsonb_path_query_first('{"a": "x"}', '($.a > 1) is unknown')"#, "true"),
+        (r#"SELECT '{"a": "x"}'::jsonb @@ '$.a > 1'"#, "NULL"),
+        // SRF jsonb_path_query
+        (r#"SELECT * FROM jsonb_path_query('{"a": [1, 2, 3]}', '$.a[*]')"#, "1; 2; 3"),
+        (r#"SELECT q FROM jsonb_path_query('{"a": [1, 2, 3]}', '$.a[*] ? (@ > 1)') q ORDER BY q DESC"#, "3; 2"),
+        // typ jsonpath: postać kanoniczna
+        ("SELECT '$.a[*]'::jsonpath", "$.a[*]"),
+        ("SELECT 'strict $.a'::jsonpath", "strict $.a"),
+        ("SELECT 'lax $.a'::jsonpath", "$.a"),
+        (r#"SELECT '$."a b"'::jsonpath"#, "$.\"a b\""),
+        ("SELECT '$.a ? (@ > 1 && @ < 3)'::jsonpath", "$.a ? (@ > 1 && @ < 3)"),
+    ]);
+    // błędy składni i wykonania
+    for (sql, want) in [
+        (r#"SELECT '{}'::jsonb @? '$.'"#, "22P02"),
+        (r#"SELECT '{}'::jsonb @@ '$.a =='"#, "22P02"),
+        (r#"SELECT jsonb_path_exists('{}', '$.a', '[]')"#, "22023"),
+        (r#"SELECT * FROM jsonb_path_query('{"a": 1}', '$.a / 0')"#, "22012"),
+        (r#"SELECT '{}'::jsonb @@ '$.a[*]'"#, "22038"),
+        (r#"SELECT jsonb_path_match('{}', '$.a[*]')"#, "22038"),
+        (r#"SELECT jsonb_path_query_array('{}', 'strict $.a')"#, "2203A"),
+        (r#"SELECT jsonb_path_query_array('{"a": [1,2,3]}', 'strict $.a[5]')"#, "22033"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    // silent: błędy tłumione
+    check(&db, &[
+        (r#"SELECT '{}'::jsonb @? '$.a.b'"#, "false"),
+        (r#"SELECT jsonb_path_query_array('{"a": 1}', '$.a / 0', '{}', true)"#, "[]"),
+        (r#"SELECT jsonb_path_exists('{"a": 1}', '$.a / 0', '{}', true)"#, "NULL"),
+        (r#"SELECT '{"a": 1}'::jsonb @? '$.a / 0'"#, "NULL"),
+        (r#"SELECT jsonb_path_match('{"a": 1}', '$.a / 0', '{}', true)"#, "NULL"),
+        (r#"SELECT jsonb_path_query_array('{}', 'strict $.a', '{}', true)"#, "[]"),
+    ]);
+    // kolumna typu jsonpath i parametr
+    db.execute("CREATE TABLE jp (id INT PRIMARY KEY, p JSONPATH)", &[]).unwrap();
+    db.execute("INSERT INTO jp VALUES (1, '$.a[*]'), (2, 'strict $.b')", &[]).unwrap();
+    check(&db, &[
+        ("SELECT p FROM jp ORDER BY id", "$.a[*]; strict $.b"),
+        ("SELECT j @? p FROM d, jp WHERE d.id = 1 AND jp.id = 1", "true"),
+    ]);
+    let rows = db.query("SELECT j @? $1 FROM d WHERE id = 1", &[Value::Jsonpath("$.a[0]".into())])
+        .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(rows[0].values()[0].to_string(), "true");
+    // trwałość po ponownym otwarciu
+    db.reopen();
+    check(&db, &[
+        ("SELECT p FROM jp ORDER BY id", "$.a[*]; strict $.b"),
+        ("SELECT j @? '$.a[0]' FROM d WHERE id = 1", "true"),
+    ]);
+    db.check_integrity().unwrap();
+}
+
+/// Plik zapisany przez wersję z formatem 21 (typ jsonpath) otwiera się i działa dalej.
+#[test]
+fn jsonpath_format_21_file_still_works() {
+    let mut db = TempDb::new();
+    db.db = None;
+    remove(&db.path);
+    std::fs::write(&db.path, include_bytes!("data/format21.jdt")).unwrap();
+    db.reopen();
+    db.check_integrity().unwrap();
+    check(&db, &[
+        ("SELECT p FROM jp ORDER BY id", "$.a[*]; strict $.b"),
+        ("SELECT j @? p FROM d, jp WHERE d.id = 1 AND jp.id = 1", "true"),
+        ("SELECT jsonb_path_query_array(j, '$.a[*] ? (@ > 1)') FROM d WHERE id = 1", "[2, 3]"),
+    ]);
+    db.execute("INSERT INTO jp VALUES (3, '$.a[0]')", &[]).unwrap();
+    db.reopen();
+    check(&db, &[("SELECT p FROM jp ORDER BY id", "$.a[*]; strict $.b; $.a[0]")]);
+    db.check_integrity().unwrap();
+}
+
+#[test]
+#[ignore]
+fn write_format21_fixture() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/format21.jdt");
+    remove(&path);
+    let db = Db::open(&path).unwrap();
+    for sql in [
+        "CREATE TABLE d (id INT PRIMARY KEY, j JSONB)",
+        r#"INSERT INTO d VALUES (1, '{"a": [1, 2, 3]}'), (2, '[{"a": 1}, {"a": 2}]')"#,
+        "CREATE TABLE jp (id INT PRIMARY KEY, p JSONPATH)",
+        "INSERT INTO jp VALUES (1, '$.a[*]'), (2, 'strict $.b')",
+    ] {
+        db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.check_integrity().unwrap();
+    db.close().unwrap();
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
 }

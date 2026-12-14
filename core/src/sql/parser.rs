@@ -410,6 +410,7 @@ impl<'a> Parser<'a> {
             "uuid" => DataType::Uuid,
             "json" => DataType::Json,
             "jsonb" => DataType::Jsonb,
+            "jsonpath" => DataType::Jsonpath,
             "tsvector" => DataType::TsVector,
             "tsquery" => DataType::TsQuery,
             "regconfig" => DataType::RegConfig,
@@ -2200,7 +2201,7 @@ impl<'a> Parser<'a> {
         Some(match self.peek() {
             Tok::Op(o) => match *o {
                 "=" | "<>" | "<" | "<=" | ">" | ">=" => bp::CMP,
-                "||" | "->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "?" | "?|" | "?&" | "#-" | "@@" | "&&" | "<->" | "&" | "|" | "#" | "<<" | ">>" | "<#>" | "<=>" | "<+>" | "<~>" | "<%>" | "~" | "~*" | "!~" | "!~*" => bp::OTHER,
+                "||" | "->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "?" | "?|" | "?&" | "#-" | "@@" | "@?" | "&&" | "<->" | "&" | "|" | "#" | "<<" | ">>" | "<#>" | "<=>" | "<+>" | "<~>" | "<%>" | "~" | "~*" | "!~" | "!~*" => bp::OTHER,
                 "+" | "-" => bp::ADD,
                 "*" | "/" | "%" => bp::MUL,
                 _ => return None,
@@ -2313,6 +2314,7 @@ impl<'a> Parser<'a> {
                     Tok::Op("?&") => BinOp::ExistsAll,
                     Tok::Op("#-") => BinOp::DeletePath,
                     Tok::Op("@@") => BinOp::Match,
+                    Tok::Op("@?") => BinOp::JsonpathExists,
                     Tok::Op("~") => BinOp::Regex,
                     Tok::Op("~*") => BinOp::RegexIc,
                     Tok::Op("!~") => BinOp::NotRegex,

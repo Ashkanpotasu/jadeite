@@ -434,6 +434,55 @@ class DriverTest {
     }
 
     @Test
+    void jsonpathTypeAndOperators() throws SQLException {
+        try (Connection c = open()) {
+            exec(c, "CREATE TABLE jp (id INT PRIMARY KEY, j JSONB, p JSONPATH)");
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO jp VALUES (?, ?::jsonb, ?::jsonpath)")) {
+                p.setInt(1, 1);
+                p.setString(2, "{\"a\": [1, 2, 3]}");
+                p.setString(3, "$.a[*] ? (@ > 1)");
+                p.executeUpdate();
+                p.setInt(1, 2);
+                p.setString(2, "{\"a\": 1}");
+                p.setString(3, "strict $.a");
+                p.executeUpdate();
+            }
+            try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT p, j @? p, j @@ '$.a == 2' FROM jp ORDER BY id")) {
+                ResultSetMetaData md = rs.getMetaData();
+                assertEquals(Types.OTHER, md.getColumnType(1));
+                assertEquals("jsonpath", md.getColumnTypeName(1));
+                assertEquals("java.lang.String", md.getColumnClassName(1));
+                assertTrue(rs.next());
+                assertEquals("$.a[*] ? (@ > 1)", rs.getString(1));
+                assertTrue(rs.getBoolean(2));
+                assertTrue(rs.getBoolean(3));
+                assertTrue(rs.next());
+                assertEquals("strict $.a", rs.getString(1));
+                assertTrue(rs.getBoolean(2));
+                assertFalse(rs.getBoolean(3));
+                assertFalse(rs.next());
+            }
+            try (Statement s = c.createStatement();
+                 ResultSet rs = s.executeQuery("SELECT jsonb_path_query_array(j, '$.a[*]') FROM jp WHERE id = 1")) {
+                assertTrue(rs.next());
+                assertEquals("[1, 2, 3]", rs.getString(1));
+            }
+            try (Statement s = c.createStatement();
+                 ResultSet rs = s.executeQuery("SELECT q FROM jsonb_path_query('{\"a\": [1, 2, 3]}', '$.a[*]') q ORDER BY q DESC")) {
+                assertTrue(rs.next());
+                assertEquals("3", rs.getString(1));
+                assertTrue(rs.next());
+                assertEquals("2", rs.getString(1));
+            }
+            try (ResultSet rs = c.getMetaData().getColumns(null, null, "jp", "p")) {
+                assertTrue(rs.next());
+                assertEquals("jsonpath", rs.getString("TYPE_NAME"));
+                assertEquals(Types.OTHER, rs.getInt("DATA_TYPE"));
+            }
+        }
+    }
+
+    @Test
     void sessionSettings() throws SQLException {
         try (Connection c = open(); Connection other = open()) {
             assertEquals("40", one(c, "SHOW hnsw.ef_search"));

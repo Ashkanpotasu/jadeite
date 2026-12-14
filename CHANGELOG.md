@@ -46,13 +46,14 @@ Focus: server hardening, SQL gaps, performance (in that order).
   indexes and foreign keys work with `DESC` key columns. GIN and HNSW give a clear `0A000` for these options.
 - **Index `INCLUDE` columns** (btree only): stored in the index entry, not in the key — uniqueness applies to the
   key columns only. `DatabaseMetaData.getIndexInfo` reports `ASC_OR_DESC` (`A`/`D`) per key column; `INCLUDE`
-  columns are not key columns and are not listed (as in pgjdbc). The Rust↔Java protocol is version 12.
+  columns are not key columns and are not listed (as in pgjdbc). The Rust↔Java protocol is version 13.
 - **Regular expression operators `~`, `~*`, `!~`, `!~*`** on text, with a from-scratch ARE engine matching
   PostgreSQL semantics: leftmost-longest match, greedy/lazy quantifiers, character classes with POSIX
   `[:alpha:]` classes, anchors, word boundaries (`\m`, `\M`, `\y`, `\Y`), escapes (`\d`, `\s`, `\w`, ...),
   backreferences `\1`–`\9`, lookahead `(?=...)`/`(?!...)`, embedded options `(?i)`, `(?n)`, `(?q)`, `(?x)`, `(?w)`
-  and the `***:` literal prefix. Invalid patterns give `2201B`. Lookbehind is unsupported (as in PostgreSQL).
-  The matcher is backtracking (not an NFA like Spencer's), so pathological patterns can be slow; results match.
+  and the `***:` literal prefix. Invalid patterns give `2201B`. Lookbehind `(?<=...)`/`(?<!...)` and `(?#comments)`
+  are supported (PostgreSQL 19). The matcher is backtracking (not an NFA like Spencer's), so pathological patterns
+  can be slow; results match.
 - **Regular expression functions**: `regexp_replace` (with `\1`–`\9`, `\&`, `\\` in the replacement and the `g`
   flag), `regexp_match`, `regexp_matches` and `regexp_split_to_table` (set-returning, in `FROM`, with
   `WITH ORDINALITY` and lateral references), `regexp_split_to_array`, plus the PostgreSQL 15 additions
@@ -62,6 +63,17 @@ Focus: server hardening, SQL gaps, performance (in that order).
   `SIMILAR TO` work via SQL:2003 regular expressions translated to AREs.
   Verified against PostgreSQL 19 in CI: lookbehind `(?<=...)`/`(?<!...)` and `(?#comments)` are supported,
   replacement escapes behave as in PostgreSQL (unknown escapes stay literal, missing groups expand to empty).
+- **SQL/JSON path (`jsonpath` type, file format 21)** with the `@?` and `@@` operators and the functions
+  `jsonb_path_exists`, `jsonb_path_match`, `jsonb_path_query_first`, `jsonb_path_query_array` and
+  `jsonb_path_query` (set-returning, in `FROM`). Paths support `lax`/`strict` modes, `$`/`@`, member and wildcard
+  accessors (`.key`, `.*`), array subscripts and ranges (`[0]`, `[1 to last]`, `[*]`), recursive descent `.**`,
+  filters `? (...)`, variables `$name`, `last`, arithmetic, comparisons, `&&`/`||`/`!`, `exists(...)`,
+  `is unknown`, `starts with`, `like_regex ... flag "i"` and the methods `.type()`, `.size()`, `.double()`,
+  `.floor()`, `.ceiling()`, `.abs()`, `.boolean()`, `.string()`, `.number()`, `.keyvalue()`. Predicates use
+  PostgreSQL's existence semantics with three-valued logic; `@@`/`jsonb_path_match` expect a single boolean result
+  (`22038` otherwise, or NULL with `silent`). `jsonpath` values are stored and printed in canonical form (keys
+  quoted only when needed). The Rust↔Java protocol is version 13. Not supported yet: `.**{n}` level bounds and the
+  datetime methods (`.datetime()`, `.date()`, ...).
 
 ## [0.4.0] – 2026-12-13
 

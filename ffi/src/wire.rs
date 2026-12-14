@@ -14,6 +14,7 @@
 //! 21 vector napis | 22 halfvec napis | 23 sparsevec napis (tekst jak w pgvector) | 24 bit napis (`0` i `1`)
 //! 25 array [typ elementu u8][ndims u8][ndims × (len u32, lower i32)][elementy jako wartości]
 //!          – od Rusta do Javy jeszcze tekst jak w PostgreSQL (napis)
+//! 26 jsonpath napis (kanoniczny tekst ścieżki)
 //! ```
 //! Typ kolumny: bajt rodzaju + parametry.
 //! ```text
@@ -22,7 +23,7 @@
 //! 11 timestamp [u8] | 12 timestamptz [u8] | 13 uuid | 14 json | 15 jsonb | 16 real | 17 char [n u32, 0 = bez limitu]
 //! 18 interval [u8 cyfry ułamka, 0xFF = bez][pola napis, np. "day to second", pusty = wszystkie]
 //! 19 tsvector | 20 tsquery | 21 vector [wymiar u32, 0 = bez] | 22 halfvec [u32] | 23 sparsevec [u32]
-//! 24 bit [długość u32, 0 = bez] | 25 bit varying [u32] | 26 array [typ elementu]
+//! 24 bit [długość u32, 0 = bez] | 25 bit varying [u32] | 26 array [typ elementu] | 27 jsonpath
 //! ```
 
 use jadeite::{
@@ -142,6 +143,10 @@ impl Out {
                 self.u8(15);
                 self.str(&j.to_string());
             }
+            Value::Jsonpath(p) => {
+                self.u8(26);
+                self.str(p);
+            }
             Value::Real(r) => {
                 self.u8(16);
                 self.0.extend_from_slice(&r.to_le_bytes());
@@ -244,6 +249,7 @@ impl Out {
             DataType::Uuid => self.u8(13),
             DataType::Json => self.u8(14),
             DataType::Jsonb => self.u8(15),
+            DataType::Jsonpath => self.u8(27),
             DataType::Real => self.u8(16),
             DataType::Char(n) => {
                 self.u8(17);
@@ -384,6 +390,7 @@ impl<'a> In<'a> {
             23 => Value::SparseVec(SparseVec::parse(self.str()?, None)?),
             24 => Value::Bit(BitString::parse(self.str()?)?),
             25 => self.read_array()?,
+            26 => Value::Jsonpath(self.str()?.to_string()),
             t => return Err(protocol(&format!("unknown value type {t}"))),
         })
     }
@@ -481,6 +488,7 @@ fn elem_kind(t: DataType) -> u8 {
         DataType::SparseVec(_) => 23,
         DataType::Bit(_) => 24,
         DataType::VarBit(_) => 25,
+        DataType::Jsonpath => 27,
         _ => 5,
     }
 }
@@ -513,6 +521,7 @@ fn elem_type(kind: u8) -> Result<DataType, Error> {
         23 => DataType::SparseVec(None),
         24 => DataType::Bit(None),
         25 => DataType::VarBit(None),
+        27 => DataType::Jsonpath,
         k => return Err(protocol(&format!("unknown array element type {k}"))),
     })
 }
@@ -537,6 +546,7 @@ fn value_matches(elem: DataType, v: &Value) -> bool {
             | (DataType::Uuid, Value::Uuid(_))
             | (DataType::Json, Value::Json(_))
             | (DataType::Jsonb, Value::Jsonb(_))
+            | (DataType::Jsonpath, Value::Jsonpath(_))
             | (DataType::Interval(..), Value::Interval(_))
             | (DataType::TsVector, Value::TsVector(_))
             | (DataType::TsQuery, Value::TsQuery(_))

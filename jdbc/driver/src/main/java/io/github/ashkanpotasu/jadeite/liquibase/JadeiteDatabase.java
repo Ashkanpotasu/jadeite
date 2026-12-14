@@ -40,7 +40,7 @@ public final class JadeiteDatabase extends AbstractPostgresDatabase {
         sequenceCurrentValueFunction = "currval('%s')";
         // typy, których Liquibase nie przerabia na „swoje” odpowiedniki
         unmodifiableDataTypes.addAll(java.util.List.of("bool", "int2", "int4", "int8", "float4", "float8", "bytea", "date",
-                "timestamptz", "timetz", "text", "uuid", "json", "jsonb", "bpchar"));
+                "timestamptz", "timetz", "text", "uuid", "json", "jsonb", "jsonpath", "bpchar"));
     }
 
     @Override

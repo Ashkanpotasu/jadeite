@@ -43,7 +43,7 @@ final class Wire {
     static final int BOOLEAN = 0, SMALLINT = 1, INTEGER = 2, BIGINT = 3, DOUBLE = 4, TEXT = 5, VARCHAR = 6, BYTEA = 7,
             NUMERIC = 8, DATE = 9, TIME = 10, TIMESTAMP = 11, TIMESTAMPTZ = 12, UUID_TYPE = 13, JSON = 14, JSONB = 15, REAL = 16,
             CHAR = 17, INTERVAL = 18, TSVECTOR = 19, TSQUERY = 20, VECTOR = 21, HALFVEC = 22, SPARSEVEC = 23, BIT = 24, VARBIT = 25,
-            ARRAY = 26;
+            ARRAY = 26, JSONPATH = 27;
 
     /** Kolumna wyniku. {@code length} – limit VARCHAR i CHAR, wymiar wektora, długość ciągu bitów (0 = brak), {@code precision}/{@code scale} – NUMERIC (-1 = brak), czasy: cyfry ułamka; dla {@code ARRAY} {@code element} opisuje typ elementów. */
     record Column(String name, int kind, int length, int precision, int scale, Column element) {
@@ -376,8 +376,8 @@ final class Wire {
                 case 3 -> b.getInt();
                 case 4 -> b.getLong();
                 case 5 -> b.getDouble();
-                // json, jsonb, tsvector, tsquery, wektory, bity: tekst jak getValue() w PGobject
-                case 6, 14, 15, 19, 20, 21, 22, 23, 24 -> readString();
+                // json, jsonb, jsonpath, tsvector, tsquery, wektory, bity: tekst jak getValue() w PGobject
+                case 6, 14, 15, 19, 20, 21, 22, 23, 24, 26 -> readString();
                 case 7 -> readBytes();
                 case 8 -> new BigDecimal(readString());
                 case 9 -> LocalDate.ofEpochDay(b.getInt());

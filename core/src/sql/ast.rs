@@ -97,6 +97,8 @@ pub enum BinOp {
     Match,
     TsAnd,
     Phrase,
+    /// `jsonb @? jsonpath` (czy ścieżka zwraca jakikolwiek element).
+    JsonpathExists,
     /// Wyrażenia regularne: `~`, `~*`, `!~`, `!~*`
     Regex,
     RegexIc,
@@ -143,6 +145,7 @@ impl BinOp {
             BinOp::ExistsAll => "?&",
             BinOp::DeletePath => "#-",
             BinOp::Match => "@@",
+            BinOp::JsonpathExists => "@?",
             BinOp::TsAnd => "&&",
             BinOp::Phrase => "<->",
             BinOp::Regex => "~",

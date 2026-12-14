@@ -16,7 +16,9 @@ supported); Jadeite never silently does something different.
   patterns like `(a*)*b` can be slow (results still match PostgreSQL).
   `to_char(interval, ...)` and the `SP` format suffix give `0A000`. Without a year in a `to_date`/`to_timestamp`
   pattern PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008`. `sqrt`, `exp`, `ln`, `log` and
-  `power` work on `double precision` but not on `numeric`.
+  `power` work on `double precision` but not on `numeric`. SQL/JSON path (`jsonpath`, `@?`, `@@`, `jsonb_path_*`)
+  works (0.5.0), but recursive descent has no level bounds (`.**{n}`) and the datetime methods (`.datetime()`,
+  `.date()`, `.time()`, `.timestamp()`, ...) are not implemented.
 - **Views:** no `TEMP` or `RECURSIVE` views, and the only `WITH (...)` option is `check_option`. `ALTER VIEW` supports
   only `RENAME`. Writing works through simple views only (no `INSTEAD OF` triggers or rules), and view columns
   have no defaults of their own. A column that a view uses in `JOIN ... USING` cannot be renamed yet (`0A000`).

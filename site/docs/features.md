@@ -29,7 +29,7 @@ cached per SQL text.
 
 `smallint`, `integer`, `bigint`, `numeric(p,s)`, `real`, `double precision`, `boolean`, `text`, `varchar(n)`,
 `char(n)`, `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, `interval` (with fields and precision, e.g.
-`interval day to second(3)`), `json`, `jsonb`, `tsvector`, `tsquery`, `vector(n)`, `halfvec(n)`, `sparsevec(n)`,
+`interval day to second(3)`), `json`, `jsonb`, `jsonpath`, `tsvector`, `tsquery`, `vector(n)`, `halfvec(n)`, `sparsevec(n)`,
 `bit(n)`, `bit varying(n)`, and arrays of any of them (0.3.0).
 
 ### Arrays
@@ -77,7 +77,7 @@ PostgreSQL functions with PostgreSQL result types and error codes:
   backreferences, lookahead and lookbehind, word boundaries, `(?#comments)`, embedded options
   `(?i)`/`(?n)`/`(?q)`/`(?x)`/`(?w)` and function flags `i`/`g`/`c`/`n`/`x`/`w`/`q` (PostgreSQL 19 semantics).
 - **Set-returning functions in `FROM`:** `generate_series`, `generate_subscripts`, `unnest`, `jsonb_array_elements`, `jsonb_each`,
-  `jsonb_object_keys`. They support `WITH ORDINALITY` and are implicitly lateral.
+  `jsonb_object_keys`, `jsonb_path_query`. They support `WITH ORDINALITY` and are implicitly lateral.
 
 ## JSON
 
@@ -88,6 +88,11 @@ functions:
 - **Functions:** `jsonb_set`, `jsonb_insert`, `jsonb_build_object`, `jsonb_strip_nulls`, `jsonb_pretty`, and more.
 - **Aggregates:** `jsonb_agg`, `jsonb_object_agg`.
 - **Indexes:** GIN with `jsonb_ops` (`@>`, `?`, `?|`, `?&`) or the smaller `jsonb_path_ops` (`@>` only).
+- **SQL/JSON path:** the `jsonpath` type, operators `@?` and `@@`, and functions `jsonb_path_exists`,
+  `jsonb_path_match`, `jsonb_path_query_first`, `jsonb_path_query_array`, `jsonb_path_query` (in `FROM`).
+  `lax`/`strict` modes, filters, variables, `last`, ranges, recursive descent `.**` and the item methods
+  (`.size()`, `.type()`, `.double()`, `.floor()`, `.ceiling()`, `.abs()`, `.boolean()`, `.string()`, `.number()`,
+  `.keyvalue()`).
 
 ```sql
 CREATE TABLE doc (id INT PRIMARY KEY, body JSONB);

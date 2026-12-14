@@ -1,0 +1,1541 @@
+//! Ścieżki SQL/JSON (`jsonpath`) jak w PostgreSQL: parser, ewaluator (tryby lax/strict) i druk kanoniczny.
+//!
+//! `$` korzeń, `@` bieżący element, `.klucz` / `."klucz"`, `.*`, `[n]`, `[a to b]`, `[*]`, `last`,
+//! `.**` (wszyscy potomkowie), `? (filtr)`, zmienne `$nazwa`, literały, arytmetyka, porównania,
+//! `&&`/`||`/`!`, `is unknown`, `starts with`, `like_regex`, metody `.type()`, `.size()`, `.double()`,
+//! `.floor()`, `.ceiling()`, `.abs()`, `.boolean()`, `.string()`, `.number()`, `.keyvalue()`, `exists(...)`.
+//!
+//! Tryb **lax** (domyślny): tablice rozwijane automatycznie, brakujące klucze i błędy typów dają pustą
+//! sekwencję. **strict**: błędy. Błędy tłumione przez `silent` w funkcjach `jsonb_path_*`.
+
+use super::json::{self, Jsonb, Kind, Tree};
+use super::numeric::Numeric;
+use super::types::Value;
+use crate::error::{Error, Result, sql_err};
+
+#[derive(Debug, Clone)]
+pub enum Expr {
+    Root,
+    Current,
+    Var(String),
+    Last,
+    Lit(Lit),
+    Member(Box<Expr>, String),
+    AnyMember(Box<Expr>),
+    Subscript(Box<Expr>, Box<Expr>),
+    Range(Box<Expr>, Box<Expr>, Box<Expr>),
+    AnySubscript(Box<Expr>),
+    Recursive(Box<Expr>),
+    Filter(Box<Expr>, Box<Expr>),
+    Unary(Un, Box<Expr>),
+    Binary(Bin, Box<Expr>, Box<Expr>),
+    Method(Box<Expr>, Method, Vec<Expr>),
+    Exists(Box<Expr>),
+    IsUnknown(Box<Expr>),
+    StartsWith(Box<Expr>, Box<Expr>),
+    LikeRegex(Box<Expr>, String, bool),
+    And(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
+    Not(Box<Expr>),
+}
+
+#[derive(Debug, Clone)]
+pub enum Lit {
+    Num(Numeric),
+    Str(String),
+    Bool(bool),
+    Null,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Un {
+    Plus,
+    Minus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Bin {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Method {
+    Type,
+    Size,
+    Double,
+    Floor,
+    Ceiling,
+    Abs,
+    Boolean,
+    String,
+    Number,
+    KeyValue,
+}
+
+impl Method {
+    fn name(self) -> &'static str {
+        match self {
+            Method::Type => "type",
+            Method::Size => "size",
+            Method::Double => "double",
+            Method::Floor => "floor",
+            Method::Ceiling => "ceiling",
+            Method::Abs => "abs",
+            Method::Boolean => "boolean",
+            Method::String => "string",
+            Method::Number => "number",
+            Method::KeyValue => "keyvalue",
+        }
+    }
+}
+
+pub struct Path {
+    pub expr: Expr,
+    pub strict: bool,
+}
+
+fn syntax(msg: &str) -> Error {
+    sql_err("22P02", format!("invalid input syntax for type jsonpath: {msg}"))
+}
+
+fn runtime(msg: String) -> Error {
+    sql_err("22023", msg)
+}
+
+// ---------------------------------------------------------------- parser
+
+struct P {
+    chars: Vec<char>,
+    i: usize,
+}
+
+impl P {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.i).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while self.peek().is_some_and(|c| c.is_whitespace()) {
+            self.i += 1;
+        }
+    }
+
+    fn eat(&mut self, c: char) -> bool {
+        self.skip_ws();
+        if self.peek() == Some(c) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_str(&mut self, s: &str) -> bool {
+        self.skip_ws();
+        let cs: Vec<char> = s.chars().collect();
+        if self.chars[self.i..].starts_with(&cs) {
+            self.i += cs.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Słowo kluczowe z granicą słowa (`is` nie pasuje do `isunknown`).
+    fn eat_kw(&mut self, s: &str) -> bool {
+        self.skip_ws();
+        let cs: Vec<char> = s.chars().collect();
+        if self.chars[self.i..].starts_with(&cs)
+            && !self.chars.get(self.i + cs.len()).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+        {
+            self.i += cs.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Słowo kluczowe/identyfikator jak w PostgreSQL: `[A-Za-z_][A-Za-z0-9_$]*`.
+    fn word(&mut self) -> String {
+        self.skip_ws();
+        let start = self.i;
+        if self.peek().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+            self.i += 1;
+        }
+        while self.peek().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+            self.i += 1;
+        }
+        self.chars[start..self.i].iter().collect()
+    }
+
+    fn string(&mut self) -> Result<String> {
+        // cudzysłów już zdjęty przez wołającego albo tutaj
+        if !self.eat('"') {
+            return Err(syntax("expected string"));
+        }
+        let mut out = String::new();
+        loop {
+            match self.peek() {
+                None => return Err(syntax("unterminated string")),
+                Some('"') => {
+                    self.i += 1;
+                    return Ok(out);
+                }
+                Some('\\') => {
+                    self.i += 1;
+                    match self.peek() {
+                        Some('"') => out.push('"'),
+                        Some('\\') => out.push('\\'),
+                        Some('/') => out.push('/'),
+                        Some('b') => out.push('\u{8}'),
+                        Some('f') => out.push('\u{c}'),
+                        Some('n') => out.push('\n'),
+                        Some('r') => out.push('\r'),
+                        Some('t') => out.push('\t'),
+                        Some('u') => {
+                            let mut v = 0u32;
+                            for _ in 0..4 {
+                                self.i += 1;
+                                let d = self.peek().and_then(|c| c.to_digit(16)).ok_or_else(|| syntax("invalid \\u escape"))?;
+                                v = v * 16 + d;
+                            }
+                            out.push(char::from_u32(v).ok_or_else(|| syntax("invalid \\u escape"))?);
+                        }
+                        _ => return Err(syntax("invalid escape")),
+                    }
+                    self.i += 1;
+                }
+                Some(c) => {
+                    out.push(c);
+                    self.i += 1;
+                }
+            }
+        }
+    }
+
+    fn number(&mut self) -> Result<Lit> {
+        let start = self.i;
+        if self.peek() == Some('-') {
+            self.i += 1;
+        }
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.i += 1;
+        }
+        if self.peek() == Some('.') {
+            self.i += 1;
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.i += 1;
+            }
+        }
+        if matches!(self.peek(), Some('e') | Some('E')) {
+            self.i += 1;
+            if matches!(self.peek(), Some('+') | Some('-')) {
+                self.i += 1;
+            }
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.i += 1;
+            }
+        }
+        let text: String = self.chars[start..self.i].iter().collect();
+        text.parse::<Numeric>().map(Lit::Num).map_err(|_| syntax("invalid number"))
+    }
+
+    fn expr(&mut self) -> Result<Expr> {
+        self.or()
+    }
+
+    fn or(&mut self) -> Result<Expr> {
+        let mut left = self.and()?;
+        while self.eat_str("||") {
+            left = Expr::Or(Box::new(left), Box::new(self.and()?));
+        }
+        Ok(left)
+    }
+
+    fn and(&mut self) -> Result<Expr> {
+        let mut left = self.not()?;
+        while self.eat_str("&&") {
+            left = Expr::And(Box::new(left), Box::new(self.not()?));
+        }
+        Ok(left)
+    }
+
+    /// `!` wiąże słabiej niż porównania, mocniej niż `&&` (jak w PostgreSQL: `!@ > 1` = `!(@ > 1)`).
+    fn not(&mut self) -> Result<Expr> {
+        self.skip_ws();
+        if self.peek() == Some('!') && self.chars.get(self.i + 1) != Some(&'=') {
+            self.i += 1;
+            return Ok(Expr::Not(Box::new(self.not()?)));
+        }
+        self.cmp()
+    }
+
+    fn cmp(&mut self) -> Result<Expr> {
+        let mut left = self.additive()?;
+        loop {
+            self.skip_ws();
+            let op = if self.eat_str("==") {
+                Bin::Eq
+            } else if self.eat_str("!=") {
+                Bin::Ne
+            } else if self.eat_str("<=") {
+                Bin::Le
+            } else if self.eat_str(">=") {
+                Bin::Ge
+            } else if self.eat_str("<") {
+                Bin::Lt
+            } else if self.eat_str(">") {
+                Bin::Gt
+            } else {
+                if self.eat_kw("is") {
+                    let w = self.word();
+                    if w != "unknown" {
+                        return Err(syntax("expected unknown"));
+                    }
+                    return Ok(Expr::IsUnknown(Box::new(left)));
+                }
+                if self.eat_kw("starts") {
+                    let w = self.word();
+                    if w != "with" {
+                        return Err(syntax("expected with"));
+                    }
+                    return Ok(Expr::StartsWith(Box::new(left), Box::new(self.additive()?)));
+                }
+                if self.eat_kw("like_regex") {
+                    let pattern = self.string()?;
+                    let mut ci = false;
+                    if self.eat_kw("flag") {
+                        let f = self.string()?;
+                        if f != "i" {
+                            return Err(syntax("only the \"i\" flag is supported"));
+                        }
+                        ci = true;
+                    }
+                    return Ok(Expr::LikeRegex(Box::new(left), pattern, ci));
+                }
+                return Ok(left);
+            };
+            left = Expr::Binary(op, Box::new(left), Box::new(self.additive()?));
+        }
+    }
+
+    fn additive(&mut self) -> Result<Expr> {
+        let mut left = self.multiplicative()?;
+        loop {
+            self.skip_ws();
+            // nie mylić '-' z operatorem, gdy dalej idzie postfix
+            let op = match self.peek() {
+                Some('+') => Bin::Add,
+                Some('-') => Bin::Sub,
+                _ => break,
+            };
+            self.i += 1;
+            left = Expr::Binary(op, Box::new(left), Box::new(self.multiplicative()?));
+        }
+        Ok(left)
+    }
+
+    fn multiplicative(&mut self) -> Result<Expr> {
+        let mut left = self.unary()?;
+        loop {
+            self.skip_ws();
+            let op = match self.peek() {
+                Some('*') => Bin::Mul,
+                Some('/') => Bin::Div,
+                Some('%') => Bin::Mod,
+                _ => break,
+            };
+            self.i += 1;
+            left = Expr::Binary(op, Box::new(left), Box::new(self.unary()?));
+        }
+        Ok(left)
+    }
+
+    fn unary(&mut self) -> Result<Expr> {
+        self.skip_ws();
+        match self.peek() {
+            Some('+') => {
+                self.i += 1;
+                Ok(Expr::Unary(Un::Plus, Box::new(self.unary()?)))
+            }
+            Some('-') => {
+                self.i += 1;
+                Ok(Expr::Unary(Un::Minus, Box::new(self.unary()?)))
+            }
+            _ => self.postfix(),
+        }
+    }
+
+    fn postfix(&mut self) -> Result<Expr> {
+        let mut e = self.primary()?;
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some('.') => {
+                    self.i += 1;
+                    if self.eat('*') {
+                        if self.eat('*') {
+                            e = Expr::Recursive(Box::new(e));
+                        } else {
+                            e = Expr::AnyMember(Box::new(e));
+                        }
+                        continue;
+                    }
+                    self.skip_ws();
+                    let key = if self.peek() == Some('"') {
+                        self.string()?
+                    } else {
+                        let w = self.word();
+                        if w.is_empty() {
+                            return Err(syntax("expected key"));
+                        }
+                        if is_reserved(&w) {
+                            return Err(syntax(&format!("unexpected word {w}")));
+                        }
+                        w
+                    };
+                    // metoda, gdy po nazwie idzie '('
+                    if self.eat('(') {
+                        let m = match key.as_str() {
+                            "type" => Method::Type,
+                            "size" => Method::Size,
+                            "double" => Method::Double,
+                            "floor" => Method::Floor,
+                            "ceiling" => Method::Ceiling,
+                            "abs" => Method::Abs,
+                            "boolean" => Method::Boolean,
+                            "string" => Method::String,
+                            "number" => Method::Number,
+                            "keyvalue" => Method::KeyValue,
+                            _ => return Err(syntax(&format!("unknown method {key}"))),
+                        };
+                        let mut args = Vec::new();
+                        if !self.eat(')') {
+                            loop {
+                                args.push(self.expr()?);
+                                if self.eat(')') {
+                                    break;
+                                }
+                                if !self.eat(',') {
+                                    return Err(syntax("expected , or )"));
+                                }
+                            }
+                        }
+                        e = Expr::Method(Box::new(e), m, args);
+                    } else {
+                        e = Expr::Member(Box::new(e), key);
+                    }
+                }
+                Some('[') => {
+                    self.i += 1;
+                    if self.eat('*') {
+                        if !self.eat(']') {
+                            return Err(syntax("expected ]"));
+                        }
+                        e = Expr::AnySubscript(Box::new(e));
+                        continue;
+                    }
+                    let lo = self.expr()?;
+                    if self.eat_kw("to") {
+                        let hi = self.expr()?;
+                        if !self.eat(']') {
+                            return Err(syntax("expected ]"));
+                        }
+                        e = Expr::Range(Box::new(e), Box::new(lo), Box::new(hi));
+                    } else {
+                        if !self.eat(']') {
+                            return Err(syntax("expected ]"));
+                        }
+                        e = Expr::Subscript(Box::new(e), Box::new(lo));
+                    }
+                }
+                Some('?') => {
+                    self.i += 1;
+                    if !self.eat('(') {
+                        return Err(syntax("expected ( after ?"));
+                    }
+                    let pred = self.expr()?;
+                    if !self.eat(')') {
+                        return Err(syntax("expected )"));
+                    }
+                    e = Expr::Filter(Box::new(e), Box::new(pred));
+                }
+                _ => break,
+            }
+        }
+        Ok(e)
+    }
+
+    fn primary(&mut self) -> Result<Expr> {
+        self.skip_ws();
+        match self.peek() {
+            Some('$') => {
+                self.i += 1;
+                if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    return Err(syntax("unexpected digit after $"));
+                }
+                let start = self.i;
+                while self.peek().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+                    self.i += 1;
+                }
+                if self.i == start {
+                    Ok(Expr::Root)
+                } else {
+                    Ok(Expr::Var(self.chars[start..self.i].iter().collect()))
+                }
+            }
+            Some('@') => {
+                self.i += 1;
+                Ok(Expr::Current)
+            }
+            Some('(') => {
+                self.i += 1;
+                let e = self.expr()?;
+                if !self.eat(')') {
+                    return Err(syntax("expected )"));
+                }
+                Ok(e)
+            }
+            Some('"') => Ok(Expr::Lit(Lit::Str(self.string()?))),
+            Some(c) if c.is_ascii_digit() || c == '-' => Ok(Expr::Lit(self.number()?)),
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                let w = self.word();
+                match w.as_str() {
+                    "true" => Ok(Expr::Lit(Lit::Bool(true))),
+                    "false" => Ok(Expr::Lit(Lit::Bool(false))),
+                    "null" => Ok(Expr::Lit(Lit::Null)),
+                    "last" => Ok(Expr::Last),
+                    "exists" => {
+                        if !self.eat('(') {
+                            return Err(syntax("expected ( after exists"));
+                        }
+                        let e = self.expr()?;
+                        if !self.eat(')') {
+                            return Err(syntax("expected )"));
+                        }
+                        Ok(Expr::Exists(Box::new(e)))
+                    }
+                    _ => Err(syntax(&format!("unexpected word {w}"))),
+                }
+            }
+            _ => Err(syntax("unexpected character")),
+        }
+    }
+}
+
+pub fn parse(text: &str) -> Result<Path> {
+    let mut p = P { chars: text.chars().collect(), i: 0 };
+    let mut strict = false;
+    p.skip_ws();
+    let start = p.i;
+    let w = p.word();
+    match w.as_str() {
+        "strict" => strict = true,
+        "lax" => {}
+        _ => p.i = start,
+    }
+    let expr = p.expr()?;
+    p.skip_ws();
+    if p.i != p.chars.len() {
+        return Err(syntax("trailing characters"));
+    }
+    Ok(Path { expr, strict })
+}
+
+// ---------------------------------------------------------------- druk kanoniczny
+
+fn quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if c < '\u{20}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Słowa zastrzeżone jsonpath (nie mogą być kluczem bez cudzysłowów).
+fn is_reserved(w: &str) -> bool {
+    matches!(
+        w,
+        "strict" | "lax" | "last" | "exists" | "starts" | "like_regex" | "flag" | "is" | "unknown" | "to" | "true" | "false" | "null"
+    )
+}
+
+/// Klucz jak w `jsonpath_out`: bez cudzysłowów, gdy jest prostym identyfikatorem.
+fn key_out(k: &str) -> String {
+    let plain = k.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        && !is_reserved(k);
+    if plain { k.to_string() } else { quote(k) }
+}
+
+/// Pierwszeństwo jak w gramatyce PostgreSQL: OR < AND < ! < porównania < `+ -` < `* / %` < jednoargumentowe `±`.
+fn prec(e: &Expr) -> u8 {
+    match e {
+        Expr::Or(..) => 1,
+        Expr::And(..) => 2,
+        Expr::Not(..) => 3,
+        Expr::Binary(op, ..) => match op {
+            Bin::Add | Bin::Sub => 5,
+            Bin::Mul | Bin::Div | Bin::Mod => 6,
+            _ => 4,
+        },
+        Expr::IsUnknown(..) | Expr::StartsWith(..) | Expr::LikeRegex(..) => 4,
+        Expr::Unary(..) => 7,
+        _ => 8,
+    }
+}
+
+fn print(e: &Expr, out: &mut String) {
+    print_at(e, out, 0);
+}
+
+fn print_at(e: &Expr, out: &mut String, min: u8) {
+    let wrap = prec(e) < min;
+    if wrap {
+        out.push('(');
+    }
+    print_inner(e, out);
+    if wrap {
+        out.push(')');
+    }
+}
+
+fn print_inner(e: &Expr, out: &mut String) {
+    match e {
+        Expr::Root => out.push('$'),
+        Expr::Current => out.push('@'),
+        Expr::Var(v) => {
+            out.push('$');
+            out.push_str(v);
+        }
+        Expr::Last => out.push_str("last"),
+        Expr::Lit(Lit::Num(n)) => out.push_str(&n.to_string()),
+        Expr::Lit(Lit::Str(s)) => out.push_str(&quote(s)),
+        Expr::Lit(Lit::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
+        Expr::Lit(Lit::Null) => out.push_str("null"),
+        Expr::Member(b, k) => {
+            print_at(b, out, 8);
+            out.push('.');
+            out.push_str(&key_out(k));
+        }
+        Expr::AnyMember(b) => {
+            print_at(b, out, 8);
+            out.push_str(".*");
+        }
+        Expr::Subscript(b, i) => {
+            print_at(b, out, 8);
+            out.push('[');
+            print(i, out);
+            out.push(']');
+        }
+        Expr::Range(b, lo, hi) => {
+            print_at(b, out, 8);
+            out.push('[');
+            print(lo, out);
+            out.push_str(" to ");
+            print(hi, out);
+            out.push(']');
+        }
+        Expr::AnySubscript(b) => {
+            print_at(b, out, 8);
+            out.push_str("[*]");
+        }
+        Expr::Recursive(b) => {
+            print_at(b, out, 8);
+            out.push_str(".**");
+        }
+        Expr::Filter(b, p) => {
+            print_at(b, out, 8);
+            out.push_str(" ? (");
+            print(p, out);
+            out.push(')');
+        }
+        Expr::Unary(Un::Plus, e) => {
+            out.push('+');
+            print_at(e, out, 7);
+        }
+        Expr::Unary(Un::Minus, e) => {
+            out.push('-');
+            print_at(e, out, 7);
+        }
+        Expr::Binary(op, a, b) => {
+            let p = prec(e);
+            print_at(a, out, p);
+            out.push(' ');
+            out.push_str(match op {
+                Bin::Add => "+",
+                Bin::Sub => "-",
+                Bin::Mul => "*",
+                Bin::Div => "/",
+                Bin::Mod => "%",
+                Bin::Eq => "==",
+                Bin::Ne => "!=",
+                Bin::Lt => "<",
+                Bin::Le => "<=",
+                Bin::Gt => ">",
+                Bin::Ge => ">=",
+            });
+            out.push(' ');
+            print_at(b, out, p + 1);
+        }
+        Expr::Method(b, m, args) => {
+            print_at(b, out, 8);
+            out.push('.');
+            out.push_str(m.name());
+            out.push('(');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                print(a, out);
+            }
+            out.push(')');
+        }
+        Expr::Exists(e) => {
+            out.push_str("exists (");
+            print(e, out);
+            out.push(')');
+        }
+        Expr::IsUnknown(e) => {
+            print_at(e, out, 4);
+            out.push_str(" is unknown");
+        }
+        Expr::StartsWith(a, b) => {
+            print_at(a, out, 4);
+            out.push_str(" starts with ");
+            print_at(b, out, 5);
+        }
+        Expr::LikeRegex(a, p, ci) => {
+            print_at(a, out, 4);
+            out.push_str(" like_regex ");
+            out.push_str(&quote(p));
+            if *ci {
+                out.push_str(" flag \"i\"");
+            }
+        }
+        Expr::And(a, b) => {
+            print_at(a, out, 2);
+            out.push_str(" && ");
+            print_at(b, out, 3);
+        }
+        Expr::Or(a, b) => {
+            print_at(a, out, 1);
+            out.push_str(" || ");
+            print_at(b, out, 2);
+        }
+        Expr::Not(e) => {
+            out.push('!');
+            print_at(e, out, 3);
+        }
+    }
+}
+
+pub fn to_string(path: &Path) -> String {
+    let mut out = String::new();
+    if path.strict {
+        out.push_str("strict ");
+    }
+    print(&path.expr, &mut out);
+    out
+}
+
+// ---------------------------------------------------------------- ewaluator
+
+pub struct Ctx<'a> {
+    pub root: Jsonb,
+    pub vars: Option<&'a Jsonb>,
+    pub strict: bool,
+    pub silent: bool,
+    last: Option<i64>,
+}
+
+impl Ctx<'_> {
+    fn err(&self, msg: String) -> Error {
+        runtime(msg)
+    }
+}
+
+type Seq = Vec<Value>;
+
+fn as_jsonb(v: &Value) -> Option<Jsonb> {
+    match v {
+        Value::Jsonb(j) => Some(j.clone()),
+        Value::Boolean(b) => Some(Jsonb::parse(if *b { "true" } else { "false" }).unwrap()),
+        Value::Null => Some(Jsonb::parse("null").unwrap()),
+        _ => None,
+    }
+}
+
+fn num(v: &Value) -> Option<Numeric> {
+    match v {
+        Value::Jsonb(j) => match j.root().kind() {
+            Kind::Number(b) => Some(json::number(b)),
+            _ => None,
+        },
+        Value::Numeric(n) => Some(n.clone()),
+        Value::Integer(n) => Some(Numeric::from(*n as i64)),
+        Value::BigInt(n) => Some(Numeric::from(*n)),
+        Value::SmallInt(n) => Some(Numeric::from(*n as i64)),
+        Value::Double(d) => Numeric::from_f64(*d).ok(),
+        Value::Real(r) => Numeric::from_f32(*r).ok(),
+        _ => None,
+    }
+}
+
+/// Wartość tekstowa elementu (string bez cudzysłowu; skalary jak w PostgreSQL).
+fn text_of(v: &Value) -> Option<String> {
+    match v {
+        Value::Jsonb(j) => match j.root().kind() {
+            Kind::String(_) => j.root().as_text(),
+            _ => None,
+        },
+        Value::Text(s) | Value::Char(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn descendants(j: Jsonb, out: &mut Seq) {
+    out.push(Value::Jsonb(j.clone()));
+    match j.root().kind() {
+        Kind::Object(o) => {
+            for i in 0..o.n {
+                descendants(o.value(i).to_jsonb(), out);
+            }
+        }
+        Kind::Array(a) => {
+            for i in 0..a.n {
+                descendants(a.get(i).to_jsonb(), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Wynik wykonania jak w PostgreSQL: zebrane elementy i flaga błędu tłumionego
+/// (`silent`). Gdy `silent = false`, błąd jest zgłaszany (`Err`).
+pub struct Outcome {
+    pub items: Seq,
+    pub error: bool,
+}
+
+pub fn run(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool) -> Result<Outcome> {
+    let ctx = Ctx { root, vars, strict: path.strict, silent, last: None };
+    let mut items = Vec::new();
+    match eval_expr(&path.expr, &[Value::Jsonb(ctx.root.clone())], &ctx, &mut items) {
+        Ok(()) => Ok(Outcome { items, error: false }),
+        Err(e) if !silent => Err(e),
+        // PostgreSQL zbiera elementy znalezione przed błędem i kontynuuje z częściowym wynikiem
+        Err(_) => Ok(Outcome { items, error: true }),
+    }
+}
+
+pub fn eval(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool) -> Result<Seq> {
+    Ok(run(path, root, vars, silent)?.items)
+}
+
+/// Element wyniku jako `jsonb` (boolean → `true`/`false`).
+pub fn item_jsonb(v: Value) -> Jsonb {
+    match v {
+        Value::Jsonb(j) => j,
+        Value::Boolean(b) => Jsonb::parse(if b { "true" } else { "false" }).unwrap(),
+        Value::Null => Jsonb::parse("null").unwrap(),
+        v => Jsonb::parse(&v.to_string()).unwrap_or_else(|_| Jsonb::parse("null").unwrap()),
+    }
+}
+
+/// `@?` / `jsonb_path_exists`: czy ścieżka zwraca jakikolwiek element. Błąd tłumiony przed
+/// pierwszym elementem daje NULL (jak `jsonb_path_exists_internal`); `None` = NULL.
+pub fn path_exists(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool) -> Result<Option<bool>> {
+    let o = run(path, root, vars, silent)?;
+    if o.error && (path.strict || o.items.is_empty()) {
+        return Ok(None);
+    }
+    Ok(Some(!o.items.is_empty()))
+}
+
+/// `@@` / `jsonb_path_match`: pojedynczy boolean → wynik; pojedynczy `null` → NULL; w przeciwnym
+/// razie błąd `22038` (albo NULL przy `silent`). `None` = NULL.
+pub fn path_match(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool) -> Result<Option<bool>> {
+    let o = run(path, root, vars, silent)?;
+    if let [v] = o.items.as_slice() {
+        match v {
+            Value::Boolean(b) => return Ok(Some(*b)),
+            Value::Jsonb(j) => match j.root().kind() {
+                Kind::Bool(b) => return Ok(Some(b)),
+                Kind::Null => return Ok(None),
+                _ => {}
+            },
+            Value::Null => return Ok(None),
+            _ => {}
+        }
+    }
+    if !silent {
+        return Err(sql_err("22038", "single boolean result is expected"));
+    }
+    Ok(None)
+}
+
+pub fn path_first(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool) -> Result<Option<Jsonb>> {
+    Ok(run(path, root, vars, silent)?.items.into_iter().next().map(item_jsonb))
+}
+
+pub fn path_array(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool) -> Result<Jsonb> {
+    let items: Vec<Tree> = run(path, root, vars, silent)?.items.into_iter().map(|v| item_jsonb(v).root().to_tree()).collect();
+    Ok(Tree::Array(items).encode())
+}
+
+/// `vars` musi być obiektem (jak w PostgreSQL).
+pub fn check_vars(vars: Option<&Jsonb>) -> Result<()> {
+    if let Some(j) = vars
+        && !matches!(j.root().kind(), Kind::Object(_))
+    {
+        return Err(sql_err("22023", "\"vars\" argument must be an object"));
+    }
+    Ok(())
+}
+
+fn one(seq: Seq, ctx: &Ctx) -> Result<Value> {
+    match seq.len() {
+        1 => Ok(seq.into_iter().next().unwrap()),
+        0 => Err(ctx.err("no SQL/JSON item".into())),
+        _ => Err(ctx.err("more than one SQL/JSON item".into())),
+    }
+}
+
+/// Trójwartościowy wynik predykatu (jak `JsonPathBool`: false/true/unknown).
+#[derive(Clone, Copy, PartialEq)]
+enum B3 {
+    F,
+    T,
+    U,
+}
+
+fn jsonb_num(n: Numeric) -> Value {
+    Value::Jsonb(Jsonb::parse(&n.to_string()).unwrap())
+}
+
+fn push_bool(out: &mut Seq, b: B3) {
+    out.push(match b {
+        B3::T => Value::Boolean(true),
+        B3::F => Value::Boolean(false),
+        B3::U => Value::Jsonb(Jsonb::parse("null").unwrap()),
+    });
+}
+
+fn eval_expr(e: &Expr, cur: &[Value], ctx: &Ctx, out: &mut Seq) -> Result<()> {
+    // predykaty dają pojedynczy element boolean/null (jak `appendBoolResult`)
+    match e {
+        Expr::And(..) | Expr::Or(..) | Expr::Not(..) | Expr::IsUnknown(..) | Expr::Exists(..) | Expr::StartsWith(..) | Expr::LikeRegex(..) => {
+            push_bool(out, eval_bool(e, cur, ctx));
+            return Ok(());
+        }
+        Expr::Binary(Bin::Eq | Bin::Ne | Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge, ..) => {
+            push_bool(out, eval_bool(e, cur, ctx));
+            return Ok(());
+        }
+        _ => {}
+    }
+    match e {
+        Expr::Root => out.push(Value::Jsonb(ctx.root.clone())),
+        Expr::Current => out.extend(cur.iter().cloned()),
+        Expr::Last => match ctx.last {
+            Some(n) => out.push(jsonb_num(Numeric::from(n))),
+            None => return Err(ctx.err("evaluating jsonpath LAST outside of array subscript".into())),
+        },
+        Expr::Var(name) => {
+            let vars = ctx.vars.ok_or_else(|| missing_var(name))?;
+            match vars.root().field(name) {
+                Some(n) => out.push(Value::Jsonb(n.to_jsonb())),
+                None => return Err(missing_var(name)),
+            }
+        }
+        Expr::Lit(l) => out.push(match l {
+            Lit::Num(n) => jsonb_num(n.clone()),
+            Lit::Str(s) => Value::Jsonb(Tree::String(s.clone()).encode()),
+            Lit::Bool(b) => Value::Boolean(*b),
+            Lit::Null => Value::Jsonb(Jsonb::parse("null").unwrap()),
+        }),
+        Expr::Member(b, key) => {
+            let mut base = Vec::new();
+            eval_expr(b, cur, ctx, &mut base)?;
+            for v in base {
+                member(&v, key, ctx, out)?;
+            }
+        }
+        Expr::AnyMember(b) => {
+            let mut base = Vec::new();
+            eval_expr(b, cur, ctx, &mut base)?;
+            for v in base {
+                any_member(&v, ctx, out)?;
+            }
+        }
+        Expr::Subscript(b, idx) => {
+            let mut base = Vec::new();
+            eval_expr(b, cur, ctx, &mut base)?;
+            for v in base {
+                subscript(&v, idx, ctx, out)?;
+            }
+        }
+        Expr::Range(b, lo, hi) => {
+            let mut base = Vec::new();
+            eval_expr(b, cur, ctx, &mut base)?;
+            for v in base {
+                range(&v, lo, hi, ctx, out)?;
+            }
+        }
+        Expr::AnySubscript(b) => {
+            let mut base = Vec::new();
+            eval_expr(b, cur, ctx, &mut base)?;
+            for v in base {
+                any_subscript(&v, ctx, out)?;
+            }
+        }
+        Expr::Recursive(b) => {
+            let mut base = Vec::new();
+            eval_expr(b, cur, ctx, &mut base)?;
+            for v in base {
+                if let Some(j) = as_jsonb(&v) {
+                    descendants(j, out);
+                } else if ctx.strict {
+                    return Err(ctx.err("recursive descent requires jsonb".into()));
+                }
+            }
+        }
+        Expr::Filter(b, pred) => {
+            let mut base = Vec::new();
+            eval_expr(b, cur, ctx, &mut base)?;
+            for v in base {
+                // lax: filtr na tablicy rozwija ją i filtruje elementy
+                if !ctx.strict
+                    && let Value::Jsonb(j) = &v
+                    && let Kind::Array(a) = j.root().kind()
+                {
+                    for i in 0..a.n {
+                        let el = Value::Jsonb(a.get(i).to_jsonb());
+                        if eval_bool(pred, std::slice::from_ref(&el), ctx) == B3::T {
+                            out.push(el);
+                        }
+                    }
+                    continue;
+                }
+                if eval_bool(pred, std::slice::from_ref(&v), ctx) == B3::T {
+                    out.push(v);
+                }
+            }
+        }
+        Expr::Unary(op, e) => {
+            let mut seq = Vec::new();
+            operand_into(e, cur, ctx, true, &mut seq)?;
+            let name = if *op == Un::Minus { "-" } else { "+" };
+            for v in seq {
+                let n = num(&v).ok_or_else(|| sql_err("22036", format!("operand of unary jsonpath operator {name} is not a numeric value")))?;
+                out.push(jsonb_num(if *op == Un::Minus { n.neg() } else { n }));
+            }
+        }
+        Expr::Binary(op, a, b) => {
+            let mut lseq = Vec::new();
+            operand_into(a, cur, ctx, true, &mut lseq)?;
+            let mut rseq = Vec::new();
+            operand_into(b, cur, ctx, true, &mut rseq)?;
+            let x = single_numeric(&lseq, "left", *op)?;
+            let y = single_numeric(&rseq, "right", *op)?;
+            out.push(jsonb_num(arith(*op, &x, &y)?));
+        }
+        Expr::Method(b, m, args) => {
+            let mut base = Vec::new();
+            eval_expr(b, cur, ctx, &mut base)?;
+            for v in base {
+                method(&v, *m, args, cur, ctx, out)?;
+            }
+        }
+        _ => unreachable!("predicates handled above"),
+    }
+    Ok(())
+}
+
+fn missing_var(name: &str) -> Error {
+    sql_err("42704", format!("could not find jsonpath variable \"{name}\""))
+}
+
+/// Operand z rozwijaniem tablic w lax (jak `executeItemOptUnwrapResult`).
+fn operand_into(e: &Expr, cur: &[Value], ctx: &Ctx, unwrap: bool, out: &mut Seq) -> Result<()> {
+    let mut seq = Vec::new();
+    eval_expr(e, cur, ctx, &mut seq)?;
+    if unwrap && !ctx.strict {
+        for v in seq {
+            if let Value::Jsonb(j) = &v
+                && let Kind::Array(a) = j.root().kind()
+            {
+                for i in 0..a.n {
+                    out.push(Value::Jsonb(a.get(i).to_jsonb()));
+                }
+            } else {
+                out.push(v);
+            }
+        }
+    } else {
+        out.extend(seq);
+    }
+    Ok(())
+}
+
+fn single_numeric(seq: &[Value], side: &str, op: Bin) -> Result<Numeric> {
+    let name = arith_name(op);
+    if seq.len() != 1 {
+        return Err(sql_err("22038", format!("{side} operand of jsonpath operator {name} is not a single numeric value")));
+    }
+    num(&seq[0]).ok_or_else(|| sql_err("22038", format!("{side} operand of jsonpath operator {name} is not a single numeric value")))
+}
+
+fn arith_name(op: Bin) -> &'static str {
+    match op {
+        Bin::Add => "+",
+        Bin::Sub => "-",
+        Bin::Mul => "*",
+        Bin::Div => "/",
+        Bin::Mod => "%",
+        _ => "?",
+    }
+}
+
+fn arith(op: Bin, a: &Numeric, b: &Numeric) -> Result<Numeric> {
+    match op {
+        Bin::Add => a.add(b),
+        Bin::Sub => a.sub(b),
+        Bin::Mul => a.mul(b),
+        Bin::Div => a.div(b).ok_or_else(|| sql_err("22012", "division by zero"))?,
+        Bin::Mod => a.rem(b).ok_or_else(|| sql_err("22012", "division by zero"))?,
+        _ => unreachable!(),
+    }
+}
+
+/// Predykaty: semantyka istnienia na parach elementów sekwencji (jak `executePredicate`).
+/// Błędy operandów są tłumione do `unknown` (jak `executeItemOptUnwrapResultNoThrow`).
+fn eval_bool(e: &Expr, cur: &[Value], ctx: &Ctx) -> B3 {
+    match e {
+        Expr::And(a, b) => {
+            let x = eval_bool(a, cur, ctx);
+            if x == B3::F {
+                return B3::F;
+            }
+            let y = eval_bool(b, cur, ctx);
+            if y == B3::T { x } else { y }
+        }
+        Expr::Or(a, b) => {
+            let x = eval_bool(a, cur, ctx);
+            if x == B3::T {
+                return B3::T;
+            }
+            let y = eval_bool(b, cur, ctx);
+            if y == B3::F { x } else { y }
+        }
+        Expr::Not(a) => match eval_bool(a, cur, ctx) {
+            B3::U => B3::U,
+            B3::T => B3::F,
+            B3::F => B3::T,
+        },
+        Expr::IsUnknown(a) => {
+            if eval_bool(a, cur, ctx) == B3::U { B3::T } else { B3::F }
+        }
+        Expr::Exists(a) => {
+            let mut seq = Vec::new();
+            if eval_expr(a, cur, ctx, &mut seq).is_err() {
+                B3::U
+            } else if seq.is_empty() {
+                B3::F
+            } else {
+                B3::T
+            }
+        }
+        Expr::Binary(op, a, b) => {
+            let op = *op;
+            predicate(cur, ctx, a, Some(b), true, &mut |l, r| cmp_pair(op, l, r.unwrap()))
+        }
+        Expr::StartsWith(a, b) => predicate(cur, ctx, a, Some(b), false, &mut |l, r| starts_pair(l, r.unwrap())),
+        Expr::LikeRegex(a, pattern, ci) => {
+            let re = match super::regex::compile(pattern, *ci) {
+                Ok(re) => re,
+                Err(_) => return B3::U,
+            };
+            predicate(cur, ctx, a, None, false, &mut |l, _| match text_of(l) {
+                Some(s) => if re.is_match(&s) { B3::T } else { B3::F },
+                None => B3::U,
+            })
+        }
+        _ => B3::U,
+    }
+}
+
+fn predicate(
+    cur: &[Value],
+    ctx: &Ctx,
+    left: &Expr,
+    right: Option<&Expr>,
+    unwrap_right: bool,
+    f: &mut dyn FnMut(&Value, Option<&Value>) -> B3,
+) -> B3 {
+    let mut lseq = Vec::new();
+    if operand_into(left, cur, ctx, true, &mut lseq).is_err() {
+        return B3::U;
+    }
+    let mut rseq = Vec::new();
+    if let Some(r) = right
+        && operand_into(r, cur, ctx, unwrap_right, &mut rseq).is_err()
+    {
+        return B3::U;
+    }
+    let strict_absence = ctx.strict && ctx.silent;
+    let mut found = false;
+    let mut error = false;
+    'outer: for l in &lseq {
+        if right.is_none() {
+            match f(l, None) {
+                B3::U => {
+                    error = true;
+                    if strict_absence {
+                        found = false;
+                        break 'outer;
+                    }
+                }
+                B3::T => {
+                    found = true;
+                    if !strict_absence {
+                        break 'outer;
+                    }
+                }
+                B3::F => {}
+            }
+            continue;
+        }
+        for r in &rseq {
+            match f(l, Some(r)) {
+                B3::U => {
+                    error = true;
+                    if strict_absence {
+                        found = false;
+                        break 'outer;
+                    }
+                }
+                B3::T => {
+                    found = true;
+                    if !strict_absence {
+                        break 'outer;
+                    }
+                }
+                B3::F => {}
+            }
+        }
+    }
+    if found {
+        B3::T
+    } else if error {
+        B3::U
+    } else {
+        B3::F
+    }
+}
+
+fn starts_pair(l: &Value, r: &Value) -> B3 {
+    match (text_of(l), text_of(r)) {
+        (Some(l), Some(r)) => if l.starts_with(&r) { B3::T } else { B3::F },
+        _ => B3::U,
+    }
+}
+
+/// Porównanie elementów SQL/JSON (jak `compareItems`); nieporównywalne → `unknown`.
+fn cmp_pair(op: Bin, x: &Value, y: &Value) -> B3 {
+    use std::cmp::Ordering;
+    let jx = item_jsonb(x.clone());
+    let jy = item_jsonb(y.clone());
+    let ord = match (jx.root().kind(), jy.root().kind()) {
+        (Kind::Null, Kind::Null) => Some(Ordering::Equal),
+        (Kind::Null, _) | (_, Kind::Null) => return if op == Bin::Ne { B3::T } else { B3::F },
+        (Kind::Bool(a), Kind::Bool(b)) => Some(a.cmp(&b)),
+        (Kind::Number(a), Kind::Number(b)) => Some(json::number(a).cmp(&json::number(b))),
+        (Kind::String(a), Kind::String(b)) => Some(a.cmp(b)),
+        _ => return B3::U,
+    };
+    let res = match op {
+        Bin::Eq => ord == Some(Ordering::Equal),
+        Bin::Ne => ord != Some(Ordering::Equal),
+        Bin::Lt => ord == Some(Ordering::Less),
+        Bin::Le => matches!(ord, Some(Ordering::Less | Ordering::Equal)),
+        Bin::Gt => ord == Some(Ordering::Greater),
+        Bin::Ge => matches!(ord, Some(Ordering::Greater | Ordering::Equal)),
+        _ => unreachable!(),
+    };
+    if res { B3::T } else { B3::F }
+}
+
+/// Dostęp do klucza; lax rozwija tablice i pomija brakujące klucze/puste wyniki.
+fn member(v: &Value, key: &str, ctx: &Ctx, out: &mut Seq) -> Result<()> {
+    let Some(j) = as_jsonb(v) else {
+        if ctx.strict {
+            return Err(sql_err("2203A", "jsonpath member accessor can only be applied to an object"));
+        }
+        return Ok(());
+    };
+    match j.root().kind() {
+        Kind::Object(o) => match o.find(key) {
+            Some(n) => out.push(Value::Jsonb(n.to_jsonb())),
+            None => {
+                if ctx.strict {
+                    return Err(sql_err("2203A", format!("JSON object does not contain key \"{key}\"")));
+                }
+            }
+        },
+        Kind::Array(a) => {
+            if ctx.strict {
+                return Err(sql_err("2203A", "jsonpath member accessor can only be applied to an object"));
+            }
+            for i in 0..a.n {
+                member(&Value::Jsonb(a.get(i).to_jsonb()), key, ctx, out)?;
+            }
+        }
+        _ => {
+            if ctx.strict {
+                return Err(sql_err("2203A", "jsonpath member accessor can only be applied to an object"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn any_member(v: &Value, ctx: &Ctx, out: &mut Seq) -> Result<()> {
+    let Some(j) = as_jsonb(v) else {
+        if ctx.strict {
+            return Err(sql_err("2203C", "jsonpath wildcard member accessor can only be applied to an object"));
+        }
+        return Ok(());
+    };
+    match j.root().kind() {
+        Kind::Object(o) => {
+            for i in 0..o.n {
+                out.push(Value::Jsonb(o.value(i).to_jsonb()));
+            }
+        }
+        Kind::Array(a) => {
+            if ctx.strict {
+                return Err(sql_err("2203C", "jsonpath wildcard member accessor can only be applied to an object"));
+            }
+            for i in 0..a.n {
+                any_member(&Value::Jsonb(a.get(i).to_jsonb()), ctx, out)?;
+            }
+        }
+        _ => {
+            if ctx.strict {
+                return Err(sql_err("2203C", "jsonpath wildcard member accessor can only be applied to an object"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn index_of(idx: &Expr, cur: &[Value], len: i64, ctx: &Ctx) -> Result<i64> {
+    let sub = Ctx { root: ctx.root.clone(), vars: ctx.vars, strict: ctx.strict, silent: ctx.silent, last: Some(len - 1) };
+    let mut seq = Vec::new();
+    eval_expr(idx, cur, &sub, &mut seq)?;
+    let v = one(seq, &sub)?;
+    let n = num(&v).ok_or_else(|| sql_err("22033", "jsonpath array subscript is not a single numeric value"))?;
+    // PostgreSQL obcina część ułamkową (w stronę zera)
+    let t = if n.is_negative() { ceiling(n) } else { floor(n) };
+    t.to_i64().ok_or_else(|| sql_err("22033", "jsonpath array subscript is out of bounds"))
+}
+
+/// Elementy tablicy; w lax skalar jest traktowany jak tablica jednoelementowa (`jspAutoWrap`).
+fn array_elems(v: &Value, ctx: &Ctx, wildcard: bool) -> Result<Vec<Value>> {
+    if let Some(j) = as_jsonb(v)
+        && let Kind::Array(a) = j.root().kind()
+    {
+        return Ok((0..a.n).map(|i| Value::Jsonb(a.get(i).to_jsonb())).collect());
+    }
+    if ctx.strict {
+        let msg = if wildcard {
+            "jsonpath wildcard array accessor can only be applied to an array"
+        } else {
+            "jsonpath array accessor can only be applied to an array"
+        };
+        return Err(sql_err("22039", msg));
+    }
+    Ok(vec![v.clone()])
+}
+
+fn subscript(v: &Value, idx: &Expr, ctx: &Ctx, out: &mut Seq) -> Result<()> {
+    let elems = array_elems(v, ctx, false)?;
+    let size = elems.len() as i64;
+    let i = index_of(idx, std::slice::from_ref(v), size, ctx)?;
+    if i < 0 || i >= size {
+        if ctx.strict {
+            return Err(sql_err("22033", "jsonpath array subscript is out of bounds"));
+        }
+        return Ok(());
+    }
+    out.push(elems[i as usize].clone());
+    Ok(())
+}
+
+fn range(v: &Value, lo: &Expr, hi: &Expr, ctx: &Ctx, out: &mut Seq) -> Result<()> {
+    let elems = array_elems(v, ctx, false)?;
+    let size = elems.len() as i64;
+    let l = index_of(lo, std::slice::from_ref(v), size, ctx)?;
+    let h = index_of(hi, std::slice::from_ref(v), size, ctx)?;
+    if ctx.strict && (l < 0 || l > h || h >= size) {
+        return Err(sql_err("22033", "jsonpath array subscript is out of bounds"));
+    }
+    // lax: zakres jest przycinany do granic tablicy
+    let l = l.max(0);
+    let h = h.min(size - 1);
+    for i in l..=h {
+        out.push(elems[i as usize].clone());
+    }
+    Ok(())
+}
+
+fn any_subscript(v: &Value, ctx: &Ctx, out: &mut Seq) -> Result<()> {
+    out.extend(array_elems(v, ctx, true)?);
+    Ok(())
+}
+
+fn method(v: &Value, m: Method, args: &[Expr], cur: &[Value], ctx: &Ctx, out: &mut Seq) -> Result<()> {
+    let j = as_jsonb(v);
+    match m {
+        Method::Type => {
+            let name = match j {
+                Some(j) => j.root().type_name(),
+                None => "unknown",
+            };
+            out.push(Value::Jsonb(Tree::String(name.into()).encode()));
+        }
+        Method::Size => match j.as_ref().map(|j| j.root().kind()) {
+            Some(Kind::Array(a)) => out.push(Value::Jsonb(Jsonb::parse(&a.n.to_string()).unwrap())),
+            _ if !ctx.strict => out.push(Value::Jsonb(Jsonb::parse("1").unwrap())),
+            _ => return Err(ctx.err("size requires array".into())),
+        },
+        Method::Double | Method::Floor | Method::Ceiling | Method::Abs | Method::Number => {
+            let n = num(v).or_else(|| text_of(v).and_then(|s| s.parse::<Numeric>().ok()));
+            let n = n.ok_or_else(|| ctx.err("method requires a numeric value".into()))?;
+            let n = match m {
+                Method::Floor => floor(n),
+                Method::Ceiling => ceiling(n),
+                Method::Abs => n.abs(),
+                _ => n,
+            };
+            out.push(Value::Jsonb(Jsonb::parse(&n.to_string()).unwrap()));
+        }
+        Method::String => match text_of(v) {
+            Some(s) => out.push(Value::Jsonb(Tree::String(s).encode())),
+            None => match j.as_ref().map(|j| j.root().kind()) {
+                Some(Kind::Null) => out.push(Value::Jsonb(Tree::String("null".into()).encode())),
+                Some(_) => out.push(Value::Jsonb(Tree::String(v.to_string()).encode())),
+                None => return Err(ctx.err("string method requires a scalar".into())),
+            },
+        },
+        Method::Boolean => {
+            let b = match v {
+                Value::Boolean(b) => Some(*b),
+                Value::Jsonb(j) => match j.root().kind() {
+                    Kind::Bool(b) => Some(b),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let b = b.or_else(|| {
+                text_of(v).and_then(|s| match s.to_ascii_lowercase().as_str() {
+                    "true" | "yes" | "on" | "1" => Some(true),
+                    "false" | "no" | "off" | "0" => Some(false),
+                    _ => None,
+                })
+            });
+            match b {
+                Some(b) => out.push(Value::Boolean(b)),
+                None => return Err(ctx.err("boolean method requires a boolean or string".into())),
+            }
+        }
+        Method::KeyValue => match j.as_ref().map(|j| j.root().kind()) {
+            Some(Kind::Object(o)) => {
+                for i in 0..o.n {
+                    let pairs = vec![
+                        ("key".to_string(), Tree::String(o.key(i).into())),
+                        ("value".to_string(), o.value(i).to_tree()),
+                        ("id".to_string(), Tree::Number(Numeric::from(0i64))),
+                    ];
+                    out.push(Value::Jsonb(Tree::object(pairs).encode()));
+                }
+            }
+            _ => return Err(ctx.err("keyvalue requires object".into())),
+        },
+    }
+    let _ = (args, cur);
+    Ok(())
+}
+
+/// floor/ceiling dokładnie na numeric: round(0) i korekta o 1 (jak PostgreSQL).
+fn floor(n: Numeric) -> Numeric {
+    if n.scale() == 0 {
+        return n;
+    }
+    let r = n.round(0).unwrap_or_else(|_| n.clone());
+    if r.cmp(&n) == std::cmp::Ordering::Greater { r.add(&Numeric::from(-1i64)).unwrap_or(r) } else { r }
+}
+
+fn ceiling(n: Numeric) -> Numeric {
+    if n.scale() == 0 {
+        return n;
+    }
+    let r = n.round(0).unwrap_or_else(|_| n.clone());
+    if r.cmp(&n) == std::cmp::Ordering::Less { r.add(&Numeric::from(1i64)).unwrap_or(r) } else { r }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Postać kanoniczna jak `jsonpath_out` w PostgreSQL.
+    #[test]
+    fn canonical_output() {
+        for (input, want) in [
+            ("$.a[*]", "$.a[*]"),
+            ("lax $.a", "$.a"),
+            ("strict $.a", "strict $.a"),
+            (r#"$."a b""#, r#"$."a b""#),
+            ("$.a ? (@ > 1 && @ < 3)", "$.a ? (@ > 1 && @ < 3)"),
+            ("$ ? (!(@ > 1 && @ < 3))", "$ ? (!(@ > 1 && @ < 3))"),
+            ("$.a[1 to last]", "$.a[1 to last]"),
+            ("$.a ? (@ like_regex \"^x\" flag \"i\")", "$.a ? (@ like_regex \"^x\" flag \"i\")"),
+            ("$.a ? (exists (@.b))", "$.a ? (exists (@.b))"),
+            ("$.*[*]", "$.*[*]"),
+            ("$.a.**", "$.a.**"),
+        ] {
+            let p = parse(input).unwrap_or_else(|e| panic!("{input}: {e}"));
+            assert_eq!(to_string(&p), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn syntax_errors() {
+        for bad in ["$.", "$.a[", "$.a ? (@ >)", "$.true", "$.last", "$1", "strict", "$.a ? (@ > 1", ""] {
+            assert!(parse(bad).is_err(), "{bad} powinno być błędem składni");
+        }
+    }
+}

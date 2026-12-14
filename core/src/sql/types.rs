@@ -46,6 +46,8 @@ pub enum DataType {
     Json,
     /// JSON w postaci binarnej.
     Jsonb,
+    /// Ścieżka SQL/JSON (`'$.a ? (@ > 1)'::jsonpath`); wartość to kanoniczny tekst ścieżki.
+    Jsonpath,
     /// `INTERVAL [pola] [(dokładność)]`: pola obcinają wartość (`INTERVAL HOUR` gubi minuty), dokładność –
     /// cyfry ułamka sekundy (`None` = 6, ale nazwa typu bez nawiasu).
     Interval(IntervalFields, Option<u8>),
@@ -93,6 +95,7 @@ enum ScalarType {
     Uuid,
     Json,
     Jsonb,
+    Jsonpath,
     Interval(IntervalFields, Option<u8>),
     TsVector,
     TsQuery,
@@ -130,6 +133,7 @@ impl ArrayType {
             ScalarType::Uuid => DataType::Uuid,
             ScalarType::Json => DataType::Json,
             ScalarType::Jsonb => DataType::Jsonb,
+            ScalarType::Jsonpath => DataType::Jsonpath,
             ScalarType::Interval(f, p) => DataType::Interval(f, p),
             ScalarType::TsVector => DataType::TsVector,
             ScalarType::TsQuery => DataType::TsQuery,
@@ -162,6 +166,7 @@ impl ArrayType {
             ScalarType::Uuid => "uuid[]",
             ScalarType::Json => "json[]",
             ScalarType::Jsonb => "jsonb[]",
+            ScalarType::Jsonpath => "jsonpath[]",
             ScalarType::Interval(..) => "interval[]",
             ScalarType::TsVector => "tsvector[]",
             ScalarType::TsQuery => "tsquery[]",
@@ -194,6 +199,7 @@ impl ArrayType {
             ScalarType::Uuid => "_uuid",
             ScalarType::Json => "_json",
             ScalarType::Jsonb => "_jsonb",
+            ScalarType::Jsonpath => "_jsonpath",
             ScalarType::Interval(..) => "_interval",
             ScalarType::TsVector => "_tsvector",
             ScalarType::TsQuery => "_tsquery",
@@ -257,6 +263,7 @@ impl DataType {
             DataType::Uuid => ScalarType::Uuid,
             DataType::Json => ScalarType::Json,
             DataType::Jsonb => ScalarType::Jsonb,
+            DataType::Jsonpath => ScalarType::Jsonpath,
             DataType::Interval(f, p) => ScalarType::Interval(f, p),
             DataType::TsVector => ScalarType::TsVector,
             DataType::TsQuery => ScalarType::TsQuery,
@@ -303,6 +310,7 @@ impl DataType {
             DataType::Uuid => "uuid",
             DataType::Json => "json",
             DataType::Jsonb => "jsonb",
+            DataType::Jsonpath => "jsonpath",
             DataType::Interval(..) => "interval",
             DataType::TsVector => "tsvector",
             DataType::TsQuery => "tsquery",
@@ -345,6 +353,7 @@ impl DataType {
             DataType::Uuid => "uuid",
             DataType::Json => "json",
             DataType::Jsonb => "jsonb",
+            DataType::Jsonpath => "jsonpath",
             DataType::Interval(..) => "interval",
             DataType::TsVector => "tsvector",
             DataType::TsQuery => "tsquery",
@@ -421,7 +430,7 @@ impl DataType {
     /// Sprawdza, czy typ ma kolejność (`ordering`) albo choć równość – potrzebne w ORDER BY,
     /// GROUP BY, DISTINCT, UNION itd. W PostgreSQL nie ma ich tylko `json`.
     pub(crate) fn require(self, ordering: bool) -> crate::error::Result<()> {
-        if self != DataType::Json && self.element() != Some(DataType::Json) {
+        if self != DataType::Json && self != DataType::Jsonpath && self.element() != Some(DataType::Json) && self.element() != Some(DataType::Jsonpath) {
             return Ok(());
         }
         let what = if ordering { "an ordering" } else { "an equality" };
@@ -477,6 +486,8 @@ pub enum Value {
     Uuid([u8; 16]),
     Json(Json),
     Jsonb(Jsonb),
+    /// `jsonpath`: kanoniczny tekst ścieżki (jak `to_string` z parsera).
+    Jsonpath(String),
     /// `INTERVAL`: miesiące, dni i mikrosekundy (jak w PostgreSQL).
     Interval(Interval),
     TsVector(TsVector),
@@ -559,6 +570,7 @@ impl fmt::Display for Value {
             }),
             Value::Json(j) => write!(f, "{j}"),
             Value::Jsonb(j) => write!(f, "{j}"),
+            Value::Jsonpath(p) => f.write_str(p),
             Value::Interval(i) => write!(f, "{i}"),
             Value::TsVector(v) => write!(f, "{v}"),
             Value::TsQuery(q) => write!(f, "{q}"),
@@ -698,6 +710,7 @@ impl Value {
             Value::Uuid(_) => DataType::Uuid,
             Value::Json(_) => DataType::Json,
             Value::Jsonb(_) => DataType::Jsonb,
+            Value::Jsonpath(_) => DataType::Jsonpath,
             Value::Interval(_) => DataType::Interval(IntervalFields::All, None),
             Value::TsVector(_) => DataType::TsVector,
             Value::TsQuery(_) => DataType::TsQuery,
@@ -860,6 +873,7 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         DataType::Uuid => parse_uuid(s).map(Value::Uuid).ok_or_else(|| invalid_input(t, s)),
         DataType::Json => Json::parse(s).map(Value::Json),
         DataType::Jsonb => Jsonb::parse(s).map(Value::Jsonb),
+        DataType::Jsonpath => super::jsonpath::parse(s).map(|p| Value::Jsonpath(super::jsonpath::to_string(&p))),
         DataType::Date | DataType::Time(_) | DataType::Timestamp(_) | DataType::Timestamptz(_) => parse_moment(s, t),
         DataType::Interval(fields, p) => Ok(Value::Interval(interval::parse(s, fields)?.fit(fields, p)?)),
         DataType::TsVector => TsVector::parse(s).map(Value::TsVector),
@@ -1154,6 +1168,7 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
         (Value::Array(a), t) if t.is_vector() => super::vecfn::array_to_vector(*a, t),
         (Value::Json(j), DataType::Jsonb) => Jsonb::parse(j.as_str()).map(Value::Jsonb),
         (Value::Jsonb(j), DataType::Json) => Ok(Value::Json(Json::from_stored(j.to_string()))),
+        (Value::Jsonpath(p), t) if t.is_string() => Ok(Value::Text(p.clone())),
         (Value::Jsonb(j), t) if t != DataType::Jsonb => {
             let root = j.root();
             match root.kind() {

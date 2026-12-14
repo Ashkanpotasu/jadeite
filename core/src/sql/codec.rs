@@ -368,6 +368,10 @@ pub(crate) fn put_value(out: &mut Vec<u8>, v: &Value) {
             put_varint(out, j.as_str().len() as u64);
             out.extend(j.as_str().as_bytes());
         }
+        Value::Jsonpath(p) => {
+            put_varint(out, p.len() as u64);
+            out.extend(p.as_bytes());
+        }
         Value::Jsonb(j) => {
             put_varint(out, j.bytes().len() as u64);
             out.extend(j.bytes());
@@ -589,6 +593,7 @@ impl<'a> Reader<'a> {
     pub(crate) fn value(&mut self, t: DataType) -> Result<Value> {
         match t {
             DataType::Json => self.string().map(|s| Value::Json(Json::from_stored(s))),
+            DataType::Jsonpath => self.string().map(Value::Jsonpath),
             DataType::Jsonb => {
                 let n = self.len()?;
                 Jsonb::from_stored(self.bytes(n)?).map(Value::Jsonb).ok_or_else(corrupt)

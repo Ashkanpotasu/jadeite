@@ -1401,6 +1401,13 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
         | BinOp::ExistsAll
         | BinOp::DeletePath => jsonfn::bind_op(op, l, r),
         BinOp::Concat if jsonfn::is_concat(l.1, r.1) => jsonfn::bind_op(op, l, r),
+        BinOp::JsonpathExists | BinOp::Match if matches!((l.1, r.1), (Ty::Is(DataType::Jsonb) | Ty::Unknown, Ty::Is(DataType::Jsonpath) | Ty::Unknown)) && (l.1 != Ty::Unknown || r.1 != Ty::Unknown) => {
+            let (lj, _) = coerce(l, DataType::Jsonb)?;
+            let (rj, _) = coerce(r, DataType::Jsonpath)?;
+            let f = if op == BinOp::Match { func::Scalar::JsonpathMatchOp } else { func::Scalar::JsonpathExistsOp };
+            let call = func::Call { f, args: vec![lj, rj], stable: false };
+            Ok((Bound::Call(Box::new(call)), Ty::Is(DataType::Boolean)))
+        }
         BinOp::Match | BinOp::TsAnd | BinOp::Phrase => tsfn::bind_op(op, l, r),
         BinOp::Regex | BinOp::RegexIc | BinOp::NotRegex | BinOp::NotRegexIc => {
             let is_text = |t: Ty| t == Ty::Unknown || matches!(t, Ty::Is(t) if t.is_string());

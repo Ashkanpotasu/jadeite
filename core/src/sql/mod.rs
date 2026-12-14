@@ -18,6 +18,7 @@ mod foreign;
 mod func;
 mod format;
 mod regex;
+mod jsonpath;
 mod gin;
 mod hnsw;
 mod bits;

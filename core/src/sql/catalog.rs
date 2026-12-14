@@ -443,6 +443,7 @@ fn put_type(out: &mut Vec<u8>, ty: DataType) {
         DataType::Uuid => (14, 0),
         DataType::Json => (15, 0),
         DataType::Jsonb => (16, 0),
+        DataType::Jsonpath => (28, 0),
         DataType::TsVector => (20, 0),
         DataType::TsQuery => (21, 0),
         // `ddl::storable` nie wpuszcza go do tabeli
@@ -585,6 +586,7 @@ fn read_type(r: &mut Reader) -> Option<DataType> {
         16 => DataType::Jsonb,
         20 => DataType::TsVector,
         21 => DataType::TsQuery,
+        28 => DataType::Jsonpath,
         22 | 23 if len as usize > super::vector::MAX_DIM => return None,
         24 if len as usize > super::vector::SPARSE_MAX_DIM => return None,
         25 | 26 if len as usize > super::bits::MAX_BITS => return None,
