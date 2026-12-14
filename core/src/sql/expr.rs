@@ -1172,6 +1172,16 @@ impl<'a> Binder<'a> {
                 let escape = escape.as_ref().map(|e| text(self.bind(e)?)).transpose()?.map(Box::new);
                 (Bound::Like { expr: Box::new(l), pattern: Box::new(r), escape, not: *not, ci: *ci }, BOOL)
             }
+            Expr::SimilarTo { expr, pattern, not, pos } => {
+                let (l, r) = (self.bind(expr)?, self.bind(pattern)?);
+                let text = |e: Typed| match e.1 {
+                    Ty::Unknown => Ok(coerce(e, DataType::Text)?.0),
+                    Ty::Is(t) if t.is_string() => Ok(e.0),
+                    _ => Err(no_operator("similar to", e.1, Ty::Is(DataType::Text)).or_at(*pos)),
+                };
+                let call = func::Call { f: func::Scalar::SimilarTo { neg: *not }, args: vec![text(l)?, text(r)?], stable: false };
+                (Bound::Call(Box::new(call)), BOOL)
+            }
             Expr::In { expr, list, not, pos } => {
                 let op = if *not { "<>" } else { "=" };
                 let mut e = self.bind(expr)?;

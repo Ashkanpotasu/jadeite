@@ -1,0 +1,129 @@
+'abc' ~ 'a.c'	t
+'abc' ~ 'a..c'	f
+'ac' ~ 'a.c'	f
+'abc' ~ '^abc$'	t
+'xabc' ~ '^abc'	f
+'abcx' ~ 'abc$'	f
+'abc' ~ 'b'	t
+'abc' !~ 'b'	f
+'ABC' ~* 'abc'	t
+'ABC' ~ 'abc'	f
+'ABC' !~* 'abc'	f
+'ABC' !~ 'abc'	t
+'a.c' ~ 'a\.c'	t
+'axc' ~ 'a\.c'	f
+'abc' ~ 'a|b'	t
+'xyz' ~ 'a|b'	f
+'' ~ 'a*'	t
+'' ~ 'a+'	f
+'a' ~ 'a+'	t
+'aaa' ~ 'a{2}'	t
+'aaa' ~ 'a{2,}'	t
+'aaaa' ~ '^a{2,3}$'	f
+'aaa' ~ '^a{2,3}$'	t
+'aaa' ~ 'a{,3}'	f
+'ab' ~ 'a?b'	t
+'b' ~ 'a?b'	t
+'ab' ~ '(ab)+'	t
+'abab' ~ '(ab)+'	t
+'abab' ~ '^(ab|cd)+$'	t
+'abcd' ~ '^(ab|cd)+$'	t
+'abc' ~ '[abc]'	t
+'abc' ~ '[^abc]'	f
+'xyz' ~ '[^abc]+'	t
+'a1' ~ '[a-z][0-9]'	t
+'a1' ~ '[[:alpha:]][[:digit:]]'	t
+'_' ~ '[[:word:]]'	t
+' ' ~ '[[:space:]]'	t
+'A' ~ '[[:upper:]]'	t
+'a' ~ '[[:lower:]]'	t
+'!' ~ '[[:punct:]]'	t
+'abc' ~ '[a-c]+'	t
+'abc' ~ '[c-a]+'	ERROR 2201B
+']' ~ '[]]'	t
+'-' ~ '[a-]'	t
+'-' ~ '[-a]'	t
+'a' ~ '[\d]'	f
+'1' ~ '[\d]'	t
+' ' ~ '[\s]'	t
+'_' ~ '[\w]'	t
+'abc' ~ '\w+'	t
+'a1b2' ~ '\d+'	t
+'abc' ~ '\D+'	t
+'abc' ~ '\S+'	t
+' ' ~ '\s'	t
+'abc' ~ '(?i)ABC'	t
+'ABC' ~ '(?i)abc'	t
+'abc' ~ '(?i)ABC(?-i)'	ERROR 2201B
+E'a\nb' ~ '(?n)^b'	t
+E'a\nb' ~ '(?n)a.b'	f
+E'a\nb' ~ 'a.b'	t
+E'a\nb' ~ '(?w)a.b'	t
+'abc' ~ '(?x)a b c'	t
+'abc' ~ '(?x)a b c # comment'	t
+'a.b' ~ '(?q)a.b'	t
+'axb' ~ '(?q)a.b'	f
+'a.b' ~ '***:a.b'	t
+'axb' ~ '***:a.b'	t
+'aa' ~ '(a|b)\1'	t
+'bb' ~ '(a|b)\1'	t
+'ab' ~ '(a|b)\1'	f
+'abc abc' ~ '(\w+) \1'	t
+'abc abd' ~ '(\w+) \1'	f
+'ab' ~ 'a(?=b)'	t
+'ac' ~ 'a(?=b)'	f
+'ac' ~ 'a(?!b)'	t
+'ab' ~ 'a(?!b)'	f
+'ab' ~ '(?:ab)'	t
+'ab' ~ '(?:a)b'	t
+'x abc y' ~ '\yabc\y'	t
+'xabc y' ~ '\yabc\y'	f
+' abc' ~ '\mabc'	t
+'abc ' ~ 'abc\M'	t
+'xabc' ~ '\Yabc'	t
+'abc' ~ '\Aabc\Z'	t
+'xabc' ~ '\Aabc'	f
+'abc' ~ 'a*b*'	t
+'aaab' ~ 'a*?b'	t
+'aaab' ~ 'a+?b'	t
+'ab' ~ 'a??b'	t
+'aaa' ~ 'a{2,3}?'	t
+'abc' ~ '(a)(b)(c)'	t
+'abc' ~ 'a(b|c)d'	f
+'abd' ~ 'a(b|c)d'	t
+'abc' ~ '[abc]{3}'	t
+'abc' ~ '^[a-z]+$'	t
+'Abc' ~ '^[a-z]+$'	f
+'Abc' ~* '^[a-z]+$'	t
+'123' ~ '^[0-9]+$'	t
+'12.5' ~ '^[0-9]+(\.[0-9]+)?$'	t
+'12' ~ '^[0-9]+(\.[0-9]+)?$'	t
+'abc' ~ 'abc'	t
+'' ~ ''	t
+'' ~ '^$'	t
+'a' ~ '^$'	f
+'abc' ~ NULL	<NULL>
+NULL ~ 'abc'	<NULL>
+NULL ~* NULL	<NULL>
+'abc' !~ NULL	<NULL>
+'a' ~ '('	ERROR 2201B
+'a' ~ '['	ERROR 2201B
+'a' ~ 'a)'	ERROR 2201B
+'a' ~ '*'	ERROR 2201B
+'a' ~ 'a{2,1}'	ERROR 2201B
+'a' ~ 'a{256}'	ERROR 2201B
+'a' ~ '\q'	ERROR 2201B
+'a' ~ '(?<=a)b'	f
+'a' ~ '(?z)a'	ERROR 2201B
+'a' ~ '[z-a]'	ERROR 2201B
+'a' ~ '\1'	ERROR 2201B
+'a' ~ '(a'	ERROR 2201B
+'a' ~ 'a{1'	ERROR 2201B
+'a' ~ '[[:foo:]]'	ERROR 2201B
+'a' ~ '(?#comment)'	t
+'a' ~ '(?>a)'	ERROR 2201B
+'a' ~ '***?'	ERROR 2201B
+'a' ~ 'a\'	ERROR 2201B
+'a' ~ '[\'	ERROR 2201B
+'a' ~ '\xZZ'	ERROR 2201B
+'a' ~ '\c'	ERROR 2201B

@@ -356,7 +356,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
   transakcje blokujące różne wiersze czekają na siebie, a `SKIP LOCKED` czeka zamiast pomijać.
 - Funkcje skalarne: regex działa (0.5.0, własny silnik ARE; matcher backtrackujący – patologiczne wzorce mogą być wolne):
   operatory `~`/`~*`/`!~`/`!~*`, `regexp_replace/match/matches/split_to_array/split_to_table/count/instr/like/substr`,
-  `substring(x FROM wzorzec)`; `substring(... FOR escape)` i `SIMILAR TO` (dialect SQL:2003) dają `0A000`. Brak jeszcze
+  `substring(x FROM wzorzec)` i `FOR escape`, `SIMILAR TO` (SQL:2003 → ARE), lookbehind i `(?#komentarze)` jak w PostgreSQL 19. Brak jeszcze
   `sqrt`/`exp`/`ln`/`log`/`power` dla `numeric` – te dają `0A000` (dla `numeric` z podpowiedzią, by rzutować na `double precision`).
   `to_char(interval, ...)` i sufiks `SP` też dają `0A000`; brak roku we wzorcu `to_date` daje `22008` (PostgreSQL zwraca datę BC, której Jadeite nie ma).
 - Funkcje zwracające wiersze działają tylko w FROM (nie w liście SELECT); `LATERAL` przed podzapytaniem działa (0.5.0), ale podzapytanie nie może czytać zapytania zewnętrznego dalej niż tabele po lewej (`0A000`).

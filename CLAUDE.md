@@ -23,9 +23,17 @@ Stan: brak przerwanej pracy. **Wersja 0.4.0 opublikowana w Maven Central 13 grud
 wszystkie kroki 14a–14e + audyt z poprawkami, 99 testów JUnit). Dokumentacja po wydaniu zaktualizowana, w repozytorium
 wersja 0.5.0-SNAPSHOT (pom-y) / 0.5.0 (Cargo) – **czeka na commit właściciela** (opis proponowany w czacie).
 Zakres 0.5.0: utwardzenie serwera → luki SQL → wydajność (punkt 15, **plan zatwierdzony**; regex = własny silnik ARE).
-Kroki **15a–16e1 zacommitowane**; **16e2 (funkcje regexp_* + substring z wzorcem) gotowy i czeka na commit**
-(opis proponowany w czacie). Po pushu: CI `postgres` policzy `regex.expected` i `regexp.expected` – pobrać artefakt,
-zatwierdzić, naprawić ewentualne rozjazdy. Następny krok: **16f** (`jsonpath`, **format 21**).
+Kroki **15a–16e2 zacommitowane**; **pętla zgodności CI dla regex domknięta 14 grudnia 2026** (artefakt właściciela:
+`regex.expected` + `regexp.expected` zatwierdzone; 14 rozjazdów naprawionych – CI używa **PostgreSQL 19**, który ma
+lookbehind `(?<=)/(?<!)` i `(?#komentarze)`; prefiks `***:` w PG19 traktowany jak ARE (empirycznie); eskapy
+w replacement nierozpoznane zostają dosłownie, brakująca grupa → pusty tekst; `regexp_instr` 4. argument =
+occurrence; split ignoruje puste dopasowania i odrzuca flagę `g`; `substring FOR escape` i `SIMILAR TO` działają
+przez tłumaczenie SQL:2003 → ARE (`regex::sql_regex`)). **Sondy do następnej rundy CI** (dopisać do `regex.sql`/
+`regexp.sql` razem z nowym artefaktem, bo harness wymaga zgodności linii): lookbehind `(?<=a)b`/`(?<!a)b`,
+`***:a\.b` vs `***=a\.b` (dwuznaczność prefiksu), `(?#komentarz)`, `a{1`/`a{`/`a{2}`, SIMILAR TO (%, _, klasy,
+grupy, `{n}`, eskap), `substring FOR` (z/bez markerów, zły escape), `regexp_instr` occurrence 2/3, split/count
+z `g`, replacement `\0`/`\1\2`. Wszystko czeka na commit właściciela (opis w czacie). Następny krok: **16f**
+(`jsonpath`, **format 21**).
 
 ## Cel
 

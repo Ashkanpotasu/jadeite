@@ -550,6 +550,9 @@ fn regexp_functions() {
         ("SELECT regexp_replace('abc', 'x', 'Y')", "abc"),
         ("SELECT regexp_replace('a1b2', '\\d', 'N', 'g')", "aNbN"),
         ("SELECT regexp_replace('abc', 'b', '\\\\')", "a\\c"),
+        ("SELECT regexp_replace('abc', 'b', '\\2')", "ac"),
+        ("SELECT regexp_replace('abc', 'b', '\\q')", "a\\qc"),
+        ("SELECT regexp_replace('abc', 'b', '\\')", "a\\c"),
         ("SELECT regexp_match('abcabc', 'b(c)')", "{c}"),
         ("SELECT regexp_match('abc', 'b')", "{b}"),
         ("SELECT regexp_match('abc', 'x')", "NULL"),
@@ -560,12 +563,15 @@ fn regexp_functions() {
         ("SELECT regexp_split_to_array('a1b2c', '\\d')", "{a,b,c}"),
         ("SELECT regexp_split_to_array('abc', '')", "{a,b,c}"),
         ("SELECT regexp_split_to_array('abc', 'x')", "{abc}"),
+        ("SELECT regexp_split_to_array('', '')", "{\"\"}"),
+        ("SELECT regexp_split_to_array('bab', 'a*')", "{b,b}"),
         ("SELECT regexp_count('a1b2c3', '\\d')", "3"),
         ("SELECT regexp_count('a1b2c3', '\\d', 3)", "2"),
         ("SELECT regexp_instr('a1b2', '\\d')", "2"),
-        ("SELECT regexp_instr('a1b2', '\\d', 1, 1)", "3"),
+        ("SELECT regexp_instr('a1b2', '\\d', 1, 1)", "2"),
         ("SELECT regexp_instr('a1b2', '\\d', 3)", "4"),
         ("SELECT regexp_instr('abc', 'x')", "0"),
+        ("SELECT regexp_instr('abc', 'b', 1, 2)", "0"),
         ("SELECT regexp_like('ABC', 'b', 'i')", "true"),
         ("SELECT regexp_like('abc', 'x')", "false"),
         ("SELECT regexp_substr('a1b2c3', '\\d', 1, 2)", "2"),
@@ -574,6 +580,11 @@ fn regexp_functions() {
         ("SELECT substring('abc' from '(b)')", "b"),
         ("SELECT substring('abc', 'b')", "b"),
         ("SELECT substring('abc' from 'x')", "NULL"),
+        ("SELECT substring('Thomas' from '%#\"o_a#\"_' for '#')", "oma"),
+        ("SELECT 'abc' SIMILAR TO 'a%'", "true"),
+        ("SELECT 'abc' SIMILAR TO 'a_'", "false"),
+        ("SELECT 'abc' NOT SIMILAR TO 'x%'", "true"),
+        ("SELECT 'Thomas' SIMILAR TO '%o_a%'", "true"),
         ("SELECT substring('abc', 2, 2)", "bc"),
         ("SELECT regexp_replace(NULL, 'b', 'X')", "NULL"),
         ("SELECT regexp_match('abc', NULL)", "NULL"),
@@ -585,12 +596,11 @@ fn regexp_functions() {
         ("SELECT t.id, m[1] FROM (VALUES (1, 'a1'), (2, 'b2')) t(id, s), regexp_matches(t.s, '(\\d)') m", "1|1; 2|2"),
     ]);
     for (sql, want) in [
-        ("SELECT regexp_replace('abc', 'b', '\\2')", "2201B"),
         ("SELECT regexp_replace('abc', 'b', 'X', 'z')", "22023"),
-        ("SELECT regexp_replace('abc', 'b', '\\q')", "2201B"),
         ("SELECT regexp_count('abc', 'b', 0)", "22023"),
         ("SELECT regexp_substr('abc', 'b', 1, 0)", "22023"),
-        ("SELECT substring('abc' from 'b' for '#')", "0A000"),
+        ("SELECT regexp_split_to_array('a1b2', '\\d', 'g')", "22023"),
+        ("SELECT substring('abc' from 'b' for '##')", "22023"),
         ("SELECT regexp_match('abc', 1)", "42883"),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");
@@ -1238,7 +1248,7 @@ fn scalar_functions_like_postgres() {
         }
     }
     for (e, want) in [
-        ("substring('abc', 1, -1)", "22011"), ("substring('abc' from 'b' for '#')", "0A000"), ("substring(5, 1)", "42883"), ("sqrt(-1)", "2201F"),
+        ("substring('abc', 1, -1)", "22011"), ("substring('abc' from 'b' for '##')", "22023"), ("substring(5, 1)", "42883"), ("sqrt(-1)", "2201F"),
         ("ln(0)", "2201E"), ("log(-1)", "2201E"), ("power(0, -1)", "2201F"), ("power(-8, 0.5::float8)", "2201F"), ("exp(1000)", "22003"),
         ("split_part('a', ',', 0)", "22023"), ("chr(0)", "54000"), ("repeat('ab', 1000000000)", "54000"), ("sqrt(2::numeric)", "0A000"),
         ("power(2.5, 2)", "0A000"), ("extract(hour from date '2001-02-16')", "0A000"), ("extract(year from time '10:00')", "0A000"),

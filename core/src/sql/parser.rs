@@ -2385,7 +2385,11 @@ impl<'a> Parser<'a> {
         let pos = self.pos();
         let expr = bx(left);
         let not = self.eat_kw("not");
-        self.reject(&["similar"])?;
+        if self.eat_kw("similar") {
+            self.expect_kw("to")?;
+            let (pattern, h1) = self.expr_bp(bp::RANGE)?;
+            return Ok((Expr::SimilarTo { expr, pattern: bx(pattern), not, pos }, lh.max(h1) + 1));
+        }
         if self.eat_kw("between") {
             self.reject(&["symmetric"])?;
             self.eat_kw("asymmetric");

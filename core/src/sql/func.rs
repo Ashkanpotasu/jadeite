@@ -86,6 +86,9 @@ pub enum Scalar {
     RegexpLike,
     RegexpSubstr,
     SubstringRegex,
+    /// `x SIMILAR TO wzorzec` (SQL:2003 → ARE) i `substring(x FROM wzorzec FOR escape)`.
+    SimilarTo { neg: bool },
+    SubstringEscape,
 }
 
 /// Funkcje `double precision` → `double precision`.
@@ -304,7 +307,7 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             let regex = |t: Ty| t == Ty::Unknown || matches!(t, Ty::Is(t) if t.is_string());
             if name == "substring" && regex(args[1].1) {
                 if n == 3 {
-                    return Some(Err(sql_err("0A000", "substring with FOR escape (SQL regular expressions) is not supported yet")));
+                    return Some(call(S::SubstringEscape, texts(args)?, TEXT));
                 }
                 return Some(call(S::SubstringRegex, vec![text(args.remove(0))?, text(args.remove(0))?], TEXT));
             }
@@ -798,7 +801,7 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
             super::regex::instr(
                 s(0), s(1),
                 v.get(2).map(|_| int(2)).unwrap_or(1),
-                v.get(3).map(|_| int(3)).unwrap_or(0),
+                v.get(3).map(|_| int(3)).unwrap_or(1),
                 v.get(4).map(|_| s(4)).unwrap_or(""),
             )? as i32,
         ),
@@ -812,6 +815,22 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         .map(Value::Text)
         .unwrap_or(Value::Null),
         Scalar::SubstringRegex => super::regex::substring_regex(s(0), s(1))?.map(Value::Text).unwrap_or(Value::Null),
+        Scalar::SimilarTo { neg } => {
+            let are = super::regex::sql_regex(s(1), '\\', false)?;
+            let re = super::regex::compile(&are, false)?;
+            Value::Boolean(re.is_match(s(0)) != neg)
+        }
+        Scalar::SubstringEscape => {
+            let mut esc = s(2).chars();
+            let e = esc.next().filter(|_| esc.next().is_none()).ok_or_else(|| sql_err("22023", "invalid escape string"))?;
+            let are = super::regex::sql_regex(s(1), e, true)?;
+            let re = super::regex::compile(&are, false)?;
+            match re.find_from(s(0), 0) {
+                Some(m) if re.ncap() > 0 => m.cap(s(0), 1).map(|t| Value::Text(t.to_string())).unwrap_or(Value::Null),
+                Some(m) => Value::Text(m.whole(s(0)).to_string()),
+                None => Value::Null,
+            }
+        }
         Scalar::Concat
         | Scalar::ConcatWs
         | Scalar::ConcatVariadic

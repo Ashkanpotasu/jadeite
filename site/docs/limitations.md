@@ -11,10 +11,9 @@ supported); Jadeite never silently does something different.
     - Window frames `RANGE n` and `GROUPS`.
     - `DEFERRABLE` foreign keys.
     - A `LATERAL` subquery referring to an outer query beyond the tables to its left (clear `0A000`).
-- **Functions:** the regex operators `~`, `~*`, `!~`, `!~*` and the `regexp_*` functions work (0.5.0), as does
-  `substring(x FROM pattern)`. `substring(... FOR escape)` and `SIMILAR TO` (SQL:2003 regular expressions)
-  give `0A000`. The regex matcher is backtracking, so pathological patterns like `(a*)*b` can be slow
-  (results still match PostgreSQL).
+- **Functions:** the regex operators `~`, `~*`, `!~`, `!~*`, the `regexp_*` functions, `substring(x FROM pattern)`,
+  `substring(... FOR escape)` and `SIMILAR TO` work (0.5.0). The regex matcher is backtracking, so pathological
+  patterns like `(a*)*b` can be slow (results still match PostgreSQL).
   `to_char(interval, ...)` and the `SP` format suffix give `0A000`. Without a year in a `to_date`/`to_timestamp`
   pattern PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008`. `sqrt`, `exp`, `ln`, `log` and
   `power` work on `double precision` but not on `numeric`.

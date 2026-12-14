@@ -51,7 +51,7 @@ enum Node {
     Repeat { node: Box<Node>, min: u32, max: Option<u32>, greedy: bool },
     Group { n: Option<usize>, node: Box<Node> },
     Backref(usize),
-    Look { neg: bool, node: Box<Node> },
+    Look { neg: bool, behind: bool, node: Box<Node> },
     /// `^` (start), `$` (koniec), `\A`, `\Z`
     Anchor { start: bool, string_only: bool },
     /// `\m` początek słowa, `\M` koniec, `\y` granica, `\Y` nie-granica
@@ -124,8 +124,9 @@ fn class_contains(items: &[ClassItem], neg: bool, c: char, flags: Flags) -> bool
         ClassItem::Range(a, b) => {
             let c = fold(c, flags.icase);
             let (a, b) = (fold(*a, flags.icase), fold(*b, flags.icase));
-            // zakres przy (?i): wystarczy trafienie w którykolwiek wariant wielkości
-            (a..=b).contains(&c) || (a.to_ascii_uppercase()..=b.to_ascii_uppercase()).contains(&c.to_ascii_uppercase())
+            // przy (?i) zakres sprawdza się w obu wielkościach liter (jak PostgreSQL)
+            (a..=b).contains(&c)
+                || (flags.icase && (a.to_ascii_uppercase()..=b.to_ascii_uppercase()).contains(&c.to_ascii_uppercase()))
         }
         ClassItem::Set { kind, neg: n } => kind.contains(c) != *n,
     });
@@ -215,35 +216,29 @@ impl P {
                 self.i += 1;
                 (0, Some(1))
             }
-            Some('{') => {
-                // {n}, {n,}, {n,m}; inaczej literał (jak w PostgreSQL)
-                let save = self.i;
+            Some('{') if self.chars.get(self.i + 1).is_some_and(|c| c.is_ascii_digit()) => {
+                // {n}, {n,}, {n,m}; zaczęte cyfrą musi być poprawne (PostgreSQL: błąd, nie literał)
                 self.i += 1;
-                let n = self.number();
-                match (n, self.peek()) {
-                    (Some(n), Some('}')) => {
+                let n = self.number().ok_or_else(|| err("braces not balanced"))?;
+                match self.peek() {
+                    Some('}') => {
                         self.i += 1;
                         (n, Some(n))
                     }
-                    (Some(n), Some(',')) => {
+                    Some(',') => {
                         self.i += 1;
                         let m = self.number();
-                        if self.eat('}') {
-                            if let Some(m) = m
-                                && m < n
-                            {
-                                return Err(err("invalid repetition count(s)"));
-                            }
-                            (n, m)
-                        } else {
-                            self.i = save;
-                            return Ok(atom);
+                        if !self.eat('}') {
+                            return Err(err("braces not balanced"));
                         }
+                        if let Some(m) = m
+                            && m < n
+                        {
+                            return Err(err("invalid repetition count(s)"));
+                        }
+                        (n, m)
                     }
-                    _ => {
-                        self.i = save;
-                        return Ok(atom);
-                    }
+                    _ => return Err(err("braces not balanced")),
                 }
             }
             _ => return Ok(atom),
@@ -327,11 +322,34 @@ impl P {
                     if !self.eat(')') {
                         return Err(err("missing )"));
                     }
-                    return Ok(Node::Look { neg, node: Box::new(node) });
+                    return Ok(Node::Look { neg, behind: false, node: Box::new(node) });
                 }
-                Some('<') => return Err(err("lookbehind constraints are not supported")),
+                Some('<') if matches!(self.chars.get(self.i + 1), Some('=') | Some('!')) => {
+                    let neg = self.chars[self.i + 1] == '!';
+                    self.i += 2;
+                    let node = self.alt()?;
+                    if !self.eat(')') {
+                        return Err(err("missing )"));
+                    }
+                    return Ok(Node::Look { neg, behind: true, node: Box::new(node) });
+                }
+                Some('<') => return Err(err("invalid lookahead constraint")),
                 Some('>') => return Err(err("atomic groups are not supported")),
-                Some('#') => return Err(err("comments are not supported")),
+                Some('#') => {
+                    // komentarz (?#...) – pomijany (PostgreSQL 19+)
+                    let mut closed = false;
+                    while let Some(c) = self.peek() {
+                        self.i += 1;
+                        if c == ')' {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if !closed {
+                        return Err(err("missing )"));
+                    }
+                    return Ok(Node::Empty);
+                }
                 _ => {
                     // opcje wstawione: (?inwxqc)
                     let mut flags = self.flags;
@@ -674,15 +692,10 @@ pub fn parse_flags(flags: &str) -> Result<(Flags, bool)> {
 
 pub fn compile_with(pattern: &str, flags: Flags) -> Result<Regex> {
     let mut chars: Vec<char> = pattern.chars().collect();
-    let mut flags = flags;
-    // prefiks ***: (literał) albo ***= (ARE, domyślne)
+    // prefiks ***: albo ***= (PostgreSQL 19: oba znaczą „reszta to ARE”; starsze wersje: ***: = literał)
     if chars.starts_with(&['*', '*', '*']) {
         match chars.get(3) {
-            Some(':') => {
-                flags.quoted = true;
-                chars.drain(..4);
-            }
-            Some('=') => {
+            Some(':') | Some('=') => {
                 chars.drain(..4);
             }
             _ => return Err(err("invalid regular expression: invalid prefix")),
@@ -828,13 +841,25 @@ impl Regex {
                 }
                 k.run(pos + len, caps)
             }
-            Node::Look { neg, node } => {
+            Node::Look { neg, behind, node } => {
                 let mut inner = caps.clone();
                 let mut found = false;
-                self.one(node, s, pos, &mut inner, &mut |_: usize, _: &mut Caps| {
-                    found = true;
-                    false
-                });
+                if *behind {
+                    // lookbehind: fragment musi kończyć się dokładnie na bieżącej pozycji
+                    for st in 0..=pos {
+                        let mut c2 = caps.clone();
+                        if self.one(node, s, st, &mut c2, &mut |end: usize, _: &mut Caps| end == pos) {
+                            inner = c2;
+                            found = true;
+                            break;
+                        }
+                    }
+                } else {
+                    self.one(node, s, pos, &mut inner, &mut |_: usize, _: &mut Caps| {
+                        found = true;
+                        false
+                    });
+                }
                 if found != *neg {
                     if found {
                         *caps = inner;
@@ -914,13 +939,17 @@ fn expand_replacement(re: &Regex, m: &Match, s: &str, repl: &str) -> Result<Stri
                     n = n * 10 + (d2 as usize - '0' as usize);
                     cs.next();
                 }
-                if n == 0 || n > re.ncap() {
-                    return Err(err("invalid backreference number"));
+                // nieistniejąca grupa → pusty tekst (jak PostgreSQL)
+                if n <= re.ncap() {
+                    out.push_str(m.cap(s, n).unwrap_or(""));
                 }
-                out.push_str(m.cap(s, n).unwrap_or(""));
             }
-            Some(x) => return Err(err(&format!("invalid escape \\{x}"))),
-            None => return Err(err("\\ at end of replacement")),
+            // nierozpoznany eskap zostaje dosłownie (backslash + znak), jak w PostgreSQL
+            Some(x) => {
+                out.push('\\');
+                out.push(x);
+            }
+            None => out.push('\\'),
         }
     }
     Ok(out)
@@ -949,23 +978,28 @@ pub fn replace(source: &str, pattern: &str, repl: &str, flags: &str) -> Result<S
 }
 
 pub fn split(source: &str, pattern: &str, flags: &str) -> Result<Vec<String>> {
-    let (f, _) = parse_flags(flags)?;
+    let (f, g) = parse_flags(flags)?;
+    if g {
+        return Err(sql_err("22023", "invalid regexp option: \"g\""));
+    }
     let re = compile_with(pattern, f)?;
     if pattern.is_empty() {
-        return Ok(source.chars().map(|c| c.to_string()).collect());
+        return Ok(if source.is_empty() {
+            vec![String::new()]
+        } else {
+            source.chars().map(|c| c.to_string()).collect()
+        });
     }
     let matches = re.find_all_from(source, 0);
     let mut out = Vec::new();
     let mut last = 0;
     for m in &matches {
+        // puste dopasowania nie są punktami podziału (jak w PostgreSQL)
+        if m.start == m.end {
+            continue;
+        }
         out.push(source[last..m.start].to_string());
         last = m.end;
-        if m.start == m.end
-            && let Some(c) = source[m.end..].chars().next()
-        {
-            out.push(c.to_string());
-            last = m.end + c.len_utf8();
-        }
     }
     out.push(source[last..].to_string());
     Ok(out)
@@ -978,29 +1012,37 @@ fn start_param(start: i64) -> Result<usize> {
     Ok((start - 1) as usize)
 }
 
+/// Flagi bez `g` (podział/liczenie/pozycja nie są globalne – PostgreSQL odrzuca `g`).
+fn parse_flags_no_g(flags: &str) -> Result<Flags> {
+    let (f, g) = parse_flags(flags)?;
+    if g {
+        return Err(sql_err("22023", "invalid regexp option: \"g\""));
+    }
+    Ok(f)
+}
+
 pub fn count(source: &str, pattern: &str, start: i64, flags: &str) -> Result<i64> {
-    let (f, _) = parse_flags(flags)?;
+    let f = parse_flags_no_g(flags)?;
     let re = compile_with(pattern, f)?;
     Ok(re.find_all_from(source, start_param(start)?).len() as i64)
 }
 
-pub fn instr(source: &str, pattern: &str, start: i64, end: i64, flags: &str) -> Result<i64> {
-    if !(0..=1).contains(&end) {
-        return Err(sql_err("22023", format!("invalid value for parameter end: {end}")));
+/// Pozycja (w znakach, 1-based) początku `occurrence`-tego dopasowania; 0 = brak.
+pub fn instr(source: &str, pattern: &str, start: i64, occurrence: i64, flags: &str) -> Result<i64> {
+    if occurrence < 1 {
+        return Err(sql_err("22023", format!("invalid value for parameter occurrence: {occurrence}")));
     }
-    let (f, _) = parse_flags(flags)?;
+    let f = parse_flags_no_g(flags)?;
     let re = compile_with(pattern, f)?;
-    Ok(match re.find_from(source, start_param(start)?) {
-        Some(m) => {
-            let byte = if end == 0 { m.start } else { m.end };
-            source[..byte].chars().count() as i64 + 1
-        }
+    let matches = re.find_all_from(source, start_param(start)?);
+    Ok(match matches.get(occurrence as usize - 1) {
+        Some(m) => source[..m.start].chars().count() as i64 + 1,
         None => 0,
     })
 }
 
 pub fn like(source: &str, pattern: &str, flags: &str) -> Result<bool> {
-    let (f, _) = parse_flags(flags)?;
+    let f = parse_flags_no_g(flags)?;
     Ok(compile_with(pattern, f)?.is_match(source))
 }
 
@@ -1008,7 +1050,7 @@ pub fn substr(source: &str, pattern: &str, start: i64, occurrence: i64, flags: &
     if occurrence < 1 {
         return Err(sql_err("22023", format!("invalid value for parameter occurrence: {occurrence}")));
     }
-    let (f, _) = parse_flags(flags)?;
+    let f = parse_flags_no_g(flags)?;
     let re = compile_with(pattern, f)?;
     let matches = re.find_all_from(source, start_param(start)?);
     Ok(matches.get(occurrence as usize - 1).map(|m| m.whole(source).to_string()))
@@ -1022,6 +1064,61 @@ pub fn substring_regex(source: &str, pattern: &str) -> Result<Option<String>> {
         Some(m) => Some(m.whole(source).to_string()),
         None => None,
     })
+}
+
+/// Tłumaczy wyrażenie SQL:2003 (`SIMILAR TO`, `substring ... FOR escape`) na zakotwiczone ARE:
+/// `%` → `.*`, `_` → `.`, znaki specjalne ARE dosłownie, grupy SQL → `(?:...)`.
+/// `extract`: pary `escape"` wyznaczają fragment do wyciągnięcia (grupa 1).
+pub fn sql_regex(pattern: &str, escape: char, extract: bool) -> Result<String> {
+    let meta = |c: char| matches!(c, '.' | '^' | '$' | '\\' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|');
+    let mut out = String::from("^(?:");
+    let mut open = false;
+    let mut in_class = false;
+    let mut cs = pattern.chars().peekable();
+    while let Some(c) = cs.next() {
+        if c == escape {
+            match cs.next() {
+                Some('"') if extract => {
+                    out.push(if open { ')' } else { '(' });
+                    open = !open;
+                }
+                Some(c2) => {
+                    if meta(c2) {
+                        out.push('\\');
+                    }
+                    out.push(c2);
+                }
+                None => return Err(sql_err("22023", "invalid escape string")),
+            }
+            continue;
+        }
+        if in_class {
+            out.push(c);
+            if c == ']' {
+                in_class = false;
+            }
+            continue;
+        }
+        match c {
+            '%' => out.push_str(".*"),
+            '_' => out.push('.'),
+            '[' => {
+                in_class = true;
+                out.push('[');
+            }
+            '(' => out.push_str("(?:"),
+            '.' | '^' | '$' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    if open {
+        out.push(')');
+    }
+    out.push_str(")$");
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1104,10 +1201,20 @@ mod tests {
 
     #[test]
     fn errors() {
-        for p in ["[", "(", "a)", "*", "a{2,1}", r"\q", r"(?<=a)b", "(a"] {
+        for p in ["[", "(", "a)", "*", "a{2,1}", r"\q", "a{1", "(a"] {
             assert!(compile(p, false).is_err(), "{p}");
         }
         assert!(compile(r"\1", false).is_err()); // brak grupy 1
         assert!(compile("a{256}", false).is_err());
+    }
+
+    #[test]
+    fn lookbehind_and_comments() {
+        assert!(m(r"(?<=a)b", "ab"));
+        assert!(!m(r"(?<=a)b", "cb"));
+        assert!(m(r"(?<!a)b", "cb"));
+        assert!(!m(r"(?<!a)b", "ab"));
+        assert!(m("a(?#komentarz)b", "ab"));
+        assert!(m("(?i)abc", "ABC"));
     }
 }

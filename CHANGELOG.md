@@ -57,8 +57,11 @@ Focus: server hardening, SQL gaps, performance (in that order).
   flag), `regexp_match`, `regexp_matches` and `regexp_split_to_table` (set-returning, in `FROM`, with
   `WITH ORDINALITY` and lateral references), `regexp_split_to_array`, plus the PostgreSQL 15 additions
   `regexp_count`, `regexp_instr`, `regexp_like`, `regexp_substr`. Flags `i`, `g`, `c`, `n`, `x`, `w`, `q`
-  (invalid flag → `22023`). `substring(x FROM pattern)` and `substring(x, pattern)` extract the first match
-  (or first capture); `substring(... FOR escape)` (SQL:2003 regular expressions, as `SIMILAR TO`) gives `0A000`.
+  (invalid flag → `22023`; `g` only for `regexp_replace`/`regexp_matches`). `substring(x FROM pattern)` and
+  `substring(x, pattern)` extract the first match (or first capture); `substring(... FOR escape)` and
+  `SIMILAR TO` work via SQL:2003 regular expressions translated to AREs.
+  Verified against PostgreSQL 19 in CI: lookbehind `(?<=...)`/`(?<!...)` and `(?#comments)` are supported,
+  replacement escapes behave as in PostgreSQL (unknown escapes stay literal, missing groups expand to empty).
 
 ## [0.4.0] – 2026-12-13
 

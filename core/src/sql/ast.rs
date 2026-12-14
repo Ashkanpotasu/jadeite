@@ -34,6 +34,8 @@ pub enum Expr {
     /// `IS [NOT] UNKNOWN`
     IsUnknown { expr: Box<Expr>, not: bool },
     Like { expr: Box<Expr>, pattern: Box<Expr>, escape: Option<Box<Expr>>, not: bool, ci: bool, pos: usize },
+    /// `x SIMILAR TO wzorzec` (wyrażenia SQL:2003, tłumaczone na ARE).
+    SimilarTo { expr: Box<Expr>, pattern: Box<Expr>, not: bool, pos: usize },
     In { expr: Box<Expr>, list: Vec<Expr>, not: bool, pos: usize },
     Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr>, not: bool, pos: usize },
     Cast { expr: Box<Expr>, to: DataType, pos: usize },
@@ -426,6 +428,10 @@ impl Expr {
                 if let Some(e) = escape {
                     e.visit_columns(f);
                 }
+            }
+            Expr::SimilarTo { expr, pattern, .. } => {
+                expr.visit_columns(f);
+                pattern.visit_columns(f);
             }
             Expr::In { expr, list, .. } => {
                 expr.visit_columns(f);

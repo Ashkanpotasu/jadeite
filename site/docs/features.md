@@ -72,9 +72,10 @@ PostgreSQL functions with PostgreSQL result types and error codes:
 - **Formatting:** `format` with `%s`, `%I`, `%L`, positional `%n$` and width specifiers (0.5.0).
 - **Regular expressions:** operators `~`, `~*`, `!~`, `!~*` and functions `regexp_replace`, `regexp_match`,
   `regexp_matches`, `regexp_split_to_array`, `regexp_split_to_table`, `regexp_count`, `regexp_instr`,
-  `regexp_like`, `regexp_substr`, `substring(x FROM pattern)` with a from-scratch ARE engine (0.5.0):
-  leftmost-longest matching, classes with POSIX `[:alpha:]`, backreferences, lookahead, word boundaries,
-  embedded options `(?i)`/`(?n)`/`(?q)`/`(?x)`/`(?w)` and function flags `i`/`g`/`c`/`n`/`x`/`w`/`q`.
+  `regexp_like`, `regexp_substr`, `substring(x FROM pattern)`, `substring(... FOR escape)` and `SIMILAR TO`
+  with a from-scratch ARE engine (0.5.0): leftmost-longest matching, classes with POSIX `[:alpha:]`,
+  backreferences, lookahead and lookbehind, word boundaries, `(?#comments)`, embedded options
+  `(?i)`/`(?n)`/`(?q)`/`(?x)`/`(?w)` and function flags `i`/`g`/`c`/`n`/`x`/`w`/`q` (PostgreSQL 19 semantics).
 - **Set-returning functions in `FROM`:** `generate_series`, `generate_subscripts`, `unnest`, `jsonb_array_elements`, `jsonb_each`,
   `jsonb_object_keys`. They support `WITH ORDINALITY` and are implicitly lateral.
 
