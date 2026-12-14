@@ -47,7 +47,7 @@ w cudzysłowach (`$."a"`, `$"x"`), filtr `?(...)` bez spacji, arytmetyka/unary w
 są dozwolone jako klucze; `$1` to zmienna. Kody: składnia **42601** (puste wejście 22P02), brak zmiennej **42704**
 twardo (nietłumiony przy `silent`). Sondy w `data/postgres/jsonpath.sql` (SRF `jsonb_path_query` pominięty, bo
 w Jadeite SRF tylko w FROM). Niezrobione: `.**{n}` (poziomy) i metody datetime (`.datetime()`, `.date()`, ...).
-Następny krok: **17a** (wydajność: odczyty overflow z pominięciem cache + cache wyższych poziomów).
+Następny krok: **17b** (wydajność: iterator B+drzewa bez dekodowania całego liścia). **Krok 17a gotowy** (czeka na commit właściciela): odczyt łańcuchów przepełnienia i backupu prosto do bufora bez współdzielonego cache (`PageRead::read_uncached`), bezalokacyjny `current_readers` w `ReadState`, `BTree::get` przez `PageRead::visit_page`/`PageCache::with_page` (bez `descend`/`Vec`, bez 4. odczytu liścia i bez atomowego `Arc::clone/drop`), `UpperCache` (256 slotów stron wewnętrznych per widok powyżej 64 odczytów) i `Db::get` bez `sql::now()`.
 
 ## Cel
 
@@ -225,10 +225,9 @@ czas i awarie – jak TigerBeetle).
      → błąd; w Javie `JadeiteDriver.restore`); cele `Until::Latest | Time | Commit(n) | Point(nazwa)`; sprzątanie `jadeite::prune_archive`
      (w Javie `JadeiteDriver.pruneArchive`); nazwany punkt przez SQL `pg_create_restore_point(nazwa)` zwracający tekst `X/Y` (numer
      transakcji, która go zapisze, jak `pg_lsn`). Szczegóły w „Ważnych cechach”.
-9. (opcjonalnie) Szybszy odczyt po fazie 4: pojedynczy get ~15% wolniejszy niż w fazie 3
-   (Arc + blokada odczytu cache + hash na każdą stronę), get 64 KiB ~4× wolniejszy (16 → 3,5 GiB/s,
-   kopia każdej strony łańcucha przez cache). Pomysły: mały cache górnych poziomów drzewa per
-   widok, czytanie łańcucha przepełnienia z pominięciem cache.
+9. ✅ Szybszy odczyt po fazie 4 (zrobione w 0.5.0 jako **17a**, 14 grudnia 2026): odczyt łańcuchów
+   przepełnienia z pominięciem cache, `PageCache::with_page` bez `Arc::clone/drop`, bezalokacyjny
+   `ReadState::current_readers`, `UpperCache` górnych poziomów drzewa per widok.
 10. (opcjonalnie) Iterator bez dekodowania całego liścia – pełny skan jest ~10% wolniejszy niż
    przed slotami, bo `Node::decode` idzie przez sloty.
 11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
@@ -438,8 +437,16 @@ czas i awarie – jak TigerBeetle).
      `canonical_output`/`syntax_errors`, integracyjny `jsonpath` + `jsonpath_format_21_file_still_works` (fixture
      `format21.jdt`, writer `write_format21_fixture`), JDBC `jsonpathTypeAndOperators`, sondy `data/postgres/jsonpath.sql`.
      Poza zakresem: `.**{n}` i metody datetime.
-   - **17a** wydajność odczytu: łańcuch przepełnienia z pominięciem cache + mały cache górnych poziomów drzewa per widok
-     (dziś get ~15% wolniejszy niż w fazie 3, wartości 64 KiB ~4× wolniejsze).
+   - ✅ **17a** wydajność odczytu (14 grudnia 2026):
+     `PageRead::read_uncached` (odczyt łańcuchów przepełnienia i `Snapshot::each_page` prosto do bufora na stosie, bez
+     `Arc::new` i bez zaśmiecania współdzielonego cache; `commit_inner` nie wkłada stron `Overflow` do cache),
+     `ReadState::current_readers` (brak alokacji `BTreeMap` przy `snapshot()`/`Drop`), `Db::get` bez `sql::now()`,
+     `BTree::get` bez `descend()` (brak `Vec` i 4. odczytu liścia) przez `PageRead::visit_page` / `PageCache::with_page`
+     (brak atomowego `Arc::clone/drop` przy trafieniu w cache – szczególnie na wielu wątkach), oraz prywatny dla widoku
+     `UpperCache` (256 slotów stron `Internal`, leniwie od 64 odczytów stron wewnętrznych, z unieważnianiem w `WriteView`).
+     Benchmark (mediana z 5 par vs `7fdb19d`): `get 64 KiB` **+64,8%** (54,7 → 90,1 tys./s ≈ 5,6 GiB/s),
+     `get spoza cache 65536 B` **+26,0% / +33,5%** (bez/z kompresją), `get losowy` 1/2/4/8 wątków **+12,4% / +11,1% / +12,3% / +20,6%**
+     (8 wątków: 3,04 → 3,66 mln/s), `SQL JOIN po kluczu` **+7,3%**. Test `read_optimizations_preserve_mvcc_and_savepoints`.
    - **17b** iterator bez dekodowania całego liścia (pełny skan ~10% wolniejszy niż przed slotami).
    - **17c** checkpoint przyrostowy / większy próg dla dużych transakcji (duża transakcja zapisuje dane dwa razy, ~−25% masowego insertu).
    Każdy krok z benchmarkiem/testami; luki SQL spoza listy (NATURAL, WITH ze zmianą danych, ramki RANGE/GROUPS, DEFERRABLE,
@@ -1501,6 +1508,12 @@ bez zmian (`SQL select po kluczu` −0,1%, `SQL pełny skan z filtrem` −0,0%, 
 +0,2%, `JOIN po kluczu` −0,1%, `CREATE INDEX USING gin` +3,6%, `@@ przez GIN` +1,4…+1,5%, `INSERT z GIN` +2,7%, HNSW −2,2…+2,8%);
 `SQL update po kluczu` −5,5%, `generate_series` −6,6% (krótki przebieg) oraz ten sam znany skok między kompilacjami dla nietkniętej kompresji
 `get spoza cache 65536 B / 2000 B` (−19,8% / −8,6%).
+
+Trzydziesta druga sesja – 0.5.0, krok 17a (mediana z 5, na przemian z `7fdb19d`): wyraźne przyspieszenie odczytów bez regresji.
+`get 64 KiB` +64,8% (54 650 → 90 085 op/s ≈ 5,6 GiB/s), `get spoza cache 65536 B` bez/z kompresją +26,0% / +33,5% (72,4 → 91,3 tys. / 49,4 → 66,0 tys.),
+`get spoza cache 2000 B` z kompresją +8,2%, `get losowy` 1/2/4/8 wątków +12,4% / +11,1% / +12,3% / +20,6% (1 wątek 1,25 → 1,41 mln/s,
+8 wątków 3,04 → 3,66 mln/s), `SQL JOIN po kluczu głównym` +7,3% (1,14 → 1,22 mln/s), `SQL select przez indeks` +2,0%, `insert 64 KiB` +5,2%,
+`CREATE INDEX USING gin` +4,5%. (Próg `UpperCache` podniesiony z 16 do 64 stron wewnętrznych, żeby krótkie zapytania zakresowe 20 wierszy nie alokowały tablicy.)
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

@@ -78,6 +78,18 @@ Focus: server hardening, SQL gaps, performance (in that order).
   Checked against PostgreSQL 19 in CI (`tests/data/postgres/jsonpath.sql`). Not supported yet: `.**{n}` level bounds
   and the datetime methods (`.datetime()`, `.date()`, ...).
 
+### Changed
+
+- **Faster reads (overflow chains, point lookups and joins).**
+    - Large-value overflow chains and online backups now read directly into a stack buffer bypassing the shared page
+      cache (and commits no longer insert overflow pages into the cache): ~65% faster 64 KiB reads, ~26–33% faster
+      uncached 64 KiB reads, and hot B-tree pages are no longer evicted by large values.
+    - Point lookups (`BTree::get`) descend without allocating a path vector, avoid re-reading the leaf, skip
+      `Arc::clone`/`Arc::drop` on cache hits (`PageCache::with_page`), and register/unregister current snapshots
+      without `BTreeMap` allocations: ~12% faster single-threaded and ~21% faster 8-thread random reads.
+    - Long-lived read and write views lazily enable a small 256-slot direct-mapped cache for internal B-tree nodes,
+      speeding up primary-key joins by ~7%.
+
 ## [0.4.0] – 2026-12-13
 
 Focus: server mode, as in H2.

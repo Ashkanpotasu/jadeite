@@ -194,6 +194,13 @@ fn known_page_len(db: &dyn Storage, buf: &mut PageBuf) -> Result<Option<usize>> 
 pub(crate) trait PageRead: Send {
     /// Strona do odczytu; referencja ważna do następnego wywołania.
     fn read(&mut self, id: PageId) -> Result<&PageBuf>;
+    /// Czyta stronę i przekazuje ją do `f` bez klonowania `Arc` przy trafieniu we współdzielonym cache.
+    fn visit_page(&mut self, id: PageId, f: &mut dyn FnMut(&PageBuf)) -> Result<()> {
+        f(self.read(id)?);
+        Ok(())
+    }
+    /// Czyta stronę prosto do `dst` z pominięciem współdzielonego cache (łańcuchy przepełnienia, kopia zapasowa).
+    fn read_uncached(&mut self, id: PageId, dst: &mut PageBuf) -> Result<()>;
     fn header(&self) -> &Header;
 }
 
@@ -214,6 +221,13 @@ pub(crate) trait PageWrite: PageRead {
 impl<T: PageRead + ?Sized> PageRead for &mut T {
     fn read(&mut self, id: PageId) -> Result<&PageBuf> {
         (**self).read(id)
+    }
+    #[inline]
+    fn visit_page(&mut self, id: PageId, f: &mut dyn FnMut(&PageBuf)) -> Result<()> {
+        (**self).visit_page(id, f)
+    }
+    fn read_uncached(&mut self, id: PageId, dst: &mut PageBuf) -> Result<()> {
+        (**self).read_uncached(id, dst)
     }
     fn header(&self) -> &Header {
         (**self).header()
@@ -293,7 +307,9 @@ struct ReadState {
     /// Ostatni commit widoczny dla nowych czytelników.
     visible_lsn: u64,
     visible_header: Header,
-    /// Aktywne snapshoty: LSN → liczba czytelników.
+    /// Liczba czytelników na bieżącym `visible_lsn` (bez alokacji `BTreeMap` przy każdym `snapshot()`).
+    current_readers: usize,
+    /// Starsze aktywne snapshoty (`lsn < visible_lsn`): LSN → liczba czytelników.
     readers: BTreeMap<u64, usize>,
 }
 
@@ -463,7 +479,14 @@ impl Pager {
             versions: RwLock::new(Versions::default()),
             versioned: AtomicUsize::new(0),
             read_state: (0..READER_SHARDS)
-                .map(|_| Mutex::new(ReadState { visible_lsn: 0, visible_header: header, readers: BTreeMap::new() }))
+                .map(|_| {
+                    Mutex::new(ReadState {
+                        visible_lsn: 0,
+                        visible_header: header,
+                        current_readers: 0,
+                        readers: BTreeMap::new(),
+                    })
+                })
                 .collect(),
             writer: Mutex::new(Some(WriterState {
                 wal: writer,
@@ -519,12 +542,16 @@ impl Pager {
         // wszystkie części) albo widzi tego czytelnika, albo czytelnik widzi już nowy stan.
         let mut rs = lock(&self.read_state[shard]);
         let (lsn, header) = (rs.visible_lsn, rs.visible_header);
-        *rs.readers.entry(lsn).or_insert(0) += 1;
+        rs.current_readers += 1;
         Snapshot { pager: self, lsn, header, shard }
     }
 
     fn unregister(&self, lsn: u64, shard: usize) {
         let mut rs = lock(&self.read_state[shard]);
+        if lsn == rs.visible_lsn {
+            rs.current_readers -= 1;
+            return;
+        }
         if let Some(n) = rs.readers.get_mut(&lsn) {
             *n -= 1;
             if *n == 0 {
@@ -536,6 +563,22 @@ impl Pager {
     /// Wersja strony widoczna w snapshocie `lsn`.
     fn get_page(&self, id: PageId, lsn: u64) -> Result<Arc<PageBuf>> {
         self.page_version(id, lsn, true)
+    }
+
+    /// Próbuje wykonać `f` na stronie wprost ze współdzielonego cache, bez klonowania `Arc`.
+    /// `None` = strona nie jest w cache (trzeba wczytać przez `get_page`).
+    #[inline]
+    fn with_cached<R>(&self, id: PageId, lsn: u64, f: impl FnOnce(&PageBuf) -> R) -> Option<R> {
+        if self.versioned.load(Ordering::Acquire) == 0 {
+            return self.cache.with_page((id, 0), f);
+        }
+        let v = self.versions.read().unwrap_or_else(|e| e.into_inner());
+        let key = match v.lookup(id, lsn) {
+            Some((vlsn, _)) => (id, vlsn),
+            None => (id, 0),
+        };
+        drop(v);
+        self.cache.with_page(key, f)
     }
 
     /// Jak `get_page`; `keep = false` nie wkłada przeczytanej strony do cache
@@ -563,6 +606,23 @@ impl Pager {
         Ok(page)
     }
 
+    /// Czyta wersję strony widoczną w snapshocie `lsn` prosto do `dst`, z pominięciem współdzielonego cache
+    /// (bez `Arc::new`, blokad cache i wypychania gorących stron drzewa).
+    #[inline]
+    fn read_uncached(&self, id: PageId, lsn: u64, dst: &mut PageBuf) -> Result<()> {
+        if self.versioned.load(Ordering::Acquire) == 0 {
+            return self.load_into(&*self.db, crypto::page_offset(self.layout.page_len(), id), id, dst);
+        }
+        let v = self.versions.read().unwrap_or_else(|e| e.into_inner());
+        match v.lookup(id, lsn) {
+            Some((_, off)) => self.load_into(&*self.wal, off, id, dst),
+            None => {
+                drop(v);
+                self.load_into(&*self.db, crypto::page_offset(self.layout.page_len(), id), id, dst)
+            }
+        }
+    }
+
     fn load_from_db(&self, id: PageId, keep: bool) -> Result<Arc<PageBuf>> {
         if let Some(p) = self.cache.get((id, 0)) {
             return Ok(p);
@@ -578,11 +638,17 @@ impl Pager {
     fn load(&self, file: &dyn Storage, off: u64, id: PageId) -> Result<Arc<PageBuf>> {
         let mut page = Arc::new([0u8; PAGE_SIZE]);
         let buf = Arc::get_mut(&mut page).expect("not shared yet");
+        self.load_into(file, off, id, buf)?;
+        Ok(page)
+    }
+
+    #[inline]
+    fn load_into(&self, file: &dyn Storage, off: u64, id: PageId, buf: &mut PageBuf) -> Result<()> {
         self.layout.read(file, off, id, buf)?;
         if !verify(buf, id) {
             return Err(Error::Corruption(format!("checksum mismatch on page {id}")));
         }
-        Ok(page)
+        Ok(())
     }
 
     // ---------------------------------------------------------------- zapis
@@ -620,6 +686,8 @@ impl Pager {
             dirty: PageMap::default(),
             header_dirty: false,
             last: None,
+            reads: 0,
+            upper: None,
             points: Vec::new(),
         };
         self.check_poisoned()?; // przy błędzie `view` oddaje stan pisarza w Drop
@@ -644,6 +712,11 @@ impl Pager {
         for part in &self.read_state {
             let mut rs = lock(part);
             if lsn > rs.visible_lsn {
+                if rs.current_readers > 0 {
+                    let (old_lsn, old_n) = (rs.visible_lsn, rs.current_readers);
+                    *rs.readers.entry(old_lsn).or_insert(0) += old_n;
+                    rs.current_readers = 0;
+                }
                 rs.visible_lsn = lsn;
                 rs.visible_header = header;
             }
@@ -779,7 +852,17 @@ impl Pager {
         let limit = {
             // Wszystkie części naraz (zawsze w tej samej kolejności – bez zakleszczeń).
             let parts: Vec<_> = self.read_state.iter().map(lock).collect();
-            let oldest = parts.iter().filter_map(|rs| rs.readers.keys().next().copied()).min();
+            let oldest = parts
+                .iter()
+                .filter_map(|rs| {
+                    let old = rs.readers.keys().next().copied();
+                    let cur = (rs.current_readers > 0).then_some(rs.visible_lsn);
+                    match (old, cur) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    }
+                })
+                .min();
             oldest.unwrap_or(u64::MAX).min(st.written_lsn)
         };
         let (mut todo, complete) = {
@@ -878,7 +961,7 @@ pub(crate) struct Snapshot<'a> {
 impl<'a> Snapshot<'a> {
     /// Lekki widok do czytania stron (bez rejestracji – snapshot musi żyć dłużej niż widok).
     pub fn view(&self) -> View<'a> {
-        View { pager: self.pager, lsn: self.lsn, header: self.header, last: None }
+        View { pager: self.pager, lsn: self.lsn, header: self.header, last: None, reads: 0, upper: None }
     }
 
     pub fn header(&self) -> &Header {
@@ -888,8 +971,10 @@ impl<'a> Snapshot<'a> {
     /// Przekazuje po kolei wszystkie strony snapshotu (0 = nagłówek), sprawdzone i odszyfrowane,
     /// z pominięciem cache.
     pub fn each_page(&self, mut f: impl FnMut(PageId, &PageBuf) -> Result<()>) -> Result<()> {
+        let mut buf = [0u8; PAGE_SIZE];
         for id in 0..self.header.page_count {
-            f(id, &*self.pager.page_version(id, self.lsn, false)?)?;
+            self.pager.read_uncached(id, self.lsn, &mut buf)?;
+            f(id, &buf)?;
         }
         Ok(())
     }
@@ -897,7 +982,12 @@ impl<'a> Snapshot<'a> {
 
 impl Clone for Snapshot<'_> {
     fn clone(&self) -> Self {
-        *lock(&self.pager.read_state[self.shard]).readers.entry(self.lsn).or_insert(0) += 1;
+        let mut rs = lock(&self.pager.read_state[self.shard]);
+        if self.lsn == rs.visible_lsn {
+            rs.current_readers += 1;
+        } else {
+            *rs.readers.entry(self.lsn).or_insert(0) += 1;
+        }
         Snapshot { pager: self.pager, lsn: self.lsn, header: self.header, shard: self.shard }
     }
 }
@@ -908,20 +998,127 @@ impl Drop for Snapshot<'_> {
     }
 }
 
+/// Mały, prywatny dla widoku cache górnych poziomów B+drzewa (`PageType::Internal`), bezpośrednio
+/// adresowany: trafienie bez blokady `RwLock`, bez `HashMap` i bez atomowego `Arc::clone/drop`.
+/// Włączany dopiero po `UPPER_THRESHOLD` odczytach stron wewnętrznych, żeby krótkie zapytania
+/// (`db.get`, `SELECT` po kluczu lub indeksie, `HNSW`) nie płaciły za alokację.
+const UPPER_SLOTS: usize = 256;
+const UPPER_THRESHOLD: u32 = 64;
+
+struct UpperCache {
+    slots: [(PageId, Option<Arc<PageBuf>>); UPPER_SLOTS],
+}
+
+impl UpperCache {
+    fn new() -> Box<UpperCache> {
+        Box::new(UpperCache { slots: std::array::from_fn(|_| (0, None)) })
+    }
+
+    #[inline]
+    fn slot(id: PageId) -> usize {
+        (id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
+    }
+
+    #[inline]
+    fn contains(&self, id: PageId) -> bool {
+        let (sid, ref page) = self.slots[Self::slot(id)];
+        sid == id && page.is_some()
+    }
+
+    #[inline]
+    fn get(&self, id: PageId) -> &PageBuf {
+        self.slots[Self::slot(id)].1.as_deref().expect("checked by contains")
+    }
+
+    #[inline]
+    fn insert(&mut self, id: PageId, page: Arc<PageBuf>) -> &PageBuf {
+        let entry = &mut self.slots[Self::slot(id)];
+        *entry = (id, Some(page));
+        entry.1.as_deref().expect("just inserted")
+    }
+
+    #[inline]
+    fn invalidate(&mut self, id: PageId) {
+        let entry = &mut self.slots[Self::slot(id)];
+        if entry.0 == id {
+            *entry = (0, None);
+        }
+    }
+}
+
 /// Widok stron w snapshocie.
 pub(crate) struct View<'a> {
     pager: &'a Pager,
     lsn: u64,
     header: Header,
     /// Ostatnio czytana strona – referencja z `read` wskazuje tutaj.
-    last: Option<Arc<PageBuf>>,
+    last: Option<(PageId, Arc<PageBuf>)>,
+    /// Odczyty spoza cache lokalnego – `upper` alokujemy dopiero po kilku odczytach (krótki `db.get` nie płaci za alokację).
+    reads: u32,
+    upper: Option<Box<UpperCache>>,
 }
 
 impl PageRead for View<'_> {
     fn read(&mut self, id: PageId) -> Result<&PageBuf> {
         check_id(id, &self.header)?;
+        if self.last.as_ref().is_some_and(|(lid, _)| *lid == id) {
+            return Ok(&self.last.as_ref().unwrap().1);
+        }
+        if self.upper.as_ref().is_some_and(|u| u.contains(id)) {
+            return Ok(self.upper.as_ref().unwrap().get(id));
+        }
         let page = self.pager.get_page(id, self.lsn)?;
-        Ok(&**self.last.insert(page))
+        if page[OFF_TYPE] == PageType::Internal as u8 {
+            self.reads = self.reads.saturating_add(1);
+            if self.upper.is_some() || self.reads >= UPPER_THRESHOLD {
+                let u = self.upper.get_or_insert_with(UpperCache::new);
+                return Ok(u.insert(id, page));
+            }
+        }
+        Ok(&self.last.insert((id, page)).1)
+    }
+
+    #[inline]
+    fn visit_page(&mut self, id: PageId, f: &mut dyn FnMut(&PageBuf)) -> Result<()> {
+        check_id(id, &self.header)?;
+        if let Some(u) = &self.upper
+            && u.contains(id)
+        {
+            f(u.get(id));
+            return Ok(());
+        }
+        if let Some((lid, ref page)) = self.last
+            && lid == id
+        {
+            f(page);
+            return Ok(());
+        }
+        // Trafienie we współdzielonym cache bez atomowego `Arc::clone/drop`; gorące strony wewnętrzne
+        // długiego widoku trafiają do `upper`, żeby kolejne zejścia obyły się nawet bez blokady cache.
+        let mut is_internal = false;
+        if let Some(done) = self.pager.with_cached(id, self.lsn, |buf| {
+            is_internal = buf[OFF_TYPE] == PageType::Internal as u8;
+            if is_internal && (self.upper.is_some() || self.reads.saturating_add(1) >= UPPER_THRESHOLD) {
+                false
+            } else {
+                f(buf);
+                true
+            }
+        }) {
+            if is_internal {
+                self.reads = self.reads.saturating_add(1);
+            }
+            if done {
+                return Ok(());
+            }
+        }
+        f(self.read(id)?);
+        Ok(())
+    }
+
+    fn read_uncached(&mut self, id: PageId, dst: &mut PageBuf) -> Result<()> {
+        check_id(id, &self.header)?;
+        self.pager.read_uncached(id, self.lsn, dst)
     }
 
     fn header(&self) -> &Header {
@@ -947,7 +1144,9 @@ pub(crate) struct WriteView<'a> {
     header_dirty: bool,
     /// Snapshot, na którym transakcja pracuje (ostatni zapisany commit).
     base_lsn: u64,
-    last: Option<Arc<PageBuf>>,
+    last: Option<(PageId, Arc<PageBuf>)>,
+    reads: u32,
+    upper: Option<Box<UpperCache>>,
     /// Punkty przywracania utworzone w tej transakcji (`pg_create_restore_point`).
     points: Vec<String>,
 }
@@ -995,6 +1194,7 @@ impl WriteView<'_> {
     pub fn rollback_to(&mut self, mark: &Mark) {
         self.dirty.clear();
         self.last = None;
+        self.upper = None;
         self.st().wal.rewind(&mark.wal);
         self.header = mark.header;
         self.header_dirty = mark.header_dirty;
@@ -1083,10 +1283,13 @@ impl WriteView<'_> {
         }
         let commit_lsn = st.wal.next_lsn() - 1;
         pager.publish(&frames);
-        // Zatwierdzone strony od razu do cache (bez ponownego czytania z WAL).
+        // Zatwierdzone strony od razu do cache (bez ponownego czytania z WAL); strony przepełnienia pomijamy,
+        // bo ich odczyt i tak omija cache, więc tylko wypychałyby gorące strony B+drzewa.
         let lsn_of: PageMap<u64> = frames.iter().map(|f| (f.page, f.lsn)).collect();
         for (id, buf) in pages {
-            if let Some(&lsn) = lsn_of.get(&id) {
+            if buf[OFF_TYPE] != PageType::Overflow as u8
+                && let Some(&lsn) = lsn_of.get(&id)
+            {
                 pager.cache.insert((id, lsn), Arc::from(buf));
             }
         }
@@ -1115,6 +1318,8 @@ impl Drop for WriteView<'_> {
                     header_dirty: false,
                     base_lsn: st.written_lsn,
                     last: None,
+                    reads: 0,
+                    upper: None,
                     points: std::mem::take(&mut self.points),
                 };
                 match points.commit_inner(&mut st) {
@@ -1160,24 +1365,58 @@ pub(crate) fn random_lineage() -> Result<u64> {
     Ok(u64::from_le_bytes(b).max(1))
 }
 
+impl WriteView<'_> {
+    #[inline]
+    fn invalidate_local(&mut self, id: PageId) {
+        if self.last.as_ref().is_some_and(|(lid, _)| *lid == id) {
+            self.last = None;
+        }
+        if let Some(u) = &mut self.upper {
+            u.invalidate(id);
+        }
+    }
+}
+
 impl PageRead for WriteView<'_> {
     fn read(&mut self, id: PageId) -> Result<&PageBuf> {
         check_id(id, &self.header)?;
         if self.dirty.contains_key(&id) {
             return Ok(&self.dirty[&id]);
         }
+        if self.last.as_ref().is_some_and(|(lid, _)| *lid == id) {
+            return Ok(&self.last.as_ref().unwrap().1);
+        }
+        if self.upper.as_ref().is_some_and(|u| u.contains(id)) {
+            return Ok(self.upper.as_ref().unwrap().get(id));
+        }
         if let Some(f) = self.st().wal.pending.get(&id).copied() {
             // Strona tej transakcji wypchnięta wcześniej do WAL – wraca do prywatnych.
             let mut buf = Box::new([0u8; PAGE_SIZE]);
-            self.pager.layout.read(&*self.pager.wal, f.off, id, &mut buf)?;
-            if !verify(&buf, id) {
-                return Err(Error::Corruption(format!("checksum mismatch on page {id}")));
-            }
+            self.pager.load_into(&*self.pager.wal, f.off, id, &mut buf)?;
             self.insert_dirty(id, buf)?;
             return Ok(&self.dirty[&id]);
         }
         let page = self.pager.get_page(id, self.base_lsn)?;
-        Ok(&**self.last.insert(page))
+        if page[OFF_TYPE] == PageType::Internal as u8 {
+            self.reads = self.reads.saturating_add(1);
+            if self.upper.is_some() || self.reads >= UPPER_THRESHOLD {
+                let u = self.upper.get_or_insert_with(UpperCache::new);
+                return Ok(u.insert(id, page));
+            }
+        }
+        Ok(&self.last.insert((id, page)).1)
+    }
+
+    fn read_uncached(&mut self, id: PageId, dst: &mut PageBuf) -> Result<()> {
+        check_id(id, &self.header)?;
+        if let Some(buf) = self.dirty.get(&id) {
+            dst.copy_from_slice(&buf[..]);
+            return Ok(());
+        }
+        if let Some(f) = self.st().wal.pending.get(&id).copied() {
+            return self.pager.load_into(&*self.pager.wal, f.off, id, dst);
+        }
+        self.pager.read_uncached(id, self.base_lsn, dst)
     }
 
     fn header(&self) -> &Header {
@@ -1193,6 +1432,7 @@ impl PageWrite for WriteView<'_> {
     fn write(&mut self, id: PageId) -> Result<&mut PageBuf> {
         if !self.dirty.contains_key(&id) {
             let copy = Box::new(*self.read(id)?);
+            self.invalidate_local(id);
             if !self.dirty.contains_key(&id) {
                 self.insert_dirty(id, copy)?;
             }
@@ -1202,6 +1442,7 @@ impl PageWrite for WriteView<'_> {
 
     fn overwrite(&mut self, id: PageId) -> Result<&mut PageBuf> {
         check_id(id, &self.header)?;
+        self.invalidate_local(id);
         if !self.dirty.contains_key(&id) {
             self.insert_dirty(id, Box::new([0u8; PAGE_SIZE]))?;
         }
@@ -1282,6 +1523,65 @@ mod tests {
         let db = open();
         assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
         assert_eq!(db.execute("INSERT INTO t VALUES (1)", &[]).unwrap(), 1);
+        db.check_integrity().unwrap();
+    }
+
+    /// Sprawdza krawędzie optymalizacji 17a: `current_readers` przy klonowaniu snapshotu po nowszym commicie,
+    /// `UpperCache` w długim `View`/`WriteView` z podziałami i savepointem oraz `read_uncached` dla overflow
+    /// w `dirty`, po `spill()`, w WAL i po checkpoincie.
+    #[test]
+    fn read_optimizations_preserve_mvcc_and_savepoints() {
+        let disk = SimDisk::new(2);
+        // Mały cache (16 stron) wymusza spill() dla dużych wartości i podziały B+drzewa.
+        let opts = Options { cache_pages: 16, sync: SyncMode::Normal, ..Default::default() };
+        let db = Db::open_storage(disk.file(0), disk.file(1), opts).unwrap();
+        let big1 = vec![0xA5u8; 20 * 1024];
+        let big2 = vec![0x5Au8; 20 * 1024];
+
+        // 1. Duża wartość: w dirty → po spill() → po commicie (WAL) → po checkpoincie (plik bazy)
+        let mut tx = db.begin().unwrap();
+        for i in 0..400u32 {
+            tx.put(&i.to_be_bytes(), &[i as u8; 80]).unwrap();
+        }
+        tx.put(b"big", &big1).unwrap();
+        assert_eq!(tx.get(b"big").unwrap().as_deref(), Some(&big1[..]));
+        // Savepoint + zmiana dużej wartości i wielu małych (unieważnienie UpperCache przy write/rollback_to)
+        tx.savepoint("sp").unwrap();
+        tx.put(b"big", &big2).unwrap();
+        for i in 0..200u32 {
+            tx.put(&i.to_be_bytes(), &[0xFF; 80]).unwrap();
+        }
+        assert_eq!(tx.get(b"big").unwrap().as_deref(), Some(&big2[..]));
+        tx.rollback_to("sp").unwrap();
+        assert_eq!(tx.get(b"big").unwrap().as_deref(), Some(&big1[..]));
+        assert_eq!(tx.get(&0u32.to_be_bytes()).unwrap().as_deref(), Some(&[0u8; 80][..]));
+        tx.commit().unwrap();
+
+        // 2. Snapshot stary + nowszy commit + klon starego snapshotu + checkpoint: stary nadal widzi big1
+        let snap1 = db.pager.snapshot();
+        assert_eq!(crate::btree::BTree::new(snap1.view(), crate::btree::Root::Kv).get(b"big").unwrap().as_deref(), Some(&big1[..]));
+        db.put(b"big", &big2).unwrap();
+        let snap2 = db.pager.snapshot();
+        // Klonowanie starego snapshotu (już w `readers`, nie `current_readers`) i równoległy checkpoint
+        let snap1_clone = snap1.clone();
+        db.checkpoint().unwrap();
+        assert_eq!(crate::btree::BTree::new(snap1.view(), crate::btree::Root::Kv).get(b"big").unwrap().as_deref(), Some(&big1[..]));
+        assert_eq!(crate::btree::BTree::new(snap1_clone.view(), crate::btree::Root::Kv).get(b"big").unwrap().as_deref(), Some(&big1[..]));
+        assert_eq!(crate::btree::BTree::new(snap2.view(), crate::btree::Root::Kv).get(b"big").unwrap().as_deref(), Some(&big2[..]));
+        // Długi odczyt na jednym widoku (przekracza UPPER_THRESHOLD = 64 i używa UpperCache)
+        let mut view = snap2.view();
+        for i in 0..400u32 {
+            assert_eq!(
+                crate::btree::BTree::new(&mut view, crate::btree::Root::Kv).get(&i.to_be_bytes()).unwrap().as_deref(),
+                Some(&[i as u8; 80][..])
+            );
+        }
+        drop(view);
+        drop(snap1);
+        drop(snap1_clone);
+        drop(snap2);
+        db.checkpoint().unwrap();
+        assert_eq!(db.get(b"big").unwrap().as_deref(), Some(&big2[..]));
         db.check_integrity().unwrap();
     }
 }

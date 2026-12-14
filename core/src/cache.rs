@@ -101,6 +101,17 @@ impl PageCache {
         Some(slot.page.clone())
     }
 
+    /// Czyta stronę z cache bez klonowania `Arc` (zero atomowych zmian licznika referencji – szczególnie ważne przy wielu wątkach).
+    #[inline]
+    pub fn with_page<R>(&self, key: Key, f: impl FnOnce(&PageBuf) -> R) -> Option<R> {
+        let s = self.shard(key.0).read().unwrap_or_else(|e| e.into_inner());
+        let slot = s.slots[*s.map.get(&key)?].as_ref().expect("mapped slot is occupied");
+        if !slot.referenced.load(Ordering::Relaxed) {
+            slot.referenced.store(true, Ordering::Relaxed);
+        }
+        Some(f(&slot.page))
+    }
+
     pub fn insert(&self, key: Key, page: Arc<PageBuf>) {
         let mut s = self.shard(key.0).write().unwrap_or_else(|e| e.into_inner());
         if s.map.contains_key(&key) {

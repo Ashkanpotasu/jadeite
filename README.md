@@ -293,8 +293,8 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 |---|---|
 | insert sekwencyjny (1 transakcja) | ~2 300 000 |
 | insert losowy (1 transakcja) | ~1 000 000 |
-| get losowy, 1 wątek | ~1 350 000 |
-| get losowy, 8 wątków | ~2 800 000 |
+| get losowy, 1 wątek | ~1 410 000 |
+| get losowy, 8 wątków | ~3 660 000 |
 | pełny skan | ~16 000 000 |
 | autocommit, `SyncMode::Full` (fsync przy każdym commicie) | ~250 |
 | autocommit, `SyncMode::Full`, 8 wątków (group commit) | ~1 000 |
@@ -302,7 +302,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 | odczyt strony spoza cache: zwykła / zaszyfrowana baza | ~655 000 / ~330 000 |
 | kopia zapasowa online: zwykła / zaszyfrowana baza | ~3 200 / ~1 300 MiB/s |
 | dokumenty JSON 2 KB: zapis bez / z kompresją | ~430 / ~630 MiB/s (plik 393 → 79 MiB) |
-| dokumenty JSON 64 KiB: odczyt spoza cache bez / z kompresją | ~74 000 / ~69 000 (plik 133 → 39 MiB) |
+| dokumenty JSON 64 KiB: odczyt spoza cache bez / z kompresją | ~91 000 / ~66 000 (plik 133 → 39 MiB) |
 | SQL: INSERT (1 transakcja) | ~1 240 000 |
 | SQL: INSERT z `IDENTITY` i losowym `UNIQUE` (1 transakcja) | ~930 000 |
 | SQL: SELECT po kluczu głównym | ~1 050 000 |
@@ -311,7 +311,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 | SQL: `ORDER BY k DESC LIMIT 20` przez indeks | ~70 000 |
 | SQL: UPDATE po kluczu głównym (1 transakcja) | ~480 000 |
 | SQL: GROUP BY, 100 grup | ~4 500 000 wierszy/s |
-| SQL: JOIN 1 mln × 1 mln wierszy (po kluczu / tablica skrótów) | ~1 070 000 / ~980 000 wierszy/s |
+| SQL: JOIN 1 mln × 1 mln wierszy (po kluczu / tablica skrótów) | ~1 220 000 / ~1 030 000 wierszy/s |
 | SQL: UNION 2 × 1 mln wierszy | ~3 600 000 wierszy/s |
 | SQL: `row_number()` w 100 grupach | ~2 000 000 wierszy/s |
 | SQL: `generate_series` | ~26 000 000 wierszy/s |
@@ -373,7 +373,6 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 - Kompresowane są tylko duże wartości (> ~1 KB), każda osobno; strony drzewa nie są kompresowane.
 - Jedna transakcja pisząca naraz (czytelników dowolnie wielu); współbieżni pisarze – później.
 - `SyncMode::Full` na macOS: ~250 commitów/s z jednego wątku (koszt prawdziwego fsync); wiele wątków dzieli fsync.
-- Odczyt z jednego wątku ~15% wolniejszy niż w fazie 3 (koszt współdzielonego cache), duże wartości czytane ~4× wolniej.
 - Klucz ≤ 512 B, wartość ≤ 1 GiB i w całości w pamięci (brak strumieniowania BLOB-ów).
 - Liście nie są scalane po usunięciach (puste są zwalniane, niedopełnione zostają).
 

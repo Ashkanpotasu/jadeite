@@ -703,15 +703,30 @@ impl<P: PageRead> BTree<P> {
     }
 
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if self.root() == 0 {
+        enum Step {
+            Next(PageId),
+            Found(Option<Payload>),
+        }
+        let mut id = self.root();
+        if id == 0 {
             return Ok(None);
         }
-        let (_, leaf, _) = self.descend(key)?;
-        let buf = self.pager.read(leaf)?;
-        match raw_leaf_get(buf, leaf, key)? {
-            Some(p) => Ok(Some(self.materialize(p)?)),
-            None => Ok(None),
+        for _ in 0..=MAX_DEPTH {
+            let mut step: Result<Step> = Ok(Step::Found(None));
+            self.pager.visit_page(id, &mut |buf| {
+                step = match buf[OFF_TYPE] {
+                    t if t == PageType::Internal as u8 => raw_child(buf, id, key).map(|(c, _, _)| Step::Next(c)),
+                    t if t == PageType::Leaf as u8 => raw_leaf_get(buf, id, key).map(Step::Found),
+                    other => Err(Error::Corruption(format!("page {id}: unexpected page type {other}"))),
+                };
+            })?;
+            match step? {
+                Step::Next(child) => id = child,
+                Step::Found(Some(p)) => return Ok(Some(self.materialize(p)?)),
+                Step::Found(None) => return Ok(None),
+            }
         }
+        Err(Error::Corruption("tree too deep (cycle?)".into()))
     }
 
     /// Zamienia wartość z liścia na pełne bajty (dla przepełnienia czyta łańcuch).
@@ -1210,6 +1225,21 @@ impl PageRead for Source<'_> {
         match self {
             Source::Snapshot { view: v, .. } | Source::View(v) => v.read(id),
             Source::Borrowed(p) => p.read(id),
+            Source::Failed(_) => Err(Error::TransactionAborted),
+        }
+    }
+    #[inline]
+    fn visit_page(&mut self, id: PageId, f: &mut dyn FnMut(&PageBuf)) -> Result<()> {
+        match self {
+            Source::Snapshot { view: v, .. } | Source::View(v) => v.visit_page(id, f),
+            Source::Borrowed(p) => p.visit_page(id, f),
+            Source::Failed(_) => Err(Error::TransactionAborted),
+        }
+    }
+    fn read_uncached(&mut self, id: PageId, dst: &mut PageBuf) -> Result<()> {
+        match self {
+            Source::Snapshot { view: v, .. } | Source::View(v) => v.read_uncached(id, dst),
+            Source::Borrowed(p) => p.read_uncached(id, dst),
             Source::Failed(_) => Err(Error::TransactionAborted),
         }
     }

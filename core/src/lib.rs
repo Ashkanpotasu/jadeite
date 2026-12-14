@@ -249,7 +249,7 @@ impl Db {
 
     /// Odczyt z bieżącego snapshotu.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.read().get(key)
+        BTree::new(self.pager.snapshot().view(), Root::Kv).get(key)
     }
 
     /// Usuwa klucz (autocommit). Zwraca `true`, jeśli istniał.

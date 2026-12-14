@@ -81,19 +81,20 @@ fn checked_len<P: PageRead + ?Sized>(pager: &P, first: PageId, len: u32) -> Resu
 fn walk<P: PageRead + ?Sized>(pager: &mut P, first: PageId, len: u32, mut f: impl FnMut(PageId, &[u8])) -> Result<()> {
     let mut remaining = checked_len(pager, first, len)?;
     let mut id = first;
+    let mut buf = [0u8; PAGE_SIZE];
     loop {
-        let buf = pager.read(id)?;
+        pager.read_uncached(id, &mut buf)?;
         let corrupt = |what: &str| Error::Corruption(format!("overflow page {id}: {what}"));
         if buf[OFF_TYPE] != PageType::Overflow as u8 {
             return Err(corrupt("not an overflow page"));
         }
-        let used = get_u16(buf, OFF_USED) as usize;
+        let used = get_u16(&buf, OFF_USED) as usize;
         if used != remaining.min(OVERFLOW_CAP) {
             return Err(corrupt("length does not match the value length"));
         }
         f(id, &buf[OFF_DATA..OFF_DATA + used]);
         remaining -= used;
-        let next = get_u64(buf, OFF_NEXT);
+        let next = get_u64(&buf, OFF_NEXT);
         if remaining == 0 {
             if next != 0 {
                 return Err(corrupt("chain longer than the value"));
