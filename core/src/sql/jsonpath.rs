@@ -105,7 +105,7 @@ pub struct Path {
 }
 
 fn syntax(msg: &str) -> Error {
-    sql_err("22P02", format!("invalid input syntax for type jsonpath: {msg}"))
+    sql_err("42601", format!("syntax error in jsonpath: {msg}"))
 }
 
 fn runtime(msg: String) -> Error {
@@ -275,9 +275,37 @@ impl P {
         self.skip_ws();
         if self.peek() == Some('!') && self.chars.get(self.i + 1) != Some(&'=') {
             self.i += 1;
-            return Ok(Expr::Not(Box::new(self.not()?)));
+            // jak w PostgreSQL: `!` dotyczy tylko predykatu w nawiasach albo `exists(...)`
+            return Ok(Expr::Not(Box::new(self.delimited_predicate()?)));
         }
         self.cmp()
+    }
+
+    /// `'(' predicate ')'` albo `exists '(' expr ')'` (jak `delimited_predicate` w gramatyce PG).
+    fn delimited_predicate(&mut self) -> Result<Expr> {
+        self.skip_ws();
+        if self.peek() == Some('(') {
+            self.i += 1;
+            let e = self.expr()?;
+            if !self.eat(')') {
+                return Err(syntax("expected )"));
+            }
+            if !is_predicate(&e) {
+                return Err(syntax("expected predicate"));
+            }
+            Ok(e)
+        } else if self.eat_kw("exists") {
+            if !self.eat('(') {
+                return Err(syntax("expected ( after exists"));
+            }
+            let e = self.expr()?;
+            if !self.eat(')') {
+                return Err(syntax("expected )"));
+            }
+            Ok(Expr::Exists(Box::new(e)))
+        } else {
+            Err(syntax("expected ( or exists after !"))
+        }
     }
 
     fn cmp(&mut self) -> Result<Expr> {
@@ -297,13 +325,6 @@ impl P {
             } else if self.eat_str(">") {
                 Bin::Gt
             } else {
-                if self.eat_kw("is") {
-                    let w = self.word();
-                    if w != "unknown" {
-                        return Err(syntax("expected unknown"));
-                    }
-                    return Ok(Expr::IsUnknown(Box::new(left)));
-                }
                 if self.eat_kw("starts") {
                     let w = self.word();
                     if w != "with" {
@@ -399,7 +420,8 @@ impl P {
                         if w.is_empty() {
                             return Err(syntax("expected key"));
                         }
-                        if is_reserved(&w) {
+                        // jak w PG: słowa `and`/`or`/`not` to operatory, nie klucze bez cudzysłowów
+                        if matches!(w.as_str(), "and" | "or" | "not") {
                             return Err(syntax(&format!("unexpected word {w}")));
                         }
                         w
@@ -481,8 +503,9 @@ impl P {
         match self.peek() {
             Some('$') => {
                 self.i += 1;
-                if self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                    return Err(syntax("unexpected digit after $"));
+                // zmienna może być cytowana (`$."x"` – postać kanoniczna) albo goła (`$x`)
+                if self.peek() == Some('"') {
+                    return Ok(Expr::Var(self.string()?));
                 }
                 let start = self.i;
                 while self.peek().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
@@ -503,6 +526,13 @@ impl P {
                 let e = self.expr()?;
                 if !self.eat(')') {
                     return Err(syntax("expected )"));
+                }
+                // jak w PG: `is unknown` dotyczy tylko predykatu ujętego w nawiasy
+                if is_predicate(&e) && self.eat_kw("is") {
+                    if self.word() != "unknown" {
+                        return Err(syntax("expected unknown"));
+                    }
+                    return Ok(Expr::IsUnknown(Box::new(e)));
                 }
                 Ok(e)
             }
@@ -534,6 +564,9 @@ impl P {
 }
 
 pub fn parse(text: &str) -> Result<Path> {
+    if text.trim().is_empty() {
+        return Err(sql_err("22P02", "invalid input syntax for type jsonpath"));
+    }
     let mut p = P { chars: text.chars().collect(), i: 0 };
     let mut strict = false;
     p.skip_ws();
@@ -573,61 +606,62 @@ fn quote(s: &str) -> String {
     out
 }
 
-/// Słowa zastrzeżone jsonpath (nie mogą być kluczem bez cudzysłowów).
-fn is_reserved(w: &str) -> bool {
+/// Czy wyrażenie jest predykatem (jak `predicate` w gramatyce PostgreSQL).
+fn is_predicate(e: &Expr) -> bool {
     matches!(
-        w,
-        "strict" | "lax" | "last" | "exists" | "starts" | "like_regex" | "flag" | "is" | "unknown" | "to" | "true" | "false" | "null"
+        e,
+        Expr::And(..)
+            | Expr::Or(..)
+            | Expr::Not(..)
+            | Expr::Exists(..)
+            | Expr::IsUnknown(..)
+            | Expr::StartsWith(..)
+            | Expr::LikeRegex(..)
+            | Expr::Binary(Bin::Eq | Bin::Ne | Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge, ..)
     )
 }
 
-/// Klucz jak w `jsonpath_out`: bez cudzysłowów, gdy jest prostym identyfikatorem.
-fn key_out(k: &str) -> String {
-    let plain = k.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-        && !is_reserved(k);
-    if plain { k.to_string() } else { quote(k) }
-}
-
-/// Pierwszeństwo jak w gramatyce PostgreSQL: OR < AND < ! < porównania < `+ -` < `* / %` < jednoargumentowe `±`.
-fn prec(e: &Expr) -> u8 {
+/// Priorytet jak `operationPriority` w PostgreSQL.
+fn priority(e: &Expr) -> u8 {
     match e {
-        Expr::Or(..) => 1,
-        Expr::And(..) => 2,
-        Expr::Not(..) => 3,
+        Expr::Or(..) => 0,
+        Expr::And(..) => 1,
         Expr::Binary(op, ..) => match op {
-            Bin::Add | Bin::Sub => 5,
-            Bin::Mul | Bin::Div | Bin::Mod => 6,
-            _ => 4,
+            Bin::Eq | Bin::Ne | Bin::Lt | Bin::Gt | Bin::Le | Bin::Ge => 2,
+            Bin::Add | Bin::Sub => 3,
+            Bin::Mul | Bin::Div | Bin::Mod => 4,
         },
-        Expr::IsUnknown(..) | Expr::StartsWith(..) | Expr::LikeRegex(..) => 4,
-        Expr::Unary(..) => 7,
-        _ => 8,
+        Expr::StartsWith(..) => 2,
+        Expr::Unary(..) => 5,
+        _ => 6,
     }
 }
 
-fn print(e: &Expr, out: &mut String) {
-    print_at(e, out, 0);
+fn bin_name(op: Bin) -> &'static str {
+    match op {
+        Bin::Add => "+",
+        Bin::Sub => "-",
+        Bin::Mul => "*",
+        Bin::Div => "/",
+        Bin::Mod => "%",
+        Bin::Eq => "==",
+        Bin::Ne => "!=",
+        Bin::Lt => "<",
+        Bin::Le => "<=",
+        Bin::Gt => ">",
+        Bin::Ge => ">=",
+    }
 }
 
-fn print_at(e: &Expr, out: &mut String, min: u8) {
-    let wrap = prec(e) < min;
-    if wrap {
-        out.push('(');
-    }
-    print_inner(e, out);
-    if wrap {
-        out.push(')');
-    }
-}
-
-fn print_inner(e: &Expr, out: &mut String) {
+/// Druk jak `printJsonPathItem(buf, v, inKey, printBracketes)`: `brackets` otacza nawiasami
+/// węzły wyrażeń (arytmetyka, porównania, `&&`/`||`, `starts with`, `like_regex`, unary `±`).
+fn print(e: &Expr, out: &mut String, brackets: bool) {
     match e {
         Expr::Root => out.push('$'),
         Expr::Current => out.push('@'),
         Expr::Var(v) => {
             out.push('$');
-            out.push_str(v);
+            out.push_str(&quote(v));
         }
         Expr::Last => out.push_str("last"),
         Expr::Lit(Lit::Num(n)) => out.push_str(&n.to_string()),
@@ -635,72 +669,44 @@ fn print_inner(e: &Expr, out: &mut String) {
         Expr::Lit(Lit::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
         Expr::Lit(Lit::Null) => out.push_str("null"),
         Expr::Member(b, k) => {
-            print_at(b, out, 8);
+            print_base(b, out);
             out.push('.');
-            out.push_str(&key_out(k));
+            out.push_str(&quote(k));
         }
         Expr::AnyMember(b) => {
-            print_at(b, out, 8);
+            print_base(b, out);
             out.push_str(".*");
         }
         Expr::Subscript(b, i) => {
-            print_at(b, out, 8);
+            print_base(b, out);
             out.push('[');
-            print(i, out);
+            print(i, out, false);
             out.push(']');
         }
         Expr::Range(b, lo, hi) => {
-            print_at(b, out, 8);
+            print_base(b, out);
             out.push('[');
-            print(lo, out);
+            print(lo, out, false);
             out.push_str(" to ");
-            print(hi, out);
+            print(hi, out, false);
             out.push(']');
         }
         Expr::AnySubscript(b) => {
-            print_at(b, out, 8);
+            print_base(b, out);
             out.push_str("[*]");
         }
         Expr::Recursive(b) => {
-            print_at(b, out, 8);
+            print_base(b, out);
             out.push_str(".**");
         }
         Expr::Filter(b, p) => {
-            print_at(b, out, 8);
-            out.push_str(" ? (");
-            print(p, out);
+            print_base(b, out);
+            out.push_str("?(");
+            print(p, out, false);
             out.push(')');
         }
-        Expr::Unary(Un::Plus, e) => {
-            out.push('+');
-            print_at(e, out, 7);
-        }
-        Expr::Unary(Un::Minus, e) => {
-            out.push('-');
-            print_at(e, out, 7);
-        }
-        Expr::Binary(op, a, b) => {
-            let p = prec(e);
-            print_at(a, out, p);
-            out.push(' ');
-            out.push_str(match op {
-                Bin::Add => "+",
-                Bin::Sub => "-",
-                Bin::Mul => "*",
-                Bin::Div => "/",
-                Bin::Mod => "%",
-                Bin::Eq => "==",
-                Bin::Ne => "!=",
-                Bin::Lt => "<",
-                Bin::Le => "<=",
-                Bin::Gt => ">",
-                Bin::Ge => ">=",
-            });
-            out.push(' ');
-            print_at(b, out, p + 1);
-        }
         Expr::Method(b, m, args) => {
-            print_at(b, out, 8);
+            print_base(b, out);
             out.push('.');
             out.push_str(m.name());
             out.push('(');
@@ -708,46 +714,80 @@ fn print_inner(e: &Expr, out: &mut String) {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                print(a, out);
+                print(a, out, true);
             }
             out.push(')');
         }
-        Expr::Exists(e) => {
-            out.push_str("exists (");
-            print(e, out);
-            out.push(')');
+        Expr::Unary(op, e) => {
+            if brackets {
+                out.push('(');
+            }
+            out.push(if *op == Un::Plus { '+' } else { '-' });
+            print(e, out, priority(e) <= 5);
+            if brackets {
+                out.push(')');
+            }
         }
-        Expr::IsUnknown(e) => {
-            print_at(e, out, 4);
-            out.push_str(" is unknown");
-        }
-        Expr::StartsWith(a, b) => {
-            print_at(a, out, 4);
-            out.push_str(" starts with ");
-            print_at(b, out, 5);
+        Expr::And(a, b) | Expr::Or(a, b) | Expr::StartsWith(a, b) | Expr::Binary(_, a, b) => {
+            if brackets {
+                out.push('(');
+            }
+            let p = priority(e);
+            print(a, out, priority(a) <= p);
+            out.push(' ');
+            out.push_str(match e {
+                Expr::And(..) => "&&",
+                Expr::Or(..) => "||",
+                Expr::StartsWith(..) => "starts with",
+                Expr::Binary(op, ..) => bin_name(*op),
+                _ => unreachable!(),
+            });
+            out.push(' ');
+            print(b, out, priority(b) <= p);
+            if brackets {
+                out.push(')');
+            }
         }
         Expr::LikeRegex(a, p, ci) => {
-            print_at(a, out, 4);
+            if brackets {
+                out.push('(');
+            }
+            print(a, out, priority(a) <= 6);
             out.push_str(" like_regex ");
             out.push_str(&quote(p));
             if *ci {
                 out.push_str(" flag \"i\"");
             }
-        }
-        Expr::And(a, b) => {
-            print_at(a, out, 2);
-            out.push_str(" && ");
-            print_at(b, out, 3);
-        }
-        Expr::Or(a, b) => {
-            print_at(a, out, 1);
-            out.push_str(" || ");
-            print_at(b, out, 2);
+            if brackets {
+                out.push(')');
+            }
         }
         Expr::Not(e) => {
-            out.push('!');
-            print_at(e, out, 3);
+            out.push_str("!(");
+            print(e, out, false);
+            out.push(')');
         }
+        Expr::IsUnknown(e) => {
+            out.push('(');
+            print(e, out, false);
+            out.push_str(") is unknown");
+        }
+        Expr::Exists(e) => {
+            out.push_str("exists (");
+            print(e, out, false);
+            out.push(')');
+        }
+    }
+}
+
+/// Prefiks łańcucha dostępu: wyrażenia dostają nawiasy; literał liczbowy też (`(1).abs()`).
+fn print_base(b: &Expr, out: &mut String) {
+    if let Expr::Lit(Lit::Num(n)) = b {
+        out.push('(');
+        out.push_str(&n.to_string());
+        out.push(')');
+    } else {
+        print(b, out, true);
     }
 }
 
@@ -756,7 +796,7 @@ pub fn to_string(path: &Path) -> String {
     if path.strict {
         out.push_str("strict ");
     }
-    print(&path.expr, &mut out);
+    print(&path.expr, &mut out, true);
     out
 }
 
@@ -844,7 +884,8 @@ pub fn run(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool) -> Resu
     let mut items = Vec::new();
     match eval_expr(&path.expr, &[Value::Jsonb(ctx.root.clone())], &ctx, &mut items) {
         Ok(()) => Ok(Outcome { items, error: false }),
-        Err(e) if !silent => Err(e),
+        // brak zmiennej to twardy błąd (42704), nietłumiony nawet przy `silent` (jak w PG)
+        Err(e) if !silent || e.sqlstate() == "42704" => Err(e),
         // PostgreSQL zbiera elementy znalezione przed błędem i kontynuuje z częściowym wynikiem
         Err(_) => Ok(Outcome { items, error: true }),
     }
@@ -1511,21 +1552,25 @@ fn ceiling(n: Numeric) -> Numeric {
 mod tests {
     use super::*;
 
-    /// Postać kanoniczna jak `jsonpath_out` w PostgreSQL.
+    /// Postać kanoniczna jak `jsonpath_out` w PostgreSQL (klucze i zmienne zawsze cytowane).
     #[test]
     fn canonical_output() {
         for (input, want) in [
-            ("$.a[*]", "$.a[*]"),
-            ("lax $.a", "$.a"),
-            ("strict $.a", "strict $.a"),
+            ("$.a[*]", "$.\"a\"[*]"),
+            ("lax $.a", "$.\"a\""),
+            ("strict $.a", "strict $.\"a\""),
             (r#"$."a b""#, r#"$."a b""#),
-            ("$.a ? (@ > 1 && @ < 3)", "$.a ? (@ > 1 && @ < 3)"),
-            ("$ ? (!(@ > 1 && @ < 3))", "$ ? (!(@ > 1 && @ < 3))"),
-            ("$.a[1 to last]", "$.a[1 to last]"),
-            ("$.a ? (@ like_regex \"^x\" flag \"i\")", "$.a ? (@ like_regex \"^x\" flag \"i\")"),
-            ("$.a ? (exists (@.b))", "$.a ? (exists (@.b))"),
+            ("$.a ? (@ > 1 && @ < 3)", "$.\"a\"?(@ > 1 && @ < 3)"),
+            ("$ ? (!(@ > 1 && @ < 3))", "$?(!(@ > 1 && @ < 3))"),
+            ("$.a[1 to last]", "$.\"a\"[1 to last]"),
+            ("$.a ? (@ like_regex \"^x\" flag \"i\")", "$.\"a\"?(@ like_regex \"^x\" flag \"i\")"),
+            ("$.a ? (exists (@.b))", "$.\"a\"?(exists (@.\"b\"))"),
             ("$.*[*]", "$.*[*]"),
-            ("$.a.**", "$.a.**"),
+            ("$.a.**", "$.\"a\".**"),
+            ("$ + 1", "($ + 1)"),
+            ("-$[0]", "(-$[0])"),
+            ("$x", "$\"x\""),
+            ("($.a > 1) is unknown", "($.\"a\" > 1) is unknown"),
         ] {
             let p = parse(input).unwrap_or_else(|e| panic!("{input}: {e}"));
             assert_eq!(to_string(&p), want, "{input}");
@@ -1534,8 +1579,12 @@ mod tests {
 
     #[test]
     fn syntax_errors() {
-        for bad in ["$.", "$.a[", "$.a ? (@ >)", "$.true", "$.last", "$1", "strict", "$.a ? (@ > 1", ""] {
+        for bad in ["$.", "$.a[", "$.a ? (@ >)", "strict", "$.a ? (@ > 1", "", "@ is unknown", "!@"] {
             assert!(parse(bad).is_err(), "{bad} powinno być błędem składni");
+        }
+        // klucze będące słowami kluczowymi są dozwolone (jak w PG)
+        for ok in ["$.true", "$.last", "$.strict", "$1", "$.\"x\""] {
+            assert!(parse(ok).is_ok(), "{ok} powinno być poprawne");
         }
     }
 }

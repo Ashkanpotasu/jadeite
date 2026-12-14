@@ -32,16 +32,22 @@ przez tłumaczenie SQL:2003 → ARE (`regex::sql_regex`)). **Sondy do następnej
 `regexp.sql` razem z nowym artefaktem, bo harness wymaga zgodności linii): lookbehind `(?<=a)b`/`(?<!a)b`,
 `***:a\.b` vs `***=a\.b` (dwuznaczność prefiksu), `(?#komentarz)`, `a{1`/`a{`/`a{2}`, SIMILAR TO (%, _, klasy,
 grupy, `{n}`, eskap), `substring FOR` (z/bez markerów, zły escape), `regexp_instr` occurrence 2/3, split/count
-z `g`, replacement `\0`/`\1\2`. **Krok 16f (`jsonpath`, format 21) zrobiony 14 grudnia 2026** – czeka na commit
-właściciela (opis w czacie): typ `jsonpath` (kod katalogu 28, `Value::Jsonpath`, kanoniczny druk jak `jsonpath_out`),
+z `g`, replacement `\0`/`\1\2`. **Krok 16f (`jsonpath`, format 21) zacommitowany (`101c4dd`)**; **poprawki zgodności
+CI zrobione 14 grudnia 2026 – czekają na commit właściciela** (opis w czacie): typ `jsonpath` (kod katalogu 28,
+`Value::Jsonpath`, kanoniczny druk jak `jsonpath_out`),
 operatory `@?`/`@@`, funkcje `jsonb_path_exists/match/query_first/query_array/query` (SRF w FROM), parser + ewaluator
 w `core/src/sql/jsonpath.rs` (predykaty z semantyką istnienia i logiką trójwartościową jak `executePredicate`/
 `compareItems` w PG; `@@`/`match` wymagają pojedynczego booleana → `22038` albo NULL przy `silent`; `@?`/`exists`
 zwracają NULL przy błędzie tłumionym przed pierwszym elementem; wyniki częściowe przy `silent`). **PROTOCOL 12 → 13**
 (wire: wartość 26, kolumna 27 = jsonpath; `Wire.java`, `JadeiteArray`, metadata, liquibase). Fixture `format21.jdt`
-+ testy; sondy CI w `data/postgres/jsonpath.sql` (bez `.expected` – policzy je CI; SRF `jsonb_path_query` pominięty
-w sondach, bo w Jadeite SRF tylko w FROM). Niezrobione: `.**{n}` (poziomy) i metody datetime (`.datetime()`, `.date()`,
-...). Następny krok: **17a** (wydajność: odczyty overflow z pominięciem cache + cache wyższych poziomów).
++ testy. **Pętla zgodności CI dla jsonpath domknięta 14 grudnia 2026** (artefakt właściciela: `jsonpath.expected`
+zatwierdzony; 38 rozjazdów naprawionych): postać kanoniczna jak `printJsonPathItem` – klucze i zmienne **zawsze**
+w cudzysłowach (`$."a"`, `$"x"`), filtr `?(...)` bez spacji, arytmetyka/unary w nawiasach (`($ + 1)`), `!(...)`,
+`(...) is unknown`; `!` i `is unknown` dotyczą tylko predykatu w nawiasach; słowa kluczowe (true/last/strict/...)
+są dozwolone jako klucze; `$1` to zmienna. Kody: składnia **42601** (puste wejście 22P02), brak zmiennej **42704**
+twardo (nietłumiony przy `silent`). Sondy w `data/postgres/jsonpath.sql` (SRF `jsonb_path_query` pominięty, bo
+w Jadeite SRF tylko w FROM). Niezrobione: `.**{n}` (poziomy) i metody datetime (`.datetime()`, `.date()`, ...).
+Następny krok: **17a** (wydajność: odczyty overflow z pominięciem cache + cache wyższych poziomów).
 
 ## Cel
 
@@ -423,9 +429,12 @@ czas i awarie – jak TigerBeetle).
      predykaty = semantyka istnienia na parach sekwencji + logika trójwartościowa (`B3`, `eval_bool`, `predicate`,
      `cmp_pair` jak `compareItems`); `@@`/`match` singleton boolean → `22038`/NULL; `@?`/`exists` NULL przy błędzie
      tłumionym; wyniki częściowe przy `silent` (`run`/`Outcome`); lax rozwija tablice (member/filtr/operand),
-     `[*]`/`[i]` na skalarze = tablica 1-elementowa; zakresy przycinane w lax. Kody: składnia 22P02, wykonanie 22023,
+     `[*]`/`[i]` na skalarze = tablica 1-elementowa; zakresy przycinane w lax. Druk kanoniczny jak
+     `printJsonPathItem`: klucze/zmienne zawsze cytowane (`$."a"`, `$"x"`), filtr `?(...)`, arytmetyka w nawiasach,
+     `!(...)`, `(...) is unknown`; `!`/`is unknown` tylko dla predykatu w nawiasach; słowa kluczowe dozwolone jako
+     klucze; cytowane zmienne `$."x"` parsowane z powrotem. Kody: składnia 42601 (puste wejście 22P02), wykonanie 22023,
      member 2203A, wildcard member 2203C, array 22039, subscript 22033, arithmetic singleton 22038, unary numeric 22036,
-     div zero 22012, brak zmiennej 42704. **PROTOCOL 13** (wire wartość 26/kolumna 27). Testy: jednostkowe
+     div zero 22012, brak zmiennej 42704 (twardo, nietłumiony przy `silent`). **PROTOCOL 13** (wire wartość 26/kolumna 27). Testy: jednostkowe
      `canonical_output`/`syntax_errors`, integracyjny `jsonpath` + `jsonpath_format_21_file_still_works` (fixture
      `format21.jdt`, writer `write_format21_fixture`), JDBC `jsonpathTypeAndOperators`, sondy `data/postgres/jsonpath.sql`.
      Poza zakresem: `.**{n}` i metody datetime.

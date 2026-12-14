@@ -453,11 +453,11 @@ class DriverTest {
                 assertEquals("jsonpath", md.getColumnTypeName(1));
                 assertEquals("java.lang.String", md.getColumnClassName(1));
                 assertTrue(rs.next());
-                assertEquals("$.a[*] ? (@ > 1)", rs.getString(1));
+                assertEquals("$.\"a\"[*]?(@ > 1)", rs.getString(1));
                 assertTrue(rs.getBoolean(2));
                 assertTrue(rs.getBoolean(3));
                 assertTrue(rs.next());
-                assertEquals("strict $.a", rs.getString(1));
+                assertEquals("strict $.\"a\"", rs.getString(1));
                 assertTrue(rs.getBoolean(2));
                 assertFalse(rs.getBoolean(3));
                 assertFalse(rs.next());

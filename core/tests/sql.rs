@@ -6327,16 +6327,16 @@ fn jsonpath() {
         (r#"SELECT * FROM jsonb_path_query('{"a": [1, 2, 3]}', '$.a[*]')"#, "1; 2; 3"),
         (r#"SELECT q FROM jsonb_path_query('{"a": [1, 2, 3]}', '$.a[*] ? (@ > 1)') q ORDER BY q DESC"#, "3; 2"),
         // typ jsonpath: postać kanoniczna
-        ("SELECT '$.a[*]'::jsonpath", "$.a[*]"),
-        ("SELECT 'strict $.a'::jsonpath", "strict $.a"),
-        ("SELECT 'lax $.a'::jsonpath", "$.a"),
+        ("SELECT '$.a[*]'::jsonpath", "$.\"a\"[*]"),
+        ("SELECT 'strict $.a'::jsonpath", "strict $.\"a\""),
+        ("SELECT 'lax $.a'::jsonpath", "$.\"a\""),
         (r#"SELECT '$."a b"'::jsonpath"#, "$.\"a b\""),
-        ("SELECT '$.a ? (@ > 1 && @ < 3)'::jsonpath", "$.a ? (@ > 1 && @ < 3)"),
+        ("SELECT '$.a ? (@ > 1 && @ < 3)'::jsonpath", "$.\"a\"?(@ > 1 && @ < 3)"),
     ]);
     // błędy składni i wykonania
     for (sql, want) in [
-        (r#"SELECT '{}'::jsonb @? '$.'"#, "22P02"),
-        (r#"SELECT '{}'::jsonb @@ '$.a =='"#, "22P02"),
+        (r#"SELECT '{}'::jsonb @? '$.'"#, "42601"),
+        (r#"SELECT '{}'::jsonb @@ '$.a =='"#, "42601"),
         (r#"SELECT jsonb_path_exists('{}', '$.a', '[]')"#, "22023"),
         (r#"SELECT * FROM jsonb_path_query('{"a": 1}', '$.a / 0')"#, "22012"),
         (r#"SELECT '{}'::jsonb @@ '$.a[*]'"#, "22038"),
@@ -6359,7 +6359,7 @@ fn jsonpath() {
     db.execute("CREATE TABLE jp (id INT PRIMARY KEY, p JSONPATH)", &[]).unwrap();
     db.execute("INSERT INTO jp VALUES (1, '$.a[*]'), (2, 'strict $.b')", &[]).unwrap();
     check(&db, &[
-        ("SELECT p FROM jp ORDER BY id", "$.a[*]; strict $.b"),
+        ("SELECT p FROM jp ORDER BY id", "$.\"a\"[*]; strict $.\"b\""),
         ("SELECT j @? p FROM d, jp WHERE d.id = 1 AND jp.id = 1", "true"),
     ]);
     let rows = db.query("SELECT j @? $1 FROM d WHERE id = 1", &[Value::Jsonpath("$.a[0]".into())])
@@ -6368,7 +6368,7 @@ fn jsonpath() {
     // trwałość po ponownym otwarciu
     db.reopen();
     check(&db, &[
-        ("SELECT p FROM jp ORDER BY id", "$.a[*]; strict $.b"),
+        ("SELECT p FROM jp ORDER BY id", "$.\"a\"[*]; strict $.\"b\""),
         ("SELECT j @? '$.a[0]' FROM d WHERE id = 1", "true"),
     ]);
     db.check_integrity().unwrap();
@@ -6384,13 +6384,13 @@ fn jsonpath_format_21_file_still_works() {
     db.reopen();
     db.check_integrity().unwrap();
     check(&db, &[
-        ("SELECT p FROM jp ORDER BY id", "$.a[*]; strict $.b"),
+        ("SELECT p FROM jp ORDER BY id", "$.\"a\"[*]; strict $.\"b\""),
         ("SELECT j @? p FROM d, jp WHERE d.id = 1 AND jp.id = 1", "true"),
         ("SELECT jsonb_path_query_array(j, '$.a[*] ? (@ > 1)') FROM d WHERE id = 1", "[2, 3]"),
     ]);
     db.execute("INSERT INTO jp VALUES (3, '$.a[0]')", &[]).unwrap();
     db.reopen();
-    check(&db, &[("SELECT p FROM jp ORDER BY id", "$.a[*]; strict $.b; $.a[0]")]);
+    check(&db, &[("SELECT p FROM jp ORDER BY id", "$.\"a\"[*]; strict $.\"b\"; $.\"a\"[0]")]);
     db.check_integrity().unwrap();
 }
 

@@ -71,9 +71,12 @@ Focus: server hardening, SQL gaps, performance (in that order).
   `is unknown`, `starts with`, `like_regex ... flag "i"` and the methods `.type()`, `.size()`, `.double()`,
   `.floor()`, `.ceiling()`, `.abs()`, `.boolean()`, `.string()`, `.number()`, `.keyvalue()`. Predicates use
   PostgreSQL's existence semantics with three-valued logic; `@@`/`jsonb_path_match` expect a single boolean result
-  (`22038` otherwise, or NULL with `silent`). `jsonpath` values are stored and printed in canonical form (keys
-  quoted only when needed). The Rust↔Java protocol is version 13. Not supported yet: `.**{n}` level bounds and the
-  datetime methods (`.datetime()`, `.date()`, ...).
+  (`22038` otherwise, or NULL with `silent`). `!` and `is unknown` apply to a parenthesized predicate, as in
+  PostgreSQL. `jsonpath` values are stored and printed in canonical form (member keys and variable names always
+  double-quoted, filters as `?(...)`, arithmetic wrapped in parentheses). Syntax errors give `42601` (empty input
+  `22P02`); a missing variable is a hard `42704` even in `silent` mode. The Rust↔Java protocol is version 13.
+  Checked against PostgreSQL 19 in CI (`tests/data/postgres/jsonpath.sql`). Not supported yet: `.**{n}` level bounds
+  and the datetime methods (`.datetime()`, `.date()`, ...).
 
 ## [0.4.0] – 2026-12-13
 

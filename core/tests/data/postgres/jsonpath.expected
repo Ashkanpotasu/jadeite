@@ -1,0 +1,134 @@
+'$.a'::jsonpath	$."a"
+'lax $.a'::jsonpath	$."a"
+'strict $.a'::jsonpath	strict $."a"
+'$.a[*]'::jsonpath	$."a"[*]
+'$."a b"'::jsonpath	$."a b"
+'$."a"'::jsonpath	$."a"
+'$.a ? (@ > 1 && @ < 3)'::jsonpath	$."a"?(@ > 1 && @ < 3)
+'$.a ? (@ > 1 || @ < 3)'::jsonpath	$."a"?(@ > 1 || @ < 3)
+'$ ? (!(@ > 1 && @ < 3))'::jsonpath	$?(!(@ > 1 && @ < 3))
+'$.a[1 to last]'::jsonpath	$."a"[1 to last]
+'$.a[1 to 2]'::jsonpath	$."a"[1 to 2]
+'$.*'::jsonpath	$.*
+'$[*]'::jsonpath	$[*]
+'$.a.**'::jsonpath	$."a".**
+'$.a ? (exists (@.b))'::jsonpath	$."a"?(exists (@."b"))
+'$.a ? (@ like_regex "^x" flag "i")'::jsonpath	$."a"?(@ like_regex "^x" flag "i")
+'$.a ? (@ starts with "x")'::jsonpath	$."a"?(@ starts with "x")
+'$.a ? (@ is unknown)'::jsonpath	ERROR 42601
+'$.a.size()'::jsonpath	$."a".size()
+'$.a.type()'::jsonpath	$."a".type()
+'$.a.double()'::jsonpath	$."a".double()
+'$.a.floor()'::jsonpath	$."a".floor()
+'$.a.ceiling()'::jsonpath	$."a".ceiling()
+'$.a.abs()'::jsonpath	$."a".abs()
+'$.a.boolean()'::jsonpath	$."a".boolean()
+'$.a.string()'::jsonpath	$."a".string()
+'$.a.number()'::jsonpath	$."a".number()
+'$.a.keyvalue()'::jsonpath	$."a".keyvalue()
+'$ + 1'::jsonpath	($ + 1)
+'-$[0]'::jsonpath	(-$[0])
+'$.a ? (@ == 1)'::jsonpath	$."a"?(@ == 1)
+'$.a ? (@ != 1)'::jsonpath	$."a"?(@ != 1)
+'$.a ? (@ >= 1)'::jsonpath	$."a"?(@ >= 1)
+'$.a ? (@ <= 1)'::jsonpath	$."a"?(@ <= 1)
+'$."true"'::jsonpath	$."true"
+'$."last"'::jsonpath	$."last"
+'$.a ? (@ > 1.50)'::jsonpath	$."a"?(@ > 1.50)
+'$.a ? (@ > 1e2)'::jsonpath	$."a"?(@ > 100)
+'{"a": [1, 2, 3]}'::jsonb @? '$.a[*] ? (@ > 2)'	t
+'{"a": [1, 2, 3]}'::jsonb @? '$.a[*] ? (@ > 5)'	f
+'{"a": [1, 2, 3, 4, 5]}'::jsonb @@ '$.a[*] > 2'	t
+'{"a": [1, 2, 3, 4, 5]}'::jsonb @@ '$.a[*] > 5'	f
+'{"a": [1, 2, 3]}'::jsonb @@ '$.a[*] == 2'	t
+'{"a": 1}'::jsonb @? '$.a'	t
+'{"a": 1}'::jsonb @? '$.b'	f
+'{}'::jsonb @? '$.a.b'	f
+'{}'::jsonb @? 'strict $.a'	<NULL>
+'{"a": 1}'::jsonb @? '$.a / 0'	<NULL>
+'{"a": "x"}'::jsonb @@ '$.a > 1'	<NULL>
+'{"a": null}'::jsonb @@ '$.a == null'	t
+'{"a": null}'::jsonb @@ '$.a != 1'	t
+'{"a": null}'::jsonb @@ '$.a > 1'	f
+'[1, 2, 3]'::jsonb @? '$[*] ? (@ > 2)'	t
+'{"a": [1, 2, 3]}'::jsonb @@ '$.a[0] == 1'	t
+jsonb_path_exists('{"a": [1, 2, 3]}', '$.a[*] ? (@ > 2)')	t
+jsonb_path_exists('{"a": [1, 2, 3]}', '$.a[*] ? (@ > 5)')	f
+jsonb_path_exists('{"a": 1}', '$.a / 0')	ERROR 22012
+jsonb_path_exists('{"a": 1}', '$.a / 0', '{}', true)	<NULL>
+jsonb_path_exists('{"a": 1}', '$.a / 0', '{}', false)	ERROR 22012
+jsonb_path_exists('{}', '$.a', '[]')	ERROR 22023
+jsonb_path_exists('{"a": [1, 2, 3]}', '$.a[*] ? (@ > $x)', '{"x": 2}')	t
+jsonb_path_exists('{"a": [1, 2, 3]}', '$.a[*] ? (@ > $x)', '{"x": 5}')	f
+jsonb_path_exists('{"a": 1}', '$.x', '{}')	f
+jsonb_path_match('{"a": [1, 2, 3]}', '$.a[0] == 1')	t
+jsonb_path_match('{"a": [1, 2, 3]}', '$.a[0] == 2')	f
+jsonb_path_match('{"a": [1, 2, 3, 4, 5]}', '$.a[*] > 2')	t
+jsonb_path_match('{}', '$.a[*]')	ERROR 22038
+jsonb_path_match('{}', '$.a[*]', '{}', true)	<NULL>
+jsonb_path_match('{"a": "x"}', '$.a > 1')	<NULL>
+jsonb_path_match('{"a": 1}', '$.a / 0', '{}', true)	<NULL>
+jsonb_path_match('{"a": 1}', '$.a')	ERROR 22038
+jsonb_path_match('{"a": true}', '$.a')	t
+jsonb_path_match('{"a": null}', '$.a')	<NULL>
+jsonb_path_query_first('{"a": [1, 2, 3]}', '$.a[*]')	1
+jsonb_path_query_first('{"a": [1, 2, 3]}', '$.a[*] ? (@ > 5)')	<NULL>
+jsonb_path_query_array('{"a": [1, 2, 3]}', '$.a[*]')	[1, 2, 3]
+jsonb_path_query_array('{"a": [1, 2, 3]}', '$.a[*] ? (@ > 1)')	[2, 3]
+jsonb_path_query_array('{"a": [1, 2, 3]}', '$.a[*] ? (@ > 5)')	[]
+jsonb_path_query_array('[{"a": 1}, {"a": 2}]', '$.a')	[1, 2]
+jsonb_path_query_array('[1, 2, 3]', '$ ? (@ > 1)')	[2, 3]
+jsonb_path_query_array('{"a": [1, 2, 3]}', '$.a[1 to last]')	[2, 3]
+jsonb_path_query_array('{"a": [1, 2, 3]}', '$.a[last]')	[3]
+jsonb_path_query_array('[1, 2, 3]', '$[1 to 5]')	[2, 3]
+jsonb_path_query_array('[1, 2, 3]', '$[5]')	[]
+jsonb_path_query_array('[1, 2, 3]', '$[-1]')	[]
+jsonb_path_query_array('1', '$[*]')	[1]
+jsonb_path_query_array('1', '$[0]')	[1]
+jsonb_path_query_array('{"a": 1}', '$.a / 0', '{}', true)	[]
+jsonb_path_query_array('{"a": [1, 2, 3]}', '$.a[*] ? (@ >= $lo && @ <= $hi)', '{"lo": 2, "hi": 3}')	[2, 3]
+jsonb_path_query_first('{"a": [1, 2, 3]}', '$.a.size()')	3
+jsonb_path_query_first('{"a": 1}', '$.a.size()')	1
+jsonb_path_query_first('{"a": 1.5}', '$.a.floor()')	1
+jsonb_path_query_first('{"a": 1.5}', '$.a.ceiling()')	2
+jsonb_path_query_first('{"a": -1.5}', '$.a.floor()')	-2
+jsonb_path_query_first('{"a": -1.5}', '$.a.ceiling()')	-1
+jsonb_path_query_first('{"a": -1.5}', '$.a.abs()')	1.5
+jsonb_path_query_first('{"a": "1.5"}', '$.a.double()')	1.5
+jsonb_path_query_first('{"a": 1}', '$.a.type()')	"number"
+jsonb_path_query_first('{"a": "x"}', '$.a.type()')	"string"
+jsonb_path_query_first('{"a": true}', '$.a.boolean()')	true
+jsonb_path_query_first('{"a": "true"}', '$.a.boolean()')	true
+jsonb_path_query_first('{"a": 1}', '$.a.string()')	"1"
+jsonb_path_query_first('{"a": "1"}', '$.a.number()')	1
+jsonb_path_query_array('{"a": 1, "b": 2}', '$.keyvalue()')	[{"id": 0, "key": "a", "value": 1}, {"id": 0, "key": "b", "value": 2}]
+jsonb_path_query_first('{"a": 2}', '$.a + 3')	5
+jsonb_path_query_first('{"a": 2}', '$.a * 3')	6
+jsonb_path_query_first('{"a": 2}', '$.a - 3')	-1
+jsonb_path_query_first('{"a": 7}', '$.a / 2')	3.5000000000000000
+jsonb_path_query_first('{"a": 7}', '$.a % 2')	1
+jsonb_path_query_first('{"a": 2}', '-$.a')	-2
+jsonb_path_query_first('{"a": 2}', '+$.a')	2
+jsonb_path_query_first('{"a": [1, 2]}', '$.a + 1')	ERROR 22038
+jsonb_path_query_first('{"a": "x"}', '$.a + 1')	ERROR 22038
+jsonb_path_query_first('{"a": 1}', '($.a > 1) is unknown')	false
+jsonb_path_query_first('{"a": "x"}', '($.a > 1) is unknown')	true
+jsonb_path_query_first('{"a": 1}', '$.a == 1 && $.a < 2')	true
+jsonb_path_query_first('{"a": 1}', '$.a == 1 || $.a == 2')	true
+jsonb_path_query_first('{"a": 1}', '!($.a == 1)')	false
+jsonb_path_query_first('{"a": "abc"}', '$.a starts with "ab"')	true
+jsonb_path_query_first('{"a": "abc"}', '$.a like_regex "^a"')	true
+jsonb_path_query_first('{"a": "abc"}', '$.a like_regex "^A" flag "i"')	true
+jsonb_path_query_array('{}', 'strict $.a')	ERROR 2203A
+jsonb_path_query_array('{}', 'strict $.a', '{}', true)	[]
+jsonb_path_query_array('{"a": [1, 2, 3]}', 'strict $.a[5]')	ERROR 22033
+jsonb_path_query_array('{"a": [1, 2, 3]}', 'strict $.a[1 to 5]')	ERROR 22033
+jsonb_path_query_array('[1, 2, 3]', 'strict $[5]')	ERROR 22033
+jsonb_path_query_array('{"a": 1}', 'strict $.a.b')	ERROR 2203A
+jsonb_path_query_array('{"a": [1, 2]}', 'strict $.a.b')	ERROR 2203A
+'{}'::jsonb @? '$.'	ERROR 42601
+'{}'::jsonb @? '$.a['	ERROR 42601
+'{}'::jsonb @? '$.true'	f
+'{}'::jsonb @? '$.last'	f
+'{}'::jsonb @? '$1'	ERROR 42704
+'{}'::jsonb @? ''	ERROR 22P02
