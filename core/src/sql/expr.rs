@@ -1392,6 +1392,25 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
         | BinOp::DeletePath => jsonfn::bind_op(op, l, r),
         BinOp::Concat if jsonfn::is_concat(l.1, r.1) => jsonfn::bind_op(op, l, r),
         BinOp::Match | BinOp::TsAnd | BinOp::Phrase => tsfn::bind_op(op, l, r),
+        BinOp::Regex | BinOp::RegexIc | BinOp::NotRegex | BinOp::NotRegexIc => {
+            let is_text = |t: Ty| t == Ty::Unknown || matches!(t, Ty::Is(t) if t.is_string());
+            if !is_text(l.1) || !is_text(r.1) {
+                return Err(missing());
+            }
+            let text = |e: Typed| match output(e)? {
+                (e, t) if t.is_string() => Ok::<_, Error>(e),
+                (e, _) => Ok(Bound::Cast { expr: Box::new(e), to: DataType::Text, explicit: true }),
+            };
+            let call = func::Call {
+                f: func::Scalar::Regex {
+                    ic: matches!(op, BinOp::RegexIc | BinOp::NotRegexIc),
+                    neg: matches!(op, BinOp::NotRegex | BinOp::NotRegexIc),
+                },
+                args: vec![text(l)?, text(r)?],
+                stable: false,
+            };
+            Ok((Bound::Call(Box::new(call)), Ty::Is(DataType::Boolean)))
+        }
         BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::ShiftLeft | BinOp::ShiftRight => bitwise(op, l, r),
         BinOp::Concat if tsfn::is_concat(l.1, r.1) => tsfn::bind_op(op, l, r),
         BinOp::Sub if l.1 == jsonb => jsonfn::bind_op(op, l, r),

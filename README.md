@@ -354,7 +354,8 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 - `SELECT ... FOR UPDATE` (także `FOR SHARE`, `OF`, `NOWAIT`, `SKIP LOCKED`) blokuje całą bazę do końca transakcji, a nie pojedyncze
   wiersze – naraz pisze jedna transakcja. Wyniki są takie jak w PostgreSQL (nikt nie zmieni wczytanych wierszy przed `commit`), ale dwie
   transakcje blokujące różne wiersze czekają na siebie, a `SKIP LOCKED` czeka zamiast pomijać.
-- Funkcje skalarne: brak wyrażeń regularnych (`substring(x FROM 'wzorzec')`, `regexp_*`) oraz
+- Funkcje skalarne: operatory regex `~`/`~*`/`!~`/`!~*` działają (0.5.0, własny silnik ARE; matcher backtrackujący –
+  patologiczne wzorce mogą być wolne), ale brak jeszcze `substring(x FROM 'wzorzec')` i `regexp_*`; oraz
   `sqrt`/`exp`/`ln`/`log`/`power` dla `numeric` – te dają `0A000` (dla `numeric` z podpowiedzią, by rzutować na `double precision`).
   `to_char(interval, ...)` i sufiks `SP` też dają `0A000`; brak roku we wzorcu `to_date` daje `22008` (PostgreSQL zwraca datę BC, której Jadeite nie ma).
 - Funkcje zwracające wiersze działają tylko w FROM (nie w liście SELECT); `LATERAL` przed podzapytaniem działa (0.5.0), ale podzapytanie nie może czytać zapytania zewnętrznego dalej niż tabele po lewej (`0A000`).

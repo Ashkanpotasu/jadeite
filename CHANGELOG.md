@@ -47,6 +47,13 @@ Focus: server hardening, SQL gaps, performance (in that order).
 - **Index `INCLUDE` columns** (btree only): stored in the index entry, not in the key — uniqueness applies to the
   key columns only. `DatabaseMetaData.getIndexInfo` reports `ASC_OR_DESC` (`A`/`D`) per key column; `INCLUDE`
   columns are not key columns and are not listed (as in pgjdbc). The Rust↔Java protocol is version 12.
+- **Regular expression operators `~`, `~*`, `!~`, `!~*`** on text, with a from-scratch ARE engine matching
+  PostgreSQL semantics: leftmost-longest match, greedy/lazy quantifiers, character classes with POSIX
+  `[:alpha:]` classes, anchors, word boundaries (`\m`, `\M`, `\y`, `\Y`), escapes (`\d`, `\s`, `\w`, ...),
+  backreferences `\1`–`\9`, lookahead `(?=...)`/`(?!...)`, embedded options `(?i)`, `(?n)`, `(?q)`, `(?x)`, `(?w)`
+  and the `***:` literal prefix. Invalid patterns give `2201B`. Lookbehind is unsupported (as in PostgreSQL).
+  The matcher is backtracking (not an NFA like Spencer's), so pathological patterns can be slow; results match.
+  `regexp_*` functions and `substring(x FROM pattern)` follow in the next step.
 
 ## [0.4.0] – 2026-12-13
 

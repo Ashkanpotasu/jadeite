@@ -95,6 +95,11 @@ pub enum BinOp {
     Match,
     TsAnd,
     Phrase,
+    /// Wyrażenia regularne: `~`, `~*`, `!~`, `!~*`
+    Regex,
+    RegexIc,
+    NotRegex,
+    NotRegexIc,
     /// Bitowe na liczbach całkowitych: `&`, `|`, `#`, `<<`, `>>`
     BitAnd,
     BitOr,
@@ -138,6 +143,10 @@ impl BinOp {
             BinOp::Match => "@@",
             BinOp::TsAnd => "&&",
             BinOp::Phrase => "<->",
+            BinOp::Regex => "~",
+            BinOp::RegexIc => "~*",
+            BinOp::NotRegex => "!~",
+            BinOp::NotRegexIc => "!~*",
             BinOp::BitAnd => "&",
             BinOp::BitOr => "|",
             BinOp::BitXor => "#",

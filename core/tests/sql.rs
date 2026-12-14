@@ -487,6 +487,54 @@ fn write_format20_fixture() {
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
 }
 
+/// Operatory wyrażeń regularnych `~`, `~*`, `!~`, `!~*` (0.5.0, 16e1).
+#[test]
+fn regex_operators() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, s TEXT)",
+        "INSERT INTO t VALUES (1, 'abc'), (2, 'ABC'), (3, NULL), (4, 'a1b2')",
+    ]);
+    check(&db, &[
+        ("SELECT 'abc' ~ 'a.c'", "true"),
+        ("SELECT 'abc' ~ '^b'", "false"),
+        ("SELECT 'ABC' ~* 'abc'", "true"),
+        ("SELECT 'ABC' ~ 'abc'", "false"),
+        ("SELECT 'abc' !~ 'x'", "true"),
+        ("SELECT 'ABC' !~* 'abc'", "false"),
+        ("SELECT 'aa' ~ '(a|b)\\1'", "true"),
+        ("SELECT 'ab' ~ '(a|b)\\1'", "false"),
+        ("SELECT 'ab' ~ 'a(?=b)'", "true"),
+        ("SELECT 'ac' ~ 'a(?!b)'", "true"),
+        ("SELECT 'x abc y' ~ '\\yabc\\y'", "true"),
+        ("SELECT 'xabc y' ~ '\\yabc\\y'", "false"),
+        ("SELECT 'a1b2' ~ '\\d+'", "true"),
+        ("SELECT 'abc' ~ '[[:digit:]]'", "false"),
+        ("SELECT 'abc' ~ NULL", "NULL"),
+        ("SELECT NULL ~ 'x'", "NULL"),
+        ("SELECT NULL !~* 'x'", "NULL"),
+        ("SELECT 'a'::char(3) ~ 'a'", "true"),
+        ("SELECT id FROM t WHERE s ~* '^a' ORDER BY id", "1; 2; 4"),
+        ("SELECT id FROM t WHERE s !~ '\\d' ORDER BY id", "1; 2"),
+        ("SELECT id FROM t WHERE s ~ NULL ORDER BY id", ""),
+    ]);
+    for (sql, want) in [
+        ("SELECT 'a' ~ '('", "2201B"),
+        ("SELECT 'a' ~ '['", "2201B"),
+        ("SELECT 'a' ~ 'a{2,1}'", "2201B"),
+        ("SELECT 'a' ~ '\\q'", "2201B"),
+        ("SELECT 1 ~ 'a'", "42883"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    // parametr i prepared
+    let rows = db.query("SELECT id FROM t WHERE s ~ $1 ORDER BY id", &[Value::Text("^A".into())])
+        .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(rows.len(), 1);
+    // po reopen
+    db.reopen();
+    assert_eq!(show(&db, "SELECT 'abc' ~ 'b'"), "true");
+}
+
 #[test]
 fn expressions() {
     let db = TempDb::new();

@@ -23,9 +23,9 @@ Stan: brak przerwanej pracy. **Wersja 0.4.0 opublikowana w Maven Central 13 grud
 wszystkie kroki 14a–14e + audyt z poprawkami, 99 testów JUnit). Dokumentacja po wydaniu zaktualizowana, w repozytorium
 wersja 0.5.0-SNAPSHOT (pom-y) / 0.5.0 (Cargo) – **czeka na commit właściciela** (opis proponowany w czacie).
 Zakres 0.5.0: utwardzenie serwera → luki SQL → wydajność (punkt 15, **plan zatwierdzony**; regex = własny silnik ARE).
-Kroki **15a–16d1 zacommitowane**; **16d2 (INCLUDE + JDBC ASC_OR_DESC, PROTOCOL 12) gotowy i czeka na commit**
-(opis proponowany w czacie; fixture `format20.jdt` zregenerowany – dołączyć do commita).
-Następny krok: **16e1** (własny silnik ARE + operatory dopasowania).
+Kroki **15a–16d2 zacommitowane**; **16e1 (silnik ARE + operatory ~) gotowy i czeka na commit**
+(opis proponowany w czacie). Po pushu: CI `postgres` policzy `regex.expected` – pobrać artefakt, zatwierdzić,
+naprawić ewentualne rozjazdy. Następny krok: **16e2** (funkcje `regexp_*`, `substring(x FROM pattern)`).
 
 ## Cel
 
@@ -376,10 +376,19 @@ czas i awarie – jak TigerBeetle).
      `getIndexInfo` podaje `ASC_OR_DESC` = A/D (kolumny INCLUDE nie są częściami klucza – jak w pgjdbc).
      `IndexInfo.options` w publicznym API (`KeyOpt` re-eksportowany z `lib.rs`). Testy: `index_include`,
      rozszerzony fixture `format20.jdt` (regeneracja), `DriverTest.getIndexInfo` z DESC/INCLUDE.
-   - **16e** wyrażenia regularne: `~`, `~*`, `!~`, `!~*`, `regexp_replace/match/matches/split_to_array/split_to_table`,
-     `substring(x FROM pattern)` – **własny silnik ARE** (decyzja właściciela, 13 grudnia 2026: pełna zgodność z PostgreSQL,
-     backreferencje i lookahead; kod pisany od zera jak tokenizer FTS, sprawdzany testem zgodności CI; bardzo duży krok).
+   - **16e** wyrażenia regularne – **własny silnik ARE** (decyzja właściciela, 13 grudnia 2026: pełna zgodność
+     z PostgreSQL, backreferencje i lookahead; kod pisany od zera jak tokenizer FTS, sprawdzany testem zgodności CI).
      Podział: **16e1** silnik + operatory dopasowania, **16e2** funkcje `regexp_*` i `substring(x FROM pattern)`.
+   - ✅ **16e1** silnik ARE + operatory `~`/`~*`/`!~`/`!~*` (14 grudnia 2026): nowy moduł `sql/regex.rs` –
+     parser (alternatywa, grupy `(?:...)`, kwantyfikatory zachłanne/leniwe `{n,m}≤255`, klasy z POSIX `[:...:]`,
+     collating `[[.x.]]`, kotwice, granice słów `\m/\M/\y/\Y`, `\A/\Z`, eskapy `\d/\s/\w/\xHH/\0nnn/\cX`,
+     backreferencje wielocyfrowe, lookahead `(?=)/(?!)`, opcje `(?i)(?n)(?q)(?x)(?w)(?c)`, prefiks `***:`/`***=`;
+     lookbehind/atomic/comments → błędy jak PG). Matcher: CPS backtracking, **najdłuższe na najwcześniejszej
+     pozycji** (POSIX), przechwyty wg preferencji; świadoma różnica wydajnościowa: backtracking zamiast NFA
+     (patologiczne wzorce wolne – zapisane w limitations). Wiązanie: `BinOp::Regex/RegexIc/NotRegex/NotRegexIc`
+     (lekser `~*`/`!~`/`!~*`, moc OTHER), `binary()` → `Bound::Call(Scalar::Regex{ic,neg})` na tekstach
+     (unknown → text; inne typy → 42883); NULL ścisły. Błędy wzorca → 2201B. Testy: jednostkowe w `regex.rs`,
+     integracyjny `regex_operators`, **`data/postgres/regex.sql`** (~130 wyrażeń, `.expected` policzy CI po pushu).
    - **16f** `jsonpath`: typ `jsonpath`, operatory `@?`, `@@`, `jsonb_path_query[_first][_array][_exists]`, tryby strict/lax,
      filtry, zmienne (**format 21**; własny parser/ewaluator, bez zależności).
    - **17a** wydajność odczytu: łańcuch przepełnienia z pominięciem cache + mały cache górnych poziomów drzewa per widok
@@ -419,6 +428,7 @@ czas i awarie – jak TigerBeetle).
 | `src/sql/jsonfn.rs` | Operatory i funkcje JSON w SQL: wiązanie typów (`bind_op`, `bind_call`) → `Bound::Json(JsonCall)`, wykonanie (`eval_json`), agregaty `jsonb_agg`/`jsonb_object_agg` |
 | `src/sql/func.rs` | Funkcje skalarne jak w PostgreSQL (tekst, liczby, `extract`/`date_part`/`date_trunc`, `greatest`/`least`, `random`): wiązanie (`bind` → `Bound::Call(Call)`, wybór wariantu jak w PostgreSQL) i wykonanie (`eval_call`); `Call::stable` = funkcja STABLE (nie do indeksu) |
 | `src/sql/format.rs` | `to_char` (chwil i liczb), `to_date`, `to_timestamp` (wzorzec i epoka), `format` (0.5.0, 16b): tokenizer wzorców DCH (FM/TH/FX, wielkość liter z tekstu), nazwy dni/miesięcy (locale C), rzymskie, ISO tygodnie; `format` nieścisły wobec argumentów; zgodność CI w `data/postgres/format.sql` |
+| `src/sql/regex.rs` | Własny silnik ARE (0.5.0, 16e1): parser wzorców + matcher CPS (najdłuższe na najwcześniejszej pozycji, backtracking); operatory `~`/`~*`/`!~`/`!~*` przez `Scalar::Regex`; zgodność CI w `data/postgres/regex.sql` |
 | `src/sql/srf.rs` | Funkcje zwracające wiersze w FROM (`generate_series`, `unnest`, `jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys` + `json_*`): wiązanie (`bind` → `FuncScan`) i wiersze po jednym (`Scan`); każda inna funkcja skalarna (`Func::Scalar`) = jeden wiersz z jej wynikiem |
 | `src/sql/tsearch.rs` | `TsVector`, `TsQuery` (pełny tekst, 8c): tekst wejścia/wyjścia jak w PostgreSQL, postać binarna (format 13), parser zapytań (`parse_query`, tryby `Vector`/`Query`/`Web`, z pomijaniem stop-słów jak w PostgreSQL), składnia `websearch_to_tsquery` (`parse_web`) |
 | `src/sql/tsparse.rs` | Podział tekstu na tokeny (`tokenize` → `Token { kind, text }`, rodzaje jak w PostgreSQL: słowa, słowa z łącznikiem i ich części, liczby, e-maile, URL-e, hosty, ścieżki, znaczniki, encje) – kod własny, sprawdzany testem zgodności |

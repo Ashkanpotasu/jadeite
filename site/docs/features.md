@@ -70,6 +70,9 @@ PostgreSQL functions with PostgreSQL result types and error codes:
   PostgreSQL (`now() - interval '1 day'`). Formatting: `to_char` (datetimes and numbers), `to_date`, `to_timestamp`
   (pattern and epoch seconds) with PostgreSQL template patterns (0.5.0).
 - **Formatting:** `format` with `%s`, `%I`, `%L`, positional `%n$` and width specifiers (0.5.0).
+- **Regular expressions:** operators `~`, `~*`, `!~`, `!~*` with a from-scratch ARE engine (0.5.0):
+  leftmost-longest matching, classes with POSIX `[:alpha:]`, backreferences, lookahead, word boundaries,
+  embedded options `(?i)`/`(?n)`/`(?q)`/`(?x)`/`(?w)`. `regexp_*` functions follow.
 - **Set-returning functions in `FROM`:** `generate_series`, `generate_subscripts`, `unnest`, `jsonb_array_elements`, `jsonb_each`,
   `jsonb_object_keys`. They support `WITH ORDINALITY` and are implicitly lateral.
 

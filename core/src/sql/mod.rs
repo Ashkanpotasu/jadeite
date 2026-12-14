@@ -17,6 +17,7 @@ mod expr;
 mod foreign;
 mod func;
 mod format;
+mod regex;
 mod gin;
 mod hnsw;
 mod bits;

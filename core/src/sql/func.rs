@@ -74,6 +74,8 @@ pub enum Scalar {
     ToTimestamp,
     ToTimestampEpoch,
     Format,
+    /// Operatory wyrażeń regularnych `~`/`~*`/`!~`/`!~*` na tekstach.
+    Regex { ic: bool, neg: bool },
 }
 
 /// Funkcje `double precision` → `double precision`.
@@ -699,6 +701,10 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         Scalar::ToDate => Value::Date(super::format::to_date(s(0), s(1), int(2))?),
         Scalar::ToTimestamp => Value::Timestamptz(super::format::to_timestamp(s(0), s(1), int(2))?),
         Scalar::ToTimestampEpoch => Value::Timestamptz(super::format::to_timestamp_epoch(f(0))?),
+        Scalar::Regex { ic, neg } => {
+            let re = super::regex::compile(s(1), ic)?;
+            Value::Boolean(re.is_match(s(0)) != neg)
+        }
         Scalar::Concat
         | Scalar::ConcatWs
         | Scalar::ConcatVariadic
