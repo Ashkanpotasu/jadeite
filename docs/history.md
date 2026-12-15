@@ -455,3 +455,11 @@ zawsze na `double precision`. `width_bucket` z granicami w `func.rs` (`double pr
 w `arrayfn.rs`. Testy: `numeric_math_functions`, sondy `data/postgres/operators.sql`.
 Pętla CI (15 grudnia 2026, 103 wyrażenia): poprawiony NaN w `width_bucket` (większe od każdej liczby); cztery wyniki `||/` w `operators.differences`,
 bo glibc używana przez PostgreSQL myli się o ostatni bit (`||/ 27` → `3.0000000000000004`), a `cbrt` dołączany przez Rusta na Linuksie – nie.
+
+## 18h: `to_char(interval, ...)` (15 grudnia 2026)
+
+`sql/format/moment.rs`: jeden kod dla chwil i interwałów (w PostgreSQL też), `time` idzie jako interwał. Własny podział wzorca zamiast
+wspólnego tokenizera, bo tamten był niedokładny: `FM` przełączało cały dalszy wzorzec, `Hh24` było słowem kluczowym, a `FF1`–`FF6`, `AD`, `TZH`,
+`TZM`, `IYY`, `SSSSS` i `TM` wychodziły jako zwykły tekst. Tokenizer w `format.rs` został dla liczb i `to_date`/`to_timestamp`.
+Reguły sprawdzone w kodzie PostgreSQL 19 (`formatting.c`), bez kopiowania go. Świadomie inaczej: bardzo długie interwały (miliony lat)
+liczymy na `i64`, w PostgreSQL `J` i `DDD` przepełniają się tam na `int`. Testy: `to_char_of_intervals`, sondy `data/postgres/to_char.sql`.

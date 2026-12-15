@@ -1,10 +1,15 @@
 //! Funkcje formatowania PostgreSQL: `to_char`, `to_date`, `to_timestamp` i `format`.
 //! Wspólny tokenizer wzorców (słowa kluczowe jak w DCH PostgreSQL, literały w cudzysłowach, `FM`, `TH`, `FX`).
 //! Strefa sesji to zawsze UTC, nazwy dni i miesięcy po angielsku (locale C). `to_date`/`to_timestamp` dostają
-//! bieżący rok jako ukryty argument (YY/Y/I, STABLE). Czytelny `0A000`: `to_char(interval)` i sufiks `SP`.
+//! bieżący rok jako ukryty argument (YY/Y/I, STABLE). `to_char` chwil i interwałów ma własny, dokładniejszy podział wzorca
+//! (`moment.rs`); tokenizer stąd służy liczbom i `to_date`/`to_timestamp` (tam sufiks `SP` daje `0A000`).
 //! Wyniki sprawdzone z prawdziwym PostgreSQL przez CI (`tests/data/postgres/format.sql`, `format.differences`).
 
-use super::datetime::{DAY, civil_from_days, days_from_civil};
+mod moment;
+
+pub use moment::to_char_moment;
+
+use super::datetime::{DAY, days_from_civil};
 use super::types::Value;
 use crate::error::{Result, sql_err};
 
@@ -142,55 +147,6 @@ fn tokenize(pattern: &str, numeric: bool) -> Result<Vec<Node>> {
     Ok(out)
 }
 
-// ---------------------------------------------------------------- pola daty
-
-struct Fields {
-    y: i64, m: i64, d: i64,
-    hh: i64, mi: i64, ss: i64, us: i64,
-    dow: i64, doy: i64, iso_y: i64, iso_w: i64, iso_d: i64, iso_doy: i64,
-    jd: i64, cc: i64, w: i64, ww: i64, q: i64,
-}
-
-fn weeks_in(y: i64) -> i64 {
-    let p = |y: i64| (y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400)).rem_euclid(7);
-    if p(y) == 4 || p(y - 1) == 3 { 53 } else { 52 }
-}
-
-fn fields(days: i64, time: i64) -> Fields {
-    let (y, m, d) = civil_from_days(days);
-    let doy = days - days_from_civil(y, 1, 1) + 1;
-    let dow = (days + 4).rem_euclid(7) + 1; // 1 = niedziela
-    let iso_d = (days + 3).rem_euclid(7) + 1; // 1 = poniedziałek
-    let w = (doy - iso_d + 10) / 7;
-    let (iso_y, iso_w) = if w < 1 {
-        (y - 1, weeks_in(y - 1))
-    } else if w > weeks_in(y) {
-        (y + 1, 1)
-    } else {
-        (y, w)
-    };
-    let jan4 = days_from_civil(iso_y, 1, 4);
-    let iso_start = jan4 - ((jan4 + 3).rem_euclid(7));
-    Fields {
-        y, m, d,
-        hh: time / 3_600_000_000, mi: time / 60_000_000 % 60, ss: time / 1_000_000 % 60, us: time % 1_000_000,
-        dow, doy, iso_y, iso_w, iso_d, iso_doy: days - iso_start + 1,
-        jd: days + 2_440_588, cc: (y + 99) / 100, w: (d - 1) / 7 + 1, ww: (doy - 1) / 7 + 1, q: (m - 1) / 3 + 1,
-    }
-}
-
-fn ordinal(n: i64) -> &'static str {
-    match n.rem_euclid(100) {
-        11..=13 => "th",
-        _ => match n.rem_euclid(10) {
-            1 => "st",
-            2 => "nd",
-            3 => "rd",
-            _ => "th",
-        },
-    }
-}
-
 fn roman(mut n: i64) -> String {
     const TABLE: [(i64, &str); 13] = [
         (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"),
@@ -204,130 +160,6 @@ fn roman(mut n: i64) -> String {
         }
     }
     out
-}
-
-fn is_date_key(k: Key) -> bool {
-    matches!(k, Key::Yyyy | Key::Ycomma | Key::Yyy | Key::Yy | Key::Y | Key::Iyyy | Key::Iy | Key::I
-        | Key::Mm | Key::Mon | Key::Month | Key::Rm | Key::Dd | Key::Ddd | Key::Dy | Key::Day | Key::D
-        | Key::W | Key::Ww | Key::Iw | Key::Id | Key::Iddd | Key::Cc | Key::J | Key::Q)
-}
-
-/// Liczba z zerami wiodącymi albo bez nich (`FM`); `None` = pole tekstowe.
-fn padded(n: i64, width: usize, fm: bool) -> (String, Option<i64>) {
-    let s = if fm { n.to_string() } else { format!("{n:0width$}") };
-    (s, Some(n))
-}
-
-fn render_key(k: Key, case: Case, f: &Fields, fm: bool, tz: bool) -> Result<(String, Option<i64>)> {
-    let name = |s: &str, pad: bool| {
-        let mut out = apply_case(s, case);
-        if pad && !fm {
-            while out.chars().count() < 9 {
-                out.push(' ');
-            }
-        }
-        (out, None)
-    };
-    Ok(match k {
-        Key::Yyyy => padded(f.y, 4, fm),
-        Key::Ycomma => {
-            let s = f.y.to_string();
-            let out = if s.len() > 3 { format!("{},{}", &s[..s.len() - 3], &s[s.len() - 3..]) } else { s };
-            (out, Some(f.y))
-        }
-        Key::Yyy => padded(f.y.rem_euclid(1000), 3, fm),
-        Key::Yy => padded(f.y.rem_euclid(100), 2, fm),
-        Key::Y => padded(f.y.rem_euclid(10), 1, fm),
-        Key::Iyyy => padded(f.iso_y, 4, fm),
-        Key::Iy => padded(f.iso_y.rem_euclid(100), 2, fm),
-        Key::I => padded(f.iso_y.rem_euclid(10), 1, fm),
-        Key::Mm => padded(f.m, 2, fm),
-        Key::Mon => name(&MONTHS[(f.m - 1) as usize][..3], false),
-        Key::Month => name(MONTHS[(f.m - 1) as usize], true),
-        Key::Rm => {
-            let mut s = apply_case(&roman(f.m), case);
-            if !fm {
-                while s.chars().count() < 4 {
-                    s.push(' ');
-                }
-            }
-            (s, Some(f.m))
-        }
-        Key::Dd => padded(f.d, 2, fm),
-        Key::Ddd => padded(f.doy, 3, fm),
-        Key::Dy => name(&DAYS[(f.dow - 1) as usize][..3], false),
-        Key::Day => name(DAYS[(f.dow - 1) as usize], true),
-        Key::D => padded(f.dow, 1, fm),
-        Key::W => padded(f.w, 1, fm),
-        Key::Ww => padded(f.ww, 2, fm),
-        Key::Iw => padded(f.iso_w, 2, fm),
-        Key::Id => padded(f.iso_d, 1, fm),
-        Key::Iddd => padded(f.iso_doy, 3, fm),
-        Key::Cc => padded(f.cc, 2, fm),
-        Key::J => padded(f.jd, 1, fm),
-        Key::Q => padded(f.q, 1, fm),
-        Key::Hh | Key::Hh12 => padded(if f.hh % 12 == 0 { 12 } else { f.hh % 12 }, 2, fm),
-        Key::Hh24 => padded(f.hh, 2, fm),
-        Key::Mi => padded(f.mi, 2, fm),
-        Key::Ss => padded(f.ss, 2, fm),
-        Key::Ms => padded(f.us / 1000, 3, fm),
-        Key::Us => padded(f.us, 6, fm),
-        Key::Ssss => padded(f.hh * 3600 + f.mi * 60 + f.ss, 1, fm),
-        Key::Am => name(if f.hh < 12 { "AM" } else { "PM" }, false),
-        Key::Pm => name(if f.hh < 12 { "AM" } else { "PM" }, false),
-        Key::AmDot => name(if f.hh < 12 { "A.M." } else { "P.M." }, false),
-        Key::PmDot => name(if f.hh < 12 { "A.M." } else { "P.M." }, false),
-        // sesja jest UTC: timestamptz podaje „UTC”, timestamp bez strefy – pusty tekst
-        Key::Tz => {
-            if tz {
-                name("UTC", false)
-            } else {
-                (String::new(), None)
-            }
-        }
-        Key::Of => ("+00".to_string(), None),
-        Key::Fm | Key::Th | Key::Fx => (String::new(), None),
-        _ => return Err(sql_err("0A000", "numeric format in to_char of a datetime")),
-    })
-}
-
-pub fn to_char_moment(v: &Value, pattern: &str) -> Result<String> {
-    let nodes = tokenize(pattern, false)?;
-    let tz = matches!(v, Value::Timestamptz(_));
-    let (days, time, time_only) = match v {
-        Value::Date(d) => (i64::from(*d), 0, false),
-        Value::Timestamp(us) | Value::Timestamptz(us) => (us.div_euclid(DAY), us.rem_euclid(DAY), false),
-        Value::Time(us) => (0, *us, true),
-        _ => return Err(sql_err("XX000", "to_char of a non-datetime value")),
-    };
-    let f = fields(days, time);
-    let mut out = String::new();
-    let mut fm = false;
-    let mut last_num: Option<i64> = None;
-    for node in nodes {
-        match node {
-            Node::Lit(s) => {
-                out.push_str(&s);
-                last_num = None;
-            }
-            Node::Key(Key::Fm, _) => fm = !fm,
-            Node::Key(Key::Th, case) => {
-                if let Some(n) = last_num {
-                    out.push_str(&apply_case(ordinal(n), case));
-                }
-            }
-            Node::Key(Key::Fx, _) => {}
-            Node::Key(k, case) => {
-                if time_only && is_date_key(k) {
-                    return Err(sql_err("0A000", "date fields in to_char of time are not supported yet"));
-                }
-                let (text, num) = render_key(k, case, &f, fm, tz)?;
-                out.push_str(&text);
-                last_num = num;
-            }
-        }
-    }
-    Ok(out)
 }
 
 // ---------------------------------------------------------------- to_char liczby
@@ -1069,25 +901,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn calendar_fields() {
-        // 2024-02-29: czwartek, 60. dzień roku, ISO tydzień 9
-        let days = days_from_civil(2024, 2, 29);
-        let f = fields(days, 0);
-        assert_eq!((f.y, f.m, f.d, f.dow, f.doy), (2024, 2, 29, 5, 60));
-        assert_eq!((f.iso_y, f.iso_w, f.iso_d), (2024, 9, 4));
-        assert_eq!(f.jd, 2_460_370);
-        // 2021-01-01 należy do ISO 2020-W53
-        let f = fields(days_from_civil(2021, 1, 1), 0);
-        assert_eq!((f.iso_y, f.iso_w, f.iso_d), (2020, 53, 5));
-        assert_eq!(ordinal(1), "st");
-        assert_eq!(ordinal(11), "th");
-        assert_eq!(ordinal(22), "nd");
-        assert_eq!(ordinal(113), "th");
-        assert_eq!(roman(2024), "MMXXIV");
-    }
-
-    #[test]
     fn roman_roundtrip() {
+        assert_eq!(roman(2024), "MMXXIV");
         for n in 1..=3999 {
             assert_eq!(roman_parse(&roman(n)), Some(n), "{n}");
         }

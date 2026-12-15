@@ -169,6 +169,38 @@ fn update_from_delete_using() {
     assert_eq!(show(&db, "SELECT p FROM c"), "5");
 }
 
+/// `to_char` interwału i `time`; reguły wzorca (`FM` tylko na następne pole, `TH` tylko na poprzednie) wspólne z chwilami.
+#[test]
+fn to_char_of_intervals() {
+    let db = Db::memory().unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, d INTERVAL)", &[]).unwrap();
+    db.execute("INSERT INTO t VALUES (1, '1 year 2 mons 3 days 04:05:06.789'), (2, '-15:02:03'), (3, NULL)", &[]).unwrap();
+    let rows: Vec<String> =
+        db.query("SELECT to_char(d, 'YYYY-MM-DD HH24:MI:SS.FF3') FROM t ORDER BY id", &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect();
+    assert_eq!(rows, ["0001-02-03 04:05:06.789", "0000-00-00 -15:-02:-03.000", "NULL"]);
+    for (expr, want) in [
+        ("to_char(interval '123 hours 4 min', 'HH24:MI')", "123:04"), ("to_char(interval '36 hours', 'HH12 AM')", "12 PM"),
+        ("to_char(interval '14 mons', 'MM Q RM|')", "02 1 II  |"), ("to_char(interval '-1 mons', 'MM FMRM')", "-01 XII"),
+        ("to_char(interval '5 days', 'DD FMDD DDth')", "05 5 05th"), ("to_char(interval '7 years', 'Y,YYY CC')", "0,007 00"),
+        ("to_char(interval '3 days 4 hours', 'FMDD \"days\" HH24')", "3 days 04"), ("to_char(interval '1 day', '')", "NULL"),
+        ("to_char(time '13:05:09', 'HH12:MI PM')", "01:05 PM"), ("to_char(time '13:05:09', 'YYYY-MM-DD')", "0000-00-00"),
+        ("to_char(timestamp '2024-03-05', 'FMDD MM')", "5 03"), ("to_char(timestamp '2024-03-05', 'TMMonth|AD|IYY')", "March|AD|024"),
+        ("to_char(timestamp '2024-03-05 04:05:06.789', 'SS.FF1 TZH:TZM SSSSS')", "06.7 +00:00 14706"),
+        ("to_char(timestamp '2024-03-05', 'Dd MOn')", "33 MOn"), ("to_char(timestamp '2024-03-05', 'DDSP')", "05"),
+    ] {
+        let row = db.query(&format!("SELECT {expr}"), &[]).unwrap().next().unwrap().unwrap();
+        assert_eq!(row[0].to_string(), want, "{expr}");
+    }
+    for word in ["Day", "DY", "D", "ID", "Month", "mon", "AD", "b.c.", "TZ", "TZH", "TZM", "OF"] {
+        for value in ["interval '1 day'", "time '10:00'"] {
+            assert_eq!(code(&db, &format!("SELECT to_char({value}, '{word}')")), "22007", "{value} {word}");
+        }
+    }
+    // jak w PostgreSQL funkcja STABLE, więc nie do indeksu
+    let e = db.execute("CREATE INDEX i ON t ((to_char(d, 'DD')))", &[]).unwrap_err();
+    assert_eq!(e.sqlstate(), "42P17");
+}
+
 /// `to_char`, `to_date`, `to_timestamp`, `format` – wyniki i kody błędów jak w PostgreSQL.
 /// Szerszy zestaw wyrażeń (też brzegowych) liczy zadanie CI `postgres` w `data/postgres/format.sql`.
 #[test]
@@ -270,8 +302,7 @@ fn to_char_to_date_format() {
     // Y we wzorcu wejściowym: bieżąca dekada + cyfra (jak PostgreSQL, STABLE)
     assert_eq!(show(&db, "SELECT to_char(to_date('5', 'Y'), 'YYYY') = ((extract(year from now())::int / 10) * 10 + 5)::text"), "true");
     for (sql, want) in [
-        ("SELECT to_char(interval '1 day', 'DD')", "0A000"),
-        ("SELECT to_char(timestamp '2024-01-01', 'SP')", "0A000"),
+        ("SELECT to_date('2024-01-01', 'YYYY-MM-DDSP')", "0A000"),
         ("SELECT to_date('2024-02-31', 'YYYY-MM-DD')", "22008"),
         ("SELECT to_date('2024-13-01', 'YYYY-MM-DD')", "22008"),
         ("SELECT to_date('02', 'MM')", "22008"), // PostgreSQL: 0001-02-01 BC – Jadeite nie ma lat BC

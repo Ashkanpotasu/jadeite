@@ -47,10 +47,18 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   binds tighter than `*`, but weaker than unary minus: `-2 ^ 2` is `4`).
 - **`width_bucket`**: with bounds and a bucket count (on `double precision` or exactly on `numeric`) and with an array of
   thresholds of any sortable type.
+- **`to_char(interval, text)`** with PostgreSQL's rules: hours are not limited to 24, negative fields keep their sign, and
+  patterns tied to a calendar date (`Day`, `Month`, `AD`, `TZ`, ...) give `22007`.
+- `to_char` of datetimes: the patterns `FF1`–`FF6`, `SSSSS`, `IYY`, `AD`/`BC`, `TZH`, `TZM`, the `TM` prefix and the (ignored, as in
+  PostgreSQL) `SP` suffix.
 
 ### Fixed
 
 - `trunc(x, n)` on a column with a declared precision, such as `numeric(10,2)`, failed with `42883`.
+- `to_char` of datetimes: `FM` now affects only the pattern that follows it (`FMDD MM` gives `5 03`, not `5 3`), `TH` only the one before
+  it, patterns in mixed case such as `Hh24` are literal text, `\"` is a literal quote, and an empty pattern gives NULL.
+  If an index uses `to_char(timestamp, ...)` with such a pattern, drop and recreate it after upgrading from 0.5.0.
+- `to_char(time, ...)` accepts date patterns, treating the time as an interval, as PostgreSQL does; it used to give `0A000`.
 - A result column of the unary `~` operator without an alias is now named `?column?`, as in PostgreSQL.
 
 ## [0.5.0] – 2026-12-15

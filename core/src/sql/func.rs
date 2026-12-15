@@ -75,7 +75,7 @@ pub enum Scalar {
     Age,
     /// `make_interval(lata, miesiące, tygodnie, dni, godziny, minuty, sekundy)` – brakujące na końcu = 0.
     MakeInterval,
-    /// `to_char` chwili (data/czas/znacznik) albo liczby; `to_date`/`to_timestamp` z wzorca; `format`.
+    /// `to_char` chwili (data/czas/znacznik) i interwału albo liczby; `to_date`/`to_timestamp` z wzorca; `format`.
     ToCharMoment,
     ToCharNumber,
     ToDate,
@@ -636,7 +636,7 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
                     call(S::ToCharMoment, vec![e, pattern], TEXT)
                 }
                 DataType::Time(_) => call(S::ToCharMoment, vec![e, pattern], TEXT),
-                DataType::Interval(..) => return Some(Err(sql_err("0A000", "to_char(interval, text) is not supported yet"))),
+                DataType::Interval(..) => stable_call(S::ToCharMoment, vec![e, pattern], TEXT),
                 t if t.is_int() || t == DataType::Numeric(None) || matches!(t, DataType::Numeric(_)) || t == DOUBLE || t == DataType::Real => {
                     let e = if matches!(t, DataType::Numeric(_)) { e } else { Bound::Cast { expr: Box::new(e), to: NUMERIC, explicit: false } };
                     call(S::ToCharNumber, vec![e, pattern], TEXT)
@@ -898,7 +898,7 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
             let fit = |x: i64| i32::try_from(x).map_err(|_| interval::out_of_range());
             Value::Interval(Interval::new(fit(months)?, fit(days)?, time))
         }
-        Scalar::ToCharMoment => Value::Text(super::format::to_char_moment(&v[0], s(1))?),
+        Scalar::ToCharMoment => super::format::to_char_moment(&v[0], s(1))?,
         Scalar::ToCharNumber => Value::Text(super::format::to_char_number(&v[0], s(1))?),
         Scalar::ToDate => Value::Date(super::format::to_date(s(0), s(1), int(2))?),
         Scalar::ToTimestamp => Value::Timestamptz(super::format::to_timestamp(s(0), s(1), int(2))?),

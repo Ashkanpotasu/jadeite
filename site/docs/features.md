@@ -67,7 +67,7 @@ PostgreSQL functions with PostgreSQL result types and error codes:
 - **Numbers:** `round`, `trunc`, `ceil`, `floor`, `mod`, `power`, `sqrt`, `exp`, `ln`, `log` (also exact on `numeric`, 0.6.0), `width_bucket`, operators `^`, `|/`, `||/` (0.6.0), trigonometry, `random`,
   `greatest`, `least`.
 - **Dates:** `now`, `extract`, `date_part`, `date_trunc`, `age`, `justify_*`, `make_interval`, and arithmetic as in
-  PostgreSQL (`now() - interval '1 day'`). Formatting: `to_char` (datetimes and numbers), `to_date`, `to_timestamp`
+  PostgreSQL (`now() - interval '1 day'`). Formatting: `to_char` (datetimes, numbers and, since 0.6.0, intervals), `to_date`, `to_timestamp`
   (pattern and epoch seconds) with PostgreSQL template patterns (0.5.0).
 - **Formatting:** `format` with `%s`, `%I`, `%L`, positional `%n$` and width specifiers (0.5.0).
 - **Regular expressions:** operators `~`, `~*`, `!~`, `!~*` and functions `regexp_replace`, `regexp_match`,

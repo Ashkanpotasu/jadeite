@@ -19,8 +19,10 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (15 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18g (`^`, `|/`, `||/`, `width_bucket`). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
-i `0.6.0` (crate-y). Następny krok: `to_char(interval, ...)` (sekcja „Wersja 0.6.0”).
+Stan (15 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18h (`to_char(interval, ...)`). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
+i `0.6.0` (crate-y). Następny krok: metody datetime w `jsonpath` (sekcja „Wersja 0.6.0”).
+**Do domknięcia po 18h:** `core/tests/data/postgres/to_char.sql` nie ma jeszcze `to_char.expected` – po wypchnięciu zadanie CI `postgres` będzie
+czerwone, a właściciel pobiera artefakt `postgres-expected` do **pustego** katalogu (`gh run download` nie nadpisuje plików) i kopiuje nowy plik.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -107,10 +109,10 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 ### Wersja 0.6.0 (kierunek zatwierdzony 15 grudnia 2026, otwarty na dopisywanie punktów)
 
 Zrobione: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WITH` ze zmianą danych, ✅ 18d `NATURAL JOIN`, ✅ 18e ramki `RANGE`/`GROUPS`,
-✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`.
+✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`.
 
 Do zrobienia, w tej kolejności:
-- **Luki SQL:** `to_char(interval, ...)`, metody datetime w `jsonpath`
+- **Luki SQL:** metody datetime w `jsonpath`
   (i opcjonalnie `.**{n}`).
 - **JDBC i serwer:** `Statement.setQueryTimeout` + `Statement.cancel()` (lokalnie i po TCP), `ParameterMetaData`,
   `getBlob`/`getClob`, zamykanie baz `mem:` z `keepAlive=true`.
@@ -167,6 +169,7 @@ Do zrobienia, w tej kolejności:
 | `src/sql/jsonfn.rs` | Operatory i funkcje JSON w SQL: wiązanie typów (`bind_op`, `bind_call`) → `Bound::Json(JsonCall)`, wykonanie (`eval_json`), agregaty `jsonb_agg`/`jsonb_object_agg` |
 | `src/sql/func.rs` | Funkcje skalarne jak w PostgreSQL (tekst, liczby, `extract`/`date_part`/`date_trunc`, `greatest`/`least`, `random`): wiązanie (`bind` → `Bound::Call(Call)`, wybór wariantu jak w PostgreSQL) i wykonanie (`eval_call`); `Call::stable` = funkcja STABLE (nie do indeksu) |
 | `src/sql/format.rs` | `to_char` (chwil i liczb), `to_date`, `to_timestamp` (wzorzec i epoka), `format` (0.5.0, 16b): tokenizer wzorców DCH (FM/TH/FX, wielkość liter z tekstu), nazwy dni/miesięcy (locale C), rzymskie, ISO tygodnie; `format` nieścisły wobec argumentów; zgodność CI w `data/postgres/format.sql` |
+| `src/sql/format/moment.rs` | `to_char` chwil, `time` i interwałów (0.6.0, 18h) z własnym podziałem wzorca (`FM` tylko na następne pole); zgodność CI w `data/postgres/to_char.sql` |
 | `src/sql/regex.rs` | Własny silnik ARE (0.5.0, 16e1): parser wzorców + matcher CPS (najdłuższe na najwcześniejszej pozycji, backtracking); operatory `~`/`~*`/`!~`/`!~*` przez `Scalar::Regex`; zgodność CI w `data/postgres/regex.sql` |
 | `src/sql/jsonpath.rs` | Ścieżki SQL/JSON (0.5.0, 16f): parser (`parse` → `Path`), druk kanoniczny (`to_string` jak `jsonpath_out`), ewaluator (`run`/`Outcome`, `eval_bool`/`predicate` z semantyką istnienia i logiką trójwartościową jak PG, `cmp_pair` jak `compareItems`); typ `jsonpath` (kod katalogu 28), operatory `@?`/`@@` i `jsonb_path_*`; zgodność CI w `data/postgres/jsonpath.sql` |
 | `src/sql/srf.rs` | Funkcje zwracające wiersze w FROM (`generate_series`, `unnest`, `jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys` + `json_*`): wiązanie (`bind` → `FuncScan`) i wiersze po jednym (`Scan`); każda inna funkcja skalarna (`Func::Scalar`) = jeden wiersz z jej wynikiem |
@@ -883,7 +886,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - `FOR UPDATE` blokuje całą bazę (jeden pisarz), nie wiersze: dwie transakcje blokujące różne wiersze czekają na siebie, a `SKIP LOCKED`
   czeka jak zwykłe `FOR UPDATE` (kolejka zadań na `SKIP LOCKED` działa poprawnie, ale po jednym pracowniku naraz). Blokada w podzapytaniu
   w FROM nie sprawdza reguł (DISTINCT, GROUP BY...) wewnątrz podzapytania.
-- Funkcje skalarne: brak `to_char(interval)` i sufiksu `SP` (`0A000`); `to_date` bez roku → 22008 (PostgreSQL daje datę BC); regex backtrackuje, więc
+- Funkcje skalarne: brak sufiksu `SP` w `to_date`/`to_timestamp` (`0A000`); `to_date` bez roku → 22008 (PostgreSQL daje datę BC); regex backtrackuje, więc
   patologiczne wzorce (`(a*)*b`) są wolne;
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
 - Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`.
