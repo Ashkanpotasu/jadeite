@@ -16,45 +16,17 @@ i aktualizuj, gdy zapadnie nowa decyzja albo zakończy się faza.
 
 Projekt rozwijają na zmianę **Claude Code** (VS Code), **Antigravity** i **Qwen Code** (czytają `AGENTS.md`, który odsyła tutaj) – od grudnia 2026,
 bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszystkich trzech. Gdy praca zostaje przerwana w połowie kroku (koniec limitu,
-ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść. Na starcie sprawdź tę
+ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan: brak przerwanej pracy. **Wersja 0.5.0 opublikowana w Maven Central 15 grudnia 2026** (tag `v0.5.0`, commit `9fc4c7c`).
-Wersje robocze `0.6.0-SNAPSHOT` / `0.6.0` (`1fdca78`), krok **18a (`INSERT ... ON CONFLICT`, `54300fa`)** i **18b (`MERGE`, `4a301d3`)** zacommitowane.
-**Krok 18c (`WITH` ze zmianą danych) zacommitowany (`9e3cd91`).**
-**Krok 18d (`NATURAL JOIN`) zacommitowany (`4f5d63f` + pętla CI `71b27a2`).**
-**Krok 18e (ramki okien `RANGE`/`GROUPS`) ZROBIONY – niezacommitowany, czeka na commit właściciela** (opis w czacie):
-AST `FrameMode {Rows,Range,Groups}` zamiast `OverFrame.rows: bool`; parser przyjmuje `GROUPS` i offsety `RANGE`;
-`window.rs`: `Frame.mode`, `frame_fn` (ROWS = wiersze, GROUPS = grupy równe przez `groups()`, RANGE = wartościowo
-przez `range_frame` + `shift_value`/`range_search` na `expr::exact_math`); RANGE bez offsetów = grupy równe (peers);
-offset RANGE rzutowany do typu kolumny ORDER BY (numeric/interval/data), wymaga dokładnie 1 kolumny ORDER BY (42P20),
-ujemny offset 22013; NULL zostaje w grupie równych. Testy `window_frames_range_groups`, `window_frames_range_datetime_null`
-(Rust) + `windowFramesRangeGroups` (JDBC); sondy CI `data/postgres/window.sql`. Istniejące testy `window_functions`/`error_codes`
-zaktualizowane (RANGE z offsetem i GROUPS były „niewspierane"). **Pętla CI domknięta 15 grudnia 2026**: `window.expected`
-z artefaktu właściciela pasuje 1:1 do implementacji (1304/1304 sond); przyczyną błędu CI był `window.sql` zacommitowany
-bez `.expected` (job `postgres` robi `git diff --exit-code` na `data/postgres` i nowy plik bez wyników traktuje jako różnicę).
-`NATURAL [INNER|LEFT [OUTER]|RIGHT [OUTER]|FULL [OUTER]] JOIN` – wspólne kolumny obu stron wyznaczane w planerze
-(`plan::natural_columns`), scalone jak `USING` (wspólne najpierw w `SELECT *`); brak wspólnych = CROSS; `ON`/`USING`
-przy `NATURAL` → 42601, dwuznaczna wspólna kolumna → 42702. AST `JoinOn::Natural`, parser `joined()`, planer `node()`
-(traktuje Natural jak Using z wyznaczonymi nazwami). Testy `natural_join` (Rust) + `naturalJoin` (JDBC).
-**Pętla zgodności CI domknięta 15 grudnia 2026** (artefakt właściciela: `natural.expected` zatwierdzony, 1292/1292 sond);
-sonda `string_agg(... ORDER BY)` przerobiona na `sum(x)`, bo `string_agg` i `ORDER BY` w agregacie są osobnymi,
-niezaimplementowanymi lukami (poza zakresem 18d).
-Pełna semantyka PG (zatwierdzona przez właściciela): wszystkie części instrukcji (CTE + główny SELECT) czytają stan
-sprzed instrukcji; zapisy CTE niewidoczne dla odczytów wewnątrz, ale commitowane. CTE bez RETURNING wykonuje się,
-ale referencja → 0A000 „does not have a RETURNING clause"; z RETURNING – wiersze jako gotowa tabela.
-**Mechanizm:** `pager::ReadSnapshot` (własna kopia dirty+WAL-pending nad bazowym snapshotem, `WriteView::read_snapshot`);
-DML (insert/update/delete) dostały `read: &mut Option<&mut dyn PageRead>` – odczyty danych przez snapshot (`read_src`),
-zapisy do WriteView; odczyt katalogu/schematu nadal z `w` (DML nie zmienia schematu). **Sekwencje są w pamięci
-(`Sequence.state: Mutex`), więc snapshot stron ich nie dotyczy – nextval działa.** `exec::select_with_dml_ctes` wykonuje
-CTE po kolei (raz), zbiera RETURNING → `plan::DmlCtes`, główny SELECT czyta snapshot + `NodeKind::Rows`.
-`Prepared::has_modifying_cte`/`writes()` routuje do ścieżki zapisu; read-only → 25006. AST `With.dml`, parser `dml_in_with`
-(RECURSIVE → 42P19, tylko top-level → 0A000). Test `with_data_modifying` (izolacja, DELETE/UPDATE/INSERT, wiele CTE,
-bez RETURNING, niewczytywany CTE). Istniejący test `with_queries` zaktualizowany (DELETE bez RETURNING niereferencjonowany
-jest poprawny w PG). **Poza zakresem (limitacje):** `MERGE` w WITH; `WITH ... INSERT/UPDATE/DELETE` jako główna instrukcja
-(nie SELECT) – parser odrzuca; wiele CTE modyfikujących ten sam wiersz (jak w PG – nieprzewidywalne).
-Następne w **0.6.0** (punkt 16 niżej): `NATURAL JOIN`, ramki `RANGE`/`GROUPS`, matematyka
-`numeric`, `to_char(interval)`, metody datetime w `jsonpath`; potem JDBC/serwer i benchmark porównawczy / sondy CI.
+Stan (15 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18e (`fab9869`, `2d42851`). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
+i `0.6.0` (crate-y). Następny krok: matematyka `numeric` (sekcja „Wersja 0.6.0”).
+
+Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
+- tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
+- [`docs/history.md`](docs/history.md): opis zakończonego kroku (w planie zostaje jedna linia z ✅);
+- [`docs/benchmarks.md`](docs/benchmarks.md): pomiary wydajności.
+- Gdy krok usuwa ograniczenie albo zmienia działanie, popraw też istniejące opisy w tym pliku, nie tylko dopisuj nowe.
 
 ## Cel
 
@@ -118,403 +90,50 @@ jadeite/
 └── .github/  ← CI (9c): testy na wszystkich systemach, biblioteki 8 platform, wydanie do Maven Central (RELEASING.md)
 ```
 
-## Plan (9 faz)
+## Plan
 
-1. ✅ Pager, strony, sumy kontrolne, buffer pool
-2. ✅ B+drzewo (insert/get/delete, zakresy, prefiksy)
-3. ✅ WAL, odtwarzanie po awarii, transakcje ACID (grudzień 2026)
-4. ✅ MVCC i współbieżność (grudzień 2026) (czytelnicy nie blokują piszących)
-5. ✅ Parser SQL, katalog (schemat), executor (5a, 5b, 5c – grudzień 2026)
-6. ✅ JOIN-y i podzapytania (6a), planer kosztowy (6b), CTE, UNION, funkcje okna (6c) – grudzień 2026
-7. ✅ Szyfrowanie (7a, grudzień 2026: XAES-256-GCM na stronę, klucz z hasła przez Argon2id, szyfrowany też WAL) i kompresja dużych wartości (7b, grudzień 2026: LZ4)
-8. JSON z indeksowaniem, wyszukiwanie pełnotekstowe, wyszukiwanie wektorowe (HNSW), backup online, point-in-time recovery
-9. ✅ Sterownik JDBC (FFM) + tryb serwerowy (jak w H2; 0.4.0, grudzień 2026)
+Fazy 1–9 (pager, B+drzewo, WAL, MVCC, SQL, planer, szyfrowanie i kompresja, JSON/pełny tekst/wektory/PITR, JDBC i serwer) są gotowe.
+Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) (numery kroków jak `8d2b`, `16e1`, `17c` odsyłają tam).
 
-**Kolejność od fazy 8 (decyzja właściciela, grudzień 2026): 8a → 8b → faza 9 → 8c–8e.** Pierwsze wydanie do Maven Central (9c) – **na sam koniec**, po 8c–8e (decyzja właściciela, grudzień 2026: nie wypuszczamy nieukończonej bazy; workflow CI zostaje i testuje każdy commit). Powód: testem akceptacyjnym
-jest aplikacja Spring Boot + Hibernate + Flyway, a dopiero sterownik JDBC pokaże, czego naprawdę brakuje.
+| Wersja | Zakres |
+|---|---|
+| 0.1.0 (11 grudnia 2026) | fazy 1–9 bez serwera |
+| 0.2.0 (11 grudnia 2026) | baza w pamięci, savepointy, `TRUNCATE`, widoki (zwykłe, z zapisem, zmaterializowane) |
+| 0.3.0 (13 grudnia 2026) | tablice jak w PostgreSQL, GIN `array_ops` |
+| 0.4.0 (13 grudnia 2026) | tryb serwerowy (TCP, hasło, TLS) |
+| 0.5.0 (15 grudnia 2026) | utwardzenie serwera, `UPDATE FROM`/`DELETE USING`, formatowanie, `LATERAL`, indeksy `DESC`/`INCLUDE`, regex, `jsonpath`, wydajność |
+| **0.6.0 (w toku)** | patrz niżej |
 
-Inne ustalone kierunki: SQL z CTE (także rekurencyjnymi), funkcjami okna, indeksami częściowymi
-i na wyrażeniach; prepared statements z cache planów; group commit; asynchroniczne I/O (io_uring
-na Linuksie). **Testy od pierwszej fazy, nie na końcu**: fuzzing (parser SQL, format pliku),
-testy awarii w każdym momencie zapisu, docelowo testowanie deterministyczne (symulowany dysk,
-czas i awarie – jak TigerBeetle).
+### Wersja 0.6.0 (kierunek zatwierdzony 15 grudnia 2026, otwarty na dopisywanie punktów)
 
-### Najbliższe zadania (w tej kolejności)
+Zrobione: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WITH` ze zmianą danych, ✅ 18d `NATURAL JOIN`, ✅ 18e ramki `RANGE`/`GROUPS`.
 
-1. ✅ **Tablica slotów w stronach + wyszukiwanie binarne** (format w wersji 2, grudzień 2026).
-2. ✅ **Strony przepełnienia (overflow)** – format w wersji 3, wartości do 1 GiB.
-3. ✅ **Faza 3: WAL + transakcje** (`begin/commit/rollback`, autocommit, `SyncMode::Full/Normal`,
-   testy awarii przy każdym zapisie na symulowanym dysku).
-4. ✅ **Faza 4: MVCC i współbieżność** (snapshoty czytelników, jeden pisarz, group commit).
-5. ✅ **Faza 5: SQL** (zakres i kolejność zatwierdzone przez właściciela, grudzień 2026):
-   - ✅ **5a**: `CREATE/DROP TABLE`, `INSERT`, `SELECT` (`WHERE`, `ORDER BY`, `LIMIT/OFFSET/FETCH`),
-     `UPDATE`, `DELETE`; `PRIMARY KEY`, `NOT NULL`, `DEFAULT`; liczby całkowite, `DOUBLE PRECISION`,
-     `BOOLEAN`, `TEXT`/`VARCHAR(n)`, `BYTEA`.
-   - ✅ **5b**: `NUMERIC`, daty, `UUID`, `IDENTITY` i sekwencje, `UNIQUE` (podstawowe indeksy –
-     przeniesione z fazy 6), `CHECK`, `RETURNING`, `GROUP BY` i agregaty.
-   - ✅ **5c**: `ALTER TABLE`, klucze obce, `information_schema` (pod Flyway i Hibernate).
-6. ✅ **Faza 6** (podział zatwierdzony przez właściciela):
-   - ✅ **6a**: JOIN-y, podzapytania, `EXISTS`, `CASE`, `INSERT ... SELECT` (bez zmiany formatu pliku).
-   - ✅ **6b**: pamięć planów, szacowanie na żywo zamiast statystyk w pliku (bez zmiany formatu, bez
-     `ANALYZE`), kolejność JOIN-ów, zakresy przez indeks, `EXPLAIN SELECT`.
-   - ✅ **6b+**: szybkie stronicowanie – `ORDER BY ... [DESC] LIMIT` przez klucz główny lub indeks bez
-     sortowania (tylko zapytania o jedną tabelę; z JOIN-em nadal sortuje).
-   - ✅ **6c**: `WITH` (CTE, też rekurencyjne), `UNION`/`INTERSECT`/`EXCEPT`, `VALUES`, funkcje okna (bez zmiany formatu).
-7. ✅ **Faza 7** (podział zatwierdzony przez właściciela):
-   - ✅ **7a**: szyfrowanie opcjonalne, wybierane przy tworzeniu bazy; hasło chroni klucz danych, a ten dane.
-   - ✅ **7b**: kompresja dużych wartości (LZ4, domyślnie włączona, tylko gdy oszczędza; format 8).
-8. **Faza 8** (podział zatwierdzony przez właściciela, grudzień 2026):
-   - ✅ **8a**: backup online (`backup_to`) ze spójnego snapshotu, przy okazji szyfrowanie/odszyfrowanie/wymiana klucza
-     danych; bez zmiany formatu. W Javie jako metoda sterownika (PostgreSQL nie ma SQL-a do backupu).
-   - ✅ **8b**: `jsonb` (operatory i funkcje jak w PostgreSQL) + indeksy na wyrażeniach; format 9. Decyzje właściciela
-     (grudzień 2026): także `json` (sprawdzony tekst, operatory parsują przy użyciu); funkcje zwracające wiersze w FROM
-     (`jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys`, `generate_series`, `unnest`; jak w PostgreSQL domyślnie
-     LATERAL); indeksy częściowe (`WHERE`) razem z indeksami na wyrażeniach; w API `Value::Jsonb(Jsonb)` (własny typ,
-     `Jsonb::parse`, `Display` jak w PostgreSQL) i `Value::Json(..)`. Na później: `jsonpath`. Kroki (osobne commity):
-     ✅ 8b1 typy + operatory + funkcje (format 9), ✅ 8b2 funkcje w FROM, ✅ 8b3 indeksy na wyrażeniach i częściowe (format 10).
-   - potem **faza 9** (podział zatwierdzony przez właściciela, grudzień 2026): ✅ **9a** repozytorium jako `core/` (Rust) + `ffi/` (biblioteka natywna z API w C) + `jdbc/` (Maven), wiązania FFM, podstawowy JDBC (Driver, Connection, Statement, PreparedStatement, ResultSet, transakcje, SQLState), biblioteka ładowana z JAR-a, testy JUnit; ✅ **9b** `DatabaseMetaData`, `JadeiteDialect` (Hibernate), wtyczka Flyway, test akceptacyjny Spring Boot + Hibernate + Flyway; ✅ **9b+** luki znalezione testem 9b: funkcje skalarne, `SELECT ... FOR UPDATE`, typy `real` i `char(n)` (format 11); ✅ **9e** `INTERVAL` (format 12, protokół 4; grudzień 2026); ✅ **9d** wtyczka Liquibase (grudzień 2026; test w sterowniku + ta sama aplikacja Spring Boot na Liquibase); ✅ **9c** biblioteki dla Linux/macOS/Windows × x64/arm64 (GitHub Actions) i publikacja do Maven Central – **wersja 0.1.0 opublikowana 11 grudnia 2026** (`io.github.ashkanpotasu:jadeite`). Tryb serwerowy ✅ w 0.4.0 (punkt 14; grudzień 2026). Wyniki zapytań idą do Javy **strumieniowo** (porcjami wierszy, jak kursor), nie całe naraz (decyzja właściciela).
-     A po niej:
-   - **8c**: pełny tekst (`tsvector`/`tsquery`, `@@`, indeks odwrócony GIN – też dla `jsonb @>`). Decyzje właściciela (grudzień 2026):
-     dwa kroki – **8c1** typy `tsvector`/`tsquery`, `to_tsvector`, `to_tsquery`, `plainto_`/`phraseto_`/`websearch_to_tsquery`, `@@`,
-     ranking i prezentacja (format 13, wyszukiwanie pełnym skanem), **8c2** indeks GIN (`USING gin`) dla `tsvector` i `jsonb @>`/`?`
-     (format 14); konfiguracje `simple` + języki Snowball (listy stop-słów jak w PostgreSQL); funkcje: `ts_rank`, `ts_rank_cd`, `setweight`, `length`, `strip`, `numnode`,
-     `querytree`, operatory `||`, `&&`, `!!`, `<->` na `tsquery` **oraz `ts_headline`** z opcjami.
-     Parser tekstu (podział na słowa, liczby, e-maile, URL-e, słowa z łącznikiem) **własny, nie port tabel PostgreSQL** (decyzja
-     właściciela, grudzień 2026: kod pisany od zera zamiast tłumaczenia źródeł PostgreSQL), sprawdzany **testem zgodności**: zestaw
-     przykładów z wynikami z prawdziwego PostgreSQL zapisanymi w repozytorium (lokalnie nie ma Dockera ani PostgreSQL – wyniki liczy
-     zadanie CI na serwerze PostgreSQL). Różnice w rzadkich przypadkach (znaczniki HTML, encje, numery wersji, ścieżki) opisane w dokumentacji.
-     Stan (grudzień 2026): ✅ 8c2 gotowe (format 14; decyzje właściciela: wpis na parę (term, wiersz) w zwykłym B+drzewie zamiast list
-     wierszy, `jsonb_ops` + `jsonb_path_ops`, jedna kolumna lub wyrażenie + opcjonalne `WHERE`, wielokolumnowy → `0A000`).
-     ✅ 8c1 gotowe – wszystkie wyrażenia `fts.sql` zgodne z PostgreSQL poza świadomymi różnicami
-     (`fts.differences`); `fts.expected` policzony na PostgreSQL 19 (CI, 10 grudnia 2026) – 218 wyrażeń, różnice tylko te z listy.
-     **Język polski** (decyzja właściciela, grudzień 2026): PostgreSQL 19 (wydany 19.11.2026) ma wbudowaną konfigurację `polish`
-     (stemmer Snowball, bez stop-słów) i nowe wersje stemmerów wszystkich języków. Wzorcem pełnego tekstu jest **PostgreSQL 19**:
-     wszystkie 31 konfiguracji jak w 19 (w `hindi` i `russian` słowa ASCII po angielsku), zadanie CI `postgres` liczy wyniki na PostgreSQL 19.
-     **Stemmery: najnowszy Snowball** (decyzja właściciela, grudzień 2026; `snowball_stemmers_rs` w najwyższej wersji). Test zgodności
-     pokazał, że PostgreSQL 19 ma już większość zmian Snowball 3.1–3.2 (angielski `skis`/`intern…`, litewski, duński dają to samo);
-     jedyna różnica to fińskie `-hön` po `ø` (`Bodøhön`), wpisana w `fts.differences`
-     (zmiany obsługi apostrofów nas nie dotyczą: tokenizer, jak w PostgreSQL, dzieli słowa na apostrofie). Druga świadoma różnica: `polish` ma **własną listę stop-słów**
-     (`stop/polish.stop`, napisana przez nas, bez cudzej licencji: przyimki, spójniki, zaimki, partykuły, formy „być”; bez słów treściowych
-     jak „pan”, „rok”, „zł”), wpisy w `fts.differences`. Stemmer nie usuwa przedrostka `naj-` (jak Snowball).
-   - **8d**: wektory jak pgvector. Decyzje właściciela (grudzień 2026): **pełny pgvector** – `vector` (f32), `halfvec` (f16), `sparsevec`
-     i `bit`/`bit varying` (typ z PostgreSQL, pgvector dodaje odległości Hamminga `<~>` i Jaccarda `<%>`); indeks **HNSW jak w pgvector**
-     (wynik przybliżony, `m` i `ef_construction` w `WITH (...)`, `SET hnsw.ef_search`, z WHERE szukanie dalej jak `iterative_scan`
-     w pgvector 0.8 – potrzebny prosty `SET`); graf HNSW na **własnych stronach** (nowy typ strony, nie wpisy w B+drzewie – szybciej;
-     zapis i tak przez pager, więc WAL, MVCC, szyfrowanie i kopia zapasowa bez zmian); **test zgodności z pgvector** w CI (zadanie
-     `postgres` doinstaluje `postgresql-19-pgvector`, wyniki w `tests/data/postgres/vector.expected`; HNSW poza testem – przybliżony).
-     Kopiujemy zachowanie pgvector (licencja PostgreSQL), nie kod. Kroki: **8d1** typy, operatory, funkcje, agregaty (format 15),
-     **8d2** `SET` + indeks HNSW (format 16).
-     Stan (grudzień 2026): ✅ 8d1 gotowe – `vector.sql` (196 wyrażeń) zgodny z PostgreSQL 19 + pgvector bez żadnych różnic (`vector.expected`
-     z CI, 10 grudnia 2026; zadanie `postgres` instaluje `postgresql-19-pgvector` i robi `CREATE EXTENSION vector` – w Jadeite typy wektorowe
-     są zawsze, więc wzorcem jest PostgreSQL z pgvector także dla `'..' <-> '..'` bez typów: 42725, nie `tsquery`). Test znalazł dwie rzeczy:
-     liczby w wektorach czyta `strtof`, więc także szesnastkowe (`'[0x10]'` = 16; `scan_hex` z poprawnym zaokrągleniem), a jawne rzutowanie
-     literału na `bit(n)` obcina/dopełnia jak `varchar(n)` (błąd długości tylko przy przypisaniu do kolumny)..
-     **8d2** – decyzje właściciela (grudzień 2026): `SET` **jak w PostgreSQL, w sesji** – nowy obiekt API Rusta `db.session()` (execute/query,
-     pamięta ustawienia; każde połączenie JDBC ma swoją sesję), `SET` do końca sesji, `SET LOCAL` do końca transakcji, `RESET`, `SHOW`; `SET`
-     przez `db.execute` bez sesji → czytelny błąd. Usuwanie z grafu HNSW **od razu z naprawą sąsiedztw** (DELETE/UPDATE łączy sąsiadów
-     usuniętego węzła na nowo; pgvector robi to dopiero w VACUUM, którego nie mamy). Kroki: **8d2a** sesja i `SET` (bez zmiany formatu),
-     **8d2b** indeks HNSW (format 16).
-     Stan (grudzień 2026): ✅ 8d2a gotowe – `Session<'db>` (`db.session()`; `execute`, `query`, `begin`, `try_begin`, `read`), ustawienia
-     w `SessionHandle` (`Arc<Mutex<State>>`, ukryty publiczny typ: sterownik JDBC trzyma go w połączeniu i robi `db.attach(&uchwyt)`).
-     Blok transakcji (`open_block`/`close_block`): `saved` (przywracane przy rollbacku) + `local` (`SET LOCAL`); `SET` zmienia sesję
-     i `local`, więc jak w PostgreSQL `SET` po `SET LOCAL` zostaje po commit, a `SET LOCAL` po `SET` znika. Transakcja z sesji otwiera
-     blok albo dołącza do istniejącego (JDBC otwiera blok przy pierwszej instrukcji transakcji – w READ COMMITTED transakcja to wiele
-     snapshotów i dopiero potem pisarz). Transakcja z `Db::begin` przyjmuje tylko `SET LOCAL`; `SET` przez `Db::execute` → `0A000`,
-     `SHOW` bez sesji daje wartości domyślne. `StatementInfo::session` = SET/RESET/SHOW (bez pisarza; JDBC wykonuje je zawsze przez
-     sesję, także w transakcji tylko do odczytu). Parametry tylko `hnsw.*` (`sql/settings.rs`: wartości jak `parse_int` – `0x10`, `010`,
-     `10.5` → 10 – i `parse_real`, nieznany `hnsw.x` → 42602 z „reserved prefix”, inne nazwy → `0A000`). Ustawienia trafiają do
-     wykonania przez `Env::settings` (czyta je dopiero HNSW).
-     ✅ 8d2b gotowe (format 16) – graf na stronach typu 7 (główna) i 8 (węzły), `sql/hnsw.rs`; opis w „Ważnych cechach” i w formacie.
-   - ✅ **8e**: PITR – archiwum WAL + numer i czas commitu w ramkach (WAL w wersji 2, format 17). Decyzje właściciela (grudzień 2026):
-     archiwum = katalog w `Options::wal_archive` (JDBC `;walArchive=`), segment zapisywany przed każdym resetem WAL; błąd archiwum nie
-     psuje commitu, tylko wstrzymuje reset (jawny `checkpoint()` go zgłasza); segmenty zaszyfrowanej bazy zostają zaszyfrowane.
-     Odtwarzanie = funkcja tworząca nowy plik `jadeite::restore(cel, RestoreOptions { backup, archive, until, password })` (istniejący cel
-     → błąd; w Javie `JadeiteDriver.restore`); cele `Until::Latest | Time | Commit(n) | Point(nazwa)`; sprzątanie `jadeite::prune_archive`
-     (w Javie `JadeiteDriver.pruneArchive`); nazwany punkt przez SQL `pg_create_restore_point(nazwa)` zwracający tekst `X/Y` (numer
-     transakcji, która go zapisze, jak `pg_lsn`). Szczegóły w „Ważnych cechach”.
-9. ✅ Szybszy odczyt po fazie 4 (zrobione w 0.5.0 jako **17a**, 14 grudnia 2026): odczyt łańcuchów
-   przepełnienia z pominięciem cache, `PageCache::with_page` bez `Arc::clone/drop`, bezalokacyjny
-   `ReadState::current_readers`, `UpperCache` górnych poziomów drzewa per widok.
-10. ✅ Iterator bez dekodowania całego liścia (zrobione w 0.5.0 jako **17b**, 14 grudnia 2026):
-   `Scan` czyta komórki wprost ze strony (bez `Node::decode` na liściach i węzłach wewnętrznych),
-   `Scan::next_entry`, `BTree::get_with`, `Cursor::next_with`, bezalokacyjny `index_target` (`SmallKey`) i `gin::fetch`.
-11. ✅ Checkpoint przyrostowy / większy próg i grupowane I/O dla dużych transakcji (zrobione w 0.5.0 jako **17c**, 15 grudnia 2026):
-   jednokrotny bezpośredni zapis nowych stron dużych transakcji (bez archiwum PITR i `spill`), grupowane 1 MiB I/O
-   (`DbWriter`/`WalReader`), przyrostowe przycinanie `Versions` + promocja cache (`PageCache::replace`), `spill_some`
-   i próg auto-checkpointu 4096 ramek (~16 MiB).
-12. ✅ **Wersja 0.2.0 – opublikowana 11 grudnia 2026** (decyzja właściciela, grudzień 2026: luki, na które trafi każdy przenoszący testy z H2, po kolei, osobne commity):
-   ✅ baza w pamięci (`Db::memory`, `jdbc:jadeite:mem:`), ✅ savepointy, ✅ `TRUNCATE`, widoki (✅ zwykłe, ✅ zapis przez widoki,
-   ✅ zmaterializowane). Tablice (zmiana formatu) – w 0.3.0.
-13. ✅ **Wersja 0.3.0 – opublikowana 13 grudnia 2026: tablice** – decyzje właściciela (grudzień 2026): **pełne jak w PostgreSQL** (wiele wymiarów, własne dolne indeksy
-   `'[0:2]={...}'`, NULL-e w środku), **elementy wszystkich typów**, które mamy, zachowanie sprawdzane testem zgodności `array.sql`
-   (zadanie CI `postgres`), JDBC **jak pgjdbc** (`createArrayOf`/`setArray`/`getArray`, `setObject` z tablicami Javy, `getObject` →
-   `java.sql.Array`), **GIN na tablicach w 0.3.0**. Kroki (osobne commity): 1 typ, zapis (format 19), literały, `ARRAY[...]`/`ARRAY(SELECT)`,
-   `a[i]`, `a[i:j]`, przypisanie do elementu, porównania i sortowanie, `ANY`/`ALL`, `Value::Array` (w `Box` – `Value` zostaje 32 B);
-   2 funkcje i operatory (`array_agg`, `unnest(kolumna)`, `||`, `@>`, `<@`, `&&`, `array_*`, `string_to_array`…) + dziury czekające
-   na tablice (ścieżki JSON z parametru, `jsonb - text[]`, `tsvector_to_array`, `vector::real[]`); 3 JDBC (nowy protokół),
-   `information_schema`/`DatabaseMetaData`, Hibernate (`List<String>`, `String[]`) z testem w aplikacji Spring Boot, Flyway/Liquibase;
-   4 GIN `array_ops` (`@>`, `<@`, `&&`, `=`).
-   Stan (grudzień 2026): ✅ krok 1 (format 19) – `array.rs` (wartość, tekst, zapis, klucz), `arrayfn.rs` (wyrażenia), test zgodności
-   `tests/data/postgres/array.sql` + `array.expected` (policzony na PostgreSQL 19 w CI; 372 wyrażenia, jedyna świadoma różnica
-   w `array.differences`: `ts_filter` z `char[]` zamiast wewnętrznego `"char"[]`); ✅ krok 2a – operatory (`||`, `@>`, `<@`, `&&`), funkcje
-   (`array_append/prepend/cat`, `array_ndims/dims/lower/upper/length`, `cardinality`, `array_position(s)`, `array_remove/replace`,
-   `array_to_string`, `string_to_array`, `array_fill`, `trim_array`, `array_reverse`, `array_sort`, `array_shuffle`, `array_sample`,
-   `generate_subscripts`), agregat `array_agg` (skalary, tablice, okna; bez powiększania `Accumulator`), `VARIADIC` (`concat`,
-   `concat_ws`, `json(b)_build_array/object`, `json(b)_extract_path(_text)`); ✅ krok 2b – integracja z JSON (`to_jsonb`/`to_json`
-   tablic, ścieżki i listy kluczy z dowolnego `text[]` także w GIN `?|`/`?&`, `jsonb - text[]`), pełnym tekstem (`tsvector_to_array`,
-   `array_to_tsvector`, `ts_delete`/`setweight`/`ts_filter`/`ts_rank` z tablicą) i wektorami (`vector::real[]`, `halfvec::real[]`,
-   tablica liczb → wektor także przy przypisaniu); ✅ krok 3 – JDBC `java.sql.Array` (`JadeiteArray`, `createArrayOf`, `setArray`,
-   `getArray`, `setObject`/`getObject` z tablicami Javy, `getResultSet`, protokół 11 w `ffi/src/wire.rs` i `Wire.java`),
-   `ResultSetMetaData`/`DatabaseMetaData` (`Types.ARRAY`, `_int4`, `_varchar`…), Hibernate (`String[]`, `List<String>`, `int[]`
-   + zapytania HQL `array_length`/`array_position`/`array_contains`) z testem w Spring Boot na Flyway, Liquibase i Hibernate DDL;
-   ✅ krok 4 – GIN `array_ops` (kod `4` w katalogu, term `9` = 8 B FNV-1a 64 z `codec::push_key` elementu, term `10` = pusta tablica `{}`
-   dla `<@` i `= '{}'`; `Plan::Empty` dla niemożliwych warunków jak `@> ARRAY[NULL]` czy `&& '{}'`; obsługuje `@>`, `<@`, `&&`, `=`
-   w obu kierunkach oraz indeksy na wyrażeniach i częściowe). Wszystkie 4 kroki 0.3.0 gotowe; wydanie w Maven Central 13 grudnia 2026.
-14. ✅ **Wersja 0.4.0 – opublikowana 13 grudnia 2026: tryb serwerowy** (decyzja właściciela, 13 grudnia 2026; ostatnia, opcjonalna część fazy 9, „jak w H2").
-   Decyzje właściciela (13 grudnia 2026): serwer to **klasa z `main()` w JAR-ze sterownika** (Java, woła silnik przez istniejące FFM –
-   zero nowej dystrybucji, jak `org.h2.tools.Server`); bezpieczeństwo od pierwszej wersji: **hasło + TLS**.
-   **Protokół: własny** (decyzja właściciela, 13 grudnia 2026) – format z `ffi/src/wire.rs` na TCP; łączy się tylko nasz sterownik
-   JDBC (DBeaver/DataGrip po ręcznym dodaniu sterownika; psql/pgAdmin nie – protokół PostgreSQL z `pg_catalog` ewentualnie później, osobno).
-   Architektura: `Native.java` (fasada ~17 metod = funkcje `jd_*`) rozdzielona na interfejs `Engine` z dwiema implementacjami:
-   lokalna (FFM, jak dziś) i zdalna (klient TCP). Serwer woła `Native` po stronie serwera; odpowiedzi FFI `[status][treść]`
-   idą przez socket wprost (ramka `[długość u32][typ u8][treść]`), więc `Wire.java` i kodowanie wartości bez zmian.
-   Jeden socket = jedno połączenie JDBC = jeden uchwyt `jd_open` (rejestr w `ffi/src/conn.rs` już współdzieli `Db` na plik/nazwę `mem:`);
-   Żądanie/odpowiedź synchronicznie, wiersze porcjami (`jd_fetch`), MVCC i jeden pisarz jak w silniku.
-   Plan kroków (osobne commity, **zatwierdzony przez właściciela 13 grudnia 2026**, z propozycjami: port 9137, nazwy kluczy/flag,
-   plaintext tylko na loopback, `restore`/`pruneArchive` zdalnie nieobsługiwane w 0.4.0):
-   - ✅ **14a** szew w sterowniku: interfejs `Engine` wyciągnięty z `Native` (implementacja `LocalEngine` = FFM), wstrzyknięty do
-     Connection/Statement/ResultSet/MetaData/Driver; rekord `Index`, flaga `CATALOG` i czytanie indeksów (`readIndexes`) przeniesione
-     do `Engine`, żeby implementacja zdalna nie ładowała biblioteki natywnej; zero zmiany zachowania, testy zielone
-     (35 sterownika + 16 Spring Boot, 13 grudnia 2026).
-   - ✅ **14b** serwer + protokół + klient (13 grudnia 2026): publiczna klasa `JadeiteServer` z `main()` (`--port`, `--dir`;
-     domyślny port 9137, nasłuch tylko 127.0.0.1, wątek platformy na połączenie – FFM przypina wątki wirtualne),
-     ramki `[długość u32][rodzaj u8][treść]`, odpowiedzi = bufory FFI `[status][treść]` przekazywane wprost
-     (`Wire.Reader.rest()`, `Wire.Writer.error()`); handshake z `Engine.PROTOCOL` (stała przeniesiona z `Native`),
-     komunikaty dla wszystkich `jd_*` poza `restore`/`prune` (zdalnie → `0A000`) oraz `PING` (`isValid` pyta serwer);
-     URL `jdbc:jadeite:tcp://host:port/ścieżka;klucze...` (IPv6 w nawiasach, port domyślny 9137, ścieżka ograniczona do katalogu
-     serwera, `mem:` = rejestr serwera); serwer śledzi kursory połączenia i sprząta po EOF (`jd_close` = rollback);
-     błędy sieci → 08006/08003, błędy SQL nie zrywają połączenia; `ServerTest` (14 testów: MVCC wielu klientów, streaming,
-     `mem:`, rollback po rozłączeniu, ucieczka ścieżki, zła wersja protokołu, backup/restart) + pełny zestaw zielony
-     (65 testów) + smoke z CLI i jshell. Hasło, TLS i `--bind` – w 14c.
-   - ✅ **14c** bezpieczeństwo (13 grudnia 2026): hasło serwera (`--password`, URL `serverPassword`, porównanie stałoczasowe
-     `MessageDigest.isEqual`; `password` zostaje hasłem szyfrowania bazy), TLS (`--tls-keystore` PKCS12/JKS + `--tls-password`;
-     klient `tls=true` + `sslTrustStore`/`sslTrustStorePassword`, domyślnie CA Javy; weryfikacja nazwy hosta – certyfikat musi mieć SAN),
-     `--bind` (domyślnie 127.0.0.1): nasłuch poza loopback wymaga TLS **i** hasła, plaintext wolno tylko na loopback;
-     klucze klienckie (`serverPassword`, `tls`, `sslTrustStore*`) nie idą do silnika, w trybie wbudowanym dają błąd;
-     **SoTimeout 10 s na czas handshake po obu stronach** (bez tego niezgodność TLS/plaintext zakleszczała: serwer czytał
-     ClientHello jako długość ramki), potem 0 – długie zapytania i idle w puli bez limitu; `ServerSecurityTest` (11 testów,
-     certyfikat self-signed z SAN generuje `keytool` z JDK w `@BeforeAll`); pełny zestaw zielony (76 testów).
-   - ✅ **14d** metody sterownika i frameworki przez TCP (13 grudnia 2026): ścieżka `backupTo`/`backupUnencrypted`/`backupEncrypted`
-     ograniczona do katalogu serwera (`confine`, też ścieżki względne = względem katalogu); `walArchive` w ustawieniach też ograniczony
-     i **tworzony przez serwer** (rdzeń wymaga istniejącego katalogu, klient nie ma jak go utworzyć; błąd I/O → 58030);
-     `checkpoint`, `changePassword` (test: stare hasło → 28P01), `lastCommit`, `getIndexInfo` działają przez komunikaty z 14b;
-     `restore`/`pruneArchive` zdalnie → `0A000` (statyczne `JadeiteDriver.restore`/`pruneArchive` to operacje lokalne – na hoście serwera);
-     test akceptacyjny Spring Boot po TCP: helper `TcpServer` (jedna instancja na JVM, bazy w `target/databases/tcp`, unikalny podkatalog
-     na test) + `TcpFlywayAppTest`/`TcpLiquibaseTest`/`TcpHibernateDdlTest` na tych samych `LibraryScenarios` (mem:hibernate-tcp).
-     **Helper bez shutdown hooka**: hook zatrzymujący serwer ścigał się z hookiem Springa – opóźniony DROP Hibernate (`create-drop`)
-     pożyczał połączenie z puli, która łączyła się z ubitym serwerem, i `borrow` czekał 30 s (surefire ubijał JVM); diagnoza z `jstack`.
-     Pełny `DriverTest` w trybie zdalnym pominięty (opcja w planie; testy PITR/plikowe są z natury lokalne).
-     Pełny zestaw zielony: 96 testów (64 sterownika + 32 Spring).
-   - ✅ **14e** dokumentacja (13 grudnia 2026): CHANGELOG (sekcja 0.4.0 – unreleased), README (stan „fazy 1–9 gotowe",
-     sekcja „Tryb serwerowy (0.4.0)" z przykładami i keytool, wiersz w tabeli funkcji, ograniczenia, plan),
-     strona: `getting-started.md` (sekcja Server mode + Security), `features.md` (sekcja), `limitations.md` (sekcja),
-     `comparison.md` (wiersz tabeli i intro), `index.md` (notka statusu i karta). **0.4.0 opublikowana 13 grudnia 2026**
-     (tag i Publish właściciela; wersje podbite do 0.5.0-SNAPSHOT / 0.5.0).
-   - ✅ **Audyt 0.4.0** (13 grudnia 2026; zakres: commity 14a–14d + dokumentacja 14e). Naprawione 4 błędy:
-     (1) **zbiór śledzonych kursorów rósł bez końca** na długich połączeniach – kursor ukończony przez FETCH
-     (natywa zamyka go sama) zostawał w zbiorze; teraz usuwany po ostatnim bajcie porcji = 0 i po błędzie FETCH;
-     (2) cicha śmierć pętli `accept` przy nieoczekiwanym błędzie (serwer wyglądał na żywy, a nie przyjmował połączeń)
-     – komunikat na stderr; (3) uszkodzona odpowiedź serwera dawała niekontrolowany wyjątek zamiast SQLException
-     – teraz 08P01; (4) katalog `walArchive` tworzony także dla baz `mem:` (które i tak odrzucają archiwum, 22023)
-     – teraz pomijany. Nowe testy: ramki > 1 MiB (wartość 2 MiB + wynik w wielu porcjach), śledzenie kursorów
-     (`trackedCursors()`), certyfikat bez SAN odrzucany (weryfikacja hosta). **99 testów zielonych** (67 + 32).
-     Świadomie nienaprawiane (model zagrożeń): `confine()` sprawdza ścieżki leksykalnie – symlink w katalogu serwera
-     wskazujący na zewnątrz wymagałby już dostępu do hosta; brak limitu liczby połączeń i rozmiaru ramek oraz
-     rate-limitingu prób hasła (zaufany uwierzytelniony klient, jak w H2); klient bez `socketTimeout` – martwy serwer
-     bez FIN wykrywa dopiero TCP keepalive (jak pgjdbc z domyślnym socketTimeout=0).
-   Propozycje do zatwierdzenia przy planie: domyślny port **9137**, nazwy kluczy/flag jak wyżej, plaintext tylko na loopback,
-   `restore`/`pruneArchive` zdalnie nieobsługiwane w 0.4.0.
-15. **Wersja 0.5.0** (decyzja właściciela, 13 grudnia 2026): **utwardzenie serwera → luki SQL → wydajność**, w tej kolejności.
-   Plan kroków (**zatwierdzony przez właściciela 13 grudnia 2026**):
-   - ✅ **15a** utwardzenie serwera I (13 grudnia 2026): limit połączeń (`setMaxConnections`/`--max-connections`,
-     domyślnie 100; nadmiar dostaje 53300 po odczytaniu handshake), czytanie ramek **przyrostowe** po obu stronach
-     (zadeklarowana długość nie alokuje pamięci, dopóki bajty nie napłyną – koniec ryzyka OOM przy `readNBytes`),
-     TCP keepalive po obu stronach, klucz klienta `socketTimeout` (ms, 0 = bez limitu jak pgjdbc; przekroczenie → 08006
-     i zerwane połączenie). Testy: limit i zwolnienie miejsca, ramka ~2 GiB z 10 bajtami, milczący serwer + timeout,
-     złe wartości klucza. Pełny zestaw zielony: 103 testy (71 + 32).
-   - ✅ **15b** utwardzenie serwera II (13 grudnia 2026): rate-limiting nieudanych prób hasła per adres źródłowy
-     (opóźnienie wykładnicze 250 ms × 2^prób, sufit 5 s, reset po sukcesie albo 60 s ciszy; delay przed handshake
-     w wątku połączenia, nie w accept), `confine()` odporne na symlinki (realpath najgłębszego istniejącego przodka
-     musi zostać w katalogu serwera; nieistniejąca końcówka nie może zawierać symlinków). Testy: druga nieudana próba
-     opóźniona, sukces czyści licznik; symlink na zewnątrz odrzucany dla bazy, kopii i `walArchive` (na Windows bez
-     uprawnień test się pomija – `Assumptions`). Pełny zestaw zielony: 105 testów (73 + 32).
-   - ✅ **16a** `UPDATE ... FROM`, `DELETE ... USING` (13 grudnia 2026): parser (`parse_from` wydzielone z SELECT),
-     `Update.from` / `Delete.using` w AST. Wykonanie: źródła FROM materializowane **przed zapisem** (jak INSERT ... SELECT;
-     plan z sesją, wykonanie po `session.into_used()` – Session trzyma `&mut w`), cel łączony pętlą zagnieżdżoną,
-     pierwszy pasujący wiersz wygrywa (każdy wiersz celu co najwyżej raz – jak PostgreSQL). Zakres wiązania: kolumny celu
-     + kolumny źródeł za **wierszem rozszerzonym** (`Target::extended_width`, `remap_target` remapuje tylko kolumny celu);
-     WHERE dzielone: części czytające tylko cel idą do wyboru wierszy (indeks), reszta na wierszu połączonym (`split_where`);
-     RETURNING czyta kolumny źródeł; widoki (też z kolumnami liczonymi), tablice (`SET a[1] = x.v`), FK CASCADE działają.
-     Błędy jak w PostgreSQL: powtórzona nazwa celu → 42712, odwołanie do celu w źródle bez LATERAL → 42P01
-     „invalid reference to FROM-clause entry” + hint. Testy integracyjne w `sql.rs` (harness zgodności wykonuje same
-     wyrażenia, nie instrukcje – precedent 0.2.0). `cargo test --release` 211 testów + clippy czyste; JDBC 105 zielonych.
-   - ✅ **16b** `to_char`, `to_date`, `to_timestamp`, `format` (13 grudnia 2026): nowy moduł `sql/format.rs` –
-     wspólny tokenizer wzorców (słowa kluczowe DCH najdłuższe-dopasowanie, wielkość liter z tekstu wzorca: UPPER/lower/Title,
-     literały w `"..."`, eskapy `\`, FM toggle, TH, FX). `to_char` chwil (YYYY/Y,YYY/YYY/YY/Y, ISO IYYY/IY/IW/ID/IDDD,
-     MM/MON/MONTH/RM, DD/DDD/DY/DAY/D/W/WW/Q/CC/J, HH/HH12/HH24/MI/SS/MS/US/SSSS, AM/PM z kropkami, TZ/OF – sesja UTC)
-     i liczb (9/0/B/S/MI/PR/V/RN/EEEE/./D/,/G/FM; znak: spacja tylko dla niezerowych z pozycjami 9, `000` bez spacji,
-     `S` na końcu → przyrostek, przepełnienie `#`, V przesuwa kropkę, RN rzymskie 1–3999). `to_date`/`to_timestamp`:
-     parsowanie pól (lenient: interpunkcja/whitespace luźno, FX dokładnie; YY pivot 69; miesiące po nazwie i rzymskie;
-     J/ISO/DDD; AM/PM konsumuje litery; OF ±HH[:MM]; walidacja zakresów → 22008, śmieci → 22007). `to_timestamp(epoch)`
-     (NaN/inf → 22008). `format`: %s/%I/%L, %n$, szerokość z '-', %% ; **nieścisły wobec argumentów** (NULL wzorca → NULL,
-     NULL w %s → '', %L → 'NULL', %I → 22004; za mało argumentów / zły konwerter → 22023). Czytelne `0A000`:
-     `to_char(interval)`, sufiks SP, jednocyfrowy Y/I we wzorcu wejściowym (zależne od bieżącego roku).
-     Test integracyjny `to_char_to_date_format` + **`data/postgres/format.sql`** (~160 wyrażeń) – **pętla zgodności CI
-     zamknięta 13 grudnia 2026**: właściciel pobrał artefakt `postgres-expected`, `format.expected` zatwierdzony,
-     41 rozjazdów poprawionych (m.in.: spacja znaku zawsze dla dodatnich, ostatnia cyfra zera widoczna bez kropki,
-     przepełnienie = `#` na pozycjach cyfr z literałami, RN w polu 15 znaków, EEEE małe `e`, TH wielkość z wzorca,
-     RM dopełniane do 4, TZ puste dla timestamp/„UTC” dla timestamptz, backslash poza cudzysłowem = literał,
-     case ignoruje kropki, FX nie ogranicza szerokości cyfr, nadmiarowe wejście ignorowane, miesiąc 0 → styczeń,
-     YY pivot >69 → 1900, Y/I wspierane przez ukryty argument bieżącego roku wstrzyknięty w expr.rs jak `age`,
-     format %s boolean → `t`). Jedna świadoma różnica w `format.differences`: brak roku → PostgreSQL daje datę BC,
-     Jadeite `22008` (nie ma lat BC).
-   - ✅ **16c** `LATERAL` przed podzapytaniem (13 grudnia 2026): parser (`From::Select.lateral`), planer – podzapytanie
-     wiązane z `Context.outer` = binder tabel po lewej (jak argumenty SRF), nowy węzeł `NodeKind::LateralSelect`;
-     `lateral()` przenumerowuje `Outer(1, c)` o `base` i wymaga INNER/LEFT (RIGHT/FULL z odwołaniem → 42P10 z hintem PG).
-     Wykonanie: `Candidates::Lateral` – dla każdego lewego wiersza klon planu z `Outer(1)→Const(row[c])` (jak `plan_for`)
-     i `Query`; `Join::lateral()` blokuje przestawianie w order.rs; EXPLAIN: „Subquery Scan (lateral)”.
-     **Mapery planu nie wchodzą w odwołania LATERAL** (`Node::visit` omija wyrażenia, WITH odwiedza; `each_dependent`
-     jak dla Select) – dzięki temu `outer_columns`/`plan_for` zewnętrznych podzapytań nie psują wewnętrznych `Outer(1)`.
-     Guard: odwołanie dalej niż tabele po lewej (poziom > 1) → czytelne `0A000` (PG pozwala – świadoma luka).
-     Test `lateral_subqueries` (10 scenariuszy + 4 błędy, w tym LEFT JOIN LATERAL, agregat/EXISTS wewnątrz,
-     lateral czytający lateral, regresja SRF).
-   - **16d** indeksy `DESC`/`NULLS FIRST/LAST` + `INCLUDE` (**format 20**). Podział: **16d1** DESC/NULLS, **16d2** INCLUDE + JDBC.
-   - ✅ **16d1** DESC/NULLS FIRST/LAST części klucza (14 grudnia 2026): `catalog::KeyOpt` (flaga 32 opisu indeksu,
-     bajt na część), `FORMAT_VERSION` 20, `codec::push_part` (znacznik NULL 0/2 dobrany do kierunku, DESC odwraca
-     bajty części), `index_target` czyta odwrócone części z kopii, próbkowanie w `access.rs` (prefiksy `push_part`,
-     zakresy DESC: znacznik `!1`, granice zamienione i odwrócone), `direction()` dopasowuje ORDER BY per część
-     z jednolitym odwróceniem (ogon klucza głównego zawsze ASC), FK (`foreign.rs`) próbuje przez `push_part`.
-     Domyślne jak w PostgreSQL: ASC → NULLS LAST, DESC → NULLS FIRST. GIN/HNSW z opcjami → 0A000.
-     Testy: `index_desc_nulls` (kolejność, EXPLAIN bez Sort, próbkowanie equality/range/BETWEEN/IN na dużej tabeli,
-     mieszany ASC/DESC, unikalność DESC, FK do rodzica z DESC, wyrażenie DESC, trwałość), jednostkowy
-     `part_keys_sort_as_declared`, fixture `format20.jdt` (`write_format20_fixture` z `#[ignore]`).
-   - ✅ **16d2** `INCLUDE` + JDBC `ASC_OR_DESC` (14 grudnia 2026): flaga 64 opisu indeksu + lista kolumn;
-     wpis z INCLUDE: wartość = `[długość klucza wiersza][klucz][kolumny INCLUDE z znacznikami NULL]`,
-     `index_target` czyta klucz z przedrostka; unikalność tylko na kluczu (wiele NULL-i dozwolone);
-     GIN/HNSW z INCLUDE → 0A000, powtórzona kolumna → 42701, nieistniejąca → 42703.
-     **PROTOCOL 11 → 12** (`ffi/src/lib.rs` + `Engine.PROTOCOL`): ramka `jd_indexes` ma za każdą częścią
-     bajt opcji (bit 0 = DESC, bit 1 = NULLS FIRST); `Engine.Index.parts` to teraz `List<Part(text, desc)>`;
-     `getIndexInfo` podaje `ASC_OR_DESC` = A/D (kolumny INCLUDE nie są częściami klucza – jak w pgjdbc).
-     `IndexInfo.options` w publicznym API (`KeyOpt` re-eksportowany z `lib.rs`). Testy: `index_include`,
-     rozszerzony fixture `format20.jdt` (regeneracja), `DriverTest.getIndexInfo` z DESC/INCLUDE.
-   - **16e** wyrażenia regularne – **własny silnik ARE** (decyzja właściciela, 13 grudnia 2026: pełna zgodność
-     z PostgreSQL, backreferencje i lookahead; kod pisany od zera jak tokenizer FTS, sprawdzany testem zgodności CI).
-     Podział: **16e1** silnik + operatory dopasowania, **16e2** funkcje `regexp_*` i `substring(x FROM pattern)`.
-   - ✅ **16e1** silnik ARE + operatory `~`/`~*`/`!~`/`!~*` (14 grudnia 2026): nowy moduł `sql/regex.rs` –
-     parser (alternatywa, grupy `(?:...)`, kwantyfikatory zachłanne/leniwe `{n,m}≤255`, klasy z POSIX `[:...:]`,
-     collating `[[.x.]]`, kotwice, granice słów `\m/\M/\y/\Y`, `\A/\Z`, eskapy `\d/\s/\w/\xHH/\0nnn/\cX`,
-     backreferencje wielocyfrowe, lookahead `(?=)/(?!)`, opcje `(?i)(?n)(?q)(?x)(?w)(?c)`, prefiks `***:`/`***=`;
-     lookbehind/atomic/comments → błędy jak PG). Matcher: CPS backtracking, **najdłuższe na najwcześniejszej
-     pozycji** (POSIX), przechwyty wg preferencji; świadoma różnica wydajnościowa: backtracking zamiast NFA
-     (patologiczne wzorce wolne – zapisane w limitations). Wiązanie: `BinOp::Regex/RegexIc/NotRegex/NotRegexIc`
-     (lekser `~*`/`!~`/`!~*`, moc OTHER), `binary()` → `Bound::Call(Scalar::Regex{ic,neg})` na tekstach
-     (unknown → text; inne typy → 42883); NULL ścisły. Błędy wzorca → 2201B. Testy: jednostkowe w `regex.rs`,
-     integracyjny `regex_operators`, **`data/postgres/regex.sql`** (~130 wyrażeń, `.expected` policzy CI po pushu).
-   - ✅ **16e2** funkcje `regexp_*` + `substring(x FROM wzorzec)` (14 grudnia 2026): silnik rozszerzony
-     o pozycje bajtowe (`Match.start/end/caps`), `find_from`/`find_all_from` (puste dopasowanie przesuwa o znak),
-     `parse_flags` (i/g/c/n/x/w/q, zły → 22023), `compile_with`, `replace` (rozwinięcie `\1..\9`, `\&`, `\\`;
-     puste dopasowanie kopiuje znak za nim), `split` (pusty wzorzec → znaki), `count`/`instr`/`like`/`substr`
-     (start/occurrence ≥ 1 → 22023; instr zwraca pozycję w znakach), `substring_regex` (pierwszy przechwyt).
-     Skalarki: `RegexpReplace/Match/SplitArray/Count/Instr/Like/Substr/SubstringRegex` (wyniki `text[]` przez
-     `DataType::Text.array_of()`); SRF w FROM: `regexp_matches` (kolumna `text[]`) i `regexp_split_to_table`
-     (`Rows::Regexp`, WITH ORDINALITY, lateral). `substring(x, wzorzec)` i `FROM wzorzec` → wariant regex;
-     `FOR escape` (dialect SQL:2003 jak SIMILAR TO) → 0A000. Test `regexp_functions` (~45 asercji + 7 błędów,
-     w tym lateral i ORDINALITY), **`data/postgres/regexp.sql`** (~75 wyrażeń dla CI).
-   - ✅ **16f** `jsonpath` (14 grudnia 2026): typ `jsonpath` (kod katalogu 28, `Value::Jsonpath(String)` kanoniczny,
-     `DataType::Jsonpath`/`ScalarType::Jsonpath`, rzut na tekst, `parse_text` przez `jsonpath::parse`+`to_string`),
-     operatory `@?`/`@@` (`BinOp::JsonpathExists`/`Match` w `expr::binary` przed `tsfn`), funkcje
-     `jsonb_path_exists/match/query_first/query_array` (`func::Scalar::Path*`, `path_args`/`path_of`) i SRF
-     `jsonb_path_query` (`srf::Func::JsonpathQuery`, `Rows::Buffered`). Parser/ewaluator `core/src/sql/jsonpath.rs`:
-     predykaty = semantyka istnienia na parach sekwencji + logika trójwartościowa (`B3`, `eval_bool`, `predicate`,
-     `cmp_pair` jak `compareItems`); `@@`/`match` singleton boolean → `22038`/NULL; `@?`/`exists` NULL przy błędzie
-     tłumionym; wyniki częściowe przy `silent` (`run`/`Outcome`); lax rozwija tablice (member/filtr/operand),
-     `[*]`/`[i]` na skalarze = tablica 1-elementowa; zakresy przycinane w lax. Druk kanoniczny jak
-     `printJsonPathItem`: klucze/zmienne zawsze cytowane (`$."a"`, `$"x"`), filtr `?(...)`, arytmetyka w nawiasach,
-     `!(...)`, `(...) is unknown`; `!`/`is unknown` tylko dla predykatu w nawiasach; słowa kluczowe dozwolone jako
-     klucze; cytowane zmienne `$."x"` parsowane z powrotem. Kody: składnia 42601 (puste wejście 22P02), wykonanie 22023,
-     member 2203A, wildcard member 2203C, array 22039, subscript 22033, arithmetic singleton 22038, unary numeric 22036,
-     div zero 22012, brak zmiennej 42704 (twardo, nietłumiony przy `silent`). **PROTOCOL 13** (wire wartość 26/kolumna 27). Testy: jednostkowe
-     `canonical_output`/`syntax_errors`, integracyjny `jsonpath` + `jsonpath_format_21_file_still_works` (fixture
-     `format21.jdt`, writer `write_format21_fixture`), JDBC `jsonpathTypeAndOperators`, sondy `data/postgres/jsonpath.sql`.
-     Poza zakresem: `.**{n}` i metody datetime.
-   - ✅ **17a** wydajność odczytu (14 grudnia 2026):
-     `PageRead::read_uncached` (odczyt łańcuchów przepełnienia i `Snapshot::each_page` prosto do bufora na stosie, bez
-     `Arc::new` i bez zaśmiecania współdzielonego cache; `commit_inner` nie wkłada stron `Overflow` do cache),
-     `ReadState::current_readers` (brak alokacji `BTreeMap` przy `snapshot()`/`Drop`), `Db::get` bez `sql::now()`,
-     `BTree::get` bez `descend()` (brak `Vec` i 4. odczytu liścia) przez `PageRead::visit_page` / `PageCache::with_page`
-     (brak atomowego `Arc::clone/drop` przy trafieniu w cache – szczególnie na wielu wątkach), oraz prywatny dla widoku
-     `UpperCache` (256 slotów stron `Internal`, leniwie od 64 odczytów stron wewnętrznych, z unieważnianiem w `WriteView`).
-     Benchmark (mediana z 5 par vs `7fdb19d`): `get 64 KiB` **+64,8%** (54,7 → 90,1 tys./s ≈ 5,6 GiB/s),
-     `get spoza cache 65536 B` **+26,0% / +33,5%** (bez/z kompresją), `get losowy` 1/2/4/8 wątków **+12,4% / +11,1% / +12,3% / +20,6%**
-     (8 wątków: 3,04 → 3,66 mln/s), `SQL JOIN po kluczu` **+7,3%**. Test `read_optimizations_preserve_mvcc_and_savepoints`.
-   - ✅ **17b** iterator B+drzewa bez dekodowania całego liścia (14 grudnia 2026):
-     `Scan` przechowuje na stosie `(PageId, n_children, idx)` i bieżący `(leaf, leaf_layout)` zamiast zdekodowanych
-     wektorów `Node::Internal`/`Node::Leaf` (`int_child_at`, `leaf_partition_point`, `leaf_cell_at`, z kontrolą
-     `MAX_DEPTH`); nowe `Scan::next_entry` i `BTree::get_with` podają wartości inline jako wycinki wprost ze strony
-     (bezpośrednie `BTree::get` bez podwójnej kopii dla przepełnień); bezalokacyjne `BTree::last_key`; `Cursor::next_with`
-     i `Cx::next_row` dekodują wiersze prosto z bufora strony bez alokowania klucza (dla `SELECT`) ani wartości;
-     `index_target` zwraca wycinek kopiowany na stos (`SmallKey` ≤ 64 B); `gin::fetch` używa `Scan::next_entry`.
-     Benchmark (mediana z 5 par vs `3da8ea5`): `SQL select przez indeks na wyrażeniu` **+173,9%** (219 → 600 tys./s),
-     `SQL @@ przez GIN (AND)` **+161,4%** (61,3 → 160,3 tys./s), `SQL ORDER BY k DESC LIMIT 20` **+51,9%** (81,1 → 123,2 tys./s),
-     `SQL zakres 20 wierszy przez indeks` **+45,4%** (61,4 → 89,2 tys./s), `SQL pełny skan z filtrem` **+25,0%** (7,05 → 8,81 mln/s),
-     `SQL GROUP BY` **+16,6%** (5,14 → 6,00 mln/s), `SQL ORDER BY v <-> q LIMIT 10` **+13,6%** (2,64 → 2,99 mln/s),
-     `SQL to samo bez indeksu` **+12,6%**, `SQL UNION` **+7,8%**, `SQL @@ przez GIN (~100 trafień)` **+6,5%**,
-     `pełny skan` **+3,0%** (17,6 → 18,1 mln/s), `pełny skan spoza cache` **+5,4%** (21,2 → 22,4 mln/s).
-     Test `btree::tests::scan_bounds_reverse_packed_and_overflow` + rozszerzone `corrupted_nodes_never_panic`.
-   - ✅ **17c** duże transakcje, grupowane I/O i przyrostowy checkpoint (15 grudnia 2026):
-     jednokrotny zapis nowych stron (`>= DIRECT_WRITE_MIN = 256`) prosto do pliku bazy + `db.sync()` przed lekkim commitem
-     nagłówka i starych stron w WAL (gdy `wal_archive` wyłączone i `wal.pending` puste); grupowane 1 MiB I/O (`DbWriter`
-     dla ciągłych `PageId` i `WalReader` bez amplifikacji losowych offsetów) w bezpośrednim zapisie, checkpoincie
-     i odtwarzaniu; przyrostowe przycinanie `Versions` przy częściowym checkpoincie i promocja zbuforowanych stron
-     `(id, lsn) → (id, 0)` przez `PageCache::replace` (ciepły cache po checkpoincie); `spill_some()` wypychający
-     bloki `Overflow` albo nie-wewnętrzne strony z zachowaniem gorących węzłów wewnętrznych B+drzewa; próg
-     `CHECKPOINT_FRAMES` podniesiony z 1000 (~4 MiB) do 4096 (~16 MiB).
-     Benchmark (mediana z 5 par vs `e4e644f`): `autocommit Normal` **+143,1%** (48,5 → 117,8 tys./s),
-     `insert 2000 B bez kompresji` **+110,3%** (226 → 476 tys./s ≈ 908 MiB/s), `insert 64 KiB` **+106,2%**
-     (11,3 → 23,3 tys./s ≈ 1,46 GiB/s), `insert 65536 B bez kompresji` **+105,2%** (12,7 → 26,0 tys./s ≈ 1,62 GiB/s),
-     `insert sekwencyjny z szyfrowaniem` **+30,1%** (2,43 → 3,16 mln/s), `insert 65536 B z kompresją` **+26,7%**,
-     `insert sekwencyjny (1 tx + checkpoint)` **+25,0%** (2,54 → 3,17 mln/s), `insert 2000 B z kompresją` **+21,3%**,
-     `SQL GROUP BY` **+20,0%** (5,97 → 7,17 mln/s), `SQL INSERT vector(128)` **+19,3%** (490 → 585 tys./s),
-     `SQL insert sekwencyjny` **+13,5%** (1,48 → 1,68 mln/s), `insert losowy` **+10,7%** (1,06 → 1,17 mln/s),
-     `SQL select po kluczu` **+5,0%** (1,11 → 1,17 mln/s).
-     Nowy test awarii `crash_tests::direct_write_is_atomic_at_every_crash_point` (`Full`, `Normal`, szyfrowana + aktywny snapshot).
-   Każdy krok z benchmarkiem/testami; luki SQL spoza listy (NATURAL, WITH ze zmianą danych, ramki RANGE/GROUPS, DEFERRABLE,
-   matematyka numeric) – świadomie poza 0.5.0.
-   **Wydanie 0.5.0 opublikowane w Maven Central 15 grudnia 2026** (po pełnym audycie wszystkich 17 commitów `v0.4.0..3c3ea78`
-   i poprawkach w `9fc4c7c`; tag `v0.5.0`; wersje robocze podbite do `0.6.0-SNAPSHOT` / `0.6.0`).
-16. **Wersja 0.6.0** (kierunek zatwierdzony 15 grudnia 2026, otwarty na dopisanie kolejnych punktów w trakcie):
-    - **Dalsze luki SQL (PostgreSQL):**
-      - ✅ **18a** `INSERT ... ON CONFLICT` (`54300fa`, 15 grudnia 2026): `DO NOTHING` / `DO UPDATE SET ... [WHERE ...]`, target kolumnowy/wyrażeniowy z `WHERE` (indeksy częściowe przez `access::predicate_matches`), `ON CONSTRAINT`, `EXCLUDED`, `21000`, `42P10`, `42704`, `RETURNING`, widoki i klucze obce; testy `insert_on_conflict_like_postgres` + `random_on_conflict_matches_model`.
-      - ✅ **18b** `MERGE` (15 grudnia 2026): pełny `MERGE` (PG 17+) z `WHEN MATCHED`, `WHEN NOT MATCHED [BY TARGET]`, `WHEN NOT MATCHED BY SOURCE`, `UPDATE`/`DELETE`/`INSERT`/`DO NOTHING`, `RETURNING` + `merge_action()`, `21000`, widokami, kluczami obcymi i hash-indeksem dla `ON`; testy `merge_like_postgres` + `random_merge_matches_model`.
-      - ✅ **18c** `WITH` ze zmianą danych (15 grudnia 2026): `WITH d AS (INSERT/UPDATE/DELETE ... RETURNING *)` z pełną
-        semantyką PG – izolacja snapshotu (`pager::ReadSnapshot`, `exec::select_with_dml_ctes`, `plan::DmlCtes`,
-        `NodeKind::Rows`); CTE czytają stan sprzed instrukcji, zapisy commitowane; bez RETURNING → referencja 0A000;
-        RECURSIVE → 42P19, tylko top-level → 0A000, read-only → 25006; test `with_data_modifying`. Poza zakresem:
-        `MERGE` w WITH, `WITH ... INSERT/UPDATE/DELETE` jako główna instrukcja.
-      - ✅ **18d** `NATURAL JOIN` (15 grudnia 2026): `NATURAL [INNER|LEFT|RIGHT|FULL] JOIN` na wspólnych kolumnach
-        (`plan::natural_columns`, scalanie jak `USING`); brak wspólnych = CROSS; `ON`/`USING` przy `NATURAL` → 42601,
-        dwuznaczna kolumna → 42702; testy `natural_join` + `naturalJoin`.
-      - ✅ **18e** ramki okien `RANGE`/`GROUPS` (15 grudnia 2026): `FrameMode`, offsety wartościowe RANGE
-        (numeric/interval/data, 1 kolumna ORDER BY) i grupowe GROUPS; testy `window_frames_range_groups` +
-        `window_frames_range_datetime_null` + `windowFramesRangeGroups`; sondy `window.sql`.
-      - kolejne: matematyka `numeric` (`sqrt`/`exp`/`ln`/`log`/`power`), `to_char(interval, ...)`,
-        metody datetime w `jsonpath` (i opcjonalnie `.**{n}`).
-    - **JDBC i serwer:** `Statement.setQueryTimeout` + `Statement.cancel()` (lokalnie i po TCP), `ParameterMetaData`,
-      `getBlob`/`getClob`, zamykanie baz `mem:` z `keepAlive=true`.
-    - **Jakość i widoczność:** benchmark porównawczy z H2 i SQLite na stronę; dodatkowe sondy zgodności CI dla regex
-      (dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
-      `***:a\.b` vs `***=a\.b`, `(?#komentarz)`, `a{1`/`a{`/`a{2}`, `SIMILAR TO` (`%`, `_`, klasy, grupy, `{n}`, eskap),
-      `substring FOR` (z/bez markerów, zły escape), `regexp_instr` occurrence 2/3, split/count z `g`, replacement `\0`/`\1\2`.
+Do zrobienia, w tej kolejności:
+- **Luki SQL:** matematyka `numeric` (`sqrt`/`exp`/`ln`/`log`/`power`), `to_char(interval, ...)`, metody datetime w `jsonpath`
+  (i opcjonalnie `.**{n}`).
+- **JDBC i serwer:** `Statement.setQueryTimeout` + `Statement.cancel()` (lokalnie i po TCP), `ParameterMetaData`,
+  `getBlob`/`getClob`, zamykanie baz `mem:` z `keepAlive=true`.
+- **Jakość i widoczność:** benchmark porównawczy z H2 i SQLite na stronę; dodatkowe sondy zgodności CI dla regex
+  (dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
+  `***:a\.b` vs `***=a\.b`, `(?#komentarz)`, `a{1`/`a{`/`a{2}`, `SIMILAR TO` (`%`, `_`, klasy, grupy, `{n}`, eskap),
+  `substring FOR` (z/bez markerów, zły escape), `regexp_instr` occurrence 2/3, split/count z `g`, replacement `\0`/`\1\2`.
+
+### Obowiązujące decyzje właściciela
+
+- **Kierunki na później:** asynchroniczne I/O (io_uring na Linuksie). **Testy od początku,
+  nie na końcu:** fuzzing (parser SQL, format pliku), awaria w każdym momencie zapisu, docelowo testowanie deterministyczne (jak TigerBeetle).
+- **Wyniki do Javy** idą strumieniowo (porcjami), nie całe naraz.
+- **Pełny tekst:** wzorcem jest PostgreSQL 19 (31 konfiguracji); tokenizer własny, nie port; stemmery z najnowszego Snowball (wersja przypięta,
+  patrz „Znane ograniczenia”); `polish` ma własną listę stop-słów `stop/polish.stop`. Świadome różnice w `fts.differences`.
+- **GIN:** wpis na parę (term, wiersz) w zwykłym B+drzewie, jedna kolumna lub wyrażenie.
+- **Wektory:** pełne zachowanie pgvector, HNSW na własnych stronach, usuwanie z naprawą grafu od razu. `SET` działa w sesji, jak w PostgreSQL.
+- **PITR:** błąd archiwum nie psuje commitu, tylko wstrzymuje reset WAL; `restore` tworzy zawsze nowy plik.
+- **Tablice:** pełne jak w PostgreSQL (wymiary, dolne indeksy, NULL-e, wszystkie typy), JDBC jak pgjdbc.
+- **Serwer:** klasa z `main()` w JAR-ze sterownika, własny protokół (nie PostgreSQL), port 9137; poza loopback wymaga TLS **i** hasła;
+  `restore`/`pruneArchive` tylko lokalnie.
+- **Regex:** własny silnik ARE zgodny z PostgreSQL, bez zewnętrznej biblioteki.
+- **Testy zgodności:** wyniki `*.expected` liczy zadanie CI `postgres` na PostgreSQL 19 z pgvector; lokalnie nie ma PostgreSQL ani Dockera.
+  Nowy plik `.sql` bez `.expected` powoduje czerwone CI: właściciel pobiera wtedy artefakt `postgres-expected` i zatwierdza wynik.
 
 ## Stan obecny (fazy 1–9; wydania 0.1.0, 0.2.0, 0.3.0, 0.4.0 i 0.5.0 w Maven Central)
 
@@ -582,7 +201,7 @@ czas i awarie – jak TigerBeetle).
 | `tests/differential.rs`, `tests/corruption.rs` | Testy losowe bez wzorca z zewnątrz (audyt, grudzień 2026): te same zapytania na tabeli z indeksami i bez nich (każdy sposób dostępu musi dać to co pełny skan; też po zmianach danych i z pamięci planów), zapis przez widoki z `CHECK OPTION` wobec modelu reguł PostgreSQL; strony uszkodzone z poprawną sumą kontrolną – nigdy panika, przepełnienie stosu ani pętla. Rundy i ziarno: `JADEITE_DIFF_ROUNDS`/`JADEITE_DIFF_SEED`, `JADEITE_CORRUPT_ROUNDS`/`JADEITE_CORRUPT_SEED` (dłuższe przebiegi przy zmianach planera lub formatu) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami) |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
-| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`), 8 = baza w pamięci (`mem:` w ścieżce, klucz `keepAlive`), 9 = podpowiedź (`hint`) w błędach, 10 = flagi `jd_execute` (bit 1 = zapytanie `DatabaseMetaData`: widoki zmaterializowane w `information_schema`), 11 = tablice (`Value::Array` tag 25, kolumna `ARRAY` tag 26) |
+| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`), 8 = baza w pamięci (`mem:` w ścieżce, klucz `keepAlive`), 9 = podpowiedź (`hint`) w błędach, 10 = flagi `jd_execute` (bit 1 = zapytanie `DatabaseMetaData`: widoki zmaterializowane w `information_schema`), 11 = tablice (`Value::Array` tag 25, kolumna `ARRAY` tag 26), 12 = opcje części indeksu w `jd_indexes` (`DESC`, `NULLS FIRST`), 13 = `jsonpath` (wartość 26, kolumna 27) |
 | `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie, własna sesja (`SET`, blok ustawień na transakcję JDBC); rejestr otwartych baz (jedno `Db` na plik albo nazwę `mem:` w procesie) |
 | `ffi/src/wire.rs` | Format wymiany z Javą: wartości, typy kolumn, błędy, ustawienia (to samo w `Wire.java`) |
 | `jdbc/…/Native.java` | Ładowanie biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`), wywołania FFM, kontrola wersji protokołu |
@@ -666,7 +285,7 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 19; wersje 3–18 otwierają się bez konwersji)
+### Format pliku (wersja formatu 21; wersje 3–20 otwierają się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5, HnswMeta=7, HnswNodes=8`). Liczby w little-endian.
@@ -764,6 +383,14 @@ znaku – kolejność `array_cmp` (NULL największy, krótsza mniejsza, potem wy
 tablicowa w kluczu głównym jest też w wierszu. Odczyt sprawdza wymiary (≤ 6, iloczyn = liczba elementów, górny indeks ≤ `i32::MAX`) → `Corruption`.
 Numer 19 przy CREATE/ALTER, jak przy wersji 9. W tej samej wersji (19 nie była wydana) GIN `array_ops` (klasa operatorów `4` w opisie
 indeksu; term `9` = 8 B skrótu FNV-1a 64 z `codec::push_key` nie-NULL elementu tablicy, term `10` = pusta tablica `{}`).
+Wersja 20 dodała opcje części klucza i kolumny INCLUDE indeksu B+drzewo. W opisie indeksu flaga `32` = za częściami po bajcie na część (bit 0 `DESC`,
+bit 1 `NULLS FIRST`; zapisywane tylko, gdy któraś część różni się od zwykłego `ASC NULLS LAST`), flaga `64` = potem `[liczba varint][numery kolumn INCLUDE]`;
+dalej klasa GIN / opis HNSW i warunek jak dotąd. GIN i HNSW nie mogą mieć żadnej z tych flag (`Corruption`). Klucz części: znacznik (`0` NULL przed
+wartościami, `1` wartość, `2` NULL po nich) + wartość, a przy `DESC` wszystkie bajty części są odwrócone (znacznik NULL dobrany tak, by po odwróceniu
+NULL-e były po właściwej stronie). Wpis indeksu z INCLUDE ma wartość `[długość klucza wiersza varint][klucz wiersza]` + na kolumnę `[0]` = NULL albo
+`[1][wartość jak w wierszu]`; klucz wpisu bez zmian (nieunikalny albo z NULL-em ma klucz wiersza także na końcu). Numer 20 przy CREATE INDEX.
+Wersja 21 dodała typ `jsonpath` (kod 28 w katalogu, bez parametru): w wierszu `[długość varint][kanoniczny tekst ścieżki]`; nie ma równości ani
+kolejności, więc nie może być kluczem ani częścią indeksu. Numer 21 przy CREATE/ALTER, jak przy wersji 9.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -838,12 +465,13 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Transakcje (faza 4)**: pisarz (`WriteView`) trzyma zmienione strony prywatnie (`dirty`), poza
   współdzielonym cache. Commit: brudne strony (posortowane) + nagłówek, jeśli się zmienił, jako
   ramki WAL; ostatnia z flagą commit. Rollback: porzucenie `dirty` + cofnięcie końca WAL. Gdy
-  `dirty` > `cache_pages`, nadmiar idzie do WAL bez flagi commit (`pending`).
+  `dirty` > `cache_pages`, część stron idzie do WAL bez flagi commit (`pending`); `spill_some` wybiera najpierw strony przepełnienia, potem
+  liście, a węzły wewnętrzne zostawia w pamięci.
 - **MVCC**: LSN = globalny numer ramki WAL (nie wraca do 0 po resecie). Indeks wersji
   `Versions`: strona → [(LSN, offset w WAL)]. Snapshot = LSN ostatniego widocznego commitu
   + kopia nagłówka; czytelnik bierze najnowszą wersję ≤ snapshot, inaczej stronę z pliku bazy.
-  Cache trzyma niezmienne wersje pod kluczem (strona, LSN), LSN 0 = plik bazy; checkpoint usuwa
-  (strona, 0) po nadpisaniu strony. Szybka ścieżka: `versioned == 0` → bez blokady indeksu.
+  Cache trzyma niezmienne wersje pod kluczem (strona, LSN), LSN 0 = plik bazy; checkpoint po nadpisaniu strony
+  podmienia (strona, 0) na nową wersję z cache albo ją usuwa, więc cache zostaje ciepły. Łańcuchy przepełnienia są czytane z pominięciem cache. Szybka ścieżka: `versioned == 0` → bez blokady indeksu.
   Ramki WAL czytane pod blokadą odczytu indeksu (reset WAL nie wejdzie w środek).
 - **Rejestr czytelników** podzielony na 16 części, część wybierana per wątek (`reader_shard`);
   każda część ma własną kopię stanu widocznego. Jeden wspólny mutex dławił odczyty z wielu wątków
@@ -856,12 +484,15 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   pierwszy czekający robi fsync za wszystkich (`sync_lock`), `mark_durable` publikuje commity
   (widoczne dla czytelników dopiero po fsync). 8 wątków: ~1000 commitów/s zamiast ~250.
 - **Kolejność zapisów (nie zmieniać bez testów awarii!)**: checkpoint = fsync WAL → kopiowanie stron
-  do pliku bazy → fsync bazy → reset WAL (z fsync). Commit nigdy nie dotyka pliku bazy.
+  do pliku bazy → fsync bazy → reset WAL (z fsync). Zwykły commit nie dotyka pliku bazy. Wyjątek (17c): transakcja z co najmniej
+  256 nowo przydzielonymi stronami (`DIRECT_WRITE_MIN`), bez archiwum PITR i bez stron wypchniętych wcześniej do WAL, zapisuje **tylko te nowe strony**
+  raz do pliku bazy → fsync bazy → dopiero potem stare strony i nagłówek z flagą commit do WAL. Nowych stron nie widzi żaden snapshot, więc awaria
+  przed commitem niczego nie psuje (test `direct_write_is_atomic_at_every_crash_point`).
 - Odczyt strony przez pisarza: `dirty` → `pending` w WAL → jak czytelnik. Czytelnik: indeks wersji
   (≤ snapshot) → cache (strona, LSN) → ramka WAL albo plik bazy.
 - Otwarcie: odtworzenie WAL w pamięci → od razu checkpoint. Nowa baza: nagłówek idzie przez WAL
   (utworzenie jest atomowe – awaria w trakcie = baza pusta, a nie uszkodzona).
-- Checkpoint automatyczny po 1000 zatwierdzonych ramkach (~4 MiB), przy `close()` i `Drop`.
+- Checkpoint automatyczny po 4096 zatwierdzonych ramkach (~16 MiB, `CHECKPOINT_FRAMES`), przy `close()` i `Drop`.
 - Nowo utworzony plik bazy/WAL: fsync katalogu (bez tego plik może zniknąć po awarii zasilania).
 - **Testy awarii** (`crash_tests.rs`): deterministyczny scenariusz 40 transakcji (z rollbackami,
   dużymi wartościami i wypychaniem stron do WAL przy cache 8 stron) uruchamiany ~200 razy z awarią
@@ -1041,7 +672,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   (`jdbc/mvnw`, suma SHA-256 dystrybucji). `-Djadeite.native.dir=<katalog>` (profil `prebuilt-native`) bierze gotowe biblioteki
   zamiast cargo. Wydanie: profil `release` (źródła, javadoc z `doclint all,-missing`, GPG z `MAVEN_GPG_PASSPHRASE`,
   `central-publishing-maven-plugin` z `autoPublish=false` – publikację w portalu zatwierdza człowiek), wersja z tagu przez
-  `versions:set`, w repozytorium zostaje `-SNAPSHOT` (po 0.2.0: `0.3.0-SNAPSHOT`, crate-y `0.3.0`). Wersję w `DatabaseMetaData` i `Driver`
+  `versions:set`, w repozytorium zostaje `-SNAPSHOT` (po wydaniu podbijana do następnej; crate-y mają ją bez `-SNAPSHOT`). Wersję w `DatabaseMetaData` i `Driver`
   daje `Version.java` z `version.properties` (`src/main/resources-filtered`, filtrowany `${project.version}`), nie stałe w kodzie. Na Windowsie załadowanej biblioteki nie da się usunąć przy wyjściu, więc
   `Native` sprząta stare kopie `jadeite-*` w katalogu tymczasowym (starsze niż godzina). Repozytorium publiczne (decyzja właściciela,
   grudzień 2026): prywatne miało limit 2000 minut Actions miesięcznie (Windows ×2, macOS ×10 – pełny przebieg ~200–250 minut).
@@ -1158,11 +789,19 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   w `Box`): potrzebuje pisarza (flaga `sequences` w parserze, `NOT_REUSABLE`), nazwy zbiera `Session::with_points` tylko w liście zwykłego
   SELECT (`exec::select` z `writer`), po `into_ready` trafiają do `WriteView::restore_point`; poza tym → `0A000`, w snapshocie → 25006,
   nazwa ≥ 64 B → 22023, NULL → NULL. Archiwum to zwykłe pliki (`std::fs`), więc testy awarii (symulowany dysk) go nie obejmują.
+- **`INSERT ON CONFLICT`, `MERGE`, `WITH` ze zmianą danych (0.6.0)**: w `MERGE` ten sam wiersz celu zmieniony dwa razy → 21000. CTE ze zmianą danych:
+  wszystkie części instrukcji czytają stan sprzed niej (`pager::ReadSnapshot`), zapisy widać dopiero po niej; DML dostaje osobne źródło odczytu
+  (`read: &mut Option<&mut dyn PageRead>`), a katalog czyta nadal z pisarza. `exec::select_with_dml_ctes` wykonuje każde CTE raz, po kolei;
+  `Prepared::has_modifying_cte` kieruje zapytanie na ścieżkę zapisu. CTE bez RETURNING wolno wykonać, ale nie czytać (0A000).
+- **`NATURAL JOIN` i ramki okien (0.6.0)**: `NATURAL` to `USING` z nazwami wyznaczonymi w planerze (`plan::natural_columns`). Ramki: `FrameMode`
+  w AST; `RANGE` z przesunięciem porównuje wartości i wymaga jednej kolumny ORDER BY (42P20), `GROUPS` liczy grupy równych wierszy.
+- **`UPDATE FROM`/`DELETE USING`, `LATERAL` (0.5.0)**: źródła FROM są liczone w całości przed pierwszym zapisem, a wiersz celu zmienia się najwyżej raz.
+  Podzapytanie LATERAL (`NodeKind::LateralSelect`) jest liczone dla każdego lewego wiersza i nie bierze udziału w zmianie kolejności JOIN-ów.
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
   idzie jako `double precision`, `numeric` zostaje `numeric`; `extract` zwraca `numeric` (sekundy ze skalą 6), `date_part` – `double`;
   `date_trunc(date)` daje `timestamptz`. Składnia specjalna (`extract(f FROM x)`, `substring(x FROM a FOR b)`, `position(a IN b)`,
   `trim(BOTH x FROM y)`, `overlay(... PLACING ...)`) jest w parserze zamieniana na zwykłe wywołanie (`special_call`). Literał bez typu
-  w drugim argumencie `substring` to w PostgreSQL wyrażenie regularne → `0A000`. Błąd literału przy wiązaniu (`left('a', 'b')` → 22P02)
+  w drugim argumencie `substring` to wyrażenie regularne (jak w PostgreSQL, od 0.5.0 działa). Błąd literału przy wiązaniu (`left('a', 'b')` → 22P02)
   zgłasza `func::Fail`, nie 42883. `concat`, `concat_ws` i funkcje dat na `timestamptz` są STABLE (zależą od strefy sesji), więc
   indeks na nich → 42P17 (`Bound::is_immutable`); `random()` jest zmienne (`is_volatile`). `concat` pisze boolean jako `t`/`f`
   (postać wyjściowa), choć `true::text` = `true`.
@@ -1239,10 +878,11 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - `FOR UPDATE` blokuje całą bazę (jeden pisarz), nie wiersze: dwie transakcje blokujące różne wiersze czekają na siebie, a `SKIP LOCKED`
   czeka jak zwykłe `FOR UPDATE` (kolejka zadań na `SKIP LOCKED` działa poprawnie, ale po jednym pracowniku naraz). Blokada w podzapytaniu
   w FROM nie sprawdza reguł (DISTINCT, GROUP BY...) wewnątrz podzapytania.
-- Funkcje skalarne: brak `to_char`/`to_date`/`format`, wyrażeń regularnych (`substring(x FROM 'wzorzec')`, `~`, `regexp_*` → `0A000`),
-  `sqrt`/`exp`/`ln`/`log`/`power` dla `numeric` (`0A000` z podpowiedzią rzutowania na `double precision`), `log(b, x)`, `width_bucket`;
+- Funkcje skalarne: brak `to_char(interval)` i sufiksu `SP` (`0A000`); `to_date` bez roku → 22008 (PostgreSQL daje datę BC); regex backtrackuje, więc
+  patologiczne wzorce (`(a*)*b`) są wolne; brak `sqrt`/`exp`/`ln`/`log`/`power` dla `numeric` (`0A000` z podpowiedzią rzutowania na `double precision`), `log(b, x)`, `width_bucket`;
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
-- Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`, `LATERAL (SELECT ...)`.
+- Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`.
+  `LATERAL (SELECT ...)` nie może czytać zapytania zewnętrznego dalej niż tabele po lewej (`0A000`).
 - GIN: tylko jedna część (wielokolumnowy → `0A000`), bez `fastupdate`, parametrów klas operatorów i `gin_pending_list_limit`; `OR` między
   osobnymi członami WHERE nie używa indeksu (`v @@ 'a' OR v @@ 'b'`; `v @@ 'a | b'` – tak); `j <@ stała` bez indeksu (jak w PostgreSQL);
   wpis na parę (term, wiersz) – indeks większy niż w PostgreSQL (tam skompresowane listy wierszy); klucze wierszy z indeksu zbierane
@@ -1258,13 +898,13 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Wektory (8d1): bez IVFFlat; `avg`/`sum` wektorów
   w oknie z ruchomym początkiem liczone od nowa (suma w f32 zależy od kolejności, `is_double`); `halfvec` z tablicy `double precision`
   idzie przez `real` (podwójne zaokrąglenie w skrajnych przypadkach). Ciągi bitów: brak `substring`, `overlay` i `position`.
-- HNSW (8d2b): budowa jednowątkowa, wiersz po wierszu przez pager (pgvector buduje w pamięci i równolegle; 100 tys. × 128 – patrz wyniki);
+- HNSW (8d2b): budowa jednowątkowa, wiersz po wierszu przez pager (pgvector buduje w pamięci i równolegle; 100 tys. × 128 – patrz `docs/benchmarks.md`);
   wolne strony węzłów wracają do pliku tylko przy `DROP INDEX`/przepisaniu/`DELETE` bez `WHERE`; jedna kolumna; koszt w planerze
   nie zależy od `LIMIT` (zawsze `ef_search` odczytów); limit pamięci `iterative_scan` przybliżony; poza testem zgodności (wynik przybliżony).
 - JSON: `jsonpath` i `jsonb_path_*` działają (16f); brak `.**{n}` (poziomy zstępne) i metod datetime (`.datetime()`, `.date()`, ...),
-  `json_agg`/`json_object_agg`,
-  `ORDER BY` w agregacie, `jsonb_set_lax`.
-- Indeksy: bez `DESC`, `NULLS`, `COLLATE`, `INCLUDE`, `CONCURRENTLY`; implikacja dla indeksów częściowych tylko prosta
+  `json_agg`/`json_object_agg`, `jsonb_set_lax`.
+- Agregaty: brak `string_agg`, `ORDER BY` wewnątrz agregatu i `FILTER`.
+- Indeksy: bez `COLLATE` i `CONCURRENTLY`; `DESC`/`NULLS`/`INCLUDE` tylko w B+drzewie (nie GIN/HNSW); implikacja dla indeksów częściowych tylko prosta
   (PostgreSQL dowodzi też `x > 10` ⇒ `x > 5`).
 - Widoki zmaterializowane: brak `WITH (...)`, `USING`, `TABLESPACE`, `ALTER MATERIALIZED VIEW` poza `RENAME`; `REFRESH` trzyma nowe wiersze
   w pamięci; `CONCURRENTLY` podmienia wszystkie wiersze (bez różnicowego scalania jak w PostgreSQL). `ALTER TABLE m ADD ...` daje `"m" is not
@@ -1273,12 +913,11 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `RENAME`, wyzwalaczy `INSTEAD OF` i reguł (zapis tylko przez proste widoki), wartości domyślnych kolumn widoku; `nextval`, parametry i `FOR UPDATE` w widoku → `0A000`; zmiana nazwy kolumny,
   której widok używa w `JOIN ... USING` → `0A000`.
 - Podpowiedzi (`hint`) są tylko w części błędów (patrz „Podpowiedzi w błędach”); pozostałe podpowiedzi PostgreSQL można dopisać później.
-- SQL: brak `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed zmianą danych i zmian danych w `WITH`, `RANGE n`/`GROUPS`/`EXCLUDE`/`FILTER` w oknach, dziedziczenia okien, `NATURAL`, `LATERAL` przed podzapytaniem, `UPDATE FROM`, `DELETE USING`, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
+- SQL: brak `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed `INSERT`/`UPDATE`/`DELETE` jako główną instrukcją i `MERGE` w `WITH`, `EXCLUDE` w oknach, dziedziczenia okien, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);
   klucz główny i indeksu
-  ≤ 512 B; indeks nieunikalny czytany iteratorem (wolny przy małych wpisach – patrz zadanie 10);
-  proste zapytania ~10% wolniejsze niż w 5a (przyczyna nieustalona: nie zegar, nie rozmiar `Value`); UPDATE, DELETE z WHERE, sortowanie i `tx.query` trzymają pasujące wiersze w pamięci.
+  ≤ 512 B;  UPDATE, DELETE z WHERE, sortowanie i `tx.query` trzymają pasujące wiersze w pamięci.
 - PITR: segment powstaje dopiero przy checkpoincie (transakcje po nim są tylko w WAL bazy); `Until::Latest` nie wykryje braku
   ostatnich segmentów (nie wie, ile ich było); kopia z innym szyfrowaniem nie nadaje się do PITR (nowa linia); brak `recovery_target_inclusive`
   (cel numer/czas – włącznie, punkt – wyłącznie, jak domyślnie w PostgreSQL); `prune_archive` tylko po kopii; JDBC: błędy odtwarzania
@@ -1291,318 +930,21 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Kompresja tylko dużych wartości, każdej osobno (bez słownika wspólnego dla wielu wierszy); strony drzewa niekompresowane. Istniejące
   wartości nie są kompresowane wstecz – dopiero przy ponownym zapisie.
 - Jedna transakcja pisząca naraz (model A); czytelników dowolnie wielu.
-- Odczyt jednowątkowy ~15% wolniejszy niż w fazie 3, duże wartości ~4× wolniej (patrz zadanie 9).
 - Długo otwarty `ReadTransaction` blokuje reset WAL – plik `-wal` rośnie.
-- Duża transakcja zapisuje dane dwa razy (WAL + checkpoint); masowy insert ~25% wolniejszy niż bez WAL.
+- Duża transakcja zapisuje dane dwa razy (WAL + checkpoint), gdy włączone jest archiwum PITR albo strony nie mieszczą się w cache
+  i trafiły wcześniej do WAL; bez tego nowe strony idą raz, prosto do pliku bazy.
 - Plik `-wal` zostaje po zamknięciu (z samym nagłówkiem, 32 B); SQLite go usuwa.
-- Brak scalania stron; iterator dekoduje cały liść naraz.
+- Brak scalania stron.
 - Duża wartość jest w całości w pamięci (`Vec<u8>`); brak strumieniowego zapisu/odczytu (BLOB-y).
-- Strony przepełnienia idą przez buffer pool – zapis dużej wartości wypycha z cache strony drzewa.
 
-### Wyniki (`cargo run --release --example bench`; 1 mln kluczy 8 B, wartości 100 B, cache 128 MiB)
-Maszyna: MacBook Air właściciela (Apple Silicon). Wyniki są zaszumione (±10%) – porównania
-„przed/po” rób naprzemiennymi przebiegami obu wersji, po 5 razy, i bierz medianę.
+### Wydajność
 
-Pomiary z różnych dni się różnią (temperatura, obciążenie) – porównuj tylko kolumny z jednej sesji.
-
-| Operacja | format 1 (liniowo) | format 2 (sloty) |
-|---|---|---|
-| insert sekwencyjny (+flush) | ~680 000 | ~2 300 000 |
-| insert losowy (+flush) | ~520 000 | ~700 000 |
-| get losowy | ~1 270 000 | ~1 450 000 |
-| pełny skan | ~18 500 000 | ~16 600 000 |
-
-Druga sesja (format 2 vs 3 – przepełnienie, ta sama maszyna, naprzemiennie):
-
-| Operacja | format 2 | format 3 (overflow) |
-|---|---|---|
-| insert sekwencyjny (+flush) | ~2 630 000 | ~2 780 000 |
-| insert losowy (+flush) | ~753 000 | ~764 000 |
-| get losowy | ~1 655 000 | ~1 660 000 |
-| pełny skan | ~18 600 000 | ~18 670 000 |
-| insert 64 KiB (+flush) | – | ~17 600 op/s ≈ 1,1 GiB/s |
-| get 64 KiB (dane w cache) | – | ~264 000 op/s ≈ 16 GiB/s |
-
-Plik po 1 mln losowych kluczy: 156 → 161 MiB (+3%, koszt slotów 2 B/wpis).
-
-Trzecia sesja – faza 3 (WAL + transakcje; operacje masowe w jednej transakcji + checkpoint):
-
-| Operacja | op/s |
-|---|---|
-| insert sekwencyjny (1 tx + checkpoint) | ~1 900 000 (wcześniej ~2,6 mln bez WAL – podwójny zapis) |
-| insert losowy (1 tx + checkpoint) | ~940 000 (wcześniej ~760 tys.: WAL zapisuje sekwencyjnie) |
-| get losowy | ~1 590 000 |
-| pełny skan | ~18 450 000 |
-| insert 64 KiB (1 tx + checkpoint) | ~400–800 MiB/s (duży rozrzut) |
-| autocommit put, `SyncMode::Full` | ~280 (limit fsync na macOS) |
-| autocommit put, `SyncMode::Normal` | ~42 000 |
-
-Czwarta sesja – faza 4 (MVCC, współdzielony cache, group commit):
-
-| Operacja | op/s |
-|---|---|
-| insert sekwencyjny (1 tx + checkpoint) | ~2 300 000 |
-| insert losowy (1 tx + checkpoint) | ~1 000 000 |
-| get losowy, 1 / 2 / 4 / 8 wątków | ~1 370 000 / 1 760 000 / 2 600 000 / 2 820 000 |
-| pełny skan | ~16 000 000 |
-| insert 64 KiB (1 tx + checkpoint) | ~700 MiB/s |
-| get 64 KiB | ~3,5 GiB/s (faza 3: ~16 GiB/s – patrz zadanie 9) |
-| autocommit put, `SyncMode::Full` | ~253 |
-| autocommit put, `SyncMode::Full`, 8 wątków (group commit) | ~1 020 |
-| autocommit put, `SyncMode::Normal` | ~46 000 |
-
-Piąta sesja – faza 5a (mediana z 5 przebiegów naprzemiennie ze starą wersją; API klucz–wartość
-bez zmian w granicach szumu, ≤ 3%). Tabela `(id BIGINT PRIMARY KEY, v BYTEA)`, 1 mln wierszy:
-
-| Operacja SQL | op/s |
-|---|---|
-| INSERT sekwencyjny, po jednym wierszu (1 tx) | ~1 360 000 |
-| SELECT po kluczu głównym | ~1 030 000 |
-| pełny skan z filtrem | ~7 500 000 wierszy/s |
-| UPDATE po kluczu głównym (1 tx) | ~550 000 |
-
-Szósta sesja – faza 5b (na przemian z 5a; API klucz–wartość bez zmian, ≤ 4%):
-
-| Operacja SQL | 5a | 5b |
-|---|---|---|
-| INSERT sekwencyjny (1 tx) | ~1 360 000 | ~1 240 000 |
-| SELECT po kluczu głównym | ~1 025 000 | ~920 000 |
-| pełny skan z filtrem | ~7 450 000 | ~6 200 000 |
-| UPDATE po kluczu głównym (1 tx) | ~542 000 | ~508 000 |
-| GROUP BY, 100 grup (wiersze/s) | – | ~5 000 000 |
-| INSERT: IDENTITY + losowy UNIQUE (1 tx) | – | ~935 000 |
-| SELECT po kolumnie UNIQUE | – | ~826 000 |
-
-Siódma sesja – faza 5c: wszystkie wyniki jak w 5b w granicach szumu (≤ 5%).
-
-Ósma sesja – faza 6a (mediana z 5, na przemian z 5c): API klucz–wartość bez zmian (≤ 2%) oprócz
-64 KiB: insert −5%, get −18% (67 → 55 tys./s). To nie regresja: wynik skacze między 67 a 55 tys./s
-zależnie od kompilacji, przy tym samym kodzie odczytu (rozmieszczenie kodu w pliku).
-
-| Operacja SQL | 5c | 6a |
-|---|---|---|
-| INSERT sekwencyjny (1 tx) | ~1 250 000 | ~1 260 000 |
-| SELECT po kluczu głównym | ~860 000 | ~790 000 |
-| pełny skan z filtrem | ~6 060 000 | ~5 840 000 |
-| UPDATE po kluczu głównym (1 tx) | ~497 000 | ~479 000 |
-| GROUP BY, 100 grup (wiersze/s) | ~4 710 000 | ~4 540 000 |
-| SELECT po kolumnie UNIQUE | ~789 000 | ~741 000 |
-| JOIN 1 mln × 1 mln po kluczu głównym (wiersze/s) | – | ~1 070 000 |
-| JOIN 1 mln × 1 mln przez tablicę skrótów | – | ~976 000 |
-| EXISTS zależne od wiersza | – | ~966 000 |
-
-Dziewiąta sesja – faza 6b (na przemian z 6a; pozostałe wyniki bez zmian, ≤ 2%):
-
-| Operacja SQL | 6a | 6b |
-|---|---|---|
-| SELECT po kluczu głównym | ~817 000 | ~1 050 000–1 100 000 |
-| SELECT po kolumnie UNIQUE | ~738 000 | ~913 000 |
-| JOIN 1 mln × 1 mln po kluczu głównym (wiersze/s) | ~1 046 000 | ~1 110 000 |
-| zakres 20 wierszy przez indeks | – (pełny skan) | ~55 000 |
-| `ORDER BY k DESC LIMIT 20` przez indeks (6b+) | – (sortowanie 1 mln) | ~70 000 |
-
-Dziesiąta sesja – faza 6c (mediana z 5, na przemian z 6b+): bez regresji (najgorszy wynik −2%).
-
-| Operacja SQL | 6c |
-|---|---|
-| UNION 2 × 1 mln wierszy (wiersze/s) | ~3 640 000 |
-| WITH RECURSIVE (kroki/s) | ~4 050 000 |
-| `row_number()` w 100 grupach (wiersze/s) | ~1 970 000 |
-| okno przesuwne 1000 wierszy, `count` (wiersze/s) | ~1 630 000 |
-
-Jedenasta sesja – faza 7a (na przemian z 6c): bez szyfrowania bez zmian (≤ 4%). „get 64 KiB” w benchmarku czyta strony
-z pliku i trwa 0,03 s, stąd skoki 57–72 tys./s między kompilacjami; w pętli na 4 s nowa wersja jest 5% szybsza (76 → 80 tys./s,
-strona czytana od razu do `Arc`). Nie wyciągaj wniosków z tej jednej liczby.
-
-| Operacja (dane w cache systemu) | bez szyfrowania | z szyfrowaniem |
-|---|---|---|
-| insert sekwencyjny (1 tx + close) | ~2 300 000 | ~2 280 000 |
-| get spoza cache bazy | ~655 000 | ~330 000 |
-| pełny skan spoza cache bazy | ~18 700 000 | ~12 400 000 |
-| utworzenie bazy | 23 ms | 88 ms |
-
-Odczyt z cache bazy nie deszyfruje, więc kosztuje tyle samo.
-
-Dwunasta sesja – faza 7b (mediana z 5, na przemian z 7a): bez regresji (wyniki −5…+1%, w dwóch seriach różne
-operacje na minusie – szum; wartości 100 B nie przechodzą przez kompresję). Pierwsza wersja bez próbki dawała −9% przy zapisie
-64 KiB losowych bajtów (daremna kompresja); próbka 4 KiB (`PROBE`) zbiła to do −2%.
-Dokumenty podobne do JSON-a (powtarzalne nazwy pól), zapis + `close`, odczyt z cache bazy 1 MiB:
-
-| Operacja | bez kompresji | z kompresją |
-|---|---|---|
-| insert 100 tys. × 2 KB (MiB/s) | ~430 | ~630 |
-| get 2 KB spoza cache (op/s) | ~560 000 | ~580 000 |
-| plik po 100 tys. × 2 KB | 393 MiB | 79 MiB (5×) |
-| insert 2000 × 64 KiB (MiB/s) | ~780 | ~910 |
-| get 64 KiB spoza cache (op/s) | ~74 000 | ~69 000 |
-| plik po 2000 × 64 KiB | 133 MiB | 39 MiB (3,4×) |
-
-Zapis jest szybszy, bo mniej bajtów idzie przez WAL i checkpoint. Wartość 2 KB po kompresji mieści się w liściu.
-
-Trzynasta sesja – faza 8a (mediana z 5, na przemian z 7b): bez regresji (−2…+4%) poza „get spoza cache, kompresja tak”
-(2 KB −8%, 64 KiB −20%). To skok między kompilacjami: pętla 4 s na tym samym kodzie z cofniętą zmianą pagera daje
-~54 tys./s, z nią ~53 tys./s (po `#[inline]` na `page_version` różnica 1–2%), a wycięcie sekcji backupu nic nie zmienia.
-Kopia zapasowa bazy 1 mln kluczy (~120 MiB, dane w cache systemu, z fsync): ~3 200 MiB/s zwykła, ~1 300 MiB/s zaszyfrowana.
-
-Czternasta sesja – faza 8b1 (mediana z 5, na przemian z 8a): bez regresji (−2…+4%) poza trzema wynikami: „get 64 KiB” −8%
-i „get 64 KiB spoza cache, kompresja tak” −8% (ścieżka klucz–wartość nietknięta – znany skok między kompilacjami) oraz
-„SQL pełny skan z filtrem” −6,6%. Ten ostatni w pętli 4 s: stara ~5,54 mln, nowa ~5,60 mln wierszy/s – też skok, nie regresja
-(`Value` nadal 32 B, `Bound` bez zmiany rozmiaru).
-
-Piętnasta sesja – faza 8b2 (mediana z 5, na przemian z 8b1): pierwsza wersja miała `State::Function(Option<Scan>)` – `State`
-urósł z 56 do 80 B i SQL UPDATE spadł o 31%, INSERT o 12% (`State` powstaje przy każdym zapytaniu). Po zapakowaniu `Scan`
-w `Box` (`State` znów 56 B) wyniki jak w 8b1 (INSERT ~1,34 mln/s, UPDATE ~520 tys./s), reszta w granicach szumu.
-**Wniosek: nie powiększaj `State`, `Query` ani `Bound` – rzadkie warianty w `Box`.**
-
-| Operacja SQL | 8b2 |
-|---|---|
-| `generate_series` z filtrem (wiersze/s) | ~26 000 000 |
-| LATERAL `jsonb_array_elements_text`, 100 tys. dokumentów × 10 (elementy/s) | ~11 600 000 |
-
-Szesnasta sesja – faza 8b3 (mediana z 5, na przemian z 8b2): bez regresji (−3,8…+3,6%; `Bound`, `State` i `Query` bez zmian).
-
-| Operacja SQL | 8b3 |
-|---|---|
-| `CREATE INDEX` na `(body->>'email')`, 100 tys. dokumentów (wiersze/s) | ~1 900 000 |
-| SELECT przez indeks na `(body->>'email')` | ~180 000 |
-
-Wyszukiwanie przez indeks na wyrażeniu jest tak samo szybkie jak przez zwykły indeks nieunikalny na kolumnie TEXT
-(sprawdzone obok siebie: ~178 / ~176 / ~173 tys./s dla `e`, `lower(e)`, `body->>'email'`). Wolny jest odczyt indeksu
-nieunikalnego jako taki (szacowanie + iterator dekodujący cały liść – zadanie 10), a nie wyrażenie.
-
-Siedemnasta sesja – faza 9a (mediana z 5, na przemian z 8b3): rdzeń bez regresji (−2,2…+7,9%; zmiany w rdzeniu to tylko
-`PageRead: Send` i wydzielenie `parse` z `prepare`). Sterownik JDBC (`Bench.java`, Java 25, 3 przebiegi, rozrzut ≤ 2%) wobec
-tych samych operacji w API Rusta z tej sesji:
-
-| Operacja SQL | Rust | JDBC |
-|---|---|---|
-| INSERT sekwencyjny (1 tx) | ~1 360 000 | ~984 000 (−28%) |
-| SELECT po kluczu głównym | ~1 080 000 | ~744 000 (−31%) |
-| pełny skan z filtrem (wiersze/s) | ~6 400 000 | ~5 550 000 (−13%) |
-| UPDATE po kluczu (1 tx) | ~525 000 | ~450 000 (−14%) |
-| INSERT autocommit, `sync=normal` | – | ~59 000 |
-
-Narzut na wywołanie ~0,3–0,4 µs: arena i kopie argumentów, alokacja i kopia bufora odpowiedzi, opis instrukcji (`describe`)
-przed wykonaniem. Pomysły na później: bufor odpowiedzi wielokrotnego użytku, `Linker.Option.critical` dla krótkich wywołań,
-pamięć planu po stronie `PreparedStatement`.
-
-Osiemnasta sesja – 9b+ krok 1, funkcje skalarne (mediana z 5, na przemian z 9b): bez regresji (−4,4…+5,4%; `Bound` bez zmian,
-nowy wariant `Bound::Call` w `Box`). „get 64 KiB” +23% to znany skok między kompilacjami.
-
-Dziewiętnasta sesja – 9b+ krok 2, `FOR UPDATE` (mediana z 5, na przemian z krokiem 1): nowa wersja na zwykłym poziomie
-(SQL INSERT ~1,34 mln/s, UPDATE ~515 tys./s, reszta −1,4…+6,5%), poza WITH RECURSIVE −5,5% (4,42 → 4,18 mln kroków/s; ścieżka
-rekurencji nietknięta, sesję wcześniej ta sama operacja dała 4,31 mln). Stara kompilacja w tej serii miała UPDATE 362 tys./s
-(+42% dla nowej) – skok między kompilacjami tego samego kodu, nie przyspieszenie.
-
-Dwudziesta sesja – 9b+ krok 3, `real` i `char(n)` (mediana z 5, na przemian z krokiem 2): SQL bez zmian (−0,7…+1,6%) poza
-„pełny skan z filtrem” −5,8% (w 4 dodatkowych parach −2…−9%). W pętli 4 s tego samego zapytania (`id % 2 = 0`, 1 mln wierszy):
-stara ~6,50 mln, nowa ~6,47 mln wierszy/s (−0,5%) – pojedynczy przebieg 0,16 s w benchmarku łapie skoki między kompilacjami.
-„get 64 KiB” −21% (75,9 → 60 tys.) – znany skok, ścieżka klucz–wartość nietknięta. `Value` zostaje 32 B (asercja w `types.rs`).
-
-Dwudziesta pierwsza sesja – 9e, `INTERVAL` (mediana z 5, na przemian z 9d): pierwsza wersja miała sumę interwałów w osobnym polu
-`Accumulator` (+16 B) – GROUP BY −5% w każdym przebiegu. Po przeniesieniu sumy do `best` GROUP BY −1,7%, reszta −4,5…+5,6%
-(w drugiej serii operacje na minusie inne niż w pierwszej – szum). `Value` zostaje 32 B.
-
-Dwudziesta druga sesja – 8c1, pełny tekst (mediana z 5, na przemian z 9e/8c): `Value` 32 B, `Bound` 40 B, `Expr` 72 B bez zmian
-(nowy wariant `Bound::Ts` w `Box`). Klucz–wartość −2,2…+2,9% (poza znanymi skokami „64 KiB”). W pełnym benchmarku SQL INSERT −19%,
-UPDATE −31%, GROUP BY −10% w każdym przebiegu – ale te same pętle w osobnym programie (1 mln INSERT, 2 mln UPDATE, na przemian po 3 razy)
-dają obie wersje równe (±3%, raz jedna, raz druga szybsza). To skok między kompilacjami (por. sesja 19), nie kod. Gałąź operatorów
-bitowych i tak wydzielona z `binary` do `bitwise` (`#[inline(never)]`) – INSERT/UPDATE wiążą wyrażenia przy każdym wykonaniu.
-
-Dwudziesta trzecia sesja – 8c2, GIN (mediana z 5, na przemian z 8c1): klucz–wartość i SQL bez zmian (−1,4…+1,8%) poza znanymi skokami
-„64 KiB” (do −30% przy nietkniętej ścieżce) i SQL INSERT −13%, UPDATE −26%, INSERT z UNIQUE −10%. Osobny program (1 mln INSERT, 1 mln UPDATE,
-0,5 mln INSERT z UNIQUE, na przemian po 5): INSERT i UPDATE równe, INSERT z UNIQUE −8% w każdej parze – `index_entries` zwracało `Vec`
-(alokacja na każdy wpis zwykłego indeksu). Po `codec::Entries` (`Option` dla B+drzewa + `Vec` dla GIN) −3% (949 → 919 tys./s, w szumie).
-Tabela 100 tys. dokumentów `tsvector` po 10 słów ze słownika 10 tys. (każde słowo w ~100 dokumentach):
-
-| Operacja SQL | 8c2 |
-|---|---|
-| `CREATE INDEX ... USING gin` (dokumenty/s) | ~250 000 |
-| `v @@ 'słowo'` przez GIN, ~100 trafień (zapytania/s) | ~9 700 |
-| `v @@ 'a & b'` przez GIN (zapytania/s) | ~47 000 |
-| INSERT z indeksem GIN, 4 słowa (1 tx) | ~72 000 |
-
-Dwudziesta czwarta sesja – 8d1, wektory i bity (mediana z 5, na przemian z 8c2): bez regresji (−4,4…+5,5%; najgorsze WITH RECURSIVE −4,4%,
-ścieżka rekurencji nietknięta – ta operacja skacze między kompilacjami, por. sesja 19). `Value` 32 B, `Bound` 40 B bez zmian (nowy wariant
-`Bound::Vec` w `Box`), `Accumulator` bez nowych pól (stan `avg` wektora w `best` jako `f64` LE). 100 tys. wektorów `vector(128)`:
-
-| Operacja SQL | 8d1 |
-|---|---|
-| INSERT `vector(128)` z parametru (1 tx) | ~460 000 |
-| `ORDER BY v <-> $1 LIMIT 10` pełnym skanem (wiersze/s) | ~2 490 000 (~25 zapytań/s na 100 tys.) |
-
-Dwudziesta piąta sesja – 8d2a, sesja i `SET` (mediana z 5, na przemian z 8d1): bez regresji (−4,9…+6,4%). Najgorsze „SQL pełny skan
-z filtrem” −4,9% i „select po kluczu” −3,3% – pierwszy to znany skok krótkiego przebiegu (por. sesja 20); `Env` ma jedno pole więcej
-(odwołanie do ustawień), `Value`, `Bound`, `State`, `Query` bez zmian, a `Db::execute`/`query` tworzą ustawienia domyślne bez alokacji.
-
-Dwudziesta szósta sesja – 8d2b, HNSW (mediana z 5, na przemian z 8d2a): bez regresji (−4,8…+3,7%; najgorsze „ORDER BY v <-> q” pełnym skanem
-−4,8% – jeden przebieg 0,8 s, ścieżka skanu nietknięta poza dodatkowym sprawdzeniem `hnsw_choice` w planerze). Pierwsza wersja budowała
-100 tys. × 128 w 104 s: odległość szła przez `&mut dyn Iterator` z `match` na element (→ `dense`, 8 sum częściowych: 8,3 → 4,9 s na 10 tys.),
-pełna heurystyka przy każdej aktualizacji listy sąsiada (→ sprawdzany tylko nowy węzeł jak w pgvector: 4,9 → 1,7 s, trafność −1 punkt)
-i SipHash w zbiorze odwiedzonych (→ `RefHasher` + rezerwacja: 1,7 → 1,3 s, zapytania +20–40%). 100 tys. losowych wektorów `vector(128)`
-(rozkład jednostajny w kostce – najtrudniejszy przypadek dla HNSW; na 10 tys. trafność 63 / 84 / 97% przy `ef_search` 40 / 100 / 400):
-
-| Operacja SQL | 8d2b |
-|---|---|
-| `CREATE INDEX ... USING hnsw` (wiersze/s) | ~5 250 (~19 s) |
-| KNN `LIMIT 10`, `ef_search` 40 (zapytania/s; trafność@10) | ~4 700 (27%) |
-| KNN `LIMIT 10`, `ef_search` 200 (zapytania/s; trafność@10) | ~1 540 (59%) |
-| INSERT z indeksem HNSW (1 tx) | ~3 400 |
-| DELETE 10% wierszy z naprawą grafu (wiersze/s) | ~5 500 |
-
-Dwudziesta siódma sesja – 8e, PITR (mediana z 5, na przemian z 8d2b): bez regresji (−2,6…+7,1%). Większa ramka WAL (40 zamiast 24 B
-na 4 KiB strony) i odczyt zegaru przy commicie nie są widoczne: autocommit `Full` 253 → 253, `Normal` ~46 300 → ~46 400 commitów/s.
-Benchmark nie mierzy archiwizacji (segment = kopia zatwierdzonej części WAL przy checkpoincie, sekwencyjny zapis + fsync).
-
-Dwudziesta ósma sesja – 0.2.0, widoki z zapisem (mediana z 5, na przemian z wersją sprzed kroku 2): zmienione ścieżki INSERT/UPDATE
-bez zmian (SQL INSERT −1,8%, UPDATE +0,8%, INSERT z UNIQUE −1,4%; dla tabeli `Target` to tylko dodatkowy `Arc` i `Option`). Najgorsze
-GROUP BY −5,2% i `generate_series` −6% – ścieżki nietknięte (planowanie SELECT bez zmian), znane skoki między kompilacjami.
-
-Dwudziesta dziewiąta sesja – 0.2.0, widoki zmaterializowane (mediana z 5, na przemian z wersją sprzed kroku 3): bez regresji (−5,1…+6,8%).
-Najgorsze `CREATE INDEX USING gin` −5,1%, JOIN po kluczu −4,5% i SELECT po kluczu −4,1% – na gorących ścieżkach doszło tylko sprawdzenie
-`Table::materialized` (planer, cel INSERT/UPDATE/DELETE); część przebiegów nowej wersji nakładała się na testy Mavena (rozrzut do −25%).
-
-Trzydziesta sesja – 0.3.0, tablice krok 1 (mediana z 5, na przemian z `7d7cba8`): bez regresji. SQL w granicach szumu (−4,7…+6,4%;
-`SQL insert` −4,0%, `SQL select po kluczu` −4,7%, `SQL update` −2,6%, `GROUP BY` −2,1%), poza znanymi skokami krótkich przebiegów
-(`generate_series` −6,9%, `WITH RECURSIVE` −5,2%) oraz znanym skokiem między kompilacjami dla nietkniętej ścieżki `get 64 KiB` z kompresją
-(−19,3%). `Value` zostaje 32 B, `Bound` 40 B.
-
-Trzydziesta pierwsza sesja – 0.3.0, całość po krokach 1–4 (mediana z 5, na przemian z `7d7cba8` / 0.2.0): bez regresji. Gorące ścieżki SQL
-bez zmian (`SQL select po kluczu` −0,1%, `SQL pełny skan z filtrem` −0,0%, `SQL insert` −2,3%, `IDENTITY + UNIQUE` +0,6%, `SQL select przez indeks`
-+0,2%, `JOIN po kluczu` −0,1%, `CREATE INDEX USING gin` +3,6%, `@@ przez GIN` +1,4…+1,5%, `INSERT z GIN` +2,7%, HNSW −2,2…+2,8%);
-`SQL update po kluczu` −5,5%, `generate_series` −6,6% (krótki przebieg) oraz ten sam znany skok między kompilacjami dla nietkniętej kompresji
-`get spoza cache 65536 B / 2000 B` (−19,8% / −8,6%).
-
-Trzydziesta druga sesja – 0.5.0, krok 17a (mediana z 5, na przemian z `7fdb19d`): wyraźne przyspieszenie odczytów bez regresji.
-`get 64 KiB` +64,8% (54 650 → 90 085 op/s ≈ 5,6 GiB/s), `get spoza cache 65536 B` bez/z kompresją +26,0% / +33,5% (72,4 → 91,3 tys. / 49,4 → 66,0 tys.),
-`get spoza cache 2000 B` z kompresją +8,2%, `get losowy` 1/2/4/8 wątków +12,4% / +11,1% / +12,3% / +20,6% (1 wątek 1,25 → 1,41 mln/s,
-8 wątków 3,04 → 3,66 mln/s), `SQL JOIN po kluczu głównym` +7,3% (1,14 → 1,22 mln/s), `SQL select przez indeks` +2,0%, `insert 64 KiB` +5,2%,
-`CREATE INDEX USING gin` +4,5%. (Próg `UpperCache` podniesiony z 16 do 64 stron wewnętrznych, żeby krótkie zapytania zakresowe 20 wierszy nie alokowały tablicy.)
-
-Trzydziesta trzecia sesja – 0.5.0, krok 17b (mediana z 5, na przemian z `3da8ea5`): duże przyspieszenie skanów i indeksów bez regresji.
-`SQL select przez indeks na wyrażeniu` +173,9% (219 → 600 tys./s), `SQL @@ przez GIN, dwa słowa (AND)` +161,4% (61,3 → 160,3 tys./s),
-`SQL ORDER BY k DESC LIMIT 20` +51,9% (81,1 → 123,2 tys./s), `SQL zakres 20 wierszy przez indeks` +45,4% (61,4 → 89,2 tys./s),
-`SQL pełny skan z filtrem` +25,0% (7,05 → 8,81 mln/s), `SQL GROUP BY` +16,6% (5,14 → 6,00 mln/s),
-`SQL ORDER BY v <-> q LIMIT 10` +13,6% (2,64 → 2,99 mln/s), `SQL to samo bez indeksu` +12,6% (6,52 → 7,34 mln/s),
-`SQL UNION` +7,8% (3,77 → 4,06 mln/s), `SQL @@ przez GIN (~100 trafień)` +6,5% (11,5 → 12,3 tys./s),
-`SQL EXISTS` +4,6%, `SQL update po kluczu` +4,5%, `SQL select po kluczu` +2,8% (1,10 → 1,13 mln/s),
-`pełny skan` +3,0% (17,6 → 18,1 mln/s), `pełny skan spoza cache` bez/z szyfrowaniem +5,4% / +2,8% (21,2 → 22,4 mln/s).
-`get 64 KiB` bez zmian (−0,2%, 90,4 → 90,3 tys./s po przywróceniu bezpośredniego `BTree::get` bez podwójnej kopii);
-znany skok między kompilacjami dla nietkniętej ścieżki kompresji `get spoza cache 65536 B / 2000 B` (−20,2% / −6,6%, por. sesje 30–31).
-
-Trzydziesta czwarta sesja – 0.5.0, krok 17c (mediana z 5, na przemian z `e4e644f`): ogromne przyspieszenie zapisów i brak regresji.
-`autocommit put, SyncMode::Normal` +143,1% (48,5 → 117,8 tys./s), `insert 2000 B bez kompresji` +110,3% (226 → 476 tys./s ≈ 908 MiB/s),
-`insert 64 KiB (1 tx + checkpoint)` +106,2% (11,3 → 23,3 tys./s ≈ 1,46 GiB/s), `insert 65536 B bez kompresji` +105,2% (12,7 → 26,0 tys./s ≈ 1,62 GiB/s),
-`insert sekwencyjny z szyfrowaniem` +30,1% (2,43 → 3,16 mln/s), `insert 65536 B z kompresją` +26,7% (14,3 → 18,1 tys./s),
-`insert sekwencyjny (1 tx + checkpoint)` +25,0% (2,54 → 3,17 mln/s), `insert 2000 B z kompresją` +21,3% (347 → 421 tys./s),
-`SQL GROUP BY` +20,0% (5,97 → 7,17 mln/s dzięki ciepłemu cache po checkpoincie), `SQL INSERT vector(128)` +19,3% (490 → 585 tys./s),
-`insert sekwencyjny bez szyfrowania` +18,3% (2,55 → 3,01 mln/s), `SQL insert sekwencyjny` +13,5% (1,48 → 1,68 mln/s),
-`insert losowy (1 tx + checkpoint)` +10,7% (1,06 → 1,17 mln/s), `SQL CREATE INDEX USING gin` +5,2%, `SQL select po kluczu` +5,0% (1,11 → 1,17 mln/s),
-`SQL INSERT z indeksem GIN` +5,0%, `SQL JOIN po kluczu` +3,7% (1,20 → 1,25 mln/s), `SQL update po kluczu` +3,3% (519 → 537 tys./s).
-(W pierwszym podejściu 50-procentowy `spill_some` w losowej kolejności `HashMap` razem z `direct` dawał dwa `db.sync()` i dziury w pliku;
-ograniczenie `direct` do `wal.pending.is_empty()` i spójny `spill_some` odwróciły regresje −31…−48% w +11…+110%.)
-
-Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
+Pełna historia pomiarów: [`docs/benchmarks.md`](docs/benchmarks.md), aktualne liczby w `README.md`. Zasady:
+- Wyniki są zaszumione (±10%) i zależą od dnia: porównuj starą i nową wersję naprzemiennie, po 5 przebiegów, i bierz medianę.
+- Krótkie przebiegi („get 64 KiB”, pełny skan z filtrem, `generate_series`, `WITH RECURSIVE`, odczyt skompresowanych wartości) skaczą do ±30%
+  między kompilacjami tego samego kodu. Podejrzany wynik sprawdź w osobnej pętli na kilka sekund, zanim uznasz go za regresję.
+- `Value` ma mieć 32 B, `Bound` 40 B; nie powiększaj `State`, `Query` ani `Accumulator` – rzadkie warianty w `Box`.
+- Optymalizacje zawsze mierz i zapisuj nowe wyniki w `docs/benchmarks.md` i w README.
 
 ## Zasady pracy
 

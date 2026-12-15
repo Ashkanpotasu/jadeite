@@ -1,0 +1,308 @@
+# Wyniki wydajności
+
+Historia pomiarów przeniesiona z `CLAUDE.md` 15 grudnia 2026; nie trzeba jej czytać na starcie. Nowe sesje dopisuj na końcu, a aktualne
+liczby także w `README.md`. „Zadanie 9/10” w opisach to numery z [`history.md`](history.md).
+
+Polecenie: `cargo run --release --example bench` (1 mln kluczy 8 B, wartości 100 B, cache 128 MiB).
+
+Maszyna: MacBook Air właściciela (Apple Silicon). Wyniki są zaszumione (±10%) – porównania
+„przed/po” rób naprzemiennymi przebiegami obu wersji, po 5 razy, i bierz medianę.
+
+Pomiary z różnych dni się różnią (temperatura, obciążenie) – porównuj tylko kolumny z jednej sesji.
+
+| Operacja | format 1 (liniowo) | format 2 (sloty) |
+|---|---|---|
+| insert sekwencyjny (+flush) | ~680 000 | ~2 300 000 |
+| insert losowy (+flush) | ~520 000 | ~700 000 |
+| get losowy | ~1 270 000 | ~1 450 000 |
+| pełny skan | ~18 500 000 | ~16 600 000 |
+
+Druga sesja (format 2 vs 3 – przepełnienie, ta sama maszyna, naprzemiennie):
+
+| Operacja | format 2 | format 3 (overflow) |
+|---|---|---|
+| insert sekwencyjny (+flush) | ~2 630 000 | ~2 780 000 |
+| insert losowy (+flush) | ~753 000 | ~764 000 |
+| get losowy | ~1 655 000 | ~1 660 000 |
+| pełny skan | ~18 600 000 | ~18 670 000 |
+| insert 64 KiB (+flush) | – | ~17 600 op/s ≈ 1,1 GiB/s |
+| get 64 KiB (dane w cache) | – | ~264 000 op/s ≈ 16 GiB/s |
+
+Plik po 1 mln losowych kluczy: 156 → 161 MiB (+3%, koszt slotów 2 B/wpis).
+
+Trzecia sesja – faza 3 (WAL + transakcje; operacje masowe w jednej transakcji + checkpoint):
+
+| Operacja | op/s |
+|---|---|
+| insert sekwencyjny (1 tx + checkpoint) | ~1 900 000 (wcześniej ~2,6 mln bez WAL – podwójny zapis) |
+| insert losowy (1 tx + checkpoint) | ~940 000 (wcześniej ~760 tys.: WAL zapisuje sekwencyjnie) |
+| get losowy | ~1 590 000 |
+| pełny skan | ~18 450 000 |
+| insert 64 KiB (1 tx + checkpoint) | ~400–800 MiB/s (duży rozrzut) |
+| autocommit put, `SyncMode::Full` | ~280 (limit fsync na macOS) |
+| autocommit put, `SyncMode::Normal` | ~42 000 |
+
+Czwarta sesja – faza 4 (MVCC, współdzielony cache, group commit):
+
+| Operacja | op/s |
+|---|---|
+| insert sekwencyjny (1 tx + checkpoint) | ~2 300 000 |
+| insert losowy (1 tx + checkpoint) | ~1 000 000 |
+| get losowy, 1 / 2 / 4 / 8 wątków | ~1 370 000 / 1 760 000 / 2 600 000 / 2 820 000 |
+| pełny skan | ~16 000 000 |
+| insert 64 KiB (1 tx + checkpoint) | ~700 MiB/s |
+| get 64 KiB | ~3,5 GiB/s (faza 3: ~16 GiB/s – patrz zadanie 9) |
+| autocommit put, `SyncMode::Full` | ~253 |
+| autocommit put, `SyncMode::Full`, 8 wątków (group commit) | ~1 020 |
+| autocommit put, `SyncMode::Normal` | ~46 000 |
+
+Piąta sesja – faza 5a (mediana z 5 przebiegów naprzemiennie ze starą wersją; API klucz–wartość
+bez zmian w granicach szumu, ≤ 3%). Tabela `(id BIGINT PRIMARY KEY, v BYTEA)`, 1 mln wierszy:
+
+| Operacja SQL | op/s |
+|---|---|
+| INSERT sekwencyjny, po jednym wierszu (1 tx) | ~1 360 000 |
+| SELECT po kluczu głównym | ~1 030 000 |
+| pełny skan z filtrem | ~7 500 000 wierszy/s |
+| UPDATE po kluczu głównym (1 tx) | ~550 000 |
+
+Szósta sesja – faza 5b (na przemian z 5a; API klucz–wartość bez zmian, ≤ 4%):
+
+| Operacja SQL | 5a | 5b |
+|---|---|---|
+| INSERT sekwencyjny (1 tx) | ~1 360 000 | ~1 240 000 |
+| SELECT po kluczu głównym | ~1 025 000 | ~920 000 |
+| pełny skan z filtrem | ~7 450 000 | ~6 200 000 |
+| UPDATE po kluczu głównym (1 tx) | ~542 000 | ~508 000 |
+| GROUP BY, 100 grup (wiersze/s) | – | ~5 000 000 |
+| INSERT: IDENTITY + losowy UNIQUE (1 tx) | – | ~935 000 |
+| SELECT po kolumnie UNIQUE | – | ~826 000 |
+
+Siódma sesja – faza 5c: wszystkie wyniki jak w 5b w granicach szumu (≤ 5%).
+
+Ósma sesja – faza 6a (mediana z 5, na przemian z 5c): API klucz–wartość bez zmian (≤ 2%) oprócz
+64 KiB: insert −5%, get −18% (67 → 55 tys./s). To nie regresja: wynik skacze między 67 a 55 tys./s
+zależnie od kompilacji, przy tym samym kodzie odczytu (rozmieszczenie kodu w pliku).
+
+| Operacja SQL | 5c | 6a |
+|---|---|---|
+| INSERT sekwencyjny (1 tx) | ~1 250 000 | ~1 260 000 |
+| SELECT po kluczu głównym | ~860 000 | ~790 000 |
+| pełny skan z filtrem | ~6 060 000 | ~5 840 000 |
+| UPDATE po kluczu głównym (1 tx) | ~497 000 | ~479 000 |
+| GROUP BY, 100 grup (wiersze/s) | ~4 710 000 | ~4 540 000 |
+| SELECT po kolumnie UNIQUE | ~789 000 | ~741 000 |
+| JOIN 1 mln × 1 mln po kluczu głównym (wiersze/s) | – | ~1 070 000 |
+| JOIN 1 mln × 1 mln przez tablicę skrótów | – | ~976 000 |
+| EXISTS zależne od wiersza | – | ~966 000 |
+
+Dziewiąta sesja – faza 6b (na przemian z 6a; pozostałe wyniki bez zmian, ≤ 2%):
+
+| Operacja SQL | 6a | 6b |
+|---|---|---|
+| SELECT po kluczu głównym | ~817 000 | ~1 050 000–1 100 000 |
+| SELECT po kolumnie UNIQUE | ~738 000 | ~913 000 |
+| JOIN 1 mln × 1 mln po kluczu głównym (wiersze/s) | ~1 046 000 | ~1 110 000 |
+| zakres 20 wierszy przez indeks | – (pełny skan) | ~55 000 |
+| `ORDER BY k DESC LIMIT 20` przez indeks (6b+) | – (sortowanie 1 mln) | ~70 000 |
+
+Dziesiąta sesja – faza 6c (mediana z 5, na przemian z 6b+): bez regresji (najgorszy wynik −2%).
+
+| Operacja SQL | 6c |
+|---|---|
+| UNION 2 × 1 mln wierszy (wiersze/s) | ~3 640 000 |
+| WITH RECURSIVE (kroki/s) | ~4 050 000 |
+| `row_number()` w 100 grupach (wiersze/s) | ~1 970 000 |
+| okno przesuwne 1000 wierszy, `count` (wiersze/s) | ~1 630 000 |
+
+Jedenasta sesja – faza 7a (na przemian z 6c): bez szyfrowania bez zmian (≤ 4%). „get 64 KiB” w benchmarku czyta strony
+z pliku i trwa 0,03 s, stąd skoki 57–72 tys./s między kompilacjami; w pętli na 4 s nowa wersja jest 5% szybsza (76 → 80 tys./s,
+strona czytana od razu do `Arc`). Nie wyciągaj wniosków z tej jednej liczby.
+
+| Operacja (dane w cache systemu) | bez szyfrowania | z szyfrowaniem |
+|---|---|---|
+| insert sekwencyjny (1 tx + close) | ~2 300 000 | ~2 280 000 |
+| get spoza cache bazy | ~655 000 | ~330 000 |
+| pełny skan spoza cache bazy | ~18 700 000 | ~12 400 000 |
+| utworzenie bazy | 23 ms | 88 ms |
+
+Odczyt z cache bazy nie deszyfruje, więc kosztuje tyle samo.
+
+Dwunasta sesja – faza 7b (mediana z 5, na przemian z 7a): bez regresji (wyniki −5…+1%, w dwóch seriach różne
+operacje na minusie – szum; wartości 100 B nie przechodzą przez kompresję). Pierwsza wersja bez próbki dawała −9% przy zapisie
+64 KiB losowych bajtów (daremna kompresja); próbka 4 KiB (`PROBE`) zbiła to do −2%.
+Dokumenty podobne do JSON-a (powtarzalne nazwy pól), zapis + `close`, odczyt z cache bazy 1 MiB:
+
+| Operacja | bez kompresji | z kompresją |
+|---|---|---|
+| insert 100 tys. × 2 KB (MiB/s) | ~430 | ~630 |
+| get 2 KB spoza cache (op/s) | ~560 000 | ~580 000 |
+| plik po 100 tys. × 2 KB | 393 MiB | 79 MiB (5×) |
+| insert 2000 × 64 KiB (MiB/s) | ~780 | ~910 |
+| get 64 KiB spoza cache (op/s) | ~74 000 | ~69 000 |
+| plik po 2000 × 64 KiB | 133 MiB | 39 MiB (3,4×) |
+
+Zapis jest szybszy, bo mniej bajtów idzie przez WAL i checkpoint. Wartość 2 KB po kompresji mieści się w liściu.
+
+Trzynasta sesja – faza 8a (mediana z 5, na przemian z 7b): bez regresji (−2…+4%) poza „get spoza cache, kompresja tak”
+(2 KB −8%, 64 KiB −20%). To skok między kompilacjami: pętla 4 s na tym samym kodzie z cofniętą zmianą pagera daje
+~54 tys./s, z nią ~53 tys./s (po `#[inline]` na `page_version` różnica 1–2%), a wycięcie sekcji backupu nic nie zmienia.
+Kopia zapasowa bazy 1 mln kluczy (~120 MiB, dane w cache systemu, z fsync): ~3 200 MiB/s zwykła, ~1 300 MiB/s zaszyfrowana.
+
+Czternasta sesja – faza 8b1 (mediana z 5, na przemian z 8a): bez regresji (−2…+4%) poza trzema wynikami: „get 64 KiB” −8%
+i „get 64 KiB spoza cache, kompresja tak” −8% (ścieżka klucz–wartość nietknięta – znany skok między kompilacjami) oraz
+„SQL pełny skan z filtrem” −6,6%. Ten ostatni w pętli 4 s: stara ~5,54 mln, nowa ~5,60 mln wierszy/s – też skok, nie regresja
+(`Value` nadal 32 B, `Bound` bez zmiany rozmiaru).
+
+Piętnasta sesja – faza 8b2 (mediana z 5, na przemian z 8b1): pierwsza wersja miała `State::Function(Option<Scan>)` – `State`
+urósł z 56 do 80 B i SQL UPDATE spadł o 31%, INSERT o 12% (`State` powstaje przy każdym zapytaniu). Po zapakowaniu `Scan`
+w `Box` (`State` znów 56 B) wyniki jak w 8b1 (INSERT ~1,34 mln/s, UPDATE ~520 tys./s), reszta w granicach szumu.
+**Wniosek: nie powiększaj `State`, `Query` ani `Bound` – rzadkie warianty w `Box`.**
+
+| Operacja SQL | 8b2 |
+|---|---|
+| `generate_series` z filtrem (wiersze/s) | ~26 000 000 |
+| LATERAL `jsonb_array_elements_text`, 100 tys. dokumentów × 10 (elementy/s) | ~11 600 000 |
+
+Szesnasta sesja – faza 8b3 (mediana z 5, na przemian z 8b2): bez regresji (−3,8…+3,6%; `Bound`, `State` i `Query` bez zmian).
+
+| Operacja SQL | 8b3 |
+|---|---|
+| `CREATE INDEX` na `(body->>'email')`, 100 tys. dokumentów (wiersze/s) | ~1 900 000 |
+| SELECT przez indeks na `(body->>'email')` | ~180 000 |
+
+Wyszukiwanie przez indeks na wyrażeniu jest tak samo szybkie jak przez zwykły indeks nieunikalny na kolumnie TEXT
+(sprawdzone obok siebie: ~178 / ~176 / ~173 tys./s dla `e`, `lower(e)`, `body->>'email'`). Wolny jest odczyt indeksu
+nieunikalnego jako taki (szacowanie + iterator dekodujący cały liść – zadanie 10), a nie wyrażenie.
+
+Siedemnasta sesja – faza 9a (mediana z 5, na przemian z 8b3): rdzeń bez regresji (−2,2…+7,9%; zmiany w rdzeniu to tylko
+`PageRead: Send` i wydzielenie `parse` z `prepare`). Sterownik JDBC (`Bench.java`, Java 25, 3 przebiegi, rozrzut ≤ 2%) wobec
+tych samych operacji w API Rusta z tej sesji:
+
+| Operacja SQL | Rust | JDBC |
+|---|---|---|
+| INSERT sekwencyjny (1 tx) | ~1 360 000 | ~984 000 (−28%) |
+| SELECT po kluczu głównym | ~1 080 000 | ~744 000 (−31%) |
+| pełny skan z filtrem (wiersze/s) | ~6 400 000 | ~5 550 000 (−13%) |
+| UPDATE po kluczu (1 tx) | ~525 000 | ~450 000 (−14%) |
+| INSERT autocommit, `sync=normal` | – | ~59 000 |
+
+Narzut na wywołanie ~0,3–0,4 µs: arena i kopie argumentów, alokacja i kopia bufora odpowiedzi, opis instrukcji (`describe`)
+przed wykonaniem. Pomysły na później: bufor odpowiedzi wielokrotnego użytku, `Linker.Option.critical` dla krótkich wywołań,
+pamięć planu po stronie `PreparedStatement`.
+
+Osiemnasta sesja – 9b+ krok 1, funkcje skalarne (mediana z 5, na przemian z 9b): bez regresji (−4,4…+5,4%; `Bound` bez zmian,
+nowy wariant `Bound::Call` w `Box`). „get 64 KiB” +23% to znany skok między kompilacjami.
+
+Dziewiętnasta sesja – 9b+ krok 2, `FOR UPDATE` (mediana z 5, na przemian z krokiem 1): nowa wersja na zwykłym poziomie
+(SQL INSERT ~1,34 mln/s, UPDATE ~515 tys./s, reszta −1,4…+6,5%), poza WITH RECURSIVE −5,5% (4,42 → 4,18 mln kroków/s; ścieżka
+rekurencji nietknięta, sesję wcześniej ta sama operacja dała 4,31 mln). Stara kompilacja w tej serii miała UPDATE 362 tys./s
+(+42% dla nowej) – skok między kompilacjami tego samego kodu, nie przyspieszenie.
+
+Dwudziesta sesja – 9b+ krok 3, `real` i `char(n)` (mediana z 5, na przemian z krokiem 2): SQL bez zmian (−0,7…+1,6%) poza
+„pełny skan z filtrem” −5,8% (w 4 dodatkowych parach −2…−9%). W pętli 4 s tego samego zapytania (`id % 2 = 0`, 1 mln wierszy):
+stara ~6,50 mln, nowa ~6,47 mln wierszy/s (−0,5%) – pojedynczy przebieg 0,16 s w benchmarku łapie skoki między kompilacjami.
+„get 64 KiB” −21% (75,9 → 60 tys.) – znany skok, ścieżka klucz–wartość nietknięta. `Value` zostaje 32 B (asercja w `types.rs`).
+
+Dwudziesta pierwsza sesja – 9e, `INTERVAL` (mediana z 5, na przemian z 9d): pierwsza wersja miała sumę interwałów w osobnym polu
+`Accumulator` (+16 B) – GROUP BY −5% w każdym przebiegu. Po przeniesieniu sumy do `best` GROUP BY −1,7%, reszta −4,5…+5,6%
+(w drugiej serii operacje na minusie inne niż w pierwszej – szum). `Value` zostaje 32 B.
+
+Dwudziesta druga sesja – 8c1, pełny tekst (mediana z 5, na przemian z 9e/8c): `Value` 32 B, `Bound` 40 B, `Expr` 72 B bez zmian
+(nowy wariant `Bound::Ts` w `Box`). Klucz–wartość −2,2…+2,9% (poza znanymi skokami „64 KiB”). W pełnym benchmarku SQL INSERT −19%,
+UPDATE −31%, GROUP BY −10% w każdym przebiegu – ale te same pętle w osobnym programie (1 mln INSERT, 2 mln UPDATE, na przemian po 3 razy)
+dają obie wersje równe (±3%, raz jedna, raz druga szybsza). To skok między kompilacjami (por. sesja 19), nie kod. Gałąź operatorów
+bitowych i tak wydzielona z `binary` do `bitwise` (`#[inline(never)]`) – INSERT/UPDATE wiążą wyrażenia przy każdym wykonaniu.
+
+Dwudziesta trzecia sesja – 8c2, GIN (mediana z 5, na przemian z 8c1): klucz–wartość i SQL bez zmian (−1,4…+1,8%) poza znanymi skokami
+„64 KiB” (do −30% przy nietkniętej ścieżce) i SQL INSERT −13%, UPDATE −26%, INSERT z UNIQUE −10%. Osobny program (1 mln INSERT, 1 mln UPDATE,
+0,5 mln INSERT z UNIQUE, na przemian po 5): INSERT i UPDATE równe, INSERT z UNIQUE −8% w każdej parze – `index_entries` zwracało `Vec`
+(alokacja na każdy wpis zwykłego indeksu). Po `codec::Entries` (`Option` dla B+drzewa + `Vec` dla GIN) −3% (949 → 919 tys./s, w szumie).
+Tabela 100 tys. dokumentów `tsvector` po 10 słów ze słownika 10 tys. (każde słowo w ~100 dokumentach):
+
+| Operacja SQL | 8c2 |
+|---|---|
+| `CREATE INDEX ... USING gin` (dokumenty/s) | ~250 000 |
+| `v @@ 'słowo'` przez GIN, ~100 trafień (zapytania/s) | ~9 700 |
+| `v @@ 'a & b'` przez GIN (zapytania/s) | ~47 000 |
+| INSERT z indeksem GIN, 4 słowa (1 tx) | ~72 000 |
+
+Dwudziesta czwarta sesja – 8d1, wektory i bity (mediana z 5, na przemian z 8c2): bez regresji (−4,4…+5,5%; najgorsze WITH RECURSIVE −4,4%,
+ścieżka rekurencji nietknięta – ta operacja skacze między kompilacjami, por. sesja 19). `Value` 32 B, `Bound` 40 B bez zmian (nowy wariant
+`Bound::Vec` w `Box`), `Accumulator` bez nowych pól (stan `avg` wektora w `best` jako `f64` LE). 100 tys. wektorów `vector(128)`:
+
+| Operacja SQL | 8d1 |
+|---|---|
+| INSERT `vector(128)` z parametru (1 tx) | ~460 000 |
+| `ORDER BY v <-> $1 LIMIT 10` pełnym skanem (wiersze/s) | ~2 490 000 (~25 zapytań/s na 100 tys.) |
+
+Dwudziesta piąta sesja – 8d2a, sesja i `SET` (mediana z 5, na przemian z 8d1): bez regresji (−4,9…+6,4%). Najgorsze „SQL pełny skan
+z filtrem” −4,9% i „select po kluczu” −3,3% – pierwszy to znany skok krótkiego przebiegu (por. sesja 20); `Env` ma jedno pole więcej
+(odwołanie do ustawień), `Value`, `Bound`, `State`, `Query` bez zmian, a `Db::execute`/`query` tworzą ustawienia domyślne bez alokacji.
+
+Dwudziesta szósta sesja – 8d2b, HNSW (mediana z 5, na przemian z 8d2a): bez regresji (−4,8…+3,7%; najgorsze „ORDER BY v <-> q” pełnym skanem
+−4,8% – jeden przebieg 0,8 s, ścieżka skanu nietknięta poza dodatkowym sprawdzeniem `hnsw_choice` w planerze). Pierwsza wersja budowała
+100 tys. × 128 w 104 s: odległość szła przez `&mut dyn Iterator` z `match` na element (→ `dense`, 8 sum częściowych: 8,3 → 4,9 s na 10 tys.),
+pełna heurystyka przy każdej aktualizacji listy sąsiada (→ sprawdzany tylko nowy węzeł jak w pgvector: 4,9 → 1,7 s, trafność −1 punkt)
+i SipHash w zbiorze odwiedzonych (→ `RefHasher` + rezerwacja: 1,7 → 1,3 s, zapytania +20–40%). 100 tys. losowych wektorów `vector(128)`
+(rozkład jednostajny w kostce – najtrudniejszy przypadek dla HNSW; na 10 tys. trafność 63 / 84 / 97% przy `ef_search` 40 / 100 / 400):
+
+| Operacja SQL | 8d2b |
+|---|---|
+| `CREATE INDEX ... USING hnsw` (wiersze/s) | ~5 250 (~19 s) |
+| KNN `LIMIT 10`, `ef_search` 40 (zapytania/s; trafność@10) | ~4 700 (27%) |
+| KNN `LIMIT 10`, `ef_search` 200 (zapytania/s; trafność@10) | ~1 540 (59%) |
+| INSERT z indeksem HNSW (1 tx) | ~3 400 |
+| DELETE 10% wierszy z naprawą grafu (wiersze/s) | ~5 500 |
+
+Dwudziesta siódma sesja – 8e, PITR (mediana z 5, na przemian z 8d2b): bez regresji (−2,6…+7,1%). Większa ramka WAL (40 zamiast 24 B
+na 4 KiB strony) i odczyt zegaru przy commicie nie są widoczne: autocommit `Full` 253 → 253, `Normal` ~46 300 → ~46 400 commitów/s.
+Benchmark nie mierzy archiwizacji (segment = kopia zatwierdzonej części WAL przy checkpoincie, sekwencyjny zapis + fsync).
+
+Dwudziesta ósma sesja – 0.2.0, widoki z zapisem (mediana z 5, na przemian z wersją sprzed kroku 2): zmienione ścieżki INSERT/UPDATE
+bez zmian (SQL INSERT −1,8%, UPDATE +0,8%, INSERT z UNIQUE −1,4%; dla tabeli `Target` to tylko dodatkowy `Arc` i `Option`). Najgorsze
+GROUP BY −5,2% i `generate_series` −6% – ścieżki nietknięte (planowanie SELECT bez zmian), znane skoki między kompilacjami.
+
+Dwudziesta dziewiąta sesja – 0.2.0, widoki zmaterializowane (mediana z 5, na przemian z wersją sprzed kroku 3): bez regresji (−5,1…+6,8%).
+Najgorsze `CREATE INDEX USING gin` −5,1%, JOIN po kluczu −4,5% i SELECT po kluczu −4,1% – na gorących ścieżkach doszło tylko sprawdzenie
+`Table::materialized` (planer, cel INSERT/UPDATE/DELETE); część przebiegów nowej wersji nakładała się na testy Mavena (rozrzut do −25%).
+
+Trzydziesta sesja – 0.3.0, tablice krok 1 (mediana z 5, na przemian z `7d7cba8`): bez regresji. SQL w granicach szumu (−4,7…+6,4%;
+`SQL insert` −4,0%, `SQL select po kluczu` −4,7%, `SQL update` −2,6%, `GROUP BY` −2,1%), poza znanymi skokami krótkich przebiegów
+(`generate_series` −6,9%, `WITH RECURSIVE` −5,2%) oraz znanym skokiem między kompilacjami dla nietkniętej ścieżki `get 64 KiB` z kompresją
+(−19,3%). `Value` zostaje 32 B, `Bound` 40 B.
+
+Trzydziesta pierwsza sesja – 0.3.0, całość po krokach 1–4 (mediana z 5, na przemian z `7d7cba8` / 0.2.0): bez regresji. Gorące ścieżki SQL
+bez zmian (`SQL select po kluczu` −0,1%, `SQL pełny skan z filtrem` −0,0%, `SQL insert` −2,3%, `IDENTITY + UNIQUE` +0,6%, `SQL select przez indeks`
++0,2%, `JOIN po kluczu` −0,1%, `CREATE INDEX USING gin` +3,6%, `@@ przez GIN` +1,4…+1,5%, `INSERT z GIN` +2,7%, HNSW −2,2…+2,8%);
+`SQL update po kluczu` −5,5%, `generate_series` −6,6% (krótki przebieg) oraz ten sam znany skok między kompilacjami dla nietkniętej kompresji
+`get spoza cache 65536 B / 2000 B` (−19,8% / −8,6%).
+
+Trzydziesta druga sesja – 0.5.0, krok 17a (mediana z 5, na przemian z `7fdb19d`): wyraźne przyspieszenie odczytów bez regresji.
+`get 64 KiB` +64,8% (54 650 → 90 085 op/s ≈ 5,6 GiB/s), `get spoza cache 65536 B` bez/z kompresją +26,0% / +33,5% (72,4 → 91,3 tys. / 49,4 → 66,0 tys.),
+`get spoza cache 2000 B` z kompresją +8,2%, `get losowy` 1/2/4/8 wątków +12,4% / +11,1% / +12,3% / +20,6% (1 wątek 1,25 → 1,41 mln/s,
+8 wątków 3,04 → 3,66 mln/s), `SQL JOIN po kluczu głównym` +7,3% (1,14 → 1,22 mln/s), `SQL select przez indeks` +2,0%, `insert 64 KiB` +5,2%,
+`CREATE INDEX USING gin` +4,5%. (Próg `UpperCache` podniesiony z 16 do 64 stron wewnętrznych, żeby krótkie zapytania zakresowe 20 wierszy nie alokowały tablicy.)
+
+Trzydziesta trzecia sesja – 0.5.0, krok 17b (mediana z 5, na przemian z `3da8ea5`): duże przyspieszenie skanów i indeksów bez regresji.
+`SQL select przez indeks na wyrażeniu` +173,9% (219 → 600 tys./s), `SQL @@ przez GIN, dwa słowa (AND)` +161,4% (61,3 → 160,3 tys./s),
+`SQL ORDER BY k DESC LIMIT 20` +51,9% (81,1 → 123,2 tys./s), `SQL zakres 20 wierszy przez indeks` +45,4% (61,4 → 89,2 tys./s),
+`SQL pełny skan z filtrem` +25,0% (7,05 → 8,81 mln/s), `SQL GROUP BY` +16,6% (5,14 → 6,00 mln/s),
+`SQL ORDER BY v <-> q LIMIT 10` +13,6% (2,64 → 2,99 mln/s), `SQL to samo bez indeksu` +12,6% (6,52 → 7,34 mln/s),
+`SQL UNION` +7,8% (3,77 → 4,06 mln/s), `SQL @@ przez GIN (~100 trafień)` +6,5% (11,5 → 12,3 tys./s),
+`SQL EXISTS` +4,6%, `SQL update po kluczu` +4,5%, `SQL select po kluczu` +2,8% (1,10 → 1,13 mln/s),
+`pełny skan` +3,0% (17,6 → 18,1 mln/s), `pełny skan spoza cache` bez/z szyfrowaniem +5,4% / +2,8% (21,2 → 22,4 mln/s).
+`get 64 KiB` bez zmian (−0,2%, 90,4 → 90,3 tys./s po przywróceniu bezpośredniego `BTree::get` bez podwójnej kopii);
+znany skok między kompilacjami dla nietkniętej ścieżki kompresji `get spoza cache 65536 B / 2000 B` (−20,2% / −6,6%, por. sesje 30–31).
+
+Trzydziesta czwarta sesja – 0.5.0, krok 17c (mediana z 5, na przemian z `e4e644f`): ogromne przyspieszenie zapisów i brak regresji.
+`autocommit put, SyncMode::Normal` +143,1% (48,5 → 117,8 tys./s), `insert 2000 B bez kompresji` +110,3% (226 → 476 tys./s ≈ 908 MiB/s),
+`insert 64 KiB (1 tx + checkpoint)` +106,2% (11,3 → 23,3 tys./s ≈ 1,46 GiB/s), `insert 65536 B bez kompresji` +105,2% (12,7 → 26,0 tys./s ≈ 1,62 GiB/s),
+`insert sekwencyjny z szyfrowaniem` +30,1% (2,43 → 3,16 mln/s), `insert 65536 B z kompresją` +26,7% (14,3 → 18,1 tys./s),
+`insert sekwencyjny (1 tx + checkpoint)` +25,0% (2,54 → 3,17 mln/s), `insert 2000 B z kompresją` +21,3% (347 → 421 tys./s),
+`SQL GROUP BY` +20,0% (5,97 → 7,17 mln/s dzięki ciepłemu cache po checkpoincie), `SQL INSERT vector(128)` +19,3% (490 → 585 tys./s),
+`insert sekwencyjny bez szyfrowania` +18,3% (2,55 → 3,01 mln/s), `SQL insert sekwencyjny` +13,5% (1,48 → 1,68 mln/s),
+`insert losowy (1 tx + checkpoint)` +10,7% (1,06 → 1,17 mln/s), `SQL CREATE INDEX USING gin` +5,2%, `SQL select po kluczu` +5,0% (1,11 → 1,17 mln/s),
+`SQL INSERT z indeksem GIN` +5,0%, `SQL JOIN po kluczu` +3,7% (1,20 → 1,25 mln/s), `SQL update po kluczu` +3,3% (519 → 537 tys./s).
+(W pierwszym podejściu 50-procentowy `spill_some` w losowej kolejności `HashMap` razem z `direct` dawał dwa `db.sync()` i dziury w pliku;
+ograniczenie `direct` do `wal.pending.is_empty()` i spójny `spill_some` odwróciły regresje −31…−48% w +11…+110%.)
