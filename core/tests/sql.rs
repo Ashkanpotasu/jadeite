@@ -683,7 +683,7 @@ fn error_codes() {
         ("SELECT 1 IN (SELECT 1, 2)", "42601"), ("SELECT (SELECT 1 FROM nope)", "42P01"), ("SELECT 1 IN (SELECT 'a'::text)", "42883"),
         ("SELECT CASE WHEN 1 THEN 2 END", "42804"), ("SELECT CASE WHEN true THEN 1 ELSE 'a'::text END", "42804"), ("SELECT CASE END", "42601"),
         ("SELECT (SELECT x FROM (SELECT 1 AS x) a JOIN (SELECT 2 AS y) b ON true)", "ok"),
-        ("INSERT INTO t VALUES (9, 'x') ON CONFLICT DO NOTHING", "0A000"), ("BEGIN", "0A000"),
+        ("INSERT INTO t VALUES (9, 'x') ON CONFLICT (id text_pattern_ops) DO NOTHING", "0A000"), ("BEGIN", "0A000"),
         ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "0A000"), ("SELECT '1'::money", "0A000"), ("SELECT '{}'::xml", "0A000"), ("SELECT 1 ^ 2", "0A000"),
         ("", "ok"), ("-- nic", "ok"), (";", "ok"),
     ] {
@@ -6599,6 +6599,250 @@ fn audit_050_fixes() {
         assert_eq!(code(&db, sql), want, "{sql}");
     }
 
+    db.reopen();
+    db.check_integrity().unwrap();
+}
+
+/// `INSERT ... ON CONFLICT` (upsert): DO NOTHING, DO UPDATE, EXCLUDED, indeksy częściowe i wyrażeniowe,
+/// ON CONSTRAINT, 21000, widoki, klucze obce i RETURNING – zgodne z PostgreSQL.
+#[test]
+fn insert_on_conflict_like_postgres() {
+    let mut db = TempDb::new();
+    for sql in [
+        "CREATE TABLE kv (id INT PRIMARY KEY, k TEXT CONSTRAINT kv_k_uniq UNIQUE, v INT NOT NULL DEFAULT 0 CHECK (v >= 0), tags INT[])",
+        "INSERT INTO kv VALUES (1, 'a', 10, ARRAY[1, 2]), (2, 'b', 20, ARRAY[3, 4])",
+    ] {
+        db.execute(sql, &[]).unwrap();
+    }
+
+    // 1. DO NOTHING bez targetu (PK, UNIQUE, duplikaty w tej samej komendzie, NULL w UNIQUE)
+    assert_eq!(db.execute("INSERT INTO kv VALUES (1, 'z', 5, NULL), (3, 'b', 5, NULL), (4, 'd', 40, NULL), (4, 'e', 50, NULL) ON CONFLICT DO NOTHING", &[]).unwrap(), 1);
+    check(&db, &[
+        ("SELECT id, k, v FROM kv ORDER BY id", "1|a|10; 2|b|20; 4|d|40"),
+        // NULL w kolumnie UNIQUE nigdy nie koliduje
+        ("INSERT INTO kv VALUES (5, NULL, 50, NULL), (6, NULL, 60, NULL) ON CONFLICT DO NOTHING RETURNING id, k", "5|NULL; 6|NULL"),
+    ]);
+    // NOT NULL i CHECK są sprawdzane przed wykryciem konfliktu (jak w PostgreSQL)
+    assert_eq!(code(&db, "INSERT INTO kv VALUES (1, 'a', NULL, NULL) ON CONFLICT DO NOTHING"), "23502");
+    assert_eq!(code(&db, "INSERT INTO kv VALUES (1, 'a', -1, NULL) ON CONFLICT DO NOTHING"), "23514");
+
+    // 2. DO NOTHING na tabeli bez ograniczeń PK/UNIQUE działa i po prostu wstawia wiersze
+    db.execute("CREATE TABLE plain (x INT)", &[]).unwrap();
+    assert_eq!(db.execute("INSERT INTO plain VALUES (1), (1) ON CONFLICT DO NOTHING", &[]).unwrap(), 2);
+
+    // 3. DO UPDATE: EXCLUDED (w tym DEFAULT), alias tabeli, WHERE, RETURNING, przypisanie tablicowe i podzapytanie
+    check(&db, &[
+        (
+            "INSERT INTO kv (id, k, v) VALUES (1, 'a', 7), (7, 'g', 70) ON CONFLICT (id) DO UPDATE SET v = kv.v + EXCLUDED.v RETURNING id, k, v",
+            "1|a|17; 7|g|70",
+        ),
+        (
+            // pominięta kolumna v dostaje DEFAULT 0 i tak trafia do EXCLUDED.v
+            "INSERT INTO kv AS x (id, k) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = x.v + EXCLUDED.v + 1 RETURNING x.id, x.v",
+            "1|18",
+        ),
+        (
+            // DO UPDATE WHERE: fałszywy warunek pomija wiersz (brak w RETURNING i count)
+            "INSERT INTO kv VALUES (1, 'a', 5, NULL), (2, 'b', 99, NULL) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE EXCLUDED.v > kv.v RETURNING id, v",
+            "2|99",
+        ),
+        (
+            // przypisanie elementu tablicy i podzapytanie w DO UPDATE SET
+            "INSERT INTO kv VALUES (1, 'a', 1, ARRAY[100]) ON CONFLICT (id) DO UPDATE SET tags[2] = EXCLUDED.tags[1], v = (SELECT max(v) FROM kv) RETURNING id, v, tags",
+            "1|99|{1,100}",
+        ),
+        (
+            // INSERT ... SELECT ... ON CONFLICT DO UPDATE
+            "INSERT INTO kv (id, k, v) SELECT id, k, 1 FROM kv WHERE id <= 2 ON CONFLICT (id) DO UPDATE SET v = kv.v + EXCLUDED.v RETURNING id, v",
+            "1|100; 2|100",
+        ),
+    ]);
+    // konflikt na innym (nie-arbitrowym) ograniczeniu nadal daje 23505
+    assert_eq!(code(&db, "INSERT INTO kv VALUES (99, 'a', 1, NULL) ON CONFLICT (id) DO NOTHING"), "23505");
+    assert_eq!(code(&db, "INSERT INTO kv VALUES (1, 'b', 1, NULL) ON CONFLICT (id) DO UPDATE SET k = EXCLUDED.k"), "23505");
+
+    // 4. ON CONSTRAINT (PK i nazwany UNIQUE, ale NIE zwykły CREATE UNIQUE INDEX)
+    db.execute("CREATE UNIQUE INDEX kv_v_idx ON kv (v) WHERE v > 500", &[]).unwrap();
+    check(&db, &[
+        ("INSERT INTO kv VALUES (1, 'x', 5, NULL) ON CONFLICT ON CONSTRAINT kv_pkey DO UPDATE SET v = 101 RETURNING id, v", "1|101"),
+        ("INSERT INTO kv VALUES (99, 'b', 5, NULL) ON CONFLICT ON CONSTRAINT kv_k_uniq DO UPDATE SET v = 202 RETURNING id, k, v", "2|b|202"),
+    ]);
+    assert_eq!(code(&db, "INSERT INTO kv VALUES (1, 'x', 600, NULL) ON CONFLICT ON CONSTRAINT kv_v_idx DO NOTHING"), "42704");
+    assert_eq!(code(&db, "INSERT INTO kv VALUES (1, 'x', 5, NULL) ON CONFLICT ON CONSTRAINT nope DO NOTHING"), "42704");
+
+    // 5. Złożony PK (odwrócona kolejność / duplikat kolumny), indeks wyrażeniowy i częściowy
+    for sql in [
+        "CREATE TABLE items (a INT, b INT, email TEXT, code TEXT, active BOOL, val INT, PRIMARY KEY (a, b))",
+        "CREATE UNIQUE INDEX items_email_u ON items (lower(email))",
+        "CREATE UNIQUE INDEX items_code_active_u ON items (code) WHERE active",
+        "INSERT INTO items VALUES (1, 2, 'Alice@Example.com', 'C1', true, 10)",
+    ] {
+        db.execute(sql, &[]).unwrap();
+    }
+    check(&db, &[
+        ("INSERT INTO items VALUES (1, 2, 'other', 'C2', false, 5) ON CONFLICT (b, a) DO UPDATE SET val = items.val + EXCLUDED.val RETURNING a, b, val", "1|2|15"),
+        ("INSERT INTO items VALUES (9, 9, 'alice@example.com', 'C3', false, 7) ON CONFLICT (lower(email)) DO UPDATE SET val = EXCLUDED.val RETURNING a, b, val", "1|2|7"),
+        // częściowy indeks: wiersz z active=false nie koliduje, a active=true koliduje przy dopasowanym WHERE
+        ("INSERT INTO items VALUES (2, 1, 'bob@example.com', 'C1', false, 20) ON CONFLICT (code) WHERE active DO UPDATE SET val = 999 RETURNING a, b, val", "2|1|20"),
+        ("INSERT INTO items VALUES (3, 1, 'carl@example.com', 'C1', true, 30) ON CONFLICT (code) WHERE active DO UPDATE SET val = EXCLUDED.val RETURNING a, b, val", "1|2|30"),
+        // pełny PK pasuje także z dodatkowym WHERE w target
+        ("INSERT INTO items VALUES (1, 2, 'd', 'C9', false, 31) ON CONFLICT (a, b) WHERE a > 0 DO UPDATE SET val = EXCLUDED.val RETURNING val", "31"),
+    ]);
+    // częściowy indeks bez WHERE nie pasuje → 42P10
+    assert_eq!(code(&db, "INSERT INTO items VALUES (4, 1, 'x', 'C1', true, 1) ON CONFLICT (code) DO NOTHING"), "42P10");
+
+    // 6. Błąd 21000 (ten sam wiersz zmieniany drugi raz w jednej komendzie) + atomowość
+    assert_eq!(code(&db, "INSERT INTO kv VALUES (1, 'a', 1, NULL), (1, 'a', 2, NULL) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v"), "21000");
+    assert_eq!(code(&db, "INSERT INTO kv VALUES (80, 'u80', 1, NULL), (80, 'u80', 2, NULL) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v"), "21000");
+    // nowy wiersz wstawiony w tej samej komendzie → 21000 nawet przy WHERE false; istniejący wcześniej bez zmiany przez WHERE false → 0 wierszy
+    assert_eq!(code(&db, "INSERT INTO kv VALUES (80, 'u80', 1, NULL), (80, 'u80', 2, NULL) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE false"), "21000");
+    assert_eq!(db.execute("INSERT INTO kv VALUES (1, 'a', 1, NULL), (1, 'a', 2, NULL) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE false", &[]).unwrap(), 0);
+    // wycofanie: 80 nie zostało wstawione, 1 nadal ma v = 101
+    check(&db, &[("SELECT id, v FROM kv WHERE id IN (1, 80) ORDER BY id", "1|101")]);
+
+    // 7. Błędy składni, wiązania i kolumn IDENTITY
+    for (sql, want) in [
+        ("INSERT INTO kv VALUES (1, 'a', 1, NULL) ON CONFLICT DO UPDATE SET v = 1", "42601"),
+        ("INSERT INTO kv VALUES (1, 'a', 1, NULL) ON CONFLICT (v) DO NOTHING", "42P10"),
+        ("INSERT INTO kv VALUES (1, 'a', 1, NULL) ON CONFLICT (nope) DO NOTHING", "42703"),
+        ("INSERT INTO kv VALUES (1, 'a', 1, NULL) ON CONFLICT (id) DO UPDATE SET v = v + 1", "42702"),
+        ("INSERT INTO kv AS x VALUES (1, 'a', 1, NULL) ON CONFLICT (id) DO UPDATE SET v = kv.v + 1", "42P01"),
+        ("INSERT INTO kv VALUES (1, 'a', 1, NULL) ON CONFLICT (id) DO UPDATE SET v = 1, v = 2", "42601"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    db.execute("CREATE TABLE id_t (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, u TEXT UNIQUE, v INT)", &[]).unwrap();
+    db.execute("INSERT INTO id_t (u, v) VALUES ('a', 1)", &[]).unwrap();
+    assert_eq!(code(&db, "INSERT INTO id_t (u, v) VALUES ('a', 2) ON CONFLICT (u) DO UPDATE SET id = 99"), "428C9");
+    check(&db, &[
+        ("INSERT INTO id_t (u, v) VALUES ('a', 2) ON CONFLICT (u) DO UPDATE SET v = EXCLUDED.v RETURNING id, u, v", "1|a|2"),
+    ]);
+
+    // 8. DEFAULT VALUES z ON CONFLICT
+    db.execute("CREATE TABLE def_t (id INT PRIMARY KEY DEFAULT 1, v INT DEFAULT 10)", &[]).unwrap();
+    assert_eq!(db.execute("INSERT INTO def_t DEFAULT VALUES ON CONFLICT DO NOTHING", &[]).unwrap(), 1);
+    assert_eq!(db.execute("INSERT INTO def_t DEFAULT VALUES ON CONFLICT DO NOTHING", &[]).unwrap(), 0);
+    check(&db, &[
+        ("INSERT INTO def_t DEFAULT VALUES ON CONFLICT (id) DO UPDATE SET v = def_t.v + EXCLUDED.v RETURNING id, v", "1|20"),
+    ]);
+
+    // 9. Widok z kolumną obliczaną, WHERE i WITH CHECK OPTION
+    for sql in [
+        "CREATE TABLE vt (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO vt VALUES (1, 10), (2, -5)",
+        "CREATE VIEW vv AS SELECT id, v, v * 2 AS v2 FROM vt WHERE v > 0 WITH CHECK OPTION",
+    ] {
+        db.execute(sql, &[]).unwrap();
+    }
+    check(&db, &[
+        ("INSERT INTO vv (id, v) VALUES (1, 15) ON CONFLICT (id) DO UPDATE SET v = vv.v2 + EXCLUDED.v RETURNING id, v, v2", "1|35|70"),
+        // wiersz id=2 jest poza WHERE widoku (v = -5), więc DO UPDATE przez widok go nie zmienia
+        ("INSERT INTO vv (id, v) VALUES (2, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, v", ""),
+    ]);
+    assert_eq!(code(&db, "INSERT INTO vv (id, v) VALUES (1, -1) ON CONFLICT (id) DO UPDATE SET v = -3"), "44000");
+    check(&db, &[("SELECT id, v FROM vt ORDER BY id", "1|35; 2|-5")]);
+
+    // 10. Klucze obce (ON UPDATE CASCADE i naruszenie FK w DO UPDATE)
+    for sql in [
+        "CREATE TABLE parent (id INT PRIMARY KEY, code INT UNIQUE)",
+        "CREATE TABLE child (id INT PRIMARY KEY, pcode INT REFERENCES parent(code) ON UPDATE CASCADE)",
+        "INSERT INTO parent VALUES (1, 100)",
+        "INSERT INTO child VALUES (1, 100)",
+    ] {
+        db.execute(sql, &[]).unwrap();
+    }
+    assert_eq!(db.execute("INSERT INTO parent VALUES (1, 200) ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code", &[]).unwrap(), 1);
+    check(&db, &[("SELECT id, pcode FROM child", "1|200")]);
+    assert_eq!(code(&db, "INSERT INTO child VALUES (1, 999) ON CONFLICT (id) DO UPDATE SET pcode = EXCLUDED.pcode"), "23503");
+
+    db.reopen();
+    db.check_integrity().unwrap();
+}
+
+/// Losowe operacje INSERT / ON CONFLICT DO NOTHING / ON CONFLICT DO UPDATE porównane z modelem BTreeMap.
+#[test]
+fn random_on_conflict_matches_model() {
+    use std::collections::BTreeMap;
+    let mut db = TempDb::new();
+    db.execute("CREATE TABLE m (id INT PRIMARY KEY, u INT UNIQUE, v INT NOT NULL)", &[]).unwrap();
+    let mut model: BTreeMap<i32, (Option<i32>, i32)> = BTreeMap::new();
+    let mut seed = 0x51a7_c0ff_ee01_2345u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    for step in 0..250 {
+        let id = (next() % 20) as i32;
+        let u = if next() % 5 == 0 { None } else { Some((next() % 25) as i32) };
+        let v = (next() % 100) as i32;
+        let u_sql = u.map_or_else(|| "NULL".into(), |x| x.to_string());
+        match next() % 4 {
+            0 => {
+                // ON CONFLICT DO NOTHING (dowolny konflikt)
+                let sql = format!("INSERT INTO m VALUES ({id}, {u_sql}, {v}) ON CONFLICT DO NOTHING");
+                let got = db.execute(&sql, &[]).unwrap();
+                let clash = model.contains_key(&id) || u.is_some_and(|uv| model.values().any(|(mu, _)| *mu == Some(uv)));
+                let want = if clash { 0 } else { model.insert(id, (u, v)); 1 };
+                assert_eq!(got, want, "step {step}: {sql}");
+            }
+            1 => {
+                // ON CONFLICT (id) DO UPDATE SET v = m.v + EXCLUDED.v WHERE EXCLUDED.v >= 25
+                let sql = format!(
+                    "INSERT INTO m VALUES ({id}, {u_sql}, {v}) ON CONFLICT (id) DO UPDATE SET v = m.v + EXCLUDED.v WHERE EXCLUDED.v >= 25"
+                );
+                let res = db.execute(&sql, &[]);
+                if let Some((_, cur_v)) = model.get_mut(&id) {
+                    let want = if v >= 25 { *cur_v += v; 1 } else { 0 };
+                    assert_eq!(res.unwrap(), want, "step {step}: {sql}");
+                } else if u.is_some_and(|uv| model.values().any(|(mu, _)| *mu == Some(uv))) {
+                    assert_eq!(res.unwrap_err().sqlstate(), "23505", "step {step}: {sql}");
+                } else {
+                    model.insert(id, (u, v));
+                    assert_eq!(res.unwrap(), 1, "step {step}: {sql}");
+                }
+            }
+            2 => {
+                // ON CONFLICT (u) DO UPDATE SET v = EXCLUDED.v
+                let sql = format!("INSERT INTO m VALUES ({id}, {u_sql}, {v}) ON CONFLICT (u) DO UPDATE SET v = EXCLUDED.v");
+                let res = db.execute(&sql, &[]);
+                let u_hit = u.and_then(|uv| model.iter().find(|(_, (mu, _))| *mu == Some(uv)).map(|(&k, _)| k));
+                if let Some(hit_id) = u_hit {
+                    model.get_mut(&hit_id).unwrap().1 = v;
+                    assert_eq!(res.unwrap(), 1, "step {step}: {sql}");
+                } else if let std::collections::btree_map::Entry::Vacant(e) = model.entry(id) {
+                    e.insert((u, v));
+                    assert_eq!(res.unwrap(), 1, "step {step}: {sql}");
+                } else {
+                    assert_eq!(res.unwrap_err().sqlstate(), "23505", "step {step}: {sql}");
+                }
+            }
+            _ => {
+                // ON CONFLICT (id) DO UPDATE ze zmianą kolumny u (może wywołać 23505 na u)
+                let sql = format!("INSERT INTO m VALUES ({id}, {u_sql}, {v}) ON CONFLICT (id) DO UPDATE SET u = EXCLUDED.u, v = EXCLUDED.v");
+                let res = db.execute(&sql, &[]);
+                let u_other = u.is_some_and(|uv| model.iter().any(|(&k, (mu, _))| k != id && *mu == Some(uv)));
+                if u_other {
+                    assert_eq!(res.unwrap_err().sqlstate(), "23505", "step {step}: {sql}");
+                } else {
+                    model.insert(id, (u, v));
+                    assert_eq!(res.unwrap(), 1, "step {step}: {sql}");
+                }
+            }
+        }
+        if step % 60 == 59 {
+            db.reopen();
+            db.check_integrity().unwrap();
+        }
+    }
+    let expected: String = model
+        .iter()
+        .map(|(id, (u, v))| format!("{id}|{}|{v}", u.map_or_else(|| "NULL".into(), |x| x.to_string())))
+        .collect::<Vec<_>>()
+        .join("; ");
+    assert_eq!(show(&db, "SELECT id, u, v FROM m ORDER BY id"), expected);
     db.reopen();
     db.check_integrity().unwrap();
 }

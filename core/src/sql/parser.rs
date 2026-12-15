@@ -1472,8 +1472,8 @@ impl<'a> Parser<'a> {
         self.reject(&["overriding"])?;
         if self.starts_query() && !self.is_kw("values") {
             let select = Some(Box::new(self.select()?));
-            self.reject(&["on"])?;
-            return Ok(Insert { table, columns, rows: vec![], select, overriding, returning: self.returning()? });
+            let on_conflict = self.on_conflict()?;
+            return Ok(Insert { table, columns, rows: vec![], select, overriding, on_conflict, returning: self.returning()? });
         }
         let rows = if columns.is_none() && self.eat_kws(&["default", "values"]) {
             vec![Vec::new()]
@@ -1489,19 +1489,70 @@ impl<'a> Parser<'a> {
         if rows.iter().any(|r| r.len() != rows[0].len()) {
             return Err(sql_err("42601", "VALUES lists must all be the same length"));
         }
-        self.reject(&["on", "union", "intersect", "except", "order", "limit", "offset", "fetch"])?;
-        Ok(Insert { table, columns, rows, select: None, overriding, returning: self.returning()? })
+        self.reject(&["union", "intersect", "except", "order", "limit", "offset", "fetch"])?;
+        let on_conflict = self.on_conflict()?;
+        Ok(Insert { table, columns, rows, select: None, overriding, on_conflict, returning: self.returning()? })
+    }
+
+    fn on_conflict(&mut self) -> Result<Option<OnConflict>> {
+        if !self.eat_kw("on") {
+            return Ok(None);
+        }
+        let pos = self.pos();
+        self.expect_kw("conflict")?;
+        let target = if self.eat_op("(") {
+            let parts = self.comma_list(|p| {
+                let part = p.index_part()?;
+                p.reject(&["collate"])?;
+                let named = match p.peek() {
+                    Tok::Word(w) => !RESERVED.contains(&w.as_str()),
+                    Tok::Quoted(_) => true,
+                    _ => false,
+                };
+                if named {
+                    return Err(p.unsupported("operator classes in ON CONFLICT"));
+                }
+                Ok(part)
+            })?;
+            self.expect_op(")")?;
+            let predicate = match self.eat_kw("where") {
+                true => Some(self.without_subqueries("index predicate", Self::expr)?),
+                false => None,
+            };
+            Some(ConflictTarget::Columns { parts, predicate })
+        } else if self.eat_kw("on") {
+            self.expect_kw("constraint")?;
+            Some(ConflictTarget::Constraint(self.name()?))
+        } else {
+            None
+        };
+        self.expect_kw("do")?;
+        let action = if self.eat_kw("nothing") {
+            ConflictAction::Nothing
+        } else if self.eat_kw("update") {
+            if target.is_none() {
+                return Err(sql_err_at(
+                    "42601",
+                    "ON CONFLICT DO UPDATE requires inference specification or constraint name",
+                    pos,
+                ));
+            }
+            self.expect_kw("set")?;
+            let set = self.assignments()?;
+            let filter = self.where_clause()?;
+            ConflictAction::Update { set, filter }
+        } else {
+            return Err(sql_err_at("42601", "expected NOTHING or UPDATE after DO", self.pos()));
+        };
+        Ok(Some(OnConflict { target, action, pos }))
     }
 
     fn expr_or_default(&mut self) -> Result<Option<Expr>> {
         if self.eat_kw("default") { Ok(None) } else { self.expr().map(Some) }
     }
 
-    fn update(&mut self) -> Result<Update> {
-        self.advance();
-        let table = self.table_ref()?;
-        self.expect_kw("set")?;
-        let set = self.comma_list(|p| {
+    fn assignments(&mut self) -> Result<Vec<Assignment>> {
+        self.comma_list(|p| {
             if p.is_op("(") {
                 return Err(p.unsupported("a multi-column assignment"));
             }
@@ -1518,7 +1569,14 @@ impl<'a> Parser<'a> {
                 return Err(sql_err_at("42601", "cannot set an array element to DEFAULT", name.pos));
             }
             Ok((name, subs, value))
-        })?;
+        })
+    }
+
+    fn update(&mut self) -> Result<Update> {
+        self.advance();
+        let table = self.table_ref()?;
+        self.expect_kw("set")?;
+        let set = self.assignments()?;
         let from = if self.eat_kw("from") { Some(self.parse_from()?) } else { None };
         let filter = self.where_clause()?;
         Ok(Update { table, set, from, filter, returning: self.returning()? })

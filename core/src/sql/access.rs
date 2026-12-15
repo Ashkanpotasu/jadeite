@@ -378,6 +378,20 @@ fn is_part(part: &Part, e: &Bound) -> bool {
     }
 }
 
+/// Czy wyrażenie odpowiada części klucza indeksu (dla dopasowania w `ON CONFLICT`).
+pub(super) fn matches_part(part: &Part, e: &Bound) -> bool {
+    is_part(part, e)
+}
+
+/// Czy warunek `filter` gwarantuje warunek indeksu (dla dopasowania w `ON CONFLICT (...) WHERE ...`).
+pub(super) fn predicate_matches(ix: &Index, filter: Option<&Bound>) -> bool {
+    let Some(_) = &ix.predicate else { return true };
+    let Some(f) = filter else { return false };
+    let mut parts = Vec::new();
+    conjuncts(f, &mut parts);
+    usable(ix, &parts)
+}
+
 /// Czy indeksu można użyć przy tym warunku: zwykły zawsze, częściowy – gdy warunek zapytania
 /// gwarantuje warunek indeksu (wiersze spoza niego nie mają wpisów).
 fn usable(ix: &Index, parts: &[&Bound]) -> bool {

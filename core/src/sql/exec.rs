@@ -2,14 +2,16 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::ops::Index;
 use std::sync::{Arc, Mutex};
 
 use super::Shared;
+use super::access;
 use super::arrayfn::{self, Part};
 use super::ast::*;
 use super::catalog::{self, Sequence, Table, View};
-use super::codec::{Entries, encode_row, index_entries, part_values, row_key};
+use super::codec::{Entries, decode_row, encode_row, index_entries, index_entry, index_target, part_values, row_key};
 use super::ddl::{self, join_names};
 use super::matview;
 use super::expr::{Binder, Bound, Lookup, Merged, ScopeTable, Session, Subqueries, Ty, assign, eval, eval_bool};
@@ -231,6 +233,30 @@ fn remap_target(target: &Target, e: &mut Bound, width: usize) {
     e.map_columns(0, &mut |c| {
         if c >= width {
             return Bound::Column(c - width + ext);
+        }
+        let mut one = Bound::Column(c);
+        if let Some(v) = &target.view {
+            v.remap(&mut one);
+        }
+        one
+    });
+}
+
+/// Jak [`remap_target`], ale dla `ON CONFLICT DO UPDATE`: obie połówki (`0..width` = istniejący wiersz celu,
+/// `width..2*width` = `EXCLUDED`) są mapowane przez `target` i ułożone obok siebie (`0..ext` i `ext..2*ext`).
+fn remap_conflict(target: &Target, e: &mut Bound, width: usize) {
+    let ext = target.extended_width();
+    if target.view.is_none() && width == ext {
+        return;
+    }
+    e.map_columns(0, &mut |c| {
+        if c >= width {
+            let mut one = Bound::Column(c - width);
+            if let Some(v) = &target.view {
+                v.remap(&mut one);
+            }
+            one.map_columns(0, &mut |k| Bound::Column(k + ext));
+            return one;
         }
         let mut one = Bound::Column(c);
         if let Some(v) = &target.view {
@@ -629,6 +655,251 @@ impl Returning {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Arbiter {
+    PrimaryKey,
+    Index(usize),
+}
+
+struct BoundConflict {
+    arbiters: Vec<Arbiter>,
+    action: BoundConflictAction,
+}
+
+enum BoundConflictAction {
+    Nothing,
+    Update {
+        set: Vec<(usize, Bound)>,
+        filter: Option<Bound>,
+        view_base: Option<Bound>,
+        view_rest: Option<Bound>,
+    },
+}
+
+/// Wiąże klauzulę `ON CONFLICT`: wyznacza pasujące indeksy/ograniczenia (arbitrów) oraz akcję DO NOTHING / DO UPDATE.
+fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Result<BoundConflict> {
+    let t = &target.table;
+    let shape = target.shape();
+    let width = shape.columns.len();
+    let single = scope(vis, shape);
+    let tb = Binder { tables: &single, ..*b };
+    let arbiters = match &oc.target {
+        None => {
+            let mut out = Vec::new();
+            if !t.primary_key.is_empty() {
+                out.push(Arbiter::PrimaryKey);
+            }
+            for (i, ix) in t.indexes.iter().enumerate() {
+                if ix.unique && ix.is_btree() {
+                    out.push(Arbiter::Index(i));
+                }
+            }
+            out
+        }
+        Some(ConflictTarget::Constraint(name)) => {
+            if !t.primary_key.is_empty() && t.pk_name == name.text {
+                vec![Arbiter::PrimaryKey]
+            } else if let Some(i) = t.indexes.iter().position(|ix| ix.unique && ix.constraint && ix.name == name.text) {
+                vec![Arbiter::Index(i)]
+            } else {
+                return Err(sql_err_at(
+                    "42704",
+                    format!("constraint \"{}\" for table \"{}\" does not exist", name.text, t.name),
+                    name.pos,
+                ));
+            }
+        }
+        Some(ConflictTarget::Columns { parts, predicate }) => {
+            let mut bound_parts = Vec::with_capacity(parts.len());
+            for p in parts {
+                let mut e = match p {
+                    IndexPart::Column(n) => {
+                        let shown = target_column(shape, n)?;
+                        Bound::Column(shown)
+                    }
+                    IndexPart::Expr { expr, .. } => tb.output(expr)?.0,
+                };
+                target.remap(&mut e);
+                bound_parts.push(e);
+            }
+            let bound_pred = predicate
+                .as_ref()
+                .map(|p| {
+                    let mut e = tb.boolean(p, "WHERE")?;
+                    target.remap(&mut e);
+                    Ok::<_, Error>(e)
+                })
+                .transpose()?;
+            let mut out = Vec::new();
+            if !t.primary_key.is_empty()
+                && t.primary_key.iter().all(|&c| bound_parts.iter().any(|e| matches!(e, Bound::Column(x) if *x == c)))
+                && bound_parts.iter().all(|e| matches!(e, Bound::Column(x) if t.primary_key.contains(x)))
+            {
+                out.push(Arbiter::PrimaryKey);
+            }
+            for (i, ix) in t.indexes.iter().enumerate() {
+                if !ix.unique || !ix.is_btree() {
+                    continue;
+                }
+                if !access::predicate_matches(ix, bound_pred.as_ref()) {
+                    continue;
+                }
+                if ix.parts.iter().all(|p| bound_parts.iter().any(|e| access::matches_part(p, e)))
+                    && bound_parts.iter().all(|e| ix.parts.iter().any(|p| access::matches_part(p, e)))
+                {
+                    out.push(Arbiter::Index(i));
+                }
+            }
+            if out.is_empty() {
+                return Err(sql_err_at(
+                    "42P10",
+                    "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+                    oc.pos,
+                ));
+            }
+            out
+        }
+    };
+    let action = match &oc.action {
+        ConflictAction::Nothing => BoundConflictAction::Nothing,
+        ConflictAction::Update { set: raw_set, filter: raw_filter } => {
+            let tables = [
+                ScopeTable { visible: vis, table: shape, offset: 0 },
+                ScopeTable { visible: "excluded", table: shape, offset: width },
+            ];
+            let ub = Binder { tables: &tables, ..*b };
+            let mut set: Vec<(usize, Bound, bool)> = Vec::with_capacity(raw_set.len());
+            for (n, subs, e) in raw_set {
+                let shown = target_column(shape, n)?;
+                let c = target.column(shown, view::Op::Update)?;
+                let ty = t.columns[c].ty;
+                let earlier = set.iter().position(|s| s.0 == c);
+                if let Some(i) = earlier
+                    && (subs.is_empty() || !set[i].2)
+                {
+                    return Err(sql_err_at(
+                        "42601",
+                        format!("multiple assignments to same column \"{}\"", t.columns[c].name),
+                        n.pos,
+                    ));
+                }
+                let e = match e {
+                    Some(_) if t.columns[c].identity == Some(Identity::Always) => {
+                        return Err(sql_err_at("428C9", format!("column \"{}\" can only be updated to DEFAULT", n.text), n.pos));
+                    }
+                    Some(e) if !subs.is_empty() => {
+                        let name = &shape.columns[shown].name;
+                        let Some(elem) = ty.element() else {
+                            let msg = format!("cannot subscript type {} because it does not support subscripting", ty.base_name());
+                            return Err(sql_err_at("42804", msg, n.pos));
+                        };
+                        let (parts, mut bounds) = ub.subscripts(subs, true)?;
+                        let slice = parts.iter().any(|p| matches!(p, Part::Slice { .. }));
+                        let mut value = ub.assign(e, name, if slice { ty } else { elem })?;
+                        let old = match earlier {
+                            Some(i) => set.remove(i).1,
+                            None => Bound::Column(c),
+                        };
+                        bounds.iter_mut().for_each(|e| remap_conflict(target, e, width));
+                        remap_conflict(target, &mut value, width);
+                        arrayfn::assign(old, parts, bounds, value, ty).0
+                    }
+                    Some(e) => {
+                        let mut e = ub.assign(e, &shape.columns[shown].name, ty)?;
+                        remap_conflict(target, &mut e, width);
+                        e
+                    }
+                    None => default_expr(b, t, c)?,
+                };
+                set.push((c, e, !subs.is_empty()));
+            }
+            let set: Vec<(usize, Bound)> = set.into_iter().map(|(c, e, _)| (c, e)).collect();
+            let filter = raw_filter
+                .as_ref()
+                .map(|f| {
+                    let mut e = ub.boolean(f, "WHERE")?;
+                    remap_conflict(target, &mut e, width);
+                    Ok::<_, Error>(e)
+                })
+                .transpose()?;
+            let (view_base, view_rest) = target.filters(None);
+            BoundConflictAction::Update { set, filter, view_base, view_rest }
+        }
+    };
+    Ok(BoundConflict { arbiters, action })
+}
+
+/// Szuka istniejącego wiersza kolidującego z jednym z arbitrów `ON CONFLICT`.
+fn find_conflict(
+    w: &mut WriteView,
+    t: &Table,
+    arbiters: &[Arbiter],
+    key: &[u8],
+    row: &[Value],
+) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
+    for &arb in arbiters {
+        match arb {
+            Arbiter::PrimaryKey => {
+                if let Some(bytes) = BTree::new(&mut *w, t.tree()).get(key)? {
+                    return Ok(Some((key.to_vec(), decode_row(t, key, &bytes)?)));
+                }
+            }
+            Arbiter::Index(i) => {
+                let ix = &t.indexes[i];
+                let Some((idx_key, _)) = index_entry(ix, row, key)? else { continue };
+                // klucz indeksu UNIQUE z jakimkolwiek NULL-em zawiera row_key i nigdy nie koliduje
+                let has_null = if ix.columns.is_empty() {
+                    part_values(ix, row)?.iter().any(|v| v.is_null())
+                } else {
+                    ix.columns.iter().any(|&c| row[c].is_null())
+                };
+                if has_null {
+                    continue;
+                }
+                if idx_key.len() > MAX_KEY_SIZE {
+                    let msg = format!("index row size {} exceeds maximum {MAX_KEY_SIZE} for index \"{}\"", idx_key.len(), ix.name);
+                    return Err(sql_err("54000", msg));
+                }
+                if let Some(val) = BTree::new(&mut *w, Root::Fixed(ix.root)).get(&idx_key)? {
+                    let existing_key = index_target(t, ix, &idx_key, &val)?.to_vec();
+                    let bytes = BTree::new(&mut *w, t.tree())
+                        .get(&existing_key)?
+                        .ok_or_else(|| Error::Corruption(format!("index \"{}\" points to a missing row", ix.name)))?;
+                    return Ok(Some((existing_key.clone(), decode_row(t, &existing_key, &bytes)?)));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Aktualizuje pojedynczy kolidujący wiersz w `ON CONFLICT DO UPDATE` (wraz z indeksami). Zwraca nowy klucz wiersza.
+fn update_one_row(
+    w: &mut WriteView,
+    t: &Table,
+    checks: &[Bound],
+    key: &[u8],
+    old: &[Value],
+    new: &[Value],
+) -> Result<Vec<u8>> {
+    check_row(t, checks, new)?;
+    let new_key = if t.primary_key.is_empty() { key.to_vec() } else { checked_key(t, new)? };
+    if new_key != key {
+        BTree::new(&mut *w, t.tree()).delete(key)?;
+        t.indexes.iter().try_for_each(|ix| remove_index_entry(w, ix, key, old))?;
+        insert_row(w, t, &new_key, new)?;
+        return Ok(new_key);
+    }
+    BTree::new(&mut *w, t.tree()).insert(key, &encode_row(t, new))?;
+    for ix in &t.indexes {
+        if index_entries(ix, old, key)? != index_entries(ix, new, key)? {
+            remove_index_entry(w, ix, key, old)?;
+            add_index_entry(w, t, ix, key, new)?;
+        }
+    }
+    Ok(new_key)
+}
+
 fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
     let relation = env.relation(w, &ins.table.name)?;
     let session = Session::new(w, &env.shared.objects, env.private, true);
@@ -714,6 +985,11 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
         .filter(|c| !targets.contains(c))
         .map(|c| Ok((c, default_expr(&b, &t, c)?)))
         .collect::<Result<_>>()?;
+    let conflict = ins
+        .on_conflict
+        .as_ref()
+        .map(|oc| bind_conflict(&b, &target, visible(&ins.table), oc))
+        .transpose()?;
     let mut returning = Returning::new(&b, &target, visible(&ins.table), &ins.returning)?;
     let used = session.into_used();
     let checks = bind_checks(&t, env)?;
@@ -732,10 +1008,14 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
         }
     }
 
-    let count = rows.len() as u64;
+    let mut count = 0u64;
     let mut next_id = if t.primary_key.is_empty() { next_row_id(&mut BTree::new(&mut *w, t.tree()))? } else { 0 };
     let mut row = vec![Value::Null; t.columns.len()];
-    let mut written = Vec::new(); // tylko dla kluczy obcych
+    // (stary wiersz dla DO UPDATE, nowy wiersz) – do weryfikacji kluczy obcych po całej instrukcji
+    let mut written: Vec<(Option<Vec<Value>>, Vec<Value>)> = Vec::new();
+    let track_affected = matches!(conflict, Some(BoundConflict { action: BoundConflictAction::Update { .. }, .. }));
+    let mut affected: HashSet<Vec<u8>> = HashSet::new();
+    let need_fk = !t.foreign.is_empty() || track_affected;
     for exprs in rows {
         for (&c, e) in targets.iter().zip(exprs) {
             row[c] = match e {
@@ -753,7 +1033,81 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
         } else {
             checked_key(&t, &row)?
         };
+        if let Some(oc) = &conflict
+            && let Some((existing_key, existing_row)) = find_conflict(w, &t, &oc.arbiters, &key, &row)?
+        {
+            match &oc.action {
+                BoundConflictAction::Nothing => continue,
+                BoundConflictAction::Update { set, filter, view_base, view_rest } => {
+                    if affected.contains(&existing_key) {
+                        return Err(sql_err("21000", "ON CONFLICT DO UPDATE command cannot affect row a second time")
+                            .with_hint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values."));
+                    }
+                    // warunek widoku (jeśli wstawiamy przez widok z WHERE) + warunek DO UPDATE WHERE
+                    let (matches, new_row) = {
+                        let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                        let view_ok = match view_base {
+                            Some(f) => eval_bool(f, &existing_row, Some(&cx))? == Some(true),
+                            None => true,
+                        };
+                        if !view_ok {
+                            (false, Vec::new())
+                        } else {
+                            let existing_ext = target.extend(&existing_row, Some(&cx))?;
+                            let view_rest_ok = match view_rest {
+                                Some(f) => eval_bool(f, &existing_ext, Some(&cx))? == Some(true),
+                                None => true,
+                            };
+                            if !view_rest_ok {
+                                (false, Vec::new())
+                            } else {
+                                let proposed_ext = target.extend(&row, Some(&cx))?;
+                                let mut combined = Vec::with_capacity(existing_ext.len() + proposed_ext.len());
+                                combined.extend_from_slice(&existing_ext);
+                                combined.extend_from_slice(&proposed_ext);
+                                let cond_ok = match filter {
+                                    Some(f) => eval_bool(f, &combined, Some(&cx))? == Some(true),
+                                    None => true,
+                                };
+                                if !cond_ok {
+                                    (false, Vec::new())
+                                } else {
+                                    let mut new = existing_row.clone();
+                                    for (c, e) in set {
+                                        new[*c] = eval(e, &combined, Some(&cx))?.into_owned();
+                                    }
+                                    (true, new)
+                                }
+                            }
+                        }
+                    };
+                    if !matches {
+                        continue;
+                    }
+                    let new_key = update_one_row(w, &t, &checks, &existing_key, &existing_row, &new_row)?;
+                    affected.remove(&existing_key);
+                    affected.insert(new_key);
+                    match &target.view {
+                        None => returning.add(&new_row)?,
+                        Some(v) => {
+                            let cx = Cx::new(Source::Borrowed(w));
+                            let extended = v.extend(&new_row, Some(&cx))?;
+                            v.check(&extended, &new_row, Some(&cx))?;
+                            returning.add(&extended)?;
+                        }
+                    }
+                    count += 1;
+                    if need_fk {
+                        written.push((Some(existing_row), new_row));
+                    }
+                    continue;
+                }
+            }
+        }
         insert_row(w, &t, &key, &row)?;
+        if track_affected {
+            affected.insert(key);
+        }
         match &target.view {
             None => returning.add(&row)?,
             Some(v) => {
@@ -764,13 +1118,25 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
                 returning.add(&extended)?;
             }
         }
-        if !t.foreign.is_empty() {
-            written.push(row.clone());
+        count += 1;
+        if need_fk {
+            written.push((None, row.clone()));
         }
     }
     if !written.is_empty() {
         let mut effects = Effects::default();
-        effects.written(&t, written.iter().map(|r| (None, r.as_slice())));
+        if !t.foreign.is_empty() {
+            effects.written(&t, written.iter().map(|(old, new)| (old.as_deref(), new.as_slice())));
+        }
+        if track_affected {
+            let updated: Vec<_> = written
+                .iter()
+                .filter_map(|(old, new)| old.as_deref().map(|o| (o, Some(new.as_slice()))))
+                .collect();
+            if !updated.is_empty() {
+                effects.removed(w, env, &t, updated.into_iter())?;
+            }
+        }
         effects.settle(w, env)?;
     }
     returning.finish(w, &used, count)

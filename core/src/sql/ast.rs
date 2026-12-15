@@ -383,14 +383,42 @@ pub struct Insert {
     pub select: Option<Box<Select>>,
     /// `OVERRIDING SYSTEM VALUE`
     pub overriding: bool,
+    pub on_conflict: Option<OnConflict>,
     pub returning: Vec<SelectItem>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnConflict {
+    pub target: Option<ConflictTarget>,
+    pub action: ConflictAction,
+    pub pos: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConflictTarget {
+    /// `ON CONFLICT (col, (expr), ...) [WHERE pred]`
+    Columns { parts: Vec<IndexPart>, predicate: Option<Expr> },
+    /// `ON CONFLICT ON CONSTRAINT name`
+    Constraint(Name),
+}
+
+/// Pojedyncze przypisanie w `SET`: kolumna, opcjonalne indeksy tablicy i wartość (`None` = `DEFAULT`).
+pub type Assignment = (Name, Vec<Subscript>, Option<Expr>);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConflictAction {
+    Nothing,
+    Update {
+        set: Vec<Assignment>,
+        filter: Option<Expr>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Update {
     pub table: TableRef,
     /// Kolumna, indeksy (`SET a[2] = ...`) i wartość; `None` = `DEFAULT`.
-    pub set: Vec<(Name, Vec<Subscript>, Option<Expr>)>,
+    pub set: Vec<Assignment>,
     /// `UPDATE ... FROM` – dodatkowe źródła złączone z celem (każdy wiersz celu zmienia się co najwyżej raz).
     pub from: Option<From>,
     pub filter: Option<Expr>,

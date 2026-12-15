@@ -19,16 +19,15 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść. Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan: brak przerwanej pracy. **Wersja 0.5.0 opublikowana w Maven Central 15 grudnia 2026** (tag `v0.5.0`, commit `9fc4c7c`:
-utwardzenie serwera, `UPDATE ... FROM` / `DELETE ... USING`, `to_char`/`to_date`/`to_timestamp`/`format`, `LATERAL`,
-indeksy `DESC`/`NULLS`/`INCLUDE`, własny silnik regex ARE + `SIMILAR TO`, `jsonpath`, formaty 20–21, protokół 13,
-optymalizacje odczytów/skanów/zapisów 17a–17c + pełny audyt z poprawkami). Dokumentacja po wydaniu zaktualizowana,
-w repozytorium wersje robocze `0.6.0-SNAPSHOT` (Maven) / `0.6.0` (Cargo) – **czeka na commit właściciela** (opis w czacie).
-Wstępny kierunek **0.6.0** (zatwierdzony przez właściciela, otwarty na dopisanie kolejnych punktów — punkt 16 niżej):
-(1) dalsze luki SQL (`INSERT ... ON CONFLICT` / `MERGE`, `WITH` ze zmianą danych, `NATURAL JOIN`, ramki okien `RANGE`/`GROUPS`,
-matematyka `numeric`, `to_char(interval, ...)`, metody datetime w `jsonpath`), (2) JDBC i serwer (`Statement.setQueryTimeout` +
-`Statement.cancel()` lokalnie i po TCP, `ParameterMetaData`, `getBlob`/`getClob`, zamykanie `mem:` z `keepAlive=true`),
-(3) jakość i widoczność (dodatkowe sondy CI dla regex — lista w punkcie 16, benchmark porównawczy z H2 i SQLite na stronę).
+Stan: brak przerwanej pracy. **Wersja 0.5.0 opublikowana w Maven Central 15 grudnia 2026** (tag `v0.5.0`, commit `9fc4c7c`).
+Wersje robocze `0.6.0-SNAPSHOT` / `0.6.0` zacommitowane (`1fdca78`).
+**Krok 18a (`INSERT ... ON CONFLICT`) gotowy** – **czeka na commit właściciela** (opis w czacie): `ON CONFLICT DO NOTHING`
+(z lub bez targetu), `ON CONFLICT (col | (expr), ...) [WHERE pred]`, `ON CONFLICT ON CONSTRAINT name`,
+`DO UPDATE SET ... [WHERE cond]` z `EXCLUDED.*`, aliasami (`INSERT INTO t AS x`), indeksami częściowymi/wyrażeniowymi,
+przypisaniami tablicowymi, `DEFAULT`, podzapytaniami, `RETURNING`, widokami (`WHERE` + `CHECK OPTION`), kluczami obcymi
+i błędami jak w PG (`42P10`, `42704`, `21000`, `42702`, `42601`, `23502`/`23514`).
+Następne w **0.6.0** (punkt 16 niżej): `MERGE`, `WITH` ze zmianą danych, `NATURAL JOIN`, ramki `RANGE`/`GROUPS`, matematyka
+`numeric`, `to_char(interval)`, metody datetime w `jsonpath`; potem JDBC/serwer i benchmark porównawczy / sondy CI.
 
 ## Cel
 
@@ -467,10 +466,11 @@ czas i awarie – jak TigerBeetle).
    **Wydanie 0.5.0 opublikowane w Maven Central 15 grudnia 2026** (po pełnym audycie wszystkich 17 commitów `v0.4.0..3c3ea78`
    i poprawkach w `9fc4c7c`; tag `v0.5.0`; wersje robocze podbite do `0.6.0-SNAPSHOT` / `0.6.0`).
 16. **Wersja 0.6.0** (kierunek zatwierdzony 15 grudnia 2026, otwarty na dopisanie kolejnych punktów w trakcie):
-    - **Dalsze luki SQL (PostgreSQL):** `INSERT ... ON CONFLICT` (upsert) / `MERGE`, `WITH` ze zmianą danych
-      (`WITH d AS (DELETE/UPDATE/INSERT ... RETURNING *)`), `NATURAL JOIN`, ramki okien `RANGE`/`GROUPS`,
-      matematyka `numeric` (`sqrt`/`exp`/`ln`/`log`/`power`), `to_char(interval, ...)`, metody datetime w `jsonpath`
-      (i opcjonalnie `.**{n}`).
+    - **Dalsze luki SQL (PostgreSQL):**
+      - ✅ **18a** `INSERT ... ON CONFLICT` (15 grudnia 2026): `DO NOTHING` / `DO UPDATE SET ... [WHERE ...]`, target kolumnowy/wyrażeniowy z `WHERE` (indeksy częściowe przez `access::predicate_matches`), `ON CONSTRAINT`, `EXCLUDED`, `21000`, `42P10`, `42704`, `RETURNING`, widoki i klucze obce; testy `insert_on_conflict_like_postgres` + `random_on_conflict_matches_model`.
+      - kolejne: `MERGE`, `WITH` ze zmianą danych (`WITH d AS (DELETE/UPDATE/INSERT ... RETURNING *)`), `NATURAL JOIN`,
+        ramki okien `RANGE`/`GROUPS`, matematyka `numeric` (`sqrt`/`exp`/`ln`/`log`/`power`), `to_char(interval, ...)`,
+        metody datetime w `jsonpath` (i opcjonalnie `.**{n}`).
     - **JDBC i serwer:** `Statement.setQueryTimeout` + `Statement.cancel()` (lokalnie i po TCP), `ParameterMetaData`,
       `getBlob`/`getClob`, zamykanie baz `mem:` z `keepAlive=true`.
     - **Jakość i widoczność:** benchmark porównawczy z H2 i SQLite na stronę; dodatkowe sondy zgodności CI dla regex

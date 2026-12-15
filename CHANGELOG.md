@@ -6,6 +6,18 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
+## [0.6.0] – unreleased
+
+### Added
+
+- **`INSERT ... ON CONFLICT` (upsert)** with PostgreSQL semantics:
+    - `ON CONFLICT DO NOTHING` (with or without a conflict target), `ON CONFLICT (column | (expression), ...) [WHERE predicate]`,
+      and `ON CONFLICT ON CONSTRAINT name` (matching primary key and `UNIQUE` constraints, rejecting plain unique indexes with `42704`).
+    - `DO UPDATE SET ... [WHERE condition]` with `EXCLUDED.*`, table aliases (`INSERT INTO t AS x`), array element assignments,
+      `DEFAULT`, subqueries, `RETURNING`, updatable views (including `WHERE` and `WITH CHECK OPTION`), and foreign-key cascades/checks.
+    - Matches PostgreSQL error codes: `42P10` (no matching unique constraint), `21000` (cannot affect row a second time in the same command),
+      `42702` (ambiguous column reference between target and `EXCLUDED`), `42601` (`DO UPDATE` without target), `23502`/`23514` checked before conflict detection.
+
 ## [0.5.0] – 2026-12-15
 
 Focus: server hardening, SQL gaps, performance (in that order).
@@ -364,6 +376,7 @@ First public release.
   Flyway 12+ and Liquibase 5+ plugins, all inside the driver JAR.
 - **Tested** with a Spring Boot application using Hibernate with Flyway, and the same application with Liquibase.
 
+[0.6.0]: https://github.com/Ashkanpotasu/jadeite/compare/v0.5.0...main
 [0.5.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.5.0
 [0.4.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.3.0
