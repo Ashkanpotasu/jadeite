@@ -30,7 +30,9 @@ przez `range_frame` + `shift_value`/`range_search` na `expr::exact_math`); RANGE
 offset RANGE rzutowany do typu kolumny ORDER BY (numeric/interval/data), wymaga dokładnie 1 kolumny ORDER BY (42P20),
 ujemny offset 22013; NULL zostaje w grupie równych. Testy `window_frames_range_groups`, `window_frames_range_datetime_null`
 (Rust) + `windowFramesRangeGroups` (JDBC); sondy CI `data/postgres/window.sql`. Istniejące testy `window_functions`/`error_codes`
-zaktualizowane (RANGE z offsetem i GROUPS były „niewspierane").
+zaktualizowane (RANGE z offsetem i GROUPS były „niewspierane"). **Pętla CI domknięta 15 grudnia 2026**: `window.expected`
+z artefaktu właściciela pasuje 1:1 do implementacji (1304/1304 sond); przyczyną błędu CI był `window.sql` zacommitowany
+bez `.expected` (job `postgres` robi `git diff --exit-code` na `data/postgres` i nowy plik bez wyników traktuje jako różnicę).
 `NATURAL [INNER|LEFT [OUTER]|RIGHT [OUTER]|FULL [OUTER]] JOIN` – wspólne kolumny obu stron wyznaczane w planerze
 (`plan::natural_columns`), scalone jak `USING` (wspólne najpierw w `SELECT *`); brak wspólnych = CROSS; `ON`/`USING`
 przy `NATURAL` → 42601, dwuznaczna wspólna kolumna → 42702. AST `JoinOn::Natural`, parser `joined()`, planer `node()`
