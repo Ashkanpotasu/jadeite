@@ -134,7 +134,7 @@ fn crash_at_every_write(sync: SyncMode, password: Option<&str>) {
     let mut full = History::default();
     workload(&disk, &open, &mut full).unwrap();
     let total = disk.ops();
-    assert!(total > 100, "scenario too small: {total} writes");
+    assert!(total > 60, "scenario too small: {total} writes");
     eprintln!("{sync:?}: {total} crash points");
     let reopened = open(&disk).unwrap();
     assert_eq!(contents(&reopened), *full.committed.last().unwrap());
@@ -307,5 +307,105 @@ fn sql_statements_are_atomic_at_every_crash_point() {
         assert!(expected[last..].iter().take(2).any(|s| *s == state), "crash point {n}: statement applied partially");
         db.execute("CREATE TABLE after_crash (id INT)", &[]).unwrap();
         db.check_integrity().unwrap();
+    }
+}
+
+/// Duża transakcja zapisująca >256 nowych stron wprost do pliku bazy (17c) musi być atomowa
+/// przy awarii w dowolnym punkcie zapisu (zwykła, `Normal`, zaszyfrowana) i nie psuć aktywnego snapshotu.
+#[test]
+fn direct_write_is_atomic_at_every_crash_point() {
+    for (sync, password) in [
+        (SyncMode::Full, None),
+        (SyncMode::Normal, None),
+        (SyncMode::Full, Some("tajne")),
+    ] {
+        let open = |disk: &SimDisk| {
+            let password = password.map(Into::into);
+            Db::open_storage(disk.file(0), disk.file(1), Options { cache_pages: 512, sync, password, ..Default::default() })
+        };
+        let run = |disk: &SimDisk, h: &mut History| -> crate::Result<()> {
+            let db = open(disk)?;
+            let mut model = Model::new();
+            // 1. Mała transakcja początkowa (istniejące strony przed bezpośrednim zapisem)
+            let mut next = model.clone();
+            let mut tx = db.begin()?;
+            for i in 0u32..20 {
+                let (k, v) = (format!("old-{i:02}").into_bytes(), vec![i as u8; 100]);
+                tx.put(&k, &v)?;
+                next.insert(k, v);
+            }
+            h.in_flight = Some(next.clone());
+            tx.commit()?;
+            h.in_flight = None;
+            h.committed.push(next.clone());
+            model = next;
+
+            // Aktywny czytelnik sprzed dużej transakcji nie może zobaczyć jej nowych stron
+            let reader = db.read();
+            let seen = model.clone();
+
+            // 2. Duża transakcja: ~320 nowych stron (> DIRECT_WRITE_MIN = 256) + zmiana starego klucza
+            let mut next = model.clone();
+            let mut tx = db.begin()?;
+            tx.put(b"old-00", b"updated")?;
+            next.insert(b"old-00".to_vec(), b"updated".to_vec());
+            for i in 0u32..320 {
+                let (k, v) = (format!("big-{i:04}").into_bytes(), vec![(i & 0xff) as u8; 3_000]);
+                tx.put(&k, &v)?;
+                next.insert(k, v);
+            }
+            h.in_flight = Some(next.clone());
+            tx.commit()?;
+            h.in_flight = None;
+            h.committed.push(next.clone());
+            model = next;
+
+            // Czytelnik wciąż widzi stary stan, a nowy odczyt widzi wszystkie nowe klucze
+            assert_eq!(reader.iter().map(|r| r.unwrap()).collect::<Model>(), seen);
+            drop(reader);
+
+            // 3. Modyfikacja części świeżo zapisanych stron przed checkpointem, potem checkpoint
+            let mut next = model.clone();
+            let mut tx = db.begin()?;
+            for i in (0u32..40).step_by(2) {
+                let k = format!("big-{i:04}").into_bytes();
+                tx.delete(&k)?;
+                next.remove(&k);
+            }
+            h.in_flight = Some(next.clone());
+            tx.commit()?;
+            h.in_flight = None;
+            h.committed.push(next.clone());
+            db.close()
+        };
+
+        let disk = SimDisk::new(2);
+        let mut full = History::default();
+        run(&disk, &mut full).unwrap();
+        let total = disk.ops();
+        assert!(total >= 15, "scenario too small: {total} writes");
+
+        for n in 1..=total {
+            let disk = SimDisk::new(2);
+            let mut h = History { committed: vec![Model::new()], in_flight: None };
+            disk.crash_after(n);
+            assert!(run(&disk, &mut h).is_err(), "crash point {n} not reached");
+            disk.crash(n * 7 + 1);
+            if n % 3 == 0 {
+                disk.crash_after(1 + n % 5);
+                let _ = open(&disk);
+                disk.crash(n * 31 + 3);
+            }
+            let db = open(&disk).unwrap_or_else(|e| panic!("{sync:?} crash {n}: reopen: {e}"));
+            db.check_integrity().unwrap_or_else(|e| panic!("{sync:?} crash {n}: integrity: {e}"));
+            let state = contents(&db);
+            let ok = match sync {
+                SyncMode::Full => Some(&state) == h.committed.last() || Some(&state) == h.in_flight.as_ref(),
+                SyncMode::Normal => h.committed.contains(&state) || Some(&state) == h.in_flight.as_ref(),
+            };
+            assert!(ok, "{sync:?} crash {n}: inconsistent recovered state ({} keys)", state.len());
+            db.put(b"after-direct-crash", b"ok").unwrap();
+            db.close().unwrap();
+        }
     }
 }

@@ -47,7 +47,7 @@ w cudzysłowach (`$."a"`, `$"x"`), filtr `?(...)` bez spacji, arytmetyka/unary w
 są dozwolone jako klucze; `$1` to zmienna. Kody: składnia **42601** (puste wejście 22P02), brak zmiennej **42704**
 twardo (nietłumiony przy `silent`). Sondy w `data/postgres/jsonpath.sql` (SRF `jsonb_path_query` pominięty, bo
 w Jadeite SRF tylko w FROM). Niezrobione: `.**{n}` (poziomy) i metody datetime (`.datetime()`, `.date()`, ...).
-Następny krok: **17c** (wydajność: checkpoint przyrostowy / większy próg dla dużych transakcji). **Krok 17a zacommitowany (`3da8ea5`), krok 17b gotowy** (pierwsza wersja `3cf3628` + poprawka podwójnej kopii w `BTree::get`, testy i dokumentacja – czekają na commit właściciela): `Scan` bez dekodowania węzłów wewnętrznych i całych liści (`int_child_at`, `leaf_partition_point`, `leaf_cell_at` z kontrolą `MAX_DEPTH`), `Scan::next_entry`, `BTree::get_with`, bezalokacyjne `BTree::last_key`, `Cursor::next_with`, `index_target` jako wycinek z buforem stosowym `SmallKey` i bezkopiowy skan w `gin::fetch`.
+Kroki **17a–17c** (cała faza wydajnościowa 0.5.0) zakończone: **17a (`3da8ea5`)**, **17b (`3cf3628`, `e4e644f`)** zacommitowane, **17c gotowy** (czeka na commit właściciela): bezpośredni jednokrotny zapis nowych stron dużych transakcji do pliku bazy (bez archiwum PITR i bez wcześniejszego `spill`), grupowane 1 MiB I/O (`DbWriter`/`WalReader`) w checkpoincie i odtwarzaniu, przyrostowe przycinanie `Versions` i promocja ciepłych stron w cache (`PageCache::replace`), `spill_some()` zostawiający węzły wewnętrzne B+drzewa w pamięci oraz próg auto-checkpointu 4096 ramek (~16 MiB). Następny krok przed wydaniem 0.5.0: opcjonalnie dodatkowe sondy regex do CI + audyt zmian 0.5.0 i wydanie 0.5.0.
 
 ## Cel
 
@@ -231,8 +231,10 @@ czas i awarie – jak TigerBeetle).
 10. ✅ Iterator bez dekodowania całego liścia (zrobione w 0.5.0 jako **17b**, 14 grudnia 2026):
    `Scan` czyta komórki wprost ze strony (bez `Node::decode` na liściach i węzłach wewnętrznych),
    `Scan::next_entry`, `BTree::get_with`, `Cursor::next_with`, bezalokacyjny `index_target` (`SmallKey`) i `gin::fetch`.
-11. (opcjonalnie) Checkpoint przyrostowy / większy próg dla dużych transakcji – dziś duża
-   transakcja zapisuje dane dwa razy (WAL + plik bazy), stąd ~−25% przy masowym insercie.
+11. ✅ Checkpoint przyrostowy / większy próg i grupowane I/O dla dużych transakcji (zrobione w 0.5.0 jako **17c**, 15 grudnia 2026):
+   jednokrotny bezpośredni zapis nowych stron dużych transakcji (bez archiwum PITR i `spill`), grupowane 1 MiB I/O
+   (`DbWriter`/`WalReader`), przyrostowe przycinanie `Versions` + promocja cache (`PageCache::replace`), `spill_some`
+   i próg auto-checkpointu 4096 ramek (~16 MiB).
 12. ✅ **Wersja 0.2.0 – opublikowana 11 grudnia 2026** (decyzja właściciela, grudzień 2026: luki, na które trafi każdy przenoszący testy z H2, po kolei, osobne commity):
    ✅ baza w pamięci (`Db::memory`, `jdbc:jadeite:mem:`), ✅ savepointy, ✅ `TRUNCATE`, widoki (✅ zwykłe, ✅ zapis przez widoki,
    ✅ zmaterializowane). Tablice (zmiana formatu) – w 0.3.0.
@@ -462,7 +464,23 @@ czas i awarie – jak TigerBeetle).
      `SQL to samo bez indeksu` **+12,6%**, `SQL UNION` **+7,8%**, `SQL @@ przez GIN (~100 trafień)` **+6,5%**,
      `pełny skan` **+3,0%** (17,6 → 18,1 mln/s), `pełny skan spoza cache` **+5,4%** (21,2 → 22,4 mln/s).
      Test `btree::tests::scan_bounds_reverse_packed_and_overflow` + rozszerzone `corrupted_nodes_never_panic`.
-   - **17c** checkpoint przyrostowy / większy próg dla dużych transakcji (duża transakcja zapisuje dane dwa razy, ~−25% masowego insertu).
+   - ✅ **17c** duże transakcje, grupowane I/O i przyrostowy checkpoint (15 grudnia 2026):
+     jednokrotny zapis nowych stron (`>= DIRECT_WRITE_MIN = 256`) prosto do pliku bazy + `db.sync()` przed lekkim commitem
+     nagłówka i starych stron w WAL (gdy `wal_archive` wyłączone i `wal.pending` puste); grupowane 1 MiB I/O (`DbWriter`
+     dla ciągłych `PageId` i `WalReader` bez amplifikacji losowych offsetów) w bezpośrednim zapisie, checkpoincie
+     i odtwarzaniu; przyrostowe przycinanie `Versions` przy częściowym checkpoincie i promocja zbuforowanych stron
+     `(id, lsn) → (id, 0)` przez `PageCache::replace` (ciepły cache po checkpoincie); `spill_some()` wypychający
+     bloki `Overflow` albo nie-wewnętrzne strony z zachowaniem gorących węzłów wewnętrznych B+drzewa; próg
+     `CHECKPOINT_FRAMES` podniesiony z 1000 (~4 MiB) do 4096 (~16 MiB).
+     Benchmark (mediana z 5 par vs `e4e644f`): `autocommit Normal` **+143,1%** (48,5 → 117,8 tys./s),
+     `insert 2000 B bez kompresji` **+110,3%** (226 → 476 tys./s ≈ 908 MiB/s), `insert 64 KiB` **+106,2%**
+     (11,3 → 23,3 tys./s ≈ 1,46 GiB/s), `insert 65536 B bez kompresji` **+105,2%** (12,7 → 26,0 tys./s ≈ 1,62 GiB/s),
+     `insert sekwencyjny z szyfrowaniem` **+30,1%** (2,43 → 3,16 mln/s), `insert 65536 B z kompresją` **+26,7%**,
+     `insert sekwencyjny (1 tx + checkpoint)` **+25,0%** (2,54 → 3,17 mln/s), `insert 2000 B z kompresją` **+21,3%**,
+     `SQL GROUP BY` **+20,0%** (5,97 → 7,17 mln/s), `SQL INSERT vector(128)` **+19,3%** (490 → 585 tys./s),
+     `SQL insert sekwencyjny` **+13,5%** (1,48 → 1,68 mln/s), `insert losowy` **+10,7%** (1,06 → 1,17 mln/s),
+     `SQL select po kluczu` **+5,0%** (1,11 → 1,17 mln/s).
+     Nowy test awarii `crash_tests::direct_write_is_atomic_at_every_crash_point` (`Full`, `Normal`, szyfrowana + aktywny snapshot).
    Każdy krok z benchmarkiem/testami; luki SQL spoza listy (NATURAL, WITH ze zmianą danych, ramki RANGE/GROUPS, DEFERRABLE,
    matematyka numeric) – świadomie poza 0.5.0.
 
@@ -1539,6 +1557,18 @@ Trzydziesta trzecia sesja – 0.5.0, krok 17b (mediana z 5, na przemian z `3da8e
 `pełny skan` +3,0% (17,6 → 18,1 mln/s), `pełny skan spoza cache` bez/z szyfrowaniem +5,4% / +2,8% (21,2 → 22,4 mln/s).
 `get 64 KiB` bez zmian (−0,2%, 90,4 → 90,3 tys./s po przywróceniu bezpośredniego `BTree::get` bez podwójnej kopii);
 znany skok między kompilacjami dla nietkniętej ścieżki kompresji `get spoza cache 65536 B / 2000 B` (−20,2% / −6,6%, por. sesje 30–31).
+
+Trzydziesta czwarta sesja – 0.5.0, krok 17c (mediana z 5, na przemian z `e4e644f`): ogromne przyspieszenie zapisów i brak regresji.
+`autocommit put, SyncMode::Normal` +143,1% (48,5 → 117,8 tys./s), `insert 2000 B bez kompresji` +110,3% (226 → 476 tys./s ≈ 908 MiB/s),
+`insert 64 KiB (1 tx + checkpoint)` +106,2% (11,3 → 23,3 tys./s ≈ 1,46 GiB/s), `insert 65536 B bez kompresji` +105,2% (12,7 → 26,0 tys./s ≈ 1,62 GiB/s),
+`insert sekwencyjny z szyfrowaniem` +30,1% (2,43 → 3,16 mln/s), `insert 65536 B z kompresją` +26,7% (14,3 → 18,1 tys./s),
+`insert sekwencyjny (1 tx + checkpoint)` +25,0% (2,54 → 3,17 mln/s), `insert 2000 B z kompresją` +21,3% (347 → 421 tys./s),
+`SQL GROUP BY` +20,0% (5,97 → 7,17 mln/s dzięki ciepłemu cache po checkpoincie), `SQL INSERT vector(128)` +19,3% (490 → 585 tys./s),
+`insert sekwencyjny bez szyfrowania` +18,3% (2,55 → 3,01 mln/s), `SQL insert sekwencyjny` +13,5% (1,48 → 1,68 mln/s),
+`insert losowy (1 tx + checkpoint)` +10,7% (1,06 → 1,17 mln/s), `SQL CREATE INDEX USING gin` +5,2%, `SQL select po kluczu` +5,0% (1,11 → 1,17 mln/s),
+`SQL INSERT z indeksem GIN` +5,0%, `SQL JOIN po kluczu` +3,7% (1,20 → 1,25 mln/s), `SQL update po kluczu` +3,3% (519 → 537 tys./s).
+(W pierwszym podejściu 50-procentowy `spill_some` w losowej kolejności `HashMap` razem z `direct` dawał dwa `db.sync()` i dziury w pliku;
+ograniczenie `direct` do `wal.pending.is_empty()` i spójny `spill_some` odwróciły regresje −31…−48% w +11…+110%.)
 
 Optymalizacje wydajności zawsze mierz i zapisuj nowe wyniki tutaj i w README.
 

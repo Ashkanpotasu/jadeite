@@ -75,8 +75,15 @@ pub const FORMAT_VERSION: u32 = 21;
 /// Wersja 18 – widoki w katalogu; 19 – tablice; 20 – DESC/NULLS FIRST/LAST części klucza indeksu
 /// (flaga 32; `CREATE INDEX` zmienia nagłówek, więc taki indeks nie trafi do pliku ze starszym numerem).
 const MIN_FORMAT_VERSION: u32 = 3;
-/// Checkpoint, gdy od poprzedniego przybyło tyle zatwierdzonych ramek (~4 MiB).
-const CHECKPOINT_FRAMES: u64 = 1000;
+/// Checkpoint, gdy od poprzedniego przybyło tyle zatwierdzonych ramek (~16 MiB).
+const CHECKPOINT_FRAMES: u64 = 4096;
+/// Maksymalna paczka stron dla grupowanego odczytu z WAL i zapisu do pliku bazy (~1 MiB).
+const IO_BATCH: usize = 256;
+/// Minimalna liczba nowych stron w transakcji, przy której zapisujemy je raz prosto do pliku bazy
+/// zamiast podwójnie przez WAL (gdy archiwum PITR jest wyłączone).
+const DIRECT_WRITE_MIN: usize = 256;
+/// Maksymalna przerwa między sąsiednimi ramkami w WAL, przy której czytamy je jednym `read_at` (~64 KiB).
+const WAL_READ_GAP: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Header {
@@ -284,6 +291,102 @@ pub(crate) fn freelist_pages<P: PageRead + ?Sized>(p: &mut P) -> Result<Vec<Page
     Ok(out)
 }
 
+/// Grupuje zapisy kolejnych stron do pliku bazy w ciągi do ~1 MiB (zamiast jednego `write_at` na stronę).
+struct DbWriter<'a> {
+    db: &'a dyn Storage,
+    page_len: usize,
+    buf: Vec<u8>,
+    run_start: PageId,
+    run_len: usize,
+}
+
+impl<'a> DbWriter<'a> {
+    fn new(db: &'a dyn Storage, page_len: usize) -> DbWriter<'a> {
+        DbWriter { db, page_len, buf: Vec::new(), run_start: 0, run_len: 0 }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if self.run_len > 0 {
+            self.db.write_at(&self.buf, crypto::page_offset(self.page_len, self.run_start))?;
+            self.buf.clear();
+            self.run_len = 0;
+        }
+        Ok(())
+    }
+
+    fn push_raw(&mut self, id: PageId, raw: &[u8]) -> Result<()> {
+        debug_assert_eq!(raw.len(), self.page_len);
+        if id == KEY_PAGE {
+            self.flush()?;
+            return crypto::write_raw(self.db, id, raw);
+        }
+        if self.run_len > 0 && (id != self.run_start + self.run_len as u64 || self.run_len >= IO_BATCH) {
+            self.flush()?;
+        }
+        if self.run_len == 0 {
+            self.run_start = id;
+        }
+        self.buf.extend_from_slice(raw);
+        self.run_len += 1;
+        Ok(())
+    }
+
+    fn push_encoded(&mut self, id: PageId, layout: &Layout, page: &PageBuf) -> Result<()> {
+        debug_assert_ne!(id, KEY_PAGE);
+        if self.run_len > 0 && (id != self.run_start + self.run_len as u64 || self.run_len >= IO_BATCH) {
+            self.flush()?;
+        }
+        if self.run_len == 0 {
+            self.run_start = id;
+        }
+        let at = self.buf.len();
+        self.buf.resize(at + self.page_len, 0);
+        layout.encode(id, page, &mut self.buf[at..at + self.page_len])?;
+        self.run_len += 1;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.flush()
+    }
+}
+
+/// Buforowany czytnik ramek WAL: dla sekwencyjnych offsetów (masowy zapis, spill) czyta do ~1 MiB naraz,
+/// a dla rozrzuconych (losowe małe commity) tylko pojedynczą stronę bez amplifikacji odczytu.
+struct WalReader<'a> {
+    wal: &'a dyn Storage,
+    page_len: usize,
+    buf: Vec<u8>,
+    win_start: u64,
+}
+
+impl<'a> WalReader<'a> {
+    fn new(wal: &'a dyn Storage, page_len: usize) -> WalReader<'a> {
+        WalReader { wal, page_len, buf: Vec::new(), win_start: 0 }
+    }
+
+    fn read_page(&mut self, off: u64, upcoming: impl Iterator<Item = u64>) -> Result<&[u8]> {
+        let page_len = self.page_len as u64;
+        let win_end = self.win_start + self.buf.len() as u64;
+        if off < self.win_start || off + page_len > win_end {
+            let max_span = (IO_BATCH * (crate::wal::FRAME_HDR + self.page_len)) as u64;
+            let mut end = off + page_len;
+            for next in upcoming {
+                if next < end || next - end > WAL_READ_GAP || next + page_len - off > max_span {
+                    break;
+                }
+                end = next + page_len;
+            }
+            let len = (end - off) as usize;
+            self.buf.resize(len, 0);
+            self.wal.read_at(&mut self.buf, off)?;
+            self.win_start = off;
+        }
+        let at = (off - self.win_start) as usize;
+        Ok(&self.buf[at..at + self.page_len])
+    }
+}
+
 /// Wersje stron w WAL: numer strony → [(LSN, offset ramki)], rosnąco po LSN.
 #[derive(Default)]
 struct Versions {
@@ -401,12 +504,14 @@ impl Pager {
             }
             let mut pages: Vec<_> = latest.into_iter().collect();
             pages.sort_unstable();
-            let mut raw = vec![0u8; writer.page_len()];
-            for (page, off) in pages {
+            let mut wal_in = WalReader::new(&*wal, writer.page_len());
+            let mut db_out = DbWriter::new(&*db, writer.page_len());
+            for (i, &(page, off)) in pages.iter().enumerate() {
                 // postać dyskowa jest w WAL i w pliku bazy ta sama – hasło nie jest tu potrzebne
-                wal.read_at(&mut raw, off)?;
-                crypto::write_raw(&*db, page, &raw)?;
+                let raw = wal_in.read_page(off, pages[i + 1..].iter().map(|&(_, o)| o))?;
+                db_out.push_raw(page, raw)?;
             }
+            db_out.finish()?;
             db.sync()?;
             // WAL w wersji 2 czyści dopiero checkpoint na końcu otwarcia (po archiwizacji i zapisaniu
             // numeru ostatniej transakcji); do starego WAL-a nie da się dopisać ramek nowej postaci.
@@ -682,6 +787,7 @@ impl Pager {
             pager: self,
             header: st.header,
             base_lsn: st.written_lsn,
+            base_page_count: st.header.page_count,
             st: Some(st),
             dirty: PageMap::default(),
             header_dirty: false,
@@ -881,25 +987,39 @@ impl Pager {
             }
             (todo, complete)
         };
-        // 3. Kopiowanie do pliku bazy (kolejno po numerach stron), potem fsync bazy.
+        // 3. Kopiowanie do pliku bazy (kolejno po numerach stron, w paczkach do ~1 MiB), potem fsync bazy.
         todo.sort_unstable();
-        let mut raw = vec![0u8; self.layout.page_len()];
-        for (id, lsn, off) in todo {
+        let plain = matches!(self.layout, Layout::Plain);
+        let mut wal_in = WalReader::new(&*self.wal, self.layout.page_len());
+        let mut db_out = DbWriter::new(&*self.db, self.layout.page_len());
+        let mut promoted: Vec<(PageId, u64, Option<Arc<PageBuf>>)> = Vec::with_capacity(todo.len());
+        for (i, &(id, lsn, off)) in todo.iter().enumerate() {
+            let cached = if id != KEY_PAGE { self.cache.get((id, lsn)) } else { None };
             // zaszyfrowana strona jest przepisywana wprost z WAL, bez ponownego szyfrowania
-            let cached = if matches!(self.layout, Layout::Plain) { self.cache.get((id, lsn)) } else { None };
-            match cached {
-                Some(page) => crypto::write_raw(&*self.db, id, &page[..])?,
-                None => {
-                    self.wal.read_at(&mut raw, off)?;
-                    crypto::write_raw(&*self.db, id, &raw)?;
-                }
+            if plain && let Some(page) = &cached {
+                db_out.push_raw(id, &page[..])?;
+            } else {
+                let raw = wal_in.read_page(off, todo[i + 1..].iter().map(|&(_, _, o)| o))?;
+                db_out.push_raw(id, raw)?;
             }
-            self.cache.remove((id, 0)); // stara wersja z pliku bazy jest nieaktualna
+            if id != KEY_PAGE {
+                promoted.push((id, lsn, cached));
+            }
         }
+        db_out.finish()?;
         self.db.sync()?;
         st.checkpointed_lsn = limit;
+        // Aktualizujemy wpisy `(id, 0)` w cache, zanim przytniemy `versions`: zbuforowana strona
+        // zostaje ciepła (zamiast wypadać z cache po checkpoincie), a nieobecna unieważnia starą wersję.
+        for (id, _, cached) in &promoted {
+            match cached {
+                Some(page) => self.cache.replace((*id, 0), page.clone()),
+                None => self.cache.remove((*id, 0)),
+            }
+        }
         // 4. Reset WAL – tylko gdy skopiowano wszystko (każdy czytelnik widzi to, co plik bazy),
-        //    a przedtem kopia zatwierdzonych ramek do archiwum.
+        //    a przedtem kopia zatwierdzonych ramek do archiwum. Przy częściowym checkpoincie
+        //    przyrostowo przycinamy zcheckpointowane wpisy z `versions`.
         let mut archive_error = None;
         if complete
             && let Some(dir) = &self.archive
@@ -916,7 +1036,22 @@ impl Pager {
             st.wal.reset(&*self.wal)?;
             st.frames_at_checkpoint = 0;
         } else {
+            {
+                let mut v = self.versions.write().unwrap_or_else(|e| e.into_inner());
+                v.pages.retain(|&id, vers| {
+                    let cut = if id == KEY_PAGE { u64::MAX } else { limit };
+                    vers.retain(|&(l, _)| l > cut);
+                    !vers.is_empty()
+                });
+                self.versioned.store(v.pages.len(), Ordering::Release);
+            }
             st.frames_at_checkpoint = st.wal.committed_frames();
+        }
+        // Po przycięciu `versions` żaden czytelnik nie szuka już `(id, lsn)` – zwalniamy stare sloty cache.
+        for (id, lsn, cached) in promoted {
+            if cached.is_some() {
+                self.cache.remove((id, lsn));
+            }
         }
         Ok(archive_error)
     }
@@ -1144,6 +1279,8 @@ pub(crate) struct WriteView<'a> {
     header_dirty: bool,
     /// Snapshot, na którym transakcja pracuje (ostatni zapisany commit).
     base_lsn: u64,
+    /// Liczba stron na początku transakcji: strony `>= base_page_count` są nowe i niewidoczne dla starszych czytelników.
+    base_page_count: u64,
     last: Option<(PageId, Arc<PageBuf>)>,
     reads: u32,
     upper: Option<Box<UpperCache>>,
@@ -1162,10 +1299,10 @@ impl WriteView<'_> {
         self.st.as_ref().is_some_and(|st| st.header.schema_version != self.header.schema_version)
     }
 
-    /// Dodaje prywatną stronę; gdy jest ich za dużo, najpierw wypycha wszystkie do WAL.
+    /// Dodaje prywatną stronę; gdy jest ich za dużo, wypycha połowę do WAL (zostawiając węzły wewnętrzne).
     fn insert_dirty(&mut self, id: PageId, buf: Box<PageBuf>) -> Result<()> {
         if self.dirty.len() >= self.pager.dirty_limit {
-            self.spill()?;
+            self.spill_some()?;
         }
         self.dirty.insert(id, buf);
         Ok(())
@@ -1184,7 +1321,7 @@ impl WriteView<'_> {
     /// miejsce w pliku i mapa stron, bez kopii ich treści w pamięci.
     pub fn savepoint(&mut self) -> Result<Mark> {
         if !self.dirty.is_empty() {
-            self.spill()?;
+            self.spill_all()?;
         }
         Ok(Mark { wal: self.st().wal.mark(), header: self.header, header_dirty: self.header_dirty })
     }
@@ -1200,9 +1337,41 @@ impl WriteView<'_> {
         self.header_dirty = mark.header_dirty;
     }
 
-    /// Prywatne strony do WAL jako ramki bez znacznika commitu.
-    fn spill(&mut self) -> Result<()> {
-        let mut pages: Vec<(PageId, Box<PageBuf>)> = self.dirty.drain().collect();
+    /// Wszystkie prywatne strony do WAL jako ramki bez znacznika commitu (savepoint).
+    fn spill_all(&mut self) -> Result<()> {
+        let pages: Vec<(PageId, Box<PageBuf>)> = self.dirty.drain().collect();
+        self.spill_pages(pages)
+    }
+
+    /// Wypycha prywatne strony do WAL, zostawiając w pamięci gorące węzły wewnętrzne B+drzewa
+    /// (a gdy dużą część stanowią strony przepełnienia pisane raz – wypycha tylko je).
+    fn spill_some(&mut self) -> Result<()> {
+        let limit = self.dirty.len();
+        let overflows = self.dirty.values().filter(|b| b[OFF_TYPE] == PageType::Overflow as u8).count();
+        let picked: Vec<PageId> = if overflows * 4 >= limit {
+            self.dirty
+                .iter()
+                .filter(|(_, b)| b[OFF_TYPE] == PageType::Overflow as u8)
+                .map(|(&id, _)| id)
+                .collect()
+        } else {
+            let non_internal: Vec<PageId> = self
+                .dirty
+                .iter()
+                .filter(|(_, b)| b[OFF_TYPE] != PageType::Internal as u8)
+                .map(|(&id, _)| id)
+                .collect();
+            if non_internal.len() * 2 >= limit {
+                non_internal
+            } else {
+                return self.spill_all();
+            }
+        };
+        let pages: Vec<_> = picked.into_iter().filter_map(|id| self.dirty.remove(&id).map(|b| (id, b))).collect();
+        self.spill_pages(pages)
+    }
+
+    fn spill_pages(&mut self, mut pages: Vec<(PageId, Box<PageBuf>)>) -> Result<()> {
         pages.sort_unstable_by_key(|p| p.0);
         for (id, buf) in &mut pages {
             seal(buf, *id);
@@ -1254,6 +1423,33 @@ impl WriteView<'_> {
         for (id, buf) in &mut pages {
             seal(buf, *id);
         }
+        // Duża transakcja bez archiwum PITR i bez wcześniejszego wypychania (`spill`): nowo przydzielone
+        // strony (niewidoczne dla żadnego starego czytelnika) zapisujemy raz prosto do pliku bazy + fsync,
+        // zanim zatwierdzimy nagłówek i stare zmienione strony w WAL. Gdy część stron już trafiła do WAL,
+        // dzielenie zapisu na dwie osobne synchronizacje z dziurami w pliku byłoby wolniejsze.
+        let mut direct = Vec::new();
+        if pager.archive.is_none() && st.wal.pending.is_empty() {
+            let base = self.base_page_count;
+            let end = self.header.page_count;
+            let eligible = |id: PageId| id >= base && id < end;
+            if pages.iter().filter(|(id, _)| eligible(*id)).count() >= DIRECT_WRITE_MIN {
+                let mut wal_pages = Vec::new();
+                for p in pages {
+                    if eligible(p.0) {
+                        direct.push(p);
+                    } else {
+                        wal_pages.push(p);
+                    }
+                }
+                pages = wal_pages;
+                let mut db_out = DbWriter::new(&*pager.db, pager.layout.page_len());
+                for (id, buf) in &direct {
+                    db_out.push_encoded(*id, &pager.layout, buf)?;
+                }
+                db_out.finish()?;
+                pager.db.sync()?;
+            }
+        }
         let points = point_pages(&std::mem::take(&mut self.points));
         let mut header = self.header;
         header.commit += 1;
@@ -1261,8 +1457,11 @@ impl WriteView<'_> {
             header.lineage = random_lineage()?; // pierwszy commit nadaje bazie linię (stary plik albo nowa baza)
         }
         // Znacznik commitu musi być na jakiejś ramce: gdy wszystkie strony zostały wcześniej
-        // wypchnięte do WAL, commit niesie ramka nagłówka (albo punktu przywracania).
-        let with_header = self.header_dirty || header.lineage != self.header.lineage || pages.is_empty() && points.is_empty();
+        // wypchnięte do WAL albo zapisane wprost do bazy, commit niesie ramka nagłówka.
+        let with_header = self.header_dirty
+            || header.lineage != self.header.lineage
+            || (pages.is_empty() && points.is_empty())
+            || !direct.is_empty();
         let mut header_buf = Box::new([0u8; PAGE_SIZE]);
         if with_header {
             header.change_counter += 1;
@@ -1283,8 +1482,13 @@ impl WriteView<'_> {
         }
         let commit_lsn = st.wal.next_lsn() - 1;
         pager.publish(&frames);
-        // Zatwierdzone strony od razu do cache (bez ponownego czytania z WAL); strony przepełnienia pomijamy,
+        // Zatwierdzone strony od razu do cache (bez ponownego czytania); strony przepełnienia pomijamy,
         // bo ich odczyt i tak omija cache, więc tylko wypychałyby gorące strony B+drzewa.
+        for (id, buf) in direct {
+            if buf[OFF_TYPE] != PageType::Overflow as u8 {
+                pager.cache.replace((id, 0), Arc::from(buf));
+            }
+        }
         let lsn_of: PageMap<u64> = frames.iter().map(|f| (f.page, f.lsn)).collect();
         for (id, buf) in pages {
             if buf[OFF_TYPE] != PageType::Overflow as u8
@@ -1317,6 +1521,7 @@ impl Drop for WriteView<'_> {
                     header: st.header,
                     header_dirty: false,
                     base_lsn: st.written_lsn,
+                    base_page_count: st.header.page_count,
                     last: None,
                     reads: 0,
                     upper: None,

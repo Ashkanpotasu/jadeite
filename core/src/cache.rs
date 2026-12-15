@@ -130,6 +130,28 @@ impl PageCache {
         s.map.insert(key, i);
     }
 
+    /// Wstawia lub nadpisuje wersję (używane przez checkpoint przy aktualizacji `(id, 0)`).
+    pub fn replace(&self, key: Key, page: Arc<PageBuf>) {
+        let mut s = self.shard(key.0).write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&i) = s.map.get(&key) {
+            let slot = s.slots[i].as_mut().expect("mapped slot is occupied");
+            slot.page = page;
+            slot.referenced.store(true, Ordering::Relaxed);
+            return;
+        }
+        let i = if s.slots.len() < s.cap {
+            s.slots.push(None);
+            s.slots.len() - 1
+        } else {
+            s.victim()
+        };
+        if let Some(old) = s.slots[i].take() {
+            s.map.remove(&old.key);
+        }
+        s.slots[i] = Some(Slot { key, page, referenced: AtomicBool::new(true) });
+        s.map.insert(key, i);
+    }
+
     /// Usuwa wersję (np. stronę z pliku bazy, którą checkpoint właśnie nadpisał).
     pub fn remove(&self, key: Key) {
         let mut s = self.shard(key.0).write().unwrap_or_else(|e| e.into_inner());

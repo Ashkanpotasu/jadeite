@@ -358,7 +358,7 @@ impl Db {
 
     /// Kopiuje zatwierdzone transakcje z WAL do pliku bazy i czyści WAL (gdy żaden
     /// czytelnik nie trzyma starszego snapshotu). Dzieje się to też samo (gdy WAL urośnie
-    /// do ~4 MiB) i przy zamknięciu. W trybie [`SyncMode::Normal`] to także punkt trwałości.
+    /// do ~16 MiB) i przy zamknięciu. W trybie [`SyncMode::Normal`] to także punkt trwałości.
     pub fn checkpoint(&self) -> Result<()> {
         self.pager.checkpoint()
     }

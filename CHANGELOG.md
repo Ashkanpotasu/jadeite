@@ -95,6 +95,19 @@ Focus: server hardening, SQL gaps, performance (in that order).
       (with a stack buffer for row keys up to 64 B) and GIN lookups: ~174% faster expression-index lookups, ~161% faster
       multi-term GIN `AND` queries, ~45–52% faster short index range / `ORDER BY ... LIMIT 20` scans, ~25% faster filtered
       full table scans, ~17% faster `GROUP BY`, ~14% faster brute-force vector KNN scans, and ~3–5% faster raw KV scans.
+- **Faster bulk writes, batched checkpoint I/O and higher auto-checkpoint threshold.**
+    - Large transactions without WAL archiving (`wal_archive = None`) and without prior spilling now write newly
+      allocated pages (≥ 256 pages) once directly to the database file + `fsync` before committing the header and
+      modified older pages through the WAL, avoiding writing bulk data twice.
+    - Checkpoints and crash recovery now coalesce contiguous database writes and sequential WAL reads into ~1 MiB
+      batches (`DbWriter`/`WalReader`, without read amplification on random WAL offsets), incrementally prune
+      checkpointed MVCC version entries even when an older reader delays WAL reset, and promote cached WAL pages to
+      base `(id, 0)` entries (`PageCache::replace`) so the page cache stays warm after checkpoints.
+    - Transaction spilling (`spill_some`) keeps hot internal B-tree nodes in memory (and spills write-once overflow
+      pages first), and the auto-checkpoint threshold increased from 1,000 (~4 MiB) to 4,096 frames (~16 MiB):
+      ~143% faster `SyncMode::Normal` autocommit, ~105–110% faster large-value bulk inserts (up to ~1.6 GiB/s),
+      ~18–30% faster sequential bulk inserts (plain and encrypted), ~11% faster random bulk inserts, ~14–19% faster
+      SQL bulk inserts (`INSERT` / `vector(128)`), and ~20% faster post-update `GROUP BY`.
 
 ## [0.4.0] – 2026-12-13
 

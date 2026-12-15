@@ -291,35 +291,35 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 
 | Operacja | op/s |
 |---|---|
-| insert sekwencyjny (1 transakcja) | ~2 300 000 |
-| insert losowy (1 transakcja) | ~1 000 000 |
+| insert sekwencyjny (1 transakcja) | ~3 170 000 |
+| insert losowy (1 transakcja) | ~1 170 000 |
 | get losowy, 1 wątek | ~1 410 000 |
 | get losowy, 8 wątków | ~3 660 000 |
 | pełny skan | ~18 100 000 |
 | autocommit, `SyncMode::Full` (fsync przy każdym commicie) | ~250 |
 | autocommit, `SyncMode::Full`, 8 wątków (group commit) | ~1 000 |
-| autocommit, `SyncMode::Normal` | ~46 000 |
-| odczyt strony spoza cache: zwykła / zaszyfrowana baza | ~655 000 / ~330 000 |
+| autocommit, `SyncMode::Normal` | ~118 000 |
+| odczyt strony spoza cache: zwykła / zaszyfrowana baza | ~660 000 / ~330 000 |
 | kopia zapasowa online: zwykła / zaszyfrowana baza | ~3 200 / ~1 300 MiB/s |
-| dokumenty JSON 2 KB: zapis bez / z kompresją | ~430 / ~630 MiB/s (plik 393 → 79 MiB) |
-| dokumenty JSON 64 KiB: odczyt spoza cache bez / z kompresją | ~91 000 / ~66 000 (plik 133 → 39 MiB) |
-| SQL: INSERT (1 transakcja) | ~1 240 000 |
-| SQL: INSERT z `IDENTITY` i losowym `UNIQUE` (1 transakcja) | ~930 000 |
-| SQL: SELECT po kluczu głównym | ~1 130 000 |
+| dokumenty JSON 2 KB: zapis bez / z kompresją | ~908 / ~804 MiB/s (plik 393 → 79 MiB) |
+| dokumenty JSON 64 KiB: odczyt spoza cache bez / z kompresją | ~90 000 / ~65 000 (plik 133 → 39 MiB) |
+| SQL: INSERT (1 transakcja) | ~1 680 000 |
+| SQL: INSERT z `IDENTITY` i losowym `UNIQUE` (1 transakcja) | ~990 000 |
+| SQL: SELECT po kluczu głównym | ~1 170 000 |
 | SQL: SELECT po kolumnie `UNIQUE` | ~940 000 |
-| SQL: SELECT zakresu 20 wierszy przez indeks | ~89 000 |
-| SQL: `ORDER BY k DESC LIMIT 20` przez indeks | ~123 000 |
-| SQL: UPDATE po kluczu głównym (1 transakcja) | ~510 000 |
-| SQL: GROUP BY, 100 grup | ~6 000 000 wierszy/s |
-| SQL: JOIN 1 mln × 1 mln wierszy (po kluczu / tablica skrótów) | ~1 200 000 / ~1 040 000 wierszy/s |
-| SQL: UNION 2 × 1 mln wierszy | ~4 060 000 wierszy/s |
-| SQL: `row_number()` w 100 grupach | ~1 870 000 wierszy/s |
+| SQL: SELECT zakresu 20 wierszy przez indeks | ~88 000 |
+| SQL: `ORDER BY k DESC LIMIT 20` przez indeks | ~120 000 |
+| SQL: UPDATE po kluczu głównym (1 transakcja) | ~535 000 |
+| SQL: GROUP BY, 100 grup | ~7 170 000 wierszy/s |
+| SQL: JOIN 1 mln × 1 mln wierszy (po kluczu / tablica skrótów) | ~1 250 000 / ~1 070 000 wierszy/s |
+| SQL: UNION 2 × 1 mln wierszy | ~3 930 000 wierszy/s |
+| SQL: `row_number()` w 100 grupach | ~1 960 000 wierszy/s |
 | SQL: `generate_series` | ~30 100 000 wierszy/s |
-| SQL: LATERAL `jsonb_array_elements_text` | ~13 500 000 elementów/s |
-| SQL: SELECT przez indeks na wyrażeniu `(body->>'email')` | ~600 000 |
-| SQL: `CREATE INDEX ... USING gin` na `tsvector` (100 tys. dokumentów po 10 słów) | ~250 000 dokumentów/s |
-| SQL: `v @@ 'słowo'` przez indeks GIN (~100 trafień na zapytanie) | ~12 300 zapytań/s |
-| SQL: INSERT `vector(128)` (1 transakcja) | ~490 000 |
+| SQL: LATERAL `jsonb_array_elements_text` | ~14 100 000 elementów/s |
+| SQL: SELECT przez indeks na wyrażeniu `(body->>'email')` | ~605 000 |
+| SQL: `CREATE INDEX ... USING gin` na `tsvector` (100 tys. dokumentów po 10 słów) | ~262 000 dokumentów/s |
+| SQL: `v @@ 'słowo'` przez indeks GIN (~100 trafień na zapytanie) | ~12 500 zapytań/s |
+| SQL: INSERT `vector(128)` (1 transakcja) | ~585 000 |
 | SQL: `ORDER BY v <-> $1 LIMIT 10` bez indeksu, 128 wymiarów | ~2 990 000 wierszy/s |
 | SQL: `CREATE INDEX ... USING hnsw` (100 tys. × `vector(128)`, `m = 16`, `ef_construction = 64`) | ~5 200 wierszy/s (~19 s) |
 | SQL: `ORDER BY v <-> $1 LIMIT 10` przez HNSW, `ef_search` 40 / 200 | ~4 700 / ~1 500 zapytań/s |
