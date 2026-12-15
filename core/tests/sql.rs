@@ -1250,8 +1250,8 @@ fn scalar_functions_like_postgres() {
     for (e, want) in [
         ("substring('abc', 1, -1)", "22011"), ("substring('abc' from 'b' for '##')", "22023"), ("substring(5, 1)", "42883"), ("sqrt(-1)", "2201F"),
         ("ln(0)", "2201E"), ("log(-1)", "2201E"), ("power(0, -1)", "2201F"), ("power(-8, 0.5::float8)", "2201F"), ("exp(1000)", "22003"),
-        ("split_part('a', ',', 0)", "22023"), ("chr(0)", "54000"), ("repeat('ab', 1000000000)", "54000"), ("sqrt(2::numeric)", "0A000"),
-        ("power(2.5, 2)", "0A000"), ("extract(hour from date '2001-02-16')", "0A000"), ("extract(year from time '10:00')", "0A000"),
+        ("split_part('a', ',', 0)", "22023"), ("chr(0)", "54000"), ("repeat('ab', 1000000000)", "54000"),
+        ("extract(hour from date '2001-02-16')", "0A000"), ("extract(year from time '10:00')", "0A000"),
         ("extract(foo from date '2001-02-16')", "22023"), ("extract(timezone from timestamp '2001-02-16')", "0A000"),
         ("date_trunc('dow', timestamp '2001-02-16')", "0A000"), ("date_trunc('x', time '10:00')", "42883"), ("mod(1.5::float8, 1)", "42883"),
         ("greatest(1, 'x'::text)", "42804"), ("greatest('{}'::json)", "42883"), ("asin(2)", "22003"), ("left('a', 'b')", "22P02"),
@@ -6605,6 +6605,37 @@ fn audit_050_fixes() {
 
 /// `INSERT ... ON CONFLICT` (upsert): DO NOTHING, DO UPDATE, EXCLUDED, indeksy częściowe i wyrażeniowe,
 /// ON CONSTRAINT, 21000, widoki, klucze obce i RETURNING – zgodne z PostgreSQL.
+/// `sqrt`, `exp`, `ln`, `log`, `power` na `numeric`: wybór wariantu, skala wyniku i błędy (wartości: `numeric/math.rs`).
+#[test]
+fn numeric_math_functions() {
+    let db = Db::memory().unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, n NUMERIC(10,2), d DOUBLE PRECISION, r REAL)", &[]).unwrap();
+    db.execute("INSERT INTO t VALUES (1, 2.25, 2, 2), (2, 9, 4, 4), (3, NULL, NULL, NULL)", &[]).unwrap();
+    for (e, want) in [
+        ("sqrt(n)", "1.500000000000000"), ("exp(n - 2.25)", "1.0000000000000000"), ("ln(n - 1.25)", "0.0000000000000000"),
+        ("log(n * 100 - 125)", "2.0000000000000000"), ("log10(n - 1.25)", "0.0000000000000000"), ("log(2, 64)", "6.0000000000000000"),
+        ("log(n, n)", "1.0000000000000000"), ("power(n, 2)", "5.0625000000000000"), ("pow(2, n - 0.25)", "4.0000000000000000"),
+        // jeden argument zmiennoprzecinkowy = całość na double precision
+        ("power(n, d)", "5.0625"), ("power(r, n - 0.25)", "4"), ("power(2, 10)", "1024"), ("power('2', '3')", "8"), ("sqrt(4)", "2"),
+        ("round(exp(1.0), 3)", "2.718"), ("sqrt(NULL::numeric)", "NULL"), ("power(n, NULL)", "NULL"), ("trunc(n, 1)", "2.2"),
+        ("round(n, 1)", "2.3"),
+    ] {
+        assert_eq!(show(&db, &format!("SELECT {e} FROM t WHERE id = 1")), want, "{e}");
+    }
+    for (e, want) in [
+        ("sqrt(-1.0)", "2201F"), ("ln(0.0)", "2201E"), ("ln(-1.0)", "2201E"), ("log(0.0)", "2201E"), ("log(1, 5)", "22012"), ("log(-2, 5)", "2201E"),
+        ("power(0.0, -1)", "2201F"), ("power(-8.0, 0.5)", "2201F"), ("exp(10000.0)", "22003"), ("power(10.0, 1000000)", "22003"),
+        ("log(2::float8, 8)", "42883"), ("log('x', 8)", "22P02"),
+    ] {
+        assert_eq!(code(&db, &format!("SELECT {e}")), want, "{e}");
+    }
+    // funkcje niezmienne: wolno ich użyć w indeksie na wyrażeniu
+    db.execute("CREATE INDEX t_ln ON t (ln(n))", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT id FROM t WHERE ln(n) = ln(9.00)"), "2");
+    assert_eq!(code(&db, "INSERT INTO t VALUES (4, 0, 0, 0)"), "2201E");
+    db.check_integrity().unwrap();
+}
+
 #[test]
 fn insert_on_conflict_like_postgres() {
     let mut db = TempDb::new();

@@ -56,8 +56,12 @@ pub enum Scalar {
     Floor,
     Trunc,
     Sign,
+    /// Na `double precision`; pierwiastek, `exp` i logarytmy także dokładnie na `numeric`.
     Float(FloatFn),
+    /// Na `double precision` albo `numeric` (oba argumenty tego samego typu).
     Power,
+    /// `log(podstawa, x)` na `numeric`.
+    Log,
     Random,
     /// Wynik `numeric` (`extract`) albo `double precision` (`date_part`).
     Extract { double: bool },
@@ -333,6 +337,14 @@ fn number(fail: &Fail, a: Typed) -> Option<(Bound, bool)> {
     }
 }
 
+/// Argument `numeric` (dowolna precyzja; liczba całkowita i literał są zamieniane, `double precision` nie pasuje).
+fn exact_arg(fail: &Fail, a: Typed) -> Option<Bound> {
+    match a.1 {
+        Ty::Is(DataType::Numeric(_)) => Some(a.0),
+        _ => of(fail, a, NUMERIC),
+    }
+}
+
 /// Wiązanie wywołania. `None` = nie ma takiego wariantu (wołający zgłasza 42883 z typami argumentów).
 pub fn bind(name: &str, args: Vec<Typed>) -> Option<Result<Typed>> {
     let fail = Fail(Cell::new(None));
@@ -477,7 +489,7 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             if n == 2 {
                 // trunc(x, n) jest tylko dla numeric
                 let digits = of(fail, args.pop()?, INT)?;
-                let x = of(fail, args.pop()?, NUMERIC)?;
+                let x = exact_arg(fail, args.pop()?)?;
                 return Some(call(f, vec![x, digits], NUMERIC));
             }
             let (x, exact) = number(fail, args.remove(0))?;
@@ -506,27 +518,33 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             for a in args {
                 match number(fail, a)? {
                     (e, false) => out.push(e),
-                    // PostgreSQL liczy je dla numeric z własną precyzją wyniku – jeszcze tego nie mamy
-                    // dla numeric PostgreSQL ma osobne wersje z własną precyzją wyniku – jeszcze ich nie mamy
-                    (_, true) if matches!(f, FloatFn::Sqrt | FloatFn::Exp | FloatFn::Ln | FloatFn::Log10) => {
-                        let msg = format!("{name}(numeric) is not supported yet; cast the argument to double precision");
-                        return Some(Err(sql_err("0A000", msg)));
+                    // te cztery mają w PostgreSQL osobne wersje dla numeric, z własną precyzją wyniku
+                    (e, true) if matches!(f, FloatFn::Sqrt | FloatFn::Exp | FloatFn::Ln | FloatFn::Log10) => {
+                        return Some(call(S::Float(f), vec![e], NUMERIC));
                     }
                     (e, true) => out.push(Bound::Cast { expr: Box::new(e), to: DOUBLE, explicit: false }),
                 }
             }
             call(S::Float(f), out, DOUBLE)
         }
+        // dwa argumenty: tylko numeric (podstawa, liczba)
+        ("log", 2) => {
+            let out = args.into_iter().map(|a| exact_arg(fail, a)).collect::<Option<_>>()?;
+            call(S::Log, out, NUMERIC)
+        }
         ("power" | "pow", 2) => {
+            // wersja numeric tylko, gdy jest argument numeric, a żaden nie jest zmiennoprzecinkowy
+            let has = |f: fn(DataType) -> bool| args.iter().any(|a| matches!(a.1, Ty::Is(t) if f(t)));
+            if has(|t| matches!(t, DataType::Numeric(_))) && !has(|t| matches!(t, DataType::Real | DataType::Double)) {
+                let out = args.into_iter().map(|a| exact_arg(fail, a)).collect::<Option<_>>()?;
+                return Some(call(S::Power, out, NUMERIC));
+            }
             let mut out = Vec::with_capacity(2);
             for a in args {
-                match number(fail, a)? {
-                    (e, false) => out.push(e),
-                    (_, true) => {
-                        let msg = format!("{name}(numeric, numeric) is not supported yet; cast the arguments to double precision");
-                        return Some(Err(sql_err("0A000", msg)));
-                    }
-                }
+                out.push(match number(fail, a)? {
+                    (e, false) => e,
+                    (e, true) => Bound::Cast { expr: Box::new(e), to: DOUBLE, explicit: false },
+                });
             }
             call(S::Power, out, DOUBLE)
         }
@@ -799,8 +817,23 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
                 _ => f(0).signum(),
             }),
         },
-        Scalar::Float(g) => Value::Double(float(g, f(0), v.get(1).map(|_| f(1)))?),
-        Scalar::Power => Value::Double(power(f(0), f(1))?),
+        Scalar::Float(g) => match &v[0] {
+            Value::Numeric(x) => Value::Numeric(match g {
+                FloatFn::Sqrt => x.sqrt()?,
+                FloatFn::Exp => x.exp()?,
+                FloatFn::Ln => x.ln()?,
+                _ => x.log(&Numeric::from(10i64))?,
+            }),
+            _ => Value::Double(float(g, f(0), v.get(1).map(|_| f(1)))?),
+        },
+        Scalar::Power => match (&v[0], &v[1]) {
+            (Value::Numeric(x), Value::Numeric(y)) => Value::Numeric(x.power(y)?),
+            _ => Value::Double(power(f(0), f(1))?),
+        },
+        Scalar::Log => match (&v[0], &v[1]) {
+            (Value::Numeric(b), Value::Numeric(x)) => Value::Numeric(x.log(b)?),
+            _ => return Err(sql_err("XX000", "log() expects numeric arguments")),
+        },
         Scalar::Extract { double } => match &v[1] {
             Value::Interval(i) => extract_interval(s(0), i, double)?,
             x => extract(s(0), x, double)?,

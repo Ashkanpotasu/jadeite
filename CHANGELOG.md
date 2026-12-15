@@ -39,6 +39,14 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   ORDER BY value (numeric offsets, or interval offsets for date/time columns; requires exactly one ORDER BY column, `42P20`
   otherwise), and `GROUPS` counts peer groups of equal ORDER BY values. Both support `UNBOUNDED`/`CURRENT ROW`/offset edges,
   ascending and descending order, and NULL peer groups; negative offsets give `22013`.
+- **Exact math on `numeric`**: `sqrt`, `exp`, `ln`, `log` / `log10`, `power` / `pow` and the two-argument `log(base, x)` now
+  accept `numeric` and return `numeric`, with PostgreSQL's result scale (at least 16 significant digits, at most 1000 decimal
+  places) and error codes (`2201E`, `2201F`, `22003`, `22012`). Mixed `numeric` and floating-point arguments of `power` are
+  computed in `double precision`. Previously these calls gave `0A000`.
+
+### Fixed
+
+- `trunc(x, n)` on a column with a declared precision, such as `numeric(10,2)`, failed with `42883`.
 
 ## [0.5.0] – 2026-12-15
 

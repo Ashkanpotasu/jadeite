@@ -8,6 +8,8 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::str::FromStr;
 
+mod math;
+
 use super::codec::{Reader, put_varint};
 use crate::error::{Error, Result, sql_err};
 

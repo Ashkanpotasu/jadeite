@@ -438,3 +438,11 @@ CTE po kolei (raz), zbiera RETURNING → `plan::DmlCtes`, główny SELECT czyta 
 bez RETURNING, niewczytywany CTE). Istniejący test `with_queries` zaktualizowany (DELETE bez RETURNING niereferencjonowany
 jest poprawny w PG). **Poza zakresem (limitacje):** `MERGE` w WITH; `WITH ... INSERT/UPDATE/DELETE` jako główna instrukcja
 (nie SELECT) – parser odrzuca; wiele CTE modyfikujących ten sam wiersz (jak w PG – nieprzewidywalne).
+
+## 18f: matematyka `numeric` (15 grudnia 2026)
+
+`sqrt`, `exp`, `ln`, `log`/`log10`, `log(b, x)`, `power`/`pow` na `numeric` (`sql/numeric/math.rs`). Metody: pierwiastek całkowity Newtonem;
+`exp` = `10^w * e^r` z szeregiem Taylora dla `r / 2^m` i podnoszeniem do kwadratu; `ln` = przybliżenie `f64` poprawiane krokami Halleya (każdy
+potraja liczbę cyfr); `ln 10` z szeregów `atanh`. Sprawdzone na 3000 losowych wyników z modułem `decimal` Pythona (zero różnic w wartościach);
+skale wyników sprawdza dopiero test zgodności (`numeric.sql`). Przy okazji naprawione `trunc(x, n)` dla kolumny `numeric(p,s)` (dawało 42883).
+Testy: `values_and_scales_like_postgres`, `random_values_are_correctly_rounded`, `numeric_math_functions`. Poza zakresem: `width_bucket`, operatory `^` i `|/`.

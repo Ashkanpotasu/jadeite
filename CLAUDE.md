@@ -19,8 +19,10 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (15 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18e (`fab9869`, `2d42851`). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
-i `0.6.0` (crate-y). Następny krok: matematyka `numeric` (sekcja „Wersja 0.6.0”).
+Stan (15 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18f (matematyka `numeric`). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
+i `0.6.0` (crate-y). Następny krok: `to_char(interval, ...)` (sekcja „Wersja 0.6.0”).
+**Do domknięcia po 18f:** `core/tests/data/postgres/numeric.sql` nie ma jeszcze `numeric.expected` – po wypchnięciu zadanie CI `postgres` będzie
+czerwone, a właściciel pobiera artefakt `postgres-expected`; rozjazdy (głównie skale wyników) poprawiamy w `sql/numeric/math.rs`.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -106,10 +108,11 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 
 ### Wersja 0.6.0 (kierunek zatwierdzony 15 grudnia 2026, otwarty na dopisywanie punktów)
 
-Zrobione: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WITH` ze zmianą danych, ✅ 18d `NATURAL JOIN`, ✅ 18e ramki `RANGE`/`GROUPS`.
+Zrobione: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WITH` ze zmianą danych, ✅ 18d `NATURAL JOIN`, ✅ 18e ramki `RANGE`/`GROUPS`,
+✅ 18f matematyka `numeric`.
 
 Do zrobienia, w tej kolejności:
-- **Luki SQL:** matematyka `numeric` (`sqrt`/`exp`/`ln`/`log`/`power`), `to_char(interval, ...)`, metody datetime w `jsonpath`
+- **Luki SQL:** `to_char(interval, ...)`, metody datetime w `jsonpath`
   (i opcjonalnie `.**{n}`).
 - **JDBC i serwer:** `Statement.setQueryTimeout` + `Statement.cancel()` (lokalnie i po TCP), `ParameterMetaData`,
   `getBlob`/`getClob`, zamykanie baz `mem:` z `keepAlive=true`.
@@ -161,6 +164,7 @@ Do zrobienia, w tej kolejności:
 | `src/sql/arrayfn.rs` | Wyrażenia, operatory i funkcje tablicowe (`Bound::Array(Box<ArrayCall>)`): `ARRAY[...]` (`Build`), `a[...]` (`Subscript`), `ANY`/`ALL`, `SET a[i] = v` (`Assign`), `\|\|`, `@>`, `<@`, `&&`, `array_*`, `cardinality`, `string_to_array`, `trim_array` |
 | `src/sql/types.rs` | `DataType`, `Value` (32 B, sprawdzane przy kompilacji), rzutowania, porównania, zapis tekstowy jak w PostgreSQL |
 | `src/sql/numeric.rs` | `Numeric`: dokładne liczby dziesiętne (podstawa 10⁹), skale wyników jak w PostgreSQL |
+| `src/sql/numeric/math.rs` | `sqrt`, `exp`, `ln`, `log`, `power` na `numeric` (0.6.0, 18f): skala wyniku wybierana jak w PostgreSQL, liczenie stałoprzecinkowe z zapasem cyfr; zgodność CI w `data/postgres/numeric.sql` |
 | `src/sql/json.rs` | `Jsonb` (postać binarna), `Json` (sprawdzony tekst): parser z błędami jak w PostgreSQL, nawigacja bez kopiowania (`Node`), kolejność i klucz indeksu, `@>`, `\|\|`, `jsonb_set` itd. |
 | `src/sql/jsonfn.rs` | Operatory i funkcje JSON w SQL: wiązanie typów (`bind_op`, `bind_call`) → `Bound::Json(JsonCall)`, wykonanie (`eval_json`), agregaty `jsonb_agg`/`jsonb_object_agg` |
 | `src/sql/func.rs` | Funkcje skalarne jak w PostgreSQL (tekst, liczby, `extract`/`date_part`/`date_trunc`, `greatest`/`least`, `random`): wiązanie (`bind` → `Bound::Call(Call)`, wybór wariantu jak w PostgreSQL) i wykonanie (`eval_call`); `Call::stable` = funkcja STABLE (nie do indeksu) |
@@ -797,6 +801,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   w AST; `RANGE` z przesunięciem porównuje wartości i wymaga jednej kolumny ORDER BY (42P20), `GROUPS` liczy grupy równych wierszy.
 - **`UPDATE FROM`/`DELETE USING`, `LATERAL` (0.5.0)**: źródła FROM są liczone w całości przed pierwszym zapisem, a wiersz celu zmienia się najwyżej raz.
   Podzapytanie LATERAL (`NodeKind::LateralSelect`) jest liczone dla każdego lewego wiersza i nie bierze udziału w zmianie kolejności JOIN-ów.
+- **Matematyka `numeric` (0.6.0)**: skalę wyniku wyznacza przybliżony rozmiar wyniku liczony na `f64` z tych samych grup po 4 cyfry co w PostgreSQL
+  (`leading`, `ln_exponent`) – nie upraszczać, bo zmieni się liczba cyfr. Potęga całkowita ma osobną drogę (`power_int`), skale jak od PostgreSQL 16.
+  `power` jest na `numeric` tylko, gdy żaden argument nie jest `real`/`double precision`; `log(b, x)` istnieje tylko na `numeric`.
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
   idzie jako `double precision`, `numeric` zostaje `numeric`; `extract` zwraca `numeric` (sekundy ze skalą 6), `date_part` – `double`;
   `date_trunc(date)` daje `timestamptz`. Składnia specjalna (`extract(f FROM x)`, `substring(x FROM a FOR b)`, `position(a IN b)`,
@@ -879,7 +886,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   czeka jak zwykłe `FOR UPDATE` (kolejka zadań na `SKIP LOCKED` działa poprawnie, ale po jednym pracowniku naraz). Blokada w podzapytaniu
   w FROM nie sprawdza reguł (DISTINCT, GROUP BY...) wewnątrz podzapytania.
 - Funkcje skalarne: brak `to_char(interval)` i sufiksu `SP` (`0A000`); `to_date` bez roku → 22008 (PostgreSQL daje datę BC); regex backtrackuje, więc
-  patologiczne wzorce (`(a*)*b`) są wolne; brak `sqrt`/`exp`/`ln`/`log`/`power` dla `numeric` (`0A000` z podpowiedzią rzutowania na `double precision`), `log(b, x)`, `width_bucket`;
+  patologiczne wzorce (`(a*)*b`) są wolne; brak `width_bucket`;
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
 - Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`.
   `LATERAL (SELECT ...)` nie może czytać zapytania zewnętrznego dalej niż tabele po lewej (`0A000`).

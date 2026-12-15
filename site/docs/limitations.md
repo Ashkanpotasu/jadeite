@@ -14,8 +14,8 @@ supported); Jadeite never silently does something different.
   `substring(... FOR escape)` and `SIMILAR TO` work (0.5.0). The regex matcher is backtracking, so pathological
   patterns like `(a*)*b` can be slow (results still match PostgreSQL).
   `to_char(interval, ...)` and the `SP` format suffix give `0A000`. Without a year in a `to_date`/`to_timestamp`
-  pattern PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008`. `sqrt`, `exp`, `ln`, `log` and
-  `power` work on `double precision` but not on `numeric`. SQL/JSON path (`jsonpath`, `@?`, `@@`, `jsonb_path_*`)
+  pattern PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008`. `width_bucket` is
+  missing. SQL/JSON path (`jsonpath`, `@?`, `@@`, `jsonb_path_*`)
   works (0.5.0), but recursive descent has no level bounds (`.**{n}`) and the datetime methods (`.datetime()`,
   `.date()`, `.time()`, `.timestamp()`, ...) are not implemented.
 - **Views:** no `TEMP` or `RECURSIVE` views, and the only `WITH (...)` option is `check_option`. `ALTER VIEW` supports
