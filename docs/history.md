@@ -471,3 +471,10 @@ Zaczęło się od `FF1`–`FF6`, ale stary parser z 0.5.0 miał ciche błędy (`
 czytanie jest napisane od nowa (`sql/format/input.rs`) na podziale wzorca wspólnym z `to_char` (`pattern.rs`). Reguły z kodu PostgreSQL 19.
 Ukryty argument z bieżącym rokiem zniknął: PostgreSQL dla `Y`/`YYY` bierze rok najbliższy 2020, nie bieżącą dekadę. Testy:
 `random_input_never_panics`, `reads_back_what_to_char_wrote`, sondy `data/postgres/to_timestamp.sql`.
+Pętla CI domknięta 15 grudnia 2026: `to_timestamp.expected` (133 wyrażenia) zgodny od pierwszego razu.
+
+## 18j: skróty stref czasowych (15 grudnia 2026)
+
+`datetime::zone_abbreviation`: 145 skrótów o stałym przesunięciu z domyślnej listy PostgreSQL 19, w literałach `timestamptz` i w `to_timestamp`
+(`TZ`). 50 skrótów zależnych od daty (`MSK`...) i pełne nazwy wymagają bazy stref (IANA) – to osobna decyzja, bo oznacza nową zależność
+i aktualizacje danych. Sondy: `data/postgres/time_zones.sql`.

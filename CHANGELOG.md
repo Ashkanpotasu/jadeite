@@ -53,6 +53,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   PostgreSQL) `SP` suffix.
 - `to_timestamp` and `to_date`: the patterns `FF1`–`FF6` (the result is rounded to that precision), `SSSSS`, `IYY`, `AD`/`BC`, `TZH`,
   `TZM`, `WW`, `W`, the `TM` prefix and the `SP` suffix.
+- **Time zone abbreviations** such as `EST`, `CET` and `CEST` in `timestamptz` literals and in `to_timestamp` (pattern `TZ`): the 145 with a
+  fixed offset from PostgreSQL's default list. Those whose offset depends on the date, such as `MSK`, give `0A000`.
 
 ### Fixed
 

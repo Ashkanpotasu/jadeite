@@ -290,6 +290,8 @@ fn to_char_to_date_format() {
         // tekst krótszy niż wzorzec, rok dłuższy niż YYYY, tydzień roku, rok z jednej cyfry
         ("to_date('2024', 'YYYY-MM-DD')", "2024-01-01"), ("to_date('12345-01-02', 'YYYY-MM-DD')", "12345-01-02"),
         ("to_date('2024 10', 'YYYY WW')", "2024-03-04"), ("to_date('5', 'Y')", "2005-01-01"), ("to_date('995', 'YYY')", "1995-01-01"),
+        ("to_timestamp('2024-05-06 03:04 EST', 'YYYY-MM-DD HH24:MI TZ')", "2024-05-06 08:04:00+00"),
+        ("timestamptz '2024-05-06 03:04:05 cest'", "2024-05-06 01:04:05+00"), ("timestamp '2024-05-06 03:04:05 EST'", "2024-05-06 03:04:05"),
         ("to_timestamp('2024-05-06 03:04-05:30', 'YYYY-MM-DD HH24:MITZH:TZM')", "2024-05-06 08:34:00+00"),
         ("to_timestamp(1709211909)", "2024-02-29 13:05:09+00"),
         ("to_timestamp('29 Feb 2024 13:05', 'DD Mon YYYY HH24:MI')", "2024-02-29 13:05:00+00"),
@@ -310,7 +312,9 @@ fn to_char_to_date_format() {
         assert_eq!(show(&db, &format!("SELECT {e}")), want, "{e}");
     }
     for (sql, want) in [
-        ("SELECT to_timestamp('2024-01-01 03:04 EST', 'YYYY-MM-DD HH24:MI TZ')", "0A000"),
+        ("SELECT to_timestamp('2024-01-01 03:04 MSK', 'YYYY-MM-DD HH24:MI TZ')", "0A000"),
+        ("SELECT timestamptz '2024-01-01 03:04 MSK'", "0A000"), ("SELECT timestamptz '2024-01-01 03:04 XYZ'", "22007"),
+        ("SELECT to_timestamp('2024-01-01 03:04 XYZ', 'YYYY-MM-DD HH24:MI TZ')", "22007"),
         ("SELECT to_timestamp('2024-01-01 13:00', 'YYYY-MM-DD HH12:MI')", "22007"),
         ("SELECT to_date('2024-10-05', 'YYYY-IW-DD')", "22007"), ("SELECT to_date('44 BC', 'YYYY BC')", "22008"),
         ("CREATE INDEX i ON moments ((to_date(s, 'YYYY')))", "42P17"),

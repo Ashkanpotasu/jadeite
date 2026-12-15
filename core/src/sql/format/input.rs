@@ -4,7 +4,7 @@
 //! inaczej bierze wszystkie. Tekst krótszy niż wzorzec nie jest błędem (brakujące pola zostają domyślne), a nadmiarowy jest pomijany.
 //! Pole równe 0 znaczy „nie podano” (`2024-00-10` to styczeń).
 
-use super::super::datetime::{DAY, check_date, check_timestamp, civil_from_days, days_from_civil, round_us};
+use super::super::datetime::{DAY, check_date, check_timestamp, civil_from_days, days_from_civil, round_us, zone_abbreviation};
 use super::super::interval::days_in_month;
 use super::pattern::{Key, Node, parse};
 use super::{DAYS, MONTHS, roman};
@@ -41,6 +41,8 @@ struct Parsed {
     zone_sign: i64,
     zone_hour: i64,
     zone_min: i64,
+    /// Przesunięcie ze skrótu strefy, w mikrosekundach; liczy się, gdy nie ma `zone_sign`.
+    zone_offset: i64,
 }
 
 /// Wpisuje pole; dwie różne wartości tego samego pola to błąd.
@@ -255,11 +257,18 @@ fn field(p: &mut Parsed, s: &mut Input, key: &Key, last: bool, extra: i64) -> Re
             p.micros *= scale(len, 6);
         }
         "TZ" if s.peek().is_some_and(|b| b.is_ascii_alphabetic()) => {
-            // inne skróty stref PostgreSQL zna, ale Jadeite ma tylko UTC
-            if s.name(["ZULU", "UTC", "GMT", "Z"], word).is_err() {
-                return Err(sql_err("0A000", "time zone abbreviations other than UTC are not supported"));
-            }
+            // najdłuższy znany skrót na początku tekstu
+            let letters = s.s[s.at..].iter().take(10).take_while(|b| b.is_ascii_alphabetic()).count();
+            let found = (1..=letters).rev().find_map(|n| {
+                let name = std::str::from_utf8(&s.s[s.at..s.at + n]).ok()?;
+                Some((n, zone_abbreviation(name)?))
+            });
+            let Some((n, offset)) = found else {
+                return Err(s.invalid(word).with_detail("Time zone abbreviation is not recognized."));
+            };
+            p.zone_offset = offset?;
             p.zone_sign = 0;
+            s.at += n;
         }
         "TZ" | "OF" => {
             p.zone_sign = zone_sign(s);
@@ -417,7 +426,10 @@ pub fn to_date(input: &str, pattern: &str) -> Result<i32> {
 pub fn to_timestamp(input: &str, pattern: &str) -> Result<i64> {
     let p = read(input, pattern)?;
     let (days, time) = assemble(&p, input)?;
-    let offset = p.zone_sign * (p.zone_hour * 60 + p.zone_min) * 60_000_000;
+    let offset = match p.zone_sign {
+        0 => p.zone_offset,
+        sign => sign * (p.zone_hour * 60 + p.zone_min) * 60_000_000,
+    };
     let us = i64::from(days) * DAY + time - offset;
     check_timestamp(p.precision.map_or(us, |digits| round_us(us, digits)))
 }
@@ -441,7 +453,7 @@ mod tests {
     fn random_input_never_panics() {
         const PIECES: &[&str] = &[
             "2024", "05", "6", "-", "+", " ", ":", ".", ",", "999999999999999999999", "0", "-7", "Feb", "may", "Mon", "am", "P.M.", "ad", "BC", "xii",
-            "utc", "ą", "\u{1F600}", "th", "\t", "2147483647", "-2147483648", "53", "366", "x",
+            "utc", "EST", "msk", "ą", "\u{1F600}", "th", "\t", "2147483647", "-2147483648", "53", "366", "x",
         ];
         let mut seed = 0x9E37_79B9_7F4A_7C15;
         for _ in 0..200_000 {

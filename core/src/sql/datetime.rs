@@ -1,6 +1,7 @@
 //! Daty i czas. Data = dni od 1970-01-01, znacznik czasu = mikrosekundy od 1970-01-01 00:00
 //! (dla `TIMESTAMPTZ` w UTC), godzina = mikrosekundy od północy. Kalendarz gregoriański,
-//! lata 1–294246. Strefa sesji to zawsze UTC; nazwy stref (np. `Europe/Warsaw`) nie są obsługiwane.
+//! lata 1–294246. Strefa sesji to zawsze UTC; nazwy stref (np. `Europe/Warsaw`) nie są obsługiwane, a skróty
+//! (`CET`, `EST`) tylko te o stałym przesunięciu.
 
 use crate::error::{Error, Result, sql_err};
 
@@ -95,10 +96,36 @@ impl Text<'_> {
     }
 }
 
-/// Format ISO: `2024-01-31`, `2024-01-31 12:30[:15[.123456]][+02[:00]]` (także z `T`), `12:30[:15]`.
+/// Skróty stref o stałym przesunięciu (minuty na wschód od UTC): domyślna lista PostgreSQL 19 (`timezone_abbreviations = 'Default'`).
+const ZONES: &[(i64, &str)] = &[
+    (-600, "hst taht"), (-570, "mart"), (-540, "akst gamt"), (-480, "akdt pst"), (-420, "mst pdt"), (-360, "cst galt mdt"),
+    (-300, "act cdt cot est pet"), (-240, "amt ast bot edt"), (-210, "nft nst"), (-180, "adt bra brt clst gft pmst pyst uyt wgt"),
+    (-150, "ndt"), (-120, "brst fnt pmdt uyst wgst"), (-60, "azot egt fnst"), (0, "azost egst gmt uct ut utc wet z zulu"),
+    (60, "bst cet met mez wat wetdst"), (120, "bdst cest cetdst eet ist mest mesz metdst sast"), (180, "eat eest eetdst fet idt"),
+    (210, "irt"), (240, "msd mut ret sct"), (270, "aft"), (300, "must mvt pkt tft tjt uzt"), (345, "npt"),
+    (360, "almt bdt btt kgst pkst uzst xjt yekst"), (390, "mmt"), (420, "almst cxt ict wast"),
+    (480, "awst bnt bort cct hkt myt pht wadt"), (525, "acwst"), (540, "awsst jayt jst kst pwt ulast wdt"), (570, "acst cast"),
+    (600, "aest chut ddut kdt ligt mpt pgt trut yapt"), (630, "acdt acsst cadt lhst sadt"), (660, "aedt aesst pont vut"),
+    (720, "fjt gilt mht nzst nzt tvt wakt wft"), (765, "chast"), (780, "fjst nzdt tot"), (825, "chadt"),
+];
+
+/// Skróty z tej samej listy, których przesunięcie zależy od daty – wymagają pełnej bazy stref, której Jadeite nie ma.
+const DATED_ZONES: &str = "amst anast anat arst art azst azt ckt clt davt easst east fkst fkt gest get gyt iot irkst irkt kgt kost krast krat lhdt \
+    lint lkt magst magt mawt msk novst novt nut omsst omst petst pett pyt sgt tkt tmt ulat vet vlast vlat volt yakst yakt yekt";
+
+/// Przesunięcie (w mikrosekundach) skrótu strefy, np. `CEST`; wielkość liter bez znaczenia. `None` = nieznany skrót.
+pub fn zone_abbreviation(name: &str) -> Option<Result<i64>> {
+    let is = |list: &str| list.split(' ').any(|z| z.eq_ignore_ascii_case(name));
+    if let Some((minutes, _)) = ZONES.iter().find(|(_, list)| is(list)) {
+        return Some(Ok(minutes * 60_000_000));
+    }
+    is(DATED_ZONES).then(|| Err(sql_err("0A000", format!("time zone abbreviation \"{name}\" is not supported (its offset depends on the date)"))))
+}
+
+/// Format ISO: `2024-01-31`, `2024-01-31 12:30[:15[.123456]][+02[:00] | CET]` (także z `T`), `12:30[:15]`.
 pub fn parse(s: &str, type_name: &str) -> Result<Parsed> {
     let invalid = || sql_err("22007", format!("invalid input syntax for type {type_name}: \"{s}\""));
-    parse_inner(s).ok_or_else(invalid)?.map_err(|()| range_error(s))
+    parse_inner(s).ok_or_else(invalid)?
 }
 
 pub fn range_error(s: &str) -> Error {
@@ -106,7 +133,7 @@ pub fn range_error(s: &str) -> Error {
 }
 
 /// `None` = zły format, `Err` = format dobry, ale np. 31 lutego.
-fn parse_inner(s: &str) -> Option<std::result::Result<Parsed, ()>> {
+fn parse_inner(s: &str) -> Option<Result<Parsed>> {
     let mut t = Text(s.trim_matches([' ', '\t', '\n', '\r']));
     let mut p = Parsed::default();
     let mut valid = true;
@@ -119,7 +146,7 @@ fn parse_inner(s: &str) -> Option<std::result::Result<Parsed, ()>> {
         valid = (1..=12).contains(&m) && civil_from_days(days) == (y, m, d);
         p.days = Some(days);
         if t.0.is_empty() {
-            return Some(if valid { Ok(p) } else { Err(()) });
+            return Some(if valid { Ok(p) } else { Err(range_error(s)) });
         }
         if !(t.eat('T') || t.eat('t') || t.eat(' ')) {
             return None;
@@ -142,8 +169,11 @@ fn parse_inner(s: &str) -> Option<std::result::Result<Parsed, ()>> {
     valid &= min < 60 && sec <= 60 && time <= DAY;
     p.time = Some(time);
     t.0 = t.0.trim_start_matches(' ');
-    if ["z", "utc", "gmt"].contains(&t.0.to_ascii_lowercase().as_str()) {
-        p.offset = Some(0);
+    if t.0.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        match zone_abbreviation(t.0)? {
+            Ok(offset) => p.offset = Some(offset),
+            Err(e) => return Some(Err(e)),
+        }
     } else if !t.0.is_empty() {
         let sign = if t.eat('-') { -1 } else if t.eat('+') { 1 } else { return None };
         let (h, m) = match t.0.len() {
@@ -159,7 +189,7 @@ fn parse_inner(s: &str) -> Option<std::result::Result<Parsed, ()>> {
         valid &= h < 16 && m < 60;
         p.offset = Some(sign * (h * 60 + m) * 60_000_000);
     }
-    Some(if valid { Ok(p) } else { Err(()) })
+    Some(if valid { Ok(p) } else { Err(range_error(s)) })
 }
 
 #[cfg(test)]

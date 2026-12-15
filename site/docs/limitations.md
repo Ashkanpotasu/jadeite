@@ -13,7 +13,7 @@ supported); Jadeite never silently does something different.
 - **Functions:** the regex operators `~`, `~*`, `!~`, `!~*`, the `regexp_*` functions, `substring(x FROM pattern)`,
   `substring(... FOR escape)` and `SIMILAR TO` work (0.5.0). The regex matcher is backtracking, so pathological
   patterns like `(a*)*b` can be slow (results still match PostgreSQL).
-  `to_timestamp` knows no time zone abbreviations other than UTC (`0A000`). Without a year in a `to_date`/`to_timestamp`
+  Without a year in a `to_date`/`to_timestamp`
   pattern PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008`. SQL/JSON path (`jsonpath`, `@?`, `@@`, `jsonb_path_*`)
   works (0.5.0), but recursive descent has no level bounds (`.**{n}`) and the datetime methods (`.datetime()`,
   `.date()`, `.time()`, `.timestamp()`, ...) are not implemented.
@@ -28,7 +28,9 @@ supported); Jadeite never silently does something different.
   time, it would not let other writers in anyway). `REFRESH` holds the new rows in memory before writing them. Liquibase `dropAll` does not drop
   materialized views (it does not with PostgreSQL either), unless they read a table that it drops.
 - **Set-returning functions** work only in `FROM`, not in the select list.
-- **Time:** the time zone is always UTC and dates use ISO format only.
+- **Time:** the session time zone is always UTC and dates use ISO format only. Time zone abbreviations with a fixed offset
+  (`EST`, `CET`, ...) are accepted on input (0.6.0); those whose offset depends on the date (`MSK`, ...) give `0A000`. Full names
+  (`Europe/Warsaw`) and `AT TIME ZONE` are not supported.
 - **Special values:** `interval` has no infinity, and `numeric` has no `NaN` or infinity.
 - **`SET`** supports only the `hnsw.*` parameters.
 - **Size limits:** a primary key or index key is at most 512 bytes; a value is at most 1 GiB and is held in memory
