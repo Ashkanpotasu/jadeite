@@ -1816,7 +1816,7 @@ fn lower(c: char) -> char {
 
 /// Działania na datach i NUMERIC.
 #[inline(never)]
-fn exact_math(op: BinOp, t: DataType, l: &Value, r: &Value) -> Result<Value> {
+pub(crate) fn exact_math(op: BinOp, t: DataType, l: &Value, r: &Value) -> Result<Value> {
     if is_interval(t) || matches!(l, Value::Interval(_)) || matches!(r, Value::Interval(_)) {
         return interval_math(op, t, l, r);
     }

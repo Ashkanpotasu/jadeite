@@ -6,11 +6,11 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use super::ast::{Expr, FrameEdge, Over};
+use super::ast::{BinOp, Expr, FrameEdge, FrameMode, Over};
 use super::expr::{Aggregate, Binder, Bound, Subqueries, Ty, Typed, coerce, common_type, output};
 use super::plan::{SortKey, row_count};
 use super::run::{self, Accumulator, Cx, compare_keys};
-use super::types::{DataType, Value};
+use super::types::{DataType, Value, compare};
 use crate::error::{Result, sql_err, sql_err_at, no_match};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,8 +43,8 @@ enum WindowFunc {
 /// Które wiersze partycji widzi funkcja liczona dla danego wiersza.
 #[derive(Debug, Clone, PartialEq)]
 struct Frame {
-    /// ROWS liczy wiersze; RANGE traktuje wiersze równe według ORDER BY jak jeden.
-    rows: bool,
+    /// ROWS liczy wiersze; RANGE wartości ORDER BY; GROUPS grupy wierszy równych według ORDER BY.
+    mode: FrameMode,
     start: Edge,
     end: Edge,
 }
@@ -188,13 +188,17 @@ impl Binder<'_> {
             ty.require(false)?;
             sort.push(SortKey { expr, desc: false, nulls_first: false });
         }
+        let mut order_ty = None;
         for i in &o.order {
             let (expr, ty) = self.output(&i.expr)?;
             ty.require(true)?;
+            if order_ty.is_none() {
+                order_ty = Some(ty);
+            }
             sort.push(SortKey { expr, desc: i.desc, nulls_first: i.nulls_first });
         }
         let Some(f) = &o.frame else {
-            return Ok((sort, o.partition.len(), Frame { rows: false, start: Edge::First, end: Edge::Current }));
+            return Ok((sort, o.partition.len(), Frame { mode: FrameMode::Range, start: Edge::First, end: Edge::Current }));
         };
         let wrong = match (&f.start, &f.end) {
             (FrameEdge::Last, _) => Some("frame start cannot be UNBOUNDED FOLLOWING"),
@@ -208,18 +212,53 @@ impl Binder<'_> {
         if let Some(msg) = wrong {
             return Err(sql_err_at("42P20", msg, pos));
         }
+        let has_offset = matches!(&f.start, FrameEdge::Before(_) | FrameEdge::After(_))
+            || matches!(&f.end, FrameEdge::Before(_) | FrameEdge::After(_));
+        if f.mode == FrameMode::Range && has_offset && sort.len() - o.partition.len() != 1 {
+            return Err(sql_err_at("42P20", "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column", pos));
+        }
         let counts = Binder { reusable: self.reusable, ..Binder::plain(self.params, self.now, None) };
+        let offset = |n: &Expr| -> Result<Bound> {
+            if f.mode == FrameMode::Range {
+                // przesunięcie jest wartością dopasowaną do typu kolumny ORDER BY (numeric/interval/data)
+                let (b, bt) = counts.bind(n).map_err(|err| match err {
+                    crate::error::Error::Sql(s) if s.code == "42703" => {
+                        sql_err("42P10", "argument of RANGE offset must not contain variables")
+                    }
+                    err => err,
+                })?;
+                let interval = DataType::Interval(super::interval::IntervalFields::All, None);
+                let target = match order_ty {
+                    Some(DataType::Date) => DataType::BigInt,
+                    Some(DataType::Timestamp(_) | DataType::Timestamptz(_) | DataType::Time(_)) | Some(DataType::Interval(..)) => interval,
+                    _ => DataType::Numeric(None),
+                };
+                let (e, t) = if matches!(bt, Ty::Unknown) { output(coerce((b, bt), target)?)? } else { output((b, bt))? };
+                let ok = match order_ty {
+                    Some(DataType::Date) => matches!(t, DataType::SmallInt | DataType::Integer | DataType::BigInt),
+                    Some(DataType::Timestamp(_) | DataType::Timestamptz(_) | DataType::Time(_)) | Some(DataType::Interval(..)) => {
+                        matches!(t, DataType::Interval(..))
+                    }
+                    _ => t.is_number(),
+                };
+                if !ok {
+                    return Err(sql_err("42804", format!("RANGE offset must be numeric or interval, not type {}", t.base_name())));
+                }
+                Ok(e)
+            } else {
+                row_count(&counts, Some(n), "ROWS")?.ok_or_else(|| null_offset("frame"))
+            }
+        };
         let edge = |e: &FrameEdge| {
-            let count = |e| row_count(&counts, Some(e), "ROWS")?.ok_or_else(|| null_offset("frame"));
             Ok::<_, crate::error::Error>(match e {
                 FrameEdge::First => Edge::First,
-                FrameEdge::Before(n) => Edge::Before(count(n)?),
+                FrameEdge::Before(n) => Edge::Before(offset(n)?),
                 FrameEdge::Current => Edge::Current,
-                FrameEdge::After(n) => Edge::After(count(n)?),
+                FrameEdge::After(n) => Edge::After(offset(n)?),
                 FrameEdge::Last => Edge::Last,
             })
         };
-        Ok((sort, o.partition.len(), Frame { rows: f.rows, start: edge(&f.start)?, end: edge(&f.end)? }))
+        Ok((sort, o.partition.len(), Frame { mode: f.mode, start: edge(&f.start)?, end: edge(&f.end)? }))
     }
 }
 
@@ -227,30 +266,63 @@ fn null_offset(which: &str) -> crate::error::Error {
     sql_err("22004", format!("{which} offset must not be null"))
 }
 
+/// Wartość przesunięta o przesunięcie RANGE (`v + off` albo `v - off`); typ jak kolumna ORDER BY.
+fn shift_value(v: &Value, off: &Value, add: bool) -> Result<Value> {
+    let ok = match (v, off) {
+        (Value::Interval(_), Value::Interval(_)) => true,
+        (Value::Date(_), o) => o.as_i64().is_some(),
+        (Value::Timestamp(_) | Value::Timestamptz(_) | Value::Time(_), Value::Interval(_)) => true,
+        (Value::Numeric(_) | Value::Integer(_) | Value::BigInt(_) | Value::SmallInt(_) | Value::Double(_) | Value::Real(_), o) => {
+            !matches!(o, Value::Interval(_)) && o.as_numeric().is_some()
+        }
+        _ => false,
+    };
+    if !ok {
+        return Err(sql_err("42804", "RANGE with offset PRECEDING/FOLLOWING is not supported for this ORDER BY column type"));
+    }
+    let t = match v {
+        Value::Timestamptz(_) => DataType::Timestamptz(6),
+        Value::Timestamp(_) => DataType::Timestamp(6),
+        Value::Time(_) => DataType::Time(6),
+        Value::Date(_) => DataType::Date,
+        _ => DataType::Numeric(None),
+    };
+    super::expr::exact_math(if add { BinOp::Add } else { BinOp::Sub }, t, v, off)
+}
+
+/// Pierwszy wiersz (względem początku partycji) spełniający warunek granicy RANGE.
+/// Wartości nie-NULL są posortowane rosnąco (desc=false) albo malejąco (desc=true).
+fn range_search(vals: &[Value], nn_start: usize, nn_end: usize, bound: &Value, desc: bool, is_from: bool) -> usize {
+    let slice = &vals[nn_start..nn_end];
+    let rel = match (desc, is_from) {
+        (false, true) => slice.partition_point(|x| compare(x, bound) == Ordering::Less),
+        (false, false) => slice.partition_point(|x| compare(x, bound) != Ordering::Greater),
+        (true, true) => slice.partition_point(|x| compare(x, bound) == Ordering::Greater),
+        (true, false) => slice.partition_point(|x| compare(x, bound) != Ordering::Less),
+    };
+    nn_start + rel
+}
+
 // ---------------------------------------------------------------- wykonanie
 
-/// Brzeg ramki z policzonym przesunięciem.
+/// Rodzaj brzegu ramki (przesunięcie liczone osobno, zależnie od trybu).
 #[derive(Clone, Copy, PartialEq)]
 enum At {
     First,
-    Before(usize),
+    Before,
     Current,
-    After(usize),
+    After,
     Last,
 }
 
-fn edge(e: &Edge, which: &str, cx: &Cx) -> Result<At> {
-    let count = |e| {
-        let n = run::row_count(Some(e), cx, &format!("{which} offset"), "22013")?.ok_or_else(|| null_offset(which))?;
-        Ok::<_, crate::error::Error>(usize::try_from(n).unwrap_or(usize::MAX))
-    };
-    Ok(match e {
+fn edge(e: &Edge) -> At {
+    match e {
         Edge::First => At::First,
-        Edge::Before(n) => At::Before(count(n)?),
+        Edge::Before(_) => At::Before,
         Edge::Current => At::Current,
-        Edge::After(n) => At::After(count(n)?),
+        Edge::After(_) => At::After,
         Edge::Last => At::Last,
-    })
+    }
 }
 
 /// Dopisuje do wierszy (o szerokości `width`) po jednej kolumnie na każdą funkcję okna.
@@ -284,7 +356,7 @@ pub fn run(windows: &[Window], width: usize, mut rows: Vec<Vec<Value>>, cx: &Cx)
             for (i, w) in windows.iter().enumerate().skip(first) {
                 if w.sort == *sort && w.partition == partition {
                     done[i] = true;
-                    let part = Partition { rows: &rows[start..end], peers: &peers, cx };
+                    let part = Partition { rows: &rows[start..end], peers: &peers, cx, sort, partition };
                     let values = part.values(w)?;
                     rows[start..end].iter_mut().zip(values).for_each(|(r, v)| r[width + i] = v);
                 }
@@ -299,6 +371,8 @@ struct Partition<'a, 'c> {
     rows: &'a [Vec<Value>],
     peers: &'a [Range<usize>],
     cx: &'a Cx<'c>,
+    sort: &'a [SortKey],
+    partition: usize,
 }
 
 impl Partition<'_, '_> {
@@ -306,27 +380,172 @@ impl Partition<'_, '_> {
         Ok(super::expr::eval(e, &self.rows[row], Some(self.cx))?.into_owned())
     }
 
+    /// Zakres wierszy ramki dla wiersza `i`, zależnie od trybu (ROWS/RANGE/GROUPS).
+    fn frame_fn(&self, w: &Window, start: At, end: At) -> Result<Box<dyn Fn(usize) -> Range<usize> + '_>> {
+        let len = self.rows.len();
+        match w.frame.mode {
+            FrameMode::Rows => {
+                let s = self.count_offset(&w.frame.start, "frame starting")?;
+                let e = self.count_offset(&w.frame.end, "frame ending")?;
+                Ok(Box::new(move |i| {
+                    let from = match start {
+                        At::First => 0,
+                        At::Before => i.saturating_sub(s),
+                        At::Current => i,
+                        At::After => i.saturating_add(s).min(len),
+                        At::Last => len,
+                    };
+                    let to = match end {
+                        At::First => 0,
+                        At::Before => (i + 1).saturating_sub(e),
+                        At::Current => i + 1,
+                        At::After => (i + 1).saturating_add(e).min(len),
+                        At::Last => len,
+                    };
+                    from..to.max(from)
+                }))
+            }
+            FrameMode::Groups => {
+                let s = self.count_offset(&w.frame.start, "frame starting")?;
+                let e = self.count_offset(&w.frame.end, "frame ending")?;
+                let (groups, group_of) = self.groups();
+                let ng = groups.len();
+                Ok(Box::new(move |i| {
+                    let g = group_of[i];
+                    let from = match start {
+                        At::First => 0,
+                        At::Before => g.checked_sub(s).map_or(0, |x| groups[x].start),
+                        At::Current => groups[g].start,
+                        At::After => if g + s < ng { groups[g + s].start } else { len },
+                        At::Last => len,
+                    };
+                    let to = match end {
+                        At::First => 0,
+                        At::Before => g.checked_sub(e).map_or(0, |x| groups[x].end),
+                        At::Current => groups[g].end,
+                        At::After => if g + e < ng { groups[g + e].end } else { len },
+                        At::Last => len,
+                    };
+                    from..to.max(from)
+                }))
+            }
+            FrameMode::Range => {
+                let has_offset = matches!(start, At::Before | At::After) || matches!(end, At::Before | At::After);
+                if has_offset {
+                    return self.range_frame(w, start, end);
+                }
+                // tylko UNBOUNDED/CURRENT ROW: zakresy grup równych według ORDER BY
+                let peers = self.peers;
+                Ok(Box::new(move |i| {
+                    let p = &peers[i];
+                    let from = match start {
+                        At::First => 0,
+                        At::Current => p.start,
+                        At::Last => len,
+                        _ => unreachable!("RANGE without offset"),
+                    };
+                    let to = match end {
+                        At::First => 0,
+                        At::Current => p.end,
+                        At::Last => len,
+                        _ => unreachable!("RANGE without offset"),
+                    };
+                    from..to.max(from)
+                }))
+            }
+        }
+    }
+
+    /// Przesunięcie całkowite (ROWS/GROUPS): nieujemna liczba wierszy/grup.
+    fn count_offset(&self, e: &Edge, which: &str) -> Result<usize> {
+        match e {
+            Edge::Before(b) | Edge::After(b) => {
+                let n = run::row_count(Some(b), self.cx, &format!("{which} offset"), "22013")?
+                    .ok_or_else(|| null_offset(which))?;
+                Ok(usize::try_from(n).unwrap_or(usize::MAX))
+            }
+            _ => Ok(0),
+        }
+    }
+
+    /// Przesunięcie wartościowe (RANGE): nieujemna liczba albo interwał.
+    fn value_offset(&self, e: &Edge, which: &str) -> Result<Option<Value>> {
+        match e {
+            Edge::Before(b) | Edge::After(b) => {
+                let v = super::expr::eval(b, &[], Some(self.cx))?.into_owned();
+                if v.is_null() {
+                    return Err(null_offset(which));
+                }
+                let neg = match &v {
+                    Value::Interval(i) => i.span() < 0,
+                    _ => v.as_numeric().is_some_and(|n| n.is_negative()),
+                };
+                if neg {
+                    return Err(sql_err("22013", format!("{which} offset must not be negative")));
+                }
+                Ok(Some(v))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Grupy wierszy równych według ORDER BY i indeks grupy każdego wiersza.
+    fn groups(&self) -> (Vec<Range<usize>>, Vec<usize>) {
+        let mut groups: Vec<Range<usize>> = Vec::new();
+        let mut group_of = vec![0; self.rows.len()];
+        for (i, p) in self.peers.iter().enumerate() {
+            if groups.last() != Some(p) {
+                groups.push(p.clone());
+            }
+            group_of[i] = groups.len() - 1;
+        }
+        (groups, group_of)
+    }
+
+    /// Ramka wartościowa RANGE: wiersze, których wartość ORDER BY mieści się w granicach
+    /// wyznaczonych przez przesunięcia od wartości bieżącego wiersza.
+    fn range_frame(&self, w: &Window, start: At, end: At) -> Result<Box<dyn Fn(usize) -> Range<usize> + '_>> {
+        let len = self.rows.len();
+        let key = &self.sort[self.partition];
+        let desc = key.desc;
+        let vals: Vec<Value> = (0..len).map(|j| self.eval(&key.expr, j)).collect::<Result<_>>()?;
+        let so = self.value_offset(&w.frame.start, "frame starting")?;
+        let eo = self.value_offset(&w.frame.end, "frame ending")?;
+        let nn_start = vals.iter().position(|v| !v.is_null()).unwrap_or(len);
+        let nn_end = vals.iter().rposition(|v| !v.is_null()).map_or(nn_start, |p| p + 1);
+        let mut ranges = Vec::with_capacity(len);
+        for i in 0..len {
+            let v = &vals[i];
+            let peers = &self.peers[i];
+            let boundary = |at: At, off: &Option<Value>, is_from: bool| -> Result<usize> {
+                Ok(match at {
+                    At::First => 0,
+                    At::Last => len,
+                    At::Current => if is_from { peers.start } else { peers.end },
+                    At::Before | At::After => {
+                        // NULL nie porównuje się z przesunięciem: zostaje grupa równych (jak CURRENT ROW)
+                        if v.is_null() {
+                            if is_from { peers.start } else { peers.end }
+                        } else {
+                            let off = off.as_ref().ok_or_else(|| sql_err("XX000", "missing RANGE offset"))?;
+                            let add = (at == At::After) != desc;
+                            let b = shift_value(v, off, add)?;
+                            range_search(&vals, nn_start, nn_end, &b, desc, is_from)
+                        }
+                    }
+                })
+            };
+            let from = boundary(start, &so, true)?;
+            let to = boundary(end, &eo, false)?;
+            ranges.push(from..to.max(from));
+        }
+        Ok(Box::new(move |i| ranges[i].clone()))
+    }
+
     fn values(&self, w: &Window) -> Result<Vec<Value>> {
         let len = self.rows.len();
-        let (start, end) = (edge(&w.frame.start, "frame starting", self.cx)?, edge(&w.frame.end, "frame ending", self.cx)?);
-        let frame = |i: usize| {
-            let peers = if w.frame.rows { i..i + 1 } else { self.peers[i].clone() };
-            let from = match start {
-                At::First => 0,
-                At::Before(n) => i.saturating_sub(n),
-                At::Current => peers.start,
-                At::After(n) => i.saturating_add(n).min(len),
-                At::Last => len,
-            };
-            let to = match end {
-                At::First => 0,
-                At::Before(n) => (i + 1).saturating_sub(n),
-                At::Current => peers.end,
-                At::After(n) => (i + 1).saturating_add(n).min(len),
-                At::Last => len,
-            };
-            from..to.max(from)
-        };
+        let (start, end) = (edge(&w.frame.start), edge(&w.frame.end));
+        let frame = self.frame_fn(w, start, end)?;
         if let WindowFunc::Aggregate(a) = &w.func {
             return self.aggregate(a, start, end, frame);
         }

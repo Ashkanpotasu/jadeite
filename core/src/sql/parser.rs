@@ -2748,20 +2748,26 @@ impl<'a> Parser<'a> {
             self.expect_kw("by")?;
             over.order = self.comma_list(Self::order_item)?;
         }
-        self.reject(&["groups"])?;
-        let rows = self.is_kw("rows");
-        if rows || self.is_kw("range") {
-            self.advance();
+        let mode = if self.eat_kw("rows") {
+            Some(FrameMode::Rows)
+        } else if self.eat_kw("range") {
+            Some(FrameMode::Range)
+        } else if self.eat_kw("groups") {
+            Some(FrameMode::Groups)
+        } else {
+            None
+        };
+        if let Some(mode) = mode {
             let (start, end) = match self.eat_kw("between") {
                 true => {
-                    let start = self.frame_edge(rows)?;
+                    let start = self.frame_edge()?;
                     self.expect_kw("and")?;
-                    (start, self.frame_edge(rows)?)
+                    (start, self.frame_edge()?)
                 }
-                false => (self.frame_edge(rows)?, FrameEdge::Current),
+                false => (self.frame_edge()?, FrameEdge::Current),
             };
             self.reject(&["exclude"])?;
-            over.frame = Some(OverFrame { rows, start, end });
+            over.frame = Some(OverFrame { mode, start, end });
         } else if over == Over::default() && matches!(self.peek(), Tok::Word(_) | Tok::Quoted(_)) {
             return Err(self.unsupported("a window based on another window"));
         }
@@ -2769,7 +2775,7 @@ impl<'a> Parser<'a> {
         Ok(over)
     }
 
-    fn frame_edge(&mut self, rows: bool) -> Result<FrameEdge> {
+    fn frame_edge(&mut self) -> Result<FrameEdge> {
         if self.eat_kws(&["current", "row"]) {
             return Ok(FrameEdge::Current);
         }
@@ -2778,9 +2784,6 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kws(&["unbounded", "following"]) {
             return Ok(FrameEdge::Last);
-        }
-        if !rows {
-            return Err(self.unsupported("RANGE with an offset"));
         }
         let n = self.expr()?;
         match (self.eat_kw("preceding"), self.eat_kw("following")) {

@@ -527,6 +527,23 @@ class DriverTest {
     }
 
     @Test
+    void windowFramesRangeGroups() throws SQLException {
+        try (Connection c = open()) {
+            exec(c, "CREATE TABLE wf (id INT PRIMARY KEY, x INT)");
+            exec(c, "INSERT INTO wf VALUES (1,1),(2,2),(3,2),(4,3),(5,5)");
+            try (Statement s = c.createStatement();
+                 ResultSet rs = s.executeQuery("SELECT sum(x) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS s FROM wf ORDER BY id")) {
+                assertEquals(List.of("5", "8", "8", "12", "8"), rows(rs, "s"));
+            }
+            try (Statement s = c.createStatement();
+                 ResultSet rs = s.executeQuery("SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS s FROM wf ORDER BY id")) {
+                assertEquals(List.of("5", "8", "8", "7", "5"), rows(rs, "s"));
+            }
+            assertEquals("13", one(c, "SELECT sum(x) OVER (ORDER BY x GROUPS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM wf ORDER BY id LIMIT 1"));
+        }
+    }
+
+    @Test
     void sessionSettings() throws SQLException {
         try (Connection c = open(); Connection other = open()) {
             assertEquals("40", one(c, "SHOW hnsw.ef_search"));

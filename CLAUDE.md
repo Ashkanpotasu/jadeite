@@ -22,7 +22,15 @@ sekcję oraz `git status`/`git log`.
 Stan: brak przerwanej pracy. **Wersja 0.5.0 opublikowana w Maven Central 15 grudnia 2026** (tag `v0.5.0`, commit `9fc4c7c`).
 Wersje robocze `0.6.0-SNAPSHOT` / `0.6.0` (`1fdca78`), krok **18a (`INSERT ... ON CONFLICT`, `54300fa`)** i **18b (`MERGE`, `4a301d3`)** zacommitowane.
 **Krok 18c (`WITH` ze zmianą danych) zacommitowany (`9e3cd91`).**
-**Krok 18d (`NATURAL JOIN`) ZROBIONY – niezacommitowany, czeka na commit właściciela** (opis w czacie):
+**Krok 18d (`NATURAL JOIN`) zacommitowany (`4f5d63f` + pętla CI `71b27a2`).**
+**Krok 18e (ramki okien `RANGE`/`GROUPS`) ZROBIONY – niezacommitowany, czeka na commit właściciela** (opis w czacie):
+AST `FrameMode {Rows,Range,Groups}` zamiast `OverFrame.rows: bool`; parser przyjmuje `GROUPS` i offsety `RANGE`;
+`window.rs`: `Frame.mode`, `frame_fn` (ROWS = wiersze, GROUPS = grupy równe przez `groups()`, RANGE = wartościowo
+przez `range_frame` + `shift_value`/`range_search` na `expr::exact_math`); RANGE bez offsetów = grupy równe (peers);
+offset RANGE rzutowany do typu kolumny ORDER BY (numeric/interval/data), wymaga dokładnie 1 kolumny ORDER BY (42P20),
+ujemny offset 22013; NULL zostaje w grupie równych. Testy `window_frames_range_groups`, `window_frames_range_datetime_null`
+(Rust) + `windowFramesRangeGroups` (JDBC); sondy CI `data/postgres/window.sql`. Istniejące testy `window_functions`/`error_codes`
+zaktualizowane (RANGE z offsetem i GROUPS były „niewspierane").
 `NATURAL [INNER|LEFT [OUTER]|RIGHT [OUTER]|FULL [OUTER]] JOIN` – wspólne kolumny obu stron wyznaczane w planerze
 (`plan::natural_columns`), scalone jak `USING` (wspólne najpierw w `SELECT *`); brak wspólnych = CROSS; `ON`/`USING`
 przy `NATURAL` → 42601, dwuznaczna wspólna kolumna → 42702. AST `JoinOn::Natural`, parser `joined()`, planer `node()`
@@ -494,7 +502,10 @@ czas i awarie – jak TigerBeetle).
       - ✅ **18d** `NATURAL JOIN` (15 grudnia 2026): `NATURAL [INNER|LEFT|RIGHT|FULL] JOIN` na wspólnych kolumnach
         (`plan::natural_columns`, scalanie jak `USING`); brak wspólnych = CROSS; `ON`/`USING` przy `NATURAL` → 42601,
         dwuznaczna kolumna → 42702; testy `natural_join` + `naturalJoin`.
-      - kolejne: ramki okien `RANGE`/`GROUPS`, matematyka `numeric` (`sqrt`/`exp`/`ln`/`log`/`power`), `to_char(interval, ...)`,
+      - ✅ **18e** ramki okien `RANGE`/`GROUPS` (15 grudnia 2026): `FrameMode`, offsety wartościowe RANGE
+        (numeric/interval/data, 1 kolumna ORDER BY) i grupowe GROUPS; testy `window_frames_range_groups` +
+        `window_frames_range_datetime_null` + `windowFramesRangeGroups`; sondy `window.sql`.
+      - kolejne: matematyka `numeric` (`sqrt`/`exp`/`ln`/`log`/`power`), `to_char(interval, ...)`,
         metody datetime w `jsonpath` (i opcjonalnie `.**{n}`).
     - **JDBC i serwer:** `Statement.setQueryTimeout` + `Statement.cancel()` (lokalnie i po TCP), `ParameterMetaData`,
       `getBlob`/`getClob`, zamykanie baz `mem:` z `keepAlive=true`.

@@ -35,6 +35,10 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **`NATURAL JOIN`** (`NATURAL [INNER | LEFT [OUTER] | RIGHT [OUTER] | FULL [OUTER]] JOIN`): joins on all columns the two
   sides have in common, merging them in the output like `USING` (common columns first); with no common columns it is a
   cross join. Specifying `ON` or `USING` with `NATURAL` is a syntax error (`42601`), and an ambiguous common column gives `42702`.
+- **Window frames `RANGE` and `GROUPS`** (in addition to `ROWS`): `RANGE BETWEEN offset PRECEDING/FOLLOWING` selects rows by
+  ORDER BY value (numeric offsets, or interval offsets for date/time columns; requires exactly one ORDER BY column, `42P20`
+  otherwise), and `GROUPS` counts peer groups of equal ORDER BY values. Both support `UNBOUNDED`/`CURRENT ROW`/offset edges,
+  ascending and descending order, and NULL peer groups; negative offsets give `22013`.
 
 ## [0.5.0] – 2026-12-15
 

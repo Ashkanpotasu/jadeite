@@ -555,10 +555,17 @@ pub struct Over {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverFrame {
-    /// ROWS, a nie RANGE.
-    pub rows: bool,
+    pub mode: FrameMode,
     pub start: FrameEdge,
     pub end: FrameEdge,
+}
+
+/// Jednostka ramki okna: ROWS (wiersze), RANGE (wartości ORDER BY), GROUPS (grupy równe).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FrameMode {
+    Rows,
+    Range,
+    Groups,
 }
 
 #[derive(Debug, Clone, PartialEq)]

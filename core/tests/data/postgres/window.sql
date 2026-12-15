@@ -1,0 +1,16 @@
+-- Ramki okien RANGE i GROUPS (0.6.0). Wyniki liczy zadanie CI `postgres`.
+-- Suma sum ramkowych po wierszach (x = 1,2,2,3,5) jako suma kontrolna.
+sum(s) FROM (SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) s FROM (VALUES (1),(2),(2),(3),(5)) t(x)) z
+sum(s) FROM (SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) s FROM (VALUES (1),(2),(2),(3),(5)) t(x)) z
+sum(s) FROM (SELECT sum(x) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) s FROM (VALUES (1),(2),(2),(3),(5)) t(x)) z
+sum(s) FROM (SELECT sum(x) OVER (ORDER BY x GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING) s FROM (VALUES (1),(2),(2),(3),(5)) t(x)) z
+sum(s) FROM (SELECT sum(x) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) s FROM (VALUES (1),(2),(2),(3),(5)) t(x)) z
+sum(s) FROM (SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) s FROM (VALUES (1),(2),(2),(3),(5)) t(x)) z
+sum(s) FROM (SELECT sum(x) OVER (ORDER BY x GROUPS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) s FROM (VALUES (1),(2),(2),(3),(5)) t(x)) z
+sum(s) FROM (SELECT sum(x) OVER (ORDER BY x DESC RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) s FROM (VALUES (1),(2),(2),(3),(5)) t(x)) z
+sum(s) FROM (SELECT sum(x) OVER (ORDER BY x DESC GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) s FROM (VALUES (1),(2),(2),(3),(5)) t(x)) z
+-- pierwszy wiersz ramki GROUPS (first_value)
+sum(s) FROM (SELECT first_value(x) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) s FROM (VALUES (1),(2),(2),(3),(5)) t(x)) z
+-- NULL: grupa równych NULL
+sum(s) FROM (SELECT sum(x) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) s FROM (VALUES (NULL),(NULL),(1),(2)) t(x)) z
+count(s) FROM (SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) s FROM (VALUES (NULL),(NULL),(1),(2)) t(x)) z

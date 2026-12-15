@@ -2653,8 +2653,8 @@ fn window_functions() {
         ("SELECT ntile(0) OVER () FROM s", "22014"), ("SELECT nth_value(n, 0) OVER () FROM s", "22016"), ("SELECT ntile('a'::text) OVER () FROM s", "42883"),
         ("SELECT sum(n) OVER (ROWS -1 PRECEDING) FROM s", "22013"), ("SELECT sum(n) OVER (ROWS NULL PRECEDING) FROM s", "22004"),
         ("SELECT sum(n) OVER (ROWS n PRECEDING) FROM s", "42P10"), ("SELECT sum(n) OVER (ROWS 1 FOLLOWING) FROM s", "42P20"),
-        ("SELECT sum(n) OVER (ROWS UNBOUNDED FOLLOWING) FROM s", "42P20"), ("SELECT sum(n) OVER (ORDER BY n RANGE 1 PRECEDING) FROM s", "0A000"),
-        ("SELECT sum(n) OVER (ORDER BY n GROUPS CURRENT ROW) FROM s", "0A000"), ("SELECT sum(n) OVER (w ORDER BY n) FROM s WINDOW w AS ()", "0A000"),
+        ("SELECT sum(n) OVER (ROWS UNBOUNDED FOLLOWING) FROM s", "42P20"), ("SELECT sum(n) OVER (ORDER BY n RANGE 1 PRECEDING) FROM s", "ok"),
+        ("SELECT sum(n) OVER (ORDER BY n GROUPS CURRENT ROW) FROM s", "ok"), ("SELECT sum(n) OVER (w ORDER BY n) FROM s WINDOW w AS ()", "0A000"),
         ("SELECT lag(n, 1, 'x'::text) OVER () FROM s", "42804"), ("SELECT sum(n) OVER (ROWS 9223372036854775807 PRECEDING) FROM s", "ok"),
         ("SELECT lag(n, -2147483648) OVER () FROM s", "ok"), ("SELECT lead(n, 2147483647) OVER () FROM s", "ok"),
     ] {
@@ -7230,5 +7230,75 @@ fn natural_join() {
     db.execute("CREATE TABLE t4 (id INT)", &[]).unwrap();
     db.execute("INSERT INTO t4 VALUES (1)", &[]).unwrap();
     assert_eq!(code(&db, "SELECT * FROM (t1 JOIN t2 ON t1.x = t2.y) NATURAL JOIN t4"), "42702");
+    db.check_integrity().unwrap();
+}
+
+/// Ramki okien `RANGE` i `GROUPS` (0.6.0), obok istniejących `ROWS`.
+#[test]
+fn window_frames_range_groups() {
+    let db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, x INT)",
+        "INSERT INTO t VALUES (1,1),(2,2),(3,2),(4,3),(5,5)",
+    ]);
+    check(&db, &[
+        // ROWS: przesunięcia liczą wiersze
+        ("SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t ORDER BY id", "3; 5; 7; 10; 8"),
+        // RANGE: przesunięcia liczą wartości (grupy równe wchodzą całe)
+        ("SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t ORDER BY id", "5; 8; 8; 7; 5"),
+        // GROUPS: przesunięcia liczą grupy równe
+        ("SELECT sum(x) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t ORDER BY id", "5; 8; 8; 12; 8"),
+        ("SELECT sum(x) OVER (ORDER BY x GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING) FROM t ORDER BY id", "5; 7; 7; 8; 5"),
+        ("SELECT sum(x) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id", "1; 5; 5; 7; 8"),
+        // domyślna ramka z ORDER BY = RANGE UNBOUNDED PRECEDING .. CURRENT ROW
+        ("SELECT sum(x) OVER (ORDER BY x) FROM t ORDER BY id", "1; 5; 5; 8; 13"),
+        ("SELECT sum(x) OVER (ORDER BY x RANGE UNBOUNDED PRECEDING) FROM t ORDER BY id", "1; 5; 5; 8; 13"),
+        ("SELECT sum(x) OVER (ORDER BY x GROUPS UNBOUNDED PRECEDING) FROM t ORDER BY id", "1; 5; 5; 8; 13"),
+        // RANGE/GROUPS bez ORDER BY: cała partycja jedną grupą
+        ("SELECT sum(x) OVER (GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t ORDER BY id", "13; 13; 13; 13; 13"),
+        // first_value/last_value na ramce GROUPS
+        ("SELECT first_value(x) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t ORDER BY id", "1; 1; 1; 2; 3"),
+        ("SELECT last_value(x) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t ORDER BY id", "2; 3; 3; 5; 5"),
+        // RANGE malejąco
+        ("SELECT sum(x) OVER (ORDER BY x DESC RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t ORDER BY id", "5; 8; 8; 7; 5"),
+        // GROUPS malejąco
+        ("SELECT sum(x) OVER (ORDER BY x DESC GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t ORDER BY id", "5; 8; 8; 12; 8"),
+    ]);
+    // błędy ramek
+    for (sql, want) in [
+        // RANGE z offsetem wymaga dokładnie jednej kolumny ORDER BY
+        ("SELECT sum(x) OVER (ORDER BY x, id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t", "42P20"),
+        ("SELECT sum(x) OVER (RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t", "42P20"),
+        // ujemne przesunięcie
+        ("SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN -1 PRECEDING AND CURRENT ROW) FROM t", "22013"),
+        ("SELECT sum(x) OVER (ORDER BY x GROUPS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM t", "22013"),
+        // niedozwolone kombinacje brzegów
+        ("SELECT sum(x) OVER (ORDER BY x GROUPS BETWEEN CURRENT ROW AND 1 PRECEDING) FROM t", "42P20"),
+        ("SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW) FROM t", "42P20"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    db.check_integrity().unwrap();
+}
+
+/// Ramki `RANGE` z przesunięciem interwałowym/data oraz wartościami NULL (0.6.0).
+#[test]
+fn window_frames_range_datetime_null() {
+    let db = TempDb::with(&[
+        "CREATE TABLE ts (id INT PRIMARY KEY, t TIMESTAMP)",
+        "INSERT INTO ts VALUES (1,'2026-01-01'),(2,'2026-01-02'),(3,'2026-01-02'),(4,'2026-01-04'),(5,'2026-01-08')",
+        "CREATE TABLE d (id INT PRIMARY KEY, dt DATE)",
+        "INSERT INTO d VALUES (1,'2026-01-01'),(2,'2026-01-02'),(3,'2026-01-04')",
+        "CREATE TABLE n (id INT PRIMARY KEY, x INT)",
+        "INSERT INTO n VALUES (1,NULL),(2,NULL),(3,1),(4,2)",
+    ]);
+    check(&db, &[
+        ("SELECT sum(id) OVER (ORDER BY t RANGE BETWEEN '1 day' PRECEDING AND '1 day' FOLLOWING) FROM ts ORDER BY id", "6; 6; 6; 4; 5"),
+        ("SELECT sum(id) OVER (ORDER BY dt RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM d ORDER BY id", "3; 3; 3"),
+        // NULL: GROUPS traktuje NULL-e jako grupę równych
+        ("SELECT sum(x) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM n ORDER BY id", "2; 2; 3; 3"),
+        // NULL z przesunięciem RANGE zostaje w grupie NULL
+        ("SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM n ORDER BY id", "NULL; NULL; 3; 3"),
+        ("SELECT count(*) OVER (ORDER BY x RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM n ORDER BY id", "4; 4; 4; 4"),
+    ]);
     db.check_integrity().unwrap();
 }
