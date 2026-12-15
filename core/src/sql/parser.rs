@@ -51,7 +51,7 @@ const FUTURE_TYPES: &[&str] = &[
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
 const FUTURE_STATEMENTS: &[&str] = &[
     "analyze", "begin", "call", "comment", "commit", "copy", "do", "end", "grant", "lock",
-    "merge", "release", "revoke", "rollback", "savepoint", "start", "table",
+    "release", "revoke", "rollback", "savepoint", "start", "table",
     "vacuum",
 ];
 
@@ -603,7 +603,7 @@ impl<'a> Parser<'a> {
             "select" | "values" | "with" => Ok(Statement::Select(Box::new(self.select()?))),
             "explain" => {
                 self.advance();
-                self.reject(&["analyze", "analyse", "verbose", "insert", "update", "delete"])?;
+                self.reject(&["analyze", "analyse", "verbose", "insert", "update", "delete", "merge"])?;
                 if self.is_op("(") && !self.parenthesized_query() {
                     return Err(self.unsupported("EXPLAIN with options"));
                 }
@@ -615,6 +615,7 @@ impl<'a> Parser<'a> {
             "insert" => self.insert().map(Statement::Insert),
             "update" => self.update().map(Statement::Update),
             "delete" => self.delete(),
+            "merge" => self.merge().map(|m| Statement::Merge(Box::new(m))),
             "truncate" => self.truncate(),
             "create" if self.is_kw_at(1, "table") => self.create_table().map(Statement::CreateTable),
             "drop" if self.is_kw_at(1, "table") => self.drop_table(),
@@ -1589,6 +1590,85 @@ impl<'a> Parser<'a> {
         let using = if self.eat_kw("using") { Some(self.parse_from()?) } else { None };
         let filter = self.where_clause()?;
         Ok(Statement::Delete { table, using, filter, returning: self.returning()? })
+    }
+
+    fn merge(&mut self) -> Result<Merge> {
+        self.advance();
+        self.expect_kw("into")?;
+        self.eat_kw("only");
+        let qualified = matches!(self.peek_at(1), Tok::Op("."));
+        let name = self.table_name()?;
+        self.eat_op("*");
+        let alias = match self.eat_kw("as") {
+            true => Some(self.name()?.text),
+            false => self.alias(&["using"])?,
+        };
+        let table = TableRef { name, system: false, qualified, alias };
+        self.expect_kw("using")?;
+        let (source, _) = self.table_item()?;
+        self.expect_kw("on")?;
+        let on = self.expr()?;
+        let mut clauses = Vec::new();
+        while self.eat_kw("when") {
+            let pos = self.pos();
+            let kind = if self.eat_kw("matched") {
+                MergeWhen::Matched
+            } else {
+                self.expect_kw("not")?;
+                self.expect_kw("matched")?;
+                if self.eat_kw("by") {
+                    if self.eat_kw("source") {
+                        MergeWhen::NotMatchedBySource
+                    } else {
+                        self.expect_kw("target")?;
+                        MergeWhen::NotMatchedByTarget
+                    }
+                } else {
+                    MergeWhen::NotMatchedByTarget
+                }
+            };
+            let condition = if self.eat_kw("and") { Some(self.expr()?) } else { None };
+            self.expect_kw("then")?;
+            let action = if self.eat_kw("do") {
+                self.expect_kw("nothing")?;
+                MergeAction::DoNothing
+            } else if self.eat_kw("delete") {
+                if kind == MergeWhen::NotMatchedByTarget {
+                    return Err(sql_err_at("42601", "DELETE is not supported in WHEN NOT MATCHED [BY TARGET]", pos));
+                }
+                MergeAction::Delete
+            } else if self.eat_kw("update") {
+                if kind == MergeWhen::NotMatchedByTarget {
+                    return Err(sql_err_at("42601", "UPDATE is not supported in WHEN NOT MATCHED [BY TARGET]", pos));
+                }
+                self.expect_kw("set")?;
+                MergeAction::Update(self.assignments()?)
+            } else if self.eat_kw("insert") {
+                if kind != MergeWhen::NotMatchedByTarget {
+                    return Err(sql_err_at("42601", "INSERT is only supported in WHEN NOT MATCHED [BY TARGET]", pos));
+                }
+                let columns = if self.is_op("(") { Some(self.names()?) } else { None };
+                let overriding = self.eat_kws(&["overriding", "system", "value"]);
+                self.reject(&["overriding"])?;
+                let values = if columns.is_none() && self.eat_kws(&["default", "values"]) {
+                    None
+                } else {
+                    self.expect_kw("values")?;
+                    self.expect_op("(")?;
+                    let row = self.comma_list(Self::expr_or_default)?;
+                    self.expect_op(")")?;
+                    Some(row)
+                };
+                MergeAction::Insert { columns, overriding, values }
+            } else {
+                return Err(sql_err_at("42601", "expected INSERT, UPDATE, DELETE, or DO NOTHING after THEN", self.pos()));
+            };
+            clauses.push(MergeClause { kind, condition, action, pos });
+        }
+        if clauses.is_empty() {
+            return Err(sql_err_at("42601", "MERGE requires at least one WHEN clause", self.pos()));
+        }
+        Ok(Merge { table, source, on, clauses, returning: self.returning()? })
     }
 
     /// `ONLY` i `*` dotyczą dziedziczenia tabel, którego nie ma – oba warianty znaczą to samo.

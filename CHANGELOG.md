@@ -17,6 +17,13 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
       `DEFAULT`, subqueries, `RETURNING`, updatable views (including `WHERE` and `WITH CHECK OPTION`), and foreign-key cascades/checks.
     - Matches PostgreSQL error codes: `42P10` (no matching unique constraint), `21000` (cannot affect row a second time in the same command),
       `42702` (ambiguous column reference between target and `EXCLUDED`), `42601` (`DO UPDATE` without target), `23502`/`23514` checked before conflict detection.
+- **`MERGE` (PostgreSQL 17+ semantics)**:
+    - `MERGE INTO target [AS alias] USING source ON condition` with `WHEN MATCHED`, `WHEN NOT MATCHED [BY TARGET]`,
+      and `WHEN NOT MATCHED BY SOURCE`, supporting `UPDATE SET ...` (including array element assignments and `DEFAULT`),
+      `DELETE`, `INSERT [ (cols) ] [ OVERRIDING SYSTEM VALUE ] { VALUES (...) | DEFAULT VALUES }`, and `DO NOTHING`.
+    - `RETURNING` with target/source columns and `merge_action()` (`'INSERT'`, `'UPDATE'`, `'DELETE'`; `42601` outside `MERGE ... RETURNING`).
+    - Enforces `21000` when more than one source row modifies the same target row, supports updatable views (`WHERE` and `WITH CHECK OPTION`)
+      and foreign-key checks/cascades, and hash-indexes simple equality `ON` joins.
 
 ## [0.5.0] – 2026-12-15
 

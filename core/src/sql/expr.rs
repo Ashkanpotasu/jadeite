@@ -714,12 +714,14 @@ pub struct Binder<'a> {
     pub windows: std::result::Result<&'a RefCell<Vec<Window>>, &'static str>,
     /// Klauzula WINDOW.
     pub named_windows: &'a [(Name, Over)],
+    /// Indeks ukrytej kolumny z nazwą akcji `MERGE` dla `merge_action()` w `MERGE ... RETURNING`.
+    pub merge_action: Option<usize>,
 }
 
 impl<'a> Binder<'a> {
     /// Analiza bez tabeli (wartości INSERT, DEFAULT, LIMIT).
     pub fn plain(params: &'a [Value], now: &'a OnceCell<i64>, session: Option<&'a (dyn Lookup + 'a)>) -> Binder<'a> {
-        Binder { tables: &[], merged: &[], outer: None, params, reusable: false, now, session, ctes: None, level: 0, deepest: None, aggregates: None, windows: Err("42P20"), named_windows: &[] }
+        Binder { tables: &[], merged: &[], outer: None, params, reusable: false, now, session, ctes: None, level: 0, deepest: None, aggregates: None, windows: Err("42P20"), named_windows: &[], merge_action: None }
     }
 
     fn sequence(&self, name: &str, func: &str) -> Result<SequenceRef> {
@@ -818,6 +820,10 @@ impl<'a> Binder<'a> {
         let started = || *self.now.get_or_init(super::now);
         let constant = |v: Value, t| Ok((Bound::Const(v), Ty::Is(t)));
         match (name, bound.len()) {
+            ("merge_action", 0) => match self.merge_action {
+                Some(col) => Ok((Bound::Column(col), Ty::Is(DataType::Text))),
+                None => Err(sql_err("42601", "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command")),
+            },
             ("now" | "transaction_timestamp" | "current_timestamp", 0) => {
                 constant(Value::Timestamptz(started()), DataType::Timestamptz(6))
             }

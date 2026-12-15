@@ -6846,3 +6846,273 @@ fn random_on_conflict_matches_model() {
     db.reopen();
     db.check_integrity().unwrap();
 }
+
+/// `MERGE` (PostgreSQL 17+): WHEN MATCHED, WHEN NOT MATCHED [BY TARGET], WHEN NOT MATCHED BY SOURCE,
+/// DO NOTHING, RETURNING + merge_action(), 21000, aliasy, podzapytania/VALUES w USING, widoki i klucze obce.
+#[test]
+fn merge_like_postgres() {
+    let mut db = TempDb::new();
+    for sql in [
+        "CREATE TABLE inv (id INT PRIMARY KEY, name TEXT NOT NULL, qty INT NOT NULL DEFAULT 0, tags INT[])",
+        "CREATE TABLE feed (id INT, name TEXT, delta INT, op TEXT)",
+        "INSERT INTO inv VALUES (1, 'apple', 10, ARRAY[1, 2]), (2, 'banana', 20, ARRAY[3, 4]), (3, 'cherry', 30, ARRAY[5])",
+        "INSERT INTO feed VALUES (1, 'apple', 5, 'add'), (2, 'banana', -20, 'del'), (4, 'date', 40, 'add'), (5, 'skip', 0, 'ignore')",
+    ] {
+        db.execute(sql, &[]).unwrap();
+    }
+
+    // 1. Pełna synchronizacja: MATCHED (DELETE / UPDATE / DO NOTHING), NOT MATCHED BY TARGET (DO NOTHING / INSERT),
+    //    NOT MATCHED BY SOURCE (UPDATE), RETURNING z merge_action()
+    check(&db, &[
+        (
+            "MERGE INTO inv AS t \
+             USING feed AS s ON t.id = s.id \
+             WHEN MATCHED AND s.op = 'del' THEN DELETE \
+             WHEN MATCHED AND s.op = 'add' THEN UPDATE SET qty = t.qty + s.delta, tags[2] = s.delta \
+             WHEN NOT MATCHED AND s.op = 'ignore' THEN DO NOTHING \
+             WHEN NOT MATCHED BY TARGET THEN INSERT (id, name, qty) VALUES (s.id, s.name, s.delta) \
+             WHEN NOT MATCHED BY SOURCE THEN UPDATE SET qty = 0 \
+             RETURNING merge_action(), t.id, t.name, t.qty, t.tags, s.op",
+            "UPDATE|1|apple|15|{1,5}|add; DELETE|2|banana|20|{3,4}|del; INSERT|4|date|40|NULL|add; UPDATE|3|cherry|0|{5}|NULL",
+        ),
+        ("SELECT id, name, qty FROM inv ORDER BY id", "1|apple|15; 3|cherry|0; 4|date|40"),
+    ]);
+
+    // 2. USING (VALUES ...) AS s(...) oraz WHEN NOT MATCHED BY SOURCE THEN DELETE + brak kolizji dla DO NOTHING
+    check(&db, &[
+        (
+            "MERGE INTO inv t \
+             USING (VALUES (1, 100), (6, 60)) AS s(id, q) ON t.id = s.id \
+             WHEN MATCHED THEN UPDATE SET qty = s.q \
+             WHEN NOT MATCHED THEN INSERT (id, name, qty) VALUES (s.id, 'new', s.q) \
+             WHEN NOT MATCHED BY SOURCE AND t.qty = 0 THEN DELETE \
+             RETURNING merge_action(), t.id, t.qty",
+            "UPDATE|1|100; INSERT|6|60; DELETE|3|0",
+        ),
+        ("SELECT id, name, qty FROM inv ORDER BY id", "1|apple|100; 4|date|40; 6|new|60"),
+    ]);
+
+    // 3. Niejednoznaczny ON bez równości (pętla bez hash-indeksu) + self-merge (ta sama tabela z aliasem)
+    assert_eq!(
+        db.execute(
+            "MERGE INTO inv t USING inv s ON t.id = s.id AND s.qty >= 60 \
+             WHEN MATCHED THEN UPDATE SET qty = t.qty + 1",
+            &[],
+        )
+        .unwrap(),
+        2
+    );
+    check(&db, &[("SELECT id, qty FROM inv ORDER BY id", "1|101; 4|40; 6|61")]);
+
+    // 4. Wielokrotne dopasowanie tego samego wiersza celu w jednym MERGE:
+    //    - jeśli jedna akcja to DO NOTHING, druga nadal może zmodyfikować
+    assert_eq!(
+        db.execute(
+            "MERGE INTO inv t USING (VALUES (1, 'skip'), (1, 'go')) AS s(id, op) ON t.id = s.id \
+             WHEN MATCHED AND s.op = 'skip' THEN DO NOTHING \
+             WHEN MATCHED AND s.op = 'go' THEN UPDATE SET qty = 200",
+            &[],
+        )
+        .unwrap(),
+        1
+    );
+    check(&db, &[("SELECT qty FROM inv WHERE id = 1", "200")]);
+    //    - dwie modyfikacje tego samego wiersza celu → 21000 i wycofanie całej komendy
+    assert_eq!(
+        code(
+            &db,
+            "MERGE INTO inv t USING (VALUES (1, 1), (1, 2)) AS s(id, d) ON t.id = s.id \
+             WHEN MATCHED THEN UPDATE SET qty = t.qty + s.d"
+        ),
+        "21000"
+    );
+    assert_eq!(
+        code(
+            &db,
+            "MERGE INTO inv t USING (VALUES (1, 1), (1, 2)) AS s(id, d) ON t.id = s.id \
+             WHEN MATCHED THEN DELETE"
+        ),
+        "21000"
+    );
+    check(&db, &[("SELECT qty FROM inv WHERE id = 1", "200")]);
+
+    // 5. DEFAULT VALUES w WHEN NOT MATCHED THEN INSERT + IDENTITY GENERATED ALWAYS
+    db.execute("CREATE TABLE mid (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v INT DEFAULT 7)", &[]).unwrap();
+    check(&db, &[
+        (
+            "MERGE INTO mid t USING (VALUES (1), (2)) AS s(x) ON t.id = s.x \
+             WHEN NOT MATCHED THEN INSERT DEFAULT VALUES \
+             RETURNING merge_action(), t.id, t.v",
+            "INSERT|1|7; INSERT|2|7",
+        ),
+    ]);
+    assert_eq!(
+        code(&db, "MERGE INTO mid t USING (VALUES (9)) AS s(x) ON t.id = s.x WHEN NOT MATCHED THEN INSERT (id, v) VALUES (9, 1)"),
+        "428C9"
+    );
+    check(&db, &[
+        (
+            "MERGE INTO mid t USING (VALUES (9)) AS s(x) ON t.id = s.x \
+             WHEN NOT MATCHED THEN INSERT (id, v) OVERRIDING SYSTEM VALUE VALUES (s.x, 99) \
+             RETURNING merge_action(), t.id, t.v",
+            "INSERT|9|99",
+        ),
+    ]);
+
+    // 6. Błędy składni, widoczności i merge_action() poza MERGE ... RETURNING
+    for (sql, want) in [
+        ("SELECT merge_action()", "42601"),
+        ("INSERT INTO inv VALUES (99, 'x', 1, NULL) RETURNING merge_action()", "42601"),
+        ("MERGE INTO inv t USING feed s ON t.id = s.id", "42601"),
+        ("MERGE INTO inv t USING feed s ON t.id = s.id WHEN MATCHED THEN INSERT VALUES (1, 'a', 1, NULL)", "42601"),
+        ("MERGE INTO inv t USING feed s ON t.id = s.id WHEN NOT MATCHED THEN DELETE", "42601"),
+        ("MERGE INTO inv t USING feed s ON t.id = s.id WHEN NOT MATCHED BY TARGET AND t.qty > 0 THEN DO NOTHING", "42P01"),
+        ("MERGE INTO inv t USING feed s ON t.id = s.id WHEN NOT MATCHED BY SOURCE AND s.delta > 0 THEN DO NOTHING", "42P01"),
+        ("MERGE INTO inv USING inv ON inv.id = inv.id WHEN MATCHED THEN DO NOTHING", "42712"),
+        ("EXPLAIN MERGE INTO inv t USING feed s ON t.id = s.id WHEN MATCHED THEN DO NOTHING", "0A000"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+
+    // 7. Widok z kolumną obliczaną, WHERE i WITH CHECK OPTION
+    for sql in [
+        "CREATE TABLE mvt (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO mvt VALUES (1, 10), (2, -5)",
+        "CREATE VIEW mvv AS SELECT id, v, v * 10 AS v10 FROM mvt WHERE v > 0 WITH CHECK OPTION",
+    ] {
+        db.execute(sql, &[]).unwrap();
+    }
+    check(&db, &[
+        (
+            "MERGE INTO mvv t USING (VALUES (1, 20), (3, 30)) AS s(id, v) ON t.id = s.id \
+             WHEN MATCHED THEN UPDATE SET v = t.v10 + s.v \
+             WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v) \
+             RETURNING merge_action(), t.id, t.v, t.v10",
+            "UPDATE|1|120|1200; INSERT|3|30|300",
+        ),
+    ]);
+    assert_eq!(
+        code(&db, "MERGE INTO mvv t USING (VALUES (1, -9)) AS s(id, v) ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v"),
+        "44000"
+    );
+    check(&db, &[("SELECT id, v FROM mvt ORDER BY id", "1|120; 2|-5; 3|30")]);
+
+    // 8. Klucze obce (ON DELETE CASCADE i ON UPDATE CASCADE)
+    for sql in [
+        "CREATE TABLE mp (id INT PRIMARY KEY, code INT UNIQUE)",
+        "CREATE TABLE mc (id INT PRIMARY KEY, pcode INT REFERENCES mp(code) ON UPDATE CASCADE ON DELETE CASCADE)",
+        "INSERT INTO mp VALUES (1, 10), (2, 20)",
+        "INSERT INTO mc VALUES (1, 10), (2, 20)",
+    ] {
+        db.execute(sql, &[]).unwrap();
+    }
+    assert_eq!(
+        db.execute(
+            "MERGE INTO mp t USING (VALUES (1, 11)) AS s(id, code) ON t.id = s.id \
+             WHEN MATCHED THEN UPDATE SET code = s.code \
+             WHEN NOT MATCHED BY SOURCE THEN DELETE",
+            &[],
+        )
+        .unwrap(),
+        2
+    );
+    check(&db, &[("SELECT id, pcode FROM mc ORDER BY id", "1|11")]);
+
+    db.reopen();
+    db.check_integrity().unwrap();
+}
+
+/// Losowe operacje MERGE (MATCHED UPDATE/DELETE/DO NOTHING, NOT MATCHED INSERT, NOT MATCHED BY SOURCE DELETE/UPDATE)
+/// porównane z modelem BTreeMap.
+#[test]
+fn random_merge_matches_model() {
+    use std::collections::BTreeMap;
+    let mut db = TempDb::new();
+    db.execute("CREATE TABLE mt (id INT PRIMARY KEY, v INT NOT NULL)", &[]).unwrap();
+    let mut model: BTreeMap<i32, i32> = BTreeMap::new();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    for step in 0..120 {
+        // budujemy losową paczkę 1..6 unikalnych kluczy źródłowych
+        let n = (next() % 6 + 1) as usize;
+        let mut batch: Vec<(i32, i32, i32)> = Vec::new();
+        while batch.len() < n {
+            let id = (next() % 20) as i32;
+            if batch.iter().any(|&(k, _, _)| k == id) {
+                continue;
+            }
+            let v = (next() % 100) as i32;
+            let op = (next() % 3) as i32; // 0 = update, 1 = delete, 2 = do nothing
+            batch.push((id, v, op));
+        }
+        let values_sql: String = batch.iter().map(|(id, v, op)| format!("({id}, {v}, {op})")).collect::<Vec<_>>().join(", ");
+        let prune = next() % 3 == 0;
+        let sql = if prune {
+            format!(
+                "MERGE INTO mt t USING (VALUES {values_sql}) AS s(id, v, op) ON t.id = s.id \
+                 WHEN MATCHED AND s.op = 1 THEN DELETE \
+                 WHEN MATCHED AND s.op = 0 THEN UPDATE SET v = t.v + s.v \
+                 WHEN MATCHED THEN DO NOTHING \
+                 WHEN NOT MATCHED AND s.op <> 1 THEN INSERT (id, v) VALUES (s.id, s.v) \
+                 WHEN NOT MATCHED BY SOURCE AND t.v >= 150 THEN DELETE \
+                 WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v = t.v + 1"
+            )
+        } else {
+            format!(
+                "MERGE INTO mt t USING (VALUES {values_sql}) AS s(id, v, op) ON t.id = s.id \
+                 WHEN MATCHED AND s.op = 1 THEN DELETE \
+                 WHEN MATCHED AND s.op = 0 THEN UPDATE SET v = s.v \
+                 WHEN MATCHED THEN DO NOTHING \
+                 WHEN NOT MATCHED AND s.op <> 1 THEN INSERT (id, v) VALUES (s.id, s.v)"
+            )
+        };
+        let got = db.execute(&sql, &[]).unwrap();
+
+        // model referencyjny
+        let mut want = 0u64;
+        let mut matched_ids = std::collections::HashSet::new();
+        for &(id, v, op) in &batch {
+            if let Some(cur) = model.get(&id).copied() {
+                matched_ids.insert(id);
+                if op == 1 {
+                    model.remove(&id);
+                    want += 1;
+                } else if op == 0 {
+                    model.insert(id, if prune { cur + v } else { v });
+                    want += 1;
+                }
+            } else if op != 1 {
+                model.insert(id, v);
+                matched_ids.insert(id); // nowo wstawiony nie wpada do NOT MATCHED BY SOURCE
+                want += 1;
+            }
+        }
+        if prune {
+            let unmatched: Vec<i32> = model.keys().copied().filter(|k| !matched_ids.contains(k)).collect();
+            for id in unmatched {
+                let cur = model[&id];
+                if cur >= 150 {
+                    model.remove(&id);
+                } else {
+                    model.insert(id, cur + 1);
+                }
+                want += 1;
+            }
+        }
+        assert_eq!(got, want, "step {step}: {sql}");
+        if step % 30 == 29 {
+            db.reopen();
+            db.check_integrity().unwrap();
+        }
+    }
+    let expected: String = model.iter().map(|(id, v)| format!("{id}|{v}")).collect::<Vec<_>>().join("; ");
+    assert_eq!(show(&db, "SELECT id, v FROM mt ORDER BY id"), expected);
+    db.reopen();
+    db.check_integrity().unwrap();
+}

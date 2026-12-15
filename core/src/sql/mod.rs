@@ -233,6 +233,7 @@ impl Prepared {
             ast::Statement::Insert(i) => !i.returning.is_empty(),
             ast::Statement::Update(u) => !u.returning.is_empty(),
             ast::Statement::Delete { returning, .. } => !returning.is_empty(),
+            ast::Statement::Merge(m) => !m.returning.is_empty(),
             _ => false,
         }
     }

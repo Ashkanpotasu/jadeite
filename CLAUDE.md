@@ -20,13 +20,13 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan: brak przerwanej pracy. **Wersja 0.5.0 opublikowana w Maven Central 15 grudnia 2026** (tag `v0.5.0`, commit `9fc4c7c`).
-Wersje robocze `0.6.0-SNAPSHOT` / `0.6.0` zacommitowane (`1fdca78`).
-**Krok 18a (`INSERT ... ON CONFLICT`) gotowy** – **czeka na commit właściciela** (opis w czacie): `ON CONFLICT DO NOTHING`
-(z lub bez targetu), `ON CONFLICT (col | (expr), ...) [WHERE pred]`, `ON CONFLICT ON CONSTRAINT name`,
-`DO UPDATE SET ... [WHERE cond]` z `EXCLUDED.*`, aliasami (`INSERT INTO t AS x`), indeksami częściowymi/wyrażeniowymi,
-przypisaniami tablicowymi, `DEFAULT`, podzapytaniami, `RETURNING`, widokami (`WHERE` + `CHECK OPTION`), kluczami obcymi
-i błędami jak w PG (`42P10`, `42704`, `21000`, `42702`, `42601`, `23502`/`23514`).
-Następne w **0.6.0** (punkt 16 niżej): `MERGE`, `WITH` ze zmianą danych, `NATURAL JOIN`, ramki `RANGE`/`GROUPS`, matematyka
+Wersje robocze `0.6.0-SNAPSHOT` / `0.6.0` (`1fdca78`) i krok **18a (`INSERT ... ON CONFLICT`, `54300fa`)** zacommitowane.
+**Krok 18b (`MERGE`) gotowy i zweryfikowany** – **czeka na commit właściciela** (opis w czacie): `MERGE INTO ... USING ... ON ...` z
+`WHEN MATCHED`, `WHEN NOT MATCHED [BY TARGET]`, `WHEN NOT MATCHED BY SOURCE` (PG 17+), `UPDATE`/`DELETE`/`INSERT`/`DO NOTHING`,
+`RETURNING` + `merge_action()`, `21000`, widokami (`WHERE` + `CHECK OPTION`), kluczami obcymi i hash-indeksem dla prostego `ON`.
+Weryfikacja Rust (15 grudnia 2026): clippy `-D warnings` czysty; `cargo test --release --workspace` i `cargo test --workspace`
+zielone (lib 70, db 43, sql 110+5 ignored – w tym `merge_like_postgres` i `random_merge_matches_model`, zgodność CI 1/1, ffi 8, doctests 8).
+Następne w **0.6.0** (punkt 16 niżej): `WITH` ze zmianą danych, `NATURAL JOIN`, ramki `RANGE`/`GROUPS`, matematyka
 `numeric`, `to_char(interval)`, metody datetime w `jsonpath`; potem JDBC/serwer i benchmark porównawczy / sondy CI.
 
 ## Cel
@@ -467,8 +467,9 @@ czas i awarie – jak TigerBeetle).
    i poprawkach w `9fc4c7c`; tag `v0.5.0`; wersje robocze podbite do `0.6.0-SNAPSHOT` / `0.6.0`).
 16. **Wersja 0.6.0** (kierunek zatwierdzony 15 grudnia 2026, otwarty na dopisanie kolejnych punktów w trakcie):
     - **Dalsze luki SQL (PostgreSQL):**
-      - ✅ **18a** `INSERT ... ON CONFLICT` (15 grudnia 2026): `DO NOTHING` / `DO UPDATE SET ... [WHERE ...]`, target kolumnowy/wyrażeniowy z `WHERE` (indeksy częściowe przez `access::predicate_matches`), `ON CONSTRAINT`, `EXCLUDED`, `21000`, `42P10`, `42704`, `RETURNING`, widoki i klucze obce; testy `insert_on_conflict_like_postgres` + `random_on_conflict_matches_model`.
-      - kolejne: `MERGE`, `WITH` ze zmianą danych (`WITH d AS (DELETE/UPDATE/INSERT ... RETURNING *)`), `NATURAL JOIN`,
+      - ✅ **18a** `INSERT ... ON CONFLICT` (`54300fa`, 15 grudnia 2026): `DO NOTHING` / `DO UPDATE SET ... [WHERE ...]`, target kolumnowy/wyrażeniowy z `WHERE` (indeksy częściowe przez `access::predicate_matches`), `ON CONSTRAINT`, `EXCLUDED`, `21000`, `42P10`, `42704`, `RETURNING`, widoki i klucze obce; testy `insert_on_conflict_like_postgres` + `random_on_conflict_matches_model`.
+      - ✅ **18b** `MERGE` (15 grudnia 2026): pełny `MERGE` (PG 17+) z `WHEN MATCHED`, `WHEN NOT MATCHED [BY TARGET]`, `WHEN NOT MATCHED BY SOURCE`, `UPDATE`/`DELETE`/`INSERT`/`DO NOTHING`, `RETURNING` + `merge_action()`, `21000`, widokami, kluczami obcymi i hash-indeksem dla `ON`; testy `merge_like_postgres` + `random_merge_matches_model`.
+      - kolejne: `WITH` ze zmianą danych (`WITH d AS (DELETE/UPDATE/INSERT ... RETURNING *)`), `NATURAL JOIN`,
         ramki okien `RANGE`/`GROUPS`, matematyka `numeric` (`sqrt`/`exp`/`ln`/`log`/`power`), `to_char(interval, ...)`,
         metody datetime w `jsonpath` (i opcjonalnie `.**{n}`).
     - **JDBC i serwer:** `Statement.setQueryTimeout` + `Statement.cancel()` (lokalnie i po TCP), `ParameterMetaData`,

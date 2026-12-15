@@ -196,6 +196,7 @@ pub enum Statement {
     Explain(Box<Select>),
     Update(Update),
     Delete { table: TableRef, using: Option<From>, filter: Option<Expr>, returning: Vec<SelectItem> },
+    Merge(Box<Merge>),
     /// `TRUNCATE [TABLE] [ONLY] nazwa [*], ... [RESTART | CONTINUE IDENTITY] [CASCADE | RESTRICT]`.
     Truncate { names: Vec<Name>, restart: bool, cascade: bool },
     CreateSequence { name: Name, if_not_exists: bool, options: SequenceOptions },
@@ -423,6 +424,43 @@ pub struct Update {
     pub from: Option<From>,
     pub filter: Option<Expr>,
     pub returning: Vec<SelectItem>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Merge {
+    pub table: TableRef,
+    pub source: From,
+    pub on: Expr,
+    pub clauses: Vec<MergeClause>,
+    pub returning: Vec<SelectItem>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeClause {
+    pub kind: MergeWhen,
+    pub condition: Option<Expr>,
+    pub action: MergeAction,
+    pub pos: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeWhen {
+    Matched,
+    NotMatchedByTarget,
+    NotMatchedBySource,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MergeAction {
+    DoNothing,
+    Delete,
+    Update(Vec<Assignment>),
+    Insert {
+        columns: Option<Vec<Name>>,
+        overriding: bool,
+        /// `None` = `DEFAULT VALUES`; `Some(exprs)` = `VALUES (...)`.
+        values: Option<Vec<Option<Expr>>>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

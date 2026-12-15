@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Index;
 use std::sync::{Arc, Mutex};
 
@@ -11,7 +11,7 @@ use super::access;
 use super::arrayfn::{self, Part};
 use super::ast::*;
 use super::catalog::{self, Sequence, Table, View};
-use super::codec::{Entries, decode_row, encode_row, index_entries, index_entry, index_target, part_values, row_key};
+use super::codec::{Entries, decode_row, encode_row, index_entries, index_entry, index_target, part_values, push_key, row_key};
 use super::ddl::{self, join_names};
 use super::matview;
 use super::expr::{Binder, Bound, Lookup, Merged, ScopeTable, Session, Subqueries, Ty, assign, eval, eval_bool};
@@ -456,6 +456,7 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::Delete { table, using, filter, returning } => {
             return delete(w, env, table, using.as_ref(), filter.as_ref(), returning);
         }
+        Statement::Merge(m) => return merge(w, env, m),
         Statement::Truncate { names, restart, cascade } => ddl::truncate(w, env, names, *restart, *cascade)?,
         Statement::Explain(s) => return Ok(Outcome { count: 0, rows: Some(explain(Source::Borrowed(w), env, s)?) }),
         Statement::Set { .. } | Statement::Reset { .. } | Statement::Show { .. } => return Err(super::settings::no_session()),
@@ -1475,5 +1476,591 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
     let mut effects = Effects::default();
     delete_rows(w, env, &t, rows, &mut effects)?;
     effects.settle(w, env)?;
+    returning.finish(w, &used, count)
+}
+
+enum BoundMergeAction {
+    DoNothing,
+    Delete,
+    Update(Vec<(usize, Bound)>),
+    Insert {
+        targets: Vec<usize>,
+        values: Vec<Bound>,
+        omitted: Vec<(usize, Bound)>,
+    },
+}
+
+struct BoundMergeClause {
+    kind: MergeWhen,
+    condition: Option<Bound>,
+    action: BoundMergeAction,
+}
+
+/// Wiąże listę `SET ...` w klauzuli `MERGE ... WHEN ... THEN UPDATE SET ...`.
+fn bind_merge_set(
+    b: &Binder,
+    plain: &Binder,
+    target: &Target,
+    raw_set: &[Assignment],
+    remap: &dyn Fn(&mut Bound),
+) -> Result<Vec<(usize, Bound)>> {
+    let t = &target.table;
+    let shape = target.shape();
+    let mut set: Vec<(usize, Bound, bool)> = Vec::with_capacity(raw_set.len());
+    for (n, subs, e) in raw_set {
+        let shown = target_column(shape, n)?;
+        let c = target.column(shown, view::Op::Update)?;
+        let ty = t.columns[c].ty;
+        let earlier = set.iter().position(|s| s.0 == c);
+        if let Some(i) = earlier
+            && (subs.is_empty() || !set[i].2)
+        {
+            return Err(sql_err_at("42601", format!("multiple assignments to same column \"{}\"", t.columns[c].name), n.pos));
+        }
+        let e = match e {
+            Some(_) if t.columns[c].identity == Some(Identity::Always) => {
+                return Err(sql_err_at("428C9", format!("column \"{}\" can only be updated to DEFAULT", n.text), n.pos));
+            }
+            Some(e) if !subs.is_empty() => {
+                let name = &shape.columns[shown].name;
+                let Some(elem) = ty.element() else {
+                    let msg = format!("cannot subscript type {} because it does not support subscripting", ty.base_name());
+                    return Err(sql_err_at("42804", msg, n.pos));
+                };
+                let (parts, mut bounds) = b.subscripts(subs, true)?;
+                let slice = parts.iter().any(|p| matches!(p, Part::Slice { .. }));
+                let mut value = b.assign(e, name, if slice { ty } else { elem })?;
+                let old = match earlier {
+                    Some(i) => set.remove(i).1,
+                    None => Bound::Column(c),
+                };
+                bounds.iter_mut().for_each(remap);
+                remap(&mut value);
+                arrayfn::assign(old, parts, bounds, value, ty).0
+            }
+            Some(e) => {
+                let mut e = b.assign(e, &shape.columns[shown].name, ty)?;
+                remap(&mut e);
+                e
+            }
+            None => default_expr(plain, t, c)?,
+        };
+        set.push((c, e, !subs.is_empty()));
+    }
+    Ok(set.into_iter().map(|(c, e, _)| (c, e)).collect())
+}
+
+/// Szuka prostej równości `wyrażenie(cel) = wyrażenie(źródło)` w warunku `ON`, żeby złączenie MERGE było O(N).
+fn merge_hash_keys(on: &Bound, ext: usize) -> Option<(Bound, Bound)> {
+    for part in plan::split(on.clone()) {
+        let Bound::Compare(BinOp::Eq, l, r) = part else { continue };
+        if l.is_volatile() || r.is_volatile() || l.has_subquery() || r.has_subquery() {
+            continue;
+        }
+        let (mut lc, mut rc) = (Vec::new(), Vec::new());
+        l.columns(&mut lc);
+        r.columns(&mut rc);
+        let l_tgt = !lc.is_empty() && lc.iter().all(|&c| c < ext);
+        let l_src = !lc.is_empty() && lc.iter().all(|&c| c >= ext);
+        let r_tgt = !rc.is_empty() && rc.iter().all(|&c| c < ext);
+        let r_src = !rc.is_empty() && rc.iter().all(|&c| c >= ext);
+        let (tgt, mut src) = if l_tgt && r_src {
+            (*l, *r)
+        } else if l_src && r_tgt {
+            (*r, *l)
+        } else {
+            continue;
+        };
+        src.map_columns(0, &mut |c| Bound::Column(c - ext));
+        return Some((tgt, src));
+    }
+    None
+}
+
+fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
+    let relation = env.relation(w, &m.table.name)?;
+    let session = Session::new(w, &env.shared.objects, env.private, true);
+    let plain = Binder::plain(env.params, env.now, Some(&session));
+    let target = Target::new(relation, &plain, view::Op::Update)?;
+    let t = target.table.clone();
+    let shape = target.shape();
+    let width = shape.columns.len();
+    let ext = target.extended_width();
+    let vis = visible(&m.table);
+
+    let from = from_side(env, &session, &m.source, vis)?;
+    let source_width: usize = from.leaves.iter().map(|l| l.table.columns.len()).sum();
+    let (comb_tables, comb_merged) = combined(&target, vis, &from, width);
+    let comb_b = Binder { tables: &comb_tables, merged: &comb_merged, ..plain };
+
+    // zakres tylko źródła (offset od 0) – dla WHEN NOT MATCHED [BY TARGET]
+    let mut src_tables = Vec::with_capacity(from.leaves.len());
+    let mut src_off = 0;
+    for l in &from.leaves {
+        src_tables.push(ScopeTable { visible: l.visible, table: &l.table, offset: src_off });
+        src_off += l.table.columns.len();
+    }
+    let src_b = Binder { tables: &src_tables, merged: &from.merged, ..plain };
+    let refer_target = |e: Error| match &e {
+        Error::Sql(s) if s.code == "42P01" && s.message.contains(&format!("table \"{vis}\"")) => {
+            sql_err("42P01", format!("invalid reference to FROM-clause entry for table \"{vis}\""))
+                .with_hint(format!("There is an entry for table \"{vis}\", but it cannot be referenced from this part of the query."))
+        }
+        _ => e,
+    };
+
+    // zakres tylko celu – dla WHEN NOT MATCHED BY SOURCE
+    let tgt_tables = scope(vis, shape);
+    let tgt_b = Binder { tables: &tgt_tables, ..plain };
+
+    let mut on = comb_b.boolean(&m.on, "ON")?;
+    remap_target(&target, &mut on, width);
+
+    let mut clauses = Vec::with_capacity(m.clauses.len());
+    for cl in &m.clauses {
+        match cl.kind {
+            MergeWhen::Matched => {
+                let condition = cl
+                    .condition
+                    .as_ref()
+                    .map(|c| {
+                        let mut e = comb_b.boolean(c, "WHEN")?;
+                        remap_target(&target, &mut e, width);
+                        Ok::<_, Error>(e)
+                    })
+                    .transpose()?;
+                let action = match &cl.action {
+                    MergeAction::DoNothing => BoundMergeAction::DoNothing,
+                    MergeAction::Delete => BoundMergeAction::Delete,
+                    MergeAction::Update(raw) => {
+                        BoundMergeAction::Update(bind_merge_set(&comb_b, &plain, &target, raw, &|e| remap_target(&target, e, width))?)
+                    }
+                    MergeAction::Insert { .. } => unreachable!(),
+                };
+                clauses.push(BoundMergeClause { kind: MergeWhen::Matched, condition, action });
+            }
+            MergeWhen::NotMatchedBySource => {
+                let condition = cl
+                    .condition
+                    .as_ref()
+                    .map(|c| {
+                        let mut e = tgt_b.boolean(c, "WHEN")?;
+                        target.remap(&mut e);
+                        Ok::<_, Error>(e)
+                    })
+                    .transpose()?;
+                let action = match &cl.action {
+                    MergeAction::DoNothing => BoundMergeAction::DoNothing,
+                    MergeAction::Delete => BoundMergeAction::Delete,
+                    MergeAction::Update(raw) => {
+                        BoundMergeAction::Update(bind_merge_set(&tgt_b, &plain, &target, raw, &|e| target.remap(e))?)
+                    }
+                    MergeAction::Insert { .. } => unreachable!(),
+                };
+                clauses.push(BoundMergeClause { kind: MergeWhen::NotMatchedBySource, condition, action });
+            }
+            MergeWhen::NotMatchedByTarget => {
+                let condition = cl
+                    .condition
+                    .as_ref()
+                    .map(|c| src_b.boolean(c, "WHEN").map_err(&refer_target))
+                    .transpose()?;
+                let action = match &cl.action {
+                    MergeAction::DoNothing => BoundMergeAction::DoNothing,
+                    MergeAction::Insert { columns, overriding, values } => {
+                        let mut targets: Vec<usize> = match columns {
+                            None => (0..shape.columns.len()).collect(),
+                            Some(names) => {
+                                let mut out = Vec::with_capacity(names.len());
+                                for n in names {
+                                    let c = target_column(shape, n)?;
+                                    if out.contains(&c) {
+                                        return Err(sql_err_at("42701", format!("column \"{}\" specified more than once", n.text), n.pos));
+                                    }
+                                    out.push(c);
+                                }
+                                out
+                            }
+                        };
+                        let raw_vals = values.as_deref().unwrap_or(&[]);
+                        if raw_vals.len() > targets.len() {
+                            return Err(sql_err("42601", "INSERT has more expressions than target columns"));
+                        }
+                        if raw_vals.len() < targets.len() && columns.is_some() {
+                            return Err(sql_err("42601", "INSERT has more target columns than expressions"));
+                        }
+                        targets.truncate(raw_vals.len());
+                        let shown = target.view.is_some().then(|| targets.clone());
+                        if shown.is_some() {
+                            for i in 0..targets.len() {
+                                let c = target.column(targets[i], view::Op::Insert)?;
+                                if targets[..i].contains(&c) {
+                                    return Err(sql_err("42601", format!("multiple assignments to same column \"{}\"", t.columns[c].name)));
+                                }
+                                targets[i] = c;
+                            }
+                        }
+                        let mut bound_vals = Vec::with_capacity(raw_vals.len());
+                        for (i, (e, &c)) in raw_vals.iter().zip(&targets).enumerate() {
+                            let col = &t.columns[c];
+                            let label = shown.as_ref().map_or(&col.name, |s| &shape.columns[s[i]].name);
+                            bound_vals.push(match e {
+                                Some(e) => {
+                                    if col.identity == Some(Identity::Always) && !overriding {
+                                        let mut err = sql_err("428C9", format!("cannot insert a non-DEFAULT value into column \"{}\"", col.name));
+                                        set_detail(&mut err, format!("Column \"{}\" is an identity column defined as GENERATED ALWAYS.", col.name));
+                                        return Err(err);
+                                    }
+                                    src_b.assign(e, label, col.ty).map_err(&refer_target)?
+                                }
+                                None => default_expr(&plain, &t, c)?,
+                            });
+                        }
+                        let omitted: Vec<(usize, Bound)> = (0..t.columns.len())
+                            .filter(|c| !targets.contains(c))
+                            .map(|c| Ok((c, default_expr(&plain, &t, c)?)))
+                            .collect::<Result<_>>()?;
+                        BoundMergeAction::Insert { targets, values: bound_vals, omitted }
+                    }
+                    MergeAction::Delete | MergeAction::Update(_) => unreachable!(),
+                };
+                clauses.push(BoundMergeClause { kind: MergeWhen::NotMatchedByTarget, condition, action });
+            }
+        }
+    }
+
+    let action_col = width + source_width;
+    let rb = Binder { merge_action: Some(action_col), ..comb_b };
+    let (mut ret_items, ret_cols, _) = bind_items(&rb, &m.returning, &[])?;
+    ret_items.iter_mut().for_each(|e| remap_target(&target, e, width));
+    let mut returning = Returning { items: ret_items, columns: ret_cols, rows: Vec::new() };
+    let (view_base, view_rest) = target.filters(None);
+    let used = session.into_used();
+    let checks = bind_checks(&t, env)?;
+
+    // 1. Materializacja źródła i początkowego stanu celu (sprzed zapisów MERGE)
+    let source_rows = materialize(w, env, &from)?;
+    let (target_rows, target_exts) = {
+        let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+        let mut rows = Vec::new();
+        let mut exts = Vec::new();
+        for (key, row) in cx.matching(&t, view_base.as_ref(), &|_| true, usize::MAX)? {
+            let extended = target.extend(&row, Some(&cx))?.into_owned();
+            if let Some(r) = &view_rest
+                && eval_bool(r, &extended, Some(&cx))? != Some(true)
+            {
+                continue;
+            }
+            rows.push((key, row));
+            exts.push(extended);
+        }
+        (rows, exts)
+    };
+
+    // opcjonalny indeks haszowy w pamięci dla prostego `ON t.k = s.k`
+    let hash_join = merge_hash_keys(&on, ext)
+        .map(|(tgt_e, src_e)| -> Result<_> {
+            let mut map: HashMap<Vec<u8>, Vec<usize>> = HashMap::with_capacity(target_exts.len());
+            let mut buf = Vec::new();
+            for (ti, t_ext) in target_exts.iter().enumerate() {
+                let v = eval(&tgt_e, t_ext, None)?;
+                if v.is_null() {
+                    continue;
+                }
+                buf.clear();
+                push_key(&mut buf, &v);
+                map.entry(buf.clone()).or_default().push(ti);
+            }
+            Ok((src_e, map))
+        })
+        .transpose()?;
+
+    let mut matched_by_source = vec![false; target_rows.len()];
+    let mut affected = vec![false; target_rows.len()];
+    let mut next_id = if t.primary_key.is_empty() { next_row_id(&mut BTree::new(&mut *w, t.tree()))? } else { 0 };
+    let mut written: Vec<(_, _)> = Vec::new();
+    let mut count = 0u64;
+    let has_not_matched_by_source = clauses.iter().any(|c| c.kind == MergeWhen::NotMatchedBySource);
+
+    // 2. Złączenie: dla każdego wiersza źródła dopasowujemy wiersze celu
+    let mut key_buf = Vec::new();
+    for src in &source_rows {
+        let candidates: Option<&[usize]> = match &hash_join {
+            Some((src_e, map)) => {
+                let v = eval(src_e, src, None)?;
+                if v.is_null() {
+                    Some(&[])
+                } else {
+                    key_buf.clear();
+                    push_key(&mut key_buf, &v);
+                    Some(map.get(&key_buf).map_or(&[], Vec::as_slice))
+                }
+            }
+            None => None,
+        };
+        let n_cand = candidates.map_or(target_rows.len(), <[usize]>::len);
+        let mut source_matched = false;
+        for ci in 0..n_cand {
+            let ti = candidates.map_or(ci, |c| c[ci]);
+            let mut pair = Vec::with_capacity(ext + source_width);
+            pair.extend_from_slice(&target_exts[ti]);
+            pair.extend_from_slice(src);
+            let is_match = {
+                let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                eval_bool(&on, &pair, Some(&cx))? == Some(true)
+            };
+            if !is_match {
+                continue;
+            }
+            source_matched = true;
+            matched_by_source[ti] = true;
+            let chosen = {
+                let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                let mut hit = None;
+                for (idx, cl) in clauses.iter().enumerate() {
+                    if cl.kind != MergeWhen::Matched {
+                        continue;
+                    }
+                    let ok = match &cl.condition {
+                        Some(f) => eval_bool(f, &pair, Some(&cx))? == Some(true),
+                        None => true,
+                    };
+                    if ok {
+                        hit = Some(idx);
+                        break;
+                    }
+                }
+                hit
+            };
+            let Some(idx) = chosen else { continue };
+            match &clauses[idx].action {
+                BoundMergeAction::DoNothing => {}
+                BoundMergeAction::Delete => {
+                    if affected[ti] {
+                        return Err(sql_err("21000", "MERGE command cannot affect row a second time")
+                            .with_hint("Ensure that not more than one source row matches any one target row."));
+                    }
+                    affected[ti] = true;
+                    let (ref key, ref old) = target_rows[ti];
+                    BTree::new(&mut *w, t.tree()).delete(key)?;
+                    t.indexes.iter().try_for_each(|ix| remove_index_entry(w, ix, key, old))?;
+                    if !returning.items.is_empty() {
+                        let mut ret = Vec::with_capacity(ext + source_width + 1);
+                        ret.extend_from_slice(&target_exts[ti]);
+                        ret.extend_from_slice(src);
+                        ret.push(Value::Text("DELETE".into()));
+                        returning.add(&ret)?;
+                    }
+                    written.push((Some(old.clone()), None));
+                    count += 1;
+                }
+                BoundMergeAction::Update(set) => {
+                    if affected[ti] {
+                        return Err(sql_err("21000", "MERGE command cannot affect row a second time")
+                            .with_hint("Ensure that not more than one source row matches any one target row."));
+                    }
+                    affected[ti] = true;
+                    let (ref key, ref old) = target_rows[ti];
+                    let new = {
+                        let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                        let mut new = old.clone();
+                        for (c, e) in set {
+                            new[*c] = eval(e, &pair, Some(&cx))?.into_owned();
+                        }
+                        new
+                    };
+                    update_one_row(w, &t, &checks, key, old, &new)?;
+                    let new_ext = match &target.view {
+                        None => Cow::Borrowed(new.as_slice()),
+                        Some(v) => {
+                            let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                            let extended = v.extend(&new, Some(&cx))?;
+                            v.check(&extended, &new, Some(&cx))?;
+                            extended
+                        }
+                    };
+                    if !returning.items.is_empty() {
+                        let mut ret = Vec::with_capacity(ext + source_width + 1);
+                        ret.extend_from_slice(&new_ext);
+                        ret.extend_from_slice(src);
+                        ret.push(Value::Text("UPDATE".into()));
+                        returning.add(&ret)?;
+                    }
+                    written.push((Some(old.clone()), Some(new)));
+                    count += 1;
+                }
+                BoundMergeAction::Insert { .. } => unreachable!(),
+            }
+        }
+        if !source_matched {
+            let chosen = {
+                let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                let mut hit = None;
+                for (idx, cl) in clauses.iter().enumerate() {
+                    if cl.kind != MergeWhen::NotMatchedByTarget {
+                        continue;
+                    }
+                    let ok = match &cl.condition {
+                        Some(f) => eval_bool(f, src, Some(&cx))? == Some(true),
+                        None => true,
+                    };
+                    if ok {
+                        hit = Some(idx);
+                        break;
+                    }
+                }
+                hit
+            };
+            let Some(idx) = chosen else { continue };
+            if let BoundMergeAction::Insert { targets, values, omitted } = &clauses[idx].action {
+                let new = {
+                    let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                    let mut row = vec![Value::Null; t.columns.len()];
+                    for (&c, e) in targets.iter().zip(values) {
+                        row[c] = eval(e, src, Some(&cx))?.into_owned();
+                    }
+                    for (c, e) in omitted {
+                        row[*c] = eval(e, &[], Some(&cx))?.into_owned();
+                    }
+                    row
+                };
+                check_row(&t, &checks, &new)?;
+                let key = if t.primary_key.is_empty() {
+                    next_id += 1;
+                    (next_id - 1).to_be_bytes().to_vec()
+                } else {
+                    checked_key(&t, &new)?
+                };
+                insert_row(w, &t, &key, &new)?;
+                let new_ext = match &target.view {
+                    None => Cow::Borrowed(new.as_slice()),
+                    Some(v) => {
+                        let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                        let extended = v.extend(&new, Some(&cx))?;
+                        v.check(&extended, &new, Some(&cx))?;
+                        extended
+                    }
+                };
+                if !returning.items.is_empty() {
+                    let mut ret = Vec::with_capacity(ext + source_width + 1);
+                    ret.extend_from_slice(&new_ext);
+                    ret.extend_from_slice(src);
+                    ret.push(Value::Text("INSERT".into()));
+                    returning.add(&ret)?;
+                }
+                written.push((None, Some(new)));
+                count += 1;
+            }
+        }
+    }
+
+    // 3. WHEN NOT MATCHED BY SOURCE (PostgreSQL 17+)
+    if has_not_matched_by_source {
+        let null_src = vec![Value::Null; source_width];
+        for (ti, (key, old)) in target_rows.iter().enumerate() {
+            if matched_by_source[ti] {
+                continue;
+            }
+            let chosen = {
+                let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                let mut hit = None;
+                for (idx, cl) in clauses.iter().enumerate() {
+                    if cl.kind != MergeWhen::NotMatchedBySource {
+                        continue;
+                    }
+                    let ok = match &cl.condition {
+                        Some(f) => eval_bool(f, &target_exts[ti], Some(&cx))? == Some(true),
+                        None => true,
+                    };
+                    if ok {
+                        hit = Some(idx);
+                        break;
+                    }
+                }
+                hit
+            };
+            let Some(idx) = chosen else { continue };
+            match &clauses[idx].action {
+                BoundMergeAction::DoNothing => {}
+                BoundMergeAction::Delete => {
+                    BTree::new(&mut *w, t.tree()).delete(key)?;
+                    t.indexes.iter().try_for_each(|ix| remove_index_entry(w, ix, key, old))?;
+                    if !returning.items.is_empty() {
+                        let mut ret = Vec::with_capacity(ext + source_width + 1);
+                        ret.extend_from_slice(&target_exts[ti]);
+                        ret.extend_from_slice(&null_src);
+                        ret.push(Value::Text("DELETE".into()));
+                        returning.add(&ret)?;
+                    }
+                    written.push((Some(old.clone()), None));
+                    count += 1;
+                }
+                BoundMergeAction::Update(set) => {
+                    let new = {
+                        let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                        let mut new = old.clone();
+                        for (c, e) in set {
+                            new[*c] = eval(e, &target_exts[ti], Some(&cx))?.into_owned();
+                        }
+                        new
+                    };
+                    update_one_row(w, &t, &checks, key, old, &new)?;
+                    let new_ext = match &target.view {
+                        None => Cow::Borrowed(new.as_slice()),
+                        Some(v) => {
+                            let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                            let extended = v.extend(&new, Some(&cx))?;
+                            v.check(&extended, &new, Some(&cx))?;
+                            extended
+                        }
+                    };
+                    if !returning.items.is_empty() {
+                        let mut ret = Vec::with_capacity(ext + source_width + 1);
+                        ret.extend_from_slice(&new_ext);
+                        ret.extend_from_slice(&null_src);
+                        ret.push(Value::Text("UPDATE".into()));
+                        returning.add(&ret)?;
+                    }
+                    written.push((Some(old.clone()), Some(new)));
+                    count += 1;
+                }
+                BoundMergeAction::Insert { .. } => unreachable!(),
+            }
+        }
+    }
+
+    // 4. Rozliczenie kluczy obcych dla wszystkich wstawień, zmian i usunięć
+    if !written.is_empty() {
+        let mut effects = Effects::default();
+        if !t.foreign.is_empty() {
+            effects.written(
+                &t,
+                written.iter().filter_map(|(old, new)| new.as_deref().map(|n| (old.as_deref(), n))),
+            );
+        }
+        // `Effects::removed` wymaga jednorodnych wywołań (osobno UPDATE dla ON UPDATE, osobno DELETE dla ON DELETE)
+        let updated: Vec<_> = written
+            .iter()
+            .filter_map(|(old, new)| match (old.as_deref(), new.as_deref()) {
+                (Some(o), Some(n)) => Some((o, Some(n))),
+                _ => None,
+            })
+            .collect();
+        if !updated.is_empty() {
+            effects.removed(w, env, &t, updated.into_iter())?;
+        }
+        let deleted: Vec<_> = written
+            .iter()
+            .filter_map(|(old, new)| match (old.as_deref(), new.as_deref()) {
+                (Some(o), None) => Some((o, None)),
+                _ => None,
+            })
+            .collect();
+        if !deleted.is_empty() {
+            effects.removed(w, env, &t, deleted.into_iter())?;
+        }
+        effects.settle(w, env)?;
+    }
+
     returning.finish(w, &used, count)
 }
