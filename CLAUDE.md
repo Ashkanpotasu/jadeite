@@ -19,36 +19,16 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść. Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan: brak przerwanej pracy. **Wersja 0.4.0 opublikowana w Maven Central 13 grudnia 2026** (tryb serwerowy, punkt 14 –
-wszystkie kroki 14a–14e + audyt z poprawkami, 99 testów JUnit). Dokumentacja po wydaniu zaktualizowana, w repozytorium
-wersja 0.5.0-SNAPSHOT (pom-y) / 0.5.0 (Cargo) – **czeka na commit właściciela** (opis proponowany w czacie).
-Zakres 0.5.0: utwardzenie serwera → luki SQL → wydajność (punkt 15, **plan zatwierdzony**; regex = własny silnik ARE).
-Kroki **15a–16e2 zacommitowane**; **pętla zgodności CI dla regex domknięta 14 grudnia 2026** (artefakt właściciela:
-`regex.expected` + `regexp.expected` zatwierdzone; 14 rozjazdów naprawionych – CI używa **PostgreSQL 19**, który ma
-lookbehind `(?<=)/(?<!)` i `(?#komentarze)`; prefiks `***:` w PG19 traktowany jak ARE (empirycznie); eskapy
-w replacement nierozpoznane zostają dosłownie, brakująca grupa → pusty tekst; `regexp_instr` 4. argument =
-occurrence; split ignoruje puste dopasowania i odrzuca flagę `g`; `substring FOR escape` i `SIMILAR TO` działają
-przez tłumaczenie SQL:2003 → ARE (`regex::sql_regex`)). **Sondy do następnej rundy CI** (dopisać do `regex.sql`/
-`regexp.sql` razem z nowym artefaktem, bo harness wymaga zgodności linii): lookbehind `(?<=a)b`/`(?<!a)b`,
-`***:a\.b` vs `***=a\.b` (dwuznaczność prefiksu), `(?#komentarz)`, `a{1`/`a{`/`a{2}`, SIMILAR TO (%, _, klasy,
-grupy, `{n}`, eskap), `substring FOR` (z/bez markerów, zły escape), `regexp_instr` occurrence 2/3, split/count
-z `g`, replacement `\0`/`\1\2`. **Krok 16f (`jsonpath`, format 21) zacommitowany (`101c4dd`)**; **poprawki zgodności
-CI zrobione 14 grudnia 2026 – czekają na commit właściciela** (opis w czacie): typ `jsonpath` (kod katalogu 28,
-`Value::Jsonpath`, kanoniczny druk jak `jsonpath_out`),
-operatory `@?`/`@@`, funkcje `jsonb_path_exists/match/query_first/query_array/query` (SRF w FROM), parser + ewaluator
-w `core/src/sql/jsonpath.rs` (predykaty z semantyką istnienia i logiką trójwartościową jak `executePredicate`/
-`compareItems` w PG; `@@`/`match` wymagają pojedynczego booleana → `22038` albo NULL przy `silent`; `@?`/`exists`
-zwracają NULL przy błędzie tłumionym przed pierwszym elementem; wyniki częściowe przy `silent`). **PROTOCOL 12 → 13**
-(wire: wartość 26, kolumna 27 = jsonpath; `Wire.java`, `JadeiteArray`, metadata, liquibase). Fixture `format21.jdt`
-+ testy. **Pętla zgodności CI dla jsonpath domknięta 14 grudnia 2026** (artefakt właściciela: `jsonpath.expected`
-zatwierdzony; 38 rozjazdów naprawionych): postać kanoniczna jak `printJsonPathItem` – klucze i zmienne **zawsze**
-w cudzysłowach (`$."a"`, `$"x"`), filtr `?(...)` bez spacji, arytmetyka/unary w nawiasach (`($ + 1)`), `!(...)`,
-`(...) is unknown`; `!` i `is unknown` dotyczą tylko predykatu w nawiasach; słowa kluczowe (true/last/strict/...)
-są dozwolone jako klucze; `$1` to zmienna. Kody: składnia **42601** (puste wejście 22P02), brak zmiennej **42704**
-twardo (nietłumiony przy `silent`). Sondy w `data/postgres/jsonpath.sql` (SRF `jsonb_path_query` pominięty, bo
-w Jadeite SRF tylko w FROM). Niezrobione: `.**{n}` (poziomy) i metody datetime (`.datetime()`, `.date()`, ...).
-Kroki **17a–17c** (cała faza wydajnościowa 0.5.0) zacommitowane (`3da8ea5`, `3cf3628`, `e4e644f`, `3c3ea78`).
-**Audyt przed wydaniem 0.5.0** (wszystkie 17 commitów `v0.4.0..3c3ea78`) zakończony i poprawki w drzewie roboczym — **czeka na commit właściciela** (opis w czacie): naprawiono ~40 potwierdzonych błędów w storage/BTree (limit głębokości w `Scan::next_leaf`, reset bufora `WalReader`, czyszczenie `promoted` w `checkpoint_inner`), DML/LATERAL/indeksach (`UPDATE ... FROM ... RETURNING`, widoki w `UPDATE ... FROM`/`DELETE ... USING`, przypisania tablicowe `SET a[1]=...`, `ALTER TABLE DROP COLUMN` przy `INCLUDE`, `LATERAL` zagnieżdżony/CTE/RIGHT-FULL JOIN/`FOR UPDATE`/rekurencja), `format`/`to_char`/`to_date`/`to_timestamp` (limit 16 MiB, overflow `Y,YYY`, zakresy dat, `RN`/`V`/`EEEE`), silniku `regex` (limit kroków/głębokości → `54000`, iteracyjna szybka ścieżka bez przepełnienia stosu, `(?n)`, `(?q)`/`***=`, puste powtórzenia, `substring(..., NULL, 2)`, klasy w `SIMILAR TO`, lookahead/lookbehind, flaga `g` w `regexp_match`), `jsonpath` (odrzucanie `\u0000`, pary surogatów UTF-16, limit głębokości `54001`, propagacja twardych błędów, kanoniczne nawiasy `!`/`like_regex`, `@@` z `silent=true`, `min`/`max` dla nieporównywalnych typów, metody itemów), serwerze/FFI/JDBC (walidacja `jsonpath` w `ffi/src/wire.rs`, sprawdzanie własności uchwytów połączeń i kursorów na serwerze, asynchroniczne odrzucanie nadmiarowych klientów, limit 16 KiB i deadline na handshake, ograniczenie rozmiaru `authFailures`, ochrona `-wal` przed symlinkami, `walArchive=""`, sprawdzanie granic alokacji w `Wire`/`Engine`/`JadeiteResultSet`, timeout handshake'u w `RemoteEngine`) oraz zaktualizowano dokumentację (`site/docs/*`, `README.md`, `CHANGELOG.md`). Następny krok: wydanie 0.5.0 (i opcjonalnie dodatkowe sondy regex w CI).
+Stan: brak przerwanej pracy. **Wersja 0.5.0 opublikowana w Maven Central 15 grudnia 2026** (tag `v0.5.0`, commit `9fc4c7c`:
+utwardzenie serwera, `UPDATE ... FROM` / `DELETE ... USING`, `to_char`/`to_date`/`to_timestamp`/`format`, `LATERAL`,
+indeksy `DESC`/`NULLS`/`INCLUDE`, własny silnik regex ARE + `SIMILAR TO`, `jsonpath`, formaty 20–21, protokół 13,
+optymalizacje odczytów/skanów/zapisów 17a–17c + pełny audyt z poprawkami). Dokumentacja po wydaniu zaktualizowana,
+w repozytorium wersje robocze `0.6.0-SNAPSHOT` (Maven) / `0.6.0` (Cargo) – **czeka na commit właściciela** (opis w czacie).
+Wstępny kierunek **0.6.0** (zatwierdzony przez właściciela, otwarty na dopisanie kolejnych punktów — punkt 16 niżej):
+(1) dalsze luki SQL (`INSERT ... ON CONFLICT` / `MERGE`, `WITH` ze zmianą danych, `NATURAL JOIN`, ramki okien `RANGE`/`GROUPS`,
+matematyka `numeric`, `to_char(interval, ...)`, metody datetime w `jsonpath`), (2) JDBC i serwer (`Statement.setQueryTimeout` +
+`Statement.cancel()` lokalnie i po TCP, `ParameterMetaData`, `getBlob`/`getClob`, zamykanie `mem:` z `keepAlive=true`),
+(3) jakość i widoczność (dodatkowe sondy CI dla regex — lista w punkcie 16, benchmark porównawczy z H2 i SQLite na stronę).
 
 ## Cel
 
@@ -484,8 +464,21 @@ czas i awarie – jak TigerBeetle).
      Nowy test awarii `crash_tests::direct_write_is_atomic_at_every_crash_point` (`Full`, `Normal`, szyfrowana + aktywny snapshot).
    Każdy krok z benchmarkiem/testami; luki SQL spoza listy (NATURAL, WITH ze zmianą danych, ramki RANGE/GROUPS, DEFERRABLE,
    matematyka numeric) – świadomie poza 0.5.0.
+   **Wydanie 0.5.0 opublikowane w Maven Central 15 grudnia 2026** (po pełnym audycie wszystkich 17 commitów `v0.4.0..3c3ea78`
+   i poprawkach w `9fc4c7c`; tag `v0.5.0`; wersje robocze podbite do `0.6.0-SNAPSHOT` / `0.6.0`).
+16. **Wersja 0.6.0** (kierunek zatwierdzony 15 grudnia 2026, otwarty na dopisanie kolejnych punktów w trakcie):
+    - **Dalsze luki SQL (PostgreSQL):** `INSERT ... ON CONFLICT` (upsert) / `MERGE`, `WITH` ze zmianą danych
+      (`WITH d AS (DELETE/UPDATE/INSERT ... RETURNING *)`), `NATURAL JOIN`, ramki okien `RANGE`/`GROUPS`,
+      matematyka `numeric` (`sqrt`/`exp`/`ln`/`log`/`power`), `to_char(interval, ...)`, metody datetime w `jsonpath`
+      (i opcjonalnie `.**{n}`).
+    - **JDBC i serwer:** `Statement.setQueryTimeout` + `Statement.cancel()` (lokalnie i po TCP), `ParameterMetaData`,
+      `getBlob`/`getClob`, zamykanie baz `mem:` z `keepAlive=true`.
+    - **Jakość i widoczność:** benchmark porównawczy z H2 i SQLite na stronę; dodatkowe sondy zgodności CI dla regex
+      (dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
+      `***:a\.b` vs `***=a\.b`, `(?#komentarz)`, `a{1`/`a{`/`a{2}`, `SIMILAR TO` (`%`, `_`, klasy, grupy, `{n}`, eskap),
+      `substring FOR` (z/bez markerów, zły escape), `regexp_instr` occurrence 2/3, split/count z `g`, replacement `\0`/`\1\2`.
 
-## Stan obecny (fazy 1–9; wydania 0.1.0, 0.2.0, 0.3.0 i 0.4.0 w Maven Central)
+## Stan obecny (fazy 1–9; wydania 0.1.0, 0.2.0, 0.3.0, 0.4.0 i 0.5.0 w Maven Central)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 

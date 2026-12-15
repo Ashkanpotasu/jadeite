@@ -15,7 +15,7 @@ same way in tests and in embedded deployments.
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.4.0</version>
+    <version>0.5.0</version>
 </dependency>
 ```
 
@@ -75,7 +75,8 @@ spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 
 !!! info "Project status"
 
-    Version **0.4.0** is published in Maven Central: server mode, as in H2 — TCP connections to a server started
-    from the driver JAR, with password authentication and TLS. See the [changelog](changelog.md).
+    Version **0.5.0** is published in Maven Central: hardened TCP server, `UPDATE ... FROM` / `DELETE ... USING`,
+    `LATERAL` subqueries, `DESC`/`NULLS`/`INCLUDE` indexes, formatting functions, full ARE regular expressions,
+    SQL/JSON path (`jsonpath`), and major read/scan/write speedups. See the [changelog](changelog.md).
 
 Jadeite is open source under the [Apache License 2.0](https://github.com/Ashkanpotasu/jadeite/blob/main/LICENSE).
