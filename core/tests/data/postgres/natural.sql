@@ -11,4 +11,4 @@ count(*) FROM (VALUES (1,'a'),(2,'b')) a(id,name) NATURAL JOIN (VALUES (5,6)) c(
 id FROM (VALUES (1,'a'),(2,'b')) a(id,name) NATURAL JOIN (VALUES (1,'a'),(2,'x')) b(id,name) ORDER BY id
 -- jedna wspólna kolumna
 count(*) FROM (VALUES (1,10),(2,20)) a(id,x) NATURAL JOIN (VALUES (1,100),(3,300)) b(id,y)
-string_agg(x::text, ',' ORDER BY x) FROM (VALUES (1,10),(2,20)) a(id,x) NATURAL JOIN (VALUES (1,100),(3,300)) b(id,y)
+sum(x) FROM (VALUES (1,10),(2,20)) a(id,x) NATURAL JOIN (VALUES (1,100),(3,300)) b(id,y)

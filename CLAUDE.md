@@ -27,6 +27,9 @@ Wersje robocze `0.6.0-SNAPSHOT` / `0.6.0` (`1fdca78`), krok **18a (`INSERT ... O
 (`plan::natural_columns`), scalone jak `USING` (wspólne najpierw w `SELECT *`); brak wspólnych = CROSS; `ON`/`USING`
 przy `NATURAL` → 42601, dwuznaczna wspólna kolumna → 42702. AST `JoinOn::Natural`, parser `joined()`, planer `node()`
 (traktuje Natural jak Using z wyznaczonymi nazwami). Testy `natural_join` (Rust) + `naturalJoin` (JDBC).
+**Pętla zgodności CI domknięta 15 grudnia 2026** (artefakt właściciela: `natural.expected` zatwierdzony, 1292/1292 sond);
+sonda `string_agg(... ORDER BY)` przerobiona na `sum(x)`, bo `string_agg` i `ORDER BY` w agregacie są osobnymi,
+niezaimplementowanymi lukami (poza zakresem 18d).
 Pełna semantyka PG (zatwierdzona przez właściciela): wszystkie części instrukcji (CTE + główny SELECT) czytają stan
 sprzed instrukcji; zapisy CTE niewidoczne dla odczytów wewnątrz, ale commitowane. CTE bez RETURNING wykonuje się,
 ale referencja → 0A000 „does not have a RETURNING clause"; z RETURNING – wiersze jako gotowa tabela.

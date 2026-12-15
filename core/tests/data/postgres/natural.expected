@@ -1,0 +1,9 @@
+count(*) FROM (VALUES (1,'a'),(2,'b')) a(id,name) NATURAL JOIN (VALUES (1,'a'),(2,'x')) b(id,name)	1
+count(*) FROM (VALUES (1,'a'),(2,'b')) a(id,name) NATURAL INNER JOIN (VALUES (1,'a'),(2,'x')) b(id,name)	1
+count(*) FROM (VALUES (1,'a'),(2,'b')) a(id,name) NATURAL LEFT JOIN (VALUES (1,'a'),(2,'x')) b(id,name)	2
+count(*) FROM (VALUES (1,'a'),(2,'b')) a(id,name) NATURAL RIGHT JOIN (VALUES (1,'a'),(2,'x')) b(id,name)	2
+count(*) FROM (VALUES (1,'a'),(2,'b')) a(id,name) NATURAL FULL JOIN (VALUES (1,'a'),(2,'x')) b(id,name)	3
+count(*) FROM (VALUES (1,'a'),(2,'b')) a(id,name) NATURAL JOIN (VALUES (5,6)) c(x,y)	2
+id FROM (VALUES (1,'a'),(2,'b')) a(id,name) NATURAL JOIN (VALUES (1,'a'),(2,'x')) b(id,name) ORDER BY id	1
+count(*) FROM (VALUES (1,10),(2,20)) a(id,x) NATURAL JOIN (VALUES (1,100),(3,300)) b(id,y)	1
+sum(x) FROM (VALUES (1,10),(2,20)) a(id,x) NATURAL JOIN (VALUES (1,100),(3,300)) b(id,y)	10
