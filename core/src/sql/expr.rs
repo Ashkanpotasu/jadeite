@@ -926,6 +926,7 @@ impl<'a> Binder<'a> {
                 let r = bound.remove(1);
                 binary(BinOp::Mod, bound.remove(0), r).map_err(|_| missing())
             }
+            ("width_bucket", 2) => arrayfn::bind_call(name, bound), // wersja z tablicą progów
             _ if func::is_function(name) => func::bind(name, bound).unwrap_or_else(|| Err(missing())),
             _ if jsonfn::is_function(name) => jsonfn::bind_call(name, bound),
             _ if arrayfn::is_function(name) => arrayfn::bind_call(name, bound),
@@ -1439,6 +1440,7 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
             Ok((Bound::Call(Box::new(call)), Ty::Is(DataType::Boolean)))
         }
         BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::ShiftLeft | BinOp::ShiftRight => bitwise(op, l, r),
+        BinOp::Pow => func::bind("power", vec![l, r]).unwrap_or_else(|| Err(missing())),
         BinOp::Concat if tsfn::is_concat(l.1, r.1) => tsfn::bind_op(op, l, r),
         BinOp::Sub if l.1 == jsonb => jsonfn::bind_op(op, l, r),
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {

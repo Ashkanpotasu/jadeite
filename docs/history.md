@@ -445,4 +445,11 @@ jest poprawny w PG). **Poza zakresem (limitacje):** `MERGE` w WITH; `WITH ... IN
 `exp` = `10^w * e^r` z szeregiem Taylora dla `r / 2^m` i podnoszeniem do kwadratu; `ln` = przybliżenie `f64` poprawiane krokami Halleya (każdy
 potraja liczbę cyfr); `ln 10` z szeregów `atanh`. Sprawdzone na 3000 losowych wyników z modułem `decimal` Pythona (zero różnic w wartościach);
 skale wyników sprawdza dopiero test zgodności (`numeric.sql`). Przy okazji naprawione `trunc(x, n)` dla kolumny `numeric(p,s)` (dawało 42883).
-Testy: `values_and_scales_like_postgres`, `random_values_are_correctly_rounded`, `numeric_math_functions`. Poza zakresem: `width_bucket`, operatory `^` i `|/`.
+Testy: `values_and_scales_like_postgres`, `random_values_are_correctly_rounded`, `numeric_math_functions`.
+Pętla CI domknięta 15 grudnia 2026: `numeric.expected` (238 wyrażeń, PostgreSQL 19) zgodny od pierwszego razu, bez różnic.
+
+## 18g: `^`, `|/`, `||/` i `width_bucket` (15 grudnia 2026)
+
+`BinOp::Pow` (moc `bp::EXP`, między `*` a minusem jednoargumentowym) wiąże się przez `func::bind("power")`; pierwiastki to wywołania `|/` i `||/`
+zawsze na `double precision`. `width_bucket` z granicami w `func.rs` (`double precision`) i `numeric/math.rs` (dokładnie), z tablicą progów
+w `arrayfn.rs`. Testy: `numeric_math_functions`, sondy `data/postgres/operators.sql`.

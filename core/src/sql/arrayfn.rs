@@ -45,6 +45,8 @@ pub enum ArrayFn {
     Cardinality,
     Position,
     Positions,
+    /// `width_bucket(x, progi)`
+    WidthBucket,
     Remove,
     Replace,
     ToString,
@@ -81,6 +83,7 @@ pub fn is_function(name: &str) -> bool {
             | "cardinality"
             | "array_position"
             | "array_positions"
+            | "width_bucket"
             | "array_remove"
             | "array_replace"
             | "array_to_string"
@@ -307,6 +310,12 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
             let (a, v, elem) = compat_array_elem(args.remove(0), args.remove(0), &missing)?;
             elem.require(false)?;
             Ok(call(ArrayFn::Positions, vec![a, v], DataType::Integer.array_of()))
+        }
+        ("width_bucket", 2) => {
+            let x = args.remove(0);
+            let (a, x, elem) = compat_array_elem(args.remove(0), x, &missing)?;
+            elem.require(true)?;
+            Ok(call(ArrayFn::WidthBucket, vec![a, x], DataType::Integer))
         }
         ("array_remove", 2) => {
             let (a, v, elem) = compat_array_elem(args.remove(0), args.remove(0), &missing)?;
@@ -645,6 +654,11 @@ pub fn eval_array(c: &ArrayCall, row: &[Value], cx: Subqueries) -> Result<Value>
             let needle = a.pop().unwrap_or(Value::Null);
             let Some(arr) = as_array(a.pop().unwrap_or(Value::Null))? else { return Ok(Value::Null) };
             Ok(arr.positions(&needle)?.into())
+        }
+        ArrayFn::WidthBucket => {
+            let x = a.pop().unwrap_or(Value::Null);
+            let Some(arr) = as_array(a.pop().unwrap_or(Value::Null))? else { return Ok(Value::Null) };
+            Ok(if x.is_null() { Value::Null } else { Value::Integer(arr.width_bucket(&x)?) })
         }
         ArrayFn::Remove => {
             let needle = a.pop().unwrap_or(Value::Null);

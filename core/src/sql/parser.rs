@@ -173,7 +173,9 @@ mod bp {
     pub const OTHER: u8 = 7;
     pub const ADD: u8 = 8;
     pub const MUL: u8 = 9;
-    pub const NEG: u8 = 10;
+    /// `^` (łączy od lewej, słabszy niż minus jednoargumentowy: `-2 ^ 2` = 4)
+    pub const EXP: u8 = 10;
+    pub const NEG: u8 = 11;
 }
 
 /// Wyrażenie z wysokością drzewa (do limitu zagnieżdżenia).
@@ -2384,6 +2386,7 @@ impl<'a> Parser<'a> {
                 "||" | "->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "?" | "?|" | "?&" | "#-" | "@@" | "@?" | "&&" | "<->" | "&" | "|" | "#" | "<<" | ">>" | "<#>" | "<=>" | "<+>" | "<~>" | "<%>" | "~" | "~*" | "!~" | "!~*" => bp::OTHER,
                 "+" | "-" => bp::ADD,
                 "*" | "/" | "%" => bp::MUL,
+                "^" => bp::EXP,
                 _ => return None,
             },
             Tok::Word(w) => match w.as_str() {
@@ -2422,6 +2425,14 @@ impl<'a> Parser<'a> {
             let (e, h) = self.expr_bp(bp::OTHER)?;
             let call = Expr::Call { name: "~".into(), args: vec![e], star: false, distinct: false, variadic: false, pos };
             return Ok((call, h + 1));
+        }
+        for root in ["|/", "||/"] {
+            // pierwiastek kwadratowy i sześcienny; moc operatora ogólnego, więc `|/ 25 + 11` = 6
+            if self.eat_op(root) {
+                let (e, h) = self.expr_bp(bp::OTHER)?;
+                let call = Expr::Call { name: root.into(), args: vec![e], star: false, distinct: false, variadic: false, pos };
+                return Ok((call, h + 1));
+            }
         }
         if self.eat_op("!!") {
             // `!! zapytanie` = tsquery_not (jak każdy operator przedrostkowy PostgreSQL: moc operatora ogólnego)
@@ -2482,6 +2493,7 @@ impl<'a> Parser<'a> {
                     Tok::Op("*") => BinOp::Mul,
                     Tok::Op("/") => BinOp::Div,
                     Tok::Op("%") => BinOp::Mod,
+                    Tok::Op("^") => BinOp::Pow,
                     Tok::Op("||") => BinOp::Concat,
                     Tok::Op("->") => BinOp::Get,
                     Tok::Op("->>") => BinOp::GetText,

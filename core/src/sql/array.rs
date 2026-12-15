@@ -525,6 +525,17 @@ impl Array {
         Ok(None)
     }
 
+    /// `width_bucket(x, progi)`: ile progów (posortowanych rosnąco) jest nie większych niż `x`.
+    pub(crate) fn width_bucket(&self, x: &Value) -> Result<i32> {
+        if self.dims.len() > 1 {
+            return Err(sql_err("2202E", "thresholds must be one-dimensional array"));
+        }
+        if self.items.iter().any(Value::is_null) {
+            return Err(sql_err("22004", "thresholds array must not contain NULLs"));
+        }
+        Ok(self.items.partition_point(|t| compare(t, x).is_le()) as i32)
+    }
+
     /// `array_positions(a, elem)`: wszystkie indeksy pasujących elementów w tablicy 1D (jako `int[]`).
     pub(crate) fn positions(&self, needle: &Value) -> Result<Array> {
         if self.dims.len() > 1 {

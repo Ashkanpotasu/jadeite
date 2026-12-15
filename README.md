@@ -360,7 +360,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 - Funkcje skalarne: regex działa (0.5.0, własny silnik ARE; matcher backtrackujący – patologiczne wzorce mogą być wolne):
   operatory `~`/`~*`/`!~`/`!~*`, `regexp_replace/match/matches/split_to_array/split_to_table/count/instr/like/substr`,
   `substring(x FROM wzorzec)` i `FOR escape`, `SIMILAR TO` (SQL:2003 → ARE), lookbehind i `(?#komentarze)` jak w PostgreSQL 19. `sqrt`/`exp`/`ln`/`log`/`power`
-  liczą dokładnie na `numeric` (0.6.0); brak `width_bucket`. `to_char(interval, ...)` i sufiks `SP` dają `0A000`; brak roku we wzorcu `to_date` daje `22008` (PostgreSQL zwraca datę BC, której Jadeite nie ma).
+  liczą dokładnie na `numeric` (0.6.0). `to_char(interval, ...)` i sufiks `SP` dają `0A000`; brak roku we wzorcu `to_date` daje `22008` (PostgreSQL zwraca datę BC, której Jadeite nie ma).
 - Funkcje zwracające wiersze działają tylko w FROM (nie w liście SELECT); `LATERAL` przed podzapytaniem działa (0.5.0), ale podzapytanie nie może czytać zapytania zewnętrznego dalej niż tabele po lewej (`0A000`).
 - Strefa czasowa zawsze UTC, daty tylko w formacie ISO; `INTERVAL` bez nieskończoności i bez stylów wyjścia innych niż domyślny PostgreSQL; `NUMERIC` bez `NaN` i nieskończoności. Nieobsługiwana składnia PostgreSQL daje błąd `0A000`.
 - PITR: do odtwarzania nadaje się kopia z `backup_to` (z tym samym szyfrowaniem) – kopia z nowym kluczem lub odszyfrowana zaczyna

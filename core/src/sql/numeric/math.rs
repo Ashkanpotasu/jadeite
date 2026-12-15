@@ -316,6 +316,29 @@ impl Numeric {
         Ok(if odd { r.neg() } else { r })
     }
 
+    /// `width_bucket`: numer przedziału (od 1) przy podziale zakresu `a..b` na `count` równych części, liczony dokładnie.
+    pub(crate) fn width_bucket(&self, a: &Numeric, b: &Numeric, count: i32) -> Result<i32> {
+        if count <= 0 {
+            return Err(sql_err("2201G", "count must be greater than zero"));
+        }
+        let up = match a.cmp(b) {
+            Ordering::Equal => return Err(sql_err("2201G", "lower bound cannot equal upper bound")),
+            o => o.is_lt(),
+        };
+        if if up { self < a } else { self > a } {
+            return Ok(0);
+        }
+        if if up { self >= b } else { self <= b } {
+            return crate::sql::func::after_last(count);
+        }
+        let (part, width) = (self.sub(a)?, b.sub(a)?);
+        let scale = part.scale().max(width.scale());
+        let q = div_rem(&mul_small(&part.aligned(scale), count as u64), &width.aligned(scale)).0;
+        // iloraz jest mniejszy niż `count`, więc mieści się w dwóch „cyfrach”
+        let q = q.iter().rev().fold(0, |n, d| n * BASE as i64 + i64::from(*d));
+        Ok(q as i32 + 1)
+    }
+
     /// Potęga całkowita: kolejne kwadraty, z zachowaniem tylko potrzebnych cyfr znaczących.
     fn power_int(&self, exp: i32, exp_scale: usize) -> Result<Numeric> {
         // przybliżony wykładnik dziesiętny wyniku

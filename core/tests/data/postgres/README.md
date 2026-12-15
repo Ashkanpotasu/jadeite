@@ -8,8 +8,9 @@ z tym, co dał PostgreSQL – zapisanym obok w `*.expected`.
   `ERROR <SQLSTATE>`). **Nie edytować ręcznie** – liczy go zadanie CI `postgres` (`scripts/pg-expected.py`) na PostgreSQL
   zainstalowanym na maszynie GitHub Actions (baza UTF-8, `C.UTF-8`).
 
-Po zmianie pliku `.sql`: wypchnąć zmianę, w zadaniu `postgres` pobrać artefakt `postgres-expected` (`gh run download -n
-postgres-expected -D core/tests/data/postgres`) i zatwierdzić nowy `.expected`. Zadanie kończy się błędem, gdy zapisany
+Po zmianie pliku `.sql`: wypchnąć zmianę, w zadaniu `postgres` pobrać artefakt `postgres-expected` do pustego katalogu
+(`gh run download -n postgres-expected -D /tmp/pg-expected` – `gh` nie nadpisuje istniejących plików), skopiować stamtąd
+`*.expected` do tego katalogu i zatwierdzić. Zadanie kończy się błędem, gdy zapisany
 `.expected` różni się od wyniku PostgreSQL – tak wychodzi też zmiana zachowania w nowej wersji PostgreSQL.
 
 `*.differences` – świadome różnice: `wyrażenie<TAB>wynik w Jadeite`, linie `#` to komentarze (każda różnica z powodem).

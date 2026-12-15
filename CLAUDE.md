@@ -19,10 +19,10 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (15 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18f (matematyka `numeric`). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
+Stan (15 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18g (`^`, `|/`, `||/`, `width_bucket`). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
 i `0.6.0` (crate-y). Następny krok: `to_char(interval, ...)` (sekcja „Wersja 0.6.0”).
-**Do domknięcia po 18f:** `core/tests/data/postgres/numeric.sql` nie ma jeszcze `numeric.expected` – po wypchnięciu zadanie CI `postgres` będzie
-czerwone, a właściciel pobiera artefakt `postgres-expected`; rozjazdy (głównie skale wyników) poprawiamy w `sql/numeric/math.rs`.
+**Do domknięcia po 18g:** `core/tests/data/postgres/operators.sql` nie ma jeszcze `operators.expected` – po wypchnięciu zadanie CI `postgres` będzie
+czerwone, a właściciel pobiera artefakt `postgres-expected` do **pustego** katalogu (`gh run download` nie nadpisuje plików) i kopiuje nowy plik.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -109,7 +109,7 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 ### Wersja 0.6.0 (kierunek zatwierdzony 15 grudnia 2026, otwarty na dopisywanie punktów)
 
 Zrobione: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WITH` ze zmianą danych, ✅ 18d `NATURAL JOIN`, ✅ 18e ramki `RANGE`/`GROUPS`,
-✅ 18f matematyka `numeric`.
+✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`.
 
 Do zrobienia, w tej kolejności:
 - **Luki SQL:** `to_char(interval, ...)`, metody datetime w `jsonpath`
@@ -886,7 +886,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   czeka jak zwykłe `FOR UPDATE` (kolejka zadań na `SKIP LOCKED` działa poprawnie, ale po jednym pracowniku naraz). Blokada w podzapytaniu
   w FROM nie sprawdza reguł (DISTINCT, GROUP BY...) wewnątrz podzapytania.
 - Funkcje skalarne: brak `to_char(interval)` i sufiksu `SP` (`0A000`); `to_date` bez roku → 22008 (PostgreSQL daje datę BC); regex backtrackuje, więc
-  patologiczne wzorce (`(a*)*b`) są wolne; brak `width_bucket`;
+  patologiczne wzorce (`(a*)*b`) są wolne;
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
 - Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`.
   `LATERAL (SELECT ...)` nie może czytać zapytania zewnętrznego dalej niż tabele po lewej (`0A000`).

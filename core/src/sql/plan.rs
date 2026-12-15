@@ -667,6 +667,8 @@ fn first_select(s: &Select) -> &Select {
 pub fn output_name(e: &Expr) -> String {
     match e {
         Expr::Column { name, .. } => name.text.clone(),
+        // operator jednoargumentowy zapisany jako wywołanie (`~ x`, `|/ x`) nie daje nazwy
+        Expr::Call { name, .. } if matches!(name.as_str(), "~" | "|/" | "||/") => "?column?".into(),
         Expr::Call { name, .. } => name.clone(),
         Expr::Window { call, .. } => output_name(call),
         Expr::Boolean(_) => "bool".into(),

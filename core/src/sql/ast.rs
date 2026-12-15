@@ -81,6 +81,8 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    /// `^` – potęga (to samo co `power`)
+    Pow,
     Concat,
     /// JSON: `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `#-`
     Get,
@@ -133,6 +135,7 @@ impl BinOp {
             BinOp::Mul => "*",
             BinOp::Div => "/",
             BinOp::Mod => "%",
+            BinOp::Pow => "^",
             BinOp::Concat => "||",
             BinOp::Get => "->",
             BinOp::GetText => "->>",

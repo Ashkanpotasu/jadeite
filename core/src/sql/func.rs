@@ -10,7 +10,7 @@ use super::expr::{Bound, Subqueries, Ty, Typed, coerce, common_type, eval, outpu
 use super::numeric::Numeric;
 use super::types::{DataType, Value};
 use super::array::Array;
-use crate::error::{Error, Result, sql_err};
+use crate::error::{Error, Result, no_match, sql_err};
 use std::cell::Cell;
 
 /// Wywołanie funkcji z tego modułu (w `Bound` w `Box`, żeby nie powiększać węzła wyrażenia).
@@ -62,6 +62,8 @@ pub enum Scalar {
     Power,
     /// `log(podstawa, x)` na `numeric`.
     Log,
+    /// `width_bucket(x, od, do, ile)` – na `double precision` albo `numeric`.
+    WidthBucket,
     Random,
     /// Wynik `numeric` (`extract`) albo `double precision` (`date_part`).
     Extract { double: bool },
@@ -173,6 +175,9 @@ pub fn is_function(name: &str) -> bool {
             | "atan2"
             | "power"
             | "pow"
+            | "|/"
+            | "||/"
+            | "width_bucket"
             | "mod"
             | "pi"
             | "random"
@@ -343,6 +348,23 @@ fn exact_arg(fail: &Fail, a: Typed) -> Option<Bound> {
         Ty::Is(DataType::Numeric(_)) => Some(a.0),
         _ => of(fail, a, NUMERIC),
     }
+}
+
+/// Argumenty jednego typu: `numeric`, gdy któryś nim jest, a żaden nie jest zmiennoprzecinkowy (wtedy `true`);
+/// inaczej wszystkie na `double precision`.
+fn numbers(fail: &Fail, args: Vec<Typed>) -> Option<(Vec<Bound>, bool)> {
+    let has = |f: fn(DataType) -> bool| args.iter().any(|a| matches!(a.1, Ty::Is(t) if f(t)));
+    if has(|t| matches!(t, DataType::Numeric(_))) && !has(|t| matches!(t, DataType::Real | DataType::Double)) {
+        return Some((args.into_iter().map(|a| exact_arg(fail, a)).collect::<Option<_>>()?, true));
+    }
+    let mut out = Vec::with_capacity(args.len() + 1);
+    for a in args {
+        out.push(match number(fail, a)? {
+            (e, false) => e,
+            (e, true) => Bound::Cast { expr: Box::new(e), to: DOUBLE, explicit: false },
+        });
+    }
+    Some((out, false))
 }
 
 /// Wiązanie wywołania. `None` = nie ma takiego wariantu (wołający zgłasza 42883 z typami argumentów).
@@ -527,26 +549,30 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             }
             call(S::Float(f), out, DOUBLE)
         }
+        // operatory `|/ x` i `||/ x` są w PostgreSQL tylko na double precision (numeric jest rzutowany)
+        ("|/" | "||/", 1) => {
+            let t = args[0].1;
+            let Some((e, exact)) = number(fail, args.remove(0)) else {
+                return fail.0.take().map(Err).or_else(|| Some(Err(no_match(format!("operator does not exist: {name} {}", t.name())))));
+            };
+            let e = if exact { Bound::Cast { expr: Box::new(e), to: DOUBLE, explicit: false } } else { e };
+            call(S::Float(if name == "|/" { FloatFn::Sqrt } else { FloatFn::Cbrt }), vec![e], DOUBLE)
+        }
+        // bigint nie zwęża się niejawnie do integer, więc jako liczba przedziałów nie pasuje
+        ("width_bucket", 4) if args[3].1 != Ty::Is(DataType::BigInt) => {
+            let count = of(fail, args.pop()?, INT)?;
+            let mut out = numbers(fail, args)?.0;
+            out.push(count);
+            call(S::WidthBucket, out, INT)
+        }
         // dwa argumenty: tylko numeric (podstawa, liczba)
         ("log", 2) => {
             let out = args.into_iter().map(|a| exact_arg(fail, a)).collect::<Option<_>>()?;
             call(S::Log, out, NUMERIC)
         }
         ("power" | "pow", 2) => {
-            // wersja numeric tylko, gdy jest argument numeric, a żaden nie jest zmiennoprzecinkowy
-            let has = |f: fn(DataType) -> bool| args.iter().any(|a| matches!(a.1, Ty::Is(t) if f(t)));
-            if has(|t| matches!(t, DataType::Numeric(_))) && !has(|t| matches!(t, DataType::Real | DataType::Double)) {
-                let out = args.into_iter().map(|a| exact_arg(fail, a)).collect::<Option<_>>()?;
-                return Some(call(S::Power, out, NUMERIC));
-            }
-            let mut out = Vec::with_capacity(2);
-            for a in args {
-                out.push(match number(fail, a)? {
-                    (e, false) => e,
-                    (e, true) => Bound::Cast { expr: Box::new(e), to: DOUBLE, explicit: false },
-                });
-            }
-            call(S::Power, out, DOUBLE)
+            let (out, exact) = numbers(fail, args)?;
+            call(S::Power, out, if exact { NUMERIC } else { DOUBLE })
         }
         ("pi", 0) => return Some(Ok((Bound::Const(Value::Double(std::f64::consts::PI)), Ty::Is(DOUBLE)))),
         ("random", 0) => call(S::Random, vec![], DOUBLE),
@@ -830,6 +856,10 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
             (Value::Numeric(x), Value::Numeric(y)) => Value::Numeric(x.power(y)?),
             _ => Value::Double(power(f(0), f(1))?),
         },
+        Scalar::WidthBucket => Value::Integer(match (&v[0], &v[1], &v[2]) {
+            (Value::Numeric(x), Value::Numeric(a), Value::Numeric(b)) => x.width_bucket(a, b, int(3) as i32)?,
+            _ => width_bucket(f(0), f(1), f(2), int(3) as i32)?,
+        }),
         Scalar::Log => match (&v[0], &v[1]) {
             (Value::Numeric(b), Value::Numeric(x)) => Value::Numeric(x.log(b)?),
             _ => return Err(sql_err("XX000", "log() expects numeric arguments")),
@@ -1123,6 +1153,37 @@ fn power(x: f64, y: f64) -> Result<f64> {
         return Err(sql_err("22003", "value out of range: underflow"));
     }
     Ok(r)
+}
+
+/// Numer przedziału (od 1) przy podziale `[a, b)` na `count` równych części; 0 przed zakresem, `count + 1` za nim.
+/// Dla `a > b` przedziały idą w dół.
+fn width_bucket(x: f64, a: f64, b: f64, count: i32) -> Result<i32> {
+    let bad = |msg: &str| Err(sql_err("2201G", msg));
+    if count <= 0 {
+        return bad("count must be greater than zero");
+    }
+    if x.is_nan() || a.is_nan() || b.is_nan() {
+        return bad("operand, lower bound, and upper bound cannot be NaN");
+    }
+    if a.is_infinite() || b.is_infinite() {
+        return bad("lower and upper bounds must be finite");
+    }
+    if a == b {
+        return bad("lower bound cannot equal upper bound");
+    }
+    if if a < b { x < a } else { x > a } {
+        return Ok(0);
+    }
+    if if a < b { x >= b } else { x <= b } {
+        return after_last(count);
+    }
+    // połówki tylko wtedy, gdy szerokość zakresu nie mieści się w `f64`
+    let part = if (b - a).is_finite() { (x - a) / (b - a) } else { (x / 2.0 - a / 2.0) / (b / 2.0 - a / 2.0) };
+    Ok(((f64::from(count) * part) as i32).min(count - 1) + 1) // zaokrąglenie ilorazu do 1 nie może wyjść za zakres
+}
+
+pub(super) fn after_last(count: i32) -> Result<i32> {
+    count.checked_add(1).ok_or_else(|| sql_err("22003", "integer out of range"))
 }
 
 fn random() -> Result<f64> {

@@ -684,7 +684,7 @@ fn error_codes() {
         ("SELECT CASE WHEN 1 THEN 2 END", "42804"), ("SELECT CASE WHEN true THEN 1 ELSE 'a'::text END", "42804"), ("SELECT CASE END", "42601"),
         ("SELECT (SELECT x FROM (SELECT 1 AS x) a JOIN (SELECT 2 AS y) b ON true)", "ok"),
         ("INSERT INTO t VALUES (9, 'x') ON CONFLICT (id text_pattern_ops) DO NOTHING", "0A000"), ("BEGIN", "0A000"),
-        ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "0A000"), ("SELECT '1'::money", "0A000"), ("SELECT '{}'::xml", "0A000"), ("SELECT 1 ^ 2", "0A000"),
+        ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "0A000"), ("SELECT '1'::money", "0A000"), ("SELECT '{}'::xml", "0A000"), ("SELECT 1 ^@ 2", "0A000"),
         ("", "ok"), ("-- nic", "ok"), (";", "ok"),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");
@@ -6629,6 +6629,29 @@ fn numeric_math_functions() {
     ] {
         assert_eq!(code(&db, &format!("SELECT {e}")), want, "{e}");
     }
+    // operatory: `^` łączy od lewej i wiąże mocniej niż `*`, a słabiej niż minus; `|/` i `||/` słabiej niż `+`
+    for (e, want) in [
+        ("2 ^ 10", "1024"), ("2 ^ 3 ^ 2", "64"), ("-2 ^ 2", "4"), ("2 * 3 ^ 2", "18"), ("2 ^ -1", "0.5"), ("n ^ 2", "5.0625000000000000"),
+        ("n ^ d", "5.0625"), ("'2' ^ '3'", "8"), ("2 ^ 3::numeric", "8.0000000000000000"), ("|/ 25", "5"), ("|/ 25 + 11", "6"), ("||/ 27", "3"),
+        ("|/ n", "1.5"), ("2 ^ NULL", "NULL"), ("2 ^ 2 = 4", "true"),
+        ("width_bucket(5.35, 0.024, 10.06, 5)", "3"), ("width_bucket(5.35::float8, 0.024, 10.06, 5)", "3"), ("width_bucket(0, 1, 10, 3)", "0"),
+        ("width_bucket(10, 1, 10, 3)", "4"), ("width_bucket(9.5, 10, 0, 10)", "1"), ("width_bucket(10, 10, 0, 10)", "1"), ("width_bucket(0.0, 10, 0, 10)", "11"),
+        ("width_bucket(5, ARRAY[1, 3, 4, 6])", "3"), ("width_bucket(0, '{1,3}'::int[])", "0"), ("width_bucket(3.5, ARRAY[1, 3, 4])", "2"),
+        ("width_bucket('b', ARRAY['a', 'b', 'c'])", "2"), ("width_bucket(1, '{}'::int[])", "0"), ("width_bucket(NULL, ARRAY[1])", "NULL"),
+        ("width_bucket(n, 0, 10, 10)", "3"),
+    ] {
+        assert_eq!(show(&db, &format!("SELECT {e} FROM t WHERE id = 1")), want, "{e}");
+    }
+    for (e, want) in [
+        ("width_bucket(5.0, 3.0, 4.0, 0)", "2201G"), ("width_bucket(5.0, 3.0, 3.0, 1)", "2201G"), ("width_bucket(5::float8, 3, 3, 1)", "2201G"),
+        ("width_bucket('NaN'::float8, 3, 4, 1)", "2201G"), ("width_bucket(1, 0, 'infinity', 4)", "2201G"), ("width_bucket(9, 1, 2, 2147483647)", "22003"),
+        ("width_bucket(5, ARRAY[3, 4, NULL])", "22004"), ("width_bucket(5, ARRAY[[1, 2], [3, 4]])", "2202E"), ("width_bucket(5, 1)", "42883"), ("width_bucket(5, 0, 10, 5::bigint)", "42883"),
+        ("'a'::text ^ 2", "42883"), ("|/ true", "42883"), ("|/ (-1)", "2201F"), ("0 ^ -1", "2201F"),
+    ] {
+        assert_eq!(code(&db, &format!("SELECT {e}")), want, "{e}");
+    }
+    let name = |q: &str| db.query(q, &[]).unwrap().columns()[0].name.clone();
+    assert_eq!((name("SELECT |/ 4"), name("SELECT 2 ^ 2"), name("SELECT ~ 1")), ("?column?".into(), "?column?".into(), "?column?".into()));
     // funkcje niezmienne: wolno ich użyć w indeksie na wyrażeniu
     db.execute("CREATE INDEX t_ln ON t (ln(n))", &[]).unwrap();
     assert_eq!(show(&db, "SELECT id FROM t WHERE ln(n) = ln(9.00)"), "2");

@@ -43,10 +43,15 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   accept `numeric` and return `numeric`, with PostgreSQL's result scale (at least 16 significant digits, at most 1000 decimal
   places) and error codes (`2201E`, `2201F`, `22003`, `22012`). Mixed `numeric` and floating-point arguments of `power` are
   computed in `double precision`. Previously these calls gave `0A000`.
+- **Operators `^` (power), `|/` (square root) and `||/` (cube root)** with PostgreSQL's precedence (`^` is left-associative and
+  binds tighter than `*`, but weaker than unary minus: `-2 ^ 2` is `4`).
+- **`width_bucket`**: with bounds and a bucket count (on `double precision` or exactly on `numeric`) and with an array of
+  thresholds of any sortable type.
 
 ### Fixed
 
 - `trunc(x, n)` on a column with a declared precision, such as `numeric(10,2)`, failed with `42883`.
+- A result column of the unary `~` operator without an alias is now named `?column?`, as in PostgreSQL.
 
 ## [0.5.0] – 2026-12-15
 
