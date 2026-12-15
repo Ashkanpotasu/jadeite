@@ -372,6 +372,8 @@ pub enum JoinOn {
     Nothing,
     On(Expr),
     Using(Vec<Name>),
+    /// `NATURAL JOIN`: wspólne kolumny obu stron wyznaczane w planerze (0.6.0).
+    Natural,
 }
 
 #[derive(Debug, Clone, PartialEq)]

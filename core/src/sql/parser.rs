@@ -2017,8 +2017,12 @@ impl<'a> Parser<'a> {
         self.check_height(self.depth)?;
         let (mut left, mut height) = self.table_item()?;
         loop {
-            self.reject(&["natural", "tablesample"])?;
+            self.reject(&["tablesample"])?;
+            let natural = self.eat_kw("natural");
             let cross = self.eat_kw("cross");
+            if natural && cross {
+                return Err(self.unexpected());
+            }
             let kind = if cross || self.eat_kw("inner") {
                 JoinKind::Inner
             } else if let Some(kind) = [("left", JoinKind::Left), ("right", JoinKind::Right), ("full", JoinKind::Full)]
@@ -2030,6 +2034,9 @@ impl<'a> Parser<'a> {
             } else if self.is_kw("join") {
                 JoinKind::Inner
             } else {
+                if natural {
+                    return Err(self.unexpected());
+                }
                 self.depth -= 1;
                 return Ok((left, height));
             };
@@ -2038,6 +2045,11 @@ impl<'a> Parser<'a> {
             height = self.check_height(height.max(h) + 1)?;
             let on = if cross {
                 JoinOn::Nothing
+            } else if natural {
+                if self.is_kw("on") || self.is_kw("using") {
+                    return Err(sql_err_at("42601", "NATURAL JOIN may not specify ON or USING", self.pos()));
+                }
+                JoinOn::Natural
             } else if self.eat_kw("using") {
                 JoinOn::Using(self.names()?)
             } else {

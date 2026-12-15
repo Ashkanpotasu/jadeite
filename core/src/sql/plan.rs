@@ -533,28 +533,36 @@ impl<'a> Context<'a> {
         let mut conditions = Vec::new();
         let mut merged = Vec::new();
         let (mut left_merged, mut right_merged) = (left_merged, right_merged);
-        if let JoinOn::Using(names) = on {
-            for n in names {
-                let l = self.using(n, &tables[first..middle], &left_merged)?;
-                let r = self.using(n, &tables[middle..*next], &right_merged)?;
-                let (l, r) = comparable("=", l, r).map_err(|e| e.or_at(n.pos))?;
-                conditions.push(Bound::Compare(BinOp::Eq, Box::new(l.0.clone()), Box::new(r.0.clone())));
-                let mut hides = Vec::new();
-                l.0.columns(&mut hides);
-                r.0.columns(&mut hides);
-                for m in [&mut left_merged, &mut right_merged] {
-                    if let Some(i) = m.iter().position(|m| m.name == n.text) {
-                        hides.extend(m.remove(i).hides);
-                    }
+        let natural = if matches!(on, JoinOn::Natural) {
+            natural_columns(&tables[first..middle], &tables[middle..*next])
+        } else {
+            Vec::new()
+        };
+        let names: &[Name] = match on {
+            JoinOn::Using(names) => names,
+            JoinOn::Natural => &natural,
+            _ => &[],
+        };
+        for n in names {
+            let l = self.using(n, &tables[first..middle], &left_merged)?;
+            let r = self.using(n, &tables[middle..*next], &right_merged)?;
+            let (l, r) = comparable("=", l, r).map_err(|e| e.or_at(n.pos))?;
+            conditions.push(Bound::Compare(BinOp::Eq, Box::new(l.0.clone()), Box::new(r.0.clone())));
+            let mut hides = Vec::new();
+            l.0.columns(&mut hides);
+            r.0.columns(&mut hides);
+            for m in [&mut left_merged, &mut right_merged] {
+                if let Some(i) = m.iter().position(|m| m.name == n.text) {
+                    hides.extend(m.remove(i).hides);
                 }
-                let (mut both, ty) = common_type(vec![l, r], "JOIN/USING")?;
-                let expr = match kind {
-                    JoinKind::Inner | JoinKind::Left => both.swap_remove(0),
-                    JoinKind::Right => both.swap_remove(1),
-                    JoinKind::Full => Bound::Coalesce(both),
-                };
-                merged.push(Merged { name: n.text.clone(), expr, ty, hides, before: base });
             }
+            let (mut both, ty) = common_type(vec![l, r], "JOIN/USING")?;
+            let expr = match kind {
+                JoinKind::Inner | JoinKind::Left => both.swap_remove(0),
+                JoinKind::Right => both.swap_remove(1),
+                JoinKind::Full => Bound::Coalesce(both),
+            };
+            merged.push(Merged { name: n.text.clone(), expr, ty, hides, before: base });
         }
         merged.append(&mut left_merged);
         merged.append(&mut right_merged);
@@ -571,6 +579,22 @@ impl<'a> Context<'a> {
         }
         Ok((Node { width: j.left.width + j.right.width, filter: None, kind: NodeKind::Join(Box::new(j)) }, merged))
     }
+}
+
+/// Wspólne kolumny `NATURAL JOIN`: nazwy obecne po obu stronach, w kolejności lewej strony,
+/// bez powtórzeń (0.6.0). Rozwiązanie (i ewentualna dwuznaczność) jak w `USING`.
+fn natural_columns(left: &[ScopeTable], right: &[ScopeTable]) -> Vec<Name> {
+    let right_names: std::collections::HashSet<&str> =
+        right.iter().flat_map(|t| t.table.columns.iter().map(|c| c.name.as_str())).collect();
+    let mut out: Vec<Name> = Vec::new();
+    for t in left {
+        for c in &t.table.columns {
+            if right_names.contains(c.name.as_str()) && !out.iter().any(|n| n.text == c.name) {
+                out.push(Name { text: c.name.clone(), pos: 0 });
+            }
+        }
+    }
+    out
 }
 
 fn has_unresolved_lateral(n: &Node) -> bool {

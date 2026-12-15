@@ -32,6 +32,9 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
     - `WITH RECURSIVE` containing a data-modifying statement is rejected (`42P19`); data-modifying CTEs are allowed only at the
       top level (`0A000`) and require a writing transaction (`25006` in a read-only one).
     - Not supported yet: `MERGE` inside `WITH`, and `WITH ... INSERT/UPDATE/DELETE` as the main (non-`SELECT`) statement.
+- **`NATURAL JOIN`** (`NATURAL [INNER | LEFT [OUTER] | RIGHT [OUTER] | FULL [OUTER]] JOIN`): joins on all columns the two
+  sides have in common, merging them in the output like `USING` (common columns first); with no common columns it is a
+  cross join. Specifying `ON` or `USING` with `NATURAL` is a syntax error (`42601`), and an ambiguous common column gives `42702`.
 
 ## [0.5.0] – 2026-12-15
 

@@ -9,7 +9,7 @@ PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature n
 |---|---|
 | Statements | `CREATE` / `DROP TABLE`, `INSERT` (also `ON CONFLICT DO NOTHING / DO UPDATE`, 0.6.0), `SELECT`, `UPDATE` (also `UPDATE ... FROM`, 0.5.0), `DELETE` (also `DELETE ... USING`, 0.5.0), `MERGE` (`WHEN [NOT] MATCHED [BY TARGET/SOURCE]`, `RETURNING` + `merge_action()`, 0.6.0), `RETURNING`, `TRUNCATE` (0.2.0), `CREATE` / `DROP` / `ALTER VIEW` with writing through simple views and `CHECK OPTION` (0.2.0), materialized views with `REFRESH [CONCURRENTLY]` and indexes (0.2.0), `INSERT ... SELECT`, `ALTER TABLE`, `ALTER SEQUENCE`, `EXPLAIN SELECT` |
 | Queries | `WHERE`, `ORDER BY`, `LIMIT` / `OFFSET` / `FETCH`, `GROUP BY`, `HAVING`, `DISTINCT`, aggregates, `CASE` |
-| Joins | `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `USING` |
+| Joins | `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `NATURAL` (0.6.0), `USING` |
 | Subqueries | `IN`, `EXISTS`, `ANY` / `ALL`, in `FROM`, correlated, `LATERAL` before a subquery (0.5.0) |
 | Composition | `WITH` (also `RECURSIVE`, and data-modifying `WITH d AS (INSERT/UPDATE/DELETE ... RETURNING)` with PostgreSQL snapshot isolation, 0.6.0), `UNION`, `INTERSECT`, `EXCEPT`, `VALUES` |
 | Window functions | `row_number`, `rank`, `lag`, `lead`, `sum(...) OVER`, `ROWS` frames and more |

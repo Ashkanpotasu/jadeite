@@ -6,7 +6,6 @@ supported); Jadeite never silently does something different.
 ## SQL
 
 - **Not yet supported:**
-    - `NATURAL` joins.
     - `MERGE` inside `WITH`, and `WITH ... INSERT/UPDATE/DELETE` as the main (non-`SELECT`) statement.
       Data-modifying `INSERT`/`UPDATE`/`DELETE` CTEs with a main `SELECT` work (0.6.0).
     - Window frames `RANGE n` and `GROUPS`.

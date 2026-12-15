@@ -21,7 +21,12 @@ sekcję oraz `git status`/`git log`.
 
 Stan: brak przerwanej pracy. **Wersja 0.5.0 opublikowana w Maven Central 15 grudnia 2026** (tag `v0.5.0`, commit `9fc4c7c`).
 Wersje robocze `0.6.0-SNAPSHOT` / `0.6.0` (`1fdca78`), krok **18a (`INSERT ... ON CONFLICT`, `54300fa`)** i **18b (`MERGE`, `4a301d3`)** zacommitowane.
-**Krok 18c (`WITH` ze zmianą danych) ZROBIONY – niezacommitowany, czeka na commit właściciela** (opis w czacie).
+**Krok 18c (`WITH` ze zmianą danych) zacommitowany (`9e3cd91`).**
+**Krok 18d (`NATURAL JOIN`) ZROBIONY – niezacommitowany, czeka na commit właściciela** (opis w czacie):
+`NATURAL [INNER|LEFT [OUTER]|RIGHT [OUTER]|FULL [OUTER]] JOIN` – wspólne kolumny obu stron wyznaczane w planerze
+(`plan::natural_columns`), scalone jak `USING` (wspólne najpierw w `SELECT *`); brak wspólnych = CROSS; `ON`/`USING`
+przy `NATURAL` → 42601, dwuznaczna wspólna kolumna → 42702. AST `JoinOn::Natural`, parser `joined()`, planer `node()`
+(traktuje Natural jak Using z wyznaczonymi nazwami). Testy `natural_join` (Rust) + `naturalJoin` (JDBC).
 Pełna semantyka PG (zatwierdzona przez właściciela): wszystkie części instrukcji (CTE + główny SELECT) czytają stan
 sprzed instrukcji; zapisy CTE niewidoczne dla odczytów wewnątrz, ale commitowane. CTE bez RETURNING wykonuje się,
 ale referencja → 0A000 „does not have a RETURNING clause"; z RETURNING – wiersze jako gotowa tabela.
@@ -483,8 +488,10 @@ czas i awarie – jak TigerBeetle).
         `NodeKind::Rows`); CTE czytają stan sprzed instrukcji, zapisy commitowane; bez RETURNING → referencja 0A000;
         RECURSIVE → 42P19, tylko top-level → 0A000, read-only → 25006; test `with_data_modifying`. Poza zakresem:
         `MERGE` w WITH, `WITH ... INSERT/UPDATE/DELETE` jako główna instrukcja.
-      - kolejne: `NATURAL JOIN`,
-        ramki okien `RANGE`/`GROUPS`, matematyka `numeric` (`sqrt`/`exp`/`ln`/`log`/`power`), `to_char(interval, ...)`,
+      - ✅ **18d** `NATURAL JOIN` (15 grudnia 2026): `NATURAL [INNER|LEFT|RIGHT|FULL] JOIN` na wspólnych kolumnach
+        (`plan::natural_columns`, scalanie jak `USING`); brak wspólnych = CROSS; `ON`/`USING` przy `NATURAL` → 42601,
+        dwuznaczna kolumna → 42702; testy `natural_join` + `naturalJoin`.
+      - kolejne: ramki okien `RANGE`/`GROUPS`, matematyka `numeric` (`sqrt`/`exp`/`ln`/`log`/`power`), `to_char(interval, ...)`,
         metody datetime w `jsonpath` (i opcjonalnie `.**{n}`).
     - **JDBC i serwer:** `Statement.setQueryTimeout` + `Statement.cancel()` (lokalnie i po TCP), `ParameterMetaData`,
       `getBlob`/`getClob`, zamykanie baz `mem:` z `keepAlive=true`.

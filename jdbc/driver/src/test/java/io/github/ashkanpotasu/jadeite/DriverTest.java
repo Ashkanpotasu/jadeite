@@ -504,6 +504,29 @@ class DriverTest {
     }
 
     @Test
+    void naturalJoin() throws SQLException {
+        try (Connection c = open()) {
+            exec(c, "CREATE TABLE nj1 (id INT, name TEXT, x INT)");
+            exec(c, "INSERT INTO nj1 VALUES (1, 'a', 10), (2, 'b', 20)");
+            exec(c, "CREATE TABLE nj2 (id INT, name TEXT, y INT)");
+            exec(c, "INSERT INTO nj2 VALUES (1, 'a', 100), (2, 'x', 200)");
+            try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT * FROM nj1 NATURAL JOIN nj2 ORDER BY id, name")) {
+                assertEquals(List.of("1|a|10|100"), rows(rs, "id", "name", "x", "y"));
+            }
+            try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT * FROM nj1 NATURAL LEFT JOIN nj2 ORDER BY id, name")) {
+                assertEquals(List.of("1|a|10|100", "2|b|20|null"), rows(rs, "id", "name", "x", "y"));
+            }
+            assertEquals("1", one(c, "SELECT count(*) FROM nj1 NATURAL JOIN nj2"));
+            assertEquals("2", one(c, "SELECT count(*) FROM nj1 NATURAL LEFT JOIN nj2"));
+            try (Statement s = c.createStatement()) {
+                SQLException e = assertThrows(SQLException.class,
+                        () -> s.executeQuery("SELECT * FROM nj1 NATURAL JOIN nj2 USING (id)"));
+                assertEquals("42601", e.getSQLState());
+            }
+        }
+    }
+
+    @Test
     void sessionSettings() throws SQLException {
         try (Connection c = open(); Connection other = open()) {
             assertEquals("40", one(c, "SHOW hnsw.ef_search"));

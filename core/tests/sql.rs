@@ -671,7 +671,7 @@ fn error_codes() {
         ("CREATE TABLE x (a INT NULL NOT NULL)", "42601"), ("CREATE TABLE x (a BOOL DEFAULT NOT NULL)", "42601"), ("CREATE TABLE user (a INT)", "42601"),
         ("CREATE TABLE x (a VARCHAR(0))", "22023"), ("DROP TABLE nope", "42P01"), ("DROP TABLE IF EXISTS nope", "ok"),
         // znane PostgreSQL, u nas jeszcze nie: wyraźny błąd zamiast cichego pominięcia
-        ("SELECT * FROM t NATURAL JOIN t x", "0A000"),
+        ("SELECT * FROM t NATURAL JOIN t x", "ok"),
         ("UPDATE t SET n = 1 FROM t", "42712"), ("DELETE FROM t USING t", "42712"), ("SELECT 1 = ANY ('{1}')", "ok"),
         ("CREATE TABLE x (a INT DEFAULT (SELECT 1))", "0A000"), ("CREATE TABLE x (a INT CHECK (a IN (SELECT 1)))", "0A000"),
         ("DELETE FROM t RETURNING (SELECT 1)", "0A000"),
@@ -7186,5 +7186,49 @@ fn with_data_modifying() {
     check(&db, &[
         ("WITH d AS (DELETE FROM t WHERE id = 9 RETURNING *), c AS (SELECT id FROM d) SELECT count(*) FROM c", "1"),
     ]);
+    db.check_integrity().unwrap();
+}
+
+/// `NATURAL JOIN` (0.6.0): wspólne kolumny obu stron, scalone jak w `USING`.
+#[test]
+fn natural_join() {
+    let db = TempDb::with(&[
+        "CREATE TABLE t1 (id INT, name TEXT, x INT)",
+        "INSERT INTO t1 VALUES (1, 'a', 10), (2, 'b', 20)",
+        "CREATE TABLE t2 (id INT, name TEXT, y INT)",
+        "INSERT INTO t2 VALUES (1, 'a', 100), (2, 'x', 200)",
+        "CREATE TABLE t3 (a INT, b INT)",
+        "INSERT INTO t3 VALUES (5, 6)",
+    ]);
+    check(&db, &[
+        // wspólne kolumny id, name; wynik: id, name, x, y (wspólne najpierw)
+        ("SELECT * FROM t1 NATURAL JOIN t2 ORDER BY id, name", "1|a|10|100"),
+        ("SELECT * FROM t1 NATURAL INNER JOIN t2 ORDER BY id, name", "1|a|10|100"),
+        ("SELECT * FROM t1 NATURAL LEFT JOIN t2 ORDER BY id, name", "1|a|10|100; 2|b|20|NULL"),
+        ("SELECT * FROM t1 NATURAL LEFT OUTER JOIN t2 ORDER BY id, name", "1|a|10|100; 2|b|20|NULL"),
+        ("SELECT * FROM t1 NATURAL RIGHT JOIN t2 ORDER BY id, name", "1|a|10|100; 2|x|NULL|200"),
+        ("SELECT * FROM t1 NATURAL FULL JOIN t2 ORDER BY id, name", "1|a|10|100; 2|b|20|NULL; 2|x|NULL|200"),
+        // wspólna kolumna bez kwalifikatora
+        ("SELECT id, name FROM t1 NATURAL JOIN t2 ORDER BY id", "1|a"),
+        // brak wspólnych kolumn = iloczyn kartezjański
+        ("SELECT count(*) FROM t1 NATURAL JOIN t3", "2"),
+        ("SELECT * FROM t1 NATURAL JOIN t3 ORDER BY id", "1|a|10|5|6; 2|b|20|5|6"),
+        // podzapytanie po prawej
+        ("SELECT * FROM t1 NATURAL JOIN (SELECT id, name, y FROM t2) s ORDER BY id, name", "1|a|10|100"),
+        // VALUES z aliasami kolumn (jak sondy CI)
+        ("SELECT count(*) FROM (VALUES (1,'a'),(2,'b')) a(id,name) NATURAL JOIN (VALUES (1,'a'),(2,'x')) b(id,name)", "1"),
+        ("SELECT count(*) FROM (VALUES (1,'a'),(2,'b')) a(id,name) NATURAL LEFT JOIN (VALUES (1,'a'),(2,'x')) b(id,name)", "2"),
+    ]);
+    // NATURAL nie pozwala na ON ani USING
+    for (sql, want) in [
+        ("SELECT * FROM t1 NATURAL JOIN t2 ON t1.id = t2.id", "42601"),
+        ("SELECT * FROM t1 NATURAL JOIN t2 USING (id)", "42601"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    // wspólna kolumna dwuznaczna po jednej stronie (id z t1 i t2) → błąd jak w USING
+    db.execute("CREATE TABLE t4 (id INT)", &[]).unwrap();
+    db.execute("INSERT INTO t4 VALUES (1)", &[]).unwrap();
+    assert_eq!(code(&db, "SELECT * FROM (t1 JOIN t2 ON t1.x = t2.y) NATURAL JOIN t4"), "42702");
     db.check_integrity().unwrap();
 }
