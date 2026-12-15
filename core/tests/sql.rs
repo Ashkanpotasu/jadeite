@@ -6633,6 +6633,7 @@ fn numeric_math_functions() {
     for (e, want) in [
         ("2 ^ 10", "1024"), ("2 ^ 3 ^ 2", "64"), ("-2 ^ 2", "4"), ("2 * 3 ^ 2", "18"), ("2 ^ -1", "0.5"), ("n ^ 2", "5.0625000000000000"),
         ("n ^ d", "5.0625"), ("'2' ^ '3'", "8"), ("2 ^ 3::numeric", "8.0000000000000000"), ("|/ 25", "5"), ("|/ 25 + 11", "6"), ("||/ 27", "3"),
+        ("width_bucket('NaN'::float8, 3::float8, 4::float8, 8)", "9"), ("width_bucket('NaN'::float8, 4::float8, 3::float8, 8)", "0"),
         ("|/ n", "1.5"), ("2 ^ NULL", "NULL"), ("2 ^ 2 = 4", "true"),
         ("width_bucket(5.35, 0.024, 10.06, 5)", "3"), ("width_bucket(5.35::float8, 0.024, 10.06, 5)", "3"), ("width_bucket(0, 1, 10, 3)", "0"),
         ("width_bucket(10, 1, 10, 3)", "4"), ("width_bucket(9.5, 10, 0, 10)", "1"), ("width_bucket(10, 10, 0, 10)", "1"), ("width_bucket(0.0, 10, 0, 10)", "11"),
@@ -6644,7 +6645,7 @@ fn numeric_math_functions() {
     }
     for (e, want) in [
         ("width_bucket(5.0, 3.0, 4.0, 0)", "2201G"), ("width_bucket(5.0, 3.0, 3.0, 1)", "2201G"), ("width_bucket(5::float8, 3, 3, 1)", "2201G"),
-        ("width_bucket('NaN'::float8, 3, 4, 1)", "2201G"), ("width_bucket(1, 0, 'infinity', 4)", "2201G"), ("width_bucket(9, 1, 2, 2147483647)", "22003"),
+        ("width_bucket(3, 'NaN'::float8, 4, 1)", "2201G"), ("width_bucket(1, 0, 'infinity', 4)", "2201G"), ("width_bucket(9, 1, 2, 2147483647)", "22003"),
         ("width_bucket(5, ARRAY[3, 4, NULL])", "22004"), ("width_bucket(5, ARRAY[[1, 2], [3, 4]])", "2202E"), ("width_bucket(5, 1)", "42883"), ("width_bucket(5, 0, 10, 5::bigint)", "42883"),
         ("'a'::text ^ 2", "42883"), ("|/ true", "42883"), ("|/ (-1)", "2201F"), ("0 ^ -1", "2201F"),
     ] {

@@ -1162,8 +1162,8 @@ fn width_bucket(x: f64, a: f64, b: f64, count: i32) -> Result<i32> {
     if count <= 0 {
         return bad("count must be greater than zero");
     }
-    if x.is_nan() || a.is_nan() || b.is_nan() {
-        return bad("operand, lower bound, and upper bound cannot be NaN");
+    if a.is_nan() || b.is_nan() {
+        return bad("lower and upper bounds cannot be NaN");
     }
     if a.is_infinite() || b.is_infinite() {
         return bad("lower and upper bounds must be finite");
@@ -1171,10 +1171,11 @@ fn width_bucket(x: f64, a: f64, b: f64, count: i32) -> Result<i32> {
     if a == b {
         return bad("lower bound cannot equal upper bound");
     }
-    if if a < b { x < a } else { x > a } {
+    // NaN jest większe od każdej liczby, jak w sortowaniu
+    if if a < b { x < a } else { x.is_nan() || x > a } {
         return Ok(0);
     }
-    if if a < b { x >= b } else { x <= b } {
+    if if a < b { x.is_nan() || x >= b } else { x <= b } {
         return after_last(count);
     }
     // połówki tylko wtedy, gdy szerokość zakresu nie mieści się w `f64`

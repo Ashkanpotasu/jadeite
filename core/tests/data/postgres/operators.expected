@@ -1,0 +1,103 @@
+2 ^ 10	1024
+2 ^ 3 ^ 2	64
+-2 ^ 2	4
+- 2.0 ^ 2	4.0000000000000000
+-(2 ^ 2)	-4
+2 * 3 ^ 2	18
+2 ^ 3 * 2	16
+2 ^ 2 + 1	5
+2 ^ -1	0.5
+2.0 ^ -1	0.5000000000000000
+2.5 ^ 2	6.2500000000000000
+2 ^ 0.5	1.4142135623730950
+2 ^ 0.5::float8	1.4142135623730951
+2.0 ^ 0.5::float8	1.4142135623730951
+2::real ^ 2	4
+'2' ^ '3'	8
+'2' ^ 3	8
+2.0 ^ '3'	8.0000000000000000
+2 ^ NULL	<NULL>
+0 ^ 0	1
+0 ^ -1	ERROR 2201F
+(-8) ^ 0.5	ERROR 2201F
+10 ^ 400	ERROR 22003
+10.0 ^ 400 > 1	t
+'a'::text ^ 2	ERROR 42883
+2::bigint ^ 62	4.611686018427388e+18
+2 ^ 2 = 4	t
+|/ 25	5
+|/ 25 + 11	6
+(|/ 25) + 11	16
+|/ 2	1.4142135623730951
+|/ 2.0	1.4142135623730951
+|/ 25 * 4	10
+|/ 16 ^ 2	16
+|/ -(-4)	2
+|/ '16'	4
+|/ (-1)	ERROR 2201F
+|/ true	ERROR 42883
+||/ 27	3.0000000000000004
+||/ 27.0	3.0000000000000004
+||/ -27	-3.0000000000000004
+||/ 10	2.1544346900318834
+||/ NULL::int	<NULL>
+|/ |/ 16	2
+|/ 4 || 'x'	2x
+width_bucket(5.35, 0.024, 10.06, 5)	3
+width_bucket(5.35::float8, 0.024, 10.06, 5)	3
+width_bucket(0, 1, 10, 3)	0
+width_bucket(1, 1, 10, 3)	1
+width_bucket(4, 1, 10, 3)	2
+width_bucket(9.9999999, 1, 10, 3)	3
+width_bucket(10, 1, 10, 3)	4
+width_bucket(10, 10, 0, 10)	1
+width_bucket(9.5, 10, 0, 10)	1
+width_bucket(9, 10, 0, 10)	2
+width_bucket(9.0, 10, 0, 10)	2
+width_bucket(0, 10, 0, 10)	11
+width_bucket(0.0, 10, 0, 10)	11
+width_bucket(11, 10, 0, 10)	0
+width_bucket('5', '0', '10', 5)	3
+width_bucket(5, 0, 10, 5::bigint)	ERROR 42883
+width_bucket(5, 0, 10, '5')	3
+width_bucket(0.3, 0, 1, 10)	4
+width_bucket(0.3::float8, 0, 1, 10)	4
+width_bucket(0.7::float8, 0, 1, 10)	8
+width_bucket(0.9999999999999999::float8, 0, 1, 10)	10
+width_bucket(1e308::float8, -1.7e308, 1.7e308, 10)	8
+width_bucket(0.333333333333333333333, 0, 1, 3)	1
+width_bucket(0.333333333333333333334, 0, 1.000000000000000000002, 3)	2
+width_bucket(5.0, 3.0, 4.0, 0)	ERROR 2201G
+width_bucket(5.0, 3.0, 4.0, -5)	ERROR 2201G
+width_bucket(5.0, 3.0, 3.0, 888)	ERROR 2201G
+width_bucket(5.0::float8, 3.0::float8, 3.0::float8, 888)	ERROR 2201G
+width_bucket('NaN'::float8, 3.0::float8, 4.0::float8, 888)	889
+width_bucket(0::float8, 'NaN', 4.0::float8, 888)	ERROR 2201G
+width_bucket(0::float8, '-inf', 4.0::float8, 888)	ERROR 2201G
+width_bucket('inf'::float8, 3.0::float8, 4.0::float8, 888)	889
+width_bucket('-inf'::float8, 3.0::float8, 4.0::float8, 888)	0
+width_bucket(9, 1, 2, 2147483647)	ERROR 22003
+width_bucket(9.0, 1, 2, 2147483647)	ERROR 22003
+width_bucket(1.5, 1, 2, 2147483647)	1073741824
+width_bucket(NULL, 1, 2, 3)	<NULL>
+width_bucket(5, ARRAY[1, 3, 4, 6])	3
+width_bucket(5, '{1, 3, 4, 6}'::int[])	3
+width_bucket(0, ARRAY[1, 3, 4])	0
+width_bucket(3, ARRAY[1, 3, 4])	2
+width_bucket(9, ARRAY[1, 3, 4])	3
+width_bucket(3, ARRAY[1, 3, 3, 3, 4])	4
+width_bucket(5.5, ARRAY[1, 3, 4])	3
+width_bucket(3, ARRAY[1.5, 2.5, 3.5])	2
+width_bucket('b', ARRAY['a', 'b', 'c'])	2
+width_bucket('b'::text, ARRAY['a', 'c'])	1
+width_bucket(date '2026-12-15', ARRAY[date '2026-01-01', date '2026-12-15', date '2027-01-01'])	2
+width_bucket(now(), ARRAY['yesterday'::text])	ERROR 42883
+width_bucket(1, '{}'::int[])	0
+width_bucket(NULL, ARRAY[1, 2])	<NULL>
+width_bucket(1, NULL::int[])	<NULL>
+width_bucket(5, ARRAY[3, 4, NULL])	ERROR 22004
+width_bucket(5, ARRAY[[1, 2], [3, 4]])	ERROR 2202E
+width_bucket(5, '[0:2]={1,3,9}'::int[])	2
+width_bucket('NaN'::float8, ARRAY[1, 2]::float8[])	2
+width_bucket(1, 'x'::text)	ERROR 42883
+width_bucket(1, 2)	ERROR 42883

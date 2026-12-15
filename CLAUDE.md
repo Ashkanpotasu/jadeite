@@ -21,8 +21,6 @@ sekcję oraz `git status`/`git log`.
 
 Stan (15 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18g (`^`, `|/`, `||/`, `width_bucket`). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
 i `0.6.0` (crate-y). Następny krok: `to_char(interval, ...)` (sekcja „Wersja 0.6.0”).
-**Do domknięcia po 18g:** `core/tests/data/postgres/operators.sql` nie ma jeszcze `operators.expected` – po wypchnięciu zadanie CI `postgres` będzie
-czerwone, a właściciel pobiera artefakt `postgres-expected` do **pustego** katalogu (`gh run download` nie nadpisuje plików) i kopiuje nowy plik.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;

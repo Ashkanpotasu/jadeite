@@ -453,3 +453,5 @@ Pętla CI domknięta 15 grudnia 2026: `numeric.expected` (238 wyrażeń, Postgre
 `BinOp::Pow` (moc `bp::EXP`, między `*` a minusem jednoargumentowym) wiąże się przez `func::bind("power")`; pierwiastki to wywołania `|/` i `||/`
 zawsze na `double precision`. `width_bucket` z granicami w `func.rs` (`double precision`) i `numeric/math.rs` (dokładnie), z tablicą progów
 w `arrayfn.rs`. Testy: `numeric_math_functions`, sondy `data/postgres/operators.sql`.
+Pętla CI (15 grudnia 2026, 103 wyrażenia): poprawiony NaN w `width_bucket` (większe od każdej liczby); cztery wyniki `||/` w `operators.differences`,
+bo glibc używana przez PostgreSQL myli się o ostatni bit (`||/ 27` → `3.0000000000000004`), a `cbrt` dołączany przez Rusta na Linuksie – nie.

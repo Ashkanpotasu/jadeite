@@ -1,0 +1,8 @@
+# Świadome różnice wobec PostgreSQL: wyrażenie<TAB>wynik w Jadeite. Każda z powodem.
+
+# PostgreSQL bierze pierwiastek sześcienny z biblioteki systemu (w CI glibc), która myli się tu o ostatni bit.
+# Jadeite zwraca liczbę najbliższą dokładnemu wynikowi (pierwiastek z 27 to 3).
+||/ 27	3
+||/ 27.0	3
+||/ -27	-3
+||/ 10	2.154434690031884
