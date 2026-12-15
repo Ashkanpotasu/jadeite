@@ -24,6 +24,14 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
     - `RETURNING` with target/source columns and `merge_action()` (`'INSERT'`, `'UPDATE'`, `'DELETE'`; `42601` outside `MERGE ... RETURNING`).
     - Enforces `21000` when more than one source row modifies the same target row, supports updatable views (`WHERE` and `WITH CHECK OPTION`)
       and foreign-key checks/cascades, and hash-indexes simple equality `ON` joins.
+- **Data-modifying `WITH` (common table expressions)** with PostgreSQL semantics:
+    - `WITH d AS (INSERT / UPDATE / DELETE ... RETURNING ...) SELECT ...` — the modifying statements run once, in declaration
+      order, and their `RETURNING` rows become the CTE's rows. All parts of the statement (the CTEs and the main query) read the
+      pre-statement snapshot, so the modifications are invisible to reads within the statement but are committed with it.
+    - A modifying CTE without `RETURNING` still executes but cannot be referenced (`0A000`); referencing it is the only error.
+    - `WITH RECURSIVE` containing a data-modifying statement is rejected (`42P19`); data-modifying CTEs are allowed only at the
+      top level (`0A000`) and require a writing transaction (`25006` in a read-only one).
+    - Not supported yet: `MERGE` inside `WITH`, and `WITH ... INSERT/UPDATE/DELETE` as the main (non-`SELECT`) statement.
 
 ## [0.5.0] – 2026-12-15
 

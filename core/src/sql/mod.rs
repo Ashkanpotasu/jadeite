@@ -240,7 +240,15 @@ impl Prepared {
 
     /// Czy instrukcja wymaga transakcji piszącej (także SELECT z `nextval` albo `FOR UPDATE`).
     pub fn writes(&self) -> bool {
-        !self.is_select() && !self.is_session_command() && self.savepoint().is_none() || self.0.sequences || self.lock().is_some()
+        !self.is_select() && !self.is_session_command() && self.savepoint().is_none() || self.0.sequences || self.lock().is_some() || self.has_modifying_cte()
+    }
+
+    /// SELECT z CTE modyfikującym (`WITH d AS (INSERT/UPDATE/DELETE ...)`) – zapisuje dane (18c).
+    pub fn has_modifying_cte(&self) -> bool {
+        match &self.0.stmt {
+            ast::Statement::Select(s) => s.with.iter().any(|c| c.dml.is_some()),
+            _ => false,
+        }
     }
 
     /// `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` – wykonuje je transakcja, nie executor.
@@ -313,6 +321,9 @@ impl Shared {
             return Err(sql_err("25006", msg));
         }
         let rows = match &p.0.stmt {
+            ast::Statement::Select(s) if s.with.iter().any(|c| c.dml.is_some()) => {
+                Err(sql_err("25006", "cannot change data in a read-only transaction"))
+            }
             ast::Statement::Select(s) => exec::select(source, env, &p.0, s, false).map(|r| r.0),
             ast::Statement::Explain(s) => exec::explain(source, env, s),
             _ => Err(sql_err("25006", "cannot change data in a read-only transaction")),

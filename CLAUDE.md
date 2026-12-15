@@ -20,13 +20,22 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan: brak przerwanej pracy. **Wersja 0.5.0 opublikowana w Maven Central 15 grudnia 2026** (tag `v0.5.0`, commit `9fc4c7c`).
-Wersje robocze `0.6.0-SNAPSHOT` / `0.6.0` (`1fdca78`) i krok **18a (`INSERT ... ON CONFLICT`, `54300fa`)** zacommitowane.
-**Krok 18b (`MERGE`) gotowy i zweryfikowany** – **czeka na commit właściciela** (opis w czacie): `MERGE INTO ... USING ... ON ...` z
-`WHEN MATCHED`, `WHEN NOT MATCHED [BY TARGET]`, `WHEN NOT MATCHED BY SOURCE` (PG 17+), `UPDATE`/`DELETE`/`INSERT`/`DO NOTHING`,
-`RETURNING` + `merge_action()`, `21000`, widokami (`WHERE` + `CHECK OPTION`), kluczami obcymi i hash-indeksem dla prostego `ON`.
-Weryfikacja Rust (15 grudnia 2026): clippy `-D warnings` czysty; `cargo test --release --workspace` i `cargo test --workspace`
-zielone (lib 70, db 43, sql 110+5 ignored – w tym `merge_like_postgres` i `random_merge_matches_model`, zgodność CI 1/1, ffi 8, doctests 8).
-Następne w **0.6.0** (punkt 16 niżej): `WITH` ze zmianą danych, `NATURAL JOIN`, ramki `RANGE`/`GROUPS`, matematyka
+Wersje robocze `0.6.0-SNAPSHOT` / `0.6.0` (`1fdca78`), krok **18a (`INSERT ... ON CONFLICT`, `54300fa`)** i **18b (`MERGE`, `4a301d3`)** zacommitowane.
+**Krok 18c (`WITH` ze zmianą danych) ZROBIONY – niezacommitowany, czeka na commit właściciela** (opis w czacie).
+Pełna semantyka PG (zatwierdzona przez właściciela): wszystkie części instrukcji (CTE + główny SELECT) czytają stan
+sprzed instrukcji; zapisy CTE niewidoczne dla odczytów wewnątrz, ale commitowane. CTE bez RETURNING wykonuje się,
+ale referencja → 0A000 „does not have a RETURNING clause"; z RETURNING – wiersze jako gotowa tabela.
+**Mechanizm:** `pager::ReadSnapshot` (własna kopia dirty+WAL-pending nad bazowym snapshotem, `WriteView::read_snapshot`);
+DML (insert/update/delete) dostały `read: &mut Option<&mut dyn PageRead>` – odczyty danych przez snapshot (`read_src`),
+zapisy do WriteView; odczyt katalogu/schematu nadal z `w` (DML nie zmienia schematu). **Sekwencje są w pamięci
+(`Sequence.state: Mutex`), więc snapshot stron ich nie dotyczy – nextval działa.** `exec::select_with_dml_ctes` wykonuje
+CTE po kolei (raz), zbiera RETURNING → `plan::DmlCtes`, główny SELECT czyta snapshot + `NodeKind::Rows`.
+`Prepared::has_modifying_cte`/`writes()` routuje do ścieżki zapisu; read-only → 25006. AST `With.dml`, parser `dml_in_with`
+(RECURSIVE → 42P19, tylko top-level → 0A000). Test `with_data_modifying` (izolacja, DELETE/UPDATE/INSERT, wiele CTE,
+bez RETURNING, niewczytywany CTE). Istniejący test `with_queries` zaktualizowany (DELETE bez RETURNING niereferencjonowany
+jest poprawny w PG). **Poza zakresem (limitacje):** `MERGE` w WITH; `WITH ... INSERT/UPDATE/DELETE` jako główna instrukcja
+(nie SELECT) – parser odrzuca; wiele CTE modyfikujących ten sam wiersz (jak w PG – nieprzewidywalne).
+Następne w **0.6.0** (punkt 16 niżej): `NATURAL JOIN`, ramki `RANGE`/`GROUPS`, matematyka
 `numeric`, `to_char(interval)`, metody datetime w `jsonpath`; potem JDBC/serwer i benchmark porównawczy / sondy CI.
 
 ## Cel
@@ -469,7 +478,12 @@ czas i awarie – jak TigerBeetle).
     - **Dalsze luki SQL (PostgreSQL):**
       - ✅ **18a** `INSERT ... ON CONFLICT` (`54300fa`, 15 grudnia 2026): `DO NOTHING` / `DO UPDATE SET ... [WHERE ...]`, target kolumnowy/wyrażeniowy z `WHERE` (indeksy częściowe przez `access::predicate_matches`), `ON CONSTRAINT`, `EXCLUDED`, `21000`, `42P10`, `42704`, `RETURNING`, widoki i klucze obce; testy `insert_on_conflict_like_postgres` + `random_on_conflict_matches_model`.
       - ✅ **18b** `MERGE` (15 grudnia 2026): pełny `MERGE` (PG 17+) z `WHEN MATCHED`, `WHEN NOT MATCHED [BY TARGET]`, `WHEN NOT MATCHED BY SOURCE`, `UPDATE`/`DELETE`/`INSERT`/`DO NOTHING`, `RETURNING` + `merge_action()`, `21000`, widokami, kluczami obcymi i hash-indeksem dla `ON`; testy `merge_like_postgres` + `random_merge_matches_model`.
-      - kolejne: `WITH` ze zmianą danych (`WITH d AS (DELETE/UPDATE/INSERT ... RETURNING *)`), `NATURAL JOIN`,
+      - ✅ **18c** `WITH` ze zmianą danych (15 grudnia 2026): `WITH d AS (INSERT/UPDATE/DELETE ... RETURNING *)` z pełną
+        semantyką PG – izolacja snapshotu (`pager::ReadSnapshot`, `exec::select_with_dml_ctes`, `plan::DmlCtes`,
+        `NodeKind::Rows`); CTE czytają stan sprzed instrukcji, zapisy commitowane; bez RETURNING → referencja 0A000;
+        RECURSIVE → 42P19, tylko top-level → 0A000, read-only → 25006; test `with_data_modifying`. Poza zakresem:
+        `MERGE` w WITH, `WITH ... INSERT/UPDATE/DELETE` jako główna instrukcja.
+      - kolejne: `NATURAL JOIN`,
         ramki okien `RANGE`/`GROUPS`, matematyka `numeric` (`sqrt`/`exp`/`ln`/`log`/`power`), `to_char(interval, ...)`,
         metody datetime w `jsonpath` (i opcjonalnie `.**{n}`).
     - **JDBC i serwer:** `Statement.setQueryTimeout` + `Statement.cancel()` (lokalnie i po TCP), `ParameterMetaData`,

@@ -7,7 +7,8 @@ supported); Jadeite never silently does something different.
 
 - **Not yet supported:**
     - `NATURAL` joins.
-    - Data-modifying statements inside `WITH`.
+    - `MERGE` inside `WITH`, and `WITH ... INSERT/UPDATE/DELETE` as the main (non-`SELECT`) statement.
+      Data-modifying `INSERT`/`UPDATE`/`DELETE` CTEs with a main `SELECT` work (0.6.0).
     - Window frames `RANGE n` and `GROUPS`.
     - `DEFERRABLE` foreign keys.
     - A `LATERAL` subquery referring to an outer query beyond the tables to its left (clear `0A000`).

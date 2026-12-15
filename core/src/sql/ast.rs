@@ -574,6 +574,8 @@ pub struct With {
     pub name: Name,
     pub columns: Vec<Name>,
     pub select: Box<Select>,
+    /// CTE modyfikujący (`INSERT`/`UPDATE`/`DELETE ... RETURNING`); wtedy `select` jest puste.
+    pub dml: Option<Box<Statement>>,
     /// Czytane w jednym miejscu (albo `NOT MATERIALIZED`): można je wstawić jak podzapytanie.
     pub inline: bool,
     /// Wysokość zapytania, do limitu zagnieżdżenia.

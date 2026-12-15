@@ -1103,6 +1103,7 @@ impl<'a> Binder<'a> {
             ctes: self.ctes,
             level: self.level + 1,
             deepest: self.deepest,
+            dml_ctes: None,
         };
         let (plan, columns) = plan::select(cx, s, &[])?;
         if single && columns.len() != 1 {

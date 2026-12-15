@@ -1784,10 +1784,22 @@ impl<'a> Parser<'a> {
                 }
                 materialized.push(hint.then_some(!not));
                 p.expect_op("(")?;
-                p.reject(&["insert", "update", "delete"])?;
-                let (select, height) = p.subquery()?;
+                let (select, dml, height) = if p.is_kw("insert") || p.is_kw("update") || p.is_kw("delete") {
+                    if recursive {
+                        let msg = format!("recursive query \"{}\" must not contain data-modifying statements", name.text);
+                        return Err(sql_err_at("42P19", msg, name.pos));
+                    }
+                    if p.depth != 0 {
+                        return Err(sql_err_at("0A000", "WITH clause containing a data-modifying statement must be at the top level", p.pos()));
+                    }
+                    let (dml, height) = p.dml_in_with()?;
+                    (Box::new(Select::default()), Some(Box::new(dml)), height)
+                } else {
+                    let (select, height) = p.subquery()?;
+                    (select, None, height)
+                };
                 p.reject(&["search", "cycle"])?;
-                Ok(With { name, columns, select, inline: false, height })
+                Ok(With { name, columns, select, dml, inline: false, height })
             })?;
             self.reject(&["insert", "update", "delete"])?;
         }
@@ -1798,7 +1810,7 @@ impl<'a> Parser<'a> {
         self.query_tail(&mut s)?;
         for (c, hint) in with.iter_mut().zip(materialized) {
             let uses = self.tables[first_table..].iter().filter(|t| **t == c.name.text).count();
-            c.inline = hint.map_or(uses <= 1, |m| !m);
+            c.inline = c.dml.is_none() && hint.map_or(uses <= 1, |m| !m);
         }
         if !with.is_empty() {
             s.with = with;
@@ -2135,6 +2147,24 @@ impl<'a> Parser<'a> {
         self.tallest = outer.max(height);
         self.depth -= SUBQUERY_HEIGHT;
         Ok((Box::new(select), height))
+    }
+
+    /// CTE modyfikujący (`INSERT`/`UPDATE`/`DELETE ... RETURNING`) wewnątrz WITH.
+    fn dml_in_with(&mut self) -> Result<(Statement, usize)> {
+        self.depth += SUBQUERY_HEIGHT;
+        self.check_height(self.depth)?;
+        let outer = std::mem::take(&mut self.tallest);
+        let stmt = match self.peek().clone() {
+            Tok::Word(w) if w == "insert" => self.insert().map(Statement::Insert)?,
+            Tok::Word(w) if w == "update" => self.update().map(Statement::Update)?,
+            Tok::Word(w) if w == "delete" => self.delete()?,
+            _ => return Err(self.unexpected()),
+        };
+        self.expect_op(")")?;
+        let height = self.check_height(self.tallest + SUBQUERY_HEIGHT)?;
+        self.tallest = outer.max(height);
+        self.depth -= SUBQUERY_HEIGHT;
+        Ok((stmt, height))
     }
 
     /// Czyta wyrażenie w miejscu, gdzie podzapytania są niedozwolone.

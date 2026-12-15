@@ -1263,6 +1263,77 @@ impl PageRead for View<'_> {
     }
 }
 
+/// Własny, tylko-do-odczytu obraz stanu stron transakcji piszącej z chwili utworzenia.
+/// Odczyty widzą strony prywatne (dirty + wypchnięte do WAL) nad bazowym snapshotem, ale nie
+/// późniejsze zapisy. Używany do izolacji odczytów CTE modyfikujących od zapisów instrukcji (18c):
+/// wszystkie części instrukcji czytają stan sprzed instrukcji, jak w PostgreSQL.
+pub(crate) struct ReadSnapshot<'a> {
+    pager: &'a Pager,
+    lsn: u64,
+    header: Header,
+    pages: PageMap<Box<PageBuf>>,
+    last: Option<(PageId, Arc<PageBuf>)>,
+}
+
+impl PageRead for ReadSnapshot<'_> {
+    fn read(&mut self, id: PageId) -> Result<&PageBuf> {
+        check_id(id, &self.header)?;
+        if let Some(p) = self.pages.get(&id) {
+            return Ok(p);
+        }
+        if self.last.as_ref().is_some_and(|(lid, _)| *lid == id) {
+            return Ok(&self.last.as_ref().unwrap().1);
+        }
+        let page = self.pager.get_page(id, self.lsn)?;
+        Ok(&self.last.insert((id, page)).1)
+    }
+
+    fn visit_page(&mut self, id: PageId, f: &mut dyn FnMut(&PageBuf)) -> Result<()> {
+        check_id(id, &self.header)?;
+        if let Some(p) = self.pages.get(&id) {
+            f(p);
+            return Ok(());
+        }
+        f(self.read(id)?);
+        Ok(())
+    }
+
+    fn read_uncached(&mut self, id: PageId, dst: &mut PageBuf) -> Result<()> {
+        check_id(id, &self.header)?;
+        if let Some(p) = self.pages.get(&id) {
+            dst.copy_from_slice(&p[..]);
+            return Ok(());
+        }
+        self.pager.read_uncached(id, self.lsn, dst)
+    }
+
+    fn header(&self) -> &Header {
+        &self.header
+    }
+}
+
+impl<'a> WriteView<'a> {
+    /// Obraz stanu stron tej transakcji w tej chwili (do izolacji odczytów CTE modyfikujących, 18c).
+    /// Strony prywatne (dirty + wypchnięte do WAL) są kopiowane; dalsze zapisy ich nie zmieniają.
+    pub(crate) fn read_snapshot(&self) -> Result<ReadSnapshot<'a>> {
+        let mut pages = PageMap::default();
+        for (&id, buf) in &self.dirty {
+            pages.insert(id, buf.clone());
+        }
+        if let Some(st) = &self.st {
+            for (&id, f) in &st.wal.pending {
+                if pages.contains_key(&id) {
+                    continue;
+                }
+                let mut buf = Box::new([0u8; PAGE_SIZE]);
+                self.pager.load_into(&*self.pager.wal, f.off, id, &mut buf)?;
+                pages.insert(id, buf);
+            }
+        }
+        Ok(ReadSnapshot { pager: self.pager, lsn: self.base_lsn, header: self.header, pages, last: None })
+    }
+}
+
 /// Transakcja pisarza: prywatne kopie zmienionych stron + własny nagłówek.
 /// Porzucona bez `commit` wycofuje się i oddaje stan pisarza.
 /// Stan transakcji w chwili savepointu ([`WriteView::savepoint`]).

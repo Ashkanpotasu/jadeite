@@ -246,6 +246,22 @@ pub fn with_query(cx: Context, s: &Select, targets: &[DataType]) -> Result<Plann
         }
     }
     for c in &s.with {
+        // CTE modyfikujący: wykonany wcześniej (18c), wiersze z RETURNING jako gotowa tabela.
+        if c.dml.is_some() {
+            if c.height > MAX_CHAIN {
+                return Err(sql_err_at("54001", "stack depth limit exceeded: too many WITH queries depend on each other", c.name.pos));
+            }
+            match cx.dml_ctes.and_then(|m| m.get(&c.name.text)) {
+                Some(d) => {
+                    let cols = d.table.columns.iter().map(|col| ColumnInfo { name: col.name.clone(), data_type: col.ty }).collect();
+                    let table = derived(&c.name.text, &c.columns, cols, c.name.pos)?;
+                    scope.set(&c.name.text, Def::Ready { table, kind: NodeKind::Rows(d.rows.clone()), height: c.height });
+                }
+                // bez RETURNING: wykonuje się, ale nie można go referencjonować (jak w PostgreSQL)
+                None => scope.set(&c.name.text, Def::Forbidden("0A000", "does not have a RETURNING clause")),
+            }
+            continue;
+        }
         let deepest = Cell::new(0);
         let inner = Context { ctes: Some(&scope), level: cx.level + 1, deepest: Some(&deepest), ..cx };
         let (plan, columns, recursive) = match s.recursive {

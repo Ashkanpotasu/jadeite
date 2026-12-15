@@ -2589,7 +2589,7 @@ fn with_queries() {
     }
     for (sql, want) in [
         ("WITH a AS (SELECT 1), a AS (SELECT 2) SELECT 1", "42712"), ("WITH a AS (SELECT * FROM a) SELECT * FROM a", "42P01"),
-        ("WITH a(x, y) AS (SELECT 1) SELECT * FROM a", "42P10"), ("WITH a AS (DELETE FROM emp) SELECT 1", "0A000"),
+        ("WITH a(x, y) AS (SELECT 1) SELECT * FROM a", "42P10"), ("WITH a AS (DELETE FROM emp) SELECT * FROM a", "0A000"),
         ("WITH RECURSIVE r AS (SELECT * FROM r) SELECT * FROM r", "42P19"), ("WITH RECURSIVE r AS (SELECT n FROM r UNION SELECT 1) SELECT * FROM r", "42P19"),
         ("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT a.n FROM r a, r b) SELECT * FROM r", "42P19"),
         ("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT 2 WHERE EXISTS (SELECT 1 FROM r)) SELECT * FROM r", "42P19"),
@@ -7114,5 +7114,77 @@ fn random_merge_matches_model() {
     let expected: String = model.iter().map(|(id, v)| format!("{id}|{v}")).collect::<Vec<_>>().join("; ");
     assert_eq!(show(&db, "SELECT id, v FROM mt ORDER BY id"), expected);
     db.reopen();
+    db.check_integrity().unwrap();
+}
+
+/// `WITH` ze zmianą danych (18c): CTE modyfikujące z izolacją snapshotu jak w PostgreSQL.
+#[test]
+fn with_data_modifying() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+    ]);
+    // DELETE ... RETURNING jako CTE; główne zapytanie czyta wiersze CTE
+    check(&db, &[
+        ("WITH d AS (DELETE FROM t WHERE id = 2 RETURNING *) SELECT id, v FROM d", "2|b"),
+        // izolacja: główne zapytanie czyta stan sprzed DELETE (wiersz 2 wciąż widoczny)
+        ("WITH d AS (DELETE FROM t WHERE id = 1 RETURNING *) SELECT id, v FROM t ORDER BY id", "1|a; 3|c"),
+    ]);
+    // po instrukcji zapisy CTE są zastosowane (wiersze 1 i 2 usunięte)
+    check(&db, &[("SELECT id, v FROM t ORDER BY id", "3|c")]);
+    db.reopen();
+    check(&db, &[("SELECT id, v FROM t ORDER BY id", "3|c")]);
+
+    // UPDATE ... RETURNING jako CTE
+    db.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b')", &[]).unwrap();
+    check(&db, &[
+        ("WITH u AS (UPDATE t SET v = 'x' WHERE id = 1 RETURNING *) SELECT id, v FROM u", "1|x"),
+        ("WITH u AS (UPDATE t SET v = 'y' WHERE id = 2 RETURNING *) SELECT id, v FROM t ORDER BY id", "1|x; 2|b; 3|c"),
+    ]);
+    check(&db, &[("SELECT id, v FROM t ORDER BY id", "1|x; 2|y; 3|c")]);
+
+    // INSERT ... RETURNING jako CTE; izolacja odczytu celu
+    check(&db, &[
+        ("WITH i AS (INSERT INTO t VALUES (4, 'd') RETURNING *) SELECT id, v FROM i", "4|d"),
+        ("WITH i AS (INSERT INTO t VALUES (5, 'e') RETURNING *) SELECT count(*) FROM t", "4"),
+    ]);
+    check(&db, &[("SELECT count(*) FROM t", "5")]);
+
+    // wiele CTE modyfikujących; każde czyta stan sprzed instrukcji
+    check(&db, &[
+        ("WITH d AS (DELETE FROM t WHERE id = 3 RETURNING *), u AS (UPDATE t SET v = 'z' WHERE id = 1 RETURNING *) SELECT (SELECT count(*) FROM d) + (SELECT count(*) FROM u)", "2"),
+    ]);
+    check(&db, &[("SELECT id, v FROM t ORDER BY id", "1|z; 2|y; 4|d; 5|e")]);
+
+    // CTE bez RETURNING wykonuje się, ale nie można go referencjonować
+    let e = db.query("WITH d AS (DELETE FROM t WHERE id = 4) SELECT * FROM d", &[]).err().expect("błąd referencji CTE bez RETURNING");
+    assert_eq!(e.sqlstate(), "0A000");
+    // główne zapytanie widzi stan sprzed DELETE (izolacja), ale zapis CTE jest zastosowany
+    check(&db, &[("WITH d AS (DELETE FROM t WHERE id = 4) SELECT count(*) FROM t", "4")]);
+    check(&db, &[("SELECT count(*) FROM t", "3")]);
+
+    // CTE modyfikujący wykonuje się nawet, gdy główne zapytanie go nie czyta
+    check(&db, &[("WITH d AS (DELETE FROM t WHERE id = 5 RETURNING *) SELECT 1", "1")]);
+    check(&db, &[("SELECT count(*) FROM t", "2")]);
+
+    // kolejność: CTE czytany w FROM i w podzapytaniu
+    check(&db, &[
+        ("WITH d AS (DELETE FROM t WHERE id = 2 RETURNING *) SELECT d.id, d.v FROM d ORDER BY d.id", "2|y"),
+    ]);
+
+    // sekwencje w CTE modyfikującym (nextval jest w pamięci, snapshot stron go nie cofa)
+    db.execute("CREATE TABLE sq (id INT PRIMARY KEY, n BIGINT)", &[]).unwrap();
+    db.execute("CREATE SEQUENCE s START 10", &[]).unwrap();
+    check(&db, &[
+        ("WITH i AS (INSERT INTO sq VALUES (1, nextval('s')) RETURNING *) SELECT n FROM i", "10"),
+        ("WITH i AS (INSERT INTO sq VALUES (2, nextval('s')) RETURNING *) SELECT n FROM i", "11"),
+    ]);
+    check(&db, &[("SELECT n FROM sq ORDER BY id", "10; 11")]);
+
+    // CTE niemodyfikujący czytający CTE modyfikujący
+    db.execute("INSERT INTO t VALUES (9, 'z')", &[]).unwrap();
+    check(&db, &[
+        ("WITH d AS (DELETE FROM t WHERE id = 9 RETURNING *), c AS (SELECT id FROM d) SELECT count(*) FROM c", "1"),
+    ]);
     db.check_integrity().unwrap();
 }

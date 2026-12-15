@@ -130,7 +130,7 @@ pub(crate) struct Env<'a> {
 
 impl Env<'_> {
     pub(super) fn context<'b>(&'b self, session: &'b (dyn Lookup + 'b)) -> Context<'b> {
-        Context { session, params: self.params, reusable: false, now: self.now, outer: None, ctes: None, level: 0, deepest: None }
+        Context { session, params: self.params, reusable: false, now: self.now, outer: None, ctes: None, level: 0, deepest: None, dml_ctes: None }
     }
 
     /// Tabela albo widok zmieniany instrukcją INSERT, UPDATE lub DELETE.
@@ -307,14 +307,26 @@ fn from_side<'s>(env: Env, session: &Session, from: &'s From, target: &str) -> R
 }
 
 /// Wiersze źródeł FROM – ze stanu sprzed instrukcji (przed jakimkolwiek zapisem).
-fn materialize(w: &mut WriteView, env: Env, from: &FromSide<'_>) -> Result<Vec<Vec<Value>>> {
-    let run = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+fn materialize(r: &mut dyn PageRead, env: Env, from: &FromSide<'_>) -> Result<Vec<Vec<Value>>> {
+    let run = Cx::new(Source::Borrowed(r)).with_settings(*env.settings);
     let mut q = Query::new(from.plan.clone());
     let mut rows = Vec::new();
     while let Some(row) = q.next(&run)? {
         rows.push(row);
     }
     Ok(rows)
+}
+
+/// Źródło odczytu instrukcji: snapshot stanu sprzed instrukcji (CTE modyfikujące, 18c) albo
+/// bieżący widok zapisu (zwykła instrukcja). Krótkie pożyczenie na czas pojedynczego odczytu.
+fn read_src<'a, 'x>(read: &'x mut Option<&'a mut (dyn PageRead + 'a)>, w: &'x mut WriteView) -> &'x mut (dyn PageRead + 'x)
+where
+    'a: 'x,
+{
+    match read {
+        Some(r) => &mut **r,
+        None => w,
+    }
 }
 
 /// Zakres UPDATE/DELETE ze źródłami FROM: kolumny celu, potem kolumny źródeł (za wierszem rozszerzonym celu).
@@ -370,6 +382,48 @@ pub(crate) fn select<'a>(mut source: Source<'a>, env: Env, p: &Parsed, s: &Selec
     let sequences = session.into_used();
     let running = (Cx::new(source).with_settings(*env.settings), Query::new(Arc::new(plan)));
     Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)) }, Used { sequences, points }))
+}
+
+/// `WITH` z CTE modyfikującymi (18c). Jak w PostgreSQL: wszystkie części instrukcji czytają stan
+/// sprzed instrukcji (snapshot), zapisy CTE są niewidoczne dla odczytów wewnątrz, ale commitowane.
+/// CTE wykonują się raz, w kolejności zadeklarowania; ich wiersze z RETURNING stają się gotowymi
+/// tabelami (`NodeKind::Rows`). CTE bez RETURNING wykonuje się, ale nie można go referencjonować.
+fn select_with_dml_ctes(w: &mut WriteView, env: Env, s: &Select) -> Result<Outcome> {
+    let mut snap = w.read_snapshot()?;
+    let mut dml_ctes = plan::DmlCtes::default();
+    for c in &s.with {
+        let Some(dml) = &c.dml else { continue };
+        let mut read = Some(&mut snap as &mut dyn PageRead);
+        let outcome = match dml.as_ref() {
+            Statement::Insert(i) => insert(w, env, i, &mut read)?,
+            Statement::Update(u) => update(w, env, u, &mut read)?,
+            Statement::Delete { table, using, filter, returning } => {
+                delete(w, env, table, using.as_ref(), filter.as_ref(), returning, &mut read)?
+            }
+            _ => return Err(sql_err("0A000", "unsupported data-modifying statement in WITH")),
+        };
+        if let Some(rows) = outcome.rows {
+            let columns = rows.columns().to_vec();
+            let collected: Vec<Vec<Value>> = rows.collect::<Result<Vec<Row>>>()?.into_iter().map(Row::into_values).collect();
+            let table = super::sets::derived(&c.name.text, &c.columns, columns, c.name.pos)?;
+            dml_ctes.insert(c.name.text.clone(), plan::DmlCte { table, rows: Arc::new(collected) });
+        }
+    }
+    // główne zapytanie czyta snapshot (stan sprzed instrukcji) i gotowe wiersze CTE
+    let mut source = Source::Borrowed(&mut snap);
+    let session = Session::new(&mut source, &env.shared.objects, env.private, true);
+    let (session, points) = session.with_points();
+    let cx = Context { dml_ctes: Some(&dml_ctes), ..env.context(&session) };
+    let (plan, columns) = plan::select(cx, s, &[])?;
+    let sequences = session.into_used();
+    let running = (Cx::new(source).with_settings(*env.settings), Query::new(Arc::new(plan)));
+    let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)) }.into_ready()?;
+    sequences.iter().try_for_each(|sq| catalog::save_sequence(w, sq))?;
+    let names = std::mem::take(&mut *points.lock().unwrap_or_else(|e| e.into_inner()));
+    for name in &names {
+        w.restore_point(name);
+    }
+    Ok(Outcome { count: 0, rows: Some(rows) })
 }
 
 /// Plan z pamięci albo nowy, gdy zmienił się schemat lub typy parametrów.
@@ -451,10 +505,10 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
             ddl::create_index(w, name.as_ref(), *if_not_exists, table, def)?;
         }
         Statement::DropIndex { names, if_exists } => names.iter().try_for_each(|n| ddl::drop_index(w, n, *if_exists))?,
-        Statement::Insert(i) => return insert(w, env, i),
-        Statement::Update(u) => return update(w, env, u),
+        Statement::Insert(i) => return insert(w, env, i, &mut None),
+        Statement::Update(u) => return update(w, env, u, &mut None),
         Statement::Delete { table, using, filter, returning } => {
-            return delete(w, env, table, using.as_ref(), filter.as_ref(), returning);
+            return delete(w, env, table, using.as_ref(), filter.as_ref(), returning, &mut None);
         }
         Statement::Merge(m) => return merge(w, env, m),
         Statement::Truncate { names, restart, cascade } => ddl::truncate(w, env, names, *restart, *cascade)?,
@@ -462,6 +516,9 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::Set { .. } | Statement::Reset { .. } | Statement::Show { .. } => return Err(super::settings::no_session()),
         Statement::Savepoint(c) => return Err(super::outside_transaction(c)),
         Statement::Select(s) => {
+            if s.with.iter().any(|c| c.dml.is_some()) {
+                return select_with_dml_ctes(w, env, s);
+            }
             let (rows, used) = select(Source::Borrowed(w), env, p, s, true)?;
             let rows = rows.into_ready()?;
             used.sequences.iter().try_for_each(|s| catalog::save_sequence(w, s))?;
@@ -832,7 +889,7 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
 
 /// Szuka istniejącego wiersza kolidującego z jednym z arbitrów `ON CONFLICT`.
 fn find_conflict(
-    w: &mut WriteView,
+    r: &mut dyn PageRead,
     t: &Table,
     arbiters: &[Arbiter],
     key: &[u8],
@@ -841,7 +898,7 @@ fn find_conflict(
     for &arb in arbiters {
         match arb {
             Arbiter::PrimaryKey => {
-                if let Some(bytes) = BTree::new(&mut *w, t.tree()).get(key)? {
+                if let Some(bytes) = BTree::new(&mut *r, t.tree()).get(key)? {
                     return Ok(Some((key.to_vec(), decode_row(t, key, &bytes)?)));
                 }
             }
@@ -861,9 +918,9 @@ fn find_conflict(
                     let msg = format!("index row size {} exceeds maximum {MAX_KEY_SIZE} for index \"{}\"", idx_key.len(), ix.name);
                     return Err(sql_err("54000", msg));
                 }
-                if let Some(val) = BTree::new(&mut *w, Root::Fixed(ix.root)).get(&idx_key)? {
+                if let Some(val) = BTree::new(&mut *r, Root::Fixed(ix.root)).get(&idx_key)? {
                     let existing_key = index_target(t, ix, &idx_key, &val)?.to_vec();
-                    let bytes = BTree::new(&mut *w, t.tree())
+                    let bytes = BTree::new(&mut *r, t.tree())
                         .get(&existing_key)?
                         .ok_or_else(|| Error::Corruption(format!("index \"{}\" points to a missing row", ix.name)))?;
                     return Ok(Some((existing_key.clone(), decode_row(t, &existing_key, &bytes)?)));
@@ -901,7 +958,7 @@ fn update_one_row(
     Ok(new_key)
 }
 
-fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
+fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
     let relation = env.relation(w, &ins.table.name)?;
     let session = Session::new(w, &env.shared.objects, env.private, true);
     let b = Binder::plain(env.params, env.now, Some(&session));
@@ -997,20 +1054,20 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
 
     // Podzapytania czytają stan sprzed instrukcji, więc liczymy je, zanim cokolwiek zapiszemy.
     if let Some((plan, _)) = query {
-        let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+        let cx = Cx::new(Source::Borrowed(read_src(read, w))).with_settings(*env.settings);
         let mut q = Query::new(Arc::new(plan));
         while let Some(row) = q.next(&cx)? {
             rows.push(project(&casts, &row, None)?.into_iter().map(Bound::Const).collect());
         }
     } else if rows.iter().flatten().any(Bound::has_subquery) {
-        let cx = Cx::new(Source::Borrowed(w));
+        let cx = Cx::new(Source::Borrowed(read_src(read, w)));
         for e in rows.iter_mut().flatten() {
             *e = Bound::Const(eval(e, &[], Some(&cx))?.into_owned());
         }
     }
 
     let mut count = 0u64;
-    let mut next_id = if t.primary_key.is_empty() { next_row_id(&mut BTree::new(&mut *w, t.tree()))? } else { 0 };
+    let mut next_id = if t.primary_key.is_empty() { next_row_id(&mut BTree::new(read_src(read, w), t.tree()))? } else { 0 };
     let mut row = vec![Value::Null; t.columns.len()];
     // (stary wiersz dla DO UPDATE, nowy wiersz) – do weryfikacji kluczy obcych po całej instrukcji
     let mut written: Vec<(Option<Vec<Value>>, Vec<Value>)> = Vec::new();
@@ -1035,7 +1092,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
             checked_key(&t, &row)?
         };
         if let Some(oc) = &conflict
-            && let Some((existing_key, existing_row)) = find_conflict(w, &t, &oc.arbiters, &key, &row)?
+            && let Some((existing_key, existing_row)) = find_conflict(read_src(read, w), &t, &oc.arbiters, &key, &row)?
         {
             match &oc.action {
                 BoundConflictAction::Nothing => continue,
@@ -1046,7 +1103,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
                     }
                     // warunek widoku (jeśli wstawiamy przez widok z WHERE) + warunek DO UPDATE WHERE
                     let (matches, new_row) = {
-                        let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                        let cx = Cx::new(Source::Borrowed(read_src(read, w))).with_settings(*env.settings);
                         let view_ok = match view_base {
                             Some(f) => eval_bool(f, &existing_row, Some(&cx))? == Some(true),
                             None => true,
@@ -1091,7 +1148,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
                     match &target.view {
                         None => returning.add(&new_row)?,
                         Some(v) => {
-                            let cx = Cx::new(Source::Borrowed(w));
+                            let cx = Cx::new(Source::Borrowed(read_src(read, w)));
                             let extended = v.extend(&new_row, Some(&cx))?;
                             v.check(&extended, &new_row, Some(&cx))?;
                             returning.add(&extended)?;
@@ -1113,7 +1170,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Outcome> {
             None => returning.add(&row)?,
             Some(v) => {
                 // jak w PostgreSQL: CHECK OPTION po zapisie wiersza (po ograniczeniach tabeli)
-                let cx = Cx::new(Source::Borrowed(w));
+                let cx = Cx::new(Source::Borrowed(read_src(read, w)));
                 let extended = v.extend(&row, Some(&cx))?;
                 v.check(&extended, &row, Some(&cx))?;
                 returning.add(&extended)?;
@@ -1156,7 +1213,7 @@ pub(super) fn replace_rows(w: &mut WriteView, t: &Table, rows: Vec<Vec<Value>>) 
 }
 
 /// Ukryty numer dla nowego wiersza: o jeden większy od największego.
-fn next_row_id(tree: &mut BTree<&mut WriteView>) -> Result<u64> {
+fn next_row_id<P: PageRead>(tree: &mut BTree<P>) -> Result<u64> {
     match tree.last_key()? {
         None => Ok(1),
         Some(k) => <[u8; 8]>::try_from(k.as_slice())
@@ -1168,13 +1225,13 @@ fn next_row_id(tree: &mut BTree<&mut WriteView>) -> Result<u64> {
 
 /// Najwyżej `limit` wierszy spełniających oba warunki.
 pub(super) fn matching_up_to(
-    w: &mut WriteView,
+    r: &mut dyn PageRead,
     t: &Table,
     filter: Option<&Bound>,
     hit: &dyn Fn(&[Value]) -> bool,
     limit: usize,
 ) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
-    Cx::new(Source::Borrowed(w)).matching(t, filter, hit, limit)
+    Cx::new(Source::Borrowed(r)).matching(t, filter, hit, limit)
 }
 
 /// Usuwa wiersze razem z wpisami indeksów; skutki dla kluczy obcych trafiają do `effects`.
@@ -1235,7 +1292,7 @@ pub(super) fn update_rows(
     effects.removed(w, env, t, rows.iter().map(|(_, old, new)| (old.as_slice(), Some(new.as_slice()))))
 }
 
-fn update(w: &mut WriteView, env: Env, u: &Update) -> Result<Outcome> {
+fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
     let relation = env.relation(w, &u.table.name)?;
     let session = Session::new(w, &env.shared.objects, env.private, true);
     let plain = Binder::plain(env.params, env.now, Some(&session));
@@ -1313,13 +1370,13 @@ fn update(w: &mut WriteView, env: Env, u: &Update) -> Result<Outcome> {
     };
     let used = session.into_used();
     let side_rows = match &from {
-        Some(f) => materialize(w, env, f)?,
+        Some(f) => materialize(read_src(read, w), env, f)?,
         None => Vec::new(),
     };
     let mut rows = Vec::new();
     // Wszystkie pasujące wiersze naraz – dopiero potem zmieniamy drzewo. Inaczej UPDATE mógłby
     // trafić na wiersz, który sam przed chwilą przesunął, i zmienić go drugi raz.
-    let cx = Cx::new(Source::Borrowed(w));
+    let cx = Cx::new(Source::Borrowed(read_src(read, w)));
     match &from {
         None => {
             for (key, old) in cx.matching(&t, filter.as_ref(), &|_| true, usize::MAX)? {
@@ -1384,7 +1441,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update) -> Result<Outcome> {
     returning.finish(w, &used, count)
 }
 
-fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, filter: Option<&Expr>, returning: &[SelectItem]) -> Result<Outcome> {
+fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, filter: Option<&Expr>, returning: &[SelectItem], read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
     let relation = env.relation(w, &table.name)?;
     if using.is_none()
         && let Relation::Table(t) = &relation
@@ -1427,8 +1484,8 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
     let used = session.into_used();
     let rows = match &from {
         Some(f) => {
-            let side_rows = materialize(w, env, f)?;
-            let cx = Cx::new(Source::Borrowed(w));
+            let side_rows = materialize(read_src(read, w), env, f)?;
+            let cx = Cx::new(Source::Borrowed(read_src(read, w)));
             let mut kept = Vec::new();
             for (key, row) in cx.matching(&t, filter.as_ref(), &|_| true, usize::MAX)? {
                 let extended = target.extend(&row, Some(&cx))?;
@@ -1450,9 +1507,9 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
             kept
         }
         None => {
-            let mut rows = matching_up_to(w, &t, filter.as_ref(), &|_| true, usize::MAX)?;
+            let mut rows = matching_up_to(read_src(read, w), &t, filter.as_ref(), &|_| true, usize::MAX)?;
             if target.view.is_some() {
-                let cx = Cx::new(Source::Borrowed(w));
+                let cx = Cx::new(Source::Borrowed(read_src(read, w)));
                 let mut kept = Vec::with_capacity(rows.len());
                 for (key, row) in rows {
                     let extended = target.extend(&row, Some(&cx))?;

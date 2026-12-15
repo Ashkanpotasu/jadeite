@@ -350,7 +350,18 @@ pub struct Context<'a> {
     pub level: usize,
     /// Tu zapisujemy wysokość użytych zapytań z WITH.
     pub deepest: Option<&'a Cell<usize>>,
+    /// Wstępnie wykonane CTE modyfikujące (18c): nazwa → wiersze z RETURNING.
+    pub dml_ctes: Option<&'a DmlCtes>,
 }
+
+/// Wstępnie wykonany CTE modyfikujący (`INSERT`/`UPDATE`/`DELETE ... RETURNING` w WITH):
+/// jego wiersze z RETURNING jako gotowa tabela (18c).
+pub struct DmlCte {
+    pub table: Arc<Table>,
+    pub rows: Arc<Vec<Vec<Value>>>,
+}
+
+pub type DmlCtes = std::collections::HashMap<String, DmlCte>;
 
 impl<'a> Context<'a> {
     fn plain(&self) -> Binder<'a> {

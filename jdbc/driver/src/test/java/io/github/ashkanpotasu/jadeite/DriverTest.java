@@ -483,6 +483,27 @@ class DriverTest {
     }
 
     @Test
+    void withDataModifying() throws SQLException {
+        try (Connection c = open()) {
+            exec(c, "CREATE TABLE wm (id INT PRIMARY KEY, v TEXT)");
+            exec(c, "INSERT INTO wm VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+            assertEquals("2|b", one(c, "WITH d AS (DELETE FROM wm WHERE id = 2 RETURNING *) SELECT id || '|' || v FROM d"));
+            // izolacja: główne zapytanie czyta stan sprzed DELETE (wiersze 1,3 wciąż widoczne; 2 już usunięty)
+            assertEquals("2", one(c, "WITH d AS (DELETE FROM wm WHERE id = 1 RETURNING *) SELECT count(*) FROM wm"));
+            // po instrukcji zapisy CTE zastosowane (został tylko wiersz 3)
+            assertEquals("1", one(c, "SELECT count(*) FROM wm"));
+            assertEquals("4|d", one(c, "WITH i AS (INSERT INTO wm VALUES (4, 'd') RETURNING *) SELECT id || '|' || v FROM i"));
+            assertEquals("2", one(c, "SELECT count(*) FROM wm"));
+            // CTE bez RETURNING wykonuje się, ale nie można go referencjonować
+            try (Statement s = c.createStatement()) {
+                SQLException e = assertThrows(SQLException.class,
+                        () -> s.executeQuery("WITH d AS (DELETE FROM wm WHERE id = 4) SELECT * FROM d"));
+                assertEquals("0A000", e.getSQLState());
+            }
+        }
+    }
+
+    @Test
     void sessionSettings() throws SQLException {
         try (Connection c = open(); Connection other = open()) {
             assertEquals("40", one(c, "SHOW hnsw.ef_search"));
