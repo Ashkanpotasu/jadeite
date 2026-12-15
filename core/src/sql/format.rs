@@ -1,15 +1,15 @@
 //! Funkcje formatowania PostgreSQL: `to_char`, `to_date`, `to_timestamp` i `format`.
-//! Wspólny tokenizer wzorców (słowa kluczowe jak w DCH PostgreSQL, literały w cudzysłowach, `FM`, `TH`, `FX`).
-//! Strefa sesji to zawsze UTC, nazwy dni i miesięcy po angielsku (locale C). `to_date`/`to_timestamp` dostają
-//! bieżący rok jako ukryty argument (YY/Y/I, STABLE). `to_char` chwil i interwałów ma własny, dokładniejszy podział wzorca
-//! (`moment.rs`); tokenizer stąd służy liczbom i `to_date`/`to_timestamp` (tam sufiks `SP` daje `0A000`).
-//! Wyniki sprawdzone z prawdziwym PostgreSQL przez CI (`tests/data/postgres/format.sql`, `format.differences`).
+//! Tutaj `to_char` liczb i `format`; daty, czas i interwały: `format/pattern.rs` (podział wzorca), `format/moment.rs` (zapis),
+//! `format/input.rs` (czytanie). Strefa sesji to zawsze UTC, nazwy dni i miesięcy są po angielsku (locale C).
+//! Wyniki sprawdzone z prawdziwym PostgreSQL przez CI (`tests/data/postgres/{format,to_char,to_timestamp}.sql`).
 
+mod input;
 mod moment;
+mod pattern;
 
+pub use input::{to_date, to_timestamp};
 pub use moment::to_char_moment;
 
-use super::datetime::{DAY, days_from_civil};
 use super::types::Value;
 use crate::error::{Result, sql_err};
 
@@ -22,13 +22,7 @@ const MONTHS: [&str; 12] = [
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Key {
-    Yyyy, Ycomma, Yyy, Yy, Y, Iyyy, Iy, I,
-    Mm, Mon, Month, Rm,
-    Dd, Ddd, Dy, Day, D, W, Ww, Iw, Id, Iddd, Cc, J, Q,
-    Hh, Hh12, Hh24, Mi, Ss, Ms, Us, Ssss,
-    Am, Pm, AmDot, PmDot, Tz, Of,
-    Fm, Th, Fx,
-    // liczby
+    Fm, Mi,
     Nine, Zero, B, S, Pr, V, Rn, Eeee, Decimal, Group,
 }
 
@@ -67,25 +61,14 @@ enum Node {
 }
 
 /// Kolejność ma znaczenie: najpierw najdłuższe słowa kluczowe.
-const DT_KEYS: &[(&str, Key)] = &[
-    ("Y,YYY", Key::Ycomma), ("IYYY", Key::Iyyy), ("YYYY", Key::Yyyy), ("SSSS", Key::Ssss), ("IDDD", Key::Iddd),
-    ("HH24", Key::Hh24), ("HH12", Key::Hh12), ("A.M.", Key::AmDot), ("P.M.", Key::PmDot), ("MONTH", Key::Month),
-    ("DDD", Key::Ddd), ("DAY", Key::Day), ("YYY", Key::Yyy), ("MON", Key::Mon),
-    ("YY", Key::Yy), ("IY", Key::Iy), ("RM", Key::Rm), ("WW", Key::Ww), ("IW", Key::Iw), ("ID", Key::Id),
-    ("CC", Key::Cc), ("HH", Key::Hh), ("MI", Key::Mi), ("SS", Key::Ss), ("MS", Key::Ms), ("US", Key::Us),
-    ("AM", Key::Am), ("PM", Key::Pm), ("MM", Key::Mm), ("DD", Key::Dd), ("DY", Key::Dy), ("OF", Key::Of),
-    ("TZ", Key::Tz), ("FM", Key::Fm), ("TH", Key::Th), ("FX", Key::Fx),
-    ("Y", Key::Y), ("I", Key::I), ("D", Key::D), ("W", Key::W), ("J", Key::J), ("Q", Key::Q),
-];
-
 const NUM_KEYS: &[(&str, Key)] = &[
     ("EEEE", Key::Eeee), ("RN", Key::Rn), ("FM", Key::Fm), ("MI", Key::Mi), ("PR", Key::Pr),
     ("S", Key::S), ("B", Key::B), ("V", Key::V), ("D", Key::Decimal), ("G", Key::Group),
     ("9", Key::Nine), ("0", Key::Zero), (".", Key::Decimal), (",", Key::Group),
 ];
 
-fn tokenize(pattern: &str, numeric: bool) -> Result<Vec<Node>> {
-    let keys = if numeric { NUM_KEYS } else { DT_KEYS };
+/// Podział wzorca liczby.
+fn tokenize(pattern: &str) -> Vec<Node> {
     let mut out: Vec<Node> = Vec::new();
     let mut lit = String::new();
     let mut rest = pattern;
@@ -121,11 +104,8 @@ fn tokenize(pattern: &str, numeric: bool) -> Result<Vec<Node>> {
             rest = &rest[1..];
             continue;
         }
-        if !numeric && rest.len() >= 2 && rest.is_char_boundary(2) && rest[..2].eq_ignore_ascii_case("SP") {
-            return Err(sql_err("0A000", "the SP (spelled-out) format is not supported yet"));
-        }
         let mut matched = None;
-        for (word, key) in keys {
+        for (word, key) in NUM_KEYS {
             if rest.len() >= word.len() && rest.is_char_boundary(word.len()) && rest[..word.len()].eq_ignore_ascii_case(word) {
                 matched = Some((*word, *key));
                 break;
@@ -144,7 +124,7 @@ fn tokenize(pattern: &str, numeric: bool) -> Result<Vec<Node>> {
         }
     }
     flush(&mut lit, &mut out);
-    Ok(out)
+    out
 }
 
 fn roman(mut n: i64) -> String {
@@ -220,7 +200,7 @@ fn round_frac(int: &mut String, frac: &str, digits: usize) -> String {
 }
 
 pub fn to_char_number(v: &Value, pattern: &str) -> Result<String> {
-    let nodes = tokenize(pattern, true)?;
+    let nodes = tokenize(pattern);
     let s = match v {
         Value::Numeric(n) => n.to_string(),
         Value::SmallInt(n) => n.to_string(),
@@ -431,343 +411,6 @@ fn fm_flag(nodes: &[Node]) -> bool {
     fm
 }
 
-// ---------------------------------------------------------------- to_date / to_timestamp
-
-#[derive(Default)]
-struct DateParse {
-    y: Option<i64>, m: Option<i64>, d: Option<i64>,
-    doy: Option<i64>, jd: Option<i64>,
-    iso_y: Option<i64>, iso_w: Option<i64>, iso_d: Option<i64>, iso_doy: Option<i64>,
-    cc: Option<i64>, yy: Option<i64>,
-    hh: Option<i64>, mi: Option<i64>, ss: Option<i64>, us: Option<i64>,
-    pm: Option<bool>, offset: Option<i64>,
-}
-
-struct In<'a> {
-    rest: &'a str,
-    fx: bool,
-}
-
-impl<'a> In<'a> {
-    fn skip_ws(&mut self) {
-        if !self.fx {
-            self.rest = self.rest.trim_start_matches([' ', '\t', '\n', '\r']);
-        }
-    }
-
-    fn digits(&mut self, width: usize, key: &str) -> Result<i64> {
-        self.skip_ws();
-        // FX dotyczy literałów, nie szerokości pól – cyfry zawsze od 1 do width
-        let n = self.rest.bytes().take_while(u8::is_ascii_digit).count();
-        let take = n.min(width).max(1);
-        if n < take {
-            return Err(sql_err("22007", format!("invalid value \"{}\" for \"{key}\"", self.rest)));
-        }
-        let (d, rest) = self.rest.split_at(take);
-        self.rest = rest;
-        d.parse().map_err(|_| sql_err("22007", format!("invalid value \"{d}\" for \"{key}\"")))
-    }
-
-    fn letters(&mut self, key: &str) -> Result<&'a str> {
-        self.skip_ws();
-        let n = self.rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
-        if n == 0 {
-            return Err(sql_err("22007", format!("invalid value \"{}\" for \"{key}\"", self.rest)));
-        }
-        let (s, rest) = self.rest.split_at(n);
-        self.rest = rest;
-        Ok(s)
-    }
-
-    fn literal(&mut self, want: &str) -> Result<()> {
-        for w in want.chars() {
-            if self.fx {
-                match self.rest.chars().next() {
-                    Some(c) if c == w => self.rest = &self.rest[c.len_utf8()..],
-                    _ => return Err(sql_err("22007", format!("invalid value \"{}\" for \"{want}\"", self.rest))),
-                }
-            } else if w.is_whitespace() {
-                self.rest = self.rest.trim_start_matches([' ', '\t', '\n', '\r']);
-            } else if w.is_ascii_punctuation() {
-                // interpunkcja we wzorcu pasuje do dowolnej interpunkcji w wejściu (może jej nie być)
-                if self.rest.chars().next().is_some_and(|c| c.is_ascii_punctuation()) {
-                    let c = self.rest.chars().next().unwrap();
-                    self.rest = &self.rest[c.len_utf8()..];
-                }
-            } else {
-                match self.rest.chars().next() {
-                    Some(c) if c.eq_ignore_ascii_case(&w) => self.rest = &self.rest[c.len_utf8()..],
-                    _ => return Err(sql_err("22007", format!("invalid value \"{}\" for \"{want}\"", self.rest))),
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-fn month_by_name(s: &str) -> Option<i64> {
-    if s.len() < 3 {
-        return None;
-    }
-    MONTHS.iter().position(|m| m.len() >= s.len() && m[..s.len()].eq_ignore_ascii_case(s)).map(|i| i as i64 + 1)
-}
-
-fn roman_parse(s: &str) -> Option<i64> {
-    let s = s.to_ascii_uppercase();
-    let mut total = 0i64;
-    let mut prev = 0i64;
-    for c in s.chars().rev() {
-        let v = match c { 'I' => 1, 'V' => 5, 'X' => 10, 'L' => 50, 'C' => 100, 'D' => 500, 'M' => 1000, _ => return None };
-        total += if v < prev { -v } else { v };
-        prev = prev.max(v);
-    }
-    Some(total)
-}
-
-fn parse_fields(input: &str, pattern: &str, year: i64) -> Result<DateParse> {
-    let nodes = tokenize(pattern, false)?;
-    let mut p = DateParse::default();
-    let mut in_ = In { rest: input.trim(), fx: false };
-    for node in &nodes {
-        let Node::Key(k, _) = node else {
-            if let Node::Lit(s) = node {
-                in_.literal(s)?;
-            }
-            continue;
-        };
-        let key = format!("{k:?}").to_uppercase();
-        match k {
-            Key::Fm => {}
-            Key::Fx => in_.fx = true,
-            Key::Th => {
-                // przyrostek porządkowy (1st) – pomijamy litery
-                let n = in_.rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count().min(2);
-                in_.rest = &in_.rest[n..];
-            }
-            Key::Yyyy => p.y = Some(in_.digits(4, "YYYY")?),
-            Key::Ycomma => {
-                in_.skip_ws();
-                let n = in_.rest.bytes().take_while(u8::is_ascii_digit).count().min(4);
-                if n == 0 {
-                    return Err(sql_err("22007", format!("invalid value \"{}\" for \"Y,YYY\"", in_.rest)));
-                }
-                let (d, rest) = in_.rest.split_at(n);
-                let mut y: i64 = d.parse().unwrap();
-                in_.rest = rest;
-                if in_.rest.starts_with(',') {
-                    in_.rest = &in_.rest[1..];
-                    y = y * 1000 + in_.digits(3, "Y,YYY")?;
-                }
-                p.y = Some(y);
-            }
-            Key::Yyy => p.y = Some(2000 + in_.digits(3, "YYY")?),
-            Key::Yy => p.yy = Some(in_.digits(2, "YY")?),
-            Key::Iyyy => p.iso_y = Some(in_.digits(4, "IYYY")?),
-            Key::Iy => p.iso_y = Some(2000 + in_.digits(2, "IY")?),
-            Key::Y => p.y = Some(year.div_euclid(10) * 10 + in_.digits(1, "Y")?),
-            Key::I => p.iso_y = Some(year.div_euclid(10) * 10 + in_.digits(1, "I")?),
-            Key::Mm => {
-                let m = in_.digits(2, "MM")?;
-                // PostgreSQL: miesiąc 0 przechodzi na styczeń
-                let m = if m == 0 { 1 } else { m };
-                if !(1..=12).contains(&m) {
-                    return Err(sql_err("22008", format!("date/time field value out of range: \"{m}\"")));
-                }
-                p.m = Some(m);
-            }
-            Key::Mon | Key::Month => {
-                let s = in_.letters("MON")?;
-                p.m = Some(month_by_name(s).ok_or_else(|| sql_err("22007", format!("invalid value \"{s}\" for \"MON\"")))?);
-            }
-            Key::Rm => {
-                let s = in_.letters("RM")?;
-                let m = roman_parse(s).filter(|m| (1..=12).contains(m)).ok_or_else(|| sql_err("22007", format!("invalid value \"{s}\" for \"RM\"")))?;
-                p.m = Some(m);
-            }
-            Key::Dd => p.d = Some(in_.digits(2, "DD")?),
-            Key::Ddd => p.doy = Some(in_.digits(3, "DDD")?),
-            Key::D => { in_.digits(1, "D")?; }
-            Key::Dy | Key::Day => { in_.letters("DY")?; }
-            Key::W => { in_.digits(1, "W")?; }
-            Key::Ww => { in_.digits(2, "WW")?; }
-            Key::Iw => p.iso_w = Some(in_.digits(2, "IW")?),
-            Key::Id => p.iso_d = Some(in_.digits(1, "ID")?),
-            Key::Iddd => p.iso_doy = Some(in_.digits(3, "IDDD")?),
-            Key::Cc => p.cc = Some(in_.digits(2, "CC")?),
-            Key::J => p.jd = Some(in_.digits(7, "J")?),
-            Key::Q => { in_.digits(1, "Q")?; }
-            Key::Hh | Key::Hh12 => p.hh = Some(in_.digits(2, "HH")?),
-            Key::Hh24 => p.hh = Some(in_.digits(2, "HH24")?),
-            Key::Mi => p.mi = Some(in_.digits(2, "MI")?),
-            Key::Ss => p.ss = Some(in_.digits(2, "SS")?),
-            Key::Ms => p.us = Some(in_.digits(3, "MS")? * 1000),
-            Key::Us => p.us = Some(in_.digits(6, "US")?),
-            Key::Ssss => {
-                let s = in_.digits(5, "SSSS")?;
-                p.hh = Some(s / 3600);
-                p.mi = Some(s / 60 % 60);
-                p.ss = Some(s % 60);
-            }
-            Key::Am | Key::Pm | Key::AmDot | Key::PmDot => {
-                in_.skip_ws();
-                let n = in_.rest.bytes().take_while(|b| b.is_ascii_alphabetic() || *b == b'.').count();
-                let (s, rest) = in_.rest.split_at(n);
-                let bare: String = s.chars().filter(|c| *c != '.').collect();
-                let pm = if bare.eq_ignore_ascii_case("AM") {
-                    false
-                } else if bare.eq_ignore_ascii_case("PM") {
-                    true
-                } else {
-                    return Err(sql_err("22007", format!("invalid value \"{s}\" for \"AM/PM\"")));
-                };
-                in_.rest = rest;
-                p.pm = Some(pm);
-            }
-            Key::Tz => {
-                let s = in_.letters("TZ")?;
-                if !s.eq_ignore_ascii_case("UTC") && !s.eq_ignore_ascii_case("GMT") {
-                    return Err(sql_err("0A000", format!("time zone \"{s}\" is not supported (the session time zone is UTC)")));
-                }
-                p.offset = Some(0);
-            }
-            Key::Of => {
-                in_.skip_ws();
-                let sign = match in_.rest.chars().next() {
-                    Some('+') => 1,
-                    Some('-') => -1,
-                    _ => return Err(sql_err("22007", format!("invalid value \"{}\" for \"OF\"", in_.rest))),
-                };
-                in_.rest = &in_.rest[1..];
-                let h = in_.digits(2, "OF")?;
-                let m = if in_.rest.starts_with(':') {
-                    in_.rest = &in_.rest[1..];
-                    in_.digits(2, "OF")?
-                } else if in_.rest.bytes().take_while(u8::is_ascii_digit).count() >= 2 {
-                    in_.digits(2, "OF")?
-                } else {
-                    0
-                };
-                if h > 15 || m > 59 {
-                    return Err(sql_err("22008", "time zone displacement out of range"));
-                }
-                p.offset = Some(sign * (h * 60 + m) * 60_000_000);
-            }
-            _ => return Err(sql_err("0A000", format!("numeric format key {key} in a datetime pattern"))),
-        }
-    }
-    // PostgreSQL ignoruje nadmiarowe wejście po wyczerpaniu wzorca
-    Ok(p)
-}
-
-fn assemble_days(p: &DateParse) -> Result<i64> {
-    let days = if let Some(jd) = p.jd {
-        jd - 2_440_588
-    } else if p.iso_w.is_some() || p.iso_d.is_some() {
-        let Some(y) = p.iso_y.or(p.y) else {
-            return Err(sql_err("22008", "date/time field value out of range: year 0 (BC) is not supported"));
-        };
-        let w = p.iso_w.unwrap_or(1);
-        let d = p.iso_d.unwrap_or(1);
-        if !(1..=53).contains(&w) || !(1..=7).contains(&d) {
-            return Err(sql_err("22008", "date/time field value out of range"));
-        }
-        let jan4 = days_from_civil(y, 1, 4);
-        let start = jan4 - ((jan4 + 3).rem_euclid(7));
-        start + (w - 1) * 7 + (d - 1)
-    } else if let Some(doy) = p.iso_doy {
-        if !(1..=371).contains(&doy) {
-            return Err(sql_err("22008", "date/time field value out of range"));
-        }
-        let y = p.iso_y.or(p.y).unwrap_or(1);
-        let jan4 = days_from_civil(y, 1, 4);
-        let start = jan4 - ((jan4 + 3).rem_euclid(7));
-        start + doy - 1
-    } else {
-        // bez roku PostgreSQL daje rok 0 (1 BC) – Jadeite nie ma lat BC
-        if p.y.is_none() && p.iso_y.is_none() && p.yy.is_none() {
-            return Err(sql_err("22008", "date/time field value out of range: year 0 (BC) is not supported"));
-        }
-        let mut y = p.y.or(p.iso_y).unwrap_or(1);
-        if let Some(yy) = p.yy {
-            let base = match p.cc {
-                Some(cc) => (cc - 1) * 100,
-                None => if yy > 69 { 1900 } else { 2000 }, // PostgreSQL: 00–69 → 2000–2069, 70–99 → 1970–1999
-            };
-            y = base + yy;
-        }
-        let m = p.m.unwrap_or(1);
-        let d = p.d.unwrap_or(1);
-        if let Some(doy) = p.doy {
-            let max_doy = if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 366 } else { 365 };
-            if !(1..=max_doy).contains(&doy) {
-                return Err(sql_err("22008", format!("date/time field value out of range: \"{doy}\"")));
-            }
-            days_from_civil(y, 1, 1) + doy - 1
-        } else {
-            if !(1..=12).contains(&m) {
-                return Err(sql_err("22008", format!("date/time field value out of range: \"{m}\"")));
-            }
-            let dim = days_in_month(y, m);
-            if d < 1 || d > dim {
-                return Err(sql_err("22008", format!("date/time field value out of range: \"{d}\"")));
-            }
-            days_from_civil(y, m, d)
-        }
-    };
-    Ok(days)
-}
-
-fn days_in_month(y: i64, m: i64) -> i64 {
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        _ => if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 },
-    }
-}
-
-fn assemble_time(p: &DateParse) -> Result<i64> {
-    let mut hh = p.hh.unwrap_or(0);
-    let mi = p.mi.unwrap_or(0);
-    let ss = p.ss.unwrap_or(0);
-    let us = p.us.unwrap_or(0);
-    if let Some(pm) = p.pm {
-        if !(1..=12).contains(&hh) {
-            return Err(sql_err("22008", "hour is invalid for the 12-hour clock"));
-        }
-        if pm && hh < 12 {
-            hh += 12;
-        } else if !pm && hh == 12 {
-            hh = 0;
-        }
-    }
-    if hh > 24 || mi > 59 || ss > 60 || us > 999_999 {
-        return Err(sql_err("22008", "date/time field value out of range"));
-    }
-    let total = ((hh * 60 + mi) * 60 + ss) * 1_000_000 + us;
-    if total > DAY {
-        return Err(sql_err("22008", "date/time field value out of range"));
-    }
-    Ok(total)
-}
-
-pub fn to_date(input: &str, pattern: &str, year: i64) -> Result<i32> {
-    let p = parse_fields(input, pattern, year)?;
-    let days = assemble_days(&p)?;
-    super::datetime::check_date(days)
-}
-
-pub fn to_timestamp(input: &str, pattern: &str, year: i64) -> Result<i64> {
-    let p = parse_fields(input, pattern, year)?;
-    let days = i64::from(super::datetime::check_date(assemble_days(&p)?)?);
-    let time = assemble_time(&p)?;
-    let utc = days
-        .checked_mul(DAY)
-        .and_then(|d| d.checked_add(time))
-        .and_then(|l| l.checked_sub(p.offset.unwrap_or(0)))
-        .ok_or_else(|| sql_err("22008", "timestamp out of range"))?;
-    super::datetime::check_timestamp(utc)
-}
-
 pub fn to_timestamp_epoch(seconds: f64) -> Result<i64> {
     if !seconds.is_finite() {
         return Err(sql_err("22008", "timestamp out of range"));
@@ -901,11 +544,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roman_roundtrip() {
-        assert_eq!(roman(2024), "MMXXIV");
-        for n in 1..=3999 {
-            assert_eq!(roman_parse(&roman(n)), Some(n), "{n}");
-        }
+    fn roman_numbers() {
+        assert_eq!([4, 9, 1994, 2024, 3999].map(roman), ["IV", "IX", "MCMXCIV", "MMXXIV", "MMMCMXCIX"]);
     }
 
     #[test]

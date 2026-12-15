@@ -206,6 +206,7 @@ fn to_char_of_intervals() {
 #[test]
 fn to_char_to_date_format() {
     let db = TempDb::new();
+    db.execute("CREATE TABLE moments (id INT PRIMARY KEY, s TEXT)", &[]).unwrap();
     for (e, want) in [
         // to_char chwili
         ("to_char(timestamp '2024-02-29 13:05:09.123456', 'YYYY-MM-DD HH24:MI:SS')", "2024-02-29 13:05:09"),
@@ -281,6 +282,15 @@ fn to_char_to_date_format() {
         ("to_timestamp('2024-02-29 13:05:09', 'YYYY-MM-DD HH24:MI:SS')", "2024-02-29 13:05:09+00"),
         ("to_timestamp('2024-02-29 01:05:09 PM', 'YYYY-MM-DD HH12:MI:SS AM')", "2024-02-29 13:05:09+00"),
         ("to_timestamp('2024-02-29 13:05:09+02', 'YYYY-MM-DD HH24:MI:SSOF')", "2024-02-29 11:05:09+00"),
+        // ułamki sekund: `5` to pół sekundy; `FFn` zaokrągla do n cyfr
+        ("to_timestamp('2024-01-02 03:04:05.678912', 'YYYY-MM-DD HH24:MI:SS.FF3')", "2024-01-02 03:04:05.679+00"),
+        ("to_timestamp('20240102030405678', 'YYYYMMDDHH24MISSFF3')", "2024-01-02 03:04:05.678+00"),
+        ("to_timestamp('2024-01-02 03:04:05.5', 'YYYY-MM-DD HH24:MI:SS.MS')", "2024-01-02 03:04:05.5+00"),
+        ("to_timestamp('2024-01-02 03:04:05.05', 'YYYY-MM-DD HH24:MI:SS.US')", "2024-01-02 03:04:05.05+00"),
+        // tekst krótszy niż wzorzec, rok dłuższy niż YYYY, tydzień roku, rok z jednej cyfry
+        ("to_date('2024', 'YYYY-MM-DD')", "2024-01-01"), ("to_date('12345-01-02', 'YYYY-MM-DD')", "12345-01-02"),
+        ("to_date('2024 10', 'YYYY WW')", "2024-03-04"), ("to_date('5', 'Y')", "2005-01-01"), ("to_date('995', 'YYY')", "1995-01-01"),
+        ("to_timestamp('2024-05-06 03:04-05:30', 'YYYY-MM-DD HH24:MITZH:TZM')", "2024-05-06 08:34:00+00"),
         ("to_timestamp(1709211909)", "2024-02-29 13:05:09+00"),
         ("to_timestamp('29 Feb 2024 13:05', 'DD Mon YYYY HH24:MI')", "2024-02-29 13:05:00+00"),
         // format
@@ -299,10 +309,11 @@ fn to_char_to_date_format() {
     ] {
         assert_eq!(show(&db, &format!("SELECT {e}")), want, "{e}");
     }
-    // Y we wzorcu wejściowym: bieżąca dekada + cyfra (jak PostgreSQL, STABLE)
-    assert_eq!(show(&db, "SELECT to_char(to_date('5', 'Y'), 'YYYY') = ((extract(year from now())::int / 10) * 10 + 5)::text"), "true");
     for (sql, want) in [
-        ("SELECT to_date('2024-01-01', 'YYYY-MM-DDSP')", "0A000"),
+        ("SELECT to_timestamp('2024-01-01 03:04 EST', 'YYYY-MM-DD HH24:MI TZ')", "0A000"),
+        ("SELECT to_timestamp('2024-01-01 13:00', 'YYYY-MM-DD HH12:MI')", "22007"),
+        ("SELECT to_date('2024-10-05', 'YYYY-IW-DD')", "22007"), ("SELECT to_date('44 BC', 'YYYY BC')", "22008"),
+        ("CREATE INDEX i ON moments ((to_date(s, 'YYYY')))", "42P17"),
         ("SELECT to_date('2024-02-31', 'YYYY-MM-DD')", "22008"),
         ("SELECT to_date('2024-13-01', 'YYYY-MM-DD')", "22008"),
         ("SELECT to_date('02', 'MM')", "22008"), // PostgreSQL: 0001-02-01 BC – Jadeite nie ma lat BC
@@ -6546,11 +6557,12 @@ fn audit_050_fixes() {
         ("SELECT format('%999999999s', 'a')", "54000"),
         ("SELECT to_timestamp('9999,999', 'Y,YYY')", "22008"),
         ("SELECT to_date('2024-400', 'YYYY-DDD')", "22008"),
-        ("SELECT to_date('2024-00', 'IYYY-IW')", "22008"),
-        ("SELECT to_date('2024-08', 'IYYY-ID')", "22008"),
-        ("SELECT to_timestamp('2024-01-01 13:00 AM', 'YYYY-MM-DD HH12:MI AM')", "22008"),
+        // 0 = pole niepodane, a dzień tygodnia ponad 7 to niedziela – jak w kodzie PostgreSQL
+        ("SELECT to_date('2024-00', 'IYYY-IW')", "ok"),
+        ("SELECT to_date('2024-08', 'IYYY-ID')", "ok"),
+        ("SELECT to_timestamp('2024-01-01 13:00 AM', 'YYYY-MM-DD HH12:MI AM')", "22007"),
         ("SELECT to_timestamp('2024-01-01 24:59:60', 'YYYY-MM-DD HH24:MI:SS')", "22008"),
-        ("SELECT to_timestamp('2024-01-01 12:00 +16:00', 'YYYY-MM-DD HH24:MI OF')", "22008"),
+        ("SELECT to_timestamp('2024-01-01 12:00 +16:00', 'YYYY-MM-DD HH24:MI OF')", "22009"),
         ("SELECT to_date('2024-J-01', 'YYYY-MON-DD')", "22007"),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");

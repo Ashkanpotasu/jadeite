@@ -1,84 +1,11 @@
 //! `to_char` chwil (data, czas, znacznik czasu) i interwałów (0.6.0) – jeden kod dla obu, jak w PostgreSQL.
-//! Wzorzec: `FM`/`TM` działają tylko na następne pole, `TH`/`th` (i `SP`, ignorowane) tylko na poprzednie. Słowo kluczowe musi być
-//! całe wielkimi albo całe małymi literami (nazwy dni i miesięcy także `Month`, `Dy`); wszystko inne jest zwykłym tekstem.
 
 use super::super::datetime::{DAY, civil_from_days};
 use super::super::interval::Interval;
 use super::super::types::Value;
-use super::{Case, DAYS, MONTHS, apply_case, case_of, roman};
+use super::pattern::{Key, Node, parse};
+use super::{DAYS, MONTHS, apply_case, roman};
 use crate::error::{Result, sql_err};
-
-/// Słowa kluczowe, najdłuższe najpierw.
-const WORDS: &[&str] = &[
-    "Y,YYY", "MONTH", "SSSSS", "IYYY", "YYYY", "SSSS", "IDDD", "HH24", "HH12", "A.M.", "P.M.", "A.D.", "B.C.", "DDD", "DAY", "YYY", "IYY",
-    "MON", "TZH", "TZM", "FF1", "FF2", "FF3", "FF4", "FF5", "FF6", "YY", "IY", "RM", "WW", "IW", "ID", "CC", "HH", "MI", "SS", "MS", "US",
-    "AM", "PM", "AD", "BC", "MM", "DD", "DY", "OF", "TZ", "FX", "Y", "I", "D", "W", "J", "Q",
-];
-
-struct Key {
-    word: &'static str,
-    case: Case,
-    /// `FM`: bez zer i spacji dopełniających.
-    fm: bool,
-    /// `TM`: nazwy w języku bazy; u nas zawsze angielskie, ale bez spacji dopełniających.
-    tm: bool,
-    th: Option<Case>,
-}
-
-enum Node {
-    Key(Key),
-    Lit(char),
-}
-
-fn keyword(rest: &str) -> Option<(&'static str, Case)> {
-    WORDS.iter().find_map(|word| {
-        let text = rest.get(..word.len())?;
-        let titled = matches!(*word, "MONTH" | "MON" | "DAY" | "DY") && text == apply_case(word, Case::Title);
-        (text == *word || titled || text == word.to_ascii_lowercase()).then(|| (*word, if titled { Case::Title } else { case_of(text) }))
-    })
-}
-
-fn parse(pattern: &str) -> Vec<Node> {
-    let mut out = Vec::new();
-    let mut rest = pattern;
-    while !rest.is_empty() {
-        let (mut fm, mut tm) = (false, false);
-        if let Some(r) = rest.strip_prefix("FM").or_else(|| rest.strip_prefix("fm")) {
-            (fm, rest) = (true, r);
-        } else if let Some(r) = rest.strip_prefix("TM").or_else(|| rest.strip_prefix("tm")) {
-            (tm, rest) = (true, r);
-        }
-        if let Some((word, case)) = keyword(rest) {
-            rest = &rest[word.len()..];
-            let mut th = None;
-            for (suffix, case) in [("TH", Some(Case::Upper)), ("th", Some(Case::Lower)), ("SP", None)] {
-                if let Some(r) = rest.strip_prefix(suffix) {
-                    th = case;
-                    rest = r;
-                    break;
-                }
-            }
-            out.push(Node::Key(Key { word, case, fm, tm, th }));
-        } else if let Some(quoted) = rest.strip_prefix('"') {
-            let mut chars = quoted.chars();
-            while let Some(c) = chars.next() {
-                match c {
-                    '"' => break,
-                    // ukośnik na samym końcu wzorca jest zwykłym znakiem
-                    '\\' => out.push(Node::Lit(chars.next().unwrap_or('\\'))),
-                    c => out.push(Node::Lit(c)),
-                }
-            }
-            rest = chars.as_str();
-        } else {
-            // poza cudzysłowem ukośnik znaczy coś tylko przed `"`
-            let mut chars = rest.strip_prefix('\\').filter(|r| r.starts_with('"')).unwrap_or(rest).chars();
-            out.extend(chars.next().map(Node::Lit));
-            rest = chars.as_str();
-        }
-    }
-    out
-}
 
 /// Chwila albo interwał rozłożone na pola. Pola interwału mogą być ujemne, a miesiąc i dzień – zerowe.
 struct Fields {
@@ -269,7 +196,7 @@ pub fn to_char_moment(v: &Value, pattern: &str) -> Result<Value> {
     let mut out = String::new();
     for node in parse(pattern) {
         match node {
-            Node::Lit(c) => out.push(c),
+            Node::Lit { c, .. } => out.push(c),
             Node::Key(key) => out.push_str(&fields.render(&key)?),
         }
     }
@@ -278,6 +205,7 @@ pub fn to_char_moment(v: &Value, pattern: &str) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::pattern::WORDS;
     use super::*;
     use crate::sql::datetime::days_from_civil;
 

@@ -51,6 +51,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   patterns tied to a calendar date (`Day`, `Month`, `AD`, `TZ`, ...) give `22007`.
 - `to_char` of datetimes: the patterns `FF1`–`FF6`, `SSSSS`, `IYY`, `AD`/`BC`, `TZH`, `TZM`, the `TM` prefix and the (ignored, as in
   PostgreSQL) `SP` suffix.
+- `to_timestamp` and `to_date`: the patterns `FF1`–`FF6` (the result is rounded to that precision), `SSSSS`, `IYY`, `AD`/`BC`, `TZH`,
+  `TZM`, `WW`, `W`, the `TM` prefix and the `SP` suffix.
 
 ### Fixed
 
@@ -58,6 +60,12 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - `to_char` of datetimes: `FM` now affects only the pattern that follows it (`FMDD MM` gives `5 03`, not `5 3`), `TH` only the one before
   it, patterns in mixed case such as `Hh24` are literal text, `\"` is a literal quote, and an empty pattern gives NULL.
   If an index uses `to_char(timestamp, ...)` with such a pattern, drop and recreate it after upgrading from 0.5.0.
+- `to_timestamp` and `to_date` now read their input by PostgreSQL's rules. Some results were silently wrong:
+    - fractions: `.5` with `MS` or `US` is half a second (it was read as 5 ms or 5 µs);
+    - a year longer than its pattern is read whole (`12345-01-02` with `YYYY-MM-DD` gave the year 1234);
+    - `WW` and `W` were ignored; `Y`, `YYY` and `I` now pick the year nearest to 2020 (`5` with `Y` is 2005);
+    - input shorter than the pattern is accepted, the missing fields keep their defaults (it gave `22007`);
+    - mixing ISO week and Gregorian fields, conflicting values and hours outside 1–12 with `HH12` give `22007`.
 - `to_char(time, ...)` accepts date patterns, treating the time as an interval, as PostgreSQL does; it used to give `0A000`.
 - A result column of the unary `~` operator without an alias is now named `?column?`, as in PostgreSQL.
 

@@ -460,6 +460,14 @@ bo glibc używana przez PostgreSQL myli się o ostatni bit (`||/ 27` → `3.0000
 
 `sql/format/moment.rs`: jeden kod dla chwil i interwałów (w PostgreSQL też), `time` idzie jako interwał. Własny podział wzorca zamiast
 wspólnego tokenizera, bo tamten był niedokładny: `FM` przełączało cały dalszy wzorzec, `Hh24` było słowem kluczowym, a `FF1`–`FF6`, `AD`, `TZH`,
-`TZM`, `IYY`, `SSSSS` i `TM` wychodziły jako zwykły tekst. Tokenizer w `format.rs` został dla liczb i `to_date`/`to_timestamp`.
+`TZM`, `IYY`, `SSSSS` i `TM` wychodziły jako zwykły tekst. Tokenizer w `format.rs` został dla liczb (i do kroku 18i dla `to_date`/`to_timestamp`).
 Reguły sprawdzone w kodzie PostgreSQL 19 (`formatting.c`), bez kopiowania go. Świadomie inaczej: bardzo długie interwały (miliony lat)
 liczymy na `i64`, w PostgreSQL `J` i `DDD` przepełniają się tam na `int`. Testy: `to_char_of_intervals`, sondy `data/postgres/to_char.sql`.
+Pętla CI domknięta 15 grudnia 2026: `to_char.expected` (103 wyrażenia) zgodny od pierwszego razu.
+
+## 18i: `to_date` i `to_timestamp` od nowa (15 grudnia 2026)
+
+Zaczęło się od `FF1`–`FF6`, ale stary parser z 0.5.0 miał ciche błędy (`.5` z `MS` = 5 ms, rok `12345` czytany jako 1234, `WW` pomijane), więc
+czytanie jest napisane od nowa (`sql/format/input.rs`) na podziale wzorca wspólnym z `to_char` (`pattern.rs`). Reguły z kodu PostgreSQL 19.
+Ukryty argument z bieżącym rokiem zniknął: PostgreSQL dla `Y`/`YYY` bierze rok najbliższy 2020, nie bieżącą dekadę. Testy:
+`random_input_never_panics`, `reads_back_what_to_char_wrote`, sondy `data/postgres/to_timestamp.sql`.

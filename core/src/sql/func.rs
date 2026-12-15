@@ -644,7 +644,7 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
                 _ => return None,
             }
         }
-        ("to_date", 2) => call(S::ToDate, texts(args)?, DataType::Date),
+        ("to_date", 2) => stable_call(S::ToDate, texts(args)?, DataType::Date),
         ("to_timestamp", 2) => stable_call(S::ToTimestamp, texts(args)?, DataType::Timestamptz(6)),
         ("to_timestamp", 1) => {
             let (e, _) = number(fail, args.remove(0))?;
@@ -900,8 +900,8 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         }
         Scalar::ToCharMoment => super::format::to_char_moment(&v[0], s(1))?,
         Scalar::ToCharNumber => Value::Text(super::format::to_char_number(&v[0], s(1))?),
-        Scalar::ToDate => Value::Date(super::format::to_date(s(0), s(1), int(2))?),
-        Scalar::ToTimestamp => Value::Timestamptz(super::format::to_timestamp(s(0), s(1), int(2))?),
+        Scalar::ToDate => Value::Date(super::format::to_date(s(0), s(1))?),
+        Scalar::ToTimestamp => Value::Timestamptz(super::format::to_timestamp(s(0), s(1))?),
         Scalar::ToTimestampEpoch => Value::Timestamptz(super::format::to_timestamp_epoch(f(0))?),
         Scalar::Regex { ic, neg } => {
             let re = super::regex::compile(s(1), ic)?;

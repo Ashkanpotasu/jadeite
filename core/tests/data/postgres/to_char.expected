@@ -1,0 +1,103 @@
+to_char(interval '1 year 2 mons 3 days 04:05:06.789012', 'YYYY-MM-DD HH24:MI:SS')	0001-02-03 04:05:06
+to_char(interval '1 year 2 mons 3 days 04:05:06.789012', 'YYYY-MM-DD HH24:MI:SS.US')	0001-02-03 04:05:06.789012
+to_char(interval '1 year 2 mons 3 days 04:05:06.789012', 'FMYYYY FMMM FMDD FMHH24 FMMI FMSS')	1 2 3 4 5 6
+to_char(interval '1 year 2 mons 3 days 04:05:06.789012', 'MS US FF1 FF2 FF3 FF4 FF5 FF6')	789 789012 7 78 789 7890 78901 789012
+to_char(interval '1 year 2 mons 3 days 04:05:06.789012', 'FMMS FMFF3 FF3TH ff3th')	789 789 789TH 789th
+to_char(interval '15h 2m 12s', 'HH24:MI:SS')	15:02:12
+to_char(interval '15h 2m 12s', 'HH12:MI:SS AM')	03:02:12 PM
+to_char(interval '15h 2m 12s', 'HH:MI:SS p.m.')	03:02:12 p.m.
+to_char(interval '123 hours 4 min', 'HH24:MI')	123:04
+to_char(interval '123 hours 4 min', 'HH12:MI PM')	03:04 AM
+to_char(interval '36 hours', 'HH24 HH12 AM')	36 12 PM
+to_char(interval '24 hours', 'HH24 HH12 am')	24 12 am
+to_char(interval '0', 'YYYY-MM-DD HH24:MI:SS')	0000-00-00 00:00:00
+to_char(interval '0', 'HH12')	12
+to_char(interval '2 days 36 hours', 'DD HH24')	02 36
+to_char(interval '100 days', 'DD FMDD DDTH')	100 100 100TH
+to_char(interval '5 days', 'DD FMDD DDth DDD FMDDD W WW')	05 5 05th 005 5 1 01
+to_char(interval '14 mons', 'YYYY MM Q RM')	0001 02 1 II  
+to_char(interval '12 mons', 'YYYY MM Q RM|')	0001 00  XII |
+to_char(interval '-12 mons', 'YYYY MM Q RM|')	-0001 00  I   |
+to_char(interval '0', 'Q|RM|rm|QTH|')	||||
+to_char(interval '-1 mons', 'YYYY MM Q RM|rm|FMRM|')	0000 -01 1 XII |xii |XII|
+to_char(interval '-11 mons', 'MM RM|')	-11 II  |
+to_char(interval '-14 mons', 'YYYY YYY YY Y MM')	-0001 -001 -01 -1 -02
+to_char(interval '-4 hours -5 min -6.789 sec', 'HH24:MI:SS.MS')	-04:-05:-06.-789
+to_char(interval '-4 hours -5 min -6.789 sec', 'HH12:MI:SS US')	-04:-05:-06 -789000
+to_char(interval '-4 hours -5 min -6.789 sec', 'FF1 FF2 FF3 FF4 FF5 FF6')	-7 -78 -789 -7890 -78900 -789000
+to_char(interval '-4 hours -5 min -6.789 sec', 'FMHH24:FMMI:FMSS')	-4:-5:-6
+to_char(interval '-4 hours', 'AM')	AM
+to_char(interval '-15 hours', 'HH24 HH12 AM')	-15 -03 AM
+to_char(interval '-12 hours', 'HH24 HH12 AM')	-12 012 AM
+to_char(interval '-3 days', 'DD FMDD DDD W WW')	-3 -3 -03 1 01
+to_char(interval '-1 year 2 mons', 'YYYY-MM')	0000--10
+to_char(interval '1 day -2 hours', 'DD HH24')	01 -02
+to_char(interval '1234 years', 'YYYY YYY YY Y Y,YYY CC')	1234 234 34 4 1,234 12
+to_char(interval '12345 years', 'YYYY YYY YY Y Y,YYY CC')	12345 345 45 5 12,345 123
+to_char(interval '7 years', 'YYYY YYY YY Y Y,YYY CC')	0007 007 07 7 0,007 00
+to_char(interval '7 years', 'FMYYYY FMYYY FMYY FMY FMY,YYY FMCC')	7 7 7 7 0,007 0
+to_char(interval '-1234 years', 'YYYY YYY YY Y Y,YYY CC')	-1234 -234 -34 -4 -1,-234 -12
+to_char(interval '-7 years', 'YYYY YYY YY Y Y,YYY CC')	-0007 -007 -07 -7 0,-07 00
+to_char(interval '25000 years', 'CC FMCC')	250 250
+to_char(interval '2 years 3 mons 4 days', 'DDD FMDDD DDDTH WW')	814 814 814TH 117
+to_char(interval '2024 years 2 mons 29 days', 'IYYY IYY IY I IW IDDD J')	2024 024 24 4 09 060 2460370
+to_char(interval '2021 years 1 mons 1 days', 'IYYY IYY IY I IW IDDD J')	2020 020 20 0 53 369 2459216
+to_char(interval '3 days', 'J IW IYYY')	1721031 48 -001
+to_char(interval '3 days', 'SSSS SSSSS')	0 0
+to_char(interval '3 hours 1 sec', 'SSSS SSSSS SSSSTH')	10801 10801 10801ST
+to_char(interval '-3 hours', 'SSSS')	-10800
+to_char(interval '3 days', 'Day')	ERROR 22007
+to_char(interval '3 days', 'DY')	ERROR 22007
+to_char(interval '3 days', 'D')	ERROR 22007
+to_char(interval '3 days', 'ID')	ERROR 22007
+to_char(interval '3 mons', 'Month')	ERROR 22007
+to_char(interval '3 mons', 'mon')	ERROR 22007
+to_char(interval '3 years', 'YYYY AD')	ERROR 22007
+to_char(interval '3 years', 'b.c.')	ERROR 22007
+to_char(interval '3 hours', 'HH24 TZ')	ERROR 22007
+to_char(interval '3 hours', 'HH24 tz')	ERROR 22007
+to_char(interval '3 hours', 'TZH')	ERROR 22007
+to_char(interval '3 hours', 'TZM')	ERROR 22007
+to_char(interval '3 hours', 'OF')	ERROR 22007
+to_char(interval '3 hours', '')	<NULL>
+to_char(NULL::interval, 'HH24')	<NULL>
+to_char(interval '3 hours', NULL)	<NULL>
+to_char(interval '3 days 4 hours', 'DD "days" HH24 "hours"')	03 days 04 hours
+to_char(interval '3 days 4 hours', 'DD "d\"x" HH24')	03 d"x 04
+to_char(interval '1 day', 'DD zażółć')	01 zażółć
+to_char(time '13:05:09.5', 'HH24:MI:SS.FF1')	13:05:09.5
+to_char(time '13:05:09', 'HH12:MI PM')	01:05 PM
+to_char(time '13:05:09', 'YYYY-MM-DD')	0000-00-00
+to_char(time '13:05:09', 'Q|DDD|RM|')	|000||
+to_char(time '13:05:09', 'Day')	ERROR 22007
+to_char(time '13:05:09', 'TZ')	ERROR 22007
+to_char(timestamp '2024-03-05 04:05:06', 'FMDD MM')	5 03
+to_char(timestamp '2024-03-05 04:05:06', 'FMDD FMMM HH24')	5 3 04
+to_char(timestamp '2024-03-05 04:05:06', 'fmDD MM')	5 03
+to_char(timestamp '2024-03-05 04:05:06', 'FM DD')	 05
+to_char(timestamp '2024-03-05 04:05:06', 'FMMonth Month|')	March March    |
+to_char(timestamp '2024-03-05 04:05:06', 'TMMonth TMDD TMDay TMMon|')	March 05 Tuesday Mar|
+to_char(timestamp '2024-03-05 04:05:06', 'FMTMMonth')	T03onth
+to_char(timestamp '2024-03-05 04:05:06.789012', 'SS.FF1 FF2 FF3 FF4 FF5 FF6 FF7')	06.7 78 789 7890 78901 789012 FF7
+to_char(timestamp '2024-03-05 04:05:06', 'AD BC A.D. B.C. ad bc a.d. b.c.')	AD AD A.D. A.D. ad ad a.d. a.d.
+to_char(timestamp '2024-03-05 04:05:06', 'TZ|TZH|TZM|OF|FMOF')	|+00|00|+00|+0
+to_char(timestamptz '2024-03-05 04:05:06+00', 'TZ|tz|TZH:TZM|OF|FMOF')	UTC|utc|+00:00|+00|+0
+to_char(timestamp '2024-03-05 04:05:06', 'SSSS SSSSS')	14706 14706
+to_char(timestamp '2024-12-30 04:05:06', 'IYYY IYY IY I IW ID IDDD')	2025 025 25 5 01 1 001
+to_char(timestamp '2024-03-05 04:05:06', 'Y,YYY YYYYTH YYYth YYth Yth Y,YYYTH')	2,024 2024TH 024th 24th 4th 2,024TH
+to_char(timestamp '2011-11-11 11:11:11', 'YYYYth MMth DDth HH24th MIth SSth DDDth Qth Wth WWth CCth Jth')	2011th 11th 11th 11th 11th 11th 315th 4th 2nd 45th 21st 2455877th
+to_char(timestamp '2024-03-05 04:05:06', 'RMTH|MonthTH|AMTH|DYth')	III |March    |AM|TUE
+to_char(timestamp '2024-03-05 04:05:06', 'TH DD TH')	TH 05 TH
+to_char(timestamp '2024-03-05 04:05:06', 'DDSP DDsp MMSPTH')	05 05sp 03TH
+to_char(timestamp '2024-03-05 04:05:06', 'Yyyy|yYYY|Hh24|Mi|Dd|MOn|mONTH|dAY|Am|Pm')	4024|4024|Hh24|M4|33|MOn|mONTH|3A4|Am|Pm
+to_char(timestamp '2024-03-05 04:05:06', 'month MONTH Month day DAY Day|')	march     MARCH     March     tuesday   TUESDAY   Tuesday  |
+to_char(timestamp '2024-03-05 04:05:06', 'FXDD FXMM')	05 03
+to_char(timestamp '2024-03-05 04:05:06', '\"DD\" DD')	"05" 05
+to_char(timestamp '2024-03-05 04:05:06', '"DD\\MM" \DD')	DD\\MM \\05
+to_char(timestamp '2024-03-05 04:05:06', '"unclosed DD')	unclosed DD
+to_char(timestamp '2024-03-05 04:05:06', '')	<NULL>
+to_char(date '2024-03-05', 'YYYY-MM-DD HH24:MI:SS HH12 AM')	2024-03-05 00:00:00 12 AM
+to_char(timestamp '0045-03-05', 'YYYY YYY YY Y Y,YYY CC FMYYYY')	0045 045 45 5 0,045 01 45
+to_char(timestamp '12345-03-05', 'YYYY YYY YY Y Y,YYY CC')	12345 345 45 5 12,345 124
+to_char(timestamp '2000-12-31', 'CC Q WW W DDD J')	20 4 53 5 366 2451910
+to_char(timestamp '2001-01-01', 'CC Q WW W DDD J')	21 1 01 1 001 2451911

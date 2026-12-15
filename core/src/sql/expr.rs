@@ -840,16 +840,6 @@ impl<'a> Binder<'a> {
                 }
                 r
             }
-            // to_date/to_timestamp z wzorcem: YY/Y/I zależą od bieżącego roku – ukryty argument, STABLE
-            ("to_date" | "to_timestamp", 2) => {
-                let mut r = func::bind(name, bound).unwrap_or_else(|| Err(missing()));
-                if let Ok((Bound::Call(c), _)) = &mut r {
-                    let year = super::datetime::civil_from_days(started().div_euclid(DAY)).0;
-                    c.args.push(Bound::Const(Value::Integer(year as i32)));
-                    c.stable = true;
-                }
-                r
-            }
             ("current_schema", 0) => constant(Value::Text("public".into()), DataType::Text),
             ("current_catalog" | "current_database", 0) => constant(Value::Text(super::system::CATALOG.into()), DataType::Text),
             ("gen_random_uuid", 0) => Ok((Bound::RandomUuid, Ty::Is(DataType::Uuid))),
