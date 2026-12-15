@@ -221,18 +221,23 @@ fn scope<'a>(visible: &'a str, table: &'a Table) -> [ScopeTable<'a>; 1] {
     [ScopeTable { visible, table, offset: 0 }]
 }
 
-/// Jak [`Target::remap`], ale tylko kolumny celu – kolumny źródeł FROM (za wierszem rozszerzonym) zostają na miejscu.
+/// Jak [`Target::remap`], ale kolumny celu (`0..width`) mapuje na układ wiersza rozszerzonego celu,
+/// a kolumny źródeł FROM (`width..`) przesuwa za wiersz rozszerzony celu (`extended_width()`).
 fn remap_target(target: &Target, e: &mut Bound, width: usize) {
-    if let Some(v) = &target.view {
-        e.map_columns(0, &mut |c| {
-            if c >= width {
-                return Bound::Column(c);
-            }
-            let mut one = Bound::Column(c);
-            v.remap(&mut one);
-            one
-        });
+    let ext = target.extended_width();
+    if target.view.is_none() && width == ext {
+        return;
     }
+    e.map_columns(0, &mut |c| {
+        if c >= width {
+            return Bound::Column(c - width + ext);
+        }
+        let mut one = Bound::Column(c);
+        if let Some(v) = &target.view {
+            v.remap(&mut one);
+        }
+        one
+    });
 }
 
 /// Źródła `UPDATE ... FROM` / `DELETE ... USING`: plan materializacji i zakres kolumn. Wiersze liczy się
@@ -302,15 +307,16 @@ fn combined<'a>(target: &'a Target, visible: &'a str, from: &'a FromSide<'_>, ba
     (tables, merged)
 }
 
-/// WHERE przy źródłach FROM: części czytające tylko cel wybierają wiersze (mogą użyć indeksu),
-/// reszta sprawdza się na wierszu połączonym. Warunki widoków dochodzą jak zwykle.
+/// WHERE przy źródłach FROM: części czytające tylko kolumny tabeli bazowej celu wybierają wiersze
+/// (mogą użyć indeksu), reszta (kolumny wyliczane widoku albo źródła FROM) sprawdza się na wierszu połączonym.
 fn split_where(target: &Target, user: Option<Bound>, width: usize) -> (Option<Bound>, Option<Bound>) {
     let (mut push, mut rest) = target.filters(None);
+    let base_cols = target.table.columns.len();
     for mut part in user.into_iter().flat_map(plan::split) {
+        remap_target(target, &mut part, width);
         let mut used = Vec::new();
         part.columns(&mut used);
-        let target_only = !part.is_volatile() && used.iter().all(|&c| c < width);
-        remap_target(target, &mut part, width);
+        let target_only = !part.is_volatile() && used.iter().all(|&c| c < base_cols);
         plan::add(if target_only { &mut push } else { &mut rest }, part);
     }
     (push, rest)
@@ -875,7 +881,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update) -> Result<Outcome> {
         None => None,
     };
     let (tables, merged) = match &from {
-        Some(f) => combined(&target, visible(&u.table), f, target.extended_width()),
+        Some(f) => combined(&target, visible(&u.table), f, width),
         None => (scope(visible(&u.table), shape).to_vec(), Vec::new()),
     };
     let b = Binder { tables: &tables, merged: &merged, ..plain };
@@ -907,11 +913,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update) -> Result<Outcome> {
                 let value = b.assign(e, name, if slice { ty } else { elem })?;
                 let old = match earlier {
                     Some(i) => set.remove(i).1,
-                    None => {
-                        let mut old = b.bind(&Expr::Column { table: None, name: n.clone() })?.0;
-                        remap_target(&target, &mut old, width);
-                        old
-                    }
+                    None => Bound::Column(c),
                 };
                 let mut bounds = bounds;
                 let mut value = value;
@@ -986,7 +988,11 @@ fn update(w: &mut WriteView, env: Env, u: &Update) -> Result<Outcome> {
                     for (c, e) in &set {
                         new[*c] = eval(e, &joined, Some(&cx))?.into_owned();
                     }
-                    returning.add(&joined)?;
+                    if !returning.items.is_empty() {
+                        let mut ret = target.extend(&new, Some(&cx))?.to_vec();
+                        ret.extend_from_slice(fr);
+                        returning.add(&ret)?;
+                    }
                     rows.push((key, old, new));
                     break; // wiersz celu zmienia się co najwyżej raz; PostgreSQL wybiera dowolny pasujący wiersz
                 }
@@ -1034,7 +1040,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
         None => None,
     };
     let (tables, merged) = match &from {
-        Some(f) => combined(&target, visible(table), f, target.extended_width()),
+        Some(f) => combined(&target, visible(table), f, width),
         None => (scope(visible(table), target.shape()).to_vec(), Vec::new()),
     };
     let b = Binder { tables: &tables, merged: &merged, ..plain };

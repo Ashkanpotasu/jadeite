@@ -28,7 +28,9 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
@@ -38,7 +40,11 @@ import java.sql.SQLNonTransientConnectionException;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 
@@ -68,10 +74,14 @@ public final class JadeiteServer implements AutoCloseable {
     /** Domyślny limit jednoczesnych połączeń. */
     public static final int DEFAULT_MAX_CONNECTIONS = 100;
     private static final int MAX_FRAME = Integer.MAX_VALUE - 8;
+    private static final int MAX_HANDSHAKE_FRAME = 16 * 1024;
+    private static final long HANDSHAKE_TIMEOUT_MS = 10_000;
+    private static final long REJECT_TIMEOUT_MS = 2_000;
     // rate-limiting prób hasła: opóźnienie rośnie wykładniczo per adres, reset po sukcesie albo 60 s ciszy
     private static final long AUTH_BASE_DELAY_MS = 250;
     private static final long AUTH_MAX_DELAY_MS = 5_000;
     private static final long AUTH_RESET_WINDOW_NANOS = 60_000_000_000L;
+    private static final int MAX_AUTH_ENTRIES = 10_000;
 
     private record AuthFailures(long count, long lastNanos) {}
 
@@ -84,6 +94,7 @@ public final class JadeiteServer implements AutoCloseable {
     private volatile int maxConnections = DEFAULT_MAX_CONNECTIONS;
     private final Set<Handler> handlers = ConcurrentHashMap.newKeySet();
     private final Map<InetAddress, AuthFailures> authFailures = new ConcurrentHashMap<>();
+    private ExecutorService rejectPool;
     private ServerSocket serverSocket;
     private Thread acceptThread;
     private volatile boolean running;
@@ -143,6 +154,17 @@ public final class JadeiteServer implements AutoCloseable {
             throw new SQLNonTransientConnectionException("cannot set up TLS: " + e, "08001", e);
         }
         running = true;
+        rejectPool = new ThreadPoolExecutor(0, 4, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(32),
+                r -> {
+                    Thread t = new Thread(r, "jadeite-reject");
+                    t.setDaemon(true);
+                    return t;
+                },
+                (r, ex) -> {
+                    if (r instanceof RejectTask task) {
+                        task.closeQuietly();
+                    }
+                });
         acceptThread = new Thread(this::acceptLoop, "jadeite-server-" + port());
         acceptThread.start();
     }
@@ -167,8 +189,18 @@ public final class JadeiteServer implements AutoCloseable {
         } catch (IOException ignored) {
             // zamykanie nasłuchu nie ma błędu, który dałoby się obsłużyć
         }
+        try {
+            acceptThread.join(5_000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        if (rejectPool != null) {
+            rejectPool.shutdownNow();
+            rejectPool = null;
+        }
         List<Handler> open = List.copyOf(handlers);
         for (Handler h : open) {
+            h.thread.interrupt();
             try {
                 h.socket.close();
             } catch (IOException ignored) {
@@ -176,7 +208,6 @@ public final class JadeiteServer implements AutoCloseable {
             }
         }
         try {
-            acceptThread.join(5_000);
             for (Handler h : open) {
                 h.thread.join(5_000);
             }
@@ -245,15 +276,9 @@ public final class JadeiteServer implements AutoCloseable {
 
     private void acceptLoop() {
         while (running) {
+            Socket socket;
             try {
-                Socket socket = serverSocket.accept();
-                if (handlers.size() >= maxConnections) {
-                    reject(socket);
-                    continue;
-                }
-                Handler h = new Handler(socket);
-                handlers.add(h);
-                h.thread.start();
+                socket = serverSocket.accept();
             } catch (IOException e) {
                 if (running) {
                     // nie stop(): np. wyczerpane deskryptory – bez śladu serwer wyglądałby na żywy, a nie przyjmował połączeń
@@ -261,32 +286,106 @@ public final class JadeiteServer implements AutoCloseable {
                 }
                 return;
             }
+            if (handlers.size() >= maxConnections) {
+                ExecutorService pool = rejectPool;
+                if (pool != null) {
+                    pool.execute(new RejectTask(socket));
+                } else {
+                    closeQuietly(socket);
+                }
+                continue;
+            }
+            Handler h = new Handler(socket);
+            handlers.add(h);
+            try {
+                h.thread.start();
+            } catch (Throwable t) {
+                handlers.remove(h);
+                closeQuietly(socket);
+                if (t instanceof Error err) {
+                    throw err;
+                }
+            }
         }
     }
 
-    /** Odmowa przy limicie połączeń: czyta handshake (żeby klient zdążył go wysłać), odsyła 53300 i zamyka. */
-    private void reject(Socket socket) {
-        try (Socket s = socket) {
-            s.setSoTimeout(10_000);
-            InputStream in = s.getInputStream();
-            byte[] head = in.readNBytes(4);
-            if (head.length == 4) {
-                in.readNBytes(le(head)); // treść handshake – pomijana
-            }
-            byte[] body = new Wire.Writer().error(new SQLException(
-                    "too many connections to the Jadeite server (limit " + maxConnections + ")", "53300")).toArray();
-            OutputStream out = s.getOutputStream();
-            out.write(le(body.length));
-            out.write(body);
-            out.flush();
-        } catch (IOException | RuntimeException ignored) {
-            // odmowa nie ma komu zgłosić błędu
+    private static void closeQuietly(Socket socket) {
+        try {
+            socket.close();
+        } catch (IOException ignored) {
+            // zamykanie przy błędzie nie zgłasza wyjątku
         }
+    }
+
+    /** Odmowa przy limicie połączeń: poza acceptThread, z krótkim limitem czasu i rozmiaru handshake. */
+    private final class RejectTask implements Runnable {
+        private final Socket socket;
+
+        RejectTask(Socket socket) {
+            this.socket = socket;
+        }
+
+        void closeQuietly() {
+            JadeiteServer.closeQuietly(socket);
+        }
+
+        @Override
+        public void run() {
+            try (Socket s = socket) {
+                long deadline = System.nanoTime() + REJECT_TIMEOUT_MS * 1_000_000L;
+                InputStream in = s.getInputStream();
+                byte[] head = readExact(s, in, 4, deadline);
+                if (head != null) {
+                    int len = le(head);
+                    if (len > 0 && len <= MAX_HANDSHAKE_FRAME) {
+                        readExact(s, in, len, deadline); // treść handshake – pomijana
+                    }
+                }
+                byte[] body = new Wire.Writer().error(new SQLException(
+                        "too many connections to the Jadeite server (limit " + maxConnections + ")", "53300")).toArray();
+                OutputStream out = s.getOutputStream();
+                out.write(le(body.length));
+                out.write(body);
+                out.flush();
+            } catch (IOException | RuntimeException ignored) {
+                // odmowa nie ma komu zgłosić błędu
+            }
+        }
+    }
+
+    /** Czyta dokładnie {@code n} bajtów mieszcząc się w łącznym limicie czasu {@code deadlineNanos} (ochrona przed Slowloris). */
+    private static byte[] readExact(Socket socket, InputStream in, int n, long deadlineNanos) throws IOException {
+        byte[] buf = new byte[n];
+        int off = 0;
+        while (off < n) {
+            if (deadlineNanos != 0) {
+                long remMs = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+                if (remMs <= 0) {
+                    throw new IOException("handshake timed out");
+                }
+                socket.setSoTimeout((int) Math.min(remMs, Integer.MAX_VALUE));
+            }
+            int read = in.read(buf, off, n - off);
+            if (read < 0) {
+                return off == 0 ? null : throwTruncated();
+            }
+            off += read;
+        }
+        return buf;
+    }
+
+    private static byte[] throwTruncated() throws IOException {
+        throw new IOException("truncated frame");
     }
 
     /** Ścieżka ograniczona do katalogu serwera (baza, kopia zapasowa, archiwum WAL – serwer nie pisze poza nim). */
     private String confine(String path) throws SQLException {
-        Path p = baseDir.resolve(path).normalize();
+        Path p;
+        try {
+            p = baseDir.resolve(path).normalize();
+        } catch (InvalidPathException e) {
+            throw escape(path);
+        }
         if (!p.startsWith(baseDir)) {
             throw escape(path);
         }
@@ -294,12 +393,15 @@ public final class JadeiteServer implements AutoCloseable {
         // (nieistniejąca końcówka nie może zawierać symlinków)
         try {
             Path existing = p;
-            while (!Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) {
+            while (existing != null && !Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) {
                 existing = existing.getParent();
             }
-            if (!existing.toRealPath().startsWith(baseDir.toRealPath())) {
+            if (existing == null || !existing.toRealPath().startsWith(baseDir.toRealPath())) {
                 throw escape(path);
             }
+        } catch (NoSuchFileException e) {
+            // wiszący symlink (istnieje z NOFOLLOW_LINKS, ale cel nie istnieje) – odrzucamy jak ucieczkę
+            throw escape(path);
         } catch (IOException e) {
             throw new SQLException("I/O error: " + e, "58030", e);
         }
@@ -312,13 +414,14 @@ public final class JadeiteServer implements AutoCloseable {
 
     /** Opóźnienie przed handshake dla adresu z nieudanymi próbami hasła (ochrona przed zgadywaniem). */
     private void authDelay(Socket socket) {
-        AuthFailures f = authFailures.get(socket.getInetAddress());
+        InetAddress addr = socket.getInetAddress();
+        AuthFailures f = authFailures.get(addr);
         if (f == null) {
             return;
         }
         long now = System.nanoTime();
         if (now - f.lastNanos() > AUTH_RESET_WINDOW_NANOS) {
-            authFailures.remove(socket.getInetAddress());
+            authFailures.remove(addr, f);
             return;
         }
         long delay = Math.min(AUTH_BASE_DELAY_MS << Math.min(f.count() - 1, 20), AUTH_MAX_DELAY_MS);
@@ -331,27 +434,44 @@ public final class JadeiteServer implements AutoCloseable {
 
     private void authFailed(Socket socket) {
         long now = System.nanoTime();
+        if (authFailures.size() >= MAX_AUTH_ENTRIES) {
+            authFailures.entrySet().removeIf(e -> now - e.getValue().lastNanos() > AUTH_RESET_WINDOW_NANOS);
+            if (authFailures.size() >= MAX_AUTH_ENTRIES) {
+                authFailures.clear();
+            }
+        }
         authFailures.compute(socket.getInetAddress(), (addr, f) ->
                 f == null || now - f.lastNanos() > AUTH_RESET_WINDOW_NANOS
                         ? new AuthFailures(1, now)
                         : new AuthFailures(f.count() + 1, now));
     }
 
-    /** Ścieżka bazy: {@code mem:} przechodzi bez zmian (rejestr serwera), pliki ograniczone do katalogu. */
+    /** Ścieżka bazy: {@code mem:} przechodzi bez zmian (rejestr serwera), pliki (i plik {@code -wal}) ograniczone do katalogu. */
     private String resolve(String path) throws SQLException {
-        return path.startsWith("mem:") ? path : confine(path);
+        if (path.startsWith("mem:")) {
+            return path;
+        }
+        String confined = confine(path);
+        confine(path + "-wal");
+        return confined;
     }
 
     /** Ustawienia otwarcia: {@code walArchive} też ograniczamy do katalogu serwera i tworzymy go (rdzeń wymaga istniejącego). */
     private byte[] confineSettings(byte[] settings, String dbPath) throws SQLException {
         Wire.Reader in = new Wire.Reader(settings);
         int n = in.readInt();
+        if (n < 0 || n > in.remaining()) {
+            throw new IllegalArgumentException("invalid settings count " + n);
+        }
         Wire.Writer out = new Wire.Writer().u32(n);
         for (int i = 0; i < n; i++) {
             String key = in.readString();
             String value = in.readString();
-            if (key.equals("walArchive")) {
+            if (key.equals("walArchive") && !value.isEmpty()) {
                 value = confine(value);
+                if (Path.of(value).equals(baseDir)) {
+                    throw escape(value);
+                }
                 if (!dbPath.startsWith("mem:")) { // baza w pamięci i tak odrzuci walArchive (22023) – nie tworzymy katalogu
                     try {
                         Files.createDirectories(Path.of(value));
@@ -378,18 +498,13 @@ public final class JadeiteServer implements AutoCloseable {
     private final class Handler implements Runnable {
         final Socket socket;
         final Thread thread;
-        private final InputStream in;
-        private final OutputStream out;
+        private InputStream in;
+        private OutputStream out;
         private long conn; // 0 = jeszcze nie otwarto
         private final Set<Long> cursors = ConcurrentHashMap.newKeySet(); // czytane też z trackedCursors()
 
-        Handler(Socket socket) throws IOException {
+        Handler(Socket socket) {
             this.socket = socket;
-            socket.setTcpNoDelay(true);
-            socket.setKeepAlive(true); // martwy klient bez FIN: wykrycie na poziomie TCP
-            socket.setSoTimeout(10_000); // tylko na czas handshake; potem długie zapytania i idle w puli bez limitu
-            in = new BufferedInputStream(socket.getInputStream());
-            out = new BufferedOutputStream(socket.getOutputStream());
             thread = new Thread(this, "jadeite-connection");
             thread.setDaemon(true);
         }
@@ -397,13 +512,18 @@ public final class JadeiteServer implements AutoCloseable {
         @Override
         public void run() {
             try {
+                socket.setTcpNoDelay(true);
+                socket.setKeepAlive(true); // martwy klient bez FIN: wykrycie na poziomie TCP
+                socket.setSoTimeout((int) HANDSHAKE_TIMEOUT_MS);
+                in = new BufferedInputStream(socket.getInputStream());
+                out = new BufferedOutputStream(socket.getOutputStream());
                 authDelay(socket);
                 if (!handshake()) {
                     return;
                 }
                 socket.setSoTimeout(0);
                 while (true) {
-                    byte[] frame = readFrame();
+                    byte[] frame = readFrame(MAX_FRAME, 0);
                     if (frame == null) {
                         return; // EOF – klient się rozłączył
                     }
@@ -428,7 +548,8 @@ public final class JadeiteServer implements AutoCloseable {
         }
 
         private boolean handshake() throws IOException {
-            byte[] frame = readFrame();
+            long deadline = System.nanoTime() + HANDSHAKE_TIMEOUT_MS * 1_000_000L;
+            byte[] frame = readFrame(MAX_HANDSHAKE_FRAME, deadline);
             if (frame == null) {
                 return false;
             }
@@ -459,6 +580,20 @@ public final class JadeiteServer implements AutoCloseable {
             return error == null;
         }
 
+        private long requireConn(long c) throws SQLException {
+            if (conn == 0 || c != conn) {
+                throw new SQLException("invalid connection handle", "08003");
+            }
+            return conn;
+        }
+
+        private long requireCursor(long cursor) throws SQLException {
+            if (!cursors.contains(cursor)) {
+                throw new SQLException("invalid cursor handle", "24000");
+            }
+            return cursor;
+        }
+
         private byte[] dispatch(byte[] frame) throws SQLException {
             Wire.Reader r = new Wire.Reader(frame);
             int type = r.readByte();
@@ -469,16 +604,18 @@ public final class JadeiteServer implements AutoCloseable {
                         throw new SQLException("the connection is already opened", "08P01");
                     }
                     String path = r.readString();
+                    String resolved = resolve(path);
                     byte[] settings = confineSettings(r.readBytes(), path);
-                    conn = Native.open(resolve(path), settings);
+                    conn = Native.open(resolved, settings);
                     w.u64(conn);
                 }
                 case CLOSE -> {
-                    Native.close(conn);
+                    long c = requireConn(r.readLong());
+                    Native.close(c);
                     conn = 0;
                 }
                 case EXECUTE -> {
-                    long c = r.readLong();
+                    long c = requireConn(r.readLong());
                     String sql = r.readString();
                     byte[] params = r.readBytes();
                     int fetch = r.readInt();
@@ -496,7 +633,7 @@ public final class JadeiteServer implements AutoCloseable {
                     w.raw(res.rest());
                 }
                 case FETCH -> {
-                    long cursor = r.readLong();
+                    long cursor = requireCursor(r.readLong());
                     int fetch = r.readInt();
                     try {
                         byte[] content = Native.fetch(cursor, fetch).rest();
@@ -511,56 +648,60 @@ public final class JadeiteServer implements AutoCloseable {
                     }
                 }
                 case CURSOR_CLOSE -> {
-                    long cursor = r.readLong();
+                    long cursor = requireCursor(r.readLong());
                     Native.closeCursor(cursor);
                     cursors.remove(cursor);
                 }
-                case COMMIT -> Native.commit(r.readLong());
-                case ROLLBACK -> Native.rollback(r.readLong());
+                case COMMIT -> Native.commit(requireConn(r.readLong()));
+                case ROLLBACK -> Native.rollback(requireConn(r.readLong()));
                 case SET -> {
-                    long c = r.readLong();
+                    long c = requireConn(r.readLong());
                     int what = r.readInt();
                     int value = r.readInt();
                     Native.set(c, what, value);
                 }
                 case BACKUP -> {
-                    long c = r.readLong();
+                    long c = requireConn(r.readLong());
                     String path = r.readString();
                     int mode = r.readInt();
                     String password = r.readOptString();
                     Native.backup(c, confine(path), mode, password);
                 }
                 case CHANGE_PASSWORD -> {
-                    long c = r.readLong();
+                    long c = requireConn(r.readLong());
                     String password = r.readString();
                     Native.changePassword(c, password);
                 }
-                case CHECKPOINT -> Native.checkpoint(r.readLong());
-                case LAST_COMMIT -> w.u64(Native.lastCommit(r.readLong()));
-                case INDEXES -> w.raw(Native.indexesRaw(r.readLong()).rest());
+                case CHECKPOINT -> Native.checkpoint(requireConn(r.readLong()));
+                case LAST_COMMIT -> w.u64(Native.lastCommit(requireConn(r.readLong())));
+                case INDEXES -> w.raw(Native.indexesRaw(requireConn(r.readLong())).rest());
                 case PING -> { }
                 default -> throw new IllegalStateException("unknown message type " + type);
             }
             return w.toArray();
         }
 
-        /** Ramka albo {@code null} przy EOF; ucięta ramka albo zła długość to błąd sieci. */
-        private byte[] readFrame() throws IOException {
-            byte[] head = in.readNBytes(4);
-            if (head.length == 0) {
+        /** Ramka albo {@code null} przy EOF; ucięta ramka, zła długość albo przekroczenie czasu to błąd sieci. */
+        private byte[] readFrame(int maxLen, long deadlineNanos) throws IOException {
+            byte[] head = readExact(socket, in, 4, deadlineNanos);
+            if (head == null) {
                 return null;
             }
-            if (head.length != 4) {
-                throw new IOException("truncated frame length");
-            }
             int len = le(head);
-            if (len < 1 || len > MAX_FRAME) {
+            if (len < 1 || len > maxLen) {
                 throw new IOException("invalid frame length " + len);
             }
             // przyrostowo: zadeklarowana długość nie alokuje pamięci, dopóki bajty nie napłyną
             ByteArrayOutputStream buf = new ByteArrayOutputStream(Math.min(len, 64 * 1024));
             byte[] chunk = new byte[64 * 1024];
             while (buf.size() < len) {
+                if (deadlineNanos != 0) {
+                    long remMs = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+                    if (remMs <= 0) {
+                        throw new IOException("handshake timed out");
+                    }
+                    socket.setSoTimeout((int) Math.min(remMs, Integer.MAX_VALUE));
+                }
                 int n = in.read(chunk, 0, Math.min(chunk.length, len - buf.size()));
                 if (n < 0) {
                     throw new IOException("truncated frame");

@@ -88,7 +88,11 @@ final class JadeiteResultSet implements ResultSet {
         if (cursor != 0) {
             cleanable = CLEANER.register(this, new CursorCloser(engine, cursor));
         }
-        columns = new Wire.Column[r.readInt()];
+        int colCount = r.readInt();
+        if (colCount < 0 || colCount > r.remaining()) {
+            throw new java.nio.BufferUnderflowException();
+        }
+        columns = new Wire.Column[colCount];
         for (int i = 0; i < columns.length; i++) {
             columns[i] = r.readColumn();
         }

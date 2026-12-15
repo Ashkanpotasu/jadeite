@@ -236,7 +236,8 @@ impl Index {
         self.parts.iter().any(|p| match p {
             Part::Column(x) => *x == c,
             Part::Expr(e) => in_expr(e),
-        }) || self.predicate.as_deref().is_some_and(in_expr)
+        }) || self.include.contains(&c)
+            || self.predicate.as_deref().is_some_and(in_expr)
     }
 
     /// Przenumerowuje kolumny (po usunięciu jednej z tabeli).
@@ -245,6 +246,9 @@ impl Index {
             if let Part::Column(c) = p {
                 *c = f(*c);
             }
+        }
+        for c in &mut self.include {
+            *c = f(*c);
         }
         self.refresh();
     }

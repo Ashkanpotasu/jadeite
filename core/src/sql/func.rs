@@ -232,14 +232,15 @@ fn text_array() -> DataType {
 }
 
 /// Argumenty `jsonb_path_*`: jsonb, jsonpath [, jsonb vars [, bool silent]].
-pub(crate) fn path_args(args: Vec<Typed>) -> Option<Vec<Bound>> {
+/// Błędy parsowania literałów (np. zły JSON lub `jsonpath`) trafiają do `fail` zamiast znikać jako `42883`.
+fn path_args(fail: &Fail, args: Vec<Typed>) -> Option<Vec<Bound>> {
     if !(2..=4).contains(&args.len()) {
         return None;
     }
     let mut it = args.into_iter();
     let of_type = |a: Typed, t: DataType| match a.1 {
         Ty::Is(x) if x == t => Some(a.0),
-        Ty::Unknown => coerce(a, t).ok().map(|(e, _)| e),
+        Ty::Unknown => fail.keep(coerce(a, t)).map(|(e, _)| e),
         _ => None,
     };
     let mut out = vec![of_type(it.next().unwrap(), DataType::Jsonb)?, of_type(it.next().unwrap(), DataType::Jsonpath)?];
@@ -250,6 +251,18 @@ pub(crate) fn path_args(args: Vec<Typed>) -> Option<Vec<Bound>> {
         out.push(of_type(s, DataType::Boolean)?);
     }
     Some(out)
+}
+
+/// Jak `path_args`, ale zwraca ewentualny błąd parsowania literału bezpośrednio jako `Err` (dla SRF).
+pub(crate) fn path_args_checked(args: Vec<Typed>) -> Result<Option<Vec<Bound>>> {
+    let fail = Fail(Cell::new(None));
+    match path_args(&fail, args) {
+        Some(v) => Ok(Some(v)),
+        None => match fail.0.take() {
+            Some(e) => Err(e),
+            None => Ok(None),
+        },
+    }
 }
 
 /// Rozparsowanie ścieżki i argumentów wykonania `jsonb_path_*`.
@@ -353,9 +366,10 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
     let texts = |args: Vec<Typed>| args.into_iter().map(text).collect::<Option<Vec<_>>>();
     let r = match (name, n) {
         ("substring" | "substr", 2 | 3) => {
-            // substring(x FROM 'wzorzec'): literał bez typu PostgreSQL też wybiera wariant z wyrażeniem regularnym
-            let regex = |t: Ty| t == Ty::Unknown || matches!(t, Ty::Is(t) if t.is_string());
-            if name == "substring" && regex(args[1].1) {
+            // substring(x FROM 'wzorzec'): literał bez typu PostgreSQL też wybiera wariant z wyrażeniem regularnym;
+            // przy 3 argumentach wariant `FOR escape` tylko gdy 3. argument też jest napisem/Unknown (nie liczbą).
+            let str_like = |t: Ty| t == Ty::Unknown || matches!(t, Ty::Is(t) if t.is_string());
+            if name == "substring" && str_like(args[1].1) && (n == 2 || str_like(args[2].1)) {
                 if n == 3 {
                     return Some(call(S::SubstringEscape, texts(args)?, TEXT));
                 }
@@ -645,10 +659,10 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             }
             call(S::RegexpSubstr, out, TEXT)
         }
-        ("jsonb_path_exists", 2..=4) => call(S::PathExists, path_args(args)?, DataType::Boolean),
-        ("jsonb_path_match", 2..=4) => call(S::PathMatch, path_args(args)?, DataType::Boolean),
-        ("jsonb_path_query_first", 2..=4) => call(S::PathFirst, path_args(args)?, DataType::Jsonb),
-        ("jsonb_path_query_array", 2..=4) => call(S::PathArray, path_args(args)?, DataType::Jsonb),
+        ("jsonb_path_exists", 2..=4) => call(S::PathExists, path_args(fail, args)?, DataType::Boolean),
+        ("jsonb_path_match", 2..=4) => call(S::PathMatch, path_args(fail, args)?, DataType::Boolean),
+        ("jsonb_path_query_first", 2..=4) => call(S::PathFirst, path_args(fail, args)?, DataType::Jsonb),
+        ("jsonb_path_query_array", 2..=4) => call(S::PathArray, path_args(fail, args)?, DataType::Jsonb),
         _ => return None,
     };
     Some(r)
@@ -828,15 +842,15 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         Scalar::ToTimestampEpoch => Value::Timestamptz(super::format::to_timestamp_epoch(f(0))?),
         Scalar::Regex { ic, neg } => {
             let re = super::regex::compile(s(1), ic)?;
-            Value::Boolean(re.is_match(s(0)) != neg)
+            Value::Boolean(re.is_match(s(0))? != neg)
         }
         Scalar::RegexpReplace => {
             Value::Text(super::regex::replace(s(0), s(1), s(2), v.get(3).map(|_| s(3)).unwrap_or(""))?)
         }
         Scalar::RegexpMatch => {
-            let (f, _) = super::regex::parse_flags(v.get(2).map(|_| s(2)).unwrap_or(""))?;
+            let f = super::regex::parse_flags_no_g(v.get(2).map(|_| s(2)).unwrap_or(""))?;
             let re = super::regex::compile_with(s(1), f)?;
-            match re.find_from(s(0), 0) {
+            match re.find_from(s(0), 0)? {
                 Some(m) => Value::Array(Box::new(Array::new(
                     DataType::Text,
                     m.captures(s(0), re.ncap()).into_iter().map(|o| o.map(Value::Text).unwrap_or(Value::Null)).collect(),
@@ -872,14 +886,14 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         Scalar::SimilarTo { neg } => {
             let are = super::regex::sql_regex(s(1), '\\', false)?;
             let re = super::regex::compile(&are, false)?;
-            Value::Boolean(re.is_match(s(0)) != neg)
+            Value::Boolean(re.is_match(s(0))? != neg)
         }
         Scalar::SubstringEscape => {
             let mut esc = s(2).chars();
             let e = esc.next().filter(|_| esc.next().is_none()).ok_or_else(|| sql_err("22023", "invalid escape string"))?;
             let are = super::regex::sql_regex(s(1), e, true)?;
             let re = super::regex::compile(&are, false)?;
-            match re.find_from(s(0), 0) {
+            match re.find_from(s(0), 0)? {
                 Some(m) if re.ncap() > 0 => m.cap(s(0), 1).map(|t| Value::Text(t.to_string())).unwrap_or(Value::Null),
                 Some(m) => Value::Text(m.whole(s(0)).to_string()),
                 None => Value::Null,
@@ -891,7 +905,8 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         }
         Scalar::JsonpathMatchOp => {
             let (root, path, vars, _) = path_of(&v)?;
-            super::jsonpath::path_match(&path, root, vars.as_ref(), false)?.map(Value::Boolean).unwrap_or(Value::Null)
+            // operator `@@` działa z `silent = true` (jak `jsonb_path_match_opr` w PostgreSQL)
+            super::jsonpath::path_match(&path, root, vars.as_ref(), true)?.map(Value::Boolean).unwrap_or(Value::Null)
         }
         Scalar::PathExists => {
             let (root, path, vars, silent) = path_of(&v)?;

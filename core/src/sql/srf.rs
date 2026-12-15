@@ -110,7 +110,7 @@ pub fn bind(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>)> {
         }
         "jsonb_path_query" => {
             let bound = bind_all(b, &f.args)?;
-            let args = super::func::path_args(bound.clone()).ok_or_else(|| missing(name, &bound))?;
+            let args = super::func::path_args_checked(bound.clone())?.ok_or_else(|| missing(name, &bound))?;
             (Func::JsonpathQuery, args, vec![column(name, DataType::Jsonb)])
         }
         _ => {
@@ -314,7 +314,7 @@ impl Scan {
                 let rows = if f.func == Func::RegexpMatches {
                     let (fl, g) = super::regex::parse_flags(flags)?;
                     let re = super::regex::compile_with(pattern, fl)?;
-                    let ms = if g { re.find_all_from(source, 0) } else { re.find_from(source, 0).into_iter().collect() };
+                    let ms = if g { re.find_all_from(source, 0)? } else { re.find_from(source, 0)?.into_iter().collect() };
                     ms.iter()
                         .map(|m| {
                             let caps = m.captures(source, re.ncap()).into_iter().map(|o| o.map(Value::Text).unwrap_or(Value::Null)).collect();

@@ -122,11 +122,10 @@ fn class_contains(items: &[ClassItem], neg: bool, c: char, flags: Flags) -> bool
     let hit = items.iter().any(|it| match it {
         ClassItem::Ch(x) => fold(*x, flags.icase) == fold(c, flags.icase),
         ClassItem::Range(a, b) => {
-            let c = fold(c, flags.icase);
-            let (a, b) = (fold(*a, flags.icase), fold(*b, flags.icase));
-            // przy (?i) zakres sprawdza się w obu wielkościach liter (jak PostgreSQL)
-            (a..=b).contains(&c)
-                || (flags.icase && (a.to_ascii_uppercase()..=b.to_ascii_uppercase()).contains(&c.to_ascii_uppercase()))
+            (*a..=*b).contains(&c)
+                || (flags.icase
+                    && ((*a..=*b).contains(&c.to_ascii_lowercase())
+                        || (*a..=*b).contains(&c.to_ascii_uppercase())))
         }
         ClassItem::Set { kind, neg: n } => kind.contains(c) != *n,
     });
@@ -135,11 +134,18 @@ fn class_contains(items: &[ClassItem], neg: bool, c: char, flags: Flags) -> bool
 
 // ---------------------------------------------------------------- parser
 
+/// Maksymalna głębokość zagnieżdżenia nawiasów w parserze (chroni przed przepełnieniem stosu także w debug i na JVM).
+const MAX_PARSE_DEPTH: usize = 64;
+/// Limit kroków i głębokości dopasowania (chroni przed zawieszeniem i przepełnieniem stosu).
+const MAX_MATCH_STEPS: usize = 2_000_000;
+const MAX_MATCH_DEPTH: usize = 512;
+
 struct P {
     chars: Vec<char>,
     i: usize,
     flags: Flags,
     ncap: usize,
+    depth: usize,
 }
 
 impl P {
@@ -156,9 +162,9 @@ impl P {
         }
     }
 
-    /// Pomija białe znaki i komentarze przy `(?x)` (poza klasami).
+    /// Pomija białe znaki i komentarze przy `(?x)` (poza klasami i trybem `(?q)`).
     fn skip_x(&mut self) {
-        if !self.flags.extended {
+        if !self.flags.extended || self.flags.quoted {
             return;
         }
         loop {
@@ -188,7 +194,7 @@ impl P {
             self.skip_x();
             match self.peek() {
                 None => break,
-                Some(')') => break,
+                Some(')') if !self.flags.quoted => break,
                 Some('|') if !self.flags.quoted => break,
                 _ => parts.push(self.repeat()?),
             }
@@ -202,6 +208,9 @@ impl P {
 
     fn repeat(&mut self) -> Result<Node> {
         let atom = self.atom()?;
+        if self.flags.quoted {
+            return Ok(atom);
+        }
         self.skip_x();
         let (min, max) = match self.peek() {
             Some('*') => {
@@ -219,7 +228,7 @@ impl P {
             Some('{') if self.chars.get(self.i + 1).is_some_and(|c| c.is_ascii_digit()) => {
                 // {n}, {n,}, {n,m}; zaczęte cyfrą musi być poprawne (PostgreSQL: błąd, nie literał)
                 self.i += 1;
-                let n = self.number().ok_or_else(|| err("braces not balanced"))?;
+                let n = self.number()?.ok_or_else(|| err("braces not balanced"))?;
                 match self.peek() {
                     Some('}') => {
                         self.i += 1;
@@ -227,7 +236,7 @@ impl P {
                     }
                     Some(',') => {
                         self.i += 1;
-                        let m = self.number();
+                        let m = self.number()?;
                         if !self.eat('}') {
                             return Err(err("braces not balanced"));
                         }
@@ -253,15 +262,20 @@ impl P {
         Ok(Node::Repeat { node: Box::new(atom), min, max, greedy })
     }
 
-    fn number(&mut self) -> Option<u32> {
+    fn number(&mut self) -> Result<Option<u32>> {
         let start = self.i;
         while self.peek().is_some_and(|c| c.is_ascii_digit()) {
             self.i += 1;
         }
         if self.i == start {
-            return None;
+            return Ok(None);
         }
-        self.chars[start..self.i].iter().collect::<String>().parse().ok()
+        self.chars[start..self.i]
+            .iter()
+            .collect::<String>()
+            .parse()
+            .map(Some)
+            .map_err(|_| err("invalid repetition count(s)"))
     }
 
     fn atom(&mut self) -> Result<Node> {
@@ -305,6 +319,16 @@ impl P {
     }
 
     fn group(&mut self) -> Result<Node> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(err("regular expression too complex"));
+        }
+        self.depth += 1;
+        let r = self.group_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn group_inner(&mut self) -> Result<Node> {
         if self.eat('?') {
             match self.peek() {
                 Some(':') => {
@@ -625,14 +649,40 @@ enum ClassChar {
 
 type Caps = Vec<Option<(usize, usize)>>;
 
-/// Kontynuacja: co robić po dopasowaniu fragmentu. Zwraca `false`, żeby szukać dalej (najdłuższe dopasowanie).
-trait Cont {
-    fn run(&mut self, pos: usize, caps: &mut Caps) -> bool;
+/// Liczniki bezpieczeństwa dopasowania (chronią przed zawieszeniem i przepełnieniem stosu).
+struct MatchState {
+    steps: usize,
+    depth: usize,
+    failed: bool,
 }
 
-impl<F: FnMut(usize, &mut Caps) -> bool> Cont for F {
-    fn run(&mut self, pos: usize, caps: &mut Caps) -> bool {
-        self(pos, caps)
+impl MatchState {
+    fn new() -> Self {
+        MatchState { steps: 0, depth: 0, failed: false }
+    }
+
+    #[inline]
+    fn tick(&mut self) -> bool {
+        if self.failed {
+            return false;
+        }
+        self.steps += 1;
+        if self.steps > MAX_MATCH_STEPS {
+            self.failed = true;
+            return false;
+        }
+        true
+    }
+}
+
+/// Kontynuacja: co robić po dopasowaniu fragmentu. Zwraca `false`, żeby szukać dalej (najdłuższe dopasowanie).
+trait Cont {
+    fn run(&mut self, pos: usize, caps: &mut Caps, state: &mut MatchState) -> bool;
+}
+
+impl<F: FnMut(usize, &mut Caps, &mut MatchState) -> bool> Cont for F {
+    fn run(&mut self, pos: usize, caps: &mut Caps, state: &mut MatchState) -> bool {
+        self(pos, caps, state)
     }
 }
 
@@ -690,18 +740,22 @@ pub fn parse_flags(flags: &str) -> Result<(Flags, bool)> {
     Ok((f, g))
 }
 
-pub fn compile_with(pattern: &str, flags: Flags) -> Result<Regex> {
+pub fn compile_with(pattern: &str, mut flags: Flags) -> Result<Regex> {
     let mut chars: Vec<char> = pattern.chars().collect();
-    // prefiks ***: albo ***= (PostgreSQL 19: oba znaczą „reszta to ARE”; starsze wersje: ***: = literał)
+    // prefiks ***: (ARE) albo ***= (dosłowny napis, jak w PostgreSQL)
     if chars.starts_with(&['*', '*', '*']) {
         match chars.get(3) {
-            Some(':') | Some('=') => {
+            Some(':') => {
                 chars.drain(..4);
+            }
+            Some('=') => {
+                chars.drain(..4);
+                flags.quoted = true;
             }
             _ => return Err(err("invalid regular expression: invalid prefix")),
         }
     }
-    let mut p = P { chars, i: 0, flags, ncap: 0 };
+    let mut p = P { chars, i: 0, flags, ncap: 0, depth: 0 };
     let root = p.alt()?;
     if p.i != p.chars.len() {
         return Err(err("missing ("));
@@ -726,98 +780,184 @@ impl Regex {
         self.ncap
     }
 
-    pub fn is_match(&self, s: &str) -> bool {
-        self.find(s).is_some()
+    pub fn is_match(&self, s: &str) -> Result<bool> {
+        Ok(self.find(s)?.is_some())
     }
 
     /// Najdłuższe dopasowanie na najwcześniejszej pozycji; przechwyty wg preferencji.
-    pub fn find(&self, s: &str) -> Option<Match> {
+    pub fn find(&self, s: &str) -> Result<Option<Match>> {
         self.find_from(s, 0)
     }
 
     /// Dopasowanie od pozycji `start` (w znakach).
-    pub fn find_from(&self, s: &str, start: usize) -> Option<Match> {
+    pub fn find_from(&self, s: &str, start: usize) -> Result<Option<Match>> {
         let chars: Vec<char> = s.chars().collect();
+        if start > chars.len() {
+            return Ok(None);
+        }
         let offs = byte_offsets(s);
-        let (a, b, caps) = self.find_at(&chars, start.min(chars.len()))?;
-        Some(Match { start: offs[a], end: offs[b], caps: caps.iter().map(|c| c.map(|(x, y)| (offs[x], offs[y]))).collect() })
+        let Some((a, b, caps)) = self.find_at(&chars, start)? else { return Ok(None) };
+        Ok(Some(Match {
+            start: offs[a],
+            end: offs[b],
+            caps: caps.iter().map(|c| c.map(|(x, y)| (offs[x], offs[y]))).collect(),
+        }))
     }
 
     /// Wszystkie dopasowania od `start` (w znakach); puste dopasowanie przesuwa o jeden znak.
-    pub fn find_all_from(&self, s: &str, start: usize) -> Vec<Match> {
+    pub fn find_all_from(&self, s: &str, start: usize) -> Result<Vec<Match>> {
         let chars: Vec<char> = s.chars().collect();
+        if start > chars.len() {
+            return Ok(Vec::new());
+        }
         let offs = byte_offsets(s);
         let mut out = Vec::new();
-        let mut at = start.min(chars.len());
+        let mut at = start;
         while at <= chars.len() {
-            let Some((a, b, caps)) = self.find_at(&chars, at) else { break };
-            out.push(Match { start: offs[a], end: offs[b], caps: caps.iter().map(|c| c.map(|(x, y)| (offs[x], offs[y]))).collect() });
+            let Some((a, b, caps)) = self.find_at(&chars, at)? else { break };
+            out.push(Match {
+                start: offs[a],
+                end: offs[b],
+                caps: caps.iter().map(|c| c.map(|(x, y)| (offs[x], offs[y]))).collect(),
+            });
             at = if a == b { b + 1 } else { b };
         }
-        out
+        Ok(out)
     }
 
-    fn find_at(&self, chars: &[char], start: usize) -> Option<(usize, usize, Caps)> {
+    fn find_at(&self, chars: &[char], start: usize) -> Result<Option<(usize, usize, Caps)>> {
+        let mut state = MatchState::new();
         for st in start..=chars.len() {
             let mut best: Option<(usize, Caps)> = None;
             let mut caps = vec![None; self.ncap + 1];
-            self.seq(std::slice::from_ref(&self.root), chars, st, &mut caps, &mut |end: usize, c: &mut Caps| {
+            self.seq(std::slice::from_ref(&self.root), chars, st, &mut caps, &mut state, &mut |end: usize, c: &mut Caps, _: &mut MatchState| {
                 if best.as_ref().is_none_or(|(e, _)| end > *e) {
                     best = Some((end, c.clone()));
                 }
                 false // szukamy wszystkich możliwości, żeby wybrać najdłuższą
             });
+            if state.failed {
+                return Err(sql_err("54000", "regular expression too complex"));
+            }
             if let Some((end, caps)) = best {
-                return Some((st, end, caps));
+                return Ok(Some((st, end, caps)));
             }
         }
-        None
+        Ok(None)
     }
 
-    fn seq(&self, nodes: &[Node], s: &[char], pos: usize, caps: &mut Caps, k: &mut dyn Cont) -> bool {
-        match nodes.split_first() {
-            None => k.run(pos, caps),
-            Some((first, rest)) => self.one(first, s, pos, caps, &mut |p: usize, c: &mut Caps| self.seq(rest, s, p, c, k)),
-        }
-    }
-
-    fn one(&self, node: &Node, s: &[char], pos: usize, caps: &mut Caps, k: &mut dyn Cont) -> bool {
+    #[inline]
+    fn match_char_atom(&self, node: &Node, c: char) -> Option<bool> {
         match node {
-            Node::Empty => k.run(pos, caps),
-            Node::Char(c) => {
-                if s.get(pos).is_some_and(|x| fold(*x, self.flags.icase) == fold(*c, self.flags.icase)) {
-                    k.run(pos + 1, caps)
-                } else {
-                    false
-                }
-            }
-            Node::Any => {
-                if s.get(pos).is_some_and(|x| *x != '\n' || self.flags.dot_matches_newline()) {
-                    k.run(pos + 1, caps)
-                } else {
-                    false
-                }
-            }
+            Node::Char(ch) => Some(fold(c, self.flags.icase) == fold(*ch, self.flags.icase)),
+            Node::Any => Some(c != '\n' || self.flags.dot_matches_newline()),
             Node::Class { neg, items } => {
-                if s.get(pos).is_some_and(|x| class_contains(items, *neg, *x, self.flags)
-                    && (*x != '\n' || !self.flags.newline || *neg))
-                {
-                    k.run(pos + 1, caps)
+                Some(class_contains(items, *neg, c, self.flags) && (c != '\n' || !self.flags.newline || !*neg))
+            }
+            _ => None,
+        }
+    }
+
+    /// Przechodzi iteracyjnie po nierozgałęziających się węzłach sekwencji (brak rekursji na długich literałach).
+    fn seq(&self, nodes: &[Node], s: &[char], mut pos: usize, caps: &mut Caps, state: &mut MatchState, k: &mut dyn Cont) -> bool {
+        let mut idx = 0;
+        while idx < nodes.len() {
+            if !state.tick() {
+                return false;
+            }
+            match &nodes[idx] {
+                Node::Empty => {}
+                node @ (Node::Char(_) | Node::Any | Node::Class { .. }) => {
+                    if !s.get(pos).is_some_and(|&x| self.match_char_atom(node, x) == Some(true)) {
+                        return false;
+                    }
+                    pos += 1;
+                }
+                Node::Anchor { start, string_only } => {
+                    let ok = if *start {
+                        pos == 0 || (!string_only && s[pos - 1] == '\n')
+                    } else {
+                        pos == s.len() || (!string_only && s[pos] == '\n')
+                    };
+                    if !ok {
+                        return false;
+                    }
+                }
+                Node::Word { kind, neg } => {
+                    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                    let before = pos > 0 && word(s[pos - 1]);
+                    let after = pos < s.len() && word(s[pos]);
+                    let boundary = match kind {
+                        WordKind::Start => !before && after,
+                        WordKind::End => before && !after,
+                        WordKind::Both => before != after,
+                    };
+                    if boundary == *neg {
+                        return false;
+                    }
+                }
+                Node::Backref(n) => {
+                    let Some((a, b)) = caps[*n] else { return false };
+                    let len = b - a;
+                    if pos + len > s.len() {
+                        return false;
+                    }
+                    for i in 0..len {
+                        if fold(s[a + i], self.flags.icase) != fold(s[pos + i], self.flags.icase) {
+                            return false;
+                        }
+                    }
+                    pos += len;
+                }
+                branch => {
+                    let rest = &nodes[idx + 1..];
+                    if rest.is_empty() {
+                        return self.one(branch, s, pos, caps, state, k);
+                    }
+                    return self.one(branch, s, pos, caps, state, &mut |p: usize, c: &mut Caps, st: &mut MatchState| {
+                        self.seq(rest, s, p, c, st, k)
+                    });
+                }
+            }
+            idx += 1;
+        }
+        k.run(pos, caps, state)
+    }
+
+    fn one(&self, node: &Node, s: &[char], pos: usize, caps: &mut Caps, state: &mut MatchState, k: &mut dyn Cont) -> bool {
+        if !state.tick() {
+            return false;
+        }
+        if state.depth >= MAX_MATCH_DEPTH {
+            state.failed = true;
+            return false;
+        }
+        state.depth += 1;
+        let out = self.one_inner(node, s, pos, caps, state, k);
+        state.depth -= 1;
+        out
+    }
+
+    fn one_inner(&self, node: &Node, s: &[char], pos: usize, caps: &mut Caps, state: &mut MatchState, k: &mut dyn Cont) -> bool {
+        match node {
+            Node::Empty => k.run(pos, caps, state),
+            node @ (Node::Char(_) | Node::Any | Node::Class { .. }) => {
+                if s.get(pos).is_some_and(|&x| self.match_char_atom(node, x) == Some(true)) {
+                    k.run(pos + 1, caps, state)
                 } else {
                     false
                 }
             }
-            Node::Concat(parts) => self.seq(parts, s, pos, caps, k),
-            Node::Alt(branches) => branches.iter().any(|b| self.one(b, s, pos, caps, k)),
-            Node::Repeat { node, min, max, greedy } => self.rep(node, 0, *min, *max, *greedy, s, pos, caps, k),
+            Node::Concat(parts) => self.seq(parts, s, pos, caps, state, k),
+            Node::Alt(branches) => branches.iter().any(|b| !state.failed && self.one(b, s, pos, caps, state, k)),
+            Node::Repeat { node, min, max, greedy } => self.rep(node, 0, *min, *max, *greedy, s, pos, caps, state, k),
             Node::Group { n, node } => {
-                let Some(i) = n else { return self.one(node, s, pos, caps, k) };
+                let Some(i) = n else { return self.one(node, s, pos, caps, state, k) };
                 let old = caps[*i];
-                caps[*i] = Some((pos, pos));
-                let ok = self.one(node, s, pos, caps, &mut |p: usize, c: &mut Caps| {
+                let ok = self.one(node, s, pos, caps, state, &mut |p: usize, c: &mut Caps, st: &mut MatchState| {
                     let prev = c[*i];
                     c[*i] = Some((pos, p));
-                    let ok = k.run(p, c);
+                    let ok = k.run(p, c, st);
                     if !ok {
                         c[*i] = prev;
                     }
@@ -839,7 +979,7 @@ impl Regex {
                         return false;
                     }
                 }
-                k.run(pos + len, caps)
+                k.run(pos + len, caps, state)
             }
             Node::Look { neg, behind, node } => {
                 let mut inner = caps.clone();
@@ -847,24 +987,35 @@ impl Regex {
                 if *behind {
                     // lookbehind: fragment musi kończyć się dokładnie na bieżącej pozycji
                     for st in 0..=pos {
+                        if state.failed {
+                            return false;
+                        }
                         let mut c2 = caps.clone();
-                        if self.one(node, s, st, &mut c2, &mut |end: usize, _: &mut Caps| end == pos) {
+                        if self.one(node, s, st, &mut c2, state, &mut |end: usize, _: &mut Caps, _: &mut MatchState| end == pos) {
                             inner = c2;
                             found = true;
                             break;
                         }
                     }
                 } else {
-                    self.one(node, s, pos, &mut inner, &mut |_: usize, _: &mut Caps| {
+                    let mut c2 = caps.clone();
+                    if self.one(node, s, pos, &mut c2, state, &mut |_: usize, _: &mut Caps, _: &mut MatchState| true) {
+                        inner = c2;
                         found = true;
-                        false
-                    });
+                    }
+                }
+                if state.failed {
+                    return false;
                 }
                 if found != *neg {
-                    if found {
-                        *caps = inner;
+                    let saved = if found { Some(std::mem::replace(caps, inner)) } else { None };
+                    let ok = k.run(pos, caps, state);
+                    if !ok
+                        && let Some(old) = saved
+                    {
+                        *caps = old;
                     }
-                    k.run(pos, caps)
+                    ok
                 } else {
                     false
                 }
@@ -875,7 +1026,7 @@ impl Regex {
                 } else {
                     pos == s.len() || (!string_only && s[pos] == '\n')
                 };
-                if ok { k.run(pos, caps) } else { false }
+                if ok { k.run(pos, caps, state) } else { false }
             }
             Node::Word { kind, neg } => {
                 let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -886,29 +1037,79 @@ impl Regex {
                     WordKind::End => before && !after,
                     WordKind::Both => before != after,
                 };
-                if boundary != *neg { k.run(pos, caps) } else { false }
+                if boundary != *neg { k.run(pos, caps, state) } else { false }
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)] // rekurencyjny matcher: stan powtórzenia + kontynuacja
-    fn rep(&self, node: &Node, count: u32, min: u32, max: Option<u32>, greedy: bool, s: &[char], pos: usize, caps: &mut Caps, k: &mut dyn Cont) -> bool {
+    fn rep(
+        &self,
+        node: &Node,
+        count: u32,
+        min: u32,
+        max: Option<u32>,
+        greedy: bool,
+        s: &[char],
+        pos: usize,
+        caps: &mut Caps,
+        state: &mut MatchState,
+        k: &mut dyn Cont,
+    ) -> bool {
+        // Szybka ścieżka iteracyjna dla prostych atomów jednoznakowych (`a+`, `.*`, `[a-z]+`, `\d+`):
+        // zero rekursji na długich napisach i znacznie szybsze dopasowanie.
+        if count == 0 && matches!(node, Node::Char(_) | Node::Any | Node::Class { .. }) {
+            let cap = max.map_or(s.len() - pos, |m| (m as usize).min(s.len() - pos));
+            let mut n = 0usize;
+            while n < cap && self.match_char_atom(node, s[pos + n]) == Some(true) {
+                n += 1;
+            }
+            let min = min as usize;
+            if n < min {
+                return false;
+            }
+            if greedy {
+                for take in (min..=n).rev() {
+                    if !state.tick() {
+                        return false;
+                    }
+                    if k.run(pos + take, caps, state) {
+                        return true;
+                    }
+                }
+            } else {
+                for take in min..=n {
+                    if !state.tick() {
+                        return false;
+                    }
+                    if k.run(pos + take, caps, state) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
         let can_more = max.is_none_or(|m| count < m);
-        let try_more = |caps: &mut Caps, k: &mut dyn Cont| {
+        let try_more = |caps: &mut Caps, state: &mut MatchState, k: &mut dyn Cont| {
             can_more
-                && self.one(node, s, pos, caps, &mut |p: usize, c: &mut Caps| {
-                    // pusty fragment nie może się zapętlić
-                    p > pos && self.rep(node, count + 1, min, max, greedy, s, p, c, k)
+                && !state.failed
+                && self.one(node, s, pos, caps, state, &mut |p: usize, c: &mut Caps, st: &mut MatchState| {
+                    // Pusty fragment nie może powtarzać się w nieskończoność ponad `min`,
+                    // ale wolno go dopasować przy `count < min`, ograniczonym `max` albo raz (dla przechwytów).
+                    if p == pos && count >= min && max.is_none() && count > 0 {
+                        return false;
+                    }
+                    self.rep(node, count + 1, min, max, greedy, s, p, c, st, k)
                 })
         };
         // kolejność ma znaczenie: zachłanne najpierw próbuje więcej, leniwe najpierw kończy
-        if greedy && try_more(caps, k) {
+        if greedy && try_more(caps, state, k) {
             return true;
         }
-        if count >= min && k.run(pos, caps) {
+        if !state.failed && count >= min && k.run(pos, caps, state) {
             return true;
         }
-        !greedy && try_more(caps, k)
+        !greedy && try_more(caps, state, k)
     }
 }
 
@@ -933,13 +1134,9 @@ fn expand_replacement(re: &Regex, m: &Match, s: &str, repl: &str) -> Result<Stri
         match cs.next() {
             Some('&') => out.push_str(m.whole(s)),
             Some('\\') => out.push('\\'),
-            Some(d @ '0'..='9') => {
-                let mut n = d as usize - '0' as usize;
-                while let Some(d2 @ '0'..='9') = cs.peek().copied() {
-                    n = n * 10 + (d2 as usize - '0' as usize);
-                    cs.next();
-                }
-                // nieistniejąca grupa → pusty tekst (jak PostgreSQL)
+            Some(d @ '1'..='9') => {
+                let n = d as usize - '0' as usize;
+                // nieistniejąca grupa → pusty tekst (jak PostgreSQL; w PG tylko pojedyncza cyfra \1–\9)
                 if n <= re.ncap() {
                     out.push_str(m.cap(s, n).unwrap_or(""));
                 }
@@ -958,7 +1155,7 @@ fn expand_replacement(re: &Regex, m: &Match, s: &str, repl: &str) -> Result<Stri
 pub fn replace(source: &str, pattern: &str, repl: &str, flags: &str) -> Result<String> {
     let (f, g) = parse_flags(flags)?;
     let re = compile_with(pattern, f)?;
-    let matches = if g { re.find_all_from(source, 0) } else { re.find_from(source, 0).into_iter().collect() };
+    let matches = if g { re.find_all_from(source, 0)? } else { re.find_from(source, 0)?.into_iter().collect() };
     let mut out = String::new();
     let mut last = 0;
     for m in &matches {
@@ -990,7 +1187,7 @@ pub fn split(source: &str, pattern: &str, flags: &str) -> Result<Vec<String>> {
             source.chars().map(|c| c.to_string()).collect()
         });
     }
-    let matches = re.find_all_from(source, 0);
+    let matches = re.find_all_from(source, 0)?;
     let mut out = Vec::new();
     let mut last = 0;
     for m in &matches {
@@ -1012,8 +1209,8 @@ fn start_param(start: i64) -> Result<usize> {
     Ok((start - 1) as usize)
 }
 
-/// Flagi bez `g` (podział/liczenie/pozycja nie są globalne – PostgreSQL odrzuca `g`).
-fn parse_flags_no_g(flags: &str) -> Result<Flags> {
+/// Flagi bez `g` (podział/liczenie/pozycja/match nie są globalne – PostgreSQL odrzuca `g`).
+pub fn parse_flags_no_g(flags: &str) -> Result<Flags> {
     let (f, g) = parse_flags(flags)?;
     if g {
         return Err(sql_err("22023", "invalid regexp option: \"g\""));
@@ -1024,7 +1221,7 @@ fn parse_flags_no_g(flags: &str) -> Result<Flags> {
 pub fn count(source: &str, pattern: &str, start: i64, flags: &str) -> Result<i64> {
     let f = parse_flags_no_g(flags)?;
     let re = compile_with(pattern, f)?;
-    Ok(re.find_all_from(source, start_param(start)?).len() as i64)
+    Ok(re.find_all_from(source, start_param(start)?)?.len() as i64)
 }
 
 /// Pozycja (w znakach, 1-based) początku `occurrence`-tego dopasowania; 0 = brak.
@@ -1034,7 +1231,7 @@ pub fn instr(source: &str, pattern: &str, start: i64, occurrence: i64, flags: &s
     }
     let f = parse_flags_no_g(flags)?;
     let re = compile_with(pattern, f)?;
-    let matches = re.find_all_from(source, start_param(start)?);
+    let matches = re.find_all_from(source, start_param(start)?)?;
     Ok(match matches.get(occurrence as usize - 1) {
         Some(m) => source[..m.start].chars().count() as i64 + 1,
         None => 0,
@@ -1043,7 +1240,7 @@ pub fn instr(source: &str, pattern: &str, start: i64, occurrence: i64, flags: &s
 
 pub fn like(source: &str, pattern: &str, flags: &str) -> Result<bool> {
     let f = parse_flags_no_g(flags)?;
-    Ok(compile_with(pattern, f)?.is_match(source))
+    compile_with(pattern, f)?.is_match(source)
 }
 
 pub fn substr(source: &str, pattern: &str, start: i64, occurrence: i64, flags: &str) -> Result<Option<String>> {
@@ -1052,14 +1249,14 @@ pub fn substr(source: &str, pattern: &str, start: i64, occurrence: i64, flags: &
     }
     let f = parse_flags_no_g(flags)?;
     let re = compile_with(pattern, f)?;
-    let matches = re.find_all_from(source, start_param(start)?);
+    let matches = re.find_all_from(source, start_param(start)?)?;
     Ok(matches.get(occurrence as usize - 1).map(|m| m.whole(source).to_string()))
 }
 
 /// `substring(x FROM wzorzec)`: pierwsze dopasowanie; z grupami – pierwszy przechwyt.
 pub fn substring_regex(source: &str, pattern: &str) -> Result<Option<String>> {
     let re = compile(pattern, false)?;
-    Ok(match re.find_from(source, 0) {
+    Ok(match re.find_from(source, 0)? {
         Some(m) if re.ncap() > 0 => m.cap(source, 1).map(str::to_string),
         Some(m) => Some(m.whole(source).to_string()),
         None => None,
@@ -1074,8 +1271,51 @@ pub fn sql_regex(pattern: &str, escape: char, extract: bool) -> Result<String> {
     let mut out = String::from("^(?:");
     let mut open = false;
     let mut in_class = false;
+    let mut class_start = false;
     let mut cs = pattern.chars().peekable();
     while let Some(c) = cs.next() {
+        if in_class {
+            if c == escape {
+                let c2 = cs.next().ok_or_else(|| sql_err("22023", "invalid escape string"))?;
+                if matches!(c2, '\\' | ']' | '^' | '-') {
+                    out.push('\\');
+                }
+                out.push(c2);
+                class_start = false;
+                continue;
+            }
+            if c == '^' && class_start {
+                out.push('^');
+                // po `[^` pierwszy znak `]` nadal jest dosłowny
+                continue;
+            }
+            if c == ']' && !class_start {
+                in_class = false;
+                out.push(']');
+                continue;
+            }
+            class_start = false;
+            if c == '[' && matches!(cs.peek(), Some(':' | '.' | '=')) {
+                let delim = cs.next().unwrap();
+                out.push('[');
+                out.push(delim);
+                while let Some(nc) = cs.next() {
+                    out.push(nc);
+                    if nc == delim && cs.peek() == Some(&']') {
+                        out.push(cs.next().unwrap());
+                        break;
+                    }
+                }
+                continue;
+            }
+            if c == '\\' {
+                // `\` wewnątrz klasy w SQL:2003 (gdy escape != '\') to zwykły znak, nie eskap ARE
+                out.push_str("\\\\");
+                continue;
+            }
+            out.push(c);
+            continue;
+        }
         if c == escape {
             match cs.next() {
                 Some('"') if extract => {
@@ -1092,18 +1332,12 @@ pub fn sql_regex(pattern: &str, escape: char, extract: bool) -> Result<String> {
             }
             continue;
         }
-        if in_class {
-            out.push(c);
-            if c == ']' {
-                in_class = false;
-            }
-            continue;
-        }
         match c {
             '%' => out.push_str(".*"),
             '_' => out.push('.'),
             '[' => {
                 in_class = true;
+                class_start = true;
                 out.push('[');
             }
             '(' => out.push_str("(?:"),
@@ -1126,7 +1360,7 @@ mod tests {
     use super::*;
 
     fn m(pattern: &str, s: &str) -> bool {
-        compile(pattern, false).unwrap().is_match(s)
+        compile(pattern, false).unwrap().is_match(s).unwrap()
     }
 
     #[test]
@@ -1152,10 +1386,10 @@ mod tests {
     #[test]
     fn leftmost_longest() {
         let re = compile("a|ab", false).unwrap();
-        let mt = re.find("abc").unwrap();
+        let mt = re.find("abc").unwrap().unwrap();
         assert_eq!((mt.start, mt.end), (0, 2)); // najdłuższe, nie pierwsze
         let re = compile("(a|ab)(c|bcd)", false).unwrap();
-        let mt = re.find("abcd").unwrap();
+        let mt = re.find("abcd").unwrap().unwrap();
         assert_eq!((mt.start, mt.end), (0, 4));
     }
 
@@ -1189,8 +1423,8 @@ mod tests {
 
     #[test]
     fn options() {
-        assert!(compile("(?i)abc", false).unwrap().is_match("ABC"));
-        assert!(compile("abc", true).unwrap().is_match("ABC"));
+        assert!(compile("(?i)abc", false).unwrap().is_match("ABC").unwrap());
+        assert!(compile("abc", true).unwrap().is_match("ABC").unwrap());
         assert!(m("(?n)^b", "a\nb"));
         assert!(!m("(?n)a.b", "a\nb"));
         assert!(m("(?x)a b c # komentarz\n", "abc"));

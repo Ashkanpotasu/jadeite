@@ -200,8 +200,8 @@ impl Node {
             NodeKind::Function(func) => Arc::make_mut(func).args.iter_mut().for_each(&mut *f),
             // podzapytanie w FROM widzi te same zapytania zewnętrzne, co całe zapytanie
             NodeKind::Select(p) => each_dependent(p, f, copies),
-            // LATERAL: odwołania do lewego wiersza wiąże złączenie przy wykonaniu, nie mapery planu
-            NodeKind::LateralSelect(p) => each_dependent(p, f, copies),
+            // LATERAL: odwołania do lewego wiersza wiąże własne złączenie przy wykonaniu, nie zewnętrzne mapery planu
+            NodeKind::LateralSelect(_) => {}
             NodeKind::Set(s) => Arc::make_mut(s).inputs.iter_mut().for_each(|i| each_dependent(&mut i.0, f, copies)),
             NodeKind::Recursive(r) => {
                 let Recursive { base, step, .. } = Arc::make_mut(r);
@@ -234,22 +234,22 @@ impl Node {
     }
 
     /// Jak `each_expr`, ale bez zmian i bez wchodzenia do WITH (te dostaje `cte`).
-    fn visit(&self, f: &mut dyn FnMut(&Bound), cte: &mut dyn FnMut(&Cte)) {
+    /// `lateral = false` pomija wnętrze `LateralSelect` (jego `outer` należy do własnego złączenia).
+    fn visit(&self, lateral: bool, f: &mut dyn FnMut(&Bound), cte: &mut dyn FnMut(&Cte)) {
         self.filter.iter().for_each(&mut *f);
         match &self.kind {
             NodeKind::Table(_) | NodeKind::Rows(_) | NodeKind::Working(_) => {}
             NodeKind::Function(func) => func.args.iter().for_each(&mut *f),
-            NodeKind::Select(p) => p.visit(f, cte),
-            // odwołania LATERAL do lewego wiersza nie są zewnętrznymi tego planu (wiąże je złączenie);
-            // WITH w środku nadal trzeba odwiedzić
-            NodeKind::LateralSelect(p) => p.visit(&mut |_| {}, cte),
-            NodeKind::Set(s) => s.inputs.iter().for_each(|i| i.0.visit(f, cte)),
-            NodeKind::Recursive(r) => r.base.iter().chain([&r.step]).for_each(|i| i.0.visit(f, cte)),
+            NodeKind::Select(p) => p.visit(lateral, f, cte),
+            NodeKind::LateralSelect(p) if lateral => p.visit(true, f, cte),
+            NodeKind::LateralSelect(_) => {}
+            NodeKind::Set(s) => s.inputs.iter().for_each(|i| i.0.visit(lateral, f, cte)),
+            NodeKind::Recursive(r) => r.base.iter().chain([&r.step]).for_each(|i| i.0.visit(lateral, f, cte)),
             NodeKind::Cte(c) => cte(c),
             NodeKind::Join(j) => {
                 j.on.iter().for_each(&mut *f);
-                j.left.visit(f, cte);
-                j.right.visit(f, cte);
+                j.left.visit(lateral, f, cte);
+                j.right.visit(lateral, f, cte);
             }
         }
     }
@@ -278,7 +278,7 @@ impl SelectPlan {
     /// Czy dwa wykonania mogą dać różne wyniki?
     pub fn is_volatile(&self) -> bool {
         let (mut here, mut nested) = (false, false);
-        self.visit(&mut |e| here |= e.is_volatile(), &mut |c| nested |= c.volatile);
+        self.visit(true, &mut |e| here |= e.is_volatile(), &mut |c| nested |= c.volatile);
         here || nested
     }
 
@@ -300,7 +300,7 @@ impl SelectPlan {
         }
     }
 
-    fn visit(&self, f: &mut dyn FnMut(&Bound), cte: &mut dyn FnMut(&Cte)) {
+    fn visit(&self, lateral: bool, f: &mut dyn FnMut(&Bound), cte: &mut dyn FnMut(&Cte)) {
         self.items.iter().chain(&self.filter).for_each(&mut *f);
         self.order.iter().for_each(|o| f(&o.expr));
         self.windows.iter().for_each(|w| w.clone().exprs().for_each(|e| f(e)));
@@ -309,14 +309,14 @@ impl SelectPlan {
             g.aggregates.iter().filter_map(|a| a.arg.as_ref()).for_each(&mut *f);
         }
         if let Some(n) = &self.from {
-            n.visit(f, cte);
+            n.visit(lateral, f, cte);
         }
     }
 
     /// Użyte kolumny zapytań zewnętrznych: (poziom od 1, numer).
     pub fn outer_columns(&self) -> Vec<(usize, usize)> {
         let (mut out, mut nested) = (Vec::new(), Vec::new());
-        self.visit(&mut |e| e.clone().outer_columns(&mut out), &mut |c| nested.extend_from_slice(&c.outer));
+        self.visit(false, &mut |e| e.clone().outer_columns(&mut out), &mut |c| nested.extend_from_slice(&c.outer));
         out.append(&mut nested);
         out.sort_unstable();
         out.dedup();
@@ -461,7 +461,11 @@ impl<'a> Context<'a> {
                 let pos = alias.as_ref().map_or(0, |a| a.pos);
                 let table = derived(visible, names, columns, pos)?;
                 let plan = Arc::new(plan);
-                let kind = if *lateral { NodeKind::LateralSelect(plan) } else { NodeKind::Select(plan) };
+                let kind = if *lateral && !plan.outer_columns().is_empty() {
+                    NodeKind::LateralSelect(plan)
+                } else {
+                    NodeKind::Select(plan)
+                };
                 out.push(Leaf { visible, table, kind, pos });
                 Ok(())
             }
@@ -512,6 +516,9 @@ impl<'a> Context<'a> {
                 return Err(sql_err("0A000", "a function in FROM may refer only to tables in the same JOIN on its left"));
             }
         }
+        if has_unresolved_lateral(&left) {
+            return Err(sql_err("0A000", "a subquery in FROM may refer only to tables in the same JOIN on its left"));
+        }
         let mut conditions = Vec::new();
         let mut merged = Vec::new();
         let (mut left_merged, mut right_merged) = (left_merged, right_merged);
@@ -552,6 +559,14 @@ impl<'a> Context<'a> {
             }
         }
         Ok((Node { width: j.left.width + j.right.width, filter: None, kind: NodeKind::Join(Box::new(j)) }, merged))
+    }
+}
+
+fn has_unresolved_lateral(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::LateralSelect(p) => !p.outer_columns().is_empty(),
+        NodeKind::Join(j) => has_unresolved_lateral(&j.left),
+        _ => false,
     }
 }
 
@@ -792,7 +807,7 @@ fn check_locks(locks: &[Lock], leaves: &[(&str, &NodeKind, bool)]) -> Result<()>
         let mut nullable = false;
         if l.of.is_empty() {
             // bez OF: wszystkie tabele i podzapytania; funkcje i WITH są pomijane
-            nullable = leaves.iter().any(|(_, k, n)| *n && matches!(k, NodeKind::Table(_) | NodeKind::Select(_)));
+            nullable = leaves.iter().any(|(_, k, n)| *n && matches!(k, NodeKind::Table(_) | NodeKind::Select(_) | NodeKind::LateralSelect(_)));
         }
         for n in &l.of {
             let Some((_, kind, null)) = leaves.iter().find(|(name, ..)| *name == n.text) else {

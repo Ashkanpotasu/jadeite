@@ -69,6 +69,9 @@ interface Engine {
     /** Czyta indeksy z odpowiedzi {@code jd_indexes} – wspólne dla silnika lokalnego i zdalnego. */
     static List<Index> readIndexes(Wire.Reader r) {
         int n = r.readInt();
+        if (n < 0 || n > r.remaining()) {
+            throw new java.nio.BufferUnderflowException();
+        }
         List<Index> out = new ArrayList<>(n);
         for (int i = 0; i < n; i++) {
             String table = r.readString();
@@ -77,6 +80,9 @@ interface Engine {
             boolean primary = r.readByte() != 0;
             String predicate = r.readOptString();
             int k = r.readInt();
+            if (k < 0 || k > r.remaining()) {
+                throw new java.nio.BufferUnderflowException();
+            }
             List<Part> parts = new ArrayList<>(k);
             for (int j = 0; j < k; j++) {
                 r.readByte(); // 0 = kolumna, 1 = wyrażenie – JDBC podaje jedno i drugie w COLUMN_NAME

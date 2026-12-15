@@ -398,9 +398,9 @@ pub fn to_char_number(v: &Value, pattern: &str) -> Result<String> {
     };
     let (neg, mut int, frac) = split_decimal(&s);
 
-    // RN: rzymskie 1..3999, wyrównane do prawej w polu 15 znaków; poza zakresem – 15 #
+    // RN: rzymskie 1..3999 (tylko dodatnie), wyrównane do prawej w polu 15 znaków; poza zakresem – 15 #
     if let Some(Node::Key(_, case)) = nodes.iter().find(|n| matches!(n, Node::Key(Key::Rn, _))) {
-        let n: i64 = if frac.bytes().all(|b| b == b'0') { int.parse().unwrap_or(0) } else { 0 };
+        let n: i64 = if !neg && frac.bytes().all(|b| b == b'0') { int.parse().unwrap_or(0) } else { 0 };
         let out = if (1..=3999).contains(&n) { apply_case(&roman(n), *case) } else { "#".repeat(15) };
         return Ok(if fm_flag(&nodes) { out } else { format!("{out:>15}") });
     }
@@ -451,6 +451,10 @@ pub fn to_char_number(v: &Value, pattern: &str) -> Result<String> {
         }
         int.push(c);
     }
+    if v_shift > 0 {
+        let trimmed = int.trim_start_matches('0');
+        int = if trimmed.is_empty() { "0".to_string() } else { trimmed.to_string() };
+    }
 
     let mut exp = 0i64;
     if eeee {
@@ -471,7 +475,14 @@ pub fn to_char_number(v: &Value, pattern: &str) -> Result<String> {
             }
         }
     }
-    let frac = round_frac(&mut int, &frac, after);
+    let mut frac = round_frac(&mut int, &frac, after);
+    if eeee && int.len() > 1 {
+        // przeniesienie przy zaokrągleniu (np. 9.999 → 10.00): wracamy do jednej cyfry i podbijamy wykładnik
+        exp += 1;
+        let shifted = format!("{}{}", &int[1..], frac);
+        frac = shifted[..after.min(shifted.len())].to_string();
+        int.truncate(1);
+    }
 
     // znak: domyślnie spacja dla dodatnich i minus dla ujemnych (także przy samych 0);
     // S na końcu wzorca → przyrostek; MI → przyrostek; PR → nawiasy
@@ -663,6 +674,9 @@ impl<'a> In<'a> {
 }
 
 fn month_by_name(s: &str) -> Option<i64> {
+    if s.len() < 3 {
+        return None;
+    }
     MONTHS.iter().position(|m| m.len() >= s.len() && m[..s.len()].eq_ignore_ascii_case(s)).map(|i| i as i64 + 1)
 }
 
@@ -801,6 +815,9 @@ fn parse_fields(input: &str, pattern: &str, year: i64) -> Result<DateParse> {
                 } else {
                     0
                 };
+                if h > 15 || m > 59 {
+                    return Err(sql_err("22008", "time zone displacement out of range"));
+                }
                 p.offset = Some(sign * (h * 60 + m) * 60_000_000);
             }
             _ => return Err(sql_err("0A000", format!("numeric format key {key} in a datetime pattern"))),
@@ -813,11 +830,22 @@ fn parse_fields(input: &str, pattern: &str, year: i64) -> Result<DateParse> {
 fn assemble_days(p: &DateParse) -> Result<i64> {
     let days = if let Some(jd) = p.jd {
         jd - 2_440_588
-    } else if let (Some(y), Some(w), Some(d)) = (p.iso_y.or(p.y), p.iso_w, p.iso_d) {
+    } else if p.iso_w.is_some() || p.iso_d.is_some() {
+        let Some(y) = p.iso_y.or(p.y) else {
+            return Err(sql_err("22008", "date/time field value out of range: year 0 (BC) is not supported"));
+        };
+        let w = p.iso_w.unwrap_or(1);
+        let d = p.iso_d.unwrap_or(1);
+        if !(1..=53).contains(&w) || !(1..=7).contains(&d) {
+            return Err(sql_err("22008", "date/time field value out of range"));
+        }
         let jan4 = days_from_civil(y, 1, 4);
         let start = jan4 - ((jan4 + 3).rem_euclid(7));
         start + (w - 1) * 7 + (d - 1)
     } else if let Some(doy) = p.iso_doy {
+        if !(1..=371).contains(&doy) {
+            return Err(sql_err("22008", "date/time field value out of range"));
+        }
         let y = p.iso_y.or(p.y).unwrap_or(1);
         let jan4 = days_from_civil(y, 1, 4);
         let start = jan4 - ((jan4 + 3).rem_euclid(7));
@@ -838,6 +866,10 @@ fn assemble_days(p: &DateParse) -> Result<i64> {
         let m = p.m.unwrap_or(1);
         let d = p.d.unwrap_or(1);
         if let Some(doy) = p.doy {
+            let max_doy = if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 366 } else { 365 };
+            if !(1..=max_doy).contains(&doy) {
+                return Err(sql_err("22008", format!("date/time field value out of range: \"{doy}\"")));
+            }
             days_from_civil(y, 1, 1) + doy - 1
         } else {
             if !(1..=12).contains(&m) {
@@ -867,6 +899,9 @@ fn assemble_time(p: &DateParse) -> Result<i64> {
     let ss = p.ss.unwrap_or(0);
     let us = p.us.unwrap_or(0);
     if let Some(pm) = p.pm {
+        if !(1..=12).contains(&hh) {
+            return Err(sql_err("22008", "hour is invalid for the 12-hour clock"));
+        }
         if pm && hh < 12 {
             hh += 12;
         } else if !pm && hh == 12 {
@@ -876,7 +911,11 @@ fn assemble_time(p: &DateParse) -> Result<i64> {
     if hh > 24 || mi > 59 || ss > 60 || us > 999_999 {
         return Err(sql_err("22008", "date/time field value out of range"));
     }
-    Ok(((hh * 60 + mi) * 60 + ss) * 1_000_000 + us)
+    let total = ((hh * 60 + mi) * 60 + ss) * 1_000_000 + us;
+    if total > DAY {
+        return Err(sql_err("22008", "date/time field value out of range"));
+    }
+    Ok(total)
 }
 
 pub fn to_date(input: &str, pattern: &str, year: i64) -> Result<i32> {
@@ -887,10 +926,13 @@ pub fn to_date(input: &str, pattern: &str, year: i64) -> Result<i32> {
 
 pub fn to_timestamp(input: &str, pattern: &str, year: i64) -> Result<i64> {
     let p = parse_fields(input, pattern, year)?;
-    let days = assemble_days(&p)?;
+    let days = i64::from(super::datetime::check_date(assemble_days(&p)?)?);
     let time = assemble_time(&p)?;
-    let local = days * DAY + time;
-    let utc = local - p.offset.unwrap_or(0);
+    let utc = days
+        .checked_mul(DAY)
+        .and_then(|d| d.checked_add(time))
+        .and_then(|l| l.checked_sub(p.offset.unwrap_or(0)))
+        .ok_or_else(|| sql_err("22008", "timestamp out of range"))?;
     super::datetime::check_timestamp(utc)
 }
 
@@ -913,17 +955,26 @@ fn piece(v: &Value) -> String {
     }
 }
 
+/// Limit długości wyniku `format()` (chroni przed OOM przy `%999999999s`).
+const MAX_FORMAT_LEN: usize = 16 * 1024 * 1024;
+
 pub fn format(fmt: &str, args: &[Value]) -> Result<String> {
     let mut out = String::new();
     let mut chars = fmt.chars().peekable();
     let mut next = 0usize;
     while let Some(c) = chars.next() {
         if c != '%' {
+            if out.len() + c.len_utf8() > MAX_FORMAT_LEN {
+                return Err(sql_err("54000", "format() output exceeds maximum length"));
+            }
             out.push(c);
             continue;
         }
         if chars.peek() == Some(&'%') {
             chars.next();
+            if out.len() + 1 > MAX_FORMAT_LEN {
+                return Err(sql_err("54000", "format() output exceeds maximum length"));
+            }
             out.push('%');
             continue;
         }
@@ -969,9 +1020,12 @@ pub fn format(fmt: &str, args: &[Value]) -> Result<String> {
             }
             _ => return Err(sql_err("22023", format!("unrecognized format() type specifier \"{conv}\""))),
         };
+        let pad = width.map_or(0, |w| w.saturating_sub(piece.chars().count()));
+        if out.len().saturating_add(piece.len()).saturating_add(pad) > MAX_FORMAT_LEN {
+            return Err(sql_err("54000", "format() output exceeds maximum length"));
+        }
         match width {
-            Some(w) => {
-                let pad = w.saturating_sub(piece.chars().count());
+            Some(_) => {
                 if left {
                     out.push_str(&piece);
                     out.extend(std::iter::repeat_n(' ', pad));

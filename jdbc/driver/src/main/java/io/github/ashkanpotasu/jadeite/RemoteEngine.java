@@ -45,6 +45,7 @@ final class RemoteEngine implements Engine {
      */
     RemoteEngine(String host, int port, String serverPassword, boolean tls, String trustStore, String trustStorePassword,
             int socketTimeout) throws SQLException {
+        int handshakeTimeout = socketTimeout > 0 ? socketTimeout : 10_000;
         try {
             if (tls) {
                 SSLSocket s = (SSLSocket) sslFactory(trustStore, trustStorePassword).createSocket();
@@ -52,13 +53,13 @@ final class RemoteEngine implements Engine {
                 SSLParameters p = s.getSSLParameters();
                 p.setEndpointIdentificationAlgorithm("HTTPS");
                 s.setSSLParameters(p);
-                s.connect(new InetSocketAddress(host, port), 10_000);
-                s.setSoTimeout(10_000); // tylko na czas handshake; potem długie zapytania bez limitu
+                s.connect(new InetSocketAddress(host, port), handshakeTimeout);
+                s.setSoTimeout(handshakeTimeout);
                 s.startHandshake();
             } else {
                 socket = new Socket();
-                socket.connect(new InetSocketAddress(host, port), 10_000);
-                socket.setSoTimeout(10_000);
+                socket.connect(new InetSocketAddress(host, port), handshakeTimeout);
+                socket.setSoTimeout(handshakeTimeout);
             }
             socket.setTcpNoDelay(true);
             socket.setKeepAlive(true); // martwy serwer bez FIN: wykrycie na poziomie TCP

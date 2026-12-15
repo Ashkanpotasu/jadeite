@@ -56,6 +56,7 @@ try (Connection c = DriverManager.getConnection("jdbc:jadeite:./data/app.jdt")) 
 | `compression` | LZ4 compression of large values | `true` |
 | `walArchive` | Directory of the WAL archive for point-in-time recovery | none |
 | `keepAlive` | Keep a named in-memory database until the process ends | `false` |
+| `socketTimeout` | TCP read timeout for server connections (`jdbc:jadeite:tcp://...`), in milliseconds (`0` = no limit; 0.5.0) | `0` |
 
 Connections to the same file in one process share one open database. Transactions behave as in PostgreSQL: READ
 COMMITTED by default, and a transaction that only reads never blocks writers.
@@ -121,7 +122,8 @@ Only the URL changes — Hibernate, Flyway, Liquibase and transactions work as e
 spring.datasource.url=jdbc:jadeite:tcp://localhost:9137/app.jdt
 ```
 
-- Paths are relative to `--dir` and cannot escape it; one server serves many databases.
+- Paths are relative to `--dir` and cannot escape it (including through symlinks); one server serves many databases.
+- `--max-connections` limits concurrent client connections (default 100; excess clients receive `53300`; 0.5.0). TCP keepalive is enabled on both sides, and clients can set `socketTimeout` in the URL.
 - `jdbc:jadeite:tcp://host:port/mem:name` is an in-memory database in the server process, shared by connections
   that use the same name.
 - Transactions, MVCC and streaming work as embedded; when a client disconnects, its open transaction is rolled back.
@@ -152,7 +154,8 @@ spring.datasource.url=jdbc:jadeite:tcp://localhost:9137/app.jdt;serverPassword=s
 ```
 
 The client verifies the certificate chain against the truststore (without `sslTrustStore`: the JVM's trusted CAs)
-and the hostname, so the certificate needs a SAN for the address. A wrong server password gives `28000`.
+and the hostname, so the certificate needs a SAN for the address. A wrong server password gives `28000` and triggers
+exponential backoff for subsequent attempts from the same address (0.5.0).
 `password` in the URL remains the database encryption password, separate from `serverPassword`.
 
 ## Rust

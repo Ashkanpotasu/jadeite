@@ -61,6 +61,9 @@ pub use numeric::Numeric;
 pub use bits::BitString;
 pub use settings::{SessionHandle, SettingsMark};
 pub use system::catalog_scope;
+pub fn parse_jsonpath(text: &str) -> Result<String> {
+    jsonpath::parse(text).map(|p| jsonpath::to_string(&p))
+}
 pub(crate) use settings::Settings;
 pub use tsearch::{TsQuery, TsVector};
 pub use vector::{HalfVec, SparseVec, Vector};

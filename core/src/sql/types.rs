@@ -658,6 +658,7 @@ impl Value {
             Value::Text(ref s) | Value::Char(ref s) if s.contains('\0') => {
                 Err(sql_err("22021", "invalid byte sequence for encoding \"UTF8\": 0x00"))
             }
+            Value::Jsonpath(ref s) => super::jsonpath::parse(s).map(drop),
             Value::Date(d) => datetime::check_date(d.into()).map(drop),
             Value::Time(t) if !(0..=DAY).contains(&t) => Err(sql_err("22008", "time out of range")),
             Value::Timestamp(t) | Value::Timestamptz(t) => datetime::check_timestamp(t).map(drop),
@@ -1168,7 +1169,6 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
         (Value::Array(a), t) if t.is_vector() => super::vecfn::array_to_vector(*a, t),
         (Value::Json(j), DataType::Jsonb) => Jsonb::parse(j.as_str()).map(Value::Jsonb),
         (Value::Jsonb(j), DataType::Json) => Ok(Value::Json(Json::from_stored(j.to_string()))),
-        (Value::Jsonpath(p), t) if t.is_string() => Ok(Value::Text(p.clone())),
         (Value::Jsonb(j), t) if t != DataType::Jsonb => {
             let root = j.root();
             match root.kind() {

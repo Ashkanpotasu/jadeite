@@ -13,14 +13,19 @@ Focus: server hardening, SQL gaps, performance (in that order).
 ### Added
 
 - **Server hardening.**
-    - Connection limit: `--max-connections` / `setMaxConnections` (default 100); excess clients get `53300`.
-    - Frames are read incrementally on both sides — a declared length no longer allocates memory before the bytes arrive.
+    - Connection limit: `--max-connections` / `setMaxConnections` (default 100); excess clients get `53300` asynchronously
+      without stalling the accept loop.
+    - Frames are read incrementally on both sides (with a 16 KiB pre-auth handshake frame cap and wall-clock deadline) —
+      a declared length no longer allocates memory before the bytes arrive, and wire/result-set decoders bounds-check
+      lengths before allocating.
+    - Per-connection handle and cursor ownership checks prevent one TCP client from using or closing another client's
+      database connections or cursors (`08003` / `24000`).
     - TCP keepalive on both sides; client `socketTimeout` URL key (milliseconds, 0 = no limit, as in pgjdbc;
-      expiry gives `08006` and closes the connection).
+      expiry gives `08006` and closes the connection; connect/TLS/protocol handshakes use a bounded timeout).
     - Failed server passwords delay subsequent handshakes from the same address (250 ms exponential backoff, 5 s cap,
-      reset on success or 60 s of quiet).
-    - Path confinement resolves the real path of the deepest existing ancestor, so a symlink inside the server
-      directory cannot point database, backup or WAL-archive paths outside it.
+      reset on success or 60 s of quiet, bounded table size).
+    - Path confinement resolves the real path of the deepest existing ancestor (including `-wal` sidecars), so a symlink
+      inside the server directory cannot point database, backup or WAL-archive paths outside it.
 - **`UPDATE ... FROM` and `DELETE ... USING`**, with PostgreSQL semantics: the target joins the sources, each target
   row changes at most once (with several matching rows the choice is arbitrary), `RETURNING` can read source columns,
   updatable views work, and a non-`LATERAL` reference to the target inside a source gives PostgreSQL's
@@ -52,8 +57,8 @@ Focus: server hardening, SQL gaps, performance (in that order).
   `[:alpha:]` classes, anchors, word boundaries (`\m`, `\M`, `\y`, `\Y`), escapes (`\d`, `\s`, `\w`, ...),
   backreferences `\1`–`\9`, lookahead `(?=...)`/`(?!...)`, embedded options `(?i)`, `(?n)`, `(?q)`, `(?x)`, `(?w)`
   and the `***:` literal prefix. Invalid patterns give `2201B`. Lookbehind `(?<=...)`/`(?<!...)` and `(?#comments)`
-  are supported (PostgreSQL 19). The matcher is backtracking (not an NFA like Spencer's), so pathological patterns
-  can be slow; results match.
+  are supported (PostgreSQL 19). The matcher is backtracking with step/recursion limits (`54000` on pathological
+  patterns); results match PostgreSQL.
 - **Regular expression functions**: `regexp_replace` (with `\1`–`\9`, `\&`, `\\` in the replacement and the `g`
   flag), `regexp_match`, `regexp_matches` and `regexp_split_to_table` (set-returning, in `FROM`, with
   `WITH ORDINALITY` and lateral references), `regexp_split_to_array`, plus the PostgreSQL 15 additions
@@ -70,8 +75,9 @@ Focus: server hardening, SQL gaps, performance (in that order).
   filters `? (...)`, variables `$name`, `last`, arithmetic, comparisons, `&&`/`||`/`!`, `exists(...)`,
   `is unknown`, `starts with`, `like_regex ... flag "i"` and the methods `.type()`, `.size()`, `.double()`,
   `.floor()`, `.ceiling()`, `.abs()`, `.boolean()`, `.string()`, `.number()`, `.keyvalue()`. Predicates use
-  PostgreSQL's existence semantics with three-valued logic; `@@`/`jsonb_path_match` expect a single boolean result
-  (`22038` otherwise, or NULL with `silent`). `!` and `is unknown` apply to a parenthesized predicate, as in
+  PostgreSQL's existence semantics with three-valued logic; `jsonb_path_match` expects a single boolean result
+  (`22038` otherwise, or `NULL` with `silent = true`), while `@@` always runs with `silent = true` as in PostgreSQL.
+  `!` and `is unknown` apply to a parenthesized predicate, as in
   PostgreSQL. `jsonpath` values are stored and printed in canonical form (member keys and variable names always
   double-quoted, filters as `?(...)`, arithmetic wrapped in parentheses). Syntax errors give `42601` (empty input
   `22P02`); a missing variable is a hard `42704` even in `silent` mode. The Rust↔Java protocol is version 13.

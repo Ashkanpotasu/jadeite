@@ -538,9 +538,137 @@ class ServerTest {
             assertEquals("08001", assertThrows(SQLException.class,
                     () -> open("arch3.jdt", ";walArchive=link/evil-arch")).getSQLState());
             assertFalse(Files.exists(outside.resolve("evil.jdt")));
+
+            // symlink na pliku pomocniczym -wal również nie może wskazywać poza katalog serwera
+            Path walLink = dir.resolve("wal-escape.jdt-wal");
+            Files.createSymbolicLink(walLink, outside.resolve("escaped-wal"));
+            try {
+                assertEquals("08001", assertThrows(SQLException.class, () -> open("wal-escape.jdt")).getSQLState());
+            } finally {
+                Files.deleteIfExists(walLink);
+            }
         } finally {
             Files.deleteIfExists(link);
             Files.deleteIfExists(outside);
         }
+    }
+
+    @Test
+    void emptyWalArchiveDoesNotArchiveIntoServerDir() throws SQLException {
+        try (Connection c = open("empty-arch.jdt", ";walArchive=")) {
+            c.createStatement().executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+            ((JadeiteConnection) c).checkpoint();
+        }
+        try (var stream = Files.list(dir)) {
+            assertTrue(stream.noneMatch(p -> p.getFileName().toString().endsWith(".wal")),
+                    "empty walArchive must not write archive segments into the server baseDir");
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Test
+    void crossConnectionHandleHijackRejected() throws Exception {
+        // otwieramy legalne połączenie + otwarty kursor, po czym surowy klient próbuje użyć ich uchwytów
+        try (Connection victim = open("hijack.jdt"); Statement s = victim.createStatement()) {
+            s.executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+            s.executeUpdate("INSERT INTO t VALUES (1), (2), (3)");
+            s.setFetchSize(1);
+            try (ResultSet rs = s.executeQuery("SELECT id FROM t ORDER BY id")) {
+                assertTrue(rs.next());
+                // surowy klient przechodzi handshake, otwiera własne połączenie (albo nawet bez otwarcia)
+                // i próbuje wykonać PING/CLOSE/FETCH na obcych uchwytach (z 1..16 lub uchwytem ofiary)
+                long victimHandle = ((JadeiteConnection) victim).handle();
+                try (Socket raw = new Socket()) {
+                    raw.connect(new InetSocketAddress("127.0.0.1", server.port()));
+                    raw.setSoTimeout(5_000);
+                    OutputStream out = raw.getOutputStream();
+                    InputStream in = raw.getInputStream();
+                    // handshake: [type=HANDSHAKE][protocol][password=""]
+                    sendRawFrame(out, new Wire.Writer().u8(Engine.HANDSHAKE).u32(Engine.PROTOCOL).str("").toArray());
+                    Wire.Reader ok = new Wire.Reader(readRawFrame(in));
+                    assertEquals(0, ok.readByte());
+                    // CLOSE na uchwycie ofiary (bez własnego OPEN) → 08003
+                    sendRawFrame(out, new Wire.Writer().u8(Engine.CLOSE).u64(victimHandle).toArray());
+                    assertEquals("08003", readErrorState(in));
+                    // FETCH na nieposiadanym uchwycie kursora → 24000
+                    sendRawFrame(out, new Wire.Writer().u8(Engine.FETCH).u64(1L).u32(1).toArray());
+                    assertEquals("24000", readErrorState(in));
+                }
+                // połączenie i kursor ofiary nadal działają bez przeszkód
+                assertTrue(rs.next());
+                assertEquals(2, rs.getInt(1));
+            }
+        }
+    }
+
+    @Test
+    void stalledExcessConnectionDoesNotBlockAcceptLoop() throws Exception {
+        server.setMaxConnections(1);
+        Connection first = open("stall.jdt");
+        try (Socket silent = new Socket()) {
+            // nadmiarowe połączenie nie wysyła ani bajtu – serwer obsługuje odmowę poza acceptThread
+            silent.connect(new InetSocketAddress("127.0.0.1", server.port()));
+            Thread.sleep(100);
+            first.close();
+            // kolejny klient powinien się połączyć szybko, mimo że silent jeszcze wisi w RejectTask (2 s timeout)
+            long start = System.nanoTime();
+            SQLException last = null;
+            long deadline = System.currentTimeMillis() + 1_500;
+            while (System.currentTimeMillis() < deadline) {
+                try (Connection c = open("stall.jdt")) {
+                    assertFalse(c.isClosed());
+                    last = null;
+                    break;
+                } catch (SQLException e) {
+                    last = e;
+                    Thread.sleep(30);
+                }
+            }
+            long ms = (System.nanoTime() - start) / 1_000_000;
+            assertNull(last, "acceptLoop was blocked by stalled excess connection: " + last);
+            assertTrue(ms < 1_500, "took too long to accept after freeing slot: " + ms + " ms");
+        }
+    }
+
+    @Test
+    void malformedHugeLengthInFrameRejectedWithoutOom() throws Exception {
+        try (Socket raw = new Socket()) {
+            raw.connect(new InetSocketAddress("127.0.0.1", server.port()));
+            raw.setSoTimeout(5_000);
+            OutputStream out = raw.getOutputStream();
+            InputStream in = raw.getInputStream();
+            sendRawFrame(out, new Wire.Writer().u8(Engine.HANDSHAKE).u32(Engine.PROTOCOL).str("").toArray());
+            assertEquals(0, new Wire.Reader(readRawFrame(in)).readByte());
+            // 9-bajtowa ramka OPEN z zadeklarowaną długością stringa = Integer.MAX_VALUE
+            sendRawFrame(out, new Wire.Writer().u8(Engine.OPEN).u32(Integer.MAX_VALUE).u32(0).toArray());
+            assertEquals("08P01", readErrorState(in));
+        }
+        // serwer nadal działa
+        try (Connection c = open("after-bad-len.jdt")) {
+            c.createStatement().executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+        }
+    }
+
+    private static void sendRawFrame(OutputStream out, byte[] body) throws IOException {
+        int len = body.length;
+        out.write(new byte[] {(byte) len, (byte) (len >>> 8), (byte) (len >>> 16), (byte) (len >>> 24)});
+        out.write(body);
+        out.flush();
+    }
+
+    private static byte[] readRawFrame(InputStream in) throws IOException {
+        byte[] head = in.readNBytes(4);
+        assertEquals(4, head.length);
+        int len = (head[0] & 0xff) | (head[1] & 0xff) << 8 | (head[2] & 0xff) << 16 | (head[3] & 0xff) << 24;
+        byte[] body = in.readNBytes(len);
+        assertEquals(len, body.length);
+        return body;
+    }
+
+    private static String readErrorState(InputStream in) throws IOException {
+        byte[] body = readRawFrame(in);
+        assertEquals(1, body[0] & 0xff);
+        return new String(body, 1, 5, java.nio.charset.StandardCharsets.US_ASCII);
     }
 }

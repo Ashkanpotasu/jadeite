@@ -77,7 +77,7 @@ PostgreSQL functions with PostgreSQL result types and error codes:
   backreferences, lookahead and lookbehind, word boundaries, `(?#comments)`, embedded options
   `(?i)`/`(?n)`/`(?q)`/`(?x)`/`(?w)` and function flags `i`/`g`/`c`/`n`/`x`/`w`/`q` (PostgreSQL 19 semantics).
 - **Set-returning functions in `FROM`:** `generate_series`, `generate_subscripts`, `unnest`, `jsonb_array_elements`, `jsonb_each`,
-  `jsonb_object_keys`, `jsonb_path_query`. They support `WITH ORDINALITY` and are implicitly lateral.
+  `jsonb_object_keys`, `jsonb_path_query`, `regexp_matches`, `regexp_split_to_table`. They support `WITH ORDINALITY` and are implicitly lateral.
 
 ## JSON
 
@@ -160,13 +160,16 @@ SELECT id FROM item ORDER BY embedding <=> '[1,0.5,0.05]' LIMIT 5;
 ## Server mode <small>0.4.0</small>
 
 Like H2: a server started from the driver JAR (`JadeiteServer` with `main()`; flags `--dir`, `--port`, `--password`,
-`--bind`, `--tls-keystore`, `--tls-password`), and the application only changes its URL to
+`--bind`, `--tls-keystore`, `--tls-password`, `--max-connections`), and the application only changes its URL to
 `jdbc:jadeite:tcp://host:port/path`.
 
 - Jadeite's own protocol over TCP (the embedded FFI format framed), not PostgreSQL's.
-- One server, many databases; paths confined to the server directory; `mem:` databases in the server process.
-- Password authentication (constant-time comparison) and TLS with certificate and hostname verification;
-  loopback by default, other interfaces require both.
+- One server, many databases; paths (including backups and WAL archives, with symlink checks) confined to the server
+  directory; `mem:` databases in the server process.
+- Password authentication (constant-time comparison with failed-password backoff) and TLS with certificate and hostname
+  verification; loopback by default, other interfaces require both.
+- Connection limit (`--max-connections`, default 100), incremental frame reading, TCP keepalive, and client
+  `socketTimeout` (0.5.0).
 - Everything works as embedded: transactions, MVCC, savepoints, streaming, arrays, Hibernate/Flyway/Liquibase,
   `backupTo`, `checkpoint`, `changePassword`, `lastCommit`. A disconnected client's transaction is rolled back.
 
@@ -177,15 +180,15 @@ comparisons with other databases have not been measured yet.
 
 | Operation | Throughput |
 |---|---|
-| SQL `INSERT`, one transaction | ~1,240,000 rows/s |
-| SQL `SELECT` by primary key | ~1,050,000 /s |
-| SQL `SELECT` by `UNIQUE` column | ~910,000 /s |
-| SQL `UPDATE` by primary key, one transaction | ~480,000 /s |
-| SQL `JOIN` 1M × 1M on the primary key | ~1,070,000 rows/s |
-| SQL `GROUP BY`, 100 groups | ~4,500,000 rows/s |
+| SQL `INSERT`, one transaction | ~1,680,000 rows/s |
+| SQL `SELECT` by primary key | ~1,170,000 /s |
+| SQL `SELECT` by `UNIQUE` column | ~940,000 /s |
+| SQL `UPDATE` by primary key, one transaction | ~535,000 /s |
+| SQL `JOIN` 1M × 1M on the primary key | ~1,250,000 rows/s |
+| SQL `GROUP BY`, 100 groups | ~7,170,000 rows/s |
 | JDBC (Java 25): `INSERT` in one transaction / `SELECT` by primary key | ~980,000 / ~740,000 /s |
 | Autocommit `INSERT`: in memory / file `normal` / file `full` | ~510,000 / ~59,000 / ~260 /s |
-| Key–value `get`, 1 / 8 threads | ~1,350,000 / ~2,800,000 /s |
+| Key–value `get`, 1 / 8 threads | ~1,410,000 / ~3,660,000 /s |
 | HNSW search, 100k × `vector(128)`, `ef_search` 40 | ~4,700 queries/s |
 
 With `sync=full`, every commit waits for a real fsync. On macOS that limits a single thread to about 250 commits

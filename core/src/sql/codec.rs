@@ -102,9 +102,13 @@ pub fn push_key(out: &mut Vec<u8>, v: &Value) {
         Value::SparseVec(v) => v.push_key(out),
         Value::Bit(b) => b.push_key(out),
         Value::Array(a) => a.push_key(out),
-        // `json` nie ma równości – binder nie dopuści go do kluczy; tu tylko bez paniki
+        // `json` i `jsonpath` nie mają równości – binder nie dopuści ich do kluczy; tu tylko bez paniki
         Value::Json(j) => {
             out.extend(j.as_str().bytes().filter(|&b| b != 0));
+            out.push(0);
+        }
+        Value::Jsonpath(p) => {
+            out.extend(p.bytes().filter(|&b| b != 0));
             out.push(0);
         }
         v => out.extend((integer(v) as u64 ^ SIGN).to_be_bytes()),
@@ -550,7 +554,7 @@ impl<'a> Reader<'a> {
                 self.bytes(4)?;
                 Ok(Value::Null)
             }
-            DataType::Json => Err(corrupt()),
+            DataType::Json | DataType::Jsonpath => Err(corrupt()),
             t if !t.is_string() && t != DataType::Bytea => {
                 from_integer((u64::from_be_bytes(self.array()?) ^ SIGN) as i64, t)
             }

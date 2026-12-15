@@ -1467,6 +1467,21 @@ class DriverTest {
                 assertTrue(names.contains("_tsvector"));
                 assertTrue(names.contains("_bit"));
             }
+
+            // tablica jsonpath[] kanonizuje poprawne ścieżki i odrzuca błędne na warstwie FFI
+            java.sql.Array jpOk = c.createArrayOf("jsonpath", new Object[] {"$.a", "strict $.b"});
+            try (PreparedStatement p = c.prepareStatement("SELECT ?::jsonpath[]")) {
+                p.setArray(1, jpOk);
+                try (ResultSet rs = p.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertArrayEquals(new String[] {"$.\"a\"", "strict $.\"b\""}, (String[]) rs.getArray(1).getArray());
+                }
+            }
+            java.sql.Array jpBad = c.createArrayOf("jsonpath", new Object[] {"$.a =="});
+            try (PreparedStatement p = c.prepareStatement("SELECT ?::jsonpath[]")) {
+                p.setArray(1, jpBad);
+                assertEquals("42601", assertThrows(SQLException.class, p::executeQuery).getSQLState());
+            }
         }
     }
 }

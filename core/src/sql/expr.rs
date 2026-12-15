@@ -986,8 +986,11 @@ impl<'a> Binder<'a> {
                 };
                 (if name == "sum" { AggKind::Sum(t) } else { AggKind::Avg(t) }, t)
             }
-            // BOOLEAN nie ma min/max także w PostgreSQL (są bool_and i bool_or)
-            "min" | "max" if !matches!(ty, DataType::Boolean | DataType::Uuid | DataType::Bytea | DataType::Json | DataType::Jsonb) => {
+            // BOOLEAN/JSON/JSONPATH/itd. nie mają min/max (jak w PostgreSQL – wymagany porządek)
+            "min" | "max"
+                if !matches!(ty, DataType::Boolean | DataType::Uuid | DataType::Bytea | DataType::Json | DataType::Jsonb)
+                    && ty.require(true).is_ok() =>
+            {
                 let t = match ty {
                     DataType::Char(_) => DataType::Char(None),
                     t if t.is_string() => DataType::Text,

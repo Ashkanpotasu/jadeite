@@ -379,7 +379,11 @@ impl<'a> WalReader<'a> {
             }
             let len = (end - off) as usize;
             self.buf.resize(len, 0);
-            self.wal.read_at(&mut self.buf, off)?;
+            if let Err(e) = self.wal.read_at(&mut self.buf, off) {
+                self.buf.clear();
+                self.win_start = 0;
+                return Err(e.into());
+            }
             self.win_start = off;
         }
         let at = (off - self.win_start) as usize;
@@ -1048,10 +1052,8 @@ impl Pager {
             st.frames_at_checkpoint = st.wal.committed_frames();
         }
         // Po przycięciu `versions` żaden czytelnik nie szuka już `(id, lsn)` – zwalniamy stare sloty cache.
-        for (id, lsn, cached) in promoted {
-            if cached.is_some() {
-                self.cache.remove((id, lsn));
-            }
+        for (id, lsn, _) in promoted {
+            self.cache.remove((id, lsn));
         }
         Ok(archive_error)
     }

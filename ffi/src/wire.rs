@@ -390,7 +390,7 @@ impl<'a> In<'a> {
             23 => Value::SparseVec(SparseVec::parse(self.str()?, None)?),
             24 => Value::Bit(BitString::parse(self.str()?)?),
             25 => self.read_array()?,
-            26 => Value::Jsonpath(self.str()?.to_string()),
+            26 => Value::Jsonpath(jadeite::parse_jsonpath(self.str()?)?),
             t => return Err(protocol(&format!("unknown value type {t}"))),
         })
     }
@@ -667,5 +667,22 @@ mod tests {
         huge_upper.u32(10);
         huge_upper.i32(i32::MAX);
         assert_eq!(In::new(&huge_upper.0).values().unwrap_err().sqlstate(), "08P01");
+    }
+
+    #[test]
+    fn jsonpath_wire_decode_and_validation() {
+        let mut ok = Out::default();
+        ok.u32(1);
+        ok.u8(26);
+        ok.str("$.a");
+        assert_eq!(In::new(&ok.0).values().unwrap(), vec![Value::Jsonpath("$.\"a\"".into())]);
+
+        for (raw, want) in [("$.", "42601"), ("", "22P02"), (r#""\u0000""#, "22P05")] {
+            let mut bad = Out::default();
+            bad.u32(1);
+            bad.u8(26);
+            bad.str(raw);
+            assert_eq!(In::new(&bad.0).values().unwrap_err().sqlstate(), want, "{raw}");
+        }
     }
 }

@@ -6339,7 +6339,6 @@ fn jsonpath() {
         (r#"SELECT '{}'::jsonb @@ '$.a =='"#, "42601"),
         (r#"SELECT jsonb_path_exists('{}', '$.a', '[]')"#, "22023"),
         (r#"SELECT * FROM jsonb_path_query('{"a": 1}', '$.a / 0')"#, "22012"),
-        (r#"SELECT '{}'::jsonb @@ '$.a[*]'"#, "22038"),
         (r#"SELECT jsonb_path_match('{}', '$.a[*]')"#, "22038"),
         (r#"SELECT jsonb_path_query_array('{}', 'strict $.a')"#, "2203A"),
         (r#"SELECT jsonb_path_query_array('{"a": [1,2,3]}', 'strict $.a[5]')"#, "22033"),
@@ -6411,4 +6410,195 @@ fn write_format21_fixture() {
     db.check_integrity().unwrap();
     db.close().unwrap();
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+}
+
+/// Testy regresji dla błędów wykrytych w audycie przed wydaniem 0.5.0.
+#[test]
+fn audit_050_fixes() {
+    let mut db = TempDb::new();
+
+    // 1. UPDATE ... FROM ... RETURNING, przypisanie tablicowe i widoki w UPDATE ... FROM / DELETE ... USING
+    for sql in [
+        "CREATE TABLE ut (id INT PRIMARY KEY, v INT, a INT[])",
+        "CREATE TABLE us (id INT PRIMARY KEY, dv INT, a INT[])",
+        "INSERT INTO ut VALUES (1, 10, ARRAY[1, 2]), (2, 20, ARRAY[3, 4])",
+        "INSERT INTO us VALUES (1, 5, ARRAY[9]), (2, 7, ARRAY[8])",
+        "CREATE VIEW uv AS SELECT id, v, v + 100 AS v100, v AS v_dup FROM ut",
+    ] {
+        db.execute(sql, &[]).unwrap();
+    }
+    check(&db, &[
+        (
+            "UPDATE ut SET v = ut.v + us.dv FROM us WHERE ut.id = us.id RETURNING ut.id, ut.v, us.dv",
+            "1|15|5; 2|27|7",
+        ),
+        (
+            "UPDATE ut SET a[1] = us.dv FROM us WHERE ut.id = us.id RETURNING ut.id, ut.a",
+            "1|{5,2}; 2|{7,4}",
+        ),
+        (
+            "UPDATE uv SET v = uv.v + us.dv FROM us WHERE uv.id = us.id AND uv.v100 = 115 RETURNING uv.id, uv.v, uv.v_dup, uv.v100, us.dv",
+            "1|20|20|120|5",
+        ),
+        (
+            "DELETE FROM uv USING us WHERE uv.id = us.id AND uv.v100 = 127 RETURNING uv.id, uv.v_dup, us.dv",
+            "2|27|7",
+        ),
+        ("SELECT id, v FROM ut ORDER BY id", "1|20"),
+    ]);
+
+    // 2. ALTER TABLE DROP COLUMN przy kolumnach INCLUDE indeksu
+    for sql in [
+        "CREATE TABLE inc_t (id INT PRIMARY KEY, k INT, drop_me INT, extra INT, keep_me INT)",
+        "INSERT INTO inc_t VALUES (1, 10, 1, 2, 3), (2, 20, 4, 5, 6)",
+        "CREATE INDEX inc_t_k ON inc_t (k) INCLUDE (extra, keep_me)",
+        "ALTER TABLE inc_t DROP COLUMN drop_me",
+        "ALTER TABLE inc_t DROP COLUMN extra",
+        "INSERT INTO inc_t VALUES (3, 30, 9)",
+    ] {
+        db.execute(sql, &[]).unwrap();
+    }
+    check(&db, &[
+        ("SELECT id, k, keep_me FROM inc_t WHERE k >= 10 ORDER BY k", "1|10|3; 2|20|6; 3|30|9"),
+    ]);
+
+    // 3. LATERAL: zagnieżdżony, CTE, RIGHT/FULL JOIN bez referencji, FOR UPDATE, rekurencja, zmienność
+    for sql in [
+        "CREATE TABLE lt (id INT PRIMARY KEY, n INT)",
+        "INSERT INTO lt VALUES (1, 10), (2, 20)",
+    ] {
+        db.execute(sql, &[]).unwrap();
+    }
+    check(&db, &[
+        (
+            "SELECT lt.id, x.v FROM lt, LATERAL (SELECT lt.n + y.k AS v FROM (SELECT 3 AS a) z, LATERAL (SELECT z.a * 2 AS k) y) x ORDER BY lt.id",
+            "1|16; 2|26",
+        ),
+        (
+            "SELECT lt.id, x.v FROM lt, LATERAL (WITH c AS (SELECT 100 AS base) SELECT lt.n + c.base AS v FROM c) x ORDER BY lt.id",
+            "1|110; 2|120",
+        ),
+        (
+            "SELECT lt.id, x.k FROM lt RIGHT JOIN LATERAL (SELECT 1 AS k UNION ALL SELECT 3 AS k) x ON lt.id = x.k ORDER BY x.k",
+            "1|1; NULL|3",
+        ),
+        (
+            "SELECT lt.id, x.k FROM lt FULL JOIN LATERAL (SELECT 1 AS k UNION ALL SELECT 3 AS k) x ON lt.id = x.k ORDER BY COALESCE(lt.id, x.k)",
+            "1|1; 2|NULL; NULL|3",
+        ),
+        (
+            "SELECT lt.id, x.v, lt2.n FROM (lt CROSS JOIN LATERAL (SELECT lt.n AS v) x) JOIN lt lt2 ON lt2.id = lt.id ORDER BY lt.id",
+            "1|10|10; 2|20|20",
+        ),
+        (
+            "SELECT count(*) FROM (SELECT x.r FROM lt, LATERAL (SELECT random() AS r) x) q",
+            "2",
+        ),
+    ]);
+    for (sql, want) in [
+        ("SELECT lt.id, x.v FROM lt, LATERAL (SELECT lt.n + y.k AS v FROM LATERAL (SELECT lt.id * 2 AS k) y) x", "0A000"),
+        ("SELECT * FROM lt, (LATERAL (SELECT lt.n AS v) x JOIN lt lt2 ON lt2.id = x.v)", "0A000"),
+        ("SELECT lt.id FROM lt LEFT JOIN LATERAL (SELECT lt.n AS v) x ON true FOR UPDATE", "0A000"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    let rec_lat = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT x.m FROM (SELECT 1 AS a) t LEFT JOIN LATERAL (SELECT r.n + t.a AS m FROM r WHERE r.n < 3) x ON true) SELECT * FROM r";
+    assert_eq!(db.query(rec_lat, &[]).err().map(|e| e.sqlstate().to_string()).as_deref(), Some("42P19"), "{rec_lat}");
+
+    // 4. format / to_char / to_date / to_timestamp
+    check(&db, &[
+        ("SELECT to_char(-5, 'RN')", "###############"),
+        ("SELECT to_char(9.999, '9.99EEEE')", " 1.00e+01"),
+        ("SELECT to_char(0.5, 'V99')", " 50"),
+    ]);
+    for (sql, want) in [
+        ("SELECT format('%999999999s', 'a')", "54000"),
+        ("SELECT to_timestamp('9999,999', 'Y,YYY')", "22008"),
+        ("SELECT to_date('2024-400', 'YYYY-DDD')", "22008"),
+        ("SELECT to_date('2024-00', 'IYYY-IW')", "22008"),
+        ("SELECT to_date('2024-08', 'IYYY-ID')", "22008"),
+        ("SELECT to_timestamp('2024-01-01 13:00 AM', 'YYYY-MM-DD HH12:MI AM')", "22008"),
+        ("SELECT to_timestamp('2024-01-01 24:59:60', 'YYYY-MM-DD HH24:MI:SS')", "22008"),
+        ("SELECT to_timestamp('2024-01-01 12:00 +16:00', 'YYYY-MM-DD HH24:MI OF')", "22008"),
+        ("SELECT to_date('2024-J-01', 'YYYY-MON-DD')", "22007"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+
+    // 5. Silnik regex, substring, SIMILAR TO
+    let deep_parens = format!("SELECT 'a' ~ '{}a{}'", "(".repeat(200), ")".repeat(200));
+    check(&db, &[
+        ("SELECT repeat('a', 50000) ~ 'a+'", "true"),
+        ("SELECT regexp_replace('a', 'a', '\\99999999999999999999')", "9999999999999999999"),
+        ("SELECT (E'\\n' ~ '(?n)[^a]')", "false"),
+        ("SELECT (E'\\n' ~ '(?n)\\s')", "true"),
+        ("SELECT '' ~ '(a*)+'", "true"),
+        ("SELECT regexp_match('', '(a*)?')", "{\"\"}".trim()),
+        ("SELECT 'a*' ~ '(?q)a*'", "true"),
+        ("SELECT 'a)' ~ '(?q)a)'", "true"),
+        ("SELECT 'a.b' ~ '***=a.b'", "true"),
+        ("SELECT 'axb' ~ '***=a.b'", "false"),
+        ("SELECT substring('abcdef', NULL::int, 2)", "NULL"),
+        ("SELECT regexp_match('ab', '(?=(a))ab')", "{a}"),
+        ("SELECT regexp_match('xb', '(?:(?<=(a))|(?<=(x)))b')", "{NULL,x}"),
+        ("SELECT '5' SIMILAR TO '[[:digit:]%]'", "true"),
+        ("SELECT '%' SIMILAR TO '[[:digit:]%]'", "true"),
+        ("SELECT 'a' SIMILAR TO '[[:digit:]%]'", "false"),
+        ("SELECT substring(E'\\\\' FROM E'[\\\\]' FOR '#')", "\\"),
+        ("SELECT '_' ~* '[A-z]'", "true"),
+        ("SELECT regexp_count('abc', '$', 100)", "0"),
+        ("SELECT 'a' ~ '(a\\1)'", "false"),
+    ]);
+    for (sql, want) in [
+        (deep_parens.as_str(), "2201B"),
+        ("SELECT repeat('a', 30) ~ '(a+)+b'", "54000"),
+        ("SELECT 'a' ~ 'a{1,99999999999}'", "2201B"),
+        ("SELECT regexp_match('a', 'a', 'g')", "22023"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+
+    // 6. jsonpath i integracja typów
+    let deep_jp = format!("SELECT '{}'::jsonpath", "(".repeat(300) + "1" + &")".repeat(300));
+    let long_chain = format!("SELECT '${}'::jsonpath", ".a".repeat(300));
+    check(&db, &[
+        (r#"SELECT jsonb_path_query_first('{"s": "😀"}', '$.s == "\uD83D\uDE00"')"#, "true"),
+        (r#"SELECT jsonb_path_query_first('{"s": "😀"}', '$.s == "\u{1F600}"')"#, "true"),
+        (r#"SELECT ('(!($.a > 1)) == true'::jsonpath)::text::jsonpath"#, "((!($.\"a\" > 1)) == true)"),
+        (r#"SELECT ('("a" like_regex "a") == true'::jsonpath)::text::jsonpath"#, "((\"a\" like_regex \"a\") == true)"),
+        (r#"SELECT '{}'::jsonb @@ '$.a'"#, "NULL"),
+        (r#"SELECT jsonb_path_query_first('{"a": 3}', '$.* * 2')"#, "6"),
+        (r#"SELECT jsonb_path_query_array('[{"a": [10, 20], "i": 1}, {"a": [10, 30], "i": 1}]', '$[*] ? (@.a[@.i] == 20)')"#, r#"[{"a": [10, 20], "i": 1}]"#),
+        (r#"SELECT jsonb_path_query_first('{"a": null}', '$.a <= null')"#, "null"),
+        (r#"SELECT '{"a": null}'::jsonb @@ '$.a <= null'"#, "NULL"),
+        (r#"SELECT jsonb_path_query_array('{"a": [1.5, 2.7]}', '$.a.floor()')"#, "[1, 2]"),
+        (r#"SELECT jsonb_path_query_array('[{"a": 1}, {"b": 2}]', '$.keyvalue()')"#, r#"[{"id": 0, "key": "a", "value": 1}, {"id": 1, "key": "b", "value": 2}]"#),
+        (r#"SELECT jsonb_path_query_first('{"a": 1}', '$.a <> 2')"#, "true"),
+        (r#"SELECT jsonb_path_exists('"abc"', '$ ? (@ like_regex "a" flag "")')"#, "true"),
+    ]);
+    for (sql, want) in [
+        (r#"SELECT '"\u0000"'::jsonpath"#, "22P05"),
+        (deep_jp.as_str(), "54001"),
+        (long_chain.as_str(), "54001"),
+        (r#"SELECT '{}'::jsonb @? '$ ? (@ == $missing)'"#, "42704"),
+        (r#"SELECT '{}'::jsonb @@ '$ ? (@ == $missing)'"#, "42704"),
+        (r#"SELECT '{}'::jsonb @? '$ ? (exists($missing))'"#, "42704"),
+        (r#"SELECT '"a"'::jsonb @? '$ ? (@ like_regex "[")'"#, "2201B"),
+        (r#"SELECT min('$.a'::jsonpath)"#, "42883"),
+        (r#"SELECT max(ARRAY['{}'::json])"#, "42883"),
+        (r#"SELECT min(ARRAY['$.a'::jsonpath])"#, "42883"),
+        (r#"SELECT jsonb_path_exists('{}', '$.')"#, "42601"),
+        (r#"SELECT jsonb_path_query_first('"x"', '$.floor()')"#, "22023"),
+        (r#"SELECT jsonb_path_query_first('null', '$.string()')"#, "22023"),
+        (r#"SELECT jsonb_path_query_first('[1]', 'strict $.string()')"#, "22023"),
+        (r#"SELECT jsonb_path_query_first('{"a":1}', '$.string()')"#, "22023"),
+        (r#"SELECT jsonb_path_query_first('"1e400"', '$.double()')"#, "22003"),
+        (r#"SELECT '$.size(1)'::jsonpath"#, "42601"),
+        (r#"SELECT '$."size"()'::jsonpath"#, "42601"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+
+    db.reopen();
+    db.check_integrity().unwrap();
 }

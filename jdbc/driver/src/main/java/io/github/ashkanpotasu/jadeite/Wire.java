@@ -321,14 +321,25 @@ final class Wire {
             return b.getLong();
         }
 
+        int remaining() {
+            return b.remaining();
+        }
+
         byte[] readBytes() {
-            byte[] out = new byte[b.getInt()];
+            int n = b.getInt();
+            if (n < 0 || n > b.remaining()) {
+                throw new java.nio.BufferUnderflowException();
+            }
+            byte[] out = new byte[n];
             b.get(out);
             return out;
         }
 
         String readString() {
             int n = b.getInt();
+            if (n < 0 || n > b.remaining()) {
+                throw new java.nio.BufferUnderflowException();
+            }
             String s = new String(b.array(), b.position(), n, StandardCharsets.UTF_8);
             b.position(b.position() + n);
             return s;
@@ -406,13 +417,22 @@ final class Wire {
         private JadeiteArray readArray() {
             int elemKind = readByte();
             int ndims = readByte();
+            if (ndims > 6) {
+                throw new IllegalArgumentException("too many array dimensions: " + ndims);
+            }
             int[] dims = new int[ndims];
             int[] lowers = new int[ndims];
             int total = ndims == 0 ? 0 : 1;
             for (int d = 0; d < ndims; d++) {
                 dims[d] = b.getInt();
                 lowers[d] = b.getInt();
-                total *= dims[d];
+                if (dims[d] <= 0) {
+                    throw new IllegalArgumentException("invalid array dimension: " + dims[d]);
+                }
+                total = Math.multiplyExact(total, dims[d]);
+            }
+            if (total > b.remaining()) {
+                throw new java.nio.BufferUnderflowException();
             }
             Object[] items = new Object[total];
             for (int i = 0; i < total; i++) {

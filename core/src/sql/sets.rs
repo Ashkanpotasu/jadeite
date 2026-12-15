@@ -171,7 +171,7 @@ fn misplaced(n: &Node, id: usize, bad: bool) -> bool {
     let plan = |p: &SelectPlan, bad| p.from.as_ref().is_some_and(|n| misplaced(n, id, bad));
     match &n.kind {
         NodeKind::Working(w) => *w == id && bad,
-        NodeKind::Select(p) => plan(p, bad),
+        NodeKind::Select(p) | NodeKind::LateralSelect(p) => plan(p, bad),
         NodeKind::Set(s) => s.inputs.iter().any(|i| plan(&i.0, bad || s.kind != SetKind::Union)),
         NodeKind::Join(j) => {
             misplaced(&j.left, id, bad || matches!(j.kind, JoinKind::Right | JoinKind::Full))
@@ -187,7 +187,7 @@ fn aggregated(p: &SelectPlan, id: usize) -> bool {
     fn node(n: &Node, id: usize) -> (bool, bool) {
         match &n.kind {
             NodeKind::Working(w) => (*w == id, false),
-            NodeKind::Select(p) => (false, aggregated(p, id)),
+            NodeKind::Select(p) | NodeKind::LateralSelect(p) => (false, aggregated(p, id)),
             NodeKind::Set(s) => (false, s.inputs.iter().any(|i| aggregated(&i.0, id))),
             NodeKind::Join(j) => {
                 let (l, r) = (node(&j.left, id), node(&j.right, id));

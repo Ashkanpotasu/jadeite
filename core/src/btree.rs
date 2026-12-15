@@ -738,6 +738,7 @@ impl<P: PageRead> BTree<P> {
 
     /// Odczytuje wartość dla `key` i przekazuje ją do `f`. Dla wartości mieszczącej się na stronie
     /// liścia (bez kompresji i łańcucha przepełnienia) `f` dostaje wycinek wprost ze strony.
+    /// Uwaga: `f` działa pod blokadą odczytu shardu cache, więc nie może dotykać `Pager`/`Db`.
     pub fn get_with<R>(&mut self, key: &[u8], f: impl FnOnce(&[u8]) -> Result<R>) -> Result<Option<R>> {
         enum Step<R> {
             Next(PageId),
@@ -1459,10 +1460,13 @@ impl Scan {
             }
             self.stack.pop();
         };
-        for _ in 0..=MAX_DEPTH {
+        while self.stack.len() <= MAX_DEPTH {
             let buf = source.read(id)?;
             match buf[OFF_TYPE] {
                 t if t == PageType::Internal as u8 => {
+                    if self.stack.len() >= MAX_DEPTH {
+                        return Err(Error::Corruption("tree too deep (cycle?)".into()));
+                    }
                     let l = Layout::read(buf, id, INT_HDR)?;
                     let idx = if self.reverse { l.n } else { 0 };
                     let child = int_child_at(buf, id, &l, idx)?;
@@ -1758,5 +1762,43 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    }
+
+    /// Cykliczny węzeł wewnętrzny w uszkodzonym B+drzewie (dziecko wskazuje z powrotem na korzeń)
+    /// musi w `Scan::next_leaf` zwrócić `Error::Corruption`, a nie zapętlić się do OOM.
+    #[test]
+    fn cyclic_tree_scan_returns_corruption_instead_of_looping() {
+        struct MemPages {
+            header: crate::pager::Header,
+            pages: Vec<PageBuf>,
+        }
+        impl PageRead for MemPages {
+            fn read(&mut self, id: PageId) -> Result<&PageBuf> {
+                self.pages.get(id as usize).ok_or_else(|| corrupt(id, "out of range"))
+            }
+            fn read_uncached(&mut self, id: PageId, dst: &mut PageBuf) -> Result<()> {
+                *dst = *self.read(id)?;
+                Ok(())
+            }
+            fn header(&self) -> &crate::pager::Header {
+                &self.header
+            }
+        }
+        let mut header = crate::pager::Header::new();
+        header.page_count = 3;
+        header.root = 1;
+        let mut p1 = [0u8; PAGE_SIZE];
+        let mut p2 = [0u8; PAGE_SIZE];
+        // Strona 1 (Internal): child[0] = pusty liść 2, child[1] = 1 (cykl na siebie)
+        Node::Internal { keys: vec![b"m".to_vec()], children: vec![2, 1] }.encode(&mut p1);
+        Node::empty_leaf().encode(&mut p2);
+        let mut src = MemPages { header, pages: vec![[0u8; PAGE_SIZE], p1, p2] };
+        let mut fwd = Scan::new(Root::Kv, Bound::Unbounded, Bound::Unbounded);
+        assert!(matches!(fwd.next(&mut src), Some(Err(Error::Corruption(_)))));
+
+        // Lustrzany cykl dla skanu wstecz: child[0] = 1, child[1] = 2
+        Node::Internal { keys: vec![b"m".to_vec()], children: vec![1, 2] }.encode(&mut src.pages[1]);
+        let mut rev = Scan::new(Root::Kv, Bound::Unbounded, Bound::Unbounded).reversed();
+        assert!(matches!(rev.next(&mut src), Some(Err(Error::Corruption(_)))));
     }
 }
