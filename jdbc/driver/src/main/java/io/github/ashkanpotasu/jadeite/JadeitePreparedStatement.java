@@ -142,17 +142,23 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
     @Override
     public ResultSetMetaData getMetaData() throws SQLException {
         checkOpen();
-        return null; // opis kolumn znamy dopiero po wykonaniu (JDBC dopuszcza null)
+        Wire.Column[] columns = describe().columns();
+        return columns == null ? null : new JadeiteResultSetMetaData(columns);
     }
 
     @Override
     public ParameterMetaData getParameterMetaData() throws SQLException {
         checkOpen();
+        return new JadeiteParameterMetaData(describe().params());
+    }
+
+    /** Opis instrukcji bez wykonania; nieustawiony parametr idzie jako NULL i dostaje typ z kontekstu. */
+    private Engine.Description describe() throws SQLException {
         Wire.Writer w = new Wire.Writer().u32(params.length);
         for (Object p : params) {
             w.value(p == UNSET ? null : p);
         }
-        return new JadeiteParameterMetaData(conn.engine().describe(conn.handle(), sql, w.toArray()));
+        return conn.engine().describe(conn.handle(), sql, w.toArray());
     }
 
     // instrukcje z tekstem SQL nie są dozwolone na PreparedStatement (wymóg JDBC)

@@ -84,6 +84,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   running it, following PostgreSQL's rules (`INSERT` and `UPDATE` values take the column type, comparisons the type of the other side). A
   parameter that already has a value reports the type of that value; one without any context is `text`. Describing a statement never
   waits for a writing transaction.
+- **JDBC: `PreparedStatement.getMetaData()`** describes the result columns before the statement is executed (it used to return `null`). It
+  is still `null` for statements that return no rows.
 
 ### Changed
 
@@ -92,7 +94,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 - `CREATE INDEX` on an expression that depends on the session time zone, such as `(ts::date)` on a `timestamptz` column, now gives `42P17`, as in
   PostgreSQL. Use `((ts AT TIME ZONE 'UTC')::date)`. Existing indexes of this kind keep working, but only sessions in UTC use them.
-- The Rust↔Java protocol is version 16. In server mode, upgrade the client and the server together.
+- The Rust↔Java protocol is version 17. In server mode, upgrade the client and the server together.
 
 ### Fixed
 

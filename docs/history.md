@@ -552,3 +552,6 @@ pytanie o typy czekałoby na cudzą transakcję. Wartości już ustawione podaj�
 
 Test: 1172 wyrażenia z testów zgodności z PostgreSQL z literałami zamienionymi na parametry – wartość wykrytego typu daje ten sam wynik co literał. Typów nie
 porównano wprost z `pg_prepared_statements`. Przy okazji nieużywane `jd_describe` (liczba parametrów) zwraca teraz typy (protokół 16).
+
+Uzupełnienie: `PreparedStatement.getMetaData()` przed wykonaniem (wcześniej `null`). Wiązanie i tak liczy kolumny wyniku, więc ten sam opis zwraca je razem z typami
+parametrów (protokół 17). Kluczy generowanych (`RETURN_GENERATED_KEYS`) opis nie pokazuje, bo nie są wynikiem instrukcji. Test porównuje opis z kolumnami prawdziwego wyniku.

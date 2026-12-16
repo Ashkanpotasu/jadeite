@@ -1,4 +1,4 @@
-//! Typy parametrów `$n` bez wykonania instrukcji (`PreparedStatement.getParameterMetaData` w JDBC).
+//! Typy parametrów `$n` i kolumny wyniku bez wykonania instrukcji (`PreparedStatement.getParameterMetaData` i `getMetaData` w JDBC).
 //!
 //! Parametr bez wartości przechodzi zwykłe wiązanie jak literał bez typu. Pierwsze miejsce, które nadaje mu typ z kontekstu
 //! ([`coerce`](crate::sql::expr::coerce)), zapisuje ten typ w zmiennej wątku – tak samo działa PostgreSQL. Zmiany danych mają tu
@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use super::*;
 
 thread_local! {
-    /// Typy parametrów opisywanej instrukcji; `None` poza [`parameters`].
+    /// Typy parametrów opisywanej instrukcji; `None` poza [`describe`].
     static TYPES: RefCell<Option<Vec<Option<DataType>>>> = const { RefCell::new(None) };
 }
 
@@ -31,8 +31,16 @@ pub(in crate::sql) fn infer(i: usize, ty: DataType) {
     });
 }
 
-/// Typ każdego parametru: wartości podanej w `env.params`, a dla NULL-a – z miejsca w instrukcji (bez kontekstu: tekst).
-pub(in crate::sql) fn parameters<P: PageRead>(p: &mut P, env: Env, stmt: &Statement) -> Result<Vec<DataType>> {
+/// Opis instrukcji bez jej wykonania.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Description {
+    /// Typ każdego parametru: podanej wartości, a dla NULL-a – z miejsca w instrukcji (bez kontekstu: tekst).
+    pub params: Vec<DataType>,
+    /// Kolumny wyniku; `None`, gdy instrukcja nie zwraca wierszy.
+    pub columns: Option<Vec<ColumnInfo>>,
+}
+
+pub(in crate::sql) fn describe<P: PageRead>(p: &mut P, env: Env, stmt: &Statement, returns_rows: bool) -> Result<Description> {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -41,15 +49,20 @@ pub(in crate::sql) fn parameters<P: PageRead>(p: &mut P, env: Env, stmt: &Statem
     }
     TYPES.set(Some(env.params.iter().map(Value::data_type).collect()));
     let _reset = Reset;
-    statement(p, env, stmt)?;
-    let types = TYPES.take().unwrap_or_default();
-    Ok(types.into_iter().map(|t| t.unwrap_or(DataType::Text)).collect())
+    let columns = statement(p, env, stmt)?;
+    let params = TYPES.take().unwrap_or_default().into_iter().map(|t| t.unwrap_or(DataType::Text)).collect();
+    Ok(Description { params, columns: returns_rows.then_some(columns) })
 }
 
-/// Wiąże instrukcję; zwraca kolumny RETURNING (czyta je dalsza część `WITH`).
+/// Wiąże instrukcję; zwraca kolumny wyniku (RETURNING czyta też dalsza część `WITH`).
 fn statement<P: PageRead>(p: &mut P, env: Env, stmt: &Statement) -> Result<Vec<ColumnInfo>> {
     match stmt {
-        Statement::Select(s) | Statement::Explain(s) => select(p, env, s),
+        Statement::Select(s) => select(p, env, s),
+        Statement::Explain(s) => select(p, env, s).map(|_| vec![explain_column()]),
+        Statement::Show { .. } => {
+            let rows = crate::sql::settings::command(stmt, Some(&mut env.settings.clone()), None)?;
+            Ok(rows.map_or_else(Vec::new, |r| r.columns().to_vec()))
+        }
         Statement::Insert(i) => insert(p, env, i),
         Statement::Update(u) => change(p, env, &u.table, view::Op::Update, u.from.as_ref(), &u.set, u.filter.as_ref(), &u.returning),
         Statement::Delete { table, using, filter, returning } => {

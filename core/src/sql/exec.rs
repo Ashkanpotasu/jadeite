@@ -28,7 +28,8 @@ use crate::btree::{BTree, MAX_KEY_SIZE, Root, Source};
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::{PageRead, WriteView};
 
-pub(super) use describe::{infer, parameters, unset};
+pub use describe::Description;
+pub(super) use describe::{describe, infer, unset};
 
 // ---------------------------------------------------------------- wynik zapytania
 
@@ -471,6 +472,10 @@ fn shared_plan(source: &mut Source, env: Env, p: &Parsed, s: &Select) -> Result<
     Ok(new)
 }
 
+fn explain_column() -> ColumnInfo {
+    ColumnInfo { name: "QUERY PLAN".into(), data_type: DataType::Text }
+}
+
 /// `EXPLAIN SELECT ...`: opis planu zamiast wierszy. Podzapytania, które pomagają wybrać
 /// klucz, są przy tym wykonywane.
 pub(crate) fn explain<'a>(mut source: Source<'_>, env: Env, s: &Select) -> Result<Rows<'a>> {
@@ -478,8 +483,7 @@ pub(crate) fn explain<'a>(mut source: Source<'_>, env: Env, s: &Select) -> Resul
     let (plan, _) = plan::select(env.context(&session), s, &[])?;
     drop(session);
     let lines = super::order::explain(&plan, &Cx::new(source).with_settings(env.settings))?;
-    let columns = [ColumnInfo { name: "QUERY PLAN".into(), data_type: DataType::Text }];
-    Ok(Rows::ready(columns.into(), lines.into_iter().map(|l| vec![Value::Text(l)]).collect()))
+    Ok(Rows::ready([explain_column()].into(), lines.into_iter().map(|l| vec![Value::Text(l)]).collect()))
 }
 
 // ---------------------------------------------------------------- instrukcje zmieniające

@@ -22,7 +22,7 @@ use conn::{Conn, Cursor, Isolation, Outcome, Settings};
 use wire::{In, Out, sql_error};
 
 /// Wersja protokołu między tą biblioteką a `Native.java`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 16;
+pub const PROTOCOL: u32 = 17;
 
 /// Flaga `jd_execute`: zapytanie o metadane (protokół 10).
 const CATALOG: u32 = 1;
@@ -384,7 +384,7 @@ pub unsafe extern "C" fn jd_cursor_close(cursor: u64, out_len: *mut usize) -> *m
     })
 }
 
-/// Typy parametrów `$n` bez wykonania instrukcji: `[n u32][typy]`. `params` jak w [`jd_execute`], NULL = wartości jeszcze nie podano
+/// Opis instrukcji bez jej wykonania: `[n u32][typy parametrów][1 = zwraca wiersze, 0 = nie]`, przy `1` dalej `[n u32][kolumny]`. `params` jak w [`jd_execute`], NULL = wartości jeszcze nie podano
 /// (typ wynika z miejsca w instrukcji).
 ///
 /// # Safety
@@ -403,9 +403,14 @@ pub unsafe extern "C" fn jd_describe(
         let sql = unsafe { text(sql, sql_len)? };
         let params = In::new(unsafe { bytes(params, params_len) }).values()?;
         let c = self::conn(conn)?;
-        let types = lock(&c).parameter_types(sql, &params)?;
-        out.u32(types.len() as u32);
-        types.iter().for_each(|t| out.data_type(*t));
+        let d = lock(&c).describe(sql, &params)?;
+        out.u32(d.params.len() as u32);
+        d.params.iter().for_each(|t| out.data_type(*t));
+        out.u8(u8::from(d.columns.is_some()));
+        if let Some(columns) = &d.columns {
+            out.u32(columns.len() as u32);
+            columns.iter().for_each(|c| out.column(c));
+        }
         Ok(())
     })
 }
@@ -634,7 +639,7 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn describe_returns_parameter_types() {
+    fn describe_returns_parameter_types_and_columns() {
         let c = open(Path::new("mem:"), &[]).unwrap();
         execute(c, "CREATE TABLE t (id BIGINT PRIMARY KEY, a INT)", NO_PARAMS, 10).unwrap();
         let describe = |sql: &str, params: &[u8]| {
@@ -644,7 +649,9 @@ mod tests {
         two.u32(2);
         two.value(&jadeite::Value::Null);
         two.value(&jadeite::Value::Null);
-        assert_eq!(describe("INSERT INTO t VALUES ($1, $2)", &two.0).unwrap(), [2, 0, 0, 0, 3, 2]);
+        assert_eq!(describe("INSERT INTO t VALUES ($1, $2)", &two.0).unwrap(), [2, 0, 0, 0, 3, 2, 0]);
+        let returning = describe("INSERT INTO t VALUES ($1, $2) RETURNING a", &two.0).unwrap();
+        assert_eq!(returning, [2, 0, 0, 0, 3, 2, 1, 1, 0, 0, 0, 1, 0, 0, 0, b'a', 2]);
         assert_eq!(describe("INSERT INTO t VALUES ($1, $2)", NO_PARAMS), Err("08P01".into()));
         assert_eq!(describe("SELECT * FROM missing WHERE $1 = $2", &two.0), Err("42P01".into()));
         assert_eq!(describe("SELECT 1", &[9]), Err("08P01".into()));

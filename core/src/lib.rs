@@ -63,7 +63,7 @@ pub use session::Session;
 #[doc(hidden)]
 pub use interrupt::{Interrupt, check_interrupt};
 #[doc(hidden)]
-pub use sql::{RowsZone, SessionHandle, SettingsMark, catalog_scope, parse_jsonpath, value_offset};
+pub use sql::{Description, RowsZone, SessionHandle, SettingsMark, catalog_scope, parse_jsonpath, value_offset};
 pub use sql::{
     Array, ArrayType, BitString, ColumnInfo, DataType, Dimension, HalfVec, IndexInfo, IndexMethod, IndexPart, Interval, IntervalFields, Json, Jsonb, KeyOpt, Numeric,
     Row, RowLock, Rows, SavepointCommand, SparseVec, StatementInfo, TsQuery, TsVector, Value, Vector,
@@ -468,12 +468,12 @@ impl ReadTransaction<'_> {
         sql::indexes(&mut self.snap.view())
     }
 
-    /// Typy parametrów `$n` instrukcji bez jej wykonania (sterownik JDBC). Typ daje wartość z `params`, a dla NULL-a – miejsce
+    /// Typy parametrów `$n` i kolumny wyniku instrukcji bez jej wykonania (sterownik JDBC). Typ parametru daje wartość z `params`, a dla NULL-a – miejsce
     /// w instrukcji; parametr bez kontekstu to tekst.
     #[doc(hidden)]
-    pub fn parameter_types(&self, sql: &str, params: &[Value]) -> Result<Vec<DataType>> {
+    pub fn describe(&self, sql: &str, params: &[Value]) -> Result<Description> {
         let settings = self.session.as_ref().map(SessionHandle::current).unwrap_or_default();
-        self.db.sql.parameter_types(&mut self.snap.view(), false, sql, params, &settings)
+        self.db.sql.describe_in(&mut self.snap.view(), false, sql, params, &settings)
     }
 
     /// SELECT na tym snapshocie – patrz [`Db::query`]. Także `SHOW`; `SET` wykonuje sesja
@@ -729,13 +729,13 @@ impl<'db> Transaction<'db> {
         self.sql(|view, _| sql::indexes(view))
     }
 
-    /// Jak [`ReadTransaction::parameter_types`], ze zmianami schematu tej transakcji. Błąd ją przerywa, jak każdy błąd SQL.
+    /// Jak [`ReadTransaction::describe`], ze zmianami schematu tej transakcji. Błąd ją przerywa, jak każdy błąd SQL.
     #[doc(hidden)]
-    pub fn parameter_types(&mut self, sql: &str, params: &[Value]) -> Result<Vec<DataType>> {
+    pub fn describe(&mut self, sql: &str, params: &[Value]) -> Result<Description> {
         let db = self.db;
         self.sql(|view, scope| {
             let private = view.schema_changed();
-            db.sql.parameter_types(view, private, sql, params, &scope.current())
+            db.sql.describe_in(view, private, sql, params, &scope.current())
         })
     }
 

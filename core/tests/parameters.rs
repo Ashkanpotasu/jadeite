@@ -1,4 +1,4 @@
-//! Typy parametrów bez wykonania instrukcji (`parameter_types`, w JDBC `getParameterMetaData`).
+//! Opis instrukcji bez jej wykonania (`describe`): typy parametrów i kolumny wyniku (w JDBC `getParameterMetaData`, `getMetaData`).
 
 use jadeite::{Db, Value};
 
@@ -21,7 +21,7 @@ fn names(types: &[jadeite::DataType]) -> String {
 
 fn types(db: &Db, sql: &str) -> String {
     let params = vec![Value::Null; db.describe(sql).unwrap().params];
-    db.read().parameter_types(sql, &params).map_or_else(|e| format!("{} {e}", e.sqlstate()), |t| names(&t))
+    db.read().describe(sql, &params).map_or_else(|e| format!("{} {e}", e.sqlstate()), |d| names(&d.params))
 }
 
 #[test]
@@ -93,10 +93,10 @@ fn given_values_decide_and_failed_description_leaves_no_trace() {
     let db = db();
     let r = db.read();
     let sql = "SELECT $1 + $2, $3 + a FROM t";
-    assert!(r.parameter_types(sql, &[Value::Null, Value::Null, Value::Null]).is_err());
-    let t = r.parameter_types(sql, &[Value::Double(1.0), Value::Null, Value::SmallInt(1)]).unwrap();
+    assert!(r.describe(sql, &[Value::Null, Value::Null, Value::Null]).is_err());
+    let t = r.describe(sql, &[Value::Double(1.0), Value::Null, Value::SmallInt(1)]).unwrap().params;
     assert_eq!(names(&t), "double precision, double precision, smallint");
-    assert_eq!(r.parameter_types(sql, &[]).unwrap_err().sqlstate(), "08P01");
+    assert_eq!(r.describe(sql, &[]).unwrap_err().sqlstate(), "08P01");
     // zwykłe wykonanie w tym samym wątku nadal traktuje NULL jak NULL
     let row = db.query("SELECT $1::int IS NULL, a + $1 FROM t", &[Value::Null]).unwrap().next().unwrap().unwrap();
     assert_eq!(row.values(), [Value::Boolean(true), Value::Null]);
@@ -109,9 +109,9 @@ fn describing_does_not_need_the_writer() {
     let mut tx = db.begin().unwrap();
     assert_eq!(types(&db, "UPDATE t SET a = $1"), "integer");
     tx.execute("ALTER TABLE t ADD COLUMN u UUID", &[]).unwrap();
-    assert_eq!(names(&tx.parameter_types("UPDATE t SET u = $1", &[Value::Null]).unwrap()), "uuid");
+    assert_eq!(names(&tx.describe("UPDATE t SET u = $1", &[Value::Null]).unwrap().params), "uuid");
     assert!(types(&db, "UPDATE t SET u = $1").starts_with("42703"));
-    assert!(tx.parameter_types("UPDATE t SET zzz = $1", &[Value::Null]).is_err());
+    assert!(tx.describe("UPDATE t SET zzz = $1", &[Value::Null]).is_err());
     assert_eq!(tx.execute("DELETE FROM t", &[]).unwrap_err().sqlstate(), "25P02");
 }
 
@@ -161,10 +161,11 @@ fn inferred_types_give_the_same_results_as_literals() {
             let sql = format!("SELECT {expr}");
             let nulls = vec![Value::Null; literals.len()];
             // `date '...'`, `E'...'` itp. nie mają postaci z parametrem
-            let Ok(types) = db.read().parameter_types(&sql, &nulls) else {
+            let Ok(described) = db.read().describe(&sql, &nulls) else {
                 skipped += 1;
                 continue;
             };
+            let types = &described.params;
             // `regconfig` nie ma własnej wartości, a `::bit` i `::character` bez długości znaczą długość 1
             if types.iter().any(|t| ["regconfig", "bit", "character", "character[]", "bit[]"].contains(&t.to_string().as_str())) {
                 skipped += 1;
@@ -172,17 +173,50 @@ fn inferred_types_give_the_same_results_as_literals() {
             }
             let values: Result<Vec<Value>, _> = literals
                 .iter()
-                .zip(&types)
+                .zip(types)
                 .map(|(l, t)| Ok::<_, jadeite::Error>(db.query(&format!("SELECT $1::{t}"), &[Value::Text(l.clone())])?.next().unwrap()?[0].clone()))
                 .collect();
             let expected = show(&format!("SELECT {}", line.trim_end_matches(';')), &[]);
             let got = values.map_err(|e| e.sqlstate().to_string()).and_then(|v| show(&sql, &v));
             checked += 1;
             if got != expected {
-                wrong.push(format!("{line}\n  types {}\n  literal   {expected:?}\n  parameter {got:?}", names(&types)));
+                wrong.push(format!("{line}\n  types {}\n  literal   {expected:?}\n  parameter {got:?}", names(types)));
             }
         }
     }
     assert!(checked > 1000, "only {checked} checked, {skipped} skipped");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Opis podaje te same kolumny co wykonanie – także dla zmian danych, których nie wykonuje.
+#[test]
+fn described_columns_match_the_result() {
+    let db = db();
+    for sql in [
+        "SELECT * FROM t",
+        "SELECT t.*, src.q AS x, a + 1, count(*) OVER (), 'text' FROM t LEFT JOIN src USING (id)",
+        "SELECT a, sum(n) AS total FROM t GROUP BY a ORDER BY 2",
+        "SELECT 1 AS one UNION ALL SELECT 2.5",
+        "VALUES (1, 'a')",
+        "WITH RECURSIVE r AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM r WHERE x < 3) SELECT * FROM r",
+        "SELECT * FROM w",
+        "SELECT * FROM generate_series(1, 3) g",
+        "SELECT gen_random_uuid(), now()",
+        "EXPLAIN SELECT * FROM t",
+        "SHOW TimeZone",
+        "INSERT INTO t (id, s) VALUES (100, 'x') RETURNING *, upper(s) AS up",
+        "INSERT INTO w (id) VALUES (101) RETURNING *",
+        "INSERT INTO t (id) VALUES (100) ON CONFLICT (id) DO UPDATE SET a = 7 RETURNING a",
+        "UPDATE t SET a = q FROM src WHERE src.id = t.id RETURNING t.id, q",
+        "MERGE INTO t USING (VALUES (100)) v (k) ON t.id = v.k WHEN MATCHED THEN UPDATE SET a = 8 RETURNING merge_action(), t.a, k",
+        "WITH d AS (DELETE FROM t WHERE id = 101 RETURNING id AS gone) SELECT gone, 1 AS n FROM d",
+        "DELETE FROM t WHERE id = 100 RETURNING id, n",
+    ] {
+        let described = db.read().describe(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}")).columns;
+        let rows = db.query(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(described.as_deref(), Some(rows.columns()), "{sql}");
+    }
+    for sql in ["INSERT INTO t (id) VALUES (5)", "UPDATE t SET a = 1", "CREATE TABLE z (id INT)", "SET TIME ZONE 'UTC'", "SAVEPOINT s", ""] {
+        assert_eq!(db.read().describe(sql, &[]).unwrap().columns, None, "{sql}");
+    }
 }

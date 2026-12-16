@@ -54,7 +54,7 @@ use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::{Arc, RwLock};
 
-pub use exec::{ColumnInfo, Row, Rows};
+pub use exec::{ColumnInfo, Description, Row, Rows};
 pub use catalog::KeyOpt;
 pub use interval::{Interval, IntervalFields};
 pub use json::{Json, Jsonb};
@@ -334,13 +334,13 @@ impl Shared {
         rows.map_err(|e| e.with_char_position(sql))
     }
 
-    /// Typy parametrów instrukcji – patrz [`exec::parameters`]. `private`: transakcja zmieniła schemat.
-    pub fn parameter_types<P: PageRead>(&self, p: &mut P, private: bool, sql: &str, params: &[Value], settings: &Settings) -> Result<Vec<DataType>> {
+    /// Typy parametrów i kolumny wyniku bez wykonania instrukcji. `private`: transakcja zmieniła schemat.
+    pub fn describe_in<P: PageRead>(&self, p: &mut P, private: bool, sql: &str, params: &[Value], settings: &Settings) -> Result<Description> {
         let prepared = self.prepare(sql, params)?;
         let clock = OnceCell::new();
         let _zone = zone::enter(&settings.zone);
         let env = exec::Env { shared: self, params, now: &clock, private, settings };
-        exec::parameters(p, env, &prepared.0.stmt).map_err(|e| e.with_char_position(sql))
+        exec::describe(p, env, &prepared.0.stmt, prepared.returns_rows()).map_err(|e| e.with_char_position(sql))
     }
 
     /// Dowolna instrukcja w transakcji piszącej, rozpoczętej w chwili `started`

@@ -1,21 +1,25 @@
 package io.github.ashkanpotasu.jadeite;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ParameterMetaData;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-/** {@code PreparedStatement.getParameterMetaData}: lokalnie i przez TCP. */
+/** {@code PreparedStatement.getParameterMetaData} i {@code getMetaData} przed wykonaniem: lokalnie i przez TCP. */
 class ParameterMetaDataTest {
     @TempDir
     Path dir;
@@ -72,10 +76,38 @@ class ParameterMetaDataTest {
         }
     }
 
+    private static void checkColumns(Connection c) throws SQLException {
+        try (PreparedStatement p = c.prepareStatement("SELECT id, name AS title, price * ? AS total FROM t WHERE id = ?")) {
+            ResultSetMetaData m = p.getMetaData();
+            assertEquals(3, m.getColumnCount());
+            assertEquals("title", m.getColumnLabel(2));
+            assertEquals(Types.VARCHAR, m.getColumnType(2));
+            assertEquals("numeric", m.getColumnTypeName(3));
+            p.setBigDecimal(1, BigDecimal.TEN);
+            p.setLong(2, 1);
+            try (ResultSet rs = p.executeQuery()) {
+                assertEquals(m.getColumnCount(), rs.getMetaData().getColumnCount());
+                assertEquals(m.getColumnTypeName(3), rs.getMetaData().getColumnTypeName(3));
+                assertEquals("id", p.getMetaData().getColumnName(1)); // przy otwartym wyniku
+            }
+        }
+        try (PreparedStatement p = c.prepareStatement("INSERT INTO t (id) VALUES (?)", Statement.RETURN_GENERATED_KEYS)) {
+            assertNull(p.getMetaData()); // klucze generowane to nie wynik instrukcji
+        }
+        try (PreparedStatement p = c.prepareStatement("INSERT INTO t (id) VALUES (?) RETURNING id, u")) {
+            assertEquals("uuid", p.getMetaData().getColumnTypeName(2));
+        }
+        try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT count(*) FROM t")) {
+            rs.next();
+            assertEquals(0, rs.getInt(1)); // opis niczego nie wstawił
+        }
+    }
+
     @Test
     void embedded() throws SQLException {
         try (Connection c = DriverManager.getConnection("jdbc:jadeite:mem:")) {
             check(c);
+            checkColumns(c);
         }
     }
 
@@ -85,6 +117,7 @@ class ParameterMetaDataTest {
         server.start();
         try (Connection c = DriverManager.getConnection("jdbc:jadeite:tcp://127.0.0.1:" + server.port() + "/p.jdt")) {
             check(c);
+            checkColumns(c);
         } finally {
             server.stop();
         }

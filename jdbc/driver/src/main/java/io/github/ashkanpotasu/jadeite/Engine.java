@@ -11,7 +11,7 @@ import java.util.List;
  */
 interface Engine {
     /** Wersja protokołu – musi być równa {@code PROTOCOL} w {@code ffi/src/lib.rs} (FFM i TCP). */
-    int PROTOCOL = 16;
+    int PROTOCOL = 17;
 
     /** Flaga {@link #execute}: zapytanie {@code DatabaseMetaData} (widoki zmaterializowane w {@code information_schema}). */
     int CATALOG = 1;
@@ -43,10 +43,10 @@ interface Engine {
     void cancel(long conn, long statement) throws SQLException;
 
     /**
-     * Typy parametrów instrukcji bez jej wykonania ({@code name} puste). {@code params} jak w {@link #execute},
+     * Typy parametrów i kolumny wyniku instrukcji bez jej wykonania. {@code params} jak w {@link #execute},
      * {@code null} = wartości jeszcze nie ustawiono.
      */
-    Wire.Column[] describe(long conn, String sql, byte[] params) throws SQLException;
+    Description describe(long conn, String sql, byte[] params) throws SQLException;
 
     Wire.Reader fetch(long cursor, int fetch) throws SQLException;
 
@@ -87,15 +87,23 @@ interface Engine {
     /** Opis indeksu z {@code jd_indexes}. */
     record Index(String table, String name, boolean unique, boolean primary, String predicate, List<Part> parts) {}
 
-    /** Czyta typy z odpowiedzi {@code jd_describe}. */
-    static Wire.Column[] readTypes(Wire.Reader r) {
+    /** Opis instrukcji: typy parametrów ({@code name} puste) i kolumny wyniku ({@code null} = nie zwraca wierszy). */
+    record Description(Wire.Column[] params, Wire.Column[] columns) {}
+
+    /** Czyta odpowiedź {@code jd_describe}. */
+    static Description readDescription(Wire.Reader r) {
+        Wire.Column[] params = readTypes(r, false);
+        return new Description(params, r.readByte() != 0 ? readTypes(r, true) : null);
+    }
+
+    private static Wire.Column[] readTypes(Wire.Reader r, boolean named) {
         int n = r.readInt();
         if (n < 0 || n > r.remaining()) {
             throw new java.nio.BufferUnderflowException();
         }
         Wire.Column[] out = new Wire.Column[n];
         for (int i = 0; i < n; i++) {
-            out[i] = r.readType("");
+            out[i] = named ? r.readColumn() : r.readType("");
         }
         return out;
     }

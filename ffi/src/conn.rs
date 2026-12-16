@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use jadeite::{
-    ColumnInfo, DataType, Db, Error, IndexInfo, Options, ReadTransaction, Row, RowLock, Rows, RowsZone, SavepointCommand, SessionHandle, SettingsMark,
+    ColumnInfo, Db, Description, Error, IndexInfo, Options, ReadTransaction, Row, RowLock, Rows, RowsZone, SavepointCommand, SessionHandle, SettingsMark,
     StatementInfo, SyncMode, Transaction, Value,
 };
 use self_cell::self_cell;
@@ -339,17 +339,17 @@ impl Conn {
         result
     }
 
-    /// Typy parametrów instrukcji, której nie wykonujemy. Nigdy nie bierze pisarza; błąd działa jak błąd wykonania.
-    pub fn parameter_types(&mut self, sql: &str, params: &[Value]) -> Result<Vec<DataType>, Error> {
+    /// Typy parametrów i kolumny wyniku instrukcji, której nie wykonujemy. Nigdy nie bierze pisarza; błąd działa jak błąd wykonania.
+    pub fn describe(&mut self, sql: &str, params: &[Value]) -> Result<Description, Error> {
         if self.failed {
             return Err(aborted());
         }
         let result = if let Some(w) = &mut self.writer {
-            w.with_dependent_mut(|_, tx| tx.as_mut().ok_or(Error::TransactionAborted)?.parameter_types(sql, params))
+            w.with_dependent_mut(|_, tx| tx.as_mut().ok_or(Error::TransactionAborted)?.describe(sql, params))
         } else if let Some(r) = &self.reader {
-            r.with_dependent(|_, r| r.parameter_types(sql, params))
+            r.with_dependent(|_, r| r.describe(sql, params))
         } else {
-            self.db.attach(&self.session).read().parameter_types(sql, params)
+            self.db.attach(&self.session).read().describe(sql, params)
         };
         if result.is_err() {
             self.on_error();
