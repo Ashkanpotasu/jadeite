@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** Instrukcja bez parametrów; podstawa dla {@link JadeitePreparedStatement}. */
 class JadeiteStatement implements Statement {
@@ -18,7 +19,13 @@ class JadeiteStatement implements Statement {
     static final byte[] NO_PARAMS = new byte[4];
 
     final JadeiteConnection conn;
-    private boolean closed;
+    private static final AtomicLong IDS = new AtomicLong();
+    /** Numer, pod którym silnik zna instrukcję przy {@link #cancel()}. */
+    private final long id = IDS.incrementAndGet();
+    private volatile boolean closed; // cancel() przychodzi z innego wątku
+    /** Trwa wsad; {@code cancel()} między jego instrukcjami nie ma czego przerwać w silniku, więc zostawia znak. */
+    private volatile boolean inBatch;
+    private volatile boolean cancelled;
     private JadeiteResultSet current;
     private long updateCount = -1;
     private JadeiteResultSet generatedKeys;
@@ -50,7 +57,8 @@ class JadeiteStatement implements Statement {
         closeResults();
         String text = returning == null ? sql : withReturning(sql, returning);
         boolean keysOnly = returning != null && !text.equals(sql);
-        Wire.Reader r = conn.engine().execute(conn.handle(), text, params, fetchSize > 0 ? fetchSize : DEFAULT_FETCH, catalog ? Engine.CATALOG : 0);
+        int flags = (catalog ? Engine.CATALOG : 0) | (inBatch && cancelled ? Engine.CANCELLED : 0);
+        Wire.Reader r = conn.engine().execute(conn.handle(), text, params, fetchSize > 0 ? fetchSize : DEFAULT_FETCH, flags, id, queryTimeout * 1000L);
         if (r.readByte() == 0) {
             updateCount = r.readLong();
             return false;
@@ -263,13 +271,29 @@ class JadeiteStatement implements Statement {
         checkOpen();
         List<String> todo = new ArrayList<>(batch);
         batch.clear();
-        long[] counts = new long[todo.size()];
-        for (int i = 0; i < todo.size(); i++) {
-            try {
-                counts[i] = executeLargeUpdate(todo.get(i));
-            } catch (SQLException e) {
-                throw batchFailure(e, Arrays.copyOf(counts, i));
+        return runBatch(todo.size(), i -> executeLargeUpdate(todo.get(i)));
+    }
+
+    /** Jedna instrukcja wsadu; zwraca liczbę zmienionych wierszy. */
+    interface BatchStep {
+        long run(int i) throws SQLException;
+    }
+
+    /** Wykonuje wsad do pierwszego błędu. {@code cancel()} przerywa cały wsad, limit czasu liczy się dla każdej instrukcji osobno. */
+    long[] runBatch(int size, BatchStep step) throws SQLException {
+        long[] counts = new long[size];
+        cancelled = false;
+        inBatch = true;
+        try {
+            for (int i = 0; i < size; i++) {
+                try {
+                    counts[i] = step.run(i);
+                } catch (SQLException e) {
+                    throw batchFailure(e, Arrays.copyOf(counts, i));
+                }
             }
+        } finally {
+            inBatch = false;
         }
         return counts;
     }
@@ -351,18 +375,25 @@ class JadeiteStatement implements Statement {
         return queryTimeout;
     }
 
+    /** Limit czasu pracy silnika nad instrukcją razem z czytaniem jej wyniku (0 = bez); po nim {@link java.sql.SQLTimeoutException}. */
     @Override
     public void setQueryTimeout(int seconds) throws SQLException {
         checkOpen();
         if (seconds < 0) {
             throw new SQLException("query timeout is negative", "HY024");
         }
-        queryTimeout = seconds; // zapamiętany, ale jeszcze nie przerywa zapytań
+        queryTimeout = seconds;
     }
 
+    /**
+     * Przerywa z innego wątku instrukcję, która trwa (albo ma niedoczytany wynik) – dostanie ona błąd 57014. Wraca od razu,
+     * a gdy nic nie trwa, nic nie robi. W transakcji potrzebny jest potem {@code rollback()}, jak po każdym błędzie.
+     */
     @Override
     public void cancel() throws SQLException {
-        throw JadeiteConnection.unsupported("Statement.cancel");
+        checkOpen();
+        cancelled = true;
+        conn.engine().cancel(conn.handle(), id);
     }
 
     @Override

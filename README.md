@@ -348,10 +348,12 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 - JSON: `jsonpath` i `jsonb_path_*` działają (0.5.0); brak `.**{n}` (poziomy) oraz metod `.bigint()`, `.integer()`, `.decimal()` i tekstowych z PostgreSQL 19,
   `json_agg`/`json_object_agg` i `ORDER BY` wewnątrz agregatu.
 - JDBC: brak `CallableStatement`, `ParameterMetaData`, `getBlob`/`getClob` (są `getBytes`/`getString`), wyników
-  przewijanych i modyfikowalnych, `Statement.cancel` i limitu czasu zapytania, sekwencji `{fn ...}`. Bazy w pamięci z `keepAlive=true`
+  przewijanych i modyfikowalnych, sekwencji `{fn ...}`. Bazy w pamięci z `keepAlive=true`
   nie da się usunąć przed końcem procesu (brak odpowiednika `SHUTDOWN` z H2).
+- `Statement.cancel` i `setQueryTimeout` działają (0.6.0, też po sieci), ale nie przerywają samego sortowania w pamięci (instrukcja kończy się
+  zaraz po nim), kopii zapasowej ani checkpointu.
 - Tryb serwerowy: własny protokół (psql/pgAdmin się nie połączą); `restore`/`pruneArchive` tylko lokalnie na hoście serwera
-  (`0A000` zdalnie); jeden pisarz na bazę jak w trybie wbudowanym; brak limitu czasu zapytań i anulowania po sieci.
+  (`0A000` zdalnie); jeden pisarz na bazę jak w trybie wbudowanym.
 - Liquibase: brak zmian wymagających procedur i wyzwalaczy (Jadeite ich nie ma); `diff` i `generateChangelog` nie są testowane.
 - `SET`: tylko `TIME ZONE` i parametry `hnsw.*`; inne (`search_path`, `TRANSACTION`...) i `SHOW ALL` dają `0A000`.
 - `SELECT ... FOR UPDATE` (także `FOR SHARE`, `OF`, `NOWAIT`, `SKIP LOCKED`) blokuje całą bazę do końca transakcji, a nie pojedyncze

@@ -12,27 +12,78 @@ mod wire;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use jadeite::{BackupOptions, Encryption, Error, IndexPart, RestoreOptions, Until};
+use jadeite::{BackupOptions, Encryption, Error, IndexPart, Interrupt, RestoreOptions, Until};
 
 use conn::{Conn, Cursor, Isolation, Outcome, Settings};
 use wire::{In, Out, sql_error};
 
 /// Wersja protokołu między tą biblioteką a `Native.java`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 14;
+pub const PROTOCOL: u32 = 15;
 
 /// Flaga `jd_execute`: zapytanie o metadane (protokół 10).
 const CATALOG: u32 = 1;
+
+/// Flaga `jd_execute`: instrukcję anulowano, zanim tu dotarła (`cancel()` między instrukcjami wsadu; protokół 15).
+const CANCELLED: u32 = 2;
 
 /// Gdy porcja wierszy przekroczy tyle bajtów, wysyłamy ją wcześniej (duże wartości).
 const BATCH_BYTES: usize = 1 << 20;
 
 enum Handle {
-    Conn(Arc<Mutex<Conn>>),
-    Cursor(Arc<Mutex<Cursor>>),
+    Conn(Arc<Mutex<Conn>>, Arc<Running>),
+    Cursor(Arc<Mutex<Open>>),
+}
+
+/// Otwarty wynik i to, co może przerwać jego czytanie.
+struct Open {
+    cursor: Cursor,
+    active: Active,
+}
+
+/// Instrukcja, którą można przerwać: znacznik i czas, jaki jej został. Liczy się tylko czas pracy silnika, a nie ten,
+/// w którym aplikacja przetwarza pobrane wiersze.
+struct Active {
+    interrupt: Arc<Interrupt>,
+    left: Option<Duration>,
+}
+
+impl Active {
+    fn run<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        let started = self.left.map(|_| Instant::now());
+        let result = self.interrupt.run(self.left, f);
+        if let (Some(left), Some(started)) = (&mut self.left, started) {
+            *left = left.saturating_sub(started.elapsed());
+        }
+        result
+    }
+}
+
+/// Instrukcje połączenia, które trwają albo mają otwarty wynik: `(numer od sterownika, znacznik)`. Osobno od [`Conn`],
+/// bo `jd_cancel` przychodzi z innego wątku, gdy połączenie jest zajęte.
+#[derive(Default)]
+struct Running(Mutex<Vec<(u64, Weak<Interrupt>)>>);
+
+impl Running {
+    fn start(&self, statement: u64) -> Arc<Interrupt> {
+        let interrupt = Arc::new(Interrupt::default());
+        let mut list = lock(&self.0);
+        list.retain(|(_, i)| i.strong_count() > 0);
+        list.push((statement, Arc::downgrade(&interrupt)));
+        interrupt
+    }
+
+    /// `0` = wszystkie instrukcje połączenia.
+    fn cancel(&self, statement: u64) {
+        for (_, i) in lock(&self.0).iter().filter(|(id, _)| statement == 0 || *id == statement) {
+            if let Some(i) = i.upgrade() {
+                i.cancel();
+            }
+        }
+    }
 }
 
 static HANDLES: Mutex<Option<HashMap<u64, Handle>>> = Mutex::new(None);
@@ -76,12 +127,19 @@ impl<T> Drop for Shared<T> {
 
 fn conn(id: u64) -> Result<Shared<Conn>, Error> {
     match handles().as_ref().and_then(|h| h.get(&id)) {
-        Some(Handle::Conn(c)) => Ok(Shared(Some(c.clone()))),
+        Some(Handle::Conn(c, _)) => Ok(Shared(Some(c.clone()))),
         _ => Err(sql_error("08003", "the connection is closed")),
     }
 }
 
-fn cursor(id: u64) -> Result<Shared<Cursor>, Error> {
+fn running(id: u64) -> Option<Arc<Running>> {
+    match handles().as_ref().and_then(|h| h.get(&id)) {
+        Some(Handle::Conn(_, r)) => Some(r.clone()),
+        _ => None,
+    }
+}
+
+fn cursor(id: u64) -> Result<Shared<Open>, Error> {
     match handles().as_ref().and_then(|h| h.get(&id)) {
         Some(Handle::Cursor(c)) => Ok(Shared(Some(c.clone()))),
         _ => Err(sql_error("24000", "the result set is closed")),
@@ -93,7 +151,7 @@ fn cursor(id: u64) -> Result<Shared<Cursor>, Error> {
 fn close(id: u64) {
     let removed = handles().as_mut().and_then(|h| h.remove(&id));
     match removed {
-        Some(Handle::Conn(c)) => {
+        Some(Handle::Conn(c, _)) => {
             drop(lock(&c)); // poczekaj, aż skończy się trwające wywołanie
             drop(Shared(Some(c)));
         }
@@ -200,7 +258,7 @@ pub unsafe extern "C" fn jd_open(path: *const u8, path_len: usize, settings: *co
             return Err(sql_error("08001", "the JDBC URL has no database path (expected jdbc:jadeite:<path>)"));
         }
         let db = conn::open(path, settings)?;
-        out.u64(register(Handle::Conn(Arc::new(Mutex::new(Conn::new(db))))));
+        out.u64(register(Handle::Conn(Arc::new(Mutex::new(Conn::new(db))), Arc::default())));
         Ok(())
     })
 }
@@ -219,7 +277,9 @@ pub unsafe extern "C" fn jd_close(conn: u64, out_len: *mut usize) -> *mut u8 {
 
 /// Wykonuje instrukcję. `params` = `[n u32][wartości]`. Odpowiedź: `[0][liczba wierszy u64]`
 /// albo `[1][uchwyt wyniku u64, 0 = cały w odpowiedzi][n u32][kolumny][pierwsza porcja wierszy]`.
-/// `flags`: bit [`CATALOG`] = zapytanie `DatabaseMetaData` (widoki zmaterializowane widoczne w `information_schema`).
+/// `flags`: bit [`CATALOG`] = zapytanie `DatabaseMetaData` (widoki zmaterializowane widoczne w `information_schema`),
+/// bit [`CANCELLED`]. `statement` = numer instrukcji dla [`jd_cancel`] (nadaje sterownik, niezerowy), `timeout` = limit czasu
+/// w milisekundach (0 = bez), wspólny dla wykonania i czytania wyniku.
 ///
 /// # Safety
 /// Wskaźniki z długościami opisują bufory ważne przez czas wywołania; `out_len` wskazuje `size_t`.
@@ -232,6 +292,8 @@ pub unsafe extern "C" fn jd_execute(
     params_len: usize,
     fetch: u32,
     flags: u32,
+    statement: u64,
+    timeout: u64,
     out_len: *mut usize,
 ) -> *mut u8 {
     reply(out_len, |out| {
@@ -239,10 +301,15 @@ pub unsafe extern "C" fn jd_execute(
         let sql = unsafe { text(sql, sql_len)? };
         let params = In::new(unsafe { bytes(params, params_len) }).values()?;
         let c = self::conn(conn)?;
-        let outcome = match flags & CATALOG != 0 {
-            true => jadeite::catalog_scope(|| lock(&c).execute(sql, &params))?,
-            false => lock(&c).execute(sql, &params)?,
-        };
+        let interrupt = running(conn).map_or_else(Arc::default, |r| r.start(statement));
+        if flags & CANCELLED != 0 {
+            interrupt.cancel();
+        }
+        let mut active = Active { interrupt, left: (timeout > 0).then(|| Duration::from_millis(timeout)) };
+        let outcome = active.run(|| match flags & CATALOG != 0 {
+            true => jadeite::catalog_scope(|| lock(&c).execute(sql, &params)),
+            false => lock(&c).execute(sql, &params),
+        })?;
         match outcome {
             Outcome::Count(n) => {
                 out.u8(0);
@@ -254,15 +321,30 @@ pub unsafe extern "C" fn jd_execute(
                 out.u64(0);
                 out.u32(columns.len() as u32);
                 columns.iter().for_each(|c| out.column(c));
-                let done = fetch_into(out, &mut cursor, fetch);
+                let done = active.run(|| fetch_into(out, &mut cursor, fetch));
                 if matches!(done, Ok(false)) {
-                    let id = register(Handle::Cursor(Arc::new(Mutex::new(cursor))));
+                    let id = register(Handle::Cursor(Arc::new(Mutex::new(Open { cursor, active }))));
                     out.0[id_at..id_at + 8].copy_from_slice(&id.to_le_bytes());
                 } else {
                     conn::release(cursor);
                 }
                 done?;
             }
+        }
+        Ok(())
+    })
+}
+
+/// Przerywa instrukcję `statement` połączenia (`0` = wszystkie): trwającą albo z niedoczytanym wynikiem. Nie czeka na nią;
+/// przerwana daje `57014`. Nic nie trwa albo połączenie zamknięte – bez skutku i bez błędu. Wolno wołać z innego wątku.
+///
+/// # Safety
+/// `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_cancel(conn: u64, statement: u64, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |_| {
+        if let Some(r) = running(conn) {
+            r.cancel(statement);
         }
         Ok(())
     })
@@ -277,7 +359,12 @@ pub unsafe extern "C" fn jd_execute(
 pub unsafe extern "C" fn jd_fetch(cursor: u64, fetch: u32, out_len: *mut usize) -> *mut u8 {
     reply(out_len, |out| {
         let c = self::cursor(cursor)?;
-        let done = fetch_into(out, &mut lock(&c), fetch);
+        let done = {
+            let mut open = lock(&c);
+            let Open { cursor, active } = &mut *open;
+            // wynik policzony od razu nie ma już czego sprawdzać, więc anulowanie widać tylko tutaj
+            active.run(|| jadeite::check_interrupt().and_then(|_| fetch_into(out, cursor, fetch)))
+        };
         if !matches!(done, Ok(false)) {
             close(cursor);
         }
@@ -567,7 +654,7 @@ mod tests {
 
     fn execute_with(conn: u64, sql: &str, params: &[u8], fetch: u32, flags: u32) -> Result<Vec<u8>, String> {
         // SAFETY: bufory żyją do końca wywołania
-        call(|len| unsafe { jd_execute(conn, sql.as_ptr(), sql.len(), params.as_ptr(), params.len(), fetch, flags, len) })
+        call(|len| unsafe { jd_execute(conn, sql.as_ptr(), sql.len(), params.as_ptr(), params.len(), fetch, flags, 1, 0, len) })
     }
 
     const NO_PARAMS: &[u8] = &[0, 0, 0, 0];
@@ -599,7 +686,7 @@ mod tests {
         assert_eq!(execute(c, "SELECT $1", &[1, 0, 0, 0, 99], 10), Err("08P01".into()));
         assert_eq!(execute(c, "SELECT $1", &[1, 0, 0, 0], 10), Err("08P01".into()));
         let bad = [0xff, 0xfe];
-        assert_eq!(call(|len| unsafe { jd_execute(c, bad.as_ptr(), 2, NO_PARAMS.as_ptr(), 4, 10, 0, len) }), Err("08P01".into()));
+        assert_eq!(call(|len| unsafe { jd_execute(c, bad.as_ptr(), 2, NO_PARAMS.as_ptr(), 4, 10, 0, 1, 0, len) }), Err("08P01".into()));
         assert_eq!(call(|len| unsafe { jd_set(c, 9, 9, len) }), Err("08P01".into()));
         assert_eq!(call(|len| unsafe { jd_set(c, 3, 7, len) }), Err("08P01".into()));
         // uchwyt połączenia użyty jako wynik i odwrotnie
@@ -710,6 +797,67 @@ mod tests {
         run("SELECT 1").unwrap();
         call(|len| unsafe { jd_commit(c, len) }).unwrap();
         call(|len| unsafe { jd_close(c, len) }).unwrap();
+    }
+
+    /// Anulowanie i limit czasu: trwająca instrukcja, niedoczytany wynik, wsad, brak trwającej instrukcji, zamknięte połączenie.
+    #[test]
+    fn statements_can_be_cancelled() {
+        const FOREVER: &str = "SELECT count(*) FROM generate_series(1, 4000000000) g";
+        let c = open(Path::new("mem:"), &[]).unwrap();
+        // SAFETY: bufory żyją do końca wywołania
+        let run = |sql: &str, flags: u32, statement: u64, timeout: u64| {
+            call(|len| unsafe { jd_execute(c, sql.as_ptr(), sql.len(), NO_PARAMS.as_ptr(), 4, 10, flags, statement, timeout, len) })
+        };
+        let cancel = |statement: u64| call(|len| unsafe { jd_cancel(c, statement, len) }).unwrap();
+        let cancelled = Err("57014".to_string());
+        let cursor = |reply: Vec<u8>| u64::from_le_bytes(reply[1..9].try_into().unwrap());
+
+        cancel(7); // nic nie trwa
+        run("SELECT 1", 0, 7, 0).unwrap();
+        assert_eq!(run(FOREVER, 0, 7, 30), cancelled);
+        for (running, target) in [(7, 7), (8, 0)] {
+            std::thread::scope(|s| {
+                let t = s.spawn(|| run(FOREVER, 0, running, 0));
+                std::thread::sleep(Duration::from_millis(50));
+                cancel(99); // inna instrukcja
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(!t.is_finished());
+                while !t.is_finished() {
+                    cancel(target);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(t.join().unwrap(), cancelled);
+            });
+        }
+        // niedoczytany wynik: strumieniowy i policzony od razu (transakcja pisząca)
+        run("CREATE TABLE t (id INT)", 0, 1, 0).unwrap();
+        run("INSERT INTO t SELECT g FROM generate_series(1, 5000) g", 0, 1, 0).unwrap();
+        for autocommit in [1, 0] {
+            call(|len| unsafe { jd_set(c, 1, autocommit, len) }).unwrap();
+            run("UPDATE t SET id = id", 0, 1, 0).unwrap();
+            let open = cursor(run("SELECT id FROM t", 0, 5, 0).unwrap());
+            let other = cursor(run("SELECT id FROM t", 0, 6, 0).unwrap());
+            call(|len| unsafe { jd_fetch(open, 10, len) }).unwrap();
+            cancel(5);
+            assert_eq!(call(|len| unsafe { jd_fetch(open, 10, len) }), cancelled);
+            assert_eq!(call(|len| unsafe { jd_fetch(open, 10, len) }), Err("24000".into()));
+            call(|len| unsafe { jd_fetch(other, 10_000, len) }).unwrap();
+        }
+        // w transakcji: anulowanie to błąd jak każdy inny, także zgłoszone przed startem
+        assert_eq!(run("SELECT 1", CANCELLED, 1, 0), cancelled);
+        assert_eq!(run("SELECT 1", 0, 1, 0), Err("25P02".into()));
+        call(|len| unsafe { jd_rollback(c, len) }).unwrap();
+        run("SAVEPOINT s", 0, 1, 0).unwrap();
+        run("DELETE FROM t WHERE id = 1", 0, 1, 0).unwrap();
+        assert_eq!(run("DELETE FROM t", CANCELLED, 1, 0), cancelled);
+        run("ROLLBACK TO s", CANCELLED, 1, 0).unwrap(); // powrotu nie da się anulować
+        run("SELECT 1", 0, 1, 0).unwrap();
+        // limit liczy tylko pracę silnika, nie przerwy między porcjami
+        let open = cursor(run("SELECT id FROM t", 0, 9, 1000).unwrap());
+        std::thread::sleep(Duration::from_millis(1100));
+        call(|len| unsafe { jd_fetch(open, 10_000, len) }).unwrap();
+        call(|len| unsafe { jd_close(c, len) }).unwrap();
+        cancel(1); // zamknięte połączenie: bez błędu
     }
 
     #[test]

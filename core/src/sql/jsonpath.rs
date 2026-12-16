@@ -1021,9 +1021,9 @@ impl Ctx<'_> {
         e
     }
 
-    /// Twarde błędy (brak zmiennej, zły regex, limity zasobów, zły wzorzec daty) nie są tłumione ani w predykatach, ani przy `silent`.
+    /// Twarde błędy (brak zmiennej, zły regex, limity zasobów, zły wzorzec daty, przerwanie) nie są tłumione ani w predykatach, ani przy `silent`.
     fn is_hard(&self, e: &Error) -> bool {
-        self.failed.get() || matches!(e.sqlstate(), "42704" | "2201B" | "54000" | "54001")
+        self.failed.get() || matches!(e.sqlstate(), "42704" | "2201B" | "54000" | "54001" | "57014")
     }
 }
 

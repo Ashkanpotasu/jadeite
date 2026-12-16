@@ -11,21 +11,36 @@ import java.util.List;
  */
 interface Engine {
     /** Wersja protokołu – musi być równa {@code PROTOCOL} w {@code ffi/src/lib.rs} (FFM i TCP). */
-    int PROTOCOL = 14;
+    int PROTOCOL = 15;
 
     /** Flaga {@link #execute}: zapytanie {@code DatabaseMetaData} (widoki zmaterializowane w {@code information_schema}). */
     int CATALOG = 1;
 
+    /** Flaga {@link #execute}: instrukcję anulowano, zanim ruszyła ({@code cancel()} między instrukcjami wsadu). */
+    int CANCELLED = 2;
+
     // Rodzaje komunikatów TCP (klient → serwer); odpowiedź ma postać bufora biblioteki natywnej: [status][treść].
     int HANDSHAKE = 0, OPEN = 1, CLOSE = 2, EXECUTE = 3, FETCH = 4, CURSOR_CLOSE = 5, COMMIT = 6, ROLLBACK = 7,
-            SET = 8, BACKUP = 9, CHANGE_PASSWORD = 10, CHECKPOINT = 11, LAST_COMMIT = 12, INDEXES = 13, PING = 14;
+            SET = 8, BACKUP = 9, CHANGE_PASSWORD = 10, CHECKPOINT = 11, LAST_COMMIT = 12, INDEXES = 13, PING = 14, CANCEL = 15;
+
+    /** Długość klucza anulowania, który serwer nadaje połączeniu w odpowiedzi na {@link #HANDSHAKE}. */
+    int CANCEL_KEY = 16;
 
     long open(String path, byte[] settings) throws SQLException;
 
     void close(long conn) throws SQLException;
 
-    /** Wykonuje instrukcję; {@code flags}: {@link #CATALOG}. */
-    Wire.Reader execute(long conn, String sql, byte[] params, int fetch, int flags) throws SQLException;
+    /**
+     * Wykonuje instrukcję; {@code flags}: {@link #CATALOG}, {@link #CANCELLED}. {@code statement}: numer dla {@link #cancel}
+     * (niezerowy), {@code timeout}: limit czasu w milisekundach (0 = bez), wspólny dla wykonania i czytania wyniku.
+     */
+    Wire.Reader execute(long conn, String sql, byte[] params, int fetch, int flags, long statement, long timeout) throws SQLException;
+
+    /**
+     * Przerywa instrukcję (0 = wszystkie instrukcje połączenia), która trwa albo ma niedoczytany wynik; inaczej nic nie robi.
+     * Nie czeka na jej koniec. Jedyna metoda, którą wolno wołać z innego wątku w trakcie pozostałych.
+     */
+    void cancel(long conn, long statement) throws SQLException;
 
     Wire.Reader fetch(long cursor, int fetch) throws SQLException;
 

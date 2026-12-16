@@ -1,0 +1,136 @@
+'$.a.datetime()'::jsonpath::text	$."a".datetime()
+'$.a.datetime("yyyy-mm-dd")'::jsonpath::text	$."a".datetime("yyyy-mm-dd")
+'$.a.datetime("yyyy \"T\" x")'::jsonpath::text	$."a".datetime("yyyy \\"T\\" x")
+'$.date().time().time(3).time_tz(0).timestamp( 6 ).timestamp_tz()'::jsonpath::text	$.date().time().time(3).time_tz(0).timestamp(6).timestamp_tz()
+'$.date.time.datetime.time_tz.timestamp.timestamp_tz'::jsonpath::text	$."date"."time"."datetime"."time_tz"."timestamp"."timestamp_tz"
+'$.datetime(1)'::jsonpath::text	ERROR 42601
+'$.datetime($x)'::jsonpath::text	ERROR 42601
+'$.date(1)'::jsonpath::text	ERROR 42601
+'$.time(-1)'::jsonpath::text	ERROR 42601
+'$.time(1.5)'::jsonpath::text	ERROR 42601
+'$.time("3")'::jsonpath::text	ERROR 42601
+'$.time(03)'::jsonpath::text	ERROR 42601
+jsonb_path_query_array('["2026-12-16", "12:34:56", "12:34:56.789", "12:34:56+02", "12:34:56.5-03:30"]', '$[*].datetime()')	["2026-12-16", "12:34:56", "12:34:56.789", "12:34:56+02:00", "12:34:56.5-03:30"]
+jsonb_path_query_array('["2026-12-16", "12:34:56", "12:34:56.789", "12:34:56+02", "12:34:56.5-03:30"]', '$[*].datetime().type()')	["date", "time without time zone", "time without time zone", "time with time zone", "time with time zone"]
+jsonb_path_query_array('["2026-12-16 12:34:56", "2026-12-16T12:34:56.789", "2026-12-16 12:34:56+02", "2026-12-16T12:34:56.5-03:30"]', '$.datetime()')	["2026-12-16T12:34:56", "2026-12-16T12:34:56.789", "2026-12-16T12:34:56+02:00", "2026-12-16T12:34:56.5-03:30"]
+jsonb_path_query_array('["2026-12-16 12:34:56", "2026-12-16T12:34:56.789", "2026-12-16 12:34:56+02", "2026-12-16T12:34:56.5-03:30"]', '$.datetime().type()')	["timestamp without time zone", "timestamp without time zone", "timestamp with time zone", "timestamp with time zone"]
+jsonb_path_query_first('"2026-12-16 12:34:56Z"', '$.datetime()')	"2026-12-16T12:34:56+00:00"
+jsonb_path_query_first('"2026-12-16 12:34:56 EST"', '$.datetime()')	ERROR 22031
+jsonb_path_query_first('"2026-12-16 12:34:56EST"', '$.datetime()')	"2026-12-16T12:34:56-05:00"
+jsonb_path_query_first('"2026-12-16 12:34"', '$.datetime()')	ERROR 22031
+jsonb_path_query_first('"2026-2-3"', '$.datetime()')	"2026-02-03"
+jsonb_path_query_first('"2026-02-30"', '$.datetime()')	ERROR 22031
+jsonb_path_query_first('"abc"', '$.datetime()')	ERROR 22031
+jsonb_path_query_first('"abc"', '$.datetime()', '{}', true)	<NULL>
+jsonb_path_query_first('""', '$.datetime()')	ERROR 22031
+jsonb_path_query_first('"2026-12-16  "', '$.datetime()')	"2026-12-16"
+jsonb_path_query_first('" 2026-12-16"', '$.datetime()')	"2026-12-16"
+jsonb_path_query_first('12', '$.datetime()')	ERROR 22031
+jsonb_path_query_first('null', '$.date()')	ERROR 22031
+jsonb_path_query_first('{}', '$.time()')	ERROR 22031
+jsonb_path_query_first('["2026-12-16"]', 'strict $.datetime()')	ERROR 22031
+jsonb_path_query_first('[]', '$.datetime()')	<NULL>
+jsonb_path_query_first('"16.12.2026"', '$.datetime("dd.mm.yyyy")')	"2026-12-16"
+jsonb_path_query_first('"16.12.2026"', '$.datetime("dd-mm-yyyy")')	ERROR 22007
+jsonb_path_query_first('"16.12.2026"', '$.datetime("dd.mm")')	ERROR 22007
+jsonb_path_query_first('"16.12"', '$.datetime("dd.mm.yyyy")')	ERROR 22007
+jsonb_path_query_first('"16 12 2026"', '$.datetime("dd mm yyyy")')	"2026-12-16"
+jsonb_path_query_first('"16  12 2026"', '$.datetime("dd mm yyyy")')	"2026-12-16"
+jsonb_path_query_first('"16x12"', '$.datetime("ddxmm")')	ERROR 22007
+jsonb_path_exists('"16x12"', '$.datetime("ddxmm")', '{}', true)	ERROR 22007
+jsonb_path_query_first('"2026x12"', '$.datetime("yyyy\"x\"mm")')	"2026-12-01"
+jsonb_path_query_first('"2026y12"', '$.datetime("yyyy\"x\"mm")')	ERROR 22007
+jsonb_path_query_first('"12:34"', '$.datetime("HH24:MI")')	"12:34:00"
+jsonb_path_query_first('"12:34"', '$.datetime("HH24:MI").type()')	"time without time zone"
+jsonb_path_query_first('"02:34 PM"', '$.datetime("HH12:MI PM")')	"14:34:00"
+jsonb_path_query_first('"14:34 PM"', '$.datetime("HH12:MI PM")')	ERROR 22007
+jsonb_path_query_first('"25:00"', '$.datetime("HH24:MI")')	ERROR 22008
+jsonb_path_query_first('"12:34 +5"', '$.datetime("HH24:MI TZH")')	"12:34:00+05:00"
+jsonb_path_query_first('"12:34 +05:20"', '$.datetime("HH24:MI TZH:TZM")')	"12:34:00+05:20"
+jsonb_path_query_first('"12:34 -05:20"', '$.datetime("HH24:MI TZH:TZM").type()')	"time with time zone"
+jsonb_path_query_first('"2026-12-16 12:34 +05:20"', '$.datetime("yyyy-mm-dd HH24:MI TZH:TZM")')	"2026-12-16T12:34:00+05:20"
+jsonb_path_query_first('"2026-12-16 +05"', '$.datetime("yyyy-mm-dd TZH")')	ERROR 22007
+jsonb_path_query_first('"+05"', '$.datetime("TZH")')	ERROR 22007
+jsonb_path_query_first('""', '$.datetime("")')	ERROR 22007
+jsonb_path_query_first('"12:34:56.789"', '$.datetime("HH24:MI:SS.FF1")')	"12:34:56.8"
+jsonb_path_query_first('"12:34:56.789"', '$.datetime("HH24:MI:SS.FF3")')	"12:34:56.789"
+jsonb_path_query_first('"12:34:56.789"', '$.datetime("HH24:MI:SS.MS")')	"12:34:56.789"
+jsonb_path_query_first('"45296"', '$.datetime("SSSS")')	"12:34:56"
+jsonb_path_query_first('"16 Dec 2026"', '$.datetime("dd Mon yyyy")')	"2026-12-16"
+jsonb_path_query_first('"2026-350"', '$.datetime("yyyy-ddd")')	"2026-12-16"
+jsonb_path_query_array('["2026-12-16", "2026-12-16 12:34:56"]', '$.date()')	["2026-12-16", "2026-12-16"]
+jsonb_path_query_first('"12:34:56"', '$.date()')	ERROR 22031
+jsonb_path_query_first('"abc"', '$.date()')	ERROR 22031
+jsonb_path_query_first('"2026-12-16 12:34:56+02"', '$.date()')	ERROR 0A000
+jsonb_path_exists('"2026-12-16 12:34:56+02"', '$.date()', '{}', true)	ERROR 0A000
+jsonb_path_query_array('["12:34:56.789", "2026-12-16 12:34:56"]', '$.time()')	["12:34:56.789", "12:34:56"]
+jsonb_path_query_first('"2026-12-16"', '$.time()')	ERROR 22031
+jsonb_path_query_first('"12:34:56+02"', '$.time()')	ERROR 0A000
+jsonb_path_query_first('"2026-12-16 12:34:56+02"', '$.time()')	ERROR 0A000
+jsonb_path_query_first('"12:34:56+02"', '$.time_tz()')	"12:34:56+02:00"
+jsonb_path_query_first('"12:34:56"', '$.time_tz()')	ERROR 0A000
+jsonb_path_query_first('"2026-12-16"', '$.time_tz()')	ERROR 22031
+jsonb_path_query_first('"2026-12-16 12:34:56"', '$.time_tz()')	ERROR 22031
+jsonb_path_query_first('"2026-12-16 12:34:56+02"', '$.time_tz()')	"10:34:56+00:00"
+jsonb_path_query_array('["2026-12-16", "2026-12-16 12:34:56.789"]', '$.timestamp()')	["2026-12-16T00:00:00", "2026-12-16T12:34:56.789"]
+jsonb_path_query_first('"12:34:56"', '$.timestamp()')	ERROR 22031
+jsonb_path_query_first('"2026-12-16 12:34:56+02"', '$.timestamp()')	ERROR 0A000
+jsonb_path_query_first('"2026-12-16 12:34:56+02"', '$.timestamp_tz()')	"2026-12-16T12:34:56+02:00"
+jsonb_path_query_first('"2026-12-16"', '$.timestamp_tz()')	ERROR 0A000
+jsonb_path_query_first('"2026-12-16 12:34:56"', '$.timestamp_tz()')	ERROR 0A000
+jsonb_path_query_first('"12:34:56+02"', '$.timestamp_tz()')	ERROR 22031
+jsonb_path_query_first('"12:34:56.789"', '$.time(0)')	"12:34:57"
+jsonb_path_query_first('"12:34:56.789"', '$.time(2)')	"12:34:56.79"
+jsonb_path_query_first('"12:34:56.789"', '$.time(10)')	"12:34:56.789"
+jsonb_path_query_first('"12:34:56.789"', '$.time(12345678901)')	ERROR 22031
+jsonb_path_query_first('"23:59:59.9"', '$.time(0)')	"24:00:00"
+jsonb_path_query_first('"12:34:56.789+01"', '$.time_tz(1)')	"12:34:56.8+01:00"
+jsonb_path_query_first('"2026-12-31 23:59:59.96"', '$.timestamp(1)')	"2027-01-01T00:00:00"
+jsonb_path_query_first('"2026-12-31 23:59:59.96+01"', '$.timestamp_tz(1)')	"2027-01-01T00:00:00+01:00"
+jsonb_path_query_first('"abc"', '$.time(2)')	ERROR 22031
+jsonb_path_query_first('"2026-12-16 12:34:56+02"', '$.datetime().string()')	"2026-12-16T12:34:56+02:00"
+jsonb_path_query_first('"2026-12-16"', '$.datetime().size()')	1
+jsonb_path_query_first('"2026-12-16"', '$.datetime() + 1')	ERROR 22038
+jsonb_path_match('"2026-12-16"', '$.datetime() starts with "2026"')	<NULL>
+jsonb_path_match('"2026-12-16"', '$.datetime() like_regex "2026"')	<NULL>
+jsonb_path_query_first('"2026-12-16"', '$.datetime().date()')	ERROR 22031
+jsonb_path_match('["2026-12-16", "2026-12-17"]', '$[0].datetime() < $[1].datetime()')	t
+jsonb_path_match('["2026-12-16", "2026-12-16 00:00:00"]', '$[0].datetime() == $[1].datetime()')	t
+jsonb_path_match('["2026-12-16 12:00:00+00", "2026-12-16 14:00:00+02"]', '$[0].datetime() == $[1].datetime()')	t
+jsonb_path_match('["2026-12-16", "2026-12-16 12:00:00+00"]', '$[0].datetime() < $[1].datetime()')	ERROR 0A000
+jsonb_path_exists('{"a": "2026-12-16", "b": "2026-12-16 12:00:00+00"}', '$ ? (@.a.datetime() < @.b.datetime())', '{}', true)	ERROR 0A000
+jsonb_path_match('["12:00:00", "12:00:00+00"]', '$[0].datetime() < $[1].datetime()')	ERROR 0A000
+jsonb_path_match('["12:00:00+00", "14:00:00+02"]', '$[0].datetime() == $[1].datetime()')	f
+jsonb_path_match('["12:00:00+00", "14:00:00+02"]', '$[0].datetime() > $[1].datetime()')	t
+jsonb_path_match('["2026-12-16", "12:00:00"]', '$[0].datetime() < $[1].datetime()')	<NULL>
+jsonb_path_match('"2026-12-16"', '$.datetime() == null')	f
+jsonb_path_match('"2026-12-16"', '$.datetime() != null')	t
+jsonb_path_match('"2026-12-16"', '$.datetime() == "2026-12-16"')	<NULL>
+jsonb_path_query_array('["2026-12-15", "2026-12-16", "x", 5, "2026-12-17"]', '$[*] ? (@.datetime() >= "16.12.2026".datetime("dd.mm.yyyy"))')	["2026-12-16", "2026-12-17"]
+'["2026-12-15", "2026-12-17"]'::jsonb @? '$[*] ? (@.date() > "2026-12-16".date())'	t
+'["2026-12-15", "2026-12-17"]'::jsonb @@ '$[*].date() > "2026-12-17".date()'	f
+'"2026-12-16"'::jsonb @@ '$.datetime() < "2026-12-16 12:00:00+00".datetime()'	ERROR 0A000
+jsonb_path_query_first_tz('"2026-12-16 23:34:56-02"', '$.date()')	"2026-12-17"
+jsonb_path_query_first_tz('"2026-12-16 23:34:56"', '$.timestamp_tz()')	"2026-12-16T23:34:56+00:00"
+jsonb_path_query_first_tz('"2026-12-16 23:34:56-02"', '$.date()')	"2026-12-17"
+jsonb_path_query_first_tz('"2026-12-16 23:34:56-02"', '$.time()')	"02:34:56"
+jsonb_path_query_first_tz('"23:34:56-02"', '$.time()')	"23:34:56"
+jsonb_path_query_first_tz('"2026-12-16 23:34:56-02"', '$.time_tz()')	"02:34:56+01:00"
+jsonb_path_query_first('"2026-12-16 23:34:56-02"', '$.time_tz()')	"02:34:56+01:00"
+jsonb_path_query_first_tz('"2026-12-16 23:34:56-02"', '$.timestamp()')	"2026-12-17T02:34:56"
+jsonb_path_query_first_tz('"2026-12-16 23:34:56-02"', '$.timestamp_tz()')	"2026-12-16T23:34:56-02:00"
+jsonb_path_query_first_tz('"2026-12-16"', '$.timestamp_tz()')	"2026-12-16T00:00:00+01:00"
+jsonb_path_query_first_tz('"2026-07-16"', '$.timestamp_tz()')	"2026-07-16T00:00:00+02:00"
+jsonb_path_query_first_tz('"2026-03-29 02:30:00"', '$.timestamp_tz()')	"2026-03-29T02:30:00+01:00"
+jsonb_path_query_first_tz('"2026-10-25 02:30:00"', '$.timestamp_tz()')	"2026-10-25T02:30:00+01:00"
+jsonb_path_query_first_tz('"12:34:56"', '$.date()')	ERROR 22031
+jsonb_path_query_first_tz('"2026-12-16 12:34:56"', '$.time_tz()')	ERROR 22031
+jsonb_path_query_array_tz('["2026-12-16", "2026-12-15 23:30:00+00", "2026-12-15 22:30:00+00"]', '$[*] ? (@.datetime() >= "2026-12-16".datetime())')	["2026-12-16", "2026-12-15 23:30:00+00"]
+jsonb_path_match_tz('["2026-12-16 00:00:00", "2026-12-15 23:00:00+00"]', '$[0].datetime() == $[1].datetime()')	t
+jsonb_path_exists_tz('{"a": "2026-12-16", "b": "2026-12-16 12:00:00+00"}', '$ ? (@.a.datetime() < @.b.datetime())')	t
+jsonb_path_match_tz('["2026-12-16", "12:00:00"]', '$[0].datetime() < $[1].datetime()')	<NULL>
+jsonb_path_query_first('"2026-12-16 12:34:56+05"', '$.datetime()')	"2026-12-16T12:34:56+05:00"
+jsonb_path_query_first_tz('"12:34:56"', '$.time_tz()')	"12:34:56+05:30"
+jsonb_path_match_tz('["12:00:00", "06:30:00+00"]', '$[0].datetime() == $[1].datetime()')	f
+jsonb_path_match_tz('["12:00:00", "06:30:00+00"]', '$[0].datetime() < $[1].datetime()')	t
+jsonb_path_query_first_tz('"2026-12-16"', '$.timestamp_tz()')	"2026-12-16T00:00:00+05:30"

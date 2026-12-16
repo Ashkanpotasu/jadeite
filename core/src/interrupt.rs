@@ -1,0 +1,291 @@
+//! Przerywanie trwającej instrukcji: `Statement.cancel()` i `Statement.setQueryTimeout` z JDBC.
+//!
+//! Instrukcji nie da się zatrzymać z zewnątrz, więc sama sprawdza znacznik w miejscach, przez które przechodzi każda długa praca:
+//! odczyt strony, wiersz sprawdzany warunkiem, wiersz wyniku, czekanie na pisarza. Znacznik leży w zmiennej wątku (jak strefa
+//! sesji), więc funkcje rdzenia nie dostają dodatkowego argumentu. Przerwanie to zwykły błąd SQL `57014`, jak w PostgreSQL.
+//!
+//! Commit i rollback działają pod [`shield`]: po zapisaniu commitu nie wolno zgłosić, że instrukcję anulowano.
+
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::error::{Result, sql_err};
+
+/// Co które wywołanie [`check`] naprawdę sprawdza znacznik i zegar; pozostałe tylko zmniejszają licznik, bo wołamy je dla każdego wiersza.
+const CHECK_EVERY: u32 = 8;
+
+struct Current {
+    interrupt: Arc<Interrupt>,
+    deadline: Option<Instant>,
+    /// Testy: numer sprawdzenia.
+    #[cfg(test)]
+    checks: Cell<u32>,
+    /// Testy: przerwij przy tym sprawdzeniu, żeby przejść przez wszystkie po kolei.
+    #[cfg(test)]
+    stop_at: Option<u32>,
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Current>> = const { RefCell::new(None) };
+    /// Ile wywołań [`check`] pominąć. Osobna zmienna bez destruktora: dostęp do niej jest dużo tańszy niż do `CURRENT`.
+    static SKIP: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Ustawia bieżącą instrukcję wątku; najbliższe sprawdzenie będzie pełne.
+fn enter(current: Option<Current>) -> Restore {
+    SKIP.set(0);
+    Restore(CURRENT.replace(current))
+}
+
+/// Uchwyt do przerwania jednej instrukcji z innego wątku (sterownik JDBC).
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct Interrupt(AtomicBool);
+
+impl Interrupt {
+    /// Przerywa instrukcję przy jej najbliższym sprawdzeniu; nie czeka na nią.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Wykonuje `f`, którą można przerwać przez [`cancel`](Self::cancel) albo która sama przerwie się po czasie `limit`.
+    pub fn run<T>(self: &Arc<Self>, limit: Option<Duration>, f: impl FnOnce() -> T) -> T {
+        let deadline = limit.and_then(|l| Instant::now().checked_add(l));
+        let _restore = enter(Some(Current {
+            interrupt: self.clone(),
+            deadline,
+            #[cfg(test)]
+            checks: Cell::new(0),
+            #[cfg(test)]
+            stop_at: None,
+        }));
+        f()
+    }
+}
+
+/// Przywraca poprzedni stan wątku (także po błędzie albo panice).
+struct Restore(Option<Current>);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        SKIP.set(0);
+        CURRENT.set(self.0.take());
+    }
+}
+
+/// Do końca życia wyniku nic nie przerywa pracy tego wątku.
+#[must_use]
+pub(crate) fn shield() -> impl Drop {
+    enter(None)
+}
+
+/// Błąd, gdy bieżącą instrukcję anulowano albo minął jej czas.
+#[inline]
+pub(crate) fn check() -> Result<()> {
+    match SKIP.get() {
+        0 => check_now(),
+        n => {
+            SKIP.set(n - 1);
+            Ok(())
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn check_now() -> Result<()> {
+    CURRENT.with_borrow(|c| {
+        // bez instrukcji do przerwania nie ma czego sprawdzać aż do `enter`, które zeruje licznik
+        SKIP.set(c.as_ref().map_or(u32::MAX, Current::skip));
+        c.as_ref().map_or(Ok(()), Current::check)
+    })
+}
+
+/// Jak [`check`], ale bez pomijania. Zwraca, czy instrukcję w ogóle można przerwać.
+#[doc(hidden)]
+pub fn check_interrupt() -> Result<bool> {
+    CURRENT.with_borrow(|c| c.as_ref().map_or(Ok(false), |c| c.check().map(|()| true)))
+}
+
+impl Current {
+    fn skip(&self) -> u32 {
+        #[cfg(test)]
+        if self.stop_at.is_some() {
+            return 0;
+        }
+        CHECK_EVERY - 1
+    }
+
+    fn check(&self) -> Result<()> {
+        #[cfg(test)]
+        {
+            self.checks.set(self.checks.get() + 1);
+            if self.stop_at.is_some_and(|n| self.checks.get() >= n) {
+                self.interrupt.cancel();
+            }
+        }
+        if self.interrupt.0.load(Ordering::Relaxed) {
+            return Err(sql_err("57014", "canceling statement due to user request"));
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(sql_err("57014", "canceling statement due to statement timeout"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Db, Error, Value};
+
+    /// Wykonuje `f`, przerywając ją przy `n`-tym sprawdzeniu.
+    fn stopped<T>(n: u32, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let current = Current { interrupt: Arc::default(), deadline: None, checks: Cell::new(0), stop_at: Some(n) };
+        let _restore = enter(Some(current));
+        f()
+    }
+
+    fn is_cancel<T>(r: &Result<T>) -> bool {
+        matches!(r, Err(e) if e.sqlstate() == "57014")
+    }
+
+    const TABLES: [&str; 4] = ["t", "c", "v", "m"];
+
+    /// Cała treść bazy: wiersze tabel i lista indeksów.
+    fn content(db: &Db) -> String {
+        let mut out = String::new();
+        for table in TABLES {
+            // po CREATE/ALTER tabela może mieć inne kolumny, ale nigdy nie znika
+            let rows = db.query(&format!("SELECT * FROM {table} ORDER BY id"), &[]).unwrap();
+            out += &rows.map(|r| format!("{:?}\n", r.unwrap().values())).collect::<String>();
+        }
+        out + &format!("{:?}", db.indexes().unwrap())
+    }
+
+    /// Przerwanie w dowolnym miejscu instrukcji: albo błąd i baza bez zmian, albo sukces ze wszystkimi zmianami.
+    /// Nigdy „anulowano” po zatwierdzeniu, uszkodzone drzewo ani zablokowany pisarz.
+    #[test]
+    fn statements_are_atomic_at_every_check() {
+        let db = Db::memory_with(crate::Options { cache_pages: 16, ..Default::default() }).unwrap();
+        for sql in [
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT UNIQUE, s TEXT, j JSONB)",
+            "CREATE INDEX t_s ON t (left(s, 20))",
+            "CREATE INDEX t_j ON t USING gin (j)",
+            "CREATE TABLE c (id INT PRIMARY KEY, t INT REFERENCES t ON DELETE CASCADE)",
+            "CREATE TABLE v (id INT PRIMARY KEY, e VECTOR(3))",
+            "CREATE INDEX v_e ON v USING hnsw (e vector_l2_ops)",
+            "INSERT INTO t SELECT g, g, repeat('x', g * 7 % 1500), jsonb_build_object('k', g % 9) FROM generate_series(1, 300) g",
+            "INSERT INTO c SELECT g, g % 300 + 1 FROM generate_series(1, 400) g",
+            "INSERT INTO v SELECT g, ARRAY[g, g % 7, g % 11]::vector FROM generate_series(1, 60) g",
+            "CREATE MATERIALIZED VIEW m AS SELECT a AS id, count(*) AS n FROM t JOIN c ON c.t = t.id GROUP BY a",
+        ] {
+            db.execute(sql, &[]).unwrap();
+        }
+        let mut stops = 0;
+        for sql in [
+            "INSERT INTO t SELECT g, g, 'new', '{\"k\": 1}' FROM generate_series(301, 400) g",
+            "UPDATE t SET a = a + 1000, s = s || 'y', j = '{\"z\": [1, 2]}' WHERE id % 3 = 0",
+            "INSERT INTO t VALUES (1, 5000, 'up', NULL), (900, 900, 'in', NULL) ON CONFLICT (id) DO UPDATE SET s = EXCLUDED.s",
+            "MERGE INTO t USING (SELECT * FROM c) x ON t.id = x.id WHEN MATCHED THEN UPDATE SET s = 'merged' WHEN NOT MATCHED THEN INSERT (id) VALUES (x.id + 2000)",
+            "DELETE FROM t WHERE id % 5 = 0",
+            "UPDATE v SET e = e + '[1,1,1]'::vector WHERE id % 4 = 0",
+            "DELETE FROM v WHERE id % 6 = 0",
+            "CREATE INDEX t_low ON t (left(lower(s), 30), a DESC)",
+            "ALTER TABLE t ALTER COLUMN s TYPE VARCHAR(2000) USING upper(s)",
+            "ALTER TABLE c ADD COLUMN extra INT DEFAULT 5",
+            "REFRESH MATERIALIZED VIEW m",
+            "DROP INDEX t_j",
+            "DELETE FROM c",
+        ] {
+            let before = content(&db);
+            let mut n = 1;
+            loop {
+                let r = stopped(n, || db.execute(sql, &[]));
+                if !is_cancel(&r) {
+                    r.unwrap_or_else(|e| panic!("{sql}: {e}"));
+                    break;
+                }
+                stops += 1;
+                assert!(content(&db) == before, "{sql}, stop at {n}");
+                db.check_integrity().unwrap_or_else(|e| panic!("{sql}, stop at {n}: {e}"));
+                // ta sama instrukcja w transakcji z savepointem: powrót i dalsza praca
+                let mut tx = db.begin().unwrap();
+                tx.execute("INSERT INTO c (id) VALUES (-1)", &[]).unwrap();
+                tx.savepoint("s").unwrap();
+                assert!(is_cancel(&stopped(n, || tx.execute(sql, &[]))), "{sql}, stop at {n}");
+                assert!(matches!(tx.execute("DELETE FROM c", &[]), Err(Error::TransactionAborted)));
+                tx.rollback_to("s").unwrap();
+                tx.execute("DELETE FROM c WHERE id = -1", &[]).unwrap();
+                tx.commit().unwrap();
+                assert!(content(&db) == before, "{sql}, savepoint, stop at {n}");
+                db.check_integrity().unwrap_or_else(|e| panic!("{sql}, savepoint, stop at {n}: {e}"));
+                n += 1 + n / if cfg!(debug_assertions) { 2 } else { 12 };
+            }
+            assert!(n > 1, "{sql} was never interrupted");
+            assert!(content(&db) != before || sql.starts_with("REFRESH"), "{sql} changed nothing");
+            db.check_integrity().unwrap();
+        }
+        assert!(stops > 100, "{stops}");
+    }
+
+    /// Długie zapytania bez odczytu stron też dają się przerwać, a limit czasu działa bez pomocy z zewnątrz.
+    #[test]
+    fn long_queries_stop_in_time() {
+        let db = Db::memory().unwrap();
+        db.execute("CREATE TABLE t (id INT)", &[]).unwrap();
+        db.execute("INSERT INTO t SELECT g FROM generate_series(1, 3000) g", &[]).unwrap();
+        for sql in [
+            "SELECT count(*) FROM generate_series(1, 4000000000) g",
+            "SELECT count(*) FROM t a, t b, t c WHERE a.id + b.id + c.id = 0",
+            "SELECT count(*) FROM generate_series(1, 100000) a JOIN generate_series(1, 100000) b ON a + b = 0",
+            "WITH RECURSIVE r AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM r) SELECT count(*) FROM r",
+            "SELECT g FROM generate_series(1, 4000000000) g WHERE g < 0",
+            "SELECT count(*) FROM generate_series(1, 4000000000) g WHERE repeat('a', 60) ~ 'a*a*b'",
+            "SELECT min(g) OVER (ORDER BY g ROWS BETWEEN 50000 PRECEDING AND CURRENT ROW) FROM generate_series(1, 200000) g",
+            "SELECT (SELECT count(*) FROM t b WHERE b.id > a.id) FROM t a, t c",
+            "INSERT INTO t SELECT g FROM generate_series(1, 2000000000) g",
+        ] {
+            let run = || match sql.starts_with("INSERT") {
+                true => db.execute(sql, &[]).map(drop),
+                false => db.query(sql, &[]).and_then(|r| r.collect::<Result<Vec<_>>>()).map(drop),
+            };
+            let started = Instant::now();
+            let r = Arc::new(Interrupt::default()).run(Some(Duration::from_millis(50)), run);
+            assert_eq!(r.unwrap_err().to_string(), "canceling statement due to statement timeout (SQLSTATE 57014)", "{sql}");
+            // z dużym zapasem: w debug jeden wiersz z regexem trwa setki milisekund
+            assert!(started.elapsed() < Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 5 }), "{sql}: {:?}", started.elapsed());
+
+            let interrupt = Arc::new(Interrupt::default());
+            let r = std::thread::scope(|s| {
+                let other = interrupt.clone();
+                s.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(20));
+                    other.cancel();
+                });
+                interrupt.run(None, run)
+            });
+            assert_eq!(r.unwrap_err().to_string(), "canceling statement due to user request (SQLSTATE 57014)", "{sql}");
+        }
+        assert_eq!(db.query("SELECT count(*) FROM t", &[]).unwrap().next().unwrap().unwrap()[0], Value::BigInt(3000));
+    }
+
+    /// Czekanie na pisarza: przerwane przed `busy_timeout`, a kolejka działa dalej.
+    #[test]
+    fn waiting_for_the_writer_stops() {
+        let db = Db::memory().unwrap();
+        db.execute("CREATE TABLE t (id INT)", &[]).unwrap();
+        let tx = db.begin().unwrap();
+        let started = Instant::now();
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| db.execute("INSERT INTO t VALUES (1)", &[]));
+            let stopped = s.spawn(|| Arc::new(Interrupt::default()).run(Some(Duration::from_millis(60)), || db.execute("INSERT INTO t VALUES (2)", &[])));
+            assert!(is_cancel(&stopped.join().unwrap()));
+            assert!(started.elapsed() < Duration::from_secs(5));
+            drop(tx);
+            assert_eq!(waiting.join().unwrap().unwrap(), 1);
+        });
+    }
+}

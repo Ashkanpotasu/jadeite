@@ -375,6 +375,14 @@ public final class JadeiteConnection implements Connection {
         if (executor == null) {
             throw new SQLException("executor is null", "HY009");
         }
+        if (closed) {
+            return;
+        }
+        try {
+            engine.cancel(handle, 0); // bez tego close() czekałoby na koniec trwającej instrukcji
+        } catch (SQLException ignored) {
+            // zerwane połączenie z serwerem: i tak je zamykamy
+        }
         close();
     }
 

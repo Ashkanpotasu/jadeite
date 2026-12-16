@@ -37,6 +37,7 @@ mod cache;
 mod compress;
 mod crypto;
 mod error;
+mod interrupt;
 mod overflow;
 mod page;
 mod pager;
@@ -59,6 +60,8 @@ pub use restore::{RestoreOptions, Restored, Until, prune_archive, restore};
 pub use error::{Error, Result, SqlError};
 pub use page::PAGE_SIZE;
 pub use session::Session;
+#[doc(hidden)]
+pub use interrupt::{Interrupt, check_interrupt};
 #[doc(hidden)]
 pub use sql::{RowsZone, SessionHandle, SettingsMark, catalog_scope, parse_jsonpath, value_offset};
 pub use sql::{

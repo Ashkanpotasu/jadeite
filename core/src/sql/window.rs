@@ -12,6 +12,7 @@ use super::plan::{SortKey, row_count};
 use super::run::{self, Accumulator, Cx, compare_keys};
 use super::types::{DataType, Value, compare};
 use crate::error::{Result, sql_err, sql_err_at, no_match};
+use crate::interrupt;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Window {
@@ -515,6 +516,7 @@ impl Partition<'_, '_> {
         let nn_end = vals.iter().rposition(|v| !v.is_null()).map_or(nn_start, |p| p + 1);
         let mut ranges = Vec::with_capacity(len);
         for i in 0..len {
+            interrupt::check()?;
             let v = &vals[i];
             let peers = &self.peers[i];
             let boundary = |at: At, off: &Option<Value>, is_from: bool| -> Result<usize> {
@@ -553,6 +555,7 @@ impl Partition<'_, '_> {
         let mut tiles = None;
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
+            interrupt::check()?;
             let peers = &self.peers[i];
             let value_at = |row: Option<usize>| row.map_or(Ok(Value::Null), |r| self.eval(&w.args[0], r));
             out.push(match &w.func {
@@ -617,6 +620,7 @@ impl Partition<'_, '_> {
         if end == At::Last && start != At::First && !a.order_sensitive() {
             seen = len..len;
             for i in (0..len).rev() {
+                interrupt::check()?;
                 for r in (frame(i).start..seen.start).rev() {
                     acc.add(a, &self.rows[r], cx)?;
                 }
@@ -626,6 +630,7 @@ impl Partition<'_, '_> {
             return Ok(out);
         }
         for i in 0..len {
+            interrupt::check()?;
             let f = frame(i);
             if i > 0 && f == seen {
                 out[i] = out[i - 1].clone();

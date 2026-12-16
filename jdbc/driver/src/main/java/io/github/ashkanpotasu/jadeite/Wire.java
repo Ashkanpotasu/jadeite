@@ -12,6 +12,7 @@ import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.SQLInvalidAuthorizationSpecException;
 import java.sql.SQLNonTransientConnectionException;
 import java.sql.SQLSyntaxErrorException;
+import java.sql.SQLTimeoutException;
 import java.sql.SQLTransactionRollbackException;
 import java.sql.SQLTransientException;
 import java.time.Duration;
@@ -494,6 +495,8 @@ final class Wire {
             case "28" -> new SQLInvalidAuthorizationSpecException(m, state);
             case "40" -> new SQLTransactionRollbackException(m, state);
             case "42" -> new SQLSyntaxErrorException(m, state);
+            // limit czasu to w JDBC osobny wyjątek; cancel() daje ten sam kod, ale zwykły SQLException
+            case "57" -> state.equals("57014") && message.endsWith("statement timeout") ? new SQLTimeoutException(m, state) : new SQLException(m, state);
             case "55" -> state.equals("55P03") ? new SQLTransientException(m, state) : new SQLException(m, state);
             default -> new SQLException(m, state);
         };

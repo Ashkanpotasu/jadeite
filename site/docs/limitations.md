@@ -63,7 +63,9 @@ supported); Jadeite never silently does something different.
 ## JDBC
 
 - **Not yet supported:** `CallableStatement`, `ParameterMetaData`, `getBlob` / `getClob` (`getBytes` and
-  `getString` work), scrollable and updatable result sets, `Statement.cancel` and query timeouts.
+  `getString` work), scrollable and updatable result sets.
+- **`Statement.cancel` and `setQueryTimeout`** (0.6.0) do not interrupt an in-memory sort (the statement stops right after it),
+  a backup or a checkpoint.
 - **Settings are per database:** `busyTimeout` and the other settings are taken from the first connection to a
   database.
 - **In-memory databases** with `keepAlive=true` live until the process ends; there is no `SHUTDOWN` yet.
@@ -75,7 +77,6 @@ supported); Jadeite never silently does something different.
 - **`restore` and `pruneArchive` are local operations** — run them on the server host; over a server connection
   they give `0A000`.
 - **One writer per database**, as embedded; `busyTimeout` applies on the server.
-- **No query timeouts or cancellation over the network** (as in embedded JDBC).
 - Backup targets and the WAL archive directory are confined to the server directory.
 
 ## Encryption, backup and recovery

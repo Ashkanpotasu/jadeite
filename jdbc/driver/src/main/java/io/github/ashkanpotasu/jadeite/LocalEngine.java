@@ -20,8 +20,13 @@ final class LocalEngine implements Engine {
     }
 
     @Override
-    public Wire.Reader execute(long conn, String sql, byte[] params, int fetch, int flags) throws SQLException {
-        return Native.execute(conn, sql, params, fetch, flags);
+    public Wire.Reader execute(long conn, String sql, byte[] params, int fetch, int flags, long statement, long timeout) throws SQLException {
+        return Native.execute(conn, sql, params, fetch, flags, statement, timeout);
+    }
+
+    @Override
+    public void cancel(long conn, long statement) throws SQLException {
+        Native.cancel(conn, statement);
     }
 
     @Override

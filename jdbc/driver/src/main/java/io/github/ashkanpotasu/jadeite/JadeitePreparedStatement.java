@@ -124,19 +124,13 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
         checkOpen();
         List<Object[]> todo = new ArrayList<>(batch);
         batch.clear();
-        long[] counts = new long[todo.size()];
-        for (int i = 0; i < todo.size(); i++) {
-            try {
-                if (run(sql, encode(todo.get(i)), returning)) {
-                    closeResults();
-                    throw unexpectedRows();
-                }
-                counts[i] = getLargeUpdateCount();
-            } catch (SQLException e) {
-                throw batchFailure(e, Arrays.copyOf(counts, i));
+        return runBatch(todo.size(), i -> {
+            if (run(sql, encode(todo.get(i)), returning)) {
+                closeResults();
+                throw unexpectedRows();
             }
-        }
-        return counts;
+            return getLargeUpdateCount();
+        });
     }
 
     @Override

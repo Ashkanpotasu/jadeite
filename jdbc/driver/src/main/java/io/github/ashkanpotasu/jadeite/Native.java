@@ -39,6 +39,7 @@ final class Native {
     private static final MethodHandle OPEN;
     private static final MethodHandle CLOSE;
     private static final MethodHandle EXECUTE;
+    private static final MethodHandle CANCEL;
     private static final MethodHandle FETCH;
     private static final MethodHandle CURSOR_CLOSE;
     private static final MethodHandle DESCRIBE;
@@ -70,7 +71,8 @@ final class Native {
         FREE = linker.downcallHandle(find(lib, "jd_free"), FunctionDescriptor.ofVoid(PTR, SIZE));
         OPEN = handle(linker, lib, "jd_open", PTR, SIZE, PTR, SIZE);
         CLOSE = handle(linker, lib, "jd_close", U64);
-        EXECUTE = handle(linker, lib, "jd_execute", U64, PTR, SIZE, PTR, SIZE, U32, U32);
+        EXECUTE = handle(linker, lib, "jd_execute", U64, PTR, SIZE, PTR, SIZE, U32, U32, U64, U64);
+        CANCEL = handle(linker, lib, "jd_cancel", U64, U64);
         FETCH = handle(linker, lib, "jd_fetch", U64, U32);
         CURSOR_CLOSE = handle(linker, lib, "jd_cursor_close", U64);
         DESCRIBE = handle(linker, lib, "jd_describe", U64, PTR, SIZE);
@@ -211,13 +213,27 @@ final class Native {
         }
     }
 
-    /** Wykonuje instrukcję. {@code flags}: {@link Engine#CATALOG}. */
-    static Wire.Reader execute(long conn, String sql, byte[] params, int fetch, int flags) throws SQLException {
+    /** Wykonuje instrukcję; argumenty jak w {@link Engine#execute}. */
+    static Wire.Reader execute(long conn, String sql, byte[] params, int fetch, int flags, long statement, long timeout)
+            throws SQLException {
         try (Arena a = Arena.ofConfined()) {
             byte[] s = utf8(sql);
             MemorySegment len = a.allocate(SIZE);
-            MemorySegment r = (MemorySegment) EXECUTE.invokeExact(conn, bytes(a, s), (long) s.length, bytes(a, params), (long) params.length, fetch, flags, len);
+            MemorySegment r = (MemorySegment) EXECUTE.invokeExact(conn, bytes(a, s), (long) s.length, bytes(a, params), (long) params.length,
+                    fetch, flags, statement, timeout, len);
             return reply(r, len);
+        } catch (SQLException | RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Przerywa instrukcję połączenia (0 = wszystkie); wolno wołać, gdy inny wątek jest w {@link #execute}. */
+    static void cancel(long conn, long statement) throws SQLException {
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment len = a.allocate(SIZE);
+            reply((MemorySegment) CANCEL.invokeExact(conn, statement, len), len);
         } catch (SQLException | RuntimeException | Error e) {
             throw e;
         } catch (Throwable e) {

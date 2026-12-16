@@ -27,6 +27,7 @@ use super::window;
 use super::zone;
 use crate::btree::Source;
 use crate::error::{Result, sql_err};
+use crate::interrupt;
 
 /// Kontekst wykonania: skąd czytać strony i wartości parametrów.
 pub struct Cx<'a> {
@@ -185,6 +186,7 @@ impl<'a> Cx<'a> {
     }
 
     fn accepts(&self, filter: Option<&Bound>, row: &[Value]) -> Result<bool> {
+        interrupt::check()?;
         Ok(match filter {
             Some(f) => eval_bool(f, row, Some(self))? == Some(true),
             None => true,
@@ -689,6 +691,7 @@ impl Query {
 
     /// Następny wiersz z FROM spełniający WHERE (albo już zebrany).
     fn input(&mut self, cx: &Cx) -> Result<Option<Vec<Value>>> {
+        interrupt::check()?;
         if let Some(rows) = &mut self.collected {
             return Ok(rows.next());
         }

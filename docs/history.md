@@ -522,3 +522,21 @@ danych, więc sam SQLSTATE nie wystarcza – twardy błąd zaznacza `Ctx::hard`.
 Indeksy: `.time_tz()` z chwili i skróty stref we wzorcu czytają strefę sesji także w funkcjach bez `_tz`, a PostgreSQL uważa te funkcje za niezmienne.
 Dlatego indeks na takiej ścieżce wolno utworzyć, ale jest liczony w UTC i używany tylko przez sesje w UTC (`jsonpath::watch_zone`).
 Sondy: `data/postgres/jsonpath_datetime.sql`.
+Pętla CI domknięta 16 grudnia 2026: `jsonpath_datetime.expected` (136 wyrażeń) zgodny od pierwszego razu.
+
+## 18n: `Statement.cancel()` i `setQueryTimeout` (16 grudnia 2026)
+
+Wątku wykonującego instrukcję nie da się bezpiecznie zatrzymać z zewnątrz, więc sama sprawdza znacznik (`core/src/interrupt.rs`). Leży on w zmiennej wątku,
+jak strefa sesji, a sprawdzenie jest w jednym miejscu dla wszystkich odczytów stron (`pager::check_id`) i w kilku pętlach, które stron nie czytają.
+Znacznik i zegar są naprawdę sprawdzane co 8. wywołanie, reszta tylko zmniejsza licznik w osobnej zmiennej wątku (pierwsza wersja zaglądała
+do `RefCell` przy każdym wierszu i kosztowała 2–6% przy skanach, 9% w `generate_series`). Przy commicie i rollbacku znacznik jest wyłączony (`shield`): inaczej aplikacja
+mogłaby dostać „anulowano” dla zmiany, która jest już zapisana.
+
+Limit czasu liczy silnik, a nie minutnik w Javie (jak w pgjdbc), więc działa tak samo lokalnie i po TCP i nie potrzebuje dodatkowego wątku. Liczy się tylko praca
+silnika: wolne czytanie wyniku przez aplikację nie zużywa limitu.
+
+`cancel()` po TCP: główne połączenie czeka na odpowiedź, więc prośba idzie osobnym, z 128-bitowym losowym kluczem z handshake. Odrzucone: osobny wątek
+czytający na serwerze dla każdego połączenia (koszt przy każdym zapytaniu, a anulowanie jest rzadkie). Klucz, który nie pasuje, dostaje tę samą odpowiedź.
+Wsad: `cancel()` zwykle trafia między drobnymi instrukcjami, gdy w silniku nic nie trwa, więc sterownik wysyła następną z flagą `CANCELLED`.
+
+Testy: przerwanie przy kolejnych sprawdzeniach 13 rodzajów instrukcji (też z powrotem do savepointu) z porównaniem całej treści i `check_integrity`; `CancelTest` w Javie.

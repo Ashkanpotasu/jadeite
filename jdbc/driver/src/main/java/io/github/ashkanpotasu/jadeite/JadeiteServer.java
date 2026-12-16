@@ -1,6 +1,8 @@
 package io.github.ashkanpotasu.jadeite;
 
 import static io.github.ashkanpotasu.jadeite.Engine.BACKUP;
+import static io.github.ashkanpotasu.jadeite.Engine.CANCEL;
+import static io.github.ashkanpotasu.jadeite.Engine.CANCEL_KEY;
 import static io.github.ashkanpotasu.jadeite.Engine.CHANGE_PASSWORD;
 import static io.github.ashkanpotasu.jadeite.Engine.CHECKPOINT;
 import static io.github.ashkanpotasu.jadeite.Engine.CLOSE;
@@ -35,6 +37,7 @@ import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.sql.SQLException;
 import java.sql.SQLNonTransientConnectionException;
 import java.util.List;
@@ -82,6 +85,8 @@ public final class JadeiteServer implements AutoCloseable {
     private static final long AUTH_MAX_DELAY_MS = 5_000;
     private static final long AUTH_RESET_WINDOW_NANOS = 60_000_000_000L;
     private static final int MAX_AUTH_ENTRIES = 10_000;
+
+    private static final SecureRandom RANDOM = new SecureRandom();
 
     private record AuthFailures(long count, long lastNanos) {}
 
@@ -200,6 +205,7 @@ public final class JadeiteServer implements AutoCloseable {
         }
         List<Handler> open = List.copyOf(handlers);
         for (Handler h : open) {
+            h.cancel(0); // inaczej wątek zostałby w silniku do końca długiej instrukcji
             h.thread.interrupt();
             try {
                 h.socket.close();
@@ -317,6 +323,23 @@ public final class JadeiteServer implements AutoCloseable {
         }
     }
 
+    /**
+     * Obsługuje {@code [CANCEL][klucz][numer instrukcji u64]} – pierwszą i jedyną ramkę osobnego połączenia. Klucz (128 losowych
+     * bitów) zastępuje hasło. Odpowiedź jest taka sama przy złym kluczu, żeby nic nie zdradzać.
+     */
+    private byte[] cancelRequest(byte[] frame) {
+        Wire.Reader r = new Wire.Reader(frame);
+        r.readByte();
+        byte[] key = r.readBytes();
+        long statement = r.readLong();
+        for (Handler h : handlers) {
+            if (MessageDigest.isEqual(h.cancelKey, key)) {
+                h.cancel(statement);
+            }
+        }
+        return new Wire.Writer().u8(0).toArray();
+    }
+
     /** Odmowa przy limicie połączeń: poza acceptThread, z krótkim limitem czasu i rozmiaru handshake. */
     private final class RejectTask implements Runnable {
         private final Socket socket;
@@ -335,13 +358,15 @@ public final class JadeiteServer implements AutoCloseable {
                 long deadline = System.nanoTime() + REJECT_TIMEOUT_MS * 1_000_000L;
                 InputStream in = s.getInputStream();
                 byte[] head = readExact(s, in, 4, deadline);
+                byte[] frame = null;
                 if (head != null) {
                     int len = le(head);
                     if (len > 0 && len <= MAX_HANDSHAKE_FRAME) {
-                        readExact(s, in, len, deadline); // treść handshake – pomijana
+                        frame = readExact(s, in, len, deadline); // treść handshake – pomijana
                     }
                 }
-                byte[] body = new Wire.Writer().error(new SQLException(
+                // anulowanie przechodzi mimo limitu: to ono może zwolnić zajęte połączenia
+                byte[] body = frame != null && frame[0] == CANCEL ? cancelRequest(frame) : new Wire.Writer().error(new SQLException(
                         "too many connections to the Jadeite server (limit " + maxConnections + ")", "53300")).toArray();
                 OutputStream out = s.getOutputStream();
                 out.write(le(body.length));
@@ -500,13 +525,27 @@ public final class JadeiteServer implements AutoCloseable {
         final Thread thread;
         private InputStream in;
         private OutputStream out;
-        private long conn; // 0 = jeszcze nie otwarto
+        private volatile long conn; // 0 = jeszcze nie otwarto; czytane też przez cancel()
+        private final byte[] cancelKey = new byte[CANCEL_KEY];
         private final Set<Long> cursors = ConcurrentHashMap.newKeySet(); // czytane też z trackedCursors()
 
         Handler(Socket socket) {
             this.socket = socket;
+            RANDOM.nextBytes(cancelKey);
             thread = new Thread(this, "jadeite-connection");
             thread.setDaemon(true);
+        }
+
+        /** Przerywa instrukcję tego połączenia (0 = wszystkie); wołane z innych wątków. */
+        void cancel(long statement) {
+            long c = conn;
+            if (c != 0) {
+                try {
+                    Native.cancel(c, statement);
+                } catch (SQLException ignored) {
+                    // jd_cancel nie zgłasza błędów
+                }
+            }
         }
 
         @Override
@@ -553,6 +592,14 @@ public final class JadeiteServer implements AutoCloseable {
             if (frame == null) {
                 return false;
             }
+            if (frame[0] == CANCEL) {
+                try {
+                    writeFrame(cancelRequest(frame));
+                } catch (RuntimeException e) {
+                    // ucięta ramka – zamykamy bez odpowiedzi
+                }
+                return false;
+            }
             SQLException error = null;
             try {
                 Wire.Reader r = new Wire.Reader(frame);
@@ -576,7 +623,7 @@ public final class JadeiteServer implements AutoCloseable {
             } catch (RuntimeException e) {
                 error = new SQLException("invalid handshake message", "08P01");
             }
-            writeFrame(error == null ? new Wire.Writer().u8(0).toArray() : new Wire.Writer().error(error).toArray());
+            writeFrame(error == null ? new Wire.Writer().u8(0).raw(cancelKey).toArray() : new Wire.Writer().error(error).toArray());
             return error == null;
         }
 
@@ -620,7 +667,9 @@ public final class JadeiteServer implements AutoCloseable {
                     byte[] params = r.readBytes();
                     int fetch = r.readInt();
                     int flags = r.readInt();
-                    Wire.Reader res = Native.execute(c, sql, params, fetch, flags);
+                    long statement = r.readLong();
+                    long timeout = r.readLong();
+                    Wire.Reader res = Native.execute(c, sql, params, fetch, flags, statement, timeout);
                     int kind = res.readByte();
                     w.u8(kind);
                     if (kind == 1) {

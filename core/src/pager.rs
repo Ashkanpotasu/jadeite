@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::interrupt;
 use crate::{Options, SyncMode};
 use crate::cache::{PageCache, lock};
 use crate::crypto::{self, Cipher, KEY_PAGE, Layout, Password};
@@ -77,6 +78,8 @@ pub const FORMAT_VERSION: u32 = 21;
 const MIN_FORMAT_VERSION: u32 = 3;
 /// Checkpoint, gdy od poprzedniego przybyło tyle zatwierdzonych ramek (~16 MiB).
 const CHECKPOINT_FRAMES: u64 = 4096;
+/// Co ile czekający na pisarza sprawdza, czy jego instrukcji nie przerwano.
+const INTERRUPT_POLL: Duration = Duration::from_millis(20);
 /// Maksymalna paczka stron dla grupowanego odczytu z WAL i zapisu do pliku bazy (~1 MiB).
 const IO_BATCH: usize = 256;
 /// Minimalna liczba nowych stron w transakcji, przy której zapisujemy je raz prosto do pliku bazy
@@ -262,7 +265,9 @@ impl<T: PageWrite + ?Sized> PageWrite for &mut T {
     }
 }
 
+/// Sprawdzenie przed każdym odczytem strony: poprawny numer i czy instrukcji nie przerwano.
 fn check_id(id: PageId, header: &Header) -> Result<()> {
+    interrupt::check()?;
     if id == 0 || id >= header.page_count {
         return Err(Error::Corruption(format!(
             "page reference {id} out of range (page count {})",
@@ -775,16 +780,19 @@ impl Pager {
             if let Some(st) = slot.take() {
                 break st;
             }
-            slot = match deadline {
-                None => self.writer_free.wait(slot).unwrap_or_else(|e| e.into_inner()),
-                Some(d) => {
-                    let now = Instant::now();
-                    if now >= d {
-                        return Err(Error::Busy);
-                    }
-                    self.writer_free.wait_timeout(slot, d - now).unwrap_or_else(|e| e.into_inner()).0
+            // najpierw wolny pisarz, potem przerwanie: obudzony wątek musi go wziąć, bo innego już nikt nie obudzi
+            let interruptible = interrupt::check_interrupt()?;
+            let mut wait = Duration::from_secs(3600); // bez terminu: i tak czekamy w pętli
+            if let Some(d) = deadline {
+                wait = d.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    return Err(Error::Busy);
                 }
-            };
+            }
+            if interruptible {
+                wait = wait.min(INTERRUPT_POLL);
+            }
+            slot = self.writer_free.wait_timeout(slot, wait).unwrap_or_else(|e| e.into_inner()).0;
         };
         drop(slot);
         let view = WriteView {
@@ -1458,6 +1466,7 @@ impl WriteView<'_> {
     /// Zatwierdza transakcję: WAL → indeks wersji → widoczność (od razu w `Normal`,
     /// po fsync w `Full`). Przy błędzie transakcja jest wycofana.
     pub fn commit(mut self) -> Result<()> {
+        let _shield = interrupt::shield();
         let mut st = self.st.take().expect("write transaction already finished");
         let pager = self.pager;
         match self.commit_inner(&mut st) {
@@ -1583,6 +1592,7 @@ impl WriteView<'_> {
 impl Drop for WriteView<'_> {
     fn drop(&mut self) {
         if let Some(mut st) = self.st.take() {
+            let _shield = interrupt::shield();
             st.wal.rollback(); // wypchnięte, niezatwierdzone ramki zostaną nadpisane
             if !self.points.is_empty() {
                 // Jak w PostgreSQL punkt przywracania zostaje mimo rollbacku: osobny commit bez stron.

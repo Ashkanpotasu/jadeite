@@ -26,14 +26,20 @@ import javax.net.ssl.TrustManagerFactory;
  * ({@code [status][treść]}, kodowanie {@link Wire}) – to samo co w {@link LocalEngine}, tylko po sieci.
  *
  * <p>Jeden socket obsługuje jedno połączenie JDBC; wywołania są szeregowane ({@code synchronized}), bo protokół
- * to pytanie–odpowiedź. Zerwane połączenie daje 08006, dalsze wywołania 08003; serwer sprząta uchwyty po EOF.
+ * to pytanie–odpowiedź (wyjątek: {@link #cancel} idzie osobnym połączeniem). Zerwane połączenie daje 08006, dalsze wywołania 08003; serwer sprząta uchwyty po EOF.
  */
 final class RemoteEngine implements Engine {
     private static final int MAX_FRAME = Integer.MAX_VALUE - 8;
 
-    private Socket socket; // null, dopóki nie powstanie (błąd TLS przed tworzeniem socketu)
+    private final String host;
+    private final int port;
+    private final SSLSocketFactory tls; // null = bez TLS
+    private final int connectTimeout;
+    private final Socket socket;
     private final InputStream in;
     private final OutputStream out;
+    /** Losowy klucz od serwera; tylko z nim {@link #cancel} przerwie instrukcję tego połączenia. */
+    private final byte[] cancelKey;
     private boolean broken;
 
     /**
@@ -45,36 +51,51 @@ final class RemoteEngine implements Engine {
      */
     RemoteEngine(String host, int port, String serverPassword, boolean tls, String trustStore, String trustStorePassword,
             int socketTimeout) throws SQLException {
-        int handshakeTimeout = socketTimeout > 0 ? socketTimeout : 10_000;
+        this.host = host;
+        this.port = port;
+        this.tls = tls ? sslFactory(trustStore, trustStorePassword) : null;
+        connectTimeout = socketTimeout > 0 ? socketTimeout : 10_000;
+        socket = connect();
         try {
-            if (tls) {
-                SSLSocket s = (SSLSocket) sslFactory(trustStore, trustStorePassword).createSocket();
-                socket = s; // od razu, żeby dispose() zamknął socket także przy błędzie handshake
-                SSLParameters p = s.getSSLParameters();
-                p.setEndpointIdentificationAlgorithm("HTTPS");
-                s.setSSLParameters(p);
-                s.connect(new InetSocketAddress(host, port), handshakeTimeout);
-                s.setSoTimeout(handshakeTimeout);
-                s.startHandshake();
-            } else {
-                socket = new Socket();
-                socket.connect(new InetSocketAddress(host, port), handshakeTimeout);
-                socket.setSoTimeout(handshakeTimeout);
-            }
-            socket.setTcpNoDelay(true);
-            socket.setKeepAlive(true); // martwy serwer bez FIN: wykrycie na poziomie TCP
             in = new BufferedInputStream(socket.getInputStream());
             out = new BufferedOutputStream(socket.getOutputStream());
-            request(new Wire.Writer().u8(HANDSHAKE).u32(PROTOCOL).str(serverPassword == null ? "" : serverPassword));
+            cancelKey = request(new Wire.Writer().u8(HANDSHAKE).u32(PROTOCOL).str(serverPassword == null ? "" : serverPassword)).rest();
             socket.setSoTimeout(socketTimeout);
         } catch (IOException e) {
             dispose();
-            throw new SQLNonTransientConnectionException(
-                    "cannot connect to the Jadeite server at " + host + ":" + port + ": " + e, "08001", e);
+            throw cannotConnect(e);
         } catch (SQLException | RuntimeException e) {
             dispose();
             throw e;
         }
+    }
+
+    /** Nowe połączenie TCP (z TLS i sprawdzeniem certyfikatu), z limitem czasu na odpowiedź {@link #connectTimeout}. */
+    private Socket connect() throws SQLException {
+        Socket s = null;
+        try {
+            s = tls == null ? new Socket() : tls.createSocket();
+            if (s instanceof SSLSocket ssl) {
+                SSLParameters p = ssl.getSSLParameters();
+                p.setEndpointIdentificationAlgorithm("HTTPS");
+                ssl.setSSLParameters(p);
+            }
+            s.connect(new InetSocketAddress(host, port), connectTimeout);
+            s.setSoTimeout(connectTimeout);
+            if (s instanceof SSLSocket ssl) {
+                ssl.startHandshake();
+            }
+            s.setTcpNoDelay(true);
+            s.setKeepAlive(true); // martwy serwer bez FIN: wykrycie na poziomie TCP
+            return s;
+        } catch (IOException | RuntimeException e) {
+            closeQuietly(s);
+            throw cannotConnect(e);
+        }
+    }
+
+    private SQLException cannotConnect(Exception e) {
+        return new SQLNonTransientConnectionException("cannot connect to the Jadeite server at " + host + ":" + port + ": " + e, "08001", e);
     }
 
     private static SSLSocketFactory sslFactory(String trustStore, String trustStorePassword) throws SQLException {
@@ -110,8 +131,21 @@ final class RemoteEngine implements Engine {
     }
 
     @Override
-    public Wire.Reader execute(long conn, String sql, byte[] params, int fetch, int flags) throws SQLException {
-        return request(new Wire.Writer().u8(EXECUTE).u64(conn).str(sql).bytes(params).u32(fetch).u32(flags));
+    public Wire.Reader execute(long conn, String sql, byte[] params, int fetch, int flags, long statement, long timeout) throws SQLException {
+        return request(new Wire.Writer().u8(EXECUTE).u64(conn).str(sql).bytes(params).u32(fetch).u32(flags).u64(statement).u64(timeout));
+    }
+
+    /**
+     * Osobnym, krótkim połączeniem, jak w PostgreSQL: główne czeka właśnie na odpowiedź. Zamiast hasła idzie klucz.
+     * Celowo bez {@code synchronized}.
+     */
+    @Override
+    public void cancel(long conn, long statement) throws SQLException {
+        try (Socket s = connect()) {
+            exchange(s.getInputStream(), s.getOutputStream(), new Wire.Writer().u8(CANCEL).bytes(cancelKey).u64(statement));
+        } catch (IOException | RuntimeException e) {
+            throw new SQLNonTransientConnectionException("cannot send the cancel request to the Jadeite server: " + e, "08006", e);
+        }
     }
 
     @Override
@@ -186,61 +220,68 @@ final class RemoteEngine implements Engine {
 
     /** Zamyka socket bez komunikatów protokołu (także po błędzie); serwer sprząta uchwyty po EOF. */
     void dispose() {
-        if (socket == null) {
+        closeQuietly(socket);
+    }
+
+    private static void closeQuietly(Socket s) {
+        if (s == null) {
             return;
         }
         try {
-            socket.close();
+            s.close();
         } catch (IOException ignored) {
             // zamknięcie socketu nie ma błędu, który dałoby się obsłużyć
         }
     }
 
     /** Wysyła ramkę i czyta odpowiedź; błąd SQL z serwera wraca jako wyjątek, błąd sieci zamyka połączenie. */
-    private Wire.Reader request(Wire.Writer payload) throws SQLException {
-        synchronized (this) {
-            if (broken) {
-                throw new SQLNonTransientConnectionException("the connection to the Jadeite server is closed", "08003");
-            }
-            try {
-                byte[] body = payload.toArray();
-                out.write(le(body.length));
-                out.write(body);
-                out.flush();
-                byte[] head = in.readNBytes(4);
-                if (head.length != 4) {
-                    throw new IOException("the server closed the connection");
-                }
-                int len = le(head);
-                if (len < 1 || len > MAX_FRAME) {
-                    throw new IOException("invalid frame length " + len);
-                }
-                // przyrostowo: zadeklarowana długość nie alokuje pamięci, dopóki bajty nie napłyną
-                ByteArrayOutputStream buf = new ByteArrayOutputStream(Math.min(len, 64 * 1024));
-                byte[] chunk = new byte[64 * 1024];
-                while (buf.size() < len) {
-                    int n = in.read(chunk, 0, Math.min(chunk.length, len - buf.size()));
-                    if (n < 0) {
-                        throw new IOException("the server closed the connection mid-response");
-                    }
-                    buf.write(chunk, 0, n);
-                }
-                Wire.Reader r = new Wire.Reader(buf.toByteArray());
-                if (r.readByte() != 0) {
-                    throw r.readError();
-                }
-                return r;
-            } catch (IOException e) {
-                broken = true;
-                dispose();
-                throw new SQLNonTransientConnectionException("the connection to the Jadeite server failed: " + e, "08006", e);
-            } catch (RuntimeException e) {
-                // uszkodzona odpowiedź (np. ucięty błąd) – błąd protokołu, nie niekontrolowany wyjątek
-                broken = true;
-                dispose();
-                throw new SQLNonTransientConnectionException("invalid response from the Jadeite server: " + e, "08P01", e);
-            }
+    private synchronized Wire.Reader request(Wire.Writer payload) throws SQLException {
+        if (broken) {
+            throw new SQLNonTransientConnectionException("the connection to the Jadeite server is closed", "08003");
         }
+        try {
+            return exchange(in, out, payload);
+        } catch (IOException e) {
+            broken = true;
+            dispose();
+            throw new SQLNonTransientConnectionException("the connection to the Jadeite server failed: " + e, "08006", e);
+        } catch (RuntimeException e) {
+            // uszkodzona odpowiedź (np. ucięty błąd) – błąd protokołu, nie niekontrolowany wyjątek
+            broken = true;
+            dispose();
+            throw new SQLNonTransientConnectionException("invalid response from the Jadeite server: " + e, "08P01", e);
+        }
+    }
+
+    /** Jedno pytanie i odpowiedź; błąd zgłoszony przez serwer wraca jako {@link SQLException}. */
+    private static Wire.Reader exchange(InputStream in, OutputStream out, Wire.Writer payload) throws IOException, SQLException {
+        byte[] body = payload.toArray();
+        out.write(le(body.length));
+        out.write(body);
+        out.flush();
+        byte[] head = in.readNBytes(4);
+        if (head.length != 4) {
+            throw new IOException("the server closed the connection");
+        }
+        int len = le(head);
+        if (len < 1 || len > MAX_FRAME) {
+            throw new IOException("invalid frame length " + len);
+        }
+        // przyrostowo: zadeklarowana długość nie alokuje pamięci, dopóki bajty nie napłyną
+        ByteArrayOutputStream buf = new ByteArrayOutputStream(Math.min(len, 64 * 1024));
+        byte[] chunk = new byte[64 * 1024];
+        while (buf.size() < len) {
+            int n = in.read(chunk, 0, Math.min(chunk.length, len - buf.size()));
+            if (n < 0) {
+                throw new IOException("the server closed the connection mid-response");
+            }
+            buf.write(chunk, 0, n);
+        }
+        Wire.Reader r = new Wire.Reader(buf.toByteArray());
+        if (r.readByte() != 0) {
+            throw r.readError();
+        }
+        return r;
     }
 
     private static byte[] le(int v) {

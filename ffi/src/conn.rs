@@ -212,6 +212,7 @@ impl Conn {
             return Ok(Outcome::Count(0));
         }
         self.open_block();
+        jadeite::check_interrupt()?; // anulowana w kolejce do połączenia albo między instrukcjami wsadu
         if info.session {
             return self.session_command(sql, params, info);
         }

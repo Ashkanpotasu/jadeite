@@ -175,6 +175,8 @@ Like H2: a server started from the driver JAR (`JadeiteServer` with `main()`; fl
   verification; loopback by default, other interfaces require both.
 - Connection limit (`--max-connections`, default 100), incremental frame reading, TCP keepalive, and client
   `socketTimeout` (0.5.0).
+- `Statement.cancel()` and `setQueryTimeout()` work over the network and embedded (0.6.0): a stopped statement gives
+  SQLState `57014`, as in PostgreSQL.
 - Everything works as embedded: transactions, MVCC, savepoints, streaming, arrays, Hibernate/Flyway/Liquibase,
   `backupTo`, `checkpoint`, `changePassword`, `lastCommit`. A disconnected client's transaction is rolled back.
 

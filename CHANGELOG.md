@@ -73,12 +73,22 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
       `0A000`, even with `silent`, as in PostgreSQL.
     - The `_tz` functions cannot be used in an index (`42P17`). An index on one of the other functions whose path uses these methods is
       allowed, but only sessions in UTC use it.
+- **JDBC: `Statement.cancel()` and `Statement.setQueryTimeout()`**, embedded and over TCP. A stopped statement gives `57014`, as in
+  PostgreSQL; a timeout throws `SQLTimeoutException`. The statement has no effect, and a transaction needs a `rollback()` (or
+  `ROLLBACK TO SAVEPOINT`) afterwards.
+    - The timeout covers the time the engine works on the statement: waiting for another writer, execution and reading the result, but
+      not the time the application spends between rows. In a batch it applies to each statement; `cancel()` stops the whole batch.
+    - `cancel()` also stops a statement whose result has not been read to the end. Over TCP it uses a short separate connection,
+      which the server accepts even at its connection limit.
 
 ### Changed
 
+- `Statement.setQueryTimeout()` used to be accepted and ignored. Timeouts already set in an application or framework now take effect.
+- `Connection.abort()` and stopping the server no longer wait for running statements; they stop them.
+
 - `CREATE INDEX` on an expression that depends on the session time zone, such as `(ts::date)` on a `timestamptz` column, now gives `42P17`, as in
   PostgreSQL. Use `((ts AT TIME ZONE 'UTC')::date)`. Existing indexes of this kind keep working, but only sessions in UTC use them.
-- The Rust↔Java protocol is version 14. In server mode, upgrade the client and the server together.
+- The Rust↔Java protocol is version 15. In server mode, upgrade the client and the server together.
 
 ### Fixed
 

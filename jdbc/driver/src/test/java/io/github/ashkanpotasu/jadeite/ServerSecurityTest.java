@@ -106,6 +106,28 @@ class ServerSecurityTest {
         }
     }
 
+    /** Anulowanie idzie osobnym połączeniem, więc też musi przejść przez TLS (bez hasła – zastępuje je klucz). */
+    @Test
+    void cancelWorksOverTls() throws Exception {
+        server = new JadeiteServer(0, dir, "secret", null, keystore, STORE_PASSWORD);
+        server.start();
+        try (Connection c = DriverManager.getConnection(url(tlsSettings("secret"))); Statement s = c.createStatement()) {
+            Thread other = new Thread(() -> {
+                try {
+                    Thread.sleep(200);
+                    s.cancel();
+                } catch (InterruptedException | SQLException e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+            other.start();
+            s.setQueryTimeout(30); // gdyby anulowanie nie doszło
+            SQLException e = assertThrows(SQLException.class, () -> s.executeQuery("SELECT count(*) FROM generate_series(1, 4000000000) g"));
+            assertEquals("canceling statement due to user request", e.getMessage());
+            other.join();
+        }
+    }
+
     @Test
     void passwordWithoutTlsWorksOnLoopback() throws SQLException {
         server = new JadeiteServer(0, dir, "secret", null, null, null);
