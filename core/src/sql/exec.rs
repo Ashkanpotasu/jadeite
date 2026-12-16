@@ -21,6 +21,7 @@ use super::plan::{self, Context, bind_items};
 use super::run::{Cx, Query, project};
 use super::types::{DataType, Value};
 use super::view;
+use super::zone::{self, RowsZone, SessionZone};
 use crate::btree::{BTree, MAX_KEY_SIZE, Root, Source};
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::{PageRead, WriteView};
@@ -72,6 +73,8 @@ impl Index<usize> for Row {
 pub struct Rows<'a> {
     columns: Arc<[ColumnInfo]>,
     state: State<'a>,
+    /// Strefa sesji, w której działa zapytanie (wiersze powstają dopiero przy czytaniu).
+    zone: Option<Arc<SessionZone>>,
 }
 
 enum State<'a> {
@@ -84,7 +87,19 @@ enum State<'a> {
 impl<'a> Rows<'a> {
     pub(crate) fn ready(columns: Arc<[ColumnInfo]>, rows: Vec<Vec<Value>>) -> Rows<'a> {
         let rows: Vec<Row> = rows.into_iter().map(|values| Row { columns: columns.clone(), values }).collect();
-        Rows { columns, state: State::Ready(rows.into_iter()) }
+        Rows { columns, state: State::Ready(rows.into_iter()), zone: None }
+    }
+
+    /// Ten sam wynik ze strefą sesji.
+    pub(crate) fn in_zone(mut self, zone: &Option<Arc<SessionZone>>) -> Rows<'a> {
+        self.zone.clone_from(zone);
+        self
+    }
+
+    /// Strefa sesji tego wyniku – sterownik JDBC zapisuje w niej odczytane wartości.
+    #[doc(hidden)]
+    pub fn zone(&self) -> RowsZone {
+        RowsZone(self.zone.clone())
     }
 
     pub fn columns(&self) -> &[ColumnInfo] {
@@ -93,9 +108,9 @@ impl<'a> Rows<'a> {
 
     /// Liczy wszystkie wiersze od razu i uwalnia źródło danych.
     pub(crate) fn into_ready<'b>(self) -> Result<Rows<'b>> {
-        let columns = self.columns.clone();
+        let (columns, zone) = (self.columns.clone(), self.zone.clone());
         let rows: Vec<Row> = self.collect::<Result<_>>()?;
-        Ok(Rows { columns, state: State::Ready(rows.into_iter()) })
+        Ok(Rows { columns, state: State::Ready(rows.into_iter()), zone })
     }
 }
 
@@ -106,7 +121,11 @@ impl Iterator for Rows<'_> {
         let result = match &mut self.state {
             State::Done => return None,
             State::Ready(rows) => return rows.next().map(Ok),
-            State::Running(r) => r.1.next(&r.0).transpose(),
+            State::Running(r) => {
+                // UTC jest zwykle już ustawione, a zmiana strefy kosztuje
+                let _zone = (self.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&self.zone));
+                r.1.next(&r.0).transpose()
+            }
         };
         if !matches!(result, Some(Ok(_))) {
             self.state = State::Done; // zwalnia snapshot od razu, nie dopiero w Drop
@@ -308,7 +327,7 @@ fn from_side<'s>(env: Env, session: &Session, from: &'s From, target: &str) -> R
 
 /// Wiersze źródeł FROM – ze stanu sprzed instrukcji (przed jakimkolwiek zapisem).
 fn materialize(r: &mut dyn PageRead, env: Env, from: &FromSide<'_>) -> Result<Vec<Vec<Value>>> {
-    let run = Cx::new(Source::Borrowed(r)).with_settings(*env.settings);
+    let run = Cx::new(Source::Borrowed(r)).with_settings(env.settings);
     let mut q = Query::new(from.plan.clone());
     let mut rows = Vec::new();
     while let Some(row) = q.next(&run)? {
@@ -373,15 +392,15 @@ pub(crate) struct Used {
 pub(crate) fn select<'a>(mut source: Source<'a>, env: Env, p: &Parsed, s: &Select, writer: bool) -> Result<(Rows<'a>, Used)> {
     if p.reusable && !env.private {
         let shared = shared_plan(&mut source, env, p, s)?;
-        let running = (Cx::with_params(source, env.params).with_settings(*env.settings), Query::new(shared.plan.clone()));
-        return Ok((Rows { columns: shared.columns.clone(), state: State::Running(Box::new(running)) }, Used::default()));
+        let running = (Cx::with_params(source, env.params).with_settings(env.settings), Query::new(shared.plan.clone()));
+        return Ok((Rows { columns: shared.columns.clone(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone() }, Used::default()));
     }
     let session = Session::new(&mut source, &env.shared.objects, env.private, writer);
     let (session, points) = if writer { let (s, p) = session.with_points(); (s, Some(p)) } else { (session, None) };
     let (plan, columns) = plan::select(env.context(&session), s, &[])?;
     let sequences = session.into_used();
-    let running = (Cx::new(source).with_settings(*env.settings), Query::new(Arc::new(plan)));
-    Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)) }, Used { sequences, points }))
+    let running = (Cx::new(source).with_settings(env.settings), Query::new(Arc::new(plan)));
+    Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone() }, Used { sequences, points }))
 }
 
 /// `WITH` z CTE modyfikującymi (18c). Jak w PostgreSQL: wszystkie części instrukcji czytają stan
@@ -416,8 +435,8 @@ fn select_with_dml_ctes(w: &mut WriteView, env: Env, s: &Select) -> Result<Outco
     let cx = Context { dml_ctes: Some(&dml_ctes), ..env.context(&session) };
     let (plan, columns) = plan::select(cx, s, &[])?;
     let sequences = session.into_used();
-    let running = (Cx::new(source).with_settings(*env.settings), Query::new(Arc::new(plan)));
-    let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)) }.into_ready()?;
+    let running = (Cx::new(source).with_settings(env.settings), Query::new(Arc::new(plan)));
+    let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone() }.into_ready()?;
     sequences.iter().try_for_each(|sq| catalog::save_sequence(w, sq))?;
     let names = std::mem::take(&mut *points.lock().unwrap_or_else(|e| e.into_inner()));
     for name in &names {
@@ -432,6 +451,7 @@ fn shared_plan(source: &mut Source, env: Env, p: &Parsed, s: &Select) -> Result<
     let known = p.plan.read().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(k) = known
         && k.schema_version == schema_version
+        && k.zone == env.settings.zone
         && k.types.iter().copied().eq(env.params.iter().map(Value::data_type))
     {
         return Ok(k);
@@ -439,7 +459,7 @@ fn shared_plan(source: &mut Source, env: Env, p: &Parsed, s: &Select) -> Result<
     let session = Session::new(source, &env.shared.objects, false, false);
     let (plan, columns) = plan::select(Context { reusable: true, ..env.context(&session) }, s, &[])?;
     let types = env.params.iter().map(Value::data_type).collect();
-    let new = Arc::new(SharedPlan { schema_version, types, plan: Arc::new(plan), columns: columns.into() });
+    let new = Arc::new(SharedPlan { schema_version, zone: env.settings.zone.clone(), types, plan: Arc::new(plan), columns: columns.into() });
     // widok z `now()`, podzapytaniem itp.: plan tylko na to jedno wykonanie
     if !session.volatile() {
         *p.plan.write().unwrap_or_else(|e| e.into_inner()) = Some(new.clone());
@@ -453,7 +473,7 @@ pub(crate) fn explain<'a>(mut source: Source<'_>, env: Env, s: &Select) -> Resul
     let session = Session::new(&mut source, &env.shared.objects, env.private, false);
     let (plan, _) = plan::select(env.context(&session), s, &[])?;
     drop(session);
-    let lines = super::order::explain(&plan, &Cx::new(source).with_settings(*env.settings))?;
+    let lines = super::order::explain(&plan, &Cx::new(source).with_settings(env.settings))?;
     let columns = [ColumnInfo { name: "QUERY PLAN".into(), data_type: DataType::Text }];
     Ok(Rows::ready(columns.into(), lines.into_iter().map(|l| vec![Value::Text(l)]).collect()))
 }
@@ -592,6 +612,7 @@ pub(super) fn bind_checks(t: &Table, env: Env) -> Result<Vec<Bound>> {
     }
     let tables = scope(&t.name, t);
     let b = Binder { tables: &tables, ..Binder::plain(&[], env.now, None) };
+    let _literals = zone::literals(zone::Literals::Utc);
     t.checks.iter().map(|c| b.boolean(&c.expr, "CHECK")).collect()
 }
 
@@ -678,7 +699,10 @@ pub(super) fn default_expr(b: &Binder, t: &Table, c: usize) -> Result<Bound> {
     let b = Binder::plain(&[], b.now, b.session);
     match (&col.sequence, &col.default) {
         (Some(s), _) => b.next_value(s, col.ty),
-        (_, Some((e, _))) => b.assign(e, &col.name, col.ty),
+        (_, Some((e, _))) => {
+            let _literals = zone::literals(zone::Literals::Utc);
+            b.assign(e, &col.name, col.ty)
+        }
         _ => Ok(Bound::Const(Value::Null)),
     }
 }
@@ -1054,7 +1078,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
 
     // Podzapytania czytają stan sprzed instrukcji, więc liczymy je, zanim cokolwiek zapiszemy.
     if let Some((plan, _)) = query {
-        let cx = Cx::new(Source::Borrowed(read_src(read, w))).with_settings(*env.settings);
+        let cx = Cx::new(Source::Borrowed(read_src(read, w))).with_settings(env.settings);
         let mut q = Query::new(Arc::new(plan));
         while let Some(row) = q.next(&cx)? {
             rows.push(project(&casts, &row, None)?.into_iter().map(Bound::Const).collect());
@@ -1103,7 +1127,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
                     }
                     // warunek widoku (jeśli wstawiamy przez widok z WHERE) + warunek DO UPDATE WHERE
                     let (matches, new_row) = {
-                        let cx = Cx::new(Source::Borrowed(read_src(read, w))).with_settings(*env.settings);
+                        let cx = Cx::new(Source::Borrowed(read_src(read, w))).with_settings(env.settings);
                         let view_ok = match view_base {
                             Some(f) => eval_bool(f, &existing_row, Some(&cx))? == Some(true),
                             None => true,
@@ -1798,7 +1822,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
     // 1. Materializacja źródła i początkowego stanu celu (sprzed zapisów MERGE)
     let source_rows = materialize(w, env, &from)?;
     let (target_rows, target_exts) = {
-        let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+        let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
         let mut rows = Vec::new();
         let mut exts = Vec::new();
         for (key, row) in cx.matching(&t, view_base.as_ref(), &|_| true, usize::MAX)? {
@@ -1863,7 +1887,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
             pair.extend_from_slice(&target_exts[ti]);
             pair.extend_from_slice(src);
             let is_match = {
-                let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
                 eval_bool(&on, &pair, Some(&cx))? == Some(true)
             };
             if !is_match {
@@ -1872,7 +1896,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
             source_matched = true;
             matched_by_source[ti] = true;
             let chosen = {
-                let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
                 let mut hit = None;
                 for (idx, cl) in clauses.iter().enumerate() {
                     if cl.kind != MergeWhen::Matched {
@@ -1919,7 +1943,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
                     affected[ti] = true;
                     let (ref key, ref old) = target_rows[ti];
                     let new = {
-                        let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                        let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
                         let mut new = old.clone();
                         for (c, e) in set {
                             new[*c] = eval(e, &pair, Some(&cx))?.into_owned();
@@ -1930,7 +1954,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
                     let new_ext = match &target.view {
                         None => Cow::Borrowed(new.as_slice()),
                         Some(v) => {
-                            let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                            let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
                             let extended = v.extend(&new, Some(&cx))?;
                             v.check(&extended, &new, Some(&cx))?;
                             extended
@@ -1951,7 +1975,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
         }
         if !source_matched {
             let chosen = {
-                let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
                 let mut hit = None;
                 for (idx, cl) in clauses.iter().enumerate() {
                     if cl.kind != MergeWhen::NotMatchedByTarget {
@@ -1971,7 +1995,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
             let Some(idx) = chosen else { continue };
             if let BoundMergeAction::Insert { targets, values, omitted } = &clauses[idx].action {
                 let new = {
-                    let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                    let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
                     let mut row = vec![Value::Null; t.columns.len()];
                     for (&c, e) in targets.iter().zip(values) {
                         row[c] = eval(e, src, Some(&cx))?.into_owned();
@@ -1992,7 +2016,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
                 let new_ext = match &target.view {
                     None => Cow::Borrowed(new.as_slice()),
                     Some(v) => {
-                        let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                        let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
                         let extended = v.extend(&new, Some(&cx))?;
                         v.check(&extended, &new, Some(&cx))?;
                         extended
@@ -2019,7 +2043,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
                 continue;
             }
             let chosen = {
-                let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
                 let mut hit = None;
                 for (idx, cl) in clauses.iter().enumerate() {
                     if cl.kind != MergeWhen::NotMatchedBySource {
@@ -2054,7 +2078,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
                 }
                 BoundMergeAction::Update(set) => {
                     let new = {
-                        let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                        let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
                         let mut new = old.clone();
                         for (c, e) in set {
                             new[*c] = eval(e, &target_exts[ti], Some(&cx))?.into_owned();
@@ -2065,7 +2089,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
                     let new_ext = match &target.view {
                         None => Cow::Borrowed(new.as_slice()),
                         Some(v) => {
-                            let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+                            let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
                             let extended = v.extend(&new, Some(&cx))?;
                             v.check(&extended, &new, Some(&cx))?;
                             extended

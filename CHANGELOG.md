@@ -55,9 +55,22 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   `TZM`, `WW`, `W`, the `TM` prefix and the `SP` suffix.
 - **Time zones:** `AT TIME ZONE` (and `AT LOCAL`, `timezone()`) with IANA names (`Europe/Warsaw`), abbreviations, POSIX specifications and
   intervals; a zone argument in `date_trunc` and `generate_series`; and `date_add` / `date_subtract`. The IANA data (2026f) is built into
-  the library through the new dependency `jiff-tzdb`, so it does not depend on the operating system. The session time zone is still always UTC.
+  the library through the new dependency `jiff-tzdb`, so it does not depend on the operating system.
 - **Time zones on input:** names and abbreviations in `timestamptz` literals (`'2024-07-01 12:00 Europe/Warsaw'`), and all 195 abbreviations
   from PostgreSQL's default list in `to_timestamp` (pattern `TZ`), including those whose offset depends on the date, such as `MSK`.
+- **Session time zone:** `SET [SESSION | LOCAL] TIME ZONE` (or `SET timezone TO ...`), `SHOW` and `RESET`. The zone applies to `timestamptz`
+  text and literals without an offset, casts and comparisons between `timestamptz` and `timestamp` / `date`, date arithmetic, `extract`,
+  `date_trunc`, `to_char`, `to_timestamp` and JSON, as in PostgreSQL. The default is UTC on every machine; the driver does not send the JVM's
+  time zone, unlike pgjdbc. Offsets are limited to 18 hours.
+    - In JDBC, `getString` and `LocalDateTime` follow the session zone. `OffsetDateTime`, `Instant` and `Timestamp` are the same in every zone.
+    - A view, `CHECK`, `DEFAULT` or index expression that contains a literal depending on the session zone
+      (`timestamptz '2024-07-01 12:00'`) is rejected with `0A000` outside UTC; write the offset in the literal.
+
+### Changed
+
+- `CREATE INDEX` on an expression that depends on the session time zone, such as `(ts::date)` on a `timestamptz` column, now gives `42P17`, as in
+  PostgreSQL. Use `((ts AT TIME ZONE 'UTC')::date)`. Existing indexes of this kind keep working, but only sessions in UTC use them.
+- The Rust↔Java protocol is version 14. In server mode, upgrade the client and the server together.
 
 ### Fixed
 

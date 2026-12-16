@@ -3,6 +3,7 @@
 use super::super::datetime::{DAY, civil_from_days};
 use super::super::interval::Interval;
 use super::super::types::Value;
+use super::super::zone;
 use super::pattern::{Key, Node, parse};
 use super::{DAYS, MONTHS, apply_case, roman};
 use crate::error::{Result, sql_err};
@@ -19,7 +20,8 @@ struct Fields {
     /// Dzień roku; dla interwału przybliżona długość w dniach (miesiąc = 30 dni).
     year_day: i64,
     interval: bool,
-    utc: bool,
+    /// Przesunięcie (sekundy) i skrót strefy sesji; tylko dla `timestamptz`.
+    zone: Option<(i64, String)>,
 }
 
 /// Dzień juliański; działa też dla miesiąca 0 i pól ujemnych (dzielenie obcina w stronę zera, jak w PostgreSQL).
@@ -37,10 +39,13 @@ fn iso_start(year: i64) -> i64 {
 
 impl Fields {
     fn new(v: &Value) -> Result<Fields> {
-        let (days, time, utc) = match v {
-            Value::Date(d) => (i64::from(*d), 0, false),
-            Value::Timestamp(us) => (us.div_euclid(DAY), us.rem_euclid(DAY), false),
-            Value::Timestamptz(us) => (us.div_euclid(DAY), us.rem_euclid(DAY), true),
+        let (days, time, zone) = match v {
+            Value::Date(d) => (i64::from(*d), 0, None),
+            Value::Timestamp(us) => (us.div_euclid(DAY), us.rem_euclid(DAY), None),
+            Value::Timestamptz(us) => {
+                let local = zone::to_local(*us);
+                (local.div_euclid(DAY), local.rem_euclid(DAY), Some(zone::session_offset(*us)))
+            }
             // jak w PostgreSQL, gdzie `time` zamienia się tu niejawnie na interwał
             Value::Time(us) => return Ok(Fields::of_interval(&Interval::new(0, 0, *us))),
             Value::Interval(i) => return Ok(Fields::of_interval(i)),
@@ -48,7 +53,7 @@ impl Fields {
         };
         let (year, month, day) = civil_from_days(days);
         let year_day = julian(year, month, day) - julian(year, 1, 1) + 1;
-        Ok(Fields { year, month, day, year_day, interval: false, utc, ..Fields::of_interval(&Interval::new(0, 0, time)) })
+        Ok(Fields { year, month, day, year_day, interval: false, zone, ..Fields::of_interval(&Interval::new(0, 0, time)) })
     }
 
     fn of_interval(i: &Interval) -> Fields {
@@ -63,7 +68,7 @@ impl Fields {
             micros: time % 1_000_000,
             year_day: months * 30 + day,
             interval: true,
-            utc: false,
+            zone: None,
         }
     }
 
@@ -104,6 +109,8 @@ impl Fields {
                 .with_hint("Intervals are not tied to specific calendar dates."));
         }
         let week_day = (self.julian() + 1).rem_euclid(7); // 0 = niedziela
+        let offset = self.zone.as_ref().map_or(0, |z| z.0);
+        let sign = if offset < 0 { '-' } else { '+' };
         let noon = self.hour % 24 >= 12;
         let mut out = match key.word {
             "AM" | "PM" => apply_case(if noon { "PM" } else { "AM" }, key.case),
@@ -119,11 +126,15 @@ impl Fields {
             "FF5" => fraction(5),
             "FF6" | "US" => fraction(6),
             "SSSS" | "SSSSS" => (self.hour * 3600 + self.min * 60 + self.sec).to_string(),
-            // sesja jest zawsze w UTC; `timestamp` bez strefy nie ma nazwy strefy
-            "TZ" => if self.utc { apply_case("UTC", key.case) } else { String::new() },
-            "TZH" => "+00".into(),
-            "TZM" => "00".into(),
-            "OF" => if key.fm { "+0" } else { "+00" }.into(),
+            // `timestamp` bez strefy nie ma nazwy strefy, a przesunięcie zerowe
+            "TZ" => self.zone.as_ref().map_or_else(String::new, |z| apply_case(&z.1, key.case)),
+            "TZH" => format!("{sign}{:02}", offset.abs() / 3600),
+            "TZM" => format!("{:02}", offset.abs() % 3600 / 60),
+            "OF" => {
+                let width = if key.fm { 0 } else { 2 };
+                let hours = format!("{sign}{:0width$}", offset.abs() / 3600);
+                if offset % 3600 == 0 { hours } else { format!("{hours}:{:02}", offset.abs() % 3600 / 60) }
+            }
             // lat przed naszą erą Jadeite nie ma
             "AD" | "BC" => apply_case("AD", key.case),
             "A.D." | "B.C." => apply_case("A.D.", key.case),

@@ -10,7 +10,8 @@ use super::codec::{index_target, push_key, push_part};
 use super::expr::{Bound, Subqueries, eval};
 use super::gin::{self, Ops, Plan};
 use super::hnsw;
-use super::settings::Settings;
+use super::settings;
+use super::zone;
 use super::jsonfn::JsonOp;
 use super::tsfn::TsFn;
 use super::plan::SortKey;
@@ -32,7 +33,7 @@ pub enum Access {
     /// Wiersze wskazane przez indeks GIN (rosnąco po kluczu wiersza).
     Gin { index: usize, plan: Box<Plan> },
     /// Najbliżsi sąsiedzi `query` z indeksu HNSW, od najbliższego (wynik przybliżony, jak w pgvector).
-    Hnsw { index: usize, query: Box<Value>, settings: Settings },
+    Hnsw { index: usize, query: Box<Value>, settings: settings::Hnsw },
 }
 
 /// Rozbija warunek na części połączone AND.
@@ -60,6 +61,8 @@ fn key_value(e: &Bound, ty: DataType, cx: Subqueries) -> Result<Option<Value>> {
         (DataType::Numeric(_), _) => v.as_numeric().map(Value::Numeric),
         (t, Value::Double(_) | Value::Real(_) | Value::Numeric(_)) if t.is_int() => None,
         (DataType::Date, Value::Timestamp(_) | Value::Timestamptz(_)) => None,
+        // chwile i czas na zegarze sesji biegną w innej kolejności przy zmianie czasu
+        (DataType::Timestamp(_), Value::Timestamptz(_)) if !zone::is_utc() => None,
         (DataType::Timestamp(_) | DataType::Timestamptz(_), _) => Some(cast(v, ty.general(), false)?),
         _ => Some(v),
     })
@@ -374,7 +377,7 @@ fn gin_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<P
 fn is_part(part: &Part, e: &Bound) -> bool {
     match part {
         Part::Column(c) => matches!(e, Bound::Column(x) if x == c),
-        Part::Expr(x) => *e == x.bound,
+        Part::Expr(x) => *e == x.bound && x.valid_here(),
     }
 }
 
@@ -396,6 +399,9 @@ pub(super) fn predicate_matches(ix: &Index, filter: Option<&Bound>) -> bool {
 /// gwarantuje warunek indeksu (wiersze spoza niego nie mają wpisów).
 fn usable(ix: &Index, parts: &[&Bound]) -> bool {
     let Some(p) = &ix.predicate else { return true };
+    if !p.valid_here() {
+        return false;
+    }
     let mut need = Vec::new();
     conjuncts(&p.bound, &mut need);
     need.iter().all(|n| parts.iter().any(|q| implies(q, n)))
@@ -437,7 +443,7 @@ pub struct Wanted<'a> {
     pub order: &'a [SortKey],
     pub rows: Option<f64>,
     /// Ustawienia sesji (`hnsw.ef_search`...).
-    pub settings: Settings,
+    pub settings: settings::Hnsw,
 }
 
 impl Choice {
@@ -750,7 +756,7 @@ pub enum Cursor {
     /// Klucze wierszy z indeksu GIN – zbierane przy pierwszym odczycie (`plan` znika), potem jak `Points`.
     Gin { index: usize, plan: Option<Box<Plan>>, keys: std::vec::IntoIter<Vec<u8>>, reverse: bool },
     /// Skan indeksu HNSW – zaczyna się przy pierwszym odczycie (`query` znika).
-    Hnsw { index: usize, query: Option<(Box<Value>, Settings)>, search: Option<Box<hnsw::Search>> },
+    Hnsw { index: usize, query: Option<(Box<Value>, settings::Hnsw)>, search: Option<Box<hnsw::Search>> },
 }
 
 fn scan(root: Root, start: Range<Vec<u8>>, end: Range<Vec<u8>>, reverse: bool) -> Box<Scan> {

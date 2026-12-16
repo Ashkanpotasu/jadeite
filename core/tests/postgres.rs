@@ -3,22 +3,26 @@
 
 use std::path::{Path, PathBuf};
 
-use jadeite::{Db, Error, Value};
+use jadeite::{Db, Error, Session, Value};
 
 fn dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/postgres")
 }
 
 /// Wynik tak, jak go zapisuje `scripts/pg-expected.py` (tekst z `psql`).
-fn result(db: &Db, expr: &str) -> String {
-    let first = db.query(&format!("SELECT {expr}"), &[]).and_then(|rows| {
-        let mut rows = rows;
-        match rows.next() {
+fn result(session: &Session, expr: &str) -> String {
+    let first = |sql: String| {
+        session.query(&sql, &[]).and_then(|mut rows| match rows.next() {
             Some(row) => Ok(row?[0].clone()),
             None => Ok(Value::Null),
-        }
-    });
-    match first {
+        })
+    };
+    // wartość wypisana poza zapytaniem jest zawsze w UTC, więc tekst w strefie sesji musi policzyć samo zapytanie
+    let value = match first(format!("SELECT {expr}")) {
+        Ok(Value::Timestamptz(_) | Value::Array(_)) => first(format!("SELECT ({expr})::text")),
+        other => other,
+    };
+    match value {
         Ok(Value::Null) => "<NULL>".into(),
         Ok(Value::Boolean(b)) => if b { "t" } else { "f" }.into(),
         Ok(v) => v.to_string().replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t"),
@@ -36,15 +40,18 @@ fn differences(sql: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Wyrażenia z pliku `.sql` (bez pustych linii i komentarzy).
-fn expressions(sql: &Path) -> Vec<String> {
-    std::fs::read_to_string(sql)
-        .unwrap()
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("--"))
-        .map(String::from)
-        .collect()
+/// Wyrażenia z pliku `.sql` (bez pustych linii i komentarzy), każde ze strefą sesji z ostatniej linii `-- timezone: ...`.
+fn expressions(sql: &Path) -> Vec<(String, String)> {
+    let mut zone = "UTC".to_string();
+    let mut out = Vec::new();
+    for line in std::fs::read_to_string(sql).unwrap().lines().map(str::trim) {
+        if let Some(z) = line.strip_prefix("-- timezone: ") {
+            zone = z.to_string();
+        } else if !line.is_empty() && !line.starts_with("--") {
+            out.push((zone.clone(), line.to_string()));
+        }
+    }
+    out
 }
 
 #[test]
@@ -69,8 +76,9 @@ fn results_match_postgres() {
         };
         let pairs: Vec<(&str, &str)> = text.lines().filter_map(|l| l.split_once('\t')).collect();
         let stored: Vec<&str> = pairs.iter().map(|p| p.0).collect();
+        let ours = expressions(&sql);
         assert_eq!(
-            expressions(&sql),
+            ours.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(),
             stored,
             "{}: wyrażenia różnią się od {} – policz wyniki ponownie (README.md)",
             sql.display(),
@@ -80,9 +88,11 @@ fn results_match_postgres() {
         for (e, _) in &known {
             assert!(stored.contains(&e.as_str()), "{}: różnica dla wyrażenia spoza pliku: {e}", sql.display());
         }
-        for (expr, want) in pairs {
+        let session = db.session();
+        for ((zone, _), (expr, want)) in ours.iter().zip(pairs) {
             checked += 1;
-            let got = result(&db, expr);
+            session.execute(&format!("SET TIME ZONE '{zone}'"), &[]).unwrap();
+            let got = result(&session, expr);
             let ours = known.iter().find(|k| k.0 == expr).map(|k| k.1.as_str());
             if let Some(ours) = ours {
                 // różnica zapisana świadomie; gdy PostgreSQL zacznie dawać to samo, wpis jest zbędny

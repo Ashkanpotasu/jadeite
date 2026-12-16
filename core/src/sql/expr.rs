@@ -15,6 +15,7 @@ use super::numeric::Numeric;
 use super::plan::{self, Context, SelectPlan};
 use super::run::Results;
 use super::datetime::{self, DAY};
+use super::zone;
 use super::func::{self, Call};
 use super::interval::{self, Interval, IntervalFields};
 use super::jsonfn::{self, JsonCall};
@@ -415,7 +416,11 @@ pub fn no_operator(op: &str, l: Ty, r: Ty) -> Error {
 /// Zamienia literał bez typu na wartość typu `t`; inne wyrażenia zostawia bez zmian.
 pub fn coerce((e, ty): Typed, t: DataType) -> Result<Typed> {
     match (e, ty) {
-        (Bound::Const(Value::Text(s)), Ty::Unknown) => Ok((Bound::Const(parse_text(&s, t)?), Ty::Is(t))),
+        (Bound::Const(Value::Text(s)), Ty::Unknown) => {
+            let moment = matches!(t.element().unwrap_or(t), DataType::Timestamptz(_));
+            let v = if moment { zone::literal(&s, || parse_text(&s, t))? } else { parse_text(&s, t)? };
+            Ok((Bound::Const(v), Ty::Is(t)))
+        }
         (e, Ty::Unknown) => Ok((e, Ty::Is(t))), // NULL
         other => Ok(other),
     }
@@ -494,7 +499,10 @@ pub fn comparable(op: &str, l: Typed, r: Typed) -> Result<(Typed, Typed)> {
             }
             Ok((l, r))
         }
-        (Ty::Is(a), Ty::Is(b)) if a.comparable(b) => Ok((l, r)),
+        (Ty::Is(a), Ty::Is(b)) if a.comparable(b) => {
+            zone::depends_on_types(a, b);
+            Ok((l, r))
+        }
         _ => Err(no_operator(op, before.0, before.1)),
     }
 }
@@ -533,6 +541,9 @@ pub fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType
     let mut out = Vec::with_capacity(args.len());
     for a in args {
         let (e, ty) = coerce(a, t)?;
+        if let Ty::Is(from) = ty {
+            zone::depends_on_types(from, t);
+        }
         out.push(if ty == Ty::Is(t) { e } else { Bound::Cast { expr: Box::new(e), to: t, explicit: false } });
     }
     Ok((out, t))
@@ -827,12 +838,12 @@ impl<'a> Binder<'a> {
             ("now" | "transaction_timestamp" | "current_timestamp", 0) => {
                 constant(Value::Timestamptz(started()), DataType::Timestamptz(6))
             }
-            ("localtimestamp", 0) => constant(Value::Timestamp(started()), DataType::Timestamp(6)),
-            ("localtime", 0) => constant(Value::Time(started().rem_euclid(DAY)), DataType::Time(6)),
-            ("current_date", 0) => constant(Value::Date(started().div_euclid(DAY) as i32), DataType::Date),
+            ("localtimestamp", 0) => constant(Value::Timestamp(zone::to_local(started())), DataType::Timestamp(6)),
+            ("localtime", 0) => constant(Value::Time(zone::to_local(started()).rem_euclid(DAY)), DataType::Time(6)),
+            ("current_date", 0) => constant(Value::Date(zone::to_local(started()).div_euclid(DAY) as i32), DataType::Date),
             // age(x) = age(dzisiaj o północy, x); zależy od daty, więc STABLE (nie do indeksu)
             ("age", 1) => {
-                let today = started().div_euclid(DAY) * DAY;
+                let today = zone::to_local(started()).div_euclid(DAY) * DAY;
                 bound.insert(0, (Bound::Const(Value::Timestamp(today)), Ty::Is(DataType::Timestamp(6))));
                 let mut r = func::bind(name, bound).unwrap_or_else(|| Err(missing()));
                 if let Ok((Bound::Call(c), _)) = &mut r {
@@ -1223,7 +1234,10 @@ impl<'a> Binder<'a> {
             _ => coerce(e, to)?,
         };
         match ty {
-            Ty::Is(from) if can_cast(from, to, true) => Ok((Bound::Cast { expr: Box::new(e), to, explicit: true }, Ty::Is(to))),
+            Ty::Is(from) if can_cast(from, to, true) => {
+                zone::depends_on_types(from, to);
+                Ok((Bound::Cast { expr: Box::new(e), to, explicit: true }, Ty::Is(to)))
+            }
             Ty::Is(from) => Err(sql_err("42846", format!("cannot cast type {} to {}", from.base_name(), to.base_name()))),
             Ty::Unknown => unreachable!("coerce gives every literal a type"),
         }
@@ -1450,7 +1464,10 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
             }
             let text = |e: Typed| match output(e)? {
                 (e, t) if t.is_string() => Ok::<_, Error>(Box::new(e)),
-                (e, _) => Ok(Box::new(Bound::Cast { expr: Box::new(e), to: DataType::Text, explicit: true })),
+                (e, t) => {
+                    zone::depends_on_types(t, DataType::Text);
+                    Ok(Box::new(Bound::Cast { expr: Box::new(e), to: DataType::Text, explicit: true }))
+                }
             };
             Ok((Bound::Concat(text(l)?, text(r)?), Ty::Is(DataType::Text)))
         }
@@ -1462,6 +1479,8 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
             let (l, r) = unify_interval(op, l, r)?;
             let (l, r) = unify(l, r)?;
             let (Ty::Is(a), Ty::Is(b)) = (l.1, r.1) else { return Err(missing()) };
+            // `timestamptz ± interval` liczy dni i miesiące na zegarze sesji, a `timestamp - timestamptz` zamienia lewą stronę
+            zone::depends_on_types(a, b);
             let t = match (a, b) {
                 (DataType::Date, DataType::Date) if op == BinOp::Sub => DataType::Integer,
                 (DataType::Date, DataType::Integer | DataType::SmallInt) if matches!(op, BinOp::Add | BinOp::Sub) => {
@@ -1851,9 +1870,16 @@ fn interval_math(op: BinOp, t: DataType, l: &Value, r: &Value) -> Result<Value> 
         (Value::Interval(i), n) if op == BinOp::Div => Value::Interval(i.div(n.as_f64().unwrap_or(f64::NAN))?),
         (m, Value::Interval(i)) | (Value::Interval(i), m) => {
             let i = if op == BinOp::Sub { i.neg()? } else { *i };
-            moment(interval::add_to_timestamp(m.as_moment().unwrap_or_default(), &i)?)
+            let us = m.as_moment().unwrap_or_default();
+            moment(match zone::session().filter(|_| matches!(t, DataType::Timestamptz(_))) {
+                Some(z) => interval::add_in_zone(us, &i, &z)?,
+                None => interval::add_to_timestamp(us, &i)?,
+            })
         }
-        (a, b) => Value::Interval(interval::between(a.as_moment().unwrap_or_default(), b.as_moment().unwrap_or_default())?),
+        (a, b) => {
+            let (a, b) = zone::aligned(a, b);
+            Value::Interval(interval::between(a, b)?)
+        }
     })
 }
 

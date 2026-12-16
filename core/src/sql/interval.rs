@@ -377,8 +377,9 @@ pub(crate) fn add_to_time(time: i64, iv: &Interval) -> i64 {
 }
 
 /// `age(a, b)` (`timestamp_age`): różnica pól kalendarza (lata, miesiące, dni...), z pożyczaniem jak przy
-/// odejmowaniu w słupku – długość pożyczonego miesiąca bierze się z wcześniejszej daty.
-pub(crate) fn age(a: i64, b: i64) -> Result<Interval> {
+/// odejmowaniu w słupku – długość pożyczonego miesiąca bierze się z wcześniejszej daty. `flip` = `a` jest wcześniejsze
+/// (osobno, bo w powtórzonej jesienią godzinie czas na zegarze tego nie mówi).
+pub(crate) fn age(a: i64, b: i64, flip: bool) -> Result<Interval> {
     let split = |t: i64| {
         let (y, m, d) = datetime::civil_from_days(t.div_euclid(DAY));
         let time = t.rem_euclid(DAY);
@@ -386,7 +387,6 @@ pub(crate) fn age(a: i64, b: i64) -> Result<Interval> {
     };
     let (t1, t2) = (split(a), split(b));
     let mut f: [i64; 7] = std::array::from_fn(|i| t1[i] - t2[i]); // rok, miesiąc, dzień, godz., min, s, µs
-    let flip = a < b;
     if flip {
         f.iter_mut().for_each(|x| *x = -*x);
     }
@@ -929,9 +929,9 @@ mod tests {
         let t = |y, m, d| datetime::days_from_civil(y, m, d) * DAY;
         assert_eq!(between(t(2024, 3, 1) + HOUR, t(2024, 1, 1)).unwrap().to_string(), "60 days 01:00:00");
         assert_eq!(between(t(2024, 1, 1), t(2024, 1, 2) + HOUR).unwrap().to_string(), "-1 days -01:00:00");
-        assert_eq!(age(t(2024, 3, 15), t(2023, 1, 31)).unwrap().to_string(), "1 year 1 mon 15 days");
-        assert_eq!(age(t(2023, 1, 31), t(2024, 3, 15)).unwrap().to_string(), "-1 years -1 mons -15 days");
-        assert_eq!(age(t(2001, 4, 10), t(1957, 6, 13)).unwrap().to_string(), "43 years 9 mons 27 days");
+        assert_eq!(age(t(2024, 3, 15), t(2023, 1, 31), false).unwrap().to_string(), "1 year 1 mon 15 days");
+        assert_eq!(age(t(2023, 1, 31), t(2024, 3, 15), true).unwrap().to_string(), "-1 years -1 mons -15 days");
+        assert_eq!(age(t(2001, 4, 10), t(1957, 6, 13), false).unwrap().to_string(), "43 years 9 mons 27 days");
         assert_eq!(add_to_time(23 * HOUR, &p("2 hours")), HOUR);
         assert_eq!(add_to_time(HOUR, &p("-2 hours")), 23 * HOUR);
     }

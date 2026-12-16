@@ -488,3 +488,20 @@ TZif i reguł POSIX jest nasze (`sql/zone.rs`), bo pełne `jiff` albo `chrono-tz
 Sprawdzenie: 169 180 przeliczeń w 553 strefach zgodnych z modułem `zoneinfo` Pythona (ta sama wersja danych 2026f), także gęsto wokół zmian czasu.
 Test SQL znalazł błąd, którego sondy bez kolumn nie widziały: `kolumna AT TIME ZONE '...'` była brana za literał `timestamp with time zone '...'`.
 Szybkość: ~0,1 µs na przeliczenie. Sondy: `data/postgres/at_time_zone.sql`.
+Pętla CI domknięta 16 grudnia 2026: `at_time_zone.expected` (141 wyrażeń) zgodny od pierwszego razu.
+
+## 18l: strefa sesji, `SET TIME ZONE` (16 grudnia 2026)
+
+Decyzja właściciela: `SET TIME ZONE` tak, ale domyślnie **UTC** (pgjdbc wysyła strefę JVM; u nas ta sama aplikacja daje to samo na każdym komputerze).
+
+Budowa: strefa sesji leży w zmiennej wątku (`zone.rs`, `enter`), ustawianej na czas instrukcji i na czas każdego `Rows::next` – dzięki temu nie trzeba
+było dodawać argumentu do kilkudziesięciu funkcji, a `None` = UTC idzie starą, szybką drogą. Otwarty wynik pamięta strefę, w której powstał.
+Porównania `timestamp` z `timestamptz` wyrównują wartości przy wykonaniu (`compare`, skrót w JOIN-ach, `age`, odejmowanie).
+
+Najważniejsze ryzyko: indeks jest jeden, a sesje mają różne strefy. Dlatego wszystko, co zapisane w pliku (widoki, CHECK, DEFAULT, indeksy), czyta
+literały w UTC, a nowy indeks zależny od strefy sesji to 42P17, jak w PostgreSQL. Stary plik z takim indeksem (wcześniej wolno było go utworzyć,
+bo strefą było zawsze UTC) otwiera się dalej; indeks liczony jest w UTC i używają go tylko sesje w UTC (`tests/data/zoned_index.jdt`).
+Odrzucone: zakaz otwierania takich plików i ciche usuwanie indeksów.
+
+Protokół Rust ↔ Java 14: przy każdym `timestamptz` idzie przesunięcie w strefie sesji, więc Java nie potrzebuje własnych danych stref.
+Sondy: `data/postgres/session_zone.sql` z nową dyrektywą `-- timezone: ...` (w CI przez `PGTZ`).

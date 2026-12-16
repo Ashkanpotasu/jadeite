@@ -14,6 +14,7 @@ use super::sets::{Cte, Ctes, Recursive, SetPlan, derived, set_query, with_query}
 use super::srf::{self, FuncScan};
 use super::types::{DataType, Value, parse_text};
 use super::window::Window;
+use super::zone;
 use crate::error::{Error, Result, sql_err, sql_err_at};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -424,6 +425,7 @@ impl<'a> Context<'a> {
             return Err(sql_err_at("54001", "views are nested too deeply", pos));
         }
         let cx = Context { outer: None, ctes: None, params: &[], level: self.level + 1, deepest: None, ..*self };
+        let _literals = zone::literals(zone::Literals::Utc);
         let planned = match self.session.recorder() {
             Some(r) => r.nested(|| select(cx, &v.query, &[])),
             None => select(cx, &v.query, &[]),

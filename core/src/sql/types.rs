@@ -5,6 +5,7 @@ use std::fmt;
 
 use super::array::{self, Array};
 use super::datetime::{self, DAY};
+use super::zone;
 use super::interval::{self, Interval, IntervalFields};
 use super::json::{self, Json, Jsonb};
 use super::bits::{self, BitString};
@@ -564,7 +565,7 @@ impl fmt::Display for Value {
             Value::Date(d) => f.write_str(&datetime::date_text(*d)),
             Value::Time(t) => f.write_str(&datetime::time_text(*t)),
             Value::Timestamp(t) => f.write_str(&datetime::timestamp_text(*t)),
-            Value::Timestamptz(t) => write!(f, "{}+00", datetime::timestamp_text(*t)),
+            Value::Timestamptz(t) => f.write_str(&zone::timestamptz_text(*t, false)),
             Value::Uuid(u) => u.iter().enumerate().try_for_each(|(i, x)| {
                 write!(f, "{}{x:02x}", if matches!(i, 4 | 6 | 8 | 10) { "-" } else { "" })
             }),
@@ -771,7 +772,10 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
         (Value::SparseVec(a), Value::SparseVec(b)) => a.compare(b),
         (Value::Bit(a), Value::Bit(b)) => a.compare(b),
         (Value::Array(a), Value::Array(b)) => array::compare_arrays(a, b),
-        (Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_), _) => a.as_moment().cmp(&b.as_moment()),
+        (Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_), _) => {
+            let (a, b) = zone::aligned(a, b);
+            a.cmp(&b)
+        }
         _ => match (a.as_i64(), b.as_i64()) {
             (Some(a), Some(b)) => a.cmp(&b),
             _ if !a.is_float() && !b.is_float() => a.as_numeric().cmp(&b.as_numeric()),
@@ -954,7 +958,7 @@ fn parse_moment(s: &str, t: DataType) -> Result<Value> {
     let v = match t {
         DataType::Date => return Ok(Value::Date(days)),
         DataType::Timestamp(_) => Value::Timestamp(us), // strefa w tekście jest pomijana (reguła standardu SQL)
-        _ => Value::Timestamptz(us - p.offset.unwrap_or(0)),
+        _ => Value::Timestamptz(p.offset.map_or_else(|| zone::to_utc(us), |o| us - o)),
     };
     fit(v, t)
 }
@@ -1215,6 +1219,11 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
         (v, DataType::Double) if v.as_f64().is_some() => Ok(Value::Double(v.as_f64().unwrap_or_default())),
         (v, t) if t.is_moment() || matches!(t, DataType::Time(_)) => {
             let us = v.as_moment().unwrap_or_default();
+            let us = match (matches!(v, Value::Timestamptz(_)), matches!(t, DataType::Timestamptz(_))) {
+                (true, false) => zone::to_local(us),
+                (false, true) => zone::to_utc(us),
+                _ => us,
+            };
             let v = match t {
                 DataType::Date => Value::Date(us.div_euclid(DAY) as i32),
                 DataType::Timestamp(_) => Value::Timestamp(us),

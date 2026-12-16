@@ -10,7 +10,7 @@ use super::expr::{Bound, Subqueries, Ty, Typed, coerce, common_type, eval, outpu
 use super::numeric::Numeric;
 use super::types::{DataType, Value};
 use super::array::Array;
-use super::zone::Zone;
+use super::zone::{self, Dependence, Zone};
 use crate::error::{Error, Result, no_match, sql_err};
 use std::cell::Cell;
 
@@ -235,9 +235,21 @@ fn timestamptz_arg(fail: &Fail, a: Typed) -> Option<Bound> {
     const TO: DataType = DataType::Timestamptz(6);
     match fail.keep(coerce(a, TO))? {
         (e, Ty::Is(DataType::Timestamptz(_))) => Some(e),
-        (e, Ty::Is(t)) if t.is_moment() => Some(Bound::Cast { expr: Box::new(e), to: TO, explicit: false }),
+        (e, Ty::Is(t)) if t.is_moment() => {
+            zone::depends_on_types(t, TO);
+            Some(Bound::Cast { expr: Box::new(e), to: TO, explicit: false })
+        }
         _ => None,
     }
+}
+
+/// Nazwa strefy w argumencie: skrót (albo nazwa nieznana przy wiązaniu) może zależeć od strefy sesji.
+fn zone_arg(a: Typed) -> Option<Bound> {
+    let e = text(a)?;
+    if !matches!(&e, Bound::Const(Value::Text(name)) if zone::abbreviation(name).is_none()) {
+        zone::depends(Dependence::Abbreviation);
+    }
+    Some(e)
 }
 
 fn no_timetz() -> crate::error::Error {
@@ -639,7 +651,7 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             let t = match t {
                 Ty::Is(DataType::Timestamp(_)) => DataType::Timestamp(6),
                 Ty::Is(DataType::Timestamptz(_)) => DataType::Timestamptz(6),
-                // jak w PostgreSQL: data idzie jako timestamptz (strefa sesji to UTC)
+                // jak w PostgreSQL: data idzie jako timestamptz
                 Ty::Is(DataType::Date) => {
                     let e = Bound::Cast { expr: Box::new(e), to: DataType::Timestamptz(6), explicit: false };
                     return Some(stable_call(S::DateTrunc, vec![field, e], DataType::Timestamptz(6)));
@@ -653,7 +665,7 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             let e = timestamptz_arg(fail, args.pop()?)?;
             stable_call(S::DateTrunc, vec![text(args.pop()?)?, e, zone], DataType::Timestamptz(6))
         }
-        // AT LOCAL: strefa sesji to UTC, więc zostaje samo rzutowanie
+        // AT LOCAL: zwykłe rzutowanie, bo ono też używa strefy sesji
         ("timezone", 1) => {
             let a = args.pop()?;
             let (e, t) = if a.1 == Ty::Unknown { (timestamptz_arg(fail, a)?, DataType::Timestamptz(6)) } else { output(a).ok()? };
@@ -663,13 +675,14 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
                 DataType::Time(_) => return Some(Err(no_timetz())),
                 _ => return None,
             };
+            zone::depends_on_types(t, to);
             Ok((Bound::Cast { expr: Box::new(e), to, explicit: false }, Ty::Is(to)))
         }
         ("timezone", 2) => {
             let moment = args.pop()?;
             let zone = match args.pop()? {
                 (e, Ty::Is(DataType::Interval(..))) => e,
-                a => text(a)?,
+                a => zone_arg(a)?,
             };
             match moment.1 {
                 Ty::Is(DataType::Timestamp(_)) => call(S::Timezone, vec![zone, moment.0], DataType::Timestamptz(6)),
@@ -680,7 +693,7 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             }
         }
         ("date_add" | "date_subtract", 2 | 3) => {
-            let zone = if n == 3 { Some(text(args.pop()?)?) } else { None };
+            let zone = if n == 3 { Some(zone_arg(args.pop()?)?) } else { None };
             let step = interval_arg(fail, args.pop()?)?;
             let mut out = vec![timestamptz_arg(fail, args.pop()?)?, step];
             let f = S::DateAdd { subtract: name == "date_subtract" };
@@ -723,6 +736,7 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             for a in args {
                 let (e, t) = output(a).ok()?;
                 // %s podaje tekst jak concat: boolean zostaje (`t`/`f`), reszta rzutowana na text
+                zone::depends_on_types(t, TEXT);
                 out.push(if t.is_string() || t == DataType::Boolean { e } else { Bound::Cast { expr: Box::new(e), to: TEXT, explicit: true } });
             }
             call(S::Format, out, TEXT)
@@ -938,14 +952,16 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         Scalar::DateTrunc => match &v[1] {
             Value::Interval(i) => Value::Interval(trunc_interval(s(0), i)?),
             Value::Timestamptz(us) if v.len() == 3 => date_trunc_in_zone(s(0), *us, &Zone::find_rules(s(2))?)?,
+            Value::Timestamptz(us) if !zone::is_utc() => date_trunc_in_zone(s(0), *us, &zone::session().unwrap_or(Zone::Fixed(0)))?,
             x => date_trunc(s(0), x)?,
         },
         Scalar::Timezone => timezone(&v[0], &v[1])?,
         Scalar::DateAdd { subtract } => {
             let (Value::Timestamptz(us), Value::Interval(i)) = (&v[0], &v[1]) else { unreachable!("checked when binding") };
             let i = if subtract { i.neg()? } else { *i };
-            Value::Timestamptz(match v.get(2) {
-                Some(_) => interval::add_in_zone(*us, &i, &Zone::find_rules(s(2))?)?,
+            let zone = if v.len() == 3 { Some(Zone::find_rules(s(2))?) } else { zone::session() };
+            Value::Timestamptz(match zone {
+                Some(zone) => interval::add_in_zone(*us, &i, &zone)?,
                 None => interval::add_to_timestamp(*us, &i)?,
             })
         }
@@ -958,8 +974,10 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
             })
         }
         Scalar::Age => {
-            let m = |i: usize| v[i].as_moment().unwrap_or_default();
-            Value::Interval(interval::age(m(0), m(1))?)
+            // pola kalendarza z zegara sesji; `timestamp` i data już nimi są
+            let clock = |v: &Value| if let Value::Timestamptz(us) = v { zone::to_local(*us) } else { v.as_moment().unwrap_or_default() };
+            let (a, b) = zone::aligned(&v[0], &v[1]);
+            Value::Interval(interval::age(clock(&v[0]), clock(&v[1]), a < b)?)
         }
         Scalar::MakeInterval => {
             let n = |i: usize| v.get(i).map_or(0, |x| x.as_i64().unwrap_or_default());
@@ -1360,13 +1378,24 @@ fn extract(field: &str, v: &Value, double: bool) -> Result<Value> {
     let (days, time) = match *v {
         Value::Date(d) => (Some(i64::from(d)), None),
         Value::Time(us) => (None, Some(us)),
+        Value::Timestamptz(us) if u != Unit::Epoch => {
+            let local = zone::to_local(us);
+            (Some(local.div_euclid(DAY)), Some(local.rem_euclid(DAY)))
+        }
         Value::Timestamp(us) | Value::Timestamptz(us) => (Some(us.div_euclid(DAY)), Some(us.rem_euclid(DAY))),
         _ => unreachable!("checked when binding"),
     };
-    let tz = matches!(v, Value::Timestamptz(_));
+    let offset = if let Value::Timestamptz(us) = v { Some(zone::session_offset(*us).0) } else { None };
     // wynik = jednostki / 10^skala
     let (units, scale): (i128, u32) = match u {
-        Unit::Timezone | Unit::TimezoneHour | Unit::TimezoneMinute if tz => (0, 0), // strefa sesji to zawsze UTC
+        Unit::Timezone | Unit::TimezoneHour | Unit::TimezoneMinute if let Some(o) = offset => {
+            let n = match u {
+                Unit::Timezone => o,
+                Unit::TimezoneHour => o / 3600,
+                _ => o % 3600 / 60,
+            };
+            (n.into(), 0)
+        }
         Unit::Epoch => match (days, time) {
             (Some(d), Some(t)) => (i128::from(d) * i128::from(DAY) + i128::from(t), 6),
             (Some(d), None) => (i128::from(d) * 86_400, 0),
@@ -1512,9 +1541,9 @@ fn trunc_interval(field: &str, i: &Interval) -> Result<Interval> {
 /// krótsze jednostki zostają przy przesunięciu chwili – inaczej powtórzona jesienią godzina skoczyłaby do drugiej.
 fn date_trunc_in_zone(field: &str, us: i64, zone: &Zone) -> Result<Value> {
     let local = zone.to_local(us);
-    let start = date_trunc(field, &Value::Timestamptz(local))?.as_moment().unwrap_or_default();
+    let start = date_trunc(field, &Value::Timestamp(local))?.as_moment().unwrap_or_default();
     let short = matches!(
-        parse_unit(field, &Value::Timestamptz(local))?,
+        parse_unit(field, &Value::Timestamptz(us))?,
         Unit::Microseconds | Unit::Milliseconds | Unit::Second | Unit::Minute | Unit::Hour
     );
     let utc = if short { start - (local - us) } else { zone.to_utc(start) };

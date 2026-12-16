@@ -1,6 +1,6 @@
 //! Daty i czas. Data = dni od 1970-01-01, znacznik czasu = mikrosekundy od 1970-01-01 00:00
 //! (dla `TIMESTAMPTZ` w UTC), godzina = mikrosekundy od północy. Kalendarz gregoriański,
-//! lata 1–294246. Strefa sesji to zawsze UTC; inne strefy (`Europe/Warsaw`, `CET`) są w [`super::zone`].
+//! lata 1–294246. Strefy czasowe, także strefa sesji, są w [`super::zone`].
 
 use super::zone::{self, Zone};
 use crate::error::{Error, Result, sql_err};

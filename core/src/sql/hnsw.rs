@@ -39,7 +39,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use super::ast::Name;
 use super::catalog::Index;
-use super::settings::{self, IterativeScan, Settings};
+use super::settings::{self, IterativeScan};
 use super::types::{DataType, Value};
 use super::vecfn::VecFn;
 use super::vector::{self as vecs, Kind, f32_to_half, half_to_f32};
@@ -1311,7 +1311,7 @@ const WORK_MEM: f64 = 4.0 * 1024.0 * 1024.0;
 #[derive(Debug)]
 pub struct Search {
     q: Point,
-    settings: Settings,
+    settings: settings::Hnsw,
     visited: Visited,
     discarded: BinaryHeap<Reverse<Cand>>,
     batch: std::vec::IntoIter<Cand>,
@@ -1329,7 +1329,7 @@ impl PartialEq for Search {
 
 impl Search {
     /// `None` = zapytanie, którego indeks nie obsłuży (NULL, wektor zerowy przy cosinusie, inny typ).
-    pub fn new(ops: Ops, query: &Value, settings: Settings) -> Result<Option<Search>> {
+    pub fn new(ops: Ops, query: &Value, settings: settings::Hnsw) -> Result<Option<Search>> {
         if !ops.takes(query) {
             return Ok(None);
         }

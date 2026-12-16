@@ -42,7 +42,7 @@ struct Parsed {
     zone_sign: i64,
     zone_hour: i64,
     zone_min: i64,
-    /// Strefa ze skrótu; liczy się, gdy nie ma `zone_sign`.
+    /// Strefa ze skrótu; liczy się, gdy nie ma `zone_sign`. Bez obu obowiązuje strefa sesji.
     zone: Option<Zone>,
 }
 
@@ -430,6 +430,7 @@ pub fn to_timestamp(input: &str, pattern: &str) -> Result<i64> {
     let local = i64::from(days) * DAY + time;
     let us = match (p.zone_sign, &p.zone) {
         (0, Some(zone)) => zone.to_utc(local),
+        (0, None) => zone::to_utc(local),
         (sign, _) => local - sign * (p.zone_hour * 60 + p.zone_min) * 60_000_000,
     };
     check_timestamp(p.precision.map_or(us, |digits| round_us(us, digits)))

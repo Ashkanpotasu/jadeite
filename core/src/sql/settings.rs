@@ -1,4 +1,5 @@
-//! Ustawienia sesji zmieniane przez `SET` (8d2): parametry wyszukiwania w indeksie HNSW jak w pgvector.
+//! Ustawienia sesji zmieniane przez `SET`: strefa czasowa (`TimeZone`, 0.6.0) i parametry wyszukiwania w indeksie HNSW
+//! jak w pgvector (8d2).
 //! Nazwy, wartości domyślne, zakresy i komunikaty błędów jak w PostgreSQL z pgvector.
 
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -6,11 +7,20 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use super::ast::Statement;
 use super::exec::{ColumnInfo, Rows};
 use super::types::{DataType, Value};
+use super::zone::SessionZone;
 use crate::error::{Error, Result, sql_err};
 
 /// Wartości parametrów jednej sesji (albo transakcji – `SET LOCAL`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Settings {
+    pub(crate) hnsw: Hnsw,
+    /// Strefa czasowa sesji; `None` = UTC (domyślna).
+    pub(crate) zone: Option<Arc<SessionZone>>,
+}
+
+/// Parametry `hnsw.*`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hnsw {
     /// `hnsw.ef_search`: ilu kandydatów trzyma wyszukiwanie w grafie (więcej = dokładniej i wolniej).
     pub(crate) ef_search: i32,
     pub(crate) iterative_scan: IterativeScan,
@@ -30,19 +40,19 @@ pub(crate) enum IterativeScan {
     StrictOrder,
 }
 
-impl Default for Settings {
-    fn default() -> Settings {
-        Settings { ef_search: 40, iterative_scan: IterativeScan::Off, max_scan_tuples: 20_000, scan_mem_multiplier: 1.0 }
+impl Default for Hnsw {
+    fn default() -> Hnsw {
+        Hnsw { ef_search: 40, iterative_scan: IterativeScan::Off, max_scan_tuples: 20_000, scan_mem_multiplier: 1.0 }
     }
 }
 
-/// Parametry, które znamy (nazwy małymi literami, jak w PostgreSQL wielkość liter nie ma znaczenia).
-const NAMES: [&str; 4] = ["hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier"];
+/// Parametry, które znamy (jak w PostgreSQL wielkość liter nie ma znaczenia).
+const NAMES: [&str; 5] = ["TimeZone", "hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier"];
 
 /// Nazwa znanego parametru albo błąd jak w PostgreSQL.
 pub(crate) fn lookup(name: &str) -> Result<&'static str> {
     let lower = name.to_lowercase();
-    if let Some(n) = NAMES.iter().find(|n| **n == lower) {
+    if let Some(n) = NAMES.iter().find(|n| n.eq_ignore_ascii_case(&lower)) {
         return Ok(n);
     }
     // pgvector rezerwuje przedrostek `hnsw` (MarkGUCPrefixReserved)
@@ -56,7 +66,7 @@ pub(crate) fn lookup(name: &str) -> Result<&'static str> {
     Err(sql_err("0A000", format!("configuration parameter \"{name}\" is not supported")))
 }
 
-fn invalid(name: &str, value: &str) -> Error {
+pub(super) fn invalid(name: &str, value: &str) -> Error {
     sql_err("22023", format!("invalid value for parameter \"{name}\": \"{value}\""))
 }
 
@@ -113,34 +123,36 @@ impl Settings {
     /// Wartość parametru jako tekst (`SHOW`).
     pub(crate) fn show(&self, name: &str) -> Result<String> {
         Ok(match lookup(name)? {
-            "hnsw.ef_search" => self.ef_search.to_string(),
-            "hnsw.iterative_scan" => match self.iterative_scan {
+            "TimeZone" => self.zone.as_ref().map_or("UTC", |z| &z.name).into(),
+            "hnsw.ef_search" => self.hnsw.ef_search.to_string(),
+            "hnsw.iterative_scan" => match self.hnsw.iterative_scan {
                 IterativeScan::Off => "off",
                 IterativeScan::RelaxedOrder => "relaxed_order",
                 IterativeScan::StrictOrder => "strict_order",
             }
             .into(),
-            "hnsw.max_scan_tuples" => self.max_scan_tuples.to_string(),
-            _ => self.scan_mem_multiplier.to_string(),
+            "hnsw.max_scan_tuples" => self.hnsw.max_scan_tuples.to_string(),
+            _ => self.hnsw.scan_mem_multiplier.to_string(),
         })
     }
 
     /// `SET nazwa = wartości` (pusta lista = `DEFAULT`). Przy błędzie nic się nie zmienia.
     pub(crate) fn set(&mut self, name: &str, values: &[String]) -> Result<()> {
         let key = lookup(name)?;
-        let default = Settings::default();
+        let default = Hnsw::default();
         let value = match values {
             [] => None,
             [v] => Some(v.as_str()),
             _ => return Err(sql_err("22023", format!("SET {key} takes only one argument"))),
         };
         match key {
-            "hnsw.ef_search" => self.ef_search = value.map_or(Ok(default.ef_search), |v| int(key, v, 1, 1000))?,
+            "TimeZone" => self.zone = value.map_or(Ok(None), SessionZone::find)?,
+            "hnsw.ef_search" => self.hnsw.ef_search = value.map_or(Ok(default.ef_search), |v| int(key, v, 1, 1000))?,
             "hnsw.max_scan_tuples" => {
-                self.max_scan_tuples = value.map_or(Ok(default.max_scan_tuples), |v| int(key, v, 1, i32::MAX))?;
+                self.hnsw.max_scan_tuples = value.map_or(Ok(default.max_scan_tuples), |v| int(key, v, 1, i32::MAX))?;
             }
             "hnsw.iterative_scan" => {
-                self.iterative_scan = match value.map(|v| v.trim().to_lowercase()).as_deref() {
+                self.hnsw.iterative_scan = match value.map(|v| v.trim().to_lowercase()).as_deref() {
                     None => default.iterative_scan,
                     Some("off") => IterativeScan::Off,
                     Some("relaxed_order") => IterativeScan::RelaxedOrder,
@@ -154,7 +166,7 @@ impl Settings {
                     }
                 };
             }
-            _ => self.scan_mem_multiplier = value.map_or(Ok(default.scan_mem_multiplier), |v| real(key, v, 1.0, 1000.0))?,
+            _ => self.hnsw.scan_mem_multiplier = value.map_or(Ok(default.scan_mem_multiplier), |v| real(key, v, 1.0, 1000.0))?,
         }
         Ok(())
     }
@@ -203,7 +215,7 @@ impl SessionHandle {
     /// Wartości dla instrukcji wykonywanej teraz.
     pub(crate) fn current(&self) -> Settings {
         let st = self.state();
-        st.block.as_ref().and_then(|b| b.local).unwrap_or(st.session)
+        st.block.as_ref().and_then(|b| b.local.as_ref()).unwrap_or(&st.session).clone()
     }
 
     /// Otwiera blok transakcji; `false` = blok już trwa (transakcja dołącza do niego).
@@ -212,7 +224,7 @@ impl SessionHandle {
         if st.block.is_some() {
             return false;
         }
-        st.block = Some(Block { saved: st.session, local: None });
+        st.block = Some(Block { saved: st.session.clone(), local: None });
         true
     }
 
@@ -230,7 +242,7 @@ impl SessionHandle {
     /// Wartości sesji i `SET LOCAL` w chwili savepointu.
     pub(crate) fn mark(&self) -> (Settings, Option<Settings>) {
         let st = self.state();
-        (st.session, st.block.as_ref().and_then(|b| b.local))
+        (st.session.clone(), st.block.as_ref().and_then(|b| b.local.clone()))
     }
 
     /// Ustawienia do zapamiętania przy savepoincie, który sterownik JDBC tworzy przed pierwszym zapisem
@@ -243,7 +255,7 @@ impl SessionHandle {
     /// Przywraca ustawienia z [`settings_mark`](Self::settings_mark) (ROLLBACK TO SAVEPOINT).
     #[doc(hidden)]
     pub fn restore_settings(&self, mark: &SettingsMark) {
-        self.restore(mark.0);
+        self.restore(mark.0.clone());
     }
 
     /// ROLLBACK TO SAVEPOINT: `SET` i `SET LOCAL` wykonane po savepoincie znikają (jak w PostgreSQL).
@@ -271,17 +283,17 @@ pub(crate) fn command(
     session: Option<&mut Settings>,
     local: Option<&mut Option<Settings>>,
 ) -> Result<Option<Rows<'static>>> {
-    let base = session.as_deref().copied().unwrap_or_default();
+    let base = session.as_deref().cloned().unwrap_or_default();
     match stmt {
         Statement::Show { name } => {
-            let current = local.and_then(|l| *l).unwrap_or(base);
+            let current = local.and_then(|l| l.clone()).unwrap_or(base);
             let value = current.show(&name.text)?;
             let columns = [ColumnInfo { name: lookup(&name.text)?.into(), data_type: DataType::Text }];
             Ok(Some(Rows::ready(columns.into(), vec![vec![Value::Text(value)]])))
         }
         Statement::Set { name, values, local: true } => {
             // poza transakcją `SET LOCAL` nic nie zmienia (PostgreSQL ostrzega)
-            let mut new = local.as_deref().and_then(|l| *l).unwrap_or(base);
+            let mut new = local.as_deref().and_then(|l| l.clone()).unwrap_or(base);
             new.set(&name.text, values)?;
             match local {
                 Some(l) => *l = Some(new),
@@ -296,9 +308,9 @@ pub(crate) fn command(
                 Statement::Set { values, .. } => values.as_slice(),
                 _ => &[], // RESET = SET ... TO DEFAULT
             };
-            let mut new = *session;
+            let mut new = session.clone();
             new.set(&name.text, values)?;
-            let mut new_local = local.as_deref().and_then(|l| *l);
+            let mut new_local = local.as_deref().and_then(|l| l.clone());
             if let Some(l) = &mut new_local {
                 l.set(&name.text, values)?;
             }

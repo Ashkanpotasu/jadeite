@@ -13,6 +13,7 @@ use super::lexer::{Tok, Token, tokenize};
 use super::plan::SelectPlan;
 use super::interval::IntervalFields;
 use super::types::DataType;
+use super::zone::SessionZone;
 use super::SavepointCommand;
 use crate::error::{Error, Result, sql_err, sql_err_at};
 
@@ -72,6 +73,8 @@ pub struct Parsed {
 /// Plan zapamiętany dla jednej wersji schematu i jednego zestawu typów parametrów.
 pub struct SharedPlan {
     pub schema_version: u64,
+    /// Strefa sesji: literały są już zamienione na chwile.
+    pub zone: Option<Arc<SessionZone>>,
     /// `None` = NULL.
     pub types: Vec<Option<DataType>>,
     pub plan: Arc<SelectPlan>,
@@ -706,12 +709,18 @@ impl<'a> Parser<'a> {
     /// `SET`, `RESET`, `SHOW` – ustawienia sesji (wykonuje je [`Session`](crate::Session), nie executor).
     fn session_command(&mut self) -> Result<Statement> {
         if self.eat_kw("show") {
+            if self.eat_kws(&["time", "zone"]) {
+                return Ok(Statement::Show { name: Name { text: "TimeZone".into(), pos: self.pos() } });
+            }
             if self.is_kw("all") {
                 return Err(self.unsupported("SHOW ALL"));
             }
             return Ok(Statement::Show { name: self.parameter_name()? });
         }
         if self.eat_kw("reset") {
+            if self.eat_kws(&["time", "zone"]) {
+                return Ok(Statement::Reset { name: Some(Name { text: "TimeZone".into(), pos: self.pos() }) });
+            }
             if self.eat_kw("all") {
                 return Ok(Statement::Reset { name: None });
             }
@@ -722,7 +731,11 @@ impl<'a> Parser<'a> {
         if !local && self.is_kw("session") && !self.is_kw_at(1, "authorization") && !self.is_kw_at(1, "characteristics") {
             self.advance();
         }
-        for special in [&["time", "zone"][..], &["transaction"], &["session", "characteristics"], &["session", "authorization"], &["constraints"], &["role"], &["names"], &["schema"]] {
+        if self.eat_kws(&["time", "zone"]) {
+            let values = self.zone_value()?;
+            return Ok(Statement::Set { name: Name { text: "TimeZone".into(), pos: self.pos() }, values, local });
+        }
+        for special in [&["transaction"][..], &["session", "characteristics"], &["session", "authorization"], &["constraints"], &["role"], &["names"], &["schema"]] {
             if special.iter().enumerate().all(|(n, kw)| self.is_kw_at(n, kw)) {
                 return Err(self.unsupported(&format!("SET {}", special.join(" ").to_uppercase())));
             }
@@ -736,6 +749,26 @@ impl<'a> Parser<'a> {
         }
         let values = self.comma_list(Self::option_value)?;
         Ok(Statement::Set { name, values, local })
+    }
+
+    /// Wartość `SET TIME ZONE`: nazwa, liczba godzin, `INTERVAL '...' [HOUR TO MINUTE]`; `LOCAL` i `DEFAULT` = pusta lista.
+    fn zone_value(&mut self) -> Result<Vec<String>> {
+        if self.eat_kw("local") || self.eat_kw("default") {
+            return Ok(Vec::new());
+        }
+        if !self.eat_kw("interval") {
+            return Ok(vec![self.option_value()?]);
+        }
+        let precision = if self.is_op("(") { Some(self.precision()?) } else { None };
+        let pos = self.pos();
+        let Tok::String(s) = self.peek().clone() else { return Err(self.unexpected()) };
+        self.advance();
+        let to = self.interval_fields(precision)?;
+        if !matches!(to, DataType::Interval(IntervalFields::All | IntervalFields::Hour | IntervalFields::HourToMinute, _)) {
+            return Err(sql_err_at("42601", "time zone interval must be HOUR or HOUR TO MINUTE", pos));
+        }
+        let v = super::types::parse_text(&s, to).map_err(|e| e.or_at(pos))?;
+        Ok(vec![format!("INTERVAL '{v}'")])
     }
 
     /// Wartość ustawienia albo parametru `WITH`: liczba (także ujemna), napis albo słowo.

@@ -128,8 +128,10 @@ impl Out {
                 self.i64(*t);
             }
             Value::Timestamptz(t) => {
+                // chwila i przesunięcie strefy sesji, w której Java ma ją pokazać (przy parametrach bez znaczenia)
                 self.u8(12);
                 self.i64(*t);
+                self.i32(jadeite::value_offset(*t));
             }
             Value::Uuid(u) => {
                 self.u8(13);
@@ -372,7 +374,11 @@ impl<'a> In<'a> {
             9 => Value::Date(i32::from_le_bytes(self.array()?)),
             10 => Value::Time(self.i64()?),
             11 => Value::Timestamp(self.i64()?),
-            12 => Value::Timestamptz(self.i64()?),
+            12 => {
+                let t = self.i64()?;
+                let _offset: [u8; 4] = self.array()?;
+                Value::Timestamptz(t)
+            }
             13 => Value::Uuid(self.array()?),
             14 => Value::Json(Json::parse(self.str()?)?),
             15 => Value::Jsonb(Jsonb::parse(self.str()?)?),

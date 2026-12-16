@@ -96,6 +96,18 @@ That is all:
     - `PROPAGATION_NESTED` (savepoints, 0.2.0) works with `JdbcTransactionManager`; Spring's `JpaTransactionManager`
       does not support it with any database.
 
+## Time zone
+
+A session starts in UTC, not in the JVM's time zone. `SET TIME ZONE` changes it for one connection, so with a connection pool
+set it when the pool opens a connection:
+
+```properties
+spring.datasource.hikari.connection-init-sql=SET TIME ZONE 'Europe/Warsaw'
+```
+
+The zone affects SQL (`now()::date`, `date_trunc`, literals without an offset), `getString` and `LocalDateTime`. `OffsetDateTime`, `Instant` and
+`Timestamp` always represent the same instant, so most applications can leave the session in UTC.
+
 ## Driver-specific features
 
 ```java

@@ -22,7 +22,7 @@ use conn::{Conn, Cursor, Isolation, Outcome, Settings};
 use wire::{In, Out, sql_error};
 
 /// Wersja protokołu między tą biblioteką a `Native.java`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 13;
+pub const PROTOCOL: u32 = 14;
 
 /// Flaga `jd_execute`: zapytanie o metadane (protokół 10).
 const CATALOG: u32 = 1;
@@ -149,10 +149,12 @@ fn fetch_into(out: &mut Out, cursor: &mut Cursor, max: u32) -> Result<bool, Erro
     let start = out.0.len();
     let mut n = 0u32;
     let mut done = false;
+    let zone = cursor.zone();
     while n < max.max(1) && out.0.len() - start < BATCH_BYTES {
         match cursor.next_row() {
             Some(row) => {
-                row?.values().iter().for_each(|v| out.value(v));
+                let row = row?;
+                zone.scope(|| row.values().iter().for_each(|v| out.value(v)));
                 n += 1;
             }
             None => {

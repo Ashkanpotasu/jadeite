@@ -17,6 +17,7 @@ use super::codec::{decode_row, encode_row};
 use super::gin::Ops;
 use super::hnsw;
 use super::view;
+use super::zone::{self, Dependence};
 use crate::btree::{BTree, Iter, Root, Source};
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::WriteView;
@@ -117,8 +118,10 @@ fn check_violated(t: &Table, c: &Check) -> Error {
 }
 
 /// Sprawdza wartość domyślną od razu, a nie dopiero przy pierwszym INSERT.
-fn check_default(w: &mut WriteView, env: Env, e: &Expr, column: &str, ty: DataType) -> Result<()> {
+/// `new` = wyrażenie z tej instrukcji (inaczej: z katalogu).
+fn check_default(w: &mut WriteView, env: Env, e: &Expr, column: &str, ty: DataType, new: bool) -> Result<()> {
     let sequences = Session::new(w, &env.shared.objects, true, true);
+    let _literals = zone::literals(if new { zone::Literals::Stored } else { zone::Literals::Utc });
     Binder::plain(&[], env.now, Some(&sequences)).assign(e, column, ty).map(drop).map_err(|err| match err {
         Error::Sql(s) if s.code == "42703" => {
             sql_err_at("0A000", "cannot use column reference in DEFAULT expression", s.position.unwrap_or(0))
@@ -131,7 +134,7 @@ fn new_column(w: &mut WriteView, env: Env, table: &str, col: &ColumnSpec) -> Res
     let name = &col.name.text;
     storable(col.ty, col.name.pos)?;
     if let Some((e, _)) = &col.default {
-        check_default(w, env, e, name, col.ty)?;
+        check_default(w, env, e, name, col.ty, true)?;
     }
     let mut sequence = None;
     if let Some((_, options)) = &col.sequence {
@@ -222,7 +225,10 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
     let reserved: Vec<&str> = names.flatten().map(|n| n.text.as_str()).collect();
     for (name, expr, text) in &c.checks {
         let b = Binder { tables: &[ScopeTable { visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, None) };
-        let bound = b.boolean(expr, "CHECK")?;
+        let bound = {
+            let _literals = zone::literals(zone::Literals::Stored);
+            b.boolean(expr, "CHECK")?
+        };
         let mut used = Vec::new();
         bound.columns(&mut used);
         used.dedup();
@@ -508,7 +514,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 return Err(sql_err_at("0A000", "changing the default of a SERIAL column is not supported yet", name.pos));
             }
             if let Some((e, _)) = default {
-                check_default(w, env, e, &name.text, t.columns[c].ty)?;
+                check_default(w, env, e, &name.text, t.columns[c].ty, true)?;
             }
             t.columns[c].default = default.clone();
         }
@@ -588,6 +594,11 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
 fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: impl FnMut(&[Value]) -> Result<Vec<Value>>) -> Result<()> {
     new.layout();
     new.bind_indexes()?; // kolumny mogły zmienić numery albo typy
+    // po zmianie typu wyrażenie mogło zacząć zależeć od strefy sesji (`ts::date`, gdy `ts` staje się `timestamptz`)
+    let zoned = |t: &mut Table| t.indexes.iter_mut().flat_map(|ix| ix.exprs_mut()).filter(|e| e.zone == Dependence::Session).count();
+    if zoned(&mut new) > zoned(&mut t.clone()) {
+        return Err(sql_err("42P17", "functions in index expression must be marked IMMUTABLE"));
+    }
     new.root = BTree::create(w)?;
     for ix in &mut new.indexes {
         ix.root = catalog::create_index_storage(w, ix)?;
@@ -714,7 +725,7 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
         }
     }
     if let Some((e, _)) = &old.default {
-        check_default(w, env, e, &old.name, ty)?;
+        check_default(w, env, e, &old.name, ty, false)?;
     }
     let mut new = t.clone();
     new.columns[c].ty = ty;
@@ -980,7 +991,7 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
                 }
             }
             IndexPart::Expr { expr, text, pos } => {
-                let (_, ty) = catalog::bind_index_expr(&t, expr, false).map_err(|e| e.or_at(*pos))?;
+                let (_, ty, _) = catalog::bind_index_expr(&t, expr, false, false).map_err(|e| e.or_at(*pos))?;
                 match is_hnsw {
                     true => vector_ops = Some(hnsw_ops(ty, opclass.as_ref(), *pos)?),
                     false => ops = index_ops(gin, ty, opclass.as_ref(), *pos)?,
@@ -996,7 +1007,7 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
     }
     let predicate = match predicate {
         Some((e, text)) => {
-            catalog::bind_index_expr(&t, e, true)?;
+            catalog::bind_index_expr(&t, e, true, false)?;
             Some(IndexExpr::new(text.clone(), e.clone()))
         }
         None => None,

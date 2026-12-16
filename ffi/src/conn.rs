@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use jadeite::{
-    ColumnInfo, Db, Error, IndexInfo, Options, ReadTransaction, Row, RowLock, Rows, SavepointCommand, SessionHandle, SettingsMark,
+    ColumnInfo, Db, Error, IndexInfo, Options, ReadTransaction, Row, RowLock, Rows, RowsZone, SavepointCommand, SessionHandle, SettingsMark,
     StatementInfo, SyncMode, Transaction, Value,
 };
 use self_cell::self_cell;
@@ -61,7 +61,7 @@ pub enum Cursor {
     /// Wynik policzony od razu (w transakcji piszącej albo zmiana z RETURNING).
     Ready(Rows<'static>),
     /// Wynik z transakcji tylko do odczytu, zebrany w całości.
-    Buffered(std::vec::IntoIter<Row>),
+    Buffered(std::vec::IntoIter<Row>, RowsZone),
 }
 
 impl Cursor {
@@ -69,7 +69,16 @@ impl Cursor {
         match self {
             Cursor::Streaming(s) => s.with_dependent_mut(|_, rows| rows.next()),
             Cursor::Ready(rows) => rows.next(),
-            Cursor::Buffered(rows) => rows.next().map(Ok),
+            Cursor::Buffered(rows, _) => rows.next().map(Ok),
+        }
+    }
+
+    /// Strefa sesji, w której powstał wynik.
+    pub fn zone(&self) -> RowsZone {
+        match self {
+            Cursor::Streaming(s) => s.with_dependent(|_, rows| rows.zone()),
+            Cursor::Ready(rows) => rows.zone(),
+            Cursor::Buffered(_, zone) => zone.clone(),
         }
     }
 }
@@ -410,8 +419,9 @@ impl Conn {
 
 fn buffered(rows: Rows<'_>) -> Result<Outcome, Error> {
     let columns = rows.columns().to_vec();
+    let zone = rows.zone();
     let rows = rows.collect::<Result<Vec<_>, _>>()?;
-    Ok(Outcome::Rows(columns, Cursor::Buffered(rows.into_iter())))
+    Ok(Outcome::Rows(columns, Cursor::Buffered(rows.into_iter(), zone)))
 }
 
 /// Ustawienia połączenia z adresu JDBC i `Properties` (klucze sprawdza sterownik w Javie).

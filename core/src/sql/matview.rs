@@ -16,6 +16,7 @@ use super::plan;
 use super::run::{Cx, Query};
 use super::types::Value;
 use super::view;
+use super::zone;
 use crate::btree::Source;
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::WriteView;
@@ -50,12 +51,13 @@ pub fn create(w: &mut WriteView, env: Env, name: &Name, if_not_exists: bool, nam
 /// Wiersze zapytania widoku (wszystkie naraz – zapytanie widzi stan sprzed zmiany).
 fn rows(w: &mut WriteView, env: Env, v: &View, private: bool) -> Result<Vec<Vec<Value>>> {
     let session = Session::new(w, &env.shared.objects, private, true);
+    let literals = zone::literals(zone::Literals::Utc);
     let (plan, columns) = plan::select(env.context(&session), &v.query, &[])?;
-    drop(session);
+    drop((session, literals));
     if columns.len() != v.columns.len() || columns.iter().zip(&v.columns).any(|(a, b)| a.data_type != b.data_type) {
         return Err(sql_err("XX000", format!("materialized view \"{}\" no longer matches the tables it reads", v.name)));
     }
-    let cx = Cx::new(Source::Borrowed(w)).with_settings(*env.settings);
+    let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
     let mut q = Query::new(Arc::new(plan));
     let mut out = Vec::new();
     while let Some(row) = q.next(&cx)? {

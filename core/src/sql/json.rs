@@ -1368,7 +1368,7 @@ fn moment_text(v: &Value) -> String {
     let s = v.to_string();
     match v {
         Value::Timestamp(_) => s.replacen(' ', "T", 1),
-        Value::Timestamptz(_) => format!("{}:00", s.replacen(' ', "T", 1)),
+        Value::Timestamptz(us) => super::zone::timestamptz_text(*us, true),
         _ => s,
     }
 }

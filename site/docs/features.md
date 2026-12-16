@@ -17,7 +17,7 @@ PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature n
 | Generated values | `GENERATED ... AS IDENTITY`, sequences (`nextval`, `setval`) |
 | Indexes | `CREATE [UNIQUE] INDEX`, per-column `ASC`/`DESC`, `NULLS FIRST/LAST` and `INCLUDE` (0.5.0), on expressions (`lower(email)`, `(body->>'email')`), partial (`WHERE deleted_at IS NULL`), GIN, HNSW |
 | Transactions | `BEGIN` / `COMMIT` / `ROLLBACK`, savepoints (0.2.0), `SELECT ... FOR UPDATE` / `FOR SHARE` (`NOWAIT`, `SKIP LOCKED`, `OF`) |
-| Sessions | `SET`, `SET LOCAL`, `RESET`, `SHOW` (`hnsw.*` parameters) |
+| Sessions | `SET`, `SET LOCAL`, `RESET`, `SHOW`: `TIME ZONE` (0.6.0) and the `hnsw.*` parameters |
 | Metadata | `information_schema` (tables, columns, constraints, sequences, views...) |
 | Errors | SQLSTATE codes as in PostgreSQL (`23505`, `23503`, `42P01`, `25P02`...) |
 
@@ -67,7 +67,8 @@ PostgreSQL functions with PostgreSQL result types and error codes:
 - **Numbers:** `round`, `trunc`, `ceil`, `floor`, `mod`, `power`, `sqrt`, `exp`, `ln`, `log` (also exact on `numeric`, 0.6.0), `width_bucket`, operators `^`, `|/`, `||/` (0.6.0), trigonometry, `random`,
   `greatest`, `least`.
 - **Time zones** (0.6.0): `AT TIME ZONE 'Europe/Warsaw'`, zone names and abbreviations in `timestamptz` literals, and a zone argument in
-  `date_trunc`, `date_add`, `date_subtract` and `generate_series`. The IANA database is built in.
+  `date_trunc`, `date_add`, `date_subtract` and `generate_series`. The IANA database is built in. `SET TIME ZONE` changes the zone of one
+  session; the default is always UTC, whatever the zone of the computer or the JVM.
 - **Dates:** `now`, `extract`, `date_part`, `date_trunc`, `age`, `justify_*`, `make_interval`, and arithmetic as in
   PostgreSQL (`now() - interval '1 day'`). Formatting: `to_char` (datetimes, numbers and, since 0.6.0, intervals), `to_date`, `to_timestamp`
   (pattern and epoch seconds) with PostgreSQL template patterns (0.5.0).

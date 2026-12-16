@@ -670,13 +670,13 @@ final class JadeiteResultSet implements ResultSet {
         } else if (type == LocalDateTime.class) {
             out = switch (v) {
                 case LocalDateTime t -> t;
-                case OffsetDateTime t -> t.toLocalDateTime(); // strefa sesji to zawsze UTC
+                case OffsetDateTime t -> t.toLocalDateTime(); // na zegarze sesji
                 case LocalDate d -> d.atStartOfDay();
                 default -> parse(Wire.text(v), "timestamp", LocalDateTime::parse);
             };
         } else if (type == OffsetDateTime.class) {
             out = switch (v) {
-                case OffsetDateTime t -> t;
+                case OffsetDateTime t -> t.withOffsetSameInstant(ZoneOffset.UTC); // jak sterownik PostgreSQL
                 case LocalDateTime t -> t.atOffset(ZoneOffset.UTC);
                 case LocalDate d -> d.atStartOfDay().atOffset(ZoneOffset.UTC);
                 default -> throw bad("timestamptz", v);

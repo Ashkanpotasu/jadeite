@@ -41,12 +41,13 @@ use std::sync::{Arc, Mutex, RwLock};
 use super::ast::{Action, CheckOption, Expr, Identity, Select, SequenceOptions};
 use super::exec::ColumnInfo;
 use super::codec::{Reader, key_is_lossless, put_varint};
-use super::expr::{Binder, Bound as BoundExpr, ScopeTable};
+use super::expr::{Binder, Bound as BoundExpr, ScopeTable, eval_bool};
 use super::gin::Ops;
 use super::hnsw;
 use super::parser::parse_expr;
 use super::interval::IntervalFields;
-use super::types::DataType;
+use super::types::{DataType, Value};
+use super::zone::{self, Dependence, Literals};
 use crate::btree::{BTree, Iter, Root, Source, prefix_end};
 use crate::cache::lock;
 use crate::error::{Error, Result, sql_err};
@@ -157,11 +158,24 @@ pub struct IndexExpr {
     pub expr: Expr,
     pub bound: BoundExpr,
     pub ty: DataType,
+    /// Wynik zależy od strefy sesji: indeks jest zawsze liczony w UTC, więc sesja w innej strefie go nie używa.
+    pub zone: Dependence,
 }
 
 impl IndexExpr {
     pub fn new(text: String, expr: Expr) -> Box<IndexExpr> {
-        Box::new(IndexExpr { text, expr, bound: BoundExpr::Const(super::types::Value::Null), ty: DataType::Boolean })
+        Box::new(IndexExpr { text, expr, bound: BoundExpr::Const(super::types::Value::Null), ty: DataType::Boolean, zone: Dependence::None })
+    }
+
+    /// Czy w strefie tej sesji wyrażenie ma wartość zapisaną w indeksie?
+    pub fn valid_here(&self) -> bool {
+        self.zone == Dependence::None || zone::is_utc()
+    }
+
+    /// Czy wiersz spełnia warunek indeksu częściowego (liczony w UTC, jak cały indeks)?
+    pub fn holds(&self, row: &[Value]) -> Result<bool> {
+        let _utc = (!self.valid_here()).then(|| zone::enter(&None));
+        Ok(eval_bool(&self.bound, row, None)? == Some(true))
     }
 }
 
@@ -201,6 +215,12 @@ impl Index {
         self.hnsw = Some(spec);
         self.refresh();
         self
+    }
+
+    /// Przełącza na UTC, gdy klucz indeksu zależy od strefy sesji (na czas życia wyniku).
+    pub fn in_utc(&self) -> Option<zone::Entered> {
+        let zoned = self.parts.iter().any(|p| matches!(p, Part::Expr(e) if !e.valid_here()));
+        zoned.then(|| zone::enter(&None))
     }
 
     /// Zwykły indeks B+drzewa (nie GIN, nie HNSW).
@@ -261,24 +281,27 @@ impl Index {
 }
 
 /// Wiąże wyrażenie indeksu z kolumnami tabeli i sprawdza, czy wolno go użyć (jak w PostgreSQL:
-/// tylko funkcje niezmienne, bez podzapytań). `predicate` = warunek WHERE.
-pub fn bind_index_expr(t: &Table, e: &Expr, predicate: bool) -> Result<(BoundExpr, DataType)> {
+/// tylko funkcje niezmienne, bez podzapytań). `predicate` = warunek WHERE, `stored` = wyrażenie z katalogu: pliki sprzed 0.6.0
+/// mogą mieć indeks zależny od strefy sesji (np. `ts::date`), wtedy nie ma błędu, tylko [`Dependence::Session`].
+pub fn bind_index_expr(t: &Table, e: &Expr, predicate: bool, stored: bool) -> Result<(BoundExpr, DataType, Dependence)> {
+    let _literals = zone::literals(if stored { Literals::Utc } else { Literals::Stored });
     let scope = [ScopeTable { visible: &t.name, table: t, offset: 0 }];
     let now = std::cell::OnceCell::new();
     let b = Binder { tables: &scope, ..Binder::plain(&[], &now, None) };
-    let (bound, ty) = match predicate {
-        true => (b.boolean(e, "WHERE")?, DataType::Boolean),
-        false => b.output(e)?,
-    };
+    let (bound, zone) = zone::watch(|| match predicate {
+        true => Ok((b.boolean(e, "WHERE")?, DataType::Boolean)),
+        false => b.output(e),
+    });
+    let (bound, ty) = bound?;
     let what = if predicate { "predicate" } else { "expression" };
     if bound.has_subquery() {
         return Err(sql_err("0A000", format!("cannot use subquery in index {what}")));
     }
-    if !bound.is_immutable() || now.get().is_some() {
+    if !bound.is_immutable() || now.get().is_some() || (zone == Dependence::Session && !stored) {
         return Err(sql_err("42P17", format!("functions in index {what} must be marked IMMUTABLE")));
     }
     // typ części (np. `json` bez kolejności) sprawdza `ddl::create_index`, zależnie od rodzaju indeksu
-    Ok((bound, ty))
+    Ok((bound, ty, zone))
 }
 
 #[derive(Debug, Clone)]
@@ -326,16 +349,16 @@ impl Table {
         for ix in &self.indexes {
             for p in &ix.parts {
                 if let Part::Expr(e) = p {
-                    bound.push(bind_index_expr(self, &e.expr, false)?);
+                    bound.push(bind_index_expr(self, &e.expr, false, true)?);
                 }
             }
             if let Some(p) = &ix.predicate {
-                bound.push(bind_index_expr(self, &p.expr, true)?);
+                bound.push(bind_index_expr(self, &p.expr, true, true)?);
             }
         }
         let mut bound = bound.into_iter();
         for e in self.indexes.iter_mut().flat_map(Index::exprs_mut) {
-            (e.bound, e.ty) = bound.next().expect("one per expression");
+            (e.bound, e.ty, e.zone) = bound.next().expect("one per expression");
         }
         // klasa operatorów GIN musi pasować do typu części (po ALTER ... TYPE już nie musi – jak w PostgreSQL błąd 42804;
         // przy wczytaniu z pliku nie powinno się zdarzyć)

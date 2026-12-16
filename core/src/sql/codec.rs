@@ -37,7 +37,7 @@
 use std::borrow::Cow;
 
 use super::catalog::{Index, KeyOpt, Part, Table};
-use super::expr::{eval, eval_bool};
+use super::expr::eval;
 use super::interval::Interval;
 use super::json::{self, Json, Jsonb};
 use super::numeric::Numeric;
@@ -169,6 +169,7 @@ pub fn push_part(out: &mut Vec<u8>, v: &Value, opt: KeyOpt) {
 
 /// Wartości części klucza indeksu dla wiersza (kolumny albo policzone wyrażenia).
 pub fn part_values<'r>(ix: &Index, row: &'r [Value]) -> Result<Vec<Cow<'r, Value>>> {
+    let _utc = ix.in_utc();
     let mut out = Vec::with_capacity(ix.parts.len());
     for p in &ix.parts {
         out.push(match p {
@@ -215,7 +216,7 @@ pub fn index_entries(ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Entrie
         return Ok(Entries { one: index_entry(ix, row, row_key)?, many: Vec::new() });
     }
     if let Some(p) = &ix.predicate
-        && eval_bool(&p.bound, row, None)? != Some(true)
+        && !p.holds(row)?
     {
         return Ok(Entries::default());
     }
@@ -236,7 +237,7 @@ pub fn index_entries(ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Entrie
 /// częściowego. Błąd = wyrażenie indeksu nie dało się policzyć dla tego wiersza.
 pub fn index_entry(ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
     if let Some(p) = &ix.predicate
-        && eval_bool(&p.bound, row, None)? != Some(true)
+        && !p.holds(row)?
     {
         return Ok(None);
     }

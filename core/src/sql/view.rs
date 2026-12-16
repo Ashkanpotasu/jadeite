@@ -20,6 +20,7 @@ use super::exec::{ColumnInfo, Env, failing_row, set_detail};
 use super::expr::{Binder, Bound, ScopeTable, Session, Subqueries, eval, eval_bool};
 use super::sets;
 use super::types::Value;
+use super::zone;
 use super::lexer::{Tok, Token, tokenize};
 use super::parser::{parse, quote_ident};
 use super::plan;
@@ -224,6 +225,7 @@ pub(super) fn normalize(text: &str, rec: &Recorder) -> Result<String> {
 pub(super) fn plan_recorded(w: &mut WriteView, env: Env, query: &Select) -> Result<(Vec<ColumnInfo>, Recorder)> {
     let session = Session::new(w, &env.shared.objects, env.private, false).with_recorder();
     // poziom 1: tak głęboko będzie leżało to zapytanie, gdy ktoś przeczyta widok
+    let _literals = zone::literals(zone::Literals::Stored);
     let (_, columns) = plan::select(plan::Context { level: 1, ..env.context(&session) }, query, &[])?;
     Ok((columns, session.into_recorder()))
 }
@@ -428,6 +430,7 @@ pub fn before_rename(w: &mut WriteView, env: Env, relation: &str, column: Option
     let views = catalog::load_all_views(&mut *w)?;
     for v in views.iter().filter(|v| v.uses(relation, column)) {
         let session = Session::new(w, &env.shared.objects, true, false).with_recorder();
+        let _literals = zone::literals(zone::Literals::Utc);
         plan::select(env.context(&session), &v.query, &[])?;
         let rec = session.into_recorder();
         let tokens = tokenize(&v.text)?;
@@ -736,7 +739,11 @@ fn resolve(b: &Binder, v: &View, op: Op, above: bool, depth: usize) -> Result<Wr
     if depth >= MAX_DEPTH {
         return Err(sql_err("54001", format!("views nested more than {MAX_DEPTH} levels deep")));
     }
-    let level = bind_level(b, &v.query, op != Op::Delete)?.map_err(|reason| {
+    let level = {
+        let _literals = zone::literals(zone::Literals::Utc);
+        bind_level(b, &v.query, op != Op::Delete)?
+    };
+    let level = level.map_err(|reason| {
         let mut e = sql_err("0A000", format!("cannot {} view \"{}\"", op.on_view(), v.name));
         set_detail(&mut e, reason.into());
         e.with_hint(op.hint())

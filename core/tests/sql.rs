@@ -4097,7 +4097,6 @@ fn session_settings_like_postgres() {
     let e = sql_error(s.execute("SET hnsw.nope = 1", &[]));
     assert_eq!((e.code, e.detail.as_deref()), ("42602", Some("\"hnsw\" is a reserved prefix.")));
     assert_eq!(code_of(s.execute("SET search_path = public", &[])), "0A000");
-    assert_eq!(code_of(s.execute("SET TIME ZONE 'UTC'", &[])), "0A000");
     assert_eq!(code_of(s.execute("SHOW ALL", &[])), "0A000");
     assert_eq!(code_of(s.execute("SHOW hnsw.ef_search", &[])), "0100E"); // wiersze przez execute
     assert!(s.query("SET hnsw.ef_search = 3", &[]).is_err());

@@ -60,7 +60,7 @@ pub use error::{Error, Result, SqlError};
 pub use page::PAGE_SIZE;
 pub use session::Session;
 #[doc(hidden)]
-pub use sql::{SessionHandle, SettingsMark, catalog_scope, parse_jsonpath};
+pub use sql::{RowsZone, SessionHandle, SettingsMark, catalog_scope, parse_jsonpath, value_offset};
 pub use sql::{
     Array, ArrayType, BitString, ColumnInfo, DataType, Dimension, HalfVec, IndexInfo, IndexMethod, IndexPart, Interval, IntervalFields, Json, Jsonb, KeyOpt, Numeric,
     Row, RowLock, Rows, SavepointCommand, SparseVec, StatementInfo, TsQuery, TsVector, Value, Vector,

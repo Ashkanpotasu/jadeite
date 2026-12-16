@@ -246,10 +246,10 @@ final class Wire {
                 case java.sql.Time t -> u8(10).u64(t.toLocalTime().toNanoOfDay() / 1000);
                 case LocalDateTime t -> u8(11).u64(micros(t.toInstant(ZoneOffset.UTC)));
                 case java.sql.Timestamp t -> u8(11).u64(micros(t.toLocalDateTime().toInstant(ZoneOffset.UTC)));
-                case Instant t -> u8(12).u64(micros(t));
-                case OffsetDateTime t -> u8(12).u64(micros(t.toInstant()));
-                case ZonedDateTime t -> u8(12).u64(micros(t.toInstant()));
-                case java.util.Date d -> u8(12).u64(micros(d.toInstant()));
+                case Instant t -> u8(12).u64(micros(t)).u32(0); // przesunięcie strefy liczy się tylko w wynikach
+                case OffsetDateTime t -> u8(12).u64(micros(t.toInstant())).u32(0);
+                case ZonedDateTime t -> u8(12).u64(micros(t.toInstant())).u32(0);
+                case java.util.Date d -> u8(12).u64(micros(d.toInstant())).u32(0);
                 // Duration jak w Hibernate dla PostgreSQL: same sekundy, bez zamiany na dni ('36:00:00', nie '1 day 12:00:00')
                 case Duration d -> u8(18).u32(0).u32(0).u64(durationMicros(d));
                 case Period p -> u8(18).u32(periodMonths(p)).u32(p.getDays()).u64(0);
@@ -403,7 +403,9 @@ final class Wire {
                 }
                 case 12 -> {
                     long us = b.getLong();
-                    yield OffsetDateTime.ofInstant(Instant.ofEpochSecond(Math.floorDiv(us, 1_000_000L), Math.floorMod(us, 1_000_000L) * 1000), ZoneOffset.UTC);
+                    Instant at = Instant.ofEpochSecond(Math.floorDiv(us, 1_000_000L), Math.floorMod(us, 1_000_000L) * 1000);
+                    // czas na zegarze sesji (SET TIME ZONE), jak w tekście z PostgreSQL
+                    yield OffsetDateTime.ofInstant(at, ZoneOffset.ofTotalSeconds(b.getInt()));
                 }
                 case 13 -> new UUID(Long.reverseBytes(b.getLong()), Long.reverseBytes(b.getLong()));
                 case 16 -> b.getFloat();
@@ -552,11 +554,24 @@ final class Wire {
             case LocalTime t -> timeText(t);
             case LocalDateTime t -> dateText(t.toLocalDate()) + " " + timeText(t.toLocalTime());
             case OffsetDateTime t -> {
-                OffsetDateTime utc = t.withOffsetSameInstant(ZoneOffset.UTC);
-                yield dateText(utc.toLocalDate()) + " " + timeText(utc.toLocalTime()) + "+00";
+                // na zachód od UTC początek 1 roku wypada jeszcze przed naszą erą
+                boolean bc = t.getYear() <= 0;
+                LocalDate d = bc ? t.toLocalDate().withYear(1 - t.getYear()) : t.toLocalDate();
+                yield dateText(d) + " " + timeText(t.toLocalTime()) + offsetText(t.getOffset()) + (bc ? " BC" : "");
             }
             default -> v.toString();
         };
+    }
+
+    /** {@code +02}, a z minutami lub sekundami {@code +05:30} – jak {@code timestamptz} w PostgreSQL. */
+    private static String offsetText(ZoneOffset offset) {
+        int total = offset.getTotalSeconds();
+        int s = Math.abs(total);
+        String text = String.format("%s%02d", total < 0 ? "-" : "+", s / 3600);
+        if (s % 3600 != 0) {
+            text += String.format(":%02d", s / 60 % 60);
+        }
+        return s % 60 == 0 ? text : text + String.format(":%02d", s % 60);
     }
 
     private static String dateText(LocalDate d) {

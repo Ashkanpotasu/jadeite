@@ -62,6 +62,7 @@ pub use numeric::Numeric;
 pub use bits::BitString;
 pub use settings::{SessionHandle, SettingsMark};
 pub use system::catalog_scope;
+pub use zone::{RowsZone, value_offset};
 pub fn parse_jsonpath(text: &str) -> Result<String> {
     jsonpath::parse(text).map(|p| jsonpath::to_string(&p))
 }
@@ -316,6 +317,7 @@ impl Shared {
         settings: &Settings,
     ) -> Result<Rows<'a>> {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
+        let _zone = zone::enter(&settings.zone);
         let env = exec::Env { shared: self, params, now: &clock, private: false, settings };
         if let Some(l) = p.lock() {
             let msg = format!("cannot execute SELECT {} in a read-only transaction", l.clause);
@@ -345,9 +347,10 @@ impl Shared {
         settings: &Settings,
     ) -> Result<(u64, Option<Rows<'static>>)> {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
+        let _zone = zone::enter(&settings.zone);
         let env = exec::Env { shared: self, params, now: &clock, private: w.schema_changed(), settings };
         let out = exec::execute(w, env, &p.0).map_err(|e| e.with_char_position(sql))?;
-        Ok((out.count, out.rows))
+        Ok((out.count, out.rows.map(|r| r.in_zone(&settings.zone))))
     }
 }
 

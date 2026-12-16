@@ -360,6 +360,10 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
             Ok(call(ArrayFn::Replace, vec![a, o, nw], arr_ty))
         }
         ("array_to_string", 2 | 3) => {
+            // elementy `timestamptz` zapisuje w strefie sesji
+            if let Ty::Is(t) = args[0].1 {
+                super::zone::depends_on_types(t, DataType::Text);
+            }
             let (a, _) = require_array(args.remove(0), &missing)?;
             let mut out = vec![a];
             for arg in args {

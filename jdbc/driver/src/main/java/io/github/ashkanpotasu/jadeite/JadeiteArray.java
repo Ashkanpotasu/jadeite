@@ -662,15 +662,15 @@ final class JadeiteArray implements Array {
         if (leaf == Time.class && v instanceof LocalTime t) return jdbcValue(t);
         if (leaf == LocalDateTime.class) {
             if (v instanceof LocalDateTime t) return t;
-            if (v instanceof OffsetDateTime t) return t.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
+            if (v instanceof OffsetDateTime t) return t.toLocalDateTime(); // na zegarze sesji
         }
         if (leaf == Timestamp.class && (v instanceof LocalDateTime || v instanceof OffsetDateTime)) return jdbcValue(v);
         if (leaf == OffsetDateTime.class) {
-            if (v instanceof OffsetDateTime t) return t;
+            if (v instanceof OffsetDateTime t) return t.withOffsetSameInstant(ZoneOffset.UTC);
             if (v instanceof LocalDateTime t) return t.atOffset(ZoneOffset.UTC);
         }
         if (leaf == ZonedDateTime.class) {
-            if (v instanceof OffsetDateTime t) return t.toZonedDateTime();
+            if (v instanceof OffsetDateTime t) return t.withOffsetSameInstant(ZoneOffset.UTC).toZonedDateTime();
             if (v instanceof LocalDateTime t) return t.atOffset(ZoneOffset.UTC).toZonedDateTime();
         }
         if (leaf == Instant.class) {

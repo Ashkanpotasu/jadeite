@@ -2,10 +2,12 @@
 //! Same dane daje crate `jiff-tzdb` (pliki TZif wbudowane w bibliotekę); czytanie i zasady wyboru przesunięcia są nasze,
 //! z wynikami jak w PostgreSQL. Sekundy i mikrosekundy liczone od 1970 roku, przesunięcie dodatnie = na wschód od UTC.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use super::datetime::{civil_from_days, days_from_civil};
+use super::datetime::{DAY, civil_from_days, days_from_civil};
+use super::types::{DataType, Value};
 use crate::error::{Result, sql_err};
 
 const SECOND: i64 = 1_000_000;
@@ -97,14 +99,280 @@ impl Zone {
     }
 }
 
+// ---------------------------------------------------------------- strefa sesji
+
+/// Strefa sesji inna niż UTC (`SET TIME ZONE`).
+#[derive(Debug)]
+pub struct SessionZone {
+    /// Nazwa pokazywana przez `SHOW TIME ZONE`.
+    pub name: String,
+    rules: Arc<Rules>,
+}
+
+impl PartialEq for SessionZone {
+    fn eq(&self, other: &SessionZone) -> bool {
+        self.name == other.name
+    }
+}
+
+impl SessionZone {
+    /// Wartość `SET TIME ZONE`: nazwa, zapis POSIX, liczba godzin na wschód od UTC albo `INTERVAL '...'`. Sam skrót (`CEST`)
+    /// nie wystarcza, bo nie mówi, kiedy zmienia się czas – tak samo w PostgreSQL. `None` = UTC.
+    pub fn find(value: &str) -> Result<Option<Arc<SessionZone>>> {
+        let invalid = || super::settings::invalid("TimeZone", value);
+        let out_of_range = || invalid().with_detail("UTC timezone offset is out of range.");
+        let interval = value.get(..8).filter(|w| w.eq_ignore_ascii_case("interval")).map(|_| value[8..].trim_start());
+        let seconds = if let Some(text) = interval {
+            let text = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).ok_or_else(invalid)?;
+            let i: super::interval::Interval = text.parse()?;
+            if i.months() != 0 {
+                return Err(invalid().with_detail("Cannot specify months in time zone interval."));
+            }
+            if i.days() != 0 {
+                return Err(invalid().with_detail("Cannot specify days in time zone interval."));
+            }
+            Some(i.micros() / SECOND)
+        } else {
+            let number = value.trim_start();
+            let digits = number.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'));
+            number.parse::<f64>().ok().filter(|_| digits).map(|hours| (hours * 3600.0) as i64)
+        };
+        let (name, rules) = match seconds {
+            Some(s) => {
+                let name = offset_name(s);
+                let rules = posix(&name).ok_or_else(out_of_range)?;
+                (name, Arc::new(rules))
+            }
+            None => match jiff_tzdb::get(value) {
+                Some((name, _)) => (name.to_string(), iana(name).ok_or_else(invalid)?),
+                None if value.len() > MAX_NAME => return Err(invalid()),
+                None => {
+                    let name = value.to_ascii_uppercase();
+                    let rules = posix(&name).ok_or_else(invalid)?;
+                    (name, Arc::new(rules))
+                }
+            },
+        };
+        // tyle mieści `ZoneOffset` w Javie; prawdziwe strefy nie przekraczają 15 h
+        if rules.kinds.iter().any(|k| k.offset.abs() > 18 * 3600) {
+            return Err(out_of_range());
+        }
+        Ok((name != "UTC").then(|| Arc::new(SessionZone { name, rules })))
+    }
+
+    /// Przesunięcie (sekundy na wschód od UTC) w chwili `us`.
+    pub fn offset(&self, us: i64) -> i64 {
+        self.rules.offset(us.div_euclid(SECOND))
+    }
+}
+
+/// Nazwa strefy o stałym przesunięciu, np. `<+02>-02` (w zapisie POSIX znak jest odwrotny).
+fn offset_name(seconds: i64) -> String {
+    let s = seconds.unsigned_abs();
+    let mut text = format!("{:02}", s / 3600);
+    if !s.is_multiple_of(3600) {
+        text.push_str(&format!(":{:02}", s / 60 % 60));
+        if !s.is_multiple_of(60) {
+            text.push_str(&format!(":{:02}", s % 60));
+        }
+    }
+    if seconds < 0 { format!("<-{text}>+{text}") } else { format!("<+{text}>-{text}") }
+}
+
+/// Jak czytać literały bez strefy przy wiązaniu wyrażeń.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Literals {
+    /// W strefie sesji.
+    Session,
+    /// W UTC: teksty zapisane w katalogu (widoki, CHECK, DEFAULT, indeksy) muszą znaczyć to samo w każdej sesji.
+    Utc,
+    /// Przy tworzeniu takiego tekstu: błąd, gdy w UTC literał znaczyłby co innego niż w strefie sesji.
+    Stored,
+}
+
+thread_local! {
+    /// Strefa sesji, której instrukcję wykonuje ten wątek (`None` = UTC). Zmienna wątku, bo strefy potrzebuje też tekst wartości
+    /// ([`Display`](std::fmt::Display)) i porównanie, a te nie mają dostępu do ustawień.
+    static CURRENT: RefCell<Option<Arc<SessionZone>>> = const { RefCell::new(None) };
+    static LITERALS: Cell<Literals> = const { Cell::new(Literals::Session) };
+    /// Wiązane wyrażenie daje wynik zależny od strefy sesji ([`watch`]).
+    static USED: Cell<Dependence> = const { Cell::new(Dependence::None) };
+}
+
+/// Przywraca poprzednią strefę po zakończeniu instrukcji (także przez błąd albo panikę).
+pub struct Entered(Option<Arc<SessionZone>>);
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        CURRENT.set(self.0.take());
+    }
+}
+
+/// Ustawia strefę sesji na czas życia wyniku.
+#[must_use]
+pub fn enter(zone: &Option<Arc<SessionZone>>) -> Entered {
+    Entered(CURRENT.replace(zone.clone()))
+}
+
+/// Strefa sesji, w której powstał wynik zapytania ([`Rows::zone`](super::Rows::zone)).
+#[doc(hidden)]
+#[derive(Debug, Clone, Default)]
+pub struct RowsZone(pub(super) Option<Arc<SessionZone>>);
+
+impl RowsZone {
+    /// Wykonuje `f`, w którym tekst wartości i [`value_offset`] używają tej strefy.
+    pub fn scope<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _zone = enter(&self.0);
+        f()
+    }
+}
+
+/// Przesunięcie `timestamptz` (sekundy na wschód od UTC) w strefie z [`RowsZone::scope`]; poza nim 0.
+#[doc(hidden)]
+pub fn value_offset(us: i64) -> i32 {
+    CURRENT.with_borrow(|z| z.as_ref().map_or(0, |z| z.offset(us) as i32))
+}
+
+pub struct ReadingLiterals(Literals);
+
+impl Drop for ReadingLiterals {
+    fn drop(&mut self) {
+        LITERALS.set(self.0);
+    }
+}
+
+/// Ustawia sposób czytania literałów na czas życia wyniku.
+#[must_use]
+pub fn literals(mode: Literals) -> ReadingLiterals {
+    ReadingLiterals(LITERALS.replace(mode))
+}
+
+/// Zamienia literał na wartość zgodnie z [`Literals`].
+pub fn literal(text: &str, read: impl Fn() -> Result<Value>) -> Result<Value> {
+    let mode = LITERALS.get();
+    if mode == Literals::Session || is_utc() {
+        return read();
+    }
+    let in_utc = {
+        let _utc = enter(&None);
+        read()
+    };
+    if mode == Literals::Stored && let Ok(v) = read() && in_utc.as_ref().ok() != Some(&v) {
+        return Err(sql_err("0A000", format!("literal \"{text}\" depends on the session time zone and cannot be stored"))
+            .with_hint("Add an explicit offset or time zone to the literal, or use SET TIME ZONE 'UTC'."));
+    }
+    in_utc
+}
+
+/// Jak wynik wyrażenia zależy od strefy sesji.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub enum Dependence {
+    None,
+    /// Tylko przez skrót strefy (`AT TIME ZONE 'IST'`): strefa sesji może go rozumieć inaczej. W indeksie wolno (jak w PostgreSQL).
+    Abbreviation,
+    /// Wyrażenie STABLE – nie do indeksu.
+    Session,
+}
+
+/// Zapisuje, że wiązane właśnie wyrażenie zależy od strefy sesji.
+pub fn depends(how: Dependence) {
+    if how > USED.get() {
+        USED.set(how);
+    }
+}
+
+/// Zależność, gdy wartość typu `from` zamienia się na `to` albo się z nim porównuje.
+pub fn depends_on_types(from: DataType, to: DataType) {
+    let zoned = |t: DataType| matches!(t.element().unwrap_or(t), DataType::Timestamptz(_));
+    if zoned(from) != zoned(to) {
+        depends(Dependence::Session);
+    }
+}
+
+/// Wynik `bind` i zależność wyrażenia od strefy sesji.
+pub fn watch<T>(bind: impl FnOnce() -> T) -> (T, Dependence) {
+    let before = USED.replace(Dependence::None);
+    let out = bind();
+    (out, USED.replace(before))
+}
+
+/// Czy sesja jest w UTC (domyślnie tak)?
+pub fn is_utc() -> bool {
+    CURRENT.with_borrow(Option::is_none)
+}
+
+/// Strefa sesji; `None` = UTC.
+pub fn session() -> Option<Zone> {
+    CURRENT.with_borrow(|z| z.as_ref().map(|z| Zone::Named(z.rules.clone())))
+}
+
+/// Przesunięcie strefy sesji (sekundy) i jej skrót w chwili `us`.
+pub fn session_offset(us: i64) -> (i64, String) {
+    CURRENT.with_borrow(|z| match z {
+        None => (0, "UTC".into()),
+        Some(z) => {
+            let kind = &z.rules.kinds[z.rules.last_change(us.div_euclid(SECOND)).map_or(0, |c| c.1)];
+            (kind.offset, kind.name.clone())
+        }
+    })
+}
+
+/// Chwila (UTC) → czas na zegarze w strefie sesji.
+pub fn to_local(utc: i64) -> i64 {
+    CURRENT.with_borrow(|z| z.as_ref().map_or(utc, |z| utc.saturating_add(z.offset(utc) * SECOND)))
+}
+
+/// Czas na zegarze w strefie sesji → chwila (UTC).
+pub fn to_utc(local: i64) -> i64 {
+    CURRENT.with_borrow(|z| {
+        z.as_ref().map_or(local, |z| local.saturating_sub(z.rules.offset_of_local(local.div_euclid(SECOND)) * SECOND))
+    })
+}
+
+/// Dwie chwile na wspólnej osi: gdy tylko jedna ma strefę, druga jest czytana w strefie sesji (jak rzutowanie na `timestamptz`).
+pub fn aligned(a: &Value, b: &Value) -> (i64, i64) {
+    let (x, y) = (a.as_moment().unwrap_or_default(), b.as_moment().unwrap_or_default());
+    match (matches!(a, Value::Timestamptz(_)), matches!(b, Value::Timestamptz(_))) {
+        (true, false) => (x, to_utc(y)),
+        (false, true) => (to_utc(x), y),
+        _ => (x, y),
+    }
+}
+
+/// Znacznik czasu ze strefą jako tekst: czas na zegarze sesji i przesunięcie, np. `2024-07-01 14:00:00+02`.
+/// `iso` = postać ISO 8601 dla JSON-a (`T`, minuty przesunięcia zawsze).
+pub fn timestamptz_text(us: i64, iso: bool) -> String {
+    let offset = CURRENT.with_borrow(|z| z.as_ref().map_or(0, |z| z.offset(us)));
+    let local = us.saturating_add(offset * SECOND);
+    let days = local.div_euclid(DAY);
+    let (y, m, d) = civil_from_days(days);
+    // na zachód od UTC początek 1 roku wypada jeszcze w 1 roku p.n.e.
+    let (y, era) = if y > 0 { (y, "") } else { (1 - y, " BC") };
+    let time = super::datetime::time_text(local.rem_euclid(DAY));
+    let o = offset.unsigned_abs();
+    let mut out = format!("{y:04}-{m:02}-{d:02}{}{time}{}{:02}", if iso { 'T' } else { ' ' }, if offset < 0 { '-' } else { '+' }, o / 3600);
+    if iso || !o.is_multiple_of(3600) {
+        out.push_str(&format!(":{:02}", o / 60 % 60));
+    }
+    if !o.is_multiple_of(60) {
+        out.push_str(&format!(":{:02}", o % 60));
+    }
+    out.push_str(era);
+    out
+}
+
 pub fn not_recognized(name: &str) -> crate::error::Error {
     sql_err("22023", format!("time zone \"{name}\" not recognized"))
 }
 
-/// Skrót strefy, np. `CEST`; wielkość liter bez znaczenia.
+/// Skrót strefy, np. `CEST`; wielkość liter bez znaczenia. Strefa sesji ma pierwszeństwo: `IST` to w Kalkucie co innego niż w Izraelu.
 pub fn abbreviation(name: &str) -> Option<Zone> {
     if name.len() > 6 || !name.bytes().all(|b| b.is_ascii_alphabetic()) {
         return None;
+    }
+    let name_in_session = CURRENT.with_borrow(|z| z.as_ref().and_then(|z| z.rules.abbreviation(name, &z.rules)));
+    if name_in_session.is_some() {
+        return name_in_session;
     }
     let is = |list: &str| list.split(' ').any(|z| z.eq_ignore_ascii_case(name));
     if let Some((minutes, _)) = FIXED.iter().find(|(_, list)| is(list)) {
@@ -190,6 +458,16 @@ impl Rules {
             // godzina pominięta albo powtórzona
             before.min(after)
         }
+    }
+
+    /// Skrót używany w tej strefie (`this` = ta sama strefa).
+    fn abbreviation(&self, name: &str, this: &Arc<Rules>) -> Option<Zone> {
+        let mut offsets = self.kinds.iter().filter(|k| k.name.eq_ignore_ascii_case(name)).map(|k| k.offset);
+        let first = offsets.next()?;
+        Some(match offsets.all(|o| o == first) {
+            true => Zone::Fixed(first * SECOND),
+            false => Zone::Abbreviation(name.to_ascii_uppercase(), this.clone()),
+        })
     }
 
     /// Co skrót znaczył w chwili `t`, a jeśli nie był wtedy używany – najbliżej wcześniej, potem później.

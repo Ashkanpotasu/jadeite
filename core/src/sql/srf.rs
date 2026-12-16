@@ -13,7 +13,7 @@ use super::expr::{Binder, Bound, Subqueries, Ty, Typed, coerce, eval, output};
 use super::json::{self, Json, Jsonb, Kind, PNode, Spanned};
 use super::numeric::Numeric;
 use super::types::{DataType, Value};
-use super::zone::Zone;
+use super::zone::{self, Zone};
 use crate::error::{Result, sql_err, sql_err_at, no_match};
 
 pub fn is_srf(name: &str) -> bool {
@@ -386,7 +386,9 @@ impl Scan {
                             return Err(zero());
                         }
                         let zone = args.get(3).and_then(Value::as_str).map(Zone::find_rules).transpose()?;
-                        Rows::Moments { cur: m(0), stop: m(1), step, tz: matches!(ty, DataType::Timestamptz(_)), zone }
+                        let tz = matches!(ty, DataType::Timestamptz(_));
+                        let zone = zone.or_else(|| zone::session().filter(|_| tz));
+                        Rows::Moments { cur: m(0), stop: m(1), step, tz, zone }
                     }
                     DataType::Numeric(_) => {
                         let mut n = args.into_iter().map(|v| match v {

@@ -19,9 +19,9 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (16 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18k (pełne strefy czasowe). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
-i `0.6.0` (crate-y). Następny krok: strefa sesji (`SET TIME ZONE`), jeśli właściciel ją zatwierdzi, potem metody datetime w `jsonpath`.
-**Do domknięcia po 18k:** `core/tests/data/postgres/at_time_zone.sql` nie ma jeszcze `at_time_zone.expected` – po wypchnięciu zadanie CI `postgres`
+Stan (16 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18l (strefa sesji). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
+i `0.6.0` (crate-y). Następny krok: metody datetime w `jsonpath`.
+**Do domknięcia po 18l:** `core/tests/data/postgres/session_zone.sql` nie ma jeszcze `session_zone.expected` – po wypchnięciu zadanie CI `postgres`
 będzie czerwone, a właściciel pobiera artefakt `postgres-expected` do **pustego** katalogu (`gh run download` nie nadpisuje plików) i kopiuje nowy plik.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -109,11 +109,10 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 ### Wersja 0.6.0 (kierunek zatwierdzony 15 grudnia 2026, otwarty na dopisywanie punktów)
 
 Zrobione: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WITH` ze zmianą danych, ✅ 18d `NATURAL JOIN`, ✅ 18e ramki `RANGE`/`GROUPS`,
-✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe.
+✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`).
 
 Do zrobienia, w tej kolejności:
-- **Luki SQL:** strefa sesji (`SET TIME ZONE`; do decyzji właściciela, bo zmienia `getString` i rzutowania w JDBC), metody datetime w `jsonpath`
-  (i opcjonalnie `.**{n}`).
+- **Luki SQL:** metody datetime w `jsonpath` (i opcjonalnie `.**{n}`).
 - **JDBC i serwer:** `Statement.setQueryTimeout` + `Statement.cancel()` (lokalnie i po TCP), `ParameterMetaData`,
   `getBlob`/`getClob`, zamykanie baz `mem:` z `keepAlive=true`.
 - **Jakość i widoczność:** benchmark porównawczy z H2 i SQLite na stronę; dodatkowe sondy zgodności CI dla regex
@@ -183,11 +182,11 @@ Do zrobienia, w tej kolejności:
 | `src/sql/vector.rs` | `Vector` (f32), `HalfVec` (f16), `SparseVec` (8d1): tekst jak w pgvector (parser jak `strtof`, błędy jak w pgvector), postać w wierszu i klucz indeksu (format 15), porównanie jak w pgvector, jądra odległości (`dense`, `sparse`: suma w f32 po kolei, jak pgvector bez SIMD), `f16` ↔ `f32` |
 | `src/sql/bits.rs` | `BitString` – `bit(n)` i `bit varying(n)` jak w PostgreSQL (tekst `B'..'`/`X'..'`, `&`, `\|`, `#`, przesunięcia, rzutowania z liczb i na liczby), odległości Hamminga i Jaccarda z pgvector |
 | `src/sql/hnsw.rs` | Indeks HNSW (8d2b): klasy operatorów (`Ops`, 14 jak w pgvector), `WITH` (`options` → `Spec`), postać wektora w węźle (`entry_value`, `Point`, `distance`), strony grafu i rekordy węzłów (`Graph`: wstawianie, usuwanie z naprawą sąsiedztw, `clear`, `destroy`), wyszukiwanie z `iterative_scan` (`Search`), sprawdzanie integralności (`check`) |
-| `src/session.rs`, `src/sql/settings.rs` | Sesja SQL (`Session`, `Db::session`) i jej ustawienia (`SET`/`RESET`/`SHOW`, `SessionHandle`, bloki transakcji, `Scope` transakcji) – parametry `hnsw.*` jak w pgvector |
+| `src/session.rs`, `src/sql/settings.rs` | Sesja SQL (`Session`, `Db::session`) i jej ustawienia (`SET`/`RESET`/`SHOW`, `SessionHandle`, bloki transakcji, `Scope` transakcji) – parametry `hnsw.*` jak w pgvector i `TimeZone` |
 | `src/sql/vecfn.rs` | Wiązanie i wykonanie operatorów i funkcji wektorów i bitów (`Bound::Vec(Box<VecCall>)`): wybór wariantu jak w PostgreSQL z pgvector (`resolve`: rzutowania niejawne tylko `vector` → `halfvec` → `sparsevec`, najwięcej dokładnych trafień, remis → 42725), odległości, `+ - * \|\|`, `l2_normalize`, `subvector`, `binary_quantize`, `ARRAY[...]::vector` (`from_array`), agregaty `avg`/`sum` |
 | `src/sql/interval.rs` | `Interval` (miesiące, dni, mikrosekundy jak w PostgreSQL), `IntervalFields`: parsowanie (styl PostgreSQL, słowa, `HH:MM:SS`, ISO 8601), tekst, obcinanie do pól i precyzji, działania z datami (`add_to_timestamp`, `between`, `age`) |
-| `src/sql/datetime.rs` | Daty i czas: kalendarz, parsowanie ISO (też ze strefą na końcu), zapis tekstowy (zawsze UTC) |
-| `src/sql/zone.rs` | Strefy czasowe (0.6.0, 18k): `Zone::find` (skrót → nazwa IANA → zapis POSIX, jak w PostgreSQL), `to_local`/`to_utc`, czytnik TZif i reguł rocznych; dane z `jiff-tzdb`; zgodność CI w `data/postgres/at_time_zone.sql` |
+| `src/sql/datetime.rs` | Daty i czas: kalendarz, parsowanie ISO (też ze strefą na końcu), zapis tekstowy |
+| `src/sql/zone.rs` | Strefy czasowe (0.6.0, 18k): `Zone::find` (skrót → nazwa IANA → zapis POSIX, jak w PostgreSQL), `to_local`/`to_utc`, czytnik TZif i reguł rocznych; dane z `jiff-tzdb`; strefa sesji (18l): `SessionZone`, `enter` (zmienna wątku), `Literals`, `Dependence`, `RowsZone`; zgodność CI w `data/postgres/{at_time_zone,session_zone}.sql` |
 | `src/sql/expr.rs` | `Binder` (nazwy i typy → `Bound`), funkcje, agregaty, `Session` (dostęp do katalogu), `Subquery`, `eval` (NULL trójwartościowy, LIKE) |
 | `src/sql/access.rs` | Wybór klucza, zakresu lub indeksu (`choose_access`), `Cursor` czytający wiersze |
 | `src/sql/plan.rs` | SELECT → `SelectPlan`: drzewo `Node` z FROM, spychanie warunków w dół, klucze złączeń, USING |
@@ -205,9 +204,10 @@ Do zrobienia, w tej kolejności:
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
 | `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–21 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS, 21 z typem `jsonpath` – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture`/`write_format20_fixture`/`write_format21_fixture` z `#[ignore]`) |
 | `tests/differential.rs`, `tests/corruption.rs` | Testy losowe bez wzorca z zewnątrz (audyt, grudzień 2026): te same zapytania na tabeli z indeksami i bez nich (każdy sposób dostępu musi dać to co pełny skan; też po zmianach danych i z pamięci planów), zapis przez widoki z `CHECK OPTION` wobec modelu reguł PostgreSQL; strony uszkodzone z poprawną sumą kontrolną – nigdy panika, przepełnienie stosu ani pętla. Rundy i ziarno: `JADEITE_DIFF_ROUNDS`/`JADEITE_DIFF_SEED`, `JADEITE_CORRUPT_ROUNDS`/`JADEITE_CORRUPT_SEED` (dłuższe przebiegi przy zmianach planera lub formatu) |
-| `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami) |
+| `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami); linia `-- timezone: ...` w `.sql` ustawia strefę sesji |
+| `tests/session_zone.rs` | Strefa sesji: zasięg ustawienia, zapisane wyrażenia, indeksy przy różnych strefach; `tests/data/zoned_index.jdt` = plik sprzed 18l z indeksami zależnymi od strefy |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
-| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`), 8 = baza w pamięci (`mem:` w ścieżce, klucz `keepAlive`), 9 = podpowiedź (`hint`) w błędach, 10 = flagi `jd_execute` (bit 1 = zapytanie `DatabaseMetaData`: widoki zmaterializowane w `information_schema`), 11 = tablice (`Value::Array` tag 25, kolumna `ARRAY` tag 26), 12 = opcje części indeksu w `jd_indexes` (`DESC`, `NULLS FIRST`), 13 = `jsonpath` (wartość 26, kolumna 27) |
+| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`), 8 = baza w pamięci (`mem:` w ścieżce, klucz `keepAlive`), 9 = podpowiedź (`hint`) w błędach, 10 = flagi `jd_execute` (bit 1 = zapytanie `DatabaseMetaData`: widoki zmaterializowane w `information_schema`), 11 = tablice (`Value::Array` tag 25, kolumna `ARRAY` tag 26), 12 = opcje części indeksu w `jd_indexes` (`DESC`, `NULLS FIRST`), 13 = `jsonpath` (wartość 26, kolumna 27), 14 = `timestamptz` z przesunięciem strefy sesji (tag 12: µs i64 + sekundy i32) |
 | `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie, własna sesja (`SET`, blok ustawień na transakcję JDBC); rejestr otwartych baz (jedno `Db` na plik albo nazwę `mem:` w procesie) |
 | `ffi/src/wire.rs` | Format wymiany z Javą: wartości, typy kolumn, błędy, ustawienia (to samo w `Wire.java`) |
 | `jdbc/…/Native.java` | Ładowanie biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`), wywołania FFM, kontrola wersji protokołu |
@@ -271,7 +271,7 @@ API `execute`/`query` z parametrami `$n`; API klucz–wartość zostaje i ma wł
 
 Zachowanie 5b (grudzień 2026): **sekwencje nie cofają się po rollbacku** (Hibernate rezerwuje numery
 blokami i używa ich dalej) – stan żyje w pamięci, na dysk trafia z transakcją, więc po restarcie
-procesu numery nigdy niezatwierdzone mogą wyjść ponownie; strefa zawsze UTC; daty w ISO, lata 1–294246;
+procesu numery nigdy niezatwierdzone mogą wyjść ponownie; strefa domyślnie UTC; daty w ISO, lata 1–294246;
 `NUMERIC` bez NaN/nieskończoności; `now()` = początek transakcji.
 
 Decyzje fazy 4 (właściciel, grudzień 2026): **model A** – jeden pisarz naraz + dowolnie wielu
@@ -803,6 +803,12 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   w AST; `RANGE` z przesunięciem porównuje wartości i wymaga jednej kolumny ORDER BY (42P20), `GROUPS` liczy grupy równych wierszy.
 - **`UPDATE FROM`/`DELETE USING`, `LATERAL` (0.5.0)**: źródła FROM są liczone w całości przed pierwszym zapisem, a wiersz celu zmienia się najwyżej raz.
   Podzapytanie LATERAL (`NodeKind::LateralSelect`) jest liczone dla każdego lewego wiersza i nie bierze udziału w zmianie kolejności JOIN-ów.
+- **Strefa sesji (0.6.0, 18l)** – decyzja właściciela: domyślnie **UTC**, nie strefa JVM; bez klucza w URL-u (pula: `connectionInitSql`). Strefa leży
+  w zmiennej wątku ustawianej na czas instrukcji i każdego `Rows::next` (`zone::enter`); `None` = UTC = szybka droga. Kod wołany poza tym (np. `Value::to_string`
+  w aplikacji) widzi UTC, a warstwa `ffi` używa `Rows::zone().scope(...)`. **To, co zapisane w pliku, nie zależy od strefy**: widoki, CHECK, DEFAULT i indeksy czytają
+  literały jako UTC (`Literals::Utc`), tworzenie z literałem, który znaczyłby co innego → `0A000` (`Literals::Stored`). Indeks zależny od strefy → 42P17; ze starego pliku
+  jest liczony w UTC i używany tylko przez sesje w UTC (`IndexExpr::valid_here`). **Nowa funkcja czytająca strefę sesji musi przy wiązaniu zgłosić `zone::depends`**
+  (inaczej indeks na niej dałby złe wyniki w innej strefie). Stała `timestamptz` nie wyznacza zakresu na kluczu `timestamp` poza UTC (`access::key_value`).
 - **Matematyka `numeric` (0.6.0)**: skalę wyniku wyznacza przybliżony rozmiar wyniku liczony na `f64` z tych samych grup po 4 cyfry co w PostgreSQL
   (`leading`, `ln_exponent`) – nie upraszczać, bo zmieni się liczba cyfr. Potęga całkowita ma osobną drogę (`power_int`), skale jak od PostgreSQL 16.
   `power` jest na `numeric` tylko, gdy żaden argument nie jest `real`/`double precision`; `log(b, x)` istnieje tylko na `numeric`.
@@ -879,7 +885,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   JVM) – pgjdbc wysyła go bez typu i serwer dopasowuje do kolumny; lokalny `./mvnw package` wkłada do JAR-a tylko bibliotekę bieżącego
   systemu (komplet składa CI); nazwy kluczy obcych łączone bez tabeli; `getIndexInfo`: `CARDINALITY`/`PAGES` = 0.
 - Liquibase: brak procedur i wyzwalaczy (w rdzeniu); `diff`/`generateChangelog` nietestowane.
-- Hibernate (znalezione testem 9b): `SET` tylko dla parametrów `hnsw.*` (8d2a).
+- `SET` tylko dla `TIME ZONE` (18l) i parametrów `hnsw.*` (8d2a).
 - `INTERVAL`: brak nieskończoności (`infinity`), wyjścia w stylu SQL-standard / ISO i `IntervalStyle`, wejścia ISO w postaci
   `P0001-02-03T04:05:06`, zapisu `interval(p) '...'` (precyzja przed literałem), operatora `date + time`.
 - `real` i `char(n)`: brak `national character` i `char varying` pod nazwą `nchar varying`; wynik działań na `real` liczony w f64
@@ -887,7 +893,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - `FOR UPDATE` blokuje całą bazę (jeden pisarz), nie wiersze: dwie transakcje blokujące różne wiersze czekają na siebie, a `SKIP LOCKED`
   czeka jak zwykłe `FOR UPDATE` (kolejka zadań na `SKIP LOCKED` działa poprawnie, ale po jednym pracowniku naraz). Blokada w podzapytaniu
   w FROM nie sprawdza reguł (DISTINCT, GROUP BY...) wewnątrz podzapytania.
-- Strefy czasowe: strefa sesji to zawsze UTC (`SET TIME ZONE` → `0A000`), brak typu `timetz` i `pg_timezone_names`; nowa wersja danych IANA może
+- Strefy czasowe: przesunięcie najwyżej ±18 h (granica `ZoneOffset` w Javie; PostgreSQL do 167 h), brak typu `timetz` i `pg_timezone_names`; nowa wersja danych IANA może
   zmienić wynik `AT TIME ZONE`, więc indeks na takim wyrażeniu trzeba wtedy utworzyć od nowa (tak samo w PostgreSQL).
 - Funkcje skalarne: `to_date` bez roku → 22008 (PostgreSQL daje datę BC); regex backtrackuje, więc
   patologiczne wzorce (`(a*)*b`) są wolne;

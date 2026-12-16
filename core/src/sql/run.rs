@@ -24,6 +24,7 @@ use super::array::{self, Array};
 use super::types::{DataType, Value, compare, float_overflow, out_of_range, real};
 use super::settings::Settings;
 use super::window;
+use super::zone;
 use crate::btree::Source;
 use crate::error::{Result, sql_err};
 
@@ -33,8 +34,8 @@ pub struct Cx<'a> {
     params: Vec<Value>,
     /// Wiersze ostatniego kroku zapytań rekurencyjnych, wg numeru.
     working: RefCell<HashMap<usize, Arc<Vec<Vec<Value>>>>>,
-    /// Ustawienia sesji (`SET hnsw.ef_search`...).
-    settings: Settings,
+    /// Ustawienia sesji (`SET`).
+    pub settings: Settings,
 }
 
 /// Wynik podzapytania niezależnego od wiersza zewnętrznego.
@@ -61,8 +62,8 @@ impl<'a> Cx<'a> {
     }
 
     /// Ten sam kontekst z ustawieniami sesji.
-    pub fn with_settings(mut self, settings: Settings) -> Cx<'a> {
-        self.settings = settings;
+    pub fn with_settings(mut self, settings: &Settings) -> Cx<'a> {
+        self.settings = settings.clone();
         self
     }
 
@@ -155,7 +156,7 @@ impl<'a> Cx<'a> {
 
     pub fn choose(&self, t: &Table, filter: Option<&Bound>, wanted: Wanted) -> Result<Choice> {
         let resolved = filter.map(|f| self.with_results(t, f)).transpose()?.flatten();
-        let wanted = Wanted { settings: self.settings, ..wanted };
+        let wanted = Wanted { settings: self.settings.hnsw, ..wanted };
         choose_access(t, resolved.as_ref().or(filter), wanted, Some(self), &mut *self.source.borrow_mut())
     }
 
@@ -248,7 +249,8 @@ fn bucket<'v>(values: impl IntoIterator<Item = &'v Value>) -> Vec<u8> {
                 let n = if n.is_nan() { f64::NAN } else { n + 0.0 }; // -0.0 + 0.0 = 0.0
                 out.extend(n.to_bits().to_be_bytes());
             }
-            (_, Some(t)) => out.extend(t.to_be_bytes()),
+            // `timestamp` może się równać `timestamptz`, więc oba idą jako ta sama chwila w strefie sesji
+            (_, Some(t)) => out.extend(if matches!(v, Value::Timestamptz(_)) { t } else { zone::to_utc(t) }.to_be_bytes()),
             _ => push_nullable(&mut out, v),
         }
     }

@@ -181,6 +181,7 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
         })
     };
     let doc_type = if name.starts_with("jsonb") { DataType::Jsonb } else { DataType::Json };
+    zoned_text(&args);
     let any = |args: Vec<Typed>| args.into_iter().map(|a| output(a).map(|e| e.0)).collect::<Result<Vec<_>>>();
     match name {
         "to_jsonb" | "to_json" => {
@@ -257,8 +258,18 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
     }
 }
 
+/// Tekst `timestamptz` w JSON-ie ma przesunięcie strefy sesji, więc wynik od niej zależy (indeks → 42P17).
+fn zoned_text(args: &[Typed]) {
+    for a in args {
+        if let Ty::Is(t) = a.1 {
+            super::zone::depends_on_types(t, DataType::Text);
+        }
+    }
+}
+
 /// Wywołanie funkcji JSON z `VARIADIC` (`json(b)_build_array`, `json(b)_build_object`, `json(b)_extract_path(_text)`).
 pub fn bind_variadic(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
+    zoned_text(&args);
     let types: Vec<&str> = args.iter().map(|a| a.1.name()).collect();
     let missing = || no_match(format!("function {name}({}) does not exist", types.join(", ")));
     let doc_type = if name.starts_with("jsonb") { DataType::Jsonb } else { DataType::Json };

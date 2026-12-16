@@ -6,7 +6,7 @@ use crate::sql::{self, Prepared, SessionHandle, Settings};
 use crate::{Db, ReadTransaction, Result, Rows, StatementInfo, Transaction, Value};
 
 /// Sesja: wykonuje SQL jak [`Db`], ale pamięta ustawienia zmienione przez `SET`
-/// (np. `SET hnsw.ef_search = 100`), aż do końca sesji albo `RESET`. Odpowiednik jednego
+/// (np. `SET TIME ZONE 'Europe/Warsaw'`), aż do końca sesji albo `RESET`. Odpowiednik jednego
 /// połączenia z PostgreSQL – sterownik JDBC daje każdemu połączeniu osobną sesję.
 ///
 /// ```no_run
@@ -129,7 +129,7 @@ pub(crate) enum Scope {
 impl Scope {
     pub(crate) fn current(&self) -> Settings {
         match self {
-            Scope::Detached(local) => local.unwrap_or_default(),
+            Scope::Detached(local) => local.clone().unwrap_or_default(),
             Scope::Session { handle, .. } => handle.current(),
         }
     }
@@ -144,7 +144,7 @@ impl Scope {
     /// Ustawienia w chwili savepointu.
     pub(crate) fn mark(&self) -> ScopeMark {
         match self {
-            Scope::Detached(local) => ScopeMark::Detached(*local),
+            Scope::Detached(local) => ScopeMark::Detached(local.clone()),
             Scope::Session { handle, .. } => ScopeMark::Session(handle.mark()),
         }
     }
@@ -152,8 +152,8 @@ impl Scope {
     /// ROLLBACK TO SAVEPOINT: ustawienia jak w chwili savepointu.
     pub(crate) fn restore(&mut self, mark: &ScopeMark) {
         match (self, mark) {
-            (Scope::Detached(local), ScopeMark::Detached(saved)) => *local = *saved,
-            (Scope::Session { handle, .. }, ScopeMark::Session(saved)) => handle.restore(*saved),
+            (Scope::Detached(local), ScopeMark::Detached(saved)) => local.clone_from(saved),
+            (Scope::Session { handle, .. }, ScopeMark::Session(saved)) => handle.restore(saved.clone()),
             _ => debug_assert!(false, "a savepoint mark always comes from the same transaction"),
         }
     }
