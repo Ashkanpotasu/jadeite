@@ -1419,6 +1419,7 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
         BinOp::JsonpathExists | BinOp::Match if matches!((l.1, r.1), (Ty::Is(DataType::Jsonb) | Ty::Unknown, Ty::Is(DataType::Jsonpath) | Ty::Unknown)) && (l.1 != Ty::Unknown || r.1 != Ty::Unknown) => {
             let (lj, _) = coerce(l, DataType::Jsonb)?;
             let (rj, _) = coerce(r, DataType::Jsonpath)?;
+            super::jsonpath::watch_zone(&rj);
             let f = if op == BinOp::Match { func::Scalar::JsonpathMatchOp } else { func::Scalar::JsonpathExistsOp };
             let call = func::Call { f, args: vec![lj, rj], stable: false };
             Ok((Bound::Call(Box::new(call)), Ty::Is(DataType::Boolean)))

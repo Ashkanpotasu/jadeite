@@ -35,6 +35,7 @@ pub fn is_srf(name: &str) -> bool {
             | "regexp_matches"
             | "regexp_split_to_table"
             | "jsonb_path_query"
+            | "jsonb_path_query_tz"
     )
 }
 
@@ -53,8 +54,8 @@ pub enum Func {
     RegexpMatches,
     /// `regexp_split_to_table(tekst, wzorzec [, flagi])` – wiersz na kawałek.
     RegexpSplitTable,
-    /// `jsonb_path_query(jsonb, jsonpath [, vars [, silent]])` – wiersz na element wyniku.
-    JsonpathQuery,
+    /// `jsonb_path_query(_tz)(jsonb, jsonpath [, vars [, silent]])` – wiersz na element wyniku; `tz` = wolno użyć strefy sesji.
+    JsonpathQuery { tz: bool },
     /// Zwykła funkcja skalarna w FROM (np. `to_tsquery(...) q`): jeden wiersz z jej wynikiem (`args[0]`).
     Scalar,
 }
@@ -73,7 +74,7 @@ pub struct FuncScan {
 impl FuncScan {
     /// Czy wynik ma jedną kolumnę nazwaną jak funkcja (alias zmienia wtedy też nazwę kolumny).
     pub fn is_scalar(&self) -> bool {
-        matches!(self.func, Func::Series(_) | Func::Subscripts | Func::Keys { .. } | Func::Scalar | Func::RegexpMatches | Func::RegexpSplitTable | Func::JsonpathQuery)
+        matches!(self.func, Func::Series(_) | Func::Subscripts | Func::Keys { .. } | Func::Scalar | Func::RegexpMatches | Func::RegexpSplitTable | Func::JsonpathQuery { .. })
             || (self.func == Func::Unnest && self.args.len() == 1)
     }
 }
@@ -109,10 +110,10 @@ pub fn bind(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>)> {
             };
             (func, args, vec![column(name, ty)])
         }
-        "jsonb_path_query" => {
+        "jsonb_path_query" | "jsonb_path_query_tz" => {
             let bound = bind_all(b, &f.args)?;
             let args = super::func::path_args_checked(bound.clone())?.ok_or_else(|| missing(name, &bound))?;
-            (Func::JsonpathQuery, args, vec![column(name, DataType::Jsonb)])
+            (Func::JsonpathQuery { tz: name.ends_with("_tz") }, args, vec![column(name, DataType::Jsonb)])
         }
         _ => {
             let json = name.starts_with("json_");
@@ -347,7 +348,7 @@ impl Scan {
                 };
                 Rows::Buffered { rows, i: 0 }
             }
-            Func::JsonpathQuery => {
+            Func::JsonpathQuery { tz } => {
                 let Value::Jsonb(doc) = &args[0] else { unreachable!("jsonb argument") };
                 let text = match &args[1] {
                     Value::Jsonpath(p) => p.as_str(),
@@ -360,7 +361,7 @@ impl Scan {
                 };
                 super::jsonpath::check_vars(vars.as_ref())?;
                 let silent = args.get(3).and_then(Value::as_bool).unwrap_or(false);
-                let rows = super::jsonpath::eval(&path, doc.clone(), vars.as_ref(), silent)?
+                let rows = super::jsonpath::eval(&path, doc.clone(), vars.as_ref(), silent, tz)?
                     .into_iter()
                     .map(|v| vec![Value::Jsonb(super::jsonpath::item_jsonb(v))])
                     .collect();

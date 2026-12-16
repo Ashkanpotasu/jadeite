@@ -7,7 +7,7 @@ mod input;
 mod moment;
 mod pattern;
 
-pub use input::{to_date, to_timestamp};
+pub use input::{Moment, Template, to_date, to_timestamp};
 pub use moment::to_char_moment;
 
 use super::types::Value;

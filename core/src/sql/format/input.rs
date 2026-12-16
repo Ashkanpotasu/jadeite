@@ -164,14 +164,17 @@ fn full_year(y: i64) -> i64 {
     }
 }
 
-fn read(input: &str, pattern: &str) -> Result<Parsed> {
-    let nodes = parse(pattern);
+/// `strict` = tryb standardowy z `jsonpath`: odstępy i znaki muszą się zgadzać dokładnie, a tekst i wzorzec skończyć się razem.
+fn read(input: &str, nodes: &[Node], strict: bool) -> Result<Parsed> {
     let mut p = Parsed::default();
     let mut s = Input { s: input.as_bytes(), at: 0 };
-    let mut exact = false; // FX: bez pomijania odstępów
+    let mut exact = strict; // FX: bez pomijania odstępów
     let mut extra = 0; // znaki pominięte ponad to, co jest we wzorcu
     for (i, node) in nodes.iter().enumerate() {
         if s.peek().is_none() {
+            if strict {
+                return Err(sql_err("22007", "input string is too short for datetime format"));
+            }
             break;
         }
         let starts_exact = matches!(node, Node::Key(k) if k.word == "FX");
@@ -179,6 +182,13 @@ fn read(input: &str, pattern: &str) -> Result<Parsed> {
             extra += s.spaces();
         }
         match node {
+            Node::Lit { c, quoted } if strict => {
+                if !s.s[s.at..].starts_with(c.encode_utf8(&mut [0; 4]).as_bytes()) {
+                    let what = if *quoted { "character" } else { "separator" };
+                    return Err(sql_err("22007", format!("unmatched format {what} \"{c}\"")));
+                }
+                s.at += c.len_utf8();
+            }
             // w trybie FX każdy znak wzorca zużywa jeden znak tekstu, jaki by nie był
             Node::Lit { .. } if exact => s.skip_char(),
             // odstęp lub znak przestankowy pasuje do dowolnego takiego znaku albo do niczego
@@ -194,7 +204,7 @@ fn read(input: &str, pattern: &str) -> Result<Parsed> {
             Node::Lit { .. } => s.skip_char(),
             Node::Key(key) => {
                 exact |= starts_exact;
-                field(&mut p, &mut s, key, ends_number(&nodes, i), extra)?;
+                field(&mut p, &mut s, key, ends_number(nodes, i), extra)?;
                 if key.th.is_some() && key.is_number() && key.word != "TZM" {
                     s.skip_char();
                     s.skip_char();
@@ -203,6 +213,12 @@ fn read(input: &str, pattern: &str) -> Result<Parsed> {
                     extra = s.spaces();
                 }
             }
+        }
+    }
+    if strict {
+        s.spaces();
+        if s.peek().is_some() {
+            return Err(sql_err("22007", "trailing characters remain in input string after datetime format"));
         }
     }
     Ok(p)
@@ -341,8 +357,8 @@ fn iso_start(year: i64) -> i64 {
     jan4 - (jan4 + 3).rem_euclid(7)
 }
 
-/// Data (dni od 1970) i czas doby (mikrosekundy).
-fn assemble(p: &Parsed, input: &str) -> Result<(i32, i64)> {
+/// Data (dni od 1970) i czas doby (mikrosekundy). Bez `dated` pola daty się nie liczą, a data to początek roku 0, jak w PostgreSQL.
+fn assemble(p: &Parsed, input: &str, dated: bool) -> Result<(i32, i64)> {
     let (mut hour, mut min, mut sec) = (p.day_seconds / 3600, p.day_seconds / 60 % 60, p.day_seconds % 60);
     for (field, value) in [(&mut hour, p.hour), (&mut min, p.min), (&mut sec, p.sec)] {
         if value != 0 {
@@ -356,7 +372,19 @@ fn assemble(p: &Parsed, input: &str) -> Result<(i32, i64)> {
         }
         hour = hour % 12 + 12 * p.pm;
     }
+    let days = if dated { date(p, input)? } else { days_from_civil(0, 1, 1) as i32 };
+    let micros = p.millis * 1000 + p.micros;
+    if !(0..24).contains(&hour) || !(0..60).contains(&min) || !(0..60).contains(&sec) || !(0..1_000_000).contains(&micros) {
+        return Err(out_of_range(input));
+    }
+    if p.zone_sign != 0 && !((0..=15).contains(&p.zone_hour) && (0..60).contains(&p.zone_min)) {
+        return Err(sql_err("22009", format!("time zone displacement out of range: \"{input}\"")));
+    }
+    Ok((days, ((hour * 60 + min) * 60 + sec) * 1_000_000 + micros))
+}
 
+/// Data z pól, w dniach od 1970 roku.
+fn date(p: &Parsed, input: &str) -> Result<i32> {
     let mut year = match (p.year, p.century) {
         (0, 0) => 0,
         (0, c) => (c - 1) * 100 + 1, // sam wiek: jego pierwszy rok
@@ -410,23 +438,16 @@ fn assemble(p: &Parsed, input: &str) -> Result<(i32, i64)> {
         return Err(sql_err("22008", "date/time field value out of range: BC years are not supported"));
     }
 
-    let micros = p.millis * 1000 + p.micros;
-    if !(0..24).contains(&hour) || !(0..60).contains(&min) || !(0..60).contains(&sec) || !(0..1_000_000).contains(&micros) {
-        return Err(out_of_range(input));
-    }
-    if p.zone_sign != 0 && !((0..=15).contains(&p.zone_hour) && (0..60).contains(&p.zone_min)) {
-        return Err(sql_err("22009", format!("time zone displacement out of range: \"{input}\"")));
-    }
-    Ok((check_date(days_from_civil(year, month, day))?, ((hour * 60 + min) * 60 + sec) * 1_000_000 + micros))
+    check_date(days_from_civil(year, month, day))
 }
 
 pub fn to_date(input: &str, pattern: &str) -> Result<i32> {
-    Ok(assemble(&read(input, pattern)?, input)?.0)
+    Ok(assemble(&read(input, &parse(pattern), false)?, input, true)?.0)
 }
 
 pub fn to_timestamp(input: &str, pattern: &str) -> Result<i64> {
-    let p = read(input, pattern)?;
-    let (days, time) = assemble(&p, input)?;
+    let p = read(input, &parse(pattern), false)?;
+    let (days, time) = assemble(&p, input, true)?;
     let local = i64::from(days) * DAY + time;
     let us = match (p.zone_sign, &p.zone) {
         (0, Some(zone)) => zone.to_utc(local),
@@ -434,6 +455,70 @@ pub fn to_timestamp(input: &str, pattern: &str) -> Result<i64> {
         (sign, _) => local - sign * (p.zone_hour * 60 + p.zone_min) * 60_000_000,
     };
     check_timestamp(p.precision.map_or(us, |digits| round_us(us, digits)))
+}
+
+/// Data albo czas z `jsonpath`; przesunięcie strefy w sekundach na wschód od UTC, czas w mikrosekundach.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Moment {
+    /// Dni od 1970 roku.
+    Date(i32),
+    Time(i64),
+    /// Czas na zegarze i przesunięcie.
+    TimeTz(i64, i64),
+    Timestamp(i64),
+    /// Chwila w UTC i przesunięcie, z którym ją podano.
+    TimestampTz(i64, i64),
+}
+
+/// Wzorzec w trybie standardowym (`.datetime("...")` w `jsonpath`). O typie wyniku decyduje to, jakie pola ma wzorzec.
+pub struct Template {
+    nodes: Vec<Node>,
+    dated: bool,
+    timed: bool,
+    zoned: bool,
+}
+
+impl Template {
+    /// Poza cudzysłowem wolno użyć tylko znaków `-./,':; `.
+    pub fn standard(pattern: &str) -> Result<Template> {
+        let mut t = Template { nodes: parse(pattern), dated: false, timed: false, zoned: false };
+        for node in &t.nodes {
+            match node {
+                Node::Lit { c, quoted: false } if !"-./,':; ".contains(*c) => {
+                    return Err(sql_err("22007", format!("invalid datetime format separator: \"{c}\"")));
+                }
+                Node::Lit { .. } => {}
+                Node::Key(key) => match key.word {
+                    "FX" => {}
+                    "TZ" | "TZH" | "TZM" | "OF" => t.zoned = true,
+                    "AM" | "PM" | "A.M." | "P.M." | "HH" | "HH12" | "HH24" | "MI" | "SS" | "MS" | "US" | "SSSS" | "SSSSS" | "FF1" | "FF2" | "FF3"
+                    | "FF4" | "FF5" | "FF6" => t.timed = true,
+                    _ => t.dated = true,
+                },
+            }
+        }
+        Ok(t)
+    }
+
+    pub fn read(&self, input: &str) -> Result<Moment> {
+        let p = read(input, &self.nodes, true)?;
+        let (days, time) = assemble(&p, input, self.dated)?;
+        let local = i64::from(days) * DAY + time;
+        let offset = match (p.zone_sign, &p.zone) {
+            (0, Some(zone)) => (local - zone.to_utc(local)) / 1_000_000,
+            (sign, _) => sign * (p.zone_hour * 60 + p.zone_min) * 60,
+        };
+        let round = |us: i64| p.precision.map_or(us, |digits| round_us(us, digits));
+        Ok(match (self.dated, self.timed, self.zoned) {
+            (true, true, true) => Moment::TimestampTz(check_timestamp(round(local - offset * 1_000_000))?, offset),
+            (true, true, false) => Moment::Timestamp(check_timestamp(round(local))?),
+            (true, false, false) => Moment::Date(days),
+            (false, true, true) => Moment::TimeTz(round(time), offset),
+            (false, true, false) => Moment::Time(round(time)),
+            (true, false, true) => return Err(sql_err("22007", "datetime format is zoned but not timed")),
+            (false, false, _) => return Err(sql_err("22007", "datetime format is not dated and not timed")),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -468,6 +553,7 @@ mod tests {
                 pattern.push_str(["", "", "TH", " ", "-", "\"ą\"", "\\"][next(&mut seed, 7)]);
             }
             let _ = (to_date(&input, &pattern), to_timestamp(&input, &pattern));
+            let _ = Template::standard(&pattern).map(|t| t.read(&input));
         }
     }
 

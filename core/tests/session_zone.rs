@@ -291,3 +291,61 @@ fn indexes_agree_with_full_scans_in_every_zone() {
     }
     db.check_integrity().unwrap();
 }
+
+/// Metody dat w `jsonpath`: strefa sesji tylko w funkcjach `*_tz`, a indeks nigdy nie daje innego wyniku niż pełny skan.
+#[test]
+fn jsonpath_dates_and_the_session_zone() {
+    let db = Db::memory().unwrap();
+    let s = db.session();
+    let time_tz = r#"SELECT jsonb_path_query_first('"2026-12-16 12:00Z"', '$.datetime("yyyy-mm-dd HH24:MITZ").string().time_tz()')"#;
+    let day = r#"SELECT jsonb_path_query_first_tz('"2026-12-16 23:30:00+00"', '$.date()')"#;
+    // ten sam tekst zapytania w różnych strefach (pamięć planów nie może zapamiętać wyniku)
+    for (zone, time, date) in [("UTC", "12:00:00+00:00", "2026-12-16"), ("Europe/Warsaw", "13:00:00+01:00", "2026-12-17"), ("UTC", "12:00:00+00:00", "2026-12-16")] {
+        run(&s, &format!("SET TIME ZONE '{zone}'"));
+        assert_eq!(one(&s, time_tz), format!("\"{time}\""), "{zone}");
+        assert_eq!(one(&s, day), format!("\"{date}\""), "{zone}");
+    }
+
+    run(&s, "SET TIME ZONE 'Europe/Warsaw'");
+    assert_eq!(
+        rows(&s, r#"SELECT v FROM jsonb_path_query_tz('["2026-07-01", "2026-12-01 10:00:00"]', '$[*].timestamp_tz()') AS v"#),
+        ["\"2026-07-01T00:00:00+02:00\"", "\"2026-12-01T10:00:00+01:00\""],
+    );
+    let silent = r#"SELECT v FROM jsonb_path_query('"2026-07-01"', '$.timestamp_tz()', '{}', true) AS v"#;
+    let e = s.query(silent, &[]).and_then(|r| r.collect::<jadeite::Result<Vec<_>>>()).unwrap_err();
+    assert_eq!(e.sqlstate(), "0A000");
+    run(&s, r#"CREATE TABLE t (id int PRIMARY KEY, j jsonb, p jsonpath)"#);
+    run(&s, r#"INSERT INTO t SELECT g, jsonb_build_object('at', to_char(timestamp '2026-12-16' + g * interval '37 minutes', 'YYYY-MM-DD HH24:MI:SS') || '+00'), '$.at.time_tz()' FROM generate_series(1, 1440) g"#);
+
+    // `*_tz` zależą od strefy, więc nie trafią do indeksu
+    for sql in ["CREATE INDEX ON t ((jsonb_path_query_first_tz(j, '$.at.date()')))", "CREATE INDEX ON t (id) WHERE jsonb_path_exists_tz(j, '$.at.date()')"] {
+        assert!(error(&s, sql).starts_with("42P17"), "{sql}");
+    }
+    // pozostałe wolno indeksować, jak w PostgreSQL; indeks jest liczony w UTC i używany tylko przez sesje w UTC
+    let queries = [
+        ("jsonb_path_query_first(j, '$.at.time_tz()')", "\"10:20:00+00:00\""),
+        ("jsonb_path_query_first(j, '$.at.time_tz()')", "\"11:20:00+01:00\""),
+        ("jsonb_path_query_first(j, p)", "\"10:20:00+00:00\""),
+        ("jsonb_path_query_first(j, p)", "\"11:20:00+01:00\""),
+    ];
+    let results = |s: &Session| -> Vec<Vec<String>> {
+        queries.iter().map(|(e, v)| rows(s, &format!("SELECT id FROM t WHERE {e} = '{v}' ORDER BY id"))).collect()
+    };
+    let collect = |s: &Session| {
+        ["UTC", "Europe/Warsaw", "Asia/Kolkata"].map(|zone| {
+            run(s, &format!("SET TIME ZONE '{zone}'"));
+            results(s)
+        })
+    };
+    let before = collect(&s);
+    assert!(!before[0][0].is_empty() && before[0][1].is_empty() && before[1][0].is_empty() && !before[1][1].is_empty(), "{before:?}");
+    run(&s, "CREATE INDEX ON t ((jsonb_path_query_first(j, '$.at.time_tz()')))");
+    run(&s, "CREATE INDEX ON t ((jsonb_path_query_first(j, p)))");
+    assert_eq!(collect(&s), before);
+    db.check_integrity().unwrap();
+
+    // ścieżka bez dat nie zależy od strefy: indeks działa w każdej sesji
+    run(&s, "CREATE INDEX plain ON t ((jsonb_path_query_first(j, '$.at')))");
+    let plan = rows(&s, "EXPLAIN SELECT id FROM t WHERE jsonb_path_query_first(j, '$.at') = '\"x\"'").join("\n");
+    assert!(plan.contains("plain"), "{plan}");
+}

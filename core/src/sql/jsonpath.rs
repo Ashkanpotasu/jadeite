@@ -3,15 +3,24 @@
 //! `$` korzeń, `@` bieżący element, `.klucz` / `."klucz"`, `.*`, `[n]`, `[a to b]`, `[*]`, `last`,
 //! `.**` (wszyscy potomkowie), `? (filtr)`, zmienne `$nazwa`, literały, arytmetyka, porównania,
 //! `&&`/`||`/`!`, `is unknown`, `starts with`, `like_regex`, metody `.type()`, `.size()`, `.double()`,
-//! `.floor()`, `.ceiling()`, `.abs()`, `.boolean()`, `.string()`, `.number()`, `.keyvalue()`, `exists(...)`.
+//! `.floor()`, `.ceiling()`, `.abs()`, `.boolean()`, `.string()`, `.number()`, `.keyvalue()`, `exists(...)`, daty i czas
+//! (`.datetime()`, `.date()`, `.time()`... – plik `jsonpath/datetime.rs`).
 //!
 //! Tryb **lax** (domyślny): tablice rozwijane automatycznie, brakujące klucze i błędy typów dają pustą
 //! sekwencję. **strict**: błędy. Błędy tłumione przez `silent` w funkcjach `jsonb_path_*`.
 
+use std::cell::Cell;
+use std::cmp::Ordering;
+
+use super::format::Moment;
 use super::json::{self, Jsonb, Kind, Tree};
+use super::expr::Bound;
 use super::numeric::Numeric;
 use super::types::Value;
+use super::zone;
 use crate::error::{Error, Result, sql_err};
+
+mod datetime;
 
 #[derive(Debug, Clone)]
 pub enum Expr {
@@ -80,6 +89,12 @@ pub enum Method {
     String,
     Number,
     KeyValue,
+    Datetime,
+    Date,
+    Time,
+    TimeTz,
+    Timestamp,
+    TimestampTz,
 }
 
 impl Method {
@@ -95,6 +110,12 @@ impl Method {
             Method::String => "string",
             Method::Number => "number",
             Method::KeyValue => "keyvalue",
+            Method::Datetime => "datetime",
+            Method::Date => "date",
+            Method::Time => "time",
+            Method::TimeTz => "time_tz",
+            Method::Timestamp => "timestamp",
+            Method::TimestampTz => "timestamp_tz",
         }
     }
 }
@@ -306,6 +327,19 @@ impl P {
         }
         let text: String = self.chars[start..self.i].iter().collect();
         text.parse::<Numeric>().map(Lit::Num).map_err(|_| syntax("invalid number"))
+    }
+
+    /// Liczba całkowita bez znaku (precyzja w `.time(3)`).
+    fn digits(&mut self) -> Result<Numeric> {
+        let start = self.i;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.i += 1;
+        }
+        let text: String = self.chars[start..self.i].iter().collect();
+        if text.len() > 1 && text.starts_with('0') {
+            return Err(syntax("trailing junk after numeric literal"));
+        }
+        text.parse().map_err(|_| syntax("expected an unsigned integer"))
     }
 
     fn expr(&mut self) -> Result<Expr> {
@@ -543,12 +577,27 @@ impl P {
                             "string" => Method::String,
                             "number" => Method::Number,
                             "keyvalue" => Method::KeyValue,
+                            "datetime" => Method::Datetime,
+                            "date" => Method::Date,
+                            "time" => Method::Time,
+                            "time_tz" => Method::TimeTz,
+                            "timestamp" => Method::Timestamp,
+                            "timestamp_tz" => Method::TimestampTz,
                             _ => return Err(syntax(&format!("unknown method {key}"))),
                         };
+                        self.skip_ws();
+                        let mut args = Vec::new();
+                        match m {
+                            Method::Datetime if self.peek() == Some('"') => args.push(Expr::Lit(Lit::Str(self.string()?))),
+                            Method::Time | Method::TimeTz | Method::Timestamp | Method::TimestampTz if self.peek() != Some(')') => {
+                                args.push(Expr::Lit(Lit::Num(self.digits()?)));
+                            }
+                            _ => {}
+                        }
                         if !self.eat(')') {
                             return Err(syntax("expected )"));
                         }
-                        e = Expr::Method(Box::new(e), m, Vec::new());
+                        e = Expr::Method(Box::new(e), m, args);
                     } else {
                         e = Expr::Member(Box::new(e), key);
                     }
@@ -686,6 +735,42 @@ pub fn parse(text: &str) -> Result<Path> {
         return Err(syntax("trailing characters"));
     }
     Ok(Path { expr, strict })
+}
+
+/// Czy ścieżka ma metodę daty lub czasu? Jej wynik może zależeć od strefy sesji.
+fn reads_dates(e: &Expr) -> bool {
+    let is_date = |m: &Method| {
+        matches!(m, Method::Datetime | Method::Date | Method::Time | Method::TimeTz | Method::Timestamp | Method::TimestampTz)
+    };
+    match e {
+        Expr::Root | Expr::Current | Expr::Var(_) | Expr::Last | Expr::Lit(_) => false,
+        Expr::Method(a, m, _) => is_date(m) || reads_dates(a),
+        Expr::Member(a, _)
+        | Expr::AnyMember(a)
+        | Expr::AnySubscript(a)
+        | Expr::Recursive(a)
+        | Expr::Unary(_, a)
+        | Expr::Exists(a)
+        | Expr::IsUnknown(a)
+        | Expr::LikeRegex(a, ..)
+        | Expr::Not(a) => reads_dates(a),
+        Expr::Subscript(a, b) | Expr::Filter(a, b) | Expr::Binary(_, a, b) | Expr::StartsWith(a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
+            reads_dates(a) || reads_dates(b)
+        }
+        Expr::Range(a, b, c) => reads_dates(a) || reads_dates(b) || reads_dates(c),
+    }
+}
+
+/// Zgłasza zależność ścieżki od strefy sesji. Nawet bez `_tz` zależą od niej skróty stref we wzorcu i `.time_tz()` z chwili, a PostgreSQL
+/// pozwala na taki indeks. Dlatego indeks jest liczony w UTC i używają go tylko sesje w UTC.
+pub fn watch_zone(path: &Bound) {
+    let dated = match path {
+        Bound::Const(Value::Jsonpath(text)) => parse(text).is_ok_and(|p| reads_dates(&p.expr)),
+        _ => true, // ścieżka z kolumny może być dowolna
+    };
+    if dated {
+        zone::depends(zone::Dependence::Abbreviation);
+    }
 }
 
 // ---------------------------------------------------------------- druk kanoniczny
@@ -917,51 +1002,67 @@ pub struct Ctx<'a> {
     pub vars: Option<&'a Jsonb>,
     pub strict: bool,
     pub silent: bool,
+    /// Funkcje `jsonb_path_*_tz`: wolno zamieniać i porównywać daty z użyciem strefy sesji.
+    pub tz: bool,
     last: Option<i64>,
-    next_id: &'a std::cell::Cell<i64>,
+    next_id: &'a Cell<i64>,
+    /// Zgłoszono błąd, którego nie tłumi ani predykat, ani `silent`.
+    failed: &'a Cell<bool>,
 }
 
 impl Ctx<'_> {
     fn err(&self, msg: String) -> Error {
         runtime(msg)
     }
-}
 
-type Seq = Vec<Value>;
+    /// Oznacza błąd jako twardy.
+    fn hard(&self, e: Error) -> Error {
+        self.failed.set(true);
+        e
+    }
 
-fn as_jsonb(v: &Value) -> Option<Jsonb> {
-    match v {
-        Value::Jsonb(j) => Some(j.clone()),
-        Value::Boolean(b) => Some(Jsonb::parse(if *b { "true" } else { "false" }).unwrap()),
-        Value::Null => Some(Jsonb::parse("null").unwrap()),
-        _ => None,
+    /// Twarde błędy (brak zmiennej, zły regex, limity zasobów, zły wzorzec daty) nie są tłumione ani w predykatach, ani przy `silent`.
+    fn is_hard(&self, e: &Error) -> bool {
+        self.failed.get() || matches!(e.sqlstate(), "42704" | "2201B" | "54000" | "54001")
     }
 }
 
-fn num(v: &Value) -> Option<Numeric> {
+type Seq = Vec<Item>;
+
+/// Element sekwencji SQL/JSON.
+#[derive(Debug, Clone)]
+pub enum Item {
+    Jsonb(Jsonb),
+    Boolean(bool),
+    /// Data albo czas z metody `.datetime()` i podobnych; w wyniku staje się napisem.
+    Moment(Moment),
+}
+
+/// Element jako dokument; data i czas nim nie są, dopóki nie trafią do wyniku.
+fn as_jsonb(v: &Item) -> Option<Jsonb> {
     match v {
-        Value::Jsonb(j) => match j.root().kind() {
+        Item::Moment(_) => None,
+        v => Some(item_jsonb(v.clone())),
+    }
+}
+
+fn num(v: &Item) -> Option<Numeric> {
+    match v {
+        Item::Jsonb(j) => match j.root().kind() {
             Kind::Number(b) => Some(json::number(b)),
             _ => None,
         },
-        Value::Numeric(n) => Some(n.clone()),
-        Value::Integer(n) => Some(Numeric::from(*n as i64)),
-        Value::BigInt(n) => Some(Numeric::from(*n)),
-        Value::SmallInt(n) => Some(Numeric::from(*n as i64)),
-        Value::Double(d) => Numeric::from_f64(*d).ok(),
-        Value::Real(r) => Numeric::from_f32(*r).ok(),
         _ => None,
     }
 }
 
 /// Wartość tekstowa elementu (string bez cudzysłowu; skalary jak w PostgreSQL).
-fn text_of(v: &Value) -> Option<String> {
+fn text_of(v: &Item) -> Option<String> {
     match v {
-        Value::Jsonb(j) => match j.root().kind() {
+        Item::Jsonb(j) => match j.root().kind() {
             Kind::String(_) => j.root().as_text(),
             _ => None,
         },
-        Value::Text(s) | Value::Char(s) => Some(s.clone()),
         _ => None,
     }
 }
@@ -969,7 +1070,7 @@ fn text_of(v: &Value) -> Option<String> {
 fn descendants(j: Jsonb, out: &mut Seq) {
     let mut stack = vec![j];
     while let Some(cur) = stack.pop() {
-        out.push(Value::Jsonb(cur.clone()));
+        out.push(Item::Jsonb(cur.clone()));
         match cur.root().kind() {
             Kind::Object(o) => {
                 for i in (0..o.n).rev() {
@@ -986,11 +1087,6 @@ fn descendants(j: Jsonb, out: &mut Seq) {
     }
 }
 
-/// Twarde błędy (brak zmiennej, zły regex, limity zasobów) nie są tłumione ani w predykatach, ani przy `silent`.
-fn is_hard_error(e: &Error) -> bool {
-    matches!(e.sqlstate(), "42704" | "2201B" | "54000" | "54001")
-}
-
 /// Wynik wykonania jak w PostgreSQL: zebrane elementy i flaga błędu tłumionego
 /// (`silent`). Gdy `silent = false`, błąd jest zgłaszany (`Err`).
 pub struct Outcome {
@@ -998,36 +1094,35 @@ pub struct Outcome {
     pub error: bool,
 }
 
-pub fn run(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool) -> Result<Outcome> {
-    let next_id = std::cell::Cell::new(0i64);
-    let ctx = Ctx { root, vars, strict: path.strict, silent, last: None, next_id: &next_id };
+pub fn run(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool, tz: bool) -> Result<Outcome> {
+    let (next_id, failed) = (Cell::new(0), Cell::new(false));
+    let ctx = Ctx { root, vars, strict: path.strict, silent, tz, last: None, next_id: &next_id, failed: &failed };
     let mut items = Vec::new();
-    match eval_expr(&path.expr, &[Value::Jsonb(ctx.root.clone())], &ctx, &mut items) {
+    match eval_expr(&path.expr, &[Item::Jsonb(ctx.root.clone())], &ctx, &mut items) {
         Ok(()) => Ok(Outcome { items, error: false }),
-        Err(e) if !silent || is_hard_error(&e) => Err(e),
+        Err(e) if !silent || ctx.is_hard(&e) => Err(e),
         // PostgreSQL zbiera elementy znalezione przed błędem i kontynuuje z częściowym wynikiem
         Err(_) => Ok(Outcome { items, error: true }),
     }
 }
 
-pub fn eval(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool) -> Result<Seq> {
-    Ok(run(path, root, vars, silent)?.items)
+pub fn eval(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool, tz: bool) -> Result<Seq> {
+    Ok(run(path, root, vars, silent, tz)?.items)
 }
 
 /// Element wyniku jako `jsonb` (boolean → `true`/`false`).
-pub fn item_jsonb(v: Value) -> Jsonb {
+pub fn item_jsonb(v: Item) -> Jsonb {
     match v {
-        Value::Jsonb(j) => j,
-        Value::Boolean(b) => Jsonb::parse(if b { "true" } else { "false" }).unwrap(),
-        Value::Null => Jsonb::parse("null").unwrap(),
-        v => Jsonb::parse(&v.to_string()).unwrap_or_else(|_| Jsonb::parse("null").unwrap()),
+        Item::Jsonb(j) => j,
+        Item::Boolean(b) => Jsonb::parse(if b { "true" } else { "false" }).unwrap(),
+        Item::Moment(m) => Tree::String(datetime::text(m)).encode(),
     }
 }
 
 /// `@?` / `jsonb_path_exists`: czy ścieżka zwraca jakikolwiek element. Błąd tłumiony przed
 /// pierwszym elementem daje NULL (jak `jsonb_path_exists_internal`); `None` = NULL.
-pub fn path_exists(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool) -> Result<Option<bool>> {
-    let o = run(path, root, vars, silent)?;
+pub fn path_exists(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool, tz: bool) -> Result<Option<bool>> {
+    let o = run(path, root, vars, silent, tz)?;
     if o.error && (path.strict || o.items.is_empty()) {
         return Ok(None);
     }
@@ -1036,17 +1131,16 @@ pub fn path_exists(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool)
 
 /// `@@` / `jsonb_path_match`: pojedynczy boolean → wynik; pojedynczy `null` → NULL; w przeciwnym
 /// razie błąd `22038` (albo NULL przy `silent`). `None` = NULL.
-pub fn path_match(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool) -> Result<Option<bool>> {
-    let o = run(path, root, vars, silent)?;
+pub fn path_match(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool, tz: bool) -> Result<Option<bool>> {
+    let o = run(path, root, vars, silent, tz)?;
     if let [v] = o.items.as_slice() {
         match v {
-            Value::Boolean(b) => return Ok(Some(*b)),
-            Value::Jsonb(j) => match j.root().kind() {
+            Item::Boolean(b) => return Ok(Some(*b)),
+            Item::Jsonb(j) => match j.root().kind() {
                 Kind::Bool(b) => return Ok(Some(b)),
                 Kind::Null => return Ok(None),
                 _ => {}
             },
-            Value::Null => return Ok(None),
             _ => {}
         }
     }
@@ -1056,12 +1150,12 @@ pub fn path_match(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool) 
     Ok(None)
 }
 
-pub fn path_first(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool) -> Result<Option<Jsonb>> {
-    Ok(run(path, root, vars, silent)?.items.into_iter().next().map(item_jsonb))
+pub fn path_first(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool, tz: bool) -> Result<Option<Jsonb>> {
+    Ok(run(path, root, vars, silent, tz)?.items.into_iter().next().map(item_jsonb))
 }
 
-pub fn path_array(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool) -> Result<Jsonb> {
-    let items: Vec<Tree> = run(path, root, vars, silent)?.items.into_iter().map(|v| item_jsonb(v).root().to_tree()).collect();
+pub fn path_array(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool, tz: bool) -> Result<Jsonb> {
+    let items: Vec<Tree> = run(path, root, vars, silent, tz)?.items.into_iter().map(|v| item_jsonb(v).root().to_tree()).collect();
     Ok(Tree::Array(items).encode())
 }
 
@@ -1075,7 +1169,7 @@ pub fn check_vars(vars: Option<&Jsonb>) -> Result<()> {
     Ok(())
 }
 
-fn one(seq: Seq, ctx: &Ctx) -> Result<Value> {
+fn one(seq: Seq, ctx: &Ctx) -> Result<Item> {
     match seq.len() {
         1 => Ok(seq.into_iter().next().unwrap()),
         0 => Err(ctx.err("no SQL/JSON item".into())),
@@ -1091,19 +1185,19 @@ enum B3 {
     U,
 }
 
-fn jsonb_num(n: Numeric) -> Value {
-    Value::Jsonb(Jsonb::parse(&n.to_string()).unwrap())
+fn jsonb_num(n: Numeric) -> Item {
+    Item::Jsonb(Jsonb::parse(&n.to_string()).unwrap())
 }
 
 fn push_bool(out: &mut Seq, b: B3) {
     out.push(match b {
-        B3::T => Value::Boolean(true),
-        B3::F => Value::Boolean(false),
-        B3::U => Value::Jsonb(Jsonb::parse("null").unwrap()),
+        B3::T => Item::Boolean(true),
+        B3::F => Item::Boolean(false),
+        B3::U => Item::Jsonb(Jsonb::parse("null").unwrap()),
     });
 }
 
-fn eval_expr(e: &Expr, cur: &[Value], ctx: &Ctx, out: &mut Seq) -> Result<()> {
+fn eval_expr(e: &Expr, cur: &[Item], ctx: &Ctx, out: &mut Seq) -> Result<()> {
     // predykaty dają pojedynczy element boolean/null (jak `appendBoolResult`)
     match e {
         Expr::And(..) | Expr::Or(..) | Expr::Not(..) | Expr::IsUnknown(..) | Expr::Exists(..) | Expr::StartsWith(..) | Expr::LikeRegex(..) => {
@@ -1117,7 +1211,7 @@ fn eval_expr(e: &Expr, cur: &[Value], ctx: &Ctx, out: &mut Seq) -> Result<()> {
         _ => {}
     }
     match e {
-        Expr::Root => out.push(Value::Jsonb(ctx.root.clone())),
+        Expr::Root => out.push(Item::Jsonb(ctx.root.clone())),
         Expr::Current => out.extend(cur.iter().cloned()),
         Expr::Last => match ctx.last {
             Some(n) => out.push(jsonb_num(Numeric::from(n))),
@@ -1126,15 +1220,15 @@ fn eval_expr(e: &Expr, cur: &[Value], ctx: &Ctx, out: &mut Seq) -> Result<()> {
         Expr::Var(name) => {
             let vars = ctx.vars.ok_or_else(|| missing_var(name))?;
             match vars.root().field(name) {
-                Some(n) => out.push(Value::Jsonb(n.to_jsonb())),
+                Some(n) => out.push(Item::Jsonb(n.to_jsonb())),
                 None => return Err(missing_var(name)),
             }
         }
         Expr::Lit(l) => out.push(match l {
             Lit::Num(n) => jsonb_num(n.clone()),
-            Lit::Str(s) => Value::Jsonb(Tree::String(s.clone()).encode()),
-            Lit::Bool(b) => Value::Boolean(*b),
-            Lit::Null => Value::Jsonb(Jsonb::parse("null").unwrap()),
+            Lit::Str(s) => Item::Jsonb(Tree::String(s.clone()).encode()),
+            Lit::Bool(b) => Item::Boolean(*b),
+            Lit::Null => Item::Jsonb(Jsonb::parse("null").unwrap()),
         }),
         Expr::Member(b, key) => {
             let mut base = Vec::new();
@@ -1175,10 +1269,9 @@ fn eval_expr(e: &Expr, cur: &[Value], ctx: &Ctx, out: &mut Seq) -> Result<()> {
             let mut base = Vec::new();
             eval_expr(b, cur, ctx, &mut base)?;
             for v in base {
-                if let Some(j) = as_jsonb(&v) {
-                    descendants(j, out);
-                } else if ctx.strict {
-                    return Err(ctx.err("recursive descent requires jsonb".into()));
+                match as_jsonb(&v) {
+                    Some(j) => descendants(j, out),
+                    None => out.push(v), // data i czas nie mają nic w środku
                 }
             }
         }
@@ -1188,11 +1281,11 @@ fn eval_expr(e: &Expr, cur: &[Value], ctx: &Ctx, out: &mut Seq) -> Result<()> {
             for v in base {
                 // lax: filtr na tablicy rozwija ją i filtruje elementy
                 if !ctx.strict
-                    && let Value::Jsonb(j) = &v
+                    && let Item::Jsonb(j) = &v
                     && let Kind::Array(a) = j.root().kind()
                 {
                     for i in 0..a.n {
-                        let el = Value::Jsonb(a.get(i).to_jsonb());
+                        let el = Item::Jsonb(a.get(i).to_jsonb());
                         if eval_bool(pred, std::slice::from_ref(&el), ctx)? == B3::T {
                             out.push(el);
                         }
@@ -1228,7 +1321,7 @@ fn eval_expr(e: &Expr, cur: &[Value], ctx: &Ctx, out: &mut Seq) -> Result<()> {
             let unwrap = !matches!(m, Method::Type | Method::Size);
             operand_into(b, cur, ctx, unwrap, &mut base)?;
             for v in base {
-                method(&v, *m, args, cur, ctx, out)?;
+                method(&v, *m, args, ctx, out)?;
             }
         }
         _ => unreachable!("predicates handled above"),
@@ -1241,16 +1334,16 @@ fn missing_var(name: &str) -> Error {
 }
 
 /// Operand z rozwijaniem tablic w lax (jak `executeItemOptUnwrapResult`).
-fn operand_into(e: &Expr, cur: &[Value], ctx: &Ctx, unwrap: bool, out: &mut Seq) -> Result<()> {
+fn operand_into(e: &Expr, cur: &[Item], ctx: &Ctx, unwrap: bool, out: &mut Seq) -> Result<()> {
     let mut seq = Vec::new();
     eval_expr(e, cur, ctx, &mut seq)?;
     if unwrap && !ctx.strict {
         for v in seq {
-            if let Value::Jsonb(j) = &v
+            if let Item::Jsonb(j) = &v
                 && let Kind::Array(a) = j.root().kind()
             {
                 for i in 0..a.n {
-                    out.push(Value::Jsonb(a.get(i).to_jsonb()));
+                    out.push(Item::Jsonb(a.get(i).to_jsonb()));
                 }
             } else {
                 out.push(v);
@@ -1262,7 +1355,7 @@ fn operand_into(e: &Expr, cur: &[Value], ctx: &Ctx, unwrap: bool, out: &mut Seq)
     Ok(())
 }
 
-fn single_numeric(seq: &[Value], side: &str, op: Bin) -> Result<Numeric> {
+fn single_numeric(seq: &[Item], side: &str, op: Bin) -> Result<Numeric> {
     let name = arith_name(op);
     if seq.len() != 1 {
         return Err(sql_err("22038", format!("{side} operand of jsonpath operator {name} is not a single numeric value")));
@@ -1294,7 +1387,7 @@ fn arith(op: Bin, a: &Numeric, b: &Numeric) -> Result<Numeric> {
 
 /// Predykaty: semantyka istnienia na parach elementów sekwencji (jak `executePredicate`).
 /// Miękkie błędy operandów są tłumione do `unknown`, ale twarde (brak zmiennej 42704, zły regex 2201B) propagują się.
-fn eval_bool(e: &Expr, cur: &[Value], ctx: &Ctx) -> Result<B3> {
+fn eval_bool(e: &Expr, cur: &[Item], ctx: &Ctx) -> Result<B3> {
     Ok(match e {
         Expr::And(a, b) => {
             let x = eval_bool(a, cur, ctx)?;
@@ -1323,7 +1416,7 @@ fn eval_bool(e: &Expr, cur: &[Value], ctx: &Ctx) -> Result<B3> {
         Expr::Exists(a) => {
             let mut seq = Vec::new();
             match eval_expr(a, cur, ctx, &mut seq) {
-                Err(e) if is_hard_error(&e) => return Err(e),
+                Err(e) if ctx.is_hard(&e) => return Err(e),
                 Err(_) => B3::U,
                 Ok(()) if seq.is_empty() => B3::F,
                 Ok(()) => B3::T,
@@ -1331,7 +1424,7 @@ fn eval_bool(e: &Expr, cur: &[Value], ctx: &Ctx) -> Result<B3> {
         }
         Expr::Binary(op, a, b) => {
             let op = *op;
-            predicate(cur, ctx, a, Some(b), true, &mut |l, r| Ok(cmp_pair(op, l, r.unwrap())))?
+            predicate(cur, ctx, a, Some(b), true, &mut |l, r| cmp_pair(op, l, r.unwrap(), ctx))?
         }
         Expr::StartsWith(a, b) => predicate(cur, ctx, a, Some(b), false, &mut |l, r| Ok(starts_pair(l, r.unwrap())))?,
         Expr::LikeRegex(a, pattern, ci) => {
@@ -1346,23 +1439,23 @@ fn eval_bool(e: &Expr, cur: &[Value], ctx: &Ctx) -> Result<B3> {
 }
 
 fn predicate(
-    cur: &[Value],
+    cur: &[Item],
     ctx: &Ctx,
     left: &Expr,
     right: Option<&Expr>,
     unwrap_right: bool,
-    f: &mut dyn FnMut(&Value, Option<&Value>) -> Result<B3>,
+    f: &mut dyn FnMut(&Item, Option<&Item>) -> Result<B3>,
 ) -> Result<B3> {
     let mut lseq = Vec::new();
     match operand_into(left, cur, ctx, true, &mut lseq) {
-        Err(e) if is_hard_error(&e) => return Err(e),
+        Err(e) if ctx.is_hard(&e) => return Err(e),
         Err(_) => return Ok(B3::U),
         Ok(()) => {}
     }
     let mut rseq = Vec::new();
     if let Some(r) = right {
         match operand_into(r, cur, ctx, unwrap_right, &mut rseq) {
-            Err(e) if is_hard_error(&e) => return Err(e),
+            Err(e) if ctx.is_hard(&e) => return Err(e),
             Err(_) => return Ok(B3::U),
             Ok(()) => {}
         }
@@ -1418,7 +1511,7 @@ fn predicate(
     })
 }
 
-fn starts_pair(l: &Value, r: &Value) -> B3 {
+fn starts_pair(l: &Item, r: &Item) -> B3 {
     match (text_of(l), text_of(r)) {
         (Some(l), Some(r)) => if l.starts_with(&r) { B3::T } else { B3::F },
         _ => B3::U,
@@ -1426,38 +1519,42 @@ fn starts_pair(l: &Value, r: &Value) -> B3 {
 }
 
 /// Porównanie elementów SQL/JSON (jak `compareItems`); nieporównywalne → `unknown`.
-fn cmp_pair(op: Bin, x: &Value, y: &Value) -> B3 {
-    use std::cmp::Ordering;
-    let jx = item_jsonb(x.clone());
-    let jy = item_jsonb(y.clone());
-    let ord = match (jx.root().kind(), jy.root().kind()) {
-        (Kind::Null, Kind::Null) => {
-            return match op {
-                Bin::Eq => B3::T,
-                Bin::Ne => B3::F,
-                _ => B3::U,
-            };
-        }
-        (Kind::Null, _) | (_, Kind::Null) => return if op == Bin::Ne { B3::T } else { B3::F },
-        (Kind::Bool(a), Kind::Bool(b)) => Some(a.cmp(&b)),
-        (Kind::Number(a), Kind::Number(b)) => Some(json::number(a).cmp(&json::number(b))),
-        (Kind::String(a), Kind::String(b)) => Some(a.cmp(b)),
-        _ => return B3::U,
-    };
+fn cmp_pair(op: Bin, x: &Item, y: &Item, ctx: &Ctx) -> Result<B3> {
+    if let (Item::Moment(a), Item::Moment(b)) = (x, y) {
+        return Ok(datetime::compare(*a, *b, ctx)?.map_or(B3::U, |ord| cmp_result(op, ord)));
+    }
+    let (jx, jy) = (item_jsonb(x.clone()), item_jsonb(y.clone()));
+    Ok(match (jx.root().kind(), jy.root().kind()) {
+        (Kind::Null, Kind::Null) => match op {
+            Bin::Eq => B3::T,
+            Bin::Ne => B3::F,
+            _ => B3::U,
+        },
+        (Kind::Null, _) | (_, Kind::Null) => if op == Bin::Ne { B3::T } else { B3::F },
+        // data to w wyniku napis, ale z napisem się nie porównuje
+        _ if matches!((x, y), (Item::Moment(_), _) | (_, Item::Moment(_))) => B3::U,
+        (Kind::Bool(a), Kind::Bool(b)) => cmp_result(op, a.cmp(&b)),
+        (Kind::Number(a), Kind::Number(b)) => cmp_result(op, json::number(a).cmp(&json::number(b))),
+        (Kind::String(a), Kind::String(b)) => cmp_result(op, a.cmp(b)),
+        _ => B3::U,
+    })
+}
+
+fn cmp_result(op: Bin, ord: Ordering) -> B3 {
     let res = match op {
-        Bin::Eq => ord == Some(Ordering::Equal),
-        Bin::Ne => ord != Some(Ordering::Equal),
-        Bin::Lt => ord == Some(Ordering::Less),
-        Bin::Le => matches!(ord, Some(Ordering::Less | Ordering::Equal)),
-        Bin::Gt => ord == Some(Ordering::Greater),
-        Bin::Ge => matches!(ord, Some(Ordering::Greater | Ordering::Equal)),
+        Bin::Eq => ord.is_eq(),
+        Bin::Ne => ord.is_ne(),
+        Bin::Lt => ord.is_lt(),
+        Bin::Le => ord.is_le(),
+        Bin::Gt => ord.is_gt(),
+        Bin::Ge => ord.is_ge(),
         _ => unreachable!(),
     };
     if res { B3::T } else { B3::F }
 }
 
 /// Dostęp do klucza; lax rozwija tablice i pomija brakujące klucze/puste wyniki.
-fn member(v: &Value, key: &str, ctx: &Ctx, out: &mut Seq) -> Result<()> {
+fn member(v: &Item, key: &str, ctx: &Ctx, out: &mut Seq) -> Result<()> {
     let Some(j) = as_jsonb(v) else {
         if ctx.strict {
             return Err(sql_err("2203A", "jsonpath member accessor can only be applied to an object"));
@@ -1466,7 +1563,7 @@ fn member(v: &Value, key: &str, ctx: &Ctx, out: &mut Seq) -> Result<()> {
     };
     match j.root().kind() {
         Kind::Object(o) => match o.find(key) {
-            Some(n) => out.push(Value::Jsonb(n.to_jsonb())),
+            Some(n) => out.push(Item::Jsonb(n.to_jsonb())),
             None => {
                 if ctx.strict {
                     return Err(sql_err("2203A", format!("JSON object does not contain key \"{key}\"")));
@@ -1478,7 +1575,7 @@ fn member(v: &Value, key: &str, ctx: &Ctx, out: &mut Seq) -> Result<()> {
                 return Err(sql_err("2203A", "jsonpath member accessor can only be applied to an object"));
             }
             for i in 0..a.n {
-                member(&Value::Jsonb(a.get(i).to_jsonb()), key, ctx, out)?;
+                member(&Item::Jsonb(a.get(i).to_jsonb()), key, ctx, out)?;
             }
         }
         _ => {
@@ -1490,7 +1587,7 @@ fn member(v: &Value, key: &str, ctx: &Ctx, out: &mut Seq) -> Result<()> {
     Ok(())
 }
 
-fn any_member(v: &Value, ctx: &Ctx, out: &mut Seq) -> Result<()> {
+fn any_member(v: &Item, ctx: &Ctx, out: &mut Seq) -> Result<()> {
     let Some(j) = as_jsonb(v) else {
         if ctx.strict {
             return Err(sql_err("2203C", "jsonpath wildcard member accessor can only be applied to an object"));
@@ -1500,7 +1597,7 @@ fn any_member(v: &Value, ctx: &Ctx, out: &mut Seq) -> Result<()> {
     match j.root().kind() {
         Kind::Object(o) => {
             for i in 0..o.n {
-                out.push(Value::Jsonb(o.value(i).to_jsonb()));
+                out.push(Item::Jsonb(o.value(i).to_jsonb()));
             }
         }
         Kind::Array(a) => {
@@ -1508,7 +1605,7 @@ fn any_member(v: &Value, ctx: &Ctx, out: &mut Seq) -> Result<()> {
                 return Err(sql_err("2203C", "jsonpath wildcard member accessor can only be applied to an object"));
             }
             for i in 0..a.n {
-                any_member(&Value::Jsonb(a.get(i).to_jsonb()), ctx, out)?;
+                any_member(&Item::Jsonb(a.get(i).to_jsonb()), ctx, out)?;
             }
         }
         _ => {
@@ -1520,14 +1617,16 @@ fn any_member(v: &Value, ctx: &Ctx, out: &mut Seq) -> Result<()> {
     Ok(())
 }
 
-fn index_of(idx: &Expr, cur: &[Value], len: i64, ctx: &Ctx) -> Result<i64> {
+fn index_of(idx: &Expr, cur: &[Item], len: i64, ctx: &Ctx) -> Result<i64> {
     let sub = Ctx {
         root: ctx.root.clone(),
         vars: ctx.vars,
         strict: ctx.strict,
         silent: ctx.silent,
+        tz: ctx.tz,
         last: Some(len - 1),
         next_id: ctx.next_id,
+        failed: ctx.failed,
     };
     let mut seq = Vec::new();
     eval_expr(idx, cur, &sub, &mut seq)?;
@@ -1539,11 +1638,11 @@ fn index_of(idx: &Expr, cur: &[Value], len: i64, ctx: &Ctx) -> Result<i64> {
 }
 
 /// Elementy tablicy; w lax skalar jest traktowany jak tablica jednoelementowa (`jspAutoWrap`).
-fn array_elems(v: &Value, ctx: &Ctx, wildcard: bool) -> Result<Vec<Value>> {
+fn array_elems(v: &Item, ctx: &Ctx, wildcard: bool) -> Result<Vec<Item>> {
     if let Some(j) = as_jsonb(v)
         && let Kind::Array(a) = j.root().kind()
     {
-        return Ok((0..a.n).map(|i| Value::Jsonb(a.get(i).to_jsonb())).collect());
+        return Ok((0..a.n).map(|i| Item::Jsonb(a.get(i).to_jsonb())).collect());
     }
     if ctx.strict {
         let msg = if wildcard {
@@ -1556,7 +1655,7 @@ fn array_elems(v: &Value, ctx: &Ctx, wildcard: bool) -> Result<Vec<Value>> {
     Ok(vec![v.clone()])
 }
 
-fn subscript(v: &Value, idx: &Expr, cur: &[Value], ctx: &Ctx, out: &mut Seq) -> Result<()> {
+fn subscript(v: &Item, idx: &Expr, cur: &[Item], ctx: &Ctx, out: &mut Seq) -> Result<()> {
     let elems = array_elems(v, ctx, false)?;
     let size = elems.len() as i64;
     let i = index_of(idx, cur, size, ctx)?;
@@ -1570,7 +1669,7 @@ fn subscript(v: &Value, idx: &Expr, cur: &[Value], ctx: &Ctx, out: &mut Seq) -> 
     Ok(())
 }
 
-fn range(v: &Value, lo: &Expr, hi: &Expr, cur: &[Value], ctx: &Ctx, out: &mut Seq) -> Result<()> {
+fn range(v: &Item, lo: &Expr, hi: &Expr, cur: &[Item], ctx: &Ctx, out: &mut Seq) -> Result<()> {
     let elems = array_elems(v, ctx, false)?;
     let size = elems.len() as i64;
     let l = index_of(lo, cur, size, ctx)?;
@@ -1587,24 +1686,25 @@ fn range(v: &Value, lo: &Expr, hi: &Expr, cur: &[Value], ctx: &Ctx, out: &mut Se
     Ok(())
 }
 
-fn any_subscript(v: &Value, ctx: &Ctx, out: &mut Seq) -> Result<()> {
+fn any_subscript(v: &Item, ctx: &Ctx, out: &mut Seq) -> Result<()> {
     out.extend(array_elems(v, ctx, true)?);
     Ok(())
 }
 
-fn method(v: &Value, m: Method, args: &[Expr], cur: &[Value], ctx: &Ctx, out: &mut Seq) -> Result<()> {
+fn method(v: &Item, m: Method, args: &[Expr], ctx: &Ctx, out: &mut Seq) -> Result<()> {
     let j = as_jsonb(v);
     match m {
         Method::Type => {
-            let name = match j {
-                Some(j) => j.root().type_name(),
-                None => "unknown",
+            let name = match (v, &j) {
+                (Item::Moment(m), _) => datetime::type_name(*m),
+                (_, Some(j)) => j.root().type_name(),
+                _ => "unknown",
             };
-            out.push(Value::Jsonb(Tree::String(name.into()).encode()));
+            out.push(Item::Jsonb(Tree::String(name.into()).encode()));
         }
         Method::Size => match j.as_ref().map(|j| j.root().kind()) {
-            Some(Kind::Array(a)) => out.push(Value::Jsonb(Jsonb::parse(&a.n.to_string()).unwrap())),
-            _ if !ctx.strict => out.push(Value::Jsonb(Jsonb::parse("1").unwrap())),
+            Some(Kind::Array(a)) => out.push(Item::Jsonb(Jsonb::parse(&a.n.to_string()).unwrap())),
+            _ if !ctx.strict => out.push(Item::Jsonb(Jsonb::parse("1").unwrap())),
             _ => return Err(ctx.err("size requires array".into())),
         },
         Method::Floor | Method::Ceiling | Method::Abs => {
@@ -1636,16 +1736,17 @@ fn method(v: &Value, m: Method, args: &[Expr], cur: &[Value], ctx: &Ctx, out: &m
             out.push(jsonb_num(n));
         }
         Method::String => match text_of(v) {
-            Some(s) => out.push(Value::Jsonb(Tree::String(s).encode())),
-            None => match j.as_ref().map(|j| j.root().kind()) {
-                Some(Kind::Number(_) | Kind::Bool(_)) => out.push(Value::Jsonb(Tree::String(v.to_string()).encode())),
+            Some(s) => out.push(Item::Jsonb(Tree::String(s).encode())),
+            None => match (v, j.as_ref().map(|j| j.root())) {
+                (Item::Moment(_), _) => out.push(Item::Jsonb(item_jsonb(v.clone()))),
+                (_, Some(node)) if matches!(node.kind(), Kind::Number(_) | Kind::Bool(_)) => out.push(Item::Jsonb(Tree::String(node.text()).encode())),
                 _ => return Err(ctx.err("string method requires a scalar".into())),
             },
         },
         Method::Boolean => {
             let b = match v {
-                Value::Boolean(b) => Some(*b),
-                Value::Jsonb(j) => match j.root().kind() {
+                Item::Boolean(b) => Some(*b),
+                Item::Jsonb(j) => match j.root().kind() {
                     Kind::Bool(b) => Some(b),
                     _ => None,
                 },
@@ -1659,7 +1760,7 @@ fn method(v: &Value, m: Method, args: &[Expr], cur: &[Value], ctx: &Ctx, out: &m
                 })
             });
             match b {
-                Some(b) => out.push(Value::Boolean(b)),
+                Some(b) => out.push(Item::Boolean(b)),
                 None => return Err(ctx.err("boolean method requires a boolean or string".into())),
             }
         }
@@ -1673,13 +1774,19 @@ fn method(v: &Value, m: Method, args: &[Expr], cur: &[Value], ctx: &Ctx, out: &m
                         ("value".to_string(), o.value(i).to_tree()),
                         ("id".to_string(), Tree::Number(Numeric::from(obj_id))),
                     ];
-                    out.push(Value::Jsonb(Tree::object(pairs).encode()));
+                    out.push(Item::Jsonb(Tree::object(pairs).encode()));
                 }
             }
             _ => return Err(ctx.err("keyvalue requires object".into())),
         },
+        Method::Datetime | Method::Date | Method::Time | Method::TimeTz | Method::Timestamp | Method::TimestampTz => {
+            let text = text_of(v).ok_or_else(|| {
+                sql_err("22031", format!("jsonpath item method .{}() can only be applied to a string", m.name()))
+            })?;
+            let arg = args.first().and_then(|a| if let Expr::Lit(l) = a { Some(l) } else { None });
+            out.push(Item::Moment(datetime::convert(&text, m, arg, ctx)?));
+        }
     }
-    let _ = (args, cur);
     Ok(())
 }
 

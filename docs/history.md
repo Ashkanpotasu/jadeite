@@ -505,3 +505,20 @@ Odrzucone: zakaz otwierania takich plików i ciche usuwanie indeksów.
 
 Protokół Rust ↔ Java 14: przy każdym `timestamptz` idzie przesunięcie w strefie sesji, więc Java nie potrzebuje własnych danych stref.
 Sondy: `data/postgres/session_zone.sql` z nową dyrektywą `-- timezone: ...` (w CI przez `PGTZ`).
+Pętla CI domknięta 16 grudnia 2026: `session_zone.expected` (115 wyrażeń) zgodny od pierwszego razu.
+
+## 18m: daty i czas w `jsonpath` (16 grudnia 2026)
+
+Metody `.datetime([wzorzec])`, `.date()`, `.time([p])`, `.time_tz([p])`, `.timestamp([p])`, `.timestamp_tz([p])` i funkcje `jsonb_path_*_tz`
+(także `jsonb_path_query_tz` w FROM). Bez zmiany formatu pliku i protokołu: ścieżka jest w pliku tekstem, a wynik to zwykły napis JSON.
+
+Budowa: wzorce czyta ten sam kod co `to_timestamp`, z dodatkową flagą trybu standardowego (`format/input.rs`, `Template` i `Moment`): znaki muszą
+zgadzać się dokładnie, a o typie wyniku decydują pola wzorca. Zamiany, porównania i tekst są w `jsonpath/datetime.rs`. Element sekwencji w ewaluatorze
+to teraz własny typ `Item` (dokument, boolean, data) zamiast `Value`, bo `timetz` i `timestamptz` z zachowanym przesunięciem nie mają odpowiednika w `Value`.
+
+Twarde błędy: brak `_tz` (0A000) i zły znak we wzorcu (22007) przerywają zapytanie nawet w filtrze i przy `silent`. Kod 22007 bywa też zwykłym błędem
+danych, więc sam SQLSTATE nie wystarcza – twardy błąd zaznacza `Ctx::hard`.
+
+Indeksy: `.time_tz()` z chwili i skróty stref we wzorcu czytają strefę sesji także w funkcjach bez `_tz`, a PostgreSQL uważa te funkcje za niezmienne.
+Dlatego indeks na takiej ścieżce wolno utworzyć, ale jest liczony w UTC i używany tylko przez sesje w UTC (`jsonpath::watch_zone`).
+Sondy: `data/postgres/jsonpath_datetime.sql`.

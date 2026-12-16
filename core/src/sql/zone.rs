@@ -342,22 +342,30 @@ pub fn aligned(a: &Value, b: &Value) -> (i64, i64) {
 /// Znacznik czasu ze strefą jako tekst: czas na zegarze sesji i przesunięcie, np. `2024-07-01 14:00:00+02`.
 /// `iso` = postać ISO 8601 dla JSON-a (`T`, minuty przesunięcia zawsze).
 pub fn timestamptz_text(us: i64, iso: bool) -> String {
-    let offset = CURRENT.with_borrow(|z| z.as_ref().map_or(0, |z| z.offset(us)));
+    zoned_text(us, CURRENT.with_borrow(|z| z.as_ref().map_or(0, |z| z.offset(us))), iso)
+}
+
+/// Jak [`timestamptz_text`], ale z podanym przesunięciem (sekundy na wschód od UTC).
+pub fn zoned_text(us: i64, offset: i64, iso: bool) -> String {
     let local = us.saturating_add(offset * SECOND);
     let days = local.div_euclid(DAY);
     let (y, m, d) = civil_from_days(days);
     // na zachód od UTC początek 1 roku wypada jeszcze w 1 roku p.n.e.
     let (y, era) = if y > 0 { (y, "") } else { (1 - y, " BC") };
     let time = super::datetime::time_text(local.rem_euclid(DAY));
+    format!("{y:04}-{m:02}-{d:02}{}{time}{}{era}", if iso { 'T' } else { ' ' }, offset_text(offset, iso))
+}
+
+/// Przesunięcie jako tekst, np. `+02`; `iso` = minuty zawsze (`+02:00`).
+pub fn offset_text(offset: i64, iso: bool) -> String {
     let o = offset.unsigned_abs();
-    let mut out = format!("{y:04}-{m:02}-{d:02}{}{time}{}{:02}", if iso { 'T' } else { ' ' }, if offset < 0 { '-' } else { '+' }, o / 3600);
+    let mut out = format!("{}{:02}", if offset < 0 { '-' } else { '+' }, o / 3600);
     if iso || !o.is_multiple_of(3600) {
         out.push_str(&format!(":{:02}", o / 60 % 60));
     }
     if !o.is_multiple_of(60) {
         out.push_str(&format!(":{:02}", o % 60));
     }
-    out.push_str(era);
     out
 }
 

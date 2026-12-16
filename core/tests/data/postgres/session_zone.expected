@@ -1,0 +1,115 @@
+timestamptz '2024-07-01 12:00Z'	2024-07-01 14:00:00+02
+timestamptz '2024-01-01 12:00Z'	2024-01-01 13:00:00+01
+timestamptz '2024-07-01 12:00'	2024-07-01 12:00:00+02
+timestamptz '2024-01-01 12:00:00.123456'	2024-01-01 12:00:00.123456+01
+timestamptz '2024-07-01 12:00 America/New_York'	2024-07-01 18:00:00+02
+timestamptz '2024-07-01 12:00 EST'	2024-07-01 19:00:00+02
+timestamptz '2024-07-01'	2024-07-01 00:00:00+02
+timestamptz '1900-01-01 12:00Z'	1900-01-01 13:24:00+01:24
+timestamptz '1900-01-01 12:00'	1900-01-01 12:00:00+01:24
+timestamptz '0001-01-01 00:00Z'	0001-01-01 01:24:00+01:24
+timestamptz '1944-07-01 12:00'	1944-07-01 12:00:00+02
+timestamptz '2500-07-01 12:00'	2500-07-01 12:00:00+02
+('2024-07-01 12:00'::timestamptz)::text	2024-07-01 12:00:00+02
+ARRAY[timestamptz '2024-07-01 12:00Z', NULL]	{"2024-07-01 14:00:00+02",NULL}
+'{2024-07-01 12:00,2024-01-01 12:00}'::timestamptz[]	{"2024-07-01 12:00:00+02","2024-01-01 12:00:00+01"}
+timestamptz '2024-07-01 12:00Z' || ''	2024-07-01 14:00:00+02
+concat(timestamptz '2024-07-01 12:00Z', '!')	2024-07-01 14:00:00+02!
+format('%s', timestamptz '2024-07-01 12:00Z')	2024-07-01 14:00:00+02
+to_jsonb(timestamptz '2024-07-01 12:00Z')	"2024-07-01T14:00:00+02:00"
+to_json(timestamptz '2024-01-01 12:00:00.5Z')	"2024-01-01T13:00:00.5+01:00"
+jsonb_build_object('at', timestamptz '2024-07-01 12:00Z')	{"at": "2024-07-01T14:00:00+02:00"}
+timestamptz '2024-03-31 01:59:59'	2024-03-31 01:59:59+01
+timestamptz '2024-03-31 02:30'	2024-03-31 03:30:00+02
+timestamptz '2024-03-31 03:00'	2024-03-31 03:00:00+02
+timestamptz '2024-10-27 01:59:59'	2024-10-27 01:59:59+02
+timestamptz '2024-10-27 02:30'	2024-10-27 02:30:00+01
+timestamptz '2024-10-27 03:00'	2024-10-27 03:00:00+01
+timestamptz '2024-10-27 00:30Z'	2024-10-27 02:30:00+02
+timestamptz '2024-10-27 01:30Z'	2024-10-27 02:30:00+01
+(timestamptz '2024-07-01 22:30Z')::date	2024-07-02
+(timestamptz '2024-07-01 22:30Z')::time	00:30:00
+(timestamptz '2024-07-01 22:30Z')::timestamp	2024-07-02 00:30:00
+(timestamp '2024-07-01 12:00')::timestamptz	2024-07-01 12:00:00+02
+(timestamp '2024-03-31 02:30')::timestamptz	2024-03-31 03:30:00+02
+(date '2024-07-01')::timestamptz	2024-07-01 00:00:00+02
+(date '2024-01-01')::timestamptz	2024-01-01 00:00:00+01
+timestamp '2024-07-01 14:00' = timestamptz '2024-07-01 12:00Z'	t
+timestamp '2024-07-01 12:00' < timestamptz '2024-07-01 12:00Z'	t
+date '2024-07-02' = timestamptz '2024-07-01 22:00Z'	t
+date '2024-07-01' > timestamptz '2024-06-30 21:59Z'	t
+timestamptz '2024-07-01 12:00Z' BETWEEN timestamp '2024-07-01 13:59' AND timestamp '2024-07-01 14:01'	t
+timestamptz '2024-07-01 12:00Z' IN (timestamp '2024-07-01 14:00')	t
+greatest(timestamptz '2024-07-01 12:00Z', timestamp '2024-07-01 13:00')	2024-07-01 14:00:00+02
+timestamptz '2024-03-30 12:00' + interval '1 day'	2024-03-31 12:00:00+02
+timestamptz '2024-03-30 12:00' + interval '24 hours'	2024-03-31 13:00:00+02
+timestamptz '2024-10-26 12:00' + interval '1 day'	2024-10-27 12:00:00+01
+timestamptz '2024-10-26 12:00' + interval '24 hours'	2024-10-27 11:00:00+01
+timestamptz '2024-03-31 12:00' - interval '1 day'	2024-03-30 12:00:00+01
+timestamptz '2024-01-31 12:00' + interval '1 month'	2024-02-29 12:00:00+01
+timestamptz '2024-01-31 12:00' + interval '6 months'	2024-07-31 12:00:00+02
+timestamptz '2024-03-30 02:30' + interval '1 day'	2024-03-31 03:30:00+02
+timestamptz '2024-04-01 00:00' - timestamptz '2024-03-31 00:00'	23:00:00
+timestamptz '2024-07-01 12:00Z' - timestamp '2024-07-01 12:00'	02:00:00
+timestamp '2024-07-01 12:00' - timestamptz '2024-07-01 12:00Z'	-02:00:00
+age(timestamptz '2024-07-01 12:00', timestamptz '2024-01-01 12:00')	6 mons
+age(timestamptz '2024-04-01 00:00', timestamptz '2024-03-31 00:00')	1 day
+age(timestamptz '2024-07-01 12:00Z', timestamp '2024-01-01 12:00')	6 mons 02:00:00
+extract(hour FROM timestamptz '2024-07-01 22:30Z')	0
+extract(day FROM timestamptz '2024-07-01 22:30Z')	2
+extract(epoch FROM timestamptz '2024-07-01 12:00')	1719828000.000000
+extract(timezone FROM timestamptz '2024-07-01 12:00Z')	7200
+extract(timezone_hour FROM timestamptz '2024-01-01 12:00Z')	1
+extract(timezone_minute FROM timestamptz '2024-01-01 12:00Z')	0
+extract(dow FROM timestamptz '2024-07-01 22:30Z')	2
+date_part('hour', timestamptz '2024-07-01 22:30Z')	0
+date_trunc('day', timestamptz '2024-07-01 22:30Z')	2024-07-02 00:00:00+02
+date_trunc('month', timestamptz '2024-06-30 22:30Z')	2024-07-01 00:00:00+02
+date_trunc('year', timestamptz '2024-07-01 12:00Z')	2024-01-01 00:00:00+01
+date_trunc('hour', timestamptz '2024-10-27 01:30Z')	2024-10-27 02:00:00+01
+date_trunc('hour', timestamptz '2024-10-27 00:30Z')	2024-10-27 02:00:00+02
+date_trunc('day', timestamptz '2024-10-27 12:00Z')	2024-10-27 00:00:00+02
+date_trunc('month', date '2024-07-15')	2024-07-01 00:00:00+02
+to_char(timestamptz '2024-07-01 12:00Z', 'YYYY-MM-DD HH24:MI:SS TZ')	2024-07-01 14:00:00 CEST
+to_char(timestamptz '2024-01-01 12:00Z', 'HH24 TZ tz OF TZH:TZM')	13 CET cet +01 +01:00
+to_char(timestamptz '1900-01-01 12:00Z', 'HH24:MI:SS TZ OF')	13:24:00 WMT +01:24
+to_timestamp('2024-07-01 12:00', 'YYYY-MM-DD HH24:MI')	2024-07-01 12:00:00+02
+to_timestamp('2024-03-31 02:30', 'YYYY-MM-DD HH24:MI')	2024-03-31 03:30:00+02
+to_timestamp('2024-07-01 12:00 +05', 'YYYY-MM-DD HH24:MI TZH')	2024-07-01 09:00:00+02
+to_timestamp(0)	1970-01-01 01:00:00+01
+to_date('2024-07-01', 'YYYY-MM-DD')	2024-07-01
+timestamp '2024-07-01 12:00' AT TIME ZONE 'America/New_York'	2024-07-01 18:00:00+02
+timestamptz '2024-07-01 12:00Z' AT TIME ZONE 'America/New_York'	2024-07-01 08:00:00
+timestamptz '2024-07-01 12:00' AT TIME ZONE 'UTC'	2024-07-01 10:00:00
+timestamptz '2024-07-01 12:00Z'	2024-07-01 17:30:00+05:30
+timestamptz '2024-07-01 12:00'	2024-07-01 12:00:00+05:30
+timestamptz '2024-07-01 12:00 IST'	2024-07-01 12:00:00+05:30
+timestamptz '1800-01-01 00:00Z'	1800-01-01 05:53:28+05:53:28
+extract(timezone_minute FROM timestamptz '2024-01-01 12:00Z')	30
+to_char(timestamptz '2024-07-01 12:00Z', 'HH24:MI TZ OF TZH:TZM')	17:30 IST +05:30 +05:30
+date_trunc('hour', timestamptz '2024-07-01 12:10Z')	2024-07-01 17:00:00+05:30
+to_jsonb(timestamptz '2024-07-01 12:00Z')	"2024-07-01T17:30:00+05:30"
+(timestamptz '2024-07-01 18:30Z')::date	2024-07-02
+timestamptz '2024-07-01 12:00Z'	2024-07-01 08:00:00-04
+timestamptz '2024-03-10 02:30'	2024-03-10 03:30:00-04
+timestamptz '2024-11-03 01:30'	2024-11-03 01:30:00-05
+timestamptz '2024-11-03 05:30Z'	2024-11-03 01:30:00-04
+timestamptz '2024-11-03 06:30Z'	2024-11-03 01:30:00-05
+timestamptz '0001-01-01 00:00Z'	0001-12-31 19:03:58-04:56:02 BC
+timestamptz '1883-11-18 12:00'	1883-11-18 12:00:00-05
+extract(timezone FROM timestamptz '1800-01-01 12:00Z')	-17762
+to_char(timestamptz '2024-07-01 12:00Z', 'TZ OF')	EDT -04
+date '2024-07-01' = timestamptz '2024-07-01 04:00Z'	t
+timestamptz '2024-03-09 12:00' + interval '1 day 1 hour'	2024-03-10 13:00:00-04
+timestamptz '2024-07-01 12:00Z'	2024-07-01 22:30:00+10:30
+timestamptz '2024-01-01 12:00Z'	2024-01-01 23:00:00+11
+timestamptz '2024-04-07 01:45'	2024-04-07 01:45:00+10:30
+timestamptz '2024-10-06 02:15'	2024-10-06 02:45:00+11
+to_char(timestamptz '2024-07-01 12:00Z', 'TZ OF')	+1030 +10:30
+timestamptz '2024-07-01 12:00Z'	2024-07-01 07:00:00-05
+to_char(timestamptz '2024-07-01 12:00Z', 'TZ OF')	-05 -05
+timestamptz '2024-07-01 12:00Z'	2024-07-01 08:00:00-04
+timestamptz '2024-01-01 12:00'	2024-01-01 12:00:00-05
+to_char(timestamptz '2024-07-01 12:00Z', 'TZ OF')	EDT -04
+timestamptz '2024-07-01 12:00Z'	2024-07-01 17:30:00+05:30
+to_char(timestamptz '2024-07-01 12:00Z', 'OF')	+05:30

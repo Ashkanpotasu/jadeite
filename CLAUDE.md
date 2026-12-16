@@ -19,9 +19,9 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (16 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18l (strefa sesji). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
-i `0.6.0` (crate-y). Następny krok: metody datetime w `jsonpath`.
-**Do domknięcia po 18l:** `core/tests/data/postgres/session_zone.sql` nie ma jeszcze `session_zone.expected` – po wypchnięciu zadanie CI `postgres`
+Stan (16 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18m (daty w `jsonpath`). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
+i `0.6.0` (crate-y). Następny krok: `Statement.setQueryTimeout` i `Statement.cancel()`.
+**Do domknięcia po 18m:** `core/tests/data/postgres/jsonpath_datetime.sql` nie ma jeszcze `jsonpath_datetime.expected` – po wypchnięciu zadanie CI `postgres`
 będzie czerwone, a właściciel pobiera artefakt `postgres-expected` do **pustego** katalogu (`gh run download` nie nadpisuje plików) i kopiuje nowy plik.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -109,10 +109,12 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 ### Wersja 0.6.0 (kierunek zatwierdzony 15 grudnia 2026, otwarty na dopisywanie punktów)
 
 Zrobione: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WITH` ze zmianą danych, ✅ 18d `NATURAL JOIN`, ✅ 18e ramki `RANGE`/`GROUPS`,
-✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`).
+✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
+✅ 18m daty i czas w `jsonpath`.
 
 Do zrobienia, w tej kolejności:
-- **Luki SQL:** metody datetime w `jsonpath` (i opcjonalnie `.**{n}`).
+- **Luki SQL (opcjonalnie):** w `jsonpath` `.**{n}`, `.bigint()`/`.integer()`/`.decimal()`, metody tekstowe z PostgreSQL 19 i kody błędów `.double()`/`.number()`/
+  `.boolean()`/`.string()` dla złego typu (u nas 22023, w PostgreSQL 22036).
 - **JDBC i serwer:** `Statement.setQueryTimeout` + `Statement.cancel()` (lokalnie i po TCP), `ParameterMetaData`,
   `getBlob`/`getClob`, zamykanie baz `mem:` z `keepAlive=true`.
 - **Jakość i widoczność:** benchmark porównawczy z H2 i SQLite na stronę; dodatkowe sondy zgodności CI dla regex
@@ -171,6 +173,7 @@ Do zrobienia, w tej kolejności:
 | `src/sql/format/{pattern,moment,input}.rs` | Daty i czas według wzorca (0.6.0, 18h–18i): wspólny podział wzorca (`FM` tylko na następne pole), zapis (`to_char` chwil, `time` i interwałów), czytanie (`to_date`, `to_timestamp`); zgodność CI w `data/postgres/{to_char,to_timestamp}.sql` |
 | `src/sql/regex.rs` | Własny silnik ARE (0.5.0, 16e1): parser wzorców + matcher CPS (najdłuższe na najwcześniejszej pozycji, backtracking); operatory `~`/`~*`/`!~`/`!~*` przez `Scalar::Regex`; zgodność CI w `data/postgres/regex.sql` |
 | `src/sql/jsonpath.rs` | Ścieżki SQL/JSON (0.5.0, 16f): parser (`parse` → `Path`), druk kanoniczny (`to_string` jak `jsonpath_out`), ewaluator (`run`/`Outcome`, `eval_bool`/`predicate` z semantyką istnienia i logiką trójwartościową jak PG, `cmp_pair` jak `compareItems`); typ `jsonpath` (kod katalogu 28), operatory `@?`/`@@` i `jsonb_path_*`; zgodność CI w `data/postgres/jsonpath.sql` |
+| `src/sql/jsonpath/datetime.rs` | Daty i czas w `jsonpath` (0.6.0, 18m): `convert` (metody), `compare`, `text`, `type_name`; wzorce czyta `format::Template` → `Moment`. Nowy błąd, którego nie tłumi `silent`, zgłaszaj przez `Ctx::hard`; zgodność CI w `data/postgres/jsonpath_datetime.sql` |
 | `src/sql/srf.rs` | Funkcje zwracające wiersze w FROM (`generate_series`, `unnest`, `jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys` + `json_*`): wiązanie (`bind` → `FuncScan`) i wiersze po jednym (`Scan`); każda inna funkcja skalarna (`Func::Scalar`) = jeden wiersz z jej wynikiem |
 | `src/sql/tsearch.rs` | `TsVector`, `TsQuery` (pełny tekst, 8c): tekst wejścia/wyjścia jak w PostgreSQL, postać binarna (format 13), parser zapytań (`parse_query`, tryby `Vector`/`Query`/`Web`, z pomijaniem stop-słów jak w PostgreSQL), składnia `websearch_to_tsquery` (`parse_web`) |
 | `src/sql/tsparse.rs` | Podział tekstu na tokeny (`tokenize` → `Token { kind, text }`, rodzaje jak w PostgreSQL: słowa, słowa z łącznikiem i ich części, liczby, e-maile, URL-e, hosty, ścieżki, znaczniki, encje) – kod własny, sprawdzany testem zgodności |
@@ -918,7 +921,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - HNSW (8d2b): budowa jednowątkowa, wiersz po wierszu przez pager (pgvector buduje w pamięci i równolegle; 100 tys. × 128 – patrz `docs/benchmarks.md`);
   wolne strony węzłów wracają do pliku tylko przy `DROP INDEX`/przepisaniu/`DELETE` bez `WHERE`; jedna kolumna; koszt w planerze
   nie zależy od `LIMIT` (zawsze `ef_search` odczytów); limit pamięci `iterative_scan` przybliżony; poza testem zgodności (wynik przybliżony).
-- JSON: `jsonpath` i `jsonb_path_*` działają (16f); brak `.**{n}` (poziomy zstępne) i metod datetime (`.datetime()`, `.date()`, ...),
+- JSON: `jsonpath` i `jsonb_path_*` działają (16f, daty 18m); brak `.**{n}` (poziomy zstępne), `.bigint()`/`.integer()`/`.decimal()` i metod tekstowych z PostgreSQL 19,
   `json_agg`/`json_object_agg`, `jsonb_set_lax`.
 - Agregaty: brak `string_agg`, `ORDER BY` wewnątrz agregatu i `FILTER`.
 - Indeksy: bez `COLLATE` i `CONCURRENTLY`; `DESC`/`NULLS`/`INCLUDE` tylko w B+drzewie (nie GIN/HNSW); implikacja dla indeksów częściowych tylko prosta

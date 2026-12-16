@@ -65,6 +65,14 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
     - In JDBC, `getString` and `LocalDateTime` follow the session zone. `OffsetDateTime`, `Instant` and `Timestamp` are the same in every zone.
     - A view, `CHECK`, `DEFAULT` or index expression that contains a literal depending on the session zone
       (`timestamptz '2024-07-01 12:00'`) is rejected with `0A000` outside UTC; write the offset in the literal.
+- **Dates and times in SQL/JSON path:** the item methods `.datetime()`, `.datetime("template")`, `.date()`, `.time()`, `.time_tz()`,
+  `.timestamp()` and `.timestamp_tz()` (the last four with an optional precision), and comparisons between their results, for example
+  `$.events[*] ? (@.at.datetime() >= "2026-01-01".datetime())`.
+    - Conversions and comparisons that need the session time zone work only in the new functions `jsonb_path_exists_tz`,
+      `jsonb_path_match_tz`, `jsonb_path_query_tz`, `jsonb_path_query_first_tz` and `jsonb_path_query_array_tz`. Elsewhere they give
+      `0A000`, even with `silent`, as in PostgreSQL.
+    - The `_tz` functions cannot be used in an index (`42P17`). An index on one of the other functions whose path uses these methods is
+      allowed, but only sessions in UTC use it.
 
 ### Changed
 

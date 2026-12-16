@@ -6352,6 +6352,37 @@ fn arrays_audit_fixes() {
     db.check_integrity().unwrap();
 }
 
+/// Metody dat i czasu w `jsonpath` (0.6.0, 18m); reszta przypadków w `data/postgres/jsonpath_datetime.sql`.
+#[test]
+fn jsonpath_dates() {
+    let db = TempDb::with(&[
+        "CREATE TABLE e (id INT PRIMARY KEY, j JSONB, p JSONPATH)",
+        r#"INSERT INTO e VALUES (1, '{"at": "2026-12-15"}', '$.at.datetime("yyyy-mm-dd").type()'), (2, '{"at": "2026-12-17 08:00:00"}', '$.at.time(0)'), (3, '{"at": "soon"}', '$.date.time')"#,
+    ]);
+    check(&db, &[
+        // ścieżka zapisana w kolumnie wraca w tej samej postaci i działa
+        ("SELECT p FROM e WHERE id = 1", r#"$."at".datetime("yyyy-mm-dd").type()"#),
+        ("SELECT p FROM e WHERE id = 3", r#"$."date"."time""#),
+        ("SELECT jsonb_path_query_first(j, p) FROM e WHERE id = 1", "\"date\""),
+        ("SELECT jsonb_path_query_first(j, p) FROM e WHERE id = 2", "\"08:00:00\""),
+        // zły tekst w filtrze to „nie wiadomo”, a nie błąd
+        (r#"SELECT id FROM e WHERE j @? '$.at ? (@.datetime() > "2026-12-16".datetime())'"#, "2"),
+        (r#"SELECT jsonb_path_query_array('["2026-12-15", "x"]', '$[*] ? ((@.date() > "2000-01-01".date()) is unknown)')"#, r#"["x"]"#),
+        (r#"SELECT jsonb_path_exists('"2026-12-15 10:00"', '$.datetime("yyyy-mm-dd")', '{}', true)"#, "NULL"),
+        (r#"SELECT jsonb_path_query_array('"2026-12-15"', '$.datetime().**')"#, r#"["2026-12-15"]"#),
+        (r#"SELECT jsonb_path_query_array('"2026-12-15"', '$.datetime()[*]')"#, r#"["2026-12-15"]"#),
+    ]);
+    assert_eq!(code(&db, r#"SELECT jsonb_path_query_first('"0"', '$.datetime("ab")', '{}', true)"#), "22007");
+    let Err(Error::Sql(e)) = db.query(r#"SELECT jsonb_path_query_first('"x"', '$.datetime()')"#, &[]).and_then(|r| r.collect::<Result<Vec<_>, _>>()) else {
+        panic!("expected an error");
+    };
+    assert_eq!(e.hint.as_deref(), Some("Use a datetime template argument to specify the input data format."));
+    let Err(Error::Sql(e)) = db.query(r#"SELECT jsonb_path_query_first('"2026-12-15"', '$.timestamp_tz()')"#, &[]).and_then(|r| r.collect::<Result<Vec<_>, _>>()) else {
+        panic!("expected an error");
+    };
+    assert_eq!(e.hint.as_deref(), Some("Use *_tz() function for time zone support."));
+}
+
 /// Ścieżki SQL/JSON: typ `jsonpath`, operatory `@?`/`@@` i funkcje `jsonb_path_*` (0.5.0, 16f).
 #[test]
 fn jsonpath() {

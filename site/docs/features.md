@@ -95,7 +95,9 @@ functions:
   `jsonb_path_match`, `jsonb_path_query_first`, `jsonb_path_query_array`, `jsonb_path_query` (in `FROM`).
   `lax`/`strict` modes, filters, variables, `last`, ranges, recursive descent `.**` and the item methods
   (`.size()`, `.type()`, `.double()`, `.floor()`, `.ceiling()`, `.abs()`, `.boolean()`, `.string()`, `.number()`,
-  `.keyvalue()`).
+  `.keyvalue()`). Dates and times: `.datetime()` (with an optional template), `.date()`, `.time()`, `.time_tz()`, `.timestamp()`
+  and `.timestamp_tz()` (0.6.0). Conversions that need the session time zone work in the `_tz` variants of the functions, such as
+  `jsonb_path_query_tz`.
 
 ```sql
 CREATE TABLE doc (id INT PRIMARY KEY, body JSONB);
