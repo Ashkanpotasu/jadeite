@@ -421,7 +421,12 @@ pub fn coerce((e, ty): Typed, t: DataType) -> Result<Typed> {
             let v = if moment { zone::literal(&s, || parse_text(&s, t))? } else { parse_text(&s, t)? };
             Ok((Bound::Const(v), Ty::Is(t)))
         }
-        (e, Ty::Unknown) => Ok((e, Ty::Is(t))), // NULL
+        (e, Ty::Unknown) => {
+            if let Bound::Param(i) = e {
+                super::exec::infer(i, t);
+            }
+            Ok((e, Ty::Is(t))) // NULL
+        }
         other => Ok(other),
     }
 }
@@ -1135,7 +1140,8 @@ impl<'a> Binder<'a> {
                 let v = self.params.get(*i).ok_or_else(|| sql_err("42P02", format!("there is no parameter ${}", i + 1)))?;
                 match v.data_type() {
                     Some(t) if self.reusable => (Bound::Param(*i), Ty::Is(t)),
-                    t => (Bound::Const(v.clone()), t.map_or(Ty::Unknown, Ty::Is)),
+                    Some(t) => (Bound::Const(v.clone()), Ty::Is(t)),
+                    None => super::exec::unset(*i),
                 }
             }
             Expr::Column { table, name } => self.column(table.as_ref(), name)?,
@@ -1369,6 +1375,8 @@ pub fn assign(e: Typed, column: &str, ty: DataType) -> Result<Bound> {
 pub fn output(e: Typed) -> Result<(Bound, DataType)> {
     match e.1 {
         Ty::Is(t) => Ok((e.0, t)),
+        // opis parametrów: typ może jeszcze nadać UNION albo VALUES (`sets::retype`), więc tekstu nie zapisujemy
+        Ty::Unknown if matches!(e.0, Bound::Param(_)) => Ok((e.0, DataType::Text)),
         Ty::Unknown => Ok((coerce(e, DataType::Text)?.0, DataType::Text)),
     }
 }

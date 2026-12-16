@@ -147,7 +147,12 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
 
     @Override
     public ParameterMetaData getParameterMetaData() throws SQLException {
-        throw JadeiteConnection.unsupported("ParameterMetaData");
+        checkOpen();
+        Wire.Writer w = new Wire.Writer().u32(params.length);
+        for (Object p : params) {
+            w.value(p == UNSET ? null : p);
+        }
+        return new JadeiteParameterMetaData(conn.engine().describe(conn.handle(), sql, w.toArray()));
     }
 
     // instrukcje z tekstem SQL nie są dozwolone na PreparedStatement (wymóg JDBC)

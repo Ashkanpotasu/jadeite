@@ -216,7 +216,7 @@ impl Out {
         self.data_type(c.data_type);
     }
 
-    fn data_type(&mut self, ty: DataType) {
+    pub fn data_type(&mut self, ty: DataType) {
         match ty {
             DataType::Boolean => self.u8(0),
             DataType::SmallInt => self.u8(1),

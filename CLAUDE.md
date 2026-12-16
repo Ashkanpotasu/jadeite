@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (16 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18n (`cancel` i limit czasu w JDBC). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
-i `0.6.0` (crate-y). Następny krok: `ParameterMetaData`.
+Stan (16 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18o (`ParameterMetaData`). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
+i `0.6.0` (crate-y). Następny krok: `getBlob`/`getClob`.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -108,13 +108,12 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 
 Zrobione: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WITH` ze zmianą danych, ✅ 18d `NATURAL JOIN`, ✅ 18e ramki `RANGE`/`GROUPS`,
 ✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
-✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`.
+✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData`.
 
 Do zrobienia, w tej kolejności:
 - **Luki SQL (opcjonalnie):** w `jsonpath` `.**{n}`, `.bigint()`/`.integer()`/`.decimal()`, metody tekstowe z PostgreSQL 19 i kody błędów `.double()`/`.number()`/
   `.boolean()`/`.string()` dla złego typu (u nas 22023, w PostgreSQL 22036).
-- **JDBC i serwer:** `ParameterMetaData`,
-  `getBlob`/`getClob`, zamykanie baz `mem:` z `keepAlive=true`.
+- **JDBC i serwer:** `getBlob`/`getClob`, zamykanie baz `mem:` z `keepAlive=true`.
 - **Jakość i widoczność:** benchmark porównawczy z H2 i SQLite na stronę; dodatkowe sondy zgodności CI dla regex
   (dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
   `***:a\.b` vs `***=a\.b`, `(?#komentarz)`, `a{1`/`a{`/`a{2}`, `SIMILAR TO` (`%`, `_`, klasy, grupy, `{n}`, eskap),
@@ -197,6 +196,7 @@ Do zrobienia, w tej kolejności:
 | `src/sql/order.rs` | Kolejność INNER JOIN-ów (`reorder`, przy każdym wykonaniu) i opis planu dla `EXPLAIN` |
 | `src/sql/run.rs` | Wykonanie planu: `Cx` (źródło stron), `Query`, JOIN-y, podzapytania, grupowanie, sortowanie |
 | `src/sql/exec.rs` | INSERT/UPDATE/DELETE z indeksami i RETURNING, `Rows`, `Row` |
+| `src/sql/exec/describe.rs` | Typy parametrów bez wykonania instrukcji (0.6.0, 18o): `parameters`, `infer`, `unset`; testy w `tests/parameters.rs` |
 | `src/sql/ddl.rs` | CREATE/ALTER/DROP; `rebuild` przepisuje tabelę do nowych drzew |
 | `src/sql/view.rs` | Widoki (0.2.0): `Recorder` (relacje, kolumny i gwiazdki zebrane przy planowaniu), normalizacja tekstu, `create_view` (reguły OR REPLACE, cykle), zależności (`before_drop` → 2BP01/CASCADE, `before_type_change`, `before_rename` przepisuje teksty), `check`; zapis przez widok (`writable` → `Writable`, `CHECK OPTION`, `updatability`) |
 | `src/sql/matview.rs` | Widoki zmaterializowane (0.2.0): `create` (wiązanie jak widok + tabela z wierszami), `refresh` (reguły `CONCURRENTLY`, `exec::replace_rows`) |
@@ -209,7 +209,7 @@ Do zrobienia, w tej kolejności:
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami); linia `-- timezone: ...` w `.sql` ustawia strefę sesji |
 | `tests/session_zone.rs` | Strefa sesji: zasięg ustawienia, zapisane wyrażenia, indeksy przy różnych strefach; `tests/data/zoned_index.jdt` = plik sprzed 18l z indeksami zależnymi od strefy |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
-| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`), 8 = baza w pamięci (`mem:` w ścieżce, klucz `keepAlive`), 9 = podpowiedź (`hint`) w błędach, 10 = flagi `jd_execute` (bit 1 = zapytanie `DatabaseMetaData`: widoki zmaterializowane w `information_schema`), 11 = tablice (`Value::Array` tag 25, kolumna `ARRAY` tag 26), 12 = opcje części indeksu w `jd_indexes` (`DESC`, `NULLS FIRST`), 13 = `jsonpath` (wartość 26, kolumna 27), 14 = `timestamptz` z przesunięciem strefy sesji (tag 12: µs i64 + sekundy i32), 15 = `jd_cancel` oraz numer instrukcji i limit czasu w `jd_execute` |
+| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`), 8 = baza w pamięci (`mem:` w ścieżce, klucz `keepAlive`), 9 = podpowiedź (`hint`) w błędach, 10 = flagi `jd_execute` (bit 1 = zapytanie `DatabaseMetaData`: widoki zmaterializowane w `information_schema`), 11 = tablice (`Value::Array` tag 25, kolumna `ARRAY` tag 26), 12 = opcje części indeksu w `jd_indexes` (`DESC`, `NULLS FIRST`), 13 = `jsonpath` (wartość 26, kolumna 27), 14 = `timestamptz` z przesunięciem strefy sesji (tag 12: µs i64 + sekundy i32), 15 = `jd_cancel` oraz numer instrukcji i limit czasu w `jd_execute`, 16 = `jd_describe` zwraca typy parametrów |
 | `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie, własna sesja (`SET`, blok ustawień na transakcję JDBC); rejestr otwartych baz (jedno `Db` na plik albo nazwę `mem:` w procesie) |
 | `ffi/src/wire.rs` | Format wymiany z Javą: wartości, typy kolumn, błędy, ustawienia (to samo w `Wire.java`) |
 | `jdbc/…/Native.java` | Ładowanie biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`), wywołania FFM, kontrola wersji protokołu |
@@ -811,6 +811,10 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Pilnuje tego test `statements_are_atomic_at_every_check` (przerwanie przy kolejnych sprawdzeniach każdej instrukcji) – nową instrukcję zmieniającą dane dopisz do niego.
   Limit liczy silnik, tylko czas swojej pracy. Po TCP `cancel` idzie osobnym połączeniem z losowym kluczem (jak w PostgreSQL), także ponad limit połączeń.
   Nie przerywa: samego `sort_by`, kopii zapasowej, checkpointu.
+- **Typy parametrów (0.6.0, 18o)**: parametr bez wartości wiąże się jak literał bez typu (`Bound::Param` z `Ty::Unknown`, tylko w trakcie opisu), a pierwsze
+  `coerce` zapisuje jego typ w zmiennej wątku. Dlatego **nowy kod wiązania ma nadawać typ literałom przez `coerce`**, nie przez własne dopasowanie `Bound::Const`.
+  Zmiany danych mają w `exec/describe.rs` własne wiązanie na snapshocie (opis nie czeka na pisarza): nową klauzulę INSERT/UPDATE/DELETE/MERGE dopisz też tam.
+  Bez kontekstu (`? IS NULL`) wychodzi `text`; PostgreSQL zgłasza 42P18.
 - **Strefa sesji (0.6.0, 18l)** – decyzja właściciela: domyślnie **UTC**, nie strefa JVM; bez klucza w URL-u (pula: `connectionInitSql`). Strefa leży
   w zmiennej wątku ustawianej na czas instrukcji i każdego `Rows::next` (`zone::enter`); `None` = UTC = szybka droga. Kod wołany poza tym (np. `Value::to_string`
   w aplikacji) widzi UTC, a warstwa `ffi` używa `Rows::zone().scope(...)`. **To, co zapisane w pliku, nie zależy od strefy**: widoki, CHECK, DEFAULT i indeksy czytają
@@ -887,7 +891,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   ściśliwość danych (atak typu CRIME, gdy w jednej wartości są sekret i dane atakującego) – udokumentowane w README.
 
 ### Znane ograniczenia
-- JDBC: brak `CallableStatement`, `ParameterMetaData`, `getBlob`/`getClob`, wyników przewijanych
+- JDBC: brak `CallableStatement`, `getBlob`/`getClob`, wyników przewijanych
   i modyfikowalnych, sekwencji `{fn ...}`; `busyTimeout`
   i inne ustawienia są wspólne dla bazy (bierze je pierwsze połączenie); `java.sql.Timestamp` idzie jako `timestamp` (czas lokalny
   JVM) – pgjdbc wysyła go bez typu i serwer dopasowuje do kolumny; lokalny `./mvnw package` wkłada do JAR-a tylko bibliotekę bieżącego

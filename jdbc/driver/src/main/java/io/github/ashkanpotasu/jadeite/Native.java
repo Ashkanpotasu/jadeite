@@ -75,7 +75,7 @@ final class Native {
         CANCEL = handle(linker, lib, "jd_cancel", U64, U64);
         FETCH = handle(linker, lib, "jd_fetch", U64, U32);
         CURSOR_CLOSE = handle(linker, lib, "jd_cursor_close", U64);
-        DESCRIBE = handle(linker, lib, "jd_describe", U64, PTR, SIZE);
+        DESCRIBE = handle(linker, lib, "jd_describe", U64, PTR, SIZE, PTR, SIZE);
         COMMIT = handle(linker, lib, "jd_commit", U64);
         ROLLBACK = handle(linker, lib, "jd_rollback", U64);
         SET = handle(linker, lib, "jd_set", U64, U32, U32);
@@ -264,11 +264,12 @@ final class Native {
     }
 
     /** Liczba parametrów {@code $n} instrukcji. */
-    static int describe(long conn, String sql) throws SQLException {
+    static Wire.Reader describe(long conn, String sql, byte[] params) throws SQLException {
         try (Arena a = Arena.ofConfined()) {
             byte[] s = utf8(sql);
             MemorySegment len = a.allocate(SIZE);
-            return reply((MemorySegment) DESCRIBE.invokeExact(conn, bytes(a, s), (long) s.length, len), len).readInt();
+            MemorySegment r = (MemorySegment) DESCRIBE.invokeExact(conn, bytes(a, s), (long) s.length, bytes(a, params), (long) params.length, len);
+            return reply(r, len);
         } catch (SQLException | RuntimeException | Error e) {
             throw e;
         } catch (Throwable e) {

@@ -347,7 +347,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
   część wierszy może przestać być znajdowana; przy `m = 2` (najmniejsze dozwolone) zdarza się to i na zwykłych danych.
 - JSON: `jsonpath` i `jsonb_path_*` działają (0.5.0); brak `.**{n}` (poziomy) oraz metod `.bigint()`, `.integer()`, `.decimal()` i tekstowych z PostgreSQL 19,
   `json_agg`/`json_object_agg` i `ORDER BY` wewnątrz agregatu.
-- JDBC: brak `CallableStatement`, `ParameterMetaData`, `getBlob`/`getClob` (są `getBytes`/`getString`), wyników
+- JDBC: brak `CallableStatement`, `getBlob`/`getClob` (są `getBytes`/`getString`), wyników
   przewijanych i modyfikowalnych, sekwencji `{fn ...}`. Bazy w pamięci z `keepAlive=true`
   nie da się usunąć przed końcem procesu (brak odpowiednika `SHUTDOWN` z H2).
 - `Statement.cancel` i `setQueryTimeout` działają (0.6.0, też po sieci), ale nie przerywają samego sortowania w pamięci (instrukcja kończy się

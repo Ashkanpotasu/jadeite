@@ -112,8 +112,8 @@ pub fn derived(visible: &str, names: &[Name], columns: Vec<ColumnInfo>, pos: usi
 /// Nadaje typ kolumnie, która jest literałem bez typu.
 fn retype(plan: &mut SelectPlan, i: usize, ty: DataType) -> Result<()> {
     plan.untyped.retain(|u| *u != i);
-    if let Bound::Const(v) = &plan.items[i] {
-        plan.items[i] = coerce((Bound::Const(v.clone()), Ty::Unknown), ty)?.0;
+    if let e @ (Bound::Const(_) | Bound::Param(_)) = &plan.items[i] {
+        plan.items[i] = coerce((e.clone(), Ty::Unknown), ty)?.0;
     } else if let Some(Node { kind: NodeKind::Set(s), .. }) = &mut plan.from {
         for (input, _) in &mut Arc::make_mut(s).inputs {
             retype(Arc::make_mut(input), i, ty)?;

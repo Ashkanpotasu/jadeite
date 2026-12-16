@@ -62,7 +62,7 @@ supported); Jadeite never silently does something different.
 
 ## JDBC
 
-- **Not yet supported:** `CallableStatement`, `ParameterMetaData`, `getBlob` / `getClob` (`getBytes` and
+- **Not yet supported:** `CallableStatement`, `getBlob` / `getClob` (`getBytes` and
   `getString` work), scrollable and updatable result sets.
 - **`Statement.cancel` and `setQueryTimeout`** (0.6.0) do not interrupt an in-memory sort (the statement stops right after it),
   a backup or a checkpoint.

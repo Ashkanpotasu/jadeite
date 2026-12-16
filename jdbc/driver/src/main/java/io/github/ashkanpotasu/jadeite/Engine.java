@@ -11,7 +11,7 @@ import java.util.List;
  */
 interface Engine {
     /** Wersja protokołu – musi być równa {@code PROTOCOL} w {@code ffi/src/lib.rs} (FFM i TCP). */
-    int PROTOCOL = 15;
+    int PROTOCOL = 16;
 
     /** Flaga {@link #execute}: zapytanie {@code DatabaseMetaData} (widoki zmaterializowane w {@code information_schema}). */
     int CATALOG = 1;
@@ -21,7 +21,7 @@ interface Engine {
 
     // Rodzaje komunikatów TCP (klient → serwer); odpowiedź ma postać bufora biblioteki natywnej: [status][treść].
     int HANDSHAKE = 0, OPEN = 1, CLOSE = 2, EXECUTE = 3, FETCH = 4, CURSOR_CLOSE = 5, COMMIT = 6, ROLLBACK = 7,
-            SET = 8, BACKUP = 9, CHANGE_PASSWORD = 10, CHECKPOINT = 11, LAST_COMMIT = 12, INDEXES = 13, PING = 14, CANCEL = 15;
+            SET = 8, BACKUP = 9, CHANGE_PASSWORD = 10, CHECKPOINT = 11, LAST_COMMIT = 12, INDEXES = 13, PING = 14, CANCEL = 15, DESCRIBE = 16;
 
     /** Długość klucza anulowania, który serwer nadaje połączeniu w odpowiedzi na {@link #HANDSHAKE}. */
     int CANCEL_KEY = 16;
@@ -41,6 +41,12 @@ interface Engine {
      * Nie czeka na jej koniec. Jedyna metoda, którą wolno wołać z innego wątku w trakcie pozostałych.
      */
     void cancel(long conn, long statement) throws SQLException;
+
+    /**
+     * Typy parametrów instrukcji bez jej wykonania ({@code name} puste). {@code params} jak w {@link #execute},
+     * {@code null} = wartości jeszcze nie ustawiono.
+     */
+    Wire.Column[] describe(long conn, String sql, byte[] params) throws SQLException;
 
     Wire.Reader fetch(long cursor, int fetch) throws SQLException;
 
@@ -80,6 +86,19 @@ interface Engine {
 
     /** Opis indeksu z {@code jd_indexes}. */
     record Index(String table, String name, boolean unique, boolean primary, String predicate, List<Part> parts) {}
+
+    /** Czyta typy z odpowiedzi {@code jd_describe}. */
+    static Wire.Column[] readTypes(Wire.Reader r) {
+        int n = r.readInt();
+        if (n < 0 || n > r.remaining()) {
+            throw new java.nio.BufferUnderflowException();
+        }
+        Wire.Column[] out = new Wire.Column[n];
+        for (int i = 0; i < n; i++) {
+            out[i] = r.readType("");
+        }
+        return out;
+    }
 
     /** Czyta indeksy z odpowiedzi {@code jd_indexes} – wspólne dla silnika lokalnego i zdalnego. */
     static List<Index> readIndexes(Wire.Reader r) {

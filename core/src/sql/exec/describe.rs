@@ -1,0 +1,171 @@
+//! Typy parametrów `$n` bez wykonania instrukcji (`PreparedStatement.getParameterMetaData` w JDBC).
+//!
+//! Parametr bez wartości przechodzi zwykłe wiązanie jak literał bez typu. Pierwsze miejsce, które nadaje mu typ z kontekstu
+//! ([`coerce`](crate::sql::expr::coerce)), zapisuje ten typ w zmiennej wątku – tak samo działa PostgreSQL. Zmiany danych mają tu
+//! własne, krótkie wiązanie na widoku tylko do odczytu: opis nie może czekać na pisarza ani niczego zapisać.
+
+use std::cell::RefCell;
+
+use super::*;
+
+thread_local! {
+    /// Typy parametrów opisywanej instrukcji; `None` poza [`parameters`].
+    static TYPES: RefCell<Option<Vec<Option<DataType>>>> = const { RefCell::new(None) };
+}
+
+/// Parametr bez wartości: w opisywanej instrukcji z typem, jeśli już go zna; poza opisem zwykły NULL.
+#[cold]
+pub(in crate::sql) fn unset(i: usize) -> (Bound, Ty) {
+    TYPES.with_borrow(|t| match t {
+        Some(types) => (Bound::Param(i), types[i].map_or(Ty::Unknown, Ty::Is)),
+        None => (Bound::Const(Value::Null), Ty::Unknown),
+    })
+}
+
+/// Kontekst nadał parametrowi typ. Liczy się pierwszy.
+pub(in crate::sql) fn infer(i: usize, ty: DataType) {
+    TYPES.with_borrow_mut(|t| {
+        if let Some(types) = t {
+            types[i].get_or_insert(ty);
+        }
+    });
+}
+
+/// Typ każdego parametru: wartości podanej w `env.params`, a dla NULL-a – z miejsca w instrukcji (bez kontekstu: tekst).
+pub(in crate::sql) fn parameters<P: PageRead>(p: &mut P, env: Env, stmt: &Statement) -> Result<Vec<DataType>> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TYPES.set(None);
+        }
+    }
+    TYPES.set(Some(env.params.iter().map(Value::data_type).collect()));
+    let _reset = Reset;
+    statement(p, env, stmt)?;
+    let types = TYPES.take().unwrap_or_default();
+    Ok(types.into_iter().map(|t| t.unwrap_or(DataType::Text)).collect())
+}
+
+/// Wiąże instrukcję; zwraca kolumny RETURNING (czyta je dalsza część `WITH`).
+fn statement<P: PageRead>(p: &mut P, env: Env, stmt: &Statement) -> Result<Vec<ColumnInfo>> {
+    match stmt {
+        Statement::Select(s) | Statement::Explain(s) => select(p, env, s),
+        Statement::Insert(i) => insert(p, env, i),
+        Statement::Update(u) => change(p, env, &u.table, view::Op::Update, u.from.as_ref(), &u.set, u.filter.as_ref(), &u.returning),
+        Statement::Delete { table, using, filter, returning } => {
+            change(p, env, table, view::Op::Delete, using.as_ref(), &[], filter.as_ref(), returning)
+        }
+        Statement::Merge(m) => merge(p, env, m),
+        _ => Ok(Vec::new()), // pozostałe instrukcje nie mają wyrażeń, w których parametr dostałby typ
+    }
+}
+
+fn select<P: PageRead>(p: &mut P, env: Env, s: &Select) -> Result<Vec<ColumnInfo>> {
+    let mut dml_ctes = plan::DmlCtes::default();
+    for c in &s.with {
+        let Some(dml) = &c.dml else { continue };
+        let columns = statement(p, env, dml)?;
+        if !columns.is_empty() {
+            let table = crate::sql::sets::derived(&c.name.text, &c.columns, columns, c.name.pos)?;
+            dml_ctes.insert(c.name.text.clone(), plan::DmlCte { table, rows: Arc::default() });
+        }
+    }
+    let (session, _points) = Session::new(p, &env.shared.objects, env.private, true).with_points();
+    let cx = Context { dml_ctes: Some(&dml_ctes), ..env.context(&session) };
+    Ok(plan::select(cx, s, &[])?.1)
+}
+
+/// Wiersz wartości INSERT: każda przyjmuje typ swojej kolumny.
+fn values(b: &Binder, shape: &Table, targets: &[usize], row: &[Option<Expr>]) -> Result<()> {
+    if row.len() > targets.len() {
+        return Err(sql_err("42601", "INSERT has more expressions than target columns"));
+    }
+    for (e, &c) in row.iter().zip(targets) {
+        if let Some(e) = e {
+            b.assign(e, &shape.columns[c].name, shape.columns[c].ty)?;
+        }
+    }
+    Ok(())
+}
+
+fn insert<P: PageRead>(p: &mut P, env: Env, ins: &Insert) -> Result<Vec<ColumnInfo>> {
+    let relation = env.relation(p, &ins.table.name)?;
+    let session = Session::new(p, &env.shared.objects, env.private, true);
+    let b = Binder::plain(env.params, env.now, Some(&session));
+    let target = Target::new(relation, &b, view::Op::Insert)?;
+    let shape = target.shape();
+    let targets = insert_targets(shape, ins.columns.as_deref())?;
+    if let Some(s) = &ins.select {
+        let types: Vec<DataType> = targets.iter().map(|&c| shape.columns[c].ty).collect();
+        plan::select(env.context(&session), s, &types)?;
+    }
+    ins.rows.iter().try_for_each(|row| values(&b, shape, &targets, row))?;
+    if let Some(oc) = &ins.on_conflict {
+        bind_conflict(&b, &target, visible(&ins.table), oc)?;
+    }
+    Ok(Returning::new(&b, &target, visible(&ins.table), &ins.returning)?.columns)
+}
+
+/// UPDATE i DELETE.
+#[allow(clippy::too_many_arguments)]
+fn change<P: PageRead>(
+    p: &mut P,
+    env: Env,
+    table: &TableRef,
+    op: view::Op,
+    from: Option<&From>,
+    set: &[Assignment],
+    filter: Option<&Expr>,
+    returning: &[SelectItem],
+) -> Result<Vec<ColumnInfo>> {
+    let relation = env.relation(p, &table.name)?;
+    let session = Session::new(p, &env.shared.objects, env.private, true);
+    let plain = Binder::plain(env.params, env.now, Some(&session));
+    let target = Target::new(relation, &plain, op)?;
+    let from = from.map(|f| from_side(env, &session, f, visible(table))).transpose()?;
+    let (tables, merged) = match &from {
+        Some(f) => combined(&target, visible(table), f, target.shape().columns.len()),
+        None => (scope(visible(table), target.shape()).to_vec(), Vec::new()),
+    };
+    let b = Binder { tables: &tables, merged: &merged, ..plain };
+    bind_merge_set(&b, &plain, &target, set, &|_| {})?;
+    filter.map(|f| b.boolean(f, "WHERE")).transpose()?;
+    Ok(bind_items(&b, returning, &[])?.1)
+}
+
+fn merge<P: PageRead>(p: &mut P, env: Env, m: &Merge) -> Result<Vec<ColumnInfo>> {
+    let relation = env.relation(p, &m.table.name)?;
+    let session = Session::new(p, &env.shared.objects, env.private, true);
+    let plain = Binder::plain(env.params, env.now, Some(&session));
+    let target = Target::new(relation, &plain, view::Op::Update)?;
+    let shape = target.shape();
+    let width = shape.columns.len();
+    let vis = visible(&m.table);
+    let from = from_side(env, &session, &m.source, vis)?;
+    let (tables, merged) = combined(&target, vis, &from, width);
+    let both = Binder { tables: &tables, merged: &merged, ..plain };
+    // zakres samego źródła (kolumny od 0) i samego celu, jak przy wykonaniu
+    let source_tables: Vec<ScopeTable> = tables[1..].iter().map(|t| ScopeTable { offset: t.offset - width, ..*t }).collect();
+    let source = Binder { tables: &source_tables, merged: &from.merged, ..plain };
+    let target_only = Binder { tables: &tables[..1], ..plain };
+    both.boolean(&m.on, "ON")?;
+    for c in &m.clauses {
+        let b = match c.kind {
+            MergeWhen::Matched => &both,
+            MergeWhen::NotMatchedBySource => &target_only,
+            MergeWhen::NotMatchedByTarget => &source,
+        };
+        c.condition.as_ref().map(|e| b.boolean(e, "WHEN")).transpose()?;
+        match &c.action {
+            MergeAction::DoNothing | MergeAction::Delete => {}
+            MergeAction::Update(set) => {
+                bind_merge_set(b, &plain, &target, set, &|_| {})?;
+            }
+            MergeAction::Insert { columns, values: row, .. } => {
+                values(b, shape, &insert_targets(shape, columns.as_deref())?, row.as_deref().unwrap_or(&[]))?;
+            }
+        }
+    }
+    let source_width: usize = from.leaves.iter().map(|l| l.table.columns.len()).sum();
+    Ok(bind_items(&Binder { merge_action: Some(width + source_width), ..both }, &m.returning, &[])?.1)
+}

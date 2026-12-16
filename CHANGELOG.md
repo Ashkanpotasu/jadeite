@@ -80,6 +80,10 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
       not the time the application spends between rows. In a batch it applies to each statement; `cancel()` stops the whole batch.
     - `cancel()` also stops a statement whose result has not been read to the end. Over TCP it uses a short separate connection,
       which the server accepts even at its connection limit.
+- **JDBC: `PreparedStatement.getParameterMetaData()`**, embedded and over TCP. Parameter types are derived from the statement without
+  running it, following PostgreSQL's rules (`INSERT` and `UPDATE` values take the column type, comparisons the type of the other side). A
+  parameter that already has a value reports the type of that value; one without any context is `text`. Describing a statement never
+  waits for a writing transaction.
 
 ### Changed
 
@@ -88,7 +92,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 - `CREATE INDEX` on an expression that depends on the session time zone, such as `(ts::date)` on a `timestamptz` column, now gives `42P17`, as in
   PostgreSQL. Use `((ts AT TIME ZONE 'UTC')::date)`. Existing indexes of this kind keep working, but only sessions in UTC use them.
-- The Rust↔Java protocol is version 15. In server mode, upgrade the client and the server together.
+- The Rust↔Java protocol is version 16. In server mode, upgrade the client and the server together.
 
 ### Fixed
 

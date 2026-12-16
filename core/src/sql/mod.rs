@@ -334,6 +334,15 @@ impl Shared {
         rows.map_err(|e| e.with_char_position(sql))
     }
 
+    /// Typy parametrów instrukcji – patrz [`exec::parameters`]. `private`: transakcja zmieniła schemat.
+    pub fn parameter_types<P: PageRead>(&self, p: &mut P, private: bool, sql: &str, params: &[Value], settings: &Settings) -> Result<Vec<DataType>> {
+        let prepared = self.prepare(sql, params)?;
+        let clock = OnceCell::new();
+        let _zone = zone::enter(&settings.zone);
+        let env = exec::Env { shared: self, params, now: &clock, private, settings };
+        exec::parameters(p, env, &prepared.0.stmt).map_err(|e| e.with_char_position(sql))
+    }
+
     /// Dowolna instrukcja w transakcji piszącej, rozpoczętej w chwili `started`
     /// (`None` = teraz). Zwraca liczbę
     /// zmienionych wierszy i wiersze (RETURNING, SELECT).

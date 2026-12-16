@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use jadeite::{
-    ColumnInfo, Db, Error, IndexInfo, Options, ReadTransaction, Row, RowLock, Rows, RowsZone, SavepointCommand, SessionHandle, SettingsMark,
+    ColumnInfo, DataType, Db, Error, IndexInfo, Options, ReadTransaction, Row, RowLock, Rows, RowsZone, SavepointCommand, SessionHandle, SettingsMark,
     StatementInfo, SyncMode, Transaction, Value,
 };
 use self_cell::self_cell;
@@ -145,10 +145,6 @@ impl Conn {
             savepoints: Vec::new(),
             next_savepoint: 0,
         }
-    }
-
-    pub fn db(&self) -> &Db {
-        &self.db
     }
 
     /// Baza dla długich operacji (kopia zapasowa) wykonywanych bez blokady połączenia.
@@ -336,6 +332,24 @@ impl Conn {
             r.with_dependent(|_, r| r.indexes())
         } else {
             self.db.indexes()
+        };
+        if result.is_err() {
+            self.on_error();
+        }
+        result
+    }
+
+    /// Typy parametrów instrukcji, której nie wykonujemy. Nigdy nie bierze pisarza; błąd działa jak błąd wykonania.
+    pub fn parameter_types(&mut self, sql: &str, params: &[Value]) -> Result<Vec<DataType>, Error> {
+        if self.failed {
+            return Err(aborted());
+        }
+        let result = if let Some(w) = &mut self.writer {
+            w.with_dependent_mut(|_, tx| tx.as_mut().ok_or(Error::TransactionAborted)?.parameter_types(sql, params))
+        } else if let Some(r) = &self.reader {
+            r.with_dependent(|_, r| r.parameter_types(sql, params))
+        } else {
+            self.db.attach(&self.session).read().parameter_types(sql, params)
         };
         if result.is_err() {
             self.on_error();

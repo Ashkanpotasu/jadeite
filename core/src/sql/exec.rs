@@ -1,5 +1,7 @@
 //! Wykonywanie instrukcji SQL na widoku stron (snapshot czytelnika albo transakcja pisarza).
 
+mod describe;
+
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -25,6 +27,8 @@ use super::zone::{self, RowsZone, SessionZone};
 use crate::btree::{BTree, MAX_KEY_SIZE, Root, Source};
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::{PageRead, WriteView};
+
+pub(super) use describe::{infer, parameters, unset};
 
 // ---------------------------------------------------------------- wynik zapytania
 
@@ -693,6 +697,20 @@ fn target_column(t: &Table, n: &Name) -> Result<usize> {
     })
 }
 
+/// Kolumny, do których wstawia INSERT (bez listy – wszystkie).
+fn insert_targets(shape: &Table, names: Option<&[Name]>) -> Result<Vec<usize>> {
+    let Some(names) = names else { return Ok((0..shape.columns.len()).collect()) };
+    let mut out = Vec::with_capacity(names.len());
+    for n in names {
+        let c = target_column(shape, n)?;
+        if out.contains(&c) {
+            return Err(sql_err_at("42701", format!("column \"{}\" specified more than once", n.text), n.pos));
+        }
+        out.push(c);
+    }
+    Ok(out)
+}
+
 /// Wartość domyślna kolumny: z jej sekwencji, z DEFAULT albo NULL.
 pub(super) fn default_expr(b: &Binder, t: &Table, c: usize) -> Result<Bound> {
     let col = &t.columns[c];
@@ -989,20 +1007,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     let target = Target::new(relation, &b, view::Op::Insert)?;
     let t = target.table.clone();
     let shape = target.shape();
-    let mut targets: Vec<usize> = match &ins.columns {
-        None => (0..shape.columns.len()).collect(),
-        Some(names) => {
-            let mut out = Vec::with_capacity(names.len());
-            for n in names {
-                let c = target_column(shape, n)?;
-                if out.contains(&c) {
-                    return Err(sql_err_at("42701", format!("column \"{}\" specified more than once", n.text), n.pos));
-                }
-                out.push(c);
-            }
-            out
-        }
-    };
+    let mut targets = insert_targets(shape, ins.columns.as_deref())?;
     let query = match &ins.select {
         Some(s) => {
             let types: Vec<DataType> = targets.iter().map(|&c| shape.columns[c].ty).collect();
@@ -1749,20 +1754,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
                 let action = match &cl.action {
                     MergeAction::DoNothing => BoundMergeAction::DoNothing,
                     MergeAction::Insert { columns, overriding, values } => {
-                        let mut targets: Vec<usize> = match columns {
-                            None => (0..shape.columns.len()).collect(),
-                            Some(names) => {
-                                let mut out = Vec::with_capacity(names.len());
-                                for n in names {
-                                    let c = target_column(shape, n)?;
-                                    if out.contains(&c) {
-                                        return Err(sql_err_at("42701", format!("column \"{}\" specified more than once", n.text), n.pos));
-                                    }
-                                    out.push(c);
-                                }
-                                out
-                            }
-                        };
+                        let mut targets = insert_targets(shape, columns.as_deref())?;
                         let raw_vals = values.as_deref().unwrap_or(&[]);
                         if raw_vals.len() > targets.len() {
                             return Err(sql_err("42601", "INSERT has more expressions than target columns"));

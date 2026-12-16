@@ -11,6 +11,7 @@ import static io.github.ashkanpotasu.jadeite.Engine.CURSOR_CLOSE;
 import static io.github.ashkanpotasu.jadeite.Engine.EXECUTE;
 import static io.github.ashkanpotasu.jadeite.Engine.FETCH;
 import static io.github.ashkanpotasu.jadeite.Engine.HANDSHAKE;
+import static io.github.ashkanpotasu.jadeite.Engine.DESCRIBE;
 import static io.github.ashkanpotasu.jadeite.Engine.INDEXES;
 import static io.github.ashkanpotasu.jadeite.Engine.LAST_COMMIT;
 import static io.github.ashkanpotasu.jadeite.Engine.OPEN;
@@ -724,6 +725,11 @@ public final class JadeiteServer implements AutoCloseable {
                 case CHECKPOINT -> Native.checkpoint(requireConn(r.readLong()));
                 case LAST_COMMIT -> w.u64(Native.lastCommit(requireConn(r.readLong())));
                 case INDEXES -> w.raw(Native.indexesRaw(requireConn(r.readLong())).rest());
+                case DESCRIBE -> {
+                    long c = requireConn(r.readLong());
+                    String sql = r.readString();
+                    w.raw(Native.describe(c, sql, r.readBytes()).rest());
+                }
                 case PING -> { }
                 default -> throw new IllegalStateException("unknown message type " + type);
             }

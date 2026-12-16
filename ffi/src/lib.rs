@@ -22,7 +22,7 @@ use conn::{Conn, Cursor, Isolation, Outcome, Settings};
 use wire::{In, Out, sql_error};
 
 /// Wersja protokołu między tą biblioteką a `Native.java`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 15;
+pub const PROTOCOL: u32 = 16;
 
 /// Flaga `jd_execute`: zapytanie o metadane (protokół 10).
 const CATALOG: u32 = 1;
@@ -384,18 +384,28 @@ pub unsafe extern "C" fn jd_cursor_close(cursor: u64, out_len: *mut usize) -> *m
     })
 }
 
-/// Liczba parametrów `$n` instrukcji: `[n u32]`.
+/// Typy parametrów `$n` bez wykonania instrukcji: `[n u32][typy]`. `params` jak w [`jd_execute`], NULL = wartości jeszcze nie podano
+/// (typ wynika z miejsca w instrukcji).
 ///
 /// # Safety
 /// Wskaźniki z długościami opisują bufory ważne przez czas wywołania; `out_len` wskazuje `size_t`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jd_describe(conn: u64, sql: *const u8, sql_len: usize, out_len: *mut usize) -> *mut u8 {
+pub unsafe extern "C" fn jd_describe(
+    conn: u64,
+    sql: *const u8,
+    sql_len: usize,
+    params: *const u8,
+    params_len: usize,
+    out_len: *mut usize,
+) -> *mut u8 {
     reply(out_len, |out| {
         // SAFETY: jak w opisie funkcji
         let sql = unsafe { text(sql, sql_len)? };
+        let params = In::new(unsafe { bytes(params, params_len) }).values()?;
         let c = self::conn(conn)?;
-        let info = lock(&c).db().describe(sql)?;
-        out.u32(info.params as u32);
+        let types = lock(&c).parameter_types(sql, &params)?;
+        out.u32(types.len() as u32);
+        types.iter().for_each(|t| out.data_type(*t));
         Ok(())
     })
 }
@@ -622,6 +632,24 @@ pub unsafe extern "C" fn jd_indexes(conn: u64, out_len: *mut usize) -> *mut u8 {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn describe_returns_parameter_types() {
+        let c = open(Path::new("mem:"), &[]).unwrap();
+        execute(c, "CREATE TABLE t (id BIGINT PRIMARY KEY, a INT)", NO_PARAMS, 10).unwrap();
+        let describe = |sql: &str, params: &[u8]| {
+            call(|len| unsafe { jd_describe(c, sql.as_ptr(), sql.len(), params.as_ptr(), params.len(), len) })
+        };
+        let mut two = Out::default();
+        two.u32(2);
+        two.value(&jadeite::Value::Null);
+        two.value(&jadeite::Value::Null);
+        assert_eq!(describe("INSERT INTO t VALUES ($1, $2)", &two.0).unwrap(), [2, 0, 0, 0, 3, 2]);
+        assert_eq!(describe("INSERT INTO t VALUES ($1, $2)", NO_PARAMS), Err("08P01".into()));
+        assert_eq!(describe("SELECT * FROM missing WHERE $1 = $2", &two.0), Err("42P01".into()));
+        assert_eq!(describe("SELECT 1", &[9]), Err("08P01".into()));
+        call(|len| unsafe { jd_close(c, len) }).unwrap();
+    }
 
     /// Wywołanie przez C API jak z Javy: `Ok(treść)` albo `Err(SQLState)`.
     fn call(f: impl FnOnce(*mut usize) -> *mut u8) -> Result<Vec<u8>, String> {

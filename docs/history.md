@@ -540,3 +540,15 @@ czytający na serwerze dla każdego połączenia (koszt przy każdym zapytaniu, 
 Wsad: `cancel()` zwykle trafia między drobnymi instrukcjami, gdy w silniku nic nie trwa, więc sterownik wysyła następną z flagą `CANCELLED`.
 
 Testy: przerwanie przy kolejnych sprawdzeniach 13 rodzajów instrukcji (też z powrotem do savepointu) z porównaniem całej treści i `check_integrity`; `CancelTest` w Javie.
+
+## 18o: `ParameterMetaData` (16 grudnia 2026)
+
+`getParameterMetaData()` musi podać typy `?`, zanim aplikacja ustawi wartości, a rdzeń do tej pory brał typ parametru z jego wartości. Rozwiązanie korzysta z
+tego, że literał bez typu (`'...'`) i tak dostaje typ z kontekstu: parametr bez wartości idzie tą samą drogą, a pierwsze nadanie typu jest zapamiętywane.
+Tak samo działa PostgreSQL.
+
+Zmiany danych wiążą się w osobnym, krótkim kodzie na widoku tylko do odczytu. Odrzucone: zwykłe wykonanie z przerwaniem po wiązaniu – wymagałoby pisarza, więc samo
+pytanie o typy czekałoby na cudzą transakcję. Wartości już ustawione podają swój typ, jak w pgjdbc.
+
+Test: 1172 wyrażenia z testów zgodności z PostgreSQL z literałami zamienionymi na parametry – wartość wykrytego typu daje ten sam wynik co literał. Typów nie
+porównano wprost z `pg_prepared_statements`. Przy okazji nieużywane `jd_describe` (liczba parametrów) zwraca teraz typy (protokół 16).

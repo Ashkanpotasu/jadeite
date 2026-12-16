@@ -767,6 +767,7 @@ pub fn row_count(b: &Binder, e: Option<&Expr>, what: &str) -> Result<Option<Boun
     let (e, t) = match n {
         (Bound::Const(Value::Null), _) => return Ok(None),
         (Bound::Const(Value::Text(s)), expr::Ty::Unknown) => return Ok(Some(Bound::Const(parse_text(&s, DataType::BigInt)?))),
+        n @ (Bound::Param(_), expr::Ty::Unknown) => expr::output(coerce(n, DataType::BigInt)?)?,
         n => expr::output(n)?,
     };
     if !t.is_number() {

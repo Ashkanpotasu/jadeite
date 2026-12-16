@@ -30,6 +30,11 @@ final class LocalEngine implements Engine {
     }
 
     @Override
+    public Wire.Column[] describe(long conn, String sql, byte[] params) throws SQLException {
+        return Engine.readTypes(Native.describe(conn, sql, params));
+    }
+
+    @Override
     public Wire.Reader fetch(long cursor, int fetch) throws SQLException {
         return Native.fetch(cursor, fetch);
     }

@@ -468,6 +468,14 @@ impl ReadTransaction<'_> {
         sql::indexes(&mut self.snap.view())
     }
 
+    /// Typy parametrów `$n` instrukcji bez jej wykonania (sterownik JDBC). Typ daje wartość z `params`, a dla NULL-a – miejsce
+    /// w instrukcji; parametr bez kontekstu to tekst.
+    #[doc(hidden)]
+    pub fn parameter_types(&self, sql: &str, params: &[Value]) -> Result<Vec<DataType>> {
+        let settings = self.session.as_ref().map(SessionHandle::current).unwrap_or_default();
+        self.db.sql.parameter_types(&mut self.snap.view(), false, sql, params, &settings)
+    }
+
     /// SELECT na tym snapshocie – patrz [`Db::query`]. Także `SHOW`; `SET` wykonuje sesja
     /// ([`Session::execute`]).
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Rows<'_>> {
@@ -719,6 +727,16 @@ impl<'db> Transaction<'db> {
     /// Błąd odczytu przerywa transakcję, jak w [`execute`](Transaction::execute).
     pub fn indexes(&mut self) -> Result<Vec<IndexInfo>> {
         self.sql(|view, _| sql::indexes(view))
+    }
+
+    /// Jak [`ReadTransaction::parameter_types`], ze zmianami schematu tej transakcji. Błąd ją przerywa, jak każdy błąd SQL.
+    #[doc(hidden)]
+    pub fn parameter_types(&mut self, sql: &str, params: &[Value]) -> Result<Vec<DataType>> {
+        let db = self.db;
+        self.sql(|view, scope| {
+            let private = view.schema_changed();
+            db.sql.parameter_types(view, private, sql, params, &scope.current())
+        })
     }
 
     fn sql<T>(&mut self, op: impl FnOnce(&mut WriteView<'_>, &mut Scope) -> Result<T>) -> Result<T> {

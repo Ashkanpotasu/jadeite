@@ -360,7 +360,7 @@ final class Wire {
             return readType(readString());
         }
 
-        private Column readType(String name) {
+        Column readType(String name) {
             int kind = readByte();
             return switch (kind) {
                 case VARCHAR, CHAR, VECTOR, HALFVEC, SPARSEVEC, BIT, VARBIT -> new Column(name, kind, b.getInt(), -1, -1);
