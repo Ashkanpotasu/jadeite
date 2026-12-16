@@ -1,5 +1,0 @@
-# Świadome różnice wobec PostgreSQL: wyrażenie<TAB>wynik w Jadeite. Każda z powodem.
-
-# Przesunięcie MSK (i 49 innych skrótów) zależy od daty; PostgreSQL bierze je z pełnej bazy stref, której Jadeite nie ma.
-timestamptz '2024-07-01 12:00:00 MSK'	ERROR 0A000
-to_timestamp('2024-07-01 12:00 MSK', 'YYYY-MM-DD HH24:MI TZ')	ERROR 0A000

@@ -2396,7 +2396,7 @@ impl<'a> Parser<'a> {
                 "between" | "in" | "like" | "ilike" | "similar" => bp::RANGE,
                 "not" if ["between", "in", "like", "ilike", "similar"].iter().any(|k| self.is_kw_at(1, k)) => bp::RANGE,
                 "collate" => bp::NEG,
-                "at" if self.is_kw_at(1, "time") => bp::NEG,
+                "at" if self.is_kw_at(1, "time") || self.is_kw_at(1, "local") => bp::NEG,
                 _ => return None,
             },
             _ => return None,
@@ -2480,6 +2480,19 @@ impl<'a> Parser<'a> {
             }
             bp::IS => self.is_test(left, lh),
             bp::RANGE => self.range_test(left, lh),
+            bp::NEG if self.is_kw("at") => {
+                // `x AT TIME ZONE strefa` = timezone(strefa, x), `x AT LOCAL` = timezone(x)
+                self.advance();
+                let (args, height) = if self.eat_kw("local") {
+                    (vec![left], lh)
+                } else {
+                    self.expect_kw("time")?;
+                    self.expect_kw("zone")?;
+                    let (zone, h) = self.expr_bp(power)?;
+                    (vec![zone, left], lh.max(h))
+                };
+                Ok((Expr::Call { name: "timezone".into(), args, star: false, distinct: false, variadic: false, pos }, height + 1))
+            }
             _ => {
                 let op = match self.peek() {
                     Tok::Op("=") => BinOp::Eq,
@@ -2717,7 +2730,7 @@ impl<'a> Parser<'a> {
         let start = self.i;
         let first = self.name()?;
         // DATE '2024-01-31', TIMESTAMP WITH TIME ZONE '...'
-        let zone = self.is_kw_at(2, "zone") && matches!(self.peek_at(3), Tok::String(_));
+        let zone = (self.is_kw("with") || self.is_kw("without")) && self.is_kw_at(2, "zone") && matches!(self.peek_at(3), Tok::String(_));
         if zone || matches!(self.peek(), Tok::String(_)) {
             self.i = start;
             let to = self.type_name()?;

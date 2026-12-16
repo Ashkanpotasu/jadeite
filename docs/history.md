@@ -478,3 +478,13 @@ Pętla CI domknięta 15 grudnia 2026: `to_timestamp.expected` (133 wyrażenia) z
 `datetime::zone_abbreviation`: 145 skrótów o stałym przesunięciu z domyślnej listy PostgreSQL 19, w literałach `timestamptz` i w `to_timestamp`
 (`TZ`). 50 skrótów zależnych od daty (`MSK`...) i pełne nazwy wymagają bazy stref (IANA) – to osobna decyzja, bo oznacza nową zależność
 i aktualizacje danych. Sondy: `data/postgres/time_zones.sql`.
+Pętla CI domknięta 16 grudnia 2026: `time_zones.expected` (165 wyrażeń) zgodny od pierwszego razu.
+
+## 18k: pełne strefy czasowe (16 grudnia 2026)
+
+`AT TIME ZONE`, `AT LOCAL`, `timezone()`, nazwy IANA i zapis POSIX, 50 skrótów zależnych od daty, strefa w literałach `timestamptz`, w `date_trunc`
+i `generate_series`, nowe `date_add`/`date_subtract`. Nowa zależność `jiff-tzdb` (same dane, 207 KB, bez własnych zależności, MIT); czytanie
+TZif i reguł POSIX jest nasze (`sql/zone.rs`), bo pełne `jiff` albo `chrono-tz` dokładałoby drugi kalendarz obok `datetime.rs`.
+Sprawdzenie: 169 180 przeliczeń w 553 strefach zgodnych z modułem `zoneinfo` Pythona (ta sama wersja danych 2026f), także gęsto wokół zmian czasu.
+Test SQL znalazł błąd, którego sondy bez kolumn nie widziały: `kolumna AT TIME ZONE '...'` była brana za literał `timestamp with time zone '...'`.
+Szybkość: ~0,1 µs na przeliczenie. Sondy: `data/postgres/at_time_zone.sql`.

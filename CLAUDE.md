@@ -19,10 +19,10 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (15 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18j (skróty stref czasowych). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
-i `0.6.0` (crate-y). Następny krok: metody datetime w `jsonpath` (sekcja „Wersja 0.6.0”).
-**Do domknięcia po 18j:** `core/tests/data/postgres/time_zones.sql` nie ma jeszcze `time_zones.expected` – po wypchnięciu zadanie CI `postgres` będzie
-czerwone, a właściciel pobiera artefakt `postgres-expected` do **pustego** katalogu (`gh run download` nie nadpisuje plików) i kopiuje nowy plik.
+Stan (16 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18k (pełne strefy czasowe). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
+i `0.6.0` (crate-y). Następny krok: strefa sesji (`SET TIME ZONE`), jeśli właściciel ją zatwierdzi, potem metody datetime w `jsonpath`.
+**Do domknięcia po 18k:** `core/tests/data/postgres/at_time_zone.sql` nie ma jeszcze `at_time_zone.expected` – po wypchnięciu zadanie CI `postgres`
+będzie czerwone, a właściciel pobiera artefakt `postgres-expected` do **pustego** katalogu (`gh run download` nie nadpisuje plików) i kopiuje nowy plik.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -74,7 +74,7 @@ nowoczesnej bazy plikowej. Główne zastosowanie: **aplikacje Java**.
 | Typ obciążenia     | **OLTP** (aplikacje: dużo małych odczytów/zapisów), docelowo hybryda z naciskiem na OLTP                                                                                                                                                                                                                                                                                  |
 | Rozszerzenie pliku | `.jdt`                                                                                                                                                                                                                                                                                                                                                                    |
 | Sygnatura pliku    | `b"JADEITE\0"` (8 bajtów, offset 8 w nagłówku)                                                                                                                                                                                                                                                                                                                            |
-| Zależności         | Minimalne. Obecnie `crc32c`, `getrandom` (losowość z systemu: `gen_random_uuid()`, klucze i nonce) oraz `aes-gcm`, `argon2`, `zeroize` (szyfrowanie; kryptografii nie piszemy sami; czysty Rust, więc łatwa kompilacja na wszystkie systemy) i `lz4_flex` (kompresja LZ4, czysty Rust, tryb bezpieczny bez `unsafe`) oraz `snowball_stemmers_rs` (stemmery Snowball dla pełnego tekstu, wygenerowane oficjalnym kompilatorem Snowball, MIT; algorytmy najnowszego Snowball – 1.1.0 = Snowball 3.2.1, sprawdzone porównaniem plików `.sbl` z repozytorium Snowball; z polskim – decyzja właściciela, grudzień 2026, zamiast `rust-stemmers` ze starym Snowball bez polskiego; ciągnie `serde` i `serde_derive`, bez wyłączenia). W `ffi/`: `self_cell` (transakcja i wynik pożyczają |
+| Zależności         | Minimalne. Obecnie `crc32c`, `getrandom` (losowość z systemu: `gen_random_uuid()`, klucze i nonce) oraz `aes-gcm`, `argon2`, `zeroize` (szyfrowanie; kryptografii nie piszemy sami; czysty Rust, więc łatwa kompilacja na wszystkie systemy) i `lz4_flex` (kompresja LZ4, czysty Rust, tryb bezpieczny bez `unsafe`) oraz `snowball_stemmers_rs` (stemmery Snowball dla pełnego tekstu, wygenerowane oficjalnym kompilatorem Snowball, MIT; algorytmy najnowszego Snowball – 1.1.0 = Snowball 3.2.1, sprawdzone porównaniem plików `.sbl` z repozytorium Snowball; z polskim – decyzja właściciela, grudzień 2026, zamiast `rust-stemmers` ze starym Snowball bez polskiego; ciągnie `serde` i `serde_derive`, bez wyłączenia) i `jiff-tzdb` (0.6.0: same dane stref IANA, 207 KB, bez zależności; aktualizować przed każdym wydaniem). W `ffi/`: `self_cell` (transakcja i wynik pożyczają |
 
 `&Db`, a uchwyt dla Javy musi trzymać bazę razem z nimi – bezpieczna „samo-referencyjna” struktura bez własnego `unsafe`)
 i `zeroize` (hasło w rejestrze otwartych baz). Java: tylko JUnit w testach. Każdą nową zależność uzasadnij. **Zawsze najnowsza wersja** (sprawdź `cargo search <nazwa>`; przy dodawaniu `cargo add`, przy okazji `cargo update`). Dotyczy też Javy (faza 9). |
@@ -109,10 +109,10 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 ### Wersja 0.6.0 (kierunek zatwierdzony 15 grudnia 2026, otwarty na dopisywanie punktów)
 
 Zrobione: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WITH` ze zmianą danych, ✅ 18d `NATURAL JOIN`, ✅ 18e ramki `RANGE`/`GROUPS`,
-✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref.
+✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe.
 
 Do zrobienia, w tej kolejności:
-- **Luki SQL:** metody datetime w `jsonpath`
+- **Luki SQL:** strefa sesji (`SET TIME ZONE`; do decyzji właściciela, bo zmienia `getString` i rzutowania w JDBC), metody datetime w `jsonpath`
   (i opcjonalnie `.**{n}`).
 - **JDBC i serwer:** `Statement.setQueryTimeout` + `Statement.cancel()` (lokalnie i po TCP), `ParameterMetaData`,
   `getBlob`/`getClob`, zamykanie baz `mem:` z `keepAlive=true`.
@@ -186,7 +186,8 @@ Do zrobienia, w tej kolejności:
 | `src/session.rs`, `src/sql/settings.rs` | Sesja SQL (`Session`, `Db::session`) i jej ustawienia (`SET`/`RESET`/`SHOW`, `SessionHandle`, bloki transakcji, `Scope` transakcji) – parametry `hnsw.*` jak w pgvector |
 | `src/sql/vecfn.rs` | Wiązanie i wykonanie operatorów i funkcji wektorów i bitów (`Bound::Vec(Box<VecCall>)`): wybór wariantu jak w PostgreSQL z pgvector (`resolve`: rzutowania niejawne tylko `vector` → `halfvec` → `sparsevec`, najwięcej dokładnych trafień, remis → 42725), odległości, `+ - * \|\|`, `l2_normalize`, `subvector`, `binary_quantize`, `ARRAY[...]::vector` (`from_array`), agregaty `avg`/`sum` |
 | `src/sql/interval.rs` | `Interval` (miesiące, dni, mikrosekundy jak w PostgreSQL), `IntervalFields`: parsowanie (styl PostgreSQL, słowa, `HH:MM:SS`, ISO 8601), tekst, obcinanie do pól i precyzji, działania z datami (`add_to_timestamp`, `between`, `age`) |
-| `src/sql/datetime.rs` | Daty i czas: kalendarz, parsowanie ISO, zapis tekstowy (zawsze UTC) |
+| `src/sql/datetime.rs` | Daty i czas: kalendarz, parsowanie ISO (też ze strefą na końcu), zapis tekstowy (zawsze UTC) |
+| `src/sql/zone.rs` | Strefy czasowe (0.6.0, 18k): `Zone::find` (skrót → nazwa IANA → zapis POSIX, jak w PostgreSQL), `to_local`/`to_utc`, czytnik TZif i reguł rocznych; dane z `jiff-tzdb`; zgodność CI w `data/postgres/at_time_zone.sql` |
 | `src/sql/expr.rs` | `Binder` (nazwy i typy → `Bound`), funkcje, agregaty, `Session` (dostęp do katalogu), `Subquery`, `eval` (NULL trójwartościowy, LIKE) |
 | `src/sql/access.rs` | Wybór klucza, zakresu lub indeksu (`choose_access`), `Cursor` czytający wiersze |
 | `src/sql/plan.rs` | SELECT → `SelectPlan`: drzewo `Node` z FROM, spychanie warunków w dół, klucze złączeń, USING |
@@ -886,8 +887,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - `FOR UPDATE` blokuje całą bazę (jeden pisarz), nie wiersze: dwie transakcje blokujące różne wiersze czekają na siebie, a `SKIP LOCKED`
   czeka jak zwykłe `FOR UPDATE` (kolejka zadań na `SKIP LOCKED` działa poprawnie, ale po jednym pracowniku naraz). Blokada w podzapytaniu
   w FROM nie sprawdza reguł (DISTINCT, GROUP BY...) wewnątrz podzapytania.
-- Funkcje skalarne: strefy czasowe: tylko skróty o stałym przesunięciu (`datetime::ZONES`, lista PostgreSQL; `MSK` i inne zależne od daty → `0A000`),
-  bez pełnych nazw (`Europe/Warsaw`) i `AT TIME ZONE`; `to_date` bez roku → 22008 (PostgreSQL daje datę BC); regex backtrackuje, więc
+- Strefy czasowe: strefa sesji to zawsze UTC (`SET TIME ZONE` → `0A000`), brak typu `timetz` i `pg_timezone_names`; nowa wersja danych IANA może
+  zmienić wynik `AT TIME ZONE`, więc indeks na takim wyrażeniu trzeba wtedy utworzyć od nowa (tak samo w PostgreSQL).
+- Funkcje skalarne: `to_date` bez roku → 22008 (PostgreSQL daje datę BC); regex backtrackuje, więc
   patologiczne wzorce (`(a*)*b`) są wolne;
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
 - Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`.

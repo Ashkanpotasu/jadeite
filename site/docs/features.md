@@ -66,6 +66,8 @@ PostgreSQL functions with PostgreSQL result types and error codes:
   `concat_ws`, `initcap`, `upper`, `lower`, and more.
 - **Numbers:** `round`, `trunc`, `ceil`, `floor`, `mod`, `power`, `sqrt`, `exp`, `ln`, `log` (also exact on `numeric`, 0.6.0), `width_bucket`, operators `^`, `|/`, `||/` (0.6.0), trigonometry, `random`,
   `greatest`, `least`.
+- **Time zones** (0.6.0): `AT TIME ZONE 'Europe/Warsaw'`, zone names and abbreviations in `timestamptz` literals, and a zone argument in
+  `date_trunc`, `date_add`, `date_subtract` and `generate_series`. The IANA database is built in.
 - **Dates:** `now`, `extract`, `date_part`, `date_trunc`, `age`, `justify_*`, `make_interval`, and arithmetic as in
   PostgreSQL (`now() - interval '1 day'`). Formatting: `to_char` (datetimes, numbers and, since 0.6.0, intervals), `to_date`, `to_timestamp`
   (pattern and epoch seconds) with PostgreSQL template patterns (0.5.0).

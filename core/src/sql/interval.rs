@@ -1,7 +1,7 @@
 //! `INTERVAL` jak w PostgreSQL: miesiące, dni i mikrosekundy osobno, bo „miesiąc” i „dzień” nie mają stałej
 //! długości przy dodawaniu do dat (31 stycznia + 1 miesiąc = koniec lutego). Porównanie i klucz sprowadzają wartość
 //! do mikrosekund tak jak PostgreSQL (miesiąc = 30 dni, dzień = 24 h), więc `'1 day' = '24 hours'`, choć to różne
-//! wartości (inny tekst, inny wynik dodania do daty przy zmianie czasu – u nas strefa to zawsze UTC).
+//! wartości (inny tekst, inny wynik dodania do daty przy zmianie czasu – strefa sesji to UTC, inną podaje się w `date_add`).
 //!
 //! Tekst: wyjście w domyślnym stylu PostgreSQL (`IntervalStyle = postgres`): `1 year 2 mons 3 days 04:05:06`.
 //! Wejście: ten styl, słowa z jednostkami (`3 days`, `1.5 hours`, `2 weeks ago`), `HH:MM[:SS]`, `D HH:MM:SS`,
@@ -10,6 +10,7 @@
 use std::fmt;
 
 use super::datetime::{self, DAY};
+use super::zone::Zone;
 use crate::error::{Error, Result, sql_err};
 
 pub const HOUR: i64 = 3_600_000_000;
@@ -342,6 +343,17 @@ pub(crate) fn add_to_timestamp(ts: i64, iv: &Interval) -> Result<i64> {
     let t = i128::from(t) + i128::from(iv.days) * i128::from(DAY) + i128::from(iv.micros);
     let t = i64::try_from(t).map_err(|_| timestamp_out_of_range())?;
     datetime::check_timestamp(t)
+}
+
+/// Jak `add_to_timestamp`, ale miesiące i dni liczone na zegarze w strefie: doba ze zmianą czasu ma 23 albo 25 godzin.
+pub(crate) fn add_in_zone(ts: i64, iv: &Interval, zone: &Zone) -> Result<i64> {
+    let mut t = ts;
+    for part in [Interval::new(iv.months, 0, 0), Interval::new(0, iv.days, 0)] {
+        if part.months != 0 || part.days != 0 {
+            t = datetime::check_timestamp(zone.to_utc(add_to_timestamp(zone.to_local(t), &part)?))?;
+        }
+    }
+    add_to_timestamp(t, &Interval::new(0, 0, iv.micros))
 }
 
 pub(crate) fn days_in_month(y: i64, m: i64) -> i64 {

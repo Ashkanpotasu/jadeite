@@ -312,8 +312,7 @@ fn to_char_to_date_format() {
         assert_eq!(show(&db, &format!("SELECT {e}")), want, "{e}");
     }
     for (sql, want) in [
-        ("SELECT to_timestamp('2024-01-01 03:04 MSK', 'YYYY-MM-DD HH24:MI TZ')", "0A000"),
-        ("SELECT timestamptz '2024-01-01 03:04 MSK'", "0A000"), ("SELECT timestamptz '2024-01-01 03:04 XYZ'", "22007"),
+        ("SELECT timestamptz '2024-01-01 03:04 XYZ'", "22007"),
         ("SELECT to_timestamp('2024-01-01 03:04 XYZ', 'YYYY-MM-DD HH24:MI TZ')", "22007"),
         ("SELECT to_timestamp('2024-01-01 13:00', 'YYYY-MM-DD HH12:MI')", "22007"),
         ("SELECT to_date('2024-10-05', 'YYYY-IW-DD')", "22007"), ("SELECT to_date('44 BC', 'YYYY BC')", "22008"),
@@ -326,6 +325,46 @@ fn to_char_to_date_format() {
         ("SELECT format('%q', 1)", "22023"),
         ("SELECT to_char(123)", "42883"),
         ("SELECT to_date('2024-01-01')", "42883"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+}
+
+/// `AT TIME ZONE` i strefy w funkcjach; wartości samych wyrażeń sprawdza też `data/postgres/at_time_zone.sql`.
+#[test]
+fn time_zones() {
+    let db = TempDb::with(&[
+        "CREATE TABLE sale (id INT PRIMARY KEY, at TIMESTAMPTZ, zone TEXT, amount INT)",
+        "INSERT INTO sale VALUES (1, '2024-06-30 21:59+00', 'Europe/Warsaw', 1), (2, '2024-06-30 22:00+00', 'America/New_York', 2), \
+         (3, '2024-07-01 21:59+00', 'MSK', 4), (4, NULL, 'UTC', 8)",
+    ]);
+    // raport według polskiej doby i strefa z kolumny
+    let daily = "SELECT (at AT TIME ZONE 'Europe/Warsaw')::date AS day, sum(amount) FROM sale GROUP BY day ORDER BY day";
+    assert_eq!(show(&db, daily), "2024-06-30|1; 2024-07-01|6; NULL|8");
+    assert_eq!(show(&db, "SELECT at AT TIME ZONE zone FROM sale ORDER BY id"), "2024-06-30 23:59:00; 2024-06-30 18:00:00; 2024-07-02 00:59:00; NULL");
+    let rows = db.query("SELECT $1::timestamptz AT TIME ZONE $2", &["2024-07-01 12:00Z".into(), "Europe/Warsaw".into()]).unwrap();
+    assert_eq!(rows.columns()[0].name, "timezone");
+    assert_eq!(rows.map(|r| r.unwrap()[0].to_string()).collect::<Vec<_>>(), ["2024-07-01 14:00:00"]);
+    // wynik ze strefą podaną wprost jest niezmienny, więc wolno go indeksować; zależny od strefy sesji – nie
+    db.execute("CREATE INDEX sale_day ON sale ((at AT TIME ZONE 'Europe/Warsaw'))", &[]).unwrap();
+    let by_day = "SELECT id FROM sale WHERE at AT TIME ZONE 'Europe/Warsaw' = '2024-07-01 00:00'";
+    assert_eq!(show(&db, by_day), "2");
+    assert!(show(&db, &format!("EXPLAIN {by_day}")).contains("sale_day"));
+    db.execute("CREATE VIEW local_sale AS SELECT id, at AT TIME ZONE 'Europe/Warsaw' AS here FROM sale", &[]).unwrap();
+    assert_eq!(show(&db, "SELECT here FROM local_sale WHERE id = 2"), "2024-07-01 00:00:00");
+    // doba ze zmianą czasu ma 23 albo 25 godzin
+    let series = "SELECT d FROM generate_series('2024-03-30 00:00 Europe/Warsaw', '2024-04-01 00:00 Europe/Warsaw', '1 day', 'Europe/Warsaw') d";
+    assert_eq!(show(&db, series), "2024-03-29 23:00:00+00; 2024-03-30 23:00:00+00; 2024-03-31 22:00:00+00");
+    for (sql, want) in [
+        ("SELECT at AT TIME ZONE 'Europe/Nowhere' FROM sale", "22023"),
+        ("SELECT time '12:00' AT TIME ZONE 'UTC'", "0A000"),
+        ("SELECT time '12:00' AT LOCAL", "0A000"),
+        ("SELECT 1 AT TIME ZONE 'UTC'", "42883"),
+        ("SELECT at AT TIME ZONE FROM sale", "42601"),
+        ("CREATE INDEX i ON sale ((date_trunc('day', at, 'Europe/Warsaw')))", "42P17"),
+        ("SELECT * FROM generate_series(1, 2, 1, 'UTC')", "42883"),
+        ("SELECT timestamptz '294246-12-31 23:00+00' AT TIME ZONE 'Asia/Tokyo'", "22008"),
+        ("SELECT timestamp '0001-01-01 00:00' AT TIME ZONE 'Asia/Tokyo'", "22008"),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");
     }

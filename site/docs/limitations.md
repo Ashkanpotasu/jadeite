@@ -28,9 +28,9 @@ supported); Jadeite never silently does something different.
   time, it would not let other writers in anyway). `REFRESH` holds the new rows in memory before writing them. Liquibase `dropAll` does not drop
   materialized views (it does not with PostgreSQL either), unless they read a table that it drops.
 - **Set-returning functions** work only in `FROM`, not in the select list.
-- **Time:** the session time zone is always UTC and dates use ISO format only. Time zone abbreviations with a fixed offset
-  (`EST`, `CET`, ...) are accepted on input (0.6.0); those whose offset depends on the date (`MSK`, ...) give `0A000`. Full names
-  (`Europe/Warsaw`) and `AT TIME ZONE` are not supported.
+- **Time:** the session time zone is always UTC (`SET TIME ZONE` is not supported) and dates use ISO format only. Use `AT TIME ZONE` (0.6.0) for
+  other zones. There is no `time with time zone` type and no `pg_timezone_names` view. Time zone rules are part of the library: if a new
+  version changes the rules of a zone, recreate indexes on `AT TIME ZONE` expressions that use it.
 - **Special values:** `interval` has no infinity, and `numeric` has no `NaN` or infinity.
 - **`SET`** supports only the `hnsw.*` parameters.
 - **Size limits:** a primary key or index key is at most 512 bytes; a value is at most 1 GiB and is held in memory

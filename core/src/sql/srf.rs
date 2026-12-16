@@ -13,6 +13,7 @@ use super::expr::{Binder, Bound, Subqueries, Ty, Typed, coerce, eval, output};
 use super::json::{self, Json, Jsonb, Kind, PNode, Spanned};
 use super::numeric::Numeric;
 use super::types::{DataType, Value};
+use super::zone::Zone;
 use crate::error::{Result, sql_err, sql_err_at, no_match};
 
 pub fn is_srf(name: &str) -> bool {
@@ -163,9 +164,13 @@ fn missing(name: &str, args: &[Typed]) -> crate::error::Error {
     no_match(format!("function {name}({}) does not exist", types.join(", ")))
 }
 
-/// `generate_series(start, stop [, step])` dla liczb całkowitych i `numeric`.
+/// `generate_series(start, stop [, step [, strefa]])` dla liczb całkowitych, `numeric` i chwil.
 fn series(b: &Binder, name: &str, args: &[Expr]) -> Result<(Vec<Bound>, DataType)> {
     let bound = bind_all(b, args)?;
+    // czwarty argument (strefa) jest tylko w wariancie `timestamptz`
+    if bound.len() == 4 {
+        return series_in_zone(name, bound);
+    }
     if !(2..=3).contains(&bound.len()) {
         return Err(missing(name, &bound));
     }
@@ -208,6 +213,22 @@ fn series(b: &Binder, name: &str, args: &[Expr]) -> Result<(Vec<Bound>, DataType
     for a in bound {
         let (e, t) = output(coerce(a, ty)?)?;
         out.push(if t == ty { e } else { Bound::Cast { expr: Box::new(e), to: ty, explicit: false } });
+    }
+    Ok((out, ty))
+}
+
+/// `generate_series(timestamptz, timestamptz, interval, strefa)`.
+fn series_in_zone(name: &str, bound: Vec<Typed>) -> Result<(Vec<Bound>, DataType)> {
+    let ty = DataType::Timestamptz(6);
+    let no_match = missing(name, &bound);
+    let mut out = Vec::with_capacity(4);
+    for (a, to) in bound.into_iter().zip([ty, ty, DataType::Interval(IntervalFields::All, None), DataType::Text]) {
+        let (e, t) = output(coerce(a, to)?)?;
+        let fits = if to == ty { t.is_moment() } else if to == DataType::Text { t.is_string() } else { matches!(t, DataType::Interval(..)) };
+        if !fits {
+            return Err(no_match);
+        }
+        out.push(if to == ty && t != ty { Bound::Cast { expr: Box::new(e), to: ty, explicit: false } } else { e });
     }
     Ok((out, ty))
 }
@@ -272,7 +293,7 @@ enum Rows {
     Ints { cur: i64, stop: i64, step: i64, big: bool },
     Numeric { cur: Numeric, stop: Numeric, step: Numeric },
     /// Kolejne chwile co interwał (następna liczona od razu, jak w PostgreSQL – poza zakresem dat to błąd).
-    Moments { cur: i64, stop: i64, step: Interval, tz: bool },
+    Moments { cur: i64, stop: i64, step: Interval, tz: bool, zone: Option<Zone> },
     Jsonb { doc: Jsonb, i: usize },
     Json { text: Json, items: Vec<(Option<String>, Spanned)>, i: usize },
     Unnest { arrays: Vec<Vec<Value>>, i: usize, len: usize },
@@ -364,7 +385,8 @@ impl Scan {
                         if step.span() == 0 {
                             return Err(zero());
                         }
-                        Rows::Moments { cur: m(0), stop: m(1), step, tz: matches!(ty, DataType::Timestamptz(_)) }
+                        let zone = args.get(3).and_then(Value::as_str).map(Zone::find_rules).transpose()?;
+                        Rows::Moments { cur: m(0), stop: m(1), step, tz: matches!(ty, DataType::Timestamptz(_)), zone }
                     }
                     DataType::Numeric(_) => {
                         let mut n = args.into_iter().map(|v| match v {
@@ -467,12 +489,15 @@ impl Rows {
                 let next = cur.add(step)?;
                 vec![Value::Numeric(std::mem::replace(cur, next))]
             }
-            Rows::Moments { cur, stop, step, tz } => {
+            Rows::Moments { cur, stop, step, tz, zone } => {
                 let t = *cur;
                 if (step.span() > 0 && t > *stop) || (step.span() < 0 && t < *stop) {
                     return Ok(None);
                 }
-                *cur = interval::add_to_timestamp(t, step)?;
+                *cur = match zone {
+                    Some(zone) => interval::add_in_zone(t, step, zone)?,
+                    None => interval::add_to_timestamp(t, step)?,
+                };
                 vec![if *tz { Value::Timestamptz(t) } else { Value::Timestamp(t) }]
             }
             Rows::Jsonb { doc, i } => {

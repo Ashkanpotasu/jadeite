@@ -53,8 +53,11 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   PostgreSQL) `SP` suffix.
 - `to_timestamp` and `to_date`: the patterns `FF1`–`FF6` (the result is rounded to that precision), `SSSSS`, `IYY`, `AD`/`BC`, `TZH`,
   `TZM`, `WW`, `W`, the `TM` prefix and the `SP` suffix.
-- **Time zone abbreviations** such as `EST`, `CET` and `CEST` in `timestamptz` literals and in `to_timestamp` (pattern `TZ`): the 145 with a
-  fixed offset from PostgreSQL's default list. Those whose offset depends on the date, such as `MSK`, give `0A000`.
+- **Time zones:** `AT TIME ZONE` (and `AT LOCAL`, `timezone()`) with IANA names (`Europe/Warsaw`), abbreviations, POSIX specifications and
+  intervals; a zone argument in `date_trunc` and `generate_series`; and `date_add` / `date_subtract`. The IANA data (2026f) is built into
+  the library through the new dependency `jiff-tzdb`, so it does not depend on the operating system. The session time zone is still always UTC.
+- **Time zones on input:** names and abbreviations in `timestamptz` literals (`'2024-07-01 12:00 Europe/Warsaw'`), and all 195 abbreviations
+  from PostgreSQL's default list in `to_timestamp` (pattern `TZ`), including those whose offset depends on the date, such as `MSK`.
 
 ### Fixed
 

@@ -4,7 +4,8 @@
 //! inaczej bierze wszystkie. Tekst krótszy niż wzorzec nie jest błędem (brakujące pola zostają domyślne), a nadmiarowy jest pomijany.
 //! Pole równe 0 znaczy „nie podano” (`2024-00-10` to styczeń).
 
-use super::super::datetime::{DAY, check_date, check_timestamp, civil_from_days, days_from_civil, round_us, zone_abbreviation};
+use super::super::datetime::{DAY, check_date, check_timestamp, civil_from_days, days_from_civil, round_us};
+use super::super::zone::{self, Zone};
 use super::super::interval::days_in_month;
 use super::pattern::{Key, Node, parse};
 use super::{DAYS, MONTHS, roman};
@@ -41,8 +42,8 @@ struct Parsed {
     zone_sign: i64,
     zone_hour: i64,
     zone_min: i64,
-    /// Przesunięcie ze skrótu strefy, w mikrosekundach; liczy się, gdy nie ma `zone_sign`.
-    zone_offset: i64,
+    /// Strefa ze skrótu; liczy się, gdy nie ma `zone_sign`.
+    zone: Option<Zone>,
 }
 
 /// Wpisuje pole; dwie różne wartości tego samego pola to błąd.
@@ -261,12 +262,12 @@ fn field(p: &mut Parsed, s: &mut Input, key: &Key, last: bool, extra: i64) -> Re
             let letters = s.s[s.at..].iter().take(10).take_while(|b| b.is_ascii_alphabetic()).count();
             let found = (1..=letters).rev().find_map(|n| {
                 let name = std::str::from_utf8(&s.s[s.at..s.at + n]).ok()?;
-                Some((n, zone_abbreviation(name)?))
+                Some((n, zone::abbreviation(name)?))
             });
-            let Some((n, offset)) = found else {
+            let Some((n, zone)) = found else {
                 return Err(s.invalid(word).with_detail("Time zone abbreviation is not recognized."));
             };
-            p.zone_offset = offset?;
+            p.zone = Some(zone);
             p.zone_sign = 0;
             s.at += n;
         }
@@ -426,11 +427,11 @@ pub fn to_date(input: &str, pattern: &str) -> Result<i32> {
 pub fn to_timestamp(input: &str, pattern: &str) -> Result<i64> {
     let p = read(input, pattern)?;
     let (days, time) = assemble(&p, input)?;
-    let offset = match p.zone_sign {
-        0 => p.zone_offset,
-        sign => sign * (p.zone_hour * 60 + p.zone_min) * 60_000_000,
+    let local = i64::from(days) * DAY + time;
+    let us = match (p.zone_sign, &p.zone) {
+        (0, Some(zone)) => zone.to_utc(local),
+        (sign, _) => local - sign * (p.zone_hour * 60 + p.zone_min) * 60_000_000,
     };
-    let us = i64::from(days) * DAY + time - offset;
     check_timestamp(p.precision.map_or(us, |digits| round_us(us, digits)))
 }
 

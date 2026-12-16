@@ -208,6 +208,7 @@ dependencies = [
  "argon2",
  "crc32c",
  "getrandom",
+ "jiff-tzdb",
  "lz4_flex",
  "snowball_stemmers_rs",
  "zeroize",
@@ -221,6 +222,12 @@ dependencies = [
  "self_cell",
  "zeroize",
 ]
+
+[[package]]
+name = "jiff-tzdb"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
 
 [[package]]
 name = "libc"

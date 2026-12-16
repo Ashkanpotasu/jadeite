@@ -47,6 +47,7 @@ mod tsparse;
 mod types;
 mod view;
 mod window;
+mod zone;
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
