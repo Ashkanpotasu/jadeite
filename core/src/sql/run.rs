@@ -445,6 +445,15 @@ impl State {
         }
     }
 
+    /// Stan pierwszej tabeli z lewej.
+    fn first(&mut self) -> Option<&mut State> {
+        match self {
+            State::Join(j) => j.left.first(),
+            State::Table(_) => Some(self),
+            _ => None,
+        }
+    }
+
     fn next(&mut self, n: &Node, cx: &Cx) -> Result<Option<Vec<Value>>> {
         let filter = n.filter.as_ref();
         if let (State::Table(cursor), NodeKind::Table(t)) = (&mut *self, &n.kind) {
@@ -654,8 +663,11 @@ fn lookup(j: &Join, t: &Table, row: &[Value], cx: &Cx) -> Result<Option<Vec<Vec<
 
 // ---------------------------------------------------------------- zapytanie
 
-/// Czego zapytanie o jedną tabelę oczekuje od jej odczytu.
+/// W jakiej kolejności i ile wierszy FROM potrzebuje zapytanie. Grupowanie i okna czytają wszystko, w dowolnej kolejności.
 pub fn wanted(plan: &SelectPlan, limit: Option<u64>, offset: u64) -> Wanted<'_> {
+    if plan.group.is_some() || !plan.windows.is_empty() {
+        return Wanted::default();
+    }
     // DISTINCT odrzuca nieznaną część wierszy, więc LIMIT nic nie mówi o ich liczbie
     let rows = limit.filter(|_| !plan.distinct).map(|n| n as f64 + offset as f64);
     Wanted { order: &plan.order, rows, ..Wanted::default() }
@@ -711,7 +723,7 @@ impl Query {
             return Ok(());
         }
         if let Some(from) = self.plan.from.as_ref()
-            && let Some(better) = order::reorder(from, cx)?
+            && let Some(better) = order::reorder(from, wanted(&self.plan, self.limit, self.offset), cx)?
         {
             self.from = Some(State::new(&better));
             self.plan = Arc::new(SelectPlan { from: Some(better), ..(*self.plan).clone() });
@@ -724,6 +736,16 @@ impl Query {
             self.from = Some(State::Table(Some(Cursor::new(t, access, reverse))));
             if sorted {
                 return Ok(());
+            }
+        } else if plan.windows.is_empty()
+            && let Some(d) = plan.from.as_ref().and_then(|f| order::driver(f, &plan.order))
+        {
+            let Choice { access, reverse, sorted, .. } = cx.choose(d.table, d.filter, d.wanted(wanted(&plan, self.limit, self.offset).rows))?;
+            if let Some(first) = self.from.as_mut().and_then(State::first) {
+                *first = State::Table(Some(Cursor::new(d.table, access, reverse)));
+                if sorted {
+                    return Ok(());
+                }
             }
         }
         if !plan.windows.is_empty() {

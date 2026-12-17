@@ -329,3 +329,7 @@ MacBook Air M5, Java 25, 1 mln wierszy, 2 indeksy, cache 128 MiB, 5 rund na zmia
 Wnioski do optymalizacji: „zakres + JOIN” sortuje wszystkie ~1000 pasujących wierszy po złączeniu (`EXPLAIN`: `Sort` nad `Nested Loop`), choć indeks daje
 kolejność; bez JOIN-a czytane jest tylko 20. Dalej: JOIN + GROUP BY (3,5× za H2), odczyty z 8 wątków (2× za H2), update (2,3× za SQLite) – przyczyn
 tych trzech jeszcze nie badano. Plik H2 po `SHUTDOWN COMPACT` (osobna próba): 85 MiB.
+
+Trzydziesta szósta sesja – 0.6.0, krok 18s (17 grudnia 2026): `ORDER BY ... LIMIT` z kolejności indeksu przy JOIN-ie. Ten sam benchmark co w sesji 35:
+„zakres indeksu, 20 wierszy + JOIN” 954 → 33 767/s (35×; H2 1 386, SQLite 75 213), pozostałe wyniki Jadeite bez zmian (do 4%). Pełna tabela: `site/docs/comparison.md`.
+`examples/bench.rs` wobec `df803ea` (mediana z 5, na przemian): bez regresji, mediana zmian ok. 0%.

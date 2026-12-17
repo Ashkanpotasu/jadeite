@@ -583,3 +583,12 @@ Moduł `jdbc/benchmark` (niepublikowany, CI tylko go kompiluje): ten sam kod JDB
 kontrolne wyników muszą się zgadzać, inaczej program kończy się błędem. Ustawienia baz i tego, co gwarantuje commit, są w `Target.java`.
 
 Wyniki: strona `comparison.md` i `docs/benchmarks.md`. Na stronie są wszystkie wyniki, także przegrane.
+
+## 18s: `ORDER BY ... LIMIT` z kolejności indeksu przy JOIN-ie (17 grudnia 2026)
+
+Benchmark 18r pokazał, że typowa strona wyników (JOIN, ORDER BY, LIMIT 20) łączy i sortuje wszystkie pasujące wiersze. JOIN czyta lewą stronę wiersz po wierszu,
+więc jego wynik ma kolejność pierwszej tabeli z lewej. `order::driver` znajduje tę tabelę i przelicza na nią ORDER BY, a `access::choose_access` wybiera dostęp tak
+samo jak dla jednej tabeli. `order::reorder` zna teraz cel (kolejność i LIMIT): może postawić tę tabelę na początku, choć bez LIMIT-u lepsza byłaby inna.
+
+Tylko INNER i LEFT (RIGHT i FULL dokładają na końcu wiersze bez pary) i tylko, gdy wszystkie kolumny ORDER BY są z tej tabeli. HNSW celowo pominięty: daje
+najwyżej `ef_search` wierszy, a JOIN mógłby część odrzucić. Testy: `join_takes_order_from_an_index` i nowe zapytania w `differential.rs`; obie reguły sprawdzone mutacją.

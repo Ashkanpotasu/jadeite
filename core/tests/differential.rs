@@ -252,7 +252,7 @@ fn random_query(rng: &mut Rng) -> String {
     let c2 = if rng.below(2) == 0 { c } else { &COLS[rng.below(COLS.len())] };
     let (a, b) = (c.name, c2.name);
     let limit = 1 + rng.below(20);
-    match rng.below(18) {
+    match rng.below(22) {
         0 => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY id"),
         1 => format!("SELECT id FROM {{T}} WHERE {a} = {} AND {p} ORDER BY id", rng.pick(c.consts)),
         2 => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY {a}, id LIMIT {limit}"),
@@ -273,6 +273,22 @@ fn random_query(rng: &mut Rng) -> String {
         13 => format!("SELECT x, y FROM {{P}} WHERE {} ORDER BY x DESC, y DESC LIMIT {limit}", pk_pred(rng)),
         14 if !inexact(c) => format!("SELECT {a} FROM {{T}} WHERE {p} UNION SELECT {a} FROM {{T}} WHERE {p2} ORDER BY 1"),
         15 => format!("SELECT id, row_number() OVER (PARTITION BY {a} ORDER BY id) FROM {{T}} WHERE {p} ORDER BY id"),
+        // kolejność z pierwszej tabeli JOIN-a (wynik pokazuje tylko ją, bo kolejność par jednego wiersza jest dowolna)
+        18 | 19 => {
+            let dir = rng.pick(&["", " DESC"]);
+            let join = match rng.below(5) {
+                0 => format!("{{T}} x JOIN {{T}} y ON x.{a} = y.{b}"),
+                1 => format!("{{T}} y JOIN {{T}} x ON x.{a} = y.{b} AND {py}"),
+                2 => format!("{{T}} x LEFT JOIN {{T}} y ON x.{a} = y.{b} AND {py}"),
+                3 => "{T} y JOIN {T} x ON x.id = y.id JOIN {P} p ON p.x = x.a".to_string(),
+                _ => "{P} p RIGHT JOIN {T} x ON p.x = x.a LEFT JOIN {T} y ON y.id = x.id".to_string(),
+            };
+            let k = COLS[rng.below(COLS.len())].name;
+            let order = rng.pick(&["x.id{D}", "x.{K}{D}, x.id{D}", "x.{K}{D}, x.id", "x.{K} NULLS FIRST, x.id", "lower(x.s){D}, x.id{D}"]);
+            let tail = if rng.below(4) == 0 { String::new() } else { format!(" LIMIT {limit} OFFSET {}", rng.below(5)) };
+            format!("SELECT x.id FROM {join} WHERE {px} ORDER BY {}{tail}", order.replace("{K}", k).replace("{D}", dir))
+        }
+        20 => format!("SELECT DISTINCT x.id FROM {{T}} y JOIN {{T}} x ON x.{a} = y.{b} WHERE {px} ORDER BY x.id LIMIT {limit}"),
         16 => format!("WITH w AS (SELECT * FROM {{T}} WHERE {p}) SELECT id FROM w WHERE {p2} ORDER BY id"),
         _ => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY id"),
     }

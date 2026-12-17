@@ -471,7 +471,7 @@ pub fn equality_access(table: &Table, filter: &Bound, cx: Subqueries) -> Result<
 pub const LOOKUP_COST: f64 = 6.0;
 
 /// Koszt posortowania jednego wiersza, w tej samej jednostce.
-const SORT_COST: f64 = 3.0;
+pub const SORT_COST: f64 = 3.0;
 
 /// Najtańszy dostęp dla warunku. Liczby wierszy są szacowane na żywo z drzew ([`estimate`]),
 /// więc zawsze odpowiadają bieżącym danym i wartościom parametrów.

@@ -91,6 +91,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   `setBlob` / `setClob` in an `UPDATE`. `getBlob` on a column other than `bytea`, and `getClob` on `bytea`, give `22003`.
 - **JDBC: `JadeiteConnection.stopKeepAlive()`** ends `keepAlive=true` of a named in-memory database, embedded and over TCP. Open
   connections keep working, and the database is removed when the last one closes. A new connection with `keepAlive=true` turns it on again.
+- **Faster `ORDER BY ... LIMIT` over joins**: when the `ORDER BY` columns come from one table and an index gives their order, rows are read in that
+  order and the query stops after `LIMIT` rows instead of joining and sorting all of them (35 times faster for 20 of 1,000 matching rows).
 
 ### Changed
 

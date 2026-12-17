@@ -7473,3 +7473,64 @@ fn window_frames_range_datetime_null() {
     ]);
     db.check_integrity().unwrap();
 }
+
+/// `ORDER BY ... LIMIT` nad JOIN-em: kolejność z indeksu pierwszej tabeli zamiast sortowania całości.
+#[test]
+fn join_takes_order_from_an_index() {
+    let db = Db::memory().unwrap();
+    for sql in [
+        "CREATE TABLE cat (id INT PRIMARY KEY, title TEXT NOT NULL)",
+        "CREATE TABLE item (id INT PRIMARY KEY, cat_id INT NOT NULL, price INT, v vector(2))",
+        "CREATE INDEX item_cat ON item (cat_id, id)",
+        "CREATE INDEX item_price ON item (price)",
+        "INSERT INTO cat SELECT g, 'c' || g FROM generate_series(0, 49) g",
+        "INSERT INTO item SELECT g, g * 7 % 50, CASE WHEN g % 10 = 0 THEN NULL ELSE g * 7919 % 1000 END, ('[' || g || ',1]')::vector FROM generate_series(1, 20000) g",
+        "CREATE INDEX item_v ON item USING hnsw (v vector_l2_ops)",
+    ] {
+        db.execute(sql, &[]).unwrap();
+    }
+    let text = |sql: &str| -> Vec<String> {
+        db.query(sql, &[]).unwrap().map(|r| r.unwrap().values().iter().map(|v| v.to_string()).collect::<Vec<_>>().join("|")).collect()
+    };
+    // (FROM i WHERE, ORDER BY, czy bez sortowania)
+    let cases = [
+        ("item i JOIN cat c ON c.id = i.cat_id WHERE i.cat_id = 5", "i.id", true),
+        ("item i JOIN cat c ON c.id = i.cat_id WHERE i.cat_id = 5", "i.id DESC", true),
+        ("item i LEFT JOIN cat c ON c.id = i.cat_id AND c.id > 10", "i.id DESC", true),
+        // mała tabela na początku byłaby tańsza bez LIMIT-u
+        ("cat c JOIN item i ON c.id = i.cat_id", "i.id DESC", true),
+        ("item i JOIN cat c ON c.id = i.cat_id", "i.price DESC NULLS LAST, i.id DESC", false),
+        ("item i JOIN cat c ON c.id = i.cat_id", "i.price DESC, i.id DESC", true),
+        ("item i JOIN cat c ON c.id = i.cat_id JOIN cat d ON d.id = c.id", "i.price, i.id", true),
+        ("(item i LEFT JOIN cat c ON c.id = i.cat_id) LEFT JOIN cat d ON d.id = i.price", "i.id", true),
+        // kolumna innej tabeli, także za całym kluczem głównym
+        ("item i JOIN cat c ON c.id < i.cat_id AND c.id > 45", "i.id, c.id DESC", false),
+        // wiersze bez pary z prawej strony idą na końcu
+        ("cat c FULL JOIN item i ON c.id = i.price", "i.id, c.id", false),
+        ("item i JOIN cat c ON c.id = i.cat_id", "i.v <-> '[3,1]', i.id", false),
+        ("item i JOIN cat c ON c.id = i.cat_id", "i.v <-> '[3,1]'", false),
+    ];
+    for (from, order, streamed) in cases {
+        let select = if order.contains("c.id") { "i.id, c.id" } else { "i.id" };
+        let sql = format!("SELECT {select} FROM {from} ORDER BY {order} LIMIT 20 OFFSET 3");
+        let plan = text(&format!("EXPLAIN {sql}")).join("\n");
+        assert_eq!(!plan.contains("Sort"), streamed, "{sql}\n{plan}");
+        // okno liczy na wszystkich wierszach, więc kolejność z indeksu go nie dotyczy
+        let all = text(&format!("SELECT {select} FROM (SELECT i.id AS i, row_number() OVER (ORDER BY {order}) AS n{} FROM {from}) q WHERE n BETWEEN 4 AND 23 ORDER BY n"
+            , if select == "i.id" { "" } else { ", c.id AS c" }).replace("SELECT i.id, c.id FROM (", "SELECT i, c FROM (").replace("SELECT i.id FROM (", "SELECT i FROM ("));
+        assert_eq!(text(&sql), all, "{sql}\n{plan}");
+    }
+    // FULL i RIGHT JOIN: wiersze bez pary mają NULL w pierwszej tabeli i przy DESC idą na początek
+    for kind in ["FULL", "RIGHT"] {
+        let sql = format!("SELECT c.id FROM cat c {kind} JOIN item i ON c.id = i.price ORDER BY c.id DESC LIMIT 2");
+        assert_eq!(text(&sql), ["NULL", "NULL"], "{sql}");
+    }
+    // warunek, którego prawie nic nie spełnia, po drugiej stronie: sortowanie garstki wierszy jest tańsze niż cały indeks
+    let sql = "SELECT i.id FROM item i JOIN cat c ON c.id = i.cat_id WHERE c.id = 7 ORDER BY i.price, i.id LIMIT 5";
+    assert!(text(&format!("EXPLAIN {sql}"))[1].contains("Sort"), "{:?}", text(&format!("EXPLAIN {sql}")));
+    assert_eq!(text(sql).len(), 5);
+    // LIMIT z zapytania zewnętrznego nie ma wartości w EXPLAIN
+    text("EXPLAIN SELECT (SELECT i.id FROM item i JOIN cat c ON c.id = i.cat_id ORDER BY i.id LIMIT 1) FROM cat o");
+    let _ = db.query("EXPLAIN SELECT (SELECT i.id FROM item i JOIN cat c ON c.id = i.cat_id ORDER BY i.id LIMIT o.id) FROM cat o", &[]).map(|r| r.count());
+    db.check_integrity().unwrap();
+}

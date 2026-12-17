@@ -5,11 +5,11 @@
 
 use std::sync::Arc;
 
-use super::access::{Access, Choice, LOOKUP_COST, Wanted, conjuncts, estimate, lookup_path, selectivity};
+use super::access::{Access, Choice, LOOKUP_COST, SORT_COST, Wanted, conjuncts, estimate, lookup_path, selectivity};
 use super::ast::{BinOp, JoinKind, SetKind};
 use super::catalog::Table;
 use super::expr::{Bound, Subquery, SubqueryKind};
-use super::plan::{Join, Node, NodeKind, SelectPlan, add};
+use super::plan::{Join, Node, NodeKind, SelectPlan, SortKey, add};
 use super::run::{Cx, row_count, wanted};
 use crate::error::Result;
 
@@ -17,6 +17,64 @@ use crate::error::Result;
 const UNKNOWN_ROWS: f64 = 100.0;
 /// Wiersze na jedną wartość nieunikalnego indeksu (tyle samo zakłada SQLite).
 const ROWS_PER_KEY: f64 = 10.0;
+
+/// Tabela, która wyznacza kolejność wierszy JOIN-a: pierwsza z lewej. Każdy jej wiersz jest łączony po kolei, więc gdy ORDER BY
+/// używa tylko jej kolumn, wystarczy czytać ją we właściwej kolejności. Dalsze tabele mogą dołożyć do jej wiersza
+/// kilka par, ale dla ORDER BY są one równe.
+pub struct Driver<'n> {
+    pub table: &'n Table,
+    pub filter: Option<&'n Bound>,
+    /// ORDER BY z kolumnami liczonymi w tej tabeli.
+    pub order: Vec<SortKey>,
+    /// Część jej wierszy, która przetrwa dalsze złączenia (zgadywana).
+    part: f64,
+}
+
+impl Driver<'_> {
+    /// `rows` = ile wierszy całego JOIN-a potrzeba.
+    pub fn wanted(&self, rows: Option<f64>) -> Wanted<'_> {
+        Wanted { order: &self.order, rows: rows.map(|n| n / self.part), ..Wanted::default() }
+    }
+}
+
+/// `None`, gdy to nie JOIN albo kolejności nie da się wziąć z pierwszej tabeli.
+pub fn driver<'n>(from: &'n Node, order: &[SortKey]) -> Option<Driver<'n>> {
+    if order.is_empty() || !matches!(from.kind, NodeKind::Join(_)) {
+        return None;
+    }
+    let (mut node, mut order, mut part) = (from, order.to_vec(), 1.0);
+    loop {
+        match &node.kind {
+            // RIGHT i FULL dokładają na końcu prawe wiersze bez pary
+            NodeKind::Join(j) if matches!(j.kind, JoinKind::Inner | JoinKind::Left) => {
+                part *= selectivity(node.filter.as_ref());
+                if j.kind == JoinKind::Inner {
+                    part *= selectivity(j.right.filter.as_ref());
+                }
+                let place = |c: usize| j.output.as_ref().map_or(c, |o| o[c]);
+                order = shift(&order, &|c| Some(place(c)).filter(|&c| c < j.left.width))?;
+                node = &j.left;
+            }
+            NodeKind::Table(table) => return Some(Driver { table, filter: node.filter.as_ref(), order, part }),
+            _ => return None,
+        }
+    }
+}
+
+/// ORDER BY z przenumerowanymi kolumnami; `None`, gdy któraś leży gdzie indziej (`place` = `None`). Pomija też odległości
+/// wektorów: indeks HNSW daje wynik przybliżony i ograniczoną liczbę wierszy, z których JOIN mógłby część odrzucić.
+fn shift(order: &[SortKey], place: &dyn Fn(usize) -> Option<usize>) -> Option<Vec<SortKey>> {
+    let mut out = order.to_vec();
+    for key in &mut out {
+        let mut columns = Vec::new();
+        key.expr.columns(&mut columns);
+        if key.expr.has_subquery() || matches!(key.expr, Bound::Vec(_)) || columns.iter().any(|&c| place(c).is_none()) {
+            return None;
+        }
+        key.expr.map_columns(0, &mut |c| Bound::Column(place(c).unwrap_or(c)));
+    }
+    Some(out)
+}
 
 /// Węzeł w grupie INNER JOIN-ów.
 struct Leaf<'n> {
@@ -124,11 +182,17 @@ fn step(leaf: &Leaf, joined: &[&Leaf], conditions: &[Condition], rows: f64) -> (
     (leaf.read + rows * leaf.rows, rows * leaf.rows * if other { 0.33 } else { 1.0 })
 }
 
-/// Lepsza kolejność tabel albo `None`, gdy obecna wystarcza.
-pub fn reorder(node: &Node, cx: &Cx) -> Result<Option<Node>> {
+/// Lepsza kolejność tabel albo `None`, gdy obecna wystarcza. `goal` = żądana kolejność wierszy i ich liczba (LIMIT): tabela, która
+/// daje tę kolejność bez sortowania, opłaca się na początku, bo czytanie kończy się po kilku wierszach.
+pub fn reorder(node: &Node, goal: Wanted, cx: &Cx) -> Result<Option<Node>> {
     let NodeKind::Join(j) = &node.kind else { return Ok(None) };
     if j.kind != JoinKind::Inner || j.lateral() {
-        let (left, right) = (reorder(&j.left, cx)?, reorder(&j.right, cx)?);
+        let order = match j.kind {
+            JoinKind::Inner | JoinKind::Left if j.output.is_none() => shift(goal.order, &|c| Some(c).filter(|&c| c < j.left.width)),
+            _ => None,
+        };
+        let goal = Wanted { order: order.as_deref().unwrap_or_default(), ..goal };
+        let (left, right) = (reorder(&j.left, goal, cx)?, reorder(&j.right, Wanted::default(), cx)?);
         if left.is_none() && right.is_none() {
             return Ok(None);
         }
@@ -141,7 +205,7 @@ pub fn reorder(node: &Node, cx: &Cx) -> Result<Option<Node>> {
     }
     let (mut nodes, mut conditions) = (Vec::new(), Vec::new());
     flatten(node, 0, true, &mut nodes, &mut conditions);
-    let inner = nodes.iter().map(|(n, _)| reorder(n, cx)).collect::<Result<Vec<_>>>()?;
+    let inner = nodes.iter().map(|(n, _)| reorder(n, Wanted::default(), cx)).collect::<Result<Vec<_>>>()?;
     let mut changed = inner.iter().any(Option::is_some);
     let mut leaves = Vec::with_capacity(nodes.len());
     for (node, base) in nodes {
@@ -165,7 +229,6 @@ pub fn reorder(node: &Node, cx: &Cx) -> Result<Option<Node>> {
         })
         .collect();
 
-    // dla każdej tabeli początkowej: zawsze dokładamy najtańszą z pozostałych
     let mut order: Vec<usize> = (0..leaves.len()).collect();
     if !conditions.iter().any(Bound::is_volatile) {
         let original = cost(&leaves, &described, &order);
@@ -173,16 +236,7 @@ pub fn reorder(node: &Node, cx: &Cx) -> Result<Option<Node>> {
         let mut starts = order.clone();
         starts.sort_by(|a, b| leaves[*a].rows.total_cmp(&leaves[*b].rows));
         for start in starts.into_iter().take(8) {
-            let mut picked = vec![start];
-            let mut rows = leaves[start].rows;
-            while picked.len() < leaves.len() {
-                let joined: Vec<&Leaf> = picked.iter().map(|&i| &leaves[i]).collect();
-                let rest = (0..leaves.len()).filter(|i| !picked.contains(i));
-                let next = rest.map(|i| (i, step(&leaves[i], &joined, &described, rows)));
-                let Some((i, (_, after))) = next.min_by(|a, b| (a.1.0 + a.1.1).total_cmp(&(b.1.0 + b.1.1))) else { break };
-                picked.push(i);
-                rows = after;
-            }
+            let (picked, _) = greedy(&leaves, &described, start);
             let total = cost(&leaves, &described, &picked);
             // szacunki są zgrubne, więc zmieniamy kolejność dopiero przy wyraźnym zysku
             if total < best && total * 2.0 < original {
@@ -191,8 +245,53 @@ pub fn reorder(node: &Node, cx: &Cx) -> Result<Option<Node>> {
                 changed = true;
             }
         }
+        if let Some((picked, total)) = ordered(&leaves, &described, goal, selectivity(node.filter.as_ref()), cx)?
+            && picked[0] != order[0]
+            && total * 2.0 < best + greedy(&leaves, &described, order[0]).1 * SORT_COST
+        {
+            order = picked;
+            changed = true;
+        }
     }
     Ok(changed.then(|| rebuild(node, &leaves, inner, conditions, &order)))
+}
+
+/// Kolejność od podanej tabeli: zawsze dokładamy najtańszą z pozostałych. Także liczba wierszy wyniku.
+fn greedy(leaves: &[Leaf], conditions: &[Condition], start: usize) -> (Vec<usize>, f64) {
+    let mut picked = vec![start];
+    let mut rows = leaves[start].rows;
+    while picked.len() < leaves.len() {
+        let joined: Vec<&Leaf> = picked.iter().map(|&i| &leaves[i]).collect();
+        let rest = (0..leaves.len()).filter(|i| !picked.contains(i));
+        let next = rest.map(|i| (i, step(&leaves[i], &joined, conditions, rows)));
+        let Some((i, (_, after))) = next.min_by(|a, b| (a.1.0 + a.1.1).total_cmp(&(b.1.0 + b.1.1))) else { break };
+        picked.push(i);
+        rows = after;
+    }
+    (picked, rows)
+}
+
+/// Kolejność zaczynająca od tabeli, która daje wiersze już posortowane, i jej koszt do chwili, gdy LIMIT przerwie czytanie.
+/// `None`, gdy nie ma LIMIT-u albo takiej tabeli.
+fn ordered(leaves: &[Leaf], conditions: &[Condition], goal: Wanted, part: f64, cx: &Cx) -> Result<Option<(Vec<usize>, f64)>> {
+    let Some(limit) = goal.rows.filter(|_| !goal.order.is_empty()) else { return Ok(None) };
+    for (start, leaf) in leaves.iter().enumerate() {
+        let NodeKind::Table(t) = &leaf.node.kind else { continue };
+        let Some(order) = shift(goal.order, &|c| c.checked_sub(leaf.base).filter(|&c| c < leaf.node.width)) else { continue };
+        let (picked, rows) = greedy(leaves, conditions, start);
+        // zakładamy, że wiersze wyniku są rozłożone równo w kolejności czytania
+        let share = (limit / (rows * part).max(1.0)).min(1.0);
+        let wanted = Wanted { order: &order, rows: Some(leaf.rows * share), ..Wanted::default() };
+        let choice = cx.choose(t, leaf.node.filter.as_ref(), wanted)?;
+        if !choice.sorted {
+            return Ok(None);
+        }
+        let each = if matches!(choice.access, Access::Index { .. }) { LOOKUP_COST } else { 1.0 };
+        let read = estimate(t, &choice.access, &mut *cx.source.borrow_mut())? * each;
+        let joins = cost(leaves, conditions, &picked) - leaf.read;
+        return Ok(Some((picked, (read + joins) * share)));
+    }
+    Ok(None)
 }
 
 fn cost(leaves: &[Leaf], conditions: &[Condition], order: &[usize]) -> f64 {
@@ -268,17 +367,23 @@ fn line(out: &mut Vec<String>, depth: usize, text: String) {
 }
 
 fn describe(plan: &SelectPlan, mut depth: usize, cx: &Cx, out: &mut Vec<String>) -> Result<()> {
+    let limit = row_count(plan.limit.as_ref(), cx, "LIMIT", "2201W")?;
+    let offset = row_count(plan.offset.as_ref(), cx, "OFFSET", "2201X")?.unwrap_or(0);
+    let goal = wanted(plan, limit, offset);
     let from = match &plan.from {
-        Some(f) => Some(reorder(f, cx)?.unwrap_or_else(|| f.clone())),
+        Some(f) => Some(reorder(f, goal, cx)?.unwrap_or_else(|| f.clone())),
         None => None,
     };
+    let first = from.as_ref().and_then(|f| driver(f, goal.order));
     let mut hint = Wanted::default();
-    let sorted = match &from {
-        Some(Node { kind: NodeKind::Table(t), filter, .. }) if plan.group.is_none() && plan.windows.is_empty() && !plan.order.is_empty() => {
-            let limit = row_count(plan.limit.as_ref(), cx, "LIMIT", "2201W")?;
-            let offset = row_count(plan.offset.as_ref(), cx, "OFFSET", "2201X")?.unwrap_or(0);
-            hint = wanted(plan, limit, offset);
+    let sorted = match (&from, &first) {
+        (Some(Node { kind: NodeKind::Table(t), filter, .. }), _) if !goal.order.is_empty() => {
+            hint = goal;
             cx.choose(t, filter.as_ref(), hint)?.sorted
+        }
+        (_, Some(d)) => {
+            hint = d.wanted(goal.rows);
+            cx.choose(d.table, d.filter, hint)?.sorted
         }
         _ => false,
     };
@@ -330,7 +435,7 @@ fn describe_subqueries(list: Vec<Subquery>, depth: usize, cx: &Cx, out: &mut Vec
     Ok(())
 }
 
-/// `joined` = kolumny, po których JOIN szuka wierszy tej tabeli.
+/// `joined` = kolumny, po których JOIN szuka wierszy tej tabeli; `hint` dotyczy pierwszej tabeli z lewej.
 fn describe_node(n: &Node, depth: usize, joined: Option<&[usize]>, hint: Wanted, cx: &Cx, out: &mut Vec<String>) -> Result<()> {
     match &n.kind {
         NodeKind::Table(t) => line(out, depth, describe_table(t, n.filter.as_ref(), joined, hint, cx)?),
@@ -382,7 +487,7 @@ fn describe_node(n: &Node, depth: usize, joined: Option<&[usize]>, hint: Wanted,
             };
             line(out, depth, format!("{name}{kind}"));
             describe_node(&j.left, depth + 1, None, hint, cx, out)?;
-            describe_node(&j.right, depth + 1, lookup.then_some(&columns[..]), hint, cx, out)?;
+            describe_node(&j.right, depth + 1, lookup.then_some(&columns[..]), Wanted::default(), cx, out)?;
             let mut nested = Vec::new();
             j.on.iter().for_each(|e| subqueries(e, &mut nested));
             describe_subqueries(nested, depth, cx, out)?;
