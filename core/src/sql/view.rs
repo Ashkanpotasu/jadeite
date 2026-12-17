@@ -863,6 +863,11 @@ impl Writable {
         Ok(())
     }
 
+    /// Czy kolumny liczone albo warunki widoku mają podzapytania.
+    pub fn has_subquery(&self) -> bool {
+        self.computed.iter().chain(&self.filter).chain(self.checks.iter().map(|c| &c.1)).any(Bound::has_subquery)
+    }
+
     pub fn has_checks(&self) -> bool {
         !self.checks.is_empty()
     }

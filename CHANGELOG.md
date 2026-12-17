@@ -143,6 +143,8 @@ Focus: PostgreSQL features that applications ask for (upsert, `MERGE`, time zone
 - `to_char(time, ...)` accepts date patterns, treating the time as an interval, as PostgreSQL does; it used to give `0A000`.
 - A result column of the unary `~` operator without an alias is now named `?column?`, as in PostgreSQL.
 - A damaged table catalog could cause a panic instead of a corruption error when all tables are listed.
+- Subqueries in the `WHERE` of a view with `CHECK OPTION` saw rows already written by the same statement. They now read the state
+  before the statement, as in PostgreSQL.
 
 ## [0.5.0] – 2026-12-15
 

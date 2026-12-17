@@ -27,7 +27,7 @@ use super::view;
 use super::zone::{self, RowsZone, SessionZone};
 use crate::btree::{BTree, MAX_KEY_SIZE, Root, Source};
 use crate::error::{Error, Result, sql_err, sql_err_at};
-use crate::pager::{PageRead, WriteView};
+use crate::pager::{PageRead, ReadSnapshot, WriteView};
 
 pub use describe::Description;
 pub(super) use describe::{describe, infer, unset};
@@ -238,6 +238,11 @@ struct Target {
 }
 
 impl Target {
+    /// Czy widok, przez który idzie zapis, ma podzapytania.
+    fn has_subquery(&self) -> bool {
+        self.view.as_ref().is_some_and(|v| v.has_subquery())
+    }
+
     fn new(r: Relation, b: &Binder, op: view::Op) -> Result<Target> {
         Ok(match r {
             Relation::Table(table) => Target { table, view: None },
@@ -398,6 +403,21 @@ where
     match read {
         Some(r) => &mut **r,
         None => w,
+    }
+}
+
+/// Snapshot dla instrukcji, która liczy podzapytania już w trakcie zapisów (`late`): mają widzieć stan sprzed niej.
+/// W WITH taki snapshot już jest (`read`).
+fn late_snapshot<'a>(w: &WriteView<'a>, read: &Option<&mut dyn PageRead>, late: bool) -> Result<Option<ReadSnapshot<'a>>> {
+    if late && read.is_none() { w.read_snapshot().map(Some) } else { Ok(None) }
+}
+
+/// Źródło odczytu z [`late_snapshot`]: własny snapshot instrukcji albo ten, który dostała.
+fn read_from<'x>(own: &'x mut Option<ReadSnapshot<'_>>, read: &'x mut Option<&mut dyn PageRead>) -> Option<&'x mut dyn PageRead> {
+    match (own, read) {
+        (Some(s), _) => Some(s),
+        (None, Some(r)) => Some(&mut **r),
+        (None, None) => None,
     }
 }
 
@@ -838,6 +858,15 @@ enum BoundConflictAction {
     },
 }
 
+impl BoundConflict {
+    fn has_subquery(&self) -> bool {
+        match &self.action {
+            BoundConflictAction::Nothing => false,
+            BoundConflictAction::Update { set, filter, .. } => set.iter().map(|s| &s.1).chain(filter).any(Bound::has_subquery),
+        }
+    }
+}
+
 /// Wiąże klauzulę `ON CONFLICT`: wyznacza pasujące indeksy/ograniczenia (arbitrów) oraz akcję DO NOTHING / DO UPDATE.
 fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Result<BoundConflict> {
     let t = &target.table;
@@ -1142,6 +1171,8 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     let mut returning = Returning::new(&b, &target, visible(&ins.table), &ins.returning)?;
     let used = session.into_used();
     let checks = bind_checks(&t, env)?;
+    let mut own = late_snapshot(w, read, target.has_subquery() || conflict.as_ref().is_some_and(BoundConflict::has_subquery))?;
+    let read = &mut read_from(&mut own, read);
 
     // Podzapytania czytają stan sprzed instrukcji, więc liczymy je, zanim cokolwiek zapiszemy.
     if let Some((plan, _)) = query {
@@ -1613,10 +1644,12 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
         Some(v) if v.has_checks() => rows.iter().map(|r| r.2.clone()).collect(),
         _ => Vec::new(),
     };
+    let mut own = late_snapshot(w, read, !checked.is_empty() && target.has_subquery())?;
+    let read = &mut read_from(&mut own, read);
     let mut effects = Effects::default();
     update_rows(w, env, &t, &columns, rows, &mut effects)?;
     if let Some(v) = &target.view {
-        let cx = Cx::new(Source::Borrowed(w));
+        let cx = Cx::new(Source::Borrowed(read_src(read, w)));
         for row in &checked {
             v.check(&v.extend(row, Some(&cx))?, row, Some(&cx))?;
         }
@@ -1740,6 +1773,17 @@ struct BoundMergeClause {
     kind: MergeWhen,
     condition: Option<Bound>,
     action: BoundMergeAction,
+}
+
+impl BoundMergeClause {
+    fn has_subquery(&self) -> bool {
+        let mut action: Box<dyn Iterator<Item = &Bound>> = match &self.action {
+            BoundMergeAction::DoNothing | BoundMergeAction::Delete => Box::new(std::iter::empty()),
+            BoundMergeAction::Update(set) => Box::new(set.iter().map(|s| &s.1)),
+            BoundMergeAction::Insert { values, .. } => Box::new(values.iter()),
+        };
+        action.any(Bound::has_subquery) || self.condition.as_ref().is_some_and(Bound::has_subquery)
+    }
 }
 
 /// Wiąże listę `SET ...` w klauzuli `MERGE ... WHEN ... THEN UPDATE SET ...`.
@@ -1973,11 +2017,14 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
     let (view_base, view_rest) = target.filters(None);
     let used = session.into_used();
     let checks = bind_checks(&t, env)?;
+    let late = on.has_subquery() || target.has_subquery() || clauses.iter().any(BoundMergeClause::has_subquery);
+    let mut own = late_snapshot(w, &None, late)?;
+    let read = &mut own.as_mut().map(|s| s as &mut dyn PageRead);
 
     // 1. Materializacja źródła i początkowego stanu celu (sprzed zapisów MERGE)
-    let source_rows = materialize(w, env, &from)?;
+    let source_rows = materialize(read_src(read, w), env, &from)?;
     let (target_rows, target_exts) = {
-        let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
+        let cx = Cx::new(Source::Borrowed(read_src(read, w))).with_settings(env.settings);
         let mut rows = Vec::new();
         let mut exts = Vec::new();
         for (key, row) in cx.matching(&t, view_base.as_ref(), &|_| true, usize::MAX)? {
@@ -2042,7 +2089,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
             pair.extend_from_slice(&target_exts[ti]);
             pair.extend_from_slice(src);
             let is_match = {
-                let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
+                let cx = Cx::new(Source::Borrowed(read_src(read, w))).with_settings(env.settings);
                 eval_bool(&on, &pair, Some(&cx))? == Some(true)
             };
             if !is_match {
@@ -2051,7 +2098,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
             source_matched = true;
             matched_by_source[ti] = true;
             let chosen = {
-                let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
+                let cx = Cx::new(Source::Borrowed(read_src(read, w))).with_settings(env.settings);
                 let mut hit = None;
                 for (idx, cl) in clauses.iter().enumerate() {
                     if cl.kind != MergeWhen::Matched {
@@ -2098,7 +2145,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
                     affected[ti] = true;
                     let (ref key, ref old) = target_rows[ti];
                     let new = {
-                        let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
+                        let cx = Cx::new(Source::Borrowed(read_src(read, w))).with_settings(env.settings);
                         let mut new = old.clone();
                         for (c, e) in set {
                             new[*c] = eval(e, &pair, Some(&cx))?.into_owned();
@@ -2109,7 +2156,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
                     let new_ext = match &target.view {
                         None => Cow::Borrowed(new.as_slice()),
                         Some(v) => {
-                            let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
+                            let cx = Cx::new(Source::Borrowed(read_src(read, w))).with_settings(env.settings);
                             let extended = v.extend(&new, Some(&cx))?;
                             v.check(&extended, &new, Some(&cx))?;
                             extended
@@ -2130,7 +2177,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
         }
         if !source_matched {
             let chosen = {
-                let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
+                let cx = Cx::new(Source::Borrowed(read_src(read, w))).with_settings(env.settings);
                 let mut hit = None;
                 for (idx, cl) in clauses.iter().enumerate() {
                     if cl.kind != MergeWhen::NotMatchedByTarget {
@@ -2150,7 +2197,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
             let Some(idx) = chosen else { continue };
             if let BoundMergeAction::Insert { targets, values, omitted } = &clauses[idx].action {
                 let new = {
-                    let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
+                    let cx = Cx::new(Source::Borrowed(read_src(read, w))).with_settings(env.settings);
                     let mut row = vec![Value::Null; t.columns.len()];
                     for (&c, e) in targets.iter().zip(values) {
                         row[c] = eval(e, src, Some(&cx))?.into_owned();
@@ -2171,7 +2218,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
                 let new_ext = match &target.view {
                     None => Cow::Borrowed(new.as_slice()),
                     Some(v) => {
-                        let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
+                        let cx = Cx::new(Source::Borrowed(read_src(read, w))).with_settings(env.settings);
                         let extended = v.extend(&new, Some(&cx))?;
                         v.check(&extended, &new, Some(&cx))?;
                         extended
@@ -2198,7 +2245,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
                 continue;
             }
             let chosen = {
-                let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
+                let cx = Cx::new(Source::Borrowed(read_src(read, w))).with_settings(env.settings);
                 let mut hit = None;
                 for (idx, cl) in clauses.iter().enumerate() {
                     if cl.kind != MergeWhen::NotMatchedBySource {
@@ -2233,7 +2280,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
                 }
                 BoundMergeAction::Update(set) => {
                     let new = {
-                        let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
+                        let cx = Cx::new(Source::Borrowed(read_src(read, w))).with_settings(env.settings);
                         let mut new = old.clone();
                         for (c, e) in set {
                             new[*c] = eval(e, &target_exts[ti], Some(&cx))?.into_owned();
@@ -2244,7 +2291,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
                     let new_ext = match &target.view {
                         None => Cow::Borrowed(new.as_slice()),
                         Some(v) => {
-                            let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
+                            let cx = Cx::new(Source::Borrowed(read_src(read, w))).with_settings(env.settings);
                             let extended = v.extend(&new, Some(&cx))?;
                             v.check(&extended, &new, Some(&cx))?;
                             extended

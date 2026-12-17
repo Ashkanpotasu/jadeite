@@ -7586,6 +7586,26 @@ fn several_changes_in_one_with_touch_a_row_once() {
     check(&db, &[("SELECT a FROM log", "9")]);
 }
 
+/// Podzapytania liczone już w trakcie zapisów (`ON CONFLICT DO UPDATE`, MERGE, warunek widoku) widzą stan sprzed instrukcji.
+#[test]
+fn late_subqueries_see_the_state_before_the_statement() {
+    let db = TempDb::with(&[
+        "CREATE TABLE t (id int PRIMARY KEY, v int)",
+        "CREATE TABLE u (id int)",
+        "CREATE VIEW empty AS SELECT id FROM u WHERE (SELECT count(*) FROM u) < 2 WITH CHECK OPTION",
+        "INSERT INTO t VALUES (1, 0), (2, 0)",
+    ]);
+    check(&db, &[
+        ("INSERT INTO t VALUES (10, 0), (1, 5) ON CONFLICT (id) DO UPDATE SET v = (SELECT count(*) FROM t) RETURNING *", "10|0; 1|2"),
+        ("MERGE INTO t USING (VALUES (1), (2), (20)) s(id) ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = (SELECT sum(x.v) FROM t x WHERE x.id <= t.id) + 100 \
+          WHEN NOT MATCHED THEN INSERT VALUES (s.id, (SELECT count(*) FROM t)) RETURNING t.*", "1|102; 2|102; 20|3"),
+        ("INSERT INTO empty VALUES (1), (2), (3) RETURNING id", "1; 2; 3"),
+    ]);
+    db.execute("DELETE FROM u WHERE id > 1", &[]).unwrap();
+    check(&db, &[("UPDATE empty SET id = id + 1 RETURNING id", "2")]);
+    db.check_integrity().unwrap();
+}
+
 /// Kolejność kolumn `*`: w `NATURAL JOIN` jak pokazuje je lewa strona, w `MERGE ... RETURNING` najpierw źródło.
 #[test]
 fn star_order_of_natural_join_and_merge() {
