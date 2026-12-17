@@ -19,7 +19,7 @@ fn result(session: &Session, expr: &str) -> String {
     };
     // wartość wypisana poza zapytaniem jest zawsze w UTC, więc tekst w strefie sesji musi policzyć samo zapytanie
     let value = match first(format!("SELECT {expr}")) {
-        Ok(Value::Timestamptz(_) | Value::Array(_)) => first(format!("SELECT ({expr})::text")),
+        Ok(Value::Timestamptz(_) | Value::Array(_)) => first(format!("SELECT (SELECT {expr})::text")),
         other => other,
     };
     match value {

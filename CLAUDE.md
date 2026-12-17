@@ -20,7 +20,8 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18x (przegląd przed wydaniem 0.6.0). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
-i `0.6.0` (crate-y). Następny krok: właściciel pobiera wynik `window_range.expected` z CI, potem wydanie 0.6.0 (`RELEASING.md`). Punkty z listy
+i `0.6.0` (crate-y). Wydanie 0.6.0 przygotowane (data, wersje w dokumentacji, zgodność `window_range` potwierdzona). Następny krok:
+tag `v0.6.0` i „Publish” właściciela, potem podbicie wersji roboczych do 0.7.0 (`RELEASING.md`). Punkty z listy
 „Do zrobienia” przechodzą do 0.7.0.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:

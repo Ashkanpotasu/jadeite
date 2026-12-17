@@ -66,6 +66,7 @@ Co zawiera każda wersja: [CHANGELOG.md](CHANGELOG.md) (także na stronie <https
 
 | Wersja | Data | Uwagi |
 |---|---|---|
+| 0.6.0 | 17 grudnia 2026 | `INSERT ... ON CONFLICT`, `MERGE`, `WITH` ze zmianą danych, `NATURAL JOIN`, ramki `RANGE`/`GROUPS`, strefy czasowe, matematyka `numeric`, daty w `jsonpath`; JDBC: `cancel`, limit czasu, opis parametrów i wyniku, `Blob`/`Clob`; szybsze JOIN-y, UPDATE, DELETE i odczyty z wielu wątków |
 | 0.5.0 | 15 grudnia 2026 | utwardzenie serwera, `UPDATE ... FROM` / `DELETE ... USING`, `to_char`/`to_date`/`to_timestamp`/`format`, `LATERAL`, indeksy `DESC`/`NULLS`/`INCLUDE`, własny silnik regex (ARE + `SIMILAR TO`), `jsonpath`, przyspieszenie odczytów/skanów/zapisów |
 | 0.4.0 | 13 grudnia 2026 | tryb serwerowy jak w H2: `JadeiteServer` w JAR-ze sterownika, URL `jdbc:jadeite:tcp://...`, własny protokół, hasło + TLS |
 | 0.3.0 | 13 grudnia 2026 | tablice jak w PostgreSQL (wielowymiarowe, elementy każdego typu), JDBC `java.sql.Array`, tablice w Hibernate, indeksy GIN `array_ops` |
