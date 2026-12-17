@@ -1,7 +1,8 @@
 # Jadeite
 
 Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
-z dostępem z Javy (JDBC). Stan: **wersja 0.6.0 w Maven Central** (`io.github.ashkanpotasu:jadeite`); fazy 1–9 gotowe – tabele, indeksy, klucze obce, tablice i SQL
+z dostępem z Javy (JDBC). Stan: **wersja 0.5.0 w Maven Central** (`io.github.ashkanpotasu:jadeite`), 0.6.0 gotowa, ale jej publikacja
+opóźnia się przez miesięczny limit rozmiaru w Maven Central (najpóźniej styczeń 2027); fazy 1–9 gotowe – tabele, indeksy, klucze obce, tablice i SQL
 w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; sterownik JDBC dla Javy 22+ z obsługą
 Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika);
 tryb serwerowy jak w H2 (`JadeiteServer`, URL `jdbc:jadeite:tcp://...`).
@@ -30,7 +31,7 @@ cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę n
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.6.0</version>
+    <version>0.5.0</version>
 </dependency>
 ```
 

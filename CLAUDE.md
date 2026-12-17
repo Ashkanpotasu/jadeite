@@ -19,10 +19,9 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18x (przegląd przed wydaniem 0.6.0). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
-i `0.6.0` (crate-y). Wydanie 0.6.0 przygotowane (data, wersje w dokumentacji, zgodność `window_range` potwierdzona). Następny krok:
-tag `v0.6.0` i „Publish” właściciela, potem podbicie wersji roboczych do 0.7.0 (`RELEASING.md`). Punkty z listy
-„Do zrobienia” przechodzą do 0.7.0.
+Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18x (przegląd przed wydaniem 0.6.0). **0.6.0 jest gotowa, ale niewydana**: czeka na
+wyjątek od limitu Maven Central albo na styczeń 2027; tag `v0.6.0` trafi na commit `a497a08`, nie na `main` (`RELEASING.md`, „Czeka: 0.6.0”). Na `main` trwa praca
+nad 0.7.0: wersje robocze `0.7.0-SNAPSHOT` (Java) i `0.7.0` (crate-y), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0. Następny krok: lista „Do zrobienia”.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -105,15 +104,17 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 | 0.3.0 (13 grudnia 2026) | tablice jak w PostgreSQL, GIN `array_ops` |
 | 0.4.0 (13 grudnia 2026) | tryb serwerowy (TCP, hasło, TLS) |
 | 0.5.0 (15 grudnia 2026) | utwardzenie serwera, `UPDATE FROM`/`DELETE USING`, formatowanie, `LATERAL`, indeksy `DESC`/`INCLUDE`, regex, `jsonpath`, wydajność |
-| **0.6.0 (w toku)** | patrz niżej |
+| 0.6.0 (gotowa 17 grudnia 2026, czeka na publikację) | `ON CONFLICT`, `MERGE`, `WITH` ze zmianą danych, strefy czasowe, JDBC (`cancel`, metadane, `Blob`/`Clob`), wydajność |
+| **0.7.0 (w toku)** | patrz niżej |
 
-### Wersja 0.6.0 (kierunek zatwierdzony 15 grudnia 2026, otwarty na dopisywanie punktów)
+### Wersja 0.7.0 (w toku)
 
-Zrobione: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WITH` ze zmianą danych, ✅ 18d `NATURAL JOIN`, ✅ 18e ramki `RANGE`/`GROUPS`,
+Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WITH` ze zmianą danych, ✅ 18d `NATURAL JOIN`, ✅ 18e ramki `RANGE`/`GROUPS`,
 ✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
 ✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie, ✅ 18t szybszy JOIN i GROUP BY, ✅ 18u szybszy UPDATE po kluczu, ✅ 18v szybsze odczyty z wielu wątków, ✅ 18w szybszy DELETE i duże transakcje, ✅ 18x przegląd przed wydaniem.
 
-Do zrobienia, w tej kolejności:
+Do zrobienia:
+- **`WITH ... INSERT`/`UPDATE`/`DELETE` jako główna instrukcja** (propozycja z 18x, czeka na decyzję właściciela o kolejności).
 - **Luki SQL (opcjonalnie):** w `jsonpath` `.**{n}`, `.bigint()`/`.integer()`/`.decimal()`, metody tekstowe z PostgreSQL 19 i kody błędów `.double()`/`.number()`/
   `.boolean()`/`.string()` dla złego typu (u nas 22023, w PostgreSQL 22036).
 - **Wydajność (propozycja z benchmarku 18r):** decyzja o alokatorze (systemowy `malloc` na macOS nie skaluje się: z `mimalloc` odczyty z 8 wątków

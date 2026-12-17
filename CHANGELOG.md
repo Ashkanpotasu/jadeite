@@ -6,7 +6,15 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
-## [0.6.0] – 2026-12-17
+## [0.7.0] – unreleased
+
+Nothing yet.
+
+## [0.6.0] – finished, not yet published
+
+> **Release delayed.** Version 0.6.0 is finished, but it is not in Maven Central yet: the native libraries for 8 platforms make
+> each release about 17 MB, and the monthly publishing limit for December is used up. It will be published as soon as that is
+> resolved, in January 2027 at the latest. Until then, use 0.5.0.
 
 Focus: PostgreSQL features that applications ask for (upsert, `MERGE`, time zones), a more complete JDBC driver, and speed.
 
@@ -492,7 +500,8 @@ First public release.
   Flyway 12+ and Liquibase 5+ plugins, all inside the driver JAR.
 - **Tested** with a Spring Boot application using Hibernate with Flyway, and the same application with Liquibase.
 
-[0.6.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.6.0
+[0.7.0]: https://github.com/Ashkanpotasu/jadeite/compare/a497a08...main
+[0.6.0]: https://github.com/Ashkanpotasu/jadeite/compare/v0.5.0...a497a08
 [0.5.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.5.0
 [0.4.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.3.0

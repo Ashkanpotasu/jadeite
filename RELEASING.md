@@ -66,12 +66,26 @@ Co zawiera każda wersja: [CHANGELOG.md](CHANGELOG.md) (także na stronie <https
 
 | Wersja | Data | Uwagi |
 |---|---|---|
-| 0.6.0 | 17 grudnia 2026 | `INSERT ... ON CONFLICT`, `MERGE`, `WITH` ze zmianą danych, `NATURAL JOIN`, ramki `RANGE`/`GROUPS`, strefy czasowe, matematyka `numeric`, daty w `jsonpath`; JDBC: `cancel`, limit czasu, opis parametrów i wyniku, `Blob`/`Clob`; szybsze JOIN-y, UPDATE, DELETE i odczyty z wielu wątków |
+| 0.6.0 | **czeka na publikację** (limit Maven Central, patrz niżej) | `INSERT ... ON CONFLICT`, `MERGE`, `WITH` ze zmianą danych, `NATURAL JOIN`, ramki `RANGE`/`GROUPS`, strefy czasowe, matematyka `numeric`, daty w `jsonpath`; JDBC: `cancel`, limit czasu, opis parametrów i wyniku, `Blob`/`Clob`; szybsze JOIN-y, UPDATE, DELETE i odczyty z wielu wątków |
 | 0.5.0 | 15 grudnia 2026 | utwardzenie serwera, `UPDATE ... FROM` / `DELETE ... USING`, `to_char`/`to_date`/`to_timestamp`/`format`, `LATERAL`, indeksy `DESC`/`NULLS`/`INCLUDE`, własny silnik regex (ARE + `SIMILAR TO`), `jsonpath`, przyspieszenie odczytów/skanów/zapisów |
 | 0.4.0 | 13 grudnia 2026 | tryb serwerowy jak w H2: `JadeiteServer` w JAR-ze sterownika, URL `jdbc:jadeite:tcp://...`, własny protokół, hasło + TLS |
 | 0.3.0 | 13 grudnia 2026 | tablice jak w PostgreSQL (wielowymiarowe, elementy każdego typu), JDBC `java.sql.Array`, tablice w Hibernate, indeksy GIN `array_ops` |
 | 0.2.0 | 11 grudnia 2026 | baza w pamięci, savepointy, `TRUNCATE`, widoki (zapis przez widoki, widoki zmaterializowane), podpowiedzi w błędach |
 | 0.1.0 | 11 grudnia 2026 | pierwsze wydanie: fazy 1–8, sterownik JDBC z Hibernate, Flyway i Liquibase |
+
+### Czeka: 0.6.0
+
+Gotowa 17 grudnia 2026 w commicie `a497a08` (CI zielone), niewydana: limit Maven Central to 80 MB miesięcznie, a pięć grudniowych wydań zajęło 77,88 MB
+(jedno ma ok. 17 MB). Limit liczy się od nowa co miesiąc. Wniosek o wyjątek: `central-support@sonatype.com`. Gdy przyjdzie zgoda albo zacznie się styczeń:
+
+1. Tag na **tym** commicie, nie na `main` (tam jest już 0.7.0):
+   ```sh
+   git tag -a v0.6.0 a497a08 -m "Jadeite 0.6.0"
+   git push origin v0.6.0
+   ```
+2. Po zielonym `release`: **Publish** w portalu.
+3. Na `main`: data i link 0.6.0 w `CHANGELOG.md` (usunąć notkę „Release delayed”), 0.6.0 w `README.md`, `site/docs/index.md` i `getting-started.md`,
+   data w tabeli wyżej, usunąć ten punkt.
 
 ## Platformy
 
