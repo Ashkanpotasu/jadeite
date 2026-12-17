@@ -11,7 +11,9 @@ use super::order;
 use super::ast::{BinOp, JoinKind, SetKind};
 use super::catalog::Table;
 use super::interval::Interval;
-use super::codec::{ALL_COLUMNS, Columns, decode_columns, decode_row, push_nullable};
+use super::codec::{ALL_COLUMNS, Columns, decode_columns, decode_row, push_key, push_nullable};
+use super::plan::LockPlan;
+use crate::rowlock;
 use super::json::{self, Tree};
 use super::jsonfn;
 use super::vecfn;
@@ -981,11 +983,19 @@ impl Query {
                 self.plan.windows.iter().for_each(|w| mark(&mut needed, w.clone().exprs().map(|e| &*e)));
             }
         }
+        // klucze wierszy do blokad `FOR UPDATE`
+        for t in self.plan.locking.iter().flat_map(|l| &l.targets) {
+            t.key.iter().for_each(|&c| needed[t.offset + c] = true);
+        }
         state.prune(from, needed);
     }
 
     pub fn next(&mut self, cx: &Cx) -> Result<Option<Vec<Value>>> {
         if !self.started {
+            // „cała baza” zapada od razu, także gdy zapytanie nie znajdzie żadnego wiersza
+            if self.plan.locking.as_ref().is_some_and(|l| l.whole) && rowlock::active() {
+                rowlock::whole()?;
+            }
             self.start(cx)?;
         }
         if self.limit == Some(0) {
@@ -993,6 +1003,11 @@ impl Query {
         }
         loop {
             let Some(row) = self.input(cx)? else { return Ok(None) };
+            if let Some(l) = &self.plan.locking
+                && !lock_rows(l, &row)?
+            {
+                continue;
+            }
             let out = match self.takes {
                 true => take(&self.plan.items, row),
                 false => project(&self.plan.items, &row, Some(cx))?,
@@ -1072,6 +1087,25 @@ impl Query {
         rows.sort_by(compare_rows);
         Ok(rows.into_iter().map(|(_, row)| row).collect())
     }
+}
+
+/// `FOR UPDATE`: blokuje wiersze tabel, z których powstał wiersz wyniku (przed OFFSET i LIMIT, jak w PostgreSQL).
+/// `false` = wiersz zajęty i `SKIP LOCKED`.
+fn lock_rows(l: &LockPlan, row: &[Value]) -> Result<bool> {
+    if !rowlock::active() {
+        return Ok(true);
+    }
+    if l.whole {
+        return Ok(true); // już przy starcie zapytania
+    }
+    for t in &l.targets {
+        let mut key = Vec::with_capacity(16);
+        t.key.iter().for_each(|&c| push_key(&mut key, &row[t.offset + c]));
+        if !rowlock::lock_row(&t.table, key, t.mode, t.wait)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Porównuje wartości wyrażeń z ORDER BY.

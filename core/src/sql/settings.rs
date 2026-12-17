@@ -4,6 +4,8 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::rowlock::{self, Locks};
+
 use super::ast::Statement;
 use super::exec::{ColumnInfo, Rows};
 use super::types::{DataType, Value};
@@ -190,17 +192,36 @@ struct State {
 }
 
 /// Ustawienia w trakcie transakcji: stan sprzed niej (do przywrócenia przy rollbacku) i `SET LOCAL`.
+/// Blok jest też właścicielem blokad wierszy transakcji (`FOR UPDATE` w READ COMMITTED sterownika JDBC).
 #[derive(Debug)]
 struct Block {
     saved: Settings,
     /// Wartości obowiązujące do końca transakcji; `SET` zmienia je razem z wartościami sesji.
     local: Option<Settings>,
+    /// Numer właściciela blokad wierszy.
+    owner: u64,
+    /// Baza, w której transakcja ma blokady (zwalniane z końcem bloku).
+    locks: Option<Arc<Locks>>,
+}
+
+impl Block {
+    fn lock_count(&self) -> usize {
+        self.locks.as_ref().map_or(0, |l| l.count(self.owner))
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        if let Some(l) = &self.locks {
+            l.release_after(self.owner, 0);
+        }
+    }
 }
 
 /// Zapamiętane ustawienia sesji ([`SessionHandle::settings_mark`]).
 #[doc(hidden)]
 #[derive(Debug, Clone)]
-pub struct SettingsMark((Settings, Option<Settings>));
+pub struct SettingsMark((Settings, Option<Settings>), usize);
 
 /// Wspólny uchwyt ustawień jednej sesji: sesja, jej transakcje i połączenie JDBC widzą te same wartości.
 #[doc(hidden)]
@@ -224,7 +245,7 @@ impl SessionHandle {
         if st.block.is_some() {
             return false;
         }
-        st.block = Some(Block { saved: st.session.clone(), local: None });
+        st.block = Some(Block { saved: st.session.clone(), local: None, owner: rowlock::new_owner(), locks: None });
         true
     }
 
@@ -235,7 +256,7 @@ impl SessionHandle {
         if let Some(b) = st.block.take()
             && !commit
         {
-            st.session = b.saved;
+            st.session = b.saved.clone();
         }
     }
 
@@ -249,13 +270,39 @@ impl SessionHandle {
     /// transakcji (gdy nie ma jeszcze [`Transaction`](crate::Transaction), w której byłby savepoint).
     #[doc(hidden)]
     pub fn settings_mark(&self) -> SettingsMark {
-        SettingsMark(self.mark())
+        let locks = self.state().block.as_ref().map_or(0, Block::lock_count);
+        SettingsMark(self.mark(), locks)
     }
 
     /// Przywraca ustawienia z [`settings_mark`](Self::settings_mark) (ROLLBACK TO SAVEPOINT).
     #[doc(hidden)]
+    /// Zwalnia też blokady wierszy założone po savepoincie, jak PostgreSQL.
     pub fn restore_settings(&self, mark: &SettingsMark) {
         self.restore(mark.0.clone());
+        let st = self.state();
+        if let Some(b) = &st.block
+            && let Some(l) = &b.locks
+        {
+            l.release_after(b.owner, mark.1);
+        }
+    }
+
+    /// Numer właściciela blokad wierszy otwartego bloku transakcji.
+    pub(crate) fn block_owner(&self) -> Option<u64> {
+        self.state().block.as_ref().map(|b| b.owner)
+    }
+
+    /// Transakcja założyła blokady wierszy w `locks`; zwolni je koniec bloku.
+    pub(crate) fn keep_locks(&self, locks: &Arc<Locks>) {
+        if let Some(b) = &mut self.state().block {
+            b.locks.get_or_insert_with(|| locks.clone());
+        }
+    }
+
+    /// Czy transakcja trzyma blokady wierszy (sterownik JDBC: transakcja trwa także bez pisarza).
+    #[doc(hidden)]
+    pub fn holds_locks(&self) -> bool {
+        self.state().block.as_ref().is_some_and(|b| b.lock_count() > 0)
     }
 
     /// ROLLBACK TO SAVEPOINT: `SET` i `SET LOCAL` wykonane po savepoincie znikają (jak w PostgreSQL).

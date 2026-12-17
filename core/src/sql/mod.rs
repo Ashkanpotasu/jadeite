@@ -6,7 +6,7 @@
 mod access;
 mod array;
 mod arrayfn;
-mod ast;
+pub(crate) mod ast;
 mod catalog;
 mod codec;
 mod datetime;
@@ -209,10 +209,11 @@ pub(crate) fn indexes(p: &mut dyn PageRead) -> Result<Vec<IndexInfo>> {
     Ok(out)
 }
 
-/// `FOR UPDATE NOWAIT`, gdy pisze ktoś inny.
+/// `FOR UPDATE NOWAIT`, gdy pisze ktoś inny: pisarz mógł zmienić właśnie ten wiersz, więc NOWAIT nie czeka także na niego.
 pub fn lock_not_available() -> crate::Error {
     sql_err("55P03", "could not obtain lock on row: another transaction is writing")
 }
+
 
 /// Blokada wierszy w SELECT. Naraz pisze jedna transakcja, więc blokadą jest sama transakcja pisząca:
 /// SELECT ... FOR UPDATE ją bierze (czekając do `busy_timeout`, z `NOWAIT` – wcale) i trzyma do końca.
@@ -271,6 +272,11 @@ impl Prepared {
     /// Czy instrukcja wymaga transakcji piszącej (także SELECT z `nextval` albo `FOR UPDATE`).
     pub fn writes(&self) -> bool {
         !self.is_select() && !self.is_session_command() && self.savepoint().is_none() || self.0.sequences || self.lock().is_some() || self.has_modifying_cte()
+    }
+
+    /// Czy instrukcja zmienia coś poza wierszami tabel (sekwencje, punkty przywracania)?
+    pub fn changes_state(&self) -> bool {
+        self.0.sequences
     }
 
     /// SELECT z CTE modyfikującym (`WITH d AS (INSERT/UPDATE/DELETE ...)`) – zapisuje dane (18c).

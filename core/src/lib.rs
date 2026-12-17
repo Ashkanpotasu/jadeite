@@ -42,6 +42,7 @@ mod overflow;
 mod page;
 mod pager;
 mod restore;
+mod rowlock;
 mod session;
 mod sql;
 mod storage;
@@ -52,6 +53,7 @@ mod crash_tests;
 
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use btree::{Iter, MAX_KEY_SIZE, MAX_VALUE_SIZE, TreeStats};
@@ -165,6 +167,8 @@ fn wal_path(path: &Path) -> PathBuf {
 pub struct Db {
     pager: Pager,
     sql: sql::Shared,
+    /// Blokady pojedynczych wierszy (`FOR UPDATE` w READ COMMITTED sterownika JDBC).
+    locks: Arc<rowlock::Locks>,
 }
 
 impl Db {
@@ -214,7 +218,8 @@ impl Db {
 
     pub(crate) fn open_storage(db: Box<dyn Storage>, wal: Box<dyn Storage>, options: Options) -> Result<Db> {
         let pager = Pager::open(db, wal, &options)?;
-        Ok(Db { pager, sql: sql::Shared::default() })
+        let locks = Arc::new(rowlock::Locks::new(pager.holder(), pager.busy_timeout()));
+        Ok(Db { pager, sql: sql::Shared::default(), locks })
     }
 
     /// Numer ostatniej zatwierdzonej transakcji widocznej dla nowych odczytów. Rośnie o 1 z każdą transakcją,
@@ -233,14 +238,62 @@ impl Db {
     /// Rozpoczyna transakcję piszącą. Naraz może być tylko jedna – jeśli inna trwa,
     /// czeka do `busy_timeout`, potem zwraca [`Error::Busy`].
     pub fn begin(&self) -> Result<Transaction<'_>> {
-        Ok(Transaction::new(self.pager.begin()?, self))
+        let owner = rowlock::new_owner();
+        Ok(Transaction::new(self.writer(owner, None)?, self, owner))
     }
 
     /// Jak [`begin`](Db::begin), ale bez czekania: gdy pisze ktoś inny, od razu [`Error::Busy`].
     /// Odpowiada `SELECT ... FOR UPDATE NOWAIT` (sterownik JDBC otwiera tak transakcję dla takiej instrukcji).
     pub fn try_begin(&self) -> Result<Transaction<'_>> {
-        let view = self.pager.begin_within(Duration::ZERO)?;
-        Ok(Transaction::new(view, self))
+        let owner = rowlock::new_owner();
+        Ok(Transaction::new(self.writer(owner, Some(Duration::ZERO))?, self, owner))
+    }
+
+    /// Pisarz dla transakcji `owner`. Bez własnych blokad wierszy najpierw osłona ([`rowlock::GRACE`]).
+    /// `timeout`: `None` = `busy_timeout`.
+    fn writer(&self, owner: u64, timeout: Option<Duration>) -> Result<WriteView<'_>> {
+        self.locks.grace(owner)?;
+        self.take_writer(owner, timeout)
+    }
+
+    /// Pisarz bez osłony (także dla `FOR UPDATE`, które bierze go tylko na chwilę).
+    fn take_writer(&self, owner: u64, timeout: Option<Duration>) -> Result<WriteView<'_>> {
+        let tracked = self.locks.any();
+        if tracked {
+            self.locks.enter_writer_wait(owner)?;
+        }
+        let view = match timeout {
+            None => self.pager.begin(),
+            Some(t) => self.pager.begin_within(t),
+        };
+        if tracked {
+            self.locks.leave_writer_wait(owner);
+        }
+        let view = view?;
+        view.set_holder(owner);
+        Ok(view)
+    }
+
+    /// Instrukcja we własnej transakcji piszącej. Gdy trafi na cudzą blokadę wiersza, oddaje pisarza, czeka i zaczyna od nowa.
+    fn autocommit<T>(&self, owner: u64, timeout: Option<Duration>, mut op: impl FnMut(&mut WriteView<'_>) -> Result<T>) -> Result<T> {
+        loop {
+            let mut view = self.writer(owner, timeout)?;
+            let guard = rowlock::enter(&self.locks, owner, false, true);
+            let result = op(&mut view);
+            let blocker = rowlock::take_retry();
+            drop(guard);
+            match (result, blocker) {
+                (Err(_), Some(b)) => {
+                    drop(view);
+                    self.locks.wait_owner(owner, b)?;
+                }
+                (result, _) => {
+                    let value = result?;
+                    view.commit()?;
+                    return Ok(value);
+                }
+            }
+        }
     }
 
     /// Wstawia lub nadpisuje wartość (autocommit).
@@ -283,17 +336,14 @@ impl Db {
         if p.is_session_command() && !p.is_select() {
             p.session_command(None, None)?;
         }
-        self.execute_prepared(&p, sql, params, &Settings::default())
+        self.execute_prepared(&p, sql, params, &Settings::default(), rowlock::new_owner())
     }
 
-    fn execute_prepared(&self, p: &sql::Prepared, sql: &str, params: &[Value], settings: &Settings) -> Result<u64> {
+    fn execute_prepared(&self, p: &sql::Prepared, sql: &str, params: &[Value], settings: &Settings, owner: u64) -> Result<u64> {
         if p.is_select() {
             return Err(sql::unexpected_rows());
         }
-        let mut view = self.pager.begin()?;
-        let (n, _) = self.sql.run(&mut view, p, sql, params, None, settings)?;
-        view.commit()?;
-        Ok(n)
+        self.autocommit(owner, None, |view| Ok(self.sql.run(view, p, sql, params, None, settings)?.0))
     }
 
     /// Wykonuje SELECT we własnym snapshocie. Wiersze są czytane w miarę pobierania;
@@ -306,26 +356,24 @@ impl Db {
         if p.is_session_command() {
             return p.session_command(None, None)?.ok_or_else(sql::no_rows)?.into_ready();
         }
-        self.query_prepared(&p, sql, params, &Settings::default())
+        self.query_prepared(&p, sql, params, &Settings::default(), rowlock::new_owner())
     }
 
-    fn query_prepared(&self, p: &sql::Prepared, sql: &str, params: &[Value], settings: &Settings) -> Result<Rows<'_>> {
+    fn query_prepared(&self, p: &sql::Prepared, sql: &str, params: &[Value], settings: &Settings, owner: u64) -> Result<Rows<'_>> {
         if !p.returns_rows() {
             return Err(sql::no_rows());
         }
         if p.writes() {
-            let nowait = p.lock().is_some_and(|l| l.nowait);
-            let mut view = match nowait {
-                // komunikat jak w PostgreSQL przy NOWAIT (kod ten sam co `Error::Busy`)
-                true => self.pager.begin_within(Duration::ZERO).map_err(|e| match e {
-                    Error::Busy => sql::lock_not_available(),
-                    e => e,
-                })?,
-                false => self.pager.begin()?,
-            };
-            let rows = self.sql.run(&mut view, p, sql, params, None, settings)?.1.ok_or_else(sql::no_rows)?;
-            view.commit()?;
-            return rows.into_ready();
+            // `FOR UPDATE` blokuje tylko na czas instrukcji: wiersze sprawdza z cudzymi blokadami (NOWAIT, SKIP LOCKED), nie zapisuje ich
+            let nowait = p.lock().is_some_and(|l| l.nowait).then_some(Duration::ZERO);
+            let rows = self.autocommit(owner, nowait, |view| {
+                let rows = self.sql.run(view, p, sql, params, None, settings)?.1.ok_or_else(sql::no_rows)?;
+                rows.into_ready()
+            });
+            return rows.map_err(|e| match e {
+                Error::Busy if nowait.is_some() => sql::lock_not_available(),
+                e => e,
+            });
         }
         let snap = self.pager.snapshot();
         self.sql.query(Source::Snapshot { view: snap.view(), _guard: snap }, p, sql, params, None, settings)
@@ -517,6 +565,8 @@ pub struct Transaction<'db> {
     savepoints: Vec<SavepointMark>,
     /// Błąd przy istniejących savepointach: transakcja czeka na `ROLLBACK TO SAVEPOINT` albo rollback.
     failed: bool,
+    /// Właściciel blokad wierszy: własne blokady nie przeszkadzają w zapisie.
+    owner: u64,
 }
 
 struct SavepointMark {
@@ -526,7 +576,7 @@ struct SavepointMark {
 }
 
 impl<'db> Transaction<'db> {
-    fn new(view: WriteView<'db>, db: &'db Db) -> Self {
+    fn new(view: WriteView<'db>, db: &'db Db, owner: u64) -> Self {
         Transaction {
             view: Some(view),
             db,
@@ -534,6 +584,7 @@ impl<'db> Transaction<'db> {
             scope: Scope::Detached(None),
             savepoints: Vec::new(),
             failed: false,
+            owner,
         }
     }
 
@@ -739,16 +790,30 @@ impl<'db> Transaction<'db> {
         })
     }
 
-    fn sql<T>(&mut self, op: impl FnOnce(&mut WriteView<'_>, &mut Scope) -> Result<T>) -> Result<T> {
-        let view = match &mut self.view {
-            Some(v) if !self.failed => v,
-            _ => return Err(Error::TransactionAborted),
-        };
-        let result = op(view, &mut self.scope);
-        if result.is_err() {
-            self.fail();
+    /// Instrukcja SQL w tej transakcji. Gdy trafi na cudzą blokadę wiersza, a transakcja jeszcze nic nie zmieniła, pisarz wraca
+    /// na czas czekania (inni piszą dalej), a instrukcja wykonuje się od nowa; inaczej czeka z pisarzem w ręku.
+    fn sql<T>(&mut self, mut op: impl FnMut(&mut WriteView<'_>, &mut Scope) -> Result<T>) -> Result<T> {
+        loop {
+            let view = match &mut self.view {
+                Some(v) if !self.failed => v,
+                _ => return Err(Error::TransactionAborted),
+            };
+            let retry = self.savepoints.is_empty() && view.untouched();
+            let guard = rowlock::enter(&self.db.locks, self.owner, false, retry);
+            let result = op(view, &mut self.scope);
+            let blocker = rowlock::take_retry();
+            drop(guard);
+            if let (Err(_), Some(b)) = (&result, blocker) {
+                self.view = None; // rollback: przed tą instrukcją nic się nie zmieniło
+                self.db.locks.wait_owner(self.owner, b)?;
+                self.view = Some(self.db.writer(self.owner, None)?);
+                continue;
+            }
+            if result.is_err() {
+                self.fail();
+            }
+            return result;
         }
-        result
     }
 
     /// Zatwierdza transakcję. Po powrocie zmiany widzą nowi czytelnicy, a w trybie

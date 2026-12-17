@@ -751,3 +751,13 @@ Przy okazji: `DROP SEQUENCE ... CASCADE` w silniku (Liquibase 4 zawsze je wysył
 Testy: `./mvnw test -Dboot3` uruchamia teraz cały `LiquibaseTest` sterownika na Liquibase 4.31.1 (kompilacja z 5) i scenariusze Liquibase w aplikacji Spring Boot 3.5; ręcznie także
 4.33.0 (`-Dliquibase4.version=4.33.0`). `LiquibaseTest` sprawdza też `generateChangelog`. Liquibase 4 pamięta w procesie „nic do zrobienia” także po `rollback`, przy każdej bazie,
 dlatego test czyści `FastCheckService`.
+
+## 19f: blokady wierszy (17 grudnia 2026)
+
+Właściciel wybrał wariant B z [`row-locks.md`](row-locks.md): w transakcji JDBC READ COMMITTED `SELECT ... FOR UPDATE` bierze pisarza tylko na czas instrukcji i zapisuje zablokowane
+wiersze na liście w pamięci (`core/src/rowlock.rs`). Zapisy, klucze obce, `TRUNCATE` i `ALTER TABLE` pytają tę listę; czekanie z wykrywaniem zakleszczeń (40P01), `SKIP LOCKED`
+naprawdę pomija, `NOWAIT` patrzy na wiersz. Instrukcja, która jeszcze nic nie zmieniła, czeka bez pisarza i wykonuje się od nowa. Osłona: pisarz bez własnych blokad czeka do
+sekundy na młode blokady, więc zwykłe „zablokuj, potem zmień” nie kończy się 40P01. Tabela bez klucza głównego, widoki, podzapytania i ponad 10 000 wierszy – cała baza jak dawniej.
+
+Zmiana działania: autocommit `FOR UPDATE NOWAIT` na zablokowanym wierszu zgłasza `could not obtain lock on row in relation "t"`. Testy: `core/tests/row_locks.rs` (wiele wątków, także
+przelewy między kontami bez zgubionych zmian) i `DriverTest.selectForUpdateLocksSingleRowsUntilCommit`.

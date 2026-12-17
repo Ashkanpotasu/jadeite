@@ -1,6 +1,7 @@
 # Projekt: blokady pojedynczych wierszy (`SELECT ... FOR UPDATE`)
 
-Stan: **propozycja, czeka na decyzję właściciela** (17 grudnia 2026). Nic z tego nie jest w kodzie.
+Stan: **zrobione w 0.7.0 (krok 19f)** – właściciel wybrał wariant B (17 grudnia 2026). Kod: `core/src/rowlock.rs`, testy: `core/tests/row_locks.rs`.
+Opis działania poniżej jest opisem stanu sprzed zmiany i propozycji; szczegóły wykonania – na końcu.
 
 ## Dziś
 
@@ -50,3 +51,20 @@ które same trzymają blokady wierszy. Koszt: pierwszy zapis obok długiej bloka
 
 1. Lista blokad z testem losowym wobec prostego modelu. 2. `FOR UPDATE` i sprawdzanie przy zapisach. 3. `SKIP LOCKED`, `NOWAIT`, wykrywanie zakleszczeń, savepointy. 4. Test wielowątkowy
 (stan kont i kolejka zadań bez zgubionych i podwójnych zmian) i pomiar wydajności zapisów bez blokad.
+
+## Jak to zostało zrobione (19f)
+
+- `Session::lock_rows` (ukryte, woła je `ffi/src/conn.rs` w READ COMMITTED bez autocommit): bierze pisarza bez osłony, wykonuje SELECT z `rowlock::enter`, blokady trafiają
+  do bloku transakcji sesji (`settings::Block`: właściciel = numer bloku), pisarz wraca od razu. Blokady znikają z blokiem (`close_block`, `Drop`) albo przy powrocie do
+  savepointu (`SettingsMark` pamięta ich liczbę).
+- Blokada zapada w `Query::next` przed OFFSET i LIMIT (jak węzeł `LockRows` w PostgreSQL), z klucza głównego tabeli (`plan::LockPlan`). Czego nie da się nazwać kluczem
+  (tabela bez klucza głównego, widok, podzapytanie, widok zmaterializowany) albo ponad `MAX_ROWS` wierszy – „cała baza” jak dawniej (`rowlock::whole`): `lock_rows` zwraca
+  `None` i połączenie bierze pisarza do końca transakcji.
+- Zapisy: `rowlock::write` w `delete_rows`, `update_rows` (zmiana kolumny klucza głównego albo unikalnego = `Update`, inaczej `NoKeyUpdate`), `update_one_row`;
+  klucz obcy (`foreign::settle`) = `KeyShare` na wierszu rodzica; `TRUNCATE`, `DROP`/`ALTER TABLE` i `DELETE` bez `WHERE` = `rowlock::table` (czeka na wszystkie blokady tabeli).
+  **Nowa droga zapisu wierszy musi wołać `rowlock::write`.** Gdy nikt nic nie blokuje, to jedno sprawdzenie licznika.
+- Instrukcja, której transakcja niczego jeszcze nie zmieniła, nie czeka z pisarzem w ręku: błąd z numerem właściciela (`RETRY`), oddanie pisarza, `wait_owner`, ponowne wykonanie
+  (`Db::autocommit`, `Transaction::sql`, `Session::lock_rows`). Inaczej czeka z pisarzem, a graf oczekiwań (właściciel → właściciel, właściciel → posiadacz pisarza) wykrywa 40P01.
+- Osłona `GRACE` = 1 s (`Locks::grace` w `Db::writer`): pisarz bez własnych blokad czeka na właścicieli blokad młodszych niż sekunda.
+- Autocommit `FOR UPDATE NOWAIT` czeka teraz na pisarza tylko zero sekund i daje 55P03 z dawnym tekstem, gdy ktoś pisze; trafienie na zablokowany wiersz – `could not obtain lock
+  on row in relation "t"` jak w PostgreSQL.

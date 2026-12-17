@@ -2,8 +2,11 @@
 
 
 
+use std::time::Duration;
+
+use crate::rowlock;
 use crate::sql::{self, Prepared, SessionHandle, Settings};
-use crate::{Db, ReadTransaction, Result, Rows, StatementInfo, Transaction, Value};
+use crate::{Db, Error, ReadTransaction, Result, Rows, StatementInfo, Transaction, Value};
 
 /// Sesja: wykonuje SQL jak [`Db`], ale pamięta ustawienia zmienione przez `SET`
 /// (np. `SET TIME ZONE 'Europe/Warsaw'`), aż do końca sesji albo `RESET`. Odpowiednik jednego
@@ -49,7 +52,8 @@ impl<'db> Session<'db> {
             p.session_command_in(&self.handle)?;
             return Ok(0);
         }
-        self.db.execute_prepared(&p, sql, params, &self.handle.current())
+        let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
+        self.db.execute_prepared(&p, sql, params, &self.handle.current(), owner)
     }
 
     /// Jak [`Db::query`]; przyjmuje też `SHOW`.
@@ -61,23 +65,74 @@ impl<'db> Session<'db> {
             }
             return p.session_command_in(&self.handle)?.ok_or_else(sql::no_rows)?.into_ready();
         }
-        self.db.query_prepared(&p, sql, params, &self.handle.current())
+        let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
+        self.db.query_prepared(&p, sql, params, &self.handle.current(), owner)
     }
 
     /// Transakcja pisząca z ustawieniami tej sesji – patrz [`Db::begin`].
     pub fn begin(&self) -> Result<Transaction<'db>> {
-        self.with_scope(self.db.begin()?)
+        self.begin_within(None)
     }
 
     /// Jak [`begin`](Session::begin), ale bez czekania – patrz [`Db::try_begin`].
     pub fn try_begin(&self) -> Result<Transaction<'db>> {
-        self.with_scope(self.db.try_begin()?)
+        self.begin_within(Some(Duration::ZERO))
     }
 
-    fn with_scope(&self, mut tx: Transaction<'db>) -> Result<Transaction<'db>> {
+    /// Transakcja należy do bloku sesji: blokady wierszy założone w nim wcześniej są jej własne.
+    fn begin_within(&self, timeout: Option<Duration>) -> Result<Transaction<'db>> {
         let owns = self.handle.open_block();
+        let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
+        let view = match self.db.writer(owner, timeout) {
+            Ok(v) => v,
+            Err(e) => {
+                if owns {
+                    self.handle.close_block(false);
+                }
+                return Err(e);
+            }
+        };
+        let mut tx = Transaction::new(view, self.db, owner);
         tx.scope = Scope::Session { handle: self.handle.clone(), owns };
         Ok(tx)
+    }
+
+    /// `SELECT ... FOR UPDATE` w otwartym bloku transakcji bez trzymania pisarza (READ COMMITTED sterownika JDBC):
+    /// pisarz tylko na czas instrukcji, zablokowane wiersze zostają w bloku do jego końca. `None` = tych wierszy nie da się
+    /// zablokować pojedynczo (np. tabela bez klucza głównego) – wtedy wołający bierze pisarza na całą transakcję, jak dawniej.
+    #[doc(hidden)]
+    pub fn lock_rows(&self, sql: &str, params: &[Value]) -> Result<Option<Rows<'static>>> {
+        let p = self.db.sql.prepare(sql, params)?;
+        let Some(owner) = self.handle.block_owner() else { return Ok(None) };
+        if p.lock().is_none() || p.has_modifying_cte() || p.changes_state() {
+            return Ok(None);
+        }
+        let locks = &self.db.locks;
+        let mark = locks.count(owner);
+        let nowait = p.lock().is_some_and(|l| l.nowait).then_some(Duration::ZERO);
+        loop {
+            let mut view = self.db.take_writer(owner, nowait).map_err(|e| match e {
+                Error::Busy if nowait.is_some() => sql::lock_not_available(),
+                e => e,
+            })?;
+            let guard = rowlock::enter(locks, owner, true, true);
+            let result = self.db.sql.run(&mut view, &p, sql, params, None, &self.handle.current());
+            let result = result.and_then(|(_, rows)| rows.ok_or_else(sql::no_rows)?.into_ready::<'static>());
+            let (blocker, whole) = (rowlock::take_retry(), rowlock::take_whole());
+            drop(guard);
+            drop(view); // nic nie zmieniono: oddanie pisarza
+            if locks.count(owner) > mark {
+                self.handle.keep_locks(locks);
+            }
+            if whole {
+                locks.release_after(owner, mark);
+                return Ok(None);
+            }
+            match (result, blocker) {
+                (Err(_), Some(b)) => locks.wait_owner(owner, b)?,
+                (result, _) => return result.map(Some),
+            }
+        }
     }
 
     /// Transakcja czytająca z ustawieniami tej sesji – patrz [`Db::read`].

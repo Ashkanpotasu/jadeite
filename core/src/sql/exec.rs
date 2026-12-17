@@ -28,6 +28,7 @@ use super::zone::{self, RowsZone, SessionZone};
 use crate::btree::{BTree, MAX_KEY_SIZE, Root, Source};
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::{PageRead, ReadSnapshot, WriteView};
+use crate::rowlock::{self, Mode};
 
 pub use describe::Description;
 pub(super) use describe::{describe, infer, unset};
@@ -603,8 +604,14 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
     match &p.stmt {
         Statement::Empty => {}
         Statement::CreateTable(c) => ddl::create_table(w, env, c)?,
-        Statement::DropTable { names, if_exists, cascade } => ddl::drop_tables(w, names, *if_exists, *cascade)?,
-        Statement::AlterTable { name, if_exists, actions } => ddl::alter_table(w, env, name, *if_exists, actions)?,
+        Statement::DropTable { names, if_exists, cascade } => {
+            names.iter().try_for_each(|n| rowlock::table(&n.text))?;
+            ddl::drop_tables(w, names, *if_exists, *cascade)?;
+        }
+        Statement::AlterTable { name, if_exists, actions } => {
+            rowlock::table(&name.text)?;
+            ddl::alter_table(w, env, name, *if_exists, actions)?;
+        }
         Statement::CreateView { name, or_replace, columns, query, text, check } => {
             view::create_view(w, env, name, *or_replace, columns, query, text, *check)?;
         }
@@ -642,7 +649,10 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
             return data_change(w, env, &p.stmt, &mut None);
         }
         Statement::With { list, body } => return with_changes(w, env, list, Some(body)),
-        Statement::Truncate { names, restart, cascade } => ddl::truncate(w, env, names, *restart, *cascade)?,
+        Statement::Truncate { names, restart, cascade } => {
+            names.iter().try_for_each(|n| rowlock::table(&n.text))?;
+            ddl::truncate(w, env, names, *restart, *cascade)?;
+        }
         Statement::Explain(s) => return Ok(Outcome { count: 0, rows: Some(explain(Source::Borrowed(w), env, s)?) }),
         Statement::Set { .. } | Statement::Reset { .. } | Statement::Show { .. } => return Err(super::settings::no_session()),
         Statement::Savepoint(c) => return Err(super::outside_transaction(c)),
@@ -1100,6 +1110,7 @@ fn update_one_row(
 ) -> Result<Vec<u8>> {
     check_row(t, checks, new)?;
     let new_key = if t.primary_key.is_empty() { key.to_vec() } else { checked_key(t, new)? };
+    rowlock::write(&t.name, key, if new_key != key { Mode::Update } else { Mode::NoKeyUpdate })?;
     if new_key != key {
         BTree::new(&mut *w, t.tree()).delete(key)?;
         t.indexes.iter().try_for_each(|ix| remove_index_entry(w, ix, key, old))?;
@@ -1393,6 +1404,7 @@ pub(super) fn delete_rows(
     effects: &mut Effects,
 ) -> Result<()> {
     for (key, row) in &rows {
+        rowlock::write(&t.name, key, Mode::Update)?;
         BTree::new(&mut *w, t.tree()).delete(key)?;
         t.indexes.iter().try_for_each(|ix| remove_index_entry(w, ix, key, row))?;
         env.touch(t, key);
@@ -1414,6 +1426,12 @@ pub(super) fn update_rows(
 ) -> Result<()> {
     let affected: Vec<usize> = (0..t.indexes.len()).filter(|&i| t.indexes[i].depends_on(set)).collect();
     let checks = bind_checks(t, env)?;
+    if rowlock::active() {
+        // zmiana kolumny klucza (głównego albo unikalnego, na który mogą wskazywać klucze obce) to mocniejsza blokada
+        let key = |c: &usize| t.primary_key.contains(c) || t.indexes.iter().any(|ix| ix.unique && ix.columns.contains(c));
+        let mode = if set.iter().any(key) { Mode::Update } else { Mode::NoKeyUpdate };
+        rows.iter().try_for_each(|(key, _, _)| rowlock::write(&t.name, key, mode))?;
+    }
     let mut moved = Vec::new();
     let mut entries = Vec::new();
     for (key, old, new) in &rows {
@@ -1692,6 +1710,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
         && env.changes.is_none()
         && env.shared.objects.referrers(w, env.private, &t.name)?.is_empty()
     {
+        rowlock::table(&t.name)?;
         for ix in &t.indexes {
             catalog::clear_index_storage(&mut *w, ix)?;
         }

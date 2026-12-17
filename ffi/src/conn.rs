@@ -183,7 +183,7 @@ impl Conn {
     /// Czy trwa transakcja (jest pisarz, snapshot, savepoint albo błąd czekający na rollback). Savepoint sprzed
     /// pisarza w READ COMMITTED blokuje zmianę izolacji: w SERIALIZABLE każdy savepoint musi mieć odpowiednik w rdzeniu.
     pub fn in_transaction(&self) -> bool {
-        self.writer.is_some() || self.reader.is_some() || self.failed || !self.savepoints.is_empty()
+        self.writer.is_some() || self.reader.is_some() || self.failed || !self.savepoints.is_empty() || self.session.holds_locks()
     }
 
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Outcome, Error> {
@@ -271,8 +271,14 @@ impl Conn {
             self.begin(info.lock)?;
             return self.run(sql, params);
         }
+        if !self.autocommit && info.lock.is_some() {
+            // SELECT ... FOR UPDATE: blokady pojedynczych wierszy, pisarz tylko na czas instrukcji
+            if let Some(rows) = self.db.attach(&self.session).lock_rows(sql, params)? {
+                return Ok(Outcome::Rows(Cursor::Ready(rows)));
+            }
+            // wierszy nie da się wskazać (np. tabela bez klucza głównego): blokadą jest pisarz do końca transakcji, jak dawniej
+        }
         if !self.autocommit && info.writes {
-            // także SELECT ... FOR UPDATE: blokadą jest pisarz trzymany do końca transakcji
             self.begin(info.lock)?;
             return self.run(sql, params);
         }

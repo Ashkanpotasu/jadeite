@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::ast::{Action, BinOp};
 use super::catalog::{self, ForeignKey, Table};
-use super::codec::{push_key, push_part};
+use super::codec::{index_target, push_key, push_part};
 use super::access::equality_access;
 use super::exec::{Env, default_expr, delete_rows, key_text, matching_up_to, set_detail, update_rows};
 use super::run::group_key;
@@ -17,6 +17,7 @@ use super::types::{Value, cast};
 use crate::btree::BTree;
 use crate::error::{Error, Result, sql_err};
 use crate::pager::{PageRead, WriteView};
+use crate::rowlock::{self, Mode};
 
 #[derive(Default)]
 pub struct Effects {
@@ -48,6 +49,11 @@ pub fn key_of(row: &[Value], columns: &[usize]) -> Option<Vec<Value>> {
 
 /// Czy w tabeli docelowej jest wiersz o tym kluczu?
 pub fn parent_exists<P: PageRead>(p: P, parent: &Table, f: &ForeignKey, key: &[Value]) -> Result<bool> {
+    Ok(parent_row(p, parent, f, key)?.is_some())
+}
+
+/// Klucz wiersza w tabeli docelowej o tym kluczu obcym.
+fn parent_row<P: PageRead>(p: P, parent: &Table, f: &ForeignKey, key: &[Value]) -> Result<Option<Vec<u8>>> {
     let target = parent.positions(&f.target)?;
     let (root, index, order) = parent
         .unique_key(&target)
@@ -59,7 +65,11 @@ pub fn parent_exists<P: PageRead>(p: P, parent: &Table, f: &ForeignKey, key: &[V
             None => push_key(&mut k, v),
         }
     }
-    Ok(BTree::new(p, root).get(&k)?.is_some())
+    let Some(value) = BTree::new(p, root).get(&k)? else { return Ok(None) };
+    Ok(Some(match index {
+        Some(ix) => index_target(parent, ix, &k, &value)?.to_vec(),
+        None => k,
+    }))
 }
 
 /// Wiersze tabeli, których kolumny mają jedną z podanych wartości (najwyżej `limit`).
@@ -174,7 +184,12 @@ impl Effects {
             let parent = env.existing(w, &f.table)?;
             let mut seen = HashSet::new();
             for key in &c.keys {
-                if (c.keys.len() > 1 && !seen.insert(group_key(key))) || parent_exists(&mut *w, &parent, f, key)? {
+                if c.keys.len() > 1 && !seen.insert(group_key(key)) {
+                    continue;
+                }
+                if let Some(row) = parent_row(&mut *w, &parent, f, key)? {
+                    // wiersz nadrzędny nie może zniknąć ani zmienić klucza, dopóki ktoś inny ma na nim FOR UPDATE (jak FOR KEY SHARE w PostgreSQL)
+                    rowlock::write(&parent.name, &row, Mode::KeyShare)?;
                     continue;
                 }
                 // wiersz wskazujący mogła w międzyczasie usunąć kaskada

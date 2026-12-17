@@ -16,6 +16,7 @@ use super::types::{DataType, Value, parse_text};
 use super::window::Window;
 use super::zone;
 use crate::error::{Error, Result, sql_err, sql_err_at};
+use crate::rowlock::Mode;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SortKey {
@@ -51,6 +52,64 @@ pub struct SelectPlan {
     pub offset: Option<Bound>,
     /// Kolumny, które są literałami bez typu (UNION nada im typ z innych zapytań).
     pub untyped: Vec<usize>,
+    /// `FOR UPDATE` i pokrewne: które wiersze blokować (0.7.0, 19f).
+    pub locking: Option<Box<LockPlan>>,
+}
+
+/// Blokady wierszy jednego poziomu zapytania z `FOR UPDATE`. Klucz wiersza każdej tabeli powstaje z kolumn jej klucza
+/// głównego w wierszu z FROM, tuż przed OFFSET i LIMIT (jak węzeł LockRows w PostgreSQL).
+#[derive(Debug, Clone)]
+pub struct LockPlan {
+    pub targets: Vec<LockTarget>,
+    /// Któregoś źródła nie da się blokować wierszami (podzapytanie, widok, tabela bez klucza głównego): blokada całej bazy.
+    pub whole: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LockTarget {
+    pub table: String,
+    /// Numer pierwszej kolumny tabeli w wierszu z FROM.
+    pub offset: usize,
+    /// Kolumny klucza głównego (numerowane w tabeli).
+    pub key: Vec<usize>,
+    pub mode: Mode,
+    pub wait: LockWait,
+}
+
+/// Plan blokad: źródła z FROM (nazwa widoczna, rodzaj, numer pierwszej kolumny). Kilka klauzul dla jednej tabeli = najsilniejsza blokada,
+/// a z czekania `NOWAIT` przed `SKIP LOCKED` (jak w PostgreSQL).
+fn lock_plan(locks: &[Lock], leaves: &[(&str, &NodeKind, usize)]) -> Option<Box<LockPlan>> {
+    if locks.is_empty() {
+        return None;
+    }
+    let mut plan = LockPlan { targets: Vec::new(), whole: false };
+    for &(name, kind, offset) in leaves {
+        let mut chosen: Option<(Mode, LockWait)> = None;
+        for l in locks {
+            let applies = match l.of.is_empty() {
+                true => matches!(kind, NodeKind::Table(_) | NodeKind::Select(_) | NodeKind::LateralSelect(_)),
+                false => l.of.iter().any(|n| n.text == name),
+            };
+            if applies {
+                let rank = |w: LockWait| match w {
+                    LockWait::Block => 0,
+                    LockWait::SkipLocked => 1,
+                    LockWait::NoWait => 2,
+                };
+                let (mode, wait) = chosen.unwrap_or((Mode::KeyShare, LockWait::Block));
+                let new = Mode::of(l.strength);
+                chosen = Some((mode.max(new), if rank(l.wait) > rank(wait) { l.wait } else { wait }));
+            }
+        }
+        let Some((mode, wait)) = chosen else { continue };
+        match kind {
+            NodeKind::Table(t) if !t.primary_key.is_empty() && t.materialized.is_none() => {
+                plan.targets.push(LockTarget { table: t.name.clone(), offset, key: t.primary_key.clone(), mode, wait });
+            }
+            _ => plan.whole = true,
+        }
+    }
+    Some(Box::new(plan))
 }
 
 /// Źródło wierszy. Wyrażenia numerują kolumny od początku wiersza swojego węzła.
@@ -797,8 +856,11 @@ pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan
             if !s.locks.is_empty() {
                 check_locks(&s.locks, &[(leaf.visible, &leaf.kind, false)])?;
             }
+            let locking = lock_plan(&s.locks, &[(leaf.visible, &leaf.kind, 0)]);
             let node = Node { width: leaf.table.columns.len(), filter: None, kind: leaf.kind };
-            return cx.select(s, targets, &[ScopeTable { visible: leaf.visible, table: &leaf.table, offset: 0 }], &[], Some(node));
+            let (mut plan, columns) = cx.select(s, targets, &[ScopeTable { visible: leaf.visible, table: &leaf.table, offset: 0 }], &[], Some(node))?;
+            plan.locking = locking;
+            return Ok((plan, columns));
         }
         Some(f) => f,
     };
@@ -813,6 +875,17 @@ pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan
     let mut tables: Vec<ScopeTable> = Vec::with_capacity(leaves.len());
     let mut kinds = Vec::with_capacity(leaves.len());
     let mut offset = 0;
+    let locking = match s.locks.is_empty() {
+        true => None,
+        false => {
+            let mut at = 0;
+            let described: Vec<_> = leaves.iter().map(|l| {
+                at += l.table.columns.len();
+                (l.visible, &l.kind, at - l.table.columns.len())
+            }).collect();
+            lock_plan(&s.locks, &described)
+        }
+    };
     for Leaf { visible, table, kind, pos } in &mut leaves {
         if !visible.is_empty() && tables.iter().any(|t| t.visible == *visible) {
             return Err(sql_err_at("42712", format!("table name \"{visible}\" specified more than once"), *pos));
@@ -822,7 +895,9 @@ pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan
         offset += table.columns.len();
     }
     let (node, merged) = cx.node(f, &tables, &mut kinds, &mut 0)?;
-    cx.select(s, targets, &tables, &merged, Some(node))
+    let (mut plan, columns) = cx.select(s, targets, &tables, &merged, Some(node))?;
+    plan.locking = locking;
+    Ok((plan, columns))
 }
 
 /// Dla każdego liścia FROM (w kolejności `leaves`): czy leży po stronie uzupełnianej NULL-ami w złączeniu zewnętrznym.
@@ -957,7 +1032,7 @@ impl Context<'_> {
             }
             node.find_keys();
         }
-        Ok((SelectPlan { from, filter, group, windows, items, distinct: s.distinct, order, limit, offset, untyped }, columns))
+        Ok((SelectPlan { from, filter, group, windows, items, distinct: s.distinct, order, limit, offset, untyped, locking: None }, columns))
     }
 }
 

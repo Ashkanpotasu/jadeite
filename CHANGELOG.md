@@ -30,10 +30,20 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - Conditions such as `id = 1 OR id = 2`, where every part names a complete primary key, now read those rows directly.
 - **Liquibase 4** (Spring Boot 3): the plugin now works with Liquibase 4.31 and later as well as Liquibase 5.
 - `DROP SEQUENCE ... CASCADE`, which also removes the column defaults that use the sequence.
+- **Row-level locks for `SELECT ... FOR UPDATE`** in JDBC transactions (READ COMMITTED, the default): `FOR UPDATE`, `FOR NO KEY UPDATE`,
+  `FOR SHARE` and `FOR KEY SHARE` lock the selected rows until commit or rollback, with the conflict rules of PostgreSQL, instead of the whole
+  database. Other connections keep writing other rows, `SKIP LOCKED` skips locked rows (so several workers can share a job queue), `NOWAIT`
+  fails only on a locked row, `ROLLBACK TO SAVEPOINT` releases the locks taken after the savepoint, and transactions waiting for each other get
+  `40P01` (deadlock detected). An application that holds a lock on one connection and writes through another, as Keycloak does during its
+  migrations, no longer waits for itself. Writes, foreign-key checks, `TRUNCATE` and `ALTER TABLE` wait for the locks they conflict with.
+  Rows of a table without a primary key, of a view or of a subquery, and more than 10,000 rows in one transaction, still lock the whole database.
 - Regular expressions: the newline modes `p`, `m` and `s`, both as flags of the `regexp_*` functions and inside the pattern (`(?p)`).
 
 ### Changed
 
+- A transaction that starts writing while another transaction has held row locks for less than a second waits up to that second for it to
+  finish. This keeps the common "lock a row, then change it" pattern free of deadlocks while only one transaction writes at a time.
+- `SELECT ... FOR UPDATE NOWAIT` in autocommit mode reports `could not obtain lock on row in relation "t"` when the row is locked.
 - The native library uses the `mimalloc` allocator on macOS and Alpine Linux (musl), where the system allocator slows down with many
   threads. On macOS, primary-key reads from 8 threads are about 1.9 times faster and bulk inserts 16% faster; on Alpine the reads are 3.5 to
   4 times faster and bulk inserts 25% faster. Other platforms keep the system allocator.

@@ -40,7 +40,7 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -495,6 +495,8 @@ pub(crate) struct Pager {
     read_state: Vec<Padded<Mutex<ReadState>>>,
     writer: Mutex<Option<WriterState>>,
     writer_free: Condvar,
+    /// Właściciel blokad wierszy, który trzyma pisarza (0 = nieznany); ustawia `Db`, zeruje oddanie pisarza.
+    holder: Arc<AtomicU64>,
     sync_lock: Mutex<()>,
     sync_state: Mutex<SyncState>,
     /// Ustawiane po błędzie fsync lub checkpointu: stan pliku jest niepewny, więc dalsze
@@ -629,6 +631,7 @@ impl Pager {
                 last_time,
             })),
             writer_free: Condvar::new(),
+            holder: Arc::default(),
             sync_lock: Mutex::new(()),
             sync_state: Mutex::new(SyncState { durable_lsn: 0, waiting: VecDeque::new() }),
             poisoned: AtomicBool::new(false),
@@ -810,6 +813,15 @@ impl Pager {
         self.begin_within(self.busy_timeout)
     }
 
+    /// Wspólny znacznik właściciela pisarza (dla blokad wierszy).
+    pub fn holder(&self) -> Arc<AtomicU64> {
+        self.holder.clone()
+    }
+
+    pub fn busy_timeout(&self) -> Duration {
+        self.busy_timeout
+    }
+
     /// Jak [`begin`](Pager::begin), ale czeka najwyżej `timeout` (zero = wcale).
     pub fn begin_within(&self, timeout: Duration) -> Result<WriteView<'_>> {
         let deadline = Instant::now().checked_add(timeout);
@@ -853,6 +865,7 @@ impl Pager {
     }
 
     fn release(&self, st: WriterState) {
+        self.holder.store(0, Ordering::Release);
         *lock(&self.writer) = Some(st);
         self.writer_free.notify_one();
     }
@@ -1416,6 +1429,16 @@ pub(crate) struct WriteView<'a> {
 impl WriteView<'_> {
     fn st(&mut self) -> &mut WriterState {
         self.st.as_mut().expect("write transaction already finished")
+    }
+
+    /// Czy transakcja jeszcze niczego nie zmieniła? Taką można porzucić i zacząć od nowa bez skutków.
+    pub fn untouched(&self) -> bool {
+        self.dirty.is_empty() && !self.header_dirty && self.points.is_empty() && self.st.as_ref().is_some_and(|st| st.wal.pending.is_empty())
+    }
+
+    /// Ustawia właściciela blokad wierszy, który trzyma tego pisarza.
+    pub fn set_holder(&self, owner: u64) {
+        self.pager.holder.store(owner, Ordering::Release);
     }
 
     /// Czy ta transakcja zmieniła schemat (CREATE/DROP TABLE)? Jej numer wersji schematu jest

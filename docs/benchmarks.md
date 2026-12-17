@@ -402,3 +402,16 @@ Czterdziesta piąta sesja – mimalloc 3 wobec 2 na Linuksie w CI (17 grudnia 20
 | szczyt pamięci | +5% / +4% | +5% / +5% | +7% / +7% | +7% / +7% |
 
 Obie wersje są równie szybkie, więc `v2` nic nie kosztuje. Decyzja o glibc bez zmian.
+
+## 19f: blokady wierszy a zapisy bez blokad (18 grudnia 2026, macOS arm64)
+
+Każdy zapis sprawdza teraz, czy ktoś trzyma blokady wierszy (jeden licznik). Program pomocniczy (poza repozytorium): baza w pamięci, 200 tys. operacji,
+wersja sprzed zmiany i nowa na zmianę, po 5 przebiegów, mediany:
+
+| Operacja | przed | po | różnica |
+|---|---|---|---|
+| INSERT w autocommit | 587,6 tys./s | 584,2 tys./s | −0,6% |
+| UPDATE po kluczu w autocommit | 395,1 tys./s | 392,7 tys./s | −0,6% |
+| UPDATE po kluczu w jednej transakcji | 1476 tys./s | 1456 tys./s | −1,4% |
+
+Różnice mieszczą się w szumie pomiaru.

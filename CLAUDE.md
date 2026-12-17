@@ -19,7 +19,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19e (Liquibase 4). **0.6.0 jest gotowa, ale niewydana**: czeka na
+Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19f (blokady wierszy). **0.6.0 jest gotowa, ale niewydana**: czeka na
 wyjątek od limitu Maven Central albo na styczeń 2027; tag `v0.6.0` trafi na gałąź `release-0.6`, nie na `main` (`RELEASING.md`, „Czeka: 0.6.0”; kopia robocza
 gałęzi: `../jadeite-0.6`). Na `main` trwa
 praca nad 0.7.0 (wersje `0.7.0-SNAPSHOT` w Javie i `0.7.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0. Następny krok: lista „Do zrobienia”.
@@ -114,18 +114,19 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 ✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
 ✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie, ✅ 18t szybszy JOIN i GROUP BY, ✅ 18u szybszy UPDATE po kluczu, ✅ 18v szybsze odczyty z wielu wątków, ✅ 18w szybszy DELETE i duże transakcje, ✅ 18x przegląd przed wydaniem, ✅ 18y kilka zmian tego samego wiersza w `WITH`.
 
-Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4.
+Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4, ✅ 19f blokady wierszy (`FOR UPDATE` w JDBC, wariant B z `docs/row-locks.md`).
 
 Do zrobienia, w tej kolejności (właściciel, 17 grudnia 2026):
 Braki znalezione w próbie 19d (PetClinic działa bez zmian; opis w `docs/history.md`):
-1. **Blokady wierszy:** `FOR UPDATE` na jednym połączeniu i zapis na drugim czekają na siebie (Keycloak trzyma tak blokadę migracji). Duża zmiana modelu:
-   projekt w [`docs/row-locks.md`](docs/row-locks.md) **czeka na decyzję właściciela**, bez niej nie zmieniać silnika.
-2. Drobne: `prepareCall` dla zwykłego SQL (`select current_schema()`), `SET synchronous_commit`, krotka równa podzapytaniu.
+1. Drobne: `prepareCall` dla zwykłego SQL (`select current_schema()`), `SET synchronous_commit`, krotka równa podzapytaniu.
 
 Pomysły bez kolejności: wobec SQLite najsłabsze są UPDATE, zapis masowy z indeksami i zakres 20 wierszy z JOIN-em (po 1,6×); dodatkowe sondy zgodności CI dla regex
 (dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
 `***:a\.b` vs `***=a\.b`, `(?#komentarz)`, `a{1`/`a{`/`a{2}`, `SIMILAR TO` (`%`, `_`, klasy, grupy, `{n}`, eskap),
 `substring FOR` (z/bez markerów, zły escape), `regexp_instr` occurrence 2/3, split/count z `g`, replacement `\0`/`\1\2`.
+
+**Do omówienia z właścicielem** (17 grudnia 2026, jego pomysł): obsługa starszych wersji – Javy poniżej 22 (to oznacza JNI zamiast FFM, decyzja trudna
+do wycofania), Hibernate 5, Spring Boot 2 i starszego Flyway, bo mało projektów działa na najnowszych. Bez decyzji nic nie zmieniać.
 
 Na później, bez decyzji: `COLLATE` (porównania bez wielkości liter), proste funkcje i wyzwalacze, dialekt MariaDB. Dialekt dopiero, gdy ten z PostgreSQL będzie dojrzały, format
 stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sprawdzany na prawdziwym MariaDB, nie jak tryby H2. Warstwy „na dialekty” na zapas nie budujemy.
@@ -195,6 +196,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/vector.rs` | `Vector` (f32), `HalfVec` (f16), `SparseVec` (8d1): tekst jak w pgvector (parser jak `strtof`, błędy jak w pgvector), postać w wierszu i klucz indeksu (format 15), porównanie jak w pgvector, jądra odległości (`dense`, `sparse`: suma w f32 po kolei, jak pgvector bez SIMD), `f16` ↔ `f32` |
 | `src/sql/bits.rs` | `BitString` – `bit(n)` i `bit varying(n)` jak w PostgreSQL (tekst `B'..'`/`X'..'`, `&`, `\|`, `#`, przesunięcia, rzutowania z liczb i na liczby), odległości Hamminga i Jaccarda z pgvector |
 | `src/sql/hnsw.rs` | Indeks HNSW (8d2b): klasy operatorów (`Ops`, 14 jak w pgvector), `WITH` (`options` → `Spec`), postać wektora w węźle (`entry_value`, `Point`, `distance`), strony grafu i rekordy węzłów (`Graph`: wstawianie, usuwanie z naprawą sąsiedztw, `clear`, `destroy`), wyszukiwanie z `iterative_scan` (`Search`), sprawdzanie integralności (`check`) |
+| `src/rowlock.rs` | Blokady wierszy (0.7.0, 19f): `Locks` (lista zajętych wierszy, właściciele, graf oczekiwań → 40P01, osłona `GRACE`), zmienne wątku `enter`/`lock_row`/`write`/`table`, ponowienie instrukcji (`take_retry`), „cała baza” (`whole`); opis w `docs/row-locks.md` |
 | `src/interrupt.rs` | Przerywanie instrukcji (0.6.0, 18n): `Interrupt` (`cancel`, `run` z limitem czasu), `check` w pętlach, `shield` na czas commitu i rollbacku |
 | `src/session.rs`, `src/sql/settings.rs` | Sesja SQL (`Session`, `Db::session`) i jej ustawienia (`SET`/`RESET`/`SHOW`, `SessionHandle`, bloki transakcji, `Scope` transakcji) – parametry `hnsw.*` jak w pgvector i `TimeZone` |
 | `src/sql/vecfn.rs` | Wiązanie i wykonanie operatorów i funkcji wektorów i bitów (`Bound::Vec(Box<VecCall>)`): wybór wariantu jak w PostgreSQL z pgvector (`resolve`: rzutowania niejawne tylko `vector` → `halfvec` → `sparsevec`, najwięcej dokładnych trafień, remis → 42725), odległości, `+ - * \|\|`, `l2_normalize`, `subvector`, `binary_quantize`, `ARRAY[...]::vector` (`from_array`), agregaty `avg`/`sum` |
@@ -221,6 +223,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–21 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS, 21 z typem `jsonpath` – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture`/`write_format20_fixture`/`write_format21_fixture` z `#[ignore]`) |
 | `tests/differential.rs`, `tests/corruption.rs` | Testy losowe bez wzorca z zewnątrz (audyt, grudzień 2026): te same zapytania na tabeli z indeksami i bez nich (każdy sposób dostępu musi dać to co pełny skan; też po zmianach danych i z pamięci planów), zapis przez widoki z `CHECK OPTION` wobec modelu reguł PostgreSQL; strony uszkodzone z poprawną sumą kontrolną – nigdy panika, przepełnienie stosu ani pętla. Rundy i ziarno: `JADEITE_DIFF_ROUNDS`/`JADEITE_DIFF_SEED`, `JADEITE_CORRUPT_ROUNDS`/`JADEITE_CORRUPT_SEED` (dłuższe przebiegi przy zmianach planera lub formatu) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami); linia `-- timezone: ...` w `.sql` ustawia strefę sesji |
+| `tests/row_locks.rs` | Blokady wierszy z wielu wątków: osłona, `SKIP LOCKED`/`NOWAIT`, savepointy, 40P01, klucze obce i DDL, „cała baza”, przelewy bez zgubionych zmian |
 | `tests/session_zone.rs` | Strefa sesji: zasięg ustawienia, zapisane wyrażenia, indeksy przy różnych strefach; `tests/data/zoned_index.jdt` = plik sprzed 18l z indeksami zależnymi od strefy |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
 | `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`), 8 = baza w pamięci (`mem:` w ścieżce, klucz `keepAlive`), 9 = podpowiedź (`hint`) w błędach, 10 = flagi `jd_execute` (bit 1 = zapytanie `DatabaseMetaData`: widoki zmaterializowane w `information_schema`), 11 = tablice (`Value::Array` tag 25, kolumna `ARRAY` tag 26), 12 = opcje części indeksu w `jd_indexes` (`DESC`, `NULLS FIRST`), 13 = `jsonpath` (wartość 26, kolumna 27), 14 = `timestamptz` z przesunięciem strefy sesji (tag 12: µs i64 + sekundy i32), 15 = `jd_cancel` oraz numer instrukcji i limit czasu w `jd_execute`, 16 = `jd_describe` zwraca typy parametrów, 17 = także kolumny wyniku, 18 = `jd_stop_keep_alive` |
@@ -881,9 +884,12 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   (postać wyjściowa), choć `true::text` = `true`.
 - **`SELECT ... FOR UPDATE`** (9b+ krok 2; także `NO KEY UPDATE`, `SHARE`, `KEY SHARE`, `OF`, `NOWAIT`, `SKIP LOCKED`, przed lub za
   LIMIT): w modelu jednego pisarza blokadą jest sama transakcja pisząca. Taki SELECT ma `writes()` = true (`Parsed::lock`), więc
-  `Db::query` wykonuje go jako transakcję piszącą (autocommit: blokada na czas instrukcji, jak w PostgreSQL), a JDBC w READ COMMITTED
-  bierze pisarza przy tej instrukcji i trzyma do `commit` – zgubiona aktualizacja jest niemożliwa. `NOWAIT` = `Pager::begin_within(0)`
-  → 55P03; `SKIP LOCKED` czeka (pominięcie „zablokowanych” wierszy przy blokadzie całej bazy pominęłoby wszystkie). Snapshot tylko
+  `Db::query` wykonuje go jako transakcję piszącą (autocommit: blokada na czas instrukcji, jak w PostgreSQL). JDBC w READ COMMITTED (0.7.0, 19f,
+  decyzja właściciela: wariant B z `docs/row-locks.md`) blokuje **pojedyncze wiersze** (`src/rowlock.rs`, `Session::lock_rows`): pisarz tylko na czas
+  instrukcji, blokady w bloku sesji do `commit`/`rollback`/powrotu do savepointu, siły i konflikty jak w PostgreSQL, `SKIP LOCKED` pomija, `NOWAIT` → 55P03,
+  zakleszczenie → 40P01, osłona 1 s (`GRACE`) dla pisarza bez własnych blokad. Czego nie da się nazwać kluczem głównym (tabela bez klucza, widok, podzapytanie)
+  i ponad 10 000 wierszy – cała baza jak dawniej (pisarz do `commit`). **Nowa droga zapisu wierszy musi wołać `rowlock::write`** (zmiana tabeli w całości –
+  `rowlock::table`), inaczej ominie cudze blokady. SERIALIZABLE i `db.begin()` trzymają pisarza od początku. Snapshot tylko
   do odczytu → 25006, `EXPLAIN` niczego nie blokuje. Planer sprawdza reguły PostgreSQL (`check_locks` i `CheckSelectLocking`: DISTINCT,
   GROUP BY, HAVING, agregaty, okna, UNION → 0A000; nieznana nazwa w OF → 42P01; OF na funkcji lub WITH i strona NULL-i złączenia
   zewnętrznego → 0A000). Hibernate wysyła `for no key update of e1_0 [nowait]`.
@@ -949,8 +955,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `P0001-02-03T04:05:06`, zapisu `interval(p) '...'` (precyzja przed literałem), operatora `date + time`.
 - `real` i `char(n)`: brak `national character` i `char varying` pod nazwą `nchar varying`; wynik działań na `real` liczony w f64
   i zaokrąglany do f32 (dla `+ - * /` to dokładnie wynik działania na f32, jak w PostgreSQL).
-- `FOR UPDATE` blokuje całą bazę (jeden pisarz), nie wiersze: dwie transakcje blokujące różne wiersze czekają na siebie, a `SKIP LOCKED`
-  czeka jak zwykłe `FOR UPDATE` (kolejka zadań na `SKIP LOCKED` działa poprawnie, ale po jednym pracowniku naraz). Blokada w podzapytaniu
+- Blokady wierszy (19f) tylko w JDBC READ COMMITTED i tylko po kluczu głównym; inaczej `FOR UPDATE` blokuje całą bazę. Pisze nadal jedna transakcja naraz,
+  więc dwie transakcje zmieniające różne wiersze czekają na siebie, a zapis obok blokady młodszej niż sekunda czeka do tej sekundy. Blokada w podzapytaniu
   w FROM nie sprawdza reguł (DISTINCT, GROUP BY...) wewnątrz podzapytania.
 - Strefy czasowe: przesunięcie najwyżej ±18 h (granica `ZoneOffset` w Javie; PostgreSQL do 167 h), brak typu `timetz` i `pg_timezone_names`; nowa wersja danych IANA może
   zmienić wynik `AT TIME ZONE`, więc indeks na takim wyrażeniu trzeba wtedy utworzyć od nowa (tak samo w PostgreSQL).

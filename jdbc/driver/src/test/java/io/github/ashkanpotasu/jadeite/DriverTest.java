@@ -922,20 +922,36 @@ class DriverTest {
     }
 
     @Test
-    void selectForUpdateHoldsTheWriterUntilCommit() throws SQLException {
+    void selectForUpdateLocksSingleRowsUntilCommit() throws SQLException {
         try (Connection a = DriverManager.getConnection(url(";busyTimeout=100")); Connection b = open()) {
             exec(a, "CREATE TABLE acc (id INT PRIMARY KEY, balance INT)", "INSERT INTO acc VALUES (1, 100)");
             a.setAutoCommit(false);
             assertEquals("100", one(a, "SELECT balance FROM acc WHERE id = 1 FOR UPDATE"));
-            // a trzyma blokadę: NOWAIT od razu 55P03, zwykłe FOR UPDATE i zapis czekają do busyTimeout
+            // a trzyma blokadę wiersza 1: NOWAIT od razu 55P03, zwykłe FOR SHARE czeka do busyTimeout
             SQLException e = assertThrows(SQLException.class, () -> one(b, "SELECT balance FROM acc WHERE id = 1 FOR UPDATE NOWAIT"));
             assertEquals("55P03", e.getSQLState());
-            assertEquals("could not obtain lock on row: another transaction is writing", e.getMessage());
+            assertEquals("could not obtain lock on row in relation \"acc\"", e.getMessage());
             assertEquals("55P03", assertThrows(SQLException.class, () -> one(b, "SELECT 1 FROM acc FOR SHARE")).getSQLState());
             assertEquals("100", one(b, "SELECT balance FROM acc WHERE id = 1")); // zwykły odczyt nie czeka
+            // inne wiersze i tabele są wolne (pierwszy zapis czeka najwyżej sekundę – patrz docs/row-locks.md)
+            exec(b, "CREATE TABLE log (id INT PRIMARY KEY)", "INSERT INTO acc VALUES (2, 5)", "INSERT INTO log VALUES (1)");
+            b.setAutoCommit(false);
+            assertEquals("5", one(b, "SELECT balance FROM acc WHERE id = 2 FOR UPDATE NOWAIT"));
+            exec(b, "UPDATE acc SET balance = 6 WHERE id = 2");
+            b.commit(); // pisze jedna transakcja naraz: a zaczeka na koniec b
             exec(a, "UPDATE acc SET balance = 70 WHERE id = 1");
             a.commit();
+            b.setAutoCommit(true);
             assertEquals("70", one(b, "SELECT balance FROM acc WHERE id = 1 FOR UPDATE NOWAIT"));
+            assertEquals("6", one(a, "SELECT balance FROM acc WHERE id = 2"));
+            a.rollback();
+            // ROLLBACK TO SAVEPOINT zwalnia blokady wzięte po nim
+            Savepoint s = a.setSavepoint();
+            one(a, "SELECT balance FROM acc WHERE id = 1 FOR UPDATE");
+            assertThrows(SQLException.class, () -> one(b, "SELECT balance FROM acc WHERE id = 1 FOR UPDATE NOWAIT"));
+            a.rollback(s);
+            assertEquals("70", one(b, "SELECT balance FROM acc WHERE id = 1 FOR UPDATE NOWAIT"));
+            a.rollback();
             // poza transakcją blokada trwa tylko jedną instrukcję; tylko do odczytu – 25006
             assertEquals("70", one(a, "SELECT balance FROM acc WHERE id = 1 FOR UPDATE"));
             a.rollback();

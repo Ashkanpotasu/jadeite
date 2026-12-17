@@ -54,10 +54,10 @@ supported); Jadeite never silently does something different.
 ## Concurrency
 
 - **One writing transaction at a time**, with any number of readers. Readers never wait.
-- **`SELECT ... FOR UPDATE` locks the whole database** until commit, not single rows. Results are the same as in
-  PostgreSQL. However, two transactions locking different rows wait for each other, and `SKIP LOCKED` waits instead
-  of skipping. An application that holds such a lock on one connection and writes through another one, as Keycloak does during
-  its migrations, waits for itself until the busy timeout.
+- **`SELECT ... FOR UPDATE` locks single rows** in JDBC transactions at the default READ COMMITTED level (0.7.0), but only one
+  transaction writes at a time. A transaction that starts writing next to row locks younger than one second waits up to that second.
+  Rows of a table without a primary key, of a view or of a subquery, more than 10,000 rows in one transaction, and `FOR UPDATE` in a
+  SERIALIZABLE transaction or in a Rust `db.begin()` transaction lock the whole database until commit.
 - **Rows as values** are not supported: `(a, b)` works only in comparisons, not in a `SELECT` list, `GROUP BY` or `ORDER BY`, and
   `(a, b) = (SELECT ...)` works only as `IN`, `ANY` and `ALL`.
 - **A long-running reader** keeps the WAL file growing until it finishes.
