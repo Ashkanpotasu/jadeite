@@ -355,3 +355,9 @@ jeden wątek 574 → 745 tys./s, H2 1,29 mln/s. Co pomogło, mierzone bez Javy (
 (29 → 12 na zapytanie) → 2,12 mln/s. Zostało: systemowy `malloc` na macOS. Same alokacje na 2 wątkach są wolniejsze niż na jednym (2,65 → 1,03 mln pętli/s);
 z `mimalloc` (tylko próba) przez JDBC 2,95 mln/s. `examples/bench.rs` wobec `4a9ca22` (mediana z 5, na przemian, 58 operacji): mediana zmian +0,3%, pełny skan z filtrem +34%,
 UNION +17%, SELECT po kluczu +10% (1,12 → 1,24 mln/s); najgorzej KNN bez indeksu −5% (nie sprawdzane osobno).
+
+Czterdziesta sesja – 0.6.0, krok 18w (17 grudnia 2026): wypychanie stron dużej transakcji. Benchmark z sesji 35 (mediana z 5 rund): delete po kluczu 148 → 192 tys./s
+(H2 55, SQLite 234), update 565 → 584 tys./s, zapis masowy bez zmian (362 tys./s); pozostałe różnice w granicach szumu. Sam silnik, bez commitu (5 par na przemian):
+100 tys. usunięć 0,63 → 0,48 s, 400 tys. 2,07 → 1,44 s. `examples/bench.rs` wobec `5c46d02` (mediana z 5, na przemian, 59 operacji): mediana zmian +0,8%, losowy insert +18%
+(1,16 → 1,37 mln/s), UPDATE po kluczu +7%, sekwencyjny insert +7%; najgorzej GROUP BY −3% (ścieżka nietknięta). Zostało w DELETE: pierwsze wczytanie stron indeksów z pliku, zapis
+wypychanych stron do WAL i ich sumy kontrolne.

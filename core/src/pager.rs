@@ -485,6 +485,9 @@ pub(crate) struct Pager {
     busy_timeout: Duration,
     /// Ile prywatnych stron może mieć transakcja, zanim nadmiar trafi do WAL.
     dirty_limit: usize,
+    /// Pusta strona, wzór dla nowych stron pisarza: `Arc::new([0; 4096])` buduje ją najpierw na stosie, więc kosztuje dodatkową kopię.
+    /// Tylko dla pisarza: czytelnicy z wielu wątków dławiliby się na jej wspólnym liczniku odwołań.
+    zero: Arc<PageBuf>,
     cache: PageCache,
     versions: RwLock<Versions>,
     /// Liczba stron w indeksie wersji; 0 = wszystko jest w pliku bazy (szybka ścieżka odczytu).
@@ -602,6 +605,7 @@ impl Pager {
             sync: options.sync,
             busy_timeout: options.busy_timeout,
             dirty_limit: cache_pages,
+            zero: Arc::new([0u8; PAGE_SIZE]),
             cache: PageCache::new(cache_pages),
             versions: RwLock::new(Versions::default()),
             versioned: AtomicUsize::new(0),
@@ -635,7 +639,7 @@ impl Pager {
             // Blok klucza jest w tej samej transakcji: albo jest cała zaszyfrowana baza, albo nic.
             let mut w = pager.begin()?;
             if let Some(block) = key_block {
-                w.dirty.insert(KEY_PAGE, block);
+                w.dirty.insert(KEY_PAGE, Arc::from(block));
             }
             w.header_dirty = true;
             w.commit()?;
@@ -708,6 +712,17 @@ impl Pager {
         self.cache.with_page(key, f)
     }
 
+    /// Pisarz ma już własną kopię strony `id`: wersja z jego snapshotu przyda się tylko innym czytelnikom.
+    fn demote(&self, id: PageId, lsn: u64) {
+        let version = if self.versioned.load(Ordering::Acquire) == 0 {
+            0
+        } else {
+            let v = self.versions.read().unwrap_or_else(|e| e.into_inner());
+            v.lookup(id, lsn).map_or(0, |f| f.0)
+        };
+        self.cache.demote((id, version));
+    }
+
     /// Jak `get_page`; `keep = false` nie wkłada przeczytanej strony do cache
     /// (kopia całej bazy nie wypycha z niego często używanych stron).
     #[inline]
@@ -758,6 +773,16 @@ impl Pager {
         if keep {
             self.cache.insert((id, 0), page.clone());
         }
+        Ok(page)
+    }
+
+    /// Strona wypchnięta do WAL przez trwającą transakcję: z cache albo z ramki.
+    fn load_pending(&self, f: &FrameRef) -> Result<Arc<PageBuf>> {
+        if let Some(p) = self.cache.get((f.page, f.lsn)) {
+            return Ok(p);
+        }
+        let page = self.load(&*self.wal, f.off, f.page)?;
+        self.cache.insert((f.page, f.lsn), page.clone());
         Ok(page)
     }
 
@@ -815,6 +840,7 @@ impl Pager {
             base_page_count: st.header.page_count,
             st: Some(st),
             dirty: PageMap::default(),
+            spill_from: 0,
             header_dirty: false,
             last: None,
             reads: 0,
@@ -898,7 +924,7 @@ impl Pager {
         let Layout::Encrypted(cipher) = &self.layout else { return Err(Error::NotEncrypted) };
         let block = cipher.key_block(new)?; // wolne, więc przed zajęciem pisarza
         let mut w = self.begin()?;
-        w.dirty.insert(KEY_PAGE, block.clone());
+        w.dirty.insert(KEY_PAGE, Arc::from(block.clone()));
         w.commit()?;
         *lock(&self.key_block) = Some(block);
         self.checkpoint()
@@ -1293,7 +1319,7 @@ pub(crate) struct ReadSnapshot<'a> {
     pager: &'a Pager,
     lsn: u64,
     header: Header,
-    pages: PageMap<Box<PageBuf>>,
+    pages: PageMap<Arc<PageBuf>>,
     last: Option<(PageId, Arc<PageBuf>)>,
 }
 
@@ -1336,7 +1362,7 @@ impl PageRead for ReadSnapshot<'_> {
 
 impl<'a> WriteView<'a> {
     /// Obraz stanu stron tej transakcji w tej chwili (do izolacji odczytów CTE modyfikujących, 18c).
-    /// Strony prywatne (dirty + wypchnięte do WAL) są kopiowane; dalsze zapisy ich nie zmieniają.
+    /// Dalsze zapisy ich nie zmieniają: `write` kopiuje stronę, którą trzyma jeszcze ktoś inny.
     pub(crate) fn read_snapshot(&self) -> Result<ReadSnapshot<'a>> {
         let mut pages = PageMap::default();
         for (&id, buf) in &self.dirty {
@@ -1347,9 +1373,7 @@ impl<'a> WriteView<'a> {
                 if pages.contains_key(&id) {
                     continue;
                 }
-                let mut buf = Box::new([0u8; PAGE_SIZE]);
-                self.pager.load_into(&*self.pager.wal, f.off, id, &mut buf)?;
-                pages.insert(id, buf);
+                pages.insert(id, self.pager.load_pending(f)?);
             }
         }
         Ok(ReadSnapshot { pager: self.pager, lsn: self.base_lsn, header: self.header, pages, last: None })
@@ -1369,7 +1393,10 @@ pub(crate) struct Mark {
 pub(crate) struct WriteView<'a> {
     pager: &'a Pager,
     st: Option<WriterState>,
-    dirty: PageMap<Box<PageBuf>>,
+    /// W `Arc`, choć strona jest prywatna: po zapisie do WAL przechodzi do wspólnego cache bez kopiowania.
+    dirty: PageMap<Arc<PageBuf>>,
+    /// Od tej strony zacznie się następne wypychanie ([`spill_some`](Self::spill_some)).
+    spill_from: PageId,
     header: Header,
     header_dirty: bool,
     /// Snapshot, na którym transakcja pracuje (ostatni zapisany commit).
@@ -1397,8 +1424,8 @@ impl WriteView<'_> {
         self.st.as_ref().is_some_and(|st| st.header.schema_version != self.header.schema_version)
     }
 
-    /// Dodaje prywatną stronę; gdy jest ich za dużo, wypycha połowę do WAL (zostawiając węzły wewnętrzne).
-    fn insert_dirty(&mut self, id: PageId, buf: Box<PageBuf>) -> Result<()> {
+    /// Dodaje prywatną stronę; gdy jest ich za dużo, wypycha część do WAL ([`spill_some`](Self::spill_some)).
+    fn insert_dirty(&mut self, id: PageId, buf: Arc<PageBuf>) -> Result<()> {
         if self.dirty.len() >= self.pager.dirty_limit {
             self.spill_some()?;
         }
@@ -1438,46 +1465,51 @@ impl WriteView<'_> {
 
     /// Wszystkie prywatne strony do WAL jako ramki bez znacznika commitu (savepoint).
     fn spill_all(&mut self) -> Result<()> {
-        let pages: Vec<(PageId, Box<PageBuf>)> = self.dirty.drain().collect();
+        let pages: Vec<(PageId, Arc<PageBuf>)> = self.dirty.drain().collect();
         self.spill_pages(pages)
     }
 
-    /// Wypycha prywatne strony do WAL, zostawiając w pamięci gorące węzły wewnętrzne B+drzewa
+    /// Wypycha część prywatnych stron do WAL, zostawiając w pamięci gorące węzły wewnętrzne B+drzewa
     /// (a gdy dużą część stanowią strony przepełnienia pisane raz – wypycha tylko je).
     fn spill_some(&mut self) -> Result<()> {
         let limit = self.dirty.len();
-        let overflows = self.dirty.values().filter(|b| b[OFF_TYPE] == PageType::Overflow as u8).count();
-        let picked: Vec<PageId> = if overflows * 4 >= limit {
-            self.dirty
-                .iter()
-                .filter(|(_, b)| b[OFF_TYPE] == PageType::Overflow as u8)
-                .map(|(&id, _)| id)
-                .collect()
-        } else {
-            let non_internal: Vec<PageId> = self
-                .dirty
-                .iter()
-                .filter(|(_, b)| b[OFF_TYPE] != PageType::Internal as u8)
-                .map(|(&id, _)| id)
-                .collect();
-            if non_internal.len() * 2 >= limit {
-                non_internal
-            } else {
+        let ids = |keep: fn(u8) -> bool| -> Vec<PageId> { self.dirty.iter().filter(|(_, b)| keep(b[OFF_TYPE])).map(|(&id, _)| id).collect() };
+        let mut picked = ids(|t| t == PageType::Overflow as u8);
+        if picked.len() * 4 < limit {
+            picked = ids(|t| t != PageType::Internal as u8);
+            if picked.len() * 2 < limit {
                 return self.spill_all();
             }
-        };
+            // Ćwiartka, kolejno po numerach stron od miejsca, w którym skończyło poprzednie wypychanie. Wypchnięcie wszystkiego
+            // naraz zmuszało transakcję zmieniającą losowe strony do czytania większości z nich z powrotem.
+            let n = (limit / 4).clamp(1, picked.len());
+            let from = self.spill_from;
+            picked.select_nth_unstable_by_key(n - 1, |&id| id.wrapping_sub(from));
+            picked.truncate(n);
+            self.spill_from = picked[n - 1].wrapping_add(1);
+        }
         let pages: Vec<_> = picked.into_iter().filter_map(|id| self.dirty.remove(&id).map(|b| (id, b))).collect();
         self.spill_pages(pages)
     }
 
-    fn spill_pages(&mut self, mut pages: Vec<(PageId, Box<PageBuf>)>) -> Result<()> {
+    /// Wypchnięte strony zostają we wspólnym cache: duża transakcja zmieniająca losowe strony wraca do nich wiele razy.
+    /// Nikt inny ich nie zobaczy, bo LSN ramki zna tylko ta transakcja, a po rollbacku żadna ramka go nie dostanie.
+    fn spill_pages(&mut self, mut pages: Vec<(PageId, Arc<PageBuf>)>) -> Result<()> {
         pages.sort_unstable_by_key(|p| p.0);
         for (id, buf) in &mut pages {
-            seal(buf, *id);
+            seal(Arc::make_mut(buf), *id);
         }
         let refs: Vec<(PageId, &PageBuf)> = pages.iter().map(|(id, b)| (*id, &**b)).collect();
-        let wal = &*self.pager.wal;
-        self.st.as_mut().expect("active").wal.append(wal, &self.pager.layout, &refs, None)?;
+        let pager = self.pager;
+        let wal = &mut self.st().wal;
+        wal.append(&*pager.wal, &pager.layout, &refs, None)?;
+        for (id, buf) in pages {
+            if buf[OFF_TYPE] != PageType::Overflow as u8
+                && let Some(f) = wal.pending.get(&id)
+            {
+                pager.cache.insert((id, f.lsn), buf);
+            }
+        }
         Ok(())
     }
 
@@ -1518,10 +1550,10 @@ impl WriteView<'_> {
         if self.dirty.is_empty() && !self.header_dirty && st.wal.pending.is_empty() && self.points.is_empty() {
             return Ok(None);
         }
-        let mut pages: Vec<(PageId, Box<PageBuf>)> = self.dirty.drain().collect();
+        let mut pages: Vec<(PageId, Arc<PageBuf>)> = self.dirty.drain().collect();
         pages.sort_unstable_by_key(|p| p.0);
         for (id, buf) in &mut pages {
-            seal(buf, *id);
+            seal(Arc::make_mut(buf), *id);
         }
         // Duża transakcja bez archiwum PITR i bez wcześniejszego wypychania (`spill`): nowo przydzielone
         // strony (niewidoczne dla żadnego starego czytelnika) zapisujemy raz prosto do pliku bazy + fsync,
@@ -1586,7 +1618,7 @@ impl WriteView<'_> {
         // bo ich odczyt i tak omija cache, więc tylko wypychałyby gorące strony B+drzewa.
         for (id, buf) in direct {
             if buf[OFF_TYPE] != PageType::Overflow as u8 {
-                pager.cache.replace((id, 0), Arc::from(buf));
+                pager.cache.replace((id, 0), buf);
             }
         }
         let lsn_of: PageMap<u64> = frames.iter().map(|f| (f.page, f.lsn)).collect();
@@ -1594,7 +1626,7 @@ impl WriteView<'_> {
             if buf[OFF_TYPE] != PageType::Overflow as u8
                 && let Some(&lsn) = lsn_of.get(&id)
             {
-                pager.cache.insert((id, lsn), Arc::from(buf));
+                pager.cache.insert((id, lsn), buf);
             }
         }
         st.header = header;
@@ -1619,6 +1651,7 @@ impl Drop for WriteView<'_> {
                     pager: self.pager,
                     st: None,
                     dirty: PageMap::default(),
+                    spill_from: 0,
                     header: st.header,
                     header_dirty: false,
                     base_lsn: st.written_lsn,
@@ -1673,6 +1706,24 @@ pub(crate) fn random_lineage() -> Result<u64> {
 }
 
 impl WriteView<'_> {
+    /// Strona spoza `dirty`: wypchnięta wcześniej przez tę transakcję albo z jej bazowego snapshotu.
+    fn committed_or_spilled(&mut self, id: PageId) -> Result<Arc<PageBuf>> {
+        if let Some(f) = self.st().wal.pending.get(&id).copied() {
+            return self.pager.load_pending(&f);
+        }
+        self.pager.get_page(id, self.base_lsn)
+    }
+
+    /// Prywatna strona z samych zer. Nowej nie trzeba zerować drugi raz.
+    fn blank(&mut self, id: PageId) -> Result<&mut PageBuf> {
+        let known = self.dirty.contains_key(&id);
+        let buf = self.overwrite(id)?;
+        if known {
+            buf.fill(0);
+        }
+        Ok(buf)
+    }
+
     #[inline]
     fn invalidate_local(&mut self, id: PageId) {
         if self.last.as_ref().is_some_and(|(lid, _)| *lid == id) {
@@ -1696,14 +1747,7 @@ impl PageRead for WriteView<'_> {
         if self.upper.as_ref().is_some_and(|u| u.contains(id)) {
             return Ok(self.upper.as_ref().unwrap().get(id));
         }
-        if let Some(f) = self.st().wal.pending.get(&id).copied() {
-            // Strona tej transakcji wypchnięta wcześniej do WAL – wraca do prywatnych.
-            let mut buf = Box::new([0u8; PAGE_SIZE]);
-            self.pager.load_into(&*self.pager.wal, f.off, id, &mut buf)?;
-            self.insert_dirty(id, buf)?;
-            return Ok(&self.dirty[&id]);
-        }
-        let page = self.pager.get_page(id, self.base_lsn)?;
+        let page = self.committed_or_spilled(id)?;
         if page[OFF_TYPE] == PageType::Internal as u8 {
             self.reads = self.reads.saturating_add(1);
             if self.upper.is_some() || self.reads >= UPPER_THRESHOLD {
@@ -1742,22 +1786,37 @@ impl PageWrite for WriteView<'_> {
 
     fn write(&mut self, id: PageId) -> Result<&mut PageBuf> {
         if !self.dirty.contains_key(&id) {
-            let copy = Box::new(*self.read(id)?);
+            check_id(id, &self.header)?;
+            let last = self.last.take_if(|(lid, _)| *lid == id).map(|(_, page)| page);
             self.invalidate_local(id);
-            if !self.dirty.contains_key(&id) {
-                self.insert_dirty(id, copy)?;
-            }
+            let pager = self.pager;
+            let page = if let Some(f) = self.st().wal.pending.get(&id).copied() {
+                // Wypchnięta wersja przestaje być potrzebna (chyba że savepointowi, a ten przeczyta ją z WAL).
+                match last.or(pager.cache.take((id, f.lsn))) {
+                    Some(page) => page,
+                    None => pager.load(&*pager.wal, f.off, id)?,
+                }
+            } else {
+                let page = match last {
+                    Some(page) => page,
+                    None => pager.get_page(id, self.base_lsn)?,
+                };
+                pager.demote(id, self.base_lsn);
+                page
+            };
+            self.insert_dirty(id, page)?;
         }
-        Ok(self.dirty.get_mut(&id).expect("page was just made private"))
+        // kopiuje tylko stronę, którą trzyma jeszcze cache albo `ReadSnapshot`
+        Ok(Arc::make_mut(self.dirty.get_mut(&id).expect("page was just made private")))
     }
 
     fn overwrite(&mut self, id: PageId) -> Result<&mut PageBuf> {
         check_id(id, &self.header)?;
         self.invalidate_local(id);
         if !self.dirty.contains_key(&id) {
-            self.insert_dirty(id, Box::new([0u8; PAGE_SIZE]))?;
+            self.insert_dirty(id, self.pager.zero.clone())?;
         }
-        Ok(self.dirty.get_mut(&id).expect("page was just made private"))
+        Ok(Arc::make_mut(self.dirty.get_mut(&id).expect("page was just made private")))
     }
 
     /// Przydziela stronę: najpierw z listy wolnych, w ostateczności rozszerza plik.
@@ -1777,7 +1836,7 @@ impl PageWrite for WriteView<'_> {
             id
         };
         self.header_dirty = true;
-        self.overwrite(id)?.fill(0);
+        self.blank(id)?;
         Ok(id)
     }
 
@@ -1786,8 +1845,7 @@ impl PageWrite for WriteView<'_> {
     fn free(&mut self, id: PageId) -> Result<()> {
         self.leaf = None;
         let head = self.header.freelist_head;
-        let buf = self.overwrite(id)?;
-        buf.fill(0);
+        let buf = self.blank(id)?;
         buf[OFF_TYPE] = PageType::FreeList as u8;
         put_u64(buf, 8, head);
         self.header.freelist_head = id;
@@ -1919,5 +1977,78 @@ mod tests {
         db.checkpoint().unwrap();
         assert_eq!(db.get(b"big").unwrap().as_deref(), Some(&big2[..]));
         db.check_integrity().unwrap();
+    }
+
+    /// Duże transakcje przy małym cache: strony na zmianę idą do WAL i wspólnego cache i wracają do pisarza. Wynik musi zgadzać się
+    /// z modelem po savepointach i rollbackach, a czytelnik nie może zobaczyć żadnej niezatwierdzonej strony.
+    #[test]
+    fn spilled_pages_stay_private_and_survive_savepoints() {
+        use std::collections::BTreeMap;
+        type Model = BTreeMap<u32, u64>;
+        let all = |it: crate::Iter| -> Model {
+            it.map(|r| r.unwrap()).map(|(k, v)| (u32::from_be_bytes(k[..].try_into().unwrap()), u64::from_le_bytes(v[..8].try_into().unwrap()))).collect()
+        };
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for cache_pages in [64, 100] {
+            let disk = SimDisk::new(7);
+            let opts = Options { cache_pages, sync: SyncMode::Normal, ..Default::default() };
+            let db = Db::open_storage(disk.file(0), disk.file(1), opts).unwrap();
+            let mut committed = Model::new();
+            for round in 0..24u64 {
+                let reader = db.read();
+                let mut tx = db.begin().unwrap();
+                let mut model = committed.clone();
+                let mut saved: Option<Model> = None;
+                for step in 0..1500u64 {
+                    let key = rnd(6000) as u32;
+                    match rnd(10) {
+                        0..=5 => {
+                            let v = round << 32 | step;
+                            let mut value = [7u8; 90];
+                            value[..8].copy_from_slice(&v.to_le_bytes());
+                            tx.put(&key.to_be_bytes(), &value).unwrap();
+                            model.insert(key, v);
+                        }
+                        6..=7 => assert_eq!(tx.delete(&key.to_be_bytes()).unwrap(), model.remove(&key).is_some()),
+                        _ => {
+                            let got = tx.get(&key.to_be_bytes()).unwrap().map(|v| u64::from_le_bytes(v[..8].try_into().unwrap()));
+                            assert_eq!(got, model.get(&key).copied());
+                        }
+                    }
+                    match rnd(400) {
+                        0 => {
+                            tx.savepoint("s").unwrap();
+                            saved = Some(model.clone());
+                        }
+                        1 if saved.is_some() => {
+                            tx.rollback_to("s").unwrap();
+                            model = saved.clone().unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(!tx.view.as_ref().unwrap().st.as_ref().unwrap().wal.pending.is_empty(), "the transaction must spill");
+                assert_eq!(all(tx.iter()), model);
+                assert_eq!(all(reader.iter()), committed);
+                drop(reader);
+                if rnd(3) == 0 {
+                    tx.rollback();
+                } else {
+                    tx.commit().unwrap();
+                    committed = model;
+                }
+                assert_eq!(all(db.iter()), committed);
+                db.check_integrity().unwrap();
+            }
+            drop(db);
+            let db = Db::open_storage(disk.file(0), disk.file(1), Options::default()).unwrap();
+            assert_eq!(all(db.iter()), committed);
+        }
     }
 }

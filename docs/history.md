@@ -634,3 +634,20 @@ Dwa wątki były wolniejsze niż jeden. Przyczyna nie leżała w Javie, tylko w 
 Testy: `hot_statements_in_many_threads_follow_the_schema`, `moved_columns_match_computed_ones`, `hot_statements_get_their_own_copy`, `replies_of_every_length`,
 `connections_closed_during_queries_free_the_file`. Z 9 mutacji 8 wykrytych (dwie po dopisaniu testu); usunięcia blokady rejestru przy ostatnim odwołaniu (`Shared::drop`,
 kod sprzed tego kroku) test nie wykrywa nawet w 12 tys. prób, bo okno wyścigu jest zbyt wąskie.
+
+## 18w: szybszy DELETE i duże transakcje (17 grudnia 2026)
+
+Transakcja, która zmienia losowe strony i nie mieści się w cache, wypychała do WAL wszystkie strony naraz, a potem czytała większość z powrotem. Przy 100 tys. usunięć
+z tabeli 1 mln wierszy z 2 indeksami: 5 razy po 32 tys. stron i 130 tys. powrotów. Zmiany (tylko `pager.rs` i `cache.rs`, bez formatu, API i protokołu):
+
+- **Wypychanie ćwiartkami** (`WriteView::spill_some`), kolejno po numerach stron od miejsca ostatniego wypychania. Mniejsze porcje (do 1/32) nic już nie dawały.
+- **Wypchnięte strony zostają we wspólnym cache** pod swoim LSN. Nikt inny ich nie zobaczy, bo LSN nie powtarza się nawet po rollbacku. Strona potrzebna znów
+  pisarzowi jest z cache zabierana (`PageCache::take`), więc nie ma kopii ani duplikatu.
+- **Stara wersja zmienianej strony** (`PageCache::demote`) wypada z cache w pierwszej kolejności.
+- Strony pisarza są w `Arc`, więc po commicie trafiają do cache bez kopiowania.
+
+Samo zostawienie stron w cache, bez dwóch pozostałych zmian, nie dało nic. `Arc` spowolnił najpierw zapis dużych wartości o 8% (nowa strona budowana na stosie i zerowana
+dwa razy); naprawia to wzór pustej strony (`Pager::zero`) i `blank`. Tego wzoru nie wolno używać przy odczycie: wspólny licznik dławiłby wątki.
+
+Testy: `spilled_pages_stay_private_and_survive_savepoints`, `freed_slots_are_reused_and_demoted_versions_go_first`. Z 9 mutacji 7 wykrytych; dwie pozostałe nie psują wyniku
+(węzły wewnętrzne i tak unieważnia `overwrite`, a zgubione miejsce w cache odnajduje CLOCK).

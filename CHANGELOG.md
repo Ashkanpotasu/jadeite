@@ -106,6 +106,9 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **Faster reads from many threads**: about 2.2 times for a primary key lookup on 8 threads through JDBC, and about 1.3 times on one
   thread. Threads no longer share locks and counters that changed with every query, results need fewer memory allocations, and plain
   columns are moved into the result instead of copied, which also makes full scans faster.
+- **Faster large transactions that change random rows**: `DELETE` by key is about 1.3 times faster through JDBC, and inserting keys in random order
+  about 1.2 times in the engine. When a transaction outgrows the page cache, the writer moves a quarter of its pages to the WAL instead
+  of all of them, and keeps them in the shared cache instead of reading them back from the file.
 - `CREATE INDEX` on an expression that depends on the session time zone, such as `(ts::date)` on a `timestamptz` column, now gives `42P17`, as in
   PostgreSQL. Use `((ts AT TIME ZONE 'UTC')::date)`. Existing indexes of this kind keep working, but only sessions in UTC use them.
 - The Rust↔Java protocol is version 18. In server mode, upgrade the client and the server together.

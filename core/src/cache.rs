@@ -49,6 +49,8 @@ struct Slot {
 struct Shard {
     map: HashMap<Key, usize, BuildHasherDefault<KeyHasher>>,
     slots: Vec<Option<Slot>>,
+    /// Miejsca po usuniętych wersjach.
+    free: Vec<usize>,
     hand: usize,
     cap: usize,
 }
@@ -65,6 +67,23 @@ impl Shard {
                 Some(_) => return i,
             }
         }
+    }
+
+    /// Wstawia wersję, której nie ma w mapie.
+    fn add(&mut self, key: Key, page: Arc<PageBuf>) {
+        let i = if let Some(i) = self.free.pop() {
+            i
+        } else if self.slots.len() < self.cap {
+            self.slots.push(None);
+            self.slots.len() - 1
+        } else {
+            self.victim()
+        };
+        if let Some(old) = self.slots[i].take() {
+            self.map.remove(&old.key);
+        }
+        self.slots[i] = Some(Slot { key, page, referenced: AtomicBool::new(true) });
+        self.map.insert(key, i);
     }
 }
 
@@ -95,6 +114,7 @@ impl PageCache {
                 Padded(RwLock::new(Shard {
                     map: HashMap::with_capacity_and_hasher(cap, Default::default()),
                     slots: Vec::with_capacity(cap),
+                    free: Vec::new(),
                     hand: 0,
                     cap,
                 }))
@@ -132,17 +152,7 @@ impl PageCache {
         if s.map.contains_key(&key) {
             return; // ta sama wersja – treść identyczna
         }
-        let i = if s.slots.len() < s.cap {
-            s.slots.push(None);
-            s.slots.len() - 1
-        } else {
-            s.victim()
-        };
-        if let Some(old) = s.slots[i].take() {
-            s.map.remove(&old.key);
-        }
-        s.slots[i] = Some(Slot { key, page, referenced: AtomicBool::new(true) });
-        s.map.insert(key, i);
+        s.add(key, page);
     }
 
     /// Wstawia lub nadpisuje wersję (używane przez checkpoint przy aktualizacji `(id, 0)`).
@@ -154,24 +164,27 @@ impl PageCache {
             slot.referenced.store(true, Ordering::Relaxed);
             return;
         }
-        let i = if s.slots.len() < s.cap {
-            s.slots.push(None);
-            s.slots.len() - 1
-        } else {
-            s.victim()
-        };
-        if let Some(old) = s.slots[i].take() {
-            s.map.remove(&old.key);
-        }
-        s.slots[i] = Some(Slot { key, page, referenced: AtomicBool::new(true) });
-        s.map.insert(key, i);
+        s.add(key, page);
     }
 
     /// Usuwa wersję (np. stronę z pliku bazy, którą checkpoint właśnie nadpisał).
     pub fn remove(&self, key: Key) {
+        drop(self.take(key));
+    }
+
+    /// Zabiera wersję z cache.
+    pub fn take(&self, key: Key) -> Option<Arc<PageBuf>> {
         let mut s = self.shard(key.0).write().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = s.map.remove(&key) {
-            s.slots[i] = None;
+        let i = s.map.remove(&key)?;
+        s.free.push(i);
+        s.slots[i].take().map(|slot| slot.page)
+    }
+
+    /// Wersja, która wkrótce będzie nieaktualna: do wyrzucenia w pierwszej kolejności, jeśli nikt jej znów nie użyje.
+    pub fn demote(&self, key: Key) {
+        let s = self.shard(key.0).read().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = s.map.get(&key).and_then(|&i| s.slots[i].as_ref()) {
+            slot.referenced.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -180,4 +193,33 @@ impl PageCache {
 /// muteksach są spójne po każdej pojedynczej operacji, więc bezpiecznie używamy ich dalej.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Miejsca po zabranych wersjach są używane ponownie, a wersja po `demote` wypada pierwsza.
+    #[test]
+    fn freed_slots_are_reused_and_demoted_versions_go_first() {
+        let cache = PageCache::new(0); // 4 strony na część
+        let page = || Arc::new([0u8; PAGE_SIZE]);
+        for lsn in 0..4 {
+            cache.insert((1, lsn), page());
+        }
+        assert!(cache.take((1, 2)).is_some());
+        assert!(cache.take((1, 2)).is_none());
+        cache.insert((1, 4), page());
+        let kept = |lsns: &[u64]| lsns.iter().all(|&l| cache.with_page((1, l), |_| ()).is_some());
+        assert!(kept(&[0, 1, 3, 4]), "a free slot must be used before evicting anything");
+        // pierwszy obieg wskazówki zdejmuje bity, następne użycie ustawia je na nowo
+        cache.insert((1, 5), page());
+        let left: Vec<u64> = (0..6).filter(|&l| kept(&[l])).collect();
+        assert_eq!(left.len(), 4);
+        let cold = left[2];
+        cache.demote((1, cold));
+        cache.insert((1, 6), page());
+        assert!(!kept(&[cold]));
+        assert!(left.iter().filter(|&&l| l != cold).all(|&l| kept(&[l])));
+    }
 }
