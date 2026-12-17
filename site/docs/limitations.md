@@ -14,9 +14,8 @@ supported); Jadeite never silently does something different.
   `substring(... FOR escape)` and `SIMILAR TO` work (0.5.0). The regex matcher is backtracking, so pathological
   patterns like `(a*)*b` can be slow (results still match PostgreSQL).
   Without a year in a `to_date`/`to_timestamp`
-  pattern PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008`. SQL/JSON path (`jsonpath`, `@?`, `@@`, `jsonb_path_*`)
-  works (0.5.0, datetime methods 0.6.0), but recursive descent has no level bounds (`.**{n}`), and `.bigint()`, `.integer()`,
-  `.decimal()` and PostgreSQL 19's string methods (`.lower()`, `.replace()`, ...) are not implemented.
+  pattern PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008`. In SQL/JSON path, the `id` values from `.keyvalue()` number
+  the objects from 0, while PostgreSQL derives them from its internal storage layout.
 - **Views:** no `TEMP` or `RECURSIVE` views, and the only `WITH (...)` option is `check_option`. `ALTER VIEW` supports
   only `RENAME`. Writing works through simple views only (no `INSTEAD OF` triggers or rules), and view columns
   have no defaults of their own. A column that a view uses in `JOIN ... USING` cannot be renamed yet (`0A000`).

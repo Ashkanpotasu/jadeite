@@ -93,9 +93,10 @@ functions:
 - **Indexes:** GIN with `jsonb_ops` (`@>`, `?`, `?|`, `?&`) or the smaller `jsonb_path_ops` (`@>` only).
 - **SQL/JSON path:** the `jsonpath` type, operators `@?` and `@@`, and functions `jsonb_path_exists`,
   `jsonb_path_match`, `jsonb_path_query_first`, `jsonb_path_query_array`, `jsonb_path_query` (in `FROM`).
-  `lax`/`strict` modes, filters, variables, `last`, ranges, recursive descent `.**` and the item methods
-  (`.size()`, `.type()`, `.double()`, `.floor()`, `.ceiling()`, `.abs()`, `.boolean()`, `.string()`, `.number()`,
-  `.keyvalue()`). Dates and times: `.datetime()` (with an optional template), `.date()`, `.time()`, `.time_tz()`, `.timestamp()`
+  The full PostgreSQL 19 path language: `lax`/`strict` modes, filters, variables, subscript lists (`[0, 2 to last]`), recursive
+  descent with level bounds (`.**{1 to 2}`), `like_regex` flags and all item methods: `.size()`, `.type()`, `.keyvalue()`, numbers
+  (`.double()`, `.number()`, `.decimal()`, `.integer()`, `.bigint()`, `.floor()`, `.ceiling()`, `.abs()`), `.boolean()`, `.string()` and
+  text (`.lower()`, `.upper()`, `.initcap()`, `.ltrim()`, `.rtrim()`, `.btrim()`, `.replace()`, `.split_part()`, 0.7.0). Dates and times: `.datetime()` (with an optional template), `.date()`, `.time()`, `.time_tz()`, `.timestamp()`
   and `.timestamp_tz()` (0.6.0). Conversions that need the session time zone work in the `_tz` variants of the functions, such as
   `jsonb_path_query_tz`.
 

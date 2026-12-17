@@ -19,7 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19b (`mimalloc` na macOS i Alpine). **0.6.0 jest gotowa, ale niewydana**: czeka na
+Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19c (pełny `jsonpath`). Trwa pomiar mimalloc 2
+wobec 3 na Linuksie: tymczasowa gałąź `bench-allocator`, kopia robocza `../jadeite-bench`; wyniki wpisać do `docs/benchmarks.md`, potem usunąć obie. **0.6.0 jest gotowa, ale niewydana**: czeka na
 wyjątek od limitu Maven Central albo na styczeń 2027; tag `v0.6.0` trafi na gałąź `release-0.6`, nie na `main` (`RELEASING.md`, „Czeka: 0.6.0”; kopia robocza
 gałęzi: `../jadeite-0.6`). Na `main` trwa
 praca nad 0.7.0 (wersje `0.7.0-SNAPSHOT` w Javie i `0.7.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0. Następny krok: lista „Do zrobienia”.
@@ -114,12 +115,10 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 ✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
 ✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie, ✅ 18t szybszy JOIN i GROUP BY, ✅ 18u szybszy UPDATE po kluczu, ✅ 18v szybsze odczyty z wielu wątków, ✅ 18w szybszy DELETE i duże transakcje, ✅ 18x przegląd przed wydaniem, ✅ 18y kilka zmian tego samego wiersza w `WITH`.
 
-Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine.
+Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19.
 
 Do zrobienia, w tej kolejności (właściciel, 17 grudnia 2026):
-1. **Braki w `jsonpath`:** `.**{n}`, `.bigint()`/`.integer()`/`.decimal()`, metody tekstowe z PostgreSQL 19 i kody błędów `.double()`/`.number()`/
-   `.boolean()`/`.string()` dla złego typu (u nas 22023, w PostgreSQL 22036).
-2. **Próba z prawdziwą aplikacją na PostgreSQL:** najpierw Spring PetClinic, potem coś dużego w Javie (np. Keycloak, Metabase – sprawdzić, czy przyjmą obcy
+1. **Próba z prawdziwą aplikacją na PostgreSQL:** najpierw Spring PetClinic, potem coś dużego w Javie (np. Keycloak, Metabase – sprawdzić, czy przyjmą obcy
    sterownik); potem braki, które wyjdą. Programy spoza Javy odpadają, bo nie mamy protokołu PostgreSQL.
 
 Pomysły bez kolejności: wobec SQLite najsłabsze są UPDATE, zapis masowy z indeksami i zakres 20 wierszy z JOIN-em (po 1,6×); dodatkowe sondy zgodności CI dla regex
@@ -180,7 +179,9 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/format.rs` | `to_char` liczb, `to_timestamp(epoka)` i `format` (0.5.0, 16b); `format` nieścisły wobec argumentów; zgodność CI w `data/postgres/format.sql` |
 | `src/sql/format/{pattern,moment,input}.rs` | Daty i czas według wzorca (0.6.0, 18h–18i): wspólny podział wzorca (`FM` tylko na następne pole), zapis (`to_char` chwil, `time` i interwałów), czytanie (`to_date`, `to_timestamp`); zgodność CI w `data/postgres/{to_char,to_timestamp}.sql` |
 | `src/sql/regex.rs` | Własny silnik ARE (0.5.0, 16e1): parser wzorców + matcher CPS (najdłuższe na najwcześniejszej pozycji, backtracking); operatory `~`/`~*`/`!~`/`!~*` przez `Scalar::Regex`; zgodność CI w `data/postgres/regex.sql` |
-| `src/sql/jsonpath.rs` | Ścieżki SQL/JSON (0.5.0, 16f): parser (`parse` → `Path`), druk kanoniczny (`to_string` jak `jsonpath_out`), ewaluator (`run`/`Outcome`, `eval_bool`/`predicate` z semantyką istnienia i logiką trójwartościową jak PG, `cmp_pair` jak `compareItems`); typ `jsonpath` (kod katalogu 28), operatory `@?`/`@@` i `jsonb_path_*`; zgodność CI w `data/postgres/jsonpath.sql` |
+| `src/sql/jsonpath.rs` | Ścieżki SQL/JSON (0.5.0, 16f; przebudowane w 0.7.0, 19c): budowa ścieżki (`Expr`, `Step`, `Method`), druk kanoniczny (`to_string` jak `jsonpath_out`), `path_match`/`path_first`/`path_array`; typ `jsonpath` (kod katalogu 28), operatory `@?`/`@@` i `jsonb_path_*`; zgodność CI w `data/postgres/{jsonpath,jsonpath_methods}.sql` |
+| `src/sql/jsonpath/parser.rs` | Tekst → tokeny → `Path`, składnia jak w PostgreSQL 19 (warunek i wartość to osobne rzeczy: `need`). Nową metodę dopisz do `methods!` i `arguments`, a liczenie do `run::method` |
+| `src/sql/jsonpath/run.rs` | Wykonanie: `walk` prowadzi element przez wszystkie kroki, zanim ruszy następny (od tego zależy wynik przy `silent` i `exists` – nie zmieniać na liczenie krok po kroku), `test` = warunki z logiką trójwartościową, `method`; błędy twarde w `Ctx::is_hard` |
 | `src/sql/jsonpath/datetime.rs` | Daty i czas w `jsonpath` (0.6.0, 18m): `convert` (metody), `compare`, `text`, `type_name`; wzorce czyta `format::Template` → `Moment`. Nowy błąd, którego nie tłumi `silent`, zgłaszaj przez `Ctx::hard`; zgodność CI w `data/postgres/jsonpath_datetime.sql` |
 | `src/sql/srf.rs` | Funkcje zwracające wiersze w FROM (`generate_series`, `unnest`, `jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys` + `json_*`): wiązanie (`bind` → `FuncScan`) i wiersze po jednym (`Scan`); każda inna funkcja skalarna (`Func::Scalar`) = jeden wiersz z jej wynikiem |
 | `src/sql/tsearch.rs` | `TsVector`, `TsQuery` (pełny tekst, 8c): tekst wejścia/wyjścia jak w PostgreSQL, postać binarna (format 13), parser zapytań (`parse_query`, tryby `Vector`/`Query`/`Web`, z pomijaniem stop-słów jak w PostgreSQL), składnia `websearch_to_tsquery` (`parse_web`) |
@@ -967,8 +968,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - HNSW (8d2b): budowa jednowątkowa, wiersz po wierszu przez pager (pgvector buduje w pamięci i równolegle; 100 tys. × 128 – patrz `docs/benchmarks.md`);
   wolne strony węzłów wracają do pliku tylko przy `DROP INDEX`/przepisaniu/`DELETE` bez `WHERE`; jedna kolumna; koszt w planerze
   nie zależy od `LIMIT` (zawsze `ef_search` odczytów); limit pamięci `iterative_scan` przybliżony; poza testem zgodności (wynik przybliżony).
-- JSON: `jsonpath` i `jsonb_path_*` działają (16f, daty 18m); brak `.**{n}` (poziomy zstępne), `.bigint()`/`.integer()`/`.decimal()` i metod tekstowych z PostgreSQL 19,
-  `json_agg`/`json_object_agg`, `jsonb_set_lax`.
+- JSON: brak `json_agg`/`json_object_agg`, `jsonb_set_lax`; `id` z `.keyvalue()` to kolejny numer obiektu (PostgreSQL bierze go z układu swojego `jsonb`).
 - Agregaty: brak `string_agg`, `ORDER BY` wewnątrz agregatu i `FILTER`.
 - Indeksy: bez `COLLATE` i `CONCURRENTLY`; `DESC`/`NULLS`/`INCLUDE` tylko w B+drzewie (nie GIN/HNSW); implikacja dla indeksów częściowych tylko prosta
   (PostgreSQL dowodzi też `x > 10` ⇒ `x > 5`).

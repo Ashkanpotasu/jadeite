@@ -5752,6 +5752,12 @@ fn deepest_inputs_fit_on_a_small_stack() {
         format!("SELECT 1 FROM j t0{}", (1..99).map(|i| format!(" JOIN j t{i} ON true")).collect::<String>()),
         format!("SELECT q, 'a'::tsvector @@ q FROM (SELECT '{}'::tsquery AS q) s", nest(199, "a & (", "a", ")")),
     ];
+    // jsonpath: limit 64 poziomów, każdy filtr kosztuje jeden, a kroki liczą się do tego samego limitu
+    let filters = format!("${}", nest(30, " ? (@", "", " > 1)"));
+    let exists = format!("$ ? ({})", nest(30, "exists (@ ? (", "@ > 1", "))"));
+    for path in [filters, exists, format!("${}", "[0]".repeat(60)), format!("${}.abs()", ".**".repeat(3)), nest(60, "(", "1", ")"), format!("{}1", "- ".repeat(50))] {
+        queries.push(format!("SELECT '{path}'::jsonpath::text, jsonb_path_query_array('{deep}', '{path}', '{{}}', true)"));
+    }
     queries.push("DELETE FROM j".to_string());
     let db = Db::memory().unwrap();
     std::thread::scope(|s| {
@@ -6488,6 +6494,61 @@ fn jsonpath() {
     db.check_integrity().unwrap();
 }
 
+/// Poziomy, metody i kolejność wykonania (0.7.0, 19c). Wyniki z testów regresji PostgreSQL 19 i jego kodu; więcej przypadków
+/// w `data/postgres/jsonpath_methods.sql`.
+#[test]
+fn jsonpath_methods() {
+    let db = Db::memory().unwrap();
+    let doc = r#"{"a": {"b": [1, {"c": 2}]}, "d": 3}"#;
+    let all = |doc: &str, path: &str| {
+        let sql = "SELECT jsonb_path_query_array($1::jsonb, $2::jsonpath)::text";
+        let rows = db.query(sql, &[Value::Text(doc.into()), Value::Text(path.into())]).and_then(|r| r.collect::<Result<Vec<_>, _>>());
+        rows.map_or_else(|e| e.sqlstate().to_string(), |rows| rows[0][0].to_string())
+    };
+    for (doc, path, want) in [
+        (doc, "$.**{0}", r#"[{"a": {"b": [1, {"c": 2}]}, "d": 3}]"#),
+        (doc, "$.**{1}", r#"[{"b": [1, {"c": 2}]}, 3]"#),
+        (doc, "$.**{2 to 3}", r#"[[1, {"c": 2}], 1, {"c": 2}]"#),
+        (doc, "$.**{last}", "[1, 2, 3]"),
+        (doc, "$.**{3 to 2}", "[]"),
+        ("5", "$.**{last}", "[]"),
+        // za `.**` brak klucza nie jest błędem nawet w strict, przed nim – tak
+        (doc, "strict $.**.c", "[2]"),
+        (doc, "strict $.x.**", "2203A"),
+        // tablica rozwija się o jeden poziom
+        (r#"[[{"a": 1}], {"a": 2}]"#, "$.a", "[2]"),
+        ("[10, 11, 12, 13]", "$[0, 2 to last, 1]", "[10, 12, 13, 11]"),
+        ("[10, 11]", "$[10000000000]", "22033"),
+        ("[1.5, \"12\"]", "$.bigint()", "[2, 12]"),
+        ("3000000000", "$.integer()", "22036"),
+        ("1234.5678", "$.decimal(6, 2)", "[1234.57]"),
+        ("1234.5678", "$.decimal(2, -2)", "[1200]"),
+        ("1234.5678", "$.decimal(4, 2)", "22036"),
+        ("1", "$.decimal(0)", "22023"),
+        ("1.234567890123456789012345", "$.double()", "[1.234567890123456789012345]"),
+        ("true", "$.double()", "22036"),
+        ("null", "$.string()", "22036"),
+        ("[1, \"off\", true]", "$.boolean()", "[true, false, true]"),
+        ("1", "$.keyvalue()", "2203C"),
+        ("\"aXbXc\"", r#"$.lower().replace("x", "-").split_part("-", -1).upper()"#, r#"["C"]"#),
+        ("\"xyabyx\"", r#"$.btrim("xy")"#, r#"["ab"]"#),
+        ("1", "$.lower()", "22023"),
+        (r#"["ab\ncd", "abcd"]"#, r#"$[*] ? (@ like_regex "^ab.*d")"#, r#"["abcd"]"#),
+        (r#"["ab\ncd", "abcd"]"#, r#"$[*] ? (@ like_regex "^ab.*d" flag "s")"#, r#"["ab\ncd", "abcd"]"#),
+        // strict: jeden nieporównywalny element psuje cały warunek
+        (r#"["abc", 1]"#, r#"strict $ ? (@[*] starts with "ab")"#, "[]"),
+        (r#"{"żółć": 1}"#, "$.żółć + 0x1F + 1_000", "[1032]"),
+    ] {
+        assert_eq!(all(doc, path), want, "{path} na {doc}");
+    }
+    // `silent` zostawia to, co było przed błędem; samo istnienie kończy się na pierwszym elemencie
+    check(&db, &[
+        ("SELECT jsonb_path_query_array('[1, \"x\", 2]', '$[*].double().abs()', '{}', true)", "[1]"),
+        ("SELECT jsonb_path_exists('[1, \"x\"]', '$[*].double().abs()')", "true"),
+        ("SELECT '[\"1\", 2]'::jsonb @? '-$[*]'", "true"),
+    ]);
+}
+
 /// Plik zapisany przez wersję z formatem 21 (typ jsonpath) otwiera się i działa dalej.
 #[test]
 fn jsonpath_format_21_file_still_works() {
@@ -6680,13 +6741,12 @@ fn audit_050_fixes() {
     check(&db, &[
         (r#"SELECT jsonb_path_query_first('{"s": "😀"}', '$.s == "\uD83D\uDE00"')"#, "true"),
         (r#"SELECT jsonb_path_query_first('{"s": "😀"}', '$.s == "\u{1F600}"')"#, "true"),
-        (r#"SELECT ('(!($.a > 1)) == true'::jsonpath)::text::jsonpath"#, "((!($.\"a\" > 1)) == true)"),
-        (r#"SELECT ('("a" like_regex "a") == true'::jsonpath)::text::jsonpath"#, "((\"a\" like_regex \"a\") == true)"),
+        (r#"SELECT ('(!($.a > 1)).type() == "boolean"'::jsonpath)::text::jsonpath"#, "((!($.\"a\" > 1)).type() == \"boolean\")"),
         (r#"SELECT '{}'::jsonb @@ '$.a'"#, "NULL"),
         (r#"SELECT jsonb_path_query_first('{"a": 3}', '$.* * 2')"#, "6"),
         (r#"SELECT jsonb_path_query_array('[{"a": [10, 20], "i": 1}, {"a": [10, 30], "i": 1}]', '$[*] ? (@.a[@.i] == 20)')"#, r#"[{"a": [10, 20], "i": 1}]"#),
-        (r#"SELECT jsonb_path_query_first('{"a": null}', '$.a <= null')"#, "null"),
-        (r#"SELECT '{"a": null}'::jsonb @@ '$.a <= null'"#, "NULL"),
+        (r#"SELECT jsonb_path_query_first('{"a": null}', '$.a <= null')"#, "true"),
+        (r#"SELECT '{"a": null}'::jsonb @@ '$.a <= null'"#, "true"),
         (r#"SELECT jsonb_path_query_array('{"a": [1.5, 2.7]}', '$.a.floor()')"#, "[1, 2]"),
         (r#"SELECT jsonb_path_query_array('[{"a": 1}, {"b": 2}]', '$.keyvalue()')"#, r#"[{"id": 0, "key": "a", "value": 1}, {"id": 1, "key": "b", "value": 2}]"#),
         (r#"SELECT jsonb_path_query_first('{"a": 1}', '$.a <> 2')"#, "true"),
@@ -6704,12 +6764,13 @@ fn audit_050_fixes() {
         (r#"SELECT max(ARRAY['{}'::json])"#, "42883"),
         (r#"SELECT min(ARRAY['$.a'::jsonpath])"#, "42883"),
         (r#"SELECT jsonb_path_exists('{}', '$.')"#, "42601"),
-        (r#"SELECT jsonb_path_query_first('"x"', '$.floor()')"#, "22023"),
-        (r#"SELECT jsonb_path_query_first('null', '$.string()')"#, "22023"),
-        (r#"SELECT jsonb_path_query_first('[1]', 'strict $.string()')"#, "22023"),
-        (r#"SELECT jsonb_path_query_first('{"a":1}', '$.string()')"#, "22023"),
-        (r#"SELECT jsonb_path_query_first('"1e400"', '$.double()')"#, "22003"),
+        (r#"SELECT jsonb_path_query_first('"x"', '$.floor()')"#, "22036"),
+        (r#"SELECT jsonb_path_query_first('null', '$.string()')"#, "22036"),
+        (r#"SELECT jsonb_path_query_first('[1]', 'strict $.string()')"#, "22036"),
+        (r#"SELECT jsonb_path_query_first('{"a":1}', '$.string()')"#, "22036"),
+        (r#"SELECT jsonb_path_query_first('"1e400"', '$.double()')"#, "22036"),
         (r#"SELECT '$.size(1)'::jsonpath"#, "42601"),
+        (r#"SELECT '("a" like_regex "a") == true'::jsonpath"#, "42601"),
         (r#"SELECT '$."size"()'::jsonpath"#, "42601"),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");

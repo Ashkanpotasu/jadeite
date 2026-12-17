@@ -18,11 +18,32 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   has already changed gives `21000`.
 - `WITH RECURSIVE` lists may contain data-modifying statements that do not refer to themselves.
 - JDBC: generated keys also work for `INSERT`, `UPDATE` and `DELETE` after a `WITH` list.
+- **The complete PostgreSQL 19 `jsonpath` language:**
+    - level bounds for recursive descent: `.**{2}`, `.**{1 to 3}`, `.**{last}`;
+    - item methods `.bigint()`, `.integer()`, `.decimal(precision, scale)`, `.lower()`, `.upper()`, `.initcap()`, `.ltrim()`, `.rtrim()`,
+      `.btrim()`, `.replace()` and `.split_part()`; `.boolean()` also accepts numbers and all spellings of a boolean;
+    - subscript lists (`$[0, 2 to last]`), the `like_regex` flags `s`, `m` and `q`, hexadecimal, octal and binary numbers, `1_000`, `.5`,
+      keys with non-ASCII letters (`$.żółć`), comments, and the escapes `\v` and `\xHH`.
+- Regular expressions: the newline modes `p`, `m` and `s`, both as flags of the `regexp_*` functions and inside the pattern (`(?p)`).
 
 ### Changed
 
 - The native library uses the `mimalloc` allocator on macOS and Alpine Linux (musl), where the system allocator slows down with many
   threads. On macOS, primary-key reads from 8 threads are about 1.9 times faster and bulk inserts 16% faster. Other platforms keep the system allocator.
+- `jsonpath` filters run 25–30% faster.
+
+### Fixed
+
+- `jsonpath` results that differed from PostgreSQL:
+    - with `silent`, the result keeps everything found before the error, and `jsonb_path_exists` and `@?` stop at the first item in `lax` mode;
+    - `lax` mode unwraps arrays by one level only, so `$.a` no longer finds keys in arrays inside arrays;
+    - in `strict` mode, one item that cannot be compared makes the whole condition unknown, but missing keys after `.**` are not errors;
+    - in `like_regex`, `.` no longer matches a newline unless the `s` flag is given;
+    - `null <= null` and `null >= null` are true;
+    - `.double()` keeps all digits of a number, and `.double()`, `.number()`, `.boolean()` and `.string()` report `22036` for a wrong type;
+    - `@` outside a filter, `last` outside a subscript, a condition used as a value and an invalid `like_regex` pattern are errors as soon as
+      the path is read.
+    - An expression index on a `jsonb_path_*` function whose results change because of these fixes must be recreated (`DROP INDEX`, `CREATE INDEX`).
 
 ## [0.6.0] – finished, not yet published
 

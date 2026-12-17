@@ -348,8 +348,8 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
   `DROP INDEX` (albo przepisaniu tabeli). Limit pamięci `iterative_scan` jest liczony w przybliżeniu. Jak w każdym HNSW: wiele identycznych
   albo prawie identycznych wektorów (także leżących na jednej prostej przy iloczynie skalarnym lub cosinusie) psuje połączenia grafu, więc
   część wierszy może przestać być znajdowana; przy `m = 2` (najmniejsze dozwolone) zdarza się to i na zwykłych danych.
-- JSON: `jsonpath` i `jsonb_path_*` działają (0.5.0); brak `.**{n}` (poziomy) oraz metod `.bigint()`, `.integer()`, `.decimal()` i tekstowych z PostgreSQL 19,
-  `json_agg`/`json_object_agg` i `ORDER BY` wewnątrz agregatu.
+- JSON: brak `json_agg`/`json_object_agg` i `ORDER BY` wewnątrz agregatu; `jsonpath` ma pełną składnię i metody z PostgreSQL 19, tylko `id` z `.keyvalue()`
+  to zwykły numer obiektu.
 - JDBC: brak `CallableStatement`, wyników
   przewijanych i modyfikowalnych, sekwencji `{fn ...}`.
 - JDBC `Blob` i `Clob` (0.6.0) to kopie całej wartości w pamięci (`bytea` i `text`), a nie strumień z pliku; zmiana trafia do bazy dopiero przez `setBlob`/`setClob`.

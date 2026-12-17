@@ -25,6 +25,8 @@ pub struct Flags {
     pub newline: bool,
     /// `(?w)`: `^`/`$` na granicach linii, ale `.` z nową linią
     pub weird: bool,
+    /// `(?p)`: `.` i `[^...]` bez nowej linii, ale `^`/`$` tylko na końcach tekstu
+    pub partial: bool,
     /// `(?x)`: białe znaki i komentarze `#` pomijane
     pub extended: bool,
     /// `(?q)`: reszta literałem
@@ -36,7 +38,26 @@ impl Flags {
         self.newline || self.weird
     }
     fn dot_matches_newline(self) -> bool {
-        !self.newline
+        !self.newline && !self.partial
+    }
+
+    /// Ustawia flagę z jej litery (te same w `(?...)` i w funkcjach `regexp_*`); `false`, gdy nieznana.
+    fn set(&mut self, c: char) -> bool {
+        // tryby końca linii wykluczają się: wygrywa ostatnia litera
+        let mut lines = |newline, partial, weird| (self.newline, self.partial, self.weird) = (newline, partial, weird);
+        match c {
+            'n' | 'm' => lines(true, false, false),
+            'p' => lines(false, true, false),
+            'w' => lines(false, false, true),
+            's' => lines(false, false, false),
+            'i' => self.icase = true,
+            'c' => self.icase = false,
+            'x' => self.extended = true,
+            't' => self.extended = false,
+            'q' => self.quoted = true,
+            _ => return false,
+        }
+        true
     }
 }
 
@@ -335,7 +356,7 @@ impl P {
                     self.i += 1;
                     let node = self.alt()?;
                     if !self.eat(')') {
-                        return Err(err("missing )"));
+                        return Err(err("parentheses () not balanced"));
                     }
                     return Ok(Node::Group { n: None, node: Box::new(node) });
                 }
@@ -344,7 +365,7 @@ impl P {
                     self.i += 1;
                     let node = self.alt()?;
                     if !self.eat(')') {
-                        return Err(err("missing )"));
+                        return Err(err("parentheses () not balanced"));
                     }
                     return Ok(Node::Look { neg, behind: false, node: Box::new(node) });
                 }
@@ -353,7 +374,7 @@ impl P {
                     self.i += 2;
                     let node = self.alt()?;
                     if !self.eat(')') {
-                        return Err(err("missing )"));
+                        return Err(err("parentheses () not balanced"));
                     }
                     return Ok(Node::Look { neg, behind: true, node: Box::new(node) });
                 }
@@ -370,7 +391,7 @@ impl P {
                         }
                     }
                     if !closed {
-                        return Err(err("missing )"));
+                        return Err(err("parentheses () not balanced"));
                     }
                     return Ok(Node::Empty);
                 }
@@ -379,15 +400,11 @@ impl P {
                     let mut flags = self.flags;
                     let mut any = false;
                     while let Some(c) = self.peek() {
-                        match c {
-                            'i' => flags.icase = true,
-                            'n' => flags.newline = true,
-                            'w' => flags.weird = true,
-                            'x' => flags.extended = true,
-                            'q' => flags.quoted = true,
-                            'c' => {} // locale C: bez zmian
-                            ')' => break,
-                            _ => return Err(err("invalid embedded options")),
+                        if c == ')' {
+                            break;
+                        }
+                        if !flags.set(c) {
+                            return Err(err("invalid embedded options"));
                         }
                         any = true;
                         self.i += 1;
@@ -404,7 +421,7 @@ impl P {
         let n = self.ncap;
         let node = self.alt()?;
         if !self.eat(')') {
-            return Err(err("missing )"));
+            return Err(err("parentheses () not balanced"));
         }
         Ok(Node::Group { n: Some(n), node: Box::new(node) })
     }
@@ -727,13 +744,8 @@ pub fn parse_flags(flags: &str) -> Result<(Flags, bool)> {
     let mut g = false;
     for c in flags.chars() {
         match c {
-            'i' => f.icase = true,
-            'c' => f.icase = false,
             'g' => g = true,
-            'n' => f.newline = true,
-            'x' => f.extended = true,
-            'w' => f.weird = true,
-            'q' => f.quoted = true,
+            _ if f.set(c) => {}
             _ => return Err(sql_err("22023", format!("invalid regexp option: \"{c}\""))),
         }
     }
@@ -743,7 +755,7 @@ pub fn parse_flags(flags: &str) -> Result<(Flags, bool)> {
 pub fn compile_with(pattern: &str, mut flags: Flags) -> Result<Regex> {
     let mut chars: Vec<char> = pattern.chars().collect();
     // prefiks ***: (ARE) albo ***= (dosłowny napis, jak w PostgreSQL)
-    if chars.starts_with(&['*', '*', '*']) {
+    if !flags.quoted && chars.starts_with(&['*', '*', '*']) {
         match chars.get(3) {
             Some(':') => {
                 chars.drain(..4);
@@ -758,7 +770,7 @@ pub fn compile_with(pattern: &str, mut flags: Flags) -> Result<Regex> {
     let mut p = P { chars, i: 0, flags, ncap: 0, depth: 0 };
     let root = p.alt()?;
     if p.i != p.chars.len() {
-        return Err(err("missing ("));
+        return Err(err("parentheses () not balanced"));
     }
     let ncap = p.ncap;
     // backreferencje muszą wskazywać istniejące grupy
@@ -852,7 +864,7 @@ impl Regex {
             Node::Char(ch) => Some(fold(c, self.flags.icase) == fold(*ch, self.flags.icase)),
             Node::Any => Some(c != '\n' || self.flags.dot_matches_newline()),
             Node::Class { neg, items } => {
-                Some(class_contains(items, *neg, c, self.flags) && (c != '\n' || !self.flags.newline || !*neg))
+                Some(class_contains(items, *neg, c, self.flags) && (c != '\n' || self.flags.dot_matches_newline() || !*neg))
             }
             _ => None,
         }

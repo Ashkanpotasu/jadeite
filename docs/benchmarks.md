@@ -381,3 +381,10 @@ Czterdziesta druga sesja – to samo na Linuksie w CI (17 grudnia 2026, commit `
 Decyzja właściciela: `mimalloc` tylko na macOS i musl. Na glibc różnice mieszczą się w szumie poza zapisem masowym, a pamięci idzie więcej. Windows niemierzony.
 Powyższe liczby są z mimalloc 3 (domyślny w bibliotece Rusta), który wywracał Javę (`docs/history.md`, 19b). Używamy mimalloc 2: na macOS tak samo szybki
 (8 wątków +95%, 1,79 → 3,49 mln/s; zapis masowy +16%), na musl niemierzony.
+
+Czterdziesta trzecia sesja – mimalloc 3 wobec 2 na macOS (17 grudnia 2026, 1 mln wierszy, 3 rundy na przemian, zmiana wobec systemowego): odczyt z 8 wątków +93% / +93%
+(1,68 → 3,25 / 3,24 mln/s), zapis masowy +19% / +16%, odczyt po kluczu +12% / +11%, GROUP BY +5% / +7%, UPDATE +7% / +7%, DELETE +5% / +4%, pamięć −5% / −5%. Czyli to samo.
+
+Czterdziesta czwarta sesja – `jsonpath` po przebudowie (19c, 17 grudnia 2026, macOS, 50 tys. dokumentów, najlepszy z 7, dwie rundy na przemian, przed → po):
+`@? '$.a.b'` 53 → 46 ms, `$.items[*] ? (@.p > 30)` 155 → 115 ms, `@@ '$.a.b > 25000'` 101 → 76 ms, `like_regex` 122 → 86 ms, `$.**` 209 → 214 ms,
+`$.items[*].p` 79 → 75 ms.

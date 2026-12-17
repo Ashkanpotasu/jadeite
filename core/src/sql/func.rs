@@ -1148,7 +1148,7 @@ fn pad(s: &str, len: i64, fill: &str, left: bool) -> Result<String> {
 }
 
 /// Pierwsza litera każdego słowa (ciągu liter i cyfr) wielka, reszta mała.
-fn initcap(s: &str) -> String {
+pub(super) fn initcap(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_word = false;
     for c in s.chars() {
@@ -1162,7 +1162,7 @@ fn initcap(s: &str) -> String {
     out
 }
 
-fn split_part(s: &str, delim: &str, n: i64) -> Result<String> {
+pub(super) fn split_part(s: &str, delim: &str, n: i64) -> Result<String> {
     if n == 0 {
         return Err(sql_err("22023", "field position must not be zero"));
     }

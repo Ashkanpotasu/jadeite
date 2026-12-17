@@ -701,3 +701,18 @@ kodu w C z `c_src/` (Microsoft). Skrypt i workflow pomiaru usunięte po decyzji,
 Domyślny w bibliotece Rusta mimalloc 3 (3.3.2) wywracał cały proces Javy (SIGSEGV w `mi_thread_init`), gdy bibliotekę załadował wątek, który potem się skończył – tak działa
 `JadeiteServer`. Znalazł to `KeepAliveTest`; benchmark ładował bibliotekę w głównym wątku i niczego nie pokazał. Powtórzone: mimalloc 3 pada 15 razy na 15, mimalloc 2 (2.3.2)
 i systemowy przechodzą 60 na 60, więc włączona jest cecha `v2`. Pilnuje tego `LibraryThreadsTest` (osobny proces Javy, w CI na każdym systemie).
+
+## 19c: pełny `jsonpath` z PostgreSQL 19 (17 grudnia 2026)
+
+Miały być cztery braki z listy (`.**{n}`, metody liczbowe, metody tekstowe, kody błędów). Porównanie z oficjalnymi testami regresji PostgreSQL 19 (`jsonpath.sql`,
+`jsonb_jsonpath.sql`, 1171 zapytań, skrypt jednorazowy poza repozytorium) pokazało jednak ponad 300 różnic, także w zwykłych wynikach, więc parser i wykonanie są napisane
+od nowa. Zostało 16 różnic, wszystkie znane: `jsonb_path_query` na liście SELECT, `pg_input_is_valid`, numery `id` z `.keyvalue()`, inna strefa w tamtych testach, lata po 294246 i
+treść jednego komunikatu.
+
+Najważniejsze, co było źle: ewaluator liczył krok po kroku dla wszystkich elementów naraz, a PostgreSQL prowadzi każdy element do końca ścieżki. Stąd inne wyniki przy `silent` i
+`exists`. Do tego rozwijanie tablic bez limitu poziomów, kropka w `like_regex` pasująca do końca linii, `null <= null`, parser znak po znaku bez kluczy spoza ASCII.
+Trzy nasze starsze testy zapisywały złe zachowanie i są poprawione według kodu PostgreSQL.
+
+Druk różni się od PostgreSQL w jednym miejscu: `(exists (...)).type()` i podobne zachowują nawiasy, bo bez nich tekst nie daje się przeczytać z powrotem (a my właśnie tekst zapisujemy
+w pliku). Testy: `jsonpath_methods`, `random_paths_round_trip` (20 tys. losowych ścieżek: druk i parser, ten sam wynik), najgłębsze ścieżki na stosie 512 KiB, sondy
+`data/postgres/jsonpath_methods.sql`.
