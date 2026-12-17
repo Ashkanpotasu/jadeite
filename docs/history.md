@@ -592,3 +592,16 @@ samo jak dla jednej tabeli. `order::reorder` zna teraz cel (kolejność i LIMIT)
 
 Tylko INNER i LEFT (RIGHT i FULL dokładają na końcu wiersze bez pary) i tylko, gdy wszystkie kolumny ORDER BY są z tej tabeli. HNSW celowo pominięty: daje
 najwyżej `ef_search` wierszy, a JOIN mógłby część odrzucić. Testy: `join_takes_order_from_an_index` i nowe zapytania w `differential.rs`; obie reguły sprawdzone mutacją.
+
+## 18t: szybszy JOIN i GROUP BY (17 grudnia 2026)
+
+Profil zapytania „JOIN + GROUP BY” z benchmarku pokazał, że winny był głównie planer: zaczynał od 1000 kategorii i szukał produktów przez indeks, bo zakładał
+10 wierszy na klucz zamiast 1000. Trzy zmiany:
+
+- **Szacowanie** (`order::rows_per_key`): gdy druga strona złączenia jest kluczem unikalnym, wierszy na klucz jest `wiersze tabeli / wiersze drugiej tabeli`.
+- **Pamięć znalezionych wierszy** (`run::Memo`): JOIN po indeksie zapamiętuje prawe wiersze dla klucza (do 16 MiB). Co 10 000 lewych wierszy sprawdza,
+  czy klucze się powtarzają; gdy trafień jest poniżej 2%, przestaje pamiętać.
+- **Tylko potrzebne kolumny** (`State::prune`, `codec::decode_columns`): pozostałe zostają NULL-em, a teksty nie są kopiowane.
+
+Test losowy porównuje teraz tabelę z pomijaniem kolumn z tabelą o ponad 64 kolumnach, która zawsze czyta wszystkie. Z 11 mutacji wykrytych 10; jedenasta
+(warunek z losowością w `Memo`) to zabezpieczenie na przyszłość, bo planer nie przenosi dziś takich warunków do tabeli.

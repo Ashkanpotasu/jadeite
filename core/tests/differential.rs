@@ -252,7 +252,7 @@ fn random_query(rng: &mut Rng) -> String {
     let c2 = if rng.below(2) == 0 { c } else { &COLS[rng.below(COLS.len())] };
     let (a, b) = (c.name, c2.name);
     let limit = 1 + rng.below(20);
-    match rng.below(22) {
+    match rng.below(26) {
         0 => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY id"),
         1 => format!("SELECT id FROM {{T}} WHERE {a} = {} AND {p} ORDER BY id", rng.pick(c.consts)),
         2 => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY {a}, id LIMIT {limit}"),
@@ -289,6 +289,16 @@ fn random_query(rng: &mut Rng) -> String {
             format!("SELECT x.id FROM {join} WHERE {px} ORDER BY {}{tail}", order.replace("{K}", k).replace("{D}", dir))
         }
         20 => format!("SELECT DISTINCT x.id FROM {{T}} y JOIN {{T}} x ON x.{a} = y.{b} WHERE {px} ORDER BY x.id LIMIT {limit}"),
+        // kolumny wyniku z różnych miejsc JOIN-a: zapytanie czyta z tabel tylko te, których potrzebuje
+        21 => {
+            let (d, e) = (COLS[rng.below(COLS.len())].name, COLS[rng.below(COLS.len())].name);
+            let join = rng.pick(&["JOIN", "LEFT JOIN", "FULL JOIN", "RIGHT JOIN"]);
+            format!("SELECT x.id, y.id, x.{d}, y.{e}, p.y FROM {{T}} x {join} {{T}} y ON x.{a} = y.{b} AND {py} JOIN {{P}} p ON p.x = x.id % 7 ORDER BY 1, 2, 5 LIMIT 300")
+        }
+        22 => format!("SELECT x.id, l.n, l.m FROM {{T}} x JOIN LATERAL (SELECT count(*) n, min(y.id) m FROM {{T}} y WHERE y.{b} = x.{a}) l ON l.n >= 0 WHERE {px} ORDER BY 1"),
+        23 => format!("SELECT x.id, y.id, sum(y.id) OVER (PARTITION BY y.{b} ORDER BY x.id, y.id) FROM {{T}} x JOIN {{T}} y ON x.{a} = y.{a} ORDER BY 1, 2 LIMIT 300"),
+        24 => format!("SELECT y.id, count(*), count(x.{b}), min(x.id) FROM {{T}} y JOIN {{T}} x ON x.{a} = y.{a} WHERE {px} GROUP BY y.id HAVING count(y.{b}) >= 0 ORDER BY 1"),
+        25 => "SELECT x.id, (SELECT count(*) FROM {P} p WHERE p.x = x.a OR p.z = y.b) FROM {T} x JOIN {T} y ON y.id = x.id + 3 ORDER BY 1".to_string(),
         16 => format!("WITH w AS (SELECT * FROM {{T}} WHERE {p}) SELECT id FROM w WHERE {p2} ORDER BY id"),
         _ => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY id"),
     }
@@ -303,7 +313,9 @@ fn random_queries_match_tables_without_indexes() {
         let db = Db::memory().unwrap();
         let cols: Vec<String> = COLS.iter().map(|c| format!("{} {}", c.name, c.ty)).collect();
         db.execute(&format!("CREATE TABLE ti (id INT PRIMARY KEY, {})", cols.join(", ")), &[]).unwrap();
-        db.execute(&format!("CREATE TABLE tn (id INT, {})", cols.join(", ")), &[]).unwrap();
+        // Przy ponad 64 kolumnach zapytanie czyta zawsze wszystkie, więc porównanie sprawdza też pomijanie niepotrzebnych.
+        let filler: String = (0..65).map(|i| format!(", f{i} INT")).collect();
+        db.execute(&format!("CREATE TABLE tn (id INT, {}{filler})", cols.join(", ")), &[]).unwrap();
         for ix in INDEXES {
             if rng.below(4) != 0 {
                 db.execute(&ix.replace("{T}", "ti"), &[]).unwrap();
@@ -369,7 +381,8 @@ fn random_queries_match_tables_without_indexes() {
                 ));
             }
         }
-        let all = |t: &str| run(&db, &format!("SELECT * FROM {t} ORDER BY id")).unwrap();
+        let names = COLS.iter().map(|c| c.name).collect::<Vec<_>>().join(", ");
+        let all = |t: &str| run(&db, &format!("SELECT id, {names} FROM {t} ORDER BY id")).unwrap();
         if all("ti") != all("tn") {
             failures.push(format!("round {round}: table contents differ"));
         }

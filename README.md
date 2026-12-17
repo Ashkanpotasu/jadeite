@@ -314,7 +314,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 | SQL: SELECT zakresu 20 wierszy przez indeks | ~88 000 |
 | SQL: `ORDER BY k DESC LIMIT 20` przez indeks | ~120 000 |
 | SQL: UPDATE po kluczu głównym (1 transakcja) | ~535 000 |
-| SQL: GROUP BY, 100 grup | ~7 170 000 wierszy/s |
+| SQL: GROUP BY, 100 grup | ~10 400 000 wierszy/s |
 | SQL: JOIN 1 mln × 1 mln wierszy (po kluczu / tablica skrótów) | ~1 250 000 / ~1 070 000 wierszy/s |
 | SQL: UNION 2 × 1 mln wierszy | ~3 930 000 wierszy/s |
 | SQL: `row_number()` w 100 grupach | ~1 960 000 wierszy/s |

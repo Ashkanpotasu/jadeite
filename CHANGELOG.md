@@ -93,6 +93,9 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   connections keep working, and the database is removed when the last one closes. A new connection with `keepAlive=true` turns it on again.
 - **Faster `ORDER BY ... LIMIT` over joins**: when the `ORDER BY` columns come from one table and an index gives their order, rows are read in that
   order and the query stops after `LIMIT` rows instead of joining and sorting all of them (35 times faster for 20 of 1,000 matching rows).
+- **Faster joins and aggregates**: queries read only the columns they use, joins remember the rows found for repeated keys, and the planner
+  estimates how many rows share a key when the other side of the join is unique. A join of 1,000,000 rows with 1,000 categories and
+  `GROUP BY` is 3.6 times faster, `GROUP BY` alone 1.7 times.
 
 ### Changed
 

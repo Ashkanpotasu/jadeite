@@ -7534,3 +7534,100 @@ fn join_takes_order_from_an_index() {
     let _ = db.query("EXPLAIN SELECT (SELECT i.id FROM item i JOIN cat c ON c.id = i.cat_id ORDER BY i.id LIMIT o.id) FROM cat o", &[]).map(|r| r.count());
     db.check_integrity().unwrap();
 }
+
+/// Zapytanie czyta z wiersza tylko potrzebne kolumny: pozostałe, dowolnego typu, muszą być poprawnie przeskoczone.
+#[test]
+fn unused_columns_are_skipped() {
+    let db = Db::memory().unwrap();
+    let columns = [
+        ("k", "char(4)", "'ab'"),
+        ("a", "int", "-7"),
+        ("b", "text", "'zażółć'"),
+        ("c", "varchar(5)", "NULL"),
+        ("d", "numeric", "12.340"),
+        ("e", "jsonb", "'{\"a\": [1, 2]}'"),
+        ("f", "json", "'[1, 2]'"),
+        ("g", "bytea", "'\\x00ff'"),
+        ("h", "boolean", "true"),
+        ("i", "real", "0.1"),
+        ("j", "double precision", "1e100"),
+        ("l", "interval", "'1 mon 2 days 03:00:00'"),
+        ("m", "timestamptz", "'2026-12-17 10:00:00+00'"),
+        ("n", "uuid", "'00000000-0000-0000-0000-000000000001'"),
+        ("o", "int[]", "'{1,NULL,3}'"),
+        ("p", "text[]", "'{a,\"b c\"}'"),
+        ("q", "vector(2)", "'[1,2]'"),
+        ("r", "sparsevec(3)", "'{1:2}/3'"),
+        ("s", "bit(5)", "'10101'"),
+        ("t", "tsvector", "'a:1 b:2A'"),
+        ("u", "tsquery", "'a & b'"),
+        ("v", "jsonpath", "'$.a'"),
+        ("w", "date", "'2026-12-17'"),
+    ];
+    let list = |f: &dyn Fn(&(&str, &str, &str)) -> String| columns.iter().map(f).collect::<Vec<_>>().join(", ");
+    db.execute(&format!("CREATE TABLE t ({}, PRIMARY KEY (k, a))", list(&|c| format!("{} {}", c.0, c.1))), &[]).unwrap();
+    db.execute(&format!("INSERT INTO t VALUES ({})", list(&|c| c.2.into())), &[]).unwrap();
+    db.execute("ALTER TABLE t ADD COLUMN late text", &[]).unwrap(); // w pliku tego wiersza jej nie ma
+    let row = db.query("SELECT * FROM t", &[]).unwrap().next().unwrap().unwrap();
+    let all: Vec<String> = row.values().iter().map(|v| format!("{v:?}")).collect();
+    let names: Vec<&str> = columns.iter().map(|c| c.0).chain(["late"]).collect();
+    for (i, a) in names.iter().enumerate() {
+        for (j, b) in names.iter().enumerate() {
+            for sql in [format!("SELECT {a}, {b} FROM t"), format!("SELECT x.{a}, y.{b} FROM t x JOIN t y ON x.a = y.a")] {
+                let row = db.query(&sql, &[]).unwrap().next().unwrap().unwrap();
+                assert_eq!([format!("{:?}", row[0]), format!("{:?}", row[1])], [all[i].clone(), all[j].clone()], "{sql}");
+            }
+        }
+    }
+    // klucz GROUP BY z losowością jest liczony raz na wiersz
+    db.execute("CREATE SEQUENCE s", &[]).unwrap();
+    db.query("SELECT nextval('s') n, count(*) FROM t GROUP BY 1", &[]).unwrap().for_each(|r| assert_eq!(r.unwrap()[0].as_i64(), Some(1)));
+    assert_eq!(db.query("SELECT nextval('s')", &[]).unwrap().next().unwrap().unwrap()[0].as_i64(), Some(2));
+}
+
+/// Wiele wierszy z tym samym kluczem: planer zna liczbę wierszy na klucz, a JOIN pamięta znalezione wiersze.
+#[test]
+fn join_with_repeated_keys() {
+    let db = Db::memory().unwrap();
+    for sql in [
+        "CREATE TABLE cat (id INT PRIMARY KEY, title TEXT)",
+        "CREATE TABLE item (id INT PRIMARY KEY, cat_id INT, price INT)",
+        "CREATE INDEX item_cat ON item (cat_id, id)",
+        "INSERT INTO cat SELECT g, repeat('x', g) FROM generate_series(1, 100) g",
+        // 25 000 wierszy: klucze powtarzają się, mają też NULL i wartości bez kategorii (101)
+        "INSERT INTO item SELECT g, nullif(g % 102, 0), g % 1000 FROM generate_series(1, 25500) g",
+        // klucze prawie bez powtórzeń i wiersze ponad limit pamięci
+        "CREATE TABLE big (id INT PRIMARY KEY, body TEXT)",
+        "INSERT INTO big SELECT g, repeat(chr(97 + g % 26), 40000) FROM generate_series(1, 600) g",
+    ] {
+        db.execute(sql, &[]).unwrap();
+    }
+    let text = |sql: &str| -> Vec<String> {
+        db.query(sql, &[]).unwrap().map(|r| r.unwrap().values().iter().map(|v| v.to_string()).collect::<Vec<_>>().join("|")).collect()
+    };
+    let plan = text("EXPLAIN SELECT c.id, sum(i.price) FROM cat c JOIN item i ON c.id = i.cat_id GROUP BY c.id").join("\n");
+    assert!(plan.contains("Seq Scan on item") && plan.contains("cat_pkey"), "{plan}");
+    // mało kategorii: indeks na produktach nadal wygrywa
+    let plan = text("EXPLAIN SELECT i.price FROM item i JOIN cat c ON c.id = i.cat_id WHERE c.id = 5").join("\n");
+    assert!(plan.contains("item_cat"), "{plan}");
+
+    assert_eq!(text("SELECT count(*), count(c.id), sum(length(c.title)) FROM item i LEFT JOIN cat c ON c.id = i.cat_id"), ["25500|25000|1262500"]);
+    assert_eq!(text("SELECT count(*), sum(length(c.title)) FROM item i JOIN cat c ON c.id = i.cat_id AND c.id > i.price % 50"), {
+        let n: Vec<i64> = (1..=25500).filter_map(|g| Some(g % 102).filter(|&c| (1..=100).contains(&c) && c > g % 1000 % 50)).collect();
+        [format!("{}|{}", n.len(), n.iter().sum::<i64>())]
+    });
+    // kilka wierszy na klucz
+    assert_eq!(text("SELECT count(*), count(DISTINCT b.id) FROM item a JOIN item b ON b.cat_id = a.price WHERE a.id <= 2000"), [{
+        let per = |c: i64| (1..=25500).filter(|g| g % 102 == c).count() as i64;
+        let n: i64 = (1..=2000).map(|g| g % 1000).filter(|&p| (1..=101).contains(&p)).map(per).sum();
+        format!("{n}|25250")
+    }]);
+    for _ in 0..2 {
+        let sql = "SELECT count(*), sum(length(b.body)), count(DISTINCT left(b.body, 1)) FROM item i JOIN big b ON b.id = i.id % 600 + 1";
+        assert_eq!(text(sql), ["25500|1020000000|26"]);
+    }
+    assert_eq!(text("SELECT count(*) FROM item a JOIN item b ON b.id = a.id"), ["25500"]);
+    // warunek z losowością liczony dla każdej pary od nowa
+    let n: i64 = text("SELECT count(*) FROM item i JOIN (SELECT 1) o ON true JOIN cat c ON c.id = i.cat_id AND random() < 0.5")[0].parse().unwrap();
+    assert!((11_000..14_000).contains(&n), "{n}");
+}

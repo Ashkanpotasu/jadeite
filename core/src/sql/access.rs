@@ -785,6 +785,11 @@ impl Cursor {
         }
     }
 
+    /// Czy trafi najwyżej kilka wierszy, wskazanych całym kluczem?
+    pub fn is_point(&self) -> bool {
+        matches!(self, Cursor::Points(_) | Cursor::Index { exact: true, .. })
+    }
+
     /// Czyta kolejny wpis tabeli i przekazuje `(klucz, wartość)` do `f`. Gdy wartość mieści się
     /// na stronie liścia (bez kompresji i łańcucha przepełnienia), `f` dostaje wycinki bez alokacji.
     pub fn next_with<R>(

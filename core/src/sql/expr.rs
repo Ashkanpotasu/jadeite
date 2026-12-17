@@ -331,10 +331,19 @@ impl Bound {
         match self {
             Bound::Const(_) | Bound::Param(_) => {}
             Bound::Column(c) => out.push(*c),
-            Bound::Compare(_, l, r) => {
+            // bez kopiowania: liczone przy każdym wykonaniu zapytania (`Query::prune`)
+            Bound::Compare(_, l, r) | Bound::Math(_, _, l, r) => {
                 l.columns(out);
                 r.columns(out);
             }
+            Bound::And(l) | Bound::Or(l) => l.iter().for_each(|e| e.columns(out)),
+            Bound::IsNull { expr, .. } | Bound::Cast { expr, .. } => expr.columns(out),
+            Bound::Func(_, e, arg) => {
+                e.columns(out);
+                arg.iter().for_each(|a| a.columns(out));
+            }
+            Bound::Json(c) => c.args.iter().for_each(|e| e.columns(out)),
+            Bound::Call(c) => c.args.iter().for_each(|e| e.columns(out)),
             e => {
                 if let Bound::Subquery(q) = e {
                     out.extend(q.outer.iter().filter(|o| o.0 == 1).map(|o| o.1));

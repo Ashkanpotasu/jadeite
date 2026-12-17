@@ -10,12 +10,12 @@ use super::ast::{BinOp, JoinKind, SetKind};
 use super::catalog::Table;
 use super::expr::{Bound, Subquery, SubqueryKind};
 use super::plan::{Join, Node, NodeKind, SelectPlan, SortKey, add};
-use super::run::{Cx, row_count, wanted};
+use super::run::{Cx, MEMO_ROWS, row_count, wanted};
 use crate::error::Result;
 
 /// Zgadywana wielkość wyniku WITH, nieznana przed policzeniem.
 const UNKNOWN_ROWS: f64 = 100.0;
-/// Wiersze na jedną wartość nieunikalnego indeksu (tyle samo zakłada SQLite).
+/// Wiersze na jedną wartość nieunikalnego indeksu (tyle samo zakłada SQLite), gdy nie wiadomo nic więcej.
 const ROWS_PER_KEY: f64 = 10.0;
 
 /// Tabela, która wyznacza kolejność wierszy JOIN-a: pierwsza z lewej. Każdy jej wiersz jest łączony po kolei, więc gdy ORDER BY
@@ -152,11 +152,22 @@ struct Condition {
     sides: Option<[(Option<usize>, Vec<usize>); 2]>,
 }
 
+/// Ile wierszy węzła ma ten sam klucz, gdy drugą stroną złączenia jest klucz unikalny innej tabeli: milion produktów
+/// w tysiącu kategorii to tysiąc produktów na kategorię.
+fn rows_per_key(leaf: &Leaf, joined: &[&Leaf], far_columns: &[usize]) -> Option<f64> {
+    joined.iter().find_map(|l| {
+        let NodeKind::Table(t) = &l.node.kind else { return None };
+        let columns: Vec<usize> = far_columns.iter().filter_map(|c| c.checked_sub(l.base)).filter(|&c| c < l.node.width).collect();
+        let (_, unique) = lookup_path(t, &columns)?;
+        unique.then(|| (leaf.total / l.total).max(1.0))
+    })
+}
+
 /// Koszt dołączenia węzła do `rows` wierszy złożonych z węzłów `joined` i liczba wierszy po tym.
 fn step(leaf: &Leaf, joined: &[&Leaf], conditions: &[Condition], rows: f64) -> (f64, f64) {
     let within = |l: &Leaf, c: &usize| (l.base..l.base + l.node.width).contains(c);
     let known = |c: &usize| joined.iter().any(|l| within(l, c));
-    let (mut equal, mut hash, mut other) = (Vec::new(), false, false);
+    let (mut equal, mut far_columns, mut hash, mut other) = (Vec::new(), Vec::new(), false, false);
     for c in conditions.iter().filter(|c| c.columns.iter().any(|c| within(leaf, c)) && c.columns.iter().all(|c| within(leaf, c) || known(c))) {
         let Some([a, b]) = &c.sides else {
             other = true;
@@ -166,6 +177,7 @@ fn step(leaf: &Leaf, joined: &[&Leaf], conditions: &[Condition], rows: f64) -> (
             if !own.1.is_empty() && own.1.iter().all(|c| within(leaf, c)) && far.1.iter().all(known) {
                 hash = true;
                 equal.extend(own.0.map(|c| c - leaf.base));
+                far_columns.extend(own.0.and(far.0));
             }
         }
     }
@@ -173,8 +185,10 @@ fn step(leaf: &Leaf, joined: &[&Leaf], conditions: &[Condition], rows: f64) -> (
     if let NodeKind::Table(t) = &leaf.node.kind
         && let Some((_, unique)) = lookup_path(t, &equal)
     {
-        let each = if unique { 1.0 } else { leaf.total.min(ROWS_PER_KEY) };
-        return (rows * each * LOOKUP_COST, rows * each * passing);
+        let each = if unique { 1.0 } else { rows_per_key(leaf, joined, &far_columns).unwrap_or(leaf.total.min(ROWS_PER_KEY)) };
+        // powtórzony klucz w małej tabeli bierze wiersze z pamięci (`Memo`)
+        let searches = if leaf.total <= MEMO_ROWS { rows.min(leaf.total) } else { rows };
+        return (searches * each * LOOKUP_COST + rows, rows * each * passing);
     }
     if hash {
         return (leaf.read * 2.0 + rows, rows.max(leaf.rows));

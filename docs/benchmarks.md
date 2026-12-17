@@ -333,3 +333,9 @@ tych trzech jeszcze nie badano. Plik H2 po `SHUTDOWN COMPACT` (osobna próba): 8
 Trzydziesta szósta sesja – 0.6.0, krok 18s (17 grudnia 2026): `ORDER BY ... LIMIT` z kolejności indeksu przy JOIN-ie. Ten sam benchmark co w sesji 35:
 „zakres indeksu, 20 wierszy + JOIN” 954 → 33 767/s (35×; H2 1 386, SQLite 75 213), pozostałe wyniki Jadeite bez zmian (do 4%). Pełna tabela: `site/docs/comparison.md`.
 `examples/bench.rs` wobec `df803ea` (mediana z 5, na przemian): bez regresji, mediana zmian ok. 0%.
+
+Trzydziesta siódma sesja – 0.6.0, krok 18t (17 grudnia 2026): szacowanie wierszy na klucz, pamięć wierszy w JOIN-ie, tylko potrzebne kolumny.
+Benchmark z sesji 35: JOIN + GROUP BY 1,44 → 5,33 mln/s (H2 5,02, SQLite 2,74), GROUP BY 4,91 → 8,36 mln/s, „20 wierszy + JOIN” 33,8 → 41,0 tys./s.
+`examples/bench.rs` wobec `0234237` (mediana z 5, na przemian): mediana zmian −0,2%, GROUP BY +64%, UNION +8%. Koszt: wyznaczanie kolumn przy każdym
+zapytaniu spowalnia krótkie wyszukiwania przez indeks o 2–4% (na wyrażeniu: 568 → 546 tys./s). „select po kluczu” −4,8%, ale w osobnej pętli
+(3 pary) −0,5%; ta droga kolumn nie wyznacza.

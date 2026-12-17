@@ -594,6 +594,15 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// Przeskakuje wartość typu `t` w postaci wiersza. Typy z długością na początku nie są przy tym kopiowane.
+    fn skip(&mut self, t: DataType) -> Result<()> {
+        if t.is_string() || matches!(t, DataType::Bytea | DataType::Json | DataType::Jsonb) {
+            let n = self.len()?;
+            return self.bytes(n).map(drop);
+        }
+        self.value(t).map(drop)
+    }
+
     /// Wartość typu `t` w postaci wiersza (kolumna albo element tablicy).
     pub(crate) fn value(&mut self, t: DataType) -> Result<Value> {
         match t {
@@ -658,8 +667,21 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Zbiór kolumn tabeli: bit na kolumnę. Kolumny od 64. mieszczą się tylko w [`ALL_COLUMNS`].
+pub type Columns = u64;
+pub const ALL_COLUMNS: Columns = u64::MAX;
+
 /// Składa wiersz z klucza i wartości.
 pub fn decode_row(table: &Table, key: &[u8], value: &[u8]) -> Result<Vec<Value>> {
+    decode_columns(table, key, value, ALL_COLUMNS)
+}
+
+/// Jak [`decode_row`], ale kolumny spoza `columns` mogą zostać NULL-em: zapytanie ich nie czyta, więc szkoda czasu
+/// na kopiowanie tekstów.
+pub fn decode_columns(table: &Table, key: &[u8], value: &[u8], columns: Columns) -> Result<Vec<Value>> {
+    let needed = |c: usize| columns == ALL_COLUMNS || (c < 64 && columns >> c & 1 == 1);
+    // `stored` rośnie, więc za ostatnią potrzebną kolumną można przerwać
+    let end = if columns == ALL_COLUMNS { usize::MAX } else { 64 - columns.leading_zeros() as usize };
     let mut row = vec![Value::Null; table.columns.len()];
     let mut k = Reader(key);
     if table.primary_key.is_empty() {
@@ -677,13 +699,21 @@ pub fn decode_row(table: &Table, key: &[u8], value: &[u8]) -> Result<Vec<Value>>
     }
     let nulls = v.bytes(count.div_ceil(8))?;
     for (i, &c) in table.stored[..count].iter().enumerate() {
-        row[c] = match nulls[i / 8] >> (i % 8) & 1 {
-            0 => v.value(table.columns[c].ty)?,
-            _ => Value::Null,
-        };
+        if c >= end {
+            break;
+        }
+        if nulls[i / 8] >> (i % 8) & 1 == 1 {
+            row[c] = Value::Null;
+        } else if needed(c) {
+            row[c] = v.value(table.columns[c].ty)?;
+        } else {
+            v.skip(table.columns[c].ty)?;
+        }
     }
-    v.finish()?;
-    if table.primary_key.iter().any(|&c| row[c].is_null()) {
+    if end == usize::MAX {
+        v.finish()?;
+    }
+    if table.primary_key.iter().any(|&c| row[c].is_null() && needed(c)) {
         return Err(corrupt());
     }
     Ok(row)

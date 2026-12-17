@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18s (`ORDER BY ... LIMIT` z indeksu przy JOIN-ie). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
-i `0.6.0` (crate-y). Następny krok (propozycja, czeka na zgodę właściciela): szybszy JOIN + GROUP BY.
+Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18t (szybszy JOIN i GROUP BY). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
+i `0.6.0` (crate-y). Następny krok (propozycja, czeka na zgodę właściciela): szybszy UPDATE po kluczu.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -109,13 +109,13 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 
 Zrobione: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WITH` ze zmianą danych, ✅ 18d `NATURAL JOIN`, ✅ 18e ramki `RANGE`/`GROUPS`,
 ✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
-✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie.
+✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie, ✅ 18t szybszy JOIN i GROUP BY.
 
 Do zrobienia, w tej kolejności:
 - **Luki SQL (opcjonalnie):** w `jsonpath` `.**{n}`, `.bigint()`/`.integer()`/`.decimal()`, metody tekstowe z PostgreSQL 19 i kody błędów `.double()`/`.number()`/
   `.boolean()`/`.string()` dla złego typu (u nas 22023, w PostgreSQL 22036).
-- **Wydajność (propozycja z benchmarku 18r):** JOIN + GROUP BY (3,5× wolniej niż H2), potem
-  odczyty z wielu wątków przez JDBC, update.
+- **Wydajność (propozycja z benchmarku 18r):** update po kluczu (2,4× wolniej niż SQLite), potem
+  odczyty z wielu wątków przez JDBC (2× wolniej niż H2).
 - **Jakość i widoczność:** dodatkowe sondy zgodności CI dla regex
   (dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
   `***:a\.b` vs `***=a\.b`, `(?#komentarz)`, `a{1`/`a{`/`a{2}`, `SIMILAR TO` (`%`, `_`, klasy, grupy, `{n}`, eskap),
@@ -534,6 +534,10 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   pierwotny układ kolumn, więc reszta planu nic o zmianie nie wie.
 - **Kolejność z JOIN-a (0.6.0, 18s)**: wynik JOIN-a (INNER/LEFT) ma kolejność pierwszej tabeli z lewej (`order::driver`), więc ORDER BY tylko z jej kolumn bierze
   kolejność z indeksu bez sortowania. Zmiana wykonania JOIN-a musi zachować tę kolejność. `reorder` dostaje `Wanted` i liczy koszt do LIMIT-u. Bez HNSW.
+- **Tylko potrzebne kolumny (0.6.0, 18t)**: `State::prune` mówi każdej tabeli, które kolumny czyta zapytanie; reszta wiersza to NULL (`decode_columns`).
+  **Nowe miejsce w planie, które czyta kolumny wiersza z FROM, musi trafić do `Query::prune` albo `State::prune`** – inaczej zobaczy NULL.
+  Pilnuje tego `differential.rs` (tabela z ponad 64 kolumnami czyta zawsze wszystko); nowy rodzaj zapytania dopisz też tam.
+- **Pamięć wierszy w JOIN-ie (18t, `Memo`)**: wiersze znalezione po indeksie są pamiętane dla klucza (do 16 MiB), póki klucze się powtarzają.
 - Pełny klucz UNIQUE czytany przez `get`, nie iterator (136 → 830 tys./s).
 - Grupowanie: wyrażenia są analizowane normalnie, potem `Bound::over_groups` zamienia klucze i agregaty
   na kolumny wiersza grupy.
