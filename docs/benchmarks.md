@@ -361,3 +361,7 @@ Czterdziesta sesja – 0.6.0, krok 18w (17 grudnia 2026): wypychanie stron duże
 100 tys. usunięć 0,63 → 0,48 s, 400 tys. 2,07 → 1,44 s. `examples/bench.rs` wobec `5c46d02` (mediana z 5, na przemian, 59 operacji): mediana zmian +0,8%, losowy insert +18%
 (1,16 → 1,37 mln/s), UPDATE po kluczu +7%, sekwencyjny insert +7%; najgorzej GROUP BY −3% (ścieżka nietknięta). Zostało w DELETE: pierwsze wczytanie stron indeksów z pliku, zapis
 wypychanych stron do WAL i ich sumy kontrolne.
+
+Czterdziesta pierwsza sesja – 0.7.0, krok 19b (17 grudnia 2026): `mimalloc` 0.1.52 wobec systemowego `malloc`, `scripts/bench-allocator.py`. macOS arm64, 200 tys. wierszy,
+3 rundy na przemian: odczyt po kluczu z 8 wątków +87% (1,81 → 3,38 mln/s), zapis masowy +20%, pojedyncze odczyty i skan +12–13%, GROUP BY +4%, UPDATE +5%, DELETE +7%, commit
+co wiersz bez zmian; szczyt pamięci −2%. Linux (glibc i musl, x64 i arm64): workflow `allocator`, wynik jeszcze nieznany.

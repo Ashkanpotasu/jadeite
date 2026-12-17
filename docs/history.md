@@ -687,6 +687,7 @@ dopisuje `RETURNING` (klucze generowane) także za listą `WITH` (`SqlText.words
 
 Przy okazji znaleziony błąd z 0.6.0: podzapytania w `ON CONFLICT DO UPDATE` i w `MERGE`, liczone już w trakcie zapisów, widziały wiersze zmienione przez tę samą
 instrukcję (np. `SET v = (SELECT count(*) FROM t)` liczyło też wiersz przed chwilą wstawiony). Teraz taka instrukcja robi snapshot (`exec::late_snapshot`).
+Poprawka przeniesiona do 0.6.0 na gałęzi `release-0.6`.
 
 Testy: `with_before_a_data_change`, `late_subqueries_see_the_state_before_the_statement`, `withBeforeDataChange` (JDBC), MERGE i główna instrukcja w teście losowym,
 przerywanie w `statements_are_atomic_at_every_check`. Kolejności wykonania nie sprawdza zadanie CI z PostgreSQL (liczy tylko wyrażenia), tylko testy według jego kodu.

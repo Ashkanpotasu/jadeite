@@ -20,8 +20,10 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19a (`WITH` przed zmianą danych). **0.6.0 jest gotowa, ale niewydana**: czeka na
-wyjątek od limitu Maven Central albo na styczeń 2027; tag `v0.6.0` trafi na commit „Apply only the first of several changes to a row”, nie na `main` (`RELEASING.md`, „Czeka: 0.6.0”). Na `main` trwa
-praca nad 0.7.0 (wersje `0.7.0-SNAPSHOT` w Javie i `0.7.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0. Następny krok: lista „Do zrobienia”.
+wyjątek od limitu Maven Central albo na styczeń 2027; tag `v0.6.0` trafi na gałąź `release-0.6`, nie na `main` (`RELEASING.md`, „Czeka: 0.6.0”; kopia robocza
+gałęzi: `../jadeite-0.6`). Na `main` trwa
+praca nad 0.7.0 (wersje `0.7.0-SNAPSHOT` w Javie i `0.7.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0. Następny krok: wynik workflow `allocator`
+(19b, uruchamia go właściciel: `gh workflow run allocator.yml`), potem lista „Do zrobienia”.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -116,7 +118,7 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`.
 
 Do zrobienia, w tej kolejności (właściciel, 17 grudnia 2026):
-1. **Pomiar `mimalloc` na Linuksie w CI**, potem decyzja o alokatorze (systemowy `malloc` na macOS nie skaluje się: z `mimalloc` odczyty z 8 wątków
+1. **Pomiar `mimalloc` na Linuksie w CI** (`scripts/bench-allocator.py`, workflow `allocator`, glibc i musl), potem decyzja o alokatorze (systemowy `malloc` na macOS nie skaluje się: z `mimalloc` odczyty z 8 wątków
    przez JDBC 1,8 → 2,9 mln/s; to nowa zależność z kodem w C).
 2. **Braki w `jsonpath`:** `.**{n}`, `.bigint()`/`.integer()`/`.decimal()`, metody tekstowe z PostgreSQL 19 i kody błędów `.double()`/`.number()`/
    `.boolean()`/`.string()` dla złego typu (u nas 22023, w PostgreSQL 22036).

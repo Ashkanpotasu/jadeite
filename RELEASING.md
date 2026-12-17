@@ -75,18 +75,20 @@ Co zawiera każda wersja: [CHANGELOG.md](CHANGELOG.md) (także na stronie <https
 
 ### Czeka: 0.6.0
 
-Gotowa 17 grudnia 2026 w commicie „Apply only the first of several changes to a row” (**nie** `a497a08`: tam `WITH` z kilkoma zmianami
-tego samego wiersza psuł indeks), niewydana: limit Maven Central to 80 MB miesięcznie, a pięć grudniowych wydań zajęło 77,88 MB
-(jedno ma ok. 17 MB). Limit liczy się od nowa co miesiąc. Wniosek o wyjątek: `central-support@sonatype.com`. Gdy przyjdzie zgoda albo zacznie się styczeń:
+Gotowa 17 grudnia 2026 na gałęzi **`release-0.6`**, niewydana: limit Maven Central to 80 MB miesięcznie, a pięć grudniowych wydań zajęło 77,88 MB
+(jedno ma ok. 17 MB). Limit liczy się od nowa co miesiąc. Wniosek o wyjątek: `central-support@sonatype.com`. Gałąź to ostatni commit 0.6.0 z `main` (`b7e797a`)
+i poprawka podzapytań przeniesiona z 0.7.0; potrzebna, bo `main` ma już nowe funkcje. Wcześniejsze commity (`a497a08`, `b7e797a`) mają znane błędy, **nie** tagować ich.
+Gdy przyjdzie zgoda albo zacznie się styczeń:
 
-1. Tag na **tym** commicie, nie na `main` (tam jest już 0.7.0):
+1. Tag na końcu gałęzi, po zielonym CI (na gałęzi uruchamia się je ręcznie: `gh workflow run ci.yml --ref release-0.6`):
    ```sh
-   git tag -a v0.6.0 "$(git log -1 --format=%h --grep='^Apply only the first of several changes')" -m "Jadeite 0.6.0"
+   git tag -a v0.6.0 release-0.6 -m "Jadeite 0.6.0"
    git push origin v0.6.0
    ```
 2. Po zielonym `release`: **Publish** w portalu.
 3. Na `main`: data i link 0.6.0 w `CHANGELOG.md` (usunąć notkę „Release delayed”), 0.6.0 w `README.md`, `site/docs/index.md` i `getting-started.md`,
    data w tabeli wyżej, usunąć ten punkt.
+4. Gałąź nie jest już potrzebna (commit trzyma tag): `git worktree remove ../jadeite-0.6`, `git branch -D release-0.6`, `git push origin --delete release-0.6`.
 
 ## Platformy
 
