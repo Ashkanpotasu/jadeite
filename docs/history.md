@@ -735,4 +735,19 @@ Poprawione:
 - rozszerzenia Liquibase rozpoznają bazę po nazwie (`Support.isJadeite`), bo `instanceof JadeiteDatabase` wywracał Keycloaka z Liquibase 4.
 
 Zostawione do decyzji: obsługa Liquibase 4 i blokady pojedynczych wierszy (lista „Do zrobienia” w `CLAUDE.md`).
-Testy: `row_comparisons`, krotki w `differential.rs` (4000 rund), `LiquibaseFourTest`, sondy `data/postgres/rows.sql` (czekają na `.expected` z CI).
+Testy: `row_comparisons`, krotki w `differential.rs` (4000 rund), `LiquibaseFourTest`, sondy `data/postgres/rows.sql`. Pętla CI domknięta w 19e: jedna różnica,
+`(1, 2) + (3, 4)` to w PostgreSQL 42804, nie 42883 (poprawione).
+
+## 19e: Liquibase 4 (17 grudnia 2026)
+
+Były dwie przeszkody. **Rejestracja:** Liquibase 4 przerywa start, gdy klasy z `META-INF/services` nie da się załadować, a `JadeiteDatabase` ma nadklasę dopiero z wersji 5.
+`JadeiteServiceLocator` pomija taką klasę (Liquibase 5 ma tę poprawkę u siebie, więc tam lokator się wyłącza). **Składnia:** w Liquibase 4 składnia PostgreSQL działa tylko dla
+podklas `PostgresDatabase`, a ta klasa pyta też o wnętrze PostgreSQL. Stąd osobna `JadeiteLiquibase4Database`, której połączenie (`CatalogQueries`) zamienia pięć znanych zapytań
+Liquibase na `information_schema`. SQL użytkownika przechodzi bez zmian.
+
+Przy okazji: `DROP SEQUENCE ... CASCADE` w silniku (Liquibase 4 zawsze je wysyła) i `COLUMN_SIZE` = 0 dla `numeric` bez precyzji, jak w pgjdbc (było 1000, więc
+`generateChangelog` opisywał kolumnę jako `numeric(1000)`, czyli bez miejsc po przecinku).
+
+Testy: `./mvnw test -Dboot3` uruchamia teraz cały `LiquibaseTest` sterownika na Liquibase 4.31.1 (kompilacja z 5) i scenariusze Liquibase w aplikacji Spring Boot 3.5; ręcznie także
+4.33.0 (`-Dliquibase4.version=4.33.0`). `LiquibaseTest` sprawdza też `generateChangelog`. Liquibase 4 pamięta w procesie „nic do zrobienia” także po `rollback`, przy każdej bazie,
+dlatego test czyści `FastCheckService`.

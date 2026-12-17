@@ -130,6 +130,10 @@ fn compare(op: BinOp, mut pairs: Pairs, pos: usize) -> Result<Bound> {
         BinOp::Ne => return Ok(Bound::Or(pairs.into_iter().map(|p| one(op, p)).collect())),
         BinOp::Lt | BinOp::Le => (BinOp::Lt, BinOp::Le),
         BinOp::Gt | BinOp::Ge => (BinOp::Gt, BinOp::Ge),
+        // PostgreSQL szuka operatora dla każdej pary kolumn i dopiero potem widzi, że wynik nie jest warunkiem
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+            return Err(sql_err_at("42804", "row comparison operator must yield type boolean", pos));
+        }
         _ => return Err(no_match(format!("operator does not exist: record {} record", op.symbol())).or_at(pos)),
     };
     // Od końca: `a < x OR (a = x AND reszta)` zapisane jako `a <= x AND (a < x OR reszta)` – to samo także dla NULL,

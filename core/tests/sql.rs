@@ -1622,6 +1622,21 @@ fn sequences_and_identity() {
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");
     }
+    // CASCADE zabiera wartości domyślne (także SERIAL), ale nie kolumnę IDENTITY
+    db.execute("CREATE SEQUENCE s", &[]).unwrap();
+    db.execute("CREATE TABLE c (id SERIAL PRIMARY KEY, n BIGINT DEFAULT nextval('s'), m INT DEFAULT 5)", &[]).unwrap();
+    for (sql, want) in [
+        ("DROP SEQUENCE c_id_seq", "2BP01"), ("DROP SEQUENCE s RESTRICT", "2BP01"), ("DROP SEQUENCE a_id_seq CASCADE", "2BP01"),
+        ("INSERT INTO c VALUES (DEFAULT, DEFAULT)", "ok"), ("DROP SEQUENCE s, c_id_seq CASCADE", "ok"),
+        ("INSERT INTO c (n) VALUES (1)", "23502"), ("INSERT INTO c (id) VALUES (7)", "ok"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    assert_eq!(show(&db, "SELECT * FROM c"), "1|1|5; 7|NULL|5");
+    db.reopen();
+    assert_eq!(show(&db, "INSERT INTO c (id) VALUES (8) RETURNING *"), "8|NULL|5");
+    db.check_integrity().unwrap();
+
     // sekwencja utworzona na nowo pod tą samą nazwą zaczyna od początku, także po rollbacku
     let mut tx = db.begin().unwrap();
     tx.execute("CREATE SEQUENCE s START 500", &[]).unwrap();

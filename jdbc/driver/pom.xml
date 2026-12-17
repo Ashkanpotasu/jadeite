@@ -25,6 +25,8 @@
         <flyway.version>13.15.0</flyway.version>
         <!-- Liquibase od 5.0 ma licencję FSL-1.1 (po 2 latach Apache 2.0); kompilujemy się z nim, ale go nie dołączamy -->
         <liquibase.version>5.0.5</liquibase.version>
+        <!-- tylko testy z -Dboot3: wersja ze Spring Boot 3.5 -->
+        <liquibase4.version>4.31.1</liquibase4.version>
         <!-- -Djadeite.native.skip=true: bez budowania biblioteki natywnej;
              -Djadeite.native.dir=<katalog>: gotowe biblioteki wszystkich platform (<katalog>/<platforma>/<plik>, z CI) -->
         <jadeite.native.skip>false</jadeite.native.skip>
@@ -197,6 +199,31 @@
             <id>windows-aarch64</id>
             <activation><os><family>windows</family><arch>aarch64</arch></os></activation>
             <properties><native.platform>windows-aarch64</native.platform><native.lib>jadeite_native.dll</native.lib></properties>
+        </profile>
+        <!-- ./mvnw test -Dboot3: testy wtyczki z Liquibase 4 (wersja ze Spring Boot 3.5); kompilacja nadal z 5 -->
+        <profile>
+            <id>boot3</id>
+            <activation><property><name>boot3</name></property></activation>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <classpathDependencyExcludes>
+                                <classpathDependencyExclude>org.liquibase:liquibase-core</classpathDependencyExclude>
+                            </classpathDependencyExcludes>
+                            <additionalClasspathDependencies>
+                                <additionalClasspathDependency>
+                                    <groupId>org.liquibase</groupId>
+                                    <artifactId>liquibase-core</artifactId>
+                                    <version>${liquibase4.version}</version>
+                                </additionalClasspathDependency>
+                            </additionalClasspathDependencies>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
         </profile>
         <!-- Gotowe biblioteki wszystkich platform (CI, wydanie): bez cargo, cały katalog trafia do JAR-a. -->
         <profile>

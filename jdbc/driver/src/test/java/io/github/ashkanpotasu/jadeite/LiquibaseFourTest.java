@@ -19,9 +19,8 @@ import liquibase.structure.core.Sequence;
 import org.junit.jupiter.api.Test;
 
 /**
- * Pozostałe rozszerzenia działają obok Liquibase 4, w którym nie ma {@code AbstractPostgresDatabase}, więc
- * {@code JadeiteDatabase} się nie ładuje. Dotyczy aplikacji, które same wybierają klasę bazy (Keycloak); zwykły
- * Liquibase 4 pada wcześniej, na wpisie {@code META-INF/services} – jego wtyczka jeszcze nie obsługuje.
+ * W Liquibase 4 klasa {@code JadeiteDatabase} się nie ładuje (nie ma jej nadklasy), a pozostałe rozszerzenia muszą działać
+ * obok niej i nie ruszać innych baz. Ten test udaje brak klasy; prawdziwe Liquibase 4 sprawdza {@code ./mvnw test -Dboot3}.
  */
 class LiquibaseFourTest {
     private static final String PLUGIN = "io.github.ashkanpotasu.jadeite.liquibase.";

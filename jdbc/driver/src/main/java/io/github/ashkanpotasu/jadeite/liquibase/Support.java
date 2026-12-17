@@ -1,21 +1,73 @@
 package io.github.ashkanpotasu.jadeite.liquibase;
 
+import java.nio.charset.StandardCharsets;
+import java.sql.SQLException;
+import java.util.List;
+
 import liquibase.database.Database;
+import liquibase.exception.DatabaseException;
 
 /**
- * Rozpoznanie bazy Jadeite bez dotykania klasy {@link JadeiteDatabase}.
- *
- * <p>{@code JadeiteDatabase} dziedziczy po klasie, która istnieje dopiero w Liquibase 5. W aplikacji z Liquibase 4
- * samo {@code instanceof JadeiteDatabase} kończyło się {@code NoClassDefFoundError}. Zdarza się to tam, gdzie aplikacja
- * wybiera klasę bazy sama, a rozszerzenia bierze z całej ścieżki klas (Keycloak).
+ * Wspólna część {@link JadeiteDatabase} (Liquibase 5) i {@link JadeiteLiquibase4Database}. Nie odwołuje się do żadnej z tych
+ * klas wprost: w Liquibase 4 pierwsza się nie ładuje, bo nie ma tam jej nadklasy.
  */
 final class Support {
     static final String SHORT_NAME = "jadeite";
+    static final String PRODUCT_NAME = "Jadeite";
+
+    /** Czy działa Liquibase 5 (tam jest klasa, po której dziedziczy {@link JadeiteDatabase})? */
+    static final boolean LIQUIBASE_5 = exists("liquibase.database.core.AbstractPostgresDatabase");
+
+    /** Typy, których Liquibase nie przerabia na „swoje” odpowiedniki. */
+    static final List<String> TYPES = List.of("bool", "int2", "int4", "int8", "float4", "float8", "bytea", "date",
+            "timestamptz", "timetz", "text", "uuid", "json", "jsonb", "jsonpath", "bpchar");
+
+    private static final String IN_FAILED_TRANSACTION = "25P02";
+
+    /** Długość nazwy jak w PostgreSQL (63 bajty) – dotyczy nazw kluczy głównych tworzonych przez Liquibase. */
+    private static final int MAX_NAME_BYTES = 63;
 
     private Support() {
     }
 
     static boolean isJadeite(Database database) {
         return database != null && SHORT_NAME.equals(database.getShortName());
+    }
+
+    static String driver(String url) {
+        return url.startsWith("jdbc:jadeite:") ? "io.github.ashkanpotasu.jadeite.JadeiteDriver" : null;
+    }
+
+    static String autoIncrement(String generationType) {
+        return "GENERATED " + (generationType == null || generationType.isBlank() ? "BY DEFAULT" : generationType) + " AS IDENTITY";
+    }
+
+    /** Nazwa klucza głównego jak w PostgreSQL: {@code <tabela>_pkey}, najwyżej 63 bajty. */
+    static String primaryKeyName(String tableName) {
+        String suffix = "_pkey";
+        String base = tableName;
+        while (base.getBytes(StandardCharsets.UTF_8).length + suffix.length() > MAX_NAME_BYTES) {
+            base = base.substring(0, base.offsetByCodePoints(base.length(), -1));
+        }
+        return base + suffix;
+    }
+
+    /**
+     * Czy to {@code commit} po błędzie zapytania, który Liquibase sam złapał (np. sprawdza tabelę blokady, której jeszcze nie
+     * ma, w {@code updateSql})? W PostgreSQL taki {@code COMMIT} po cichu staje się {@code ROLLBACK}, a pgjdbc nie zgłasza
+     * błędu. Sterownik Jadeite zgłasza wtedy 25P02 (ciche wycofanie łatwo przeoczyć) – tylko dla Liquibase zachowujemy się
+     * jak PostgreSQL; transakcja jest już wycofana. Błąd migracji przerywa Liquibase, zanim dojdzie do {@code commit}.
+     */
+    static boolean isCommitAfterError(DatabaseException e) {
+        return e.getCause() instanceof SQLException sql && IN_FAILED_TRANSACTION.equals(sql.getSQLState());
+    }
+
+    private static boolean exists(String name) {
+        try {
+            Class.forName(name, false, Support.class.getClassLoader());
+            return true;
+        } catch (ClassNotFoundException e) {
+            return false;
+        }
     }
 }

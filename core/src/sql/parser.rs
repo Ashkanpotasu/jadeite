@@ -717,9 +717,13 @@ impl<'a> Parser<'a> {
                 self.reject(&["concurrently"])?;
                 let if_exists = self.eat_kws(&["if", "exists"]);
                 let names = self.comma_list(Self::table_name)?;
+                if sequence {
+                    let cascade = self.cascade();
+                    return Ok(Statement::DropSequence { names, if_exists, cascade });
+                }
                 self.reject(&["cascade"])?;
                 self.eat_kw("restrict");
-                Ok(if sequence { Statement::DropSequence { names, if_exists } } else { Statement::DropIndex { names, if_exists } })
+                Ok(Statement::DropIndex { names, if_exists })
             }
             "create" | "drop" | "alter" => {
                 let Tok::Word(what) = self.peek_at(1).clone() else {

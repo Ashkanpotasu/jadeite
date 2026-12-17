@@ -1051,15 +1051,40 @@ pub fn drop_index(w: &mut WriteView, n: &Name, if_exists: bool) -> Result<()> {
     catalog::save_table(w, &t)
 }
 
-pub fn drop_sequence(w: &mut WriteView, env: Env, n: &Name, if_exists: bool) -> Result<()> {
+/// `cascade` usuwa też wartości domyślne, które biorą numery z sekwencji (także SERIAL). Kolumna IDENTITY nie może
+/// istnieć bez swojej sekwencji, więc blokuje usunięcie zawsze, jak w PostgreSQL.
+pub fn drop_sequence(w: &mut WriteView, env: Env, n: &Name, if_exists: bool, cascade: bool) -> Result<()> {
     let Some(seq) = env.shared.objects.sequence(w, true, &n.text)? else {
         return no_sequence(n, if_exists);
     };
     let quoted = [format!("'{}'", n.text), format!("'\"{}\"'", n.text), format!("'public.{}'", n.text)];
     let uses = |c: &Column| c.default.as_ref().is_some_and(|(_, text)| quoted.iter().any(|q| text.to_lowercase().contains(&q.to_lowercase())));
-    if seq.owned || catalog::load_all(w)?.iter().any(|t| t.columns.iter().any(uses)) {
-        let msg = format!("cannot drop sequence {} because other objects depend on it", n.text);
-        return Err(sql_err_at("2BP01", msg, n.pos).with_hint(CASCADE_HINT));
+    for mut t in catalog::load_all(w)? {
+        let mut changed = false;
+        let table = t.name.clone();
+        for c in t.columns.iter_mut() {
+            let owner = c.sequence.as_ref() == Some(&seq.name);
+            if owner && c.identity.is_some() {
+                let msg = format!("cannot drop sequence {} because column {} of table {table} requires it", n.text, c.name);
+                let hint = format!("You can drop column {} of table {table} instead.", c.name);
+                return Err(sql_err_at("2BP01", msg, n.pos).with_hint(hint));
+            }
+            if !owner && !uses(c) {
+                continue;
+            }
+            if !cascade {
+                let msg = format!("cannot drop sequence {} because other objects depend on it", n.text);
+                return Err(sql_err_at("2BP01", msg, n.pos).with_hint(CASCADE_HINT));
+            }
+            c.default = None;
+            if owner {
+                c.sequence = None;
+            }
+            changed = true;
+        }
+        if changed {
+            catalog::save_table(w, &t)?;
+        }
     }
     catalog::drop_sequence(w, &seq)
 }

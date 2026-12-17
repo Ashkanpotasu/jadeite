@@ -2,10 +2,10 @@ package io.github.ashkanpotasu.jadeite;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.StringWriter;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -15,8 +15,8 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import io.github.ashkanpotasu.jadeite.liquibase.JadeiteDatabase;
 import liquibase.Scope;
+import liquibase.changelog.FastCheckService;
 import liquibase.command.CommandScope;
 import liquibase.database.Database;
 import liquibase.database.DatabaseFactory;
@@ -37,7 +37,9 @@ class LiquibaseTest {
         StringWriter out = new StringWriter();
         try (Connection c = DriverManager.getConnection(url)) {
             Database db = DatabaseFactory.getInstance().findCorrectDatabaseImplementation(new JdbcConnection(c));
-            assertInstanceOf(JadeiteDatabase.class, db);
+            assertEquals("jadeite", db.getShortName(), db.getClass().getName());
+            // Liquibase 4 pamięta w procesie „nic do zrobienia” i nie zapomina tego po rollback (przy każdej bazie)
+            Scope.getCurrentScope().getSingleton(FastCheckService.class).clearCache();
             Scope.child(Scope.Attr.resourceAccessor.name(), new ClassLoaderResourceAccessor(), () -> {
                 CommandScope scope = new CommandScope(command).addArgumentValue("database", db)
                         .addArgumentValue("changelogFile", CHANGELOG).setOutput(new java.io.OutputStream() {
@@ -144,6 +146,14 @@ class LiquibaseTest {
         assertEquals(List.of("100", "105"), column(url, "SELECT nextval('ticket_seq') FROM generate_series(1, 2)"));
         assertEquals(List.of("address_city_idx city", "address_person_city_uk city", "address_person_city_uk person_id",
                 "address_pk id"), indexes(url, "address"));
+        // opis istniejącego schematu (numeracja IDENTITY, sekwencje, indeksy, widoki)
+        Path described = dir.resolve("described.xml");
+        run(url, "generateChangelog", Map.of("changelogFile", described.toString()));
+        String xml = Files.readString(described);
+        for (String part : List.of("autoIncrement=\"true\"", "sequenceName=\"ticket_seq\"", "indexName=\"address_city_idx\"",
+                "constraintName=\"address_person_fk\"", "name=\"money\" type=\"numeric\"", "type=\"numeric(5, 2)\"", "viewName=\"city_list\"", "constraintName=\"address_person_city_uk\"")) {
+            assertTrue(xml.contains(part), part + " w " + xml);
+        }
         // i znowu do przodu
         run(url, "update", Map.of());
         assertFalse(tables(url).contains("checked"));

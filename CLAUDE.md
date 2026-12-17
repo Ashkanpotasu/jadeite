@@ -19,7 +19,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19d (próba z PetClinic i Keycloakiem, krotki, Spring Boot 3). **0.6.0 jest gotowa, ale niewydana**: czeka na
+Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19e (Liquibase 4). **0.6.0 jest gotowa, ale niewydana**: czeka na
 wyjątek od limitu Maven Central albo na styczeń 2027; tag `v0.6.0` trafi na gałąź `release-0.6`, nie na `main` (`RELEASING.md`, „Czeka: 0.6.0”; kopia robocza
 gałęzi: `../jadeite-0.6`). Na `main` trwa
 praca nad 0.7.0 (wersje `0.7.0-SNAPSHOT` w Javie i `0.7.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0. Następny krok: lista „Do zrobienia”.
@@ -114,14 +114,13 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 ✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
 ✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie, ✅ 18t szybszy JOIN i GROUP BY, ✅ 18u szybszy UPDATE po kluczu, ✅ 18v szybsze odczyty z wielu wątków, ✅ 18w szybszy DELETE i duże transakcje, ✅ 18x przegląd przed wydaniem, ✅ 18y kilka zmian tego samego wiersza w `WITH`.
 
-Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6).
+Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4.
 
 Do zrobienia, w tej kolejności (właściciel, 17 grudnia 2026):
-Braki znalezione w próbie 19d (PetClinic działa bez zmian; opis w `docs/history.md`), czekają na decyzję właściciela:
-1. **Liquibase 4** (Spring Boot 3, Keycloak): wtyczka działa tylko z 5. Wpis w `META-INF/services` wskazuje klasę, której nadklasy w 4 nie ma, więc Liquibase 4 pada
-   przy starcie dla każdej bazy. Potrzebna osobna klasa na `PostgresDatabase` i inna rejestracja (np. własny `ServiceLocator`).
-2. **Blokady wierszy:** `FOR UPDATE` na jednym połączeniu i zapis na drugim czekają na siebie (Keycloak trzyma tak blokadę migracji). Duża zmiana modelu.
-3. Drobne: `prepareCall` dla zwykłego SQL (`select current_schema()`), `SET synchronous_commit`, krotka równa podzapytaniu.
+Braki znalezione w próbie 19d (PetClinic działa bez zmian; opis w `docs/history.md`):
+1. **Blokady wierszy:** `FOR UPDATE` na jednym połączeniu i zapis na drugim czekają na siebie (Keycloak trzyma tak blokadę migracji). Duża zmiana modelu:
+   projekt w [`docs/row-locks.md`](docs/row-locks.md) **czeka na decyzję właściciela**, bez niej nie zmieniać silnika.
+2. Drobne: `prepareCall` dla zwykłego SQL (`select current_schema()`), `SET synchronous_commit`, krotka równa podzapytaniu.
 
 Pomysły bez kolejności: wobec SQLite najsłabsze są UPDATE, zapis masowy z indeksami i zakres 20 wierszy z JOIN-em (po 1,6×); dodatkowe sondy zgodności CI dla regex
 (dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
@@ -236,7 +235,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `jdbc/…/JadeiteDatabaseMetaData.java` | `DatabaseMetaData`: zapytania SQL do `information_schema` z kolumnami wg JDBC, nazwy typów jak `udt_name` w PostgreSQL; `getIndexInfo` z `jd_indexes` podanego jako `VALUES` |
 | `jdbc/…/hibernate/JadeiteDialect{,Resolver}.java` | Dialekt Hibernate (`PostgreSQLDialect` 16 z poprawkami) i jego wykrywanie (`META-INF/services`) |
 | `jdbc/…/flyway/Jadeite{DatabaseType,Database,Connection,Schema,Table,Parser}.java` | Wtyczka Flyway (`META-INF/services/org.flywaydb.core.extensibility.Plugin`), wzorowana na SQLite |
-| `jdbc/…/liquibase/Jadeite{Database,BlobType,UuidType,IntervalType,CreateIndexGenerator,SequenceSnapshotGenerator,ColumnExistsPrecondition,ViewDefinitionGenerator}.java` | Wtyczka Liquibase (pliki `META-INF/services/liquibase.*`): baza z rodziny `AbstractPostgresDatabase` bez `pg_catalog` |
+| `jdbc/…/liquibase/Jadeite{Database,Liquibase4Database,ServiceLocator,BlobType,UuidType,IntervalType,CreateIndexGenerator,SequenceSnapshotGenerator,ColumnExistsPrecondition,ViewDefinitionGenerator}.java`, `Support.java`, `CatalogQueries.java` | Wtyczka Liquibase (pliki `META-INF/services/liquibase.*`): baza z rodziny `AbstractPostgresDatabase` bez `pg_catalog`; osobna klasa dla Liquibase 4 |
 | `scripts/third-party.py` | `THIRD-PARTY-NOTICES`: biblioteki Rusta wkompilowane w `jadeite-ffi` na 8 platformach (bez makr proceduralnych) z tekstami licencji z ich katalogów; `--check` w CI. **Po każdej zmianie zależności Rusta uruchom go i zatwierdź wynik** |
 | `.github/workflows/ci.yml` | CI: `rust` (testy na 5 systemach, clippy i debug na Linuksie x64), `native` (8 bibliotek: glibc w `manylinux_2_28`, musl w `rust:alpine` z `-crt-static`, macOS arm64 krzyżowo na maszynie Intel `macos-15-intel` – maszyn arm64 bywa brak), `java`/`java-alpine` (`./mvnw test` z JAR-em zawierającym wszystkie biblioteki, też Java 22), `release` przy tagu `v*` |
 | `.github/actions/rust/` | Instalacja rustup (gdy obraz go nie ma, np. `windows-11-arm`) + stabilny Rust z clippy |
@@ -726,7 +725,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   (warunki Sonatype), poprawka = nowa wersja. Po synchronizacji z Central (do ~1 h) artefakt jest w `repo1.maven.org`.
 - **Hibernate i Flyway (9b)** – decyzja właściciela (grudzień 2026): integracja **w JAR-ze sterownika**, wykrywana przez ServiceLoader,
   Hibernate i Flyway jako zależności `provided` (kto ich nie używa, nie potrzebuje ich klas). Dialekt i wtyczka Flyway mają działać też ze Spring Boot 3 (Hibernate 6.6,
-  Flyway 11): pilnuje tego `./mvnw test -Dboot3` (krok CI), więc **nie używaj w nich klas, których nie ma w starszej wersji albo które zmieniły pakiet**. Kompilacja z najnowszymi (Hibernate 7.4.18,
+  Flyway 11, Liquibase 4): pilnuje tego `./mvnw test -Dboot3` (krok CI), więc **nie używaj w nich klas, których nie ma w starszej wersji albo które zmieniły pakiet**. Kompilacja z najnowszymi (Hibernate 7.4.18,
   Flyway 13.15), test akceptacyjny z wersjami Spring Boot 4.2 (7.4.15, 12.11) – używane API jest takie samo. `DatabaseMetaData` to
   zapytania do `information_schema` (TABLE_CAT = NULL jak w pgjdbc, katalog `jadeite`); kody typów jak w `ResultSetMetaData`
   (timestamptz = `TIMESTAMP_WITH_TIMEZONE`), Hibernate porównuje przy `validate` kod albo początek nazwy (`varchar(1)` ↔ `varchar`).
@@ -737,6 +736,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Flyway podaje nazwę bazy z wersją („Jadeite 0.1”), więc `handlesDatabaseProductNameAndVersion` sprawdza początek.
   Spring Boot wymaga `spring.datasource.driver-class-name` (zgaduje klasę tylko dla baz ze swojej listy). HikariCP zamyka połączenie
   po SQLSTATE `0A000` (jak przy PostgreSQL).
+- **Liquibase 4 (0.7.0, 19e)**: osobna klasa `JadeiteLiquibase4Database` (podklasa `PostgresDatabase`), bo tylko tak Liquibase 4 włącza składnię PostgreSQL. Wspólne rzeczy trzymaj
+  w `Support`, zmianę w `JadeiteDatabase` powtórz w niej. Zapytania Liquibase o `pg_catalog` zamienia `CatalogQueries` (rozpoznaje je po początku tekstu; nowa wersja Liquibase 4
+  może go zmienić – sprawdź `-Dboot3 -Dliquibase4.version=...`). `JadeiteServiceLocator` działa tylko w Liquibase 4.
 - **Liquibase (9d)** – decyzje (grudzień 2026): wtyczka w JAR-ze sterownika jak Flyway, `liquibase-core` jako `provided` (Liquibase 5
   ma licencję FSL, nie Apache – nie dołączamy go; kompilacja z 5.0.5, Spring Boot 4.2 daje 5.0.4). `JadeiteDatabase` dziedziczy po
   `AbstractPostgresDatabase` (składnia SQL rodziny PostgreSQL), **nie** po `PostgresDatabase` – dla niej Liquibase czyta schemat z `pg_class`,
@@ -941,7 +943,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   i inne ustawienia są wspólne dla bazy (bierze je pierwsze połączenie); `java.sql.Timestamp` idzie jako `timestamp` (czas lokalny
   JVM) – pgjdbc wysyła go bez typu i serwer dopasowuje do kolumny; lokalny `./mvnw package` wkłada do JAR-a tylko bibliotekę bieżącego
   systemu (komplet składa CI); nazwy kluczy obcych łączone bez tabeli; `getIndexInfo`: `CARDINALITY`/`PAGES` = 0.
-- Liquibase: brak procedur i wyzwalaczy (w rdzeniu); `diff`/`generateChangelog` nietestowane.
+- Liquibase: brak procedur i wyzwalaczy (w rdzeniu); `diff` nietestowane, `generateChangelog` tylko podstawowo.
 - `SET` tylko dla `TIME ZONE` (18l) i parametrów `hnsw.*` (8d2a).
 - `INTERVAL`: brak nieskończoności (`infinity`), wyjścia w stylu SQL-standard / ISO i `IntervalStyle`, wejścia ISO w postaci
   `P0001-02-03T04:05:06`, zapisu `interval(p) '...'` (precyzja przed literałem), operatora `date + time`.

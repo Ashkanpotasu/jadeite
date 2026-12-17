@@ -28,6 +28,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   pagination, `ROW(...)`, `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, `ANY` and `ALL`, with the NULL rules of PostgreSQL. They use the primary
   key and indexes. Hibernate sends them for entities with a composite key.
 - Conditions such as `id = 1 OR id = 2`, where every part names a complete primary key, now read those rows directly.
+- **Liquibase 4** (Spring Boot 3): the plugin now works with Liquibase 4.31 and later as well as Liquibase 5.
+- `DROP SEQUENCE ... CASCADE`, which also removes the column defaults that use the sequence.
 - Regular expressions: the newline modes `p`, `m` and `s`, both as flags of the `regexp_*` functions and inside the pattern (`(?p)`).
 
 ### Changed
@@ -40,9 +42,10 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 ### Fixed
 
 - **Spring Boot 3 works**: the Hibernate dialect failed to load with Hibernate 6 (`NoClassDefFoundError: H2DurationIntervalSecondJdbcType`).
-  Hibernate 6.6 and 7 and Flyway 11 and later are now tested.
-- The driver JAR no longer breaks applications that choose their Liquibase 4 database class themselves, such as Keycloak. The Liquibase plugin
-  still needs Liquibase 5.
+  Hibernate 6.6 and 7, Flyway 11 and later, and Liquibase 4 and 5 are now tested.
+- Liquibase 4 no longer fails to start, for any database, when the driver JAR is on the class path.
+- `DatabaseMetaData.getColumns` reports a `numeric` column without a precision with `COLUMN_SIZE` 0, like pgjdbc. It used to report 1000, so
+  Liquibase `generateChangelog` described the column as `numeric(1000)`, which has no decimal places.
 - `jsonpath` results that differed from PostgreSQL:
     - with `silent`, the result keeps everything found before the error, and `jsonb_path_exists` and `@?` stop at the first item in `lax` mode;
     - `lax` mode unwraps arrays by one level only, so `$.a` no longer finds keys in arrays inside arrays;

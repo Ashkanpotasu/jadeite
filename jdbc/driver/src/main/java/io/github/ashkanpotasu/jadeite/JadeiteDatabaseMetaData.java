@@ -47,7 +47,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             + " c.table_name AS \"TABLE_NAME\", c.column_name AS \"COLUMN_NAME\","
             + " " + jdbcType("c.udt_name") + " AS \"DATA_TYPE\", c.udt_name AS \"TYPE_NAME\","
             + " CASE WHEN c.udt_name IN ('varchar', 'bpchar', 'bit', 'varbit') THEN COALESCE(c.character_maximum_length, 2147483647)"
-            + "  WHEN c.udt_name = 'numeric' THEN COALESCE(c.numeric_precision, 1000) WHEN c.udt_name = 'int2' THEN 5"
+            + "  WHEN c.udt_name = 'numeric' THEN COALESCE(c.numeric_precision, 0) WHEN c.udt_name = 'int2' THEN 5"
             + "  WHEN c.udt_name = 'int4' THEN 10 WHEN c.udt_name = 'int8' THEN 19 WHEN c.udt_name = 'float8' THEN 17"
             + "  WHEN c.udt_name = 'float4' THEN 8 WHEN c.udt_name = 'bool' THEN 1 WHEN c.udt_name = 'date' THEN 13"
             + "  WHEN c.udt_name = 'time' THEN 15 WHEN c.udt_name = 'timestamp' THEN 29 WHEN c.udt_name = 'timestamptz' THEN 35"

@@ -77,7 +77,7 @@ wymaga `@JdbcTypeCode(SqlTypes.INTERVAL_SECOND)` albo `hibernate.type.preferred_
 to tekst jak w PostgreSQL (`getString`/`getObject`) albo `getObject(i, Duration.class)` / `getObject(i, Period.class)`
 i `setObject(i, duration)` / `setObject(i, period)`.
 
-Liquibase (5+; z Liquibase 4, czyli w Spring Boot 3, wtyczka jeszcze nie działa) też znajduje obsługę Jadeite w JAR-ze sterownika (w changelogu `dbms: jadeite`). Typy przenośne działają
+Liquibase (4.31+ i 5) też znajduje obsługę Jadeite w JAR-ze sterownika (w changelogu `dbms: jadeite`). Typy przenośne działają
 (`BLOB` → `bytea`, `CLOB` → `text`, `DATETIME` → `timestamp`, `autoIncrement` → `GENERATED ... AS IDENTITY`), podobnie
 `update`, `rollback`, `validate`, `dropAll` (`spring.liquibase.drop-first`) i warunki (`tableExists`, `columnExists`, `indexExists`,
 `sequenceExists`, `foreignKeyConstraintExists`, `sqlCheck`...). Liquibase od wersji 5 ma licencję FSL (nie Apache) – sterownik
@@ -357,7 +357,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
   zaraz po nim), kopii zapasowej ani checkpointu.
 - Tryb serwerowy: własny protokół (psql/pgAdmin się nie połączą); `restore`/`pruneArchive` tylko lokalnie na hoście serwera
   (`0A000` zdalnie); jeden pisarz na bazę jak w trybie wbudowanym.
-- Liquibase: brak zmian wymagających procedur i wyzwalaczy (Jadeite ich nie ma); `diff` i `generateChangelog` nie są testowane.
+- Liquibase: brak zmian wymagających procedur i wyzwalaczy (Jadeite ich nie ma); `diff` nie jest testowane, a `generateChangelog` tylko w podstawowym zakresie.
 - `SET`: tylko `TIME ZONE` i parametry `hnsw.*`; inne (`search_path`, `TRANSACTION`...) i `SHOW ALL` dają `0A000`.
 - `SELECT ... FOR UPDATE` (także `FOR SHARE`, `OF`, `NOWAIT`, `SKIP LOCKED`) blokuje całą bazę do końca transakcji, a nie pojedyncze
   wiersze – naraz pisze jedna transakcja. Wyniki są takie jak w PostgreSQL (nikt nie zmieni wczytanych wierszy przed `commit`), ale dwie

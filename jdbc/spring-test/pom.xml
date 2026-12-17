@@ -73,8 +73,7 @@
                 </dependency>
             </dependencies>
         </profile>
-        <!-- ./mvnw test -Dboot3: ta sama aplikacja na Spring Boot 3.5 (Hibernate 6.6, Flyway 11). Bez scenariuszy Liquibase:
-             Boot 3 ma Liquibase 4, a wtyczka obsługuje na razie tylko 5 -->
+        <!-- ./mvnw test -Dboot3: ta sama aplikacja na Spring Boot 3.5 (Hibernate 6.6, Flyway 11, Liquibase 4) -->
         <profile>
             <id>boot3</id>
             <activation>
@@ -95,19 +94,6 @@
                     <artifactId>liquibase-core</artifactId>
                 </dependency>
             </dependencies>
-            <build>
-                <plugins>
-                    <plugin>
-                        <groupId>org.apache.maven.plugins</groupId>
-                        <artifactId>maven-surefire-plugin</artifactId>
-                        <configuration>
-                            <excludes>
-                                <exclude>**/*LiquibaseTest.java</exclude>
-                            </excludes>
-                        </configuration>
-                    </plugin>
-                </plugins>
-            </build>
         </profile>
     </profiles>
 </project>

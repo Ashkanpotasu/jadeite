@@ -207,7 +207,7 @@ pub enum Statement {
     /// `TRUNCATE [TABLE] [ONLY] nazwa [*], ... [RESTART | CONTINUE IDENTITY] [CASCADE | RESTRICT]`.
     Truncate { names: Vec<Name>, restart: bool, cascade: bool },
     CreateSequence { name: Name, if_not_exists: bool, options: SequenceOptions },
-    DropSequence { names: Vec<Name>, if_exists: bool },
+    DropSequence { names: Vec<Name>, if_exists: bool, cascade: bool },
     CreateIndex {
         name: Option<Name>,
         if_not_exists: bool,
