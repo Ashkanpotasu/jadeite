@@ -52,6 +52,7 @@ mod zone;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ops::Bound;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, RwLock};
 
 pub use exec::{ColumnInfo, Description, Row, Rows};
@@ -74,17 +75,39 @@ pub use types::{ArrayType, DataType, Value};
 
 use crate::btree::{BTree, Checker, Iter, Root, Source, TreeStats};
 use crate::error::{Error, Result, sql_err};
-use crate::pager::{PageRead, WriteView};
+use crate::cache::Padded;
+use crate::pager::{PageRead, READER_SHARDS, WriteView, reader_shard};
 
 /// Ile sparsowanych zapytań pamiętamy.
 const STATEMENTS: usize = 256;
+
+/// Ile z nich ma własną kopię w jednej części wątków.
+const HOT_STATEMENTS: usize = 64;
+
+/// Co które użycie wspólnej kopii daje części wątków własną. Parsowanie i plan rozkładają się więc na tyle wykonań, nawet
+/// gdy częstych zapytań jest więcej niż miejsc i kopie ciągle się wymieniają.
+const HOT_AFTER: u32 = 100;
+
+/// Pamięć z kluczem w postaci tekstu SQL.
+type Statements<T> = RwLock<HashMap<String, T>>;
 
 /// Pamięć wspólna dla wszystkich transakcji jednej bazy.
 #[derive(Default)]
 pub(crate) struct Shared {
     objects: catalog::Objects,
-    /// Tekst SQL → sparsowana instrukcja (aplikacje wysyłają w kółko te same teksty).
-    statements: RwLock<HashMap<String, Arc<parser::Parsed>>>,
+    /// Tekst SQL → sparsowana instrukcja (aplikacje wysyłają w kółko te same teksty) i licznik użyć.
+    statements: Statements<(Arc<parser::Parsed>, AtomicU32)>,
+    /// Często używane instrukcje osobno dla każdej części wątków ([`reader_shard`]), razem z planami: wspólne liczniki
+    /// odwołań i blokady, zmieniane przy każdym zapytaniu, dławiły odczyty z wielu wątków.
+    hot: [Padded<Statements<Arc<parser::Parsed>>>; READER_SHARDS],
+}
+
+/// Wpisuje instrukcję do pamięci; pełna pamięć jest najpierw czyszczona.
+fn remember<T>(map: &mut HashMap<String, T>, max: usize, sql: &str, entry: T) {
+    if map.len() >= max {
+        map.clear();
+    }
+    map.insert(sql.to_string(), entry);
 }
 
 /// Instrukcja savepointu (jak w PostgreSQL); nazwa po zamianie na małe litery, jak każdy identyfikator.
@@ -293,16 +316,23 @@ impl Shared {
 
     /// Sparsowana instrukcja, z pamięci albo parsowana teraz.
     fn parse(&self, sql: &str) -> Result<Arc<parser::Parsed>> {
-        let cached = self.statements.read().unwrap_or_else(|e| e.into_inner()).get(sql).cloned();
-        if let Some(p) = cached {
-            return Ok(p);
+        let hot = &self.hot[reader_shard()];
+        if let Some(p) = hot.read().unwrap_or_else(|e| e.into_inner()).get(sql) {
+            return Ok(p.clone());
+        }
+        let known = self.statements.read().unwrap_or_else(|e| e.into_inner()).get(sql).map(|(p, uses)| (p.clone(), uses.fetch_add(1, Relaxed)));
+        if let Some((p, uses)) = &known
+            && uses % HOT_AFTER != HOT_AFTER - 1
+        {
+            return Ok(p.clone());
         }
         let p = Arc::new(parser::parse(sql).map_err(|e| e.with_char_position(sql))?);
-        let mut map = self.statements.write().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= STATEMENTS {
-            map.clear();
+        if known.is_some() {
+            remember(&mut hot.write().unwrap_or_else(|e| e.into_inner()), HOT_STATEMENTS, sql, p.clone());
+        } else {
+            let new = (p.clone(), AtomicU32::new(0));
+            remember(&mut self.statements.write().unwrap_or_else(|e| e.into_inner()), STATEMENTS, sql, new);
         }
-        map.insert(sql.to_string(), p.clone());
         Ok(p)
     }
 
@@ -430,4 +460,36 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P) -> Result<TreeStats> {
         }
     }
     c.finish(pager)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Częsta instrukcja dostaje kopię w części wątku, a żadna z pamięci nie rośnie ponad swój rozmiar.
+    #[test]
+    fn hot_statements_get_their_own_copy() {
+        let shared = Shared::default();
+        let hot = || shared.hot[reader_shard()].read().unwrap().len();
+        let first = shared.parse("SELECT 1").unwrap();
+        for _ in 1..HOT_AFTER {
+            assert!(Arc::ptr_eq(&shared.parse("SELECT 1").unwrap(), &first));
+        }
+        assert_eq!(hot(), 0);
+        let copy = shared.parse("SELECT 1").unwrap();
+        assert!(!Arc::ptr_eq(&copy, &first));
+        assert!(Arc::ptr_eq(&shared.parse("SELECT 1").unwrap(), &copy));
+        assert_eq!(hot(), 1);
+        for n in 0..3 * HOT_STATEMENTS {
+            for _ in 0..=HOT_AFTER {
+                shared.parse(&format!("SELECT {n}")).unwrap();
+            }
+            assert!(hot() <= HOT_STATEMENTS);
+        }
+        assert!(hot() > 1);
+        for n in 0..3 * STATEMENTS {
+            shared.parse(&format!("SELECT 'cold {n}'")).unwrap();
+            assert!(shared.statements.read().unwrap().len() <= STATEMENTS);
+        }
+    }
 }

@@ -619,3 +619,18 @@ Profil pokazał, że ok. 43% czasu instrukcji to szukanie wiersza, a duża czę�
 
 Testy: model losowy na dwóch tabelach o tych samych kluczach (`repeated_changes_match_reference_model`), zmiany schematu między wykonaniami
 (`repeated_changes_follow_the_schema`), `recent_leaf_is_forgotten_when_pages_move`. Wszystkie 16 mutacji wykryte (cztery dopiero po dopisaniu testów).
+
+## 18v: szybsze odczyty z wielu wątków (17 grudnia 2026)
+
+Dwa wątki były wolniejsze niż jeden. Przyczyna nie leżała w Javie, tylko w miejscach, które zmieniało każde zapytanie każdego wątku. Zmiany (bez formatu pliku, API i protokołu):
+
+- **Uchwyty w `ffi`**: zamiast jednej blokady 64 części według numeru; skończony wynik jest porzucany bez blokady rejestru baz (połączenie trzyma bazę dłużej niż on).
+- **Licznik odwołań połączenia** (`conn::Link`): wynik klonuje `Arc<Link>`, a nie wspólny `Arc<Db>`.
+- **Częste instrukcje** (`Shared::hot`): po 100 użyciach wspólnej kopii część wątków (`reader_shard`, 16 części) dostaje własną, razem z planem; najwyżej 64 na część.
+  Pełna pamięć w każdej części kosztowała do 70 MB (256 dużych zapytań, 16 wątków), tak jest 17 MB.
+- **`cache::Padded`**: blokady części cache, rejestru czytelników i instrukcji leżą na osobnych liniach pamięci procesora.
+- **Mniej alokacji** (29 → 12 na zapytanie): bufor odpowiedzi od razu 512 B, opisy kolumn bez kopiowania, kolumny przenoszone z wiersza do wyniku (`run::take`).
+
+Testy: `hot_statements_in_many_threads_follow_the_schema`, `moved_columns_match_computed_ones`, `hot_statements_get_their_own_copy`, `replies_of_every_length`,
+`connections_closed_during_queries_free_the_file`. Z 9 mutacji 8 wykrytych (dwie po dopisaniu testu); usunięcia blokady rejestru przy ostatnim odwołaniu (`Shared::drop`,
+kod sprzed tego kroku) test nie wykrywa nawet w 12 tys. prób, bo okno wyścigu jest zbyt wąskie.

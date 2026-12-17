@@ -830,6 +830,8 @@ pub struct Query {
     plan: Arc<SelectPlan>,
     from: Option<State>,
     started: bool,
+    /// Lista SELECT to same różne kolumny w rosnącej kolejności, więc wartości można przenieść z wiersza bez kopiowania ([`take`]).
+    takes: bool,
     /// Wiersze po grupowaniu i/lub sortowaniu.
     collected: Option<std::vec::IntoIter<Vec<Value>>>,
     /// DISTINCT: wiersze już zwrócone.
@@ -841,7 +843,9 @@ pub struct Query {
 impl Query {
     pub fn new(plan: Arc<SelectPlan>) -> Query {
         let seen = plan.distinct.then(HashSet::new);
-        Query { from: plan.from.as_ref().map(State::new), plan, started: false, collected: None, seen, limit: None, offset: 0 }
+        let takes = plan.items.is_sorted_by(|a, b| matches!((a, b), (Bound::Column(a), Bound::Column(b)) if a < b))
+            && matches!(plan.items.first(), Some(Bound::Column(_)));
+        Query { from: plan.from.as_ref().map(State::new), plan, started: false, takes, collected: None, seen, limit: None, offset: 0 }
     }
 
     /// Następny wiersz z FROM spełniający WHERE (albo już zebrany).
@@ -940,7 +944,10 @@ impl Query {
         }
         loop {
             let Some(row) = self.input(cx)? else { return Ok(None) };
-            let out = project(&self.plan.items, &row, Some(cx))?;
+            let out = match self.takes {
+                true => take(&self.plan.items, row),
+                false => project(&self.plan.items, &row, Some(cx))?,
+            };
             if let Some(seen) = &mut self.seen
                 && !seen.insert(group_key(&out))
             {
@@ -1034,6 +1041,25 @@ pub fn compare_keys(order: &[SortKey], a: &[Value], b: &[Value]) -> Ordering {
 
 pub fn project<'e>(items: impl IntoIterator<Item = &'e Bound>, row: &[Value], cx: Subqueries) -> Result<Vec<Value>> {
     items.into_iter().map(|e| Ok(eval(e, row, cx)?.into_owned())).collect()
+}
+
+/// Jak [`project`] dla kolumn w rosnącej kolejności: wartości są przenoszone, nie kopiowane.
+fn take(items: &[Bound], mut row: Vec<Value>) -> Vec<Value> {
+    if row.len() > 2 * items.len() {
+        // wynik bywa zbierany w pamięci, więc nie trzymamy w nim miejsca po całym szerokim wierszu
+        return columns(items).map(|c| std::mem::replace(&mut row[c], Value::Null)).collect();
+    }
+    // i-ta kolumna ma numer co najmniej `i`, więc zamiana nie rusza tych, które dopiero nadejdą
+    columns(items).enumerate().for_each(|(i, c)| row.swap(i, c));
+    row.truncate(items.len());
+    row
+}
+
+fn columns(items: &[Bound]) -> impl Iterator<Item = usize> {
+    items.iter().filter_map(|e| match e {
+        Bound::Column(c) => Some(*c),
+        _ => None,
+    })
 }
 
 /// Bajty równe dokładnie wtedy, gdy wartości są równe (NULL równy NULL, 1.0 równe 1.00).

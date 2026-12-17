@@ -103,6 +103,9 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - `Connection.abort()` and stopping the server no longer wait for running statements; they stop them.
 - **Faster `UPDATE` by key**: about 1.4 times through JDBC. Simple `UPDATE` and `DELETE` statements on a table now reuse their plan like
   `SELECT` does, a changed row is written straight to the page it was read from, and indexes that do not use the changed columns are skipped.
+- **Faster reads from many threads**: about 2.2 times for a primary key lookup on 8 threads through JDBC, and about 1.3 times on one
+  thread. Threads no longer share locks and counters that changed with every query, results need fewer memory allocations, and plain
+  columns are moved into the result instead of copied, which also makes full scans faster.
 - `CREATE INDEX` on an expression that depends on the session time zone, such as `(ts::date)` on a `timestamptz` column, now gives `42P17`, as in
   PostgreSQL. Use `((ts AT TIME ZONE 'UTC')::date)`. Existing indexes of this kind keep working, but only sessions in UTC use them.
 - The Rust↔Java protocol is version 18. In server mode, upgrade the client and the server together.

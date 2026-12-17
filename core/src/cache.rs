@@ -68,8 +68,23 @@ impl Shard {
     }
 }
 
+/// Wartość na własnej linii pamięci procesora (128 B na Apple Silicon, 64 B na x64). Bez tego dwie sąsiednie blokady leżą
+/// na jednej linii i wątki używające różnych blokad i tak czekają na siebie.
+#[derive(Default)]
+#[repr(align(128))]
+pub(crate) struct Padded<T>(pub T);
+
+impl<T> std::ops::Deref for Padded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 pub(crate) struct PageCache {
-    shards: Vec<RwLock<Shard>>,
+    shards: Vec<Padded<RwLock<Shard>>>,
 }
 
 impl PageCache {
@@ -77,12 +92,12 @@ impl PageCache {
         let cap = (pages / SHARDS).max(4);
         let shards = (0..SHARDS)
             .map(|_| {
-                RwLock::new(Shard {
+                Padded(RwLock::new(Shard {
                     map: HashMap::with_capacity_and_hasher(cap, Default::default()),
                     slots: Vec::with_capacity(cap),
                     hand: 0,
                     cap,
-                })
+                }))
             })
             .collect();
         PageCache { shards }

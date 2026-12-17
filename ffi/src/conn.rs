@@ -28,6 +28,18 @@ use crate::wire::{In, sql_error};
 type Tx<'a> = Option<Transaction<'a>>;
 type RowsOf<'a> = Rows<'a>;
 
+/// Odwołanie do bazy z własnym licznikiem połączenia (`Arc<Link>`), klonowane dla każdego wyniku. Wspólny licznik bazy,
+/// zmieniany przy każdym zapytaniu, spowalniałby wszystkie wątki naraz: jego linia pamięci krążyłaby między rdzeniami.
+pub struct Link(Arc<Db>);
+
+impl std::ops::Deref for Link {
+    type Target = Db;
+
+    fn deref(&self) -> &Db {
+        &self.0
+    }
+}
+
 self_cell!(
     /// Transakcja pisząca razem z bazą, od której pożycza (`Transaction<'db>` pożycza `&Db`).
     struct Writer {
@@ -49,7 +61,7 @@ self_cell!(
 self_cell!(
     /// Wynik czytany na bieżąco z własnego snapshotu bazy.
     pub struct Streaming {
-        owner: Arc<Db>,
+        owner: Arc<Link>,
         #[not_covariant]
         dependent: RowsOf,
     }
@@ -61,7 +73,7 @@ pub enum Cursor {
     /// Wynik policzony od razu (w transakcji piszącej albo zmiana z RETURNING).
     Ready(Rows<'static>),
     /// Wynik z transakcji tylko do odczytu, zebrany w całości.
-    Buffered(std::vec::IntoIter<Row>, RowsZone),
+    Buffered(Vec<ColumnInfo>, std::vec::IntoIter<Row>, RowsZone),
 }
 
 impl Cursor {
@@ -69,7 +81,7 @@ impl Cursor {
         match self {
             Cursor::Streaming(s) => s.with_dependent_mut(|_, rows| rows.next()),
             Cursor::Ready(rows) => rows.next(),
-            Cursor::Buffered(rows, _) => rows.next().map(Ok),
+            Cursor::Buffered(_, rows, _) => rows.next().map(Ok),
         }
     }
 
@@ -78,7 +90,15 @@ impl Cursor {
         match self {
             Cursor::Streaming(s) => s.with_dependent(|_, rows| rows.zone()),
             Cursor::Ready(rows) => rows.zone(),
-            Cursor::Buffered(_, zone) => zone.clone(),
+            Cursor::Buffered(_, _, zone) => zone.clone(),
+        }
+    }
+
+    pub fn with_columns(&self, f: impl FnOnce(&[ColumnInfo])) {
+        match self {
+            Cursor::Streaming(s) => s.with_dependent(|_, rows| f(rows.columns())),
+            Cursor::Ready(rows) => f(rows.columns()),
+            Cursor::Buffered(columns, ..) => f(columns),
         }
     }
 }
@@ -86,7 +106,7 @@ impl Cursor {
 /// Wynik wykonania instrukcji.
 pub enum Outcome {
     Count(u64),
-    Rows(Vec<ColumnInfo>, Cursor),
+    Rows(Cursor),
 }
 
 /// Poziom izolacji (`Connection.setTransactionIsolation`).
@@ -99,7 +119,7 @@ pub enum Isolation {
 }
 
 pub struct Conn {
-    db: Arc<Db>,
+    db: Arc<Link>,
     autocommit: bool,
     read_only: bool,
     isolation: Isolation,
@@ -133,7 +153,7 @@ fn aborted() -> Error {
 impl Conn {
     pub fn new(db: Arc<Db>) -> Conn {
         Conn {
-            db,
+            db: Arc::new(Link(db)),
             autocommit: true,
             read_only: false,
             isolation: Isolation::ReadCommitted,
@@ -149,7 +169,7 @@ impl Conn {
 
     /// Baza dla długich operacji (kopia zapasowa) wykonywanych bez blokady połączenia.
     pub fn db_arc(&self) -> Arc<Db> {
-        self.db.clone()
+        self.db.0.clone()
     }
 
     /// Czy trwa transakcja (jest pisarz, snapshot, savepoint albo błąd czekający na rollback). Savepoint sprzed
@@ -217,7 +237,7 @@ impl Conn {
                 let tx = tx.as_mut().ok_or(Error::TransactionAborted)?;
                 if info.returns_rows {
                     let rows = tx.query(sql, params)?;
-                    Ok(Outcome::Rows(rows.columns().to_vec(), Cursor::Ready(rows)))
+                    Ok(Outcome::Rows(Cursor::Ready(rows)))
                 } else {
                     Ok(Outcome::Count(tx.execute(sql, params)?))
                 }
@@ -235,7 +255,7 @@ impl Conn {
         }
         if !self.autocommit && self.isolation == Isolation::Serializable {
             if self.read_only {
-                let reader = Reader::new(self.db.clone(), |db| db.attach(&self.session).read());
+                let reader = Reader::new(self.db_arc(), |db| db.attach(&self.session).read());
                 let result = reader.with_dependent(|_, r| buffered(r.query(sql, params)?));
                 self.reader = Some(reader);
                 return result;
@@ -308,8 +328,7 @@ impl Conn {
 
     fn stream(&self, sql: &str, params: &[Value]) -> Result<Outcome, Error> {
         let rows = Streaming::try_new(self.db.clone(), |db| db.attach(&self.session).query(sql, params))?;
-        let columns = rows.with_dependent(|_, r| r.columns().to_vec());
-        Ok(Outcome::Rows(columns, Cursor::Streaming(rows)))
+        Ok(Outcome::Rows(Cursor::Streaming(rows)))
     }
 
     /// `SET`, `RESET`, `SHOW`: zawsze przez sesję – w transakcji JDBC trafiają do jej bloku,
@@ -359,12 +378,12 @@ impl Conn {
 
     fn begin(&mut self, lock: Option<RowLock>) -> Result<(), Error> {
         let writer = if lock.is_some_and(|l| l.nowait) {
-            Writer::try_new(self.db.clone(), |db| db.attach(&self.session).try_begin().map(Some)).map_err(|e| match e {
+            Writer::try_new(self.db_arc(), |db| db.attach(&self.session).try_begin().map(Some)).map_err(|e| match e {
                 Error::Busy => sql_error("55P03", "could not obtain lock on row: another transaction is writing"),
                 e => e,
             })?
         } else {
-            Writer::try_new(self.db.clone(), |db| db.attach(&self.session).begin().map(Some))?
+            Writer::try_new(self.db_arc(), |db| db.attach(&self.session).begin().map(Some))?
         };
         self.writer = Some(writer);
         Ok(())
@@ -436,7 +455,7 @@ fn buffered(rows: Rows<'_>) -> Result<Outcome, Error> {
     let columns = rows.columns().to_vec();
     let zone = rows.zone();
     let rows = rows.collect::<Result<Vec<_>, _>>()?;
-    Ok(Outcome::Rows(columns, Cursor::Buffered(rows.into_iter(), zone)))
+    Ok(Outcome::Rows(Cursor::Buffered(columns, rows.into_iter(), zone)))
 }
 
 /// Ustawienia połączenia z adresu JDBC i `Properties` (klucze sprawdza sterownik w Javie).

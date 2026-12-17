@@ -19,8 +19,9 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18u (szybszy UPDATE po kluczu). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
-i `0.6.0` (crate-y). Następny krok (propozycja, czeka na zgodę właściciela): odczyty z wielu wątków przez JDBC.
+Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18v (szybsze odczyty z wielu wątków przez JDBC). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
+i `0.6.0` (crate-y). Następny krok (czeka na decyzję właściciela): alokator `mimalloc` w bibliotece natywnej
+albo DELETE.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -109,12 +110,13 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 
 Zrobione: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WITH` ze zmianą danych, ✅ 18d `NATURAL JOIN`, ✅ 18e ramki `RANGE`/`GROUPS`,
 ✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
-✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie, ✅ 18t szybszy JOIN i GROUP BY, ✅ 18u szybszy UPDATE po kluczu.
+✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie, ✅ 18t szybszy JOIN i GROUP BY, ✅ 18u szybszy UPDATE po kluczu, ✅ 18v szybsze odczyty z wielu wątków.
 
 Do zrobienia, w tej kolejności:
 - **Luki SQL (opcjonalnie):** w `jsonpath` `.**{n}`, `.bigint()`/`.integer()`/`.decimal()`, metody tekstowe z PostgreSQL 19 i kody błędów `.double()`/`.number()`/
   `.boolean()`/`.string()` dla złego typu (u nas 22023, w PostgreSQL 22036).
-- **Wydajność (propozycja z benchmarku 18r):** odczyty z wielu wątków przez JDBC (2× wolniej niż H2), potem DELETE
+- **Wydajność (propozycja z benchmarku 18r):** decyzja o alokatorze (systemowy `malloc` na macOS nie skaluje się: z `mimalloc` odczyty z 8 wątków
+  przez JDBC 1,8 → 2,9 mln/s; to nowa zależność z kodem w C, zysk na innych systemach niezmierzony), potem DELETE
   (1,6× wolniej niż SQLite; wypychanie losowych stron indeksów do WAL).
 - **Jakość i widoczność:** dodatkowe sondy zgodności CI dla regex
   (dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
@@ -531,6 +533,11 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   **nowa funkcja zależna od chwili wykonania musi tam trafić**). Sposób dostępu jest wybierany przy każdym
   wykonaniu, więc plan się nie starzeje. Prosty UPDATE i DELETE (18u) mają osobną pamięć (`Parsed::change`, `exec::change`): **zmianę w wykonaniu
   `exec::update`/`delete` wprowadź też tam**.
+- **Bez wspólnych liczników na drodze zapytania (18v)**: blokada albo `Arc` zmieniane przy każdym zapytaniu przez wszystkie wątki dławią odczyty. Dlatego
+  uchwyty w `ffi` są w 64 częściach, wynik klonuje `Arc<Link>` połączenia (nie `Arc<Db>`), a częste instrukcje mają kopię z planem w każdej z 16 części wątków
+  (`Shared::hot`, po 100 użyciach wspólnej, najwyżej 64 na część). Sąsiednie blokady rozdziela `cache::Padded`. Nowy wspólny stan na tej drodze: dziel na części.
+- **Przenoszenie kolumn (18v, `run::take`)**: gdy lista SELECT to same kolumny w rosnącej kolejności, wartości są przenoszone z wiersza, nie kopiowane.
+- **Bufor odpowiedzi `ffi` (18v)** ma zawsze co najmniej `REPLY` (512) bajtów; `jd_free` liczy na to przy krótszych odpowiedziach.
 - **Ostatni liść (18u)**: pisarz pamięta liść, z którego odczytał wiersz (`note_leaf`), i tam najpierw nadpisuje lub usuwa. Każda nowa operacja zmieniająca układ stron
   musi przejść przez `allocate`/`free` (kasują tę pamięć) albo wyczyścić `WriteView::leaf` sama.
 - **UPDATE pomija indeksy niezależne od zmienianych kolumn** (`Index::depends_on`): nowa rzecz czytana przez wpis indeksu musi tam trafić.

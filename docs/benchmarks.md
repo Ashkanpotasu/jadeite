@@ -347,3 +347,11 @@ z pamięci (ok. połowa) i commit z checkpointem (25%). DELETE ogranicza wypycha
 `examples/bench.rs` wobec `3078bf6` (mediana z 5, na przemian, 61 operacji): mediana zmian −0,2%, `SQL update po kluczu` +24% (520 → 647 tys./s).
 `insert 2000 B / 65536 B bez kompresji` −6%, ale w osobnej pętli w pamięci (bez dysku, 5 par) −0,5% i 0%; `get spoza cache 65536 B` z kompresją −9%
 (ścieżka nietknięta, znany skok między kompilacjami).
+
+Trzydziesta dziewiąta sesja – 0.6.0, krok 18v (17 grudnia 2026): odczyty z wielu wątków przez JDBC. Benchmark z sesji 35 (mediana z 5 rund): select po kluczu
+z 8 wątków 781 tys. → 2,10 mln/s (H2 1,63 mln, SQLite 890 tys.), z jednego 504 → 655 tys./s, odczyt wszystkich wierszy 2,55 → 3,99 mln/s. Ta sesja była zaszumiona:
+rundy Jadeite z 8 wątkami od 1,21 do 2,48 mln/s. Osobny pomiar na przemian (6 par, 8 wątków, inna tabela bez indeksów): 829 tys. → 1,80 mln/s (rozrzut 1,65–1,92),
+jeden wątek 574 → 745 tys./s, H2 1,29 mln/s. Co pomogło, mierzone bez Javy (`jd_execute`, 8 wątków): wspólne blokady i liczniki 816 tys. → 1,72 mln/s, mniej alokacji
+(29 → 12 na zapytanie) → 2,12 mln/s. Zostało: systemowy `malloc` na macOS. Same alokacje na 2 wątkach są wolniejsze niż na jednym (2,65 → 1,03 mln pętli/s);
+z `mimalloc` (tylko próba) przez JDBC 2,95 mln/s. `examples/bench.rs` wobec `4a9ca22` (mediana z 5, na przemian, 58 operacji): mediana zmian +0,3%, pełny skan z filtrem +34%,
+UNION +17%, SELECT po kluczu +10% (1,12 → 1,24 mln/s); najgorzej KNN bez indeksu −5% (nie sprawdzane osobno).

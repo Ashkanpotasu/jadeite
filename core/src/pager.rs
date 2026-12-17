@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 
 use crate::interrupt;
 use crate::{Options, SyncMode};
-use crate::cache::{PageCache, lock};
+use crate::cache::{Padded, PageCache, lock};
 use crate::crypto::{self, Cipher, KEY_PAGE, Layout, Password};
 use crate::error::{Error, Result};
 use crate::page::*;
@@ -438,10 +438,10 @@ struct ReadState {
     readers: BTreeMap<u64, usize>,
 }
 
-const READER_SHARDS: usize = 16;
+pub(crate) const READER_SHARDS: usize = 16;
 
 /// Numer części rejestru dla bieżącego wątku (stały przez cały czas życia wątku).
-fn reader_shard() -> usize {
+pub(crate) fn reader_shard() -> usize {
     use std::sync::atomic::AtomicUsize;
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
@@ -489,7 +489,7 @@ pub(crate) struct Pager {
     versions: RwLock<Versions>,
     /// Liczba stron w indeksie wersji; 0 = wszystko jest w pliku bazy (szybka ścieżka odczytu).
     versioned: AtomicUsize,
-    read_state: Vec<Mutex<ReadState>>,
+    read_state: Vec<Padded<Mutex<ReadState>>>,
     writer: Mutex<Option<WriterState>>,
     writer_free: Condvar,
     sync_lock: Mutex<()>,
@@ -607,12 +607,12 @@ impl Pager {
             versioned: AtomicUsize::new(0),
             read_state: (0..READER_SHARDS)
                 .map(|_| {
-                    Mutex::new(ReadState {
+                    Padded(Mutex::new(ReadState {
                         visible_lsn: 0,
                         visible_header: header,
                         current_readers: 0,
                         readers: BTreeMap::new(),
-                    })
+                    }))
                 })
                 .collect(),
             writer: Mutex::new(Some(WriterState {
@@ -983,7 +983,7 @@ impl Pager {
         // 2. Granica: kopiujemy tylko wersje widoczne dla najstarszego czytelnika.
         let limit = {
             // Wszystkie części naraz (zawsze w tej samej kolejności – bez zakleszczeń).
-            let parts: Vec<_> = self.read_state.iter().map(lock).collect();
+            let parts: Vec<_> = self.read_state.iter().map(|part| lock(part)).collect();
             let oldest = parts
                 .iter()
                 .filter_map(|rs| {

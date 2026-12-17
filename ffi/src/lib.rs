@@ -86,16 +86,23 @@ impl Running {
     }
 }
 
-static HANDLES: Mutex<Option<HashMap<u64, Handle>>> = Mutex::new(None);
+/// Tabela uchwytów w częściach: każde wywołanie z Javy szuka swojego uchwytu, a jedna wspólna blokada ustawiałaby
+/// wszystkie wątki w kolejce. Uchwyty dostają kolejne numery, więc połączenia trafiają do różnych części.
+static HANDLES: [Part; PARTS] = [const { Part(Mutex::new(None)) }; PARTS];
+const PARTS: usize = 64;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-fn handles() -> MutexGuard<'static, Option<HashMap<u64, Handle>>> {
-    HANDLES.lock().unwrap_or_else(|e| e.into_inner())
+/// Wyrównanie do linii pamięci procesora (128 B na Apple Silicon): sąsiednie blokady nie przeszkadzają sobie nawzajem.
+#[repr(align(128))]
+struct Part(Mutex<Option<HashMap<u64, Handle>>>);
+
+fn handles(id: u64) -> MutexGuard<'static, Option<HashMap<u64, Handle>>> {
+    lock(&HANDLES[id as usize % PARTS].0)
 }
 
 fn register(h: Handle) -> u64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    handles().get_or_insert_with(HashMap::new).insert(id, h);
+    handles(id).get_or_insert_with(HashMap::new).insert(id, h);
     id
 }
 
@@ -126,21 +133,25 @@ impl<T> Drop for Shared<T> {
 }
 
 fn conn(id: u64) -> Result<Shared<Conn>, Error> {
-    match handles().as_ref().and_then(|h| h.get(&id)) {
-        Some(Handle::Conn(c, _)) => Ok(Shared(Some(c.clone()))),
+    conn_running(id).map(|(c, _)| c)
+}
+
+fn conn_running(id: u64) -> Result<(Shared<Conn>, Arc<Running>), Error> {
+    match handles(id).as_ref().and_then(|h| h.get(&id)) {
+        Some(Handle::Conn(c, r)) => Ok((Shared(Some(c.clone())), r.clone())),
         _ => Err(sql_error("08003", "the connection is closed")),
     }
 }
 
 fn running(id: u64) -> Option<Arc<Running>> {
-    match handles().as_ref().and_then(|h| h.get(&id)) {
+    match handles(id).as_ref().and_then(|h| h.get(&id)) {
         Some(Handle::Conn(_, r)) => Some(r.clone()),
         _ => None,
     }
 }
 
 fn cursor(id: u64) -> Result<Shared<Open>, Error> {
-    match handles().as_ref().and_then(|h| h.get(&id)) {
+    match handles(id).as_ref().and_then(|h| h.get(&id)) {
         Some(Handle::Cursor(c)) => Ok(Shared(Some(c.clone()))),
         _ => Err(sql_error("24000", "the result set is closed")),
     }
@@ -149,7 +160,7 @@ fn cursor(id: u64) -> Result<Shared<Open>, Error> {
 /// Usuwa uchwyt; to, co trzymał, jest porzucane pod blokadą rejestru baz (przez [`Shared`] – także wtedy,
 /// gdy ostatnie odwołanie ma jeszcze trwające wywołanie).
 fn close(id: u64) {
-    let removed = handles().as_mut().and_then(|h| h.remove(&id));
+    let removed = handles(id).as_mut().and_then(|h| h.remove(&id));
     match removed {
         Some(Handle::Conn(c, _)) => {
             drop(lock(&c)); // poczekaj, aż skończy się trwające wywołanie
@@ -180,9 +191,14 @@ unsafe fn text<'a>(ptr: *const u8, len: usize) -> Result<&'a str, Error> {
     std::str::from_utf8(unsafe { bytes(ptr, len) }).map_err(|_| sql_error("08P01", "invalid message from the JDBC driver: text is not UTF-8"))
 }
 
+/// Najmniejszy bufor odpowiedzi: mały wynik mieści się w nim od razu, więc bufor nie rośnie po kilka razy. [`jd_free`] zna
+/// z Javy tylko długość odpowiedzi, dlatego krótsza zawsze zajmuje dokładnie tyle.
+const REPLY: usize = 512;
+
 /// Buduje odpowiedź, łapiąc błędy i panikę. Długość bufora trafia do `*out_len`.
 fn reply(out_len: *mut usize, f: impl FnOnce(&mut Out) -> Result<(), Error>) -> *mut u8 {
-    let mut out = Out(vec![0]);
+    let mut out = Out(Vec::with_capacity(REPLY));
+    out.u8(0);
     let failure = match catch_unwind(AssertUnwindSafe(|| f(&mut out))) {
         Ok(Ok(())) => None,
         Ok(Err(e)) => Some(e),
@@ -192,12 +208,13 @@ fn reply(out_len: *mut usize, f: impl FnOnce(&mut Out) -> Result<(), Error>) -> 
         out = Out(vec![1]);
         out.error(&e);
     }
-    let buf = out.0.into_boxed_slice();
+    let mut buf = out.0;
     if !out_len.is_null() {
         // SAFETY: Java przekazuje wskaźnik na zmienną `size_t`
         unsafe { *out_len = buf.len() };
     }
-    Box::into_raw(buf).cast::<u8>()
+    buf.resize(buf.len().max(REPLY), 0);
+    Box::into_raw(buf.into_boxed_slice()).cast::<u8>()
 }
 
 /// Wiersze z wyniku do bufora: `[n u32][wiersze][jest dalej u8]`. Zwraca, czy wynik się skończył.
@@ -239,8 +256,8 @@ pub extern "C" fn jd_protocol() -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jd_free(ptr: *mut u8, len: usize) {
     if !ptr.is_null() {
-        // SAFETY: bufor powstał w `reply` jako `Box<[u8]>` o tej długości
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
+        // SAFETY: bufor powstał w `reply` jako `Box<[u8]>` o tej długości, nie mniejszej niż `REPLY`
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len.max(REPLY))) });
     }
 }
 
@@ -300,8 +317,8 @@ pub unsafe extern "C" fn jd_execute(
         // SAFETY: jak w opisie funkcji
         let sql = unsafe { text(sql, sql_len)? };
         let params = In::new(unsafe { bytes(params, params_len) }).values()?;
-        let c = self::conn(conn)?;
-        let interrupt = running(conn).map_or_else(Arc::default, |r| r.start(statement));
+        let (c, running) = conn_running(conn)?;
+        let interrupt = running.start(statement);
         if flags & CANCELLED != 0 {
             interrupt.cancel();
         }
@@ -315,19 +332,20 @@ pub unsafe extern "C" fn jd_execute(
                 out.u8(0);
                 out.u64(n);
             }
-            Outcome::Rows(columns, mut cursor) => {
+            Outcome::Rows(mut cursor) => {
                 out.u8(1);
                 let id_at = out.0.len();
                 out.u64(0);
-                out.u32(columns.len() as u32);
-                columns.iter().for_each(|c| out.column(c));
+                cursor.with_columns(|columns| {
+                    out.u32(columns.len() as u32);
+                    columns.iter().for_each(|c| out.column(c));
+                });
                 let done = active.run(|| fetch_into(out, &mut cursor, fetch));
                 if matches!(done, Ok(false)) {
                     let id = register(Handle::Cursor(Arc::new(Mutex::new(Open { cursor, active }))));
                     out.0[id_at..id_at + 8].copy_from_slice(&id.to_le_bytes());
-                } else {
-                    conn::release(cursor);
                 }
+                // skończony wynik wolno porzucić bez blokady rejestru baz: `c` trzyma połączenie, a ono bazę
                 done?;
             }
         }
@@ -933,5 +951,51 @@ mod tests {
         }
         // plik wolny: zwykłe `Db::open` się udaje
         jadeite::Db::open(&path).unwrap().close().unwrap();
+    }
+    /// Odpowiedź krótsza, równa i dłuższa niż najmniejszy bufor wraca w całości.
+    #[test]
+    fn replies_of_every_length() {
+        let c = open(Path::new("mem:"), &[]).unwrap();
+        for n in (0..40).chain(REPLY - 80..REPLY + 20).chain([5000]) {
+            let reply = execute(c, &format!("SELECT repeat('x', {n}) || 'end' AS s"), NO_PARAMS, 10).unwrap();
+            assert_eq!(reply.iter().filter(|b| **b == b'x').count(), n);
+            assert_eq!(reply[reply.len() - 4..], *b"end\0");
+        }
+        call(|len| unsafe { jd_close(c, len) }).unwrap();
+    }
+
+    /// Połączenie zamykane w trakcie zapytania z innego wątku: plik jest zwalniany pod blokadą rejestru baz, więc ponowne
+    /// otwarcie nigdy nie trafia na jeszcze zablokowany plik.
+    #[test]
+    fn connections_closed_during_queries_free_the_file() {
+        std::thread::scope(|s| {
+            for thread in 0..4 {
+                // osobny plik, żeby każde zamknięcie było ostatnim
+                s.spawn(move || {
+                    let path = temp(&format!("race{thread}"));
+                    let c = open(&path, &[]).unwrap();
+                    execute(c, "CREATE TABLE t (id INT PRIMARY KEY)", NO_PARAMS, 10).unwrap();
+                    execute(c, "INSERT INTO t SELECT g FROM generate_series(1, 300) g", NO_PARAMS, 10).unwrap();
+                    call(|len| unsafe { jd_close(c, len) }).unwrap();
+                    for round in 0..150 {
+                        let c = open(&path, &[]).unwrap();
+                        let fetch = if round % 2 == 0 { 1000 } else { 10 };
+                        let query = std::thread::spawn(move || {
+                            while let Ok(rows) = execute(c, "SELECT id FROM t", NO_PARAMS, fetch) {
+                                let cursor = u64::from_le_bytes(rows[1..9].try_into().unwrap());
+                                call(|len| unsafe { jd_cursor_close(cursor, len) }).unwrap();
+                            }
+                        });
+                        std::thread::sleep(Duration::from_micros(50 * (round + thread) % 400));
+                        call(|len| unsafe { jd_close(c, len) }).unwrap();
+                        // od razu, choć zapytanie mogło jeszcze nie oddać bazy
+                        let again = open(&path, &[]).unwrap();
+                        query.join().unwrap();
+                        call(|len| unsafe { jd_close(again, len) }).unwrap();
+                        jadeite::Db::open(&path).unwrap().close().unwrap();
+                    }
+                });
+            }
+        });
     }
 }

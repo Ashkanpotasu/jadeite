@@ -309,7 +309,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 | dokumenty JSON 64 KiB: odczyt spoza cache bez / z kompresją | ~90 000 / ~65 000 (plik 133 → 39 MiB) |
 | SQL: INSERT (1 transakcja) | ~1 680 000 |
 | SQL: INSERT z `IDENTITY` i losowym `UNIQUE` (1 transakcja) | ~990 000 |
-| SQL: SELECT po kluczu głównym | ~1 170 000 |
+| SQL: SELECT po kluczu głównym | ~1 240 000 |
 | SQL: SELECT po kolumnie `UNIQUE` | ~940 000 |
 | SQL: SELECT zakresu 20 wierszy przez indeks | ~88 000 |
 | SQL: `ORDER BY k DESC LIMIT 20` przez indeks | ~120 000 |

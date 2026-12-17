@@ -7837,3 +7837,74 @@ fn repeated_changes_follow_the_schema() {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }
+
+/// Często powtarzane zapytania mają kopię z planem osobno dla każdej części wątków; żadna nie może przeżyć zmiany schematu.
+/// Zapytań jest więcej, niż mieści jedna część, więc kopie się też wymieniają.
+#[test]
+fn hot_statements_in_many_threads_follow_the_schema() {
+    let db = Db::memory().unwrap();
+    let run = |sql: &str| db.execute(sql, &[]).unwrap();
+    run("CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT)");
+    run("INSERT INTO t SELECT g, g * 10, 'b' || g FROM generate_series(1, 50) g");
+    let check = |rounds: i32, column: &str| {
+        std::thread::scope(|s| {
+            for thread in 0..6 {
+                let db = &db;
+                s.spawn(move || {
+                    for i in 0..rounds {
+                        let (id, n) = ((i + thread) % 50 + 1, i % 80);
+                        let sql = format!("SELECT *, {n} FROM t WHERE id = $1");
+                        let row = db.query(&sql, &[id.into()]).unwrap().next().unwrap().unwrap();
+                        assert_eq!(row[row.values().len() - 1], Value::Integer(n));
+                        assert_eq!(row.get("id"), Some(&Value::Integer(id)));
+                        assert_eq!(row.get("a"), Some(&Value::Integer(id * 10)));
+                        assert_eq!(row.get(column), Some(&Value::Text(format!("b{id}"))), "{sql}");
+                    }
+                });
+            }
+        });
+    };
+    check(20_000, "b");
+    run("ALTER TABLE t RENAME COLUMN b TO c");
+    check(1_000, "c");
+    run("ALTER TABLE t ADD COLUMN d INT DEFAULT 7");
+    check(1_000, "c");
+    // ta sama nazwa, inna kolejność kolumn
+    run("CREATE TABLE u (c TEXT, a INT, id INT PRIMARY KEY)");
+    run("INSERT INTO u SELECT c, a, id FROM t");
+    run("DROP TABLE t");
+    assert_eq!(sql_error(db.query("SELECT *, 1 FROM t WHERE id = $1", &[1.into()]).map(|_| 0)).code, "42P01");
+    run("ALTER TABLE u RENAME TO t");
+    check(1_000, "c");
+}
+
+/// Same kolumny w rosnącej kolejności są przenoszone z wiersza do wyniku, a nie liczone jak każde inne wyrażenie.
+#[test]
+fn moved_columns_match_computed_ones() {
+    let db = Db::memory().unwrap();
+    let names: Vec<String> = (0..9).map(|i| format!("c{i}")).collect();
+    db.execute(&format!("CREATE TABLE t (id INT PRIMARY KEY, {} TEXT)", names.join(" TEXT, ")), &[]).unwrap();
+    for id in 0..30 {
+        let values: Vec<String> = (0..9).map(|i| if (id + i) % 7 == 0 { "NULL".into() } else { format!("'{}'", (id * i) % 11) }).collect();
+        db.execute(&format!("INSERT INTO t VALUES ({id}, {})", values.join(", ")), &[]).unwrap();
+    }
+    let tails = [
+        "", " WHERE t.id = 12", " ORDER BY t.id DESC LIMIT 5 OFFSET 3", " ORDER BY t.c3, t.id", " WHERE t.c2 > '3' ORDER BY t.c8 NULLS FIRST, t.id LIMIT 4",
+    ];
+    for from in ["t", "t JOIN t u ON u.id = t.id + 1", "t LEFT JOIN t u ON u.c1 = t.c2 AND u.id < 9", "(SELECT c5, id, c3, c8, c2, c1 FROM t) t"] {
+        for columns in ["id", "c3", "c1, c2", "c1, c8", "c2, c1", "c3, c3", "id, c1, c2, c3, c5, c8", "c8, id"] {
+            for tail in tails {
+                for distinct in ["", "DISTINCT "] {
+                    if !distinct.is_empty() && tail.contains("ORDER") {
+                        continue;
+                    }
+                    let list = |f: &str| columns.split(", ").map(|c| f.replace('?', c)).collect::<Vec<_>>().join(", ");
+                    let plain = format!("SELECT {distinct}{} FROM {from}{tail}", list("t.?"));
+                    let computed = format!("SELECT {distinct}{} FROM {from}{tail}", list("coalesce(t.?, NULL)"));
+                    assert_eq!(show(&db, &plain), show(&db, &computed), "{plain}");
+                }
+            }
+        }
+    }
+    assert_eq!(show(&db, "SELECT c1, c8 FROM t WHERE id = 3"), "3|2");
+}
