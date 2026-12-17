@@ -200,6 +200,8 @@ pub enum Statement {
     Update(Update),
     Delete { table: TableRef, using: Option<From>, filter: Option<Expr>, returning: Vec<SelectItem> },
     Merge(Box<Merge>),
+    /// `WITH ... INSERT | UPDATE | DELETE | MERGE`; z `list` używane są tylko `with` i `recursive`.
+    With { list: Box<Select>, body: Box<Statement> },
     /// `TRUNCATE [TABLE] [ONLY] nazwa [*], ... [RESTART | CONTINUE IDENTITY] [CASCADE | RESTRICT]`.
     Truncate { names: Vec<Name>, restart: bool, cascade: bool },
     CreateSequence { name: Name, if_not_exists: bool, options: SequenceOptions },
@@ -586,10 +588,12 @@ pub struct With {
     pub name: Name,
     pub columns: Vec<Name>,
     pub select: Box<Select>,
-    /// CTE modyfikujący (`INSERT`/`UPDATE`/`DELETE ... RETURNING`); wtedy `select` jest puste.
+    /// CTE modyfikujący (`INSERT`/`UPDATE`/`DELETE`/`MERGE ... RETURNING`); wtedy `select` jest puste.
     pub dml: Option<Box<Statement>>,
     /// Czytane w jednym miejscu (albo `NOT MATERIALIZED`): można je wstawić jak podzapytanie.
     pub inline: bool,
+    /// Główna zmiana danych z niego nie czyta, więc wykonuje się przed nim (tak samo robi PostgreSQL).
+    pub after: bool,
     /// Wysokość zapytania, do limitu zagnieżdżenia.
     pub height: usize,
 }

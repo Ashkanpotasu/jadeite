@@ -678,3 +678,15 @@ zgadzać się z tabelą. Dwa `INSERT`-y do tabeli bez klucza głównego brały t
 
 Teraz jak w PostgreSQL: wiersz zmienia tylko pierwsza zmiana (`exec::Changes`), `ON CONFLICT` widzi wiersze wstawione wcześniej w tej samej instrukcji, a klucze obce są
 sprawdzane po wszystkich zmianach. Testy: `several_changes_in_one_with_touch_a_row_once` i trzy losowe zmiany naraz w `random_changes_match_between_configurations`.
+
+## 19a: `WITH` przed zmianą danych (17 grudnia 2026)
+
+`WITH ... INSERT | UPDATE | DELETE | MERGE` jako główna instrukcja (`Statement::With`, `exec::with_changes`), `MERGE` na liście `WITH` i zmiany danych w `WITH RECURSIVE`
+(42P19 tylko dla zmiany, która czyta samą siebie). Kolejność jak w PostgreSQL: najpierw to, z czego główna zmiana czyta, potem ona, na końcu reszta listy. Sterownik JDBC
+dopisuje `RETURNING` (klucze generowane) także za listą `WITH` (`SqlText.words` pomija teraz nawiasy).
+
+Przy okazji znaleziony błąd z 0.6.0: podzapytania w `ON CONFLICT DO UPDATE` i w `MERGE`, liczone już w trakcie zapisów, widziały wiersze zmienione przez tę samą
+instrukcję (np. `SET v = (SELECT count(*) FROM t)` liczyło też wiersz przed chwilą wstawiony). Teraz taka instrukcja robi snapshot (`exec::late_snapshot`).
+
+Testy: `with_before_a_data_change`, `late_subqueries_see_the_state_before_the_statement`, `withBeforeDataChange` (JDBC), MERGE i główna instrukcja w teście losowym,
+przerywanie w `statements_are_atomic_at_every_check`. Kolejności wykonania nie sprawdza zadanie CI z PostgreSQL (liczy tylko wyrażenia), tylko testy według jego kodu.

@@ -19,9 +19,9 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18x (przegląd przed wydaniem 0.6.0). **0.6.0 jest gotowa, ale niewydana**: czeka na
-wyjątek od limitu Maven Central albo na styczeń 2027; tag `v0.6.0` trafi na commit „Apply only the first of several changes to a row”, nie na `main` (`RELEASING.md`, „Czeka: 0.6.0”). Następny krok:
-podbicie wersji do `0.7.0-SNAPSHOT` (Java) i `0.7.0` (crate-y), potem lista „Do zrobienia”; zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0.
+Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19a (`WITH` przed zmianą danych). **0.6.0 jest gotowa, ale niewydana**: czeka na
+wyjątek od limitu Maven Central albo na styczeń 2027; tag `v0.6.0` trafi na commit „Apply only the first of several changes to a row”, nie na `main` (`RELEASING.md`, „Czeka: 0.6.0”). Na `main` trwa
+praca nad 0.7.0 (wersje `0.7.0-SNAPSHOT` w Javie i `0.7.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0. Następny krok: lista „Do zrobienia”.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -113,13 +113,14 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 ✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
 ✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie, ✅ 18t szybszy JOIN i GROUP BY, ✅ 18u szybszy UPDATE po kluczu, ✅ 18v szybsze odczyty z wielu wątków, ✅ 18w szybszy DELETE i duże transakcje, ✅ 18x przegląd przed wydaniem, ✅ 18y kilka zmian tego samego wiersza w `WITH`.
 
+Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`.
+
 Do zrobienia, w tej kolejności (właściciel, 17 grudnia 2026):
-1. **`WITH ... INSERT`/`UPDATE`/`DELETE` jako główna instrukcja** (przy okazji `MERGE` w `WITH`).
-2. **Pomiar `mimalloc` na Linuksie w CI**, potem decyzja o alokatorze (systemowy `malloc` na macOS nie skaluje się: z `mimalloc` odczyty z 8 wątków
+1. **Pomiar `mimalloc` na Linuksie w CI**, potem decyzja o alokatorze (systemowy `malloc` na macOS nie skaluje się: z `mimalloc` odczyty z 8 wątków
    przez JDBC 1,8 → 2,9 mln/s; to nowa zależność z kodem w C).
-3. **Braki w `jsonpath`:** `.**{n}`, `.bigint()`/`.integer()`/`.decimal()`, metody tekstowe z PostgreSQL 19 i kody błędów `.double()`/`.number()`/
+2. **Braki w `jsonpath`:** `.**{n}`, `.bigint()`/`.integer()`/`.decimal()`, metody tekstowe z PostgreSQL 19 i kody błędów `.double()`/`.number()`/
    `.boolean()`/`.string()` dla złego typu (u nas 22023, w PostgreSQL 22036).
-4. **Próba z prawdziwą aplikacją na PostgreSQL:** najpierw Spring PetClinic, potem coś dużego w Javie (np. Keycloak, Metabase – sprawdzić, czy przyjmą obcy
+3. **Próba z prawdziwą aplikacją na PostgreSQL:** najpierw Spring PetClinic, potem coś dużego w Javie (np. Keycloak, Metabase – sprawdzić, czy przyjmą obcy
    sterownik); potem braki, które wyjdą. Programy spoza Javy odpadają, bo nie mamy protokołu PostgreSQL.
 
 Pomysły bez kolejności: wobec SQLite najsłabsze są UPDATE, zapis masowy z indeksami i zakres 20 wierszy z JOIN-em (po 1,6×); dodatkowe sondy zgodności CI dla regex
@@ -828,11 +829,15 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   nazwa ≥ 64 B → 22023, NULL → NULL. Archiwum to zwykłe pliki (`std::fs`), więc testy awarii (symulowany dysk) go nie obejmują.
 - **`INSERT ON CONFLICT`, `MERGE`, `WITH` ze zmianą danych (0.6.0)**: w `MERGE` ten sam wiersz celu zmieniony dwa razy → 21000. CTE ze zmianą danych:
   wszystkie części instrukcji czytają stan sprzed niej (`pager::ReadSnapshot`), zapisy widać dopiero po niej; DML dostaje osobne źródło odczytu
-  (`read: &mut Option<&mut dyn PageRead>`), a katalog czyta nadal z pisarza. `exec::select_with_dml_ctes` wykonuje każde CTE raz, po kolei;
+  (`read: &mut Option<&mut dyn PageRead>`), a katalog czyta nadal z pisarza. `exec::with_changes` wykonuje każde CTE raz, po kolei;
   `Prepared::has_modifying_cte` kieruje zapytanie na ścieżkę zapisu. Zmiana widzi wcześniejsze zapytania z listy przez `Env::ctes`, więc wyrażenia zmian
   danych wiąż przez `Env::binder` (zapytanie widoku ich nie widzi: `view::writable`). Wiersz zmienia tylko pierwsza z kilku zmian (`Env::is_touched`/`touch`, stan w
   `exec::Changes`), a skutki kluczy obcych czekają na koniec instrukcji (`Env::settle`). **Nowa droga zapisu wierszy musi wołać `is_touched` i `touch`**, bo stary wiersz
   czyta ze snapshotu i inaczej rozjechałaby indeks z tabelą. `MERGE ... RETURNING *`: najpierw źródło, potem cel. CTE bez RETURNING wolno wykonać, ale nie czytać (0A000).
+- **`WITH` przed zmianą danych (0.7.0, 19a)**: `Statement::With` (lista + główna zmiana), ta sama `exec::with_changes`. CTE, z którego główna zmiana nie czyta (`With::after`,
+  liczone w parserze), działa po niej, jak w PostgreSQL: inaczej `WITH d AS (DELETE ...) INSERT` tego samego klucza udałoby się u nas, a na PostgreSQL dało 23505. Snapshot
+  powstaje tylko, gdy na liście jest zmiana danych albo instrukcja liczy podzapytania już w trakcie zapisów (`exec::late_snapshot`: `DO UPDATE`, MERGE, warunek widoku).
+  **Wyrażenie liczone po pierwszym zapisie musi czytać przez `read_src`**, nie wprost z pisarza. Ten sam wiersz w MERGE i innej części → 21000.
 - **`NATURAL JOIN` i ramki okien (0.6.0)**: `NATURAL` to `USING` z nazwami wyznaczonymi w planerze (`plan::natural_columns`, w kolejności `plan::star`).
   Przesunięcie `RANGE` ma typ zależny od kolumny, jak funkcje `in_range` w PostgreSQL (`window::range_offset`, `window::Limit`). Ramki: `FrameMode`
   w AST; `RANGE` z przesunięciem porównuje wartości i wymaga jednej kolumny ORDER BY (42P20), `GROUPS` liczy grupy równych wierszy.
@@ -977,7 +982,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Podpowiedzi (`hint`) są tylko w części błędów (patrz „Podpowiedzi w błędach”); pozostałe podpowiedzi PostgreSQL można dopisać później.
 - `ORDER BY ... LIMIT` nad JOIN-em kończy wcześniej tylko, gdy wszystkie kolumny ORDER BY są z jednej tabeli (18s); równość z warunku JOIN-a
   (`c.id = 5` przy `c.id = i.cat_id`) nie przechodzi na drugą tabelę.
-- SQL: brak `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed `INSERT`/`UPDATE`/`DELETE` jako główną instrukcją i `MERGE` w `WITH`, `EXCLUDE` w oknach, dziedziczenia okien, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
+- SQL: brak `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `EXCLUDE` w oknach, dziedziczenia okien, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);
   klucz główny i indeksu

@@ -5,6 +5,8 @@
 //! Składnia, którą PostgreSQL zna, a my jeszcze nie, daje błąd `0A000` (feature not
 //! supported), a nie ciche pominięcie.
 
+use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::{Arc, RwLock};
 
 use super::ast::*;
@@ -150,6 +152,22 @@ pub fn parse(sql: &str) -> Result<Parsed> {
         // age(x) liczy od dzisiejszej daty; samo słowo `age` bywa nazwą kolumny, więc tylko wywołanie
         && !p.toks.windows(2).any(|t| matches!((&t[0].tok, &t[1].tok), (Tok::Word(w), Tok::Op("(")) if w == "age"));
     Ok(Parsed { stmt, params: p.params, sequences: p.sequences, lock: p.lock, reusable, plan: RwLock::default(), change: RwLock::default() })
+}
+
+/// Instrukcje zmieniające dane, które mogą stać w WITH i za nim.
+const DATA_CHANGES: [&str; 4] = ["insert", "update", "delete", "merge"];
+
+/// Przeczytana lista WITH, zanim wiadomo, co z niej czyta reszta instrukcji.
+#[derive(Default)]
+struct WithList {
+    with: Vec<With>,
+    recursive: bool,
+    /// `[NOT] MATERIALIZED` każdego zapytania.
+    materialized: Vec<Option<bool>>,
+    /// Które z `Parser::tables` czyta każde zapytanie.
+    tables: Vec<Range<usize>>,
+    /// Od którego miejsca w `Parser::tables` liczyć użycia.
+    first_table: usize,
 }
 
 /// Samo wyrażenie (wartość domyślna kolumny zapisana w katalogu).
@@ -642,7 +660,8 @@ impl<'a> Parser<'a> {
         }
         let Tok::Word(word) = self.peek().clone() else { return Err(self.unexpected()) };
         match word.as_str() {
-            "select" | "values" | "with" => Ok(Statement::Select(Box::new(self.select()?))),
+            "select" | "values" => Ok(Statement::Select(Box::new(self.select()?))),
+            "with" => self.with_statement(),
             "explain" => {
                 self.advance();
                 self.reject(&["analyze", "analyse", "verbose", "insert", "update", "delete", "merge"])?;
@@ -654,10 +673,7 @@ impl<'a> Parser<'a> {
                 }
                 Ok(Statement::Explain(Box::new(self.select()?)))
             }
-            "insert" => self.insert().map(Statement::Insert),
-            "update" => self.update().map(Statement::Update),
-            "delete" => self.delete(),
-            "merge" => self.merge().map(|m| Statement::Merge(Box::new(m))),
+            "insert" | "update" | "delete" | "merge" => self.data_change(),
             "truncate" => self.truncate(),
             "create" if self.is_kw_at(1, "table") => self.create_table().map(Statement::CreateTable),
             "drop" if self.is_kw_at(1, "table") => self.drop_table(),
@@ -741,6 +757,42 @@ impl<'a> Parser<'a> {
             w if FUTURE_STATEMENTS.contains(&w) => Err(self.unsupported(&word.to_uppercase())),
             _ => Err(self.unexpected()),
         }
+    }
+
+    /// INSERT, UPDATE, DELETE albo MERGE (słowo kluczowe jeszcze nieprzeczytane).
+    fn data_change(&mut self) -> Result<Statement> {
+        match self.peek() {
+            Tok::Word(w) if w == "insert" => self.insert().map(Statement::Insert),
+            Tok::Word(w) if w == "update" => self.update().map(Statement::Update),
+            Tok::Word(w) if w == "delete" => self.delete(),
+            Tok::Word(w) if w == "merge" => self.merge().map(|m| Statement::Merge(Box::new(m))),
+            _ => Err(self.unexpected()),
+        }
+    }
+
+    fn starts_data_change(&self) -> bool {
+        DATA_CHANGES.iter().any(|w| self.is_kw(w))
+    }
+
+    /// Instrukcja zaczynająca się od WITH: zapytanie albo zmiana danych.
+    fn with_statement(&mut self) -> Result<Statement> {
+        let mut list = self.with_list()?;
+        if !self.starts_data_change() {
+            return Ok(Statement::Select(Box::new(self.select_after(list)?)));
+        }
+        let main = self.tables.len();
+        let body = Box::new(self.data_change()?);
+        self.mark_inline(&mut list);
+        // Od końca: potrzebne jest to, co czyta główna zmiana albo inne potrzebne zapytanie (stojące dalej).
+        let mut read: HashSet<&String> = self.tables[main..].iter().collect();
+        for (c, tables) in list.with.iter_mut().zip(&list.tables).rev() {
+            c.after = !read.contains(&c.name.text);
+            if !c.after {
+                read.extend(&self.tables[tables.clone()]);
+            }
+        }
+        let list = Box::new(Select { with: list.with, recursive: list.recursive, ..Select::default() });
+        Ok(Statement::With { list, body })
     }
 
     /// `SET`, `RESET`, `SHOW` – ustawienia sesji (wykonuje je [`Session`](crate::Session), nie executor).
@@ -1842,56 +1894,74 @@ impl<'a> Parser<'a> {
 
     /// Całe zapytanie: WITH, SELECT-y połączone przez UNION itp., ORDER BY, LIMIT.
     fn select(&mut self) -> Result<Select> {
-        let first_table = self.tables.len();
-        let mut with = Vec::new();
-        let mut recursive = false;
-        let mut materialized = Vec::new();
-        if self.eat_kw("with") {
-            recursive = self.eat_kw("recursive");
-            with = self.comma_list(|p| {
-                let name = p.name()?;
-                let columns = if p.is_op("(") { p.names()? } else { Vec::new() };
-                p.expect_kw("as")?;
-                let not = p.eat_kw("not");
-                let hint = p.eat_kw("materialized");
-                if not && !hint {
-                    return Err(p.unexpected());
-                }
-                materialized.push(hint.then_some(!not));
-                p.expect_op("(")?;
-                let (select, dml, height) = if p.is_kw("insert") || p.is_kw("update") || p.is_kw("delete") {
-                    if recursive {
-                        let msg = format!("recursive query \"{}\" must not contain data-modifying statements", name.text);
-                        return Err(sql_err_at("42P19", msg, name.pos));
-                    }
-                    if p.depth != 0 {
-                        return Err(sql_err_at("0A000", "WITH clause containing a data-modifying statement must be at the top level", p.pos()));
-                    }
-                    let (dml, height) = p.dml_in_with()?;
-                    (Box::new(Select::default()), Some(Box::new(dml)), height)
-                } else {
-                    let (select, height) = p.subquery()?;
-                    (select, None, height)
-                };
-                p.reject(&["search", "cycle"])?;
-                Ok(With { name, columns, select, dml, inline: false, height })
-            })?;
-            self.reject(&["insert", "update", "delete"])?;
+        let list = self.with_list()?;
+        if !list.with.is_empty() {
+            self.reject(&DATA_CHANGES)?;
         }
+        self.select_after(list)
+    }
+
+    /// Lista WITH, jeśli stoi w tym miejscu.
+    fn with_list(&mut self) -> Result<WithList> {
+        let mut list = WithList { first_table: self.tables.len(), ..WithList::default() };
+        if !self.eat_kw("with") {
+            return Ok(list);
+        }
+        list.recursive = self.eat_kw("recursive");
+        list.with = self.comma_list(|p| {
+            let name = p.name()?;
+            let columns = if p.is_op("(") { p.names()? } else { Vec::new() };
+            p.expect_kw("as")?;
+            let not = p.eat_kw("not");
+            let hint = p.eat_kw("materialized");
+            if not && !hint {
+                return Err(p.unexpected());
+            }
+            list.materialized.push(hint.then_some(!not));
+            p.expect_op("(")?;
+            let first = p.tables.len();
+            let (select, dml, height) = if p.starts_data_change() {
+                if p.depth != 0 {
+                    return Err(sql_err_at("0A000", "WITH clause containing a data-modifying statement must be at the top level", p.pos()));
+                }
+                let (dml, height) = p.dml_in_with()?;
+                if list.recursive && p.tables[first..].contains(&name.text) {
+                    let msg = format!("recursive query \"{}\" must not contain data-modifying statements", name.text);
+                    return Err(sql_err_at("42P19", msg, name.pos));
+                }
+                (Box::new(Select::default()), Some(Box::new(dml)), height)
+            } else {
+                let (select, height) = p.subquery()?;
+                (select, None, height)
+            };
+            list.tables.push(first..p.tables.len());
+            p.reject(&["search", "cycle"])?;
+            Ok(With { name, columns, select, dml, inline: false, after: false, height })
+        })?;
+        Ok(list)
+    }
+
+    /// Zapytanie za (być może pustą) listą WITH.
+    fn select_after(&mut self, mut list: WithList) -> Result<Select> {
         let mut s = self.set_operand(0)?;
-        if !with.is_empty() && !s.with.is_empty() {
+        if !list.with.is_empty() && !s.with.is_empty() {
             return Err(sql_err("42601", "multiple WITH clauses not allowed"));
         }
         self.query_tail(&mut s)?;
-        for (c, hint) in with.iter_mut().zip(materialized) {
-            let uses = self.tables[first_table..].iter().filter(|t| **t == c.name.text).count();
-            c.inline = c.dml.is_none() && hint.map_or(uses <= 1, |m| !m);
-        }
-        if !with.is_empty() {
-            s.with = with;
-            s.recursive = recursive;
+        self.mark_inline(&mut list);
+        if !list.with.is_empty() {
+            s.with = list.with;
+            s.recursive = list.recursive;
         }
         Ok(s)
+    }
+
+    /// Po przeczytaniu całej instrukcji wiadomo, ile razy czyta ona każde zapytanie z listy WITH.
+    fn mark_inline(&self, list: &mut WithList) {
+        for (c, hint) in list.with.iter_mut().zip(&list.materialized) {
+            let uses = self.tables[list.first_table..].iter().filter(|t| **t == c.name.text).count();
+            c.inline = c.dml.is_none() && hint.map_or(uses <= 1, |m| !m);
+        }
     }
 
     /// Zapytania połączone operatorami silniejszymi niż `min` (INTERSECT wiąże mocniej).
@@ -2236,17 +2306,12 @@ impl<'a> Parser<'a> {
         Ok((Box::new(select), height))
     }
 
-    /// CTE modyfikujący (`INSERT`/`UPDATE`/`DELETE ... RETURNING`) wewnątrz WITH.
+    /// CTE modyfikujący (`INSERT`/`UPDATE`/`DELETE`/`MERGE ... RETURNING`) wewnątrz WITH.
     fn dml_in_with(&mut self) -> Result<(Statement, usize)> {
         self.depth += SUBQUERY_HEIGHT;
         self.check_height(self.depth)?;
         let outer = std::mem::take(&mut self.tallest);
-        let stmt = match self.peek().clone() {
-            Tok::Word(w) if w == "insert" => self.insert().map(Statement::Insert)?,
-            Tok::Word(w) if w == "update" => self.update().map(Statement::Update)?,
-            Tok::Word(w) if w == "delete" => self.delete()?,
-            _ => return Err(self.unexpected()),
-        };
+        let stmt = self.data_change()?;
         self.expect_op(")")?;
         let height = self.check_height(self.tallest + SUBQUERY_HEIGHT)?;
         self.tallest = outer.max(height);

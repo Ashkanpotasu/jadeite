@@ -69,6 +69,12 @@ fn statement<P: PageRead>(p: &mut P, env: Env, stmt: &Statement) -> Result<Vec<C
             change(p, env, table, view::Op::Delete, using.as_ref(), &[], filter.as_ref(), returning)
         }
         Statement::Merge(m) => merge(p, env, m),
+        Statement::With { list, body } => {
+            let scope = Ctes::new(None, list)?;
+            let env = Env { ctes: Some(&scope), ..env };
+            with_list(p, env, &scope, list)?;
+            statement(p, env, body)
+        }
         _ => Ok(Vec::new()), // pozostałe instrukcje nie mają wyrażeń, w których parametr dostałby typ
     }
 }
@@ -78,20 +84,25 @@ fn select<P: PageRead>(p: &mut P, env: Env, s: &Select) -> Result<Vec<ColumnInfo
         let (session, _points) = Session::new(p, &env.shared.objects, env.private, true).with_points();
         return Ok(plan::select(env.context(&session), s, &[])?.1);
     }
-    // jak `select_with_dml_ctes`: każde zapytanie widzi poprzednie
     let scope = Ctes::new(None, s)?;
     let env = Env { ctes: Some(&scope), ..env };
+    with_list(p, env, &scope, s)?;
+    let (session, _points) = Session::new(p, &env.shared.objects, env.private, true).with_points();
+    Ok(plan::body(Context { level: 1, ..env.context(&session) }, s, &[])?.1)
+}
+
+/// Lista WITH, jak w `with_changes`: każde zapytanie widzi poprzednie.
+fn with_list<P: PageRead>(p: &mut P, env: Env, scope: &Ctes, s: &Select) -> Result<()> {
     for c in &s.with {
         match &c.dml {
             Some(dml) => {
                 let columns = statement(p, env, dml)?;
                 scope.rows(c, (!columns.is_empty()).then(|| (columns, Vec::new())))?;
             }
-            None => scope.query(env.context(&Session::new(p, &env.shared.objects, env.private, true)), false, c)?,
+            None => scope.query(env.context(&Session::new(p, &env.shared.objects, env.private, true)), s.recursive, c)?,
         }
     }
-    let (session, _points) = Session::new(p, &env.shared.objects, env.private, true).with_points();
-    Ok(plan::body(Context { level: 1, ..env.context(&session) }, s, &[])?.1)
+    Ok(())
 }
 
 /// Wiersz wartości INSERT: każda przyjmuje typ swojej kolumny.

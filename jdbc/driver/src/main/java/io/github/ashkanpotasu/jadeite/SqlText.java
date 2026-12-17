@@ -43,23 +43,27 @@ final class SqlText {
         return new Translated(out.toString(), n);
     }
 
-    /** Słowa (małymi literami) poza napisami i komentarzami – do rozpoznania rodzaju instrukcji. */
+    /** Słowa (małymi literami) poza napisami, komentarzami i nawiasami – do rozpoznania rodzaju instrukcji. */
     static List<String> words(String sql) {
         List<String> words = new ArrayList<>();
-        int i = 0, len = sql.length();
+        int i = 0, len = sql.length(), depth = 0;
         while (i < len) {
             int end = skip(sql, i);
             if (end > i) {
                 i = end;
                 continue;
             }
-            if (Character.isLetter(sql.charAt(i)) || sql.charAt(i) == '_') {
+            char c = sql.charAt(i);
+            if (Character.isLetter(c) || c == '_') {
                 int start = i;
                 while (i < len && (Character.isLetterOrDigit(sql.charAt(i)) || sql.charAt(i) == '_' || sql.charAt(i) == '$')) {
                     i++;
                 }
-                words.add(sql.substring(start, i).toLowerCase(Locale.ROOT));
+                if (depth == 0) {
+                    words.add(sql.substring(start, i).toLowerCase(Locale.ROOT));
+                }
             } else {
+                depth += c == '(' ? 1 : c == ')' ? -1 : 0;
                 i++;
             }
         }

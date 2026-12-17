@@ -80,11 +80,26 @@ class JadeiteStatement implements Statement {
     /** Dopisuje {@code RETURNING} do INSERT/UPDATE/DELETE, które go jeszcze nie mają (jak sterownik PostgreSQL). */
     static String withReturning(String sql, String[] columns) {
         List<String> words = SqlText.words(sql);
-        if (words.isEmpty() || !RETURNABLE.contains(words.get(0)) || words.contains("returning")) {
+        if (!changesData(words) || words.contains("returning")) {
             return sql;
         }
         // przed końcowymi komentarzami i średnikami (za `-- ...` RETURNING trafiłby do komentarza)
         return sql.substring(0, SqlText.codeEnd(sql)) + " RETURNING " + (columns.length == 0 ? "*" : String.join(", ", columns));
+    }
+
+    /** INSERT, UPDATE albo DELETE, także za listą {@code WITH} (jej zapytania stoją w nawiasach). */
+    private static boolean changesData(List<String> words) {
+        if (words.isEmpty() || !words.get(0).equals("with")) {
+            return !words.isEmpty() && RETURNABLE.contains(words.get(0));
+        }
+        for (int i = 1; i < words.size(); i++) {
+            String word = words.get(i);
+            boolean name = i + 1 < words.size() && words.get(i + 1).equals("as"); // zapytanie nazwane np. "update"
+            if (!name && (RETURNABLE.contains(word) || word.equals("select") || word.equals("values") || word.equals("merge"))) {
+                return RETURNABLE.contains(word);
+            }
+        }
+        return false;
     }
 
     void closeResults() throws SQLException {

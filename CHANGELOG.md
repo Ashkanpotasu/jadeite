@@ -8,7 +8,21 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ## [0.7.0] – unreleased
 
-Nothing yet.
+### Added
+
+- **`WITH` before `INSERT`, `UPDATE`, `DELETE` and `MERGE`**, for example
+  `WITH old AS (DELETE FROM orders WHERE ... RETURNING *) INSERT INTO archive SELECT * FROM old`. `WITH RECURSIVE` works too.
+  As in PostgreSQL, every part reads the state before the statement, the reported row count is that of the main statement, and
+  a data-modifying CTE that the main statement does not read runs after it.
+- **`MERGE` inside `WITH`**: `WITH m AS (MERGE ... RETURNING merge_action(), ...) ...`. A row that another part of the statement
+  has already changed gives `21000`.
+- `WITH RECURSIVE` lists may contain data-modifying statements that do not refer to themselves.
+- JDBC: generated keys also work for `INSERT`, `UPDATE` and `DELETE` after a `WITH` list.
+
+### Fixed
+
+- Subqueries in `ON CONFLICT DO UPDATE`, in `MERGE` actions and conditions, and in the `WHERE` of a view with `CHECK OPTION` saw
+  rows already changed by the same statement. They now read the state before the statement, as in PostgreSQL.
 
 ## [0.6.0] – finished, not yet published
 

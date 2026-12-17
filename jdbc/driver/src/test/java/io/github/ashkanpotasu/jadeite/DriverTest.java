@@ -503,6 +503,41 @@ class DriverTest {
         }
     }
 
+    /** Zmiana danych za listą WITH: liczba wierszy głównej instrukcji i jej klucze generowane. */
+    @Test
+    void withBeforeDataChange() throws SQLException {
+        try (Connection c = open()) {
+            exec(c, "CREATE TABLE src (id INT PRIMARY KEY, v TEXT)");
+            exec(c, "CREATE TABLE arch (n INT GENERATED ALWAYS AS IDENTITY, v TEXT)");
+            exec(c, "INSERT INTO src VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+            String move = "WITH old AS (DELETE FROM src WHERE id <= ? RETURNING *) INSERT INTO arch (v) SELECT v FROM old ORDER BY id";
+            try (PreparedStatement p = c.prepareStatement(move, Statement.RETURN_GENERATED_KEYS)) {
+                assertNull(c.prepareStatement(move).getMetaData());
+                assertEquals(Types.INTEGER, p.getParameterMetaData().getParameterType(1));
+                p.setInt(1, 2);
+                assertEquals(2, p.executeUpdate());
+                try (ResultSet keys = p.getGeneratedKeys()) {
+                    assertTrue(keys.next());
+                    assertEquals(1, keys.getInt(1));
+                    assertTrue(keys.next());
+                    assertEquals(2, keys.getInt(1));
+                    assertFalse(keys.next());
+                }
+            }
+            try (Statement s = c.createStatement()) {
+                assertEquals(1, s.executeUpdate("WITH x AS (SELECT 1 AS n) UPDATE arch SET v = 'z' FROM x WHERE arch.n = x.n"));
+            }
+            assertEquals("z", one(c, "WITH x AS (SELECT 1 AS n) DELETE FROM arch USING x WHERE arch.n = x.n RETURNING v"));
+            assertEquals("1", one(c, "SELECT count(*) FROM src"));
+            String[] all = {};
+            assertEquals("WITH \"x\" AS (SELECT 1) DELETE FROM t RETURNING *", JadeiteStatement.withReturning("WITH \"x\" AS (SELECT 1) DELETE FROM t", all));
+            for (String same : new String[] {"WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", "WITH update AS (SELECT 1) SELECT 1",
+                    "WITH x AS (SELECT 1) DELETE FROM t RETURNING id"}) {
+                assertEquals(same, JadeiteStatement.withReturning(same, all));
+            }
+        }
+    }
+
     @Test
     void naturalJoin() throws SQLException {
         try (Connection c = open()) {

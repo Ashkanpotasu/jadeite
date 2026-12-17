@@ -253,7 +253,11 @@ impl Prepared {
 
     /// Czy instrukcja zwraca wiersze (SELECT albo zmiana z RETURNING).
     pub fn returns_rows(&self) -> bool {
-        match &self.0.stmt {
+        let stmt = match &self.0.stmt {
+            ast::Statement::With { body, .. } => body,
+            s => s,
+        };
+        match stmt {
             ast::Statement::Select(_) | ast::Statement::Explain(_) | ast::Statement::Show { .. } => true,
             ast::Statement::Insert(i) => !i.returning.is_empty(),
             ast::Statement::Update(u) => !u.returning.is_empty(),

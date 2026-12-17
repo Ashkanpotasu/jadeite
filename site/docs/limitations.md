@@ -6,8 +6,8 @@ supported); Jadeite never silently does something different.
 ## SQL
 
 - **Not yet supported:**
-    - `MERGE` inside `WITH`, and `WITH ... INSERT/UPDATE/DELETE` as the main (non-`SELECT`) statement.
-      Data-modifying `INSERT`/`UPDATE`/`DELETE` CTEs with a main `SELECT` work (0.6.0).
+    - `EXPLAIN` for data-modifying statements.
+    - In `WITH RECURSIVE`, a query that refers to one listed after it.
     - `DEFERRABLE` foreign keys.
     - A `LATERAL` subquery referring to an outer query beyond the tables to its left (clear `0A000`).
 - **Functions:** the regex operators `~`, `~*`, `!~`, `!~*`, the `regexp_*` functions, `substring(x FROM pattern)`,

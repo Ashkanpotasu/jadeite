@@ -74,6 +74,8 @@ fn types_come_from_the_context() {
           WHEN NOT MATCHED AND q = $4 THEN INSERT (id, d) VALUES (src.id, $5)",
             "smallint, integer, numeric(10,2), smallint, date"),
         ("WITH x AS (INSERT INTO t (id, a) VALUES ($1, $2) RETURNING a AS b) SELECT * FROM x WHERE b = $3", "bigint, integer, integer"),
+        ("WITH x AS (DELETE FROM t WHERE id = $1 RETURNING a) INSERT INTO src (id, q) SELECT a, $2 FROM x WHERE a > $3", "bigint, smallint, integer"),
+        ("WITH RECURSIVE x(i) AS (SELECT $1::int UNION ALL SELECT i + 1 FROM x WHERE i < $2) UPDATE t SET s = $3 FROM x WHERE id = i", "integer, integer, character varying(20)"),
         ("TRUNCATE t", ""),
         // błędy jak przy wykonaniu
         ("SELECT * FROM missing WHERE id = $1", "42P01 relation \"missing\" does not exist"),

@@ -7586,6 +7586,96 @@ fn several_changes_in_one_with_touch_a_row_once() {
     check(&db, &[("SELECT a FROM log", "9")]);
 }
 
+/// `WITH ... INSERT | UPDATE | DELETE | MERGE` jako główna instrukcja i MERGE na liście WITH.
+#[test]
+fn with_before_a_data_change() {
+    let db = TempDb::with(&[
+        "CREATE TABLE t (id int PRIMARY KEY, a int)",
+        "CREATE INDEX t_a ON t (a)",
+        "CREATE TABLE arch (id int PRIMARY KEY, a int)",
+        "CREATE SEQUENCE s",
+        "INSERT INTO t SELECT g, g * 10 FROM generate_series(1, 9) g",
+    ]);
+    let count = |sql: &str| {
+        let n = db.execute(sql, &[]);
+        db.check_integrity().unwrap();
+        n.map_or_else(|e| e.sqlstate().to_string(), |n| n.to_string())
+    };
+    assert_eq!(count("WITH old AS (DELETE FROM t WHERE id <= 2 RETURNING *) INSERT INTO arch SELECT * FROM old"), "2");
+    assert_eq!(count("WITH k(n) AS (VALUES (3), (4)) UPDATE t SET a = n FROM k WHERE id = n"), "2");
+    assert_eq!(count("WITH k AS (SELECT max(id) m FROM t) DELETE FROM t WHERE id = (SELECT m FROM k)"), "1");
+    assert_eq!(count("WITH x(id, a) AS (VALUES (2, 5), (3, 6)) MERGE INTO arch USING x ON arch.id = x.id WHEN MATCHED THEN UPDATE SET a = x.a \
+        WHEN NOT MATCHED THEN INSERT VALUES (x.id, x.a)"), "2");
+    check(&db, &[
+        ("SELECT * FROM arch ORDER BY id", "1|10; 2|5; 3|6"),
+        ("SELECT * FROM t ORDER BY id", "3|3; 4|4; 5|50; 6|60; 7|70; 8|80"),
+        ("WITH RECURSIVE r(n) AS (SELECT 20 UNION ALL SELECT n + 1 FROM r WHERE n < 22) INSERT INTO t SELECT n, nextval('s') FROM r RETURNING *", "20|1; 21|2; 22|3"),
+        ("SELECT nextval('s')", "4"),
+        ("WITH RECURSIVE r(n) AS (SELECT 20 UNION ALL SELECT n + 1 FROM r WHERE n < 22), d AS (DELETE FROM t WHERE id IN (SELECT n FROM r) RETURNING id) \
+          SELECT id FROM d ORDER BY id", "20; 21; 22"),
+        // główna instrukcja czyta stan sprzed zmian z listy
+        ("WITH d AS (DELETE FROM t WHERE id = 3 RETURNING id) UPDATE arch SET a = (SELECT count(*) FROM t) FROM d WHERE arch.id = d.id RETURNING arch.*", "3|6"),
+        // WITH na zmianę tej samej tabeli; nazwa z WITH nie zasłania celu
+        ("WITH t AS (SELECT 4 AS id) UPDATE t SET a = 44 WHERE id = (SELECT id FROM t) RETURNING *", "4|44"),
+        // MERGE na liście
+        ("WITH m AS (MERGE INTO t USING (VALUES (5), (30)) v(n) ON id = n WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (n, 1) RETURNING merge_action() what, id) \
+          INSERT INTO arch SELECT id, length(what) FROM m RETURNING *", "5|6; 30|6"),
+        ("SELECT * FROM t ORDER BY id", "4|44; 6|60; 7|70; 8|80; 30|1"),
+    ]);
+    // wiersz zmienia tylko jedna część; to, czego główna instrukcja nie czyta, wykonuje się po niej (jak w PostgreSQL)
+    assert_eq!(count("WITH x AS (UPDATE t SET a = 1 WHERE id = 6) UPDATE t SET a = 2 WHERE id = 6"), "1");
+    assert_eq!(count("WITH x AS (UPDATE t SET a = 1 WHERE id = 7 RETURNING id) UPDATE t SET a = 2 WHERE id IN (SELECT id FROM x)"), "0");
+    check(&db, &[("SELECT * FROM t WHERE id IN (6, 7) ORDER BY id", "6|2; 7|1")]);
+    assert_eq!(count("WITH x AS (DELETE FROM t WHERE id = 6) INSERT INTO t VALUES (6, 0)"), "23505");
+    assert_eq!(count("WITH x AS (DELETE FROM t WHERE id = 6 RETURNING id), y AS (SELECT id FROM x) INSERT INTO t SELECT id, 0 FROM y"), "1");
+    for sql in [
+        "WITH x AS (UPDATE t SET a = 1 WHERE id = 6 RETURNING *) MERGE INTO t USING x ON t.id = x.id WHEN MATCHED THEN DELETE",
+        "WITH x AS (UPDATE t SET a = 1 WHERE id = 6 RETURNING *) MERGE INTO t USING x ON t.id = 0 WHEN NOT MATCHED BY SOURCE THEN UPDATE SET a = 0",
+        "WITH x AS (MERGE INTO t USING arch ON t.id = arch.id + 5 WHEN MATCHED THEN UPDATE SET a = 0 RETURNING t.id) INSERT INTO t SELECT id, 1 FROM x ON CONFLICT (id) DO UPDATE SET a = 9",
+    ] {
+        assert_eq!(count(sql), "21000", "{sql}");
+    }
+    // MERGE pozwala ominąć wiersz zmieniony wcześniej
+    assert_eq!(count("WITH x AS (UPDATE t SET a = 1 WHERE id = 6 RETURNING *) MERGE INTO t USING x ON t.id = x.id WHEN MATCHED THEN DO NOTHING"), "0");
+    for (sql, want) in [
+        ("WITH RECURSIVE x AS (DELETE FROM t WHERE id IN (SELECT id FROM x) RETURNING id) INSERT INTO arch SELECT id, 1 FROM x", "42P19"),
+        ("WITH x AS (DELETE FROM t) INSERT INTO arch SELECT * FROM x", "0A000"),
+        ("WITH x AS (SELECT 1), x AS (SELECT 2) DELETE FROM t", "42712"),
+        ("WITH x AS (SELECT nope FROM t) DELETE FROM t", "42703"),
+        ("EXPLAIN WITH x AS (SELECT 1) DELETE FROM t", "0A000"),
+        ("CREATE VIEW w AS WITH x AS (SELECT 1) DELETE FROM t", "0A000"),
+        ("WITH x AS (SELECT 1) TRUNCATE t", "42601"),
+        ("WITH x AS (SELECT 1) INSERT INTO nowhere SELECT * FROM x", "42P01"),
+    ] {
+        assert_eq!(count(sql), want, "{sql}");
+    }
+    let info = db.describe("WITH x AS (SELECT 1) DELETE FROM t RETURNING *").unwrap();
+    assert!(info.returns_rows && info.writes);
+    assert!(!db.describe("WITH x AS (DELETE FROM t RETURNING *) INSERT INTO arch SELECT * FROM x").unwrap().returns_rows);
+    assert_eq!(db.read().query("WITH x AS (SELECT 1) DELETE FROM t", &[]).err().unwrap().sqlstate(), "25006");
+}
+
+/// Podzapytania liczone już w trakcie zapisów (`ON CONFLICT DO UPDATE`, MERGE, warunek widoku) widzą stan sprzed instrukcji.
+#[test]
+fn late_subqueries_see_the_state_before_the_statement() {
+    let db = TempDb::with(&[
+        "CREATE TABLE t (id int PRIMARY KEY, v int)",
+        "CREATE TABLE u (id int)",
+        "CREATE VIEW empty AS SELECT id FROM u WHERE (SELECT count(*) FROM u) < 2 WITH CHECK OPTION",
+        "INSERT INTO t VALUES (1, 0), (2, 0)",
+    ]);
+    check(&db, &[
+        ("INSERT INTO t VALUES (10, 0), (1, 5) ON CONFLICT (id) DO UPDATE SET v = (SELECT count(*) FROM t) RETURNING *", "10|0; 1|2"),
+        ("WITH c AS (SELECT count(*) n FROM t) INSERT INTO t VALUES (11, 0), (1, 5) ON CONFLICT (id) DO UPDATE SET v = (SELECT n FROM c) RETURNING *", "11|0; 1|3"),
+        ("MERGE INTO t USING (VALUES (1), (2), (20)) s(id) ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = (SELECT sum(x.v) FROM t x WHERE x.id <= t.id) + 100 \
+          WHEN NOT MATCHED THEN INSERT VALUES (s.id, (SELECT count(*) FROM t)) RETURNING t.*", "1|103; 2|103; 20|4"),
+        ("INSERT INTO empty VALUES (1), (2), (3) RETURNING id", "1; 2; 3"),
+    ]);
+    db.execute("DELETE FROM u WHERE id > 1", &[]).unwrap();
+    check(&db, &[("UPDATE empty SET id = id + 1 RETURNING id", "2")]);
+    db.check_integrity().unwrap();
+}
+
 /// Kolejność kolumn `*`: w `NATURAL JOIN` jak pokazuje je lewa strona, w `MERGE ... RETURNING` najpierw źródło.
 #[test]
 fn star_order_of_natural_join_and_merge() {

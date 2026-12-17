@@ -190,6 +190,7 @@ mod tests {
             "UPDATE t SET a = a + 1000, s = s || 'y', j = '{\"z\": [1, 2]}' WHERE id % 3 = 0",
             "INSERT INTO t VALUES (1, 5000, 'up', NULL), (900, 900, 'in', NULL) ON CONFLICT (id) DO UPDATE SET s = EXCLUDED.s",
             "MERGE INTO t USING (SELECT * FROM c) x ON t.id = x.id WHEN MATCHED THEN UPDATE SET s = 'merged' WHEN NOT MATCHED THEN INSERT (id) VALUES (x.id + 2000)",
+            "WITH d AS (DELETE FROM t WHERE id % 50 = 1 RETURNING *), u AS (UPDATE t SET a = a + 5000 WHERE id % 50 = 2) INSERT INTO t SELECT id + 5000, a + 20000, s FROM d",
             "DELETE FROM t WHERE id % 5 = 0",
             "UPDATE v SET e = e + '[1,1,1]'::vector WHERE id % 4 = 0",
             "DELETE FROM v WHERE id % 6 = 0",
