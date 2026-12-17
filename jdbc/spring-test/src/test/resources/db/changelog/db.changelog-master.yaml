@@ -95,6 +95,8 @@ databaseChangeLog:
               - column: { name: code, type: CHAR(1), constraints: { nullable: false } }
               - column: { name: description, type: CLOB }
               - column: { name: poster, type: BLOB }
+              - column: { name: recording, type: BLOB }
+              - column: { name: transcript, type: CLOB }
               - column: { name: thumbnail, type: BLOB }
               - column: { name: city, type: VARCHAR(255) }
               - column: { name: street, type: VARCHAR(255) }

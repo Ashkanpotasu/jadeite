@@ -307,6 +307,8 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
             case Timestamp t -> setTimestamp(i, t);
             case byte[] b -> setBytes(i, b);
             case Array a -> setArray(i, a);
+            case Blob b -> setBlob(i, b);
+            case Clob c -> setClob(i, c);
             default -> {
                 Object v = x.getClass().isArray() && !(x instanceof float[]) ? JadeiteArray.fromJavaArray(x, false) : x;
                 new Wire.Writer().value(v); // nieobsługiwany typ – błąd już teraz, nie przy wykonaniu

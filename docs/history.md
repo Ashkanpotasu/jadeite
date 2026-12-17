@@ -555,3 +555,14 @@ porównano wprost z `pg_prepared_statements`. Przy okazji nieużywane `jd_descri
 
 Uzupełnienie: `PreparedStatement.getMetaData()` przed wykonaniem (wcześniej `null`). Wiązanie i tak liczy kolumny wyniku, więc ten sam opis zwraca je razem z typami
 parametrów (protokół 17). Kluczy generowanych (`RETURN_GENERATED_KEYS`) opis nie pokazuje, bo nie są wynikiem instrukcji. Test porównuje opis z kolumnami prawdziwego wyniku.
+
+## 18p: `Blob` i `Clob` w JDBC (17 grudnia 2026)
+
+Jadeite nie ma dużych obiektów (`oid`), a wartości idą do Javy w całości, więc `JadeiteBlob` i `JadeiteClob` to zwykłe kopie w pamięci nad `bytea`
+i tekstem. Działają dalej po przejściu do następnego wiersza i po zamknięciu wyniku, a ich zmiana nie rusza bazy (`locatorsUpdateCopy` = `true`).
+pgjdbc ma `getBlob` tylko dla `oid`; nasze zachowanie na `bytea` jest bliższe H2. Protokół i rdzeń bez zmian.
+
+`getBlob` na kolumnie innej niż `bytea` i `getClob` na `bytea` dają 22003 zamiast cichej zamiany. `getObject(i)` nadal zwraca `byte[]` i `String`.
+Pozycje i długości `Clob` liczą się w znakach `char` Javy (emoji = 2), jak w `String`.
+
+Testy: `LobTest` (lokalnie i po TCP, 3 MB zapisane strumieniem po kawałku) oraz pola `java.sql.Blob`/`Clob` encji w teście Spring Boot.

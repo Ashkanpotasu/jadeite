@@ -15,6 +15,8 @@ CREATE TABLE event (
     description TEXT,
     poster      BYTEA,
     thumbnail   BYTEA,
+    recording   BYTEA,
+    transcript  TEXT,
     city        VARCHAR(255),
     street      VARCHAR(255),
     keywords    VARCHAR(255)[],

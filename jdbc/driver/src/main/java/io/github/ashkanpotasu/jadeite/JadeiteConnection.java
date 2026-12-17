@@ -462,17 +462,20 @@ public final class JadeiteConnection implements Connection {
 
     @Override
     public Clob createClob() throws SQLException {
-        throw unsupported("Clob");
+        checkOpen();
+        return new JadeiteClob("");
     }
 
     @Override
     public Blob createBlob() throws SQLException {
-        throw unsupported("Blob");
+        checkOpen();
+        return new JadeiteBlob(new byte[0]);
     }
 
     @Override
     public NClob createNClob() throws SQLException {
-        throw unsupported("NClob");
+        checkOpen();
+        return new JadeiteClob("");
     }
 
     @Override

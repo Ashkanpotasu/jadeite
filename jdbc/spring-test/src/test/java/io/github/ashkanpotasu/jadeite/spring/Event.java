@@ -14,6 +14,8 @@ import jakarta.persistence.JoinColumn;
 import jakarta.persistence.Lob;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
+import java.sql.Blob;
+import java.sql.Clob;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -56,6 +58,12 @@ public class Event {
     public byte[] poster;
 
     public byte[] thumbnail;
+
+    @Lob
+    public Blob recording;
+
+    @Lob
+    public Clob transcript;
 
     @Embedded
     public Place place;

@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.sql.SQLException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.math.BigDecimal;
@@ -24,6 +25,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import org.hibernate.engine.jdbc.proxy.BlobProxy;
+import org.hibernate.engine.jdbc.proxy.ClobProxy;
 import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -198,6 +201,8 @@ abstract class LibraryScenarios {
         e.poster = new byte[100_000];
         e.poster[99_999] = 7;
         e.thumbnail = new byte[] {1, 2, 3};
+        e.recording = BlobProxy.generateProxy(new byte[] {4, 5, 6});
+        e.transcript = ClobProxy.generateProxy("zażółć gęślą jaźń");
         e.place = new Event.Place("Kraków", "Rynek Główny 1");
         e.labels.addAll(List.of("muzyka", "plener"));
         e.keywords = new String[] {"jazz", "live", null};
@@ -219,6 +224,12 @@ abstract class LibraryScenarios {
             assertEquals(e.description, r.description);
             assertEquals(7, r.poster[99_999]);
             assertEquals(3, r.thumbnail.length);
+            try {
+                assertArrayEquals(new byte[] {4, 5, 6}, r.recording.getBytes(1, 10));
+                assertEquals("zażółć gęślą jaźń", r.transcript.getSubString(1, 100));
+            } catch (SQLException x) {
+                throw new AssertionError(x);
+            }
             assertEquals(e.place, r.place);
             assertEquals(Set.of("muzyka", "plener"), r.labels);
             assertArrayEquals(new String[] {"jazz", "live", null}, r.keywords);

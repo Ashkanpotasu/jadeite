@@ -1195,7 +1195,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public boolean locatorsUpdateCopy() {
-        return false;
+        return true; // Blob i Clob to kopie
     }
 
     @Override

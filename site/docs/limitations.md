@@ -62,8 +62,9 @@ supported); Jadeite never silently does something different.
 
 ## JDBC
 
-- **Not yet supported:** `CallableStatement`, `getBlob` / `getClob` (`getBytes` and
-  `getString` work), scrollable and updatable result sets.
+- **Not yet supported:** `CallableStatement`, scrollable and updatable result sets.
+- **`Blob` and `Clob`** (0.6.0) are in-memory copies of the whole value, not a stream from the file; changes reach the database only through
+  `setBlob` / `setClob`.
 - **`Statement.cancel` and `setQueryTimeout`** (0.6.0) do not interrupt an in-memory sort (the statement stops right after it),
   a backup or a checkpoint.
 - **Settings are per database:** `busyTimeout` and the other settings are taken from the first connection to a

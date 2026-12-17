@@ -641,6 +641,10 @@ final class JadeiteResultSet implements ResultSet {
             out = getBigDecimal(i).toBigInteger();
         } else if (type == byte[].class) {
             out = getBytes(i);
+        } else if (type == Blob.class) {
+            out = getBlob(i);
+        } else if (type == Clob.class || type == NClob.class) {
+            out = getNClob(i);
         } else if (type == UUID.class) {
             out = switch (v) {
                 case UUID u -> u;
@@ -765,17 +769,25 @@ final class JadeiteResultSet implements ResultSet {
 
     @Override
     public Blob getBlob(int i) throws SQLException {
-        throw JadeiteConnection.unsupported("Blob (use getBytes)");
+        return switch (value(i)) {
+            case null -> null;
+            case byte[] b -> new JadeiteBlob(b.clone());
+            default -> throw new SQLDataException("cannot read a value of type " + getMetaData().getColumnTypeName(i) + " as a Blob", "22003");
+        };
     }
 
     @Override
     public Clob getClob(int i) throws SQLException {
-        throw JadeiteConnection.unsupported("Clob (use getString)");
+        return getNClob(i);
     }
 
     @Override
     public NClob getNClob(int i) throws SQLException {
-        throw JadeiteConnection.unsupported("NClob (use getString)");
+        return switch (value(i)) {
+            case null -> null;
+            case byte[] _ -> throw new SQLDataException("cannot read a value of type bytea as a Clob", "22003");
+            case Object v -> new JadeiteClob(Wire.text(v));
+        };
     }
 
     @Override

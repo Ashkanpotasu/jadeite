@@ -86,6 +86,9 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   waits for a writing transaction.
 - **JDBC: `PreparedStatement.getMetaData()`** describes the result columns before the statement is executed (it used to return `null`). It
   is still `null` for statements that return no rows.
+- **JDBC: `Blob` and `Clob`**: `getBlob` on `bytea` columns, `getClob` / `getNClob` on text, `createBlob` / `createClob` / `createNClob`,
+  and `getObject` / `setObject` with these types. They are in-memory copies: changing one does not change the row until it is passed to
+  `setBlob` / `setClob` in an `UPDATE`. `getBlob` on a column other than `bytea`, and `getClob` on `bytea`, give `22003`.
 
 ### Changed
 
