@@ -809,14 +809,20 @@ pub fn load<P: PageRead>(pager: P, name: &str) -> Result<Option<Table>> {
     data.map(|d| decode_table(name, &d)).transpose()
 }
 
+/// Nazwa z klucza wpisu katalogu. W uszkodzonym drzewie klucz może nie mieć nawet prefiksu.
+fn entry_name<'a>(key: &'a [u8], prefix: &[u8]) -> Result<&'a str> {
+    key.strip_prefix(prefix)
+        .and_then(|n| std::str::from_utf8(n).ok())
+        .ok_or_else(|| Error::Corruption("invalid name in the catalog".into()))
+}
+
 /// Wszystkie tabele, w kolejności nazw.
 pub fn load_all(pager: &mut dyn PageRead) -> Result<Vec<Table>> {
     let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(TABLE_PREFIX), Bound::Unbounded);
     it.set_end(prefix_end(TABLE_PREFIX));
     it.map(|entry| {
         let (k, v) = entry?;
-        let name = std::str::from_utf8(&k[TABLE_PREFIX.len()..])
-            .map_err(|_| Error::Corruption("table name is not valid UTF-8".into()))?;
+        let name = entry_name(&k, TABLE_PREFIX)?;
         decode_table(name, &v)
     })
     .collect()
@@ -1236,8 +1242,7 @@ pub fn load_all_views(pager: &mut dyn PageRead) -> Result<Vec<View>> {
     it.set_end(prefix_end(VIEW_PREFIX));
     it.map(|entry| {
         let (k, v) = entry?;
-        let name = std::str::from_utf8(&k[VIEW_PREFIX.len()..])
-            .map_err(|_| Error::Corruption("view name is not valid UTF-8".into()))?;
+        let name = entry_name(&k, VIEW_PREFIX)?;
         decode_view(name, &v)
     })
     .collect()

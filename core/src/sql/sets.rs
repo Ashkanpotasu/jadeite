@@ -236,36 +236,37 @@ pub fn set_query(cx: Context, s: &Select, set: &SetOp, targets: &[DataType]) -> 
 
 /// Analizuje listę WITH, a potem samo zapytanie.
 pub fn with_query(cx: Context, s: &Select, targets: &[DataType]) -> Result<Planned> {
-    let scope = Ctes { parent: cx.ctes, ..Ctes::default() };
-    for (i, c) in s.with.iter().enumerate() {
-        if s.with[..i].iter().any(|o| o.name.text == c.name.text) {
-            return Err(sql_err_at("42712", format!("WITH query name \"{}\" specified more than once", c.name.text), c.name.pos));
-        }
-        if s.recursive {
-            scope.set(&c.name.text, Def::Forbidden("0A000", "a forward reference between WITH queries is not supported yet"));
-        }
-    }
+    let scope = Ctes::new(cx.ctes, s)?;
     for c in &s.with {
-        // CTE modyfikujący: wykonany wcześniej (18c), wiersze z RETURNING jako gotowa tabela.
         if c.dml.is_some() {
-            if c.height > MAX_CHAIN {
-                return Err(sql_err_at("54001", "stack depth limit exceeded: too many WITH queries depend on each other", c.name.pos));
-            }
-            match cx.dml_ctes.and_then(|m| m.get(&c.name.text)) {
-                Some(d) => {
-                    let cols = d.table.columns.iter().map(|col| ColumnInfo { name: col.name.clone(), data_type: col.ty }).collect();
-                    let table = derived(&c.name.text, &c.columns, cols, c.name.pos)?;
-                    scope.set(&c.name.text, Def::Ready { table, kind: NodeKind::Rows(d.rows.clone()), height: c.height });
-                }
-                // bez RETURNING: wykonuje się, ale nie można go referencjonować (jak w PostgreSQL)
-                None => scope.set(&c.name.text, Def::Forbidden("0A000", "does not have a RETURNING clause")),
-            }
-            continue;
+            return Err(sql_err_at("0A000", "a data-modifying WITH query is not supported here", c.name.pos)); // EXPLAIN
         }
+        scope.query(cx, s.recursive, c)?;
+    }
+    super::plan::body(Context { ctes: Some(&scope), level: cx.level + 1, ..cx }, s, targets)
+}
+
+impl<'a> Ctes<'a> {
+    /// Zasięg nazw listy WITH zapytania `s`; zapytania dopisuje się po kolei ([`query`](Ctes::query), [`rows`](Ctes::rows)).
+    pub fn new(parent: Option<&'a Ctes<'a>>, s: &Select) -> Result<Ctes<'a>> {
+        let scope = Ctes { parent, ..Ctes::default() };
+        for (i, c) in s.with.iter().enumerate() {
+            if s.with[..i].iter().any(|o| o.name.text == c.name.text) {
+                return Err(sql_err_at("42712", format!("WITH query name \"{}\" specified more than once", c.name.text), c.name.pos));
+            }
+            if s.recursive {
+                scope.set(&c.name.text, Def::Forbidden("0A000", "a forward reference between WITH queries is not supported yet"));
+            }
+        }
+        Ok(scope)
+    }
+
+    /// Zwykłe zapytanie z listy WITH; widzi te dopisane wcześniej.
+    pub fn query(&self, cx: Context, recursive: bool, c: &With) -> Result<()> {
         let deepest = Cell::new(0);
-        let inner = Context { ctes: Some(&scope), level: cx.level + 1, deepest: Some(&deepest), ..cx };
-        let (plan, columns, recursive) = match s.recursive {
-            true => recursive(inner, &scope, c)?,
+        let inner = Context { ctes: Some(self), level: cx.level + 1, deepest: Some(&deepest), ..cx };
+        let (plan, columns, recursive) = match recursive {
+            true => self::recursive(inner, self, c)?,
             false => {
                 let (plan, columns) = select(inner, &c.select, &[])?;
                 (plan, columns, false)
@@ -282,9 +283,23 @@ pub fn with_query(cx: Context, s: &Select, targets: &[DataType]) -> Result<Plann
             true => NodeKind::Select(plan),
             false => NodeKind::Cte(Arc::new(Cte::new(c.name.text.clone(), plan))),
         };
-        scope.set(&c.name.text, Def::Ready { table, kind, height });
+        self.set(&c.name.text, Def::Ready { table, kind, height });
+        Ok(())
     }
-    super::plan::body(Context { ctes: Some(&scope), level: cx.level + 1, ..cx }, s, targets)
+
+    /// Wykonana zmiana danych z listy WITH (18c): jej wiersze z RETURNING są gotową tabelą. Bez RETURNING (`None`)
+    /// nazwy nie można użyć, jak w PostgreSQL.
+    pub fn rows(&self, c: &With, returned: Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)>) -> Result<()> {
+        let def = match returned {
+            Some((columns, rows)) => {
+                let table = derived(&c.name.text, &c.columns, columns, c.name.pos)?;
+                Def::Ready { table, kind: NodeKind::Rows(Arc::new(rows)), height: c.height }
+            }
+            None => Def::Forbidden("0A000", "does not have a RETURNING clause"),
+        };
+        self.set(&c.name.text, def);
+        Ok(())
+    }
 }
 
 /// Zapytanie z listy WITH RECURSIVE. Trzeci wynik: czy naprawdę odwołuje się do siebie.

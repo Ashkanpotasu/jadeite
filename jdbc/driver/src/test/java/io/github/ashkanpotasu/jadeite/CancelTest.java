@@ -226,6 +226,26 @@ class CancelTest {
         c.abort(Runnable::run); // drugi raz bez skutku
     }
 
+    /** W autocommit zmiana jest zatwierdzona, zanim aplikacja przeczyta jej wynik – „anulowano” byłoby nieprawdą. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void committedChangeCannotBeCancelled(boolean tcp) throws Exception {
+        try (Connection c = open(tcp); Statement s = c.createStatement()) {
+            exec(c, "CREATE TABLE committed (id int PRIMARY KEY)");
+            s.setFetchSize(10);
+            int rows = 0;
+            try (ResultSet rs = s.executeQuery("INSERT INTO committed SELECT g FROM generate_series(1, 1000) g RETURNING id")) {
+                while (rs.next()) {
+                    if (rows++ == 0) {
+                        s.cancel();
+                    }
+                }
+            }
+            assertEquals(1000, rows);
+            assertEquals(1000, count(c, "committed"));
+        }
+    }
+
     @Test
     void cancelWorksAtTheConnectionLimit() throws Exception {
         server.setMaxConnections(1);

@@ -10,7 +10,7 @@ use super::ast::{BinOp, Expr, FrameEdge, FrameMode, Over};
 use super::expr::{Aggregate, Binder, Bound, Subqueries, Ty, Typed, coerce, common_type, output};
 use super::plan::{SortKey, row_count};
 use super::run::{self, Accumulator, Cx, compare_keys};
-use super::types::{DataType, Value, compare};
+use super::types::{DataType, Value, cast, compare};
 use crate::error::{Result, sql_err, sql_err_at, no_match};
 use crate::interrupt;
 
@@ -221,31 +221,13 @@ impl Binder<'_> {
         let counts = Binder { reusable: self.reusable, ..Binder::plain(self.params, self.now, None) };
         let offset = |n: &Expr| -> Result<Bound> {
             if f.mode == FrameMode::Range {
-                // przesunięcie jest wartością dopasowaną do typu kolumny ORDER BY (numeric/interval/data)
-                let (b, bt) = counts.bind(n).map_err(|err| match err {
+                let offset = counts.bind(n).map_err(|err| match err {
                     crate::error::Error::Sql(s) if s.code == "42703" => {
                         sql_err("42P10", "argument of RANGE offset must not contain variables")
                     }
                     err => err,
                 })?;
-                let interval = DataType::Interval(super::interval::IntervalFields::All, None);
-                let target = match order_ty {
-                    Some(DataType::Date) => DataType::BigInt,
-                    Some(DataType::Timestamp(_) | DataType::Timestamptz(_) | DataType::Time(_)) | Some(DataType::Interval(..)) => interval,
-                    _ => DataType::Numeric(None),
-                };
-                let (e, t) = if matches!(bt, Ty::Unknown) { output(coerce((b, bt), target)?)? } else { output((b, bt))? };
-                let ok = match order_ty {
-                    Some(DataType::Date) => matches!(t, DataType::SmallInt | DataType::Integer | DataType::BigInt),
-                    Some(DataType::Timestamp(_) | DataType::Timestamptz(_) | DataType::Time(_)) | Some(DataType::Interval(..)) => {
-                        matches!(t, DataType::Interval(..))
-                    }
-                    _ => t.is_number(),
-                };
-                if !ok {
-                    return Err(sql_err("42804", format!("RANGE offset must be numeric or interval, not type {}", t.base_name())));
-                }
-                Ok(e)
+                range_offset(order_ty.expect("exactly one ORDER BY column"), offset)
             } else {
                 row_count(&counts, Some(n), "ROWS")?.ok_or_else(|| null_offset("frame"))
             }
@@ -267,41 +249,102 @@ fn null_offset(which: &str) -> crate::error::Error {
     sql_err("22004", format!("{which} offset must not be null"))
 }
 
-/// Wartość przesunięta o przesunięcie RANGE (`v + off` albo `v - off`); typ jak kolumna ORDER BY.
-fn shift_value(v: &Value, off: &Value, add: bool) -> Result<Value> {
-    let ok = match (v, off) {
-        (Value::Interval(_), Value::Interval(_)) => true,
-        (Value::Date(_), o) => o.as_i64().is_some(),
-        (Value::Timestamp(_) | Value::Timestamptz(_) | Value::Time(_), Value::Interval(_)) => true,
-        (Value::Numeric(_) | Value::Integer(_) | Value::BigInt(_) | Value::SmallInt(_) | Value::Double(_) | Value::Real(_), o) => {
-            !matches!(o, Value::Interval(_)) && o.as_numeric().is_some()
+/// Przesunięcie ramki RANGE dla kolumny ORDER BY typu `column`: te same pary typów co funkcje `in_range` w PostgreSQL.
+/// Liczby zostają w swoim typie, zamienia je dopiero [`Limit::new`].
+fn range_offset(column: DataType, (offset, ty): Typed) -> Result<Bound> {
+    let message = "RANGE with offset PRECEDING/FOLLOWING is not supported for column type";
+    let target = match column {
+        DataType::SmallInt | DataType::Integer | DataType::BigInt => column,
+        DataType::Real | DataType::Double => DataType::Double,
+        DataType::Numeric(_) => DataType::Numeric(None),
+        DataType::Date | DataType::Time(_) | DataType::Timestamp(_) | DataType::Timestamptz(_) | DataType::Interval(..) => {
+            DataType::Interval(super::interval::IntervalFields::All, None)
         }
-        _ => false,
+        t => {
+            let name = if t.is_string() && !matches!(t, DataType::Char(_)) { "text" } else { t.base_name() };
+            return Err(sql_err("0A000", format!("{message} {name}")));
+        }
     };
-    if !ok {
-        return Err(sql_err("42804", "RANGE with offset PRECEDING/FOLLOWING is not supported for this ORDER BY column type"));
+    let (e, t) = output(coerce((offset, ty), target)?)?;
+    let fits = match target {
+        DataType::Double => t.is_number(),
+        DataType::Numeric(_) => t.is_int() || matches!(t, DataType::Numeric(_)),
+        DataType::Interval(..) => matches!(t, DataType::Interval(..)),
+        _ => t.is_int(),
+    };
+    if !fits {
+        let msg = format!("{message} {} and offset type {}", column.base_name(), t.base_name());
+        return Err(sql_err("0A000", msg).with_hint("Cast the offset value to an appropriate type."));
     }
-    let t = match v {
-        Value::Timestamptz(_) => DataType::Timestamptz(6),
-        Value::Timestamp(_) => DataType::Timestamp(6),
-        Value::Time(_) => DataType::Time(6),
-        Value::Date(_) => DataType::Date,
-        _ => DataType::Numeric(None),
-    };
-    super::expr::exact_math(if add { BinOp::Add } else { BinOp::Sub }, t, v, off)
+    Ok(e)
 }
 
-/// Pierwszy wiersz (względem początku partycji) spełniający warunek granicy RANGE.
-/// Wartości nie-NULL są posortowane rosnąco (desc=false) albo malejąco (desc=true).
-fn range_search(vals: &[Value], nn_start: usize, nn_end: usize, bound: &Value, desc: bool, is_from: bool) -> usize {
-    let slice = &vals[nn_start..nn_end];
-    let rel = match (desc, is_from) {
-        (false, true) => slice.partition_point(|x| compare(x, bound) == Ordering::Less),
-        (false, false) => slice.partition_point(|x| compare(x, bound) != Ordering::Greater),
-        (true, true) => slice.partition_point(|x| compare(x, bound) == Ordering::Greater),
-        (true, false) => slice.partition_point(|x| compare(x, bound) != Ordering::Less),
-    };
-    nn_start + rel
+/// Wartość ORDER BY w postaci, w której liczy się granice RANGE.
+enum Limit {
+    /// Liczby całkowite i `time` (mikrosekundy): w i128 suma nigdy się nie przepełnia ani nie zawija o północy.
+    Int(i128),
+    Float(f64),
+    /// `numeric`, interwały i chwile (`date` jako `timestamp`).
+    Value(Value),
+}
+
+impl Limit {
+    fn new(v: &Value) -> Result<Limit> {
+        Ok(match v {
+            Value::Time(us) => Limit::Int((*us).into()),
+            Value::Real(_) | Value::Double(_) => Limit::Float(v.as_f64().unwrap_or(f64::NAN)),
+            Value::Date(_) => Limit::Value(cast(v.clone(), DataType::Timestamp(6), false)?),
+            _ => match v.as_i64() {
+                Some(n) => Limit::Int(n.into()),
+                None => Limit::Value(v.clone()),
+            },
+        })
+    }
+
+    /// Wartość przesunięta o `offset`. Granicę spełniają wartości nie większe (`less`) albo nie mniejsze od niej.
+    fn shift(&self, offset: &Value, add: bool, less: bool) -> Result<Limit> {
+        Ok(match self {
+            Limit::Int(n) => {
+                let by = match offset {
+                    Value::Interval(i) => i.micros(), // `time` pomija miesiące i dni
+                    o => o.as_i64().unwrap_or_default(),
+                };
+                Limit::Int(if add { n + i128::from(by) } else { n - i128::from(by) })
+            }
+            Limit::Float(x) => {
+                let by = offset.as_f64().unwrap_or(f64::NAN);
+                // `-Infinity + Infinity`: w zasięgu jest wszystko, jak w PostgreSQL (NaN jest największe)
+                Limit::Float(match if add { x + by } else { x - by } {
+                    _ if by.is_infinite() && x.is_infinite() && (*x > 0.0) != add => if less { f64::INFINITY } else { f64::NEG_INFINITY },
+                    sum => sum,
+                })
+            }
+            Limit::Value(v) => {
+                let t = match v {
+                    Value::Timestamptz(_) => DataType::Timestamptz(6),
+                    Value::Timestamp(_) => DataType::Timestamp(6),
+                    _ => DataType::Numeric(None),
+                };
+                Limit::Value(super::expr::exact_math(if add { BinOp::Add } else { BinOp::Sub }, t, v, offset)?)
+            }
+        })
+    }
+
+    fn cmp(&self, other: &Limit) -> Ordering {
+        match (self, other) {
+            (Limit::Int(a), Limit::Int(b)) => a.cmp(b),
+            (Limit::Float(a), Limit::Float(b)) => compare(&Value::Double(*a), &Value::Double(*b)),
+            (Limit::Value(a), Limit::Value(b)) => compare(a, b),
+            _ => unreachable!("one column has one type"),
+        }
+    }
+}
+
+/// Pierwszy wiersz, od którego zaczyna się (`is_from`) albo przed którym kończy się ramka RANGE z granicą `bound`.
+/// Wartości są posortowane rosnąco (desc=false) albo malejąco (desc=true).
+fn range_search(vals: &[Limit], bound: &Limit, desc: bool, is_from: bool) -> usize {
+    let order = |x: &Limit| if desc { bound.cmp(x) } else { x.cmp(bound) };
+    vals.partition_point(|x| if is_from { order(x) == Ordering::Less } else { order(x) != Ordering::Greater })
 }
 
 // ---------------------------------------------------------------- wykonanie
@@ -470,19 +513,21 @@ impl Partition<'_, '_> {
     }
 
     /// Przesunięcie wartościowe (RANGE): nieujemna liczba albo interwał.
-    fn value_offset(&self, e: &Edge, which: &str) -> Result<Option<Value>> {
+    fn value_offset(&self, e: &Edge, which: &str, time: bool) -> Result<Option<Value>> {
         match e {
             Edge::Before(b) | Edge::After(b) => {
                 let v = super::expr::eval(b, &[], Some(self.cx))?.into_owned();
                 if v.is_null() {
                     return Err(null_offset(which));
                 }
-                let neg = match &v {
+                let wrong = match &v {
+                    Value::Interval(i) if time => i.micros() < 0,
                     Value::Interval(i) => i.span() < 0,
+                    Value::Real(_) | Value::Double(_) => v.as_f64().is_some_and(|x| x < 0.0 || x.is_nan()),
                     _ => v.as_numeric().is_some_and(|n| n.is_negative()),
                 };
-                if neg {
-                    return Err(sql_err("22013", format!("{which} offset must not be negative")));
+                if wrong {
+                    return Err(sql_err("22013", "invalid preceding or following size in window function"));
                 }
                 Ok(Some(v))
             }
@@ -510,10 +555,12 @@ impl Partition<'_, '_> {
         let key = &self.sort[self.partition];
         let desc = key.desc;
         let vals: Vec<Value> = (0..len).map(|j| self.eval(&key.expr, j)).collect::<Result<_>>()?;
-        let so = self.value_offset(&w.frame.start, "frame starting")?;
-        let eo = self.value_offset(&w.frame.end, "frame ending")?;
+        let time = vals.iter().any(|v| matches!(v, Value::Time(_)));
+        let so = self.value_offset(&w.frame.start, "frame starting", time)?;
+        let eo = self.value_offset(&w.frame.end, "frame ending", time)?;
         let nn_start = vals.iter().position(|v| !v.is_null()).unwrap_or(len);
         let nn_end = vals.iter().rposition(|v| !v.is_null()).map_or(nn_start, |p| p + 1);
+        let limits = vals[nn_start..nn_end].iter().map(Limit::new).collect::<Result<Vec<_>>>()?;
         let mut ranges = Vec::with_capacity(len);
         for i in 0..len {
             interrupt::check()?;
@@ -531,8 +578,8 @@ impl Partition<'_, '_> {
                         } else {
                             let off = off.as_ref().ok_or_else(|| sql_err("XX000", "missing RANGE offset"))?;
                             let add = (at == At::After) != desc;
-                            let b = shift_value(v, off, add)?;
-                            range_search(&vals, nn_start, nn_end, &b, desc, is_from)
+                            let bound = limits[i - nn_start].shift(off, add, is_from == desc)?;
+                            nn_start + range_search(&limits, &bound, desc, is_from)
                         }
                     }
                 })

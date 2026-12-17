@@ -21,6 +21,7 @@ use super::foreign::Effects;
 use super::parser::{Parsed, PlanKey, SharedChange, SharedPlan};
 use super::plan::{self, Context, bind_items};
 use super::run::{Cx, Query, project};
+use super::sets::Ctes;
 use super::types::{DataType, Value};
 use super::view;
 use super::zone::{self, RowsZone, SessionZone};
@@ -111,6 +112,12 @@ impl<'a> Rows<'a> {
         &self.columns
     }
 
+    /// Wiersze są już policzone, a instrukcja skończona.
+    #[doc(hidden)]
+    pub fn is_ready(&self) -> bool {
+        matches!(self.state, State::Ready(_))
+    }
+
     /// Liczy wszystkie wiersze od razu i uwalnia źródło danych.
     pub(crate) fn into_ready<'b>(self) -> Result<Rows<'b>> {
         let (columns, zone) = (self.columns.clone(), self.zone.clone());
@@ -150,11 +157,18 @@ pub(crate) struct Env<'a> {
     pub private: bool,
     /// Ustawienia sesji (`SET`) obowiązujące w tej instrukcji.
     pub settings: &'a super::settings::Settings,
+    /// Nazwy z WITH widoczne dla zmiany danych, która sama stoi w WITH.
+    pub ctes: Option<&'a Ctes<'a>>,
 }
 
 impl Env<'_> {
     pub(super) fn context<'b>(&'b self, session: &'b (dyn Lookup + 'b)) -> Context<'b> {
-        Context { session, params: self.params, reusable: false, now: self.now, outer: None, ctes: None, level: 0, deepest: None, dml_ctes: None }
+        Context { session, params: self.params, reusable: false, now: self.now, outer: None, ctes: self.ctes, level: 0, deepest: None }
+    }
+
+    /// Wiązanie wyrażeń zmiany danych (bez kolumn tabeli).
+    fn binder<'b>(&'b self, session: &'b (dyn Lookup + 'b)) -> Binder<'b> {
+        Binder { ctes: self.ctes, ..Binder::plain(self.params, self.now, Some(session)) }
     }
 
     /// Tabela albo widok zmieniany instrukcją INSERT, UPDATE lub DELETE.
@@ -414,9 +428,17 @@ pub(crate) fn select<'a>(mut source: Source<'a>, env: Env, p: &Parsed, s: &Selec
 /// tabelami (`NodeKind::Rows`). CTE bez RETURNING wykonuje się, ale nie można go referencjonować.
 fn select_with_dml_ctes(w: &mut WriteView, env: Env, s: &Select) -> Result<Outcome> {
     let mut snap = w.read_snapshot()?;
-    let mut dml_ctes = plan::DmlCtes::default();
+    let scope = Ctes::new(None, s)?;
+    let env = Env { ctes: Some(&scope), ..env };
+    let mut sequences = Vec::new();
     for c in &s.with {
-        let Some(dml) = &c.dml else { continue };
+        let Some(dml) = &c.dml else {
+            // liczone dopiero, gdy ktoś z niego przeczyta – zawsze ze snapshotu
+            let session = Session::new(&mut snap, &env.shared.objects, env.private, true);
+            scope.query(env.context(&session), false, c)?;
+            sequences.extend(session.into_used());
+            continue;
+        };
         let mut read = Some(&mut snap as &mut dyn PageRead);
         let outcome = match dml.as_ref() {
             Statement::Insert(i) => insert(w, env, i, &mut read)?,
@@ -426,20 +448,21 @@ fn select_with_dml_ctes(w: &mut WriteView, env: Env, s: &Select) -> Result<Outco
             }
             _ => return Err(sql_err("0A000", "unsupported data-modifying statement in WITH")),
         };
-        if let Some(rows) = outcome.rows {
-            let columns = rows.columns().to_vec();
-            let collected: Vec<Vec<Value>> = rows.collect::<Result<Vec<Row>>>()?.into_iter().map(Row::into_values).collect();
-            let table = super::sets::derived(&c.name.text, &c.columns, columns, c.name.pos)?;
-            dml_ctes.insert(c.name.text.clone(), plan::DmlCte { table, rows: Arc::new(collected) });
-        }
+        let returned = match outcome.rows {
+            Some(rows) => {
+                let columns = rows.columns().to_vec();
+                Some((columns, rows.map(|r| r.map(Row::into_values)).collect::<Result<_>>()?))
+            }
+            None => None,
+        };
+        scope.rows(c, returned)?;
     }
     // główne zapytanie czyta snapshot (stan sprzed instrukcji) i gotowe wiersze CTE
     let mut source = Source::Borrowed(&mut snap);
     let session = Session::new(&mut source, &env.shared.objects, env.private, true);
     let (session, points) = session.with_points();
-    let cx = Context { dml_ctes: Some(&dml_ctes), ..env.context(&session) };
-    let (plan, columns) = plan::select(cx, s, &[])?;
-    let sequences = session.into_used();
+    let (plan, columns) = plan::body(Context { level: 1, ..env.context(&session) }, s, &[])?;
+    sequences.extend(session.into_used());
     let running = (Cx::new(source).with_settings(env.settings), Query::new(Arc::new(plan)));
     let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone() }.into_ready()?;
     sequences.iter().try_for_each(|sq| catalog::save_sequence(w, sq))?;
@@ -1006,7 +1029,7 @@ fn update_one_row(
 fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
     let relation = env.relation(w, &ins.table.name)?;
     let session = Session::new(w, &env.shared.objects, env.private, true);
-    let b = Binder::plain(env.params, env.now, Some(&session));
+    let b = env.binder(&session);
     let target = Target::new(relation, &b, view::Op::Insert)?;
     let t = target.table.clone();
     let shape = target.shape();
@@ -1453,7 +1476,7 @@ fn change(w: &mut WriteView, env: Env, c: &SharedChange) -> Result<Outcome> {
 fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
     let relation = env.relation(w, &u.table.name)?;
     let session = Session::new(w, &env.shared.objects, env.private, true);
-    let plain = Binder::plain(env.params, env.now, Some(&session));
+    let plain = env.binder(&session);
     let target = Target::new(relation, &plain, view::Op::Update)?;
     let t = target.table.clone();
     let shape = target.shape();
@@ -1568,7 +1591,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
         return Ok(Outcome { count: BTree::new(w, t.tree()).clear()?, rows: None });
     }
     let session = Session::new(w, &env.shared.objects, env.private, true);
-    let plain = Binder::plain(env.params, env.now, Some(&session));
+    let plain = env.binder(&session);
     let target = Target::new(relation, &plain, view::Op::Delete)?;
     let t = target.table.clone();
     let width = target.shape().columns.len();
@@ -1750,7 +1773,7 @@ fn merge_hash_keys(on: &Bound, ext: usize) -> Option<(Bound, Bound)> {
 fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
     let relation = env.relation(w, &m.table.name)?;
     let session = Session::new(w, &env.shared.objects, env.private, true);
-    let plain = Binder::plain(env.params, env.now, Some(&session));
+    let plain = env.binder(&session);
     let target = Target::new(relation, &plain, view::Op::Update)?;
     let t = target.table.clone();
     let shape = target.shape();
@@ -1887,7 +1910,10 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
     }
 
     let action_col = width + source_width;
-    let rb = Binder { merge_action: Some(action_col), ..comb_b };
+    // `*` pokazuje najpierw źródło, potem cel – jak w PostgreSQL
+    let mut shown = comb_tables.clone();
+    shown.rotate_left(1);
+    let rb = Binder { tables: &shown, merge_action: Some(action_col), ..comb_b };
     let (mut ret_items, ret_cols, _) = bind_items(&rb, &m.returning, &[])?;
     ret_items.iter_mut().for_each(|e| remap_target(&target, e, width));
     let mut returning = Returning { items: ret_items, columns: ret_cols, rows: Vec::new() };

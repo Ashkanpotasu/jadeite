@@ -32,7 +32,7 @@ supported); Jadeite never silently does something different.
   cannot contain a `timestamptz` literal without an offset (`0A000`). In Rust, a `Value` printed outside a query is always in UTC. There is no `time with time zone` type and no `pg_timezone_names` view. Time zone rules are part of the library: if a new
   version changes the rules of a zone, recreate indexes on `AT TIME ZONE` expressions that use it.
 - **Special values:** `interval` has no infinity, and `numeric` has no `NaN` or infinity.
-- **`SET`** supports only the `hnsw.*` parameters.
+- **`SET`** supports only `TIME ZONE` (0.6.0) and the `hnsw.*` parameters.
 - **Size limits:** a primary key or index key is at most 512 bytes; a value is at most 1 GiB and is held in memory
   whole (no BLOB streaming).
 

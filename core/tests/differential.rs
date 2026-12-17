@@ -5,10 +5,12 @@
 //!   przez indeks, podzapytanie zależne) musi zwrócić to samo co pełny skan. Typy z „równymi, choć różnie zapisanymi”
 //!   wartościami (`interval`, `numeric`, `-0`, `jsonb` 1 i 1.0), stałe innych typów, NULL-e, NaN.
 //! - `WITH CHECK OPTION`: zapis przez łańcuch widoków porównany z modelem reguł PostgreSQL liczonym na tabeli bliźniaczej.
+//! - Zmiany danych: losowe `INSERT ... ON CONFLICT`, `MERGE`, `UPDATE ... FROM`, `DELETE ... USING`, zmiany w `WITH`, klucze obce,
+//!   savepointy i rollbacki na bazie z indeksami i maleńkim cache (strony wypychane do WAL) oraz na bazie bez indeksów z dużym cache.
 //!
 //! Liczbę rund i ziarno zmieniają `JADEITE_DIFF_ROUNDS` i `JADEITE_DIFF_SEED` (dłuższe przebiegi przy zmianach planera).
 
-use jadeite::{Db, Error};
+use jadeite::{Db, Error, Options, Transaction, Value};
 
 struct Rng(u64);
 impl Rng {
@@ -484,4 +486,141 @@ fn random_check_options_match_model() {
             assert_eq!(run(&real, "SELECT * FROM t ORDER BY id"), run(&twin, "SELECT * FROM t ORDER BY id"), "round {round} step {step}: {stmt}");
         }
     }
+}
+
+/// Wyrażenie liczbowe nad kolumnami `q` (np. `t.a`), bez przepełnienia.
+fn number(rng: &mut Rng, q: &str) -> String {
+    match rng.below(7) {
+        0 => format!("{q}a"),
+        1 => format!("{q}b"),
+        2 => format!("({q}a + {}) % 50", rng.below(9)),
+        3 => format!("coalesce({q}b, {}) % 40", rng.below(9)),
+        4 => "NULL".into(),
+        _ => format!("{}", rng.below(60)),
+    }
+}
+
+fn change_filter(rng: &mut Rng, q: &str) -> String {
+    let n = rng.below(60);
+    match rng.below(10) {
+        0 => format!("{q}id = {}", rng.below(400)),
+        1 => format!("{q}id BETWEEN {} AND {}", n * 6, n * 6 + rng.below(40)),
+        2 => format!("{q}a = {n}"),
+        3 => format!("{q}b > {n} AND {q}a < 30"),
+        4 => format!("{q}k IN ('k{}', 'k{}', 'k{}')", rng.below(400), rng.below(400), rng.below(400)),
+        5 => format!("lower({q}k) = 'k{}'", rng.below(400)),
+        6 => format!("{q}a IS NULL AND {q}id < {}", rng.below(400)),
+        7 => format!("{q}tags @> '{{{}}}'", rng.below(8)),
+        8 => format!("{q}b = {n} OR {q}id = {}", rng.below(400)),
+        _ => format!("{q}s = 's{}' AND {q}a > 0", rng.below(10)),
+    }
+}
+
+/// Instrukcja i jej parametry. Wynik nie może zależeć od kolejności czytania wierszy, bo każda baza czyta je inaczej.
+fn random_change(rng: &mut Rng) -> (String, Vec<Value>) {
+    let int = |n: usize| Value::Integer(n as i32);
+    let returning = if rng.below(3) == 0 { " RETURNING *" } else { "" };
+    let (id, n) = (rng.below(400), rng.below(60));
+    let from = rng.below(380);
+    let source = format!(
+        "(SELECT g AS id, 'k' || (g * 7 % 400) AS k, g % 50 AS a, (g * 3 % 40)::bigint AS b FROM generate_series({from}, {}) g)",
+        from + rng.below(40)
+    );
+    let sql = match rng.below(17) {
+        // te same teksty z parametrami: druga i kolejne drogą planu z pamięci
+        0 => return ("UPDATE t SET a = $1, s = 's' || $2 WHERE id = $3".into(), vec![int(n), int(n % 10), int(id)]),
+        1 => return ("UPDATE t SET b = b + 1 WHERE a = $1".into(), vec![int(n)]),
+        2 => return ("DELETE FROM t WHERE id = $1".into(), vec![int(id)]),
+        3 => return ("DELETE FROM t WHERE a = $1 AND id > $2".into(), vec![int(n), int(id)]),
+        4 => format!("INSERT INTO t SELECT id, k, a, b, 's' || a % 10, repeat('p', a * 5), ARRAY[a % 8, b::int % 8] FROM {source} x ON CONFLICT DO NOTHING{returning}"),
+        5 => format!(
+            "INSERT INTO t AS o SELECT id, k, a, b, 's1', repeat('q', a * 4), '{{1}}' FROM {source} x ON CONFLICT (id) DO UPDATE SET a = {}, b = EXCLUDED.b, pad = EXCLUDED.pad WHERE {}{returning}",
+            number(rng, "o."),
+            change_filter(rng, "o.")
+        ),
+        6 => format!("INSERT INTO t VALUES ({id}, 'k{}', {n}, {n}, 's2', '', NULL) ON CONFLICT (k) DO UPDATE SET id = EXCLUDED.id, a = t.a + 1{returning}", rng.below(400)),
+        7 => format!(
+            "MERGE INTO t USING {source} x ON t.id = x.id WHEN MATCHED AND {} THEN DELETE WHEN MATCHED THEN UPDATE SET a = {}, pad = repeat('m', x.a * 6) WHEN NOT MATCHED THEN INSERT (id, k, a) VALUES (x.id, 'm' || x.id, x.a){}",
+            change_filter(rng, "t."),
+            number(rng, "x."),
+            if returning.is_empty() { "" } else { " RETURNING merge_action(), t.*" }
+        ),
+        8 => format!("MERGE INTO t USING {source} x ON t.k = x.k WHEN NOT MATCHED BY SOURCE AND {} THEN UPDATE SET b = t.b + 1 WHEN MATCHED THEN DO NOTHING", change_filter(rng, "t.")),
+        9 => format!("UPDATE t SET a = x.a, tags = ARRAY[x.b::int % 8] FROM {source} x WHERE t.id = x.id AND {}{returning}", change_filter(rng, "t.")),
+        10 => format!("DELETE FROM t USING c WHERE c.pid = t.id AND c.n = {}{}", rng.below(30), if returning.is_empty() { "" } else { " RETURNING t.*" }),
+        11 => format!(
+            "WITH gone AS (DELETE FROM t WHERE {} RETURNING id, a), more AS (UPDATE t SET b = {n} WHERE id = {id} AND NOT ({}) RETURNING id) SELECT (SELECT count(*) FROM gone), (SELECT sum(a) FROM gone), count(*), sum(a), (SELECT count(*) FROM more) FROM t",
+            format_args!("a = {}", n % 50),
+            format_args!("coalesce(a, -1) = {}", n % 50)
+        ),
+        12 => format!("UPDATE t SET id = id + {} WHERE {}{returning}", 1 + rng.below(3), change_filter(rng, "")),
+        13 => format!("UPDATE t SET {} = {}, s = 's{}' WHERE {}{returning}", rng.pick(&["a", "b"]), number(rng, ""), rng.below(10), change_filter(rng, "")),
+        14 => format!("INSERT INTO c SELECT {} + row_number() OVER (ORDER BY id), id, id % 30 FROM t WHERE {} ON CONFLICT (id) DO UPDATE SET n = c.n + 1", rng.below(300), change_filter(rng, "")),
+        15 => format!("DELETE FROM t WHERE {}{returning}", change_filter(rng, "")),
+        _ => format!("UPDATE c SET pid = {id}, n = {} WHERE id = {}", rng.below(30), rng.below(400)),
+    };
+    (sql, Vec::new())
+}
+
+/// Wynik instrukcji: wiersze (posortowane) albo liczba zmienionych, albo kod błędu.
+fn changed(tx: &mut Transaction, sql: &str, params: &[Value]) -> Result<Vec<String>, String> {
+    if sql.contains("RETURNING") || sql.starts_with("WITH") {
+        let mut rows = tx.query(sql, params).and_then(|rows| rows.map(|r| r.map(|r| format!("{:?}", r.values()))).collect::<Result<Vec<_>, _>>()).map_err(code)?;
+        rows.sort();
+        return Ok(rows);
+    }
+    tx.execute(sql, params).map(|n| vec![n.to_string()]).map_err(code)
+}
+
+#[test]
+fn random_changes_match_between_configurations() {
+    let (rounds, seed) = rounds(6, 40);
+    let mut spread = std::collections::BTreeMap::<String, u32>::new();
+    for round in 0..rounds {
+        let mut rng = round_rng(seed, round);
+        let small = Db::memory_with(Options { cache_pages: 16, ..Default::default() }).unwrap();
+        let plain = Db::memory().unwrap();
+        for db in [&small, &plain] {
+            db.execute("CREATE TABLE t (id INT PRIMARY KEY, k TEXT UNIQUE, a INT, b BIGINT, s TEXT, pad TEXT, tags INT[], CHECK (a < 55))", &[]).unwrap();
+            let action = ["CASCADE", "SET NULL"][(round % 2) as usize];
+            db.execute(&format!("CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES t ON DELETE {action} ON UPDATE CASCADE, n INT)"), &[]).unwrap();
+            db.execute("INSERT INTO t SELECT g, 'k' || g, g % 50, g % 40, 's' || g % 10, repeat('x', g % 300), ARRAY[g % 8, g % 5] FROM generate_series(0, 300) g", &[]).unwrap();
+            db.execute("INSERT INTO c SELECT g, g * 2 % 300, g % 30 FROM generate_series(0, 200) g", &[]).unwrap();
+        }
+        for ix in ["t (a)", "t (b DESC, a) INCLUDE (s)", "t (lower(k))", "t (s) WHERE a > 0", "t USING gin (tags)", "c (pid)"] {
+            small.execute(&format!("CREATE INDEX ON {ix}"), &[]).unwrap();
+        }
+        let content = |db: &Db| (run(db, "SELECT * FROM t ORDER BY id"), run(db, "SELECT * FROM c ORDER BY id"));
+        for _ in 0..12 {
+            let (mut x, mut y) = (small.begin().unwrap(), plain.begin().unwrap());
+            for _ in 0..1 + rng.below(14) {
+                for tx in [&mut x, &mut y] {
+                    tx.execute("SAVEPOINT s", &[]).unwrap();
+                }
+                let (sql, params) = random_change(&mut rng);
+                let (got, want) = (changed(&mut x, &sql, &params), changed(&mut y, &sql, &params));
+                assert_eq!(got, want, "round {round} (seed {seed}): {sql} {params:?}");
+                *spread.entry(got.as_ref().err().cloned().unwrap_or_else(|| "ok".into())).or_default() += 1;
+                if got.is_err() || rng.below(6) == 0 {
+                    for tx in [&mut x, &mut y] {
+                        tx.execute("ROLLBACK TO SAVEPOINT s", &[]).unwrap();
+                    }
+                }
+            }
+            if rng.below(4) == 0 {
+                x.rollback();
+                y.rollback();
+            } else {
+                x.commit().unwrap();
+                y.commit().unwrap();
+            }
+            assert_eq!(content(&small), content(&plain), "round {round} (seed {seed})");
+            small.check_integrity().unwrap();
+            plain.check_integrity().unwrap();
+        }
+    }
+    let ok = spread.get("ok").copied().unwrap_or(0);
+    let all: u32 = spread.values().sum();
+    assert!(ok * 10 > all * 6, "too many failing statements: {spread:?}");
+
 }

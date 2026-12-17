@@ -651,3 +651,21 @@ dwa razy); naprawia to wzór pustej strony (`Pager::zero`) i `blank`. Tego wzoru
 
 Testy: `spilled_pages_stay_private_and_survive_savepoints`, `freed_slots_are_reused_and_demoted_versions_go_first`. Z 9 mutacji 7 wykrytych; dwie pozostałe nie psują wyniku
 (węzły wewnętrzne i tak unieważnia `overwrite`, a zgubione miejsce w cache odnajduje CLOCK).
+
+## 18x: przegląd przed wydaniem 0.6.0 (17 grudnia 2026)
+
+Przegląd zmian od 0.5.0: sondy SQL porównywane z regułami PostgreSQL, długie testy losowe i nowy test losowy zmian danych. Znalezione i poprawione:
+
+- **Panika przy uszkodzonym katalogu** (`catalog::entry_name`): klucz krótszy niż prefiks. Błąd był też w wydanych wersjach; wykryło go ziarno 1001 testu uszkodzeń.
+- **Ramki `RANGE` z przesunięciem** (`window.rs`): na `real`/`double precision` wiersz wypadał z własnej ramki, `time` zawijało się o północy, `date` z interwałem dawało błąd,
+  a `date` z liczbą działało, choć PostgreSQL tego zabrania. Granice liczą się teraz jak funkcje `in_range`, osobno dla każdego rodzaju typu.
+- **`WITH` ze zmianą danych**: zmiana nie widziała wcześniejszych zapytań z listy (42P01), więc nie działało np. przenoszenie wierszy do archiwum (`Env::ctes`).
+- **`MERGE`**: `RETURNING *` zwracał cel przed źródłem, a nieosiągalna klauzula `WHEN` była przyjmowana (teraz 42601).
+- **`NATURAL JOIN`** po wcześniejszym złączeniu układał kolumny `*` w złej kolejności (`plan::star`).
+- **Anulowanie po zatwierdzeniu**: w autocommit wynik `INSERT ... RETURNING` dłuższy niż jedna porcja dawał się „anulować”, choć zmiana była już zapisana.
+
+Zależności: `cpufeatures`, `hybrid-array`, Spring Boot 4.2.1, Flyway 13.15.0, Surefire 3.7.0. `cargo audit` bez uwag, dane stref (2026f) najnowsze.
+
+Testy: `random_changes_match_between_configurations` (te same losowe zmiany danych w bazie z indeksami i małym cache oraz w bazie zwykłej),
+`window_range_offsets_of_every_type`, `data_modifying_ctes_read_earlier_ctes`, `star_order_of_natural_join_and_merge`, `committedChangeCannotBeCancelled`,
+sondy zgodności `window_range.sql`.

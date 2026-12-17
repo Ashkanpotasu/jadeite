@@ -351,18 +351,7 @@ pub struct Context<'a> {
     pub level: usize,
     /// Tu zapisujemy wysokość użytych zapytań z WITH.
     pub deepest: Option<&'a Cell<usize>>,
-    /// Wstępnie wykonane CTE modyfikujące (18c): nazwa → wiersze z RETURNING.
-    pub dml_ctes: Option<&'a DmlCtes>,
 }
-
-/// Wstępnie wykonany CTE modyfikujący (`INSERT`/`UPDATE`/`DELETE ... RETURNING` w WITH):
-/// jego wiersze z RETURNING jako gotowa tabela (18c).
-pub struct DmlCte {
-    pub table: Arc<Table>,
-    pub rows: Arc<Vec<Vec<Value>>>,
-}
-
-pub type DmlCtes = std::collections::HashMap<String, DmlCte>;
 
 impl<'a> Context<'a> {
     fn plain(&self) -> Binder<'a> {
@@ -536,7 +525,7 @@ impl<'a> Context<'a> {
         let mut merged = Vec::new();
         let (mut left_merged, mut right_merged) = (left_merged, right_merged);
         let natural = if matches!(on, JoinOn::Natural) {
-            natural_columns(&tables[first..middle], &tables[middle..*next])
+            natural_columns(&tables[first..middle], &left_merged, &tables[middle..*next])
         } else {
             Vec::new()
         };
@@ -583,20 +572,33 @@ impl<'a> Context<'a> {
     }
 }
 
-/// Wspólne kolumny `NATURAL JOIN`: nazwy obecne po obu stronach, w kolejności lewej strony,
-/// bez powtórzeń (0.6.0). Rozwiązanie (i ewentualna dwuznaczność) jak w `USING`.
-fn natural_columns(left: &[ScopeTable], right: &[ScopeTable]) -> Vec<Name> {
-    let right_names: std::collections::HashSet<&str> =
-        right.iter().flat_map(|t| t.table.columns.iter().map(|c| c.name.as_str())).collect();
+/// Wspólne kolumny `NATURAL JOIN`: nazwy obecne po obu stronach, bez powtórzeń, w kolejności, w jakiej `*` pokazuje
+/// lewą stronę (kolumny złączone wcześniej przez `USING` stoją na jej początku). Dwuznaczność zgłasza `USING`.
+fn natural_columns(left: &[ScopeTable], merged: &[Merged], right: &[ScopeTable]) -> Vec<Name> {
+    let on_right = |name: &str| right.iter().any(|t| t.table.columns.iter().any(|c| c.name == name));
     let mut out: Vec<Name> = Vec::new();
-    for t in left {
-        for c in &t.table.columns {
-            if right_names.contains(c.name.as_str()) && !out.iter().any(|n| n.text == c.name) {
-                out.push(Name { text: c.name.clone(), pos: 0 });
-            }
+    for (_, name) in star(left, merged) {
+        if !out.iter().any(|n| n.text == name) && on_right(name) {
+            out.push(Name { text: name.into(), pos: 0 });
         }
     }
     out
+}
+
+/// Kolumna pokazywana przez `*`: ze złączenia przez `USING` albo zwykła (tabela i numer kolumny w niej).
+enum Shown<'a> {
+    Merged(&'a Merged),
+    Column(&'a ScopeTable<'a>, usize),
+}
+
+/// Kolumny, które pokazuje `*`, po kolei.
+fn star<'a>(tables: &'a [ScopeTable<'a>], merged: &'a [Merged]) -> impl Iterator<Item = (Shown<'a>, &'a str)> {
+    tables.iter().flat_map(move |t| {
+        let first = merged.iter().filter(|m| m.before == t.offset).map(|m| (Shown::Merged(m), m.name.as_str()));
+        let hidden = |i: usize| merged.iter().any(|m| m.hides.contains(&(t.offset + i)));
+        let own = t.table.columns.iter().enumerate().filter(move |(i, _)| !hidden(*i));
+        first.chain(own.map(move |(i, c)| (Shown::Column(t, i), c.name.as_str())))
+    })
 }
 
 fn has_unresolved_lateral(n: &Node) -> bool {
@@ -719,19 +721,14 @@ pub fn bind_items(b: &Binder, list: &[SelectItem], targets: &[DataType]) -> Resu
                 }
                 let merged = if q.is_none() { b.merged } else { &[] };
                 let mut expanded = Vec::new();
-                for t in tables {
-                    for m in merged.iter().filter(|m| m.before == t.offset) {
-                        items.push(m.expr.clone());
-                        columns.push(ColumnInfo { name: m.name.clone(), data_type: m.ty });
-                        expanded.push((None, m.name.as_str()));
-                    }
-                    for (i, c) in t.table.columns.iter().enumerate() {
-                        if !merged.iter().any(|m| m.hides.contains(&(t.offset + i))) {
-                            items.push(Bound::Column(t.offset + i));
-                            columns.push(ColumnInfo { name: c.name.clone(), data_type: c.ty });
-                            expanded.push((Some((t, i)), c.name.as_str()));
-                        }
-                    }
+                for (shown, name) in star(tables, merged) {
+                    let (bound, data_type, column) = match shown {
+                        Shown::Merged(m) => (m.expr.clone(), m.ty, None),
+                        Shown::Column(t, i) => (Bound::Column(t.offset + i), t.table.columns[i].ty, Some((t, i))),
+                    };
+                    items.push(bound);
+                    columns.push(ColumnInfo { name: name.into(), data_type });
+                    expanded.push((column, name));
                 }
                 if let Some(r) = b.session.and_then(|s| s.recorder()) {
                     r.star(*pos, &expanded);

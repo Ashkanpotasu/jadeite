@@ -19,9 +19,9 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18w (szybszy DELETE i duże transakcje). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
-i `0.6.0` (crate-y). Następny krok (czeka na decyzję właściciela): pomiar `mimalloc` na Linuksie w CI
-albo inny punkt z listy „Do zrobienia”.
+Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18x (przegląd przed wydaniem 0.6.0). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
+i `0.6.0` (crate-y). Następny krok: właściciel pobiera wynik `window_range.expected` z CI, potem wydanie 0.6.0 (`RELEASING.md`). Punkty z listy
+„Do zrobienia” przechodzą do 0.7.0.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -110,7 +110,7 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 
 Zrobione: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WITH` ze zmianą danych, ✅ 18d `NATURAL JOIN`, ✅ 18e ramki `RANGE`/`GROUPS`,
 ✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
-✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie, ✅ 18t szybszy JOIN i GROUP BY, ✅ 18u szybszy UPDATE po kluczu, ✅ 18v szybsze odczyty z wielu wątków, ✅ 18w szybszy DELETE i duże transakcje.
+✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie, ✅ 18t szybszy JOIN i GROUP BY, ✅ 18u szybszy UPDATE po kluczu, ✅ 18v szybsze odczyty z wielu wątków, ✅ 18w szybszy DELETE i duże transakcje, ✅ 18x przegląd przed wydaniem.
 
 Do zrobienia, w tej kolejności:
 - **Luki SQL (opcjonalnie):** w `jsonpath` `.**{n}`, `.bigint()`/`.integer()`/`.decimal()`, metody tekstowe z PostgreSQL 19 i kody błędów `.double()`/`.number()`/
@@ -715,7 +715,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   (warunki Sonatype), poprawka = nowa wersja. Po synchronizacji z Central (do ~1 h) artefakt jest w `repo1.maven.org`.
 - **Hibernate i Flyway (9b)** – decyzja właściciela (grudzień 2026): integracja **w JAR-ze sterownika**, wykrywana przez ServiceLoader,
   Hibernate i Flyway jako zależności `provided` (kto ich nie używa, nie potrzebuje ich klas). Kompilacja z najnowszymi (Hibernate 7.4.18,
-  Flyway 13.13), test akceptacyjny z wersjami Spring Boot 4.2 (7.4.15, 12.11) – używane API jest takie samo. `DatabaseMetaData` to
+  Flyway 13.15), test akceptacyjny z wersjami Spring Boot 4.2 (7.4.15, 12.11) – używane API jest takie samo. `DatabaseMetaData` to
   zapytania do `information_schema` (TABLE_CAT = NULL jak w pgjdbc, katalog `jadeite`); kody typów jak w `ResultSetMetaData`
   (timestamptz = `TIMESTAMP_WITH_TIMEZONE`), Hibernate porównuje przy `validate` kod albo początek nazwy (`varchar(1)` ↔ `varchar`).
   `JadeiteDialect` = `PostgreSQLDialect(16)` + różnice: `@Lob` → `text`/`bytea` z wiązaniem `MATERIALIZED` (`getBytes`/`getString`),
@@ -822,8 +822,10 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **`INSERT ON CONFLICT`, `MERGE`, `WITH` ze zmianą danych (0.6.0)**: w `MERGE` ten sam wiersz celu zmieniony dwa razy → 21000. CTE ze zmianą danych:
   wszystkie części instrukcji czytają stan sprzed niej (`pager::ReadSnapshot`), zapisy widać dopiero po niej; DML dostaje osobne źródło odczytu
   (`read: &mut Option<&mut dyn PageRead>`), a katalog czyta nadal z pisarza. `exec::select_with_dml_ctes` wykonuje każde CTE raz, po kolei;
-  `Prepared::has_modifying_cte` kieruje zapytanie na ścieżkę zapisu. CTE bez RETURNING wolno wykonać, ale nie czytać (0A000).
-- **`NATURAL JOIN` i ramki okien (0.6.0)**: `NATURAL` to `USING` z nazwami wyznaczonymi w planerze (`plan::natural_columns`). Ramki: `FrameMode`
+  `Prepared::has_modifying_cte` kieruje zapytanie na ścieżkę zapisu. Zmiana widzi wcześniejsze zapytania z listy przez `Env::ctes`, więc wyrażenia zmian
+  danych wiąż przez `Env::binder` (zapytanie widoku ich nie widzi: `view::writable`). `MERGE ... RETURNING *`: najpierw źródło, potem cel. CTE bez RETURNING wolno wykonać, ale nie czytać (0A000).
+- **`NATURAL JOIN` i ramki okien (0.6.0)**: `NATURAL` to `USING` z nazwami wyznaczonymi w planerze (`plan::natural_columns`, w kolejności `plan::star`).
+  Przesunięcie `RANGE` ma typ zależny od kolumny, jak funkcje `in_range` w PostgreSQL (`window::range_offset`, `window::Limit`). Ramki: `FrameMode`
   w AST; `RANGE` z przesunięciem porównuje wartości i wymaga jednej kolumny ORDER BY (42P20), `GROUPS` liczy grupy równych wierszy.
 - **`UPDATE FROM`/`DELETE USING`, `LATERAL` (0.5.0)**: źródła FROM są liczone w całości przed pierwszym zapisem, a wiersz celu zmienia się najwyżej raz.
   Podzapytanie LATERAL (`NodeKind::LateralSelect`) jest liczone dla każdego lewego wiersza i nie bierze udziału w zmianie kolejności JOIN-ów.
@@ -832,7 +834,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `interrupt::check()`**, a kod, który po błędzie zostawiłby stan w połowie – działać pod `shield()` (tak działa commit: po nim nie wolno zgłosić anulowania).
   Pilnuje tego test `statements_are_atomic_at_every_check` (przerwanie przy kolejnych sprawdzeniach każdej instrukcji) – nową instrukcję zmieniającą dane dopisz do niego.
   Limit liczy silnik, tylko czas swojej pracy. Po TCP `cancel` idzie osobnym połączeniem z losowym kluczem (jak w PostgreSQL), także ponad limit połączeń.
-  Nie przerywa: samego `sort_by`, kopii zapasowej, checkpointu.
+  Nie przerywa: samego `sort_by`, kopii zapasowej, checkpointu ani czytania wyniku zmiany już zatwierdzonej w autocommit (`Cursor::is_committed`).
 - **Typy parametrów (0.6.0, 18o)**: parametr bez wartości wiąże się jak literał bez typu (`Bound::Param` z `Ty::Unknown`, tylko w trakcie opisu), a pierwsze
   `coerce` zapisuje jego typ w zmiennej wątku. Dlatego **nowy kod wiązania ma nadawać typ literałom przez `coerce`**, nie przez własne dopasowanie `Bound::Const`.
   Zmiany danych mają w `exec/describe.rs` własne wiązanie na snapshocie (opis nie czeka na pisarza): nową klauzulę INSERT/UPDATE/DELETE/MERGE dopisz też tam.

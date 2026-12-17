@@ -85,6 +85,14 @@ impl Cursor {
         }
     }
 
+    /// Wynik zmiany z `RETURNING` w autocommit: transakcja jest już zatwierdzona, więc nie wolno zgłosić, że ją anulowano.
+    pub fn is_committed(&self) -> bool {
+        match self {
+            Cursor::Streaming(s) => s.with_dependent(|_, rows| rows.is_ready()),
+            Cursor::Ready(_) | Cursor::Buffered(..) => false,
+        }
+    }
+
     /// Strefa sesji, w której powstał wynik.
     pub fn zone(&self) -> RowsZone {
         match self {

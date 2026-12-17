@@ -7464,7 +7464,7 @@ fn window_frames_range_datetime_null() {
     ]);
     check(&db, &[
         ("SELECT sum(id) OVER (ORDER BY t RANGE BETWEEN '1 day' PRECEDING AND '1 day' FOLLOWING) FROM ts ORDER BY id", "6; 6; 6; 4; 5"),
-        ("SELECT sum(id) OVER (ORDER BY dt RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM d ORDER BY id", "3; 3; 3"),
+        ("SELECT sum(id) OVER (ORDER BY dt RANGE BETWEEN '1 day' PRECEDING AND '1 day' FOLLOWING) FROM d ORDER BY id", "3; 3; 3"),
         // NULL: GROUPS traktuje NULL-e jako grupę równych
         ("SELECT sum(x) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM n ORDER BY id", "2; 2; 3; 3"),
         // NULL z przesunięciem RANGE zostaje w grupie NULL
@@ -7472,6 +7472,92 @@ fn window_frames_range_datetime_null() {
         ("SELECT count(*) OVER (ORDER BY x RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM n ORDER BY id", "4; 4; 4; 4"),
     ]);
     db.check_integrity().unwrap();
+}
+
+/// Granice `RANGE` liczone jak funkcje `in_range` w PostgreSQL: każdy rodzaj typu, nieskończoności, NaN, krańce zakresu.
+#[test]
+fn window_range_offsets_of_every_type() {
+    let db = TempDb::with(&[]);
+    for (frame, values, want) in [
+        ("1 PRECEDING AND 1 FOLLOWING", "(1::float8), (2), (1e300), ('NaN'), ('Infinity'), ('-Infinity')", "1; 2; 2; 1; 1; 1"),
+        ("0.5 PRECEDING AND CURRENT ROW", "(1::real), (1.5), (2.25)", "1; 2; 1"),
+        ("'Infinity' PRECEDING AND 'Infinity' FOLLOWING", "(1::real), (2), ('NaN'), ('Infinity'), ('-Infinity')", "4; 4; 4; 4; 1"),
+        ("'Infinity' FOLLOWING AND 'Infinity' FOLLOWING", "(1::float8), ('NaN'), ('Infinity'), ('-Infinity')", "3; 1; 1; 1"),
+        ("1.5 PRECEDING AND CURRENT ROW", "(1.5), (2), (3), (3.5)", "1; 2; 3; 3"),
+        ("1 PRECEDING AND 1 FOLLOWING", "(2147483647), (2147483646), (-2147483648)", "1; 2; 2"),
+        ("1 FOLLOWING AND 9223372036854775807 FOLLOWING", "(9223372036854775807), (0), (-9223372036854775808)", "0; 1; 0"),
+        ("'1 month' PRECEDING AND CURRENT ROW", "(date '2024-03-31'), ('2024-02-29'), ('2024-02-28')", "1; 2; 2"),
+        ("'1 hour' PRECEDING AND '1 hour' FOLLOWING", "(time '00:30'), ('00:40'), ('23:30'), ('23:45')", "2; 2; 2; 2"),
+        ("'1 mon 1 hour' PRECEDING AND CURRENT ROW", "(time '00:30'), ('02:00')", "1; 1"),
+        ("'1 day' PRECEDING AND CURRENT ROW", "(interval '1 day'), ('48:00'), ('1 mon')", "1; 2; 1"),
+    ] {
+        check(&db, &[(&format!("SELECT count(*) OVER (ORDER BY x RANGE BETWEEN {frame}) FROM (VALUES {values}) v(x) ORDER BY x"), want)]);
+    }
+    for (frame, values, want) in [
+        ("1 PRECEDING", "(date '2024-01-01')", "0A000"),
+        ("1.5 PRECEDING", "(1)", "0A000"),
+        ("1.5::float8 PRECEDING", "(1.5)", "0A000"),
+        ("1 PRECEDING", "('a')", "0A000"),
+        ("'NaN' PRECEDING", "(1::float8)", "22013"),
+        ("'-1 day' PRECEDING", "(date '2024-01-01')", "22013"),
+        ("'-1 second' PRECEDING", "(time '10:00')", "22013"),
+        ("NULL PRECEDING", "(1)", "22004"),
+    ] {
+        assert_eq!(code(&db, &format!("SELECT count(*) OVER (ORDER BY x RANGE {frame}) FROM (VALUES {values}) v(x)")), want, "{frame} {values}");
+    }
+}
+
+/// Zmiana danych w WITH widzi wcześniejsze zapytania z tej samej listy (zwykłe i zmieniające dane), ale nie późniejsze.
+#[test]
+fn data_modifying_ctes_read_earlier_ctes() {
+    let db = TempDb::with(&[
+        "CREATE TABLE t (id int PRIMARY KEY, a int)",
+        "CREATE TABLE arch (id int, a int)",
+        "CREATE TABLE tag (name text UNIQUE)",
+        "CREATE VIEW v AS SELECT * FROM t WHERE id IN (SELECT id FROM arch) OR id > 2",
+        "INSERT INTO t SELECT g, g * 10 FROM generate_series(1, 5) g",
+    ]);
+    let upsert = |names: &str| format!(
+        "WITH src(n) AS (VALUES {names}), ins AS (INSERT INTO tag SELECT n FROM src ON CONFLICT DO NOTHING RETURNING name) \
+         SELECT name FROM ins UNION ALL SELECT name FROM tag WHERE name IN (SELECT n FROM src)"
+    );
+    check(&db, &[
+        ("WITH moved AS (DELETE FROM t WHERE id <= 2 RETURNING *), i AS (INSERT INTO arch SELECT * FROM moved RETURNING id) \
+          SELECT count(*) FROM i", "2"),
+        ("SELECT id, a FROM arch ORDER BY id", "1|10; 2|20"),
+        (&upsert("('x'), ('y')"), "x; y"),
+        (&upsert("('y'), ('z')"), "z; y"),
+        ("WITH k AS (SELECT 3 id), u AS (UPDATE t SET a = 0 FROM k WHERE t.id = k.id RETURNING t.id), \
+          d AS (DELETE FROM t USING u WHERE t.id = u.id + 1 RETURNING t.*) SELECT u.id, d.id, d.a FROM u, d", "3|4|40"),
+        ("WITH k AS (SELECT max(id) m FROM t), u AS (UPDATE t SET a = (SELECT m FROM k) WHERE id = (SELECT m FROM k) RETURNING *) \
+          SELECT * FROM u", "5|5"),
+        // zapytanie widoku czyta swoją tabelę `arch`, a nie WITH o tej samej nazwie
+        ("WITH arch AS (SELECT 1000 id), d AS (UPDATE v SET a = 7 RETURNING id, a) SELECT * FROM d", "3|7; 5|7"),
+    ]);
+    for (sql, want) in [
+        ("WITH a AS (INSERT INTO arch SELECT * FROM b RETURNING *), b AS (SELECT 1, 2) SELECT * FROM a", "42P01"),
+        ("EXPLAIN WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", "0A000"),
+    ] {
+        assert_eq!(db.query(sql, &[]).err().map(|e| e.sqlstate()), Some(want), "{sql}");
+    }
+}
+
+/// Kolejność kolumn `*`: w `NATURAL JOIN` jak pokazuje je lewa strona, w `MERGE ... RETURNING` najpierw źródło.
+#[test]
+fn star_order_of_natural_join_and_merge() {
+    let db = TempDb::with(&[
+        "CREATE TABLE l (a int, b int)",
+        "CREATE TABLE r (b int, c int)",
+        "INSERT INTO l VALUES (1, 2), (3, 4)",
+        "INSERT INTO r VALUES (2, 5)",
+    ]);
+    check(&db, &[
+        ("SELECT * FROM l x NATURAL LEFT JOIN r NATURAL JOIN l z ORDER BY b", "2|1|5; 4|3|NULL"),
+        ("MERGE INTO l USING r ON l.b = r.b WHEN MATCHED THEN UPDATE SET a = 8 RETURNING *", "2|5|8|2"),
+        ("MERGE INTO l USING r ON l.b = r.b WHEN MATCHED THEN UPDATE SET a = 9 RETURNING l.*, merge_action()", "9|2|UPDATE"),
+    ]);
+    assert_eq!(code(&db, "MERGE INTO l USING r ON l.b = r.b WHEN MATCHED THEN DO NOTHING WHEN MATCHED THEN DELETE"), "42601");
+    check(&db, &[("MERGE INTO l USING r ON l.b = r.b WHEN MATCHED AND c > 9 THEN DELETE WHEN MATCHED THEN UPDATE SET a = 0 RETURNING l.a", "0")]);
 }
 
 /// `ORDER BY ... LIMIT` nad JOIN-em: kolejność z indeksu pierwszej tabeli zamiast sortowania całości.

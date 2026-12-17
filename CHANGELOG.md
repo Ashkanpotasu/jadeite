@@ -21,13 +21,16 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
     - `MERGE INTO target [AS alias] USING source ON condition` with `WHEN MATCHED`, `WHEN NOT MATCHED [BY TARGET]`,
       and `WHEN NOT MATCHED BY SOURCE`, supporting `UPDATE SET ...` (including array element assignments and `DEFAULT`),
       `DELETE`, `INSERT [ (cols) ] [ OVERRIDING SYSTEM VALUE ] { VALUES (...) | DEFAULT VALUES }`, and `DO NOTHING`.
-    - `RETURNING` with target/source columns and `merge_action()` (`'INSERT'`, `'UPDATE'`, `'DELETE'`; `42601` outside `MERGE ... RETURNING`).
+    - `RETURNING` with target/source columns and `merge_action()` (`'INSERT'`, `'UPDATE'`, `'DELETE'`; `42601` outside `MERGE ... RETURNING`);
+      `RETURNING *` lists the source columns first, as in PostgreSQL.
     - Enforces `21000` when more than one source row modifies the same target row, supports updatable views (`WHERE` and `WITH CHECK OPTION`)
       and foreign-key checks/cascades, and hash-indexes simple equality `ON` joins.
 - **Data-modifying `WITH` (common table expressions)** with PostgreSQL semantics:
     - `WITH d AS (INSERT / UPDATE / DELETE ... RETURNING ...) SELECT ...` — the modifying statements run once, in declaration
       order, and their `RETURNING` rows become the CTE's rows. All parts of the statement (the CTEs and the main query) read the
       pre-statement snapshot, so the modifications are invisible to reads within the statement but are committed with it.
+    - A modifying statement can read the CTEs listed before it, for example
+      `WITH moved AS (DELETE ... RETURNING *), saved AS (INSERT INTO archive SELECT * FROM moved) SELECT count(*) FROM moved`.
     - A modifying CTE without `RETURNING` still executes but cannot be referenced (`0A000`); referencing it is the only error.
     - `WITH RECURSIVE` containing a data-modifying statement is rejected (`42P19`); data-modifying CTEs are allowed only at the
       top level (`0A000`) and require a writing transaction (`25006` in a read-only one).
@@ -36,8 +39,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   sides have in common, merging them in the output like `USING` (common columns first); with no common columns it is a
   cross join. Specifying `ON` or `USING` with `NATURAL` is a syntax error (`42601`), and an ambiguous common column gives `42702`.
 - **Window frames `RANGE` and `GROUPS`** (in addition to `ROWS`): `RANGE BETWEEN offset PRECEDING/FOLLOWING` selects rows by
-  ORDER BY value (numeric offsets, or interval offsets for date/time columns; requires exactly one ORDER BY column, `42P20`
-  otherwise), and `GROUPS` counts peer groups of equal ORDER BY values. Both support `UNBOUNDED`/`CURRENT ROW`/offset edges,
+  ORDER BY value (a number for numeric columns, an interval for date and time columns, other types give `0A000`; requires exactly
+  one ORDER BY column, `42P20` otherwise), and `GROUPS` counts peer groups of equal ORDER BY values. Both support `UNBOUNDED`/`CURRENT ROW`/offset edges,
   ascending and descending order, and NULL peer groups; negative offsets give `22013`.
 - **Exact math on `numeric`**: `sqrt`, `exp`, `ln`, `log` / `log10`, `power` / `pow` and the two-argument `log(base, x)` now
   accept `numeric` and return `numeric`, with PostgreSQL's result scale (at least 16 significant digits, at most 1000 decimal
@@ -127,6 +130,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
     - mixing ISO week and Gregorian fields, conflicting values and hours outside 1–12 with `HH12` give `22007`.
 - `to_char(time, ...)` accepts date patterns, treating the time as an interval, as PostgreSQL does; it used to give `0A000`.
 - A result column of the unary `~` operator without an alias is now named `?column?`, as in PostgreSQL.
+- A damaged table catalog could cause a panic instead of a corruption error when all tables are listed.
 
 ## [0.5.0] – 2026-12-15
 

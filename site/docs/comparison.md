@@ -111,4 +111,4 @@ This is one machine and one synthetic workload, written by the author of Jadeite
 - **You need PostgreSQL wire-protocol tools.** Jadeite's server speaks its own protocol: psql and pgAdmin do not
   connect. JDBC tools such as DBeaver work with the driver JAR.
 - **You run Java older than 22.** The driver uses the Foreign Function & Memory API.
-- **You need features from the [limitations](limitations.md) list**, such as stored procedures, triggers, or data-modifying CTEs.
+- **You need features from the [limitations](limitations.md) list**, such as stored procedures or triggers.

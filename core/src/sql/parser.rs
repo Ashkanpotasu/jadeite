@@ -1735,6 +1735,9 @@ impl<'a> Parser<'a> {
             } else {
                 return Err(sql_err_at("42601", "expected INSERT, UPDATE, DELETE, or DO NOTHING after THEN", self.pos()));
             };
+            if clauses.iter().any(|c: &MergeClause| c.kind == kind && c.condition.is_none()) {
+                return Err(sql_err_at("42601", "unreachable WHEN clause specified after unconditional WHEN clause", pos));
+            }
             clauses.push(MergeClause { kind, condition, action, pos });
         }
         if clauses.is_empty() {

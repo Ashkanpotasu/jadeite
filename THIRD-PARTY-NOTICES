@@ -303,7 +303,7 @@ DEALINGS IN THE SOFTWARE.
 ==============================================================================
 
 cmov 0.5.4 (MIT) – https://github.com/RustCrypto/utils
-hybrid-array 0.4.15 (MIT) – https://github.com/RustCrypto/hybrid-array
+hybrid-array 0.4.16 (MIT) – https://github.com/RustCrypto/hybrid-array
 
 ------------------------------------------------------------------------------
 
@@ -367,7 +367,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 
-cpufeatures 0.3.1 (MIT) – https://github.com/RustCrypto/utils
+cpufeatures 0.3.2 (MIT) – https://github.com/RustCrypto/utils
 
 ------------------------------------------------------------------------------
 

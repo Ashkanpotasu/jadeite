@@ -381,7 +381,12 @@ pub unsafe extern "C" fn jd_fetch(cursor: u64, fetch: u32, out_len: *mut usize) 
             let mut open = lock(&c);
             let Open { cursor, active } = &mut *open;
             // wynik policzony od razu nie ma już czego sprawdzać, więc anulowanie widać tylko tutaj
-            active.run(|| jadeite::check_interrupt().and_then(|_| fetch_into(out, cursor, fetch)))
+            active.run(|| {
+                if !cursor.is_committed() {
+                    jadeite::check_interrupt()?;
+                }
+                fetch_into(out, cursor, fetch)
+            })
         };
         if !matches!(done, Ok(false)) {
             close(cursor);

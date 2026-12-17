@@ -787,7 +787,7 @@ fn resolve(b: &Binder, v: &View, op: Op, above: bool, depth: usize) -> Result<Wr
 
 /// Widok jako cel INSERT, UPDATE albo DELETE; błąd 0A000, gdy nie da się przez niego zmieniać danych.
 pub fn writable(b: &Binder, v: &View, op: Op) -> Result<Writable> {
-    resolve(b, v, op, false, 0)
+    resolve(&Binder { ctes: None, ..*b }, v, op, false, 0) // zapytanie widoku nie widzi WITH instrukcji
 }
 
 /// Czy przez widok da się zmieniać dane (`None` = nie) i które kolumny można zmieniać – dla `information_schema`.

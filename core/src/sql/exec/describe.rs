@@ -74,18 +74,24 @@ fn statement<P: PageRead>(p: &mut P, env: Env, stmt: &Statement) -> Result<Vec<C
 }
 
 fn select<P: PageRead>(p: &mut P, env: Env, s: &Select) -> Result<Vec<ColumnInfo>> {
-    let mut dml_ctes = plan::DmlCtes::default();
+    if !s.with.iter().any(|c| c.dml.is_some()) {
+        let (session, _points) = Session::new(p, &env.shared.objects, env.private, true).with_points();
+        return Ok(plan::select(env.context(&session), s, &[])?.1);
+    }
+    // jak `select_with_dml_ctes`: każde zapytanie widzi poprzednie
+    let scope = Ctes::new(None, s)?;
+    let env = Env { ctes: Some(&scope), ..env };
     for c in &s.with {
-        let Some(dml) = &c.dml else { continue };
-        let columns = statement(p, env, dml)?;
-        if !columns.is_empty() {
-            let table = crate::sql::sets::derived(&c.name.text, &c.columns, columns, c.name.pos)?;
-            dml_ctes.insert(c.name.text.clone(), plan::DmlCte { table, rows: Arc::default() });
+        match &c.dml {
+            Some(dml) => {
+                let columns = statement(p, env, dml)?;
+                scope.rows(c, (!columns.is_empty()).then(|| (columns, Vec::new())))?;
+            }
+            None => scope.query(env.context(&Session::new(p, &env.shared.objects, env.private, true)), false, c)?,
         }
     }
     let (session, _points) = Session::new(p, &env.shared.objects, env.private, true).with_points();
-    let cx = Context { dml_ctes: Some(&dml_ctes), ..env.context(&session) };
-    Ok(plan::select(cx, s, &[])?.1)
+    Ok(plan::body(Context { level: 1, ..env.context(&session) }, s, &[])?.1)
 }
 
 /// Wiersz wartości INSERT: każda przyjmuje typ swojej kolumny.
@@ -104,7 +110,7 @@ fn values(b: &Binder, shape: &Table, targets: &[usize], row: &[Option<Expr>]) ->
 fn insert<P: PageRead>(p: &mut P, env: Env, ins: &Insert) -> Result<Vec<ColumnInfo>> {
     let relation = env.relation(p, &ins.table.name)?;
     let session = Session::new(p, &env.shared.objects, env.private, true);
-    let b = Binder::plain(env.params, env.now, Some(&session));
+    let b = env.binder(&session);
     let target = Target::new(relation, &b, view::Op::Insert)?;
     let shape = target.shape();
     let targets = insert_targets(shape, ins.columns.as_deref())?;
@@ -133,7 +139,7 @@ fn change<P: PageRead>(
 ) -> Result<Vec<ColumnInfo>> {
     let relation = env.relation(p, &table.name)?;
     let session = Session::new(p, &env.shared.objects, env.private, true);
-    let plain = Binder::plain(env.params, env.now, Some(&session));
+    let plain = env.binder(&session);
     let target = Target::new(relation, &plain, op)?;
     let from = from.map(|f| from_side(env, &session, f, visible(table))).transpose()?;
     let (tables, merged) = match &from {
@@ -149,7 +155,7 @@ fn change<P: PageRead>(
 fn merge<P: PageRead>(p: &mut P, env: Env, m: &Merge) -> Result<Vec<ColumnInfo>> {
     let relation = env.relation(p, &m.table.name)?;
     let session = Session::new(p, &env.shared.objects, env.private, true);
-    let plain = Binder::plain(env.params, env.now, Some(&session));
+    let plain = env.binder(&session);
     let target = Target::new(relation, &plain, view::Op::Update)?;
     let shape = target.shape();
     let width = shape.columns.len();
@@ -180,5 +186,7 @@ fn merge<P: PageRead>(p: &mut P, env: Env, m: &Merge) -> Result<Vec<ColumnInfo>>
         }
     }
     let source_width: usize = from.leaves.iter().map(|l| l.table.columns.len()).sum();
-    Ok(bind_items(&Binder { merge_action: Some(width + source_width), ..both }, &m.returning, &[])?.1)
+    let mut shown = tables.clone();
+    shown.rotate_left(1);
+    Ok(bind_items(&Binder { tables: &shown, merge_action: Some(width + source_width), ..both }, &m.returning, &[])?.1)
 }
