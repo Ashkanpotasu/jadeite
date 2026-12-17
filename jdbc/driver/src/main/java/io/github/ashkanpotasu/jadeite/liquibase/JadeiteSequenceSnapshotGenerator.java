@@ -23,7 +23,7 @@ public class JadeiteSequenceSnapshotGenerator extends SequenceSnapshotGenerator 
 
     @Override
     public int getPriority(Class<? extends DatabaseObject> objectType, Database database) {
-        return database instanceof JadeiteDatabase ? super.getPriority(objectType, database) + PRIORITY_DATABASE
+        return Support.isJadeite(database) ? super.getPriority(objectType, database) + PRIORITY_DATABASE
                 : PRIORITY_NONE;
     }
 

@@ -69,7 +69,7 @@ spring.datasource.url=jdbc:jadeite:./data/app.jdt
 spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 ```
 
-Nic więcej: Hibernate (7+) sam wybiera `JadeiteDialect`, a Flyway (12+) – obsługę Jadeite; oba znajdują je w JAR-ze sterownika.
+Nic więcej: Hibernate (6.6+) sam wybiera `JadeiteDialect`, a Flyway (11+) – obsługę Jadeite; oba znajdują je w JAR-ze sterownika.
 Klasę sterownika trzeba podać, bo Spring Boot zgaduje ją z adresu tylko dla baz ze swojej listy. Migracje pisze się jak dla
 PostgreSQL; `ddl-auto=validate` i `create-drop` działają. W testach zamiast `jdbc:h2:mem:testdb` wystarczy `jdbc:jadeite:mem:testdb`. Jedyna różnica w schemacie tworzonym przez Hibernate: `@Lob` to `text`/`bytea`
 (Jadeite nie ma typu `oid`). `Duration` Hibernate zapisuje domyślnie jako `numeric(21)` (tak samo dla PostgreSQL); kolumna `interval`
@@ -77,7 +77,7 @@ wymaga `@JdbcTypeCode(SqlTypes.INTERVAL_SECOND)` albo `hibernate.type.preferred_
 to tekst jak w PostgreSQL (`getString`/`getObject`) albo `getObject(i, Duration.class)` / `getObject(i, Period.class)`
 i `setObject(i, duration)` / `setObject(i, period)`.
 
-Liquibase (5+) też znajduje obsługę Jadeite w JAR-ze sterownika (w changelogu `dbms: jadeite`). Typy przenośne działają
+Liquibase (5+; z Liquibase 4, czyli w Spring Boot 3, wtyczka jeszcze nie działa) też znajduje obsługę Jadeite w JAR-ze sterownika (w changelogu `dbms: jadeite`). Typy przenośne działają
 (`BLOB` → `bytea`, `CLOB` → `text`, `DATETIME` → `timestamp`, `autoIncrement` → `GENERATED ... AS IDENTITY`), podobnie
 `update`, `rollback`, `validate`, `dropAll` (`spring.liquibase.drop-first`) i warunki (`tableExists`, `columnExists`, `indexExists`,
 `sequenceExists`, `foreignKeyConstraintExists`, `sqlCheck`...). Liquibase od wersji 5 ma licencję FSL (nie Apache) – sterownik

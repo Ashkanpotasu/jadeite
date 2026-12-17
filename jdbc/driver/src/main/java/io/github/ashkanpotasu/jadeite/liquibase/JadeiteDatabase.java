@@ -55,7 +55,7 @@ public final class JadeiteDatabase extends AbstractPostgresDatabase {
 
     @Override
     public String getShortName() {
-        return "jadeite";
+        return Support.SHORT_NAME;
     }
 
     @Override

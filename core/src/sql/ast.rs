@@ -39,6 +39,8 @@ pub enum Expr {
     In { expr: Box<Expr>, list: Vec<Expr>, not: bool, pos: usize },
     Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr>, not: bool, pos: usize },
     Cast { expr: Box<Expr>, to: DataType, pos: usize },
+    /// `(a, b)` albo `ROW(a, b)` – tylko w porównaniach (`rowcmp`).
+    Row(Vec<Expr>, usize),
     /// `ARRAY[a, b]`; wewnętrzne `[...]` w `ARRAY[[1, 2], [3, 4]]` też są `Array`.
     Array(Vec<Expr>, usize),
     /// `ARRAY(SELECT ...)`
@@ -489,7 +491,7 @@ impl Expr {
                 call.visit_columns(f);
                 over.partition.iter().chain(over.order.iter().map(|o| &o.expr)).for_each(|e| e.visit_columns(f));
             }
-            Expr::And(l) | Expr::Or(l) | Expr::Call { args: l, .. } | Expr::Array(l, _) => l.iter().for_each(|e| e.visit_columns(f)),
+            Expr::And(l) | Expr::Or(l) | Expr::Call { args: l, .. } | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().for_each(|e| e.visit_columns(f)),
             Expr::Not(e) | Expr::Neg(e, _) | Expr::Plus(e, _) => e.visit_columns(f),
             Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } | Expr::IsUnknown { expr, .. } | Expr::Cast { expr, .. } => {
                 expr.visit_columns(f);

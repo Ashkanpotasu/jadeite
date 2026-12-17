@@ -661,6 +661,38 @@ pub fn estimate(table: &Table, access: &Access, source: &mut impl PageRead) -> R
 
 /// Wybiera najwęższy zakres klucza głównego wynikający z warunków.
 fn choose_primary(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result<Choice> {
+    let choice = primary_by_columns(table, parts, cx)?;
+    if matches!(choice.access, Access::Points(_)) {
+        return Ok(choice);
+    }
+    for p in parts {
+        if let Bound::Or(list) = p
+            && let Some(keys) = keys_of_any(table, list, cx)?
+        {
+            return Ok(Choice { access: Access::Points(keys), fixed: 0, reverse: false, sorted: false });
+        }
+    }
+    Ok(choice)
+}
+
+/// Klucze wierszy dla `x OR y OR ...`, gdy każdy człon sam wyznacza cały klucz główny: `id = 1 OR id = 2`,
+/// a przede wszystkim `(a, b) IN ((1, 2), (3, 4))`, które wiązanie zamienia właśnie na taki warunek.
+fn keys_of_any(table: &Table, list: &[Bound], cx: Subqueries) -> Result<Option<Vec<Vec<u8>>>> {
+    let mut keys = Vec::new();
+    for e in list {
+        let mut parts = Vec::new();
+        conjuncts(e, &mut parts);
+        match primary_by_columns(table, &parts, cx)?.access {
+            Access::Points(found) => keys.extend(found),
+            _ => return Ok(None),
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    Ok(Some(keys))
+}
+
+fn primary_by_columns(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result<Choice> {
     let choice = |access, fixed| Ok(Choice { access, fixed, reverse: false, sorted: false });
     let mut prefix = Vec::new();
     for (n, &col) in table.primary_key.iter().enumerate() {

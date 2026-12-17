@@ -2771,6 +2771,19 @@ impl<'a> Parser<'a> {
         Ok((Expr::Like { expr, pattern: bx(pattern), escape, not, ci, pos }, lh.max(h1).max(h2) + 1))
     }
 
+    /// Pozostałe kolumny krotki `(a, b, ...)` i nawias zamykający.
+    fn row(&mut self, mut items: Vec<Expr>, mut height: usize, pos: usize) -> Result<Tall> {
+        items.extend(self.comma_list(|p| {
+            let (e, h) = p.expr_bp(0)?;
+            height = height.max(h);
+            Ok(e)
+        })?);
+        self.expect_op(")")?;
+        // porównanie `<` krotek zagnieżdża warunki: po dwa poziomy na kolumnę (`rowcmp::compare`)
+        let nested = 2 * items.len();
+        Ok((Expr::Row(items, pos), self.check_height(height + nested)?))
+    }
+
     fn primary(&mut self) -> Result<Tall> {
         let pos = self.pos();
         let e = match self.peek().clone() {
@@ -2788,8 +2801,8 @@ impl<'a> Parser<'a> {
                     return Ok((Expr::Scalar(select, pos), h + 1));
                 }
                 let e = self.expr_bp(0)?;
-                if self.is_op(",") {
-                    return Err(self.unsupported("a row constructor"));
+                if self.eat_op(",") {
+                    return self.row(vec![e.0], e.1, pos);
                 }
                 self.expect_op(")")?;
                 return Ok(e);
@@ -2843,7 +2856,14 @@ impl<'a> Parser<'a> {
                 "current_time" | "current_user" | "session_user" | "user" => {
                     return Err(self.unsupported(&w.to_uppercase()));
                 }
-                "row" | "interval" if matches!(self.peek_at(1), Tok::Op("(")) => {
+                "row" if matches!(self.peek_at(1), Tok::Op("(")) => {
+                    self.i += 2;
+                    if self.eat_op(")") {
+                        return Ok((Expr::Row(Vec::new(), pos), 1));
+                    }
+                    return self.row(Vec::new(), 0, pos);
+                }
+                "interval" if matches!(self.peek_at(1), Tok::Op("(")) => {
                     return Err(self.unsupported(&w.to_uppercase()));
                 }
                 "extract" | "substring" | "trim" | "position" | "overlay" if matches!(self.peek_at(1), Tok::Op("(")) => {

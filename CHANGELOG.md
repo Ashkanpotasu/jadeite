@@ -24,16 +24,25 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
       `.btrim()`, `.replace()` and `.split_part()`; `.boolean()` also accepts numbers and all spellings of a boolean;
     - subscript lists (`$[0, 2 to last]`), the `like_regex` flags `s`, `m` and `q`, hexadecimal, octal and binary numbers, `1_000`, `.5`,
       keys with non-ASCII letters (`$.żółć`), comments, and the escapes `\v` and `\xHH`.
+- **Row comparisons**: `(a, b) = (1, 2)`, `(a, b) IN ((1, 2), (3, 4))`, `(a, b) IN (SELECT x, y ...)`, `(a, b) > ($1, $2)` for keyset
+  pagination, `ROW(...)`, `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, `ANY` and `ALL`, with the NULL rules of PostgreSQL. They use the primary
+  key and indexes. Hibernate sends them for entities with a composite key.
+- Conditions such as `id = 1 OR id = 2`, where every part names a complete primary key, now read those rows directly.
 - Regular expressions: the newline modes `p`, `m` and `s`, both as flags of the `regexp_*` functions and inside the pattern (`(?p)`).
 
 ### Changed
 
 - The native library uses the `mimalloc` allocator on macOS and Alpine Linux (musl), where the system allocator slows down with many
-  threads. On macOS, primary-key reads from 8 threads are about 1.9 times faster and bulk inserts 16% faster. Other platforms keep the system allocator.
+  threads. On macOS, primary-key reads from 8 threads are about 1.9 times faster and bulk inserts 16% faster; on Alpine the reads are 3.5 to
+  4 times faster and bulk inserts 25% faster. Other platforms keep the system allocator.
 - `jsonpath` filters run 25–30% faster.
 
 ### Fixed
 
+- **Spring Boot 3 works**: the Hibernate dialect failed to load with Hibernate 6 (`NoClassDefFoundError: H2DurationIntervalSecondJdbcType`).
+  Hibernate 6.6 and 7 and Flyway 11 and later are now tested.
+- The driver JAR no longer breaks applications that choose their Liquibase 4 database class themselves, such as Keycloak. The Liquibase plugin
+  still needs Liquibase 5.
 - `jsonpath` results that differed from PostgreSQL:
     - with `silent`, the result keeps everything found before the error, and `jsonb_path_exists` and `@?` stop at the first item in `lax` mode;
     - `lax` mode unwraps arrays by one level only, so `$.a` no longer finds keys in arrays inside arrays;

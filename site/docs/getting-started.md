@@ -89,9 +89,9 @@ spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 
 That is all:
 
-- **Hibernate 7+** picks `JadeiteDialect` automatically. `ddl-auto=validate` and `create-drop` work.
-- **Flyway 12+** finds Jadeite support in the driver JAR. Write migrations as you would for PostgreSQL.
-- **Liquibase 5+** also finds it (use `dbms: jadeite` in changelogs). Portable types work (`BLOB` → `bytea`,
+- **Hibernate 6.6+** picks `JadeiteDialect` automatically. `ddl-auto=validate` and `create-drop` work.
+- **Flyway 11+** finds Jadeite support in the driver JAR. Write migrations as you would for PostgreSQL.
+- **Liquibase 5+** (not yet Liquibase 4, which Spring Boot 3 uses) also finds it (use `dbms: jadeite` in changelogs). Portable types work (`BLOB` → `bytea`,
   `CLOB` → `text`, `autoIncrement` → identity). Liquibase 5 is licensed under FSL, so the driver does not bundle it;
   add `spring-boot-starter-liquibase` yourself.
 - Spring Boot needs `driver-class-name`, because it guesses the driver only for databases on its own list.

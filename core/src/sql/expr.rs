@@ -13,6 +13,7 @@ use super::catalog::{Objects, Sequence, Table, View};
 use super::view::Recorder;
 use super::numeric::Numeric;
 use super::plan::{self, Context, SelectPlan};
+use super::rowcmp;
 use super::run::Results;
 use super::datetime::{self, DAY};
 use super::zone;
@@ -104,6 +105,8 @@ pub enum SubqueryKind {
     Exists,
     /// `wyrażenie op ANY/ALL (...)`
     Compare { expr: Bound, op: BinOp, all: bool },
+    /// `(a, b) op ANY/ALL (SELECT x, y ...)`
+    CompareRow { exprs: Vec<Bound>, op: BinOp, all: bool },
     /// `ARRAY(SELECT ...)` z typem elementów (bez parametrów typu).
     Array(DataType),
 }
@@ -216,6 +219,7 @@ impl Bound {
             }
             Bound::Subquery(q) => match &mut q.kind {
                 SubqueryKind::Compare { expr, .. } => vec![expr],
+                SubqueryKind::CompareRow { exprs, .. } => exprs.iter_mut().collect(),
                 _ => vec![],
             },
             Bound::Json(c) => c.args.iter_mut().collect(),
@@ -416,7 +420,7 @@ impl Ty {
 
 pub type Typed = (Bound, Ty);
 
-const BOOL: Ty = Ty::Is(DataType::Boolean);
+pub const BOOL: Ty = Ty::Is(DataType::Boolean);
 
 pub fn no_operator(op: &str, l: Ty, r: Ty) -> Error {
     no_match(format!("operator does not exist: {} {op} {}", l.name(), r.name()))
@@ -1109,6 +1113,15 @@ impl<'a> Binder<'a> {
 
     /// Plan podzapytania i typy jego kolumn. `single` = musi mieć jedną kolumnę.
     fn subquery(&self, s: &Select, single: bool) -> Result<(SelectPlan, DataType)> {
+        let (plan, types) = self.subquery_columns(s)?;
+        if single && types.len() != 1 {
+            return Err(sql_err("42601", "subquery must return only one column"));
+        }
+        Ok((plan, types.first().copied().unwrap_or(DataType::Integer)))
+    }
+
+    /// Plan podzapytania i typy wszystkich jego kolumn.
+    pub fn subquery_columns(&self, s: &Select) -> Result<(SelectPlan, Vec<DataType>)> {
         let session = self.session.ok_or_else(|| sql_err("0A000", "cannot use subquery here"))?;
         let cx = Context {
             session,
@@ -1121,14 +1134,15 @@ impl<'a> Binder<'a> {
             deepest: self.deepest,
         };
         let (plan, columns) = plan::select(cx, s, &[])?;
-        if single && columns.len() != 1 {
-            return Err(sql_err("42601", "subquery must return only one column"));
-        }
-        Ok((plan, columns.first().map_or(DataType::Integer, |c| c.data_type)))
+        Ok((plan, columns.iter().map(|c| c.data_type).collect()))
     }
 
     pub fn bind(&self, e: &Expr) -> Result<Typed> {
+        if rowcmp::involved(e) {
+            return self.bind_rows(e);
+        }
         Ok(match e {
+            Expr::Row(..) => return self.bind_rows(e),
             Expr::Array(list, pos) => at(self.array(list, None), *pos)?,
             Expr::Subscript { .. } | Expr::QuantifiedArray { .. } | Expr::ArraySelect(..) => self.bind_array(e)?,
             Expr::Null => (Bound::Const(Value::Null), Ty::Unknown),
@@ -1535,7 +1549,7 @@ pub fn eval_bool(e: &Bound, row: &[Value], cx: Subqueries) -> Result<Option<bool
     Ok(eval(e, row, cx)?.as_bool())
 }
 
-fn test(op: BinOp, o: Ordering) -> bool {
+pub fn test(op: BinOp, o: Ordering) -> bool {
     match op {
         BinOp::Eq => o.is_eq(),
         BinOp::Ne => o.is_ne(),
@@ -1547,7 +1561,7 @@ fn test(op: BinOp, o: Ordering) -> bool {
 }
 
 /// `None`, gdy któraś strona jest NULL.
-fn cmp(a: &Value, b: &Value) -> Option<Ordering> {
+pub fn cmp(a: &Value, b: &Value) -> Option<Ordering> {
     if a.is_null() || b.is_null() { None } else { Some(compare(a, b)) }
 }
 
@@ -1566,6 +1580,8 @@ pub type Subqueries<'c> = Option<&'c (dyn RunSubquery + 'c)>;
 pub trait RunSubquery {
     /// Wartość podzapytania. `left` = lewa strona IN/ANY/ALL, `row` = wiersz zewnętrzny.
     fn run(&self, q: &Subquery, left: Option<&Value>, row: &[Value]) -> Result<Value>;
+    /// To samo dla [`SubqueryKind::CompareRow`]: `left` = policzona krotka.
+    fn run_row(&self, q: &Subquery, left: &[Value], row: &[Value]) -> Result<Value>;
     fn param(&self, i: usize) -> &Value;
 }
 
@@ -1601,6 +1617,10 @@ fn eval_nested<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result
         }
         Bound::Subquery(q) => {
             let runner = cx.ok_or_else(|| sql_err("0A000", "cannot use subquery here"))?;
+            if let SubqueryKind::CompareRow { exprs, .. } = &q.kind {
+                let left = exprs.iter().map(|e| Ok(eval(e, row, cx)?.into_owned())).collect::<Result<Vec<_>>>()?;
+                return Ok(Cow::Owned(runner.run_row(q, &left, row)?));
+            }
             let left = match &q.kind {
                 SubqueryKind::Compare { expr, .. } => Some(eval(expr, row, cx)?),
                 _ => None,

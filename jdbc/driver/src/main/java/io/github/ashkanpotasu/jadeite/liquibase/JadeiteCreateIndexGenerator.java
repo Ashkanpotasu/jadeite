@@ -11,6 +11,6 @@ import liquibase.statement.core.CreateIndexStatement;
 public class JadeiteCreateIndexGenerator extends CreateIndexGeneratorPostgres {
     @Override
     public boolean supports(CreateIndexStatement statement, Database database) {
-        return database instanceof JadeiteDatabase;
+        return Support.isJadeite(database);
     }
 }

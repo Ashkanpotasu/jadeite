@@ -8189,3 +8189,58 @@ fn moved_columns_match_computed_ones() {
     }
     assert_eq!(show(&db, "SELECT c1, c8 FROM t WHERE id = 3"), "3|2");
 }
+
+/// Krotki: klucz złożony tak, jak pyta o niego Hibernate, stronicowanie po dwóch kolumnach i podzapytania.
+/// Samą logikę (NULL-e, błędy) porównuje z PostgreSQL `data/postgres/rows.sql`.
+#[test]
+fn row_comparisons() {
+    let db = Db::memory().unwrap();
+    db.execute("CREATE TABLE t (a INT, b TEXT, c INT, PRIMARY KEY (a, b))", &[]).unwrap();
+    db.execute("CREATE INDEX t_c ON t (c, a)", &[]).unwrap();
+    db.execute("INSERT INTO t SELECT x / 10, 'k' || x % 10, x % 50 FROM generate_series(0, 1999) x", &[]).unwrap();
+
+    let found = |sql: &str, params: &[Value]| -> Vec<String> {
+        db.query(sql, params).unwrap().map(|r| r.unwrap()).map(|r| format!("{}/{}", r[0], r[1])).collect()
+    };
+    let keys = [1.into(), "k2".into(), 150.into(), "k0".into()];
+    assert_eq!(found("SELECT a, b FROM t WHERE (a, b) IN (($1, $2))", &keys[..2]), ["1/k2"]);
+    assert_eq!(found("SELECT a, b FROM t WHERE (a, b) IN (($1, $2), ($3, $4), (1, 'k2'), (7, NULL))", &keys), ["1/k2", "150/k0"]);
+    assert_eq!(found("SELECT a, b FROM t WHERE (a, b) > (3, 'k8') ORDER BY a, b LIMIT 3", &[]), ["3/k9", "4/k0", "4/k1"]);
+    assert_eq!(found("SELECT a, b FROM t WHERE (a, b) IN (SELECT a, b FROM t WHERE c = 7 AND a < 12)", &[]), ["0/k7", "5/k7", "10/k7"]);
+    assert_eq!(found("SELECT a, b FROM t o WHERE a < 2 AND (b, c) IN (SELECT i.b, i.a + 2 FROM t i WHERE i.a = o.a)", &[]), ["0/k2"]);
+    assert_eq!(show(&db, "SELECT count(*) FROM t WHERE (a, b) NOT IN (SELECT a, b FROM t WHERE a > 1)"), "20");
+    assert_eq!(show(&db, "SELECT count(*) FROM t WHERE (a, b) NOT IN (SELECT a, NULL::text FROM t WHERE a > 1)"), "20");
+
+    // klucz główny i indeks, nie pełny skan
+    for (filter, plan) in [
+        ("(a, b) = (1, 'k1')", "t_pkey"),
+        ("(a, b) IN ((1, 'k1'), (2, 'k2'))", "t_pkey"),
+        ("a = 1 AND b = 'k1' OR a = 2 AND b = 'k2'", "t_pkey"),
+        ("(a, b) > (197, 'k3')", "t_pkey"),
+        ("(a, b) IN (SELECT c, b FROM t WHERE a = 3)", "t_pkey"),
+        ("(c, a) = (1, 5)", "t_c"),
+        ("(c, b) IN ((1, 'k1'), (2, 'k2'))", "t_c"),
+    ] {
+        let explain = show(&db, &format!("EXPLAIN SELECT a FROM t WHERE {filter}"));
+        assert!(explain.lines().any(|l| l.contains("Index Scan") && l.contains(plan)), "{filter}: {explain}");
+    }
+    assert_eq!(db.execute("UPDATE t SET c = -1 WHERE (a, b) IN ((1, 'k1'), (2, 'k2'))", &[]).unwrap(), 2);
+    assert_eq!(db.execute("DELETE FROM t WHERE (a, b) IN (SELECT a, b FROM t WHERE c = -1)", &[]).unwrap(), 2);
+    db.check_integrity().unwrap();
+
+    for (sql, expected) in [
+        ("SELECT (1, 2)", "0A000"),
+        ("SELECT a FROM t GROUP BY (a, b)", "0A000"),
+        ("SELECT (1, 2) = (SELECT 1, 2)", "0A000"),
+        ("SELECT (1, 2) = (1, 2, 3)", "42601"),
+        ("SELECT (1, 2) IN (SELECT 1)", "42601"),
+        ("SELECT (1, 2) = 1", "42883"),
+        ("SELECT (1, 2", "42601"),
+    ] {
+        assert_eq!(code(&db, sql), expected, "{sql}");
+    }
+    // długa krotka w `<` zagnieżdża warunki, więc ma limit; w `=` i krótsza działa
+    let long = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+    assert_eq!(show(&db, &format!("SELECT ({0}) <= ({0})", long(40))), "true");
+    assert_eq!(code(&db, &format!("SELECT ({0}) < ({0})", long(500))), "54001");
+}

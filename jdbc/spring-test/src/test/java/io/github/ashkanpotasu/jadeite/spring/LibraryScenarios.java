@@ -25,8 +25,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import org.hibernate.engine.jdbc.proxy.BlobProxy;
-import org.hibernate.engine.jdbc.proxy.ClobProxy;
+import javax.sql.rowset.serial.SerialBlob;
+import javax.sql.rowset.serial.SerialClob;
 import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -185,7 +185,7 @@ abstract class LibraryScenarios {
     }
 
     @Test
-    void manyTypesAndHqlFunctions() {
+    void manyTypesAndHqlFunctions() throws SQLException {
         Event e = new Event();
         e.kind = Event.Kind.CONCERT;
         e.starts = LocalDateTime.of(2026, 12, 31, 20, 30, 15, 123_456_000);
@@ -201,8 +201,8 @@ abstract class LibraryScenarios {
         e.poster = new byte[100_000];
         e.poster[99_999] = 7;
         e.thumbnail = new byte[] {1, 2, 3};
-        e.recording = BlobProxy.generateProxy(new byte[] {4, 5, 6});
-        e.transcript = ClobProxy.generateProxy("zażółć gęślą jaźń");
+        e.recording = new SerialBlob(new byte[] {4, 5, 6});
+        e.transcript = new SerialClob("zażółć gęślą jaźń".toCharArray());
         e.place = new Event.Place("Kraków", "Rynek Główny 1");
         e.labels.addAll(List.of("muzyka", "plener"));
         e.keywords = new String[] {"jazz", "live", null};

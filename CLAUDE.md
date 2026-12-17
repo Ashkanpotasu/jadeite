@@ -19,8 +19,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19c (pełny `jsonpath`). Trwa pomiar mimalloc 2
-wobec 3 na Linuksie: tymczasowa gałąź `bench-allocator`, kopia robocza `../jadeite-bench`; wyniki wpisać do `docs/benchmarks.md`, potem usunąć obie. **0.6.0 jest gotowa, ale niewydana**: czeka na
+Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19d (próba z PetClinic i Keycloakiem, krotki, Spring Boot 3). **0.6.0 jest gotowa, ale niewydana**: czeka na
 wyjątek od limitu Maven Central albo na styczeń 2027; tag `v0.6.0` trafi na gałąź `release-0.6`, nie na `main` (`RELEASING.md`, „Czeka: 0.6.0”; kopia robocza
 gałęzi: `../jadeite-0.6`). Na `main` trwa
 praca nad 0.7.0 (wersje `0.7.0-SNAPSHOT` w Javie i `0.7.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0. Następny krok: lista „Do zrobienia”.
@@ -115,11 +114,14 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 ✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
 ✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie, ✅ 18t szybszy JOIN i GROUP BY, ✅ 18u szybszy UPDATE po kluczu, ✅ 18v szybsze odczyty z wielu wątków, ✅ 18w szybszy DELETE i duże transakcje, ✅ 18x przegląd przed wydaniem, ✅ 18y kilka zmian tego samego wiersza w `WITH`.
 
-Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19.
+Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6).
 
 Do zrobienia, w tej kolejności (właściciel, 17 grudnia 2026):
-1. **Próba z prawdziwą aplikacją na PostgreSQL:** najpierw Spring PetClinic, potem coś dużego w Javie (np. Keycloak, Metabase – sprawdzić, czy przyjmą obcy
-   sterownik); potem braki, które wyjdą. Programy spoza Javy odpadają, bo nie mamy protokołu PostgreSQL.
+Braki znalezione w próbie 19d (PetClinic działa bez zmian; opis w `docs/history.md`), czekają na decyzję właściciela:
+1. **Liquibase 4** (Spring Boot 3, Keycloak): wtyczka działa tylko z 5. Wpis w `META-INF/services` wskazuje klasę, której nadklasy w 4 nie ma, więc Liquibase 4 pada
+   przy starcie dla każdej bazy. Potrzebna osobna klasa na `PostgresDatabase` i inna rejestracja (np. własny `ServiceLocator`).
+2. **Blokady wierszy:** `FOR UPDATE` na jednym połączeniu i zapis na drugim czekają na siebie (Keycloak trzyma tak blokadę migracji). Duża zmiana modelu.
+3. Drobne: `prepareCall` dla zwykłego SQL (`select current_schema()`), `SET synchronous_commit`, krotka równa podzapytaniu.
 
 Pomysły bez kolejności: wobec SQLite najsłabsze są UPDATE, zapis masowy z indeksami i zakres 20 wierszy z JOIN-em (po 1,6×); dodatkowe sondy zgodności CI dla regex
 (dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
@@ -206,6 +208,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/sets.rs` | UNION/INTERSECT/EXCEPT, VALUES, WITH: zasięg nazw (`Ctes`), wspólne typy kolumn, reguły rekurencji |
 | `src/sql/window.rs` | Funkcje okna: analiza OVER i liczenie po partycjach |
 | `src/sql/order.rs` | Kolejność INNER JOIN-ów (`reorder`, przy każdym wykonaniu) i opis planu dla `EXPLAIN` |
+| `src/sql/rowcmp.rs` | Krotki (0.7.0, 19d): `(a, b) op (c, d)`, `IN`, `IS NULL` zamieniane przy wiązaniu na zwykłe porównania; `(a, b) IN (SELECT ...)` = `SubqueryKind::CompareRow`; zgodność CI w `data/postgres/rows.sql` |
 | `src/sql/run.rs` | Wykonanie planu: `Cx` (źródło stron), `Query`, JOIN-y, podzapytania, grupowanie, sortowanie |
 | `src/sql/exec.rs` | INSERT/UPDATE/DELETE z indeksami i RETURNING, `Rows`, `Row` |
 | `src/sql/exec/describe.rs` | Typy parametrów i kolumny wyniku bez wykonania instrukcji (0.6.0, 18o): `describe`, `infer`, `unset`; testy w `tests/parameters.rs` |
@@ -722,7 +725,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   w środku `mvn deploy`). Tag można przesunąć, dopóki wydanie nie jest opublikowane w portalu; po „Publish” wersja jest na zawsze
   (warunki Sonatype), poprawka = nowa wersja. Po synchronizacji z Central (do ~1 h) artefakt jest w `repo1.maven.org`.
 - **Hibernate i Flyway (9b)** – decyzja właściciela (grudzień 2026): integracja **w JAR-ze sterownika**, wykrywana przez ServiceLoader,
-  Hibernate i Flyway jako zależności `provided` (kto ich nie używa, nie potrzebuje ich klas). Kompilacja z najnowszymi (Hibernate 7.4.18,
+  Hibernate i Flyway jako zależności `provided` (kto ich nie używa, nie potrzebuje ich klas). Dialekt i wtyczka Flyway mają działać też ze Spring Boot 3 (Hibernate 6.6,
+  Flyway 11): pilnuje tego `./mvnw test -Dboot3` (krok CI), więc **nie używaj w nich klas, których nie ma w starszej wersji albo które zmieniły pakiet**. Kompilacja z najnowszymi (Hibernate 7.4.18,
   Flyway 13.15), test akceptacyjny z wersjami Spring Boot 4.2 (7.4.15, 12.11) – używane API jest takie samo. `DatabaseMetaData` to
   zapytania do `information_schema` (TABLE_CAT = NULL jak w pgjdbc, katalog `jadeite`); kody typów jak w `ResultSetMetaData`
   (timestamptz = `TIMESTAMP_WITH_TIMEZONE`), Hibernate porównuje przy `validate` kod albo początek nazwy (`varchar(1)` ↔ `varchar`).
@@ -862,6 +866,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Matematyka `numeric` (0.6.0)**: skalę wyniku wyznacza przybliżony rozmiar wyniku liczony na `f64` z tych samych grup po 4 cyfry co w PostgreSQL
   (`leading`, `ln_exponent`) – nie upraszczać, bo zmieni się liczba cyfr. Potęga całkowita ma osobną drogę (`power_int`), skale jak od PostgreSQL 16.
   `power` jest na `numeric` tylko, gdy żaden argument nie jest `real`/`double precision`; `log(b, x)` istnieje tylko na `numeric`.
+- **Krotki (0.7.0, 19d)**: istnieją tylko w porównaniach (`rowcmp::involved`); gdzie indziej `0A000`. `<` ma postać `a <= x AND (a < x OR reszta)`, żeby pierwszy człon dał zakres
+  na kluczu. `IN` z kilkoma krotkami to OR z AND-ów: `access::keys_of_any` robi z niego punkty klucza głównego (także `id = 1 OR id = 2`), a dołożone `a IN (...)`
+  pozwala użyć indeksu.
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
   idzie jako `double precision`, `numeric` zostaje `numeric`; `extract` zwraca `numeric` (sekundy ze skalą 6), `date_part` – `double`;
   `date_trunc(date)` daje `timestamptz`. Składnia specjalna (`extract(f FROM x)`, `substring(x FROM a FOR b)`, `position(a IN b)`,

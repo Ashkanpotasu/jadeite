@@ -56,7 +56,10 @@ supported); Jadeite never silently does something different.
 - **One writing transaction at a time**, with any number of readers. Readers never wait.
 - **`SELECT ... FOR UPDATE` locks the whole database** until commit, not single rows. Results are the same as in
   PostgreSQL. However, two transactions locking different rows wait for each other, and `SKIP LOCKED` waits instead
-  of skipping.
+  of skipping. An application that holds such a lock on one connection and writes through another one, as Keycloak does during
+  its migrations, waits for itself until the busy timeout.
+- **Rows as values** are not supported: `(a, b)` works only in comparisons, not in a `SELECT` list, `GROUP BY` or `ORDER BY`, and
+  `(a, b) = (SELECT ...)` works only as `IN`, `ANY` and `ALL`.
 - **A long-running reader** keeps the WAL file growing until it finishes.
 - **`ORDER BY ... LIMIT` over a join** stops early only when all `ORDER BY` columns come from one table, an index gives their order, and the
   table is joined with `INNER` or `LEFT JOIN`. Otherwise all matching rows are joined and sorted first.

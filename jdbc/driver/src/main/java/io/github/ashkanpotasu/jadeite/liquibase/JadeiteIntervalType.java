@@ -15,7 +15,7 @@ import liquibase.datatype.LiquibaseDataType;
 public class JadeiteIntervalType extends LiquibaseDataType {
     @Override
     public boolean supports(Database database) {
-        return database instanceof JadeiteDatabase;
+        return Support.isJadeite(database);
     }
 
     /** {@code loadData} jak dla typu nieznanego Liquibase (tak było przed tą klasą). */

@@ -716,3 +716,23 @@ Trzy nasze starsze testy zapisywały złe zachowanie i są poprawione według ko
 Druk różni się od PostgreSQL w jednym miejscu: `(exists (...)).type()` i podobne zachowują nawiasy, bo bez nich tekst nie daje się przeczytać z powrotem (a my właśnie tekst zapisujemy
 w pliku). Testy: `jsonpath_methods`, `random_paths_round_trip` (20 tys. losowych ścieżek: druk i parser, ten sam wynik), najgłębsze ścieżki na stosie 512 KiB, sondy
 `data/postgres/jsonpath_methods.sql`.
+Pętla CI domknięta 17 grudnia 2026: `jsonpath_methods.expected` zgodny od pierwszego razu.
+
+## 19d: próba z prawdziwymi aplikacjami: PetClinic i Keycloak (17 grudnia 2026)
+
+**Spring PetClinic** (Spring Boot 4.2, skrypty SQL dla PostgreSQL) działa po zmianie samego adresu i klasy sterownika: wszystkie testy bez Dockera, test współbieżności 10 razy na
+świeżej bazie, te same testy po TCP, 400 zapisów z 8 procesów naraz i restart po `kill -9`.
+
+**Keycloak 26.8.3** (101 tabel, Liquibase 4.33, Hibernate 7.4) nie działa od ręki, bo na sztywno wybiera klasę Liquibase dla PostgreSQL i sam pyta `pg_class`, `pg_index` i
+`pg_database`. Żeby zobaczyć resztę braków, sterownik był owinięty próbną nakładką (poza repozytorium), która odpowiadała pustym wynikiem na te zapytania, usuwała `FOR UPDATE` z
+blokady migracji, zamieniała `oid` na `bytea` i podawała wersję PostgreSQL 17. Z nią przeszły wszystkie 237 migracji, a potem próba przez API administratora: realm, klienci, role, grupy,
+400 użytkowników z 8 wątków, 200 logowań, odświeżanie sesji, usuwanie, zdarzenia, eksport i restart po `kill -9`, bez błędu SQL poza jednym brakiem: krotkami.
+
+Poprawione:
+- **krotki w porównaniach** (`rowcmp.rs`): Hibernate tak szuka encji z kluczem złożonym, `(a, b) IN ((?, ?))`;
+- **Spring Boot 3 nie działał wcale**: dialekt używał klasy Hibernate, która między wersjami 6 i 7 zmieniła pakiet. Jest własny `DurationJdbcType`, a test akceptacyjny ma profil
+  `-Dboot3` (Spring Boot 3.5, Hibernate 6.6, Flyway 11), też w CI. Znalezione przez PetClinic z lipca 2025;
+- rozszerzenia Liquibase rozpoznają bazę po nazwie (`Support.isJadeite`), bo `instanceof JadeiteDatabase` wywracał Keycloaka z Liquibase 4.
+
+Zostawione do decyzji: obsługa Liquibase 4 i blokady pojedynczych wierszy (lista „Do zrobienia” w `CLAUDE.md`).
+Testy: `row_comparisons`, krotki w `differential.rs` (4000 rund), `LiquibaseFourTest`, sondy `data/postgres/rows.sql` (czekają na `.expected` z CI).

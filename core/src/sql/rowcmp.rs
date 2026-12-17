@@ -1,0 +1,177 @@
+//! Krotki w warunkach: `(a, b) = (1, 2)`, `(a, b) IN ((1, 2), (3, 4))`, `(a, b) < (1, 2)`, `(a, b) IN (SELECT ...)`,
+//! `ROW(a, b) IS NULL`. Hibernate szuka tak encji z kluczem złożonym.
+//!
+//! Porównanie krotek jest zamieniane na zwykłe porównania kolumn, więc klucze i indeksy działają bez osobnego kodu,
+//! a wynik ma tę samą logikę NULL co w PostgreSQL (kolumny po kolei, NULL rozstrzyga dopiero wtedy, gdy na niego
+//! trafimy). Krotka jako wartość (kolumna wyniku, sortowanie, grupowanie) nie istnieje.
+
+use super::ast::{BinOp, Expr, Select};
+use super::expr::{BOOL, Binder, Bound, Subquery, SubqueryKind, Ty, Typed, cmp, comparable, test};
+use super::types::{DataType, Value};
+use crate::error::{Error, Result, no_match, sql_err, sql_err_at};
+
+/// Pary odpowiadających sobie kolumn, już we wspólnych typach.
+type Pairs = Vec<(Bound, Bound)>;
+
+/// Czy wyrażenie to krotka albo porównanie z krotką?
+pub fn involved(e: &Expr) -> bool {
+    let row = |e: &Expr| matches!(e, Expr::Row(..));
+    match e {
+        Expr::Row(..) => true,
+        Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => row(left) || row(right),
+        Expr::In { expr, list, .. } => row(expr) || list.iter().any(row),
+        Expr::Between { expr, low, high, .. } => row(expr) || row(low) || row(high),
+        Expr::IsNull { expr, .. } | Expr::Quantified { expr, .. } => row(expr),
+        _ => false,
+    }
+}
+
+impl Binder<'_> {
+    /// Wiąże wyrażenie, dla którego [`involved`] jest prawdą.
+    #[inline(never)]
+    pub fn bind_rows(&self, e: &Expr) -> Result<Typed> {
+        let bound = match e {
+            Expr::Binary { op, left, right, pos } => compare(*op, self.pairs(op.symbol(), left, right, *pos)?, *pos)?,
+            Expr::Distinct { left, right, not, pos } => {
+                let parts = self.pairs("=", left, right, *pos)?.into_iter();
+                let parts = parts.map(|(l, r)| Bound::Distinct { left: Box::new(l), right: Box::new(r), not: *not }).collect();
+                if *not { Bound::And(parts) } else { Bound::Or(parts) }
+            }
+            Expr::In { expr, list, not, pos } => self.row_in(expr, list, *not, *pos)?,
+            Expr::Between { expr, low, high, not, pos } => {
+                let low = compare(BinOp::Ge, self.pairs(">=", expr, low, *pos)?, *pos)?;
+                let high = compare(BinOp::Le, self.pairs("<=", expr, high, *pos)?, *pos)?;
+                let between = Bound::And(vec![low, high]);
+                if *not { Bound::Not(Box::new(between)) } else { between }
+            }
+            // `IS NOT NULL` = każda kolumna różna od NULL, więc to nie jest zaprzeczenie `IS NULL`
+            Expr::IsNull { expr, not } => {
+                let Expr::Row(items, _) = &**expr else { return Err(unexpected()) };
+                let part = |e| Ok(Bound::IsNull { expr: Box::new(self.bind(e)?.0), not: *not });
+                Bound::And(items.iter().map(part).collect::<Result<_>>()?)
+            }
+            Expr::Quantified { expr, op, all, select, pos } => self.row_quantified(expr, *op, *all, select, *pos)?,
+            Expr::Row(_, pos) => return Err(sql_err_at("0A000", "a row constructor is supported only in comparisons", *pos)),
+            _ => return Err(unexpected()),
+        };
+        Ok((bound, BOOL))
+    }
+
+    /// Kolumny obu krotek parami. Krotka z czymś, co krotką nie jest → błąd jak w PostgreSQL (typ `record`).
+    fn pairs(&self, op: &str, left: &Expr, right: &Expr, pos: usize) -> Result<Pairs> {
+        let (Expr::Row(l, _), Expr::Row(r, _)) = (left, right) else {
+            let name = |e: &Expr| match e {
+                Expr::Row(..) => Ok("record"),
+                // w PostgreSQL działa, u nas jeszcze nie
+                Expr::Scalar(..) => Err(sql_err_at("0A000", "comparing a row with a subquery is supported only with IN, ANY and ALL", pos)),
+                e => Ok(self.bind(e)?.1.name()),
+            };
+            return Err(no_match(format!("operator does not exist: {} {op} {}", name(left)?, name(right)?)).or_at(pos));
+        };
+        if l.len() != r.len() {
+            return Err(sql_err_at("42601", "unequal number of entries in row expressions", pos));
+        }
+        if l.is_empty() {
+            return Err(sql_err_at("0A000", "cannot compare rows of zero length", pos));
+        }
+        let pair = |(l, r)| {
+            let (l, r) = comparable(op, self.bind(l)?, self.bind(r)?).map_err(|e| e.or_at(pos))?;
+            Ok((l.0, r.0))
+        };
+        l.iter().zip(r).map(pair).collect()
+    }
+
+    fn row_in(&self, expr: &Expr, list: &[Expr], not: bool, pos: usize) -> Result<Bound> {
+        let op = if not { BinOp::Ne } else { BinOp::Eq };
+        let items = list.iter().map(|item| self.pairs(op.symbol(), expr, item, pos)).collect::<Result<Vec<_>>>()?;
+        // `a IN (...)` wynika z całego warunku, więc nie zmienia wyniku, a pozwala użyć indeksu zaczynającego się od `a`
+        let first = match &items[..] {
+            [one, _, ..] if !not && items.iter().all(|i| i[0].0 == one[0].0) && !one[0].0.is_volatile() => {
+                let list = items.iter().map(|i| i[0].1.clone()).collect();
+                Some(Bound::In { expr: Box::new(one[0].0.clone()), list, not: false })
+            }
+            _ => None,
+        };
+        let mut parts = items.into_iter().map(|i| compare(op, i, pos)).collect::<Result<Vec<_>>>()?;
+        Ok(match (not, first) {
+            (true, _) => Bound::And(parts),
+            (false, Some(first)) => Bound::And(vec![first, Bound::Or(parts)]),
+            (false, None) if parts.len() == 1 => parts.remove(0),
+            (false, None) => Bound::Or(parts),
+        })
+    }
+
+    fn row_quantified(&self, expr: &Expr, op: BinOp, all: bool, select: &Select, pos: usize) -> Result<Bound> {
+        let Expr::Row(items, _) = expr else { return Err(unexpected()) };
+        let (plan, types) = self.subquery_columns(select).map_err(|e| e.or_at(pos))?;
+        if types.len() != items.len() {
+            let what = if types.len() < items.len() { "few" } else { "many" };
+            return Err(sql_err_at("42601", format!("subquery has too {what} columns"), pos));
+        }
+        let bind = |(e, ty): (&Expr, &DataType)| {
+            let (e, _) = comparable(op.symbol(), self.bind(e)?, (Bound::Agg(0), Ty::Is(*ty))).map_err(|e| e.or_at(pos))?;
+            Ok(e.0)
+        };
+        let exprs = items.iter().zip(&types).map(bind).collect::<Result<_>>()?;
+        Ok(Bound::Subquery(Box::new(Subquery::new(SubqueryKind::CompareRow { exprs, op, all }, plan))))
+    }
+}
+
+/// Wywołanie dla wyrażenia, którego [`involved`] nie wskazało – błąd w kodzie, nie w zapytaniu.
+fn unexpected() -> Error {
+    sql_err("XX000", "unexpected row expression")
+}
+
+/// Warunek `(l1, l2, ...) op (r1, r2, ...)`.
+fn compare(op: BinOp, mut pairs: Pairs, pos: usize) -> Result<Bound> {
+    let one = |op, (l, r): (Bound, Bound)| Bound::Compare(op, Box::new(l), Box::new(r));
+    let (strict, loose) = match op {
+        BinOp::Eq => return Ok(Bound::And(pairs.into_iter().map(|p| one(op, p)).collect())),
+        BinOp::Ne => return Ok(Bound::Or(pairs.into_iter().map(|p| one(op, p)).collect())),
+        BinOp::Lt | BinOp::Le => (BinOp::Lt, BinOp::Le),
+        BinOp::Gt | BinOp::Ge => (BinOp::Gt, BinOp::Ge),
+        _ => return Err(no_match(format!("operator does not exist: record {} record", op.symbol())).or_at(pos)),
+    };
+    // Od końca: `a < x OR (a = x AND reszta)` zapisane jako `a <= x AND (a < x OR reszta)` – to samo także dla NULL,
+    // a pierwszy człon wyznacza zakres na kluczu (stronicowanie `WHERE (a, b) > ($1, $2) ORDER BY a, b`).
+    let last = pairs.pop().ok_or_else(unexpected)?;
+    let rest = pairs.into_iter().rev().fold(one(op, last), |rest, p| {
+        Bound::And(vec![one(loose, p.clone()), Bound::Or(vec![one(strict, p), rest])])
+    });
+    Ok(rest)
+}
+
+/// Porównanie policzonych krotek; `None` = NULL.
+pub fn compare_values(op: BinOp, left: &[Value], right: &[Value]) -> Option<bool> {
+    let mut pairs = left.iter().zip(right).map(|(l, r)| cmp(l, r));
+    match op {
+        BinOp::Eq | BinOp::Ne => {
+            let mut unknown = false;
+            for o in pairs {
+                match o {
+                    None => unknown = true,
+                    Some(o) if o.is_ne() => return Some(op == BinOp::Ne),
+                    Some(_) => {}
+                }
+            }
+            if unknown { None } else { Some(op == BinOp::Eq) }
+        }
+        _ => match pairs.find(|o| o.is_none_or(|o| o.is_ne())) {
+            Some(o) => Some(test(op, o?)),
+            None => Some(test(op, std::cmp::Ordering::Equal)),
+        },
+    }
+}
+
+/// Wynik `krotka op ANY/ALL (wiersze)`.
+pub fn quantified<'v>(left: &[Value], op: BinOp, all: bool, rows: impl Iterator<Item = &'v Vec<Value>>) -> Value {
+    let mut result = Some(all);
+    for row in rows {
+        match compare_values(op, left, row) {
+            Some(r) if r != all => return Value::Boolean(!all),
+            None => result = None,
+            _ => {}
+        }
+    }
+    result.map_or(Value::Null, Value::Boolean)
+}

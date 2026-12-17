@@ -12,7 +12,7 @@ import liquibase.datatype.core.UUIDType;
 public class JadeiteUuidType extends UUIDType {
     @Override
     public boolean supports(Database database) {
-        return database instanceof JadeiteDatabase;
+        return Support.isJadeite(database);
     }
 
     @Override

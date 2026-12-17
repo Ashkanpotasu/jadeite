@@ -1,6 +1,5 @@
 package io.github.ashkanpotasu.jadeite.spring;
 
-import jakarta.persistence.CheckConstraint;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.FetchType;
@@ -20,6 +19,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import org.hibernate.annotations.Check;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 
@@ -41,7 +41,8 @@ public class Book {
     @Column(nullable = false)
     private boolean available = true;
 
-    @Column(check = @CheckConstraint(constraint = "pages > 0"))
+    @Check(constraints = "pages > 0") // następca (JPA 3.2) jest dopiero w Hibernate 7, a test działa też z 6
+    @SuppressWarnings("deprecation")
     private Integer pages;
 
     @Column(name = "external_id", nullable = false)

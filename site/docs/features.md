@@ -16,6 +16,7 @@ PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature n
 | Constraints | `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`, foreign keys (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`) |
 | Generated values | `GENERATED ... AS IDENTITY`, sequences (`nextval`, `setval`) |
 | Indexes | `CREATE [UNIQUE] INDEX`, per-column `ASC`/`DESC`, `NULLS FIRST/LAST` and `INCLUDE` (0.5.0), on expressions (`lower(email)`, `(body->>'email')`), partial (`WHERE deleted_at IS NULL`), GIN, HNSW |
+| Row comparisons | `(a, b) = (1, 2)`, `(a, b) IN ((1, 2), (3, 4))`, `(a, b) IN (SELECT ...)`, `(a, b) > ($1, $2)`, `ROW(...)` (0.7.0) |
 | Transactions | `BEGIN` / `COMMIT` / `ROLLBACK`, savepoints (0.2.0), `SELECT ... FOR UPDATE` / `FOR SHARE` (`NOWAIT`, `SKIP LOCKED`, `OF`) |
 | Sessions | `SET`, `SET LOCAL`, `RESET`, `SHOW`: `TIME ZONE` (0.6.0) and the `hnsw.*` parameters |
 | Metadata | `information_schema` (tables, columns, constraints, sequences, views...) |

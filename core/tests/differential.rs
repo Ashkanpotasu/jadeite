@@ -184,6 +184,18 @@ fn atom(rng: &mut Rng, q: &str) -> String {
             format!("{q}{expr}")
         };
     }
+    if rng.below(12) == 0 {
+        // krotka z dwóch kolumn; stałe do każdej z nich
+        let (c, d) = (&COLS[rng.below(COLS.len())], &COLS[rng.below(COLS.len())]);
+        let row = |rng: &mut Rng| format!("({}, {})", rng.pick(c.consts), rng.pick(d.consts));
+        let left = format!("({q}{}, {q}{})", c.name, d.name);
+        return match rng.below(4) {
+            0 => format!("{left} IN ({}, {}, {})", row(rng), row(rng), row(rng)),
+            1 => format!("{left} NOT IN ({}, {})", row(rng), row(rng)),
+            2 => format!("{left} IS NOT DISTINCT FROM {}", row(rng)),
+            _ => format!("{left} {} {}", rng.pick(&["=", "<>", "<", "<=", ">", ">="]), row(rng)),
+        };
+    }
     let c = &COLS[rng.below(COLS.len())];
     let name = format!("{q}{}", c.name);
     let k = |rng: &mut Rng| rng.pick(c.consts);
@@ -219,9 +231,13 @@ fn pk_pred(rng: &mut Rng) -> String {
         1 => format!("y {} {}", rng.pick(&["=", "<", ">=", ">"]), rng.pick(&["''", "'a'", "'ab'", "'b'", "'c'", "'ż'", "'ba'"])),
         _ => format!("z {} {}", rng.pick(&["=", "<", "IS NOT DISTINCT FROM"]), rng.pick(&["0", "1", "NULL"])),
     };
-    match rng.below(3) {
+    let row = |rng: &mut Rng| format!("({}, {})", rng.pick(&["-3", "0", "2", "7", "NULL"]), rng.pick(&["''", "'a'", "'ab'", "'b'", "NULL"]));
+    match rng.below(6) {
         0 => atom(rng),
         1 => format!("{} AND {}", atom(rng), atom(rng)),
+        2 => format!("(x, y) {}IN ({}, {}, {})", rng.pick(&["", "NOT "]), row(rng), row(rng), row(rng)),
+        3 => format!("(x, y) {} {} AND {}", rng.pick(&["=", "<", "<=", ">", ">=", "<>"]), row(rng), atom(rng)),
+        4 => format!("(x, y) {}IN (SELECT x, y FROM {{P}} WHERE {})", rng.pick(&["", "NOT "]), atom(rng)),
         _ => format!("({} OR {}) AND {}", atom(rng), atom(rng), atom(rng)),
     }
 }

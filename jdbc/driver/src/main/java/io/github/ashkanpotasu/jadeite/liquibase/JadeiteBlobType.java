@@ -18,7 +18,7 @@ import liquibase.datatype.core.BlobType;
 public class JadeiteBlobType extends BlobType {
     @Override
     public boolean supports(Database database) {
-        return database instanceof JadeiteDatabase;
+        return Support.isJadeite(database);
     }
 
     @Override

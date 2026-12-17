@@ -18,6 +18,7 @@ use super::vecfn;
 use super::expr::{AggKind, Aggregate, Bound, RunSubquery, Subqueries, Subquery, SubqueryKind, eval, eval_bool, quantified};
 use super::numeric::Numeric;
 use super::plan::{GroupPlan, Join, Node, NodeKind, SelectPlan, SortKey};
+use super::rowcmp;
 use super::sets::{Recursive, SetPlan};
 use super::srf::Scan;
 use super::array::{self, Array};
@@ -44,7 +45,9 @@ pub struct Cx<'a> {
 pub struct Results {
     /// Pierwsza kolumna.
     values: Vec<Value>,
-    /// Dla IN: skrót wartości → numery w `values`.
+    /// Całe wiersze – tylko dla porównania z krotką.
+    rows: Vec<Vec<Value>>,
+    /// Dla IN: skrót wartości → numery w `values` albo `rows` (wiersze z NULL-em są osobno, pod pustym skrótem).
     index: HashMap<Vec<u8>, Vec<usize>>,
     has_null: bool,
 }
@@ -80,6 +83,30 @@ impl<'a> Cx<'a> {
         Ok(out)
     }
 
+    /// Wszystkie wiersze podzapytania.
+    fn rows(&self, plan: Arc<SelectPlan>) -> Result<Vec<Vec<Value>>> {
+        let mut query = Query::new(plan);
+        let mut out = Vec::new();
+        while let Some(row) = query.next(self)? {
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    /// Jak [`Cx::cached`], ale dla porównania z krotką.
+    fn cached_rows<'q>(&self, q: &'q Subquery) -> Result<&'q Results> {
+        if let Some(r) = q.cache.get() {
+            return Ok(r);
+        }
+        let rows = self.rows(q.plan.clone())?;
+        let mut index: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        for (i, row) in rows.iter().enumerate() {
+            let key = if row.iter().any(Value::is_null) { Vec::new() } else { bucket(row) };
+            index.entry(key).or_default().push(i);
+        }
+        Ok(q.cache.get_or_init(|| Results { values: Vec::new(), rows, index, has_null: false }))
+    }
+
     /// Wynik podzapytania niezależnego od wiersza – liczony raz.
     fn cached<'q>(&self, q: &'q Subquery) -> Result<&'q Results> {
         if let Some(r) = q.cache.get() {
@@ -88,10 +115,10 @@ impl<'a> Cx<'a> {
         let limit = match q.kind {
             SubqueryKind::Exists => 1,
             SubqueryKind::Scalar => 2,
-            SubqueryKind::Compare { .. } | SubqueryKind::Array(_) => usize::MAX,
+            SubqueryKind::Compare { .. } | SubqueryKind::CompareRow { .. } | SubqueryKind::Array(_) => usize::MAX,
         };
         let values = self.values(q.plan.clone(), limit)?;
-        let mut r = Results { has_null: values.iter().any(Value::is_null), values, index: HashMap::new() };
+        let mut r = Results { has_null: values.iter().any(Value::is_null), values, rows: Vec::new(), index: HashMap::new() };
         if matches!(q.kind, SubqueryKind::Compare { op: BinOp::Eq, all: false, .. } | SubqueryKind::Compare { op: BinOp::Ne, all: true, .. }) {
             for (i, v) in r.values.iter().enumerate().filter(|(_, v)| !v.is_null()) {
                 r.index.entry(bucket([v])).or_default().push(i);
@@ -132,6 +159,14 @@ impl<'a> Cx<'a> {
                         }
                         let list = r.values.iter().map(|v| Bound::Const(v.clone())).collect();
                         Bound::In { expr: Box::new(expr.clone()), list, not: false }
+                    }
+                    SubqueryKind::CompareRow { exprs, op: BinOp::Eq, all: false } if exprs.iter().any(keyed) && q.outer.is_empty() => {
+                        let r = self.cached_rows(q)?;
+                        if r.rows.len() > MAX_LOOKUPS {
+                            continue;
+                        }
+                        let equal = |(e, v): (&Bound, &Value)| Bound::Compare(BinOp::Eq, Box::new(e.clone()), Box::new(Bound::Const(v.clone())));
+                        Bound::Or(r.rows.iter().map(|row| Bound::And(exprs.iter().zip(row).map(equal).collect())).collect())
                     }
                     _ => continue,
                 },
@@ -196,6 +231,20 @@ impl<'a> Cx<'a> {
 }
 
 impl RunSubquery for Cx<'_> {
+    fn run_row(&self, q: &Subquery, left: &[Value], row: &[Value]) -> Result<Value> {
+        let SubqueryKind::CompareRow { op, all, .. } = &q.kind else { unreachable!("called only for row comparisons") };
+        if !q.outer.is_empty() {
+            return Ok(rowcmp::quantified(left, *op, *all, self.rows(q.plan_for(row))?.iter()));
+        }
+        let r = self.cached_rows(q)?;
+        if !matches!((op, all), (BinOp::Eq, false) | (BinOp::Ne, true)) || left.iter().any(Value::is_null) {
+            return Ok(rowcmp::quantified(left, *op, *all, r.rows.iter()));
+        }
+        // IN / NOT IN: wystarczy porównać z wierszami o tym samym skrócie i z tymi, które mają NULL
+        let hits = |key: &[u8]| r.index.get(key).into_iter().flatten().map(|&i| &r.rows[i]);
+        Ok(rowcmp::quantified(left, *op, *all, hits(&bucket(left)).chain(hits(&[]))))
+    }
+
     fn param(&self, i: usize) -> &Value {
         self.params.get(i).unwrap_or(&Value::Null)
     }
@@ -217,7 +266,7 @@ impl RunSubquery for Cx<'_> {
             let limit = match q.kind {
                 SubqueryKind::Exists => 1,
                 SubqueryKind::Scalar => 2,
-                SubqueryKind::Compare { .. } | SubqueryKind::Array(_) => usize::MAX,
+                SubqueryKind::Compare { .. } | SubqueryKind::CompareRow { .. } | SubqueryKind::Array(_) => usize::MAX,
             };
             fresh = self.values(q.plan_for(row), limit)?;
             &fresh

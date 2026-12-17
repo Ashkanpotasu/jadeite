@@ -29,7 +29,7 @@ public class JadeiteColumnExistsPrecondition extends ColumnExistsPrecondition {
     @Override
     public void check(Database database, DatabaseChangeLog changeLog, ChangeSet changeSet,
             ChangeExecListener changeExecListener) throws PreconditionFailedException, PreconditionErrorException {
-        if (!(database instanceof JadeiteDatabase) || !(database.getConnection() instanceof JdbcConnection connection)) {
+        if (!Support.isJadeite(database) || !(database.getConnection() instanceof JdbcConnection connection)) {
             super.check(database, changeLog, changeSet, changeExecListener);
             return;
         }

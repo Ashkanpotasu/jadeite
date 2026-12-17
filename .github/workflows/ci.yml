@@ -190,6 +190,10 @@ jobs:
         run: |
           mvnw=./mvnw; [ "$RUNNER_OS" = Windows ] && mvnw=./mvnw.cmd
           $mvnw -B -ntp test "-Djadeite.native.dir=${{ github.workspace }}/natives"
+      - name: ta sama aplikacja na Spring Boot 3.5 (Hibernate 6.6, Flyway 11)
+        if: matrix.os == 'ubuntu-latest' && matrix.java == 25
+        working-directory: jdbc
+        run: ./mvnw -B -ntp test -Dboot3 -pl driver,spring-test "-Djadeite.native.dir=${{ github.workspace }}/natives"
 
   java-alpine:
     name: java 25 (alpine, ${{ matrix.os }})

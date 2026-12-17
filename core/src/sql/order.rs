@@ -439,7 +439,7 @@ fn describe_subqueries(list: Vec<Subquery>, depth: usize, cx: &Cx, out: &mut Vec
         let kind = match q.kind {
             SubqueryKind::Exists => "EXISTS",
             SubqueryKind::Scalar => "scalar",
-            SubqueryKind::Compare { .. } => "IN/ANY/ALL",
+            SubqueryKind::Compare { .. } | SubqueryKind::CompareRow { .. } => "IN/ANY/ALL",
             SubqueryKind::Array(_) => "ARRAY",
         };
         let when = if q.outer.is_empty() { "once" } else { "for each row" };

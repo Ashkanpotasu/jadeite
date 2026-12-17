@@ -20,7 +20,7 @@ public class JadeiteViewDefinitionGenerator extends GetViewDefinitionGenerator {
 
     @Override
     public boolean supports(GetViewDefinitionStatement statement, Database database) {
-        return database instanceof JadeiteDatabase;
+        return Support.isJadeite(database);
     }
 
     @Override

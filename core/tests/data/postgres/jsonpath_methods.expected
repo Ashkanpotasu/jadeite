@@ -1,0 +1,210 @@
+'$.**{2}.a'::jsonpath::text	$.**{2}."a"
+'$.** {1 to 3}.a'::jsonpath::text	$.**{1 to 3}."a"
+'$.**{2 to 2}'::jsonpath::text	$.**{2}
+'$.**{0 to last}'::jsonpath::text	$.**
+'$.**{1 TO LAST}'::jsonpath::text	$.**{1 to last}
+'$.**{last}.b'::jsonpath::text	$.**{last}."b"
+'$.**{last to 2}'::jsonpath::text	$.**{last to 2}
+'$.**{0x10}'::jsonpath::text	$.**{16}
+'$.**{3000000000}'::jsonpath::text	ERROR 22003
+'$.**{-1}'::jsonpath::text	ERROR 42601
+'$.**{1,2}'::jsonpath::text	ERROR 42601
+'$.**{}'::jsonpath::text	ERROR 42601
+'$.bigint().integer().number().decimal()'::jsonpath::text	$.bigint().integer().number().decimal()
+'$.BigInt().LOWER()'::jsonpath::text	$.bigint().lower()
+'$.decimal(5)'::jsonpath::text	$.decimal(5)
+'$.decimal( +5 , -2 )'::jsonpath::text	$.decimal(5,-2)
+'$.decimal(1,2,3)'::jsonpath::text	ERROR 42601
+'$.decimal(1.5)'::jsonpath::text	ERROR 42601
+'$.decimal("1")'::jsonpath::text	ERROR 42601
+'$.lower().upper().initcap().ltrim().rtrim().btrim()'::jsonpath::text	$.lower().upper().initcap().ltrim().rtrim().btrim()
+'$.ltrim("ab").rtrim("\"").btrim("")'::jsonpath::text	$.ltrim("ab").rtrim("\\"").btrim("")
+'$.replace( "a" , "b" ).split_part(",",-1)'::jsonpath::text	$.replace("a","b").split_part(",",-1)
+'$.replace("a")'::jsonpath::text	ERROR 42601
+'$.split_part(",","1")'::jsonpath::text	ERROR 42601
+'$.lower("a")'::jsonpath::text	ERROR 42601
+'$.trim()'::jsonpath::text	ERROR 42601
+'$.lower.replace.split_part.bigint'::jsonpath::text	$."lower"."replace"."split_part"."bigint"
+'$[1, 2 to 3,last]'::jsonpath::text	$[1,2 to 3,last]
+'$[1,]'::jsonpath::text	ERROR 42601
+'$."a"./* komentarz */b'::jsonpath::text	$."a"."b"
+'$.żółć.ключ1'::jsonpath::text	$."żółć"."ключ1"
+'$.a\x62c\u{64}'::jsonpath::text	$."abcd"
+'"\v\x41\z"'::jsonpath::text	"\\u000bAz"
+'"😀"'::jsonpath::text	"😀"
+'"\ud83d"'::jsonpath::text	ERROR 22P02
+'"\ude00"'::jsonpath::text	ERROR 22P02
+'"\xg1"'::jsonpath::text	ERROR 42601
+'0x1F + 0b101 - 0o17'::jsonpath::text	((31 + 5) - 15)
+'1_000.5_0 * .5'::jsonpath::text	(1000.50 * 0.5)
+'1_'::jsonpath::text	ERROR 42601
+'1__0'::jsonpath::text	ERROR 42601
+'0123'::jsonpath::text	ERROR 42601
+'12abc'::jsonpath::text	ERROR 42601
+'1.type()'::jsonpath::text	ERROR 42601
+'1..type()'::jsonpath::text	(1).type()
+'(1).type()'::jsonpath::text	(1).type()
+'(-1).abs()'::jsonpath::text	(-1).abs()
+'-(+1)'::jsonpath::text	-1
+'- $.a - -2'::jsonpath::text	(-$."a" - -2)
+'last'::jsonpath::text	ERROR 42601
+'@'::jsonpath::text	ERROR 42601
+'$[@]'::jsonpath::text	ERROR 42601
+'$ ? (last > 1)'::jsonpath::text	ERROR 42601
+'$[last ? (@ > last)]'::jsonpath::text	$[last?(@ > last)]
+'$ ? (@ like_regex "a" flag "smi")'::jsonpath::text	$?(@ like_regex "a" flag "ism")
+'$ ? (@ like_regex "a" flag "xq")'::jsonpath::text	$?(@ like_regex "a" flag "xq")
+'$ ? (@ like_regex "a" flag "x")'::jsonpath::text	ERROR 0A000
+'$ ? (@ like_regex "a" flag "g")'::jsonpath::text	ERROR 42601
+'$ ? (@ like_regex "(a")'::jsonpath::text	ERROR 2201B
+'$ ? (@ starts with @.a)'::jsonpath::text	ERROR 42601
+'$ ? (@ STARTS WITH $x)'::jsonpath::text	$?(@ starts with $"x")
+'$ ? (@.a)'::jsonpath::text	ERROR 42601
+'($.a > 1) + 1'::jsonpath::text	ERROR 42601
+'(!($.a > 1)) == true'::jsonpath::text	ERROR 42601
+'($.a > 1).type()'::jsonpath::text	($."a" > 1).type()
+'1 < 2 < 3'::jsonpath::text	ERROR 42601
+'$.and.or.not'::jsonpath::text	$."and"."or"."not"
+'TRUE'::jsonpath::text	ERROR 42601
+'STRICT $.a'::jsonpath::text	strict $."a"
+''::jsonpath::text	ERROR 22P02
+'strict'::jsonpath::text	ERROR 42601
+jsonb_path_query_array('{"a": {"b": [1, {"c": 2}]}, "d": 3}', '$.**')	[{"a": {"b": [1, {"c": 2}]}, "d": 3}, {"b": [1, {"c": 2}]}, [1, {"c": 2}], 1, {"c": 2}, 2, 3]
+jsonb_path_query_array('{"a": {"b": [1, {"c": 2}]}, "d": 3}', '$.**{0}')	[{"a": {"b": [1, {"c": 2}]}, "d": 3}]
+jsonb_path_query_array('{"a": {"b": [1, {"c": 2}]}, "d": 3}', '$.**{1}')	[{"b": [1, {"c": 2}]}, 3]
+jsonb_path_query_array('{"a": {"b": [1, {"c": 2}]}, "d": 3}', '$.**{2 to 3}')	[[1, {"c": 2}], 1, {"c": 2}]
+jsonb_path_query_array('{"a": {"b": [1, {"c": 2}]}, "d": 3}', '$.**{2 to last}')	[[1, {"c": 2}], 1, {"c": 2}, 2]
+jsonb_path_query_array('{"a": {"b": [1, {"c": 2}]}, "d": 3}', '$.**{last}')	[1, 2, 3]
+jsonb_path_query_array('{"a": {"b": [1, {"c": 2}]}, "d": 3}', '$.**{3 to 2}')	[]
+jsonb_path_query_array('{"a": {"b": [1, {"c": 2}]}, "d": 3}', '$.**{last to 2}')	[]
+jsonb_path_query_array('{"a": [], "b": {}, "c": null}', '$.**{last}')	[null]
+jsonb_path_query_array('5', '$.**{last}')	[]
+jsonb_path_query_array('5', '$.**{0 to 1}')	[5]
+jsonb_path_query_array('{"a": {"b": 1}}', 'strict $.**.b')	[1]
+jsonb_path_query_array('{"a": {"b": 1}}', 'strict $.**{1}.x')	[]
+jsonb_path_query_array('{"a": {"b": 1}}', 'strict $.**.b.c[5]')	[]
+jsonb_path_query_array('{"a": {"b": 1}}', 'strict $.**.size()')	[]
+jsonb_path_query_array('{"a": {"b": 1}}', 'strict $.**.keyvalue().key')	ERROR 2203C
+jsonb_path_query_array('[[1], [2]]', '$.**{1} ? (@[0] > 1)')	[2]
+jsonb_path_query_array('[[{"a": 1}], {"a": 2}]', '$.a')	[2]
+jsonb_path_query_array('[[{"a": 1}], {"a": 2}]', '$.*')	[2]
+jsonb_path_query_array('[[{"a": 1}], {"a": 2}]', '$[*].a')	[1, 2]
+jsonb_path_query_array('[[1], 2]', '$.abs()')	ERROR 22036
+jsonb_path_query_array('[[1], 2]', '$ ? (@ > 0)')	[[1], 2]
+jsonb_path_query_array('[10, 11, 12, 13]', '$[0, 2 to last, 1]')	[10, 12, 13, 11]
+jsonb_path_query_array('[10, 11, 12, 13]', '$[7, 0]')	[10]
+jsonb_path_query_array('[10, 11, 12, 13]', 'strict $[0, 7]')	ERROR 22033
+jsonb_path_query_array('[10, 11, 12, 13]', 'strict $[0, 7]', '{}', true)	[10]
+jsonb_path_query_array('[10, 11]', '$[10000000000]')	ERROR 22033
+jsonb_path_query_array('[10, 11]', '$["a"]')	ERROR 22033
+jsonb_path_query_array('[10, 11]', '$[1.9, -0.5]')	[11, 10]
+jsonb_path_query_array('[[1, 2, 3], 5]', '$[0][last, last - 1]')	[3, 2]
+jsonb_path_query_array('["12", 1.5, -2.5, " 7 "]', '$.bigint()')	[12, 2, -3, 7]
+jsonb_path_query_array('["12", 1.5, -2.5, " 7 "]', '$.integer()')	[12, 2, -3, 7]
+jsonb_path_query_array('3000000000', '$.bigint()')	[3000000000]
+jsonb_path_query_array('3000000000', '$.integer()')	ERROR 22036
+jsonb_path_query_array('"3000000000"', '$.integer()')	ERROR 22036
+jsonb_path_query_array('"1.5"', '$.integer()')	ERROR 22036
+jsonb_path_query_array('9223372036854775808', '$.bigint()')	ERROR 22036
+jsonb_path_query_array('true', '$.bigint()')	ERROR 22036
+jsonb_path_query_array('{}', '$.integer()')	ERROR 22036
+jsonb_path_query_array('"x"', '$.bigint()', '{}', true)	[]
+jsonb_path_query_array('1234.5678', '$.decimal()')	[1234.5678]
+jsonb_path_query_array('1234.5678', '$.decimal(6)')	[1235]
+jsonb_path_query_array('1234.5678', '$.decimal(6, 2)')	[1234.57]
+jsonb_path_query_array('1234.5678', '$.decimal(6, 3)')	ERROR 22036
+jsonb_path_query_array('1234.5678', '$.decimal(2, -2)')	[1200]
+jsonb_path_query_array('1234.5678', '$.decimal(1, -2)')	ERROR 22036
+jsonb_path_query_array('0.00123', '$.decimal(2, 4)')	[0.0012]
+jsonb_path_query_array('"12.50"', '$.decimal(4, 1)')	[12.5]
+jsonb_path_query_array('"abc"', '$.decimal(4, 1)')	ERROR 22036
+jsonb_path_query_array('"NaN"', '$.decimal()')	ERROR 22036
+jsonb_path_query_array('1', '$.decimal(0)')	ERROR 22023
+jsonb_path_query_array('1', '$.decimal(1001)')	ERROR 22023
+jsonb_path_query_array('1', '$.decimal(5, 1001)')	ERROR 22023
+jsonb_path_query_array('1', '$.decimal(5, -1001)')	ERROR 22023
+jsonb_path_query_array('1', '$.decimal(10000000000)')	ERROR 22036
+jsonb_path_query_array('1', '$.decimal(0)', '{}', true)	[]
+jsonb_path_query_array('["1e3", " 2.50 "]', '$.number()')	[1000, 2.50]
+jsonb_path_query_array('"inf"', '$.number()')	ERROR 22036
+jsonb_path_query_array('null', '$.number()')	ERROR 22036
+jsonb_path_query_array('[1.234567890123456789012345, "1.234567890123456789012345"]', '$.double()')	[1.234567890123456789012345, 1.23456789012346]
+jsonb_path_query_array('"1e400"', '$.double()')	ERROR 22036
+jsonb_path_query_array('1e400', '$.double()')	ERROR 22036
+jsonb_path_query_array('1e-400', '$.double()')	ERROR 22036
+jsonb_path_query_array('"-Infinity"', '$.double()')	ERROR 22036
+jsonb_path_query_array('"a"', '$.double()')	ERROR 22036
+jsonb_path_query_array('false', '$.double()')	ERROR 22036
+jsonb_path_query_array('"1"', '$.abs()')	ERROR 22036
+jsonb_path_query_array('[-1.5, 1.5, -2, -0.0]', '$.ceiling()')	[-1, 2, -2, 0]
+jsonb_path_query_array('[-1.5, 1.5, -2, -0.0]', '$.floor()')	[-2, 1, -2, 0]
+jsonb_path_query_array('["a", 1]', '-$[*]')	ERROR 2203B
+jsonb_path_query_array('{"a": [1, 2]}', '-$.a')	[-1, -2]
+jsonb_path_query_array('[1, 0, -5, "t", "OFF", "yes", true]', '$.boolean()')	[true, false, true, true, false, true, true]
+jsonb_path_query_array('1.0', '$.boolean()')	ERROR 22036
+jsonb_path_query_array('3000000000', '$.boolean()')	ERROR 22036
+jsonb_path_query_array('" true"', '$.boolean()')	ERROR 22036
+jsonb_path_query_array('"o"', '$.boolean()')	ERROR 22036
+jsonb_path_query_array('null', '$.boolean()')	ERROR 22036
+jsonb_path_query_array('[1.50, true, "a"]', '$.string()')	["1.50", "true", "a"]
+jsonb_path_query_array('null', '$.string()')	ERROR 22036
+jsonb_path_query_array('[{}]', '$.string()')	ERROR 22036
+jsonb_path_query_array('"2026-12-17"', '$.date().string()')	["2026-12-17"]
+jsonb_path_query_array('[1, 2]', 'strict $[*].size()')	ERROR 22039
+jsonb_path_query_array('1', '$.keyvalue()')	ERROR 2203C
+jsonb_path_query_array('["AbC dE", "ŻÓŁĆ"]', '$.lower()')	["abc de", "żółć"]
+jsonb_path_query_array('["AbC dE", "żółć"]', '$.upper()')	["ABC DE", "ŻÓŁĆ"]
+jsonb_path_query_array('["heLLo wORLD", "a1b c-d_e"]', '$.initcap()')	["Hello World", "A1b C-D_E"]
+jsonb_path_query_array('"  ab  "', '$.ltrim()')	["ab  "]
+jsonb_path_query_array('"  ab  "', '$.rtrim()')	["  ab"]
+jsonb_path_query_array('"  ab  "', '$.btrim()')	["ab"]
+jsonb_path_query_array('"\t ab\n"', '$.btrim()')	["\\t ab\\n"]
+jsonb_path_query_array('"xyabyx"', '$.ltrim("xy")')	["abyx"]
+jsonb_path_query_array('"xyabyx"', '$.rtrim("xy")')	["xyab"]
+jsonb_path_query_array('"xyabyx"', '$.btrim("")')	["xyabyx"]
+jsonb_path_query_array('"aXbXc"', '$.replace("X", "--")')	["a--b--c"]
+jsonb_path_query_array('"aXbXc"', '$.replace("", "-")')	["aXbXc"]
+jsonb_path_query_array('"a,b,c"', '$.split_part(",", 2)')	["b"]
+jsonb_path_query_array('"a,b,c"', '$.split_part(",", -1)')	["c"]
+jsonb_path_query_array('"a,b,c"', '$.split_part(",", 9)')	[""]
+jsonb_path_query_array('"a,b,c"', '$.split_part(",", 0)')	ERROR 22023
+jsonb_path_query_array('"a,b,c"', '$.split_part(",", 3000000000)')	ERROR 22023
+jsonb_path_query_array('"a,b,c"', '$.split_part("", 1)')	["a,b,c"]
+jsonb_path_query_array('1', '$.lower()')	ERROR 22023
+jsonb_path_query_array('null', '$.btrim()')	ERROR 22023
+jsonb_path_query_array('1', '$.replace("a", "b")', '{}', true)	[]
+jsonb_path_query_array('["a", "B"]', '$[*] ? (@.upper() == "B")')	["B"]
+jsonb_path_query_array('"2026-12-17"', '$.date().lower()')	ERROR 22023
+jsonb_path_query_array('[1, "x", 2]', '$[*].double().abs()', '{}', true)	[1]
+jsonb_path_query_array('[{"a": 1}, {"b": 2}]', 'strict $[*].a.abs()', '{}', true)	[1]
+jsonb_path_exists('[1, "x"]', '$[*].double().abs()')	t
+jsonb_path_exists('["x", 1]', '$[*].double().abs()')	ERROR 22036
+jsonb_path_exists('[1, "x"]', 'strict $[*].double().abs()')	ERROR 22036
+jsonb_path_exists('[1, "x"]', 'strict $[*].double().abs()', '{}', true)	<NULL>
+'["1", 2]'::jsonb @? '-$[*]'	t
+'["1"]'::jsonb @? '-$[*]'	f
+'[1]'::jsonb @? '$[10000000000]'	<NULL>
+jsonb_path_query_array('[[1, "x"], ["x"]]', '$[*] ? (exists (@[*].double()))')	[1]
+jsonb_path_query_array('["abc", "abd", null, 1]', 'strict $ ? (@[*] starts with "ab")')	[]
+jsonb_path_query_array('["abc", "abd", null, 1]', 'strict $ ? ((@[*] starts with "ab") is unknown)')	[["abc", "abd", null, 1]]
+jsonb_path_query_array('["abc", "abd", null, 1]', 'lax $ ? (@[*] starts with "ab")')	["abc", "abd"]
+jsonb_path_query_array('["ab\ncd", "abcd", "x\nab"]', '$[*] ? (@ like_regex "^ab.*d")')	["abcd"]
+jsonb_path_query_array('["ab\ncd", "abcd", "x\nab"]', '$[*] ? (@ like_regex "^ab.*d" flag "s")')	["ab\\ncd", "abcd"]
+jsonb_path_query_array('["ab\ncd", "abcd", "x\nab"]', '$[*] ? (@ like_regex "^AB" flag "im")')	["ab\\ncd", "abcd", "x\\nab"]
+jsonb_path_query_array('["a.b", "axb", "A.B", "***=a"]', '$[*] ? (@ like_regex "a.b" flag "iq")')	["a.b", "A.B"]
+jsonb_path_query_array('["a.b", "axb", "A.B", "***=a"]', '$[*] ? (@ like_regex "***=a" flag "q")')	["***=a"]
+jsonb_path_query_array('["ab\ncd"]', '$[*] ? (@ like_regex "b[^x]c")')	[]
+jsonb_path_query_array('1', '$ ? (@ < $x)', '[1]')	ERROR 22023
+regexp_replace(E'ab\ncd', '.+', 'x', 'p')	x\ncd
+regexp_replace(E'ab\ncd', '^c', 'x', 'p')	ab\ncd
+regexp_replace(E'ab\ncd', '^c', 'x', 'm')	ab\nxd
+regexp_replace(E'ab\ncd', '.+', 'x', 'ns')	x
+regexp_replace(E'ab\ncd', '^c', 'x', 'pw')	ab\nxd
+regexp_replace(E'ab\ncd', '(?p).+', 'x')	x\ncd
+regexp_replace(E'ab\ncd', '(?m)^c', 'x')	ab\nxd
+regexp_replace('ab', 'a b', 'x', 'xt')	ab
+jsonb_path_query_array('[null, 1, {}]', '$[*] <= null')	[true]
+jsonb_path_query_first('null', '$ <= null')	true
+jsonb_path_query_first('null', '$ < null')	false
+jsonb_path_query_first('{}', '$ != null')	true
+'{"a": null}'::jsonb @@ '$.a >= null'	t

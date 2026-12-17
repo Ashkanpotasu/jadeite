@@ -34,6 +34,7 @@ mod numeric;
 mod order;
 mod parser;
 mod plan;
+mod rowcmp;
 mod run;
 mod sets;
 mod settings;
