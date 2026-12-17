@@ -21,6 +21,11 @@ use jadeite::{BackupOptions, Encryption, Error, IndexPart, Interrupt, RestoreOpt
 use conn::{Conn, Cursor, Isolation, Outcome, Settings};
 use wire::{In, Out, sql_error};
 
+/// Systemowy `malloc` na macOS i w musl (Alpine) zwalnia przy wielu wątkach. Dotyczy tylko pamięci tej biblioteki, nie Javy.
+#[cfg(any(target_os = "macos", target_env = "musl"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Wersja protokołu między tą biblioteką a `Native.java`; sterownik odmawia pracy przy niezgodności.
 pub const PROTOCOL: u32 = 18;
 

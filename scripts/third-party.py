@@ -53,6 +53,8 @@ def license_texts(directory, licenses, name):
         texts += [p.read_text(encoding="utf-8").strip() for p in matching]
         if lic == "Apache-2.0":
             texts += [p.read_text(encoding="utf-8").strip() for p in sorted(directory.glob("NOTICE*")) if p.is_file()]
+    # kod w C dołączony do biblioteki ma własnych autorów (np. mimalloc: Microsoft)
+    texts += [p.read_text(encoding="utf-8").strip() for p in sorted(directory.glob("c_src/**/LICENSE*")) if p.is_file()]
     return texts
 
 

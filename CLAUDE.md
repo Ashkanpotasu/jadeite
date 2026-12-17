@@ -19,11 +19,10 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19a (`WITH` przed zmianą danych). **0.6.0 jest gotowa, ale niewydana**: czeka na
+Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19b (`mimalloc` na macOS i Alpine). **0.6.0 jest gotowa, ale niewydana**: czeka na
 wyjątek od limitu Maven Central albo na styczeń 2027; tag `v0.6.0` trafi na gałąź `release-0.6`, nie na `main` (`RELEASING.md`, „Czeka: 0.6.0”; kopia robocza
 gałęzi: `../jadeite-0.6`). Na `main` trwa
-praca nad 0.7.0 (wersje `0.7.0-SNAPSHOT` w Javie i `0.7.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0. Następny krok: wynik workflow `allocator`
-(19b, uruchamia go właściciel: `gh workflow run allocator.yml`), potem lista „Do zrobienia”.
+praca nad 0.7.0 (wersje `0.7.0-SNAPSHOT` w Javie i `0.7.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0. Następny krok: lista „Do zrobienia”.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -78,7 +77,7 @@ nowoczesnej bazy plikowej. Główne zastosowanie: **aplikacje Java**.
 | Zależności         | Minimalne. Obecnie `crc32c`, `getrandom` (losowość z systemu: `gen_random_uuid()`, klucze i nonce) oraz `aes-gcm`, `argon2`, `zeroize` (szyfrowanie; kryptografii nie piszemy sami; czysty Rust, więc łatwa kompilacja na wszystkie systemy) i `lz4_flex` (kompresja LZ4, czysty Rust, tryb bezpieczny bez `unsafe`) oraz `snowball_stemmers_rs` (stemmery Snowball dla pełnego tekstu, wygenerowane oficjalnym kompilatorem Snowball, MIT; algorytmy najnowszego Snowball – 1.1.0 = Snowball 3.2.1, sprawdzone porównaniem plików `.sbl` z repozytorium Snowball; z polskim – decyzja właściciela, grudzień 2026, zamiast `rust-stemmers` ze starym Snowball bez polskiego; ciągnie `serde` i `serde_derive`, bez wyłączenia) i `jiff-tzdb` (0.6.0: same dane stref IANA, 207 KB, bez zależności; aktualizować przed każdym wydaniem). W `ffi/`: `self_cell` (transakcja i wynik pożyczają |
 
 `&Db`, a uchwyt dla Javy musi trzymać bazę razem z nimi – bezpieczna „samo-referencyjna” struktura bez własnego `unsafe`)
-i `zeroize` (hasło w rejestrze otwartych baz). Java: tylko JUnit w testach. Każdą nową zależność uzasadnij. **Zawsze najnowsza wersja** (sprawdź `cargo search <nazwa>`; przy dodawaniu `cargo add`, przy okazji `cargo update`). Dotyczy też Javy (faza 9). |
+i `zeroize` (hasło w rejestrze otwartych baz), a na macOS i musl `mimalloc` **z cechą `v2`** (alokator, kod w C; wersja 3 wywraca proces Javy, `LibraryThreadsTest` – nie zmieniać bez tego testu na macOS i Alpine; decyzja właściciela, grudzień 2026, po pomiarze: na glibc nic nie daje, Windows niemierzony). Java: tylko JUnit w testach. Każdą nową zależność uzasadnij. **Zawsze najnowsza wersja** (sprawdź `cargo search <nazwa>`; przy dodawaniu `cargo add`, przy okazji `cargo update`). Dotyczy też Javy (faza 9). |
 | IDE | Rust: VS Code + rust-analyzer lub RustRover. Część Java (faza 9): IntelliJ IDEA. |
 
 Układ repozytorium (od fazy 9a; workspace Cargo w katalogu głównym, `cargo test` stamtąd testuje `core` i `ffi`):
@@ -115,14 +114,12 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 ✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
 ✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie, ✅ 18t szybszy JOIN i GROUP BY, ✅ 18u szybszy UPDATE po kluczu, ✅ 18v szybsze odczyty z wielu wątków, ✅ 18w szybszy DELETE i duże transakcje, ✅ 18x przegląd przed wydaniem, ✅ 18y kilka zmian tego samego wiersza w `WITH`.
 
-Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`.
+Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine.
 
 Do zrobienia, w tej kolejności (właściciel, 17 grudnia 2026):
-1. **Pomiar `mimalloc` na Linuksie w CI** (`scripts/bench-allocator.py`, workflow `allocator`, glibc i musl), potem decyzja o alokatorze (systemowy `malloc` na macOS nie skaluje się: z `mimalloc` odczyty z 8 wątków
-   przez JDBC 1,8 → 2,9 mln/s; to nowa zależność z kodem w C).
-2. **Braki w `jsonpath`:** `.**{n}`, `.bigint()`/`.integer()`/`.decimal()`, metody tekstowe z PostgreSQL 19 i kody błędów `.double()`/`.number()`/
+1. **Braki w `jsonpath`:** `.**{n}`, `.bigint()`/`.integer()`/`.decimal()`, metody tekstowe z PostgreSQL 19 i kody błędów `.double()`/`.number()`/
    `.boolean()`/`.string()` dla złego typu (u nas 22023, w PostgreSQL 22036).
-3. **Próba z prawdziwą aplikacją na PostgreSQL:** najpierw Spring PetClinic, potem coś dużego w Javie (np. Keycloak, Metabase – sprawdzić, czy przyjmą obcy
+2. **Próba z prawdziwą aplikacją na PostgreSQL:** najpierw Spring PetClinic, potem coś dużego w Javie (np. Keycloak, Metabase – sprawdzić, czy przyjmą obcy
    sterownik); potem braki, które wyjdą. Programy spoza Javy odpadają, bo nie mamy protokołu PostgreSQL.
 
 Pomysły bez kolejności: wobec SQLite najsłabsze są UPDATE, zapis masowy z indeksami i zakres 20 wierszy z JOIN-em (po 1,6×); dodatkowe sondy zgodności CI dla regex

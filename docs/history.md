@@ -691,3 +691,13 @@ Poprawka przeniesiona do 0.6.0 na gałęzi `release-0.6`.
 
 Testy: `with_before_a_data_change`, `late_subqueries_see_the_state_before_the_statement`, `withBeforeDataChange` (JDBC), MERGE i główna instrukcja w teście losowym,
 przerywanie w `statements_are_atomic_at_every_check`. Kolejności wykonania nie sprawdza zadanie CI z PostgreSQL (liczy tylko wyrażenia), tylko testy według jego kodu.
+
+## 19b: `mimalloc` na macOS i Alpine (17 grudnia 2026)
+
+Pomiar w CI (`docs/benchmarks.md`, sesja 42) pokazał duży zysk tylko tam, gdzie systemowy alokator źle znosi wiele wątków: musl i macOS. Biblioteka natywna (`ffi`, nie rdzeń)
+używa tam `mimalloc`, pozostałe platformy zostają przy systemowym. `local_dynamic_tls`, bo bibliotekę ładuje działająca Java. `scripts/third-party.py` dołącza teraz też licencje
+kodu w C z `c_src/` (Microsoft). Skrypt i workflow pomiaru usunięte po decyzji, są w commicie `458efd8`.
+
+Domyślny w bibliotece Rusta mimalloc 3 (3.3.2) wywracał cały proces Javy (SIGSEGV w `mi_thread_init`), gdy bibliotekę załadował wątek, który potem się skończył – tak działa
+`JadeiteServer`. Znalazł to `KeepAliveTest`; benchmark ładował bibliotekę w głównym wątku i niczego nie pokazał. Powtórzone: mimalloc 3 pada 15 razy na 15, mimalloc 2 (2.3.2)
+i systemowy przechodzą 60 na 60, więc włączona jest cecha `v2`. Pilnuje tego `LibraryThreadsTest` (osobny proces Javy, w CI na każdym systemie).

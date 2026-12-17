@@ -364,4 +364,20 @@ wypychanych stron do WAL i ich sumy kontrolne.
 
 Czterdziesta pierwsza sesja – 0.7.0, krok 19b (17 grudnia 2026): `mimalloc` 0.1.52 wobec systemowego `malloc`, `scripts/bench-allocator.py`. macOS arm64, 200 tys. wierszy,
 3 rundy na przemian: odczyt po kluczu z 8 wątków +87% (1,81 → 3,38 mln/s), zapis masowy +20%, pojedyncze odczyty i skan +12–13%, GROUP BY +4%, UPDATE +5%, DELETE +7%, commit
-co wiersz bez zmian; szczyt pamięci −2%. Linux (glibc i musl, x64 i arm64): workflow `allocator`, wynik jeszcze nieznany.
+co wiersz bez zmian; szczyt pamięci −2%.
+
+Czterdziesta druga sesja – to samo na Linuksie w CI (17 grudnia 2026, commit `458efd8`, tam też skrypt; 4 CPU, 1 mln wierszy, 5 rund). Zmiana z `mimalloc`:
+
+| Operacja | glibc x64 | glibc arm64 | musl x64 | musl arm64 |
+|---|---|---|---|---|
+| odczyt po kluczu, 8 wątków | +2% (1,14 mln/s) | −1% (1,40 mln/s) | +154% (180 → 456 tys./s) | +307% (149 → 607 tys./s) |
+| odczyt po kluczu | −2% | +1% | +8% | +16% |
+| zapis masowy | +10% | +14% | +25% | +25% |
+| odczyt wszystkich wierszy | −6% | +2% | +37% | +26% |
+| GROUP BY | −7% | +3% | +23% | +25% |
+| UPDATE | +7% | +3% | +16% | +20% |
+| szczyt pamięci (z 1 GiB sterty Javy) | +101 MiB | +101 MiB | +67 MiB | +66 MiB |
+
+Decyzja właściciela: `mimalloc` tylko na macOS i musl. Na glibc różnice mieszczą się w szumie poza zapisem masowym, a pamięci idzie więcej. Windows niemierzony.
+Powyższe liczby są z mimalloc 3 (domyślny w bibliotece Rusta), który wywracał Javę (`docs/history.md`, 19b). Używamy mimalloc 2: na macOS tak samo szybki
+(8 wątków +95%, 1,79 → 3,49 mln/s; zapis masowy +16%), na musl niemierzony.

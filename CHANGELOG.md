@@ -19,6 +19,11 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - `WITH RECURSIVE` lists may contain data-modifying statements that do not refer to themselves.
 - JDBC: generated keys also work for `INSERT`, `UPDATE` and `DELETE` after a `WITH` list.
 
+### Changed
+
+- The native library uses the `mimalloc` allocator on macOS and Alpine Linux (musl), where the system allocator slows down with many
+  threads. On macOS, primary-key reads from 8 threads are about 1.9 times faster and bulk inserts 16% faster. Other platforms keep the system allocator.
+
 ## [0.6.0] – finished, not yet published
 
 > **Release delayed.** Version 0.6.0 is finished, but it is not in Maven Central yet: the native libraries for 8 platforms make
