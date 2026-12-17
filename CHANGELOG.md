@@ -41,6 +41,8 @@ Focus: PostgreSQL features that applications ask for (upsert, `MERGE`, time zone
       pre-statement snapshot, so the modifications are invisible to reads within the statement but are committed with it.
     - A modifying statement can read the CTEs listed before it, for example
       `WITH moved AS (DELETE ... RETURNING *), saved AS (INSERT INTO archive SELECT * FROM moved) SELECT count(*) FROM moved`.
+    - When several of them change the same row, only the first change takes effect and the others skip the row. Foreign keys are
+      checked after all of them, so their order does not matter (`DELETE` of a parent before its children works).
     - A modifying CTE without `RETURNING` still executes but cannot be referenced (`0A000`); referencing it is the only error.
     - `WITH RECURSIVE` containing a data-modifying statement is rejected (`42P19`); data-modifying CTEs are allowed only at the
       top level (`0A000`) and require a writing transaction (`25006` in a read-only one).

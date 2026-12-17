@@ -669,3 +669,12 @@ Zależności: `cpufeatures`, `hybrid-array`, Spring Boot 4.2.1, Flyway 13.15.0, 
 Testy: `random_changes_match_between_configurations` (te same losowe zmiany danych w bazie z indeksami i małym cache oraz w bazie zwykłej),
 `window_range_offsets_of_every_type`, `data_modifying_ctes_read_earlier_ctes`, `star_order_of_natural_join_and_merge`, `committedChangeCannotBeCancelled`,
 sondy zgodności `window_range.sql`.
+
+## 18y: kilka zmian tego samego wiersza w jednym `WITH` (17 grudnia 2026)
+
+Znalezione przy przygotowaniach do `WITH ... INSERT` jako głównej instrukcji, w gotowej już 0.6.0. Każda zmiana z listy `WITH` czyta stan sprzed instrukcji, więc druga zmiana
+tego samego wiersza pracowała na jego starej wersji: zwykle kończyło się to błędem „index has no entry”, a gdy nie czytała indeksowanej kolumny, indeks po cichu przestawał
+zgadzać się z tabelą. Dwa `INSERT`-y do tabeli bez klucza głównego brały te same numery wierszy (23505). Test losowy z 18x omijał ten przypadek celowo, a nie powinien.
+
+Teraz jak w PostgreSQL: wiersz zmienia tylko pierwsza zmiana (`exec::Changes`), `ON CONFLICT` widzi wiersze wstawione wcześniej w tej samej instrukcji, a klucze obce są
+sprawdzane po wszystkich zmianach. Testy: `several_changes_in_one_with_touch_a_row_once` i trzy losowe zmiany naraz w `random_changes_match_between_configurations`.

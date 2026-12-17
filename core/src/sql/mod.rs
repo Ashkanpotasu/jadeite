@@ -348,7 +348,7 @@ impl Shared {
     ) -> Result<Rows<'a>> {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         let _zone = zone::enter(&settings.zone);
-        let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None };
+        let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None, changes: None };
         if let Some(l) = p.lock() {
             let msg = format!("cannot execute SELECT {} in a read-only transaction", l.clause);
             return Err(sql_err("25006", msg));
@@ -369,7 +369,7 @@ impl Shared {
         let prepared = self.prepare(sql, params)?;
         let clock = OnceCell::new();
         let _zone = zone::enter(&settings.zone);
-        let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None };
+        let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None };
         exec::describe(p, env, &prepared.0.stmt, prepared.returns_rows()).map_err(|e| e.with_char_position(sql))
     }
 
@@ -387,7 +387,7 @@ impl Shared {
     ) -> Result<(u64, Option<Rows<'static>>)> {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         let _zone = zone::enter(&settings.zone);
-        let env = exec::Env { shared: self, params, now: &clock, private: w.schema_changed(), settings, ctes: None };
+        let env = exec::Env { shared: self, params, now: &clock, private: w.schema_changed(), settings, ctes: None, changes: None };
         let out = exec::execute(w, env, &p.0).map_err(|e| e.with_char_position(sql))?;
         Ok((out.count, out.rows.map(|r| r.in_zone(&settings.zone))))
     }

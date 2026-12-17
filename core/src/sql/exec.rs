@@ -3,7 +3,7 @@
 mod describe;
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Index;
 use std::sync::{Arc, Mutex};
@@ -159,11 +159,45 @@ pub(crate) struct Env<'a> {
     pub settings: &'a super::settings::Settings,
     /// Nazwy z WITH widoczne dla zmiany danych, która sama stoi w WITH.
     pub ctes: Option<&'a Ctes<'a>>,
+    /// Wspólny stan zmian danych, gdy w jednej instrukcji (WITH) jest ich kilka.
+    pub changes: Option<&'a Changes>,
+}
+
+/// Zmiany danych z jednej listy WITH. Każda czyta stan sprzed instrukcji, więc musi wiedzieć, których wierszy
+/// dotknęły poprzednie: jak w PostgreSQL wiersz zmienia tylko pierwsza z nich, następne go pomijają.
+#[derive(Default)]
+pub(crate) struct Changes {
+    /// Klucze wierszy wstawionych, zmienionych i usuniętych: (tabela, klucz).
+    touched: RefCell<HashMap<String, HashSet<Vec<u8>>>>,
+    /// Klucze obce: kaskady i sprawdzenia działają dopiero po wszystkich zmianach.
+    effects: RefCell<Effects>,
 }
 
 impl Env<'_> {
     pub(super) fn context<'b>(&'b self, session: &'b (dyn Lookup + 'b)) -> Context<'b> {
         Context { session, params: self.params, reusable: false, now: self.now, outer: None, ctes: self.ctes, level: 0, deepest: None }
+    }
+
+    /// Czy ten wiersz zmieniła już inna zmiana danych z tej samej instrukcji?
+    fn is_touched(&self, t: &Table, key: &[u8]) -> bool {
+        self.changes.is_some_and(|c| c.touched.borrow().get(&t.name).is_some_and(|keys| keys.contains(key)))
+    }
+
+    fn touch(&self, t: &Table, key: &[u8]) {
+        if let Some(c) = self.changes {
+            c.touched.borrow_mut().entry(t.name.clone()).or_default().insert(key.to_vec());
+        }
+    }
+
+    /// Kaskady i sprawdzenia kluczy obcych po zmianie danych; w WITH czekają na koniec całej instrukcji.
+    fn settle(&self, w: &mut WriteView, effects: Effects) -> Result<()> {
+        match self.changes {
+            Some(c) => {
+                c.effects.borrow_mut().append(effects);
+                Ok(())
+            }
+            None => effects.settle(w, *self),
+        }
     }
 
     /// Wiązanie wyrażeń zmiany danych (bez kolumn tabeli).
@@ -429,7 +463,8 @@ pub(crate) fn select<'a>(mut source: Source<'a>, env: Env, p: &Parsed, s: &Selec
 fn select_with_dml_ctes(w: &mut WriteView, env: Env, s: &Select) -> Result<Outcome> {
     let mut snap = w.read_snapshot()?;
     let scope = Ctes::new(None, s)?;
-    let env = Env { ctes: Some(&scope), ..env };
+    let changes = Changes::default();
+    let env = Env { ctes: Some(&scope), changes: Some(&changes), ..env };
     let mut sequences = Vec::new();
     for c in &s.with {
         let Some(dml) = &c.dml else {
@@ -465,6 +500,7 @@ fn select_with_dml_ctes(w: &mut WriteView, env: Env, s: &Select) -> Result<Outco
     sequences.extend(session.into_used());
     let running = (Cx::new(source).with_settings(env.settings), Query::new(Arc::new(plan)));
     let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone() }.into_ready()?;
+    changes.effects.take().settle(w, env)?;
     sequences.iter().try_for_each(|sq| catalog::save_sequence(w, sq))?;
     let names = std::mem::take(&mut *points.lock().unwrap_or_else(|e| e.into_inner()));
     for name in &names {
@@ -1122,7 +1158,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     }
 
     let mut count = 0u64;
-    let mut next_id = if t.primary_key.is_empty() { next_row_id(&mut BTree::new(read_src(read, w), t.tree()))? } else { 0 };
+    let mut next_id = if t.primary_key.is_empty() { next_row_id(&mut BTree::new(&mut *w, t.tree()))? } else { 0 };
     let mut row = vec![Value::Null; t.columns.len()];
     // (stary wiersz dla DO UPDATE, nowy wiersz) – do weryfikacji kluczy obcych po całej instrukcji
     let mut written: Vec<(Option<Vec<Value>>, Vec<Value>)> = Vec::new();
@@ -1147,12 +1183,12 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
             checked_key(&t, &row)?
         };
         if let Some(oc) = &conflict
-            && let Some((existing_key, existing_row)) = find_conflict(read_src(read, w), &t, &oc.arbiters, &key, &row)?
+            && let Some((existing_key, existing_row)) = find_conflict(&mut *w, &t, &oc.arbiters, &key, &row)?
         {
             match &oc.action {
                 BoundConflictAction::Nothing => continue,
                 BoundConflictAction::Update { set, filter, view_base, view_rest } => {
-                    if affected.contains(&existing_key) {
+                    if affected.contains(&existing_key) || env.is_touched(&t, &existing_key) {
                         return Err(sql_err("21000", "ON CONFLICT DO UPDATE command cannot affect row a second time")
                             .with_hint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values."));
                     }
@@ -1198,6 +1234,8 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
                         continue;
                     }
                     let new_key = update_one_row(w, &t, &checks, &existing_key, &existing_row, &new_row)?;
+                    env.touch(&t, &existing_key);
+                    env.touch(&t, &new_key);
                     affected.remove(&existing_key);
                     affected.insert(new_key);
                     match &target.view {
@@ -1218,6 +1256,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
             }
         }
         insert_row(w, &t, &key, &row)?;
+        env.touch(&t, &key);
         if track_affected {
             affected.insert(key);
         }
@@ -1250,7 +1289,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
                 effects.removed(w, env, &t, updated.into_iter())?;
             }
         }
-        effects.settle(w, env)?;
+        env.settle(w, effects)?;
     }
     returning.finish(w, &used, count)
 }
@@ -1300,6 +1339,7 @@ pub(super) fn delete_rows(
     for (key, row) in &rows {
         BTree::new(&mut *w, t.tree()).delete(key)?;
         t.indexes.iter().try_for_each(|ix| remove_index_entry(w, ix, key, row))?;
+        env.touch(t, key);
     }
     effects.removed(w, env, t, rows.iter().map(|(_, row)| (row.as_slice(), None)))
 }
@@ -1323,7 +1363,9 @@ pub(super) fn update_rows(
     for (key, old, new) in &rows {
         check_row(t, &checks, new)?;
         let new_key = if t.primary_key.is_empty() { key.clone() } else { checked_key(t, new)? };
+        env.touch(t, key);
         if new_key != *key {
+            env.touch(t, &new_key);
             BTree::new(&mut *w, t.tree()).delete(key)?;
             t.indexes.iter().try_for_each(|ix| remove_index_entry(w, ix, key, old))?;
             moved.push((new_key, new));
@@ -1469,7 +1511,7 @@ fn change(w: &mut WriteView, env: Env, c: &SharedChange) -> Result<Outcome> {
             update_rows(w, env, &c.table, columns, rows, &mut effects)?;
         }
     }
-    effects.settle(w, env)?;
+    env.settle(w, effects)?;
     Ok(Outcome { count, rows: None })
 }
 
@@ -1516,6 +1558,9 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
     match &from {
         None => {
             for (key, old) in cx.matching(&t, filter.as_ref(), &|_| true, usize::MAX)? {
+                if env.is_touched(&t, &key) {
+                    continue;
+                }
                 let extended = target.extend(&old, Some(&cx))?;
                 if let Some(r) = &rest
                     && eval_bool(r, &extended, Some(&cx))? != Some(true)
@@ -1533,6 +1578,9 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
         }
         Some(_) => {
             for (key, old) in cx.matching(&t, filter.as_ref(), &|_| true, usize::MAX)? {
+                if env.is_touched(&t, &key) {
+                    continue;
+                }
                 let extended = target.extend(&old, Some(&cx))?;
                 let base_len = extended.len();
                 let mut joined = extended.to_vec();
@@ -1573,7 +1621,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
             v.check(&v.extend(row, Some(&cx))?, row, Some(&cx))?;
         }
     }
-    effects.settle(w, env)?;
+    env.settle(w, effects)?;
     returning.finish(w, &used, count)
 }
 
@@ -1583,6 +1631,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
         && let Relation::Table(t) = &relation
         && filter.is_none()
         && returning.is_empty()
+        && env.changes.is_none()
         && env.shared.objects.referrers(w, env.private, &t.name)?.is_empty()
     {
         for ix in &t.indexes {
@@ -1624,6 +1673,9 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
             let cx = Cx::new(Source::Borrowed(read_src(read, w)));
             let mut kept = Vec::new();
             for (key, row) in cx.matching(&t, filter.as_ref(), &|_| true, usize::MAX)? {
+                if env.is_touched(&t, &key) {
+                    continue;
+                }
                 let extended = target.extend(&row, Some(&cx))?;
                 let base_len = extended.len();
                 let mut joined = extended.to_vec();
@@ -1644,6 +1696,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
         }
         None => {
             let mut rows = matching_up_to(read_src(read, w), &t, filter.as_ref(), &|_| true, usize::MAX)?;
+            rows.retain(|(key, _)| !env.is_touched(&t, key));
             if target.view.is_some() {
                 let cx = Cx::new(Source::Borrowed(read_src(read, w)));
                 let mut kept = Vec::with_capacity(rows.len());
@@ -1668,7 +1721,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
     let count = rows.len() as u64;
     let mut effects = Effects::default();
     delete_rows(w, env, &t, rows, &mut effects)?;
-    effects.settle(w, env)?;
+    env.settle(w, effects)?;
     returning.finish(w, &used, count)
 }
 
@@ -2242,7 +2295,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge) -> Result<Outcome> {
         if !deleted.is_empty() {
             effects.removed(w, env, &t, deleted.into_iter())?;
         }
-        effects.settle(w, env)?;
+        env.settle(w, effects)?;
     }
 
     returning.finish(w, &used, count)

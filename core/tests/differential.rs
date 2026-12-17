@@ -526,7 +526,7 @@ fn random_change(rng: &mut Rng) -> (String, Vec<Value>) {
         "(SELECT g AS id, 'k' || (g * 7 % 400) AS k, g % 50 AS a, (g * 3 % 40)::bigint AS b FROM generate_series({from}, {}) g)",
         from + rng.below(40)
     );
-    let sql = match rng.below(17) {
+    let sql = match rng.below(20) {
         // te same teksty z parametrami: druga i kolejne drogą planu z pamięci
         0 => return ("UPDATE t SET a = $1, s = 's' || $2 WHERE id = $3".into(), vec![int(n), int(n % 10), int(id)]),
         1 => return ("UPDATE t SET b = b + 1 WHERE a = $1".into(), vec![int(n)]),
@@ -557,6 +557,19 @@ fn random_change(rng: &mut Rng) -> (String, Vec<Value>) {
         13 => format!("UPDATE t SET {} = {}, s = 's{}' WHERE {}{returning}", rng.pick(&["a", "b"]), number(rng, ""), rng.below(10), change_filter(rng, "")),
         14 => format!("INSERT INTO c SELECT {} + row_number() OVER (ORDER BY id), id, id % 30 FROM t WHERE {} ON CONFLICT (id) DO UPDATE SET n = c.n + 1", rng.below(300), change_filter(rng, "")),
         15 => format!("DELETE FROM t WHERE {}{returning}", change_filter(rng, "")),
+        // kilka zmian w jednej instrukcji, także tych samych wierszy: zmienia je tylko pierwsza
+        16..=18 => {
+            let part = |rng: &mut Rng| match rng.below(6) {
+                0 => format!("DELETE FROM t WHERE {} RETURNING id", change_filter(rng, "")),
+                1 => format!("INSERT INTO t SELECT id, k, a, b FROM {source} x WHERE id % 3 = {} ON CONFLICT DO NOTHING RETURNING id", rng.below(3)),
+                2 => format!("INSERT INTO t SELECT id, k, a, b FROM {source} x WHERE id % 5 = {} ON CONFLICT (id) DO UPDATE SET b = 7 RETURNING id", rng.below(5)),
+                3 => format!("UPDATE c SET n = n + 1, pid = {} WHERE n = {} RETURNING id", rng.below(300), rng.below(30)),
+                4 => format!("DELETE FROM c WHERE n = {} RETURNING id", rng.below(30)),
+                _ => format!("UPDATE t SET {} = {} WHERE {} RETURNING id", rng.pick(&["a", "b"]), number(rng, ""), change_filter(rng, "")),
+            };
+            let (x, y, z) = (part(rng), part(rng), part(rng));
+            format!("WITH x AS ({x}), y AS ({y}), z AS ({z}) SELECT 'x', id FROM x UNION ALL SELECT 'y', id FROM y UNION ALL SELECT 'z', id FROM z")
+        }
         _ => format!("UPDATE c SET pid = {id}, n = {} WHERE id = {}", rng.below(30), rng.below(400)),
     };
     (sql, Vec::new())

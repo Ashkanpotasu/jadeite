@@ -105,6 +105,12 @@ fn still_referenced(child: &Table, f: &ForeignKey, key: &[Value]) -> Error {
 }
 
 impl Effects {
+    /// Dokłada skutki innej zmiany danych z tej samej instrukcji.
+    pub fn append(&mut self, mut other: Effects) {
+        self.cascades.append(&mut other.cascades);
+        self.checks.append(&mut other.checks);
+    }
+
     /// Wiersze tabeli `t` zostały wstawione albo zmienione: (stary, nowy).
     pub fn written<'r>(&mut self, t: &Arc<Table>, rows: impl Iterator<Item = (Option<&'r [Value]>, &'r [Value])> + Clone) {
         for (i, f) in t.foreign.iter().enumerate() {
@@ -141,7 +147,8 @@ impl Effects {
                 let Some((_, new)) = keys.first() else { continue };
                 let child = child.clone();
                 match if new.is_none() { f.on_delete } else { f.on_update } {
-                    Action::Nothing => {
+                    // w WITH wskazujące wiersze może jeszcze usunąć następna zmiana, więc sprawdzenie czeka do końca instrukcji
+                    action if action == Action::Nothing || action == Action::Restrict && env.changes.is_some() => {
                         let keys = keys.into_iter().map(|k| k.0).collect();
                         self.checks.push(KeyCheck { child, foreign: i, keys, parent_changed: true });
                     }

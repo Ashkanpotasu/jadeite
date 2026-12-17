@@ -7542,6 +7542,50 @@ fn data_modifying_ctes_read_earlier_ctes() {
     }
 }
 
+/// Kilka zmian danych w jednym WITH: wiersz zmienia tylko pierwsza (jak w PostgreSQL), a klucze obce są sprawdzane na końcu.
+#[test]
+fn several_changes_in_one_with_touch_a_row_once() {
+    let db = TempDb::with(&[
+        "CREATE TABLE t (id int PRIMARY KEY, a int, b text)",
+        "CREATE INDEX t_a ON t (a)",
+        "CREATE TABLE log (a int)",
+        "CREATE TABLE p (id int PRIMARY KEY)",
+        "CREATE TABLE c (id int PRIMARY KEY, pid int REFERENCES p)",
+        "CREATE TABLE r (id int PRIMARY KEY, pid int REFERENCES p ON DELETE RESTRICT)",
+        "INSERT INTO t SELECT g, g * 10, 'x' FROM generate_series(1, 6) g",
+        "INSERT INTO p VALUES (1), (2), (3)",
+        "INSERT INTO c VALUES (1, 1)",
+        "INSERT INTO r VALUES (1, 2)",
+    ]);
+    let two = |first: &str, second: &str| {
+        let sql = format!("WITH x AS ({first} RETURNING *), y AS ({second} RETURNING *) SELECT (SELECT count(*) FROM x), (SELECT count(*) FROM y)");
+        let result = db.query(&sql, &[]).and_then(|r| r.collect::<Result<Vec<_>, _>>());
+        db.check_integrity().unwrap();
+        result.map_or_else(|e| e.sqlstate().to_string(), |rows| format!("{}|{}", rows[0][0], rows[0][1]))
+    };
+    // druga zmiana nie czyta indeksowanej kolumny: dawniej cofała wartość w wierszu, a indeks zostawał przy nowej
+    assert_eq!(two("UPDATE t SET a = 99 WHERE id = 1", "UPDATE t SET b = 'y' WHERE id = 1"), "1|0");
+    assert_eq!(two("UPDATE t SET a = 98 WHERE id = 2", "DELETE FROM t WHERE id IN (2, 3)"), "1|1");
+    assert_eq!(two("DELETE FROM t WHERE id = 4", "UPDATE t SET a = a + 1 FROM p WHERE t.id = 4"), "1|0");
+    assert_eq!(two("UPDATE t SET id = 50 WHERE id = 5", "DELETE FROM t USING p WHERE t.id IN (5, 50)"), "1|0");
+    assert_eq!(two("DELETE FROM t WHERE id = 6", "INSERT INTO t VALUES (6, 1, 'new')"), "1|1");
+    check(&db, &[("SELECT * FROM t ORDER BY id", "1|99|x; 2|98|x; 6|1|new; 50|50|x"), ("SELECT id FROM t WHERE a = 99", "1")]);
+    // wiersz wstawiony przed chwilą też jest konfliktem
+    assert_eq!(two("INSERT INTO t VALUES (7, 1, 'a')", "INSERT INTO t VALUES (7, 2, 'b') ON CONFLICT DO NOTHING"), "1|0");
+    assert_eq!(two("INSERT INTO t VALUES (8, 1, 'a')", "INSERT INTO t VALUES (8, 2, 'b') ON CONFLICT (id) DO UPDATE SET a = 3"), "21000");
+    assert_eq!(two("INSERT INTO t VALUES (8, 1, 'a')", "INSERT INTO t VALUES (8, 2, 'b')"), "23505");
+    // tabela bez klucza głównego: oba INSERT-y numerują wiersze dalej
+    assert_eq!(two("INSERT INTO log VALUES (1), (2)", "INSERT INTO log VALUES (3)"), "2|1");
+    check(&db, &[("SELECT a FROM log ORDER BY a", "1; 2; 3")]);
+    // klucze obce: kolejność zmian nie ma znaczenia
+    assert_eq!(two("DELETE FROM p WHERE id = 1", "DELETE FROM c"), "1|1");
+    assert_eq!(two("DELETE FROM p WHERE id = 2", "DELETE FROM r"), "1|1");
+    assert_eq!(two("INSERT INTO c VALUES (5, 5)", "INSERT INTO p VALUES (5)"), "1|1");
+    assert_eq!(two("DELETE FROM p WHERE id = 3", "INSERT INTO c VALUES (6, 3)"), "23503");
+    db.query("WITH x AS (DELETE FROM log), y AS (INSERT INTO log VALUES (9)) SELECT 1", &[]).unwrap().for_each(drop);
+    check(&db, &[("SELECT a FROM log", "9")]);
+}
+
 /// Kolejność kolumn `*`: w `NATURAL JOIN` jak pokazuje je lewa strona, w `MERGE ... RETURNING` najpierw źródło.
 #[test]
 fn star_order_of_natural_join_and_merge() {

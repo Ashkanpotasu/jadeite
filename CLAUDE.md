@@ -20,8 +20,8 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18x (przegląd przed wydaniem 0.6.0). **0.6.0 jest gotowa, ale niewydana**: czeka na
-wyjątek od limitu Maven Central albo na styczeń 2027; tag `v0.6.0` trafi na commit `a497a08`, nie na `main` (`RELEASING.md`, „Czeka: 0.6.0”). Na `main` trwa praca
-nad 0.7.0: wersje robocze `0.7.0-SNAPSHOT` (Java) i `0.7.0` (crate-y), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0. Następny krok: lista „Do zrobienia”.
+wyjątek od limitu Maven Central albo na styczeń 2027; tag `v0.6.0` trafi na commit „Apply only the first of several changes to a row”, nie na `main` (`RELEASING.md`, „Czeka: 0.6.0”). Następny krok:
+podbicie wersji do `0.7.0-SNAPSHOT` (Java) i `0.7.0` (crate-y), potem lista „Do zrobienia”; zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -111,19 +111,24 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 
 Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WITH` ze zmianą danych, ✅ 18d `NATURAL JOIN`, ✅ 18e ramki `RANGE`/`GROUPS`,
 ✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
-✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie, ✅ 18t szybszy JOIN i GROUP BY, ✅ 18u szybszy UPDATE po kluczu, ✅ 18v szybsze odczyty z wielu wątków, ✅ 18w szybszy DELETE i duże transakcje, ✅ 18x przegląd przed wydaniem.
+✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie, ✅ 18t szybszy JOIN i GROUP BY, ✅ 18u szybszy UPDATE po kluczu, ✅ 18v szybsze odczyty z wielu wątków, ✅ 18w szybszy DELETE i duże transakcje, ✅ 18x przegląd przed wydaniem, ✅ 18y kilka zmian tego samego wiersza w `WITH`.
 
-Do zrobienia:
-- **`WITH ... INSERT`/`UPDATE`/`DELETE` jako główna instrukcja** (propozycja z 18x, czeka na decyzję właściciela o kolejności).
-- **Luki SQL (opcjonalnie):** w `jsonpath` `.**{n}`, `.bigint()`/`.integer()`/`.decimal()`, metody tekstowe z PostgreSQL 19 i kody błędów `.double()`/`.number()`/
-  `.boolean()`/`.string()` dla złego typu (u nas 22023, w PostgreSQL 22036).
-- **Wydajność (propozycja z benchmarku 18r):** decyzja o alokatorze (systemowy `malloc` na macOS nie skaluje się: z `mimalloc` odczyty z 8 wątków
-  przez JDBC 1,8 → 2,9 mln/s; to nowa zależność z kodem w C, zysk na innych systemach niezmierzony; właściciel: na później, najpierw zmierzyć na Linuksie).
-  Wobec SQLite najsłabsze są: UPDATE, zapis masowy z indeksami i zakres 20 wierszy z JOIN-em (po 1,6×).
-- **Jakość i widoczność:** dodatkowe sondy zgodności CI dla regex
-  (dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
-  `***:a\.b` vs `***=a\.b`, `(?#komentarz)`, `a{1`/`a{`/`a{2}`, `SIMILAR TO` (`%`, `_`, klasy, grupy, `{n}`, eskap),
-  `substring FOR` (z/bez markerów, zły escape), `regexp_instr` occurrence 2/3, split/count z `g`, replacement `\0`/`\1\2`.
+Do zrobienia, w tej kolejności (właściciel, 17 grudnia 2026):
+1. **`WITH ... INSERT`/`UPDATE`/`DELETE` jako główna instrukcja** (przy okazji `MERGE` w `WITH`).
+2. **Pomiar `mimalloc` na Linuksie w CI**, potem decyzja o alokatorze (systemowy `malloc` na macOS nie skaluje się: z `mimalloc` odczyty z 8 wątków
+   przez JDBC 1,8 → 2,9 mln/s; to nowa zależność z kodem w C).
+3. **Braki w `jsonpath`:** `.**{n}`, `.bigint()`/`.integer()`/`.decimal()`, metody tekstowe z PostgreSQL 19 i kody błędów `.double()`/`.number()`/
+   `.boolean()`/`.string()` dla złego typu (u nas 22023, w PostgreSQL 22036).
+4. **Próba z prawdziwą aplikacją na PostgreSQL:** najpierw Spring PetClinic, potem coś dużego w Javie (np. Keycloak, Metabase – sprawdzić, czy przyjmą obcy
+   sterownik); potem braki, które wyjdą. Programy spoza Javy odpadają, bo nie mamy protokołu PostgreSQL.
+
+Pomysły bez kolejności: wobec SQLite najsłabsze są UPDATE, zapis masowy z indeksami i zakres 20 wierszy z JOIN-em (po 1,6×); dodatkowe sondy zgodności CI dla regex
+(dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
+`***:a\.b` vs `***=a\.b`, `(?#komentarz)`, `a{1`/`a{`/`a{2}`, `SIMILAR TO` (`%`, `_`, klasy, grupy, `{n}`, eskap),
+`substring FOR` (z/bez markerów, zły escape), `regexp_instr` occurrence 2/3, split/count z `g`, replacement `\0`/`\1\2`.
+
+Na później, bez decyzji: `COLLATE` (porównania bez wielkości liter), proste funkcje i wyzwalacze, dialekt MariaDB. Dialekt dopiero, gdy ten z PostgreSQL będzie dojrzały, format
+stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sprawdzany na prawdziwym MariaDB, nie jak tryby H2. Warstwy „na dialekty” na zapas nie budujemy.
 
 ### Obowiązujące decyzje właściciela
 
@@ -825,7 +830,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   wszystkie części instrukcji czytają stan sprzed niej (`pager::ReadSnapshot`), zapisy widać dopiero po niej; DML dostaje osobne źródło odczytu
   (`read: &mut Option<&mut dyn PageRead>`), a katalog czyta nadal z pisarza. `exec::select_with_dml_ctes` wykonuje każde CTE raz, po kolei;
   `Prepared::has_modifying_cte` kieruje zapytanie na ścieżkę zapisu. Zmiana widzi wcześniejsze zapytania z listy przez `Env::ctes`, więc wyrażenia zmian
-  danych wiąż przez `Env::binder` (zapytanie widoku ich nie widzi: `view::writable`). `MERGE ... RETURNING *`: najpierw źródło, potem cel. CTE bez RETURNING wolno wykonać, ale nie czytać (0A000).
+  danych wiąż przez `Env::binder` (zapytanie widoku ich nie widzi: `view::writable`). Wiersz zmienia tylko pierwsza z kilku zmian (`Env::is_touched`/`touch`, stan w
+  `exec::Changes`), a skutki kluczy obcych czekają na koniec instrukcji (`Env::settle`). **Nowa droga zapisu wierszy musi wołać `is_touched` i `touch`**, bo stary wiersz
+  czyta ze snapshotu i inaczej rozjechałaby indeks z tabelą. `MERGE ... RETURNING *`: najpierw źródło, potem cel. CTE bez RETURNING wolno wykonać, ale nie czytać (0A000).
 - **`NATURAL JOIN` i ramki okien (0.6.0)**: `NATURAL` to `USING` z nazwami wyznaczonymi w planerze (`plan::natural_columns`, w kolejności `plan::star`).
   Przesunięcie `RANGE` ma typ zależny od kolumny, jak funkcje `in_range` w PostgreSQL (`window::range_offset`, `window::Limit`). Ramki: `FrameMode`
   w AST; `RANGE` z przesunięciem porównuje wartości i wymaga jednej kolumny ORDER BY (42P20), `GROUPS` liczy grupy równych wierszy.
