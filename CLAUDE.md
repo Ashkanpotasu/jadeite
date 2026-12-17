@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18q (`stopKeepAlive` dla baz `mem:`). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
-i `0.6.0` (crate-y). Następny krok: benchmark porównawczy z H2 i SQLite (luki `jsonpath` są opcjonalne).
+Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 18r (benchmark porównawczy z H2 i SQLite). Wersje robocze: `0.6.0-SNAPSHOT` (Java)
+i `0.6.0` (crate-y). Następny krok (propozycja, czeka na zgodę właściciela): `ORDER BY ... LIMIT` z kolejności indeksu przy JOIN-ie.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -85,7 +85,8 @@ jadeite/
 ├── ffi/    ← biblioteka natywna z API w C (crate `jadeite-ffi`, plik `libjadeite_native`)
 ├── jdbc/   ← Maven (rodzic `jadeite-parent`; `./mvnw test` sam woła `cargo build --release -p jadeite-ffi`)
 │   ├── driver/       ← sterownik JDBC (artefakt `jadeite`) + dialekt Hibernate + wtyczki Flyway i Liquibase
-│   └── spring-test/  ← test akceptacyjny Spring Boot + Hibernate + Flyway/Liquibase (niepublikowany)
+│   ├── spring-test/  ← test akceptacyjny Spring Boot + Hibernate + Flyway/Liquibase (niepublikowany)
+│   └── benchmark/    ← porównanie z H2 i SQLite przez JDBC (niepublikowany; CI tylko kompiluje)
 ├── site/   ← strona projektu (MkDocs Material, po angielsku) → GitHub Pages; włącza `CHANGELOG.md` z katalogu głównego
 └── .github/  ← CI (9c): testy na wszystkich systemach, biblioteki 8 platform, wydanie do Maven Central (RELEASING.md)
 ```
@@ -108,12 +109,14 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 
 Zrobione: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WITH` ze zmianą danych, ✅ 18d `NATURAL JOIN`, ✅ 18e ramki `RANGE`/`GROUPS`,
 ✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
-✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`.
+✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`).
 
 Do zrobienia, w tej kolejności:
 - **Luki SQL (opcjonalnie):** w `jsonpath` `.**{n}`, `.bigint()`/`.integer()`/`.decimal()`, metody tekstowe z PostgreSQL 19 i kody błędów `.double()`/`.number()`/
   `.boolean()`/`.string()` dla złego typu (u nas 22023, w PostgreSQL 22036).
-- **Jakość i widoczność:** benchmark porównawczy z H2 i SQLite na stronę; dodatkowe sondy zgodności CI dla regex
+- **Wydajność (propozycja z benchmarku 18r):** `ORDER BY ... LIMIT` z kolejności indeksu przy JOIN-ie (75× wolniej niż SQLite); potem JOIN + GROUP BY,
+  odczyty z wielu wątków przez JDBC, update.
+- **Jakość i widoczność:** dodatkowe sondy zgodności CI dla regex
   (dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
   `***:a\.b` vs `***=a\.b`, `(?#komentarz)`, `a{1`/`a{`/`a{2}`, `SIMILAR TO` (`%`, `_`, klasy, grupy, `{n}`, eskap),
   `substring FOR` (z/bez markerów, zły escape), `regexp_instr` occurrence 2/3, split/count z `g`, replacement `\0`/`\1\2`.
@@ -227,6 +230,7 @@ Do zrobienia, w tej kolejności:
 | `CHANGELOG.md`, `site/` | Historia zmian (Keep a Changelog, po angielsku) i strona projektu: MkDocs Material, workflow `.github/workflows/site.yml` → <https://ashkanpotasu.github.io/jadeite/>; Material kończy wsparcie 5 maja 2027 (następca: Zensical, czyta ten sam `mkdocs.yml`) |
 | `RELEASING.md` | Wydanie do Maven Central: konto, token, klucz GPG, sekrety, tag, ręczne „Publish” w portalu |
 | `jdbc/spring-test/` | Aplikacja Spring Boot (encje, repozytoria, migracje); te same scenariusze na schemacie z Flyway (`validate`) i z Hibernate (`create-drop`), także przez TCP (`TcpServer` + `Tcp*Test`, 0.4.0) |
+| `jdbc/benchmark/` | Benchmark z H2 i SQLite (18r): `Compare` (procesy, rundy, mediany, sumy kontrolne), `Workload` (operacje), `Target` (ustawienia baz); uruchomienie w `pom.xml`, zmienne `BENCH_ROWS`, `BENCH_ROUNDS` |
 
 ### Publiczne API
 ```rust
@@ -942,6 +946,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `RENAME`, wyzwalaczy `INSTEAD OF` i reguł (zapis tylko przez proste widoki), wartości domyślnych kolumn widoku; `nextval`, parametry i `FOR UPDATE` w widoku → `0A000`; zmiana nazwy kolumny,
   której widok używa w `JOIN ... USING` → `0A000`.
 - Podpowiedzi (`hint`) są tylko w części błędów (patrz „Podpowiedzi w błędach”); pozostałe podpowiedzi PostgreSQL można dopisać później.
+- `ORDER BY ... LIMIT` nad JOIN-em łączy i sortuje wszystkie pasujące wiersze, nawet gdy indeks daje kolejność.
 - SQL: brak `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `WITH` przed `INSERT`/`UPDATE`/`DELETE` jako główną instrukcją i `MERGE` w `WITH`, `EXCLUDE` w oknach, dziedziczenia okien, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);

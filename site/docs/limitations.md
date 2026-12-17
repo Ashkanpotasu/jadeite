@@ -59,6 +59,8 @@ supported); Jadeite never silently does something different.
   PostgreSQL. However, two transactions locking different rows wait for each other, and `SKIP LOCKED` waits instead
   of skipping.
 - **A long-running reader** keeps the WAL file growing until it finishes.
+- **`ORDER BY ... LIMIT` over a join** joins and sorts all matching rows first, even when an index already gives the order. Without a
+  join, only the needed rows are read.
 
 ## JDBC
 

@@ -576,3 +576,10 @@ Wybór właściciela. Odrzucone: SQL `SHUTDOWN` (PostgreSQL go nie zna), metoda 
 (przypadkowy wpis w konfiguracji mógłby skasować dane). Odrzucone też zamykanie cudzych połączeń i błąd 55006, gdy są otwarte.
 
 Nowe połączenie z `keepAlive=true` włącza podtrzymywanie z powrotem, więc pulę z tym kluczem w adresie trzeba po wywołaniu zamknąć. Testy: `KeepAliveTest`.
+
+## 18r: benchmark porównawczy z H2 i SQLite (17 grudnia 2026)
+
+Moduł `jdbc/benchmark` (niepublikowany, CI tylko go kompiluje): ten sam kod JDBC dla trzech baz, każda w osobnym procesie JVM, rundy na zmianę, mediany. Sumy
+kontrolne wyników muszą się zgadzać, inaczej program kończy się błędem. Ustawienia baz i tego, co gwarantuje commit, są w `Target.java`.
+
+Wyniki: strona `comparison.md` i `docs/benchmarks.md`. Na stronie są wszystkie wyniki, także przegrane.

@@ -6,7 +6,8 @@ w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; st
 Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika);
 tryb serwerowy jak w H2 (`JadeiteServer`, URL `jdbc:jadeite:tcp://...`).
 
-Strona projektu (po angielsku): **<https://ashkanpotasu.github.io/jadeite/>** – start, funkcje, porównanie z H2/SQLite, ograniczenia.
+Strona projektu (po angielsku): **<https://ashkanpotasu.github.io/jadeite/>** – start, funkcje, porównanie z H2/SQLite
+([z benchmarkiem](https://ashkanpotasu.github.io/jadeite/comparison/#benchmark)), ograniczenia.
 Zmiany w kolejnych wersjach: [CHANGELOG.md](CHANGELOG.md).
 
 ```bash

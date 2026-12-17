@@ -306,3 +306,26 @@ Trzydziesta czwarta sesja – 0.5.0, krok 17c (mediana z 5, na przemian z `e4e64
 `SQL INSERT z indeksem GIN` +5,0%, `SQL JOIN po kluczu` +3,7% (1,20 → 1,25 mln/s), `SQL update po kluczu` +3,3% (519 → 537 tys./s).
 (W pierwszym podejściu 50-procentowy `spill_some` w losowej kolejności `HashMap` razem z `direct` dawał dwa `db.sync()` i dziury w pliku;
 ograniczenie `direct` do `wal.pending.is_empty()` i spójny `spill_some` odwróciły regresje −31…−48% w +11…+110%.)
+
+Trzydziesta piąta sesja – 0.6.0, krok 18r (17 grudnia 2026): porównanie z H2 2.5.252 i SQLite (sqlite-jdbc 3.55.0.0) przez JDBC, moduł `jdbc/benchmark`.
+MacBook Air M5, Java 25, 1 mln wierszy, 2 indeksy, cache 128 MiB, 5 rund na zmianę, mediana (w nawiasie rozrzut max–min):
+
+| Operacja | Jadeite | H2 | SQLite |
+|---|---|---|---|
+| zapis masowy, 2 indeksy (z zamknięciem) | 347 853/s (5%) | 117 547/s (13%) | 587 539/s (2%) |
+| plik po zapisie | 208 MiB | 1860 MiB | 136 MiB |
+| select po kluczu | 511 171/s (4%) | 560 614/s (57%) | 508 924/s (3%) |
+| select po indeksie UNIQUE (tekst) | 335 402/s (5%) | 272 536/s (8%) | 368 129/s (4%) |
+| zakres indeksu, 20 wierszy + JOIN | 954/s (2%) | 1 377/s (4%) | 75 486/s (2%) |
+| odczyt wszystkich wierszy | 2 692 252/s (6%) | 2 286 456/s (4%) | 2 380 249/s (1%) |
+| GROUP BY, 1000 grup | 4 937 096/s (1%) | 4 717 918/s (14%) | 2 779 775/s (2%) |
+| JOIN + GROUP BY | 1 458 768/s (2%) | 5 071 279/s (3%) | 2 733 444/s (1%) |
+| select po kluczu, 8 wątków | 811 954/s (3%) | 1 604 959/s (2%) | 895 409/s (2%) |
+| update po kluczu, 1 transakcja | 409 083/s (1%) | 164 159/s (23%) | 956 013/s (1%) |
+| delete po kluczu, 1 transakcja | 139 911/s (2%) | 57 429/s (11%) | 232 808/s (3%) |
+| insert, commit co wiersz | 29 298/s (4%) | 106 981/s (16%) | 24 054/s (4%) |
+| insert, trwały commit co wiersz | 250/s (3%) | – | 254/s (2%) |
+
+Wnioski do optymalizacji: „zakres + JOIN” sortuje wszystkie ~1000 pasujących wierszy po złączeniu (`EXPLAIN`: `Sort` nad `Nested Loop`), choć indeks daje
+kolejność; bez JOIN-a czytane jest tylko 20. Dalej: JOIN + GROUP BY (3,5× za H2), odczyty z 8 wątków (2× za H2), update (2,3× za SQLite) – przyczyn
+tych trzech jeszcze nie badano. Plik H2 po `SHUTDOWN COMPACT` (osobna próba): 85 MiB.

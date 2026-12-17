@@ -182,8 +182,8 @@ Like H2: a server started from the driver JAR (`JadeiteServer` with `main()`; fl
 
 ## Performance
 
-Measured on a MacBook Air (Apple Silicon), 1 million rows. These are Jadeite's own numbers;
-comparisons with other databases have not been measured yet.
+Measured on a MacBook Air (Apple Silicon), 1 million rows. These are Jadeite's own numbers,
+mostly from the Rust API. For H2 and SQLite through JDBC, see the [comparison](comparison.md#benchmark).
 
 | Operation | Throughput |
 |---|---|
