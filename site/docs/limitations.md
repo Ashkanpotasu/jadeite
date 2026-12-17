@@ -69,7 +69,8 @@ supported); Jadeite never silently does something different.
   a backup or a checkpoint.
 - **Settings are per database:** `busyTimeout` and the other settings are taken from the first connection to a
   database.
-- **In-memory databases** with `keepAlive=true` live until the process ends; there is no `SHUTDOWN` yet.
+- **In-memory databases** cannot be shut down while connections are open: `stopKeepAlive()` (0.6.0) lets the database go with its last
+  connection. There is no `SHUTDOWN` statement.
 
 ## Server mode
 

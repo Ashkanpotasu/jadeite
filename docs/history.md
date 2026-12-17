@@ -566,3 +566,13 @@ pgjdbc ma `getBlob` tylko dla `oid`; nasze zachowanie na `bytea` jest bliższe H
 Pozycje i długości `Clob` liczą się w znakach `char` Javy (emoji = 2), jak w `String`.
 
 Testy: `LobTest` (lokalnie i po TCP, 3 MB zapisane strumieniem po kawałku) oraz pola `java.sql.Blob`/`Clob` encji w teście Spring Boot.
+
+## 18q: `stopKeepAlive` dla baz w pamięci (17 grudnia 2026)
+
+Baza `mem:nazwa` z `keepAlive=true` żyła do końca procesu. `JadeiteConnection.stopKeepAlive()` usuwa odwołanie, które trzyma rejestr w `ffi/src/conn.rs`, więc
+baza znika z ostatnim połączeniem, tak jak bez `keepAlive`. Działa też po TCP (protokół 18).
+
+Wybór właściciela. Odrzucone: SQL `SHUTDOWN` (PostgreSQL go nie zna), metoda statyczna z nazwą bazy (nie działa po TCP), `keepAlive=false` w adresie
+(przypadkowy wpis w konfiguracji mógłby skasować dane). Odrzucone też zamykanie cudzych połączeń i błąd 55006, gdy są otwarte.
+
+Nowe połączenie z `keepAlive=true` włącza podtrzymywanie z powrotem, więc pulę z tym kluczem w adresie trzeba po wywołaniu zamknąć. Testy: `KeepAliveTest`.

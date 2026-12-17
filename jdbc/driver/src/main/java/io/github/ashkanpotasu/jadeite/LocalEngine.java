@@ -75,6 +75,11 @@ final class LocalEngine implements Engine {
     }
 
     @Override
+    public void stopKeepAlive(long conn) throws SQLException {
+        Native.stopKeepAlive(conn);
+    }
+
+    @Override
     public long lastCommit(long conn) throws SQLException {
         return Native.lastCommit(conn);
     }

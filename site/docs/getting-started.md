@@ -55,7 +55,7 @@ try (Connection c = DriverManager.getConnection("jdbc:jadeite:./data/app.jdt")) 
 | `cachePages` | Page cache size (4 KiB pages) | `4096` (16 MiB) |
 | `compression` | LZ4 compression of large values | `true` |
 | `walArchive` | Directory of the WAL archive for point-in-time recovery | none |
-| `keepAlive` | Keep a named in-memory database until the process ends | `false` |
+| `keepAlive` | Keep a named in-memory database until the process ends or `stopKeepAlive()` is called | `false` |
 | `socketTimeout` | TCP read timeout for server connections (`jdbc:jadeite:tcp://...`), in milliseconds (`0` = no limit; 0.5.0) | `0` |
 
 Connections to the same file in one process share one open database. Transactions behave as in PostgreSQL: READ
@@ -70,6 +70,15 @@ COMMITTED by default, and a transaction that only reads never blocks writers.
 | `jdbc:jadeite:mem:` | Private to one connection |
 
 Everything works as with a file except `password` and `walArchive`. `backupTo` writes the database to a file.
+
+To remove a `keepAlive=true` database earlier (0.6.0), turn it off on any connection to it. The database goes away when the last
+connection closes:
+
+```java
+connection.unwrap(JadeiteConnection.class).stopKeepAlive();
+```
+
+A new connection with `keepAlive=true` turns it on again, so if a connection pool has it in its URL, close the pool afterwards.
 
 ## Spring Boot, Hibernate, Flyway and Liquibase
 

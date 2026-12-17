@@ -443,7 +443,7 @@ fn buffered(rows: Rows<'_>) -> Result<Outcome, Error> {
 pub struct Settings {
     pub options: Options,
     password: Option<Zeroizing<String>>,
-    /// `keepAlive=true`: nazwana baza w pamięci żyje do końca procesu, nie do zamknięcia ostatniego połączenia.
+    /// `keepAlive=true`: nazwana baza w pamięci żyje do końca procesu albo [`stop_keep_alive`], nie do zamknięcia ostatniego połączenia.
     keep_alive: bool,
 }
 
@@ -575,6 +575,19 @@ pub fn open(path: &str, settings: Settings) -> Result<Arc<Db>, Error> {
 pub fn release<T>(holder: T) {
     let _open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
     drop(holder);
+}
+
+/// Wyłącza `keepAlive` nazwanej bazy w pamięci: od teraz znika z ostatnim połączeniem. Bez `keepAlive` nic nie zmienia.
+pub fn stop_keep_alive(db: &Arc<Db>) -> Result<(), Error> {
+    let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = open.as_mut().and_then(|o| o.iter_mut().find(|(_, o)| std::ptr::eq(o.db.as_ptr(), Arc::as_ptr(db))));
+    match entry {
+        Some((Key::Memory(_), o)) => {
+            o.keep = None; // wołający trzyma `db`, więc to nigdy nie jest ostatnie odwołanie
+            Ok(())
+        }
+        _ => Err(sql_error("22023", "keepAlive applies only to named in-memory databases (jdbc:jadeite:mem:<name>)")),
+    }
 }
 
 /// Zmienia hasło bazy i to zapamiętane w rejestrze (następne połączenia podają już nowe).

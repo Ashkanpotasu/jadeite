@@ -22,7 +22,7 @@ use conn::{Conn, Cursor, Isolation, Outcome, Settings};
 use wire::{In, Out, sql_error};
 
 /// Wersja protokołu między tą biblioteką a `Native.java`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 17;
+pub const PROTOCOL: u32 = 18;
 
 /// Flaga `jd_execute`: zapytanie o metadane (protokół 10).
 const CATALOG: u32 = 1;
@@ -510,6 +510,19 @@ pub unsafe extern "C" fn jd_checkpoint(conn: u64, out_len: *mut usize) -> *mut u
         let c = self::conn(conn)?;
         let db = lock(&c).db_arc();
         db.checkpoint()
+    })
+}
+
+/// Wyłączenie `keepAlive` nazwanej bazy w pamięci: znika z ostatnim połączeniem (protokół 18).
+///
+/// # Safety
+/// `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_stop_keep_alive(conn: u64, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |_| {
+        let c = self::conn(conn)?;
+        let db = lock(&c).db_arc();
+        conn::stop_keep_alive(&db)
     })
 }
 

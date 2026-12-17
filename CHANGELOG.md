@@ -89,6 +89,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **JDBC: `Blob` and `Clob`**: `getBlob` on `bytea` columns, `getClob` / `getNClob` on text, `createBlob` / `createClob` / `createNClob`,
   and `getObject` / `setObject` with these types. They are in-memory copies: changing one does not change the row until it is passed to
   `setBlob` / `setClob` in an `UPDATE`. `getBlob` on a column other than `bytea`, and `getClob` on `bytea`, give `22003`.
+- **JDBC: `JadeiteConnection.stopKeepAlive()`** ends `keepAlive=true` of a named in-memory database, embedded and over TCP. Open
+  connections keep working, and the database is removed when the last one closes. A new connection with `keepAlive=true` turns it on again.
 
 ### Changed
 

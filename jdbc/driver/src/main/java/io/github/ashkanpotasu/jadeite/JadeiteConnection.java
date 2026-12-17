@@ -136,6 +136,15 @@ public final class JadeiteConnection implements Connection {
     }
 
     /**
+     * Wyłącza {@code keepAlive} nazwanej bazy w pamięci ({@code jdbc:jadeite:mem:nazwa}): otwarte połączenia działają dalej,
+     * a baza i jej dane znikają po zamknięciu ostatniego. Bez {@code keepAlive} nic nie zmienia. Nowe połączenie z
+     * {@code keepAlive=true} włącza je z powrotem – przy puli z tym kluczem w adresie trzeba ją potem zamknąć.
+     */
+    public void stopKeepAlive() throws SQLException {
+        engine.stopKeepAlive(handle());
+    }
+
+    /**
      * Numer ostatniej zatwierdzonej transakcji (rośnie o 1 z każdym commitem, który coś zmienił). Służy jako cel
      * odtwarzania: {@link RestoreTarget#commit(long)}. Punkt przywracania tworzy SQL
      * {@code SELECT pg_create_restore_point('nazwa')}.

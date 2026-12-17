@@ -194,6 +194,11 @@ final class RemoteEngine implements Engine {
     }
 
     @Override
+    public void stopKeepAlive(long conn) throws SQLException {
+        request(new Wire.Writer().u8(STOP_KEEP_ALIVE).u64(conn));
+    }
+
+    @Override
     public long lastCommit(long conn) throws SQLException {
         return request(new Wire.Writer().u8(LAST_COMMIT).u64(conn)).readLong();
     }

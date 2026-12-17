@@ -31,7 +31,8 @@ import java.util.logging.Logger;
  *   <li>{@code cachePages} – rozmiar cache w stronach po 4 KiB (domyślnie 4096 = 16 MiB),</li>
  *   <li>{@code compression} – kompresja dużych wartości, {@code true} (domyślnie) albo {@code false},</li>
  *   <li>{@code walArchive} – katalog archiwum WAL do odtwarzania z dokładnością do transakcji ({@link #restore}),</li>
- *   <li>{@code keepAlive} – tylko nazwana baza w pamięci: {@code true} trzyma ją do końca procesu, także bez połączeń.</li>
+ *   <li>{@code keepAlive} – tylko nazwana baza w pamięci: {@code true} trzyma ją do końca procesu, także bez połączeń
+ *       (wcześniej: {@link JadeiteConnection#stopKeepAlive}).</li>
  * </ul>
  * Te same klucze można podać w {@link Properties} (adres ma pierwszeństwo); nieznane klucze z
  * {@code Properties}, np. {@code user}, są pomijane, a nieznane w adresie dają błąd (literówka). Baza w pamięci

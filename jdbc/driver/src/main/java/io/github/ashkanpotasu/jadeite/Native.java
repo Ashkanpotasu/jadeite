@@ -49,6 +49,7 @@ final class Native {
     private static final MethodHandle BACKUP;
     private static final MethodHandle CHANGE_PASSWORD;
     private static final MethodHandle CHECKPOINT;
+    private static final MethodHandle STOP_KEEP_ALIVE;
     private static final MethodHandle INDEXES;
     private static final MethodHandle LAST_COMMIT;
     private static final MethodHandle RESTORE;
@@ -82,6 +83,7 @@ final class Native {
         BACKUP = handle(linker, lib, "jd_backup", U64, PTR, SIZE, U32, PTR, SIZE);
         CHANGE_PASSWORD = handle(linker, lib, "jd_change_password", U64, PTR, SIZE);
         CHECKPOINT = handle(linker, lib, "jd_checkpoint", U64);
+        STOP_KEEP_ALIVE = handle(linker, lib, "jd_stop_keep_alive", U64);
         INDEXES = handle(linker, lib, "jd_indexes", U64);
         LAST_COMMIT = handle(linker, lib, "jd_last_commit", U64);
         RESTORE = handle(linker, lib, "jd_restore", PTR, SIZE);
@@ -287,6 +289,10 @@ final class Native {
 
     static void checkpoint(long conn) throws SQLException {
         simple(CHECKPOINT, conn);
+    }
+
+    static void stopKeepAlive(long conn) throws SQLException {
+        simple(STOP_KEEP_ALIVE, conn);
     }
 
     /** Indeksy wszystkich tabel widziane przez połączenie (z jego niezatwierdzonymi zmianami). */

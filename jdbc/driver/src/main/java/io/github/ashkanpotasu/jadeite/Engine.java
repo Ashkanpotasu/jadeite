@@ -11,7 +11,7 @@ import java.util.List;
  */
 interface Engine {
     /** Wersja protokołu – musi być równa {@code PROTOCOL} w {@code ffi/src/lib.rs} (FFM i TCP). */
-    int PROTOCOL = 17;
+    int PROTOCOL = 18;
 
     /** Flaga {@link #execute}: zapytanie {@code DatabaseMetaData} (widoki zmaterializowane w {@code information_schema}). */
     int CATALOG = 1;
@@ -21,7 +21,8 @@ interface Engine {
 
     // Rodzaje komunikatów TCP (klient → serwer); odpowiedź ma postać bufora biblioteki natywnej: [status][treść].
     int HANDSHAKE = 0, OPEN = 1, CLOSE = 2, EXECUTE = 3, FETCH = 4, CURSOR_CLOSE = 5, COMMIT = 6, ROLLBACK = 7,
-            SET = 8, BACKUP = 9, CHANGE_PASSWORD = 10, CHECKPOINT = 11, LAST_COMMIT = 12, INDEXES = 13, PING = 14, CANCEL = 15, DESCRIBE = 16;
+            SET = 8, BACKUP = 9, CHANGE_PASSWORD = 10, CHECKPOINT = 11, LAST_COMMIT = 12, INDEXES = 13, PING = 14, CANCEL = 15, DESCRIBE = 16,
+            STOP_KEEP_ALIVE = 17;
 
     /** Długość klucza anulowania, który serwer nadaje połączeniu w odpowiedzi na {@link #HANDSHAKE}. */
     int CANCEL_KEY = 16;
@@ -65,6 +66,9 @@ interface Engine {
     void changePassword(long conn, String password) throws SQLException;
 
     void checkpoint(long conn) throws SQLException;
+
+    /** Wyłącza {@code keepAlive} nazwanej bazy w pamięci. */
+    void stopKeepAlive(long conn) throws SQLException;
 
     /** Numer ostatniej zatwierdzonej transakcji. */
     long lastCommit(long conn) throws SQLException;

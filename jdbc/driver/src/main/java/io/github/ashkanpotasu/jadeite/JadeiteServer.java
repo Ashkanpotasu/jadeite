@@ -18,6 +18,7 @@ import static io.github.ashkanpotasu.jadeite.Engine.OPEN;
 import static io.github.ashkanpotasu.jadeite.Engine.PING;
 import static io.github.ashkanpotasu.jadeite.Engine.ROLLBACK;
 import static io.github.ashkanpotasu.jadeite.Engine.SET;
+import static io.github.ashkanpotasu.jadeite.Engine.STOP_KEEP_ALIVE;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -723,6 +724,7 @@ public final class JadeiteServer implements AutoCloseable {
                     Native.changePassword(c, password);
                 }
                 case CHECKPOINT -> Native.checkpoint(requireConn(r.readLong()));
+                case STOP_KEEP_ALIVE -> Native.stopKeepAlive(requireConn(r.readLong()));
                 case LAST_COMMIT -> w.u64(Native.lastCommit(requireConn(r.readLong())));
                 case INDEXES -> w.raw(Native.indexesRaw(requireConn(r.readLong())).rest());
                 case DESCRIBE -> {
