@@ -8,11 +8,13 @@
 use std::sync::{Arc, RwLock};
 
 use super::ast::*;
+use super::catalog::Table;
 use super::exec::ColumnInfo;
+use super::expr::Bound;
 use super::lexer::{Tok, Token, tokenize};
 use super::plan::SelectPlan;
 use super::interval::IntervalFields;
-use super::types::DataType;
+use super::types::{DataType, Value};
 use super::zone::SessionZone;
 use super::SavepointCommand;
 use crate::error::{Error, Result, sql_err, sql_err_at};
@@ -68,17 +70,46 @@ pub struct Parsed {
     /// Plan zależy tylko od schematu i typów parametrów, więc może służyć wielu wykonaniom.
     pub reusable: bool,
     pub plan: RwLock<Option<Arc<SharedPlan>>>,
+    /// To samo dla prostego UPDATE i DELETE (jedna instrukcja ma najwyżej jeden z tych planów).
+    pub change: RwLock<Option<Arc<SharedChange>>>,
 }
 
-/// Plan zapamiętany dla jednej wersji schematu i jednego zestawu typów parametrów.
-pub struct SharedPlan {
+/// Warunki, w których zapamiętany plan jest ważny: jedna wersja schematu i jeden zestaw typów parametrów.
+pub struct PlanKey {
     pub schema_version: u64,
     /// Strefa sesji: literały są już zamienione na chwile.
     pub zone: Option<Arc<SessionZone>>,
     /// `None` = NULL.
     pub types: Vec<Option<DataType>>,
+}
+
+impl PlanKey {
+    pub fn new(schema_version: u64, zone: &Option<Arc<SessionZone>>, params: &[Value]) -> PlanKey {
+        PlanKey { schema_version, zone: zone.clone(), types: params.iter().map(Value::data_type).collect() }
+    }
+
+    pub fn fits(&self, schema_version: u64, zone: &Option<Arc<SessionZone>>, params: &[Value]) -> bool {
+        self.schema_version == schema_version
+            && self.zone == *zone
+            && self.types.iter().copied().eq(params.iter().map(Value::data_type))
+    }
+}
+
+pub struct SharedPlan {
+    pub key: PlanKey,
     pub plan: Arc<SelectPlan>,
     pub columns: Arc<[ColumnInfo]>,
+}
+
+/// Związany UPDATE albo DELETE na jednej tabeli, bez FROM i RETURNING.
+pub struct SharedChange {
+    pub key: PlanKey,
+    pub table: Arc<Table>,
+    pub filter: Option<Bound>,
+    /// UPDATE: zmieniane kolumny i ich nowe wartości; DELETE: `None`.
+    pub set: Option<(Vec<usize>, Vec<Bound>)>,
+    /// Czy po zmianie wiersza potrzebne są jeszcze jego stare wartości (indeksy, klucze obce).
+    pub keeps_old: bool,
 }
 
 /// Plan z podzapytaniem lub WITH przechowuje jego wynik, `now()` jest w planie stałą, a tabele systemowe
@@ -94,7 +125,7 @@ pub fn parse(sql: &str) -> Result<Parsed> {
     let mut p = Parser::new(sql)?;
     while p.eat_op(";") {}
     if p.peek() == &Tok::Eof {
-        return Ok(Parsed { stmt: Statement::Empty, params: 0, sequences: false, lock: None, reusable: false, plan: RwLock::default() });
+        return Ok(Parsed { stmt: Statement::Empty, params: 0, sequences: false, lock: None, reusable: false, plan: RwLock::default(), change: RwLock::default() });
     }
     let stmt = p.statement()?;
     let more = p.eat_op(";");
@@ -107,12 +138,18 @@ pub fn parse(sql: &str) -> Result<Parsed> {
         });
     }
     let words = || p.toks.iter().filter_map(|t| if let Tok::Word(w) | Tok::Quoted(w) = &t.tok { Some(w.as_str()) } else { None });
-    let reusable = matches!(stmt, Statement::Select(_))
-        && words().filter(|w| *w == "select").count() == 1
+    let selects = words().filter(|w| *w == "select").count();
+    let reusable = match stmt {
+        Statement::Select(_) => selects == 1,
+        // wartość domyślna kolumny może zależeć od chwili albo brać numer z sekwencji
+        Statement::Update(_) | Statement::Delete { .. } => selects == 0 && !words().any(|w| w == "default"),
+        _ => false,
+    };
+    let reusable = reusable
         && !words().any(|w| NOT_REUSABLE.contains(&w))
         // age(x) liczy od dzisiejszej daty; samo słowo `age` bywa nazwą kolumny, więc tylko wywołanie
         && !p.toks.windows(2).any(|t| matches!((&t[0].tok, &t[1].tok), (Tok::Word(w), Tok::Op("(")) if w == "age"));
-    Ok(Parsed { stmt, params: p.params, sequences: p.sequences, lock: p.lock, reusable, plan: RwLock::default() })
+    Ok(Parsed { stmt, params: p.params, sequences: p.sequences, lock: p.lock, reusable, plan: RwLock::default(), change: RwLock::default() })
 }
 
 /// Samo wyrażenie (wartość domyślna kolumny zapisana w katalogu).

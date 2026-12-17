@@ -339,7 +339,8 @@ pub fn put_varint(out: &mut Vec<u8>, mut n: u64) {
 /// Wartość wiersza: kolumny `table.stored`.
 pub fn encode_row(table: &Table, row: &[Value]) -> Vec<u8> {
     let cols = &table.stored;
-    let mut out = Vec::with_capacity(16 + cols.len() * 8);
+    let text = |&c: &usize| if let Value::Text(s) | Value::Char(s) = &row[c] { s.len() } else { 0 };
+    let mut out = Vec::with_capacity(16 + cols.len() * 8 + cols.iter().map(text).sum::<usize>());
     put_varint(&mut out, cols.len() as u64);
     let nulls = out.len();
     out.resize(nulls + cols.len().div_ceil(8), 0);

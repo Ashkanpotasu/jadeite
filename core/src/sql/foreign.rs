@@ -221,6 +221,6 @@ impl Effects {
             let keys = changes.iter().filter_map(|(_, _, new)| key_of(new, &f.columns)).collect();
             self.checks.push(KeyCheck { child: c.child.clone(), foreign: c.foreign, keys, parent_changed: false });
         }
-        update_rows(w, env, &c.child, changes, self)
+        update_rows(w, env, &c.child, &f.columns, changes, self)
     }
 }

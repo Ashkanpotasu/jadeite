@@ -7631,3 +7631,209 @@ fn join_with_repeated_keys() {
     let n: i64 = text("SELECT count(*) FROM item i JOIN (SELECT 1) o ON true JOIN cat c ON c.id = i.cat_id AND random() < 0.5")[0].parse().unwrap();
     assert!((11_000..14_000).contains(&n), "{n}");
 }
+
+/// Te same teksty UPDATE i DELETE (plany z pamięci) na dwóch tabelach o tych samych kluczach, porównane z modelem:
+/// wiersze zmieniają długość (podziały liści, łańcuchy przepełnienia), a indeksy czytają różne kolumny.
+#[test]
+fn repeated_changes_match_reference_model() {
+    type Rows = std::collections::BTreeMap<i64, (Option<i64>, i64, String)>;
+    let db = TempDb::new(); // mały cache: strony transakcji są wypychane do WAL
+    for t in ["a", "b"] {
+        db.execute(&format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, cat BIGINT, price BIGINT NOT NULL, body TEXT NOT NULL)"), &[]).unwrap();
+    }
+    for sql in [
+        "CREATE INDEX a_cat ON a (cat)",
+        "CREATE INDEX a_include ON a (id) INCLUDE (price)",
+        "CREATE INDEX b_len ON b ((length(body)), id)",
+        "CREATE INDEX b_cheap ON b (cat DESC) WHERE price < 50",
+    ] {
+        db.execute(sql, &[]).unwrap();
+    }
+    let mut rng = Rng(0x7a3d_91c5_0f21_88e7);
+    let mut model = [Rows::new(), Rows::new()];
+    let mut tx = db.begin().unwrap();
+    let mut saved: Option<[Rows; 2]> = None;
+    for step in 0..12_000 {
+        let i = rng.below(2) as usize;
+        let t = ["a", "b"][i];
+        let id = rng.below(400) as i64;
+        let n = rng.below(100) as i64;
+        let cat = (n % 7 != 0).then_some(n % 10);
+        let size = [3, 40, 300, 900, 5000][(rng.below(100) as usize).saturating_sub(75) / 5] + rng.below(30) as usize;
+        let body: String = (0..size).map(|_| (b'a' + rng.below(26) as u8) as char).collect();
+        let rows = &mut model[i];
+        let mut run = |sql: &str, p: &[Value]| tx.execute(&sql.replace("{t}", t), p).unwrap();
+        let hit = u64::from(rows.contains_key(&id));
+        match rng.below(13) {
+            12 => {
+                let p = [id.into(), n.into()];
+                assert_eq!(run("INSERT INTO {t} VALUES ($1, NULL, $2, '') ON CONFLICT (id) DO UPDATE SET price = EXCLUDED.price", &p), 1);
+                rows.entry(id).or_insert((None, n, String::new())).1 = n;
+            }
+            0..=2 => {
+                let p = [id.into(), cat.map_or(Value::Null, Value::from), n.into(), body.as_str().into()];
+                let changed = run("INSERT INTO {t} VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING", &p);
+                assert_eq!(changed, 1 - hit);
+                rows.entry(id).or_insert((cat, n, body));
+            }
+            3..=5 => {
+                assert_eq!(run("UPDATE {t} SET price = price + $1 WHERE id = $2", &[n.into(), id.into()]), hit);
+                rows.entry(id).and_modify(|r| r.1 += n);
+            }
+            6 => {
+                assert_eq!(run("UPDATE {t} SET body = $1 WHERE id = $2", &[body.as_str().into(), id.into()]), hit);
+                rows.entry(id).and_modify(|r| r.2 = body);
+            }
+            7 => {
+                // kolumny czytają nawzajem swoje stare wartości
+                assert_eq!(run("UPDATE {t} SET cat = price, price = coalesce(cat, 0) WHERE id = $1", &[id.into()]), hit);
+                rows.entry(id).and_modify(|r| *r = (Some(r.1), r.0.unwrap_or(0), std::mem::take(&mut r.2)));
+            }
+            8 => {
+                let to = id + 13;
+                if !rows.contains_key(&to) {
+                    assert_eq!(run("UPDATE {t} SET id = id + $2 WHERE id = $1", &[id.into(), 13i64.into()]), hit);
+                    if let Some(r) = rows.remove(&id) {
+                        rows.insert(to, r);
+                    }
+                }
+            }
+            9 => {
+                // kilkanaście sąsiednich wierszy naraz
+                let changed = run("UPDATE {t} SET price = $3 WHERE id >= $1 AND id < $2", &[id.into(), (id + 15).into(), n.into()]);
+                let near: Vec<i64> = rows.range(id..id + 15).map(|r| *r.0).collect();
+                assert_eq!(changed, near.len() as u64);
+                near.iter().for_each(|k| rows.get_mut(k).unwrap().1 = n);
+            }
+            10 => {
+                assert_eq!(run("DELETE FROM {t} WHERE id = $1", &[id.into()]), hit);
+                rows.remove(&id);
+            }
+            _ => {
+                let near: Vec<i64> = rows.range(id..id + 4).map(|r| *r.0).collect();
+                assert_eq!(run("DELETE FROM {t} WHERE id >= $1 AND id < $2", &[id.into(), (id + 4).into()]), near.len() as u64);
+                near.iter().for_each(|k| drop(rows.remove(k)));
+            }
+        }
+        match step % 400 {
+            100 => {
+                tx.savepoint("s").unwrap();
+                saved = Some(model.clone());
+            }
+            150 if rng.below(2) == 0 => {
+                tx.rollback_to("s").unwrap();
+                model = saved.clone().unwrap();
+            }
+            399 => {
+                tx.commit().unwrap();
+                db.check_integrity().unwrap();
+                for (t, rows) in ["a", "b"].iter().zip(&model) {
+                    let found: Rows = db
+                        .query(&format!("SELECT id, cat, price, body FROM {t}"), &[])
+                        .unwrap()
+                        .map(|r| r.unwrap().into_values())
+                        .map(|v| (v[0].as_i64().unwrap(), (v[1].as_i64(), v[2].as_i64().unwrap(), v[3].as_str().unwrap().to_string())))
+                        .collect();
+                    assert!(found == *rows, "{t}, step {step}");
+                }
+                tx = db.begin().unwrap();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Zapamiętany plan UPDATE i DELETE przestaje obowiązywać, gdy zmieni się schemat, typ parametru albo strefa.
+#[test]
+fn repeated_changes_follow_the_schema() {
+    let db = Db::memory().unwrap();
+    let run = |sql: &str| db.execute(sql, &[]).unwrap();
+    let add = |by: Value| db.execute("UPDATE t SET price = price + $1 WHERE id = 1", &[by]);
+    run("CREATE TABLE t (id INT PRIMARY KEY, price INT, at TIMESTAMPTZ)");
+    run("INSERT INTO t VALUES (1, 10, NULL), (2, 20, NULL)");
+    assert_eq!(add(1.into()).unwrap(), 1);
+    // inne typy parametru
+    assert_eq!(add(2i64.into()).unwrap(), 1);
+    assert_eq!(add(Value::Double(1.4)).unwrap(), 1);
+    assert_eq!(show(&db, "SELECT price FROM t ORDER BY id"), "14; 20");
+    assert_eq!(add(Value::Null).unwrap(), 1);
+    assert_eq!(show(&db, "SELECT price FROM t ORDER BY id"), "NULL; 20");
+    run("UPDATE t SET price = 14 WHERE id = 1");
+    // nowy indeks na zmienianej kolumnie, potem CHECK
+    run("CREATE INDEX t_price ON t (price)");
+    assert_eq!(add(1.into()).unwrap(), 1);
+    assert_eq!(show(&db, "SELECT id FROM t WHERE price = 15"), "1");
+    db.check_integrity().unwrap();
+    run("ALTER TABLE t ADD CONSTRAINT small CHECK (price < 100)");
+    assert_eq!(sql_error(add(1000.into())).code, "23514");
+    // klucz obcy do zmienianej kolumny
+    run("ALTER TABLE t ADD CONSTRAINT t_price_key UNIQUE (price)");
+    run("CREATE TABLE child (p INT REFERENCES t (price) ON UPDATE CASCADE)");
+    run("INSERT INTO child VALUES (15)");
+    assert_eq!(add(1.into()).unwrap(), 1);
+    assert_eq!(show(&db, "SELECT p FROM child"), "16");
+    run("DROP TABLE child");
+    // ta sama nazwa, inna tabela; potem widok
+    let delete = |id: i32| db.execute("DELETE FROM t WHERE id = $1", &[id.into()]);
+    assert_eq!(delete(2).unwrap(), 1);
+    run("DROP TABLE t");
+    assert_eq!(sql_error(add(1.into())).code, "42P01");
+    run("CREATE TABLE base (price BIGINT, id BIGINT, hidden BOOLEAN)");
+    run("INSERT INTO base VALUES (5, 1, false), (6, 1, true), (7, 2, true)");
+    run("ALTER TABLE base RENAME TO t");
+    assert_eq!(add(1.into()).unwrap(), 2);
+    run("ALTER TABLE t RENAME TO base");
+    run("CREATE VIEW t AS SELECT id, price FROM base WHERE NOT hidden");
+    assert_eq!(add(1.into()).unwrap(), 1);
+    assert_eq!(delete(2).unwrap(), 0);
+    assert_eq!(show(&db, "SELECT price FROM base ORDER BY price"), "7; 7; 7");
+
+    // numer wersji schematu z wycofanej transakcji dostaje potem inna zmiana
+    run("CREATE TABLE w (id INT PRIMARY KEY, a INT, b INT)");
+    run("INSERT INTO w VALUES (1, 0, 0)");
+    let set = "UPDATE w SET a = 5 WHERE id = 1";
+    let mut tx = db.begin().unwrap();
+    tx.execute("ALTER TABLE w DROP COLUMN b", &[]).unwrap();
+    tx.execute(set, &[]).unwrap();
+    tx.rollback();
+    run("CREATE INDEX w_a ON w (a)");
+    run(set);
+    db.check_integrity().unwrap();
+    assert_eq!(show(&db, "SELECT * FROM w"), "1|5|0");
+
+    // literał czasu zależy od strefy sesji
+    run("CREATE TABLE z (id INT PRIMARY KEY, at TIMESTAMPTZ)");
+    run("INSERT INTO z VALUES (1, NULL)");
+    let s = db.session();
+    let mut seen = Vec::new();
+    for zone in ["UTC", "Europe/Warsaw", "UTC"] {
+        s.execute(&format!("SET TIME ZONE '{zone}'"), &[]).unwrap();
+        s.execute("UPDATE z SET at = '2026-01-01 12:00' WHERE id = 1", &[]).unwrap();
+        seen.push(show(&db, "SELECT extract(hour FROM at) FROM z"));
+    }
+    assert_eq!(seen, ["12", "11", "12"]);
+
+    // wartości liczone przy każdym wykonaniu od nowa
+    run("CREATE TABLE d (id INT PRIMARY KEY, n INT DEFAULT 7, u UUID, at TIMESTAMPTZ)");
+    run("CREATE SEQUENCE sq");
+    run("INSERT INTO d VALUES (1, 0, NULL, NULL)");
+    let one = |sql: &str| show(&db, sql);
+    for n in 1..=2 {
+        run("UPDATE d SET n = nextval('sq') WHERE id = 1");
+        assert_eq!(one("SELECT n FROM d"), n.to_string());
+    }
+    run("UPDATE d SET n = DEFAULT WHERE id = 1");
+    assert_eq!(one("SELECT n FROM d"), "7");
+    run("ALTER TABLE d ALTER COLUMN at SET DEFAULT now()");
+    let mut values = std::collections::HashSet::new();
+    for _ in 0..3 {
+        run("UPDATE d SET at = DEFAULT WHERE id = 1");
+        assert!(values.insert(one("SELECT at FROM d")));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        run("UPDATE d SET u = gen_random_uuid(), at = now() WHERE id = 1");
+        assert!(values.insert(one("SELECT at FROM d")));
+        run("UPDATE d SET u = gen_random_uuid() WHERE id = 1");
+        assert!(values.insert(one("SELECT u FROM d")));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}

@@ -144,6 +144,23 @@ pub struct Index {
     pub hnsw: Option<hnsw::Spec>,
 }
 
+impl Index {
+    /// Czy zmiana którejś z kolumn `changed` może zmienić wpis tego indeksu (klucz, INCLUDE albo warunek)?
+    pub fn depends_on(&self, changed: &[usize]) -> bool {
+        let reads = |e: &IndexExpr| {
+            let mut used = Vec::new();
+            e.bound.columns(&mut used);
+            used.iter().any(|c| changed.contains(c))
+        };
+        self.include.iter().any(|c| changed.contains(c))
+            || self.predicate.as_deref().is_some_and(reads)
+            || self.parts.iter().any(|p| match p {
+                Part::Column(c) => changed.contains(c),
+                Part::Expr(e) => reads(e),
+            })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Part {
     Column(usize),

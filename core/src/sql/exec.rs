@@ -18,7 +18,7 @@ use super::ddl::{self, join_names};
 use super::matview;
 use super::expr::{Binder, Bound, Lookup, Merged, ScopeTable, Session, Subqueries, Ty, assign, eval, eval_bool};
 use super::foreign::Effects;
-use super::parser::{Parsed, SharedPlan};
+use super::parser::{Parsed, PlanKey, SharedChange, SharedPlan};
 use super::plan::{self, Context, bind_items};
 use super::run::{Cx, Query, project};
 use super::types::{DataType, Value};
@@ -455,16 +455,14 @@ fn shared_plan(source: &mut Source, env: Env, p: &Parsed, s: &Select) -> Result<
     let schema_version = source.header().schema_version;
     let known = p.plan.read().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(k) = known
-        && k.schema_version == schema_version
-        && k.zone == env.settings.zone
-        && k.types.iter().copied().eq(env.params.iter().map(Value::data_type))
+        && k.key.fits(schema_version, &env.settings.zone, env.params)
     {
         return Ok(k);
     }
     let session = Session::new(source, &env.shared.objects, false, false);
     let (plan, columns) = plan::select(Context { reusable: true, ..env.context(&session) }, s, &[])?;
-    let types = env.params.iter().map(Value::data_type).collect();
-    let new = Arc::new(SharedPlan { schema_version, zone: env.settings.zone.clone(), types, plan: Arc::new(plan), columns: columns.into() });
+    let key = PlanKey::new(schema_version, &env.settings.zone, env.params);
+    let new = Arc::new(SharedPlan { key, plan: Arc::new(plan), columns: columns.into() });
     // widok z `now()`, podzapytaniem itp.: plan tylko na to jedno wykonanie
     if !session.volatile() {
         *p.plan.write().unwrap_or_else(|e| e.into_inner()) = Some(new.clone());
@@ -534,6 +532,7 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         }
         Statement::DropIndex { names, if_exists } => names.iter().try_for_each(|n| ddl::drop_index(w, n, *if_exists))?,
         Statement::Insert(i) => return insert(w, env, i, &mut None),
+        Statement::Update(_) | Statement::Delete { .. } if let Some(c) = shared_change(w, env, p)? => return change(w, env, &c),
         Statement::Update(u) => return update(w, env, u, &mut None),
         Statement::Delete { table, using, filter, returning } => {
             return delete(w, env, table, using.as_ref(), filter.as_ref(), returning, &mut None);
@@ -1284,13 +1283,17 @@ pub(super) fn delete_rows(
 
 /// Zmienia wiersze: (klucz, stary, nowy). Dwa etapy: najpierw znikają wszystkie stare klucze
 /// i wpisy indeksów, potem wchodzą nowe. Dzięki temu `SET id = id + 1` nie zderza się samo ze sobą.
+/// `set` = zmieniane kolumny; indeksy, które ich nie czytają, zostają nietknięte. Stary wiersz może być pusty,
+/// gdy nikt go nie potrzebuje ([`keeps_old`]).
 pub(super) fn update_rows(
     w: &mut WriteView,
     env: Env,
     t: &Arc<Table>,
+    set: &[usize],
     rows: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)>,
     effects: &mut Effects,
 ) -> Result<()> {
+    let affected: Vec<usize> = (0..t.indexes.len()).filter(|&i| t.indexes[i].depends_on(set)).collect();
     let checks = bind_checks(t, env)?;
     let mut moved = Vec::new();
     let mut entries = Vec::new();
@@ -1305,8 +1308,8 @@ pub(super) fn update_rows(
         }
         BTree::new(&mut *w, t.tree()).insert(key, &encode_row(t, new))?;
         let mut changed = Vec::new();
-        for (i, ix) in t.indexes.iter().enumerate() {
-            if index_entries(ix, old, key)? != index_entries(ix, new, key)? {
+        for &i in &affected {
+            if index_entries(&t.indexes[i], old, key)? != index_entries(&t.indexes[i], new, key)? {
                 changed.push(i);
             }
         }
@@ -1325,23 +1328,11 @@ pub(super) fn update_rows(
     effects.removed(w, env, t, rows.iter().map(|(_, old, new)| (old.as_slice(), Some(new.as_slice()))))
 }
 
-fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
-    let relation = env.relation(w, &u.table.name)?;
-    let session = Session::new(w, &env.shared.objects, env.private, true);
-    let plain = Binder::plain(env.params, env.now, Some(&session));
-    let target = Target::new(relation, &plain, view::Op::Update)?;
-    let t = target.table.clone();
+/// Lista SET: zmieniane kolumny tabeli i wyrażenia z ich nowymi wartościami.
+fn bind_set(b: &Binder, target: &Target, u: &Update) -> Result<(Vec<usize>, Vec<Bound>)> {
+    let t = &target.table;
     let shape = target.shape();
     let width = shape.columns.len();
-    let from = match &u.from {
-        Some(f) => Some(from_side(env, &session, f, visible(&u.table))?),
-        None => None,
-    };
-    let (tables, merged) = match &from {
-        Some(f) => combined(&target, visible(&u.table), f, width),
-        None => (scope(visible(&u.table), shape).to_vec(), Vec::new()),
-    };
-    let b = Binder { tables: &tables, merged: &merged, ..plain };
     // (kolumna, wyrażenie, czy przypisanie do elementu tablicy)
     let mut set: Vec<(usize, Bound, bool)> = Vec::with_capacity(u.set.len());
     for (n, subs, e) in &u.set {
@@ -1374,20 +1365,109 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
                 };
                 let mut bounds = bounds;
                 let mut value = value;
-                bounds.iter_mut().for_each(|e| remap_target(&target, e, width));
-                remap_target(&target, &mut value, width);
+                bounds.iter_mut().for_each(|e| remap_target(target, e, width));
+                remap_target(target, &mut value, width);
                 arrayfn::assign(old, parts, bounds, value, ty).0
             }
             Some(e) => {
                 let mut e = b.assign(e, &shape.columns[shown].name, ty)?;
-                remap_target(&target, &mut e, width);
+                remap_target(target, &mut e, width);
                 e
             }
-            None => default_expr(&b, &t, c)?,
+            None => default_expr(b, t, c)?,
         };
         set.push((c, e, !subs.is_empty()));
     }
-    let set: Vec<(usize, Bound)> = set.into_iter().map(|(c, e, _)| (c, e)).collect();
+    Ok(set.into_iter().map(|(c, e, _)| (c, e)).unzip())
+}
+
+/// Czy `UPDATE` kolumn `set` potrzebuje starych wartości wiersza po policzeniu nowych: do wpisów indeksów, przeniesienia
+/// wiersza pod nowy klucz albo kluczy obcych.
+fn keeps_old(w: &mut WriteView, env: Env, t: &Table, set: &[usize]) -> Result<bool> {
+    Ok(set.iter().any(|c| t.primary_key.contains(c))
+        || t.indexes.iter().any(|ix| ix.depends_on(set))
+        || !t.foreign.is_empty()
+        || !env.shared.objects.referrers(w, env.private, &t.name)?.is_empty())
+}
+
+/// Plan prostego UPDATE lub DELETE (tabela, bez FROM i RETURNING) z pamięci albo nowy, gdy zmienił się schemat lub typy
+/// parametrów. `None` = instrukcja idzie zwykłą drogą.
+fn shared_change(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Option<Arc<SharedChange>>> {
+    if !p.reusable || env.private {
+        return Ok(None);
+    }
+    let schema_version = w.header().schema_version;
+    let known = p.change.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if known.as_ref().is_some_and(|k| k.key.fits(schema_version, &env.settings.zone, env.params)) {
+        return Ok(known);
+    }
+    let (table, update, filter) = match &p.stmt {
+        Statement::Update(u) if u.from.is_none() && u.returning.is_empty() => (&u.table, Some(u), u.filter.as_ref()),
+        Statement::Delete { table, using: None, filter: Some(f), returning } if returning.is_empty() => (table, None, Some(f)),
+        _ => return Ok(None),
+    };
+    let Relation::Table(t) = env.relation(w, &table.name)? else { return Ok(None) };
+    let target = Target { table: t.clone(), view: None };
+    let session = Session::new(w, &env.shared.objects, false, true);
+    let tables = scope(visible(table), &t);
+    let b = Binder { tables: &tables, reusable: true, ..Binder::plain(env.params, env.now, Some(&session)) };
+    let set = update.map(|u| bind_set(&b, &target, u)).transpose()?;
+    let filter = filter.map(|f| b.boolean(f, "WHERE")).transpose()?;
+    let keeps_old = set.as_ref().map_or(Ok(true), |(columns, _)| keeps_old(w, env, &t, columns))?;
+    let key = PlanKey::new(schema_version, &env.settings.zone, env.params);
+    let new = Arc::new(SharedChange { key, table: t, filter, set, keeps_old });
+    *p.change.write().unwrap_or_else(|e| e.into_inner()) = Some(new.clone());
+    Ok(Some(new))
+}
+
+/// Wykonuje zapamiętany UPDATE lub DELETE – tak samo jak [`update`] i [`delete`], tylko bez wiązania.
+fn change(w: &mut WriteView, env: Env, c: &SharedChange) -> Result<Outcome> {
+    let cx = Cx::with_params(Source::Borrowed(w), env.params).with_settings(env.settings);
+    let found = cx.matching(&c.table, c.filter.as_ref(), &|_| true, usize::MAX)?;
+    let count = found.len() as u64;
+    let mut effects = Effects::default();
+    match &c.set {
+        None => {
+            drop(cx);
+            delete_rows(w, env, &c.table, found, &mut effects)?;
+        }
+        Some((columns, exprs)) => {
+            let mut rows = Vec::with_capacity(found.len());
+            for (key, mut new) in found {
+                // wszystkie wyrażenia czytają stary wiersz (`SET a = b, b = a`)
+                let values = exprs.iter().map(|e| Ok(eval(e, &new, Some(&cx))?.into_owned())).collect::<Result<Vec<_>>>()?;
+                let old = if c.keeps_old { new.clone() } else { Vec::new() };
+                for (&c, v) in columns.iter().zip(values) {
+                    new[c] = v;
+                }
+                rows.push((key, old, new));
+            }
+            drop(cx);
+            update_rows(w, env, &c.table, columns, rows, &mut effects)?;
+        }
+    }
+    effects.settle(w, env)?;
+    Ok(Outcome { count, rows: None })
+}
+
+fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
+    let relation = env.relation(w, &u.table.name)?;
+    let session = Session::new(w, &env.shared.objects, env.private, true);
+    let plain = Binder::plain(env.params, env.now, Some(&session));
+    let target = Target::new(relation, &plain, view::Op::Update)?;
+    let t = target.table.clone();
+    let shape = target.shape();
+    let width = shape.columns.len();
+    let from = match &u.from {
+        Some(f) => Some(from_side(env, &session, f, visible(&u.table))?),
+        None => None,
+    };
+    let (tables, merged) = match &from {
+        Some(f) => combined(&target, visible(&u.table), f, width),
+        None => (scope(visible(&u.table), shape).to_vec(), Vec::new()),
+    };
+    let b = Binder { tables: &tables, merged: &merged, ..plain };
+    let (columns, values) = bind_set(&b, &target, u)?;
     let user = u.filter.as_ref().map(|f| b.boolean(f, "WHERE")).transpose()?;
     let (filter, rest) = match &from {
         Some(_) => split_where(&target, user, width),
@@ -1420,7 +1500,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
                     continue;
                 }
                 let mut new = old.clone();
-                for (c, e) in &set {
+                for (c, e) in columns.iter().zip(&values) {
                     new[*c] = eval(e, &extended, Some(&cx))?.into_owned();
                 }
                 drop(extended);
@@ -1442,7 +1522,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
                         continue;
                     }
                     let mut new = old.clone();
-                    for (c, e) in &set {
+                    for (c, e) in columns.iter().zip(&values) {
                         new[*c] = eval(e, &joined, Some(&cx))?.into_owned();
                     }
                     if !returning.items.is_empty() {
@@ -1463,7 +1543,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
         _ => Vec::new(),
     };
     let mut effects = Effects::default();
-    update_rows(w, env, &t, rows, &mut effects)?;
+    update_rows(w, env, &t, &columns, rows, &mut effects)?;
     if let Some(v) = &target.view {
         let cx = Cx::new(Source::Borrowed(w));
         for row in &checked {

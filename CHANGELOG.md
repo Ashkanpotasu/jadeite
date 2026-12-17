@@ -101,10 +101,11 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 - `Statement.setQueryTimeout()` used to be accepted and ignored. Timeouts already set in an application or framework now take effect.
 - `Connection.abort()` and stopping the server no longer wait for running statements; they stop them.
-
+- **Faster `UPDATE` by key**: about 1.4 times through JDBC. Simple `UPDATE` and `DELETE` statements on a table now reuse their plan like
+  `SELECT` does, a changed row is written straight to the page it was read from, and indexes that do not use the changed columns are skipped.
 - `CREATE INDEX` on an expression that depends on the session time zone, such as `(ts::date)` on a `timestamptz` column, now gives `42P17`, as in
   PostgreSQL. Use `((ts AT TIME ZONE 'UTC')::date)`. Existing indexes of this kind keep working, but only sessions in UTC use them.
-- The Rust↔Java protocol is version 17. In server mode, upgrade the client and the server together.
+- The Rust↔Java protocol is version 18. In server mode, upgrade the client and the server together.
 
 ### Fixed
 

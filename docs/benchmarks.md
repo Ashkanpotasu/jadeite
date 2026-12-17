@@ -339,3 +339,11 @@ Benchmark z sesji 35: JOIN + GROUP BY 1,44 → 5,33 mln/s (H2 5,02, SQLite 2,74)
 `examples/bench.rs` wobec `0234237` (mediana z 5, na przemian): mediana zmian −0,2%, GROUP BY +64%, UNION +8%. Koszt: wyznaczanie kolumn przy każdym
 zapytaniu spowalnia krótkie wyszukiwania przez indeks o 2–4% (na wyrażeniu: 568 → 546 tys./s). „select po kluczu” −4,8%, ale w osobnej pętli
 (3 pary) −0,5%; ta droga kolumn nie wyznacza.
+
+Trzydziesta ósma sesja – 0.6.0, krok 18u (17 grudnia 2026): UPDATE po kluczu – pamięć planów, zapis prosto w liść odczytanego wiersza, pomijanie
+niezależnych indeksów. Benchmark z sesji 35: update 400 → 550 tys./s (H2 145, SQLite 953), delete 139 → 149 tys./s, reszta bez zmian (do 4%).
+Sam silnik na tej samej tabeli (cache 128 MiB, `Full`): update 475 → 700 tys./s, bez commitu 570 → 935 tys./s. Zostało: czytanie strony wiersza
+z pamięci (ok. połowa) i commit z checkpointem (25%). DELETE ogranicza wypychanie losowych stron indeksów do WAL (`spill_pages`) i czytanie ich z powrotem.
+`examples/bench.rs` wobec `3078bf6` (mediana z 5, na przemian, 61 operacji): mediana zmian −0,2%, `SQL update po kluczu` +24% (520 → 647 tys./s).
+`insert 2000 B / 65536 B bez kompresji` −6%, ale w osobnej pętli w pamięci (bez dysku, 5 par) −0,5% i 0%; `get spoza cache 65536 B` z kompresją −9%
+(ścieżka nietknięta, znany skok między kompilacjami).

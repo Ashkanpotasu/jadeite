@@ -775,7 +775,12 @@ impl<P: PageRead> BTree<P> {
             })?;
             match step? {
                 Step::Next(child) => id = child,
-                Step::Done(out) => return Ok(out),
+                Step::Done(out) => {
+                    if let Root::Fixed(root) = self.root {
+                        self.pager.note_leaf(root, id);
+                    }
+                    return Ok(out);
+                }
                 Step::Materialize(p) => {
                     let val = self.materialize(p)?;
                     let f = f.take().expect("not called yet");
@@ -910,10 +915,32 @@ impl<P: PageRead> BTree<P> {
 /// Wynik próby wstawienia do liścia w miejscu.
 enum Placed {
     Done,
+    /// Klucza nie ma w tym liściu, a wołający chciał tylko nadpisać istniejący.
+    Missing,
     /// Klucz już jest, a wołający nie pozwolił go nadpisać.
     Exists,
     /// Brak ciągłego miejsca – liść trzeba przebudować lub podzielić.
     NoRoom(Payload),
+}
+
+/// Co wolno zrobić z kluczem wstawianym do liścia.
+#[derive(Clone, Copy, PartialEq)]
+enum Put {
+    /// Tylko nowy klucz.
+    New,
+    /// Nowy albo istniejący.
+    Any,
+    /// Tylko istniejący (liść wskazany z pamięci, bez schodzenia od korzenia).
+    Existing,
+}
+
+/// Wynik próby usunięcia klucza z liścia w miejscu.
+enum Removed {
+    Done,
+    Missing,
+    /// To jedyny wpis: znika cały liść, więc potrzebna jest ścieżka od korzenia. Nic jeszcze nie zmieniono.
+    /// W środku łańcuch przepełnienia do zwolnienia.
+    Last(Option<Payload>),
 }
 
 impl<P: PageWrite> BTree<P> {
@@ -988,13 +1015,15 @@ impl<P: PageWrite> BTree<P> {
     /// Wstawia lub nadpisuje wpis bez przebudowy strony: nowa komórka trafia do wolnego
     /// miejsca, a sloty za nią przesuwają się o jeden. Przy okazji zwalnia stary łańcuch
     /// przepełnienia i zapisuje nowy (jedno wyszukiwanie w liściu na całą operację).
-    /// Przy `replace == false` istniejący klucz zostaje nietknięty ([`Placed::Exists`]).
-    fn leaf_insert_in_place(&mut self, leaf: PageId, key: &[u8], val: &[u8], replace: bool) -> Result<Placed> {
+    /// Przy [`Put::New`] istniejący klucz zostaje nietknięty ([`Placed::Exists`]).
+    fn leaf_insert_in_place(&mut self, leaf: PageId, key: &[u8], val: &[u8], put: Put) -> Result<Placed> {
         let buf = self.pager.read(leaf)?;
         let l = Layout::read(buf, leaf, LEAF_HDR)?;
         let pos = leaf_search(buf, leaf, &l, key)?;
-        if pos.is_ok() && !replace {
-            return Ok(Placed::Exists);
+        match put {
+            Put::New if pos.is_ok() => return Ok(Placed::Exists),
+            Put::Existing if pos.is_err() => return Ok(Placed::Missing),
+            _ => {}
         }
         // (offset, rozmiar, pole długości) starej komórki; stary łańcuch od razu do zwolnienia
         let mut old_chain = None;
@@ -1089,15 +1118,15 @@ impl<P: PageWrite> BTree<P> {
 
     /// Wstawia lub nadpisuje wpis.
     pub fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
-        self.insert_with(key, val, true).map(|_| ())
+        self.insert_with(key, val, Put::Any).map(|_| ())
     }
 
     /// Wstawia wpis tylko, gdy klucza nie ma. `false` = klucz już istnieje (nic nie zmieniono).
     pub fn insert_new(&mut self, key: &[u8], val: &[u8]) -> Result<bool> {
-        self.insert_with(key, val, false)
+        self.insert_with(key, val, Put::New)
     }
 
-    fn insert_with(&mut self, key: &[u8], val: &[u8], replace: bool) -> Result<bool> {
+    fn insert_with(&mut self, key: &[u8], val: &[u8], put: Put) -> Result<bool> {
         if key.len() > MAX_KEY_SIZE {
             return Err(Error::KeyTooLarge { len: key.len(), max: MAX_KEY_SIZE });
         }
@@ -1112,11 +1141,34 @@ impl<P: PageWrite> BTree<P> {
             return Ok(true);
         }
 
-        let (mut path, leaf, rightmost) = self.descend(key)?;
-        let val = match self.leaf_insert_in_place(leaf, key, val, replace)? {
+        // nadpisanie zwykle dotyczy wpisu przed chwilą przeczytanego (UPDATE), więc najpierw jego liść
+        let recent = match (put, self.root) {
+            (Put::Any, Root::Fixed(root)) => self.pager.recent_leaf(root),
+            _ => None,
+        };
+        let placed = match recent {
+            Some(leaf) => self.leaf_insert_in_place(leaf, key, val, Put::Existing)?,
+            None => Placed::Missing,
+        };
+        let (mut path, leaf, rightmost, val) = match placed {
             Placed::Done => return Ok(true),
-            Placed::Exists => return Ok(false),
-            Placed::NoRoom(val) => val,
+            Placed::NoRoom(val) => {
+                let (path, leaf, rightmost) = self.descend(key)?;
+                (path, leaf, rightmost, val)
+            }
+            Placed::Missing | Placed::Exists => {
+                let (path, leaf, rightmost) = self.descend(key)?;
+                match self.leaf_insert_in_place(leaf, key, val, put)? {
+                    Placed::NoRoom(val) => (path, leaf, rightmost, val),
+                    Placed::Exists => return Ok(false),
+                    Placed::Done | Placed::Missing => {
+                        if let (Put::Any, Root::Fixed(root)) = (put, self.root) {
+                            self.pager.note_leaf(root, leaf); // następny wiersz bywa tuż obok
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
         };
 
         // Brak ciągłego miejsca: przebudowa strony (kompaktowanie dziur) albo podział.
@@ -1186,33 +1238,56 @@ impl<P: PageWrite> BTree<P> {
         Ok(true)
     }
 
+    /// Usuwa wpis bez przebudowy strony: zeruje komórkę i zsuwa sloty.
+    fn leaf_delete_in_place(&mut self, leaf: PageId, key: &[u8]) -> Result<Removed> {
+        let buf = self.pager.read(leaf)?;
+        let l = Layout::read(buf, leaf, LEAF_HDR)?;
+        let Ok(i) = leaf_search(buf, leaf, &l, key)? else {
+            return Ok(Removed::Missing);
+        };
+        let c = leaf_cell_at(buf, leaf, &l, i)?;
+        let (off, size) = (c.off, c.size());
+        let chain = (c.len_field & OVERFLOW_FLAG != 0).then(|| c.payload());
+        if l.n == 1 {
+            return Ok(Removed::Last(chain));
+        }
+        if let Some(chain) = chain {
+            self.release(&chain)?;
+        }
+        let buf = self.pager.write(leaf)?;
+        buf[off..off + size].fill(0);
+        let (s, e) = (l.slot_off(i), l.slot_off(l.n));
+        buf.copy_within(s + SLOT..e, s);
+        buf[e - SLOT..e].fill(0);
+        put_u16(buf, OFF_NCELLS, (l.n - 1) as u16);
+        if off == l.content {
+            put_u16(buf, OFF_CONTENT, (off + size) as u16); // komórka na brzegu: bez dziury
+        } else {
+            put_u16(buf, OFF_FRAG, (l.frag + size) as u16);
+        }
+        Ok(Removed::Done)
+    }
+
     pub fn delete(&mut self, key: &[u8]) -> Result<bool> {
         if self.root() == 0 {
             return Ok(false);
         }
-        let (mut path, leaf, _) = self.descend(key)?;
-        let buf = self.pager.read(leaf)?;
-        let l = Layout::read(buf, leaf, LEAF_HDR)?;
-        let Ok(i) = leaf_search(buf, leaf, &l, key)? else {
-            return Ok(false);
-        };
-        let c = leaf_cell_at(buf, leaf, &l, i)?;
-        let (off, size, old) = (c.off, c.size(), c.payload());
-        self.release(&old)?;
-        if l.n > 1 {
-            // Usunięcie w miejscu: zerujemy komórkę i zsuwamy sloty.
-            let buf = self.pager.write(leaf)?;
-            buf[off..off + size].fill(0);
-            let (s, e) = (l.slot_off(i), l.slot_off(l.n));
-            buf.copy_within(s + SLOT..e, s);
-            buf[e - SLOT..e].fill(0);
-            put_u16(buf, OFF_NCELLS, (l.n - 1) as u16);
-            if off == l.content {
-                put_u16(buf, OFF_CONTENT, (off + size) as u16); // komórka na brzegu: bez dziury
-            } else {
-                put_u16(buf, OFF_FRAG, (l.frag + size) as u16);
-            }
+        // jak przy nadpisaniu: usuwany wiersz został zwykle przed chwilą przeczytany
+        if let Root::Fixed(root) = self.root
+            && let Some(leaf) = self.pager.recent_leaf(root)
+            && let Removed::Done = self.leaf_delete_in_place(leaf, key)?
+        {
             return Ok(true);
+        }
+        let (mut path, leaf, _) = self.descend(key)?;
+        match self.leaf_delete_in_place(leaf, key)? {
+            Removed::Done => return Ok(true),
+            Removed::Missing => return Ok(false),
+            Removed::Last(chain) => {
+                if let Some(chain) = chain {
+                    self.release(&chain)?;
+                }
+            }
         }
 
         if self.is_fixed_root(leaf) {
@@ -1333,6 +1408,11 @@ impl PageRead for Source<'_> {
             Source::Snapshot { view: v, .. } | Source::View(v) => v.header(),
             Source::Borrowed(p) => p.header(),
             Source::Failed(h) => h,
+        }
+    }
+    fn note_leaf(&mut self, root: PageId, leaf: PageId) {
+        if let Source::Borrowed(p) = self {
+            p.note_leaf(root, leaf); // zapamiętuje go tylko transakcja pisząca
         }
     }
 }

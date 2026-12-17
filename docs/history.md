@@ -605,3 +605,17 @@ Profil zapytania „JOIN + GROUP BY” z benchmarku pokazał, że winny był gł
 
 Test losowy porównuje teraz tabelę z pomijaniem kolumn z tabelą o ponad 64 kolumnach, która zawsze czyta wszystkie. Z 11 mutacji wykrytych 10; jedenasta
 (warunek z losowością w `Memo`) to zabezpieczenie na przyszłość, bo planer nie przenosi dziś takich warunków do tabeli.
+
+## 18u: szybszy UPDATE po kluczu (17 grudnia 2026)
+
+Profil pokazał, że ok. 43% czasu instrukcji to szukanie wiersza, a duża część reszty to praca zbędna. Zmiany (bez formatu pliku i API):
+
+- **Pamięć planów** (`Parsed::change` → `SharedChange`, `exec::shared_change` i `exec::change`): prosty UPDATE i DELETE na tabeli, bez FROM, RETURNING, podzapytań,
+  `now()` i `DEFAULT`. Ważność jak dla SELECT-a (`PlanKey`: wersja schematu, strefa, typy parametrów). Widoki i reszta idą starą drogą.
+- **Ostatni liść** (`PageRead::note_leaf`, `PageWrite::recent_leaf`): nadpisanie i usunięcie wiersza zaczyna od liścia, z którego go odczytano, bez drugiego
+  schodzenia od korzenia. Każde przydzielenie lub zwolnienie strony i powrót do savepointu kasuje tę pamięć.
+- **Indeksy niezależne od zmienianych kolumn** (`Index::depends_on`) są pomijane, a stary wiersz jest kopiowany tylko, gdy ktoś go potrzebuje (`keeps_old`).
+- Drobne: `encode_row` od razu rezerwuje miejsce na teksty, DELETE nie kopiuje usuwanej wartości.
+
+Testy: model losowy na dwóch tabelach o tych samych kluczach (`repeated_changes_match_reference_model`), zmiany schematu między wykonaniami
+(`repeated_changes_follow_the_schema`), `recent_leaf_is_forgotten_when_pages_move`. Wszystkie 16 mutacji wykryte (cztery dopiero po dopisaniu testów).
