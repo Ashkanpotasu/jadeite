@@ -15,7 +15,7 @@ same way in tests and in embedded deployments.
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.6.0</version>
+    <version>0.7.0</version>
 </dependency>
 ```
 
@@ -75,9 +75,9 @@ spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 
 !!! info "Project status"
 
-    Version **0.6.0** is the latest in Maven Central. It adds `INSERT ... ON CONFLICT`, `MERGE`, data-modifying `WITH`, `NATURAL JOIN`,
-    `RANGE` and `GROUPS` window frames, time zones, exact `numeric` math, JDBC `cancel()`, query timeouts, `Blob` and `Clob`, and
-    faster joins, updates and multi-threaded reads. Features marked 0.7.0 on this site are not released yet.
+    Version **0.7.0** is the latest in Maven Central. It adds Java 17 and 21, Spring Boot 2.7 and 3, row-level locks for `SELECT ... FOR UPDATE`,
+    `WITH` before `INSERT`, `UPDATE`, `DELETE` and `MERGE`, the complete PostgreSQL `jsonpath` language, row comparisons, `REINDEX`,
+    smaller indexes and faster small commits.
     See the [changelog](changelog.md).
 
 Jadeite is open source under the [Apache License 2.0](https://github.com/Ashkanpotasu/jadeite/blob/main/LICENSE).

@@ -1,9 +1,9 @@
 # Jadeite
 
 Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
-z dostępem z Javy (JDBC). Stan: **wersja 0.6.0 w Maven Central** (`io.github.ashkanpotasu:jadeite`);
+z dostępem z Javy (JDBC). Stan: **wersja 0.7.0 w Maven Central** (`io.github.ashkanpotasu:jadeite`);
 fazy 1–9 gotowe – tabele, indeksy, klucze obce, tablice i SQL
-w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; sterownik JDBC dla Javy 22+ (od 0.7.0: 17+) z obsługą
+w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; sterownik JDBC dla Javy 17+ z obsługą
 Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika);
 tryb serwerowy jak w H2 (`JadeiteServer`, URL `jdbc:jadeite:tcp://...`).
 
@@ -32,12 +32,12 @@ cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę n
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.6.0</version>
+    <version>0.7.0</version>
 </dependency>
 ```
 
 ```java
-// Java 22+ (od 0.7.0: 17+); JVM z flagą --enable-native-access=ALL-UNNAMED (bez niej tylko ostrzeżenie)
+// Java 17+ (do 0.6.0: 22+); JVM z flagą --enable-native-access=ALL-UNNAMED (bez niej tylko ostrzeżenie)
 try (Connection c = DriverManager.getConnection("jdbc:jadeite:./data/app.jdt;sync=normal")) {
     c.createStatement().execute("CREATE TABLE users (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT)");
     try (PreparedStatement p = c.prepareStatement("INSERT INTO users (name) VALUES (?)", Statement.RETURN_GENERATED_KEYS)) {

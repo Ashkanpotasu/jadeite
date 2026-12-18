@@ -835,3 +835,17 @@ Pomiary: [`benchmarks.md`](benchmarks.md), „19k”.
   jednej rzeczy: `ALTER COLUMN id RESTART WITH n`, więc doszła razem z `SET GENERATED` i `SET INCREMENT`.
 - Pozostałe zmiany w aplikacji to składnia samego H2, której nie ma też PostgreSQL: `CLOB` → `TEXT`, `BLOB` → `BYTEA`, `CHAR(10)` → `chr(10)`, `locate(a, b)` → `position(a in b)`,
   w `regexp_replace` `$1` → `\1` i flaga `g`.
+
+## 19m: przygotowanie wydania 0.7.0 (18 grudnia 2026)
+
+**Próba przejścia z 0.6.0** (JAR z Maven Central): jeden program przez JDBC tworzy bazę z 24 kolumnami różnych typów, wszystkimi rodzajami indeksów, kluczami obcymi, widokami, widokiem
+zmaterializowanym i sekwencją, a potem przerywa proces bez zamknięcia (niepusty WAL). Kopie tej bazy dostają w 0.6.0 i w 0.7.0 te same zmiany, a cała treść i wyniki ok. 270 zapytań przez
+indeksy są porównywane.
+
+- Baza jawna i szyfrowana: wyniki identyczne przed zmianami i po nich, `check_integrity` czyste, także po `REINDEX DATABASE` i w kopii zapasowej.
+- Archiwum WAL zaczęte w 0.6.0 działa dalej w 0.7.0 i daje się odtworzyć do końca i do punktu.
+- 0.6.0 odrzuca plik w formacie 22 (`unsupported format version 22`), a różne wersje klienta i serwera dają 08001 z numerami protokołów.
+- **Znalezione** (nie regresja, 0.6.0 robi to samo): po budowie indeksu HNSW od nowa grupa prawie jednakowych wektorów, daleka od reszty, bywa nieosiągalna; zwykłe zapytania miały trafność 1000/1000.
+  Opisane w ograniczeniach, zadanie w planie 0.8.0.
+
+Zależności: nowsze było tylko `cc` (1.15.0), dane stref 2026f są najnowsze, `cargo audit` bez uwag.

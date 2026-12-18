@@ -53,7 +53,7 @@ their documentation for details.
 The same JDBC code and the same random data on all three databases: 1 million rows with a primary key and two secondary indexes.
 Higher is better, the best result in each row is bold.
 
-| Operation | Jadeite 0.7.0 (unreleased) | H2 2.5.252 | SQLite (sqlite-jdbc 3.55.0.0) |
+| Operation | Jadeite 0.7.0 | H2 2.5.252 | SQLite (sqlite-jdbc 3.55.0.0) |
 |---|---|---|---|
 | Bulk insert in one transaction, 2 indexes | 486,000/s | 119,000/s | **588,000/s** |
 | Select by primary key | **713,000/s** | 541,000/s | 511,000/s |

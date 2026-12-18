@@ -2,7 +2,7 @@
 
 ## Java (JDBC)
 
-Jadeite needs **Java 17 or newer** from version 0.7.0, which is not released yet; 0.6.0 needs **Java 22 or newer**. Add the driver:
+Jadeite needs **Java 17 or newer** (versions before 0.7.0 need Java 22). Add the driver:
 
 === "Maven"
 
@@ -10,14 +10,14 @@ Jadeite needs **Java 17 or newer** from version 0.7.0, which is not released yet
     <dependency>
         <groupId>io.github.ashkanpotasu</groupId>
         <artifactId>jadeite</artifactId>
-        <version>0.6.0</version>
+        <version>0.7.0</version>
     </dependency>
     ```
 
 === "Gradle"
 
     ```kotlin
-    implementation("io.github.ashkanpotasu:jadeite:0.6.0")
+    implementation("io.github.ashkanpotasu:jadeite:0.7.0")
     ```
 
 The JAR contains the native library for Linux (glibc 2.28+ and Alpine/musl), macOS 11+ and Windows, each on x64
