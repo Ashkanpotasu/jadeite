@@ -15,7 +15,7 @@ supported); Jadeite never silently does something different.
   patterns like `(a*)*b` can be slow (results still match PostgreSQL).
   Without a year in a `to_date`/`to_timestamp`
   pattern PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008`. In SQL/JSON path, the `id` values from `.keyvalue()` number
-  the objects from 0, while PostgreSQL derives them from its internal storage layout.
+  the objects from 0, while PostgreSQL derives them from its internal storage layout. Aggregate `ORDER BY` is not implemented for window functions (`0A000`).
 - **Views:** no `TEMP` or `RECURSIVE` views, and the only `WITH (...)` option is `check_option`. `ALTER VIEW` supports
   only `RENAME`. Writing works through simple views only (no `INSTEAD OF` triggers or rules), and view columns
   have no defaults of their own. A column that a view uses in `JOIN ... USING` cannot be renamed yet (`0A000`).

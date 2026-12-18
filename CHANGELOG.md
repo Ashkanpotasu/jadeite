@@ -8,6 +8,12 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ## [0.8.0] – unreleased
 
+### Added
+
+- **Aggregates:** `string_agg` (on `text` and `bytea`), `json_agg`, `json_object_agg`, `FILTER (WHERE ...)` on aggregates
+  (including aggregate window functions), and `ORDER BY` inside aggregates (enforcing `42P10` when `DISTINCT` and `ORDER BY`
+  conflict; aggregate `ORDER BY` in window functions gives `0A000`).
+
 ## [0.7.0] – 2026-12-18
 
 Focus: Java 17 and Spring Boot 2.7 and 3, row-level locks, the complete `jsonpath` language, smaller indexes and faster commits.

@@ -2649,21 +2649,21 @@ impl<'a> Parser<'a> {
         if self.eat_op("~") {
             // `~ x` (NOT bitowe) – jak `!!` operator przedrostkowy z mocą operatora ogólnego
             let (e, h) = self.expr_bp(bp::OTHER)?;
-            let call = Expr::Call { name: "~".into(), args: vec![e], star: false, distinct: false, variadic: false, pos };
+            let call = Expr::Call { name: "~".into(), args: vec![e], star: false, distinct: false, variadic: false, agg: None, pos };
             return Ok((call, h + 1));
         }
         for root in ["|/", "||/"] {
             // pierwiastek kwadratowy i sześcienny; moc operatora ogólnego, więc `|/ 25 + 11` = 6
             if self.eat_op(root) {
                 let (e, h) = self.expr_bp(bp::OTHER)?;
-                let call = Expr::Call { name: root.into(), args: vec![e], star: false, distinct: false, variadic: false, pos };
+                let call = Expr::Call { name: root.into(), args: vec![e], star: false, distinct: false, variadic: false, agg: None, pos };
                 return Ok((call, h + 1));
             }
         }
         if self.eat_op("!!") {
             // `!! zapytanie` = tsquery_not (jak każdy operator przedrostkowy PostgreSQL: moc operatora ogólnego)
             let (e, h) = self.expr_bp(bp::OTHER)?;
-            let call = Expr::Call { name: "tsquery_not".into(), args: vec![e], star: false, distinct: false, variadic: false, pos };
+            let call = Expr::Call { name: "tsquery_not".into(), args: vec![e], star: false, distinct: false, variadic: false, agg: None, pos };
             return Ok((call, h + 1));
         }
         if self.eat_op("+") {
@@ -2717,7 +2717,7 @@ impl<'a> Parser<'a> {
                     let (zone, h) = self.expr_bp(power)?;
                     (vec![zone, left], lh.max(h))
                 };
-                Ok((Expr::Call { name: "timezone".into(), args, star: false, distinct: false, variadic: false, pos }, height + 1))
+                Ok((Expr::Call { name: "timezone".into(), args, star: false, distinct: false, variadic: false, agg: None, pos }, height + 1))
             }
             _ => {
                 let op = match self.peek() {
@@ -2911,7 +2911,7 @@ impl<'a> Parser<'a> {
                 "current_date" | "current_timestamp" | "localtimestamp" | "localtime" => {
                     self.advance();
                     let precision = if w == "current_date" { 6 } else { self.precision()? };
-                    let e = Expr::Call { name: w.clone(), args: vec![], star: false, distinct: false, variadic: false, pos };
+                    let e = Expr::Call { name: w.clone(), args: vec![], star: false, distinct: false, variadic: false, agg: None, pos };
                     let to = match w.as_str() {
                         "localtimestamp" => DataType::Timestamp(precision),
                         "localtime" => DataType::Time(precision),
@@ -2924,7 +2924,7 @@ impl<'a> Parser<'a> {
                     if w == "current_schema" && self.eat_op("(") {
                         self.expect_op(")")?;
                     }
-                    return Ok((Expr::Call { name: w.clone(), args: vec![], star: false, distinct: false, variadic: false, pos }, 1));
+                    return Ok((Expr::Call { name: w.clone(), args: vec![], star: false, distinct: false, variadic: false, agg: None, pos }, 1));
                 }
                 "case" => return self.case(),
                 "exists" if matches!(self.peek_at(1), Tok::Op("(")) => {
@@ -3160,7 +3160,7 @@ impl<'a> Parser<'a> {
             }
         };
         self.expect_op(")")?;
-        let call = Expr::Call { name: name.into(), args, star: false, distinct: false, variadic: false, pos };
+        let call = Expr::Call { name: name.into(), args, star: false, distinct: false, variadic: false, agg: None, pos };
         Ok((call, self.check_height(height + 1)?))
     }
 
@@ -3184,15 +3184,31 @@ impl<'a> Parser<'a> {
                 Ok(e)
             })?;
         }
-        self.reject(&["order"])?;
+        let mut order = Vec::new();
+        if !star && !args.is_empty() && self.eat_kw("order") {
+            self.expect_kw("by")?;
+            let outer = std::mem::take(&mut self.tallest);
+            order = self.comma_list(Self::order_item)?;
+            height = self.check_height(height.max(self.tallest))?;
+            self.tallest = outer;
+        }
         self.expect_op(")")?;
         self.reject(&["within"])?;
-        if self.is_kw("filter") && matches!(self.peek_at(1), Tok::Op("(")) {
-            return Err(self.unsupported("FILTER"));
-        }
+        let filter = if self.is_kw("filter") && matches!(self.peek_at(1), Tok::Op("(")) {
+            self.advance();
+            self.expect_op("(")?;
+            self.expect_kw("where")?;
+            let (f, fh) = self.expr_bp(0)?;
+            height = self.check_height(height.max(fh))?;
+            self.expect_op(")")?;
+            Some(f)
+        } else {
+            None
+        };
         self.sequences |= matches!(name.text.as_str(), "nextval" | "setval" | "pg_create_restore_point");
         let pos = name.pos;
-        let call = Expr::Call { name: name.text, args, star, distinct, variadic, pos };
+        let agg = (!order.is_empty() || filter.is_some()).then(|| Box::new(AggSpec { order, filter }));
+        let call = Expr::Call { name: name.text, args, star, distinct, variadic, agg, pos };
         if !self.eat_kw("over") {
             return Ok((call, height + 1));
         }

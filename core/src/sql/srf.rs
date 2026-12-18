@@ -146,7 +146,7 @@ fn scalar(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>)> {
     if super::expr::is_aggregate(name) {
         return Err(sql_err_at("42803", "aggregate functions are not allowed in functions in FROM", f.name.pos));
     }
-    let call = Expr::Call { name: name.into(), args: f.args.clone(), star: false, distinct: false, variadic: false, pos: f.name.pos };
+    let call = Expr::Call { name: name.into(), args: f.args.clone(), star: false, distinct: false, variadic: false, agg: None, pos: f.name.pos };
     let (e, ty) = b.output(&call)?;
     let scan = FuncScan { func: Func::Scalar, name: name.into(), args: vec![e], ordinality: f.ordinality, lateral: false };
     Ok((scan, vec![column(name, ty)]))

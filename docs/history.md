@@ -849,3 +849,10 @@ indeksy są porównywane.
   Opisane w ograniczeniach, zadanie w planie 0.8.0.
 
 Zależności: nowsze było tylko `cc` (1.15.0), dane stref 2026f są najnowsze, `cargo audit` bez uwag.
+
+## 20a: `string_agg`, `json_agg`, `json_object_agg`, `FILTER` i `ORDER BY` w agregacie (18 grudnia 2026)
+
+- **AST i parser (`ast.rs`, `parser.rs`):** `Expr::Call` dostało opcjonalny `agg: Option<Box<AggSpec>>` (`order` i `filter`), żeby nie powiększać `Expr` ani ramki stosu parsera; `Expr::visit_columns` odwiedza także `FILTER` i `ORDER BY` agregatu.
+- **Wiązanie (`expr.rs`, `window.rs`, `plan.rs`):** `Aggregate` ma opcjonalny drugi argument (`arg2`), `filter` i `order`; `jsonb_object_agg` korzysta teraz z `arg`/`arg2` zamiast pomocniczego `JsonOp::AggPair`. Dla `string_agg` oba argumenty koercjonują się do `bytea` albo `text` (inne typy → `42883`). Przy `DISTINCT` każde wyrażenie z `ORDER BY` musi pojawić się na liście argumentów (`42P10`). W oknach (`OVER`) działa `FILTER`, natomiast `ORDER BY` w agregacie okna daje `0A000`, a `FILTER`/`ORDER BY` na funkcjach nie-agregujących – `42809`.
+- **Wykonanie (`run.rs`, `jsonfn.rs`):** `Accumulator` zamiast `items: Vec` trzyma `extra: Option<Box<AggExtra>>`, dzięki czemu struktura zmalała. `FILTER` sprawdza się przed ewaluacją argumentów (i też w `Accumulator::remove` przy przesuwaniu okna). Przy `ORDER BY` zebrane wartości sortuje `finish_group`, a następnie odtwarza w kolejności przez `add_values`. `string_agg` ignoruje wartości `NULL` i traktuje `NULL` jako pusty separator (jak `string_agg_transfn` w PG); `json_agg`/`json_object_agg` zachowują kolejność i oryginalne formatowanie `json` (klucz `NULL` w `json_object_agg`/`jsonb_object_agg` → `22004`). `Query::prune` obejmuje wszystkie wyrażenia agregatu.
+- **Testy:** `aggregates_string_json_filter_order` i losowy test modelowy `random_aggregates_filter_order_matches_model` w `core/tests/sql.rs`.

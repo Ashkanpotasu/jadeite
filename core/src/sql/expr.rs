@@ -8,11 +8,11 @@ use std::cmp::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::arrayfn::{self, ArrayCall, Part};
-use super::ast::{BinOp, Expr, Name, Over, Select, Subscript};
+use super::ast::{AggSpec, BinOp, Expr, Name, Over, Select, Subscript};
 use super::catalog::{Objects, Sequence, Table, View};
 use super::view::Recorder;
 use super::numeric::Numeric;
-use super::plan::{self, Context, SelectPlan};
+use super::plan::{self, Context, SelectPlan, SortKey};
 use super::rowcmp;
 use super::run::Results;
 use super::datetime::{self, DAY};
@@ -141,7 +141,10 @@ pub enum Func {
 pub struct Aggregate {
     pub kind: AggKind,
     pub arg: Option<Bound>,
+    pub arg2: Option<Bound>,
     pub distinct: bool,
+    pub filter: Option<Bound>,
+    pub order: Vec<SortKey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -156,8 +159,16 @@ pub enum AggKind {
     BoolOr,
     /// `jsonb_agg`: tablica wszystkich wartości (także NULL jako `null`).
     JsonbAgg,
-    /// `jsonb_object_agg`: argument to para z `jsonfn::agg_pair`.
+    /// `jsonb_object_agg`: pary (klucz, wartość).
     JsonbObjectAgg,
+    /// `json_agg`: tablica `json` (zachowuje oryginalny tekst `json` i kolejność).
+    JsonAgg,
+    /// `json_object_agg`: obiekt `json` (zachowuje formatowanie i kolejność kluczy).
+    JsonObjectAgg,
+    /// `string_agg(text, text)`.
+    StringAggText,
+    /// `string_agg(bytea, bytea)`.
+    StringAggBytes,
     /// `array_agg`: zbiera elementy (także NULL) albo tablice o wymiar mniejsze (`array = true`).
     ArrayAgg { elem: DataType, array: bool, distinct: bool },
 }
@@ -165,21 +176,55 @@ pub enum AggKind {
 pub fn is_aggregate(name: &str) -> bool {
     matches!(
         name,
-        "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every" | "jsonb_agg" | "jsonb_object_agg" | "array_agg"
+        "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "bool_and"
+            | "bool_or"
+            | "every"
+            | "jsonb_agg"
+            | "jsonb_object_agg"
+            | "json_agg"
+            | "json_object_agg"
+            | "string_agg"
+            | "array_agg"
     )
 }
 
 impl Aggregate {
-    /// Agregat, którego wynik zależy od kolejności dodawania wierszy (liczby zmiennoprzecinkowe, wektory, tablice, JSON).
+    /// Agregat, którego wynik zależy od kolejności dodawania wierszy (liczby zmiennoprzecinkowe, wektory, tablice, JSON, string_agg, ORDER BY).
     pub fn order_sensitive(&self) -> bool {
-        matches!(
-            self.kind,
-            AggKind::Sum(DataType::Double | DataType::Real | DataType::Vector(_) | DataType::HalfVec(_))
-                | AggKind::Avg(DataType::Double | DataType::Vector(_) | DataType::HalfVec(_))
-                | AggKind::ArrayAgg { .. }
-                | AggKind::JsonbAgg
-                | AggKind::JsonbObjectAgg
-        )
+        !self.order.is_empty()
+            || matches!(
+                self.kind,
+                AggKind::Sum(DataType::Double | DataType::Real | DataType::Vector(_) | DataType::HalfVec(_))
+                    | AggKind::Avg(DataType::Double | DataType::Vector(_) | DataType::HalfVec(_))
+                    | AggKind::ArrayAgg { .. }
+                    | AggKind::JsonbAgg
+                    | AggKind::JsonbObjectAgg
+                    | AggKind::JsonAgg
+                    | AggKind::JsonObjectAgg
+                    | AggKind::StringAggText
+                    | AggKind::StringAggBytes
+            )
+    }
+
+    pub fn exprs(&self) -> impl Iterator<Item = &Bound> {
+        self.arg
+            .iter()
+            .chain(self.arg2.iter())
+            .chain(self.filter.iter())
+            .chain(self.order.iter().map(|s| &s.expr))
+    }
+
+    pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut Bound> {
+        self.arg
+            .iter_mut()
+            .chain(self.arg2.iter_mut())
+            .chain(self.filter.iter_mut())
+            .chain(self.order.iter_mut().map(|s| &mut s.expr))
     }
 }
 
@@ -812,15 +857,21 @@ impl<'a> Binder<'a> {
         })
     }
 
-    fn call(&self, name: &str, args: &[Expr], star: bool, distinct: bool, variadic: bool) -> Result<Typed> {
+    fn call(&self, name: &str, args: &[Expr], star: bool, distinct: bool, variadic: bool, agg: Option<&AggSpec>) -> Result<Typed> {
         if is_aggregate(name) && !variadic {
-            return self.aggregate(name, args, star, distinct);
+            return self.aggregate(name, args, star, distinct, agg);
         }
         if super::window::is_window_function(name) {
             return Err(sql_err("42809", format!("window function {name} requires an OVER clause")));
         }
         if star || distinct {
             return Err(sql_err("42809", format!("{name} is not an aggregate function")));
+        }
+        if agg.is_some_and(|s| s.filter.is_some()) {
+            return Err(sql_err("42809", format!("FILTER specified, but {name} is not an aggregate function")));
+        }
+        if agg.is_some_and(|s| !s.order.is_empty()) {
+            return Err(sql_err("42809", format!("ORDER BY specified, but {name} is not an aggregate function")));
         }
         if super::srf::is_srf(name) {
             return Err(sql_err("0A000", format!("set-returning function {name} is supported only in FROM")));
@@ -953,12 +1004,12 @@ impl<'a> Binder<'a> {
         }
     }
 
-    fn aggregate(&self, name: &str, args: &[Expr], star: bool, distinct: bool) -> Result<Typed> {
+    fn aggregate(&self, name: &str, args: &[Expr], star: bool, distinct: bool, spec: Option<&AggSpec>) -> Result<Typed> {
         let list = self.aggregates.ok_or_else(|| {
             sql_err("42803", "aggregate functions are not allowed here (WHERE, GROUP BY, values or inside another aggregate)")
         })?;
         let inner = Binder { aggregates: None, windows: Err("42803"), ..*self };
-        let (agg, result) = inner.aggregate_of(name, args, star, distinct)?;
+        let (agg, result) = inner.aggregate_of(name, args, star, distinct, spec)?;
         let mut list = list.borrow_mut();
         let i = list.iter().position(|a| *a == agg).unwrap_or_else(|| {
             list.push(agg);
@@ -968,28 +1019,72 @@ impl<'a> Binder<'a> {
     }
 
     /// Agregat (zwykły albo w oknie) i typ jego wyniku.
-    pub fn aggregate_of(&self, name: &str, args: &[Expr], star: bool, distinct: bool) -> Result<(Aggregate, DataType)> {
-        let (arg, ty) = match args {
-            [] if star && name == "count" => (None, DataType::BigInt),
-            [k, v] if name == "jsonb_object_agg" => {
-                let (k, v) = (self.output(k)?.0, self.output(v)?.0);
-                (Some(jsonfn::agg_pair(k, v)), DataType::Jsonb)
+    pub fn aggregate_of(&self, name: &str, args: &[Expr], star: bool, distinct: bool, spec: Option<&AggSpec>) -> Result<(Aggregate, DataType)> {
+        let (arg, arg2, ty, ty2) = match args {
+            [] if star && name == "count" => (None, None, DataType::BigInt, None),
+            [k, v] if matches!(name, "jsonb_object_agg" | "json_object_agg") => {
+                let (k, kt) = self.output(k)?;
+                let (v, vt) = self.output(v)?;
+                super::zone::depends_on_types(kt, DataType::Text);
+                super::zone::depends_on_types(vt, DataType::Text);
+                (Some(k), Some(v), kt, Some(vt))
+            }
+            [val, delim] if name == "string_agg" => {
+                let b1 = self.bind(val)?;
+                let b2 = self.bind(delim)?;
+                let t1n = b1.1.name();
+                let t2n = b2.1.name();
+                if matches!(b1.1, Ty::Is(DataType::Bytea)) || matches!(b2.1, Ty::Is(DataType::Bytea)) {
+                    let c1 = coerce(b1, DataType::Bytea)?;
+                    let c2 = coerce(b2, DataType::Bytea)?;
+                    if c1.1 != Ty::Is(DataType::Bytea) || c2.1 != Ty::Is(DataType::Bytea) {
+                        return Err(no_match(format!("function string_agg({t1n}, {t2n}) does not exist")));
+                    }
+                    (Some(c1.0), Some(c2.0), DataType::Bytea, Some(DataType::Bytea))
+                } else {
+                    let c1 = coerce(b1, DataType::Text)?;
+                    let c2 = coerce(b2, DataType::Text)?;
+                    if !matches!(c1.1, Ty::Is(t) if t.is_string()) || !matches!(c2.1, Ty::Is(t) if t.is_string()) {
+                        return Err(no_match(format!("function string_agg({t1n}, {t2n}) does not exist")));
+                    }
+                    let (e1, _) = output(c1)?;
+                    let (e2, _) = output(c2)?;
+                    (Some(e1), Some(e2), DataType::Text, Some(DataType::Text))
+                }
             }
             [a] => {
                 let (e, t) = self.output(a)?;
-                (Some(e), t)
+                if matches!(name, "json_agg" | "jsonb_agg") {
+                    super::zone::depends_on_types(t, DataType::Text);
+                }
+                (Some(e), None, t, None)
             }
             _ => return Err(no_match(format!("function {name} with these arguments does not exist"))),
         };
-        if let Some(e) = &arg
-            && self.windows.err() == Some("42803")
-            && e.any(&|e| matches!(e, Bound::Outer(..)))
-            && !e.any(&|e| matches!(e, Bound::Column(_)))
+        let filter = spec.and_then(|s| s.filter.as_ref()).map(|f| self.boolean(f, "FILTER")).transpose()?;
+        let mut order = Vec::new();
+        if let Some(spec) = spec {
+            for o in &spec.order {
+                let (expr, oty) = self.output(&o.expr)?;
+                oty.require(true)?;
+                order.push(SortKey { expr, desc: o.desc, nulls_first: o.nulls_first });
+            }
+        }
+        let exprs = arg.iter().chain(arg2.iter()).chain(filter.iter()).chain(order.iter().map(|s| &s.expr));
+        if self.windows.err() == Some("42803")
+            && exprs.clone().any(|e| e.any(&|e| matches!(e, Bound::Outer(..))))
+            && !exprs.clone().any(|e| e.any(&|e| matches!(e, Bound::Column(_))))
         {
             return Err(sql_err("0A000", "an aggregate over columns of the outer query is not supported yet"));
         }
         if distinct {
             ty.require(false)?;
+            if let Some(t2) = ty2 {
+                t2.require(false)?;
+            }
+            if order.iter().any(|o| arg.as_ref() != Some(&o.expr) && arg2.as_ref() != Some(&o.expr)) {
+                return Err(sql_err("42P10", "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list"));
+            }
         }
         let missing = || no_match(format!("function {name}({}) does not exist", ty.base_name()));
         let exact = DataType::Numeric(None);
@@ -1028,6 +1123,10 @@ impl<'a> Binder<'a> {
             "bool_or" if ty == DataType::Boolean => (AggKind::BoolOr, ty),
             "jsonb_agg" => (AggKind::JsonbAgg, DataType::Jsonb),
             "jsonb_object_agg" if args.len() == 2 => (AggKind::JsonbObjectAgg, DataType::Jsonb),
+            "json_agg" => (AggKind::JsonAgg, DataType::Json),
+            "json_object_agg" if args.len() == 2 => (AggKind::JsonObjectAgg, DataType::Json),
+            "string_agg" if args.len() == 2 && ty == DataType::Text => (AggKind::StringAggText, DataType::Text),
+            "string_agg" if args.len() == 2 && ty == DataType::Bytea => (AggKind::StringAggBytes, DataType::Bytea),
             "array_agg" => {
                 let (elem, array, res) = match ty.element() {
                     Some(e) => (e.general(), true, ty.general()),
@@ -1037,7 +1136,7 @@ impl<'a> Binder<'a> {
             }
             _ => return Err(missing()),
         };
-        Ok((Aggregate { kind, arg, distinct }, result))
+        Ok((Aggregate { kind, arg, arg2, distinct, filter, order }, result))
     }
 
     /// Tabela o tej nazwie lub aliasie w FROM tego zapytania.
@@ -1240,8 +1339,8 @@ impl<'a> Binder<'a> {
                 (Bound::Between { expr: Box::new(e.0), low, high, not: *not }, BOOL)
             }
             Expr::Case { .. } | Expr::Window { .. } | Expr::Scalar(..) | Expr::Exists(_) | Expr::Quantified { .. } => self.bind_nested(e)?,
-            Expr::Call { name, args, star, distinct, variadic, pos } => {
-                at(self.call(name, args, *star, *distinct, *variadic), *pos)?
+            Expr::Call { name, args, star, distinct, variadic, agg, pos } => {
+                at(self.call(name, args, *star, *distinct, *variadic, agg.as_deref()), *pos)?
             }
             Expr::Cast { expr, to, pos } => at(self.cast(expr, *to), *pos)?,
         })

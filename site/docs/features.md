@@ -8,7 +8,7 @@ PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature n
 | Area | What works |
 |---|---|
 | Statements | `CREATE` / `DROP TABLE`, `INSERT` (also `ON CONFLICT DO NOTHING / DO UPDATE`, 0.6.0), `SELECT`, `UPDATE` (also `UPDATE ... FROM`, 0.5.0), `DELETE` (also `DELETE ... USING`, 0.5.0), `MERGE` (`WHEN [NOT] MATCHED [BY TARGET/SOURCE]`, `RETURNING` + `merge_action()`, 0.6.0), `RETURNING`, `TRUNCATE` (0.2.0), `CREATE` / `DROP` / `ALTER VIEW` with writing through simple views and `CHECK OPTION` (0.2.0), materialized views with `REFRESH [CONCURRENTLY]` and indexes (0.2.0), `INSERT ... SELECT`, `ALTER TABLE`, `ALTER SEQUENCE`, `REINDEX` (0.7.0), `EXPLAIN SELECT` |
-| Queries | `WHERE`, `ORDER BY`, `LIMIT` / `OFFSET` / `FETCH`, `GROUP BY`, `HAVING`, `DISTINCT`, aggregates, `CASE` |
+| Queries | `WHERE`, `ORDER BY`, `LIMIT` / `OFFSET` / `FETCH`, `GROUP BY`, `HAVING`, `DISTINCT`, aggregates (`string_agg`, `json_agg`, `json_object_agg`, `FILTER (WHERE ...)`, `ORDER BY` inside aggregates — 0.8.0), `CASE` |
 | Joins | `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `NATURAL` (0.6.0), `USING` |
 | Subqueries | `IN`, `EXISTS`, `ANY` / `ALL`, in `FROM`, correlated, `LATERAL` before a subquery (0.5.0) |
 | Composition | `WITH` (also `RECURSIVE`, and data-modifying `WITH d AS (INSERT/UPDATE/DELETE ... RETURNING)` with PostgreSQL snapshot isolation, 0.6.0; before `INSERT`/`UPDATE`/`DELETE`/`MERGE` and with `MERGE` inside, 0.7.0), `UNION`, `INTERSECT`, `EXCEPT`, `VALUES` |
@@ -90,7 +90,7 @@ functions:
 
 - **Operators:** `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `||`, `-`, `#-`.
 - **Functions:** `jsonb_set`, `jsonb_insert`, `jsonb_build_object`, `jsonb_strip_nulls`, `jsonb_pretty`, and more.
-- **Aggregates:** `jsonb_agg`, `jsonb_object_agg`.
+- **Aggregates:** `json_agg`, `json_object_agg`, `jsonb_agg`, `jsonb_object_agg`.
 - **Indexes:** GIN with `jsonb_ops` (`@>`, `?`, `?|`, `?&`) or the smaller `jsonb_path_ops` (`@>` only).
 - **SQL/JSON path:** the `jsonpath` type, operators `@?` and `@@`, and functions `jsonb_path_exists`,
   `jsonb_path_match`, `jsonb_path_query_first`, `jsonb_path_query_array`, `jsonb_path_query` (in `FROM`).

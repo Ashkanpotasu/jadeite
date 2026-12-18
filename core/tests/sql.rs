@@ -2930,7 +2930,7 @@ fn json_and_jsonb() {
         ("SELECT row_number() OVER (PARTITION BY t) FROM d", "42883"),
         ("CREATE INDEX ON d (t)", "42704"),
         ("SELECT jsonb_agg(t) FROM d", "ok"),
-        ("SELECT jsonb_agg(j->'age' ORDER BY id) FROM d", "0A000"),
+        ("SELECT jsonb_agg(j->'age' ORDER BY id) FROM d", "ok"),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");
     }
@@ -8650,4 +8650,229 @@ fn commits_with_and_without_waiting_mix_across_threads() {
     for p in [&path, &wal] {
         let _ = std::fs::remove_file(p);
     }
+}
+
+/// `string_agg`, `json_agg`, `json_object_agg`, `FILTER (WHERE ...)` i `ORDER BY` wewnątrz agregatu (krok 20a).
+#[test]
+fn aggregates_string_json_filter_order() {
+    let mut db = TempDb::new();
+    for sql in [
+        "CREATE TABLE agg_t (id INT PRIMARY KEY, grp INT, k TEXT, s TEXT, n INT, b BYTEA, j JSON, pad INT)",
+        r#"INSERT INTO agg_t VALUES
+            (1, 1, 'k1', 'b',  10, E'\\x62', '{"z": 1, "a":  2}', 100),
+            (2, 1, 'k2', 'a',   5, E'\\x61', '[ 1,  2 ]',        200),
+            (3, 1, 'k1', NULL, 20, NULL,     NULL,               300),
+            (4, 1, 'k3', 'a',   0, E'\\x61', '{"dup":true}',     400),
+            (5, 2, NULL, 'x',   7, E'\\x78', '{"x": 1}',         500),
+            (6, 2, 'only', NULL, 8, NULL,    NULL,               600)"#,
+    ] {
+        db.execute(sql, &[]).unwrap();
+    }
+
+    // 1. string_agg(text, text) i string_agg(bytea, bytea)
+    check(&db, &[
+        ("SELECT string_agg(s, ',' ORDER BY id) FROM agg_t WHERE grp = 1", "b,a,a"),
+        ("SELECT string_agg(s, NULL ORDER BY id) FROM agg_t WHERE grp = 1", "baa"),
+        ("SELECT string_agg(s, '-' ORDER BY s DESC NULLS FIRST, id) FROM agg_t WHERE grp = 1", "b-a-a"),
+        ("SELECT string_agg(DISTINCT s, ',' ORDER BY s) FROM agg_t WHERE grp = 1", "a,b"),
+        ("SELECT string_agg(DISTINCT s, ',' ORDER BY s DESC) FROM agg_t WHERE grp = 1", "b,a"),
+        ("SELECT string_agg(s, ',') FROM agg_t WHERE id = 3", "NULL"),
+        ("SELECT string_agg(s, ',') FROM agg_t WHERE id > 999", "NULL"),
+        ("SELECT string_agg(s::varchar(1), ':') FROM agg_t WHERE id IN (1, 2)", "b:a"),
+        ("SELECT string_agg(s, CASE WHEN id = 1 THEN '|' ELSE ':' END ORDER BY id) FROM agg_t WHERE grp = 1", "b:a:a"),
+        ("SELECT string_agg(DISTINCT k, k ORDER BY k) FROM agg_t WHERE grp = 1", "k1k2k2k3k3"),
+        ("SELECT string_agg(b, E'\\\\x2d' ORDER BY id) FROM agg_t WHERE grp = 1", "\\x622d612d61"),
+        ("SELECT string_agg(b, NULL ORDER BY id) FROM agg_t WHERE grp = 1", "\\x626161"),
+        ("SELECT string_agg(DISTINCT b, E'\\\\x2c' ORDER BY b DESC) FROM agg_t WHERE grp = 1", "\\x622c61"),
+    ]);
+
+    // 2. json_agg i json_object_agg (w tym zachowanie formatu json, kolejności i NULL-i)
+    check(&db, &[
+        ("SELECT json_agg(j ORDER BY id) FROM agg_t WHERE grp = 1", r#"[{"z": 1, "a":  2}, [ 1,  2 ], null, {"dup":true}]"#),
+        ("SELECT json_agg(n ORDER BY id) FILTER (WHERE grp = 1 AND n > 0) FROM agg_t", "[10, 5, 20]"),
+        ("SELECT json_agg(id) FROM agg_t WHERE id > 999", "NULL"),
+        (
+            "SELECT json_object_agg(k, j ORDER BY id) FROM agg_t WHERE grp = 1",
+            r#"{ "k1" : {"z": 1, "a":  2}, "k2" : [ 1,  2 ], "k1" : null, "k3" : {"dup":true} }"#,
+        ),
+        (
+            "SELECT jsonb_object_agg(k, n ORDER BY id) FROM agg_t WHERE grp = 1",
+            r#"{"k1": 20, "k2": 5, "k3": 0}"#,
+        ),
+        (
+            "SELECT json_object_agg(k, n ORDER BY id) FILTER (WHERE k IS NOT NULL) FROM agg_t WHERE grp = 2",
+            r#"{ "only" : 8 }"#,
+        ),
+        ("SELECT json_object_agg(k, n) FROM agg_t WHERE id > 999", "NULL"),
+    ]);
+    assert_eq!(code(&db, "SELECT json_object_agg(k, n) FROM agg_t WHERE grp = 2"), "22004");
+    assert_eq!(code(&db, "SELECT jsonb_object_agg(k, n) FROM agg_t WHERE grp = 2"), "22004");
+    assert_eq!(code(&db, "SELECT json_object_agg(DISTINCT k, n) FROM agg_t WHERE grp = 2"), "22004");
+
+    // 3. FILTER (WHERE ...) i ORDER BY w pozostałych agregatach + okna + pruning + widoki
+    check(&db, &[
+        ("SELECT count(*) FILTER (WHERE s IS NOT NULL), count(*) FILTER (WHERE grp = 9) FROM agg_t", "4|0"),
+        ("SELECT sum(100 / n) FILTER (WHERE n > 0), max(n) FILTER (WHERE grp = 9) FROM agg_t", "61|NULL"),
+        (
+            "SELECT array_agg(DISTINCT n ORDER BY n DESC) FILTER (WHERE grp = 1) FROM agg_t",
+            "{20,10,5,0}",
+        ),
+        ("SELECT grp, sum(n) FILTER (WHERE pad >= 200) FROM agg_t GROUP BY grp HAVING count(*) FILTER (WHERE s IS NOT NULL) >= 2 ORDER BY grp", "1|25"),
+        (
+            "SELECT id, sum(n) FILTER (WHERE s IS NOT NULL) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM agg_t WHERE grp = 1 ORDER BY id",
+            "1|10; 2|15; 3|5; 4|0",
+        ),
+        // pruning: kolumna `pad` użyta wyłącznie w FILTER oraz ORDER BY agregatu
+        ("SELECT string_agg(s, ',' ORDER BY pad DESC) FILTER (WHERE pad <= 200) FROM agg_t", "a,b"),
+    ]);
+
+    // 4. Widok z FILTER i ORDER BY + ALTER TABLE RENAME COLUMN (visit_columns)
+    db.execute("CREATE VIEW agg_v AS SELECT grp, string_agg(s, ',' ORDER BY pad DESC) FILTER (WHERE pad >= 100) AS list FROM agg_t GROUP BY grp", &[]).unwrap();
+    db.execute("ALTER TABLE agg_t RENAME COLUMN pad TO weight", &[]).unwrap();
+    check(&db, &[("SELECT grp, list FROM agg_v ORDER BY grp", "1|a,a,b; 2|x")]);
+
+    db.execute("CREATE TABLE agg_c (id INT PRIMARY KEY, c CHAR(3), sep CHAR(2))", &[]).unwrap();
+    db.execute("INSERT INTO agg_c VALUES (1, 'a', ','), (2, 'b', ';'), (3, 'a ', ',')", &[]).unwrap();
+    check(&db, &[
+        ("SELECT string_agg(c, sep ORDER BY id) FROM agg_c", "a;b,a"),
+        ("SELECT string_agg(DISTINCT c, ',' ORDER BY c DESC) FROM agg_c", "b,a"),
+    ]);
+
+    // 5. Błędy składni, typów i ograniczeń
+    for (sql, want) in [
+        ("SELECT string_agg(n, ',') FROM agg_t", "42883"),
+        ("SELECT string_agg(b, ','::text) FROM agg_t", "42883"),
+        ("SELECT string_agg(DISTINCT s, ',' ORDER BY id) FROM agg_t", "42P10"),
+        ("SELECT json_agg(DISTINCT j) FROM agg_t", "42883"),
+        ("SELECT string_agg(s, ',' ORDER BY j) FROM agg_t", "42883"),
+        ("SELECT upper(s) FILTER (WHERE true) FROM agg_t", "42809"),
+        ("SELECT lower(s ORDER BY id) FROM agg_t", "42809"),
+        ("SELECT row_number() FILTER (WHERE true) OVER () FROM agg_t", "42809"),
+        ("SELECT row_number(ORDER BY id) OVER () FROM agg_t", "42601"),
+        ("SELECT lag(n ORDER BY id) OVER () FROM agg_t", "42809"),
+        ("SELECT sum(n ORDER BY id) OVER () FROM agg_t", "0A000"),
+        ("SELECT count(*) FILTER (WHERE sum(n) > 0) FROM agg_t", "42803"),
+        ("SELECT count(* ORDER BY id) FROM agg_t", "42601"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+
+    db.reopen();
+    db.check_integrity().unwrap();
+}
+
+/// Losowe zapytania agregujące z FILTER (WHERE ...), ORDER BY i oknami porównane z modelem w Ruście.
+#[test]
+fn random_aggregates_filter_order_matches_model() {
+    let mut db = TempDb::new();
+    db.execute("CREATE TABLE ra (id INT PRIMARY KEY, g INT, k TEXT, v TEXT, n INT)", &[]).unwrap();
+    let mut rows = Vec::new();
+    let mut seed = 0x71e3_9a45_bc01_89ab_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    for id in 1..=60i32 {
+        let g = (next() % 4) as i32;
+        let k = format!("k{}", next() % 5);
+        let v = if next() % 5 == 0 { None } else { Some(format!("v{}", next() % 6)) };
+        let n = if next() % 6 == 0 { None } else { Some((next() % 30) as i32) };
+        let vsql = v.as_ref().map_or_else(|| "NULL".into(), |s| format!("'{s}'"));
+        let nsql = n.map_or_else(|| "NULL".into(), |x| x.to_string());
+        db.execute(&format!("INSERT INTO ra VALUES ({id}, {g}, '{k}', {vsql}, {nsql})"), &[]).unwrap();
+        rows.push((id, g, k, v, n));
+    }
+
+    for step in 0..40 {
+        let thresh = (next() % 20) as i32;
+        let desc = next() % 2 == 0;
+        let nulls_first = next() % 2 == 0;
+        let order_sql = format!("n {} {}", if desc { "DESC" } else { "ASC" }, if nulls_first { "NULLS FIRST" } else { "NULLS LAST" });
+        let sql = format!(
+            "SELECT g, \
+                    count(*) FILTER (WHERE coalesce(n, 0) >= {thresh}), \
+                    sum(n) FILTER (WHERE v IS NOT NULL), \
+                    string_agg(v, '|' ORDER BY {order_sql}, id) FILTER (WHERE coalesce(n, 0) >= {thresh}), \
+                    json_agg(v ORDER BY {order_sql}, id) FILTER (WHERE id % 2 = 0), \
+                    json_object_agg(k, n ORDER BY id) FILTER (WHERE coalesce(n, 0) >= {thresh}) \
+             FROM ra GROUP BY g ORDER BY g"
+        );
+        let got = show(&db, &sql);
+
+        let cmp_row = |a: &(i32, i32, String, Option<String>, Option<i32>), b: &(i32, i32, String, Option<String>, Option<i32>)| {
+            let ord = match (a.4, b.4) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => if nulls_first { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater },
+                (Some(_), None) => if nulls_first { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less },
+                (Some(x), Some(y)) => if desc { y.cmp(&x) } else { x.cmp(&y) },
+            };
+            ord.then(a.0.cmp(&b.0))
+        };
+
+        let mut want_rows = Vec::new();
+        for g in 0..4i32 {
+            let mut grp: Vec<_> = rows.iter().filter(|r| r.1 == g).cloned().collect();
+            let c_filt = grp.iter().filter(|r| r.4.unwrap_or(0) >= thresh).count();
+            let sum_vals: Vec<i64> = grp.iter().filter(|r| r.3.is_some()).filter_map(|r| r.4.map(i64::from)).collect();
+            let sum_str = if sum_vals.is_empty() { "NULL".into() } else { sum_vals.iter().sum::<i64>().to_string() };
+
+            let mut sorted = grp.clone();
+            sorted.sort_by(cmp_row);
+            let s_items: Vec<String> = sorted
+                .iter()
+                .filter(|r| r.4.unwrap_or(0) >= thresh)
+                .filter_map(|r| r.3.clone())
+                .collect();
+            let s_str = if s_items.is_empty() { "NULL".into() } else { s_items.join("|") };
+
+            let j_items: Vec<String> = sorted
+                .iter()
+                .filter(|r| r.0 % 2 == 0)
+                .map(|r| r.3.as_ref().map_or_else(|| "null".into(), |s| format!("\"{s}\"")))
+                .collect();
+            let j_str = if j_items.is_empty() { "NULL".into() } else { format!("[{}]", j_items.join(", ")) };
+
+            grp.sort_by_key(|r| r.0);
+            let jo_items: Vec<String> = grp
+                .iter()
+                .filter(|r| r.4.unwrap_or(0) >= thresh)
+                .map(|r| format!("\"{}\" : {}", r.2, r.4.map_or_else(|| "null".into(), |x| x.to_string())))
+                .collect();
+            let jo_str = if jo_items.is_empty() { "NULL".into() } else { format!("{{ {} }}", jo_items.join(", ")) };
+
+            want_rows.push(format!("{g}|{c_filt}|{sum_str}|{s_str}|{j_str}|{jo_str}"));
+        }
+        assert_eq!(got, want_rows.join("; "), "step {step}: {sql}");
+    }
+
+    // oknowy sum(...) FILTER (...) OVER (ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)
+    let win_got = show(
+        &db,
+        "SELECT id, sum(n) FILTER (WHERE v IS NOT NULL AND n >= 5) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM ra ORDER BY id",
+    );
+    let mut sorted_ra = rows.clone();
+    sorted_ra.sort_by_key(|r| r.0);
+    let win_want: Vec<String> = sorted_ra
+        .iter()
+        .map(|cur| {
+            let part: Vec<_> = sorted_ra.iter().filter(|r| r.1 == cur.1).collect();
+            let pos = part.iter().position(|r| r.0 == cur.0).unwrap();
+            let lo = pos.saturating_sub(1);
+            let hi = (pos + 2).min(part.len());
+            let vals: Vec<i64> = part[lo..hi]
+                .iter()
+                .filter(|r| r.3.is_some() && r.4.unwrap_or(i32::MIN) >= 5)
+                .filter_map(|r| r.4.map(i64::from))
+                .collect();
+            let val = if vals.is_empty() { "NULL".into() } else { vals.iter().sum::<i64>().to_string() };
+            format!("{}|{val}", cur.0)
+        })
+        .collect();
+    assert_eq!(win_got, win_want.join("; "));
+
+    db.reopen();
+    db.check_integrity().unwrap();
 }

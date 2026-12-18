@@ -61,11 +61,14 @@ enum Edge {
 
 impl Window {
     pub fn exprs(&mut self) -> impl Iterator<Item = &mut Bound> {
-        let arg = match &mut self.func {
-            WindowFunc::Aggregate(a) => a.arg.as_mut(),
-            _ => None,
+        let [arg, arg2, filter] = match &mut self.func {
+            WindowFunc::Aggregate(a) => [a.arg.as_mut(), a.arg2.as_mut(), a.filter.as_mut()],
+            _ => [None, None, None],
         };
-        self.args.iter_mut().chain(arg).chain(self.sort.iter_mut().map(|s| &mut s.expr))
+        self.args
+            .iter_mut()
+            .chain([arg, arg2, filter].into_iter().flatten())
+            .chain(self.sort.iter_mut().map(|s| &mut s.expr))
     }
 }
 
@@ -96,7 +99,7 @@ impl Binder<'_> {
     /// Wywołanie z OVER.
     pub fn window(&self, call: &Expr, over: &Over, pos: usize) -> Result<Typed> {
         let list = self.windows.map_err(|code| sql_err(code, "window functions are not allowed here"))?;
-        let Expr::Call { name, args, star, distinct, variadic, .. } = call else {
+        let Expr::Call { name, args, star, distinct, variadic, agg, .. } = call else {
             return Err(sql_err("XX000", "OVER without a function"));
         };
         if *variadic {
@@ -107,11 +110,18 @@ impl Binder<'_> {
         if *distinct {
             return Err(sql_err("0A000", "DISTINCT is not implemented for window functions"));
         }
+        let has_filter = agg.as_ref().is_some_and(|s| s.filter.is_some());
+        let has_order = agg.as_ref().is_some_and(|s| !s.order.is_empty());
         let (func, args, ty) = match function(name) {
             Some(_) if *star => return Err(sql_err("42809", format!("{name}(*) specified, but {name} is not an aggregate function"))),
+            Some(_) if has_filter => return Err(sql_err("42809", format!("FILTER specified, but {name} is not an aggregate function"))),
+            Some(_) if has_order => return Err(sql_err("42809", format!("ORDER BY specified, but {name} is not an aggregate function"))),
             Some(f) => inner.window_args(f, name, args)?,
             None if super::expr::is_aggregate(name) => {
-                let (a, ty) = inner.aggregate_of(name, args, *star, false)?;
+                if has_order {
+                    return Err(sql_err("0A000", "aggregate ORDER BY is not implemented for window functions"));
+                }
+                let (a, ty) = inner.aggregate_of(name, args, *star, false, agg.as_deref())?;
                 (WindowFunc::Aggregate(a), Vec::new(), Ty::Is(ty))
             }
             None => {
@@ -672,7 +682,7 @@ impl Partition<'_, '_> {
                     acc.add(a, &self.rows[r], cx)?;
                 }
                 seen.start = frame(i).start;
-                out[i] = acc.finish(a.kind)?;
+                out[i] = acc.finish(a)?;
             }
             return Ok(out);
         }
@@ -696,7 +706,7 @@ impl Partition<'_, '_> {
                 acc.add(a, row, cx)?;
             }
             seen = f;
-            out[i] = acc.finish(a.kind)?;
+            out[i] = acc.finish(a)?;
         }
         Ok(out)
     }

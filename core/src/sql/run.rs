@@ -1,6 +1,7 @@
 //! Wykonywanie planu SELECT wiersz po wierszu. Wszystkie operatory (skany, JOIN-y, podzapytania)
 //! czytają przez jeden [`Cx`], każdy pożycza z niego źródło stron tylko na chwilę odczytu.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -989,7 +990,7 @@ impl Query {
         }
         let mut needed = vec![false; from.width];
         match &self.plan.group {
-            Some(g) => mark(&mut needed, g.keys.iter().chain(g.aggregates.iter().filter_map(|a| a.arg.as_ref()))),
+            Some(g) => mark(&mut needed, g.keys.iter().chain(g.aggregates.iter().flat_map(Aggregate::exprs))),
             None => {
                 mark(&mut needed, self.plan.items.iter().chain(self.plan.order.iter().map(|o| &o.expr)));
                 self.plan.windows.iter().for_each(|w| mark(&mut needed, w.clone().exprs().map(|e| &*e)));
@@ -1073,7 +1074,7 @@ impl Query {
         let mut out = Vec::with_capacity(groups.len());
         for (mut row, accs) in groups {
             for (acc, a) in accs.into_iter().zip(&g.aggregates) {
-                row.push(acc.finish(a.kind)?);
+                row.push(acc.finish_group(a)?);
             }
             if g.having.as_ref().map(|h| eval_bool(h, &row, Some(cx))).transpose()?.is_none_or(|h| h == Some(true)) {
                 out.push(row);
@@ -1164,6 +1165,15 @@ pub fn group_key(values: &[Value]) -> Vec<u8> {
     out
 }
 
+/// Dodatkowy stan rzadkich agregatów trzymany na stercie, żeby nie powiększać `Accumulator`.
+enum AggExtra {
+    Jsonb(Vec<(String, Tree)>),
+    Json(Vec<(String, String)>),
+    Text(String),
+    Bytes(Vec<u8>),
+    Ordered(Vec<(Vec<Value>, Value, Option<Value>)>),
+}
+
 pub struct Accumulator {
     /// Liczba wartości różnych od NULL.
     count: i64,
@@ -1174,34 +1184,128 @@ pub struct Accumulator {
     /// (osobne pole powiększało strukturę i spowalniało GROUP BY o ~5%).
     best: Value,
     seen: HashSet<Vec<u8>>,
-    /// Elementy `jsonb_agg` i pary `jsonb_object_agg`.
-    items: Vec<(String, Tree)>,
+    /// Dane agregatów JSON, tekstowych i bufor wierszy przed sortowaniem `ORDER BY`.
+    extra: Option<Box<AggExtra>>,
 }
 
 impl Accumulator {
     pub fn new(_: &Aggregate) -> Accumulator {
         let (exact, best, seen) = (Numeric::default(), Value::Null, HashSet::new());
-        Accumulator { count: 0, int: 0, exact, float: 0.0, best, seen, items: Vec::new() }
+        Accumulator { count: 0, int: 0, exact, float: 0.0, best, seen, extra: None }
     }
 
     pub fn add(&mut self, a: &Aggregate, row: &[Value], cx: Subqueries) -> Result<()> {
+        if let Some(f) = &a.filter
+            && eval_bool(f, row, cx)? != Some(true)
+        {
+            return Ok(());
+        }
+        if !a.order.is_empty() {
+            let v1 = match &a.arg {
+                Some(e) => eval(e, row, cx)?.into_owned(),
+                None => Value::Null,
+            };
+            let v2 = a.arg2.as_ref().map(|e| eval(e, row, cx).map(Cow::into_owned)).transpose()?;
+            let mut keys = Vec::with_capacity(a.order.len());
+            for k in &a.order {
+                keys.push(eval(&k.expr, row, cx)?.into_owned());
+            }
+            let list = match self.extra.as_deref_mut() {
+                Some(AggExtra::Ordered(v)) => v,
+                _ => {
+                    self.extra = Some(Box::new(AggExtra::Ordered(Vec::new())));
+                    let Some(AggExtra::Ordered(v)) = self.extra.as_deref_mut() else { unreachable!() };
+                    v
+                }
+            };
+            list.push((keys, v1, v2));
+            return Ok(());
+        }
         let Some(arg) = &a.arg else {
             self.count += 1;
             return Ok(());
         };
-        let v = eval(arg, row, cx)?;
-        let keeps_null = matches!(a.kind, AggKind::JsonbAgg | AggKind::ArrayAgg { .. });
-        if (v.is_null() && !keeps_null) || (a.distinct && !self.seen.insert(group_key(std::slice::from_ref(&*v)))) {
+        let v1 = eval(arg, row, cx)?;
+        let v2 = a.arg2.as_ref().map(|e| eval(e, row, cx)).transpose()?;
+        self.add_values(a.kind, a.distinct, v1, v2)
+    }
+
+    fn add_values(&mut self, kind: AggKind, distinct: bool, v1: Cow<'_, Value>, v2: Option<Cow<'_, Value>>) -> Result<()> {
+        let is_object = matches!(kind, AggKind::JsonbObjectAgg | AggKind::JsonObjectAgg);
+        if is_object && v1.is_null() {
+            return Err(crate::error::sql_err("22004", "field name must not be null"));
+        }
+        let keeps_null = matches!(kind, AggKind::JsonbAgg | AggKind::JsonAgg | AggKind::ArrayAgg { .. }) || is_object;
+        if v1.is_null() && !keeps_null {
             return Ok(());
         }
+        if distinct {
+            let mut key = Vec::new();
+            push_nullable(&mut key, &v1);
+            if let Some(v2) = &v2 {
+                push_nullable(&mut key, v2);
+            }
+            if !self.seen.insert(key) {
+                return Ok(());
+            }
+        }
         self.count += 1;
-        match a.kind {
-            AggKind::JsonbAgg => self.items.push((String::new(), json::from_value(&v)?)),
+        match kind {
+            AggKind::JsonbAgg => self.push_jsonb(String::new(), json::from_value(&v1)?),
             AggKind::JsonbObjectAgg => {
-                self.items.push(jsonfn::split_pair(&v).ok_or_else(|| crate::error::Error::Corruption("bad aggregate pair".into()))?);
+                let k = jsonfn::key_text(&v1);
+                let v = json::from_value(v2.as_deref().unwrap_or(&Value::Null))?;
+                self.push_jsonb(k, v);
+            }
+            AggKind::JsonAgg => {
+                let mut s = String::new();
+                json::write_value(&v1, &mut s)?;
+                self.push_json(String::new(), s);
+            }
+            AggKind::JsonObjectAgg => {
+                let k = jsonfn::key_text(&v1);
+                let mut s = String::new();
+                json::write_value(v2.as_deref().unwrap_or(&Value::Null), &mut s)?;
+                self.push_json(k, s);
+            }
+            AggKind::StringAggText => {
+                let buf = match self.extra.as_deref_mut() {
+                    Some(AggExtra::Text(s)) => s,
+                    _ => {
+                        self.extra = Some(Box::new(AggExtra::Text(String::new())));
+                        let Some(AggExtra::Text(s)) = self.extra.as_deref_mut() else { unreachable!() };
+                        s
+                    }
+                };
+                if self.count > 1
+                    && let Some(d) = v2.as_deref().and_then(Value::as_str)
+                {
+                    buf.push_str(d);
+                }
+                if let Some(s) = v1.as_str() {
+                    buf.push_str(s);
+                }
+            }
+            AggKind::StringAggBytes => {
+                let buf = match self.extra.as_deref_mut() {
+                    Some(AggExtra::Bytes(b)) => b,
+                    _ => {
+                        self.extra = Some(Box::new(AggExtra::Bytes(Vec::new())));
+                        let Some(AggExtra::Bytes(b)) = self.extra.as_deref_mut() else { unreachable!() };
+                        b
+                    }
+                };
+                if self.count > 1
+                    && let Some(Value::Bytea(d)) = v2.as_deref()
+                {
+                    buf.extend_from_slice(d);
+                }
+                if let Value::Bytea(s) = &*v1 {
+                    buf.extend_from_slice(s);
+                }
             }
             AggKind::ArrayAgg { elem, array, .. } => {
-                if array && v.is_null() {
+                if array && v1.is_null() {
                     return Err(crate::error::sql_err("22004", "cannot accumulate null arrays"));
                 }
                 if !matches!(self.best, Value::Array(_)) {
@@ -1209,51 +1313,80 @@ impl Accumulator {
                 }
                 if let Value::Array(acc) = &mut self.best {
                     if array {
-                        if let Value::Array(other) = &*v {
+                        if let Value::Array(other) = &*v1 {
                             acc.push_array(other, self.count == 1)?;
                         }
                     } else {
-                        acc.push_scalar(v.into_owned())?;
+                        acc.push_scalar(v1.into_owned())?;
                     }
                 }
             }
             AggKind::Count => {}
-            AggKind::Sum(_) | AggKind::Avg(_) => match (&*v, v.as_i64()) {
+            AggKind::Sum(_) | AggKind::Avg(_) => match (&*v1, v1.as_i64()) {
                 (_, Some(n)) => self.int += i128::from(n),
                 (Value::Numeric(n), _) => self.exact = self.exact.add(n)?,
                 (Value::Interval(i), _) => self.best = Value::Interval(self.interval_sum().add(i)?),
                 // wektory: suma jak `+`, średnia w f64 (stan w `best`, opis w `vecfn`)
-                (Value::Vector(_) | Value::HalfVec(_), _) => match a.kind {
-                    AggKind::Sum(_) => vecfn::agg_sum(&mut self.best, &v)?,
-                    _ => vecfn::agg_avg_add(&mut self.best, &v)?,
+                (Value::Vector(_) | Value::HalfVec(_), _) => match kind {
+                    AggKind::Sum(_) => vecfn::agg_sum(&mut self.best, &v1)?,
+                    _ => vecfn::agg_avg_add(&mut self.best, &v1)?,
                 },
                 // sum(real) dodaje jak PostgreSQL w f32 (wynik każdego dodawania zaokrąglony do f32)
-                (Value::Real(r), _) if a.kind == AggKind::Sum(DataType::Real) => {
+                (Value::Real(r), _) if kind == AggKind::Sum(DataType::Real) => {
                     let d = self.float + f64::from(*r);
                     self.float = match real(d, || float_overflow(d))? {
                         Value::Real(r) => r.into(),
                         _ => d,
                     };
                 }
-                _ => self.float += v.as_f64().unwrap_or_default(),
+                _ => self.float += v1.as_f64().unwrap_or_default(),
             },
             kind => {
                 let wins = match kind {
                     AggKind::Min | AggKind::BoolAnd => Ordering::Less,
                     _ => Ordering::Greater,
                 };
-                if self.best.is_null() || compare(&v, &self.best) == wins {
-                    self.best = v.into_owned();
+                if self.best.is_null() || compare(&v1, &self.best) == wins {
+                    self.best = v1.into_owned();
                 }
             }
         }
         Ok(())
     }
 
+    fn push_jsonb(&mut self, key: String, val: Tree) {
+        let list = match self.extra.as_deref_mut() {
+            Some(AggExtra::Jsonb(v)) => v,
+            _ => {
+                self.extra = Some(Box::new(AggExtra::Jsonb(Vec::new())));
+                let Some(AggExtra::Jsonb(v)) = self.extra.as_deref_mut() else { unreachable!() };
+                v
+            }
+        };
+        list.push((key, val));
+    }
+
+    fn push_json(&mut self, key: String, val: String) {
+        let list = match self.extra.as_deref_mut() {
+            Some(AggExtra::Json(v)) => v,
+            _ => {
+                self.extra = Some(Box::new(AggExtra::Json(Vec::new())));
+                let Some(AggExtra::Json(v)) = self.extra.as_deref_mut() else { unreachable!() };
+                v
+            }
+        };
+        list.push((key, val));
+    }
+
     /// Cofa `add` (okno przesunęło się dalej). `false` = nie da się, trzeba policzyć od nowa:
     /// min/max nie pamiętają poprzednich wartości, a NUMERIC pamiętałby za dużą skalę.
     pub fn remove(&mut self, a: &Aggregate, row: &[Value], cx: Subqueries) -> Result<bool> {
-        if matches!(a.kind, AggKind::JsonbAgg | AggKind::JsonbObjectAgg | AggKind::ArrayAgg { .. }) {
+        if let Some(f) = &a.filter
+            && eval_bool(f, row, cx)? != Some(true)
+        {
+            return Ok(true);
+        }
+        if a.order_sensitive() {
             return Ok(false);
         }
         let Some(arg) = &a.arg else {
@@ -1269,7 +1402,7 @@ impl Accumulator {
             (AggKind::Sum(_) | AggKind::Avg(_), _) if let Value::Interval(i) = &*v => {
                 self.best = Value::Interval(self.interval_sum().sub(i)?);
             }
-            (AggKind::Sum(_) | AggKind::Avg(_), Some(n)) if !a.order_sensitive() => self.int -= i128::from(n),
+            (AggKind::Sum(_) | AggKind::Avg(_), Some(n)) => self.int -= i128::from(n),
             _ => return Ok(false),
         }
         self.count -= 1;
@@ -1283,21 +1416,83 @@ impl Accumulator {
         }
     }
 
-    pub fn finish(&self, kind: AggKind) -> Result<Value> {
+    /// Kończy grupę w `GROUP BY`, sortując wcześniej zebrane wiersze przy `ORDER BY` wewnątrz agregatu.
+    pub fn finish_group(mut self, a: &Aggregate) -> Result<Value> {
+        if matches!(self.extra.as_deref(), Some(AggExtra::Ordered(_))) {
+            let Some(AggExtra::Ordered(mut rows)) = self.extra.take().map(|b| *b) else { unreachable!() };
+            rows.sort_by(|x, y| compare_keys(&a.order, &x.0, &y.0));
+            let mut inner = Accumulator::new(a);
+            for (_, v1, v2) in rows {
+                if a.arg.is_none() {
+                    inner.count += 1;
+                } else {
+                    inner.add_values(a.kind, a.distinct, Cow::Owned(v1), v2.map(Cow::Owned))?;
+                }
+            }
+            return inner.finish(a);
+        }
+        self.finish(a)
+    }
+
+    pub fn finish(&self, a: &Aggregate) -> Result<Value> {
         let count = Numeric::from(self.count);
-        Ok(match kind {
+        Ok(match a.kind {
             AggKind::Count => Value::BigInt(self.count),
             AggKind::Sum(_)
             | AggKind::Avg(_)
             | AggKind::JsonbAgg
             | AggKind::JsonbObjectAgg
+            | AggKind::JsonAgg
+            | AggKind::JsonObjectAgg
+            | AggKind::StringAggText
+            | AggKind::StringAggBytes
             | AggKind::ArrayAgg { .. }
                 if self.count == 0 =>
             {
                 Value::Null
             }
-            AggKind::JsonbAgg => jsonfn::agg_array(self.items.iter().map(|i| i.1.clone()).collect()),
-            AggKind::JsonbObjectAgg => jsonfn::agg_object(self.items.clone()),
+            AggKind::JsonbAgg => {
+                let items = match self.extra.as_deref() {
+                    Some(AggExtra::Jsonb(v)) => v.iter().map(|i| i.1.clone()).collect(),
+                    _ => Vec::new(),
+                };
+                jsonfn::agg_array(items)
+            }
+            AggKind::JsonbObjectAgg => {
+                let pairs = match self.extra.as_deref() {
+                    Some(AggExtra::Jsonb(v)) => v.clone(),
+                    _ => Vec::new(),
+                };
+                jsonfn::agg_object(pairs)
+            }
+            AggKind::JsonAgg => {
+                let items = match self.extra.as_deref() {
+                    Some(AggExtra::Json(v)) => v.iter().map(|i| i.1.clone()).collect(),
+                    _ => Vec::new(),
+                };
+                jsonfn::agg_json_array(items)
+            }
+            AggKind::JsonObjectAgg => {
+                let pairs = match self.extra.as_deref() {
+                    Some(AggExtra::Json(v)) => v.clone(),
+                    _ => Vec::new(),
+                };
+                jsonfn::agg_json_object(pairs)
+            }
+            AggKind::StringAggText => {
+                let s = match self.extra.as_deref() {
+                    Some(AggExtra::Text(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                Value::Text(s)
+            }
+            AggKind::StringAggBytes => {
+                let b = match self.extra.as_deref() {
+                    Some(AggExtra::Bytes(b)) => b.clone(),
+                    _ => Vec::new(),
+                };
+                Value::Bytea(b)
+            }
             AggKind::Sum(DataType::Vector(_) | DataType::HalfVec(_)) => self.best.clone(),
             AggKind::Avg(t @ (DataType::Vector(_) | DataType::HalfVec(_))) => vecfn::agg_avg_finish(&self.best, self.count, t)?,
             AggKind::Sum(DataType::Interval(..)) => Value::Interval(self.interval_sum()),
@@ -1313,10 +1508,14 @@ impl Accumulator {
                 let sum = self.exact.add(&self.int.into())?;
                 Value::Numeric(sum.div(&count).unwrap_or(Ok(sum))?)
             }
-            AggKind::ArrayAgg { elem, array: false, distinct: true } if elem.require(true).is_ok() => match &self.best {
-                Value::Array(arr) => Value::from(arr.sort(false, false)),
-                v => v.clone(),
-            },
+            AggKind::ArrayAgg { elem, array: false, distinct: true }
+                if a.order.is_empty() && elem.require(true).is_ok() =>
+            {
+                match &self.best {
+                    Value::Array(arr) => Value::from(arr.sort(false, false)),
+                    v => v.clone(),
+                }
+            }
             _ => self.best.clone(),
         })
     }

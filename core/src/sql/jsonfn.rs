@@ -36,8 +36,6 @@ pub enum JsonOp {
     Pretty,
     ExtractPath { text: bool },
     ExtractPathVariadic { text: bool },
-    /// Para (klucz, wartość) dla `jsonb_object_agg`.
-    AggPair,
 }
 
 /// Wywołanie operatora lub funkcji JSON.
@@ -306,24 +304,31 @@ pub fn bind_variadic(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
     }
 }
 
-/// Argument agregatu `jsonb_object_agg`: para (klucz, wartość) w jednym wyrażeniu.
-pub fn agg_pair(key: Bound, value: Bound) -> Bound {
-    Bound::Json(Box::new(JsonCall { op: JsonOp::AggPair, args: vec![key, value] }))
+pub(crate) fn key_text(v: &Value) -> String {
+    match v {
+        Value::Text(s) => s.clone(),
+        v => v.to_string(),
+    }
 }
 
-/// Klucz i wartość z [`agg_pair`].
-pub fn split_pair(v: &Value) -> Option<(String, Tree)> {
-    let Value::Jsonb(j) = v else { return None };
-    match j.root().to_tree() {
-        Tree::Array(mut items) if items.len() == 2 => {
-            let value = items.pop()?;
-            match items.pop()? {
-                Tree::String(k) => Some((k, value)),
-                _ => None,
-            }
+/// Wynik `json_agg` z gotowych fragmentów tekstu JSON.
+pub fn agg_json_array(items: Vec<String>) -> Value {
+    Value::Json(Json::from_stored(format!("[{}]", items.join(", "))))
+}
+
+/// Wynik `json_object_agg` z zebranych par `(klucz, tekst wartości JSON)` (zgodny z `json_object_agg_out` w PostgreSQL).
+pub fn agg_json_object(pairs: Vec<(String, String)>) -> Value {
+    let mut s = String::from("{ ");
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
         }
-        _ => None,
+        json::escape(k, &mut s);
+        s.push_str(" : ");
+        s.push_str(v);
     }
+    s.push_str(" }");
+    Value::Json(Json::from_stored(s))
 }
 
 // ---------------------------------------------------------------- obliczanie
@@ -351,19 +356,12 @@ fn json_at(j: &Json, steps: &[Step], text: bool) -> Result<Value> {
     })
 }
 
-fn key_text(v: &Value) -> String {
-    match v {
-        Value::Text(s) => s.clone(),
-        v => v.to_string(),
-    }
-}
-
 pub fn eval_json(c: &JsonCall, row: &[Value], cx: Subqueries) -> Result<Value> {
     let mut v = Vec::with_capacity(c.args.len());
     for a in &c.args {
         v.push(eval(a, row, cx)?.into_owned());
     }
-    let strict = !matches!(c.op, JsonOp::BuildObject { .. } | JsonOp::BuildArray { .. } | JsonOp::AggPair);
+    let strict = !matches!(c.op, JsonOp::BuildObject { .. } | JsonOp::BuildArray { .. });
     if strict && v.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
@@ -571,12 +569,6 @@ pub fn eval_json(c: &JsonCall, row: &[Value], cx: Subqueries) -> Result<Value> {
             let mut s = String::new();
             j.root().pretty(&mut s, 0);
             Value::Text(s)
-        }
-        (JsonOp::AggPair, [k, v]) => {
-            if k.is_null() {
-                return Err(err("22004", "field name must not be null", None));
-            }
-            jsonb(Tree::Array(vec![Tree::String(key_text(k)), json::from_value(v)?]))
         }
         _ => Value::Null,
     })

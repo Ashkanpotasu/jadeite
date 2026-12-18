@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19m (przygotowanie wydania 0.7.0). 0.7.0 jest w Maven Central od 18 grudnia 2026.
-Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Następny krok: punkt 1 z „Plan 0.8.0”.
+Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: **20a** (`string_agg`, `json_agg`, `json_object_agg`, `FILTER`, `ORDER BY` w agregacie – **czeka na commit właściciela**). 0.7.0 jest w Maven Central od 18 grudnia 2026.
+Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Następny krok: punkt 2 z „Plan 0.8.0” (`VACUUM`).
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -121,7 +121,7 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
 
 ### Plan 0.8.0 (decyzja właściciela, 18 grudnia 2026): codzienny SQL i porządek w pliku
 
-1. Agregaty: `string_agg`, `json_agg`/`json_object_agg`, `FILTER (WHERE ...)`, `ORDER BY` wewnątrz agregatu.
+1. ✅ **20a** Agregaty: `string_agg` (`text` i `bytea`), `json_agg`/`json_object_agg`, `FILTER (WHERE ...)` (też w oknach) i `ORDER BY` wewnątrz agregatu (18 grudnia 2026).
 2. Zmniejszanie pliku (`VACUUM`): łączenie prawie pustych stron i oddawanie miejsca; dziś plik po usunięciu wierszy nie maleje.
 3. `COLLATE`: porównania bez wielkości liter (loginy, e-maile).
 4. Braki ważne dla migracji: `ALTER INDEX`, `DEFERRABLE`, funkcje zwracające wiersze w liście SELECT, `encode`/`decode`, argumenty z nazwą (`f(x => 1)`).
@@ -1016,8 +1016,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - HNSW (8d2b): budowa jednowątkowa, wiersz po wierszu przez pager (pgvector buduje w pamięci i równolegle; 100 tys. × 128 – patrz `docs/benchmarks.md`);
   wolne strony węzłów wracają do pliku tylko przy `DROP INDEX`/przepisaniu/`DELETE` bez `WHERE`; jedna kolumna; koszt w planerze
   nie zależy od `LIMIT` (zawsze `ef_search` odczytów); limit pamięci `iterative_scan` przybliżony; poza testem zgodności (wynik przybliżony).
-- JSON: brak `json_agg`/`json_object_agg`, `jsonb_set_lax`; `id` z `.keyvalue()` to kolejny numer obiektu (PostgreSQL bierze go z układu swojego `jsonb`).
-- Agregaty: brak `string_agg`, `ORDER BY` wewnątrz agregatu i `FILTER`.
+- JSON: `json_agg` i `json_object_agg` działają (20a); brak `jsonb_set_lax`; `id` z `.keyvalue()` to kolejny numer obiektu (PostgreSQL bierze go z układu swojego `jsonb`).
+- Agregaty: `ORDER BY` wewnątrz agregatu w funkcji okna (`OVER`) daje `0A000`.
 - Indeksy: bez `COLLATE` i `CONCURRENTLY`; `DESC`/`NULLS`/`INCLUDE` tylko w B+drzewie (nie GIN/HNSW); implikacja dla indeksów częściowych tylko prosta
   (PostgreSQL dowodzi też `x > 10` ⇒ `x > 5`).
 - Widoki zmaterializowane: brak `WITH (...)`, `USING`, `TABLESPACE`, `ALTER MATERIALIZED VIEW` poza `RENAME`; `REFRESH` trzyma nowe wiersze

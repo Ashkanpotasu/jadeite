@@ -60,7 +60,14 @@ pub enum Expr {
     /// Funkcja (zawsze `Call`) z OVER.
     Window { call: Box<Expr>, over: Box<Over>, pos: usize },
     /// Funkcja zwykła lub agregująca; `star` = `count(*)`, `variadic` = ostatni argument z `VARIADIC`.
-    Call { name: String, args: Vec<Expr>, star: bool, distinct: bool, variadic: bool, pos: usize },
+    Call { name: String, args: Vec<Expr>, star: bool, distinct: bool, variadic: bool, agg: Option<Box<AggSpec>>, pos: usize },
+}
+
+/// Klauzule agregatu: `ORDER BY ...` oraz `FILTER (WHERE ...)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AggSpec {
+    pub order: Vec<OrderItem>,
+    pub filter: Option<Expr>,
 }
 
 /// Indeks tablicy: `[i]` albo wycinek `[l:u]` (granice można pominąć).
@@ -504,7 +511,14 @@ impl Expr {
                 call.visit_columns(f);
                 over.partition.iter().chain(over.order.iter().map(|o| &o.expr)).for_each(|e| e.visit_columns(f));
             }
-            Expr::And(l) | Expr::Or(l) | Expr::Call { args: l, .. } | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().for_each(|e| e.visit_columns(f)),
+            Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().for_each(|e| e.visit_columns(f)),
+            Expr::Call { args, agg, .. } => {
+                args.iter().for_each(|e| e.visit_columns(f));
+                if let Some(spec) = agg {
+                    spec.order.iter().for_each(|o| o.expr.visit_columns(f));
+                    spec.filter.iter().for_each(|e| e.visit_columns(f));
+                }
+            }
             Expr::Not(e) | Expr::Neg(e, _) | Expr::Plus(e, _) => e.visit_columns(f),
             Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } | Expr::IsUnknown { expr, .. } | Expr::Cast { expr, .. } => {
                 expr.visit_columns(f);

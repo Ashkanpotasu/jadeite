@@ -353,7 +353,7 @@ impl SelectPlan {
         self.windows.iter_mut().flat_map(Window::exprs).for_each(&mut *f);
         if let Some(g) = &mut self.group {
             g.keys.iter_mut().chain(&mut g.having).for_each(&mut *f);
-            g.aggregates.iter_mut().filter_map(|a| a.arg.as_mut()).for_each(&mut *f);
+            g.aggregates.iter_mut().flat_map(Aggregate::exprs_mut).for_each(&mut *f);
         }
         if let Some(n) = &mut self.from {
             n.each_expr(f, copies);
@@ -366,7 +366,7 @@ impl SelectPlan {
         self.windows.iter().for_each(|w| w.clone().exprs().for_each(|e| f(e)));
         if let Some(g) = &self.group {
             g.keys.iter().chain(&g.having).for_each(&mut *f);
-            g.aggregates.iter().filter_map(|a| a.arg.as_ref()).for_each(&mut *f);
+            g.aggregates.iter().flat_map(Aggregate::exprs).for_each(&mut *f);
         }
         if let Some(n) = &self.from {
             n.visit(lateral, f, cte);
