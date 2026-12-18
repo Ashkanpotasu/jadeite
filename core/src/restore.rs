@@ -95,6 +95,10 @@ pub fn restore(target: impl AsRef<Path>, options: RestoreOptions) -> Result<Rest
         let mut raw = vec![0u8; layout.page_len()];
         layout.encode(0, &buf, &mut raw)?;
         crypto::write_raw(&out, 0, &raw)?;
+        let target_len = crypto::page_offset(layout.page_len(), h.page_count);
+        if out.size()? > target_len {
+            out.set_len(target_len)?;
+        }
         out.sync()?;
         drop(out);
         fs::rename(&partial, target)?;

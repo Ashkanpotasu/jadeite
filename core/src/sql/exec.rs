@@ -645,6 +645,7 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         }
         Statement::DropIndex { names, if_exists } => names.iter().try_for_each(|n| ddl::drop_index(w, n, *if_exists))?,
         Statement::Reindex(what) => ddl::reindex(w, what)?,
+        Statement::Vacuum(what) => ddl::vacuum(w, what)?,
         Statement::Update(_) | Statement::Delete { .. } if let Some(c) = shared_change(w, env, p)? => return change(w, env, &c),
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete { .. } | Statement::Merge(_) => {
             return data_change(w, env, &p.stmt, &mut None);

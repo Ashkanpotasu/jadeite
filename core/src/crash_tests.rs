@@ -442,3 +442,81 @@ fn direct_write_is_atomic_at_every_crash_point() {
         }
     }
 }
+
+/// `VACUUM` (kompaktowanie i skrócenie pliku) musi być atomowy przy awarii w dowolnym momencie zapisu i `set_len`.
+#[test]
+fn vacuum_is_atomic_at_every_crash_point() {
+    type RunState = (Vec<(i32, String)>, Model, u64);
+    for (sync, password) in [(SyncMode::Full, None), (SyncMode::Full, Some("tajne"))] {
+        let open = |disk: &SimDisk| open_with(disk, sync, password);
+        let run = |disk: &SimDisk| -> crate::Result<RunState> {
+            let db = open(disk)?;
+            db.execute("CREATE TABLE t (id INT PRIMARY KEY, k INT, body TEXT)", &[])?;
+            db.execute("CREATE INDEX t_k ON t (k)", &[])?;
+            for i in 1..=60i32 {
+                let body = format!("{i:04}-{}", "x".repeat(if i % 5 == 0 { 1_800 } else { 80 }));
+                db.execute("INSERT INTO t VALUES ($1, $2, $3)", &[i.into(), (i % 7).into(), body.into()])?;
+            }
+            for i in 0..20u32 {
+                db.put(format!("kv-{i:02}").as_bytes(), &vec![b'k'; if i % 4 == 0 { 2_500 } else { 40 }])?;
+            }
+            db.checkpoint()?;
+
+            db.execute("DELETE FROM t WHERE id % 5 <> 0", &[])?;
+            for i in 0..20u32 {
+                if i % 5 != 0 {
+                    db.delete(format!("kv-{i:02}").as_bytes())?;
+                }
+            }
+            db.checkpoint()?;
+            let vac_start = disk.ops();
+            db.execute("VACUUM", &[])?;
+            let rows = db
+                .query("SELECT id, body FROM t ORDER BY id", &[])?
+                .map(|r| r.map(|r| (r[0].as_i64().unwrap() as i32, r[1].as_str().unwrap().to_string())))
+                .collect::<crate::Result<Vec<_>>>()?;
+            let kv = contents(&db);
+            db.close()?;
+            Ok((rows, kv, vac_start))
+        };
+
+        let disk = SimDisk::new(2);
+        let (want_rows, want_kv, vac_start) = run(&disk).unwrap();
+        let total = disk.ops();
+        assert!(total > vac_start + 5, "vacuum scenario too small: {vac_start} -> {total}");
+
+        for n in (vac_start + 1)..=total {
+            let disk = SimDisk::new(2);
+            disk.crash_after(n);
+            assert!(run(&disk).is_err(), "crash point {n} not reached");
+            disk.crash(n * 13 + 5);
+            if n % 3 == 0 {
+                disk.crash_after(1 + n % 4);
+                let _ = open(&disk);
+                disk.crash(n * 29 + 7);
+            }
+            let db = open(&disk).unwrap_or_else(|e| panic!("{sync:?} vacuum crash {n}: reopen: {e}"));
+            let stats = db.check_integrity().unwrap_or_else(|e| panic!("{sync:?} vacuum crash {n}: integrity: {e}"));
+            assert_eq!(contents(&db), want_kv, "crash {n}: kv mismatch");
+            let got_rows: Vec<(i32, String)> = db
+                .query("SELECT id, body FROM t ORDER BY id", &[])
+                .unwrap()
+                .map(|r| r.map(|r| (r[0].as_i64().unwrap() as i32, r[1].as_str().unwrap().to_string())))
+                .collect::<crate::Result<_>>()
+                .unwrap();
+            assert_eq!(got_rows, want_rows, "crash {n}: rows mismatch");
+            let got_ix: Vec<i64> = db
+                .query("SELECT id FROM t WHERE k >= 0 ORDER BY k, id", &[])
+                .unwrap()
+                .map(|r| r.map(|r| r[0].as_i64().unwrap()))
+                .collect::<crate::Result<_>>()
+                .unwrap();
+            assert_eq!(got_ix.len(), want_rows.len(), "crash {n}: index count");
+            let _ = stats;
+            db.execute("VACUUM", &[]).unwrap();
+            let stats = db.check_integrity().unwrap();
+            assert_eq!(stats.free_pages, 0);
+            db.close().unwrap();
+        }
+    }
+}

@@ -8876,3 +8876,218 @@ fn random_aggregates_filter_order_matches_model() {
     db.reopen();
     db.check_integrity().unwrap();
 }
+
+
+/// `VACUUM` łączy prawie puste strony (B+drzewa, HNSW, GIN, overflow, KV) i skraca plik, także przy MVCC, szyfrowaniu i PITR.
+#[test]
+fn vacuum_like_postgres() {
+    // 1. Masowe i rozproszone usuwanie: B+drzewo, UNIQUE, indeks częściowy, GIN, HNSW, wartości overflow i KV
+    let mut db = TempDb::with(&[
+        "CREATE TABLE v (id INT PRIMARY KEY, k INT UNIQUE, tag TEXT, j JSONB, emb VECTOR(3), body TEXT)",
+        "CREATE INDEX v_part ON v (k) WHERE k > 0",
+        "CREATE INDEX v_gin ON v USING gin (j)",
+        "CREATE INDEX v_hnsw ON v USING hnsw (emb vector_l2_ops)",
+        "CREATE TABLE keep (id INT PRIMARY KEY, note TEXT)",
+        "CREATE MATERIALIZED VIEW mv AS SELECT id, body FROM v WHERE id % 2 = 0",
+    ]);
+    {
+        let mut tx = db.begin().unwrap();
+        for i in 1..=200i32 {
+            let tag = format!("t{}", i % 10);
+            let j = format!(r#"{{"n": {}, "tags": ["{tag}"]}}"#, i % 5);
+            let emb = format!("[{},{},{}]", i as f32 * 0.1, (i % 7) as f32, 1.0);
+            let body = if i % 10 == 0 {
+                format!("big-{i}-{}", "a".repeat(2500))
+            } else {
+                format!("row-{i}-{}", "b".repeat(120))
+            };
+            tx.execute("INSERT INTO v VALUES ($1, $2, $3, $4::jsonb, $5::vector, $6)", &[
+                i.into(),
+                i.into(),
+                tag.into(),
+                j.into(),
+                emb.into(),
+                body.into(),
+            ])
+            .unwrap();
+        }
+        for i in 1..=40i32 {
+            tx.execute("INSERT INTO keep VALUES ($1, $2)", &[i.into(), format!("keep-{i}").into()]).unwrap();
+        }
+        for i in 0..80u32 {
+            tx.put(format!("k{i:03}").as_bytes(), &vec![b'z'; if i % 8 == 0 { 2200 } else { 150 }]).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    db.execute("REFRESH MATERIALIZED VIEW mv", &[]).unwrap();
+    db.checkpoint().unwrap();
+
+    let full_size = std::fs::metadata(&db.path).unwrap().len();
+    let full_stats = db.check_integrity().unwrap();
+    assert!(full_size > 120_000, "unexpectedly small setup file: {full_size}");
+
+    // Usuwamy 90% wierszy (co 10. zostaje – mocno pofragmentowane liście)
+    db.execute("DELETE FROM v WHERE id % 10 <> 0", &[]).unwrap();
+    db.execute("REFRESH MATERIALIZED VIEW mv", &[]).unwrap();
+    for i in 0..80u32 {
+        if i % 8 != 0 {
+            db.delete(format!("k{i:03}").as_bytes()).unwrap();
+        }
+    }
+    db.checkpoint().unwrap();
+    let after_del_size = std::fs::metadata(&db.path).unwrap().len();
+    assert_eq!(after_del_size, full_size, "DELETE alone does not shrink the file yet");
+
+    // VACUUM (TRUNCATE false): pakuje bez skracania pliku, ale zmniejsza liczbę używanych liści i zwiększa ich wypełnienie
+    let frag_stats = db.check_integrity().unwrap();
+    db.execute("VACUUM (TRUNCATE false) v", &[]).unwrap();
+    let after_no_trunc = std::fs::metadata(&db.path).unwrap().len();
+    assert_eq!(after_no_trunc, full_size);
+    let compacted_stats = db.check_integrity().unwrap();
+    assert!(compacted_stats.leaf_pages < frag_stats.leaf_pages, "{} vs {}", compacted_stats.leaf_pages, frag_stats.leaf_pages);
+    assert!(compacted_stats.free_pages > frag_stats.free_pages);
+
+    // Zwykły VACUUM całej bazy: zmniejsza plik i oddaje wszystkie wolne strony
+    db.execute("VACUUM", &[]).unwrap();
+    let after_vac_size = std::fs::metadata(&db.path).unwrap().len();
+    let vac_stats = db.check_integrity().unwrap();
+    assert_eq!(vac_stats.free_pages, 0);
+    assert_eq!(after_vac_size, vac_stats.total_pages * 4096);
+    assert!(after_vac_size * 3 < full_size, "expected >3x shrink: {full_size} -> {after_vac_size}");
+    assert!(vac_stats.leaf_pages * 2 < full_stats.leaf_pages, "leaves: {} -> {}", full_stats.leaf_pages, vac_stats.leaf_pages);
+    assert!(vac_stats.leaf_fill > frag_stats.leaf_fill, "leaf_fill: {} -> {}", frag_stats.leaf_fill, vac_stats.leaf_fill);
+
+    // Wszystkie dane, indeksy (B+drzewo, UNIQUE, częściowy, GIN, HNSW), widok i KV muszą działać po resecie/reopen
+    db.reopen();
+    db.check_integrity().unwrap();
+    check(&db, &[
+        ("SELECT count(*), min(id), max(id), sum(length(body)) FROM v", "20|10|200|50151"),
+        ("SELECT count(*) FROM v WHERE k > 0", "20"),
+        ("SELECT count(*) FROM v WHERE j @> '{\"tags\": [\"t0\"]}'", "20"),
+        ("SELECT count(*) FROM (SELECT id FROM v ORDER BY emb <-> '[1,0,1]' LIMIT 5) z", "5"),
+        ("SELECT count(*) FROM mv", "20"),
+        ("SELECT count(*) FROM keep", "40"),
+    ]);
+    for i in 0..80u32 {
+        let got = db.get(format!("k{i:03}").as_bytes()).unwrap();
+        assert_eq!(got.is_some(), i % 8 == 0);
+    }
+
+    // Ponowny wzrost po VACUUM (sprawdza też wyczyszczenie starych stron z cache przez remove_above)
+    db.execute("INSERT INTO v VALUES (999, 999, 'new', '{\"tags\": [\"new\"]}'::jsonb, '[9,9,9]'::vector, $1)", &[
+        "z".repeat(5000).into(),
+    ])
+    .unwrap();
+    db.checkpoint().unwrap();
+    check(&db, &[("SELECT length(body) FROM v WHERE id = 999", "5000")]);
+    db.execute("DELETE FROM v WHERE id = 999", &[]).unwrap();
+    db.execute("VACUUM v, keep, mv", &[]).unwrap();
+    db.execute("VACUUM FULL", &[]).unwrap();
+    db.execute("VACUUM (FULL, VERBOSE, ANALYZE, FREEZE) v", &[]).unwrap();
+    assert_eq!(db.check_integrity().unwrap().free_pages, 0);
+
+    // 2. Opcje składni i kody błędów
+    {
+        let mut tx = db.begin().unwrap();
+        assert_eq!(tx.execute("VACUUM", &[]).unwrap_err().sqlstate(), "25001");
+    }
+    for (sql, want) in [
+        ("VACUUM nonexistent", "42P01"),
+        ("VACUUM v_part", "42809"),
+        ("VACUUM (UNKNOWN_OPT)", "42601"),
+        ("VACUUM v (id)", "42601"),
+        ("VACUUM ANALYZE v (id)", "ok"),
+    ] {
+        let got = db.execute(sql, &[]).map(|_| "ok".to_string()).unwrap_or_else(|e| e.sqlstate().to_string());
+        assert_eq!(got, want, "{sql}");
+    }
+    let _ = db.execute("CREATE VIEW pv AS SELECT id FROM v", &[]).unwrap();
+    assert_eq!(db.execute("VACUUM pv", &[]).unwrap_err().sqlstate(), "42809");
+
+    // 3. Aktywny czytelnik MVCC opóźnia fizyczne skrócenie aż do zamknięcia czytelnika i następnego checkpointu
+    db.execute("INSERT INTO keep SELECT g + 100, g::text || '-' || gen_random_uuid()::text FROM generate_series(1, 400) g", &[]).unwrap();
+    db.checkpoint().unwrap();
+    let big_size = std::fs::metadata(&db.path).unwrap().len();
+    assert!(big_size > after_vac_size, "expected file growth before vacuum: {after_vac_size} -> {big_size}");
+    let snap = db.read();
+    db.execute("DELETE FROM keep WHERE id > 100", &[]).unwrap();
+    db.execute("VACUUM", &[]).unwrap();
+    assert_eq!(std::fs::metadata(&db.path).unwrap().len(), big_size, "reader holds old snapshot");
+    assert_eq!(snap.query("SELECT count(*) FROM keep", &[]).unwrap().next().unwrap().unwrap()[0], Value::BigInt(440));
+    drop(snap);
+    db.checkpoint().unwrap();
+    let shrunk_size = std::fs::metadata(&db.path).unwrap().len();
+    assert!(shrunk_size < big_size, "expected shrink after reader dropped: {big_size} -> {shrunk_size}");
+    assert_eq!(db.check_integrity().unwrap().free_pages, 0);
+
+    // 4. Szyfrowana baza: rozmiar na dysku to 8192 + total_pages * 4136
+    let enc_path = std::env::temp_dir().join(format!("jadeite-vac-enc-{}.jdt", std::process::id()));
+    remove(&enc_path);
+    {
+        let enc = Db::open_with(&enc_path, Options { password: Some("sekret".into()), sync: SyncMode::Normal, ..Default::default() }).unwrap();
+        enc.execute("CREATE TABLE e (id INT PRIMARY KEY, body TEXT)", &[]).unwrap();
+        for i in 1..=120i32 {
+            enc.execute("INSERT INTO e VALUES ($1, $2)", &[i.into(), format!("e-{i}-{}", "y".repeat(600)).into()]).unwrap();
+        }
+        enc.checkpoint().unwrap();
+        let before = std::fs::metadata(&enc_path).unwrap().len();
+        enc.execute("DELETE FROM e WHERE id > 10", &[]).unwrap();
+        enc.execute("VACUUM", &[]).unwrap();
+        let after = std::fs::metadata(&enc_path).unwrap().len();
+        let st = enc.check_integrity().unwrap();
+        assert_eq!(st.free_pages, 0);
+        assert_eq!(after, 8192 + st.total_pages * 4136);
+        assert!(after < before / 2, "encrypted db did not shrink: {before} -> {after}");
+        drop(enc);
+        let reopened = Db::open_with(&enc_path, Options { password: Some("sekret".into()), ..Default::default() }).unwrap();
+        assert_eq!(reopened.check_integrity().unwrap().free_pages, 0);
+        assert_eq!(reopened.query("SELECT count(*) FROM e", &[]).unwrap().next().unwrap().unwrap()[0], Value::BigInt(10));
+    }
+    remove(&enc_path);
+
+    // 5. Baza w pamięci
+    let mem = Db::memory().unwrap();
+    mem.execute("CREATE TABLE m (id INT PRIMARY KEY, s TEXT)", &[]).unwrap();
+    mem.execute("INSERT INTO m SELECT g, repeat('m', 400) FROM generate_series(1, 100) g", &[]).unwrap();
+    mem.execute("DELETE FROM m WHERE id > 5", &[]).unwrap();
+    mem.execute("VACUUM", &[]).unwrap();
+    assert_eq!(mem.check_integrity().unwrap().free_pages, 0);
+    assert_eq!(mem.query("SELECT count(*) FROM m", &[]).unwrap().next().unwrap().unwrap()[0], Value::BigInt(5));
+
+    // 6. PITR z kopią zapasową przed VACUUM i odtwarzaniem po VACUUM
+    let dir = std::env::temp_dir().join(format!("jadeite-vac-pitr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pitr_db = dir.join("live.jdt");
+    let arch = dir.join("archive");
+    let bak = dir.join("bak.jdt");
+    let rest = dir.join("restored.jdt");
+    std::fs::create_dir_all(&arch).unwrap();
+    let want_pitr: String;
+    let live_len: u64;
+    {
+        let p = Db::open_with(&pitr_db, Options { wal_archive: Some(arch.clone()), sync: SyncMode::Normal, ..Default::default() }).unwrap();
+        p.execute("CREATE TABLE p (id INT PRIMARY KEY, s TEXT)", &[]).unwrap();
+        p.execute("INSERT INTO p SELECT g, repeat('p', 500) FROM generate_series(1, 100) g", &[]).unwrap();
+        p.checkpoint().unwrap();
+        p.backup_to(&bak).unwrap();
+        p.execute("DELETE FROM p WHERE id % 5 <> 0", &[]).unwrap();
+        p.execute("VACUUM", &[]).unwrap();
+        p.execute("INSERT INTO p VALUES (1000, repeat('n', 2200))", &[]).unwrap();
+        p.checkpoint().unwrap();
+        want_pitr = show(&p, "SELECT count(*), sum(length(s)) FROM p");
+        live_len = std::fs::metadata(&pitr_db).unwrap().len();
+    }
+    jadeite::restore(
+        &rest,
+        jadeite::RestoreOptions { backup: bak, archive: arch, until: jadeite::Until::Latest, password: None },
+    )
+    .unwrap();
+    let r = Db::open(&rest).unwrap();
+    let rst = r.check_integrity().unwrap();
+    assert_eq!(rst.free_pages, 0);
+    assert_eq!(show(&r, "SELECT count(*), sum(length(s)) FROM p"), want_pitr);
+    assert_eq!(std::fs::metadata(&rest).unwrap().len(), live_len);
+    drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
+}

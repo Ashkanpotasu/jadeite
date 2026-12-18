@@ -31,8 +31,7 @@
 //! Usuwanie (decyzja właściciela: od razu, bez VACUUM): węzeł znika z grafu, a sąsiedzi, którzy na niego
 //! wskazywali, dostają nowych sąsiadów spośród jego sąsiadów. Odwołanie, które mimo to zostało (od węzła spoza
 //! sąsiedztwa), wskazuje na wolny slot (pomijany) albo na nowy węzeł w tym slocie – to tylko dodatkowa krawędź
-//! grafu. Strony węzłów wracają do pliku dopiero przy `DROP INDEX` (i przy `DELETE` bez `WHERE` – [`clear`]
-//! opróżnia wtedy cały graf), więc takie odwołanie zawsze trafia w stronę węzłów tego indeksu.
+//! grafu. Strony węzłów wracają do pliku przy `VACUUM` (przebudowa grafu z dziurami), `DROP INDEX` i `DELETE` bez `WHERE` ([`clear`]).
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -1275,6 +1274,126 @@ pub fn clear<P: PageWrite>(p: P, ix: &Index) -> Result<()> {
     buf.fill(0);
     buf[OFF_TYPE] = PageType::HnswMeta as u8;
     put_u64(buf, OFF_MAP, map);
+    Ok(())
+}
+
+/// Czy graf HNSW ma puste strony węzłów albo wolne sloty/dziury po usuniętych wierszach (dla `VACUUM`).
+pub fn has_waste<P: PageRead>(p: P, ix: &Index) -> Result<bool> {
+    let mut g = Graph::open(p, ix)?;
+    if g.meta.empty != 0 {
+        return Ok(true);
+    }
+    let mut page = g.meta.first;
+    let mut seen = 0u64;
+    while page != 0 {
+        seen += 1;
+        if seen > g.p.header().page_count {
+            return Err(corrupt("cycle in the page list"));
+        }
+        let buf = *g.page(page)?;
+        if get_u16(&buf, OFF_DEAD) > 0 {
+            return Ok(true);
+        }
+        let n = usize::from(get_u16(&buf, OFF_SLOT_COUNT));
+        for slot in 0..n {
+            if get_u16(&buf, SLOTS + 2 * slot) == 0 {
+                return Ok(true);
+            }
+        }
+        page = get_u64(&buf, OFF_NEXT);
+    }
+    Ok(false)
+}
+
+/// Numer korzenia drzewa `klucz wiersza → węzeł` w grafie HNSW.
+pub fn map_root<P: PageRead>(p: P, ix: &Index) -> Result<PageId> {
+    Ok(Graph::open(p, ix)?.meta.map)
+}
+
+/// Przepisuje wszystkie numery stron przeniesionych w `VACUUM` wewnątrz grafu HNSW i jego drzewa mapy.
+pub fn remap_pages<P: PageWrite>(mut p: P, ix: &Index, remap: &HashMap<PageId, PageId>) -> Result<()> {
+    let spec = ix.hnsw.ok_or_else(|| corrupt("missing HNSW spec"))?;
+    let mut meta_buf = *p.read(ix.root)?;
+    let mut meta_changed = false;
+    let entry = get_u64(&meta_buf, OFF_ENTRY);
+    if entry != 0
+        && let Some(&np) = remap.get(&(entry >> 8))
+    {
+        put_u64(&mut meta_buf, OFF_ENTRY, make_ref(np, (entry & 0xFF) as usize));
+        meta_changed = true;
+    }
+    for off in [OFF_FIRST, OFF_INSERT, OFF_EMPTY, OFF_MAP] {
+        let old = get_u64(&meta_buf, off);
+        if old != 0
+            && let Some(&np) = remap.get(&old)
+        {
+            put_u64(&mut meta_buf, off, np);
+            meta_changed = true;
+        }
+    }
+    if meta_changed {
+        *p.overwrite(ix.root)? = meta_buf;
+    }
+    let map = get_u64(&meta_buf, OFF_MAP);
+    crate::btree::remap_pages(&mut p, map, remap, true)?;
+
+    let mut cur = get_u64(&meta_buf, OFF_FIRST);
+    let mut seen = 0u64;
+    while cur != 0 {
+        crate::interrupt::check()?;
+        seen += 1;
+        if seen > p.header().page_count {
+            return Err(corrupt("cycle in the page list"));
+        }
+        let mut buf = *p.read(cur)?;
+        let mut changed = false;
+        let next = get_u64(&buf, OFF_NEXT);
+        let dest_next = if next == 0 { 0 } else { remap.get(&next).copied().unwrap_or(next) };
+        if dest_next != next {
+            put_u64(&mut buf, OFF_NEXT, dest_next);
+            changed = true;
+        }
+        let next_empty = get_u64(&buf, OFF_NEXT_EMPTY);
+        if next_empty != 0
+            && let Some(&np) = remap.get(&next_empty)
+        {
+            put_u64(&mut buf, OFF_NEXT_EMPTY, np);
+            changed = true;
+        }
+        let n = usize::from(get_u16(&buf, OFF_SLOT_COUNT));
+        let mut chains = Vec::new();
+        for slot in 0..n {
+            let Some(rec) = record(&buf, cur, slot, &spec)? else { continue };
+            for layer in 0..=rec.level {
+                let cnt = usize::from(buf[rec.off + RECORD_HEADER + layer]);
+                let base = rec.layer_start(&spec, layer);
+                for i in 0..cnt {
+                    let r = get_ref(&buf, base + i * REF_LEN);
+                    if let Some(&np) = remap.get(&(r >> 8)) {
+                        put_ref(&mut buf, base + i * REF_LEN, make_ref(np, (r & 0xFF) as usize));
+                        changed = true;
+                    }
+                }
+            }
+            if rec.overflow {
+                let at = rec.vec_start(&spec);
+                let first = get_u64(&buf, at);
+                let dest_first = remap.get(&first).copied().unwrap_or(first);
+                if dest_first != first {
+                    put_u64(&mut buf, at, dest_first);
+                    changed = true;
+                }
+                chains.push(dest_first);
+            }
+        }
+        if changed {
+            *p.overwrite(cur)? = buf;
+        }
+        for dest_first in chains {
+            overflow::remap_chain(&mut p, dest_first, remap)?;
+        }
+        cur = dest_next;
+    }
     Ok(())
 }
 

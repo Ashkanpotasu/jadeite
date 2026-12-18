@@ -65,6 +65,35 @@ pub fn free<P: PageWrite + ?Sized>(pager: &mut P, first: PageId, len: u32) -> Re
     Ok(())
 }
 
+/// Przepisuje wskaźniki `next` w skopiowanym już łańcuchu przepełnienia według mapy `remap`.
+pub(crate) fn remap_chain<P: PageWrite + ?Sized>(
+    pager: &mut P,
+    first: PageId,
+    remap: &std::collections::HashMap<PageId, PageId>,
+) -> Result<()> {
+    let mut cur = first;
+    let mut seen = 0u64;
+    while cur != 0 {
+        seen += 1;
+        if seen > pager.header().page_count {
+            return Err(Error::Corruption(format!("overflow page {cur}: cycle in chain")));
+        }
+        let next = {
+            let buf = pager.read(cur)?;
+            if buf[OFF_TYPE] != PageType::Overflow as u8 {
+                return Err(Error::Corruption(format!("overflow page {cur}: not an overflow page")));
+            }
+            get_u64(buf, OFF_NEXT)
+        };
+        let dest_next = if next == 0 { 0 } else { remap.get(&next).copied().unwrap_or(next) };
+        if dest_next != next {
+            put_u64(pager.write(cur)?, OFF_NEXT, dest_next);
+        }
+        cur = dest_next;
+    }
+    Ok(())
+}
+
 /// Sprawdza, czy długość z liścia jest wiarygodna, zanim cokolwiek zaalokujemy:
 /// uszkodzona długość nie może wymusić alokacji większej niż sam plik.
 fn checked_len<P: PageRead + ?Sized>(pager: &P, first: PageId, len: u32) -> Result<usize> {

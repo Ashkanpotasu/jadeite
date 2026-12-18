@@ -237,6 +237,8 @@ pub enum Statement {
     DropIndex { names: Vec<Name>, if_exists: bool },
     /// `REINDEX [(opcje)] INDEX | TABLE | SCHEMA | DATABASE [CONCURRENTLY] nazwa`.
     Reindex(Reindex),
+    /// `VACUUM [(opcje)] [tabela ...]`.
+    Vacuum(Vacuum),
 }
 
 /// Co przebudowuje `REINDEX`.
@@ -246,6 +248,13 @@ pub enum Reindex {
     Table(Name),
     /// Wszystkie tabele (`SCHEMA public`, `DATABASE`, `SYSTEM` – nie ma tabel systemowych, więc nic).
     Everything { system: bool },
+}
+
+/// `VACUUM [(opcje)] [tabela [(kolumna ...)] ...]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Vacuum {
+    pub tables: Vec<Name>,
+    pub truncate: bool,
 }
 
 /// Rodzaj indeksu w `CREATE INDEX ... USING`.

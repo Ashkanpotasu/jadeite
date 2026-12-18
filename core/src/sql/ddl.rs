@@ -3,6 +3,7 @@
 //! ALTER TABLE zmienia sam opis tabeli, gdy się da (nazwy, DEFAULT, nowa kolumna bez wartości,
 //! dłuższy VARCHAR). Pozostałe zmiany przepisują tabelę do nowych drzew ([`rebuild`]).
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound as Range;
 
 use super::ast::*;
@@ -18,9 +19,10 @@ use super::gin::Ops;
 use super::hnsw;
 use super::view;
 use super::zone::{self, Dependence};
-use crate::btree::{BTree, Iter, Root, Source};
+use crate::btree::{self, BTree, Iter, Root, Source};
 use crate::error::{Error, Result, sql_err, sql_err_at};
-use crate::pager::WriteView;
+use crate::page::{PageId, put_u64};
+use crate::pager::{PageRead, PageWrite, WriteView, freelist_pages};
 
 /// Limit PostgreSQL.
 const MAX_COLUMNS: usize = 1600;
@@ -1166,4 +1168,208 @@ pub fn alter_sequence(w: &mut WriteView, env: Env, n: &Name, if_exists: bool, in
     let options = SequenceOptions { increment: increment.unwrap_or(seq.options.increment), ..seq.options };
     let restart = restart.map(|r| r.unwrap_or(options.start));
     catalog::alter_sequence(w, &env.shared.objects, &seq, options, restart)
+}
+
+/// `VACUUM`: pakuje pofragmentowane strony B+drzew i grafów HNSW, a przy `truncate = true`
+/// przenosi żywe strony z końca pliku w wolne miejsca poniżej nowej granicy i skraca plik.
+pub fn vacuum(w: &mut WriteView, what: &Vacuum) -> Result<()> {
+    let whole_db = what.tables.is_empty();
+    let mut tables = Vec::new();
+    if whole_db {
+        tables = catalog::load_all(w)?;
+    } else {
+        let mut seen = HashSet::new();
+        for n in &what.tables {
+            if !seen.insert(n.text.as_str()) {
+                continue;
+            }
+            match catalog::load(&mut *w, &n.text)? {
+                Some(t) => tables.push(t),
+                None => {
+                    let other = catalog::load_view(&mut *w, &n.text)?.is_some()
+                        || catalog::index_owner(&mut *w, &n.text)?.is_some();
+                    return Err(if other {
+                        view::not_a(n, "table or materialized view")
+                    } else {
+                        sql_err_at("42P01", format!("relation \"{}\" does not exist", n.text), n.pos)
+                    });
+                }
+            }
+        }
+    }
+
+    let mut any_changed = false;
+    // Faza 1: logiczne pakowanie liści B+drzew i przebudowa grafów HNSW z pustymi miejscami.
+    for mut t in tables {
+        if BTree::new(&mut *w, t.tree()).compact()? {
+            any_changed = true;
+        }
+        let mut t_changed = false;
+        for i in 0..t.indexes.len() {
+            if t.indexes[i].hnsw.is_some() {
+                if hnsw::has_waste(&mut *w, &t.indexes[i])? {
+                    let mut ix = t.indexes[i].clone();
+                    catalog::destroy_index_storage(&mut *w, &ix)?;
+                    fill_index(w, &t, &mut ix)?;
+                    t.indexes[i] = ix;
+                    t_changed = true;
+                    any_changed = true;
+                } else {
+                    let map = hnsw::map_root(&mut *w, &t.indexes[i])?;
+                    if BTree::new(&mut *w, Root::Fixed(map)).compact()? {
+                        any_changed = true;
+                    }
+                }
+            } else if BTree::new(&mut *w, Root::Fixed(t.indexes[i].root)).compact()? {
+                any_changed = true;
+            }
+        }
+        if t_changed {
+            catalog::save_table(w, &t)?;
+        }
+    }
+    if whole_db {
+        if BTree::new(&mut *w, Root::Kv).compact()? {
+            any_changed = true;
+        }
+        if BTree::new(&mut *w, Root::Catalog).compact()? {
+            any_changed = true;
+        }
+    }
+
+    if what.truncate {
+        // Faza 2a: stałe korzenie tabel i indeksów z końca pliku przenosimy na wolne strony poniżej `live_count`,
+        // zanim zrobimy zbiorcze przemapowanie wskaźników.
+        loop {
+            let free = freelist_pages(&mut *w)?;
+            if free.is_empty() {
+                break;
+            }
+            let live_count = w.header().page_count - free.len() as u64;
+            let mut links: HashMap<PageId, (PageId, PageId)> = HashMap::with_capacity(free.len());
+            for (i, &id) in free.iter().enumerate() {
+                let prev = if i == 0 { 0 } else { free[i - 1] };
+                let next = free.get(i + 1).copied().unwrap_or(0);
+                links.insert(id, (prev, next));
+            }
+            let mut low_free: Vec<PageId> = free.into_iter().filter(|&id| id < live_count).collect();
+            low_free.sort_unstable();
+            let mut low_idx = 0usize;
+
+            let all_tables = catalog::load_all(w)?;
+            let mut dirty_tables = Vec::new();
+            for mut t in all_tables {
+                let mut t_dirty = false;
+                if t.root >= live_count {
+                    let dst = low_free[low_idx];
+                    low_idx += 1;
+                    move_root_page(w, &mut links, t.root, dst)?;
+                    t.root = dst;
+                    t_dirty = true;
+                }
+                for ix in &mut t.indexes {
+                    if ix.root >= live_count {
+                        let dst = low_free[low_idx];
+                        low_idx += 1;
+                        move_root_page(w, &mut links, ix.root, dst)?;
+                        ix.root = dst;
+                        t_dirty = true;
+                    }
+                }
+                if t_dirty {
+                    dirty_tables.push(t);
+                }
+            }
+            if dirty_tables.is_empty() {
+                break;
+            }
+            any_changed = true;
+            // Zapis do katalogu dopiero po przeniesieniu wszystkich korzeni z tej pętli.
+            for t in dirty_tables {
+                catalog::save_table(w, &t)?;
+            }
+        }
+
+        // Faza 2b: wszystkie pozostałe żywe strony `>= live_count` kopiujemy na wolne strony `< live_count`.
+        let free = freelist_pages(&mut *w)?;
+        if !free.is_empty() {
+            let page_count = w.header().page_count;
+            let live_count = page_count - free.len() as u64;
+            let free_set: HashSet<PageId> = free.iter().copied().collect();
+            let mut low_free: Vec<PageId> = free.into_iter().filter(|&id| id < live_count).collect();
+            low_free.sort_unstable();
+            let high_live: Vec<PageId> = (live_count..page_count).filter(|id| !free_set.contains(id)).collect();
+            debug_assert_eq!(low_free.len(), high_live.len());
+            let remap: HashMap<PageId, PageId> = high_live.into_iter().zip(low_free).collect();
+
+            if !remap.is_empty() {
+                for (&old_id, &new_id) in &remap {
+                    crate::interrupt::check()?;
+                    let raw = Box::new(*w.read(old_id)?);
+                    *w.overwrite(new_id)? = *raw;
+                }
+                let (kv_root, cat_root) = {
+                    let h = w.header();
+                    (
+                        if h.root == 0 { 0 } else { remap.get(&h.root).copied().unwrap_or(h.root) },
+                        if h.catalog_root == 0 { 0 } else { remap.get(&h.catalog_root).copied().unwrap_or(h.catalog_root) },
+                    )
+                };
+                if kv_root != w.header().root || cat_root != w.header().catalog_root {
+                    let h = w.header_mut();
+                    h.root = kv_root;
+                    h.catalog_root = cat_root;
+                }
+                btree::remap_pages(&mut *w, kv_root, &remap, false)?;
+                btree::remap_pages(&mut *w, cat_root, &remap, false)?;
+                let all_tables = catalog::load_all(w)?;
+                for t in &all_tables {
+                    btree::remap_pages(&mut *w, t.root, &remap, false)?;
+                    for ix in &t.indexes {
+                        if ix.hnsw.is_some() {
+                            hnsw::remap_pages(&mut *w, ix, &remap)?;
+                        } else {
+                            btree::remap_pages(&mut *w, ix.root, &remap, false)?;
+                        }
+                    }
+                }
+            }
+            w.truncate_pages(live_count);
+            any_changed = true;
+        }
+    }
+
+    if any_changed {
+        w.header_mut().schema_version += 1;
+    }
+    Ok(())
+}
+
+/// Wypina wolną stronę `dst` z listy wolnych, kopiuje na nią `old` i oddaje `old` na listę wolnych.
+fn move_root_page(w: &mut WriteView, links: &mut HashMap<PageId, (PageId, PageId)>, old: PageId, dst: PageId) -> Result<()> {
+    let (prev, next) = links.remove(&dst).ok_or_else(|| Error::Corruption(format!("page {dst} missing from freelist")))?;
+    if prev == 0 {
+        w.header_mut().freelist_head = next;
+    } else {
+        put_u64(w.write(prev)?, 8, next);
+        if let Some(p) = links.get_mut(&prev) {
+            p.1 = next;
+        }
+    }
+    if next != 0
+        && let Some(n) = links.get_mut(&next)
+    {
+        n.0 = prev;
+    }
+    let raw = Box::new(*w.read(old)?);
+    *w.overwrite(dst)? = *raw;
+    let old_head = w.header().freelist_head;
+    w.free(old)?;
+    links.insert(old, (0, old_head));
+    if old_head != 0
+        && let Some(h) = links.get_mut(&old_head)
+    {
+        h.0 = old;
+    }
+    Ok(())
 }

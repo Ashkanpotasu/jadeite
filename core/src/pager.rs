@@ -587,11 +587,16 @@ impl Pager {
             }
             header
         };
-        if !fresh && crypto::page_offset(layout.page_len(), header.page_count) > db_len {
+        let expected_len = crypto::page_offset(layout.page_len(), header.page_count);
+        if !fresh && expected_len > db_len {
             return Err(Error::Corruption(format!(
                 "header claims {} pages but file has {db_len} bytes",
                 header.page_count
             )));
+        }
+        if !fresh && db_len > expected_len {
+            db.set_len(expected_len)?;
+            db.sync()?;
         }
         writer.set_page_len(&*wal, layout.page_len())?;
         let on_disk = header;
@@ -970,8 +975,8 @@ impl Pager {
         }
     }
 
-    /// Checkpoint, który nie zgłasza błędu archiwizacji (przy otwarciu – archiwum spróbuje następny checkpoint).
-    fn checkpoint_quiet(&self) -> Result<()> {
+    /// Checkpoint, który nie zgłasza błędu archiwizacji (przy otwarciu i po `VACUUM` – archiwum spróbuje następny checkpoint).
+    pub(crate) fn checkpoint_quiet(&self) -> Result<()> {
         self.checkpoint_with_archive().map(drop)
     }
 
@@ -1067,6 +1072,9 @@ impl Pager {
             }
             (todo, complete)
         };
+        if complete {
+            todo.retain(|&(id, _, _)| id == KEY_PAGE || id < st.header.page_count);
+        }
         // 3. Kopiowanie do pliku bazy (kolejno po numerach stron, w paczkach do ~1 MiB), potem fsync bazy.
         todo.sort_unstable();
         let plain = matches!(self.layout, Layout::Plain);
@@ -1108,6 +1116,12 @@ impl Pager {
             archive_error = Some(e);
         }
         if complete && archive_error.is_none() {
+            let target_len = crypto::page_offset(self.layout.page_len(), st.header.page_count);
+            if self.db.size()? > target_len {
+                self.cache.remove_above(st.header.page_count);
+                self.db.set_len(target_len)?;
+                self.db.sync()?;
+            }
             {
                 let mut v = self.versions.write().unwrap_or_else(|e| e.into_inner());
                 v.pages.clear();
@@ -1906,6 +1920,20 @@ impl PageWrite for WriteView<'_> {
 
     fn recent_leaf(&self, root: PageId) -> Option<PageId> {
         self.leaf.filter(|l| l.0 == root).map(|l| l.1)
+    }
+}
+
+impl WriteView<'_> {
+    /// Skraca logiczny rozmiar bazy do `new_page_count` stron (po przeniesieniu wszystkich żywych stron w `VACUUM`).
+    pub(crate) fn truncate_pages(&mut self, new_page_count: u64) {
+        debug_assert!(new_page_count >= 1 && new_page_count <= self.header.page_count);
+        self.header.freelist_head = 0;
+        self.header.page_count = new_page_count;
+        self.header_dirty = true;
+        self.dirty.retain(|&id, _| id < new_page_count);
+        self.last = None;
+        self.upper = None;
+        self.leaf = None;
     }
 }
 

@@ -45,7 +45,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 
 use crate::compress;
@@ -1367,6 +1367,283 @@ impl<P: PageWrite> BTree<P> {
         }
         Ok(true)
     }
+
+    /// Pakuje wpisy drzewa w gęste liście i minimalne węzły wewnętrzne (dla `VACUUM`).
+    /// Nie rozpakowuje ani nie kopiuje łańcuchów przepełnienia – przenosi jedynie odwołania.
+    pub fn compact(&mut self) -> Result<bool> {
+        let root = self.root();
+        if root == 0 {
+            return Ok(false);
+        }
+        {
+            let buf = self.pager.read(root)?;
+            if buf[OFF_TYPE] == PageType::Leaf as u8 {
+                let l = Layout::read(buf, root, LEAF_HDR)?;
+                if l.n == 0 && !self.is_fixed_root(root) {
+                    self.pager.free(root)?;
+                    self.set_root(0);
+                    return Ok(true);
+                }
+                if l.frag == 0 {
+                    return Ok(false);
+                }
+                let node = self.load(root)?;
+                self.store(root, &node)?;
+                return Ok(true);
+            }
+        }
+
+        // Głębsze drzewo: zbieramy stare strony i pakujemy komórki liści po kolei od lewej.
+        struct Pack {
+            id: PageId,
+            first: Vec<u8>,
+            last: Vec<u8>,
+        }
+        let mut old_pages = Vec::new();
+        let mut leaves: Vec<Pack> = Vec::new();
+        let mut cur_keys: Vec<Vec<u8>> = Vec::new();
+        let mut cur_vals: Vec<Payload> = Vec::new();
+        let mut cur_size = LEAF_HDR;
+
+        let mut stack: Vec<(PageId, usize, Vec<PageId>)> = Vec::new();
+        let root_children = match self.load(root)? {
+            Node::Internal { children, .. } => children,
+            Node::Leaf { .. } => unreachable!(),
+        };
+        old_pages.push(root);
+        stack.push((root, 0, root_children));
+
+        while let Some((_, idx, children)) = stack.last_mut() {
+            if *idx >= children.len() {
+                stack.pop();
+                continue;
+            }
+            let child = children[*idx];
+            *idx += 1;
+            if stack.len() > MAX_DEPTH {
+                return Err(Error::Corruption("tree too deep (cycle?)".into()));
+            }
+            old_pages.push(child);
+            match self.load(child)? {
+                Node::Internal { children: grand, .. } => {
+                    stack.push((child, 0, grand));
+                }
+                Node::Leaf { keys, vals } => {
+                    crate::interrupt::check()?;
+                    for (k, v) in keys.into_iter().zip(vals) {
+                        let cell = leaf_cell(&k, &v);
+                        if !cur_keys.is_empty() && cur_size + cell > PAGE_SIZE {
+                            let id = self.pager.allocate()?;
+                            let first = cur_keys.first().expect("non-empty leaf").clone();
+                            let last = cur_keys.last().expect("non-empty leaf").clone();
+                            self.store(id, &Node::Leaf { keys: std::mem::take(&mut cur_keys), vals: std::mem::take(&mut cur_vals) })?;
+                            leaves.push(Pack { id, first, last });
+                            cur_size = LEAF_HDR;
+                        }
+                        cur_size += cell;
+                        cur_keys.push(k);
+                        cur_vals.push(v);
+                    }
+                }
+            }
+        }
+        if !cur_keys.is_empty() {
+            let id = self.pager.allocate()?;
+            let first = cur_keys.first().expect("non-empty leaf").clone();
+            let last = cur_keys.last().expect("non-empty leaf").clone();
+            self.store(id, &Node::Leaf { keys: cur_keys, vals: cur_vals })?;
+            leaves.push(Pack { id, first, last });
+        }
+
+        if leaves.is_empty() {
+            if let Root::Fixed(fixed) = self.root {
+                self.store(fixed, &Node::empty_leaf())?;
+                for id in old_pages {
+                    if id != fixed {
+                        self.pager.free(id)?;
+                    }
+                }
+            } else {
+                self.set_root(0);
+                for id in old_pages {
+                    self.pager.free(id)?;
+                }
+            }
+            return Ok(true);
+        }
+
+        // Budowa węzłów wewnętrznych od dołu; każdy węzeł pamięta najniższy i najwyższy klucz swojego poddrzewa.
+        let mut level = leaves;
+        while level.len() > 1 {
+            let mut next_level: Vec<(Vec<Pack>, usize)> = Vec::new();
+            let mut group: Vec<Pack> = Vec::new();
+            let mut size = INT_HDR;
+            for item in level {
+                if !group.is_empty() {
+                    let sep = shortest_separator(&group.last().expect("non-empty group").last, &item.first);
+                    let cell = int_cell(&sep);
+                    if size + cell > PAGE_SIZE {
+                        next_level.push((group, size));
+                        group = Vec::new();
+                        size = INT_HDR;
+                    } else {
+                        size += cell;
+                    }
+                }
+                group.push(item);
+            }
+            if !group.is_empty() {
+                next_level.push((group, size));
+            }
+            // Ostatni węzeł wewnętrzny nie zostaje z jednym dzieckiem, bo pełny poprzednik ma zawsze ≥ 8 dzieci.
+            let n = next_level.len();
+            if n >= 2 && next_level[n - 1].0.len() == 1 && next_level[n - 2].0.len() > 2 {
+                let moved = next_level[n - 2].0.pop().expect("len > 2");
+                next_level[n - 1].0.insert(0, moved);
+            }
+            let mut parents = Vec::with_capacity(next_level.len());
+            for (group, _) in next_level {
+                let first = group.first().expect("non-empty").first.clone();
+                let last = group.last().expect("non-empty").last.clone();
+                let mut keys = Vec::with_capacity(group.len().saturating_sub(1));
+                let mut children = Vec::with_capacity(group.len());
+                let mut last_prev = Vec::new();
+                for (i, item) in group.into_iter().enumerate() {
+                    if i > 0 {
+                        keys.push(shortest_separator(&last_prev, &item.first));
+                    }
+                    last_prev = item.last;
+                    children.push(item.id);
+                }
+                let id = self.pager.allocate()?;
+                self.store(id, &Node::Internal { keys, children })?;
+                parents.push(Pack { id, first, last });
+            }
+            level = parents;
+        }
+
+        let new_root = level[0].id;
+        if let Root::Fixed(fixed) = self.root {
+            let content = Box::new(*self.pager.read(new_root)?);
+            *self.pager.overwrite(fixed)? = *content;
+            self.pager.free(new_root)?;
+            for id in old_pages {
+                if id != fixed {
+                    self.pager.free(id)?;
+                }
+            }
+        } else {
+            self.set_root(new_root);
+            for id in old_pages {
+                self.pager.free(id)?;
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Przepisuje numery stron w skopiowanym już drzewie B+drzewa według mapy `remap` (`VACUUM`).
+/// Gdy `map_hnsw_refs = true`, przepisuje też 6-bajtowe odwołania `(strona << 8 | slot)` w liściach mapy HNSW.
+pub(crate) fn remap_pages<P: PageWrite + ?Sized>(
+    pager: &mut P,
+    root: PageId,
+    remap: &HashMap<PageId, PageId>,
+    map_hnsw_refs: bool,
+) -> Result<()> {
+    if root == 0 {
+        return Ok(());
+    }
+    let mut stack = vec![(root, 1usize)];
+    while let Some((id, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            return Err(Error::Corruption("tree too deep (cycle?)".into()));
+        }
+        crate::interrupt::check()?;
+        enum Kind {
+            Internal { patches: Vec<(usize, PageId)>, children: Vec<PageId> },
+            Leaf { u64_patches: Vec<(usize, PageId)>, ref_patches: Vec<(usize, u64)>, chains: Vec<PageId> },
+        }
+        let work = {
+            let buf = pager.read(id)?;
+            match buf[OFF_TYPE] {
+                t if t == PageType::Internal as u8 => {
+                    let l = Layout::read(buf, id, INT_HDR)?;
+                    let mut patches = Vec::new();
+                    let mut children = Vec::with_capacity(l.n + 1);
+                    let c0 = get_u64(buf, OFF_CHILD0);
+                    let d0 = remap.get(&c0).copied().unwrap_or(c0);
+                    if d0 != c0 {
+                        patches.push((OFF_CHILD0, d0));
+                    }
+                    children.push(d0);
+                    for i in 0..l.n {
+                        let (off, _, child) = int_cell_at(buf, id, &l, i)?;
+                        let dest = remap.get(&child).copied().unwrap_or(child);
+                        if dest != child {
+                            patches.push((off + 2, dest));
+                        }
+                        children.push(dest);
+                    }
+                    Kind::Internal { patches, children }
+                }
+                t if t == PageType::Leaf as u8 => {
+                    let l = Layout::read(buf, id, LEAF_HDR)?;
+                    let mut u64_patches = Vec::new();
+                    let mut ref_patches = Vec::new();
+                    let mut chains = Vec::new();
+                    for i in 0..l.n {
+                        let c = leaf_cell_at(buf, id, &l, i)?;
+                        let val_off = c.off + LEAF_CELL_HDR + c.key.len();
+                        if c.len_field & OVERFLOW_FLAG != 0 {
+                            let first = get_u64(c.local, 4);
+                            let dest = remap.get(&first).copied().unwrap_or(first);
+                            if dest != first {
+                                u64_patches.push((val_off + 4, dest));
+                            }
+                            chains.push(dest);
+                        } else if map_hnsw_refs && (c.len_field & PACKED_FLAG == 0) && c.local.len() == 6 {
+                            let mut b = [0u8; 8];
+                            b[..6].copy_from_slice(c.local);
+                            let r = u64::from_le_bytes(b);
+                            if let Some(&np) = remap.get(&(r >> 8)) {
+                                ref_patches.push((val_off, (np << 8) | (r & 0xFF)));
+                            }
+                        }
+                    }
+                    Kind::Leaf { u64_patches, ref_patches, chains }
+                }
+                other => return Err(corrupt(id, &format!("unexpected page type {other}"))),
+            }
+        };
+        match work {
+            Kind::Internal { patches, children } => {
+                if !patches.is_empty() {
+                    let wbuf = pager.write(id)?;
+                    for (off, dest) in patches {
+                        put_u64(wbuf, off, dest);
+                    }
+                }
+                for child in children.into_iter().rev() {
+                    stack.push((child, depth + 1));
+                }
+            }
+            Kind::Leaf { u64_patches, ref_patches, chains } => {
+                if !u64_patches.is_empty() || !ref_patches.is_empty() {
+                    let wbuf = pager.write(id)?;
+                    for (off, dest) in u64_patches {
+                        put_u64(wbuf, off, dest);
+                    }
+                    for (off, new_r) in ref_patches {
+                        wbuf[off..off + 6].copy_from_slice(&new_r.to_le_bytes()[..6]);
+                    }
+                }
+                for dest_first in chains {
+                    overflow::remap_chain(pager, dest_first, remap)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Iterator po zakresie kluczy, w kolejności rosnącej.

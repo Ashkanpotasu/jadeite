@@ -343,7 +343,11 @@ impl Db {
         if p.is_select() {
             return Err(sql::unexpected_rows());
         }
-        self.autocommit(owner, None, settings, |view| Ok(self.sql.run(view, p, sql, params, None, settings)?.0))
+        let n = self.autocommit(owner, None, settings, |view| Ok(self.sql.run(view, p, sql, params, None, settings)?.0))?;
+        if p.is_vacuum() {
+            self.pager.checkpoint_quiet()?;
+        }
+        Ok(n)
     }
 
     /// Wykonuje SELECT we własnym snapshocie. Wiersze są czytane w miarę pobierania;
@@ -754,6 +758,9 @@ impl<'db> Transaction<'db> {
         self.sql(|view, scope| {
             if p.is_select() {
                 return Err(sql::unexpected_rows());
+            }
+            if p.is_vacuum() {
+                return Err(sql::vacuum_in_transaction());
             }
             if p.is_session_command() {
                 scope.command(&p, db.pager.sync_mode())?;

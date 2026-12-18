@@ -297,6 +297,11 @@ impl Prepared {
         }
     }
 
+    /// `VACUUM` – nie może działać w jawnym bloku transakcji, a po zakończeniu woła checkpoint, żeby oddać miejsce systemowi.
+    pub fn is_vacuum(&self) -> bool {
+        matches!(self.0.stmt, ast::Statement::Vacuum(_))
+    }
+
     /// Blokada wierszy; `EXPLAIN` niczego nie blokuje (jak w PostgreSQL bez `ANALYZE`).
     pub fn lock(&self) -> Option<RowLock> {
         match (&self.0.stmt, self.0.lock) {
@@ -456,6 +461,10 @@ pub(crate) fn no_rows() -> Error {
 
 pub(crate) fn unexpected_rows() -> Error {
     sql_err("0100E", "a result was returned when none was expected; use query()")
+}
+
+pub(crate) fn vacuum_in_transaction() -> Error {
+    sql_err("25001", "VACUUM cannot run inside a transaction block")
 }
 
 /// Sprawdza cały plik: drzewo klucz–wartość, katalog, drzewo i każdy wiersz każdej tabeli,

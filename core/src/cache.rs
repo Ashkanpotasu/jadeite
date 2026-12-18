@@ -187,6 +187,20 @@ impl PageCache {
             slot.referenced.store(false, Ordering::Relaxed);
         }
     }
+
+    /// Usuwa z cache wszystkie strony o numerze `>= min_page` (po skróceniu pliku w `VACUUM`).
+    pub fn remove_above(&self, min_page: PageId) {
+        for shard in &self.shards {
+            let mut s = shard.write().unwrap_or_else(|e| e.into_inner());
+            let doomed: Vec<Key> = s.map.keys().copied().filter(|(id, _)| *id >= min_page).collect();
+            for key in doomed {
+                if let Some(i) = s.map.remove(&key) {
+                    s.slots[i] = None;
+                    s.free.push(i);
+                }
+            }
+        }
+    }
 }
 
 /// Blokada odporna na „zatrucie” (panikę innego wątku trzymającego blokadę): dane w naszych

@@ -10,6 +10,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Added
 
+- **`VACUUM`:** compacts fragmented B+tree and HNSW pages and shrinks the database file on disk after deletes (`TRUNCATE false` skips shrinking); waits safely when an older MVCC reader still holds a snapshot, and is rejected inside explicit transaction blocks (`25001`).
 - **Aggregates:** `string_agg` (on `text` and `bytea`), `json_agg`, `json_object_agg`, `FILTER (WHERE ...)` on aggregates
   (including aggregate window functions), and `ORDER BY` inside aggregates (enforcing `42P10` when `DISTINCT` and `ORDER BY`
   conflict; aggregate `ORDER BY` in window functions gives `0A000`).

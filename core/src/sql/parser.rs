@@ -688,6 +688,7 @@ impl<'a> Parser<'a> {
             }
             "refresh" => self.refresh_matview(),
             "reindex" => self.reindex(),
+            "vacuum" => self.vacuum(),
             "create"
                 if self.is_kw_at(1, "view")
                     || self.is_kw_at(1, "or")
@@ -1414,10 +1415,71 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Nazwa opcji: `verbose` i `concurrently` to słowa zastrzeżone, więc [`Self::name`] ich nie przyjmie.
+    /// `VACUUM [(opcje)] | [FULL] [FREEZE] [VERBOSE] [ANALYZE] [[ONLY] tabela [(kol, ...)], ...]`.
+    fn vacuum(&mut self) -> Result<Statement> {
+        self.advance();
+        let mut truncate = true;
+        let mut analyze = false;
+        let eat_bool = |p: &mut Self| -> Option<bool> {
+            if p.eat_kw("true") || p.eat_kw("on") {
+                Some(true)
+            } else if p.eat_kw("false") || p.eat_kw("off") {
+                Some(false)
+            } else {
+                None
+            }
+        };
+        if self.eat_op("(") {
+            loop {
+                let option = self.option_name()?;
+                match option.text.as_str() {
+                    "analyze" | "analyse" => analyze = eat_bool(self).unwrap_or(true),
+                    "truncate" => truncate = eat_bool(self).unwrap_or(true),
+                    "full" | "freeze" | "verbose" | "disable_page_skipping" | "skip_locked" | "process_main"
+                    | "process_toast" | "skip_database_stats" | "only_database_stats" => {
+                        let _ = eat_bool(self);
+                    }
+                    "index_cleanup" => {
+                        let _ = eat_bool(self).is_some() || self.eat_kw("auto");
+                    }
+                    o => return Err(sql_err_at("42601", format!("unrecognized VACUUM option \"{o}\""), option.pos)),
+                }
+                if !self.eat_op(",") {
+                    break;
+                }
+            }
+            self.expect_op(")")?;
+        } else {
+            let _ = self.eat_kw("full");
+            let _ = self.eat_kw("freeze");
+            let _ = self.eat_kw("verbose");
+            analyze = self.eat_kw("analyze") || self.eat_kw("analyse");
+        }
+        let mut tables = Vec::new();
+        if !matches!(self.peek(), Tok::Eof) && !self.is_op(";") {
+            loop {
+                self.eat_kw("only");
+                tables.push(self.table_name()?);
+                if self.eat_op("(") {
+                    let pos = self.pos();
+                    if !analyze {
+                        return Err(sql_err_at("42601", "ANALYZE option must be specified when a column list is provided", pos));
+                    }
+                    let _ = self.comma_list(Self::name)?;
+                    self.expect_op(")")?;
+                }
+                if !self.eat_op(",") {
+                    break;
+                }
+            }
+        }
+        Ok(Statement::Vacuum(Vacuum { tables, truncate }))
+    }
+
+    /// Nazwa opcji: słowa zastrzeżone z `REINDEX`/`VACUUM`, których [`Self::name`] samo nie przyjmie.
     fn option_name(&mut self) -> Result<Name> {
         let pos = self.pos();
-        match ["verbose", "concurrently"].into_iter().find(|k| self.eat_kw(k)) {
+        match ["verbose", "concurrently", "full", "freeze", "analyze", "analyse", "truncate"].into_iter().find(|k| self.eat_kw(k)) {
             Some(k) => Ok(Name { text: k.into(), pos }),
             None => self.name(),
         }
