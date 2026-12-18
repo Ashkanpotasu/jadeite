@@ -812,3 +812,17 @@ Przegląd wydajności przed 0.7.0: profile pięciu operacji, w których Jadeite 
   stały test: `corrupted_hnsw_pages_never_panic`.
 
 Fałszywy trop: `gettimeofday` i `clock_gettime` wysoko w profilu macOS to uśpione wątki JVM, nie nasz kod. Pomiary: [`benchmarks.md`](benchmarks.md), „19j”.
+
+## 19k: krótkie klucze indeksów, format 22 (18 grudnia 2026)
+
+Decyzja właściciela: zmiana formatu przed wydaniem 0.7.0, tylko dla nowych indeksów. Powód: indeks `(category_id, id)` zajmował 60 MiB na 1 mln wierszy, w SQLite 16 MiB.
+Każda liczba brała 8 bajtów i znacznik, a klucz główny był we wpisie drugi raz.
+
+- **Liczby** (także daty i czas) zajmują 1–9 bajtów. Pierwszy bajt mówi, ile bajtów ma liczba, i zastępuje znacznik wartości, a kolejność bajtów nadal jest kolejnością liczb.
+- **Klucz wiersza** we wpisie ma tylko te kolumny klucza głównego, których indeks jeszcze nie zawiera. Odczyt składa go z części (`codec::index_target`).
+- **Zgodność**: flaga `128` przy indeksie w katalogu. Stare indeksy czytamy i zmieniamy po staremu, nowe i przebudowane są krótkie; w jednej tabeli mogą być oba rodzaje.
+- **Planer**: liczba wpisów całego indeksu bez warunku to liczba wierszy tabeli (wcześniej osobny szacunek z drzewa, który bywał za duży).
+- **Testy**: kolejność i odczyt liczb brzegowych, każdy typ jako klucz główny w kilku układach indeksu, pliki `format21_indexes.jdt` (zapisany kodem sprzed zmiany) i `format22.jdt` z tymi
+  samymi danymi i zmianami, losowe indeksy wielokolumnowe w `differential.rs`, więcej rodzajów indeksów w `corruption.rs`.
+
+Pomiary: [`benchmarks.md`](benchmarks.md), „19k”.

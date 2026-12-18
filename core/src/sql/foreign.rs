@@ -61,13 +61,13 @@ fn parent_row<P: PageRead>(p: P, parent: &Table, f: &ForeignKey, key: &[Value]) 
     let mut k = Vec::with_capacity(16);
     for (i, (v, _)) in order.iter().filter_map(|c| key.iter().zip(&target).find(|(_, t)| *t == c)).enumerate() {
         match index {
-            Some(ix) => push_part(&mut k, v, ix.opt(i)),
+            Some(ix) => push_part(&mut k, v, ix, i),
             None => push_key(&mut k, v),
         }
     }
     let Some(value) = BTree::new(p, root).get(&k)? else { return Ok(None) };
     Ok(Some(match index {
-        Some(ix) => index_target(parent, ix, &k, &value)?.to_vec(),
+        Some(ix) => index_target(parent, ix, &k, &value)?.as_slice().to_vec(),
         None => k,
     }))
 }

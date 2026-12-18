@@ -7,7 +7,7 @@ use std::ops::Bound as Range;
 use super::arrayfn::ArrayFn;
 use super::ast::BinOp;
 use super::catalog::{Index, KeyOpt, Part, Table};
-use super::codec::{index_target, push_key, push_part};
+use super::codec::{VALUES, index_target, push_key, push_part};
 use super::expr::{Bound, Subqueries, eval};
 use super::gin::{self, Ops, Plan};
 use super::hnsw;
@@ -127,16 +127,10 @@ impl Limits {
         Ok(Some(out))
     }
 
-    /// Zakres kluczy zaczynających się od `prefix`, zawężony granicami. `push` dopisuje wartość
-    /// do klucza. `None` = pusty.
-    fn range(&self, prefix: &[u8], push: fn(&mut Vec<u8>, &Value)) -> Option<(Vec<u8>, Range<Vec<u8>>)> {
-        let with = |v: &Value| {
-            let mut k = prefix.to_vec();
-            push(&mut k, v);
-            k
-        };
+    /// Zakres kluczy `from..to` zawężony granicami. `with` daje klucz dla wartości. `None` = pusty.
+    fn range(&self, from: Vec<u8>, to: Range<Vec<u8>>, with: impl Fn(&Value) -> Vec<u8>) -> Option<(Vec<u8>, Range<Vec<u8>>)> {
         let start = match &self.lower {
-            None => prefix.to_vec(),
+            None => from,
             Some((true, v)) => with(v),
             Some((false, v)) => match prefix_end(&with(v)) {
                 Range::Excluded(next) => next,
@@ -144,7 +138,7 @@ impl Limits {
             },
         };
         let end = match &self.upper {
-            None => prefix_end(prefix),
+            None => to,
             Some((false, v)) => Range::Excluded(with(v)),
             Some((true, v)) => prefix_end(&with(v)),
         };
@@ -209,7 +203,7 @@ fn candidates(table: &Table, parts: &[&Bound], ranges: bool, cx: Subqueries) -> 
                 .flat_map(|p: &Vec<u8>| {
                     options.iter().filter(|v| !v.is_null()).map(move |v| {
                         let mut k = p.clone();
-                        push_part(&mut k, v, ix.opt(n));
+                        push_part(&mut k, v, ix, n);
                         k
                     })
                 })
@@ -221,28 +215,34 @@ fn candidates(table: &Table, parts: &[&Bound], ranges: bool, cx: Subqueries) -> 
         prefixes.sort_unstable();
         prefixes.dedup();
         let exact = ix.unique && fixed == ix.parts.len();
-        let range = |mut p: Vec<u8>| match &limits {
+        let range = |p: Vec<u8>| match &limits {
             _ if exact => Some((p, Range::Unbounded)),
             None => {
                 let end = prefix_end(&p);
                 Some((p, end))
             }
-            Some(l) if ix.opt(fixed).desc => {
-                // część DESC: znacznik wartości odwrócony, granice zamienione i odwrócone
-                p.push(!1);
-                let flipped = Limits { equal: l.equal.clone(), lower: l.upper.clone(), upper: l.lower.clone() };
-                let push = |out: &mut Vec<u8>, v: &Value| {
-                    let start = out.len();
-                    push_key(out, v);
-                    for b in &mut out[start..] {
-                        *b = !*b;
-                    }
-                };
-                flipped.range(&p, push)
-            }
             Some(l) => {
-                p.push(1); // tylko wartości: wpisy NULL zaczynają się od 2
-                l.range(&p, push_key)
+                let desc = ix.opt(fixed).desc;
+                let and = |b: u8| [&p[..], &[b]].concat();
+                // tylko wartości, bez wpisów NULL
+                let (from, to) = if ix.compact {
+                    (and(VALUES.0), Range::Excluded(and(VALUES.1)))
+                } else {
+                    let values = and(if desc { !1 } else { 1 });
+                    let end = prefix_end(&values);
+                    (values, end)
+                };
+                let with = |v: &Value| {
+                    let mut k = p.clone();
+                    push_part(&mut k, v, ix, fixed);
+                    k
+                };
+                if desc {
+                    // część DESC: bajty są odwrócone, więc granice zamieniają się miejscami
+                    let flipped = Limits { equal: None, lower: l.upper.clone(), upper: l.lower.clone() };
+                    return flipped.range(from, to, with);
+                }
+                l.range(from, to, with)
             }
         };
         let ranges = prefixes.into_iter().filter_map(range).collect();
@@ -682,6 +682,10 @@ pub fn estimate(table: &Table, access: &Access, memo: &Estimates, source: &mut i
         Access::Gin { index, plan } => gin::estimate(plan, table.indexes[*index].root, source),
         Access::Hnsw { settings, .. } => Ok(f64::from(settings.ef_search)),
         Access::Index { index, ranges, .. } => {
+            // cały indeks bez warunku: tyle wpisów, ile wierszy w tabeli
+            if matches!(&ranges[..], [(from, Range::Unbounded)] if from.is_empty()) && table.indexes[*index].predicate.is_none() {
+                return memo.get(table.tree(), &[], None, source);
+            }
             // długa lista IN: wystarczy próbka
             let step = ranges.len().div_ceil(8).max(1);
             let root = table.indexes[*index].root;
@@ -755,7 +759,11 @@ fn primary_by_columns(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result
         }
         // Pierwsza kolumna bez `=` może jeszcze zawęzić zakres; dalsze już nie.
         return choice(
-            match limits.range(&prefix, push_key) {
+            match limits.range(prefix.clone(), prefix_end(&prefix), |v| {
+                let mut k = prefix.clone();
+                push_key(&mut k, v);
+                k
+            }) {
                 Some((start, end)) => Access::Range(Range::Included(start), end),
                 None => Access::Points(Vec::new()),
             },
@@ -782,34 +790,6 @@ pub fn lookup_path<'t>(t: &'t Table, columns: &[usize]) -> Option<(&'t str, bool
         return Some((&t.pk_name, false));
     }
     unique.map(|ix| (&ix.name[..], true)).or_else(|| any().map(|ix| (&ix.name[..], false)))
-}
-
-/// Krótki klucz wiersza trzymany na stosie (do 64 B: BIGINT, UUID, klucze złożone), żeby odczyt
-/// przez indeks nie alokował bufora przy każdym trafieniu.
-enum SmallKey {
-    Inline([u8; 64], u8),
-    Heap(Vec<u8>),
-}
-
-impl SmallKey {
-    #[inline]
-    fn from_slice(s: &[u8]) -> Self {
-        if s.len() <= 64 {
-            let mut buf = [0u8; 64];
-            buf[..s.len()].copy_from_slice(s);
-            SmallKey::Inline(buf, s.len() as u8)
-        } else {
-            SmallKey::Heap(s.to_vec())
-        }
-    }
-
-    #[inline]
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            SmallKey::Inline(b, n) => &b[..*n as usize],
-            SmallKey::Heap(v) => v,
-        }
-    }
 }
 
 /// Pozycja odczytu tabeli. Nie trzyma źródła stron – dostaje je przy każdym kroku, więc kilka
@@ -908,7 +888,7 @@ impl Cursor {
                 let key = loop {
                     if let Some(s) = current {
                         if let Some(target) = s
-                            .next_entry(source, |k, v| Ok(SmallKey::from_slice(index_target(table, ix, k, v)?)))
+                            .next_entry(source, |k, v| index_target(table, ix, k, v))
                             .transpose()?
                         {
                             break target;
@@ -920,7 +900,7 @@ impl Cursor {
                         *current = Some(scan(Root::Fixed(ix.root), Range::Included(start), end, *reverse));
                     // cały klucz UNIQUE: najwyżej jeden wpis, więc zwykły odczyt zamiast iteratora
                     } else if let Some(target) = BTree::new(&mut *source, Root::Fixed(ix.root))
-                        .get_with(&start, |v| Ok(SmallKey::from_slice(index_target(table, ix, &start, v)?)))?
+                        .get_with(&start, |v| index_target(table, ix, &start, v))?
                     {
                         break target;
                     }

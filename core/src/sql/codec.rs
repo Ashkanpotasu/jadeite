@@ -33,6 +33,17 @@
 //! **Indeks** to osobne drzewo. Klucz: na kolumnę `01` + zakodowana wartość albo `02` dla NULL.
 //! W indeksie unikalnym bez NULL-i wartością wpisu jest klucz wiersza; w pozostałych klucz
 //! wiersza jest dopisany na końcu klucza, a wartość jest pusta.
+//!
+//! **Krótki zapis indeksu** (format 22, `Index::compact`; nowe indeksy B+drzewa mają go zawsze, starsze zostają przy
+//! zapisie powyżej):
+//! * NULL przed wartościami to `00`, po wartościach `FF`,
+//! * liczba całkowita, data lub czas ([`push_int`]): pierwszy bajt mówi, ile bajtów zajmuje liczba, więc zastępuje też
+//!   znacznik: `01`–`08` ujemna w 8–1 bajtach, `09`–`F6` liczba 0–237 wprost, `F7`–`FE` większa w 1–8 bajtach,
+//! * inna wartość: `01` + zapis jak w kluczu głównym,
+//! * z klucza wiersza zostają tylko kolumny, których nie ma wśród części indeksu (bez znacznika, liczby jak wyżej);
+//!   resztę odczyt bierze z klucza indeksu ([`index_target`]).
+//!
+//! Wpis z INCLUDE ma długość klucza wiersza 0, gdy ten klucz jest już na końcu klucza wpisu.
 
 use std::borrow::Cow;
 
@@ -148,13 +159,50 @@ pub fn push_nullable(out: &mut Vec<u8>, v: &Value) {
     }
 }
 
-/// Dopisuje część klucza indeksu z jej kierunkiem i kolejnością NULL-i. NULL przed wartościami: znacznik 0,
+/// Czy wartości tego typu są zapisywane jak liczby całkowite ([`integer`])?
+fn is_integer(t: DataType) -> bool {
+    use DataType::*;
+    matches!(t, SmallInt | Integer | BigInt | Date | Time(_) | Timestamp(_) | Timestamptz(_))
+}
+
+/// Największa liczba zapisana w samym pierwszym bajcie.
+const ONE_BYTE: u64 = 0xF6 - 9;
+
+/// Liczba w krótkim zapisie: 1–9 bajtów, kolejność bajtów = kolejność liczb, żaden zapis nie jest początkiem innego.
+fn push_int(out: &mut Vec<u8>, n: i64) {
+    let bytes = (n as u64).to_be_bytes();
+    // ile bajtów trzeba na tę liczbę bez zer (ujemna: bez jedynek) na początku; najmniej jeden
+    let len = 8 - ((if n < 0 { !n } else { n }) as u64 | 1).leading_zeros() as usize / 8;
+    match n {
+        ..0 => out.push(9 - len as u8),
+        _ if n as u64 <= ONE_BYTE => return out.push(9 + n as u8),
+        _ => out.push(0xF6 + len as u8),
+    }
+    out.extend(&bytes[8 - len..]);
+}
+
+/// Część klucza indeksu o największej i najmniejszej możliwej wartości: wszystkie wartości (bez NULL-i) leżą w krótkim
+/// zapisie od bajtu `VALUES.0` włącznie do `VALUES.1` wyłącznie, także po odwróceniu bajtów dla DESC.
+pub const VALUES: (u8, u8) = (1, 0xFF);
+
+/// Dopisuje `i`-tą część klucza indeksu z jej kierunkiem i kolejnością NULL-i. NULL przed wartościami: znacznik 0,
 /// po wartościach: 2 (wartość: 1). DESC odwraca bajty części, więc odwraca się też kolejność znaczników –
 /// znacznik NULL dobieramy tak, żeby po odwróceniu NULL-e były po właściwej stronie.
-pub fn push_part(out: &mut Vec<u8>, v: &Value, opt: KeyOpt) {
+pub fn push_part(out: &mut Vec<u8>, v: &Value, ix: &Index, i: usize) {
+    push_option(out, v, ix.opt(i), ix.compact);
+}
+
+fn push_option(out: &mut Vec<u8>, v: &Value, opt: KeyOpt, compact: bool) {
     let start = out.len();
     match v {
-        Value::Null => out.push(if opt.nulls_first != opt.desc { 0 } else { 2 }),
+        Value::Null if opt.nulls_first != opt.desc => out.push(0),
+        Value::Null => out.push(if compact { 0xFF } else { 2 }),
+        Value::SmallInt(_) | Value::Integer(_) | Value::BigInt(_) | Value::Date(_) | Value::Time(_) | Value::Timestamp(_)
+        | Value::Timestamptz(_)
+            if compact =>
+        {
+            push_int(out, integer(v));
+        }
         v => {
             out.push(1);
             push_key(out, v);
@@ -211,9 +259,9 @@ impl IntoIterator for Entries {
 /// Wszystkie wpisy indeksu dla wiersza: jeden (B+drzewo), żaden (wiersz poza indeksem częściowym, w GIN – wartość bez
 /// termów) albo po jednym na term (GIN, [`super::gin`]). HNSW: jeden wpis (klucz wiersza, wektor w postaci indeksu),
 /// żaden dla NULL i wektora zerowego w `*_cosine_ops` ([`super::hnsw`]).
-pub fn index_entries(ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Entries> {
+pub fn index_entries(t: &Table, ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Entries> {
     if ix.is_btree() {
-        return Ok(Entries { one: index_entry(ix, row, row_key)?, many: Vec::new() });
+        return Ok(Entries { one: index_entry(t, ix, row, row_key)?, many: Vec::new() });
     }
     if let Some(p) = &ix.predicate
         && !p.holds(row)?
@@ -235,7 +283,7 @@ pub fn index_entries(ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Entrie
 
 /// Wpis indeksu dla wiersza: (klucz, wartość). `None`, gdy wiersz nie spełnia warunku indeksu
 /// częściowego. Błąd = wyrażenie indeksu nie dało się policzyć dla tego wiersza.
-pub fn index_entry(ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+pub fn index_entry(t: &Table, ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
     if let Some(p) = &ix.predicate
         && !p.holds(row)?
     {
@@ -246,22 +294,27 @@ pub fn index_entry(ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Option<(
     if ix.columns.is_empty() {
         for (i, v) in part_values(ix, row)?.iter().enumerate() {
             nulls |= v.is_null();
-            push_part(&mut key, v, ix.opt(i));
+            push_part(&mut key, v, ix, i);
         }
     } else {
         // zwykły indeks bez kopii wartości
         for (i, &c) in ix.columns.iter().enumerate() {
             nulls |= row[c].is_null();
-            push_part(&mut key, &row[c], ix.opt(i));
+            push_part(&mut key, &row[c], ix, i);
         }
     }
+    let in_key = !ix.unique || nulls;
+    let short = if ix.compact { Some(short_row_key(t, ix, row, row_key)?) } else { None };
+    let row_key = short.as_deref().unwrap_or(row_key);
     // INCLUDE: kolumny przechowywane we wpisie (nie w kluczu); klucz wiersza z przedrostkiem długości
     let value = if ix.include.is_empty() {
         Vec::new()
     } else {
         let mut v = Vec::new();
-        put_varint(&mut v, row_key.len() as u64);
-        v.extend(row_key);
+        // w krótkim zapisie klucz wiersza jest raz: tu albo na końcu klucza
+        let here = if ix.compact && in_key { &[][..] } else { row_key };
+        put_varint(&mut v, here.len() as u64);
+        v.extend(here);
         for &c in &ix.include {
             match &row[c] {
                 Value::Null => v.push(0),
@@ -273,15 +326,136 @@ pub fn index_entry(ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Option<(
         }
         v
     };
-    if ix.unique && !nulls {
+    if !in_key {
         return Ok(Some((key, if ix.include.is_empty() { row_key.to_vec() } else { value })));
     }
     key.extend(row_key);
     Ok(Some((key, value)))
 }
 
-/// Klucz wiersza, na który wskazuje wpis indeksu (wycinek z `key` lub `value`, bez alokacji).
-pub fn index_target<'a>(t: &Table, ix: &Index, key: &'a [u8], value: &'a [u8]) -> Result<&'a [u8]> {
+/// Numer części indeksu, która jest kolumną `c`.
+fn part_of(ix: &Index, c: usize) -> Option<usize> {
+    ix.parts.iter().position(|p| matches!(p, Part::Column(x) if *x == c))
+}
+
+/// Klucz wiersza bez kolumn, które indeks już ma (krótki zapis).
+fn short_row_key(t: &Table, ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(16);
+    if t.primary_key.is_empty() {
+        push_int(&mut out, u64::from_be_bytes(Reader(row_key).array()?) as i64); // ukryty numer wiersza
+    }
+    for &c in t.primary_key.iter().filter(|&&c| part_of(ix, c).is_none()) {
+        match &row[c] {
+            v if is_integer(t.columns[c].ty) => push_int(&mut out, integer(v)),
+            v => push_key(&mut out, v),
+        }
+    }
+    Ok(out)
+}
+
+/// Krótki klucz wiersza trzymany na stosie (do 64 B: BIGINT, UUID, klucze złożone), żeby odczyt
+/// przez indeks nie alokował bufora przy każdym trafieniu.
+pub enum SmallKey {
+    Inline([u8; 64], u8),
+    Heap(Vec<u8>),
+}
+
+impl SmallKey {
+    #[inline]
+    fn new() -> Self {
+        SmallKey::Inline([0; 64], 0)
+    }
+
+    #[inline]
+    fn extend(&mut self, s: &[u8]) {
+        match self {
+            SmallKey::Inline(buf, n) => {
+                let end = *n as usize + s.len();
+                if let Some(free) = buf.get_mut(*n as usize..end) {
+                    free.copy_from_slice(s);
+                    *n = end as u8;
+                } else {
+                    *self = SmallKey::Heap([&buf[..*n as usize], s].concat());
+                }
+            }
+            SmallKey::Heap(v) => v.extend(s),
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            SmallKey::Inline(b, n) => &b[..*n as usize],
+            SmallKey::Heap(v) => v,
+        }
+    }
+}
+
+/// Klucz wiersza, na który wskazuje wpis indeksu.
+pub fn index_target(t: &Table, ix: &Index, key: &[u8], value: &[u8]) -> Result<SmallKey> {
+    let mut out = SmallKey::new();
+    if ix.compact {
+        compact_target(t, ix, key, value, &mut out)?;
+    } else {
+        out.extend(full_target(t, ix, key, value)?);
+    }
+    Ok(out)
+}
+
+/// Składa klucz wiersza z części indeksu i krótkiego klucza wiersza.
+fn compact_target(t: &Table, ix: &Index, key: &[u8], value: &[u8], out: &mut SmallKey) -> Result<()> {
+    let mut v = Reader(value);
+    let mut tail = match ix.include.is_empty() {
+        true => v,
+        false => {
+            let len = v.len()?;
+            Reader(v.bytes(len)?)
+        }
+    };
+    let all_in_parts = !t.primary_key.is_empty() && t.primary_key.iter().all(|&c| part_of(ix, c).is_some());
+    if tail.0.is_empty() && !all_in_parts {
+        tail = Reader(key);
+        for i in 0..ix.parts.len() {
+            tail.skip_part(ix.part_type(t, i), ix.opt(i).desc)?;
+        }
+    }
+    if t.primary_key.is_empty() {
+        out.extend(&tail.int(0)?.to_be_bytes());
+    }
+    for &c in &t.primary_key {
+        let ty = t.columns[c].ty;
+        let Some(i) = part_of(ix, c) else {
+            match is_integer(ty) {
+                true => out.extend(&(tail.int(0)? as u64 ^ SIGN).to_be_bytes()),
+                false => out.extend(tail.span(|r| r.skip_key(ty))?),
+            }
+            continue;
+        };
+        let mut r = Reader(key);
+        for before in 0..i {
+            r.skip_part(ix.part_type(t, before), ix.opt(before).desc)?;
+        }
+        let desc = ix.opt(i).desc;
+        if is_integer(ty) {
+            out.extend(&(r.int(if desc { 0xFF } else { 0 })? as u64 ^ SIGN).to_be_bytes());
+            continue;
+        }
+        // znacznik wartości (kolumna klucza głównego nigdy nie jest NULL) i zapis taki sam jak w kluczu wiersza
+        let part = r.span(|r| r.skip_part(ty, desc))?;
+        let (&mark, bytes) = part.split_first().ok_or_else(corrupt)?;
+        if mark != if desc { !1 } else { 1 } {
+            return Err(corrupt());
+        }
+        match desc {
+            true => out.extend(&bytes.iter().map(|b| !b).collect::<Vec<_>>()),
+            false => out.extend(bytes),
+        }
+    }
+    if all_in_parts { Ok(()) } else { tail.finish() }
+}
+
+/// Klucz wiersza z wpisu w zapisie sprzed formatu 22 (wycinek z `key` lub `value`).
+fn full_target<'a>(t: &Table, ix: &Index, key: &'a [u8], value: &'a [u8]) -> Result<&'a [u8]> {
     if !ix.include.is_empty() {
         // wpis INCLUDE: [długość klucza wiersza][klucz wiersza][kolumny INCLUDE]
         let mut v = Reader(value);
@@ -310,7 +484,7 @@ pub fn index_target<'a>(t: &Table, ix: &Index, key: &'a [u8], value: &'a [u8]) -
             r.bytes(used)?;
         } else {
             match r.u8()? {
-                1 => drop(r.key_value(ty)?),
+                1 => r.skip_key(ty)?,
                 0 | 2 => {}
                 _ => return Err(corrupt()),
             }
@@ -582,6 +756,53 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Liczba w krótkim zapisie ([`push_int`]); `flip` = `FF` dla części DESC.
+    fn int(&mut self, flip: u8) -> Result<i64> {
+        let head = self.u8()? ^ flip;
+        let (len, sign) = match head {
+            0 | 0xFF => return Err(corrupt()), // NULL
+            1..=8 => (9 - head, u64::MAX),
+            9..=0xF6 => return Ok(i64::from(head - 9)),
+            _ => (head - 0xF6, 0),
+        };
+        Ok(self.bytes(len.into())?.iter().fold(sign, |n, b| n << 8 | u64::from(b ^ flip)) as i64)
+    }
+
+    /// Bajty przeczytane przez `f`.
+    fn span(&mut self, f: impl FnOnce(&mut Reader<'a>) -> Result<()>) -> Result<&'a [u8]> {
+        let all = self.0;
+        f(self)?;
+        Ok(&all[..all.len() - self.0.len()])
+    }
+
+    /// Pomija część klucza indeksu w krótkim zapisie.
+    fn skip_part(&mut self, t: DataType, desc: bool) -> Result<()> {
+        let head = *self.0.first().ok_or_else(corrupt)?;
+        if matches!(head, 0 | 0xFF) {
+            return self.u8().map(drop);
+        }
+        if is_integer(t) {
+            return self.int(if desc { 0xFF } else { 0 }).map(drop);
+        }
+        if !desc {
+            return if self.u8()? == 1 { self.skip_key(t) } else { Err(corrupt()) };
+        }
+        // czytamy z kopii z odwróconymi bajtami i przesuwamy się o tyle samo
+        let copy: Vec<u8> = self.0.iter().map(|b| !b).collect();
+        let mut r = Reader(&copy);
+        let used = r.span(|r| r.skip_part(t, false))?.len();
+        self.bytes(used).map(drop)
+    }
+
+    /// Pomija wartość w kluczu ([`push_key`]) bez kopiowania tekstów.
+    fn skip_key(&mut self, t: DataType) -> Result<()> {
+        match t {
+            DataType::Text | DataType::Varchar(_) | DataType::Char(_) => self.until_zero().map(drop),
+            t if is_integer(t) => self.bytes(8).map(drop),
+            t => self.key_value(t).map(drop),
+        }
+    }
+
     /// Pomija klucz `NUMERIC` (patrz `Numeric::push_key`).
     fn skip_numeric(&mut self) -> Result<()> {
         let end = match self.u8()? {
@@ -753,7 +974,7 @@ mod tests {
                 .iter()
                 .map(|v| {
                     let mut k = Vec::new();
-                    push_part(&mut k, v, opt);
+                    push_option(&mut k, v, opt, false);
                     (k, if v.is_null() { None } else { Some(v) })
                 })
                 .collect();
@@ -770,6 +991,112 @@ mod tests {
             });
             let got: Vec<Option<&Value>> = keyed.iter().map(|(_, v)| *v).collect();
             assert_eq!(got, expected, "{opt:?}");
+        }
+    }
+
+    /// Liczby brzegowe każdej długości zapisu.
+    fn edge_integers() -> Vec<i64> {
+        let mut out = vec![0, 1, 236, 237, 238, 239, -1, -2, i64::MAX, i64::MIN, i64::MAX - 1, i64::MIN + 1];
+        for shift in 1..63 {
+            for d in -1..=1 {
+                out.extend([(1 << shift) + d, -(1i64 << shift) + d]);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Krótki zapis liczb: kolejność bajtów = kolejność liczb (w obie strony), odczyt oddaje liczbę i zna jej koniec.
+    #[test]
+    fn short_integers_sort_and_roundtrip() {
+        let encode = |n: i64| {
+            let mut k = Vec::new();
+            push_int(&mut k, n);
+            k
+        };
+        for (n, len) in [(0, 1), (237, 1), (238, 2), (255, 2), (256, 3), (-1, 2), (-256, 2), (-257, 3), (i64::MAX, 9), (i64::MIN, 9)] {
+            assert_eq!(encode(n).len(), len, "{n}");
+        }
+        let all = edge_integers();
+        for pair in all.windows(2) {
+            let (a, b) = (encode(pair[0]), encode(pair[1]));
+            assert!(a < b && !b.starts_with(&a), "{pair:?}");
+            let flip = |k: &[u8]| k.iter().map(|b| !b).collect::<Vec<_>>();
+            assert!(flip(&a) > flip(&b), "{pair:?}");
+        }
+        for n in all {
+            let mut k = encode(n);
+            assert!((VALUES.0..VALUES.1).contains(&k[0]) && (VALUES.0..VALUES.1).contains(&!k[0]), "{n}");
+            k.push(77);
+            for flip in [0, 0xFF] {
+                let bytes: Vec<u8> = k.iter().map(|b| b ^ flip).collect();
+                let mut r = Reader(&bytes);
+                assert_eq!((r.int(flip).unwrap(), r.0), (n, &[77 ^ flip][..]));
+                assert!(Reader(&bytes[..bytes.len() - 2]).int(flip).is_err(), "{n}");
+            }
+        }
+    }
+
+    /// Krótki zapis części: kierunek i NULL-e jak zadeklarowane; NULL-e poza zakresem wartości ([`VALUES`]).
+    #[test]
+    fn short_part_keys_sort_as_declared() {
+        let numbers: Vec<Value> = edge_integers().into_iter().map(Value::BigInt).collect();
+        let texts = ["", "a", "ab", "b", "ą"].map(Value::from).to_vec();
+        for vals in [numbers, texts] {
+            for (desc, nulls_first) in [(false, false), (false, true), (true, false), (true, true)] {
+                let key = |v: &Value| {
+                    let mut k = Vec::new();
+                    push_option(&mut k, v, KeyOpt { desc, nulls_first }, true);
+                    k
+                };
+                let mut keys: Vec<_> = vals.iter().map(key).collect();
+                if desc {
+                    keys.reverse();
+                }
+                assert!(keys.iter().all(|k| (VALUES.0..VALUES.1).contains(&k[0])));
+                let null = key(&Value::Null);
+                keys.insert(if nulls_first { 0 } else { keys.len() }, null);
+                assert!(keys.is_sorted_by(|a, b| a < b), "desc {desc}, nulls first {nulls_first}");
+            }
+        }
+    }
+
+    /// Wpis w krótkim zapisie wskazuje swój wiersz, a uszkodzony nigdy nie wywołuje paniki.
+    #[test]
+    fn short_entries_find_their_row_and_never_panic() {
+        use DataType::*;
+        let t = table(&[Integer, Text, BigInt, Numeric(None), Date], vec![1, 2, 3]);
+        let row = vec![Value::Integer(500), "ab".into(), Value::BigInt(-70_000), Value::Numeric("-1.50".parse().unwrap()), Value::Null];
+        let key = row_key(&t, &row);
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        for parts in [vec![0], vec![4, 0], vec![2, 0], vec![3, 2, 1], vec![1, 4], vec![0, 3]] {
+            for flags in 0..16 {
+                let opt = |i: usize| KeyOpt { desc: flags >> i & 1 == 1, nulls_first: i == 1 };
+                let mut ix = Index::plain("i".into(), flags & 4 != 0, false, parts.clone()).with_options((0..parts.len()).map(opt).collect());
+                if flags & 8 != 0 {
+                    ix.include = vec![0, 4];
+                }
+                let (k, v) = index_entry(&t, &ix, &row, &key).unwrap().unwrap();
+                assert_eq!(index_target(&t, &ix, &k, &v).unwrap().as_slice(), key, "{parts:?} {flags}");
+                for _ in 0..2000 {
+                    let (mut k, mut v) = (k.clone(), v.clone());
+                    for b in [&mut k, &mut v] {
+                        if !b.is_empty() {
+                            let i = rnd(b.len());
+                            b[i] = rnd(256) as u8;
+                            b.truncate(rnd(b.len() * 4));
+                        }
+                    }
+                    let _ = index_target(&t, &ix, &k, &v);
+                }
+            }
         }
     }
 

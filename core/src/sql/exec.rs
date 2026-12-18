@@ -746,8 +746,8 @@ pub(super) fn checked_key(t: &Table, row: &[Value]) -> Result<Vec<u8>> {
     Ok(key)
 }
 
-pub(super) fn checked_entries(ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<Entries> {
-    let entries = index_entries(ix, row, key)?;
+pub(super) fn checked_entries(t: &Table, ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<Entries> {
+    let entries = index_entries(t, ix, row, key)?;
     if let Some((k, _)) = entries.iter().find(|(k, _)| k.len() > MAX_KEY_SIZE) {
         let msg = format!("index row size {} exceeds maximum {MAX_KEY_SIZE} for index \"{}\"", k.len(), ix.name);
         return Err(sql_err("54000", msg));
@@ -770,12 +770,12 @@ pub(super) fn index_key_text(t: &Table, ix: &catalog::Index, row: &[Value]) -> S
 
 pub(super) fn add_index_entry(w: &mut WriteView, t: &Table, ix: &catalog::Index, key: &[u8], row: &[Value]) -> Result<()> {
     if ix.hnsw.is_some() {
-        for (k, v) in index_entries(ix, row, key)? {
+        for (k, v) in index_entries(t, ix, row, key)? {
             super::hnsw::insert(&mut *w, ix, &k, &v)?;
         }
         return Ok(());
     }
-    for (k, v) in checked_entries(ix, row, key)? {
+    for (k, v) in checked_entries(t, ix, row, key)? {
         // wpis kończy się kluczem wiersza, więc powtórzyć się może tylko klucz indeksu UNIQUE
         if !BTree::new(&mut *w, Root::Fixed(ix.root)).insert_new(&k, &v)? {
             let mut e = sql_err("23505", format!("duplicate key value violates unique constraint \"{}\"", ix.name));
@@ -786,14 +786,14 @@ pub(super) fn add_index_entry(w: &mut WriteView, t: &Table, ix: &catalog::Index,
     Ok(())
 }
 
-fn remove_index_entry(w: &mut WriteView, ix: &catalog::Index, key: &[u8], row: &[Value]) -> Result<()> {
+fn remove_index_entry(w: &mut WriteView, t: &Table, ix: &catalog::Index, key: &[u8], row: &[Value]) -> Result<()> {
     if ix.hnsw.is_some() {
-        if !index_entries(ix, row, key)?.is_empty() {
+        if !index_entries(t, ix, row, key)?.is_empty() {
             super::hnsw::delete(&mut *w, ix, key)?;
         }
         return Ok(());
     }
-    for (k, _) in index_entries(ix, row, key)? {
+    for (k, _) in index_entries(t, ix, row, key)? {
         if !BTree::new(&mut *w, Root::Fixed(ix.root)).delete(&k)? {
             return Err(Error::Corruption(format!("index \"{}\" has no entry for an existing row", ix.name)));
         }
@@ -1072,7 +1072,7 @@ fn find_conflict(
             }
             Arbiter::Index(i) => {
                 let ix = &t.indexes[i];
-                let Some((idx_key, _)) = index_entry(ix, row, key)? else { continue };
+                let Some((idx_key, _)) = index_entry(t, ix, row, key)? else { continue };
                 // klucz indeksu UNIQUE z jakimkolwiek NULL-em zawiera row_key i nigdy nie koliduje
                 let has_null = if ix.columns.is_empty() {
                     part_values(ix, row)?.iter().any(|v| v.is_null())
@@ -1087,7 +1087,7 @@ fn find_conflict(
                     return Err(sql_err("54000", msg));
                 }
                 if let Some(val) = BTree::new(&mut *r, Root::Fixed(ix.root)).get(&idx_key)? {
-                    let existing_key = index_target(t, ix, &idx_key, &val)?.to_vec();
+                    let existing_key = index_target(t, ix, &idx_key, &val)?.as_slice().to_vec();
                     let bytes = BTree::new(&mut *r, t.tree())
                         .get(&existing_key)?
                         .ok_or_else(|| Error::Corruption(format!("index \"{}\" points to a missing row", ix.name)))?;
@@ -1113,14 +1113,14 @@ fn update_one_row(
     rowlock::write(&t.name, key, if new_key != key { Mode::Update } else { Mode::NoKeyUpdate })?;
     if new_key != key {
         BTree::new(&mut *w, t.tree()).delete(key)?;
-        t.indexes.iter().try_for_each(|ix| remove_index_entry(w, ix, key, old))?;
+        t.indexes.iter().try_for_each(|ix| remove_index_entry(w, t, ix, key, old))?;
         insert_row(w, t, &new_key, new)?;
         return Ok(new_key);
     }
     BTree::new(&mut *w, t.tree()).insert(key, &encode_row(t, new))?;
     for ix in &t.indexes {
-        if index_entries(ix, old, key)? != index_entries(ix, new, key)? {
-            remove_index_entry(w, ix, key, old)?;
+        if index_entries(t, ix, old, key)? != index_entries(t, ix, new, key)? {
+            remove_index_entry(w, t, ix, key, old)?;
             add_index_entry(w, t, ix, key, new)?;
         }
     }
@@ -1406,7 +1406,7 @@ pub(super) fn delete_rows(
     for (key, row) in &rows {
         rowlock::write(&t.name, key, Mode::Update)?;
         BTree::new(&mut *w, t.tree()).delete(key)?;
-        t.indexes.iter().try_for_each(|ix| remove_index_entry(w, ix, key, row))?;
+        t.indexes.iter().try_for_each(|ix| remove_index_entry(w, t, ix, key, row))?;
         env.touch(t, key);
     }
     effects.removed(w, env, t, rows.iter().map(|(_, row)| (row.as_slice(), None)))
@@ -1441,19 +1441,19 @@ pub(super) fn update_rows(
         if new_key != *key {
             env.touch(t, &new_key);
             BTree::new(&mut *w, t.tree()).delete(key)?;
-            t.indexes.iter().try_for_each(|ix| remove_index_entry(w, ix, key, old))?;
+            t.indexes.iter().try_for_each(|ix| remove_index_entry(w, t, ix, key, old))?;
             moved.push((new_key, new));
             continue;
         }
         BTree::new(&mut *w, t.tree()).insert(key, &encode_row(t, new))?;
         let mut changed = Vec::new();
         for &i in &affected {
-            if index_entries(&t.indexes[i], old, key)? != index_entries(&t.indexes[i], new, key)? {
+            if index_entries(t, &t.indexes[i], old, key)? != index_entries(t, &t.indexes[i], new, key)? {
                 changed.push(i);
             }
         }
         if !changed.is_empty() {
-            changed.iter().try_for_each(|&i| remove_index_entry(w, &t.indexes[i], key, old))?;
+            changed.iter().try_for_each(|&i| remove_index_entry(w, t, &t.indexes[i], key, old))?;
             entries.push((key, new, changed));
         }
     }
@@ -2175,7 +2175,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                     affected[ti] = true;
                     let (ref key, ref old) = target_rows[ti];
                     BTree::new(&mut *w, t.tree()).delete(key)?;
-                    t.indexes.iter().try_for_each(|ix| remove_index_entry(w, ix, key, old))?;
+                    t.indexes.iter().try_for_each(|ix| remove_index_entry(w, &t, ix, key, old))?;
                     env.touch(&t, key);
                     if !returning.items.is_empty() {
                         let mut ret = Vec::with_capacity(ext + source_width + 1);
@@ -2320,7 +2320,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                 _ if env.is_touched(&t, key) => return Err(merge_twice()),
                 BoundMergeAction::Delete => {
                     BTree::new(&mut *w, t.tree()).delete(key)?;
-                    t.indexes.iter().try_for_each(|ix| remove_index_entry(w, ix, key, old))?;
+                    t.indexes.iter().try_for_each(|ix| remove_index_entry(w, &t, ix, key, old))?;
                     env.touch(&t, key);
                     if !returning.items.is_empty() {
                         let mut ret = Vec::with_capacity(ext + source_width + 1);

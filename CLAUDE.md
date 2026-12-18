@@ -19,7 +19,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19j (szybsze commity i wyszukiwanie). 0.6.0 jest w Maven Central od 18 grudnia 2026 (tag `v0.6.0` leży poza `main`).
+Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19k (krótkie klucze indeksów, format 22). 0.6.0 jest w Maven Central od 18 grudnia 2026 (tag `v0.6.0` leży poza `main`).
 Na `main` trwa praca nad 0.7.0 (wersje `0.7.0-SNAPSHOT` w Javie i `0.7.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0. Następny krok: bez decyzji („Do zrobienia”).
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -113,11 +113,11 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 ✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
 ✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie, ✅ 18t szybszy JOIN i GROUP BY, ✅ 18u szybszy UPDATE po kluczu, ✅ 18v szybsze odczyty z wielu wątków, ✅ 18w szybszy DELETE i duże transakcje, ✅ 18x przegląd przed wydaniem, ✅ 18y kilka zmian tego samego wiersza w `WITH`.
 
-Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4, ✅ 19f blokady wierszy (`FOR UPDATE` w JDBC, wariant B z `docs/row-locks.md`), ✅ 19g `SET synchronous_commit`, krotka równa podzapytaniu, `prepareCall` dla zwykłego SQL, ✅ 19h Java 17 i 21 (JNI), ✅ 19i Spring Boot 2.7 (Hibernate 5.6, Flyway 8.5 i 9, Liquibase 4.9), ✅ 19j szybsze commity, wyszukiwanie klucza i planowanie JOIN-ów.
+Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4, ✅ 19f blokady wierszy (`FOR UPDATE` w JDBC, wariant B z `docs/row-locks.md`), ✅ 19g `SET synchronous_commit`, krotka równa podzapytaniu, `prepareCall` dla zwykłego SQL, ✅ 19h Java 17 i 21 (JNI), ✅ 19i Spring Boot 2.7 (Hibernate 5.6, Flyway 8.5 i 9, Liquibase 4.9), ✅ 19j szybsze commity, wyszukiwanie klucza i planowanie JOIN-ów, ✅ 19k krótkie klucze w nowych indeksach (format 22).
 
 Do zrobienia: plan 0.7.0 jest zrobiony; właściciel decyduje, czy wydać 0.7.0, czy dodać coś z listy niżej.
 
-Pomysły bez kolejności: wobec SQLite najsłabsze są zapis masowy z indeksami (1,3×), UPDATE, DELETE i zakres 20 wierszy z JOIN-em (po 1,2×); mniejsze indeksy (krótsze klucze, zmiana formatu – czeka na decyzję właściciela): `(category_id, id)` zajmuje 60 MiB, w SQLite 16; dodatkowe sondy zgodności CI dla regex
+Pomysły bez kolejności: wobec SQLite najsłabsze są zapis masowy z indeksami, UPDATE i zakres 20 wierszy z JOIN-em (po 1,2×); dodatkowe sondy zgodności CI dla regex
 (dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
 `***:a\.b` vs `***=a\.b`, `(?#komentarz)`, `a{1`/`a{`/`a{2}`, `SIMILAR TO` (`%`, `_`, klasy, grupy, `{n}`, eskap),
 `substring FOR` (z/bez markerów, zły escape), `regexp_instr` occurrence 2/3, split/count z `g`, replacement `\0`/`\1\2`.
@@ -216,7 +216,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–21 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS, 21 z typem `jsonpath` – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture`/`write_format20_fixture`/`write_format21_fixture` z `#[ignore]`) |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–22 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS, 21 z typem `jsonpath`, `format21_indexes` i 22 z tymi samymi indeksami w starym i krótkim zapisie – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture`/`write_format20_fixture`/`write_format21_fixture`/`write_format22_fixture` z `#[ignore]`) |
 | `tests/differential.rs`, `tests/corruption.rs` | Testy losowe bez wzorca z zewnątrz (audyt, grudzień 2026): te same zapytania na tabeli z indeksami i bez nich (każdy sposób dostępu musi dać to co pełny skan; też po zmianach danych i z pamięci planów), zapis przez widoki z `CHECK OPTION` wobec modelu reguł PostgreSQL; strony uszkodzone z poprawną sumą kontrolną – nigdy panika, przepełnienie stosu ani pętla. Rundy i ziarno: `JADEITE_DIFF_ROUNDS`/`JADEITE_DIFF_SEED`, `JADEITE_CORRUPT_ROUNDS`/`JADEITE_CORRUPT_SEED` (dłuższe przebiegi przy zmianach planera lub formatu) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami); linia `-- timezone: ...` w `.sql` ustawia strefę sesji |
 | `tests/row_locks.rs` | Blokady wierszy z wielu wątków: osłona, `SKIP LOCKED`/`NOWAIT`, savepointy, 40P01, klucze obce i DDL, „cała baza”, przelewy bez zgubionych zmian |
@@ -309,7 +309,7 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 21; wersje 3–20 otwierają się bez konwersji)
+### Format pliku (wersja formatu 22; wersje 3–21 otwierają się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5, HnswMeta=7, HnswNodes=8`). Liczby w little-endian.
@@ -415,6 +415,12 @@ NULL-e były po właściwej stronie). Wpis indeksu z INCLUDE ma wartość `[dłu
 `[1][wartość jak w wierszu]`; klucz wpisu bez zmian (nieunikalny albo z NULL-em ma klucz wiersza także na końcu). Numer 20 przy CREATE INDEX.
 Wersja 21 dodała typ `jsonpath` (kod 28 w katalogu, bez parametru): w wierszu `[długość varint][kanoniczny tekst ścieżki]`; nie ma równości ani
 kolejności, więc nie może być kluczem ani częścią indeksu. Numer 21 przy CREATE/ALTER, jak przy wersji 9.
+Wersja 22 dodała krótki zapis kluczy w indeksach B+drzewa: flaga `128` w opisie indeksu (GIN i HNSW nigdy jej nie mają → `Corruption`). Bez flagi obowiązuje zapis
+opisany wyżej, więc stare indeksy działają dalej; krótki dostaje każdy indeks budowany od nowa (CREATE INDEX, UNIQUE, przepisanie tabeli). Część klucza: NULL przed wartościami
+`00`, po nich `FF`; liczba całkowita, data i czas: bajt `01`–`08` = ujemna w 8–1 bajtach, `09`–`F6` = 0–237 wprost, `F7`–`FE` = większa w 1–8 bajtach (big-endian, bez zbędnych
+bajtów); inna wartość: `01` + zapis jak w kluczu głównym. `DESC` odwraca bajty części. Z klucza wiersza (na końcu klucza albo w wartości wpisu UNIQUE) zostają tylko kolumny, których
+nie ma wśród części indeksu: liczby krótko, reszta jak w kluczu głównym, ukryty numer wiersza krótko. Wpis z INCLUDE ma długość klucza wiersza `0`, gdy ten jest na końcu klucza.
+Klucze tabel (klucz główny) bez zmian. Numer 22 przy CREATE/ALTER, jak przy wersji 9.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -522,6 +528,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Checkpoint automatyczny, gdy WAL dorośnie do rozmiaru bazy, najmniej 16, najwyżej 128 MiB (`CHECKPOINT_FRAMES`, `checkpoint_frames`; 0.7.0, 19j), oraz przy `close()` i `Drop`. Baza
   w pamięci i archiwum PITR: zawsze 16 MiB (mniej RAM-u, częstsze segmenty). `F_BARRIERFSYNC` zamiast pełnego fsync zmierzone: tylko 5%, więc nie używamy.
 - **Wyszukiwanie na stronie (0.7.0, 19j)**: `btree::compare_from` pomija bajty wspólne z oboma końcami zakresu wyszukiwania binarnego; działa tylko dla posortowanych kluczy.
+- **Krótkie klucze indeksów (0.7.0, 19k, `Index::compact`)**: wpis nie zawiera już gotowego klucza wiersza, tylko składniki – klucz wiersza składa `codec::index_target`. Klucz indeksu
+  buduj zawsze przez `codec::push_part(.., ix, i)`, nigdy ręcznie. Flaga opisuje drzewo, które jest w pliku: zmieniaj ją tylko razem z budową indeksu od nowa.
 - **`access::Estimates` (0.7.0, 19j)**: szacunki zakresów zapamiętane w `Cx` na czas zapytania (kilka pierwszych). Służą tylko do wyboru drogi, nigdy do wyniku.
 - Nowo utworzony plik bazy/WAL: fsync katalogu (bez tego plik może zniknąć po awarii zasilania).
 - **Testy awarii** (`crash_tests.rs`): deterministyczny scenariusz 40 transakcji (z rollbackami,

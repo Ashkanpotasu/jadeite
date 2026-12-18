@@ -602,6 +602,7 @@ fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: 
     new.root = BTree::create(w)?;
     for ix in &mut new.indexes {
         ix.root = catalog::create_index_storage(w, ix)?;
+        ix.compact = ix.is_btree(); // budujemy od nowa, więc od razu w krótkim zapisie
     }
     let checks = bind_checks(&new, env)?;
     let keep_numbers = t.primary_key.is_empty() && new.primary_key.is_empty();
@@ -837,7 +838,7 @@ fn build_index(w: &mut WriteView, t: &mut Table, mut ix: Index) -> Result<()> {
     }
     let mut entries = Vec::new();
     scan_rows(w, t, |_, key, row| {
-        let list = checked_entries(&ix, &row, key)?;
+        let list = checked_entries(t, &ix, &row, key)?;
         // przy duplikacie komunikat potrzebuje wiersza; trzymamy go tylko dla indeksu UNIQUE
         if ix.unique && !list.is_empty() {
             entries.extend(list.into_iter().map(|e| (e, row.clone())));

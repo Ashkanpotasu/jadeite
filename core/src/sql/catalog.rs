@@ -77,6 +77,8 @@ const HNSW: u8 = 16;
 const OPTS: u8 = 32;
 /// Format 20: kolumny INCLUDE (przechowywane we wpisie, nie w kluczu); za opcjami lista kolumn.
 const INCLUDE: u8 = 64;
+/// Format 22: krótki zapis klucza B+drzewa ([`super::codec`]); bez tej flagi indeks ma zapis sprzed formatu 22.
+const COMPACT: u8 = 128;
 const ACTIONS: [Action; 5] = [Action::Nothing, Action::Restrict, Action::Cascade, Action::SetNull, Action::SetDefault];
 const SEQUENCE_VERSION: u8 = 1;
 const NOT_NULL: u8 = 1;
@@ -142,6 +144,9 @@ pub struct Index {
     pub gin: Option<Ops>,
     /// Indeks HNSW (jedna część): klasa operatorów i parametry.
     pub hnsw: Option<hnsw::Spec>,
+    /// Krótki zapis klucza (format 22). Opisuje drzewo, które już jest w pliku: zmienić go wolno tylko razem z budową
+    /// indeksu od nowa. Nowe indeksy B+drzewa mają go zawsze, GIN i HNSW nigdy.
+    pub compact: bool,
 }
 
 impl Index {
@@ -199,7 +204,7 @@ impl IndexExpr {
 impl Index {
     pub fn new(name: String, unique: bool, constraint: bool, parts: Vec<Part>, predicate: Option<Box<IndexExpr>>) -> Index {
         let options = vec![KeyOpt::ASC; parts.len()];
-        let mut ix = Index { name, root: 0, unique, constraint, parts, options, include: Vec::new(), predicate, columns: Vec::new(), gin: None, hnsw: None };
+        let mut ix = Index { name, root: 0, unique, constraint, parts, options, include: Vec::new(), predicate, columns: Vec::new(), gin: None, hnsw: None, compact: true };
         ix.refresh();
         ix
     }
@@ -223,6 +228,7 @@ impl Index {
     /// Ten sam indeks jako GIN z klasą operatorów `ops`.
     pub fn with_gin(mut self, ops: Ops) -> Index {
         self.gin = Some(ops);
+        self.compact = false;
         self.refresh();
         self
     }
@@ -230,6 +236,7 @@ impl Index {
     /// Ten sam indeks jako HNSW.
     pub fn with_hnsw(mut self, spec: hnsw::Spec) -> Index {
         self.hnsw = Some(spec);
+        self.compact = false;
         self.refresh();
         self
     }
@@ -547,7 +554,8 @@ fn encode_table(t: &Table) -> Vec<u8> {
         let method = if ix.gin.is_some() { GIN } else if ix.hnsw.is_some() { HNSW } else { 0 };
         let opts = ix.options.iter().any(|o| *o != KeyOpt::ASC);
         out.push(u8::from(ix.unique) | u8::from(ix.constraint) << 1 | if ix.predicate.is_some() { PARTIAL } else { 0 } | method
-            | if opts { OPTS } else { 0 } | if ix.include.is_empty() { 0 } else { INCLUDE });
+            | if opts { OPTS } else { 0 } | if ix.include.is_empty() { 0 } else { INCLUDE }
+            | if ix.compact { COMPACT } else { 0 });
         // część: numer kolumny + 1 albo 0 i tekst wyrażenia
         put_varint(&mut out, ix.parts.len() as u64);
         for p in &ix.parts {
@@ -756,9 +764,8 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
                 let predicate = if flags & PARTIAL != 0 { Some(read_expr(&mut r)?) } else { None };
                 let special = gin.is_some() || hnsw.is_some();
                 if parts.is_empty()
-                    || flags & !(1 | 2 | PARTIAL | GIN | HNSW | OPTS | INCLUDE) != 0
                     || (gin.is_some() && hnsw.is_some())
-                    || (special && (parts.len() != 1 || unique || flags & (OPTS | INCLUDE) != 0))
+                    || (special && (parts.len() != 1 || unique || flags & (OPTS | INCLUDE | COMPACT) != 0))
                 {
                     return Err(corrupt());
                 }
@@ -771,6 +778,7 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
                 }
             };
             ix.root = root;
+            ix.compact = version >= 4 && flags & COMPACT != 0;
             indexes.push(ix);
         }
         for _ in 0..r.len()? {

@@ -68,6 +68,11 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   archive still use 16 MiB.
 - **Faster key lookups**: searching a page skips the bytes that the neighboring keys share. Lookups in a text index are about 10% faster, other
   operations 2–5%.
+- **Smaller indexes**: whole numbers, dates and times in a B-tree index take 1 to 9 bytes instead of 9, and an index no longer repeats primary-key columns
+  it already contains. An index on `(category_id, id)` with one million rows shrinks from 60 to 22 MiB, and an index on a short text from 52 to 33 MiB.
+  Deletes by primary key are about 35% faster, lookups in a text index 10%, and bulk inserts 5%. This needs the new **file format 22**. Databases from older versions open without conversion, and their indexes keep working as they are. New indexes use the
+  short form, and so do all indexes of a table that `ALTER TABLE` rewrites; to shrink an old index, drop it and create it again. The first change written by
+  0.7.0 gives the file the new format number, and Jadeite 0.6.0 and earlier can no longer open it.
 - Joins with `ORDER BY ... LIMIT` are planned faster; a short range with a join runs about 10% faster.
 
 ### Fixed

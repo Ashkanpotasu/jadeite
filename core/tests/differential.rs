@@ -341,6 +341,19 @@ fn random_queries_match_tables_without_indexes() {
                 db.execute(&ix.replace("{T}", "ti"), &[]).unwrap();
             }
         }
+        // losowe kierunki i kolejność części; `id` (klucz główny) może stać w każdym miejscu
+        for _ in 0..6 {
+            let mut parts: Vec<&str> = (0..1 + rng.below(2)).map(|_| COLS[rng.below(COLS.len())].name).collect();
+            parts.dedup();
+            let id = rng.below(parts.len() + 2);
+            if id <= parts.len() {
+                parts.insert(id, "id");
+            }
+            let key: Vec<String> = parts.iter().map(|c| format!("{c}{}{}", rng.pick(&["", " DESC"]), rng.pick(&["", "", " NULLS FIRST", " NULLS LAST"]))).collect();
+            let unique = if parts.contains(&"id") { rng.pick(&["", "UNIQUE "]) } else { "" };
+            let sql = format!("CREATE {unique}INDEX ON ti ({}){}", key.join(", "), rng.pick(&["", "", " INCLUDE (s, n)"]));
+            db.execute(&sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
         let n = 20 + rng.below(150);
         for id in 0..n {
             let v = row_values(&mut rng, id * 3);
@@ -354,7 +367,8 @@ fn random_queries_match_tables_without_indexes() {
         db.execute("CREATE TABLE pi (x INT, y TEXT, z INT, PRIMARY KEY (x, y))", &[]).unwrap();
         db.execute("CREATE TABLE pn (x INT, y TEXT, z INT)", &[]).unwrap();
         if rng.below(2) == 0 {
-            db.execute("CREATE INDEX ON pi (z)", &[]).unwrap();
+            let key = rng.pick(&["z", "y DESC", "z, y DESC", "x DESC, z", "y, x", "y DESC, z, x DESC"]);
+            db.execute(&format!("CREATE INDEX ON pi ({key})"), &[]).unwrap();
         }
         for x in -3..8 {
             for y in ["", "a", "ab", "b", "ba", "c", "żółw"] {

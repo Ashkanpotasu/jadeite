@@ -2161,7 +2161,7 @@ fn older_file_is_upgraded_by_first_compressed_value() {
     db.reopen();
     db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
     db.db = None;
-    assert_eq!(version(&db.path), 21);
+    assert_eq!(version(&db.path), 22);
     db.reopen();
     assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
     db.check_integrity().unwrap();
@@ -4666,7 +4666,7 @@ fn wal_versions_1_and_2_are_recovered() {
         assert_eq!(db.last_commit(), commit + 1);
         assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 32, "WAL po checkpoincie ma sam nagłówek");
         let header = std::fs::read(&db.path).unwrap();
-        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 21);
+        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 22);
     }
 }
 
@@ -6614,6 +6614,200 @@ fn write_format21_fixture() {
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
 }
 
+/// Tabele z każdym rodzajem indeksu B+drzewa, w którym zmienił się zapis klucza (format 22).
+const INDEXED_TABLES: &[&str] = &[
+    "CREATE TABLE a (id INT PRIMARY KEY, cat INT, big BIGINT, s TEXT, d DATE, ts TIMESTAMP, n NUMERIC, UNIQUE (big))",
+    "INSERT INTO a SELECT g, CASE WHEN g % 10 = 0 THEN NULL ELSE g % 7 - 3 END, (g - 100) * 10000000000, 'name ' || g % 40, \
+     DATE '1970-01-01' + (g - 100) * 50, TIMESTAMP '1970-01-01' + (g - 100) * INTERVAL '7 hours', g % 13 / 4.0 FROM generate_series(1, 200) g",
+    "CREATE INDEX a_cat ON a (cat, id)",
+    "CREATE INDEX a_cat_desc ON a (cat DESC NULLS LAST, s)",
+    "CREATE INDEX a_s ON a (s)",
+    "CREATE INDEX a_d ON a (d DESC, ts)",
+    "CREATE INDEX a_inc ON a (cat) INCLUDE (s, n)",
+    "CREATE UNIQUE INDEX a_uinc ON a (id DESC, cat) INCLUDE (n)",
+    "CREATE INDEX a_expr ON a ((id % 5), lower(s))",
+    "CREATE INDEX a_part ON a (n) WHERE cat > 0",
+    "CREATE TABLE b (x TEXT, y INT, z BIGINT, v INT, PRIMARY KEY (x, y, z))",
+    "INSERT INTO b SELECT 'k' || g % 3, g, -g, g % 11 FROM generate_series(1, 100) g",
+    "CREATE INDEX b_v ON b (v)",
+    "CREATE INDEX b_yx ON b (y DESC, x DESC)",
+    "CREATE UNIQUE INDEX b_z ON b (z)",
+    "CREATE TABLE h (v INT, w INT)",
+    "INSERT INTO h SELECT g % 9, g FROM generate_series(1, 100) g",
+    "CREATE INDEX h_v ON h (v)",
+    "CREATE UNIQUE INDEX h_w ON h (w)",
+    "CREATE TABLE f (id INT PRIMARY KEY, big BIGINT REFERENCES a (big) ON UPDATE CASCADE ON DELETE CASCADE)",
+    "INSERT INTO f SELECT g, (g - 100) * 10000000000 FROM generate_series(1, 50) g",
+    "CREATE INDEX f_big ON f (big)",
+];
+
+/// Zapytania i zmiany na [`INDEXED_TABLES`]: wynik z indeksami musi być taki sam jak po ich usunięciu.
+fn check_indexed_tables(db: &TempDb) {
+    let queries = [
+        "SELECT id FROM a WHERE cat = -2 ORDER BY id",
+        "SELECT id FROM a WHERE cat = 2 AND id > 60 ORDER BY id DESC LIMIT 5",
+        "SELECT id, cat FROM a WHERE cat > 1 ORDER BY id",
+        "SELECT id, cat FROM a WHERE cat <= -1 ORDER BY id",
+        "SELECT id, cat FROM a ORDER BY cat, id",
+        "SELECT id, cat FROM a ORDER BY cat DESC NULLS LAST, s, id",
+        "SELECT id FROM a WHERE cat IS NULL ORDER BY id",
+        "SELECT id FROM a WHERE s = 'name 7' ORDER BY id",
+        "SELECT id FROM a WHERE d BETWEEN DATE '1969-01-01' AND DATE '1972-01-01' ORDER BY d DESC, ts, id",
+        "SELECT id, s, n FROM a WHERE cat = 3 ORDER BY id",
+        "SELECT id FROM a WHERE id % 5 = 2 AND lower(s) = 'name 7' ORDER BY id",
+        "SELECT id, n FROM a WHERE cat > 0 AND n = 0.75 ORDER BY id",
+        "SELECT big FROM a WHERE big = -10000000000",
+        "SELECT big FROM a WHERE big < -900000000000 ORDER BY big",
+        "SELECT x, y, z FROM b WHERE v = 4 ORDER BY x, y",
+        "SELECT x, y FROM b WHERE y < 8 ORDER BY y DESC, x DESC",
+        "SELECT x, y FROM b WHERE z = -77",
+        "SELECT w FROM h WHERE v = 5 ORDER BY w",
+        "SELECT v FROM h WHERE w = 40",
+        "SELECT f.id, a.s FROM f JOIN a ON a.big = f.big WHERE f.id < 5 ORDER BY f.id",
+        "SELECT count(*), sum(big) FROM f",
+    ];
+    let answers = |db: &TempDb| -> Vec<String> { queries.iter().map(|q| show(db, q)).collect() };
+    let with_indexes = answers(db);
+    let copy = TempDb::new();
+    for sql in INDEXED_TABLES.iter().filter(|s| s.starts_with("CREATE TABLE")) {
+        copy.execute(&sql.replace(" REFERENCES a (big) ON UPDATE CASCADE ON DELETE CASCADE", "").replace(", UNIQUE (big)", ""), &[]).unwrap();
+    }
+    for t in ["a", "b", "h", "f"] {
+        for row in db.query(&format!("SELECT * FROM {t}"), &[]).unwrap() {
+            let row = row.unwrap();
+            let values = row.values().to_vec();
+            let holes: Vec<String> = (1..=values.len()).map(|i| format!("${i}")).collect();
+            copy.execute(&format!("INSERT INTO {t} VALUES ({})", holes.join(", ")), &values).unwrap();
+        }
+    }
+    for ((q, a), b) in queries.iter().zip(with_indexes).zip(answers(&copy)) {
+        assert_eq!(a, b, "{q}");
+    }
+}
+
+/// Zmiany na każdym indeksie: klucze główne, wartości części i INCLUDE, NULL-e, kaskady i usuwanie.
+const INDEXED_CHANGES: &[&str] = &[
+    "INSERT INTO a SELECT g, g % 7 - 3, g * 10000000000, 'new ' || g, DATE '2020-01-01' + g, NULL, g FROM generate_series(201, 260) g",
+    "UPDATE a SET cat = cat * 1000 WHERE id % 3 = 0",
+    "UPDATE a SET cat = NULL, s = NULL WHERE id % 17 = 0",
+    "UPDATE a SET n = n + 1, d = d - 30000 WHERE id % 4 = 0",
+    "UPDATE a SET id = id + 70000 WHERE id % 5 = 0",
+    "UPDATE a SET big = -big - 1 WHERE id < 20",
+    "DELETE FROM a WHERE id % 11 = 0",
+    "UPDATE b SET y = y * 300, z = z - 300 WHERE v = 3",
+    "DELETE FROM b WHERE y = 7 OR x = 'k2' AND v = 5",
+    "UPDATE h SET v = v - 5, w = w + 1000",
+    "DELETE FROM h WHERE w % 3 = 0",
+];
+
+/// Pliki z indeksami w starym (format 21) i krótkim zapisie (22): odczyt, zmiany i indeksy dobudowane obok starych.
+#[test]
+fn old_and_short_index_keys_work_side_by_side() {
+    let files = [
+        (&include_bytes!("data/format21_indexes.jdt")[..], 21u32),
+        (&include_bytes!("data/format22.jdt")[..], 22),
+    ];
+    for (bytes, version) in files {
+        assert_eq!(bytes[16..20], version.to_le_bytes());
+        let mut db = TempDb::new();
+        db.db = None;
+        remove(&db.path);
+        std::fs::write(&db.path, bytes).unwrap();
+        db.reopen();
+        db.check_integrity().unwrap();
+        check_indexed_tables(&db);
+        assert_eq!(code(&db, "INSERT INTO a (id, big) VALUES (999, 0)"), "23505");
+        assert_eq!(code(&db, "INSERT INTO h VALUES (1, 100)"), "23505");
+        for (i, sql) in INDEXED_CHANGES.iter().enumerate() {
+            db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            db.check_integrity().unwrap_or_else(|e| panic!("{version}: {sql}: {e}"));
+            if i == 4 {
+                // nowe indeksy obok starych i tabela przepisana w całości
+                for sql in ["DROP INDEX a_cat", "CREATE INDEX a_cat ON a (cat, id)", "CREATE INDEX f_both ON f (big, id DESC)",
+                            "ALTER TABLE h ALTER COLUMN v TYPE BIGINT", "ALTER TABLE h ALTER COLUMN w TYPE NUMERIC"] {
+                    db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+                }
+                db.reopen();
+            }
+            check_indexed_tables(&db);
+        }
+        db.execute("TRUNCATE h", &[]).unwrap();
+        db.execute("INSERT INTO h VALUES (5, 1), (NULL, 2)", &[]).unwrap();
+        db.reopen();
+        check_indexed_tables(&db);
+        db.check_integrity().unwrap();
+    }
+}
+
+/// Kluczem głównym może być każdy typ: indeks składa go z własnych części (także DESC) i z tego, co zostało.
+#[test]
+fn short_index_keys_rebuild_every_primary_key() {
+    let keys = [
+        ("SMALLINT", ["-3", "0", "237", "238"]),
+        ("BIGINT", ["-9223372036854775808", "-257", "-256", "9223372036854775807"]),
+        ("BOOLEAN", ["false", "true", "", ""]),
+        ("DOUBLE PRECISION", ["-1.5", "0", "2e300", "'NaN'"]),
+        ("REAL", ["-1.5", "0", "2.5", "'NaN'"]),
+        ("NUMERIC", ["-10.50", "0", "1e30", "1.0"]),
+        ("TEXT", ["''", "'a'", "'ab'", "'ąę'"]),
+        ("CHAR(3)", ["''", "'a'", "'ab'", "'abc'"]),
+        ("BYTEA", ["''", "'\\x00'", "'\\x00ff'", "'\\xff00'"]),
+        ("DATE", ["'0001-01-01'", "'1969-12-31'", "'2026-12-18'", "'9999-12-31'"]),
+        ("TIME", ["'00:00'", "'00:00:00.000237'", "'12:00'", "'24:00'"]),
+        ("TIMESTAMPTZ", ["'1960-01-01 00:00Z'", "'1970-01-01 00:00Z'", "'2026-12-18 10:00Z'", "'9999-01-01 00:00Z'"]),
+        ("UUID", ["'00000000-0000-0000-0000-000000000000'", "'00000000-0000-0000-0000-0000000000ff'", "'ffffffff-ffff-ffff-ffff-ffffffffffff'", ""]),
+        ("INTERVAL", ["'-1 day'", "'0'", "'1 mon'", "'1 year'"]),
+        ("JSONB", ["'null'", "'[1]'", "'{\"a\": 1.0}'", "'\"x\"'"]),
+        ("INT[]", ["'{}'", "'{1,NULL}'", "'{1,2}'", "'[2:3]={1,2}'"]),
+        ("BIT(9)", ["B'000000000'", "B'000000001'", "B'100000000'", "B'111111111'"]),
+        ("VARCHAR(80)", ["'x'", "repeat('y', 63)", "repeat('y', 64)", "repeat('z', 80)"]),
+    ];
+    let db = TempDb::new();
+    for (n, (ty, values)) in keys.iter().enumerate() {
+        let values: Vec<&&str> = values.iter().filter(|v| !v.is_empty()).collect();
+        let mut sql = vec![format!("CREATE TABLE k{n} (k {ty}, j INT, v INT, PRIMARY KEY (k, j))")];
+        for (i, v) in values.iter().enumerate() {
+            sql.extend((0..3).map(|j| format!("INSERT INTO k{n} VALUES ({v}, {j}, {})", i + 10 * j)));
+        }
+        for (i, parts) in ["v", "v, k", "v, k DESC", "j DESC, v", "v, j", "k DESC, v, j", "v DESC, j, k"].iter().enumerate() {
+            sql.push(format!("CREATE INDEX k{n}_{i} ON k{n} ({parts})"));
+            sql.push(format!("CREATE UNIQUE INDEX k{n}_u{i} ON k{n} ({parts}) INCLUDE (v)"));
+            for (i, v) in values.iter().enumerate() {
+                for j in 0..3 {
+                    sql.push(format!("? SELECT count(*) FROM k{n} WHERE v = {} AND k = {v} AND j = {j}", i + 10 * j));
+                }
+            }
+            sql.push(format!("DROP INDEX k{n}_u{i}"));
+            if i != 3 {
+                sql.push(format!("DROP INDEX k{n}_{i}"));
+            }
+        }
+        for s in sql {
+            match s.strip_prefix("? ") {
+                Some(q) => assert_eq!(show(&db, &q.replace("count(*)", "j")), q.rsplit(' ').next().unwrap(), "{ty}: {q}"),
+                None => {
+                    db.execute(&s, &[]).unwrap_or_else(|e| panic!("{s}: {e}"));
+                }
+            }
+        }
+        db.check_integrity().unwrap_or_else(|e| panic!("{ty}: {e}"));
+    }
+}
+
+#[test]
+#[ignore]
+fn write_format22_fixture() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/format22.jdt");
+    remove(&path);
+    let db = Db::open(&path).unwrap();
+    for sql in INDEXED_TABLES {
+        db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.check_integrity().unwrap();
+    db.close().unwrap();
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+}
+
 /// Testy regresji dla błędów wykrytych w audycie przed wydaniem 0.5.0.
 #[test]
 fn audit_050_fixes() {
@@ -7833,9 +8027,9 @@ fn join_takes_order_from_an_index() {
         assert_eq!(text(&sql), ["NULL", "NULL"], "{sql}");
     }
     // warunek, którego prawie nic nie spełnia, po drugiej stronie: sortowanie garstki wierszy jest tańsze niż cały indeks
-    let sql = "SELECT i.id FROM item i JOIN cat c ON c.id = i.cat_id WHERE c.id = 7 ORDER BY i.price, i.id LIMIT 5";
+    let sql = "SELECT i.id FROM item i JOIN cat c ON c.id = i.cat_id WHERE c.id = 7 ORDER BY i.price, i.id LIMIT 20";
     assert!(text(&format!("EXPLAIN {sql}"))[1].contains("Sort"), "{:?}", text(&format!("EXPLAIN {sql}")));
-    assert_eq!(text(sql).len(), 5);
+    assert_eq!(text(sql).len(), 20);
     // LIMIT z zapytania zewnętrznego nie ma wartości w EXPLAIN
     text("EXPLAIN SELECT (SELECT i.id FROM item i JOIN cat c ON c.id = i.cat_id ORDER BY i.id LIMIT 1) FROM cat o");
     let _ = db.query("EXPLAIN SELECT (SELECT i.id FROM item i JOIN cat c ON c.id = i.cat_id ORDER BY i.id LIMIT o.id) FROM cat o", &[]).map(|r| r.count());

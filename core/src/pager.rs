@@ -54,8 +54,8 @@ use crate::storage::Storage;
 use crate::wal::{Commit, FrameRef, POINT_PAGE, WalWriter, now_micros};
 
 pub const MAGIC: &[u8; 8] = b"JADEITE\0";
-/// 21 = typ `jsonpath` w katalogu (kod 28, `sql/catalog.rs`).
-pub const FORMAT_VERSION: u32 = 21;
+/// 22 = krótki zapis kluczy w nowych indeksach (flaga 128 indeksu w katalogu, `sql/codec.rs`).
+pub const FORMAT_VERSION: u32 = 22;
 /// Najstarsza wersja, którą umiemy otworzyć. Wersja 3 nie miała katalogu SQL, a jego pola
 /// w nagłówku były zerami (= „brak tabel”), więc plik nie wymaga przebudowy: pierwszy
 /// zapis nagłówka podbija numer wersji. Wersja 4 miała prostsze opisy tabel w katalogu
@@ -74,7 +74,8 @@ pub const FORMAT_VERSION: u32 = 21;
 /// Wersja 17 – numer ostatniej transakcji (72) i linia bazy (80) w nagłówku (PITR, 8e). Starsze pliki mają tam zera:
 /// numer 0 = „brak numerowanych transakcji”, linia 0 = „jeszcze nie nadana” (nadaje ją pierwszy commit).
 /// Wersja 18 – widoki w katalogu; 19 – tablice; 20 – DESC/NULLS FIRST/LAST części klucza indeksu
-/// (flaga 32; `CREATE INDEX` zmienia nagłówek, więc taki indeks nie trafi do pliku ze starszym numerem).
+/// (flaga 32; `CREATE INDEX` zmienia nagłówek, więc taki indeks nie trafi do pliku ze starszym numerem); 21 – typ `jsonpath`
+/// w katalogu (kod 28).
 const MIN_FORMAT_VERSION: u32 = 3;
 /// Checkpoint, gdy od poprzedniego przybyło tyle zatwierdzonych ramek, ile stron ma baza – najmniej ~16 MiB, najwyżej ~128 MiB.
 /// Każdy checkpoint czeka kilka razy na dysk i przepisuje zmienione strony do pliku bazy; im rzadszy, tym więcej zmian tej samej

@@ -37,6 +37,8 @@ const SETUP: &[&str] = &[
     "CREATE INDEX person_young ON person (born) WHERE born > '2000-01-01'",
     "CREATE TABLE address (id INT PRIMARY KEY, person_id BIGINT REFERENCES person (id) ON DELETE CASCADE, city TEXT, tags JSONB, codes INT[])",
     "CREATE INDEX address_person ON address (person_id)",
+    "CREATE INDEX address_city ON address (city DESC, id) INCLUDE (person_id)",
+    "CREATE UNIQUE INDEX address_id ON address (person_id DESC NULLS LAST, id DESC)",
     "CREATE INDEX address_tags ON address USING gin (tags)",
     "CREATE INDEX address_codes ON address (codes)",
     "CREATE INDEX address_codes_gin ON address USING gin (codes)",

@@ -466,3 +466,26 @@ Koszt dłuższego WAL-a (43 tys. commitów): najdłuższa przerwa 34 → 63 ms, 
 
 Rozmiary (1 mln wierszy, Jadeite / SQLite): sama tabela 96 / 91 MiB, indeks `code` 52 / 28 MiB, indeks `(category_id, id)` 60 / 16 MiB. Większe indeksy to więcej stron do odczytu i zmiany – główny
 pozostały powód przewagi SQLite w zapisie masowym i DELETE.
+
+## 19k: krótkie klucze indeksów (18 grudnia 2026, macOS arm64)
+
+`jdbc/benchmark`, 5 rund, mediany; „przed” = 19j tego samego dnia:
+
+| Operacja | Przed | Po | H2 | SQLite |
+|---|---|---|---|---|
+| zapis masowy, 2 indeksy | 462 467/s | 485 844/s | 118 905/s | 587 841/s |
+| rozmiar pliku | 208 MiB | 151 MiB | 1861 MiB | 136 MiB |
+| select po kluczu | 707 271/s | 713 107/s | 540 736/s | 510 867/s |
+| select po indeksie UNIQUE (tekst) | 442 005/s | 509 367/s | 317 574/s | 371 965/s |
+| zakres indeksu, 20 wierszy + JOIN | 61 418/s | 62 881/s | 1 377/s | 74 597/s |
+| odczyt wszystkich wierszy | 4 486 022/s | 4 314 909/s | 2 284 138/s | 2 371 890/s |
+| GROUP BY, 1000 grup | 8 327 673/s | 8 227 009/s | 4 769 363/s | 2 790 466/s |
+| JOIN + GROUP BY | 5 541 123/s | 5 578 050/s | 5 033 878/s | 2 748 150/s |
+| select po kluczu, 8 wątków | 3 325 230/s | 3 300 995/s | 1 631 170/s | 882 602/s |
+| update po kluczu, 1 transakcja | 775 523/s | 770 085/s | 154 872/s | 936 037/s |
+| delete po kluczu, 1 transakcja | 198 753/s | 278 943/s | 58 302/s | 232 188/s |
+| insert, commit co wiersz | 83 492/s | 90 995/s | 115 309/s | 23 792/s |
+
+Osobna sonda na przemian (stara i nowa biblioteka, 3 rundy, środkowy wynik): DELETE 212 → 291 tys./s, indeks tekstowy 517 → 569, zapis masowy 414 → 433, UPDATE 764 → 773, zakres z JOIN-em 60,7 → 61,4.
+
+Rozmiary (1 mln wierszy, z różnicy plików, przed / po / SQLite): indeks `code` 52 / 33 / 28 MiB, indeks `(category_id, id)` 60 / 22 / 16 MiB; sama tabela bez zmian (96 / 91 w SQLite).

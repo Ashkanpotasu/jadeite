@@ -55,26 +55,26 @@ Higher is better, the best result in each row is bold.
 
 | Operation | Jadeite 0.7.0 (unreleased) | H2 2.5.252 | SQLite (sqlite-jdbc 3.55.0.0) |
 |---|---|---|---|
-| Bulk insert in one transaction, 2 indexes | 462,000/s | 119,000/s | **586,000/s** |
-| Select by primary key | **707,000/s** | 555,000/s | 509,000/s |
-| Select by primary key, 8 threads | **3,330,000/s** | 1,610,000/s | 891,000/s |
-| Select by unique text index | **442,000/s** | 286,000/s | 368,000/s |
-| First 20 rows of an index range, with a join | 61,400/s | 1,400/s | **74,900/s** |
-| Read all rows | **4,490,000/s** | 2,320,000/s | 2,380,000/s |
-| Group by, 1000 groups | **8,330,000/s** | 4,850,000/s | 2,800,000/s |
-| Join and group by | **5,540,000/s** | 5,060,000/s | 2,750,000/s |
-| Update by primary key, one transaction | 776,000/s | 161,000/s | **953,000/s** |
-| Delete by primary key, one transaction | 199,000/s | 58,000/s | **232,000/s** |
-| Insert, commit per row | 83,500/s | **114,000/s** | 23,900/s |
+| Bulk insert in one transaction, 2 indexes | 486,000/s | 119,000/s | **588,000/s** |
+| Select by primary key | **713,000/s** | 541,000/s | 511,000/s |
+| Select by primary key, 8 threads | **3,300,000/s** | 1,630,000/s | 883,000/s |
+| Select by unique text index | **509,000/s** | 318,000/s | 372,000/s |
+| First 20 rows of an index range, with a join | 62,900/s | 1,400/s | **74,600/s** |
+| Read all rows | **4,310,000/s** | 2,280,000/s | 2,370,000/s |
+| Group by, 1000 groups | **8,230,000/s** | 4,770,000/s | 2,790,000/s |
+| Join and group by | **5,580,000/s** | 5,030,000/s | 2,750,000/s |
+| Update by primary key, one transaction | 770,000/s | 155,000/s | **936,000/s** |
+| Delete by primary key, one transaction | **279,000/s** | 58,000/s | 232,000/s |
+| Insert, commit per row | 91,000/s | **115,000/s** | 23,800/s |
 | Insert, commit per row, waiting for the disk | 250/s | not available | 254/s |
-| File size after the load | 208 MiB | 1,867 MiB | **136 MiB** |
+| File size after the load | 151 MiB | 1,861 MiB | **136 MiB** |
 
 How to read it:
 
-- **Jadeite is not the fastest overall.** SQLite leads most writes and the short index range, H2 leads small commits.
-  Jadeite leads key lookups, full reads and grouping, some of them by a small margin.
-- **The weakest results** are one commit per row (1.4 times slower than H2, see the next point), and compared with SQLite the bulk insert (1.3 times)
-  and the update, the short index range and the delete by primary key (1.2 times each).
+- **Jadeite is not the fastest overall.** SQLite leads bulk inserts, updates and the short index range, H2 leads small commits.
+  Jadeite leads key lookups, full reads, grouping and deletes, some of them by a small margin.
+- **The weakest results** are one commit per row (1.3 times slower than H2, see the next point), and compared with SQLite the bulk insert, the update
+  and the short index range (1.2 times each).
 - **"Commit per row" includes few checkpoints.** Jadeite moves the log into the database file when the log has grown to the size of the database
   (16 to 128 MiB). A separate test with three times as many commits measured 68,000/s.
 - **A commit means different things.** In "commit per row", a power failure can lose the last commits in all three databases. By default
