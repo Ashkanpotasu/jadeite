@@ -114,8 +114,8 @@ impl Binder<'_> {
         let has_order = agg.as_ref().is_some_and(|s| !s.order.is_empty());
         let (func, args, ty) = match function(name) {
             Some(_) if *star => return Err(sql_err("42809", format!("{name}(*) specified, but {name} is not an aggregate function"))),
-            Some(_) if has_filter => return Err(sql_err("42809", format!("FILTER specified, but {name} is not an aggregate function"))),
-            Some(_) if has_order => return Err(sql_err("42809", format!("ORDER BY specified, but {name} is not an aggregate function"))),
+            Some(_) if has_order => return Err(sql_err("0A000", "aggregate ORDER BY is not implemented for window functions")),
+            Some(_) if has_filter => return Err(sql_err("0A000", "FILTER is not implemented for non-aggregate window functions")),
             Some(f) => inner.window_args(f, name, args)?,
             None if super::expr::is_aggregate(name) => {
                 if has_order {

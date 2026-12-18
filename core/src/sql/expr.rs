@@ -162,7 +162,7 @@ pub enum AggKind {
     /// `jsonb_object_agg`: pary (klucz, wartość).
     JsonbObjectAgg,
     /// `json_agg`: tablica `json` (zachowuje oryginalny tekst `json` i kolejność).
-    JsonAgg,
+    JsonAgg { array: bool },
     /// `json_object_agg`: obiekt `json` (zachowuje formatowanie i kolejność kluczy).
     JsonObjectAgg,
     /// `string_agg(text, text)`.
@@ -204,7 +204,7 @@ impl Aggregate {
                     | AggKind::ArrayAgg { .. }
                     | AggKind::JsonbAgg
                     | AggKind::JsonbObjectAgg
-                    | AggKind::JsonAgg
+                    | AggKind::JsonAgg { .. }
                     | AggKind::JsonObjectAgg
                     | AggKind::StringAggText
                     | AggKind::StringAggBytes
@@ -1061,7 +1061,8 @@ impl<'a> Binder<'a> {
             }
             _ => return Err(no_match(format!("function {name} with these arguments does not exist"))),
         };
-        let filter = spec.and_then(|s| s.filter.as_ref()).map(|f| self.boolean(f, "FILTER")).transpose()?;
+        let filter_binder = Binder { windows: Err("42P20"), ..*self };
+        let filter = spec.and_then(|s| s.filter.as_ref()).map(|f| filter_binder.boolean(f, "FILTER")).transpose()?;
         let mut order = Vec::new();
         if let Some(spec) = spec {
             for o in &spec.order {
@@ -1123,7 +1124,7 @@ impl<'a> Binder<'a> {
             "bool_or" if ty == DataType::Boolean => (AggKind::BoolOr, ty),
             "jsonb_agg" => (AggKind::JsonbAgg, DataType::Jsonb),
             "jsonb_object_agg" if args.len() == 2 => (AggKind::JsonbObjectAgg, DataType::Jsonb),
-            "json_agg" => (AggKind::JsonAgg, DataType::Json),
+            "json_agg" => (AggKind::JsonAgg { array: ty.element().is_some() }, DataType::Json),
             "json_object_agg" if args.len() == 2 => (AggKind::JsonObjectAgg, DataType::Json),
             "string_agg" if args.len() == 2 && ty == DataType::Text => (AggKind::StringAggText, DataType::Text),
             "string_agg" if args.len() == 2 && ty == DataType::Bytea => (AggKind::StringAggBytes, DataType::Bytea),

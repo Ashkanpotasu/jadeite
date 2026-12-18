@@ -1233,9 +1233,14 @@ impl Accumulator {
     fn add_values(&mut self, kind: AggKind, distinct: bool, v1: Cow<'_, Value>, v2: Option<Cow<'_, Value>>) -> Result<()> {
         let is_object = matches!(kind, AggKind::JsonbObjectAgg | AggKind::JsonObjectAgg);
         if is_object && v1.is_null() {
-            return Err(crate::error::sql_err("22004", "field name must not be null"));
+            let (code, msg) = if kind == AggKind::JsonbObjectAgg {
+                ("22023", "key value must not be null")
+            } else {
+                ("22004", "field name must not be null")
+            };
+            return Err(crate::error::sql_err(code, msg));
         }
-        let keeps_null = matches!(kind, AggKind::JsonbAgg | AggKind::JsonAgg | AggKind::ArrayAgg { .. }) || is_object;
+        let keeps_null = matches!(kind, AggKind::JsonbAgg | AggKind::JsonAgg { .. } | AggKind::ArrayAgg { .. }) || is_object;
         if v1.is_null() && !keeps_null {
             return Ok(());
         }
@@ -1257,7 +1262,7 @@ impl Accumulator {
                 let v = json::from_value(v2.as_deref().unwrap_or(&Value::Null))?;
                 self.push_jsonb(k, v);
             }
-            AggKind::JsonAgg => {
+            AggKind::JsonAgg { .. } => {
                 let mut s = String::new();
                 json::write_value(&v1, &mut s)?;
                 self.push_json(String::new(), s);
@@ -1442,7 +1447,7 @@ impl Accumulator {
             | AggKind::Avg(_)
             | AggKind::JsonbAgg
             | AggKind::JsonbObjectAgg
-            | AggKind::JsonAgg
+            | AggKind::JsonAgg { .. }
             | AggKind::JsonObjectAgg
             | AggKind::StringAggText
             | AggKind::StringAggBytes
@@ -1465,12 +1470,12 @@ impl Accumulator {
                 };
                 jsonfn::agg_object(pairs)
             }
-            AggKind::JsonAgg => {
+            AggKind::JsonAgg { array } => {
                 let items = match self.extra.as_deref() {
                     Some(AggExtra::Json(v)) => v.iter().map(|i| i.1.clone()).collect(),
                     _ => Vec::new(),
                 };
-                jsonfn::agg_json_array(items)
+                jsonfn::agg_json_array(items, array)
             }
             AggKind::JsonObjectAgg => {
                 let pairs = match self.extra.as_deref() {

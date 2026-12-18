@@ -8706,7 +8706,7 @@ fn aggregates_string_json_filter_order() {
         ("SELECT json_object_agg(k, n) FROM agg_t WHERE id > 999", "NULL"),
     ]);
     assert_eq!(code(&db, "SELECT json_object_agg(k, n) FROM agg_t WHERE grp = 2"), "22004");
-    assert_eq!(code(&db, "SELECT jsonb_object_agg(k, n) FROM agg_t WHERE grp = 2"), "22004");
+    assert_eq!(code(&db, "SELECT jsonb_object_agg(k, n) FROM agg_t WHERE grp = 2"), "22023");
     assert_eq!(code(&db, "SELECT json_object_agg(DISTINCT k, n) FROM agg_t WHERE grp = 2"), "22004");
 
     // 3. FILTER (WHERE ...) i ORDER BY w pozostałych agregatach + okna + pruning + widoki
@@ -8747,9 +8747,9 @@ fn aggregates_string_json_filter_order() {
         ("SELECT string_agg(s, ',' ORDER BY j) FROM agg_t", "42883"),
         ("SELECT upper(s) FILTER (WHERE true) FROM agg_t", "42809"),
         ("SELECT lower(s ORDER BY id) FROM agg_t", "42809"),
-        ("SELECT row_number() FILTER (WHERE true) OVER () FROM agg_t", "42809"),
+        ("SELECT row_number() FILTER (WHERE true) OVER () FROM agg_t", "0A000"),
         ("SELECT row_number(ORDER BY id) OVER () FROM agg_t", "42601"),
-        ("SELECT lag(n ORDER BY id) OVER () FROM agg_t", "42809"),
+        ("SELECT lag(n ORDER BY id) OVER () FROM agg_t", "0A000"),
         ("SELECT sum(n ORDER BY id) OVER () FROM agg_t", "0A000"),
         ("SELECT count(*) FILTER (WHERE sum(n) > 0) FROM agg_t", "42803"),
         ("SELECT count(* ORDER BY id) FROM agg_t", "42601"),

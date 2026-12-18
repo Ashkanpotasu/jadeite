@@ -1364,7 +1364,7 @@ pub(crate) fn array_length(a: Node) -> Result<i32> {
 // ---------------------------------------------------------------- wartości SQL
 
 /// Tekst daty/czasu w JSON-ie (ISO 8601 z `T`, strefa jako `+00:00`).
-fn moment_text(v: &Value) -> String {
+pub(crate) fn moment_text(v: &Value) -> String {
     let s = v.to_string();
     match v {
         Value::Timestamp(_) => s.replacen(' ', "T", 1),

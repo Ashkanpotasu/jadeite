@@ -307,13 +307,15 @@ pub fn bind_variadic(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
 pub(crate) fn key_text(v: &Value) -> String {
     match v {
         Value::Text(s) => s.clone(),
+        Value::Timestamp(_) | Value::Timestamptz(_) => json::moment_text(v),
         v => v.to_string(),
     }
 }
 
 /// Wynik `json_agg` z gotowych fragmentów tekstu JSON.
-pub fn agg_json_array(items: Vec<String>) -> Value {
-    Value::Json(Json::from_stored(format!("[{}]", items.join(", "))))
+pub fn agg_json_array(items: Vec<String>, array: bool) -> Value {
+    let sep = if array { ", \n " } else { ", " };
+    Value::Json(Json::from_stored(format!("[{}]", items.join(sep))))
 }
 
 /// Wynik `json_object_agg` z zebranych par `(klucz, tekst wartości JSON)` (zgodny z `json_object_agg_out` w PostgreSQL).
