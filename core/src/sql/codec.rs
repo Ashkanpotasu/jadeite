@@ -350,6 +350,13 @@ pub fn index_entry(t: &Table, ix: &Index, row: &[Value], row_key: &[u8]) -> Resu
     Ok(Some((key, value)))
 }
 
+/// Początek wpisów indeksu o tych wartościach wszystkich części (bez klucza wiersza).
+pub fn index_prefix(ix: &Index, values: &[Value]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(32);
+    values.iter().enumerate().for_each(|(i, v)| push_part(&mut key, v, ix, i));
+    key
+}
+
 /// Numer części indeksu, która jest kolumną `c` z tym samym sortowaniem co w tabeli.
 fn part_of(t: &Table, ix: &Index, c: usize) -> Option<usize> {
     ix.parts.iter().enumerate().position(|(i, p)| {

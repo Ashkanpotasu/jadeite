@@ -191,6 +191,8 @@ pub enum Statement {
     Show { name: Name },
     /// `SAVEPOINT`, `RELEASE [SAVEPOINT]`, `ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT]` – wykonuje je transakcja.
     Savepoint(crate::sql::SavepointCommand),
+    /// `SET CONSTRAINTS`; `None` = ALL.
+    SetConstraints { names: Option<Vec<Name>>, deferred: bool },
     CreateTable(CreateTable),
     DropTable { names: Vec<Name>, if_exists: bool, cascade: bool },
     /// `CREATE [OR REPLACE] VIEW nazwa [(kolumny)] AS zapytanie [WITH ... CHECK OPTION]`; `text` = tekst zapytania.
@@ -308,7 +310,7 @@ pub struct CreateTable {
     pub columns: Vec<ColumnSpec>,
     /// Nazwa ograniczenia (jeśli podano) i kolumny klucza.
     pub primary_key: Option<(Option<Name>, Vec<Name>)>,
-    pub unique: Vec<(Option<Name>, Vec<Name>)>,
+    pub unique: Vec<(Option<Name>, Vec<Name>, Deferral)>,
     /// Nazwa (jeśli podano), warunek i jego tekst.
     pub checks: Vec<(Option<Name>, Expr, String)>,
     pub foreign: Vec<(Option<Name>, References)>,
@@ -323,6 +325,19 @@ pub struct References {
     pub target: Vec<Name>,
     pub on_delete: Action,
     pub on_update: Action,
+    pub defer: Deferral,
+}
+
+/// Kiedy sprawdzane jest ograniczenie (klucz obcy albo UNIQUE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Deferral {
+    /// NOT DEFERRABLE: zawsze na końcu instrukcji.
+    #[default]
+    Never,
+    /// DEFERRABLE INITIALLY IMMEDIATE: na końcu instrukcji, chyba że transakcja wykona SET CONSTRAINTS ... DEFERRED.
+    Immediate,
+    /// DEFERRABLE INITIALLY DEFERRED: przy zatwierdzaniu transakcji.
+    Deferred,
 }
 
 /// Co zrobić z wierszami wskazującymi na usuwany (zmieniany) wiersz.
@@ -354,6 +369,8 @@ pub enum Alter {
     RenameTable(Name),
     RenameColumn(Name, Name),
     RenameConstraint(Name, Name),
+    /// `ALTER CONSTRAINT nazwa [NOT] DEFERRABLE ...` klucza obcego.
+    Constraint { name: Name, defer: Deferral },
 }
 
 #[derive(Debug, Clone, PartialEq)]

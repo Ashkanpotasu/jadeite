@@ -41,7 +41,7 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use super::ast::{Action, CheckOption, Expr, Identity, Name, Select, SequenceOptions};
+use super::ast::{Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
 use super::exec::ColumnInfo;
 use super::codec::{Reader, key_is_lossless, put_varint};
@@ -71,7 +71,8 @@ const CHECK_CASCADED: u8 = 2;
 /// Widok zmaterializowany: dane leżą w tabeli o tej samej nazwie, tu są tekst i zależności.
 const MATERIALIZED: u8 = 4;
 /// Wersja 6 (format 23): na końcu opcjonalne sortowania części indeksów (`[liczba][ix][część][nazwa]`).
-const TABLE_VERSION: u8 = 6;
+/// Wersja 7 (też format 23): za nimi ograniczenia DEFERRABLE.
+const TABLE_VERSION: u8 = 7;
 /// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
 const PARTIAL: u8 = 4;
 /// Indeks GIN (format 14): za częściami bajt klasy operatorów ([`Ops::code`]).
@@ -150,7 +151,10 @@ impl KeyOpt {
 pub struct Index {
     pub name: String,
     pub root: PageId,
+    /// Drzewo pilnuje, żeby klucze się nie powtarzały. Ograniczenie UNIQUE DEFERRABLE ma tu `false`, a swój tryb w `defer`.
     pub unique: bool,
+    /// UNIQUE DEFERRABLE: wpisy wyglądają jak w zwykłym indeksie, a powtórzenia sprawdza [`super::foreign`].
+    pub defer: Deferral,
     /// Powstał z ograniczenia UNIQUE (nie da się go usunąć przez DROP INDEX).
     pub constraint: bool,
     /// Części klucza: kolumny albo wyrażenia.
@@ -238,6 +242,7 @@ impl Index {
             name,
             root: 0,
             unique,
+            defer: Deferral::Never,
             constraint,
             parts,
             options,
@@ -264,6 +269,18 @@ impl Index {
     pub fn with_collations(mut self, collations: Vec<Option<String>>) -> Index {
         self.collations = collations;
         self
+    }
+
+    /// Ten sam indeks z ograniczeniem UNIQUE sprawdzanym według `defer`.
+    pub fn with_deferral(mut self, defer: Deferral) -> Index {
+        self.unique &= defer == Deferral::Never;
+        self.defer = defer;
+        self
+    }
+
+    /// Czy wartości nie mogą się powtarzać, także gdy sprawdzane są z opóźnieniem?
+    pub fn is_unique(&self) -> bool {
+        self.unique || self.defer != Deferral::Never
     }
 
     /// Opcje i-tej części klucza.
@@ -437,6 +454,7 @@ pub struct ForeignKey {
     pub target: Vec<String>,
     pub on_delete: Action,
     pub on_update: Action,
+    pub defer: Deferral,
 }
 
 #[derive(Debug, Clone)]
@@ -573,6 +591,11 @@ impl Table {
                 && ix.columns.iter().enumerate().all(|(i, &c)| ix.part_collation(i) == &self.columns[c].collation)
         })?;
         Some((Root::Fixed(ix.root), Some(ix), &ix.columns))
+    }
+
+    /// Czy po zapisie wierszy trzeba sprawdzać klucze ([`super::foreign::Effects::written`])?
+    pub fn checks_writes(&self) -> bool {
+        !self.foreign.is_empty() || self.indexes.iter().any(|ix| ix.defer != Deferral::Never)
     }
 
     /// Numery kolumn o tych nazwach.
@@ -752,6 +775,15 @@ fn encode_table(t: &Table) -> Vec<u8> {
         put_varint(&mut out, i as u64);
         put_varint(&mut out, j as u64);
         put_str(&mut out, n);
+    }
+    // ograniczenia DEFERRABLE: [0 = indeks UNIQUE, 1 = klucz obcy][numer][1 = INITIALLY DEFERRED]
+    let late = t.indexes.iter().enumerate().map(|(i, ix)| (0, i, ix.defer)).chain(t.foreign.iter().enumerate().map(|(i, f)| (1, i, f.defer)));
+    let late: Vec<_> = late.filter(|l| l.2 != Deferral::Never).collect();
+    put_varint(&mut out, late.len() as u64);
+    for (kind, i, defer) in late {
+        out.push(kind);
+        put_varint(&mut out, i as u64);
+        out.push(u8::from(defer == Deferral::Deferred));
     }
     out
 }
@@ -957,7 +989,7 @@ fn decode_table_in(name: &str, data: &[u8], lookup: Option<&dyn Lookup>) -> Resu
             let target = columns.iter().map(|_| r.string()).collect::<Result<_>>()?;
             let mut action = || ACTIONS.get(usize::from(r.u8()?)).copied().ok_or_else(corrupt);
             let (on_delete, on_update) = (action()?, action()?);
-            foreign.push(ForeignKey { name, columns, table, target, on_delete, on_update });
+            foreign.push(ForeignKey { name, columns, table, target, on_delete, on_update, defer: Deferral::Never });
         }
     }
     let materialized = match version {
@@ -977,6 +1009,22 @@ fn decode_table_in(name: &str, data: &[u8], lookup: Option<&dyn Lookup>) -> Resu
             let Some(ix) = indexes.get_mut(i) else { return Err(corrupt()) };
             let Some(slot) = ix.collations.get_mut(j) else { return Err(corrupt()) };
             *slot = Some(cname);
+        }
+    }
+    if version >= 7 {
+        for _ in 0..r.len()? {
+            let (kind, i) = (r.u8()?, r.len()?);
+            let defer = match r.u8()? {
+                0 => Deferral::Immediate,
+                1 => Deferral::Deferred,
+                _ => return Err(corrupt()),
+            };
+            let slot = match kind {
+                0 => indexes.get_mut(i).filter(|ix| ix.constraint && !ix.unique && !ix.columns.is_empty()).map(|ix| &mut ix.defer),
+                1 => foreign.get_mut(i).map(|f| &mut f.defer),
+                _ => None,
+            };
+            *slot.ok_or_else(corrupt)? = defer;
         }
     }
     r.finish()?;

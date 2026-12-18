@@ -5,8 +5,8 @@
 //! leży poziom niżej: najpierw powstają jej wiersze, a dopiero dla każdego z nich wiersze tej drugiej.
 //!
 //! To samo wywołanie w kilku miejscach zapytania to jedna funkcja ([`Bound::Srf`]). Moment liczenia zależy od miejsca:
-//! w GROUP BY przed grupowaniem, w PARTITION BY i ORDER BY okna przed oknami, w pozostałych na końcu – przed
-//! sortowaniem tylko wtedy, gdy ORDER BY od niej zależy.
+//! w GROUP BY przed grupowaniem, w pozostałych na końcu (za oknami) – przed sortowaniem tylko wtedy, gdy ORDER BY od
+//! niej zależy. W oknach (argumenty, PARTITION BY, ORDER BY) takich funkcji nie ma, jak w PostgreSQL.
 
 use std::cell::RefCell;
 
@@ -79,17 +79,16 @@ pub type Levels = Vec<Vec<FuncScan>>;
 
 #[derive(Debug, Clone, Default)]
 pub struct Expansion {
-    /// Etapy [`GROUP`], [`WINDOW`] i [`LAST`].
-    pub stages: [Levels; 3],
+    /// Etapy [`GROUP`] i [`LAST`].
+    pub stages: [Levels; 2],
     /// ORDER BY zależy od funkcji etapu [`LAST`], więc sortowane są dopiero gotowe wiersze.
     pub before_sort: bool,
 }
 
 /// Przed grupowaniem.
 pub const GROUP: usize = 0;
-/// Przed funkcjami okna.
-pub const WINDOW: usize = 1;
-pub const LAST: usize = 2;
+/// Po funkcjach okna.
+pub const LAST: usize = 1;
 
 impl Expansion {
     pub fn exprs(&self) -> impl Iterator<Item = &Bound> {
@@ -98,11 +97,6 @@ impl Expansion {
 
     pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut Bound> {
         self.stages.iter_mut().flatten().flatten().flat_map(|f| &mut f.args)
-    }
-
-    /// Ile kolumn dokłada etap.
-    pub fn width(&self, stage: usize) -> usize {
-        self.stages[stage].iter().map(Vec::len).sum()
     }
 }
 
@@ -167,7 +161,7 @@ struct Level {
     scans: Vec<Option<Scan>>,
 }
 
-pub struct Expanding([Vec<Level>; 3]);
+pub struct Expanding([Vec<Level>; 2]);
 
 impl Expanding {
     pub fn new(e: &Expansion) -> Expanding {

@@ -72,9 +72,12 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             + " fk.table_schema AS \"FKTABLE_SCHEM\", fk.table_name AS \"FKTABLE_NAME\", fk.column_name AS \"FKCOLUMN_NAME\","
             + " fk.ordinal_position::smallint AS \"KEY_SEQ\", " + rule("rc.update_rule") + " AS \"UPDATE_RULE\", "
             + rule("rc.delete_rule") + " AS \"DELETE_RULE\", rc.constraint_name AS \"FK_NAME\","
-            + " rc.unique_constraint_name AS \"PK_NAME\", " + importedKeyNotDeferrable + "::smallint AS \"DEFERRABILITY\""
+            + " rc.unique_constraint_name AS \"PK_NAME\", CASE WHEN tc.is_deferrable = 'NO' THEN " + importedKeyNotDeferrable
+            + " WHEN tc.initially_deferred = 'YES' THEN " + importedKeyInitiallyDeferred + " ELSE " + importedKeyInitiallyImmediate
+            + " END::smallint AS \"DEFERRABILITY\""
             + " FROM information_schema.referential_constraints rc"
             + " JOIN information_schema.key_column_usage fk ON fk.constraint_name = rc.constraint_name"
+            + " JOIN information_schema.table_constraints tc ON tc.constraint_name = fk.constraint_name AND tc.table_name = fk.table_name"
             + " JOIN information_schema.key_column_usage pk ON pk.constraint_name = rc.unique_constraint_name"
             + "  AND pk.ordinal_position = fk.position_in_unique_constraint WHERE true";
 

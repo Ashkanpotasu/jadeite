@@ -99,7 +99,7 @@ public final class JadeiteLiquibase4Database extends PostgresDatabase {
 
     @Override
     public boolean supportsInitiallyDeferrableColumns() {
-        return false;
+        return true;
     }
 
     @Override

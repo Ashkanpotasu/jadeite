@@ -30,7 +30,8 @@
         </createTable>
         <addPrimaryKey tableName="address" columnNames="id" constraintName="address_pk"/>
         <addForeignKeyConstraint baseTableName="address" baseColumnNames="person_id" constraintName="address_person_fk"
-                                 referencedTableName="person" referencedColumnNames="id" onDelete="CASCADE"/>
+                                 referencedTableName="person" referencedColumnNames="id" onDelete="CASCADE"
+                                 deferrable="true" initiallyDeferred="true"/>
         <createIndex tableName="address" indexName="address_city_idx"><column name="city"/></createIndex>
         <createIndex tableName="person" indexName="person_name_uidx" unique="true"><column name="name"/></createIndex>
         <createSequence sequenceName="ticket_seq" startValue="100" incrementBy="10"/>
@@ -47,7 +48,8 @@
         <dropDefaultValue tableName="person" columnName="active"/>
         <addNotNullConstraint tableName="person" columnName="age" defaultNullValue="18" columnDataType="INT"/>
         <dropNotNullConstraint tableName="person" columnName="age" columnDataType="INT"/>
-        <addUniqueConstraint tableName="address" columnNames="person_id, city" constraintName="address_person_city_uk"/>
+        <addUniqueConstraint tableName="address" columnNames="person_id, city" constraintName="address_person_city_uk"
+                             deferrable="true"/>
         <alterSequence sequenceName="ticket_seq" incrementBy="5"/>
     </changeSet>
 

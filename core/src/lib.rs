@@ -51,6 +51,7 @@ mod wal;
 #[cfg(test)]
 mod crash_tests;
 
+use std::cell::RefCell;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -74,7 +75,7 @@ pub use sql::{
 use btree::{BTree, Root, Source};
 use pager::{Pager, Snapshot, WriteView};
 use session::{Scope, ScopeMark};
-use sql::Settings;
+use sql::{Deferred, Settings};
 use storage::{FileStorage, MemStorage, Storage};
 
 /// Kiedy commit czeka na fizyczny zapis na nośnik (fsync).
@@ -343,7 +344,7 @@ impl Db {
         if p.is_select() {
             return Err(sql::unexpected_rows());
         }
-        let n = self.autocommit(owner, None, settings, |view| Ok(self.sql.run(view, p, sql, params, None, settings)?.0))?;
+        let n = self.autocommit(owner, None, settings, |view| Ok(self.sql.run(view, p, sql, params, None, settings, None)?.0))?;
         if p.is_vacuum() {
             self.pager.checkpoint_quiet()?;
         }
@@ -371,7 +372,7 @@ impl Db {
             // `FOR UPDATE` blokuje tylko na czas instrukcji: wiersze sprawdza z cudzymi blokadami (NOWAIT, SKIP LOCKED), nie zapisuje ich
             let nowait = p.lock().is_some_and(|l| l.nowait).then_some(Duration::ZERO);
             let rows = self.autocommit(owner, nowait, settings, |view| {
-                let rows = self.sql.run(view, p, sql, params, None, settings)?.1.ok_or_else(sql::no_rows)?;
+                let rows = self.sql.run(view, p, sql, params, None, settings, None)?.1.ok_or_else(sql::no_rows)?;
                 rows.into_ready()
             });
             return rows.map_err(|e| match e {
@@ -572,6 +573,8 @@ pub struct Transaction<'db> {
     started: i64,
     /// Ustawienia `SET` w tej transakcji.
     scope: Scope,
+    /// Sprawdzenia ograniczeń DEFERRABLE czekające na `commit`.
+    deferred: Deferred,
     /// Savepointy od najstarszego; ta sama nazwa może wystąpić kilka razy (działa ostatnia, jak w PostgreSQL).
     savepoints: Vec<SavepointMark>,
     /// Błąd przy istniejących savepointach: transakcja czeka na `ROLLBACK TO SAVEPOINT` albo rollback.
@@ -584,6 +587,7 @@ struct SavepointMark {
     name: String,
     pages: pager::Mark,
     settings: ScopeMark,
+    deferred: Deferred,
 }
 
 impl<'db> Transaction<'db> {
@@ -593,6 +597,7 @@ impl<'db> Transaction<'db> {
             db,
             started: sql::now(),
             scope: Scope::Detached(None),
+            deferred: Deferred::default(),
             savepoints: Vec::new(),
             failed: false,
             owner,
@@ -642,7 +647,7 @@ impl<'db> Transaction<'db> {
         match view.savepoint() {
             Ok(pages) => {
                 let settings = self.scope.mark();
-                self.savepoints.push(SavepointMark { name: name.to_string(), pages, settings });
+                self.savepoints.push(SavepointMark { name: name.to_string(), pages, settings, deferred: self.deferred.clone() });
                 Ok(())
             }
             Err(e) => {
@@ -664,6 +669,7 @@ impl<'db> Transaction<'db> {
         let mark = &self.savepoints[i];
         view.rollback_to(&mark.pages);
         self.scope.restore(&mark.settings);
+        self.deferred = mark.deferred.clone();
         self.savepoints.truncate(i + 1);
         self.failed = false;
         Ok(())
@@ -755,7 +761,7 @@ impl<'db> Transaction<'db> {
         if let Some(c) = p.savepoint() {
             return self.savepoint_command(c).map(|()| 0);
         }
-        self.sql(|view, scope| {
+        self.sql(|view, scope, deferred| {
             if p.is_select() {
                 return Err(sql::unexpected_rows());
             }
@@ -766,7 +772,7 @@ impl<'db> Transaction<'db> {
                 scope.command(&p, db.pager.sync_mode())?;
                 return Ok(0);
             }
-            Ok(db.sql.run(view, &p, sql, params, Some(started), &scope.current())?.0)
+            Ok(db.sql.run(view, &p, sql, params, Some(started), &scope.current(), Some(deferred))?.0)
         })
     }
 
@@ -777,28 +783,28 @@ impl<'db> Transaction<'db> {
     pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Rows<'static>> {
         let (db, started) = (self.db, self.started);
         let p = self.prepare(sql, params)?;
-        self.sql(|view, scope| {
+        self.sql(|view, scope, deferred| {
             if !p.returns_rows() {
                 return Err(sql::no_rows());
             }
             if p.is_session_command() {
                 return scope.command(&p, db.pager.sync_mode())?.ok_or_else(sql::no_rows);
             }
-            db.sql.run(view, &p, sql, params, Some(started), &scope.current())?.1.ok_or_else(sql::no_rows)
+            db.sql.run(view, &p, sql, params, Some(started), &scope.current(), Some(deferred))?.1.ok_or_else(sql::no_rows)
         })
     }
 
     /// Indeksy z uwzględnieniem zmian schematu tej transakcji – patrz [`Db::indexes`].
     /// Błąd odczytu przerywa transakcję, jak w [`execute`](Transaction::execute).
     pub fn indexes(&mut self) -> Result<Vec<IndexInfo>> {
-        self.sql(|view, _| sql::indexes(view))
+        self.sql(|view, _, _| sql::indexes(view))
     }
 
     /// Jak [`ReadTransaction::describe`], ze zmianami schematu tej transakcji. Błąd ją przerywa, jak każdy błąd SQL.
     #[doc(hidden)]
     pub fn describe(&mut self, sql: &str, params: &[Value]) -> Result<Description> {
         let db = self.db;
-        self.sql(|view, scope| {
+        self.sql(|view, scope, _| {
             let private = view.schema_changed();
             db.sql.describe_in(view, private, sql, params, &scope.current())
         })
@@ -816,7 +822,7 @@ impl<'db> Transaction<'db> {
 
     /// Instrukcja SQL w tej transakcji. Gdy trafi na cudzą blokadę wiersza, a transakcja jeszcze nic nie zmieniła, pisarz wraca
     /// na czas czekania (inni piszą dalej), a instrukcja wykonuje się od nowa; inaczej czeka z pisarzem w ręku.
-    fn sql<T>(&mut self, mut op: impl FnMut(&mut WriteView<'_>, &mut Scope) -> Result<T>) -> Result<T> {
+    fn sql<T>(&mut self, mut op: impl FnMut(&mut WriteView<'_>, &mut Scope, &RefCell<Deferred>) -> Result<T>) -> Result<T> {
         loop {
             let view = match &mut self.view {
                 Some(v) if !self.failed => v,
@@ -824,11 +830,15 @@ impl<'db> Transaction<'db> {
             };
             let retry = self.savepoints.is_empty() && view.untouched();
             let guard = rowlock::enter(&self.db.locks, self.owner, false, retry);
-            let result = op(view, &mut self.scope);
+            let before = retry.then(|| self.deferred.clone());
+            let deferred = RefCell::new(std::mem::take(&mut self.deferred));
+            let result = op(view, &mut self.scope, &deferred);
+            self.deferred = deferred.into_inner();
             let blocker = rowlock::take_retry();
             drop(guard);
             if let (Err(_), Some(b)) = (&result, blocker) {
                 self.view = None; // rollback: przed tą instrukcją nic się nie zmieniło
+                self.deferred = before.unwrap_or_default();
                 self.db.locks.wait_owner(self.owner, b)?;
                 self.view = Some(self.db.writer(self.owner, None)?);
                 continue;
@@ -842,7 +852,15 @@ impl<'db> Transaction<'db> {
 
     /// Zatwierdza transakcję. Po powrocie zmiany widzą nowi czytelnicy, a w trybie
     /// [`SyncMode::Full`] są też trwałe (chyba że sesja ma `synchronous_commit = off`). Przy błędzie transakcja jest wycofana.
+    ///
+    /// Najpierw sprawdza ograniczenia `DEFERRABLE` odłożone do końca transakcji; naruszenie wycofuje ją z tym samym błędem,
+    /// który dałaby instrukcja (`23503` albo `23505`).
     pub fn commit(mut self) -> Result<()> {
+        if !self.deferred.is_empty() && !self.failed {
+            let db = self.db;
+            self.savepoints.clear(); // nie ma już do czego wracać
+            self.sql(|view, scope, deferred| db.sql.check_deferred(view, &scope.current(), deferred))?;
+        }
         match self.view.take() {
             Some(_) if self.failed => Err(Error::TransactionAborted), // Drop widoku = rollback
             Some(v) => {

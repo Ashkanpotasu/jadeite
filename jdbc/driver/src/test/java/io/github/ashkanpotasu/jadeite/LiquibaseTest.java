@@ -118,6 +118,8 @@ class LiquibaseTest {
         String sql = run(url, "updateSql", Map.of());
         assertTrue(sql.contains("CREATE INDEX address_city_idx ON public.address(city)"), sql);
         assertTrue(sql.contains("photo BYTEA") && sql.contains("uid UUID"), sql);
+        assertTrue(sql.contains("ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED"), sql);
+        assertTrue(sql.contains("address_person_city_uk UNIQUE (person_id, city) DEFERRABLE"), sql);
 
         run(url, "update", Map.of());
         assertEquals(List.of("address", "city_list", "databasechangelog", "databasechangeloglock", "person"), tables(url));

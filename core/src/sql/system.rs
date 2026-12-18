@@ -3,7 +3,7 @@
 
 use std::cell::OnceCell;
 
-use super::ast::{Action, CheckOption, Identity};
+use super::ast::{Action, CheckOption, Deferral, Identity};
 use super::catalog::{self, Column, Table};
 use super::expr::{Binder, Session};
 use super::interval::IntervalFields;
@@ -36,26 +36,27 @@ struct Constraint<'a> {
     name: &'a str,
     kind: &'static str,
     columns: Vec<usize>,
+    defer: Deferral,
 }
 
 /// Ograniczenia tabeli oprócz NOT NULL.
 fn constraints(t: &Table) -> Vec<Constraint<'_>> {
     let mut out = Vec::new();
     if !t.primary_key.is_empty() {
-        out.push(Constraint { name: &t.pk_name, kind: "PRIMARY KEY", columns: t.primary_key.clone() });
+        out.push(Constraint { name: &t.pk_name, kind: "PRIMARY KEY", columns: t.primary_key.clone(), defer: Deferral::Never });
     }
     for ix in t.indexes.iter().filter(|ix| ix.constraint) {
-        out.push(Constraint { name: &ix.name, kind: "UNIQUE", columns: ix.columns.clone() });
+        out.push(Constraint { name: &ix.name, kind: "UNIQUE", columns: ix.columns.clone(), defer: ix.defer });
     }
     for f in &t.foreign {
-        out.push(Constraint { name: &f.name, kind: "FOREIGN KEY", columns: f.columns.clone() });
+        out.push(Constraint { name: &f.name, kind: "FOREIGN KEY", columns: f.columns.clone(), defer: f.defer });
     }
     for c in &t.checks {
         let mut columns = Vec::new();
         c.expr.visit_columns(&mut |_, n| columns.extend(t.column(&n.text)));
         columns.sort_unstable();
         columns.dedup();
-        out.push(Constraint { name: &c.name, kind: "CHECK", columns });
+        out.push(Constraint { name: &c.name, kind: "CHECK", columns, defer: Deferral::Never });
     }
     out
 }
@@ -265,7 +266,7 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                     };
                     match name {
                         "table_constraints" => {
-                            let rest = [text(c.kind), yes(false), yes(false), yes(true)];
+                            let rest = [text(c.kind), yes(c.defer != Deferral::Never), yes(c.defer == Deferral::Deferred), yes(true)];
                             rows.push([&id[..], &owner, &rest].concat());
                         }
                         "key_column_usage" if c.kind != "CHECK" => {

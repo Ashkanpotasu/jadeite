@@ -1879,7 +1879,7 @@ fn foreign_keys() {
         ("UPDATE c SET p = 77", "23503"), ("DROP TABLE p", "2BP01"), ("ALTER TABLE p DROP COLUMN id", "2BP01"), ("ALTER TABLE p DROP CONSTRAINT p_pkey", "2BP01"),
         ("CREATE TABLE x (a INT REFERENCES nope)", "42P01"), ("CREATE TABLE x (a INT REFERENCES p (a))", "42830"), ("CREATE TABLE x (a TEXT REFERENCES p)", "42804"),
         ("CREATE TABLE x (a NUMERIC REFERENCES p)", "0A000"), ("CREATE TABLE x (a INT REFERENCES p (a, b))", "42830"), ("CREATE TABLE x (a INT REFERENCES p (zz))", "42703"),
-        ("CREATE TABLE x (a INT REFERENCES p DEFERRABLE)", "0A000"), ("ALTER TABLE c ADD FOREIGN KEY (id) REFERENCES p", "23503"),
+        ("ALTER TABLE c ADD FOREIGN KEY (id) REFERENCES p", "23503"),
         ("CREATE UNIQUE INDEX pu ON p (b)", "ok"), ("CREATE TABLE x (b TEXT REFERENCES p (b))", "ok"), ("DROP INDEX pu", "2BP01"), ("DROP TABLE x", "ok"), ("DROP INDEX pu", "ok"),
         ("ALTER TABLE p ALTER id TYPE INT", "ok"), ("ALTER TABLE p ALTER id TYPE TEXT", "0A000"),
         ("ALTER TABLE p RENAME id TO pid", "ok"), ("ALTER TABLE p RENAME TO parent", "ok"), ("INSERT INTO c VALUES (9, 99)", "23503"), ("INSERT INTO c VALUES (9, 3)", "ok"),

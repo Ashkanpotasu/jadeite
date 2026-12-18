@@ -989,10 +989,10 @@ impl Query {
         }
         if !plan.windows.is_empty() {
             let mut rows = Vec::new();
-            while let Some(row) = self.expanded(expand::WINDOW, cx)? {
+            while let Some(row) = self.input(cx)? {
                 rows.push(row);
             }
-            let width = plan.expand.as_ref().map_or(0, |e| e.width(expand::WINDOW)) + match (&plan.group, &plan.from) {
+            let width = match (&plan.group, &plan.from) {
                 (Some(g), _) => g.keys.len() + g.aggregates.len(),
                 (None, from) => from.as_ref().map_or(0, |n| n.width),
             };

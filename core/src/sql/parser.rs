@@ -859,6 +859,9 @@ impl<'a> Parser<'a> {
             return Ok(Statement::Reset { name: Some(self.parameter_name()?) });
         }
         self.expect_kw("set")?;
+        if self.eat_kw("constraints") {
+            return self.set_constraints();
+        }
         let local = self.eat_kw("local");
         if !local && self.is_kw("session") && !self.is_kw_at(1, "authorization") && !self.is_kw_at(1, "characteristics") {
             self.advance();
@@ -867,7 +870,7 @@ impl<'a> Parser<'a> {
             let values = self.zone_value()?;
             return Ok(Statement::Set { name: Name { text: "TimeZone".into(), pos: self.pos() }, values, local });
         }
-        for special in [&["transaction"][..], &["session", "characteristics"], &["session", "authorization"], &["constraints"], &["role"], &["names"], &["schema"]] {
+        for special in [&["transaction"][..], &["session", "characteristics"], &["session", "authorization"], &["role"], &["names"], &["schema"]] {
             if special.iter().enumerate().all(|(n, kw)| self.is_kw_at(n, kw)) {
                 return Err(self.unsupported(&format!("SET {}", special.join(" ").to_uppercase())));
             }
@@ -1142,12 +1145,15 @@ impl<'a> Parser<'a> {
             self.expect_kw("key")?;
             let cols = self.names()?;
             self.set_primary_key(t, constraint, cols, pos)?;
-            return self.reject(&["deferrable", "initially", "include", "using"]);
+            self.reject(&["include", "using"])?;
+            return self.immediate_key();
         }
         if self.eat_kw("unique") {
             self.reject(&["nulls"])?;
-            t.unique.push((constraint, self.names()?));
-            return self.reject(&["deferrable", "initially", "include", "using"]);
+            let columns = self.names()?;
+            self.reject(&["include", "using"])?;
+            t.unique.push((constraint, columns, self.deferral()?));
+            return Ok(());
         }
         if self.eat_kw("foreign") {
             self.expect_kw("key")?;
@@ -1155,7 +1161,12 @@ impl<'a> Parser<'a> {
             return self.references(t, constraint, columns);
         }
         if self.is_kw("check") {
-            return self.check(t, constraint);
+            self.check(t, constraint)?;
+            let pos = self.pos();
+            return match self.deferral()? {
+                Deferral::Never => Ok(()),
+                _ => Err(sql_err_at("0A000", "CHECK constraints cannot be marked DEFERRABLE", pos)),
+            };
         }
         self.reject(&["exclude", "like"])?;
         if constraint.is_some() {
@@ -1201,6 +1212,7 @@ impl<'a> Parser<'a> {
                 nullable = true;
             } else if self.eat_kws(&["primary", "key"]) {
                 self.set_primary_key(t, constraint, vec![name.clone()], pos)?;
+                self.immediate_key()?;
             } else if self.eat_kw("default") {
                 let start = self.pos();
                 // NOT i porównania poza nawiasem należą już do następnych ograniczeń kolumny
@@ -1213,7 +1225,7 @@ impl<'a> Parser<'a> {
                 }
             } else if self.eat_kw("unique") {
                 self.reject(&["nulls"])?;
-                t.unique.push((constraint, vec![name.clone()]));
+                t.unique.push((constraint, vec![name.clone()], self.deferral()?));
             } else if self.is_kw("check") {
                 self.check(t, constraint)?;
             } else if self.is_kw("references") {
@@ -1258,7 +1270,13 @@ impl<'a> Parser<'a> {
                     return Err(sql_err_at("42601", msg, pos));
                 }
             } else {
-                self.reject(&["deferrable", "initially"])?;
+                // za UNIQUE i REFERENCES czyta je już `deferral`
+                let clause = [("DEFERRABLE", &["deferrable"][..]), ("NOT DEFERRABLE", &["not", "deferrable"]), ("INITIALLY", &["initially"])]
+                    .into_iter()
+                    .find(|(_, kws)| kws.iter().enumerate().all(|(n, kw)| self.is_kw_at(n, kw)));
+                if let Some((clause, _)) = clause {
+                    return Err(sql_err_at("42601", format!("misplaced {clause} clause"), pos));
+                }
                 if constraint.is_some() {
                     return Err(self.unexpected());
                 }
@@ -1287,16 +1305,70 @@ impl<'a> Parser<'a> {
                 on_delete = self.action()?;
             } else if self.eat_kws(&["on", "update"]) {
                 on_update = self.action()?;
-            } else if !self.eat_kws(&["not", "deferrable"]) && !self.eat_kws(&["initially", "immediate"]) {
+            } else {
                 break;
             }
         }
-        self.reject(&["deferrable", "initially"])?;
+        let defer = self.deferral()?;
         if self.is_kw("not") && self.is_kw_at(1, "valid") {
             return Err(self.unsupported("NOT VALID"));
         }
-        t.foreign.push((name, References { columns, table, target, on_delete, on_update }));
+        t.foreign.push((name, References { columns, table, target, on_delete, on_update, defer }));
         Ok(())
+    }
+
+    /// `[NOT] DEFERRABLE` i `INITIALLY DEFERRED | IMMEDIATE` za ograniczeniem, w dowolnej kolejności.
+    fn deferral(&mut self) -> Result<Deferral> {
+        let (mut deferrable, mut late) = (None, None);
+        loop {
+            let pos = self.pos();
+            let repeated = if self.eat_kw("deferrable") {
+                deferrable.replace(true).is_some()
+            } else if self.eat_kws(&["not", "deferrable"]) {
+                deferrable.replace(false).is_some()
+            } else if self.eat_kw("initially") {
+                let deferred = self.eat_kw("deferred");
+                if !deferred {
+                    self.expect_kw("immediate")?;
+                }
+                late.replace(deferred).is_some()
+            } else {
+                break;
+            };
+            if repeated {
+                return Err(sql_err_at("42601", "conflicting constraint properties", pos));
+            }
+            if deferrable == Some(false) && late == Some(true) {
+                return Err(sql_err_at("42601", "constraint declared INITIALLY DEFERRED must be DEFERRABLE", pos));
+            }
+        }
+        Ok(match (deferrable, late) {
+            (_, Some(true)) => Deferral::Deferred,
+            (Some(true), _) => Deferral::Immediate,
+            _ => Deferral::Never,
+        })
+    }
+
+    /// Klucz główny to ułożenie samej tabeli, więc dwa wiersze nie mogą mieć go jednakowego nawet przez chwilę.
+    fn immediate_key(&mut self) -> Result<()> {
+        let pos = self.pos();
+        match self.deferral()? {
+            Deferral::Never => Ok(()),
+            _ => Err(sql_err_at("0A000", "a DEFERRABLE primary key is not supported (UNIQUE and FOREIGN KEY can be deferred)", pos)),
+        }
+    }
+
+    /// `SET CONSTRAINTS { ALL | nazwy } { DEFERRED | IMMEDIATE }`
+    fn set_constraints(&mut self) -> Result<Statement> {
+        let names = match self.eat_kw("all") {
+            true => None,
+            false => Some(self.comma_list(Self::table_name)?),
+        };
+        let deferred = self.eat_kw("deferred");
+        if !deferred {
+            self.expect_kw("immediate")?;
+        }
+        Ok(Statement::SetConstraints { names, deferred })
     }
 
     fn action(&mut self) -> Result<Action> {
@@ -1710,6 +1782,16 @@ impl<'a> Parser<'a> {
         if !self.eat_kw("alter") {
             let Tok::Word(w) = self.peek() else { return Err(self.unexpected()) };
             return Err(self.unsupported(&format!("ALTER TABLE ... {}", w.to_uppercase())));
+        }
+        if self.eat_kw("constraint") {
+            let name = self.name()?;
+            self.reject(&["enforced", "inherit", "no"])?;
+            let start = self.i;
+            let defer = self.deferral()?;
+            if self.i == start {
+                return Err(self.unexpected());
+            }
+            return Ok(Alter::Constraint { name, defer });
         }
         self.eat_kw("column");
         let column = self.name()?;

@@ -1131,6 +1131,54 @@ class DriverTest {
         }
     }
 
+    /** Ograniczenia DEFERRABLE: błąd wychodzi dopiero z {@code commit()}, jak w PostgreSQL. */
+    @Test
+    void deferrableConstraints() throws Exception {
+        try (Connection c = open()) {
+            exec(c, "CREATE TABLE p (id INT PRIMARY KEY)");
+            exec(c, "CREATE TABLE c (id INT PRIMARY KEY, a INT CONSTRAINT ca REFERENCES p DEFERRABLE INITIALLY DEFERRED,"
+                    + " b INT CONSTRAINT cb REFERENCES p DEFERRABLE, d INT CONSTRAINT cd REFERENCES p, pos INT UNIQUE DEFERRABLE)");
+            assertEquals(List.of("ca|" + DatabaseMetaData.importedKeyInitiallyDeferred, "cb|" + DatabaseMetaData.importedKeyInitiallyImmediate,
+                    "cd|" + DatabaseMetaData.importedKeyNotDeferrable),
+                    rows(c.getMetaData().getImportedKeys(null, null, "c"), "FK_NAME", "DEFERRABILITY").stream().sorted().toList());
+            assertEquals(List.of("c_pkey|f", "c_pos_key|f"),
+                    rows(c.getMetaData().getIndexInfo(null, null, "c", true, false), "INDEX_NAME", "NON_UNIQUE").stream().sorted().toList());
+
+            c.setAutoCommit(false);
+            exec(c, "INSERT INTO c VALUES (1, 1, NULL, NULL, 1)");
+            exec(c, "INSERT INTO p VALUES (1)");
+            c.commit();
+            exec(c, "INSERT INTO c VALUES (2, 2)");
+            SQLException e = assertThrows(SQLException.class, c::commit);
+            assertEquals("23503", e.getSQLState());
+            assertInstanceOf(SQLIntegrityConstraintViolationException.class, e);
+            // po nieudanym commit transakcja jest wycofana, a połączenie działa dalej
+            assertEquals("1", one(c, "SELECT count(*) FROM c"));
+            c.rollback();
+
+            // SET CONSTRAINTS jako pierwsza instrukcja, savepoint cofa późniejsze sprawdzenia
+            exec(c, "SET CONSTRAINTS ALL DEFERRED");
+            exec(c, "INSERT INTO c VALUES (3, NULL, 1, NULL, 1)");
+            Savepoint s = c.setSavepoint();
+            exec(c, "INSERT INTO c VALUES (4, NULL, 4)");
+            c.rollback(s);
+            exec(c, "UPDATE c SET pos = 2 WHERE id = 1");
+            c.commit();
+            assertEquals("23503", assertThrows(SQLException.class, () -> exec(c, "INSERT INTO c VALUES (4, NULL, 4)")).getSQLState());
+            c.rollback();
+            exec(c, "SET CONSTRAINTS c_pos_key DEFERRED");
+            exec(c, "UPDATE c SET pos = 1");
+            // włączenie autocommit zatwierdza transakcję, więc też sprawdza
+            assertEquals("23505", assertThrows(SQLException.class, () -> c.setAutoCommit(true)).getSQLState());
+            c.rollback();
+
+            c.setReadOnly(true);
+            exec(c, "SET CONSTRAINTS ALL DEFERRED");
+            assertEquals("2", one(c, "SELECT count(*) FROM c"));
+            c.rollback();
+        }
+    }
+
     @Test
     void savepoints() throws Exception {
         try (Connection c = open()) {

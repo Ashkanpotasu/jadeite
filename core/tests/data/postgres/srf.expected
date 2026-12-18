@@ -1,0 +1,99 @@
+generate_series(1, 3)	1\n2\n3
+generate_series(1, 0)	
+generate_series(3, 1, -1)	3\n2\n1
+generate_series(1, NULL)	
+unnest(ARRAY['a', NULL, 'c'])	a\n<NULL>\nc
+unnest(ARRAY[[1, 2], [3, 4]])	1\n2\n3\n4
+unnest(ARRAY[1, 2], ARRAY[3, 4])	ERROR 42883
+generate_series(1, 2), 'x'	1|x\n2|x
+generate_series(1, 3), generate_series(1, 2)	1|1\n2|2\n3|<NULL>
+generate_series(1, 2), unnest(ARRAY['a', 'b', 'c']), 7	1|a|7\n2|b|7\n<NULL>|c|7
+generate_series(1, 0), generate_series(1, 2)	<NULL>|1\n<NULL>|2
+generate_series(1, 0), 5	
+generate_series(1, 3) * 10 + 1	11\n21\n31
+generate_series(1, 2) + generate_series(1, 3)	2\n4\n<NULL>
+generate_series(1, 4) % 2 = 0	f\nt\nf\nt
+nullif(generate_series(1, 3), 2)	1\n<NULL>\n3
+greatest(generate_series(1, 3), 2)	2\n2\n3
+'n' || generate_series(1, 2)	n1\nn2
+generate_series(1, 3)::text || '.'	1.\n2.\n3.
+jsonb_array_elements('[1, "a", null]')	1\n"a"\nnull
+jsonb_array_elements_text('[1, "a", null]')	1\na\n<NULL>
+json_array_elements('[1, {"a": 2}]')	1\n{"a": 2}
+jsonb_object_keys('{"b": 1, "a": 2}')	a\nb
+jsonb_array_elements('{}')	ERROR 22023
+regexp_matches('a1b2', '[a-z](\d)', 'g')	{1}\n{2}
+regexp_split_to_table('a,b,c', ',')	a\nb\nc
+regexp_matches('abc', 'x')	
+jsonb_path_query('[1, 2, 3]', '$[*] ? (@ > 1)')	2\n3
+generate_subscripts(ARRAY['x', 'y'], 1)	1\n2
+generate_series('2026-01-01'::timestamp, '2026-01-02', '12 hours')	2026-01-01 00:00:00\n2026-01-01 12:00:00\n2026-01-02 00:00:00
+generate_series(1, 3, 0)	ERROR 22023
+generate_series(1, generate_series(1, 3))	1\n1\n2\n1\n2\n3
+generate_series(1, 3), generate_series(1, generate_series(1, 2))	1|1\n2|1\n2|2
+generate_series(1, generate_series(1, 2)), generate_series(5, 6)	1|5\n1|6\n2|6
+unnest(ARRAY[generate_series(1, 2), 9])	1\n9\n2\n9
+generate_series(generate_series(1, 2), generate_series(2, 3))	1\n2\n2\n3
+x, generate_series(1, x) FROM (VALUES (1), (2), (3)) v(x)	1|1\n2|1\n2|2\n3|1\n3|2\n3|3
+x, generate_series(2, x) FROM (VALUES (1), (2), (3)) v(x)	2|2\n3|2\n3|3
+x, unnest(a) FROM (VALUES (1, ARRAY['p', 'q']), (2, '{}'), (3, NULL), (4, ARRAY['r'])) v(x, a)	1|p\n1|q\n4|r
+x, unnest(a) FROM (VALUES (1, ARRAY['p', 'q']), (2, '{}'), (3, NULL), (4, ARRAY['r'])) v(x, a) WHERE x > 1	4|r
+x, unnest(a) AS e FROM (VALUES (1, ARRAY[5, 3]), (2, ARRAY[4])) v(x, a) ORDER BY e	1|3\n2|4\n1|5
+x, unnest(a) AS e FROM (VALUES (1, ARRAY[5, 3]), (2, ARRAY[4])) v(x, a) ORDER BY x DESC	2|4\n1|5\n1|3
+x, unnest(a) FROM (VALUES (1, ARRAY[5, 3]), (2, ARRAY[4])) v(x, a) ORDER BY unnest(a) DESC	1|5\n2|4\n1|3
+x, unnest(a) FROM (VALUES (1, ARRAY[5, 3]), (2, ARRAY[4])) v(x, a) ORDER BY 2 LIMIT 2	1|3\n2|4
+x, generate_series(2, x) FROM (VALUES (1), (2), (3)) v(x) ORDER BY x LIMIT 2	2|2\n3|2
+x, generate_series(2, x) FROM (VALUES (1), (2), (3)) v(x) ORDER BY x LIMIT 1 OFFSET 1	3|2
+x FROM (VALUES (2), (1)) v(x) ORDER BY generate_series(1, x), x	1\n2\n2
+x FROM (VALUES (2), (1)) v(x) ORDER BY generate_series(1, x) DESC, x	2\n1\n2
+generate_series(1, 1000000000) LIMIT 2	1\n2
+DISTINCT unnest(ARRAY[3, 1, 3, 2]) ORDER BY 1	1\n2\n3
+DISTINCT unnest(ARRAY[3, 1, 3, 2]) ORDER BY 1 LIMIT 2	1\n2
+DISTINCT x % 2, generate_series(1, 2) FROM generate_series(1, 4) x ORDER BY 1, 2	0|1\n0|2\n1|1\n1|2
+(SELECT unnest(ARRAY[1, 2]))	ERROR 21000
+(SELECT unnest(ARRAY[1]))	1
+ARRAY(SELECT unnest(ARRAY[3, 1, 2]) ORDER BY 1)	{1,2,3}
+2 IN (SELECT unnest(ARRAY[1, 2]))	t
+EXISTS (SELECT unnest('{}'::int[]))	f
+* FROM (SELECT x, unnest(ARRAY[x, 9]) AS u FROM generate_series(1, 3) x) s WHERE u = 9 AND x < 3	1|9\n2|9
+* FROM (SELECT x, unnest(ARRAY[x, 9]) AS u FROM generate_series(1, 3) x) s WHERE x = 2	2|2\n2|9
+generate_series(1, 2) UNION ALL SELECT unnest(ARRAY[7, 8])	1\n2\n7\n8
+unnest(ARRAY['a', 'b', 'a']) AS t, count(*) GROUP BY t ORDER BY t	a|2\nb|1
+unnest(a) AS t, count(*) FROM (VALUES (1, ARRAY['p', 'q']), (2, ARRAY['p'])) v(x, a) GROUP BY t ORDER BY 2 DESC, 1	p|2\nq|1
+upper(unnest(a)), count(*), min(x) FROM (VALUES (1, ARRAY['p', 'q']), (2, ARRAY['p'])) v(x, a) GROUP BY 1 ORDER BY 1	P|2|1\nQ|1|1
+unnest(a), count(*) FROM (VALUES (1, ARRAY['p', 'q']), (2, ARRAY['p'])) v(x, a) GROUP BY a ORDER BY a, 1	p|1\np|1\nq|1
+unnest(a), x FROM (VALUES (1, ARRAY['p', 'q']), (2, ARRAY['p'])) v(x, a) GROUP BY x	ERROR 42803
+unnest(a) FROM (VALUES (1, ARRAY['p', 'q']), (2, ARRAY['p'])) v(x, a) GROUP BY upper(unnest(a))	ERROR 42803
+count(*), generate_series(1, count(*)) FROM generate_series(1, 3) g	3|1\n3|2\n3|3
+sum(x), generate_series(1, 2) FROM generate_series(1, 3) x	6|1\n6|2
+count(*) GROUP BY generate_series(1, 2)	1\n1
+generate_series(1, 2), count(*) GROUP BY generate_series(1, 2) ORDER BY 1	1|1\n2|1
+generate_series(1, count(*)) FROM generate_series(1, 3) g GROUP BY 1	ERROR 42803
+unnest(ARRAY['a', 'b']) AS t, count(*) GROUP BY t HAVING count(*) > 1	
+generate_series(1, 3), row_number() OVER ()	1|1\n2|1\n3|1
+x, generate_series(1, x), sum(x) OVER (ORDER BY x) FROM (VALUES (1), (2)) v(x)	1|1|1\n2|1|3\n2|2|3
+generate_series(1, row_number() OVER (ORDER BY x)), x FROM (VALUES (1), (2)) v(x)	1|1\n1|2\n2|2
+unnest(ARRAY[2, 1]) AS u, row_number() OVER (ORDER BY unnest(ARRAY[2, 1])) ORDER BY 1	ERROR 0A000
+x, row_number() OVER (PARTITION BY unnest(ARRAY[1, 2]) ORDER BY x) FROM (VALUES (1), (2)) v(x) ORDER BY 1, 2	ERROR 0A000
+1 WHERE generate_series(1, 2) = 1	ERROR 0A000
+1 WHERE unnest(ARRAY[true])	ERROR 0A000
+count(*) HAVING generate_series(1, 2) > 0	ERROR 0A000
+1 LIMIT generate_series(1, 2)	ERROR 0A000
+1 OFFSET generate_series(1, 2)	ERROR 0A000
+sum(generate_series(1, 3))	ERROR 0A000
+count(*) FILTER (WHERE generate_series(1, 3) > 1)	ERROR 0A000
+sum(generate_series(1, 3)) OVER ()	ERROR 0A000
+sum(1) OVER (ROWS generate_series(1, 3) PRECEDING)	ERROR 0A000
+CASE WHEN true THEN generate_series(1, 3) END	ERROR 0A000
+CASE generate_series(1, 3) WHEN 1 THEN 2 END	ERROR 0A000
+coalesce(generate_series(1, 3), 1)	ERROR 0A000
+1 FROM (VALUES (1)) v(x) JOIN (VALUES (1)) w(y) ON generate_series(1, 2) = 1	ERROR 0A000
+* FROM (VALUES (generate_series(1, 2))) v(x)	ERROR 0A000
+generate_series(1, 2) OVER ()	ERROR 42809
+generate_series(DISTINCT 1, 2)	ERROR 42809
+* FROM unnest(ARRAY[generate_series(1, 2)])	ERROR 0A000
+* FROM abs(generate_series(1, 2))	ERROR 0A000
+x, generate_series(1, 2) FROM (VALUES (1)) v(x) FOR UPDATE	ERROR 0A000
+nope(generate_series(1, 2))	ERROR 42883
+unnest(5)	ERROR 42883
+unnest('{1,2}')	ERROR 42725

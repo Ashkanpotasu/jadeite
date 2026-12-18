@@ -269,6 +269,9 @@ impl Conn {
                 }
             });
         }
+        if info.constraints && self.read_only {
+            return Ok(Outcome::Count(0)); // bez zapisów nie ma czego odkładać
+        }
         if info.writes && self.read_only {
             let verb = match info.lock {
                 Some(l) => format!("SELECT {}", l.clause),

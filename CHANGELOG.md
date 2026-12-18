@@ -16,6 +16,10 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   `COLLATE` on columns, expressions, index keys, `ORDER BY`, `ON CONFLICT` targets and `ALTER COLUMN ... TYPE`. A case-insensitive column
   works in primary keys, `UNIQUE`, foreign keys, joins, `GROUP BY`, `DISTINCT`, `LIKE` and arrays. `information_schema` lists collations.
 - **`ALTER INDEX [IF EXISTS] ... RENAME TO`**, also for the index of a primary key or `UNIQUE` constraint (the constraint is renamed with it).
+- **`DEFERRABLE` foreign keys and `UNIQUE` constraints**, as in PostgreSQL: `INITIALLY DEFERRED` or `SET CONSTRAINTS ... DEFERRED` moves the check
+  to the end of the transaction, so rows can be inserted in any order and positions in a list can be swapped. A violation then comes from
+  `commit` (`23503`, `23505`) and the transaction is rolled back. Also `ALTER TABLE ... ALTER CONSTRAINT`, the `DEFERRABILITY` column in JDBC metadata and the
+  `deferrable` and `initiallyDeferred` attributes of `addForeignKeyConstraint` and `addUniqueConstraint` in Liquibase. A deferrable `PRIMARY KEY` is not supported (`0A000`).
 - **`encode` and `decode`** with the formats `hex`, `base64`, `base64url`, `base32hex` and `escape`.
 - **Named arguments:** `make_interval(days => 3)`, `jsonb_set(..., create_if_missing => false)` and other built-in functions whose parameters have
   names in PostgreSQL; the older `:=` works too.

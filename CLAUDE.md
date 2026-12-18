@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: **20e** (funkcje zwracające wiersze w liście SELECT – **czeka na commit właściciela**, potem na `srf.expected` z zadania CI `postgres`). 0.7.0 jest w Maven Central od 18 grudnia 2026.
-Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Następny krok: ostatnia część punktu 4 z „Plan 0.8.0” (`DEFERRABLE`).
+Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: **20f** (`DEFERRABLE` – **czeka na commit właściciela**, razem z `srf.expected`). 0.7.0 jest w Maven Central od 18 grudnia 2026.
+Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Punkt 4 z „Plan 0.8.0” jest skończony, następny: punkt 5 (próby z aplikacjami).
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -124,7 +124,7 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
 1. ✅ **20a** Agregaty: `string_agg` (`text` i `bytea`), `json_agg`/`json_object_agg`, `FILTER (WHERE ...)` (też w oknach) i `ORDER BY` wewnątrz agregatu (18 grudnia 2026).
 2. ✅ **20b** Zmniejszanie pliku (`VACUUM`): pakowanie pofragmentowanych B+drzew i grafów HNSW oraz fizyczne skracanie pliku po usunięciu danych (18 grudnia 2026).
 3. ✅ **20c** `COLLATE`: sortowania językowe (ICU) i porównania bez wielkości liter (18 grudnia 2026).
-4. Braki ważne dla migracji: ✅ **20d** `ALTER INDEX ... RENAME`, `encode`/`decode`, argumenty z nazwą, ✅ **20e** funkcje zwracające wiersze w liście SELECT (18 grudnia 2026); zostało `DEFERRABLE`.
+4. ✅ Braki ważne dla migracji: ✅ **20d** `ALTER INDEX ... RENAME`, `encode`/`decode`, argumenty z nazwą, ✅ **20e** funkcje zwracające wiersze w liście SELECT, ✅ **20f** `DEFERRABLE` (18 grudnia 2026).
 5. Próby z kolejnymi prawdziwymi aplikacjami.
 6. Wydajność: UPDATE, zapis masowy i krótki zakres z JOIN-em (SQLite prowadzi w nich po ok. 1,2×).
 7. HNSW: mała grupa prawie jednakowych wektorów, daleka od reszty, bywa po `CREATE INDEX`/`REINDEX` nieosiągalna (znalezione w 19m, było też w 0.6.0); sprawdzić, jak robi to pgvector.
@@ -230,11 +230,11 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/ddl.rs` | CREATE/ALTER/DROP; `rebuild` przepisuje tabelę do nowych drzew |
 | `src/sql/view.rs` | Widoki (0.2.0): `Recorder` (relacje, kolumny i gwiazdki zebrane przy planowaniu), normalizacja tekstu, `create_view` (reguły OR REPLACE, cykle), zależności (`before_drop` → 2BP01/CASCADE, `before_type_change`, `before_rename` przepisuje teksty), `check`; zapis przez widok (`writable` → `Writable`, `CHECK OPTION`, `updatability`) |
 | `src/sql/matview.rs` | Widoki zmaterializowane (0.2.0): `create` (wiązanie jak widok + tabela z wierszami), `refresh` (reguły `CONCURRENTLY`, `exec::replace_rows`) |
-| `src/sql/foreign.rs` | Klucze obce: `Effects` zbiera kaskady i sprawdzenia, `settle` na końcu instrukcji |
+| `src/sql/foreign.rs` | Klucze obce i UNIQUE DEFERRABLE: `Effects` zbiera kaskady i sprawdzenia, `settle` na końcu instrukcji, `Deferred` = sprawdzenia odłożone do końca transakcji; testy `tests/deferrable.rs` |
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–23 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS, 21 z typem `jsonpath`, `format21_indexes` i 22 z tymi samymi indeksami w starym i krótkim zapisie, 23 z sortowaniami (`tests/collate.rs`) – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture`/`write_format20_fixture`/`write_format21_fixture`/`write_format22_fixture` z `#[ignore]`) |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–23 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS, 21 z typem `jsonpath`, `format21_indexes` i 22 z tymi samymi indeksami w starym i krótkim zapisie, 23 z sortowaniami (`tests/collate.rs`) i ograniczeniami DEFERRABLE (`format23_deferrable`, `tests/deferrable.rs`) – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture`/`write_format20_fixture`/`write_format21_fixture`/`write_format22_fixture` z `#[ignore]`) |
 | `tests/differential.rs`, `tests/corruption.rs` | Testy losowe bez wzorca z zewnątrz (audyt, grudzień 2026): te same zapytania na tabeli z indeksami i bez nich (każdy sposób dostępu musi dać to co pełny skan; też po zmianach danych i z pamięci planów), zapis przez widoki z `CHECK OPTION` wobec modelu reguł PostgreSQL; strony uszkodzone z poprawną sumą kontrolną – nigdy panika, przepełnienie stosu ani pętla. Rundy i ziarno: `JADEITE_DIFF_ROUNDS`/`JADEITE_DIFF_SEED`, `JADEITE_CORRUPT_ROUNDS`/`JADEITE_CORRUPT_SEED` (dłuższe przebiegi przy zmianach planera lub formatu) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami); linia `-- timezone: ...` w `.sql` ustawia strefę sesji |
 | `tests/row_locks.rs` | Blokady wierszy z wielu wątków: osłona, `SKIP LOCKED`/`NOWAIT`, savepointy, 40P01, klucze obce i DDL, „cała baza”, przelewy bez zgubionych zmian |
@@ -254,7 +254,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `jdbc/…/JadeiteDatabaseMetaData.java` | `DatabaseMetaData`: zapytania SQL do `information_schema` z kolumnami wg JDBC, nazwy typów jak `udt_name` w PostgreSQL; `getIndexInfo` z `jd_indexes` podanego jako `VALUES` |
 | `jdbc/…/hibernate/JadeiteDialect{,Resolver}.java`, `JadeiteServiceContributor.java`, `src/main/hibernate5/…/JadeiteHibernate5Dialect.java` | Dialekt Hibernate (`PostgreSQLDialect` 16 z poprawkami) i jego wykrywanie (`META-INF/services`); osobny dialekt dla Hibernate 5.6 (0.7.0, 19i) |
 | `jdbc/…/flyway/Jadeite{DatabaseType,Database,Connection,Schema,Table,Parser}.java` | Wtyczka Flyway (`META-INF/services/org.flywaydb.core.extensibility.Plugin`), wzorowana na SQLite |
-| `jdbc/…/liquibase/Jadeite{Database,Liquibase4Database,ServiceLocator,BlobType,UuidType,IntervalType,CreateIndexGenerator,SequenceSnapshotGenerator,ColumnExistsPrecondition,ViewDefinitionGenerator}.java`, `Support.java`, `CatalogQueries.java` | Wtyczka Liquibase (pliki `META-INF/services/liquibase.*`): baza z rodziny `AbstractPostgresDatabase` bez `pg_catalog`; osobna klasa dla Liquibase 4 |
+| `jdbc/…/liquibase/Jadeite{Database,Liquibase4Database,ServiceLocator,BlobType,UuidType,IntervalType,CreateIndexGenerator,UniqueConstraintGenerator,SequenceSnapshotGenerator,ColumnExistsPrecondition,ViewDefinitionGenerator}.java`, `Support.java`, `CatalogQueries.java` | Wtyczka Liquibase (pliki `META-INF/services/liquibase.*`): baza z rodziny `AbstractPostgresDatabase` bez `pg_catalog`; osobna klasa dla Liquibase 4 |
 | `scripts/third-party.py` | `THIRD-PARTY-NOTICES`: biblioteki Rusta wkompilowane w `jadeite-ffi` na 8 platformach (bez makr proceduralnych) z tekstami licencji z ich katalogów; `--check` w CI. **Po każdej zmianie zależności Rusta uruchom go i zatwierdź wynik** |
 | `.github/workflows/ci.yml` | CI: `rust` (testy na 5 systemach, clippy i debug na Linuksie x64), `native` (8 bibliotek: glibc w `manylinux_2_28`, musl w `rust:alpine` z `-crt-static`, macOS arm64 krzyżowo na maszynie Intel `macos-15-intel` – maszyn arm64 bywa brak), `java`/`java-alpine` (`./mvnw test` z JAR-em zawierającym wszystkie biblioteki; buduje JDK 25, testy na 25, 17, 21 i 22 przez `-Djvm`), `release` przy tagu `v*` |
 | `.github/actions/rust/` | Instalacja rustup (gdy obraz go nie ma, np. `windows-11-arm`) + stabilny Rust z clippy |
@@ -443,6 +443,8 @@ Wersja 23 dodała sortowania (`sql/collation.rs`). Katalog: klucz `[7] "public" 
 Opis tabeli w wersji 6: kolumna z flagą `32` ma zapisaną nazwę sortowania, a na końcu opisu jest `[liczba]` i na każdą część indeksu z jawnym `COLLATE` `[numer indeksu][numer części][nazwa]`.
 Klucz tekstu z sortowaniem ICU (kolumna, część indeksu, element tablicy): klucz sortowania ICU z `00` → `00 FF`, koniec `00 00`, a przy sortowaniu deterministycznym jeszcze bajty tekstu + `00`. Taki klucz nie
 odtwarza wartości, więc kolumna w kluczu głównym jest też w wierszu. Sortowania bajtowe (`C`, `default`, `POSIX`, `C.UTF-8`) mają klucz jak dotąd. Numer 23 przy CREATE/ALTER, jak przy wersji 9.
+W tej samej wersji (23 nie była wydana) ograniczenia DEFERRABLE: opis tabeli w wersji 7 ma na końcu `[liczba]` i na każde `[0 = indeks UNIQUE, 1 = klucz obcy][numer][1 = INITIALLY DEFERRED, 0 = IMMEDIATE]`. Indeks UNIQUE DEFERRABLE ma flagę
+ograniczenia bez flagi UNIQUE, a jego wpisy wyglądają jak w zwykłym indeksie (klucz wiersza na końcu klucza).
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -920,9 +922,13 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Pilnuje tego `differential.rs` (kolumny `sc`, `sp`, `ac`). Sprzeczne sortowania dwóch kolumn → 42P22 (u nas już przy wiązaniu), w UNION 42P21. Klucz obcy z sortowaniem niedeterministycznym wymaga tego samego po obu
   stronach (42P21). Regex i `ILIKE` przy niedeterministycznym → 0A000, jak w PostgreSQL. **Wersja ICU jest częścią danych w indeksach**: podbicie `icu_collator` może zmienić klucze (pilnuje `format23_file_opens`)
   i wymaga wtedy `REINDEX` i informacji w changelogu. `Derivation` ma 16 B, a rzadkie gałęzie `bind` są w osobnych funkcjach, bo inaczej stos rekurencji rósł o połowę.
-- **Funkcje zwracające wiersze w SELECT (0.8.0, 20e)**: wyniki są kolumnami za wierszem, jak wyniki okien. Etapy jak `ProjectSet` w PostgreSQL: `GROUP` (użyte w GROUP BY), `WINDOW` (w PARTITION BY/ORDER BY okna),
+- **Funkcje zwracające wiersze w SELECT (0.8.0, 20e)**: wyniki są kolumnami za wierszem, jak wyniki okien. Etapy jak `ProjectSet` w PostgreSQL: `GROUP` (użyte w GROUP BY) i
   `LAST` (reszta; przed sortowaniem tylko, gdy ORDER BY od nich zależy, inaczej po nim, i wtedy LIMIT nie ogranicza sortowania ani nie mówi planerowi, ile wierszy potrzeba). Domyślnie są niedozwolone (`Binder::srfs` =
   `Err(powód)`); **nowe miejsce, w którym PostgreSQL je dopuszcza, musi ustawić `Ok`**, a nowe przejście po wyrażeniach planu – objąć `Expansion::exprs`.
+- **`DEFERRABLE` (0.8.0, 20f, `foreign::Deferred`)**: transakcja pamięta klucze (nie wyniki), `Transaction::commit` sprawdza je przed zapisem do WAL; autocommit (`Env::deferred` = `None`) sprawdza wszystko na końcu instrukcji.
+  Akcji (`CASCADE`, `RESTRICT`...) nie odkłada się nigdy. **`Index::unique` znaczy „drzewo pilnuje powtórzeń”**: przy UNIQUE DEFERRABLE jest `false`, a pytanie „czy to ograniczenie unikalne” zadaje `is_unique()`. Nowa droga zapisu wierszy musi
+  wołać `Effects::written`, gdy `Table::checks_writes()`. Zmiana tabeli z czekającymi kluczami → 55006 (`Env::check_unused` – dodaj ją do każdej nowej instrukcji, która zmienia albo usuwa tabelę).
+  W JDBC `SET CONSTRAINTS` bierze pisarza od razu, bo tryb należy do transakcji piszącej.
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
   idzie jako `double precision`, `numeric` zostaje `numeric`; `extract` zwraca `numeric` (sekundy ze skalą 6), `date_part` – `double`;
   `date_trunc(date)` daje `timestamptz`. Składnia specjalna (`extract(f FROM x)`, `substring(x FROM a FOR b)`, `position(a IN b)`,
@@ -1047,7 +1053,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Podpowiedzi (`hint`) są tylko w części błędów (patrz „Podpowiedzi w błędach”); pozostałe podpowiedzi PostgreSQL można dopisać później.
 - `ORDER BY ... LIMIT` nad JOIN-em kończy wcześniej tylko, gdy wszystkie kolumny ORDER BY są z jednej tabeli (18s); równość z warunku JOIN-a
   (`c.id = 5` przy `c.id = i.cat_id`) nie przechodzi na drugą tabelę.
-- SQL: brak `DEFERRABLE`, `ALTER INDEX` poza `RENAME TO`, `ADD GENERATED` w ALTER; brak `EXCLUDE` w oknach, dziedziczenia okien, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
+- SQL: brak `PRIMARY KEY DEFERRABLE`, `ALTER INDEX` poza `RENAME TO`, `ADD GENERATED` w ALTER; brak `EXCLUDE` w oknach, dziedziczenia okien, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);
   klucz główny i indeksu

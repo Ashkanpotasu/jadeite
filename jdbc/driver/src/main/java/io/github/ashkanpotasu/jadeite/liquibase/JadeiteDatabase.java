@@ -107,7 +107,7 @@ public final class JadeiteDatabase extends AbstractPostgresDatabase {
 
     @Override
     public boolean supportsInitiallyDeferrableColumns() {
-        return false;
+        return true;
     }
 
     @Override

@@ -338,7 +338,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 
 ## Ograniczenia obecnej wersji
 
-- SQL: ramki okien `ROWS`/`RANGE`/`GROUPS`, `NATURAL JOIN` i `WITH` ze zmianą danych działają (0.6.0), ale bez `EXPLAIN` dla zmian danych; kluczy obcych nie można odroczyć (`DEFERRABLE`); klucz indeksu ≤ 512 B.
+- SQL: ramki okien `ROWS`/`RANGE`/`GROUPS`, `NATURAL JOIN` i `WITH` ze zmianą danych działają (0.6.0), ale bez `EXPLAIN` dla zmian danych; `DEFERRABLE` działa dla kluczy obcych i `UNIQUE` (0.8.0), ale nie dla klucza głównego; klucz indeksu ≤ 512 B.
 - Widoki: bez `TEMP`/`RECURSIVE`, `ALTER VIEW` tylko z `RENAME`, zapis tylko przez proste widoki (bez wyzwalaczy `INSTEAD OF`); zmiana nazwy
   kolumny, której widok używa w `JOIN ... USING`, daje `0A000`. `REFRESH MATERIALIZED VIEW CONCURRENTLY` podmienia wszystkie wiersze jak zwykły `REFRESH`.
 - Indeksy: `DESC`, `NULLS FIRST/LAST` i `INCLUDE` na części klucza działają (0.5.0); bez `CONCURRENTLY`. Indeks częściowy jest używany, gdy warunek zapytania zawiera warunek indeksu wprost (albo `x IS NOT NULL` wynika z porównania `x`); PostgreSQL dowodzi też np. `x > 10` z `x > 5`. Tylko indeks na samych kolumnach (bez `WHERE`) może być celem klucza obcego i ograniczeniem `UNIQUE`.

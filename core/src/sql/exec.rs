@@ -18,7 +18,7 @@ use super::collation::{Collation, Derivation};
 use super::ddl::{self, join_names};
 use super::matview;
 use super::expr::{Binder, Bound, Lookup, Merged, ScopeTable, Session, Subqueries, Ty, assign, eval, eval_bool, typed};
-use super::foreign::Effects;
+use super::foreign::{self, Deferred, Effects};
 use super::parser::{Parsed, PlanKey, SharedChange, SharedPlan};
 use super::plan::{self, Context, bind_items, bind_items_with_derivations};
 use super::run::{Cx, Query, project};
@@ -163,6 +163,8 @@ pub(crate) struct Env<'a> {
     pub ctes: Option<&'a Ctes<'a>>,
     /// Wspólny stan zmian danych, gdy w jednej instrukcji (WITH) jest ich kilka.
     pub changes: Option<&'a Changes>,
+    /// Sprawdzenia odkładane do końca transakcji; `None` = autocommit, w którym koniec instrukcji jest końcem transakcji.
+    pub deferred: Option<&'a RefCell<Deferred>>,
 }
 
 /// Zmiany danych z jednej listy WITH. Każda czyta stan sprzed instrukcji, więc musi wiedzieć, których wierszy
@@ -200,6 +202,11 @@ impl Env<'_> {
             }
             None => effects.settle(w, *self),
         }
+    }
+
+    /// Czy tabelę wolno zmienić, czyli nie czekają na nią odłożone sprawdzenia?
+    pub(super) fn check_unused(&self, table: &str, command: &str) -> Result<()> {
+        self.deferred.map_or(Ok(()), |d| d.borrow().check_unused(table, command))
     }
 
     /// Wiązanie wyrażeń zmiany danych (bez kolumn tabeli).
@@ -616,10 +623,11 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::Empty => {}
         Statement::CreateTable(c) => ddl::create_table(w, env, c)?,
         Statement::DropTable { names, if_exists, cascade } => {
-            names.iter().try_for_each(|n| rowlock::table(&n.text))?;
+            names.iter().try_for_each(|n| env.check_unused(&n.text, "DROP TABLE").and_then(|()| rowlock::table(&n.text)))?;
             ddl::drop_tables(w, names, *if_exists, *cascade)?;
         }
         Statement::AlterTable { name, if_exists, actions } => {
+            env.check_unused(&name.text, "ALTER TABLE")?;
             rowlock::table(&name.text)?;
             ddl::alter_table(w, env, name, *if_exists, actions)?;
         }
@@ -673,6 +681,7 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         }
         Statement::Explain(s) => return Ok(Outcome { count: 0, rows: Some(explain(Source::Borrowed(w), env, s)?), derivs: Vec::new() }),
         Statement::Set { .. } | Statement::Reset { .. } | Statement::Show { .. } => return Err(super::settings::no_session()),
+        Statement::SetConstraints { names, deferred } => foreign::set_constraints(w, env, names.as_deref(), *deferred)?,
         Statement::Savepoint(c) => return Err(super::outside_transaction(c)),
         Statement::Select(s) => {
             if s.with.iter().any(|c| c.dml.is_some()) {
@@ -707,7 +716,7 @@ pub(super) fn key_text(t: &Table, columns: &[usize], row: &[Value]) -> String {
     format!("Key ({})=({})", join_names(&t.columns, columns, ", "), vals.join(", "))
 }
 
-fn duplicate(t: &Table, name: &str, columns: &[usize], row: &[Value]) -> Error {
+pub(super) fn duplicate(t: &Table, name: &str, columns: &[usize], row: &[Value]) -> Error {
     let mut e = sql_err("23505", format!("duplicate key value violates unique constraint \"{name}\""));
     set_detail(&mut e, format!("{} already exists.", key_text(t, columns, row)));
     e
@@ -923,6 +932,11 @@ impl BoundConflict {
     }
 }
 
+/// Przy UNIQUE DEFERRABLE powtórzenie jest przez chwilę dozwolone, więc nie ma konfliktu, który dałoby się obsłużyć.
+fn no_arbiter() -> Error {
+    sql_err("55000", "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters")
+}
+
 /// Wiąże klauzulę `ON CONFLICT`: wyznacza pasujące indeksy/ograniczenia (arbitrów) oraz akcję DO NOTHING / DO UPDATE.
 fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Result<BoundConflict> {
     let t = &target.table;
@@ -937,6 +951,9 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
                 out.push(Arbiter::PrimaryKey);
             }
             for (i, ix) in t.indexes.iter().enumerate() {
+                if ix.defer != Deferral::Never {
+                    return Err(no_arbiter());
+                }
                 if ix.unique && ix.is_btree() {
                     out.push(Arbiter::Index(i));
                 }
@@ -946,7 +963,10 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
         Some(ConflictTarget::Constraint(name)) => {
             if !t.primary_key.is_empty() && t.pk_name == name.text {
                 vec![Arbiter::PrimaryKey]
-            } else if let Some(i) = t.indexes.iter().position(|ix| ix.unique && ix.constraint && ix.name == name.text) {
+            } else if let Some(i) = t.indexes.iter().position(|ix| ix.constraint && ix.name == name.text) {
+                if t.indexes[i].defer != Deferral::Never {
+                    return Err(no_arbiter());
+                }
                 vec![Arbiter::Index(i)]
             } else {
                 return Err(sql_err_at(
@@ -996,7 +1016,7 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
                 out.push(Arbiter::PrimaryKey);
             }
             for (i, ix) in t.indexes.iter().enumerate() {
-                if !ix.unique || !ix.is_btree() {
+                if !ix.is_unique() || !ix.is_btree() {
                     continue;
                 }
                 if !access::predicate_matches(ix, bound_pred.as_ref()) {
@@ -1008,6 +1028,9 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
                 if ix.parts.iter().enumerate().all(|jp| bound_parts.iter().zip(&part_colls).any(|(e, c)| matches(jp, e, c)))
                     && bound_parts.iter().zip(&part_colls).all(|(e, c)| ix.parts.iter().enumerate().any(|jp| matches(jp, e, c)))
                 {
+                    if ix.defer != Deferral::Never {
+                        return Err(no_arbiter());
+                    }
                     out.push(Arbiter::Index(i));
                 }
             }
@@ -1266,7 +1289,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     let mut written: Vec<(Option<Vec<Value>>, Vec<Value>)> = Vec::new();
     let track_affected = matches!(conflict, Some(BoundConflict { action: BoundConflictAction::Update { .. }, .. }));
     let mut affected: HashSet<Vec<u8>> = HashSet::new();
-    let need_fk = !t.foreign.is_empty() || track_affected;
+    let need_fk = t.checks_writes() || track_affected;
     for exprs in rows {
         for (&c, e) in targets.iter().zip(exprs) {
             row[c] = match e {
@@ -1379,7 +1402,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     }
     if !written.is_empty() {
         let mut effects = Effects::default();
-        if !t.foreign.is_empty() {
+        if t.checks_writes() {
             effects.written(&t, written.iter().map(|(old, new)| (old.as_deref(), new.as_slice())));
         }
         if track_affected {
@@ -2406,7 +2429,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
     // 4. Rozliczenie kluczy obcych dla wszystkich wstawień, zmian i usunięć
     if !written.is_empty() {
         let mut effects = Effects::default();
-        if !t.foreign.is_empty() {
+        if t.checks_writes() {
             effects.written(
                 &t,
                 written.iter().filter_map(|(old, new)| new.as_deref().map(|n| (old.as_deref(), n))),

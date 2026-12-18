@@ -1103,22 +1103,14 @@ impl Context<'_> {
             width = keys.len() + aggregates.len();
             group = Some(Box::new(GroupPlan { keys, key_collations, distinct_keys, aggregates, having }));
         }
-        let mut place = vec![None; srfs.len()];
-        if let Some(x) = &mut expand
-            && !windows.is_empty()
-        {
-            let exprs: Vec<_> = windows.iter_mut().flat_map(Window::exprs).collect();
-            x.stages[expand::WINDOW] = expand::place(&srfs, expand::used(exprs.iter().map(|e| &**e)), width, &mut place);
-            exprs.into_iter().for_each(|e| e.over_srfs(&place));
-            width += x.width(expand::WINDOW);
-            srfs.iter_mut().flat_map(|f| &mut f.args).for_each(|e| e.over_windows(width));
-        }
         if !windows.is_empty() {
+            srfs.iter_mut().flat_map(|f| &mut f.args).for_each(|e| e.over_windows(width));
             items.iter_mut().chain(order.iter_mut().map(|o| &mut o.expr)).for_each(|e| e.over_windows(width));
         }
         if let Some(x) = &mut expand {
+            let mut place = vec![None; srfs.len()];
             let sorted = expand::used(order.iter().map(|o| &o.expr));
-            x.before_sort = sorted.iter().any(|i| place[*i].is_none());
+            x.before_sort = !sorted.is_empty();
             let chosen = expand::used(&items).into_iter().chain(sorted).collect();
             x.stages[expand::LAST] = expand::place(&srfs, chosen, width + windows.len(), &mut place);
             items.iter_mut().chain(order.iter_mut().map(|o| &mut o.expr)).for_each(|e| e.over_srfs(&place));

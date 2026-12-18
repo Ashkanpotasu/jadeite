@@ -2,21 +2,26 @@
 //! wykonania i klucze do sprawdzenia. [`Effects::settle`] na końcu instrukcji wykonuje kaskady
 //! (te mogą dołożyć następne), a dopiero potem sprawdza klucze. Dzięki temu kolejność zmian
 //! w jednej instrukcji nie ma znaczenia, np. `DELETE FROM drzewo` usuwa rodziców i dzieci naraz.
+//!
+//! Sprawdzenia ograniczeń DEFERRABLE (klucz obcy, UNIQUE) mogą czekać do zatwierdzenia transakcji: [`Deferred`] pamięta
+//! wtedy same klucze, a nie wynik, więc liczy się stan na końcu. UNIQUE DEFERRABLE ma zwykły indeks (ten sam klucz może
+//! w nim być wiele razy), a powtórzenia szuka [`KeyCheck`], tak samo jak brakującego wiersza nadrzędnego.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::ast::{Action, BinOp};
-use super::catalog::{self, ForeignKey, Table};
-use super::codec::{index_target, push_key_collated, push_part};
+use super::ast::{Action, BinOp, Deferral, Name};
+use super::catalog::{self, ForeignKey, Index, Table};
+use super::codec::{index_prefix, index_target, push_key_collated, push_part};
 use super::collation::Collation;
 use super::access::equality_access;
-use super::exec::{Env, default_expr, delete_rows, key_text, matching_up_to, set_detail, update_rows};
+use super::exec::{Env, default_expr, delete_rows, duplicate, key_text, matching_up_to, set_detail, update_rows};
 use super::run::{group_key, group_key_with};
 use super::expr::{Binder, Bound, Session, eval};
 use super::types::{Value, cast};
-use crate::btree::BTree;
-use crate::error::{Error, Result, sql_err};
+use crate::btree::{BTree, Iter, Root, Source, prefix_end};
+use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::{PageRead, WriteView};
 use crate::rowlock::{self, Mode};
 
@@ -33,13 +38,33 @@ struct Cascade {
     keys: Vec<(Vec<Value>, Option<Vec<Value>>)>,
 }
 
-/// Klucze, na które nie może wskazywać żaden wiersz, jeśli brak ich w tabeli docelowej.
+/// Klucze do sprawdzenia. Klucz obcy: nie może na nie wskazywać żaden wiersz, jeśli brak ich w tabeli docelowej.
+/// UNIQUE: każdy może wystąpić najwyżej raz.
 struct KeyCheck {
-    child: Arc<Table>,
-    foreign: usize,
+    /// Tabela z ograniczeniem (przy kluczu obcym – wskazująca).
+    table: Arc<Table>,
+    constraint: Constraint,
     keys: Vec<Vec<Value>>,
-    /// Zmieniła się tabela docelowa, a nie wskazująca (inny komunikat).
-    parent_changed: bool,
+    cause: Cause,
+}
+
+/// Numer ograniczenia w opisie tabeli.
+#[derive(Clone, Copy)]
+enum Constraint {
+    Foreign(usize),
+    /// Indeks UNIQUE DEFERRABLE.
+    Unique(usize),
+}
+
+/// Co wywołało sprawdzenie.
+#[derive(Clone, Copy, PartialEq)]
+enum Cause {
+    /// Zapis w tabeli z ograniczeniem.
+    Written,
+    /// Zmieniła się tabela docelowa klucza obcego (inny komunikat).
+    ParentChanged,
+    /// To samo przy RESTRICT, którego nie wolno odłożyć.
+    Restrict,
 }
 
 /// Wartości kolumn; `None`, gdy któraś to NULL (MATCH SIMPLE: wtedy klucz obcy nie działa).
@@ -96,9 +121,14 @@ fn find_rows(w: &mut WriteView, t: &Arc<Table>, columns: &[usize], keys: &[&Vec<
         return matching_up_to(w, t, None, &hit, limit);
     }
     let mut out = Vec::new();
-    for key in wanted.values() {
+    // w kolejności kluczy, żeby błąd zawsze wskazywał ten sam
+    let mut seen = HashSet::new();
+    for key in keys {
         if out.len() >= limit {
             break;
+        }
+        if keys.len() > 1 && !seen.insert(group_key_with(key, &collations)) {
+            continue;
         }
         out.extend(matching_up_to(w, t, Some(&filter(key)), &|_| true, limit - out.len())?);
     }
@@ -138,7 +168,17 @@ impl Effects {
             };
             let keys: Vec<_> = rows.clone().filter_map(key).collect();
             if !keys.is_empty() {
-                self.checks.push(KeyCheck { child: t.clone(), foreign: i, keys, parent_changed: false });
+                self.checks.push(KeyCheck { table: t.clone(), constraint: Constraint::Foreign(i), keys, cause: Cause::Written });
+            }
+        }
+        for (i, ix) in t.indexes.iter().enumerate().filter(|(_, ix)| ix.defer != Deferral::Never) {
+            let key = |(old, new): (Option<&[Value]>, &[Value])| {
+                let new = key_of(new, &ix.columns)?; // NULL nigdy się nie powtarza
+                (old.and_then(|o| key_of(o, &ix.columns)).as_ref() != Some(&new)).then_some(new)
+            };
+            let keys: Vec<_> = rows.clone().filter_map(key).collect();
+            if !keys.is_empty() {
+                self.checks.push(KeyCheck { table: t.clone(), constraint: Constraint::Unique(i), keys, cause: Cause::Written });
             }
         }
     }
@@ -168,7 +208,8 @@ impl Effects {
                     // w WITH wskazujące wiersze może jeszcze usunąć następna zmiana, więc sprawdzenie czeka do końca instrukcji
                     action if action == Action::Nothing || action == Action::Restrict && env.changes.is_some() => {
                         let keys = keys.into_iter().map(|k| k.0).collect();
-                        self.checks.push(KeyCheck { child, foreign: i, keys, parent_changed: true });
+                        let cause = if action == Action::Restrict { Cause::Restrict } else { Cause::ParentChanged };
+                        self.checks.push(KeyCheck { table: child, constraint: Constraint::Foreign(i), keys, cause });
                     }
                     Action::Restrict => {
                         let old: Vec<_> = keys.iter().map(|k| &k.0).collect();
@@ -187,23 +228,10 @@ impl Effects {
         while let Some(c) = self.cascades.pop() {
             self.cascade(w, env, c)?;
         }
-        for c in &self.checks {
-            let f = &c.child.foreign[c.foreign];
-            let parent = env.existing(w, &f.table)?;
-            let mut seen = HashSet::new();
-            for key in &c.keys {
-                if c.keys.len() > 1 && !seen.insert(group_key(key)) {
-                    continue;
-                }
-                if let Some(row) = parent_row(&mut *w, &parent, f, key)? {
-                    // wiersz nadrzędny nie może zniknąć ani zmienić klucza, dopóki ktoś inny ma na nim FOR UPDATE (jak FOR KEY SHARE w PostgreSQL)
-                    rowlock::write(&parent.name, &row, Mode::KeyShare)?;
-                    continue;
-                }
-                // wiersz wskazujący mogła w międzyczasie usunąć kaskada
-                if !find_rows(w, &c.child, &f.columns, &[key], 1)?.is_empty() {
-                    return Err(if c.parent_changed { still_referenced(&c.child, f, key) } else { missing_parent(&c.child, f, key) });
-                }
+        for c in self.checks {
+            match env.deferred {
+                Some(d) if c.cause != Cause::Restrict && d.borrow().postpones(&c.table, c.constraint) => d.borrow_mut().push(c),
+                _ => c.run(w, env)?,
             }
         }
         Ok(())
@@ -250,8 +278,232 @@ impl Effects {
         if action == Action::SetDefault {
             // wartość domyślna może być tą, która właśnie zniknęła – sprawdzamy ją zawsze
             let keys = changes.iter().filter_map(|(_, _, new)| key_of(new, &f.columns)).collect();
-            self.checks.push(KeyCheck { child: c.child.clone(), foreign: c.foreign, keys, parent_changed: false });
+            self.checks.push(KeyCheck { table: c.child.clone(), constraint: Constraint::Foreign(c.foreign), keys, cause: Cause::Written });
         }
         update_rows(w, env, &c.child, &f.columns, changes, self)
     }
+}
+
+impl KeyCheck {
+    fn run(&self, w: &mut WriteView, env: Env) -> Result<()> {
+        match self.constraint {
+            Constraint::Foreign(i) => self.foreign(w, env, &self.table.foreign[i]),
+            Constraint::Unique(i) => self.unique(w, &self.table.indexes[i]),
+        }
+    }
+
+    fn foreign(&self, w: &mut WriteView, env: Env, f: &ForeignKey) -> Result<()> {
+        let parent = env.existing(w, &f.table)?;
+        let mut seen = HashSet::new();
+        let mut missing = Vec::new();
+        for key in &self.keys {
+            if self.keys.len() > 1 && !seen.insert(group_key(key)) {
+                continue;
+            }
+            match parent_row(&mut *w, &parent, f, key)? {
+                // wiersz nadrzędny nie może zniknąć ani zmienić klucza, dopóki ktoś inny ma na nim FOR UPDATE (jak FOR KEY SHARE w PostgreSQL)
+                Some(row) => rowlock::write(&parent.name, &row, Mode::KeyShare)?,
+                None => missing.push(key),
+            }
+        }
+        // wiersz wskazujący mogła w międzyczasie usunąć kaskada albo dalsza część transakcji
+        let Some((_, row)) = find_rows(w, &self.table, &f.columns, &missing, 1)?.pop() else { return Ok(()) };
+        let collations = collations(&self.table, &f.columns);
+        let found = group_key_with(&key_of(&row, &f.columns).unwrap_or_default(), &collations);
+        let key = missing.iter().find(|k| group_key_with(k, &collations) == found).or(missing.first());
+        let key = key.map_or(&[][..], |k| k.as_slice());
+        Err(match self.cause {
+            Cause::Written => missing_parent(&self.table, f, key),
+            _ => still_referenced(&self.table, f, key),
+        })
+    }
+
+    fn unique(&self, w: &mut WriteView, ix: &Index) -> Result<()> {
+        for key in &self.keys {
+            let prefix = index_prefix(ix, key);
+            let mut it = Iter::new(Source::Borrowed(&mut *w), Root::Fixed(ix.root), std::ops::Bound::Included(&prefix), std::ops::Bound::Unbounded);
+            it.set_end(prefix_end(&prefix));
+            if it.take(2).collect::<Result<Vec<_>>>()?.len() > 1 {
+                let mut row = vec![Value::Null; self.table.columns.len()];
+                ix.columns.iter().zip(key).for_each(|(&c, v)| row[c] = v.clone());
+                return Err(duplicate(&self.table, &ix.name, &ix.columns, &row));
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- sprawdzenia odłożone do końca transakcji
+
+/// Stan ograniczeń DEFERRABLE w jednej transakcji: tryby z `SET CONSTRAINTS` i klucze czekające na sprawdzenie.
+/// Kopia jest tania (bez kluczy), bo robi ją każdy savepoint.
+#[derive(Clone, Default)]
+pub struct Deferred {
+    /// Z `SET CONSTRAINTS ALL`.
+    all: Option<bool>,
+    /// (tabela, ograniczenie) → czy odłożone; ważniejsze niż `all`.
+    named: HashMap<(String, String), bool>,
+    waiting: Option<Arc<Batch>>,
+}
+
+/// Klucze odłożone między dwoma savepointami. Savepoint dzieli wcześniejsze z transakcją, więc powrót do niego
+/// po prostu porzuca późniejsze.
+struct Batch {
+    checks: Vec<Waiting>,
+    before: Option<Arc<Batch>>,
+}
+
+impl Drop for Batch {
+    /// Bez tego długi łańcuch zwalniałby się rekurencyjnie i przepełnił stos.
+    fn drop(&mut self) {
+        let mut next = self.before.take();
+        while let Some(mut b) = next.and_then(Arc::into_inner) {
+            next = b.before.take();
+        }
+    }
+}
+
+/// [`KeyCheck`] bez opisu tabeli: ten może się zmienić, zanim transakcja się skończy (np. `CREATE INDEX`).
+#[derive(Clone)]
+struct Waiting {
+    table: String,
+    /// Tabela docelowa klucza obcego.
+    parent: Option<String>,
+    constraint: String,
+    keys: Vec<Vec<Value>>,
+    cause: Cause,
+}
+
+impl Waiting {
+    fn joins(&self, table: &str, constraint: &str, cause: Cause) -> bool {
+        self.cause == cause && self.constraint == constraint && self.table == table
+    }
+}
+
+fn described(t: &Table, c: Constraint) -> (&str, Deferral, Option<&str>) {
+    match c {
+        Constraint::Foreign(i) => (&t.foreign[i].name, t.foreign[i].defer, Some(&t.foreign[i].table)),
+        Constraint::Unique(i) => (&t.indexes[i].name, t.indexes[i].defer, None),
+    }
+}
+
+impl Deferred {
+    pub fn is_empty(&self) -> bool {
+        self.waiting.is_none()
+    }
+
+    fn postpones(&self, t: &Table, c: Constraint) -> bool {
+        let (name, defer, _) = described(t, c);
+        if defer == Deferral::Never {
+            return false;
+        }
+        let named = match self.named.is_empty() {
+            true => None,
+            false => self.named.get(&(t.name.clone(), name.to_string())).copied(),
+        };
+        named.or(self.all).unwrap_or(defer == Deferral::Deferred)
+    }
+
+    fn push(&mut self, c: KeyCheck) {
+        let (name, _, parent) = described(&c.table, c.constraint);
+        if self.waiting.as_mut().and_then(Arc::get_mut).is_none() {
+            let before = self.waiting.take(); // ostatnią paczkę trzyma też savepoint
+            self.waiting = Some(Arc::new(Batch { checks: Vec::new(), before }));
+        }
+        let Some(batch) = self.waiting.as_mut().and_then(Arc::get_mut) else { return };
+        if let Some(w) = batch.checks.iter_mut().find(|w| w.joins(&c.table.name, name, c.cause)) {
+            w.keys.extend(c.keys);
+            return;
+        }
+        let (constraint, parent) = (name.to_string(), parent.map(str::to_string));
+        batch.checks.push(Waiting { table: c.table.name.clone(), parent, constraint, keys: c.keys, cause: c.cause });
+    }
+
+    /// Zabiera wszystkie czekające klucze, od najstarszych, po jednej pozycji na ograniczenie.
+    fn take(&mut self) -> Vec<Waiting> {
+        let mut batches = Vec::new();
+        let mut next = self.waiting.take();
+        while let Some(b) = next {
+            let (checks, before) = match Arc::try_unwrap(b) {
+                Ok(mut b) => (std::mem::take(&mut b.checks), b.before.take()),
+                Err(b) => (b.checks.clone(), b.before.clone()),
+            };
+            batches.push(checks);
+            next = before;
+        }
+        let mut out: Vec<Waiting> = Vec::new();
+        for c in batches.into_iter().rev().flatten() {
+            match out.iter_mut().find(|w| w.joins(&c.table, &c.constraint, c.cause)) {
+                Some(w) => w.keys.extend(c.keys),
+                None => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// Tabela z czekającymi sprawdzeniami nie może się zmienić ani zniknąć (jak w PostgreSQL).
+    pub fn check_unused(&self, table: &str, command: &str) -> Result<()> {
+        let mut next = self.waiting.as_ref();
+        while let Some(b) = next {
+            if b.checks.iter().any(|c| c.table == table || c.parent.as_deref() == Some(table)) {
+                return Err(sql_err("55006", format!("cannot {command} \"{table}\" because it has pending trigger events")));
+            }
+            next = b.before.as_ref();
+        }
+        Ok(())
+    }
+}
+
+/// Sprawdza odłożone klucze: przy zatwierdzaniu (`all`) wszystkie, po `SET CONSTRAINTS` te, których już nie wolno odkładać.
+pub fn check_deferred(w: &mut WriteView, env: Env, cell: &RefCell<Deferred>, all: bool) -> Result<()> {
+    let waiting = cell.borrow_mut().take();
+    for c in waiting {
+        let table = env.existing(w, &c.table)?;
+        let foreign = table.foreign.iter().position(|f| f.name == c.constraint).map(Constraint::Foreign);
+        let unique = || table.indexes.iter().position(|ix| ix.constraint && ix.name == c.constraint).map(Constraint::Unique);
+        let Some(constraint) = foreign.or_else(unique) else { continue };
+        let check = KeyCheck { table, constraint, keys: c.keys, cause: c.cause };
+        if !all && cell.borrow().postpones(&check.table, constraint) {
+            cell.borrow_mut().push(check);
+        } else {
+            check.run(w, env)?;
+        }
+    }
+    Ok(())
+}
+
+/// `SET CONSTRAINTS`. Poza transakcją sprawdza tylko nazwy, bo tryb i tak skończyłby się razem z instrukcją.
+pub fn set_constraints(w: &mut WriteView, env: Env, names: Option<&[Name]>, deferred: bool) -> Result<()> {
+    let mut chosen = Vec::new();
+    if let Some(names) = names {
+        let tables = catalog::load_all(w)?;
+        for n in names {
+            let mut found = false;
+            for t in &tables {
+                let keys = t.foreign.iter().map(|f| (&f.name, f.defer)).chain(t.indexes.iter().filter(|ix| ix.constraint).map(|ix| (&ix.name, ix.defer)));
+                let rest = t.checks.iter().map(|c| &c.name).chain((!t.primary_key.is_empty()).then_some(&t.pk_name)).map(|n| (n, Deferral::Never));
+                for (name, defer) in keys.chain(rest).filter(|(name, _)| **name == n.text) {
+                    found = true;
+                    if defer != Deferral::Never {
+                        chosen.push((t.name.clone(), name.clone()));
+                    } else if deferred {
+                        return Err(sql_err_at("42809", format!("constraint \"{name}\" is not deferrable"), n.pos));
+                    }
+                }
+            }
+            if !found {
+                return Err(sql_err_at("42704", format!("constraint \"{}\" does not exist", n.text), n.pos));
+            }
+        }
+    }
+    let Some(cell) = env.deferred else { return Ok(()) };
+    {
+        let mut d = cell.borrow_mut();
+        if names.is_none() {
+            d.all = Some(deferred);
+            d.named.clear();
+        }
+        d.named.extend(chosen.into_iter().map(|k| (k, deferred)));
+    }
+    if deferred { Ok(()) } else { check_deferred(w, env, cell, false) }
 }

@@ -411,7 +411,6 @@ fn describe(plan: &SelectPlan, mut depth: usize, cx: &Cx, out: &mut Vec<String>)
         (!plan.order.is_empty() && !sorted, "Sort"),
         (expands(expand::LAST) && before_sort, "ProjectSet"),
         (!plan.windows.is_empty(), "WindowAgg"),
-        (expands(expand::WINDOW), "ProjectSet"),
         (plan.group.as_ref().is_some_and(|g| !g.keys.is_empty()), "HashAggregate"),
         (plan.group.as_ref().is_some_and(|g| g.keys.is_empty()), "Aggregate"),
         (expands(expand::GROUP), "ProjectSet"),

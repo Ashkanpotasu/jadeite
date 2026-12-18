@@ -54,7 +54,7 @@ mod view;
 mod window;
 mod zone;
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -72,6 +72,7 @@ pub use zone::{RowsZone, value_offset};
 pub fn parse_jsonpath(text: &str) -> Result<String> {
     jsonpath::parse(text).map(|p| jsonpath::to_string(&p))
 }
+pub(crate) use foreign::Deferred;
 pub(crate) use settings::Settings;
 pub use tsearch::{TsQuery, TsVector};
 pub use vector::{HalfVec, SparseVec, Vector};
@@ -140,6 +141,8 @@ pub struct StatementInfo {
     pub lock: Option<RowLock>,
     /// `SET`, `RESET` albo `SHOW`: ustawienia sesji ([`Db::session`](crate::Db::session)), bez transakcji.
     pub session: bool,
+    /// `SET CONSTRAINTS`: działa do końca transakcji piszącej, a bez niej nic nie zmienia.
+    pub constraints: bool,
     /// `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT` – tylko w transakcji ([`Transaction::savepoint`](crate::Transaction::savepoint)).
     pub savepoint: Option<SavepointCommand>,
 }
@@ -208,7 +211,7 @@ pub(crate) fn indexes(p: &mut dyn PageRead) -> Result<Vec<IndexInfo>> {
                 (_, Some(spec)) => IndexMethod::Hnsw { opclass: spec.ops.name().into() },
                 _ => IndexMethod::BTree,
             };
-            out.push(IndexInfo { table: t.name.clone(), name: ix.name.clone(), unique: ix.unique, primary: false, parts, options: ix.options.clone(), predicate, method });
+            out.push(IndexInfo { table: t.name.clone(), name: ix.name.clone(), unique: ix.is_unique(), primary: false, parts, options: ix.options.clone(), predicate, method });
         }
     }
     Ok(out)
@@ -321,7 +324,8 @@ impl Shared {
         let p = Prepared(self.parse(sql)?);
         let session = p.is_session_command();
         let savepoint = p.savepoint().cloned();
-        Ok(StatementInfo { params: p.0.params, returns_rows: p.returns_rows(), writes: p.writes(), lock: p.lock(), session, savepoint })
+        let constraints = matches!(p.0.stmt, ast::Statement::SetConstraints { .. });
+        Ok(StatementInfo { params: p.0.params, returns_rows: p.returns_rows(), writes: p.writes(), lock: p.lock(), session, constraints, savepoint })
     }
 
     pub fn prepare(&self, sql: &str, params: &[Value]) -> Result<Prepared> {
@@ -370,7 +374,7 @@ impl Shared {
     ) -> Result<Rows<'a>> {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         let _zone = zone::enter(&settings.zone);
-        let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None, changes: None };
+        let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None, changes: None, deferred: None };
         if let Some(l) = p.lock() {
             let msg = format!("cannot execute SELECT {} in a read-only transaction", l.clause);
             return Err(sql_err("25006", msg));
@@ -391,7 +395,7 @@ impl Shared {
         let prepared = self.prepare(sql, params)?;
         let clock = OnceCell::new();
         let _zone = zone::enter(&settings.zone);
-        let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None };
+        let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None, deferred: None };
         exec::describe(p, env, &prepared.0.stmt, prepared.returns_rows()).map_err(|e| e.with_char_position(sql))
     }
 
@@ -417,8 +421,9 @@ impl Shared {
     }
 
     /// Dowolna instrukcja w transakcji piszącej, rozpoczętej w chwili `started`
-    /// (`None` = teraz). Zwraca liczbę
+    /// (`None` = teraz). `deferred` = sprawdzenia odłożone do jej końca (`None` = autocommit). Zwraca liczbę
     /// zmienionych wierszy i wiersze (RETURNING, SELECT).
+    #[allow(clippy::too_many_arguments)]
     pub fn run(
         &self,
         w: &mut WriteView,
@@ -427,12 +432,21 @@ impl Shared {
         params: &[Value],
         started: Option<i64>,
         settings: &Settings,
+        deferred: Option<&RefCell<Deferred>>,
     ) -> Result<(u64, Option<Rows<'static>>)> {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         let _zone = zone::enter(&settings.zone);
-        let env = exec::Env { shared: self, params, now: &clock, private: w.schema_changed(), settings, ctes: None, changes: None };
+        let env = exec::Env { shared: self, params, now: &clock, private: w.schema_changed(), settings, ctes: None, changes: None, deferred };
         let out = exec::execute(w, env, &p.0).map_err(|e| e.with_char_position(sql))?;
         Ok((out.count, out.rows.map(|r| r.in_zone(&settings.zone))))
+    }
+
+    /// Sprawdzenia odłożone do końca transakcji (`DEFERRABLE`), tuż przed jej zatwierdzeniem.
+    pub fn check_deferred(&self, w: &mut WriteView, settings: &Settings, deferred: &RefCell<Deferred>) -> Result<()> {
+        let clock = OnceCell::new();
+        let _zone = zone::enter(&settings.zone);
+        let env = exec::Env { shared: self, params: &[], now: &clock, private: w.schema_changed(), settings, ctes: None, changes: None, deferred: None };
+        foreign::check_deferred(w, env, deferred, true)
     }
 }
 
@@ -486,6 +500,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P) -> Result<TreeStats> {
             BTree::new(&mut pager, Root::Fixed(ix.root)).check(&mut c)?;
         }
         let (mut entries, mut foreign_keys) = (vec![Vec::new(); t.indexes.len()], Vec::new());
+        let mut unique = std::collections::HashSet::new(); // UNIQUE DEFERRABLE: drzewo samo nie pilnuje powtórzeń
         for entry in Iter::new(Source::Borrowed(&mut pager), t.tree(), Bound::Unbounded, Bound::Unbounded) {
             let (k, v) = entry?;
             let row = codec::decode_row(t, &k, &v)?;
@@ -493,6 +508,13 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P) -> Result<TreeStats> {
             for (ix, list) in t.indexes.iter().zip(&mut entries) {
                 let broken = |_| Error::Corruption(format!("index \"{}\" cannot be computed for a row of \"{}\"", ix.name, t.name));
                 list.extend(codec::index_entries(t, ix, &row, &k).map_err(broken)?);
+            }
+            for ix in t.indexes.iter().filter(|ix| ix.defer != ast::Deferral::Never) {
+                if let Some(key) = foreign::key_of(&row, &ix.columns)
+                    && !unique.insert((&ix.name, codec::index_prefix(ix, &key)))
+                {
+                    return Err(Error::Corruption(format!("unique constraint \"{}\" of table \"{}\" is broken", ix.name, t.name)));
+                }
             }
         }
         for (ix, list) in t.indexes.iter().zip(&mut entries).filter(|(ix, _)| ix.hnsw.is_some()) {

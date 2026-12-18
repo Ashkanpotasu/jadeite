@@ -108,8 +108,7 @@ impl Binder<'_> {
             return Err(crate::error::no_match(format!("window function {name} does not support VARIADIC")));
         }
         // agregaty wolno mieszać z oknami (okno działa na wyniku GROUP BY), okna w oknie – nie
-        let keys = Binder { windows: Err("42P20"), ..*self };
-        let inner = Binder { srfs: Err(expand::IN_WINDOW), ..keys };
+        let inner = Binder { windows: Err("42P20"), srfs: Err(expand::IN_WINDOW), ..*self };
         if *distinct {
             return Err(sql_err("0A000", "DISTINCT is not implemented for window functions"));
         }
@@ -140,7 +139,7 @@ impl Binder<'_> {
                 None => return Err(sql_err_at("42704", format!("window \"{}\" does not exist", n.text), n.pos)),
             },
         };
-        let (sort, partition, frame) = keys.over(over, pos)?;
+        let (sort, partition, frame) = inner.over(over, pos)?;
         let window = Window { func, args, sort, partition, frame };
         let mut list = list.borrow_mut();
         let i = list.iter().position(|w| *w == window).unwrap_or_else(|| {
@@ -152,7 +151,7 @@ impl Binder<'_> {
 
     /// Sprawdza definicje z klauzuli WINDOW, także nieużyte.
     pub fn check_named_windows(&self) -> Result<()> {
-        let inner = Binder { windows: Err("42P20"), ..*self };
+        let inner = Binder { windows: Err("42P20"), srfs: Err(expand::IN_WINDOW), ..*self };
         for (i, (name, over)) in self.named_windows.iter().enumerate() {
             if self.named_windows[..i].iter().any(|w| w.0.text == name.text) {
                 return Err(sql_err_at("42P20", format!("window \"{}\" is already defined", name.text), name.pos));

@@ -888,8 +888,18 @@ Zaczęte w Antigravity (moduł, katalog, parser), dokończone w Claude Code.
 
 ## 20e: funkcje zwracające wiersze w liście SELECT (18 grudnia 2026)
 
-- **Działanie (`expand.rs`):** kilka funkcji idzie równo, krótsza jest dopełniana NULL; funkcja w argumencie innej jest liczona poziom niżej. Etapy (przed grupowaniem, przed oknami, na końcu) jak w PostgreSQL.
-- **Miejsca:** lista SELECT, GROUP BY, ORDER BY, PARTITION BY/ORDER BY okna i `INSERT ... VALUES` z jednym wierszem (parser zamienia go na `INSERT ... SELECT`). Gdzie indziej `0A000`.
+- **Działanie (`expand.rs`):** kilka funkcji idzie równo, krótsza jest dopełniana NULL; funkcja w argumencie innej jest liczona poziom niżej. Etapy (przed grupowaniem, na końcu) jak w PostgreSQL.
+- **Miejsca:** lista SELECT, GROUP BY, ORDER BY i `INSERT ... VALUES` z jednym wierszem (parser zamienia go na `INSERT ... SELECT`). Gdzie indziej `0A000`.
 - **Wydajność:** kolejność z indeksu działa dalej, a wiersze powstają na bieżąco, więc `LIMIT` przerywa liczenie. Warunek na zwykłej kolumnie wchodzi do podzapytania z taką funkcją.
 - **Poprawki 20d z `encode.expected`:** `encode(..., 'base64')` kończy pełny wiersz znakiem nowej linii także na końcu, `base64url` przyjmuje `+` i `/`, a `base32hex` pomija niepełną końcówkę.
 - **Testy:** `set_returning_functions_in_select`, cztery nowe rodzaje zapytań w `differential.rs`, sondy `data/postgres/srf.sql`. Test zgodności porównuje teraz wszystkie wiersze i kolumny wyniku, nie tylko pierwszą wartość.
+
+## 20f: `DEFERRABLE` (18 grudnia 2026)
+
+- **Zakres:** klucze obce i `UNIQUE`, `SET CONSTRAINTS { ALL | nazwy } { DEFERRED | IMMEDIATE }`, `ALTER TABLE ... ALTER CONSTRAINT`. `PRIMARY KEY DEFERRABLE` → `0A000`: tabela jest ułożona wg klucza głównego, więc dwa wiersze nie mogą mieć go jednakowego nawet przez chwilę.
+- **Działanie (`foreign::Deferred`):** transakcja pamięta same klucze do sprawdzenia, a `commit` patrzy na stan końcowy. Savepoint dzieli wcześniejsze klucze z transakcją (łańcuch paczek), więc kosztuje tyle samo przy każdej liczbie wierszy.
+- **`UNIQUE DEFERRABLE`:** zwykły indeks z wpisami jak w nieunikalnym, a powtórzeń szuka to samo sprawdzenie, które obsługuje klucze obce. Dlatego nie może być celem klucza obcego ani `ON CONFLICT` (55000, jak w PostgreSQL), a planer nie wie, że wiersz jest najwyżej jeden.
+- **Format:** wersja opisu tabeli 7 w niewydanym jeszcze formacie 23, plik testowy `format23_deferrable.jdt`.
+- **JDBC i Liquibase:** błąd wychodzi z `commit()`, `DEFERRABILITY` w `getImportedKeys`, atrybuty `deferrable` i `initiallyDeferred` (dla `addUniqueConstraint` w Liquibase 5 potrzebny `JadeiteUniqueConstraintGenerator`). `UNIQUE` zapisany w kolumnie `createTable` Liquibase tworzy zawsze bez `DEFERRABLE`, także dla PostgreSQL.
+- **Przy okazji:** `NO ACTION` bez indeksu na kolumnie wskazującej czyta tabelę raz na instrukcję, a nie raz na usunięty klucz. Poprawka 20e z `srf.expected`: funkcja zwracająca wiersze w PARTITION BY/ORDER BY okna → `0A000`.
+- **Testy:** `tests/deferrable.rs` (z modelem 3000 losowych transakcji), `deferrableConstraints` w `DriverTest`, changelog Liquibase, `statements_are_atomic_at_every_check`.

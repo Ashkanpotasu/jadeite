@@ -152,7 +152,7 @@ mod tests {
         matches!(r, Err(e) if e.sqlstate() == "57014")
     }
 
-    const TABLES: [&str; 4] = ["t", "c", "v", "m"];
+    const TABLES: [&str; 5] = ["t", "c", "v", "m", "q"];
 
     /// Cała treść bazy: wiersze tabel i lista indeksów.
     fn content(db: &Db) -> String {
@@ -180,6 +180,8 @@ mod tests {
             "INSERT INTO t SELECT g, g, repeat('x', g * 7 % 1500), jsonb_build_object('k', g % 9) FROM generate_series(1, 300) g",
             "INSERT INTO c SELECT g, g % 300 + 1 FROM generate_series(1, 400) g",
             "INSERT INTO v SELECT g, ARRAY[g, g % 7, g % 11]::vector FROM generate_series(1, 60) g",
+            "CREATE TABLE q (id INT PRIMARY KEY, pos INT UNIQUE DEFERRABLE, up INT REFERENCES q DEFERRABLE INITIALLY DEFERRED)",
+            "INSERT INTO q SELECT g, g, g FROM generate_series(1, 200) g",
             "CREATE MATERIALIZED VIEW m AS SELECT a AS id, count(*) AS n FROM t JOIN c ON c.t = t.id GROUP BY a",
         ] {
             db.execute(sql, &[]).unwrap();
@@ -192,6 +194,8 @@ mod tests {
             "MERGE INTO t USING (SELECT * FROM c) x ON t.id = x.id WHEN MATCHED THEN UPDATE SET s = 'merged' WHEN NOT MATCHED THEN INSERT (id) VALUES (x.id + 2000)",
             "WITH d AS (DELETE FROM t WHERE id % 50 = 1 RETURNING *), u AS (UPDATE t SET a = a + 5000 WHERE id % 50 = 2) INSERT INTO t SELECT id + 5000, a + 20000, s FROM d",
             "DELETE FROM t WHERE id % 5 = 0",
+            "UPDATE q SET pos = 201 - pos, up = up % 100 + 1",
+            "ALTER TABLE q ADD UNIQUE (id, up) INITIALLY DEFERRED",
             "UPDATE v SET e = e + '[1,1,1]'::vector WHERE id % 4 = 0",
             "DELETE FROM v WHERE id % 6 = 0",
             "CREATE INDEX t_low ON t (left(lower(s), 30), a DESC)",

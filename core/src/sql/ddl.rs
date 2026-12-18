@@ -15,7 +15,7 @@ use super::expr::{Binder, Bound, ScopeTable, Session, eval, eval_bool};
 use super::foreign::{key_of, missing_parent, parent_exists};
 use super::parser::{parse_expr, rename_in_expr};
 use super::types::{DataType, Value};
-use super::codec::{decode_row, encode_row};
+use super::codec::{decode_row, encode_row, index_prefix};
 use super::gin::Ops;
 use super::hnsw;
 use super::view;
@@ -235,7 +235,7 @@ fn constraint_name(t: &Table, name: Option<&Name>, reserved: &[&str], base: &str
 /// Dodaje UNIQUE, CHECK i klucze obce, sprawdzając istniejące wiersze. Zapisuje opis tabeli.
 fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) -> Result<()> {
     // najpierw nazwy podane jawnie, żeby wymyślona nazwa ich nie zajęła
-    for (name, cols) in c.unique.iter().filter(|u| u.0.is_some()).chain(c.unique.iter().filter(|u| u.0.is_none())) {
+    for (name, cols, defer) in c.unique.iter().filter(|u| u.0.is_some()).chain(c.unique.iter().filter(|u| u.0.is_none())) {
         let columns = key_columns(&t.columns, cols, "unique constraint")?;
         let name = match name {
             Some(n) => {
@@ -244,7 +244,7 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
             }
             None => pick_name(w, &t.name, &format!("{}_{}", t.name, join_names(&t.columns, &columns, "_")), "key")?,
         };
-        let mut ix = Index::plain(name, true, true, columns);
+        let mut ix = Index::plain(name, true, true, columns).with_deferral(*defer);
         ix.part_collations = ix
             .parts
             .iter()
@@ -307,6 +307,11 @@ fn add_foreign_key(w: &mut WriteView, t: &mut Table, name: Option<&Name>, reserv
         return Err(sql_err_at("42830", "number of referencing and referenced columns for foreign key disagree", r.table.pos));
     }
     if parent.unique_key(&target).is_none() {
+        let same = |ix: &Index| ix.columns.len() == target.len() && target.iter().all(|c| ix.columns.contains(c));
+        if parent.indexes.iter().any(|ix| ix.defer != Deferral::Never && same(ix)) {
+            let msg = format!("cannot use a deferrable unique constraint for referenced table \"{}\"", parent.name);
+            return Err(sql_err_at("55000", msg, r.table.pos));
+        }
         let msg = format!("there is no unique constraint matching given keys for referenced table \"{}\"", parent.name);
         return Err(sql_err_at("42830", msg, r.table.pos));
     }
@@ -343,6 +348,7 @@ fn add_foreign_key(w: &mut WriteView, t: &mut Table, name: Option<&Name>, reserv
         target: target.iter().map(|&c| parent.columns[c].name.clone()).collect(),
         on_delete: r.on_delete,
         on_update: r.on_update,
+        defer: r.defer,
     };
     scan_rows(w, t, |w, _, row| match key_of(&row, &f.columns) {
         Some(key) if !parent_exists(w, &parent, &f, &key)? => Err(missing_parent(t, &f, &key)),
@@ -428,6 +434,7 @@ pub fn truncate(w: &mut WriteView, env: Env, names: &[Name], restart: bool, casc
         i += 1;
     }
     for t in &tables {
+        env.check_unused(&t.name, "TRUNCATE")?;
         for ix in &t.indexes {
             catalog::clear_index_storage(&mut *w, ix)?;
         }
@@ -635,6 +642,16 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             t.foreign.iter_mut().filter(|f| f.table == name).for_each(rename);
             update_referrers(w, &name, &name, rename)?;
         }
+        Alter::Constraint { name, defer } => {
+            if !has_constraint(t, &name.text) {
+                return Err(no_constraint(t, name));
+            }
+            let Some(f) = t.foreign.iter_mut().find(|f| f.name == name.text) else {
+                let msg = format!("constraint \"{}\" of relation \"{}\" is not a foreign key constraint", name.text, t.name);
+                return Err(sql_err_at("42809", msg, name.pos));
+            };
+            f.defer = *defer;
+        }
         Alter::RenameConstraint(old, new) => {
             if !has_constraint(t, &old.text) {
                 return Err(no_constraint(t, old));
@@ -694,6 +711,7 @@ fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: 
         }
         new.indexes.iter().try_for_each(|ix| add_index_entry(w, &new, ix, &key, &row))
     })?;
+    new.indexes.iter().try_for_each(|ix| check_duplicates(w, &new, ix))?;
     for ix in &t.indexes {
         catalog::destroy_index_storage(&mut *w, ix)?;
     }
@@ -978,7 +996,19 @@ fn fill_index(w: &mut WriteView, t: &Table, ix: &mut Index) -> Result<()> {
             return Err(e);
         }
     }
-    Ok(())
+    check_duplicates(w, t, ix)
+}
+
+/// UNIQUE DEFERRABLE: drzewo przyjmuje powtórzenia, więc istniejące wiersze sprawdzamy osobno (zawsze od razu, jak w PostgreSQL).
+fn check_duplicates(w: &mut WriteView, t: &Table, ix: &Index) -> Result<()> {
+    if ix.defer == Deferral::Never {
+        return Ok(());
+    }
+    let mut seen = std::collections::HashSet::new();
+    scan_rows(w, t, |_, _, row| match key_of(&row, &ix.columns) {
+        Some(key) if !seen.insert(index_prefix(ix, &key)) => Err(duplicated(t, &ix.name, &ix.columns, &row)),
+        _ => Ok(()),
+    })
 }
 
 fn destroy_index(w: &mut WriteView, ix: &Index) -> Result<()> {

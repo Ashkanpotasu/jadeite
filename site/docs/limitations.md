@@ -8,7 +8,7 @@ supported); Jadeite never silently does something different.
 - **Not yet supported:**
     - `EXPLAIN` for data-modifying statements.
     - In `WITH RECURSIVE`, a query that refers to one listed after it.
-    - `DEFERRABLE` constraints.
+    - `DEFERRABLE` on a `PRIMARY KEY` (foreign keys and `UNIQUE` can be deferred).
     - Forms of `ALTER INDEX` other than `RENAME TO`.
     - A `LATERAL` subquery referring to an outer query beyond the tables to its left (clear `0A000`).
 - **Functions:** the regex operators `~`, `~*`, `!~`, `!~*`, the `regexp_*` functions, `substring(x FROM pattern)`,
