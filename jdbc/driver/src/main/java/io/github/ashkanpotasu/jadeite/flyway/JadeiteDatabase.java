@@ -22,7 +22,7 @@ final class JadeiteDatabase extends Database<JadeiteConnection> {
         // każda wersja Jadeite ze sterownikiem w tym samym JAR-ze
     }
 
-    // Dwie metody starszych wersji Flyway (tam abstrakcyjne). W nowej ich nie ma, więc bez @Override.
+    // Trzy metody starszych wersji Flyway (tam abstrakcyjne). W nowej ich nie ma, więc bez @Override.
 
     /** Flyway 8 i 9: {@link #ensureSupported(Configuration)} bez argumentu. */
     public void ensureSupported() {
@@ -31,6 +31,11 @@ final class JadeiteDatabase extends Database<JadeiteConnection> {
     /** Flyway 8. */
     public boolean supportsChangingCurrentSchema() {
         return false;
+    }
+
+    /** Flyway 8.0 (Spring Boot 2.6): od 8.5 klasa bazowa cytuje identyfikatory sama. */
+    public String doQuote(String identifier) {
+        return '"' + identifier.replace("\"", "\"\"") + '"';
     }
 
     @Override

@@ -29,6 +29,9 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **Aggregates:** `string_agg` (on `text` and `bytea`), `json_agg`, `json_object_agg`, `FILTER (WHERE ...)` on aggregates
   (including aggregate window functions), and `ORDER BY` inside aggregates (enforcing `42P10` when `DISTINCT` and `ORDER BY`
   conflict; aggregate `ORDER BY` in window functions gives `0A000`).
+- **Flyway 8.0** (Spring Boot 2.6): the Flyway plugin now also implements the identifier quoting that Flyway 8.0 requires
+  (8.5 and later quote identifiers themselves). Verified with the RealWorld example app (Spring Boot 2.6, MyBatis) and JPetStore
+  (MyBatis, Spring 5.3) on Java 17 and 25.
 
 ### Changed
 

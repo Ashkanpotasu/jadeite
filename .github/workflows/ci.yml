@@ -218,6 +218,10 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && (matrix.java == 25 || matrix.java == 17)
         working-directory: jdbc
         run: ./mvnw -B -ntp test -Dboot2 -pl driver "-Djvm=$TEST_JVM" "-Djadeite.native.dir=${{ github.workspace }}/natives"
+      - name: Flyway 8.0 (Spring Boot 2.6)
+        if: matrix.os == 'ubuntu-latest' && (matrix.java == 25 || matrix.java == 17)
+        working-directory: jdbc
+        run: ./mvnw -B -ntp test -Dboot2 -Dflyway8.version=8.0.5 -Dtest=FlywayTest -pl driver "-Djvm=$TEST_JVM" "-Djadeite.native.dir=${{ github.workspace }}/natives"
       - name: gotowy JAR wybiera właściwą drogę do biblioteki (testy czytają klasy z katalogu, nie z JAR-a)
         if: matrix.os == 'ubuntu-latest'
         working-directory: jdbc

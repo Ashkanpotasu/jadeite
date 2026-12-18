@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: **20f** (`DEFERRABLE` – **czeka na commit właściciela**, razem z `srf.expected`). 0.7.0 jest w Maven Central od 18 grudnia 2026.
-Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Punkt 4 z „Plan 0.8.0” jest skończony, następny: punkt 5 (próby z aplikacjami).
+Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: **20g** (próby z RealWorld, JPetStore i KZ-Stargard – **czeka na commit właściciela**). 0.7.0 jest w Maven Central od 18 grudnia 2026.
+Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Punkty 4–5 z „Plan 0.8.0” są skończone, następny: punkt 6 (wydajność).
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -125,7 +125,7 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
 2. ✅ **20b** Zmniejszanie pliku (`VACUUM`): pakowanie pofragmentowanych B+drzew i grafów HNSW oraz fizyczne skracanie pliku po usunięciu danych (18 grudnia 2026).
 3. ✅ **20c** `COLLATE`: sortowania językowe (ICU) i porównania bez wielkości liter (18 grudnia 2026).
 4. ✅ Braki ważne dla migracji: ✅ **20d** `ALTER INDEX ... RENAME`, `encode`/`decode`, argumenty z nazwą, ✅ **20e** funkcje zwracające wiersze w liście SELECT, ✅ **20f** `DEFERRABLE` (18 grudnia 2026).
-5. Próby z kolejnymi prawdziwymi aplikacjami.
+5. ✅ **20g** Próby z kolejnymi prawdziwymi aplikacjami: RealWorld (Spring Boot 2.6, MyBatis, Flyway 8.0), JPetStore (MyBatis, Spring 5.3, Tomcat 9) i ponownie aplikacja właściciela KZ-Stargard (392/392 testów, zero luk) (18 grudnia 2026).
 6. Wydajność: UPDATE, zapis masowy i krótki zakres z JOIN-em (SQLite prowadzi w nich po ok. 1,2×).
 7. HNSW: mała grupa prawie jednakowych wektorów, daleka od reszty, bywa po `CREATE INDEX`/`REINDEX` nieosiągalna (znalezione w 19m, było też w 0.6.0); sprawdzić, jak robi to pgvector.
 
@@ -775,6 +775,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   historii i migracja czekałyby na siebie), blokada = `UPDATE historia ... WHERE false` (czyni transakcję pisarzem; test z dwoma
   równoległymi `migrate` wykrywa jej brak), DDL w transakcji, `clean` usuwa tabele w kolejności kluczy obcych i sekwencje.
   Flyway podaje nazwę bazy z wersją („Jadeite 0.1”), więc `handlesDatabaseProductNameAndVersion` sprawdza początek.
+  Flyway 8.0 (Spring Boot 2.6, od 0.8.0, 20g) wymaga dodatkowo `doQuote` (od 8.5 klasa bazowa cytuje sama); pilnuje tego krok CI
+  `Flyway 8.0` (`-Dboot2 -Dflyway8.version=8.0.5 -Dtest=FlywayTest`).
   Spring Boot wymaga `spring.datasource.driver-class-name` (zgaduje klasę tylko dla baz ze swojej listy). HikariCP zamyka połączenie
   po SQLSTATE `0A000` (jak przy PostgreSQL).
 - **Spring Boot 2.7 (0.7.0, 19i)**: `src/main/hibernate5` kompiluje osobno antrun z Hibernate 5.6 (te same nazwy klas co w 7), więc reszta sterownika zna ten dialekt tylko z nazwy; zmianę w `JadeiteDialect`

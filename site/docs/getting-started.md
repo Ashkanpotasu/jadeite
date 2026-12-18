@@ -95,7 +95,7 @@ That is all:
 
 - **Spring Boot 4, 3.5 and 2.7** are tested with every change (3.5 and 2.7 since 0.7.0), all on Java 17 or newer.
 - **Hibernate 6.6+** and **5.6** (0.7.0) pick the Jadeite dialect automatically. `ddl-auto=validate` and `create-drop` work.
-- **Flyway 8.5+** finds Jadeite support in the driver JAR. Write migrations as you would for PostgreSQL.
+- **Flyway 8.0+** finds Jadeite support in the driver JAR (8.0 since 0.8.0). Write migrations as you would for PostgreSQL.
 - **Liquibase 4.9+ and 5** also find it (use `dbms: jadeite` in changelogs). Portable types work (`BLOB` → `bytea`,
   `CLOB` → `text`, `autoIncrement` → identity). Liquibase 5 is licensed under FSL, so the driver does not bundle it;
   add `spring-boot-starter-liquibase` yourself.

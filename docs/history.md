@@ -903,3 +903,34 @@ Zaczęte w Antigravity (moduł, katalog, parser), dokończone w Claude Code.
 - **JDBC i Liquibase:** błąd wychodzi z `commit()`, `DEFERRABILITY` w `getImportedKeys`, atrybuty `deferrable` i `initiallyDeferred` (dla `addUniqueConstraint` w Liquibase 5 potrzebny `JadeiteUniqueConstraintGenerator`). `UNIQUE` zapisany w kolumnie `createTable` Liquibase tworzy zawsze bez `DEFERRABLE`, także dla PostgreSQL.
 - **Przy okazji:** `NO ACTION` bez indeksu na kolumnie wskazującej czyta tabelę raz na instrukcję, a nie raz na usunięty klucz. Poprawka 20e z `srf.expected`: funkcja zwracająca wiersze w PARTITION BY/ORDER BY okna → `0A000`.
 - **Testy:** `tests/deferrable.rs` (z modelem 3000 losowych transakcji), `deferrableConstraints` w `DriverTest`, changelog Liquibase, `statements_are_atomic_at_every_check`.
+
+## 20g: próby z prawdziwymi aplikacjami: RealWorld i JPetStore (18 grudnia 2026)
+
+Pierwsze próby z **MyBatis** (czysty JDBC, ręczny SQL – inny klient niż Hibernate z 19d). Katalogi prób poza repozytorium: `~/jadeite-trials`
+(klony aplikacji, JDK 17, sondy JDBC).
+
+- **RealWorld** (`gothinkster/spring-boot-realworld-example-app`: Spring Boot 2.6.3, MyBatis 2.2.2, Flyway 8.0.5, GraphQL DGS, Java 17 – droga JNI):
+  wszystkie 68 testów oraz smoke test API i GraphQL (rejestracja, logowanie, artykuł z tagami, komentarz, polubienie, obserwowanie, feed drugiego
+  użytkownika, listy po tagu/autorze/polubionych, `articles(first:)`).
+- **JPetStore** (`mybatis/jpetstore-6`: Spring 5.3.39, MyBatis 3.5.19, WAR na Tomcat 9 z Cargo, Java 25 – droga FFM): 98 testów jednostkowych
+  (25 mapperów na prywatnej bazie `mem:`) i 10 testów integracyjnych w Chrome (logowanie, wyszukiwanie, koszyk, zamówienie z sekwencją tabelową
+  `sequence`, historia zamówień, rejestracja, profil). Aplikacja w WAR na bazie plikowej; schemat i dane ze skryptów HSQL przez
+  `jdbc:initialize-database`.
+- **Jedyna luka sterownika: Flyway 8.0** (Spring Boot 2.6) wymaga `Database.doQuote(String)` – od 8.5 klasa bazowa cytuje identyfikatory sama,
+  więc wtyczka go nie miała (`AbstractMethodError` przy starcie). Dopisany w `JadeiteDatabase` bez `@Override`, jak metody dla starszych wersji
+  z 19i; pilnuje tego nowy krok CI „Flyway 8.0” (`-Dboot2 -Dflyway8.version=8.0.5 -Dtest=FlywayTest`).
+- **Adaptacje po stronie aplikacji** (składnia SQLite/HSQL i środowisko, nie braki Jadeite): `LIMIT offset, count` → `LIMIT ... OFFSET ...`
+  (dwa zapytania w `ArticleReadService.xml`); testy RealWorld potrzebują bazy prywatnej per połączenie – `jdbc:jadeite:mem:` bez nazwy, jak
+  SQLite `:memory:` (`ArticleRepositoryTransactionTest` to `@SpringBootTest` bez rollbacku i celowo zatwierdza dane; wspólna nazwana baza
+  `mem:` dawała „duplicate key” w późniejszych klasach – sprawdzone sondą, że rollback z HikariCP, także z `getGeneratedKeys`, działa);
+  w JPetStore wyłączony enforcer bytecode 8 (Jadeite wymaga Javy 17+) i wymuszony locale JSTL `en_US` (przeglądarka właściciela wysyła `pl`,
+  a ceny w testach są z kropką).
+- Kolumna o nazwie `timestamp` (JPetStore, `orderstatus`) i tablica `sequence` działają bez zmian – jak w PostgreSQL.
+- **Aplikacja właściciela (KZ-Stargard, powtórka 19l na 0.8.0)**: Spring Boot 4.2, Hibernate 7, Flyway 12, WebAuthn, Java 25 – **392/392 testów**,
+  a aplikacja uruchomiona na bazie plikowej: 53 migracje, `validate` Hibernate, logowanie (BCrypt, sesje, CSRF), wymuszona zmiana hasła (`UPDATE`)
+  i siedem stron panelu; po restarcie Flyway waliduje schemat, a zmienione hasło działa (dane trwale na dysku). **Zero luk sterownika** – wszystkie
+  poprawki to znana z 19l składnia H2 w migracjach (`CLOB`→`TEXT`, `BLOB`→`BYTEA`, `CHAR(10)`→`chr(10)`, `locate(a,b)`→`position(a in b)`
+  w `MediaService`, `'$1'`→`'\1'` + flaga `g` w `REGEXP_REPLACE`), adresy `jdbc:h2:` w `application-test.yml` i dwóch `@DataJpaTest(properties=…)`
+  oraz sumy kontrolne zmienionych migracji. `ALTER COLUMN ... RESTART WITH` (V2) działa od 19l bez zmian. `DatabaseBackup` (`BACKUP TO`, H2-only)
+  degradował łagodnie przez `isSupported()` – przy przenosinach zastąpiłaby go kopia bez zatrzymywania z 0.7.0. Próba na kopii w
+  `~/jadeite-trials/kz-stargard`, oryginał nietknięty (`git status` czysty).
