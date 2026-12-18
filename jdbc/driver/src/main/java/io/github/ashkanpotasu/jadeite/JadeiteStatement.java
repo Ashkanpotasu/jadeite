@@ -24,7 +24,7 @@ class JadeiteStatement implements Statement {
     private final long id = IDS.incrementAndGet();
     private volatile boolean closed; // cancel() przychodzi z innego wątku
     /** Trwa wsad; {@code cancel()} między jego instrukcjami nie ma czego przerwać w silniku, więc zostawia znak. */
-    private volatile boolean inBatch;
+    volatile boolean inBatch; // czyta też CancelTest
     private volatile boolean cancelled;
     private JadeiteResultSet current;
     private long updateCount = -1;

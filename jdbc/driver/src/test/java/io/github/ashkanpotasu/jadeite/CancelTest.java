@@ -194,6 +194,10 @@ class CancelTest {
                         return e;
                     }
                 });
+                // cancel() przed startem wsadu nic nie robi, a wolna maszyna potrafi go opóźnić
+                while (!((JadeiteStatement) p).inBatch && !result.isDone()) {
+                    Thread.sleep(1);
+                }
                 Thread.sleep(100);
                 p.cancel(); // raz
                 BatchUpdateException e = (BatchUpdateException) result.get(30, TimeUnit.SECONDS);
