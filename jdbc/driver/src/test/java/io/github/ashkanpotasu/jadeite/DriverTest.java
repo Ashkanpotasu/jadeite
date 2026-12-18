@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -12,6 +13,7 @@ import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.BatchUpdateException;
+import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
@@ -960,6 +962,46 @@ class DriverTest {
             e = assertThrows(SQLException.class, () -> one(a, "SELECT * FROM acc FOR NO KEY UPDATE"));
             assertEquals("25006", e.getSQLState());
             assertEquals("cannot execute SELECT FOR NO KEY UPDATE in a read-only transaction", e.getMessage());
+        }
+    }
+
+    @Test
+    void prepareCallRunsPlainSql() throws SQLException {
+        try (Connection c = open()) {
+            exec(c, "CREATE TABLE t (id INT PRIMARY KEY)");
+            try (CallableStatement s = c.prepareCall("select current_schema()"); ResultSet r = s.executeQuery()) {
+                assertTrue(r.next());
+                assertEquals("public", r.getString(1));
+                assertSame(s, r.getStatement());
+                assertSame(c, s.getConnection());
+                assertEquals(s, s);
+                assertEquals("0A000", assertThrows(SQLException.class, () -> s.getString(1)).getSQLState());
+                assertEquals("0A000", assertThrows(SQLException.class, () -> s.registerOutParameter(1, Types.INTEGER)).getSQLState());
+                assertEquals("0A000", assertThrows(SQLException.class, () -> s.setInt("id", 1)).getSQLState());
+            }
+            CallableStatement insert = c.prepareCall("INSERT INTO t VALUES (?)", ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
+            insert.setInt(1, 7);
+            assertEquals(1, insert.executeUpdate());
+            // błąd bazy przychodzi niezmieniony
+            assertEquals("23505", assertThrows(SQLException.class, insert::execute).getSQLState());
+            insert.close();
+            assertTrue(insert.isClosed());
+            for (String sql : new String[] {"{call f()}", " {? = call f(?)}"}) {
+                assertEquals("0A000", assertThrows(SQLException.class, () -> c.prepareCall(sql)).getSQLState());
+            }
+        }
+    }
+
+    @Test
+    void synchronousCommitCanBeSetPerTransaction() throws SQLException {
+        try (Connection c = open(); Connection other = open()) {
+            exec(c, "CREATE TABLE t (id INT PRIMARY KEY)");
+            c.setAutoCommit(false);
+            exec(c, "SET LOCAL synchronous_commit TO OFF", "INSERT INTO t VALUES (1)");
+            assertEquals("off", one(c, "SHOW synchronous_commit"));
+            c.commit();
+            assertEquals("on", one(c, "SHOW synchronous_commit"));
+            assertEquals("1", one(other, "SELECT count(*) FROM t"));
         }
     }
 

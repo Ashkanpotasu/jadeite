@@ -29,7 +29,7 @@ use super::settings::Settings;
 use super::window;
 use super::zone;
 use crate::btree::Source;
-use crate::error::{Result, sql_err};
+use crate::error::{Error, Result, sql_err};
 use crate::interrupt;
 
 /// Kontekst wykonania: skąd czytać strony i wartości parametrów.
@@ -85,11 +85,14 @@ impl<'a> Cx<'a> {
         Ok(out)
     }
 
-    /// Wszystkie wiersze podzapytania.
-    fn rows(&self, plan: Arc<SelectPlan>) -> Result<Vec<Vec<Value>>> {
+    /// Wiersze podzapytania; dla `krotka op (SELECT ...)` najwyżej dwa, bo drugi to już błąd.
+    fn rows(&self, plan: Arc<SelectPlan>, kind: &SubqueryKind) -> Result<Vec<Vec<Value>>> {
+        let limit = if matches!(kind, SubqueryKind::CompareRow { single: true, .. }) { 2 } else { usize::MAX };
         let mut query = Query::new(plan);
         let mut out = Vec::new();
-        while let Some(row) = query.next(self)? {
+        while out.len() < limit
+            && let Some(row) = query.next(self)?
+        {
             out.push(row);
         }
         Ok(out)
@@ -100,7 +103,7 @@ impl<'a> Cx<'a> {
         if let Some(r) = q.cache.get() {
             return Ok(r);
         }
-        let rows = self.rows(q.plan.clone())?;
+        let rows = self.rows(q.plan.clone(), &q.kind)?;
         let mut index: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
         for (i, row) in rows.iter().enumerate() {
             let key = if row.iter().any(Value::is_null) { Vec::new() } else { bucket(row) };
@@ -162,10 +165,10 @@ impl<'a> Cx<'a> {
                         let list = r.values.iter().map(|v| Bound::Const(v.clone())).collect();
                         Bound::In { expr: Box::new(expr.clone()), list, not: false }
                     }
-                    SubqueryKind::CompareRow { exprs, op: BinOp::Eq, all: false } if exprs.iter().any(keyed) && q.outer.is_empty() => {
+                    SubqueryKind::CompareRow { exprs, op: BinOp::Eq, all: false, single } if exprs.iter().any(keyed) && q.outer.is_empty() => {
                         let r = self.cached_rows(q)?;
-                        if r.rows.len() > MAX_LOOKUPS {
-                            continue;
+                        if r.rows.len() > if *single { 1 } else { MAX_LOOKUPS } {
+                            continue; // drugi wiersz zgłosi jako błąd sam warunek
                         }
                         let equal = |(e, v): (&Bound, &Value)| Bound::Compare(BinOp::Eq, Box::new(e.clone()), Box::new(Bound::Const(v.clone())));
                         Bound::Or(r.rows.iter().map(|row| Bound::And(exprs.iter().zip(row).map(equal).collect())).collect())
@@ -234,11 +237,15 @@ impl<'a> Cx<'a> {
 
 impl RunSubquery for Cx<'_> {
     fn run_row(&self, q: &Subquery, left: &[Value], row: &[Value]) -> Result<Value> {
-        let SubqueryKind::CompareRow { op, all, .. } = &q.kind else { unreachable!("called only for row comparisons") };
+        let SubqueryKind::CompareRow { op, all, single, .. } = &q.kind else { unreachable!("called only for row comparisons") };
         if !q.outer.is_empty() {
-            return Ok(rowcmp::quantified(left, *op, *all, self.rows(q.plan_for(row))?.iter()));
+            let rows = self.rows(q.plan_for(row), &q.kind)?;
+            return if *single { rowcmp::single(left, *op, &rows) } else { Ok(rowcmp::quantified(left, *op, *all, rows.iter())) };
         }
         let r = self.cached_rows(q)?;
+        if *single {
+            return rowcmp::single(left, *op, &r.rows);
+        }
         if !matches!((op, all), (BinOp::Eq, false) | (BinOp::Ne, true)) || left.iter().any(Value::is_null) {
             return Ok(rowcmp::quantified(left, *op, *all, r.rows.iter()));
         }
@@ -287,10 +294,14 @@ impl RunSubquery for Cx<'_> {
                 None => Array::new(*elem, values.to_vec()).into(),
             }),
             (SubqueryKind::Compare { op, all, .. }, Some(left)) => Ok(quantified(left, *op, *all, values.iter())),
-            _ if values.len() > 1 => Err(sql_err("21000", "more than one row returned by a subquery used as an expression")),
+            _ if values.len() > 1 => Err(too_many_rows()),
             _ => Ok(values.first().cloned().unwrap_or(Value::Null)),
         }
     }
+}
+
+pub fn too_many_rows() -> Error {
+    sql_err("21000", "more than one row returned by a subquery used as an expression")
 }
 
 /// Skrót wartości: równe wartości (także różnych typów, np. 1 i 1.0) mają ten sam skrót.

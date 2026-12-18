@@ -275,7 +275,7 @@ impl Db {
     }
 
     /// Instrukcja we własnej transakcji piszącej. Gdy trafi na cudzą blokadę wiersza, oddaje pisarza, czeka i zaczyna od nowa.
-    fn autocommit<T>(&self, owner: u64, timeout: Option<Duration>, mut op: impl FnMut(&mut WriteView<'_>) -> Result<T>) -> Result<T> {
+    fn autocommit<T>(&self, owner: u64, timeout: Option<Duration>, settings: &Settings, mut op: impl FnMut(&mut WriteView<'_>) -> Result<T>) -> Result<T> {
         loop {
             let mut view = self.writer(owner, timeout)?;
             let guard = rowlock::enter(&self.locks, owner, false, true);
@@ -289,7 +289,7 @@ impl Db {
                 }
                 (result, _) => {
                     let value = result?;
-                    view.commit()?;
+                    view.commit_as(settings.waits_for_disk(self.pager.sync_mode()))?;
                     return Ok(value);
                 }
             }
@@ -334,7 +334,7 @@ impl Db {
     pub fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
         let p = self.sql.prepare(sql, params)?; // błąd składni bez czekania na pisarza
         if p.is_session_command() && !p.is_select() {
-            p.session_command(None, None)?;
+            p.session_command(None, None, self.pager.sync_mode())?;
         }
         self.execute_prepared(&p, sql, params, &Settings::default(), rowlock::new_owner())
     }
@@ -343,7 +343,7 @@ impl Db {
         if p.is_select() {
             return Err(sql::unexpected_rows());
         }
-        self.autocommit(owner, None, |view| Ok(self.sql.run(view, p, sql, params, None, settings)?.0))
+        self.autocommit(owner, None, settings, |view| Ok(self.sql.run(view, p, sql, params, None, settings)?.0))
     }
 
     /// Wykonuje SELECT we własnym snapshocie. Wiersze są czytane w miarę pobierania;
@@ -354,7 +354,7 @@ impl Db {
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Rows<'_>> {
         let p = self.sql.prepare(sql, params)?;
         if p.is_session_command() {
-            return p.session_command(None, None)?.ok_or_else(sql::no_rows)?.into_ready();
+            return p.session_command(None, None, self.pager.sync_mode())?.ok_or_else(sql::no_rows)?.into_ready();
         }
         self.query_prepared(&p, sql, params, &Settings::default(), rowlock::new_owner())
     }
@@ -366,7 +366,7 @@ impl Db {
         if p.writes() {
             // `FOR UPDATE` blokuje tylko na czas instrukcji: wiersze sprawdza z cudzymi blokadami (NOWAIT, SKIP LOCKED), nie zapisuje ich
             let nowait = p.lock().is_some_and(|l| l.nowait).then_some(Duration::ZERO);
-            let rows = self.autocommit(owner, nowait, |view| {
+            let rows = self.autocommit(owner, nowait, settings, |view| {
                 let rows = self.sql.run(view, p, sql, params, None, settings)?.1.ok_or_else(sql::no_rows)?;
                 rows.into_ready()
             });
@@ -533,8 +533,8 @@ impl ReadTransaction<'_> {
                 return Err(sql::no_rows());
             }
             let rows = match &self.session {
-                Some(h) => p.session_command_in(h)?,
-                None => p.session_command(None, None)?,
+                Some(h) => p.session_command_in(h, self.db.pager.sync_mode())?,
+                None => p.session_command(None, None, self.db.pager.sync_mode())?,
             };
             return rows.ok_or_else(sql::no_rows)?.into_ready();
         }
@@ -749,7 +749,7 @@ impl<'db> Transaction<'db> {
                 return Err(sql::unexpected_rows());
             }
             if p.is_session_command() {
-                scope.command(&p)?;
+                scope.command(&p, db.pager.sync_mode())?;
                 return Ok(0);
             }
             Ok(db.sql.run(view, &p, sql, params, Some(started), &scope.current())?.0)
@@ -768,7 +768,7 @@ impl<'db> Transaction<'db> {
                 return Err(sql::no_rows());
             }
             if p.is_session_command() {
-                return scope.command(&p)?.ok_or_else(sql::no_rows);
+                return scope.command(&p, db.pager.sync_mode())?.ok_or_else(sql::no_rows);
             }
             db.sql.run(view, &p, sql, params, Some(started), &scope.current())?.1.ok_or_else(sql::no_rows)
         })
@@ -817,12 +817,12 @@ impl<'db> Transaction<'db> {
     }
 
     /// Zatwierdza transakcję. Po powrocie zmiany widzą nowi czytelnicy, a w trybie
-    /// [`SyncMode::Full`] są też trwałe. Przy błędzie transakcja jest wycofana.
+    /// [`SyncMode::Full`] są też trwałe (chyba że sesja ma `synchronous_commit = off`). Przy błędzie transakcja jest wycofana.
     pub fn commit(mut self) -> Result<()> {
         match self.view.take() {
             Some(_) if self.failed => Err(Error::TransactionAborted), // Drop widoku = rollback
             Some(v) => {
-                v.commit()?;
+                v.commit_as(self.scope.current().waits_for_disk(self.db.pager.sync_mode()))?;
                 self.scope.commit(); // przy błędzie Drop zakresu przywraca ustawienia sprzed transakcji
                 Ok(())
             }

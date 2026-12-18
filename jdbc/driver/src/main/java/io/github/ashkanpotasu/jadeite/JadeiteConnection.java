@@ -222,19 +222,26 @@ public final class JadeiteConnection implements Connection {
         }
     }
 
+    /** Zwykły SQL działa jak w {@link #prepareStatement(String)}; procedur ({@code {call ...}}) baza nie ma. */
     @Override
     public CallableStatement prepareCall(String sql) throws SQLException {
-        throw unsupported("CallableStatement");
+        checkOpen();
+        if (sql.stripLeading().startsWith("{")) {
+            throw unsupported("Stored procedure calls ({call ...})");
+        }
+        return PlainCall.wrap(track(new JadeitePreparedStatement(this, sql, null)));
     }
 
     @Override
     public CallableStatement prepareCall(String sql, int type, int concurrency) throws SQLException {
-        throw unsupported("CallableStatement");
+        checkResultSet(type, concurrency, ResultSet.HOLD_CURSORS_OVER_COMMIT);
+        return prepareCall(sql);
     }
 
     @Override
     public CallableStatement prepareCall(String sql, int type, int concurrency, int holdability) throws SQLException {
-        throw unsupported("CallableStatement");
+        checkResultSet(type, concurrency, holdability);
+        return prepareCall(sql);
     }
 
     @Override

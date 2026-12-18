@@ -19,10 +19,10 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (17 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19f (blokady wierszy). **0.6.0 jest gotowa, ale niewydana**: czeka na
+Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19g (drobne braki z próby 19d). **0.6.0 jest gotowa, ale niewydana**: czeka na
 wyjątek od limitu Maven Central albo na styczeń 2027; tag `v0.6.0` trafi na gałąź `release-0.6`, nie na `main` (`RELEASING.md`, „Czeka: 0.6.0”; kopia robocza
 gałęzi: `../jadeite-0.6`). Na `main` trwa
-praca nad 0.7.0 (wersje `0.7.0-SNAPSHOT` w Javie i `0.7.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0. Następny krok: lista „Do zrobienia”.
+praca nad 0.7.0 (wersje `0.7.0-SNAPSHOT` w Javie i `0.7.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0. Następny krok: wybiera właściciel („Do zrobienia”).
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -114,11 +114,9 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 ✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
 ✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie, ✅ 18t szybszy JOIN i GROUP BY, ✅ 18u szybszy UPDATE po kluczu, ✅ 18v szybsze odczyty z wielu wątków, ✅ 18w szybszy DELETE i duże transakcje, ✅ 18x przegląd przed wydaniem, ✅ 18y kilka zmian tego samego wiersza w `WITH`.
 
-Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4, ✅ 19f blokady wierszy (`FOR UPDATE` w JDBC, wariant B z `docs/row-locks.md`).
+Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4, ✅ 19f blokady wierszy (`FOR UPDATE` w JDBC, wariant B z `docs/row-locks.md`), ✅ 19g `SET synchronous_commit`, krotka równa podzapytaniu, `prepareCall` dla zwykłego SQL.
 
-Do zrobienia, w tej kolejności (właściciel, 17 grudnia 2026):
-Braki znalezione w próbie 19d (PetClinic działa bez zmian; opis w `docs/history.md`):
-1. Drobne: `prepareCall` dla zwykłego SQL (`select current_schema()`), `SET synchronous_commit`, krotka równa podzapytaniu.
+Do zrobienia: lista jest pusta. Następny krok wybiera właściciel (temat „Do omówienia” albo pomysły niżej).
 
 Pomysły bez kolejności: wobec SQLite najsłabsze są UPDATE, zapis masowy z indeksami i zakres 20 wierszy z JOIN-em (po 1,6×); dodatkowe sondy zgodności CI dla regex
 (dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
@@ -209,7 +207,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/sets.rs` | UNION/INTERSECT/EXCEPT, VALUES, WITH: zasięg nazw (`Ctes`), wspólne typy kolumn, reguły rekurencji |
 | `src/sql/window.rs` | Funkcje okna: analiza OVER i liczenie po partycjach |
 | `src/sql/order.rs` | Kolejność INNER JOIN-ów (`reorder`, przy każdym wykonaniu) i opis planu dla `EXPLAIN` |
-| `src/sql/rowcmp.rs` | Krotki (0.7.0, 19d): `(a, b) op (c, d)`, `IN`, `IS NULL` zamieniane przy wiązaniu na zwykłe porównania; `(a, b) IN (SELECT ...)` = `SubqueryKind::CompareRow`; zgodność CI w `data/postgres/rows.sql` |
+| `src/sql/rowcmp.rs` | Krotki (0.7.0, 19d): `(a, b) op (c, d)`, `IN`, `IS NULL` zamieniane przy wiązaniu na zwykłe porównania; `(a, b) IN (SELECT ...)` = `SubqueryKind::CompareRow`; zgodność CI w `data/postgres/{rows,row_subquery}.sql` |
 | `src/sql/run.rs` | Wykonanie planu: `Cx` (źródło stron), `Query`, JOIN-y, podzapytania, grupowanie, sortowanie |
 | `src/sql/exec.rs` | INSERT/UPDATE/DELETE z indeksami i RETURNING, `Rows`, `Row` |
 | `src/sql/exec/describe.rs` | Typy parametrów i kolumny wyniku bez wykonania instrukcji (0.6.0, 18o): `describe`, `infer`, `unset`; testy w `tests/parameters.rs` |
@@ -234,7 +232,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `jdbc/…/RemoteEngine.java` | Silnik zdalny (0.4.0, 14b–c; 0.5.0, 15a): klient TCP (też TLS z weryfikacją hosta), ramki pytanie–odpowiedź szeregowane na połączenie (czytanie przyrostowe), handshake z wersją protokołu i hasłem, `socketTimeout` (0 = bez limitu), keepalive, błędy sieci → 08006/08003, `dispose()` zamyka socket bez komunikatów; `cancel` = osobne połączenie z kluczem z handshake (18n) |
 | `jdbc/…/JadeiteServer.java` | Serwer (0.4.0, 14b–c; 0.5.0, 15a–b): publiczna klasa z `main()` (`--port`, `--dir`, `--password`, `--bind`, `--tls-keystore`, `--tls-password`, `--max-connections`), poza loopback wymaga TLS i hasła, limit połączeń (53300), rate-limiting prób hasła per adres, ścieżki ograniczone do katalogu (też realpath pod symlinkami), śledzenie kursorów i sprzątanie po rozłączeniu (rollback); `ServerTest`/`ServerSecurityTest` = testy TCP |
 | `jdbc/…/Wire.java`, `SqlText.java` | Kodowanie parametrów i wartości, tekst jak w PostgreSQL (`getString`), wyjątki wg SQLState; `?` → `$n` (z pominięciem napisów i komentarzy, `??` = `?`) |
-| `jdbc/…/Jadeite{Driver,Connection,Statement,PreparedStatement,ResultSet,ResultSetMetaData,Array,Blob,Clob}.java` | Implementacja JDBC; publiczne tylko `JadeiteDriver` (też `restore`, `pruneArchive`), `JadeiteConnection` (kopia, hasło, checkpoint, `lastCommit`, `stopKeepAlive`) oraz `RestoreTarget` i `RestoreResult` |
+| `jdbc/…/Jadeite{Driver,Connection,Statement,PreparedStatement,ResultSet,ResultSetMetaData,Array,Blob,Clob}.java`, `PlainCall.java` | Implementacja JDBC; publiczne tylko `JadeiteDriver` (też `restore`, `pruneArchive`), `JadeiteConnection` (kopia, hasło, checkpoint, `lastCommit`, `stopKeepAlive`) oraz `RestoreTarget` i `RestoreResult` |
 | `jdbc/…/JadeiteDatabaseMetaData.java` | `DatabaseMetaData`: zapytania SQL do `information_schema` z kolumnami wg JDBC, nazwy typów jak `udt_name` w PostgreSQL; `getIndexInfo` z `jd_indexes` podanego jako `VALUES` |
 | `jdbc/…/hibernate/JadeiteDialect{,Resolver}.java` | Dialekt Hibernate (`PostgreSQLDialect` 16 z poprawkami) i jego wykrywanie (`META-INF/services`) |
 | `jdbc/…/flyway/Jadeite{DatabaseType,Database,Connection,Schema,Table,Parser}.java` | Wtyczka Flyway (`META-INF/services/org.flywaydb.core.extensibility.Plugin`), wzorowana na SQLite |
@@ -510,6 +508,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Group commit** (`Full`): commit zapisuje do WAL, oddaje pisarza, potem `sync_to(lsn)`:
   pierwszy czekający robi fsync za wszystkich (`sync_lock`), `mark_durable` publikuje commity
   (widoczne dla czytelników dopiero po fsync). 8 wątków: ~1000 commitów/s zamiast ~250.
+- **`synchronous_commit` (0.7.0, 19g)**: czekanie na fsync zależy od commitu (`WriteView::commit_as(wait)`, `Settings::waits_for_disk`), nie tylko od `SyncMode` bazy. Commit bez
+  czekania od razu publikuje siebie i wcześniejsze commity innych, które jeszcze czekają. **Nowa droga commitu instrukcji SQL musi przekazać ustawienie sesji.**
 - **Kolejność zapisów (nie zmieniać bez testów awarii!)**: checkpoint = fsync WAL → kopiowanie stron
   do pliku bazy → fsync bazy → reset WAL (z fsync). Zwykły commit nie dotyka pliku bazy. Wyjątek (17c): transakcja z co najmniej
   256 nowo przydzielonymi stronami (`DIRECT_WRITE_MIN`), bez archiwum PITR i bez stron wypchniętych wcześniej do WAL, zapisuje **tylko te nowe strony**
@@ -873,7 +873,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `power` jest na `numeric` tylko, gdy żaden argument nie jest `real`/`double precision`; `log(b, x)` istnieje tylko na `numeric`.
 - **Krotki (0.7.0, 19d)**: istnieją tylko w porównaniach (`rowcmp::involved`); gdzie indziej `0A000`. `<` ma postać `a <= x AND (a < x OR reszta)`, żeby pierwszy człon dał zakres
   na kluczu. `IN` z kilkoma krotkami to OR z AND-ów: `access::keys_of_any` robi z niego punkty klucza głównego (także `id = 1 OR id = 2`), a dołożone `a IN (...)`
-  pozwala użyć indeksu.
+  pozwala użyć indeksu. `(a, b) = (SELECT ...)` to `CompareRow` z `single` (19g): najwyżej jeden wiersz, brak wiersza = NULL.
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
   idzie jako `double precision`, `numeric` zostaje `numeric`; `extract` zwraca `numeric` (sekundy ze skalą 6), `date_part` – `double`;
   `date_trunc(date)` daje `timestamptz`. Składnia specjalna (`extract(f FROM x)`, `substring(x FROM a FOR b)`, `position(a IN b)`,
@@ -944,13 +944,13 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   ściśliwość danych (atak typu CRIME, gdy w jednej wartości są sekret i dane atakującego) – udokumentowane w README.
 
 ### Znane ograniczenia
-- JDBC: brak `CallableStatement`, wyników przewijanych
+- JDBC: brak procedur (`{call ...}`, parametry wyjściowe; `prepareCall` tylko dla zwykłego SQL, `PlainCall`), wyników przewijanych
   i modyfikowalnych, sekwencji `{fn ...}`; `Blob`/`Clob` to kopie całej wartości w pamięci (`bytea`/`text`, bez dużych obiektów `oid`); `busyTimeout`
   i inne ustawienia są wspólne dla bazy (bierze je pierwsze połączenie); `java.sql.Timestamp` idzie jako `timestamp` (czas lokalny
   JVM) – pgjdbc wysyła go bez typu i serwer dopasowuje do kolumny; lokalny `./mvnw package` wkłada do JAR-a tylko bibliotekę bieżącego
   systemu (komplet składa CI); nazwy kluczy obcych łączone bez tabeli; `getIndexInfo`: `CARDINALITY`/`PAGES` = 0.
 - Liquibase: brak procedur i wyzwalaczy (w rdzeniu); `diff` nietestowane, `generateChangelog` tylko podstawowo.
-- `SET` tylko dla `TIME ZONE` (18l) i parametrów `hnsw.*` (8d2a).
+- `SET` tylko dla `TIME ZONE` (18l), `synchronous_commit` (19g) i parametrów `hnsw.*` (8d2a).
 - `INTERVAL`: brak nieskończoności (`infinity`), wyjścia w stylu SQL-standard / ISO i `IntervalStyle`, wejścia ISO w postaci
   `P0001-02-03T04:05:06`, zapisu `interval(p) '...'` (precyzja przed literałem), operatora `date + time`.
 - `real` i `char(n)`: brak `national character` i `char varying` pod nazwą `nchar varying`; wynik działań na `real` liczony w f64

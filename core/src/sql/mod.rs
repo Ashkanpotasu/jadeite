@@ -77,6 +77,7 @@ pub use types::{ArrayType, DataType, Value};
 use crate::btree::{BTree, Checker, Iter, Root, Source, TreeStats};
 use crate::error::{Error, Result, sql_err};
 use crate::cache::Padded;
+use crate::SyncMode;
 use crate::pager::{PageRead, READER_SHARDS, WriteView, reader_shard};
 
 /// Ile sparsowanych zapytań pamiętamy.
@@ -244,13 +245,14 @@ impl Prepared {
         &self,
         session: Option<&mut Settings>,
         local: Option<&mut Option<Settings>>,
+        sync: SyncMode,
     ) -> Result<Option<Rows<'static>>> {
-        settings::command(&self.0.stmt, session, local)
+        settings::command(&self.0.stmt, session, local, sync)
     }
 
     /// `SET`/`RESET`/`SHOW` w sesji o uchwycie `handle`.
-    pub fn session_command_in(&self, handle: &SessionHandle) -> Result<Option<Rows<'static>>> {
-        handle.command(&self.0.stmt)
+    pub fn session_command_in(&self, handle: &SessionHandle, sync: SyncMode) -> Result<Option<Rows<'static>>> {
+        handle.command(&self.0.stmt, sync)
     }
 
     /// Czy instrukcja zwraca wiersze (SELECT albo zmiana z RETURNING).

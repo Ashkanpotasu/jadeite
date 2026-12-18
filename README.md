@@ -350,7 +350,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
   część wierszy może przestać być znajdowana; przy `m = 2` (najmniejsze dozwolone) zdarza się to i na zwykłych danych.
 - JSON: brak `json_agg`/`json_object_agg` i `ORDER BY` wewnątrz agregatu; `jsonpath` ma pełną składnię i metody z PostgreSQL 19, tylko `id` z `.keyvalue()`
   to zwykły numer obiektu.
-- JDBC: brak `CallableStatement`, wyników
+- JDBC: brak procedur (`{call ...}`, parametry wyjściowe; `prepareCall` przyjmuje zwykły SQL – 0.7.0), wyników
   przewijanych i modyfikowalnych, sekwencji `{fn ...}`.
 - JDBC `Blob` i `Clob` (0.6.0) to kopie całej wartości w pamięci (`bytea` i `text`), a nie strumień z pliku; zmiana trafia do bazy dopiero przez `setBlob`/`setClob`.
 - `Statement.cancel` i `setQueryTimeout` działają (0.6.0, też po sieci), ale nie przerywają samego sortowania w pamięci (instrukcja kończy się
@@ -358,7 +358,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 - Tryb serwerowy: własny protokół (psql/pgAdmin się nie połączą); `restore`/`pruneArchive` tylko lokalnie na hoście serwera
   (`0A000` zdalnie); jeden pisarz na bazę jak w trybie wbudowanym.
 - Liquibase: brak zmian wymagających procedur i wyzwalaczy (Jadeite ich nie ma); `diff` nie jest testowane, a `generateChangelog` tylko w podstawowym zakresie.
-- `SET`: tylko `TIME ZONE` i parametry `hnsw.*`; inne (`search_path`, `TRANSACTION`...) i `SHOW ALL` dają `0A000`.
+- `SET`: tylko `TIME ZONE`, `synchronous_commit` (0.7.0) i parametry `hnsw.*`; inne (`search_path`, `TRANSACTION`...) i `SHOW ALL` dają `0A000`.
 - `SELECT ... FOR UPDATE` (także `FOR SHARE`, `OF`, `NOWAIT`, `SKIP LOCKED`) w transakcji JDBC blokuje pojedyncze wiersze (0.7.0), ale naraz
   nadal pisze jedna transakcja: zapis obok blokady młodszej niż sekunda czeka do tej sekundy. Wiersze tabeli bez klucza głównego, widoku
   i podzapytania, więcej niż 10 000 wierszy w transakcji oraz `FOR UPDATE` w transakcji SERIALIZABLE i w `db.begin()` w Ruście blokują całą bazę.

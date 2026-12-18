@@ -232,12 +232,14 @@ fn pk_pred(rng: &mut Rng) -> String {
         _ => format!("z {} {}", rng.pick(&["=", "<", "IS NOT DISTINCT FROM"]), rng.pick(&["0", "1", "NULL"])),
     };
     let row = |rng: &mut Rng| format!("({}, {})", rng.pick(&["-3", "0", "2", "7", "NULL"]), rng.pick(&["''", "'a'", "'ab'", "'b'", "NULL"]));
-    match rng.below(6) {
+    match rng.below(7) {
         0 => atom(rng),
         1 => format!("{} AND {}", atom(rng), atom(rng)),
         2 => format!("(x, y) {}IN ({}, {}, {})", rng.pick(&["", "NOT "]), row(rng), row(rng), row(rng)),
         3 => format!("(x, y) {} {} AND {}", rng.pick(&["=", "<", "<=", ">", ">=", "<>"]), row(rng), atom(rng)),
         4 => format!("(x, y) {}IN (SELECT x, y FROM {{P}} WHERE {})", rng.pick(&["", "NOT "]), atom(rng)),
+        // dokładnie jeden wiersz (z NULL-ami, gdy nic nie pasuje)
+        5 => format!("(x, y) {} (SELECT max(x), min(y) FROM {{P}} WHERE {})", rng.pick(&["=", "<", ">=", "<>"]), atom(rng)),
         _ => format!("({} OR {}) AND {}", atom(rng), atom(rng), atom(rng)),
     }
 }

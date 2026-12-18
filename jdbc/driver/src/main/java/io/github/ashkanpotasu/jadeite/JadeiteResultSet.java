@@ -822,7 +822,7 @@ final class JadeiteResultSet implements ResultSet {
     @Override
     public Statement getStatement() throws SQLException {
         checkOpen();
-        return stmt;
+        return stmt.visible;
     }
 
     @Override

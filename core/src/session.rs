@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::rowlock;
 use crate::sql::{self, Prepared, SessionHandle, Settings};
-use crate::{Db, Error, ReadTransaction, Result, Rows, StatementInfo, Transaction, Value};
+use crate::{Db, Error, ReadTransaction, Result, Rows, StatementInfo, SyncMode, Transaction, Value};
 
 /// Sesja: wykonuje SQL jak [`Db`], ale pamięta ustawienia zmienione przez `SET`
 /// (np. `SET TIME ZONE 'Europe/Warsaw'`), aż do końca sesji albo `RESET`. Odpowiednik jednego
@@ -49,7 +49,7 @@ impl<'db> Session<'db> {
     pub fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
         let p = self.db.sql.prepare(sql, params)?;
         if p.is_session_command() && !p.is_select() {
-            p.session_command_in(&self.handle)?;
+            p.session_command_in(&self.handle, self.db.pager.sync_mode())?;
             return Ok(0);
         }
         let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
@@ -63,7 +63,7 @@ impl<'db> Session<'db> {
             if !p.is_select() {
                 return Err(sql::no_rows());
             }
-            return p.session_command_in(&self.handle)?.ok_or_else(sql::no_rows)?.into_ready();
+            return p.session_command_in(&self.handle, self.db.pager.sync_mode())?.ok_or_else(sql::no_rows)?.into_ready();
         }
         let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
         self.db.query_prepared(&p, sql, params, &self.handle.current(), owner)
@@ -189,10 +189,10 @@ impl Scope {
         }
     }
 
-    pub(crate) fn command(&mut self, p: &Prepared) -> Result<Option<Rows<'static>>> {
+    pub(crate) fn command(&mut self, p: &Prepared, sync: SyncMode) -> Result<Option<Rows<'static>>> {
         match self {
-            Scope::Detached(local) => p.session_command(None, Some(local)),
-            Scope::Session { handle, .. } => p.session_command_in(handle),
+            Scope::Detached(local) => p.session_command(None, Some(local), sync),
+            Scope::Session { handle, .. } => p.session_command_in(handle, sync),
         }
     }
 

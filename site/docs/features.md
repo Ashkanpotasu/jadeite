@@ -16,9 +16,9 @@ PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature n
 | Constraints | `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`, foreign keys (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`) |
 | Generated values | `GENERATED ... AS IDENTITY`, sequences (`nextval`, `setval`) |
 | Indexes | `CREATE [UNIQUE] INDEX`, per-column `ASC`/`DESC`, `NULLS FIRST/LAST` and `INCLUDE` (0.5.0), on expressions (`lower(email)`, `(body->>'email')`), partial (`WHERE deleted_at IS NULL`), GIN, HNSW |
-| Row comparisons | `(a, b) = (1, 2)`, `(a, b) IN ((1, 2), (3, 4))`, `(a, b) IN (SELECT ...)`, `(a, b) > ($1, $2)`, `ROW(...)` (0.7.0) |
+| Row comparisons | `(a, b) = (1, 2)`, `(a, b) IN ((1, 2), (3, 4))`, `(a, b) IN (SELECT ...)`, `(a, b) = (SELECT ...)`, `(a, b) > ($1, $2)`, `ROW(...)` (0.7.0) |
 | Transactions | `BEGIN` / `COMMIT` / `ROLLBACK`, savepoints (0.2.0), `SELECT ... FOR UPDATE` / `FOR SHARE` (`NOWAIT`, `SKIP LOCKED`, `OF`), row-level locks in JDBC transactions (0.7.0) |
-| Sessions | `SET`, `SET LOCAL`, `RESET`, `SHOW`: `TIME ZONE` (0.6.0) and the `hnsw.*` parameters |
+| Sessions | `SET`, `SET LOCAL`, `RESET`, `SHOW`: `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0) and the `hnsw.*` parameters |
 | Metadata | `information_schema` (tables, columns, constraints, sequences, views...) |
 | Errors | SQLSTATE codes as in PostgreSQL (`23505`, `23503`, `42P01`, `25P02`...) |
 
@@ -202,4 +202,4 @@ mostly from the Rust API. For H2 and SQLite through JDBC, see the [comparison](c
 
 With `sync=full`, every commit waits for a real fsync. On macOS that limits a single thread to about 250 commits
 per second, and group commit shares one fsync between threads. Use `sync=normal` or batch work into transactions
-when you need more.
+when you need more. `SET synchronous_commit = off` (0.7.0) does the same as `sync=normal` for one session, and `SET LOCAL` for one transaction.

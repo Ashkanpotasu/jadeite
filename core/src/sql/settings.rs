@@ -10,6 +10,7 @@ use super::ast::Statement;
 use super::exec::{ColumnInfo, Rows};
 use super::types::{DataType, Value};
 use super::zone::SessionZone;
+use crate::SyncMode;
 use crate::error::{Error, Result, sql_err};
 
 /// Wartości parametrów jednej sesji (albo transakcji – `SET LOCAL`).
@@ -18,6 +19,8 @@ pub struct Settings {
     pub(crate) hnsw: Hnsw,
     /// Strefa czasowa sesji; `None` = UTC (domyślna).
     pub(crate) zone: Option<Arc<SessionZone>>,
+    /// `synchronous_commit`; `None` = tryb, z którym otwarto bazę ([`SyncMode`]).
+    pub(crate) sync_commit: Option<&'static str>,
 }
 
 /// Parametry `hnsw.*`.
@@ -49,7 +52,7 @@ impl Default for Hnsw {
 }
 
 /// Parametry, które znamy (jak w PostgreSQL wielkość liter nie ma znaczenia).
-const NAMES: [&str; 5] = ["TimeZone", "hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier"];
+const NAMES: [&str; 6] = ["TimeZone", "synchronous_commit", "hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier"];
 
 /// Nazwa znanego parametru albo błąd jak w PostgreSQL.
 pub(crate) fn lookup(name: &str) -> Result<&'static str> {
@@ -121,10 +124,33 @@ fn real(name: &str, value: &str, min: f64, max: f64) -> Result<f64> {
     Ok(v)
 }
 
+/// Zła wartość parametru wyliczeniowego, z podpowiedzią jak w PostgreSQL.
+fn invalid_choice(name: &str, value: &str, choices: &str) -> Error {
+    invalid(name, value).with_hint(format!("Available values: {choices}."))
+}
+
+/// `synchronous_commit`. Nie ma serwerów zapasowych, więc wszystkie wartości poza `off` znaczą to samo: czekaj na dysk.
+fn sync_commit(name: &str, value: &str) -> Result<&'static str> {
+    Ok(match value.to_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => "on",
+        "off" | "false" | "no" | "0" => "off",
+        "local" => "local",
+        "remote_write" => "remote_write",
+        "remote_apply" => "remote_apply",
+        _ => return Err(invalid_choice(name, value, "local, remote_write, remote_apply, on, off")),
+    })
+}
+
 impl Settings {
+    /// Czy commit czeka, aż dane będą na dysku? `sync` = tryb, z którym otwarto bazę.
+    pub(crate) fn waits_for_disk(&self, sync: SyncMode) -> bool {
+        self.sync_commit.map_or(sync == SyncMode::Full, |v| v != "off")
+    }
+
     /// Wartość parametru jako tekst (`SHOW`).
-    pub(crate) fn show(&self, name: &str) -> Result<String> {
+    pub(crate) fn show(&self, name: &str, sync: SyncMode) -> Result<String> {
         Ok(match lookup(name)? {
+            "synchronous_commit" => self.sync_commit.unwrap_or(if sync == SyncMode::Full { "on" } else { "off" }).into(),
             "TimeZone" => self.zone.as_ref().map_or("UTC", |z| &z.name).into(),
             "hnsw.ef_search" => self.hnsw.ef_search.to_string(),
             "hnsw.iterative_scan" => match self.hnsw.iterative_scan {
@@ -149,6 +175,7 @@ impl Settings {
         };
         match key {
             "TimeZone" => self.zone = value.map_or(Ok(None), SessionZone::find)?,
+            "synchronous_commit" => self.sync_commit = value.map(|v| sync_commit(key, v)).transpose()?,
             "hnsw.ef_search" => self.hnsw.ef_search = value.map_or(Ok(default.ef_search), |v| int(key, v, 1, 1000))?,
             "hnsw.max_scan_tuples" => {
                 self.hnsw.max_scan_tuples = value.map_or(Ok(default.max_scan_tuples), |v| int(key, v, 1, i32::MAX))?;
@@ -159,13 +186,7 @@ impl Settings {
                     Some("off") => IterativeScan::Off,
                     Some("relaxed_order") => IterativeScan::RelaxedOrder,
                     Some("strict_order") => IterativeScan::StrictOrder,
-                    Some(_) => {
-                        let mut e = invalid(key, value.unwrap_or_default());
-                        if let Error::Sql(s) = &mut e {
-                            s.detail = Some("Available values: off, relaxed_order, strict_order.".into());
-                        }
-                        return Err(e);
-                    }
+                    Some(_) => return Err(invalid_choice(key, value.unwrap_or_default(), "off, relaxed_order, strict_order")),
                 };
             }
             _ => self.hnsw.scan_mem_multiplier = value.map_or(Ok(default.scan_mem_multiplier), |v| real(key, v, 1.0, 1000.0))?,
@@ -315,26 +336,27 @@ impl SessionHandle {
     }
 
     /// `SET`, `RESET` albo `SHOW` w tej sesji (w bloku, jeśli trwa).
-    pub(crate) fn command(&self, stmt: &Statement) -> Result<Option<Rows<'static>>> {
+    pub(crate) fn command(&self, stmt: &Statement, sync: SyncMode) -> Result<Option<Rows<'static>>> {
         let mut st = self.state();
         let State { session, block } = &mut *st;
         let local = block.as_mut().map(|b| &mut b.local);
-        command(stmt, Some(session), local)
+        command(stmt, Some(session), local, sync)
     }
 }
 
 /// Wykonuje `SET`/`RESET`/`SHOW`. `session` = `None`: bez sesji (`Db::begin`), `local` = `None`: poza transakcją.
-/// Przy błędzie nic się nie zmienia.
+/// `sync` = tryb, z którym otwarto bazę (domyślne `synchronous_commit`). Przy błędzie nic się nie zmienia.
 pub(crate) fn command(
     stmt: &Statement,
     session: Option<&mut Settings>,
     local: Option<&mut Option<Settings>>,
+    sync: SyncMode,
 ) -> Result<Option<Rows<'static>>> {
     let base = session.as_deref().cloned().unwrap_or_default();
     match stmt {
         Statement::Show { name } => {
             let current = local.and_then(|l| l.clone()).unwrap_or(base);
-            let value = current.show(&name.text)?;
+            let value = current.show(&name.text, sync)?;
             let columns = [ColumnInfo { name: lookup(&name.text)?.into(), data_type: DataType::Text }];
             Ok(Some(Rows::ready(columns.into(), vec![vec![Value::Text(value)]])))
         }
@@ -389,7 +411,7 @@ mod tests {
             Error::Sql(e) => format!("{} {}", e.code, e.message),
             e => e.to_string(),
         })?;
-        Ok(s.show(name).unwrap())
+        Ok(s.show(name, SyncMode::Full).unwrap())
     }
 
     #[test]
@@ -410,6 +432,10 @@ mod tests {
         );
         assert_eq!(set("hnsw.foo", "1").unwrap_err()[..5], *"42602");
         assert_eq!(set("search_path", "x").unwrap_err()[..5], *"0A000");
+        assert_eq!(set("Synchronous_Commit", "OFF"), Ok("off".into()));
+        assert_eq!(set("synchronous_commit", "true"), Ok("on".into()));
+        assert_eq!(set("synchronous_commit", "local"), Ok("local".into()));
+        assert_eq!(set("synchronous_commit", "maybe"), Err("22023 invalid value for parameter \"synchronous_commit\": \"maybe\"".into()));
         let mut s = Settings::default();
         assert!(s.set("hnsw.ef_search", &["1".into(), "2".into()]).is_err());
         s.set("hnsw.ef_search", &["5".into()]).unwrap();

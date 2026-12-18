@@ -3,7 +3,8 @@
 //! (1., 2., …, N.). Po każdej awarii baza musi się otworzyć, przejść `check_integrity`
 //! i zawierać dokładnie stan po jakimś zatwierdzonym commicie:
 //! * `SyncMode::Full` – po ostatnim zakończonym commicie (albo po tym, który był w toku),
-//! * `SyncMode::Normal` – po którymkolwiek z zatwierdzonych (ostatnie mogą przepaść).
+//! * `SyncMode::Normal` – po którymkolwiek z zatwierdzonych (ostatnie mogą przepaść),
+//! * z `synchronous_commit` zmienianym między transakcjami – nie starszy niż po ostatnim commicie, który czekał na dysk.
 //!
 //! Dodatkowo odtwarzanie po awarii samo jest przerywane drugą awarią.
 
@@ -42,10 +43,23 @@ fn open_with(disk: &SimDisk, sync: SyncMode, password: Option<&str>) -> crate::R
 struct History {
     committed: Vec<Model>,
     in_flight: Option<Model>,
+    /// Numer w `committed`, od którego wzwyż musi być stan po awarii: ostatni commit czekający na dysk.
+    durable: usize,
+}
+
+impl History {
+    fn new() -> History {
+        History { committed: vec![Model::new()], ..History::default() }
+    }
+
+    fn allows(&self, state: &Model) -> bool {
+        self.committed[self.durable..].contains(state) || Some(state) == self.in_flight.as_ref()
+    }
 }
 
 /// Zawsze ten sam ciąg operacji (stałe ziarno). Kończy się błędem, gdy dysk „padnie”.
-fn workload(disk: &SimDisk, open: &dyn Fn(&SimDisk) -> crate::Result<Db>, h: &mut History) -> crate::Result<()> {
+/// `switch`: wartość `synchronous_commit` ustawiana w dwóch na trzy transakcje; reszta ma tryb bazy.
+fn workload(disk: &SimDisk, open: &dyn Fn(&SimDisk) -> crate::Result<Db>, switch: Option<&str>, h: &mut History) -> crate::Result<()> {
     let mut rng = Rng(0x5EED);
     let db = open(disk)?;
     let mut model = Model::new();
@@ -65,6 +79,10 @@ fn workload(disk: &SimDisk, open: &dyn Fn(&SimDisk) -> crate::Result<Db>, h: &mu
     tx.commit()?;
     h.in_flight = None;
     h.committed.push(next.clone());
+    let database = db.pager.sync_mode() == SyncMode::Full;
+    if database {
+        h.durable = h.committed.len() - 1;
+    }
     model = next;
     for t in 0..40 {
         if t == 10 {
@@ -110,13 +128,23 @@ fn workload(disk: &SimDisk, open: &dyn Fn(&SimDisk) -> crate::Result<Db>, h: &mu
             tx.rollback();
             continue;
         }
+        let mut waits = database;
+        if let Some(value) = switch.filter(|_| t % 3 != 0) {
+            tx.execute(&format!("SET LOCAL synchronous_commit = {value}"), &[])?;
+            waits = value == "on";
+        }
         h.in_flight = Some(next.clone());
         tx.commit()?;
         h.in_flight = None;
         h.committed.push(next.clone());
+        assert!(contents(&db) == next, "a finished commit is not visible");
         model = next;
+        if waits {
+            h.durable = h.committed.len() - 1;
+        }
         if t % 5 == 4 {
             db.checkpoint()?;
+            h.durable = h.committed.len() - 1;
         }
     }
     drop(old_reader); // czytelnik pożycza bazę – musi zniknąć przed jej zamknięciem
@@ -127,12 +155,13 @@ fn contents(db: &Db) -> Model {
     db.iter().map(|r| r.unwrap()).collect()
 }
 
-fn crash_at_every_write(sync: SyncMode, password: Option<&str>) {
+/// Zwraca liczbę awarii, po których zniknął ostatni zakończony commit.
+fn crash_at_every_write(sync: SyncMode, password: Option<&str>, switch: Option<&str>) -> usize {
     let open = |disk: &SimDisk| open_with(disk, sync, password);
     // Przebieg bez awarii: ile operacji zapisu robi cały scenariusz?
     let disk = SimDisk::new(2);
     let mut full = History::default();
-    workload(&disk, &open, &mut full).unwrap();
+    workload(&disk, &open, switch, &mut full).unwrap();
     let total = disk.ops();
     assert!(total > 60, "scenario too small: {total} writes");
     eprintln!("{sync:?}: {total} crash points");
@@ -140,11 +169,12 @@ fn crash_at_every_write(sync: SyncMode, password: Option<&str>) {
     assert_eq!(contents(&reopened), *full.committed.last().unwrap());
     drop(reopened);
 
+    let mut lost = 0;
     for n in 1..=total {
         let disk = SimDisk::new(2);
-        let mut h = History { committed: vec![Model::new()], in_flight: None };
+        let mut h = History::new();
         disk.crash_after(n);
-        assert!(workload(&disk, &open, &mut h).is_err(), "crash point {n} not reached");
+        assert!(workload(&disk, &open, switch, &mut h).is_err(), "crash point {n} not reached");
         disk.crash(n);
 
         // Druga awaria w trakcie odtwarzania (w co trzecim przypadku).
@@ -157,13 +187,8 @@ fn crash_at_every_write(sync: SyncMode, password: Option<&str>) {
         let db = open(&disk).unwrap_or_else(|e| panic!("crash point {n}: reopen failed: {e}"));
         db.check_integrity().unwrap_or_else(|e| panic!("crash point {n}: integrity: {e}"));
         let state = contents(&db);
-        let ok = match sync {
-            SyncMode::Full => {
-                Some(&state) == h.committed.last() || Some(&state) == h.in_flight.as_ref()
-            }
-            SyncMode::Normal => h.committed.contains(&state) || Some(&state) == h.in_flight.as_ref(),
-        };
-        assert!(ok, "crash point {n}: recovered state is not a committed state ({} keys)", state.len());
+        assert!(h.allows(&state), "crash point {n}: recovered state is not a committed state ({} keys)", state.len());
+        lost += usize::from(Some(&state) != h.committed.last() && Some(&state) != h.in_flight.as_ref());
 
         // Baza po odtworzeniu działa normalnie.
         db.put(b"after-crash", b"ok").unwrap();
@@ -172,22 +197,30 @@ fn crash_at_every_write(sync: SyncMode, password: Option<&str>) {
         assert_eq!(db.get(b"after-crash").unwrap(), Some(b"ok".to_vec()));
         db.check_integrity().unwrap();
     }
+    lost
 }
 
 #[test]
 fn crash_at_every_write_full_sync() {
-    crash_at_every_write(SyncMode::Full, None);
+    assert_eq!(crash_at_every_write(SyncMode::Full, None, None), 0);
 }
 
 #[test]
 fn crash_at_every_write_normal_sync() {
-    crash_at_every_write(SyncMode::Normal, None);
+    assert!(crash_at_every_write(SyncMode::Normal, None, None) > 0);
+}
+
+/// `synchronous_commit` zmieniane między transakcjami: commit z `off` może zniknąć, commit czekający na dysk – nigdy.
+#[test]
+fn crash_at_every_write_mixed_synchronous_commit() {
+    assert!(crash_at_every_write(SyncMode::Full, None, Some("off")) > 0);
+    crash_at_every_write(SyncMode::Normal, None, Some("on"));
 }
 
 #[test]
 fn crash_at_every_write_encrypted() {
-    crash_at_every_write(SyncMode::Full, Some("tajne"));
-    crash_at_every_write(SyncMode::Normal, Some("tajne"));
+    crash_at_every_write(SyncMode::Full, Some("tajne"), None);
+    crash_at_every_write(SyncMode::Normal, Some("tajne"), None);
 }
 
 /// Awaria w dowolnej chwili zmiany hasła: działa dokładnie jedno z haseł, a dane są całe.
@@ -387,7 +420,7 @@ fn direct_write_is_atomic_at_every_crash_point() {
 
         for n in 1..=total {
             let disk = SimDisk::new(2);
-            let mut h = History { committed: vec![Model::new()], in_flight: None };
+            let mut h = History::new();
             disk.crash_after(n);
             assert!(run(&disk, &mut h).is_err(), "crash point {n} not reached");
             disk.crash(n * 7 + 1);

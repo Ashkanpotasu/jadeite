@@ -8,6 +8,7 @@
 use super::ast::{BinOp, Expr, Select};
 use super::expr::{BOOL, Binder, Bound, Subquery, SubqueryKind, Ty, Typed, cmp, comparable, test};
 use super::types::{DataType, Value};
+use super::run::too_many_rows;
 use crate::error::{Error, Result, no_match, sql_err, sql_err_at};
 
 /// Pary odpowiadających sobie kolumn, już we wspólnych typach.
@@ -31,6 +32,10 @@ impl Binder<'_> {
     #[inline(never)]
     pub fn bind_rows(&self, e: &Expr) -> Result<Typed> {
         let bound = match e {
+            Expr::Binary { op, left, right, pos } if matches!((&**left, &**right), (Expr::Row(..), Expr::Scalar(..))) => {
+                let Expr::Scalar(select, _) = &**right else { return Err(unexpected()) };
+                self.row_subquery(left, *op, false, true, select, *pos)?
+            }
             Expr::Binary { op, left, right, pos } => compare(*op, self.pairs(op.symbol(), left, right, *pos)?, *pos)?,
             Expr::Distinct { left, right, not, pos } => {
                 let parts = self.pairs("=", left, right, *pos)?.into_iter();
@@ -50,7 +55,7 @@ impl Binder<'_> {
                 let part = |e| Ok(Bound::IsNull { expr: Box::new(self.bind(e)?.0), not: *not });
                 Bound::And(items.iter().map(part).collect::<Result<_>>()?)
             }
-            Expr::Quantified { expr, op, all, select, pos } => self.row_quantified(expr, *op, *all, select, *pos)?,
+            Expr::Quantified { expr, op, all, select, pos } => self.row_subquery(expr, *op, *all, false, select, *pos)?,
             Expr::Row(_, pos) => return Err(sql_err_at("0A000", "a row constructor is supported only in comparisons", *pos)),
             _ => return Err(unexpected()),
         };
@@ -61,9 +66,7 @@ impl Binder<'_> {
     fn pairs(&self, op: &str, left: &Expr, right: &Expr, pos: usize) -> Result<Pairs> {
         let (Expr::Row(l, _), Expr::Row(r, _)) = (left, right) else {
             let name = |e: &Expr| match e {
-                Expr::Row(..) => Ok("record"),
-                // w PostgreSQL działa, u nas jeszcze nie
-                Expr::Scalar(..) => Err(sql_err_at("0A000", "comparing a row with a subquery is supported only with IN, ANY and ALL", pos)),
+                Expr::Row(..) => Ok::<_, Error>("record"),
                 e => Ok(self.bind(e)?.1.name()),
             };
             return Err(no_match(format!("operator does not exist: {} {op} {}", name(left)?, name(right)?)).or_at(pos));
@@ -101,19 +104,23 @@ impl Binder<'_> {
         })
     }
 
-    fn row_quantified(&self, expr: &Expr, op: BinOp, all: bool, select: &Select, pos: usize) -> Result<Bound> {
+    /// `krotka op ANY/ALL (SELECT ...)` albo (`single`) `krotka op (SELECT ...)`.
+    fn row_subquery(&self, expr: &Expr, op: BinOp, all: bool, single: bool, select: &Select, pos: usize) -> Result<Bound> {
         let Expr::Row(items, _) = expr else { return Err(unexpected()) };
         let (plan, types) = self.subquery_columns(select).map_err(|e| e.or_at(pos))?;
         if types.len() != items.len() {
             let what = if types.len() < items.len() { "few" } else { "many" };
             return Err(sql_err_at("42601", format!("subquery has too {what} columns"), pos));
         }
+        if !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+            return compare(op, Vec::new(), pos); // zawsze błąd: wynik takiego operatora nie jest warunkiem
+        }
         let bind = |(e, ty): (&Expr, &DataType)| {
             let (e, _) = comparable(op.symbol(), self.bind(e)?, (Bound::Agg(0), Ty::Is(*ty))).map_err(|e| e.or_at(pos))?;
             Ok(e.0)
         };
         let exprs = items.iter().zip(&types).map(bind).collect::<Result<_>>()?;
-        Ok(Bound::Subquery(Box::new(Subquery::new(SubqueryKind::CompareRow { exprs, op, all }, plan))))
+        Ok(Bound::Subquery(Box::new(Subquery::new(SubqueryKind::CompareRow { exprs, op, all, single }, plan))))
     }
 }
 
@@ -164,6 +171,15 @@ pub fn compare_values(op: BinOp, left: &[Value], right: &[Value]) -> Option<bool
             Some(o) => Some(test(op, o?)),
             None => Some(test(op, std::cmp::Ordering::Equal)),
         },
+    }
+}
+
+/// Wynik `krotka op (SELECT ...)`: brak wiersza = NULL, więcej niż jeden = błąd.
+pub fn single(left: &[Value], op: BinOp, rows: &[Vec<Value>]) -> Result<Value> {
+    match rows {
+        [] => Ok(Value::Null),
+        [row] => Ok(compare_values(op, left, row).map_or(Value::Null, Value::Boolean)),
+        _ => Err(too_many_rows()),
     }
 }
 

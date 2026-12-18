@@ -761,3 +761,14 @@ sekundy na młode blokady, więc zwykłe „zablokuj, potem zmień” nie kończ
 
 Zmiana działania: autocommit `FOR UPDATE NOWAIT` na zablokowanym wierszu zgłasza `could not obtain lock on row in relation "t"`. Testy: `core/tests/row_locks.rs` (wiele wątków, także
 przelewy między kontami bez zgubionych zmian) i `DriverTest.selectForUpdateLocksSingleRowsUntilCommit`.
+
+## 19g: drobne braki z próby 19d (18 grudnia 2026)
+
+- **`SET synchronous_commit`** działa naprawdę, a nie jest tylko przyjmowane: `off` = commit bez czekania na fsync (jak `sync=normal`, ale dla sesji albo transakcji), każda inna
+  wartość = z czekaniem, także w bazie otwartej z `sync=normal`. Domyślna wartość to tryb bazy. Różnica wobec PostgreSQL: tam proces w tle dopisuje takie commity na dysk po
+  ułamku sekundy; u nas robi to następny commit, który czeka, checkpoint albo zamknięcie bazy.
+- **Krotka równa podzapytaniu**: `(a, b) = (SELECT x, y ...)` i pozostałe porównania (`SubqueryKind::CompareRow` z `single`); brak wiersza = NULL, więcej niż jeden = 21000.
+- **`prepareCall`** dla zwykłego SQL (`PlainCall`); `{call ...}` nadal 0A000.
+
+Testy: awaria przy każdym zapisie z `synchronous_commit` zmienianym między transakcjami (mutacje bez fsync wykrywane), commity z czterech wątków na przemian z czekaniem i bez,
+krotki w `differential.rs` (4000 rund), `DriverTest.prepareCallRunsPlainSql`, sondy `data/postgres/row_subquery.sql`.

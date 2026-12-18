@@ -470,7 +470,7 @@ pub(crate) struct WriterState {
 
 struct SyncState {
     durable_lsn: u64,
-    /// Commity zapisane, ale czekające na fsync (tryb `Full`), rosnąco po LSN.
+    /// Commity zapisane, ale czekające na fsync (tryb `Full` albo `synchronous_commit = on`), rosnąco po LSN.
     waiting: VecDeque<(u64, Header)>,
 }
 
@@ -868,6 +868,11 @@ impl Pager {
         self.holder.store(0, Ordering::Release);
         *lock(&self.writer) = Some(st);
         self.writer_free.notify_one();
+    }
+
+    /// Tryb trwałości, z którym otwarto bazę.
+    pub fn sync_mode(&self) -> SyncMode {
+        self.sync
     }
 
     /// Dodaje zatwierdzone ramki do indeksu wersji.
@@ -1536,13 +1541,20 @@ impl WriteView<'_> {
         Ok(())
     }
 
-    /// Zatwierdza transakcję: WAL → indeks wersji → widoczność (od razu w `Normal`,
-    /// po fsync w `Full`). Przy błędzie transakcja jest wycofana.
-    pub fn commit(mut self) -> Result<()> {
+    /// Zatwierdza transakcję w trybie trwałości bazy – patrz [`commit_as`](Self::commit_as).
+    pub fn commit(self) -> Result<()> {
+        let wait = self.pager.sync == SyncMode::Full;
+        self.commit_as(wait)
+    }
+
+    /// Zatwierdza transakcję: WAL → indeks wersji → widoczność (od razu bez `wait`, z `wait` po fsync).
+    /// Przy błędzie transakcja jest wycofana. Commit bez czekania pokazuje też wcześniejsze commity innych, które jeszcze
+    /// czekają na fsync: po awarii WAL i tak urywa się w jednym miejscu, więc nigdy nie zostanie późniejszy bez wcześniejszego.
+    pub fn commit_as(mut self, wait: bool) -> Result<()> {
         let _shield = interrupt::shield();
         let mut st = self.st.take().expect("write transaction already finished");
         let pager = self.pager;
-        match self.commit_inner(&mut st) {
+        match self.commit_inner(&mut st, wait) {
             Err(e) => {
                 st.wal.rollback();
                 pager.release(st);
@@ -1558,7 +1570,7 @@ impl WriteView<'_> {
                 let checkpoint = if due { pager.checkpoint_locked(&mut st).map(drop) } else { Ok(()) };
                 pager.release(st); // następny pisarz może zaczynać, zanim zrobimy fsync
                 checkpoint?;
-                if pager.sync == SyncMode::Full {
+                if wait {
                     pager.sync_to(lsn)?;
                 }
                 Ok(())
@@ -1567,7 +1579,7 @@ impl WriteView<'_> {
     }
 
     /// Zapis do WAL i publikacja wersji. `None` = transakcja niczego nie zmieniła.
-    fn commit_inner(&mut self, st: &mut WriterState) -> Result<Option<u64>> {
+    fn commit_inner(&mut self, st: &mut WriterState, wait: bool) -> Result<Option<u64>> {
         let pager = self.pager;
         pager.check_poisoned()?;
         if self.dirty.is_empty() && !self.header_dirty && st.wal.pending.is_empty() && self.points.is_empty() {
@@ -1654,9 +1666,10 @@ impl WriteView<'_> {
         }
         st.header = header;
         st.written_lsn = commit_lsn;
-        match pager.sync {
-            SyncMode::Normal => pager.set_visible(commit_lsn, header),
-            SyncMode::Full => lock(&pager.sync_state).waiting.push_back((commit_lsn, header)),
+        if wait {
+            lock(&pager.sync_state).waiting.push_back((commit_lsn, header));
+        } else {
+            pager.set_visible(commit_lsn, header);
         }
         Ok(Some(commit_lsn))
     }
@@ -1685,7 +1698,7 @@ impl Drop for WriteView<'_> {
                     leaf: None,
                     points: std::mem::take(&mut self.points),
                 };
-                match points.commit_inner(&mut st) {
+                match points.commit_inner(&mut st, self.pager.sync == SyncMode::Full) {
                     Ok(_) => {}
                     Err(_) => {
                         st.wal.rollback();

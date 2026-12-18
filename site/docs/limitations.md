@@ -31,7 +31,7 @@ supported); Jadeite never silently does something different.
   cannot contain a `timestamptz` literal without an offset (`0A000`). In Rust, a `Value` printed outside a query is always in UTC. There is no `time with time zone` type and no `pg_timezone_names` view. Time zone rules are part of the library: if a new
   version changes the rules of a zone, recreate indexes on `AT TIME ZONE` expressions that use it.
 - **Special values:** `interval` has no infinity, and `numeric` has no `NaN` or infinity.
-- **`SET`** supports only `TIME ZONE` (0.6.0) and the `hnsw.*` parameters.
+- **`SET`** supports only `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0) and the `hnsw.*` parameters.
 - **Size limits:** a primary key or index key is at most 512 bytes; a value is at most 1 GiB and is held in memory
   whole (no BLOB streaming).
 
@@ -58,15 +58,14 @@ supported); Jadeite never silently does something different.
   transaction writes at a time. A transaction that starts writing next to row locks younger than one second waits up to that second.
   Rows of a table without a primary key, of a view or of a subquery, more than 10,000 rows in one transaction, and `FOR UPDATE` in a
   SERIALIZABLE transaction or in a Rust `db.begin()` transaction lock the whole database until commit.
-- **Rows as values** are not supported: `(a, b)` works only in comparisons, not in a `SELECT` list, `GROUP BY` or `ORDER BY`, and
-  `(a, b) = (SELECT ...)` works only as `IN`, `ANY` and `ALL`.
+- **Rows as values** are not supported: `(a, b)` works only in comparisons, not in a `SELECT` list, `GROUP BY` or `ORDER BY`.
 - **A long-running reader** keeps the WAL file growing until it finishes.
 - **`ORDER BY ... LIMIT` over a join** stops early only when all `ORDER BY` columns come from one table, an index gives their order, and the
   table is joined with `INNER` or `LEFT JOIN`. Otherwise all matching rows are joined and sorted first.
 
 ## JDBC
 
-- **Not yet supported:** `CallableStatement`, scrollable and updatable result sets.
+- **Not yet supported:** stored procedure calls (`{call ...}`, output parameters; `prepareCall` accepts plain SQL since 0.7.0), scrollable and updatable result sets.
 - **`Blob` and `Clob`** (0.6.0) are in-memory copies of the whole value, not a stream from the file; changes reach the database only through
   `setBlob` / `setClob`.
 - **`Statement.cancel` and `setQueryTimeout`** (0.6.0) do not interrupt an in-memory sort (the statement stops right after it),

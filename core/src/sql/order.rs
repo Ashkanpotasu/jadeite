@@ -438,7 +438,7 @@ fn describe_subqueries(list: Vec<Subquery>, depth: usize, cx: &Cx, out: &mut Vec
     for q in list {
         let kind = match q.kind {
             SubqueryKind::Exists => "EXISTS",
-            SubqueryKind::Scalar => "scalar",
+            SubqueryKind::Scalar | SubqueryKind::CompareRow { single: true, .. } => "scalar",
             SubqueryKind::Compare { .. } | SubqueryKind::CompareRow { .. } => "IN/ANY/ALL",
             SubqueryKind::Array(_) => "ARRAY",
         };

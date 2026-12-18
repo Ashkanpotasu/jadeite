@@ -37,6 +37,13 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   `40P01` (deadlock detected). An application that holds a lock on one connection and writes through another, as Keycloak does during its
   migrations, no longer waits for itself. Writes, foreign-key checks, `TRUNCATE` and `ALTER TABLE` wait for the locks they conflict with.
   Rows of a table without a primary key, of a view or of a subquery, and more than 10,000 rows in one transaction, still lock the whole database.
+- **`SET synchronous_commit`**: with `off`, commits of the session (or, with `SET LOCAL`, of one transaction) do not wait for the disk. After a
+  power failure the latest of them may be missing, but the database is never corrupt. A later commit that waits also makes the earlier ones
+  durable. `on`, `local`, `remote_write` and `remote_apply` all wait, even in a database opened with `sync=normal`. The default follows `sync`.
+- **A row compared with a subquery**: `(a, b) = (SELECT x, y ...)`, also with `<>`, `<`, `<=`, `>` and `>=`. No row gives NULL, and more than one
+  row gives `21000`.
+- JDBC: `Connection.prepareCall` runs plain SQL like `prepareStatement`. `{call ...}`, output parameters and named parameters remain
+  unsupported (`0A000`).
 - Regular expressions: the newline modes `p`, `m` and `s`, both as flags of the `regexp_*` functions and inside the pattern (`(?p)`).
 
 ### Changed
@@ -56,6 +63,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - Liquibase 4 no longer fails to start, for any database, when the driver JAR is on the class path.
 - `DatabaseMetaData.getColumns` reports a `numeric` column without a precision with `COLUMN_SIZE` 0, like pgjdbc. It used to report 1000, so
   Liquibase `generateChangelog` described the column as `numeric(1000)`, which has no decimal places.
+- The list of allowed values in the error for a wrong `hnsw.iterative_scan` is now a hint, not a detail, as in PostgreSQL.
 - `jsonpath` results that differed from PostgreSQL:
     - with `silent`, the result keeps everything found before the error, and `jsonb_path_exists` and `@?` stop at the first item in `lax` mode;
     - `lax` mode unwraps arrays by one level only, so `$.a` no longer finds keys in arrays inside arrays;

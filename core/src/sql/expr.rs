@@ -105,8 +105,8 @@ pub enum SubqueryKind {
     Exists,
     /// `wyrażenie op ANY/ALL (...)`
     Compare { expr: Bound, op: BinOp, all: bool },
-    /// `(a, b) op ANY/ALL (SELECT x, y ...)`
-    CompareRow { exprs: Vec<Bound>, op: BinOp, all: bool },
+    /// `(a, b) op ANY/ALL (SELECT x, y ...)`; `single`: `(a, b) op (SELECT x, y ...)`, czyli najwyżej jeden wiersz
+    CompareRow { exprs: Vec<Bound>, op: BinOp, all: bool, single: bool },
     /// `ARRAY(SELECT ...)` z typem elementów (bez parametrów typu).
     Array(DataType),
 }

@@ -8240,13 +8240,30 @@ fn row_comparisons() {
         assert!(explain.lines().any(|l| l.contains("Index Scan") && l.contains(plan)), "{filter}: {explain}");
     }
     assert_eq!(db.execute("UPDATE t SET c = -1 WHERE (a, b) IN ((1, 'k1'), (2, 'k2'))", &[]).unwrap(), 2);
+    // krotka równa podzapytaniu: najwyżej jeden wiersz, brak wiersza = NULL
+    let one = "(SELECT a, b FROM t WHERE c = 7 AND a = 5)";
+    assert_eq!(found(&format!("SELECT a, b FROM t WHERE (a, b) = {one}"), &[]), ["5/k7"]);
+    assert!(show(&db, &format!("EXPLAIN SELECT a, b FROM t WHERE (a, b) = {one}")).contains("t_pkey"));
+    assert_eq!(show(&db, &format!("SELECT count(*) FROM t WHERE (a, b) <> {one}")), "1999");
+    assert_eq!(show(&db, &format!("SELECT count(*) FROM t WHERE (a, b) < {one}")), "57");
+    assert_eq!(show(&db, "SELECT count(*) FROM t WHERE (a, b) = (SELECT a, b FROM t WHERE a = -1)"), "0");
+    assert_eq!(show(&db, "SELECT ((1, 2) = (SELECT 1, 2 WHERE false)) IS NULL"), "true");
+    assert_eq!(show(&db, "SELECT (1, 'x') = (SELECT 1, 'x')"), "true");
+    // zależna od wiersza zewnętrznego
+    assert_eq!(found("SELECT x.a, x.b FROM t x WHERE (x.a, x.b) = (SELECT max(a), 'k3' FROM t y WHERE y.c = x.c)", &[]).len(), 5);
     assert_eq!(db.execute("DELETE FROM t WHERE (a, b) IN (SELECT a, b FROM t WHERE c = -1)", &[]).unwrap(), 2);
     db.check_integrity().unwrap();
 
     for (sql, expected) in [
         ("SELECT (1, 2)", "0A000"),
         ("SELECT a FROM t GROUP BY (a, b)", "0A000"),
-        ("SELECT (1, 2) = (SELECT 1, 2)", "0A000"),
+        ("SELECT (1, 2) = (SELECT 1)", "42601"),
+        ("SELECT (1, 2) = (SELECT 1, 2, 3)", "42601"),
+        ("SELECT (SELECT 1, 2) = (1, 2)", "42601"),
+        ("SELECT (1, 2) + (SELECT 1, 2)", "42804"),
+        ("SELECT (1, 2) = (SELECT a, c FROM t)", "21000"),
+        ("SELECT b FROM t WHERE (a, b) = (SELECT a, b FROM t)", "21000"),
+        ("SELECT x.b FROM t x WHERE (x.c, x.a) = (SELECT c, a FROM t y WHERE y.c = x.c)", "21000"),
         ("SELECT (1, 2) = (1, 2, 3)", "42601"),
         ("SELECT (1, 2) IN (SELECT 1)", "42601"),
         ("SELECT (1, 2) = 1", "42883"),
@@ -8258,4 +8275,71 @@ fn row_comparisons() {
     let long = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
     assert_eq!(show(&db, &format!("SELECT ({0}) <= ({0})", long(40))), "true");
     assert_eq!(code(&db, &format!("SELECT ({0}) < ({0})", long(500))), "54001");
+}
+
+#[test]
+fn synchronous_commit_is_a_session_setting() {
+    let db = Db::memory().unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY)", &[]).unwrap();
+    let s = db.session();
+    let shown = |s: &jadeite::Session| s.query("SHOW synchronous_commit", &[]).unwrap().next().unwrap().unwrap()[0].to_string();
+    assert_eq!(shown(&s), "on");
+    for (value, want) in [("off", "off"), ("TRUE", "on"), ("local", "local"), ("0", "off"), ("remote_apply", "remote_apply")] {
+        s.execute(&format!("SET synchronous_commit TO {value}"), &[]).unwrap();
+        assert_eq!(shown(&s), want, "{value}");
+    }
+    let e = sql_error(s.execute("SET synchronous_commit = sometimes", &[]));
+    assert_eq!((e.code, e.message.as_str()), ("22023", "invalid value for parameter \"synchronous_commit\": \"sometimes\""));
+    assert_eq!(e.hint.as_deref(), Some("Available values: local, remote_write, remote_apply, on, off."));
+    assert_eq!(shown(&s), "remote_apply");
+    s.execute("RESET synchronous_commit", &[]).unwrap();
+    assert_eq!(shown(&s), "on");
+
+    // SET LOCAL: do końca transakcji, commit od razu widoczny dla innych
+    let mut tx = s.begin().unwrap();
+    tx.execute("SET LOCAL synchronous_commit TO OFF", &[]).unwrap();
+    assert_eq!(shown(&s), "off");
+    tx.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(shown(&s), "on");
+    assert_eq!(show(&db, "SELECT count(*) FROM t"), "1");
+
+    // domyślna wartość to tryb, z którym otwarto bazę
+    let relaxed = Db::memory_with(jadeite::Options { sync: jadeite::SyncMode::Normal, ..Default::default() }).unwrap();
+    assert_eq!(shown(&relaxed.session()), "off");
+    assert_eq!(show(&relaxed, "SHOW synchronous_commit"), "off");
+}
+
+/// Wątki na przemian czekają na dysk i nie: każdy od razu widzi własny commit, nic nie ginie.
+#[test]
+fn commits_with_and_without_waiting_mix_across_threads() {
+    let path = std::env::temp_dir().join(format!("jadeite-sync-commit-{}.jdt", std::process::id()));
+    let wal = path.with_extension("jdt-wal");
+    for p in [&path, &wal] {
+        let _ = std::fs::remove_file(p);
+    }
+    let db = Db::open(&path).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY)", &[]).unwrap();
+    std::thread::scope(|scope| {
+        for n in 0..4 {
+            let db = &db;
+            scope.spawn(move || {
+                let s = db.session();
+                for i in 0..40 {
+                    s.execute(&format!("SET synchronous_commit = {}", if (i + n) % 2 == 0 { "off" } else { "on" }), &[]).unwrap();
+                    let id = Value::Integer(n * 1000 + i);
+                    s.execute("INSERT INTO t VALUES ($1)", std::slice::from_ref(&id)).unwrap();
+                    assert_eq!(s.query("SELECT id FROM t WHERE id = $1", &[id]).unwrap().count(), 1);
+                }
+            });
+        }
+    });
+    db.check_integrity().unwrap();
+    db.close().unwrap();
+    let db = Db::open(&path).unwrap();
+    assert_eq!(show(&db, "SELECT count(*) FROM t"), "160");
+    drop(db);
+    for p in [&path, &wal] {
+        let _ = std::fs::remove_file(p);
+    }
 }
