@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19m (przygotowanie wydania 0.7.0). 0.6.0 jest w Maven Central od 18 grudnia 2026 (tag `v0.6.0` leży poza `main`).
-`main` jest gotowy do tagu `v0.7.0`, który robi właściciel. Po publikacji: wersje `0.8.0-SNAPSHOT` (Java) i `0.8.0` (crate-y), sekcja 0.8.0 w `CHANGELOG.md`, potem „Plan 0.8.0”.
+Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19m (przygotowanie wydania 0.7.0). 0.7.0 jest w Maven Central od 18 grudnia 2026.
+Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Następny krok: punkt 1 z „Plan 0.8.0”.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -105,9 +105,10 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 | 0.4.0 (13 grudnia 2026) | tryb serwerowy (TCP, hasło, TLS) |
 | 0.5.0 (15 grudnia 2026) | utwardzenie serwera, `UPDATE FROM`/`DELETE USING`, formatowanie, `LATERAL`, indeksy `DESC`/`INCLUDE`, regex, `jsonpath`, wydajność |
 | 0.6.0 (18 grudnia 2026) | `ON CONFLICT`, `MERGE`, `WITH` ze zmianą danych, strefy czasowe, JDBC (`cancel`, metadane, `Blob`/`Clob`), wydajność |
-| **0.7.0 (w toku)** | patrz niżej |
+| 0.7.0 (18 grudnia 2026) | Java 17 i 21, Spring Boot 2.7 i 3, Liquibase 4, blokady wierszy, `WITH` przed zmianą danych, pełny `jsonpath`, krotki, `REINDEX`, krótkie klucze indeksów (format 22), wydajność |
+| **0.8.0 (w toku)** | patrz „Plan 0.8.0” |
 
-### Wersja 0.7.0 (w toku)
+### Kroki wersji 0.6.0 i 0.7.0
 
 Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WITH` ze zmianą danych, ✅ 18d `NATURAL JOIN`, ✅ 18e ramki `RANGE`/`GROUPS`,
 ✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
@@ -157,7 +158,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 - **Testy zgodności:** wyniki `*.expected` liczy zadanie CI `postgres` na PostgreSQL 19 z pgvector; lokalnie nie ma PostgreSQL ani Dockera.
   Nowy plik `.sql` bez `.expected` powoduje czerwone CI: właściciel pobiera wtedy artefakt `postgres-expected` i zatwierdza wynik.
 
-## Stan obecny (fazy 1–9; wydania 0.1.0–0.6.0 w Maven Central)
+## Stan obecny (fazy 1–9; wydania 0.1.0–0.7.0 w Maven Central)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 

@@ -6,6 +6,8 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
+## [0.8.0] – unreleased
+
 ## [0.7.0] – 2026-12-18
 
 Focus: Java 17 and Spring Boot 2.7 and 3, row-level locks, the complete `jsonpath` language, smaller indexes and faster commits.
@@ -599,6 +601,7 @@ First public release.
   Flyway 12+ and Liquibase 5+ plugins, all inside the driver JAR.
 - **Tested** with a Spring Boot application using Hibernate with Flyway, and the same application with Liquibase.
 
+[0.8.0]: https://github.com/Ashkanpotasu/jadeite/compare/v0.7.0...main
 [0.7.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.7.0
 [0.6.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.6.0
 [0.5.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.5.0

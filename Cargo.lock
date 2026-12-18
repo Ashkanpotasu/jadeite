@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "jadeite"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "jadeite-ffi"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "jadeite",
  "mimalloc",
