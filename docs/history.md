@@ -934,3 +934,10 @@ Pierwsze próby z **MyBatis** (czysty JDBC, ręczny SQL – inny klient niż Hib
   oraz sumy kontrolne zmienionych migracji. `ALTER COLUMN ... RESTART WITH` (V2) działa od 19l bez zmian. `DatabaseBackup` (`BACKUP TO`, H2-only)
   degradował łagodnie przez `isSupported()` – przy przenosinach zastąpiłaby go kopia bez zatrzymywania z 0.7.0. Próba na kopii w
   `~/jadeite-trials/kz-stargard`, oryginał nietknięty (`git status` czysty).
+
+### Poprawka po 20e: przepełnienie stosu w testach na Windows x64
+
+CI `rust (windows-latest)` padało od 20e (`STATUS_STACK_OVERFLOW` w `deepest_inputs_fit_on_a_small_stack`): 99 zagnieżdżonych `generate_series` potrzebowało ok. 540 KiB
+przy limicie 512 KiB, bo na każdym poziomie leżały duże ramki `Binder::call` i `srf::bind` (na Macu z ARM było to 407 KiB, więc test przechodził). Argumenty są teraz wiązane
+przed wejściem do dużych funkcji (`Binder::bind_all`, potem `call_with` albo `srf::bind_with`): ok. 310 KiB na Windows x64 (policzone z ramek w asemblerze), 279 KiB na Macu;
+`lower(...)` i `coalesce(...)` na Macu 343 → 279 KiB. Próg testu na Macu z ARM obniżony do 400 KiB.

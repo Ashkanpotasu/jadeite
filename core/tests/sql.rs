@@ -5750,10 +5750,15 @@ fn renaming_columns_under_views_keeps_output_names() {
 
 /// Najgłębsze dozwolone wejścia mieszczą się na małym stosie. Biblioteka jest wołana z wątków JVM (zwykle 1 MiB
 /// stosu, a część zajmują już ramki Javy), a przepełnienie stosu kończy cały proces – także JVM. W release 512 KiB
-/// (najgłębsze z tych zapytań potrzebuje ~360 KiB); debug ma kilka razy większe ramki.
+/// (najgłębsze z tych zapytań potrzebuje ~360 KiB); debug ma kilka razy większe ramki. Na Macu z ARM próg jest niższy,
+/// bo na Windows x64 to samo wiązanie wyrażeń zajmuje o ok. 1/3 więcej: zapas ma się skończyć tutaj, a nie dopiero w CI.
 #[test]
 fn deepest_inputs_fit_on_a_small_stack() {
-    let stack = if cfg!(debug_assertions) { 8 << 20 } else { 512 << 10 };
+    let stack = match () {
+        _ if cfg!(debug_assertions) => 8 << 20,
+        _ if cfg!(all(target_os = "macos", target_arch = "aarch64")) => 400 << 10,
+        _ => 512 << 10,
+    };
     let nest = |n: usize, open: &str, inner: &str, close: &str| format!("{}{inner}{}", open.repeat(n), close.repeat(n));
     let deep = nest(999, "[", "{\"a\": 1}", "]"); // głębokość 1000 = MAX_DEPTH
     let mut queries = vec![

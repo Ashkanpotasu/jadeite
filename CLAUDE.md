@@ -983,6 +983,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `deepest_inputs_fit_on_a_small_stack` (`tests/sql.rs`, w debug 8 MiB). Parser JSON (`Parser::value`), `tree()` i `Node::to_tree` są
   iteracyjne (jawny stos na stercie): rekurencyjny parser brał przy 1000 poziomach ~700 KiB. Dziś najgorzej `@>` na dokumencie 1000
   poziomów (~360 KiB). **Nowa rekurencja po danych użytkownika = nowy przypadek w tym teście.**
+  Największe ramki ma Windows x64 (o ok. 1/3 więcej niż Mac z ARM, dlatego na Macu próg wynosi 400 KiB). Argumenty wiąż w małej funkcji (`Binder::bind_all`), a dopiero potem wołaj tę z dużą ramką (`call_with`, `srf::bind_with`).
 - Wyłączna blokada pliku → `Error::Locked` przy drugim otwarciu (`storage::lock_exclusive`). Linux/macOS: `File::try_lock` (`flock`,
   umowna – plik da się czytać). Windows (decyzja właściciela, grudzień 2026): blokady są tam twarde, a `try_lock` blokuje cały plik,
   więc otwartej bazy nie dało się nawet skopiować (4 testy padały w CI). Jak SQLite: `LockFileEx` na jednym bajcie pod `1 << 62`,

@@ -10,7 +10,7 @@
 
 use std::cell::RefCell;
 
-use super::ast::{Expr, FuncRef, Name};
+use super::ast::Expr;
 use super::collation::Derivation;
 use super::expr::{Binder, Bound, Ty, Typed};
 use super::run::Cx;
@@ -37,28 +37,8 @@ impl Binder<'_> {
         if variadic {
             return Err(no_match(format!("function {name}(VARIADIC ...) does not exist")));
         }
-        let f = FuncRef { name: Name { text: name.into(), pos: 0 }, args: args.to_vec(), ordinality: false, alias: None, columns: vec![] };
-        let (scan, columns, mut derivs) = srf::bind(self, &f)?;
-        let [column] = &columns[..] else {
-            return Err(match scan.func {
-                // w PostgreSQL `unnest` z kilkoma tablicami istnieje tylko w FROM
-                Func::Unnest => no_match("function unnest with several arrays exists only in FROM"),
-                _ => sql_err("0A000", format!("set-returning function {name} returns several columns, so it is supported only in FROM")),
-            });
-        };
-        let ty = column.data_type;
-        let deriv = derivs.pop().unwrap_or(if ty.is_collatable() { Derivation::Default } else { Derivation::None });
-        let mut list = list.borrow_mut();
-        // dwa wywołania z losowością to dwie różne funkcje
-        let known = match scan.args.iter().any(Bound::is_volatile) {
-            true => None,
-            false => list.iter().position(|s| *s == scan),
-        };
-        let i = known.unwrap_or_else(|| {
-            list.push(scan);
-            list.len() - 1
-        });
-        Ok((Bound::Srf(i), Ty::Is(ty), deriv))
+        // argumenty przed dużą ramką stosu `expansion`, jak w `Binder::call`
+        expansion(list, name, self.bind_all(args)?)
     }
 
     /// CASE i COALESCE liczą tylko część argumentów, więc liczba wierszy byłaby niejasna.
@@ -70,6 +50,32 @@ impl Binder<'_> {
             _ => Ok(()),
         }
     }
+}
+
+/// Dopisuje funkcję do listy zapytania (albo znajduje w niej taką samą).
+#[inline(never)]
+fn expansion(list: &RefCell<Vec<FuncScan>>, name: &str, args: Vec<Typed>) -> Result<Typed> {
+    let (scan, columns, mut derivs) = srf::bind_with(name, args, false)?;
+    let [column] = &columns[..] else {
+        return Err(match scan.func {
+            // w PostgreSQL `unnest` z kilkoma tablicami istnieje tylko w FROM
+            Func::Unnest => no_match("function unnest with several arrays exists only in FROM"),
+            _ => sql_err("0A000", format!("set-returning function {name} returns several columns, so it is supported only in FROM")),
+        });
+    };
+    let ty = column.data_type;
+    let deriv = derivs.pop().unwrap_or(if ty.is_collatable() { Derivation::Default } else { Derivation::None });
+    let mut list = list.borrow_mut();
+    // dwa wywołania z losowością to dwie różne funkcje
+    let known = match scan.args.iter().any(Bound::is_volatile) {
+        true => None,
+        false => list.iter().position(|s| *s == scan),
+    };
+    let i = known.unwrap_or_else(|| {
+        list.push(scan);
+        list.len() - 1
+    });
+    Ok((Bound::Srf(i), Ty::Is(ty), deriv))
 }
 
 // ---------------------------------------------------------------- plan

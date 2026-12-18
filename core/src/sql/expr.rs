@@ -984,7 +984,22 @@ impl<'a> Binder<'a> {
         if super::srf::is_srf(name) {
             return self.set_returning(name, args, variadic);
         }
-        let mut bound = args.iter().map(|a| self.bind(a)).collect::<Result<Vec<_>>>()?;
+        self.call_with(name, self.bind_all(args)?, variadic)
+    }
+
+    /// Argumenty wywołania, po kolei.
+    pub fn bind_all(&self, args: &[Expr]) -> Result<Vec<Typed>> {
+        let mut out = Vec::with_capacity(args.len());
+        for a in args {
+            out.push(self.bind(a)?);
+        }
+        Ok(out)
+    }
+
+    /// Wywołanie ze związanymi już argumentami. Osobno od [`Binder::call`], bo duża ramka stosu nie może leżeć na nim
+    /// w trakcie wiązania argumentów, czyli na każdym poziomie zagnieżdżenia (na Windows x64 ramki są największe).
+    #[inline(never)]
+    fn call_with(&self, name: &str, mut bound: Vec<Typed>, variadic: bool) -> Result<Typed> {
         if variadic {
             let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
             let missing = || no_match(format!("function {name}({}) does not exist or is not supported", types.join(", ")));
