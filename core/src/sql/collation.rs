@@ -612,19 +612,6 @@ impl Collation {
         Ok(None)
     }
 
-    pub fn starts_with(&self, s: &str, prefix: &str) -> bool {
-        if self.is_deterministic() {
-            return s.starts_with(prefix);
-        }
-        if prefix.is_empty() {
-            return true;
-        }
-        s.char_indices()
-            .map(|(i, c)| i + c.len_utf8())
-            .chain(std::iter::once(0))
-            .any(|end| self.compare_str(&s[..end], prefix).is_eq())
-    }
-
     pub fn position(&self, s: &str, sub: &str) -> Result<i32> {
         if sub.is_empty() {
             return Ok(1);
@@ -746,7 +733,6 @@ mod tests {
         assert_eq!(ai.position("Hello World", "WORLD").unwrap(), 7);
         assert_eq!(ai.replace("Foo BAR foo", "foo", "baz").unwrap(), "baz BAR baz");
         assert_eq!(ai.split("a::b::c", "::").unwrap(), vec!["a", "b", "c"]);
-        assert!(ai.starts_with("Café Latte", "cafe"));
     }
 
     #[test]

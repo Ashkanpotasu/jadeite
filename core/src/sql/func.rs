@@ -47,6 +47,9 @@ pub enum Scalar {
     ConcatWsVariadic,
     SplitPart,
     StartsWith,
+    /// `encode(bytea, format)`, `decode(tekst, format)`.
+    Encode,
+    Decode,
     Chr,
     Ascii,
     OctetLength,
@@ -154,6 +157,8 @@ pub fn is_function(name: &str) -> bool {
             | "concat_ws"
             | "split_part"
             | "starts_with"
+            | "encode"
+            | "decode"
             | "chr"
             | "ascii"
             | "octet_length"
@@ -565,8 +570,20 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
         ("starts_with", 2) => {
             let (out, d) = fail.keep(combine_texts(args))??;
             let coll = fail.keep(d.resolve(name))?;
-            call_with(S::StartsWith, out, DataType::Boolean, coll, Derivation::None)
+            if !coll.is_deterministic() {
+                return Some(Err(sql_err("0A000", "nondeterministic collations are not supported for substring searches")));
+            }
+            call(S::StartsWith, out, DataType::Boolean)
         }
+        ("encode", 2) => {
+            let format = text(args.pop()?)?;
+            let data = match fail.keep(coerce(args.pop()?, DataType::Bytea))? {
+                (e, Ty::Is(DataType::Bytea), _) => e,
+                _ => return None,
+            };
+            call(S::Encode, vec![data, format], TEXT)
+        }
+        ("decode", 2) => call(S::Decode, texts(args)?, DataType::Bytea),
         ("overlay", 3 | 4) => {
             let (s, sd) = text_with(args.remove(0))?;
             let (r, rd) = text_with(args.remove(0))?;
@@ -983,7 +1000,12 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         Scalar::Reverse => Value::Text(s(0).chars().rev().collect()),
         Scalar::Initcap => Value::Text(initcap(s(0))),
         Scalar::SplitPart => Value::Text(split_part_with(&c.collation, s(0), s(1), int(2))?),
-        Scalar::StartsWith => Value::Boolean(c.collation.starts_with(s(0), s(1))),
+        Scalar::StartsWith => Value::Boolean(s(0).starts_with(s(1))),
+        Scalar::Encode => {
+            let Value::Bytea(data) = &v[0] else { unreachable!("bytea argument") };
+            Value::Text(super::encode::encode(data, s(1))?)
+        }
+        Scalar::Decode => Value::Bytea(super::encode::decode(s(0), s(1))?),
         Scalar::Chr => Value::Text(chr(int(0))?.to_string()),
         Scalar::Ascii => Value::Integer(s(0).chars().next().map_or(0, |c| c as i32)),
         Scalar::OctetLength | Scalar::BitLength => {

@@ -1040,24 +1040,30 @@ pub(crate) fn float_overflow(d: f64) -> Error {
 
 /// `\x48656c` (szesnastkowo) albo starszy format „escape”: `abc\000\\`.
 fn parse_bytea(s: &str) -> Result<Vec<u8>> {
-    if let Some(hex) = s.strip_prefix("\\x") {
-        let mut out = Vec::with_capacity(hex.len() / 2);
-        let mut high = None;
-        for c in hex.chars() {
-            if high.is_none() && c.is_ascii_whitespace() {
-                continue;
-            }
-            let d = c.to_digit(16).ok_or_else(|| sql_err("22023", format!("invalid hexadecimal digit: \"{c}\"")))?;
-            match high.take() {
-                None => high = Some(d),
-                Some(h) => out.push((h * 16 + d) as u8),
-            }
+    s.strip_prefix("\\x").map_or_else(|| parse_escape(s), parse_hex)
+}
+
+/// Pary cyfr szesnastkowych; odstępy wolno wstawić tylko między parami.
+pub fn parse_hex(hex: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let mut high = None;
+    for c in hex.chars() {
+        if high.is_none() && c.is_ascii_whitespace() {
+            continue;
         }
-        if high.is_some() {
-            return Err(sql_err("22023", "invalid hexadecimal data: odd number of digits"));
+        let d = c.to_digit(16).ok_or_else(|| sql_err("22023", format!("invalid hexadecimal digit: \"{c}\"")))?;
+        match high.take() {
+            None => high = Some(d),
+            Some(h) => out.push((h * 16 + d) as u8),
         }
-        return Ok(out);
     }
+    if high.is_some() {
+        return Err(sql_err("22023", "invalid hexadecimal data: odd number of digits"));
+    }
+    Ok(out)
+}
+
+pub fn parse_escape(s: &str) -> Result<Vec<u8>> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

@@ -15,6 +15,10 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   `deterministic = false`), `DROP COLLATION [CASCADE]`, the built-in `"<language>-x-icu"`, `"unicode"` and `"C"` collations, and
   `COLLATE` on columns, expressions, index keys, `ORDER BY`, `ON CONFLICT` targets and `ALTER COLUMN ... TYPE`. A case-insensitive column
   works in primary keys, `UNIQUE`, foreign keys, joins, `GROUP BY`, `DISTINCT`, `LIKE` and arrays. `information_schema` lists collations.
+- **`ALTER INDEX [IF EXISTS] ... RENAME TO`**, also for the index of a primary key or `UNIQUE` constraint (the constraint is renamed with it).
+- **`encode` and `decode`** with the formats `hex`, `base64`, `base64url`, `base32hex` and `escape`.
+- **Named arguments:** `make_interval(days => 3)`, `jsonb_set(..., create_if_missing => false)` and other built-in functions whose parameters have
+  names in PostgreSQL; the older `:=` works too.
 - **Aggregates:** `string_agg` (on `text` and `bytea`), `json_agg`, `json_object_agg`, `FILTER (WHERE ...)` on aggregates
   (including aggregate window functions), and `ORDER BY` inside aggregates (enforcing `42P10` when `DISTINCT` and `ORDER BY`
   conflict; aggregate `ORDER BY` in window functions gives `0A000`).

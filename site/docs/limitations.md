@@ -8,7 +8,8 @@ supported); Jadeite never silently does something different.
 - **Not yet supported:**
     - `EXPLAIN` for data-modifying statements.
     - In `WITH RECURSIVE`, a query that refers to one listed after it.
-    - `DEFERRABLE` foreign keys.
+    - `DEFERRABLE` constraints.
+    - Forms of `ALTER INDEX` other than `RENAME TO`.
     - A `LATERAL` subquery referring to an outer query beyond the tables to its left (clear `0A000`).
 - **Functions:** the regex operators `~`, `~*`, `!~`, `!~*`, the `regexp_*` functions, `substring(x FROM pattern)`,
   `substring(... FOR escape)` and `SIMILAR TO` work (0.5.0). The regex matcher is backtracking, so pathological

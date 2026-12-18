@@ -7,7 +7,7 @@ PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature n
 
 | Area | What works |
 |---|---|
-| Statements | `CREATE` / `DROP TABLE`, `INSERT` (also `ON CONFLICT DO NOTHING / DO UPDATE`, 0.6.0), `SELECT`, `UPDATE` (also `UPDATE ... FROM`, 0.5.0), `DELETE` (also `DELETE ... USING`, 0.5.0), `MERGE` (`WHEN [NOT] MATCHED [BY TARGET/SOURCE]`, `RETURNING` + `merge_action()`, 0.6.0), `RETURNING`, `TRUNCATE` (0.2.0), `CREATE` / `DROP` / `ALTER VIEW` with writing through simple views and `CHECK OPTION` (0.2.0), materialized views with `REFRESH [CONCURRENTLY]` and indexes (0.2.0), `INSERT ... SELECT`, `ALTER TABLE`, `ALTER SEQUENCE`, `REINDEX` (0.7.0), `VACUUM` (0.8.0), `EXPLAIN SELECT` |
+| Statements | `CREATE` / `DROP TABLE`, `INSERT` (also `ON CONFLICT DO NOTHING / DO UPDATE`, 0.6.0), `SELECT`, `UPDATE` (also `UPDATE ... FROM`, 0.5.0), `DELETE` (also `DELETE ... USING`, 0.5.0), `MERGE` (`WHEN [NOT] MATCHED [BY TARGET/SOURCE]`, `RETURNING` + `merge_action()`, 0.6.0), `RETURNING`, `TRUNCATE` (0.2.0), `CREATE` / `DROP` / `ALTER VIEW` with writing through simple views and `CHECK OPTION` (0.2.0), materialized views with `REFRESH [CONCURRENTLY]` and indexes (0.2.0), `INSERT ... SELECT`, `ALTER TABLE`, `ALTER SEQUENCE`, `ALTER INDEX ... RENAME TO` (0.8.0), `REINDEX` (0.7.0), `VACUUM` (0.8.0), `EXPLAIN SELECT` |
 | Queries | `WHERE`, `ORDER BY`, `LIMIT` / `OFFSET` / `FETCH`, `GROUP BY`, `HAVING`, `DISTINCT`, aggregates (`string_agg`, `json_agg`, `json_object_agg`, `FILTER (WHERE ...)`, `ORDER BY` inside aggregates — 0.8.0), `CASE` |
 | Joins | `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `NATURAL` (0.6.0), `USING` |
 | Subqueries | `IN`, `EXISTS`, `ANY` / `ALL`, in `FROM`, correlated, `LATERAL` before a subquery (0.5.0) |
@@ -16,6 +16,8 @@ PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature n
 | Constraints | `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`, foreign keys (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`) |
 | Generated values | `GENERATED ... AS IDENTITY`, sequences (`nextval`, `setval`) |
 | Indexes | `CREATE [UNIQUE] INDEX`, per-column `ASC`/`DESC`, `NULLS FIRST/LAST` and `INCLUDE` (0.5.0), on expressions (`lower(email)`, `(body->>'email')`), partial (`WHERE deleted_at IS NULL`), GIN, HNSW |
+| Named arguments | `make_interval(days => 3)`, `jsonb_set(..., create_if_missing => false)`, for built-in functions whose parameters have names in PostgreSQL (0.8.0) |
+| Binary text formats | `encode` / `decode` with `hex`, `base64`, `base64url`, `base32hex`, `escape` (0.8.0) |
 | Row comparisons | `(a, b) = (1, 2)`, `(a, b) IN ((1, 2), (3, 4))`, `(a, b) IN (SELECT ...)`, `(a, b) = (SELECT ...)`, `(a, b) > ($1, $2)`, `ROW(...)` (0.7.0) |
 | Transactions | `BEGIN` / `COMMIT` / `ROLLBACK`, savepoints (0.2.0), `SELECT ... FOR UPDATE` / `FOR SHARE` (`NOWAIT`, `SKIP LOCKED`, `OF`), row-level locks in JDBC transactions (0.7.0) |
 | Sessions | `SET`, `SET LOCAL`, `RESET`, `SHOW`: `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0) and the `hnsw.*` parameters |

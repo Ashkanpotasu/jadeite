@@ -1,0 +1,96 @@
+//! Argumenty z nazwą: `make_interval(days => 3)` (0.8.0, krok 20d). Wszystkie funkcje są wbudowane, więc parser od razu
+//! ustawia argumenty na ich miejscach, a pominięte zastępuje wartością domyślną – reszta kodu widzi zwykłe wywołanie.
+
+use super::ast::{Expr, Name};
+use crate::error::{Result, no_match, sql_err_at};
+
+/// Warianty funkcji: nazwy argumentów i wartości domyślne ostatnich z nich (jak `proargnames` w PostgreSQL).
+fn variants(function: &str) -> &'static [(&'static [&'static str], &'static [Omitted])] {
+    use Omitted::*;
+    match function {
+        "make_interval" => &[(&["years", "months", "weeks", "days", "hours", "mins", "secs"], &[Zero; 7])],
+        "jsonb_set" => &[(&["jsonb_in", "path", "replacement", "create_if_missing"], &[Yes])],
+        "jsonb_insert" => &[(&["jsonb_in", "path", "replacement", "insert_after"], &[No])],
+        "jsonb_path_exists" | "jsonb_path_match" | "jsonb_path_query" | "jsonb_path_query_array" | "jsonb_path_query_first"
+        | "jsonb_path_exists_tz" | "jsonb_path_match_tz" | "jsonb_path_query_tz" | "jsonb_path_query_array_tz"
+        | "jsonb_path_query_first_tz" => &[(&["target", "path", "vars", "silent"], &[EmptyObject, No])],
+        "jsonb_array_elements" | "jsonb_array_elements_text" | "json_array_elements" | "json_array_elements_text" | "jsonb_each"
+        | "jsonb_each_text" | "json_each" | "json_each_text" => &[(&["from_json"], &[])],
+        "regexp_match" | "regexp_matches" | "regexp_like" | "regexp_split_to_array" | "regexp_split_to_table" => {
+            &[(&["string", "pattern"], &[]), (&["string", "pattern", "flags"], &[])]
+        }
+        "regexp_replace" => &[
+            (&["string", "pattern", "replacement"], &[]),
+            (&["string", "pattern", "replacement", "flags"], &[]),
+        ],
+        "regexp_count" => &[
+            (&["string", "pattern"], &[]),
+            (&["string", "pattern", "start"], &[]),
+            (&["string", "pattern", "start", "flags"], &[]),
+        ],
+        "regexp_instr" => &[
+            (&["string", "pattern"], &[]),
+            (&["string", "pattern", "start"], &[]),
+            (&["string", "pattern", "start", "N"], &[]),
+            (&["string", "pattern", "start", "N", "endoption"], &[]),
+        ],
+        "regexp_substr" => &[
+            (&["string", "pattern"], &[]),
+            (&["string", "pattern", "start"], &[]),
+            (&["string", "pattern", "start", "N"], &[]),
+            (&["string", "pattern", "start", "N", "flags"], &[]),
+        ],
+        _ => &[],
+    }
+}
+
+/// Wartość pominiętego argumentu.
+#[derive(Clone, Copy)]
+enum Omitted {
+    Zero,
+    Yes,
+    No,
+    EmptyObject,
+}
+
+impl Omitted {
+    fn expr(self) -> Expr {
+        match self {
+            Omitted::Zero => Expr::Number("0".into()),
+            Omitted::Yes => Expr::Boolean(true),
+            Omitted::No => Expr::Boolean(false),
+            Omitted::EmptyObject => Expr::String("{}".into()),
+        }
+    }
+}
+
+/// Ustawia argumenty wywołania w kolejności z definicji funkcji. Ostatnie `names.len()` argumentów ma nazwy.
+pub fn arrange(function: &Name, args: Vec<Expr>, names: &[Name]) -> Result<Vec<Expr>> {
+    for (i, n) in names.iter().enumerate() {
+        if names[..i].iter().any(|m| m.text == n.text) {
+            return Err(sql_err_at("42601", format!("argument name \"{}\" used more than once", n.text), n.pos));
+        }
+    }
+    let positional = args.len() - names.len();
+    let place = |params: &[&str], defaults: &[Omitted]| -> Option<Vec<Option<usize>>> {
+        let mut at: Vec<Option<usize>> = (0..params.len()).map(|i| (i < positional).then_some(i)).collect();
+        if positional > params.len() {
+            return None;
+        }
+        for (i, n) in names.iter().enumerate() {
+            let p = params.iter().position(|p| *p == n.text).filter(|p| *p >= positional)?;
+            at[p] = Some(positional + i);
+        }
+        let required = params.len() - defaults.len();
+        at[..required].iter().all(Option::is_some).then_some(at)
+    };
+    for (params, defaults) in variants(&function.text) {
+        let Some(at) = place(params, defaults) else { continue };
+        let mut args: Vec<Option<Expr>> = args.into_iter().map(Some).collect();
+        let required = params.len() - defaults.len();
+        let fill = |(i, from): (usize, Option<usize>)| from.and_then(|f| args[f].take()).unwrap_or_else(|| defaults[i.saturating_sub(required)].expr());
+        return Ok(at.into_iter().enumerate().map(fill).collect());
+    }
+    let list: Vec<String> = (0..positional).map(|_| "...".to_string()).chain(names.iter().map(|n| format!("{} => ...", n.text))).collect();
+    Err(no_match(format!("function {}({}) does not exist", function.text, list.join(", "))).or_at(function.pos))
+}

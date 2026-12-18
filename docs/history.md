@@ -876,3 +876,12 @@ Zaczęte w Antigravity (moduł, katalog, parser), dokończone w Claude Code.
 - **Testy:** `tests/collate.rs` (z plikiem `format23.jdt`), kolumny z sortowaniami w `differential.rs` (2000 rund, ok. 700 tys. zapytań bez różnic; celowo zepsuty dobór indeksu jest wykrywany), `corruption.rs`, `CollationTest.java`,
   sondy `data/postgres/collate.sql`.
 - **Przy okazji:** niestabilny test `ServerTest.stalledExcessConnectionDoesNotBlockAcceptLoop` nie zgaduje już czasu, tylko czeka na odmowę następnego połączenia.
+
+## 20d: `ALTER INDEX`, `encode`/`decode`, argumenty z nazwą (18 grudnia 2026)
+
+- **`ALTER INDEX ... RENAME TO` (`ddl::rename_index`):** indeks klucza głównego i UNIQUE zmienia nazwę razem z ograniczeniem (ta sama droga co `RENAME CONSTRAINT`). Działa też dla
+  indeksów widoków zmaterializowanych i w zapisie `ALTER TABLE indeks RENAME TO`, jak w PostgreSQL. Inne postacie → `0A000`. Format pliku bez zmian.
+- **`encode`/`decode` (`encode.rs`):** pięć formatów z PostgreSQL 19, własny kod.
+- **Argumenty z nazwą (`named.rs`):** układane w zwykłą kolejność już w parserze, więc indeksy na wyrażeniach i pamięć planów działają bez zmian. Widok i indeks trzymają tekst tak, jak go napisano.
+- **`COLLATE`:** `starts_with` z sortowaniem niedeterministycznym daje `0A000`, jak w PostgreSQL. `position(a IN b COLLATE c)` bez nawiasów przyjmujemy, choć PostgreSQL go odrzuca (`collate.differences`).
+- **Testy:** `alter_index_rename` i `named_arguments` w `tests/sql.rs`, `ALTER INDEX` w teście przerywania, sondy `data/postgres/encode.sql`.

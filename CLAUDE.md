@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: **20c** (`COLLATE` – **czeka na commit właściciela**, potem na `collate.expected` z zadania CI `postgres`). 0.7.0 jest w Maven Central od 18 grudnia 2026.
-Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Następny krok: punkt 4 z „Plan 0.8.0” (braki ważne dla migracji).
+Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: **20d** (`ALTER INDEX`, `encode`/`decode`, argumenty z nazwą – **czeka na commit właściciela**, potem na `encode.expected` z zadania CI `postgres`). 0.7.0 jest w Maven Central od 18 grudnia 2026.
+Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Następny krok: reszta punktu 4 z „Plan 0.8.0” (funkcje zwracające wiersze w liście SELECT, potem `DEFERRABLE`).
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -124,7 +124,7 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
 1. ✅ **20a** Agregaty: `string_agg` (`text` i `bytea`), `json_agg`/`json_object_agg`, `FILTER (WHERE ...)` (też w oknach) i `ORDER BY` wewnątrz agregatu (18 grudnia 2026).
 2. ✅ **20b** Zmniejszanie pliku (`VACUUM`): pakowanie pofragmentowanych B+drzew i grafów HNSW oraz fizyczne skracanie pliku po usunięciu danych (18 grudnia 2026).
 3. ✅ **20c** `COLLATE`: sortowania językowe (ICU) i porównania bez wielkości liter (18 grudnia 2026).
-4. Braki ważne dla migracji: `ALTER INDEX`, `DEFERRABLE`, funkcje zwracające wiersze w liście SELECT, `encode`/`decode`, argumenty z nazwą (`f(x => 1)`).
+4. Braki ważne dla migracji: ✅ **20d** `ALTER INDEX ... RENAME`, `encode`/`decode`, argumenty z nazwą (18 grudnia 2026); zostały funkcje zwracające wiersze w liście SELECT i `DEFERRABLE`.
 5. Próby z kolejnymi prawdziwymi aplikacjami.
 6. Wydajność: UPDATE, zapis masowy i krótki zakres z JOIN-em (SQLite prowadzi w nich po ok. 1,2×).
 7. HNSW: mała grupa prawie jednakowych wektorów, daleka od reszty, bywa po `CREATE INDEX`/`REINDEX` nieosiągalna (znalezione w 19m, było też w 0.6.0); sprawdzić, jak robi to pgvector.
@@ -184,6 +184,8 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/arrayfn.rs` | Wyrażenia, operatory i funkcje tablicowe (`Bound::Array(Box<ArrayCall>)`): `ARRAY[...]` (`Build`), `a[...]` (`Subscript`), `ANY`/`ALL`, `SET a[i] = v` (`Assign`), `\|\|`, `@>`, `<@`, `&&`, `array_*`, `cardinality`, `string_to_array`, `trim_array` |
 | `src/sql/types.rs` | `DataType`, `Value` (32 B, sprawdzane przy kompilacji), rzutowania, porównania, zapis tekstowy jak w PostgreSQL |
 | `src/sql/collation.rs` | Sortowania (0.8.0, 20c): `Collation` (`None` = bajty), definicje z katalogu i wbudowane (`<język>-x-icu`, `unicode`, `C`), `Derivation` = które sortowanie wygrywa w wyrażeniu, klucze, `LIKE` i szukanie bez wielkości liter; testy `tests/collate.rs`, zgodność CI w `data/postgres/collate.sql` |
+| `src/sql/encode.rs` | `encode`/`decode` (0.8.0, 20d): `hex`, `base64`, `base64url`, `base32hex`, `escape`; zgodność CI w `data/postgres/encode.sql` |
+| `src/sql/named.rs` | Argumenty z nazwą (0.8.0, 20d): `arrange` układa je w parserze w zwykłą kolejność i dopisuje pominięte wartości domyślne, więc dalej nikt o nazwach nie wie. Nazwy parametrów są w tabeli `variants`: **nową funkcję z nazwami parametrów w PostgreSQL dopisz tam** |
 | `src/sql/numeric.rs` | `Numeric`: dokładne liczby dziesiętne (podstawa 10⁹), skale wyników jak w PostgreSQL |
 | `src/sql/numeric/math.rs` | `sqrt`, `exp`, `ln`, `log`, `power` na `numeric` (0.6.0, 18f): skala wyniku wybierana jak w PostgreSQL, liczenie stałoprzecinkowe z zapasem cyfr; zgodność CI w `data/postgres/numeric.sql` |
 | `src/sql/json.rs` | `Jsonb` (postać binarna), `Json` (sprawdzony tekst): parser z błędami jak w PostgreSQL, nawigacja bez kopiowania (`Node`), kolejność i klucz indeksu, `@>`, `\|\|`, `jsonb_set` itd. |
@@ -1041,7 +1043,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Podpowiedzi (`hint`) są tylko w części błędów (patrz „Podpowiedzi w błędach”); pozostałe podpowiedzi PostgreSQL można dopisać później.
 - `ORDER BY ... LIMIT` nad JOIN-em kończy wcześniej tylko, gdy wszystkie kolumny ORDER BY są z jednej tabeli (18s); równość z warunku JOIN-a
   (`c.id = 5` przy `c.id = i.cat_id`) nie przechodzi na drugą tabelę.
-- SQL: brak `DEFERRABLE`, `ALTER INDEX`, `ADD GENERATED` w ALTER; brak `EXCLUDE` w oknach, dziedziczenia okien, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
+- SQL: brak `DEFERRABLE`, `ALTER INDEX` poza `RENAME TO`, `ADD GENERATED` w ALTER; brak `EXCLUDE` w oknach, dziedziczenia okien, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);
   klucz główny i indeksu

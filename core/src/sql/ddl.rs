@@ -447,6 +447,11 @@ pub fn truncate(w: &mut WriteView, env: Env, names: &[Name], restart: bool, casc
 
 pub fn alter_table(w: &mut WriteView, env: Env, name: &Name, if_exists: bool, actions: &[Alter]) -> Result<()> {
     let Some(mut t) = catalog::load(&mut *w, &name.text)? else {
+        if let [Alter::RenameTable(new)] = actions
+            && catalog::index_owner(&mut *w, &name.text)?.is_some()
+        {
+            return rename_index(w, env, name, if_exists, new);
+        }
         if catalog::load_view(&mut *w, &name.text)?.is_some() {
             // jak w PostgreSQL ALTER TABLE zmienia też nazwy widoku i jego kolumn
             return match actions {
@@ -1193,6 +1198,28 @@ pub fn drop_index(w: &mut WriteView, n: &Name, if_exists: bool) -> Result<()> {
     let ix = t.indexes.remove(i);
     release_referrers(w, &mut t, false, &format!("index {}", n.text))?;
     destroy_index(w, &ix)?;
+    catalog::save_table(w, &t)
+}
+
+/// `ALTER INDEX ... RENAME TO`. Nazwa indeksu klucza głównego i UNIQUE to nazwa ograniczenia, więc zmienia się razem z nią.
+pub fn rename_index(w: &mut WriteView, env: Env, n: &Name, if_exists: bool, new: &Name) -> Result<()> {
+    let Some(owner) = catalog::index_owner(&mut *w, &n.text)? else {
+        if catalog::load(&mut *w, &n.text)?.is_some() || catalog::load_view(&mut *w, &n.text)?.is_some() {
+            return Err(view::not_a(n, "index"));
+        }
+        return match if_exists {
+            true => Ok(()),
+            false => Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", n.text), n.pos)),
+        };
+    };
+    let mut t = catalog::load(&mut *w, &owner)?.ok_or_else(|| Error::Corruption(format!("index without table \"{owner}\"")))?;
+    let Some(ix) = t.indexes.iter_mut().find(|ix| ix.name == n.text && !ix.constraint) else {
+        return alter(w, env, &mut t, &Alter::RenameConstraint(n.clone(), new.clone()));
+    };
+    free_name(w, new, false)?;
+    catalog::unregister_index(w, &n.text)?;
+    catalog::register_index(w, &new.text, &t.name)?;
+    ix.name = new.text.clone();
     catalog::save_table(w, &t)
 }
 

@@ -13,6 +13,7 @@ use super::ast::*;
 use super::catalog::Table;
 use super::exec::ColumnInfo;
 use super::expr::Bound;
+use super::named;
 use super::lexer::{Tok, Token, tokenize};
 use super::plan::SelectPlan;
 use super::interval::IntervalFields;
@@ -727,6 +728,7 @@ impl<'a> Parser<'a> {
             }
             "alter" if self.is_kw_at(1, "view") => self.alter_view(false),
             "alter" if self.is_kw_at(1, "table") => self.alter_table(),
+            "alter" if self.is_kw_at(1, "index") => self.alter_index(),
             "alter" if self.is_kw_at(1, "sequence") => self.alter_sequence(),
             "create" if self.is_kw_at(1, "sequence") => {
                 self.i += 2;
@@ -1624,6 +1626,28 @@ impl<'a> Parser<'a> {
         Ok(Statement::AlterView { name, if_exists, action, materialized })
     }
 
+    fn alter_index(&mut self) -> Result<Statement> {
+        self.i += 2;
+        let if_exists = self.eat_kws(&["if", "exists"]);
+        let name = self.table_name()?;
+        if !self.eat_kw("rename") {
+            return Err(self.unsupported("this form of ALTER INDEX"));
+        }
+        self.expect_kw("to")?;
+        Ok(Statement::RenameIndex { name, if_exists, new: self.name()? })
+    }
+
+    /// Argument wywołania; nazwa z `nazwa => wartość` trafia do `names` (po takim nie może już stać argument bez nazwy).
+    fn argument(&mut self, names: &mut Vec<Name>) -> Result<Tall> {
+        if matches!(self.peek(), Tok::Word(_) | Tok::Quoted(_)) && matches!(self.peek_at(1), Tok::Op("=>")) {
+            names.push(self.name()?);
+            self.advance();
+        } else if !names.is_empty() {
+            return Err(sql_err_at("42601", "positional argument cannot follow named argument", self.pos()));
+        }
+        self.expr_bp(0)
+    }
+
     fn alter_table(&mut self) -> Result<Statement> {
         self.i += 2;
         let if_exists = self.eat_kws(&["if", "exists"]);
@@ -2481,17 +2505,21 @@ impl<'a> Parser<'a> {
     fn function_item(&mut self, name: Name) -> Result<(From, usize)> {
         self.expect_op("(")?;
         let mut height = 0;
-        let args = match self.is_op(")") {
+        let mut names = Vec::new();
+        let mut args = match self.is_op(")") {
             true => Vec::new(),
             false => {
                 self.reject(&["variadic"])?;
                 self.comma_list(|p| {
-                    let (e, h) = p.expr_bp(0)?;
+                    let (e, h) = p.argument(&mut names)?;
                     height = height.max(h);
                     Ok(e)
                 })?
             }
         };
+        if !names.is_empty() {
+            args = named::arrange(&name, args, &names)?;
+        }
         self.expect_op(")")?;
         let ordinality = self.eat_kws(&["with", "ordinality"]);
         let pos = self.pos();
@@ -3303,6 +3331,7 @@ impl<'a> Parser<'a> {
         let star = self.eat_op("*");
         let distinct = !star && self.eat_kw("distinct");
         let mut variadic = false;
+        let mut names = Vec::new();
         if !star && !self.is_op(")") {
             self.reject(&["all"])?;
             args = self.comma_list(|p| {
@@ -3312,10 +3341,13 @@ impl<'a> Parser<'a> {
                 if p.eat_kw("variadic") {
                     variadic = true;
                 }
-                let (e, h) = p.expr_bp(0)?;
+                let (e, h) = p.argument(&mut names)?;
                 height = height.max(h);
                 Ok(e)
             })?;
+            if !names.is_empty() {
+                args = named::arrange(&name, args, &names)?;
+            }
         }
         let mut order = Vec::new();
         if !star && !args.is_empty() && self.eat_kw("order") {

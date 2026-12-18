@@ -9093,3 +9093,76 @@ fn vacuum_like_postgres() {
     drop(r);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `ALTER INDEX ... RENAME TO` (0.8.0, krok 20d): zwykłe indeksy, indeksy ograniczeń, błędy, rollback.
+#[test]
+fn alter_index_rename() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, a TEXT, b INT UNIQUE)",
+        "CREATE TABLE r (id INT REFERENCES t, b INT REFERENCES t (b))",
+        "CREATE INDEX ta ON t (a)",
+        "CREATE VIEW v AS SELECT a FROM t",
+        "CREATE MATERIALIZED VIEW m AS SELECT a FROM t",
+        "CREATE INDEX ma ON m (a)",
+        "INSERT INTO t SELECT g, 'x' || g, g FROM generate_series(1, 3000) g",
+        "ALTER INDEX ta RENAME TO ta2",
+        "ALTER INDEX IF EXISTS public.ma RENAME TO \"Mój indeks\"",
+        "ALTER INDEX IF EXISTS nope RENAME TO x",
+        "ALTER INDEX t_pkey RENAME TO klucz",
+        "ALTER INDEX t_b_key RENAME TO jedyny",
+        "ALTER TABLE ta2 RENAME TO ta3",
+    ]);
+    for _ in 0..2 {
+        db.check_integrity().unwrap();
+        assert!(show(&db, "EXPLAIN SELECT id FROM t WHERE a = 'x7'").contains("ta3"));
+        let names: Vec<String> = db.indexes().unwrap().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["Mój indeks", "klucz", "jedyny", "ta3"]);
+        check(&db, &[(
+            "SELECT constraint_name FROM information_schema.table_constraints WHERE table_name = 't' AND constraint_type <> 'CHECK' ORDER BY 1",
+            "jedyny; klucz",
+        )]);
+        db.reopen();
+    }
+    for (sql, want) in [
+        ("ALTER INDEX ta3 RENAME TO klucz", "42P07"),
+        ("ALTER INDEX ta3 RENAME TO t", "42P07"),
+        ("ALTER INDEX klucz RENAME TO v", "42P07"),
+        ("ALTER INDEX nope RENAME TO x", "42P01"),
+        ("ALTER INDEX t RENAME TO x", "42809"),
+        ("ALTER INDEX v RENAME TO x", "42809"),
+        ("ALTER INDEX ta3 SET (fillfactor = 70)", "0A000"),
+        ("ALTER INDEX ta3 RENAME x", "42601"),
+        ("DROP INDEX ta", "42704"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
+    let mut tx = db.begin().unwrap();
+    tx.execute("ALTER INDEX ta3 RENAME TO inny", &[]).unwrap();
+    tx.rollback();
+    db.execute("INSERT INTO t VALUES (5000, 'q', 5000) ON CONFLICT ON CONSTRAINT jedyny DO NOTHING", &[]).unwrap();
+    db.execute("DROP INDEX ta3", &[]).unwrap();
+    db.execute("ALTER TABLE t DROP CONSTRAINT jedyny CASCADE", &[]).unwrap();
+    db.check_integrity().unwrap();
+}
+
+/// Argumenty z nazwą także w indeksach, widokach i z parametrami.
+#[test]
+fn named_arguments() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, j JSONB, h INT, data BYTEA)",
+        "INSERT INTO t VALUES (1, '{\"a\": 1}', 5, '\\x0001')",
+        "CREATE VIEW v AS SELECT make_interval(days => h) AS i, jsonb_set(j, '{b}', '2', create_if_missing := true) AS j FROM t",
+        "CREATE INDEX t_i ON t ((make_interval(hours => h)))",
+        "CREATE INDEX t_d ON t ((encode(data, 'hex')))",
+        "ALTER TABLE t RENAME COLUMN h TO hh",
+    ]);
+    db.reopen();
+    check(&db, &[
+        ("SELECT * FROM v", "5 days|{\"a\": 1, \"b\": 2}"),
+        ("SELECT id FROM t WHERE make_interval(0, 0, 0, 0, hh) = '5 hours'", "1"),
+        ("SELECT id FROM t WHERE encode(data, 'hex') = '0001'", "1"),
+    ]);
+    let rows = db.query("SELECT make_interval(secs => $2, days => $1)::text", &[Value::Integer(2), Value::Double(1.5)]).unwrap();
+    assert_eq!(rows.map(|r| r.unwrap()[0].to_string()).collect::<Vec<_>>(), ["2 days 00:00:01.5"]);
+    db.check_integrity().unwrap();
+}

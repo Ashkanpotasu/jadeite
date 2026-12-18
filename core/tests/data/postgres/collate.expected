@@ -1,0 +1,109 @@
+'a' = 'A' COLLATE jd_ci	t
+'a' = 'Á' COLLATE jd_ci	f
+'a' = 'Á' COLLATE jd_ai	t
+'a' COLLATE jd_ci <> 'A'	f
+'a' COLLATE "C" < 'B'	f
+'a' COLLATE "en-x-icu" < 'B'	t
+'a' COLLATE "en-x-icu" < 'A'	t
+'a' COLLATE "unicode" = 'A'	f
+'a' COLLATE "default" < 'B'	f
+'a' COLLATE "POSIX" < 'B'	f
+'a' COLLATE pg_catalog."C" < 'B'	f
+'f9' < 'f10' COLLATE jd_num	t
+'f9' < 'f10' COLLATE "und-x-icu"	f
+'ż' < 'z' COLLATE "pl-x-icu"	f
+'ć' < 'd' COLLATE "pl-x-icu"	t
+'ł' < 'm' COLLATE "pl-x-icu"	t
+'ä' < 'z' COLLATE "sv-x-icu"	f
+'ä' < 'z' COLLATE "de-x-icu"	t
+'a b' < 'ab' COLLATE "en-x-icu"	t
+'' = ' ' COLLATE jd_ci	f
+'straße' = 'STRASSE' COLLATE jd_ai	t
+'straße' = 'STRASSE' COLLATE jd_ci	f
+'a'::char(3) = 'A' COLLATE jd_ci	t
+'ab'::varchar(5) COLLATE jd_ci = 'AB'	t
+NULL::text COLLATE jd_ci = 'a'	<NULL>
+'a' COLLATE jd_ci IS DISTINCT FROM 'A'	f
+'a' COLLATE jd_ci IS NOT DISTINCT FROM NULL	f
+'Ab' IN ('x', 'AB' COLLATE jd_ci)	t
+'Ab' COLLATE jd_ci NOT IN ('x', 'AB')	f
+'b' COLLATE jd_ci BETWEEN 'A' AND 'C'	t
+'b' COLLATE "C" BETWEEN 'A' AND 'C'	f
+nullif('a', 'A' COLLATE jd_ci)	<NULL>
+CASE 'A' COLLATE jd_ci WHEN 'a' THEN 1 ELSE 2 END	1
+greatest('a', 'B' COLLATE "C")	a
+greatest('a', 'B' COLLATE "en-x-icu")	B
+least('a' COLLATE "en-x-icu", 'B')	a
+('a' COLLATE jd_ci, 1) = ('A', 1)	t
+('a' COLLATE jd_ci, 2) < ('A', 3)	t
+('a' || 'b' COLLATE jd_ci) = 'AB'	t
+lower('A') COLLATE jd_ci = 'A'	t
+coalesce(NULL, 'a' COLLATE jd_ci) = 'A'	t
+'a' COLLATE jd_ci = ANY (ARRAY['B', 'A'])	t
+'a' COLLATE jd_ci <> ALL (ARRAY['B', 'A'])	f
+'a' = ANY (ARRAY['B', 'A'] COLLATE jd_ci)	t
+ARRAY['a'] COLLATE jd_ci = ARRAY['A']	t
+ARRAY['a', 'b'] COLLATE jd_ci < ARRAY['A', 'C']	t
+ARRAY['a', 'b'] COLLATE jd_ci @> ARRAY['B']	t
+ARRAY['a', 'b'] COLLATE jd_ci && ARRAY['B', 'x']	t
+array_position(ARRAY['a', 'b'], 'B' COLLATE jd_ci)	2
+array_remove(ARRAY['a', 'b', 'B'], 'b' COLLATE jd_ci)	{a}
+array_replace(ARRAY['a', 'b', 'B'], 'b' COLLATE jd_ci, 'x')	{a,x,x}
+'aBc' COLLATE jd_ci LIKE 'A%c'	t
+'aBc' COLLATE jd_ci LIKE '_b_'	t
+'abc' COLLATE jd_ci LIKE 'ab'	f
+'abc' COLLATE jd_ci LIKE '%B%'	t
+'a%c' COLLATE jd_ci LIKE 'A\%C'	t
+'' COLLATE jd_ci LIKE ''	t
+'abc' COLLATE jd_ci NOT LIKE 'X%'	t
+'abc' COLLATE jd_ci ILIKE 'ABC'	ERROR 0A000
+'abc' COLLATE "en-x-icu" LIKE 'A%'	f
+'abc' COLLATE "en-x-icu" ILIKE 'A%'	t
+'abc' COLLATE jd_ci ~ 'A'	ERROR 0A000
+'abc' COLLATE "en-x-icu" ~ 'a'	t
+'abc' COLLATE jd_ci SIMILAR TO 'A%'	ERROR 0A000
+regexp_replace('abc' COLLATE jd_ci, 'B', 'x')	ERROR 0A000
+replace('aBcb' COLLATE jd_ci, 'b', 'x')	axcx
+position('B' IN 'abc' COLLATE jd_ci)	ERROR 42601
+strpos('abc' COLLATE jd_ci, 'C')	3
+split_part('aXbxc' COLLATE jd_ci, 'x', 2)	b
+string_to_array('aXbxc' COLLATE jd_ci, 'x')	{a,b,c}
+starts_with('Abc' COLLATE jd_ci, 'aB')	ERROR 0A000
+upper('ąż' COLLATE "pl-x-icu")	ĄŻ
+lower('ĄŻ' COLLATE "pl-x-icu")	ąż
+string_agg(s, ',' ORDER BY s COLLATE "pl-x-icu") FROM (VALUES ('żaba'), ('Zebra'), ('ćma'), ('cma'), ('ala'), ('Ala'), ('łoś'), ('los')) t(s)	ala,Ala,cma,ćma,los,łoś,Zebra,żaba
+string_agg(s, ',' ORDER BY s COLLATE "C") FROM (VALUES ('zebra'), ('Ala'), ('ala'), ('Zebra')) t(s)	Ala,Zebra,ala,zebra
+string_agg(s, ',' ORDER BY s COLLATE "en-x-icu" DESC) FROM (VALUES ('zebra'), ('Ala'), ('ala'), ('Zebra')) t(s)	Zebra,zebra,Ala,ala
+string_agg(s, ',' ORDER BY s COLLATE jd_num) FROM (VALUES ('f10'), ('f9'), ('f1')) t(s)	f1,f9,f10
+count(DISTINCT s COLLATE jd_ci) FROM (VALUES ('a'), ('A'), ('b'), ('á')) t(s)	3
+count(DISTINCT s COLLATE jd_ai) FROM (VALUES ('a'), ('A'), ('b'), ('á')) t(s)	2
+min(s COLLATE "en-x-icu") FROM (VALUES ('b'), ('A'), ('a')) t(s)	a
+max(s COLLATE "C") FROM (VALUES ('b'), ('Z')) t(s)	b
+max(s COLLATE "en-x-icu") FROM (VALUES ('b'), ('Z')) t(s)	Z
+max(n) FROM (SELECT count(*) AS n FROM (VALUES ('a'), ('A'), ('b')) t(s) GROUP BY s COLLATE jd_ci) q	2
+count(*) FROM (SELECT DISTINCT s COLLATE jd_ci FROM (VALUES ('a'), ('A'), ('b')) t(s)) q	2
+count(*) FROM (SELECT 'a' COLLATE jd_ci UNION SELECT 'A') q	1
+count(*) FROM (SELECT 'a' COLLATE jd_ci UNION ALL SELECT 'A') q	2
+count(*) FROM (SELECT 'a' COLLATE jd_ci INTERSECT SELECT 'A') q	1
+count(*) FROM (SELECT 'a' COLLATE jd_ci EXCEPT SELECT 'A') q	0
+count(*) FROM (VALUES ('a'), ('B')) x(s) JOIN (VALUES ('A'), ('b')) y(s) ON x.s = y.s COLLATE jd_ci	2
+count(*) FROM (VALUES ('a'), ('B')) x(s) WHERE s COLLATE jd_ci IN (SELECT 'A')	1
+s || rank() OVER (ORDER BY s COLLATE "en-x-icu") FROM (VALUES ('b'), ('A'), ('c')) t(s) ORDER BY 1 LIMIT 1	A1
+'a' = (SELECT 'A' COLLATE jd_ci)	t
+(SELECT s = 'A' FROM (SELECT 'a' COLLATE jd_ci AS s) q)	t
+(WITH q AS (SELECT 'a' COLLATE jd_ci AS s) SELECT s = 'A' FROM q)	t
+'a' COLLATE jd_ci = 'b' COLLATE "C"	ERROR 42P21
+'a' COLLATE jd_ci COLLATE "C" = 'A'	f
+x.s = y.s FROM (SELECT 'a' COLLATE jd_ci AS s) x, (SELECT 'A' COLLATE "en-x-icu" AS s) y	ERROR 42P22
+x.s || y.s FROM (SELECT 'a' COLLATE jd_ci AS s) x, (SELECT 'A' COLLATE "en-x-icu" AS s) y	aA
+x.s = y.s COLLATE "C" FROM (SELECT 'a' COLLATE jd_ci AS s) x, (SELECT 'A' COLLATE "en-x-icu" AS s) y	f
+x.s = y.s FROM (SELECT 'a' COLLATE jd_ci AS s) x, (SELECT 'A'::text AS s) y	t
+count(*) FROM (SELECT s FROM (SELECT 'a' COLLATE jd_ci AS s) x UNION SELECT s FROM (SELECT 'A' COLLATE "en-x-icu" AS s) y) q	ERROR 42P21
+count(*) FROM (SELECT s FROM (SELECT 'a' COLLATE jd_ci AS s) x UNION ALL SELECT s FROM (SELECT 'A' COLLATE "en-x-icu" AS s) y) q	2
+1 COLLATE "C"	ERROR 42804
+'a' COLLATE nope	ERROR 42704
+'a' COLLATE public.nope	ERROR 42704
+'a' COLLATE nope."C"	ERROR 3F000
+now() COLLATE "C"	ERROR 42804
+ARRAY[1] COLLATE "C"	ERROR 42804
+'{"a": 1}'::jsonb COLLATE "C"	ERROR 42804

@@ -199,6 +199,7 @@ mod tests {
             "ALTER TABLE c ADD COLUMN extra INT DEFAULT 5",
             "REFRESH MATERIALIZED VIEW m",
             "REINDEX DATABASE",
+            "ALTER INDEX t_s RENAME TO t_renamed",
             "DROP INDEX t_j",
             "DELETE FROM c",
         ] {

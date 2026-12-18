@@ -654,6 +654,7 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
             let def = ddl::IndexDef { unique: *unique, method: *method, parts, options, include, opclasses, collations, with, predicate: predicate.as_ref() };
             ddl::create_index(w, name.as_ref(), *if_not_exists, table, def)?;
         }
+        Statement::RenameIndex { name, if_exists, new } => ddl::rename_index(w, env, name, *if_exists, new)?,
         Statement::DropIndex { names, if_exists } => names.iter().try_for_each(|n| ddl::drop_index(w, n, *if_exists))?,
         Statement::CreateCollation { name, if_not_exists, from, options } => {
             ddl::create_collation(w, name, *if_not_exists, from.as_ref(), options)?;

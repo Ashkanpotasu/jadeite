@@ -239,6 +239,8 @@ pub enum Statement {
         predicate: Option<(Expr, String)>,
     },
     DropIndex { names: Vec<Name>, if_exists: bool },
+    /// `ALTER INDEX ... RENAME TO`.
+    RenameIndex { name: Name, if_exists: bool, new: Name },
     CreateCollation {
         name: Name,
         if_not_exists: bool,

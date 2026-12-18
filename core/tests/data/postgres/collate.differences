@@ -1,0 +1,2 @@
+# gramatyka PostgreSQL nie dopuszcza COLLATE bez nawiasów w position(a IN b); przyjmujemy, bo znaczenie jest jednoznaczne
+position('B' IN 'abc' COLLATE jd_ci)	2
