@@ -863,3 +863,16 @@ Zależności: nowsze było tylko `cc` (1.15.0), dane stref 2026f są najnowsze, 
 - **Kompaktowanie B+drzew i HNSW (`btree.rs`, `overflow.rs`, `hnsw.rs`):** `BTree::compact` zbiera liście po kolei od lewej, pakuje gęsto komórki (bez rozpakowywania i kopiowania łańcuchów przepełnienia), buduje minimalne poziomy wewnętrzne z `shortest_separator` i zwalnia stare strony (z zachowaniem stałego korzenia tabeli/indeksu). `hnsw::has_waste` wykrywa wolne sloty/dziury/puste strony węzłów – wtedy indeks jest przebudowywany, inaczej kompaktowane jest jego drzewo mapy.
 - **Relokacja i skracanie pliku (`ddl.rs`, `pager.rs`, `cache.rs`, `restore.rs`):** przy `truncate = true` najpierw (`2a`) stałe korzenie tabel i indeksów leżące na lub powyżej `live_count` trafiają na wolne strony poniżej tej granicy, potem (`2b`) pozostałe żywe strony z ogona pliku kopiowane są w wolne miejsca poniżej `live_count`, a `btree::remap_pages`, `overflow::remap_chain` i `hnsw::remap_pages` przepisują wszystkie wskaźniki (w tym 6-bajtowe odwołania węzłów HNSW). `WriteView::truncate_pages` ustawia nowy `page_count` i czyści listę wolnych; fizyczny `set_len` wykonuje `checkpoint_inner` (po `complete && db.sync()` i `cache.remove_above(page_count)`), a `Pager::open` i `restore` docinają ewentualny ogon po przerwanej awarii. Aktywni czytelnicy MVCC widzą stare strony w nietkniętym pliku aż do zamknięcia swojego snapshotu i kolejnego checkpointu.
 - **Testy:** `vacuum_like_postgres` w `core/tests/sql.rs` (B+drzewa, UNIQUE, indeksy częściowe, GIN, HNSW, overflow, KV, `TRUNCATE false`, MVCC reader, szyfrowana baza, baza w pamięci, PITR, błędy) oraz `vacuum_is_atomic_at_every_crash_point` w `core/src/crash_tests.rs` (zwykła i szyfrowana baza na `SimDisk`).
+
+## 20c: `COLLATE` (18 grudnia 2026)
+
+Zaczęte w Antigravity (moduł, katalog, parser), dokończone w Claude Code.
+
+- **Sortowania (`collation.rs`):** ICU4X (`icu_collator` 2.4.1). Brak sortowania (`None`) to porównanie bajtów jak dotąd, bez dodatkowego kosztu. Format 23.
+- **Wiązanie (`expr.rs`, `plan.rs`, `sets.rs`, `view.rs`, `srf.rs`):** każde wyrażenie niesie `Derivation`: jawne `COLLATE` wygrywa z sortowaniem kolumny, a to z domyślnym. Sprzeczność dwóch kolumn to błąd dopiero tam, gdzie trzeba porównać.
+- **Wykonanie (`run.rs`, `access.rs`, `foreign.rs`, `exec.rs`):** JOIN-y, grupy, DISTINCT, zbiory, okna, agregaty, klucze obce i `ON CONFLICT` porównują podanym sortowaniem; indeks jest brany tylko, gdy ma właściwe.
+- **Znalezione po drodze:** `DROP COLLATION ... CASCADE` zapisywał stare opisy tabel zmienionych wcześniej przez kaskadę; ramki stosu rekurencyjnego wiązania urosły o połowę (wykrył to test w debug) – po zmniejszeniu
+  `Derivation` do 16 B i wydzieleniu rzadkich gałęzi są w większości mniejsze niż przed krokiem.
+- **Testy:** `tests/collate.rs` (z plikiem `format23.jdt`), kolumny z sortowaniami w `differential.rs` (2000 rund, ok. 700 tys. zapytań bez różnic; celowo zepsuty dobór indeksu jest wykrywany), `corruption.rs`, `CollationTest.java`,
+  sondy `data/postgres/collate.sql`.
+- **Przy okazji:** niestabilny test `ServerTest.stalledExcessConnectionDoesNotBlockAcceptLoop` nie zgaduje już czasu, tylko czeka na odmowę następnego połączenia.

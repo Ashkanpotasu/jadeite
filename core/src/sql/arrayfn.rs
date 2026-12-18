@@ -6,7 +6,8 @@
 
 use super::array::{self, Array};
 use super::ast::BinOp;
-use super::expr::{Bound, Subqueries, Ty, Typed, coerce, common_type, comparable, eval, no_operator, output, quantified};
+use super::collation::{Collation, Derivation};
+use super::expr::{Bound, Subqueries, Ty, Typed, coerce, common_type, comparable, eval, no_operator, output_with_derivation, quantified_with, typed};
 use super::types::{DataType, Value, can_cast};
 use crate::error::{Error, Result, no_match, sql_err};
 
@@ -63,6 +64,7 @@ pub enum ArrayFn {
 pub struct ArrayCall {
     pub f: ArrayFn,
     pub args: Vec<Bound>,
+    pub collation: Collation,
 }
 
 pub fn is_volatile(c: &ArrayCall) -> bool {
@@ -97,8 +99,17 @@ pub fn is_function(name: &str) -> bool {
     )
 }
 
+fn call_with(f: ArrayFn, args: Vec<Bound>, ty: DataType, collation: Collation, deriv: Derivation) -> Typed {
+    let deriv = if ty.is_collatable() {
+        if deriv == Derivation::None { Derivation::Default } else { deriv }
+    } else {
+        Derivation::None
+    };
+    (Bound::Array(Box::new(ArrayCall { f, args, collation })), Ty::Is(ty), deriv)
+}
+
 fn call(f: ArrayFn, args: Vec<Bound>, ty: DataType) -> Typed {
-    (Bound::Array(Box::new(ArrayCall { f, args })), Ty::Is(ty))
+    call_with(f, args, ty, Collation::default(), Derivation::for_ty(Ty::Is(ty)))
 }
 
 fn is_array(t: Ty) -> bool {
@@ -115,8 +126,8 @@ fn cast_if(e: Bound, from: DataType, to: DataType) -> Bound {
 
 /// Wspólny typ elementów dla operacji `anycompatible*` (np. `int` + `bigint` → `bigint`).
 fn compat_elem(a: DataType, b: DataType) -> Option<DataType> {
-    let dummy = |t| (Bound::Agg(0), Ty::Is(t));
-    common_type(vec![dummy(a.general()), dummy(b.general())], "array").ok().map(|(_, t)| t.general())
+    let dummy = |t| typed(Bound::Agg(0), Ty::Is(t));
+    common_type(vec![dummy(a.general()), dummy(b.general())], "array").ok().map(|(_, t, _)| t.general())
 }
 
 fn poly_unknown() -> Error {
@@ -145,12 +156,13 @@ pub fn bind_op(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
                 return Err(missing());
             }
             ea.require(false)?;
+            let coll = l.2.combine(&r.2)?.resolve(op.symbol())?;
             let f = match op {
                 BinOp::Contains => ArrayFn::Contains { flip: false },
                 BinOp::ContainedBy => ArrayFn::Contains { flip: true },
                 _ => ArrayFn::Overlaps,
             };
-            Ok(call(f, vec![l.0, r.0], DataType::Boolean))
+            Ok(call_with(f, vec![l.0, r.0], DataType::Boolean, coll, Derivation::None))
         }
         BinOp::Concat => match (l.1, r.1) {
             // dwie tablice → array_cat (z dopasowaniem typów jak anycompatiblearray)
@@ -158,32 +170,37 @@ pub fn bind_op(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
                 let (ea, eb) = (a.element().unwrap(), b.element().unwrap());
                 let elem = compat_elem(ea, eb).ok_or_else(missing)?;
                 let arr_ty = elem.array_of();
-                Ok(call(ArrayFn::Cat, vec![cast_if(l.0, a, arr_ty), cast_if(r.0, b, arr_ty)], arr_ty))
+                let d = l.2.combine(&r.2)?;
+                Ok(call_with(ArrayFn::Cat, vec![cast_if(l.0, a, arr_ty), cast_if(r.0, b, arr_ty)], arr_ty, Collation::default(), d))
             }
             // tablica || unknown: jak w PostgreSQL zawsze `array_cat` (parsuje literał jako tablicę)
             (Ty::Is(a), Ty::Unknown) if a.is_array() => {
                 let ea = a.element().unwrap().general();
                 let r = coerce(r, a.general())?;
-                Ok(call(ArrayFn::Cat, vec![l.0, r.0], ea.array_of()))
+                let d = l.2.combine(&r.2)?;
+                Ok(call_with(ArrayFn::Cat, vec![l.0, r.0], ea.array_of(), Collation::default(), d))
             }
             (Ty::Unknown, Ty::Is(b)) if b.is_array() => {
                 let eb = b.element().unwrap().general();
                 let l = coerce(l, b.general())?;
-                Ok(call(ArrayFn::Cat, vec![l.0, r.0], eb.array_of()))
+                let d = l.2.combine(&r.2)?;
+                Ok(call_with(ArrayFn::Cat, vec![l.0, r.0], eb.array_of(), Collation::default(), d))
             }
             // tablica || skalar → array_append
             (Ty::Is(a), Ty::Is(b)) if a.is_array() => {
                 let ea = a.element().unwrap();
                 let elem = compat_elem(ea, b).ok_or_else(missing)?;
                 let arr_ty = elem.array_of();
-                Ok(call(ArrayFn::Append(elem), vec![cast_if(l.0, a, arr_ty), cast_if(r.0, b, elem)], arr_ty))
+                let d = l.2.combine(&r.2)?;
+                Ok(call_with(ArrayFn::Append(elem), vec![cast_if(l.0, a, arr_ty), cast_if(r.0, b, elem)], arr_ty, Collation::default(), d))
             }
             // skalar || tablica → array_prepend
             (Ty::Is(a), Ty::Is(b)) if b.is_array() => {
                 let eb = b.element().unwrap();
                 let elem = compat_elem(a, eb).ok_or_else(missing)?;
                 let arr_ty = elem.array_of();
-                Ok(call(ArrayFn::Prepend(elem), vec![cast_if(l.0, a, elem), cast_if(r.0, b, arr_ty)], arr_ty))
+                let d = l.2.combine(&r.2)?;
+                Ok(call_with(ArrayFn::Prepend(elem), vec![cast_if(l.0, a, elem), cast_if(r.0, b, arr_ty)], arr_ty, Collation::default(), d))
             }
             _ => Err(missing()),
         },
@@ -194,52 +211,55 @@ pub fn bind_op(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
 /// Liczba całkowita `integer` (z niejawnym rzutowaniem mniejszych całkowitych).
 fn int_arg(a: Typed) -> Result<Option<Bound>> {
     match coerce(a, DataType::Integer)? {
-        (e, Ty::Is(DataType::Integer)) => Ok(Some(e)),
-        (e, Ty::Is(DataType::SmallInt)) => Ok(Some(Bound::Cast { expr: Box::new(e), to: DataType::Integer, explicit: false })),
+        (e, Ty::Is(DataType::Integer), _) => Ok(Some(e)),
+        (e, Ty::Is(DataType::SmallInt), _) => Ok(Some(Bound::Cast { expr: Box::new(e), to: DataType::Integer, explicit: false })),
         _ => Ok(None),
     }
 }
 
-fn text_arg(a: Typed) -> Result<Option<Bound>> {
-    match output(a)? {
-        (e, t) if t.is_string() => Ok(Some(e)),
+fn text_arg(a: Typed) -> Result<Option<(Bound, Derivation)>> {
+    match output_with_derivation(a)? {
+        (e, t, d) if t.is_string() => Ok(Some((e, d))),
         _ => Ok(None),
     }
 }
 
 fn bool_arg(a: Typed) -> Result<Option<Bound>> {
     match coerce(a, DataType::Boolean)? {
-        (e, Ty::Is(DataType::Boolean)) => Ok(Some(e)),
+        (e, Ty::Is(DataType::Boolean), _) => Ok(Some(e)),
         _ => Ok(None),
     }
 }
 
 /// Pierwszy argument musi być tablicą; `Ty::Unknown` → `42P18` (jak w PostgreSQL dla `anyarray`).
-fn require_array(a: Typed, missing: &impl Fn() -> Error) -> Result<(Bound, DataType)> {
+fn require_array(a: Typed, missing: &impl Fn() -> Error) -> Result<(Bound, DataType, Derivation)> {
     match a.1 {
-        Ty::Is(t) if let Some(elem) = t.element() => Ok((a.0, elem.general())),
+        Ty::Is(t) if let Some(elem) = t.element() => Ok((a.0, elem.general(), a.2)),
         Ty::Unknown => Err(poly_unknown()),
         _ => Err(missing()),
     }
 }
 
 /// Dopasowanie `(tablica, element)` jak `anycompatiblearray` / `anycompatible`.
-fn compat_array_elem(arr: Typed, elem: Typed, missing: &impl Fn() -> Error) -> Result<(Bound, Bound, DataType)> {
+fn compat_array_elem(arr: Typed, elem: Typed, missing: &impl Fn() -> Error) -> Result<(Bound, Bound, DataType, Derivation)> {
     match (arr.1, elem.1) {
         (Ty::Unknown, Ty::Unknown) => Err(poly_unknown()),
         (Ty::Is(a), Ty::Unknown) if let Some(ea) = a.element() => {
             let ea = ea.general();
             let elem = coerce(elem, ea)?;
-            Ok((arr.0, elem.0, ea))
+            let d = arr.2.combine(&elem.2)?;
+            Ok((arr.0, elem.0, ea, d))
         }
         (Ty::Unknown, Ty::Is(b)) if !b.is_array() => {
             let b = b.general();
             let arr = coerce(arr, b.array_of())?;
-            Ok((arr.0, elem.0, b))
+            let d = arr.2.combine(&elem.2)?;
+            Ok((arr.0, elem.0, b, d))
         }
         (Ty::Is(a), Ty::Is(b)) if let Some(ea) = a.element() && !b.is_array() => {
             let t = compat_elem(ea, b).ok_or_else(missing)?;
-            Ok((cast_if(arr.0, a, t.array_of()), cast_if(elem.0, b, t), t))
+            let d = arr.2.combine(&elem.2)?;
+            Ok((cast_if(arr.0, a, t.array_of()), cast_if(elem.0, b, t), t, d))
         }
         _ => Err(missing()),
     }
@@ -253,17 +273,18 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
     let n = args.len();
     match (name, n) {
         ("array_append", 2) => {
-            let (a, v, elem) = compat_array_elem(args.remove(0), args.remove(0), &missing)?;
-            Ok(call(ArrayFn::Append(elem), vec![a, v], elem.array_of()))
+            let (a, v, elem, d) = compat_array_elem(args.remove(0), args.remove(0), &missing)?;
+            Ok(call_with(ArrayFn::Append(elem), vec![a, v], elem.array_of(), Collation::default(), d))
         }
         ("array_prepend", 2) => {
             let v = args.remove(0);
             let a = args.remove(0);
-            let (a, v, elem) = compat_array_elem(a, v, &missing)?;
-            Ok(call(ArrayFn::Prepend(elem), vec![v, a], elem.array_of()))
+            let (a, v, elem, d) = compat_array_elem(a, v, &missing)?;
+            Ok(call_with(ArrayFn::Prepend(elem), vec![v, a], elem.array_of(), Collation::default(), d))
         }
         ("array_cat", 2) => {
             let (l, r) = (args.remove(0), args.remove(0));
+            let d = l.2.combine(&r.2)?;
             let (l, r, elem) = match (l.1, r.1) {
                 (Ty::Unknown, Ty::Unknown) => return Err(poly_unknown()),
                 (Ty::Is(a), Ty::Unknown) if let Some(ea) = a.element() => (l.0, coerce(r, a.general())?.0, ea.general()),
@@ -275,10 +296,10 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
                 }
                 _ => return Err(missing()),
             };
-            Ok(call(ArrayFn::Cat, vec![l, r], elem.array_of()))
+            Ok(call_with(ArrayFn::Cat, vec![l, r], elem.array_of(), Collation::default(), d))
         }
         ("array_ndims" | "array_dims" | "cardinality", 1) => {
-            let (a, _) = require_array(args.remove(0), &missing)?;
+            let (a, _, _) = require_array(args.remove(0), &missing)?;
             let (f, ty) = match name {
                 "array_ndims" => (ArrayFn::Ndims, DataType::Integer),
                 "array_dims" => (ArrayFn::Dims, DataType::Text),
@@ -287,7 +308,7 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
             Ok(call(f, vec![a], ty))
         }
         ("array_lower" | "array_upper" | "array_length", 2) => {
-            let (a, _) = require_array(args.remove(0), &missing)?;
+            let (a, _, _) = require_array(args.remove(0), &missing)?;
             let dim = int_arg(args.remove(0))?.ok_or_else(missing)?;
             let f = match name {
                 "array_lower" => ArrayFn::Lower,
@@ -298,29 +319,33 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
         }
         ("array_position", 2 | 3) => {
             let start = if n == 3 { Some(int_arg(args.pop().unwrap())?.ok_or_else(missing)?) } else { None };
-            let (a, v, elem) = compat_array_elem(args.remove(0), args.remove(0), &missing)?;
+            let (a, v, elem, d) = compat_array_elem(args.remove(0), args.remove(0), &missing)?;
             elem.require(false)?;
+            let coll = d.resolve(name)?;
             let mut out = vec![a, v];
             if let Some(s) = start {
                 out.push(s);
             }
-            Ok(call(ArrayFn::Position, out, DataType::Integer))
+            Ok(call_with(ArrayFn::Position, out, DataType::Integer, coll, Derivation::None))
         }
         ("array_positions", 2) => {
-            let (a, v, elem) = compat_array_elem(args.remove(0), args.remove(0), &missing)?;
+            let (a, v, elem, d) = compat_array_elem(args.remove(0), args.remove(0), &missing)?;
             elem.require(false)?;
-            Ok(call(ArrayFn::Positions, vec![a, v], DataType::Integer.array_of()))
+            let coll = d.resolve(name)?;
+            Ok(call_with(ArrayFn::Positions, vec![a, v], DataType::Integer.array_of(), coll, Derivation::None))
         }
         ("width_bucket", 2) => {
             let x = args.remove(0);
-            let (a, x, elem) = compat_array_elem(args.remove(0), x, &missing)?;
+            let (a, x, elem, d) = compat_array_elem(args.remove(0), x, &missing)?;
             elem.require(true)?;
-            Ok(call(ArrayFn::WidthBucket, vec![a, x], DataType::Integer))
+            let coll = d.resolve(name)?;
+            Ok(call_with(ArrayFn::WidthBucket, vec![a, x], DataType::Integer, coll, Derivation::None))
         }
         ("array_remove", 2) => {
-            let (a, v, elem) = compat_array_elem(args.remove(0), args.remove(0), &missing)?;
+            let (a, v, elem, d) = compat_array_elem(args.remove(0), args.remove(0), &missing)?;
             elem.require(false)?;
-            Ok(call(ArrayFn::Remove, vec![a, v], elem.array_of()))
+            let coll = d.resolve(name)?;
+            Ok(call_with(ArrayFn::Remove, vec![a, v], elem.array_of(), coll, d))
         }
         ("array_replace", 3) => {
             let arr = args.remove(0);
@@ -340,43 +365,49 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
             if known.is_empty() {
                 return Err(poly_unknown());
             }
-            let dummy: Vec<Typed> = known.into_iter().map(|t| (Bound::Agg(0), Ty::Is(t))).collect();
-            let (_, elem) = common_type(dummy, "array_replace").map_err(|_| missing())?;
+            let dummy: Vec<Typed> = known.into_iter().map(|t| typed(Bound::Agg(0), Ty::Is(t))).collect();
+            let (_, elem, _) = common_type(dummy, "array_replace").map_err(|_| missing())?;
             let elem = elem.general();
             elem.require(false)?;
             let arr_ty = elem.array_of();
             let a = match arr.1 {
-                Ty::Unknown => coerce(arr, arr_ty)?.0,
-                Ty::Is(t) => cast_if(arr.0, t, arr_ty),
+                Ty::Unknown => coerce(arr, arr_ty)?,
+                Ty::Is(t) => (cast_if(arr.0, t, arr_ty), Ty::Is(arr_ty), arr.2),
             };
             let o = match old.1 {
-                Ty::Unknown => coerce(old, elem)?.0,
-                Ty::Is(t) => cast_if(old.0, t, elem),
+                Ty::Unknown => coerce(old, elem)?,
+                Ty::Is(t) => (cast_if(old.0, t, elem), Ty::Is(elem), old.2),
             };
             let nw = match new.1 {
-                Ty::Unknown => coerce(new, elem)?.0,
-                Ty::Is(t) => cast_if(new.0, t, elem),
+                Ty::Unknown => coerce(new, elem)?,
+                Ty::Is(t) => (cast_if(new.0, t, elem), Ty::Is(elem), new.2),
             };
-            Ok(call(ArrayFn::Replace, vec![a, o, nw], arr_ty))
+            let d = Derivation::combine_all([&a.2, &o.2, &nw.2])?;
+            let coll = d.resolve(name)?;
+            Ok(call_with(ArrayFn::Replace, vec![a.0, o.0, nw.0], arr_ty, coll, d))
         }
         ("array_to_string", 2 | 3) => {
             // elementy `timestamptz` zapisuje w strefie sesji
             if let Ty::Is(t) = args[0].1 {
                 super::zone::depends_on_types(t, DataType::Text);
             }
-            let (a, _) = require_array(args.remove(0), &missing)?;
+            let (a, _, _) = require_array(args.remove(0), &missing)?;
             let mut out = vec![a];
             for arg in args {
-                out.push(text_arg(arg)?.ok_or_else(missing)?);
+                out.push(text_arg(arg)?.ok_or_else(missing)?.0);
             }
             Ok(call(ArrayFn::ToString, out, DataType::Text))
         }
         ("string_to_array", 2 | 3) => {
             let mut out = Vec::with_capacity(n);
+            let mut d = Derivation::None;
             for arg in args {
-                out.push(text_arg(arg)?.ok_or_else(missing)?);
+                let (b, ad) = text_arg(arg)?.ok_or_else(missing)?;
+                d = d.combine(&ad)?;
+                out.push(b);
             }
-            Ok(call(ArrayFn::FromString, out, DataType::Text.array_of()))
+            let coll = d.resolve(name)?;
+            Ok(call_with(ArrayFn::FromString, out, DataType::Text.array_of(), coll, d))
         }
         ("array_fill", 2 | 3) => {
             let val = args.remove(0);
@@ -397,27 +428,28 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
                     _ => return Err(missing()),
                 }
             }
-            Ok(call(ArrayFn::Fill(elem), out, elem.array_of()))
+            Ok(call_with(ArrayFn::Fill(elem), out, elem.array_of(), Collation::default(), val.2))
         }
         ("trim_array" | "array_sample", 2) => {
-            let (a, elem) = require_array(args.remove(0), &missing)?;
+            let (a, elem, d) = require_array(args.remove(0), &missing)?;
             let k = int_arg(args.remove(0))?.ok_or_else(missing)?;
             let f = if name == "trim_array" { ArrayFn::Trim } else { ArrayFn::Sample };
-            Ok(call(f, vec![a, k], elem.array_of()))
+            Ok(call_with(f, vec![a, k], elem.array_of(), Collation::default(), d))
         }
         ("array_reverse" | "array_shuffle", 1) => {
-            let (a, elem) = require_array(args.remove(0), &missing)?;
+            let (a, elem, d) = require_array(args.remove(0), &missing)?;
             let f = if name == "array_reverse" { ArrayFn::Reverse } else { ArrayFn::Shuffle };
-            Ok(call(f, vec![a], elem.array_of()))
+            Ok(call_with(f, vec![a], elem.array_of(), Collation::default(), d))
         }
         ("array_sort", 1..=3) => {
-            let (a, elem) = require_array(args.remove(0), &missing)?;
+            let (a, elem, d) = require_array(args.remove(0), &missing)?;
             elem.require(true)?;
+            let coll = d.resolve(name)?;
             let mut out = vec![a];
             for arg in args {
                 out.push(bool_arg(arg)?.ok_or_else(missing)?);
             }
-            Ok(call(ArrayFn::Sort, out, elem.array_of()))
+            Ok(call_with(ArrayFn::Sort, out, elem.array_of(), coll, d))
         }
         _ => Err(missing()),
     }
@@ -432,11 +464,11 @@ pub fn build(items: Vec<Bound>, elem: DataType, nested: bool) -> Typed {
 /// Indeks tablicy: liczba całkowita (inne liczby przez rzutowanie przy przypisaniu, jak w PostgreSQL).
 pub fn subscript_index(e: Typed, assignment: bool) -> Result<Bound> {
     match coerce(e, DataType::Integer)? {
-        (e, Ty::Is(DataType::Integer)) => Ok(e),
-        (e, Ty::Is(t)) if can_cast(t, DataType::Integer, false) => {
+        (e, Ty::Is(DataType::Integer), _) => Ok(e),
+        (e, Ty::Is(t), _) if can_cast(t, DataType::Integer, false) => {
             Ok(Bound::Cast { expr: Box::new(e), to: DataType::Integer, explicit: false })
         }
-        (_, t) => {
+        (_, t, _) => {
             let what = if assignment { "array subscript in assignment" } else { "array subscript" };
             Err(sql_err("42804", format!("{what} must have type integer")).with_hint(format!("found type {}", t.name())))
         }
@@ -455,7 +487,7 @@ pub fn subscript(array: Typed, parts: Vec<Part>, bounds: Vec<Bound>) -> Result<T
     let ty = if slice { t } else { elem };
     let mut args = vec![array.0];
     args.extend(bounds);
-    Ok(call(ArrayFn::Subscript(parts), args, ty))
+    Ok(call_with(ArrayFn::Subscript(parts), args, ty, Collation::default(), array.2))
 }
 
 /// `x op ANY/ALL (a)`.
@@ -470,8 +502,9 @@ pub fn quantify(op: BinOp, all: bool, left: Typed, right: Typed) -> Result<Typed
         return Err(sql_err("42809", "op ANY/ALL (array) requires array on right side"));
     };
     // sama zgodność typów (jak przy podzapytaniu); elementy poznamy przy wykonaniu
-    let (l, _) = comparable(op.symbol(), left, (Bound::Agg(0), Ty::Is(elem)))?;
-    Ok(call(ArrayFn::Quantified { op, all }, vec![l.0, right.0], DataType::Boolean))
+    let (l, r_elem) = comparable(op.symbol(), left, (Bound::Agg(0), Ty::Is(elem), right.2.clone()))?;
+    let coll = l.2.combine(&r_elem.2)?.resolve(op.symbol())?;
+    Ok(call_with(ArrayFn::Quantified { op, all }, vec![l.0, right.0], DataType::Boolean, coll, Derivation::None))
 }
 
 /// `SET kolumna[...] = wartość` – `value` już dopasowana do typu elementu (indeks) albo tablicy (wycinek).
@@ -539,7 +572,7 @@ pub fn eval_array(c: &ArrayCall, row: &[Value], cx: Subqueries) -> Result<Value>
             let (left, right) = (a.next().unwrap_or(Value::Null), as_array(a.next().unwrap_or(Value::Null))?);
             Ok(match right {
                 None => Value::Null,
-                Some(r) => quantified(&left, *op, *all, r.elements().iter()),
+                Some(r) => quantified_with(&c.collation, &left, *op, *all, r.elements().iter()),
             })
         }
         ArrayFn::Subscript(parts) => {
@@ -604,7 +637,7 @@ pub fn eval_array(c: &ArrayCall, row: &[Value], cx: Subqueries) -> Result<Value>
             let right = as_array(a.pop().unwrap_or(Value::Null))?;
             let left = as_array(a.pop().unwrap_or(Value::Null))?;
             Ok(match (left, right) {
-                (Some(l), Some(r)) => Value::Boolean(if *flip { r.contains(&l) } else { l.contains(&r) }),
+                (Some(l), Some(r)) => Value::Boolean(if *flip { r.contains_with(&l, &c.collation) } else { l.contains_with(&r, &c.collation) }),
                 _ => Value::Null,
             })
         }
@@ -612,7 +645,7 @@ pub fn eval_array(c: &ArrayCall, row: &[Value], cx: Subqueries) -> Result<Value>
             let right = as_array(a.pop().unwrap_or(Value::Null))?;
             let left = as_array(a.pop().unwrap_or(Value::Null))?;
             Ok(match (left, right) {
-                (Some(l), Some(r)) => Value::Boolean(l.overlaps(&r)),
+                (Some(l), Some(r)) => Value::Boolean(l.overlaps_with(&r, &c.collation)),
                 _ => Value::Null,
             })
         }
@@ -652,28 +685,28 @@ pub fn eval_array(c: &ArrayCall, row: &[Value], cx: Subqueries) -> Result<Value>
             } else {
                 None
             };
-            Ok(arr.position(&needle, start)?.map_or(Value::Null, Value::Integer))
+            Ok(arr.position_with(&needle, start, &c.collation)?.map_or(Value::Null, Value::Integer))
         }
         ArrayFn::Positions => {
             let needle = a.pop().unwrap_or(Value::Null);
             let Some(arr) = as_array(a.pop().unwrap_or(Value::Null))? else { return Ok(Value::Null) };
-            Ok(arr.positions(&needle)?.into())
+            Ok(arr.positions_with(&needle, &c.collation)?.into())
         }
         ArrayFn::WidthBucket => {
             let x = a.pop().unwrap_or(Value::Null);
             let Some(arr) = as_array(a.pop().unwrap_or(Value::Null))? else { return Ok(Value::Null) };
-            Ok(if x.is_null() { Value::Null } else { Value::Integer(arr.width_bucket(&x)?) })
+            Ok(if x.is_null() { Value::Null } else { Value::Integer(arr.width_bucket_with(&x, &c.collation)?) })
         }
         ArrayFn::Remove => {
             let needle = a.pop().unwrap_or(Value::Null);
             let Some(arr) = as_array(a.pop().unwrap_or(Value::Null))? else { return Ok(Value::Null) };
-            Ok(arr.remove(&needle)?.into())
+            Ok(arr.remove_with(&needle, &c.collation)?.into())
         }
         ArrayFn::Replace => {
             let new = a.pop().unwrap_or(Value::Null);
             let old = a.pop().unwrap_or(Value::Null);
             let Some(arr) = as_array(a.pop().unwrap_or(Value::Null))? else { return Ok(Value::Null) };
-            Ok(arr.replace(&old, &new).into())
+            Ok(arr.replace_with(&old, &new, &c.collation).into())
         }
         ArrayFn::ToString => {
             let null_str = a.get(2).and_then(as_str).map(str::to_string);
@@ -685,7 +718,7 @@ pub fn eval_array(c: &ArrayCall, row: &[Value], cx: Subqueries) -> Result<Value>
             let Some(s) = as_str(&a[0]) else { return Ok(Value::Null) };
             let delim = as_str(&a[1]);
             let null_str = a.get(2).and_then(as_str);
-            Ok(Array::from_string(s, delim, null_str)?.into())
+            Ok(Array::from_string_with(s, delim, null_str, &c.collation)?.into())
         }
         ArrayFn::Fill(elem) => {
             let null_err = || sql_err("22004", "dimension array or low bound array cannot be null");
@@ -711,7 +744,7 @@ pub fn eval_array(c: &ArrayCall, row: &[Value], cx: Subqueries) -> Result<Value>
             let desc = a.get(1).and_then(Value::as_bool).unwrap_or(false);
             let nulls_first = a.get(2).and_then(Value::as_bool).unwrap_or(desc);
             let Some(arr) = as_array(a.remove(0))? else { return Ok(Value::Null) };
-            Ok(arr.sort(desc, nulls_first).into())
+            Ok(arr.sort_with(desc, nulls_first, &c.collation).into())
         }
         ArrayFn::Shuffle => {
             let Some(arr) = as_array(a.pop().unwrap_or(Value::Null))? else { return Ok(Value::Null) };

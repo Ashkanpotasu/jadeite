@@ -60,6 +60,11 @@ fn results_match_postgres() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_file_name(format!("{}-wal", path.file_name().unwrap().to_string_lossy())));
     let db = Db::open(&path).unwrap();
+    // te same sortowania tworzy w PostgreSQL zadanie CI `postgres`
+    for (name, locale, deterministic) in [("jd_ci", "und-u-ks-level2", false), ("jd_ai", "und-u-ks-level1", false), ("jd_num", "und-u-kn", true)] {
+        let sql = format!("CREATE COLLATION {name} (provider = icu, locale = '{locale}', deterministic = {deterministic})");
+        db.execute(&sql, &[]).unwrap();
+    }
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir())
         .unwrap()
         .map(|e| e.unwrap().path())

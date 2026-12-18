@@ -48,6 +48,7 @@
 use std::borrow::Cow;
 
 use super::catalog::{Index, KeyOpt, Part, Table};
+use super::collation::Collation;
 use super::expr::eval;
 use super::interval::Interval;
 use super::json::{self, Json, Jsonb};
@@ -74,6 +75,18 @@ pub fn key_is_lossless(t: DataType) -> bool {
 
 /// Dopisuje do klucza jedną wartość (nie NULL).
 pub fn push_key(out: &mut Vec<u8>, v: &Value) {
+    push_key_collated(out, v, &Collation::default());
+}
+
+/// Dopisuje do klucza wartość z uwzględnieniem sortowania tekstów (`coll`).
+pub fn push_key_collated(out: &mut Vec<u8>, v: &Value, coll: &Collation) {
+    if !coll.is_default() {
+        match v {
+            Value::Text(_) | Value::Char(_) => return coll.push_str_key(v.as_str().unwrap_or_default(), out),
+            Value::Array(a) => return a.push_key_with(out, coll),
+            _ => {}
+        }
+    }
     match v {
         Value::Null => unreachable!("NULL in primary key"),
         Value::Boolean(b) => out.push(*b as u8),
@@ -150,11 +163,15 @@ fn from_integer(n: i64, t: DataType) -> Result<Value> {
 
 /// Dopisuje wartość z oznaczeniem NULL (indeksy, GROUP BY, DISTINCT). NULL jest po wszystkich.
 pub fn push_nullable(out: &mut Vec<u8>, v: &Value) {
+    push_nullable_collated(out, v, &Collation::default());
+}
+
+pub fn push_nullable_collated(out: &mut Vec<u8>, v: &Value, coll: &Collation) {
     match v {
         Value::Null => out.push(2),
         v => {
             out.push(1);
-            push_key(out, v);
+            push_key_collated(out, v, coll);
         }
     }
 }
@@ -189,10 +206,10 @@ pub const VALUES: (u8, u8) = (1, 0xFF);
 /// po wartościach: 2 (wartość: 1). DESC odwraca bajty części, więc odwraca się też kolejność znaczników –
 /// znacznik NULL dobieramy tak, żeby po odwróceniu NULL-e były po właściwej stronie.
 pub fn push_part(out: &mut Vec<u8>, v: &Value, ix: &Index, i: usize) {
-    push_option(out, v, ix.opt(i), ix.compact);
+    push_option(out, v, ix.opt(i), ix.compact, ix.part_collation(i));
 }
 
-fn push_option(out: &mut Vec<u8>, v: &Value, opt: KeyOpt, compact: bool) {
+fn push_option(out: &mut Vec<u8>, v: &Value, opt: KeyOpt, compact: bool, coll: &Collation) {
     let start = out.len();
     match v {
         Value::Null if opt.nulls_first != opt.desc => out.push(0),
@@ -205,7 +222,7 @@ fn push_option(out: &mut Vec<u8>, v: &Value, opt: KeyOpt, compact: bool) {
         }
         v => {
             out.push(1);
-            push_key(out, v);
+            push_key_collated(out, v, coll);
         }
     }
     if opt.desc {
@@ -333,9 +350,11 @@ pub fn index_entry(t: &Table, ix: &Index, row: &[Value], row_key: &[u8]) -> Resu
     Ok(Some((key, value)))
 }
 
-/// Numer części indeksu, która jest kolumną `c`.
-fn part_of(ix: &Index, c: usize) -> Option<usize> {
-    ix.parts.iter().position(|p| matches!(p, Part::Column(x) if *x == c))
+/// Numer części indeksu, która jest kolumną `c` z tym samym sortowaniem co w tabeli.
+fn part_of(t: &Table, ix: &Index, c: usize) -> Option<usize> {
+    ix.parts.iter().enumerate().position(|(i, p)| {
+        matches!(p, Part::Column(x) if *x == c) && ix.part_collation(i) == &t.columns[c].collation
+    })
 }
 
 /// Klucz wiersza bez kolumn, które indeks już ma (krótki zapis).
@@ -344,10 +363,10 @@ fn short_row_key(t: &Table, ix: &Index, row: &[Value], row_key: &[u8]) -> Result
     if t.primary_key.is_empty() {
         push_int(&mut out, u64::from_be_bytes(Reader(row_key).array()?) as i64); // ukryty numer wiersza
     }
-    for &c in t.primary_key.iter().filter(|&&c| part_of(ix, c).is_none()) {
+    for &c in t.primary_key.iter().filter(|&&c| part_of(t, ix, c).is_none()) {
         match &row[c] {
             v if is_integer(t.columns[c].ty) => push_int(&mut out, integer(v)),
-            v => push_key(&mut out, v),
+            v => push_key_collated(&mut out, v, &t.columns[c].collation),
         }
     }
     Ok(out)
@@ -412,11 +431,11 @@ fn compact_target(t: &Table, ix: &Index, key: &[u8], value: &[u8], out: &mut Sma
             Reader(v.bytes(len)?)
         }
     };
-    let all_in_parts = !t.primary_key.is_empty() && t.primary_key.iter().all(|&c| part_of(ix, c).is_some());
+    let all_in_parts = !t.primary_key.is_empty() && t.primary_key.iter().all(|&c| part_of(t, ix, c).is_some());
     if tail.0.is_empty() && !all_in_parts {
         tail = Reader(key);
         for i in 0..ix.parts.len() {
-            tail.skip_part(ix.part_type(t, i), ix.opt(i).desc)?;
+            tail.skip_part_collated(ix.part_type(t, i), ix.opt(i).desc, ix.part_collation(i))?;
         }
     }
     if t.primary_key.is_empty() {
@@ -424,16 +443,17 @@ fn compact_target(t: &Table, ix: &Index, key: &[u8], value: &[u8], out: &mut Sma
     }
     for &c in &t.primary_key {
         let ty = t.columns[c].ty;
-        let Some(i) = part_of(ix, c) else {
+        let coll = &t.columns[c].collation;
+        let Some(i) = part_of(t, ix, c) else {
             match is_integer(ty) {
                 true => out.extend(&(tail.int(0)? as u64 ^ SIGN).to_be_bytes()),
-                false => out.extend(tail.span(|r| r.skip_key(ty))?),
+                false => out.extend(tail.span(|r| r.skip_key_collated(ty, coll))?),
             }
             continue;
         };
         let mut r = Reader(key);
         for before in 0..i {
-            r.skip_part(ix.part_type(t, before), ix.opt(before).desc)?;
+            r.skip_part_collated(ix.part_type(t, before), ix.opt(before).desc, ix.part_collation(before))?;
         }
         let desc = ix.opt(i).desc;
         if is_integer(ty) {
@@ -441,7 +461,7 @@ fn compact_target(t: &Table, ix: &Index, key: &[u8], value: &[u8], out: &mut Sma
             continue;
         }
         // znacznik wartości (kolumna klucza głównego nigdy nie jest NULL) i zapis taki sam jak w kluczu wiersza
-        let part = r.span(|r| r.skip_part(ty, desc))?;
+        let part = r.span(|r| r.skip_part_collated(ty, desc, ix.part_collation(i)))?;
         let (&mark, bytes) = part.split_first().ok_or_else(corrupt)?;
         if mark != if desc { !1 } else { 1 } {
             return Err(corrupt());
@@ -468,6 +488,7 @@ fn full_target<'a>(t: &Table, ix: &Index, key: &'a [u8], value: &'a [u8]) -> Res
     let mut r = Reader(key);
     for i in 0..ix.parts.len() {
         let ty = ix.part_type(t, i);
+        let coll = ix.part_collation(i);
         if ix.opt(i).desc {
             // część odwrócona: czytamy z kopii z odwróconymi bajtami i przesuwamy się o tyle samo bajtów
             let mut buf = r.0.to_vec();
@@ -476,7 +497,7 @@ fn full_target<'a>(t: &Table, ix: &Index, key: &'a [u8], value: &'a [u8]) -> Res
             }
             let mut inv = Reader(&buf);
             match inv.u8()? {
-                1 => drop(inv.key_value(ty)?),
+                1 => inv.skip_key_collated(ty, coll)?,
                 0 | 2 => {}
                 _ => return Err(corrupt()),
             }
@@ -484,7 +505,7 @@ fn full_target<'a>(t: &Table, ix: &Index, key: &'a [u8], value: &'a [u8]) -> Res
             r.bytes(used)?;
         } else {
             match r.u8()? {
-                1 => r.skip_key(ty)?,
+                1 => r.skip_key_collated(ty, coll)?,
                 0 | 2 => {}
                 _ => return Err(corrupt()),
             }
@@ -497,7 +518,7 @@ fn full_target<'a>(t: &Table, ix: &Index, key: &'a [u8], value: &'a [u8]) -> Res
 pub fn row_key(table: &Table, row: &[Value]) -> Vec<u8> {
     let mut out = Vec::with_capacity(16);
     for &c in &table.primary_key {
-        push_key(&mut out, &row[c]);
+        push_key_collated(&mut out, &row[c], &table.columns[c].collation);
     }
     out
 }
@@ -775,8 +796,7 @@ impl<'a> Reader<'a> {
         Ok(&all[..all.len() - self.0.len()])
     }
 
-    /// Pomija część klucza indeksu w krótkim zapisie.
-    fn skip_part(&mut self, t: DataType, desc: bool) -> Result<()> {
+    fn skip_part_collated(&mut self, t: DataType, desc: bool, coll: &Collation) -> Result<()> {
         let head = *self.0.first().ok_or_else(corrupt)?;
         if matches!(head, 0 | 0xFF) {
             return self.u8().map(drop);
@@ -785,19 +805,33 @@ impl<'a> Reader<'a> {
             return self.int(if desc { 0xFF } else { 0 }).map(drop);
         }
         if !desc {
-            return if self.u8()? == 1 { self.skip_key(t) } else { Err(corrupt()) };
+            return if self.u8()? == 1 { self.skip_key_collated(t, coll) } else { Err(corrupt()) };
         }
         // czytamy z kopii z odwróconymi bajtami i przesuwamy się o tyle samo
         let copy: Vec<u8> = self.0.iter().map(|b| !b).collect();
         let mut r = Reader(&copy);
-        let used = r.span(|r| r.skip_part(t, false))?.len();
+        let used = r.span(|r| r.skip_part_collated(t, false, coll))?.len();
         self.bytes(used).map(drop)
     }
 
-    /// Pomija wartość w kluczu ([`push_key`]) bez kopiowania tekstów.
-    fn skip_key(&mut self, t: DataType) -> Result<()> {
+    fn skip_key_collated(&mut self, t: DataType, coll: &Collation) -> Result<()> {
         match t {
-            DataType::Text | DataType::Varchar(_) | DataType::Char(_) => self.until_zero().map(drop),
+            DataType::Text | DataType::Varchar(_) | DataType::Char(_) => coll.skip_str_key(self),
+            DataType::Array(a) if !coll.is_default() => {
+                loop {
+                    match self.u8()? {
+                        0 => break,
+                        1 => self.skip_key_collated(a.element(), coll)?,
+                        2 => {}
+                        _ => return Err(corrupt()),
+                    }
+                }
+                let ndims = self.u8()? as usize;
+                if ndims > super::array::MAX_DIMS {
+                    return Err(corrupt());
+                }
+                self.bytes(ndims * 8).map(drop)
+            }
             t if is_integer(t) => self.bytes(8).map(drop),
             t => self.key_value(t).map(drop),
         }
@@ -910,7 +944,11 @@ pub fn decode_columns(table: &Table, key: &[u8], value: &[u8], columns: Columns)
         k.array::<8>()?;
     }
     for &c in &table.primary_key {
-        row[c] = k.key_value(table.columns[c].ty)?;
+        if table.columns[c].collation.is_default() {
+            row[c] = k.key_value(table.columns[c].ty)?;
+        } else {
+            k.skip_key_collated(table.columns[c].ty, &table.columns[c].collation)?;
+        }
     }
     k.finish()?;
     let mut v = Reader(value);
@@ -952,7 +990,16 @@ mod tests {
         let columns = types
             .iter()
             .enumerate()
-            .map(|(i, &ty)| Column { name: format!("c{i}"), ty, not_null: false, default: None, identity: None, sequence: None })
+            .map(|(i, &ty)| Column {
+                name: format!("c{i}"),
+                ty,
+                not_null: false,
+                default: None,
+                identity: None,
+                sequence: None,
+                collation_name: None,
+                collation: Collation::default(),
+            })
             .collect();
         Table::new(1, 1, "t".into(), columns, primary_key, "t_pkey".into(), vec![], vec![])
     }
@@ -974,7 +1021,7 @@ mod tests {
                 .iter()
                 .map(|v| {
                     let mut k = Vec::new();
-                    push_option(&mut k, v, opt, false);
+                    push_option(&mut k, v, opt, false, &Collation::default());
                     (k, if v.is_null() { None } else { Some(v) })
                 })
                 .collect();
@@ -1047,7 +1094,7 @@ mod tests {
             for (desc, nulls_first) in [(false, false), (false, true), (true, false), (true, true)] {
                 let key = |v: &Value| {
                     let mut k = Vec::new();
-                    push_option(&mut k, v, KeyOpt { desc, nulls_first }, true);
+                    push_option(&mut k, v, KeyOpt { desc, nulls_first }, true, &Collation::default());
                     k
                 };
                 let mut keys: Vec<_> = vals.iter().map(key).collect();

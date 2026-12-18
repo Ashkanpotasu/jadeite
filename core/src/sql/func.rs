@@ -3,10 +3,11 @@
 //! PostgreSQL (np. `floor` liczby całkowitej daje `double precision`), a `eval` liczy wynik. NULL w argumencie daje NULL,
 //! poza `concat`, `concat_ws` (po separatorze), `greatest` i `least`, które pomijają NULL-e.
 
+use super::collation::{Collation, Derivation};
 use super::datetime::{self, DAY};
 use super::interval::{self, Interval, IntervalFields, MINUTE, SECOND};
 use super::json::Jsonb;
-use super::expr::{Bound, Subqueries, Ty, Typed, coerce, common_type, eval, output};
+use super::expr::{Bound, Subqueries, Ty, Typed, coerce, common_type, eval, output, output_with_derivation, typed};
 use super::numeric::Numeric;
 use super::types::{DataType, Value};
 use super::array::Array;
@@ -19,6 +20,7 @@ use std::cell::Cell;
 pub struct Call {
     pub f: Scalar,
     pub args: Vec<Bound>,
+    pub collation: Collation,
     /// Wynik zależy od ustawień sesji (w PostgreSQL STABLE, nie IMMUTABLE) – nie wolno jej użyć w indeksie.
     pub stable: bool,
 }
@@ -229,7 +231,7 @@ const INTERVAL: DataType = DataType::Interval(IntervalFields::All, None);
 /// Argument `interval` (literał bez typu też; pola typu są bez znaczenia).
 fn interval_arg(fail: &Fail, a: Typed) -> Option<Bound> {
     match fail.keep(coerce(a, INTERVAL))? {
-        (e, Ty::Is(DataType::Interval(..))) => Some(e),
+        (e, Ty::Is(DataType::Interval(..)), _) => Some(e),
         _ => None,
     }
 }
@@ -238,8 +240,8 @@ fn interval_arg(fail: &Fail, a: Typed) -> Option<Bound> {
 fn timestamptz_arg(fail: &Fail, a: Typed) -> Option<Bound> {
     const TO: DataType = DataType::Timestamptz(6);
     match fail.keep(coerce(a, TO))? {
-        (e, Ty::Is(DataType::Timestamptz(_))) => Some(e),
-        (e, Ty::Is(t)) if t.is_moment() => {
+        (e, Ty::Is(DataType::Timestamptz(_)), _) => Some(e),
+        (e, Ty::Is(t), _) if t.is_moment() => {
             zone::depends_on_types(t, TO);
             Some(Bound::Cast { expr: Box::new(e), to: TO, explicit: false })
         }
@@ -263,15 +265,19 @@ fn no_timetz() -> crate::error::Error {
 /// Argument `age`: chwila; literał bez typu i data idą jak `timestamptz` (typ preferowany w PostgreSQL).
 fn moment_arg(fail: &Fail, a: Typed) -> Option<(Bound, bool)> {
     match fail.keep(coerce(a, DataType::Timestamptz(6)))? {
-        (e, Ty::Is(DataType::Timestamp(_))) => Some((e, false)),
-        (e, Ty::Is(t)) if t.is_moment() => Some((e, true)),
+        (e, Ty::Is(DataType::Timestamp(_)), _) => Some((e, false)),
+        (e, Ty::Is(t), _) if t.is_moment() => Some((e, true)),
         _ => None,
     }
 }
 
-fn call(f: Scalar, args: Vec<Bound>, t: DataType) -> Result<Typed> {
+fn call_with(f: Scalar, args: Vec<Bound>, t: DataType, collation: Collation, deriv: Derivation) -> Result<Typed> {
     let stable = matches!(f, Scalar::Concat | Scalar::ConcatWs | Scalar::ConcatVariadic | Scalar::ConcatWsVariadic);
-    Ok((Bound::Call(Box::new(Call { f, args, stable })), Ty::Is(t)))
+    Ok((Bound::Call(Box::new(Call { f, args, collation, stable })), Ty::Is(t), deriv))
+}
+
+fn call(f: Scalar, args: Vec<Bound>, t: DataType) -> Result<Typed> {
+    call_with(f, args, t, Collation::default(), Derivation::for_ty(Ty::Is(t)))
 }
 
 /// Wynik `text[]` (regexp_match, regexp_split_to_array).
@@ -288,7 +294,7 @@ fn path_args(fail: &Fail, args: Vec<Typed>) -> Option<Vec<Bound>> {
     let mut it = args.into_iter();
     let of_type = |a: Typed, t: DataType| match a.1 {
         Ty::Is(x) if x == t => Some(a.0),
-        Ty::Unknown => fail.keep(coerce(a, t)).map(|(e, _)| e),
+        Ty::Unknown => fail.keep(coerce(a, t)).map(|(e, _, _)| e),
         _ => None,
     };
     let mut out = vec![of_type(it.next().unwrap(), DataType::Jsonb)?, of_type(it.next().unwrap(), DataType::Jsonpath)?];
@@ -333,15 +339,38 @@ fn path_of(v: &[Value]) -> Result<(Jsonb, super::jsonpath::Path, Option<Jsonb>, 
 
 /// Jak `call`, ale dla funkcji STABLE (daty ze strefą czasową).
 fn stable_call(f: Scalar, args: Vec<Bound>, t: DataType) -> Result<Typed> {
-    Ok((Bound::Call(Box::new(Call { f, args, stable: true })), Ty::Is(t)))
+    Ok((Bound::Call(Box::new(Call { f, args, collation: Collation::default(), stable: true })), Ty::Is(t), Derivation::for_ty(Ty::Is(t))))
+}
+
+/// Argument tekstowy z zachowaniem reguły sortowania; inny typ – brak takiej funkcji.
+pub(crate) fn text_with(a: Typed) -> Option<(Bound, Derivation)> {
+    match output_with_derivation(a).ok()? {
+        (e, t, d) if t.is_string() => Some((e, d)),
+        _ => None,
+    }
 }
 
 /// Argument tekstowy: literał bez typu staje się tekstem; inny typ – brak takiej funkcji.
 pub(crate) fn text(a: Typed) -> Option<Bound> {
-    match output(a).ok()? {
-        (e, t) if t.is_string() => Some(e),
-        _ => None,
+    text_with(a).map(|(e, _)| e)
+}
+
+fn combine_texts(args: Vec<Typed>) -> Result<Option<(Vec<Bound>, Derivation)>> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut d = Derivation::None;
+    for a in args {
+        let Some((b, ad)) = text_with(a) else { return Ok(None) };
+        d = d.combine(&ad)?;
+        out.push(b);
     }
+    Ok(Some((out, d)))
+}
+
+fn reject_nondet_regex(d: &Derivation) -> Result<()> {
+    if !d.resolve("regular expression")?.is_deterministic() {
+        return Err(sql_err("0A000", "nondeterministic collations are not supported for regular expressions"));
+    }
+    Ok(())
 }
 
 /// Pierwszy błąd literału (np. `left('a', 'b')` → 22P02): wiązanie przerywa się przez `None`,
@@ -360,7 +389,7 @@ impl Fail {
 
 /// Argument typu `t` (liczba całkowita przyjmie mniejszą, literał – dowolną pasującą).
 fn of(fail: &Fail, a: Typed, t: DataType) -> Option<Bound> {
-    let (e, ty) = fail.keep(coerce(a, t))?;
+    let (e, ty, _) = fail.keep(coerce(a, t))?;
     match ty {
         Ty::Is(from) if from == t => Some(e),
         Ty::Is(from) if from.is_int() && (t.is_int() || t.is_number()) || from.is_number() && t == DOUBLE => {
@@ -373,9 +402,9 @@ fn of(fail: &Fail, a: Typed, t: DataType) -> Option<Bound> {
 /// Liczba: `numeric` zostaje `numeric`, reszta idzie jako `double precision` (tak wybiera PostgreSQL).
 fn number(fail: &Fail, a: Typed) -> Option<(Bound, bool)> {
     match fail.keep(coerce(a, DOUBLE))? {
-        (e, Ty::Is(DataType::Numeric(_))) => Some((e, true)),
-        (e, Ty::Is(t)) if t == DOUBLE => Some((e, false)),
-        (e, Ty::Is(t)) if t.is_int() || t == DataType::Real => {
+        (e, Ty::Is(DataType::Numeric(_)), _) => Some((e, true)),
+        (e, Ty::Is(t), _) if t == DOUBLE => Some((e, false)),
+        (e, Ty::Is(t), _) if t.is_int() || t == DataType::Real => {
             Some((Bound::Cast { expr: Box::new(e), to: DOUBLE, explicit: false }, false))
         }
         _ => None,
@@ -444,51 +473,63 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             // przy 3 argumentach wariant `FOR escape` tylko gdy 3. argument też jest napisem/Unknown (nie liczbą).
             let str_like = |t: Ty| t == Ty::Unknown || matches!(t, Ty::Is(t) if t.is_string());
             if name == "substring" && str_like(args[1].1) && (n == 2 || str_like(args[2].1)) {
-                if n == 3 {
-                    return Some(call(S::SubstringEscape, texts(args)?, TEXT));
-                }
-                return Some(call(S::SubstringRegex, vec![text(args.remove(0))?, text(args.remove(0))?], TEXT));
+                let (out, d) = fail.keep(combine_texts(args))??;
+                fail.keep(reject_nondet_regex(&d))?;
+                let f = if n == 3 { S::SubstringEscape } else { S::SubstringRegex };
+                return Some(call_with(f, out, TEXT, Collation::default(), d));
             }
-            let mut out = vec![text(args.remove(0))?];
+            let (s, d) = text_with(args.remove(0))?;
+            let mut out = vec![s];
             for a in args {
                 out.push(of(fail, a, INT)?);
             }
-            call(S::Substring, out, TEXT)
+            call_with(S::Substring, out, TEXT, Collation::default(), d)
         }
-        ("position" | "strpos", 2) => call(S::Position, texts(args)?, INT),
+        ("position" | "strpos", 2) => {
+            let (out, d) = fail.keep(combine_texts(args))??;
+            let coll = fail.keep(d.resolve(name))?;
+            call_with(S::Position, out, INT, coll, Derivation::None)
+        }
         ("btrim" | "ltrim" | "rtrim", 1 | 2) => {
             let f = match name {
                 "btrim" => S::Btrim,
                 "ltrim" => S::Ltrim,
                 _ => S::Rtrim,
             };
-            call(f, texts(args)?, TEXT)
+            let (out, d) = fail.keep(combine_texts(args))??;
+            call_with(f, out, TEXT, Collation::default(), d)
         }
-        ("replace", 3) => call(S::Replace, texts(args)?, TEXT),
+        ("replace", 3) => {
+            let (out, d) = fail.keep(combine_texts(args))??;
+            let coll = fail.keep(d.resolve(name))?;
+            call_with(S::Replace, out, TEXT, coll, d)
+        }
         ("left" | "right" | "repeat", 2) => {
-            let s = text(args.remove(0))?;
+            let (s, d) = text_with(args.remove(0))?;
             let k = of(fail, args.remove(0), INT)?;
             let f = match name {
                 "left" => S::Left,
                 "right" => S::Right,
                 _ => S::Repeat,
             };
-            call(f, vec![s, k], TEXT)
+            call_with(f, vec![s, k], TEXT, Collation::default(), d)
         }
         ("lpad" | "rpad", 2 | 3) => {
-            let s = text(args.remove(0))?;
+            let (s, mut d) = text_with(args.remove(0))?;
             let len = of(fail, args.remove(0), INT)?;
             let mut out = vec![s, len];
             if let Some(fill) = args.pop() {
-                out.push(text(fill)?);
+                let (fb, fd) = text_with(fill)?;
+                d = fail.keep(d.combine(&fd))?;
+                out.push(fb);
             }
-            call(if name == "lpad" { S::Lpad } else { S::Rpad }, out, TEXT)
+            call_with(if name == "lpad" { S::Lpad } else { S::Rpad }, out, TEXT, Collation::default(), d)
         }
         ("reverse" | "initcap" | "ascii", 1) => {
-            let s = text(args.remove(0))?;
+            let (s, d) = text_with(args.remove(0))?;
             match name {
-                "reverse" => call(S::Reverse, vec![s], TEXT),
-                "initcap" => call(S::Initcap, vec![s], TEXT),
+                "reverse" => call_with(S::Reverse, vec![s], TEXT, Collation::default(), d),
+                "initcap" => call_with(S::Initcap, vec![s], TEXT, Collation::default(), d),
                 _ => call(S::Ascii, vec![s], INT),
             }
         }
@@ -516,30 +557,32 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
         }
         ("split_part", 3) => {
             let k = of(fail, args.pop()?, INT)?;
-            let mut out = texts(args)?;
+            let (mut out, d) = fail.keep(combine_texts(args))??;
+            let coll = fail.keep(d.resolve(name))?;
             out.push(k);
-            call(S::SplitPart, out, TEXT)
+            call_with(S::SplitPart, out, TEXT, coll, d)
         }
-        ("starts_with", 2) => call(S::StartsWith, texts(args)?, DataType::Boolean),
+        ("starts_with", 2) => {
+            let (out, d) = fail.keep(combine_texts(args))??;
+            let coll = fail.keep(d.resolve(name))?;
+            call_with(S::StartsWith, out, DataType::Boolean, coll, Derivation::None)
+        }
         ("overlay", 3 | 4) => {
-            let s = text(args.remove(0))?;
-            let r = text(args.remove(0))?;
+            let (s, sd) = text_with(args.remove(0))?;
+            let (r, rd) = text_with(args.remove(0))?;
+            let d = fail.keep(sd.combine(&rd))?;
             let mut out = vec![s, r];
             for a in args {
                 out.push(of(fail, a, INT)?);
             }
-            call(S::Overlay, out, TEXT)
+            call_with(S::Overlay, out, TEXT, Collation::default(), d)
         }
         ("greatest" | "least", 1..) => {
             let what = if name == "greatest" { "GREATEST" } else { "LEAST" };
-            let (list, t) = match common_type(args, what) {
-                Ok(x) => x,
-                Err(e) => return Some(Err(e)),
-            };
-            if let Err(e) = t.require(true) {
-                return Some(Err(e));
-            }
-            call(if name == "greatest" { S::Greatest } else { S::Least }, list, t)
+            let (list, t, d) = fail.keep(common_type(args, what))?;
+            fail.keep(t.require(true))?;
+            let coll = fail.keep(d.resolve(name))?;
+            call_with(if name == "greatest" { S::Greatest } else { S::Least }, list, t, coll, d)
         }
         ("ceil" | "ceiling" | "floor" | "sign", 1) | ("trunc", 1 | 2) => {
             let f = match name {
@@ -614,7 +657,7 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             let (out, exact) = numbers(fail, args)?;
             call(S::Power, out, if exact { NUMERIC } else { DOUBLE })
         }
-        ("pi", 0) => return Some(Ok((Bound::Const(Value::Double(std::f64::consts::PI)), Ty::Is(DOUBLE)))),
+        ("pi", 0) => return Some(Ok(typed(Bound::Const(Value::Double(std::f64::consts::PI)), Ty::Is(DOUBLE)))),
         ("random", 0) => call(S::Random, vec![], DOUBLE),
         ("extract" | "date_part", 2) => {
             let field = text(args.remove(0))?;
@@ -652,7 +695,7 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
         }
         ("date_trunc", 2) => {
             let field = text(args.remove(0))?;
-            let (e, t) = fail.keep(coerce(args.remove(0), super::exec::preferred_moment()))?;
+            let (e, t, _) = fail.keep(coerce(args.remove(0), super::exec::preferred_moment()))?;
             let t = match t {
                 Ty::Is(DataType::Timestamp(_)) => DataType::Timestamp(6),
                 Ty::Is(DataType::Timestamptz(_)) => DataType::Timestamptz(6),
@@ -681,12 +724,12 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
                 _ => return None,
             };
             zone::depends_on_types(t, to);
-            Ok((Bound::Cast { expr: Box::new(e), to, explicit: false }, Ty::Is(to)))
+            Ok(typed(Bound::Cast { expr: Box::new(e), to, explicit: false }, Ty::Is(to)))
         }
         ("timezone", 2) => {
             let moment = args.pop()?;
             let zone = match args.pop()? {
-                (e, Ty::Is(DataType::Interval(..))) => e,
+                (e, Ty::Is(DataType::Interval(..)), _) => e,
                 a => zone_arg(a)?,
             };
             match moment.1 {
@@ -746,24 +789,49 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             }
             call(S::Format, out, TEXT)
         }
-        ("regexp_replace", 3 | 4) => call(S::RegexpReplace, texts(args)?, TEXT),
-        ("regexp_match", 2 | 3) => call(S::RegexpMatch, texts(args)?, text_array()),
-        ("regexp_split_to_array", 2 | 3) => call(S::RegexpSplitArray, texts(args)?, text_array()),
-        ("regexp_like", 2 | 3) => call(S::RegexpLike, texts(args)?, DataType::Boolean),
+        ("regexp_replace", 3 | 4) => {
+            let (out, d) = fail.keep(combine_texts(args))??;
+            fail.keep(reject_nondet_regex(&d))?;
+            call_with(S::RegexpReplace, out, TEXT, Collation::default(), d)
+        }
+        ("regexp_match", 2 | 3) => {
+            let (out, d) = fail.keep(combine_texts(args))??;
+            fail.keep(reject_nondet_regex(&d))?;
+            call_with(S::RegexpMatch, out, text_array(), Collation::default(), d)
+        }
+        ("regexp_split_to_array", 2 | 3) => {
+            let (out, d) = fail.keep(combine_texts(args))??;
+            fail.keep(reject_nondet_regex(&d))?;
+            call_with(S::RegexpSplitArray, out, text_array(), Collation::default(), d)
+        }
+        ("regexp_like", 2 | 3) => {
+            let (out, d) = fail.keep(combine_texts(args))??;
+            fail.keep(reject_nondet_regex(&d))?;
+            call(S::RegexpLike, out, DataType::Boolean)
+        }
         ("regexp_count", 2..=4) => {
             let mut it = args.into_iter();
-            let mut out = vec![text(it.next().unwrap())?, text(it.next().unwrap())?];
+            let (s, sd) = text_with(it.next().unwrap())?;
+            let (p, pd) = text_with(it.next().unwrap())?;
+            let mut d = fail.keep(sd.combine(&pd))?;
+            let mut out = vec![s, p];
             if let Some(a) = it.next() {
                 out.push(of(fail, a, INT)?);
             }
             if let Some(a) = it.next() {
-                out.push(text(a)?);
+                let (fb, fd) = text_with(a)?;
+                d = fail.keep(d.combine(&fd))?;
+                out.push(fb);
             }
+            fail.keep(reject_nondet_regex(&d))?;
             call(S::RegexpCount, out, INT)
         }
         ("regexp_instr", 2..=5) => {
             let mut it = args.into_iter();
-            let mut out = vec![text(it.next().unwrap())?, text(it.next().unwrap())?];
+            let (s, sd) = text_with(it.next().unwrap())?;
+            let (p, pd) = text_with(it.next().unwrap())?;
+            let mut d = fail.keep(sd.combine(&pd))?;
+            let mut out = vec![s, p];
             if let Some(a) = it.next() {
                 out.push(of(fail, a, INT)?);
             }
@@ -771,13 +839,19 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
                 out.push(of(fail, a, INT)?);
             }
             if let Some(a) = it.next() {
-                out.push(text(a)?);
+                let (fb, fd) = text_with(a)?;
+                d = fail.keep(d.combine(&fd))?;
+                out.push(fb);
             }
+            fail.keep(reject_nondet_regex(&d))?;
             call(S::RegexpInstr, out, INT)
         }
         ("regexp_substr", 2..=5) => {
             let mut it = args.into_iter();
-            let mut out = vec![text(it.next().unwrap())?, text(it.next().unwrap())?];
+            let (s, sd) = text_with(it.next().unwrap())?;
+            let (p, pd) = text_with(it.next().unwrap())?;
+            let mut d = fail.keep(sd.combine(&pd))?;
+            let mut out = vec![s, p];
             if let Some(a) = it.next() {
                 out.push(of(fail, a, INT)?);
             }
@@ -785,9 +859,12 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
                 out.push(of(fail, a, INT)?);
             }
             if let Some(a) = it.next() {
-                out.push(text(a)?);
+                let (fb, fd) = text_with(a)?;
+                d = fail.keep(d.combine(&fd))?;
+                out.push(fb);
             }
-            call(S::RegexpSubstr, out, TEXT)
+            fail.keep(reject_nondet_regex(&d))?;
+            call_with(S::RegexpSubstr, out, TEXT, Collation::default(), d)
         }
         (name, 2..=4) if name.starts_with("jsonb_path_") => {
             let tz = name.ends_with("_tz");
@@ -847,7 +924,7 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
             let mut best: Option<Value> = None;
             for x in v.into_iter().filter(|x| !x.is_null()) {
                 best = match best {
-                    Some(b) if super::types::compare(&x, &b) != want => Some(b),
+                    Some(b) if c.collation.compare_value(&x, &b) != want => Some(b),
                     _ => Some(x),
                 };
             }
@@ -872,7 +949,7 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
     let f = |i: usize| v[i].as_f64().unwrap_or_default();
     Ok(match c.f {
         Scalar::Substring => Value::Text(substring(s(0), int(1), v.get(2).map(|_| int(2)))?),
-        Scalar::Position => Value::Integer(position(s(0), s(1))),
+        Scalar::Position => Value::Integer(c.collation.position(s(0), s(1))?),
         Scalar::Btrim | Scalar::Ltrim | Scalar::Rtrim => {
             let chars: Vec<char> = if v.len() == 2 { s(1).chars().collect() } else { vec![' '] };
             let set = |c: char| chars.contains(&c);
@@ -883,7 +960,7 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
             }
             .to_string())
         }
-        Scalar::Replace => Value::Text(if s(1).is_empty() { s(0).to_string() } else { s(0).replace(s(1), s(2)) }),
+        Scalar::Replace => Value::Text(c.collation.replace(s(0), s(1), s(2))?),
         Scalar::Left | Scalar::Right => {
             let chars: Vec<char> = s(0).chars().collect();
             let len = chars.len() as i64;
@@ -905,8 +982,8 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         }
         Scalar::Reverse => Value::Text(s(0).chars().rev().collect()),
         Scalar::Initcap => Value::Text(initcap(s(0))),
-        Scalar::SplitPart => Value::Text(split_part(s(0), s(1), int(2))?),
-        Scalar::StartsWith => Value::Boolean(s(0).starts_with(s(1))),
+        Scalar::SplitPart => Value::Text(split_part_with(&c.collation, s(0), s(1), int(2))?),
+        Scalar::StartsWith => Value::Boolean(c.collation.starts_with(s(0), s(1))),
         Scalar::Chr => Value::Text(chr(int(0))?.to_string()),
         Scalar::Ascii => Value::Integer(s(0).chars().next().map_or(0, |c| c as i32)),
         Scalar::OctetLength | Scalar::BitLength => {
@@ -1129,13 +1206,6 @@ fn substring(s: &str, start: i64, len: Option<i64>) -> Result<String> {
     Ok(s.chars().skip(skip).take(usize::try_from(end - from).unwrap_or(usize::MAX)).collect())
 }
 
-fn position(s: &str, sub: &str) -> i32 {
-    match s.find(sub) {
-        Some(byte) => s[..byte].chars().count() as i32 + 1,
-        None => 0,
-    }
-}
-
 fn pad(s: &str, len: i64, fill: &str, left: bool) -> Result<String> {
     let len = len.max(0) as usize;
     let chars: Vec<char> = s.chars().collect();
@@ -1162,16 +1232,20 @@ pub(super) fn initcap(s: &str) -> String {
     out
 }
 
-pub(super) fn split_part(s: &str, delim: &str, n: i64) -> Result<String> {
+pub(super) fn split_part_with(coll: &Collation, s: &str, delim: &str, n: i64) -> Result<String> {
     if n == 0 {
         return Err(sql_err("22023", "field position must not be zero"));
     }
     if delim.is_empty() {
         return Ok(if n == 1 || n == -1 { s.to_string() } else { String::new() });
     }
-    let parts: Vec<&str> = s.split(delim).collect();
+    let parts = coll.split(s, delim)?;
     let i = if n > 0 { n - 1 } else { parts.len() as i64 + n };
     Ok(usize::try_from(i).ok().and_then(|i| parts.get(i)).map_or(String::new(), |p| p.to_string()))
+}
+
+pub(super) fn split_part(s: &str, delim: &str, n: i64) -> Result<String> {
+    split_part_with(&Collation::default(), s, delim, n)
 }
 
 fn chr(code: i64) -> Result<char> {

@@ -29,19 +29,23 @@
 //!   [wersja u8 = 1][flagi u8: 1 = LOCAL CHECK OPTION, 2 = CASCADED, 4 = zmaterializowany (dane w tabeli o tej nazwie)][tekst zapytania][liczba kolumn varint] i na kolumnę [nazwa][typ jak w tabeli]
 //!   [liczba zależności varint] i na zależność: [nazwa tabeli albo widoku][liczba kolumn varint][nazwy kolumn...]
 //!   Tekst ma rozwinięte `*` i kolumny z nazwą tabeli (`t.a`); kolumny widoku mają nazwy i typy z chwili utworzenia.
+//! klucz [7] "public" 00 nazwa      → opis sortowania (format pliku 23):
+//!   [wersja u8 = 1][dostawca u8: 1 builtin, 2 icu][flagi u8: 1 deterministyczne][locale][reguły]
 //! (nazwy i teksty: [długość varint][bajty UTF-8])
 //! ```
 //! Parametr typu: długość VARCHAR; NUMERIC: precyzja * 65536 + skala (0 = brak); czas: cyfry ułamka sekundy.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use super::ast::{Action, CheckOption, Expr, Identity, Select, SequenceOptions};
+use super::ast::{Action, CheckOption, Expr, Identity, Name, Select, SequenceOptions};
+use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
 use super::exec::ColumnInfo;
 use super::codec::{Reader, key_is_lossless, put_varint};
-use super::expr::{Binder, Bound as BoundExpr, ScopeTable, eval_bool};
+use super::expr::{Binder, Bound as BoundExpr, Lookup, ScopeTable, eval_bool};
 use super::gin::Ops;
 use super::hnsw;
 use super::parser::parse_expr;
@@ -50,7 +54,7 @@ use super::types::{DataType, Value};
 use super::zone::{self, Dependence, Literals};
 use crate::btree::{BTree, Iter, Root, Source, prefix_end};
 use crate::cache::lock;
-use crate::error::{Error, Result, sql_err};
+use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::page::PageId;
 use crate::pager::{PageRead, PageWrite};
 
@@ -59,14 +63,15 @@ const TABLE_PREFIX: &[u8] = b"\x02public\0";
 const SEQUENCE_PREFIX: &[u8] = b"\x03public\0";
 const INDEX_PREFIX: &[u8] = b"\x04public\0";
 const VIEW_PREFIX: &[u8] = b"\x06public\0";
+const COLLATION_PREFIX: &[u8] = b"\x07public\0";
 const VIEW_VERSION: u8 = 1;
 /// Flagi widoku: `WITH LOCAL CHECK OPTION` albo `WITH CASCADED CHECK OPTION`.
 const CHECK_LOCAL: u8 = 1;
 const CHECK_CASCADED: u8 = 2;
 /// Widok zmaterializowany: dane leżą w tabeli o tej samej nazwie, tu są tekst i zależności.
 const MATERIALIZED: u8 = 4;
-/// Wersja 5 (format 18): na końcu bajt rodzaju – 0 tabela, 1 widok zmaterializowany bez danych, 2 z danymi.
-const TABLE_VERSION: u8 = 5;
+/// Wersja 6 (format 23): na końcu opcjonalne sortowania części indeksów (`[liczba][ix][część][nazwa]`).
+const TABLE_VERSION: u8 = 6;
 /// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
 const PARTIAL: u8 = 4;
 /// Indeks GIN (format 14): za częściami bajt klasy operatorów ([`Ops::code`]).
@@ -86,6 +91,7 @@ const HAS_DEFAULT: u8 = 2;
 const ALWAYS: u8 = 4;
 const BY_DEFAULT: u8 = 8;
 const HAS_SEQUENCE: u8 = 16;
+const HAS_COLLATION: u8 = 32;
 
 #[derive(Debug, Clone)]
 pub struct Column {
@@ -97,6 +103,24 @@ pub struct Column {
     pub identity: Option<Identity>,
     /// Sekwencja należąca do kolumny (IDENTITY, SERIAL); znika razem z tabelą.
     pub sequence: Option<String>,
+    /// Nazwa reguły sortowania (gdy inna niż `"default"`).
+    pub collation_name: Option<String>,
+    pub collation: Collation,
+}
+
+impl Column {
+    pub fn plain(name: String, ty: DataType) -> Column {
+        Column {
+            name,
+            ty,
+            not_null: false,
+            default: None,
+            identity: None,
+            sequence: None,
+            collation_name: None,
+            collation: Collation::default(),
+        }
+    }
 }
 
 /// Kierunek i kolejność NULL-i części klucza indeksu (jak w PostgreSQL: ASC domyślnie NULLS LAST,
@@ -147,6 +171,10 @@ pub struct Index {
     /// Krótki zapis klucza (format 22). Opisuje drzewo, które już jest w pliku: zmienić go wolno tylko razem z budową
     /// indeksu od nowa. Nowe indeksy B+drzewa mają go zawsze, GIN i HNSW nigdy.
     pub compact: bool,
+    /// Jawne nazwy sortowań podane dla części klucza w `CREATE INDEX` (`None` = domyślne dla kolumny/wyrażenia).
+    pub collations: Vec<Option<String>>,
+    /// Skompilowane sortowanie każdej części klucza (zawsze tyle, co części).
+    pub part_collations: Vec<Collation>,
 }
 
 impl Index {
@@ -180,13 +208,14 @@ pub struct IndexExpr {
     pub expr: Expr,
     pub bound: BoundExpr,
     pub ty: DataType,
+    pub derivation: Derivation,
     /// Wynik zależy od strefy sesji: indeks jest zawsze liczony w UTC, więc sesja w innej strefie go nie używa.
     pub zone: Dependence,
 }
 
 impl IndexExpr {
     pub fn new(text: String, expr: Expr) -> Box<IndexExpr> {
-        Box::new(IndexExpr { text, expr, bound: BoundExpr::Const(super::types::Value::Null), ty: DataType::Boolean, zone: Dependence::None })
+        Box::new(IndexExpr { text, expr, bound: BoundExpr::Const(super::types::Value::Null), ty: DataType::Boolean, derivation: Derivation::None, zone: Dependence::None })
     }
 
     /// Czy w strefie tej sesji wyrażenie ma wartość zapisaną w indeksie?
@@ -203,8 +232,24 @@ impl IndexExpr {
 
 impl Index {
     pub fn new(name: String, unique: bool, constraint: bool, parts: Vec<Part>, predicate: Option<Box<IndexExpr>>) -> Index {
-        let options = vec![KeyOpt::ASC; parts.len()];
-        let mut ix = Index { name, root: 0, unique, constraint, parts, options, include: Vec::new(), predicate, columns: Vec::new(), gin: None, hnsw: None, compact: true };
+        let n = parts.len();
+        let options = vec![KeyOpt::ASC; n];
+        let mut ix = Index {
+            name,
+            root: 0,
+            unique,
+            constraint,
+            parts,
+            options,
+            include: Vec::new(),
+            predicate,
+            columns: Vec::new(),
+            gin: None,
+            hnsw: None,
+            compact: true,
+            collations: vec![None; n],
+            part_collations: vec![Collation::default(); n],
+        };
         ix.refresh();
         ix
     }
@@ -215,9 +260,20 @@ impl Index {
         self
     }
 
+    /// Sortowania części (`None` = z kolumny albo wyrażenia).
+    pub fn with_collations(mut self, collations: Vec<Option<String>>) -> Index {
+        self.collations = collations;
+        self
+    }
+
     /// Opcje i-tej części klucza.
     pub fn opt(&self, i: usize) -> KeyOpt {
         self.options.get(i).copied().unwrap_or(KeyOpt::ASC)
+    }
+
+    /// Sortowanie i-tej części klucza.
+    pub fn part_collation(&self, i: usize) -> &Collation {
+        self.part_collations.get(i).unwrap_or(Collation::DEFAULT)
     }
 
     /// Indeks z samych kolumn.
@@ -298,25 +354,62 @@ impl Index {
     }
 
     /// Wyrażenia indeksu (części i warunek).
+    pub fn exprs(&self) -> impl Iterator<Item = &IndexExpr> {
+        let parts = self.parts.iter().filter_map(|p| if let Part::Expr(e) = p { Some(&**e) } else { None });
+        parts.chain(self.predicate.as_deref())
+    }
+
+    /// To samo do zmiany.
     pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut IndexExpr> {
         let parts = self.parts.iter_mut().filter_map(|p| if let Part::Expr(e) = p { Some(&mut **e) } else { None });
         parts.chain(self.predicate.as_deref_mut())
     }
 }
 
+/// Dostęp do zdefiniowanych sortowań bezpośrednio z drzewa katalogu.
+pub struct CatalogCollations<'a>(RefCell<&'a mut (dyn PageRead + 'a)>);
+
+impl<'a> CatalogCollations<'a> {
+    pub fn new(pager: &'a mut (dyn PageRead + 'a)) -> Self {
+        CatalogCollations(RefCell::new(pager))
+    }
+}
+
+impl Lookup for CatalogCollations<'_> {
+    fn sequence(&self, _: &str) -> Result<super::expr::SequenceRef> {
+        Err(sql_err("XX000", "unexpected sequence lookup"))
+    }
+    fn table(&self, name: &Name) -> Result<Arc<Table>> {
+        Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
+    }
+    fn system(&self, name: &Name) -> Result<(Table, Vec<Vec<Value>>)> {
+        Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
+    }
+    fn collation(&self, name: &Name) -> Result<NamedCollation> {
+        resolve_collation(&mut *self.0.borrow_mut(), &name.text)?
+            .ok_or_else(|| super::collation::unknown(name))
+    }
+}
+
 /// Wiąże wyrażenie indeksu z kolumnami tabeli i sprawdza, czy wolno go użyć (jak w PostgreSQL:
 /// tylko funkcje niezmienne, bez podzapytań). `predicate` = warunek WHERE, `stored` = wyrażenie z katalogu: pliki sprzed 0.6.0
 /// mogą mieć indeks zależny od strefy sesji (np. `ts::date`), wtedy nie ma błędu, tylko [`Dependence::Session`].
-pub fn bind_index_expr(t: &Table, e: &Expr, predicate: bool, stored: bool) -> Result<(BoundExpr, DataType, Dependence)> {
+pub fn bind_index_expr(
+    t: &Table,
+    e: &Expr,
+    predicate: bool,
+    stored: bool,
+    lookup: Option<&dyn Lookup>,
+) -> Result<(BoundExpr, DataType, Derivation, Dependence)> {
     let _literals = zone::literals(if stored { Literals::Utc } else { Literals::Stored });
     let scope = [ScopeTable { visible: &t.name, table: t, offset: 0 }];
     let now = std::cell::OnceCell::new();
-    let b = Binder { tables: &scope, ..Binder::plain(&[], &now, None) };
+    let b = Binder { tables: &scope, ..Binder::plain(&[], &now, lookup) };
     let (bound, zone) = zone::watch(|| match predicate {
-        true => Ok((b.boolean(e, "WHERE")?, DataType::Boolean)),
-        false => b.output(e),
+        true => Ok((b.boolean(e, "WHERE")?, DataType::Boolean, Derivation::None)),
+        false => b.output_with_derivation(e),
     });
-    let (bound, ty) = bound?;
+    let (bound, ty, deriv) = bound?;
     let what = if predicate { "predicate" } else { "expression" };
     if bound.has_subquery() {
         return Err(sql_err("0A000", format!("cannot use subquery in index {what}")));
@@ -325,7 +418,7 @@ pub fn bind_index_expr(t: &Table, e: &Expr, predicate: bool, stored: bool) -> Re
         return Err(sql_err("42P17", format!("functions in index {what} must be marked IMMUTABLE")));
     }
     // typ części (np. `json` bez kolejności) sprawdza `ddl::create_index`, zależnie od rodzaju indeksu
-    Ok((bound, ty, zone))
+    Ok((bound, ty, deriv, zone))
 }
 
 #[derive(Debug, Clone)]
@@ -368,21 +461,49 @@ pub struct Table {
 
 impl Table {
     /// Wiąże wyrażenia indeksów z (być może zmienionymi) kolumnami tabeli.
-    pub fn bind_indexes(&mut self) -> Result<()> {
+    pub fn bind_indexes(&mut self, lookup: Option<&dyn Lookup>) -> Result<()> {
         let mut bound = Vec::new();
         for ix in &self.indexes {
             for p in &ix.parts {
                 if let Part::Expr(e) = p {
-                    bound.push(bind_index_expr(self, &e.expr, false, true)?);
+                    bound.push(bind_index_expr(self, &e.expr, false, true, lookup)?);
                 }
             }
             if let Some(p) = &ix.predicate {
-                bound.push(bind_index_expr(self, &p.expr, true, true)?);
+                bound.push(bind_index_expr(self, &p.expr, true, true, lookup)?);
             }
         }
         let mut bound = bound.into_iter();
         for e in self.indexes.iter_mut().flat_map(Index::exprs_mut) {
-            (e.bound, e.ty, e.zone) = bound.next().expect("one per expression");
+            (e.bound, e.ty, e.derivation, e.zone) = bound.next().expect("one per expression");
+        }
+        let resolve_name = |name: &str| -> Result<Collation> {
+            match lookup {
+                Some(l) => Ok(l.collation(&Name { text: name.to_string(), pos: 0 })?.collation),
+                None => collation::builtin(name)?
+                    .map(|c| c.collation)
+                    .ok_or_else(|| Error::Corruption(format!("unknown collation \"{name}\" in catalog"))),
+            }
+        };
+        for i in 0..self.indexes.len() {
+            let mut colls = Vec::with_capacity(self.indexes[i].parts.len());
+            for j in 0..self.indexes[i].parts.len() {
+                let explicit = self.indexes[i].collations.get(j).and_then(Option::as_deref);
+                let ty = self.indexes[i].part_type(self, j);
+                let coll = if let Some(name) = explicit {
+                    if !ty.is_collatable() {
+                        return Err(sql_err("42804", format!("collations are not supported by type {}", ty.base_name())));
+                    }
+                    resolve_name(name)?
+                } else {
+                    match &self.indexes[i].parts[j] {
+                        Part::Column(c) => self.columns[*c].collation.clone(),
+                        Part::Expr(e) => e.derivation.resolve("index expression")?,
+                    }
+                };
+                colls.push(coll);
+            }
+            self.indexes[i].part_collations = colls;
         }
         // klasa operatorów GIN musi pasować do typu części (po ALTER ... TYPE już nie musi – jak w PostgreSQL błąd 42804;
         // przy wczytaniu z pliku nie powinno się zdarzyć)
@@ -430,8 +551,11 @@ impl Table {
     }
 
     /// Ustala układ wiersza na nowo – po każdej zmianie kolumn lub klucza głównego.
+    /// Kolumny klucza głównego z sortowaniem ICU nie są bezstratne (np. 'A' = 'a'), więc pełny tekst trzymamy w wierszu.
     pub fn layout(&mut self) {
-        let in_key = |c: &usize| self.primary_key.contains(c) && key_is_lossless(self.columns[*c].ty);
+        let in_key = |c: &usize| {
+            self.primary_key.contains(c) && key_is_lossless(self.columns[*c].ty) && self.columns[*c].collation.is_default()
+        };
         self.stored = (0..self.columns.len()).filter(|c| !in_key(c)).collect();
     }
 
@@ -442,7 +566,12 @@ impl Table {
         if !columns.is_empty() && same(&self.primary_key) {
             return Some((self.tree(), None, &self.primary_key));
         }
-        let ix = self.indexes.iter().find(|ix| ix.unique && !ix.columns.is_empty() && same(&ix.columns))?;
+        let ix = self.indexes.iter().find(|ix| {
+            ix.unique
+                && !ix.columns.is_empty()
+                && same(&ix.columns)
+                && ix.columns.iter().enumerate().all(|(i, &c)| ix.part_collation(i) == &self.columns[c].collation)
+        })?;
         Some((Root::Fixed(ix.root), Some(ix), &ix.columns))
     }
 
@@ -534,6 +663,7 @@ fn encode_table(t: &Table) -> Vec<u8> {
             (c.identity == Some(Identity::Always), ALWAYS),
             (c.identity == Some(Identity::ByDefault), BY_DEFAULT),
             (c.sequence.is_some(), HAS_SEQUENCE),
+            (c.collation_name.is_some(), HAS_COLLATION),
         ] {
             flags |= if set { bit } else { 0 };
         }
@@ -543,6 +673,9 @@ fn encode_table(t: &Table) -> Vec<u8> {
         }
         if let Some(s) = &c.sequence {
             put_str(&mut out, s);
+        }
+        if let Some(col) = &c.collation_name {
+            put_str(&mut out, col);
         }
     }
     put_str(&mut out, &t.pk_name);
@@ -603,6 +736,23 @@ fn encode_table(t: &Table) -> Vec<u8> {
         Some(false) => 1,
         Some(true) => 2,
     });
+    let explicit_colls: Vec<(usize, usize, &str)> = t
+        .indexes
+        .iter()
+        .enumerate()
+        .flat_map(|(i, ix)| {
+            ix.collations
+                .iter()
+                .enumerate()
+                .filter_map(move |(j, c)| c.as_deref().map(|n| (i, j, n)))
+        })
+        .collect();
+    put_varint(&mut out, explicit_colls.len() as u64);
+    for (i, j, n) in explicit_colls {
+        put_varint(&mut out, i as u64);
+        put_varint(&mut out, j as u64);
+        put_str(&mut out, n);
+    }
     out
 }
 
@@ -668,7 +818,12 @@ fn read_type(r: &mut Reader) -> Option<DataType> {
     })
 }
 
+#[cfg(test)]
 pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
+    decode_table_in(name, data, None)
+}
+
+fn decode_table_in(name: &str, data: &[u8], lookup: Option<&dyn Lookup>) -> Result<Table> {
     let corrupt = || Error::Corruption(format!("malformed catalog entry of table \"{name}\""));
     let mut r = Reader(data);
     let version = r.u8()?;
@@ -694,7 +849,17 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
             _ => Some(Identity::ByDefault),
         };
         let sequence = if flags & HAS_SEQUENCE != 0 { Some(r.string()?) } else { None };
-        columns.push(Column { name, ty, not_null: flags & NOT_NULL != 0, default, identity, sequence });
+        let (collation_name, collation) = if flags & HAS_COLLATION != 0 {
+            let cname = r.string()?;
+            let c = match lookup {
+                Some(l) => l.collation(&Name { text: cname.clone(), pos: 0 }).map_err(|_| corrupt())?.collation,
+                None => collation::builtin(&cname).map_err(|_| corrupt())?.ok_or_else(corrupt)?.collation,
+            };
+            (Some(cname), c)
+        } else {
+            (None, Collation::default())
+        };
+        columns.push(Column { name, ty, not_null: flags & NOT_NULL != 0, default, identity, sequence, collation_name, collation });
     }
     let pk_name = r.string()?;
     let column_list = |r: &mut Reader| {
@@ -804,17 +969,28 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
             _ => return Err(corrupt()),
         },
     };
+    if version >= 6 {
+        for _ in 0..r.len()? {
+            let i = r.len()?;
+            let j = r.len()?;
+            let cname = r.string()?;
+            let Some(ix) = indexes.get_mut(i) else { return Err(corrupt()) };
+            let Some(slot) = ix.collations.get_mut(j) else { return Err(corrupt()) };
+            *slot = Some(cname);
+        }
+    }
     r.finish()?;
     let mut t = Table::new(id, root, name.to_string(), columns, primary_key, pk_name, indexes, checks);
     t.foreign = foreign;
     t.materialized = materialized;
-    t.bind_indexes().map_err(|_| corrupt())?;
+    t.bind_indexes(lookup).map_err(|_| corrupt())?;
     Ok(t)
 }
 
-pub fn load<P: PageRead>(pager: P, name: &str) -> Result<Option<Table>> {
-    let data = BTree::new(pager, Root::Catalog).get(&named(TABLE_PREFIX, name))?;
-    data.map(|d| decode_table(name, &d)).transpose()
+pub fn load<P: PageRead>(mut pager: P, name: &str) -> Result<Option<Table>> {
+    let data = BTree::new(&mut pager, Root::Catalog).get(&named(TABLE_PREFIX, name))?;
+    let lookup = CatalogCollations::new(&mut pager);
+    data.map(|d| decode_table_in(name, &d, Some(&lookup))).transpose()
 }
 
 /// Nazwa z klucza wpisu katalogu. W uszkodzonym drzewie klucz może nie mieć nawet prefiksu.
@@ -826,14 +1002,16 @@ fn entry_name<'a>(key: &'a [u8], prefix: &[u8]) -> Result<&'a str> {
 
 /// Wszystkie tabele, w kolejności nazw.
 pub fn load_all(pager: &mut dyn PageRead) -> Result<Vec<Table>> {
-    let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(TABLE_PREFIX), Bound::Unbounded);
+    let mut it = Iter::new(Source::Borrowed(&mut *pager), Root::Catalog, Bound::Included(TABLE_PREFIX), Bound::Unbounded);
     it.set_end(prefix_end(TABLE_PREFIX));
-    it.map(|entry| {
-        let (k, v) = entry?;
-        let name = entry_name(&k, TABLE_PREFIX)?;
-        decode_table(name, &v)
-    })
-    .collect()
+    let raw: Vec<(String, Vec<u8>)> = it
+        .map(|entry| {
+            let (k, v) = entry?;
+            Ok((entry_name(&k, TABLE_PREFIX)?.to_string(), v))
+        })
+        .collect::<Result<_>>()?;
+    let lookup = CatalogCollations::new(pager);
+    raw.into_iter().map(|(name, v)| decode_table_in(&name, &v, Some(&lookup))).collect()
 }
 
 /// Czy nazwa jest zajęta? Tabele, widoki, sekwencje i indeksy dzielą jedną przestrzeń nazw.
@@ -1269,6 +1447,43 @@ pub fn drop_view<P: PageWrite>(pager: &mut P, name: &str) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- sortowania (COLLATE)
+
+pub fn load_collation<P: PageRead>(pager: P, name: &str) -> Result<Option<CollationDef>> {
+    let data = BTree::new(pager, Root::Catalog).get(&named(COLLATION_PREFIX, name))?;
+    data.map(|d| CollationDef::decode(name, &d)).transpose()
+}
+
+pub fn load_all_collations(pager: &mut dyn PageRead) -> Result<Vec<CollationDef>> {
+    let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(COLLATION_PREFIX), Bound::Unbounded);
+    it.set_end(prefix_end(COLLATION_PREFIX));
+    it.map(|entry| {
+        let (k, v) = entry?;
+        let name = entry_name(&k, COLLATION_PREFIX)?;
+        CollationDef::decode(name, &v)
+    })
+    .collect()
+}
+
+pub fn save_collation<P: PageWrite>(pager: &mut P, c: &CollationDef) -> Result<()> {
+    BTree::new(&mut *pager, Root::Catalog).insert(&named(COLLATION_PREFIX, &c.name), &c.encode())?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+pub fn drop_collation<P: PageWrite>(pager: &mut P, name: &str) -> Result<()> {
+    BTree::new(&mut *pager, Root::Catalog).delete(&named(COLLATION_PREFIX, name))?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+pub fn resolve_collation<P: PageRead>(pager: P, name: &str) -> Result<Option<NamedCollation>> {
+    if let Some(b) = collation::builtin(name)? {
+        return Ok(Some(b));
+    }
+    load_collation(pager, name)?.map(|d| d.compile()).transpose()
+}
+
 /// Opisy obiektów w pamięci, ważne dla jednej wersji schematu (numer w nagłówku pliku).
 /// Dzięki temu zapytanie nie czyta katalogu z drzewa za każdym razem.
 #[derive(Default)]
@@ -1286,6 +1501,7 @@ struct Known {
     sequences: HashMap<String, Arc<Sequence>>,
     /// Widoki; `None` = nie ma takiego (żeby nie szukać go w katalogu przy każdym zapytaniu o tabelę).
     views: HashMap<String, Option<Arc<View>>>,
+    collations: HashMap<String, Option<NamedCollation>>,
     /// Tabela → tabele, które mają do niej klucz obcy. `None` = jeszcze nie policzone.
     referrers: Option<HashMap<String, Arc<[Arc<Table>]>>>,
 }
@@ -1355,6 +1571,22 @@ impl Objects {
             self.remember(version, |k| k.referrers = Some(map));
         }
         Ok(found)
+    }
+
+    /// Sortowanie o tej nazwie (wbudowane albo z katalogu `[7]`).
+    pub fn collation<P: PageRead>(&self, p: &mut P, private: bool, name: &str) -> Result<Option<NamedCollation>> {
+        if let Some(b) = collation::builtin(name)? {
+            return Ok(Some(b));
+        }
+        let version = p.header().schema_version;
+        if !private && let Some(c) = self.known(version, |k| k.collations.get(name).cloned()) {
+            return Ok(c);
+        }
+        let coll = load_collation(p, name)?.map(|d| d.compile()).transpose()?;
+        if !private {
+            self.remember(version, |k| drop(k.collations.insert(name.into(), coll.clone())));
+        }
+        Ok(coll)
     }
 
     /// Sekwencja ze wspólnym stanem. Wołać tylko w transakcji pisarza.

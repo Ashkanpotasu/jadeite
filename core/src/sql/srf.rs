@@ -7,6 +7,7 @@
 //! każdego lewego wiersza. Wiersze powstają po jednym (`generate_series(1, 1e12) LIMIT 5` jest tanie).
 
 use super::ast::{Expr, FuncRef};
+use super::collation::Derivation;
 use super::exec::ColumnInfo;
 use super::interval::{self, Interval, IntervalFields};
 use super::expr::{Binder, Bound, Subqueries, Ty, Typed, coerce, eval, output};
@@ -80,11 +81,13 @@ impl FuncScan {
 }
 
 /// Opis funkcji z FROM: plan i kolumny wyniku (bez aliasów).
-pub fn bind(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>)> {
+pub fn bind(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Derivation>)> {
     let name = f.name.text.as_str();
     if !is_srf(name) {
         return scalar(b, f);
     }
+    // sortowania kolumn wyniku; puste = domyślne
+    let mut derivs = Vec::new();
     let (func, args, columns) = match name {
         "generate_series" => {
             let (args, ty) = series(b, name, &f.args)?;
@@ -95,7 +98,8 @@ pub fn bind(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>)> {
             (Func::Subscripts, args, vec![column(name, DataType::Integer)])
         }
         "unnest" => {
-            let (args, types) = unnest(b, &f.args)?;
+            let (args, types, d) = unnest(b, &f.args)?;
+            derivs = d;
             (Func::Unnest, args, types.into_iter().map(|t| column("unnest", t)).collect())
         }
         "regexp_matches" | "regexp_split_to_table" => {
@@ -129,7 +133,7 @@ pub fn bind(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>)> {
             let bound = bind_all(b, &f.args)?;
             let wrong = || missing(name, &bound);
             let [arg] = <[Typed; 1]>::try_from(bound.clone()).map_err(|_| wrong())?;
-            let (e, t) = coerce(arg, doc)?;
+            let (e, t, _) = coerce(arg, doc)?;
             if t != Ty::Is(doc) {
                 return Err(wrong());
             }
@@ -137,19 +141,19 @@ pub fn bind(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>)> {
         }
     };
     let scan = FuncScan { func, name: name.into(), args, ordinality: f.ordinality, lateral: false };
-    Ok((scan, columns))
+    Ok((scan, columns, derivs))
 }
 
 /// Funkcja skalarna w FROM daje jeden wiersz z jedną kolumną nazwaną jak funkcja (jak w PostgreSQL).
-fn scalar(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>)> {
+fn scalar(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Derivation>)> {
     let name = f.name.text.as_str();
     if super::expr::is_aggregate(name) {
         return Err(sql_err_at("42803", "aggregate functions are not allowed in functions in FROM", f.name.pos));
     }
     let call = Expr::Call { name: name.into(), args: f.args.clone(), star: false, distinct: false, variadic: false, agg: None, pos: f.name.pos };
-    let (e, ty) = b.output(&call)?;
+    let (e, ty, d) = b.output_with_derivation(&call)?;
     let scan = FuncScan { func: Func::Scalar, name: name.into(), args: vec![e], ordinality: f.ordinality, lateral: false };
-    Ok((scan, vec![column(name, ty)]))
+    Ok((scan, vec![column(name, ty)], vec![d]))
 }
 
 fn column(name: &str, data_type: DataType) -> ColumnInfo {
@@ -235,23 +239,24 @@ fn series_in_zone(name: &str, bound: Vec<Typed>) -> Result<(Vec<Bound>, DataType
 }
 
 /// `unnest(tablica, ...)`: argumenty (tablice) i typy ich elementów.
-fn unnest(b: &Binder, args: &[Expr]) -> Result<(Vec<Bound>, Vec<DataType>)> {
+fn unnest(b: &Binder, args: &[Expr]) -> Result<(Vec<Bound>, Vec<DataType>, Vec<Derivation>)> {
     if args.is_empty() {
         return Err(no_match("function unnest() does not exist"));
     }
     let bound = bind_all(b, args)?;
-    let (mut out, mut types) = (Vec::with_capacity(args.len()), Vec::with_capacity(args.len()));
-    for (e, ty) in bound.iter().cloned() {
+    let (mut out, mut types, mut derivs) = (Vec::with_capacity(args.len()), Vec::with_capacity(args.len()), Vec::with_capacity(args.len()));
+    for (e, ty, d) in bound.iter().cloned() {
         match ty {
             Ty::Is(t) if let Some(elem) = t.element() => {
                 out.push(e);
                 types.push(elem);
+                derivs.push(d);
             }
             Ty::Unknown if args.len() == 1 => return Err(sql_err("42725", "function unnest(unknown) is not unique")),
             _ => return Err(missing("unnest", &bound)),
         }
     }
-    Ok((out, types))
+    Ok((out, types, derivs))
 }
 
 /// `generate_subscripts(tablica, wymiar [, reverse])`.
@@ -266,14 +271,14 @@ fn subscripts(b: &Binder, args: &[Expr]) -> Result<Vec<Bound>> {
         _ => return Err(missing("generate_subscripts", &bound)),
     };
     let dim = match coerce(bound[1].clone(), DataType::Integer)? {
-        (e, Ty::Is(DataType::Integer)) => e,
-        (e, Ty::Is(DataType::SmallInt)) => Bound::Cast { expr: Box::new(e), to: DataType::Integer, explicit: false },
+        (e, Ty::Is(DataType::Integer), _) => e,
+        (e, Ty::Is(DataType::SmallInt), _) => Bound::Cast { expr: Box::new(e), to: DataType::Integer, explicit: false },
         _ => return Err(missing("generate_subscripts", &bound)),
     };
     let mut out = vec![arr, dim];
     if let Some(rev) = bound.get(2) {
         match coerce(rev.clone(), DataType::Boolean)? {
-            (e, Ty::Is(DataType::Boolean)) => out.push(e),
+            (e, Ty::Is(DataType::Boolean), _) => out.push(e),
             _ => return Err(missing("generate_subscripts", &bound)),
         }
     }

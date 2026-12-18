@@ -8,10 +8,11 @@ use std::sync::Arc;
 
 use super::ast::{Action, BinOp};
 use super::catalog::{self, ForeignKey, Table};
-use super::codec::{index_target, push_key, push_part};
+use super::codec::{index_target, push_key_collated, push_part};
+use super::collation::Collation;
 use super::access::equality_access;
 use super::exec::{Env, default_expr, delete_rows, key_text, matching_up_to, set_detail, update_rows};
-use super::run::group_key;
+use super::run::{group_key, group_key_with};
 use super::expr::{Binder, Bound, Session, eval};
 use super::types::{Value, cast};
 use crate::btree::BTree;
@@ -62,7 +63,7 @@ fn parent_row<P: PageRead>(p: P, parent: &Table, f: &ForeignKey, key: &[Value]) 
     for (i, (v, _)) in order.iter().filter_map(|c| key.iter().zip(&target).find(|(_, t)| *t == c)).enumerate() {
         match index {
             Some(ix) => push_part(&mut k, v, ix, i),
-            None => push_key(&mut k, v),
+            None => push_key_collated(&mut k, v, &parent.columns[order[i]].collation),
         }
     }
     let Some(value) = BTree::new(p, root).get(&k)? else { return Ok(None) };
@@ -72,19 +73,26 @@ fn parent_row<P: PageRead>(p: P, parent: &Table, f: &ForeignKey, key: &[Value]) 
     }))
 }
 
+/// Sortowania kolumn wskazujących. Gdy któreś jest niedeterministyczne, obie strony klucza obcego mają to samo (`ddl`);
+/// deterministyczne dają tę samą równość, więc zawsze wystarczy sortowanie tej strony.
+fn collations(t: &Table, columns: &[usize]) -> Vec<Collation> {
+    columns.iter().map(|&c| t.columns[c].collation.clone()).collect()
+}
+
 /// Wiersze tabeli, których kolumny mają jedną z podanych wartości (najwyżej `limit`).
 fn find_rows(w: &mut WriteView, t: &Arc<Table>, columns: &[usize], keys: &[&Vec<Value>], limit: usize) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
+    let collations = collations(t, columns);
     let filter = |key: &[Value]| {
         let eq = |(c, v): (&usize, &Value)| {
-            Bound::Compare(BinOp::Eq, Box::new(Bound::Column(*c)), Box::new(Bound::Const(v.clone())))
+            Bound::Compare(BinOp::Eq, t.columns[*c].collation.clone(), Box::new(Bound::Column(*c)), Box::new(Bound::Const(v.clone())))
         };
         Bound::And(columns.iter().zip(key).map(eq).collect())
     };
-    let wanted: HashMap<Vec<u8>, &Vec<Value>> = keys.iter().map(|k| (group_key(k), *k)).collect();
+    let wanted: HashMap<Vec<u8>, &Vec<Value>> = keys.iter().map(|k| (group_key_with(k, &collations), *k)).collect();
     let Some(first) = keys.first() else { return Ok(Vec::new()) };
     if equality_access(t, &filter(first), None)?.is_none() {
         // brak indeksu: jeden przebieg po tabeli dla wszystkich kluczy naraz
-        let hit = |row: &[Value]| key_of(row, columns).is_some_and(|k| wanted.contains_key(&group_key(&k)));
+        let hit = |row: &[Value]| key_of(row, columns).is_some_and(|k| wanted.contains_key(&group_key_with(&k, &collations)));
         return matching_up_to(w, t, None, &hit, limit);
     }
     let mut out = Vec::new();
@@ -224,11 +232,12 @@ impl Effects {
             defaults = defaults.iter().map(|e| Ok(Bound::Const(eval(e, &[], None)?.into_owned()))).collect::<Result<_>>()?;
             used.iter().try_for_each(|s| catalog::save_sequence(w, s))?;
         }
-        let new_keys: HashMap<Vec<u8>, &Option<Vec<Value>>> = c.keys.iter().map(|k| (group_key(&k.0), &k.1)).collect();
+        let collations = collations(&c.child, &f.columns);
+        let new_keys: HashMap<Vec<u8>, &Option<Vec<Value>>> = c.keys.iter().map(|k| (group_key_with(&k.0, &collations), &k.1)).collect();
         let mut changes = Vec::with_capacity(rows.len());
         for (key, old) in rows {
             let mut new = old.clone();
-            let target = key_of(&old, &f.columns).and_then(|k| new_keys.get(&group_key(&k)).copied());
+            let target = key_of(&old, &f.columns).and_then(|k| new_keys.get(&group_key_with(&k, &collations)).copied());
             for (i, &col) in f.columns.iter().enumerate() {
                 new[col] = match (action, target) {
                     (Action::Cascade, Some(Some(v))) => cast(v[i].clone(), c.child.columns[col].ty, false)?,

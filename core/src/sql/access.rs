@@ -7,7 +7,8 @@ use std::ops::Bound as Range;
 use super::arrayfn::ArrayFn;
 use super::ast::BinOp;
 use super::catalog::{Index, KeyOpt, Part, Table};
-use super::codec::{VALUES, index_target, push_key, push_part};
+use super::codec::{VALUES, index_target, push_key_collated, push_part};
+use super::collation::Collation;
 use super::expr::{Bound, Subqueries, eval};
 use super::gin::{self, Ops, Plan};
 use super::hnsw;
@@ -70,6 +71,12 @@ fn key_value(e: &Bound, ty: DataType, cx: Subqueries) -> Result<Option<Value>> {
     })
 }
 
+/// Czy warunek z sortowaniem `used` można sprawdzić na kluczach ułożonych według `key`? Kolejność zależy od sortowania,
+/// ale równość w każdym deterministycznym znaczy to samo (te same bajty), więc tam mogą się różnić.
+fn fits(op: BinOp, used: &Collation, key: &Collation) -> bool {
+    used == key || (op == BinOp::Eq && used.is_deterministic() && key.is_deterministic())
+}
+
 /// Co warunek mówi o jednej kolumnie. Z kilku granic w tę samą stronę bierzemy pierwszą;
 /// resztę załatwi filtr.
 #[derive(Default)]
@@ -82,13 +89,13 @@ struct Limits {
 
 impl Limits {
     /// Granice dla wyrażenia rozpoznawanego przez `is_col` (kolumna albo wyrażenie indeksu).
-    /// `None` = warunek nigdy nie jest prawdą (porównanie z NULL).
-    fn of(parts: &[&Bound], is_col: &dyn Fn(&Bound) -> bool, ty: DataType, cx: Subqueries) -> Result<Option<Limits>> {
+    /// `None` = warunek nigdy nie jest prawdą (porównanie z NULL). `coll` = sortowanie, w którym leżą klucze.
+    fn of(parts: &[&Bound], is_col: &dyn Fn(&Bound) -> bool, ty: DataType, coll: &Collation, cx: Subqueries) -> Result<Option<Limits>> {
         let mut out = Limits::default();
         for p in parts {
             let bounds = match p {
-                Bound::Compare(op, l, r) if is_col(l) => [Some((*op, &**r)), None],
-                Bound::Compare(op, l, r) if is_col(r) => {
+                Bound::Compare(op, c, l, r) if is_col(l) && fits(*op, c, coll) => [Some((*op, &**r)), None],
+                Bound::Compare(op, c, l, r) if is_col(r) && fits(*op, c, coll) => {
                     let flipped = match op {
                         BinOp::Lt => BinOp::Gt,
                         BinOp::Le => BinOp::Ge,
@@ -98,8 +105,8 @@ impl Limits {
                     };
                     [Some((flipped, &**l)), None]
                 }
-                Bound::Between { expr, low, high, not: false } if is_col(expr) => {
-                    [Some((BinOp::Ge, &**low)), Some((BinOp::Le, &**high))]
+                Bound::Between(b) if !b.not && is_col(&b.expr) && b.collation == *coll => {
+                    [Some((BinOp::Ge, &b.low)), Some((BinOp::Le, &b.high))]
                 }
                 _ => continue,
             };
@@ -171,13 +178,14 @@ fn candidates(table: &Table, parts: &[&Bound], ranges: bool, cx: Subqueries) -> 
         let mut limits = None;
         for (n, part) in ix.parts.iter().enumerate() {
             let ty = ix.part_type(table, n);
+            let coll = ix.part_collation(n);
             let is_col = |e: &Bound| is_part(part, e);
             let mut options: Option<Vec<Value>> = None;
             for p in parts {
                 let list = match p {
-                    Bound::Compare(BinOp::Eq, l, r) if is_col(l) => std::slice::from_ref(&**r),
-                    Bound::Compare(BinOp::Eq, l, r) if is_col(r) => std::slice::from_ref(&**l),
-                    Bound::In { expr, list, not: false } if is_col(expr) && fixed == 0 => list,
+                    Bound::Compare(BinOp::Eq, c, l, r) if is_col(l) && fits(BinOp::Eq, c, coll) => std::slice::from_ref(&**r),
+                    Bound::Compare(BinOp::Eq, c, l, r) if is_col(r) && fits(BinOp::Eq, c, coll) => std::slice::from_ref(&**l),
+                    Bound::In(i) if !i.not && is_col(&i.expr) && fixed == 0 && fits(BinOp::Eq, &i.collation, coll) => &i.list[..],
                     _ => continue,
                 };
                 let keys = list.iter().map(|e| key_value(e, ty, cx)).collect::<Result<Option<Vec<_>>>>()?;
@@ -189,7 +197,7 @@ fn candidates(table: &Table, parts: &[&Bound], ranges: bool, cx: Subqueries) -> 
             }
             let Some(options) = options else {
                 if ranges {
-                    match Limits::of(parts, &is_col, ty, cx)? {
+                    match Limits::of(parts, &is_col, ty, coll, cx)? {
                         None => prefixes.clear(),
                         Some(l) if l.lower.is_some() || l.upper.is_some() => limits = Some(l),
                         Some(_) => {}
@@ -315,7 +323,8 @@ fn gin_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<P
                 _ => None,
             }
         }
-        Bound::Array(c) if ops == Ops::Array => match c.f {
+        // termy to skróty bajtów elementów, więc sortowanie, w którym różne bajty bywają równe, nie może użyć indeksu
+        Bound::Array(c) if ops == Ops::Array && c.collation.is_deterministic() => match c.f {
             ArrayFn::Contains { flip } => {
                 // `left @> right` (flip = false) albo `left <@ right` (flip = true)
                 let (a, b) = (&c.args[0], &c.args[1]);
@@ -354,7 +363,7 @@ fn gin_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<P
             }
             _ => None,
         },
-        Bound::Compare(BinOp::Eq, l, r) if ops == Ops::Array => {
+        Bound::Compare(BinOp::Eq, c, l, r) if ops == Ops::Array && c.is_deterministic() => {
             let other = if is_part(part, l) {
                 Some(r.as_ref())
             } else if is_part(part, r) {
@@ -416,11 +425,13 @@ fn implies(q: &Bound, n: &Bound) -> bool {
     }
     match (q, n) {
         // równość i różność w odwrotnej kolejności
-        (Bound::Compare(a @ (BinOp::Eq | BinOp::Ne), l, r), Bound::Compare(b, nl, nr)) => a == b && l == nr && r == nl,
+        (Bound::Compare(a @ (BinOp::Eq | BinOp::Ne), c, l, r), Bound::Compare(b, nc, nl, nr)) => a == b && c == nc && l == nr && r == nl,
         // `x IS NOT NULL` wynika z każdego porównania x (porównanie z NULL nigdy nie jest prawdą)
         (_, Bound::IsNull { expr, not: true }) => match q {
-            Bound::Compare(_, l, r) => l == expr || r == expr,
-            Bound::In { expr: e, not: false, .. } | Bound::Between { expr: e, not: false, .. } | Bound::Like { expr: e, not: false, .. } => e == expr,
+            Bound::Compare(_, _, l, r) => l == expr || r == expr,
+            Bound::In(i) => !i.not && i.expr == **expr,
+            Bound::Between(b) => !b.not && b.expr == **expr,
+            Bound::Like(l) => !l.not && l.expr == **expr,
             Bound::IsBool { expr: e, not: false, .. } => e == expr,
             _ => false,
         },
@@ -601,20 +612,22 @@ fn direction(t: &Table, c: &Choice, order: &[SortKey]) -> Option<bool> {
         Access::Range(..) => (&[][..], &[][..], true),
     };
     let primary: Vec<Part> = t.primary_key.iter().map(|&c| Part::Column(c)).collect();
-    let mut key: Vec<(&Part, KeyOpt)> = parts.iter().enumerate().map(|(i, p)| (p, opts.get(i).copied().unwrap_or(KeyOpt::ASC))).collect();
-    key.extend(primary.iter().map(|p| (p, KeyOpt::ASC)));
+    let part_collation = |i: usize| if let Access::Index { index, .. } = &c.access { t.indexes[*index].part_collation(i) } else { unreachable!("only an index has parts") };
+    let mut key: Vec<(&Part, KeyOpt, &Collation)> =
+        parts.iter().enumerate().map(|(i, p)| (p, opts.get(i).copied().unwrap_or(KeyOpt::ASC), part_collation(i))).collect();
+    key.extend(primary.iter().zip(&t.primary_key).map(|(p, &c)| (p, KeyOpt::ASC, &t.columns[c].collation)));
     let fixed = if single { c.fixed } else { 0 };
     let mut at = fixed;
     let mut rev: Option<bool> = None;
     for o in order {
-        if key[..fixed].iter().any(|(p, _)| is_part(p, &o.expr)) {
-            continue; // w całym wyniku jedna wartość
+        if key[..fixed].iter().any(|(p, _, c)| is_part(p, &o.expr) && (c.is_deterministic() || **c == o.collation)) {
+            continue; // w całym wyniku jedna wartość (albo same wartości równe w tym sortowaniu)
         }
         if !t.primary_key.is_empty() && at == key.len() {
             break; // cały klucz główny: dalej nie ma już remisów
         }
-        let (p, opt) = key.get(at)?;
-        if !is_part(p, &o.expr) {
+        let (p, opt, coll) = key.get(at)?;
+        if !is_part(p, &o.expr) || **coll != o.collation {
             return None;
         }
         let r = *rev.get_or_insert(o.desc != opt.desc);
@@ -733,17 +746,17 @@ fn primary_by_columns(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result
     let choice = |access, fixed| Ok(Choice { access, fixed, reverse: false, sorted: false });
     let mut prefix = Vec::new();
     for (n, &col) in table.primary_key.iter().enumerate() {
-        let ty = table.columns[col].ty;
+        let (ty, coll) = (table.columns[col].ty, &table.columns[col].collation);
         if table.primary_key.len() == 1 {
             for p in parts {
-                let Bound::In { expr, list, not: false } = p else { continue };
-                if **expr != Bound::Column(col) {
+                let Bound::In(i) = p else { continue };
+                if i.not || i.expr != Bound::Column(col) || !fits(BinOp::Eq, &i.collation, coll) {
                     continue;
                 }
-                let Some(values) = list.iter().map(|e| key_value(e, ty, cx)).collect::<Result<Option<Vec<_>>>>()? else { continue };
+                let Some(values) = i.list.iter().map(|e| key_value(e, ty, cx)).collect::<Result<Option<Vec<_>>>>()? else { continue };
                 let key = |v: &Value| {
                     let mut k = Vec::new();
-                    push_key(&mut k, v);
+                    push_key_collated(&mut k, v, coll);
                     k
                 };
                 let mut keys: Vec<_> = values.iter().filter(|v| !v.is_null()).map(key).collect();
@@ -752,16 +765,16 @@ fn primary_by_columns(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result
                 return choice(Access::Points(keys), 0);
             }
         }
-        let Some(limits) = Limits::of(parts, &|e| matches!(e, Bound::Column(c) if *c == col), ty, cx)? else { return choice(Access::Points(Vec::new()), n) };
+        let Some(limits) = Limits::of(parts, &|e| matches!(e, Bound::Column(c) if *c == col), ty, coll, cx)? else { return choice(Access::Points(Vec::new()), n) };
         if let Some(v) = &limits.equal {
-            push_key(&mut prefix, v);
+            push_key_collated(&mut prefix, v, coll);
             continue;
         }
         // Pierwsza kolumna bez `=` może jeszcze zawęzić zakres; dalsze już nie.
         return choice(
             match limits.range(prefix.clone(), prefix_end(&prefix), |v| {
                 let mut k = prefix.clone();
-                push_key(&mut k, v);
+                push_key_collated(&mut k, v, coll);
                 k
             }) {
                 Some((start, end)) => Access::Range(Range::Included(start), end),

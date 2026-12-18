@@ -47,7 +47,7 @@ struct Col {
 /// Kolumny, w których równe wartości mają różny zapis: `min`/`max` i klucz grupy zależą wtedy od kolejności wierszy
 /// (w PostgreSQL też), więc zapytania pokazują je tylko pośrednio.
 fn inexact(c: &Col) -> bool {
-    matches!(c.name, "iv" | "n" | "r" | "d" | "j")
+    matches!(c.name, "iv" | "n" | "r" | "d" | "j" | "sc" | "ac")
 }
 
 const COLS: &[Col] = &[
@@ -129,6 +129,30 @@ const COLS: &[Col] = &[
         values: &["NULL", "'{}'", "'{1}'", "'{1,2}'", "'{2,3}'", "'{1,NULL}'", "'{NULL}'", "'{{1,2},{3,4}}'", "'[0:1]={1,2}'", "'{3,1}'"],
         consts: &["'{}'::int[]", "'{1}'::int[]", "'{1,2}'::int[]", "'{2,3}'::int[]", "'{1,NULL}'::int[]", "'{NULL}'::int[]", "'[0:1]={1,2}'::int[]", "NULL::int[]"],
     },
+    Col {
+        name: "sc",
+        ty: "TEXT COLLATE ci",
+        values: CASED,
+        consts: CASED_CONSTS,
+    },
+    Col {
+        name: "sp",
+        ty: "VARCHAR(20) COLLATE \"pl-x-icu\"",
+        values: CASED,
+        consts: CASED_CONSTS,
+    },
+    Col {
+        name: "ac",
+        ty: "TEXT[] COLLATE ci",
+        values: &["NULL", "'{}'", "'{a}'", "'{A}'", "'{a,B}'", "'{A,b}'", "'{NULL,a}'", "'{b}'"],
+        consts: &["'{}'::text[]", "'{a}'::text[]", "'{A}'::text[]", "'{A,B}'::text[]", "'{a}'::text[] COLLATE \"C\"", "NULL::text[]"],
+    },
+];
+
+/// Teksty równe dopiero po pominięciu wielkości liter albo akcentów.
+const CASED: &[&str] = &["NULL", "''", "'a'", "'A'", "'ab'", "'AB'", "'Ab '", "'b'", "'B'", "'ą'", "'Ą'", "'żółw'", "'ŻÓŁW'", "'zolw'", "'e\u{301}'", "'é'"];
+const CASED_CONSTS: &[&str] = &[
+    "''", "'a'", "'A'", "'aB'", "'b'", "'Ą'", "'Żółw'", "'É'", "'a'::char(3)", "NULL", "'A' COLLATE \"C\"", "'A' COLLATE ci", "'A' COLLATE ai", "'ab' COLLATE \"pl-x-icu\"",
 ];
 
 const INDEXES: &[&str] = &[
@@ -153,6 +177,14 @@ const INDEXES: &[&str] = &[
     "CREATE INDEX ON {T} (b) WHERE a > 0",
     "CREATE INDEX ON {T} (s) WHERE s IS NOT NULL",
     "CREATE INDEX ON {T} (n) WHERE u",
+    "CREATE INDEX ON {T} (sc)",
+    "CREATE INDEX ON {T} (sp)",
+    "CREATE INDEX ON {T} (ac)",
+    "CREATE INDEX ON {T} (s COLLATE ci)",
+    "CREATE INDEX ON {T} (sc COLLATE \"C\", a)",
+    "CREATE INDEX ON {T} (sp COLLATE ai DESC)",
+    "CREATE INDEX ON {T} (lower(sp))",
+    "CREATE INDEX ON {T} (a) WHERE sc = 'A'",
     "CREATE INDEX ON {T} USING gin (j)",
     "CREATE INDEX ON {T} USING gin (ar)",
 ];
@@ -169,6 +201,18 @@ fn atom(rng: &mut Rng, q: &str) -> String {
         };
         let e = e.replace("s)", &format!("{q}s)")).replace("j-", &format!("{q}j-")).replace("a::", &format!("{q}a::"));
         return format!("{e} {} {k}", rng.pick(&["=", "<", ">=", "<>"]));
+    }
+    if rng.below(8) == 0 {
+        let c = rng.pick(&["s", "sc", "sp", "c"]);
+        let coll = rng.pick(&["ci", "ai", "\"C\"", "\"pl-x-icu\""]);
+        let k = |rng: &mut Rng| rng.pick(&["'a'", "'A'", "'AB'", "'b'", "'Ż'", "''", "'zółw'"]);
+        return match rng.below(6) {
+            0 => format!("{q}{c} COLLATE {coll} IN ({}, {})", k(rng), k(rng)),
+            1 => format!("{q}{c} COLLATE {coll} LIKE {}", rng.pick(&["'A%'", "'_b%'", "'%W'", "'a'", "'%ó%'"])),
+            2 => format!("{q}{c} COLLATE {coll} = ANY (ARRAY[{}, {}])", k(rng), k(rng)),
+            3 => format!("({q}{c} COLLATE {coll}, {q}a) {} ({}, 1)", rng.pick(&["=", "<", ">="]), k(rng)),
+            _ => format!("{q}{c} {} {} COLLATE {coll}", rng.pick(&["=", "<", ">=", "<>", "<=", ">"]), k(rng)),
+        };
     }
     if rng.below(10) == 0 {
         let ops = [
@@ -206,7 +250,7 @@ fn atom(rng: &mut Rng, q: &str) -> String {
         8 => format!("{name} BETWEEN {} AND {}", k(rng), k(rng)),
         9 => format!("{name} IS {}NULL", rng.pick(&["", "NOT "])),
         10 => format!("{name} IS {}DISTINCT FROM {}", rng.pick(&["", "NOT "]), k(rng)),
-        _ if c.name == "s" => format!("{name} LIKE {}", rng.pick(&["'a%'", "'ab%'", "'a\\_%'", "'%'", "'ż%'", "'a'", "'_'"])),
+        _ if matches!(c.name, "s" | "sc" | "sp") => format!("{name} LIKE {}", rng.pick(&["'a%'", "'ab%'", "'a\\_%'", "'%'", "'ż%'", "'a'", "'_'"])),
         _ => format!("{name} = {}", k(rng)),
     }
 }
@@ -304,7 +348,7 @@ fn random_query(rng: &mut Rng) -> String {
                 _ => "{P} p RIGHT JOIN {T} x ON p.x = x.a LEFT JOIN {T} y ON y.id = x.id".to_string(),
             };
             let k = COLS[rng.below(COLS.len())].name;
-            let order = rng.pick(&["x.id{D}", "x.{K}{D}, x.id{D}", "x.{K}{D}, x.id", "x.{K} NULLS FIRST, x.id", "lower(x.s){D}, x.id{D}"]);
+            let order = rng.pick(&["x.id{D}", "x.{K}{D}, x.id{D}", "x.{K}{D}, x.id", "x.{K} NULLS FIRST, x.id", "lower(x.s){D}, x.id{D}", "x.s COLLATE ci{D}, x.id{D}", "x.sp COLLATE \"C\"{D}, x.id{D}"]);
             let tail = if rng.below(4) == 0 { String::new() } else { format!(" LIMIT {limit} OFFSET {}", rng.below(5)) };
             format!("SELECT x.id FROM {join} WHERE {px} ORDER BY {}{tail}", order.replace("{K}", k).replace("{D}", dir))
         }
@@ -331,6 +375,10 @@ fn random_queries_match_tables_without_indexes() {
     for round in 0..rounds {
         let mut rng = round_rng(seed, round);
         let db = Db::memory().unwrap();
+        for (name, level) in [("ci", 2), ("ai", 1)] {
+            let sql = format!("CREATE COLLATION {name} (provider = icu, locale = 'und-u-ks-level{level}', deterministic = false)");
+            db.execute(&sql, &[]).unwrap();
+        }
         let cols: Vec<String> = COLS.iter().map(|c| format!("{} {}", c.name, c.ty)).collect();
         db.execute(&format!("CREATE TABLE ti (id INT PRIMARY KEY, {})", cols.join(", ")), &[]).unwrap();
         // Przy ponad 64 kolumnach zapytanie czyta zawsze wszystkie, więc porównanie sprawdza też pomijanie niepotrzebnych.
@@ -349,7 +397,7 @@ fn random_queries_match_tables_without_indexes() {
             if id <= parts.len() {
                 parts.insert(id, "id");
             }
-            let key: Vec<String> = parts.iter().map(|c| format!("{c}{}{}", rng.pick(&["", " DESC"]), rng.pick(&["", "", " NULLS FIRST", " NULLS LAST"]))).collect();
+            let key: Vec<String> = parts.iter().map(|c| format!("{c}{}{}{}", if matches!(*c, "s" | "sc" | "sp" | "c") { rng.pick(&["", " COLLATE ci", " COLLATE \"C\"", " COLLATE \"pl-x-icu\""]) } else { "" }, rng.pick(&["", " DESC"]), rng.pick(&["", "", " NULLS FIRST", " NULLS LAST"]))).collect();
             let unique = if parts.contains(&"id") { rng.pick(&["", "UNIQUE "]) } else { "" };
             let sql = format!("CREATE {unique}INDEX ON ti ({}){}", key.join(", "), rng.pick(&["", "", " INCLUDE (s, n)"]));
             db.execute(&sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -364,8 +412,9 @@ fn random_queries_match_tables_without_indexes() {
         for (t, v) in [("ti", "vi"), ("tn", "vn")] {
             db.execute(&format!("CREATE VIEW {v} AS SELECT * FROM {t} WHERE a IS NOT NULL OR s > 'a'"), &[]).unwrap();
         }
-        db.execute("CREATE TABLE pi (x INT, y TEXT, z INT, PRIMARY KEY (x, y))", &[]).unwrap();
-        db.execute("CREATE TABLE pn (x INT, y TEXT, z INT)", &[]).unwrap();
+        let coll = rng.pick(&["", " COLLATE ci", " COLLATE \"pl-x-icu\""]);
+        db.execute(&format!("CREATE TABLE pi (x INT, y TEXT{coll}, z INT, PRIMARY KEY (x, y))"), &[]).unwrap();
+        db.execute(&format!("CREATE TABLE pn (x INT, y TEXT{coll}, z INT)"), &[]).unwrap();
         if rng.below(2) == 0 {
             let key = rng.pick(&["z", "y DESC", "z, y DESC", "x DESC, z", "y, x", "y DESC, z, x DESC"]);
             db.execute(&format!("CREATE INDEX ON pi ({key})"), &[]).unwrap();
@@ -633,10 +682,14 @@ fn random_changes_match_between_configurations() {
     let mut spread = std::collections::BTreeMap::<String, u32>::new();
     for round in 0..rounds {
         let mut rng = round_rng(seed, round);
+        // w co trzeciej rundzie klucz UNIQUE nie odróżnia wielkości liter, a część instrukcji pisze go wielką literą
+        let cased = round % 3 == 1;
         let small = Db::memory_with(Options { cache_pages: 16, ..Default::default() }).unwrap();
         let plain = Db::memory().unwrap();
         for db in [&small, &plain] {
-            db.execute("CREATE TABLE t (id INT PRIMARY KEY, k TEXT UNIQUE, a INT, b BIGINT, s TEXT, pad TEXT, tags INT[], CHECK (a < 55))", &[]).unwrap();
+            db.execute("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)", &[]).unwrap();
+            let coll = if cased { " COLLATE ci" } else { "" };
+            db.execute(&format!("CREATE TABLE t (id INT PRIMARY KEY, k TEXT{coll} UNIQUE, a INT, b BIGINT, s TEXT, pad TEXT, tags INT[], CHECK (a < 55))"), &[]).unwrap();
             let action = ["CASCADE", "SET NULL"][(round % 2) as usize];
             db.execute(&format!("CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES t ON DELETE {action} ON UPDATE CASCADE, n INT)"), &[]).unwrap();
             db.execute("INSERT INTO t SELECT g, 'k' || g, g % 50, g % 40, 's' || g % 10, repeat('x', g % 300), ARRAY[g % 8, g % 5] FROM generate_series(0, 300) g", &[]).unwrap();
@@ -652,7 +705,10 @@ fn random_changes_match_between_configurations() {
                 for tx in [&mut x, &mut y] {
                     tx.execute("SAVEPOINT s", &[]).unwrap();
                 }
-                let (sql, params) = random_change(&mut rng);
+                let (mut sql, params) = random_change(&mut rng);
+                if cased && rng.below(3) == 0 {
+                    sql = sql.replace("'k", "'K");
+                }
                 let (got, want) = (changed(&mut x, &sql, &params), changed(&mut y, &sql, &params));
                 assert_eq!(got, want, "round {round} (seed {seed}): {sql} {params:?}");
                 *spread.entry(got.as_ref().err().cloned().unwrap_or_else(|| "ok".into())).or_default() += 1;

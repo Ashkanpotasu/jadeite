@@ -489,3 +489,19 @@ pozostały powód przewagi SQLite w zapisie masowym i DELETE.
 Osobna sonda na przemian (stara i nowa biblioteka, 3 rundy, środkowy wynik): DELETE 212 → 291 tys./s, indeks tekstowy 517 → 569, zapis masowy 414 → 433, UPDATE 764 → 773, zakres z JOIN-em 60,7 → 61,4.
 
 Rozmiary (1 mln wierszy, z różnicy plików, przed / po / SQLite): indeks `code` 52 / 33 / 28 MiB, indeks `(category_id, id)` 60 / 22 / 16 MiB; sama tabela bez zmian (96 / 91 w SQLite).
+
+## 20c: `COLLATE` (18 grudnia 2026, macOS arm64)
+
+Sonda na 200 tys. wierszy, 20b i 20c na przemian, 5 rund, mediany; dwie ostatnie kolumny (3 rundy) to te same operacje z sortowaniem na kolumnach tekstowych:
+
+| Operacja (wiersze lub zapytania/s) | 20b | 20c, zwykły tekst | bez wielkości liter | `pl-x-icu` |
+|---|---|---|---|---|
+| INSERT z tekstowym UNIQUE | 760 tys. | 739 tys. | 616 tys. | 576 tys. |
+| SELECT po tekście UNIQUE | 912 tys. | 911 tys. | 707 tys. | 643 tys. |
+| GROUP BY po tekście | 8,7 mln | 8,3 mln | 3,4 mln | 8,1 mln |
+| filtr `=` bez indeksu | 12,4 mln | 12,5 mln | 7,5 mln | 7,2 mln |
+| ORDER BY po tekście, LIMIT 10 | 6,5 mln | 6,4 mln | 3,2 mln | 3,2 mln |
+| JOIN po tekście | 3,9 mln | 3,8 mln | 2,2 mln | 3,8 mln |
+| `LIKE '%999%'` | 7,5 mln | 7,7 mln | 0,19 mln | 7,8 mln |
+
+Zwykły tekst bez zmian (±4% to szum). Biblioteka natywna (bez symboli): 5,59 → 7,22 MB, po gzip 2,39 → 3,02 MB.

@@ -9,6 +9,7 @@
 use std::cell::{Cell, RefCell};
 
 use super::*;
+use crate::sql::expr::Typed;
 
 thread_local! {
     /// Typy parametrów opisywanej instrukcji; `None` poza [`describe`].
@@ -19,10 +20,13 @@ thread_local! {
 
 /// Parametr bez wartości: w opisywanej instrukcji z typem, jeśli już go zna; poza opisem zwykły NULL.
 #[cold]
-pub(in crate::sql) fn unset(i: usize) -> (Bound, Ty) {
+pub(in crate::sql) fn unset(i: usize) -> Typed {
     TYPES.with_borrow(|t| match t {
-        Some(types) => (Bound::Param(i), types[i].map_or(Ty::Unknown, Ty::Is)),
-        None => (Bound::Const(Value::Null), Ty::Unknown),
+        Some(types) => {
+            let ty = types[i].map_or(Ty::Unknown, Ty::Is);
+            (Bound::Param(i), ty, crate::sql::collation::Derivation::for_ty(ty))
+        }
+        None => typed(Bound::Const(Value::Null), Ty::Unknown),
     })
 }
 
@@ -166,7 +170,7 @@ fn with_list<P: PageRead>(p: &mut P, env: Env, scope: &Ctes, s: &Select) -> Resu
         match &c.dml {
             Some(dml) => {
                 let columns = statement(p, env, dml)?;
-                scope.rows(c, (!columns.is_empty()).then(|| (columns, Vec::new())))?;
+                scope.rows(c, (!columns.is_empty()).then(|| (columns, Vec::new(), Vec::new())))?;
             }
             None => scope.query(env.context(&Session::new(p, &env.shared.objects, env.private, true)), s.recursive, c)?,
         }

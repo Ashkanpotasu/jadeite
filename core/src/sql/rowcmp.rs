@@ -6,13 +6,14 @@
 //! trafimy). Krotka jako wartość (kolumna wyniku, sortowanie, grupowanie) nie istnieje.
 
 use super::ast::{BinOp, Expr, Select};
-use super::expr::{BOOL, Binder, Bound, Subquery, SubqueryKind, Ty, Typed, cmp, comparable, test};
-use super::types::{DataType, Value};
+use super::collation::Collation;
+use super::expr::{BOOL, Binder, Bound, InExpr, Subquery, SubqueryKind, Ty, Typed, cmp_with, comparable, test, typed};
+use super::types::Value;
 use super::run::too_many_rows;
 use crate::error::{Error, Result, no_match, sql_err, sql_err_at};
 
-/// Pary odpowiadających sobie kolumn, już we wspólnych typach.
-type Pairs = Vec<(Bound, Bound)>;
+/// Pary odpowiadających sobie kolumn, już we wspólnych typach i z rozstrzygniętym sortowaniem.
+type Pairs = Vec<(Bound, Bound, Collation)>;
 
 /// Czy wyrażenie to krotka albo porównanie z krotką?
 pub fn involved(e: &Expr) -> bool {
@@ -35,7 +36,9 @@ impl Binder<'_> {
             Expr::Binary { op, left, right, pos } => self.row_compare(*op, left, right, *pos)?,
             Expr::Distinct { left, right, not, pos } => {
                 let parts = self.pairs("=", left, right, *pos)?.into_iter();
-                let parts = parts.map(|(l, r)| Bound::Distinct { left: Box::new(l), right: Box::new(r), not: *not }).collect();
+                let parts = parts
+                    .map(|(l, r, collation)| Bound::Distinct { left: Box::new(l), right: Box::new(r), not: *not, collation })
+                    .collect();
                 if *not { Bound::And(parts) } else { Bound::Or(parts) }
             }
             Expr::In { expr, list, not, pos } => self.row_in(expr, list, *not, *pos)?,
@@ -55,7 +58,7 @@ impl Binder<'_> {
             Expr::Row(_, pos) => return Err(sql_err_at("0A000", "a row constructor is supported only in comparisons", *pos)),
             _ => return Err(unexpected()),
         };
-        Ok((bound, BOOL))
+        Ok(typed(bound, BOOL))
     }
 
     /// `krotka op krotka` albo `krotka op (SELECT ...)`.
@@ -83,7 +86,8 @@ impl Binder<'_> {
         }
         let pair = |(l, r)| {
             let (l, r) = comparable(op, self.bind(l)?, self.bind(r)?).map_err(|e| e.or_at(pos))?;
-            Ok((l.0, r.0))
+            let coll = l.2.combine(&r.2).and_then(|d| d.resolve(op)).map_err(|e| e.or_at(pos))?;
+            Ok((l.0, r.0, coll))
         };
         l.iter().zip(r).map(pair).collect()
     }
@@ -93,9 +97,18 @@ impl Binder<'_> {
         let items = list.iter().map(|item| self.pairs(op.symbol(), expr, item, pos)).collect::<Result<Vec<_>>>()?;
         // `a IN (...)` wynika z całego warunku, więc nie zmienia wyniku, a pozwala użyć indeksu zaczynającego się od `a`
         let first = match &items[..] {
-            [one, _, ..] if !not && items.iter().all(|i| i[0].0 == one[0].0) && !one[0].0.is_volatile() => {
+            [one, _, ..]
+                if !not
+                    && items.iter().all(|i| i[0].0 == one[0].0 && i[0].2 == one[0].2)
+                    && !one[0].0.is_volatile() =>
+            {
                 let list = items.iter().map(|i| i[0].1.clone()).collect();
-                Some(Bound::In { expr: Box::new(one[0].0.clone()), list, not: false })
+                Some(Bound::In(Box::new(InExpr {
+                    expr: one[0].0.clone(),
+                    list,
+                    not: false,
+                    collation: one[0].2.clone(),
+                })))
             }
             _ => None,
         };
@@ -119,12 +132,16 @@ impl Binder<'_> {
         if !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
             return compare(op, Vec::new(), pos); // zawsze błąd: wynik takiego operatora nie jest warunkiem
         }
-        let bind = |(e, ty): (&Expr, &DataType)| {
-            let (e, _) = comparable(op.symbol(), self.bind(e)?, (Bound::Agg(0), Ty::Is(*ty))).map_err(|e| e.or_at(pos))?;
-            Ok(e.0)
-        };
-        let exprs = items.iter().zip(&types).map(bind).collect::<Result<_>>()?;
-        Ok(Bound::Subquery(Box::new(Subquery::new(SubqueryKind::CompareRow { exprs, op, all, single }, plan))))
+        let mut exprs = Vec::with_capacity(items.len());
+        let mut collations = Vec::with_capacity(items.len());
+        for (e, (ty, rd)) in items.iter().zip(&types) {
+            let (l, r) = comparable(op.symbol(), self.bind(e)?, (Bound::Agg(0), Ty::Is(*ty), rd.clone()))
+                .map_err(|err| err.or_at(pos))?;
+            let coll = l.2.combine(&r.2).and_then(|d| d.resolve(op.symbol())).map_err(|err| err.or_at(pos))?;
+            exprs.push(l.0);
+            collations.push(coll);
+        }
+        Ok(Bound::Subquery(Box::new(Subquery::new(SubqueryKind::CompareRow { exprs, op, all, single, collations }, plan))))
     }
 }
 
@@ -135,7 +152,7 @@ fn unexpected() -> Error {
 
 /// Warunek `(l1, l2, ...) op (r1, r2, ...)`.
 fn compare(op: BinOp, mut pairs: Pairs, pos: usize) -> Result<Bound> {
-    let one = |op, (l, r): (Bound, Bound)| Bound::Compare(op, Box::new(l), Box::new(r));
+    let one = |op, (l, r, c): (Bound, Bound, Collation)| Bound::Compare(op, c, Box::new(l), Box::new(r));
     let (strict, loose) = match op {
         BinOp::Eq => return Ok(Bound::And(pairs.into_iter().map(|p| one(op, p)).collect())),
         BinOp::Ne => return Ok(Bound::Or(pairs.into_iter().map(|p| one(op, p)).collect())),
@@ -157,8 +174,13 @@ fn compare(op: BinOp, mut pairs: Pairs, pos: usize) -> Result<Bound> {
 }
 
 /// Porównanie policzonych krotek; `None` = NULL.
-pub fn compare_values(op: BinOp, left: &[Value], right: &[Value]) -> Option<bool> {
-    let mut pairs = left.iter().zip(right).map(|(l, r)| cmp(l, r));
+pub fn compare_values_with(op: BinOp, collations: &[Collation], left: &[Value], right: &[Value]) -> Option<bool> {
+    let def = Collation::default();
+    let mut pairs = left
+        .iter()
+        .zip(right)
+        .enumerate()
+        .map(|(i, (l, r))| cmp_with(collations.get(i).unwrap_or(&def), l, r));
     match op {
         BinOp::Eq | BinOp::Ne => {
             let mut unknown = false;
@@ -178,20 +200,24 @@ pub fn compare_values(op: BinOp, left: &[Value], right: &[Value]) -> Option<bool
     }
 }
 
-/// Wynik `krotka op (SELECT ...)`: brak wiersza = NULL, więcej niż jeden = błąd.
-pub fn single(left: &[Value], op: BinOp, rows: &[Vec<Value>]) -> Result<Value> {
+pub fn single_with(left: &[Value], op: BinOp, collations: &[Collation], rows: &[Vec<Value>]) -> Result<Value> {
     match rows {
         [] => Ok(Value::Null),
-        [row] => Ok(compare_values(op, left, row).map_or(Value::Null, Value::Boolean)),
+        [row] => Ok(compare_values_with(op, collations, left, row).map_or(Value::Null, Value::Boolean)),
         _ => Err(too_many_rows()),
     }
 }
 
-/// Wynik `krotka op ANY/ALL (wiersze)`.
-pub fn quantified<'v>(left: &[Value], op: BinOp, all: bool, rows: impl Iterator<Item = &'v Vec<Value>>) -> Value {
+pub fn quantified_with<'v>(
+    left: &[Value],
+    op: BinOp,
+    collations: &[Collation],
+    all: bool,
+    rows: impl Iterator<Item = &'v Vec<Value>>,
+) -> Value {
     let mut result = Some(all);
     for row in rows {
-        match compare_values(op, left, row) {
+        match compare_values_with(op, collations, left, row) {
             Some(r) if r != all => return Value::Boolean(!all),
             None => result = None,
             _ => {}

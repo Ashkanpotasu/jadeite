@@ -11,9 +11,19 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 ### Added
 
 - **`VACUUM`:** compacts fragmented B+tree and HNSW pages and shrinks the database file on disk after deletes (`TRUNCATE false` skips shrinking); waits safely when an older MVCC reader still holds a snapshot, and is rejected inside explicit transaction blocks (`25001`).
+- **`COLLATE`:** language-aware and case-insensitive text, as in PostgreSQL. `CREATE COLLATION` (provider `icu`, also
+  `deterministic = false`), `DROP COLLATION [CASCADE]`, the built-in `"<language>-x-icu"`, `"unicode"` and `"C"` collations, and
+  `COLLATE` on columns, expressions, index keys, `ORDER BY`, `ON CONFLICT` targets and `ALTER COLUMN ... TYPE`. A case-insensitive column
+  works in primary keys, `UNIQUE`, foreign keys, joins, `GROUP BY`, `DISTINCT`, `LIKE` and arrays. `information_schema` lists collations.
 - **Aggregates:** `string_agg` (on `text` and `bytea`), `json_agg`, `json_object_agg`, `FILTER (WHERE ...)` on aggregates
   (including aggregate window functions), and `ORDER BY` inside aggregates (enforcing `42P10` when `DISTINCT` and `ORDER BY`
   conflict; aggregate `ORDER BY` in window functions gives `0A000`).
+
+### Changed
+
+- The file format is now 23. Files written by 0.7.0 and earlier open without conversion; the first schema change upgrades the file, and older
+  versions can no longer open it.
+- The native library is about 1.6 MB larger per platform (0.6 MB compressed), because it contains the ICU collation data.
 
 ## [0.7.0] – 2026-12-18
 

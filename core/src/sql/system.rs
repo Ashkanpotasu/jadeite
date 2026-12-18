@@ -101,9 +101,11 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         "columns" => {
             "table_catalog table_schema table_name column_name #ordinal_position column_default is_nullable data_type \
              #character_maximum_length #character_octet_length #numeric_precision #numeric_precision_radix #numeric_scale \
-             #datetime_precision interval_type #interval_precision udt_catalog udt_schema udt_name is_identity identity_generation identity_start \
+             #datetime_precision interval_type #interval_precision collation_catalog collation_schema collation_name \
+             udt_catalog udt_schema udt_name is_identity identity_generation identity_start \
              identity_increment identity_maximum identity_minimum identity_cycle is_generated generation_expression is_updatable"
         }
+        "collations" => "collation_catalog collation_schema collation_name pad_attribute",
         "table_constraints" => {
             "constraint_catalog constraint_schema constraint_name table_catalog table_schema table_name constraint_type \
              is_deferrable initially_deferred enforced"
@@ -132,14 +134,7 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         "view_column_usage" => "view_catalog view_schema view_name table_catalog table_schema table_name column_name",
         _ => return Ok(None),
     };
-    let column = |c: &str| Column {
-        name: c.trim_start_matches('#').into(),
-        ty: if c.starts_with('#') { DataType::Integer } else { DataType::Text },
-        not_null: false,
-        default: None,
-        identity: None,
-        sequence: None,
-    };
+    let column = |c: &str| Column::plain(c.trim_start_matches('#').into(), if c.starts_with('#') { DataType::Integer } else { DataType::Text });
     let columns = columns.split_whitespace().map(column).collect();
     let view = Table::new(0, 0, name.into(), columns, vec![], String::new(), vec![], vec![]);
 
@@ -177,6 +172,14 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
     let mut rows: Vec<Vec<Value>> = Vec::new();
     match name {
         "schemata" => rows.extend(["information_schema", SCHEMA].map(|s| vec![text(CATALOG), text(s), text(CATALOG)])),
+        "collations" => {
+            for name in ["default", "C", "POSIX", "C.UTF-8", "ucs_basic", "unicode", "und-x-icu", "en-x-icu", "pl-x-icu", "de-x-icu", "fr-x-icu", "es-x-icu", "sv-x-icu"] {
+                rows.push(vec![text(CATALOG), text("pg_catalog"), text(name), text("NO PAD")]);
+            }
+            for c in catalog::load_all_collations(p)? {
+                rows.push(vec![text(CATALOG), text(SCHEMA), text(&c.name), text("NO PAD")]);
+            }
+        }
         "sequences" => {
             // jak w PostgreSQL: sekwencje kolumn IDENTITY są ukryte, SERIAL – widoczne
             let hidden = |n: &String| {
@@ -206,7 +209,7 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
             }
             for (n, v) in views.iter().enumerate() {
                 for (i, c) in v.columns.iter().enumerate() {
-                    let c = Column { name: c.name.clone(), ty: c.data_type, not_null: false, default: None, identity: None, sequence: None };
+                    let c = Column::plain(c.name.clone(), c.data_type);
                     rows.push(column_row(&v.name, i, &c, None, columns_of(n).is_some_and(|u| u[i])));
                 }
             }
@@ -345,6 +348,13 @@ fn column_row(relation: &str, i: usize, c: &Column, identity: Option<super::ast:
     row.extend([text(&c.name), int(Some(i as u32 + 1)), default, yes(!c.not_null), text(data_type)]);
     row.extend([length, octets, precision, radix, scale, time].map(int));
     row.extend([interval_type, Value::Null]);
+    match &c.collation_name {
+        Some(name) => {
+            let schema = if super::collation::is_builtin(name) { "pg_catalog" } else { SCHEMA };
+            row.extend([text(CATALOG), text(schema), text(name)]);
+        }
+        None => row.extend([Value::Null, Value::Null, Value::Null]),
+    }
     row.extend([text(CATALOG), text(udt_schema), text(c.ty.udt_name()), yes(c.identity.is_some())]);
     row.push(match c.identity {
         None => Value::Null,

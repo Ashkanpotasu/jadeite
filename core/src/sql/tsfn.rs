@@ -2,7 +2,7 @@
 //! i wykonanie. Wszystkie dają NULL dla argumentu NULL.
 
 use super::array::Array;
-use super::expr::{Bound, Subqueries, Ty, Typed, coerce, eval, no_operator};
+use super::expr::{Bound, Subqueries, Ty, Typed, coerce, eval, no_operator, typed};
 use super::ast::BinOp;
 use super::tsconfig::{self, Config};
 use super::tsearch::{Lexeme, MAX_DISTANCE, Node, Op, Position, TsQuery, TsVector};
@@ -91,13 +91,13 @@ pub fn is_concat(l: Ty, r: Ty) -> bool {
 }
 
 fn call(f: TsFn, args: Vec<Bound>, t: DataType) -> Typed {
-    (Bound::Ts(Box::new(TsCall { f, args, stable: false })), Ty::Is(t))
+    typed(Bound::Ts(Box::new(TsCall { f, args, stable: false })), Ty::Is(t))
 }
 
 /// Argument typu `t` (literał bez typu jest parsowany jako `t`); `None` = inny typ.
 fn of(a: Typed, t: DataType) -> Result<Option<Bound>> {
     Ok(match coerce(a, t)? {
-        (e, Ty::Is(x)) if x == t => Some(e),
+        (e, Ty::Is(x), _) if x == t => Some(e),
         _ => None,
     })
 }
@@ -105,7 +105,7 @@ fn of(a: Typed, t: DataType) -> Result<Option<Bound>> {
 /// Argument tekstowy (`text`, `varchar`, `char` albo literał).
 fn text(a: Typed) -> Result<Option<Bound>> {
     Ok(match coerce(a, DataType::Text)? {
-        (e, Ty::Is(x)) if x.is_string() => Some(e),
+        (e, Ty::Is(x), _) if x.is_string() => Some(e),
         _ => None,
     })
 }
@@ -194,11 +194,11 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
                 Some(c) => (of(c, DataType::RegConfig)?.ok_or_else(missing)?, false),
                 None => (Bound::Const(Value::Text(tsconfig::DEFAULT.into())), true),
             };
-            let (mut e, t) = call(f, vec![config, body], t);
+            let (mut e, t, d) = call(f, vec![config, body], t);
             if let Bound::Ts(c) = &mut e {
                 c.stable = stable;
             }
-            Ok((e, t))
+            Ok((e, t, d))
         }
         "setweight" if n == 2 || n == 3 => {
             let list = match n {
@@ -284,11 +284,11 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
             };
             let q = of(args.pop().ok_or_else(missing)?, DataType::TsQuery)?.ok_or_else(missing)?;
             let body = text(args.pop().ok_or_else(missing)?)?.ok_or_else(missing)?;
-            let (mut e, t) = call(TsFn::Headline, [config, body, q].into_iter().chain(options).collect(), DataType::Text);
+            let (mut e, t, d) = call(TsFn::Headline, [config, body, q].into_iter().chain(options).collect(), DataType::Text);
             if let Bound::Ts(c) = &mut e {
                 c.stable = stable;
             }
-            Ok((e, t))
+            Ok((e, t, d))
         }
         _ => Err(missing()),
     }

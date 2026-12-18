@@ -9,6 +9,7 @@ mod arrayfn;
 pub(crate) mod ast;
 mod catalog;
 mod codec;
+mod collation;
 mod datetime;
 pub(crate) use datetime::timestamp_text;
 mod ddl;
@@ -473,6 +474,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P) -> Result<TreeStats> {
     let mut c = Checker::default();
     BTree::new(&mut pager, Root::Kv).check(&mut c)?;
     BTree::new(&mut pager, Root::Catalog).check(&mut c)?;
+    catalog::load_all_collations(&mut pager)?;
     let tables = catalog::load_all(&mut pager)?;
     view::check(&mut pager)?;
     for t in &tables {

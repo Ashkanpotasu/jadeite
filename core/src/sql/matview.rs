@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use super::ast::Name;
-use super::catalog::{self, Column, Table, View};
+use super::catalog::{self, Table, View};
 use super::codec::encode_row;
 use super::exec::{Env, replace_rows, set_detail};
 use super::expr::Session;
@@ -17,6 +17,7 @@ use super::run::{Cx, Query};
 use super::types::Value;
 use super::view;
 use super::zone;
+use super::sets::derived_with;
 use crate::btree::Source;
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::WriteView;
@@ -29,17 +30,18 @@ pub fn create(w: &mut WriteView, env: Env, name: &Name, if_not_exists: bool, nam
         }
         return Err(sql_err_at("42P07", format!("relation \"{}\" already exists", name.text), name.pos));
     }
-    let (columns, rec) = view::plan_recorded(w, env, &view::parse_query(text)?)?;
+    let (columns, _, rec) = view::plan_recorded(w, env, &view::parse_query(text)?)?;
     let columns = view::view_columns(columns, names, "too many column names were specified")?;
     let text = view::normalize(text, &rec)?;
-    let (again, rec) = view::plan_recorded(w, env, &view::parse_query(&text)?)?;
+    let (again, derivs, rec) = view::plan_recorded(w, env, &view::parse_query(&text)?)?;
     if again.len() != columns.len() || again.iter().zip(&columns).any(|(a, c)| a.data_type != c.data_type) {
         return Err(sql_err("XX000", format!("materialized view \"{}\" changed its columns when its text was normalized", name.text)));
     }
     let v = View::new(name.text.clone(), text, columns, rec.deps(), None, true).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
     let rows = if data { Some(rows(w, env, &v, true)?) } else { None };
-    let table_columns = v.columns.iter().map(|c| Column { name: c.name.clone(), ty: c.data_type, not_null: false, default: None, identity: None, sequence: None });
-    let mut t = catalog::create(w, &env.shared.objects, &name.text, table_columns.collect(), (vec![], String::new()))?;
+    // kolumny dostają sortowania z zapytania, jak w zwykłym widoku
+    let table_columns = derived_with(&name.text, &[], v.columns.clone(), &derivs, 0)?.columns.clone();
+    let mut t = catalog::create(w, &env.shared.objects, &name.text, table_columns, (vec![], String::new()))?;
     t.materialized = Some(data);
     if let Some(rows) = rows {
         replace_rows(w, &t, rows)?;

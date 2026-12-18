@@ -237,7 +237,7 @@ pub fn reorder(node: &Node, goal: Wanted, cx: &Cx) -> Result<Option<Node>> {
         .map(|e| Condition {
             columns: uses(e),
             sides: match e {
-                Bound::Compare(BinOp::Eq, a, b) if !e.has_subquery() => Some([side(a), side(b)]),
+                Bound::Compare(BinOp::Eq, _, a, b) if !e.has_subquery() => Some([side(a), side(b)]),
                 _ => None,
             },
         })
@@ -518,7 +518,7 @@ fn describe_table(t: &Arc<Table>, filter: Option<&Bound>, joined: Option<&[usize
     let mut parts = Vec::new();
     filter.iter().for_each(|f| conjuncts(f, &mut parts));
     for p in parts {
-        let Bound::Compare(BinOp::Eq, a, b) = p else { continue };
+        let Bound::Compare(BinOp::Eq, _, a, b) = p else { continue };
         for (own, far) in [(a, b), (b, a)] {
             let outer = far.any(&|e| matches!(e, Bound::Outer(..))) && !far.any(&|e| matches!(e, Bound::Column(_)));
             if let (Bound::Column(c), true) = (&**own, outer) {

@@ -7,7 +7,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Bound as Range;
 
 use super::ast::*;
-use super::catalog::{self, Check, Column, ForeignKey, Index, IndexExpr, Part, Table, View};
+use super::catalog::{self, CatalogCollations, Check, Column, ForeignKey, Index, IndexExpr, Part, Table, View};
+use super::collation::{self, Collation, CollationDef, Provider};
 use super::exec::{ColumnInfo, Env, add_index_entry, bind_checks, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
 use super::plan::output_name;
 use super::expr::{Binder, Bound, ScopeTable, Session, eval, eval_bool};
@@ -145,7 +146,29 @@ fn new_column(w: &mut WriteView, env: Env, table: &str, col: &ColumnSpec) -> Res
         sequence = Some(seq);
     }
     let identity = col.sequence.and_then(|s| s.0);
-    Ok(Column { name: name.clone(), ty: col.ty, not_null: col.not_null, default: col.default.clone(), identity, sequence })
+    let (collation_name, collation) = resolve_column_collation(w, col.ty, col.collation.as_ref())?;
+    Ok(Column {
+        name: name.clone(),
+        ty: col.ty,
+        not_null: col.not_null,
+        default: col.default.clone(),
+        identity,
+        sequence,
+        collation_name,
+        collation,
+    })
+}
+
+fn resolve_column_collation(w: &mut WriteView, ty: DataType, coll: Option<&Name>) -> Result<(Option<String>, Collation)> {
+    let Some(n) = coll else {
+        return Ok((None, Collation::default()));
+    };
+    if !ty.is_collatable() {
+        return Err(sql_err_at("42804", format!("collations are not supported by type {}", ty.base_name()), n.pos));
+    }
+    let resolved = catalog::resolve_collation(w, &n.text)?
+        .ok_or_else(|| collation::unknown(n))?;
+    Ok(((resolved.name != "default").then_some(resolved.name), resolved.collation))
 }
 
 /// Kolumny i nazwa klucza głównego; kolumny dostają NOT NULL.
@@ -221,13 +244,23 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
             }
             None => pick_name(w, &t.name, &format!("{}_{}", t.name, join_names(&t.columns, &columns, "_")), "key")?,
         };
-        build_index(w, t, Index::plain(name, true, true, columns))?;
+        let mut ix = Index::plain(name, true, true, columns);
+        ix.part_collations = ix
+            .parts
+            .iter()
+            .map(|p| match p {
+                Part::Column(c) => t.columns[*c].collation.clone(),
+                Part::Expr(_) => Collation::default(),
+            })
+            .collect();
+        build_index(w, t, ix)?;
     }
     let names = c.checks.iter().map(|c| &c.0).chain(c.foreign.iter().map(|f| &f.0));
     let reserved: Vec<&str> = names.flatten().map(|n| n.text.as_str()).collect();
     for (name, expr, text) in &c.checks {
-        let b = Binder { tables: &[ScopeTable { visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, None) };
         let bound = {
+            let lookup = CatalogCollations::new(w);
+            let b = Binder { tables: &[ScopeTable { visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, Some(&lookup)) };
             let _literals = zone::literals(zone::Literals::Stored);
             b.boolean(expr, "CHECK")?
         };
@@ -280,6 +313,19 @@ fn add_foreign_key(w: &mut WriteView, t: &mut Table, name: Option<&Name>, reserv
     let name = constraint_name(t, name, reserved, &format!("{}_{}", t.name, join_names(&t.columns, &columns, "_")), "fkey")?;
     for (&c, &p) in columns.iter().zip(&target) {
         let (a, b) = (t.columns[c].ty, parent.columns[p].ty);
+        // przy sortowaniu niedeterministycznym równość zależy od sortowania, więc obie strony muszą mieć to samo
+        let (ca, cb) = (&t.columns[c], &parent.columns[p]);
+        if ca.collation != cb.collation && !(ca.collation.is_deterministic() && cb.collation.is_deterministic()) {
+            let mut e = sql_err_at("42P21", format!("foreign key constraint \"{name}\" cannot be implemented"), r.table.pos);
+            let shown = |c: &Column| c.collation_name.clone().unwrap_or_else(|| "default".into());
+            let detail = format!(
+                "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table have incompatible collations: \"{}\" and \"{}\".  \
+                 If either collation is nondeterministic, then both collations have to be the same.",
+                ca.name, cb.name, shown(ca), shown(cb)
+            );
+            set_detail(&mut e, detail);
+            return Err(e);
+        }
         if (a.is_int() && b.is_int()) || (a.is_string() && b.is_string()) || a.general() == b.general() {
             continue;
         }
@@ -501,11 +547,11 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 *t = new;
             }
         }
-        Alter::Type { column: name, ty, using } => {
+        Alter::Type { column: name, ty, collation, using } => {
             storable(*ty, name.pos)?;
             let c = column(t, name)?;
             view::before_type_change(w, &t.name, &name.text)?;
-            change_type(w, env, t, c, *ty, using.as_ref())?;
+            change_type(w, env, t, c, *ty, collation.as_ref(), using.as_ref())?;
         }
         Alter::Default { column: name, default } => {
             let c = column(t, name)?;
@@ -561,7 +607,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             free_name(w, new, false)?;
             view::before_rename(w, env, &t.name, None, &new.text)?;
             let old = t.name.clone();
-            rename_in_checks(t, &old, &new.text, true)?;
+            rename_in_checks(w, t, &old, &new.text, true)?;
             for f in t.foreign.iter_mut().filter(|f| f.table == old) {
                 f.table = new.text.clone();
             }
@@ -576,7 +622,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             }
             view::before_rename(w, env, &t.name, Some(&old.text), &new.text)?;
             t.columns[c].name = new.text.clone();
-            rename_in_checks(t, &old.text, &new.text, false)?;
+            rename_in_checks(w, t, &old.text, &new.text, false)?;
             let rename = |f: &mut ForeignKey| {
                 f.target.iter_mut().filter(|n| **n == old.text).for_each(|n| *n = new.text.clone());
             };
@@ -608,7 +654,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
 /// i unikalności. `map` zamienia stary wiersz na nowy. Stare drzewa znikają, `t` = `new`.
 fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: impl FnMut(&[Value]) -> Result<Vec<Value>>) -> Result<()> {
     new.layout();
-    new.bind_indexes()?; // kolumny mogły zmienić numery albo typy
+    new.bind_indexes(Some(&CatalogCollations::new(w)))?; // kolumny mogły zmienić numery, typy albo sortowania
     // po zmianie typu wyrażenie mogło zacząć zależeć od strefy sesji (`ts::date`, gdy `ts` staje się `timestamptz`)
     let zoned = |t: &mut Table| t.indexes.iter_mut().flat_map(|ix| ix.exprs_mut()).filter(|e| e.zone == Dependence::Session).count();
     if zoned(&mut new) > zoned(&mut t.clone()) {
@@ -619,7 +665,7 @@ fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: 
         ix.root = catalog::create_index_storage(w, ix)?;
         ix.compact = ix.is_btree(); // budujemy od nowa, więc od razu w krótkim zapisie
     }
-    let checks = bind_checks(&new, env)?;
+    let checks = bind_checks(w, &new, env)?;
     let keep_numbers = t.primary_key.is_empty() && new.primary_key.is_empty();
     let mut number = 0u64;
     scan_rows(w, t, |w, key, row| {
@@ -724,15 +770,17 @@ fn wider_text(from: DataType, to: DataType) -> bool {
     from.is_string() && to.is_string() && length(to) >= length(from)
 }
 
-fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataType, using: Option<&Expr>) -> Result<()> {
+fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataType, collation: Option<&Name>, using: Option<&Expr>) -> Result<()> {
     let old = t.columns[c].clone();
+    let (new_coll_name, new_coll) = resolve_column_collation(w, ty, collation)?;
+    let same_collation = new_coll_name == old.collation_name;
     if t.primary_key.contains(&c) {
         no_btree(ty, 0)?;
     }
     if old.sequence.is_some() && !ty.is_int() {
         return Err(sql_err("22023", "identity column type must be smallint, integer, or bigint"));
     }
-    let same_values = using.is_none() && (wider_text(old.ty, ty) || (old.ty.is_int() && ty.is_int()));
+    let same_values = same_collation && using.is_none() && (wider_text(old.ty, ty) || (old.ty.is_int() && ty.is_int()));
     if !same_values {
         let name = &t.name;
         let points_here = |x: &Table| x.foreign.iter().any(|f| f.table == *name && f.target.contains(&old.name));
@@ -745,20 +793,25 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
     }
     let mut new = t.clone();
     new.columns[c].ty = ty;
-    if using.is_none() && wider_text(old.ty, ty) {
+    new.columns[c].collation_name = new_coll_name;
+    new.columns[c].collation = new_coll;
+    if same_collation && using.is_none() && wider_text(old.ty, ty) {
         *t = new;
         return Ok(());
     }
     let this = Expr::Column { table: None, name: Name { text: old.name.clone(), pos: 0 } };
-    let b = Binder { tables: &[ScopeTable { visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, None) };
-    let value = b.assign(using.unwrap_or(&this), &old.name, ty).map_err(|e| match e {
-        Error::Sql(s) if s.code == "42804" && using.is_none() => {
-            let mut e = sql_err("42804", format!("column \"{}\" cannot be cast automatically to type {}", old.name, ty.base_name()));
-            set_detail(&mut e, "Add a USING clause with the conversion.".into());
-            e
-        }
-        e => e,
-    })?;
+    let value = {
+        let lookup = CatalogCollations::new(w);
+        let b = Binder { tables: &[ScopeTable { visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, Some(&lookup)) };
+        b.assign(using.unwrap_or(&this), &old.name, ty).map_err(|e| match e {
+            Error::Sql(s) if s.code == "42804" && using.is_none() => {
+                let mut e = sql_err("42804", format!("column \"{}\" cannot be cast automatically to type {}", old.name, ty.base_name()));
+                set_detail(&mut e, "Add a USING clause with the conversion.".into());
+                e
+            }
+            e => e,
+        })?
+    };
     if let Some(s) = &old.sequence
         && let Some(s) = env.shared.objects.sequence(w, true, s)?
     {
@@ -789,7 +842,7 @@ fn drop_owned_sequence(w: &mut WriteView, env: Env, c: &mut Column) -> Result<()
 }
 
 /// Zmienia nazwę w tekstach CHECK i wyrażeń indeksów.
-fn rename_in_checks(t: &mut Table, old: &str, new: &str, table: bool) -> Result<()> {
+fn rename_in_checks(w: &mut WriteView, t: &mut Table, old: &str, new: &str, table: bool) -> Result<()> {
     for c in &mut t.checks {
         c.text = rename_in_expr(&c.text, old, new, table)?;
         c.expr = parse_expr(&c.text)?;
@@ -798,7 +851,7 @@ fn rename_in_checks(t: &mut Table, old: &str, new: &str, table: bool) -> Result<
         e.text = rename_in_expr(&e.text, old, new, table)?;
         e.expr = parse_expr(&e.text)?;
     }
-    t.bind_indexes()
+    t.bind_indexes(Some(&CatalogCollations::new(w)))
 }
 
 /// Poprawia klucze obce wskazujące na tabelę `name` we wszystkich tabelach oprócz `skip`.
@@ -938,6 +991,7 @@ pub struct IndexDef<'a> {
     /// Kolumny INCLUDE (tylko B+drzewo).
     pub include: &'a [Name],
     pub opclasses: &'a [Option<Name>],
+    pub collations: &'a [Option<Name>],
     pub with: &'a [(Name, Option<String>)],
     pub predicate: Option<&'a (Expr, String)>,
 }
@@ -988,8 +1042,23 @@ fn index_ops(gin: bool, ty: DataType, opclass: Option<&Name>, pos: usize) -> Res
     }
 }
 
+fn resolve_index_collation(w: &mut WriteView, non_btree: bool, ty: DataType, coll: Option<&Name>) -> Result<Option<String>> {
+    let Some(n) = coll else {
+        return Ok(None);
+    };
+    if non_btree {
+        return Err(sql_err_at("0A000", "collations are not supported by non-btree index methods", n.pos));
+    }
+    if !ty.is_collatable() {
+        return Err(sql_err_at("42804", format!("collations are not supported by type {}", ty.base_name()), n.pos));
+    }
+    let resolved = catalog::resolve_collation(w, &n.text)?
+        .ok_or_else(|| collation::unknown(n))?;
+    Ok(Some(resolved.name))
+}
+
 pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool, table: &Name, def: IndexDef) -> Result<()> {
-    let IndexDef { unique, method, parts, options, include, opclasses, with, predicate } = def;
+    let IndexDef { unique, method, parts, options, include, opclasses, collations, with, predicate } = def;
     let (gin, is_hnsw) = (method == AccessMethod::Gin, method == AccessMethod::Hnsw);
     let Some(mut t) = catalog::load(&mut *w, &table.text)? else {
         if catalog::load_view(&mut *w, &table.text)?.is_some() {
@@ -1035,10 +1104,11 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
     }
     let mut list = Vec::new();
     let mut opts = Vec::new();
+    let mut colls = Vec::new();
     let mut names = Vec::new(); // do nazwy wymyślanej jak w PostgreSQL
     let mut ops = None;
     let mut vector_ops = None;
-    for (i, (p, opclass)) in parts.iter().zip(opclasses).enumerate() {
+    for (i, ((p, opclass), coll_name)) in parts.iter().zip(opclasses).zip(collations).enumerate() {
         let opt = catalog::KeyOpt { desc: options[i].0, nulls_first: options[i].1 };
         match p {
             IndexPart::Column(n) => {
@@ -1047,21 +1117,31 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
                     true => vector_ops = Some(hnsw_ops(t.columns[c].ty, opclass.as_ref(), n.pos)?),
                     false => ops = index_ops(gin, t.columns[c].ty, opclass.as_ref(), n.pos)?,
                 }
+                let coll = resolve_index_collation(w, gin || is_hnsw, t.columns[c].ty, coll_name.as_ref())?;
                 // powtórzona kolumna w indeksie nic nie wnosi
                 if !list.iter().any(|p| matches!(p, Part::Column(x) if *x == c)) {
                     list.push(Part::Column(c));
                     opts.push(opt);
+                    colls.push(coll);
                     names.push(n.text.clone());
                 }
             }
             IndexPart::Expr { expr, text, pos } => {
-                let (_, ty, _) = catalog::bind_index_expr(&t, expr, false, false).map_err(|e| e.or_at(*pos))?;
+                let (_, ty, deriv, _) = {
+                    let lookup = CatalogCollations::new(w);
+                    catalog::bind_index_expr(&t, expr, false, false, Some(&lookup)).map_err(|e| e.or_at(*pos))?
+                };
                 match is_hnsw {
                     true => vector_ops = Some(hnsw_ops(ty, opclass.as_ref(), *pos)?),
                     false => ops = index_ops(gin, ty, opclass.as_ref(), *pos)?,
                 }
+                let coll = resolve_index_collation(w, gin || is_hnsw, ty, coll_name.as_ref())?;
+                if coll.is_none() && ty.is_collatable() {
+                    deriv.resolve("index expression")?;
+                }
                 list.push(Part::Expr(IndexExpr::new(text.clone(), expr.clone())));
                 opts.push(opt);
+                colls.push(coll);
                 names.push(match output_name(expr) {
                     n if n == "?column?" => "expr".into(),
                     n => n,
@@ -1071,7 +1151,8 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
     }
     let predicate = match predicate {
         Some((e, text)) => {
-            catalog::bind_index_expr(&t, e, true, false)?;
+            let lookup = CatalogCollations::new(w);
+            catalog::bind_index_expr(&t, e, true, false, Some(&lookup))?;
             Some(IndexExpr::new(text.clone(), e.clone()))
         }
         None => None,
@@ -1080,7 +1161,7 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
         Some(n) => n.text.clone(),
         None => pick_name(w, &t.name, &format!("{}_{}", t.name, names.join("_")), "idx")?,
     };
-    let mut ix = Index::new(name, unique, false, list, predicate).with_options(opts);
+    let mut ix = Index::new(name, unique, false, list, predicate).with_options(opts).with_collations(colls);
     ix.include = include_cols;
     if let Some(ops) = ops {
         ix = ix.with_gin(ops);
@@ -1090,7 +1171,7 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
     }
     let mut with = t.clone();
     with.indexes.push(ix.clone());
-    with.bind_indexes()?;
+    with.bind_indexes(Some(&CatalogCollations::new(w)))?;
     ix = with.indexes.pop().expect("just pushed");
     build_index(w, &mut t, ix)?;
     catalog::save_table(w, &t)
@@ -1372,4 +1453,286 @@ fn move_root_page(w: &mut WriteView, links: &mut HashMap<PageId, (PageId, PageId
         h.0 = old;
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------- sortowania (CREATE / DROP COLLATION)
+
+pub fn create_collation(w: &mut WriteView, name: &Name, if_not_exists: bool, from: Option<&Name>, options: &[(Name, String)]) -> Result<()> {
+    if collation::is_builtin(&name.text) || catalog::load_collation(&mut *w, &name.text)?.is_some() {
+        if if_not_exists {
+            return Ok(());
+        }
+        return Err(sql_err_at("42710", format!("collation \"{}\" already exists", name.text), name.pos));
+    }
+    let def = if let Some(src) = from {
+        if let Some(existing) = catalog::load_collation(&mut *w, &src.text)? {
+            CollationDef { name: name.text.clone(), ..existing }
+        } else if src.text == "unicode" {
+            CollationDef { name: name.text.clone(), provider: Provider::Icu, locale: "und".into(), deterministic: true }
+        } else if collation::is_builtin_bytewise(&src.text) {
+            let locale = if src.text == "default" { "C.UTF-8".into() } else { src.text.clone() };
+            CollationDef { name: name.text.clone(), provider: Provider::Builtin, locale, deterministic: true }
+        } else if collation::is_builtin(&src.text)
+            && let Some(tag) = src.text.strip_suffix("-x-icu")
+        {
+            CollationDef { name: name.text.clone(), provider: Provider::Icu, locale: tag.into(), deterministic: true }
+        } else {
+            return Err(collation::unknown(src));
+        }
+    } else {
+        let mut provider: Option<Provider> = None;
+        let mut locale: Option<String> = None;
+        let mut lc_collate: Option<String> = None;
+        let mut lc_ctype: Option<String> = None;
+        let mut deterministic: Option<bool> = None;
+        let mut rules: Option<String> = None;
+        let mut version: Option<String> = None;
+        let dup = |p: usize| sql_err_at("42601", "conflicting or redundant options", p);
+        for (k, v) in options {
+            match k.text.as_str() {
+                "provider" => {
+                    if provider.is_some() {
+                        return Err(dup(k.pos));
+                    }
+                    provider = Some(match v.to_ascii_lowercase().as_str() {
+                        "icu" => Provider::Icu,
+                        "builtin" => Provider::Builtin,
+                        "libc" => return Err(sql_err_at("0A000", "provider \"libc\" is not supported; use \"icu\" or \"builtin\"", k.pos)),
+                        _ => return Err(sql_err_at("42P17", format!("unrecognized collation provider: {v}"), k.pos)),
+                    });
+                }
+                "locale" => {
+                    if locale.replace(v.clone()).is_some() {
+                        return Err(dup(k.pos));
+                    }
+                }
+                "lc_collate" => {
+                    if lc_collate.replace(v.clone()).is_some() {
+                        return Err(dup(k.pos));
+                    }
+                }
+                "lc_ctype" => {
+                    if lc_ctype.replace(v.clone()).is_some() {
+                        return Err(dup(k.pos));
+                    }
+                }
+                "deterministic" => {
+                    if deterministic.is_some() {
+                        return Err(dup(k.pos));
+                    }
+                    deterministic = Some(match v.to_ascii_lowercase().as_str() {
+                        "true" | "1" | "on" => true,
+                        "false" | "0" | "off" => false,
+                        _ => return Err(sql_err_at("42601", "deterministic requires a Boolean value", k.pos)),
+                    });
+                }
+                "rules" => {
+                    if rules.replace(v.clone()).is_some() {
+                        return Err(dup(k.pos));
+                    }
+                }
+                "version" => {
+                    if version.replace(v.clone()).is_some() {
+                        return Err(dup(k.pos));
+                    }
+                }
+                other => {
+                    return Err(sql_err_at("42601", format!("collation attribute \"{other}\" not recognized"), k.pos));
+                }
+            }
+        }
+        if rules.as_deref().is_some_and(|r| !r.is_empty()) {
+            return Err(sql_err_at("0A000", "ICU collation customization rules are not supported yet", name.pos));
+        }
+        if locale.is_some() && (lc_collate.is_some() || lc_ctype.is_some()) {
+            return Err(dup(name.pos));
+        }
+        let loc = match (locale, lc_collate, lc_ctype) {
+            (Some(l), None, None) => l,
+            (None, Some(a), Some(b)) if a == b => a,
+            (None, Some(_), Some(_)) => {
+                return Err(sql_err_at("0A000", "lc_collate and lc_ctype must be equal", name.pos));
+            }
+            _ => return Err(sql_err_at("42P17", "parameter \"locale\" must be specified", name.pos)),
+        };
+        let deterministic = deterministic.unwrap_or(true);
+        let is_builtin_loc = matches!(
+            loc.as_str(),
+            "C" | "POSIX" | "C.UTF-8" | "C.utf8" | "PG_C_UTF8" | "pg_c_utf8" | "UCS_BASIC" | "ucs_basic"
+        );
+        let provider = provider.unwrap_or(if deterministic && is_builtin_loc { Provider::Builtin } else { Provider::Icu });
+        if provider == Provider::Builtin {
+            if !deterministic {
+                return Err(sql_err_at("0A000", "nondeterministic collations not supported with this provider", name.pos));
+            }
+            if !is_builtin_loc {
+                return Err(sql_err_at("22023", format!("invalid locale name \"{loc}\" for builtin collation"), name.pos));
+            }
+        }
+        CollationDef { name: name.text.clone(), provider, locale: loc, deterministic }
+    };
+    def.compile()?;
+    catalog::save_collation(w, &def)
+}
+
+pub fn drop_collation(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool, cascade: bool) -> Result<()> {
+    for n in names {
+        if collation::is_builtin(&n.text) {
+            return Err(sql_err_at(
+                "2BP01",
+                format!("cannot drop collation \"{}\" because it is required by the database system", n.text),
+                n.pos,
+            ));
+        }
+        if catalog::load_collation(&mut *w, &n.text)?.is_none() {
+            if if_exists {
+                continue;
+            }
+            return Err(collation::unknown(n));
+        }
+        let target = n.text.as_str();
+        let dep_views: Vec<_> = catalog::load_all_views(&mut *w)?
+            .into_iter()
+            .filter(|v| select_uses_collation(&v.query, target))
+            .collect();
+        let tables = catalog::load_all(w)?;
+        let uses = |t: &Table| t.columns.iter().any(|c| c.collation_name.as_deref() == Some(target));
+        let table_depends = tables.iter().any(|t| {
+            t.columns.iter().any(|c| c.collation_name.as_deref() == Some(target) || c.default.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target)))
+                || t.checks.iter().any(|c| expr_uses_collation(&c.expr, target))
+                || t.indexes.iter().any(|ix| ix.collations.iter().any(|c| c.as_deref() == Some(target)) || ix.exprs().any(|e| expr_uses_collation(&e.expr, target)))
+        });
+        if (!dep_views.is_empty() || table_depends) && !cascade {
+            let msg = format!("cannot drop collation \"{}\" because other objects depend on it", n.text);
+            return Err(sql_err_at("2BP01", msg, n.pos).with_hint(CASCADE_HINT));
+        }
+        for v in dep_views {
+            if catalog::load_view(&mut *w, &v.name)?.is_some() {
+                view::drop_views(w, &[Name { text: v.name, pos: n.pos }], true, true, v.materialized)?;
+            }
+        }
+        // widok zmaterializowany nie może stracić samej kolumny, więc znika cały
+        for m in tables.iter().filter(|t| t.materialized.is_some() && uses(t)) {
+            if catalog::load_view(&mut *w, &m.name)?.is_some() {
+                view::drop_views(w, &[Name { text: m.name.clone(), pos: n.pos }], true, true, true)?;
+            }
+        }
+        for name in tables.into_iter().map(|t| t.name) {
+            // kaskada poprzedniej tabeli mogła zmienić albo usunąć tę, więc opis trzeba wczytać od nowa
+            let Some(mut t) = catalog::load(&mut *w, &name)? else { continue };
+            let mut changed = false;
+            for c in (0..t.columns.len()).rev() {
+                if t.columns[c].collation_name.as_deref() == Some(target) {
+                    let col_name = t.columns[c].name.clone();
+                    view::before_drop(w, &t.name, Some(&col_name), true, &[])?;
+                    drop_column(w, env, &mut t, c, true)?;
+                    changed = true;
+                } else if t.columns[c].default.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target)) {
+                    t.columns[c].default = None;
+                    changed = true;
+                }
+            }
+            let drop_ix: Vec<usize> = t
+                .indexes
+                .iter()
+                .enumerate()
+                .filter(|(_, ix)| {
+                    ix.collations.iter().any(|c| c.as_deref() == Some(target))
+                        || ix.exprs().any(|e| expr_uses_collation(&e.expr, target))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for i in drop_ix.into_iter().rev() {
+                let ix = t.indexes.remove(i);
+                destroy_index(w, &ix)?;
+                changed = true;
+            }
+            let checks_before = t.checks.len();
+            t.checks.retain(|c| !expr_uses_collation(&c.expr, target));
+            if t.checks.len() != checks_before {
+                changed = true;
+            }
+            if changed {
+                catalog::save_table(w, &t)?;
+            }
+        }
+        catalog::drop_collation(w, target)?;
+    }
+    Ok(())
+}
+
+fn expr_uses_collation(e: &Expr, name: &str) -> bool {
+    match e {
+        Expr::Collate { expr, collation, .. } => collation.text == name || expr_uses_collation(expr, name),
+        Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } => false,
+        Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().any(|x| expr_uses_collation(x, name)),
+        Expr::Not(x)
+        | Expr::Neg(x, _)
+        | Expr::Plus(x, _)
+        | Expr::IsNull { expr: x, .. }
+        | Expr::IsBool { expr: x, .. }
+        | Expr::IsUnknown { expr: x, .. }
+        | Expr::Cast { expr: x, .. } => expr_uses_collation(x, name),
+        Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } | Expr::SimilarTo { expr: left, pattern: right, .. } => {
+            expr_uses_collation(left, name) || expr_uses_collation(right, name)
+        }
+        Expr::Like { expr, pattern, escape, .. } => {
+            expr_uses_collation(expr, name)
+                || expr_uses_collation(pattern, name)
+                || escape.as_ref().is_some_and(|x| expr_uses_collation(x, name))
+        }
+        Expr::In { expr, list, .. } => expr_uses_collation(expr, name) || list.iter().any(|x| expr_uses_collation(x, name)),
+        Expr::Between { expr, low, high, .. } => {
+            expr_uses_collation(expr, name) || expr_uses_collation(low, name) || expr_uses_collation(high, name)
+        }
+        Expr::Subscript { expr, subs, .. } => {
+            expr_uses_collation(expr, name)
+                || subs.iter().any(|s| match s {
+                    Subscript::Index(x) => expr_uses_collation(x, name),
+                    Subscript::Slice(l, u) => l.iter().chain(u).any(|x| expr_uses_collation(x, name)),
+                })
+        }
+        Expr::Case { operand, whens, otherwise, .. } => {
+            operand.iter().chain(otherwise).any(|x| expr_uses_collation(x, name))
+                || whens.iter().any(|(w, t)| expr_uses_collation(w, name) || expr_uses_collation(t, name))
+        }
+        Expr::Scalar(s, _) | Expr::ArraySelect(s, _) | Expr::Exists(s) => select_uses_collation(s, name),
+        Expr::Quantified { expr, select, .. } => expr_uses_collation(expr, name) || select_uses_collation(select, name),
+        Expr::QuantifiedArray { expr, array, .. } => expr_uses_collation(expr, name) || expr_uses_collation(array, name),
+        Expr::Window { call, over, .. } => {
+            expr_uses_collation(call, name)
+                || over.partition.iter().chain(over.order.iter().map(|o| &o.expr)).any(|x| expr_uses_collation(x, name))
+        }
+        Expr::Call { args, agg, .. } => {
+            args.iter().any(|x| expr_uses_collation(x, name))
+                || agg.as_ref().is_some_and(|a| {
+                    a.order.iter().any(|o| expr_uses_collation(&o.expr, name))
+                        || a.filter.as_ref().is_some_and(|x| expr_uses_collation(x, name))
+                })
+        }
+    }
+}
+
+fn from_uses_collation(f: &From, name: &str) -> bool {
+    match f {
+        From::Table(_) => false,
+        From::Select { select, .. } => select_uses_collation(select, name),
+        From::Join { left, right, on, .. } => {
+            from_uses_collation(left, name)
+                || from_uses_collation(right, name)
+                || matches!(on, JoinOn::On(e) if expr_uses_collation(e, name))
+        }
+        From::Function(f) => f.args.iter().any(|e| expr_uses_collation(e, name)),
+    }
+}
+
+fn select_uses_collation(s: &Select, name: &str) -> bool {
+    s.with.iter().any(|w| select_uses_collation(&w.select, name))
+        || s.set.as_ref().is_some_and(|op| op.inputs.iter().any(|i| select_uses_collation(i, name)))
+        || s.items.iter().any(|it| matches!(it, SelectItem::Expr { expr, .. } if expr_uses_collation(expr, name)))
+        || s.from.as_ref().is_some_and(|f| from_uses_collation(f, name))
+        || s.filter.as_ref().is_some_and(|e| expr_uses_collation(e, name))
+        || s.group.iter().chain(&s.order).any(|o| expr_uses_collation(&o.expr, name))
+        || s.having.as_ref().is_some_and(|e| expr_uses_collation(e, name))
+        || s.windows.iter().any(|(_, o)| o.partition.iter().chain(o.order.iter().map(|x| &x.expr)).any(|e| expr_uses_collation(e, name)))
 }

@@ -2,7 +2,7 @@
 //! Same dokumenty i operacje na nich są w module `json`.
 
 use super::ast::BinOp;
-use super::expr::{Bound, Subqueries, Ty, Typed, coerce, eval, no_operator, output};
+use super::expr::{Bound, Subqueries, Ty, Typed, coerce, eval, no_operator, output, typed};
 use super::json::{self, Json, Node, Step, Tree, err};
 use super::types::{DataType, Value};
 use crate::error::{Result, sql_err, no_match};
@@ -49,7 +49,7 @@ const JSONB: Ty = Ty::Is(DataType::Jsonb);
 const TEXT: Ty = Ty::Is(DataType::Text);
 
 fn call(op: JsonOp, args: Vec<Bound>, ty: Ty) -> Typed {
-    (Bound::Json(Box::new(JsonCall { op, args })), ty)
+    typed(Bound::Json(Box::new(JsonCall { op, args })), ty)
 }
 
 fn is_text(t: Ty) -> bool {
@@ -174,7 +174,7 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
     // argument konkretnego typu JSON (literał bez typu przyjmuje ten typ)
     let of_type = |a: Typed, t: DataType| -> Result<Option<Bound>> {
         Ok(match coerce(a, t)? {
-            (e, Ty::Is(x)) if x == t => Some(e),
+            (e, Ty::Is(x), _) if x == t => Some(e),
             _ => None,
         })
     };
@@ -229,7 +229,7 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
             let target = of_type(args.remove(0), DataType::Jsonb)?.ok_or_else(missing)?;
             let mut list = vec![target, path, new];
             match flag {
-                Some((e, Ty::Is(DataType::Boolean))) => list.push(e),
+                Some((e, Ty::Is(DataType::Boolean), _)) => list.push(e),
                 Some(_) => return Err(missing()),
                 None => list.push(Bound::Const(Value::Boolean(name == "jsonb_set"))),
             }
@@ -245,7 +245,7 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
             let mut list = vec![doc];
             for a in args {
                 match coerce(a, DataType::Text)? {
-                    (e, t) if is_text(t) => list.push(e),
+                    (e, t, _) if is_text(t) => list.push(e),
                     _ => return Err(missing()),
                 }
             }
@@ -292,7 +292,7 @@ pub fn bind_variadic(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
         }
         ("jsonb_extract_path" | "jsonb_extract_path_text" | "json_extract_path" | "json_extract_path_text", 2) => {
             let doc = match coerce(args.remove(0), doc_type)? {
-                (e, Ty::Is(x)) if x == doc_type => e,
+                (e, Ty::Is(x), _) if x == doc_type => e,
                 _ => return Err(missing()),
             };
             let Some(arr) = text_array(args.remove(0))? else { return Err(missing()) };

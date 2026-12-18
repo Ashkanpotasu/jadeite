@@ -31,13 +31,16 @@ supported); Jadeite never silently does something different.
   cannot contain a `timestamptz` literal without an offset (`0A000`). In Rust, a `Value` printed outside a query is always in UTC. There is no `time with time zone` type and no `pg_timezone_names` view. Time zone rules are part of the library: if a new
   version changes the rules of a zone, recreate indexes on `AT TIME ZONE` expressions that use it.
 - **Special values:** `interval` has no infinity, and `numeric` has no `NaN` or infinity.
+- **Collations** (0.8.0): no `libc` provider, no custom ICU `rules` and no `ALTER COLLATION`. `LIKE`, `position` and `replace` with a
+  nondeterministic (case-insensitive) collation compare piece by piece, so they are slow on long text and do not use an index. Regular
+  expressions and `ILIKE` reject such collations, as in PostgreSQL.
 - **`SET`** supports only `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0) and the `hnsw.*` parameters.
 - **Size limits:** a primary key or index key is at most 512 bytes; a value is at most 1 GiB and is held in memory
   whole (no BLOB streaming).
 
 ## Indexes
 
-- **Not supported:** `COLLATE` and `CONCURRENTLY`. `ASC`/`DESC`, `NULLS FIRST/LAST` and `INCLUDE` work per key column
+- **Not supported:** `CONCURRENTLY`. `ASC`/`DESC`, `NULLS FIRST/LAST` and `INCLUDE` work per key column
   (0.5.0); GIN and HNSW do not take these options.
 - **Partial indexes** are used when the query's `WHERE` clearly contains the index condition. PostgreSQL also
   proves implications such as `x > 10` ⇒ `x > 5`.

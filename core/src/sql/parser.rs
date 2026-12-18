@@ -360,6 +360,31 @@ impl<'a> Parser<'a> {
         Ok(Name { text: name.text, pos: first.pos })
     }
 
+    /// Nazwa sortowania: `nazwa`, `public.nazwa` albo (poza CREATE/DROP) `pg_catalog.nazwa` i słowo `default`.
+    fn collation_name(&mut self, create_or_drop: bool) -> Result<Name> {
+        let pos = self.pos();
+        let part = |p: &mut Self| -> Result<Name> {
+            if !create_or_drop && matches!(p.peek(), Tok::Word(w) if w == "default") {
+                let p_pos = p.pos();
+                p.advance();
+                return Ok(Name { text: "default".into(), pos: p_pos });
+            }
+            p.name()
+        };
+        let first = part(self)?;
+        if !self.eat_op(".") {
+            return Ok(first);
+        }
+        if first.text == "information_schema" || (create_or_drop && first.text == "pg_catalog") {
+            return Err(sql_err_at("42501", format!("permission denied for schema {}", first.text), first.pos));
+        }
+        if first.text != "public" && (create_or_drop || first.text != "pg_catalog") {
+            return Err(sql_err_at("3F000", format!("schema \"{}\" does not exist", first.text), first.pos));
+        }
+        let name = part(self)?;
+        Ok(Name { text: name.text, pos })
+    }
+
     fn names(&mut self) -> Result<Vec<Name>> {
         self.expect_op("(")?;
         let list = self.comma_list(Self::name)?;
@@ -710,6 +735,14 @@ impl<'a> Parser<'a> {
                 let options = self.sequence_options(DataType::BigInt, true)?;
                 Ok(Statement::CreateSequence { name, if_not_exists, options })
             }
+            "create" if self.is_kw_at(1, "collation") => self.create_collation(),
+            "drop" if self.is_kw_at(1, "collation") => {
+                self.i += 2;
+                let if_exists = self.eat_kws(&["if", "exists"]);
+                let names = self.comma_list(|p| p.collation_name(true))?;
+                let cascade = self.cascade();
+                Ok(Statement::DropCollation { names, if_exists, cascade })
+            }
             "create" if self.is_kw_at(1, "index") || (self.is_kw_at(1, "unique") && self.is_kw_at(2, "index")) => {
                 self.create_index()
             }
@@ -959,6 +992,30 @@ impl<'a> Parser<'a> {
         Ok(SequenceOptions { increment, min, max, start, cycle })
     }
 
+    fn create_collation(&mut self) -> Result<Statement> {
+        self.i += 2;
+        let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
+        let name = self.collation_name(true)?;
+        let (from, options) = if self.eat_kw("from") {
+            (Some(self.collation_name(false)?), Vec::new())
+        } else {
+            self.expect_op("(")?;
+            let opts = if self.eat_op(")") {
+                Vec::new()
+            } else {
+                let list = self.comma_list(|p| {
+                    let key = p.name()?;
+                    let val = if p.eat_op("=") { p.option_value()? } else { "true".into() };
+                    Ok((key, val))
+                })?;
+                self.expect_op(")")?;
+                list
+            };
+            (None, opts)
+        };
+        Ok(Statement::CreateCollation { name, if_not_exists, from, options })
+    }
+
     fn create_index(&mut self) -> Result<Statement> {
         self.advance();
         let unique = self.eat_kw("unique");
@@ -983,10 +1040,11 @@ impl<'a> Parser<'a> {
         }
         self.expect_op("(")?;
         let mut opclasses = Vec::new();
+        let mut collations = Vec::new();
         let mut options = Vec::new();
         let parts = self.comma_list(|p| {
             let part = p.index_part()?;
-            p.reject(&["collate"])?;
+            collations.push(if p.eat_kw("collate") { Some(p.collation_name(false)?) } else { None });
             // klasa operatorów: nazwa, która nie jest ASC/DESC/NULLS
             let named = match p.peek() {
                 Tok::Word(w) => !["asc", "desc", "nulls"].contains(&w.as_str()) && !RESERVED.contains(&w.as_str()),
@@ -1034,7 +1092,7 @@ impl<'a> Parser<'a> {
             }
             false => None,
         };
-        Ok(Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, options, include, opclasses, with, predicate })
+        Ok(Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, options, include, opclasses, collations, with, predicate })
     }
 
     /// Kolumna, `(wyrażenie)` albo wywołanie funkcji.
@@ -1118,7 +1176,7 @@ impl<'a> Parser<'a> {
         };
         let max = int_max(ty);
         let sequence = serial.map(|_| (None, SequenceOptions { increment: 1, min: 1, max, start: 1, cycle: false }));
-        let mut col = ColumnSpec { name: name.clone(), ty, not_null: serial.is_some(), default: None, sequence };
+        let mut col = ColumnSpec { name: name.clone(), ty, collation: None, not_null: serial.is_some(), default: None, sequence };
         let mut nullable = false;
         loop {
             let constraint = if self.eat_kw("constraint") { Some(self.name()?) } else { None };
@@ -1187,8 +1245,16 @@ impl<'a> Parser<'a> {
                     return Err(sql_err_at("42601", msg, pos));
                 }
                 col.not_null = true;
+            } else if self.eat_kw("collate") {
+                if constraint.is_some() {
+                    return Err(self.unexpected());
+                }
+                if col.collation.replace(self.collation_name(false)?).is_some() {
+                    let msg = format!("multiple COLLATE declarations for column \"{}\" of table \"{}\"", name.text, t.name.text);
+                    return Err(sql_err_at("42601", msg, pos));
+                }
             } else {
-                self.reject(&["collate", "deferrable", "initially"])?;
+                self.reject(&["deferrable", "initially"])?;
                 if constraint.is_some() {
                     return Err(self.unexpected());
                 }
@@ -1623,9 +1689,9 @@ impl<'a> Parser<'a> {
         let column = self.name()?;
         if self.eat_kw("type") || self.eat_kws(&["set", "data", "type"]) {
             let ty = self.type_name()?;
-            self.reject(&["collate"])?;
+            let collation = if self.eat_kw("collate") { Some(self.collation_name(false)?) } else { None };
             let using = if self.eat_kw("using") { Some(self.without_subqueries("transform expression", Self::expr)?) } else { None };
-            Ok(Alter::Type { column, ty, using })
+            Ok(Alter::Type { column, ty, collation, using })
         } else if self.eat_kws(&["set", "default"]) {
             let start = self.pos();
             let e = self.without_subqueries("DEFAULT expression", Self::expr)?;
@@ -1776,9 +1842,10 @@ impl<'a> Parser<'a> {
         let pos = self.pos();
         self.expect_kw("conflict")?;
         let target = if self.eat_op("(") {
+            let mut collations = Vec::new();
             let parts = self.comma_list(|p| {
                 let part = p.index_part()?;
-                p.reject(&["collate"])?;
+                collations.push(if p.eat_kw("collate") { Some(p.collation_name(false)?) } else { None });
                 let named = match p.peek() {
                     Tok::Word(w) => !RESERVED.contains(&w.as_str()),
                     Tok::Quoted(_) => true,
@@ -1794,7 +1861,7 @@ impl<'a> Parser<'a> {
                 true => Some(self.without_subqueries("index predicate", Self::expr)?),
                 false => None,
             };
-            Some(ConflictTarget::Columns { parts, predicate })
+            Some(ConflictTarget::Columns { parts, collations, predicate })
         } else if self.eat_kw("on") {
             self.expect_kw("constraint")?;
             Some(ConflictTarget::Constraint(self.name()?))
@@ -2768,6 +2835,10 @@ impl<'a> Parser<'a> {
             }
             bp::IS => self.is_test(left, lh),
             bp::RANGE => self.range_test(left, lh),
+            bp::NEG if self.eat_kw("collate") => {
+                let collation = self.collation_name(false)?;
+                Ok((Expr::Collate { expr: bx(left), collation, pos }, self.check_height(lh + 1)?))
+            }
             bp::NEG if self.is_kw("at") => {
                 // `x AT TIME ZONE strefa` = timezone(strefa, x), `x AT LOCAL` = timezone(x)
                 self.advance();

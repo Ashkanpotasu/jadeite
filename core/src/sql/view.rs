@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use super::ast::{Alter, CheckOption, From, Name, Select, Statement};
 use super::catalog::{self, Column, Dependency, Table, View};
+use super::collation::Derivation;
 use super::exec::{ColumnInfo, Env, failing_row, set_detail};
 use super::expr::{Binder, Bound, ScopeTable, Session, Subqueries, eval, eval_bool};
 use super::sets;
@@ -222,12 +223,12 @@ pub(super) fn normalize(text: &str, rec: &Recorder) -> Result<String> {
 }
 
 /// Planuje zapytanie widoku i zbiera, z czego korzysta.
-pub(super) fn plan_recorded(w: &mut WriteView, env: Env, query: &Select) -> Result<(Vec<ColumnInfo>, Recorder)> {
+pub(super) fn plan_recorded(w: &mut WriteView, env: Env, query: &Select) -> Result<(Vec<ColumnInfo>, Vec<Derivation>, Recorder)> {
     let session = Session::new(w, &env.shared.objects, env.private, false).with_recorder();
     // poziom 1: tak głęboko będzie leżało to zapytanie, gdy ktoś przeczyta widok
     let _literals = zone::literals(zone::Literals::Stored);
-    let (_, columns) = plan::select(plan::Context { level: 1, ..env.context(&session) }, query, &[])?;
-    Ok((columns, session.into_recorder()))
+    let (plan, columns) = plan::select(plan::Context { level: 1, ..env.context(&session) }, query, &[])?;
+    Ok((columns, plan.item_derivations, session.into_recorder()))
 }
 
 pub(super) fn parse_query(text: &str) -> Result<Select> {
@@ -281,11 +282,11 @@ pub fn create_view(
     if old.is_some() && !or_replace {
         return Err(sql_err_at("42P07", format!("relation \"{}\" already exists", name.text), name.pos));
     }
-    let (columns, rec) = plan_recorded(w, env, &parse_query(text)?)?;
+    let (columns, _, rec) = plan_recorded(w, env, &parse_query(text)?)?;
     let columns = view_columns(columns, names, "CREATE VIEW specifies more column names than columns")?;
     // zapisany tekst planujemy jeszcze raz: tak samo będzie wiązany przy każdym użyciu
     let text = normalize(text, &rec)?;
-    let (again, rec) = plan_recorded(w, env, &parse_query(&text)?)?;
+    let (again, _, rec) = plan_recorded(w, env, &parse_query(&text)?)?;
     if again.len() != columns.len() || again.iter().zip(&columns).any(|(a, c)| a.data_type != c.data_type) {
         return Err(sql_err("XX000", format!("view \"{}\" changed its columns when its text was normalized", name.text)));
     }
@@ -673,6 +674,7 @@ enum Base {
 struct Level {
     base: Base,
     items: Vec<Bound>,
+    derivs: Vec<Derivation>,
     filter: Option<Bound>,
 }
 
@@ -706,7 +708,8 @@ fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Resu
     let (base, shape) = match session.view(&r.name)? {
         Some(v) if v.materialized => return Ok(Err(SINGLE)),
         Some(v) => {
-            let shape = sets::derived(&v.name, &[], v.columns.clone(), 0)?;
+            let derivs: Vec<_> = b.subquery_columns(&v.query)?.1.into_iter().map(|c| c.1).collect();
+            let shape = sets::derived_with(&v.name, &[], v.columns.clone(), &derivs, 0)?;
             (Base::View(v), shape)
         }
         None => {
@@ -719,7 +722,7 @@ fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Resu
     let aggregates = RefCell::new(Vec::new());
     let windows = RefCell::new(Vec::new());
     let b = Binder { tables: &tables, aggregates: Some(&aggregates), windows: Ok(&windows), named_windows: &q.windows, ..*b };
-    let (items, _, _) = plan::bind_items(&b, &q.items, &[])?;
+    let (items, derivs, _, _) = plan::bind_items_with_derivations(&b, &q.items, &[])?;
     if !aggregates.borrow().is_empty() {
         return Ok(Err("Views that return aggregate functions are not automatically updatable."));
     }
@@ -731,7 +734,7 @@ fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Resu
     }
     let b = Binder { aggregates: None, ..b };
     let filter = q.filter.as_ref().map(|f| b.boolean(f, "WHERE")).transpose()?;
-    Ok(Ok(Level { base, items, filter }))
+    Ok(Ok(Level { base, items, derivs, filter }))
 }
 
 /// `above`: widok nad tym ma `CASCADED CHECK OPTION` (albo sam jest pod takim).
@@ -781,7 +784,7 @@ fn resolve(b: &Binder, v: &View, op: Op, above: bool, depth: usize) -> Result<Wr
         }
         w.filter.push(f);
     }
-    w.shape = sets::derived(&v.name, &[], v.columns.clone(), 0)?;
+    w.shape = sets::derived_with(&v.name, &[], v.columns.clone(), &level.derivs, 0)?;
     Ok(w)
 }
 

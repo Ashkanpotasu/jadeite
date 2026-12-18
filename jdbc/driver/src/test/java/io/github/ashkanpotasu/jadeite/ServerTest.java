@@ -609,7 +609,10 @@ class ServerTest {
         try (Socket silent = new Socket()) {
             // nadmiarowe połączenie nie wysyła ani bajtu – serwer obsługuje odmowę poza acceptThread
             silent.connect(new InetSocketAddress("127.0.0.1", server.port()));
-            Thread.sleep(100);
+            // połączenia są przyjmowane po kolei, więc odmowa dla następnego znaczy, że silent też już ją dostał
+            // (zwykłe czekanie nie wystarczało: na zajętej maszynie silent zajmował miejsce zwolnione przez first)
+            SQLException refused = assertThrows(SQLException.class, () -> open("stall.jdt").close());
+            assertEquals("53300", refused.getSQLState());
             first.close();
             // kolejny klient powinien się połączyć szybko, mimo że silent jeszcze wisi w RejectTask (2 s timeout)
             long start = System.nanoTime();

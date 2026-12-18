@@ -12,20 +12,21 @@ use super::order;
 use super::ast::{BinOp, JoinKind, SetKind};
 use super::catalog::Table;
 use super::interval::Interval;
-use super::codec::{ALL_COLUMNS, Columns, decode_columns, decode_row, push_key, push_nullable};
+use super::codec::{ALL_COLUMNS, Columns, decode_columns, decode_row, push_nullable, push_nullable_collated, row_key};
+use super::collation::Collation;
 use super::plan::LockPlan;
 use crate::rowlock;
 use super::json::{self, Tree};
 use super::jsonfn;
 use super::vecfn;
-use super::expr::{AggKind, Aggregate, Bound, RunSubquery, Subqueries, Subquery, SubqueryKind, eval, eval_bool, quantified};
+use super::expr::{AggKind, Aggregate, Bound, RunSubquery, Subqueries, Subquery, SubqueryKind, InExpr, eval, eval_bool, quantified_with};
 use super::numeric::Numeric;
 use super::plan::{GroupPlan, Join, Node, NodeKind, SelectPlan, SortKey};
 use super::rowcmp;
 use super::sets::{Recursive, SetPlan};
 use super::srf::Scan;
 use super::array::{self, Array};
-use super::types::{DataType, Value, compare, float_overflow, out_of_range, real};
+use super::types::{DataType, Value, float_overflow, out_of_range, real};
 use super::settings::Settings;
 use super::window;
 use super::zone;
@@ -108,7 +109,7 @@ impl<'a> Cx<'a> {
         let rows = self.rows(q.plan.clone(), &q.kind)?;
         let mut index: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
         for (i, row) in rows.iter().enumerate() {
-            let key = if row.iter().any(Value::is_null) { Vec::new() } else { bucket(row) };
+            let key = if row.iter().any(Value::is_null) { Vec::new() } else { bucket(row, q.kind.collations()) };
             index.entry(key).or_default().push(i);
         }
         Ok(q.cache.get_or_init(|| Results { values: Vec::new(), rows, index, has_null: false }))
@@ -128,7 +129,7 @@ impl<'a> Cx<'a> {
         let mut r = Results { has_null: values.iter().any(Value::is_null), values, rows: Vec::new(), index: HashMap::new() };
         if matches!(q.kind, SubqueryKind::Compare { op: BinOp::Eq, all: false, .. } | SubqueryKind::Compare { op: BinOp::Ne, all: true, .. }) {
             for (i, v) in r.values.iter().enumerate().filter(|(_, v)| !v.is_null()) {
-                r.index.entry(bucket([v])).or_default().push(i);
+                r.index.entry(bucket([v], q.kind.collations())).or_default().push(i);
             }
         }
         Ok(q.cache.get_or_init(|| r))
@@ -149,31 +150,33 @@ impl<'a> Cx<'a> {
         let mut out = Vec::with_capacity(parts.len());
         for p in parts {
             out.push(match p {
-                Bound::Compare(op, l, r) => match (&**l, &**r) {
+                Bound::Compare(op, coll, l, r) => match (&**l, &**r) {
                     (c, Bound::Subquery(q)) if keyed(c) && q.outer.is_empty() => {
-                        Bound::Compare(*op, l.clone(), Box::new(Bound::Const(self.run(q, None, &[])?)))
+                        Bound::Compare(*op, coll.clone(), l.clone(), Box::new(Bound::Const(self.run(q, None, &[])?)))
                     }
                     (Bound::Subquery(q), c) if keyed(c) && q.outer.is_empty() => {
-                        Bound::Compare(*op, Box::new(Bound::Const(self.run(q, None, &[])?)), r.clone())
+                        Bound::Compare(*op, coll.clone(), Box::new(Bound::Const(self.run(q, None, &[])?)), r.clone())
                     }
                     _ => p.clone(),
                 },
                 Bound::Subquery(q) => match &q.kind {
-                    SubqueryKind::Compare { expr, op: BinOp::Eq, all: false } if keyed(expr) && q.outer.is_empty() => {
+                    SubqueryKind::Compare { expr, op: BinOp::Eq, all: false, collation } if keyed(expr) && q.outer.is_empty() => {
                         let r = self.cached(q)?;
                         if r.values.len() > MAX_LOOKUPS {
                             continue;
                         }
                         let list = r.values.iter().map(|v| Bound::Const(v.clone())).collect();
-                        Bound::In { expr: Box::new(expr.clone()), list, not: false }
+                        Bound::In(Box::new(InExpr { expr: expr.clone(), list, not: false, collation: collation.clone() }))
                     }
-                    SubqueryKind::CompareRow { exprs, op: BinOp::Eq, all: false, single } if exprs.iter().any(keyed) && q.outer.is_empty() => {
+                    SubqueryKind::CompareRow { exprs, op: BinOp::Eq, all: false, single, collations } if exprs.iter().any(keyed) && q.outer.is_empty() => {
                         let r = self.cached_rows(q)?;
                         if r.rows.len() > if *single { 1 } else { MAX_LOOKUPS } {
                             continue; // drugi wiersz zgłosi jako błąd sam warunek
                         }
-                        let equal = |(e, v): (&Bound, &Value)| Bound::Compare(BinOp::Eq, Box::new(e.clone()), Box::new(Bound::Const(v.clone())));
-                        Bound::Or(r.rows.iter().map(|row| Bound::And(exprs.iter().zip(row).map(equal).collect())).collect())
+                        let equal = |((e, v), c): ((&Bound, &Value), &Collation)| {
+                            Bound::Compare(BinOp::Eq, c.clone(), Box::new(e.clone()), Box::new(Bound::Const(v.clone())))
+                        };
+                        Bound::Or(r.rows.iter().map(|row| Bound::And(exprs.iter().zip(row).zip(collations).map(equal).collect())).collect())
                     }
                     _ => continue,
                 },
@@ -239,21 +242,21 @@ impl<'a> Cx<'a> {
 
 impl RunSubquery for Cx<'_> {
     fn run_row(&self, q: &Subquery, left: &[Value], row: &[Value]) -> Result<Value> {
-        let SubqueryKind::CompareRow { op, all, single, .. } = &q.kind else { unreachable!("called only for row comparisons") };
+        let SubqueryKind::CompareRow { op, all, single, collations, .. } = &q.kind else { unreachable!("called only for row comparisons") };
         if !q.outer.is_empty() {
             let rows = self.rows(q.plan_for(row), &q.kind)?;
-            return if *single { rowcmp::single(left, *op, &rows) } else { Ok(rowcmp::quantified(left, *op, *all, rows.iter())) };
+            return if *single { rowcmp::single_with(left, *op, collations, &rows) } else { Ok(rowcmp::quantified_with(left, *op, collations, *all, rows.iter())) };
         }
         let r = self.cached_rows(q)?;
         if *single {
-            return rowcmp::single(left, *op, &r.rows);
+            return rowcmp::single_with(left, *op, collations, &r.rows);
         }
         if !matches!((op, all), (BinOp::Eq, false) | (BinOp::Ne, true)) || left.iter().any(Value::is_null) {
-            return Ok(rowcmp::quantified(left, *op, *all, r.rows.iter()));
+            return Ok(rowcmp::quantified_with(left, *op, collations, *all, r.rows.iter()));
         }
         // IN / NOT IN: wystarczy porównać z wierszami o tym samym skrócie i z tymi, które mają NULL
         let hits = |key: &[u8]| r.index.get(key).into_iter().flatten().map(|&i| &r.rows[i]);
-        Ok(rowcmp::quantified(left, *op, *all, hits(&bucket(left)).chain(hits(&[]))))
+        Ok(rowcmp::quantified_with(left, *op, collations, *all, hits(&bucket(left, collations)).chain(hits(&[]))))
     }
 
     fn param(&self, i: usize) -> &Value {
@@ -264,13 +267,13 @@ impl RunSubquery for Cx<'_> {
         let fresh;
         let values = if q.outer.is_empty() {
             let r = self.cached(q)?;
-            if let (SubqueryKind::Compare { op, all, .. }, Some(left), false) = (&q.kind, left, r.index.is_empty())
+            if let (SubqueryKind::Compare { op, all, collation, .. }, Some(left), false) = (&q.kind, left, r.index.is_empty())
                 && !left.is_null()
             {
                 // IN / NOT IN: wystarczy porównać z wartościami o tym samym skrócie
-                let hits = r.index.get(&bucket([left])).map_or(&[][..], |v| v);
+                let hits = r.index.get(&bucket([left], q.kind.collations())).map_or(&[][..], |v| v);
                 let hits = hits.iter().map(|&i| &r.values[i]);
-                return Ok(quantified(left, *op, *all, hits.chain(r.has_null.then_some(&Value::Null))));
+                return Ok(quantified_with(collation, left, *op, *all, hits.chain(r.has_null.then_some(&Value::Null))));
             }
             &r.values
         } else {
@@ -295,7 +298,7 @@ impl RunSubquery for Cx<'_> {
                 }
                 None => Array::new(*elem, values.to_vec()).into(),
             }),
-            (SubqueryKind::Compare { op, all, .. }, Some(left)) => Ok(quantified(left, *op, *all, values.iter())),
+            (SubqueryKind::Compare { op, all, collation, .. }, Some(left)) => Ok(quantified_with(collation, left, *op, *all, values.iter())),
             _ if values.len() > 1 => Err(too_many_rows()),
             _ => Ok(values.first().cloned().unwrap_or(Value::Null)),
         }
@@ -308,9 +311,9 @@ pub fn too_many_rows() -> Error {
 
 /// Skrót wartości: równe wartości (także różnych typów, np. 1 i 1.0) mają ten sam skrót.
 /// W drugą stronę nie musi to być prawdą, więc trafienia trzeba jeszcze porównać.
-fn bucket<'v>(values: impl IntoIterator<Item = &'v Value>) -> Vec<u8> {
+fn bucket<'v>(values: impl IntoIterator<Item = &'v Value>, collations: &'v [Collation]) -> Vec<u8> {
     let mut out = Vec::new();
-    for v in values {
+    for (v, coll) in with_collations(values, collations) {
         match (v.as_f64(), v.as_moment()) {
             (Some(n), _) => {
                 let n = if n.is_nan() { f64::NAN } else { n + 0.0 }; // -0.0 + 0.0 = 0.0
@@ -318,7 +321,7 @@ fn bucket<'v>(values: impl IntoIterator<Item = &'v Value>) -> Vec<u8> {
             }
             // `timestamp` może się równać `timestamptz`, więc oba idą jako ta sama chwila w strefie sesji
             (_, Some(t)) => out.extend(if matches!(v, Value::Timestamptz(_)) { t } else { zone::to_utc(t) }.to_be_bytes()),
-            _ => push_nullable(&mut out, v),
+            _ => push_equal(&mut out, v, coll),
         }
     }
     out
@@ -384,7 +387,7 @@ impl SetState {
             for (plan, casts) in &s.inputs[1..] {
                 let mut query = Query::new(plan.clone());
                 while let Some(row) = next_input(&mut query, casts.as_ref(), cx)? {
-                    *counts.entry(group_key(&row)).or_insert(0) += 1;
+                    *counts.entry(group_key_with(&row, &s.collations)).or_insert(0) += 1;
                 }
             }
             self.right = Some(counts);
@@ -400,7 +403,7 @@ impl SetState {
             if s.kind == SetKind::Union && s.all {
                 return Ok(Some(row));
             }
-            let key = group_key(&row);
+            let key = group_key_with(&row, &s.collations);
             if let Some(right) = &mut self.right {
                 let hit = match right.get_mut(&key) {
                     Some(0) | None => false,
@@ -440,7 +443,7 @@ impl RecursiveState {
             for (plan, casts) in inputs {
                 let mut query = Query::new(plan.clone());
                 while let Some(row) = next_input(&mut query, casts.as_ref(), cx)? {
-                    if r.all || self.seen.insert(group_key(&row)) {
+                    if r.all || self.seen.insert(group_key_with(&row, &r.collations)) {
                         rows.push(row);
                     }
                 }
@@ -458,6 +461,8 @@ struct JoinState {
     right_needed: Option<Vec<bool>>,
     /// To samo, gdy prawa strona jest tabelą.
     right_columns: Columns,
+    /// Sortowania kluczy złączenia, gdy prawa strona jest wczytana z tablicą skrótów.
+    collations: Vec<Collation>,
     /// Bieżący lewy wiersz i kandydaci z prawej.
     current: Option<Current>,
     /// RIGHT/FULL: które prawe wiersze znalazły parę.
@@ -590,6 +595,7 @@ impl State {
                 right_needed: None,
                 right_columns: ALL_COLUMNS,
                 current: None,
+                collations: Vec::new(),
                 matched: Vec::new(),
                 tail: None,
             })),
@@ -820,7 +826,7 @@ impl JoinState {
         let Some(hash) = hash else { return Ok(Candidates::All(0..rows.len())) };
         let key = project(j.keys.iter().map(|k| &k.0), row, Some(cx))?;
         // NULL nigdy nie jest równy, więc taki wiersz nie ma pary
-        let hits = if key.iter().any(Value::is_null) { None } else { hash.get(&bucket(&key)) };
+        let hits = if key.iter().any(Value::is_null) { None } else { hash.get(&bucket(&key, &self.collations)) };
         Ok(Candidates::Hits(hits.cloned().unwrap_or_default(), 0))
     }
 
@@ -833,13 +839,14 @@ impl JoinState {
         if let Some(needed) = &self.right_needed {
             state.prune(&j.right, needed.clone());
         }
+        self.collations = j.keys.iter().map(|k| k.2.clone()).collect();
         let mut rows = Vec::new();
         let mut index: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
         while let Some(row) = state.next(&j.right, cx)? {
             if !j.keys.is_empty() {
                 let key = project(j.keys.iter().map(|k| &k.1), &row, Some(cx))?;
                 if !key.iter().any(Value::is_null) {
-                    index.entry(bucket(&key)).or_default().push(rows.len());
+                    index.entry(bucket(&key, &self.collations)).or_default().push(rows.len());
                 }
             }
             rows.push(row);
@@ -855,8 +862,8 @@ impl JoinState {
 /// `key` = lewe strony równości, których prawa strona jest kolumną. `None`, gdy te kolumny nie mają klucza ani indeksu.
 #[allow(clippy::type_complexity)]
 fn lookup(j: &Join, t: &Table, key: Vec<Value>, columns: Columns, cx: &Cx) -> Result<Option<(Vec<Vec<Value>>, usize)>> {
-    let own = j.keys.iter().map(|k| &k.1).filter(|r| matches!(r, Bound::Column(_)));
-    let parts = own.zip(key).map(|(r, v)| Bound::Compare(BinOp::Eq, Box::new(r.clone()), Box::new(Bound::Const(v)))).collect();
+    let own = j.keys.iter().filter(|k| matches!(k.1, Bound::Column(_)));
+    let parts = own.zip(key).map(|((_, r, c), v)| Bound::Compare(BinOp::Eq, c.clone(), Box::new(r.clone()), Box::new(Bound::Const(v)))).collect();
     let Some(access) = equality_access(t, &Bound::And(parts), Some(cx))? else { return Ok(None) };
     let mut cursor = Cursor::new(t, access, false);
     let (mut out, mut size) = (Vec::new(), 0);
@@ -998,7 +1005,7 @@ impl Query {
         }
         // klucze wierszy do blokad `FOR UPDATE`
         for t in self.plan.locking.iter().flat_map(|l| &l.targets) {
-            t.key.iter().for_each(|&c| needed[t.offset + c] = true);
+            t.table.primary_key.iter().for_each(|&c| needed[t.offset + c] = true);
         }
         state.prune(from, needed);
     }
@@ -1026,7 +1033,7 @@ impl Query {
                 false => project(&self.plan.items, &row, Some(cx))?,
             };
             if let Some(seen) = &mut self.seen
-                && !seen.insert(group_key(&out))
+                && !seen.insert(group_key_with(&out, &self.plan.distinct_collations))
             {
                 continue;
             }
@@ -1057,7 +1064,7 @@ impl Query {
                 // każdy klucz liczony raz: wyrażenie z losowością dałoby za drugim razem co innego
                 let keys = g.keys.iter().map(|e| eval(e, &row, Some(cx))).collect::<Result<Vec<_>>>()?;
                 key.clear();
-                keys[..g.distinct_keys].iter().for_each(|v| push_nullable(&mut key, v));
+                keys[..g.distinct_keys].iter().zip(&g.key_collations).for_each(|(v, c)| push_equal(&mut key, v, c));
                 match index.get(&key) {
                     Some(&i) => i,
                     None => {
@@ -1112,9 +1119,8 @@ fn lock_rows(l: &LockPlan, row: &[Value]) -> Result<bool> {
         return Ok(true); // już przy starcie zapytania
     }
     for t in &l.targets {
-        let mut key = Vec::with_capacity(16);
-        t.key.iter().for_each(|&c| push_key(&mut key, &row[t.offset + c]));
-        if !rowlock::lock_row(&t.table, key, t.mode, t.wait)? {
+        let key = row_key(&t.table, &row[t.offset..]);
+        if !rowlock::lock_row(&t.table.name, key, t.mode, t.wait)? {
             return Ok(false);
         }
     }
@@ -1129,8 +1135,8 @@ pub fn compare_keys(order: &[SortKey], a: &[Value], b: &[Value]) -> Ordering {
         (true, false) => Ordering::Greater,
         (false, true) if o.nulls_first => Ordering::Greater,
         (false, true) => Ordering::Less,
-        _ if o.desc => compare(b, a),
-        _ => compare(a, b),
+        _ if o.desc => o.collation.compare_value(b, a),
+        _ => o.collation.compare_value(a, b),
     });
     per_key.fold(Ordering::Equal, Ordering::then)
 }
@@ -1156,6 +1162,24 @@ fn columns(items: &[Bound]) -> impl Iterator<Item = usize> {
         Bound::Column(c) => Some(*c),
         _ => None,
     })
+}
+
+/// Dopisuje do klucza, według którego porównujemy tylko równość. Przy sortowaniu deterministycznym równe są tylko te same
+/// bajty, więc wystarczy zwykły zapis; liczenie klucza ICU byłoby tu zbędnym kosztem.
+fn push_equal(out: &mut Vec<u8>, v: &Value, coll: &Collation) {
+    if coll.is_deterministic() { push_nullable(out, v) } else { push_nullable_collated(out, v, coll) }
+}
+
+/// Wartości z ich sortowaniami; brakujące sortowania to domyślne.
+fn with_collations<'v>(values: impl IntoIterator<Item = &'v Value>, collations: &'v [Collation]) -> impl Iterator<Item = (&'v Value, &'v Collation)> {
+    values.into_iter().zip(collations.iter().chain(std::iter::repeat(Collation::DEFAULT)))
+}
+
+/// Bajty równe dokładnie wtedy, gdy wartości są równe w swoich sortowaniach (NULL równy NULL, 1.0 równe 1.00).
+pub fn group_key_with(values: &[Value], collations: &[Collation]) -> Vec<u8> {
+    let mut out = Vec::new();
+    with_collations(values, collations).for_each(|(v, c)| push_equal(&mut out, v, c));
+    out
 }
 
 /// Bajty równe dokładnie wtedy, gdy wartości są równe (NULL równy NULL, 1.0 równe 1.00).
@@ -1227,10 +1251,11 @@ impl Accumulator {
         };
         let v1 = eval(arg, row, cx)?;
         let v2 = a.arg2.as_ref().map(|e| eval(e, row, cx)).transpose()?;
-        self.add_values(a.kind, a.distinct, v1, v2)
+        self.add_values(a, v1, v2)
     }
 
-    fn add_values(&mut self, kind: AggKind, distinct: bool, v1: Cow<'_, Value>, v2: Option<Cow<'_, Value>>) -> Result<()> {
+    fn add_values(&mut self, a: &Aggregate, v1: Cow<'_, Value>, v2: Option<Cow<'_, Value>>) -> Result<()> {
+        let kind = a.kind;
         let is_object = matches!(kind, AggKind::JsonbObjectAgg | AggKind::JsonObjectAgg);
         if is_object && v1.is_null() {
             let (code, msg) = if kind == AggKind::JsonbObjectAgg {
@@ -1244,11 +1269,11 @@ impl Accumulator {
         if v1.is_null() && !keeps_null {
             return Ok(());
         }
-        if distinct {
+        if a.distinct {
             let mut key = Vec::new();
-            push_nullable(&mut key, &v1);
+            push_equal(&mut key, &v1, &a.collation);
             if let Some(v2) = &v2 {
-                push_nullable(&mut key, v2);
+                push_equal(&mut key, v2, &a.collation);
             }
             if !self.seen.insert(key) {
                 return Ok(());
@@ -1351,7 +1376,7 @@ impl Accumulator {
                     AggKind::Min | AggKind::BoolAnd => Ordering::Less,
                     _ => Ordering::Greater,
                 };
-                if self.best.is_null() || compare(&v1, &self.best) == wins {
+                if self.best.is_null() || a.collation.compare_value(&v1, &self.best) == wins {
                     self.best = v1.into_owned();
                 }
             }
@@ -1431,7 +1456,7 @@ impl Accumulator {
                 if a.arg.is_none() {
                     inner.count += 1;
                 } else {
-                    inner.add_values(a.kind, a.distinct, Cow::Owned(v1), v2.map(Cow::Owned))?;
+                    inner.add_values(a, Cow::Owned(v1), v2.map(Cow::Owned))?;
                 }
             }
             return inner.finish(a);
@@ -1517,7 +1542,7 @@ impl Accumulator {
                 if a.order.is_empty() && elem.require(true).is_ok() =>
             {
                 match &self.best {
-                    Value::Array(arr) => Value::from(arr.sort(false, false)),
+                    Value::Array(arr) => Value::from(arr.sort_with(false, false, &a.collation)),
                     v => v.clone(),
                 }
             }

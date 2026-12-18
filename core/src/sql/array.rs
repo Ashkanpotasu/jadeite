@@ -18,7 +18,8 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 
-use super::types::{DataType, Value, compare, parse_text};
+use super::collation::Collation;
+use super::types::{DataType, Value, parse_text};
 use crate::error::{Error, Result, sql_err};
 
 /// Najwięcej wymiarów (jak `MAXDIM` w PostgreSQL).
@@ -376,8 +377,12 @@ impl Array {
 
     /// Dopisuje klucz (kolejność jak `array_cmp` w PostgreSQL – opis na początku modułu).
     pub(crate) fn push_key(&self, out: &mut Vec<u8>) {
+        self.push_key_with(out, &Collation::default());
+    }
+
+    pub(crate) fn push_key_with(&self, out: &mut Vec<u8>, coll: &Collation) {
         for v in &self.items {
-            super::codec::push_nullable(out, v);
+            super::codec::push_nullable_collated(out, v, coll);
         }
         out.push(0);
         out.push(self.dims.len() as u8);
@@ -458,15 +463,17 @@ impl Array {
     }
 
     /// `a @> b`: każdy element `b` występuje w `a` (NULL nigdy nie jest równy niczemu, jak w PostgreSQL).
-    pub(crate) fn contains(&self, other: &Array) -> bool {
-        other.items.iter().all(|y| !y.is_null() && self.items.iter().any(|x| !x.is_null() && compare(x, y) == Ordering::Equal))
+    pub(crate) fn contains_with(&self, other: &Array, coll: &Collation) -> bool {
+        other.items.iter().all(|y| {
+            !y.is_null() && self.items.iter().any(|x| !x.is_null() && coll.compare_value(x, y) == Ordering::Equal)
+        })
     }
 
     /// `a && b`: istnieje element różny od NULL wspólny dla obu tablic.
-    pub(crate) fn overlaps(&self, other: &Array) -> bool {
-        self.items
-            .iter()
-            .any(|x| !x.is_null() && other.items.iter().any(|y| !y.is_null() && compare(x, y) == Ordering::Equal))
+    pub(crate) fn overlaps_with(&self, other: &Array, coll: &Collation) -> bool {
+        self.items.iter().any(|x| {
+            !x.is_null() && other.items.iter().any(|y| !x.is_null() && !y.is_null() && coll.compare_value(x, y) == Ordering::Equal)
+        })
     }
 
     /// `array_ndims(a)`: liczba wymiarów albo `None` dla pustej tablicy.
@@ -508,7 +515,7 @@ impl Array {
     }
 
     /// `array_position(a, elem [, start])`: pierwszy indeks elementu w tablicy 1D (NULL pasuje do NULL).
-    pub(crate) fn position(&self, needle: &Value, start: Option<i32>) -> Result<Option<i32>> {
+    pub(crate) fn position_with(&self, needle: &Value, start: Option<i32>, coll: &Collation) -> Result<Option<i32>> {
         if self.dims.len() > 1 {
             return Err(sql_err("0A000", "searching for elements in multidimensional arrays is not supported"));
         }
@@ -518,7 +525,7 @@ impl Array {
             _ => 0,
         };
         for (i, v) in self.items.iter().enumerate().skip(skip) {
-            if same_element(v, needle) {
+            if same_element(v, needle, coll) {
                 return Ok(Some((i64::from(d.lower) + i as i64) as i32));
             }
         }
@@ -526,25 +533,25 @@ impl Array {
     }
 
     /// `width_bucket(x, progi)`: ile progów (posortowanych rosnąco) jest nie większych niż `x`.
-    pub(crate) fn width_bucket(&self, x: &Value) -> Result<i32> {
+    pub(crate) fn width_bucket_with(&self, x: &Value, coll: &Collation) -> Result<i32> {
         if self.dims.len() > 1 {
             return Err(sql_err("2202E", "thresholds must be one-dimensional array"));
         }
         if self.items.iter().any(Value::is_null) {
             return Err(sql_err("22004", "thresholds array must not contain NULLs"));
         }
-        Ok(self.items.partition_point(|t| compare(t, x).is_le()) as i32)
+        Ok(self.items.partition_point(|t| coll.compare_value(t, x).is_le()) as i32)
     }
 
     /// `array_positions(a, elem)`: wszystkie indeksy pasujących elementów w tablicy 1D (jako `int[]`).
-    pub(crate) fn positions(&self, needle: &Value) -> Result<Array> {
+    pub(crate) fn positions_with(&self, needle: &Value, coll: &Collation) -> Result<Array> {
         if self.dims.len() > 1 {
             return Err(sql_err("0A000", "searching for elements in multidimensional arrays is not supported"));
         }
         let Some(d) = self.dims.first() else { return Ok(Array::empty(DataType::Integer)) };
         let mut out = Vec::new();
         for (i, v) in self.items.iter().enumerate() {
-            if same_element(v, needle) {
+            if same_element(v, needle, coll) {
                 out.push(Value::Integer((i64::from(d.lower) + i as i64) as i32));
             }
         }
@@ -552,12 +559,12 @@ impl Array {
     }
 
     /// `array_remove(a, elem)`: usuwa wszystkie wystąpienia `elem` z tablicy 1D (zachowuje dolny indeks).
-    pub(crate) fn remove(&self, needle: &Value) -> Result<Array> {
+    pub(crate) fn remove_with(&self, needle: &Value, coll: &Collation) -> Result<Array> {
         if self.dims.len() > 1 {
             return Err(sql_err("0A000", "removing elements from multidimensional arrays is not supported"));
         }
         let Some(d) = self.dims.first() else { return Ok(Array::empty(self.elem)) };
-        let items: Vec<Value> = self.items.iter().filter(|v| !same_element(v, needle)).cloned().collect();
+        let items: Vec<Value> = self.items.iter().filter(|v| !same_element(v, needle, coll)).cloned().collect();
         if items.is_empty() {
             return Ok(Array::empty(self.elem));
         }
@@ -565,8 +572,8 @@ impl Array {
     }
 
     /// `array_replace(a, old, new)`: zamienia wszystkie wystąpienia `old` na `new` (dowolne wymiary).
-    pub(crate) fn replace(&self, old: &Value, new: &Value) -> Array {
-        let items = self.items.iter().map(|v| if same_element(v, old) { new.clone() } else { v.clone() }).collect();
+    pub(crate) fn replace_with(&self, old: &Value, new: &Value, coll: &Collation) -> Array {
+        let items = self.items.iter().map(|v| if same_element(v, old, coll) { new.clone() } else { v.clone() }).collect();
         Array { elem: self.elem, dims: self.dims.clone(), items }
     }
 
@@ -591,12 +598,12 @@ impl Array {
     }
 
     /// `string_to_array(s, delim [, null_str])`.
-    pub(crate) fn from_string(s: &str, delim: Option<&str>, null_str: Option<&str>) -> Result<Array> {
+    pub(crate) fn from_string_with(s: &str, delim: Option<&str>, null_str: Option<&str>, coll: &Collation) -> Result<Array> {
         if s.is_empty() {
             return Ok(Array::empty(DataType::Text));
         }
         let to_val = |part: &str| match null_str {
-            Some(n) if part == n => Value::Null,
+            Some(n) if coll.compare_str(part, n).is_eq() => Value::Null,
             _ => Value::Text(part.to_string()),
         };
         let mut items = Vec::new();
@@ -612,7 +619,7 @@ impl Array {
             }
             Some("") => items.push(to_val(s)),
             Some(d) => {
-                for part in s.split(d) {
+                for part in coll.split(s, d)? {
                     if items.len() >= MAX_ITEMS {
                         return Err(too_many(items.len() + 1));
                     }
@@ -715,7 +722,7 @@ impl Array {
     }
 
     /// `array_sort(a, desc, nulls_first)`: sortuje plastry wzdłuż pierwszego wymiaru.
-    pub(crate) fn sort(&self, desc: bool, nulls_first: bool) -> Array {
+    pub(crate) fn sort_with(&self, desc: bool, nulls_first: bool, coll: &Collation) -> Array {
         if self.dims.is_empty() || self.dims[0].len <= 1 {
             return self.clone();
         }
@@ -725,14 +732,14 @@ impl Array {
                 (true, true) => Ordering::Equal,
                 (true, false) => if nulls_first { Ordering::Less } else { Ordering::Greater },
                 (false, true) => if nulls_first { Ordering::Greater } else { Ordering::Less },
-                (false, false) => if desc { compare(b, a) } else { compare(a, b) },
+                (false, false) => if desc { coll.compare_value(b, a) } else { coll.compare_value(a, b) },
             });
             return Array { elem: self.elem, dims: self.dims.clone(), items };
         }
         let stride = self.items.len() / self.dims[0].len as usize;
         let mut slices: Vec<&[Value]> = self.items.chunks_exact(stride).collect();
         slices.sort_by(|a, b| {
-            let o = compare_slice(a, b);
+            let o = compare_slice(a, b, coll);
             if desc { o.reverse() } else { o }
         });
         let mut items = Vec::with_capacity(self.items.len());
@@ -838,22 +845,22 @@ impl Array {
 }
 
 /// Równość elementów jak `IS NOT DISTINCT FROM` (NULL równy NULL).
-fn same_element(a: &Value, b: &Value) -> bool {
+fn same_element(a: &Value, b: &Value, coll: &Collation) -> bool {
     match (a.is_null(), b.is_null()) {
         (true, true) => true,
-        (false, false) => compare(a, b) == Ordering::Equal,
+        (false, false) => coll.compare_value(a, b) == Ordering::Equal,
         _ => false,
     }
 }
 
 /// Porównanie dwóch równych długością plastrów (NULL większy od wartości, jak w `array_cmp`).
-fn compare_slice(a: &[Value], b: &[Value]) -> Ordering {
+fn compare_slice(a: &[Value], b: &[Value], coll: &Collation) -> Ordering {
     for (x, y) in a.iter().zip(b) {
         let o = match (x.is_null(), y.is_null()) {
             (true, true) => Ordering::Equal,
             (true, false) => Ordering::Greater,
             (false, true) => Ordering::Less,
-            (false, false) => compare(x, y),
+            (false, false) => coll.compare_value(x, y),
         };
         if o != Ordering::Equal {
             return o;
@@ -957,24 +964,30 @@ pub(crate) fn check_dims(dims: &[Dimension], items: usize) -> Result<()> {
 /// Porównanie jak `array_cmp`: elementy po kolei (NULL większy od wartości, dwa NULL-e równe), potem liczba
 /// elementów, liczba wymiarów, wymiary i dolne indeksy.
 pub(crate) fn compare_arrays(a: &Array, b: &Array) -> Ordering {
-    for (x, y) in a.items.iter().zip(&b.items) {
-        let o = match (x.is_null(), y.is_null()) {
-            (true, true) => Ordering::Equal,
-            (true, false) => Ordering::Greater,
-            (false, true) => Ordering::Less,
-            (false, false) => compare(x, y),
-        };
-        if o != Ordering::Equal {
-            return o;
+    a.compare_with(b, &Collation::default())
+}
+
+impl Array {
+    pub(crate) fn compare_with(&self, b: &Array, coll: &Collation) -> Ordering {
+        for (x, y) in self.items.iter().zip(&b.items) {
+            let o = match (x.is_null(), y.is_null()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => coll.compare_value(x, y),
+            };
+            if o != Ordering::Equal {
+                return o;
+            }
         }
+        self.items
+            .len()
+            .cmp(&b.items.len())
+            .then(self.dims.len().cmp(&b.dims.len()))
+            // jak `array_cmp`: najpierw długości wszystkich wymiarów, potem dolne indeksy
+            .then_with(|| self.dims.iter().map(|d| d.len).cmp(b.dims.iter().map(|d| d.len)))
+            .then_with(|| self.dims.iter().map(|d| d.lower).cmp(b.dims.iter().map(|d| d.lower)))
     }
-    a.items
-        .len()
-        .cmp(&b.items.len())
-        .then(a.dims.len().cmp(&b.dims.len()))
-        // jak `array_cmp`: najpierw długości wszystkich wymiarów, potem dolne indeksy
-        .then_with(|| a.dims.iter().map(|d| d.len).cmp(b.dims.iter().map(|d| d.len)))
-        .then_with(|| a.dims.iter().map(|d| d.lower).cmp(b.dims.iter().map(|d| d.lower)))
 }
 
 // ---------------------------------------------------------------- tekst

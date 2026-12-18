@@ -7,6 +7,7 @@ use std::cmp::Ordering;
 use std::ops::Range;
 
 use super::ast::{BinOp, Expr, FrameEdge, FrameMode, Over};
+use super::collation::Derivation;
 use super::expr::{Aggregate, Binder, Bound, Subqueries, Ty, Typed, coerce, common_type, output};
 use super::plan::{SortKey, row_count};
 use super::run::{self, Accumulator, Cx, compare_keys};
@@ -38,7 +39,7 @@ enum WindowFunc {
     LastValue,
     NthValue,
     /// Argument agregatu jest w środku, nie w `args`.
-    Aggregate(Aggregate),
+    Aggregate(Box<Aggregate>),
 }
 
 /// Które wiersze partycji widzi funkcja liczona dla danego wiersza.
@@ -112,7 +113,7 @@ impl Binder<'_> {
         }
         let has_filter = agg.as_ref().is_some_and(|s| s.filter.is_some());
         let has_order = agg.as_ref().is_some_and(|s| !s.order.is_empty());
-        let (func, args, ty) = match function(name) {
+        let (func, args, ty, deriv) = match function(name) {
             Some(_) if *star => return Err(sql_err("42809", format!("{name}(*) specified, but {name} is not an aggregate function"))),
             Some(_) if has_order => return Err(sql_err("0A000", "aggregate ORDER BY is not implemented for window functions")),
             Some(_) if has_filter => return Err(sql_err("0A000", "FILTER is not implemented for non-aggregate window functions")),
@@ -122,7 +123,8 @@ impl Binder<'_> {
                     return Err(sql_err("0A000", "aggregate ORDER BY is not implemented for window functions"));
                 }
                 let (a, ty) = inner.aggregate_of(name, args, *star, false, agg.as_deref())?;
-                (WindowFunc::Aggregate(a), Vec::new(), Ty::Is(ty))
+                let deriv = a.deriv.clone();
+                (WindowFunc::Aggregate(Box::new(a)), Vec::new(), Ty::Is(ty), deriv)
             }
             None => {
                 let msg = format!("OVER specified, but {name} is not a window function nor an aggregate function");
@@ -143,7 +145,7 @@ impl Binder<'_> {
             list.push(window);
             list.len() - 1
         });
-        Ok((Bound::Window(i), ty))
+        Ok((Bound::Window(i), ty, deriv))
     }
 
     /// Sprawdza definicje z klauzuli WINDOW, także nieużyte.
@@ -158,55 +160,57 @@ impl Binder<'_> {
         Ok(())
     }
 
-    fn window_args(&self, f: WindowFunc, name: &str, args: &[Expr]) -> Result<(WindowFunc, Vec<Bound>, Ty)> {
+    fn window_args(&self, f: WindowFunc, name: &str, args: &[Expr]) -> Result<(WindowFunc, Vec<Bound>, Ty, Derivation)> {
         let mut bound = args.iter().map(|a| self.bind(a)).collect::<Result<Vec<_>>>()?;
         let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
         let missing = format!("function {name}({}) does not exist", types.join(", "));
         let missing = || no_match(missing.clone());
         let int = |e: Typed| match coerce(e, DataType::Integer)? {
-            (e, Ty::Is(DataType::SmallInt | DataType::Integer)) => Ok(e),
+            (e, Ty::Is(DataType::SmallInt | DataType::Integer), _) => Ok(e),
             _ => Err(missing()),
         };
-        let (args, ty) = match (&f, bound.len()) {
-            (WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank, 0) => (vec![], DataType::BigInt),
-            (WindowFunc::PercentRank | WindowFunc::CumeDist, 0) => (vec![], DataType::Double),
-            (WindowFunc::Ntile, 1) => (vec![int(bound.remove(0))?], DataType::Integer),
+        let (args, ty, deriv) = match (&f, bound.len()) {
+            (WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank, 0) => (vec![], DataType::BigInt, Derivation::None),
+            (WindowFunc::PercentRank | WindowFunc::CumeDist, 0) => (vec![], DataType::Double, Derivation::None),
+            (WindowFunc::Ntile, 1) => (vec![int(bound.remove(0))?], DataType::Integer, Derivation::None),
             (WindowFunc::FirstValue | WindowFunc::LastValue, 1) => {
-                let (e, t) = output(bound.remove(0))?;
-                (vec![e], t)
+                let (e, t, d) = super::expr::output_with_derivation(bound.remove(0))?;
+                (vec![e], t, d)
             }
             (WindowFunc::NthValue, 2) => {
                 let n = int(bound.remove(1))?;
-                let (e, t) = output(bound.remove(0))?;
-                (vec![e, n], t)
+                let (e, t, d) = super::expr::output_with_derivation(bound.remove(0))?;
+                (vec![e, n], t, d)
             }
             (WindowFunc::Lag | WindowFunc::Lead, 1..=3) => {
                 let default = (bound.len() == 3).then(|| bound.remove(2));
                 let offset = if bound.len() == 2 { int(bound.remove(1))? } else { Bound::Const(Value::Integer(1)) };
-                let (mut values, t) = common_type(bound.into_iter().chain(default).collect(), name)?;
+                let (mut values, t, d) = common_type(bound.into_iter().chain(default).collect(), name)?;
                 values.insert(1, offset);
-                (values, t)
+                (values, t, d)
             }
             _ => return Err(missing()),
         };
-        Ok((f, args, Ty::Is(ty)))
+        Ok((f, args, Ty::Is(ty), deriv))
     }
 
     fn over(&self, o: &Over, pos: usize) -> Result<(Vec<SortKey>, usize, Frame)> {
         let mut sort = Vec::new();
         for e in &o.partition {
-            let (expr, ty) = self.output(e)?;
+            let (expr, ty, d) = self.output_with_derivation(e)?;
             ty.require(false)?;
-            sort.push(SortKey { expr, desc: false, nulls_first: false });
+            let collation = d.resolve("PARTITION BY")?;
+            sort.push(SortKey { expr, desc: false, nulls_first: false, collation });
         }
         let mut order_ty = None;
         for i in &o.order {
-            let (expr, ty) = self.output(&i.expr)?;
+            let (expr, ty, d) = self.output_with_derivation(&i.expr)?;
             ty.require(true)?;
             if order_ty.is_none() {
                 order_ty = Some(ty);
             }
-            sort.push(SortKey { expr, desc: i.desc, nulls_first: i.nulls_first });
+            let collation = d.resolve("ORDER BY")?;
+            sort.push(SortKey { expr, desc: i.desc, nulls_first: i.nulls_first, collation });
         }
         let Some(f) = &o.frame else {
             return Ok((sort, o.partition.len(), Frame { mode: FrameMode::Range, start: Edge::First, end: Edge::Current }));
@@ -261,7 +265,7 @@ fn null_offset(which: &str) -> crate::error::Error {
 
 /// Przesunięcie ramki RANGE dla kolumny ORDER BY typu `column`: te same pary typów co funkcje `in_range` w PostgreSQL.
 /// Liczby zostają w swoim typie, zamienia je dopiero [`Limit::new`].
-fn range_offset(column: DataType, (offset, ty): Typed) -> Result<Bound> {
+fn range_offset(column: DataType, (offset, ty, _): Typed) -> Result<Bound> {
     let message = "RANGE with offset PRECEDING/FOLLOWING is not supported for column type";
     let target = match column {
         DataType::SmallInt | DataType::Integer | DataType::BigInt => column,
@@ -275,7 +279,7 @@ fn range_offset(column: DataType, (offset, ty): Typed) -> Result<Bound> {
             return Err(sql_err("0A000", format!("{message} {name}")));
         }
     };
-    let (e, t) = output(coerce((offset, ty), target)?)?;
+    let (e, t) = output(coerce(super::expr::typed(offset, ty), target)?)?;
     let fits = match target {
         DataType::Double => t.is_number(),
         DataType::Numeric(_) => t.is_int() || matches!(t, DataType::Numeric(_)),

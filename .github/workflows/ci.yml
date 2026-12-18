@@ -75,6 +75,10 @@ jobs:
           createdb -T template0 -E UTF8 --locale=C.UTF-8 jd
           # wektory (8d): wzorcem jest pgvector – w Jadeite typy wektorowe są zawsze, więc rozszerzenie też
           psql -d jd -Xqc 'CREATE EXTENSION vector'
+          # sortowania do collate.sql (20c); te same tworzy core/tests/postgres.rs
+          psql -d jd -Xqc "CREATE COLLATION jd_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)"
+          psql -d jd -Xqc "CREATE COLLATION jd_ai (provider = icu, locale = 'und-u-ks-level1', deterministic = false)"
+          psql -d jd -Xqc "CREATE COLLATION jd_num (provider = icu, locale = 'und-u-kn', deterministic = true)"
           psql -d jd -XAtc 'SELECT version()' -c "SELECT 'pgvector ' || extversion FROM pg_extension WHERE extname = 'vector'"
       - name: wyniki wzorcowe
         run: python3 scripts/pg-expected.py core/tests/data/postgres psql -d jd

@@ -428,6 +428,11 @@ impl DataType {
         matches!(self, DataType::Text | DataType::Varchar(_) | DataType::Char(_))
     }
 
+    /// Typ podlegający regułom sortowania (`text`, `varchar`, `char` oraz ich tablice).
+    pub(crate) fn is_collatable(self) -> bool {
+        self.is_string() || self.element().is_some_and(DataType::is_string)
+    }
+
     /// Sprawdza, czy typ ma kolejność (`ordering`) albo choć równość – potrzebne w ORDER BY,
     /// GROUP BY, DISTINCT, UNION itd. W PostgreSQL nie ma ich tylko `json`.
     pub(crate) fn require(self, ordering: bool) -> crate::error::Result<()> {

@@ -8,9 +8,10 @@ use std::sync::Arc;
 use super::access::conjuncts;
 use super::ast::*;
 use super::catalog::{Table, View};
+use super::collation::{Collation, Derivation};
 use super::exec::ColumnInfo;
 use super::expr::{self, Aggregate, Binder, Bound, Lookup, Merged, ScopeTable, Typed, coerce, common_type, comparable};
-use super::sets::{Cte, Ctes, Recursive, SetPlan, derived, set_query, with_query};
+use super::sets::{Cte, Ctes, Recursive, SetPlan, derived_with, set_query, with_query};
 use super::srf::{self, FuncScan};
 use super::types::{DataType, Value, parse_text};
 use super::window::Window;
@@ -23,11 +24,13 @@ pub struct SortKey {
     pub expr: Bound,
     pub desc: bool,
     pub nulls_first: bool,
+    pub collation: Collation,
 }
 
 #[derive(Debug, Clone)]
 pub struct GroupPlan {
     pub keys: Vec<Bound>,
+    pub key_collations: Vec<Collation>,
     /// Ile pierwszych kluczy naprawdę rozróżnia grupy. Dalsze to kolumny zależne od klucza
     /// głównego tabeli: w grupie mają jedną wartość, więc wystarczy ją zapamiętać.
     pub distinct_keys: usize,
@@ -45,7 +48,9 @@ pub struct SelectPlan {
     /// Funkcje okna; ich wyniki są kolumnami za wierszem z FROM lub z grupowania.
     pub windows: Vec<Window>,
     pub items: Vec<Bound>,
+    pub item_derivations: Vec<Derivation>,
     pub distinct: bool,
+    pub distinct_collations: Vec<Collation>,
     pub order: Vec<SortKey>,
     /// BIGINT bez kolumn; wartość znana dopiero przy wykonaniu (parametr).
     pub limit: Option<Bound>,
@@ -67,11 +72,9 @@ pub struct LockPlan {
 
 #[derive(Debug, Clone)]
 pub struct LockTarget {
-    pub table: String,
+    pub table: Arc<Table>,
     /// Numer pierwszej kolumny tabeli w wierszu z FROM.
     pub offset: usize,
-    /// Kolumny klucza głównego (numerowane w tabeli).
-    pub key: Vec<usize>,
     pub mode: Mode,
     pub wait: LockWait,
 }
@@ -104,7 +107,7 @@ fn lock_plan(locks: &[Lock], leaves: &[(&str, &NodeKind, usize)]) -> Option<Box<
         let Some((mode, wait)) = chosen else { continue };
         match kind {
             NodeKind::Table(t) if !t.primary_key.is_empty() && t.materialized.is_none() => {
-                plan.targets.push(LockTarget { table: t.name.clone(), offset, key: t.primary_key.clone(), mode, wait });
+                plan.targets.push(LockTarget { table: t.clone(), offset, mode, wait });
             }
             _ => plan.whole = true,
         }
@@ -150,8 +153,8 @@ pub struct Join {
     pub on: Option<Bound>,
     /// Po zmianie kolejności tabel: gdzie w nowym wierszu jest i-ta kolumna pierwotnego.
     pub output: Option<Vec<usize>>,
-    /// Równości z `on`: wyrażenie na lewym wierszu = wyrażenie na prawym.
-    pub keys: Vec<(Bound, Bound)>,
+    /// Równości z `on`: wyrażenie na lewym wierszu = wyrażenie na prawym, w tym sortowaniu.
+    pub keys: Vec<(Bound, Bound, Collation)>,
 }
 
 impl Join {
@@ -241,13 +244,13 @@ impl Node {
         j.on.iter().for_each(|on| conjuncts(on, &mut parts));
         let width = j.left.width;
         for p in parts {
-            let Bound::Compare(BinOp::Eq, a, b) = p else { continue };
+            let Bound::Compare(BinOp::Eq, coll, a, b) = p else { continue };
             if p.has_subquery() {
                 continue;
             }
             j.keys.extend(match (side(a, width), side(b, width)) {
-                (Side::Left, Side::Right) => Some(((**a).clone(), shift((**b).clone(), width))),
-                (Side::Right, Side::Left) => Some(((**b).clone(), shift((**a).clone(), width))),
+                (Side::Left, Side::Right) => Some(((**a).clone(), shift((**b).clone(), width), coll.clone())),
+                (Side::Right, Side::Left) => Some(((**b).clone(), shift((**a).clone(), width), coll.clone())),
                 _ => None,
             });
         }
@@ -283,7 +286,7 @@ impl Node {
             }
             NodeKind::Join(j) => {
                 j.on.iter_mut().for_each(&mut *f);
-                for (l, r) in &mut j.keys {
+                for (l, r, _) in &mut j.keys {
                     f(l);
                     f(r);
                 }
@@ -332,6 +335,8 @@ impl SelectPlan {
         let mut columns = Vec::new();
         e.columns(&mut columns);
         let plain = self.from.is_some() && self.group.is_none() && self.windows.is_empty() && self.limit.is_none() && self.offset.is_none();
+        // DISTINCT zostawia jedną z wartości równych w sortowaniu niedeterministycznym; warunek z zewnątrz mógłby zmienić którą
+        let plain = plain && (!self.distinct || self.distinct_collations.iter().all(Collation::is_deterministic));
         plain && simple(e) && columns.iter().all(|c| simple(&self.items[*c]))
     }
 
@@ -482,7 +487,7 @@ impl<'a> Context<'a> {
         if columns.len() != v.columns.len() || columns.iter().zip(&v.columns).any(|(a, b)| a.data_type != b.data_type) {
             return Err(sql_err("XX000", format!("view \"{}\" no longer matches the tables it reads", v.name)));
         }
-        let table = derived(visible, &[], v.columns.clone(), pos)?;
+        let table = derived_with(visible, &[], v.columns.clone(), &plan.item_derivations, pos)?;
         Ok((table, NodeKind::Select(Arc::new(plan))))
     }
 
@@ -520,7 +525,7 @@ impl<'a> Context<'a> {
                 };
                 let visible = alias.as_ref().map_or("", |a| &a.text);
                 let pos = alias.as_ref().map_or(0, |a| a.pos);
-                let table = derived(visible, names, columns, pos)?;
+                let table = derived_with(visible, names, columns, &plan.item_derivations, pos)?;
                 let plan = Arc::new(plan);
                 let kind = if *lateral && !plan.outer_columns().is_empty() {
                     NodeKind::LateralSelect(plan)
@@ -540,7 +545,7 @@ impl<'a> Context<'a> {
                         ScopeTable { visible: l.visible, table: &l.table, offset: offset - l.table.columns.len() }
                     })
                     .collect();
-                let (scan, mut columns) = srf::bind(&self.binder(&scope, &[]), f)?;
+                let (scan, mut columns, derivs) = srf::bind(&self.binder(&scope, &[]), f)?;
                 let visible = f.alias.as_ref().map_or(f.name.text.as_str(), |a| &a.text);
                 if let (true, Some(a)) = (scan.is_scalar(), &f.alias) {
                     columns[0].name = a.text.clone();
@@ -549,7 +554,7 @@ impl<'a> Context<'a> {
                     columns.push(ColumnInfo { name: "ordinality".into(), data_type: DataType::BigInt });
                 }
                 let pos = f.alias.as_ref().map_or(f.name.pos, |a| a.pos);
-                let table = derived(visible, &f.columns, columns, pos)?;
+                let table = derived_with(visible, &f.columns, columns, &derivs, pos)?;
                 out.push(Leaf { visible, table, kind: NodeKind::Function(Arc::new(scan)), pos });
                 Ok(())
             }
@@ -597,7 +602,8 @@ impl<'a> Context<'a> {
             let l = self.using(n, &tables[first..middle], &left_merged)?;
             let r = self.using(n, &tables[middle..*next], &right_merged)?;
             let (l, r) = comparable("=", l, r).map_err(|e| e.or_at(n.pos))?;
-            conditions.push(Bound::Compare(BinOp::Eq, Box::new(l.0.clone()), Box::new(r.0.clone())));
+            let coll = l.2.combine(&r.2).and_then(|d| d.resolve("=")).map_err(|e| e.or_at(n.pos))?;
+            conditions.push(Bound::Compare(BinOp::Eq, coll, Box::new(l.0.clone()), Box::new(r.0.clone())));
             let mut hides = Vec::new();
             l.0.columns(&mut hides);
             r.0.columns(&mut hides);
@@ -606,13 +612,13 @@ impl<'a> Context<'a> {
                     hides.extend(m.remove(i).hides);
                 }
             }
-            let (mut both, ty) = common_type(vec![l, r], "JOIN/USING")?;
+            let (mut both, ty, derivation) = common_type(vec![l, r], "JOIN/USING")?;
             let expr = match kind {
                 JoinKind::Inner | JoinKind::Left => both.swap_remove(0),
                 JoinKind::Right => both.swap_remove(1),
                 JoinKind::Full => Bound::Coalesce(both),
             };
-            merged.push(Merged { name: n.text.clone(), expr, ty, hides, before: base });
+            merged.push(Merged { name: n.text.clone(), expr, ty, derivation, hides, before: base });
         }
         merged.append(&mut left_merged);
         merged.append(&mut right_merged);
@@ -745,6 +751,7 @@ pub fn output_name(e: &Expr) -> String {
             n if n == "?column?" => to.internal_name().into(),
             n => n,
         },
+        Expr::Collate { expr, .. } => output_name(expr),
         _ => "?column?".into(),
     }
 }
@@ -753,7 +760,7 @@ pub fn output_name(e: &Expr) -> String {
 fn column_named(e: &Expr) -> Option<&Name> {
     match e {
         Expr::Column { name, .. } => Some(name),
-        Expr::Cast { expr, .. } => column_named(expr),
+        Expr::Cast { expr, .. } | Expr::Collate { expr, .. } => column_named(expr),
         _ => None,
     }
 }
@@ -761,7 +768,19 @@ fn column_named(e: &Expr) -> Option<&Name> {
 /// Lista wyników (SELECT, RETURNING): wyrażenia i opisy kolumn. `targets` = typy kolumn, do
 /// których trafi wynik (INSERT ... SELECT) – przejmuje je literał bez typu.
 pub fn bind_items(b: &Binder, list: &[SelectItem], targets: &[DataType]) -> Result<(Vec<Bound>, Vec<ColumnInfo>, Vec<usize>)> {
+    let (items, _, columns, untyped) = bind_items_with_derivations(b, list, targets)?;
+    Ok((items, columns, untyped))
+}
+
+/// Jak [`bind_items`], razem z sortowaniami kolumn.
+#[allow(clippy::type_complexity)]
+pub fn bind_items_with_derivations(
+    b: &Binder,
+    list: &[SelectItem],
+    targets: &[DataType],
+) -> Result<(Vec<Bound>, Vec<Derivation>, Vec<ColumnInfo>, Vec<usize>)> {
     let mut items = Vec::new();
+    let mut derivs = Vec::new();
     let mut columns = Vec::new();
     let mut untyped = Vec::new();
     for item in list {
@@ -781,11 +800,20 @@ pub fn bind_items(b: &Binder, list: &[SelectItem], targets: &[DataType]) -> Resu
                 let merged = if q.is_none() { b.merged } else { &[] };
                 let mut expanded = Vec::new();
                 for (shown, name) in star(tables, merged) {
-                    let (bound, data_type, column) = match shown {
-                        Shown::Merged(m) => (m.expr.clone(), m.ty, None),
-                        Shown::Column(t, i) => (Bound::Column(t.offset + i), t.table.columns[i].ty, Some((t, i))),
+                    let (bound, data_type, deriv, column) = match shown {
+                        Shown::Merged(m) => (m.expr.clone(), m.ty, m.derivation.clone(), None),
+                        Shown::Column(t, i) => {
+                            let c = &t.table.columns[i];
+                            let d = if c.ty.is_collatable() {
+                                Derivation::from_column(c.collation_name.as_deref(), &c.collation)
+                            } else {
+                                Derivation::None
+                            };
+                            (Bound::Column(t.offset + i), c.ty, d, Some((t, i)))
+                        }
                     };
                     items.push(bound);
+                    derivs.push(deriv);
                     columns.push(ColumnInfo { name: name.into(), data_type });
                     expanded.push((column, name));
                 }
@@ -804,13 +832,14 @@ pub fn bind_items(b: &Binder, list: &[SelectItem], targets: &[DataType]) -> Resu
                 if bound.1 == expr::Ty::Unknown {
                     untyped.push(items.len());
                 }
-                let (bound, data_type) = expr::output(bound)?;
+                let (bound, data_type, deriv) = expr::output_with_derivation(bound)?;
                 items.push(bound);
+                derivs.push(deriv);
                 columns.push(ColumnInfo { name: alias.clone().unwrap_or_else(|| output_name(e)), data_type });
             }
         }
     }
-    Ok((items, columns, untyped))
+    Ok((items, derivs, columns, untyped))
 }
 
 /// LIMIT lub OFFSET; NULL = brak.
@@ -821,9 +850,9 @@ pub fn row_count(b: &Binder, e: Option<&Expr>, what: &str) -> Result<Option<Boun
         err => err,
     })?;
     let (e, t) = match n {
-        (Bound::Const(Value::Null), _) => return Ok(None),
-        (Bound::Const(Value::Text(s)), expr::Ty::Unknown) => return Ok(Some(Bound::Const(parse_text(&s, DataType::BigInt)?))),
-        n @ (Bound::Param(_), expr::Ty::Unknown) => expr::output(coerce(n, DataType::BigInt)?)?,
+        (Bound::Const(Value::Null), ..) => return Ok(None),
+        (Bound::Const(Value::Text(s)), expr::Ty::Unknown, _) => return Ok(Some(Bound::Const(parse_text(&s, DataType::BigInt)?))),
+        n @ (Bound::Param(_), expr::Ty::Unknown, _) => expr::output(coerce(n, DataType::BigInt)?)?,
         n => expr::output(n)?,
     };
     if !t.is_number() {
@@ -950,32 +979,39 @@ impl Context<'_> {
         let group_b = Binder { aggregates: Some(&aggregates), ..where_b };
         let b = Binder { windows: Ok(&windows), named_windows: &s.windows, ..group_b };
         b.check_named_windows()?;
-        let (mut items, columns, untyped) = bind_items(&b, &s.items, targets)?;
+        let (mut items, item_derivations, columns, untyped) = bind_items_with_derivations(&b, &s.items, targets)?;
+        let mut distinct_collations = Vec::new();
         if s.distinct {
-            columns.iter().try_for_each(|c| c.data_type.require(false))?;
+            for (c, d) in columns.iter().zip(&item_derivations) {
+                c.data_type.require(false)?;
+                distinct_collations.push(d.resolve("SELECT DISTINCT")?);
+            }
         }
         let mut filter = s.filter.as_ref().map(|f| where_b.boolean(f, "WHERE")).transpose()?;
         let mut having = s.having.as_ref().map(|f| group_b.boolean(f, "HAVING")).transpose()?;
         let mut order = Vec::new();
         for o in &s.order {
-            let expr = listed_expr(&b, o, &items, &columns, "ORDER BY")?;
+            let (expr, collation) = listed_expr(&b, o, &items, &item_derivations, &columns, "ORDER BY")?;
             if s.distinct && !items.contains(&expr) {
                 let msg = "for SELECT DISTINCT, ORDER BY expressions must appear in select list";
                 return Err(sql_err_at("42P10", msg, o.pos));
             }
-            order.push(SortKey { expr, desc: o.desc, nulls_first: o.nulls_first });
+            order.push(SortKey { expr, desc: o.desc, nulls_first: o.nulls_first, collation });
         }
         let mut keys = Vec::new();
+        let mut key_collations = Vec::new();
         for g in &s.group {
-            let e = listed_expr(&where_b, g, &items, &columns, "GROUP BY")?;
+            let (e, coll) = listed_expr(&where_b, g, &items, &item_derivations, &columns, "GROUP BY")?;
             if e.has_aggregate() {
                 return Err(sql_err_at("42803", "aggregate functions are not allowed in GROUP BY", g.pos));
             }
             if e.has_window() {
                 return Err(sql_err_at("42P20", "window functions are not allowed in GROUP BY", g.pos));
             }
-            if !keys.contains(&e) {
+            let seen = keys.iter().zip(&key_collations).any(|(k, kc)| *k == e && *kc == coll);
+            if !seen {
                 keys.push(e);
+                key_collations.push(coll);
             }
         }
         let aggregates = aggregates.take();
@@ -1003,10 +1039,18 @@ impl Context<'_> {
             let distinct_keys = keys.len();
             for t in tables {
                 let key = &t.table.primary_key;
-                if !key.is_empty() && key.iter().all(|c| keys.contains(&Bound::Column(t.offset + c))) {
-                    for c in (0..t.table.columns.len()).map(|c| Bound::Column(t.offset + c)) {
-                        if !keys.contains(&c) {
-                            keys.push(c);
+                if !key.is_empty()
+                    && key.iter().all(|c| {
+                        keys.iter()
+                            .zip(&key_collations)
+                            .any(|(k, kc)| *k == Bound::Column(t.offset + c) && *kc == t.table.columns[*c].collation)
+                    })
+                {
+                    for c in 0..t.table.columns.len() {
+                        let col = Bound::Column(t.offset + c);
+                        if !keys.contains(&col) {
+                            keys.push(col);
+                            key_collations.push(t.table.columns[c].collation.clone());
                         }
                     }
                 }
@@ -1020,7 +1064,7 @@ impl Context<'_> {
                 })?;
             }
             width = keys.len() + aggregates.len();
-            group = Some(Box::new(GroupPlan { keys, distinct_keys, aggregates, having }));
+            group = Some(Box::new(GroupPlan { keys, key_collations, distinct_keys, aggregates, having }));
         }
         if !windows.is_empty() {
             items.iter_mut().chain(order.iter_mut().map(|o| &mut o.expr)).for_each(|e| e.over_windows(width));
@@ -1032,26 +1076,58 @@ impl Context<'_> {
             }
             node.find_keys();
         }
-        Ok((SelectPlan { from, filter, group, windows, items, distinct: s.distinct, order, limit, offset, untyped, locking: None }, columns))
+        Ok((
+            SelectPlan {
+                from,
+                filter,
+                group,
+                windows,
+                items,
+                item_derivations,
+                distinct: s.distinct,
+                distinct_collations,
+                order,
+                limit,
+                offset,
+                untyped,
+                locking: None,
+            },
+            columns,
+        ))
     }
 }
 
 /// Pozycja ORDER BY / GROUP BY: numer kolumny wyniku, jej nazwa albo dowolne wyrażenie.
 /// Gdy nazwa pasuje i do wyniku, i do tabeli: ORDER BY bierze wynik, GROUP BY – tabelę.
-fn listed_expr(b: &Binder, o: &OrderItem, items: &[Bound], columns: &[ColumnInfo], what: &str) -> Result<Bound> {
-    let (e, ty) = listed_typed(b, o, items, columns, what)?;
+fn listed_expr(
+    b: &Binder,
+    o: &OrderItem,
+    items: &[Bound],
+    derivs: &[Derivation],
+    columns: &[ColumnInfo],
+    what: &str,
+) -> Result<(Bound, Collation)> {
+    let (e, ty, d) = listed_typed(b, o, items, derivs, columns, what)?;
     ty.require(what == "ORDER BY").map_err(|e| e.or_at(o.pos))?;
-    Ok(e)
+    let coll = d.resolve(what).map_err(|e| e.or_at(o.pos))?;
+    Ok((e, coll))
 }
 
-fn listed_typed(b: &Binder, o: &OrderItem, items: &[Bound], columns: &[ColumnInfo], what: &str) -> Result<(Bound, DataType)> {
+fn listed_typed(
+    b: &Binder,
+    o: &OrderItem,
+    items: &[Bound],
+    derivs: &[Derivation],
+    columns: &[ColumnInfo],
+    what: &str,
+) -> Result<(Bound, DataType, Derivation)> {
     match &o.expr {
         Expr::Number(n) => {
             let Ok(n) = n.parse::<i64>() else {
                 return Err(sql_err_at("42601", format!("non-integer constant in {what}"), o.pos));
             };
             let i = usize::try_from(n).ok().and_then(|n| n.checked_sub(1));
-            i.and_then(|i| Some((items.get(i)?.clone(), columns[i].data_type)))
+            i.and_then(|i| Some((items.get(i)?.clone(), columns[i].data_type, derivs[i].clone())))
                 .ok_or_else(|| sql_err_at("42P10", format!("{what} position {n} is not in select list"), o.pos))
         }
         Expr::String(_) | Expr::Boolean(_) | Expr::Null => {
@@ -1061,14 +1137,15 @@ fn listed_typed(b: &Binder, o: &OrderItem, items: &[Bound], columns: &[ColumnInf
             if columns.iter().any(|c| c.name == name.text)
                 && (what == "ORDER BY" || !b.has_column(&name.text)) =>
         {
-            let mut hits = columns.iter().zip(items).filter(|(c, _)| c.name == name.text);
-            let (column, first) = hits.next().expect("checked above");
+            let mut hits = columns.iter().enumerate().filter(|(_, c)| c.name == name.text);
+            let (idx, column) = hits.next().expect("checked above");
+            let first = &items[idx];
             // ta sama kolumna wybrana dwa razy nie jest niejednoznaczna
-            if hits.any(|(_, e)| e != first) {
+            if hits.any(|(i, _)| &items[i] != first) {
                 return Err(sql_err_at("42702", format!("{what} \"{}\" is ambiguous", name.text), o.pos));
             }
-            Ok((first.clone(), column.data_type))
+            Ok((first.clone(), column.data_type, derivs[idx].clone()))
         }
-        e => b.output(e),
+        e => b.output_with_derivation(e),
     }
 }

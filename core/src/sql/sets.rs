@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use super::ast::*;
 use super::catalog::{Column, Table};
+use super::collation::{Collation, Derivation};
 use super::exec::ColumnInfo;
-use super::expr::{Bound, ScopeTable, Ty, coerce, common_type};
+use super::expr::{Bound, ScopeTable, Ty, coerce, common_type, typed};
 use super::plan::{Context, Node, NodeKind, SelectPlan, select};
 use super::run::CteRows;
 use super::types::{DataType, Value};
@@ -28,6 +29,7 @@ pub struct SetPlan {
     pub kind: SetKind,
     pub all: bool,
     pub inputs: Vec<Input>,
+    pub collations: Vec<Collation>,
 }
 
 /// `WITH RECURSIVE`: najpierw `base`, potem `step` na wierszach z poprzedniego kroku, aż nic
@@ -39,6 +41,8 @@ pub struct Recursive {
     pub all: bool,
     pub base: Vec<Input>,
     pub step: Input,
+    /// Sortowania kolumn do wykrywania powtórzeń (puste przy UNION ALL).
+    pub collations: Vec<Collation>,
 }
 
 /// Zapytanie z WITH liczone raz, choć czytane w kilku miejscach.
@@ -92,31 +96,42 @@ impl Ctes<'_> {
 }
 
 /// Opis wyniku zapytania jako tabeli; `names` zastępują początkowe nazwy kolumn.
-pub fn derived(visible: &str, names: &[Name], columns: Vec<ColumnInfo>, pos: usize) -> Result<Arc<Table>> {
+pub fn derived_with(visible: &str, names: &[Name], columns: Vec<ColumnInfo>, derivs: &[Derivation], pos: usize) -> Result<Arc<Table>> {
     if names.len() > columns.len() {
         let msg = format!("table \"{visible}\" has {} columns available but {} columns specified", columns.len(), names.len());
         return Err(sql_err_at("42P10", msg, pos));
     }
-    let column = |(i, c): (usize, ColumnInfo)| Column {
-        name: names.get(i).map_or(c.name, |n| n.text.clone()),
-        ty: c.data_type,
-        not_null: false,
-        default: None,
-        identity: None,
-        sequence: None,
+    let column = |(i, c): (usize, ColumnInfo)| {
+        let (collation_name, collation) = match derivs.get(i).map(|d| d.clone().into_implicit()) {
+            Some(Derivation::Implicit(nc)) if c.data_type.is_collatable() => (Some(nc.name.clone()), nc.collation.clone()),
+            _ => (None, Collation::default()),
+        };
+        Column {
+            name: names.get(i).map_or(c.name, |n| n.text.clone()),
+            ty: c.data_type,
+            not_null: false,
+            default: None,
+            identity: None,
+            sequence: None,
+            collation_name,
+            collation,
+        }
     };
     let columns = columns.into_iter().enumerate().map(column).collect();
     Ok(Arc::new(Table::new(0, 0, visible.into(), columns, vec![], String::new(), vec![], vec![])))
 }
 
 /// Nadaje typ kolumnie, która jest literałem bez typu.
-fn retype(plan: &mut SelectPlan, i: usize, ty: DataType) -> Result<()> {
+fn retype(plan: &mut SelectPlan, i: usize, ty: DataType, d: &Derivation) -> Result<()> {
     plan.untyped.retain(|u| *u != i);
-    if let e @ (Bound::Const(_) | Bound::Param(_)) = &plan.items[i] {
-        plan.items[i] = coerce((e.clone(), Ty::Unknown), ty)?.0;
+    if i < plan.item_derivations.len() {
+        plan.item_derivations[i] = d.clone();
+    }
+    if matches!(plan.items[i], Bound::Const(_) | Bound::Param(_)) {
+        plan.items[i] = coerce(typed(plan.items[i].clone(), Ty::Unknown), ty)?.0;
     } else if let Some(Node { kind: NodeKind::Set(s), .. }) = &mut plan.from {
         for (input, _) in &mut Arc::make_mut(s).inputs {
-            retype(Arc::make_mut(input), i, ty)?;
+            retype(Arc::make_mut(input), i, ty, d)?;
         }
     }
     Ok(())
@@ -124,16 +139,21 @@ fn retype(plan: &mut SelectPlan, i: usize, ty: DataType) -> Result<()> {
 
 type Planned = (SelectPlan, Vec<ColumnInfo>);
 
-/// Wszystko poza UNION ALL porównuje wiersze, więc typy kolumn muszą mieć równość.
-fn needs_equality(set: &SetOp, columns: &[ColumnInfo]) -> Result<()> {
-    if set.all && set.kind == SetKind::Union {
-        return Ok(());
+/// Wiersze z RETURNING: opis kolumn, ich sortowania, wartości.
+pub type Returned = (Vec<ColumnInfo>, Vec<Derivation>, Vec<Vec<Value>>);
+
+/// Wszystko poza UNION ALL porównuje wiersze, więc typy kolumn muszą mieć równość i zgodne sortowania.
+fn needs_equality(set: &SetOp, columns: &[ColumnInfo], derivs: &[Derivation]) -> Result<Vec<Collation>> {
+    if !set.distinct() {
+        return Ok(Vec::new());
     }
-    columns.iter().try_for_each(|c| c.data_type.require(false))
+    columns.iter().try_for_each(|c| c.data_type.require(false))?;
+    derivs.iter().map(|d| d.resolve(set.what)).collect()
 }
 
 /// Dopasowuje typy kolumn. Zwraca też numery kolumn, które wszędzie są literałami bez typu.
-fn unify(what: &str, mut plans: Vec<Planned>) -> Result<(Vec<Input>, Vec<ColumnInfo>, Vec<usize>)> {
+#[allow(clippy::type_complexity)]
+fn unify(what: &str, distinct: bool, mut plans: Vec<Planned>) -> Result<(Vec<Input>, Vec<ColumnInfo>, Vec<Derivation>, Vec<usize>)> {
     let mut columns = plans[0].1.clone();
     if plans.iter().any(|p| p.1.len() != columns.len()) {
         return Err(sql_err("42601", match what {
@@ -142,17 +162,30 @@ fn unify(what: &str, mut plans: Vec<Planned>) -> Result<(Vec<Input>, Vec<ColumnI
         }));
     }
     let mut untyped = Vec::new();
+    let mut col_derivs = Vec::with_capacity(columns.len());
     for (i, c) in columns.iter_mut().enumerate() {
         let ty = |p: &Planned| if p.0.untyped.contains(&i) { Ty::Unknown } else { Ty::Is(p.1[i].data_type) };
         if plans.iter().all(|p| ty(p) == Ty::Unknown) {
             untyped.push(i);
+            col_derivs.push(Derivation::None);
             continue;
         }
-        c.data_type = common_type(plans.iter().map(|p| (Bound::Const(Value::Null), ty(p))).collect(), what)?.1;
+        c.data_type = common_type(plans.iter().map(|p| typed(Bound::Const(Value::Null), ty(p))).collect(), what)?.1;
+        let deriv = if c.data_type.is_collatable() {
+            let mut d = Derivation::None;
+            for p in &plans {
+                let pd = p.0.item_derivations.get(i).cloned().unwrap_or_else(|| Derivation::for_ty(ty(p)));
+                d = if distinct { d.combine_strict(&pd)? } else { d.combine(&pd)? };
+            }
+            if d == Derivation::None { Derivation::Default } else { d }
+        } else {
+            Derivation::None
+        };
         for p in plans.iter_mut().filter(|p| p.0.untyped.contains(&i)) {
-            retype(&mut p.0, i, c.data_type)?;
+            retype(&mut p.0, i, c.data_type, &deriv)?;
             p.1[i].data_type = c.data_type;
         }
+        col_derivs.push(deriv);
     }
     let input = |(plan, own): Planned| {
         let cast = |(i, (from, to)): (usize, (&ColumnInfo, &ColumnInfo))| match from.data_type == to.data_type {
@@ -162,7 +195,7 @@ fn unify(what: &str, mut plans: Vec<Planned>) -> Result<(Vec<Input>, Vec<ColumnI
         let same = own.iter().zip(&columns).all(|(a, b)| a.data_type == b.data_type);
         (Arc::new(plan), (!same).then(|| own.iter().zip(&columns).enumerate().map(cast).collect()))
     };
-    Ok((plans.into_iter().map(input).collect(), columns.clone(), untyped))
+    Ok((plans.into_iter().map(input).collect(), columns.clone(), col_derivs, untyped))
 }
 
 /// Czy odwołanie rekurencyjne `id` stoi tam, gdzie PostgreSQL go zabrania (strona JOIN-a
@@ -228,10 +261,10 @@ pub fn set_query(cx: Context, s: &Select, set: &SetOp, targets: &[DataType]) -> 
     // w UNION literał bez typu dopasowuje się do innych zapytań, a nie do kolumny z INSERT
     let targets = if set.what == "VALUES" { targets } else { &[] };
     let plans = set.inputs.iter().map(|i| select(cx, i, targets)).collect::<Result<_>>()?;
-    let (inputs, columns, untyped) = unify(set.what, plans)?;
-    needs_equality(set, &columns)?;
-    let kind = NodeKind::Set(Arc::new(SetPlan { kind: set.kind, all: set.all, inputs }));
-    read_all(cx, s, set.what, &*derived("", &[], columns, 0)?, kind, untyped)
+    let (inputs, columns, derivs, untyped) = unify(set.what, set.distinct(), plans)?;
+    let collations = needs_equality(set, &columns, &derivs)?;
+    let kind = NodeKind::Set(Arc::new(SetPlan { kind: set.kind, all: set.all, inputs, collations }));
+    read_all(cx, s, set.what, &*derived_with("", &[], columns, &derivs, 0)?, kind, untyped)
 }
 
 /// Analizuje listę WITH, a potem samo zapytanie.
@@ -276,7 +309,7 @@ impl<'a> Ctes<'a> {
         if height > MAX_CHAIN {
             return Err(sql_err_at("54001", "stack depth limit exceeded: too many WITH queries depend on each other", c.name.pos));
         }
-        let table = derived(&c.name.text, &c.columns, columns, c.name.pos)?;
+        let table = derived_with(&c.name.text, &c.columns, columns, &plan.item_derivations, c.name.pos)?;
         let plan = Arc::new(plan);
         // użyte raz działa jak podzapytanie w FROM: warunki wchodzą do środka
         let kind = match c.inline && !recursive && !plan.is_volatile() {
@@ -289,10 +322,10 @@ impl<'a> Ctes<'a> {
 
     /// Wykonana zmiana danych z listy WITH (18c): jej wiersze z RETURNING są gotową tabelą. Bez RETURNING (`None`)
     /// nazwy nie można użyć, jak w PostgreSQL.
-    pub fn rows(&self, c: &With, returned: Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)>) -> Result<()> {
+    pub fn rows(&self, c: &With, returned: Option<Returned>) -> Result<()> {
         let def = match returned {
-            Some((columns, rows)) => {
-                let table = derived(&c.name.text, &c.columns, columns, c.name.pos)?;
+            Some((columns, derivs, rows)) => {
+                let table = derived_with(&c.name.text, &c.columns, columns, &derivs, c.name.pos)?;
                 Def::Ready { table, kind: NodeKind::Rows(Arc::new(rows)), height: c.height }
             }
             None => Def::Forbidden("0A000", "does not have a RETURNING clause"),
@@ -314,9 +347,9 @@ fn recursive(cx: Context, scope: &Ctes, c: &With) -> Result<(SelectPlan, Vec<Col
     };
     scope.set(name, Def::Forbidden("42P19", "a recursive reference must not appear within the non-recursive term"));
     let mut plans = first.iter().map(|s| select(cx, s, &[])).collect::<Result<Vec<_>>>()?;
-    let (_, mut columns, _) = unify(set.what, plans.iter().map(|p| (p.0.clone(), p.1.clone())).collect())?;
+    let (_, mut columns, derivs, _) = unify(set.what, set.distinct(), plans.iter().map(|p| (p.0.clone(), p.1.clone())).collect())?;
     columns.iter_mut().for_each(|c| c.data_type = c.data_type.general());
-    let table = derived(name, &c.columns, columns.clone(), c.name.pos)?;
+    let table = derived_with(name, &c.columns, columns.clone(), &derivs, c.name.pos)?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     scope.set(name, Def::Working { id, table, level: cx.level, used: 0 });
     let step = select(cx, last, &[])?;
@@ -340,11 +373,11 @@ fn recursive(cx: Context, scope: &Ctes, c: &With) -> Result<(SelectPlan, Vec<Col
         }
     }
     plans.push(step);
-    let (mut inputs, mut unified, untyped) = unify(set.what, plans)?;
-    needs_equality(set, &unified)?;
+    let (mut inputs, mut unified, derivs, untyped) = unify(set.what, set.distinct(), plans)?;
+    let collations = needs_equality(set, &unified, &derivs)?;
     if used == 0 {
-        let kind = NodeKind::Set(Arc::new(SetPlan { kind: set.kind, all: set.all, inputs }));
-        let (plan, columns) = read_all(cx, &c.select, set.what, &*derived("", &[], unified, 0)?, kind, untyped)?;
+        let kind = NodeKind::Set(Arc::new(SetPlan { kind: set.kind, all: set.all, inputs, collations }));
+        let (plan, columns) = read_all(cx, &c.select, set.what, &*derived_with("", &[], unified, &derivs, 0)?, kind, untyped)?;
         return Ok((plan, columns, false));
     }
     for (i, (base, all)) in columns.iter().zip(&mut unified).enumerate() {
@@ -356,8 +389,8 @@ fn recursive(cx: Context, scope: &Ctes, c: &With) -> Result<(SelectPlan, Vec<Col
         }
     }
     let step = inputs.pop().ok_or_else(|| sql_err("XX000", "recursive query without a recursive term"))?;
-    let kind = NodeKind::Recursive(Arc::new(Recursive { id, all: set.all, base: inputs, step }));
-    let (plan, columns) = read_all(cx, &Select::default(), set.what, &*derived("", &[], unified, 0)?, kind, Vec::new())?;
+    let kind = NodeKind::Recursive(Arc::new(Recursive { id, all: set.all, base: inputs, step, collations }));
+    let (plan, columns) = read_all(cx, &Select::default(), set.what, &*derived_with("", &[], unified, &derivs, 0)?, kind, Vec::new())?;
     Ok((plan, columns, true))
 }
 

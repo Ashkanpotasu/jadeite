@@ -9,7 +9,8 @@ use std::borrow::Cow;
 
 use super::ast::BinOp;
 use super::bits::{self, BitString};
-use super::expr::{Bound, Subqueries, Ty, Typed, coerce, eval, no_operator};
+use super::collation::Collation;
+use super::expr::{Bound, Subqueries, Ty, Typed, coerce, eval, no_operator, typed};
 use super::types::{DataType, Value, cast};
 use super::vector::{
     self as vecs, HalfVec, Kind, SparseVec, Vector, cosine_distance, dense, f32_to_half, half_is_inf, half_is_zero, half_to_f32,
@@ -146,7 +147,7 @@ pub fn handles(name: &str, args: &[Typed]) -> bool {
 }
 
 fn call(f: VecFn, args: Vec<Bound>, t: DataType) -> Typed {
-    (Bound::Vec(Box::new(VecCall { f, args, op: false })), Ty::Is(t))
+    typed(Bound::Vec(Box::new(VecCall { f, args, op: false })), Ty::Is(t))
 }
 
 /// Wybór wariantu z `candidates` (każdy: wszystkie argumenty wektorowe tego rodzaju).
@@ -192,16 +193,16 @@ const DENSE: &[Kind] = &[Kind::Vector, Kind::HalfVec];
 fn to_kind(a: Typed, k: Kind) -> Result<Bound> {
     let t = kind_type(k);
     Ok(match coerce(a, t)? {
-        (e, Ty::Is(x)) if x.general() == t => e,
-        (e, _) => Bound::Cast { expr: Box::new(e), to: t, explicit: false },
+        (e, Ty::Is(x), _) if x.general() == t => e,
+        (e, _, _) => Bound::Cast { expr: Box::new(e), to: t, explicit: false },
     })
 }
 
 /// Liczba całkowita (`smallint` i `integer`; literał jako `integer`).
 fn int(a: Typed) -> Result<Option<Bound>> {
     Ok(match coerce(a, DataType::Integer)? {
-        (e, Ty::Is(DataType::Integer)) => Some(e),
-        (e, Ty::Is(DataType::SmallInt)) => Some(Bound::Cast { expr: Box::new(e), to: DataType::Integer, explicit: false }),
+        (e, Ty::Is(DataType::Integer), _) => Some(e),
+        (e, Ty::Is(DataType::SmallInt), _) => Some(Bound::Cast { expr: Box::new(e), to: DataType::Integer, explicit: false }),
         _ => None,
     })
 }
@@ -209,7 +210,7 @@ fn int(a: Typed) -> Result<Option<Bound>> {
 /// Argument bitowy (literał to `bit`); `None` = inny typ.
 fn bit_arg(a: Typed) -> Result<Option<(Bound, DataType)>> {
     Ok(match coerce(a, DataType::Bit(None))? {
-        (e, Ty::Is(t)) if t.is_bits() => Some((e, t.general())),
+        (e, Ty::Is(t), _) if t.is_bits() => Some((e, t.general())),
         _ => None,
     })
 }
@@ -343,7 +344,7 @@ fn bind_operator(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
         }
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             let (a, b, _) = pair(l, r, ALL)?;
-            Ok((Bound::Compare(op, Box::new(a), Box::new(b)), Ty::Is(DataType::Boolean)))
+            Ok(typed(Bound::Compare(op, Collation::default(), Box::new(a), Box::new(b)), Ty::Is(DataType::Boolean)))
         }
         BinOp::ShiftLeft | BinOp::ShiftRight => {
             let (a, t) = bit_arg(l)?.ok_or_else(missing)?;

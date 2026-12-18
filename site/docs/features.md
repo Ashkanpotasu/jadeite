@@ -59,6 +59,24 @@ SELECT tag FROM post, unnest(post.tags) tag;
   array mappings (`List<String>`, `String[]`, `int[]`) with Flyway and Liquibase.
 - GIN indexes (`USING gin (tags)` / `array_ops`) for `@>`, `<@`, `&&` and `=`.
 
+### Collations
+
+Since 0.8.0, text can be compared by language rules or without regard to case, as in PostgreSQL:
+
+```sql
+CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+CREATE TABLE users (login TEXT COLLATE ci PRIMARY KEY, name TEXT COLLATE "pl-x-icu");
+INSERT INTO users VALUES ('Anna', 'Żaba'), ('bob', 'Ćma');
+SELECT login FROM users WHERE login = 'ANNA';                    -- Anna (uses the primary key)
+INSERT INTO users VALUES ('ANNA', 'x');                          -- 23505 duplicate key
+SELECT name FROM users ORDER BY name;                            -- Ćma, Żaba
+```
+
+- `ks-level2` ignores case, `ks-level1` also ignores accents, and `kn` sorts numbers inside text by value (`f9` before `f10`).
+- Built in: `"<language>-x-icu"` (for example `"de-x-icu"`), `"unicode"`, `"C"`.
+- Works in keys, indexes, foreign keys, joins, grouping, `DISTINCT`, set operations, window functions, `LIKE` and arrays.
+- Without `COLLATE`, text is compared by its UTF-8 bytes, as before.
+
 ### Functions
 
 PostgreSQL functions with PostgreSQL result types and error codes:

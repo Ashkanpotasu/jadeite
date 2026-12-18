@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use super::arrayfn::{self, ArrayCall, Part};
 use super::ast::{AggSpec, BinOp, Expr, Name, Over, Select, Subscript};
 use super::catalog::{Objects, Sequence, Table, View};
+use super::collation::{self, Collation, Derivation, NamedCollation};
 use super::view::Recorder;
 use super::numeric::Numeric;
 use super::plan::{self, Context, SelectPlan, SortKey};
@@ -24,7 +25,7 @@ use super::tsfn::{self, TsCall};
 use super::vecfn::{self, VecCall};
 use super::sets::Ctes;
 use super::window::Window;
-use super::types::{DataType, Value, can_cast, cast, compare, float_overflow, int_value, out_of_range, parse_text, real};
+use super::types::{DataType, Value, can_cast, cast, float_overflow, int_value, out_of_range, parse_text, real};
 use crate::error::{Error, Result, sql_err, sql_err_at, no_match};
 use crate::pager::PageRead;
 
@@ -39,8 +40,8 @@ pub enum Bound {
     And(Vec<Bound>),
     Or(Vec<Bound>),
     Not(Box<Bound>),
-    Compare(BinOp, Box<Bound>, Box<Bound>),
-    Distinct { left: Box<Bound>, right: Box<Bound>, not: bool },
+    Compare(BinOp, Collation, Box<Bound>, Box<Bound>),
+    Distinct { left: Box<Bound>, right: Box<Bound>, not: bool, collation: Collation },
     /// Działanie arytmetyczne z typem wyniku.
     Math(BinOp, DataType, Box<Bound>, Box<Bound>),
     Neg(DataType, Box<Bound>),
@@ -48,12 +49,12 @@ pub enum Bound {
     Concat(Box<Bound>, Box<Bound>),
     IsNull { expr: Box<Bound>, not: bool },
     IsBool { expr: Box<Bound>, value: bool, not: bool },
-    Like { expr: Box<Bound>, pattern: Box<Bound>, escape: Option<Box<Bound>>, not: bool, ci: bool },
-    In { expr: Box<Bound>, list: Vec<Bound>, not: bool },
-    Between { expr: Box<Bound>, low: Box<Bound>, high: Box<Bound>, not: bool },
+    Like(Box<LikeExpr>),
+    In(Box<InExpr>),
+    Between(Box<BetweenExpr>),
     Cast { expr: Box<Bound>, to: DataType, explicit: bool },
     Coalesce(Vec<Bound>),
-    NullIf(Box<Bound>, Box<Bound>),
+    NullIf(Box<Bound>, Box<Bound>, Collation),
     Func(Func, Box<Bound>, Option<Box<Bound>>),
     /// Wynik agregatu o tym numerze (zastępowany przez [`Bound::over_groups`]).
     Agg(usize),
@@ -81,11 +82,41 @@ pub enum Bound {
     Array(Box<ArrayCall>),
 }
 
+const _: () = assert!(std::mem::size_of::<Bound>() <= 40);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LikeExpr {
+    pub expr: Bound,
+    pub pattern: Bound,
+    pub escape: Option<Bound>,
+    pub not: bool,
+    pub ci: bool,
+    pub collation: Collation,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InExpr {
+    pub expr: Bound,
+    pub list: Vec<Bound>,
+    pub not: bool,
+    pub collation: Collation,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BetweenExpr {
+    pub expr: Bound,
+    pub low: Bound,
+    pub high: Bound,
+    pub not: bool,
+    pub collation: Collation,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Case {
     operand: Option<Bound>,
     whens: Vec<(Bound, Bound)>,
     otherwise: Bound,
+    collation: Collation,
 }
 
 /// Podzapytanie w wyrażeniu.
@@ -104,9 +135,9 @@ pub enum SubqueryKind {
     Scalar,
     Exists,
     /// `wyrażenie op ANY/ALL (...)`
-    Compare { expr: Bound, op: BinOp, all: bool },
+    Compare { expr: Bound, op: BinOp, all: bool, collation: Collation },
     /// `(a, b) op ANY/ALL (SELECT x, y ...)`; `single`: `(a, b) op (SELECT x, y ...)`, czyli najwyżej jeden wiersz
-    CompareRow { exprs: Vec<Bound>, op: BinOp, all: bool, single: bool },
+    CompareRow { exprs: Vec<Bound>, op: BinOp, all: bool, single: bool, collations: Vec<Collation> },
     /// `ARRAY(SELECT ...)` z typem elementów (bez parametrów typu).
     Array(DataType),
 }
@@ -145,6 +176,8 @@ pub struct Aggregate {
     pub distinct: bool,
     pub filter: Option<Bound>,
     pub order: Vec<SortKey>,
+    pub collation: Collation,
+    pub deriv: Derivation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -252,13 +285,13 @@ impl Bound {
             Bound::RestorePoint(r) => vec![&mut r.name],
             Bound::IsNull { expr, .. } | Bound::IsBool { expr, .. } | Bound::Cast { expr, .. } => vec![expr],
             Bound::Func(_, e, arg) => std::iter::once(&mut **e).chain(arg.as_deref_mut()).collect(),
-            Bound::Compare(_, l, r) | Bound::Math(_, _, l, r) | Bound::Concat(l, r) | Bound::NullIf(l, r) => vec![l, r],
-            Bound::Distinct { left, right, .. } => vec![left, right],
-            Bound::Like { expr, pattern, escape, .. } => {
-                [&mut **expr, &mut **pattern].into_iter().chain(escape.as_deref_mut()).collect()
+            Bound::Compare(_, _, l, r) | Bound::Math(_, _, l, r) | Bound::Concat(l, r) | Bound::NullIf(l, r, _) => {
+                vec![l, r]
             }
-            Bound::In { expr, list, .. } => std::iter::once(&mut **expr).chain(list).collect(),
-            Bound::Between { expr, low, high, .. } => vec![expr, low, high],
+            Bound::Distinct { left, right, .. } => vec![left, right],
+            Bound::Like(l) => [&mut l.expr, &mut l.pattern].into_iter().chain(l.escape.as_mut()).collect(),
+            Bound::In(i) => std::iter::once(&mut i.expr).chain(&mut i.list).collect(),
+            Bound::Between(b) => vec![&mut b.expr, &mut b.low, &mut b.high],
             Bound::Case(c) => {
                 c.whens.iter_mut().flat_map(|(w, t)| [w, t]).chain([&mut c.otherwise]).chain(&mut c.operand).collect()
             }
@@ -282,7 +315,7 @@ impl Bound {
             e if test(e) => true,
             Bound::Const(_) | Bound::Param(_) | Bound::Column(_) | Bound::Outer(..) => false,
             Bound::And(l) | Bound::Or(l) => l.iter().any(|e| e.any(test)),
-            Bound::Compare(_, l, r) | Bound::Math(_, _, l, r) => l.any(test) || r.any(test),
+            Bound::Compare(_, _, l, r) | Bound::Math(_, _, l, r) => l.any(test) || r.any(test),
             e => e.clone().children_mut().iter().any(|c| c.any(test)),
         }
     }
@@ -381,7 +414,7 @@ impl Bound {
             Bound::Const(_) | Bound::Param(_) => {}
             Bound::Column(c) => out.push(*c),
             // bez kopiowania: liczone przy każdym wykonaniu zapytania (`Query::prune`)
-            Bound::Compare(_, l, r) | Bound::Math(_, _, l, r) => {
+            Bound::Compare(_, _, l, r) | Bound::Math(_, _, l, r) => {
                 l.columns(out);
                 r.columns(out);
             }
@@ -412,6 +445,17 @@ impl Bound {
                 }
                 e.children_mut().into_iter().for_each(|c| c.outer_columns(out));
             }
+        }
+    }
+}
+
+impl SubqueryKind {
+    /// Sortowania porównywanych kolumn (puste = domyślne).
+    pub fn collations(&self) -> &[Collation] {
+        match self {
+            SubqueryKind::Compare { collation, .. } => std::slice::from_ref(collation),
+            SubqueryKind::CompareRow { collations, .. } => collations,
+            _ => &[],
         }
     }
 }
@@ -463,7 +507,11 @@ impl Ty {
     }
 }
 
-pub type Typed = (Bound, Ty);
+pub type Typed = (Bound, Ty, Derivation);
+
+pub fn typed(e: Bound, ty: Ty) -> Typed {
+    (e, ty, Derivation::None)
+}
 
 pub const BOOL: Ty = Ty::Is(DataType::Boolean);
 
@@ -472,20 +520,24 @@ pub fn no_operator(op: &str, l: Ty, r: Ty) -> Error {
 }
 
 /// Zamienia literał bez typu na wartość typu `t`; inne wyrażenia zostawia bez zmian.
-pub fn coerce((e, ty): Typed, t: DataType) -> Result<Typed> {
+pub fn coerce((e, ty, d): Typed, t: DataType) -> Result<Typed> {
+    if ty != Ty::Unknown {
+        return Ok((e, ty, d));
+    }
+    let next_d = if d == Derivation::None { Derivation::for_ty(Ty::Is(t)) } else { d };
     match (e, ty) {
         (Bound::Const(Value::Text(s)), Ty::Unknown) => {
             let moment = matches!(t.element().unwrap_or(t), DataType::Timestamptz(_));
             let v = if moment { zone::literal(&s, || parse_text(&s, t))? } else { parse_text(&s, t)? };
-            Ok((Bound::Const(v), Ty::Is(t)))
+            Ok((Bound::Const(v), Ty::Is(t), next_d))
         }
         (e, Ty::Unknown) => {
             if let Bound::Param(i) = e {
                 super::exec::infer(i, t);
             }
-            Ok((e, Ty::Is(t))) // NULL
+            Ok((e, Ty::Is(t), next_d)) // NULL
         }
-        other => Ok(other),
+        (e, ty) => Ok((e, ty, next_d)),
     }
 }
 
@@ -538,7 +590,7 @@ fn interval_result(op: BinOp, a: DataType, b: DataType) -> Option<DataType> {
 }
 
 /// Dopasowuje do siebie typy dwóch argumentów (literał przejmuje typ drugiej strony).
-fn unify(l: Typed, r: Typed) -> Result<(Typed, Typed)> {
+pub(super) fn unify(l: Typed, r: Typed) -> Result<(Typed, Typed)> {
     match (l.1, r.1) {
         (Ty::Unknown, Ty::Unknown) => Ok((coerce(l, DataType::Text)?, coerce(r, DataType::Text)?)),
         // `general`: porównanie z kolumną VARCHAR(5) nie ogranicza długości literału
@@ -576,7 +628,7 @@ fn at<T>(r: Result<T>, pos: usize) -> Result<T> {
 }
 
 /// Wspólny typ kilku argumentów (COALESCE): najszersza liczba, tekst albo najdokładniejszy czas.
-pub fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType)> {
+pub fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType, Derivation)> {
     let rank = |t: DataType| match t.element().unwrap_or(t) {
         DataType::SmallInt | DataType::Date => 1,
         DataType::Integer | DataType::Timestamp(_) => 2,
@@ -588,7 +640,9 @@ pub fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType
         _ => 0,
     };
     let mut common: Option<DataType> = None;
-    for (_, ty) in &args {
+    let mut deriv = Derivation::None;
+    for (_, ty, d) in &args {
+        deriv = deriv.combine(d)?;
         let Ty::Is(t) = *ty else { continue };
         common = match common {
             None => Some(t),
@@ -601,15 +655,22 @@ pub fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType
         };
     }
     let t = common.unwrap_or(DataType::Text);
+    let deriv = if !t.is_collatable() {
+        Derivation::None
+    } else if deriv == Derivation::None {
+        Derivation::Default
+    } else {
+        deriv
+    };
     let mut out = Vec::with_capacity(args.len());
     for a in args {
-        let (e, ty) = coerce(a, t)?;
+        let (e, ty, _) = coerce(a, t)?;
         if let Ty::Is(from) = ty {
             zone::depends_on_types(from, t);
         }
         out.push(if ty == Ty::Is(t) { e } else { Bound::Cast { expr: Box::new(e), to: t, explicit: false } });
     }
-    Ok((out, t))
+    Ok((out, t, deriv))
 }
 
 /// Dostęp do katalogu podczas analizy instrukcji.
@@ -680,9 +741,19 @@ pub trait Lookup {
     fn recorder(&self) -> Option<&Recorder> {
         None
     }
+    /// Reguła sortowania z katalogu albo wbudowana.
+    fn collation(&self, name: &Name) -> Result<NamedCollation> {
+        collation::builtin(&name.text)?
+            .ok_or_else(|| collation::unknown(name))
+    }
 }
 
 impl Lookup for Session<'_> {
+    fn collation(&self, name: &Name) -> Result<NamedCollation> {
+        self.objects
+            .collation(&mut *self.pager.borrow_mut(), self.private, &name.text)?
+            .ok_or_else(|| collation::unknown(name))
+    }
     fn view(&self, name: &Name) -> Result<Option<Arc<View>>> {
         let v = self.objects.view(&mut *self.pager.borrow_mut(), self.private, &name.text)?;
         if v.as_ref().is_some_and(|v| !v.reusable) {
@@ -757,6 +828,7 @@ pub struct Merged {
     pub name: String,
     pub expr: Bound,
     pub ty: DataType,
+    pub derivation: Derivation,
     /// Kolumny tabel, które zastępuje w `SELECT *`.
     pub hides: Vec<usize>,
     /// Numer pierwszej kolumny JOIN-a: w `*` stoi przed nią.
@@ -802,6 +874,14 @@ impl<'a> Binder<'a> {
         self.session.ok_or_else(|| sql_err("0A000", format!("cannot use {func}() here")))?.sequence(name)
     }
 
+    pub fn collation(&self, name: &Name) -> Result<NamedCollation> {
+        match self.session {
+            Some(s) => s.collation(name),
+            None => collation::builtin(&name.text)?
+                .ok_or_else(|| collation::unknown(name)),
+        }
+    }
+
     /// Następna wartość sekwencji należącej do kolumny.
     pub fn next_value(&self, sequence: &str, ty: DataType) -> Result<Bound> {
         let next = Box::new(Bound::NextVal(self.sequence(sequence, "nextval")?));
@@ -816,41 +896,49 @@ impl<'a> Binder<'a> {
                 // literał bez typu jest tekstem, jak w PostgreSQL
                 let operand = match operand {
                     Some(o) => Some(match self.bind(o)? {
-                        (e, Ty::Unknown) => coerce((e, Ty::Unknown), DataType::Text)?,
+                        (e, Ty::Unknown, _) => coerce(typed(e, Ty::Unknown), DataType::Text)?,
                         e => e,
                     }),
                     None => None,
                 };
+                let mut when_deriv = operand.as_ref().map_or(Derivation::None, |o| o.2.clone());
                 let mut conditions = Vec::with_capacity(whens.len());
                 let mut results = Vec::with_capacity(whens.len() + 1);
                 for (when, then) in whens {
                     conditions.push(match &operand {
                         // `Agg(0)` zastępuje operand: tu liczy się tylko jego typ
-                        Some(o) => at(comparable("=", (Bound::Agg(0), o.1), self.bind(when)?), *pos)?.1.0,
+                        Some(o) => {
+                            let w = self.bind(when)?;
+                            let (_, w) = at(comparable("=", (Bound::Agg(0), o.1, o.2.clone()), w), *pos)?;
+                            when_deriv = when_deriv.combine(&w.2)?;
+                            w.0
+                        }
                         None => self.boolean(when, "CASE/WHEN")?,
                     });
                     results.push(self.bind(then)?);
                 }
-                results.push(otherwise.as_ref().map_or(Ok((Bound::Const(Value::Null), Ty::Unknown)), |e| self.bind(e))?);
-                let (mut results, ty) = at(common_type(results, "CASE"), *pos)?;
+                let collation = at(when_deriv.resolve("CASE"), *pos)?;
+                results.push(otherwise.as_ref().map_or(Ok(typed(Bound::Const(Value::Null), Ty::Unknown)), |e| self.bind(e))?);
+                let (mut results, ty, deriv) = at(common_type(results, "CASE"), *pos)?;
                 let otherwise = results.pop().unwrap_or(Bound::Const(Value::Null));
                 let whens = conditions.into_iter().zip(results).collect();
-                (Bound::Case(Box::new(Case { operand: operand.map(|o| o.0), whens, otherwise })), Ty::Is(ty))
+                (Bound::Case(Box::new(Case { operand: operand.map(|o| o.0), whens, otherwise, collation })), Ty::Is(ty), deriv)
             }
             Expr::Scalar(s, pos) => {
-                let (plan, ty) = at(self.subquery(s, true), *pos)?;
-                (Bound::Subquery(Box::new(Subquery::new(SubqueryKind::Scalar, plan))), Ty::Is(ty))
+                let (plan, ty, deriv) = at(self.subquery(s, true), *pos)?;
+                (Bound::Subquery(Box::new(Subquery::new(SubqueryKind::Scalar, plan))), Ty::Is(ty), deriv)
             }
             Expr::Exists(s) => {
-                let (plan, _) = self.subquery(s, false)?;
-                (Bound::Subquery(Box::new(Subquery::new(SubqueryKind::Exists, plan))), BOOL)
+                let (plan, _, _) = self.subquery(s, false)?;
+                typed(Bound::Subquery(Box::new(Subquery::new(SubqueryKind::Exists, plan))), BOOL)
             }
             Expr::Quantified { expr, op, all, select, pos } => {
-                let (plan, ty) = at(self.subquery(select, true), *pos)?;
+                let (plan, ty, right_deriv) = at(self.subquery(select, true), *pos)?;
                 // sama zgodność typów; wartości podzapytania poznamy przy wykonaniu
-                let (e, _) = at(comparable(op.symbol(), self.bind(expr)?, (Bound::Agg(0), Ty::Is(ty))), *pos)?;
-                let kind = SubqueryKind::Compare { expr: e.0, op: *op, all: *all };
-                (Bound::Subquery(Box::new(Subquery::new(kind, plan))), BOOL)
+                let (e, right) = at(comparable(op.symbol(), self.bind(expr)?, (Bound::Agg(0), Ty::Is(ty), right_deriv)), *pos)?;
+                let collation = at(e.2.combine(&right.2)?.resolve(op.symbol()), *pos)?;
+                let kind = SubqueryKind::Compare { expr: e.0, op: *op, all: *all, collation };
+                typed(Bound::Subquery(Box::new(Subquery::new(kind, plan))), BOOL)
             }
             Expr::Window { call, over, pos } => at(self.window(call, over, *pos), *pos)?,
             _ => unreachable!("called only for CASE, subqueries and windows"),
@@ -898,10 +986,10 @@ impl<'a> Binder<'a> {
         let missing = format!("function {name}({}) does not exist or is not supported", types.join(", "));
         let missing = || no_match(missing.clone());
         let started = || *self.now.get_or_init(super::now);
-        let constant = |v: Value, t| Ok((Bound::Const(v), Ty::Is(t)));
+        let constant = |v: Value, t| Ok(typed(Bound::Const(v), Ty::Is(t)));
         match (name, bound.len()) {
             ("merge_action", 0) => match self.merge_action {
-                Some(col) => Ok((Bound::Column(col), Ty::Is(DataType::Text))),
+                Some(col) => Ok(typed(Bound::Column(col), Ty::Is(DataType::Text))),
                 None => Err(sql_err("42601", "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command")),
             },
             ("now" | "transaction_timestamp" | "current_timestamp", 0) => {
@@ -913,62 +1001,64 @@ impl<'a> Binder<'a> {
             // age(x) = age(dzisiaj o północy, x); zależy od daty, więc STABLE (nie do indeksu)
             ("age", 1) => {
                 let today = zone::to_local(started()).div_euclid(DAY) * DAY;
-                bound.insert(0, (Bound::Const(Value::Timestamp(today)), Ty::Is(DataType::Timestamp(6))));
+                bound.insert(0, typed(Bound::Const(Value::Timestamp(today)), Ty::Is(DataType::Timestamp(6))));
                 let mut r = func::bind(name, bound).unwrap_or_else(|| Err(missing()));
-                if let Ok((Bound::Call(c), _)) = &mut r {
+                if let Ok((Bound::Call(c), _, _)) = &mut r {
                     c.stable = true;
                 }
                 r
             }
             ("current_schema", 0) => constant(Value::Text("public".into()), DataType::Text),
             ("current_catalog" | "current_database", 0) => constant(Value::Text(super::system::CATALOG.into()), DataType::Text),
-            ("gen_random_uuid", 0) => Ok((Bound::RandomUuid, Ty::Is(DataType::Uuid))),
+            ("gen_random_uuid", 0) => Ok(typed(Bound::RandomUuid, Ty::Is(DataType::Uuid))),
             ("pg_create_restore_point", 1) => {
                 let lookup = self.session.ok_or_else(|| sql_err("0A000", "cannot use pg_create_restore_point() here"))?;
                 let (sink, n) = lookup.restore_points()?;
-                let (name, _) = coerce(bound.remove(0), DataType::Text)?;
+                let (name, _, _) = coerce(bound.remove(0), DataType::Text)?;
                 let position = format!("{:X}/{:X}", n >> 32, n & 0xFFFF_FFFF);
-                Ok((Bound::RestorePoint(Box::new(RestorePoint { name, sink, position })), Ty::Is(DataType::Text)))
+                Ok(typed(Bound::RestorePoint(Box::new(RestorePoint { name, sink, position })), Ty::Is(DataType::Text)))
             }
             ("coalesce", 1..) => {
-                let (list, t) = common_type(bound, "COALESCE")?;
-                Ok((Bound::Coalesce(list), Ty::Is(t)))
+                let (list, t, d) = common_type(bound, "COALESCE")?;
+                Ok((Bound::Coalesce(list), Ty::Is(t), d))
             }
             ("nullif", 2) => {
                 let r = bound.remove(1);
                 let (l, r) = comparable("=", bound.remove(0), r)?;
-                Ok((Bound::NullIf(Box::new(l.0), Box::new(r.0)), l.1))
+                let d = l.2.combine(&r.2)?;
+                let coll = d.resolve("=")?;
+                Ok((Bound::NullIf(Box::new(l.0), Box::new(r.0), coll), l.1, d))
             }
             ("lower" | "upper" | "length" | "char_length" | "character_length", 1) => {
-                let (e, t) = output(bound.remove(0))?;
+                let (e, t, d) = output_with_derivation(bound.remove(0))?;
                 if !t.is_string() {
                     return Err(missing());
                 }
-                let (f, t) = match name {
-                    "lower" => (Func::Lower, DataType::Text),
-                    "upper" => (Func::Upper, DataType::Text),
-                    _ => (Func::Length, DataType::Integer),
+                let (f, t, d) = match name {
+                    "lower" => (Func::Lower, DataType::Text, d),
+                    "upper" => (Func::Upper, DataType::Text, d),
+                    _ => (Func::Length, DataType::Integer, Derivation::None),
                 };
-                Ok((Bound::Func(f, Box::new(e), None), Ty::Is(t)))
+                Ok((Bound::Func(f, Box::new(e), None), Ty::Is(t), d))
             }
             ("abs", 1) => match bound.remove(0) {
-                (e, Ty::Is(t)) if t.is_number() => Ok((Bound::Func(Func::Abs, Box::new(e), None), Ty::Is(t.general()))),
+                (e, Ty::Is(t), _) if t.is_number() => Ok(typed(Bound::Func(Func::Abs, Box::new(e), None), Ty::Is(t.general()))),
                 _ => Err(missing()),
             },
             ("round", 1 | 2) => {
                 let digits = if bound.len() == 2 { Some(coerce(bound.remove(1), DataType::Integer)?) } else { None };
                 let (e, t) = match bound.remove(0) {
-                    (e, Ty::Is(t)) if t.is_number() => (e, t),
+                    (e, Ty::Is(t), _) if t.is_number() => (e, t),
                     _ => return Err(missing()),
                 };
                 let numeric = DataType::Numeric(None);
                 let cast = |to| Box::new(Bound::Cast { expr: Box::new(e.clone()), to, explicit: false });
                 match digits {
-                    None if t.general() == numeric => Ok((Bound::Func(Func::Round, Box::new(e), None), Ty::Is(numeric))),
-                    None => Ok((Bound::Func(Func::Round, cast(DataType::Double), None), Ty::Is(DataType::Double))),
+                    None if t.general() == numeric => Ok(typed(Bound::Func(Func::Round, Box::new(e), None), Ty::Is(numeric))),
+                    None => Ok(typed(Bound::Func(Func::Round, cast(DataType::Double), None), Ty::Is(DataType::Double))),
                     // jak w PostgreSQL: round(x, n) tylko dla NUMERIC i liczb całkowitych
-                    Some((d, Ty::Is(DataType::Integer | DataType::SmallInt))) if !t.is_float() => {
-                        Ok((Bound::Func(Func::Round, cast(numeric), Some(Box::new(d))), Ty::Is(numeric)))
+                    Some((d, Ty::Is(DataType::Integer | DataType::SmallInt), _)) if !t.is_float() => {
+                        Ok(typed(Bound::Func(Func::Round, cast(numeric), Some(Box::new(d))), Ty::Is(numeric)))
                     }
                     _ => Err(missing()),
                 }
@@ -980,15 +1070,15 @@ impl<'a> Binder<'a> {
                 let seq = self.sequence(&sequence_name(seq), name)?;
                 let big = Ty::Is(DataType::BigInt);
                 if n == 1 {
-                    return Ok((Bound::NextVal(seq), big));
+                    return Ok(typed(Bound::NextVal(seq), big));
                 }
                 let called = match bound.get(2) {
-                    None | Some((Bound::Const(Value::Boolean(true)), _)) => true,
-                    Some((Bound::Const(Value::Boolean(false)), _)) => false,
+                    None | Some((Bound::Const(Value::Boolean(true)), _, _)) => true,
+                    Some((Bound::Const(Value::Boolean(false)), _, _)) => false,
                     _ => return Err(sql_err("0A000", "setval() supports only a constant is_called argument")),
                 };
                 match coerce(bound.remove(1), DataType::BigInt)? {
-                    (e, Ty::Is(t)) if t.is_int() => Ok((Bound::SetVal(seq, Box::new(e), called), big)),
+                    (e, Ty::Is(t), _) if t.is_int() => Ok(typed(Bound::SetVal(seq, Box::new(e), called), big)),
                     _ => Err(missing()),
                 }
             }
@@ -1010,24 +1100,25 @@ impl<'a> Binder<'a> {
         })?;
         let inner = Binder { aggregates: None, windows: Err("42803"), ..*self };
         let (agg, result) = inner.aggregate_of(name, args, star, distinct, spec)?;
+        let out_deriv = agg.deriv.clone();
         let mut list = list.borrow_mut();
         let i = list.iter().position(|a| *a == agg).unwrap_or_else(|| {
             list.push(agg);
             list.len() - 1
         });
-        Ok((Bound::Agg(i), Ty::Is(result)))
+        Ok((Bound::Agg(i), Ty::Is(result), out_deriv))
     }
 
     /// Agregat (zwykły albo w oknie) i typ jego wyniku.
     pub fn aggregate_of(&self, name: &str, args: &[Expr], star: bool, distinct: bool, spec: Option<&AggSpec>) -> Result<(Aggregate, DataType)> {
-        let (arg, arg2, ty, ty2) = match args {
-            [] if star && name == "count" => (None, None, DataType::BigInt, None),
+        let (arg, arg2, ty, ty2, in_deriv) = match args {
+            [] if star && name == "count" => (None, None, DataType::BigInt, None, Derivation::None),
             [k, v] if matches!(name, "jsonb_object_agg" | "json_object_agg") => {
-                let (k, kt) = self.output(k)?;
-                let (v, vt) = self.output(v)?;
+                let (k, kt, _) = self.output_with_derivation(k)?;
+                let (v, vt, _) = self.output_with_derivation(v)?;
                 super::zone::depends_on_types(kt, DataType::Text);
                 super::zone::depends_on_types(vt, DataType::Text);
-                (Some(k), Some(v), kt, Some(vt))
+                (Some(k), Some(v), kt, Some(vt), Derivation::None)
             }
             [val, delim] if name == "string_agg" => {
                 let b1 = self.bind(val)?;
@@ -1040,24 +1131,24 @@ impl<'a> Binder<'a> {
                     if c1.1 != Ty::Is(DataType::Bytea) || c2.1 != Ty::Is(DataType::Bytea) {
                         return Err(no_match(format!("function string_agg({t1n}, {t2n}) does not exist")));
                     }
-                    (Some(c1.0), Some(c2.0), DataType::Bytea, Some(DataType::Bytea))
+                    (Some(c1.0), Some(c2.0), DataType::Bytea, Some(DataType::Bytea), Derivation::None)
                 } else {
                     let c1 = coerce(b1, DataType::Text)?;
                     let c2 = coerce(b2, DataType::Text)?;
                     if !matches!(c1.1, Ty::Is(t) if t.is_string()) || !matches!(c2.1, Ty::Is(t) if t.is_string()) {
                         return Err(no_match(format!("function string_agg({t1n}, {t2n}) does not exist")));
                     }
-                    let (e1, _) = output(c1)?;
-                    let (e2, _) = output(c2)?;
-                    (Some(e1), Some(e2), DataType::Text, Some(DataType::Text))
+                    let (e1, _, d1) = output_with_derivation(c1)?;
+                    let (e2, _, d2) = output_with_derivation(c2)?;
+                    (Some(e1), Some(e2), DataType::Text, Some(DataType::Text), d1.combine(&d2)?)
                 }
             }
             [a] => {
-                let (e, t) = self.output(a)?;
+                let (e, t, d) = self.output_with_derivation(a)?;
                 if matches!(name, "json_agg" | "jsonb_agg") {
                     super::zone::depends_on_types(t, DataType::Text);
                 }
-                (Some(e), None, t, None)
+                (Some(e), None, t, None, d)
             }
             _ => return Err(no_match(format!("function {name} with these arguments does not exist"))),
         };
@@ -1066,9 +1157,10 @@ impl<'a> Binder<'a> {
         let mut order = Vec::new();
         if let Some(spec) = spec {
             for o in &spec.order {
-                let (expr, oty) = self.output(&o.expr)?;
+                let (expr, oty, od) = self.output_with_derivation(&o.expr)?;
                 oty.require(true)?;
-                order.push(SortKey { expr, desc: o.desc, nulls_first: o.nulls_first });
+                let collation = od.resolve("ORDER BY")?;
+                order.push(SortKey { expr, desc: o.desc, nulls_first: o.nulls_first, collation });
             }
         }
         let exprs = arg.iter().chain(arg2.iter()).chain(filter.iter()).chain(order.iter().map(|s| &s.expr));
@@ -1078,10 +1170,14 @@ impl<'a> Binder<'a> {
         {
             return Err(sql_err("0A000", "an aggregate over columns of the outer query is not supported yet"));
         }
+        let mut collation = Collation::default();
         if distinct {
             ty.require(false)?;
             if let Some(t2) = ty2 {
                 t2.require(false)?;
+            }
+            if ty.is_collatable() {
+                collation = in_deriv.resolve(name)?;
             }
             if order.iter().any(|o| arg.as_ref() != Some(&o.expr) && arg2.as_ref() != Some(&o.expr)) {
                 return Err(sql_err("42P10", "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list"));
@@ -1089,14 +1185,16 @@ impl<'a> Binder<'a> {
         }
         let missing = || no_match(format!("function {name}({}) does not exist", ty.base_name()));
         let exact = DataType::Numeric(None);
-        let (kind, result) = match name {
-            "count" => (AggKind::Count, DataType::BigInt),
+        let (kind, result, deriv) = match name {
+            "count" => (AggKind::Count, DataType::BigInt, Derivation::None),
             // jak w pgvector: sum i avg dla vector i halfvec (wynik tego samego typu, bez wymiaru)
             "sum" | "avg" if matches!(ty, DataType::Vector(_) | DataType::HalfVec(_)) => {
                 let t = ty.general();
-                (if name == "sum" { AggKind::Sum(t) } else { AggKind::Avg(t) }, t)
+                (if name == "sum" { AggKind::Sum(t) } else { AggKind::Avg(t) }, t, Derivation::None)
             }
-            "sum" | "avg" if is_interval(ty) => (if name == "sum" { AggKind::Sum(INTERVAL) } else { AggKind::Avg(INTERVAL) }, INTERVAL),
+            "sum" | "avg" if is_interval(ty) => {
+                (if name == "sum" { AggKind::Sum(INTERVAL) } else { AggKind::Avg(INTERVAL) }, INTERVAL, Derivation::None)
+            }
             "sum" | "avg" if ty.is_number() => {
                 // jak w PostgreSQL: sum(real) liczy w real, avg(real) w double precision
                 let t = match ty {
@@ -1106,38 +1204,41 @@ impl<'a> Binder<'a> {
                     DataType::SmallInt | DataType::Integer if name == "sum" => DataType::BigInt,
                     _ => exact,
                 };
-                (if name == "sum" { AggKind::Sum(t) } else { AggKind::Avg(t) }, t)
+                (if name == "sum" { AggKind::Sum(t) } else { AggKind::Avg(t) }, t, Derivation::None)
             }
             // BOOLEAN/JSON/JSONPATH/itd. nie mają min/max (jak w PostgreSQL – wymagany porządek)
             "min" | "max"
                 if !matches!(ty, DataType::Boolean | DataType::Uuid | DataType::Bytea | DataType::Json | DataType::Jsonb)
                     && ty.require(true).is_ok() =>
             {
+                if ty.is_collatable() {
+                    collation = in_deriv.resolve(name)?;
+                }
                 let t = match ty {
                     DataType::Char(_) => DataType::Char(None),
                     t if t.is_string() => DataType::Text,
                     t => t,
                 };
-                (if name == "min" { AggKind::Min } else { AggKind::Max }, t)
+                (if name == "min" { AggKind::Min } else { AggKind::Max }, t, in_deriv)
             }
-            "bool_and" | "every" if ty == DataType::Boolean => (AggKind::BoolAnd, ty),
-            "bool_or" if ty == DataType::Boolean => (AggKind::BoolOr, ty),
-            "jsonb_agg" => (AggKind::JsonbAgg, DataType::Jsonb),
-            "jsonb_object_agg" if args.len() == 2 => (AggKind::JsonbObjectAgg, DataType::Jsonb),
-            "json_agg" => (AggKind::JsonAgg { array: ty.element().is_some() }, DataType::Json),
-            "json_object_agg" if args.len() == 2 => (AggKind::JsonObjectAgg, DataType::Json),
-            "string_agg" if args.len() == 2 && ty == DataType::Text => (AggKind::StringAggText, DataType::Text),
-            "string_agg" if args.len() == 2 && ty == DataType::Bytea => (AggKind::StringAggBytes, DataType::Bytea),
+            "bool_and" | "every" if ty == DataType::Boolean => (AggKind::BoolAnd, ty, Derivation::None),
+            "bool_or" if ty == DataType::Boolean => (AggKind::BoolOr, ty, Derivation::None),
+            "jsonb_agg" => (AggKind::JsonbAgg, DataType::Jsonb, Derivation::None),
+            "jsonb_object_agg" if args.len() == 2 => (AggKind::JsonbObjectAgg, DataType::Jsonb, Derivation::None),
+            "json_agg" => (AggKind::JsonAgg { array: ty.element().is_some() }, DataType::Json, Derivation::None),
+            "json_object_agg" if args.len() == 2 => (AggKind::JsonObjectAgg, DataType::Json, Derivation::None),
+            "string_agg" if args.len() == 2 && ty == DataType::Text => (AggKind::StringAggText, DataType::Text, in_deriv),
+            "string_agg" if args.len() == 2 && ty == DataType::Bytea => (AggKind::StringAggBytes, DataType::Bytea, Derivation::None),
             "array_agg" => {
                 let (elem, array, res) = match ty.element() {
                     Some(e) => (e.general(), true, ty.general()),
                     None => (ty.general(), false, ty.general().array_of()),
                 };
-                (AggKind::ArrayAgg { elem, array, distinct }, res)
+                (AggKind::ArrayAgg { elem, array, distinct }, res, in_deriv)
             }
             _ => return Err(missing()),
         };
-        Ok((Aggregate { kind, arg, arg2, distinct, filter, order }, result))
+        Ok((Aggregate { kind, arg, arg2, distinct, filter, order, collation, deriv }, result))
     }
 
     /// Tabela o tej nazwie lub aliasie w FROM tego zapytania.
@@ -1156,31 +1257,37 @@ impl<'a> Binder<'a> {
     }
 
     /// Kolumna z tego zapytania (bez zewnętrznych). `level` = ile zapytań wyżej jest to zapytanie (dla [`Recorder`]).
-    fn own_column(&self, table: Option<&Name>, name: &Name, level: usize) -> Result<Option<(Bound, DataType)>> {
+    fn own_column(&self, table: Option<&Name>, name: &Name, level: usize) -> Result<Option<(Bound, DataType, Derivation)>> {
         let note = |t: &ScopeTable, i: usize| {
             if let Some(r) = self.session.and_then(|s| s.recorder()) {
                 r.column(t, i, name, table, level == 0);
             }
         };
-        let find = |t: &ScopeTable| t.table.column(&name.text).map(|i| (Bound::Column(t.offset + i), t.table.columns[i].ty));
+        let col_deriv = |t: &ScopeTable, i: usize| {
+            let c = &t.table.columns[i];
+            if c.ty.is_collatable() { Derivation::from_column(c.collation_name.as_deref(), &c.collation) } else { Derivation::None }
+        };
+        let find = |t: &ScopeTable| {
+            t.table.column(&name.text).map(|i| (Bound::Column(t.offset + i), t.table.columns[i].ty, col_deriv(t, i)))
+        };
         if let Some(q) = table {
             let Some(t) = self.qualified(q) else { return Ok(None) };
             let missing = || sql_err_at("42703", format!("column {}.{} does not exist", q.text, name.text), q.pos);
             let i = t.table.column(&name.text).ok_or_else(missing)?;
             note(t, i);
-            return Ok(Some((Bound::Column(t.offset + i), t.table.columns[i].ty)));
+            return Ok(Some((Bound::Column(t.offset + i), t.table.columns[i].ty, col_deriv(t, i))));
         }
         // ostatnie USING obejmuje wcześniejsze o tej samej nazwie
         let merged = self.merged.iter().rev().find(|m| m.name == name.text);
         let hidden = |e: &Bound| matches!((merged, e), (Some(m), Bound::Column(c)) if m.hides.contains(c));
-        let mut found = self.tables.iter().filter_map(|t| find(t).map(|f| (t, f))).filter(|(_, (e, _))| !hidden(e));
+        let mut found = self.tables.iter().filter_map(|t| find(t).map(|f| (t, f))).filter(|(_, (e, _, _))| !hidden(e));
         let first = match merged {
-            Some(m) => Some((m.expr.clone(), m.ty)),
-            None => found.next().map(|(t, (e, ty))| {
+            Some(m) => Some((m.expr.clone(), m.ty, m.derivation.clone())),
+            None => found.next().map(|(t, (e, ty, d))| {
                 if let Bound::Column(c) = e {
                     note(t, c - t.offset);
                 }
-                (e, ty)
+                (e, ty, d)
             }),
         };
         if found.next().is_some() {
@@ -1193,14 +1300,14 @@ impl<'a> Binder<'a> {
         let mut scope = Some(self);
         let mut level = 0;
         while let Some(b) = scope {
-            if let Some((mut e, ty)) = b.own_column(table, name, level)? {
+            if let Some((mut e, ty, deriv)) = b.own_column(table, name, level)? {
                 if level > 0 {
                     e = match e {
                         Bound::Column(c) => Bound::Outer(level, c),
                         _ => return Err(sql_err_at("0A000", "an outer reference to a FULL JOIN USING column is not supported yet", name.pos)),
                     };
                 }
-                return Ok((e, Ty::Is(ty)));
+                return Ok((e, Ty::Is(ty), deriv));
             }
             scope = b.outer;
             level += 1;
@@ -1212,16 +1319,17 @@ impl<'a> Binder<'a> {
     }
 
     /// Plan podzapytania i typy jego kolumn. `single` = musi mieć jedną kolumnę.
-    fn subquery(&self, s: &Select, single: bool) -> Result<(SelectPlan, DataType)> {
+    fn subquery(&self, s: &Select, single: bool) -> Result<(SelectPlan, DataType, Derivation)> {
         let (plan, types) = self.subquery_columns(s)?;
         if single && types.len() != 1 {
             return Err(sql_err("42601", "subquery must return only one column"));
         }
-        Ok((plan, types.first().copied().unwrap_or(DataType::Integer)))
+        let (ty, d) = types.first().cloned().unwrap_or((DataType::Integer, Derivation::None));
+        Ok((plan, ty, d))
     }
 
     /// Plan podzapytania i typy wszystkich jego kolumn.
-    pub fn subquery_columns(&self, s: &Select) -> Result<(SelectPlan, Vec<DataType>)> {
+    pub fn subquery_columns(&self, s: &Select) -> Result<(SelectPlan, Vec<(DataType, Derivation)>)> {
         let session = self.session.ok_or_else(|| sql_err("0A000", "cannot use subquery here"))?;
         let cx = Context {
             session,
@@ -1234,7 +1342,15 @@ impl<'a> Binder<'a> {
             deepest: self.deepest,
         };
         let (plan, columns) = plan::select(cx, s, &[])?;
-        Ok((plan, columns.iter().map(|c| c.data_type).collect()))
+        let cols = columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let d = plan.item_derivations.get(i).cloned().unwrap_or_else(|| Derivation::for_ty(Ty::Is(c.data_type))).into_implicit();
+                (c.data_type, d)
+            })
+            .collect();
+        Ok((plan, cols))
     }
 
     pub fn bind(&self, e: &Expr) -> Result<Typed> {
@@ -1245,54 +1361,69 @@ impl<'a> Binder<'a> {
             Expr::Row(..) => return self.bind_rows(e),
             Expr::Array(list, pos) => at(self.array(list, None), *pos)?,
             Expr::Subscript { .. } | Expr::QuantifiedArray { .. } | Expr::ArraySelect(..) => self.bind_array(e)?,
-            Expr::Null => (Bound::Const(Value::Null), Ty::Unknown),
-            Expr::String(s) => (Bound::Const(Value::Text(s.clone())), Ty::Unknown),
-            Expr::Boolean(b) => (Bound::Const(Value::Boolean(*b)), BOOL),
+            Expr::Null => typed(Bound::Const(Value::Null), Ty::Unknown),
+            Expr::String(s) => typed(Bound::Const(Value::Text(s.clone())), Ty::Unknown),
+            Expr::Boolean(b) => typed(Bound::Const(Value::Boolean(*b)), BOOL),
             Expr::Number(n) => match n.parse::<i64>() {
                 Ok(n) => match i32::try_from(n) {
-                    Ok(n) => (Bound::Const(Value::Integer(n)), Ty::Is(DataType::Integer)),
-                    Err(_) => (Bound::Const(Value::BigInt(n)), Ty::Is(DataType::BigInt)),
+                    Ok(n) => typed(Bound::Const(Value::Integer(n)), Ty::Is(DataType::Integer)),
+                    Err(_) => typed(Bound::Const(Value::BigInt(n)), Ty::Is(DataType::BigInt)),
                 },
                 Err(_) => {
                     let t = DataType::Numeric(None);
-                    (Bound::Const(parse_text(n, t)?), Ty::Is(t))
+                    typed(Bound::Const(parse_text(n, t)?), Ty::Is(t))
                 }
             },
             Expr::Param(i) => {
                 let v = self.params.get(*i).ok_or_else(|| sql_err("42P02", format!("there is no parameter ${}", i + 1)))?;
                 match v.data_type() {
-                    Some(t) if self.reusable => (Bound::Param(*i), Ty::Is(t)),
-                    Some(t) => (Bound::Const(v.clone()), Ty::Is(t)),
+                    Some(t) if self.reusable => (Bound::Param(*i), Ty::Is(t), Derivation::for_ty(Ty::Is(t))),
+                    Some(t) => (Bound::Const(v.clone()), Ty::Is(t), Derivation::for_ty(Ty::Is(t))),
                     None => super::exec::unset(*i),
                 }
             }
             Expr::Column { table, name } => self.column(table.as_ref(), name)?,
-            Expr::And(list) => (Bound::And(self.booleans(list, "AND")?), BOOL),
-            Expr::Or(list) => (Bound::Or(self.booleans(list, "OR")?), BOOL),
-            Expr::Not(e) => (Bound::Not(Box::new(self.boolean(e, "NOT")?)), BOOL),
+            Expr::And(list) => typed(Bound::And(self.booleans(list, "AND")?), BOOL),
+            Expr::Or(list) => typed(Bound::Or(self.booleans(list, "OR")?), BOOL),
+            Expr::Not(e) => typed(Bound::Not(Box::new(self.boolean(e, "NOT")?)), BOOL),
             Expr::Neg(e, pos) => {
                 let (e, ty) = self.sign(e, "-", *pos)?;
-                (Bound::Neg(ty, Box::new(e)), Ty::Is(ty))
+                typed(Bound::Neg(ty, Box::new(e)), Ty::Is(ty))
             }
             Expr::Plus(e, pos) => {
                 let (e, ty) = self.sign(e, "+", *pos)?;
-                (e, Ty::Is(ty))
+                typed(e, Ty::Is(ty))
             }
             Expr::Binary { op, left, right, pos } => {
                 let (l, r) = (self.bind(left)?, self.bind(right)?);
                 at(binary(*op, l, r), *pos)?
             }
-            Expr::Distinct { left, right, not, pos } => {
-                let (l, r) = at(comparable("=", self.bind(left)?, self.bind(right)?), *pos)?;
-                (Bound::Distinct { left: Box::new(l.0), right: Box::new(r.0), not: *not }, BOOL)
-            }
-            Expr::IsNull { expr, not } => (Bound::IsNull { expr: Box::new(self.bind(expr)?.0), not: *not }, BOOL),
+            Expr::IsNull { expr, not } => typed(Bound::IsNull { expr: Box::new(self.bind(expr)?.0), not: *not }, BOOL),
             Expr::IsBool { expr, value, not } => {
                 let what = if *value { "IS TRUE" } else { "IS FALSE" };
-                (Bound::IsBool { expr: Box::new(self.boolean(expr, what)?), value: *value, not: *not }, BOOL)
+                typed(Bound::IsBool { expr: Box::new(self.boolean(expr, what)?), value: *value, not: *not }, BOOL)
             }
             Expr::IsUnknown { expr, not } => {
-                (Bound::IsNull { expr: Box::new(self.boolean(expr, "IS UNKNOWN")?), not: *not }, BOOL)
+                typed(Bound::IsNull { expr: Box::new(self.boolean(expr, "IS UNKNOWN")?), not: *not }, BOOL)
+            }
+            Expr::Case { .. } | Expr::Window { .. } | Expr::Scalar(..) | Expr::Exists(_) | Expr::Quantified { .. } => self.bind_nested(e)?,
+            Expr::Distinct { .. } | Expr::Like { .. } | Expr::SimilarTo { .. } | Expr::In { .. } | Expr::Between { .. } => self.bind_test(e)?,
+            Expr::Collate { expr, collation, pos } => self.collate(expr, collation, *pos)?,
+            Expr::Call { name, args, star, distinct, variadic, agg, pos } => {
+                at(self.call(name, args, *star, *distinct, *variadic, agg.as_deref()), *pos)?
+            }
+            Expr::Cast { expr, to, pos } => at(self.cast(expr, *to), *pos)?,
+        })
+    }
+
+    /// Warunki z kilkoma operandami. Osobno od [`Binder::bind`], bo ich zmienne powiększałyby ramkę stosu każdego poziomu.
+    #[inline(never)]
+    fn bind_test(&self, e: &Expr) -> Result<Typed> {
+        Ok(match e {
+            Expr::Distinct { left, right, not, pos } => {
+                let (l, r) = at(comparable("=", self.bind(left)?, self.bind(right)?), *pos)?;
+                let collation = at(l.2.combine(&r.2)?.resolve("IS DISTINCT FROM"), *pos)?;
+                typed(Bound::Distinct { left: Box::new(l.0), right: Box::new(r.0), not: *not, collation }, BOOL)
             }
             Expr::Like { expr, pattern, escape, not, ci, pos } => {
                 let op = match (ci, not) {
@@ -1304,47 +1435,86 @@ impl<'a> Binder<'a> {
                 let (l, r) = (self.bind(expr)?, self.bind(pattern)?);
                 let types = (l.1, r.1);
                 let text = |e: Typed| match e.1 {
-                    Ty::Unknown => Ok(coerce(e, DataType::Text)?.0),
-                    Ty::Is(t) if t.is_string() => Ok(e.0),
+                    Ty::Unknown => {
+                        let c = coerce(e, DataType::Text)?;
+                        Ok((c.0, c.2))
+                    }
+                    Ty::Is(t) if t.is_string() => Ok((e.0, e.2)),
                     _ => Err(no_operator(op, types.0, types.1).or_at(*pos)),
                 };
-                let (l, r) = (text(l)?, text(r)?);
-                let escape = escape.as_ref().map(|e| text(self.bind(e)?)).transpose()?.map(Box::new);
-                (Bound::Like { expr: Box::new(l), pattern: Box::new(r), escape, not: *not, ci: *ci }, BOOL)
+                let (l, ld) = text(l)?;
+                let (r, rd) = text(r)?;
+                let mut deriv = at(ld.combine(&rd), *pos)?;
+                let escape = match escape {
+                    Some(e) => {
+                        let (eb, ed) = text(self.bind(e)?)?;
+                        deriv = at(deriv.combine(&ed), *pos)?;
+                        Some(eb)
+                    }
+                    None => None,
+                };
+                let collation = at(deriv.resolve(if *ci { "ILIKE" } else { "LIKE" }), *pos)?;
+                if *ci && !collation.is_deterministic() {
+                    return Err(sql_err_at("0A000", "nondeterministic collations are not supported for ILIKE", *pos));
+                }
+                typed(Bound::Like(Box::new(LikeExpr { expr: l, pattern: r, escape, not: *not, ci: *ci, collation })), BOOL)
             }
             Expr::SimilarTo { expr, pattern, not, pos } => {
                 let (l, r) = (self.bind(expr)?, self.bind(pattern)?);
                 let text = |e: Typed| match e.1 {
-                    Ty::Unknown => Ok(coerce(e, DataType::Text)?.0),
-                    Ty::Is(t) if t.is_string() => Ok(e.0),
+                    Ty::Unknown => {
+                        let c = coerce(e, DataType::Text)?;
+                        Ok((c.0, c.2))
+                    }
+                    Ty::Is(t) if t.is_string() => Ok((e.0, e.2)),
                     _ => Err(no_operator("similar to", e.1, Ty::Is(DataType::Text)).or_at(*pos)),
                 };
-                let call = func::Call { f: func::Scalar::SimilarTo { neg: *not }, args: vec![text(l)?, text(r)?], stable: false };
-                (Bound::Call(Box::new(call)), BOOL)
+                let (lb, ld) = text(l)?;
+                let (rb, rd) = text(r)?;
+                let collation = at(ld.combine(&rd)?.resolve("regular expression"), *pos)?;
+                if !collation.is_deterministic() {
+                    return Err(sql_err_at("0A000", "nondeterministic collations are not supported for regular expressions", *pos));
+                }
+                let call = func::Call { f: func::Scalar::SimilarTo { neg: *not }, args: vec![lb, rb], collation: Collation::default(), stable: false };
+                typed(Bound::Call(Box::new(call)), BOOL)
             }
             Expr::In { expr, list, not, pos } => {
                 let op = if *not { "<>" } else { "=" };
                 let mut e = self.bind(expr)?;
+                let mut deriv = e.2.clone();
                 let mut items = Vec::with_capacity(list.len());
                 for item in list {
                     let (l, r) = at(comparable(op, e, self.bind(item)?), *pos)?;
+                    deriv = at(deriv.combine(&l.2)?.combine(&r.2), *pos)?;
                     e = l;
                     items.push(r.0);
                 }
-                (Bound::In { expr: Box::new(e.0), list: items, not: *not }, BOOL)
+                let collation = at(deriv.resolve("IN"), *pos)?;
+                typed(Bound::In(Box::new(InExpr { expr: e.0, list: items, not: *not, collation })), BOOL)
             }
             Expr::Between { expr, low, high, not, pos } => {
                 let (e, low) = at(comparable(">=", self.bind(expr)?, self.bind(low)?), *pos)?;
                 let (e, high) = at(comparable("<=", e, self.bind(high)?), *pos)?;
-                let (low, high) = (Box::new(low.0), Box::new(high.0));
-                (Bound::Between { expr: Box::new(e.0), low, high, not: *not }, BOOL)
+                let collation = at(e.2.combine(&low.2)?.combine(&high.2)?.resolve("BETWEEN"), *pos)?;
+                typed(Bound::Between(Box::new(BetweenExpr { expr: e.0, low: low.0, high: high.0, not: *not, collation })), BOOL)
             }
-            Expr::Case { .. } | Expr::Window { .. } | Expr::Scalar(..) | Expr::Exists(_) | Expr::Quantified { .. } => self.bind_nested(e)?,
-            Expr::Call { name, args, star, distinct, variadic, agg, pos } => {
-                at(self.call(name, args, *star, *distinct, *variadic, agg.as_deref()), *pos)?
-            }
-            Expr::Cast { expr, to, pos } => at(self.cast(expr, *to), *pos)?,
+            _ => unreachable!("called only for conditions"),
         })
+    }
+
+    /// `wyrażenie COLLATE nazwa`.
+    #[inline(never)]
+    fn collate(&self, expr: &Expr, collation: &Name, pos: usize) -> Result<Typed> {
+        let (b, ty, _) = self.bind(expr)?;
+        let (b, t) = match ty {
+            Ty::Unknown => (coerce(typed(b, ty), DataType::Text)?.0, DataType::Text),
+            Ty::Is(t) => (b, t),
+        };
+        if !t.is_collatable() {
+            return Err(sql_err_at("42804", format!("collations are not supported by type {}", t.base_name()), pos));
+        }
+        let named = self.collation(collation)?;
+        Ok((b, Ty::Is(t), Derivation::Explicit(Arc::new(named))))
     }
 
     /// `x::typ`, `CAST(x AS typ)`. `ARRAY[...]::typ[]` przekazuje typ elementów do literałów w środku (jak w PostgreSQL).
@@ -1355,7 +1525,7 @@ impl<'a> Binder<'a> {
             e => self.bind(e)?,
         };
         let string = |t: DataType| t.is_string() || t.is_bits();
-        let (e, ty) = match e.1 {
+        let (e, ty, d) = match e.1 {
             // VARCHAR(n) i BIT(n) w jawnym rzutowaniu obcinają (bit także dopełnia), więc literał musi przejść przez `cast`
             Ty::Unknown if to.is_string() => coerce(e, DataType::Text)?,
             Ty::Unknown if to.is_bits() || to.element().is_some_and(string) => coerce(e, to.general())?,
@@ -1364,7 +1534,12 @@ impl<'a> Binder<'a> {
         match ty {
             Ty::Is(from) if can_cast(from, to, true) => {
                 zone::depends_on_types(from, to);
-                Ok((Bound::Cast { expr: Box::new(e), to, explicit: true }, Ty::Is(to)))
+                let d = if to.is_collatable() {
+                    if d == Derivation::None { Derivation::Default } else { d }
+                } else {
+                    Derivation::None
+                };
+                Ok((Bound::Cast { expr: Box::new(e), to, explicit: true }, Ty::Is(to), d))
             }
             Ty::Is(from) => Err(sql_err("42846", format!("cannot cast type {} to {}", from.base_name(), to.base_name()))),
             Ty::Unknown => unreachable!("coerce gives every literal a type"),
@@ -1389,21 +1564,22 @@ impl<'a> Binder<'a> {
             };
             items.push(b);
         }
-        let nested = inner || items.iter().any(|(_, t)| matches!(t, Ty::Is(t) if t.element().is_some()));
+        let nested = inner || items.iter().any(|(_, t, _)| matches!(t, Ty::Is(t) if t.element().is_some()));
         if let Some(t) = hint {
             let target = if nested { t.array_of() } else { t };
             for item in &mut items {
                 if matches!(item.1, Ty::Unknown) {
-                    let prev = std::mem::replace(item, (Bound::Const(Value::Null), Ty::Unknown));
+                    let prev = std::mem::replace(item, typed(Bound::Const(Value::Null), Ty::Unknown));
                     *item = coerce(prev, target)?;
                 }
             }
         }
-        let (items, t) = common_type(items, "ARRAY")?;
+        let (items, t, deriv) = common_type(items, "ARRAY")?;
         if nested && t.element().is_none() {
             return Err(sql_err("42804", format!("ARRAY types {} and {} cannot be matched", t.base_name(), t.array_of().base_name())));
         }
-        Ok(arrayfn::build(items, t, nested))
+        let (b, ty, _) = arrayfn::build(items, t, nested);
+        Ok((b, ty, deriv))
     }
 
     /// Indeksy, wycinki, `ANY`/`ALL` z tablicą i `ARRAY(SELECT ...)`.
@@ -1419,9 +1595,14 @@ impl<'a> Binder<'a> {
                 at(arrayfn::quantify(*op, *all, self.bind(expr)?, self.bind(array)?), *pos)?
             }
             Expr::ArraySelect(s, pos) => {
-                let (plan, ty) = at(self.subquery(s, true), *pos)?;
+                let (plan, ty, deriv) = at(self.subquery(s, true), *pos)?;
                 let elem = ty.element().unwrap_or(ty).general();
-                (Bound::Subquery(Box::new(Subquery::new(SubqueryKind::Array(ty.general()), plan))), Ty::Is(elem.array_of()))
+                let d = if elem.array_of().is_collatable() {
+                    if deriv == Derivation::None { Derivation::Default } else { deriv }
+                } else {
+                    Derivation::None
+                };
+                (Bound::Subquery(Box::new(Subquery::new(SubqueryKind::Array(ty.general()), plan))), Ty::Is(elem.array_of()), d)
             }
             _ => unreachable!("called only for array expressions"),
         })
@@ -1451,9 +1632,9 @@ impl<'a> Binder<'a> {
     /// Argument jednoargumentowego `+` lub `-`.
     fn sign(&self, e: &Expr, op: &str, pos: usize) -> Result<(Bound, DataType)> {
         match self.bind(e)? {
-            (e, Ty::Is(t)) if t.is_number() || is_interval(t) => Ok((e, t.general())),
-            (_, Ty::Unknown) => Err(sql_err_at("42725", format!("operator is not unique: {op} unknown"), pos)),
-            (_, t) => Err(no_match(format!("operator does not exist: {op} {}", t.name())).or_at(pos)),
+            (e, Ty::Is(t), _) if t.is_number() || is_interval(t) => Ok((e, t.general())),
+            (_, Ty::Unknown, _) => Err(sql_err_at("42725", format!("operator is not unique: {op} unknown"), pos)),
+            (_, t, _) => Err(no_match(format!("operator does not exist: {op} {}", t.name())).or_at(pos)),
         }
     }
 
@@ -1464,14 +1645,18 @@ impl<'a> Binder<'a> {
     /// Wyrażenie, które musi być logiczne (WHERE, AND, NOT...).
     pub fn boolean(&self, e: &Expr, what: &str) -> Result<Bound> {
         match coerce(self.bind(e)?, DataType::Boolean)? {
-            (e, Ty::Is(DataType::Boolean)) => Ok(e),
-            (_, t) => Err(sql_err("42804", format!("argument of {what} must be type boolean, not type {}", t.name()))),
+            (e, Ty::Is(DataType::Boolean), _) => Ok(e),
+            (_, t, _) => Err(sql_err("42804", format!("argument of {what} must be type boolean, not type {}", t.name()))),
         }
     }
 
     /// Wyrażenie wyniku: literał bez kontekstu jest tekstem.
     pub fn output(&self, e: &Expr) -> Result<(Bound, DataType)> {
         output(self.bind(e)?)
+    }
+
+    pub fn output_with_derivation(&self, e: &Expr) -> Result<(Bound, DataType, Derivation)> {
+        output_with_derivation(self.bind(e)?)
     }
 
     /// Wyrażenie przypisywane do kolumny (INSERT, UPDATE, DEFAULT).
@@ -1483,24 +1668,32 @@ impl<'a> Binder<'a> {
 /// Dopasowuje wyrażenie do typu kolumny, do której trafi.
 pub fn assign(e: Typed, column: &str, ty: DataType) -> Result<Bound> {
     match coerce(e, ty)? {
-        (e, Ty::Is(from)) if can_cast(from, ty, false) => {
+        (e, Ty::Is(from), _) if can_cast(from, ty, false) => {
             Ok(if from == ty { e } else { Bound::Cast { expr: Box::new(e), to: ty, explicit: false } })
         }
-        (_, Ty::Is(from)) => Err(sql_err(
+        (_, Ty::Is(from), _) => Err(sql_err(
             "42804",
             format!("column \"{column}\" is of type {} but expression is of type {}", ty.base_name(), from.base_name()),
         )),
-        (_, Ty::Unknown) => unreachable!("coerce gives every literal a type"),
+        (_, Ty::Unknown, _) => unreachable!("coerce gives every literal a type"),
+    }
+}
+
+pub fn output_with_derivation(e: Typed) -> Result<(Bound, DataType, Derivation)> {
+    match e.1 {
+        Ty::Is(t) => Ok((e.0, t, e.2)),
+        // opis parametrów: typ może jeszcze nadać UNION albo VALUES (`sets::retype`), więc tekstu nie zapisujemy
+        Ty::Unknown if matches!(e.0, Bound::Param(_)) => Ok((e.0, DataType::Text, Derivation::Default)),
+        Ty::Unknown => {
+            let (b, _, d) = coerce(e, DataType::Text)?;
+            Ok((b, DataType::Text, d))
+        }
     }
 }
 
 pub fn output(e: Typed) -> Result<(Bound, DataType)> {
-    match e.1 {
-        Ty::Is(t) => Ok((e.0, t)),
-        // opis parametrów: typ może jeszcze nadać UNION albo VALUES (`sets::retype`), więc tekstu nie zapisujemy
-        Ty::Unknown if matches!(e.0, Bound::Param(_)) => Ok((e.0, DataType::Text)),
-        Ty::Unknown => Ok((coerce(e, DataType::Text)?.0, DataType::Text)),
-    }
+    let (b, ty, _) = output_with_derivation(e)?;
+    Ok((b, ty))
 }
 
 /// `&`, `|`, `#`, `<<`, `>>` na liczbach całkowitych. Osobna funkcja, żeby nie powiększać `binary` (wiązane przy każdym INSERT/UPDATE).
@@ -1521,7 +1714,7 @@ fn bitwise(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
         (DataType::Integer, _) | (_, DataType::Integer) => DataType::Integer,
         _ => DataType::SmallInt,
     };
-    Ok((Bound::Math(op, t, Box::new(l.0), Box::new(r.0)), Ty::Is(t)))
+    Ok(typed(Bound::Math(op, t, Box::new(l.0), Box::new(r.0)), Ty::Is(t)))
 }
 
 fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
@@ -1547,12 +1740,12 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
         | BinOp::DeletePath => jsonfn::bind_op(op, l, r),
         BinOp::Concat if jsonfn::is_concat(l.1, r.1) => jsonfn::bind_op(op, l, r),
         BinOp::JsonpathExists | BinOp::Match if matches!((l.1, r.1), (Ty::Is(DataType::Jsonb) | Ty::Unknown, Ty::Is(DataType::Jsonpath) | Ty::Unknown)) && (l.1 != Ty::Unknown || r.1 != Ty::Unknown) => {
-            let (lj, _) = coerce(l, DataType::Jsonb)?;
-            let (rj, _) = coerce(r, DataType::Jsonpath)?;
+            let (lj, _, _) = coerce(l, DataType::Jsonb)?;
+            let (rj, _, _) = coerce(r, DataType::Jsonpath)?;
             super::jsonpath::watch_zone(&rj);
             let f = if op == BinOp::Match { func::Scalar::JsonpathMatchOp } else { func::Scalar::JsonpathExistsOp };
-            let call = func::Call { f, args: vec![lj, rj], stable: false };
-            Ok((Bound::Call(Box::new(call)), Ty::Is(DataType::Boolean)))
+            let call = func::Call { f, args: vec![lj, rj], collation: Collation::default(), stable: false };
+            Ok(typed(Bound::Call(Box::new(call)), Ty::Is(DataType::Boolean)))
         }
         BinOp::Match | BinOp::TsAnd | BinOp::Phrase => tsfn::bind_op(op, l, r),
         BinOp::Regex | BinOp::RegexIc | BinOp::NotRegex | BinOp::NotRegexIc => {
@@ -1560,19 +1753,26 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
             if !is_text(l.1) || !is_text(r.1) {
                 return Err(missing());
             }
-            let text = |e: Typed| match output(e)? {
-                (e, t) if t.is_string() => Ok::<_, Error>(e),
-                (e, _) => Ok(Bound::Cast { expr: Box::new(e), to: DataType::Text, explicit: true }),
+            let text = |e: Typed| match output_with_derivation(e)? {
+                (e, t, d) if t.is_string() => Ok::<_, Error>((e, d)),
+                (e, _, _) => Ok((Bound::Cast { expr: Box::new(e), to: DataType::Text, explicit: true }, Derivation::Default)),
             };
+            let (lb, ld) = text(l)?;
+            let (rb, rd) = text(r)?;
+            let coll = ld.combine(&rd)?.resolve("regular expression")?;
+            if !coll.is_deterministic() {
+                return Err(sql_err("0A000", "nondeterministic collations are not supported for regular expressions"));
+            }
             let call = func::Call {
                 f: func::Scalar::Regex {
                     ic: matches!(op, BinOp::RegexIc | BinOp::NotRegexIc),
                     neg: matches!(op, BinOp::NotRegex | BinOp::NotRegexIc),
                 },
-                args: vec![text(l)?, text(r)?],
+                args: vec![lb, rb],
+                collation: Collation::default(),
                 stable: false,
             };
-            Ok((Bound::Call(Box::new(call)), Ty::Is(DataType::Boolean)))
+            Ok(typed(Bound::Call(Box::new(call)), Ty::Is(DataType::Boolean)))
         }
         BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::ShiftLeft | BinOp::ShiftRight => bitwise(op, l, r),
         BinOp::Pow => func::bind("power", vec![l, r]).unwrap_or_else(|| Err(missing())),
@@ -1580,7 +1780,8 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
         BinOp::Sub if l.1 == jsonb => jsonfn::bind_op(op, l, r),
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             let (l, r) = comparable(op.symbol(), l, r)?;
-            Ok((Bound::Compare(op, Box::new(l.0), Box::new(r.0)), Ty::Is(DataType::Boolean)))
+            let coll = l.2.combine(&r.2)?.resolve(op.symbol())?;
+            Ok(typed(Bound::Compare(op, coll, Box::new(l.0), Box::new(r.0)), Ty::Is(DataType::Boolean)))
         }
         BinOp::Concat => {
             let is_text = |t: Ty| t == Ty::Unknown || matches!(t, Ty::Is(t) if t.is_string());
@@ -1588,19 +1789,22 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
             if (l.1 == bytes && matches!(r.1, Ty::Unknown)) || (r.1 == bytes && l.1 == Ty::Unknown) || types == (bytes, bytes)
             {
                 let (l, r) = unify(l, r)?;
-                return Ok((Bound::Concat(Box::new(l.0), Box::new(r.0)), bytes));
+                return Ok(typed(Bound::Concat(Box::new(l.0), Box::new(r.0)), bytes));
             }
             if !is_text(l.1) && !is_text(r.1) {
                 return Err(missing());
             }
-            let text = |e: Typed| match output(e)? {
-                (e, t) if t.is_string() => Ok::<_, Error>(Box::new(e)),
-                (e, t) => {
+            let text = |e: Typed| match output_with_derivation(e)? {
+                (e, t, d) if t.is_string() => Ok::<_, Error>((Box::new(e), d)),
+                (e, t, _) => {
                     zone::depends_on_types(t, DataType::Text);
-                    Ok(Box::new(Bound::Cast { expr: Box::new(e), to: DataType::Text, explicit: true }))
+                    Ok((Box::new(Bound::Cast { expr: Box::new(e), to: DataType::Text, explicit: true }), Derivation::Default))
                 }
             };
-            Ok((Bound::Concat(text(l)?, text(r)?), Ty::Is(DataType::Text)))
+            let (lb, ld) = text(l)?;
+            let (rb, rd) = text(r)?;
+            let deriv = ld.combine(&rd)?;
+            Ok((Bound::Concat(lb, rb), Ty::Is(DataType::Text), deriv))
         }
         _ => {
             if types == (Ty::Unknown, Ty::Unknown) {
@@ -1631,7 +1835,7 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
                 (DataType::Integer, _) | (_, DataType::Integer) => DataType::Integer,
                 _ => DataType::SmallInt,
             };
-            Ok((Bound::Math(op, t, Box::new(l.0), Box::new(r.0)), Ty::Is(t)))
+            Ok(typed(Bound::Math(op, t, Box::new(l.0), Box::new(r.0)), Ty::Is(t)))
         }
     }
 }
@@ -1661,8 +1865,8 @@ pub fn test(op: BinOp, o: Ordering) -> bool {
 }
 
 /// `None`, gdy któraś strona jest NULL.
-pub fn cmp(a: &Value, b: &Value) -> Option<Ordering> {
-    if a.is_null() || b.is_null() { None } else { Some(compare(a, b)) }
+pub fn cmp_with(coll: &Collation, a: &Value, b: &Value) -> Option<Ordering> {
+    if a.is_null() || b.is_null() { None } else { Some(coll.compare_value(a, b)) }
 }
 
 /// AND trójwartościowy: fałsz wygrywa z NULL.
@@ -1686,10 +1890,10 @@ pub trait RunSubquery {
 }
 
 /// Wynik porównania `left op ANY/ALL (values)` z logiką trójwartościową.
-pub fn quantified<'v>(left: &Value, op: BinOp, all: bool, values: impl Iterator<Item = &'v Value>) -> Value {
+pub fn quantified_with<'v>(coll: &Collation, left: &Value, op: BinOp, all: bool, values: impl Iterator<Item = &'v Value>) -> Value {
     let mut result = Some(all);
     for v in values {
-        match cmp(left, v).map(|o| test(op, o)) {
+        match cmp_with(coll, left, v).map(|o| test(op, o)) {
             Some(r) if r != all => return Value::Boolean(!all),
             None => result = None,
             _ => {}
@@ -1702,11 +1906,11 @@ pub fn quantified<'v>(left: &Value, op: BinOp, all: bool, values: impl Iterator<
 fn eval_nested<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<Val<'a>> {
     Ok(match e {
         Bound::Case(c) => {
-            let Case { operand, whens, otherwise } = &**c;
+            let Case { operand, whens, otherwise, collation } = &**c;
             let operand = operand.as_ref().map(|o| eval(o, row, cx)).transpose()?;
             for (when, then) in whens {
                 let hit = match &operand {
-                    Some(o) => cmp(o, &*eval(when, row, cx)?) == Some(Ordering::Equal),
+                    Some(o) => cmp_with(collation, o, &*eval(when, row, cx)?) == Some(Ordering::Equal),
                     None => eval_bool(when, row, cx)? == Some(true),
                 };
                 if hit {
@@ -1759,19 +1963,19 @@ pub fn eval<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<Va
             boolean(acc)
         }
         Bound::Not(e) => boolean(eval_bool(e, row, cx)?.map(|b| !b)),
-        Bound::Compare(op, l, r) => boolean(cmp(&*eval(l, row, cx)?, &*eval(r, row, cx)?).map(|o| test(*op, o))),
-        Bound::Distinct { left, right, not } => {
+        Bound::Compare(op, coll, l, r) => boolean(cmp_with(coll, &*eval(l, row, cx)?, &*eval(r, row, cx)?).map(|o| test(*op, o))),
+        Bound::Distinct { left, right, not, collation } => {
             let (l, r) = (eval(left, row, cx)?, eval(right, row, cx)?);
-            let same = cmp(&l, &r).map_or(l.is_null() && r.is_null(), Ordering::is_eq);
+            let same = cmp_with(collation, &l, &r).map_or(l.is_null() && r.is_null(), Ordering::is_eq);
             boolean(Some(same == *not))
         }
         Bound::IsNull { expr, not } => boolean(Some(eval(expr, row, cx)?.is_null() != *not)),
         Bound::IsBool { expr, value, not } => boolean(Some((eval_bool(expr, row, cx)? == Some(*value)) != *not)),
-        Bound::In { expr, list, not } => {
-            let v = eval(expr, row, cx)?;
+        Bound::In(i) => {
+            let v = eval(&i.expr, row, cx)?;
             let mut found = Some(false);
-            for item in list {
-                match cmp(&v, &*eval(item, row, cx)?) {
+            for item in &i.list {
+                match cmp_with(&i.collation, &v, &*eval(item, row, cx)?) {
                     Some(Ordering::Equal) => {
                         found = Some(true);
                         break;
@@ -1780,17 +1984,17 @@ pub fn eval<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<Va
                     _ => {}
                 }
             }
-            boolean(found.map(|f| f != *not))
+            boolean(found.map(|f| f != i.not))
         }
-        Bound::Between { expr, low, high, not } => {
-            let v = eval(expr, row, cx)?;
-            let above = cmp(&v, &*eval(low, row, cx)?).map(Ordering::is_ge);
-            let below = cmp(&v, &*eval(high, row, cx)?).map(Ordering::is_le);
-            boolean(and(above, below).map(|b| b != *not))
+        Bound::Between(b) => {
+            let v = eval(&b.expr, row, cx)?;
+            let above = cmp_with(&b.collation, &v, &*eval(&b.low, row, cx)?).map(Ordering::is_ge);
+            let below = cmp_with(&b.collation, &v, &*eval(&b.high, row, cx)?).map(Ordering::is_le);
+            boolean(and(above, below).map(|hit| hit != b.not))
         }
-        Bound::Like { expr, pattern, escape, not, ci } => {
-            let (s, p) = (eval(expr, row, cx)?, eval(pattern, row, cx)?);
-            let esc = match escape {
+        Bound::Like(l) => {
+            let (s, p) = (eval(&l.expr, row, cx)?, eval(&l.pattern, row, cx)?);
+            let esc = match &l.escape {
                 None => Some(Cow::Owned(Value::Text("\\".into()))),
                 Some(e) => Some(eval(e, row, cx)?).filter(|v| !v.is_null()),
             };
@@ -1802,7 +2006,12 @@ pub fn eval<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<Va
             if chars.next().is_some() {
                 return Err(sql_err("22019", "invalid escape string"));
             }
-            boolean(Some(like(s, p, c, *ci)? != *not))
+            let hit = if !l.collation.is_deterministic() {
+                l.collation.like(s, p, c)?
+            } else {
+                like(s, p, c, l.ci)?
+            };
+            boolean(Some(hit != l.not))
         }
         Bound::Concat(l, r) => match (&*eval(l, row, cx)?, &*eval(r, row, cx)?) {
             (Value::Bytea(a), Value::Bytea(b)) => Cow::Owned(Value::Bytea([a.as_slice(), b].concat())),
@@ -1859,9 +2068,9 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
             }
             Cow::Owned(Value::Null)
         }
-        Bound::NullIf(l, r) => {
+        Bound::NullIf(l, r, coll) => {
             let l = eval(l, row, cx)?;
-            if cmp(&l, &*eval(r, row, cx)?) == Some(Ordering::Equal) { Cow::Owned(Value::Null) } else { l }
+            if cmp_with(coll, &l, &*eval(r, row, cx)?) == Some(Ordering::Equal) { Cow::Owned(Value::Null) } else { l }
         }
         Bound::Func(f, e, arg) => {
             let arg = arg.as_ref().map(|a| eval(a, row, cx)).transpose()?;

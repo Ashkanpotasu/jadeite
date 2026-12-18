@@ -12,14 +12,15 @@ use super::Shared;
 use super::access;
 use super::arrayfn::{self, Part};
 use super::ast::*;
-use super::catalog::{self, Sequence, Table, View};
-use super::codec::{Entries, decode_row, encode_row, index_entries, index_entry, index_target, part_values, push_key, row_key};
+use super::catalog::{self, CatalogCollations, Sequence, Table, View};
+use super::codec::{Entries, decode_row, encode_row, index_entries, index_entry, index_target, part_values, push_key_collated, row_key};
+use super::collation::{Collation, Derivation};
 use super::ddl::{self, join_names};
 use super::matview;
-use super::expr::{Binder, Bound, Lookup, Merged, ScopeTable, Session, Subqueries, Ty, assign, eval, eval_bool};
+use super::expr::{Binder, Bound, Lookup, Merged, ScopeTable, Session, Subqueries, Ty, assign, eval, eval_bool, typed};
 use super::foreign::Effects;
 use super::parser::{Parsed, PlanKey, SharedChange, SharedPlan};
-use super::plan::{self, Context, bind_items};
+use super::plan::{self, Context, bind_items, bind_items_with_derivations};
 use super::run::{Cx, Query, project};
 use super::sets::Ctes;
 use super::types::{DataType, Value};
@@ -433,7 +434,14 @@ fn combined<'a>(target: &'a Target, visible: &'a str, from: &'a FromSide<'_>, ba
     let merged = from.merged.iter().map(|m| {
         let mut expr = m.expr.clone();
         expr.map_columns(0, &mut |c| Bound::Column(c + base));
-        Merged { name: m.name.clone(), expr, ty: m.ty, hides: m.hides.iter().map(|h| h + base).collect(), before: m.before + base }
+        Merged {
+            name: m.name.clone(),
+            expr,
+            ty: m.ty,
+            derivation: m.derivation.clone(),
+            hides: m.hides.iter().map(|h| h + base).collect(),
+            before: m.before + base,
+        }
     }).collect();
     (tables, merged)
 }
@@ -505,7 +513,7 @@ fn with_changes(w: &mut WriteView, env: Env, s: &Select, body: Option<&Statement
             let running = (Cx::new(source).with_settings(env.settings), Query::new(Arc::new(plan)));
             let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone() }.into_ready()?;
             points = std::mem::take(&mut *names.lock().unwrap_or_else(|e| e.into_inner()));
-            Outcome { count: 0, rows: Some(rows) }
+            Outcome { count: 0, rows: Some(rows), derivs: Vec::new() }
         }
     };
     for c in s.with.iter().filter(|c| c.after) {
@@ -536,10 +544,11 @@ fn with_item(
         sequences.extend(session.into_used());
         return Ok(());
     };
-    let returned = match data_change(w, env, dml, read)?.rows {
+    let out = data_change(w, env, dml, read)?;
+    let returned = match out.rows {
         Some(rows) => {
             let columns = rows.columns().to_vec();
-            Some((columns, rows.map(|r| r.map(Row::into_values)).collect::<Result<_>>()?))
+            Some((columns, out.derivs, rows.map(|r| r.map(Row::into_values)).collect::<Result<_>>()?))
         }
         None => None,
     };
@@ -586,6 +595,8 @@ pub(crate) fn explain<'a>(mut source: Source<'_>, env: Env, s: &Select) -> Resul
 pub(crate) struct Outcome {
     pub count: u64,
     pub rows: Option<Rows<'static>>,
+    /// Sortowania kolumn z RETURNING (puste = domyślne).
+    derivs: Vec<Derivation>,
 }
 
 /// INSERT, UPDATE, DELETE albo MERGE, samo lub jako część WITH; `read` = stan sprzed instrukcji ([`read_src`]).
@@ -639,11 +650,15 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::DropSequence { names, if_exists, cascade } => {
             names.iter().try_for_each(|n| ddl::drop_sequence(w, env, n, *if_exists, *cascade))?;
         }
-        Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, options, include, opclasses, with, predicate } => {
-            let def = ddl::IndexDef { unique: *unique, method: *method, parts, options, include, opclasses, with, predicate: predicate.as_ref() };
+        Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, options, include, opclasses, collations, with, predicate } => {
+            let def = ddl::IndexDef { unique: *unique, method: *method, parts, options, include, opclasses, collations, with, predicate: predicate.as_ref() };
             ddl::create_index(w, name.as_ref(), *if_not_exists, table, def)?;
         }
         Statement::DropIndex { names, if_exists } => names.iter().try_for_each(|n| ddl::drop_index(w, n, *if_exists))?,
+        Statement::CreateCollation { name, if_not_exists, from, options } => {
+            ddl::create_collation(w, name, *if_not_exists, from.as_ref(), options)?;
+        }
+        Statement::DropCollation { names, if_exists, cascade } => ddl::drop_collation(w, env, names, *if_exists, *cascade)?,
         Statement::Reindex(what) => ddl::reindex(w, what)?,
         Statement::Vacuum(what) => ddl::vacuum(w, what)?,
         Statement::Update(_) | Statement::Delete { .. } if let Some(c) = shared_change(w, env, p)? => return change(w, env, &c),
@@ -655,7 +670,7 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
             names.iter().try_for_each(|n| rowlock::table(&n.text))?;
             ddl::truncate(w, env, names, *restart, *cascade)?;
         }
-        Statement::Explain(s) => return Ok(Outcome { count: 0, rows: Some(explain(Source::Borrowed(w), env, s)?) }),
+        Statement::Explain(s) => return Ok(Outcome { count: 0, rows: Some(explain(Source::Borrowed(w), env, s)?), derivs: Vec::new() }),
         Statement::Set { .. } | Statement::Reset { .. } | Statement::Show { .. } => return Err(super::settings::no_session()),
         Statement::Savepoint(c) => return Err(super::outside_transaction(c)),
         Statement::Select(s) => {
@@ -671,10 +686,10 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
                     w.restore_point(name);
                 }
             }
-            return Ok(Outcome { count: 0, rows: Some(rows) });
+            return Ok(Outcome { count: 0, rows: Some(rows), derivs: Vec::new() });
         }
     }
-    Ok(Outcome { count: 0, rows: None })
+    Ok(Outcome { count: 0, rows: None, derivs: Vec::new() })
 }
 
 // ---------------------------------------------------------------- zmiany danych
@@ -729,12 +744,13 @@ fn check_row(t: &Table, checks: &[Bound], row: &[Value]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn bind_checks(t: &Table, env: Env) -> Result<Vec<Bound>> {
+pub(super) fn bind_checks(w: &mut WriteView, t: &Table, env: Env) -> Result<Vec<Bound>> {
     if t.checks.is_empty() {
         return Ok(Vec::new());
     }
     let tables = scope(&t.name, t);
-    let b = Binder { tables: &tables, ..Binder::plain(&[], env.now, None) };
+    let lookup = CatalogCollations::new(w);
+    let b = Binder { tables: &tables, ..Binder::plain(&[], env.now, Some(&lookup)) };
     let _literals = zone::literals(zone::Literals::Utc);
     t.checks.iter().map(|c| b.boolean(&c.expr, "CHECK")).collect()
 }
@@ -848,15 +864,17 @@ pub(super) fn default_expr(b: &Binder, t: &Table, c: usize) -> Result<Bound> {
 struct Returning {
     items: Vec<Bound>,
     columns: Vec<ColumnInfo>,
+    /// Sortowania kolumn – dla zmiany danych w WITH, z której ktoś czyta.
+    derivs: Vec<Derivation>,
     rows: Vec<Vec<Value>>,
 }
 
 impl Returning {
     /// Wiązanie z kolumnami celu; wiersze podaje się rozszerzone ([`Target::extend`]).
     fn new(b: &Binder, target: &Target, visible: &str, list: &[SelectItem]) -> Result<Returning> {
-        let (mut items, columns, _) = bind_items(&Binder { tables: &scope(visible, target.shape()), ..*b }, list, &[])?;
+        let (mut items, derivs, columns, _) = bind_items_with_derivations(&Binder { tables: &scope(visible, target.shape()), ..*b }, list, &[])?;
         items.iter_mut().for_each(|e| target.remap(e));
-        Ok(Returning { items, columns, rows: Vec::new() })
+        Ok(Returning { items, columns, derivs, rows: Vec::new() })
     }
 
     fn add(&mut self, row: &[Value]) -> Result<()> {
@@ -870,7 +888,7 @@ impl Returning {
     fn finish(self, w: &mut WriteView, used: &[Arc<Sequence>], count: u64) -> Result<Outcome> {
         used.iter().try_for_each(|s| catalog::save_sequence(w, s))?;
         let rows = (!self.items.is_empty()).then(|| Rows::ready(self.columns.into(), self.rows));
-        Ok(Outcome { count, rows })
+        Ok(Outcome { count, rows, derivs: self.derivs })
     }
 }
 
@@ -937,9 +955,10 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
                 ));
             }
         }
-        Some(ConflictTarget::Columns { parts, predicate }) => {
+        Some(ConflictTarget::Columns { parts, collations, predicate }) => {
             let mut bound_parts = Vec::with_capacity(parts.len());
-            for p in parts {
+            let mut part_colls: Vec<Option<Collation>> = Vec::with_capacity(parts.len());
+            for (p, coll) in parts.iter().zip(collations) {
                 let mut e = match p {
                     IndexPart::Column(n) => {
                         let shown = target_column(shape, n)?;
@@ -949,6 +968,11 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
                 };
                 target.remap(&mut e);
                 bound_parts.push(e);
+                let resolved = coll
+                    .as_ref()
+                    .map(|n| tb.collation(n).map(|nc| nc.collation))
+                    .transpose()?;
+                part_colls.push(resolved);
             }
             let bound_pred = predicate
                 .as_ref()
@@ -960,7 +984,12 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
                 .transpose()?;
             let mut out = Vec::new();
             if !t.primary_key.is_empty()
-                && t.primary_key.iter().all(|&c| bound_parts.iter().any(|e| matches!(e, Bound::Column(x) if *x == c)))
+                && t.primary_key.iter().all(|&c| {
+                    bound_parts
+                        .iter()
+                        .zip(&part_colls)
+                        .any(|(e, coll)| matches!(e, Bound::Column(x) if *x == c) && coll.as_ref().is_none_or(|rc| *rc == t.columns[c].collation))
+                })
                 && bound_parts.iter().all(|e| matches!(e, Bound::Column(x) if t.primary_key.contains(x)))
             {
                 out.push(Arbiter::PrimaryKey);
@@ -972,8 +1001,11 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
                 if !access::predicate_matches(ix, bound_pred.as_ref()) {
                     continue;
                 }
-                if ix.parts.iter().all(|p| bound_parts.iter().any(|e| access::matches_part(p, e)))
-                    && bound_parts.iter().all(|e| ix.parts.iter().any(|p| access::matches_part(p, e)))
+                let matches = |(j, p): (usize, &catalog::Part), e: &Bound, coll: &Option<Collation>| {
+                    access::matches_part(p, e) && coll.as_ref().is_none_or(|rc| rc == ix.part_collation(j))
+                };
+                if ix.parts.iter().enumerate().all(|jp| bound_parts.iter().zip(&part_colls).any(|(e, c)| matches(jp, e, c)))
+                    && bound_parts.iter().zip(&part_colls).all(|(e, c)| ix.parts.iter().enumerate().any(|jp| matches(jp, e, c)))
                 {
                     out.push(Arbiter::Index(i));
                 }
@@ -1194,7 +1226,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     if let Some((_, columns)) = &query {
         for ((i, from), &c) in columns.iter().enumerate().zip(&targets) {
             always(c)?;
-            casts.push(assign((Bound::Column(i), Ty::Is(from.data_type)), label(i), t.columns[c].ty)?);
+            casts.push(assign(typed(Bound::Column(i), Ty::Is(from.data_type)), label(i), t.columns[c].ty)?);
         }
     }
     let omitted: Vec<(usize, Bound)> = (0..t.columns.len())
@@ -1208,7 +1240,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
         .transpose()?;
     let mut returning = Returning::new(&b, &target, visible(&ins.table), &ins.returning)?;
     let used = session.into_used();
-    let checks = bind_checks(&t, env)?;
+    let checks = bind_checks(w, &t, env)?;
     let mut own = late_snapshot(w, read, target.has_subquery() || conflict.as_ref().is_some_and(BoundConflict::has_subquery))?;
     let read = &mut read_from(&mut own, read);
 
@@ -1427,7 +1459,7 @@ pub(super) fn update_rows(
     effects: &mut Effects,
 ) -> Result<()> {
     let affected: Vec<usize> = (0..t.indexes.len()).filter(|&i| t.indexes[i].depends_on(set)).collect();
-    let checks = bind_checks(t, env)?;
+    let checks = bind_checks(w, t, env)?;
     if rowlock::active() {
         // zmiana kolumny klucza (głównego albo unikalnego, na który mogą wskazywać klucze obce) to mocniejsza blokada
         let key = |c: &usize| t.primary_key.contains(c) || t.indexes.iter().any(|ix| ix.unique && ix.columns.contains(c));
@@ -1588,7 +1620,7 @@ fn change(w: &mut WriteView, env: Env, c: &SharedChange) -> Result<Outcome> {
         }
     }
     env.settle(w, effects)?;
-    Ok(Outcome { count, rows: None })
+    Ok(Outcome { count, rows: None, derivs: Vec::new() })
 }
 
 fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
@@ -1616,9 +1648,9 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
     };
     let mut returning = match &from {
         Some(_) => {
-            let (mut items, columns, _) = bind_items(&b, &u.returning, &[])?;
+            let (mut items, derivs, columns, _) = bind_items_with_derivations(&b, &u.returning, &[])?;
             items.iter_mut().for_each(|e| remap_target(&target, e, width));
-            Returning { items, columns, rows: Vec::new() }
+            Returning { items, columns, derivs, rows: Vec::new() }
         }
         None => Returning::new(&b, &target, visible(&u.table), &u.returning)?,
     };
@@ -1716,7 +1748,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
         for ix in &t.indexes {
             catalog::clear_index_storage(&mut *w, ix)?;
         }
-        return Ok(Outcome { count: BTree::new(w, t.tree()).clear()?, rows: None });
+        return Ok(Outcome { count: BTree::new(w, t.tree()).clear()?, rows: None, derivs: Vec::new() });
     }
     let session = Session::new(w, &env.shared.objects, env.private, true);
     let plain = env.binder(&session);
@@ -1739,9 +1771,9 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
     };
     let mut returning = match &from {
         Some(_) => {
-            let (mut items, columns, _) = bind_items(&b, returning, &[])?;
+            let (mut items, derivs, columns, _) = bind_items_with_derivations(&b, returning, &[])?;
             items.iter_mut().for_each(|e| remap_target(&target, e, width));
-            Returning { items, columns, rows: Vec::new() }
+            Returning { items, columns, derivs, rows: Vec::new() }
         }
         None => Returning::new(&b, &target, visible(table), returning)?,
     };
@@ -1887,9 +1919,9 @@ fn bind_merge_set(
 }
 
 /// Szuka prostej równości `wyrażenie(cel) = wyrażenie(źródło)` w warunku `ON`, żeby złączenie MERGE było O(N).
-fn merge_hash_keys(on: &Bound, ext: usize) -> Option<(Bound, Bound)> {
+fn merge_hash_keys(on: &Bound, ext: usize) -> Option<(Bound, Bound, Collation)> {
     for part in plan::split(on.clone()) {
-        let Bound::Compare(BinOp::Eq, l, r) = part else { continue };
+        let Bound::Compare(BinOp::Eq, coll, l, r) = part else { continue };
         if l.is_volatile() || r.is_volatile() || l.has_subquery() || r.has_subquery() {
             continue;
         }
@@ -1908,7 +1940,7 @@ fn merge_hash_keys(on: &Bound, ext: usize) -> Option<(Bound, Bound)> {
             continue;
         };
         src.map_columns(0, &mut |c| Bound::Column(c - ext));
-        return Some((tgt, src));
+        return Some((tgt, src, coll));
     }
     None
 }
@@ -2063,12 +2095,12 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
     let mut shown = comb_tables.clone();
     shown.rotate_left(1);
     let rb = Binder { tables: &shown, merge_action: Some(action_col), ..comb_b };
-    let (mut ret_items, ret_cols, _) = bind_items(&rb, &m.returning, &[])?;
+    let (mut ret_items, derivs, ret_cols, _) = bind_items_with_derivations(&rb, &m.returning, &[])?;
     ret_items.iter_mut().for_each(|e| remap_target(&target, e, width));
-    let mut returning = Returning { items: ret_items, columns: ret_cols, rows: Vec::new() };
+    let mut returning = Returning { items: ret_items, columns: ret_cols, derivs, rows: Vec::new() };
     let (view_base, view_rest) = target.filters(None);
     let used = session.into_used();
-    let checks = bind_checks(&t, env)?;
+    let checks = bind_checks(w, &t, env)?;
     let late = on.has_subquery() || target.has_subquery() || clauses.iter().any(BoundMergeClause::has_subquery);
     let mut own = late_snapshot(w, read, late)?;
     let read = &mut read_from(&mut own, read);
@@ -2094,7 +2126,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
 
     // opcjonalny indeks haszowy w pamięci dla prostego `ON t.k = s.k`
     let hash_join = merge_hash_keys(&on, ext)
-        .map(|(tgt_e, src_e)| -> Result<_> {
+        .map(|(tgt_e, src_e, coll)| -> Result<_> {
             let mut map: HashMap<Vec<u8>, Vec<usize>> = HashMap::with_capacity(target_exts.len());
             let mut buf = Vec::new();
             for (ti, t_ext) in target_exts.iter().enumerate() {
@@ -2103,10 +2135,10 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                     continue;
                 }
                 buf.clear();
-                push_key(&mut buf, &v);
+                push_key_collated(&mut buf, &v, &coll);
                 map.entry(buf.clone()).or_default().push(ti);
             }
-            Ok((src_e, map))
+            Ok((src_e, coll, map))
         })
         .transpose()?;
 
@@ -2121,13 +2153,13 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
     let mut key_buf = Vec::new();
     for src in &source_rows {
         let candidates: Option<&[usize]> = match &hash_join {
-            Some((src_e, map)) => {
+            Some((src_e, coll, map)) => {
                 let v = eval(src_e, src, None)?;
                 if v.is_null() {
                     Some(&[])
                 } else {
                     key_buf.clear();
-                    push_key(&mut key_buf, &v);
+                    push_key_collated(&mut key_buf, &v, coll);
                     Some(map.get(&key_buf).map_or(&[], Vec::as_slice))
                 }
             }

@@ -2161,7 +2161,7 @@ fn older_file_is_upgraded_by_first_compressed_value() {
     db.reopen();
     db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
     db.db = None;
-    assert_eq!(version(&db.path), 22);
+    assert_eq!(version(&db.path), 23);
     db.reopen();
     assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
     db.check_integrity().unwrap();
@@ -4666,7 +4666,7 @@ fn wal_versions_1_and_2_are_recovered() {
         assert_eq!(db.last_commit(), commit + 1);
         assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 32, "WAL po checkpoincie ma sam nagłówek");
         let header = std::fs::read(&db.path).unwrap();
-        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 22);
+        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 23);
     }
 }
 
@@ -5766,6 +5766,8 @@ fn deepest_inputs_fit_on_a_small_stack() {
          w -> 0, v #> '{0,0}', jsonb_strip_nulls(v), jsonb_typeof(v) FROM j"
             .to_string(),
         "SELECT v FROM j ORDER BY v".to_string(),
+        format!("SELECT 'a'{} < 'b'", " COLLATE \"en-x-icu\"".repeat(98)),
+        format!("SELECT '{}' COLLATE \"en-x-icu\" < 'b'", "ą".repeat(100_000)),
         "SELECT jsonb_agg(v)::text FROM j".to_string(),
         "SELECT to_jsonb(v)::text FROM j".to_string(),
         "UPDATE j SET v = jsonb_set(v, '{0}', '2') RETURNING v::text".to_string(),

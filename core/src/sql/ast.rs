@@ -39,6 +39,8 @@ pub enum Expr {
     In { expr: Box<Expr>, list: Vec<Expr>, not: bool, pos: usize },
     Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr>, not: bool, pos: usize },
     Cast { expr: Box<Expr>, to: DataType, pos: usize },
+    /// `expr COLLATE "nazwa"`
+    Collate { expr: Box<Expr>, collation: Name, pos: usize },
     /// `(a, b)` albo `ROW(a, b)` – tylko w porównaniach (`rowcmp`).
     Row(Vec<Expr>, usize),
     /// `ARRAY[a, b]`; wewnętrzne `[...]` w `ARRAY[[1, 2], [3, 4]]` też są `Array`.
@@ -229,12 +231,21 @@ pub enum Statement {
         include: Vec<Name>,
         /// Klasa operatorów podana za każdą częścią (`jsonb_path_ops`).
         opclasses: Vec<Option<Name>>,
+        /// Kolacje podane jawnie za każdą częścią (`COLLATE "nazwa"`).
+        collations: Vec<Option<Name>>,
         /// Parametry `WITH (nazwa = wartość, ...)`; wartość `None` = sama nazwa.
         with: Vec<(Name, Option<String>)>,
         /// Indeks częściowy: `WHERE warunek` i jego tekst.
         predicate: Option<(Expr, String)>,
     },
     DropIndex { names: Vec<Name>, if_exists: bool },
+    CreateCollation {
+        name: Name,
+        if_not_exists: bool,
+        from: Option<Name>,
+        options: Vec<(Name, String)>,
+    },
+    DropCollation { names: Vec<Name>, if_exists: bool, cascade: bool },
     /// `REINDEX [(opcje)] INDEX | TABLE | SCHEMA | DATABASE [CONCURRENTLY] nazwa`.
     Reindex(Reindex),
     /// `VACUUM [(opcje)] [tabela ...]`.
@@ -331,7 +342,7 @@ pub enum Alter {
     Add { if_not_exists: bool, element: CreateTable },
     DropColumn { name: Name, if_exists: bool, cascade: bool },
     DropConstraint { name: Name, if_exists: bool, cascade: bool },
-    Type { column: Name, ty: DataType, using: Option<Expr> },
+    Type { column: Name, ty: DataType, collation: Option<Name>, using: Option<Expr> },
     /// `None` = DROP DEFAULT
     Default { column: Name, default: Option<(Expr, String)> },
     NotNull { column: Name, set: bool },
@@ -347,6 +358,7 @@ pub enum Alter {
 pub struct ColumnSpec {
     pub name: Name,
     pub ty: DataType,
+    pub collation: Option<Name>,
     pub not_null: bool,
     /// Wyrażenie i jego tekst źródłowy (tekst trafia do katalogu).
     pub default: Option<(Expr, String)>,
@@ -435,8 +447,8 @@ pub struct OnConflict {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConflictTarget {
-    /// `ON CONFLICT (col, (expr), ...) [WHERE pred]`
-    Columns { parts: Vec<IndexPart>, predicate: Option<Expr> },
+    /// `ON CONFLICT (col [COLLATE ...], (expr), ...) [WHERE pred]`
+    Columns { parts: Vec<IndexPart>, collations: Vec<Option<Name>>, predicate: Option<Expr> },
     /// `ON CONFLICT ON CONSTRAINT name`
     Constraint(Name),
 }
@@ -529,7 +541,11 @@ impl Expr {
                 }
             }
             Expr::Not(e) | Expr::Neg(e, _) | Expr::Plus(e, _) => e.visit_columns(f),
-            Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } | Expr::IsUnknown { expr, .. } | Expr::Cast { expr, .. } => {
+            Expr::IsNull { expr, .. }
+            | Expr::IsBool { expr, .. }
+            | Expr::IsUnknown { expr, .. }
+            | Expr::Cast { expr, .. }
+            | Expr::Collate { expr, .. } => {
                 expr.visit_columns(f);
             }
             Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {
@@ -651,6 +667,13 @@ pub struct SetOp {
     pub inputs: Vec<Select>,
     /// Nazwa do komunikatów (`VALUES` to UNION ALL wierszy).
     pub what: &'static str,
+}
+
+impl SetOp {
+    /// Czy porównuje wiersze (wszystko poza UNION ALL)?
+    pub fn distinct(&self) -> bool {
+        !(self.all && self.kind == SetKind::Union)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

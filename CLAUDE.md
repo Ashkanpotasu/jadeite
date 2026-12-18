@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: **20b** (`VACUUM` – **czeka na commit właściciela**). 0.7.0 jest w Maven Central od 18 grudnia 2026.
-Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Następny krok: punkt 3 z „Plan 0.8.0” (`COLLATE`).
+Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: **20c** (`COLLATE` – **czeka na commit właściciela**, potem na `collate.expected` z zadania CI `postgres`). 0.7.0 jest w Maven Central od 18 grudnia 2026.
+Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Następny krok: punkt 4 z „Plan 0.8.0” (braki ważne dla migracji).
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -72,7 +72,7 @@ nowoczesnej bazy plikowej. Główne zastosowanie: **aplikacje Java**.
 | Typ obciążenia     | **OLTP** (aplikacje: dużo małych odczytów/zapisów), docelowo hybryda z naciskiem na OLTP                                                                                                                                                                                                                                                                                  |
 | Rozszerzenie pliku | `.jdt`                                                                                                                                                                                                                                                                                                                                                                    |
 | Sygnatura pliku    | `b"JADEITE\0"` (8 bajtów, offset 8 w nagłówku)                                                                                                                                                                                                                                                                                                                            |
-| Zależności         | Minimalne. Obecnie `crc32c`, `getrandom` (losowość z systemu: `gen_random_uuid()`, klucze i nonce) oraz `aes-gcm`, `argon2`, `zeroize` (szyfrowanie; kryptografii nie piszemy sami; czysty Rust, więc łatwa kompilacja na wszystkie systemy) i `lz4_flex` (kompresja LZ4, czysty Rust, tryb bezpieczny bez `unsafe`) oraz `snowball_stemmers_rs` (stemmery Snowball dla pełnego tekstu, wygenerowane oficjalnym kompilatorem Snowball, MIT; algorytmy najnowszego Snowball – 1.1.0 = Snowball 3.2.1, sprawdzone porównaniem plików `.sbl` z repozytorium Snowball; z polskim – decyzja właściciela, grudzień 2026, zamiast `rust-stemmers` ze starym Snowball bez polskiego; ciągnie `serde` i `serde_derive`, bez wyłączenia) i `jiff-tzdb` (0.6.0: same dane stref IANA, 207 KB, bez zależności; aktualizować przed każdym wydaniem). W `ffi/`: `self_cell` (transakcja i wynik pożyczają |
+| Zależności         | Minimalne. Obecnie `crc32c`, `getrandom` (losowość z systemu: `gen_random_uuid()`, klucze i nonce) oraz `aes-gcm`, `argon2`, `zeroize` (szyfrowanie; kryptografii nie piszemy sami; czysty Rust, więc łatwa kompilacja na wszystkie systemy) i `lz4_flex` (kompresja LZ4, czysty Rust, tryb bezpieczny bez `unsafe`) oraz `snowball_stemmers_rs` (stemmery Snowball dla pełnego tekstu, wygenerowane oficjalnym kompilatorem Snowball, MIT; algorytmy najnowszego Snowball – 1.1.0 = Snowball 3.2.1, sprawdzone porównaniem plików `.sbl` z repozytorium Snowball; z polskim – decyzja właściciela, grudzień 2026, zamiast `rust-stemmers` ze starym Snowball bez polskiego; ciągnie `serde` i `serde_derive`, bez wyłączenia) i `jiff-tzdb` (0.6.0: same dane stref IANA, 207 KB, bez zależności; aktualizować przed każdym wydaniem). `icu_collator` i `icu_locale_core` (0.8.0: sortowania językowe i bez wielkości liter, ICU4X, czysty Rust, licencja Unicode-3.0; +1,6 MB na bibliotekę, +0,6 MB po spakowaniu; wersja przypięta, bo klucze w indeksach zależą od danych ICU). W `ffi/`: `self_cell` (transakcja i wynik pożyczają |
 
 `&Db`, a uchwyt dla Javy musi trzymać bazę razem z nimi – bezpieczna „samo-referencyjna” struktura bez własnego `unsafe`)
 i `zeroize` (hasło w rejestrze otwartych baz), a na macOS i musl `mimalloc` **z cechą `v2`** (alokator, kod w C; wersja 3 wywraca proces Javy, `LibraryThreadsTest` – nie zmieniać bez tego testu na macOS i Alpine; decyzja właściciela, grudzień 2026, po pomiarze: na glibc nic nie daje, Windows niemierzony). Java: tylko JUnit w testach. Każdą nową zależność uzasadnij. **Zawsze najnowsza wersja** (sprawdź `cargo search <nazwa>`; przy dodawaniu `cargo add`, przy okazji `cargo update`). Dotyczy też Javy (faza 9). |
@@ -123,7 +123,7 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
 
 1. ✅ **20a** Agregaty: `string_agg` (`text` i `bytea`), `json_agg`/`json_object_agg`, `FILTER (WHERE ...)` (też w oknach) i `ORDER BY` wewnątrz agregatu (18 grudnia 2026).
 2. ✅ **20b** Zmniejszanie pliku (`VACUUM`): pakowanie pofragmentowanych B+drzew i grafów HNSW oraz fizyczne skracanie pliku po usunięciu danych (18 grudnia 2026).
-3. `COLLATE`: porównania bez wielkości liter (loginy, e-maile).
+3. ✅ **20c** `COLLATE`: sortowania językowe (ICU) i porównania bez wielkości liter (18 grudnia 2026).
 4. Braki ważne dla migracji: `ALTER INDEX`, `DEFERRABLE`, funkcje zwracające wiersze w liście SELECT, `encode`/`decode`, argumenty z nazwą (`f(x => 1)`).
 5. Próby z kolejnymi prawdziwymi aplikacjami.
 6. Wydajność: UPDATE, zapis masowy i krótki zakres z JOIN-em (SQLite prowadzi w nich po ok. 1,2×).
@@ -138,7 +138,7 @@ Pomysły bez kolejności: wobec SQLite najsłabsze są zapis masowy z indeksami,
 
 Java 8 i 11 bez decyzji: odłożone, aż ktoś o nie poprosi (koszty w [`docs/older-java.md`](docs/older-java.md)).
 
-Na później, bez decyzji: `COLLATE` (porównania bez wielkości liter), proste funkcje i wyzwalacze, dialekt MariaDB. Dialekt dopiero, gdy ten z PostgreSQL będzie dojrzały, format
+Na później, bez decyzji: proste funkcje i wyzwalacze, dialekt MariaDB. Dialekt dopiero, gdy ten z PostgreSQL będzie dojrzały, format
 stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sprawdzany na prawdziwym MariaDB, nie jak tryby H2. Warstwy „na dialekty” na zapas nie budujemy.
 
 ### Obowiązujące decyzje właściciela
@@ -183,6 +183,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/array.rs` | `Array` (0.3.0): typ elementów, wymiary (`Dimension`: długość, dolny indeks), elementy; tekst jak `array_in`/`array_out`, porównanie jak `array_cmp`, indeksy/wycinki/przypisanie (`get`, `slice`, `set`, `set_slice`), łączenie w tablicę o wymiar większą (`stack`), zapis w wierszu i klucz |
 | `src/sql/arrayfn.rs` | Wyrażenia, operatory i funkcje tablicowe (`Bound::Array(Box<ArrayCall>)`): `ARRAY[...]` (`Build`), `a[...]` (`Subscript`), `ANY`/`ALL`, `SET a[i] = v` (`Assign`), `\|\|`, `@>`, `<@`, `&&`, `array_*`, `cardinality`, `string_to_array`, `trim_array` |
 | `src/sql/types.rs` | `DataType`, `Value` (32 B, sprawdzane przy kompilacji), rzutowania, porównania, zapis tekstowy jak w PostgreSQL |
+| `src/sql/collation.rs` | Sortowania (0.8.0, 20c): `Collation` (`None` = bajty), definicje z katalogu i wbudowane (`<język>-x-icu`, `unicode`, `C`), `Derivation` = które sortowanie wygrywa w wyrażeniu, klucze, `LIKE` i szukanie bez wielkości liter; testy `tests/collate.rs`, zgodność CI w `data/postgres/collate.sql` |
 | `src/sql/numeric.rs` | `Numeric`: dokładne liczby dziesiętne (podstawa 10⁹), skale wyników jak w PostgreSQL |
 | `src/sql/numeric/math.rs` | `sqrt`, `exp`, `ln`, `log`, `power` na `numeric` (0.6.0, 18f): skala wyniku wybierana jak w PostgreSQL, liczenie stałoprzecinkowe z zapasem cyfr; zgodność CI w `data/postgres/numeric.sql` |
 | `src/sql/json.rs` | `Jsonb` (postać binarna), `Json` (sprawdzony tekst): parser z błędami jak w PostgreSQL, nawigacja bez kopiowania (`Node`), kolejność i klucz indeksu, `@>`, `\|\|`, `jsonb_set` itd. |
@@ -230,7 +231,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–22 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS, 21 z typem `jsonpath`, `format21_indexes` i 22 z tymi samymi indeksami w starym i krótkim zapisie – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture`/`write_format20_fixture`/`write_format21_fixture`/`write_format22_fixture` z `#[ignore]`) |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–23 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS, 21 z typem `jsonpath`, `format21_indexes` i 22 z tymi samymi indeksami w starym i krótkim zapisie, 23 z sortowaniami (`tests/collate.rs`) – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture`/`write_format20_fixture`/`write_format21_fixture`/`write_format22_fixture` z `#[ignore]`) |
 | `tests/differential.rs`, `tests/corruption.rs` | Testy losowe bez wzorca z zewnątrz (audyt, grudzień 2026): te same zapytania na tabeli z indeksami i bez nich (każdy sposób dostępu musi dać to co pełny skan; też po zmianach danych i z pamięci planów), zapis przez widoki z `CHECK OPTION` wobec modelu reguł PostgreSQL; strony uszkodzone z poprawną sumą kontrolną – nigdy panika, przepełnienie stosu ani pętla. Rundy i ziarno: `JADEITE_DIFF_ROUNDS`/`JADEITE_DIFF_SEED`, `JADEITE_CORRUPT_ROUNDS`/`JADEITE_CORRUPT_SEED` (dłuższe przebiegi przy zmianach planera lub formatu) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami); linia `-- timezone: ...` w `.sql` ustawia strefę sesji |
 | `tests/row_locks.rs` | Blokady wierszy z wielu wątków: osłona, `SKIP LOCKED`/`NOWAIT`, savepointy, 40P01, klucze obce i DDL, „cała baza”, przelewy bez zgubionych zmian |
@@ -298,7 +299,7 @@ właściciela, grudzień 2026). Pole długości to `u32`, więc limit można pod
 
 Decyzje fazy 5 (właściciel, grudzień 2026): **osobne drzewo na tabelę** (dopisywanie rosnących ID
 wypełnia strony w każdej tabeli); wiersze **ułożone wg klucza głównego**, bez klucza – ukryty numer
-wiersza; tekst sortowany po bajtach (jak `C.UTF-8`), `COLLATE` później; **własny parser** bez zależności;
+wiersza; tekst sortowany po bajtach (jak `C.UTF-8`), chyba że kolumna ma `COLLATE` (0.8.0); **własny parser** bez zależności;
 API `execute`/`query` z parametrami `$n`; API klucz–wartość zostaje i ma własne drzewo.
 
 Zachowanie 5b (grudzień 2026): **sekwencje nie cofają się po rollbacku** (Hibernate rezerwuje numery
@@ -323,7 +324,7 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 22; wersje 3–21 otwierają się bez konwersji)
+### Format pliku (wersja formatu 23; wersje 3–22 otwierają się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5, HnswMeta=7, HnswNodes=8`). Liczby w little-endian.
@@ -435,6 +436,10 @@ opisany wyżej, więc stare indeksy działają dalej; krótki dostaje każdy ind
 bajtów); inna wartość: `01` + zapis jak w kluczu głównym. `DESC` odwraca bajty części. Z klucza wiersza (na końcu klucza albo w wartości wpisu UNIQUE) zostają tylko kolumny, których
 nie ma wśród części indeksu: liczby krótko, reszta jak w kluczu głównym, ukryty numer wiersza krótko. Wpis z INCLUDE ma długość klucza wiersza `0`, gdy ten jest na końcu klucza.
 Klucze tabel (klucz główny) bez zmian. Numer 22 przy CREATE/ALTER, jak przy wersji 9.
+Wersja 23 dodała sortowania (`sql/collation.rs`). Katalog: klucz `[7] "public" 00 nazwa`, wartość `[wersja 1][dostawca: 1 wbudowany, 2 ICU][flagi: 1 = deterministyczne][locale][reguły: zawsze puste]`.
+Opis tabeli w wersji 6: kolumna z flagą `32` ma zapisaną nazwę sortowania, a na końcu opisu jest `[liczba]` i na każdą część indeksu z jawnym `COLLATE` `[numer indeksu][numer części][nazwa]`.
+Klucz tekstu z sortowaniem ICU (kolumna, część indeksu, element tablicy): klucz sortowania ICU z `00` → `00 FF`, koniec `00 00`, a przy sortowaniu deterministycznym jeszcze bajty tekstu + `00`. Taki klucz nie
+odtwarza wartości, więc kolumna w kluczu głównym jest też w wierszu. Sortowania bajtowe (`C`, `default`, `POSIX`, `C.UTF-8`) mają klucz jak dotąd. Numer 23 przy CREATE/ALTER, jak przy wersji 9.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -907,6 +912,11 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Krotki (0.7.0, 19d)**: istnieją tylko w porównaniach (`rowcmp::involved`); gdzie indziej `0A000`. `<` ma postać `a <= x AND (a < x OR reszta)`, żeby pierwszy człon dał zakres
   na kluczu. `IN` z kilkoma krotkami to OR z AND-ów: `access::keys_of_any` robi z niego punkty klucza głównego (także `id = 1 OR id = 2`), a dołożone `a IN (...)`
   pozwala użyć indeksu. `(a, b) = (SELECT ...)` to `CompareRow` z `single` (19g): najwyżej jeden wiersz, brak wiersza = NULL.
+- **`COLLATE` (0.8.0, 20c)**: wynik wiązania to `Typed = (Bound, Ty, Derivation)`. **Nowe miejsce porównujące, sortujące, grupujące albo haszujące teksty musi wziąć `Collation` z `Derivation::resolve`**, a nie wołać samo
+  `compare`; wspólny skrót równych tekstów daje `push_equal`. Indeks pasuje tylko przez `access::fits` (to samo sortowanie albo równość przy dwóch deterministycznych), a kolejność z drzewa – tylko przy tym samym.
+  Pilnuje tego `differential.rs` (kolumny `sc`, `sp`, `ac`). Sprzeczne sortowania dwóch kolumn → 42P22 (u nas już przy wiązaniu), w UNION 42P21. Klucz obcy z sortowaniem niedeterministycznym wymaga tego samego po obu
+  stronach (42P21). Regex i `ILIKE` przy niedeterministycznym → 0A000, jak w PostgreSQL. **Wersja ICU jest częścią danych w indeksach**: podbicie `icu_collator` może zmienić klucze (pilnuje `format23_file_opens`)
+  i wymaga wtedy `REINDEX` i informacji w changelogu. `Derivation` ma 16 B, a rzadkie gałęzie `bind` są w osobnych funkcjach, bo inaczej stos rekurencji rósł o połowę.
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
   idzie jako `double precision`, `numeric` zostaje `numeric`; `extract` zwraca `numeric` (sekundy ze skalą 6), `date_part` – `double`;
   `date_trunc(date)` daje `timestamptz`. Składnia specjalna (`extract(f FROM x)`, `substring(x FROM a FOR b)`, `position(a IN b)`,
@@ -1016,9 +1026,11 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - HNSW (8d2b): budowa jednowątkowa, wiersz po wierszu przez pager (pgvector buduje w pamięci i równolegle; 100 tys. × 128 – patrz `docs/benchmarks.md`);
   wolne strony węzłów wracają do pliku przy `VACUUM` (przebudowa grafu), `DROP INDEX`, przepisaniu lub `DELETE` bez `WHERE`; jedna kolumna; koszt w planerze
   nie zależy od `LIMIT` (zawsze `ef_search` odczytów); limit pamięci `iterative_scan` przybliżony; poza testem zgodności (wynik przybliżony).
+- `COLLATE`: bez dostawcy `libc`, własnych reguł ICU (`rules`), `ALTER COLLATION` i `COMMENT`; definicje tylko w `public`; `upper`/`lower` nie zależą od sortowania (w PostgreSQL z ICU np. turecki ma własne zasady);
+  `LIKE`, `position` i `replace` przy sortowaniu niedeterministycznym są wolne (porównują wycinki) i nie używają indeksu.
 - JSON: `json_agg` i `json_object_agg` działają (20a); brak `jsonb_set_lax`; `id` z `.keyvalue()` to kolejny numer obiektu (PostgreSQL bierze go z układu swojego `jsonb`).
 - Agregaty: `ORDER BY` wewnątrz agregatu w funkcji okna (`OVER`) daje `0A000`.
-- Indeksy: bez `COLLATE` i `CONCURRENTLY`; `DESC`/`NULLS`/`INCLUDE` tylko w B+drzewie (nie GIN/HNSW); implikacja dla indeksów częściowych tylko prosta
+- Indeksy: bez `CONCURRENTLY`; `DESC`/`NULLS`/`INCLUDE` tylko w B+drzewie (nie GIN/HNSW); implikacja dla indeksów częściowych tylko prosta
   (PostgreSQL dowodzi też `x > 10` ⇒ `x > 5`).
 - Widoki zmaterializowane: brak `WITH (...)`, `USING`, `TABLESPACE`, `ALTER MATERIALIZED VIEW` poza `RENAME`; `REFRESH` trzyma nowe wiersze
   w pamięci; `CONCURRENTLY` podmienia wszystkie wiersze (bez różnicowego scalania jak w PostgreSQL). `ALTER TABLE m ADD ...` daje `"m" is not
