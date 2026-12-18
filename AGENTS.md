@@ -12,5 +12,5 @@ Projekt rozwijają na zmianę trzy narzędzia: **Claude Code** (VS Code, czyta `
   „Przekazanie pracy” na początku `CLAUDE.md` (co zrobione, co zostało, co niezatwierdzone, jakie testy przechodzą).
   Po zakończeniu kroku wyczyść ją (opis do `docs/history.md`). Na starcie zawsze ją sprawdź – i `git status`/`git log`, bo inne narzędzie mogło coś zmienić.
 - Commity robi właściciel; proponuj gotowy opis po angielsku, a na końcu `Co-Authored-By:` z podpisem narzędzia, które **naprawdę** wykonało pracę:
-  Claude Code – `Claude Opus 5.5 <noreply@anthropic.com>`, Antigravity – `Antigravity (Gemini 4 Neon) <noreply@google.com>`, Qwen Code – `Qwen-Coder <qwen-coder@alibabacloud.com>`. Nie kopiuj podpisu z wcześniejszych
+  Claude Code – `Claude Opus 5.5 <noreply@anthropic.com>`, Antigravity – `Antigravity <noreply@google.com>`, Qwen Code – `Qwen-Coder <qwen-coder@alibabacloud.com>`. Nie kopiuj podpisu z wcześniejszych
   commitów (12 z 14–15 grudnia 2026 ma `GPT-6 Luna` – prawdopodobnie z generatora opisów w RustRoverze, nie od autora kodu).
