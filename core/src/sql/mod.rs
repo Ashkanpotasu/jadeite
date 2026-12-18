@@ -15,6 +15,7 @@ pub(crate) use datetime::timestamp_text;
 mod ddl;
 mod encode;
 mod exec;
+mod expand;
 mod expr;
 mod foreign;
 mod func;

@@ -102,6 +102,7 @@ PostgreSQL functions with PostgreSQL result types and error codes:
   `(?i)`/`(?n)`/`(?q)`/`(?x)`/`(?w)` and function flags `i`/`g`/`c`/`n`/`x`/`w`/`q` (PostgreSQL 19 semantics).
 - **Set-returning functions in `FROM`:** `generate_series`, `generate_subscripts`, `unnest`, `jsonb_array_elements`, `jsonb_each`,
   `jsonb_object_keys`, `jsonb_path_query`, `regexp_matches`, `regexp_split_to_table`. They support `WITH ORDINALITY` and are implicitly lateral.
+- **Set-returning functions in the select list** (0.8.0), also in `GROUP BY` and `ORDER BY`: `SELECT unnest(tags) AS tag, count(*) FROM posts GROUP BY tag`.
 
 ## JSON
 

@@ -19,6 +19,9 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **`encode` and `decode`** with the formats `hex`, `base64`, `base64url`, `base32hex` and `escape`.
 - **Named arguments:** `make_interval(days => 3)`, `jsonb_set(..., create_if_missing => false)` and other built-in functions whose parameters have
   names in PostgreSQL; the older `:=` works too.
+- **Set-returning functions in the select list**, as in PostgreSQL: `SELECT id, unnest(tags) FROM posts`, also in `GROUP BY` and `ORDER BY`
+  (`SELECT unnest(tags) AS tag, count(*) ... GROUP BY tag`), inside expressions, nested, and in a single-row `INSERT ... VALUES`. Functions
+  with several result columns, such as `jsonb_each`, still work only in `FROM`.
 - **Aggregates:** `string_agg` (on `text` and `bytea`), `json_agg`, `json_object_agg`, `FILTER (WHERE ...)` on aggregates
   (including aggregate window functions), and `ORDER BY` inside aggregates (enforcing `42P10` when `DISTINCT` and `ORDER BY`
   conflict; aggregate `ORDER BY` in window functions gives `0A000`).

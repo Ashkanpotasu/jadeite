@@ -885,3 +885,11 @@ Zaczęte w Antigravity (moduł, katalog, parser), dokończone w Claude Code.
 - **Argumenty z nazwą (`named.rs`):** układane w zwykłą kolejność już w parserze, więc indeksy na wyrażeniach i pamięć planów działają bez zmian. Widok i indeks trzymają tekst tak, jak go napisano.
 - **`COLLATE`:** `starts_with` z sortowaniem niedeterministycznym daje `0A000`, jak w PostgreSQL. `position(a IN b COLLATE c)` bez nawiasów przyjmujemy, choć PostgreSQL go odrzuca (`collate.differences`).
 - **Testy:** `alter_index_rename` i `named_arguments` w `tests/sql.rs`, `ALTER INDEX` w teście przerywania, sondy `data/postgres/encode.sql`.
+
+## 20e: funkcje zwracające wiersze w liście SELECT (18 grudnia 2026)
+
+- **Działanie (`expand.rs`):** kilka funkcji idzie równo, krótsza jest dopełniana NULL; funkcja w argumencie innej jest liczona poziom niżej. Etapy (przed grupowaniem, przed oknami, na końcu) jak w PostgreSQL.
+- **Miejsca:** lista SELECT, GROUP BY, ORDER BY, PARTITION BY/ORDER BY okna i `INSERT ... VALUES` z jednym wierszem (parser zamienia go na `INSERT ... SELECT`). Gdzie indziej `0A000`.
+- **Wydajność:** kolejność z indeksu działa dalej, a wiersze powstają na bieżąco, więc `LIMIT` przerywa liczenie. Warunek na zwykłej kolumnie wchodzi do podzapytania z taką funkcją.
+- **Poprawki 20d z `encode.expected`:** `encode(..., 'base64')` kończy pełny wiersz znakiem nowej linii także na końcu, `base64url` przyjmuje `+` i `/`, a `base32hex` pomija niepełną końcówkę.
+- **Testy:** `set_returning_functions_in_select`, cztery nowe rodzaje zapytań w `differential.rs`, sondy `data/postgres/srf.sql`. Test zgodności porównuje teraz wszystkie wiersze i kolumny wyniku, nie tylko pierwszą wartość.

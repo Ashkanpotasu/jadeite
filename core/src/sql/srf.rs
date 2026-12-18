@@ -1,4 +1,4 @@
-//! Funkcje zwracające wiersze, użyte w FROM (jak w PostgreSQL: `generate_series`, `unnest`,
+//! Funkcje zwracające wiersze: wiązanie i wiersze. Tu użycie w FROM (w liście SELECT – `expand.rs`) (jak w PostgreSQL: `generate_series`, `unnest`,
 //! `jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys` i ich odpowiedniki dla `json`).
 //! Zwykła funkcja skalarna w FROM (`FROM doc, to_tsquery('cat') q`) daje jeden wiersz z jedną kolumną.
 //!
@@ -61,7 +61,7 @@ pub enum Func {
     Scalar,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FuncScan {
     pub func: Func,
     pub name: String,

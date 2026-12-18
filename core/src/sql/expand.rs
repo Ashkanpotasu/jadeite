@@ -1,0 +1,212 @@
+//! Funkcje zwracające wiersze w liście SELECT, GROUP BY i ORDER BY (0.8.0, 20e), jak węzeł `ProjectSet` w PostgreSQL.
+//!
+//! Wiersz wejściowy zamienia się w tyle wierszy, ile daje najdłuższa z funkcji; krótsze dopełnia NULL. Wyniki są kolumnami
+//! za wierszem wejściowym, jak wyniki funkcji okna. Funkcja użyta w argumencie innej (`generate_series(1, unnest(a))`)
+//! leży poziom niżej: najpierw powstają jej wiersze, a dopiero dla każdego z nich wiersze tej drugiej.
+//!
+//! To samo wywołanie w kilku miejscach zapytania to jedna funkcja ([`Bound::Srf`]). Moment liczenia zależy od miejsca:
+//! w GROUP BY przed grupowaniem, w PARTITION BY i ORDER BY okna przed oknami, w pozostałych na końcu – przed
+//! sortowaniem tylko wtedy, gdy ORDER BY od niej zależy.
+
+use std::cell::RefCell;
+
+use super::ast::{Expr, FuncRef, Name};
+use super::collation::Derivation;
+use super::expr::{Binder, Bound, Ty, Typed};
+use super::run::Cx;
+use super::srf::{self, Func, FuncScan, Scan};
+use super::types::Value;
+use crate::error::{Error, Result, no_match, sql_err};
+use crate::interrupt;
+
+/// Powody odmowy (`Binder::srfs`).
+pub const NOT_HERE: &str = "set-returning functions are not allowed here (only in the SELECT list, GROUP BY, ORDER BY and FROM)";
+pub const IN_AGGREGATE: &str = "aggregate function calls cannot contain set-returning function calls";
+pub const IN_WINDOW: &str = "window function calls cannot contain set-returning function calls";
+
+fn refused(why: &str) -> Error {
+    let e = sql_err("0A000", why);
+    if why == NOT_HERE { e } else { e.with_hint("You might be able to move the set-returning function into a LATERAL FROM item.") }
+}
+
+impl Binder<'_> {
+    /// Wywołanie funkcji zwracającej wiersze poza FROM.
+    #[inline(never)]
+    pub fn set_returning(&self, name: &str, args: &[Expr], variadic: bool) -> Result<Typed> {
+        let list = self.srfs.map_err(refused)?;
+        if variadic {
+            return Err(no_match(format!("function {name}(VARIADIC ...) does not exist")));
+        }
+        let f = FuncRef { name: Name { text: name.into(), pos: 0 }, args: args.to_vec(), ordinality: false, alias: None, columns: vec![] };
+        let (scan, columns, mut derivs) = srf::bind(self, &f)?;
+        let [column] = &columns[..] else {
+            return Err(match scan.func {
+                // w PostgreSQL `unnest` z kilkoma tablicami istnieje tylko w FROM
+                Func::Unnest => no_match("function unnest with several arrays exists only in FROM"),
+                _ => sql_err("0A000", format!("set-returning function {name} returns several columns, so it is supported only in FROM")),
+            });
+        };
+        let ty = column.data_type;
+        let deriv = derivs.pop().unwrap_or(if ty.is_collatable() { Derivation::Default } else { Derivation::None });
+        let mut list = list.borrow_mut();
+        // dwa wywołania z losowością to dwie różne funkcje
+        let known = match scan.args.iter().any(Bound::is_volatile) {
+            true => None,
+            false => list.iter().position(|s| *s == scan),
+        };
+        let i = known.unwrap_or_else(|| {
+            list.push(scan);
+            list.len() - 1
+        });
+        Ok((Bound::Srf(i), Ty::Is(ty), deriv))
+    }
+
+    /// CASE i COALESCE liczą tylko część argumentów, więc liczba wierszy byłaby niejasna.
+    pub fn no_srf(&self, e: &Bound, what: &str) -> Result<()> {
+        match self.srfs {
+            Ok(list) if !list.borrow().is_empty() && !used([e]).is_empty() => {
+                Err(refused(&format!("set-returning functions are not allowed in {what}")))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- plan
+
+/// Funkcje jednego etapu: kolejne poziomy zagnieżdżenia.
+pub type Levels = Vec<Vec<FuncScan>>;
+
+#[derive(Debug, Clone, Default)]
+pub struct Expansion {
+    /// Etapy [`GROUP`], [`WINDOW`] i [`LAST`].
+    pub stages: [Levels; 3],
+    /// ORDER BY zależy od funkcji etapu [`LAST`], więc sortowane są dopiero gotowe wiersze.
+    pub before_sort: bool,
+}
+
+/// Przed grupowaniem.
+pub const GROUP: usize = 0;
+/// Przed funkcjami okna.
+pub const WINDOW: usize = 1;
+pub const LAST: usize = 2;
+
+impl Expansion {
+    pub fn exprs(&self) -> impl Iterator<Item = &Bound> {
+        self.stages.iter().flatten().flatten().flat_map(|f| &f.args)
+    }
+
+    pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut Bound> {
+        self.stages.iter_mut().flatten().flatten().flat_map(|f| &mut f.args)
+    }
+
+    /// Ile kolumn dokłada etap.
+    pub fn width(&self, stage: usize) -> usize {
+        self.stages[stage].iter().map(Vec::len).sum()
+    }
+}
+
+/// Numery funkcji użytych wprost w wyrażeniach.
+pub fn used<'e>(exprs: impl IntoIterator<Item = &'e Bound>) -> Vec<usize> {
+    let found = RefCell::new(Vec::new());
+    for e in exprs {
+        e.any(&|e| {
+            if let Bound::Srf(i) = e {
+                found.borrow_mut().push(*i);
+            }
+            false
+        });
+    }
+    found.into_inner()
+}
+
+/// Dokłada funkcje z argumentów już wybranych. Argument ma zawsze mniejszy numer niż funkcja, więc wystarczy jedno przejście.
+pub fn with_arguments(list: &[FuncScan], chosen: Vec<usize>) -> Vec<bool> {
+    let mut out = vec![false; list.len()];
+    chosen.into_iter().for_each(|i| out[i] = true);
+    for i in (0..list.len()).rev() {
+        if out[i] {
+            used(&list[i].args).into_iter().for_each(|j| out[j] = true);
+        }
+    }
+    out
+}
+
+/// Ustawia wybrane funkcje na poziomach i nadaje im kolumny od `width`. `columns` pamięta kolumny funkcji z tego
+/// i wcześniejszych etapów; te wcześniejsze nie są liczone drugi raz.
+pub fn place(list: &[FuncScan], chosen: Vec<usize>, width: usize, columns: &mut [Option<usize>]) -> Levels {
+    let chosen = with_arguments(list, chosen);
+    let mut depth = vec![0; list.len()];
+    let mut levels: Vec<Vec<usize>> = Vec::new();
+    for i in (0..list.len()).filter(|i| chosen[*i]) {
+        if columns[i].is_some() {
+            continue;
+        }
+        let below = used(&list[i].args).into_iter().filter(|j| columns[*j].is_none());
+        depth[i] = below.map(|j| depth[j] + 1).max().unwrap_or(0);
+        if levels.len() <= depth[i] {
+            levels.resize(depth[i] + 1, Vec::new());
+        }
+        levels[depth[i]].push(i);
+    }
+    levels.iter().flatten().enumerate().for_each(|(n, i)| columns[*i] = Some(width + n));
+    let scan = |i: &usize| {
+        let mut f = list[*i].clone();
+        f.args.iter_mut().for_each(|a| a.over_srfs(columns));
+        f
+    };
+    levels.iter().map(|l| l.iter().map(scan).collect()).collect()
+}
+
+// ---------------------------------------------------------------- wykonanie
+
+/// Stan jednego poziomu: wiersz wejściowy i funkcje, które jeszcze dają dla niego wyniki.
+#[derive(Default)]
+struct Level {
+    row: Option<Vec<Value>>,
+    scans: Vec<Option<Scan>>,
+}
+
+pub struct Expanding([Vec<Level>; 3]);
+
+impl Expanding {
+    pub fn new(e: &Expansion) -> Expanding {
+        Expanding(std::array::from_fn(|i| e.stages[i].iter().map(|_| Level::default()).collect()))
+    }
+
+    /// Następny wiersz etapu; `input` daje wiersze wejściowe.
+    pub fn next(&mut self, e: &Expansion, stage: usize, cx: &Cx, input: &mut dyn FnMut() -> Result<Option<Vec<Value>>>) -> Result<Option<Vec<Value>>> {
+        next(&mut self.0[stage], &e.stages[stage], cx, input)
+    }
+}
+
+fn next(levels: &mut [Level], plan: &[Vec<FuncScan>], cx: &Cx, input: &mut dyn FnMut() -> Result<Option<Vec<Value>>>) -> Result<Option<Vec<Value>>> {
+    let (Some((level, below)), Some((funcs, plan_below))) = (levels.split_last_mut(), plan.split_last()) else { return input() };
+    loop {
+        if let Some(row) = &level.row {
+            interrupt::check()?;
+            let mut out = Vec::with_capacity(row.len() + funcs.len());
+            for (scan, f) in level.scans.iter_mut().zip(funcs) {
+                let value = match scan {
+                    Some(s) => s.next(f)?.and_then(|mut v| v.pop()),
+                    None => None,
+                };
+                if value.is_none() {
+                    *scan = None;
+                }
+                out.push(value.unwrap_or(Value::Null));
+            }
+            if level.scans.iter().any(Option::is_some) {
+                out.splice(0..0, row.iter().cloned());
+                return Ok(Some(out));
+            }
+            level.row = None;
+        }
+        let Some(row) = next(below, plan_below, cx, input)? else { return Ok(None) };
+        level.scans.clear();
+        for f in funcs {
+            level.scans.push(Some(Scan::start(f, &row, Some(cx))?));
+        }
+        level.row = Some(row);
+    }
+}

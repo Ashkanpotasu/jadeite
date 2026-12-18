@@ -316,7 +316,7 @@ fn random_query(rng: &mut Rng) -> String {
     let c2 = if rng.below(2) == 0 { c } else { &COLS[rng.below(COLS.len())] };
     let (a, b) = (c.name, c2.name);
     let limit = 1 + rng.below(20);
-    match rng.below(26) {
+    match rng.below(30) {
         0 => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY id"),
         1 => format!("SELECT id FROM {{T}} WHERE {a} = {} AND {p} ORDER BY id", rng.pick(c.consts)),
         2 => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY {a}, id LIMIT {limit}"),
@@ -363,6 +363,17 @@ fn random_query(rng: &mut Rng) -> String {
         23 => format!("SELECT x.id, y.id, sum(y.id) OVER (PARTITION BY y.{b} ORDER BY x.id, y.id) FROM {{T}} x JOIN {{T}} y ON x.{a} = y.{a} ORDER BY 1, 2 LIMIT 300"),
         24 => format!("SELECT y.id, count(*), count(x.{b}), min(x.id) FROM {{T}} y JOIN {{T}} x ON x.{a} = y.{a} WHERE {px} GROUP BY y.id HAVING count(y.{b}) >= 0 ORDER BY 1"),
         25 => "SELECT x.id, (SELECT count(*) FROM {P} p WHERE p.x = x.a OR p.z = y.b) FROM {T} x JOIN {T} y ON y.id = x.id + 3 ORDER BY 1".to_string(),
+        // funkcje zwracające wiersze w liście SELECT: kolejność z indeksu, warunki wchodzące do podzapytania, grupowanie i okna
+        26 => {
+            let order = rng.pick(&["id", "id DESC", "{K}, id", "{K} DESC, id", "g, id", "id, g DESC"]).replace("{K}", a);
+            format!("SELECT id, generate_series(1, id % 4) AS g FROM {{T}} WHERE {p} ORDER BY {order} LIMIT {limit}")
+        }
+        27 => {
+            let cols: Vec<&str> = COLS.iter().map(|c| c.name).collect();
+            format!("SELECT * FROM (SELECT id, {}, generate_series(1, id % 3) AS g, id % 5 AS m FROM {{T}}) x WHERE {px} AND g > m - 3 ORDER BY x.id, g", cols.join(", "))
+        }
+        28 => format!("SELECT generate_series(0, id % 4) AS g, count(*), min(id), count({a}) FROM {{T}} WHERE {p} GROUP BY g ORDER BY 1"),
+        29 => format!("SELECT x.id, row_number() OVER (ORDER BY x.id), generate_series(1, (y.id % 3)) FROM {{T}} x JOIN {{T}} y ON x.{a} = y.{b} AND y.id = x.id WHERE {px} ORDER BY 1, 3"),
         16 => format!("WITH w AS (SELECT * FROM {{T}} WHERE {p}) SELECT id FROM w WHERE {p2} ORDER BY id"),
         _ => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY id"),
     }

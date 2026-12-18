@@ -39,11 +39,12 @@ pub fn encode(data: &[u8], format: &str) -> Result<String> {
         }
         Format::Base64 => {
             let mut out = String::with_capacity(data.len() * 4 / 3 + data.len() / 57 + 4);
-            for (i, line) in data.chunks(LINE / 4 * 3).enumerate() {
-                if i > 0 {
+            for line in data.chunks(LINE / 4 * 3) {
+                digits(line, 6, 4, BASE64, true, &mut out);
+                // także za ostatnim wierszem, jeśli jest pełny (jak w PostgreSQL)
+                if line.len() == LINE / 4 * 3 {
                     out.push('\n');
                 }
-                digits(line, 6, 4, BASE64, true, &mut out);
             }
             out
         }
@@ -133,8 +134,8 @@ fn base64(text: &str, url: bool) -> Result<Vec<u8>> {
             'A'..='Z' => c as u32 - 'A' as u32,
             'a'..='z' => c as u32 - 'a' as u32 + 26,
             '0'..='9' => c as u32 - '0' as u32 + 52,
-            '+' if !url => 62,
-            '/' if !url => 63,
+            '+' => 62, // `base64url` przyjmuje też znaki zwykłego `base64`, jak w PostgreSQL
+            '/' => 63,
             '-' if url => 62,
             '_' if url => 63,
             _ => return Err(invalid(c, name)),
@@ -162,7 +163,7 @@ fn base64(text: &str, url: bool) -> Result<Vec<u8>> {
 
 fn base32(text: &str) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() / 8 * 5 + 5);
-    let (mut buf, mut have, mut count, mut padded) = (0u32, 0u32, 0usize, false);
+    let (mut buf, mut have, mut padded) = (0u32, 0u32, false);
     let end = || sql_err("22023", "invalid base32hex end sequence").with_hint("Input data is missing padding, is truncated, or is otherwise corrupted.");
     for c in text.chars().filter(|c| !is_space(*c)) {
         if c == '=' {
@@ -180,17 +181,13 @@ fn base32(text: &str) -> Result<Vec<u8>> {
         }
         buf = buf << 5 | digit;
         have += 5;
-        count += 1;
         if have >= 8 {
             have -= 8;
             out.push((buf >> have) as u8);
             buf &= (1 << have) - 1;
         }
     }
-    // 1, 3 i 6 znaków w ostatniej ósemce nie mogło powstać z całych bajtów
-    if matches!(count % 8, 1 | 3 | 6) || buf != 0 {
-        return Err(end());
-    }
+    // niepełna końcówka jest pomijana bez błędu, jak w PostgreSQL
     Ok(out)
 }
 

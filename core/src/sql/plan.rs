@@ -10,6 +10,7 @@ use super::ast::*;
 use super::catalog::{Table, View};
 use super::collation::{Collation, Derivation};
 use super::exec::ColumnInfo;
+use super::expand::{self, Expansion};
 use super::expr::{self, Aggregate, Binder, Bound, Lookup, Merged, ScopeTable, Typed, coerce, common_type, comparable};
 use super::sets::{Cte, Ctes, Recursive, SetPlan, derived_with, set_query, with_query};
 use super::srf::{self, FuncScan};
@@ -47,6 +48,8 @@ pub struct SelectPlan {
     pub group: Option<Box<GroupPlan>>,
     /// Funkcje okna; ich wyniki są kolumnami za wierszem z FROM lub z grupowania.
     pub windows: Vec<Window>,
+    /// Funkcje zwracające wiersze z listy SELECT, GROUP BY i ORDER BY.
+    pub expand: Option<Box<Expansion>>,
     pub items: Vec<Bound>,
     pub item_derivations: Vec<Derivation>,
     pub distinct: bool,
@@ -337,7 +340,14 @@ impl SelectPlan {
         let plain = self.from.is_some() && self.group.is_none() && self.windows.is_empty() && self.limit.is_none() && self.offset.is_none();
         // DISTINCT zostawia jedną z wartości równych w sortowaniu niedeterministycznym; warunek z zewnątrz mógłby zmienić którą
         let plain = plain && (!self.distinct || self.distinct_collations.iter().all(Collation::is_deterministic));
-        plain && simple(e) && columns.iter().all(|c| simple(&self.items[*c]))
+        let width = self.from.as_ref().map_or(0, |n| n.width);
+        // wyniku funkcji zwracającej wiersze nie ma jeszcze w wierszu z FROM
+        let early = |e: &Bound| self.expand.is_none() || {
+            let mut used = Vec::new();
+            e.columns(&mut used);
+            used.iter().all(|c| *c < width)
+        };
+        plain && simple(e) && columns.iter().all(|c| simple(&self.items[*c]) && early(&self.items[*c]))
     }
 
     /// Czy dwa wykonania mogą dać różne wyniki?
@@ -356,6 +366,7 @@ impl SelectPlan {
         self.items.iter_mut().chain(&mut self.filter).for_each(&mut *f);
         self.order.iter_mut().for_each(|o| f(&mut o.expr));
         self.windows.iter_mut().flat_map(Window::exprs).for_each(&mut *f);
+        self.expand.iter_mut().flat_map(|e| e.exprs_mut()).for_each(&mut *f);
         if let Some(g) = &mut self.group {
             g.keys.iter_mut().chain(&mut g.having).for_each(&mut *f);
             g.aggregates.iter_mut().flat_map(Aggregate::exprs_mut).for_each(&mut *f);
@@ -369,6 +380,7 @@ impl SelectPlan {
         self.items.iter().chain(&self.filter).for_each(&mut *f);
         self.order.iter().for_each(|o| f(&o.expr));
         self.windows.iter().for_each(|w| w.clone().exprs().for_each(|e| f(e)));
+        self.expand.iter().flat_map(|e| e.exprs()).for_each(&mut *f);
         if let Some(g) = &self.group {
             g.keys.iter().chain(&g.having).for_each(&mut *f);
             g.aggregates.iter().flat_map(Aggregate::exprs).for_each(&mut *f);
@@ -977,7 +989,8 @@ impl Context<'_> {
         let where_b = self.binder(tables, merged);
         let windows = RefCell::default();
         let group_b = Binder { aggregates: Some(&aggregates), ..where_b };
-        let b = Binder { windows: Ok(&windows), named_windows: &s.windows, ..group_b };
+        let srfs = RefCell::default();
+        let b = Binder { windows: Ok(&windows), srfs: Ok(&srfs), named_windows: &s.windows, ..group_b };
         b.check_named_windows()?;
         let (mut items, item_derivations, columns, untyped) = bind_items_with_derivations(&b, &s.items, targets)?;
         let mut distinct_collations = Vec::new();
@@ -1000,12 +1013,17 @@ impl Context<'_> {
         }
         let mut keys = Vec::new();
         let mut key_collations = Vec::new();
+        let keys_b = Binder { srfs: Ok(&srfs), ..where_b };
         for g in &s.group {
-            let (e, coll) = listed_expr(&where_b, g, &items, &item_derivations, &columns, "GROUP BY")?;
-            if e.has_aggregate() {
+            let (e, coll) = listed_expr(&keys_b, g, &items, &item_derivations, &columns, "GROUP BY")?;
+            let inside = match srfs.borrow().is_empty() {
+                true => Vec::new(),
+                false => argument_kinds(&srfs.borrow(), &e),
+            };
+            if e.has_aggregate() || inside.iter().any(|k| k.0) {
                 return Err(sql_err_at("42803", "aggregate functions are not allowed in GROUP BY", g.pos));
             }
-            if e.has_window() {
+            if e.has_window() || inside.iter().any(|k| k.1) {
                 return Err(sql_err_at("42P20", "window functions are not allowed in GROUP BY", g.pos));
             }
             let seen = keys.iter().zip(&key_collations).any(|(k, kc)| *k == e && *kc == coll);
@@ -1016,6 +1034,7 @@ impl Context<'_> {
         }
         let aggregates = aggregates.take();
         let mut windows = windows.take();
+        let mut srfs = srfs.take();
         if let Some(l) = s.locks.first() {
             // kolejność sprawdzeń jak w PostgreSQL (`CheckSelectLocking`)
             let reason = [
@@ -1024,6 +1043,7 @@ impl Context<'_> {
                 (s.having.is_some(), "HAVING clause"),
                 (!aggregates.is_empty(), "aggregate functions"),
                 (!windows.is_empty(), "window functions"),
+                (!srfs.is_empty(), "set-returning functions in the target list"),
             ];
             if let Some((_, why)) = reason.iter().find(|r| r.0) {
                 return Err(sql_err("0A000", format!("{} is not allowed with {why}", l.strength.clause())));
@@ -1034,6 +1054,7 @@ impl Context<'_> {
         let limit = row_count(&counts, s.limit.as_ref(), "LIMIT")?;
         let offset = row_count(&counts, s.offset.as_ref(), "OFFSET")?;
 
+        let mut expand = (!srfs.is_empty()).then(Box::<Expansion>::default);
         let mut group = None;
         if !s.group.is_empty() || !aggregates.is_empty() || having.is_some() {
             let distinct_keys = keys.len();
@@ -1055,19 +1076,52 @@ impl Context<'_> {
                     }
                 }
             }
-            for e in items.iter_mut().chain(&mut having).chain(order.iter_mut().map(|o| &mut o.expr)).chain(windows.iter_mut().flat_map(Window::exprs)) {
-                e.over_groups(&keys).map_err(|c| {
-                    let t = tables.iter().rev().find(|t| t.offset <= c);
-                    let name = t.map_or(String::new(), |t| format!("{}.{}", t.visible, t.table.columns[c - t.offset].name));
-                    let msg = format!("column \"{name}\" must appear in the GROUP BY clause or be used in an aggregate function");
-                    sql_err("42803", msg)
-                })?;
+            let mut place = vec![None; srfs.len()];
+            if let Some(x) = &mut expand {
+                x.stages[expand::GROUP] = expand::place(&srfs, expand::used(&keys), width, &mut place);
             }
+            let ungrouped = |c: usize| {
+                let t = tables.iter().rev().find(|t| t.offset <= c);
+                let name = t.map_or(String::new(), |t| format!("{}.{}", t.visible, t.table.columns[c - t.offset].name));
+                sql_err("42803", format!("column \"{name}\" must appear in the GROUP BY clause or be used in an aggregate function"))
+            };
+            let mut later = Vec::new();
+            for e in items.iter_mut().chain(&mut having).chain(order.iter_mut().map(|o| &mut o.expr)).chain(windows.iter_mut().flat_map(Window::exprs)) {
+                e.over_groups(&keys).map_err(ungrouped)?;
+                if expand.is_some() {
+                    later.append(&mut expand::used([&*e]));
+                }
+            }
+            // funkcje liczone po grupowaniu też widzą już tylko grupy; argumenty mają mniejsze numery niż funkcja
+            for i in (0..srfs.len()).rev() {
+                if later.contains(&i) {
+                    srfs[i].args.iter_mut().try_for_each(|a| a.over_groups(&keys)).map_err(ungrouped)?;
+                    later.append(&mut expand::used(&srfs[i].args));
+                }
+            }
+            keys.iter_mut().for_each(|k| k.over_srfs(&place));
             width = keys.len() + aggregates.len();
             group = Some(Box::new(GroupPlan { keys, key_collations, distinct_keys, aggregates, having }));
         }
+        let mut place = vec![None; srfs.len()];
+        if let Some(x) = &mut expand
+            && !windows.is_empty()
+        {
+            let exprs: Vec<_> = windows.iter_mut().flat_map(Window::exprs).collect();
+            x.stages[expand::WINDOW] = expand::place(&srfs, expand::used(exprs.iter().map(|e| &**e)), width, &mut place);
+            exprs.into_iter().for_each(|e| e.over_srfs(&place));
+            width += x.width(expand::WINDOW);
+            srfs.iter_mut().flat_map(|f| &mut f.args).for_each(|e| e.over_windows(width));
+        }
         if !windows.is_empty() {
             items.iter_mut().chain(order.iter_mut().map(|o| &mut o.expr)).for_each(|e| e.over_windows(width));
+        }
+        if let Some(x) = &mut expand {
+            let sorted = expand::used(order.iter().map(|o| &o.expr));
+            x.before_sort = sorted.iter().any(|i| place[*i].is_none());
+            let chosen = expand::used(&items).into_iter().chain(sorted).collect();
+            x.stages[expand::LAST] = expand::place(&srfs, chosen, width + windows.len(), &mut place);
+            items.iter_mut().chain(order.iter_mut().map(|o| &mut o.expr)).for_each(|e| e.over_srfs(&place));
         }
         if let Some(node) = &mut from {
             match (&node.kind, filter.take()) {
@@ -1082,6 +1136,7 @@ impl Context<'_> {
                 filter,
                 group,
                 windows,
+                expand,
                 items,
                 item_derivations,
                 distinct: s.distinct,
@@ -1095,6 +1150,13 @@ impl Context<'_> {
             columns,
         ))
     }
+}
+
+/// Dla każdej funkcji zwracającej wiersze użytej w wyrażeniu (także w argumentach innej): czy jej argumenty mają agregat i okno.
+fn argument_kinds(srfs: &[FuncScan], e: &Bound) -> Vec<(bool, bool)> {
+    let chosen = expand::with_arguments(srfs, expand::used([e]));
+    let kinds = |f: &FuncScan| (f.args.iter().any(Bound::has_aggregate), f.args.iter().any(Bound::has_window));
+    srfs.iter().zip(chosen).filter(|s| s.1).map(|s| kinds(s.0)).collect()
 }
 
 /// Pozycja ORDER BY / GROUP BY: numer kolumny wyniku, jej nazwa albo dowolne wyrażenie.

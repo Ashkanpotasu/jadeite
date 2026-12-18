@@ -11,21 +11,25 @@ fn dir() -> PathBuf {
 
 /// Wynik tak, jak go zapisuje `scripts/pg-expected.py` (tekst z `psql`).
 fn result(session: &Session, expr: &str) -> String {
-    let first = |sql: String| {
-        session.query(&sql, &[]).and_then(|mut rows| match rows.next() {
-            Some(row) => Ok(row?[0].clone()),
-            None => Ok(Value::Null),
-        })
+    let all = |sql: String| -> Result<Vec<Vec<Value>>, Error> {
+        session.query(&sql, &[])?.map(|row| row.map(|r| r.values().to_vec())).collect()
     };
     // wartość wypisana poza zapytaniem jest zawsze w UTC, więc tekst w strefie sesji musi policzyć samo zapytanie
-    let value = match first(format!("SELECT {expr}")) {
-        Ok(Value::Timestamptz(_) | Value::Array(_)) => first(format!("SELECT (SELECT {expr})::text")),
-        other => other,
+    let rows = all(format!("SELECT {expr}")).and_then(|rows| match &rows[..] {
+        [row] if matches!(row[0], Value::Timestamptz(_) | Value::Array(_)) && row.len() == 1 => all(format!("SELECT (SELECT {expr})::text")),
+        _ => Ok(rows),
+    });
+    let text = |v: &Value| match v {
+        Value::Null => "<NULL>".into(),
+        Value::Boolean(b) => if *b { "t" } else { "f" }.into(),
+        v => v.to_string(),
     };
-    match value {
-        Ok(Value::Null) => "<NULL>".into(),
-        Ok(Value::Boolean(b)) => if b { "t" } else { "f" }.into(),
-        Ok(v) => v.to_string().replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t"),
+    match rows {
+        // jak `psql -A -t`: wiersze w osobnych liniach, kolumny oddzielone kreską
+        Ok(rows) => {
+            let lines: Vec<String> = rows.iter().map(|r| r.iter().map(text).collect::<Vec<_>>().join("|")).collect();
+            lines.join("\n").replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t")
+        }
         Err(e) => format!("ERROR {}", Error::sqlstate(&e)),
     }
 }

@@ -1,0 +1,94 @@
+encode('\x00ff10'::bytea, 'hex')	00ff10
+encode('abc', 'hex')	616263
+encode('abc', 'HEX')	616263
+encode('', 'base64')	
+encode('a', 'base64')	YQ==
+encode('ab', 'base64')	YWI=
+encode('abc', 'base64')	YWJj
+encode('foobar', 'base64')	Zm9vYmFy
+encode('\xfbff'::bytea, 'base64')	+/8=
+encode('\xfbff'::bytea, 'base64url')	-_8
+encode('a', 'base64url')	YQ
+encode('foobar', 'base32hex')	CPNMUOJ1E8======
+encode('f', 'base32hex')	CO======
+encode(convert_to_bytea.b, 'base64') FROM (SELECT decode(repeat('61', 57), 'hex') AS b) convert_to_bytea	YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh\n
+encode(x.b, 'base64') FROM (SELECT decode(repeat('61', 58), 'hex') AS b) x	YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh\nYQ==
+encode(x.b, 'base64') FROM (SELECT decode(repeat('61', 120), 'hex') AS b) x	YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh\nYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh\nYWFhYWFh
+encode('\x00015c7f80ff0a'::bytea, 'escape')	\\000\\\\\\200\\377\n
+encode('abc', 'nope')	ERROR 22023
+encode(NULL, 'hex')	<NULL>
+encode('abc', NULL)	<NULL>
+encode('abc'::text, 'hex')	ERROR 42883
+encode(5, 'hex')	ERROR 42883
+decode('616263', 'hex')	\\x616263
+decode('61 62 63', 'hex')	\\x616263
+decode('6 16263', 'hex')	ERROR 22023
+decode('616', 'hex')	ERROR 22023
+decode('6x', 'hex')	ERROR 22023
+decode('\x61', 'hex')	ERROR 22023
+decode('', 'hex')	\\x
+decode('YWJj', 'base64')	\\x616263
+decode('YW Jj', 'base64')	\\x616263
+decode('YQ==', 'base64')	\\x61
+decode('YWI=', 'base64')	\\x6162
+decode('YQ', 'base64')	ERROR 22023
+decode('YWI', 'base64')	ERROR 22023
+decode('Y', 'base64')	ERROR 22023
+decode('Y===', 'base64')	ERROR 22023
+decode('=', 'base64')	ERROR 22023
+decode('YQ==YWJj', 'base64')	\\x6161
+decode('YQ=b', 'base64')	\\x61
+decode('YW?j', 'base64')	ERROR 22023
+decode('-_8', 'base64')	ERROR 22023
+decode('-_8', 'base64url')	\\xfbff
+decode('-_8=', 'base64url')	\\xfbff
+decode('+/8', 'base64url')	\\xfbff
+decode('YQ', 'base64url')	\\x61
+decode('Y', 'base64url')	ERROR 22023
+decode('CPNMUOJ1E8======', 'base32hex')	\\x666f6f626172
+decode('cpnmuoj1e8', 'base32hex')	\\x666f6f626172
+decode('CPNMUOJ1E', 'base32hex')	\\x666f6f6261
+decode('CW', 'base32hex')	ERROR 22023
+decode('C', 'base32hex')	\\x
+decode('CO=A', 'base32hex')	ERROR 22023
+decode('CP', 'base32hex')	\\x66
+decode('a\000b\\c', 'escape')	\\x6100625c63
+decode('\400', 'escape')	ERROR 22P02
+decode('\x61', 'escape')	ERROR 22P02
+decode('ż', 'escape')	\\xc5bc
+decode('abc', 'nope')	ERROR 22023
+make_interval(days => 3)	3 days
+make_interval(days := 3)	3 days
+make_interval(1, days => 3)	1 year 3 days
+make_interval(secs => 1.5, hours => 2)	02:00:01.5
+make_interval(years => 1, years => 2)	ERROR 42601
+make_interval(1, years => 2)	ERROR 42883
+make_interval(days => 3, 1)	ERROR 42601
+make_interval(nope => 3)	ERROR 42883
+make_interval("days" => 3)	3 days
+make_interval(DAYS => 3)	3 days
+make_interval(mins => NULL)	<NULL>
+jsonb_set('{"a": 1}', '{b}', '2', create_if_missing => false)	{"a": 1}
+jsonb_set(jsonb_in => '{"a": 1}', path => '{b}', replacement => '2')	{"a": 1, "b": 2}
+jsonb_set(replacement => '2', path => '{a}', jsonb_in => '{"a": 1}')	{"a": 2}
+jsonb_set(jsonb_in => '{"a": 1}', path => '{b}')	ERROR 42883
+jsonb_insert('[1, 2]', '{0}', '9', insert_after => true)	[1, 9, 2]
+jsonb_path_exists('{"a": 5}', '$.a ? (@ > $m)', vars => '{"m": 3}')	t
+jsonb_path_query_array('{"a": 5}', 'strict $.b', silent => true)	[]
+jsonb_path_query_first(target => '{"a": 5}', path => '$.a')	5
+value FROM jsonb_array_elements(from_json => '[7, 8]')	7\n8
+key FROM jsonb_each(from_json => '{"k": 1}')	k
+regexp_replace(string => 'abcb', pattern => 'b', replacement => 'x')	axcb
+regexp_replace('abcb', 'b', 'x', flags => 'g')	axcx
+regexp_count('abcb', 'b', start => 3)	1
+regexp_count('abcb', 'B', flags => 'i')	ERROR 42883
+regexp_instr('abcb', 'b', start => 1, "N" => 2)	4
+regexp_instr('abcb', 'b', start => 1, n => 2)	ERROR 42883
+regexp_substr(string => 'abcb', pattern => 'c.')	cb
+regexp_match(string => 'abcb', pattern => '(c)(.)')	{c,b}
+regexp_like('abcb', 'C', flags => 'i')	t
+regexp_split_to_array('a1b2c', pattern => '\d')	{a,b,c}
+lower(string => 'A')	ERROR 42883
+lower(x => 'A')	ERROR 42883
+count(x => 1)	ERROR 42883
+1 => 2	ERROR 42601

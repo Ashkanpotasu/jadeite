@@ -18,6 +18,7 @@ use super::ast::{Alter, CheckOption, From, Name, Select, Statement};
 use super::catalog::{self, Column, Dependency, Table, View};
 use super::collation::Derivation;
 use super::exec::{ColumnInfo, Env, failing_row, set_detail};
+use super::expand;
 use super::expr::{Binder, Bound, ScopeTable, Session, Subqueries, eval, eval_bool};
 use super::sets;
 use super::types::Value;
@@ -721,7 +722,8 @@ fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Resu
     let tables = [ScopeTable { visible, table: &shape, offset: 0 }];
     let aggregates = RefCell::new(Vec::new());
     let windows = RefCell::new(Vec::new());
-    let b = Binder { tables: &tables, aggregates: Some(&aggregates), windows: Ok(&windows), named_windows: &q.windows, ..*b };
+    let srfs = RefCell::new(Vec::new());
+    let b = Binder { tables: &tables, aggregates: Some(&aggregates), windows: Ok(&windows), srfs: Ok(&srfs), named_windows: &q.windows, ..*b };
     let (items, derivs, _, _) = plan::bind_items_with_derivations(&b, &q.items, &[])?;
     if !aggregates.borrow().is_empty() {
         return Ok(Err("Views that return aggregate functions are not automatically updatable."));
@@ -729,10 +731,13 @@ fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Resu
     if !windows.borrow().is_empty() {
         return Ok(Err("Views that return window functions are not automatically updatable."));
     }
+    if !srfs.borrow().is_empty() {
+        return Ok(Err("Views that return set-returning functions are not automatically updatable."));
+    }
     if columns && !items.iter().any(|e| matches!(e, Bound::Column(_))) {
         return Ok(Err("Views that have no updatable columns are not automatically updatable."));
     }
-    let b = Binder { aggregates: None, ..b };
+    let b = Binder { aggregates: None, srfs: Err(expand::NOT_HERE), ..b };
     let filter = q.filter.as_ref().map(|f| b.boolean(f, "WHERE")).transpose()?;
     Ok(Ok(Level { base, items, derivs, filter }))
 }

@@ -3119,7 +3119,6 @@ fn set_returning_functions_in_from() {
         ("SELECT * FROM d, unnest(d.n::int[])", "42846"),
         ("SELECT * FROM unnest(1)", "42883"),
         ("SELECT * FROM unnest('{1,x}'::int[])", "22P02"),
-        ("SELECT generate_series(1, 3)", "0A000"),
         ("SELECT * FROM jsonb_array_elements('{}')", "22023"),
         ("SELECT * FROM jsonb_array_elements('1')", "22023"),
         ("SELECT * FROM jsonb_each('[1]')", "22023"),
@@ -5777,6 +5776,7 @@ fn deepest_inputs_fit_on_a_small_stack() {
         format!("SELECT {}", nest(99, "coalesce(", "1", ", 1)")),
         format!("SELECT {}", nest(49, "CASE WHEN true THEN ", "1", " END")),
         format!("SELECT {}", nest(11, "(SELECT ", "1", ")")),
+        format!("SELECT {}", nest(99, "generate_series(1, ", "1", ")")),
         format!("SELECT 1 FROM j t0{}", (1..99).map(|i| format!(" JOIN j t{i} ON true")).collect::<String>()),
         format!("SELECT q, 'a'::tsvector @@ q FROM (SELECT '{}'::tsquery AS q) s", nest(199, "a & (", "a", ")")),
     ];
@@ -9164,5 +9164,74 @@ fn named_arguments() {
     ]);
     let rows = db.query("SELECT make_interval(secs => $2, days => $1)::text", &[Value::Integer(2), Value::Double(1.5)]).unwrap();
     assert_eq!(rows.map(|r| r.unwrap()[0].to_string()).collect::<Vec<_>>(), ["2 days 00:00:01.5"]);
+    db.check_integrity().unwrap();
+}
+
+/// Funkcje zwracające wiersze w liście SELECT (0.8.0, krok 20e); reguły PostgreSQL sprawdza `data/postgres/srf.sql`.
+#[test]
+fn set_returning_functions_in_select() {
+    let mut db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, tags TEXT[], n INT)",
+        "INSERT INTO t SELECT g, ARRAY['a' || g % 3, 'b' || g % 2], g % 4 FROM generate_series(1, 1000) g",
+        "CREATE INDEX t_n ON t (n)",
+        "CREATE VIEW v AS SELECT id, unnest(tags) AS tag, n FROM t",
+        "CREATE MATERIALIZED VIEW m AS SELECT DISTINCT unnest(tags) AS tag FROM t",
+        "CREATE TABLE s (a BIGINT, b TEXT DEFAULT 'd')",
+        // jeden wiersz VALUES działa jak SELECT, jak w PostgreSQL
+        "INSERT INTO s VALUES (generate_series(1, 3), 'x')",
+        "INSERT INTO s (a) VALUES (generate_series(10, 11)) ON CONFLICT DO NOTHING",
+        "INSERT INTO s SELECT generate_series(20, 22), unnest(ARRAY['p', 'q'])",
+        "INSERT INTO s VALUES ((SELECT max(g) FROM generate_series(1, 5) g), DEFAULT)",
+    ]);
+    db.reopen();
+    check(&db, &[
+        ("SELECT * FROM s", "1|x; 2|x; 3|x; 10|d; 11|d; 20|p; 21|q; 22|NULL; 5|d"),
+        ("SELECT * FROM v WHERE id = 7", "7|a1|3; 7|b1|3"),
+        ("SELECT * FROM v WHERE tag = 'a0' ORDER BY id LIMIT 2", "3|a0|3; 6|a0|2"),
+        ("SELECT tag FROM m ORDER BY 1", "a0; a1; a2; b0; b1"),
+        ("SELECT unnest(tags) AS tag, count(*) FROM t GROUP BY tag ORDER BY count(*) DESC, tag", "b0|500; b1|500; a1|334; a0|333; a2|333"),
+        ("SELECT id, (SELECT string_agg(x, '+') FROM (SELECT unnest(t.tags)) q(x)) FROM t WHERE id < 3", "1|a1+b1; 2|a2+b0"),
+        ("SELECT id FROM t WHERE id < 10 AND 'a1' IN (SELECT unnest(tags)) ORDER BY id", "1; 4; 7"),
+        ("SELECT id, l.x FROM t, LATERAL (SELECT generate_series(1, t.n) * 10) l(x) WHERE id IN (1, 2, 4)", "1|10; 2|10; 2|20"),
+        ("WITH RECURSIVE r AS (SELECT 1 AS i UNION ALL SELECT i + generate_series(1, 2) FROM r WHERE i < 3) SELECT * FROM r ORDER BY 1", "1; 2; 3; 3; 4"),
+        // wyrażenia z losowością i sekwencją liczą się dla każdego wiersza wyniku
+        ("SELECT count(DISTINCT u) FROM (SELECT generate_series(1, 5), gen_random_uuid() AS u) q", "5"),
+    ]);
+    // warunek na zwykłej kolumnie wchodzi do podzapytania, na wyniku funkcji – nie
+    let explain = show(&db, "EXPLAIN SELECT * FROM (SELECT id, unnest(tags) AS x FROM t) q WHERE id = 5 AND x = 'b1'");
+    assert!(explain.contains("ProjectSet") && explain.contains("t_pkey"), "{explain}");
+    // kolejność z klucza głównego: LIMIT czyta tylko początek tabeli i nie sortuje
+    let explain = show(&db, "EXPLAIN SELECT id, unnest(tags) FROM t ORDER BY id DESC LIMIT 3");
+    assert!(!explain.contains("Sort"), "{explain}");
+    check(&db, &[("SELECT id, unnest(tags) FROM t ORDER BY id DESC LIMIT 3", "1000|a1; 1000|b0; 999|a0")]);
+    let explain = show(&db, "EXPLAIN SELECT id, unnest(tags) AS x FROM t ORDER BY x LIMIT 3");
+    assert!(explain.find("Sort") < explain.find("ProjectSet"), "{explain}");
+    // funkcja po sortowaniu może nie dać nic dla pierwszych wierszy, więc LIMIT nie może uciąć ich za wcześnie
+    check(&db, &[("SELECT id, generate_series(1, id - 998) FROM t ORDER BY n + 0 - n, id LIMIT 2", "999|1; 1000|1")]);
+
+    let params = [Value::Integer(3)];
+    let rows = db.query("SELECT generate_series(1, $1) AS g, $1", &params).unwrap();
+    assert_eq!(rows.columns()[0].name, "g");
+    assert_eq!(rows.map(|r| r.unwrap()[0].clone()).collect::<Vec<_>>(), [1, 2, 3].map(Value::Integer));
+    for _ in 0..3 {
+        // ten sam tekst z pamięci planów, inny parametr
+        assert_eq!(db.query("SELECT generate_series(1, $1) AS g, $1", &[Value::Integer(2)]).unwrap().count(), 2);
+    }
+
+    for (sql, want) in [
+        ("INSERT INTO s VALUES (generate_series(1, 3), DEFAULT)", "0A000"),
+        ("INSERT INTO s VALUES (generate_series(1, 3)), (1)", "0A000"),
+        ("UPDATE s SET a = generate_series(1, 3)", "0A000"),
+        ("DELETE FROM s WHERE a = generate_series(1, 3)", "0A000"),
+        ("DELETE FROM s WHERE a = 1 RETURNING generate_series(1, 3)", "0A000"),
+        ("INSERT INTO v VALUES (1)", "0A000"),
+        ("CREATE TABLE x (a INT DEFAULT generate_series(1, 2))", "0A000"),
+        ("CREATE TABLE x (a INT CHECK (a = generate_series(1, 2)))", "0A000"),
+        ("CREATE INDEX ON s ((generate_series(1, a)))", "0A000"),
+        ("SELECT jsonb_each('{\"a\": 1}')", "0A000"),
+        ("SELECT id, unnest(tags) FROM t FOR UPDATE", "0A000"),
+    ] {
+        assert_eq!(code(&db, sql), want, "{sql}");
+    }
     db.check_integrity().unwrap();
 }

@@ -19,6 +19,7 @@ use crate::rowlock;
 use super::json::{self, Tree};
 use super::jsonfn;
 use super::vecfn;
+use super::expand::{self, Expanding};
 use super::expr::{AggKind, Aggregate, Bound, RunSubquery, Subqueries, Subquery, SubqueryKind, InExpr, eval, eval_bool, quantified_with};
 use super::numeric::Numeric;
 use super::plan::{GroupPlan, Join, Node, NodeKind, SelectPlan, SortKey};
@@ -882,8 +883,11 @@ pub fn wanted(plan: &SelectPlan, limit: Option<u64>, offset: u64) -> Wanted<'_> 
     if plan.group.is_some() || !plan.windows.is_empty() {
         return Wanted::default();
     }
-    // DISTINCT odrzuca nieznaną część wierszy, więc LIMIT nic nie mówi o ich liczbie
-    let rows = limit.filter(|_| !plan.distinct).map(|n| n as f64 + offset as f64);
+    if plan.expand.as_ref().is_some_and(|e| e.before_sort) {
+        return Wanted::default();
+    }
+    // DISTINCT odrzuca nieznaną część wierszy, a funkcje zwracające wiersze dokładają nieznaną liczbę, więc LIMIT nic nie mówi o ich liczbie
+    let rows = limit.filter(|_| !plan.distinct && plan.expand.is_none()).map(|n| n as f64 + offset as f64);
     Wanted { order: &plan.order, rows, ..Wanted::default() }
 }
 
@@ -909,6 +913,7 @@ pub struct Query {
     seen: Option<HashSet<Vec<u8>>>,
     limit: Option<u64>,
     offset: u64,
+    expanding: Option<Box<Expanding>>,
 }
 
 impl Query {
@@ -916,7 +921,8 @@ impl Query {
         let seen = plan.distinct.then(HashSet::new);
         let takes = plan.items.is_sorted_by(|a, b| matches!((a, b), (Bound::Column(a), Bound::Column(b)) if a < b))
             && matches!(plan.items.first(), Some(Bound::Column(_)));
-        Query { from: plan.from.as_ref().map(State::new), plan, started: false, takes, collected: None, seen, limit: None, offset: 0 }
+        let expanding = plan.expand.as_ref().map(|e| Box::new(Expanding::new(e)));
+        Query { from: plan.from.as_ref().map(State::new), expanding, plan, started: false, takes, collected: None, seen, limit: None, offset: 0 }
     }
 
     /// Następny wiersz z FROM spełniający WHERE (albo już zebrany).
@@ -931,6 +937,18 @@ impl Query {
         // bez FROM: jeden pusty wiersz
         self.collected = Some(Vec::new().into_iter());
         Ok(cx.accepts(self.plan.filter.as_ref(), &[])?.then(Vec::new))
+    }
+
+    /// Jak [`Query::input`], z wierszami dołożonymi przez funkcje danego etapu (`expand`).
+    fn expanded(&mut self, stage: usize, cx: &Cx) -> Result<Option<Vec<Value>>> {
+        let Some(mut state) = self.expanding.take() else { return self.input(cx) };
+        let plan = self.plan.clone();
+        let row = match &plan.expand {
+            Some(e) => state.next(e, stage, cx, &mut || self.input(cx)),
+            None => self.input(cx),
+        };
+        self.expanding = Some(state);
+        row
     }
 
     fn start(&mut self, cx: &Cx) -> Result<()> {
@@ -971,10 +989,10 @@ impl Query {
         }
         if !plan.windows.is_empty() {
             let mut rows = Vec::new();
-            while let Some(row) = self.input(cx)? {
+            while let Some(row) = self.expanded(expand::WINDOW, cx)? {
                 rows.push(row);
             }
-            let width = match (&plan.group, &plan.from) {
+            let width = plan.expand.as_ref().map_or(0, |e| e.width(expand::WINDOW)) + match (&plan.group, &plan.from) {
                 (Some(g), _) => g.keys.len() + g.aggregates.len(),
                 (None, from) => from.as_ref().map_or(0, |n| n.width),
             };
@@ -1003,6 +1021,7 @@ impl Query {
                 self.plan.windows.iter().for_each(|w| mark(&mut needed, w.clone().exprs().map(|e| &*e)));
             }
         }
+        mark(&mut needed, self.plan.expand.iter().flat_map(|e| e.exprs()));
         // klucze wierszy do blokad `FOR UPDATE`
         for t in self.plan.locking.iter().flat_map(|l| &l.targets) {
             t.table.primary_key.iter().for_each(|&c| needed[t.offset + c] = true);
@@ -1022,7 +1041,11 @@ impl Query {
             return Ok(None);
         }
         loop {
-            let Some(row) = self.input(cx)? else { return Ok(None) };
+            let row = match &self.plan.expand {
+                Some(e) if !e.before_sort => self.expanded(expand::LAST, cx)?,
+                _ => self.input(cx)?,
+            };
+            let Some(row) = row else { return Ok(None) };
             if let Some(l) = &self.plan.locking
                 && !lock_rows(l, &row)?
             {
@@ -1057,7 +1080,7 @@ impl Query {
             groups.push((Vec::new(), start())); // bez GROUP BY zawsze jest jedna grupa, nawet pusta
         }
         let mut key = Vec::new(); // jeden bufor dla wszystkich wierszy
-        while let Some(row) = self.input(cx)? {
+        while let Some(row) = self.expanded(expand::GROUP, cx)? {
             let i = if g.keys.is_empty() {
                 0
             } else {
@@ -1094,10 +1117,12 @@ impl Query {
     fn sort(&mut self, cx: &Cx) -> Result<Vec<Vec<Value>>> {
         let plan = self.plan.clone();
         let compare_rows = |a: &(Vec<Value>, Vec<Value>), b: &(Vec<Value>, Vec<Value>)| compare_keys(&plan.order, &a.0, &b.0);
-        let needed = self.limit.filter(|_| !plan.distinct).and_then(|n| usize::try_from(n.checked_add(self.offset)?).ok());
+        // funkcje zwracające wiersze liczone po sortowaniu mogą z wiersza nie dać nic, więc LIMIT nie ogranicza wtedy sortowania
+        let (before_sort, after_sort) = plan.expand.as_ref().map_or((false, false), |e| (e.before_sort, !e.before_sort));
+        let needed = self.limit.filter(|_| !plan.distinct && !after_sort).and_then(|n| usize::try_from(n.checked_add(self.offset)?).ok());
         let most = needed.and_then(|n| n.checked_mul(2)).map_or(usize::MAX, |n| n.max(1000));
         let mut rows = Vec::new();
-        while let Some(row) = self.input(cx)? {
+        while let Some(row) = if before_sort { self.expanded(expand::LAST, cx)? } else { self.input(cx)? } {
             rows.push((project(plan.order.iter().map(|o| &o.expr), &row, Some(cx))?, row));
             if rows.len() > most {
                 rows.sort_by(compare_rows);

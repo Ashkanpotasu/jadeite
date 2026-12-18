@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: **20d** (`ALTER INDEX`, `encode`/`decode`, argumenty z nazwą – **czeka na commit właściciela**, potem na `encode.expected` z zadania CI `postgres`). 0.7.0 jest w Maven Central od 18 grudnia 2026.
-Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Następny krok: reszta punktu 4 z „Plan 0.8.0” (funkcje zwracające wiersze w liście SELECT, potem `DEFERRABLE`).
+Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: **20e** (funkcje zwracające wiersze w liście SELECT – **czeka na commit właściciela**, potem na `srf.expected` z zadania CI `postgres`). 0.7.0 jest w Maven Central od 18 grudnia 2026.
+Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Następny krok: ostatnia część punktu 4 z „Plan 0.8.0” (`DEFERRABLE`).
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -124,7 +124,7 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
 1. ✅ **20a** Agregaty: `string_agg` (`text` i `bytea`), `json_agg`/`json_object_agg`, `FILTER (WHERE ...)` (też w oknach) i `ORDER BY` wewnątrz agregatu (18 grudnia 2026).
 2. ✅ **20b** Zmniejszanie pliku (`VACUUM`): pakowanie pofragmentowanych B+drzew i grafów HNSW oraz fizyczne skracanie pliku po usunięciu danych (18 grudnia 2026).
 3. ✅ **20c** `COLLATE`: sortowania językowe (ICU) i porównania bez wielkości liter (18 grudnia 2026).
-4. Braki ważne dla migracji: ✅ **20d** `ALTER INDEX ... RENAME`, `encode`/`decode`, argumenty z nazwą (18 grudnia 2026); zostały funkcje zwracające wiersze w liście SELECT i `DEFERRABLE`.
+4. Braki ważne dla migracji: ✅ **20d** `ALTER INDEX ... RENAME`, `encode`/`decode`, argumenty z nazwą, ✅ **20e** funkcje zwracające wiersze w liście SELECT (18 grudnia 2026); zostało `DEFERRABLE`.
 5. Próby z kolejnymi prawdziwymi aplikacjami.
 6. Wydajność: UPDATE, zapis masowy i krótki zakres z JOIN-em (SQLite prowadzi w nich po ok. 1,2×).
 7. HNSW: mała grupa prawie jednakowych wektorów, daleka od reszty, bywa po `CREATE INDEX`/`REINDEX` nieosiągalna (znalezione w 19m, było też w 0.6.0); sprawdzić, jak robi to pgvector.
@@ -185,6 +185,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/types.rs` | `DataType`, `Value` (32 B, sprawdzane przy kompilacji), rzutowania, porównania, zapis tekstowy jak w PostgreSQL |
 | `src/sql/collation.rs` | Sortowania (0.8.0, 20c): `Collation` (`None` = bajty), definicje z katalogu i wbudowane (`<język>-x-icu`, `unicode`, `C`), `Derivation` = które sortowanie wygrywa w wyrażeniu, klucze, `LIKE` i szukanie bez wielkości liter; testy `tests/collate.rs`, zgodność CI w `data/postgres/collate.sql` |
 | `src/sql/encode.rs` | `encode`/`decode` (0.8.0, 20d): `hex`, `base64`, `base64url`, `base32hex`, `escape`; zgodność CI w `data/postgres/encode.sql` |
+| `src/sql/expand.rs` | Funkcje zwracające wiersze w liście SELECT, GROUP BY i ORDER BY (0.8.0, 20e): `Binder::set_returning` → `Bound::Srf`, podział na etapy (`Expansion`, `place`) i wykonanie (`Expanding`); zgodność CI w `data/postgres/srf.sql` |
 | `src/sql/named.rs` | Argumenty z nazwą (0.8.0, 20d): `arrange` układa je w parserze w zwykłą kolejność i dopisuje pominięte wartości domyślne, więc dalej nikt o nazwach nie wie. Nazwy parametrów są w tabeli `variants`: **nową funkcję z nazwami parametrów w PostgreSQL dopisz tam** |
 | `src/sql/numeric.rs` | `Numeric`: dokładne liczby dziesiętne (podstawa 10⁹), skale wyników jak w PostgreSQL |
 | `src/sql/numeric/math.rs` | `sqrt`, `exp`, `ln`, `log`, `power` na `numeric` (0.6.0, 18f): skala wyniku wybierana jak w PostgreSQL, liczenie stałoprzecinkowe z zapasem cyfr; zgodność CI w `data/postgres/numeric.sql` |
@@ -919,6 +920,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Pilnuje tego `differential.rs` (kolumny `sc`, `sp`, `ac`). Sprzeczne sortowania dwóch kolumn → 42P22 (u nas już przy wiązaniu), w UNION 42P21. Klucz obcy z sortowaniem niedeterministycznym wymaga tego samego po obu
   stronach (42P21). Regex i `ILIKE` przy niedeterministycznym → 0A000, jak w PostgreSQL. **Wersja ICU jest częścią danych w indeksach**: podbicie `icu_collator` może zmienić klucze (pilnuje `format23_file_opens`)
   i wymaga wtedy `REINDEX` i informacji w changelogu. `Derivation` ma 16 B, a rzadkie gałęzie `bind` są w osobnych funkcjach, bo inaczej stos rekurencji rósł o połowę.
+- **Funkcje zwracające wiersze w SELECT (0.8.0, 20e)**: wyniki są kolumnami za wierszem, jak wyniki okien. Etapy jak `ProjectSet` w PostgreSQL: `GROUP` (użyte w GROUP BY), `WINDOW` (w PARTITION BY/ORDER BY okna),
+  `LAST` (reszta; przed sortowaniem tylko, gdy ORDER BY od nich zależy, inaczej po nim, i wtedy LIMIT nie ogranicza sortowania ani nie mówi planerowi, ile wierszy potrzeba). Domyślnie są niedozwolone (`Binder::srfs` =
+  `Err(powód)`); **nowe miejsce, w którym PostgreSQL je dopuszcza, musi ustawić `Ok`**, a nowe przejście po wyrażeniach planu – objąć `Expansion::exprs`.
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
   idzie jako `double precision`, `numeric` zostaje `numeric`; `extract` zwraca `numeric` (sekundy ze skalą 6), `date_part` – `double`;
   `date_trunc(date)` daje `timestamptz`. Składnia specjalna (`extract(f FROM x)`, `substring(x FROM a FOR b)`, `position(a IN b)`,
@@ -1008,7 +1012,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Funkcje skalarne: `to_date` bez roku → 22008 (PostgreSQL daje datę BC); regex backtrackuje, więc
   patologiczne wzorce (`(a*)*b`) są wolne;
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
-- Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak funkcji zwracających wiersze w liście SELECT, `ROWS FROM(...)`.
+- Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak `ROWS FROM(...)`. W liście SELECT (20e) nie działają funkcje z kilkoma kolumnami (`jsonb_each`), bo nie mamy typu rekordowego (`0A000`); `INSERT ... VALUES` z taką funkcją i `DEFAULT` w tym samym wierszu → `0A000`.
   `LATERAL (SELECT ...)` nie może czytać zapytania zewnętrznego dalej niż tabele po lewej (`0A000`).
 - GIN: tylko jedna część (wielokolumnowy → `0A000`), bez `fastupdate`, parametrów klas operatorów i `gin_pending_list_limit`; `OR` między
   osobnymi członami WHERE nie używa indeksu (`v @@ 'a' OR v @@ 'b'`; `v @@ 'a | b'` – tak); `j <@ stała` bez indeksu (jak w PostgreSQL);

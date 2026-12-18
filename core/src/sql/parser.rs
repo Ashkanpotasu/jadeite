@@ -211,6 +211,8 @@ struct Parser<'a> {
     depth: usize,
     params: usize,
     sequences: bool,
+    /// Ile razy wywołano dotąd funkcję zwracającą wiersze (poza FROM).
+    srfs: usize,
     lock: Option<(LockStrength, bool)>,
     /// Największa wysokość wyrażenia w bieżącym SELECT.
     tallest: usize,
@@ -246,7 +248,7 @@ fn bx(e: Expr) -> Box<Expr> {
 
 impl<'a> Parser<'a> {
     fn new(sql: &'a str) -> Result<Parser<'a>> {
-        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, params: 0, sequences: false, lock: None, tallest: 0, no_subquery: None, tables: Vec::new() })
+        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, params: 0, sequences: false, srfs: 0, lock: None, tallest: 0, no_subquery: None, tables: Vec::new() })
     }
 
     // ------------------------------------------------------------ tokeny
@@ -1840,7 +1842,8 @@ impl<'a> Parser<'a> {
             let on_conflict = self.on_conflict()?;
             return Ok(Insert { table, columns, rows: vec![], select, overriding, on_conflict, returning: self.returning()? });
         }
-        let rows = if columns.is_none() && self.eat_kws(&["default", "values"]) {
+        let srfs = self.srfs;
+        let mut rows = if columns.is_none() && self.eat_kws(&["default", "values"]) {
             vec![Vec::new()]
         } else {
             self.expect_kw("values")?;
@@ -1855,8 +1858,14 @@ impl<'a> Parser<'a> {
             return Err(sql_err("42601", "VALUES lists must all be the same length"));
         }
         self.reject(&["union", "intersect", "except", "order", "limit", "offset", "fetch"])?;
+        // jak w PostgreSQL: jeden wiersz VALUES z funkcją zwracającą wiersze działa jak `INSERT ... SELECT`
+        let mut select = None;
+        if self.srfs > srfs && rows.len() == 1 && rows[0].iter().all(Option::is_some) {
+            let items = rows.remove(0).into_iter().flatten().map(|expr| SelectItem::Expr { expr, alias: None, end: 0 }).collect();
+            select = Some(Box::new(Select { items, ..Select::default() }));
+        }
         let on_conflict = self.on_conflict()?;
-        Ok(Insert { table, columns, rows, select: None, overriding, on_conflict, returning: self.returning()? })
+        Ok(Insert { table, columns, rows, select, overriding, on_conflict, returning: self.returning()? })
     }
 
     fn on_conflict(&mut self) -> Result<Option<OnConflict>> {
@@ -2184,11 +2193,13 @@ impl<'a> Parser<'a> {
 
     /// Zapytanie za (być może pustą) listą WITH.
     fn select_after(&mut self, mut list: WithList) -> Result<Select> {
+        let srfs = self.srfs;
         let mut s = self.set_operand(0)?;
         if !list.with.is_empty() && !s.with.is_empty() {
             return Err(sql_err("42601", "multiple WITH clauses not allowed"));
         }
         self.query_tail(&mut s)?;
+        self.srfs = srfs; // licznik dotyczy tylko zapytania, w którym stoi wywołanie
         self.mark_inline(&mut list);
         if !list.with.is_empty() {
             s.with = list.with;
@@ -2249,6 +2260,7 @@ impl<'a> Parser<'a> {
 
     /// `VALUES (1, 'a'), (2, 'b')` = UNION ALL SELECT-ów bez FROM.
     fn values(&mut self) -> Result<Select> {
+        let srfs = self.srfs;
         let mut inputs = self.comma_list(|p| {
             p.expect_op("(")?;
             p.reject(&["default"])?;
@@ -2256,6 +2268,9 @@ impl<'a> Parser<'a> {
             let items = p.comma_list(|p| {
                 n += 1;
                 let expr = p.expr()?;
+                if p.srfs > srfs {
+                    return Err(sql_err("0A000", "set-returning functions are not allowed in VALUES"));
+                }
                 Ok(SelectItem::Expr { expr, alias: Some(format!("column{n}")), end: p.toks[p.i - 1].end })
             })?;
             p.expect_op(")")?;
@@ -3326,6 +3341,7 @@ impl<'a> Parser<'a> {
     }
 
     fn call(&mut self, name: Name) -> Result<Tall> {
+        self.srfs += usize::from(super::srf::is_srf(&name.text));
         let mut args = Vec::new();
         let mut height = 0;
         let star = self.eat_op("*");

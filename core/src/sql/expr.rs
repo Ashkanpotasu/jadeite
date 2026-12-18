@@ -24,6 +24,8 @@ use super::jsonfn::{self, JsonCall};
 use super::tsfn::{self, TsCall};
 use super::vecfn::{self, VecCall};
 use super::sets::Ctes;
+use super::expand;
+use super::srf::FuncScan;
 use super::window::Window;
 use super::types::{DataType, Value, can_cast, cast, float_overflow, int_value, out_of_range, parse_text, real};
 use crate::error::{Error, Result, sql_err, sql_err_at, no_match};
@@ -60,6 +62,8 @@ pub enum Bound {
     Agg(usize),
     /// Wynik funkcji okna o tym numerze (zastępowany przez [`Bound::over_windows`]).
     Window(usize),
+    /// Wynik funkcji zwracającej wiersze o tym numerze (zastępowany przez [`Bound::over_srfs`]).
+    Srf(usize),
     NextVal(SequenceRef),
     /// `setval(sekwencja, wartość, czy_już_wydana)`
     SetVal(SequenceRef, Box<Bound>, bool),
@@ -279,7 +283,7 @@ impl PartialEq for RestorePoint {
 impl Bound {
     fn children_mut(&mut self) -> Vec<&mut Bound> {
         match self {
-            Bound::Const(_) | Bound::Param(_) | Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::Window(_) | Bound::NextVal(_) | Bound::RandomUuid => vec![],
+            Bound::Const(_) | Bound::Param(_) | Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::Window(_) | Bound::Srf(_) | Bound::NextVal(_) | Bound::RandomUuid => vec![],
             Bound::And(l) | Bound::Or(l) | Bound::Coalesce(l) => l.iter_mut().collect(),
             Bound::Not(e) | Bound::Neg(_, e) | Bound::SetVal(_, e, _) => vec![e],
             Bound::RestorePoint(r) => vec![&mut r.name],
@@ -322,7 +326,7 @@ impl Bound {
 
     /// Wyrażenie bez kolumn i podzapytań (i bez efektów ubocznych) ma jedną, znaną już wartość.
     pub fn is_const(&self) -> bool {
-        !self.is_volatile() && !self.any(&|e| matches!(e, Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::Window(_) | Bound::Subquery(_)))
+        !self.is_volatile() && !self.any(&|e| matches!(e, Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::Window(_) | Bound::Srf(_) | Bound::Subquery(_)))
     }
 
     /// Wynik zależy tylko od argumentów (IMMUTABLE w PostgreSQL) – warunek użycia w indeksie.
@@ -397,6 +401,18 @@ impl Bound {
         match self {
             Bound::Window(i) => *self = Bound::Column(width + *i),
             e => e.children_mut().into_iter().for_each(|c| c.over_windows(width)),
+        }
+    }
+
+    /// Wyniki funkcji zwracających wiersze są kolumnami; `None` = liczona w późniejszym etapie.
+    pub fn over_srfs(&mut self, columns: &[Option<usize>]) {
+        match self {
+            Bound::Srf(i) => {
+                if let Some(c) = columns[*i] {
+                    *self = Bound::Column(c);
+                }
+            }
+            e => e.children_mut().into_iter().for_each(|c| c.over_srfs(columns)),
         }
     }
 
@@ -858,6 +874,8 @@ pub struct Binder<'a> {
     pub aggregates: Option<&'a RefCell<Vec<Aggregate>>>,
     /// Tu zbierane są funkcje okna; `Err` = kod błędu, gdy są niedozwolone.
     pub windows: std::result::Result<&'a RefCell<Vec<Window>>, &'static str>,
+    /// Tu zbierane są funkcje zwracające wiersze; `Err` = powód odmowy z `expand`.
+    pub srfs: std::result::Result<&'a RefCell<Vec<FuncScan>>, &'static str>,
     /// Klauzula WINDOW.
     pub named_windows: &'a [(Name, Over)],
     /// Indeks ukrytej kolumny z nazwą akcji `MERGE` dla `merge_action()` w `MERGE ... RETURNING`.
@@ -867,7 +885,7 @@ pub struct Binder<'a> {
 impl<'a> Binder<'a> {
     /// Analiza bez tabeli (wartości INSERT, DEFAULT, LIMIT).
     pub fn plain(params: &'a [Value], now: &'a OnceCell<i64>, session: Option<&'a (dyn Lookup + 'a)>) -> Binder<'a> {
-        Binder { tables: &[], merged: &[], outer: None, params, reusable: false, now, session, ctes: None, level: 0, deepest: None, aggregates: None, windows: Err("42P20"), named_windows: &[], merge_action: None }
+        Binder { tables: &[], merged: &[], outer: None, params, reusable: false, now, session, ctes: None, level: 0, deepest: None, aggregates: None, windows: Err("42P20"), srfs: Err(expand::NOT_HERE), named_windows: &[], merge_action: None }
     }
 
     fn sequence(&self, name: &str, func: &str) -> Result<SequenceRef> {
@@ -922,7 +940,9 @@ impl<'a> Binder<'a> {
                 let (mut results, ty, deriv) = at(common_type(results, "CASE"), *pos)?;
                 let otherwise = results.pop().unwrap_or(Bound::Const(Value::Null));
                 let whens = conditions.into_iter().zip(results).collect();
-                (Bound::Case(Box::new(Case { operand: operand.map(|o| o.0), whens, otherwise, collation })), Ty::Is(ty), deriv)
+                let case = Bound::Case(Box::new(Case { operand: operand.map(|o| o.0), whens, otherwise, collation }));
+                at(self.no_srf(&case, "CASE"), *pos)?;
+                (case, Ty::Is(ty), deriv)
             }
             Expr::Scalar(s, pos) => {
                 let (plan, ty, deriv) = at(self.subquery(s, true), *pos)?;
@@ -962,7 +982,7 @@ impl<'a> Binder<'a> {
             return Err(sql_err("42809", format!("ORDER BY specified, but {name} is not an aggregate function")));
         }
         if super::srf::is_srf(name) {
-            return Err(sql_err("0A000", format!("set-returning function {name} is supported only in FROM")));
+            return self.set_returning(name, args, variadic);
         }
         let mut bound = args.iter().map(|a| self.bind(a)).collect::<Result<Vec<_>>>()?;
         if variadic {
@@ -1020,6 +1040,7 @@ impl<'a> Binder<'a> {
             }
             ("coalesce", 1..) => {
                 let (list, t, d) = common_type(bound, "COALESCE")?;
+                list.iter().try_for_each(|e| self.no_srf(e, "COALESCE"))?;
                 Ok((Bound::Coalesce(list), Ty::Is(t), d))
             }
             ("nullif", 2) => {
@@ -1098,7 +1119,7 @@ impl<'a> Binder<'a> {
         let list = self.aggregates.ok_or_else(|| {
             sql_err("42803", "aggregate functions are not allowed here (WHERE, GROUP BY, values or inside another aggregate)")
         })?;
-        let inner = Binder { aggregates: None, windows: Err("42803"), ..*self };
+        let inner = Binder { aggregates: None, windows: Err("42803"), srfs: Err(expand::IN_AGGREGATE), ..*self };
         let (agg, result) = inner.aggregate_of(name, args, star, distinct, spec)?;
         let out_deriv = agg.deriv.clone();
         let mut list = list.borrow_mut();
@@ -2076,7 +2097,7 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
             let arg = arg.as_ref().map(|a| eval(a, row, cx)).transpose()?;
             Cow::Owned(func(*f, &*eval(e, row, cx)?, arg.as_deref())?)
         }
-        Bound::Agg(_) | Bound::Window(_) => unreachable!("aggregates are replaced before evaluation"),
+        Bound::Agg(_) | Bound::Window(_) | Bound::Srf(_) => unreachable!("aggregates are replaced before evaluation"),
         Bound::NextVal(s) => Cow::Owned(Value::BigInt(s.0.next()?)),
         Bound::SetVal(s, e, called) => Cow::Owned(match eval(e, row, cx)?.as_i64() {
             Some(n) => Value::BigInt(s.0.set(n, *called)?),

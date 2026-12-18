@@ -8,6 +8,7 @@ use std::sync::Arc;
 use super::access::{Access, Choice, LOOKUP_COST, SORT_COST, Wanted, conjuncts, estimate, lookup_path, selectivity};
 use super::ast::{BinOp, JoinKind, SetKind};
 use super::catalog::Table;
+use super::expand;
 use super::expr::{Bound, Subquery, SubqueryKind};
 use super::plan::{Join, Node, NodeKind, SelectPlan, SortKey, add};
 use super::run::{Cx, MEMO_ROWS, row_count, wanted};
@@ -401,13 +402,19 @@ fn describe(plan: &SelectPlan, mut depth: usize, cx: &Cx, out: &mut Vec<String>)
         }
         _ => false,
     };
+    let expands = |stage: usize| plan.expand.as_ref().is_some_and(|e| !e.stages[stage].is_empty());
+    let before_sort = plan.expand.as_ref().is_some_and(|e| e.before_sort);
     let steps = [
         (plan.limit.is_some() || plan.offset.is_some(), "Limit"),
         (plan.distinct, "Unique"),
+        (expands(expand::LAST) && !before_sort, "ProjectSet"),
         (!plan.order.is_empty() && !sorted, "Sort"),
+        (expands(expand::LAST) && before_sort, "ProjectSet"),
         (!plan.windows.is_empty(), "WindowAgg"),
+        (expands(expand::WINDOW), "ProjectSet"),
         (plan.group.as_ref().is_some_and(|g| !g.keys.is_empty()), "HashAggregate"),
         (plan.group.as_ref().is_some_and(|g| g.keys.is_empty()), "Aggregate"),
+        (expands(expand::GROUP), "ProjectSet"),
     ];
     for (_, name) in steps.iter().filter(|s| s.0) {
         line(out, depth, name.to_string());
