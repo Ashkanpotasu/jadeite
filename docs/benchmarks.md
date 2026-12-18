@@ -415,3 +415,16 @@ wersja sprzed zmiany i nowa na zmianę, po 5 przebiegów, mediany:
 | UPDATE po kluczu w jednej transakcji | 1476 tys./s | 1456 tys./s | −1,4% |
 
 Różnice mieszczą się w szumie pomiaru.
+
+## 19h: JNI a FFM (18 grudnia 2026, macOS arm64)
+
+Baza w pamięci, jeden wątek, najlepszy z 3–4 przebiegów, dwie rundy na zmianę. „Przed” = osobna funkcja FFM dla każdego wywołania (Java 25), „FFM” i „JNI” = wspólne `jd_call`.
+
+| Operacja | Przed | FFM, Java 25 | JNI, Java 25 | JNI, Java 17 |
+|---|---|---|---|---|
+| najmniejsze wywołanie (`setReadOnly`) | 62 ns | 70 ns | 136 ns | 140 ns |
+| SELECT po kluczu, 100 B | 0,88 µs | 0,89 µs | 1,03 µs | 1,02 µs |
+| zakres 1000 wierszy | 139 µs | 138 µs | 139 µs | 144 µs |
+| tekst 1 MB | 104 µs | 105 µs | 104 µs | 103 µs |
+
+Pierwsza wersja JNI pytała JVM o długość tablic i kopiowała też puste: najmniejsze wywołanie 235 ns. Teraz długości podaje Java.

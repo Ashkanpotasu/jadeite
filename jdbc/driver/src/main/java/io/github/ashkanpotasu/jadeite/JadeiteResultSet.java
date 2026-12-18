@@ -363,52 +363,70 @@ final class JadeiteResultSet implements ResultSet {
 
     @Override
     public boolean getBoolean(int i) throws SQLException {
-        return switch (value(i)) {
-            case null -> false;
-            case Boolean b -> b;
-            case Number n when isWhole(n) && (n.longValue() == 0 || n.longValue() == 1) -> n.longValue() == 1;
-            case String s -> switch (s.strip().toLowerCase(Locale.ROOT)) {
+        Object v = value(i);
+        if (v == null) {
+            return false;
+        }
+        if (v instanceof Boolean b) {
+            return b;
+        }
+        if (v instanceof Number n && isWhole(n) && (n.longValue() == 0 || n.longValue() == 1)) {
+            return n.longValue() == 1;
+        }
+        if (v instanceof String s) {
+            return switch (s.strip().toLowerCase(Locale.ROOT)) {
                 case "1", "true", "t", "yes", "y", "on" -> true;
                 case "0", "false", "f", "no", "n", "off" -> false;
                 default -> throw new SQLDataException("Cannot cast to boolean: \"" + s + "\"", "22P02");
             };
-            case Object v -> throw new SQLDataException("Cannot cast to boolean: \"" + Wire.text(v) + "\"", "22P02");
-        };
+        }
+        throw new SQLDataException("Cannot cast to boolean: \"" + Wire.text(v) + "\"", "22P02");
     }
 
     private static boolean isWhole(Number n) {
-        return switch (n) {
-            case Short _, Integer _, Long _ -> true;
-            case BigDecimal d -> d.signum() == 0 || d.stripTrailingZeros().scale() <= 0;
-            case Double d -> d == Math.rint(d);
-            case Float f -> f == Math.rint(f);
-            default -> false;
-        };
+        if (n instanceof Short || n instanceof Integer || n instanceof Long) {
+            return true;
+        }
+        if (n instanceof BigDecimal d) {
+            return d.signum() == 0 || d.stripTrailingZeros().scale() <= 0;
+        }
+        if (n instanceof Double d) {
+            return d == Math.rint(d);
+        }
+        if (n instanceof Float f) {
+            return f == Math.rint(f);
+        }
+        return false;
     }
 
     /** Liczba całkowita z zakresu [min, max]; ułamek jest obcinany (jak w sterowniku PostgreSQL). */
     private long whole(int i, String type, long min, long max) throws SQLException {
         Object v = value(i);
         BigDecimal d;
-        switch (v) {
-            case null -> {
-                return 0;
+        if (v == null) {
+            return 0;
+        } else if (v instanceof Short s) {
+            d = BigDecimal.valueOf(s);
+        } else if (v instanceof Integer n) {
+            d = BigDecimal.valueOf(n);
+        } else if (v instanceof Long n) {
+            d = BigDecimal.valueOf(n);
+        } else if (v instanceof Boolean b) {
+            d = b ? BigDecimal.ONE : BigDecimal.ZERO;
+        } else if (v instanceof BigDecimal n) {
+            d = n;
+        } else if (v instanceof Double n && Double.isFinite(n)) {
+            d = new BigDecimal(Floats.text(n));
+        } else if (v instanceof Float n && Float.isFinite(n)) {
+            d = new BigDecimal(Floats.text(n));
+        } else if (v instanceof String s) {
+            try {
+                d = new BigDecimal(s.strip());
+            } catch (NumberFormatException e) {
+                throw bad(type, v);
             }
-            case Short s -> d = BigDecimal.valueOf(s);
-            case Integer n -> d = BigDecimal.valueOf(n);
-            case Long n -> d = BigDecimal.valueOf(n);
-            case Boolean b -> d = b ? BigDecimal.ONE : BigDecimal.ZERO;
-            case BigDecimal n -> d = n;
-            case Double n when Double.isFinite(n) -> d = BigDecimal.valueOf(n);
-            case Float n when Float.isFinite(n) -> d = new BigDecimal(Float.toString(n));
-            case String s -> {
-                try {
-                    d = new BigDecimal(s.strip());
-                } catch (NumberFormatException e) {
-                    throw bad(type, v);
-                }
-            }
-            default -> throw bad(type, v);
+        } else {
+            throw bad(type, v);
         }
         BigInteger n = d.toBigInteger();
         if (n.compareTo(BigInteger.valueOf(min)) < 0 || n.compareTo(BigInteger.valueOf(max)) > 0) {
@@ -440,21 +458,27 @@ final class JadeiteResultSet implements ResultSet {
     @Override
     public double getDouble(int i) throws SQLException {
         Object v = value(i);
-        return switch (v) {
-            case null -> 0;
-            // real jak w sterowniku PostgreSQL (tekst z serwera): 0.1::real daje 0.1, a nie 0.10000000149011612
-            case Float f -> Double.parseDouble(Float.toString(f));
-            case Number n -> n.doubleValue();
-            case Boolean b -> b ? 1 : 0;
-            case String s -> {
-                try {
-                    yield Double.parseDouble(s.strip());
-                } catch (NumberFormatException e) {
-                    throw bad("double", v);
-                }
+        if (v == null) {
+            return 0;
+        }
+        // real jak w sterowniku PostgreSQL (tekst z serwera): 0.1::real daje 0.1, a nie 0.10000000149011612
+        if (v instanceof Float f) {
+            return Double.parseDouble(Floats.text(f));
+        }
+        if (v instanceof Number n) {
+            return n.doubleValue();
+        }
+        if (v instanceof Boolean b) {
+            return b ? 1 : 0;
+        }
+        if (v instanceof String s) {
+            try {
+                return Double.parseDouble(s.strip());
+            } catch (NumberFormatException e) {
+                throw bad("double", v);
             }
-            default -> throw bad("double", v);
-        };
+        }
+        throw bad("double", v);
     }
 
     @Override
@@ -465,24 +489,38 @@ final class JadeiteResultSet implements ResultSet {
     @Override
     public BigDecimal getBigDecimal(int i) throws SQLException {
         Object v = value(i);
-        return switch (v) {
-            case null -> null;
-            case BigDecimal d -> d;
-            case Short n -> BigDecimal.valueOf(n);
-            case Integer n -> BigDecimal.valueOf(n);
-            case Long n -> BigDecimal.valueOf(n);
-            case Double d when Double.isFinite(d) -> new BigDecimal(Double.toString(d));
-            case Float f when Float.isFinite(f) -> new BigDecimal(Float.toString(f));
-            case Boolean b -> b ? BigDecimal.ONE : BigDecimal.ZERO;
-            case String s -> {
-                try {
-                    yield new BigDecimal(s.strip());
-                } catch (NumberFormatException e) {
-                    throw bad("BigDecimal", v);
-                }
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof BigDecimal d) {
+            return d;
+        }
+        if (v instanceof Short n) {
+            return BigDecimal.valueOf(n);
+        }
+        if (v instanceof Integer n) {
+            return BigDecimal.valueOf(n);
+        }
+        if (v instanceof Long n) {
+            return BigDecimal.valueOf(n);
+        }
+        if (v instanceof Double d && Double.isFinite(d)) {
+            return new BigDecimal(Floats.text(d));
+        }
+        if (v instanceof Float f && Float.isFinite(f)) {
+            return new BigDecimal(Floats.text(f));
+        }
+        if (v instanceof Boolean b) {
+            return b ? BigDecimal.ONE : BigDecimal.ZERO;
+        }
+        if (v instanceof String s) {
+            try {
+                return new BigDecimal(s.strip());
+            } catch (NumberFormatException e) {
+                throw bad("BigDecimal", v);
             }
-            default -> throw bad("BigDecimal", v);
-        };
+        }
+        throw bad("BigDecimal", v);
     }
 
     @Override
@@ -512,14 +550,20 @@ final class JadeiteResultSet implements ResultSet {
     @Override
     public Date getDate(int i, Calendar cal) throws SQLException {
         Object v = value(i);
-        LocalDate d = switch (v) {
-            case null -> null;
-            case LocalDate x -> x;
-            case LocalDateTime x -> x.toLocalDate();
-            case OffsetDateTime x -> x.atZoneSameInstant(zone(cal)).toLocalDate();
-            case String s -> parse(s, "date", LocalDate::parse);
-            default -> throw bad("date", v);
-        };
+        LocalDate d;
+        if (v == null) {
+            d = null;
+        } else if (v instanceof LocalDate x) {
+            d = x;
+        } else if (v instanceof LocalDateTime x) {
+            d = x.toLocalDate();
+        } else if (v instanceof OffsetDateTime x) {
+            d = x.atZoneSameInstant(zone(cal)).toLocalDate();
+        } else if (v instanceof String s) {
+            d = parse(s, "date", LocalDate::parse);
+        } else {
+            throw bad("date", v);
+        }
         if (d == null) {
             return null;
         }
@@ -534,14 +578,20 @@ final class JadeiteResultSet implements ResultSet {
     @Override
     public Time getTime(int i, Calendar cal) throws SQLException {
         Object v = value(i);
-        LocalTime t = switch (v) {
-            case null -> null;
-            case LocalTime x -> x;
-            case LocalDateTime x -> x.toLocalTime();
-            case OffsetDateTime x -> x.atZoneSameInstant(zone(cal)).toLocalTime();
-            case String s -> parse(s, "time", LocalTime::parse);
-            default -> throw bad("time", v);
-        };
+        LocalTime t;
+        if (v == null) {
+            t = null;
+        } else if (v instanceof LocalTime x) {
+            t = x;
+        } else if (v instanceof LocalDateTime x) {
+            t = x.toLocalTime();
+        } else if (v instanceof OffsetDateTime x) {
+            t = x.atZoneSameInstant(zone(cal)).toLocalTime();
+        } else if (v instanceof String s) {
+            t = parse(s, "time", LocalTime::parse);
+        } else {
+            throw bad("time", v);
+        }
         if (t == null) {
             return null;
         }
@@ -557,14 +607,22 @@ final class JadeiteResultSet implements ResultSet {
     @Override
     public Timestamp getTimestamp(int i, Calendar cal) throws SQLException {
         Object v = value(i);
-        return switch (v) {
-            case null -> null;
-            case LocalDateTime x -> cal == null ? Timestamp.valueOf(x) : Timestamp.from(x.atZone(zone(cal)).toInstant());
-            case OffsetDateTime x -> Timestamp.from(x.toInstant());
-            case LocalDate x -> cal == null ? Timestamp.valueOf(x.atStartOfDay()) : Timestamp.from(x.atStartOfDay(zone(cal)).toInstant());
-            case String s -> Timestamp.valueOf(this.<LocalDateTime>parse(s, "timestamp", LocalDateTime::parse));
-            default -> throw bad("timestamp", v);
-        };
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof LocalDateTime x) {
+            return cal == null ? Timestamp.valueOf(x) : Timestamp.from(x.atZone(zone(cal)).toInstant());
+        }
+        if (v instanceof OffsetDateTime x) {
+            return Timestamp.from(x.toInstant());
+        }
+        if (v instanceof LocalDate x) {
+            return cal == null ? Timestamp.valueOf(x.atStartOfDay()) : Timestamp.from(x.atStartOfDay(zone(cal)).toInstant());
+        }
+        if (v instanceof String s) {
+            return Timestamp.valueOf(this.<LocalDateTime>parse(s, "timestamp", LocalDateTime::parse));
+        }
+        throw bad("timestamp", v);
     }
 
     private interface Parser<T> {
@@ -584,18 +642,34 @@ final class JadeiteResultSet implements ResultSet {
     @Override
     public Object getObject(int i) throws SQLException {
         Object v = value(i);
-        return switch (v) {
-            case null -> null;
-            case Short s -> s.intValue(); // smallint jako Integer – jak w sterowniku PostgreSQL
-            case byte[] b -> b.clone();
-            case LocalDate d -> Date.valueOf(d);
-            case LocalTime _ -> getTime(i);
-            case LocalDateTime t -> Timestamp.valueOf(t);
-            case OffsetDateTime t -> Timestamp.from(t.toInstant());
-            case Wire.Interval iv -> iv.text(); // sterownik PostgreSQL daje PGInterval; my – tekst (bez własnej klasy)
-            case JadeiteArray a -> a.copy();
-            default -> v;
-        };
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof Short s) { // smallint jako Integer – jak w sterowniku PostgreSQL
+            return s.intValue();
+        }
+        if (v instanceof byte[] b) {
+            return b.clone();
+        }
+        if (v instanceof LocalDate d) {
+            return Date.valueOf(d);
+        }
+        if (v instanceof LocalTime) {
+            return getTime(i);
+        }
+        if (v instanceof LocalDateTime t) {
+            return Timestamp.valueOf(t);
+        }
+        if (v instanceof OffsetDateTime t) {
+            return Timestamp.from(t.toInstant());
+        }
+        if (v instanceof Wire.Interval iv) { // sterownik PostgreSQL daje PGInterval; my – tekst (bez własnej klasy)
+            return iv.text();
+        }
+        if (v instanceof JadeiteArray a) {
+            return a.copy();
+        }
+        return v;
     }
 
     @Override
@@ -646,45 +720,57 @@ final class JadeiteResultSet implements ResultSet {
         } else if (type == Clob.class || type == NClob.class) {
             out = getNClob(i);
         } else if (type == UUID.class) {
-            out = switch (v) {
-                case UUID u -> u;
-                case String s -> {
-                    try {
-                        yield UUID.fromString(s.strip());
-                    } catch (IllegalArgumentException e) {
-                        throw bad("uuid", v);
-                    }
+            if (v instanceof UUID u) {
+                out = u;
+            } else if (v instanceof String s) {
+                try {
+                    out = UUID.fromString(s.strip());
+                } catch (IllegalArgumentException e) {
+                    throw bad("uuid", v);
                 }
-                default -> throw bad("uuid", v);
-            };
+            } else {
+                throw bad("uuid", v);
+            }
         } else if (type == LocalDate.class) {
-            out = switch (v) {
-                case LocalDate d -> d;
-                case LocalDateTime t -> t.toLocalDate();
-                case OffsetDateTime t -> t.toLocalDate();
-                default -> parse(Wire.text(v), "date", LocalDate::parse);
-            };
+            if (v instanceof LocalDate d) {
+                out = d;
+            } else if (v instanceof LocalDateTime t) {
+                out = t.toLocalDate();
+            } else if (v instanceof OffsetDateTime t) {
+                out = t.toLocalDate();
+            } else {
+                out = parse(Wire.text(v), "date", LocalDate::parse);
+            }
         } else if (type == LocalTime.class) {
-            out = switch (v) {
-                case LocalTime t -> t;
-                case LocalDateTime t -> t.toLocalTime();
-                case OffsetDateTime t -> t.toLocalTime();
-                default -> parse(Wire.text(v), "time", LocalTime::parse);
-            };
+            if (v instanceof LocalTime t) {
+                out = t;
+            } else if (v instanceof LocalDateTime t) {
+                out = t.toLocalTime();
+            } else if (v instanceof OffsetDateTime t) {
+                out = t.toLocalTime();
+            } else {
+                out = parse(Wire.text(v), "time", LocalTime::parse);
+            }
         } else if (type == LocalDateTime.class) {
-            out = switch (v) {
-                case LocalDateTime t -> t;
-                case OffsetDateTime t -> t.toLocalDateTime(); // na zegarze sesji
-                case LocalDate d -> d.atStartOfDay();
-                default -> parse(Wire.text(v), "timestamp", LocalDateTime::parse);
-            };
+            if (v instanceof LocalDateTime t) {
+                out = t;
+            } else if (v instanceof OffsetDateTime t) { // na zegarze sesji
+                out = t.toLocalDateTime();
+            } else if (v instanceof LocalDate d) {
+                out = d.atStartOfDay();
+            } else {
+                out = parse(Wire.text(v), "timestamp", LocalDateTime::parse);
+            }
         } else if (type == OffsetDateTime.class) {
-            out = switch (v) {
-                case OffsetDateTime t -> t.withOffsetSameInstant(ZoneOffset.UTC); // jak sterownik PostgreSQL
-                case LocalDateTime t -> t.atOffset(ZoneOffset.UTC);
-                case LocalDate d -> d.atStartOfDay().atOffset(ZoneOffset.UTC);
-                default -> throw bad("timestamptz", v);
-            };
+            if (v instanceof OffsetDateTime t) { // jak sterownik PostgreSQL
+                out = t.withOffsetSameInstant(ZoneOffset.UTC);
+            } else if (v instanceof LocalDateTime t) {
+                out = t.atOffset(ZoneOffset.UTC);
+            } else if (v instanceof LocalDate d) {
+                out = d.atStartOfDay().atOffset(ZoneOffset.UTC);
+            } else {
+                throw bad("timestamptz", v);
+            }
         } else if (type == Instant.class) {
             out = getObject(i, OffsetDateTime.class).toInstant();
         } else if (type == ZonedDateTime.class) {
@@ -696,15 +782,17 @@ final class JadeiteResultSet implements ResultSet {
         } else if (type == Timestamp.class || type == java.util.Date.class) {
             out = getTimestamp(i);
         } else if (type == Duration.class) {
-            out = switch (v) {
-                case Wire.Interval iv -> iv.toDuration();
-                default -> throw bad("interval", v);
-            };
+            if (v instanceof Wire.Interval iv) {
+                out = iv.toDuration();
+            } else {
+                throw bad("interval", v);
+            }
         } else if (type == Period.class) {
-            out = switch (v) {
-                case Wire.Interval iv -> iv.toPeriod();
-                default -> throw bad("interval", v);
-            };
+            if (v instanceof Wire.Interval iv) {
+                out = iv.toPeriod();
+            } else {
+                throw bad("interval", v);
+            }
         } else if (type == Array.class) {
             out = getArray(i);
         } else if (type == float[].class) {
@@ -769,11 +857,14 @@ final class JadeiteResultSet implements ResultSet {
 
     @Override
     public Blob getBlob(int i) throws SQLException {
-        return switch (value(i)) {
-            case null -> null;
-            case byte[] b -> new JadeiteBlob(b.clone());
-            default -> throw new SQLDataException("cannot read a value of type " + getMetaData().getColumnTypeName(i) + " as a Blob", "22003");
-        };
+        Object v = value(i);
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof byte[] b) {
+            return new JadeiteBlob(b.clone());
+        }
+        throw new SQLDataException("cannot read a value of type " + getMetaData().getColumnTypeName(i) + " as a Blob", "22003");
     }
 
     @Override
@@ -783,11 +874,14 @@ final class JadeiteResultSet implements ResultSet {
 
     @Override
     public NClob getNClob(int i) throws SQLException {
-        return switch (value(i)) {
-            case null -> null;
-            case byte[] _ -> throw new SQLDataException("cannot read a value of type bytea as a Clob", "22003");
-            case Object v -> new JadeiteClob(Wire.text(v));
-        };
+        Object v = value(i);
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof byte[]) {
+            throw new SQLDataException("cannot read a value of type bytea as a Clob", "22003");
+        }
+        return new JadeiteClob(Wire.text(v));
     }
 
     @Override

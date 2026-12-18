@@ -300,20 +300,26 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
 
     @Override
     public void setObject(int i, Object x) throws SQLException {
-        switch (x) {
-            case null -> set(i, null);
-            case Date d -> setDate(i, d);
-            case Time t -> setTime(i, t);
-            case Timestamp t -> setTimestamp(i, t);
-            case byte[] b -> setBytes(i, b);
-            case Array a -> setArray(i, a);
-            case Blob b -> setBlob(i, b);
-            case Clob c -> setClob(i, c);
-            default -> {
-                Object v = x.getClass().isArray() && !(x instanceof float[]) ? JadeiteArray.fromJavaArray(x, false) : x;
-                new Wire.Writer().value(v); // nieobsługiwany typ – błąd już teraz, nie przy wykonaniu
-                set(i, v);
-            }
+        if (x == null) {
+            set(i, null);
+        } else if (x instanceof Date d) {
+            setDate(i, d);
+        } else if (x instanceof Time t) {
+            setTime(i, t);
+        } else if (x instanceof Timestamp t) {
+            setTimestamp(i, t);
+        } else if (x instanceof byte[] b) {
+            setBytes(i, b);
+        } else if (x instanceof Array a) {
+            setArray(i, a);
+        } else if (x instanceof Blob b) {
+            setBlob(i, b);
+        } else if (x instanceof Clob c) {
+            setClob(i, c);
+        } else {
+            Object v = x.getClass().isArray() && !(x instanceof float[]) ? JadeiteArray.fromJavaArray(x, false) : x;
+            new Wire.Writer().value(v); // nieobsługiwany typ – błąd już teraz, nie przy wykonaniu
+            set(i, v);
         }
     }
 
@@ -335,18 +341,20 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
     private static Object convert(Object x, int type) throws SQLException {
         try {
             return switch (type) {
-                case Types.BOOLEAN, Types.BIT -> switch (x) {
-                    case Boolean b -> b;
-                    case Number n -> n.doubleValue() != 0;
-                    default -> {
-                        String s = x.toString().strip().toLowerCase(java.util.Locale.ROOT);
-                        yield switch (s) {
-                            case "1", "true", "t", "yes", "y", "on" -> true;
-                            case "0", "false", "f", "no", "n", "off" -> false;
-                            default -> throw new SQLDataException("Cannot cast to boolean: \"" + x + "\"", "22P02");
-                        };
+                case Types.BOOLEAN, Types.BIT -> {
+                    if (x instanceof Boolean b) {
+                        yield b;
                     }
-                };
+                    if (x instanceof Number n) {
+                        yield n.doubleValue() != 0;
+                    }
+                    String s = x.toString().strip().toLowerCase(java.util.Locale.ROOT);
+                    yield switch (s) {
+                        case "1", "true", "t", "yes", "y", "on" -> true;
+                        case "0", "false", "f", "no", "n", "off" -> false;
+                        default -> throw new SQLDataException("Cannot cast to boolean: \"" + x + "\"", "22P02");
+                    };
+                }
                 case Types.TINYINT, Types.SMALLINT -> (short) number(x).intValueExact();
                 case Types.INTEGER -> number(x).intValueExact();
                 case Types.BIGINT -> number(x).longValueExact();
@@ -354,7 +362,7 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
                 case Types.FLOAT, Types.DOUBLE -> number(x).doubleValue();
                 case Types.NUMERIC, Types.DECIMAL -> number(x);
                 case Types.CHAR, Types.VARCHAR, Types.LONGVARCHAR, Types.NCHAR, Types.NVARCHAR, Types.LONGNVARCHAR, Types.CLOB, Types.NCLOB ->
-                        x instanceof Boolean || x instanceof Number || x instanceof String || x instanceof UUID ? x.toString() : x;
+                        x instanceof Boolean || x instanceof Number || x instanceof String || x instanceof UUID ? Floats.text(x) : x;
                 case Types.DATE -> x instanceof String s ? LocalDate.parse(s.strip()) : x;
                 case Types.TIME -> x instanceof String s ? LocalTime.parse(s.strip()) : x;
                 case Types.TIMESTAMP -> x instanceof String s ? LocalDateTime.parse(s.strip().replace(' ', 'T')) : x;
@@ -368,15 +376,25 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
     }
 
     private static BigDecimal number(Object x) {
-        return switch (x) {
-            case BigDecimal d -> d;
-            case BigInteger n -> new BigDecimal(n);
-            case Double d -> new BigDecimal(Double.toString(d));
-            case Float f -> new BigDecimal(Float.toString(f));
-            case Number n -> BigDecimal.valueOf(n.longValue());
-            case Boolean b -> b ? BigDecimal.ONE : BigDecimal.ZERO;
-            default -> new BigDecimal(x.toString().strip());
-        };
+        if (x instanceof BigDecimal d) {
+            return d;
+        }
+        if (x instanceof BigInteger n) {
+            return new BigDecimal(n);
+        }
+        if (x instanceof Double d) {
+            return new BigDecimal(Floats.text(d));
+        }
+        if (x instanceof Float f) {
+            return new BigDecimal(Floats.text(f));
+        }
+        if (x instanceof Number n) {
+            return BigDecimal.valueOf(n.longValue());
+        }
+        if (x instanceof Boolean b) {
+            return b ? BigDecimal.ONE : BigDecimal.ZERO;
+        }
+        return new BigDecimal(x.toString().strip());
     }
 
     // ---- strumienie (czytane w całości) ----

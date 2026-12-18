@@ -54,6 +54,21 @@
         </dependency>
     </dependencies>
 
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <!-- jak w `driver`: bez JAR-a klasy dla Javy 22+ trzeba wskazać wprost -->
+                    <additionalClasspathElements>
+                        <additionalClasspathElement>${project.basedir}/../driver/target/classes/META-INF/versions/22</additionalClasspathElement>
+                    </additionalClasspathElements>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+
     <profiles>
         <profile>
             <id>boot4</id>

@@ -3,7 +3,7 @@ name = "jadeite-ffi"
 version = "0.7.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Biblioteka natywna Jadeite z API w C dla sterownika JDBC (Java FFM)"
+description = "Biblioteka natywna Jadeite z API w C dla sterownika JDBC (Java: FFM i JNI)"
 publish = false
 
 [lib]

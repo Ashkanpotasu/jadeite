@@ -2,7 +2,8 @@
 #
 #  rust        – testy rdzenia i biblioteki natywnej na każdym systemie (Linux, macOS, Windows; x64 i arm64)
 #  native      – biblioteka natywna dla 8 platform (7 zadań: obie macOS z jednej maszyny) (glibc i musl/Alpine, macOS, Windows × x64/arm64)
-#  java        – testy sterownika i Spring Boot z JAR-em zawierającym komplet bibliotek, na każdym systemie
+#  java        – testy sterownika i Spring Boot z JAR-em zawierającym komplet bibliotek, na każdym systemie;
+#                buduje zawsze JDK 25, a testy działają na Javie z macierzy (17 i 21 = JNI, 22+ = FFM)
 #  java-alpine – to samo w kontenerze Alpine (musl)
 #  postgres    – wyniki wzorcowe z prawdziwego PostgreSQL do testu zgodności (core/tests/data/postgres/README.md)
 #  release     – przy tagu v* (np. v0.1.0): podpisany JAR do Maven Central (portal, „validated”;
@@ -140,7 +141,7 @@ jobs:
         if: '!matrix.image'
         shell: bash
         env:
-          # najstarszy obsługiwany macOS (Java 22+ i tak wymaga nowszego)
+          # najstarszy obsługiwany macOS (tyle co Java 17 na Apple Silicon)
           MACOSX_DEPLOYMENT_TARGET: '11.0'
         run: |
           targets=(${{ matrix.targets }}); platforms=(${{ matrix.platforms }})
@@ -168,7 +169,11 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest, windows-11-arm]
         java: ['25']
         include:
-          # najstarsza obsługiwana Java (FFM bez flag od 22)
+          # JNI: najstarsza obsługiwana Java na każdym rodzaju systemu i 21; najstarsza z FFM: 22
+          - { os: ubuntu-latest, java: '17' }
+          - { os: macos-latest, java: '17' }
+          - { os: windows-latest, java: '17' }
+          - { os: ubuntu-latest, java: '21' }
           - { os: ubuntu-latest, java: '22' }
     runs-on: ${{ matrix.os }}
     steps:
@@ -182,21 +187,39 @@ jobs:
         with:
           # Temurin nie wydaje JDK 25 dla Windows na ARM (tylko 21 i 23) – tam kompilacja Microsoftu
           distribution: ${{ matrix.os == 'windows-11-arm' && 'microsoft' || 'temurin' }}
-          java-version: ${{ matrix.java }}
+          # ostatnia na liście jest domyślna: nią działa Maven
+          java-version: |
+            ${{ matrix.java }}
+            25
           cache: maven
+      - name: Java dla testów
+        shell: bash
+        run: |
+          arch=X64; [ "$RUNNER_ARCH" = ARM64 ] && arch=ARM64
+          home="JAVA_HOME_${{ matrix.java }}_$arch"
+          echo "TEST_JVM=${!home}/bin/java" >> "$GITHUB_ENV"
+          "${!home}/bin/java" -version
       - name: mvn test (sterownik + Spring Boot, JAR z bibliotekami wszystkich platform)
         shell: bash
         working-directory: jdbc
         run: |
           mvnw=./mvnw; [ "$RUNNER_OS" = Windows ] && mvnw=./mvnw.cmd
-          $mvnw -B -ntp test "-Djadeite.native.dir=${{ github.workspace }}/natives"
+          $mvnw -B -ntp test "-Djvm=$TEST_JVM" "-Djadeite.native.dir=${{ github.workspace }}/natives"
       - name: ta sama aplikacja na Spring Boot 3.5 (Hibernate 6.6, Flyway 11, Liquibase 4)
-        if: matrix.os == 'ubuntu-latest' && matrix.java == 25
+        if: matrix.os == 'ubuntu-latest' && (matrix.java == 25 || matrix.java == 17)
         working-directory: jdbc
-        run: ./mvnw -B -ntp test -Dboot3 -pl driver,spring-test "-Djadeite.native.dir=${{ github.workspace }}/natives"
+        run: ./mvnw -B -ntp test -Dboot3 -pl driver,spring-test "-Djvm=$TEST_JVM" "-Djadeite.native.dir=${{ github.workspace }}/natives"
+      - name: gotowy JAR wybiera właściwą drogę do biblioteki (testy czytają klasy z katalogu, nie z JAR-a)
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: jdbc
+        run: |
+          ./mvnw -B -ntp -q package -DskipTests -pl driver "-Djadeite.native.dir=${{ github.workspace }}/natives"
+          expected=FfmCalls; [ "${{ matrix.java }}" -lt 22 ] && expected=JniCalls
+          "$TEST_JVM" --enable-native-access=ALL-UNNAMED -cp "$(ls driver/target/jadeite-*.jar):driver/target/test-classes" \
+            io.github.ashkanpotasu.jadeite.LibraryThreadsTest | grep -x "finished $expected"
 
   java-alpine:
-    name: java 25 (alpine, ${{ matrix.os }})
+    name: java 25 i 17 (alpine, ${{ matrix.os }})
     needs: native
     if: ${{ !cancelled() }}
     strategy:
@@ -216,6 +239,8 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/work" -w /work eclipse-temurin:25-jdk-alpine sh -euc '
             cd jdbc && ./mvnw -B -ntp test -Djadeite.native.dir=/work/natives
+            apk add --no-cache openjdk17-jre-headless
+            ./mvnw -B -ntp test -pl driver -Djvm=/usr/lib/jvm/java-17-openjdk/bin/java -Djadeite.native.dir=/work/natives
           '
 
   release:

@@ -14,7 +14,8 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Bibliotekę natywną ładuje wątek, który zaraz się kończy, a potem używają jej ciągle nowe wątki. Alokator {@code mimalloc} 3
@@ -23,22 +24,26 @@ import org.junit.jupiter.api.Test;
 class LibraryThreadsTest {
     private static final String URL = "jdbc:jadeite:mem:threads;keepAlive=true";
 
-    @Test
-    void threadsComeAndGo() throws Exception {
+    /** Obie drogi do biblioteki; na Javie starszej niż 22 w obu przypadkach działa JNI. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void threadsComeAndGo(boolean jni) throws Exception {
         List<String> command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "--enable-native-access=ALL-UNNAMED", "-XX:-CreateCoredumpOnCrash"));
+                "--enable-native-access=ALL-UNNAMED", "-XX:-CreateCoredumpOnCrash", "-Djadeite.native.jni=" + jni));
         for (String name : new String[] {"jadeite.native.path", "java.io.tmpdir"}) {
             if (System.getProperty(name) != null) {
                 command.add("-D" + name + "=" + System.getProperty(name));
             }
         }
-        command.addAll(List.of("-cp", location(JadeiteDriver.class) + File.pathSeparator + location(LibraryThreadsTest.class),
+        command.addAll(List.of("-cp", location(JadeiteDriver.class) + File.pathSeparator
+                + location(JadeiteDriver.class).resolve("META-INF/versions/22") + File.pathSeparator + location(LibraryThreadsTest.class),
                 LibraryThreadsTest.class.getName()));
         Process p = new ProcessBuilder(command).redirectErrorStream(true).start();
         String output = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         assertTrue(p.waitFor(1, TimeUnit.MINUTES));
         assertEquals(0, p.exitValue(), output);
-        assertTrue(output.contains("finished"), output);
+        String path = jni || Runtime.version().feature() < 22 ? "JniCalls" : "FfmCalls";
+        assertTrue(output.contains("finished " + path), output);
     }
 
     private static Path location(Class<?> c) throws Exception {
@@ -61,7 +66,7 @@ class LibraryThreadsTest {
                 t.join();
             }
         }
-        System.out.println("finished");
+        System.out.println("finished " + Native.path());
     }
 
     /** Wynik otwarty w tym wątku, czytany i zamykany w następnym: pamięć zwalnia inny wątek niż ten, który ją wziął. */

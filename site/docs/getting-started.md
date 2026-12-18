@@ -2,7 +2,7 @@
 
 ## Java (JDBC)
 
-Jadeite needs **Java 22 or newer**. Add the driver:
+Jadeite needs **Java 17 or newer** (versions before 0.7.0 need Java 22). Add the driver:
 
 === "Maven"
 
@@ -22,7 +22,11 @@ Jadeite needs **Java 22 or newer**. Add the driver:
 
 The JAR contains the native library for Linux (glibc 2.28+ and Alpine/musl), macOS 11+ and Windows, each on x64
 and arm64. The library for the current system is unpacked on the first connection. Run the JVM with
-`--enable-native-access=ALL-UNNAMED`; without it, Java only prints a warning.
+`--enable-native-access=ALL-UNNAMED`; without it, Java 22 and later only print a warning.
+
+On Java 22 and later the driver calls the native library through the Foreign Function & Memory API, on Java 17 to 21 through JNI.
+The same JAR contains both, and the right one is chosen automatically. If you repackage the driver into a single "fat" JAR, keep
+`Multi-Release: true` in its manifest; without it the driver still works, but always uses the slightly slower JNI.
 
 ```java
 try (Connection c = DriverManager.getConnection("jdbc:jadeite:./data/app.jdt")) {

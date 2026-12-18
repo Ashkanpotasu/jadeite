@@ -1,4 +1,5 @@
-//! Biblioteka natywna dla sterownika JDBC: API w C wywoływane z Javy przez Foreign Function & Memory API.
+//! Biblioteka natywna dla sterownika JDBC: API w C wywoływane z Javy przez Foreign Function & Memory API (Java 22+)
+//! albo JNI (Java 17–21, [`jni`]). Obie drogi idą przez [`jd_call`].
 //!
 //! Każda funkcja `jd_*` (poza `jd_protocol` i `jd_free`) zwraca bufor odpowiedzi zaalokowany tutaj:
 //! bajt `0` + treść albo bajt `1` + błąd (układ w [`wire`]). Java czyta go i oddaje przez [`jd_free`].
@@ -7,6 +8,7 @@
 //! w błąd `XX000` – nie może przejść przez granicę z Javą.
 
 mod conn;
+mod jni;
 mod wire;
 
 use std::collections::HashMap;
@@ -26,8 +28,8 @@ use wire::{In, Out, sql_error};
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// Wersja protokołu między tą biblioteką a `Native.java`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 18;
+/// Wersja protokołu między tą biblioteką a `Engine.PROTOCOL`; sterownik odmawia pracy przy niezgodności.
+pub const PROTOCOL: u32 = 19;
 
 /// Flaga `jd_execute`: zapytanie o metadane (protokół 10).
 const CATALOG: u32 = 1;
@@ -674,6 +676,52 @@ pub unsafe extern "C" fn jd_indexes(conn: u64, out_len: *mut usize) -> *mut u8 {
     })
 }
 
+/// Jedno wejście do wszystkich funkcji zwracających odpowiedź (protokół 19). Dzięki niemu FFM i JNI nie mają własnych list funkcji,
+/// które mogłyby się rozjechać. Numery jak w `Native.java`; znaczenie argumentów zależy od funkcji:
+/// `first` i `second` to bufory (tekst w UTF-8 albo wartości), reszta to liczby.
+///
+/// # Safety
+/// Wskaźniki z długościami opisują bufory ważne przez czas wywołania; `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_call(
+    function: u32,
+    handle: u64,
+    first: *const u8,
+    first_len: usize,
+    second: *const u8,
+    second_len: usize,
+    a: u32,
+    b: u32,
+    c: u64,
+    d: u64,
+    out_len: *mut usize,
+) -> *mut u8 {
+    // SAFETY: warunki wywoływanych funkcji są takie same jak tej
+    unsafe {
+        match function {
+            1 => jd_open(first, first_len, second, second_len, out_len),
+            2 => jd_close(handle, out_len),
+            3 => jd_execute(handle, first, first_len, second, second_len, a, b, c, d, out_len),
+            4 => jd_cancel(handle, c, out_len),
+            5 => jd_fetch(handle, a, out_len),
+            6 => jd_cursor_close(handle, out_len),
+            7 => jd_describe(handle, first, first_len, second, second_len, out_len),
+            8 => jd_commit(handle, out_len),
+            9 => jd_rollback(handle, out_len),
+            10 => jd_set(handle, a, b, out_len),
+            11 => jd_backup(handle, first, first_len, a, second, second_len, out_len),
+            12 => jd_change_password(handle, first, first_len, out_len),
+            13 => jd_checkpoint(handle, out_len),
+            14 => jd_stop_keep_alive(handle, out_len),
+            15 => jd_indexes(handle, out_len),
+            16 => jd_last_commit(handle, out_len),
+            17 => jd_restore(first, first_len, out_len),
+            18 => jd_prune_archive(first, first_len, out_len),
+            _ => reply(out_len, |_| Err(sql_error("08P01", format!("invalid message from the JDBC driver: function {function}")))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,6 +745,49 @@ mod tests {
         assert_eq!(describe("SELECT * FROM missing WHERE $1 = $2", &two.0), Err("42P01".into()));
         assert_eq!(describe("SELECT 1", &[9]), Err("08P01".into()));
         call(|len| unsafe { jd_close(c, len) }).unwrap();
+    }
+
+    /// Każdy numer z `Native.java` prowadzi do swojej funkcji, a nieznany daje błąd.
+    #[test]
+    fn one_entry_reaches_every_function() {
+        let at = |function: u32, handle: u64, first: &[u8], second: &[u8], a: u32, b: u32| {
+            // SAFETY: bufory żyją do końca wywołania
+            call(|len| unsafe {
+                jd_call(function, handle, first.as_ptr(), first.len(), second.as_ptr(), second.len(), a, b, 0, 0, len)
+            })
+        };
+        let path = temp("entry");
+        let c = u64::from_le_bytes(at(1, 0, path.to_str().unwrap().as_bytes(), NO_PARAMS, 0, 0).unwrap().try_into().unwrap());
+        at(3, c, b"CREATE TABLE t (id INT PRIMARY KEY)", NO_PARAMS, 10, 0).unwrap();
+        assert_eq!(at(16, c, &[], &[], 0, 0).unwrap(), 2u64.to_le_bytes()); // numer ostatniej transakcji: utworzenie pliku i tabeli
+        assert_eq!(at(15, c, &[], &[], 0, 0).unwrap()[..4], [1, 0, 0, 0]); // jeden indeks: klucz główny
+        at(10, c, &[], &[], 1, 0).unwrap(); // autocommit wyłączony
+        at(3, c, b"INSERT INTO t SELECT * FROM generate_series(1, 100)", NO_PARAMS, 10, 0).unwrap();
+        at(9, c, &[], &[], 0, 0).unwrap(); // rollback
+        assert_eq!(at(3, c, b"DELETE FROM t", NO_PARAMS, 10, 0).unwrap()[1..], 0u64.to_le_bytes());
+        at(3, c, b"INSERT INTO t SELECT * FROM generate_series(1, 100)", NO_PARAMS, 10, 0).unwrap();
+        at(8, c, &[], &[], 0, 0).unwrap(); // commit
+        let rows = at(3, c, b"SELECT id FROM t", NO_PARAMS, 10, 0).unwrap();
+        let cursor = u64::from_le_bytes(rows[1..9].try_into().unwrap());
+        assert_eq!(at(5, cursor, &[], &[], 10, 0).unwrap()[..4], [10, 0, 0, 0]);
+        at(6, cursor, &[], &[], 0, 0).unwrap();
+        assert_eq!(at(5, cursor, &[], &[], 10, 0), Err("24000".into()));
+        at(8, c, &[], &[], 0, 0).unwrap();
+        assert_eq!(at(7, c, b"SELECT 1", NO_PARAMS, 0, 0).unwrap()[..5], [0, 0, 0, 0, 1]);
+        at(4, c, &[], &[], 0, 0).unwrap(); // nic nie trwa
+        at(13, c, &[], &[], 0, 0).unwrap();
+        let copy = path.with_file_name("copy.jdt");
+        at(11, c, copy.to_str().unwrap().as_bytes(), &[], 0, 0).unwrap();
+        assert!(copy.exists());
+        assert!(at(12, c, b"secret", &[], 0, 0).is_err()); // baza bez szyfrowania
+        assert_eq!(at(14, c, &[], &[], 0, 0), Err("22023".into())); // plik, nie baza w pamięci
+        assert_eq!(at(17, 0, &[9], &[], 0, 0), Err("08P01".into()));
+        assert_eq!(at(18, 0, &[9], &[], 0, 0), Err("08P01".into()));
+        at(2, c, &[], &[], 0, 0).unwrap();
+        assert_eq!(at(8, c, &[], &[], 0, 0), Err("08003".into()));
+        for unknown in [0, 19, u32::MAX] {
+            assert_eq!(at(unknown, 0, &[], &[], 0, 0), Err("08P01".into()));
+        }
     }
 
     /// Wywołanie przez C API jak z Javy: `Ok(treść)` albo `Err(SQLState)`.

@@ -5,13 +5,13 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Silnik, z którym rozmawia sterownik: lokalny ({@link LocalEngine}, wywołania FFM – tryb wbudowany)
+ * Silnik, z którym rozmawia sterownik: lokalny ({@link LocalEngine}, biblioteka natywna – tryb wbudowany)
  * albo zdalny (połączenie TCP z serwerem – tryb serwerowy). Odpowiedzi mają format {@link Wire},
  * ten sam co bufory biblioteki natywnej, więc kodowanie wartości i błędów jest wspólne dla obu trybów.
  */
 interface Engine {
-    /** Wersja protokołu – musi być równa {@code PROTOCOL} w {@code ffi/src/lib.rs} (FFM i TCP). */
-    int PROTOCOL = 18;
+    /** Wersja protokołu – musi być równa {@code PROTOCOL} w {@code ffi/src/lib.rs} (biblioteka natywna i TCP). */
+    int PROTOCOL = 19;
 
     /** Flaga {@link #execute}: zapytanie {@code DatabaseMetaData} (widoki zmaterializowane w {@code information_schema}). */
     int CATALOG = 1;

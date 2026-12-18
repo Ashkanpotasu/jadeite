@@ -57,9 +57,9 @@ import javax.net.ssl.SSLContext;
  * Serwer Jadeite (tryb serwerowy): przyjmuje połączenia TCP od sterownika JDBC
  * ({@code jdbc:jadeite:tcp://host:port/ścieżka}) i wykonuje wywołania {@link Engine} na bibliotece natywnej.
  * Protokół to ramki {@code [długość u32][rodzaj u8][treść]} z odpowiedziami w postaci buforów biblioteki
- * natywnej ({@code [status][treść]}, kodowanie {@link Wire}) – ten sam format co FFM w trybie wbudowanym.
+ * natywnej ({@code [status][treść]}, kodowanie {@link Wire}) – ten sam format co w trybie wbudowanym.
  *
- * <p>Uruchomienie z JAR-a sterownika (Java 22+):
+ * <p>Uruchomienie z JAR-a sterownika (Java 17+):
  * <pre>java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteServer --dir ./data --port 9137 \
  *      --password *** --tls-keystore serwer.p12 --tls-password ...</pre>
  *
@@ -71,7 +71,7 @@ import javax.net.ssl.SSLContext;
  * <p>Ścieżki baz są względem katalogu {@code --dir} i nie mogą z niego wychodzić; {@code mem:nazwa} działa jak
  * w trybie wbudowanym, tylko w procesie serwera (połączenia z tą samą nazwą widzą jedną bazę). Jeden socket =
  * jedno połączenie JDBC = jeden uchwyt silnika; po rozłączeniu klienta serwer zamyka jego uchwyty (trwająca
- * transakcja jest wycofywana). Wątki połączeń są wątkami platformy, bo wywołania FFM i tak przypinają wątek nośny.
+ * transakcja jest wycofywana). Wątki połączeń są wątkami platformy, bo wywołania natywne i tak przypinają wątek nośny.
  */
 public final class JadeiteServer implements AutoCloseable {
     /** Domyślny port (H2 ma 9092, PostgreSQL 5432). */

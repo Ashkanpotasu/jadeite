@@ -16,6 +16,8 @@
     <packaging>jar</packaging>
 
     <properties>
+        <!-- narzędzie wewnętrzne, nie musi działać na Javie 17 jak sterownik -->
+        <maven.compiler.release>22</maven.compiler.release>
         <h2.version>2.5.252</h2.version>
         <sqlite.version>3.55.0.0</sqlite.version>
         <benchmark.skip>true</benchmark.skip>

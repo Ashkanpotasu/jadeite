@@ -76,7 +76,7 @@ class DriverTest {
     private static String one(Connection c, String sql) throws SQLException {
         List<String> rows = query(c, sql);
         assertEquals(1, rows.size(), sql);
-        return rows.getFirst();
+        return rows.get(0);
     }
 
     private static void exec(Connection c, String... sql) throws SQLException {
@@ -1338,7 +1338,8 @@ class DriverTest {
 
     @Test
     void connectionMovesBetweenThreads() throws Exception {
-        try (Connection c = open(); ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+        ExecutorService pool = threadPerTask();
+        try (Connection c = open()) {
             exec(c, "CREATE TABLE t (id INT PRIMARY KEY)");
             c.setAutoCommit(false);
             pool.submit(() -> {
@@ -1350,7 +1351,16 @@ class DriverTest {
                 return null;
             }).get();
             assertEquals("1", one(c, "SELECT count(*) FROM t"));
+        } finally {
+            pool.shutdown();
         }
+    }
+
+    /** Wątki wirtualne, gdy Java je ma (21+); kod testów jest dla Javy 17, stąd refleksja. */
+    private static ExecutorService threadPerTask() throws ReflectiveOperationException {
+        return Runtime.version().feature() >= 21
+                ? (ExecutorService) Executors.class.getMethod("newVirtualThreadPerTaskExecutor").invoke(null)
+                : Executors.newCachedThreadPool();
     }
 
     @Test
@@ -1359,7 +1369,8 @@ class DriverTest {
             exec(c, "CREATE TABLE t (id INT PRIMARY KEY, thread INT)");
         }
         int threads = 16, each = 50;
-        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+        ExecutorService pool = threadPerTask();
+        try {
             List<Future<?>> done = new ArrayList<>();
             for (int t = 0; t < threads; t++) {
                 int thread = t;
@@ -1383,6 +1394,8 @@ class DriverTest {
             for (Future<?> f : done) {
                 f.get();
             }
+        } finally {
+            pool.shutdown();
         }
         try (Connection c = open()) {
             assertEquals(Integer.toString(threads * each), one(c, "SELECT count(*) FROM t"));

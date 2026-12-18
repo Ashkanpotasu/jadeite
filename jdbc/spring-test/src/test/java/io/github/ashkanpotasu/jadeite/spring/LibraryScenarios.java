@@ -327,11 +327,12 @@ abstract class LibraryScenarios {
         assertEquals((short) 600, events.findById(id).orElseThrow().seats);
         CountDownLatch locked = new CountDownLatch(1);
         CountDownLatch checked = new CountDownLatch(1);
-        Thread holder = Thread.ofVirtual().start(() -> tx.executeWithoutResult(s -> {
+        Thread holder = new Thread(() -> tx.executeWithoutResult(s -> {
             events.lockById(id).orElseThrow();
             locked.countDown();
             await(checked);
         }));
+        holder.start();
         await(locked);
         // NOWAIT przy zajętej blokadzie: 55P03, który Hibernate i Spring zamieniają na wyjątek blokady
         assertThrows(PessimisticLockingFailureException.class, () -> tx.executeWithoutResult(s -> events.lockNowById(id)));
@@ -351,7 +352,8 @@ abstract class LibraryScenarios {
 
     private static void join(Thread t) {
         try {
-            assertTrue(t.join(Duration.ofSeconds(10)));
+            t.join(10_000);
+            assertFalse(t.isAlive());
         } catch (InterruptedException e) {
             throw new IllegalStateException(e);
         }

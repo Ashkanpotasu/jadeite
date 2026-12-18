@@ -42,7 +42,9 @@
     </modules>
 
     <properties>
-        <maven.compiler.release>22</maven.compiler.release>
+        <!-- najstarsza obsługiwana Java; budowanie wymaga Javy 22+ (klasa FFM sterownika, `driver/src/main/java22`).
+             Testy na starszej: ./mvnw test -Djvm=<ścieżka do java 17> -->
+        <maven.compiler.release>17</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <junit.version>6.1.3</junit.version>
     </properties>

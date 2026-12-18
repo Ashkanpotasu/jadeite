@@ -10,6 +10,9 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Added
 
+- **Java 17 and 21**: the JDBC driver and its Hibernate, Flyway and Liquibase integrations now run on Java 17 and later; before, they needed
+  Java 22. The same JAR uses JNI on Java 17 to 21 and, as before, the Foreign Function & Memory API on Java 22 and later. A JNI call costs about
+  0.07 µs more, so a read by primary key takes about 15% longer; large results are equally fast.
 - **`WITH` before `INSERT`, `UPDATE`, `DELETE` and `MERGE`**, for example
   `WITH old AS (DELETE FROM orders WHERE ... RETURNING *) INSERT INTO archive SELECT * FROM old`. `WITH RECURSIVE` works too.
   As in PostgreSQL, every part reads the state before the statement, the reported row count is that of the main statement, and

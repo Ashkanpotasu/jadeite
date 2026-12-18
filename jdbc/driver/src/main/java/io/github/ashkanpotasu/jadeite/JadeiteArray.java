@@ -212,98 +212,188 @@ final class JadeiteArray implements Array {
         }
         try {
             return switch (kind) {
-                case Wire.BOOLEAN -> switch (el) {
-                    case Boolean b -> b;
-                    case Number n -> n.doubleValue() != 0;
-                    default -> parseBool(el.toString());
-                };
-                case Wire.SMALLINT -> switch (el) {
-                    case Short s -> s;
-                    case Byte b -> (short) b;
-                    case Number n -> Short.valueOf(numberOf(n).shortValueExact());
-                    default -> Short.valueOf(el.toString().strip());
-                };
-                case Wire.INTEGER -> switch (el) {
-                    case Integer i -> i;
-                    case Short s -> s.intValue();
-                    case Byte b -> b.intValue();
-                    case Number n -> Integer.valueOf(numberOf(n).intValueExact());
-                    default -> Integer.valueOf(el.toString().strip());
-                };
-                case Wire.BIGINT -> switch (el) {
-                    case Long l -> l;
-                    case Integer i -> i.longValue();
-                    case Short s -> s.longValue();
-                    case Byte b -> b.longValue();
-                    case Number n -> Long.valueOf(numberOf(n).longValueExact());
-                    default -> Long.valueOf(el.toString().strip());
-                };
-                case Wire.REAL -> switch (el) {
-                    case Float f -> f;
-                    case Number n -> n.floatValue();
-                    default -> Float.valueOf(el.toString().strip());
-                };
-                case Wire.DOUBLE -> switch (el) {
-                    case Double d -> d;
-                    case Number n -> n.doubleValue();
-                    default -> Double.valueOf(el.toString().strip());
-                };
-                case Wire.NUMERIC -> switch (el) {
-                    case BigDecimal d -> d;
-                    case BigInteger i -> new BigDecimal(i);
-                    case Number n -> numberOf(n);
-                    default -> new BigDecimal(el.toString().strip());
-                };
+                case Wire.BOOLEAN -> {
+                    if (el instanceof Boolean b) {
+                        yield b;
+                    }
+                    if (el instanceof Number n) {
+                        yield n.doubleValue() != 0;
+                    }
+                    yield parseBool(el.toString());
+                }
+                case Wire.SMALLINT -> {
+                    if (el instanceof Short s) {
+                        yield s;
+                    }
+                    if (el instanceof Byte b) {
+                        yield (short) b;
+                    }
+                    if (el instanceof Number n) {
+                        yield Short.valueOf(numberOf(n).shortValueExact());
+                    }
+                    yield Short.valueOf(el.toString().strip());
+                }
+                case Wire.INTEGER -> {
+                    if (el instanceof Integer i) {
+                        yield i;
+                    }
+                    if (el instanceof Short s) {
+                        yield s.intValue();
+                    }
+                    if (el instanceof Byte b) {
+                        yield b.intValue();
+                    }
+                    if (el instanceof Number n) {
+                        yield Integer.valueOf(numberOf(n).intValueExact());
+                    }
+                    yield Integer.valueOf(el.toString().strip());
+                }
+                case Wire.BIGINT -> {
+                    if (el instanceof Long l) {
+                        yield l;
+                    }
+                    if (el instanceof Integer i) {
+                        yield i.longValue();
+                    }
+                    if (el instanceof Short s) {
+                        yield s.longValue();
+                    }
+                    if (el instanceof Byte b) {
+                        yield b.longValue();
+                    }
+                    if (el instanceof Number n) {
+                        yield Long.valueOf(numberOf(n).longValueExact());
+                    }
+                    yield Long.valueOf(el.toString().strip());
+                }
+                case Wire.REAL -> {
+                    if (el instanceof Float f) {
+                        yield f;
+                    }
+                    if (el instanceof Number n) {
+                        yield n.floatValue();
+                    }
+                    yield Float.valueOf(el.toString().strip());
+                }
+                case Wire.DOUBLE -> {
+                    if (el instanceof Double d) {
+                        yield d;
+                    }
+                    if (el instanceof Number n) {
+                        yield n.doubleValue();
+                    }
+                    yield Double.valueOf(el.toString().strip());
+                }
+                case Wire.NUMERIC -> {
+                    if (el instanceof BigDecimal d) {
+                        yield d;
+                    }
+                    if (el instanceof BigInteger i) {
+                        yield new BigDecimal(i);
+                    }
+                    if (el instanceof Number n) {
+                        yield numberOf(n);
+                    }
+                    yield new BigDecimal(el.toString().strip());
+                }
                 case Wire.TEXT, Wire.VARCHAR, Wire.CHAR, Wire.JSON, Wire.JSONB, Wire.JSONPATH, Wire.TSVECTOR, Wire.TSQUERY,
                         Wire.VECTOR, Wire.HALFVEC, Wire.SPARSEVEC, Wire.BIT, Wire.VARBIT ->
                         el instanceof float[] f && (kind == Wire.VECTOR || kind == Wire.HALFVEC)
-                                ? Wire.vectorText(f) : el.toString();
+                                ? Wire.vectorText(f) : Floats.text(el);
                 case Wire.BYTEA -> {
                     if (el instanceof byte[] b) yield b.clone();
                     throw new SQLDataException("cannot convert " + el.getClass().getName() + " to bytea", "22023");
                 }
-                case Wire.UUID_TYPE -> switch (el) {
-                    case UUID u -> u;
-                    case String s -> UUID.fromString(s.strip());
-                    default -> throw new SQLDataException("cannot convert " + el.getClass().getName() + " to uuid", "22023");
-                };
-                case Wire.DATE -> switch (el) {
-                    case LocalDate d -> d;
-                    case Date d -> d.toLocalDate();
-                    case LocalDateTime t -> t.toLocalDate();
-                    case String s -> LocalDate.parse(s.strip());
-                    default -> throw new SQLDataException("cannot convert " + el.getClass().getName() + " to date", "22023");
-                };
-                case Wire.TIME -> switch (el) {
-                    case LocalTime t -> t;
-                    case Time t -> Instant.ofEpochMilli(t.getTime()).atZone(ZoneId.systemDefault()).toLocalTime();
-                    case String s -> LocalTime.parse(s.strip());
-                    default -> throw new SQLDataException("cannot convert " + el.getClass().getName() + " to time", "22023");
-                };
-                case Wire.TIMESTAMP -> switch (el) {
-                    case LocalDateTime t -> t;
-                    case Timestamp t -> t.toLocalDateTime();
-                    case LocalDate d -> d.atStartOfDay();
-                    case String s -> LocalDateTime.parse(s.strip().replace(' ', 'T'));
-                    default -> throw new SQLDataException("cannot convert " + el.getClass().getName() + " to timestamp", "22023");
-                };
-                case Wire.TIMESTAMPTZ -> switch (el) {
-                    case OffsetDateTime t -> t.withOffsetSameInstant(ZoneOffset.UTC);
-                    case Instant t -> t.atOffset(ZoneOffset.UTC);
-                    case ZonedDateTime t -> t.withZoneSameInstant(ZoneOffset.UTC).toOffsetDateTime();
-                    case Timestamp t -> t.toInstant().atOffset(ZoneOffset.UTC);
-                    case Date _, Time _ -> throw new SQLDataException("cannot convert " + el.getClass().getName() + " to timestamptz", "22023");
-                    case java.util.Date d -> d.toInstant().atOffset(ZoneOffset.UTC);
-                    case LocalDateTime t -> t.atOffset(ZoneOffset.UTC);
-                    case String s -> parseOffsetDateTime(s);
-                    default -> throw new SQLDataException("cannot convert " + el.getClass().getName() + " to timestamptz", "22023");
-                };
-                case Wire.INTERVAL -> switch (el) {
-                    case Wire.Interval iv -> iv;
-                    case java.time.Duration d -> Wire.Interval.ofDuration(d);
-                    case java.time.Period p -> Wire.Interval.ofPeriod(p);
-                    default -> throw new SQLDataException("cannot convert " + el.getClass().getName() + " to interval", "22023");
-                };
+                case Wire.UUID_TYPE -> {
+                    if (el instanceof UUID u) {
+                        yield u;
+                    }
+                    if (el instanceof String s) {
+                        yield UUID.fromString(s.strip());
+                    }
+                    throw new SQLDataException("cannot convert " + el.getClass().getName() + " to uuid", "22023");
+                }
+                case Wire.DATE -> {
+                    if (el instanceof LocalDate d) {
+                        yield d;
+                    }
+                    if (el instanceof Date d) {
+                        yield d.toLocalDate();
+                    }
+                    if (el instanceof LocalDateTime t) {
+                        yield t.toLocalDate();
+                    }
+                    if (el instanceof String s) {
+                        yield LocalDate.parse(s.strip());
+                    }
+                    throw new SQLDataException("cannot convert " + el.getClass().getName() + " to date", "22023");
+                }
+                case Wire.TIME -> {
+                    if (el instanceof LocalTime t) {
+                        yield t;
+                    }
+                    if (el instanceof Time t) {
+                        yield Instant.ofEpochMilli(t.getTime()).atZone(ZoneId.systemDefault()).toLocalTime();
+                    }
+                    if (el instanceof String s) {
+                        yield LocalTime.parse(s.strip());
+                    }
+                    throw new SQLDataException("cannot convert " + el.getClass().getName() + " to time", "22023");
+                }
+                case Wire.TIMESTAMP -> {
+                    if (el instanceof LocalDateTime t) {
+                        yield t;
+                    }
+                    if (el instanceof Timestamp t) {
+                        yield t.toLocalDateTime();
+                    }
+                    if (el instanceof LocalDate d) {
+                        yield d.atStartOfDay();
+                    }
+                    if (el instanceof String s) {
+                        yield LocalDateTime.parse(s.strip().replace(' ', 'T'));
+                    }
+                    throw new SQLDataException("cannot convert " + el.getClass().getName() + " to timestamp", "22023");
+                }
+                case Wire.TIMESTAMPTZ -> {
+                    if (el instanceof OffsetDateTime t) {
+                        yield t.withOffsetSameInstant(ZoneOffset.UTC);
+                    }
+                    if (el instanceof Instant t) {
+                        yield t.atOffset(ZoneOffset.UTC);
+                    }
+                    if (el instanceof ZonedDateTime t) {
+                        yield t.withZoneSameInstant(ZoneOffset.UTC).toOffsetDateTime();
+                    }
+                    if (el instanceof Timestamp t) {
+                        yield t.toInstant().atOffset(ZoneOffset.UTC);
+                    }
+                    if (el instanceof Date || el instanceof Time) {
+                        throw new SQLDataException("cannot convert " + el.getClass().getName() + " to timestamptz", "22023");
+                    }
+                    if (el instanceof java.util.Date d) {
+                        yield d.toInstant().atOffset(ZoneOffset.UTC);
+                    }
+                    if (el instanceof LocalDateTime t) {
+                        yield t.atOffset(ZoneOffset.UTC);
+                    }
+                    if (el instanceof String s) {
+                        yield parseOffsetDateTime(s);
+                    }
+                    throw new SQLDataException("cannot convert " + el.getClass().getName() + " to timestamptz", "22023");
+                }
+                case Wire.INTERVAL -> {
+                    if (el instanceof Wire.Interval iv) {
+                        yield iv;
+                    }
+                    if (el instanceof java.time.Duration d) {
+                        yield Wire.Interval.ofDuration(d);
+                    }
+                    if (el instanceof java.time.Period p) {
+                        yield Wire.Interval.ofPeriod(p);
+                    }
+                    throw new SQLDataException("cannot convert " + el.getClass().getName() + " to interval", "22023");
+                }
                 default -> throw new SQLDataException("unsupported array element kind " + kind, "22023");
             };
         } catch (ArithmeticException | IllegalArgumentException | java.time.format.DateTimeParseException e) {
@@ -331,13 +421,19 @@ final class JadeiteArray implements Array {
     }
 
     private static BigDecimal numberOf(Number n) {
-        return switch (n) {
-            case BigDecimal d -> d;
-            case BigInteger i -> new BigDecimal(i);
-            case Double d -> new BigDecimal(Double.toString(d));
-            case Float f -> new BigDecimal(Float.toString(f));
-            default -> BigDecimal.valueOf(n.longValue());
-        };
+        if (n instanceof BigDecimal d) {
+            return d;
+        }
+        if (n instanceof BigInteger i) {
+            return new BigDecimal(i);
+        }
+        if (n instanceof Double d) {
+            return new BigDecimal(Floats.text(d));
+        }
+        if (n instanceof Float f) {
+            return new BigDecimal(Floats.text(f));
+        }
+        return BigDecimal.valueOf(n.longValue());
     }
 
     /** Zapisuje wartość tablicową w protokole 11 (Java → Rust). */
@@ -511,16 +607,28 @@ final class JadeiteArray implements Array {
 
     /** Wartość elementu jak {@code getObject} w pgjdbc (z tym że {@code smallint[]} oddaje {@code Short}). */
     private static Object jdbcValue(Object v) {
-        return switch (v) {
-            case null -> null;
-            case byte[] b -> b.clone();
-            case LocalDate d -> Date.valueOf(d);
-            case LocalTime t -> new Time(t.atDate(LocalDate.EPOCH).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
-            case LocalDateTime t -> Timestamp.valueOf(t);
-            case OffsetDateTime t -> Timestamp.from(t.toInstant());
-            case Wire.Interval iv -> iv.text();
-            default -> v;
-        };
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof byte[] b) {
+            return b.clone();
+        }
+        if (v instanceof LocalDate d) {
+            return Date.valueOf(d);
+        }
+        if (v instanceof LocalTime t) {
+            return new Time(t.atDate(LocalDate.EPOCH).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
+        }
+        if (v instanceof LocalDateTime t) {
+            return Timestamp.valueOf(t);
+        }
+        if (v instanceof OffsetDateTime t) {
+            return Timestamp.from(t.toInstant());
+        }
+        if (v instanceof Wire.Interval iv) {
+            return iv.text();
+        }
+        return v;
     }
 
     // ---- konwersja na tablicę Javy (getArray / getObject(i, T[].class)) ----
@@ -636,7 +744,7 @@ final class JadeiteArray implements Array {
         }
         if (leaf == double.class || leaf == Double.class) {
             if (v instanceof Double d) return d;
-            if (v instanceof Float f) return Float.isFinite(f) ? Double.parseDouble(Float.toString(f)) : f.doubleValue();
+            if (v instanceof Float f) return Float.isFinite(f) ? Double.parseDouble(Floats.text(f)) : f.doubleValue();
             if (v instanceof Number n) return n.doubleValue();
             if (v instanceof String s) {
                 try {

@@ -1,6 +1,10 @@
 # Projekt: starsze wersje Javy, Hibernate, Spring Boota i Flyway
 
-Stan: **do decyzji właściciela** (18 grudnia 2026). W kodzie nic jeszcze nie zmieniono.
+Stan (18 grudnia 2026): właściciel wybrał B, a potem C. **B jest zrobione** (krok 19h, 0.7.0), C to następny krok, D bez decyzji. Niżej opis sprzed prac; wyniki B:
+
+- JNI dokłada około 0,07 µs na wywołanie, więc odczyt po kluczu trwa 1,03 µs zamiast 0,89 µs (+15%). Duże wyniki są tak samo szybkie. FFM bez zmian.
+- Błędów składni było 7, ale kompilator pokazuje przy nich tylko pierwszy `switch` w pliku: do przepisania było 38.
+- Testy na Javie 17 znalazły różnicę, której kompilacja nie pokazuje: `Double.toString` przed Javą 19 dodaje czasem zbędne cyfry (klasa `Floats`).
 
 ## Dziś
 

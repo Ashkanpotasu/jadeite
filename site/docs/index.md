@@ -39,7 +39,7 @@ spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 
     ---
 
-    A JDBC driver for Java 22+ (Foreign Function & Memory API, no JNI) with a Hibernate dialect and Flyway and
+    A JDBC driver for Java 17+ (0.7.0; earlier versions need Java 22) with a Hibernate dialect and Flyway and
     Liquibase plugins in the same JAR. One JAR runs on Linux, macOS and Windows, x64 and arm64. Run embedded, or
     connect to a server started from the same JAR (0.4.0).
 

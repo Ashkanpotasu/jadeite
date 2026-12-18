@@ -225,43 +225,70 @@ final class Wire {
 
         /** Wartość parametru z obiektu Javy (typ SQL wynika z klasy, jak w sterowniku PostgreSQL). */
         Writer value(Object o) throws SQLException {
-            switch (o) {
-                case null -> u8(0);
-                case Boolean b -> u8(1).u8(b ? 1 : 0);
-                case Byte b -> u8(2).u16(b);
-                case Short s -> u8(2).u16(s);
-                case Integer i -> u8(3).u32(i);
-                case Long l -> u8(4).u64(l);
-                case Float f -> u8(16).u32(Float.floatToRawIntBits(f)); // real, jak setFloat w sterowniku PostgreSQL
-                case Double d -> u8(5).u64(Double.doubleToRawLongBits(d));
-                case BigDecimal d -> u8(8).str(d.toPlainString());
-                case BigInteger i -> u8(8).str(i.toString());
-                case String s -> u8(6).str(s);
-                case Character c -> u8(6).str(c.toString());
-                case byte[] b -> u8(7).bytes(b);
-                case float[] f -> u8(21).str(vectorText(f)); // vector, jak PGvector z pgvector-java
-                case UUID u -> u8(13).u64(Long.reverseBytes(u.getMostSignificantBits())).u64(Long.reverseBytes(u.getLeastSignificantBits()));
-                case LocalDate d -> u8(9).u32(epochDay(d));
-                case java.sql.Date d -> u8(9).u32(epochDay(d.toLocalDate()));
-                case LocalTime t -> u8(10).u64(t.toNanoOfDay() / 1000);
-                case java.sql.Time t -> u8(10).u64(t.toLocalTime().toNanoOfDay() / 1000);
-                case LocalDateTime t -> u8(11).u64(micros(t.toInstant(ZoneOffset.UTC)));
-                case java.sql.Timestamp t -> u8(11).u64(micros(t.toLocalDateTime().toInstant(ZoneOffset.UTC)));
-                case Instant t -> u8(12).u64(micros(t)).u32(0); // przesunięcie strefy liczy się tylko w wynikach
-                case OffsetDateTime t -> u8(12).u64(micros(t.toInstant())).u32(0);
-                case ZonedDateTime t -> u8(12).u64(micros(t.toInstant())).u32(0);
-                case java.util.Date d -> u8(12).u64(micros(d.toInstant())).u32(0);
-                // Duration jak w Hibernate dla PostgreSQL: same sekundy, bez zamiany na dni ('36:00:00', nie '1 day 12:00:00')
-                case Duration d -> u8(18).u32(0).u32(0).u64(durationMicros(d));
-                case Period p -> u8(18).u32(periodMonths(p)).u32(p.getDays()).u64(0);
-                case JadeiteArray a -> a.writeTo(this);
-                case OffsetTime _ -> throw new SQLFeatureNotSupportedException("time with time zone is not supported", "0A000");
-                default -> {
-                    if (o.getClass().isArray()) {
-                        JadeiteArray.fromJavaArray(o, false).writeTo(this);
-                    } else {
-                        throw new SQLDataException("cannot convert " + o.getClass().getName() + " to a SQL value", "22023");
-                    }
+            if (o == null) {
+                u8(0);
+            } else if (o instanceof Boolean b) {
+                u8(1).u8(b ? 1 : 0);
+            } else if (o instanceof Byte b) {
+                u8(2).u16(b);
+            } else if (o instanceof Short s) {
+                u8(2).u16(s);
+            } else if (o instanceof Integer i) {
+                u8(3).u32(i);
+            } else if (o instanceof Long l) {
+                u8(4).u64(l);
+            } else if (o instanceof Float f) { // real, jak setFloat w sterowniku PostgreSQL
+                u8(16).u32(Float.floatToRawIntBits(f));
+            } else if (o instanceof Double d) {
+                u8(5).u64(Double.doubleToRawLongBits(d));
+            } else if (o instanceof BigDecimal d) {
+                u8(8).str(d.toPlainString());
+            } else if (o instanceof BigInteger i) {
+                u8(8).str(i.toString());
+            } else if (o instanceof String s) {
+                u8(6).str(s);
+            } else if (o instanceof Character c) {
+                u8(6).str(c.toString());
+            } else if (o instanceof byte[] b) {
+                u8(7).bytes(b);
+            } else if (o instanceof float[] f) { // vector, jak PGvector z pgvector-java
+                u8(21).str(vectorText(f));
+            } else if (o instanceof UUID u) {
+                u8(13).u64(Long.reverseBytes(u.getMostSignificantBits())).u64(Long.reverseBytes(u.getLeastSignificantBits()));
+            } else if (o instanceof LocalDate d) {
+                u8(9).u32(epochDay(d));
+            } else if (o instanceof java.sql.Date d) {
+                u8(9).u32(epochDay(d.toLocalDate()));
+            } else if (o instanceof LocalTime t) {
+                u8(10).u64(t.toNanoOfDay() / 1000);
+            } else if (o instanceof java.sql.Time t) {
+                u8(10).u64(t.toLocalTime().toNanoOfDay() / 1000);
+            } else if (o instanceof LocalDateTime t) {
+                u8(11).u64(micros(t.toInstant(ZoneOffset.UTC)));
+            } else if (o instanceof java.sql.Timestamp t) {
+                u8(11).u64(micros(t.toLocalDateTime().toInstant(ZoneOffset.UTC)));
+            } else if (o instanceof Instant t) { // przesunięcie strefy liczy się tylko w wynikach
+                u8(12).u64(micros(t)).u32(0);
+            } else if (o instanceof OffsetDateTime t) {
+                u8(12).u64(micros(t.toInstant())).u32(0);
+            } else if (o instanceof ZonedDateTime t) {
+                u8(12).u64(micros(t.toInstant())).u32(0);
+            } else if (o instanceof java.util.Date d) {
+                u8(12).u64(micros(d.toInstant())).u32(0);
+            } else if (o instanceof Duration d) {
+                // jak w Hibernate dla PostgreSQL: same sekundy, bez zamiany na dni ('36:00:00', nie '1 day 12:00:00')
+                u8(18).u32(0).u32(0).u64(durationMicros(d));
+            } else if (o instanceof Period p) {
+                u8(18).u32(periodMonths(p)).u32(p.getDays()).u64(0);
+            } else if (o instanceof JadeiteArray a) {
+                a.writeTo(this);
+            } else if (o instanceof OffsetTime) {
+                throw new SQLFeatureNotSupportedException("time with time zone is not supported", "0A000");
+            } else {
+                if (o.getClass().isArray()) {
+                    JadeiteArray.fromJavaArray(o, false).writeTo(this);
+                } else {
+                    throw new SQLDataException("cannot convert " + o.getClass().getName() + " to a SQL value", "22023");
                 }
             }
             return this;
@@ -545,25 +572,43 @@ final class Wire {
     }
 
     static String text(Object v) {
-        return switch (v) {
-            case null -> null;
-            case String s -> s;
-            case Boolean b -> b ? "t" : "f"; // jak sterownik PostgreSQL (tekst z serwera)
-            case Double d -> doubleText(d);
-            case Float f -> floatText(f);
-            case BigDecimal d -> d.toPlainString();
-            case byte[] b -> "\\x" + HexFormat.of().formatHex(b);
-            case LocalDate d -> dateText(d);
-            case LocalTime t -> timeText(t);
-            case LocalDateTime t -> dateText(t.toLocalDate()) + " " + timeText(t.toLocalTime());
-            case OffsetDateTime t -> {
-                // na zachód od UTC początek 1 roku wypada jeszcze przed naszą erą
-                boolean bc = t.getYear() <= 0;
-                LocalDate d = bc ? t.toLocalDate().withYear(1 - t.getYear()) : t.toLocalDate();
-                yield dateText(d) + " " + timeText(t.toLocalTime()) + offsetText(t.getOffset()) + (bc ? " BC" : "");
-            }
-            default -> v.toString();
-        };
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof String s) {
+            return s;
+        }
+        if (v instanceof Boolean b) { // jak sterownik PostgreSQL (tekst z serwera)
+            return b ? "t" : "f";
+        }
+        if (v instanceof Double d) {
+            return doubleText(d);
+        }
+        if (v instanceof Float f) {
+            return floatText(f);
+        }
+        if (v instanceof BigDecimal d) {
+            return d.toPlainString();
+        }
+        if (v instanceof byte[] b) {
+            return "\\x" + HexFormat.of().formatHex(b);
+        }
+        if (v instanceof LocalDate d) {
+            return dateText(d);
+        }
+        if (v instanceof LocalTime t) {
+            return timeText(t);
+        }
+        if (v instanceof LocalDateTime t) {
+            return dateText(t.toLocalDate()) + " " + timeText(t.toLocalTime());
+        }
+        if (v instanceof OffsetDateTime t) {
+            // na zachód od UTC początek 1 roku wypada jeszcze przed naszą erą
+            boolean bc = t.getYear() <= 0;
+            LocalDate d = bc ? t.toLocalDate().withYear(1 - t.getYear()) : t.toLocalDate();
+            return dateText(d) + " " + timeText(t.toLocalTime()) + offsetText(t.getOffset()) + (bc ? " BC" : "");
+        }
+        return v.toString();
     }
 
     /** {@code +02}, a z minutami lub sekundami {@code +05:30} – jak {@code timestamptz} w PostgreSQL. */
@@ -596,15 +641,15 @@ final class Wire {
 
     /** Najkrótszy zapis, który wraca do tej samej liczby; wykładnik poza -4..14 (jak {@code float8out}). */
     static String doubleText(double d) {
-        return floatingText(d, Double.toString(Math.abs(d)), 15, s -> Double.parseDouble(s) == Math.abs(d));
+        return floatingText(d, Floats.text(Math.abs(d)), 15, s -> Double.parseDouble(s) == Math.abs(d));
     }
 
     /** To samo dla {@code real}: cyfry najkrótsze dla {@code float}, wykładnik poza -4..5 (jak {@code float4out}). */
     static String floatText(float f) {
-        return floatingText(f, Float.toString(Math.abs(f)), 6, s -> Float.parseFloat(s) == Math.abs(f));
+        return floatingText(f, Floats.text(Math.abs(f)), 6, s -> Float.parseFloat(s) == Math.abs(f));
     }
 
-    /** {@code shortest} – najkrótsze cyfry z {@code Double/Float.toString}, {@code backToSame} – czy tekst wraca do liczby. */
+    /** {@code shortest} – najkrótsze cyfry z {@link Floats}, {@code backToSame} – czy tekst wraca do liczby. */
     private static String floatingText(double d, String shortest, int maxExp, java.util.function.Predicate<String> backToSame) {
         if (Double.isNaN(d)) {
             return "NaN";
@@ -615,10 +660,10 @@ final class Wire {
         if (d == 0) {
             return 1 / d < 0 ? "-0" : "0";
         }
-        // toString daje najkrótsze cyfry (od Javy 19); przerabiamy je na układ PostgreSQL
+        // Floats daje najkrótsze cyfry; przerabiamy je na układ PostgreSQL
         BigDecimal exact = new BigDecimal(shortest).stripTrailingZeros();
         if (exact.precision() == 2) {
-            // toString daje co najmniej 2 cyfry (4.9E-324), a czasem wystarcza jedna (5e-324)
+            // daje co najmniej 2 cyfry (4.9E-324), a czasem wystarcza jedna (5e-324)
             BigDecimal one = exact.round(new java.math.MathContext(1, java.math.RoundingMode.HALF_EVEN));
             if (backToSame.test(one.toString())) {
                 exact = one.stripTrailingZeros();

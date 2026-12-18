@@ -772,3 +772,17 @@ przelewy między kontami bez zgubionych zmian) i `DriverTest.selectForUpdateLock
 
 Testy: awaria przy każdym zapisie z `synchronous_commit` zmienianym między transakcjami (mutacje bez fsync wykrywane), commity z czterech wątków na przemian z czekaniem i bez,
 krotki w `differential.rs` (4000 rund), `DriverTest.prepareCallRunsPlainSql`, sondy `data/postgres/row_subquery.sql`.
+
+## 19h: Java 17 i 21 (18 grudnia 2026)
+
+Właściciel wybrał wariant B z [`older-java.md`](older-java.md). Sterownik jest kompilowany pod Javę 17, a do biblioteki natywnej prowadzą dwie drogi: `FfmCalls` (Java 22+,
+`src/main/java22` → `META-INF/versions/22` w JAR-ze) i `JniCalls` (Java 17–21, `ffi/src/jni.rs`). Obie wołają jedną funkcję `jd_call` z numerem właściwej funkcji (protokół 19), więc
+lista funkcji jest tylko w `Native.java` i w `jd_call`. Warstwa JNI jest napisana bez dodatkowej biblioteki: potrzebuje trzech funkcji z tablicy JVM.
+
+- `switch` po typie (Java 21) zamienione na `if (x instanceof T t)` z tą samą kolejnością gałęzi.
+- `Double.toString` i `Float.toString` przed Javą 19 nie zawsze dają najkrótsze cyfry (`7.942000000000001E21`), co zmieniałoby `getString` i `getBigDecimal`. Stąd `Floats`, sprawdzane w
+  teście wobec nowej Javy na ponad milionie liczb.
+- CI: buduje JDK 25, testy działają na Javie z macierzy (`-Djvm`): 17 na Linuksie, macOS, Windowsie i Alpine, 21 i 22 na Linuksie, Spring Boot 3.5 także na 17. Osobny krok
+  sprawdza, że gotowy JAR wybiera właściwą drogę.
+
+Pomiary: [`benchmarks.md`](benchmarks.md), „19h”.

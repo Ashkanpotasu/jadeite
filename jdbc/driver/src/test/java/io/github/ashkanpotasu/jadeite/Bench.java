@@ -13,8 +13,8 @@ import java.util.stream.Stream;
 
 /**
  * Pomiar sterownika (nie test): {@code mvn -q test-compile} i potem
- * {@code java --enable-native-access=ALL-UNNAMED -cp target/classes:target/test-classes io.github.ashkanpotasu.jadeite.Bench}.
- * Te same operacje co „SQL ...” w {@code core/examples/bench.rs} – różnica to koszt warstwy JDBC + FFM.
+ * {@code java --enable-native-access=ALL-UNNAMED -cp target/classes:target/classes/META-INF/versions/22:target/test-classes io.github.ashkanpotasu.jadeite.Bench}.
+ * Te same operacje co „SQL ...” w {@code core/examples/bench.rs} – różnica to koszt warstwy JDBC i drogi do biblioteki.
  */
 public final class Bench {
     private static final int N = 1_000_000;

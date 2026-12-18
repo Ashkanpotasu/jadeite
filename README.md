@@ -3,7 +3,7 @@
 Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
 z dostępem z Javy (JDBC). Stan: **wersja 0.5.0 w Maven Central** (`io.github.ashkanpotasu:jadeite`), 0.6.0 gotowa, ale jej publikacja
 opóźnia się przez miesięczny limit rozmiaru w Maven Central (najpóźniej styczeń 2027); fazy 1–9 gotowe – tabele, indeksy, klucze obce, tablice i SQL
-w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; sterownik JDBC dla Javy 22+ z obsługą
+w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; sterownik JDBC dla Javy 22+ (od 0.7.0: 17+) z obsługą
 Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika);
 tryb serwerowy jak w H2 (`JadeiteServer`, URL `jdbc:jadeite:tcp://...`).
 
@@ -21,7 +21,7 @@ cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę n
 |---|---|
 | `core/` | silnik bazy w Ruście (crate `jadeite`) |
 | `ffi/` | biblioteka natywna z API w C dla sterownika (crate `jadeite-ffi`, plik `libjadeite_native`) |
-| `jdbc/driver/` | sterownik JDBC w Javie (Maven, Foreign Function & Memory API – bez JNI) z dialektem Hibernate i wtyczkami Flyway i Liquibase |
+| `jdbc/driver/` | sterownik JDBC w Javie (Maven; Java 22+ przez Foreign Function & Memory API, Java 17–21 przez JNI) z dialektem Hibernate i wtyczkami Flyway i Liquibase |
 | `site/` | strona projektu (MkDocs Material, po angielsku) publikowana na GitHub Pages; historia zmian to `CHANGELOG.md` |
 | `jdbc/spring-test/` | test akceptacyjny: aplikacja Spring Boot + Hibernate + Flyway (oraz ta sama na Liquibase) na Jadeite (nie jest publikowany) |
 
@@ -36,7 +36,7 @@ cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę n
 ```
 
 ```java
-// Java 22+; JVM z flagą --enable-native-access=ALL-UNNAMED (bez niej tylko ostrzeżenie)
+// Java 22+ (od 0.7.0: 17+); JVM z flagą --enable-native-access=ALL-UNNAMED (bez niej tylko ostrzeżenie)
 try (Connection c = DriverManager.getConnection("jdbc:jadeite:./data/app.jdt;sync=normal")) {
     c.createStatement().execute("CREATE TABLE users (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT)");
     try (PreparedStatement p = c.prepareStatement("INSERT INTO users (name) VALUES (?)", Statement.RETURN_GENERATED_KEYS)) {
@@ -392,7 +392,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
 7. ✅ Szyfrowanie, kompresja dużych wartości
 8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅, indeksy na wyrażeniach i częściowe ✅), wyszukiwanie pełnotekstowe (typy, funkcje, ranking ✅; indeks GIN ✅), wektorowe (typy, operatory, funkcje ✅; sesja i `SET` ✅; indeks HNSW ✅), PITR ✅
-9. Sterownik JDBC (Java FFM API; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, Liquibase ✅, `INTERVAL` ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions ✅ – 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0; tryb serwerowy ✅ – 0.4.0)
+9. Sterownik JDBC (Java FFM API, od 0.7.0 także JNI dla Javy 17–21; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, Liquibase ✅, `INTERVAL` ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions ✅ – 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0; tryb serwerowy ✅ – 0.4.0)
 
 ## Licencja
 

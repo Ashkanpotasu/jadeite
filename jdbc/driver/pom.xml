@@ -94,6 +94,36 @@
         </resources>
         <plugins>
             <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>java22</id>
+                        <phase>compile</phase>
+                        <goals>
+                            <goal>compile</goal>
+                        </goals>
+                        <configuration>
+                            <release>22</release>
+                            <compileSourceRoots>
+                                <compileSourceRoot>${project.basedir}/src/main/java22</compileSourceRoot>
+                            </compileSourceRoots>
+                            <multiReleaseOutput>true</multiReleaseOutput>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <!-- testy czytają klasy z katalogu, a `META-INF/versions` działa tylko w JAR-ze -->
+                    <additionalClasspathElements>
+                        <additionalClasspathElement>${project.build.outputDirectory}/META-INF/versions/22</additionalClasspathElement>
+                    </additionalClasspathElements>
+                </configuration>
+            </plugin>
+            <plugin>
                 <groupId>org.codehaus.mojo</groupId>
                 <artifactId>exec-maven-plugin</artifactId>
                 <executions>
@@ -148,6 +178,8 @@
                 <configuration>
                     <archive>
                         <manifestEntries>
+                            <!-- Java 22+ bierze `FfmCalls` z META-INF/versions/22, starsza woła bibliotekę przez JNI -->
+                            <Multi-Release>true</Multi-Release>
                             <!-- wystarcza dla `java -jar`; poza tym trzeba flagi JVM enable-native-access=ALL-UNNAMED -->
                             <Enable-Native-Access>ALL-UNNAMED</Enable-Native-Access>
                             <Automatic-Module-Name>io.github.ashkanpotasu.jadeite</Automatic-Module-Name>
@@ -158,7 +190,7 @@
         </plugins>
     </build>
 
-    <!-- Nazwa platformy jak w `Native.platform()`; biblioteka z `cargo build` dla bieżącego systemu. -->
+    <!-- Nazwa platformy jak w `NativeLibrary.platform()`; biblioteka z `cargo build` dla bieżącego systemu. -->
     <profiles>
         <profile>
             <id>macos-aarch64</id>

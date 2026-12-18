@@ -36,7 +36,7 @@ their documentation for details.
 | | Jadeite | H2 | SQLite |
 |---|---|---|---|
 | Written in | Rust | Java | C |
-| Access from Java | JDBC over the FFM API (Java 22+) | JDBC (pure Java) | JDBC through `sqlite-jdbc` (JNI) |
+| Access from Java | JDBC over the FFM API (Java 22+) or JNI (Java 17–21, 0.7.0) | JDBC (pure Java) | JDBC through `sqlite-jdbc` (JNI) |
 | SQL dialect | PostgreSQL | Own dialect plus compatibility modes | Own dialect, flexible typing |
 | Hibernate / Flyway / Liquibase | Built into the driver JAR | Supported by each project | Community Hibernate dialect; Flyway and Liquibase supported |
 | Concurrency | MVCC, one writer, many readers | MVCC, concurrent writers | WAL mode: one writer, many readers |
@@ -110,5 +110,5 @@ This is one machine and one synthetic workload, written by the author of Jadeite
   write-heavy workloads from many threads queue up.
 - **You need PostgreSQL wire-protocol tools.** Jadeite's server speaks its own protocol: psql and pgAdmin do not
   connect. JDBC tools such as DBeaver work with the driver JAR.
-- **You run Java older than 22.** The driver uses the Foreign Function & Memory API.
+- **You run Java older than 17** (before 0.7.0: older than 22).
 - **You need features from the [limitations](limitations.md) list**, such as stored procedures or triggers.

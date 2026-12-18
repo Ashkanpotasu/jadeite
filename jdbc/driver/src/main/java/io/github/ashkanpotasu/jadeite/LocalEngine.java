@@ -3,7 +3,7 @@ package io.github.ashkanpotasu.jadeite;
 import java.sql.SQLException;
 import java.util.List;
 
-/** Silnik lokalny: wywołania FFM biblioteki natywnej ({@link Native}) – tryb wbudowany. */
+/** Silnik lokalny: wywołania biblioteki natywnej ({@link Native}) – tryb wbudowany. */
 final class LocalEngine implements Engine {
     static final LocalEngine INSTANCE = new LocalEngine();
 
