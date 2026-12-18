@@ -40,7 +40,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **`SET synchronous_commit`**: with `off`, commits of the session (or, with `SET LOCAL`, of one transaction) do not wait for the disk. After a
   power failure the latest of them may be missing, but the database is never corrupt. A later commit that waits also makes the earlier ones
   durable. `on`, `local`, `remote_write` and `remote_apply` all wait, even in a database opened with `sync=normal`. The default follows `sync`.
-- **A row compared with a subquery**: `(a, b) = (SELECT x, y ...)`, also with `<>`, `<`, `<=`, `>` and `>=`. No row gives NULL, and more than one
+- **A row compared with a subquery**: `(a, b) = (SELECT x, y ...)`, also with `<>`, `<`, `<=`, `>`, `>=` and `BETWEEN`. No row gives NULL, and more than one
   row gives `21000`.
 - JDBC: `Connection.prepareCall` runs plain SQL like `prepareStatement`. `{call ...}`, output parameters and named parameters remain
   unsupported (`0A000`).

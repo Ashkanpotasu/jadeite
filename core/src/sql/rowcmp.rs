@@ -32,11 +32,7 @@ impl Binder<'_> {
     #[inline(never)]
     pub fn bind_rows(&self, e: &Expr) -> Result<Typed> {
         let bound = match e {
-            Expr::Binary { op, left, right, pos } if matches!((&**left, &**right), (Expr::Row(..), Expr::Scalar(..))) => {
-                let Expr::Scalar(select, _) = &**right else { return Err(unexpected()) };
-                self.row_subquery(left, *op, false, true, select, *pos)?
-            }
-            Expr::Binary { op, left, right, pos } => compare(*op, self.pairs(op.symbol(), left, right, *pos)?, *pos)?,
+            Expr::Binary { op, left, right, pos } => self.row_compare(*op, left, right, *pos)?,
             Expr::Distinct { left, right, not, pos } => {
                 let parts = self.pairs("=", left, right, *pos)?.into_iter();
                 let parts = parts.map(|(l, r)| Bound::Distinct { left: Box::new(l), right: Box::new(r), not: *not }).collect();
@@ -44,8 +40,8 @@ impl Binder<'_> {
             }
             Expr::In { expr, list, not, pos } => self.row_in(expr, list, *not, *pos)?,
             Expr::Between { expr, low, high, not, pos } => {
-                let low = compare(BinOp::Ge, self.pairs(">=", expr, low, *pos)?, *pos)?;
-                let high = compare(BinOp::Le, self.pairs("<=", expr, high, *pos)?, *pos)?;
+                let low = self.row_compare(BinOp::Ge, expr, low, *pos)?;
+                let high = self.row_compare(BinOp::Le, expr, high, *pos)?;
                 let between = Bound::And(vec![low, high]);
                 if *not { Bound::Not(Box::new(between)) } else { between }
             }
@@ -60,6 +56,14 @@ impl Binder<'_> {
             _ => return Err(unexpected()),
         };
         Ok((bound, BOOL))
+    }
+
+    /// `krotka op krotka` albo `krotka op (SELECT ...)`.
+    fn row_compare(&self, op: BinOp, left: &Expr, right: &Expr, pos: usize) -> Result<Bound> {
+        match (left, right) {
+            (Expr::Row(..), Expr::Scalar(select, _)) => self.row_subquery(left, op, false, true, select, pos),
+            _ => compare(op, self.pairs(op.symbol(), left, right, pos)?, pos),
+        }
     }
 
     /// Kolumny obu krotek parami. Krotka z czymś, co krotką nie jest → błąd jak w PostgreSQL (typ `record`).

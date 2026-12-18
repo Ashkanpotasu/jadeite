@@ -75,10 +75,10 @@ Co zawiera każda wersja: [CHANGELOG.md](CHANGELOG.md) (także na stronie <https
 
 ### Czeka: 0.6.0
 
-Gotowa 17 grudnia 2026 na gałęzi **`release-0.6`**, niewydana: limit Maven Central to 80 MB miesięcznie, a pięć grudniowych wydań zajęło 77,88 MB
-(jedno ma ok. 17 MB). Limit liczy się od nowa co miesiąc. Wniosek o wyjątek: `central-support@sonatype.com`. Gałąź to ostatni commit 0.6.0 z `main` (`b7e797a`)
+Gotowa 17 grudnia 2026 na gałęzi **`release-0.6`**. Czekała na limit Maven Central; 18 grudnia 2026 Sonatype podniósł go dla `io.github.ashkanpotasu` do **11 wydań, 200 MB
+i 1000 plików miesięcznie** (jedno wydanie ma ok. 17 MB, limit liczy się od nowa co miesiąc), więc **można wydawać**. Zmiana limitu: `central-support@sonatype.com`. Gałąź to ostatni commit 0.6.0 z `main` (`b7e797a`)
 i poprawka podzapytań przeniesiona z 0.7.0; potrzebna, bo `main` ma już nowe funkcje. Wcześniejsze commity (`a497a08`, `b7e797a`) mają znane błędy, **nie** tagować ich.
-Gdy przyjdzie zgoda albo zacznie się styczeń:
+Kroki:
 
 1. Tag na końcu gałęzi, po zielonym CI (na gałęzi uruchamia się je ręcznie: `gh workflow run ci.yml --ref release-0.6`):
    ```sh

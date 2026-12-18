@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19g (drobne braki z próby 19d). **0.6.0 jest gotowa, ale niewydana**: czeka na
-wyjątek od limitu Maven Central albo na styczeń 2027; tag `v0.6.0` trafi na gałąź `release-0.6`, nie na `main` (`RELEASING.md`, „Czeka: 0.6.0”; kopia robocza
+Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19g (drobne braki z próby 19d). **0.6.0 jest gotowa i można ją wydać** (Sonatype
+podniósł limit 18 grudnia 2026: 11 wydań i 200 MB miesięcznie); tag `v0.6.0` trafi na gałąź `release-0.6`, nie na `main` (`RELEASING.md`, „Czeka: 0.6.0”; kopia robocza
 gałęzi: `../jadeite-0.6`). Na `main` trwa
 praca nad 0.7.0 (wersje `0.7.0-SNAPSHOT` w Javie i `0.7.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0. Następny krok: wybiera właściciel („Do zrobienia”).
 
@@ -124,7 +124,7 @@ Pomysły bez kolejności: wobec SQLite najsłabsze są UPDATE, zapis masowy z in
 `substring FOR` (z/bez markerów, zły escape), `regexp_instr` occurrence 2/3, split/count z `g`, replacement `\0`/`\1\2`.
 
 **Do omówienia z właścicielem** (17 grudnia 2026, jego pomysł): obsługa starszych wersji – Javy poniżej 22 (to oznacza JNI zamiast FFM, decyzja trudna
-do wycofania), Hibernate 5, Spring Boot 2 i starszego Flyway, bo mało projektów działa na najnowszych. Bez decyzji nic nie zmieniać.
+do wycofania), Hibernate 5, Spring Boot 2 i starszego Flyway, bo mało projektów działa na najnowszych. Możliwości, koszty i zalecenie (Java 17+, potem Spring Boot 2.7): [`docs/older-java.md`](docs/older-java.md). Bez decyzji nic nie zmieniać.
 
 Na później, bez decyzji: `COLLATE` (porównania bez wielkości liter), proste funkcje i wyzwalacze, dialekt MariaDB. Dialekt dopiero, gdy ten z PostgreSQL będzie dojrzały, format
 stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sprawdzany na prawdziwym MariaDB, nie jak tryby H2. Warstwy „na dialekty” na zapas nie budujemy.
