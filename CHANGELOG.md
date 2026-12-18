@@ -51,6 +51,9 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   unsupported (`0A000`).
 - JDBC: `setObject(i, value, Types.OTHER)` leaves the choice of the SQL type to the statement, like pgjdbc. Libraries such as
   hypersistence-utils write `jsonb` this way; text also works for `uuid`, `interval`, arrays and other types.
+- **`REINDEX`** for an index, a table, the schema or the whole database (`REINDEX INDEX | TABLE | SCHEMA | DATABASE`, also with `CONCURRENTLY`). It
+  rebuilds the indexes from the table rows, which gives indexes from older versions the new short keys, including those of `UNIQUE` constraints.
+- `ALTER TABLE ... ALTER COLUMN` for identity columns: `RESTART [WITH n]`, `SET GENERATED ALWAYS | BY DEFAULT` and `SET INCREMENT BY n`.
 - Regular expressions: the newline modes `p`, `m` and `s`, both as flags of the `regexp_*` functions and inside the pattern (`(?p)`).
 
 ### Changed
@@ -71,7 +74,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **Smaller indexes**: whole numbers, dates and times in a B-tree index take 1 to 9 bytes instead of 9, and an index no longer repeats primary-key columns
   it already contains. An index on `(category_id, id)` with one million rows shrinks from 60 to 22 MiB, and an index on a short text from 52 to 33 MiB.
   Deletes by primary key are about 35% faster, lookups in a text index 10%, and bulk inserts 5%. This needs the new **file format 22**. Databases from older versions open without conversion, and their indexes keep working as they are. New indexes use the
-  short form, and so do all indexes of a table that `ALTER TABLE` rewrites; to shrink an old index, drop it and create it again. The first change written by
+  short form, and so do all indexes of a table that `ALTER TABLE` rewrites; to shrink the old ones, run `REINDEX DATABASE`. The first change written by
   0.7.0 gives the file the new format number, and Jadeite 0.6.0 and earlier can no longer open it.
 - Joins with `ORDER BY ... LIMIT` are planned faster; a short range with a join runs about 10% faster.
 

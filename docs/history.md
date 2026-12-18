@@ -826,3 +826,12 @@ Każda liczba brała 8 bajtów i znacznik, a klucz główny był we wpisie drugi
   samymi danymi i zmianami, losowe indeksy wielokolumnowe w `differential.rs`, więcej rodzajów indeksów w `corruption.rs`.
 
 Pomiary: [`benchmarks.md`](benchmarks.md), „19k”.
+
+## 19l: `REINDEX` i `ALTER COLUMN ... RESTART` (18 grudnia 2026)
+
+- **`REINDEX`** (`INDEX`, `TABLE`, `SCHEMA`, `DATABASE`, `SYSTEM`; opcje `VERBOSE` i `CONCURRENTLY` przyjmowane, bez wpływu): `ddl::reindex` usuwa drzewo i buduje je z wierszy tabeli. Stare indeksy, także
+  z ograniczeń UNIQUE, dostają krótki zapis z formatu 22. Klucz główny to sama tabela, więc nie ma czego przebudowywać. W przeciwieństwie do PostgreSQL działa też w bloku transakcji.
+- **Próba z prawdziwą aplikacją właściciela** (Spring Boot 4.2, Hibernate, Flyway z 53 migracjami pisanymi dla H2, 392 testy), na kopii samego kodu. Z 289 instrukcji migracji brakowało u nas
+  jednej rzeczy: `ALTER COLUMN id RESTART WITH n`, więc doszła razem z `SET GENERATED` i `SET INCREMENT`.
+- Pozostałe zmiany w aplikacji to składnia samego H2, której nie ma też PostgreSQL: `CLOB` → `TEXT`, `BLOB` → `BYTEA`, `CHAR(10)` → `chr(10)`, `locate(a, b)` → `position(a in b)`,
+  w `regexp_replace` `$1` → `\1` i flaga `g`.

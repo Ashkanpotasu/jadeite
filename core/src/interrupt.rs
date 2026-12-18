@@ -198,6 +198,7 @@ mod tests {
             "ALTER TABLE t ALTER COLUMN s TYPE VARCHAR(2000) USING upper(s)",
             "ALTER TABLE c ADD COLUMN extra INT DEFAULT 5",
             "REFRESH MATERIALIZED VIEW m",
+            "REINDEX DATABASE",
             "DROP INDEX t_j",
             "DELETE FROM c",
         ] {
@@ -226,7 +227,7 @@ mod tests {
                 n += 1 + n / if cfg!(debug_assertions) { 2 } else { 12 };
             }
             assert!(n > 1, "{sql} was never interrupted");
-            assert!(content(&db) != before || sql.starts_with("REFRESH"), "{sql} changed nothing");
+            assert!(content(&db) != before || sql.starts_with("RE"), "{sql} changed nothing");
             db.check_integrity().unwrap();
         }
         assert!(stops > 100, "{stops}");

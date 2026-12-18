@@ -228,6 +228,17 @@ pub enum Statement {
         predicate: Option<(Expr, String)>,
     },
     DropIndex { names: Vec<Name>, if_exists: bool },
+    /// `REINDEX [(opcje)] INDEX | TABLE | SCHEMA | DATABASE [CONCURRENTLY] nazwa`.
+    Reindex(Reindex),
+}
+
+/// Co przebudowuje `REINDEX`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reindex {
+    Index(Name),
+    Table(Name),
+    /// Wszystkie tabele (`SCHEMA public`, `DATABASE`, `SYSTEM` – nie ma tabel systemowych, więc nic).
+    Everything { system: bool },
 }
 
 /// Rodzaj indeksu w `CREATE INDEX ... USING`.
@@ -309,6 +320,8 @@ pub enum Alter {
     Default { column: Name, default: Option<(Expr, String)> },
     NotNull { column: Name, set: bool },
     DropIdentity { column: Name, if_exists: bool },
+    /// `SET GENERATED ALWAYS | BY DEFAULT`, `SET INCREMENT BY n`, `RESTART [WITH n]` kolumny IDENTITY.
+    Identity { column: Name, generated: Option<Identity>, increment: Option<i64>, restart: Option<Option<i64>> },
     RenameTable(Name),
     RenameColumn(Name, Name),
     RenameConstraint(Name, Name),

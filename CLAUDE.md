@@ -19,7 +19,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19k (krótkie klucze indeksów, format 22). 0.6.0 jest w Maven Central od 18 grudnia 2026 (tag `v0.6.0` leży poza `main`).
+Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19l (`REINDEX`, `ALTER COLUMN ... RESTART`). 0.6.0 jest w Maven Central od 18 grudnia 2026 (tag `v0.6.0` leży poza `main`).
 Na `main` trwa praca nad 0.7.0 (wersje `0.7.0-SNAPSHOT` w Javie i `0.7.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0. Następny krok: bez decyzji („Do zrobienia”).
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -113,9 +113,21 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 ✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
 ✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie, ✅ 18t szybszy JOIN i GROUP BY, ✅ 18u szybszy UPDATE po kluczu, ✅ 18v szybsze odczyty z wielu wątków, ✅ 18w szybszy DELETE i duże transakcje, ✅ 18x przegląd przed wydaniem, ✅ 18y kilka zmian tego samego wiersza w `WITH`.
 
-Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4, ✅ 19f blokady wierszy (`FOR UPDATE` w JDBC, wariant B z `docs/row-locks.md`), ✅ 19g `SET synchronous_commit`, krotka równa podzapytaniu, `prepareCall` dla zwykłego SQL, ✅ 19h Java 17 i 21 (JNI), ✅ 19i Spring Boot 2.7 (Hibernate 5.6, Flyway 8.5 i 9, Liquibase 4.9), ✅ 19j szybsze commity, wyszukiwanie klucza i planowanie JOIN-ów, ✅ 19k krótkie klucze w nowych indeksach (format 22).
+Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4, ✅ 19f blokady wierszy (`FOR UPDATE` w JDBC, wariant B z `docs/row-locks.md`), ✅ 19g `SET synchronous_commit`, krotka równa podzapytaniu, `prepareCall` dla zwykłego SQL, ✅ 19h Java 17 i 21 (JNI), ✅ 19i Spring Boot 2.7 (Hibernate 5.6, Flyway 8.5 i 9, Liquibase 4.9), ✅ 19j szybsze commity, wyszukiwanie klucza i planowanie JOIN-ów, ✅ 19k krótkie klucze w nowych indeksach (format 22), ✅ 19l `REINDEX` i `ALTER COLUMN ... RESTART` (z próby aplikacji właściciela).
 
-Do zrobienia: plan 0.7.0 jest zrobiony; właściciel decyduje, czy wydać 0.7.0, czy dodać coś z listy niżej.
+Do zrobienia: plan 0.7.0 jest zrobiony, zostało wydanie. Przed nim: próba przejścia z 0.6.0 (baza utworzona JAR-em z Maven Central, otwarta i zmieniona w 0.7.0), `cargo update`, nowe dane stref
+(`jiff-tzdb`), `cargo audit`.
+
+### Plan 0.8.0 (decyzja właściciela, 18 grudnia 2026): codzienny SQL i porządek w pliku
+
+1. Agregaty: `string_agg`, `json_agg`/`json_object_agg`, `FILTER (WHERE ...)`, `ORDER BY` wewnątrz agregatu.
+2. Zmniejszanie pliku (`VACUUM`): łączenie prawie pustych stron i oddawanie miejsca; dziś plik po usunięciu wierszy nie maleje.
+3. `COLLATE`: porównania bez wielkości liter (loginy, e-maile).
+4. Braki ważne dla migracji: `ALTER INDEX`, `DEFERRABLE`, funkcje zwracające wiersze w liście SELECT.
+5. Próby z kolejnymi prawdziwymi aplikacjami.
+6. Wydajność: UPDATE, zapis masowy i krótki zakres z JOIN-em (SQLite prowadzi w nich po ok. 1,2×).
+
+Poza planem: funkcje i wyzwalacze (osobna wersja), dialekt MariaDB, Java 8/11, kilku piszących naraz.
 
 Pomysły bez kolejności: wobec SQLite najsłabsze są zapis masowy z indeksami, UPDATE i zakres 20 wierszy z JOIN-em (po 1,2×); dodatkowe sondy zgodności CI dla regex
 (dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
@@ -416,7 +428,7 @@ NULL-e były po właściwej stronie). Wpis indeksu z INCLUDE ma wartość `[dłu
 Wersja 21 dodała typ `jsonpath` (kod 28 w katalogu, bez parametru): w wierszu `[długość varint][kanoniczny tekst ścieżki]`; nie ma równości ani
 kolejności, więc nie może być kluczem ani częścią indeksu. Numer 21 przy CREATE/ALTER, jak przy wersji 9.
 Wersja 22 dodała krótki zapis kluczy w indeksach B+drzewa: flaga `128` w opisie indeksu (GIN i HNSW nigdy jej nie mają → `Corruption`). Bez flagi obowiązuje zapis
-opisany wyżej, więc stare indeksy działają dalej; krótki dostaje każdy indeks budowany od nowa (CREATE INDEX, UNIQUE, przepisanie tabeli). Część klucza: NULL przed wartościami
+opisany wyżej, więc stare indeksy działają dalej; krótki dostaje każdy indeks budowany od nowa (CREATE INDEX, UNIQUE, `REINDEX`, przepisanie tabeli). Część klucza: NULL przed wartościami
 `00`, po nich `FF`; liczba całkowita, data i czas: bajt `01`–`08` = ujemna w 8–1 bajtach, `09`–`F6` = 0–237 wprost, `F7`–`FE` = większa w 1–8 bajtach (big-endian, bez zbędnych
 bajtów); inna wartość: `01` + zapis jak w kluczu głównym. `DESC` odwraca bajty części. Z klucza wiersza (na końcu klucza albo w wartości wpisu UNIQUE) zostają tylko kolumny, których
 nie ma wśród części indeksu: liczby krótko, reszta jak w kluczu głównym, ukryty numer wiersza krótko. Wpis z INCLUDE ma długość klucza wiersza `0`, gdy ten jest na końcu klucza.

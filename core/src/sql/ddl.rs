@@ -531,6 +531,19 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             }
             t.columns[c].not_null = *set;
         }
+        Alter::Identity { column: name, generated, increment, restart } => {
+            let c = column(t, name)?;
+            let (Some(_), Some(sequence)) = (t.columns[c].identity, t.columns[c].sequence.clone()) else {
+                let msg = format!("column \"{}\" of relation \"{}\" is not an identity column", name.text, t.name);
+                return Err(sql_err_at("55000", msg, name.pos));
+            };
+            if generated.is_some() {
+                t.columns[c].identity = *generated;
+            }
+            if increment.is_some() || restart.is_some() {
+                alter_sequence(w, env, &Name { text: sequence, pos: name.pos }, false, *increment, *restart)?;
+            }
+        }
         Alter::DropIdentity { column: name, if_exists } => {
             let c = column(t, name)?;
             if t.columns[c].identity.take().is_none() {
@@ -828,17 +841,66 @@ fn duplicated(t: &Table, index: &str, columns: &[usize], row: &[Value]) -> Error
 
 /// Buduje indeks z istniejących wierszy i dopisuje go do opisu tabeli (bez zapisu opisu).
 fn build_index(w: &mut WriteView, t: &mut Table, mut ix: Index) -> Result<()> {
-    ix.root = catalog::create_index_storage(w, &ix)?;
     catalog::register_index(w, &ix.name, &t.name)?;
+    fill_index(w, t, &mut ix)?;
+    t.indexes.push(ix);
+    Ok(())
+}
+
+/// `REINDEX`: buduje indeksy od nowa z wierszy tabeli, więc stare dostają przy tym krótki zapis (format 22). Klucz główny
+/// to sama tabela – nie ma osobnego drzewa do przebudowania.
+pub fn reindex(w: &mut WriteView, what: &Reindex) -> Result<()> {
+    let missing = |n: &Name| sql_err_at("42P01", format!("relation \"{}\" does not exist", n.text), n.pos);
+    let tables = match what {
+        Reindex::Index(n) => {
+            let Some(owner) = catalog::index_owner(&mut *w, &n.text)? else {
+                let other = catalog::load(&mut *w, &n.text)?.is_some() || catalog::load_view(&mut *w, &n.text)?.is_some();
+                return Err(if other { view::not_a(n, "index") } else { missing(n) });
+            };
+            vec![catalog::load(&mut *w, &owner)?.ok_or_else(|| Error::Corruption(format!("index without table \"{owner}\"")))?]
+        }
+        Reindex::Table(n) => match catalog::load(&mut *w, &n.text)? {
+            Some(t) => vec![t],
+            None => {
+                let other = catalog::load_view(&mut *w, &n.text)?.is_some() || catalog::index_owner(&mut *w, &n.text)?.is_some();
+                return Err(if other { view::not_a(n, "table or materialized view") } else { missing(n) });
+            }
+        },
+        Reindex::Everything { system: true } => Vec::new(),
+        Reindex::Everything { system: false } => catalog::load_all(w)?,
+    };
+    for mut t in tables {
+        let mut changed = false;
+        for i in 0..t.indexes.len() {
+            if matches!(what, Reindex::Index(n) if n.text != t.indexes[i].name) {
+                continue;
+            }
+            let mut ix = t.indexes[i].clone();
+            // najpierw usuwamy stare drzewo: nowe zajmie jego strony
+            catalog::destroy_index_storage(&mut *w, &ix)?;
+            ix.compact = ix.is_btree();
+            fill_index(w, &t, &mut ix)?;
+            t.indexes[i] = ix;
+            changed = true;
+        }
+        if changed {
+            catalog::save_table(w, &t)?;
+        }
+    }
+    Ok(())
+}
+
+/// Nowe drzewo indeksu z istniejących wierszy tabeli.
+fn fill_index(w: &mut WriteView, t: &Table, ix: &mut Index) -> Result<()> {
+    ix.root = catalog::create_index_storage(w, ix)?;
+    let ix = &*ix;
     if ix.hnsw.is_some() {
         // graf powstaje przez kolejne wstawienia (jak przy INSERT)
-        scan_rows(w, t, |w, key, row| add_index_entry(w, t, &ix, key, &row))?;
-        t.indexes.push(ix);
-        return Ok(());
+        return scan_rows(w, t, |w, key, row| add_index_entry(w, t, ix, key, &row));
     }
     let mut entries = Vec::new();
     scan_rows(w, t, |_, key, row| {
-        let list = checked_entries(t, &ix, &row, key)?;
+        let list = checked_entries(t, ix, &row, key)?;
         // przy duplikacie komunikat potrzebuje wiersza; trzymamy go tylko dla indeksu UNIQUE
         if ix.unique && !list.is_empty() {
             entries.extend(list.into_iter().map(|e| (e, row.clone())));
@@ -852,11 +914,10 @@ fn build_index(w: &mut WriteView, t: &mut Table, mut ix: Index) -> Result<()> {
     for ((k, v), row) in &entries {
         if !tree.insert_new(k, v)? {
             let mut e = sql_err("23505", format!("could not create unique index \"{}\"", ix.name));
-            set_detail(&mut e, format!("{} is duplicated.", index_key_text(t, &ix, row)));
+            set_detail(&mut e, format!("{} is duplicated.", index_key_text(t, ix, row)));
             return Err(e);
         }
     }
-    t.indexes.push(ix);
     Ok(())
 }
 

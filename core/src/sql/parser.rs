@@ -687,6 +687,7 @@ impl<'a> Parser<'a> {
                 self.alter_view(true)
             }
             "refresh" => self.refresh_matview(),
+            "reindex" => self.reindex(),
             "create"
                 if self.is_kw_at(1, "view")
                     || self.is_kw_at(1, "or")
@@ -1367,6 +1368,61 @@ impl<'a> Parser<'a> {
         Ok(Statement::RefreshMatView { name, concurrently, data })
     }
 
+    /// `REINDEX [(opcje)] INDEX | TABLE | SCHEMA | DATABASE | SYSTEM [CONCURRENTLY] nazwa`. `CONCURRENTLY` i `VERBOSE` niczego nie
+    /// zmieniają: czytelnicy i tak nie czekają, a pisarz jest jeden.
+    fn reindex(&mut self) -> Result<Statement> {
+        self.advance();
+        if self.eat_op("(") {
+            loop {
+                let option = self.option_name()?;
+                match option.text.as_str() {
+                    "verbose" | "concurrently" => {
+                        let _ = self.eat_kw("true") || self.eat_kw("false") || self.eat_kw("on") || self.eat_kw("off");
+                    }
+                    "tablespace" => return Err(sql_err_at("0A000", "TABLESPACE is not supported yet", option.pos)),
+                    o => return Err(sql_err_at("42601", format!("unrecognized REINDEX option \"{o}\""), option.pos)),
+                }
+                if !self.eat_op(",") {
+                    break;
+                }
+            }
+            self.expect_op(")")?;
+        }
+        let Some(kind) = ["index", "table", "schema", "database", "system"].into_iter().find(|k| self.eat_kw(k)) else {
+            return Err(self.unexpected());
+        };
+        self.eat_kw("concurrently");
+        Ok(Statement::Reindex(match kind {
+            "index" => Reindex::Index(self.table_name()?),
+            "table" => Reindex::Table(self.table_name()?),
+            "schema" => {
+                let name = self.name()?;
+                if name.text != "public" {
+                    return Err(sql_err_at("3F000", format!("schema \"{}\" does not exist", name.text), name.pos));
+                }
+                Reindex::Everything { system: false }
+            }
+            _ => {
+                if !matches!(self.peek(), Tok::Eof) && !self.is_op(";") {
+                    let name = self.name()?;
+                    if name.text != "jadeite" {
+                        return Err(sql_err_at("0A000", "can only reindex the currently open database", name.pos));
+                    }
+                }
+                Reindex::Everything { system: kind == "system" }
+            }
+        }))
+    }
+
+    /// Nazwa opcji: `verbose` i `concurrently` to słowa zastrzeżone, więc [`Self::name`] ich nie przyjmie.
+    fn option_name(&mut self) -> Result<Name> {
+        let pos = self.pos();
+        match ["verbose", "concurrently"].into_iter().find(|k| self.eat_kw(k)) {
+            Some(k) => Ok(Name { text: k.into(), pos }),
+            None => self.name(),
+        }
+    }
+
     /// `DROP [MATERIALIZED] VIEW` za słowem `VIEW`.
     fn drop_view(&mut self, materialized: bool) -> Result<Statement> {
         let if_exists = self.eat_kws(&["if", "exists"]);
@@ -1522,7 +1578,25 @@ impl<'a> Parser<'a> {
         } else if self.eat_kws(&["drop", "identity"]) {
             Ok(Alter::DropIdentity { column, if_exists: self.eat_kws(&["if", "exists"]) })
         } else {
-            self.reject(&["add", "set", "drop", "reset", "restart"])?;
+            let (mut generated, mut increment, mut restart) = (None, None, None);
+            loop {
+                if self.eat_kws(&["set", "generated", "always"]) {
+                    generated = Some(Identity::Always);
+                } else if self.eat_kws(&["set", "generated", "by", "default"]) {
+                    generated = Some(Identity::ByDefault);
+                } else if self.eat_kws(&["set", "increment"]) {
+                    increment = Some(self.increment()?);
+                } else if self.eat_kw("restart") {
+                    restart = Some(self.restart()?);
+                } else {
+                    break;
+                }
+            }
+            if generated.is_some() || increment.is_some() || restart.is_some() {
+                self.reject(&["set"])?;
+                return Ok(Alter::Identity { column, generated, increment, restart });
+            }
+            self.reject(&["add", "set", "drop", "reset"])?;
             Err(self.unexpected())
         }
     }
@@ -1534,15 +1608,9 @@ impl<'a> Parser<'a> {
         let (mut increment, mut restart) = (None, None);
         loop {
             if self.eat_kw("increment") {
-                self.eat_kw("by");
-                let pos = self.pos();
-                increment = Some(self.signed_integer()?);
-                if increment == Some(0) {
-                    return Err(sql_err_at("22023", "INCREMENT must not be zero", pos));
-                }
+                increment = Some(self.increment()?);
             } else if self.eat_kw("restart") {
-                let with = self.eat_kw("with") || matches!(self.peek(), Tok::Number(_) | Tok::Op("-"));
-                restart = Some(if with { Some(self.signed_integer()?) } else { None });
+                restart = Some(self.restart()?);
             } else {
                 break;
             }
@@ -1552,6 +1620,22 @@ impl<'a> Parser<'a> {
             return Err(self.unexpected());
         }
         Ok(Statement::AlterSequence { name, if_exists, increment, restart })
+    }
+
+    /// `[BY] n` za `INCREMENT`.
+    fn increment(&mut self) -> Result<i64> {
+        self.eat_kw("by");
+        let pos = self.pos();
+        match self.signed_integer()? {
+            0 => Err(sql_err_at("22023", "INCREMENT must not be zero", pos)),
+            n => Ok(n),
+        }
+    }
+
+    /// `[[WITH] n]` za `RESTART`; `None` = od początku.
+    fn restart(&mut self) -> Result<Option<i64>> {
+        let with = self.eat_kw("with") || matches!(self.peek(), Tok::Number(_) | Tok::Op("-"));
+        if with { self.signed_integer().map(Some) } else { Ok(None) }
     }
 
     /// `CHECK (warunek)`
