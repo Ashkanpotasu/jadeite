@@ -19,7 +19,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19i (Spring Boot 2.7). 0.6.0 jest w Maven Central od 18 grudnia 2026 (tag `v0.6.0` leży poza `main`).
+Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: 19j (szybsze commity i wyszukiwanie). 0.6.0 jest w Maven Central od 18 grudnia 2026 (tag `v0.6.0` leży poza `main`).
 Na `main` trwa praca nad 0.7.0 (wersje `0.7.0-SNAPSHOT` w Javie i `0.7.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.7.0. Następny krok: bez decyzji („Do zrobienia”).
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -113,11 +113,11 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 ✅ 18f matematyka `numeric`, ✅ 18g operatory `^`, `|/`, `||/` i `width_bucket`, ✅ 18h `to_char(interval, ...)`, ✅ 18i czytanie w `to_date`/`to_timestamp`, ✅ 18j skróty stref, ✅ 18k pełne strefy czasowe, ✅ 18l strefa sesji (`SET TIME ZONE`),
 ✅ 18m daty i czas w `jsonpath`, ✅ 18n `Statement.cancel()` i `setQueryTimeout`, ✅ 18o `ParameterMetaData` i `PreparedStatement.getMetaData`, ✅ 18p `Blob` i `Clob` w JDBC, ✅ 18q `stopKeepAlive` dla baz `mem:`, ✅ 18r benchmark porównawczy (`jdbc/benchmark`), ✅ 18s `ORDER BY ... LIMIT` z indeksu przy JOIN-ie, ✅ 18t szybszy JOIN i GROUP BY, ✅ 18u szybszy UPDATE po kluczu, ✅ 18v szybsze odczyty z wielu wątków, ✅ 18w szybszy DELETE i duże transakcje, ✅ 18x przegląd przed wydaniem, ✅ 18y kilka zmian tego samego wiersza w `WITH`.
 
-Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4, ✅ 19f blokady wierszy (`FOR UPDATE` w JDBC, wariant B z `docs/row-locks.md`), ✅ 19g `SET synchronous_commit`, krotka równa podzapytaniu, `prepareCall` dla zwykłego SQL, ✅ 19h Java 17 i 21 (JNI), ✅ 19i Spring Boot 2.7 (Hibernate 5.6, Flyway 8.5 i 9, Liquibase 4.9).
+Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4, ✅ 19f blokady wierszy (`FOR UPDATE` w JDBC, wariant B z `docs/row-locks.md`), ✅ 19g `SET synchronous_commit`, krotka równa podzapytaniu, `prepareCall` dla zwykłego SQL, ✅ 19h Java 17 i 21 (JNI), ✅ 19i Spring Boot 2.7 (Hibernate 5.6, Flyway 8.5 i 9, Liquibase 4.9), ✅ 19j szybsze commity, wyszukiwanie klucza i planowanie JOIN-ów.
 
 Do zrobienia: plan 0.7.0 jest zrobiony; właściciel decyduje, czy wydać 0.7.0, czy dodać coś z listy niżej.
 
-Pomysły bez kolejności: wobec SQLite najsłabsze są UPDATE, zapis masowy z indeksami i zakres 20 wierszy z JOIN-em (po 1,6×); dodatkowe sondy zgodności CI dla regex
+Pomysły bez kolejności: wobec SQLite najsłabsze są zapis masowy z indeksami (1,3×), UPDATE, DELETE i zakres 20 wierszy z JOIN-em (po 1,2×); mniejsze indeksy (krótsze klucze, zmiana formatu – czeka na decyzję właściciela): `(category_id, id)` zajmuje 60 MiB, w SQLite 16; dodatkowe sondy zgodności CI dla regex
 (dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
 `***:a\.b` vs `***=a\.b`, `(?#komentarz)`, `a{1`/`a{`/`a{2}`, `SIMILAR TO` (`%`, `_`, klasy, grupy, `{n}`, eskap),
 `substring FOR` (z/bez markerów, zły escape), `regexp_instr` occurrence 2/3, split/count z `g`, replacement `\0`/`\1\2`.
@@ -519,7 +519,10 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   (≤ snapshot) → cache (strona, LSN) → ramka WAL albo plik bazy.
 - Otwarcie: odtworzenie WAL w pamięci → od razu checkpoint. Nowa baza: nagłówek idzie przez WAL
   (utworzenie jest atomowe – awaria w trakcie = baza pusta, a nie uszkodzona).
-- Checkpoint automatyczny po 4096 zatwierdzonych ramkach (~16 MiB, `CHECKPOINT_FRAMES`), przy `close()` i `Drop`.
+- Checkpoint automatyczny, gdy WAL dorośnie do rozmiaru bazy, najmniej 16, najwyżej 128 MiB (`CHECKPOINT_FRAMES`, `checkpoint_frames`; 0.7.0, 19j), oraz przy `close()` i `Drop`. Baza
+  w pamięci i archiwum PITR: zawsze 16 MiB (mniej RAM-u, częstsze segmenty). `F_BARRIERFSYNC` zamiast pełnego fsync zmierzone: tylko 5%, więc nie używamy.
+- **Wyszukiwanie na stronie (0.7.0, 19j)**: `btree::compare_from` pomija bajty wspólne z oboma końcami zakresu wyszukiwania binarnego; działa tylko dla posortowanych kluczy.
+- **`access::Estimates` (0.7.0, 19j)**: szacunki zakresów zapamiętane w `Cx` na czas zapytania (kilka pierwszych). Służą tylko do wyboru drogi, nigdy do wyniku.
 - Nowo utworzony plik bazy/WAL: fsync katalogu (bez tego plik może zniknąć po awarii zasilania).
 - **Testy awarii** (`crash_tests.rs`): deterministyczny scenariusz 40 transakcji (z rollbackami,
   dużymi wartościami i wypychaniem stron do WAL przy cache 8 stron) uruchamiany ~200 razy z awarią

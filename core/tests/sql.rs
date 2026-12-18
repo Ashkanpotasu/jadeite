@@ -4547,7 +4547,14 @@ fn corrupted_hnsw_pages_never_panic() {
     let pages: Vec<usize> = (0..original.len() / 4096).filter(|&p| matches!(original[p * 4096 + 4], 7 | 8)).collect();
     assert!(pages.len() >= 10, "{pages:?}");
     let mut rng = Rng(0xBAD_8D2B);
-    let rounds = if cfg!(debug_assertions) { 25 } else { 120 };
+    // najpierw po kolei pola, którym ufa wstawianie: liczba slotów, początek rekordów, bajty w dziurach
+    let fields: Vec<(usize, usize, u16)> = pages
+        .iter()
+        .filter(|&&p| original[p * 4096 + 4] == 8)
+        .flat_map(|&p| [6, 16, 18].map(|field| (p, field)))
+        .flat_map(|(p, field)| [0xFF99, 4090, 41, 0].map(|value| (p, field, value)))
+        .collect();
+    let rounds = 1 + fields.len() + if cfg!(debug_assertions) { 25 } else { 120 };
     for round in 0..rounds {
         let mut bytes = original.to_vec();
         if round == 0 {
@@ -4561,9 +4568,13 @@ fn corrupted_hnsw_pages_never_panic() {
             let plan: Vec<String> = s.query("EXPLAIN SELECT id FROM doc ORDER BY s <#> '{5:1}/100' LIMIT 50", &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect();
             assert!(plan.concat().contains("Index Scan using doc_s"), "{plan:?}");
         }
-        let page = pages[rng.below(pages.len() as u64) as usize];
+        let forced = round.checked_sub(1).and_then(|i| fields.get(i));
+        let page = forced.map_or_else(|| pages[rng.below(pages.len() as u64) as usize], |f| f.0);
         let buf = &mut bytes[page * 4096..(page + 1) * 4096];
-        for _ in 0..1 + rng.below(4) {
+        if let Some(&(_, field, value)) = forced {
+            buf[field..field + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        for _ in 0..if forced.is_some() { 0 } else { 1 + rng.below(4) } {
             // głównie nagłówek strony, sloty i nagłówki rekordów (liczniki sąsiadów, długości)
             let pos = if rng.below(3) == 0 { 5 + rng.below(4091) } else { 5 + rng.below(200) };
             let pos = if rng.below(2) == 0 && buf[16] != 0 {

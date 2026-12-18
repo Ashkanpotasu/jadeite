@@ -439,3 +439,30 @@ Typ takiego parametru wyznacza instrukcja, więc rdzeń musi ją najpierw opisa�
 | UPDATE po kluczu | 1,66 µs | 2,0–2,3 µs | 1,74 µs |
 
 Instrukcje bez takich parametrów nie płacą nic.
+
+## 19j: checkpoint, wyszukiwanie klucza, szacunki (18 grudnia 2026, macOS arm64)
+
+`jdbc/benchmark`, ten sam dzień; „przed” = 3 rundy, „po” = 5 rund, mediany:
+
+| Operacja | Przed | Po | H2 | SQLite |
+|---|---|---|---|---|
+| zapis masowy, 2 indeksy | 396 486/s | 462 467/s | 118 817/s | 586 049/s |
+| select po kluczu | 646 598/s | 707 271/s | 554 653/s | 509 320/s |
+| select po indeksie UNIQUE (tekst) | 386 055/s | 442 005/s | 285 822/s | 368 161/s |
+| zakres indeksu, 20 wierszy + JOIN | 50 304/s | 61 418/s | 1 396/s | 74 857/s |
+| odczyt wszystkich wierszy | 4 290 467/s | 4 486 022/s | 2 319 548/s | 2 383 484/s |
+| GROUP BY, 1000 grup | 8 123 704/s | 8 327 673/s | 4 848 338/s | 2 803 013/s |
+| JOIN + GROUP BY | 5 348 352/s | 5 541 123/s | 5 063 236/s | 2 754 840/s |
+| select po kluczu, 8 wątków | 3 139 041/s | 3 325 230/s | 1 606 577/s | 890 888/s |
+| update po kluczu, 1 transakcja | 596 793/s | 775 523/s | 161 374/s | 953 374/s |
+| delete po kluczu, 1 transakcja | 182 808/s | 198 753/s | 58 245/s | 231 751/s |
+| insert, commit co wiersz | 29 735/s | 83 492/s | 114 061/s | 23 911/s |
+
+H2 i SQLite też wyszły w drugiej sesji o kilka procent szybciej, więc małe różnice Jadeite są częściowo szumem. Osobna sonda na przemian (stara i nowa biblioteka, 3 rundy): sam checkpoint –
+commit co wiersz 28,7 → 68,3 tys./s (60 tys. commitów, więc kilka checkpointów; benchmark ma ich 20 tys. i trafia najwyżej na jeden), UPDATE 560 → 669 tys./s; szacunki – zakres z JOIN-em 49,4 → 54,6 tys./s;
+wyszukiwanie klucza – indeks tekstowy +10%, zakres z JOIN-em +5%, reszta +2–3%.
+
+Koszt dłuższego WAL-a (43 tys. commitów): najdłuższa przerwa 34 → 63 ms, ale przerw ponad 5 ms jest 4 zamiast 34; otwarcie po awarii 119 → 152 ms. `F_BARRIERFSYNC` zamiast pełnego fsync: +5%, pominięte.
+
+Rozmiary (1 mln wierszy, Jadeite / SQLite): sama tabela 96 / 91 MiB, indeks `code` 52 / 28 MiB, indeks `(category_id, id)` 60 / 16 MiB. Większe indeksy to więcej stron do odczytu i zmiany – główny
+pozostały powód przewagi SQLite w zapisie masowym i DELETE.

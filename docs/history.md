@@ -800,3 +800,15 @@ Wariant C z [`older-java.md`](older-java.md): starsze projekty, które przeszły
   Koszt: około 0,1 µs na wykonanie (typy ostatniej instrukcji pamięta połączenie; bez tego 0,3–0,6 µs). `date_trunc(.., ?)` świadomie zostaje przy czasie lokalnym.
 - Testy: moduł `jdbc/spring2-test` (w zwykłym `./mvnw test`), a `-Dboot2` uruchamia testy sterownika z Flyway 8.5 i Liquibase 4.9. W Liquibase 4.9 warunek `foreignKeyConstraintExists` bez
   nazwy tabeli nie działa w żadnej bazie (sprawdzone na H2).
+
+## 19j: szybsze commity i wyszukiwanie (18 grudnia 2026)
+
+Przegląd wydajności przed 0.7.0: profile pięciu operacji, w których Jadeite przegrywa z H2 albo SQLite.
+
+- **Checkpoint** robiony, gdy WAL dorośnie do rozmiaru bazy (16–128 MiB), a nie zawsze po 16 MiB. Commit co wiersz spędzał ok. 80% czasu na czekaniu na dysk w checkpointach.
+- **`btree::compare_from`**: wyszukiwanie binarne na stronie nie czyta bajtów wspólnych z oboma końcami zakresu, a resztę porównuje po 8 bajtów.
+- **`access::Estimates`**: planer schodził po drzewie kilka razy dla tych samych zakresów; teraz raz na zapytanie.
+- **Błąd znaleziony przy okazji** (był też wcześniej): wstawianie do uszkodzonej strony HNSW mogło wywołać panikę. Znalazł go dłuższy przebieg `corruption.rs` (3000 rund, ziarno 777);
+  stały test: `corrupted_hnsw_pages_never_panic`.
+
+Fałszywy trop: `gettimeofday` i `clock_gettime` wysoko w profilu macOS to uśpione wątki JVM, nie nasz kod. Pomiary: [`benchmarks.md`](benchmarks.md), „19j”.

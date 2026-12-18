@@ -111,8 +111,8 @@ fn size(node: &Node, cx: &Cx) -> Result<(f64, f64, f64)> {
         NodeKind::Table(t) => {
             let access = cx.choose(t, node.filter.as_ref(), Wanted::default())?.access;
             let source = &mut *cx.source.borrow_mut();
-            let read = estimate(t, &access, source)?;
-            let all = estimate(t, &Access::Range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded), source)?.max(1.0);
+            let read = estimate(t, &access, &cx.estimates, source)?;
+            let all = estimate(t, &Access::Range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded), &cx.estimates, source)?.max(1.0);
             // warunek, który wybrał klucz lub indeks, jest już policzony
             let rows = if read < all { read } else { all * part };
             let cost = if matches!(access, Access::Index { .. } | Access::Gin { .. } | Access::Hnsw { .. }) { LOOKUP_COST } else { 1.0 };
@@ -301,7 +301,7 @@ fn ordered(leaves: &[Leaf], conditions: &[Condition], goal: Wanted, part: f64, c
             return Ok(None);
         }
         let each = if matches!(choice.access, Access::Index { .. }) { LOOKUP_COST } else { 1.0 };
-        let read = estimate(t, &choice.access, &mut *cx.source.borrow_mut())? * each;
+        let read = estimate(t, &choice.access, &cx.estimates, &mut *cx.source.borrow_mut())? * each;
         let joins = cost(leaves, conditions, &picked) - leaf.read;
         return Ok(Some((picked, (read + joins) * share)));
     }
@@ -531,8 +531,8 @@ fn describe_table(t: &Arc<Table>, filter: Option<&Bound>, joined: Option<&[usize
     }
     let Choice { access, reverse, .. } = cx.choose(t, filter, hint)?;
     let back = if reverse { " Backward" } else { "" };
-    let rows = estimate(t, &access, &mut *cx.source.borrow_mut())?.round();
-    let whole = || Ok::<_, crate::error::Error>(estimate(t, &Access::Range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded), &mut *cx.source.borrow_mut())?.round());
+    let rows = estimate(t, &access, &cx.estimates, &mut *cx.source.borrow_mut())?.round();
+    let whole = || Ok::<_, crate::error::Error>(estimate(t, &Access::Range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded), &cx.estimates, &mut *cx.source.borrow_mut())?.round());
     Ok(match &access {
         Access::Index { index, .. } => format!("Index Scan{back} using {} on {}  (rows={rows})", t.indexes[*index].name, t.name),
         Access::Gin { index, .. } => format!("Bitmap Index Scan using {} on {}  (rows={rows})", t.indexes[*index].name, t.name),

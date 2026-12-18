@@ -62,6 +62,13 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   threads. On macOS, primary-key reads from 8 threads are about 1.9 times faster and bulk inserts 16% faster; on Alpine the reads are 3.5 to
   4 times faster and bulk inserts 25% faster. Other platforms keep the system allocator.
 - `jsonpath` filters run 25–30% faster.
+- **Faster small commits** with `sync=normal` or `synchronous_commit = off`: about 2.4 times for one `INSERT` per commit into a 200 MiB database. Updates of many random
+  rows are about 20% faster. The write-ahead log is now moved into the database file when it has grown to the size of the database (at least 16 MiB
+  as before, at most 128 MiB), so the `-wal` file of a large database can be larger than before. In-memory databases and databases with a WAL
+  archive still use 16 MiB.
+- **Faster key lookups**: searching a page skips the bytes that the neighboring keys share. Lookups in a text index are about 10% faster, other
+  operations 2–5%.
+- Joins with `ORDER BY ... LIMIT` are planned faster; a short range with a join runs about 10% faster.
 
 ### Fixed
 
@@ -72,6 +79,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   does not use `Timestamp` for these columns.
 - **Spring Boot 3 works**: the Hibernate dialect failed to load with Hibernate 6 (`NoClassDefFoundError: H2DurationIntervalSecondJdbcType`).
   Hibernate 6.6 and 7, Flyway 11 and later, and Liquibase 4 and 5 are now tested.
+- Inserting into a damaged HNSW index page could crash with an internal error (`XX000`) instead of reporting the corruption.
 - Liquibase 4 no longer fails to start, for any database, when the driver JAR is on the class path.
 - `DatabaseMetaData.getColumns` reports a `numeric` column without a precision with `COLUMN_SIZE` 0, like pgjdbc. It used to report 1000, so
   Liquibase `generateChangelog` described the column as `numeric(1000)`, which has no decimal places.

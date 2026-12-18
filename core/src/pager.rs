@@ -76,8 +76,10 @@ pub const FORMAT_VERSION: u32 = 21;
 /// Wersja 18 – widoki w katalogu; 19 – tablice; 20 – DESC/NULLS FIRST/LAST części klucza indeksu
 /// (flaga 32; `CREATE INDEX` zmienia nagłówek, więc taki indeks nie trafi do pliku ze starszym numerem).
 const MIN_FORMAT_VERSION: u32 = 3;
-/// Checkpoint, gdy od poprzedniego przybyło tyle zatwierdzonych ramek (~16 MiB).
-const CHECKPOINT_FRAMES: u64 = 4096;
+/// Checkpoint, gdy od poprzedniego przybyło tyle zatwierdzonych ramek, ile stron ma baza – najmniej ~16 MiB, najwyżej ~128 MiB.
+/// Każdy checkpoint czeka kilka razy na dysk i przepisuje zmienione strony do pliku bazy; im rzadszy, tym więcej zmian tej samej
+/// strony kończy się jednym zapisem. WAL nie jest więc większy od bazy (poza małymi).
+const CHECKPOINT_FRAMES: std::ops::RangeInclusive<u64> = 4096..=32768;
 /// Co ile czekający na pisarza sprawdza, czy jego instrukcji nie przerwano.
 const INTERRUPT_POLL: Duration = Duration::from_millis(20);
 /// Maksymalna paczka stron dla grupowanego odczytu z WAL i zapisu do pliku bazy (~1 MiB).
@@ -981,6 +983,13 @@ impl Pager {
         result
     }
 
+    /// Po ilu ramkach robić checkpoint. W bazie w pamięci dłuższy WAL to tylko więcej zajętej pamięci, a z archiwum PITR – rzadsze
+    /// segmenty, czyli więcej transakcji do stracenia; tam zostaje najmniejsza wartość.
+    fn checkpoint_frames(&self, pages: u64) -> u64 {
+        let (min, max) = CHECKPOINT_FRAMES.into_inner();
+        if self.archive.is_some() || self.db.in_memory() { min } else { pages.clamp(min, max) }
+    }
+
     /// Checkpoint; `Ok(Some(e))` = wszystko skopiowane, ale archiwizacja się nie udała, więc WAL nie
     /// został wyczyszczony (to nie psuje bazy, w przeciwieństwie do innych błędów).
     fn checkpoint_locked(&self, st: &mut WriterState) -> Result<Option<io::Error>> {
@@ -1565,7 +1574,7 @@ impl WriteView<'_> {
                 Ok(())
             }
             Ok(Some(lsn)) => {
-                let due = st.wal.committed_frames().saturating_sub(st.frames_at_checkpoint) >= CHECKPOINT_FRAMES;
+                let due = st.wal.committed_frames().saturating_sub(st.frames_at_checkpoint) >= pager.checkpoint_frames(st.header.page_count);
                 // błąd archiwum nie dotyczy tej transakcji – zgłosi go jawny checkpoint
                 let checkpoint = if due { pager.checkpoint_locked(&mut st).map(drop) } else { Ok(()) };
                 pager.release(st); // następny pisarz może zaczynać, zanim zrobimy fsync
@@ -1954,6 +1963,22 @@ mod tests {
         assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
         assert_eq!(db.execute("INSERT INTO t VALUES (1)", &[]).unwrap(), 1);
         db.check_integrity().unwrap();
+    }
+
+    /// Checkpoint czeka, aż WAL dorośnie do rozmiaru bazy (16–128 MiB); w pamięci i z archiwum PITR zawsze 16 MiB.
+    #[test]
+    fn checkpoint_waits_for_a_wal_as_large_as_the_database() {
+        let open = |opts| Db::open_storage(SimDisk::new(1).file(0), SimDisk::new(1).file(0), opts).unwrap();
+        let file = open(Options::default());
+        for (pages, frames) in [(1, 4096), (4096, 4096), (10_000, 10_000), (32_768, 32_768), (1_000_000, 32_768)] {
+            assert_eq!(file.pager.checkpoint_frames(pages), frames);
+        }
+        let dir = std::env::temp_dir().join(format!("jadeite-checkpoint-{}", std::process::id()));
+        let archived = open(Options { wal_archive: Some(dir.clone()), ..Default::default() });
+        assert_eq!(archived.pager.checkpoint_frames(1_000_000), 4096);
+        assert_eq!(Db::memory().unwrap().pager.checkpoint_frames(1_000_000), 4096);
+        drop(archived);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Sprawdza krawędzie optymalizacji 17a: `current_readers` przy klonowaniu snapshotu po nowszym commicie,

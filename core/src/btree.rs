@@ -433,19 +433,45 @@ fn split_index(sizes: impl Iterator<Item = usize> + Clone) -> usize {
     len - 1
 }
 
+/// Porównanie kluczy, które mają takie same pierwsze `from` bajtów; zwraca też długość całego wspólnego początku.
+///
+/// Wyszukiwanie binarne zna już wspólny początek szukanego klucza z oboma końcami zakresu. Klucze są posortowane, więc każdy
+/// klucz pomiędzy nimi zgadza się co najmniej na krótszym z nich i nie trzeba tych bajtów czytać znowu.
+#[inline]
+fn compare_from(a: &[u8], b: &[u8], from: usize) -> (Ordering, usize) {
+    let mut at = from;
+    // po 8 bajtów naraz: klucze są krótkie, a wywołanie `memcmp` kosztuje więcej niż takie porównanie
+    while let (Some(x), Some(y)) = (a.get(at..).and_then(<[u8]>::first_chunk), b.get(at..).and_then(<[u8]>::first_chunk)) {
+        let (x, y) = (u64::from_be_bytes(*x), u64::from_be_bytes(*y));
+        if x != y {
+            return (x.cmp(&y), at + ((x ^ y).leading_zeros() / 8) as usize);
+        }
+        at += 8;
+    }
+    while let (Some(x), Some(y)) = (a.get(at), b.get(at)) {
+        if x != y {
+            return (x.cmp(y), at);
+        }
+        at += 1;
+    }
+    (a.len().cmp(&b.len()), at)
+}
+
 /// Znajduje dziecko węzła wewnętrznego wyszukiwaniem binarnym, bez alokacji.
 /// Zwraca (dziecko, indeks dziecka, liczba kluczy).
 fn raw_child(buf: &PageBuf, id: PageId, key: &[u8]) -> Result<(PageId, usize, usize)> {
     let l = Layout::read(buf, id, INT_HDR)?;
     // pierwszy klucz > key (odpowiednik partition_point(k <= key))
     let (mut lo, mut hi) = (0, l.n);
+    let (mut same_lo, mut same_hi) = (0, 0);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let (_, k, _) = int_cell_at(buf, id, &l, mid)?;
-        if k <= key {
-            lo = mid + 1;
+        let (order, same) = compare_from(k, key, same_lo.min(same_hi));
+        if order.is_le() {
+            (lo, same_lo) = (mid + 1, same);
         } else {
-            hi = mid;
+            (hi, same_hi) = (mid, same);
         }
     }
     let child = if lo == 0 { get_u64(buf, OFF_CHILD0) } else { int_cell_at(buf, id, &l, lo - 1)?.2 };
@@ -456,12 +482,13 @@ fn raw_child(buf: &PageBuf, id: PageId, key: &[u8]) -> Result<(PageId, usize, us
 /// `Err(i)` – klucza nie ma, a `i` to miejsce, w które należy go wstawić.
 fn leaf_search(buf: &PageBuf, id: PageId, l: &Layout, key: &[u8]) -> Result<std::result::Result<usize, usize>> {
     let (mut lo, mut hi) = (0, l.n);
+    let (mut same_lo, mut same_hi) = (0, 0);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        match leaf_cell_at(buf, id, l, mid)?.key.cmp(key) {
-            Ordering::Less => lo = mid + 1,
-            Ordering::Greater => hi = mid,
-            Ordering::Equal => return Ok(Ok(mid)),
+        match compare_from(leaf_cell_at(buf, id, l, mid)?.key, key, same_lo.min(same_hi)) {
+            (Ordering::Less, same) => (lo, same_lo) = (mid + 1, same),
+            (Ordering::Greater, same) => (hi, same_hi) = (mid, same),
+            (Ordering::Equal, _) => return Ok(Ok(mid)),
         }
     }
     Ok(Err(lo))
@@ -599,7 +626,7 @@ impl<P: PageRead> BTree<P> {
         Node::decode(buf, id)
     }
 
-    fn root(&self) -> PageId {
+    pub fn root(&self) -> PageId {
         match self.root {
             Root::Kv => self.pager.header().root,
             Root::Catalog => self.pager.header().catalog_root,
@@ -1846,6 +1873,35 @@ mod tests {
 
     /// Cykliczny węzeł wewnętrzny w uszkodzonym B+drzewie (dziecko wskazuje z powrotem na korzeń)
     /// musi w `Scan::next_leaf` zwrócić `Error::Corruption`, a nie zapętlić się do OOM.
+    /// Porównanie od wspólnego początku daje to samo co zwykłe, dla każdego dozwolonego `from`, a wyszukiwanie – to samo co `Vec`.
+    #[test]
+    fn compare_from_matches_plain_comparison() {
+        let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+        // mało różnych bajtów i długości wokół 8 i 16: dużo wspólnych początków i kluczy będących początkiem innych
+        let mut key = || -> Vec<u8> { (0..rng.next() % 20).map(|_| [0, 1, 255][(rng.next() % 16).min(2) as usize]).collect() };
+        for _ in 0..20_000 {
+            let (a, b) = (key(), key());
+            let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+            for from in 0..=same {
+                assert_eq!(compare_from(&a, &b, from), (a.cmp(&b), same), "{a:?} {b:?} from {from}");
+            }
+        }
+        for _ in 0..500 {
+            let mut keys: Vec<Vec<u8>> = (0..40).map(|_| key()).collect();
+            keys.sort();
+            keys.dedup();
+            let (mut leaf, mut internal) = ([0u8; PAGE_SIZE], [0u8; PAGE_SIZE]);
+            Node::Leaf { keys: keys.clone(), vals: keys.iter().map(|_| Payload::Inline(Vec::new())).collect() }.encode(&mut leaf);
+            Node::Internal { keys: keys.clone(), children: (1..=keys.len() as u64 + 1).collect() }.encode(&mut internal);
+            let l = Layout::read(&leaf, 1, LEAF_HDR).unwrap();
+            for k in (0..20).map(|_| key()).chain(keys.iter().cloned()) {
+                assert_eq!(leaf_search(&leaf, 1, &l, &k).unwrap(), keys.binary_search(&k));
+                let at = keys.partition_point(|x| *x <= k);
+                assert_eq!(raw_child(&internal, 1, &k).unwrap(), (at as u64 + 1, at, keys.len()));
+            }
+        }
+    }
+
     #[test]
     fn cyclic_tree_scan_returns_corruption_instead_of_looping() {
         struct MemPages {

@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::access::{Choice, Cursor, Wanted, choose_access, conjuncts, equality_access};
+use super::access::{Choice, Cursor, Estimates, Wanted, choose_access, conjuncts, equality_access};
 use super::order;
 use super::ast::{BinOp, JoinKind, SetKind};
 use super::catalog::Table;
@@ -40,6 +40,7 @@ pub struct Cx<'a> {
     working: RefCell<HashMap<usize, Arc<Vec<Vec<Value>>>>>,
     /// Ustawienia sesji (`SET`).
     pub settings: Settings,
+    pub estimates: Estimates,
 }
 
 /// Wynik podzapytania niezależnego od wiersza zewnętrznego.
@@ -64,7 +65,7 @@ impl<'a> Cx<'a> {
 
     /// Dla planu, w którym parametry są jako [`Bound::Param`].
     pub fn with_params(source: Source<'a>, params: &[Value]) -> Cx<'a> {
-        Cx { source: RefCell::new(source), params: params.to_vec(), working: RefCell::default(), settings: Settings::default() }
+        Cx { source: RefCell::new(source), params: params.to_vec(), working: RefCell::default(), settings: Settings::default(), estimates: Estimates::default() }
     }
 
     /// Ten sam kontekst z ustawieniami sesji.
@@ -198,7 +199,7 @@ impl<'a> Cx<'a> {
     pub fn choose(&self, t: &Table, filter: Option<&Bound>, wanted: Wanted) -> Result<Choice> {
         let resolved = filter.map(|f| self.with_results(t, f)).transpose()?.flatten();
         let wanted = Wanted { settings: self.settings.hnsw, ..wanted };
-        choose_access(t, resolved.as_ref().or(filter), wanted, Some(self), &mut *self.source.borrow_mut())
+        choose_access(t, resolved.as_ref().or(filter), wanted, Some(self), &self.estimates, &mut *self.source.borrow_mut())
     }
 
     /// Następny wiersz spełniający warunek, z wypełnionymi kolumnami `columns` (muszą obejmować kolumny warunku).

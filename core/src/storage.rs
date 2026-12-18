@@ -20,6 +20,10 @@ pub(crate) trait Storage: Send + Sync {
     fn sync(&self) -> io::Result<()>;
     fn size(&self) -> io::Result<u64>;
     fn set_len(&self, len: u64) -> io::Result<()>;
+    /// Czy dane leżą w pamięci procesu, a nie na dysku.
+    fn in_memory(&self) -> bool {
+        false
+    }
 }
 
 /// Prawdziwy plik na dysku.
@@ -214,6 +218,10 @@ fn chunk_spans(off: u64, len: usize) -> impl Iterator<Item = (usize, usize, usiz
 }
 
 impl Storage for MemStorage {
+    fn in_memory(&self) -> bool {
+        true
+    }
+
     fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
         let mem = self.inner.read().unwrap_or_else(|e| e.into_inner());
         if off.checked_add(buf.len() as u64).is_none_or(|end| end > mem.len) {

@@ -1,6 +1,7 @@
 //! Dostęp do wierszy tabeli: wybór klucza, zakresu lub indeksu na podstawie warunku
 //! i [`Cursor`], który czyta wybrane wiersze.
 
+use std::cell::RefCell;
 use std::ops::Bound as Range;
 
 use super::arrayfn::ArrayFn;
@@ -18,6 +19,7 @@ use super::plan::SortKey;
 use super::types::{DataType, Value, cast};
 use crate::btree::{BTree, Root, Scan, prefix_end};
 use crate::error::{Error, Result};
+use crate::page::PageId;
 use crate::pager::PageRead;
 
 /// Które wpisy drzewa tabeli przeczytać. Warunek WHERE jest i tak sprawdzany na każdym
@@ -475,7 +477,7 @@ pub const SORT_COST: f64 = 3.0;
 
 /// Najtańszy dostęp dla warunku. Liczby wierszy są szacowane na żywo z drzew ([`estimate`]),
 /// więc zawsze odpowiadają bieżącym danym i wartościom parametrów.
-pub fn choose_access(table: &Table, filter: Option<&Bound>, wanted: Wanted, cx: Subqueries, source: &mut impl PageRead) -> Result<Choice> {
+pub fn choose_access(table: &Table, filter: Option<&Bound>, wanted: Wanted, cx: Subqueries, memo: &Estimates, source: &mut impl PageRead) -> Result<Choice> {
     let mut parts = Vec::new();
     if let Some(f) = filter {
         conjuncts(f, &mut parts);
@@ -505,13 +507,13 @@ pub fn choose_access(table: &Table, filter: Option<&Bound>, wanted: Wanted, cx: 
         if let Access::Index { index, .. } = c.access {
             used.push(index);
         }
-        options.push((estimate(table, &c.access, source)?, LOOKUP_COST, by_index(table, c, wanted.order)));
+        options.push((estimate(table, &c.access, memo, source)?, LOOKUP_COST, by_index(table, c, wanted.order)));
     }
     // przy kilku wierszach nie ma czego porównywać: i tak czytamy całą stronę
     if let Some(i) = options.iter().position(|o| o.0 <= 1.0) {
         return Ok(options.swap_remove(i).2);
     }
-    let all = estimate(table, &primary.access, source)?;
+    let all = estimate(table, &primary.access, memo, source)?;
     // ile wierszy spełni cały warunek: tyle, co najwęższy indeks, a bez niego zgadujemy
     let fewest = options.iter().map(|o| o.0).fold(f64::INFINITY, f64::min);
     let matching = if fewest < all { fewest } else { all * selectivity(filter) }.max(1.0);
@@ -523,7 +525,7 @@ pub fn choose_access(table: &Table, filter: Option<&Bound>, wanted: Wanted, cx: 
             let access = Access::Index { index, ranges: vec![(Vec::new(), Range::Unbounded)], exact: false };
             let c = by_index(table, Candidate { fixed: 0, access }, wanted.order);
             if c.sorted {
-                options.push((estimate(table, &c.access, source)?, LOOKUP_COST, c));
+                options.push((estimate(table, &c.access, memo, source)?, LOOKUP_COST, c));
             }
         }
     }
@@ -628,8 +630,39 @@ fn direction(t: &Table, c: &Choice, order: &[SortKey]) -> Option<bool> {
     Some(rev.unwrap_or(false))
 }
 
+/// Szacunki z jednego zapytania. Wybór kolejności JOIN-ów i dostępu pyta kilka razy o te same zakresy, a każde pytanie
+/// schodzi po drzewie. Po zmianie danych w trakcie instrukcji szacunek może być stary – wybiera tylko drogę, nie wynik.
+#[derive(Default)]
+pub struct Estimates(RefCell<Vec<Estimate>>);
+
+struct Estimate {
+    root: PageId,
+    start: Vec<u8>,
+    end: Option<Vec<u8>>,
+    rows: f64,
+}
+
+impl Estimates {
+    /// Podzapytanie liczone dla każdego wiersza ma za każdym razem inny zakres, więc pamiętamy tylko kilka pierwszych.
+    const MAX: usize = 8;
+
+    fn get(&self, root: Root, start: &[u8], end: Option<&[u8]>, source: &mut impl PageRead) -> Result<f64> {
+        let mut tree = BTree::new(source, root);
+        let id = tree.root();
+        if let Some(e) = self.0.borrow().iter().find(|e| e.root == id && e.start == start && e.end.as_deref() == end) {
+            return Ok(e.rows);
+        }
+        let rows = tree.estimate(start, end)?;
+        let mut list = self.0.borrow_mut();
+        if list.len() < Self::MAX {
+            list.push(Estimate { root: id, start: start.to_vec(), end: end.map(<[u8]>::to_vec), rows });
+        }
+        Ok(rows)
+    }
+}
+
 /// Szacowana liczba wierszy do przeczytania.
-pub fn estimate(table: &Table, access: &Access, source: &mut impl PageRead) -> Result<f64> {
+pub fn estimate(table: &Table, access: &Access, memo: &Estimates, source: &mut impl PageRead) -> Result<f64> {
     fn end(e: &Range<Vec<u8>>) -> Option<&[u8]> {
         match e {
             Range::Included(k) | Range::Excluded(k) => Some(k),
@@ -643,7 +676,7 @@ pub fn estimate(table: &Table, access: &Access, source: &mut impl PageRead) -> R
                 Range::Included(k) | Range::Excluded(k) => &k[..],
                 Range::Unbounded => &[],
             };
-            BTree::new(source, table.tree()).estimate(start, end(to))
+            memo.get(table.tree(), start, end(to), source)
         }
         Access::Index { ranges, exact: true, .. } => Ok(ranges.len() as f64),
         Access::Gin { index, plan } => gin::estimate(plan, table.indexes[*index].root, source),
@@ -651,9 +684,9 @@ pub fn estimate(table: &Table, access: &Access, source: &mut impl PageRead) -> R
         Access::Index { index, ranges, .. } => {
             // długa lista IN: wystarczy próbka
             let step = ranges.len().div_ceil(8).max(1);
-            let mut tree = BTree::new(source, Root::Fixed(table.indexes[*index].root));
+            let root = table.indexes[*index].root;
             let sample = ranges.iter().step_by(step);
-            let rows = sample.map(|(from, to)| tree.estimate(from, end(to))).sum::<Result<f64>>()?;
+            let rows = sample.map(|(from, to)| memo.get(Root::Fixed(root), from, end(to), source)).sum::<Result<f64>>()?;
             Ok(rows * step as f64)
         }
     }

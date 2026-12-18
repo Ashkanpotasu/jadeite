@@ -981,7 +981,8 @@ impl<P: PageWrite> Graph<P> {
         for slot in 0..n {
             if let Some(rec) = record(&old, id, slot, &spec)? {
                 let size = rec.size(&spec);
-                end -= size;
+                // rekordy zachodzące na siebie mogą razem nie zmieścić się za slotami
+                end = end.checked_sub(size).filter(|&e| e >= SLOTS + 2 * n).ok_or_else(|| corrupt("node records overlap"))?;
                 buf[end..end + size].copy_from_slice(&old[rec.off..rec.off + size]);
                 put_u16(buf, SLOTS + 2 * slot, end as u16);
             }
@@ -995,13 +996,16 @@ impl<P: PageWrite> Graph<P> {
     fn try_place(&mut self, id: PageId, size: usize) -> Result<Option<(usize, usize)>> {
         let buf = self.page(id)?;
         let n = usize::from(get_u16(buf, OFF_SLOT_COUNT));
+        let (start, dead) = (usize::from(get_u16(buf, OFF_START)), usize::from(get_u16(buf, OFF_DEAD)));
+        if start > PAGE_SIZE || start < SLOTS + 2 * n || dead > PAGE_SIZE - start {
+            return Err(corrupt("malformed node page"));
+        }
         let slot = match (0..n).find(|s| get_u16(buf, SLOTS + 2 * s) == 0) {
             Some(s) => s,
             None if n < MAX_SLOTS => n,
             None => return Ok(None),
         };
         let slots_end = SLOTS + 2 * n.max(slot + 1);
-        let (start, dead) = (usize::from(get_u16(buf, OFF_START)), usize::from(get_u16(buf, OFF_DEAD)));
         if start < slots_end || start - slots_end < size {
             if start + dead < slots_end || start + dead - slots_end < size {
                 return Ok(None);
@@ -1009,7 +1013,9 @@ impl<P: PageWrite> Graph<P> {
             self.compact(id)?;
         }
         let buf = self.write_page(id)?;
-        let off = usize::from(get_u16(buf, OFF_START)) - size;
+        // po kompaktowaniu miejsca może być mniej, niż obiecywał licznik dziur
+        let off = usize::from(get_u16(buf, OFF_START)).checked_sub(size).filter(|&o| o >= slots_end);
+        let off = off.ok_or_else(|| corrupt("wrong count of dead bytes on a node page"))?;
         put_u16(buf, OFF_START, off as u16);
         put_u16(buf, SLOTS + 2 * slot, off as u16);
         if slot == n {
