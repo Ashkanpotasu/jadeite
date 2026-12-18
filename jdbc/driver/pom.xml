@@ -23,10 +23,15 @@
              u użytkownika są opcjonalne – kto ich nie używa, nie ładuje tych klas. -->
         <hibernate.version>7.4.18.Final</hibernate.version>
         <flyway.version>13.15.0</flyway.version>
+        <!-- dialekt dla Spring Boot 2.7 (src/main/hibernate5); ostatnia wersja 5.x -->
+        <hibernate5.version>5.6.15.Final</hibernate5.version>
         <!-- Liquibase od 5.0 ma licencję FSL-1.1 (po 2 latach Apache 2.0); kompilujemy się z nim, ale go nie dołączamy -->
         <liquibase.version>5.0.5</liquibase.version>
         <!-- tylko testy z -Dboot3: wersja ze Spring Boot 3.5 -->
         <liquibase4.version>4.31.1</liquibase4.version>
+        <!-- tylko testy z -Dboot2: wersje ze Spring Boot 2.7 -->
+        <flyway8.version>8.5.13</flyway8.version>
+        <liquibase49.version>4.9.1</liquibase49.version>
         <!-- -Djadeite.native.skip=true: bez budowania biblioteki natywnej;
              -Djadeite.native.dir=<katalog>: gotowe biblioteki wszystkich platform (<katalog>/<platforma>/<plik>, z CI) -->
         <jadeite.native.skip>false</jadeite.native.skip>
@@ -112,6 +117,42 @@
                         </configuration>
                     </execution>
                 </executions>
+            </plugin>
+            <!-- Dialekt Hibernate 5.6. Hibernate 5 i 7 mają klasy o tych samych nazwach, więc nie mogą być razem na jednej
+                 ścieżce klas: ten katalog kompiluje się osobno, z biblioteką podaną jako zależność samej wtyczki. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>hibernate5</id>
+                        <phase>process-classes</phase>
+                        <goals>
+                            <goal>run</goal>
+                        </goals>
+                        <configuration>
+                            <target>
+                                <javac srcdir="${project.basedir}/src/main/hibernate5" destdir="${project.build.outputDirectory}"
+                                       release="${maven.compiler.release}" encoding="UTF-8" debug="true" includeantruntime="false"
+                                       classpathref="maven.plugin.classpath">
+                                    <compilerarg line="-Xlint:all,-processing,-classfile,-path -Werror -proc:none"/>
+                                </javac>
+                            </target>
+                        </configuration>
+                    </execution>
+                </executions>
+                <dependencies>
+                    <dependency>
+                        <groupId>org.hibernate</groupId>
+                        <artifactId>hibernate-core</artifactId>
+                        <version>${hibernate5.version}</version>
+                        <exclusions>
+                            <!-- niepotrzebne do kompilacji, a ich pom-y kierują Mavena do nieczynnego repozytorium -->
+                            <exclusion><groupId>javax.xml.bind</groupId><artifactId>jaxb-api</artifactId></exclusion>
+                            <exclusion><groupId>org.glassfish.jaxb</groupId><artifactId>jaxb-runtime</artifactId></exclusion>
+                        </exclusions>
+                    </dependency>
+                </dependencies>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -250,6 +291,37 @@
                                     <groupId>org.liquibase</groupId>
                                     <artifactId>liquibase-core</artifactId>
                                     <version>${liquibase4.version}</version>
+                                </additionalClasspathDependency>
+                            </additionalClasspathDependencies>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!-- ./mvnw test -Dboot2: testy wtyczek z Flyway 8.5 i Liquibase 4.9 (wersje ze Spring Boot 2.7) -->
+        <profile>
+            <id>boot2</id>
+            <activation><property><name>boot2</name></property></activation>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <classpathDependencyExcludes>
+                                <classpathDependencyExclude>org.liquibase:liquibase-core</classpathDependencyExclude>
+                                <classpathDependencyExclude>org.flywaydb:flyway-core</classpathDependencyExclude>
+                            </classpathDependencyExcludes>
+                            <additionalClasspathDependencies>
+                                <additionalClasspathDependency>
+                                    <groupId>org.liquibase</groupId>
+                                    <artifactId>liquibase-core</artifactId>
+                                    <version>${liquibase49.version}</version>
+                                </additionalClasspathDependency>
+                                <additionalClasspathDependency>
+                                    <groupId>org.flywaydb</groupId>
+                                    <artifactId>flyway-core</artifactId>
+                                    <version>${flyway8.version}</version>
                                 </additionalClasspathDependency>
                             </additionalClasspathDependencies>
                         </configuration>

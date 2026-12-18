@@ -16,7 +16,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import liquibase.Scope;
-import liquibase.changelog.FastCheckService;
 import liquibase.command.CommandScope;
 import liquibase.database.Database;
 import liquibase.database.DatabaseFactory;
@@ -29,6 +28,10 @@ import org.junit.jupiter.api.io.TempDir;
 class LiquibaseTest {
     private static final String CHANGELOG = "liquibase/changelog.xml";
 
+    /** Czy to wczesne Liquibase 4 (bez pamięci „nic do zrobienia”, polecenia łączą się same)? */
+    private static final boolean FOUR_NINE = LiquibaseTest.class.getClassLoader()
+            .getResource("liquibase/changelog/FastCheckService.class") == null;
+
     @TempDir
     Path dir;
 
@@ -39,9 +42,10 @@ class LiquibaseTest {
             Database db = DatabaseFactory.getInstance().findCorrectDatabaseImplementation(new JdbcConnection(c));
             assertEquals("jadeite", db.getShortName(), db.getClass().getName());
             // Liquibase 4 pamięta w procesie „nic do zrobienia” i nie zapomina tego po rollback (przy każdej bazie)
-            Scope.getCurrentScope().getSingleton(FastCheckService.class).clearCache();
+            forgetNothingToDo();
             Scope.child(Scope.Attr.resourceAccessor.name(), new ClassLoaderResourceAccessor(), () -> {
-                CommandScope scope = new CommandScope(command).addArgumentValue("database", db)
+                // Liquibase 4.9 (-Dboot2) łączy się sam i zna tylko adres
+                CommandScope scope = new CommandScope(command).addArgumentValue(FOUR_NINE ? "url" : "database", FOUR_NINE ? url : db)
                         .addArgumentValue("changelogFile", CHANGELOG).setOutput(new java.io.OutputStream() {
                             @Override
                             public void write(int b) {
@@ -53,6 +57,14 @@ class LiquibaseTest {
             });
         }
         return out.toString();
+    }
+
+    /** Przez nazwę: tej klasy nie ma jeszcze w Liquibase 4.9. */
+    private static void forgetNothingToDo() throws ReflectiveOperationException {
+        if (!FOUR_NINE) {
+            Class<?> type = Class.forName("liquibase.changelog.FastCheckService");
+            type.getMethod("clearCache").invoke(Scope.getCurrentScope().getSingleton(type.asSubclass(liquibase.SingletonObject.class)));
+        }
     }
 
     private static List<String> column(String url, String sql) throws SQLException {

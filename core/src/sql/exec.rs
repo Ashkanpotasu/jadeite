@@ -30,8 +30,8 @@ use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::{PageRead, ReadSnapshot, WriteView};
 use crate::rowlock::{self, Mode};
 
-pub use describe::Description;
-pub(super) use describe::{describe, infer, unset};
+pub use describe::{Description, Open, Settled};
+pub(super) use describe::{describe, infer, preferred_moment, unset};
 
 // ---------------------------------------------------------------- wynik zapytania
 

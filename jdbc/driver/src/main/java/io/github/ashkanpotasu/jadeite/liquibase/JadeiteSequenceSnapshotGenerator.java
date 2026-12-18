@@ -34,7 +34,15 @@ public class JadeiteSequenceSnapshotGenerator extends SequenceSnapshotGenerator 
 
     @Override
     protected SqlStatement getSelectSequenceStatement(Schema schema, Database database) {
-        String name = schema.getName() != null ? schema.getName() : database.getDefaultSchemaName();
-        return new RawParameterizedSqlStatement(SQL, name);
+        return new RawParameterizedSqlStatement(SQL, name(schema, database));
+    }
+
+    /** To samo dla starszych Liquibase 4 (np. 4.9 ze Spring Boot 2.7), gdzie zapytanie jest tekstem; w nowych jej nie ma. */
+    protected String getSelectSequenceSql(Schema schema, Database database) {
+        return SQL.replace("?", "'" + name(schema, database).replace("'", "''") + "'");
+    }
+
+    private static String name(Schema schema, Database database) {
+        return schema.getName() != null ? schema.getName() : database.getDefaultSchemaName();
     }
 }

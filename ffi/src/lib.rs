@@ -29,7 +29,7 @@ use wire::{In, Out, sql_error};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Wersja protokołu między tą biblioteką a `Engine.PROTOCOL`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 19;
+pub const PROTOCOL: u32 = 20;
 
 /// Flaga `jd_execute`: zapytanie o metadane (protokół 10).
 const CATALOG: u32 = 1;
@@ -323,7 +323,7 @@ pub unsafe extern "C" fn jd_execute(
     reply(out_len, |out| {
         // SAFETY: jak w opisie funkcji
         let sql = unsafe { text(sql, sql_len)? };
-        let params = In::new(unsafe { bytes(params, params_len) }).values()?;
+        let params = In::new(unsafe { bytes(params, params_len) }).params()?;
         let (c, running) = conn_running(conn)?;
         let interrupt = running.start(statement);
         if flags & CANCELLED != 0 {
@@ -331,8 +331,8 @@ pub unsafe extern "C" fn jd_execute(
         }
         let mut active = Active { interrupt, left: (timeout > 0).then(|| Duration::from_millis(timeout)) };
         let outcome = active.run(|| match flags & CATALOG != 0 {
-            true => jadeite::catalog_scope(|| lock(&c).execute(sql, &params)),
-            false => lock(&c).execute(sql, &params),
+            true => jadeite::catalog_scope(|| lock(&c).execute(sql, params)),
+            false => lock(&c).execute(sql, params),
         })?;
         match outcome {
             Outcome::Count(n) => {
@@ -431,9 +431,9 @@ pub unsafe extern "C" fn jd_describe(
     reply(out_len, |out| {
         // SAFETY: jak w opisie funkcji
         let sql = unsafe { text(sql, sql_len)? };
-        let params = In::new(unsafe { bytes(params, params_len) }).values()?;
+        let params = In::new(unsafe { bytes(params, params_len) }).params()?;
         let c = self::conn(conn)?;
-        let d = lock(&c).describe(sql, &params)?;
+        let d = lock(&c).describe(sql, &params.values)?;
         out.u32(d.params.len() as u32);
         d.params.iter().for_each(|t| out.data_type(*t));
         out.u8(u8::from(d.columns.is_some()));
@@ -744,6 +744,58 @@ mod tests {
         assert_eq!(describe("INSERT INTO t VALUES ($1, $2)", NO_PARAMS), Err("08P01".into()));
         assert_eq!(describe("SELECT * FROM missing WHERE $1 = $2", &two.0), Err("42P01".into()));
         assert_eq!(describe("SELECT 1", &[9]), Err("08P01".into()));
+        call(|len| unsafe { jd_close(c, len) }).unwrap();
+    }
+
+    /// O znaczeniu wartości bez typu decyduje instrukcja; pamięć typów nie może przeżyć zmiany schematu.
+    #[test]
+    fn open_parameters_take_the_type_of_their_place() {
+        let c = open(Path::new("mem:"), &[]).unwrap();
+        let run = |sql: &str, params: &[u8]| execute(c, sql, params, 10);
+        let moment = |local: i64, instant: i64| {
+            let mut p = Out::default();
+            p.u32(1);
+            p.u8(29);
+            p.value(&jadeite::Value::Timestamp(local));
+            p.i64(instant);
+            p.0
+        };
+        let text = |s: &str| {
+            let mut p = Out::default();
+            p.u32(1);
+            p.u8(28);
+            p.str(s);
+            p.0
+        };
+        let count = |sql: &str| u64::from_le_bytes(run(sql, NO_PARAMS).unwrap()[1..].try_into().unwrap());
+        run("CREATE TABLE t (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, at TIMESTAMPTZ, j JSONB)", NO_PARAMS).unwrap();
+        let insert = "INSERT INTO t (at) VALUES ($1)";
+        run(insert, &moment(0, 60_000_000)).unwrap();
+        run(insert, &moment(0, 60_000_000)).unwrap();
+        assert_eq!(count("DELETE FROM t WHERE at = '1970-01-01 00:01:00+00'"), 2);
+        // ten sam tekst instrukcji, inny typ kolumny: w transakcji, po niej i po jej wycofaniu
+        let alter = "ALTER TABLE t ALTER COLUMN at TYPE TIMESTAMP";
+        call(|len| unsafe { jd_set(c, 1, 0, len) }).unwrap();
+        run(alter, NO_PARAMS).unwrap();
+        run(insert, &moment(0, 60_000_000)).unwrap();
+        assert_eq!(count("DELETE FROM t WHERE at = '1970-01-01 00:00:00'"), 1);
+        call(|len| unsafe { jd_rollback(c, len) }).unwrap();
+        run(insert, &moment(0, 60_000_000)).unwrap();
+        assert_eq!(count("DELETE FROM t WHERE at = '1970-01-01 00:01:00+00'"), 1);
+        run(alter, NO_PARAMS).unwrap();
+        call(|len| unsafe { jd_commit(c, len) }).unwrap();
+        run(insert, &moment(0, 60_000_000)).unwrap();
+        assert_eq!(count("DELETE FROM t WHERE at = '1970-01-01 00:00:00'"), 1);
+        call(|len| unsafe { jd_commit(c, len) }).unwrap();
+
+        run("INSERT INTO t (j) VALUES ($1)", &text("{\"a\": [1]}")).unwrap();
+        assert_eq!(count("DELETE FROM t WHERE j @> '{\"a\": [1]}'"), 1);
+        // zły tekst przerywa transakcję jak każdy błąd instrukcji, a błąd samej instrukcji zostaje jej błędem
+        assert_eq!(run("INSERT INTO t (j) VALUES ($1)", &text("{")), Err("22P02".into()));
+        assert_eq!(run("SELECT 1", NO_PARAMS), Err("25P02".into()));
+        assert_eq!(run("SELECT $1", &text("x")), Err("25P02".into()));
+        call(|len| unsafe { jd_rollback(c, len) }).unwrap();
+        assert_eq!(run("SELECT * FROM missing WHERE a = $1", &text("x")), Err("42P01".into()));
         call(|len| unsafe { jd_close(c, len) }).unwrap();
     }
 

@@ -1,0 +1,83 @@
+# Ten sam schemat co migracje Flyway (db/migration), zapisany zmianami opisowymi Liquibase.
+databaseChangeLog:
+  - changeSet:
+      id: 1-shop
+      author: jadeite
+      changes:
+        - createTable:
+            tableName: customer
+            columns:
+              - column: { name: id, type: BIGINT, autoIncrement: true, constraints: { primaryKey: true } }
+              - column: { name: name, type: VARCHAR(200), constraints: { nullable: false, unique: true } }
+              - column: { name: status, type: VARCHAR(20), constraints: { nullable: false } }
+              - column: { name: created_at, type: TIMESTAMP(6) WITH TIME ZONE, constraints: { nullable: false } }
+        - createSequence: { sequenceName: hibernate_sequence }
+        - createTable:
+            tableName: product
+            columns:
+              - column: { name: id, type: BIGINT, constraints: { primaryKey: true } }
+              - column: { name: name, type: VARCHAR(255), constraints: { nullable: false } }
+              - column: { name: price, type: 'DECIMAL(10, 2)' }
+              - column: { name: kind, type: INT }
+              - column: { name: released, type: DATE }
+              - column: { name: starts, type: TIMESTAMP(6) }
+              - column: { name: opens, type: TIME(0) }
+              - column: { name: announced, type: TIMESTAMP(6) WITH TIME ZONE }
+              - column: { name: length, type: BIGINT }
+              - column: { name: available, type: BOOLEAN, defaultValueBoolean: true, constraints: { nullable: false } }
+              - column: { name: rating, type: DOUBLE, constraints: { nullable: false } }
+              - column: { name: weight, type: REAL }
+              - column: { name: stock, type: SMALLINT }
+              - column: { name: code, type: CHAR(1), constraints: { nullable: false } }
+              - column: { name: external_id, type: UUID, constraints: { nullable: false, unique: true } }
+              - column: { name: description, type: CLOB }
+              - column: { name: picture, type: BLOB }
+              - column: { name: thumbnail, type: BLOB }
+              - column: { name: recording, type: BLOB }
+              - column: { name: transcript, type: CLOB }
+              - column: { name: attributes, type: JSONB }
+              - column: { name: version, type: BIGINT, constraints: { nullable: false } }
+        - createTable:
+            tableName: product_label
+            columns:
+              - column:
+                  name: product_id
+                  type: BIGINT
+                  constraints: { nullable: false, foreignKeyName: product_label_product_fk, references: product(id) }
+              - column: { name: label, type: VARCHAR(255) }
+
+  - changeSet:
+      id: 2-payments
+      author: jadeite
+      # warunki, które Liquibase dla PostgreSQL sprawdza w jego katalogu systemowym
+      preConditions:
+        - sequenceExists: { sequenceName: hibernate_sequence }
+        - columnExists: { tableName: product, columnName: attributes }
+        - not:
+            - tableExists: { tableName: payment }
+      changes:
+        - createTable:
+            tableName: payment
+            columns:
+              - column: { name: id, type: BIGINT, constraints: { primaryKey: true } }
+              - column: { name: amount, type: 'DECIMAL(19, 2)' }
+              - column:
+                  name: customer_id
+                  type: BIGINT
+                  constraints: { nullable: false, foreignKeyName: payment_customer_fk, references: customer(id) }
+        - createTable:
+            tableName: card_payment
+            columns:
+              - column:
+                  name: id
+                  type: BIGINT
+                  constraints: { primaryKey: true, foreignKeyName: card_payment_fk, references: payment(id) }
+              - column: { name: number, type: VARCHAR(255) }
+        - createTable:
+            tableName: transfer_payment
+            columns:
+              - column:
+                  name: id
+                  type: BIGINT
+                  constraints: { primaryKey: true, foreignKeyName: transfer_payment_fk, references: payment(id) }
+              - column: { name: iban, type: VARCHAR(255) }

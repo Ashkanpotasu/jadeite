@@ -2,7 +2,7 @@
 
 ## Java (JDBC)
 
-Jadeite needs **Java 17 or newer** (versions before 0.7.0 need Java 22). Add the driver:
+Jadeite needs **Java 17 or newer** from version 0.7.0, which is not released yet; 0.6.0 needs **Java 22 or newer**. Add the driver:
 
 === "Maven"
 
@@ -10,14 +10,14 @@ Jadeite needs **Java 17 or newer** (versions before 0.7.0 need Java 22). Add the
     <dependency>
         <groupId>io.github.ashkanpotasu</groupId>
         <artifactId>jadeite</artifactId>
-        <version>0.5.0</version>
+        <version>0.6.0</version>
     </dependency>
     ```
 
 === "Gradle"
 
     ```kotlin
-    implementation("io.github.ashkanpotasu:jadeite:0.5.0")
+    implementation("io.github.ashkanpotasu:jadeite:0.6.0")
     ```
 
 The JAR contains the native library for Linux (glibc 2.28+ and Alpine/musl), macOS 11+ and Windows, each on x64
@@ -93,9 +93,10 @@ spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 
 That is all:
 
-- **Hibernate 6.6+** picks `JadeiteDialect` automatically. `ddl-auto=validate` and `create-drop` work.
-- **Flyway 11+** finds Jadeite support in the driver JAR. Write migrations as you would for PostgreSQL.
-- **Liquibase 4.31+ and 5** also find it (use `dbms: jadeite` in changelogs). Portable types work (`BLOB` → `bytea`,
+- **Spring Boot 4, 3.5 and 2.7** are tested with every change (3.5 and 2.7 since 0.7.0), all on Java 17 or newer.
+- **Hibernate 6.6+** and **5.6** (0.7.0) pick the Jadeite dialect automatically. `ddl-auto=validate` and `create-drop` work.
+- **Flyway 8.5+** finds Jadeite support in the driver JAR. Write migrations as you would for PostgreSQL.
+- **Liquibase 4.9+ and 5** also find it (use `dbms: jadeite` in changelogs). Portable types work (`BLOB` → `bytea`,
   `CLOB` → `text`, `autoIncrement` → identity). Liquibase 5 is licensed under FSL, so the driver does not bundle it;
   add `spring-boot-starter-liquibase` yourself.
 - Spring Boot needs `driver-class-name`, because it guesses the driver only for databases on its own list.
@@ -119,7 +120,8 @@ spring.datasource.hikari.connection-init-sql=SET TIME ZONE 'Europe/Warsaw'
 ```
 
 The zone affects SQL (`now()::date`, `date_trunc`, literals without an offset), `getString` and `LocalDateTime`. `OffsetDateTime`, `Instant` and
-`Timestamp` always represent the same instant, so most applications can leave the session in UTC.
+`Timestamp` always represent the same instant, so most applications can leave the session in UTC. Before 0.7.0, `Timestamp` written to a
+`timestamptz` column was shifted when the JVM did not run in UTC.
 
 ## Driver-specific features
 

@@ -126,6 +126,15 @@ final class Wire {
 
     // ---- zapis (parametry, ustawienia) ----
 
+    /** Parametr bez typu, jak literał {@code '...'}: typ wyznacza miejsce w instrukcji (np. kolumna {@code jsonb}). */
+    record Untyped(String text) {}
+
+    /**
+     * {@code java.sql.Timestamp} albo {@code Date}: w miejscu typu {@code timestamptz} znaczy chwilę, w innych – czas lokalny JVM
+     * ({@code LocalDateTime}, {@code LocalDate}). Tak samo działa sterownik PostgreSQL, który wysyła te wartości bez typu.
+     */
+    record Moment(Object local, Instant instant) {}
+
     /** Rosnący bufor little-endian. */
     static final class Writer {
         private byte[] buf = new byte[64];
@@ -257,6 +266,10 @@ final class Wire {
                 u8(13).u64(Long.reverseBytes(u.getMostSignificantBits())).u64(Long.reverseBytes(u.getLeastSignificantBits()));
             } else if (o instanceof LocalDate d) {
                 u8(9).u32(epochDay(d));
+            } else if (o instanceof Untyped t) {
+                u8(28).str(t.text());
+            } else if (o instanceof Moment m) {
+                u8(29).value(m.local()).u64(micros(m.instant()));
             } else if (o instanceof java.sql.Date d) {
                 u8(9).u32(epochDay(d.toLocalDate()));
             } else if (o instanceof LocalTime t) {

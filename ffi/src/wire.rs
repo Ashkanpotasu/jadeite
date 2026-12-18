@@ -16,6 +16,10 @@
 //!          – od Rusta do Javy jeszcze tekst jak w PostgreSQL (napis)
 //! 26 jsonpath napis (kanoniczny tekst ścieżki)
 //! ```
+//! Tylko parametr instrukcji (typ wyznacza miejsce, w którym stoi – [`Open`]):
+//! ```text
+//! 28 tekst bez typu, napis | 29 chwila z Javy [wartość w czasie lokalnym JVM][ta sama chwila: mikrosekundy UTC i64]
+//! ```
 //! Typ kolumny: bajt rodzaju + parametry.
 //! ```text
 //! 0 boolean | 1 smallint | 2 integer | 3 bigint | 4 double | 5 text | 6 varchar [n u32, 0 = bez limitu]
@@ -27,7 +31,7 @@
 //! ```
 
 use jadeite::{
-    Array, BitString, ColumnInfo, DataType, Dimension, Error, HalfVec, Interval, IntervalFields, Json, Jsonb, Numeric, SparseVec,
+    Array, BitString, ColumnInfo, DataType, Dimension, Error, HalfVec, Interval, IntervalFields, Json, Jsonb, Numeric, Open, SparseVec,
     SqlError, TsQuery, TsVector, Value, Vector,
 };
 
@@ -452,18 +456,50 @@ impl<'a> In<'a> {
     }
 
     /// Lista parametrów: `[n u32][wartości]`.
-    pub fn values(&mut self) -> Result<Vec<Value>, Error> {
+    pub fn params(&mut self) -> Result<Params, Error> {
         let n = self.u32()? as usize;
         // każda wartość to co najmniej 1 bajt – ochrona przed ogromną alokacją ze złej długości
         if n > self.buf.len() {
             return Err(protocol("too many values"));
         }
-        let values = (0..n).map(|_| self.value()).collect::<Result<Vec<_>, _>>()?;
+        let mut params = Params { values: Vec::with_capacity(n), open: Vec::new() };
+        for i in 0..n {
+            let open = match self.buf[..] {
+                [28, ..] => {
+                    self.u8()?;
+                    Open::Text(self.str()?.to_string())
+                }
+                [29, ..] => {
+                    self.u8()?;
+                    Open::Moment { local: self.value()?, instant: self.i64()? }
+                }
+                _ => {
+                    params.values.push(self.value()?);
+                    continue;
+                }
+            };
+            params.values.push(Value::Null);
+            params.open.push((i, open));
+        }
         if !self.is_empty() {
             return Err(protocol("trailing bytes"));
         }
-        Ok(values)
+        Ok(params)
     }
+}
+
+#[cfg(test)]
+impl In<'_> {
+    fn values(&mut self) -> Result<Vec<Value>, Error> {
+        self.params().map(|p| p.values)
+    }
+}
+
+/// Parametry instrukcji. Na miejscach z `open` w `values` stoi NULL, dopóki instrukcja nie wyznaczy ich typu.
+#[derive(Debug, Default, PartialEq)]
+pub struct Params {
+    pub values: Vec<Value>,
+    pub open: Vec<(usize, Open)>,
 }
 
 fn elem_kind(t: DataType) -> u8 {
@@ -597,6 +633,25 @@ mod tests {
         for n in 0..out.0.len() {
             assert!(In::new(&out.0[..n]).values().is_err(), "{n}");
         }
+    }
+
+    #[test]
+    fn open_parameters_wait_for_their_type() {
+        let mut out = Out::default();
+        out.u32(3);
+        out.u8(28);
+        out.str("a");
+        out.value(&Value::Integer(1));
+        out.u8(29);
+        out.value(&Value::Date(2));
+        out.i64(3);
+        let open = vec![(0, Open::Text("a".into())), (2, Open::Moment { local: Value::Date(2), instant: 3 })];
+        assert_eq!(In::new(&out.0).params().unwrap(), Params { values: vec![Value::Null, Value::Integer(1), Value::Null], open });
+        for n in 0..out.0.len() {
+            assert_eq!(In::new(&out.0[..n]).params().unwrap_err().sqlstate(), "08P01", "{n}");
+        }
+        // tylko jako cały parametr: nie w środku innego ani w tablicy
+        assert_eq!(In::new(&[1, 0, 0, 0, 29, 28, 0, 0, 0, 0]).params().unwrap_err().sqlstate(), "08P01");
     }
 
     #[test]

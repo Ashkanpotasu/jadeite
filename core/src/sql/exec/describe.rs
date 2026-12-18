@@ -3,14 +3,18 @@
 //! Parametr bez wartości przechodzi zwykłe wiązanie jak literał bez typu. Pierwsze miejsce, które nadaje mu typ z kontekstu
 //! ([`coerce`](crate::sql::expr::coerce)), zapisuje ten typ w zmiennej wątku – tak samo działa PostgreSQL. Zmiany danych mają tu
 //! własne, krótkie wiązanie na widoku tylko do odczytu: opis nie może czekać na pisarza ani niczego zapisać.
+//!
+//! Z tego samego opisu korzysta [`Open`]: wartość z Javy, której znaczenie zależy od typu oczekiwanego w danym miejscu.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use super::*;
 
 thread_local! {
     /// Typy parametrów opisywanej instrukcji; `None` poza [`describe`].
     static TYPES: RefCell<Option<Vec<Option<DataType>>>> = const { RefCell::new(None) };
+    /// Opis służy do nadania wartości [`Open`], nie metadanym.
+    static SETTLING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Parametr bez wartości: w opisywanej instrukcji z typem, jeśli już go zna; poza opisem zwykły NULL.
@@ -38,6 +42,71 @@ pub struct Description {
     pub params: Vec<DataType>,
     /// Kolumny wyniku; `None`, gdy instrukcja nie zwraca wierszy.
     pub columns: Option<Vec<ColumnInfo>>,
+}
+
+/// Typ, który `date_trunc` daje argumentowi bez typu. W PostgreSQL to `timestamptz`, ale jego sterownik ustawia strefę sesji na strefę
+/// JVM, a u nas sesja jest w UTC: dzień liczony z chwili byłby dniem w UTC. Dlatego `Timestamp` zostaje tu czasem lokalnym.
+pub(in crate::sql) fn preferred_moment() -> DataType {
+    if SETTLING.get() { DataType::Timestamp(6) } else { DataType::Timestamptz(6) }
+}
+
+/// Typy parametrów zapamiętane dla ostatniej instrukcji połączenia: ta sama instrukcja w pętli nie jest opisywana co raz.
+#[derive(Debug, Default)]
+pub struct Settled {
+    sql: String,
+    schema: u64,
+    given: Vec<Option<DataType>>,
+    types: Vec<DataType>,
+}
+
+impl Settled {
+    /// `schema` to wersja schematu; `None` = transakcja sama go zmieniła, więc niczego nie pamiętamy.
+    pub(in crate::sql) fn types(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        schema: Option<u64>,
+        describe: impl FnOnce() -> Result<Description>,
+    ) -> &[DataType] {
+        let same = schema == Some(self.schema) && self.sql == sql && self.given.iter().copied().eq(params.iter().map(Value::data_type));
+        if !same {
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    SETTLING.set(false);
+                }
+            }
+            SETTLING.set(true);
+            let _reset = Reset;
+            // błąd samej instrukcji zgłosi jej wykonanie
+            self.types = describe().map(|d| d.params).unwrap_or_default();
+            self.given = params.iter().map(Value::data_type).collect();
+            self.schema = schema.unwrap_or(u64::MAX); // takiej wersji nie ma żaden plik
+            self.sql.clear();
+            self.sql.push_str(sql);
+        }
+        &self.types
+    }
+}
+
+/// Wartość parametru JDBC, o której znaczeniu decyduje miejsce w instrukcji (pgjdbc wysyła takie wartości bez typu).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Open {
+    /// Tekst bez typu, jak literał `'...'` (`setObject(x, Types.OTHER)`), np. dla kolumny `jsonb`.
+    Text(String),
+    /// `java.sql.Timestamp` i `java.sql.Date`: dla `timestamptz` ta sama chwila, dla innych typów czas lokalny JVM.
+    Moment { local: Value, instant: i64 },
+}
+
+impl Open {
+    /// Wartość dla miejsca, które oczekuje typu `t`.
+    pub(in crate::sql) fn settle(self, t: DataType) -> Result<Value> {
+        match (self, t) {
+            (Open::Moment { instant, .. }, DataType::Timestamptz(_)) => Ok(Value::Timestamptz(instant)),
+            (Open::Moment { local, .. }, _) => Ok(local),
+            (Open::Text(s), t) => crate::sql::types::parse_text(&s, t.general()),
+        }
+    }
 }
 
 pub(in crate::sql) fn describe<P: PageRead>(p: &mut P, env: Env, stmt: &Statement, returns_rows: bool) -> Result<Description> {

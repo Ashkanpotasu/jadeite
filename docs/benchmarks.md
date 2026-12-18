@@ -428,3 +428,14 @@ Baza w pamięci, jeden wątek, najlepszy z 3–4 przebiegów, dwie rundy na zmia
 | tekst 1 MB | 104 µs | 105 µs | 104 µs | 103 µs |
 
 Pierwsza wersja JNI pytała JVM o długość tablic i kopiowała też puste: najmniejsze wywołanie 235 ns. Teraz długości podaje Java.
+
+## 19i: parametr `java.sql.Timestamp` (18 grudnia 2026, macOS arm64)
+
+Typ takiego parametru wyznacza instrukcja, więc rdzeń musi ją najpierw opisać. Połączenie pamięta typy ostatniej instrukcji.
+
+| Operacja z parametrem `Timestamp` | Przed (czas lokalny) | Opis za każdym razem | Z pamięcią typów |
+|---|---|---|---|
+| SELECT po kluczu | 0,62 µs | 1,25 µs | 0,76 µs |
+| UPDATE po kluczu | 1,66 µs | 2,0–2,3 µs | 1,74 µs |
+
+Instrukcje bez takich parametrów nie płacą nic.

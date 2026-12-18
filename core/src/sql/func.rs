@@ -652,7 +652,7 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
         }
         ("date_trunc", 2) => {
             let field = text(args.remove(0))?;
-            let (e, t) = fail.keep(coerce(args.remove(0), DataType::Timestamptz(6)))?;
+            let (e, t) = fail.keep(coerce(args.remove(0), super::exec::preferred_moment()))?;
             let t = match t {
                 Ty::Is(DataType::Timestamp(_)) => DataType::Timestamp(6),
                 Ty::Is(DataType::Timestamptz(_)) => DataType::Timestamptz(6),

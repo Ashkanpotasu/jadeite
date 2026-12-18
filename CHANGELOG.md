@@ -13,6 +13,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **Java 17 and 21**: the JDBC driver and its Hibernate, Flyway and Liquibase integrations now run on Java 17 and later; before, they needed
   Java 22. The same JAR uses JNI on Java 17 to 21 and, as before, the Foreign Function & Memory API on Java 22 and later. A JNI call costs about
   0.07 µs more, so a read by primary key takes about 15% longer; large results are equally fast.
+- **Spring Boot 2.7** on Java 17 and later: Hibernate 5.6 (a separate dialect, `JadeiteHibernate5Dialect`, chosen automatically), Flyway 8.5, 9 and
+  10, and Liquibase 4.9. A bulk HQL `update` or `delete` of entities with joined inheritance also works there.
 - **`WITH` before `INSERT`, `UPDATE`, `DELETE` and `MERGE`**, for example
   `WITH old AS (DELETE FROM orders WHERE ... RETURNING *) INSERT INTO archive SELECT * FROM old`. `WITH RECURSIVE` works too.
   As in PostgreSQL, every part reads the state before the statement, the reported row count is that of the main statement, and
@@ -47,6 +49,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   row gives `21000`.
 - JDBC: `Connection.prepareCall` runs plain SQL like `prepareStatement`. `{call ...}`, output parameters and named parameters remain
   unsupported (`0A000`).
+- JDBC: `setObject(i, value, Types.OTHER)` leaves the choice of the SQL type to the statement, like pgjdbc. Libraries such as
+  hypersistence-utils write `jsonb` this way; text also works for `uuid`, `interval`, arrays and other types.
 - Regular expressions: the newline modes `p`, `m` and `s`, both as flags of the `regexp_*` functions and inside the pattern (`(?p)`).
 
 ### Changed
@@ -61,6 +65,11 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Fixed
 
+- **`java.sql.Timestamp` and `java.sql.Date` in `timestamptz` columns**: the driver sent the local time of the JVM, so outside UTC the stored
+  instant was shifted by the offset of the JVM's zone, and comparisons with such a parameter used the shifted value. Now the instant is kept, as in
+  pgjdbc. `timestamp` columns still get the local time. **Upgrading:** values stored this way by earlier versions stay shifted and
+  must be corrected by the application. `OffsetDateTime`, `Instant` and JVMs running in UTC were not affected, nor was Hibernate 6 and later, which
+  does not use `Timestamp` for these columns.
 - **Spring Boot 3 works**: the Hibernate dialect failed to load with Hibernate 6 (`NoClassDefFoundError: H2DurationIntervalSecondJdbcType`).
   Hibernate 6.6 and 7, Flyway 11 and later, and Liquibase 4 and 5 are now tested.
 - Liquibase 4 no longer fails to start, for any database, when the driver JAR is on the class path.
@@ -78,11 +87,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
       the path is read.
     - An expression index on a `jsonb_path_*` function whose results change because of these fixes must be recreated (`DROP INDEX`, `CREATE INDEX`).
 
-## [0.6.0] – finished, not yet published
-
-> **Release delayed.** Version 0.6.0 is finished, but it is not in Maven Central yet: the native libraries for 8 platforms make
-> each release about 17 MB, and the monthly publishing limit for December is used up. It will be published as soon as that is
-> resolved, in January 2027 at the latest. Until then, use 0.5.0.
+## [0.6.0] – 2026-12-18
 
 Focus: PostgreSQL features that applications ask for (upsert, `MERGE`, time zones), a more complete JDBC driver, and speed.
 
@@ -572,8 +577,8 @@ First public release.
   Flyway 12+ and Liquibase 5+ plugins, all inside the driver JAR.
 - **Tested** with a Spring Boot application using Hibernate with Flyway, and the same application with Liquibase.
 
-[0.7.0]: https://github.com/Ashkanpotasu/jadeite/compare/a497a08...main
-[0.6.0]: https://github.com/Ashkanpotasu/jadeite/compare/v0.5.0...a497a08
+[0.7.0]: https://github.com/Ashkanpotasu/jadeite/compare/v0.6.0...main
+[0.6.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.6.0
 [0.5.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.5.0
 [0.4.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.3.0

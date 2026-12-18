@@ -786,3 +786,17 @@ lista funkcji jest tylko w `Native.java` i w `jd_call`. Warstwa JNI jest napisan
   sprawdza, że gotowy JAR wybiera właściwą drogę.
 
 Pomiary: [`benchmarks.md`](benchmarks.md), „19h”.
+
+## 19i: Spring Boot 2.7 (18 grudnia 2026)
+
+Wariant C z [`older-java.md`](older-java.md): starsze projekty, które przeszły już na Javę 17.
+
+- **Hibernate 5.6**: osobny `JadeiteHibernate5Dialect` w `jdbc/driver/src/main/hibernate5`. Hibernate 5 i 7 mają klasy o tych samych nazwach, więc ten katalog kompiluje osobno wtyczka
+  antrun z biblioteką 5.6. Hibernate 5 nie szuka `DialectResolver` przez `META-INF/services`; zgłasza go `JadeiteServiceContributor`. Zmiana wielu wierszy encji
+  z dziedziczeniem `JOINED` idzie przez `WITH` zamiast tabeli tymczasowej.
+- **Flyway 8.5 i 9**: dwie metody, które są tam abstrakcyjne, a w nowych wersjach ich nie ma. **Liquibase 4.9**: tekstowa wersja zapytania o sekwencje i błąd opakowany dwa razy.
+- **Parametry, o których typie decyduje instrukcja** (`Open` w rdzeniu, protokół 20): `setObject(x, Types.OTHER)` oraz `java.sql.Timestamp` i `Date`. Dotąd `Timestamp` szedł jako czas lokalny
+  JVM, więc w kolumnie `timestamptz` chwila była poza UTC przesunięta; CI działa w UTC, dlatego nikt tego nie widział. `spring2-test` działa teraz w strefie Europe/Warsaw.
+  Koszt: około 0,1 µs na wykonanie (typy ostatniej instrukcji pamięta połączenie; bez tego 0,3–0,6 µs). `date_trunc(.., ?)` świadomie zostaje przy czasie lokalnym.
+- Testy: moduł `jdbc/spring2-test` (w zwykłym `./mvnw test`), a `-Dboot2` uruchamia testy sterownika z Flyway 8.5 i Liquibase 4.9. W Liquibase 4.9 warunek `foreignKeyConstraintExists` bez
+  nazwy tabeli nie działa w żadnej bazie (sprawdzone na H2).

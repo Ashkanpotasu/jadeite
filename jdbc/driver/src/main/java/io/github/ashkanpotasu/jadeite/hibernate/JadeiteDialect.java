@@ -12,7 +12,7 @@ import org.hibernate.type.descriptor.jdbc.NClobJdbcType;
 import org.hibernate.type.descriptor.jdbc.spi.JdbcTypeRegistry;
 
 /**
- * Dialekt Hibernate (6.6 i 7) dla Jadeite. SQL Jadeite to dialekt PostgreSQL, więc to {@link PostgreSQLDialect}
+ * Dialekt Hibernate (6.6 i 7; dla 5.6: {@code JadeiteHibernate5Dialect}) dla Jadeite. SQL Jadeite to dialekt PostgreSQL, więc to {@link PostgreSQLDialect}
  * z poprawkami tam, gdzie Jadeite czegoś jeszcze nie ma. Hibernate wybiera go sam ({@link JadeiteDialectResolver});
  * ustawiać {@code hibernate.dialect} nie trzeba.
  *

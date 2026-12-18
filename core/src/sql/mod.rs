@@ -56,7 +56,7 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, RwLock};
 
-pub use exec::{ColumnInfo, Description, Row, Rows};
+pub use exec::{ColumnInfo, Description, Open, Row, Rows, Settled};
 pub use catalog::KeyOpt;
 pub use interval::{Interval, IntervalFields};
 pub use json::{Json, Jsonb};
@@ -384,6 +384,27 @@ impl Shared {
         let _zone = zone::enter(&settings.zone);
         let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None };
         exec::describe(p, env, &prepared.0.stmt, prepared.returns_rows()).map_err(|e| e.with_char_position(sql))
+    }
+
+    /// Wstawia do `params` (na razie NULL-e) wartości `open`, których typ wyznacza instrukcja – patrz [`Open`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_in<P: PageRead>(
+        &self,
+        p: &mut P,
+        private: bool,
+        sql: &str,
+        params: &mut [Value],
+        open: Vec<(usize, Open)>,
+        settings: &Settings,
+        settled: &mut Settled,
+    ) -> Result<()> {
+        let schema = (!private).then(|| p.header().schema_version);
+        let types = settled.types(sql, params, schema, || self.describe_in(p, private, sql, params, settings));
+        let _zone = zone::enter(&settings.zone);
+        for (i, value) in open {
+            params[i] = value.settle(types.get(i).copied().unwrap_or(DataType::Text))?;
+        }
+        Ok(())
     }
 
     /// Dowolna instrukcja w transakcji piszącej, rozpoczętej w chwili `started`

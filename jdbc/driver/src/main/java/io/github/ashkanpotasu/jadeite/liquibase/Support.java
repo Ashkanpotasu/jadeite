@@ -59,7 +59,11 @@ final class Support {
      * jak PostgreSQL; transakcja jest już wycofana. Błąd migracji przerywa Liquibase, zanim dojdzie do {@code commit}.
      */
     static boolean isCommitAfterError(DatabaseException e) {
-        return e.getCause() instanceof SQLException sql && IN_FAILED_TRANSACTION.equals(sql.getSQLState());
+        Throwable cause = e;
+        while (cause instanceof DatabaseException) { // Liquibase 4.9 opakowuje błąd dwa razy
+            cause = cause.getCause();
+        }
+        return cause instanceof SQLException sql && IN_FAILED_TRANSACTION.equals(sql.getSQLState());
     }
 
     private static boolean exists(String name) {

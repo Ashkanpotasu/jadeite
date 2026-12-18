@@ -17,13 +17,13 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use jadeite::{
-    ColumnInfo, Db, Description, Error, IndexInfo, Options, ReadTransaction, Row, RowLock, Rows, RowsZone, SavepointCommand, SessionHandle, SettingsMark,
+    ColumnInfo, Db, Description, Error, IndexInfo, Options, ReadTransaction, Row, RowLock, Rows, RowsZone, SavepointCommand, SessionHandle, Settled, SettingsMark,
     StatementInfo, SyncMode, Transaction, Value,
 };
 use self_cell::self_cell;
 use zeroize::Zeroizing;
 
-use crate::wire::{In, sql_error};
+use crate::wire::{In, Params, sql_error};
 
 type Tx<'a> = Option<Transaction<'a>>;
 type RowsOf<'a> = Rows<'a>;
@@ -143,6 +143,8 @@ pub struct Conn {
     savepoints: Vec<Savepoint>,
     /// Licznik nazw savepointów w transakcji rdzenia (nazwy użytkownika mogą się powtarzać).
     next_savepoint: u64,
+    /// Typy wartości, o których decyduje instrukcja ([`Params::open`]), zapamiętane dla ostatniej.
+    settled: Settled,
 }
 
 /// Savepoint połączenia. Utworzony przed pierwszym zapisem transakcji (READ COMMITTED bierze pisarza leniwie)
@@ -172,6 +174,7 @@ impl Conn {
             block: false,
             savepoints: Vec::new(),
             next_savepoint: 0,
+            settled: Settled::default(),
         }
     }
 
@@ -186,8 +189,8 @@ impl Conn {
         self.writer.is_some() || self.reader.is_some() || self.failed || !self.savepoints.is_empty() || self.session.holds_locks()
     }
 
-    pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Outcome, Error> {
-        let result = self.run(sql, params);
+    pub fn execute(&mut self, sql: &str, params: Params) -> Result<Outcome, Error> {
+        let result = self.settle(sql, params).and_then(|params| self.run(sql, &params));
         if result.is_err() {
             self.on_error();
         }
@@ -202,6 +205,21 @@ impl Conn {
                 self.end();
             }
         }
+    }
+
+    /// Nadaje wartości parametrom, których typ wyznacza dopiero instrukcja.
+    fn settle(&mut self, sql: &str, Params { mut values, open }: Params) -> Result<Vec<Value>, Error> {
+        if open.is_empty() || self.failed {
+            return Ok(values); // po błędzie instrukcja i tak da 25P02
+        }
+        if let Some(w) = &mut self.writer {
+            w.with_dependent_mut(|_, tx| tx.as_mut().ok_or(Error::TransactionAborted)?.settle(sql, &mut values, open, &mut self.settled))?;
+        } else if let Some(r) = &self.reader {
+            r.with_dependent(|_, r| r.settle(sql, &mut values, open, &mut self.settled))?;
+        } else {
+            self.db.attach(&self.session).read().settle(sql, &mut values, open, &mut self.settled)?;
+        }
+        Ok(values)
     }
 
     fn run(&mut self, sql: &str, params: &[Value]) -> Result<Outcome, Error> {

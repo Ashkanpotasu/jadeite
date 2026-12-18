@@ -1651,4 +1651,46 @@ class DriverTest {
             }
         }
     }
+
+    private enum Color { RED }
+
+    /** {@code setObject(x, Types.OTHER)} zostawia wybór typu bazie, jak sterownik PostgreSQL (tak biblioteki zapisują {@code jsonb}). */
+    @Test
+    void otherTakesTheTypeOfTheColumn() throws SQLException {
+        UUID id = UUID.randomUUID();
+        try (Connection c = DriverManager.getConnection("jdbc:jadeite:mem:"); Statement s = c.createStatement()) {
+            s.execute("CREATE TABLE t (id UUID PRIMARY KEY, j JSONB, n INT, i INTERVAL, v VARCHAR(5), a INT[])");
+            Object tree = new Object() { // obiekt biblioteki, np. JsonNode z Jacksona
+                @Override
+                public String toString() {
+                    return "{\"a\":[1,2]}";
+                }
+            };
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?)")) {
+                p.setObject(1, id.toString(), Types.OTHER);
+                p.setObject(2, tree, Types.OTHER);
+                p.setObject(3, "42", Types.OTHER);
+                p.setObject(4, "1 day", Types.OTHER);
+                p.setObject(5, Color.RED, Types.OTHER);
+                p.setObject(6, "{1,2}", Types.OTHER);
+                assertEquals(1, p.executeUpdate());
+                p.setObject(1, UUID.randomUUID(), Types.OTHER);
+                p.setObject(2, "{", Types.OTHER);
+                assertEquals("22P02", assertThrows(SQLException.class, p::executeUpdate).getSQLState());
+                p.setObject(2, "{}", Types.OTHER);
+                p.setObject(5, "too long", Types.OTHER);
+                assertEquals("22001", assertThrows(SQLException.class, p::executeUpdate).getSQLState());
+            }
+            try (PreparedStatement p = c.prepareStatement("SELECT j, n, i, v, a, ? FROM t WHERE id = ? AND j @> ?")) {
+                p.setObject(1, "x", Types.OTHER);
+                p.setObject(2, id, Types.OTHER);
+                p.setObject(3, "{\"a\": [2]}", Types.OTHER);
+                try (ResultSet rs = p.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals("{\"a\": [1, 2]}|42|1 day|RED|{1,2}|x", rs.getString(1) + "|" + rs.getString(2) + "|" + rs.getString(3)
+                            + "|" + rs.getString(4) + "|" + rs.getString(5) + "|" + rs.getString(6));
+                }
+            }
+        }
+    }
 }

@@ -1,8 +1,8 @@
 # Jadeite
 
 Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
-z dostępem z Javy (JDBC). Stan: **wersja 0.5.0 w Maven Central** (`io.github.ashkanpotasu:jadeite`), 0.6.0 gotowa, ale jej publikacja
-opóźnia się przez miesięczny limit rozmiaru w Maven Central (najpóźniej styczeń 2027); fazy 1–9 gotowe – tabele, indeksy, klucze obce, tablice i SQL
+z dostępem z Javy (JDBC). Stan: **wersja 0.6.0 w Maven Central** (`io.github.ashkanpotasu:jadeite`);
+fazy 1–9 gotowe – tabele, indeksy, klucze obce, tablice i SQL
 w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; sterownik JDBC dla Javy 22+ (od 0.7.0: 17+) z obsługą
 Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika);
 tryb serwerowy jak w H2 (`JadeiteServer`, URL `jdbc:jadeite:tcp://...`).
@@ -24,6 +24,7 @@ cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę n
 | `jdbc/driver/` | sterownik JDBC w Javie (Maven; Java 22+ przez Foreign Function & Memory API, Java 17–21 przez JNI) z dialektem Hibernate i wtyczkami Flyway i Liquibase |
 | `site/` | strona projektu (MkDocs Material, po angielsku) publikowana na GitHub Pages; historia zmian to `CHANGELOG.md` |
 | `jdbc/spring-test/` | test akceptacyjny: aplikacja Spring Boot + Hibernate + Flyway (oraz ta sama na Liquibase) na Jadeite (nie jest publikowany) |
+| `jdbc/spring2-test/` | to samo dla starszych projektów: Spring Boot 2.7 z Hibernate 5.6, Flyway 8.5 i Liquibase 4.9 |
 
 ## Przykład: Java (JDBC)
 
@@ -31,7 +32,7 @@ cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę n
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.5.0</version>
+    <version>0.6.0</version>
 </dependency>
 ```
 
@@ -69,7 +70,7 @@ spring.datasource.url=jdbc:jadeite:./data/app.jdt
 spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 ```
 
-Nic więcej: Hibernate (6.6+) sam wybiera `JadeiteDialect`, a Flyway (11+) – obsługę Jadeite; oba znajdują je w JAR-ze sterownika.
+Nic więcej: Hibernate (5.6, 6.6+) sam wybiera dialekt Jadeite, a Flyway (8.5+) – obsługę Jadeite; oba znajdują je w JAR-ze sterownika.
 Klasę sterownika trzeba podać, bo Spring Boot zgaduje ją z adresu tylko dla baz ze swojej listy. Migracje pisze się jak dla
 PostgreSQL; `ddl-auto=validate` i `create-drop` działają. W testach zamiast `jdbc:h2:mem:testdb` wystarczy `jdbc:jadeite:mem:testdb`. Jedyna różnica w schemacie tworzonym przez Hibernate: `@Lob` to `text`/`bytea`
 (Jadeite nie ma typu `oid`). `Duration` Hibernate zapisuje domyślnie jako `numeric(21)` (tak samo dla PostgreSQL); kolumna `interval`
@@ -77,7 +78,9 @@ wymaga `@JdbcTypeCode(SqlTypes.INTERVAL_SECOND)` albo `hibernate.type.preferred_
 to tekst jak w PostgreSQL (`getString`/`getObject`) albo `getObject(i, Duration.class)` / `getObject(i, Period.class)`
 i `setObject(i, duration)` / `setObject(i, period)`.
 
-Liquibase (4.31+ i 5) też znajduje obsługę Jadeite w JAR-ze sterownika (w changelogu `dbms: jadeite`). Typy przenośne działają
+Działa to ze Spring Boot 4, 3.5 i – od 0.7.0 – 2.7 (Hibernate 5.6, Flyway 8.5, Liquibase 4.9), za każdym razem na Javie 17 lub nowszej.
+
+Liquibase (4.9+ i 5) też znajduje obsługę Jadeite w JAR-ze sterownika (w changelogu `dbms: jadeite`). Typy przenośne działają
 (`BLOB` → `bytea`, `CLOB` → `text`, `DATETIME` → `timestamp`, `autoIncrement` → `GENERATED ... AS IDENTITY`), podobnie
 `update`, `rollback`, `validate`, `dropAll` (`spring.liquibase.drop-first`) i warunki (`tableExists`, `columnExists`, `indexExists`,
 `sequenceExists`, `foreignKeyConstraintExists`, `sqlCheck`...). Liquibase od wersji 5 ma licencję FSL (nie Apache) – sterownik

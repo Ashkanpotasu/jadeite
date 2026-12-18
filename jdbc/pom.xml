@@ -4,7 +4,7 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
 
-    <!-- Część Java: sterownik (publikowany) test akceptacyjny Spring Boot + Hibernate + Flyway i benchmark porównawczy (niepublikowane). -->
+    <!-- Część Java: sterownik (publikowany) testy akceptacyjne Spring Boot + Hibernate + Flyway (najnowszy i 2.7) i benchmark porównawczy (niepublikowane). -->
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite-parent</artifactId>
     <version>0.7.0-SNAPSHOT</version>
@@ -38,6 +38,7 @@
     <modules>
         <module>driver</module>
         <module>spring-test</module>
+        <module>spring2-test</module>
         <module>benchmark</module>
     </modules>
 
@@ -80,6 +81,11 @@
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-jar-plugin</artifactId>
                     <version>3.5.1</version>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-antrun-plugin</artifactId>
+                    <version>3.2.0</version>
                 </plugin>
                 <plugin>
                     <groupId>org.codehaus.mojo</groupId>
@@ -162,6 +168,7 @@
                             <waitUntil>validated</waitUntil>
                             <excludeArtifacts>
                                 <artifact>jadeite-spring-test</artifact>
+                                <artifact>jadeite-spring2-test</artifact>
                                 <artifact>jadeite-benchmark</artifact>
                             </excludeArtifacts>
                         </configuration>

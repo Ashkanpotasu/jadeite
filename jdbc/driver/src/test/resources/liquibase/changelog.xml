@@ -2,7 +2,7 @@
 <!-- Typowe zmiany Liquibase (bez SQL pisanego ręcznie): każda musi dać SQL, który Jadeite przyjmuje, i dać się cofnąć. -->
 <databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
                    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-                   xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
+                   xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.9.xsd">
 
     <changeSet id="1-tables" author="test">
         <createTable tableName="person">
@@ -86,7 +86,8 @@
             <not><columnExists tableName="person" columnName="name"/></not>
             <sequenceExists sequenceName="ticket_seq"/>
             <indexExists indexName="address_city_idx"/>
-            <foreignKeyConstraintExists foreignKeyName="address_person_fk"/>
+            <!-- bez tabeli Liquibase 4.9 nie znajduje klucza w żadnej bazie -->
+            <foreignKeyConstraintExists foreignKeyTableName="address" foreignKeyName="address_person_fk"/>
             <primaryKeyExists tableName="address"/>
             <sqlCheck expectedResult="1">SELECT count(*) FROM person</sqlCheck>
             <rowCount tableName="address" expectedRows="1"/>

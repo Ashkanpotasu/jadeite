@@ -65,7 +65,7 @@ pub use session::Session;
 #[doc(hidden)]
 pub use interrupt::{Interrupt, check_interrupt};
 #[doc(hidden)]
-pub use sql::{Description, RowsZone, SessionHandle, SettingsMark, catalog_scope, parse_jsonpath, value_offset};
+pub use sql::{Description, Open, RowsZone, Settled, SessionHandle, SettingsMark, catalog_scope, parse_jsonpath, value_offset};
 pub use sql::{
     Array, ArrayType, BitString, ColumnInfo, DataType, Dimension, HalfVec, IndexInfo, IndexMethod, IndexPart, Interval, IntervalFields, Json, Jsonb, KeyOpt, Numeric,
     Row, RowLock, Rows, SavepointCommand, SparseVec, StatementInfo, TsQuery, TsVector, Value, Vector,
@@ -524,6 +524,13 @@ impl ReadTransaction<'_> {
         self.db.sql.describe_in(&mut self.snap.view(), false, sql, params, &settings)
     }
 
+    /// Wartości parametrów zależne od typu oczekiwanego przez instrukcję (sterownik JDBC) – patrz [`Open`].
+    #[doc(hidden)]
+    pub fn settle(&self, sql: &str, params: &mut [Value], open: Vec<(usize, Open)>, settled: &mut Settled) -> Result<()> {
+        let settings = self.session.as_ref().map(SessionHandle::current).unwrap_or_default();
+        self.db.sql.settle_in(&mut self.snap.view(), false, sql, params, open, &settings, settled)
+    }
+
     /// SELECT na tym snapshocie – patrz [`Db::query`]. Także `SHOW`; `SET` wykonuje sesja
     /// ([`Session::execute`]).
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Rows<'_>> {
@@ -788,6 +795,16 @@ impl<'db> Transaction<'db> {
             let private = view.schema_changed();
             db.sql.describe_in(view, private, sql, params, &scope.current())
         })
+    }
+
+    /// Jak [`ReadTransaction::settle`], ze zmianami schematu tej transakcji. Niczego nie zapisuje i jej nie przerywa.
+    #[doc(hidden)]
+    pub fn settle(&mut self, sql: &str, params: &mut [Value], open: Vec<(usize, Open)>, settled: &mut Settled) -> Result<()> {
+        let db = self.db;
+        let settings = self.scope.current();
+        let view = self.view()?;
+        let private = view.schema_changed();
+        db.sql.settle_in(view, private, sql, params, open, &settings, settled)
     }
 
     /// Instrukcja SQL w tej transakcji. Gdy trafi na cudzą blokadę wiersza, a transakcja jeszcze nic nie zmieniła, pisarz wraca

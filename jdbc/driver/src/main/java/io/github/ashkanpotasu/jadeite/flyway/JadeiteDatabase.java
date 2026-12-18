@@ -22,6 +22,17 @@ final class JadeiteDatabase extends Database<JadeiteConnection> {
         // każda wersja Jadeite ze sterownikiem w tym samym JAR-ze
     }
 
+    // Dwie metody starszych wersji Flyway (tam abstrakcyjne). W nowej ich nie ma, więc bez @Override.
+
+    /** Flyway 8 i 9: {@link #ensureSupported(Configuration)} bez argumentu. */
+    public void ensureSupported() {
+    }
+
+    /** Flyway 8. */
+    public boolean supportsChangingCurrentSchema() {
+        return false;
+    }
+
     @Override
     protected String doGetCurrentUser() {
         return ""; // baza wbudowana nie ma użytkowników

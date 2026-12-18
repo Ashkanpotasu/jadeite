@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.Date;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -18,6 +19,8 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZonedDateTime;
+import java.util.Calendar;
+import java.util.TimeZone;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
@@ -62,6 +65,55 @@ class SessionZoneTest {
         try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery(sql)) {
             assertTrue(rs.next(), sql);
             return rs.getString(1);
+        }
+    }
+
+    /**
+     * {@code java.sql.Timestamp} i {@code Date}: w kolumnie {@code timestamptz} ta sama chwila, w {@code timestamp} czas lokalny JVM.
+     * Przed 0.7.0 do {@code timestamptz} trafiał czas lokalny, więc poza UTC zapisana chwila była przesunięta.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void timestampsKeepTheInstantInAnyZoneOfTheJvm(boolean tcp) throws SQLException {
+        TimeZone before = TimeZone.getDefault();
+        TimeZone.setDefault(TimeZone.getTimeZone("Europe/Warsaw"));
+        try (Connection c = open(tcp)) {
+            exec(c, "CREATE TABLE t (id INT PRIMARY KEY, tz TIMESTAMPTZ, ts TIMESTAMP, d TIMESTAMPTZ)");
+            Timestamp summer = Timestamp.from(SUMMER);
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO t VALUES (?, ?, ?, ?)")) {
+                for (int i = 1; i <= 2; i++) {
+                    p.setInt(1, i);
+                    if (i == 1) {
+                        p.setTimestamp(2, summer);
+                        p.setObject(3, summer);
+                    } else {
+                        p.setTimestamp(2, summer, Calendar.getInstance(TimeZone.getTimeZone("Asia/Tokyo")));
+                        p.setTimestamp(3, summer, Calendar.getInstance(TimeZone.getTimeZone("Asia/Tokyo")));
+                    }
+                    p.setDate(4, Date.valueOf("2024-07-01"));
+                    p.addBatch();
+                }
+                p.executeBatch();
+            }
+            assertEquals("2024-07-01 12:00:00+00 2024-07-01 14:00:00 2024-06-30 22:00:00+00",
+                    one(c, "SELECT concat_ws(' ', tz, ts, d) FROM t WHERE id = 1"));
+            assertEquals("2024-07-01 12:00:00+00 2024-07-01 21:00:00",
+                    one(c, "SELECT concat_ws(' ', tz, ts) FROM t WHERE id = 2"));
+            try (PreparedStatement p = c.prepareStatement(
+                    "SELECT tz, ts, date_trunc('day', CAST(? AS TIMESTAMP)), date_trunc('day', ?) FROM t WHERE tz = ? AND ts = ?")) {
+                for (int i = 1; i <= 4; i++) {
+                    p.setTimestamp(i, i < 3 ? Timestamp.valueOf("2024-07-01 00:30:00") : summer);
+                }
+                try (ResultSet rs = p.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals(summer, rs.getTimestamp(1));
+                    assertEquals(summer, rs.getTimestamp(2));
+                    assertEquals("2024-07-01 00:00:00", rs.getString(3));
+                    assertEquals("2024-07-01 00:00:00", rs.getString(4)); // dzień JVM, nie dzień w UTC
+                }
+            }
+        } finally {
+            TimeZone.setDefault(before);
         }
     }
 

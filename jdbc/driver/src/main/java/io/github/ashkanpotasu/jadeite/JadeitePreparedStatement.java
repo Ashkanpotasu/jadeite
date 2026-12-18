@@ -257,7 +257,7 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
 
     @Override
     public void setDate(int i, Date x) throws SQLException {
-        set(i, x == null ? null : x.toLocalDate());
+        set(i, x == null ? null : moment(x.toLocalDate(), x));
     }
 
     @Override
@@ -268,7 +268,7 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
 
     @Override
     public void setTimestamp(int i, Timestamp x) throws SQLException {
-        set(i, x == null ? null : x.toLocalDateTime());
+        set(i, x == null ? null : moment(x.toLocalDateTime(), x));
     }
 
     @Override
@@ -277,7 +277,7 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
             setDate(i, x);
             return;
         }
-        set(i, java.time.Instant.ofEpochMilli(x.getTime()).atZone(cal.getTimeZone().toZoneId()).toLocalDate());
+        set(i, moment(java.time.Instant.ofEpochMilli(x.getTime()).atZone(cal.getTimeZone().toZoneId()).toLocalDate(), x));
     }
 
     @Override
@@ -295,7 +295,12 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
             setTimestamp(i, x);
             return;
         }
-        set(i, x.toInstant().atZone(cal.getTimeZone().toZoneId()).toLocalDateTime());
+        set(i, moment(x.toInstant().atZone(cal.getTimeZone().toZoneId()).toLocalDateTime(), x));
+    }
+
+    /** {@code Date.toInstant} rzuca wyjątek, a {@code Timestamp} ma dokładność większą niż {@code getTime()}. */
+    private static Wire.Moment moment(Object local, java.util.Date x) {
+        return new Wire.Moment(local, x instanceof Timestamp t ? t.toInstant() : java.time.Instant.ofEpochMilli(x.getTime()));
     }
 
     @Override
@@ -367,12 +372,20 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
                 case Types.TIME -> x instanceof String s ? LocalTime.parse(s.strip()) : x;
                 case Types.TIMESTAMP -> x instanceof String s ? LocalDateTime.parse(s.strip().replace(' ', 'T')) : x;
                 case Types.TIMESTAMP_WITH_TIMEZONE -> x instanceof String s ? OffsetDateTime.parse(s.strip().replace(' ', 'T')) : x;
+                // np. setObject(i, json, Types.OTHER) dla jsonb: o typie decyduje baza, jak w sterowniku PostgreSQL
+                case Types.OTHER -> x instanceof String || !hasSqlType(x) ? new Wire.Untyped(x.toString()) : x;
                 case Types.ARRAY -> x instanceof Array ? x : (x.getClass().isArray() ? JadeiteArray.fromJavaArray(x, true) : x);
                 default -> x;
             };
         } catch (ArithmeticException | NumberFormatException | java.time.format.DateTimeParseException e) {
             throw new SQLDataException("cannot convert \"" + x + "\" to SQL type " + type, "22003", e);
         }
+    }
+
+    /** Klasy Javy mają swoje typy SQL; obiekty bibliotek (np. {@code JsonNode}) i własne typy wyliczeniowe – tylko tekst. */
+    private static boolean hasSqlType(Object x) {
+        return x instanceof Array || x instanceof Blob || x instanceof Clob || x.getClass().isArray()
+                || x.getClass().getName().startsWith("java.");
     }
 
     private static BigDecimal number(Object x) {

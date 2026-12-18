@@ -195,7 +195,7 @@ jobs:
       - name: Java dla testów
         shell: bash
         run: |
-          arch=X64; [ "$RUNNER_ARCH" = ARM64 ] && arch=ARM64
+          arch=X64; [ "$RUNNER_ARCH" = ARM64 ] && arch=AARCH64 # tak nazywa je setup-java
           home="JAVA_HOME_${{ matrix.java }}_$arch"
           echo "TEST_JVM=${!home}/bin/java" >> "$GITHUB_ENV"
           "${!home}/bin/java" -version
@@ -209,6 +209,11 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && (matrix.java == 25 || matrix.java == 17)
         working-directory: jdbc
         run: ./mvnw -B -ntp test -Dboot3 -pl driver,spring-test "-Djvm=$TEST_JVM" "-Djadeite.native.dir=${{ github.workspace }}/natives"
+      # sama aplikacja na Spring Boot 2.7 (spring2-test) działa już w kroku wyżej, na każdym systemie
+      - name: wtyczki z wersjami ze Spring Boot 2.7 (Flyway 8.5, Liquibase 4.9)
+        if: matrix.os == 'ubuntu-latest' && (matrix.java == 25 || matrix.java == 17)
+        working-directory: jdbc
+        run: ./mvnw -B -ntp test -Dboot2 -pl driver "-Djvm=$TEST_JVM" "-Djadeite.native.dir=${{ github.workspace }}/natives"
       - name: gotowy JAR wybiera właściwą drogę do biblioteki (testy czytają klasy z katalogu, nie z JAR-a)
         if: matrix.os == 'ubuntu-latest'
         working-directory: jdbc
