@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (19 grudnia 2026): 0.8.0 opublikowana w Maven Central, wersja w repozytorium to `0.9.0-SNAPSHOT` (Java) i `0.9.0` (crate-y). 21a (`BACKUP TO`) zatwierdzone.
-**21b – Spring Boot bez `driver-class-name`** (Claude Code) gotowe, **niezatwierdzone**. Plan 0.9.0 nie ma dalszych punktów: następne wybiera właściciel.
+Stan (19 grudnia 2026): 0.8.0 opublikowana w Maven Central, wersja w repozytorium to `0.9.0-SNAPSHOT` (Java) i `0.9.0` (crate-y). 21a i 21b zatwierdzone, plan 0.9.0 nie ma dalszych punktów.
+Propozycja funkcji i wyzwalaczy: [`docs/triggers.md`](docs/triggers.md) (Claude Code, **niezatwierdzona**; czeka na decyzję właściciela, kodu nie ma).
 Przy wydaniu 0.9.0 usuń `driver-class-name` z przykładów (README, `site/docs/index.md`, `getting-started.md`): do tego czasu zostaje, bo 0.8.0 go wymaga.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
