@@ -21,6 +21,11 @@
 //!       [nazwa][liczba kolumn][numery...][tabela docelowa][nazwa kolumny docelowej...]
 //!       [ON DELETE u8][ON UPDATE u8] (0 NO ACTION, 1 RESTRICT, 2 CASCADE, 3 SET NULL, 4 SET DEFAULT)
 //!   (od wersji opisu 5, format pliku 18) [rodzaj u8: 0 tabela, 1 widok zmaterializowany bez danych, 2 z danymi]
+//!   (od wersji opisu 6, format pliku 23) jawne sortowania części indeksów
+//!   (od wersji opisu 7, format pliku 23) ograniczenia DEFERRABLE
+//!   (od wersji opisu 8, format pliku 24) wyzwalacze BEFORE ... FOR EACH ROW:
+//!       [liczba] i na wyzwalacz: [nazwa][timing u8 = 0][level u8 = 0][zdarzenia u8][kolumny UPDATE OF][flagi u8: 1 ma WHEN]
+//!       [tekst WHEN, jeśli jest][nazwa funkcji][liczba argumentów][argumenty...]
 //! klucz [3] "public" 00 nazwa      → opis sekwencji:
 //!   [wersja u8 = 1][numer u32 LE][krok, minimum, maksimum, start: i64 LE][flagi u8: 1 CYCLE, 2 należy do kolumny]
 //! klucz [4] "public" 00 nazwa      → nazwa indeksu (także klucza głównego) → nazwa jego tabeli
@@ -42,7 +47,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::routine::{Function, Vars};
-use super::ast::{Language, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
+use super::ast::{Language, ReturnType, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
 use super::exec::ColumnInfo;
 use super::codec::{Reader, key_is_lossless, put_varint};
@@ -73,6 +78,8 @@ const LANGUAGE_SQL: u8 = 1;
 const LANGUAGE_PLPGSQL: u8 = 2;
 /// Flaga obok `STRICT` (1): funkcja nic nie zwraca, więc typu wyniku w opisie nie ma.
 const RETURNS_VOID: u8 = 2;
+/// Flaga obok `STRICT` (1): funkcja wyzwalacza (`RETURNS trigger`).
+const RETURNS_TRIGGER: u8 = 4;
 const VIEW_VERSION: u8 = 1;
 /// Flagi widoku: `WITH LOCAL CHECK OPTION` albo `WITH CASCADED CHECK OPTION`.
 const CHECK_LOCAL: u8 = 1;
@@ -81,7 +88,8 @@ const CHECK_CASCADED: u8 = 2;
 const MATERIALIZED: u8 = 4;
 /// Wersja 6 (format 23): na końcu opcjonalne sortowania części indeksów (`[liczba][ix][część][nazwa]`).
 /// Wersja 7 (też format 23): za nimi ograniczenia DEFERRABLE.
-const TABLE_VERSION: u8 = 7;
+/// Wersja 8 (format 24): za nimi wyzwalacze tabeli.
+const TABLE_VERSION: u8 = 8;
 /// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
 const PARTIAL: u8 = 4;
 /// Indeks GIN (format 14): za częściami bajt klasy operatorów ([`Ops::code`]).
@@ -470,6 +478,19 @@ pub struct ForeignKey {
 }
 
 #[derive(Debug, Clone)]
+pub struct Trigger {
+    pub name: String,
+    pub timing: TriggerTiming,
+    pub level: TriggerLevel,
+    pub events: u8,
+    /// Kolumny z `UPDATE OF`; puste = dowolna kolumna.
+    pub columns: Vec<usize>,
+    pub when: Option<(Expr, String)>,
+    pub function: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Table {
     pub id: u32,
     /// Stała strona korzenia drzewa z wierszami.
@@ -485,6 +506,8 @@ pub struct Table {
     /// W kolejności nazw (tak sprawdza je PostgreSQL).
     pub checks: Vec<Check>,
     pub foreign: Vec<ForeignKey>,
+    /// Wyzwalacze w kolejności nazw.
+    pub triggers: Vec<Trigger>,
     /// Widok zmaterializowany: `Some(wypełniony)` (dane z ostatniego `REFRESH`); `None` = zwykła tabela.
     pub materialized: Option<bool>,
 }
@@ -574,8 +597,8 @@ impl Table {
         mut checks: Vec<Check>,
     ) -> Table {
         checks.sort_by(|a, b| a.name.cmp(&b.name));
-        let (stored, foreign) = (vec![], vec![]);
-        let mut t = Table { id, root, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, materialized: None };
+        let (stored, foreign, triggers) = (vec![], vec![], vec![]);
+        let mut t = Table { id, root, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None };
         t.layout();
         t
     }
@@ -796,6 +819,27 @@ fn encode_table(t: &Table) -> Vec<u8> {
         out.push(kind);
         put_varint(&mut out, i as u64);
         out.push(u8::from(defer == Deferral::Deferred));
+    }
+    put_varint(&mut out, t.triggers.len() as u64);
+    for tr in &t.triggers {
+        put_str(&mut out, &tr.name);
+        out.push(match tr.timing {
+            TriggerTiming::Before => 0,
+        });
+        out.push(match tr.level {
+            TriggerLevel::Row => 0,
+        });
+        out.push(tr.events);
+        put_list(&mut out, &tr.columns);
+        out.push(u8::from(tr.when.is_some()));
+        if let Some((_, text)) = &tr.when {
+            put_str(&mut out, text);
+        }
+        put_str(&mut out, &tr.function);
+        put_varint(&mut out, tr.args.len() as u64);
+        for a in &tr.args {
+            put_str(&mut out, a);
+        }
     }
     out
 }
@@ -1039,9 +1083,49 @@ fn decode_table_in(name: &str, data: &[u8], lookup: Option<&dyn Lookup>) -> Resu
             *slot.ok_or_else(corrupt)? = defer;
         }
     }
+    let mut triggers = Vec::new();
+    if version >= 8 {
+        for _ in 0..r.len()? {
+            let tname = r.string()?;
+            let timing = match r.u8()? {
+                0 => TriggerTiming::Before,
+                _ => return Err(corrupt()),
+            };
+            let level = match r.u8()? {
+                0 => TriggerLevel::Row,
+                _ => return Err(corrupt()),
+            };
+            let events = r.u8()?;
+            if events == 0 || events & !7 != 0 {
+                return Err(corrupt());
+            }
+            let cols = column_list(&mut r)?;
+            if !cols.is_empty() && events & TRIG_UPDATE == 0 {
+                return Err(corrupt());
+            }
+            let flags = r.u8()?;
+            if flags & !1 != 0 {
+                return Err(corrupt());
+            }
+            let when = if flags & 1 != 0 {
+                let text = r.string()?;
+                Some((parse_expr(&text).map_err(|_| corrupt())?, text))
+            } else {
+                None
+            };
+            let function = r.string()?;
+            let args: Vec<String> = (0..r.len()?).map(|_| r.string()).collect::<Result<_>>()?;
+            if triggers.iter().any(|tr: &Trigger| tr.name == tname) {
+                return Err(corrupt());
+            }
+            triggers.push(Trigger { name: tname, timing, level, events, columns: cols, when, function, args });
+        }
+        triggers.sort_by(|a, b| a.name.cmp(&b.name));
+    }
     r.finish()?;
     let mut t = Table::new(id, root, name.to_string(), columns, primary_key, pk_name, indexes, checks);
     t.foreign = foreign;
+    t.triggers = triggers;
     t.materialized = materialized;
     t.bind_indexes(lookup).map_err(|_| corrupt())?;
     Ok(t)
@@ -1563,9 +1647,14 @@ fn encode_function(f: &Function) -> Vec<u8> {
         Language::Sql => LANGUAGE_SQL,
         Language::PlPgSql => LANGUAGE_PLPGSQL,
     };
-    let mut out = vec![FUNCTION_VERSION, language, volatility, u8::from(f.strict) | if f.void { RETURNS_VOID } else { 0 }];
-    if !f.void {
-        put_type(&mut out, f.returns);
+    let ret_flag = match f.return_type {
+        ReturnType::Value(_) => 0,
+        ReturnType::Void => RETURNS_VOID,
+        ReturnType::Trigger => RETURNS_TRIGGER,
+    };
+    let mut out = vec![FUNCTION_VERSION, language, volatility, u8::from(f.strict) | ret_flag];
+    if let ReturnType::Value(ty) = f.return_type {
+        put_type(&mut out, ty);
     }
     put_varint(&mut out, f.vars.list.len() as u64);
     for (name, ty) in &f.vars.list {
@@ -1594,10 +1683,16 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
         _ => return Err(corrupt()),
     };
     let flags = r.u8()?;
-    if flags & !(1 | RETURNS_VOID) != 0 {
+    if flags & !(1 | RETURNS_VOID | RETURNS_TRIGGER) != 0 || flags & (RETURNS_VOID | RETURNS_TRIGGER) == (RETURNS_VOID | RETURNS_TRIGGER) {
         return Err(corrupt());
     }
-    let returns = if flags & RETURNS_VOID != 0 { None } else { Some(read_type(&mut r).ok_or_else(corrupt)?) };
+    let returns = if flags & RETURNS_VOID != 0 {
+        ReturnType::Void
+    } else if flags & RETURNS_TRIGGER != 0 {
+        ReturnType::Trigger
+    } else {
+        ReturnType::Value(read_type(&mut r).ok_or_else(corrupt)?)
+    };
     let mut list = Vec::new();
     for _ in 0..r.len()? {
         let name = r.string()?;

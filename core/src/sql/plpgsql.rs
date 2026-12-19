@@ -9,6 +9,7 @@
 use std::cell::{OnceCell, RefCell};
 use std::sync::{Arc, PoisonError, RwLock};
 
+use super::array::{Array, Dimension};
 use super::arrayfn::{self, Part};
 use super::ast::{Expr, Name, Select, SelectItem, Statement, Subscript};
 use super::collation::Derivation;
@@ -190,6 +191,8 @@ pub enum Stmt {
     Continue { id: usize, when: Option<Snippet> },
     /// `None` tylko w funkcji `RETURNS void`.
     Return(Option<Snippet>),
+    /// `RETURN NEW` / `RETURN OLD` / `RETURN rekord` / `RETURN NULL` w funkcji wyzwalacza.
+    ReturnRecord(Option<usize>),
     Raise(Box<Raise>),
     Assert(Snippet, Option<Snippet>),
     Perform(Snippet),
@@ -237,7 +240,16 @@ pub struct Raise {
 
 // ---------------------------------------------------------------- zmienne w czasie wykonania
 
-type Shape = Vec<(String, DataType)>;
+pub type Shape = Vec<(String, DataType)>;
+
+/// Metadane wyzwalacza przekazywane do `TG_*`.
+pub struct TriggerMeta<'a> {
+    pub name: &'a str,
+    pub op: &'a str,
+    pub table_id: u32,
+    pub table_name: &'a str,
+    pub args: &'a [String],
+}
 
 /// Typy zmiennych.
 struct Layout(Vec<SlotType>);
@@ -409,6 +421,7 @@ enum Flow {
     Exit(usize),
     Continue(usize),
     Return(Value),
+    ReturnRow(Option<Vec<Value>>),
 }
 
 struct Run<'a> {
@@ -424,6 +437,8 @@ struct Run<'a> {
     /// Plany użyte już w tym wywołaniu: pętla nie sięga przy każdym obrocie do pamięci wspólnej dla wątków.
     ready: Vec<Option<Arc<Ready>>>,
     row_count: u64,
+    /// Kształt wiersza tabeli wyzwalacza (do weryfikacji `RETURN`).
+    target_shape: Option<&'a Arc<Shape>>,
 }
 
 /// Wykonuje funkcję; `base` jak w [`Host::base`].
@@ -436,11 +451,66 @@ pub fn call(host: &Host, source: &mut dyn PageRead, settings: &Settings, f: &Fun
     slots.extend(layout.0[slots.len()..].iter().map(|_| Slot::Value(Value::Null)));
     let cx = Cx::new(Source::Borrowed(source)).with_settings(settings).with_host(host.nested(now, base));
     let ready = std::iter::repeat_with(|| None).take(code.snippets).collect();
-    let mut run = Run { f, code, host, layout, slots, cx, now: OnceCell::from(now), base, version, ready, row_count: 0 };
+    let mut run = Run { f, code, host, layout, slots, cx, now: OnceCell::from(now), base, version, ready, row_count: 0, target_shape: None };
     match run.block(&code.body)? {
         Flow::Return(v) => Ok(v),
         _ if code.void => Ok(Value::Text(String::new())),
         _ => Err(sql_err("2F005", "control reached end of function without RETURN")),
+    }
+}
+
+/// Wykonuje funkcję wyzwalacza; `Ok(None)` = `RETURN NULL` (pomiń wiersz).
+#[allow(clippy::too_many_arguments)]
+pub fn call_trigger(
+    host: &Host,
+    source: &mut dyn PageRead,
+    settings: &Settings,
+    f: &Function,
+    code: &Code,
+    table_shape: &Arc<Shape>,
+    meta: TriggerMeta<'_>,
+    old: Option<&[Value]>,
+    new: Option<&[Value]>,
+    now: i64,
+    base: usize,
+) -> Result<Option<Vec<Value>>> {
+    let version = source.header().schema_version;
+    let layout = layout(host, source, code, version)?;
+    let mut slots: Vec<Slot> = Vec::with_capacity(layout.0.len());
+    slots.push(Slot::Value(Value::Boolean(false))); // FOUND
+    // kolejność zgodna z `parser::plpgsql::parse`
+    slots.push(match new {
+        Some(r) => Slot::Row(Some(table_shape.clone()), r.to_vec()),
+        None => Slot::Row(None, Vec::new()),
+    });
+    slots.push(match old {
+        Some(r) => Slot::Row(Some(table_shape.clone()), r.to_vec()),
+        None => Slot::Row(None, Vec::new()),
+    });
+    slots.push(Slot::Value(Value::Text(meta.name.to_string())));
+    slots.push(Slot::Value(Value::Text("BEFORE".to_string())));
+    slots.push(Slot::Value(Value::Text("ROW".to_string())));
+    slots.push(Slot::Value(Value::Text(meta.op.to_string())));
+    slots.push(Slot::Value(Value::Integer(meta.table_id as i32)));
+    slots.push(Slot::Value(Value::Text(meta.table_name.to_string())));
+    slots.push(Slot::Value(Value::Text(meta.table_name.to_string())));
+    slots.push(Slot::Value(Value::Text("public".to_string())));
+    slots.push(Slot::Value(Value::Integer(meta.args.len() as i32)));
+    let argv = if meta.args.is_empty() {
+        Value::Null
+    } else {
+        let items = meta.args.iter().cloned().map(Value::Text).collect();
+        let len = u32::try_from(meta.args.len()).map_err(|_| sql_err("54000", "too many trigger arguments"))?;
+        Value::Array(Box::new(Array::with_dims(DataType::Text, vec![Dimension { len, lower: 0 }], items)?))
+    };
+    slots.push(Slot::Value(argv));
+    slots.extend(layout.0[slots.len()..].iter().map(|_| Slot::Value(Value::Null)));
+    let cx = Cx::new(Source::Borrowed(source)).with_settings(settings).with_host(host.nested(now, base));
+    let ready = std::iter::repeat_with(|| None).take(code.snippets).collect();
+    let mut run = Run { f, code, host, layout, slots, cx, now: OnceCell::from(now), base, version, ready, row_count: 0, target_shape: Some(table_shape) };
+    match run.block(&code.body)? {
+        Flow::ReturnRow(row) => Ok(row),
+        _ => Err(sql_err("2F005", "control reached end of trigger procedure without RETURN")),
     }
 }
 
@@ -726,6 +796,7 @@ impl Run<'_> {
                 Stmt::Exit { id, when } => self.jump(when.as_ref(), Flow::Exit(*id)),
                 Stmt::Continue { id, when } => self.jump(when.as_ref(), Flow::Continue(*id)),
                 Stmt::Return(value) => self.result(value.as_ref()),
+                Stmt::ReturnRecord(var) => self.return_record(*var),
                 s => self.other(s),
             }?;
             if !matches!(flow, Flow::Next) {
@@ -752,6 +823,27 @@ impl Run<'_> {
         let Some(s) = value else { return Ok(Flow::Return(Value::Text(String::new()))) };
         let (v, _) = self.eval(s, Some(self.f.returns))?;
         convert(v, self.f.returns).map(Flow::Return)
+    }
+
+    fn return_record(&mut self, var: Option<usize>) -> Result<Flow> {
+        let Some(var) = var else { return Ok(Flow::ReturnRow(None)) };
+        let Some(target) = self.target_shape else {
+            return Err(sql_err("42804", "RETURN record is only supported in trigger functions"));
+        };
+        match &self.slots[var] {
+            Slot::Row(None, _) => Ok(Flow::ReturnRow(None)),
+            Slot::Row(Some(shape), values) => {
+                if Arc::ptr_eq(shape, target) {
+                    return Ok(Flow::ReturnRow(Some(values.clone())));
+                }
+                if values.len() != target.len() {
+                    return Err(sql_err("42804", "returned row structure does not match the structure of the triggering table"));
+                }
+                let converted = values.iter().zip(target.iter()).map(|(v, c)| convert(v.clone(), c.1)).collect::<Result<Vec<_>>>()?;
+                Ok(Flow::ReturnRow(Some(converted)))
+            }
+            _ => Err(sql_err("42804", "RETURN in a trigger function must return a record variable or NULL")),
+        }
     }
 
     /// Rzadsze instrukcje, osobno, żeby nie powiększały ramki stosu [`Run::list`].

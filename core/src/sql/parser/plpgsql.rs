@@ -4,6 +4,7 @@
 //! albo `LOOP`, który trafia do parsera SQL jako `SELECT wyrażenie`. Składnia, której jeszcze nie ma, daje `0A000` już przy
 //! `CREATE FUNCTION`, więc migracja zatrzyma się od razu, a nie przy pierwszym wywołaniu funkcji.
 
+use super::super::ast::ReturnType;
 use super::super::plpgsql::conditions;
 use super::super::plpgsql::{Block, Code, Kind, Level, Loop, LoopKind, Place, Raise, RaiseOption, Scope, Snippet, Stmt, Target, Var, lookup};
 use super::super::routine::{Conflict, Vars, check_depth, check_query};
@@ -36,10 +37,12 @@ struct Pl<'a> {
     snippets: usize,
     args: usize,
     void: bool,
+    return_type: ReturnType,
     conflict: Conflict,
 }
 
-pub fn parse(body: &str, args: &Vars, void: bool) -> Result<Code> {
+pub fn parse(body: &str, args: &Vars, return_type: ReturnType) -> Result<Code> {
+    let void = return_type == ReturnType::Void;
     let mut vars = Vec::new();
     let mut names = Vec::new();
     let mut add = |name: &str, kind| {
@@ -50,6 +53,21 @@ pub fn parse(body: &str, args: &Vars, void: bool) -> Result<Code> {
     };
     args.list.iter().for_each(|(n, t)| add(n, Kind::Is(*t)));
     add("found", Kind::Is(DataType::Boolean));
+    if return_type == ReturnType::Trigger {
+        // stała kolejność zgodna z `plpgsql::call_trigger`
+        add("new", Kind::Record);
+        add("old", Kind::Record);
+        add("tg_name", Kind::Is(DataType::Text));
+        add("tg_when", Kind::Is(DataType::Text));
+        add("tg_level", Kind::Is(DataType::Text));
+        add("tg_op", Kind::Is(DataType::Text));
+        add("tg_relid", Kind::Is(DataType::Integer));
+        add("tg_relname", Kind::Is(DataType::Text));
+        add("tg_table_name", Kind::Is(DataType::Text));
+        add("tg_table_schema", Kind::Is(DataType::Text));
+        add("tg_nargs", Kind::Is(DataType::Integer));
+        add("tg_argv", Kind::Is(DataType::Text.array_of()));
+    }
     let levels = vec![Level { parent: None, label: Some(args.owner.clone()), names }];
     let mut pl = Pl {
         p: Parser::new(body)?,
@@ -61,6 +79,7 @@ pub fn parse(body: &str, args: &Vars, void: bool) -> Result<Code> {
         snippets: 0,
         args: args.list.len(),
         void,
+        return_type,
         conflict: Conflict::Error,
     };
     pl.options()?;
@@ -683,6 +702,26 @@ impl Pl<'_> {
         self.p.advance();
         if self.p.is_kw("next") || self.p.is_kw("query") {
             return Err(self.p.unsupported("RETURN NEXT and RETURN QUERY"));
+        }
+        if self.return_type == ReturnType::Trigger {
+            if self.p.is_op(";") {
+                return Err(sql_err_at("42601", "RETURN cannot be empty in a trigger function", self.p.pos()));
+            }
+            let pos = self.p.pos();
+            let e = self.expr(&[";"])?;
+            return match e.expression() {
+                Some(Expr::Null) => Ok(Stmt::ReturnRecord(None)),
+                Some(Expr::Column { table, name }) => match self.find(table.as_ref().map(|t| t.text.as_str()), &name.text) {
+                    Some(p) if p.field.is_none() && self.vars[p.var].kind.is_record() => Ok(Stmt::ReturnRecord(Some(p.var))),
+                    _ => Err(sql_err_at("42804", "RETURN in a trigger function must return a record variable or NULL", pos)),
+                },
+                Some(Expr::Row(..) | Expr::Scalar(..)) | None => Err(sql_err_at(
+                    "0A000",
+                    "returning an expression from a trigger function is not supported yet; assign to NEW or a record variable",
+                    pos,
+                )),
+                _ => Err(sql_err_at("42804", "RETURN in a trigger function must return a record variable or NULL", pos)),
+            };
         }
         match (self.void, self.p.is_op(";")) {
             (true, true) => Ok(Stmt::Return(None)),

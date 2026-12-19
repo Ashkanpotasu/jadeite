@@ -9,7 +9,7 @@
 use std::cell::{Cell, OnceCell};
 use std::sync::{Arc, OnceLock};
 
-use super::ast::{CreateFunction, FunctionRef, Language, Name, Select, Statement, Volatility};
+use super::ast::{CreateFunction, FunctionRef, Language, Name, ReturnType, Select, Statement, Volatility};
 use super::catalog;
 use super::ddl::CASCADE_HINT;
 use super::exec::{Env, set_detail};
@@ -87,12 +87,11 @@ pub fn check_depth() -> Result<()> {
 /// Funkcja zapisana w katalogu. Nazwa i typy argumentów razem są niepowtarzalne (jak w PostgreSQL).
 pub struct Function {
     pub vars: Vars,
+    pub return_type: ReturnType,
     pub returns: DataType,
     pub volatility: Volatility,
     /// `STRICT`: gdy któryś argument jest NULL-em, wynik to NULL bez wywołania.
     pub strict: bool,
-    /// `RETURNS void`; wtedy `returns` to `text`.
-    pub void: bool,
     pub language: Language,
     pub body: String,
     code: Code,
@@ -156,14 +155,29 @@ impl std::fmt::Debug for Function {
 }
 
 impl Function {
-    /// Parsuje treść. `returns` = `None` to `void`.
-    pub fn new(vars: Vars, returns: Option<DataType>, volatility: Volatility, strict: bool, language: Language, body: String) -> Result<Function> {
+    /// Parsuje treść.
+    pub fn new(vars: Vars, return_type: ReturnType, volatility: Volatility, strict: bool, language: Language, body: String) -> Result<Function> {
+        if return_type == ReturnType::Trigger && language == Language::Sql {
+            return Err(sql_err("42P13", "SQL functions cannot return type trigger"));
+        }
         let _guard = Guard::new();
         let code = match language {
-            Language::Sql => Code::Sql(Box::new(sql_body(&body, returns, vars.list.len())?)),
-            Language::PlPgSql => Code::PlPgSql(Box::new(parser::plpgsql::parse(&body, &vars, returns.is_none())?)),
+            Language::Sql => Code::Sql(Box::new(sql_body(&body, return_type, vars.list.len())?)),
+            Language::PlPgSql => Code::PlPgSql(Box::new(parser::plpgsql::parse(&body, &vars, return_type)?)),
         };
-        Ok(Function { vars, returns: returns.unwrap_or(DataType::Text), volatility, strict, void: returns.is_none(), language, body, code })
+        let returns = match return_type {
+            ReturnType::Value(t) => t,
+            ReturnType::Void | ReturnType::Trigger => DataType::Text,
+        };
+        Ok(Function { vars, return_type, returns, volatility, strict, language, body, code })
+    }
+
+    pub fn is_void(&self) -> bool {
+        self.return_type == ReturnType::Void
+    }
+
+    pub fn is_trigger(&self) -> bool {
+        self.return_type == ReturnType::Trigger
     }
 
     pub fn name(&self) -> &str {
@@ -188,12 +202,16 @@ fn query(parsed: &Parsed) -> &Select {
     }
 }
 
-fn sql_body(body: &str, returns: Option<DataType>, args: usize) -> Result<Parsed> {
+fn sql_body(body: &str, returns: ReturnType, args: usize) -> Result<Parsed> {
     let parsed = parser::parse(body)?;
     match &parsed.stmt {
         Statement::Select(s) if !s.with.iter().any(|c| c.dml.is_some()) => {}
         Statement::Empty => {
-            let shown = returns.map_or("void", |t| t.base_name());
+            let shown = match returns {
+                ReturnType::Value(t) => t.base_name(),
+                ReturnType::Void => "void",
+                ReturnType::Trigger => "trigger",
+            };
             let mut e = sql_err("42P13", format!("return type mismatch in function declared to return {shown}"));
             set_detail(&mut e, "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.".into());
             return Err(e);
@@ -332,6 +350,9 @@ pub fn choose(name: &str, list: &[Arc<Function>], args: &[Typed]) -> Result<Arc<
 
 /// Wywołanie `func` z argumentami zamienionymi na typy z definicji.
 pub fn bind(func: Arc<Function>, args: Vec<Typed>) -> Result<Typed> {
+    if func.is_trigger() {
+        return Err(sql_err("0A000", "trigger functions can only be called as triggers"));
+    }
     let args = args
         .into_iter()
         .zip(func.types())
@@ -393,12 +414,37 @@ impl<'a> Host<'a> {
         .map_err(without_position)
     }
 
+    /// Wykonuje funkcję wyzwalacza; `Ok(None)` = `RETURN NULL` (pomiń wiersz).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn call_trigger(
+        &self,
+        source: &mut dyn PageRead,
+        settings: &Settings,
+        f: &Function,
+        table_shape: &Arc<plpgsql::Shape>,
+        meta: plpgsql::TriggerMeta<'_>,
+        old: Option<&[Value]>,
+        new: Option<&[Value]>,
+    ) -> Result<Option<Vec<Value>>> {
+        interrupt::check()?;
+        let base = self.base.unwrap_or_else(stack_base);
+        check_stack(base)?;
+        let _guard = Guard::new();
+        let now = *self.now.get_or_init(super::now);
+        let Code::PlPgSql(code) = &f.code else {
+            return Err(sql_err("42804", format!("function {} must return type trigger", f.signature())));
+        };
+        plpgsql::call_trigger(self, source, settings, f, code, table_shape, meta, old, new, now, base)
+            .map_err(without_position)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run(&self, source: &mut dyn PageRead, settings: &Settings, f: &Function, parsed: &Parsed, args: Vec<Value>, now: i64, base: usize) -> Result<Value> {
         let plan = self.plan(source, settings, f, parsed, now)?;
         let cx = Cx::with_params(Source::Borrowed(source), args.into()).with_settings(settings).with_host(self.nested(now, base));
         let first = Query::new(plan).next(&cx)?;
-        if f.void {
+        if f.is_void() {
             return Ok(Value::Null);
         }
         let value = first.and_then(|row| row.into_iter().next()).unwrap_or(Value::Null);
@@ -458,7 +504,7 @@ fn without_position(mut e: Error) -> Error {
 }
 
 fn check_result(f: &Function, columns: &[super::exec::ColumnInfo]) -> Result<()> {
-    if f.void {
+    if f.is_void() {
         return Ok(());
     }
     let detail = match columns {
@@ -493,8 +539,12 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
         }
         list.push((text.into(), ty.general()));
     }
+    let returns = match c.returns {
+        ReturnType::Value(t) => ReturnType::Value(t.general()),
+        other => other,
+    };
     let vars = Vars { owner: name.text.clone(), list };
-    let new = Function::new(vars, c.returns.map(DataType::general), c.volatility, c.strict, c.language, c.body.clone()).map_err(without_position)?;
+    let new = Function::new(vars, returns, c.volatility, c.strict, c.language, c.body.clone()).map_err(without_position)?;
     let mut variants = catalog::load_functions(&mut *w, &name.text)?;
     let old = variants.iter().position(|f| f.types().eq(new.types())).map(|i| variants.swap_remove(i));
     if let Some(old) = &old {
@@ -502,7 +552,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
             return Err(sql_err_at("42723", format!("function \"{}\" already exists with same argument types", name.text), name.pos));
         }
         let hint = format!("Use DROP FUNCTION {} first.", old.signature());
-        if (old.returns, old.void) != (new.returns, new.void) {
+        if old.return_type != new.return_type {
             return Err(sql_err("42P13", "cannot change return type of existing function").with_hint(hint));
         }
         let renamed = old.vars.list.iter().zip(&new.vars.list).find(|(o, n)| !o.0.is_empty() && o.0 != n.0);
@@ -578,10 +628,25 @@ fn users(w: &mut WriteView, env: Env, f: &Function) -> Result<Vec<(String, bool)
 
 fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade: bool) -> Result<()> {
     let users = users(w, env, f)?;
-    if !users.is_empty() && !cascade {
+    let triggers: Vec<(String, String)> = if f.vars.list.is_empty() {
+        catalog::load_all(w)?
+            .into_iter()
+            .flat_map(|t| {
+                let tname = t.name;
+                t.triggers
+                    .into_iter()
+                    .filter(move |tr| tr.function == f.name())
+                    .map(move |tr| (tname.clone(), tr.name))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if (!users.is_empty() || !triggers.is_empty()) && !cascade {
         let mut e = sql_err("2BP01", format!("cannot drop function {} because other objects depend on it", f.signature()));
         let kind = |m: bool| if m { "materialized view" } else { "view" };
-        let lines: Vec<String> = users.iter().map(|(v, m)| format!("{} {v} depends on function {}", kind(*m), f.signature())).collect();
+        let mut lines: Vec<String> = users.iter().map(|(v, m)| format!("{} {v} depends on function {}", kind(*m), f.signature())).collect();
+        lines.extend(triggers.iter().map(|(t, tr)| format!("trigger {tr} on table {t} depends on function {}", f.signature())));
         set_detail(&mut e, lines.join("\n"));
         return Err(e.with_hint(CASCADE_HINT));
     }
@@ -589,6 +654,20 @@ fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade: bool) -> 
         // poprzedni widok z listy mógł już pociągnąć ten za sobą
         if catalog::load_view(&mut *w, &v)?.is_some() {
             view::drop_views(w, &[Name { text: v, pos: 0 }], true, true, materialized)?;
+        }
+    }
+    if !triggers.is_empty() {
+        let mut tables = Vec::new();
+        for (tname, _) in &triggers {
+            if !tables.contains(tname) {
+                tables.push(tname.clone());
+            }
+        }
+        for tname in tables {
+            if let Some(mut t) = catalog::load(&mut *w, &tname)? {
+                t.triggers.retain(|tr| tr.function != f.name());
+                catalog::save_table(w, &t)?;
+            }
         }
     }
     Ok(())

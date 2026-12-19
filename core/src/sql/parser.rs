@@ -737,6 +737,17 @@ impl<'a> Parser<'a> {
             "vacuum" => self.vacuum(),
             "backup" => self.backup(),
             "create" if self.is_kw_at(1, "function") || (self.is_kw_at(1, "or") && self.is_kw_at(3, "function")) => self.create_function(),
+            "create"
+                if self.is_kw_at(1, "trigger")
+                    || (self.is_kw_at(1, "constraint") && self.is_kw_at(2, "trigger"))
+                    || (self.is_kw_at(1, "or")
+                        && (self.is_kw_at(3, "trigger")
+                            || (self.is_kw_at(3, "constraint") && self.is_kw_at(4, "trigger")))) =>
+            {
+                self.create_trigger()
+            }
+            "drop" if self.is_kw_at(1, "trigger") => self.drop_trigger(),
+            "alter" if self.is_kw_at(1, "trigger") => self.alter_trigger(),
             "drop" if self.is_kw_at(1, "function") => {
                 self.i += 2;
                 let if_exists = self.eat_kws(&["if", "exists"]);
@@ -1487,8 +1498,14 @@ impl<'a> Parser<'a> {
         if !self.eat_kw("returns") {
             return Err(sql_err_at("42P13", "function result type must be specified", name.pos));
         }
-        self.reject(&["trigger", "setof", "table", "record"])?;
-        let returns = if self.eat_kw("void") { None } else { Some(self.type_name()?) };
+        self.reject(&["setof", "table", "record"])?;
+        let returns = if self.eat_kw("void") {
+            ReturnType::Void
+        } else if self.eat_kw("trigger") {
+            ReturnType::Trigger
+        } else {
+            ReturnType::Value(self.type_name()?)
+        };
         let (mut language, mut body, mut volatility, mut strict) = (None, None, None, None);
         loop {
             let pos = self.pos();
@@ -1582,6 +1599,139 @@ impl<'a> Parser<'a> {
         let body = body.ok_or_else(|| sql_err("42P13", "no function body specified"))?;
         let (volatility, strict) = (volatility.unwrap_or(Volatility::Volatile), strict.unwrap_or(false));
         Ok(Statement::CreateFunction(Box::new(CreateFunction { name, or_replace, args, returns, language, volatility, strict, body })))
+    }
+
+    /// `CREATE [OR REPLACE] TRIGGER nazwa BEFORE zdarzenia ON tabela FOR EACH ROW [WHEN (...)] EXECUTE FUNCTION|PROCEDURE f([args])`.
+    fn create_trigger(&mut self) -> Result<Statement> {
+        self.advance();
+        let or_replace = self.eat_kws(&["or", "replace"]);
+        if self.is_kw("constraint") {
+            return Err(self.unsupported("CONSTRAINT TRIGGER"));
+        }
+        self.expect_kw("trigger")?;
+        let name = self.name()?;
+        let timing = if self.eat_kw("before") {
+            TriggerTiming::Before
+        } else if self.is_kw("after") {
+            return Err(self.unsupported("AFTER triggers"));
+        } else if self.is_kw("instead") && self.is_kw_at(1, "of") {
+            return Err(self.unsupported("INSTEAD OF triggers"));
+        } else {
+            return Err(self.unexpected());
+        };
+        let mut events = 0u8;
+        let mut columns = Vec::new();
+        loop {
+            let pos = self.pos();
+            if self.eat_kw("insert") {
+                if events & TRIG_INSERT != 0 {
+                    return Err(sql_err_at("42601", "duplicate trigger event", pos));
+                }
+                events |= TRIG_INSERT;
+            } else if self.eat_kw("delete") {
+                if events & TRIG_DELETE != 0 {
+                    return Err(sql_err_at("42601", "duplicate trigger event", pos));
+                }
+                events |= TRIG_DELETE;
+            } else if self.eat_kw("update") {
+                if events & TRIG_UPDATE != 0 {
+                    return Err(sql_err_at("42601", "duplicate trigger event", pos));
+                }
+                events |= TRIG_UPDATE;
+                if self.eat_kw("of") {
+                    for col in self.comma_list(Self::name)? {
+                        if columns.iter().any(|c: &Name| c.text == col.text) {
+                            return Err(sql_err_at("42701", format!("column \"{}\" specified more than once", col.text), col.pos));
+                        }
+                        columns.push(col);
+                    }
+                }
+            } else if self.is_kw("truncate") {
+                return Err(self.unsupported("TRUNCATE triggers"));
+            } else {
+                return Err(self.unexpected());
+            }
+            if !self.eat_kw("or") {
+                break;
+            }
+        }
+        self.expect_kw("on")?;
+        let table = self.table_name()?;
+        if self.is_kw("from") || self.is_kw("deferrable") || self.is_kw("not") || self.is_kw("initially") {
+            return Err(self.unsupported("constraint trigger options"));
+        }
+        if self.is_kw("referencing") {
+            return Err(self.unsupported("transition tables (REFERENCING)"));
+        }
+        let level = if self.eat_kw("for") {
+            self.eat_kw("each");
+            if self.eat_kw("row") {
+                TriggerLevel::Row
+            } else if self.is_kw("statement") {
+                return Err(self.unsupported("FOR EACH STATEMENT triggers"));
+            } else {
+                return Err(self.unexpected());
+            }
+        } else {
+            // W PostgreSQL pominięcie `FOR EACH ...` oznacza `FOR EACH STATEMENT`.
+            return Err(self.unsupported("FOR EACH STATEMENT triggers"));
+        };
+        let when = if self.eat_kw("when") {
+            self.expect_op("(")?;
+            let start = self.pos();
+            let expr = self.without_subqueries("trigger WHEN condition", Self::expr)?;
+            let text = self.sql[start..self.toks[self.i - 1].end].to_string();
+            self.expect_op(")")?;
+            Some((expr, text))
+        } else {
+            None
+        };
+        self.expect_kw("execute")?;
+        if !self.eat_kw("function") && !self.eat_kw("procedure") {
+            return Err(self.unexpected());
+        }
+        let function = self.table_name()?;
+        self.expect_op("(")?;
+        let args = if self.eat_op(")") {
+            Vec::new()
+        } else {
+            let list = self.comma_list(|p| {
+                let s = match p.peek().clone() {
+                    Tok::String(s) | Tok::Number(s) | Tok::Word(s) | Tok::Quoted(s) => s,
+                    _ => return Err(p.unexpected()),
+                };
+                p.advance();
+                Ok(s)
+            })?;
+            self.expect_op(")")?;
+            list
+        };
+        Ok(Statement::CreateTrigger(Box::new(CreateTrigger { name, or_replace, timing, level, events, columns, table, when, function, args })))
+    }
+
+    /// `DROP TRIGGER [IF EXISTS] nazwa ON tabela [CASCADE | RESTRICT]`.
+    fn drop_trigger(&mut self) -> Result<Statement> {
+        self.i += 2;
+        let if_exists = self.eat_kws(&["if", "exists"]);
+        let name = self.name()?;
+        self.expect_kw("on")?;
+        let table = self.table_name()?;
+        let cascade = self.cascade();
+        Ok(Statement::DropTrigger { name, table, if_exists, cascade })
+    }
+
+    /// `ALTER TRIGGER nazwa ON tabela RENAME TO nowa_nazwa`.
+    fn alter_trigger(&mut self) -> Result<Statement> {
+        self.i += 2;
+        let name = self.name()?;
+        self.expect_kw("on")?;
+        let table = self.table_name()?;
+        if self.eat_kws(&["rename", "to"]) {
+            let new_name = self.name()?;
+            return Ok(Statement::AlterTriggerRename { name, table, new_name });
+        }
+        let Tok::Word(w) = self.peek() else { return Err(self.unexpected()) };
+        Err(self.unsupported(&format!("ALTER TRIGGER ... {}", w.to_uppercase())))
     }
 
     /// `([nazwa] typ, ...)` z definicji funkcji albo z `DROP FUNCTION`.

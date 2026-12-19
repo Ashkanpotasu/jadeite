@@ -252,7 +252,7 @@ fn definition_errors() {
         ("f() RETURNS int", "BEGIN COMMIT; END", "0A000"),
         ("f() RETURNS int", "BEGIN CREATE TABLE x (a int); END", "0A000"),
         ("f() RETURNS int", "BEGIN RETURN NEXT 1; END", "0A000"),
-        ("f() RETURNS trigger", "BEGIN RETURN NEW; END", "0A000"),
+        ("f() RETURNS trigger", "BEGIN RETURN 1; END", "42804"),
     ];
     for (head, body, expected) in cases {
         assert_eq!(fail(&db, &create(head, body)).code, expected, "{body}");

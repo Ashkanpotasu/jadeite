@@ -1,6 +1,6 @@
 # Projekt: funkcje i wyzwalacze (`CREATE FUNCTION`, `CREATE TRIGGER`)
 
-Stan (19 grudnia 2026): **właściciel wybrał wariant D, czyli cały PL/pgSQL**, i zgodził się na format pliku 24. Praca idzie po kolei, kolejność kroków jest niżej; gotowy jest krok 1.
+Stan (19 grudnia 2026): **właściciel wybrał wariant D, czyli cały PL/pgSQL**, i zgodził się na format pliku 24. Praca idzie po kolei, kolejność kroków jest niżej; gotowe są kroki 1–3.
 
 ## O co chodzi
 
@@ -89,13 +89,19 @@ w kolejności nazw. Kaskady kluczy obcych też je uruchamiają. Wszystko jak w P
 
 1. ✅ **21c** Napisy `$$`, funkcje w języku SQL zwracające jedną wartość, zapis w katalogu (format 24), `DROP FUNCTION`, podział skryptów w Flyway.
 2. ✅ **21d** Interpreter PL/pgSQL dla funkcji, które tylko liczą i czytają: zmienne, `IF`, `CASE`, pętle, `RETURN`, `RAISE`, `SELECT INTO`. Głębsza rekurencja (dziś 30–40 poziomów)
-   czeka na decyzję właściciela, liczby w [`history.md`](history.md).
-3. **21e** Wyzwalacze `BEFORE ... FOR EACH ROW`, w tym przykład z początku.
+   jest w kroku 21i.
+3. ✅ **21e** Wyzwalacze `BEFORE ... FOR EACH ROW`, w tym przykład z początku.
 4. **21f** Zmiany danych w funkcjach (`SELECT`, który pisze), wyzwalacze `AFTER` i `STATEMENT`, kaskady, limit głębokości.
 5. **21g** Bloki `EXCEPTION`, `EXECUTE`, kursory, `DO`, procedury i `CALL` (także z `COMMIT`).
 6. **21h** Funkcje zwracające wiele wierszy (`SETOF`, `TABLE`), `OUT`, `DEFAULT`, `VARIADIC`, argumenty z nazwą, funkcje w `CHECK`, `DEFAULT` i indeksach, `INSTEAD OF`, wyzwalacze
    odkładane, `TRUNCATE`, tabele przejściowe.
 7. **21i** Test losowy wszystkich dróg zapisu, sonda zgodności z prawdziwym PostgreSQL w CI, metadane JDBC, pomiar wydajności, komunikaty `RAISE NOTICE`/`WARNING` jako `SQLWarning` i miejsce błędu w funkcji.
+   Także **głębsza rekurencja**: na pewno jedna z dwóch opcji, której właściciel jeszcze nie wybrał (19 grudnia 2026). Zapytaj przed rozpoczęciem:
+   - **mierzenie prawdziwego stosu wątku**: bez nowej zależności, ale osobny kod z `unsafe` dla Linuksa, macOS i Windowsa; głębokość zależy od `-Xss` (szacunek: 50–60 poziomów przy 1 MiB, ok. 180 przy 2 MiB);
+     chroni też wątki z mniejszym stosem niż zakładane dziś 256 KiB (zalecenie Claude);
+   - **biblioteka `stacker`**, która dokłada stos w trakcie: największa głębokość, ale nowa zależność z asemblerem na 8 platformach, podmiana stosu w wątku Javy i nadal potrzebny limit.
+
+   Robimy to na końcu, bo kroki 21e–21g zmienią zużycie stosu. Nie dotyka formatu pliku ani API.
 
 Czego jeszcze nie ma, daje `0A000` już przy `CREATE`. Wydajemy dopiero po kroku 7.
 

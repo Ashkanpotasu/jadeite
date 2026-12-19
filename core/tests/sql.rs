@@ -5919,7 +5919,10 @@ fn deepest_inputs_fit_on_a_small_stack() {
     }
     // wywołanie w głębi innego wyrażenia: stos sprzed funkcji też się liczy
     let outside = format!("SELECT {}", nest(94, "coalesce(", "wide_chain(1)", ", 1)"));
-    let overflow = ["SELECT endless(1)", "SELECT wide(1)", "SELECT spiral(1)", "SELECT chain(1)", "SELECT wide_chain(1)", &outside];
+    queries.push("CREATE TABLE trig_t (id INT PRIMARY KEY)".into());
+    queries.push("CREATE FUNCTION trig_f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM endless(1); RETURN NEW; END'".into());
+    queries.push("CREATE TRIGGER trig_t_bi BEFORE INSERT ON trig_t FOR EACH ROW EXECUTE FUNCTION trig_f()".into());
+    let overflow = ["SELECT endless(1)", "SELECT wide(1)", "SELECT spiral(1)", "SELECT chain(1)", "SELECT wide_chain(1)", &outside, "INSERT INTO trig_t VALUES (1) RETURNING id"];
     let db = Db::memory().unwrap();
     std::thread::scope(|s| {
         std::thread::Builder::new()

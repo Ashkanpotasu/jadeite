@@ -3,7 +3,7 @@
 
 use std::cell::OnceCell;
 
-use super::ast::{Action, CheckOption, Deferral, Identity, Language, Volatility};
+use super::ast::{Action, CheckOption, Deferral, Identity, Language, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility};
 use super::catalog::{self, Column, Table};
 use super::expr::{Binder, Session};
 use super::interval::IntervalFields;
@@ -142,6 +142,14 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
             "specific_catalog specific_schema specific_name #ordinal_position parameter_mode is_result as_locator parameter_name \
              data_type udt_catalog udt_schema udt_name parameter_default"
         }
+        "triggers" => {
+            "trigger_catalog trigger_schema trigger_name event_manipulation event_object_catalog event_object_schema \
+             event_object_table #action_order action_condition action_statement action_orientation action_timing \
+             action_reference_old_table action_reference_new_table action_reference_old_row action_reference_new_row created"
+        }
+        "triggered_update_columns" => {
+            "trigger_catalog trigger_schema trigger_name event_object_catalog event_object_schema event_object_table event_object_column"
+        }
         _ => return Ok(None),
     };
     let column = |c: &str| Column::plain(c.trim_start_matches('#').into(), if c.starts_with('#') { DataType::Integer } else { DataType::Text });
@@ -227,8 +235,14 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         // `specific_name` w PostgreSQL to nazwa z numerem wewnętrznym; u nas nazwa z typami, gotowa do `DROP FUNCTION`
         "routines" => {
             for f in catalog::load_all_functions(p)? {
-                let (data_type, udt_schema) = if f.void { ("void", "pg_catalog") } else { type_names(f.returns) };
-                let udt_name = if f.void { "void" } else { f.returns.udt_name() };
+                let (data_type, udt_schema, udt_name) = match f.return_type {
+                    ReturnType::Void => ("void", "pg_catalog", "void"),
+                    ReturnType::Trigger => ("trigger", "pg_catalog", "trigger"),
+                    ReturnType::Value(ty) => {
+                        let (dt, us) = type_names(ty);
+                        (dt, us, ty.udt_name())
+                    }
+                };
                 let language = if f.language == Language::Sql { "SQL" } else { "PLPGSQL" };
                 rows.push([&full(&f.signature())[..], &full(f.name()), &[text("FUNCTION"), text(data_type)], &[text(CATALOG), text(udt_schema), text(udt_name)], &[
                     text(if f.language == Language::Sql { "SQL" } else { "EXTERNAL" }),
@@ -240,6 +254,63 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                     yes(true),
                     text("INVOKER"),
                 ]].concat());
+            }
+        }
+        "triggers" => {
+            for t in &tables {
+                let mut orders = [0u32; 3];
+                for tr in &t.triggers {
+                    let timing = match tr.timing {
+                        TriggerTiming::Before => "BEFORE",
+                    };
+                    let level = match tr.level {
+                        TriggerLevel::Row => "ROW",
+                    };
+                    let args: Vec<String> = tr.args.iter().map(|a| format!("'{}'", a.replace('\'', "''"))).collect();
+                    let stmt = format!("EXECUTE FUNCTION {}.{}({})", SCHEMA, tr.function, args.join(", "));
+                    let cond = tr.when.as_ref().map_or(Value::Null, |(_, s)| text(s));
+                    for (idx, (bit, event)) in [(TRIG_INSERT, "INSERT"), (TRIG_DELETE, "DELETE"), (TRIG_UPDATE, "UPDATE")].into_iter().enumerate() {
+                        if tr.events & bit != 0 {
+                            orders[idx] += 1;
+                            rows.push(vec![
+                                text(CATALOG),
+                                text(SCHEMA),
+                                text(&tr.name),
+                                text(event),
+                                text(CATALOG),
+                                text(SCHEMA),
+                                text(&t.name),
+                                int(Some(orders[idx])),
+                                cond.clone(),
+                                text(&stmt),
+                                text(level),
+                                text(timing),
+                                Value::Null,
+                                Value::Null,
+                                Value::Null,
+                                Value::Null,
+                                Value::Null,
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+        "triggered_update_columns" => {
+            for t in &tables {
+                for tr in &t.triggers {
+                    for &c in &tr.columns {
+                        rows.push(vec![
+                            text(CATALOG),
+                            text(SCHEMA),
+                            text(&tr.name),
+                            text(CATALOG),
+                            text(SCHEMA),
+                            text(&t.name),
+                            text(&t.columns[c].name),
+                        ]);
+                    }
+                }
             }
         }
         "parameters" => {

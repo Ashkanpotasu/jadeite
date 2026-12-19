@@ -257,6 +257,11 @@ pub enum Statement {
     CreateFunction(Box<CreateFunction>),
     /// `DROP FUNCTION [IF EXISTS] nazwa [(typy)], ... [CASCADE | RESTRICT]`.
     DropFunction { list: Vec<FunctionRef>, if_exists: bool, cascade: bool },
+    CreateTrigger(Box<CreateTrigger>),
+    /// `DROP TRIGGER [IF EXISTS] nazwa ON tabela [CASCADE | RESTRICT]`.
+    DropTrigger { name: Name, table: Name, if_exists: bool, cascade: bool },
+    /// `ALTER TRIGGER nazwa ON tabela RENAME TO nowa_nazwa`.
+    AlterTriggerRename { name: Name, table: Name, new_name: Name },
     /// `BACKUP TO 'plik'` (własne polecenie, PostgreSQL go nie ma): ścieżka to napis albo parametr.
     Backup(Expr),
 }
@@ -757,6 +762,14 @@ pub enum LockWait {
     SkipLocked,
 }
 
+/// Typ wyniku funkcji w `CREATE FUNCTION`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReturnType {
+    Value(DataType),
+    Void,
+    Trigger,
+}
+
 /// `CREATE [OR REPLACE] FUNCTION` (0.9.0).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateFunction {
@@ -764,12 +777,42 @@ pub struct CreateFunction {
     pub or_replace: bool,
     /// Nazwa (nieobowiązkowa) i typ każdego argumentu.
     pub args: Vec<(Option<Name>, DataType)>,
-    /// `None` = `void`.
-    pub returns: Option<DataType>,
+    pub returns: ReturnType,
     pub language: Language,
     pub volatility: Volatility,
     pub strict: bool,
     pub body: String,
+}
+
+/// Moment wywołania wyzwalacza.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerTiming {
+    Before,
+}
+
+/// Poziom wywołania wyzwalacza.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerLevel {
+    Row,
+}
+
+pub const TRIG_INSERT: u8 = 1;
+pub const TRIG_UPDATE: u8 = 2;
+pub const TRIG_DELETE: u8 = 4;
+
+/// `CREATE [OR REPLACE] TRIGGER` (0.9.0, 21e).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTrigger {
+    pub name: Name,
+    pub or_replace: bool,
+    pub timing: TriggerTiming,
+    pub level: TriggerLevel,
+    pub events: u8,
+    pub columns: Vec<Name>,
+    pub table: Name,
+    pub when: Option<(Expr, String)>,
+    pub function: Name,
+    pub args: Vec<String>,
 }
 
 /// Język treści funkcji.

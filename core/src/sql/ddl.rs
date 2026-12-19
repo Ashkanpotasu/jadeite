@@ -769,6 +769,32 @@ fn drop_column(w: &mut WriteView, env: Env, t: &mut Table, c: usize, cascade: bo
         new.primary_key.clear();
         new.pk_name.clear();
     }
+    let dep_triggers: Vec<String> = new
+        .triggers
+        .iter()
+        .filter(|tr| {
+            tr.columns.contains(&c)
+                || tr.when.as_ref().is_some_and(|(e, _)| {
+                    let mut uses = false;
+                    e.visit_columns(&mut |_, n| uses |= n.text == gone.name);
+                    uses
+                })
+        })
+        .map(|tr| tr.name.clone())
+        .collect();
+    if !dep_triggers.is_empty() && !cascade {
+        let mut e = sql_err("2BP01", format!("cannot drop column {} of table {} because other objects depend on it", gone.name, t.name));
+        let lines: Vec<String> = dep_triggers
+            .iter()
+            .map(|tr| format!("trigger {tr} on table {} depends on column {} of table {}", t.name, gone.name, t.name))
+            .collect();
+        set_detail(&mut e, lines.join("\n"));
+        return Err(e.with_hint(CASCADE_HINT));
+    }
+    new.triggers.retain(|tr| !dep_triggers.contains(&tr.name));
+    for tr in &mut new.triggers {
+        tr.columns.iter_mut().filter(|x| **x > c).for_each(|x| *x -= 1);
+    }
     for list in new.foreign.iter_mut().map(|f| &mut f.columns).chain(Some(&mut new.primary_key)) {
         list.iter_mut().filter(|x| **x > c).for_each(|x| *x -= 1);
     }
@@ -803,6 +829,15 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
     }
     if old.sequence.is_some() && !ty.is_int() {
         return Err(sql_err("22023", "identity column type must be smallint, integer, or bigint"));
+    }
+    if t.triggers.iter().any(|tr| {
+        tr.when.as_ref().is_some_and(|(e, _)| {
+            let mut uses = false;
+            e.visit_columns(&mut |_, n| uses |= n.text == old.name);
+            uses
+        })
+    }) {
+        return Err(sql_err("0A000", "cannot alter type of a column used in a trigger definition"));
     }
     let same_values = same_collation && using.is_none() && (wider_text(old.ty, ty) || (old.ty.is_int() && ty.is_int()));
     if !same_values {
@@ -874,6 +909,14 @@ fn rename_in_checks(w: &mut WriteView, t: &mut Table, old: &str, new: &str, tabl
     for e in t.indexes.iter_mut().flat_map(Index::exprs_mut) {
         e.text = rename_in_expr(&e.text, old, new, table)?;
         e.expr = parse_expr(&e.text)?;
+    }
+    if !table {
+        for tr in &mut t.triggers {
+            if let Some((expr, text)) = &mut tr.when {
+                *text = rename_in_expr(text, old, new, false)?;
+                *expr = parse_expr(text)?;
+            }
+        }
     }
     t.bind_indexes(Some(&CatalogCollations::new(w)))
 }
@@ -1658,6 +1701,7 @@ pub fn drop_collation(w: &mut WriteView, env: Env, names: &[Name], if_exists: bo
         let table_depends = tables.iter().any(|t| {
             t.columns.iter().any(|c| c.collation_name.as_deref() == Some(target) || c.default.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target)))
                 || t.checks.iter().any(|c| expr_uses_collation(&c.expr, target))
+                || t.triggers.iter().any(|tr| tr.when.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target)))
                 || t.indexes.iter().any(|ix| ix.collations.iter().any(|c| c.as_deref() == Some(target)) || ix.exprs().any(|e| expr_uses_collation(&e.expr, target)))
         });
         if (!dep_views.is_empty() || table_depends) && !cascade {
@@ -1708,6 +1752,11 @@ pub fn drop_collation(w: &mut WriteView, env: Env, names: &[Name], if_exists: bo
             let checks_before = t.checks.len();
             t.checks.retain(|c| !expr_uses_collation(&c.expr, target));
             if t.checks.len() != checks_before {
+                changed = true;
+            }
+            let triggers_before = t.triggers.len();
+            t.triggers.retain(|tr| !tr.when.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target)));
+            if t.triggers.len() != triggers_before {
                 changed = true;
             }
             if changed {

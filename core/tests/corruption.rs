@@ -56,6 +56,8 @@ const SETUP: &[&str] = &[
     "CREATE FUNCTION loudest(p text) RETURNS text STRICT LANGUAGE plpgsql AS $$ DECLARE r person%ROWTYPE; s text := ''; BEGIN \
      FOR r IN SELECT * FROM person WHERE name LIKE p || '%' ORDER BY id LOOP IF r.score > 3 THEN s := s || r.name; END IF; EXIT WHEN length(s) > 50; END LOOP; RETURN s; END $$",
     "CREATE FUNCTION check_score(p numeric) RETURNS void LANGUAGE plpgsql AS 'BEGIN IF p < 0 THEN RAISE check_violation; END IF; END'",
+    "CREATE FUNCTION cap_score() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF NEW.score > 100 THEN NEW.score := 100; END IF; RETURN NEW; END'",
+    "CREATE TRIGGER person_cap_score BEFORE INSERT OR UPDATE OF score ON person FOR EACH ROW WHEN (NEW.score IS NOT NULL) EXECUTE FUNCTION cap_score()",
 ];
 
 const QUERIES: &[&str] = &[
@@ -90,6 +92,8 @@ const QUERIES: &[&str] = &[
     "SELECT score_of('c3'::text)",
     "SELECT loudest('name'), check_score(5)",
     "SELECT * FROM information_schema.routines JOIN information_schema.parameters USING (specific_name)",
+    "SELECT * FROM information_schema.triggers",
+    "SELECT * FROM information_schema.triggered_update_columns",
     "SELECT length(photo) FROM person ORDER BY id LIMIT 3",
 ];
 
@@ -111,6 +115,7 @@ const WRITES: &[&str] = &[
     "DROP MATERIALIZED VIEW per_city",
     "CREATE OR REPLACE FUNCTION score_of(p bigint) RETURNS numeric LANGUAGE sql AS 'SELECT 1'",
     "DROP FUNCTION score_of(text)",
+    "DROP TRIGGER person_cap_score ON person",
     "DROP TABLE address",
     "DROP COLLATION ci CASCADE",
     "CREATE TABLE fresh (x INT PRIMARY KEY)",

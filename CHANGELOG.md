@@ -24,14 +24,15 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   `information_schema.routines` and `information_schema.parameters`.
 - **PL/pgSQL functions that compute and read:** `LANGUAGE plpgsql` with variables (`%TYPE`, `%ROWTYPE`, `record`, `CONSTANT`, `NOT NULL`), `IF`, `CASE`, `LOOP`, `WHILE`,
   `FOR` over numbers and queries, `FOREACH`, `EXIT`/`CONTINUE`, `SELECT INTO [STRICT]`, `PERFORM`, `FOUND`, `RAISE`, `ASSERT` and `RETURN`. Syntax is checked by `CREATE FUNCTION`; tables and columns
-  when the function runs, as in PostgreSQL. Not there yet (`0A000`): data changes, `EXCEPTION`, `EXECUTE`, cursors and triggers. `RAISE NOTICE` and `WARNING` run, but the message is not delivered to the client.
+  when the function runs, as in PostgreSQL. Not there yet (`0A000`): data changes inside functions/triggers, `EXCEPTION`, `EXECUTE` and cursors. `RAISE NOTICE` and `WARNING` run, but the message is not delivered to the client.
+- **`BEFORE ... FOR EACH ROW` triggers:** `CREATE [OR REPLACE] FUNCTION ... RETURNS trigger`, `CREATE [OR REPLACE] TRIGGER ... BEFORE INSERT|UPDATE [OF cols]|DELETE [OR ...] ON table FOR EACH ROW [WHEN (...)] EXECUTE FUNCTION|PROCEDURE func(args...)`, `DROP TRIGGER [IF EXISTS] name ON table [CASCADE | RESTRICT]` and `ALTER TRIGGER ... RENAME TO`. Supports `NEW`, `OLD`, `TG_*` (including 0-based `TG_ARGV`), modifying `NEW` before constraints/indexes/returning, `RETURN NULL` to skip a row, alphabetical firing order, row-by-row visibility across the same statement (including `INSERT ... ON CONFLICT`, `UPDATE`, `UPDATE ... FROM`, `DELETE`, `DELETE` without `WHERE`, `DELETE ... USING`, `MERGE`, updatable views with `CHECK OPTION`, and modifying CTEs), and `information_schema.triggers` / `triggered_update_columns`. Unsupported trigger forms (`AFTER`, `FOR EACH STATEMENT`, `INSTEAD OF`, `CONSTRAINT TRIGGER`, `TRUNCATE`, `REFERENCING`) fail with `0A000` at `CREATE` time.
 - `RETURNS void` for SQL and PL/pgSQL functions.
 - **Dollar-quoted strings:** `$$...$$` and `$tag$...$tag$`, also in Flyway scripts (a semicolon inside them does not end the statement).
 - Function calls can be qualified with the schema: `public.f(1)`.
 
 ### Changed
 
-- **File format 24** (stores functions). Older files open without conversion, but a file changed by 0.9.0 cannot be opened by 0.8.0 or earlier.
+- **File format 24** (stores functions and triggers). Older files open without conversion, but a file changed by 0.9.0 cannot be opened by 0.8.0 or earlier.
 - Flyway `clean` also drops functions.
 
 ### Fixed

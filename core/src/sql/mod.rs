@@ -45,6 +45,7 @@ mod run;
 mod sets;
 mod settings;
 mod system;
+mod trigger;
 mod tsearch;
 mod tsconfig;
 mod tsfn;
@@ -527,6 +528,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P) -> Result<TreeStats> {
     let tables = catalog::load_all(&mut pager)?;
     view::check(&mut pager)?;
     routine::check(&mut pager)?;
+    trigger::check(&mut pager, &tables)?;
     for t in &tables {
         BTree::new(&mut pager, t.tree()).check(&mut c)?;
         for ix in t.indexes.iter().filter(|ix| ix.hnsw.is_none()) {
