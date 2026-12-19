@@ -597,3 +597,31 @@ Co kosztowało najwięcej: odległości każdej pary sąsiadów przy pełnej li�
 | insert, trwały commit co wiersz | 250/s (1%) | 252/s (1%) | +1% | 255/s (1%) |
 
 Osobny pomiar samych UPDATE-ów (300 tys. na transakcję, 10 powtórzeń w jednym procesie): 1,37 → 1,27 µs z commitem, SQLite 0,96 µs, więc tam strata jest większa niż w benchmarku.
+
+## 20l: 0.8.0 wobec H2 i SQLite (19 grudnia 2026, macOS arm64)
+
+`jdbc/benchmark` (1 mln wierszy, 5 rund na przemian, mediany, w nawiasie rozrzut), sumy kontrolne równe; tabela na stronie `comparison.md`:
+
+| Operacja | Jadeite 0.8.0 | H2 2.5.252 | SQLite 3.55.0.0 |
+|---|---|---|---|
+| zapis masowy, 2 indeksy | 587 705/s (2%) | 131 279/s (18%) | 599 637/s (2%) |
+| select po kluczu | 855 809/s (3%) | 410 121/s (45%) | 504 339/s (15%) |
+| select po indeksie UNIQUE (tekst) | 524 427/s (3%) | 269 188/s (25%) | 367 442/s (3%) |
+| zakres indeksu, 20 wierszy + JOIN | 82 648/s (1%) | 1 379/s (11%) | 76 458/s (2%) |
+| odczyt wszystkich wierszy | 4 852 814/s (1%) | 2 163 427/s (12%) | 2 401 903/s (3%) |
+| GROUP BY, 1000 grup | 8 729 939/s (2%) | 4 271 177/s (22%) | 2 782 350/s (1%) |
+| JOIN + GROUP BY | 6 424 922/s (0%) | 4 988 512/s (4%) | 2 740 943/s (0%) |
+| select po kluczu, 8 wątków | 3 427 056/s (3%) | 1 583 199/s (6%) | 908 584/s (2%) |
+| update po kluczu, 1 transakcja | 886 717/s (9%) | 161 303/s (11%) | 978 574/s (2%) |
+| delete po kluczu, 1 transakcja | 285 195/s (2%) | 58 648/s (9%) | 234 769/s (1%) |
+| insert, commit co wiersz | 90 493/s (7%) | 116 065/s (16%) | 24 017/s (4%) |
+| insert, trwały commit co wiersz | 251/s (8%) | – | 253/s (1%) |
+| rozmiar pliku | 151 MiB | 1 875 MiB | 136 MiB |
+
+Select po kluczu w H2 zależy od procesu: w 7 dodatkowych rundach samego H2 wyszło od 371 do 596 tys./s, razem z tabelą od 371 do 698 tys./s.
+
+Silnik (`core/examples/bench.rs`, 5 przebiegów na przemian, mediany) 0.7.0 → 0.8.0 przed poprawką `Near`: INSERT 1,60 → 1,70 mln/s, SELECT po kluczu 1,21 → 1,29 mln/s, UPDATE 763 → 894 tys./s, JOIN po kluczu 1,06 → 1,15 mln/s,
+`CREATE INDEX` GIN 280 → 367 tys./s; wolniej: `ORDER BY k DESC LIMIT 20` 169 → 138 tys./s, okno przesuwne −8%, `WITH RECURSIVE` −10%, GIN z AND −10%, HNSW (losowe 100 tys. × 128) budowa 4 925 → 2 079/s,
+INSERT 3 190 → 1 323/s, DELETE 5 266 → 492/s, szukanie −15%.
+
+Poprawka `Near`, osobna sonda (µs na zapytanie, 0.7.0 / przed / po): `ORDER BY k DESC LIMIT 20` 5,7 / 7,0 / 6,5; zakres 20 wierszy przez indeks 6,2 / 7,3 / 6,8. `jdbc/benchmark` przed i po: wszystkie operacje w granicach ±1%.

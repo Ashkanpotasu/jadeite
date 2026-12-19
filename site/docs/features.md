@@ -182,6 +182,7 @@ SELECT id FROM item ORDER BY embedding <=> '[1,0.5,0.05]' LIMIT 5;
 | Encryption | Optional, database and WAL: XAES-256-GCM per page, detects modified and swapped pages; key protected by a password (Argon2id) |
 | Backup | Online, from a snapshot, atomic (the file appears only when complete), every page verified; can encrypt, decrypt or re-key |
 | Point-in-time recovery | WAL archive; restore to the end of the archive, a moment, a transaction number or a named restore point (`pg_create_restore_point`) |
+| Disk space | Pages freed by deletes are reused; `VACUUM` (0.8.0) also merges half-empty pages and shrinks the file |
 | Corruption | Damaged data gives an error, never a crash; `check_integrity()` verifies the whole file |
 | In-memory | Same engine without a disk (0.2.0) |
 
@@ -213,10 +214,10 @@ mostly from the Rust API. For H2 and SQLite through JDBC, see the [comparison](c
 | SQL `INSERT`, one transaction | ~1,680,000 rows/s |
 | SQL `SELECT` by primary key | ~1,170,000 /s |
 | SQL `SELECT` by `UNIQUE` column | ~940,000 /s |
-| SQL `UPDATE` by primary key, one transaction | ~535,000 /s |
+| SQL `UPDATE` by primary key, one transaction | ~890,000 /s |
 | SQL `JOIN` 1M × 1M on the primary key | ~1,250,000 rows/s |
 | SQL `GROUP BY`, 100 groups | ~7,170,000 rows/s |
-| JDBC (Java 25): `INSERT` in one transaction / `SELECT` by primary key | ~980,000 / ~740,000 /s |
+| JDBC (Java 25): `INSERT` in one transaction / `SELECT` by primary key | ~980,000 / ~850,000 /s |
 | Autocommit `INSERT`: in memory / file `normal` / file `full` | ~510,000 / ~59,000 / ~260 /s |
 | Key–value `get`, 1 / 8 threads | ~1,410,000 / ~3,660,000 /s |
 | HNSW search, 100k × `vector(128)`, `ef_search` 40 | ~4,000 queries/s |

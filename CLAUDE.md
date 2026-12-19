@@ -19,9 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (19 grudnia 2026): **20j** zatwierdzone (`8c3db00`), **20k – szybszy UPDATE** (Claude Code) gotowe i **niezatwierdzone**, testy zielone, pomiary w `docs/benchmarks.md` (20k).
-0.7.0 jest w Maven Central od 18 grudnia 2026.
-Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Wszystkie punkty z „Plan 0.8.0” są skończone; następne jest wydanie (próba przejścia z 0.7.0, `cargo update`, `jiff-tzdb`, `cargo audit`).
+Stan (19 grudnia 2026): **20l – przygotowanie wydania 0.8.0** (Claude Code): próba przejścia z 0.7.0, zależności, poprawka szukania przez indeks (`Near`) i dokumenty gotowe, **niezatwierdzone**. Dalej właściciel: commit, tag `v0.8.0`,
+„Publish” w portalu Central. Po publikacji: podbić wersje do następnej (trzy pom-y i dwa `Cargo.toml`) i dopisać do `CHANGELOG.md` nową sekcję `unreleased`. Wersja w repozytorium to nadal `0.8.0-SNAPSHOT` (Java) i `0.8.0` (crate-y).
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -107,7 +106,7 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 | 0.5.0 (15 grudnia 2026) | utwardzenie serwera, `UPDATE FROM`/`DELETE USING`, formatowanie, `LATERAL`, indeksy `DESC`/`INCLUDE`, regex, `jsonpath`, wydajność |
 | 0.6.0 (18 grudnia 2026) | `ON CONFLICT`, `MERGE`, `WITH` ze zmianą danych, strefy czasowe, JDBC (`cancel`, metadane, `Blob`/`Clob`), wydajność |
 | 0.7.0 (18 grudnia 2026) | Java 17 i 21, Spring Boot 2.7 i 3, Liquibase 4, blokady wierszy, `WITH` przed zmianą danych, pełny `jsonpath`, krotki, `REINDEX`, krótkie klucze indeksów (format 22), wydajność |
-| **0.8.0 (w toku)** | patrz „Plan 0.8.0” |
+| 0.8.0 (19 grudnia 2026) | `COLLATE`, `VACUUM`, `DEFERRABLE`, agregaty (`string_agg`, `json_agg`, `FILTER`), funkcje zwracające wiersze w liście SELECT, argumenty z nazwą, Flyway 8.0, poprawiony HNSW, wydajność (format 23) |
 
 ### Kroki wersji 0.6.0 i 0.7.0
 
@@ -117,7 +116,7 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 
 Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4, ✅ 19f blokady wierszy (`FOR UPDATE` w JDBC, wariant B z `docs/row-locks.md`), ✅ 19g `SET synchronous_commit`, krotka równa podzapytaniu, `prepareCall` dla zwykłego SQL, ✅ 19h Java 17 i 21 (JNI), ✅ 19i Spring Boot 2.7 (Hibernate 5.6, Flyway 8.5 i 9, Liquibase 4.9), ✅ 19j szybsze commity, wyszukiwanie klucza i planowanie JOIN-ów, ✅ 19k krótkie klucze w nowych indeksach (format 22), ✅ 19l `REINDEX` i `ALTER COLUMN ... RESTART` (z próby aplikacji właściciela), ✅ 19m próba przejścia z 0.6.0 i dokumenty do wydania.
 
-Przed każdym wydaniem: próba przejścia z poprzedniej wersji (baza utworzona JAR-em z Maven Central, otwarta i zmieniona w nowej; przebieg w `docs/history.md`, 19m), `cargo update`,
+Przed każdym wydaniem: próba przejścia z poprzedniej wersji (baza utworzona JAR-em z Maven Central, otwarta i zmieniona w nowej; przebieg w `docs/history.md`, 19m i 20l), `cargo update`,
 nowe dane stref (`jiff-tzdb`), `cargo audit`.
 
 ### Plan 0.8.0 (decyzja właściciela, 18 grudnia 2026): codzienny SQL i porządek w pliku
@@ -129,6 +128,7 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
 5. ✅ **20g** Próby z kolejnymi prawdziwymi aplikacjami: RealWorld (Spring Boot 2.6, MyBatis, Flyway 8.0), JPetStore (MyBatis, Spring 5.3, Tomcat 9) i ponownie aplikacja właściciela KZ-Stargard (392/392 testów, zero luk) (18 grudnia 2026).
 6. Wydajność wobec SQLite: ✅ **20h** zapis masowy, ✅ **20i** krótki zakres z JOIN-em (oba na równi), ✅ **20k** UPDATE (było 1,16×, jest 1,07× wolniej; dalej profil jest płaski).
 7. ✅ **20j** HNSW: mała grupa prawie jednakowych wektorów, daleka od reszty, nie ginie już z grafu (19 grudnia 2026).
+8. ✅ **20l** Próba przejścia z 0.7.0 i dokumenty do wydania (19 grudnia 2026).
 
 Poza planem: funkcje i wyzwalacze (osobna wersja), dialekt MariaDB, Java 8/11, kilku piszących naraz.
 
@@ -159,7 +159,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 - **Testy zgodności:** wyniki `*.expected` liczy zadanie CI `postgres` na PostgreSQL 19 z pgvector; lokalnie nie ma PostgreSQL ani Dockera.
   Nowy plik `.sql` bez `.expected` powoduje czerwone CI: właściciel pobiera wtedy artefakt `postgres-expected` i zatwierdza wynik.
 
-## Stan obecny (fazy 1–9; wydania 0.1.0–0.7.0 w Maven Central)
+## Stan obecny (fazy 1–9; wydania 0.1.0–0.8.0)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 
@@ -608,7 +608,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   **Nowe miejsce w planie, które czyta kolumny wiersza z FROM, musi trafić do `Query::prune` albo `State::prune`** – inaczej zobaczy NULL.
   Pilnuje tego `differential.rs` (tabela z ponad 64 kolumnami czyta zawsze wszystko); nowy rodzaj zapytania dopisz też tam.
 - **Krótki zakres z JOIN-em (20i)**: `order::settled` pomija szukanie kolejności JOIN-ów, gdy pierwsza tabela daje kolejność z indeksu, LIMIT ≤ 100 i każda następna jest czytana po całym kluczu bez własnego warunku.
-  `BTree::get_near` pamięta węzeł nad ostatnim liściem, więc kolejne wiersze z indeksu nie schodzą od korzenia (drzewo nie może się zmienić w trakcie, jak przy `Scan`). Przy ostatnim kandydacie JOIN przenosi lewy
+  `BTree::get_near` pamięta węzeł nad ostatnim liściem, więc kolejne wiersze z indeksu nie schodzą od korzenia (drzewo nie może się zmienić w trakcie, jak przy `Scan`); po dwóch chybieniach z rzędu próbuje coraz rzadziej (`Near`, 20l). Przy ostatnim kandydacie JOIN przenosi lewy
   wiersz zamiast go kopiować (`last` w `JoinState::next`; po odrzuceniu przez ON wiersz wraca na miejsce, bo potrzebuje go LEFT JOIN).
 - **Pamięć wierszy w JOIN-ie (18t, `Memo`)**: wiersze znalezione po indeksie są pamiętane dla klucza (do 16 MiB), póki klucze się powtarzają.
 - Pełny klucz UNIQUE czytany przez `get`, nie iterator (136 → 830 tys./s).
@@ -1108,6 +1108,7 @@ Pełna historia pomiarów: [`docs/benchmarks.md`](docs/benchmarks.md), aktualne 
 - Krótkie przebiegi („get 64 KiB”, pełny skan z filtrem, `generate_series`, `WITH RECURSIVE`, odczyt skompresowanych wartości) skaczą do ±30%
   między kompilacjami tego samego kodu. Podejrzany wynik sprawdź w osobnej pętli na kilka sekund, zanim uznasz go za regresję.
 - `Value` ma mieć 32 B, `Bound` 40 B; nie powiększaj `State`, `Query` ani `Accumulator` – rzadkie warianty w `Box`.
+- `jdbc/benchmark` nie obejmuje wszystkiego: przed wydaniem porównaj też `core/examples/bench.rs` z poprzednią wersją (w 20l wykrył, że `ORDER BY ... DESC LIMIT` zwolniło o 18% po 20i).
 - Optymalizacje zawsze mierz i zapisuj nowe wyniki w `docs/benchmarks.md` i w README.
 
 ## Zasady pracy

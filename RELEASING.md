@@ -66,6 +66,7 @@ Co zawiera każda wersja: [CHANGELOG.md](CHANGELOG.md) (także na stronie <https
 
 | Wersja | Data | Uwagi |
 |---|---|---|
+| 0.8.0 | 19 grudnia 2026 | `COLLATE` (sortowania ICU, bez wielkości liter), `VACUUM`, `DEFERRABLE`, `string_agg`/`json_agg`/`FILTER`, funkcje zwracające wiersze w liście SELECT, argumenty z nazwą, `encode`/`decode`, Flyway 8.0 (format 23), poprawiony HNSW, szybszy zapis masowy, UPDATE i krótki zakres z JOIN-em |
 | 0.7.0 | 18 grudnia 2026 | Java 17 i 21 (JNI), Spring Boot 2.7 i 3, Liquibase 4, blokady wierszy, `WITH` przed zmianą danych, pełny `jsonpath`, krotki, `REINDEX`, krótkie klucze indeksów (format 22), szybsze commity |
 | 0.6.0 | 18 grudnia 2026 | `INSERT ... ON CONFLICT`, `MERGE`, `WITH` ze zmianą danych, `NATURAL JOIN`, ramki `RANGE`/`GROUPS`, strefy czasowe, matematyka `numeric`, daty w `jsonpath`; JDBC: `cancel`, limit czasu, opis parametrów i wyniku, `Blob`/`Clob`; szybsze JOIN-y, UPDATE, DELETE i odczyty z wielu wątków |
 | 0.5.0 | 15 grudnia 2026 | utwardzenie serwera, `UPDATE ... FROM` / `DELETE ... USING`, `to_char`/`to_date`/`to_timestamp`/`format`, `LATERAL`, indeksy `DESC`/`NULLS`/`INCLUDE`, własny silnik regex (ARE + `SIMILAR TO`), `jsonpath`, przyspieszenie odczytów/skanów/zapisów |

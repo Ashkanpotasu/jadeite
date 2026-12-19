@@ -6,7 +6,13 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
-## [0.8.0] – unreleased
+## [0.8.0] – 2026-12-19
+
+Focus: everyday SQL (collations, deferred constraints, more aggregates, set-returning functions in the select list), shrinking the database file, and speed.
+
+**Upgrading from 0.7.0:** open the database with 0.8.0; no conversion is needed. The first schema change gives the file format 23, and 0.7.0 can no longer
+open it, so make a backup first. Run `REINDEX` on HNSW indexes to benefit from the fix below; other indexes need nothing. `VACUUM` is optional and shrinks
+the file. In server mode, upgrade the server and the clients together.
 
 ### Added
 
@@ -55,8 +61,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   the right statement).
 - The JDBC protocol version is now 21 (batch execution as a single native call). The driver and the native library ship together; in server
   mode, upgrade the server and the clients together.
-- **HNSW maintenance is slower**, the price of the fix below: building an index takes about 15% longer on clustered vectors and up to 2.3 times as long on
-  uniformly random ones, and deletes are 2.5 to 9 times slower.
+- **HNSW maintenance is slower**, the price of the fix below: building an index takes about 15% longer on clustered vectors and up to 2.4 times as long on
+  uniformly random ones, where inserts are also up to 2.4 times slower and searches about 15% slower. Deletes are 2.5 to 11 times slower.
 
 ### Fixed
 
@@ -658,7 +664,7 @@ First public release.
   Flyway 12+ and Liquibase 5+ plugins, all inside the driver JAR.
 - **Tested** with a Spring Boot application using Hibernate with Flyway, and the same application with Liquibase.
 
-[0.8.0]: https://github.com/Ashkanpotasu/jadeite/compare/v0.7.0...main
+[0.8.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.8.0
 [0.7.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.7.0
 [0.6.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.6.0
 [0.5.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.5.0

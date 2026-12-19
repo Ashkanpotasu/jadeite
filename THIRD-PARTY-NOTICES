@@ -206,7 +206,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 
-block-buffer 0.12.2 (MIT) – https://github.com/RustCrypto/utils
+block-buffer 0.12.3 (MIT) – https://github.com/RustCrypto/utils
 
 ------------------------------------------------------------------------------
 
@@ -1114,7 +1114,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 
-smallvec 1.16.6 (MIT) – https://github.com/smallvec/smallvec
+smallvec 1.16.7 (MIT) – https://github.com/smallvec/smallvec
 
 ------------------------------------------------------------------------------
 

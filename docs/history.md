@@ -1041,3 +1041,22 @@ Ostatnia część punktu 6. Profil pokazał trzy rzeczy do usunięcia, reszta ro
 w indeksie HNSW (zero) dawał panikę zamiast `Corruption` (znalezione przez `corruption.rs` z 4000 rund).
 
 **Testy**: `update_in_place_matches_the_full_rewrite` (ta sama seria UPDATE-ów na tabeli bez CHECK i z CHECK-iem, który wymusza pełną drogę; też błędy i wiersze sprzed ADD COLUMN), `page_search_guesses_well_and_never_fails`.
+
+## 20l: przygotowanie wydania 0.8.0 (19 grudnia 2026)
+
+**Próba przejścia z 0.7.0** (JAR z Maven Central, ten sam program co w 19m): jedna baza z 24 kolumnami różnych typów, wszystkimi rodzajami indeksów, kluczami obcymi i widokami, zostawiona z niepustym WAL-em
+po przerwanym procesie. Kopie dostają w 0.7.0 i 0.8.0 te same zmiany, a cała treść i wyniki zapytań są porównywane.
+
+- Baza jawna i szyfrowana: wyniki identyczne przed zmianami i po nich. Po `REINDEX DATABASE` i `VACUUM` różni się tylko kolejność wierszy HNSW o tej samej odległości. `check_integrity` czyste, też w kopii zapasowej.
+- `VACUUM` po `REINDEX`: 3203 → 2043 strony.
+- Nowości 0.8.0 działają na pliku z 0.7.0 (zmiana sortowania kolumny z `UNIQUE`, `DEFERRABLE`, zmiana nazwy indeksu, agregaty, funkcje w liście SELECT).
+- Archiwum WAL zaczęte w 0.7.0 działa dalej w 0.8.0 i daje się odtworzyć do końca i do punktu.
+- 0.7.0 odrzuca plik w formacie 23, a różne wersje klienta i serwera dają 08001 z numerami protokołów.
+- HNSW: grupa odległych jednakowych wektorów jest znajdowana (90/90) przed `REINDEX` i po nim, trafność zwykłych zapytań 1000/1000.
+
+Zależności: nowsze były tylko `block-buffer` (0.12.3) i `smallvec` (1.16.7), dane stref 2026f są najnowsze, `cargo audit` bez uwag.
+
+**Znalezione spowolnienie**: `core/examples/bench.rs` na przemian z 0.7.0 pokazał `ORDER BY k DESC LIMIT 20` wolniejsze o 18%. Krok 20i zaczyna szukanie wiersza od węzła poprzedniego wiersza. Gdy wiersze leżą
+losowo, za każdym razem chybia, a każda próba to zbędny odczyt strony. Teraz po dwóch chybieniach z rzędu próby rzedną (co 4, 8 ... 64 wiersze), a trafienie przywraca je przy każdym wierszu
+(`Near`, test `near_gives_up_on_scattered_keys`). Zostaje ok. 10–15% straty wobec 0.7.0 w takim zapytaniu na bardzo krótkich wierszach: głównie zgadywanie miejsca na stronie z 20k, które zwykłe odczyty po kluczu
+przyspiesza o ok. 7%. Próba z osobną drogą `get_with` przy pomijaniu nic nie dała i została wycofana.

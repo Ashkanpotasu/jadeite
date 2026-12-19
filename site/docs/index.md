@@ -15,7 +15,7 @@ same way in tests and in embedded deployments.
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.7.0</version>
+    <version>0.8.0</version>
 </dependency>
 ```
 
@@ -69,15 +69,15 @@ spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
     ---
 
     MVCC readers that never block the writer, group commit, a cost-based planner and LZ4 compression of large
-    values. About a million SQL primary-key lookups per second (Rust API; ~740,000 through JDBC).
+    values. About a million SQL primary-key lookups per second (Rust API; ~850,000 through JDBC).
 
 </div>
 
 !!! info "Project status"
 
-    Version **0.7.0** is the latest in Maven Central. It adds Java 17 and 21, Spring Boot 2.7 and 3, row-level locks for `SELECT ... FOR UPDATE`,
-    `WITH` before `INSERT`, `UPDATE`, `DELETE` and `MERGE`, the complete PostgreSQL `jsonpath` language, row comparisons, `REINDEX`,
-    smaller indexes and faster small commits.
+    Version **0.8.0** is the latest in Maven Central. It adds language-aware and case-insensitive collations (`COLLATE`), `VACUUM`, `DEFERRABLE`
+    constraints, `string_agg`, `json_agg` and `FILTER`, set-returning functions in the select list, named arguments, and faster bulk inserts,
+    updates and short joins.
     See the [changelog](changelog.md).
 
 Jadeite is open source under the [Apache License 2.0](https://github.com/Ashkanpotasu/jadeite/blob/main/LICENSE).

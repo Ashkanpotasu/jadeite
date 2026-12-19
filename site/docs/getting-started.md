@@ -10,14 +10,14 @@ Jadeite needs **Java 17 or newer** (versions before 0.7.0 need Java 22). Add the
     <dependency>
         <groupId>io.github.ashkanpotasu</groupId>
         <artifactId>jadeite</artifactId>
-        <version>0.7.0</version>
+        <version>0.8.0</version>
     </dependency>
     ```
 
 === "Gradle"
 
     ```kotlin
-    implementation("io.github.ashkanpotasu:jadeite:0.7.0")
+    implementation("io.github.ashkanpotasu:jadeite:0.8.0")
     ```
 
 The JAR contains the native library for Linux (glibc 2.28+ and Alpine/musl), macOS 11+ and Windows, each on x64

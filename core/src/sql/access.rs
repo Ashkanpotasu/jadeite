@@ -18,7 +18,7 @@ use super::jsonfn::JsonOp;
 use super::tsfn::TsFn;
 use super::plan::SortKey;
 use super::types::{DataType, Value, cast};
-use crate::btree::{BTree, Root, Scan, prefix_end};
+use crate::btree::{BTree, Near, Root, Scan, prefix_end};
 use crate::error::{Error, Result};
 use crate::page::PageId;
 use crate::pager::PageRead;
@@ -810,7 +810,7 @@ pub fn lookup_path<'t>(t: &'t Table, columns: &[usize]) -> Option<(&'t str, bool
 pub enum Cursor {
     Points(std::vec::IntoIter<Vec<u8>>),
     Range(Box<Scan>),
-    Index { index: usize, exact: bool, ranges: std::vec::IntoIter<(Vec<u8>, Range<Vec<u8>>)>, scan: Option<Box<Scan>>, reverse: bool, near: PageId },
+    Index { index: usize, exact: bool, ranges: std::vec::IntoIter<(Vec<u8>, Range<Vec<u8>>)>, scan: Option<Box<Scan>>, reverse: bool, near: Near },
     /// Klucze wierszy z indeksu GIN – zbierane przy pierwszym odczycie (`plan` znika), potem jak `Points`.
     Gin { index: usize, plan: Option<Box<Plan>>, keys: std::vec::IntoIter<Vec<u8>>, reverse: bool },
     /// Skan indeksu HNSW – zaczyna się przy pierwszym odczycie (`query` znika).
@@ -836,7 +836,7 @@ impl Cursor {
                 if reverse {
                     ranges.reverse();
                 }
-                Cursor::Index { index, exact, ranges: ranges.into_iter(), scan: None, reverse, near: 0 }
+                Cursor::Index { index, exact, ranges: ranges.into_iter(), scan: None, reverse, near: Near::default() }
             }
             Access::Gin { index, plan } => Cursor::Gin { index, plan: Some(plan), keys: Vec::new().into_iter(), reverse },
             Access::Hnsw { index, query, settings } => Cursor::Hnsw { index, query: Some((query, settings)), search: None },

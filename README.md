@@ -1,7 +1,7 @@
 # Jadeite
 
 Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
-z dostępem z Javy (JDBC). Stan: **wersja 0.7.0 w Maven Central** (`io.github.ashkanpotasu:jadeite`);
+z dostępem z Javy (JDBC). Stan: **wersja 0.8.0 w Maven Central** (`io.github.ashkanpotasu:jadeite`);
 fazy 1–9 gotowe – tabele, indeksy, klucze obce, tablice i SQL
 w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; sterownik JDBC dla Javy 17+ z obsługą
 Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika);
@@ -12,7 +12,7 @@ Strona projektu (po angielsku): **<https://ashkanpotasu.github.io/jadeite/>** �
 Zmiany w kolejnych wersjach: [CHANGELOG.md](CHANGELOG.md).
 
 ```bash
-cargo test --release                      # 210 testów (w tym setki symulowanych awarii)
+cargo test --release                      # ok. 370 testów (w tym setki symulowanych awarii)
 cargo run --release --example bench       # benchmark na 1 mln kluczy
 cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę natywną (cargo), testy JUnit i test Spring Boot
 ```
@@ -32,7 +32,7 @@ cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę n
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.7.0</version>
+    <version>0.8.0</version>
 </dependency>
 ```
 
@@ -318,7 +318,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 | SQL: SELECT po kolumnie `UNIQUE` | ~940 000 |
 | SQL: SELECT zakresu 20 wierszy przez indeks | ~88 000 |
 | SQL: `ORDER BY k DESC LIMIT 20` przez indeks | ~120 000 |
-| SQL: UPDATE po kluczu głównym (1 transakcja) | ~700 000 |
+| SQL: UPDATE po kluczu głównym (1 transakcja) | ~890 000 |
 | SQL: GROUP BY, 100 grup | ~10 400 000 wierszy/s |
 | SQL: JOIN 1 mln × 1 mln wierszy (po kluczu / tablica skrótów) | ~1 250 000 / ~1 070 000 wierszy/s |
 | SQL: UNION 2 × 1 mln wierszy | ~3 930 000 wierszy/s |
@@ -334,7 +334,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 | SQL: `ORDER BY v <-> $1 LIMIT 10` przez HNSW, `ef_search` 40 / 200 | ~4 000 / ~1 060 zapytań/s |
 | SQL: INSERT / DELETE `vector(128)` z indeksem HNSW | ~1 200 / ~500 |
 | SQL autocommit INSERT: baza w pamięci / plik `Normal` / plik `Full` | ~510 000 / ~59 000 / ~260 |
-| JDBC (Java 25): INSERT w 1 transakcji / SELECT po kluczu głównym | ~980 000 / ~740 000 |
+| JDBC (Java 25): INSERT w 1 transakcji / SELECT po kluczu głównym | ~980 000 / ~850 000 |
 
 ## Ograniczenia obecnej wersji
 

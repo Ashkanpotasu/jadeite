@@ -871,14 +871,15 @@ impl<P: PageRead> BTree<P> {
         self.get_from(root, &mut 0, key, f)
     }
 
-    /// Jak [`BTree::get_with`] dla wielu kluczy po kolei: `near` pamięta węzeł nad ostatnio czytanym liściem (0 = brak).
+    /// Jak [`BTree::get_with`] dla wielu kluczy po kolei: `near` pamięta węzeł nad ostatnio czytanym liściem.
     /// Bliski klucz znajduje się pod tym samym węzłem, więc nie trzeba schodzić od korzenia. Między wywołaniami drzewo
     /// nie może się zmienić (jak przy [`Scan`]).
-    pub fn get_near<R>(&mut self, key: &[u8], near: &mut PageId, f: impl FnOnce(&[u8]) -> Result<R>) -> Result<Option<R>> {
+    pub fn get_near<R>(&mut self, key: &[u8], near: &mut Near, f: impl FnOnce(&[u8]) -> Result<R>) -> Result<Option<R>> {
         let mut start = 0;
-        if *near != 0 {
+        if near.worth_trying() {
+            let node = near.node;
             let mut found = Ok((0, 0, 0));
-            self.pager.visit_page(*near, &mut |buf| found = raw_child(buf, *near, key))?;
+            self.pager.visit_page(node, &mut |buf| found = raw_child(buf, node, key))?;
             // klucz między dwoma kluczami węzła na pewno leży pod nim; przed pierwszym albo za ostatnim może być u sąsiada
             if let (child, i, n) = found?
                 && 0 < i
@@ -886,11 +887,12 @@ impl<P: PageRead> BTree<P> {
             {
                 start = child;
             }
+            near.tried(start != 0);
         }
         if start == 0 {
             start = self.root();
         }
-        self.get_from(start, near, key, f)
+        self.get_from(start, &mut near.node, key, f)
     }
 
     /// Schodzi od strony `id`; `parent` = ostatni węzeł wewnętrzny na drodze.
@@ -1842,6 +1844,34 @@ pub struct Iter<'a> {
     error: Option<Error>,
 }
 
+/// Pamięć [`BTree::get_near`]: węzeł nad ostatnio czytanym liściem i to, czy warto od niego zaczynać.
+#[derive(Default)]
+pub struct Near {
+    /// 0 = jeszcze nic nie czytano.
+    node: PageId,
+    /// Chybienia z rzędu.
+    misses: u8,
+    /// Tyle kolejnych szukań idzie od razu od korzenia.
+    skip: u8,
+}
+
+impl Near {
+    fn worth_trying(&mut self) -> bool {
+        if self.skip > 0 {
+            self.skip -= 1;
+            return false;
+        }
+        self.node != 0
+    }
+
+    /// Przy wierszach rozrzuconych losowo każda próba to zbędny odczyt strony, więc po dwóch chybieniach z rzędu
+    /// próbujemy coraz rzadziej (co 4, 8 ... 64 wiersze). Trafienie przywraca próbę przy każdym wierszu.
+    fn tried(&mut self, hit: bool) {
+        self.misses = if hit { 0 } else { (self.misses + 1).min(6) };
+        self.skip = if self.misses < 2 { 0 } else { 1 << self.misses };
+    }
+}
+
 /// Pozycja iteratora bez źródła stron: dostaje je przy każdym kroku, więc kilka skanów (JOIN,
 /// podzapytania) może na zmianę czytać z jednej transakcji. Drzewo nie może się w trakcie zmieniać.
 /// Nie dekoduje ani węzłów wewnętrznych, ani całych liści – czyta po jednej komórce wprost ze strony.
@@ -2354,7 +2384,7 @@ mod tests {
         let snap = db.pager.snapshot();
         let mut view = snap.view();
         let mut rng = Rng(0xABCD_EF01_2345_6789);
-        let (mut near, mut reused) = (0, 0);
+        let (mut near, mut reused) = (Near::default(), 0);
         let mut at = 0;
         for step in 0..40_000 {
             at = match step / 1000 % 4 {
@@ -2362,12 +2392,12 @@ mod tests {
                 1 => (at + 6001) % 6002,
                 _ => rng.below(6002),
             };
-            let before = near;
+            let before = near.node;
             let found = BTree::new(&mut view, Root::Kv).get_near(&key(at), &mut near, |v| Ok(v.to_vec())).unwrap();
             assert_eq!(found, (at < 6000 && at % 2 == 0).then(|| at.to_le_bytes().to_vec()), "{at}");
-            reused += usize::from(before == near);
+            reused += usize::from(before == near.node);
         }
-        assert!(near != 0 && (5_000..39_000).contains(&reused), "{reused}");
+        assert!(near.node != 0 && (5_000..39_000).contains(&reused), "{reused}");
         for k in [&b""[..], b"\xFF"] {
             assert_eq!(BTree::new(&mut view, Root::Kv).get_near(k, &mut near, |v| Ok(v.len())).unwrap(), None);
         }
@@ -2375,11 +2405,25 @@ mod tests {
         let small = crate::Db::memory().unwrap();
         small.put(b"a", b"1").unwrap();
         let snap = small.pager.snapshot();
-        let mut none = 0;
+        let mut none = Near::default();
         for _ in 0..2 {
             assert_eq!(BTree::new(snap.view(), Root::Kv).get_near(b"a", &mut none, |v| Ok(v.len())).unwrap(), Some(1));
         }
-        assert_eq!(none, 0);
+        assert_eq!(none.node, 0);
+    }
+
+    /// Przy kluczach rozrzuconych po całym drzewie próby szybko rzedną, a pojedyncze chybienie ani późniejsze trafienia niczego nie wyłączają.
+    #[test]
+    fn near_gives_up_on_scattered_keys() {
+        let tries = |near: &mut Near, n: usize, hit: &dyn Fn(usize) -> bool| {
+            (0..n).filter(|&i| near.worth_trying() && { near.tried(hit(i)); true }).count()
+        };
+        let mut near = Near { node: 1, ..Near::default() };
+        assert!(tries(&mut near, 20, &|_| false) <= 4);
+        assert!(tries(&mut near, 100_000, &|_| false) < 2_000);
+        // wiersze znów leżą obok siebie: najdalej po 64 pominiętych wraca do prób przy każdym
+        assert!(tries(&mut near, 1_000, &|_| true) >= 936);
+        assert_eq!(tries(&mut near, 1_000, &|i| i % 3 != 0), 1_000);
     }
 
     #[test]
