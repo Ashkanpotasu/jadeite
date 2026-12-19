@@ -4494,6 +4494,83 @@ fn hnsw_index_matches_exact_model() {
 }
 
 
+/// UPDATE podmieniający kolumny w zapisanym wierszu (tabela bez CHECK) musi dać to samo co droga z rozpakowaniem całego wiersza
+/// (ta sama tabela z CHECK-iem, który zawsze przechodzi): dane, liczby wierszy i błędy z ich szczegółami.
+#[test]
+fn update_in_place_matches_the_full_rewrite() {
+    let columns = "a INT, t TEXT, n NUMERIC, v VARCHAR(5) NOT NULL, j JSONB, r REAL, c CHAR(4), b BYTEA, d INTERVAL, l INT[], u INT";
+    for key in ["id INT PRIMARY KEY", "id INT NOT NULL", "id INT, k TEXT DEFAULT 'k', PRIMARY KEY (k, id)"] {
+        let db = TempDb::with(&[
+            &format!("CREATE TABLE fast ({key}, {columns})"),
+            &format!("CREATE TABLE slow ({key}, {columns}, CHECK (id IS NOT NULL))"),
+            "CREATE INDEX ON fast (u)",
+            "CREATE INDEX ON slow (u)",
+        ]);
+        let both = |sql: &str, params: &[Value]| {
+            let run = |t: &str| db.execute(&sql.replace("tab", t), params).map_err(|e| e.to_string().replace(t, "tab"));
+            let (fast, slow) = (run("fast"), run("slow"));
+            assert_eq!(fast, slow, "{sql} {params:?}");
+            fast
+        };
+        let same = |what: &str| {
+            let rows = |t: &str| -> Vec<String> {
+                db.query(&format!("SELECT * FROM {t} ORDER BY id"), &[]).unwrap().map(|r| format!("{:?}", r.unwrap())).collect()
+            };
+            assert_eq!(rows("fast"), rows("slow"), "{key}: {what}");
+        };
+        for id in 0..60 {
+            let row = match id % 3 {
+                0 => format!("({id}, {id}, 'text {id}', {id}.50, 'v{id}', '{{\"x\": {id}}}', {id}.5, 'c', '\\x0{}', '{id} days', '{{1,NULL,{id}}}', {id})", id % 10),
+                1 => format!("({id}, NULL, NULL, NULL, '', NULL, NULL, NULL, NULL, NULL, NULL, NULL)"),
+                _ => format!("({id}, -{id}, repeat('długi ', {}), 1e30, 'x', '[]', 'NaN', 'abcd', '\\x', '1 mon', '{{}}', 7)", id * 10),
+            };
+            both(&format!("INSERT INTO tab (id, a, t, n, v, j, r, c, b, d, l, u) VALUES {row}"), &[]).unwrap();
+        }
+        // wiersze zapisane przed ADD COLUMN mają mniej kolumn; od teraz jest ich więcej niż 8, więc też dłuższa mapa NULL-i
+        for c in ["x1 INT", "x2 TEXT", "x3 INT", "x4 INT", "x5 INT", "x6 TEXT"] {
+            both(&format!("ALTER TABLE tab ADD COLUMN {c}"), &[]).unwrap();
+        }
+        let mut rng = Rng(0x0020_4B01);
+        let sets = [
+            "a = a + 1", "t = t || $2", "t = NULL", "n = n * 1.10", "v = left(t, 5)", "v = t", "v = NULL", "j = j || '{\"y\": 1}'", "r = a, a = n",
+            "c = 'zz', t = $2", "b = NULL, d = d * 2", "l[2] = 5", "x6 = $2", "x1 = a, x3 = 3", "x6 = NULL, a = 1 / (id - 7)", "x2 = v, v = 'q', a = NULL",
+            "t = repeat($2, 900)", "u = u + 1", "x5 = u", "a = DEFAULT",
+        ];
+        for step in 0..600 {
+            let set = sets[rng.below(sets.len() as u64) as usize];
+            let filter = ["id = $1", "id = $1", "id < $1", "a > $1 AND t IS NOT NULL", "u = $1", "x6 IS NULL AND id % 5 = $1"][rng.below(6) as usize];
+            let sql = format!("UPDATE tab SET {set} WHERE {filter} AND $2 <> ''");
+            let text = ["ą", "abc", "x"][rng.below(3) as usize];
+            let _ = both(&sql, &[Value::Integer(rng.below(60) as i32), text.into()]);
+            if step % 20 == 0 {
+                same(&sql);
+                db.check_integrity().unwrap();
+            }
+        }
+        same("end");
+        let err = both("UPDATE tab SET v = NULL WHERE id = $1", &[Value::Integer(4)]).unwrap_err();
+        assert!(err.contains("violates not-null constraint"), "{err}");
+    }
+    // ponad 64 kolumny: zbiór potrzebnych kolumn się nie mieści
+    let many: Vec<String> = (0..80).map(|i| format!("c{i} INT DEFAULT {i}")).collect();
+    let db = TempDb::with(&[&format!("CREATE TABLE wide (id INT PRIMARY KEY, {})", many.join(", ")), "INSERT INTO wide (id) VALUES (1), (2)"]);
+    assert_eq!(db.execute("UPDATE wide SET c79 = c78 + c0 + $1 WHERE id = 2", &[5.into()]).unwrap(), 1);
+    check(&db, &[("SELECT c0, c77, c78, c79 FROM wide ORDER BY id", "0|77|78|79; 0|77|78|83")]);
+}
+
+/// UPDATE kolumny spoza klucza `UNIQUE DEFERRABLE` czytał stary wiersz, którego szybka droga nie zachowała (panika).
+#[test]
+fn update_next_to_a_deferrable_unique_key() {
+    let db = TempDb::with(&[
+        "CREATE TABLE a (id INT PRIMARY KEY, u INT UNIQUE DEFERRABLE, p INT CHECK (p > 0))",
+        "INSERT INTO a VALUES (1, 1, 1), (2, 2, 2)",
+    ]);
+    for _ in 0..2 {
+        assert_eq!(db.execute("UPDATE a SET p = p + 1 WHERE id = 1", &[]).unwrap(), 1);
+    }
+    check(&db, &[("SELECT u, p FROM a ORDER BY id", "1|3; 2|2")]);
+}
+
 /// Kilka jednakowych wektorów daleko od reszty: indeks musi do nich prowadzić po `CREATE INDEX`, po `REINDEX` i po usunięciu
 /// wierszy leżących najbliżej nich (dawniej krawędź do takiej grupy potrafiła zniknąć z grafu).
 #[test]

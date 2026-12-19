@@ -44,6 +44,9 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **Faster updates:** a write reuses the position of the cell that was just read (no second search in the leaf), a statement
   whose `SET` does not touch the primary key no longer recomputes the row key, and row encoding reuses one buffer across the statement.
   Updating by primary key is about 7% faster.
+- **Faster updates and lookups by integer keys:** the position of an integer, date or timestamp primary key within a page is estimated from the first and last key
+  instead of found by halving, and an update that no index, `CHECK` or foreign key depends on replaces the changed columns in the stored row
+  without decoding the others. Updating by primary key is about 9% faster again, reading by primary key about 7%.
 - **Faster short ranges with a join:** `... JOIN ... WHERE i.category_id = ? ORDER BY i.id LIMIT 20` is about 25% faster and now on par with SQLite.
   Rows found through an index are read without walking down from the root each time, a join no longer copies the left row when it has only one match,
   and the search for a better join order is skipped when the index already gives the requested order. Joins over many rows are up to 10% faster.
@@ -60,6 +63,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **HNSW:** a small group of identical or nearly identical vectors far from all others could become unreachable after `CREATE INDEX`, `REINDEX` or
   deletes, so a search near them returned other rows. An edge of the graph is now removed only when another path remains. Recall on clustered data
   also improved (from 0.86 to 0.99 with the default `hnsw.ef_search` in our test). Run `REINDEX` on existing HNSW indexes to benefit.
+- Writing to a damaged HNSW index whose tree number is zero could crash with an internal error (`XX000`) instead of reporting the corruption.
 
 ## [0.7.0] – 2026-12-18
 

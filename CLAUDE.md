@@ -19,9 +19,9 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (19 grudnia 2026): **20i** zatwierdzone (`834ed2e`), **20j – HNSW bez nieosiągalnych wierszy** (Claude Code) gotowe i **niezatwierdzone**, testy zielone, pomiary w `docs/benchmarks.md` (20j).
-Z punktu 6 został tylko UPDATE (1,18× wolniejszy od SQLite), punkt 7 skończony. 0.7.0 jest w Maven Central od 18 grudnia 2026.
-Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Punkty 1–5 i 7 z „Plan 0.8.0” są skończone; z punktu 6 został UPDATE.
+Stan (19 grudnia 2026): **20j** zatwierdzone (`8c3db00`), **20k – szybszy UPDATE** (Claude Code) gotowe i **niezatwierdzone**, testy zielone, pomiary w `docs/benchmarks.md` (20k).
+0.7.0 jest w Maven Central od 18 grudnia 2026.
+Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Wszystkie punkty z „Plan 0.8.0” są skończone; następne jest wydanie (próba przejścia z 0.7.0, `cargo update`, `jiff-tzdb`, `cargo audit`).
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -127,12 +127,12 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
 3. ✅ **20c** `COLLATE`: sortowania językowe (ICU) i porównania bez wielkości liter (18 grudnia 2026).
 4. ✅ Braki ważne dla migracji: ✅ **20d** `ALTER INDEX ... RENAME`, `encode`/`decode`, argumenty z nazwą, ✅ **20e** funkcje zwracające wiersze w liście SELECT, ✅ **20f** `DEFERRABLE` (18 grudnia 2026).
 5. ✅ **20g** Próby z kolejnymi prawdziwymi aplikacjami: RealWorld (Spring Boot 2.6, MyBatis, Flyway 8.0), JPetStore (MyBatis, Spring 5.3, Tomcat 9) i ponownie aplikacja właściciela KZ-Stargard (392/392 testów, zero luk) (18 grudnia 2026).
-6. Wydajność wobec SQLite: ✅ **20h** zapis masowy, ✅ **20i** krótki zakres z JOIN-em (oba na równi); zostaje UPDATE (1,18×).
+6. Wydajność wobec SQLite: ✅ **20h** zapis masowy, ✅ **20i** krótki zakres z JOIN-em (oba na równi), ✅ **20k** UPDATE (było 1,16×, jest 1,07× wolniej; dalej profil jest płaski).
 7. ✅ **20j** HNSW: mała grupa prawie jednakowych wektorów, daleka od reszty, nie ginie już z grafu (19 grudnia 2026).
 
 Poza planem: funkcje i wyzwalacze (osobna wersja), dialekt MariaDB, Java 8/11, kilku piszących naraz.
 
-Pomysły bez kolejności: wobec SQLite najsłabszy jest UPDATE (1,18×); dodatkowe sondy zgodności CI dla regex
+Pomysły bez kolejności: wobec SQLite najsłabszy jest UPDATE (1,07×); dodatkowe sondy zgodności CI dla regex
 (dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
 `***:a\.b` vs `***=a\.b`, `(?#komentarz)`, `a{1`/`a{`/`a{2}`, `SIMILAR TO` (`%`, `_`, klasy, grupy, `{n}`, eskap),
 `substring FOR` (z/bez markerów, zły escape), `regexp_instr` occurrence 2/3, split/count z `g`, replacement `\0`/`\1\2`.
@@ -553,6 +553,11 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Checkpoint automatyczny, gdy WAL dorośnie do rozmiaru bazy, najmniej 16, najwyżej 128 MiB (`CHECKPOINT_FRAMES`, `checkpoint_frames`; 0.7.0, 19j), oraz przy `close()` i `Drop`. Baza
   w pamięci i archiwum PITR: zawsze 16 MiB (mniej RAM-u, częstsze segmenty). `F_BARRIERFSYNC` zamiast pełnego fsync zmierzone: tylko 5%, więc nie używamy.
 - **Wyszukiwanie na stronie (0.7.0, 19j)**: `btree::compare_from` pomija bajty wspólne z oboma końcami zakresu wyszukiwania binarnego; działa tylko dla posortowanych kluczy.
+- **Zgadywanie miejsca na stronie (20k, `btree::search_page`)**: dla 8-bajtowych kluczy (liczby, daty i czas w kluczu głównym) miejsce jest liczone z proporcji między pierwszym a ostatnim kluczem, potem
+  najwyżej 3 próby i dzielenie na pół. Przy tekstach i kluczach indeksów szkodzi (zapis masowy −16%), więc nie rozszerzaj bez pełnego `jdbc/benchmark`.
+- **UPDATE w zapisanym wierszu (20k, `SharedChange::patch`, `exec::patch_rows`, `codec::patch_row_into`)**: gdy nikt nie potrzebuje całego wiersza (bez CHECK, kluczy obcych, zmiany klucza i indeksów, do 64 kolumn), rozpakowywane są
+  tylko kolumny z WHERE i SET, a reszta jest przepisywana jako bajty. To trzecia droga UPDATE obok `update` i `change`: **nowe sprawdzenie przy zapisie wiersza dopisz też w niej albo wyłącz ją w `shared_change`**
+  (pilnuje `update_in_place_matches_the_full_rewrite`).
 - **Krótkie klucze indeksów (0.7.0, 19k, `Index::compact`)**: wpis nie zawiera już gotowego klucza wiersza, tylko składniki – klucz wiersza składa `codec::index_target`. Klucz indeksu
   buduj zawsze przez `codec::push_part(.., ix, i)`, nigdy ręcznie. Flaga opisuje drzewo, które jest w pliku: zmieniaj ją tylko razem z budową indeksu od nowa.
 - **`access::Estimates` (0.7.0, 19j)**: szacunki zakresów zapamiętane w `Cx` na czas zapytania (kilka pierwszych). Służą tylko do wyboru drogi, nigdy do wyniku.

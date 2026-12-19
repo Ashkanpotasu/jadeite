@@ -1027,3 +1027,17 @@ a nowy punkt wejścia jest wybierany przed naprawą. Format pliku się nie zmien
 
 **Testy**: `distant_groups_stay_reachable` (30 układów: wielkość grupy, kolejność, duplikaty, `m` 2/4/8, usunięcie mostów) i `hnsw_finds_a_small_distant_group` (SQL: `CREATE INDEX`, `REINDEX`, `DELETE`); oba padają na
 dawnej regule. Istniejący `hnsw_index_matches_exact_model` wykrył po drodze lukę w naprawie po usuwaniu.
+
+## 20k: wydajność – UPDATE po kluczu (19 grudnia 2026)
+
+Ostatnia część punktu 6. Profil pokazał trzy rzeczy do usunięcia, reszta rozkłada się po 1–6% na wiele miejsc:
+
+- **Szukanie wiersza na stronie (25% czasu)**: wyszukiwanie binarne skacze po stronie 5–6 razy, a każdy skok to czekanie na pamięć. Dla liczb miejsce jest teraz zgadywane z proporcji, jak w słowniku (`search_page`).
+  Pierwsza wersja zgadywała przy każdym kluczu i pełny benchmark pokazał zapis masowy wolniejszy o 16%, a DELETE o 7%: teksty w indeksach są nierówno rozłożone i strzały chybiają. Zostało tylko dla kluczy 8-bajtowych.
+- **Rozpakowanie i spakowanie całego wiersza** przy zmianie jednej kolumny: `patch_row_into` podmienia kolumny w bajtach wiersza.
+- **Drobne kopie**: pusty wiersz tworzony klonowaniem NULL-i, klonowanie parametrów.
+
+**Błędy znalezione przy okazji (oba z testem):** UPDATE kolumny spoza klucza na tabeli z `UNIQUE DEFERRABLE` (20f, niewydane) wywoływał panikę, bo szybka droga nie zachowywała starego wiersza; uszkodzony numer drzewa
+w indeksie HNSW (zero) dawał panikę zamiast `Corruption` (znalezione przez `corruption.rs` z 4000 rund).
+
+**Testy**: `update_in_place_matches_the_full_rewrite` (ta sama seria UPDATE-ów na tabeli bez CHECK i z CHECK-iem, który wymusza pełną drogę; też błędy i wiersze sprzed ADD COLUMN), `page_search_guesses_well_and_never_fails`.

@@ -38,7 +38,7 @@ use crate::interrupt;
 /// Kontekst wykonania: skąd czytać strony i wartości parametrów.
 pub struct Cx<'a> {
     pub source: RefCell<Source<'a>>,
-    params: Vec<Value>,
+    params: Cow<'a, [Value]>,
     /// Wiersze ostatniego kroku zapytań rekurencyjnych, wg numeru.
     working: RefCell<HashMap<usize, Arc<Vec<Vec<Value>>>>>,
     /// Ustawienia sesji (`SET`).
@@ -63,12 +63,12 @@ const MAX_LOOKUPS: usize = 1000;
 
 impl<'a> Cx<'a> {
     pub fn new(source: Source<'a>) -> Cx<'a> {
-        Cx::with_params(source, &[])
+        Cx::with_params(source, Cow::Borrowed(&[]))
     }
 
     /// Dla planu, w którym parametry są jako [`Bound::Param`].
-    pub fn with_params(source: Source<'a>, params: &[Value]) -> Cx<'a> {
-        Cx { source: RefCell::new(source), params: params.to_vec(), working: RefCell::default(), settings: Settings::default(), estimates: Estimates::default() }
+    pub fn with_params(source: Source<'a>, params: Cow<'a, [Value]>) -> Cx<'a> {
+        Cx { source: RefCell::new(source), params, working: RefCell::default(), settings: Settings::default(), estimates: Estimates::default() }
     }
 
     /// Ten sam kontekst z ustawieniami sesji.
@@ -197,6 +197,18 @@ impl<'a> Cx<'a> {
             if hit(&m.1) {
                 out.push(m);
             }
+        }
+        Ok(out)
+    }
+
+    /// Jak [`Cx::matching`], ale z zapisaną postacią wiersza, a z wartości tylko `columns` (muszą obejmować kolumny warunku).
+    pub fn matching_raw(&self, t: &Table, filter: Option<&Bound>, columns: Columns) -> Result<Vec<RawRow>> {
+        let mut cursor = Cursor::new(t, self.choose(t, filter, Wanted::default())?.access, false);
+        let mut out = Vec::new();
+        while let Some(((key, raw), row)) =
+            self.next_entry(&mut cursor, t, filter, |k, v| Ok(((k.to_vec(), v.to_vec()), decode_columns(t, k, v, columns)?)))?
+        {
+            out.push((key, raw, row));
         }
         Ok(out)
     }
@@ -573,8 +585,11 @@ impl Memo {
     }
 }
 
+/// Klucz wiersza, jego zapisana postać i wartości potrzebnych kolumn (pozostałe to NULL).
+pub type RawRow = (Vec<u8>, Vec<u8>, Vec<Value>);
+
 /// Zaznacza kolumny użyte w wyrażeniu. Numery spoza wiersza (wyniki okien) pomija.
-fn mark<'e>(needed: &mut [bool], exprs: impl IntoIterator<Item = &'e Bound>) {
+pub fn mark<'e>(needed: &mut [bool], exprs: impl IntoIterator<Item = &'e Bound>) {
     let mut columns = Vec::new();
     exprs.into_iter().for_each(|e| e.columns(&mut columns));
     for c in columns {
@@ -584,7 +599,7 @@ fn mark<'e>(needed: &mut [bool], exprs: impl IntoIterator<Item = &'e Bound>) {
     }
 }
 
-fn column_set(needed: &[bool]) -> Columns {
+pub fn column_set(needed: &[bool]) -> Columns {
     if needed.len() > 64 || needed.iter().all(|n| *n) {
         return ALL_COLUMNS;
     }

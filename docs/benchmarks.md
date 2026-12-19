@@ -576,3 +576,24 @@ w grupę w 9 układach, a po usuwaniu w żadnym. Dawna reguła (pomiar na 3000 w
 
 Co kosztowało najwięcej: odległości każdej pary sąsiadów przy pełnej liście (ok. 240 na dołączenie; teraz tylko pary z nowym węzłem i dwa najdalsze) i pytanie o drogę przez dwa węzły
 (ok. 1000 odczytów list; teraz ok. 64). Wybór zbędnego sąsiada z samych połączeń, bez odległości, był wolniejszy i gubił więcej grup.
+
+## 20k: UPDATE po kluczu (19 grudnia 2026, macOS arm64)
+
+`jdbc/benchmark` (1 mln wierszy, 5 rund na przemian, mediany, w nawiasie rozrzut), przed = `8c3db00`, sumy kontrolne równe, bez H2:
+
+| Operacja | Przed | Po | Zmiana | SQLite |
+|---|---|---|---|---|
+| zapis masowy, 2 indeksy | 554 953/s (1%) | 551 090/s (1%) | −1% | 561 909/s (3%) |
+| select po kluczu | 764 858/s (2%) | 816 286/s (3%) | +7% | 486 039/s (1%) |
+| select po indeksie UNIQUE (tekst) | 468 168/s (3%) | 488 609/s (5%) | +4% | 346 839/s (3%) |
+| zakres indeksu, 20 wierszy + JOIN | 75 901/s (4%) | 79 572/s (4%) | +5% | 74 515/s (4%) |
+| odczyt wszystkich wierszy | 4 585 231/s (1%) | 4 789 485/s (2%) | +4% | 2 403 951/s (4%) |
+| GROUP BY, 1000 grup | 7 915 601/s (2%) | 8 594 298/s (4%) | +9% | 2 440 201/s (2%) |
+| JOIN + GROUP BY | 5 977 861/s (1%) | 6 283 770/s (2%) | +5% | 2 418 613/s (2%) |
+| select po kluczu, 8 wątków | 3 239 990/s (3%) | 3 311 239/s (4%) | +2% | 891 862/s (1%) |
+| update po kluczu, 1 transakcja | 783 872/s (1%) | 852 196/s (7%) | **+9%** | 908 937/s (4%) |
+| delete po kluczu, 1 transakcja | 272 909/s (3%) | 277 081/s (2%) | +2% | 220 983/s (2%) |
+| insert, commit co wiersz | 88 780/s (2%) | 88 633/s (1%) | 0% | 23 047/s (4%) |
+| insert, trwały commit co wiersz | 250/s (1%) | 252/s (1%) | +1% | 255/s (1%) |
+
+Osobny pomiar samych UPDATE-ów (300 tys. na transakcję, 10 powtórzeń w jednym procesie): 1,37 → 1,27 µs z commitem, SQLite 0,96 µs, więc tam strata jest większa niż w benchmarku.

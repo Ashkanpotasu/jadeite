@@ -13,7 +13,7 @@ use super::access;
 use super::arrayfn::{self, Part};
 use super::ast::*;
 use super::catalog::{self, CatalogCollations, Sequence, Table, View};
-use super::codec::{Entries, decode_row, encode_row, encode_row_into, index_entries, index_entry, index_target, part_values, push_key_collated, row_key};
+use super::codec::{Columns, Entries, decode_row, encode_row, encode_row_into, index_entries, index_entry, index_target, part_values, patch_row_into, push_key_collated, row_key};
 use super::collation::{Collation, Derivation};
 use super::ddl::{self, join_names};
 use super::matview;
@@ -21,7 +21,7 @@ use super::expr::{Binder, Bound, Lookup, Merged, ScopeTable, Session, Subqueries
 use super::foreign::{self, Deferred, Effects};
 use super::parser::{Parsed, PlanKey, SharedChange, SharedPlan};
 use super::plan::{self, Context, bind_items, bind_items_with_derivations};
-use super::run::{Cx, Query, project};
+use super::run::{Cx, Query, column_set, mark, project};
 use super::sets::Ctes;
 use super::types::{DataType, Value};
 use super::view;
@@ -481,7 +481,7 @@ pub(crate) struct Used {
 pub(crate) fn select<'a>(mut source: Source<'a>, env: Env, p: &Parsed, s: &Select, writer: bool) -> Result<(Rows<'a>, Used)> {
     if p.reusable && !env.private {
         let shared = shared_plan(&mut source, env, p, s)?;
-        let running = (Cx::with_params(source, env.params).with_settings(env.settings), Query::new(shared.plan.clone()));
+        let running = (Cx::with_params(source, Cow::Owned(env.params.to_vec())).with_settings(env.settings), Query::new(shared.plan.clone()));
         return Ok((Rows { columns: shared.columns.clone(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone() }, Used::default()));
     }
     let session = Session::new(&mut source, &env.shared.objects, env.private, writer);
@@ -1596,7 +1596,7 @@ fn bind_set(b: &Binder, target: &Target, u: &Update) -> Result<(Vec<usize>, Vec<
 fn keeps_old(w: &mut WriteView, env: Env, t: &Table, set: &[usize]) -> Result<bool> {
     Ok(set.iter().any(|c| t.primary_key.contains(c))
         || t.indexes.iter().any(|ix| ix.depends_on(set))
-        || !t.foreign.is_empty()
+        || t.checks_writes() // porównuje stary klucz z nowym
         || !env.shared.objects.referrers(w, env.private, &t.name)?.is_empty())
 }
 
@@ -1624,15 +1624,57 @@ fn shared_change(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Option<Arc<S
     let set = update.map(|u| bind_set(&b, &target, u)).transpose()?;
     let filter = filter.map(|f| b.boolean(f, "WHERE")).transpose()?;
     let keeps_old = set.as_ref().map_or(Ok(true), |(columns, _)| keeps_old(w, env, &t, columns))?;
+    let patch = match &set {
+        // CHECK może czytać każdą kolumnę, a zbiór kolumn mieści ich 64
+        Some((_, exprs)) if !keeps_old && t.checks.is_empty() && t.columns.len() <= 64 => {
+            let mut needed = vec![false; t.columns.len()];
+            mark(&mut needed, exprs.iter().chain(&filter));
+            Some(column_set(&needed))
+        }
+        _ => None,
+    };
     let key = PlanKey::new(schema_version, &env.settings.zone, env.params);
-    let new = Arc::new(SharedChange { key, table: t, filter, set, keeps_old });
+    let new = Arc::new(SharedChange { key, table: t, filter, set, keeps_old, patch });
     *p.change.write().unwrap_or_else(|e| e.into_inner()) = Some(new.clone());
     Ok(Some(new))
 }
 
+/// UPDATE, po którym nikt nie potrzebuje całego wiersza ([`SharedChange::patch`]): nowe wartości są wstawiane w zapisaną postać.
+/// Kolejność jak w [`update_rows`]: najpierw wszystkie wyrażenia, potem blokady wierszy, na końcu sprawdzenia i zapisy po kolei.
+fn patch_rows(w: &mut WriteView, env: Env, c: &SharedChange, columns: Columns, set: &[usize], exprs: &[Bound]) -> Result<u64> {
+    let t = &c.table;
+    let cx = Cx::with_params(Source::Borrowed(w), Cow::Borrowed(env.params)).with_settings(env.settings);
+    let mut rows = cx.matching_raw(t, c.filter.as_ref(), columns)?;
+    for (_, _, row) in &mut rows {
+        let new = exprs.iter().map(|e| Ok(eval(e, row, Some(&cx))?.into_owned())).collect::<Result<_>>()?;
+        *row = new; // od teraz wartości kolumn `set`
+    }
+    drop(cx);
+    if rowlock::active() {
+        rows.iter().try_for_each(|(key, _, _)| rowlock::write(&t.name, key, Mode::NoKeyUpdate))?;
+    }
+    let mut encoded = Vec::new();
+    for (key, raw, new) in &rows {
+        if set.iter().zip(new).any(|(&c, v)| v.is_null() && t.columns[c].not_null) {
+            let mut row = decode_row(t, key, raw)?; // komunikat pokazuje cały wiersz
+            set.iter().zip(new).for_each(|(&c, v)| row[c] = v.clone());
+            check_row(t, &[], &row)?;
+        }
+        env.touch(t, key);
+        encoded.clear();
+        patch_row_into(&mut encoded, t, raw, set, new)?;
+        BTree::new(&mut *w, t.tree()).insert(key, &encoded)?;
+    }
+    Ok(rows.len() as u64)
+}
+
 /// Wykonuje zapamiętany UPDATE lub DELETE – tak samo jak [`update`] i [`delete`], tylko bez wiązania.
 fn change(w: &mut WriteView, env: Env, c: &SharedChange) -> Result<Outcome> {
-    let cx = Cx::with_params(Source::Borrowed(w), env.params).with_settings(env.settings);
+    if let (Some(columns), Some((set, exprs))) = (c.patch, &c.set) {
+        let count = patch_rows(w, env, c, columns, set, exprs)?;
+        return Ok(Outcome { count, rows: None, derivs: Vec::new() });
+    }
+    let cx = Cx::with_params(Source::Borrowed(w), Cow::Borrowed(env.params)).with_settings(env.settings);
     let found = cx.matching(&c.table, c.filter.as_ref(), &|_| true, usize::MAX)?;
     let count = found.len() as u64;
     let mut effects = Effects::default();

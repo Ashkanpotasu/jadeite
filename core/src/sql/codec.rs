@@ -561,6 +561,52 @@ pub fn encode_row_into(out: &mut Vec<u8>, table: &Table, row: &[Value]) {
     }
 }
 
+/// Wartość wiersza z podmienionymi kolumnami `set` (bez klucza głównego) – to samo, co [`encode_row_into`] po podmianie w rozpakowanym
+/// wierszu, ale pozostałe kolumny są przepisywane jako bajty, bez tworzenia wartości.
+pub fn patch_row_into(out: &mut Vec<u8>, table: &Table, value: &[u8], set: &[usize], new: &[Value]) -> Result<()> {
+    let mut v = Reader(value);
+    let count = v.len()?;
+    let total = table.stored.len();
+    if count > total {
+        return Err(corrupt());
+    }
+    let old_nulls = v.bytes(count.div_ceil(8))?;
+    out.reserve(value.len() + 8 * (set.len() + 1));
+    put_varint(out, total as u64);
+    let nulls = out.len();
+    out.extend(old_nulls);
+    out.resize(nulls + total.div_ceil(8), 0);
+    // wiersz sprzed ADD COLUMN: brakujące kolumny to NULL
+    (count..total).for_each(|i| out[nulls + i / 8] |= 1 << (i % 8));
+    let mut kept = v.0; // bajty jeszcze nieprzepisane
+    let mut left = set.len();
+    for (i, &c) in table.stored.iter().enumerate() {
+        if left == 0 {
+            break;
+        }
+        let at = set.iter().position(|s| *s == c);
+        if at.is_some() {
+            out.extend(&kept[..kept.len() - v.0.len()]);
+        }
+        if i < count && old_nulls[i / 8] >> (i % 8) & 1 == 0 {
+            v.skip(table.columns[c].ty)?;
+        }
+        if let Some(at) = at {
+            kept = v.0;
+            left -= 1;
+            match &new[at] {
+                Value::Null => out[nulls + i / 8] |= 1 << (i % 8),
+                x => {
+                    out[nulls + i / 8] &= !(1 << (i % 8));
+                    put_value(out, x);
+                }
+            }
+        }
+    }
+    out.extend(kept);
+    Ok(())
+}
+
 /// Jedna wartość (nie NULL) w postaci wiersza – także element tablicy.
 pub(crate) fn put_value(out: &mut Vec<u8>, v: &Value) {
     match v {
@@ -951,7 +997,8 @@ pub fn decode_columns(table: &Table, key: &[u8], value: &[u8], columns: Columns)
     let needed = |c: usize| columns == ALL_COLUMNS || (c < 64 && columns >> c & 1 == 1);
     // `stored` rośnie, więc za ostatnią potrzebną kolumną można przerwać
     let end = if columns == ALL_COLUMNS { usize::MAX } else { 64 - columns.leading_zeros() as usize };
-    let mut row = vec![Value::Null; table.columns.len()];
+    // nie `vec![Value::Null; n]`: klonowanie wartości jest tu kilka razy droższe
+    let mut row: Vec<Value> = std::iter::repeat_with(|| Value::Null).take(table.columns.len()).collect();
     let mut k = Reader(key);
     if table.primary_key.is_empty() {
         k.array::<8>()?;

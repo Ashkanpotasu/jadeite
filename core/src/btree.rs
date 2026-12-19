@@ -457,25 +457,88 @@ fn compare_from(a: &[u8], b: &[u8], from: usize) -> (Ordering, usize) {
     (a.len().cmp(&b.len()), at)
 }
 
-/// Znajduje dziecko węzła wewnętrznego wyszukiwaniem binarnym, bez alokacji.
+/// Ile razy wyszukiwanie zgaduje miejsce z proporcji, zanim przejdzie na dzielenie na pół ([`search_page`]).
+const GUESSES: usize = 3;
+/// Zgadywane są tylko klucze tej długości, czyli liczby całkowite, daty i czas w kluczu głównym. Przy tekstach i kluczach indeksów
+/// (nierówny rozkład) strzały chybiały i zapis masowy z indeksami był o 16% wolniejszy.
+const GUESS_KEY: usize = 8;
+/// Przy mniejszej liczbie kluczy dzielenie na pół i tak robi tylko kilka kroków.
+const GUESS_MIN: usize = 8;
+
+/// Miejsce `key` wśród `n` posortowanych kluczy strony: `Ok(i)` – jest na pozycji `i`, `Err(i)` – należałoby go wstawić na `i`.
+///
+/// Każde sięgnięcie do komórki w innym miejscu strony to zwykle czekanie na pamięć, a nie samo porównanie. Dlatego dla liczb najpierw czytane
+/// są oba końce (procesor pobiera je naraz), a potem miejsce jest zgadywane z proporcji, jak przy szukaniu w słowniku. Rosnące
+/// numery trafiają od razu. Po [`GUESSES`] próbach zostaje dzielenie na pół, więc nierówno rozłożone klucze kosztują najwyżej kilka kroków więcej.
+#[inline(always)]
+fn search_page<'a>(n: usize, key: &[u8], at: impl Fn(usize) -> Result<&'a [u8]>) -> Result<std::result::Result<usize, usize>> {
+    let (mut lo, mut hi) = (0, n);
+    let (mut same_lo, mut same_hi) = (0, 0);
+    if n >= GUESS_MIN && key.len() == GUESS_KEY {
+        let (mut first, mut last) = (at(0)?, at(n - 1)?);
+        match compare_from(first, key, 0) {
+            (Ordering::Less, same) => (lo, same_lo) = (1, same),
+            (Ordering::Equal, _) => return Ok(Ok(0)),
+            (Ordering::Greater, _) => return Ok(Err(0)),
+        }
+        match compare_from(last, key, 0) {
+            (Ordering::Greater, same) => (hi, same_hi) = (n - 1, same),
+            (Ordering::Equal, _) => return Ok(Ok(n - 1)),
+            (Ordering::Less, _) => return Ok(Err(n)),
+        }
+        for _ in 0..GUESSES {
+            if lo >= hi {
+                return Ok(Err(lo));
+            }
+            let same = same_lo.min(same_hi);
+            let (a, b, k) = (number(first, same), number(last, same), number(key, same));
+            // `first` jest na pozycji `lo - 1`, `last` na `hi`; na uszkodzonej stronie (klucze nie po kolei) proporcja jest bez sensu,
+            // stąd `min` i `clamp`
+            let part = (k.saturating_sub(a) as f64 / b.saturating_sub(a).max(1) as f64).min(1.0);
+            let mid = (lo - 1 + (part * (hi + 1 - lo) as f64 + 0.5) as usize).clamp(lo, hi - 1);
+            let found = at(mid)?;
+            match compare_from(found, key, same) {
+                (Ordering::Less, same) => (lo, same_lo, first) = (mid + 1, same, found),
+                (Ordering::Greater, same) => (hi, same_hi, last) = (mid, same, found),
+                (Ordering::Equal, _) => return Ok(Ok(mid)),
+            }
+        }
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match compare_from(at(mid)?, key, same_lo.min(same_hi)) {
+            (Ordering::Less, same) => (lo, same_lo) = (mid + 1, same),
+            (Ordering::Greater, same) => (hi, same_hi) = (mid, same),
+            (Ordering::Equal, _) => return Ok(Ok(mid)),
+        }
+    }
+    Ok(Err(lo))
+}
+
+/// 8 bajtów klucza od miejsca `from` jako liczba (brakujące = 0): zachowuje kolejność kluczy o takim samym początku.
+#[inline]
+fn number(key: &[u8], from: usize) -> u64 {
+    let rest = key.get(from..).unwrap_or(&[]);
+    match (rest.first_chunk(), key.last_chunk()) {
+        (Some(b), _) => u64::from_be_bytes(*b),
+        _ if rest.is_empty() => 0,
+        // końcówka krótsza niż 8 bajtów: ostatnie 8 bajtów klucza bez tych sprzed `from` (kopiowanie do bufora było widoczne w profilu)
+        (None, Some(b)) => u64::from_be_bytes(*b) << (8 * (8 - rest.len())),
+        (None, None) => rest.iter().fold(0, |n, b| n << 8 | u64::from(*b)) << (8 * (8 - rest.len())),
+    }
+}
+
+/// Znajduje dziecko węzła wewnętrznego, bez alokacji.
 /// Zwraca (dziecko, indeks dziecka, liczba kluczy).
 fn raw_child(buf: &PageBuf, id: PageId, key: &[u8]) -> Result<(PageId, usize, usize)> {
     let l = Layout::read(buf, id, INT_HDR)?;
     // pierwszy klucz > key (odpowiednik partition_point(k <= key))
-    let (mut lo, mut hi) = (0, l.n);
-    let (mut same_lo, mut same_hi) = (0, 0);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let (_, k, _) = int_cell_at(buf, id, &l, mid)?;
-        let (order, same) = compare_from(k, key, same_lo.min(same_hi));
-        if order.is_le() {
-            (lo, same_lo) = (mid + 1, same);
-        } else {
-            (hi, same_hi) = (mid, same);
-        }
-    }
-    let child = if lo == 0 { get_u64(buf, OFF_CHILD0) } else { int_cell_at(buf, id, &l, lo - 1)?.2 };
-    Ok((child, lo, l.n))
+    let at = match search_page(l.n, key, |i| Ok(int_cell_at(buf, id, &l, i)?.1))? {
+        Ok(i) => i + 1,
+        Err(i) => i,
+    };
+    let child = if at == 0 { get_u64(buf, OFF_CHILD0) } else { int_cell_at(buf, id, &l, at - 1)?.2 };
+    Ok((child, at, l.n))
 }
 
 /// Jak [`leaf_search`], ale z pozycją zapamiętaną przy ostatnim odczycie: gdy komórka `hint`
@@ -487,20 +550,10 @@ fn searched_pos(buf: &PageBuf, id: PageId, l: &Layout, key: &[u8], hint: u16) ->
     leaf_search(buf, id, l, key)
 }
 
-/// Wyszukiwanie binarne w liściu: `Ok(i)` – klucz jest w komórce `i`,
+/// Szukanie w liściu: `Ok(i)` – klucz jest w komórce `i`,
 /// `Err(i)` – klucza nie ma, a `i` to miejsce, w które należy go wstawić.
 fn leaf_search(buf: &PageBuf, id: PageId, l: &Layout, key: &[u8]) -> Result<std::result::Result<usize, usize>> {
-    let (mut lo, mut hi) = (0, l.n);
-    let (mut same_lo, mut same_hi) = (0, 0);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        match compare_from(leaf_cell_at(buf, id, l, mid)?.key, key, same_lo.min(same_hi)) {
-            (Ordering::Less, same) => (lo, same_lo) = (mid + 1, same),
-            (Ordering::Greater, same) => (hi, same_hi) = (mid, same),
-            (Ordering::Equal, _) => return Ok(Ok(mid)),
-        }
-    }
-    Ok(Err(lo))
+    search_page(l.n, key, |i| Ok(leaf_cell_at(buf, id, l, i)?.key))
 }
 
 /// i-te dziecko węzła wewnętrznego (`0..=l.n`).
@@ -1282,6 +1335,9 @@ impl<P: PageWrite> BTree<P> {
         }
         if val.len() > MAX_VALUE_SIZE {
             return Err(Error::ValueTooLarge { len: val.len(), max: MAX_VALUE_SIZE });
+        }
+        if self.root == Root::Fixed(0) {
+            return Err(corrupt(0, "tree has no root page")); // uszkodzony numer strony; stałe drzewo zawsze ma korzeń
         }
         if self.root() == 0 {
             let val = self.make_payload(key, val)?.into_owned_payload();
@@ -2351,6 +2407,48 @@ mod tests {
                 let at = keys.partition_point(|x| *x <= k);
                 assert_eq!(raw_child(&internal, 1, &k).unwrap(), (at as u64 + 1, at, keys.len()));
             }
+        }
+    }
+
+    /// Uszkodzony numer korzenia (0) to błąd, nie panika.
+    #[test]
+    fn insert_into_a_tree_without_root_is_corruption() {
+        let db = crate::Db::memory().unwrap();
+        let mut w = db.pager.begin().unwrap();
+        assert!(matches!(BTree::new(&mut w, Root::Fixed(0)).insert(b"k", b"v"), Err(Error::Corruption(_))));
+    }
+
+    /// Zgadywanie miejsca z proporcji: zawsze ten sam wynik co zwykłe szukanie, rosnące numery w najwyżej 3 odczytach komórek,
+    /// a przy najgorszym rozkładzie tylko kilka odczytów więcej niż przy dzieleniu na pół. Klucze nie po kolei nie mogą wywołać paniki.
+    #[test]
+    fn page_search_guesses_well_and_never_fails() {
+        let mut rng = Rng(0x0020_4B55);
+        let long = |n: u64| [b"prefix-".as_slice(), &n.to_be_bytes(), b"-end"].concat();
+        for n in [0usize, 1, 2, 7, 8, 9, 35, 200] {
+            let even: Vec<Vec<u8>> = (0..n as u64).map(|i| (1_000_000 + i).to_be_bytes().to_vec()).collect();
+            let sparse: Vec<Vec<u8>> = (0..n as u64).map(|i| (i * 1000 + rng.next() % 1000).to_be_bytes().to_vec()).collect();
+            let skewed: Vec<Vec<u8>> = (0..n.min(60) as u32).map(|i| (1u64 << i).to_be_bytes().to_vec()).collect();
+            let text: Vec<Vec<u8>> = (0..n as u64).map(|i| long(i * i * i)).collect();
+            for (name, keys) in [("even", &even), ("sparse", &sparse), ("skewed", &skewed), ("text", &text)] {
+                let halves = keys.len().next_power_of_two().ilog2() as usize + 1;
+                let between = keys.iter().flat_map(|k| [[k.as_slice(), b"\0"].concat(), k[..k.len() - 1].to_vec()]);
+                for k in keys.iter().cloned().chain(between).chain([vec![], vec![0xFF; 20]]) {
+                    let reads = std::cell::Cell::new(0);
+                    let found = search_page(keys.len(), &k, |i| {
+                        reads.set(reads.get() + 1);
+                        Ok(keys[i].as_slice())
+                    });
+                    assert_eq!(found.unwrap(), keys.binary_search(&k), "{name} {n} {k:?}");
+                    let most = if name == "even" && keys.contains(&k) && n >= GUESS_MIN { 3 } else if k.len() == GUESS_KEY { halves + 2 + GUESSES } else { halves };
+                    assert!(reads.get() <= most, "{name} {n}: {} reads", reads.get());
+                }
+            }
+        }
+        for _ in 0..20_000 {
+            let keys: Vec<Vec<u8>> = (0..rng.next() % 40).map(|_| (0..rng.next() % 10).map(|_| rng.next() as u8).collect()).collect();
+            let k: Vec<u8> = (0..GUESS_KEY).map(|_| rng.next() as u8).collect();
+            let at = search_page(keys.len(), &k, |i| Ok(keys[i].as_slice())).unwrap().unwrap_or_else(|i| i);
+            assert!(at <= keys.len());
         }
     }
 

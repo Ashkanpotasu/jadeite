@@ -11,6 +11,7 @@ use std::sync::{Arc, RwLock};
 
 use super::ast::*;
 use super::catalog::Table;
+use super::codec::Columns;
 use super::exec::ColumnInfo;
 use super::expr::Bound;
 use super::named;
@@ -113,6 +114,8 @@ pub struct SharedChange {
     pub set: Option<(Vec<usize>, Vec<Bound>)>,
     /// Czy po zmianie wiersza potrzebne są jeszcze jego stare wartości (indeksy, klucze obce).
     pub keeps_old: bool,
+    /// UPDATE, który może podmienić kolumny w zapisanym wierszu bez rozpakowywania reszty: kolumny czytane przez WHERE i SET.
+    pub patch: Option<Columns>,
 }
 
 /// Plan z podzapytaniem lub WITH przechowuje jego wynik, `now()` jest w planie stałą, a tabele systemowe
