@@ -8146,6 +8146,58 @@ fn join_takes_order_from_an_index() {
     db.check_integrity().unwrap();
 }
 
+/// Krótka droga bez szukania kolejności JOIN-ów (mały LIMIT, kolejność z indeksu, dołączanie po całym kluczu): te same wiersze
+/// co po sortowaniu całości, także bez pary, z dodatkowymi warunkami i przy różnych sortowaniach klucza.
+#[test]
+fn short_ordered_joins_match_full_sort() {
+    let db = Db::memory().unwrap();
+    for sql in [
+        "CREATE TABLE cat (id INT PRIMARY KEY, title TEXT NOT NULL, grp INT)",
+        "CREATE TABLE grp (id INT PRIMARY KEY, name TEXT)",
+        "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+        "CREATE TABLE named (name TEXT COLLATE ci PRIMARY KEY, n INT)",
+        "CREATE TABLE item (id INT PRIMARY KEY, shop INT NOT NULL, cat_id INT, price INT, name TEXT)",
+        "CREATE INDEX item_shop ON item (shop, id)",
+        // co trzecia kategoria nie istnieje, część nie ma grupy
+        "INSERT INTO cat SELECT g, 'kategoria ' || g, nullif(g % 5, 0) FROM generate_series(1, 60) g WHERE g % 3 <> 0",
+        "INSERT INTO grp SELECT g, 'grupa ' || g FROM generate_series(1, 3) g",
+        "INSERT INTO named VALUES ('A', 1), ('b', 2)",
+        "INSERT INTO item SELECT g, g % 10, nullif(g * 7 % 61, 0), g * 7919 % 1000, CASE g % 4 WHEN 0 THEN 'a' WHEN 1 THEN 'B' WHEN 2 THEN 'b' END FROM generate_series(1, 5000) g",
+    ] {
+        db.execute(sql, &[]).unwrap();
+    }
+    let text = |sql: &str| -> Vec<String> {
+        db.query(sql, &[]).unwrap().map(|r| r.unwrap().values().iter().map(|v| v.to_string()).collect::<Vec<_>>().join("|")).collect()
+    };
+    let item_cat = "item i JOIN cat c ON c.id = i.cat_id";
+    for (select, from) in [
+        ("i.id, i.name, c.title", item_cat.to_string()),
+        ("i.id, i.name, c.title", "item i LEFT JOIN cat c ON c.id = i.cat_id".into()),
+        ("i.id, i.name, c.title", "item i LEFT JOIN cat c ON c.id = i.cat_id AND c.id > i.price % 40".into()),
+        ("i.id, i.name, c.title", format!("{item_cat} AND c.id > i.price % 40")),
+        ("i.id, i.name, c.title, g.name", format!("{item_cat} JOIN grp g ON g.id = c.grp")),
+        ("i.id, i.name, c.title, g.name", format!("{item_cat} LEFT JOIN grp g ON g.id = c.grp")),
+        ("i.id, i.name, n.n", "item i JOIN named n ON n.name = i.name".into()),
+        ("i.id, i.name, n.n", "item i JOIN named n ON n.name = i.name COLLATE \"C\"".into()),
+        // kilka par na wiersz: lewy wiersz wolno przenieść dopiero przy ostatniej
+        ("i.id, i.name, o.id", "item i JOIN item o ON o.shop = i.shop AND o.id < 40".into()),
+        ("i.id, i.name, o.id", "item i LEFT JOIN item o ON o.shop = i.price AND o.id < i.id AND o.id < 60".into()),
+    ] {
+        let rest = if select.ends_with("o.id") { ", o.id" } else { "" };
+        for filter in ["i.shop = 3", "i.shop = 3 AND i.price > 900", "i.shop = 99", "i.shop IN (2, 3)", "i.id > 4950"] {
+            let all = text(&format!("SELECT {select} FROM {from} WHERE {filter} ORDER BY i.id + 0{rest}"));
+            for (limit, offset) in [(1, 0), (20, 0), (20, 7), (100, 0), (101, 0)] {
+                let sql = format!("SELECT {select} FROM {from} WHERE {filter} ORDER BY i.id{rest} LIMIT {limit} OFFSET {offset}");
+                let expected: Vec<String> = all.iter().skip(offset).take(limit).cloned().collect();
+                assert_eq!(text(&sql), expected, "{sql}");
+            }
+        }
+    }
+    // warunek na dołączanej tabeli: kolejność nadal jest liczona, więc garstka wierszy idzie od kategorii
+    let plan = text("EXPLAIN SELECT i.id FROM item i JOIN item o ON o.id = i.cat_id WHERE o.price = 1 AND o.id = 7 ORDER BY i.id LIMIT 20").join("\n");
+    assert!(plan.contains("Sort"), "{plan}");
+}
+
 /// Zapytanie czyta z wiersza tylko potrzebne kolumny: pozostałe, dowolnego typu, muszą być poprawnie przeskoczone.
 #[test]
 fn unused_columns_are_skipped() {

@@ -25,6 +25,8 @@ import java.util.stream.Stream;
 public final class Workload {
     private static final int THREADS = 8;
     private static final int CATEGORIES = 1000;
+    /** Przy 3 rundach pierwsze odczyty po zapisie trafiały na nieskompilowany jeszcze kod i wychodziły do 10% za wolno. */
+    private static final int WARM_UP = 15;
 
     private final Target target;
     private final Path dir;
@@ -40,7 +42,7 @@ public final class Workload {
 
     public static void main(String[] args) throws Exception {
         Target target = Target.valueOf(args[0]);
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < WARM_UP; i++) {
             inTempDir(target, 50_000, false);
         }
         inTempDir(target, Integer.parseInt(args[1]), true);

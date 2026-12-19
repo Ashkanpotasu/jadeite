@@ -44,6 +44,9 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **Faster updates:** a write reuses the position of the cell that was just read (no second search in the leaf), a statement
   whose `SET` does not touch the primary key no longer recomputes the row key, and row encoding reuses one buffer across the statement.
   Updating by primary key is about 7% faster.
+- **Faster short ranges with a join:** `... JOIN ... WHERE i.category_id = ? ORDER BY i.id LIMIT 20` is about 25% faster and now on par with SQLite.
+  Rows found through an index are read without walking down from the root each time, a join no longer copies the left row when it has only one match,
+  and the search for a better join order is skipped when the index already gives the requested order. Joins over many rows are up to 10% faster.
 - **Less per-call overhead in JDBC:** the native library reuses per-thread reply buffers, a connection remembers the description of the last
   statement, and consecutive statements share one interrupt handle (an open result still gets its own, so `Statement.cancel()` targets
   the right statement).

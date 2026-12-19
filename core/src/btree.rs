@@ -814,12 +814,40 @@ impl<P: PageRead> BTree<P> {
     /// liścia (bez kompresji i łańcucha przepełnienia) `f` dostaje wycinek wprost ze strony.
     /// Uwaga: `f` działa pod blokadą odczytu shardu cache, więc nie może dotykać `Pager`/`Db`.
     pub fn get_with<R>(&mut self, key: &[u8], f: impl FnOnce(&[u8]) -> Result<R>) -> Result<Option<R>> {
+        let root = self.root();
+        self.get_from(root, &mut 0, key, f)
+    }
+
+    /// Jak [`BTree::get_with`] dla wielu kluczy po kolei: `near` pamięta węzeł nad ostatnio czytanym liściem (0 = brak).
+    /// Bliski klucz znajduje się pod tym samym węzłem, więc nie trzeba schodzić od korzenia. Między wywołaniami drzewo
+    /// nie może się zmienić (jak przy [`Scan`]).
+    pub fn get_near<R>(&mut self, key: &[u8], near: &mut PageId, f: impl FnOnce(&[u8]) -> Result<R>) -> Result<Option<R>> {
+        let mut start = 0;
+        if *near != 0 {
+            let mut found = Ok((0, 0, 0));
+            self.pager.visit_page(*near, &mut |buf| found = raw_child(buf, *near, key))?;
+            // klucz między dwoma kluczami węzła na pewno leży pod nim; przed pierwszym albo za ostatnim może być u sąsiada
+            if let (child, i, n) = found?
+                && 0 < i
+                && i < n
+            {
+                start = child;
+            }
+        }
+        if start == 0 {
+            start = self.root();
+        }
+        self.get_from(start, near, key, f)
+    }
+
+    /// Schodzi od strony `id`; `parent` = ostatni węzeł wewnętrzny na drodze.
+    #[inline]
+    fn get_from<R>(&mut self, mut id: PageId, parent: &mut PageId, key: &[u8], f: impl FnOnce(&[u8]) -> Result<R>) -> Result<Option<R>> {
         enum Step<R> {
             Next(PageId),
             Done(Option<R>, u16),
             Materialize(Payload, u16),
         }
-        let mut id = self.root();
         if id == 0 {
             return Ok(None);
         }
@@ -849,7 +877,7 @@ impl<P: PageRead> BTree<P> {
                 };
             })?;
             match step? {
-                Step::Next(child) => id = child,
+                Step::Next(child) => (*parent, id) = (id, child),
                 Step::Done(out, pos) => {
                     if let Root::Fixed(root) = self.root {
                         self.pager.note_leaf(root, id, pos, false);
@@ -2255,6 +2283,49 @@ mod tests {
     /// Cykliczny węzeł wewnętrzny w uszkodzonym B+drzewie (dziecko wskazuje z powrotem na korzeń)
     /// musi w `Scan::next_leaf` zwrócić `Error::Corruption`, a nie zapętlić się do OOM.
     /// Porównanie od wspólnego początku daje to samo co zwykłe, dla każdego dozwolonego `from`, a wyszukiwanie – to samo co `Vec`.
+    /// Szukanie z zapamiętanym węzłem daje to samo co od korzenia: klucze po kolei, w losowej kolejności i nieistniejące,
+    /// także przed pierwszym i za ostatnim w całym drzewie.
+    #[test]
+    fn get_near_matches_get() {
+        let db = crate::Db::memory().unwrap();
+        // długie klucze: po kilkanaście na węzeł, więc drzewo ma kilka poziomów
+        let key = |i: u64| format!("{}{i:06}{}", "a".repeat(i as usize % 7 % 2 * 3), "z".repeat(300)).into_bytes();
+        let mut tx = db.begin().unwrap();
+        for i in (0..6000).step_by(2) {
+            tx.put(&key(i), &i.to_le_bytes()).unwrap();
+        }
+        tx.commit().unwrap();
+        let snap = db.pager.snapshot();
+        let mut view = snap.view();
+        let mut rng = Rng(0xABCD_EF01_2345_6789);
+        let (mut near, mut reused) = (0, 0);
+        let mut at = 0;
+        for step in 0..40_000 {
+            at = match step / 1000 % 4 {
+                0 => (at + rng.below(5)) % 6002,
+                1 => (at + 6001) % 6002,
+                _ => rng.below(6002),
+            };
+            let before = near;
+            let found = BTree::new(&mut view, Root::Kv).get_near(&key(at), &mut near, |v| Ok(v.to_vec())).unwrap();
+            assert_eq!(found, (at < 6000 && at % 2 == 0).then(|| at.to_le_bytes().to_vec()), "{at}");
+            reused += usize::from(before == near);
+        }
+        assert!(near != 0 && (5_000..39_000).contains(&reused), "{reused}");
+        for k in [&b""[..], b"\xFF"] {
+            assert_eq!(BTree::new(&mut view, Root::Kv).get_near(k, &mut near, |v| Ok(v.len())).unwrap(), None);
+        }
+        // drzewo z samym liściem nie ma węzła do zapamiętania
+        let small = crate::Db::memory().unwrap();
+        small.put(b"a", b"1").unwrap();
+        let snap = small.pager.snapshot();
+        let mut none = 0;
+        for _ in 0..2 {
+            assert_eq!(BTree::new(snap.view(), Root::Kv).get_near(b"a", &mut none, |v| Ok(v.len())).unwrap(), Some(1));
+        }
+        assert_eq!(none, 0);
+    }
+
     #[test]
     fn compare_from_matches_plain_comparison() {
         let mut rng = Rng(0x1234_5678_9ABC_DEF1);

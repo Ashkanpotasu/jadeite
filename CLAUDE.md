@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (19 grudnia 2026): **20h – punkt 6 planu (wydajność)**: gotowy (Qwen Code, poprawki `executeBatch` Claude Code), zatwierdzony (`37d4c1c`); testy zielone, pomiary w `docs/benchmarks.md` (20h).
-Otwarte: zakres z JOIN-em nie przyspieszył (ani nie zwolnił). 0.7.0 jest w Maven Central od 18 grudnia 2026.
+Stan (19 grudnia 2026): **20h** zatwierdzone (`37d4c1c`), **20i – krótki zakres z JOIN-em** (Claude Code) gotowe i **niezatwierdzone**, testy zielone, pomiary w `docs/benchmarks.md` (20i).
+Punkt 6: zapis masowy i zakres z JOIN-em na równi z SQLite, UPDATE nadal wolniejszy 1,18×. 0.7.0 jest w Maven Central od 18 grudnia 2026.
 Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Punkty 1–5 z „Plan 0.8.0” są skończone; punkt 6 trwa, potem punkt 7 (HNSW).
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -127,12 +127,12 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
 3. ✅ **20c** `COLLATE`: sortowania językowe (ICU) i porównania bez wielkości liter (18 grudnia 2026).
 4. ✅ Braki ważne dla migracji: ✅ **20d** `ALTER INDEX ... RENAME`, `encode`/`decode`, argumenty z nazwą, ✅ **20e** funkcje zwracające wiersze w liście SELECT, ✅ **20f** `DEFERRABLE` (18 grudnia 2026).
 5. ✅ **20g** Próby z kolejnymi prawdziwymi aplikacjami: RealWorld (Spring Boot 2.6, MyBatis, Flyway 8.0), JPetStore (MyBatis, Spring 5.3, Tomcat 9) i ponownie aplikacja właściciela KZ-Stargard (392/392 testów, zero luk) (18 grudnia 2026).
-6. Wydajność: UPDATE, zapis masowy i krótki zakres z JOIN-em (SQLite prowadzi w nich po ok. 1,2×).
+6. Wydajność wobec SQLite: ✅ **20h** zapis masowy, ✅ **20i** krótki zakres z JOIN-em (oba na równi); zostaje UPDATE (1,18×).
 7. HNSW: mała grupa prawie jednakowych wektorów, daleka od reszty, bywa po `CREATE INDEX`/`REINDEX` nieosiągalna (znalezione w 19m, było też w 0.6.0); sprawdzić, jak robi to pgvector.
 
 Poza planem: funkcje i wyzwalacze (osobna wersja), dialekt MariaDB, Java 8/11, kilku piszących naraz.
 
-Pomysły bez kolejności: wobec SQLite najsłabsze są zapis masowy z indeksami, UPDATE i zakres 20 wierszy z JOIN-em (po 1,2×); dodatkowe sondy zgodności CI dla regex
+Pomysły bez kolejności: wobec SQLite najsłabszy jest UPDATE (1,18×); dodatkowe sondy zgodności CI dla regex
 (dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
 `***:a\.b` vs `***=a\.b`, `(?#komentarz)`, `a{1`/`a{`/`a{2}`, `SIMILAR TO` (`%`, `_`, klasy, grupy, `{n}`, eskap),
 `substring FOR` (z/bez markerów, zły escape), `regexp_instr` occurrence 2/3, split/count z `g`, replacement `\0`/`\1\2`.
@@ -602,6 +602,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Tylko potrzebne kolumny (0.6.0, 18t)**: `State::prune` mówi każdej tabeli, które kolumny czyta zapytanie; reszta wiersza to NULL (`decode_columns`).
   **Nowe miejsce w planie, które czyta kolumny wiersza z FROM, musi trafić do `Query::prune` albo `State::prune`** – inaczej zobaczy NULL.
   Pilnuje tego `differential.rs` (tabela z ponad 64 kolumnami czyta zawsze wszystko); nowy rodzaj zapytania dopisz też tam.
+- **Krótki zakres z JOIN-em (20i)**: `order::settled` pomija szukanie kolejności JOIN-ów, gdy pierwsza tabela daje kolejność z indeksu, LIMIT ≤ 100 i każda następna jest czytana po całym kluczu bez własnego warunku.
+  `BTree::get_near` pamięta węzeł nad ostatnim liściem, więc kolejne wiersze z indeksu nie schodzą od korzenia (drzewo nie może się zmienić w trakcie, jak przy `Scan`). Przy ostatnim kandydacie JOIN przenosi lewy
+  wiersz zamiast go kopiować (`last` w `JoinState::next`; po odrzuceniu przez ON wiersz wraca na miejsce, bo potrzebuje go LEFT JOIN).
 - **Pamięć wierszy w JOIN-ie (18t, `Memo`)**: wiersze znalezione po indeksie są pamiętane dla klucza (do 16 MiB), póki klucze się powtarzają.
 - Pełny klucz UNIQUE czytany przez `get`, nie iterator (136 → 830 tys./s).
 - Grupowanie: wyrażenia są analizowane normalnie, potem `Bound::over_groups` zamienia klucze i agregaty
@@ -1091,8 +1094,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 
 Pełna historia pomiarów: [`docs/benchmarks.md`](docs/benchmarks.md), aktualne liczby w `README.md`. Zasady:
 - Wyniki są zaszumione (±10%) i zależą od dnia: porównuj starą i nową wersję naprzemiennie, po 5 przebiegów, i bierz medianę.
-- `jdbc/benchmark` rozgrzewa Javę tylko 3 rundami, więc pierwsze odczyty po załadowaniu danych potrafią pokazać fałszywe ±10%, gdy zmieniła się droga zapisu (20h). Różnicę w odczycie sprawdź
-  z dłuższą rozgrzewką (15 rund w `Workload.main`), zanim uznasz ją za prawdziwą.
+- `jdbc/benchmark` rozgrzewa Javę 15 rundami (`WARM_UP`, od 20i; nie zmniejszać). Przy 3 pierwsze odczyty po zapisie pokazywały fałszywe ±10%, gdy zmieniła się droga zapisu (20h). Wyników sprzed 20i nie porównuj
+  z nowymi wprost.
 - Krótkie przebiegi („get 64 KiB”, pełny skan z filtrem, `generate_series`, `WITH RECURSIVE`, odczyt skompresowanych wartości) skaczą do ±30%
   między kompilacjami tego samego kodu. Podejrzany wynik sprawdź w osobnej pętli na kilka sekund, zanim uznasz go za regresję.
 - `Value` ma mieć 32 B, `Bound` 40 B; nie powiększaj `State`, `Query` ani `Accumulator` – rzadkie warianty w `Box`.

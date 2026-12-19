@@ -530,3 +530,24 @@ Zwykły tekst bez zmian (±4% to szum). Biblioteka natywna (bez symboli): 5,59 �
 przy okazji ją rozgrzewał; nowy idzie przez `jd_execute_batch`. Kopia benchmarku z odczytami powtórzonymi 8 razy (1 mln wierszy, 5 rund): nowa wersja traci ok. 7% tylko w pierwszym przebiegu,
 potem różnica jest w granicach 1–2%. Z rozgrzewką wydłużoną do 15 rund (cały benchmark, 5 rund, po/przed): zapis masowy 1,20, UPDATE 1,07, DELETE 1,02, select po kluczu 1,01, indeks tekstowy 1,00,
 zakres + JOIN 1,01, pozostałe 1,00–1,02. Prawdziwy zysk 20h to więc zapis masowy i UPDATE; odczyty się nie zmieniły.
+
+## 20i: krótki zakres z JOIN-em (19 grudnia 2026, macOS arm64)
+
+`jdbc/benchmark` (1 mln wierszy, 5 rund na przemian, mediany, w nawiasie rozrzut), przed = `37d4c1c`, wszystkie cztery warianty w tym samym przebiegu, sumy kontrolne równe. **Rozgrzewka 15 rund zamiast 3**, więc
+liczb nie można wprost porównywać z wcześniejszymi tabelami:
+
+| Operacja | Przed | Po | Zmiana | H2 | SQLite |
+|---|---|---|---|---|---|
+| zapis masowy, 2 indeksy | 592 816/s (4%) | 584 791/s (4%) | −1% | 124 176/s (20%) | 596 556/s (2%) |
+| rozmiar pliku | 151 MiB | 151 MiB | | 1874 MiB | 136 MiB |
+| select po kluczu | 819 237/s (2%) | 814 395/s (2%) | −1% | 452 978/s (49%) | 511 152/s (2%) |
+| select po indeksie UNIQUE (tekst) | 515 577/s (5%) | 510 586/s (6%) | −1% | 269 683/s (28%) | 370 791/s (2%) |
+| zakres indeksu, 20 wierszy + JOIN | 62 472/s (1%) | 77 853/s (2%) | **+25%** | 1 364/s (5%) | 76 332/s (2%) |
+| odczyt wszystkich wierszy | 4 620 316/s (1%) | 4 658 718/s (1%) | +1% | 2 296 233/s (15%) | 2 461 216/s (4%) |
+| GROUP BY, 1000 grup | 8 076 148/s (2%) | 8 120 457/s (3%) | +1% | 4 552 035/s (18%) | 2 788 440/s (1%) |
+| JOIN + GROUP BY | 5 512 531/s (2%) | 6 061 701/s (2%) | +10% | 4 956 771/s (2%) | 2 730 492/s (1%) |
+| select po kluczu, 8 wątków | 3 285 615/s (7%) | 3 345 001/s (6%) | +2% | 1 574 108/s (4%) | 885 014/s (2%) |
+| update po kluczu, 1 transakcja | 822 418/s (5%) | 820 826/s (2%) | 0% | 161 377/s (13%) | 967 257/s (2%) |
+| delete po kluczu, 1 transakcja | 282 416/s (12%) | 283 368/s (2%) | 0% | 57 566/s (3%) | 234 321/s (2%) |
+| insert, commit co wiersz | 91 439/s (25%) | 90 984/s (1%) | 0% | 116 317/s (8%) | 24 025/s (5%) |
+| insert, trwały commit co wiersz | 251/s (16%) | 250/s (2%) | 0% | – | 253/s (1%) |

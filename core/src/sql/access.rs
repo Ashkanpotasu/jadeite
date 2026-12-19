@@ -810,7 +810,7 @@ pub fn lookup_path<'t>(t: &'t Table, columns: &[usize]) -> Option<(&'t str, bool
 pub enum Cursor {
     Points(std::vec::IntoIter<Vec<u8>>),
     Range(Box<Scan>),
-    Index { index: usize, exact: bool, ranges: std::vec::IntoIter<(Vec<u8>, Range<Vec<u8>>)>, scan: Option<Box<Scan>>, reverse: bool },
+    Index { index: usize, exact: bool, ranges: std::vec::IntoIter<(Vec<u8>, Range<Vec<u8>>)>, scan: Option<Box<Scan>>, reverse: bool, near: PageId },
     /// Klucze wierszy z indeksu GIN – zbierane przy pierwszym odczycie (`plan` znika), potem jak `Points`.
     Gin { index: usize, plan: Option<Box<Plan>>, keys: std::vec::IntoIter<Vec<u8>>, reverse: bool },
     /// Skan indeksu HNSW – zaczyna się przy pierwszym odczycie (`query` znika).
@@ -836,7 +836,7 @@ impl Cursor {
                 if reverse {
                     ranges.reverse();
                 }
-                Cursor::Index { index, exact, ranges: ranges.into_iter(), scan: None, reverse }
+                Cursor::Index { index, exact, ranges: ranges.into_iter(), scan: None, reverse, near: 0 }
             }
             Access::Gin { index, plan } => Cursor::Gin { index, plan: Some(plan), keys: Vec::new().into_iter(), reverse },
             Access::Hnsw { index, query, settings } => Cursor::Hnsw { index, query: Some((query, settings)), search: None },
@@ -896,7 +896,7 @@ impl Cursor {
                     .ok_or_else(|| Error::Corruption("index points to a missing row".into()))
                     .map(Some)
             }
-            Cursor::Index { index, exact, ranges, scan: current, reverse } => {
+            Cursor::Index { index, exact, ranges, scan: current, reverse, near } => {
                 let ix = &table.indexes[*index];
                 let key = loop {
                     if let Some(s) = current {
@@ -920,7 +920,7 @@ impl Cursor {
                 };
                 let k = key.as_slice();
                 BTree::new(&mut *source, table.tree())
-                    .get_with(k, |v| f(k, v))?
+                    .get_near(k, near, |v| f(k, v))?
                     .ok_or_else(|| Error::Corruption("index points to a missing row".into()))
                     .map(Some)
             }

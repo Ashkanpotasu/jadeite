@@ -77,6 +77,39 @@ fn shift(order: &[SortKey], place: &dyn Fn(usize) -> Option<usize>) -> Option<Ve
     Some(out)
 }
 
+/// LIMIT i liczba wierszy pierwszej tabeli, do których nie warto liczyć innych kolejności ([`settled`]).
+const FEW_ROWS: f64 = 100.0;
+const SHORT_RANGE: f64 = 10_000.0;
+
+/// Czy obecna kolejność jest na pewno dobra: pierwsza tabela daje wiersze z indeksu w żądanej kolejności, LIMIT jest mały,
+/// a każda następna dokłada najwyżej jeden wiersz, znaleziony po całym kluczu, i niczego nie odrzuca własnym warunkiem?
+/// Samo szukanie lepszej kolejności trwałoby wtedy tyle, co odczyt kilku wierszy. Gdyby dołączane wiersze nie istniały
+/// (brak klucza obcego), LIMIT nie przerwie odczytu, dlatego zakres w pierwszej tabeli też musi być krótki.
+fn settled(node: &Node, goal: Wanted, cx: &Cx) -> Result<bool> {
+    if goal.rows.is_none_or(|n| n > FEW_ROWS) {
+        return Ok(false);
+    }
+    let mut at = node;
+    while let NodeKind::Join(j) = &at.kind {
+        let NodeKind::Table(t) = &j.right.kind else { return Ok(false) };
+        let mut on = Vec::new();
+        j.on.iter().for_each(|e| conjuncts(e, &mut on));
+        let columns: Vec<usize> = j.keys.iter().filter_map(|k| match k.1 {
+            // przy innym sortowaniu klucza nie da się użyć
+            Bound::Column(c) if t.columns[c].collation == k.2 => Some(c),
+            _ => None,
+        }).collect();
+        let by_key = on.len() == columns.len() && lookup_path(t, &columns).is_some_and(|(_, unique)| unique);
+        if j.kind != JoinKind::Inner || j.lateral() || at.filter.is_some() || j.right.filter.is_some() || !by_key {
+            return Ok(false);
+        }
+        at = &j.left;
+    }
+    let Some(d) = driver(node, goal.order) else { return Ok(false) };
+    let choice = cx.choose(d.table, d.filter, d.wanted(goal.rows))?;
+    Ok(choice.sorted && estimate(d.table, &choice.access, &cx.estimates, &mut *cx.source.borrow_mut())? <= SHORT_RANGE)
+}
+
 /// Węzeł w grupie INNER JOIN-ów.
 struct Leaf<'n> {
     node: &'n Node,
@@ -217,6 +250,9 @@ pub fn reorder(node: &Node, goal: Wanted, cx: &Cx) -> Result<Option<Node>> {
             j.right = right.unwrap_or_else(|| j.right.clone());
         }
         return Ok(Some(new));
+    }
+    if settled(node, goal, cx)? {
+        return Ok(None);
     }
     let (mut nodes, mut conditions) = (Vec::new(), Vec::new());
     flatten(node, 0, true, &mut nodes, &mut conditions);

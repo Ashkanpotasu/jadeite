@@ -482,7 +482,7 @@ enum Candidates {
     /// Wiersze znalezione po kluczu lub indeksie.
     Rows(std::vec::IntoIter<Vec<Value>>),
     /// Jak `Rows`, ale wspólne dla wszystkich lewych wierszy z tym samym kluczem.
-    Known(Arc<[Vec<Value>]>, usize),
+    Known(Found, usize),
     /// Numery wierszy wczytanej prawej strony.
     All(std::ops::Range<usize>),
     /// Trafienia z tablicy skrótów.
@@ -509,11 +509,16 @@ const MEMO_BYTES: usize = 16 << 20;
 /// Co ile lewych wierszy sprawdzać, czy klucze się powtarzają.
 const MEMO_CHECK: u32 = 10_000;
 
+/// Wiersze znalezione dla jednego klucza.
+type Found = Arc<[Vec<Value>]>;
+
 /// Prawe wiersze znalezione dla ostatnich kluczy. Wiele lewych wierszy ma zwykle ten sam klucz (produkty jednej kategorii),
 /// więc nie trzeba za każdym razem schodzić po drzewie.
 #[derive(Default)]
 struct Memo {
-    found: HashMap<Vec<u8>, Arc<[Vec<Value>]>>,
+    found: HashMap<Vec<u8>, Found>,
+    /// Ostatnio zapamiętany klucz. Do `found` trafia dopiero przy następnym, bo często jest jedyny.
+    last: Option<(Vec<u8>, Found)>,
     /// Bufor na klucz, żeby nie alokować go dla każdego wiersza.
     key: Vec<u8>,
     bytes: usize,
@@ -525,16 +530,21 @@ impl Memo {
     /// Warunek z losowością albo podzapytaniem może za każdym razem dać co innego.
     fn new(j: &Join) -> Option<Box<Memo>> {
         let fixed = |f: &Bound| !f.is_volatile() && !f.has_subquery();
-        j.right.filter.as_ref().is_none_or(fixed).then(Box::default)
+        (j.right.filter.as_ref().is_none_or(fixed) && j.keys.iter().all(|k| fixed(&k.0))).then(Box::default)
     }
 
-    fn get(&mut self, key: &[Value]) -> Option<Arc<[Vec<Value>]>> {
+    fn get<'e>(&mut self, key: impl Iterator<Item = &'e Bound>, row: &[Value], cx: &Cx) -> Result<Option<Found>> {
         self.key.clear();
-        key.iter().for_each(|v| push_nullable(&mut self.key, v));
-        let hit = self.found.get(&self.key).cloned();
+        for e in key {
+            push_nullable(&mut self.key, &*eval(e, row, Some(cx))?);
+        }
+        let hit = match &self.last {
+            Some((key, rows)) if *key == self.key => Some(rows.clone()),
+            _ => self.found.get(&self.key).cloned(),
+        };
         self.asked += 1;
         self.hits += u32::from(hit.is_some());
-        hit
+        Ok(hit)
     }
 
     /// Zapamiętuje wiersze dla klucza z ostatniego `get`. `size` = ich rozmiar w pliku.
@@ -545,8 +555,10 @@ impl Memo {
             return Candidates::Rows(rows.into_iter());
         }
         self.bytes = bytes;
-        let rows: Arc<[Vec<Value>]> = rows.into();
-        self.found.insert(self.key.clone(), rows.clone());
+        let rows: Found = rows.into();
+        if let Some((key, rows)) = self.last.replace((self.key.clone(), rows.clone())) {
+            self.found.insert(key, rows);
+        }
         Candidates::Known(rows, 0)
     }
 
@@ -713,15 +725,19 @@ impl JoinState {
             if let Some(cur) = &mut self.current {
                 loop {
                     let owned;
+                    // ostatni kandydat: lewy wiersz nie będzie już potrzebny, więc można go przenieść zamiast kopiować
+                    let mut last = false;
                     let (number, right) = match (&mut cur.candidates, &self.right) {
                         (Candidates::Known(rows, at), _) => {
                             *at += 1;
                             let Some(r) = rows.get(*at - 1) else { break };
+                            last = *at == rows.len();
                             (None, r)
                         }
                         (Candidates::Rows(rows), _) => match rows.next() {
                             Some(r) => {
                                 owned = r;
+                                last = rows.len() == 0;
                                 (None, &owned)
                             }
                             None => break,
@@ -759,8 +775,13 @@ impl JoinState {
                         }
                         _ => break,
                     };
-                    let mut row = Vec::with_capacity(j.left.width + j.right.width);
-                    row.extend_from_slice(&cur.row);
+                    let mut row = if last {
+                        std::mem::take(&mut cur.row)
+                    } else {
+                        let mut row = Vec::with_capacity(j.left.width + j.right.width);
+                        row.extend_from_slice(&cur.row);
+                        row
+                    };
                     row.extend_from_slice(right);
                     if cx.accepts(j.on.as_ref(), &row)? {
                         cur.matched = true;
@@ -768,6 +789,10 @@ impl JoinState {
                             self.matched[i] = true;
                         }
                         return Ok(Some(row));
+                    }
+                    if last {
+                        row.truncate(j.left.width);
+                        cur.row = row; // LEFT JOIN uzupełni go NULL-ami
                     }
                 }
                 let Current { mut row, matched, .. } = self.current.take().expect("checked above");
@@ -807,14 +832,16 @@ impl JoinState {
         }
         if let Right::Lookup(memo) = &mut self.right {
             if let (NodeKind::Table(t), JoinKind::Inner | JoinKind::Left) = (&j.right.kind, j.kind) {
-                let key = project(j.keys.iter().filter(|k| matches!(k.1, Bound::Column(_))).map(|k| &k.0), row, Some(cx))?;
+                let key = || j.keys.iter().filter(|k| matches!(k.1, Bound::Column(_))).map(|k| &k.0);
                 if memo.as_mut().is_some_and(|m| m.useless()) {
                     *memo = None;
                 }
-                if let Some(rows) = memo.as_mut().and_then(|m| m.get(&key)) {
+                if let Some(m) = memo
+                    && let Some(rows) = m.get(key(), row, cx)?
+                {
                     return Ok(Candidates::Known(rows, 0));
                 }
-                if let Some((rows, size)) = lookup(j, t, key, self.right_columns, cx)? {
+                if let Some((rows, size)) = lookup(j, t, project(key(), row, Some(cx))?, self.right_columns, cx)? {
                     return Ok(match memo {
                         Some(m) => m.put(rows, size),
                         None => Candidates::Rows(rows.into_iter()),

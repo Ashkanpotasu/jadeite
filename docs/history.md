@@ -990,3 +990,25 @@ autocommit przechodziły; test wcześniej omijał tę szczelinę tylko dzięki k
 UPDATE po kluczu 776 → 829 tys. (+7%). Różnice w odczytach z tej tabeli (select po kluczu +8%, indeks tekstowy −6%, zakres + JOIN −10%) okazały się skutkiem zbyt krótkiej rozgrzewki Javy w benchmarku:
 przy 15 rundach zamiast 3 znikają (po/przed 1,00–1,01), a zyski zapisu masowego (1,20) i UPDATE (1,07) zostają. SQLite szybszy: zapis masowy 1,03×, UPDATE 1,16×, zakres + JOIN 1,34×. Cel „krótki zakres z JOIN-em” nie został osiągnięty.
 Sonda silnika przed/po: UPDATE 890 → 990 tys./s, INSERT bez indeksów 1,05 → 1,14 mln/s, zapis masowy z 2 indeksami 553 → 573 tys./s.
+
+## 20i: wydajność – krótki zakres z JOIN-em (19 grudnia 2026)
+
+Zapytanie z benchmarku: 20 produktów jednej kategorii w kolejności `id` z dołączoną nazwą kategorii. Pomiar samego silnika (bez JDBC) pokazał koszt 4,8 µs na start i 0,55 µs na wiersz,
+a bez JOIN-a 2,0 i 0,39 µs. Cztery zmiany:
+
+- **Lewy wiersz jest przenoszony, nie kopiowany**, gdy kandydat z prawej tabeli jest ostatni (zwykle jedyny). Kopia oznaczała przydział i zwolnienie pamięci na każdy tekst wiersza.
+- **`Memo` pamięta ostatni klucz osobno**: przy jednej kategorii nie powstaje tablica skrótów, a klucz jest składany wprost w buforze. Klucz z losowością albo podzapytaniem wyłącza teraz `Memo`,
+  bo przy chybieniu jest liczony drugi raz.
+- **`BTree::get_near`**: wiersze wskazane przez indeks leżą blisko siebie, więc szukanie zaczyna od węzła nad poprzednim liściem. Klucz musi leżeć między dwoma kluczami tego węzła, inaczej schodzi od korzenia.
+- **`order::settled`**: gdy kolejność wynika z indeksu pierwszej tabeli, LIMIT ≤ 100, zakres ma najwyżej 10 tys. wierszy, a każda dołączana tabela jest czytana po całym kluczu bez własnego warunku, nie szukamy lepszej
+  kolejności JOIN-ów (1,4 µs na zapytanie).
+
+Silnik przed/po: to zapytanie 15,3 → 11,6 µs, ten sam zakres bez JOIN-a 9,4 → 8,4 µs, JOIN 100 tys. wierszy 0,285 → 0,265 µs na wiersz.
+
+Testy: `get_near_matches_get` (40 tys. szukań w drzewie o kilku poziomach), `short_ordered_joins_match_full_sort` (krótka droga wobec sortowania całości: brak pary, kilka par, dodatkowe warunki, inne sortowania),
+400 rund `differential.rs`. Każde z czterech celowych zepsuć kodu wykrywa co najmniej jeden test.
+
+Przy okazji benchmark rozgrzewa Javę 15 rundami zamiast 3 (powód w 20h).
+
+**Pomiary** (`jdbc/benchmark`, 1 mln wierszy, 5 rund, mediany; tabela w `benchmarks.md`, 20i): zakres 20 wierszy + JOIN 62,5 → 77,9 tys./s (+25%; SQLite 76,3 tys., czyli remis), JOIN + GROUP BY 5,51 → 6,06 mln/s (+10%),
+pozostałe operacje w granicach ±2%. Wobec SQLite zapis masowy jest na równi (585 i 597 tys./s), wyraźnie wolniejszy zostaje tylko UPDATE (821 i 967 tys./s, 1,18×).
