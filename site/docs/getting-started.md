@@ -88,6 +88,7 @@ A new connection with `keepAlive=true` turns it on again, so if a connection poo
 
 ```properties
 spring.datasource.url=jdbc:jadeite:./data/app.jdt
+# not needed since 0.9.0:
 spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 ```
 
@@ -99,7 +100,8 @@ That is all:
 - **Liquibase 4.9+ and 5** also find it (use `dbms: jadeite` in changelogs). Portable types work (`BLOB` → `bytea`,
   `CLOB` → `text`, `autoIncrement` → identity). Liquibase 5 is licensed under FSL, so the driver does not bundle it;
   add `spring-boot-starter-liquibase` yourself.
-- Spring Boot needs `driver-class-name`, because it guesses the driver only for databases on its own list.
+- **The driver class** is filled in from `spring.datasource.url` since 0.9.0. Set `driver-class-name` yourself in 0.8.0 and older, because Spring Boot
+  guesses it only for databases on its own list, and for additional data sources with their own property prefix. A class you set always wins.
 - For tests, replace `jdbc:h2:mem:testdb` with `jdbc:jadeite:mem:testdb`.
 
 !!! note "Differences from PostgreSQL that Hibernate users may notice"

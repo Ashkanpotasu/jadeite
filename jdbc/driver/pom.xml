@@ -27,6 +27,8 @@
         <hibernate5.version>5.6.15.Final</hibernate5.version>
         <!-- Liquibase od 5.0 ma licencję FSL-1.1 (po 2 latach Apache 2.0); kompilujemy się z nim, ale go nie dołączamy -->
         <liquibase.version>5.0.5</liquibase.version>
+        <!-- tylko dla `springboot/JadeiteDriverDefault`; użyte klasy są takie same od Spring Boot 2.7 -->
+        <spring-boot.version>4.2.1</spring-boot.version>
         <!-- tylko testy z -Dboot3: wersja ze Spring Boot 3.5 -->
         <liquibase4.version>4.31.1</liquibase4.version>
         <!-- tylko testy z -Dboot2: wersje ze Spring Boot 2.7 -->
@@ -67,6 +69,12 @@
             <groupId>org.liquibase</groupId>
             <artifactId>liquibase-core</artifactId>
             <version>${liquibase.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot</artifactId>
+            <version>${spring-boot.version}</version>
             <scope>provided</scope>
         </dependency>
         <dependency>

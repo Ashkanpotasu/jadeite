@@ -15,6 +15,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   be a parameter (`BACKUP TO ?`). The result is a ready-to-open Jadeite database, not a ZIP as in H2. An existing file is never overwritten, and inside
   a transaction the statement is rejected (`25001`). `Statement.cancel` and `setQueryTimeout` stop it and leave no file. In server mode the file must
   stay inside the server directory (`42501` otherwise).
+- **Spring Boot without `driver-class-name`:** when `spring.datasource.url` starts with `jdbc:jadeite:`, the driver JAR fills in the driver class itself
+  (Spring Boot 2.7, 3 and 4). A class you set yourself still wins. Additional data sources with their own property prefix still need it.
 
 ### Fixed
 

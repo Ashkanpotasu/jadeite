@@ -1071,3 +1071,13 @@ Kopia online bez `unwrap`: z `JdbcTemplate`, skryptu albo DBeavera. Robi dokład
   bezwzględne, dowiązania, także plik `-partial`. Kod 42501, nie 08001, bo po klasie 08 HikariCP zamyka połączenie. Adres JDBC nie przyjmuje `serverDir`, a klient z własnym protokołem dostaje 22023.
 - **Dwie kopie naraz do jednego pliku** pisały do tego samego `-partial` (błąd sprzed tego kroku, dotyczył też `backupTo`). Teraz druga dostaje błąd (`backup::RUNNING`, test `concurrent_backups_to_one_file_do_not_mix`).
 - Anulowanie i limit czasu działają, bo pętla kopiująca woła `interrupt::check()`; plik `-partial` znika.
+
+## 21b: Spring Boot bez `driver-class-name` (19 grudnia 2026)
+
+Próba się udała: jedna klasa (`springboot/JadeiteDriverDefault`) działa na Boot 2.7.18, 3.5.16 i 4.2.1, więc zostaje. Wystarczy `spring.datasource.url=jdbc:jadeite:...`.
+
+- **Zdarzenie zamiast `EnvironmentPostProcessor`**: ten interfejs w Boot 4 zmienił pakiet, a w 4.2 starego już nie ma. `ApplicationEnvironmentPreparedEvent` nazywa się wszędzie tak samo.
+- **Źródło ustawień na końcu listy**: klasa podana przez użytkownika wygrywa. Adres jest czytany dopiero przy pytaniu o sterownik, bo `@DynamicPropertySource` w testach ustawia go po zdarzeniu.
+- **Pułapka**: środowisko podane jako `source` źródła ustawień zapętlało start aplikacji, bo Boot wchodzi do zagnieżdżonych środowisk. Teraz jest w zwykłym polu.
+- Dotyczy tylko `spring.datasource.url`. Drugie źródło danych z własnym przedrostkiem nadal wymaga klasy.
+- Testy: aplikacje testowe nie podają już sterownika (bez nowej klasy padają z „Failed to determine a suitable driver class”), a `DriverDefaultTest` sprawdza inne bazy i pierwszeństwo klasy użytkownika.

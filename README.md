@@ -67,11 +67,13 @@ bieżącego systemu jest wypakowywana z JAR-a przy pierwszym połączeniu. Wydan
 
 ```properties
 spring.datasource.url=jdbc:jadeite:./data/app.jdt
+# od 0.9.0 niepotrzebne:
 spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 ```
 
 Nic więcej: Hibernate (5.6, 6.6+) sam wybiera dialekt Jadeite, a Flyway (8.5+) – obsługę Jadeite; oba znajdują je w JAR-ze sterownika.
-Klasę sterownika trzeba podać, bo Spring Boot zgaduje ją z adresu tylko dla baz ze swojej listy. Migracje pisze się jak dla
+Do 0.8.0 trzeba też podać klasę sterownika, bo Spring Boot zgaduje ją z adresu tylko dla baz ze swojej listy; od 0.9.0 podpowiada ją sam JAR (dla `spring.datasource.url`;
+drugie źródło danych z własnym przedrostkiem ustawień nadal jej wymaga). Migracje pisze się jak dla
 PostgreSQL; `ddl-auto=validate` i `create-drop` działają. W testach zamiast `jdbc:h2:mem:testdb` wystarczy `jdbc:jadeite:mem:testdb`. Jedyna różnica w schemacie tworzonym przez Hibernate: `@Lob` to `text`/`bytea`
 (Jadeite nie ma typu `oid`). `Duration` Hibernate zapisuje domyślnie jako `numeric(21)` (tak samo dla PostgreSQL); kolumna `interval`
 wymaga `@JdbcTypeCode(SqlTypes.INTERVAL_SECOND)` albo `hibernate.type.preferred_duration_jdbc_type=INTERVAL_SECOND`. W JDBC interwał
@@ -95,6 +97,7 @@ java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteServer --dir ./data -
 ```
 ```properties
 spring.datasource.url=jdbc:jadeite:tcp://localhost:9137/app.jdt
+# od 0.9.0 niepotrzebne:
 spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 ```
 

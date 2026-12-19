@@ -19,8 +19,9 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (19 grudnia 2026): 0.8.0 opublikowana w Maven Central, wersja w repozytorium to `0.9.0-SNAPSHOT` (Java) i `0.9.0` (crate-y). **21a – `BACKUP TO`** (Claude Code) gotowe, **niezatwierdzone**.
-Następny: punkt 2 planu 0.9.0 (Spring Boot bez `driver-class-name`, najpierw próba).
+Stan (19 grudnia 2026): 0.8.0 opublikowana w Maven Central, wersja w repozytorium to `0.9.0-SNAPSHOT` (Java) i `0.9.0` (crate-y). 21a (`BACKUP TO`) zatwierdzone.
+**21b – Spring Boot bez `driver-class-name`** (Claude Code) gotowe, **niezatwierdzone**. Plan 0.9.0 nie ma dalszych punktów: następne wybiera właściciel.
+Przy wydaniu 0.9.0 usuń `driver-class-name` z przykładów (README, `site/docs/index.md`, `getting-started.md`): do tego czasu zostaje, bo 0.8.0 go wymaga.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -134,8 +135,7 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
 
 1. ✅ **21a** `BACKUP TO 'plik'` w SQL (decyzja właściciela, 19 grudnia 2026): kopia online jak `backup_to`, żeby dało się ją zrobić z DBeavera, skryptu i `JdbcTemplate` bez `unwrap`. Wynik to plik `.jdt` (nie ZIP jak w H2),
    istniejący plik = błąd, w otwartej transakcji 25001 (jak `VACUUM`), w trybie serwerowym ścieżka ograniczona do katalogu serwera.
-2. Spring Boot bez `driver-class-name` (decyzja właściciela, 19 grudnia 2026; mały priorytet, po punkcie 1): klasa w JAR-ze sterownika, która przy starcie uzupełnia sterownik, gdy adres zaczyna się od `jdbc:jadeite:`,
-   a klasa nie jest podana. Najpierw krótka próba: **robimy to tylko, jeśli jedna prosta klasa wystarczy dla Boota 2.7, 3 i 4**; inaczej zostaje opis w dokumentacji. Rozszerzenia `.jdt` nie dopisujemy do ścieżki sami
+2. ✅ **21b** Spring Boot bez `driver-class-name` (decyzja właściciela, 19 grudnia 2026): jedna klasa w JAR-ze sterownika wystarczyła dla Boota 2.7, 3 i 4. Rozszerzenia `.jdt` nie dopisujemy do ścieżki sami
    (istniejąca baza w pliku `baza` wyglądałaby po aktualizacji na pustą).
 
 Poza planem: funkcje i wyzwalacze (osobna wersja), dialekt MariaDB, Java 8/11, kilku piszących naraz.
@@ -263,6 +263,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `jdbc/…/JadeiteDatabaseMetaData.java` | `DatabaseMetaData`: zapytania SQL do `information_schema` z kolumnami wg JDBC, nazwy typów jak `udt_name` w PostgreSQL; `getIndexInfo` z `jd_indexes` podanego jako `VALUES` |
 | `jdbc/…/hibernate/JadeiteDialect{,Resolver}.java`, `JadeiteServiceContributor.java`, `src/main/hibernate5/…/JadeiteHibernate5Dialect.java` | Dialekt Hibernate (`PostgreSQLDialect` 16 z poprawkami) i jego wykrywanie (`META-INF/services`); osobny dialekt dla Hibernate 5.6 (0.7.0, 19i) |
 | `jdbc/…/flyway/Jadeite{DatabaseType,Database,Connection,Schema,Table,Parser}.java` | Wtyczka Flyway (`META-INF/services/org.flywaydb.core.extensibility.Plugin`), wzorowana na SQLite |
+| `jdbc/…/springboot/JadeiteDriverDefault.java` | Podpowiada Spring Bootowi klasę sterownika z adresu (0.9.0, 21b) |
 | `jdbc/…/liquibase/Jadeite{Database,Liquibase4Database,ServiceLocator,BlobType,UuidType,IntervalType,CreateIndexGenerator,UniqueConstraintGenerator,SequenceSnapshotGenerator,ColumnExistsPrecondition,ViewDefinitionGenerator}.java`, `Support.java`, `CatalogQueries.java` | Wtyczka Liquibase (pliki `META-INF/services/liquibase.*`): baza z rodziny `AbstractPostgresDatabase` bez `pg_catalog`; osobna klasa dla Liquibase 4 |
 | `scripts/third-party.py` | `THIRD-PARTY-NOTICES`: biblioteki Rusta wkompilowane w `jadeite-ffi` na 8 platformach (bez makr proceduralnych) z tekstami licencji z ich katalogów; `--check` w CI. **Po każdej zmianie zależności Rusta uruchom go i zatwierdź wynik** |
 | `.github/workflows/ci.yml` | CI: `rust` (testy na 5 systemach, clippy i debug na Linuksie x64), `native` (8 bibliotek: glibc w `manylinux_2_28`, musl w `rust:alpine` z `-crt-static`, macOS arm64 krzyżowo na maszynie Intel `macos-15-intel` – maszyn arm64 bywa brak), `java`/`java-alpine` (`./mvnw test` z JAR-em zawierającym wszystkie biblioteki; buduje JDK 25, testy na 25, 17, 21 i 22 przez `-Djvm`), `release` przy tagu `v*` |
@@ -798,8 +799,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Flyway podaje nazwę bazy z wersją („Jadeite 0.1”), więc `handlesDatabaseProductNameAndVersion` sprawdza początek.
   Flyway 8.0 (Spring Boot 2.6, od 0.8.0, 20g) wymaga dodatkowo `doQuote` (od 8.5 klasa bazowa cytuje sama); pilnuje tego krok CI
   `Flyway 8.0` (`-Dboot2 -Dflyway8.version=8.0.5 -Dtest=FlywayTest`).
-  Spring Boot wymaga `spring.datasource.driver-class-name` (zgaduje klasę tylko dla baz ze swojej listy). HikariCP zamyka połączenie
-  po SQLSTATE `0A000` (jak przy PostgreSQL).
+  Spring Boot zgaduje sterownik tylko dla baz ze swojej listy, więc od 0.9.0 (21b) podpowiada go `springboot/JadeiteDriverDefault` (`META-INF/spring.factories`): ostatnie źródło
+  ustawień, liczone dopiero przy pytaniu. Nie `EnvironmentPostProcessor` (inny pakiet w Boot 4), a środowiska nie wolno podać jako `source` (Boot wchodzi do niego bez końca).
+  Aplikacje testowe celowo nie podają `driver-class-name`. HikariCP zamyka połączenie po SQLSTATE `0A000` (jak przy PostgreSQL).
 - **Spring Boot 2.7 (0.7.0, 19i)**: `src/main/hibernate5` kompiluje osobno antrun z Hibernate 5.6 (te same nazwy klas co w 7), więc reszta sterownika zna ten dialekt tylko z nazwy; zmianę w `JadeiteDialect`
   powtórz w `JadeiteHibernate5Dialect`, jeśli ma tam sens. Metody wtyczek potrzebne tylko starym wersjom są bez `@Override` – nie usuwać. Sprawdza to `spring2-test` (strefa JVM Europe/Warsaw)
   i `./mvnw test -Dboot2 -pl driver`.

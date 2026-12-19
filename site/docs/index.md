@@ -21,6 +21,7 @@ same way in tests and in embedded deployments.
 
 ```properties
 spring.datasource.url=jdbc:jadeite:./data/app.jdt
+# not needed since 0.9.0:
 spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 ```
 
