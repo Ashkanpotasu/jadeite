@@ -987,6 +987,6 @@ który zakończył się przed n-tym sprawdzeniem (wycofuje całą transakcję i 
 autocommit przechodziły; test wcześniej omijał tę szczelinę tylko dzięki krokowi pętli `n`.
 
 **Pomiary** (`jdbc/benchmark`, 5 rund na przemian ze starą wersją, mediany; tabela w `benchmarks.md`, 20h; końcowy przebieg Claude Code): zapis masowy 483 → 570 tys. wierszy/s (+18%),
-UPDATE po kluczu 776 → 829 tys. (+7%), select po kluczu 714 → 774 tys. (+8%). Wolniej w tym benchmarku: zakres 20 wierszy + JOIN 62,6 → 56,2 tys. (−10%, w powtórce −4%) i select po indeksie
-tekstowym 505 → 472 tys. (−6%); w osobnym procesie na gotowym pliku różnicy nie ma. SQLite szybszy: zapis masowy 1,03×, UPDATE 1,16×, zakres + JOIN 1,34×. Cel „krótki zakres z JOIN-em” nie został osiągnięty.
+UPDATE po kluczu 776 → 829 tys. (+7%). Różnice w odczytach z tej tabeli (select po kluczu +8%, indeks tekstowy −6%, zakres + JOIN −10%) okazały się skutkiem zbyt krótkiej rozgrzewki Javy w benchmarku:
+przy 15 rundach zamiast 3 znikają (po/przed 1,00–1,01), a zyski zapisu masowego (1,20) i UPDATE (1,07) zostają. SQLite szybszy: zapis masowy 1,03×, UPDATE 1,16×, zakres + JOIN 1,34×. Cel „krótki zakres z JOIN-em” nie został osiągnięty.
 Sonda silnika przed/po: UPDATE 890 → 990 tys./s, INSERT bez indeksów 1,05 → 1,14 mln/s, zapis masowy z 2 indeksami 553 → 573 tys./s.

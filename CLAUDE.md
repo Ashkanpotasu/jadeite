@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (19 grudnia 2026): **20h – punkt 6 planu (wydajność)**: gotowy (Qwen Code, poprawki `executeBatch` Claude Code), **niezatwierdzony**; testy zielone, pomiary w `docs/benchmarks.md` (20h).
-Otwarte: zakres z JOIN-em nie przyspieszył. Ostatni zatwierdzony krok: **20g** (`fc79e4f`) i poprawka stosu na Windows (`9c06562`). 0.7.0 jest w Maven Central od 18 grudnia 2026.
+Stan (19 grudnia 2026): **20h – punkt 6 planu (wydajność)**: gotowy (Qwen Code, poprawki `executeBatch` Claude Code), zatwierdzony (`37d4c1c`); testy zielone, pomiary w `docs/benchmarks.md` (20h).
+Otwarte: zakres z JOIN-em nie przyspieszył (ani nie zwolnił). 0.7.0 jest w Maven Central od 18 grudnia 2026.
 Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Punkty 1–5 z „Plan 0.8.0” są skończone; punkt 6 trwa, potem punkt 7 (HNSW).
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -1091,6 +1091,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 
 Pełna historia pomiarów: [`docs/benchmarks.md`](docs/benchmarks.md), aktualne liczby w `README.md`. Zasady:
 - Wyniki są zaszumione (±10%) i zależą od dnia: porównuj starą i nową wersję naprzemiennie, po 5 przebiegów, i bierz medianę.
+- `jdbc/benchmark` rozgrzewa Javę tylko 3 rundami, więc pierwsze odczyty po załadowaniu danych potrafią pokazać fałszywe ±10%, gdy zmieniła się droga zapisu (20h). Różnicę w odczycie sprawdź
+  z dłuższą rozgrzewką (15 rund w `Workload.main`), zanim uznasz ją za prawdziwą.
 - Krótkie przebiegi („get 64 KiB”, pełny skan z filtrem, `generate_series`, `WITH RECURSIVE`, odczyt skompresowanych wartości) skaczą do ±30%
   między kompilacjami tego samego kodu. Podejrzany wynik sprawdź w osobnej pętli na kilka sekund, zanim uznasz go za regresję.
 - `Value` ma mieć 32 B, `Bound` 40 B; nie powiększaj `State`, `Query` ani `Accumulator` – rzadkie warianty w `Box`.
@@ -1111,6 +1113,8 @@ Pełna historia pomiarów: [`docs/benchmarks.md`](docs/benchmarks.md), aktualne 
   z bufora strony sprawdza granice.
 - Testy modelowe: losowe operacje porównywane z `std::collections::BTreeMap`, z małym cache
   (wymusza wyrzucanie stron) i ponownym otwieraniem pliku w trakcie. Nowe funkcje dostają taki test.
+- **Nowa, szybsza droga obok starej** (decyzja właściciela, grudzień 2026): najpierw wypisz wszystko, co robi stara (wyniki, błędy i ich kody, anulowanie, limity rozmiaru,
+  zamykanie zasobów), a potem dodaj testy, że nowa zachowuje się tak samo. W 20h zielone testy nie wykryły czterech takich różnic w `executeBatch`.
 - Generator losowy w testach jest deterministyczny (xorshift) – testy muszą być powtarzalne.
 - Po każdej zmianie struktury uruchamiaj `check_integrity()` w testach.
 - Aktualizuj `README.md` i ten plik po zakończeniu fazy lub zmianie decyzji.

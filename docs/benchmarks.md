@@ -526,6 +526,7 @@ Zwykły tekst bez zmian (±4% to szum). Biblioteka natywna (bez symboli): 5,59 �
 | insert, commit co wiersz | 90 691/s | 91 018/s | 0% | 114 037/s | 23 880/s |
 | insert, trwały commit co wiersz | 250/s | 250/s | 0% | – | 253/s |
 
-Spadki w dwóch odczytach sprawdzone osobno. Powtórka samego Jadeite w benchmarku (5 rund): zakres −4%, indeks tekstowy −6%. Te same zapytania w osobnym procesie na gotowym pliku (4 rundy): bez różnicy
-(zakres 62,2 → 62,1 tys./s, indeks tekstowy 480 → 485 tys./s), więc same odczyty nie są wolniejsze. Spadek widać tylko w procesie, który wcześniej zapisywał dane. Z wyłączonym wsadem jednym
-wywołaniem zakres traci tylko 1%, ale indeks tekstowy nadal 6%; ze starym rdzeniem i nowym FFI oba spadki zostają, więc źródło leży w FFI lub sterowniku. Dokładna przyczyna nieustalona.
+**Różnice w odczytach (+8%, −6%, −10%) to rozgrzewka Javy, nie silnik.** Benchmark rozgrzewa JVM tylko 3 małymi rundami. Stary zapis masowy szedł tą samą drogą `execute` co odczyty, więc
+przy okazji ją rozgrzewał; nowy idzie przez `jd_execute_batch`. Kopia benchmarku z odczytami powtórzonymi 8 razy (1 mln wierszy, 5 rund): nowa wersja traci ok. 7% tylko w pierwszym przebiegu,
+potem różnica jest w granicach 1–2%. Z rozgrzewką wydłużoną do 15 rund (cały benchmark, 5 rund, po/przed): zapis masowy 1,20, UPDATE 1,07, DELETE 1,02, select po kluczu 1,01, indeks tekstowy 1,00,
+zakres + JOIN 1,01, pozostałe 1,00–1,02. Prawdziwy zysk 20h to więc zapis masowy i UPDATE; odczyty się nie zmieniły.
