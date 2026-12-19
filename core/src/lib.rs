@@ -276,15 +276,15 @@ impl Db {
     }
 
     /// Instrukcja we własnej transakcji piszącej. Gdy trafi na cudzą blokadę wiersza, oddaje pisarza, czeka i zaczyna od nowa.
-    fn autocommit<T>(&self, owner: u64, timeout: Option<Duration>, settings: &Settings, mut op: impl FnMut(&mut WriteView<'_>) -> Result<T>) -> Result<T> {
+    fn autocommit<T>(&self, owner: u64, timeout: Option<Duration>, settings: &Settings, retry: bool, mut op: impl FnMut(&mut WriteView<'_>) -> Result<T>) -> Result<T> {
         loop {
             let mut view = self.writer(owner, timeout)?;
-            let guard = rowlock::enter(&self.locks, owner, false, true);
+            let guard = rowlock::enter(&self.locks, owner, false, retry);
             let result = op(&mut view);
             let blocker = rowlock::take_retry();
             drop(guard);
             match (result, blocker) {
-                (Err(_), Some(b)) => {
+                (Err(_), Some(b)) if retry => {
                     drop(view);
                     self.locks.wait_owner(owner, b)?;
                 }
@@ -348,7 +348,8 @@ impl Db {
         if p.is_select() {
             return Err(sql::unexpected_rows());
         }
-        let n = self.autocommit(owner, None, settings, |view| Ok(self.sql.run(view, p, sql, params, None, settings, None)?.0))?;
+        let tx_control = p.may_commit();
+        let n = self.autocommit(owner, None, settings, !tx_control, |view| Ok(self.sql.run(view, p, sql, params, None, settings, None, tx_control)?.0))?;
         if p.is_vacuum() {
             self.pager.checkpoint_quiet()?;
         }
@@ -375,8 +376,8 @@ impl Db {
         if p.writes() || self.sql.calls_writer(&mut self.pager.snapshot().view(), false, p)? {
             // `FOR UPDATE` blokuje tylko na czas instrukcji: wiersze sprawdza z cudzymi blokadami (NOWAIT, SKIP LOCKED), nie zapisuje ich
             let nowait = p.lock().is_some_and(|l| l.nowait).then_some(Duration::ZERO);
-            let rows = self.autocommit(owner, nowait, settings, |view| {
-                let rows = self.sql.run(view, p, sql, params, None, settings, None)?.1.ok_or_else(sql::no_rows)?;
+            let rows = self.autocommit(owner, nowait, settings, true, |view| {
+                let rows = self.sql.run(view, p, sql, params, None, settings, None, false)?.1.ok_or_else(sql::no_rows)?;
                 rows.into_ready()
             });
             return rows.map_err(|e| match e {
@@ -672,11 +673,15 @@ impl<'db> Transaction<'db> {
         };
         let mark = &self.savepoints[i];
         view.rollback_to(&mark.pages);
+        let kept = sql::keep_sequences(view);
         self.scope.restore(&mark.settings);
         self.deferred = mark.deferred.clone();
         self.savepoints.truncate(i + 1);
         self.failed = false;
-        Ok(())
+        if kept.is_err() {
+            self.view = None; // katalog mógł zostać zmieniony do połowy
+        }
+        kept
     }
 
     /// Zwalnia savepoint `name` i późniejsze (`RELEASE SAVEPOINT`); ich zmiany zostają w transakcji.
@@ -779,7 +784,7 @@ impl<'db> Transaction<'db> {
                 scope.command(&p, db.pager.sync_mode())?;
                 return Ok(0);
             }
-            Ok(db.sql.run(view, &p, sql, params, Some(started), &scope.current(), Some(deferred))?.0)
+            Ok(db.sql.run(view, &p, sql, params, Some(started), &scope.current(), Some(deferred), false)?.0)
         })
     }
 
@@ -797,7 +802,7 @@ impl<'db> Transaction<'db> {
             if p.is_session_command() {
                 return scope.command(&p, db.pager.sync_mode())?.ok_or_else(sql::no_rows);
             }
-            db.sql.run(view, &p, sql, params, Some(started), &scope.current(), Some(deferred))?.1.ok_or_else(sql::no_rows)
+            db.sql.run(view, &p, sql, params, Some(started), &scope.current(), Some(deferred), false)?.1.ok_or_else(sql::no_rows)
         })
     }
 

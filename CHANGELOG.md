@@ -23,7 +23,12 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   and be overloaded by argument types. Arguments are used by name or as `$1`. `IMMUTABLE`/`STABLE`/`VOLATILE` and `STRICT` work as in PostgreSQL (writing in non-`VOLATILE` functions fails with `0A000`). `SELECT` statements that call writing functions (directly, through wrappers, or through views) are detected automatically and run with a writer (or fail with `25006` in read-only transactions). New views `information_schema.routines` and `information_schema.parameters`.
 - **PL/pgSQL functions:** `LANGUAGE plpgsql` with variables (`%TYPE`, `%ROWTYPE`, `record`, `CONSTANT`, `NOT NULL`), `IF`, `CASE`, `LOOP`, `WHILE`,
   `FOR` over numbers, queries and DML (`RETURNING`), `FOREACH`, `EXIT`/`CONTINUE`, `SELECT INTO [STRICT]`, `PERFORM`, `FOUND`, `GET DIAGNOSTICS ... ROW_COUNT`, `RAISE`, `ASSERT`, `RETURN`, data-modifying statements (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, modifying CTEs, `RETURNING ... INTO [STRICT]`), and sequences (`nextval`/`setval` in `VOLATILE` functions). Syntax is checked by `CREATE FUNCTION`; tables and columns
-  when the function runs, as in PostgreSQL. Not there yet (`0A000`): `EXCEPTION`, `EXECUTE` and cursors. `RAISE NOTICE` and `WARNING` run, but the message is not delivered to the client.
+  when the function runs, as in PostgreSQL. `RAISE NOTICE` and `WARNING` run, but the message is not delivered to the client.
+- **Error handling, dynamic SQL and cursors in PL/pgSQL:** `EXCEPTION WHEN` blocks (by condition name, `SQLSTATE` or `OTHERS`) that undo the changes of the failed block, `SQLSTATE` and `SQLERRM`,
+  `GET STACKED DIAGNOSTICS`, `RAISE` without arguments; `EXECUTE ... [INTO [STRICT]] [USING]`, also in `FOR` loops; cursors with `OPEN`, `FETCH`, `MOVE`, `CLOSE`, arguments and `SCROLL`; and schema changes
+  (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `REFRESH`, `REINDEX`) directly in the body. Changing a table that the running statement is using fails with `55006`.
+- **`DO` blocks and procedures:** `DO $$ ... $$`, `CREATE [OR REPLACE] PROCEDURE`, `DROP PROCEDURE` and `CALL`. Outside an explicit transaction, a procedure or `DO` block may use `COMMIT` and `ROLLBACK` (`2D000` otherwise).
+  From JDBC, use `prepareStatement("CALL p(?, ?)")`; the `{call ...}` escape is not supported yet.
 - **Triggers:** `CREATE [OR REPLACE] FUNCTION ... RETURNS trigger`, `CREATE [OR REPLACE] TRIGGER ... BEFORE|AFTER INSERT|UPDATE [OF cols]|DELETE [OR ...] ON table [FOR [EACH] ROW|STATEMENT] [WHEN (...)] EXECUTE FUNCTION|PROCEDURE func(args...)` (omitted `FOR` defaults to `FOR EACH STATEMENT`), `DROP TRIGGER [IF EXISTS] name ON table [CASCADE | RESTRICT]` and `ALTER TRIGGER ... RENAME TO`. Supports `NEW`, `OLD`, `TG_*` (including 0-based `TG_ARGV`), modifying `NEW` before constraints/indexes/returning, `RETURN NULL` to skip a row, alphabetical firing order, row-by-row visibility across the same statement (including `INSERT ... ON CONFLICT`, `UPDATE`, `UPDATE ... FROM`, `DELETE`, `DELETE` without `WHERE`, `DELETE ... USING`, `MERGE`, updatable views with `CHECK OPTION`, and modifying CTEs), foreign-key cascades (`ON DELETE`/`ON UPDATE CASCADE`, `SET NULL`, `SET DEFAULT`) firing child row triggers (never child statement triggers; `RETURN NULL` in a child `BEFORE` trigger re-checks the FK and fails with `23503`), a trigger recursion depth limit of 32 (`54001`), and `information_schema.triggers` / `triggered_update_columns`. Unsupported trigger forms (`INSTEAD OF`, `CONSTRAINT TRIGGER`, `TRUNCATE`, `REFERENCING`) fail with `0A000` at `CREATE` time.
 - `RETURNS void` for SQL and PL/pgSQL functions.
 - **Dollar-quoted strings:** `$$...$$` and `$tag$...$tag$`, also in Flyway scripts (a semicolon inside them does not end the statement).
@@ -32,7 +37,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 ### Changed
 
 - **File format 24** (stores functions and triggers). Older files open without conversion, but a file changed by 0.9.0 cannot be opened by 0.8.0 or earlier.
-- Flyway `clean` also drops functions.
+- Flyway `clean` also drops functions and procedures.
 
 ### Fixed
 

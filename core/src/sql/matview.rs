@@ -11,6 +11,7 @@ use super::ast::Name;
 use super::catalog::{self, Table, View};
 use super::codec::encode_row;
 use super::exec::{Env, replace_rows, set_detail};
+use super::routine::InUse;
 use super::expr::Session;
 use super::plan;
 use super::run::Query;
@@ -81,6 +82,9 @@ fn load(w: &mut WriteView, name: &Name) -> Result<Table> {
 /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] ... [WITH [NO] DATA]`. Przy jednym pisarzu `CONCURRENTLY` niczego nie
 /// przyspiesza (czytelnicy i tak widzą stan sprzed odświeżenia do commitu), ale jak w PostgreSQL sprawdza swoje warunki.
 pub fn refresh(w: &mut WriteView, env: Env, name: &Name, concurrently: bool, data: bool) -> Result<()> {
+    env.check_unused(w, &name.text, "REFRESH MATERIALIZED VIEW")?;
+    let in_use = InUse::table(&name.text, env.in_use);
+    let env = Env { in_use: Some(&in_use), ..env };
     let mut t = load(w, name)?;
     let populated = t.materialized == Some(true);
     if concurrently && !populated {
@@ -92,6 +96,7 @@ pub fn refresh(w: &mut WriteView, env: Env, name: &Name, concurrently: bool, dat
     let v = catalog::load_view(&mut *w, &t.name)?.filter(|v| v.materialized);
     let v = v.ok_or_else(|| Error::Corruption(format!("materialized view \"{}\" has no query", t.name)))?;
     let rows = if data { rows(w, env, &v, env.private)? } else { Vec::new() };
+    t = load(w, name)?; // funkcja wołana w zapytaniu mogła usunąć widok razem z tabelą, którą czyta
     if concurrently {
         concurrent_rules(&t, &rows)?;
     }

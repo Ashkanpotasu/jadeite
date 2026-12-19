@@ -9,7 +9,7 @@ use super::catalog::{self, CatalogCollations, Table, Trigger};
 use super::exec::Env;
 use super::expr::{Binder, Bound, Lookup, ScopeTable, eval_bool};
 use super::plpgsql::{Shape, TriggerMeta};
-use super::routine::{Function, Host};
+use super::routine::{Function, Host, InUse};
 use super::types::Value;
 use super::zone;
 use crate::error::{Result, sql_err, sql_err_at};
@@ -190,7 +190,7 @@ fn load_target_table(w: &mut WriteView, name: &Name) -> Result<Table> {
 }
 
 pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<()> {
-    env.check_unused(&c.table.text, "CREATE TRIGGER")?;
+    env.check_unused(w, &c.table.text, "CREATE TRIGGER")?;
     rowlock::table(&c.table.text)?;
     let mut t = load_target_table(w, &c.table)?;
     let existing = t.triggers.iter().position(|tr| tr.name == c.name.text);
@@ -232,7 +232,7 @@ pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<
 }
 
 pub fn drop_trigger(w: &mut WriteView, env: Env, name: &Name, table: &Name, if_exists: bool) -> Result<()> {
-    env.check_unused(&table.text, "DROP TRIGGER")?;
+    env.check_unused(w, &table.text, "DROP TRIGGER")?;
     rowlock::table(&table.text)?;
     let Some(mut t) = catalog::load(&mut *w, &table.text)? else {
         if if_exists {
@@ -262,7 +262,7 @@ pub fn drop_trigger(w: &mut WriteView, env: Env, name: &Name, table: &Name, if_e
 }
 
 pub fn alter_trigger_rename(w: &mut WriteView, env: Env, name: &Name, table: &Name, new_name: &Name) -> Result<()> {
-    env.check_unused(&table.text, "ALTER TRIGGER")?;
+    env.check_unused(w, &table.text, "ALTER TRIGGER")?;
     rowlock::table(&table.text)?;
     let mut t = load_target_table(w, table)?;
     let Some(i) = t.triggers.iter().position(|tr| tr.name == name.text) else {
@@ -334,7 +334,8 @@ impl BeforeRunner {
         mut new: Option<Vec<Value>>,
     ) -> Result<Option<Vec<Value>>> {
         let now = *env.now.get_or_init(super::now);
-        let host = Host::new(env.shared, env.private, Some(now), env.deferred);
+        let in_use = InUse::table(&t.name, env.in_use);
+        let host = Host { in_use: Some(&in_use), ..env.host(Some(now)) };
         let mut buf = Vec::new();
         for entry in &self.entries {
             if let Some((expr, allow_old, allow_new)) = &entry.when {
@@ -382,7 +383,8 @@ pub fn fire_statement(
         return Ok(());
     }
     let now = *env.now.get_or_init(super::now);
-    let host = Host::new(env.shared, env.private, Some(now), env.deferred);
+    let in_use = InUse::table(&t.name, env.in_use);
+    let host = Host { in_use: Some(&in_use), ..env.host(Some(now)) };
     let shape = Arc::new(t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect());
     for tr in &matching {
         if let Some((expr, _)) = &tr.when {
@@ -420,7 +422,8 @@ pub fn fire_after_row(w: &mut WriteView, env: Env, item: &AfterRow) -> Result<()
         return Ok(());
     }
     let now = *env.now.get_or_init(super::now);
-    let host = Host::new(env.shared, env.private, Some(now), env.deferred);
+    let in_use = InUse::table(&t.name, env.in_use);
+    let host = Host { in_use: Some(&in_use), ..env.host(Some(now)) };
     let shape = Arc::new(t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect());
     let mut buf = Vec::new();
     for tr in &matching {

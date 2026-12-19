@@ -6,15 +6,15 @@
 
 use super::super::ast::ReturnType;
 use super::super::plpgsql::conditions;
-use super::super::plpgsql::{Block, Code, Kind, Level, Loop, LoopKind, Place, Raise, RaiseOption, Scope, Snippet, Stmt, Target, Var, lookup};
+use super::super::plpgsql::{
+    Block, CallStmt, Code, Condition, CursorDecl, Dir, ExecuteStmt, FetchCursor, Handler, Kind, Level, Loop, LoopKind, MoveCursor, OpenCursor, Place,
+    Raise, RaiseOption, Scope, Snippet, StackedItem, Stmt, Target, Var, lookup,
+};
 use super::super::routine::{Conflict, Vars, check_depth, check_query};
 use super::*;
 
 /// Ile bloków, pętli i `IF`-ów może być jeden w drugim. Chroni stos przy parsowaniu i usuwaniu drzewa.
 const MAX_BLOCKS: usize = 50;
-
-/// Instrukcje, które PostgreSQL zna, a my jeszcze nie.
-const LATER: &[&str] = &["execute", "open", "fetch", "move", "close", "commit", "rollback", "call", "do"];
 
 /// Od tych słów zaczyna się zapytanie w `FOR ... IN`.
 const QUERY_START: [&str; 4] = ["select", "with", "values", "table"];
@@ -44,7 +44,7 @@ struct Pl<'a> {
 }
 
 pub fn parse(body: &str, args: &Vars, return_type: ReturnType) -> Result<Code> {
-    let void = return_type == ReturnType::Void;
+    let void = matches!(return_type, ReturnType::Void | ReturnType::Procedure);
     let mut vars = Vec::new();
     let mut names = Vec::new();
     let mut add = |name: &str, kind| {
@@ -278,13 +278,49 @@ impl Pl<'_> {
         let declared = self.declarations()?;
         self.p.expect_kw("begin")?;
         let body = self.body(&["end", "exception"])?;
-        if self.p.is_kw("exception") {
-            return Err(self.p.unsupported("an EXCEPTION block"));
+        let mut handlers = Vec::new();
+        if self.p.eat_kw("exception") {
+            while self.p.eat_kw("when") {
+                let mut conds = Vec::new();
+                loop {
+                    let cond = if self.p.eat_kw("others") {
+                        Condition::Others
+                    } else if self.p.eat_kw("sqlstate") {
+                        let Tok::String(code) = self.p.peek().clone() else { return Err(self.p.unexpected()) };
+                        if !conditions::is_code(&code) {
+                            return Err(syntax("invalid SQLSTATE code", self.p.pos()));
+                        }
+                        self.p.advance();
+                        Condition::Code(conditions::intern(&code))
+                    } else {
+                        let name = self.p.name()?;
+                        let code = conditions::code_of(&name.text)
+                            .ok_or_else(|| sql_err_at("42704", format!("unrecognized exception condition \"{}\"", name.text), name.pos))?;
+                        Condition::Code(code)
+                    };
+                    conds.push(cond);
+                    if !self.p.eat_kw("or") {
+                        break;
+                    }
+                }
+                self.p.expect_kw("then")?;
+                let exc_outer = self.enter(None);
+                let sqlstate_var = self.add("sqlstate", Kind::Is(DataType::Text));
+                self.vars[sqlstate_var].constant = true;
+                let sqlerrm_var = self.add("sqlerrm", Kind::Is(DataType::Text));
+                self.vars[sqlerrm_var].constant = true;
+                let hbody = self.body(&["when", "end"])?;
+                self.level = exc_outer;
+                handlers.push(Handler { conditions: conds, body: hbody, sqlstate_var, sqlerrm_var });
+            }
+            if handlers.is_empty() {
+                return Err(self.p.unexpected());
+            }
         }
         self.p.expect_kw("end")?;
         self.end_label()?;
         self.level = outer;
-        Ok(Block { id, declared, body })
+        Ok(Block { id, declared, body, handlers })
     }
 
     #[inline(never)]
@@ -315,8 +351,46 @@ impl Pl<'_> {
             self.p.expect_op(";")?;
             return Ok(None);
         }
-        if ["cursor", "scroll", "refcursor"].iter().any(|w| self.p.is_kw(w)) || (self.p.is_kw("no") && self.p.is_kw_at(1, "scroll")) {
-            return Err(self.p.unsupported("a cursor"));
+        if self.p.is_kw("refcursor") {
+            self.p.advance();
+            self.p.expect_op(";")?;
+            let var = self.add(&name.text, Kind::RefCursor);
+            return Ok(Some((var, None)));
+        }
+        let scroll = if self.p.eat_kw("scroll") {
+            Some(true)
+        } else if self.p.eat_kws(&["no", "scroll"]) {
+            Some(false)
+        } else {
+            None
+        };
+        if self.p.eat_kw("cursor") {
+            let outer = self.enter(None);
+            let mut param_vars = Vec::new();
+            if self.p.eat_op("(")
+                && !self.p.eat_op(")")
+            {
+                loop {
+                    let pname = self.p.name()?;
+                    let pkind = self.kind()?;
+                    param_vars.push(self.add(&pname.text, pkind));
+                    if !self.p.eat_op(",") {
+                        break;
+                    }
+                }
+                self.p.expect_op(")")?;
+            }
+            if !self.p.eat_kw("for") {
+                self.p.expect_kw("is")?;
+            }
+            let query = self.query(&[";"])?;
+            self.level = outer;
+            self.p.expect_op(";")?;
+            let var = self.add(&name.text, Kind::Cursor(Box::new(CursorDecl { scroll, param_vars, query })));
+            return Ok(Some((var, None)));
+        }
+        if scroll.is_some() {
+            return Err(self.p.unexpected());
         }
         let constant = self.p.eat_kw("constant");
         let kind = self.kind()?;
@@ -388,8 +462,12 @@ impl Pl<'_> {
             self.p.expect_kw("type")?;
             match names.as_slice() {
                 [name] => match self.find(None, &name.text) {
-                    Some(v) if !self.vars[v.var].kind.is_record() => self.vars[v.var].kind.clone(),
-                    _ => return Err(syntax(format!("variable \"{}\" does not exist", name.text), pos)),
+                    Some(v) => match &self.vars[v.var].kind {
+                        Kind::Is(t) => Kind::Is(*t),
+                        Kind::Column(t, c) => Kind::Column(t.clone(), c.clone()),
+                        _ => return Err(syntax(format!("variable \"{}\" does not exist", name.text), pos)),
+                    },
+                    None => return Err(syntax(format!("variable \"{}\" does not exist", name.text), pos)),
                 },
                 [table, column] => Kind::Column(table.clone(), column.clone()),
                 _ => return Err(self.p.unexpected()),
@@ -462,9 +540,6 @@ impl Pl<'_> {
         if word == "with" && self.with_is_dml() {
             return self.dml();
         }
-        if LATER.contains(&word.as_str()) {
-            return Err(self.p.unsupported(&format!("{} in a function", word.to_uppercase())));
-        }
         match word.as_str() {
             "exit" | "continue" => self.jump(word == "continue"),
             "return" => self.returns(),
@@ -484,8 +559,35 @@ impl Pl<'_> {
                 Ok(Stmt::Null)
             }
             "get" => self.diagnostics(),
+            "execute" => self.execute_stmt(),
+            "open" => self.open_stmt(),
+            "fetch" => self.fetch_stmt(),
+            "move" => self.move_stmt(),
+            "close" => self.close_stmt(),
+            "call" => self.call_stmt(),
+            "do" => self.do_stmt(),
+            "commit" | "rollback" => {
+                let is_commit = word == "commit";
+                self.p.advance();
+                if !self.p.eat_kw("work") {
+                    self.p.eat_kw("transaction");
+                }
+                if self.p.eat_kw("and") {
+                    self.p.eat_kw("no");
+                    self.p.expect_kw("chain")?;
+                }
+                self.has_writes = true;
+                Ok(if is_commit { Stmt::Commit } else { Stmt::Rollback })
+            }
             w if QUERY_START.contains(&w) => self.select(),
-            "create" | "alter" | "drop" | "truncate" | "refresh" | "set" | "reset" | "lock" | "copy" | "analyze" | "comment" | "grant" | "revoke" => {
+            "create" | "alter" | "drop" | "truncate" | "refresh" | "reindex" => {
+                // zmiana schematu: zmiennych nie widzi (jak w PostgreSQL), składnię sprawdzamy od razu
+                let text = self.text_until(&[";"])?.to_string();
+                super::parse(&text)?;
+                self.has_writes = true;
+                Ok(Stmt::Command(text))
+            }
+            "set" | "reset" | "lock" | "copy" | "analyze" | "comment" | "grant" | "revoke" => {
                 Err(self.p.unsupported(&format!("{} in a function", word.to_uppercase())))
             }
             _ => Err(self.p.unexpected()),
@@ -632,8 +734,21 @@ impl Pl<'_> {
         }
         let single = self.p.i == start + 1;
         self.p.advance();
-        if self.p.is_kw("execute") {
-            return Err(self.p.unsupported("EXECUTE in a FOR loop"));
+        if self.p.eat_kw("execute") {
+            let query = self.expr(&["loop", "using"])?;
+            let using = if self.p.eat_kw("using") { self.using_list(&["loop"])? } else { Vec::new() };
+            self.has_writes = true;
+            let end_query = self.p.i;
+            self.p.i = start;
+            let target = match self.find(None, &name.text) {
+                None if single => {
+                    return Err(sql_err_at("42804", "loop variable of loop over rows must be a record variable or list of scalar variables", pos));
+                }
+                _ => self.target()?,
+            };
+            self.p.i = end_query;
+            self.enter(label);
+            return Ok(LoopKind::Execute { target, query, using });
         }
         let reverse = self.p.eat_kw("reverse");
         if self.is_range() {
@@ -652,7 +767,25 @@ impl Pl<'_> {
             return Err(syntax("cannot specify REVERSE in query FOR loop", pos));
         }
         if !DATA_CHANGES.iter().any(|w| self.p.is_kw(w)) && !QUERY_START.iter().any(|w| self.p.is_kw(w)) && !self.p.is_op("(") {
-            return Err(self.p.unsupported("a FOR loop over a cursor"));
+            let cpos = self.p.pos();
+            let cname = self.p.name()?;
+            let cplace = self.find(None, &cname.text).ok_or_else(|| syntax(format!("cursor \"{}\" does not exist", cname.text), cpos))?;
+            let expected = match &self.vars[cplace.var].kind {
+                Kind::Cursor(decl) => decl.param_vars.len(),
+                _ => return Err(sql_err_at("42804", format!("\"{}\" is not a bound cursor", cname.text), cpos)),
+            };
+            let args = self.cursor_args(expected, cpos)?;
+            let end_cursor = self.p.i;
+            self.p.i = start;
+            let target = match self.find(None, &name.text) {
+                None if single => {
+                    return Err(sql_err_at("42804", "loop variable of loop over rows must be a record variable or list of scalar variables", pos));
+                }
+                _ => self.target()?,
+            };
+            self.p.i = end_cursor;
+            self.enter(label);
+            return Ok(LoopKind::Cursor { target, cursor: cplace.var, args });
         }
         let query = self.p.i;
         self.p.i = start;
@@ -733,6 +866,13 @@ impl Pl<'_> {
                 _ => Err(sql_err_at("42804", "RETURN in a trigger function must return a record variable or NULL", pos)),
             };
         }
+        if self.return_type == ReturnType::Procedure {
+            return if self.p.is_op(";") {
+                Ok(Stmt::Return(None))
+            } else {
+                Err(sql_err_at("42804", "RETURN cannot have a parameter in a procedure", self.p.pos()))
+            };
+        }
         match (self.void, self.p.is_op(";")) {
             (true, true) => Ok(Stmt::Return(None)),
             (true, false) => Err(sql_err_at("42804", "RETURN cannot have a parameter in function returning void", self.p.pos())),
@@ -752,7 +892,7 @@ impl Pl<'_> {
             }
         }
         if self.p.is_op(";") {
-            return Err(sql_err_at("0A000", "RAISE without parameters is not supported yet", pos));
+            return Ok(Stmt::Reraise);
         }
         if let Tok::String(format) = self.p.peek().clone() {
             self.p.advance();
@@ -811,12 +951,33 @@ impl Pl<'_> {
         Ok(Stmt::Raise(Box::new(r)))
     }
 
-    /// `GET DIAGNOSTICS n = ROW_COUNT`
+    /// `GET [CURRENT | STACKED] DIAGNOSTICS n = ...`
     #[inline(never)]
     fn diagnostics(&mut self) -> Result<Stmt> {
         self.p.advance();
-        if self.p.is_kw("stacked") {
-            return Err(self.p.unsupported("GET STACKED DIAGNOSTICS"));
+        if self.p.eat_kw("stacked") {
+            self.p.expect_kw("diagnostics")?;
+            let mut items = Vec::new();
+            loop {
+                let place = self.place()?;
+                if !self.assignment() {
+                    return Err(self.p.unexpected());
+                }
+                let ipos = self.p.pos();
+                let Tok::Word(name) = self.p.peek().clone() else { return Err(self.p.unexpected()) };
+                let item = match name.as_str() {
+                    "returned_sqlstate" => StackedItem::ReturnedSqlstate,
+                    "message_text" => StackedItem::MessageText,
+                    "pg_exception_detail" => StackedItem::PgExceptionDetail,
+                    "pg_exception_hint" => StackedItem::PgExceptionHint,
+                    _ => return Err(sql_err_at("0A000", format!("GET STACKED DIAGNOSTICS item \"{name}\" is not supported yet"), ipos)),
+                };
+                self.p.advance();
+                items.push((place, item));
+                if !self.p.eat_op(",") {
+                    return Ok(Stmt::StackedDiagnostics(items));
+                }
+            }
         }
         self.p.eat_kw("current");
         self.p.expect_kw("diagnostics")?;
@@ -969,5 +1130,199 @@ impl Pl<'_> {
         let tail = if self.p.is_op(";") { "" } else { self.text_until(&[";"])? };
         let sql = format!("{head} {tail}");
         Ok(Stmt::Dml { query: self.snippet(&sql)?, into: Some((target, strict)) })
+    }
+
+    fn using_list(&mut self, stops: &[&str]) -> Result<Vec<Snippet>> {
+        let mut all_stops = Vec::with_capacity(stops.len() + 1);
+        all_stops.push(",");
+        all_stops.extend_from_slice(stops);
+        let mut out = Vec::new();
+        loop {
+            out.push(self.expr(&all_stops)?);
+            if !self.p.eat_op(",") {
+                return Ok(out);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn execute_stmt(&mut self) -> Result<Stmt> {
+        self.p.advance();
+        let query = self.expr(&[";", "into", "using"])?;
+        let mut into = None;
+        let mut using = Vec::new();
+        loop {
+            if self.p.eat_kw("into") {
+                if into.is_some() {
+                    return Err(syntax("duplicate INTO clause in EXECUTE", self.p.pos()));
+                }
+                let strict = self.p.eat_kw("strict");
+                into = Some((self.target()?, strict));
+            } else if self.p.eat_kw("using") {
+                if !using.is_empty() {
+                    return Err(syntax("duplicate USING clause in EXECUTE", self.p.pos()));
+                }
+                using = self.using_list(&[";", "into"])?;
+            } else {
+                break;
+            }
+        }
+        self.has_writes = true;
+        Ok(Stmt::Execute(Box::new(ExecuteStmt { query, into, using })))
+    }
+
+    fn cursor_var(&mut self) -> Result<usize> {
+        let pos = self.p.pos();
+        let place = self.place()?;
+        if place.field.is_some() || !self.vars[place.var].kind.is_cursor() {
+            return Err(sql_err_at("42804", "cursor variable must be of type refcursor", pos));
+        }
+        Ok(place.var)
+    }
+
+    fn cursor_args(&mut self, expected: usize, pos: usize) -> Result<Vec<Snippet>> {
+        let mut args = Vec::new();
+        if self.p.eat_op("(")
+            && !self.p.eat_op(")")
+        {
+            loop {
+                args.push(self.expr(&[",", ")"])?);
+                if !self.p.eat_op(",") {
+                    break;
+                }
+            }
+            self.p.expect_op(")")?;
+        }
+        if args.len() != expected {
+            return Err(sql_err_at("42601", format!("cursor expects {expected} arguments, got {}", args.len()), pos));
+        }
+        Ok(args)
+    }
+
+    #[inline(never)]
+    fn open_stmt(&mut self) -> Result<Stmt> {
+        self.p.advance();
+        let pos = self.p.pos();
+        let var = self.cursor_var()?;
+        if let Kind::Cursor(decl) = &self.vars[var].kind {
+            let expected = decl.param_vars.len();
+            let args = self.cursor_args(expected, pos)?;
+            return Ok(Stmt::Open(Box::new(OpenCursor::Bound { var, args })));
+        }
+        let scroll = if self.p.eat_kw("scroll") {
+            Some(true)
+        } else if self.p.eat_kws(&["no", "scroll"]) {
+            Some(false)
+        } else {
+            None
+        };
+        self.p.expect_kw("for")?;
+        if self.p.eat_kw("execute") {
+            let query = self.expr(&[";", "using"])?;
+            let using = if self.p.eat_kw("using") { self.using_list(&[";"])? } else { Vec::new() };
+            self.has_writes = true;
+            Ok(Stmt::Open(Box::new(OpenCursor::Dynamic { var, scroll, query, using })))
+        } else {
+            let query = self.query(&[";"])?;
+            Ok(Stmt::Open(Box::new(OpenCursor::Query { var, scroll, query })))
+        }
+    }
+
+    fn cursor_dir(&mut self) -> Result<Dir> {
+        if self.p.eat_kw("next") {
+            Ok(Dir::Next)
+        } else if self.p.eat_kw("prior") {
+            Ok(Dir::Prior)
+        } else if self.p.eat_kw("first") {
+            Ok(Dir::First)
+        } else if self.p.eat_kw("last") {
+            Ok(Dir::Last)
+        } else if self.p.eat_kw("absolute") {
+            Ok(Dir::Absolute(self.expr(&["from", "in"])?))
+        } else if self.p.eat_kw("relative") {
+            Ok(Dir::Relative(self.expr(&["from", "in"])?))
+        } else if self.p.eat_kw("forward") {
+            if self.p.eat_kw("all") {
+                Ok(Dir::ForwardAll)
+            } else if self.p.is_kw("from") || self.p.is_kw("in") {
+                Ok(Dir::Forward(None))
+            } else {
+                Ok(Dir::Forward(Some(self.expr(&["from", "in"])?)))
+            }
+        } else if self.p.eat_kw("backward") {
+            if self.p.eat_kw("all") {
+                Ok(Dir::BackwardAll)
+            } else if self.p.is_kw("from") || self.p.is_kw("in") {
+                Ok(Dir::Backward(None))
+            } else {
+                Ok(Dir::Backward(Some(self.expr(&["from", "in"])?)))
+            }
+        } else {
+            Ok(Dir::Next)
+        }
+    }
+
+    #[inline(never)]
+    fn fetch_stmt(&mut self) -> Result<Stmt> {
+        self.p.advance();
+        let pos = self.p.pos();
+        let dir = self.cursor_dir()?;
+        if matches!(dir, Dir::Forward(Some(_)) | Dir::ForwardAll | Dir::Backward(Some(_)) | Dir::BackwardAll) {
+            return Err(sql_err_at("0A000", "FETCH statement cannot return multiple rows", pos));
+        }
+        if !self.p.eat_kw("from") {
+            self.p.eat_kw("in");
+        }
+        let var = self.cursor_var()?;
+        self.p.expect_kw("into")?;
+        let target = self.target()?;
+        Ok(Stmt::Fetch(Box::new(FetchCursor { var, dir, target })))
+    }
+
+    #[inline(never)]
+    fn move_stmt(&mut self) -> Result<Stmt> {
+        self.p.advance();
+        let dir = self.cursor_dir()?;
+        if !self.p.eat_kw("from") {
+            self.p.eat_kw("in");
+        }
+        let var = self.cursor_var()?;
+        Ok(Stmt::Move(Box::new(MoveCursor { var, dir })))
+    }
+
+    #[inline(never)]
+    fn close_stmt(&mut self) -> Result<Stmt> {
+        self.p.advance();
+        let var = self.cursor_var()?;
+        Ok(Stmt::Close(var))
+    }
+
+    #[inline(never)]
+    fn call_stmt(&mut self) -> Result<Stmt> {
+        self.p.advance();
+        let name = self.p.table_name()?;
+        self.p.expect_op("(")?;
+        let mut args = Vec::new();
+        if !self.p.eat_op(")") {
+            loop {
+                args.push(self.expr(&[",", ")"])?);
+                if !self.p.eat_op(",") {
+                    break;
+                }
+            }
+            self.p.expect_op(")")?;
+        }
+        self.has_writes = true;
+        if !self.calls.iter().any(|c| c == &name.text) {
+            self.calls.push(name.text.clone());
+        }
+        Ok(Stmt::Call(Box::new(CallStmt { name, args })))
+    }
+
+    #[inline(never)]
+    fn do_stmt(&mut self) -> Result<Stmt> {
+        let Statement::Do { body, .. } = self.p.do_block()? else { unreachable!("parsed as DO") };
+        self.has_writes = true;
+        Ok(Stmt::Do(body))
     }
 }

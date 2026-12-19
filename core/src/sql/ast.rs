@@ -255,8 +255,12 @@ pub enum Statement {
     /// `VACUUM [(opcje)] [tabela ...]`.
     Vacuum(Vacuum),
     CreateFunction(Box<CreateFunction>),
-    /// `DROP FUNCTION [IF EXISTS] nazwa [(typy)], ... [CASCADE | RESTRICT]`.
-    DropFunction { list: Vec<FunctionRef>, if_exists: bool, cascade: bool },
+    /// `DROP FUNCTION|PROCEDURE|ROUTINE [IF EXISTS] nazwa [(typy)], ... [CASCADE | RESTRICT]`.
+    DropFunction { list: Vec<FunctionRef>, if_exists: bool, cascade: bool, kind: RoutineKind },
+    /// `DO [LANGUAGE lang] 'treść' [LANGUAGE lang]`.
+    Do { language: Language, body: String },
+    /// `CALL [schemat.]nazwa([arg, ...])`.
+    Call { name: Name, args: Vec<Expr> },
     CreateTrigger(Box<CreateTrigger>),
     /// `DROP TRIGGER [IF EXISTS] nazwa ON tabela [CASCADE | RESTRICT]`.
     DropTrigger { name: Name, table: Name, if_exists: bool, cascade: bool },
@@ -764,10 +768,18 @@ pub enum LockWait {
 
 /// Typ wyniku funkcji w `CREATE FUNCTION`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutineKind {
+    Function,
+    Procedure,
+    Any,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReturnType {
     Value(DataType),
     Void,
     Trigger,
+    Procedure,
 }
 
 /// `CREATE [OR REPLACE] FUNCTION` (0.9.0).

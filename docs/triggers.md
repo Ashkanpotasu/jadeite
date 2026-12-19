@@ -92,7 +92,7 @@ w kolejności nazw. Kaskady kluczy obcych też je uruchamiają. Wszystko jak w P
    jest w kroku 21i.
 3. ✅ **21e** Wyzwalacze `BEFORE ... FOR EACH ROW`, w tym przykład z początku.
 4. ✅ **21f** Zmiany danych w funkcjach (`SELECT`, który pisze), wyzwalacze `AFTER` i `STATEMENT`, kaskady, limit głębokości.
-5. **21g** Bloki `EXCEPTION`, `EXECUTE`, kursory, `DO`, procedury i `CALL` (także z `COMMIT`).
+5. ✅ **21g** Bloki `EXCEPTION`, `EXECUTE`, kursory, `DO`, procedury i `CALL` (także z `COMMIT`).
 6. **21h** Funkcje zwracające wiele wierszy (`SETOF`, `TABLE`), `OUT`, `DEFAULT`, `VARIADIC`, argumenty z nazwą, funkcje w `CHECK`, `DEFAULT` i indeksach, `INSTEAD OF`, wyzwalacze
    odkładane, `TRUNCATE`, tabele przejściowe.
 7. **21i** Test losowy wszystkich dróg zapisu, sonda zgodności z prawdziwym PostgreSQL w CI, metadane JDBC, pomiar wydajności, komunikaty `RAISE NOTICE`/`WARNING` jako `SQLWarning` i miejsce błędu w funkcji.

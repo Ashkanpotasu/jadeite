@@ -235,16 +235,17 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         // `specific_name` w PostgreSQL to nazwa z numerem wewnętrznym; u nas nazwa z typami, gotowa do `DROP FUNCTION`
         "routines" => {
             for f in catalog::load_all_functions(p)? {
-                let (data_type, udt_schema, udt_name) = match f.return_type {
-                    ReturnType::Void => ("void", "pg_catalog", "void"),
-                    ReturnType::Trigger => ("trigger", "pg_catalog", "trigger"),
+                let (routine_type, data_type, udt_schema, udt_name) = match f.return_type {
+                    ReturnType::Void => ("FUNCTION", text("void"), text("pg_catalog"), text("void")),
+                    ReturnType::Trigger => ("FUNCTION", text("trigger"), text("pg_catalog"), text("trigger")),
+                    ReturnType::Procedure => ("PROCEDURE", Value::Null, Value::Null, Value::Null),
                     ReturnType::Value(ty) => {
                         let (dt, us) = type_names(ty);
-                        (dt, us, ty.udt_name())
+                        ("FUNCTION", text(dt), text(us), text(ty.udt_name()))
                     }
                 };
                 let language = if f.language == Language::Sql { "SQL" } else { "PLPGSQL" };
-                rows.push([&full(&f.signature())[..], &full(f.name()), &[text("FUNCTION"), text(data_type)], &[text(CATALOG), text(udt_schema), text(udt_name)], &[
+                rows.push([&full(&f.signature())[..], &full(f.name()), &[text(routine_type), data_type], &[text(CATALOG), udt_schema, udt_name], &[
                     text(if f.language == Language::Sql { "SQL" } else { "EXTERNAL" }),
                     text(&f.body),
                     text(language),

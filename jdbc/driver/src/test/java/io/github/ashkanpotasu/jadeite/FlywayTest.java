@@ -1,6 +1,7 @@
 package io.github.ashkanpotasu.jadeite;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -72,6 +73,12 @@ class FlywayTest {
                     RETURN found_rows;
                 END;
                 $$;
+                CREATE PROCEDURE add_parent(p_name text) LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO parent (name) VALUES (p_name);
+                    COMMIT;
+                END;
+                $$;
                 """);
         String url = "jdbc:jadeite:" + dir.resolve("f.jdt");
 
@@ -101,6 +108,13 @@ class FlywayTest {
 
         assertEquals(2, count(url, "SELECT count(*) FROM labels WHERE l IN (';x', ';y')"));
         assertEquals(1, count(url, "SELECT parents('x')"));
+        try (Connection c = DriverManager.getConnection(url); Statement s = c.createStatement()) {
+            s.execute("CALL add_parent('z')");
+            c.setAutoCommit(false);
+            assertEquals("2D000", assertThrows(SQLException.class, () -> s.execute("CALL add_parent('w')")).getSQLState());
+            c.rollback();
+        }
+        assertEquals(3, count(url, "SELECT count(*) FROM parent"));
 
         // clean usuwa widoki, tabele (dziecko przed rodzicem) i sekwencje, potem wszystko od nowa
         flyway(url, migrations).clean();

@@ -124,7 +124,7 @@ impl<'db> Session<'db> {
                 e => e,
             })?;
             let guard = rowlock::enter(locks, owner, true, true);
-            let result = self.db.sql.run(&mut view, &p, sql, params, None, &self.handle.current(), None);
+            let result = self.db.sql.run(&mut view, &p, sql, params, None, &self.handle.current(), None, false);
             let result = result.and_then(|(_, rows)| rows.ok_or_else(sql::no_rows)?.into_ready::<'static>());
             let (blocker, whole) = (rowlock::take_retry(), rowlock::take_whole());
             drop(guard);

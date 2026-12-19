@@ -190,6 +190,8 @@ mod tests {
             "INSERT INTO q SELECT g, g, g FROM generate_series(1, 200) g",
             "CREATE FUNCTION total(n int) RETURNS bigint LANGUAGE sql AS 'SELECT sum(c.id) FROM c JOIN t ON t.id = c.t WHERE c.id < n'",
             "CREATE FUNCTION next_total(n int) RETURNS bigint LANGUAGE plpgsql AS 'DECLARE r record; s bigint := 0; BEGIN FOR r IN SELECT id FROM c WHERE id < n LOOP s := s + r.id; END LOOP; RETURN s; END'",
+            "CREATE PROCEDURE churn(n int) LANGUAGE plpgsql AS 'DECLARE i int; BEGIN FOR i IN 1..4 LOOP BEGIN UPDATE c SET id = id + n * 10 WHERE id % 50 = i; \
+                 INSERT INTO t (id) VALUES (n + i), (n + i / 3); EXCEPTION WHEN unique_violation THEN INSERT INTO t (id) VALUES (n + 10 + i); END; END LOOP; END'",
             "CREATE MATERIALIZED VIEW m AS SELECT a AS id, count(*) AS n FROM t JOIN c ON c.t = t.id GROUP BY a",
         ] {
             db.execute(sql, &[]).unwrap();
@@ -204,6 +206,8 @@ mod tests {
             "UPDATE t SET a = a + 100000 + total(id) WHERE id % 40 = 3 AND total(id) > 10",
             "UPDATE t SET a = a + 1000000 + next_total(id) WHERE id % 40 = 4",
             "DELETE FROM t WHERE id % 5 = 0",
+            "CALL churn(30000)",
+            "DO 'BEGIN CALL churn(40000); EXECUTE ''CREATE TABLE made (id INT PRIMARY KEY)''; INSERT INTO made SELECT id FROM c; DROP TABLE made; UPDATE t SET s = ''do'' WHERE id > 40000; END'",
             "UPDATE q SET pos = 201 - pos, up = up % 100 + 1",
             "ALTER TABLE q ADD UNIQUE (id, up) INITIALLY DEFERRED",
             "UPDATE v SET e = e + '[1,1,1]'::vector WHERE id % 4 = 0",
@@ -255,6 +259,36 @@ mod tests {
             db.check_integrity().unwrap();
         }
         assert!(stops > 100, "{stops}");
+    }
+
+    /// Przerwanie procedury z `COMMIT`: zostają dokładnie te części, które zatwierdziła, a blok EXCEPTION nie połyka przerwania.
+    #[test]
+    fn stopped_procedures_keep_whole_committed_parts() {
+        let db = Db::memory_with(crate::Options { cache_pages: 16, ..Default::default() }).unwrap();
+        for sql in [
+            "CREATE TABLE t (id INT PRIMARY KEY, part INT, s TEXT)",
+            "CREATE INDEX ON t (part)",
+            "CREATE PROCEDURE fill() LANGUAGE plpgsql AS 'BEGIN FOR p IN 1..5 LOOP BEGIN INSERT INTO t SELECT p * 100 + g, p, repeat(''x'', 300) FROM generate_series(1, 20) g; \
+             EXCEPTION WHEN OTHERS THEN NULL; END; COMMIT; END LOOP; END'",
+        ] {
+            db.execute(sql, &[]).unwrap();
+        }
+        let (mut n, mut partial) = (1, 0);
+        loop {
+            let r = stopped(n, || db.execute("CALL fill()", &[]));
+            let parts = db.query("SELECT part, count(*) FROM t GROUP BY part", &[]).unwrap().map(|r| r.unwrap()[1].as_i64().unwrap()).collect::<Vec<_>>();
+            assert!(parts.iter().all(|c| *c == 20), "stop at {n}: {parts:?}");
+            db.check_integrity().unwrap_or_else(|e| panic!("stop at {n}: {e}"));
+            if !is_cancel(&r) {
+                r.unwrap();
+                assert_eq!(parts.len(), 5);
+                break;
+            }
+            partial += usize::from(!parts.is_empty() && parts.len() < 5);
+            db.execute("DELETE FROM t", &[]).unwrap();
+            n += 1 + n / 12;
+        }
+        assert!(partial > 5, "{partial}");
     }
 
     /// Długie zapytania bez odczytu stron też dają się przerwać, a limit czasu działa bez pomocy z zewnątrz.

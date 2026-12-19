@@ -98,6 +98,20 @@ impl<'a> Cx<'a> {
         self.estimates = Estimates::default();
     }
 
+    /// Tabele, które czyta następne zapytanie ([`Host::reading`]).
+    pub fn set_reading(&mut self, tables: Option<Arc<[String]>>) {
+        if let Some(h) = &mut self.host {
+            h.reading = tables;
+        }
+    }
+
+    /// Nowa chwila `now()` po `COMMIT` w procedurze.
+    pub fn set_now(&mut self, now: i64) {
+        if let Some(h) = &mut self.host {
+            h.now = now.into();
+        }
+    }
+
     pub fn swap(&mut self, s: &mut LoopState<'a>) {
         std::mem::swap(&mut self.params, &mut s.params);
         std::mem::swap(self.working.get_mut(), &mut s.working);

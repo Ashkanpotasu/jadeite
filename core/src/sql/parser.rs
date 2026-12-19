@@ -57,7 +57,7 @@ const FUTURE_TYPES: &[&str] = &[
 
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
 const FUTURE_STATEMENTS: &[&str] = &[
-    "analyze", "begin", "call", "comment", "commit", "copy", "do", "end", "grant", "lock",
+    "analyze", "begin", "comment", "commit", "copy", "end", "grant", "lock",
     "release", "revoke", "rollback", "savepoint", "start", "table",
     "vacuum",
 ];
@@ -175,7 +175,7 @@ pub fn parse_many(sql: &str) -> Result<Vec<Parsed>> {
     Ok(out)
 }
 
-/// Zbiera nazwy wywoływanych funkcji i czytanych relacji z instrukcji (wykrywa `SELECT`, który zapisuje).
+/// Zbiera nazwy wywoływanych funkcji oraz czytanych i zmienianych relacji: wykrywa `SELECT`, który zapisuje, i tabele w użyciu.
 pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec<String>) {
     fn push_unique(list: &mut Vec<String>, name: &str) {
         if !list.iter().any(|x| x == name) {
@@ -332,6 +332,7 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
             collect_calls(body, calls, tables);
         }
         Statement::Insert(i) => {
+            push_unique(tables, &i.table.name.text);
             for row in &i.rows {
                 for e in row.iter().flatten() {
                     walk_expr(e, calls, tables);
@@ -355,6 +356,7 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
             walk_items(&i.returning, calls, tables);
         }
         Statement::Update(u) => {
+            push_unique(tables, &u.table.name.text);
             for (_, _, e) in &u.set {
                 if let Some(x) = e {
                     walk_expr(x, calls, tables);
@@ -368,7 +370,8 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
             }
             walk_items(&u.returning, calls, tables);
         }
-        Statement::Delete { using, filter, returning, .. } => {
+        Statement::Delete { table, using, filter, returning } => {
+            push_unique(tables, &table.name.text);
             if let Some(f) = using {
                 walk_from(f, calls, tables);
             }
@@ -378,6 +381,7 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
             walk_items(returning, calls, tables);
         }
         Statement::Merge(m) => {
+            push_unique(tables, &m.table.name.text);
             walk_from(&m.source, calls, tables);
             walk_expr(&m.on, calls, tables);
             for cl in &m.clauses {
@@ -401,6 +405,10 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
                 }
             }
             walk_items(&m.returning, calls, tables);
+        }
+        Statement::Call { name, args } => {
+            push_unique(calls, &name.text);
+            args.iter().for_each(|a| walk_expr(a, calls, tables));
         }
         _ => {}
     }
@@ -1007,7 +1015,10 @@ impl<'a> Parser<'a> {
             "reindex" => self.reindex(),
             "vacuum" => self.vacuum(),
             "backup" => self.backup(),
-            "create" if self.is_kw_at(1, "function") || (self.is_kw_at(1, "or") && self.is_kw_at(3, "function")) => self.create_function(),
+            "create" if self.is_kw_at(1, "function") || (self.is_kw_at(1, "or") && self.is_kw_at(3, "function")) => self.create_function(false),
+            "create" if self.is_kw_at(1, "procedure") || (self.is_kw_at(1, "or") && self.is_kw_at(3, "procedure")) => self.create_function(true),
+            "do" => self.do_block(),
+            "call" => self.call_stmt(),
             "create"
                 if self.is_kw_at(1, "trigger")
                     || (self.is_kw_at(1, "constraint") && self.is_kw_at(2, "trigger"))
@@ -1019,7 +1030,12 @@ impl<'a> Parser<'a> {
             }
             "drop" if self.is_kw_at(1, "trigger") => self.drop_trigger(),
             "alter" if self.is_kw_at(1, "trigger") => self.alter_trigger(),
-            "drop" if self.is_kw_at(1, "function") => {
+            "drop" if self.is_kw_at(1, "function") || self.is_kw_at(1, "procedure") || self.is_kw_at(1, "routine") => {
+                let kind = match self.peek_at(1) {
+                    Tok::Word(w) if w == "procedure" => RoutineKind::Procedure,
+                    Tok::Word(w) if w == "routine" => RoutineKind::Any,
+                    _ => RoutineKind::Function,
+                };
                 self.i += 2;
                 let if_exists = self.eat_kws(&["if", "exists"]);
                 let list = self.comma_list(|p| {
@@ -1028,7 +1044,7 @@ impl<'a> Parser<'a> {
                     Ok(FunctionRef { name, args })
                 })?;
                 let cascade = self.cascade();
-                Ok(Statement::DropFunction { list, if_exists, cascade })
+                Ok(Statement::DropFunction { list, if_exists, cascade, kind })
             }
             "create"
                 if self.is_kw_at(1, "view")
@@ -1759,28 +1775,40 @@ impl<'a> Parser<'a> {
         Ok(Statement::CreateView { name, or_replace, columns, query: Box::new(query), text, check })
     }
 
-    /// `CREATE [OR REPLACE] FUNCTION nazwa(argumenty) RETURNS typ ...`; części za typem stoją w dowolnej kolejności.
-    fn create_function(&mut self) -> Result<Statement> {
+    /// `CREATE [OR REPLACE] FUNCTION|PROCEDURE nazwa(argumenty) [RETURNS typ] ...`; części za typem stoją w dowolnej kolejności.
+    fn create_function(&mut self, is_proc: bool) -> Result<Statement> {
         self.advance();
         let or_replace = self.eat_kws(&["or", "replace"]);
-        self.expect_kw("function")?;
+        if is_proc {
+            self.expect_kw("procedure")?;
+        } else {
+            self.expect_kw("function")?;
+        }
         let name = self.table_name()?;
         let args = self.function_args()?;
-        if !self.eat_kw("returns") {
-            return Err(sql_err_at("42P13", "function result type must be specified", name.pos));
-        }
-        self.reject(&["setof", "table", "record"])?;
-        let returns = if self.eat_kw("void") {
-            ReturnType::Void
-        } else if self.eat_kw("trigger") {
-            ReturnType::Trigger
+        let returns = if is_proc {
+            if self.is_kw("returns") {
+                return Err(sql_err_at("42601", "procedures cannot have a return type", self.pos()));
+            }
+            ReturnType::Procedure
         } else {
-            ReturnType::Value(self.type_name()?)
+            if !self.eat_kw("returns") {
+                return Err(sql_err_at("42P13", "function result type must be specified", name.pos));
+            }
+            self.reject(&["setof", "table", "record"])?;
+            if self.eat_kw("void") {
+                ReturnType::Void
+            } else if self.eat_kw("trigger") {
+                ReturnType::Trigger
+            } else {
+                ReturnType::Value(self.type_name()?)
+            }
         };
         let (mut language, mut body, mut volatility, mut strict) = (None, None, None, None);
         loop {
             let pos = self.pos();
             let twice = || sql_err_at("42601", "conflicting or redundant options", pos);
+            let proc_attr = || sql_err_at("42601", "invalid attribute in procedure definition", pos);
             let Tok::Word(word) = self.peek().clone() else { break };
             match word.as_str() {
                 "language" => {
@@ -1804,6 +1832,9 @@ impl<'a> Parser<'a> {
                     }
                 }
                 "immutable" | "stable" | "volatile" => {
+                    if is_proc {
+                        return Err(proc_attr());
+                    }
                     self.advance();
                     let value = match word.as_str() {
                         "immutable" => Volatility::Immutable,
@@ -1815,6 +1846,9 @@ impl<'a> Parser<'a> {
                     }
                 }
                 "strict" | "called" => {
+                    if is_proc {
+                        return Err(proc_attr());
+                    }
                     self.advance();
                     if word == "called" {
                         ["on", "null", "input"].iter().try_for_each(|k| self.expect_kw(k))?;
@@ -1824,6 +1858,9 @@ impl<'a> Parser<'a> {
                     }
                 }
                 "returns" => {
+                    if is_proc {
+                        return Err(proc_attr());
+                    }
                     self.advance();
                     ["null", "on", "null", "input"].iter().try_for_each(|k| self.expect_kw(k))?;
                     if strict.replace(true).is_some() {
@@ -1868,8 +1905,64 @@ impl<'a> Parser<'a> {
             other => return Err(sql_err_at("42704", format!("language \"{other}\" does not exist"), language.pos)),
         };
         let body = body.ok_or_else(|| sql_err("42P13", "no function body specified"))?;
-        let (volatility, strict) = (volatility.unwrap_or(Volatility::Volatile), strict.unwrap_or(false));
+        let (volatility, strict) = if is_proc {
+            (Volatility::Volatile, false)
+        } else {
+            (volatility.unwrap_or(Volatility::Volatile), strict.unwrap_or(false))
+        };
         Ok(Statement::CreateFunction(Box::new(CreateFunction { name, or_replace, args, returns, language, volatility, strict, body })))
+    }
+
+    /// `DO [LANGUAGE lang] 'treść' [LANGUAGE lang]`.
+    fn do_block(&mut self) -> Result<Statement> {
+        self.advance();
+        let (mut language, mut body) = (None::<Name>, None::<String>);
+        loop {
+            let pos = self.pos();
+            if self.eat_kw("language") {
+                let value = if let Tok::String(s) = self.peek().clone() {
+                    self.advance();
+                    Name { text: s.to_ascii_lowercase(), pos }
+                } else {
+                    self.name()?
+                };
+                if language.replace(value).is_some() {
+                    return Err(sql_err_at("42601", "conflicting or redundant options", pos));
+                }
+            } else if let Tok::String(s) = self.peek().clone() {
+                self.advance();
+                if body.replace(s).is_some() {
+                    return Err(sql_err_at("42601", "conflicting or redundant options", pos));
+                }
+            } else {
+                break;
+            }
+        }
+        let body = body.ok_or_else(|| sql_err("42601", "no inline code specified"))?;
+        let language = match language {
+            None => Language::PlPgSql,
+            Some(l) => match l.text.as_str() {
+                "plpgsql" => Language::PlPgSql,
+                "sql" => return Err(sql_err_at("0A000", "DO LANGUAGE sql is not supported yet", l.pos)),
+                other => return Err(sql_err_at("42704", format!("language \"{other}\" does not exist"), l.pos)),
+            },
+        };
+        Ok(Statement::Do { language, body })
+    }
+
+    /// `CALL [public.]nazwa([arg, ...])`.
+    fn call_stmt(&mut self) -> Result<Statement> {
+        self.advance();
+        let name = self.table_name()?;
+        self.expect_op("(")?;
+        let args = if self.eat_op(")") {
+            Vec::new()
+        } else {
+            let list = self.comma_list(|p| p.expr())?;
+            self.expect_op(")")?;
+            list
+        };
+        Ok(Statement::Call { name, args })
     }
 
     /// `CREATE [OR REPLACE] TRIGGER nazwa BEFORE|AFTER zdarzenia ON tabela [FOR [EACH] ROW|STATEMENT] [WHEN (...)] EXECUTE FUNCTION|PROCEDURE f([args])`.

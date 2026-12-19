@@ -148,6 +148,20 @@ fn statement<P: PageRead>(p: &mut P, env: Env, stmt: &Statement) -> Result<Vec<C
             with_list(p, env, &scope, list)?;
             statement(p, env, body)
         }
+        Statement::Call { name, args } => {
+            let session = Session::new(p, &env.shared.objects, env.private, true);
+            let b = env.binder(&session);
+            let list = session.functions(&name.text)?;
+            let mut bound = Vec::with_capacity(args.len());
+            for a in args {
+                bound.push(b.bind(a)?);
+            }
+            let proc_fn = routine::choose_procedure(&name.text, &list, &bound)?;
+            for (a, to) in bound.into_iter().zip(proc_fn.vars.list.iter().map(|v| v.1)) {
+                crate::sql::expr::coerce(a, to)?;
+            }
+            Ok(Vec::new())
+        }
         _ => Ok(Vec::new()), // pozostałe instrukcje nie mają wyrażeń, w których parametr dostałby typ
     }
 }

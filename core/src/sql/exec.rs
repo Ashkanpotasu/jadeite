@@ -20,7 +20,7 @@ use super::matview;
 use super::expr::{Binder, Bound, Lookup, Merged, ScopeTable, Session, Subqueries, Ty, assign, eval, eval_bool, typed};
 use super::foreign::{self, Deferred, Effects};
 use super::parser::{Parsed, PlanKey, SharedChange, SharedPlan};
-use super::routine::{self, Host};
+use super::routine::{self, Host, InUse};
 use super::plan::{self, Context, bind_items, bind_items_with_derivations};
 use super::run::{Cx, Query, column_set, mark, project};
 use super::sets::Ctes;
@@ -170,6 +170,10 @@ pub(crate) struct Env<'a> {
     pub deferred: Option<&'a Mutex<Deferred>>,
     /// Zmienne/argumenty funkcji (dla DML w treści funkcji SQL i PL/pgSQL).
     pub vars: Option<&'a (dyn routine::Names + 'a)>,
+    /// Czy dozwolone jest `COMMIT`/`ROLLBACK` (tylko w najwyższym `CALL`/`DO` poza jawną transakcją).
+    pub tx_control: bool,
+    /// Instrukcje i wyzwalacze, w których trakcie działa ta instrukcja: ich tabel nie wolno przebudować.
+    pub in_use: Option<&'a InUse<'a>>,
 }
 
 /// Zmiany danych z jednej listy WITH. Każda czyta stan sprzed instrukcji, więc musi wiedzieć, których wierszy
@@ -209,9 +213,26 @@ impl<'a> Env<'a> {
         }
     }
 
-    /// Czy tabelę wolno zmienić, czyli nie czekają na nią odłożone sprawdzenia?
-    pub(super) fn check_unused(&self, table: &str, command: &str) -> Result<()> {
+    /// Czy tabelę wolno zmienić: nie używa jej trwająca instrukcja i nie czekają na nią odłożone sprawdzenia?
+    pub(super) fn check_unused(&self, w: &mut WriteView, table: &str, command: &str) -> Result<()> {
+        self.check_idle(w, table, command)?;
         self.deferred.map_or(Ok(()), |d| crate::cache::lock(d).check_unused(table, command))
+    }
+
+    /// Czy tabeli nie używa instrukcja, w której trakcie działamy? Bez tego `EXECUTE 'DROP INDEX ...'` w wyzwalaczu zwolniłoby
+    /// strony, do których zaraz trafi wiersz. Samo to wystarcza zmianom indeksów: odłożonym sprawdzeniom nie przeszkadzają.
+    pub(super) fn check_idle(&self, w: &mut WriteView, table: &str, command: &str) -> Result<()> {
+        if let Some(u) = self.in_use
+            && u.contains(w, table)?
+        {
+            return Err(sql_err("55006", format!("cannot {command} \"{table}\" because it is being used by active queries in this session")));
+        }
+        Ok(())
+    }
+
+    /// To, czego potrzebują wywoływane stąd funkcje i wyzwalacze.
+    pub(super) fn host(&self, now: Option<i64>) -> Host<'a> {
+        Host { in_use: self.in_use, ..Host::new(self.shared, self.private, now, self.deferred) }
     }
 
     /// Kontekst wykonania z tym, czego potrzebują funkcje użytkownika; wartości parametrów są już w planie.
@@ -229,7 +250,7 @@ impl<'a> Env<'a> {
     {
         Cx::with_params(source, params)
             .with_settings(self.settings)
-            .with_host(Host::new(self.shared, self.private, self.now.get().copied(), self.deferred))
+            .with_host(self.host(self.now.get().copied()))
     }
 
     /// Kontekst wykonania z czytaniem ze snapshotu `read` (albo z `w`), a gdy `read` jest snapshotem – z pisarzem `w`,
@@ -429,8 +450,8 @@ fn from_side<'s>(env: Env, session: &Session, from: &'s From, target: &str) -> R
 }
 
 /// Wiersze źródeł FROM – ze stanu sprzed instrukcji (przed jakimkolwiek zapisem).
-fn materialize(r: &mut dyn PageRead, env: Env, from: &FromSide<'_>) -> Result<Vec<Vec<Value>>> {
-    let run = env.cx(Source::Borrowed(r));
+fn materialize(w: &mut WriteView, read: &mut Option<&mut dyn PageRead>, env: Env, from: &FromSide<'_>) -> Result<Vec<Vec<Value>>> {
+    let run = env.cx_rw(read, w);
     let mut q = Query::new(from.plan.clone());
     let mut rows = Vec::new();
     while let Some(row) = q.next(&run)? {
@@ -460,6 +481,17 @@ fn has_volatile_user(e: &Bound) -> bool {
 /// W WITH taki snapshot już jest (`read`).
 fn late_snapshot<'a>(w: &WriteView<'a>, read: &Option<&mut dyn PageRead>, late: bool) -> Result<Option<ReadSnapshot<'a>>> {
     if late && read.is_none() { w.read_snapshot().map(Some) } else { Ok(None) }
+}
+
+/// Czy któreś z wyrażeń (albo zapytanie źródłowe, `sources`) może wywołać funkcję, która zmienia dane? Wtedy trzeba czytać ze
+/// snapshotu: taka funkcja zmieniałaby drzewo, po którym właśnie chodzimy.
+fn calls_writer<'e>(w: &mut WriteView, env: Env, exprs: impl Iterator<Item = &'e Bound>, sources: bool) -> Result<bool> {
+    let (mut direct, mut nested) = (false, sources);
+    for e in exprs {
+        direct |= has_volatile_user(e);
+        nested |= e.has_subquery();
+    }
+    Ok(direct || nested && !env.shared.objects.writing_objects(w, env.private)?.0.is_empty())
 }
 
 /// Źródło odczytu z [`late_snapshot`]: własny snapshot instrukcji albo ten, który dostała.
@@ -667,6 +699,13 @@ fn data_change(w: &mut WriteView, env: Env, stmt: &Statement, read: &mut Option<
     }
 }
 
+/// Czy instrukcja czyta jakąś tabelę lub widok, choćby w podzapytaniu?
+fn reads_tables(stmt: &Statement) -> bool {
+    let mut tables = Vec::new();
+    super::parser::collect_calls(stmt, &mut Vec::new(), &mut tables);
+    !tables.is_empty()
+}
+
 /// Wykonuje zapytanie albo zmianę danych z wnętrza funkcji SQL / PL/pgSQL (z `env.vars`).
 pub(super) fn execute_in_fn(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome> {
     match &p.stmt {
@@ -674,12 +713,14 @@ pub(super) fn execute_in_fn(w: &mut WriteView, env: Env, p: &Parsed) -> Result<O
             data_change(w, env, &p.stmt, &mut None)
         }
         Statement::With { list, body } => with_changes(w, env, list, Some(body)),
+        Statement::Call { name, args } => exec_call(w, env, name, args),
+        Statement::Do { language, body } => exec_do(w, env, *language, body),
         Statement::Select(s) => {
             if s.with.iter().any(|c| c.dml.is_some()) {
                 return with_changes(w, env, s, None);
             }
             if env.shared.stmt_calls_writer(w, env.private, &p.stmt)? {
-                let mut snap = if s.from.is_some() { Some(w.read_snapshot()?) } else { None };
+                let mut snap = if reads_tables(&p.stmt) { Some(w.read_snapshot()?) } else { None };
                 let (plan, columns, sequences) = {
                     let src: &mut dyn PageRead = match &mut snap {
                         Some(sn) => sn,
@@ -718,11 +759,11 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::Empty => {}
         Statement::CreateTable(c) => ddl::create_table(w, env, c)?,
         Statement::DropTable { names, if_exists, cascade } => {
-            names.iter().try_for_each(|n| env.check_unused(&n.text, "DROP TABLE").and_then(|()| rowlock::table(&n.text)))?;
+            names.iter().try_for_each(|n| env.check_unused(w, &n.text, "DROP TABLE").and_then(|()| rowlock::table(&n.text)))?;
             ddl::drop_tables(w, names, *if_exists, *cascade)?;
         }
         Statement::AlterTable { name, if_exists, actions } => {
-            env.check_unused(&name.text, "ALTER TABLE")?;
+            env.check_unused(w, &name.text, "ALTER TABLE")?;
             rowlock::table(&name.text)?;
             ddl::alter_table(w, env, name, *if_exists, actions)?;
         }
@@ -733,7 +774,7 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
             matview::create(w, env, name, *if_not_exists, columns, text, *data)?;
         }
         Statement::RefreshMatView { name, concurrently, data } => matview::refresh(w, env, name, *concurrently, *data)?,
-        Statement::DropView { names, if_exists, cascade, materialized } => view::drop_views(w, names, *if_exists, *cascade, *materialized)?,
+        Statement::DropView { names, if_exists, cascade, materialized } => view::drop_views(w, env, names, *if_exists, *cascade, *materialized)?,
         Statement::AlterView { name, if_exists, action, materialized } => {
             let rename = match action {
                 Alter::RenameTable(new) => (None, new),
@@ -755,18 +796,20 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         }
         Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, options, include, opclasses, collations, with, predicate } => {
             let def = ddl::IndexDef { unique: *unique, method: *method, parts, options, include, opclasses, collations, with, predicate: predicate.as_ref() };
-            ddl::create_index(w, name.as_ref(), *if_not_exists, table, def)?;
+            ddl::create_index(w, env, name.as_ref(), *if_not_exists, table, def)?;
         }
         Statement::RenameIndex { name, if_exists, new } => ddl::rename_index(w, env, name, *if_exists, new)?,
-        Statement::DropIndex { names, if_exists } => names.iter().try_for_each(|n| ddl::drop_index(w, n, *if_exists))?,
+        Statement::DropIndex { names, if_exists } => names.iter().try_for_each(|n| ddl::drop_index(w, env, n, *if_exists))?,
         Statement::CreateCollation { name, if_not_exists, from, options } => {
             ddl::create_collation(w, name, *if_not_exists, from.as_ref(), options)?;
         }
         Statement::DropCollation { names, if_exists, cascade } => ddl::drop_collation(w, env, names, *if_exists, *cascade)?,
-        Statement::Reindex(what) => ddl::reindex(w, what)?,
+        Statement::Reindex(what) => ddl::reindex(w, env, what)?,
         Statement::Vacuum(what) => ddl::vacuum(w, what)?,
         Statement::CreateFunction(c) => routine::create(w, env, c)?,
-        Statement::DropFunction { list, if_exists, cascade } => routine::drop_functions(w, env, list, *if_exists, *cascade)?,
+        Statement::DropFunction { list, if_exists, cascade, kind } => routine::drop_functions(w, env, list, *if_exists, *cascade, *kind)?,
+        Statement::Do { language, body } => return exec_do(w, env, *language, body),
+        Statement::Call { name, args } => return exec_call(w, env, name, args),
         Statement::CreateTrigger(c) => trigger::create_trigger(w, env, c)?,
         Statement::DropTrigger { name, table, if_exists, .. } => trigger::drop_trigger(w, env, name, table, *if_exists)?,
         Statement::AlterTriggerRename { name, table, new_name } => trigger::alter_trigger_rename(w, env, name, table, new_name)?,
@@ -789,7 +832,7 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
                 return with_changes(w, env, s, None);
             }
             let (rows, used) = if env.shared.stmt_calls_writer(w, env.private, &p.stmt)? {
-                let mut snap = if s.from.is_some() { Some(w.read_snapshot()?) } else { None };
+                let mut snap = if reads_tables(&p.stmt) { Some(w.read_snapshot()?) } else { None };
                 let (plan, columns, sequences, points) = {
                     let src: &mut dyn PageRead = match &mut snap {
                         Some(sn) => sn,
@@ -824,6 +867,58 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
             }
             return Ok(Outcome { count: 0, rows: Some(rows), derivs: Vec::new() });
         }
+    }
+    Ok(Outcome { count: 0, rows: None, derivs: Vec::new() })
+}
+
+fn exec_call(w: &mut WriteView, env: Env, name: &Name, args: &[Expr]) -> Result<Outcome> {
+    let (proc_fn, evaled_args, used) = {
+        let session = Session::new(w, &env.shared.objects, env.private, true);
+        let b = env.binder(&session);
+        let list = session.functions(&name.text)?;
+        let mut bound = Vec::with_capacity(args.len());
+        for a in args {
+            bound.push(b.bind(a)?);
+        }
+        let proc_fn = routine::choose_procedure(&name.text, &list, &bound)?;
+        let coerced: Vec<Bound> = bound
+            .into_iter()
+            .zip(proc_fn.vars.list.iter().map(|v| v.1))
+            .map(|(a, to)| {
+                let (e, ty, _) = super::expr::coerce(a, to)?;
+                Ok(if ty == Ty::Is(to) { e } else { Bound::Cast { expr: Box::new(e), to, explicit: false } })
+            })
+            .collect::<Result<_>>()?;
+        (proc_fn, coerced, session.into_used())
+    };
+    let values = if evaled_args.is_empty() {
+        Vec::new()
+    } else {
+        let cx = env.cx(Source::Borrowed(w));
+        evaled_args.iter().map(|e| Ok(eval(e, &[], Some(&cx))?.into_owned())).collect::<Result<Vec<_>>>()?
+    };
+    used.iter().try_for_each(|s| catalog::save_sequence(w, s))?;
+    let local_deferred = (env.deferred.is_none()).then(|| Mutex::new(Deferred::default()));
+    let deferred = env.deferred.or(local_deferred.as_ref());
+    let host = Host { deferred, tx_control: env.tx_control, ..env.host(env.now.get().copied()) };
+    host.call_procedure(w, env.settings, &proc_fn, values)?;
+    if let Some(d) = &local_deferred {
+        foreign::check_deferred(w, env, d, true)?;
+    }
+    Ok(Outcome { count: 0, rows: None, derivs: Vec::new() })
+}
+
+fn exec_do(w: &mut WriteView, env: Env, language: Language, body: &str) -> Result<Outcome> {
+    if language != Language::PlPgSql {
+        return Err(sql_err("0A000", "DO LANGUAGE sql is not supported yet"));
+    }
+    let code = super::parser::plpgsql::parse(body, &routine::inline_block(), ReturnType::Procedure)?;
+    let local_deferred = (env.deferred.is_none()).then(|| Mutex::new(Deferred::default()));
+    let deferred = env.deferred.or(local_deferred.as_ref());
+    let host = Host { deferred, tx_control: env.tx_control, ..env.host(env.now.get().copied()) };
+    host.call_do(w, env.settings, &code)?;
+    if let Some(d) = &local_deferred {
+        foreign::check_deferred(w, env, d, true)?;
     }
     Ok(Outcome { count: 0, rows: None, derivs: Vec::new() })
 }
@@ -1411,9 +1506,8 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     let mut returning = Returning::new(&b, &target, visible(&ins.table), &ins.returning)?;
     let used = session.into_used();
     let checks = bind_checks(w, &t, env)?;
-    let rows_volatile = rows.iter().flatten().any(has_volatile_user);
-    let query_may_write = query.is_some() && !env.shared.objects.writing_objects(w, env.private)?.0.is_empty();
-    let mut own = late_snapshot(w, read, target.has_subquery() || conflict.as_ref().is_some_and(BoundConflict::has_subquery) || rows_volatile || query_may_write)?;
+    let rows_volatile = calls_writer(w, env, rows.iter().flatten(), query.is_some())?;
+    let mut own = late_snapshot(w, read, target.has_subquery() || conflict.as_ref().is_some_and(BoundConflict::has_subquery) || rows_volatile)?;
     let read = &mut read_from(&mut own, read);
 
     // Podzapytania czytają stan sprzed instrukcji, więc liczymy je, zanim cokolwiek zapiszemy.
@@ -1952,14 +2046,14 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
     }
     let after_row = trigger::has_after_row(&t, Event::Update, &columns);
     let after_stmt = trigger::has_statement(&t, TriggerTiming::After, Event::Update, &columns);
+    let eval_volatile = calls_writer(w, env, values.iter().chain(&filter).chain(&rest), from.is_some())?;
+    let mut own_eval = late_snapshot(w, read, eval_volatile)?;
     let side_rows = match &from {
-        Some(f) => materialize(read_src(read, w), env, f)?,
+        Some(f) => materialize(w, &mut read_from(&mut own_eval, read), env, f)?,
         None => Vec::new(),
     };
     let before_upd = BeforeRunner::prepare(w, env, &t, Event::Update, &columns)?;
     if let Some(bu) = before_upd {
-        let eval_volatile = values.iter().chain(&filter).chain(&rest).any(has_volatile_user);
-        let mut own_eval = late_snapshot(w, read, eval_volatile)?;
         let mut candidates = Vec::new();
         {
             let read_eval = &mut read_from(&mut own_eval, read);
@@ -2073,8 +2167,6 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
     let mut rows = Vec::new();
     // Wszystkie pasujące wiersze naraz – dopiero potem zmieniamy drzewo. Inaczej UPDATE mógłby
     // trafić na wiersz, który sam przed chwilą przesunął, i zmienić go drugi raz.
-    let eval_volatile = values.iter().chain(&filter).chain(&rest).any(has_volatile_user);
-    let mut own_eval = late_snapshot(w, read, eval_volatile)?;
     {
         let read_eval = &mut read_from(&mut own_eval, read);
         let cx = env.cx_rw(read_eval, w);
@@ -2212,13 +2304,13 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
     let after_stmt = trigger::has_statement(&t, TriggerTiming::After, Event::Delete, &[]);
     let before_del = BeforeRunner::prepare(w, env, &t, Event::Delete, &[])?;
     if let Some(bd) = before_del {
-        let eval_volatile = filter.as_ref().is_some_and(has_volatile_user) || rest.as_ref().is_some_and(has_volatile_user);
+        let eval_volatile = calls_writer(w, env, filter.iter().chain(&rest), from.is_some())?;
         let mut own_eval = late_snapshot(w, read, eval_volatile)?;
         let candidates: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)> = {
             let read_eval = &mut read_from(&mut own_eval, read);
             match &from {
                 Some(f) => {
-                    let side_rows = materialize(read_src(read_eval, w), env, f)?;
+                    let side_rows = materialize(w, read_eval, env, f)?;
                     let cx = env.cx_rw(read_eval, w);
                     let mut kept = Vec::new();
                     for (key, row) in cx.matching(&t, filter.as_ref(), &|_| true, usize::MAX)? {
@@ -2304,13 +2396,13 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
         }
         return returning.finish(w, env, &used, count);
     }
-    let eval_volatile = filter.as_ref().is_some_and(has_volatile_user) || rest.as_ref().is_some_and(has_volatile_user);
+    let eval_volatile = calls_writer(w, env, filter.iter().chain(&rest), from.is_some())?;
     let mut own_eval = late_snapshot(w, read, eval_volatile)?;
     let rows = {
         let read_eval = &mut read_from(&mut own_eval, read);
         match &from {
             Some(f) => {
-                let side_rows = materialize(read_src(read_eval, w), env, f)?;
+                let side_rows = materialize(w, read_eval, env, f)?;
                 let cx = env.cx_rw(read_eval, w);
                 let mut kept = Vec::new();
                 for (key, row) in cx.matching(&t, filter.as_ref(), &|_| true, usize::MAX)? {
@@ -2643,12 +2735,12 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
     let (view_base, view_rest) = target.filters(None);
     let used = session.into_used();
     let checks = bind_checks(w, &t, env)?;
-    let late = on.has_subquery() || target.has_subquery() || clauses.iter().any(BoundMergeClause::has_subquery);
+    let late = on.has_subquery() || target.has_subquery() || clauses.iter().any(BoundMergeClause::has_subquery) || calls_writer(w, env, std::iter::empty(), true)?;
     let mut own = late_snapshot(w, read, late)?;
     let read = &mut read_from(&mut own, read);
 
     // 1. Materializacja źródła i początkowego stanu celu (sprzed zapisów MERGE)
-    let source_rows = materialize(read_src(read, w), env, &from)?;
+    let source_rows = materialize(w, read, env, &from)?;
     let (target_rows, target_exts) = {
         let cx = env.cx_rw(read, w);
         let mut rows = Vec::new();

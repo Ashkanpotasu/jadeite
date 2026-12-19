@@ -370,6 +370,11 @@ pub(crate) fn take_retry() -> Option<u64> {
     Some(RETRY.replace(0)).filter(|&o| o != 0)
 }
 
+/// Czy instrukcja czeka na ponowienie ([`take_retry`])? Jej błędu nie wolno obsłużyć w bloku `EXCEPTION`.
+pub(crate) fn retry_pending() -> bool {
+    RETRY.get() != 0
+}
+
 /// Czy instrukcja potrzebuje blokady całej bazy?
 pub(crate) fn take_whole() -> bool {
     WHOLE.replace(false)

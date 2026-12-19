@@ -9,7 +9,7 @@
 use std::cell::{Cell, OnceCell};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::ast::{CreateFunction, FunctionRef, Language, Name, ReturnType, Select, Statement, Volatility};
+use super::ast::{CreateFunction, FunctionRef, Language, Name, ReturnType, RoutineKind, Select, Statement, Volatility};
 use super::catalog;
 use super::ddl::CASCADE_HINT;
 use super::exec::{self, Env, set_detail};
@@ -229,7 +229,7 @@ impl Function {
         };
         let returns = match return_type {
             ReturnType::Value(t) => t,
-            ReturnType::Void | ReturnType::Trigger => DataType::Text,
+            ReturnType::Void | ReturnType::Trigger | ReturnType::Procedure => DataType::Text,
         };
         Ok(Function { vars, return_type, returns, volatility, strict, language, body, direct_writes, calls, code })
     }
@@ -242,11 +242,15 @@ impl Function {
         self.return_type == ReturnType::Trigger
     }
 
+    pub fn is_procedure(&self) -> bool {
+        self.return_type == ReturnType::Procedure
+    }
+
     pub fn name(&self) -> &str {
         &self.vars.owner
     }
 
-    fn types(&self) -> impl Iterator<Item = DataType> + '_ {
+    pub fn types(&self) -> impl Iterator<Item = DataType> + '_ {
         self.vars.list.iter().map(|v| v.1)
     }
 
@@ -290,11 +294,13 @@ fn returns_rows(stmt: &Statement) -> bool {
 
 fn parse_sql_body(body: &str, returns: ReturnType, volatility: Volatility, args: usize) -> Result<(Code, bool, Vec<String>)> {
     let mut stmts = parser::parse_many(body)?;
-    if stmts.is_empty() {
+    let is_proc = returns == ReturnType::Procedure;
+    if stmts.is_empty() && !is_proc {
         let shown = match returns {
             ReturnType::Value(t) => t.base_name(),
             ReturnType::Void => "void",
             ReturnType::Trigger => "trigger",
+            ReturnType::Procedure => "procedure",
         };
         let mut e = sql_err("42P13", format!("return type mismatch in function declared to return {shown}"));
         set_detail(&mut e, "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.".into());
@@ -311,6 +317,9 @@ fn parse_sql_body(body: &str, returns: ReturnType, volatility: Volatility, args:
             | Statement::Delete { .. }
             | Statement::Merge(_)
             | Statement::With { .. } => {}
+            Statement::Call { .. } | Statement::Do { .. } if is_proc => {
+                direct_writes = true;
+            }
             _ => return Err(sql_err("0A000", "this statement is not supported in a SQL function")),
         }
         check_query(p, args)?;
@@ -322,7 +331,7 @@ fn parse_sql_body(body: &str, returns: ReturnType, volatility: Volatility, args:
         }
         parser::collect_calls(&p.stmt, &mut calls, &mut tables);
     }
-    if stmts.len() == 1 && !direct_writes {
+    if !is_proc && stmts.len() == 1 && !direct_writes {
         Ok((Code::Sql(Box::new(stmts.pop().expect("len == 1"))), false, calls))
     } else {
         Ok((Code::SqlMany(stmts), direct_writes, calls))
@@ -422,6 +431,36 @@ fn is_preferred(t: DataType) -> bool {
 /// Wariant pasujący do argumentów, wybierany jak w PostgreSQL: zgodne typy, potem najwięcej dokładnych trafień, potem typy
 /// preferowane; literał bez typu pasuje do wszystkiego, a przy remisie woli tekst.
 pub fn choose(name: &str, list: &[Arc<Function>], args: &[Typed]) -> Result<Arc<Function>> {
+    let funcs: Vec<Arc<Function>> = list.iter().filter(|f| !f.is_procedure()).cloned().collect();
+    match choose_matching("function", name, &funcs, args) {
+        Ok(f) => Ok(f),
+        Err(e) if e.sqlstate() == "42883" => {
+            let procs: Vec<Arc<Function>> = list.iter().filter(|f| f.is_procedure()).cloned().collect();
+            if let Ok(p) = choose_matching("procedure", name, &procs, args) {
+                return Err(sql_err("42809", format!("{} is a procedure", p.signature())).with_hint("To call a procedure, use CALL."));
+            }
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub fn choose_procedure(name: &str, list: &[Arc<Function>], args: &[Typed]) -> Result<Arc<Function>> {
+    let procs: Vec<Arc<Function>> = list.iter().filter(|f| f.is_procedure()).cloned().collect();
+    match choose_matching("procedure", name, &procs, args) {
+        Ok(p) => Ok(p),
+        Err(e) if e.sqlstate() == "42883" => {
+            let funcs: Vec<Arc<Function>> = list.iter().filter(|f| !f.is_procedure()).cloned().collect();
+            if let Ok(f) = choose_matching("function", name, &funcs, args) {
+                return Err(sql_err("42809", format!("{} is not a procedure", f.signature())).with_hint("To call a function, use SELECT."));
+            }
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn choose_matching(kind: &str, name: &str, list: &[Arc<Function>], args: &[Typed]) -> Result<Arc<Function>> {
     let fits = |f: &&Arc<Function>| {
         f.vars.list.len() == args.len()
             && f.types().zip(args).all(|(to, a)| match a.1 {
@@ -446,7 +485,7 @@ pub fn choose(name: &str, list: &[Arc<Function>], args: &[Typed]) -> Result<Arc<
     {
         keep_best(&|to, from| from == Ty::Unknown && to.general() == first);
     }
-    let shown = || format!("function {name}({})", args.iter().map(|a| a.1.name()).collect::<Vec<_>>().join(", "));
+    let shown = || format!("{kind} {name}({})", args.iter().map(|a| a.1.name()).collect::<Vec<_>>().join(", "));
     match left.as_slice() {
         [one] => Ok((*one).clone()),
         [] => Err(no_match(format!("{} does not exist", shown()))),
@@ -457,6 +496,9 @@ pub fn choose(name: &str, list: &[Arc<Function>], args: &[Typed]) -> Result<Arc<
 
 /// Wywołanie `func` z argumentami zamienionymi na typy z definicji.
 pub fn bind(func: Arc<Function>, args: Vec<Typed>) -> Result<Typed> {
+    if func.is_procedure() {
+        return Err(sql_err("42809", format!("{} is a procedure", func.signature())).with_hint("To call a procedure, use CALL."));
+    }
     if func.is_trigger() {
         return Err(sql_err("0A000", "trigger functions can only be called as triggers"));
     }
@@ -485,6 +527,93 @@ pub fn eval_call(c: &UserCall, row: &[Value], cx: super::expr::Subqueries) -> Re
 
 // ---------------------------------------------------------------- wykonanie
 
+thread_local! {
+    static SCHEMA_EPOCH: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Ile razy instrukcja z wnętrza funkcji zmieniła schemat w tym wątku. Funkcja, która woła inną, poznaje po tym, że jej plany
+/// są nieważne, i nie musi przed każdym wyrażeniem czytać nagłówka bazy.
+pub fn schema_epoch() -> u64 {
+    SCHEMA_EPOCH.get()
+}
+
+pub fn schema_changed() {
+    SCHEMA_EPOCH.set(SCHEMA_EPOCH.get() + 1);
+}
+
+/// Argumenty bloku `DO`, czyli żadne.
+pub fn inline_block() -> Vars {
+    Vars { owner: "inline_code_block".into(), list: Vec::new() }
+}
+
+/// Co jest właśnie w trakcie pracy, od najnowszego: instrukcja woła funkcję, ta wykonuje kolejną instrukcję, ta uruchamia wyzwalacz...
+/// Lista powstaje bez kosztu, a czyta ją dopiero DDL ([`Env::check_unused`]).
+pub struct InUse<'a> {
+    what: Reading<'a>,
+    outer: Option<&'a InUse<'a>>,
+}
+
+enum Reading<'a> {
+    Statement(&'a Statement),
+    Table(&'a str),
+    Tables(Arc<[String]>),
+}
+
+impl<'a> InUse<'a> {
+    pub fn statement(s: &'a Statement, outer: Option<&'a InUse<'a>>) -> InUse<'a> {
+        InUse { what: Reading::Statement(s), outer }
+    }
+
+    pub fn table(name: &'a str, outer: Option<&'a InUse<'a>>) -> InUse<'a> {
+        InUse { what: Reading::Table(name), outer }
+    }
+
+    /// Czy któraś z tych instrukcji używa tabeli: wprost, przez widok albo przez kaskadę klucza obcego?
+    pub fn contains(&self, w: &mut WriteView, table: &str) -> Result<bool> {
+        // tabele, od których kaskada dochodzi do `table`
+        let mut parents = vec![table.to_string()];
+        let mut i = 0;
+        while i < parents.len() {
+            if let Some(t) = catalog::load(&mut *w, &parents[i])? {
+                for f in &t.foreign {
+                    if !parents.contains(&f.table) {
+                        parents.push(f.table.clone());
+                    }
+                }
+            }
+            i += 1;
+        }
+        let mut next = Some(self);
+        while let Some(u) = next {
+            let (mut names, mut cascades) = (Vec::new(), false);
+            match &u.what {
+                Reading::Table(t) => names.push((*t).to_string()),
+                Reading::Tables(list) => names.extend(list.iter().cloned()),
+                Reading::Statement(s) => {
+                    parser::collect_calls(s, &mut Vec::new(), &mut names);
+                    cascades = matches!(s, Statement::Update(_) | Statement::Delete { .. } | Statement::Merge(_) | Statement::With { .. });
+                }
+            }
+            let mut i = 0;
+            while i < names.len() {
+                if names[i] == table || (cascades && parents.contains(&names[i])) {
+                    return Ok(true);
+                }
+                if let Some(v) = catalog::load_view(&mut *w, &names[i])? {
+                    for d in v.deps {
+                        if !names.contains(&d.relation) {
+                            names.push(d.relation);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            next = u.outer;
+        }
+        Ok(false)
+    }
+}
+
 /// To, czego treść funkcji potrzebuje od instrukcji, w której ją wywołano.
 pub struct Host<'a> {
     pub shared: &'a Shared,
@@ -498,6 +627,12 @@ pub struct Host<'a> {
     pub deferred: Option<&'a Mutex<Deferred>>,
     /// W funkcji `STABLE`/`IMMUTABLE` (lub wołanej z niej) zapisy i `nextval` są zabronione (`0A000`).
     pub read_only_fn: bool,
+    /// Czy dozwolone jest `COMMIT`/`ROLLBACK` (tylko w najwyższym `CALL`/`DO` z autocommit).
+    pub tx_control: bool,
+    /// Jak w [`Env`].
+    pub in_use: Option<&'a InUse<'a>>,
+    /// Tabele czytane przez bieżące zapytanie PL/pgSQL.
+    pub reading: Option<Arc<[String]>>,
 }
 
 impl<'a> Host<'a> {
@@ -509,6 +644,9 @@ impl<'a> Host<'a> {
             base: None,
             deferred,
             read_only_fn: false,
+            tx_control: false,
+            in_use: None,
+            reading: None,
         }
     }
 
@@ -521,7 +659,46 @@ impl<'a> Host<'a> {
             base: Some(base),
             deferred: self.deferred,
             read_only_fn: self.read_only_fn || read_only_fn,
+            tx_control: false,
+            in_use: self.in_use,
+            reading: None,
         }
+    }
+
+    /// Ogniwo listy [`InUse`] dla zapytania, które właśnie woła funkcję.
+    fn link(&self) -> Option<InUse<'_>> {
+        self.reading.as_ref().map(|t| InUse { what: Reading::Tables(t.clone()), outer: self.in_use })
+    }
+
+    /// Wykonuje procedurę (`CALL`).
+    #[inline(never)]
+    pub fn call_procedure(&self, source: &mut dyn PageRead, settings: &Settings, f: &Function, args: Vec<Value>) -> Result<()> {
+        interrupt::check()?;
+        let base = self.base.unwrap_or_else(stack_base);
+        check_stack(base)?;
+        let _guard = Guard::new();
+        let now = *self.now.get_or_init(super::now);
+        let link = self.link();
+        let host = Host { tx_control: self.tx_control, in_use: link.as_ref().or(self.in_use), ..self.nested(now, base, false) };
+        match &f.code {
+            Code::PlPgSql(code) => plpgsql::call_procedure(&host, source, settings, code, args, now, base),
+            Code::SqlMany(stmts) => host.run_many(source, settings, f, stmts, args, now, base, false).map(drop),
+            Code::Sql(parsed) => host.run(source, settings, f, parsed, args, now, base, false).map(drop),
+        }
+        .map_err(without_position)
+    }
+
+    /// Wykonuje blok `DO`.
+    #[inline(never)]
+    pub fn call_do(&self, source: &mut dyn PageRead, settings: &Settings, code: &plpgsql::Code) -> Result<()> {
+        interrupt::check()?;
+        let base = self.base.unwrap_or_else(stack_base);
+        check_stack(base)?;
+        let _guard = Guard::new();
+        let now = *self.now.get_or_init(super::now);
+        let link = self.link();
+        let host = Host { tx_control: self.tx_control, in_use: link.as_ref().or(self.in_use), ..self.nested(now, base, false) };
+        plpgsql::call_procedure(&host, source, settings, code, Vec::new(), now, base).map_err(without_position)
     }
 
     /// Wykonuje treść funkcji; wynik to pierwsza kolumna pierwszego wiersza albo NULL.
@@ -533,10 +710,12 @@ impl<'a> Host<'a> {
         let _guard = Guard::new();
         let now = *self.now.get_or_init(super::now);
         let ro = self.read_only_fn || f.volatility != Volatility::Volatile;
+        let link = self.link();
+        let host = Host { in_use: link.as_ref().or(self.in_use), ..self.nested(now, base, ro) };
         match &f.code {
-            Code::Sql(parsed) => self.run(source, settings, f, parsed, args, now, base, ro),
-            Code::SqlMany(stmts) => self.run_many(source, settings, f, stmts, args, now, base, ro),
-            Code::PlPgSql(code) => plpgsql::call(&self.nested(now, base, ro), source, settings, f, code, args, now, base),
+            Code::Sql(parsed) => host.run(source, settings, f, parsed, args, now, base, ro),
+            Code::SqlMany(stmts) => host.run_many(source, settings, f, stmts, args, now, base, ro),
+            Code::PlPgSql(code) => plpgsql::call(&host, source, settings, f, code, args, now, base),
         }
         .map_err(without_position)
     }
@@ -581,7 +760,9 @@ impl<'a> Host<'a> {
         ro: bool,
     ) -> Result<Value> {
         let plan = self.plan(source, settings, f, parsed, now)?;
-        let cx = Cx::with_params(Source::Borrowed(source), args.into()).with_settings(settings).with_host(self.nested(now, base, ro));
+        let in_use = InUse::statement(&parsed.stmt, self.in_use);
+        let host = Host { in_use: Some(&in_use), ..self.nested(now, base, ro) };
+        let cx = Cx::with_params(Source::Borrowed(source), args.into()).with_settings(settings).with_host(host);
         let first = Query::new(plan).next(&cx)?;
         if f.is_void() {
             return Ok(Value::Null);
@@ -607,6 +788,7 @@ impl<'a> Host<'a> {
         let mut last = Value::Null;
         for (i, parsed) in stmts.iter().enumerate() {
             let is_last = i + 1 == stmts.len();
+            let in_use = InUse::statement(&parsed.stmt, self.in_use);
             let modifying = is_modifying(parsed);
             if modifying && ro {
                 return Err(sql_err("0A000", "data-modifying statements and sequence functions are not allowed in a non-volatile function"));
@@ -624,10 +806,12 @@ impl<'a> Host<'a> {
                         changes: None,
                         deferred: self.deferred,
                         vars: Some(&live),
+                        tx_control: false,
+                        in_use: Some(&in_use),
                     };
                     match exec::execute_in_fn(w, env, parsed) {
                         Ok(out) => {
-                            if is_last && !f.is_void() {
+                            if is_last && !f.is_void() && !f.is_procedure() {
                                 if let Some(mut rows) = out.rows {
                                     if let Some(row) = rows.next().transpose()? {
                                         result = Ok(row.into_values().into_iter().next().unwrap_or(Value::Null));
@@ -662,21 +846,23 @@ impl<'a> Host<'a> {
                     changes: None,
                     deferred: self.deferred,
                     vars: Some(&live),
+                    tx_control: false,
+                    in_use: Some(&in_use),
                 };
                 let session = Session::new(&mut *source, &self.shared.objects, self.private, false);
                 let (plan, columns) = plan::select(Context { vars: Some(&live), ..env.context(&session) }, s, &[])?;
-                if is_last && !f.is_void() {
+                if is_last && !f.is_void() && !f.is_procedure() {
                     check_result(f, &columns)?;
                 }
                 drop(session);
                 let cx = Cx::new(Source::Borrowed(&mut *source)).with_settings(settings).with_host(self.nested(now, base, ro));
                 let first = Query::new(Arc::new(plan)).next(&cx)?;
-                if is_last && !f.is_void() {
+                if is_last && !f.is_void() && !f.is_procedure() {
                     last = first.and_then(|row| row.into_iter().next()).unwrap_or(Value::Null);
                 }
             }
         }
-        if f.is_void() {
+        if f.is_void() || f.is_procedure() {
             Ok(Value::Null)
         } else {
             cast(last, f.returns, false)
@@ -687,7 +873,7 @@ impl<'a> Host<'a> {
     #[inline(never)]
     fn plan(&self, source: &mut dyn PageRead, settings: &Settings, f: &Function, parsed: &Parsed, now: i64) -> Result<Arc<plan::SelectPlan>> {
         let version = source.header().schema_version;
-        let cached = parsed.reusable && !self.private;
+        let cached = parsed.reusable && !self.private && !source.has_private_schema();
         if cached
             && let Some(k) = &*parsed.plan.read().unwrap_or_else(|e| e.into_inner())
             && k.key.fits(version, &settings.zone, &[])
@@ -695,7 +881,7 @@ impl<'a> Host<'a> {
             return Ok(k.plan.clone());
         }
         let clock = OnceCell::from(now);
-        let env = Env { shared: self.shared, params: &[], now: &clock, private: self.private, settings, ctes: None, changes: None, deferred: self.deferred, vars: None };
+        let env = Env { shared: self.shared, params: &[], now: &clock, private: self.private, settings, ctes: None, changes: None, deferred: self.deferred, vars: None, tx_control: false, in_use: self.in_use };
         let session = Session::new(source, &self.shared.objects, self.private, false);
         let (plan, columns) = plan::select(Context { vars: Some(&f.vars), ..env.context(&session) }, query(parsed), &[])?;
         // tabela zmieniona od utworzenia funkcji mogła zmienić typ wyniku
@@ -736,7 +922,7 @@ fn without_position(mut e: Error) -> Error {
 }
 
 fn check_result(f: &Function, columns: &[super::exec::ColumnInfo]) -> Result<()> {
-    if f.is_void() {
+    if f.is_void() || f.is_procedure() {
         return Ok(());
     }
     let detail = match columns {
@@ -781,9 +967,13 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     let old = variants.iter().position(|f| f.types().eq(new.types())).map(|i| variants.swap_remove(i));
     if let Some(old) = &old {
         if !c.or_replace {
-            return Err(sql_err_at("42723", format!("function \"{}\" already exists with same argument types", name.text), name.pos));
+            let kind = if new.is_procedure() { "procedure" } else { "function" };
+            return Err(sql_err_at("42723", format!("{kind} \"{}\" already exists with same argument types", name.text), name.pos));
         }
-        let hint = format!("Use DROP FUNCTION {} first.", old.signature());
+        if old.is_procedure() != new.is_procedure() {
+            return Err(sql_err_at("42809", format!("cannot change routine kind of \"{}\"", name.text), name.pos));
+        }
+        let hint = format!("Use DROP {} {} first.", if old.is_procedure() { "PROCEDURE" } else { "FUNCTION" }, old.signature());
         if old.return_type != new.return_type {
             return Err(sql_err("42P13", "cannot change return type of existing function").with_hint(hint));
         }
@@ -804,6 +994,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
         }
         Code::SqlMany(stmts) => {
             if !new.is_void()
+                && !new.is_procedure()
                 && let Some(last) = stmts.last()
                 && !returns_rows(&last.stmt)
             {
@@ -827,25 +1018,44 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     Ok(())
 }
 
-pub fn drop_functions(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exists: bool, cascade: bool) -> Result<()> {
+pub fn drop_functions(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exists: bool, cascade: bool, kind: RoutineKind) -> Result<()> {
+    let matches_kind = |f: &Function| match kind {
+        RoutineKind::Function => !f.is_procedure(),
+        RoutineKind::Procedure => f.is_procedure(),
+        RoutineKind::Any => true,
+    };
+    let kind_name = match kind {
+        RoutineKind::Function => "function",
+        RoutineKind::Procedure => "procedure",
+        RoutineKind::Any => "routine",
+    };
     for target in list {
         let name = &target.name;
-        let found = catalog::load_functions(&mut *w, &name.text)?;
-        let f = match &target.args {
-            Some(args) => found.into_iter().find(|f| f.types().eq(args.iter().map(|t| t.general()))),
-            None if found.len() > 1 => {
-                return Err(sql_err_at("42725", format!("function name \"{}\" is not unique", name.text), name.pos)
-                    .with_hint("Specify the argument list to select the function unambiguously."));
+        let all = catalog::load_functions(&mut *w, &name.text)?;
+        let matching_args = |list: Vec<Function>| -> Result<Option<Function>> {
+            match &target.args {
+                Some(args) => Ok(list.into_iter().find(|f| f.types().eq(args.iter().map(|t| t.general())))),
+                None if list.len() > 1 => Err(sql_err_at("42725", format!("{kind_name} name \"{}\" is not unique", name.text), name.pos)
+                    .with_hint("Specify the argument list to select the routine unambiguously.")),
+                None => Ok(list.into_iter().next()),
             }
-            None => found.into_iter().next(),
         };
+        let (good, other): (Vec<Function>, Vec<Function>) = all.into_iter().partition(matches_kind);
+        let f = matching_args(good)?;
         let Some(f) = f else {
+            if let Ok(Some(wrong)) = matching_args(other) {
+                let msg = match kind {
+                    RoutineKind::Procedure => format!("{} is not a procedure", wrong.signature()),
+                    _ => format!("{} is a procedure", wrong.signature()),
+                };
+                return Err(sql_err_at("42809", msg, name.pos));
+            }
             if if_exists {
                 continue;
             }
             let msg = match &target.args {
-                Some(args) => format!("function {} does not exist", signature(&name.text, args.iter().map(|t| t.general()))),
-                None => format!("could not find a function named \"{}\"", name.text),
+                Some(args) => format!("{kind_name} {} does not exist", signature(&name.text, args.iter().map(|t| t.general()))),
+                None => format!("could not find a {kind_name} named \"{}\"", name.text),
             };
             return Err(sql_err_at("42883", msg, name.pos));
         };
@@ -895,7 +1105,7 @@ fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade: bool) -> 
     for (v, materialized) in users {
         // poprzedni widok z listy mógł już pociągnąć ten za sobą
         if catalog::load_view(&mut *w, &v)?.is_some() {
-            view::drop_views(w, &[Name { text: v, pos: 0 }], true, true, materialized)?;
+            view::drop_views(w, env, &[Name { text: v, pos: 0 }], true, true, materialized)?;
         }
     }
     if !triggers.is_empty() {

@@ -5928,7 +5928,25 @@ fn deepest_inputs_fit_on_a_small_stack() {
     queries.push("CREATE TABLE trig_rec_a (id SERIAL PRIMARY KEY)".into());
     queries.push("CREATE FUNCTION trig_rec_af() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO trig_rec_a DEFAULT VALUES; RETURN NULL; END'".into());
     queries.push("CREATE TRIGGER trig_rec_a_ai AFTER INSERT ON trig_rec_a FOR EACH ROW EXECUTE FUNCTION trig_rec_af()".into());
+    queries.push("CREATE FUNCTION exc_ok() RETURNS int LANGUAGE plpgsql AS 'BEGIN BEGIN PERFORM 1 / 0; EXCEPTION WHEN division_by_zero THEN RETURN 7; END; END'".into());
+    queries.push("SELECT exc_ok()".into());
+    queries.push("CREATE PROCEDURE proc_rec(n int) LANGUAGE plpgsql AS 'BEGIN CALL proc_rec(n + 1); END'".into());
+    // EXCEPTION na każdym poziomie, EXECUTE i DO, których treść jest czytana dopiero na dnie rekurencji
+    let guarded = |inner: &str| format!("BEGIN {} {inner} {} END", "BEGIN ".repeat(49), "EXCEPTION WHEN division_by_zero THEN n := 0; END; ".repeat(49));
+    queries.push(format!("CREATE FUNCTION guarded(n integer) RETURNS void LANGUAGE plpgsql AS '{}'", guarded(&inner)));
+    queries.push("SELECT guarded(0)".into());
+    queries.push(format!("CREATE FUNCTION guarded_rec(n integer) RETURNS void LANGUAGE plpgsql AS '{}'", guarded("PERFORM guarded_rec(n + 1);")));
+    queries.push("CREATE FUNCTION exec_rec(n integer) RETURNS void LANGUAGE plpgsql AS 'BEGIN EXECUTE ''SELECT exec_rec($1)'' USING n + 1; END'".into());
+    queries.push("CREATE FUNCTION loop_rec(n integer) RETURNS void LANGUAGE plpgsql AS 'DECLARE r record; BEGIN FOR r IN EXECUTE ''SELECT loop_rec(1)'' LOOP END LOOP; END'".into());
+    queries.push("CREATE FUNCTION cursor_rec(n integer) RETURNS void LANGUAGE plpgsql AS 'DECLARE c CURSOR FOR SELECT cursor_rec(1); BEGIN OPEN c; END'".into());
+    queries.push(format!("CREATE PROCEDURE do_rec() LANGUAGE plpgsql AS $p$ BEGIN DO $d$ {} $d$; END $p$", blocks("CALL do_rec();")));
+    let nested_do = (0..150).fold("BEGIN END".to_string(), |body, i| format!("BEGIN DO $d{i}$ {body} $d{i}$; END"));
+    let nested_do = format!("DO $top$ {nested_do} $top$");
     let overflow = [
+        "SELECT guarded_rec(1)",
+        "SELECT exec_rec(1)",
+        "SELECT loop_rec(1)",
+        "SELECT cursor_rec(1)",
         "SELECT endless(1)",
         "SELECT wide(1)",
         "SELECT spiral(1)",
@@ -5964,6 +5982,10 @@ fn deepest_inputs_fit_on_a_small_stack() {
                 for sql in overflow {
                     let e = db.query(sql, &[]).and_then(|r| r.collect::<Result<Vec<_>, _>>()).unwrap_err();
                     assert_eq!(e.sqlstate(), "54001", "{sql}: {e}");
+                }
+                for sql in ["CALL proc_rec(1)", "CALL do_rec()", nested_do.as_str()] {
+                    let e = db.execute(sql, &[]).unwrap_err();
+                    assert_eq!(e.sqlstate(), "54001", "{}: {e}", &sql[..sql.len().min(60)]);
                 }
             })
             .unwrap()

@@ -61,6 +61,7 @@ const SETUP: &[&str] = &[
     "CREATE FUNCTION noop_after() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
     "CREATE TRIGGER person_after_row AFTER INSERT OR UPDATE OR DELETE ON person FOR EACH ROW EXECUTE FUNCTION noop_after()",
     "CREATE TRIGGER person_after_stmt AFTER INSERT OR UPDATE OR DELETE ON person FOR EACH STATEMENT EXECUTE FUNCTION noop_after()",
+    "CREATE PROCEDURE touch_person(p_id bigint) LANGUAGE plpgsql AS 'BEGIN PERFORM id FROM person WHERE id = p_id; END'",
 ];
 
 const QUERIES: &[&str] = &[

@@ -228,6 +228,10 @@ pub(crate) trait PageRead: Send {
     fn write_with(&mut self, _f: &mut dyn FnMut(&mut WriteView<'_>) -> Result<()>) -> Result<bool> {
         Ok(false)
     }
+    /// Czy widać tu schemat zmieniony przez trwającą transakcję? Jego numeru wersji nie wolno użyć we wspólnej pamięci.
+    fn has_private_schema(&self) -> bool {
+        false
+    }
 }
 
 /// Nieznana pozycja komórki w zapamiętanym liściu.
@@ -295,6 +299,8 @@ pub(crate) trait PageWrite: PageRead {
     fn free(&mut self, id: PageId) -> Result<()>;
     /// Nagłówek do zmiany (zostanie zapisany przy commicie).
     fn header_mut(&mut self) -> &mut Header;
+    /// Zapamiętuje stan użytej sekwencji, żeby przetrwał powrót do savepointu.
+    fn note_sequence(&mut self, _id: u32, _state: SequenceBytes) {}
     /// Ostatnio użyty liść drzewa o korzeniu `root`, jeśli od tego czasu układ stron się nie zmienił. Zmiana wiersza
     /// przed chwilą przeczytanego trafia dzięki temu prosto w jego stronę, bez drugiego schodzenia od korzenia.
     fn recent_leaf(&self, _root: PageId) -> Option<LeafMemo> {
@@ -325,11 +331,17 @@ impl<T: PageRead + ?Sized> PageRead for &mut T {
     fn write_with(&mut self, f: &mut dyn FnMut(&mut WriteView<'_>) -> Result<()>) -> Result<bool> {
         (**self).write_with(f)
     }
+    fn has_private_schema(&self) -> bool {
+        (**self).has_private_schema()
+    }
 }
 
 impl<T: PageWrite + ?Sized> PageWrite for &mut T {
     fn compression(&self) -> bool {
         (**self).compression()
+    }
+    fn note_sequence(&mut self, id: u32, state: SequenceBytes) {
+        (**self).note_sequence(id, state);
     }
     fn write(&mut self, id: PageId) -> Result<&mut PageBuf> {
         (**self).write(id)
@@ -937,6 +949,7 @@ impl Pager {
             upper: None,
             leaf: LeafMemos::default(),
             points: Vec::new(),
+            sequences: Vec::new(),
         };
         self.check_poisoned()?; // przy błędzie `view` oddaje stan pisarza w Drop
         Ok(view)
@@ -1433,9 +1446,14 @@ pub(crate) struct ReadSnapshot<'a> {
     header: Header,
     pages: PageMap<Arc<PageBuf>>,
     last: Option<(PageId, Arc<PageBuf>)>,
+    private_schema: bool,
 }
 
 impl PageRead for ReadSnapshot<'_> {
+    fn has_private_schema(&self) -> bool {
+        self.private_schema
+    }
+
     fn read(&mut self, id: PageId) -> Result<&PageBuf> {
         check_id(id, &self.header)?;
         if let Some(p) = self.pages.get(&id) {
@@ -1488,7 +1506,7 @@ impl<'a> WriteView<'a> {
                 pages.insert(id, self.pager.load_pending(f)?);
             }
         }
-        Ok(ReadSnapshot { pager: self.pager, lsn: self.base_lsn, header: self.header, pages, last: None })
+        Ok(ReadSnapshot { pager: self.pager, lsn: self.base_lsn, header: self.header, pages, last: None, private_schema: self.schema_changed() })
     }
 }
 
@@ -1523,7 +1541,12 @@ pub(crate) struct WriteView<'a> {
     leaf: LeafMemos,
     /// Punkty przywracania utworzone w tej transakcji (`pg_create_restore_point`).
     points: Vec<String>,
+    /// Sekwencje użyte w tej transakcji: numer i ostatni stan. Powrót do savepointu ich nie cofa.
+    sequences: Vec<(u32, SequenceBytes)>,
 }
+
+/// Stan sekwencji w postaci z katalogu.
+pub(crate) type SequenceBytes = [u8; 9];
 
 impl WriteView<'_> {
     fn st(&mut self) -> &mut WriterState {
@@ -1538,6 +1561,15 @@ impl WriteView<'_> {
     /// Ustawia właściciela blokad wierszy, który trzyma tego pisarza.
     pub fn set_holder(&self, owner: u64) {
         self.pager.holder.store(owner, Ordering::Release);
+    }
+
+    pub fn sync_mode(&self) -> SyncMode {
+        self.pager.sync
+    }
+
+    /// Sekwencje do zapisania od nowa po [`rollback_to`](Self::rollback_to).
+    pub fn used_sequences(&self) -> &[(u32, SequenceBytes)] {
+        &self.sequences
     }
 
     /// Czy ta transakcja zmieniła schemat (CREATE/DROP TABLE)? Jej numer wersji schematu jest
@@ -1767,6 +1799,92 @@ impl WriteView<'_> {
         }
         Ok(Some(commit_lsn))
     }
+
+    /// Zatwierdza bieżące zmiany i od razu zaczyna kolejną transakcję na tym samym pisarzu (`COMMIT` w procedurze / `DO`).
+    pub fn commit_and_continue(&mut self, wait: bool) -> Result<()> {
+        let _shield = interrupt::shield();
+        let mut st = self.st.take().expect("write transaction already finished");
+        let pager = self.pager;
+        match self.commit_inner(&mut st, wait) {
+            Err(e) => {
+                st.wal.rollback();
+                pager.release(st);
+                Err(e)
+            }
+            Ok(None) => {
+                self.restart(st);
+                Ok(())
+            }
+            Ok(Some(lsn)) => {
+                let due = st.wal.committed_frames().saturating_sub(st.frames_at_checkpoint) >= pager.checkpoint_frames(st.header.page_count);
+                let checkpoint = if due { pager.checkpoint_locked(&mut st).map(drop) } else { Ok(()) };
+                if wait
+                    && let Err(e) = pager.sync_to(lsn)
+                {
+                    pager.release(st);
+                    return Err(e);
+                }
+                self.restart(st);
+                checkpoint
+            }
+        }
+    }
+
+    /// Wycofuje bieżące zmiany i od razu zaczyna kolejną transakcję na tym samym pisarzu (`ROLLBACK` w procedurze / `DO`).
+    pub fn rollback_and_continue(&mut self) {
+        let _shield = interrupt::shield();
+        let mut st = self.st.take().expect("write transaction already finished");
+        st.wal.rollback();
+        if !self.points.is_empty() {
+            flush_points_on_rollback(self.pager, &mut st, std::mem::take(&mut self.points));
+        }
+        self.restart(st);
+    }
+
+    /// Nowa transakcja na ostatnim zatwierdzonym stanie, bez oddawania pisarza.
+    fn restart(&mut self, st: WriterState) {
+        self.dirty.clear();
+        self.spill_from = 0;
+        self.header = st.header;
+        self.header_dirty = false;
+        self.base_lsn = st.written_lsn;
+        self.base_page_count = st.header.page_count;
+        self.last = None;
+        self.reads = 0;
+        self.upper = None;
+        self.leaf.clear();
+        self.points.clear();
+        self.sequences.clear();
+        self.st = Some(st);
+    }
+}
+
+/// Jak w PostgreSQL punkt przywracania zostaje mimo rollbacku: osobny commit bez stron.
+/// Błąd zapisu jest tu pomijany (rollback i tak się udał); zatruwa bazę jak każdy błąd commitu.
+fn flush_points_on_rollback(pager: &Pager, st: &mut WriterState, points: Vec<String>) {
+    let mut view = WriteView {
+        pager,
+        st: None,
+        dirty: PageMap::default(),
+        spill_from: 0,
+        header: st.header,
+        header_dirty: false,
+        base_lsn: st.written_lsn,
+        base_page_count: st.header.page_count,
+        last: None,
+        reads: 0,
+        upper: None,
+        leaf: LeafMemos::default(),
+        points,
+        sequences: Vec::new(),
+    };
+    match view.commit_inner(st, pager.sync == SyncMode::Full) {
+        Ok(_) => {}
+        Err(_) => {
+            st.wal.rollback();
+            pager.poison();
+        }
+    }
 }
 
 impl Drop for WriteView<'_> {
@@ -1775,30 +1893,7 @@ impl Drop for WriteView<'_> {
             let _shield = interrupt::shield();
             st.wal.rollback(); // wypchnięte, niezatwierdzone ramki zostaną nadpisane
             if !self.points.is_empty() {
-                // Jak w PostgreSQL punkt przywracania zostaje mimo rollbacku: osobny commit bez stron.
-                // Błąd zapisu jest tu pomijany (rollback i tak się udał); zatruwa bazę jak każdy błąd commitu.
-                let mut points = WriteView {
-                    pager: self.pager,
-                    st: None,
-                    dirty: PageMap::default(),
-                    spill_from: 0,
-                    header: st.header,
-                    header_dirty: false,
-                    base_lsn: st.written_lsn,
-                    base_page_count: st.header.page_count,
-                    last: None,
-                    reads: 0,
-                    upper: None,
-                    leaf: LeafMemos::default(),
-                    points: std::mem::take(&mut self.points),
-                };
-                match points.commit_inner(&mut st, self.pager.sync == SyncMode::Full) {
-                    Ok(_) => {}
-                    Err(_) => {
-                        st.wal.rollback();
-                        self.pager.poison();
-                    }
-                }
+                flush_points_on_rollback(self.pager, &mut st, std::mem::take(&mut self.points));
             }
             self.pager.release(st);
         }
@@ -1916,11 +2011,22 @@ impl PageRead for WriteView<'_> {
         f(self)?;
         Ok(true)
     }
+
+    fn has_private_schema(&self) -> bool {
+        self.schema_changed()
+    }
 }
 
 impl PageWrite for WriteView<'_> {
     fn compression(&self) -> bool {
         self.pager.compression
+    }
+
+    fn note_sequence(&mut self, id: u32, state: SequenceBytes) {
+        match self.sequences.iter_mut().find(|s| s.0 == id) {
+            Some(s) => s.1 = state,
+            None => self.sequences.push((id, state)),
+        }
     }
 
     fn write(&mut self, id: PageId) -> Result<&mut PageBuf> {

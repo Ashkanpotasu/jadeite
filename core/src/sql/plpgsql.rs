@@ -11,19 +11,21 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use super::array::{Array, Dimension};
 use super::arrayfn::{self, Part};
-use super::ast::{Expr, Name, Select, SelectItem, Statement, Subscript};
+use super::ast::{Expr, Name, ReturnType, Select, SelectItem, Statement, Subscript};
 use super::catalog;
 use super::collation::Derivation;
 use super::exec::{self, ColumnInfo, Env};
 use super::expr::{self, Binder, Bound, Lookup, Session, Ty, Typed, coerce};
+use super::foreign;
 use super::format::piece;
-use super::parser::{Parsed, PlanKey};
+use super::parser::{self, Parsed, PlanKey};
 use super::plan::{self, Context, SelectPlan};
-use super::routine::{Conflict, Function, Host, Names, check_stack};
+use super::routine::{self, Conflict, Function, Host, InUse, Names, check_depth, check_stack};
 use super::run::{Cx, LoopState, Query};
 use super::settings::Settings;
 use super::types::{DataType, Value, can_cast, cast};
 use crate::btree::Source;
+use crate::cache::lock;
 use crate::error::{Error, Result, SqlError, sql_err, sql_err_at};
 use crate::interrupt;
 use crate::pager::PageRead;
@@ -57,7 +59,6 @@ pub struct Var {
     pub not_null: bool,
 }
 
-#[derive(Clone)]
 pub enum Kind {
     Is(DataType),
     /// `tabela.kolumna%TYPE`
@@ -68,12 +69,88 @@ pub enum Kind {
     Row(Name),
     /// Wartość z `CASE x WHEN ...`: typ wynika z wyrażenia.
     Computed,
+    /// Niezwiązany kursor `refcursor`.
+    RefCursor,
+    /// Związany kursor z zapytaniem (i opcjonalnymi parametrami).
+    Cursor(Box<CursorDecl>),
 }
 
 impl Kind {
     pub fn is_record(&self) -> bool {
         matches!(self, Kind::Record | Kind::Row(_))
     }
+
+    pub fn is_cursor(&self) -> bool {
+        matches!(self, Kind::RefCursor | Kind::Cursor(_))
+    }
+}
+
+pub struct CursorDecl {
+    pub scroll: Option<bool>,
+    pub param_vars: Vec<usize>,
+    pub query: Snippet,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Condition {
+    Others,
+    Code(&'static str),
+}
+
+pub struct Handler {
+    pub conditions: Vec<Condition>,
+    pub body: Vec<Stmt>,
+    pub sqlstate_var: usize,
+    pub sqlerrm_var: usize,
+}
+
+pub enum Dir {
+    Next,
+    Prior,
+    First,
+    Last,
+    Absolute(Snippet),
+    Relative(Snippet),
+    Forward(Option<Snippet>),
+    ForwardAll,
+    Backward(Option<Snippet>),
+    BackwardAll,
+}
+
+pub enum OpenCursor {
+    Bound { var: usize, args: Vec<Snippet> },
+    Query { var: usize, scroll: Option<bool>, query: Snippet },
+    Dynamic { var: usize, scroll: Option<bool>, query: Snippet, using: Vec<Snippet> },
+}
+
+pub struct FetchCursor {
+    pub var: usize,
+    pub dir: Dir,
+    pub target: Target,
+}
+
+pub struct MoveCursor {
+    pub var: usize,
+    pub dir: Dir,
+}
+
+pub struct ExecuteStmt {
+    pub query: Snippet,
+    pub into: Option<(Target, bool)>,
+    pub using: Vec<Snippet>,
+}
+
+pub struct CallStmt {
+    pub name: Name,
+    pub args: Vec<Snippet>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackedItem {
+    ReturnedSqlstate,
+    MessageText,
+    PgExceptionDetail,
+    PgExceptionHint,
 }
 
 /// Nazwy z jednego bloku albo pętli.
@@ -129,6 +206,8 @@ pub struct Snippet {
     /// powstają na stosie.
     pub parsed: Box<Parsed>,
     pub scope: Scope,
+    /// Tabele i widoki czytane przez ten fragment.
+    pub tables: Option<Arc<[String]>>,
     /// Przypisanie do elementu tablicy: która zmienna i jakie indeksy.
     pub element: Option<Box<(Place, Vec<Subscript>)>>,
     ready: RwLock<Option<Arc<Ready>>>,
@@ -136,7 +215,10 @@ pub struct Snippet {
 
 impl Snippet {
     pub fn new(id: usize, parsed: Parsed, scope: Scope) -> Snippet {
-        Snippet { id, parsed: Box::new(parsed), scope, element: None, ready: RwLock::default() }
+        let mut tables = Vec::new();
+        parser::collect_calls(&parsed.stmt, &mut Vec::new(), &mut tables);
+        let tables = (!tables.is_empty()).then(|| tables.into());
+        Snippet { id, parsed: Box::new(parsed), scope, tables, element: None, ready: RwLock::default() }
     }
 
     pub fn query(&self) -> &Select {
@@ -171,6 +253,7 @@ pub struct Block {
     pub id: usize,
     pub declared: Vec<(usize, Option<Snippet>)>,
     pub body: Vec<Stmt>,
+    pub handlers: Vec<Handler>,
 }
 
 /// Dokąd trafia wiersz z `SELECT INTO` i z pętli po zapytaniu.
@@ -205,6 +288,20 @@ pub enum Stmt {
     /// SELECT bez INTO – błąd dopiero przy wykonaniu, jak w PostgreSQL.
     NoDestination,
     RowCount(Vec<Place>),
+    StackedDiagnostics(Vec<(Place, StackedItem)>),
+    Execute(Box<ExecuteStmt>),
+    Open(Box<OpenCursor>),
+    Fetch(Box<FetchCursor>),
+    Move(Box<MoveCursor>),
+    Close(usize),
+    Call(Box<CallStmt>),
+    /// Treść bloku czytamy dopiero przy wykonaniu, jak w PostgreSQL.
+    Do(String),
+    /// Zmiana schematu (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`...): tekst wykonywany jak w `EXECUTE`.
+    Command(String),
+    Commit,
+    Rollback,
+    Reraise,
     Null,
 }
 
@@ -219,6 +316,8 @@ pub enum LoopKind {
     While(Snippet),
     Numbers { var: usize, from: Snippet, to: Snippet, by: Option<Snippet>, reverse: bool },
     Query(Target, Snippet),
+    Execute { target: Target, query: Snippet, using: Vec<Snippet> },
+    Cursor { target: Target, cursor: usize, args: Vec<Snippet> },
     Array { target: Place, slice: usize, array: Snippet },
 }
 
@@ -268,6 +367,7 @@ enum SlotType {
     Row(Arc<Shape>),
     /// Typ zna dopiero przypisana wartość.
     Free,
+    Cursor,
 }
 
 impl Code {
@@ -294,6 +394,7 @@ impl Code {
                 Ok(match &v.kind {
                     Kind::Is(t) => SlotType::Is(*t),
                     Kind::Record | Kind::Computed => SlotType::Free,
+                    Kind::RefCursor | Kind::Cursor(_) => SlotType::Cursor,
                     Kind::Row(table) => SlotType::Row(Arc::new(columns_of(session, table)?)),
                     Kind::Column(table, column) => {
                         let found = columns_of(session, table)?.into_iter().find(|c| c.0 == column.text);
@@ -323,11 +424,28 @@ fn columns_of(session: &dyn Lookup, name: &Name) -> Result<Shape> {
     }
 }
 
+enum CursorVar {
+    /// Jeszcze nieotwarty.
+    Null,
+    Closed,
+    Open(Box<CursorState>),
+}
+
+/// Otwarty kursor ma od razu wszystkie wiersze: widzi stan z chwili `OPEN`, a późniejsze zapisy funkcji nic w nim nie psują.
+struct CursorState {
+    shape: Arc<Shape>,
+    rows: Vec<Vec<Value>>,
+    /// Indeks bieżącego wiersza: `-1` przed pierwszym, `rows.len()` za ostatnim.
+    pos: isize,
+    scroll: Option<bool>,
+}
+
 enum Slot {
     Value(Value),
     /// Pola i wartości; `None` = RECORD, do którego nic jeszcze nie przypisano.
     Row(Option<Arc<Shape>>, Vec<Value>),
     Computed(DataType, Value),
+    Cursor(CursorVar),
 }
 
 /// Zmienna, której używa plan: numer i pole rekordu.
@@ -344,6 +462,8 @@ struct Ready {
     /// Rekordy i wartości z `CASE` użyte w planie. Ich typ może się zmienić, a wtedy plan jest nieważny.
     shapes: Vec<(usize, Arc<Shape>)>,
     computed: Vec<(usize, DataType)>,
+    /// Zapytanie woła funkcję, która zmienia dane.
+    writes: bool,
     /// Sekwencje użyte w planie – zapisujemy je dopiero po policzeniu fragmentu (`nextval`/`setval`).
     sequences: Vec<Arc<catalog::Sequence>>,
     plan: ReadyPlan,
@@ -398,6 +518,7 @@ impl Visible<'_> {
                 (Ref(p.var, None), *t)
             }
             (Slot::Value(_), _) => (Ref(p.var, None), self.run.scalar(p.var)),
+            (Slot::Cursor(_), _) => return Err(sql_err("42804", "cursor variable cannot be used in an expression")),
         };
         let mut refs = self.refs.borrow_mut();
         let i = refs.iter().position(|r| *r == slot).unwrap_or_else(|| {
@@ -453,6 +574,7 @@ impl LivePlNames<'_> {
             }
             (Slot::Computed(t, v), _) => (v.clone(), *t),
             (Slot::Value(v), _) => (v.clone(), self.run.scalar(p.var)),
+            (Slot::Cursor(_), _) => return Err(sql_err("42804", "cursor variable cannot be used in an expression")),
         };
         Ok((Bound::Const(val), Ty::Is(ty), Derivation::for_ty(Ty::Is(ty))))
     }
@@ -490,7 +612,7 @@ enum Flow {
 }
 
 struct Run<'a> {
-    f: &'a Function,
+    returns: Option<DataType>,
     code: &'a Code,
     host: &'a Host<'a>,
     layout: Arc<Layout>,
@@ -499,28 +621,50 @@ struct Run<'a> {
     now: OnceCell<i64>,
     base: usize,
     version: u64,
+    /// Numer ostatniej zmiany schematu, o której wiemy ([`routine::schema_epoch`]).
+    epoch: u64,
+    /// Czy bieżąca transakcja zmieniła schemat (np. przez `EXECUTE 'CREATE TABLE ...'`).
+    private: bool,
     /// Plany użyte już w tym wywołaniu: pętla nie sięga przy każdym obrocie do pamięci wspólnej dla wątków.
     ready: Vec<Option<Arc<Ready>>>,
     row_count: u64,
     /// Kształt wiersza tabeli wyzwalacza (do weryfikacji `RETURN`).
     target_shape: Option<&'a Arc<Shape>>,
+    /// Stos aktywnych błędów w zagnieżdżonych blokach `EXCEPTION`.
+    active_errors: Vec<SqlError>,
+    /// Głębokość bloków `EXCEPTION` (w podtransakcji nie wolno `COMMIT`/`ROLLBACK`).
+    subtx_depth: usize,
+    /// Czy wolno wykonać `COMMIT`/`ROLLBACK`.
+    tx_control: bool,
 }
 
 /// Wykonuje funkcję; `base` jak w [`Host::base`].
 #[allow(clippy::too_many_arguments)]
 pub fn call(host: &Host, source: &mut dyn PageRead, settings: &Settings, f: &Function, code: &Code, args: Vec<Value>, now: i64, base: usize) -> Result<Value> {
-    let version = source.header().schema_version;
-    let layout = layout(host, source, code, version)?;
     let mut slots: Vec<Slot> = args.into_iter().map(Slot::Value).collect();
     slots.push(Slot::Value(Value::Boolean(false))); // FOUND
-    slots.extend(layout.0[slots.len()..].iter().map(|_| Slot::Value(Value::Null)));
-    let cx = Cx::new(Source::Borrowed(source)).with_settings(settings).with_host(host.nested(now, base, false));
-    let ready = std::iter::repeat_with(|| None).take(code.snippets).collect();
-    let mut run = Run { f, code, host, layout, slots, cx, now: OnceCell::from(now), base, version, ready, row_count: 0, target_shape: None };
+    let mut run = Run::new(host, source, settings, code, slots, now, base)?;
+    run.returns = (!code.void).then_some(f.returns);
     match run.block(&code.body)? {
         Flow::Return(v) => Ok(v),
         _ if code.void => Ok(Value::Text(String::new())),
         _ => Err(sql_err("2F005", "control reached end of function without RETURN")),
+    }
+}
+
+/// Wykonuje procedurę (`CALL`) albo blok `DO` (bez argumentów); tylko w nich wolno `COMMIT` i `ROLLBACK`.
+pub fn call_procedure(host: &Host, source: &mut dyn PageRead, settings: &Settings, code: &Code, args: Vec<Value>, now: i64, base: usize) -> Result<()> {
+    let mut slots: Vec<Slot> = args.into_iter().map(Slot::Value).collect();
+    slots.push(Slot::Value(Value::Boolean(false))); // FOUND
+    let mut run = Run::new(host, source, settings, code, slots, now, base)?;
+    run.tx_control = host.tx_control;
+    run.block(&code.body).map(drop)
+}
+
+fn default_slot(ty: &SlotType) -> Slot {
+    match ty {
+        SlotType::Cursor => Slot::Cursor(CursorVar::Null),
+        _ => Slot::Value(Value::Null),
     }
 }
 
@@ -530,7 +674,7 @@ pub fn call_trigger(
     host: &Host,
     source: &mut dyn PageRead,
     settings: &Settings,
-    f: &Function,
+    _f: &Function,
     code: &Code,
     table_shape: &Arc<Shape>,
     meta: TriggerMeta<'_>,
@@ -539,9 +683,7 @@ pub fn call_trigger(
     now: i64,
     base: usize,
 ) -> Result<Option<Vec<Value>>> {
-    let version = source.header().schema_version;
-    let layout = layout(host, source, code, version)?;
-    let mut slots: Vec<Slot> = Vec::with_capacity(layout.0.len());
+    let mut slots: Vec<Slot> = Vec::with_capacity(code.vars.len());
     slots.push(Slot::Value(Value::Boolean(false))); // FOUND
     // kolejność zgodna z `parser::plpgsql::parse`
     slots.push(match new {
@@ -569,10 +711,8 @@ pub fn call_trigger(
         Value::Array(Box::new(Array::with_dims(DataType::Text, vec![Dimension { len, lower: 0 }], items)?))
     };
     slots.push(Slot::Value(argv));
-    slots.extend(layout.0[slots.len()..].iter().map(|_| Slot::Value(Value::Null)));
-    let cx = Cx::new(Source::Borrowed(source)).with_settings(settings).with_host(host.nested(now, base, false));
-    let ready = std::iter::repeat_with(|| None).take(code.snippets).collect();
-    let mut run = Run { f, code, host, layout, slots, cx, now: OnceCell::from(now), base, version, ready, row_count: 0, target_shape: Some(table_shape) };
+    let mut run = Run::new(host, source, settings, code, slots, now, base)?;
+    run.target_shape = Some(table_shape);
     match run.block(&code.body)? {
         Flow::ReturnRow(row) => Ok(row),
         _ => Err(sql_err("2F005", "control reached end of trigger procedure without RETURN")),
@@ -581,14 +721,15 @@ pub fn call_trigger(
 
 #[inline(never)]
 fn layout(host: &Host, source: &mut dyn PageRead, code: &Code, version: u64) -> Result<Arc<Layout>> {
-    if !host.private
+    let private = host.private || source.has_private_schema();
+    if !private
         && let Some((v, l)) = &*code.layout.read().unwrap_or_else(PoisonError::into_inner)
         && *v == version
     {
         return Ok(l.clone());
     }
-    let layout = Arc::new(code.layout(&Session::new(source, &host.shared.objects, host.private, false))?);
-    if !host.private {
+    let layout = Arc::new(code.layout(&Session::new(source, &host.shared.objects, private, false))?);
+    if !private {
         *code.layout.write().unwrap_or_else(PoisonError::into_inner) = Some((version, layout.clone()));
     }
     Ok(layout)
@@ -604,6 +745,36 @@ fn convert(v: Value, to: DataType) -> Result<Value> {
     }
 }
 
+impl<'a> Run<'a> {
+    /// `slots` = argumenty i zmienne nadawane przez silnik; reszta dostaje wartości początkowe.
+    #[inline(never)]
+    fn new(host: &'a Host<'a>, source: &'a mut dyn PageRead, settings: &Settings, code: &'a Code, mut slots: Vec<Slot>, now: i64, base: usize) -> Result<Run<'a>> {
+        let version = source.header().schema_version;
+        let layout = layout(host, source, code, version)?;
+        slots.extend(layout.0[slots.len()..].iter().map(default_slot));
+        let private = host.private || source.has_private_schema();
+        Ok(Run {
+            returns: None,
+            code,
+            host,
+            layout,
+            slots,
+            cx: Cx::new(Source::Borrowed(source)).with_settings(settings).with_host(host.nested(now, base, false)),
+            now: OnceCell::from(now),
+            base,
+            version,
+            epoch: routine::schema_epoch(),
+            private,
+            ready: std::iter::repeat_with(|| None).take(code.snippets).collect(),
+            row_count: 0,
+            target_shape: None,
+            active_errors: Vec::new(),
+            subtx_depth: 0,
+            tx_control: false,
+        })
+    }
+}
+
 impl Run<'_> {
     // ------------------------------------------------------------ zmienne
 
@@ -611,7 +782,7 @@ impl Run<'_> {
         match (&self.slots[r.0], r.1) {
             (Slot::Value(v) | Slot::Computed(_, v), _) => v.clone(),
             (Slot::Row(_, values), Some(i)) => values.get(i).cloned().unwrap_or(Value::Null),
-            (Slot::Row(..), None) => Value::Null,
+            (Slot::Row(..) | Slot::Cursor(_), _) => Value::Null,
         }
     }
 
@@ -684,6 +855,9 @@ impl Run<'_> {
 
     /// Plan fragmentu; po użyciu oddaj go przez [`Run::keep`].
     fn prepare(&mut self, s: &Snippet, want: Option<DataType>, rows: bool) -> Result<Arc<Ready>> {
+        if self.epoch != routine::schema_epoch() {
+            self.refresh_version(); // schemat zmieniła funkcja wywołana stąd
+        }
         if let Some(r) = self.ready[s.id].take()
             && self.fits(&r, want)
         {
@@ -694,7 +868,7 @@ impl Run<'_> {
 
     #[inline(never)]
     fn prepare_shared(&mut self, s: &Snippet, want: Option<DataType>, rows: bool) -> Result<Arc<Ready>> {
-        let shared = s.parsed.reusable && !self.host.private;
+        let shared = s.parsed.reusable && !self.private;
         if shared
             && let Some(r) = &*s.ready.read().unwrap_or_else(PoisonError::into_inner)
             && r.key.fits(self.version, &self.cx.settings.zone, &[])
@@ -730,17 +904,20 @@ impl Run<'_> {
                 return Err(sql_err("25006", "cannot execute nextval() in a read-only transaction"));
             }
         }
-        let session = Session::new(&mut *source, &self.host.shared.objects, self.host.private, has_seq);
+        let writes = s.tables.is_some() && self.host.shared.stmt_calls_writer(&mut *source, self.private, &s.parsed.stmt)?;
+        let session = Session::new(&mut *source, &self.host.shared.objects, self.private, has_seq);
         let env = Env {
             shared: self.host.shared,
             params: &[],
             now: &self.now,
-            private: self.host.private,
+            private: self.private,
             settings: &self.cx.settings,
             ctes: None,
             changes: None,
             deferred: self.host.deferred,
             vars: None,
+            tx_control: false,
+            in_use: None,
         };
         let expression = if rows { None } else { s.expression().and_then(|e| self.bind(s, e, want, &names, &session).transpose()) };
         let plan = match expression {
@@ -760,7 +937,7 @@ impl Run<'_> {
         let volatile = session.volatile() || has_seq;
         let sequences = if has_seq { session.into_used() } else { Vec::new() };
         let key = PlanKey::new(self.version, &self.cx.settings.zone, &[]);
-        let ready = Ready { key, want, refs: names.refs.into_inner(), shapes: names.shapes.into_inner(), computed: names.computed.into_inner(), sequences, plan };
+        let ready = Ready { key, want, refs: names.refs.into_inner(), shapes: names.shapes.into_inner(), computed: names.computed.into_inner(), writes, sequences, plan };
         Ok((ready, volatile))
     }
 
@@ -804,8 +981,13 @@ impl Run<'_> {
     /// Wartość wyrażenia i jej typ.
     fn eval(&mut self, s: &Snippet, want: Option<DataType>) -> Result<(Value, DataType)> {
         let r = self.prepare(s, want, false)?;
+        if r.writes && self.can_write() {
+            self.keep(s, r);
+            return self.eval_writing(s);
+        }
         let params: Vec<Value> = r.refs.iter().map(|x| self.get(x)).collect();
         self.cx.start(params);
+        self.cx.set_reading(s.tables.clone());
         let out = match &r.plan {
             ReadyPlan::Expression(e, t) => (expr::eval(e, &[], Some(&self.cx))?.into_owned(), *t),
             ReadyPlan::Query(plan, shape) => self.single(plan, shape)?,
@@ -813,6 +995,41 @@ impl Run<'_> {
         self.save_seqs(&r.sequences)?;
         self.keep(s, r);
         Ok(out)
+    }
+
+    fn can_write(&self) -> bool {
+        !self.host.read_only_fn && self.cx.source.borrow().is_writable()
+    }
+
+    /// Czy fragment zmienia dane, wprost albo w wołanej funkcji? Taki idzie drogą instrukcji ([`Run::exec_dml`]), która czyta ze
+    /// snapshotu: zapis do drzewa, po którym właśnie chodzi zapytanie, dałby przypadkowe wiersze.
+    fn writes(&mut self, s: &Snippet) -> Result<bool> {
+        if is_dml_snippet(s) {
+            return Ok(true);
+        }
+        if s.tables.is_none() || !self.can_write() {
+            return Ok(false);
+        }
+        let r = self.prepare(s, None, true)?;
+        let writes = r.writes;
+        self.keep(s, r);
+        Ok(writes)
+    }
+
+    /// Wyrażenie z podzapytaniem, które woła funkcję zmieniającą dane.
+    #[inline(never)]
+    fn eval_writing(&mut self, s: &Snippet) -> Result<(Value, DataType)> {
+        if s.element.is_some() {
+            return Err(sql_err("0A000", "assigning to an array element from a query that changes data is not supported yet"));
+        }
+        let Some((shape, rows)) = self.exec_dml(s)?.1 else { return Err(sql_err("42601", "query does not return rows")) };
+        let [(_, ty)] = shape.as_slice() else {
+            return Err(sql_err("42601", format!("query returned {} columns", shape.len())));
+        };
+        if rows.len() > 1 {
+            return Err(sql_err("21000", "query returned more than one row"));
+        }
+        Ok((rows.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or(Value::Null), *ty))
     }
 
     /// Wyrażenie, które trzeba było policzyć jak zapytanie.
@@ -843,20 +1060,94 @@ impl Run<'_> {
         let ReadyPlan::Query(plan, shape) = &r.plan else { unreachable!("prepared as a query") };
         let out = (Query::new(plan.clone()), shape.clone(), seqs);
         self.cx.start(params);
+        self.cx.set_reading(s.tables.clone());
         self.keep(s, r);
         Ok(out)
     }
 
     // ------------------------------------------------------------ instrukcje
 
+    /// Po zmianie schematu w tej transakcji (albo jej cofnięciu) plany zrobione wcześniej są nieważne.
+    #[inline(never)]
+    fn refresh_version(&mut self) {
+        let source = self.cx.source.borrow();
+        self.version = source.header().schema_version;
+        if source.is_writable() {
+            self.private = source.has_private_schema();
+        }
+        self.ready.iter_mut().for_each(|r| *r = None);
+        self.epoch = routine::schema_epoch();
+    }
+
+    /// Po instrukcji, która mogła zmienić schemat: zawiadamia też funkcje, z których nas wywołano.
+    fn schema_may_change(&mut self) {
+        let source = self.cx.source.borrow();
+        let changed = source.header().schema_version != self.version || source.is_writable() && source.has_private_schema() != self.private;
+        drop(source);
+        if changed {
+            routine::schema_changed();
+            self.refresh_version();
+        }
+    }
+
     fn block(&mut self, b: &Block) -> Result<Flow> {
         for (var, default) in &b.declared {
             self.declare(*var, default.as_ref())?;
         }
-        Ok(match self.list(&b.body)? {
+        let flow = if b.handlers.is_empty() {
+            self.list(&b.body)?
+        } else {
+            self.block_with_handlers(b)?
+        };
+        Ok(match flow {
             Flow::Exit(id) if id == b.id => Flow::Next,
             flow => flow,
         })
+    }
+
+    /// Blok z `EXCEPTION`: błąd cofa jego zapisy do savepointu z początku bloku, a zmienne zostają, jak w PostgreSQL.
+    #[inline(never)]
+    fn block_with_handlers(&mut self, b: &Block) -> Result<Flow> {
+        let mut mark = None;
+        // funkcja, która tylko liczy (typowe „spróbuj zamienić tekst na liczbę”), nie ma czego cofać
+        if self.code.has_writes || !self.code.calls.is_empty() {
+            self.cx.source.borrow_mut().write_with(&mut |w| {
+                mark = Some(w.savepoint()?);
+                Ok(())
+            })?;
+        }
+        let saved_deferred = mark.as_ref().and(self.host.deferred).map(|d| lock(d).clone());
+        self.subtx_depth += 1;
+        let result = self.list(&b.body);
+        self.subtx_depth -= 1;
+        let err = match result {
+            Err(e) if !crate::rowlock::retry_pending() => e,
+            done => return done, // także błąd, po którym cała instrukcja zacznie się od nowa
+        };
+        let caught = match &err {
+            Error::Sql(e) => (**e).clone(),
+            Error::KeyTooLarge { .. } | Error::ValueTooLarge { .. } => SqlError::new(err.sqlstate(), err.to_string()),
+            _ => return Err(err), // błąd dysku i uszkodzony plik kończą transakcję
+        };
+        let Some(handler) = b.handlers.iter().find(|h| h.conditions.iter().any(|c| cond_matches(c, caught.code))) else {
+            return Err(err);
+        };
+        if let Some(m) = &mark {
+            self.cx.source.borrow_mut().write_with(&mut |w| {
+                w.rollback_to(m);
+                catalog::keep_sequences(w)
+            })?;
+            self.schema_may_change();
+        }
+        if let (Some(d), Some(saved)) = (self.host.deferred, saved_deferred) {
+            *lock(d) = saved;
+        }
+        self.slots[handler.sqlstate_var] = Slot::Value(Value::Text(caught.code.to_string()));
+        self.slots[handler.sqlerrm_var] = Slot::Value(Value::Text(caught.message.clone()));
+        self.active_errors.push(caught);
+        let handled = self.list(&handler.body);
+        self.active_errors.pop();
+        handled
     }
 
     /// Wartość początkowa zmiennej, nadawana przy każdym wejściu do bloku.
@@ -866,6 +1157,7 @@ impl Run<'_> {
             SlotType::Row(shape) => Slot::Row(Some(shape.clone()), vec![Value::Null; shape.len()]),
             SlotType::Free => Slot::Row(None, Vec::new()),
             SlotType::Is(_) => Slot::Value(Value::Null),
+            SlotType::Cursor => Slot::Cursor(CursorVar::Null),
         };
         match default {
             Some(s) => self.assign(&Place { var, field: None }, s),
@@ -917,8 +1209,9 @@ impl Run<'_> {
 
     fn result(&mut self, value: Option<&Snippet>) -> Result<Flow> {
         let Some(s) = value else { return Ok(Flow::Return(Value::Text(String::new()))) };
-        let (v, _) = self.eval(s, Some(self.f.returns))?;
-        convert(v, self.f.returns).map(Flow::Return)
+        let to = self.returns.unwrap_or(DataType::Text);
+        let (v, _) = self.eval(s, Some(to))?;
+        convert(v, to).map(Flow::Return)
     }
 
     fn return_record(&mut self, var: Option<usize>) -> Result<Flow> {
@@ -971,7 +1264,7 @@ impl Run<'_> {
             Stmt::Raise(r) => self.raise(r)?,
             Stmt::Assert(condition, message) => self.assert(condition, message.as_ref())?,
             Stmt::Perform(s) => {
-                if is_dml_snippet(s) {
+                if self.writes(s)? {
                     let (count, rows) = self.exec_dml(s)?;
                     let n = rows.map_or(count, |(_, r)| r.len() as u64);
                     self.row_count = n;
@@ -997,6 +1290,25 @@ impl Run<'_> {
                 let n = i64::try_from(self.row_count).unwrap_or(i64::MAX);
                 places.iter().try_for_each(|p| self.set(p, Value::BigInt(n)))?;
             }
+            Stmt::StackedDiagnostics(items) => self.stacked_diagnostics(items)?,
+            Stmt::Reraise => {
+                let err = self
+                    .active_errors
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| sql_err("0Z002", "RAISE without parameters cannot be used outside an exception handler"))?;
+                return Err(Error::Sql(Box::new(err)));
+            }
+            Stmt::Execute(e) => self.execute_stmt(e)?,
+            Stmt::Open(o) => self.open_cursor(o)?,
+            Stmt::Fetch(f) => self.fetch_cursor(f)?,
+            Stmt::Move(m) => self.move_cursor(m)?,
+            Stmt::Close(var) => self.close_cursor(*var)?,
+            Stmt::Call(c) => self.call_stmt(c)?,
+            Stmt::Do(body) => self.do_stmt(body)?,
+            Stmt::Command(text) => self.row_count = self.run_text(text, Vec::new())?.0,
+            Stmt::Commit => self.tx_end(true)?,
+            Stmt::Rollback => self.tx_end(false)?,
             _ => {} // NULL; resztę obsługuje `list`
         }
         Ok(Flow::Next)
@@ -1008,12 +1320,14 @@ impl Run<'_> {
             Statement::Update(_) => "UPDATE",
             Statement::Delete { .. } => "DELETE",
             Statement::Merge(_) => "MERGE",
+            Statement::Select(s) if s.with.is_empty() => "SELECT",
             _ => "WITH",
         };
         if self.host.read_only_fn {
             return Err(sql_err("0A000", format!("{verb} is not allowed in a non-volatile function")));
         }
         let live = LivePlNames { run: self.frame(), scope: s.scope };
+        let in_use = InUse::statement(&s.parsed.stmt, self.host.in_use);
         let mut count = 0u64;
         let mut returned = None;
         let mut source = self.cx.source.borrow_mut();
@@ -1028,6 +1342,8 @@ impl Run<'_> {
                 changes: None,
                 deferred: self.host.deferred,
                 vars: Some(&live),
+                tx_control: false,
+                in_use: Some(&in_use),
             };
             let out = exec::execute_in_fn(w, env, &s.parsed)?;
             count = out.count;
@@ -1068,7 +1384,7 @@ impl Run<'_> {
     }
 
     fn select(&mut self, s: &Snippet, into: &Target, strict: bool) -> Result<()> {
-        if is_dml_snippet(s) {
+        if self.writes(s)? {
             let (_, returned) = self.exec_dml(s)?;
             let Some((shape, list)) = returned else {
                 return Err(sql_err("42601", "query has no destination for result data"));
@@ -1192,6 +1508,8 @@ impl Run<'_> {
             }
             LoopKind::Numbers { var, from, to, by, reverse } => self.numbers(l, *var, [Some(from), Some(to), by.as_ref()], *reverse),
             LoopKind::Query(target, s) => self.rows(l, target, s),
+            LoopKind::Execute { target, query, using } => self.execute_loop(l, target, query, using),
+            LoopKind::Cursor { target, cursor, args } => self.cursor_loop(l, target, *cursor, args),
             LoopKind::Array { target, slice, array } => self.array(l, target, *slice, array),
         }
     }
@@ -1230,37 +1548,14 @@ impl Run<'_> {
 
     #[inline(never)]
     fn rows(&mut self, l: &Loop, target: &Target, s: &Snippet) -> Result<Flow> {
-        let buffered: Option<(Arc<Shape>, Vec<Vec<Value>>)> = if is_dml_snippet(s) {
-            let (_, returned) = self.exec_dml(s)?;
-            Some(returned.ok_or_else(|| sql_err("42601", "query does not return rows"))?)
-        } else if self.code.has_writes && self.cx.source.borrow().is_writable() {
-            let (mut query, shape, seqs) = self.open(s)?;
-            let mut list = Vec::new();
-            while let Some(row) = query.next(&self.cx)? {
-                list.push(row);
-            }
-            self.save_seqs(&seqs)?;
-            Some((shape, list))
+        // treść pętli albo funkcja, którą woła, może zmienić czytaną tabelę
+        let buffered = if is_dml_snippet(s) || (self.code.has_writes || !self.code.calls.is_empty()) && self.cx.source.borrow().is_writable() {
+            Some(self.materialize_snippet(s)?)
         } else {
             None
         };
-        if let Some((shape, list)) = buffered {
-            let (mut rows, mut out) = (0u64, Flow::Next);
-            if list.is_empty() {
-                self.store(target, &shape, None)?;
-            } else {
-                for row in list {
-                    interrupt::check()?;
-                    rows += 1;
-                    self.store(target, &shape, Some(row))?;
-                    if let Some(flow) = self.turn(l)? {
-                        out = flow;
-                        break;
-                    }
-                }
-            }
-            self.set_found(rows > 0);
-            return Ok(out);
+        if let Some(rows) = buffered {
+            return self.over_rows(l, target, rows);
         }
         let (mut query, shape, seqs) = self.open(s)?;
         // treść pętli liczy własne zapytania w tym samym kontekście, więc stan tego odkładamy na bok
@@ -1285,6 +1580,25 @@ impl Run<'_> {
             self.cx.swap(&mut state);
         }
         self.set_found(rows > 0);
+        Ok(out)
+    }
+
+    /// Pętla po wierszach zebranych wcześniej.
+    fn over_rows(&mut self, l: &Loop, target: &Target, (shape, list): DmlRows) -> Result<Flow> {
+        let found = !list.is_empty();
+        if !found {
+            self.store(target, &shape, None)?;
+        }
+        let mut out = Flow::Next;
+        for row in list {
+            interrupt::check()?;
+            self.store(target, &shape, Some(row))?;
+            if let Some(flow) = self.turn(l)? {
+                out = flow;
+                break;
+            }
+        }
+        self.set_found(found);
         Ok(out)
     }
 
@@ -1320,6 +1634,428 @@ impl Run<'_> {
         }
         self.set_found(found);
         Ok(out)
+    }
+
+    // ------------------------------------------------------------ 21g: EXCEPTION, EXECUTE, kursory, CALL, DO, COMMIT/ROLLBACK
+
+    #[inline(never)]
+    fn stacked_diagnostics(&mut self, items: &[(Place, StackedItem)]) -> Result<()> {
+        let err = self
+            .active_errors
+            .last()
+            .cloned()
+            .ok_or_else(|| sql_err("0Z002", "GET STACKED DIAGNOSTICS cannot be used outside an exception handler"))?;
+        for (place, item) in items {
+            let text = match item {
+                StackedItem::ReturnedSqlstate => err.code.to_string(),
+                StackedItem::MessageText => err.message.clone(),
+                StackedItem::PgExceptionDetail => err.detail.clone().unwrap_or_default(),
+                StackedItem::PgExceptionHint => err.hint.clone().unwrap_or_default(),
+            };
+            self.set(place, Value::Text(text))?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn run_dynamic(&mut self, query: &Snippet, using: &[Snippet]) -> Result<(u64, Option<DmlRows>)> {
+        let (sql_val, _) = self.eval(query, Some(DataType::Text))?;
+        if sql_val.is_null() {
+            return Err(sql_err("22004", "query string argument of EXECUTE is null"));
+        }
+        let sql = piece(&sql_val);
+        let mut params = Vec::with_capacity(using.len());
+        for u in using {
+            params.push(self.eval(u, None)?.0);
+        }
+        self.run_text(&sql, params)
+    }
+
+    /// Instrukcja, której tekst nie widzi zmiennych funkcji: treść `EXECUTE` albo zmiana schematu.
+    #[inline(never)]
+    fn run_text(&mut self, sql: &str, params: Vec<Value>) -> Result<(u64, Option<DmlRows>)> {
+        check_depth()?;
+        let parsed = parser::parse(sql)?;
+        match &parsed.stmt {
+            Statement::Savepoint(_) | Statement::Vacuum(_) | Statement::Backup(_) | Statement::Set { .. } | Statement::Reset { .. } | Statement::Show { .. } => {
+                return Err(sql_err("0A000", "this statement is not supported in EXECUTE"));
+            }
+            _ => {}
+        }
+        let read_only_select = match &parsed.stmt {
+            Statement::Select(s) => {
+                !s.with.iter().any(|c| c.dml.is_some())
+                    && !parsed.sequences
+                    && parsed.lock.is_none()
+                    && !self.host.shared.stmt_calls_writer(&mut *self.cx.source.borrow_mut(), self.private, &parsed.stmt)?
+            }
+            _ => false,
+        };
+        if read_only_select {
+            let Statement::Select(s) = &parsed.stmt else { unreachable!() };
+            let (plan, shape) = {
+                let mut source = self.cx.source.borrow_mut();
+                let session = Session::new(&mut *source, &self.host.shared.objects, self.private, false);
+                let env = Env {
+                    shared: self.host.shared,
+                    params: &params,
+                    now: &self.now,
+                    private: self.private,
+                    settings: &self.cx.settings,
+                    ctes: None,
+                    changes: None,
+                    deferred: self.host.deferred,
+                    vars: None,
+                    tx_control: false,
+                    in_use: None,
+                };
+                let (plan, columns) = plan::select(env.context(&session), s, &[])?;
+                let shape: Shape = columns.into_iter().map(|c: ColumnInfo| (c.name, c.data_type)).collect();
+                (Arc::new(plan), Arc::new(shape))
+            };
+            // możemy być w pętli po innym zapytaniu, więc jego stan odkładamy na bok
+            let mut state = LoopState::default();
+            self.cx.swap(&mut state);
+            self.cx.start(params);
+            let (mut q, mut list) = (Query::new(plan), Vec::new());
+            let done = loop {
+                match q.next(&self.cx) {
+                    Ok(Some(row)) => list.push(row),
+                    Ok(None) => break Ok(()),
+                    Err(e) => break Err(e),
+                }
+            };
+            self.cx.swap(&mut state);
+            done?;
+            return Ok((list.len() as u64, Some((shape, list))));
+        }
+        if self.host.read_only_fn {
+            return Err(sql_err("0A000", "EXECUTE of a data-modifying statement is not allowed in a non-volatile function"));
+        }
+        let mut count = 0u64;
+        let mut returned = None;
+        let in_use = InUse::statement(&parsed.stmt, self.host.in_use);
+        let mut source = self.cx.source.borrow_mut();
+        let wrote = source.write_with(&mut |w| {
+            let env = Env {
+                shared: self.host.shared,
+                params: &params,
+                now: &self.now,
+                private: w.schema_changed(),
+                settings: &self.cx.settings,
+                ctes: None,
+                changes: None,
+                deferred: self.host.deferred,
+                vars: None,
+                tx_control: false,
+                in_use: Some(&in_use),
+            };
+            let out = exec::execute(w, env, &parsed)?;
+            count = out.count;
+            if let Some(rows) = out.rows {
+                let shape: Arc<Shape> = Arc::new(rows.columns().iter().map(|c| (c.name.clone(), c.data_type)).collect());
+                let list: Vec<Vec<Value>> = rows.map(|r| r.map(|row| row.into_values())).collect::<Result<_>>()?;
+                returned = Some((shape, list));
+            }
+            Ok(())
+        })?;
+        drop(source);
+        if !wrote {
+            return Err(sql_err("25006", "cannot execute statement in a read-only transaction"));
+        }
+        self.schema_may_change();
+        Ok((count, returned))
+    }
+
+    /// `EXECUTE` nie zmienia `FOUND`, tylko `ROW_COUNT` (jak w PostgreSQL).
+    #[inline(never)]
+    fn execute_stmt(&mut self, e: &ExecuteStmt) -> Result<()> {
+        let (count, returned) = self.run_dynamic(&e.query, &e.using)?;
+        self.row_count = returned.as_ref().map_or(count, |(_, list)| list.len() as u64);
+        let Some((target, strict)) = &e.into else { return Ok(()) };
+        let Some((shape, list)) = returned else {
+            return Err(sql_err("42601", "INTO used with a command that cannot return data"));
+        };
+        if *strict && list.is_empty() {
+            return Err(sql_err("P0002", "query returned no rows"));
+        }
+        if *strict && list.len() > 1 {
+            return Err(sql_err("P0003", "query returned more than one row").with_hint("Make sure the query returns a single row, or use LIMIT 1."));
+        }
+        self.store(target, &shape, list.into_iter().next())
+    }
+
+    #[inline(never)]
+    fn execute_loop(&mut self, l: &Loop, target: &Target, query: &Snippet, using: &[Snippet]) -> Result<Flow> {
+        let (_, returned) = self.run_dynamic(query, using)?;
+        let rows = returned.ok_or_else(|| sql_err("42601", "EXECUTE query does not return rows"))?;
+        self.over_rows(l, target, rows)
+    }
+
+    fn materialize_snippet(&mut self, s: &Snippet) -> Result<DmlRows> {
+        if self.writes(s)? {
+            let (_, returned) = self.exec_dml(s)?;
+            returned.ok_or_else(|| sql_err("42601", "query does not return rows"))
+        } else {
+            let (mut query, shape, seqs) = self.open(s)?;
+            let mut list = Vec::new();
+            while let Some(row) = query.next(&self.cx)? {
+                list.push(row);
+            }
+            self.save_seqs(&seqs)?;
+            Ok((shape, list))
+        }
+    }
+
+    #[inline(never)]
+    fn open_bound(&mut self, var: usize, args: &[Snippet]) -> Result<()> {
+        if matches!(&self.slots[var], Slot::Cursor(CursorVar::Open(_))) {
+            return Err(sql_err("42P03", format!("cursor \"{}\" already in use", self.code.vars[var].name)));
+        }
+        let Kind::Cursor(decl) = &self.code.vars[var].kind else {
+            return Err(sql_err("42804", "cursor variable is not a bound cursor"));
+        };
+        for (&pvar, a) in decl.param_vars.iter().zip(args) {
+            let want = self.type_of(&Place { var: pvar, field: None })?;
+            let (v, _) = self.eval(a, Some(want))?;
+            self.set(&Place { var: pvar, field: None }, v)?;
+        }
+        let (shape, rows) = self.materialize_snippet(&decl.query)?;
+        let scroll = decl.scroll;
+        self.slots[var] = Slot::Cursor(CursorVar::Open(Box::new(CursorState { shape, rows, pos: -1, scroll })));
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn open_cursor(&mut self, o: &OpenCursor) -> Result<()> {
+        if let OpenCursor::Bound { var, args } = o {
+            return self.open_bound(*var, args);
+        }
+        let var = match o {
+            OpenCursor::Bound { var, .. } | OpenCursor::Query { var, .. } | OpenCursor::Dynamic { var, .. } => *var,
+        };
+        if matches!(&self.slots[var], Slot::Cursor(CursorVar::Open(_))) {
+            return Err(sql_err("42P03", format!("cursor \"{}\" already in use", self.code.vars[var].name)));
+        }
+        let (shape, rows, scroll) = match o {
+            OpenCursor::Bound { .. } => unreachable!(),
+            OpenCursor::Query { scroll, query, .. } => {
+                let (shape, rows) = self.materialize_snippet(query)?;
+                (shape, rows, *scroll)
+            }
+            OpenCursor::Dynamic { scroll, query, using, .. } => {
+                let (_, returned) = self.run_dynamic(query, using)?;
+                let (shape, rows) = returned.ok_or_else(|| sql_err("42601", "cursor query does not return rows"))?;
+                (shape, rows, *scroll)
+            }
+        };
+        self.slots[var] = Slot::Cursor(CursorVar::Open(Box::new(CursorState { shape, rows, pos: -1, scroll })));
+        Ok(())
+    }
+
+    /// Przesuwa kursor. Zwraca wiersz, na którym stanął, i liczbę wierszy po drodze (dla `ROW_COUNT`).
+    fn advance_cursor(&mut self, var: usize, dir: &Dir) -> Result<(Option<Vec<Value>>, Arc<Shape>, u64)> {
+        let count = match dir {
+            Dir::Absolute(s) | Dir::Relative(s) | Dir::Forward(Some(s)) | Dir::Backward(Some(s)) => {
+                let v = self.eval(s, Some(DataType::Integer))?.0;
+                let Value::Integer(n) = convert(v, DataType::Integer)? else {
+                    return Err(sql_err("22004", "relative or absolute cursor position is null"));
+                };
+                n as isize
+            }
+            Dir::Backward(None) | Dir::Prior | Dir::Last => -1,
+            Dir::Next | Dir::First | Dir::Forward(None) | Dir::ForwardAll | Dir::BackwardAll => 1,
+        };
+        let cur = match &mut self.slots[var] {
+            Slot::Cursor(CursorVar::Open(cur)) => cur,
+            slot => return Err(not_open(&self.code.vars[var].name, slot)),
+        };
+        let (len, from) = (cur.rows.len() as isize, cur.pos);
+        // ujemna liczba odwraca kierunek
+        let step = match dir {
+            Dir::ForwardAll => len + 1,
+            Dir::BackwardAll => -len - 1,
+            Dir::Backward(Some(_)) => -count,
+            _ => count,
+        };
+        let absolute = matches!(dir, Dir::Absolute(_) | Dir::First | Dir::Last);
+        let to = match step {
+            n if !absolute => (from + n).clamp(-1, len),
+            n if n > 0 => (n - 1).min(len),
+            0 => -1,
+            n => (len + n).max(-1),
+        };
+        let on_row = (0..len).contains(&to);
+        let backward = if absolute { step < 0 || (to <= from && from != -1) } else { step < 0 || (step == 0 && on_row) };
+        if backward && cur.scroll == Some(false) {
+            return Err(sql_err("55000", "cursor can only scan forward").with_hint("Declare it with SCROLL option to enable backward scan."));
+        }
+        cur.pos = to;
+        let passed = match dir {
+            Dir::Forward(Some(_)) | Dir::Backward(Some(_)) | Dir::ForwardAll | Dir::BackwardAll if step > 0 => to.min(len - 1) - from,
+            Dir::Forward(Some(_)) | Dir::Backward(Some(_)) | Dir::ForwardAll | Dir::BackwardAll if step < 0 => from - to.max(0),
+            _ => isize::from(on_row),
+        };
+        Ok((on_row.then(|| cur.rows[to as usize].clone()), cur.shape.clone(), passed.max(0) as u64))
+    }
+
+    #[inline(never)]
+    fn fetch_cursor(&mut self, f: &FetchCursor) -> Result<()> {
+        let (row, shape, moved) = self.advance_cursor(f.var, &f.dir)?;
+        self.row_count = moved;
+        self.set_found(moved > 0);
+        self.store(&f.target, &shape, row)
+    }
+
+    #[inline(never)]
+    fn move_cursor(&mut self, m: &MoveCursor) -> Result<()> {
+        let (_, _, moved) = self.advance_cursor(m.var, &m.dir)?;
+        self.row_count = moved;
+        self.set_found(moved > 0);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn close_cursor(&mut self, var: usize) -> Result<()> {
+        match &mut self.slots[var] {
+            Slot::Cursor(cur @ CursorVar::Open(_)) => {
+                *cur = CursorVar::Closed;
+                Ok(())
+            }
+            slot => Err(not_open(&self.code.vars[var].name, slot)),
+        }
+    }
+
+    #[inline(never)]
+    fn cursor_loop(&mut self, l: &Loop, target: &Target, cursor: usize, args: &[Snippet]) -> Result<Flow> {
+        self.open_bound(cursor, args)?;
+        let Slot::Cursor(CursorVar::Open(cur)) = &self.slots[cursor] else { unreachable!("just opened") };
+        let rows = (cur.shape.clone(), cur.rows.clone());
+        let out = self.over_rows(l, target, rows);
+        self.slots[cursor] = Slot::Cursor(CursorVar::Null);
+        out
+    }
+
+    #[inline(never)]
+    fn call_stmt(&mut self, c: &CallStmt) -> Result<()> {
+        if self.host.read_only_fn {
+            return Err(sql_err("0A000", "CALL is not allowed in a non-volatile function"));
+        }
+        let (mut values, mut types) = (Vec::with_capacity(c.args.len()), Vec::with_capacity(c.args.len()));
+        for a in &c.args {
+            let (v, ty) = self.eval(a, None)?;
+            let ty = if matches!(a.expression(), Some(Expr::String(_) | Expr::Null)) { Ty::Unknown } else { Ty::Is(ty) };
+            types.push((Bound::Const(v.clone()), ty, Derivation::for_ty(ty)));
+            values.push(v);
+        }
+        let list = self.host.shared.objects.functions(&mut *self.cx.source.borrow_mut(), self.private, &c.name.text)?;
+        let f = routine::choose_procedure(&c.name.text, &list, &types)?;
+        let values = values.into_iter().zip(f.types()).map(|(v, to)| convert(v, to)).collect::<Result<_>>()?;
+        let host = self.procedure_host();
+        host.call_procedure(&mut *self.cx.source.borrow_mut(), &self.cx.settings, &f, values)?;
+        self.schema_may_change();
+        Ok(())
+    }
+
+    /// Wywołana procedura może zatwierdzać transakcję, jeśli my możemy.
+    fn procedure_host(&self) -> Host<'_> {
+        let now = *self.now.get_or_init(super::now);
+        Host { tx_control: self.tx_control && self.subtx_depth == 0, ..self.host.nested(now, self.base, false) }
+    }
+
+    #[inline(never)]
+    fn do_stmt(&mut self, body: &str) -> Result<()> {
+        if self.host.read_only_fn {
+            return Err(sql_err("0A000", "DO is not allowed in a non-volatile function"));
+        }
+        check_depth()?;
+        let code = parser::plpgsql::parse(body, &routine::inline_block(), ReturnType::Procedure)?;
+        let host = self.procedure_host();
+        host.call_do(&mut *self.cx.source.borrow_mut(), &self.cx.settings, &code)?;
+        self.schema_may_change();
+        Ok(())
+    }
+
+    /// Po `COMMIT` i `ROLLBACK`: nowa chwila `now()`, a kursory są zamknięte.
+    fn start_transaction(&mut self, now: i64) {
+        self.now = OnceCell::from(now);
+        self.cx.set_now(now);
+        for slot in &mut self.slots {
+            if let Slot::Cursor(cur @ CursorVar::Open(_)) = slot {
+                *cur = CursorVar::Closed;
+            }
+        }
+        routine::schema_changed(); // wycofanie mogło cofnąć także schemat
+    }
+
+    #[inline(never)]
+    fn tx_end(&mut self, commit: bool) -> Result<()> {
+        if !self.tx_control {
+            return Err(sql_err("2D000", "invalid transaction termination"));
+        }
+        if self.subtx_depth > 0 {
+            let verb = if commit { "commit" } else { "roll back" };
+            return Err(sql_err("2D000", format!("cannot {verb} while a subtransaction is active")));
+        }
+        let settings = self.cx.settings.clone();
+        let now = OnceCell::from(*self.now.get_or_init(super::now));
+        let mut source = self.cx.source.borrow_mut();
+        let wrote = source.write_with(&mut |w| {
+            if commit {
+                if let Some(d) = self.host.deferred
+                    && !lock(d).is_empty()
+                {
+                    let env = Env {
+                        shared: self.host.shared,
+                        params: &[],
+                        now: &now,
+                        private: w.schema_changed(),
+                        settings: &settings,
+                        ctes: None,
+                        changes: None,
+                        deferred: Some(d),
+                        vars: None,
+                        tx_control: false,
+                        in_use: None,
+                    };
+                    foreign::check_deferred(w, env, d, true)?;
+                }
+                w.commit_and_continue(settings.waits_for_disk(w.sync_mode()))?;
+            } else {
+                if let Some(d) = self.host.deferred {
+                    *lock(d) = foreign::Deferred::default();
+                }
+                w.rollback_and_continue();
+            }
+            Ok(())
+        })?;
+        drop(source);
+        if !wrote {
+            return Err(sql_err("2D000", "invalid transaction termination"));
+        }
+        self.start_transaction(super::now());
+        Ok(())
+    }
+}
+
+/// Błąd użycia kursora, który nie jest otwarty.
+fn not_open(name: &str, slot: &Slot) -> Error {
+    match slot {
+        Slot::Cursor(CursorVar::Closed) => sql_err("34000", format!("cursor \"{name}\" does not exist")),
+        _ => sql_err("22004", format!("cursor variable \"{name}\" is null")),
+    }
+}
+
+fn cond_matches(c: &Condition, code: &str) -> bool {
+    match c {
+        Condition::Others => code != "57014" && code != "P0004",
+        Condition::Code(want) => {
+            if want.ends_with("000") {
+                code.starts_with(&want[..2])
+            } else {
+                code == *want
+            }
+        }
     }
 }
 

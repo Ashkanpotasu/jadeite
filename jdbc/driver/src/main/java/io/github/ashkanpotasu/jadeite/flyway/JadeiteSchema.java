@@ -29,7 +29,7 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
         return jdbcTemplate.queryForInt("SELECT count(*) FROM information_schema.tables WHERE table_schema = ?", name) == 0
                 && jdbcTemplate.queryForInt("SELECT count(*) FROM information_schema.sequences WHERE sequence_schema = ?", name) == 0
                 && materializedViews().isEmpty()
-                && functions().isEmpty();
+                && routines().isEmpty();
     }
 
     /** Widoki zmaterializowane schematu: jak w PostgreSQL nie ma ich w {@code information_schema}, widać je w metadanych JDBC. */
@@ -43,12 +43,13 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
         return out;
     }
 
-    /** Funkcje jako gotowe do {@code DROP FUNCTION} nazwy z typami argumentów (warianty różnią się tylko nimi). */
-    private List<String> functions() throws SQLException {
-        List<String> out = new ArrayList<>();
-        for (var row : jdbcTemplate.queryForList("SELECT routine_name AS name, specific_name AS signature"
+    /** Funkcje i procedury jako gotowe do {@code DROP FUNCTION}/{@code DROP PROCEDURE} nazwy z typami argumentów. */
+    private List<String[]> routines() throws SQLException {
+        List<String[]> out = new ArrayList<>();
+        for (var row : jdbcTemplate.queryForList("SELECT routine_type AS kind, routine_name AS name, specific_name AS signature"
                 + " FROM information_schema.routines WHERE routine_schema = ?", name)) {
-            out.add(database.quote(name, row.get("name")) + row.get("signature").substring(row.get("name").length()));
+            String sig = database.quote(name, row.get("name")) + row.get("signature").substring(row.get("name").length());
+            out.add(new String[]{row.get("kind"), sig});
         }
         return out;
     }
@@ -107,8 +108,9 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
                 "SELECT sequence_name FROM information_schema.sequences WHERE sequence_schema = ?", name)) {
             jdbcTemplate.execute("DROP SEQUENCE " + database.quote(name, s));
         }
-        for (String f : functions()) {
-            jdbcTemplate.execute("DROP FUNCTION IF EXISTS " + f + " CASCADE");
+        for (String[] r : routines()) {
+            String kind = "PROCEDURE".equals(r[0]) ? "PROCEDURE" : "FUNCTION";
+            jdbcTemplate.execute("DROP " + kind + " IF EXISTS " + r[1] + " CASCADE");
         }
     }
 

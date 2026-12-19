@@ -242,12 +242,13 @@ fn definition_errors() {
         ("f() RETURNS int", "BEGIN RAISE no_such_condition; END", "42704"),
         ("f() RETURNS int", "BEGIN RAISE SQLSTATE 'abc'; END", "42601"),
         ("f() RETURNS int", "BEGIN RETURN $1; END", "42P02"),
-        ("f() RETURNS int", "BEGIN RETURN 1; EXCEPTION WHEN OTHERS THEN RETURN 2; END", "0A000"),
-        ("f() RETURNS int", "BEGIN EXECUTE 'SELECT 1'; END", "0A000"),
-        ("f() RETURNS int", "DECLARE c CURSOR FOR SELECT 1; BEGIN END", "0A000"),
-        ("f() RETURNS int", "BEGIN COMMIT; END", "0A000"),
-        ("f() RETURNS int", "BEGIN CREATE TABLE x (a int); END", "0A000"),
+        ("f() RETURNS int", "BEGIN CREATE TABLE x (a int,); END", "42601"),
+        ("f() RETURNS int", "BEGIN SET TIME ZONE 'UTC'; END", "0A000"),
         ("f() RETURNS int", "BEGIN RETURN NEXT 1; END", "0A000"),
+        ("f() RETURNS int", "DECLARE c CURSOR FOR SELECT 1; r record; BEGIN FETCH FORWARD 2 FROM c INTO r; END", "0A000"),
+        ("f() RETURNS int", "BEGIN FETCH x INTO y; END", "42601"),
+        ("f() RETURNS int", "BEGIN NULL; EXCEPTION END", "42601"),
+        ("f() RETURNS int", "BEGIN NULL; EXCEPTION WHEN no_such_name THEN NULL; END", "42704"),
         ("f() RETURNS trigger", "BEGIN RETURN 1; END", "42804"),
     ];
     for (head, body, expected) in cases {
@@ -476,4 +477,557 @@ fn dml_and_sequences() {
     }
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn exceptions() {
+    let db = db(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "CREATE TABLE log (seq SERIAL PRIMARY KEY, msg TEXT)",
+        "INSERT INTO t VALUES (1, 10)",
+    ]);
+    // Basic catch + rollback of writes inside failing block + SQLSTATE/SQLERRM + GET STACKED DIAGNOSTICS
+    db.execute(
+        "CREATE FUNCTION test_exc(kind text) RETURNS text LANGUAGE plpgsql AS $$
+        DECLARE
+            st text;
+            msg text;
+            det text;
+            hnt text;
+        BEGIN
+            INSERT INTO log (msg) VALUES ('before');
+            BEGIN
+                INSERT INTO log (msg) VALUES ('rolled_back');
+                IF kind = 'div' THEN
+                    PERFORM 1 / 0;
+                ELSIF kind = 'dup' THEN
+                    INSERT INTO t VALUES (1, 99);
+                ELSIF kind = 'custom' THEN
+                    RAISE EXCEPTION 'boom' USING ERRCODE = 'U0042', DETAIL = 'd1', HINT = 'h1';
+                ELSIF kind = 'reraise' THEN
+                    RAISE EXCEPTION 'orig' USING ERRCODE = 'U0099';
+                ELSIF kind = 'class' THEN
+                    PERFORM 'nope'::int;
+                END IF;
+                RETURN 'ok';
+            EXCEPTION
+                WHEN division_by_zero THEN
+                    GET STACKED DIAGNOSTICS st = RETURNED_SQLSTATE, msg = MESSAGE_TEXT;
+                    RETURN 'div:' || SQLSTATE || ':' || st;
+                WHEN unique_violation THEN
+                    GET STACKED DIAGNOSTICS det = PG_EXCEPTION_DETAIL;
+                    RETURN 'dup:' || SQLSTATE || ':' || (det <> '');
+                WHEN data_exception THEN
+                    RETURN 'class:' || SQLSTATE;
+                WHEN SQLSTATE 'U0042' THEN
+                    GET STACKED DIAGNOSTICS st = RETURNED_SQLSTATE, msg = MESSAGE_TEXT, det = PG_EXCEPTION_DETAIL, hnt = PG_EXCEPTION_HINT;
+                    RETURN st || ':' || msg || ':' || det || ':' || hnt;
+                WHEN OTHERS THEN
+                    RAISE;
+            END;
+        END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(one(&db, "SELECT test_exc('div')"), "div:22012:22012");
+    assert_eq!(one(&db, "SELECT test_exc('dup')"), "dup:23505:true");
+    assert_eq!(one(&db, "SELECT test_exc('class')"), "class:22P02");
+    assert_eq!(one(&db, "SELECT test_exc('custom')"), "U0042:boom:d1:h1");
+    assert_eq!(fail(&db, "SELECT test_exc('reraise')").code, "U0099");
+    // Writes inside failing EXCEPTION blocks were rolled back; outer 'before' survived
+    assert_eq!(rows(&db, "SELECT msg FROM log WHERE msg = 'rolled_back'"), Vec::<String>::new());
+    assert_eq!(one(&db, "SELECT count(*) FROM log WHERE msg = 'before'"), "4"); // 'reraise' wycofał całą instrukcję
+
+    // WHEN OTHERS does NOT catch ASSERT failure (P0004)
+    db.execute(
+        "CREATE FUNCTION uncaught_assert() RETURNS int LANGUAGE plpgsql AS $$
+        BEGIN
+            BEGIN
+                ASSERT false, 'bad';
+            EXCEPTION WHEN OTHERS THEN
+                RETURN 99;
+            END;
+            RETURN 1;
+        END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(fail(&db, "SELECT uncaught_assert()").code, "P0004");
+
+    // Nested EXCEPTION blocks
+    db.execute(
+        "CREATE FUNCTION nested_exc() RETURNS text LANGUAGE plpgsql AS $$
+        BEGIN
+            BEGIN
+                BEGIN
+                    PERFORM 1 / 0;
+                EXCEPTION WHEN unique_violation THEN
+                    RETURN 'wrong';
+                END;
+            EXCEPTION WHEN division_by_zero THEN
+                RETURN 'outer:' || SQLSTATE;
+            END;
+            RETURN 'none';
+        END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(one(&db, "SELECT nested_exc()"), "outer:22012");
+
+    // EXCEPTION inside a trigger rolls back only the failing subtransaction
+    db.execute(
+        "CREATE FUNCTION safe_log() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            BEGIN
+                INSERT INTO t VALUES (1, 0);
+            EXCEPTION WHEN unique_violation THEN
+                INSERT INTO log (msg) VALUES ('caught_in_trigger');
+            END;
+            RETURN NEW;
+        END $$",
+        &[],
+    ).unwrap();
+    db.execute("CREATE TABLE items (id INT PRIMARY KEY)", &[]).unwrap();
+    db.execute("CREATE TRIGGER items_bi BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION safe_log()", &[]).unwrap();
+    db.execute("INSERT INTO items VALUES (1)", &[]).unwrap();
+    assert_eq!(one(&db, "SELECT count(*) FROM items"), "1");
+    assert_eq!(one(&db, "SELECT count(*) FROM log WHERE msg = 'caught_in_trigger'"), "1");
+}
+
+#[test]
+fn dynamic_execute() {
+    let db = db(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+    ]);
+    db.execute(
+        "CREATE FUNCTION dyn_ops(tbl text, min_v int) RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE
+            res int;
+            cnt bigint;
+            r record;
+            total int := 0;
+        BEGIN
+            EXECUTE 'SELECT sum(v) FROM ' || tbl || ' WHERE v >= $1' INTO STRICT res USING min_v;
+            EXECUTE 'UPDATE ' || tbl || ' SET v = v + $1 WHERE id = $2' USING 5, 1;
+            GET DIAGNOSTICS cnt = ROW_COUNT;
+            IF cnt <> 1 OR FOUND THEN -- EXECUTE nie zmienia FOUND
+                RAISE EXCEPTION 'bad row count %', cnt;
+            END IF;
+            -- EXECUTE SELECT without INTO discards rows cleanly
+            EXECUTE 'SELECT * FROM ' || tbl;
+            GET DIAGNOSTICS cnt = ROW_COUNT;
+            IF cnt <> 3 THEN
+                RAISE EXCEPTION 'bad select row count %', cnt;
+            END IF;
+            FOR r IN EXECUTE 'SELECT v FROM ' || tbl || ' ORDER BY id' LOOP
+                total := total + r.v;
+            END LOOP;
+            RETURN res + total;
+        END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(one(&db, "SELECT dyn_ops('t', 20)"), "115"); // 50 + (15 + 20 + 30)
+
+    // NULL query string -> 22004
+    db.execute("CREATE FUNCTION dyn_null() RETURNS void LANGUAGE plpgsql AS $$ BEGIN EXECUTE NULL; END $$", &[]).unwrap();
+    assert_eq!(fail(&db, "SELECT dyn_null()").code, "22004");
+
+    // INTO with non-returning command -> 42601
+    db.execute("CREATE FUNCTION dyn_bad_into() RETURNS int LANGUAGE plpgsql AS $$ DECLARE x int; BEGIN EXECUTE 'DELETE FROM t WHERE id = 999' INTO x; RETURN x; END $$", &[]).unwrap();
+    assert_eq!(fail(&db, "SELECT dyn_bad_into()").code, "42601");
+
+    // Disallowed statements in EXECUTE -> 0A000
+    for stmt in ["SAVEPOINT sp", "VACUUM", "SET TIME ZONE UTC", "BACKUP TO ''x.jdt''"] {
+        db.execute(&format!("CREATE OR REPLACE FUNCTION dyn_disallowed() RETURNS void LANGUAGE plpgsql AS $$ BEGIN EXECUTE '{stmt}'; END $$"), &[]).unwrap();
+        assert_eq!(fail(&db, "SELECT dyn_disallowed()").code, "0A000", "{stmt}");
+    }
+
+    // STABLE function cannot run modifying EXECUTE -> 0A000
+    db.execute("CREATE FUNCTION dyn_stable_write() RETURNS void STABLE LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'INSERT INTO t VALUES (99, 99)'; END $$", &[]).unwrap();
+    assert_eq!(fail(&db, "SELECT dyn_stable_write()").code, "0A000");
+
+    // Dynamic DDL inside EXECUTE + rollback via EXCEPTION block (verifies Run.private cache safety)
+    db.execute(
+        "CREATE FUNCTION dyn_ddl_rollback() RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE n int;
+        BEGIN
+            BEGIN
+                EXECUTE 'CREATE TABLE tmp_dyn (a INT PRIMARY KEY)';
+                EXECUTE 'INSERT INTO tmp_dyn VALUES (1), (2)';
+                EXECUTE 'SELECT count(*) FROM tmp_dyn' INTO n;
+                RAISE EXCEPTION 'undo ddl %', n;
+            EXCEPTION WHEN raise_exception THEN
+                NULL;
+            END;
+            RETURN n;
+        END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(one(&db, "SELECT dyn_ddl_rollback()"), "2");
+    assert_eq!(fail(&db, "SELECT * FROM tmp_dyn").code, "42P01");
+}
+
+#[test]
+fn cursors() {
+    let db = db(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+    ]);
+    db.execute(
+        "CREATE FUNCTION cur_scroll(min_id int) RETURNS text LANGUAGE plpgsql AS $$
+        DECLARE
+            c SCROLL CURSOR (p int) FOR SELECT id, v FROM t WHERE id >= p ORDER BY id;
+            r record;
+            out text := '';
+        BEGIN
+            OPEN c(min_id);
+            FETCH NEXT FROM c INTO r;
+            out := out || r.id;
+            FETCH LAST FROM c INTO r;
+            out := out || ',' || r.id;
+            FETCH PRIOR FROM c INTO r;
+            out := out || ',' || r.id;
+            FETCH FIRST FROM c INTO r;
+            out := out || ',' || r.id;
+            FETCH ABSOLUTE 2 FROM c INTO r;
+            out := out || ',' || r.id;
+            FETCH RELATIVE 1 FROM c INTO r;
+            out := out || ',' || r.id;
+            MOVE BACKWARD 2 FROM c;
+            FETCH NEXT FROM c INTO r;
+            out := out || ',' || r.id;
+            CLOSE c;
+            RETURN out;
+        END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(one(&db, "SELECT cur_scroll(1)"), "1,4,3,1,2,3,2");
+
+    // Unbound refcursor + dynamic OPEN + FOR loop over bound cursor
+    db.execute(
+        "CREATE FUNCTION cur_ref_and_for() RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE
+            rc refcursor;
+            bc CURSOR FOR SELECT v FROM t ORDER BY id;
+            r record;
+            s int := 0;
+        BEGIN
+            OPEN rc FOR EXECUTE 'SELECT v FROM t WHERE id > $1 ORDER BY id' USING 2;
+            LOOP
+                FETCH rc INTO r;
+                EXIT WHEN NOT FOUND;
+                s := s + r.v;
+            END LOOP;
+            CLOSE rc;
+            FOR r IN bc LOOP
+                s := s + r.v;
+            END LOOP;
+            RETURN s;
+        END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(one(&db, "SELECT cur_ref_and_for()"), "170"); // (30+40) + (10+20+30+40)
+
+    // NO SCROLL rejects backward scan (55000)
+    db.execute(
+        "CREATE FUNCTION cur_noscroll() RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE
+            c NO SCROLL CURSOR FOR SELECT id FROM t ORDER BY id;
+            x int;
+        BEGIN
+            OPEN c;
+            FETCH FIRST FROM c INTO x; -- świeżo otwarty kursor stoi przed pierwszym wierszem, więc to ruch w przód
+            FETCH ABSOLUTE 3 FROM c INTO x;
+            IF x <> 3 THEN RETURN x; END IF;
+            FETCH FIRST FROM c INTO x;
+            RETURN x;
+        END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(fail(&db, "SELECT cur_noscroll()").code, "55000");
+
+    // Already open (42P03) and not open (34000)
+    db.execute(
+        "CREATE FUNCTION cur_dup_open() RETURNS void LANGUAGE plpgsql AS $$
+        DECLARE c CURSOR FOR SELECT id FROM t;
+        BEGIN OPEN c; OPEN c; END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(fail(&db, "SELECT cur_dup_open()").code, "42P03");
+
+    db.execute(
+        "CREATE FUNCTION cur_closed() RETURNS void LANGUAGE plpgsql AS $$
+        DECLARE c CURSOR FOR SELECT id FROM t;
+        BEGIN CLOSE c; END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(fail(&db, "SELECT cur_closed()").code, "22004"); // jeszcze nieotwarty
+    db.execute(
+        "CREATE FUNCTION cur_twice() RETURNS void LANGUAGE plpgsql AS $$
+        DECLARE c CURSOR FOR SELECT id FROM t;
+        BEGIN OPEN c; CLOSE c; CLOSE c; END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(fail(&db, "SELECT cur_twice()").code, "34000");
+
+    // ROW_COUNT po MOVE: ile wierszy minięto; ujemna liczba odwraca kierunek
+    db.execute(
+        "CREATE FUNCTION cur_moves() RETURNS text LANGUAGE plpgsql AS $$
+        DECLARE
+            c SCROLL CURSOR FOR SELECT id FROM t ORDER BY id;
+            n bigint;
+            x int;
+            out text := '';
+        BEGIN
+            OPEN c;
+            MOVE FORWARD 2 FROM c;
+            GET DIAGNOSTICS n = ROW_COUNT;
+            FETCH RELATIVE 0 FROM c INTO x;
+            out := out || n || '/' || x;
+            MOVE FORWARD 10 FROM c;
+            GET DIAGNOSTICS n = ROW_COUNT;
+            out := out || ' ' || n || '/' || FOUND;
+            MOVE FORWARD 10 FROM c;
+            GET DIAGNOSTICS n = ROW_COUNT;
+            out := out || ' ' || n || '/' || FOUND;
+            MOVE FORWARD -3 FROM c;
+            GET DIAGNOSTICS n = ROW_COUNT;
+            FETCH RELATIVE 0 FROM c INTO x;
+            out := out || ' ' || n || '/' || x;
+            MOVE BACKWARD ALL FROM c;
+            GET DIAGNOSTICS n = ROW_COUNT;
+            FETCH c INTO x;
+            out := out || ' ' || n || '/' || x;
+            FETCH ABSOLUTE -2 FROM c INTO x;
+            out := out || ' ' || x;
+            FETCH ABSOLUTE 9 FROM c INTO x;
+            RETURN out || ' ' || (x IS NULL);
+        END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(one(&db, "SELECT cur_moves()"), "2/2 2/true 0/false 3/2 1/1 3 true");
+}
+
+/// `RAISE` bez parametrów i `GET STACKED DIAGNOSTICS` poza obsługą błędu, błędy rdzenia bez kodu SQL i blok bez zapisów.
+#[test]
+fn exception_details() {
+    let db = db(&["CREATE TABLE t (id TEXT PRIMARY KEY)"]);
+    assert_eq!(fail(&db, "DO $$ BEGIN RAISE; END $$").code, "0Z002");
+    assert_eq!(fail(&db, "DO $$ DECLARE s text; BEGIN GET STACKED DIAGNOSTICS s = MESSAGE_TEXT; END $$").code, "0Z002");
+    // za długi klucz (błąd spoza warstwy SQL)
+    db.execute("DO $$ BEGIN INSERT INTO t VALUES (repeat('x', 1000)); EXCEPTION WHEN program_limit_exceeded THEN INSERT INTO t VALUES (SQLSTATE); END $$", &[])
+        .unwrap();
+    assert_eq!(one(&db, "SELECT id FROM t"), "54000");
+
+    // typowe „spróbuj zamienić”: działa też w transakcji tylko do odczytu
+    db.execute(
+        "CREATE FUNCTION try_int(s text) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$
+         BEGIN RETURN s::int; EXCEPTION WHEN invalid_text_representation THEN RETURN NULL; END $$",
+        &[],
+    )
+    .unwrap();
+    let read = db.read();
+    let got: Vec<String> = read.query("SELECT coalesce(try_int(x), -1) FROM unnest(ARRAY['1', 'a', '3']) x", &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect();
+    assert_eq!(got, ["1", "-1", "3"]);
+
+    // zmienne zachowują wartości sprzed błędu, zapisy nie; ustawia je też błąd w obsłudze innego błędu
+    db.execute("CREATE TABLE log (msg text)", &[]).unwrap();
+    db.execute(
+        "DO $$
+         DECLARE n int := 0;
+         BEGIN
+             FOR i IN 1..3 LOOP
+                 BEGIN
+                     n := n + 1;
+                     INSERT INTO log VALUES ('row ' || i);
+                     IF i = 2 THEN RAISE unique_violation; END IF;
+                 EXCEPTION WHEN unique_violation THEN
+                     BEGIN
+                         RAISE EXCEPTION 'inner';
+                     EXCEPTION WHEN OTHERS THEN
+                         INSERT INTO log VALUES (SQLERRM || ' ' || n);
+                     END;
+                     INSERT INTO log VALUES (SQLSTATE);
+                 END;
+             END LOOP;
+         END $$",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(rows(&db, "SELECT msg FROM log"), ["row 1", "inner 2", "23505", "row 3"]);
+    db.check_integrity().unwrap();
+}
+
+/// `EXECUTE` zmieniające tabelę, której używa instrukcja w toku: 55006 jak w PostgreSQL. Bez tej kontroli strony zwolnione przez DDL
+/// dostałyby jeszcze wiersze, a nowy indeks nie znałby wierszy zapisanych później.
+#[test]
+fn tables_in_use_cannot_be_rebuilt() {
+    let setup = || {
+        db(&[
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+            "CREATE INDEX ix ON t (v)",
+            "INSERT INTO t SELECT g, g * 10 FROM generate_series(1, 1000) g",
+            "CREATE VIEW vw AS SELECT id, v FROM t",
+            "CREATE TABLE child (id INT REFERENCES t ON DELETE CASCADE)",
+            "CREATE TABLE other (a INT)",
+        ])
+    };
+    let ddl = [
+        "DROP TABLE t CASCADE",
+        "TRUNCATE t CASCADE",
+        "CREATE INDEX ix2 ON t (v)",
+        "DROP INDEX ix",
+        "REINDEX TABLE t",
+        "ALTER TABLE t ADD COLUMN z int DEFAULT 5",
+        "DROP TRIGGER a ON t",
+    ];
+    for ddl in ddl {
+        let run = |when: &str, sql: &str| {
+            let db = setup();
+            db.execute(&format!("CREATE FUNCTION g(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF x = 3 THEN EXECUTE '{ddl}'; END IF; RETURN x; END $$"), &[]).unwrap();
+            db.execute("CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.id = 1003 THEN PERFORM g(3); END IF; RETURN NEW; END $$", &[]).unwrap();
+            db.execute("CREATE FUNCTION h() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE n bigint; BEGIN SELECT sum(g(id)) INTO n FROM vw; RETURN n; END $$", &[]).unwrap();
+            db.execute("CREATE FUNCTION e() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE n bigint := (SELECT sum(g(id)) FROM t); BEGIN RETURN n; END $$", &[]).unwrap();
+            db.execute(&format!("CREATE TRIGGER a {when} ON t FOR EACH ROW EXECUTE FUNCTION tg()"), &[]).unwrap();
+            let e = db.execute(sql, &[]).or_else(|e| if e.sqlstate() == "0A000" || sql.starts_with("SELECT") { db.query(sql, &[]).map(|r| r.count() as u64) } else { Err(e) }).unwrap_err();
+            assert_eq!(e.sqlstate(), "55006", "{ddl}: {sql}: {e}");
+            db.check_integrity().unwrap();
+            assert_eq!(one(&db, "SELECT count(*) FROM t"), "1000", "{ddl}: {sql}");
+        };
+        run("BEFORE INSERT", "INSERT INTO t SELECT g, g FROM generate_series(1001, 1005) g");
+        run("AFTER INSERT", "INSERT INTO t SELECT g, g FROM generate_series(1001, 1005) g");
+        run("BEFORE INSERT", "SELECT sum(g(id)) FROM t");
+        run("BEFORE INSERT", "SELECT sum(g(id)) FROM vw");
+        run("BEFORE INSERT", "UPDATE t SET v = g(id) WHERE id < 10");
+        run("BEFORE INSERT", "DELETE FROM t WHERE g(id) = 5");
+        run("BEFORE INSERT", "SELECT h()");
+        run("BEFORE INSERT", "SELECT e()");
+        run("BEFORE INSERT", "INSERT INTO other SELECT g(id) FROM t");
+    }
+    // inna tabela nie przeszkadza, także nowa tabela z wyzwalacza (częsty wzorzec: partycje tworzone w locie)
+    let db = setup();
+    db.execute("CREATE FUNCTION part() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'CREATE TABLE IF NOT EXISTS part_' || NEW.v || ' (id int)'; EXECUTE 'INSERT INTO part_' || NEW.v || ' VALUES ($1)' USING NEW.id; RETURN NEW; END $$", &[]).unwrap();
+    db.execute("CREATE TRIGGER p BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION part()", &[]).unwrap();
+    db.execute("INSERT INTO t VALUES (2001, 1), (2002, 2), (2003, 1)", &[]).unwrap();
+    assert_eq!(rows(&db, "SELECT id FROM part_1"), ["2001", "2003"]);
+    assert_eq!(rows(&db, "SELECT id FROM part_2"), ["2002"]);
+    db.check_integrity().unwrap();
+}
+
+/// Zapytanie w treści funkcji czyta tabelę, którą zmienia wołana przez nie funkcja; schemat zmieniony piętro niżej.
+#[test]
+fn called_functions_change_data_and_schema() {
+    let db = db(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO t SELECT g, g FROM generate_series(1, 1000) g",
+        "CREATE FUNCTION shift(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN UPDATE t SET id = id + 100000 WHERE id = x; RETURN x; END $$",
+        "CREATE FUNCTION by_loop() RETURNS bigint LANGUAGE plpgsql AS $$
+         DECLARE r record; n bigint := 0;
+         BEGIN FOR r IN SELECT id FROM t LOOP PERFORM shift(r.id); n := n + 1; END LOOP; RETURN n; END $$",
+        "CREATE FUNCTION by_perform() RETURNS bigint LANGUAGE plpgsql AS $$
+         DECLARE n bigint; BEGIN PERFORM shift(id) FROM t; GET DIAGNOSTICS n = ROW_COUNT; RETURN n; END $$",
+        "CREATE FUNCTION by_into() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE n bigint; BEGIN SELECT count(shift(id)) INTO n FROM t; RETURN n; END $$",
+        "CREATE FUNCTION by_assign() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE n bigint; BEGIN n := (SELECT count(shift(id)) FROM t); RETURN n; END $$",
+        "CREATE FUNCTION by_cursor() RETURNS bigint LANGUAGE plpgsql AS $$
+         DECLARE c CURSOR FOR SELECT shift(id) AS x FROM t; r record; n bigint := 0; BEGIN FOR r IN c LOOP n := n + 1; END LOOP; RETURN n; END $$",
+    ]);
+    for (i, f) in ["by_loop", "by_perform", "by_into", "by_assign", "by_cursor"].iter().enumerate() {
+        assert_eq!(one(&db, &format!("SELECT {f}()")), "1000", "{f}");
+        assert_eq!(one(&db, "SELECT min(id) || ',' || count(*) FROM t"), format!("{},1000", (i + 1) * 100000 + 1), "{f}");
+        db.check_integrity().unwrap();
+    }
+
+    // to samo bez PL/pgSQL: każda instrukcja czyta stan sprzed siebie
+    db.execute("CREATE TABLE n (a bigint)", &[]).unwrap();
+    for (i, sql) in [
+        "INSERT INTO n SELECT count(shift(id)) FROM t",
+        "INSERT INTO n VALUES ((SELECT count(shift(id)) FROM t))",
+        "UPDATE n SET a = (SELECT count(shift(id)) FROM t)",
+        "DELETE FROM n WHERE a <> (SELECT count(shift(id)) FROM t)",
+        "UPDATE n SET a = x.c FROM (SELECT count(shift(id)) AS c FROM t) x",
+        "DELETE FROM n USING (SELECT count(shift(id)) AS c FROM t) x WHERE a <> x.c",
+        "MERGE INTO n USING (SELECT count(shift(id)) AS c FROM t) x ON a = x.c WHEN MATCHED THEN UPDATE SET a = x.c",
+    ]
+    .iter()
+    .enumerate()
+    {
+        db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(rows(&db, "SELECT DISTINCT a FROM n"), ["1000"], "{sql}");
+        assert_eq!(one(&db, "SELECT min(id) || ',' || count(*) FROM t"), format!("{},1000", (i + 6) * 100000 + 1), "{sql}");
+    }
+    assert_eq!(one(&db, "SELECT (SELECT count(shift(id)) FROM t)"), "1000");
+    db.check_integrity().unwrap();
+
+    // plan zapytania o tabelę zastąpioną przez wołaną funkcję
+    db.execute("CREATE FUNCTION again(n int) RETURNS void LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'DROP TABLE t'; EXECUTE 'CREATE TABLE t (a text, id int)'; EXECUTE 'INSERT INTO t SELECT ''x'', g FROM generate_series(1, $1) g' USING n; END $$", &[]).unwrap();
+    db.execute("CREATE FUNCTION counts() RETURNS text LANGUAGE plpgsql AS $$ DECLARE n int; o text := ''; BEGIN FOR i IN 1..3 LOOP SELECT count(id) INTO n FROM t; o := o || n || ' '; PERFORM again(i); END LOOP; RETURN o; END $$", &[]).unwrap();
+    assert_eq!(one(&db, "SELECT counts()"), "1000 1 2 ");
+    assert_eq!(one(&db, "SELECT count(*) FROM t"), "3");
+
+    // wycofany schemat nie może zostać we wspólnej pamięci
+    db.execute("CREATE FUNCTION reads() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM t'", &[]).unwrap();
+    for end in ["RAISE EXCEPTION 'undo'", "NULL"] {
+        let result = db.execute(&format!("DO $$ DECLARE n bigint; BEGIN PERFORM again(50); n := reads(); IF n <> 50 THEN RAISE 'got %', n; END IF; {end}; END $$"), &[]);
+        assert_eq!(result.is_err(), end != "NULL", "{result:?}");
+        let n = if end == "NULL" { "50" } else { "3" };
+        db.execute("CREATE TABLE IF NOT EXISTS unrelated (a int)", &[]).unwrap();
+        assert_eq!(one(&db, "SELECT reads()"), n);
+        assert_eq!(one(&db, "SELECT count(*) FROM t"), n);
+    }
+    db.check_integrity().unwrap();
+}
+
+/// Numer z sekwencji pobrany w bloku cofniętym przez `EXCEPTION` (albo przed `ROLLBACK TO`) jest zużyty także po ponownym otwarciu.
+#[test]
+fn sequences_survive_subtransaction_rollback() {
+    let path = std::env::temp_dir().join(format!("jadeite-plseq-{}.jdt", std::process::id()));
+    let clean = || {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    };
+    clean();
+    {
+        let db = Db::open(&path).unwrap();
+        db.execute("CREATE SEQUENCE s", &[]).unwrap();
+        db.execute("CREATE TABLE q (id bigint PRIMARY KEY)", &[]).unwrap();
+        db.execute("DO $$ DECLARE x bigint; BEGIN BEGIN x := nextval('s'); PERFORM 1 / 0; EXCEPTION WHEN division_by_zero THEN NULL; END; INSERT INTO q VALUES (x); END $$", &[]).unwrap();
+        let mut tx = db.begin().unwrap();
+        tx.savepoint("p").unwrap();
+        let x = tx.query("SELECT nextval('s')", &[]).unwrap().next().unwrap().unwrap()[0].clone();
+        tx.rollback_to("p").unwrap();
+        tx.execute("INSERT INTO q VALUES ($1)", &[x]).unwrap();
+        tx.commit().unwrap();
+        db.close().unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    db.execute("INSERT INTO q VALUES (nextval('s'))", &[]).unwrap();
+    assert_eq!(rows(&db, "SELECT id FROM q ORDER BY id"), ["1", "2", "3"]);
+    db.check_integrity().unwrap();
+    drop(db);
+    clean();
+}
+
+#[test]
+fn schema_changes_inside_blocks() {
+    // najczęstszy wzór z migracji: zmiana tylko wtedy, gdy jeszcze jej nie ma
+    let db = Db::memory().unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY)", &[]).unwrap();
+    db.execute("INSERT INTO t VALUES (1), (2)", &[]).unwrap();
+    let add = "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 't' AND column_name = 'note') THEN \
+               ALTER TABLE t ADD COLUMN note text DEFAULT 'new'; UPDATE t SET note = 'old' WHERE id = 1; END IF; END $$";
+    db.execute(add, &[]).unwrap();
+    db.execute(add, &[]).unwrap();
+    assert_eq!(rows(&db, "SELECT id, note FROM t ORDER BY id"), ["1|old", "2|new"]);
+    db.execute(
+        "DO $$ DECLARE n int; BEGIN CREATE TABLE a (x int PRIMARY KEY, y int); CREATE INDEX a_y ON a (y); INSERT INTO a SELECT g, g FROM generate_series(1, 5) g; \
+         SELECT count(*) INTO n FROM a WHERE y > 2; TRUNCATE a; INSERT INTO a VALUES (n, n); REINDEX TABLE a; \
+         BEGIN CREATE TABLE t (x int); EXCEPTION WHEN duplicate_table THEN INSERT INTO a VALUES (10, 10); END; \
+         BEGIN DROP TABLE t; RAISE 'back'; EXCEPTION WHEN raise_exception THEN NULL; END; \
+         CREATE FUNCTION twice(n int) RETURNS int LANGUAGE sql AS 'SELECT n * 2'; UPDATE a SET y = twice(y); END $$",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(rows(&db, "SELECT x, y FROM a ORDER BY x"), ["3|6", "10|20"]);
+    assert_eq!(one(&db, "SELECT count(*) FROM t"), "2");
+    assert_eq!(db.execute("DO 'BEGIN DROP TABLE a; PERFORM 1 / 0; END'", &[]).unwrap_err().sqlstate(), "22012");
+    assert_eq!(one(&db, "SELECT count(*) FROM a"), "2");
+    db.check_integrity().unwrap();
 }

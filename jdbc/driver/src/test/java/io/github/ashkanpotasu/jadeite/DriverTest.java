@@ -993,6 +993,48 @@ class DriverTest {
     }
 
     @Test
+    void procedures() throws SQLException {
+        try (Connection c = open(); Connection other = open()) {
+            exec(c, "CREATE TABLE t (id INT PRIMARY KEY, s TEXT)",
+                    "CREATE PROCEDURE add(id INT, s TEXT) LANGUAGE plpgsql AS $$ BEGIN INSERT INTO t VALUES ($1, $2); END $$",
+                    "CREATE PROCEDURE add_both(a INT, b INT) LANGUAGE plpgsql AS $$ BEGIN CALL add(a, 'first'); COMMIT; CALL add(b, 'second'); END $$");
+            try (PreparedStatement p = c.prepareStatement("CALL add(?, ?)")) {
+                assertEquals(Types.INTEGER, p.getParameterMetaData().getParameterType(1));
+                p.setInt(1, 1);
+                p.setString(2, "a");
+                assertFalse(p.execute());
+                assertEquals(0, p.getUpdateCount());
+                p.setInt(1, 2);
+                p.setNull(2, Types.VARCHAR);
+                assertEquals(0, p.executeUpdate());
+                for (int i = 3; i < 6; i++) {
+                    p.setInt(1, i);
+                    p.setString(2, "batch");
+                    p.addBatch();
+                }
+                assertArrayEquals(new int[] {0, 0, 0}, p.executeBatch());
+            }
+            assertEquals("5", one(other, "SELECT count(*) FROM t"));
+            // druga część się nie udaje, pierwsza jest już zatwierdzona
+            try (CallableStatement p = c.prepareCall("CALL add_both(?, ?)")) {
+                p.setInt(1, 10);
+                p.setInt(2, 1);
+                assertEquals("23505", assertThrows(SQLException.class, p::execute).getSQLState());
+            }
+            assertEquals("6", one(other, "SELECT count(*) FROM t"));
+            // w transakcji JDBC procedura należy do niej, a COMMIT w środku jest zabroniony
+            c.setAutoCommit(false);
+            exec(c, "CALL add(20, 'tx')", "DO $$ BEGIN CALL add(21, 'tx'); END $$");
+            assertEquals("6", one(other, "SELECT count(*) FROM t"));
+            c.rollback();
+            assertEquals("2D000", assertThrows(SQLException.class, () -> exec(c, "CALL add_both(30, 31)")).getSQLState());
+            c.rollback();
+            c.setAutoCommit(true);
+            assertEquals("6", one(c, "SELECT count(*) FROM t"));
+        }
+    }
+
+    @Test
     void synchronousCommitCanBeSetPerTransaction() throws SQLException {
         try (Connection c = open(); Connection other = open()) {
             exec(c, "CREATE TABLE t (id INT PRIMARY KEY)");

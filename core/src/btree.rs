@@ -1946,6 +1946,9 @@ impl PageRead for Source<'_> {
             _ => Ok(false),
         }
     }
+    fn has_private_schema(&self) -> bool {
+        matches!(self, Source::Borrowed(p) if p.has_private_schema())
+    }
 }
 
 impl<'a> Iter<'a> {

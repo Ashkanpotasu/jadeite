@@ -497,7 +497,7 @@ pub fn before_rename(w: &mut WriteView, env: Env, relation: &str, column: Option
 }
 
 /// `DROP VIEW` albo `DROP MATERIALIZED VIEW` (`materialized`).
-pub fn drop_views(w: &mut WriteView, names: &[Name], if_exists: bool, cascade: bool, materialized: bool) -> Result<()> {
+pub fn drop_views(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool, cascade: bool, materialized: bool) -> Result<()> {
     let going: Vec<String> = names.iter().map(|n| n.text.clone()).collect();
     let what = if materialized { "materialized view" } else { "view" };
     for n in names {
@@ -512,6 +512,9 @@ pub fn drop_views(w: &mut WriteView, names: &[Name], if_exists: bool, cascade: b
             }
             None if if_exists => continue,
             None => return Err(sql_err_at("42P01", format!("{what} \"{}\" does not exist", n.text), n.pos)),
+        }
+        if materialized {
+            env.check_unused(w, &n.text, "DROP MATERIALIZED VIEW")?;
         }
         before_drop(w, &n.text, None, cascade, &going)?;
         drop_relation(w, &n.text)?;

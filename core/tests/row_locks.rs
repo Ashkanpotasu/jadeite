@@ -287,3 +287,46 @@ fn transfers_with_row_locks_keep_the_total() {
     assert_eq!(value(&db, "SELECT sum(balance) FROM acc"), "8000");
     db.check_integrity().unwrap();
 }
+
+#[test]
+fn procedures_wait_for_locked_rows() {
+    // instrukcja czeka na wiersz poza transakcją i zaczyna się od nowa; EXCEPTION nie może tego przechwycić
+    let db = setup();
+    let bump = "BEGIN INSERT INTO other VALUES (n); BEGIN UPDATE job SET n = job.n + 1 WHERE id = 1; EXCEPTION WHEN OTHERS THEN UPDATE job SET state = 'caught' WHERE id = 2; END; END";
+    db.execute(&format!("CREATE PROCEDURE bump(n int) LANGUAGE plpgsql AS $$ {bump} $$"), &[]).unwrap();
+    let body = bump.replace("VALUES (n)", "VALUES (9)");
+    for (i, sql) in ["CALL bump(7)".to_string(), format!("DO $$ {body} $$")].iter().enumerate() {
+        let a = Conn::new(&db);
+        a.lock("SELECT id FROM job WHERE id = 1 FOR UPDATE").unwrap();
+        let done = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                db.execute(sql, &[]).unwrap();
+                done.store(1, Ordering::SeqCst);
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(done.load(Ordering::SeqCst), 0, "{sql}");
+            a.end();
+        });
+        assert_eq!(value(&db, "SELECT n FROM job WHERE id = 1"), (i + 1).to_string(), "{sql}");
+        assert_eq!(value(&db, "SELECT count(*) FROM other"), (i + 1).to_string(), "{sql}");
+        assert_eq!(value(&db, "SELECT state FROM job WHERE id = 2"), "new", "{sql}");
+    }
+}
+
+#[test]
+fn a_procedure_that_committed_still_waits_for_a_locked_row() {
+    let db = setup();
+    db.execute("CREATE PROCEDURE steps() LANGUAGE plpgsql AS $$ BEGIN INSERT INTO other VALUES (1); COMMIT; UPDATE job SET n = n + 1 WHERE id = 1; END $$", &[]).unwrap();
+    let a = Conn::new(&db);
+    a.lock("SELECT id FROM job WHERE id = 1 FOR UPDATE").unwrap();
+    std::thread::scope(|s| {
+        let t = s.spawn(|| db.execute("CALL steps()", &[]));
+        std::thread::sleep(Duration::from_millis(300));
+        a.end();
+        // ponowienie całej procedury wstawiłoby zatwierdzony wiersz drugi raz (23505)
+        t.join().unwrap().unwrap();
+    });
+    assert_eq!(value(&db, "SELECT n FROM job WHERE id = 1"), "1");
+    assert_eq!(value(&db, "SELECT count(*) FROM other"), "1");
+}

@@ -64,6 +64,8 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, RwLock};
 
+pub(crate) use catalog::keep_sequences;
+use routine::InUse;
 pub use exec::{ColumnInfo, Description, Open, Row, Rows, Settled};
 pub use catalog::KeyOpt;
 pub use interval::{Interval, IntervalFields};
@@ -315,6 +317,11 @@ impl Prepared {
         matches!(self.0.stmt, ast::Statement::Vacuum(_))
     }
 
+    /// Czy instrukcja to `CALL` albo `DO` (może wykonać `COMMIT`/`ROLLBACK`, więc nie powtarzamy jej przy blokadzie).
+    pub fn may_commit(&self) -> bool {
+        matches!(self.0.stmt, ast::Statement::Call { .. } | ast::Statement::Do { .. })
+    }
+
     /// `BACKUP TO` – wykonuje je `Db` na snapshocie, nie executor.
     pub fn is_backup(&self) -> bool {
         matches!(self.0.stmt, ast::Statement::Backup(_))
@@ -430,7 +437,7 @@ impl Shared {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         routine::enter();
         let _zone = zone::enter(&settings.zone);
-        let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None, changes: None, deferred: None, vars: None };
+        let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, in_use: None };
         if let Some(l) = p.lock() {
             let msg = format!("cannot execute SELECT {} in a read-only transaction", l.clause);
             return Err(sql_err("25006", msg));
@@ -452,7 +459,7 @@ impl Shared {
         let clock = OnceCell::new();
         routine::enter();
         let _zone = zone::enter(&settings.zone);
-        let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None, deferred: None, vars: None };
+        let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, in_use: None };
         exec::describe(p, env, &prepared.0.stmt, prepared.returns_rows()).map_err(|e| e.with_char_position(sql))
     }
 
@@ -490,11 +497,25 @@ impl Shared {
         started: Option<i64>,
         settings: &Settings,
         deferred: Option<&Mutex<Deferred>>,
+        tx_control: bool,
     ) -> Result<(u64, Option<Rows<'static>>)> {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         routine::enter();
         let _zone = zone::enter(&settings.zone);
-        let env = exec::Env { shared: self, params, now: &clock, private: w.schema_changed(), settings, ctes: None, changes: None, deferred, vars: None };
+        let in_use = InUse::statement(&p.0.stmt, None);
+        let env = exec::Env {
+            shared: self,
+            params,
+            now: &clock,
+            private: w.schema_changed(),
+            settings,
+            ctes: None,
+            changes: None,
+            deferred,
+            vars: None,
+            tx_control,
+            in_use: Some(&in_use),
+        };
         let out = exec::execute(w, env, &p.0).map_err(|e| e.with_char_position(sql))?;
         Ok((out.count, out.rows.map(|r| r.in_zone(&settings.zone))))
     }
@@ -503,7 +524,7 @@ impl Shared {
     pub fn check_deferred(&self, w: &mut WriteView, settings: &Settings, deferred: &Mutex<Deferred>) -> Result<()> {
         let clock = OnceCell::new();
         let _zone = zone::enter(&settings.zone);
-        let env = exec::Env { shared: self, params: &[], now: &clock, private: w.schema_changed(), settings, ctes: None, changes: None, deferred: None, vars: None };
+        let env = exec::Env { shared: self, params: &[], now: &clock, private: w.schema_changed(), settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, in_use: None };
         foreign::check_deferred(w, env, deferred, true)
     }
 }

@@ -1130,3 +1130,27 @@ Kod: zmiany w `pager.rs`, `btree.rs`, `lib.rs`, `session.rs`, `ffi/src/conn.rs`,
 - **Wyzwalacze `AFTER` i `FOR EACH STATEMENT`:** kodowanie `TriggerTiming::After => 1` i `TriggerLevel::Statement => 1` w `TABLE_VERSION = 8`; pominięte `FOR` domyślnie daje `FOR EACH STATEMENT`; `WHEN` na `STATEMENT` odrzuca odwołania do kolumn (`42P01`). Podpięte `BEFORE STATEMENT`, `AFTER ROW` i `AFTER STATEMENT` we wszystkich ścieżkach zapisu (`INSERT`, `ON CONFLICT DO UPDATE`, `UPDATE`, `UPDATE ... FROM`, `DELETE`, `DELETE` bez `WHERE`, `DELETE ... USING`, `MERGE`, widoki i modyfikujące CTE). `information_schema.triggers` pokazuje `BEFORE`/`AFTER`, `ROW`/`STATEMENT` i numeruje `action_order` osobno dla każdej pary `(timing, event)`.
 - **Kaskady FK i `DEFERRABLE`:** `Effects::settle` drenuje kaskady i `after_rows` w pętli aż obie kolejki będą puste, potem uruchamia `after_stmts`, na końcu `checks`. Kaskady (`ON DELETE/UPDATE CASCADE`, `SET NULL`, `SET DEFAULT`) uruchamiają wyzwalacze `BEFORE ROW` i `AFTER ROW` na tabeli potomnej (nigdy `STATEMENT`); zwrócenie `NULL` w `BEFORE` dziecka ponawia sprawdzenie `Cause::ParentChanged` (`23503`). `Env::deferred` i `Host::deferred` używają `Mutex<Deferred>` (zachowując `Rows<'static>: Send`), więc odłożone klucze obce naruszone w wyzwalaczu lub funkcji czekają na `COMMIT`.
 - **Limit głębokości wyzwalaczy:** `MAX_TRIGGER_DEPTH = 32` (`TriggerGuard` w `routine::Host::call_trigger`), przekroczenie daje `54001`. Testy `deepest_inputs_fit_on_a_small_stack` (400 KiB na macOS ARM) i `recursion_depth_limit` obejmują autorekursję `BEFORE`/`AFTER`, rekurencję wzajemną `a <-> b` oraz rekurencję przez kaskadę `ON UPDATE CASCADE`.
+
+## 21g: `EXCEPTION`, `EXECUTE`, kursory, `DO`, procedury i `CALL` z `COMMIT` (19 grudnia 2026)
+
+Zaczął Antigravity, skończył Claude (przegląd, poprawki, testy). Kod: `sql/{plpgsql,parser/plpgsql,routine,exec,catalog,parser,trigger,ddl,view,matview,mod}.rs`, `pager.rs`, `lib.rs`; testy `core/tests/{plpgsql,procedures,row_locks}.rs`,
+`interrupt.rs`, przypadki w `sql.rs::deepest_inputs_fit_on_a_small_stack` i `corruption.rs`, `DriverTest.procedures`, `FlywayTest`. Format 24 bez nowego numeru: funkcja z flagą `8` to procedura (`format24.jdt` utworzony od nowa, z procedurą i wyzwalaczami).
+
+- **`EXCEPTION`** działa na savepoincie transakcji, zakładanym tylko wtedy, gdy funkcja coś zapisuje albo woła. `WHEN OTHERS` nie łapie `57014` (przerwanie), `P0004` (`ASSERT`), błędów dysku i uszkodzeń. Są `SQLSTATE`, `SQLERRM`,
+  `GET STACKED DIAGNOSTICS` i samo `RAISE`.
+- **`EXECUTE`** (`INTO [STRICT]`, `USING`, w pętli `FOR`) czyta tekst od nowa za każdym razem i nie zmienia `FOUND`. Tą samą drogą idzie zmiana schematu wpisana wprost (`Stmt::Command`): `CREATE`, `ALTER`, `DROP`, `TRUNCATE`,
+  `REFRESH`, `REINDEX`. Wzór z migracji `DO $$ ... IF NOT EXISTS ... THEN ALTER TABLE ... $$` działa.
+- **Kursory**: wynik jest liczony w całości przy `OPEN`; `FETCH`/`MOVE` we wszystkich kierunkach, `SCROLL`, argumenty, `FOR r IN kursor`.
+- **`DO`, procedury, `CALL`**: `COMMIT` i `ROLLBACK` tylko w instrukcji wywołanej poza transakcją, nie pod `EXCEPTION` (`2D000`). Po nich transakcja jest nowa: nowe `now()`, kursory zamknięte.
+
+Błędy znalezione przy przeglądzie, których nie wykryły zielone testy (wszystkie z własnym testem):
+
+- **DDL na tabeli, którą właśnie ktoś czyta albo zmienia**, psuło indeksy i strony. Teraz `55006`, jak w PostgreSQL (`routine::InUse`, `Env::check_unused`).
+- **Zapytanie wołające funkcję, która zmienia czytaną tabelę**, chodziło po zmienianym drzewie (`database corruption`). Dotyczyło też zwykłych instrukcji z 21f: `INSERT ... VALUES ((SELECT f(id) FROM t))`, `UPDATE ... FROM (SELECT f(id) ...)`,
+  `SELECT (SELECT f(id) FROM t)`. Teraz czytają ze snapshotu (`exec::calls_writer`, `exec::reads_tables`).
+- **Plan sprzed zmiany schematu** w wołanej funkcji był używany dalej (`routine::schema_epoch`, `PageRead::has_private_schema`).
+- **Numer z sekwencji wydany w wycofanym bloku** mógł po ponownym otwarciu wyjść drugi raz (`catalog::keep_sequences`).
+- `WHEN OTHERS` mogło połknąć sygnał „wiersz zajęty, zacznij instrukcję od nowa” (`rowlock::retry_pending`).
+- Wtyczka Flyway się nie kompilowała (`functions()` po zmianie nazwy).
+
+Różnica wobec PostgreSQL: w pętli `FOR r IN SELECT ... FROM t` wolno zmienić schemat `t` wprost w treści pętli (wiersze są już w pamięci); PostgreSQL daje `55006`.

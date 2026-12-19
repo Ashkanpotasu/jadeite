@@ -17,12 +17,14 @@ supported); Jadeite never silently does something different.
   Without a year in a `to_date`/`to_timestamp`
   pattern PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008`. In SQL/JSON path, the `id` values from `.keyvalue()` number
   the objects from 0, while PostgreSQL derives them from its internal storage layout. Aggregate `ORDER BY` is not implemented for window functions (`0A000`).
-- **User-defined functions** (0.9.0): `LANGUAGE sql` (one or more statements, including DML and sequences in `VOLATILE` functions) or `LANGUAGE plpgsql`, returning one value, `void`, or `trigger` (PL/pgSQL only). Procedures,
+- **User-defined functions** (0.9.0): `LANGUAGE sql` (one or more statements, including DML and sequences in `VOLATILE` functions) or `LANGUAGE plpgsql`, returning one value, `void`, or `trigger` (PL/pgSQL only).
   `SETOF` / `TABLE` results, `OUT` and `VARIADIC` parameters, parameter defaults and `name => value` arguments are not supported yet (`0A000`, or `42883` for named arguments).
   A function cannot be used in `DEFAULT`, `CHECK`, `USING` or index expressions, and only an `IMMUTABLE` one in `RETURNING`. Recursion is limited to about 30 levels (`54001`).
 - **Triggers** (0.9.0): `BEFORE` / `AFTER` and `FOR EACH ROW` / `FOR EACH STATEMENT` triggers are supported, including foreign-key cascades firing child row triggers and a recursion depth limit of 32 (`54001`). `INSTEAD OF`, `CONSTRAINT TRIGGER`, `TRUNCATE` triggers and `REFERENCING` transition tables are not supported yet (`0A000` at `CREATE` time).
-- **PL/pgSQL** (0.9.0): no `EXCEPTION` blocks, `EXECUTE`, cursors, `RETURN NEXT` / `RETURN QUERY`, or using a whole record as a value (`0A000`). `RAISE NOTICE`, `WARNING` and `INFO` evaluate their
+- **PL/pgSQL** (0.9.0): no `RETURN NEXT` / `RETURN QUERY`, or using a whole record as a value (`0A000`). `RAISE NOTICE`, `WARNING` and `INFO` evaluate their
   arguments, but the message does not reach the client. Errors do not say which line of the function they come from.
+  A cursor reads its whole result when it is opened, and it cannot leave the function (no `refcursor` arguments or results). `EXECUTE` does not accept `SET`, `SAVEPOINT`, `VACUUM` or `BACKUP`.
+  `COMMIT` and `ROLLBACK` work only in a `DO` block or procedure started outside a transaction, and not inside a block with `EXCEPTION` (`2D000`).
   A built-in function cannot be overloaded or replaced. Functions can call each other about 30 levels deep, then `54001`. As in PostgreSQL, dropping a table does not
   drop the functions that read it. A new variant that would change which function an existing view calls is rejected.
 - **Views:** no `TEMP` or `RECURSIVE` views, and the only `WITH (...)` option is `check_option`. `ALTER VIEW` supports
@@ -78,7 +80,7 @@ supported); Jadeite never silently does something different.
 
 ## JDBC
 
-- **Not yet supported:** stored procedure calls (`{call ...}`, output parameters; `prepareCall` accepts plain SQL since 0.7.0), scrollable and updatable result sets.
+- **Not yet supported:** the `{call ...}` escape and output parameters (use `CALL p(?)`; `prepareCall` accepts plain SQL since 0.7.0), scrollable and updatable result sets.
 - **`Blob` and `Clob`** (0.6.0) are in-memory copies of the whole value, not a stream from the file; changes reach the database only through
   `setBlob` / `setClob`.
 - **`Statement.cancel` and `setQueryTimeout`** (0.6.0) do not interrupt an in-memory sort (the statement stops right after it),

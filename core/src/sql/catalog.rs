@@ -80,6 +80,7 @@ const LANGUAGE_PLPGSQL: u8 = 2;
 const RETURNS_VOID: u8 = 2;
 /// Flaga obok `STRICT` (1): funkcja wyzwalacza (`RETURNS trigger`).
 const RETURNS_TRIGGER: u8 = 4;
+const IS_PROCEDURE: u8 = 8;
 const VIEW_VERSION: u8 = 1;
 /// Flagi widoku: `WITH LOCAL CHECK OPTION` albo `WITH CASCADED CHECK OPTION`.
 const CHECK_LOCAL: u8 = 1;
@@ -1452,9 +1453,24 @@ pub fn drop_sequence<P: PageWrite>(pager: &mut P, s: &Sequence) -> Result<()> {
 /// Zapisuje bieżący stan sekwencji w transakcji.
 pub fn save_sequence<P: PageWrite>(pager: &mut P, s: &Sequence) -> Result<()> {
     let state = *lock(&s.state);
-    let mut out = state.last.to_le_bytes().to_vec();
-    out.push(state.called.into());
+    let mut out = [0; 9];
+    out[..8].copy_from_slice(&state.last.to_le_bytes());
+    out[8] = state.called.into();
+    pager.note_sequence(s.id, out);
     BTree::new(pager, Root::Catalog).insert(&state_key(s.id), &out)
+}
+
+/// Po powrocie do savepointu zapisuje od nowa stan użytych sekwencji: wydane numery są już zużyte (mogły zostać np. w zmiennej
+/// PL/pgSQL), więc po ponownym otwarciu bazy nie mogą wyjść drugi raz.
+pub fn keep_sequences(w: &mut crate::pager::WriteView) -> Result<()> {
+    for (id, state) in w.used_sequences().to_vec() {
+        let key = state_key(id);
+        // sekwencja utworzona po savepoincie zniknęła razem z nim; nieużywana wcześniej nie ma jeszcze zapisanego stanu
+        if BTree::new(&mut *w, Root::Catalog).get(&key)?.is_some() || load_sequences(w)?.iter().any(|s| s.id == id) {
+            BTree::new(&mut *w, Root::Catalog).insert(&key, &state)?;
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- pamięć
@@ -1655,6 +1671,7 @@ fn encode_function(f: &Function) -> Vec<u8> {
         ReturnType::Value(_) => 0,
         ReturnType::Void => RETURNS_VOID,
         ReturnType::Trigger => RETURNS_TRIGGER,
+        ReturnType::Procedure => IS_PROCEDURE,
     };
     let mut out = vec![FUNCTION_VERSION, language, volatility, u8::from(f.strict) | ret_flag];
     if let ReturnType::Value(ty) = f.return_type {
@@ -1687,13 +1704,16 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
         _ => return Err(corrupt()),
     };
     let flags = r.u8()?;
-    if flags & !(1 | RETURNS_VOID | RETURNS_TRIGGER) != 0 || flags & (RETURNS_VOID | RETURNS_TRIGGER) == (RETURNS_VOID | RETURNS_TRIGGER) {
+    let kind_bits = RETURNS_VOID | RETURNS_TRIGGER | IS_PROCEDURE;
+    if flags & !(1 | kind_bits) != 0 || (flags & kind_bits).count_ones() > 1 {
         return Err(corrupt());
     }
     let returns = if flags & RETURNS_VOID != 0 {
         ReturnType::Void
     } else if flags & RETURNS_TRIGGER != 0 {
         ReturnType::Trigger
+    } else if flags & IS_PROCEDURE != 0 {
+        ReturnType::Procedure
     } else {
         ReturnType::Value(read_type(&mut r).ok_or_else(corrupt)?)
     };
@@ -1789,9 +1809,10 @@ impl Objects {
         put(&mut k);
     }
 
-    /// `private`: transakcja zmieniła schemat, więc nie może używać wspólnej pamięci.
+    /// `private`: transakcja zmieniła schemat, więc nie może używać wspólnej pamięci. Zmiana mogła przyjść już w trakcie instrukcji
+    /// (`EXECUTE` w wywołanej funkcji), dlatego pytamy też samo źródło stron.
     pub fn table<P: PageRead>(&self, p: &mut P, private: bool, name: &str) -> Result<Option<Arc<Table>>> {
-        let version = p.header().schema_version;
+        let (version, private) = (p.header().schema_version, private || p.has_private_schema());
         if !private && let Some(t) = self.known(version, |k| k.tables.get(name).cloned()) {
             return Ok(Some(t));
         }
@@ -1804,7 +1825,7 @@ impl Objects {
 
     /// Widok o tej nazwie.
     pub fn view<P: PageRead>(&self, p: &mut P, private: bool, name: &str) -> Result<Option<Arc<View>>> {
-        let version = p.header().schema_version;
+        let (version, private) = (p.header().schema_version, private || p.has_private_schema());
         if !private && let Some(v) = self.known(version, |k| k.views.get(name).cloned()) {
             return Ok(v);
         }
@@ -1817,7 +1838,7 @@ impl Objects {
 
     /// Tabele z kluczem obcym do tabeli `name` (także ona sama).
     pub fn referrers<P: PageRead>(&self, p: &mut P, private: bool, name: &str) -> Result<Arc<[Arc<Table>]>> {
-        let version = p.header().schema_version;
+        let (version, private) = (p.header().schema_version, private || p.has_private_schema());
         let find = |m: &HashMap<_, Arc<[Arc<Table>]>>| m.get(name).cloned().unwrap_or_default();
         if !private && let Some(r) = self.known(version, |k| k.referrers.as_ref().map(find)) {
             return Ok(r);
@@ -1841,7 +1862,7 @@ impl Objects {
 
     /// Zbiory nazw (funkcje, widoki), które mogą zmieniać dane (także pośrednio przez inne funkcje lub widoki).
     pub fn writing_objects(&self, p: &mut dyn PageRead, private: bool) -> Result<Arc<(HashSet<String>, HashSet<String>)>> {
-        let version = p.header().schema_version;
+        let (version, private) = (p.header().schema_version, private || p.has_private_schema());
         if !private && let Some(w) = self.known(version, |k| k.writing.clone()) {
             return Ok(w);
         }
@@ -1903,7 +1924,7 @@ impl Objects {
 
     /// Warianty funkcji użytkownika o tej nazwie.
     pub fn functions(&self, p: &mut dyn PageRead, private: bool, name: &str) -> Result<Arc<[Arc<Function>]>> {
-        let version = p.header().schema_version;
+        let (version, private) = (p.header().schema_version, private || p.has_private_schema());
         if !private && let Some(f) = self.known(version, |k| k.functions.get(name).cloned()) {
             return Ok(f);
         }
@@ -1919,7 +1940,7 @@ impl Objects {
         if let Some(b) = collation::builtin(name)? {
             return Ok(Some(b));
         }
-        let version = p.header().schema_version;
+        let (version, private) = (p.header().schema_version, private || p.has_private_schema());
         if !private && let Some(c) = self.known(version, |k| k.collations.get(name).cloned()) {
             return Ok(c);
         }
@@ -1932,7 +1953,7 @@ impl Objects {
 
     /// Sekwencja ze wspólnym stanem. Wołać tylko w transakcji pisarza.
     pub fn sequence(&self, p: &mut dyn PageRead, private: bool, name: &str) -> Result<Option<Arc<Sequence>>> {
-        let version = p.header().schema_version;
+        let (version, private) = (p.header().schema_version, private || p.has_private_schema());
         if !private && let Some(s) = self.known(version, |k| k.sequences.get(name).cloned()) {
             return Ok(Some(s));
         }

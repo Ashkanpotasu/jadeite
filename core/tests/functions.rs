@@ -439,6 +439,12 @@ fn write_format24_fixture() {
         "CREATE FUNCTION level(price numeric) RETURNS text IMMUTABLE LANGUAGE plpgsql AS \
          'BEGIN IF price >= 100 THEN RETURN ''high''; END IF; RETURN ''low''; END'",
         "CREATE FUNCTION nothing() RETURNS void LANGUAGE plpgsql AS 'BEGIN END'",
+        "CREATE PROCEDURE add_item(id integer, price numeric) LANGUAGE plpgsql AS 'BEGIN INSERT INTO item VALUES ($1, $2); COMMIT; END'",
+        "CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.price := coalesce(NEW.price, TG_ARGV[0]::numeric); RETURN NEW; END'",
+        "CREATE TRIGGER item_price BEFORE INSERT OR UPDATE OF price ON item FOR EACH ROW WHEN (NEW.id > 0) EXECUTE FUNCTION stamp('7')",
+        "CREATE FUNCTION seen() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO seen SELECT count(*) FROM item; RETURN NULL; END'",
+        "CREATE TABLE seen (n BIGINT)",
+        "CREATE TRIGGER item_seen AFTER INSERT ON item EXECUTE FUNCTION seen()",
     ] {
         db.execute(sql, &[]).unwrap();
     }
@@ -456,6 +462,9 @@ fn format24_file_opens() {
     assert_eq!(rows(&db, "SELECT level(price) FROM item ORDER BY id"), ["high", "low"]);
     assert_eq!(rows(&db, "SELECT nothing()::text = '' FROM item WHERE id = 1"), ["true"]);
     assert_eq!(code(&db, "DROP FUNCTION tax(integer)"), "2BP01");
+    db.execute("CALL add_item(3, NULL)", &[]).unwrap();
+    assert_eq!(rows(&db, "SELECT price, (SELECT n FROM seen) FROM item WHERE id = 3"), ["7|3"]);
+    assert_eq!(code(&db, "DROP FUNCTION stamp()"), "2BP01");
     drop(db);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(&path);

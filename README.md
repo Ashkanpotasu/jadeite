@@ -345,7 +345,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 
 ## Ograniczenia obecnej wersji
 
-- Funkcje użytkownika i wyzwalacze (0.9.0): `LANGUAGE sql` (w tym wiele instrukcji, DML i sekwencje), `LANGUAGE plpgsql` (zmiany danych, `RETURNING INTO`, `FOR ... IN DML`, sekwencje) oraz wyzwalacze `BEFORE`/`AFTER` `FOR EACH ROW`/`STATEMENT` (`CREATE [OR REPLACE] TRIGGER`, `DROP TRIGGER`, `ALTER TRIGGER ... RENAME TO`, `NEW`/`OLD`/`TG_*`, `WHEN`, `UPDATE OF`, kaskady FK, limit głębokości 32). `EXCEPTION`, `EXECUTE`, kursory, procedury, `INSTEAD OF`, `CONSTRAINT TRIGGER`, `TRUNCATE` i `REFERENCING` są w planie (`docs/triggers.md`).
+- Funkcje użytkownika i wyzwalacze (0.9.0): `LANGUAGE sql` (w tym wiele instrukcji, DML i sekwencje), `LANGUAGE plpgsql` (zmiany danych, `RETURNING INTO`, `FOR ... IN DML`, sekwencje, bloki `EXCEPTION`, `EXECUTE`, kursory, zmiany schematu), bloki `DO`, procedury i `CALL` (z `COMMIT`/`ROLLBACK` poza transakcją) oraz wyzwalacze `BEFORE`/`AFTER` `FOR EACH ROW`/`STATEMENT` (`CREATE [OR REPLACE] TRIGGER`, `DROP TRIGGER`, `ALTER TRIGGER ... RENAME TO`, `NEW`/`OLD`/`TG_*`, `WHEN`, `UPDATE OF`, kaskady FK, limit głębokości 32). Funkcje zwracające wiele wierszy, `OUT`, `DEFAULT`, `INSTEAD OF`, `CONSTRAINT TRIGGER`, `TRUNCATE` i `REFERENCING` są w planie (`docs/triggers.md`).
 - SQL: ramki okien `ROWS`/`RANGE`/`GROUPS`, `NATURAL JOIN` i `WITH` ze zmianą danych działają (0.6.0), ale bez `EXPLAIN` dla zmian danych; `DEFERRABLE` działa dla kluczy obcych i `UNIQUE` (0.8.0), ale nie dla klucza głównego; klucz indeksu ≤ 512 B.
 - Widoki: bez `TEMP`/`RECURSIVE`, `ALTER VIEW` tylko z `RENAME`, zapis tylko przez proste widoki (bez wyzwalaczy `INSTEAD OF`); zmiana nazwy
   kolumny, której widok używa w `JOIN ... USING`, daje `0A000`. `REFRESH MATERIALIZED VIEW CONCURRENTLY` podmienia wszystkie wiersze jak zwykły `REFRESH`.
@@ -362,14 +362,14 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
   prawie jednakowych wektorów daleko od reszty; w obu przypadkach pomaga `REINDEX`.
 - JSON i agregaty: `string_agg`, `json_agg`, `json_object_agg`, `FILTER (WHERE ...)` i `ORDER BY` w agregacie działają (0.8.0; `ORDER BY` w oknie z `OVER` daje `0A000`); brak `jsonb_set_lax`; `jsonpath` ma pełną składnię i metody z PostgreSQL 19, tylko `id` z `.keyvalue()`
   to zwykły numer obiektu.
-- JDBC: brak procedur (`{call ...}`, parametry wyjściowe; `prepareCall` przyjmuje zwykły SQL – 0.7.0), wyników
+- JDBC: brak składni `{call ...}` i parametrów wyjściowych (procedurę woła zwykłe `CALL p(?)`; `prepareCall` przyjmuje zwykły SQL – 0.7.0), wyników
   przewijanych i modyfikowalnych, sekwencji `{fn ...}`.
 - JDBC `Blob` i `Clob` (0.6.0) to kopie całej wartości w pamięci (`bytea` i `text`), a nie strumień z pliku; zmiana trafia do bazy dopiero przez `setBlob`/`setClob`.
 - `Statement.cancel` i `setQueryTimeout` działają (0.6.0, też po sieci), ale nie przerywają samego sortowania w pamięci (instrukcja kończy się
   zaraz po nim), checkpointu ani kopii robionej metodą `backupTo` (`BACKUP TO` w SQL przerywają).
 - Tryb serwerowy: własny protokół (psql/pgAdmin się nie połączą); `restore`/`pruneArchive` tylko lokalnie na hoście serwera
   (`0A000` zdalnie); jeden pisarz na bazę jak w trybie wbudowanym.
-- Liquibase: brak zmian wymagających procedur i wyzwalaczy (Jadeite ich nie ma); `diff` nie jest testowane, a `generateChangelog` tylko w podstawowym zakresie.
+- Liquibase: brak zmian `createProcedure` i `createTrigger` (procedury i wyzwalacze twórz w `<sql>` ze `splitStatements="false"`); `diff` nie jest testowane, a `generateChangelog` tylko w podstawowym zakresie.
 - `SET`: tylko `TIME ZONE`, `synchronous_commit` (0.7.0) i parametry `hnsw.*`; inne (`search_path`, `TRANSACTION`...) i `SHOW ALL` dają `0A000`.
 - `SELECT ... FOR UPDATE` (także `FOR SHARE`, `OF`, `NOWAIT`, `SKIP LOCKED`) w transakcji JDBC blokuje pojedyncze wiersze (0.7.0), ale naraz
   nadal pisze jedna transakcja: zapis obok blokady młodszej niż sekunda czeka do tej sekundy. Wiersze tabeli bez klucza głównego, widoku

@@ -435,7 +435,7 @@ pub fn truncate(w: &mut WriteView, env: Env, names: &[Name], restart: bool, casc
         i += 1;
     }
     for t in &tables {
-        env.check_unused(&t.name, "TRUNCATE")?;
+        env.check_unused(w, &t.name, "TRUNCATE")?;
         for ix in &t.indexes {
             catalog::clear_index_storage(&mut *w, ix)?;
         }
@@ -971,7 +971,7 @@ fn build_index(w: &mut WriteView, t: &mut Table, mut ix: Index) -> Result<()> {
 
 /// `REINDEX`: buduje indeksy od nowa z wierszy tabeli, więc stare dostają przy tym krótki zapis (format 22). Klucz główny
 /// to sama tabela – nie ma osobnego drzewa do przebudowania.
-pub fn reindex(w: &mut WriteView, what: &Reindex) -> Result<()> {
+pub fn reindex(w: &mut WriteView, env: Env, what: &Reindex) -> Result<()> {
     let missing = |n: &Name| sql_err_at("42P01", format!("relation \"{}\" does not exist", n.text), n.pos);
     let tables = match what {
         Reindex::Index(n) => {
@@ -992,6 +992,7 @@ pub fn reindex(w: &mut WriteView, what: &Reindex) -> Result<()> {
         Reindex::Everything { system: false } => catalog::load_all(w)?,
     };
     for mut t in tables {
+        env.check_idle(w, &t.name, "REINDEX")?;
         let mut changed = false;
         for i in 0..t.indexes.len() {
             if matches!(what, Reindex::Index(n) if n.text != t.indexes[i].name) {
@@ -1136,7 +1137,7 @@ fn resolve_index_collation(w: &mut WriteView, non_btree: bool, ty: DataType, col
     Ok(Some(resolved.name))
 }
 
-pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool, table: &Name, def: IndexDef) -> Result<()> {
+pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exists: bool, table: &Name, def: IndexDef) -> Result<()> {
     let IndexDef { unique, method, parts, options, include, opclasses, collations, with, predicate } = def;
     let (gin, is_hnsw) = (method == AccessMethod::Gin, method == AccessMethod::Hnsw);
     let Some(mut t) = catalog::load(&mut *w, &table.text)? else {
@@ -1152,6 +1153,7 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
     {
         return Ok(());
     }
+    env.check_idle(w, &t.name, "CREATE INDEX")?;
     if gin && unique {
         return Err(sql_err_at("0A000", "access method \"gin\" does not support unique indexes", table.pos));
     }
@@ -1256,7 +1258,7 @@ pub fn create_index(w: &mut WriteView, name: Option<&Name>, if_not_exists: bool,
     catalog::save_table(w, &t)
 }
 
-pub fn drop_index(w: &mut WriteView, n: &Name, if_exists: bool) -> Result<()> {
+pub fn drop_index(w: &mut WriteView, env: Env, n: &Name, if_exists: bool) -> Result<()> {
     let Some(owner) = catalog::index_owner(&mut *w, &n.text)? else {
         return match if_exists {
             true => Ok(()),
@@ -1269,6 +1271,7 @@ pub fn drop_index(w: &mut WriteView, n: &Name, if_exists: bool) -> Result<()> {
         let hint = format!("You can drop constraint {} on table {owner} instead.", n.text);
         return Err(sql_err_at("2BP01", msg, n.pos).with_hint(hint));
     };
+    env.check_idle(w, &owner, "DROP INDEX")?;
     let ix = t.indexes.remove(i);
     release_referrers(w, &mut t, false, &format!("index {}", n.text))?;
     destroy_index(w, &ix)?;
@@ -1710,13 +1713,13 @@ pub fn drop_collation(w: &mut WriteView, env: Env, names: &[Name], if_exists: bo
         }
         for v in dep_views {
             if catalog::load_view(&mut *w, &v.name)?.is_some() {
-                view::drop_views(w, &[Name { text: v.name, pos: n.pos }], true, true, v.materialized)?;
+                view::drop_views(w, env, &[Name { text: v.name, pos: n.pos }], true, true, v.materialized)?;
             }
         }
         // widok zmaterializowany nie może stracić samej kolumny, więc znika cały
         for m in tables.iter().filter(|t| t.materialized.is_some() && uses(t)) {
             if catalog::load_view(&mut *w, &m.name)?.is_some() {
-                view::drop_views(w, &[Name { text: m.name.clone(), pos: n.pos }], true, true, true)?;
+                view::drop_views(w, env, &[Name { text: m.name.clone(), pos: n.pos }], true, true, true)?;
             }
         }
         for name in tables.into_iter().map(|t| t.name) {
