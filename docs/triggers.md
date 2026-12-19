@@ -81,7 +81,7 @@ w kolejności nazw. Kaskady kluczy obcych też je uruchamiają. Wszystko jak w P
 
 **Wydajność:** tabela bez wyzwalaczy płaci jedno sprawdzenie na instrukcję. Trzeba to potwierdzić pomiarem. Zapis do tabeli z wyzwalaczem będzie wolniejszy, bo na każdy wiersz działa interpreter.
 
-**Format pliku:** nowe wpisy w katalogu (funkcje i wyzwalacze), czyli format 24. Starsze pliki otwierają się bez konwersji, ale pliku z formatem 24 nie otworzy 0.8.0 ani wcześniejsza.
+**Format pliku:** nowe wpisy w katalogu (funkcje i wyzwalacze), czyli format 24. Starsze pliki otwierają się bez konwersji, ale pliku z formatem 24 nie otworzy 0.8.0 ani wcześniejsza wersja.
 
 **Publiczne API:** bez zmian w Ruście i sterowniku. Dochodzą `information_schema.triggers` i `routines` oraz wyniki w `DatabaseMetaData`.
 
@@ -97,7 +97,9 @@ Po każdym kroku baza działa. Kroki 1–3 wystarczą na przykład z początku, 
 
 ## Zalecenie
 
-1. Najpierw wydać **0.9.0** z tym, co jest (`BACKUP TO`, Spring Boot bez klasy sterownika, poprawka kopii). To małe i bezpieczne wydanie w starym formacie pliku.
-2. Potem **wariant C jako 0.10.0**. Jeśli w międzyczasie ważniejsze okaże się coś innego, nic nie tracimy, bo żaden kod jeszcze nie powstał.
+**Wariant C w wersji 0.9.0**, razem z gotowymi już `BACKUP TO` i Spring Bootem bez klasy sterownika. Wydanie 0.9.0 i tak nie wychodzi od razu po 0.8.0 (decyzja właściciela, 19 grudnia 2026;
+liczba wydań w miesiącu jest ograniczona), więc jest czas na większy temat. Wydajemy dopiero po kroku 5: format 24 trafia wtedy do użytkowników raz, w postaci sprawdzonej całością.
 
-Do decyzji właściciela: wariant (A–D), zgoda na format 24 i to, czy 0.9.0 wychodzi wcześniej.
+Gdyby trzeba było wydać wcześniej pilną poprawkę, wyszłaby jako 0.8.1 z osobnego brancha, bez niedokończonych wyzwalaczy.
+
+Do decyzji właściciela: wariant (A–D) i zgoda na format 24.

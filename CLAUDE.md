@@ -21,6 +21,7 @@ sekcję oraz `git status`/`git log`.
 
 Stan (19 grudnia 2026): 0.8.0 opublikowana w Maven Central, wersja w repozytorium to `0.9.0-SNAPSHOT` (Java) i `0.9.0` (crate-y). 21a i 21b zatwierdzone, plan 0.9.0 nie ma dalszych punktów.
 Propozycja funkcji i wyzwalaczy: [`docs/triggers.md`](docs/triggers.md) (Claude Code, **niezatwierdzona**; czeka na decyzję właściciela, kodu nie ma).
+**Wydania** (właściciel, 19 grudnia 2026): 0.9.0 nie wychodzi od razu po 0.8.0, a do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 Przy wydaniu 0.9.0 usuń `driver-class-name` z przykładów (README, `site/docs/index.md`, `getting-started.md`): do tego czasu zostaje, bo 0.8.0 go wymaga.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
