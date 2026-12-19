@@ -331,11 +331,15 @@ impl Db {
     /// ```
     /// Tabele SQL i dane z [`Db::put`] są od siebie niezależne.
     ///
-    /// `SET` i `RESET` wymagają sesji ([`Db::session`]); tutaj dają błąd.
+    /// `SET` i `RESET` wymagają sesji ([`Db::session`]); tutaj dają błąd. `BACKUP TO 'plik'` robi to samo co
+    /// [`Db::backup_to`].
     pub fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
         let p = self.sql.prepare(sql, params)?; // błąd składni bez czekania na pisarza
         if p.is_session_command() && !p.is_select() {
             p.session_command(None, None, self.pager.sync_mode())?;
+        }
+        if let Some(path) = p.backup_target(params)? {
+            return self.backup_to(path).map(|()| 0);
         }
         self.execute_prepared(&p, sql, params, &Settings::default(), rowlock::new_owner())
     }
@@ -767,6 +771,9 @@ impl<'db> Transaction<'db> {
             }
             if p.is_vacuum() {
                 return Err(sql::vacuum_in_transaction());
+            }
+            if p.is_backup() {
+                return Err(sql::backup_in_transaction());
             }
             if p.is_session_command() {
                 scope.command(&p, db.pager.sync_mode())?;

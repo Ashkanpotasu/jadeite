@@ -164,7 +164,12 @@ fn aborted() -> Error {
 }
 
 impl Conn {
-    pub fn new(db: Arc<Db>) -> Conn {
+    /// `server_dir`: katalog serwera, poza którym `BACKUP TO` nie może pisać.
+    pub fn new(db: Arc<Db>, server_dir: Option<PathBuf>) -> Conn {
+        let session = SessionHandle::default();
+        if let Some(dir) = server_dir {
+            session.confine_to(dir);
+        }
         Conn {
             db: Arc::new(Link(db)),
             autocommit: true,
@@ -173,7 +178,7 @@ impl Conn {
             writer: None,
             reader: None,
             failed: false,
-            session: SessionHandle::default(),
+            session,
             block: false,
             savepoints: Vec::new(),
             next_savepoint: 0,
@@ -268,6 +273,9 @@ impl Conn {
             }
             self.savepoint_command(command)?;
             return Ok(Outcome::Count(0));
+        }
+        if info.backup && !self.autocommit {
+            return Err(sql_error("25001", "BACKUP cannot run inside a transaction block"));
         }
         self.open_block();
         jadeite::check_interrupt()?; // anulowana w kolejce do połączenia albo między instrukcjami wsadu
@@ -515,6 +523,8 @@ pub struct Settings {
     password: Option<Zeroizing<String>>,
     /// `keepAlive=true`: nazwana baza w pamięci żyje do końca procesu albo [`stop_keep_alive`], nie do zamknięcia ostatniego połączenia.
     keep_alive: bool,
+    /// `serverDir`: dodaje go tylko `JadeiteServer` (z adresu JDBC nie przejdzie).
+    pub server_dir: Option<PathBuf>,
 }
 
 impl Settings {
@@ -524,6 +534,7 @@ impl Settings {
         let mut options = Options::default();
         let mut password = None;
         let mut keep_alive = false;
+        let mut server_dir = None;
         for _ in 0..r.u32()? {
             let (key, value) = (r.str()?, r.str()?);
             let bad = || sql_error("22023", format!("invalid value for connection property {key}: \"{value}\""));
@@ -542,6 +553,7 @@ impl Settings {
                 "compression" => options.compression = value.parse().map_err(|_| bad())?,
                 "walArchive" if !value.is_empty() => options.wal_archive = Some(value.into()),
                 "walArchive" => options.wal_archive = None,
+                "serverDir" => server_dir = Some(value.into()),
                 "keepAlive" => keep_alive = value.parse().map_err(|_| bad())?,
                 _ => return Err(sql_error("22023", format!("unknown connection property {key}"))),
             }
@@ -550,7 +562,7 @@ impl Settings {
             return Err(sql_error("08P01", "invalid message from the JDBC driver: trailing bytes"));
         }
         options.password = password.as_ref().map(|p| p.as_str().into());
-        Ok(Settings { options, password, keep_alive })
+        Ok(Settings { options, password, keep_alive, server_dir })
     }
 }
 

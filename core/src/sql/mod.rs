@@ -143,6 +143,8 @@ pub struct StatementInfo {
     pub session: bool,
     /// `SET CONSTRAINTS`: działa do końca transakcji piszącej, a bez niej nic nie zmienia.
     pub constraints: bool,
+    /// `BACKUP TO`: kopia całej bazy ([`Db::backup_to`](crate::Db::backup_to)), tylko poza transakcją; nie potrzebuje pisarza.
+    pub backup: bool,
     /// `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT` – tylko w transakcji ([`Transaction::savepoint`](crate::Transaction::savepoint)).
     pub savepoint: Option<SavepointCommand>,
 }
@@ -280,7 +282,7 @@ impl Prepared {
 
     /// Czy instrukcja wymaga transakcji piszącej (także SELECT z `nextval` albo `FOR UPDATE`).
     pub fn writes(&self) -> bool {
-        !self.is_select() && !self.is_session_command() && self.savepoint().is_none() || self.0.sequences || self.lock().is_some() || self.has_modifying_cte()
+        !self.is_select() && !self.is_session_command() && self.savepoint().is_none() && !self.is_backup() || self.0.sequences || self.lock().is_some() || self.has_modifying_cte()
     }
 
     /// Czy instrukcja zmienia coś poza wierszami tabel (sekwencje, punkty przywracania)?
@@ -309,6 +311,27 @@ impl Prepared {
         matches!(self.0.stmt, ast::Statement::Vacuum(_))
     }
 
+    /// `BACKUP TO` – wykonuje je `Db` na snapshocie, nie executor.
+    pub fn is_backup(&self) -> bool {
+        matches!(self.0.stmt, ast::Statement::Backup(_))
+    }
+
+    /// Plik z `BACKUP TO` (inna instrukcja: `None`).
+    pub fn backup_target(&self, params: &[Value]) -> Result<Option<String>> {
+        let path = match &self.0.stmt {
+            ast::Statement::Backup(ast::Expr::String(s)) => s.as_str(),
+            ast::Statement::Backup(ast::Expr::Param(n)) => match &params[*n] {
+                Value::Null => return Err(sql_err("22004", "the backup file name cannot be null")),
+                v => v.as_str().ok_or_else(|| sql_err("42804", "the backup file name must be of type text"))?,
+            },
+            _ => return Ok(None),
+        };
+        if path.is_empty() {
+            return Err(sql_err("22023", "the backup file name cannot be empty"));
+        }
+        Ok(Some(path.to_string()))
+    }
+
     /// Blokada wierszy; `EXPLAIN` niczego nie blokuje (jak w PostgreSQL bez `ANALYZE`).
     pub fn lock(&self) -> Option<RowLock> {
         match (&self.0.stmt, self.0.lock) {
@@ -325,7 +348,7 @@ impl Shared {
         let session = p.is_session_command();
         let savepoint = p.savepoint().cloned();
         let constraints = matches!(p.0.stmt, ast::Statement::SetConstraints { .. });
-        Ok(StatementInfo { params: p.0.params, returns_rows: p.returns_rows(), writes: p.writes(), lock: p.lock(), session, constraints, savepoint })
+        Ok(StatementInfo { params: p.0.params, returns_rows: p.returns_rows(), writes: p.writes(), lock: p.lock(), session, constraints, backup: p.is_backup(), savepoint })
     }
 
     pub fn prepare(&self, sql: &str, params: &[Value]) -> Result<Prepared> {
@@ -483,6 +506,10 @@ pub(crate) fn unexpected_rows() -> Error {
 
 pub(crate) fn vacuum_in_transaction() -> Error {
     sql_err("25001", "VACUUM cannot run inside a transaction block")
+}
+
+pub(crate) fn backup_in_transaction() -> Error {
+    sql_err("25001", "BACKUP cannot run inside a transaction block")
 }
 
 /// Sprawdza cały plik: drzewo klucz–wartość, katalog, drzewo i każdy wiersz każdej tabeli,

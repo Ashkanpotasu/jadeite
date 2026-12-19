@@ -1060,3 +1060,14 @@ Zależności: nowsze były tylko `block-buffer` (0.12.3) i `smallvec` (1.16.7), 
 losowo, za każdym razem chybia, a każda próba to zbędny odczyt strony. Teraz po dwóch chybieniach z rzędu próby rzedną (co 4, 8 ... 64 wiersze), a trafienie przywraca je przy każdym wierszu
 (`Near`, test `near_gives_up_on_scattered_keys`). Zostaje ok. 10–15% straty wobec 0.7.0 w takim zapytaniu na bardzo krótkich wierszach: głównie zgadywanie miejsca na stronie z 20k, które zwykłe odczyty po kluczu
 przyspiesza o ok. 7%. Próba z osobną drogą `get_with` przy pomijaniu nic nie dała i została wycofana.
+
+## 21a: `BACKUP TO 'plik'` w SQL (19 grudnia 2026)
+
+Kopia online bez `unwrap`: z `JdbcTemplate`, skryptu albo DBeavera. Robi dokładnie to co `backup_to` (ten sam klucz i hasło, snapshot, zmiana nazwy na końcu).
+
+- **Nie jest zmianą danych** (`writes()` = false): nie bierze pisarza i nie czeka na niego, działa na połączeniu tylko do odczytu. Wykonują ją `Db::execute` i `Session::execute`, nie executor. W transakcji → 25001,
+  także gdy to pierwsza instrukcja przy wyłączonym autocommicie (`StatementInfo::backup`, sprawdzane w `Conn::run`).
+- **Katalog serwera**: ścieżka jest w tekście SQL (albo w parametrze), więc `JadeiteServer.confine` jej nie widzi. Serwer dopisuje do ustawień otwarcia `serverDir`, a sprawdza rdzeń (`backup::confine`): `..`, ścieżki
+  bezwzględne, dowiązania, także plik `-partial`. Kod 42501, nie 08001, bo po klasie 08 HikariCP zamyka połączenie. Adres JDBC nie przyjmuje `serverDir`, a klient z własnym protokołem dostaje 22023.
+- **Dwie kopie naraz do jednego pliku** pisały do tego samego `-partial` (błąd sprzed tego kroku, dotyczył też `backupTo`). Teraz druga dostaje błąd (`backup::RUNNING`, test `concurrent_backups_to_one_file_do_not_mix`).
+- Anulowanie i limit czasu działają, bo pętla kopiująca woła `interrupt::check()`; plik `-partial` znika.

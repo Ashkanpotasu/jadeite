@@ -1326,6 +1326,46 @@ class DriverTest {
         return url("");
     }
 
+    /** {@code BACKUP TO} działa wszędzie, gdzie da się wykonać SQL: {@code Statement}, parametr, wsad i połączenie tylko do odczytu. */
+    @Test
+    void backupToInSql() throws Exception {
+        try (Connection c = DriverManager.getConnection("jdbc:jadeite:" + dir.resolve("main.jdt") + ";password=tajne");
+                Statement s = c.createStatement()) {
+            exec(c, "CREATE TABLE t (id INT PRIMARY KEY)", "INSERT INTO t VALUES (1)");
+            assertFalse(s.execute("BACKUP TO '" + dir.resolve("sql1.jdt") + "'"));
+            assertEquals(0, s.getUpdateCount());
+            try (PreparedStatement p = c.prepareStatement("BACKUP TO ?")) {
+                assertEquals(java.sql.Types.VARCHAR, p.getParameterMetaData().getParameterType(1));
+                p.setString(1, dir.resolve("sql2.jdt").toString());
+                assertEquals(0, p.executeUpdate());
+                assertEquals("58030", assertThrows(SQLException.class, p::executeUpdate).getSQLState()); // plik już jest
+                p.setString(1, dir.resolve("sql3.jdt").toString());
+                p.addBatch();
+                assertArrayEquals(new int[] {0}, p.executeBatch());
+            }
+            c.setReadOnly(true);
+            s.execute("BACKUP TO '" + dir.resolve("sql4.jdt") + "'");
+            c.setReadOnly(false);
+            c.setAutoCommit(false);
+            for (int isolation : List.of(Connection.TRANSACTION_READ_COMMITTED, Connection.TRANSACTION_SERIALIZABLE)) {
+                c.setTransactionIsolation(isolation);
+                String sql = "BACKUP TO '" + dir.resolve("sql5.jdt") + "'";
+                assertEquals("25001", assertThrows(SQLException.class, () -> s.execute(sql)).getSQLState());
+                assertEquals("25P02", assertThrows(SQLException.class, () -> one(c, "SELECT 1")).getSQLState());
+                c.rollback();
+            }
+            assertFalse(Files.exists(dir.resolve("sql5.jdt")));
+        }
+        for (int i = 1; i <= 4; i++) {
+            try (Connection copy = DriverManager.getConnection("jdbc:jadeite:" + dir.resolve("sql" + i + ".jdt") + ";password=tajne")) {
+                assertEquals("1", one(copy, "SELECT count(*) FROM t"));
+            }
+        }
+        // ustawienie serwera nie przechodzi z adresu
+        assertEquals("08001", assertThrows(SQLException.class,
+                () -> DriverManager.getConnection("jdbc:jadeite:mem:;serverDir=" + dir)).getSQLState());
+    }
+
     @Test
     void connectionsShareOneDatabaseAndPasswordsMustMatch() throws Exception {
         Path file = dir.resolve("secret.jdt");

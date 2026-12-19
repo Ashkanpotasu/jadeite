@@ -88,6 +88,9 @@ public final class JadeiteServer implements AutoCloseable {
     private static final long AUTH_RESET_WINDOW_NANOS = 60_000_000_000L;
     private static final int MAX_AUTH_ENTRIES = 10_000;
 
+    /** Ustawienie otwarcia z katalogiem serwera; zna je tylko rdzeń, sterownik nie przyjmie go w adresie. */
+    private static final String SERVER_DIR = "serverDir";
+
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private record AuthFailures(long count, long lastNanos) {}
@@ -483,17 +486,23 @@ public final class JadeiteServer implements AutoCloseable {
         return confined;
     }
 
-    /** Ustawienia otwarcia: {@code walArchive} też ograniczamy do katalogu serwera i tworzymy go (rdzeń wymaga istniejącego). */
+    /**
+     * Ustawienia otwarcia: katalog serwera dla {@code BACKUP TO} (sprawdza go rdzeń, bo ścieżka jest w SQL); {@code walArchive} też ograniczamy do katalogu serwera i tworzymy go
+     * (rdzeń wymaga istniejącego).
+     */
     private byte[] confineSettings(byte[] settings, String dbPath) throws SQLException {
         Wire.Reader in = new Wire.Reader(settings);
         int n = in.readInt();
         if (n < 0 || n > in.remaining()) {
             throw new IllegalArgumentException("invalid settings count " + n);
         }
-        Wire.Writer out = new Wire.Writer().u32(n);
+        Wire.Writer out = new Wire.Writer().u32(n + 1).str(SERVER_DIR).str(baseDir.toString());
         for (int i = 0; i < n; i++) {
             String key = in.readString();
             String value = in.readString();
+            if (key.equals(SERVER_DIR)) { // podrobiony klient próbuje podać własny katalog
+                throw new SQLException("unknown connection property " + key, "22023");
+            }
             if (key.equals("walArchive") && !value.isEmpty()) {
                 value = confine(value);
                 if (Path.of(value).equals(baseDir)) {
@@ -716,6 +725,7 @@ public final class JadeiteServer implements AutoCloseable {
                     String path = r.readString();
                     int mode = r.readInt();
                     String password = r.readOptString();
+                    confine(path + "-partial");
                     Native.backup(c, confine(path), mode, password);
                 }
                 case CHANGE_PASSWORD -> {

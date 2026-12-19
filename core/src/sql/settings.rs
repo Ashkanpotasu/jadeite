@@ -2,6 +2,7 @@
 //! jak w pgvector (8d2).
 //! Nazwy, wartości domyślne, zakresy i komunikaty błędów jak w PostgreSQL z pgvector.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::rowlock::{self, Locks};
@@ -210,6 +211,8 @@ pub(crate) fn no_session() -> Error {
 struct State {
     session: Settings,
     block: Option<Block>,
+    /// Jedyny katalog, w którym `BACKUP TO` może tworzyć pliki (tryb serwerowy); `None` = bez ograniczeń.
+    directory: Option<PathBuf>,
 }
 
 /// Ustawienia w trakcie transakcji: stan sprzed niej (do przywrócenia przy rollbacku) i `SET LOCAL`.
@@ -252,6 +255,16 @@ pub struct SessionHandle(Arc<Mutex<State>>);
 impl SessionHandle {
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ogranicza `BACKUP TO` do katalogu; ścieżki względne liczą się od niego. Ustawia to serwer, SQL nie może tego zmienić.
+    #[doc(hidden)]
+    pub fn confine_to(&self, directory: PathBuf) {
+        self.state().directory = Some(directory);
+    }
+
+    pub(crate) fn directory(&self) -> Option<PathBuf> {
+        self.state().directory.clone()
     }
 
     /// Wartości dla instrukcji wykonywanej teraz.
@@ -338,7 +351,7 @@ impl SessionHandle {
     /// `SET`, `RESET` albo `SHOW` w tej sesji (w bloku, jeśli trwa).
     pub(crate) fn command(&self, stmt: &Statement, sync: SyncMode) -> Result<Option<Rows<'static>>> {
         let mut st = self.state();
-        let State { session, block } = &mut *st;
+        let State { session, block, .. } = &mut *st;
         let local = block.as_mut().map(|b| &mut b.local);
         command(stmt, Some(session), local, sync)
     }

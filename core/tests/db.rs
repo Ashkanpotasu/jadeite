@@ -1661,3 +1661,105 @@ fn savepoints_match_reference_model() {
         }
     }
 }
+
+/// `BACKUP TO` w SQL robi to samo co `backup_to`: też z bazy w pamięci, z parametrem i obok trwającego pisarza.
+#[test]
+fn backup_to_works_in_sql() {
+    let db = Db::memory().unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY)", &[]).unwrap();
+    db.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
+    let copies: Vec<TempPath> = (0..3).map(|_| TempPath::new("backup-sql")).collect();
+    let quoted = format!("backup to '{}';", copies[0].0.display().to_string().replace('\'', "''"));
+    // otwarty pisarz nie przeszkadza, a jego zmian kopia nie widzi
+    let mut tx = db.begin().unwrap();
+    tx.execute("INSERT INTO t VALUES (2)", &[]).unwrap();
+    assert_eq!(db.execute(&quoted, &[]).unwrap(), 0);
+    let name = |i: usize| [jadeite::Value::from(copies[i].0.to_str().unwrap())];
+    assert_eq!(db.session().execute("BACKUP TO $1", &name(1)).unwrap(), 0);
+    // w transakcji: 25001 i jak po każdym błędzie transakcja przerwana
+    assert_eq!(tx.execute("BACKUP TO $1", &name(2)).unwrap_err().sqlstate(), "25001");
+    assert_eq!(tx.execute("INSERT INTO t VALUES (3)", &[]).unwrap_err().sqlstate(), "25P02");
+    drop(tx);
+    assert!(!copies[2].0.exists());
+    for c in &copies[..2] {
+        let copy = Db::open(&c.0).unwrap();
+        copy.check_integrity().unwrap();
+        assert_eq!(copy.query("SELECT count(*) FROM t", &[]).unwrap().next().unwrap().unwrap()[0], 1i64.into());
+    }
+    let info = db.describe("BACKUP TO $1").unwrap();
+    assert!(info.backup && !info.writes && !info.returns_rows && info.params == 1, "{info:?}");
+    let existing = db.execute(&quoted, &[]).unwrap_err();
+    assert!(matches!(&existing, Error::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists), "{existing:?}");
+    let missing = db.execute("BACKUP TO '/no/such/directory/x.jdt'", &[]).unwrap_err();
+    assert!(missing.sqlstate() == "58030" && missing.to_string().contains("x.jdt"), "{missing}");
+    for (sql, params, code) in [
+        ("BACKUP TO $1", vec![jadeite::Value::Null], "22004"),
+        ("BACKUP TO $1", vec![1.into()], "42804"),
+        ("BACKUP TO ''", vec![], "22023"),
+        ("BACKUP TO $1", vec![], "08P01"),
+        ("BACKUP TO $2", vec!["x".into()], "08P01"),
+        ("BACKUP", vec![], "42601"),
+        ("BACKUP TO", vec![], "42601"),
+        ("BACKUP TO plik", vec![], "42601"),
+        ("BACKUP TO 'a' 'b' x", vec![], "42601"),
+        ("BACKUP TO 'a' || 'b'", vec![], "42601"),
+        ("EXPLAIN BACKUP TO 'a'", vec![], "42601"),
+    ] {
+        assert_eq!(db.execute(sql, &params).unwrap_err().sqlstate(), code, "{sql}");
+        assert_eq!(db.session().execute(sql, &params).unwrap_err().sqlstate(), code, "{sql}");
+    }
+    assert_eq!(db.query(&quoted, &[]).err().unwrap().sqlstate(), "02000");
+}
+
+/// Wiele wątków robi kopię do tego samego pliku: udaje się dokładnie jednemu, a kopia jest cała.
+#[test]
+fn concurrent_backups_to_one_file_do_not_mix() {
+    let db = Db::memory().unwrap();
+    let mut tx = db.begin().unwrap();
+    for i in 0u64..20_000 {
+        tx.put(&i.to_be_bytes(), &pattern(100, i as u8)).unwrap();
+    }
+    tx.commit().unwrap();
+    for _ in 0..5 {
+        let c = TempPath::new("backup-race");
+        let barrier = std::sync::Barrier::new(8);
+        let done: usize = std::thread::scope(|s| {
+            let tasks: Vec<_> = (0..8u64)
+                .map(|n| {
+                    let (db, c, barrier) = (&db, &c, &barrier);
+                    s.spawn(move || {
+                        barrier.wait();
+                        db.put(&(1_000_000 + n).to_be_bytes(), b"x").unwrap();
+                        match db.backup_to(&c.0) {
+                            Ok(()) => 1,
+                            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => 0,
+                            Err(e) => panic!("{e}"),
+                        }
+                    })
+                })
+                .collect();
+            tasks.into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        assert_eq!(done, 1);
+        Db::open(&c.0).unwrap().check_integrity().unwrap();
+    }
+}
+
+/// Anulowana kopia niczego nie zostawia.
+#[test]
+fn cancelled_backup_leaves_no_file() {
+    let db = Db::memory().unwrap();
+    db.put(b"k", b"v").unwrap();
+    let c = TempPath::new("backup-cancel");
+    let sql = format!("BACKUP TO '{}'", c.0.display());
+    let interrupt = std::sync::Arc::new(jadeite::Interrupt::default());
+    interrupt.cancel();
+    let e = interrupt.run(None, || db.execute(&sql, &[])).unwrap_err();
+    assert_eq!(e.sqlstate(), "57014");
+    let mut partial = c.0.as_os_str().to_owned();
+    partial.push("-partial");
+    assert!(!c.0.exists() && !std::path::Path::new(&partial).exists());
+    interrupt.reset();
+    interrupt.run(None, || db.execute(&sql, &[])).unwrap();
+    assert!(c.0.exists());
+}

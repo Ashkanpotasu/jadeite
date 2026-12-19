@@ -45,7 +45,7 @@ try (Connection c = DriverManager.getConnection("jdbc:jadeite:./data/app.jdt;syn
         p.executeUpdate();
         ResultSet keys = p.getGeneratedKeys(); // RETURNING dopisany przez sterownik, jak w PostgreSQL
     }
-    c.unwrap(JadeiteConnection.class).backupTo(Path.of("./data/kopia.jdt")); // kopia online
+    c.unwrap(JadeiteConnection.class).backupTo(Path.of("./data/kopia.jdt")); // kopia online; od 0.9.0 także SQL: BACKUP TO 'plik'
 }
 ```
 
@@ -194,6 +194,10 @@ db.backup_to("app-kopia.jdt")?; // spójny stan z jednej chwili; inni dalej czyt
 db.backup_with("app-tajna.jdt", BackupOptions { encryption: Encryption::Password("tajne".into()) })?;
 ```
 
+To samo w SQL (0.9.0), np. z `JdbcTemplate`, skryptu albo DBeavera: `BACKUP TO 'app-kopia.jdt'` (nazwa może być parametrem: `BACKUP TO ?`).
+Wynik to gotowa baza z tym samym szyfrowaniem, a nie ZIP jak w H2. Istniejący plik nie jest nadpisywany, w transakcji jest błąd `25001`,
+a w trybie serwerowym plik musi leżeć w katalogu serwera (`42501`). Ścieżka względna liczy się od katalogu aplikacji (na serwerze: od `--dir`).
+
 ## Przykład: odtwarzanie do chwili (PITR)
 
 Kopia zapasowa + archiwum WAL pozwalają odtworzyć bazę z dowolnej chwili po kopii – np. sprzed omyłkowego `DELETE`.
@@ -290,7 +294,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 | Baza w pamięci | `Db::memory()`, w JDBC `jdbc:jadeite:mem:nazwa` (wspólna dla połączeń w procesie, `keepAlive`) i `jdbc:jadeite:mem:` (prywatna); te same transakcje, MVCC i SQL co w pliku, bez dysku – autocommit ~510 tys. INSERT/s (plik: ~260/s z `Full`, ~59 tys./s z `Normal`); zapis do pliku przez `backup_to` |
 | Tryb serwerowy | jak w H2 (0.4.0): `JadeiteServer` z `main()` w JAR-ze sterownika, URL `jdbc:jadeite:tcp://host:port/ścieżka`; własny protokół (nie PostgreSQL – psql/pgAdmin się nie połączą, DBeaver/DataGrip po dodaniu sterownika); wiele baz na serwerze, ścieżki ograniczone do katalogu; hasło + TLS (poza loopback wymagane); transakcje, MVCC, streaming i metody sterownika jak wbudowane; rozłączenie klienta = rollback |
 | Współbieżność | MVCC: czytelnicy widzą spójny snapshot i nie blokują pisarza (ani on ich); jeden pisarz naraz; group commit (wspólny fsync dla commitów z wielu wątków) |
-| Kopia zapasowa | online ze snapshotu (bez blokowania pracy), atomowa (plik pojawia się dopiero gotowy), każda strona sprawdzona; przy okazji zaszyfrowanie, odszyfrowanie lub wymiana klucza |
+| Kopia zapasowa | `backup_to`, w JDBC `backupTo`, w SQL `BACKUP TO 'plik'` (0.9.0); online ze snapshotu (bez blokowania pracy), atomowa (plik pojawia się dopiero gotowy), każda strona sprawdzona; przy okazji zaszyfrowanie, odszyfrowanie lub wymiana klucza |
 | Odtwarzanie do chwili (PITR) | archiwum WAL (`Options::wal_archive`, w JDBC `walArchive`): przy checkpoincie zatwierdzone transakcje trafiają do segmentu (zapis atomowy, w zaszyfrowanej bazie zaszyfrowany); każda transakcja ma numer i czas commitu; `restore` z kopii zapasowej do końca archiwum, do chwili, do numeru transakcji albo do punktu z `pg_create_restore_point`; dziura w archiwum, uszkodzony segment albo nieosiągnięty cel to błąd, nie cichy, niepełny wynik; `prune_archive` usuwa segmenty sprzed kopii |
 | Szyfrowanie | opcjonalne, plik i WAL: XAES-256-GCM (AES-256-GCM z 24-bajtowym nonce) na każdej stronie, wykrywa zmienione i zamienione strony; klucz chroniony hasłem przez Argon2id |
 | Testy awarii | symulowany dysk, awaria przy każdej operacji zapisu (także w trakcie odtwarzania), rozdarte i zgubione zapisy |
@@ -358,7 +362,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
   przewijanych i modyfikowalnych, sekwencji `{fn ...}`.
 - JDBC `Blob` i `Clob` (0.6.0) to kopie całej wartości w pamięci (`bytea` i `text`), a nie strumień z pliku; zmiana trafia do bazy dopiero przez `setBlob`/`setClob`.
 - `Statement.cancel` i `setQueryTimeout` działają (0.6.0, też po sieci), ale nie przerywają samego sortowania w pamięci (instrukcja kończy się
-  zaraz po nim), kopii zapasowej ani checkpointu.
+  zaraz po nim), checkpointu ani kopii robionej metodą `backupTo` (`BACKUP TO` w SQL przerywają).
 - Tryb serwerowy: własny protokół (psql/pgAdmin się nie połączą); `restore`/`pruneArchive` tylko lokalnie na hoście serwera
   (`0A000` zdalnie); jeden pisarz na bazę jak w trybie wbudowanym.
 - Liquibase: brak zmian wymagających procedur i wyzwalaczy (Jadeite ich nie ma); `diff` nie jest testowane, a `generateChangelog` tylko w podstawowym zakresie.

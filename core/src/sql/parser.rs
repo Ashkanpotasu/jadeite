@@ -720,6 +720,7 @@ impl<'a> Parser<'a> {
             "refresh" => self.refresh_matview(),
             "reindex" => self.reindex(),
             "vacuum" => self.vacuum(),
+            "backup" => self.backup(),
             "create"
                 if self.is_kw_at(1, "view")
                     || self.is_kw_at(1, "or")
@@ -1558,6 +1559,16 @@ impl<'a> Parser<'a> {
                 Reindex::Everything { system: kind == "system" }
             }
         }))
+    }
+
+    /// `BACKUP TO 'plik'` albo `BACKUP TO $1`.
+    fn backup(&mut self) -> Result<Statement> {
+        self.advance();
+        self.expect_kw("to")?;
+        if !matches!(self.peek(), Tok::String(_) | Tok::Param(_)) {
+            return Err(self.unexpected());
+        }
+        Ok(Statement::Backup(self.primary()?.0))
     }
 
     /// `VACUUM [(opcje)] | [FULL] [FREEZE] [VERBOSE] [ANALYZE] [[ONLY] tabela [(kol, ...)], ...]`.

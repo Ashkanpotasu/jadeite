@@ -180,7 +180,7 @@ SELECT id FROM item ORDER BY embedding <=> '[1,0.5,0.05]' LIMIT 5;
 | Concurrency | MVCC: readers see a consistent snapshot and never block the writer; one writer at a time; group commit |
 | Large values | Up to 1 GiB per value; LZ4 compression when it saves space |
 | Encryption | Optional, database and WAL: XAES-256-GCM per page, detects modified and swapped pages; key protected by a password (Argon2id) |
-| Backup | Online, from a snapshot, atomic (the file appears only when complete), every page verified; can encrypt, decrypt or re-key |
+| Backup | `backupTo`, or `BACKUP TO 'file'` in SQL (0.9.0): online, from a snapshot, atomic (the file appears only when complete), every page verified; can encrypt, decrypt or re-key |
 | Point-in-time recovery | WAL archive; restore to the end of the archive, a moment, a transaction number or a named restore point (`pg_create_restore_point`) |
 | Disk space | Pages freed by deletes are reused; `VACUUM` (0.8.0) also merges half-empty pages and shrinks the file |
 | Corruption | Damaged data gives an error, never a crash; `check_integrity()` verifies the whole file |
@@ -194,7 +194,7 @@ Like H2: a server started from the driver JAR (`JadeiteServer` with `main()`; fl
 
 - Jadeite's own protocol over TCP (the embedded FFI format framed), not PostgreSQL's.
 - One server, many databases; paths (including backups and WAL archives, with symlink checks) confined to the server
-  directory; `mem:` databases in the server process.
+  directory, also in `BACKUP TO` (0.9.0); `mem:` databases in the server process.
 - Password authentication (constant-time comparison with failed-password backoff) and TLS with certificate and hostname
   verification; loopback by default, other interfaces require both.
 - Connection limit (`--max-connections`, default 100), incremental frame reading, TCP keepalive, and client

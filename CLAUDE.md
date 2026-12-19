@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (19 grudnia 2026): **20l – przygotowanie wydania 0.8.0** (Claude Code): próba przejścia z 0.7.0, zależności, poprawka szukania przez indeks (`Near`) i dokumenty gotowe, **niezatwierdzone**. Dalej właściciel: commit, tag `v0.8.0`,
-„Publish” w portalu Central. Po publikacji: podbić wersje do następnej (trzy pom-y i dwa `Cargo.toml`) i dopisać do `CHANGELOG.md` nową sekcję `unreleased`. Wersja w repozytorium to nadal `0.8.0-SNAPSHOT` (Java) i `0.8.0` (crate-y).
+Stan (19 grudnia 2026): 0.8.0 opublikowana w Maven Central, wersja w repozytorium to `0.9.0-SNAPSHOT` (Java) i `0.9.0` (crate-y). **21a – `BACKUP TO`** (Claude Code) gotowe, **niezatwierdzone**.
+Następny: punkt 2 planu 0.9.0 (Spring Boot bez `driver-class-name`, najpierw próba).
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -132,7 +132,7 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
 
 ### Plan 0.9.0 (zbierany)
 
-1. `BACKUP TO 'plik'` w SQL (decyzja właściciela, 19 grudnia 2026): kopia online jak `backup_to`, żeby dało się ją zrobić z DBeavera, skryptu i `JdbcTemplate` bez `unwrap`. Wynik to plik `.jdt` (nie ZIP jak w H2),
+1. ✅ **21a** `BACKUP TO 'plik'` w SQL (decyzja właściciela, 19 grudnia 2026): kopia online jak `backup_to`, żeby dało się ją zrobić z DBeavera, skryptu i `JdbcTemplate` bez `unwrap`. Wynik to plik `.jdt` (nie ZIP jak w H2),
    istniejący plik = błąd, w otwartej transakcji 25001 (jak `VACUUM`), w trybie serwerowym ścieżka ograniczona do katalogu serwera.
 2. Spring Boot bez `driver-class-name` (decyzja właściciela, 19 grudnia 2026; mały priorytet, po punkcie 1): klasa w JAR-ze sterownika, która przy starcie uzupełnia sterownik, gdy adres zaczyna się od `jdbc:jadeite:`,
    a klasa nie jest podana. Najpierw krótka próba: **robimy to tylko, jeśli jedna prosta klasa wystarczy dla Boota 2.7, 3 i 4**; inaczej zostaje opis w dokumentacji. Rozszerzenia `.jdt` nie dopisujemy do ścieżki sami
@@ -929,7 +929,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `interrupt::check()`**, a kod, który po błędzie zostawiłby stan w połowie – działać pod `shield()` (tak działa commit: po nim nie wolno zgłosić anulowania).
   Pilnuje tego test `statements_are_atomic_at_every_check` (przerwanie przy kolejnych sprawdzeniach każdej instrukcji) – nową instrukcję zmieniającą dane dopisz do niego.
   Limit liczy silnik, tylko czas swojej pracy. Po TCP `cancel` idzie osobnym połączeniem z losowym kluczem (jak w PostgreSQL), także ponad limit połączeń.
-  Nie przerywa: samego `sort_by`, kopii zapasowej, checkpointu ani czytania wyniku zmiany już zatwierdzonej w autocommit (`Cursor::is_committed`).
+  Nie przerywa: samego `sort_by`, kopii z metody `backupTo` (`BACKUP TO` tak), checkpointu ani czytania wyniku zmiany już zatwierdzonej w autocommit (`Cursor::is_committed`).
 - **Typy parametrów (0.6.0, 18o)**: parametr bez wartości wiąże się jak literał bez typu (`Bound::Param` z `Ty::Unknown`, tylko w trakcie opisu), a pierwsze
   `coerce` zapisuje jego typ w zmiennej wątku. Dlatego **nowy kod wiązania ma nadawać typ literałom przez `coerce`**, nie przez własne dopasowanie `Bound::Const`.
   Zmiany danych mają w `exec/describe.rs` własne wiązanie na snapshocie (opis nie czeka na pisarza): nową klauzulę INSERT/UPDATE/DELETE/MERGE dopisz też tam.
@@ -1021,6 +1021,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   używa bieżącego bloku klucza (`Pager::key_block`, aktualizowany w `change_password`) i tego samego klucza danych; `Password`
   generuje nowy klucz. Zapis do `<cel>-partial` (pozostałość zastępowana), fsync, `rename`, fsync katalogu. Istnienie celu
   i `<cel>-wal` sprawdzane przed startem (wyścig z kimś, kto w tej chwili tworzy plik, nie jest wykluczony).
+- **`BACKUP TO` (0.9.0, 21a)**: wykonują je `Db::execute` i `Session::execute` (nie executor), bez pisarza. W trybie serwerowym ścieżkę ogranicza rdzeń (`SessionHandle::confine_to`, `backup::confine` → 42501), bo serwer w Javie
+  nie czyta SQL. **Nowa instrukcja SQL, która dotyka plików, musi przejść przez to samo ograniczenie.** Jeden cel = jedna kopia naraz w procesie (`backup::RUNNING`).
 - **Kompresja** (decyzja właściciela, grudzień 2026: LZ4, domyślnie włączona, tylko gdy oszczędza): decyzję podejmuje
   `make_payload` przy każdym zapisie wartości > 1000 B. Kompresja do łańcucha tylko, gdy zmniejsza liczbę stron (inaczej
   odczyt płaciłby za rozpakowanie bez zysku). `Options::compression = false` dotyczy tylko nowych zapisów; stare skompresowane

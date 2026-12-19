@@ -341,6 +341,44 @@ class ServerTest {
         }
     }
 
+    /** Ścieżka z SQL podlega temu samemu ograniczeniu co {@code backupTo}, choć serwer jej nie czyta. */
+    @Test
+    void backupToInSqlCannotEscapeServerDirectory() throws SQLException {
+        Path evil = dir.resolveSibling("evil-sql.jdt");
+        try (JadeiteConnection c = (JadeiteConnection) open("app.jdt"); Statement s = c.createStatement()) {
+            s.executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+            s.execute("BACKUP TO 'sql-relative.jdt'");
+            s.execute("BACKUP TO '" + dir.resolve("sql-absolute.jdt") + "'");
+            assertTrue(Files.exists(dir.resolve("sql-relative.jdt")) && Files.exists(dir.resolve("sql-absolute.jdt")));
+            for (String path : new String[] {evil.toString(), "../evil-sql.jdt", "x/../../evil-sql.jdt"}) {
+                assertEquals("42501", assertThrows(SQLException.class, () -> s.execute("BACKUP TO '" + path + "'")).getSQLState());
+                try (PreparedStatement p = c.prepareStatement("/* x */ backup to ?")) {
+                    p.setString(1, path);
+                    assertEquals("42501", assertThrows(SQLException.class, p::execute).getSQLState());
+                    p.addBatch();
+                    assertEquals("42501", assertThrows(SQLException.class, p::executeBatch).getSQLState());
+                }
+            }
+            assertFalse(Files.exists(evil));
+        }
+    }
+
+    /** Klient z własną implementacją protokołu nie poda serwerowi innego katalogu dla {@code BACKUP TO}. */
+    @Test
+    void clientCannotChooseServerDirectory() throws Exception {
+        try (Socket raw = new Socket()) {
+            raw.connect(new InetSocketAddress("127.0.0.1", server.port()));
+            raw.setSoTimeout(5_000);
+            OutputStream out = raw.getOutputStream();
+            InputStream in = raw.getInputStream();
+            sendRawFrame(out, new Wire.Writer().u8(Engine.HANDSHAKE).u32(Engine.PROTOCOL).str("").toArray());
+            assertEquals(0, new Wire.Reader(readRawFrame(in)).readByte());
+            byte[] forged = new Wire.Writer().u32(1).str("serverDir").str(dir.getParent().toString()).toArray();
+            sendRawFrame(out, new Wire.Writer().u8(Engine.OPEN).str("app.jdt").bytes(forged).toArray());
+            assertEquals("22023", readErrorState(in));
+        }
+    }
+
     @Test
     void walArchiveConfinedToServerDirectory() throws SQLException {
         try (Connection c = open("arch.jdt", ";walArchive=arch")) {
@@ -534,6 +572,8 @@ class ServerTest {
                 c.createStatement().executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
                 assertEquals("08001", assertThrows(SQLException.class,
                         () -> c.backupTo(Path.of("link/evil.jdt"))).getSQLState());
+                assertEquals("42501", assertThrows(SQLException.class,
+                        () -> c.createStatement().execute("BACKUP TO 'link/evil.jdt'")).getSQLState());
             }
             assertEquals("08001", assertThrows(SQLException.class,
                     () -> open("arch3.jdt", ";walArchive=link/evil-arch")).getSQLState());

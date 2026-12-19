@@ -334,12 +334,13 @@ pub unsafe extern "C" fn jd_open(path: *const u8, path_len: usize, settings: *co
     reply(out_len, |out| {
         // SAFETY: jak w opisie funkcji
         let path = unsafe { text(path, path_len)? };
-        let settings = Settings::decode(unsafe { bytes(settings, settings_len) })?;
+        let mut settings = Settings::decode(unsafe { bytes(settings, settings_len) })?;
         if path.is_empty() {
             return Err(sql_error("08001", "the JDBC URL has no database path (expected jdbc:jadeite:<path>)"));
         }
+        let server_dir = settings.server_dir.take();
         let db = conn::open(path, settings)?;
-        out.u64(register(Handle::Conn(Arc::new(Mutex::new(Conn::new(db))), Arc::default())));
+        out.u64(register(Handle::Conn(Arc::new(Mutex::new(Conn::new(db, server_dir))), Arc::default())));
         Ok(())
     })
 }

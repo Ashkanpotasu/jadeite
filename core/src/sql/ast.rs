@@ -254,6 +254,8 @@ pub enum Statement {
     Reindex(Reindex),
     /// `VACUUM [(opcje)] [tabela ...]`.
     Vacuum(Vacuum),
+    /// `BACKUP TO 'plik'` (własne polecenie, PostgreSQL go nie ma): ścieżka to napis albo parametr.
+    Backup(Expr),
 }
 
 /// Co przebudowuje `REINDEX`.

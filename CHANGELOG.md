@@ -6,6 +6,21 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
+## [0.9.0] – unreleased
+
+### Added
+
+- **`BACKUP TO 'file'`:** an online backup from SQL, so it also works from `JdbcTemplate`, scripts and DBeaver. It does the same as
+  `JadeiteConnection.backupTo`: a consistent copy with the same encryption and password, while others keep reading and writing. The file name can
+  be a parameter (`BACKUP TO ?`). The result is a ready-to-open Jadeite database, not a ZIP as in H2. An existing file is never overwritten, and inside
+  a transaction the statement is rejected (`25001`). `Statement.cancel` and `setQueryTimeout` stop it and leave no file. In server mode the file must
+  stay inside the server directory (`42501` otherwise).
+
+### Fixed
+
+- Two simultaneous backups to the same file could write into each other's temporary file. The second one now fails.
+- An error while creating the backup file now names the file.
+
 ## [0.8.0] – 2026-12-19
 
 Focus: everyday SQL (collations, deferred constraints, more aggregates, set-returning functions in the select list), shrinking the database file, and speed.
@@ -664,6 +679,7 @@ First public release.
   Flyway 12+ and Liquibase 5+ plugins, all inside the driver JAR.
 - **Tested** with a Spring Boot application using Hibernate with Flyway, and the same application with Liquibase.
 
+[0.9.0]: https://github.com/Ashkanpotasu/jadeite/compare/v0.8.0...main
 [0.8.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.8.0
 [0.7.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.7.0
 [0.6.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.6.0

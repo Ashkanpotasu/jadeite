@@ -74,7 +74,7 @@ supported); Jadeite never silently does something different.
 - **`Blob` and `Clob`** (0.6.0) are in-memory copies of the whole value, not a stream from the file; changes reach the database only through
   `setBlob` / `setClob`.
 - **`Statement.cancel` and `setQueryTimeout`** (0.6.0) do not interrupt an in-memory sort (the statement stops right after it),
-  a backup or a checkpoint.
+  a checkpoint, or a backup made with `backupTo` (they do stop `BACKUP TO`, 0.9.0).
 - **Settings are per database:** `busyTimeout` and the other settings are taken from the first connection to a
   database.
 - **In-memory databases** cannot be shut down while connections are open: `stopKeepAlive()` (0.6.0) lets the database go with its last

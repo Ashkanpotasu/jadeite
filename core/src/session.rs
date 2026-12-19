@@ -2,9 +2,10 @@
 
 
 
+use std::path::Path;
 use std::time::Duration;
 
-use crate::rowlock;
+use crate::{backup, rowlock};
 use crate::sql::{self, Prepared, SessionHandle, Settings};
 use crate::{Db, Error, ReadTransaction, Result, Rows, StatementInfo, SyncMode, Transaction, Value};
 
@@ -51,6 +52,13 @@ impl<'db> Session<'db> {
         if p.is_session_command() && !p.is_select() {
             p.session_command_in(&self.handle, self.db.pager.sync_mode())?;
             return Ok(0);
+        }
+        if let Some(path) = p.backup_target(params)? {
+            let path = match self.handle.directory() {
+                Some(directory) => backup::confine(&directory, Path::new(&path))?,
+                None => path.into(),
+            };
+            return self.db.backup_to(path).map(|()| 0);
         }
         let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
         self.db.execute_prepared(&p, sql, params, &self.handle.current(), owner)

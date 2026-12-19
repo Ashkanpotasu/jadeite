@@ -135,6 +135,16 @@ JadeiteDriver.restore(Path.of("restored.jdt"), Path.of("./backup/app.jdt"), Path
         RestoreTarget.time(Instant.parse("2026-12-24T18:00:00Z")), null);
 ```
 
+The backup is also a SQL statement (0.9.0), so no `unwrap` is needed:
+
+```java
+jdbcTemplate.update("BACKUP TO ?", "./backup/app.jdt");
+```
+
+- The result is a complete Jadeite database with the same encryption and password — open it or copy it back as it is (H2 writes a ZIP instead).
+- An existing file is an error, so put a date in the name. Run it outside a transaction (`25001` otherwise).
+- A relative path starts from the application's working directory; in server mode, from the server directory, which the file cannot leave (`42501`).
+
 ## Server mode <small>0.4.0</small>
 
 Like H2, Jadeite can run as a server that applications connect to over TCP. The server is a class in the driver JAR:
@@ -154,7 +164,7 @@ spring.datasource.url=jdbc:jadeite:tcp://localhost:9137/app.jdt
 - `jdbc:jadeite:tcp://host:port/mem:name` is an in-memory database in the server process, shared by connections
   that use the same name.
 - Transactions, MVCC and streaming work as embedded; when a client disconnects, its open transaction is rolled back.
-- `backupTo` (the target stays inside the server directory), `checkpoint`, `changePassword` and `lastCommit` work
+- `backupTo` and `BACKUP TO` (the target stays inside the server directory), `checkpoint`, `changePassword` and `lastCommit` work
   over TCP. `restore` and `pruneArchive` are local file operations — run them on the server host.
 - The protocol is Jadeite's own, not PostgreSQL's: psql and pgAdmin do not connect. JDBC tools such as DBeaver or
   DataGrip work after adding the driver JAR manually.
