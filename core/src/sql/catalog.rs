@@ -41,7 +41,8 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use super::ast::{Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
+use super::routine::{Function, Vars};
+use super::ast::{Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
 use super::exec::ColumnInfo;
 use super::codec::{Reader, key_is_lossless, put_varint};
@@ -64,6 +65,11 @@ const SEQUENCE_PREFIX: &[u8] = b"\x03public\0";
 const INDEX_PREFIX: &[u8] = b"\x04public\0";
 const VIEW_PREFIX: &[u8] = b"\x06public\0";
 const COLLATION_PREFIX: &[u8] = b"\x07public\0";
+/// Funkcje: za nazwą i zerem stoją jeszcze typy argumentów, bo warianty jednej funkcji różnią się tylko nimi.
+const FUNCTION_PREFIX: &[u8] = b"\x08public\0";
+const FUNCTION_VERSION: u8 = 1;
+/// Język treści funkcji; na razie tylko SQL.
+const LANGUAGE_SQL: u8 = 1;
 const VIEW_VERSION: u8 = 1;
 /// Flagi widoku: `WITH LOCAL CHECK OPTION` albo `WITH CASCADED CHECK OPTION`.
 const CHECK_LOCAL: u8 = 1;
@@ -401,6 +407,9 @@ impl Lookup for CatalogCollations<'_> {
     }
     fn system(&self, name: &Name) -> Result<(Table, Vec<Vec<Value>>)> {
         Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
+    }
+    fn functions(&self, name: &str) -> Result<Arc<[Arc<Function>]>> {
+        if load_functions(&mut **self.0.borrow_mut(), name)?.is_empty() { Ok(Arc::default()) } else { Err(super::routine::not_stored()) }
     }
     fn collation(&self, name: &Name) -> Result<NamedCollation> {
         resolve_collation(&mut *self.0.borrow_mut(), &name.text)?
@@ -1532,6 +1541,102 @@ pub fn resolve_collation<P: PageRead>(pager: P, name: &str) -> Result<Option<Nam
     load_collation(pager, name)?.map(|d| d.compile()).transpose()
 }
 
+// ---------------------------------------------------------------- funkcje
+
+fn function_key(f: &Function) -> Vec<u8> {
+    let mut key = named(FUNCTION_PREFIX, f.name());
+    key.push(0);
+    f.vars.list.iter().for_each(|(_, ty)| put_type(&mut key, *ty));
+    key
+}
+
+fn encode_function(f: &Function) -> Vec<u8> {
+    let volatility = match f.volatility {
+        Volatility::Immutable => 0,
+        Volatility::Stable => 1,
+        Volatility::Volatile => 2,
+    };
+    let mut out = vec![FUNCTION_VERSION, LANGUAGE_SQL, volatility, u8::from(f.strict)];
+    put_type(&mut out, f.returns);
+    put_varint(&mut out, f.vars.list.len() as u64);
+    for (name, ty) in &f.vars.list {
+        put_str(&mut out, name);
+        put_type(&mut out, *ty);
+    }
+    put_str(&mut out, &f.body);
+    out
+}
+
+fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
+    let corrupt = || Error::Corruption("malformed catalog entry of a function".into());
+    let rest = key.strip_prefix(FUNCTION_PREFIX).ok_or_else(corrupt)?;
+    let end = rest.iter().position(|b| *b == 0).ok_or_else(corrupt)?;
+    let owner = std::str::from_utf8(&rest[..end]).map_err(|_| corrupt())?.to_string();
+    let mut r = Reader(data);
+    if (r.u8()?, r.u8()?) != (FUNCTION_VERSION, LANGUAGE_SQL) {
+        return Err(corrupt());
+    }
+    let volatility = match r.u8()? {
+        0 => Volatility::Immutable,
+        1 => Volatility::Stable,
+        2 => Volatility::Volatile,
+        _ => return Err(corrupt()),
+    };
+    let strict = match r.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(corrupt()),
+    };
+    let returns = read_type(&mut r).ok_or_else(corrupt)?;
+    let mut list = Vec::new();
+    for _ in 0..r.len()? {
+        let name = r.string()?;
+        list.push((name, read_type(&mut r).ok_or_else(corrupt)?));
+    }
+    let body = r.string()?;
+    if !r.0.is_empty() {
+        return Err(corrupt());
+    }
+    let f = Function::new(Vars { owner, list }, returns, volatility, strict, body).ok_or_else(corrupt)?;
+    if function_key(&f) != key {
+        return Err(corrupt());
+    }
+    Ok(f)
+}
+
+fn read_functions(pager: &mut dyn PageRead, prefix: &[u8]) -> Result<Vec<Function>> {
+    let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(prefix), Bound::Unbounded);
+    it.set_end(prefix_end(prefix));
+    it.map(|entry| {
+        let (k, v) = entry?;
+        decode_function(&k, &v)
+    })
+    .collect()
+}
+
+/// Wszystkie warianty funkcji o tej nazwie.
+pub fn load_functions(pager: &mut dyn PageRead, name: &str) -> Result<Vec<Function>> {
+    let mut prefix = named(FUNCTION_PREFIX, name);
+    prefix.push(0);
+    read_functions(pager, &prefix)
+}
+
+pub fn load_all_functions(pager: &mut dyn PageRead) -> Result<Vec<Function>> {
+    read_functions(pager, FUNCTION_PREFIX)
+}
+
+pub fn save_function<P: PageWrite>(pager: &mut P, f: &Function) -> Result<()> {
+    BTree::new(&mut *pager, Root::Catalog).insert(&function_key(f), &encode_function(f))?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+pub fn drop_function<P: PageWrite>(pager: &mut P, f: &Function) -> Result<()> {
+    BTree::new(&mut *pager, Root::Catalog).delete(&function_key(f))?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
 /// Opisy obiektów w pamięci, ważne dla jednej wersji schematu (numer w nagłówku pliku).
 /// Dzięki temu zapytanie nie czyta katalogu z drzewa za każdym razem.
 #[derive(Default)]
@@ -1550,6 +1655,8 @@ struct Known {
     /// Widoki; `None` = nie ma takiego (żeby nie szukać go w katalogu przy każdym zapytaniu o tabelę).
     views: HashMap<String, Option<Arc<View>>>,
     collations: HashMap<String, Option<NamedCollation>>,
+    /// Warianty funkcji wg nazwy; pusta lista = nie ma takiej.
+    functions: HashMap<String, Arc<[Arc<Function>]>>,
     /// Tabela → tabele, które mają do niej klucz obcy. `None` = jeszcze nie policzone.
     referrers: Option<HashMap<String, Arc<[Arc<Table>]>>>,
 }
@@ -1619,6 +1726,19 @@ impl Objects {
             self.remember(version, |k| k.referrers = Some(map));
         }
         Ok(found)
+    }
+
+    /// Warianty funkcji użytkownika o tej nazwie.
+    pub fn functions(&self, p: &mut dyn PageRead, private: bool, name: &str) -> Result<Arc<[Arc<Function>]>> {
+        let version = p.header().schema_version;
+        if !private && let Some(f) = self.known(version, |k| k.functions.get(name).cloned()) {
+            return Ok(f);
+        }
+        let list: Arc<[Arc<Function>]> = load_functions(p, name)?.into_iter().map(Arc::new).collect();
+        if !private {
+            self.remember(version, |k| drop(k.functions.insert(name.into(), list.clone())));
+        }
+        Ok(list)
     }
 
     /// Sortowanie o tej nazwie (wbudowane albo z katalogu `[7]`).

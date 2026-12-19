@@ -2161,7 +2161,7 @@ fn older_file_is_upgraded_by_first_compressed_value() {
     db.reopen();
     db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
     db.db = None;
-    assert_eq!(version(&db.path), 23);
+    assert_eq!(version(&db.path), 24);
     db.reopen();
     assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
     db.check_integrity().unwrap();
@@ -4772,7 +4772,7 @@ fn wal_versions_1_and_2_are_recovered() {
         assert_eq!(db.last_commit(), commit + 1);
         assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 32, "WAL po checkpoincie ma sam nagłówek");
         let header = std::fs::read(&db.path).unwrap();
-        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 23);
+        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 24);
     }
 }
 
@@ -5094,7 +5094,7 @@ fn view_definitions_like_postgres() {
     assert_eq!(code("CREATE VIEW c AS SELECT * FROM t FOR UPDATE"), "0A000");
     assert_eq!(code("CREATE VIEW c AS SELECT DISTINCT a FROM t WITH CHECK OPTION"), "0A000");
     assert_eq!(code("CREATE TEMP VIEW c AS SELECT 1"), "0A000");
-    assert_eq!(code("CREATE OR REPLACE FUNCTION f() RETURNS int AS 'x'"), "0A000");
+    assert_eq!(code("CREATE OR REPLACE FUNCTION f() RETURNS int AS 'x'"), "42P13");
     assert_eq!(code("CREATE VIEW c AS SELECT 'english'::regconfig"), "0A000");
     // literał bez typu to tekst; nazwy kolumn z cudzysłowem; WITH, UNION, GROUP BY, okna, podzapytania
     run(r#"CREATE VIEW "Big View" AS SELECT 'lit' AS "Col A", t.id AS "select" FROM t"#);
@@ -5899,6 +5899,11 @@ fn deepest_inputs_fit_on_a_small_stack() {
         queries.push(format!("SELECT '{path}'::jsonpath::text, jsonb_path_query_array('{deep}', '{path}', '{{}}', true)"));
     }
     queries.push("DELETE FROM j".to_string());
+    // funkcja wołająca samą siebie ma własny limit stosu, a jej treść może być najgłębszym dozwolonym wyrażeniem
+    queries.push("CREATE FUNCTION endless(n integer) RETURNS integer LANGUAGE sql AS 'SELECT CASE WHEN n > 0 THEN endless(n + 1) END'".into());
+    queries.push(format!("CREATE FUNCTION wide(n integer) RETURNS integer LANGUAGE sql AS 'SELECT {} + endless(n)'", nest(94, "coalesce(", "n", ", 1)")));
+    queries.push("SELECT wide(0)".to_string());
+    let overflow = ["SELECT endless(1)", "SELECT wide(1)"];
     let db = Db::memory().unwrap();
     std::thread::scope(|s| {
         std::thread::Builder::new()
@@ -5913,6 +5918,10 @@ fn deepest_inputs_fit_on_a_small_stack() {
                     let rows = rows.unwrap_or_else(|e| panic!("{}…: {e}", &sql[..sql.len().min(60)]));
                     // tekst wyniku też (sterownik JDBC wysyła jsonb jako tekst)
                     rows.iter().for_each(|r| r.values().iter().for_each(|v| drop(v.to_string())));
+                }
+                for sql in overflow {
+                    let e = db.query(sql, &[]).and_then(|r| r.collect::<Result<Vec<_>, _>>()).unwrap_err();
+                    assert_eq!(e.sqlstate(), "54001", "{sql}: {e}");
                 }
             })
             .unwrap()

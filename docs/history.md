@@ -1081,3 +1081,17 @@ Próba się udała: jedna klasa (`springboot/JadeiteDriverDefault`) działa na B
 - **Pułapka**: środowisko podane jako `source` źródła ustawień zapętlało start aplikacji, bo Boot wchodzi do zagnieżdżonych środowisk. Teraz jest w zwykłym polu.
 - Dotyczy tylko `spring.datasource.url`. Drugie źródło danych z własnym przedrostkiem nadal wymaga klasy.
 - Testy: aplikacje testowe nie podają już sterownika (bez nowej klasy padają z „Failed to determine a suitable driver class”), a `DriverDefaultTest` sprawdza inne bazy i pierwszeństwo klasy użytkownika.
+
+## 21c: funkcje w języku SQL (19 grudnia 2026)
+
+Pierwszy krok wariantu D z [`triggers.md`](triggers.md). Kod: `core/src/sql/routine.rs`, testy `core/tests/functions.rs`.
+
+- **Wywołanie, nie wklejanie.** PostgreSQL potrafi wkleić treść prostej funkcji w zapytanie. My zawsze ją wywołujemy, bo tylko tak działa rekurencja, a tą samą drogą pójdzie PL/pgSQL. Koszt: ok. 120 ns
+  na wywołanie (`sum(f(a))` 186 ns na wiersz wobec 66 ns za `sum(a + 1)`); funkcja czytająca wiersz po kluczu 394 ns wobec 487 ns za podzapytanie skorelowane. Plan treści leży w opisie funkcji.
+- **Argumenty** to w planie treści zwykłe parametry o typach z definicji. Kolumna o tej samej nazwie wygrywa z argumentem, jak w PostgreSQL w języku SQL.
+- **Wybór wariantu** jak w PostgreSQL: rzutowania niejawne, najwięcej dokładnych trafień, typy preferowane, literał bez typu woli tekst.
+- **Widoki** zapisują funkcję tekstem, a PostgreSQL numerem. Dlatego nowy wariant, który widok zacząłby wołać zamiast dotychczasowego, jest odrzucany.
+- **`now()`** w funkcji musi być tą samą chwilą co w transakcji, także gdy plan pochodzi z pamięci (`SharedPlan::clock`).
+- **`RETURNING f(x)`** liczy się na końcu instrukcji, więc tylko dla `IMMUTABLE`: inna funkcja mogłaby zauważyć, kiedy jest liczona.
+- **Stos:** wywołania jedno w drugim mogą zająć 256 KiB, czyli ok. 30 poziomów.
+- **Flyway:** `clean` musi usuwać funkcje (inaczej ponowna migracja kończy się 42723), stąd `information_schema.routines` i `parameters` już w tym kroku.

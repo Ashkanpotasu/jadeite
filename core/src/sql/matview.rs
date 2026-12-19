@@ -13,7 +13,7 @@ use super::codec::encode_row;
 use super::exec::{Env, replace_rows, set_detail};
 use super::expr::Session;
 use super::plan;
-use super::run::{Cx, Query};
+use super::run::Query;
 use super::types::Value;
 use super::view;
 use super::zone;
@@ -59,7 +59,7 @@ fn rows(w: &mut WriteView, env: Env, v: &View, private: bool) -> Result<Vec<Vec<
     if columns.len() != v.columns.len() || columns.iter().zip(&v.columns).any(|(a, b)| a.data_type != b.data_type) {
         return Err(sql_err("XX000", format!("materialized view \"{}\" no longer matches the tables it reads", v.name)));
     }
-    let cx = Cx::new(Source::Borrowed(w)).with_settings(env.settings);
+    let cx = env.cx(Source::Borrowed(w));
     let mut q = Query::new(Arc::new(plan));
     let mut out = Vec::new();
     while let Some(row) = q.next(&cx)? {

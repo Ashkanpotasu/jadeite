@@ -18,6 +18,18 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **Spring Boot without `driver-class-name`:** when `spring.datasource.url` starts with `jdbc:jadeite:`, the driver JAR fills in the driver class itself
   (Spring Boot 2.7, 3 and 4). A class you set yourself still wins. Additional data sources with their own property prefix still need it.
 
+- **SQL functions:** `CREATE [OR REPLACE] FUNCTION ... LANGUAGE sql` with a single `SELECT` as the body, returning one value, and `DROP FUNCTION`.
+  They can be called wherever an expression is allowed in queries, views and data changes, may call themselves, read tables (they see your own uncommitted changes)
+  and be overloaded by argument types. Arguments are used by name or as `$1`. `IMMUTABLE`/`STABLE`/`VOLATILE` and `STRICT` work as in PostgreSQL. New views
+  `information_schema.routines` and `information_schema.parameters`. This is the first step towards PL/pgSQL and triggers, which are not there yet.
+- **Dollar-quoted strings:** `$$...$$` and `$tag$...$tag$`, also in Flyway scripts (a semicolon inside them does not end the statement).
+- Function calls can be qualified with the schema: `public.f(1)`.
+
+### Changed
+
+- **File format 24** (stores functions). Older files open without conversion, but a file changed by 0.9.0 cannot be opened by 0.8.0 or earlier.
+- Flyway `clean` also drops functions.
+
 ### Fixed
 
 - Two simultaneous backups to the same file could write into each other's temporary file. The second one now fails.

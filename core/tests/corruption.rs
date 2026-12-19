@@ -51,6 +51,8 @@ const SETUP: &[&str] = &[
     "CREATE VIEW grown AS SELECT id, name FROM person WHERE born < '2000-01-01'",
     "CREATE MATERIALIZED VIEW per_city AS SELECT city, count(*) AS n FROM address GROUP BY city",
     "CREATE UNIQUE INDEX per_city_city ON per_city (city)",
+    "CREATE FUNCTION score_of(p bigint) RETURNS numeric STABLE LANGUAGE sql AS $$ SELECT sum(score) FROM person WHERE id = p $$",
+    "CREATE FUNCTION score_of(city text) RETURNS numeric LANGUAGE sql AS 'SELECT sum(score_of(person_id)) FROM address a WHERE a.city = $1'",
 ];
 
 const QUERIES: &[&str] = &[
@@ -81,6 +83,9 @@ const QUERIES: &[&str] = &[
     "SELECT * FROM information_schema.table_constraints",
     "SELECT * FROM information_schema.views",
     "SELECT nextval('ticket')",
+    "SELECT id, score_of(id) FROM person WHERE id < 20",
+    "SELECT score_of('c3'::text)",
+    "SELECT * FROM information_schema.routines JOIN information_schema.parameters USING (specific_name)",
     "SELECT length(photo) FROM person ORDER BY id LIMIT 3",
 ];
 
@@ -100,6 +105,8 @@ const WRITES: &[&str] = &[
     "CREATE INDEX later ON doc (body)",
     "TRUNCATE doc",
     "DROP MATERIALIZED VIEW per_city",
+    "CREATE OR REPLACE FUNCTION score_of(p bigint) RETURNS numeric LANGUAGE sql AS 'SELECT 1'",
+    "DROP FUNCTION score_of(text)",
     "DROP TABLE address",
     "DROP COLLATION ci CASCADE",
     "CREATE TABLE fresh (x INT PRIMARY KEY)",

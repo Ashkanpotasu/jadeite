@@ -254,6 +254,9 @@ pub enum Statement {
     Reindex(Reindex),
     /// `VACUUM [(opcje)] [tabela ...]`.
     Vacuum(Vacuum),
+    CreateFunction(Box<CreateFunction>),
+    /// `DROP FUNCTION [IF EXISTS] nazwa [(typy)], ... [CASCADE | RESTRICT]`.
+    DropFunction { list: Vec<FunctionRef>, if_exists: bool, cascade: bool },
     /// `BACKUP TO 'plik'` (własne polecenie, PostgreSQL go nie ma): ścieżka to napis albo parametr.
     Backup(Expr),
 }
@@ -752,4 +755,34 @@ pub enum LockWait {
     Block,
     NoWait,
     SkipLocked,
+}
+
+/// `CREATE [OR REPLACE] FUNCTION` (0.9.0).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateFunction {
+    pub name: Name,
+    pub or_replace: bool,
+    /// Nazwa (nieobowiązkowa) i typ każdego argumentu.
+    pub args: Vec<(Option<Name>, DataType)>,
+    pub returns: DataType,
+    pub volatility: Volatility,
+    pub strict: bool,
+    pub body: String,
+}
+
+/// Obietnica autora funkcji, kiedy jej wynik może się zmienić.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Volatility {
+    /// Zawsze ten sam wynik dla tych samych argumentów.
+    Immutable,
+    /// Ten sam wynik w obrębie jednej instrukcji.
+    Stable,
+    Volatile,
+}
+
+/// Funkcja wskazana w `DROP FUNCTION`; bez listy typów nazwa musi być jednoznaczna.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionRef {
+    pub name: Name,
+    pub args: Option<Vec<DataType>>,
 }

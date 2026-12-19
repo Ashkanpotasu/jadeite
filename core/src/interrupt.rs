@@ -188,6 +188,7 @@ mod tests {
             "INSERT INTO v SELECT g, ARRAY[g, g % 7, g % 11]::vector FROM generate_series(1, 60) g",
             "CREATE TABLE q (id INT PRIMARY KEY, pos INT UNIQUE DEFERRABLE, up INT REFERENCES q DEFERRABLE INITIALLY DEFERRED)",
             "INSERT INTO q SELECT g, g, g FROM generate_series(1, 200) g",
+            "CREATE FUNCTION total(n int) RETURNS bigint LANGUAGE sql AS 'SELECT sum(c.id) FROM c JOIN t ON t.id = c.t WHERE c.id < n'",
             "CREATE MATERIALIZED VIEW m AS SELECT a AS id, count(*) AS n FROM t JOIN c ON c.t = t.id GROUP BY a",
         ] {
             db.execute(sql, &[]).unwrap();
@@ -199,6 +200,7 @@ mod tests {
             "INSERT INTO t VALUES (1, 5000, 'up', NULL), (900, 900, 'in', NULL) ON CONFLICT (id) DO UPDATE SET s = EXCLUDED.s",
             "MERGE INTO t USING (SELECT * FROM c) x ON t.id = x.id WHEN MATCHED THEN UPDATE SET s = 'merged' WHEN NOT MATCHED THEN INSERT (id) VALUES (x.id + 2000)",
             "WITH d AS (DELETE FROM t WHERE id % 50 = 1 RETURNING *), u AS (UPDATE t SET a = a + 5000 WHERE id % 50 = 2) INSERT INTO t SELECT id + 5000, a + 20000, s FROM d",
+            "UPDATE t SET a = a + 100000 + total(id) WHERE id % 40 = 3 AND total(id) > 10",
             "DELETE FROM t WHERE id % 5 = 0",
             "UPDATE q SET pos = 201 - pos, up = up % 100 + 1",
             "ALTER TABLE q ADD UNIQUE (id, up) INITIALLY DEFERRED",

@@ -155,6 +155,11 @@ impl Lexer<'_> {
                 _ => Err(sql_err_at("42P02", format!("there is no parameter {}", &self.sql[pos..self.i]), pos)),
             };
         }
+        if c == b'$'
+            && let Some(end) = self.dollar_tag()
+        {
+            return self.dollar_string(pos, end);
+        }
         if let Some(&(_, op)) = PUNCT.iter().find(|p| p.0 == c) {
             self.i += 1;
             return Ok(Tok::Op(op));
@@ -222,6 +227,24 @@ impl Lexer<'_> {
             return Err(sql_err_at("42601", format!("trailing junk after numeric literal at or near \"{text}\""), pos));
         }
         Ok(Tok::Number(self.sql[pos..self.i].to_string()))
+    }
+
+    /// Koniec znacznika `$$` albo `$nazwa$` zaczynającego się w tym miejscu.
+    fn dollar_tag(&self) -> Option<usize> {
+        let tag = self.b[self.i + 1..].iter().take_while(|&&c| is_word(c) && c != b'$').count();
+        let end = self.i + 1 + tag;
+        let valid = tag == 0 || is_word_start(self.b[self.i + 1]);
+        (valid && self.b.get(end) == Some(&b'$')).then_some(end + 1)
+    }
+
+    /// Napis w dolarach: wszystko do takiego samego znacznika, bez żadnych sekwencji specjalnych.
+    fn dollar_string(&mut self, pos: usize, start: usize) -> Result<Tok> {
+        let tag = &self.sql[pos..start];
+        let Some(len) = self.sql[start..].find(tag) else {
+            return Err(sql_err_at("42601", "unterminated dollar-quoted string", pos));
+        };
+        self.i = start + len + tag.len();
+        Ok(Tok::String(self.sql[start..start + len].to_string()))
     }
 
     /// Tekst między znakami `q`; podwojony znak oznacza jeden.

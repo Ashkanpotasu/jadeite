@@ -16,6 +16,8 @@ PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature n
 | Constraints | `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`, foreign keys (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`); foreign keys and `UNIQUE` can be `DEFERRABLE` (0.8.0), with `SET CONSTRAINTS` |
 | Generated values | `GENERATED ... AS IDENTITY`, sequences (`nextval`, `setval`) |
 | Indexes | `CREATE [UNIQUE] INDEX`, per-column `ASC`/`DESC`, `NULLS FIRST/LAST` and `INCLUDE` (0.5.0), on expressions (`lower(email)`, `(body->>'email')`), partial (`WHERE deleted_at IS NULL`), GIN, HNSW |
+| User-defined functions | `CREATE [OR REPLACE] FUNCTION ... LANGUAGE sql` with a single `SELECT`, overloading, recursion, `STRICT`, `IMMUTABLE` / `STABLE` / `VOLATILE`; `DROP FUNCTION` (0.9.0) |
+| Dollar-quoted strings | `$$it's$$`, `$body$ ... $body$` (0.9.0) |
 | Named arguments | `make_interval(days => 3)`, `jsonb_set(..., create_if_missing => false)`, for built-in functions whose parameters have names in PostgreSQL (0.8.0) |
 | Binary text formats | `encode` / `decode` with `hex`, `base64`, `base64url`, `base32hex`, `escape` (0.8.0) |
 | Row comparisons | `(a, b) = (1, 2)`, `(a, b) IN ((1, 2), (3, 4))`, `(a, b) IN (SELECT ...)`, `(a, b) = (SELECT ...)`, `(a, b) > ($1, $2)`, `ROW(...)` (0.7.0) |

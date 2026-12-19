@@ -6,6 +6,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::Arc;
 
 use super::access::conjuncts;
+use super::routine::Vars;
 use super::ast::*;
 use super::catalog::{Table, View};
 use super::collation::{Collation, Derivation};
@@ -427,12 +428,14 @@ pub struct Context<'a> {
     pub level: usize,
     /// Tu zapisujemy wysokość użytych zapytań z WITH.
     pub deepest: Option<&'a Cell<usize>>,
+    /// Jak w [`Binder`].
+    pub vars: Option<&'a Vars>,
 }
 
 impl<'a> Context<'a> {
     fn plain(&self) -> Binder<'a> {
         let (ctes, level, deepest) = (self.ctes, self.level, self.deepest);
-        Binder { reusable: self.reusable, ctes, level, deepest, ..Binder::plain(self.params, self.now, Some(self.session)) }
+        Binder { reusable: self.reusable, ctes, level, deepest, vars: self.vars, ..Binder::plain(self.params, self.now, Some(self.session)) }
     }
 
     fn binder<'b>(&'b self, tables: &'b [ScopeTable<'b>], merged: &'b [Merged]) -> Binder<'b> {
@@ -489,7 +492,7 @@ impl<'a> Context<'a> {
         if self.level >= super::view::MAX_DEPTH {
             return Err(sql_err_at("54001", "views are nested too deeply", pos));
         }
-        let cx = Context { outer: None, ctes: None, params: &[], level: self.level + 1, deepest: None, ..*self };
+        let cx = Context { outer: None, ctes: None, params: &[], level: self.level + 1, deepest: None, vars: None, ..*self };
         let _literals = zone::literals(zone::Literals::Utc);
         let planned = match self.session.recorder() {
             Some(r) => r.nested(|| select(cx, &v.query, &[])),

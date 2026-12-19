@@ -38,6 +38,7 @@ mod numeric;
 mod order;
 mod parser;
 mod plan;
+mod routine;
 mod rowcmp;
 mod run;
 mod sets;
@@ -387,7 +388,7 @@ impl Shared {
 
     /// SELECT bez zmian w bazie (na snapshocie).
     pub fn query<'a>(
-        &self,
+        &'a self,
         source: Source<'a>,
         p: &Prepared,
         sql: &str,
@@ -406,7 +407,7 @@ impl Shared {
             ast::Statement::Select(s) if s.with.iter().any(|c| c.dml.is_some()) => {
                 Err(sql_err("25006", "cannot change data in a read-only transaction"))
             }
-            ast::Statement::Select(s) => exec::select(source, env, &p.0, s, false).map(|r| r.0),
+            ast::Statement::Select(s) => exec::select(source, self, env, &p.0, s, false).map(|r| r.0),
             ast::Statement::Explain(s) => exec::explain(source, env, s),
             _ => Err(sql_err("25006", "cannot change data in a read-only transaction")),
         };
@@ -521,6 +522,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P) -> Result<TreeStats> {
     catalog::load_all_collations(&mut pager)?;
     let tables = catalog::load_all(&mut pager)?;
     view::check(&mut pager)?;
+    routine::check(&mut pager)?;
     for t in &tables {
         BTree::new(&mut pager, t.tree()).check(&mut c)?;
         for ix in t.indexes.iter().filter(|ix| ix.hnsw.is_none()) {

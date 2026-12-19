@@ -71,6 +71,8 @@ pub struct Recorder {
     stars: RefCell<Vec<(usize, String)>>,
     /// Elementy listy SELECT bez aliasu nazwane od kolumny: (miejsce nazwy kolumny, koniec elementu).
     items: RefCell<Vec<(usize, usize)>>,
+    /// Funkcje użytkownika, jak `nazwa(typy)`.
+    functions: RefCell<HashSet<String>>,
 }
 
 impl Recorder {
@@ -102,6 +104,18 @@ impl Recorder {
         let in_using = self.in_using.get();
         let r = ColumnRef { relation, column, pos: Some(name.pos), qualifier: qualifier.map(|q| q.pos), qualify, in_using };
         self.refs.borrow_mut().push(r);
+    }
+
+    /// Wywołanie funkcji użytkownika.
+    pub fn function(&self, f: &super::routine::Function) {
+        if self.active() {
+            self.functions.borrow_mut().insert(f.signature());
+        }
+    }
+
+    /// Funkcje wołane wprost przez zapytanie (nie przez widoki pod nim).
+    pub fn functions(self) -> HashSet<String> {
+        self.functions.into_inner()
     }
 
     /// Element listy SELECT bez aliasu, który bierze nazwę od kolumny w miejscu `name` i kończy się w `end`.

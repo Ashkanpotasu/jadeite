@@ -3,7 +3,7 @@
 
 use std::cell::OnceCell;
 
-use super::ast::{Action, CheckOption, Deferral, Identity};
+use super::ast::{Action, CheckOption, Deferral, Identity, Volatility};
 use super::catalog::{self, Column, Table};
 use super::expr::{Binder, Session};
 use super::interval::IntervalFields;
@@ -133,6 +133,15 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         }
         "view_table_usage" => "view_catalog view_schema view_name table_catalog table_schema table_name",
         "view_column_usage" => "view_catalog view_schema view_name table_catalog table_schema table_name column_name",
+        "routines" => {
+            "specific_catalog specific_schema specific_name routine_catalog routine_schema routine_name routine_type data_type \
+             type_udt_catalog type_udt_schema type_udt_name routine_body routine_definition external_language is_deterministic \
+             sql_data_access is_null_call schema_level_routine security_type"
+        }
+        "parameters" => {
+            "specific_catalog specific_schema specific_name #ordinal_position parameter_mode is_result as_locator parameter_name \
+             data_type udt_catalog udt_schema udt_name parameter_default"
+        }
         _ => return Ok(None),
     };
     let column = |c: &str| Column::plain(c.trim_start_matches('#').into(), if c.starts_with('#') { DataType::Integer } else { DataType::Text });
@@ -212,6 +221,37 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                 for (i, c) in v.columns.iter().enumerate() {
                     let c = Column::plain(c.name.clone(), c.data_type);
                     rows.push(column_row(&v.name, i, &c, None, columns_of(n).is_some_and(|u| u[i])));
+                }
+            }
+        }
+        // `specific_name` w PostgreSQL to nazwa z numerem wewnętrznym; u nas nazwa z typami, gotowa do `DROP FUNCTION`
+        "routines" => {
+            for f in catalog::load_all_functions(p)? {
+                let (data_type, udt_schema) = type_names(f.returns);
+                rows.push([&full(&f.signature())[..], &full(f.name()), &[text("FUNCTION"), text(data_type)], &[text(CATALOG), text(udt_schema), text(f.returns.udt_name())], &[
+                    text("SQL"),
+                    text(&f.body),
+                    text("SQL"),
+                    yes(f.volatility == Volatility::Immutable),
+                    text("MODIFIES"),
+                    yes(f.strict),
+                    yes(true),
+                    text("INVOKER"),
+                ]].concat());
+            }
+        }
+        "parameters" => {
+            for f in catalog::load_all_functions(p)? {
+                for (i, (name, ty)) in f.vars.list.iter().enumerate() {
+                    let (data_type, udt_schema) = type_names(*ty);
+                    let name = if name.is_empty() { Value::Null } else { text(name) };
+                    rows.push([&full(&f.signature())[..], &[int(Some(i as u32 + 1)), text("IN"), yes(false), yes(false), name], &[
+                        text(data_type),
+                        text(CATALOG),
+                        text(udt_schema),
+                        text(ty.udt_name()),
+                        Value::Null,
+                    ]].concat());
                 }
             }
         }
@@ -304,6 +344,16 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
     Ok(Some((view, rows)))
 }
 
+/// `data_type` i `udt_schema`. Typy pgvector są w PostgreSQL typami rozszerzenia (w schemacie, w którym je
+/// zainstalowano – zwykle `public`).
+fn type_names(ty: DataType) -> (&'static str, &'static str) {
+    match (ty.element(), ty.is_vector()) {
+        (Some(e), _) => ("ARRAY", if e.is_vector() { "public" } else { "pg_catalog" }),
+        (None, true) => ("USER-DEFINED", "public"),
+        (None, false) => (ty.base_name(), "pg_catalog"),
+    }
+}
+
 /// `updatable` = kolumna tabeli (widoki jeszcze nie przyjmują zmian).
 fn column_row(relation: &str, i: usize, c: &Column, identity: Option<super::ast::SequenceOptions>, updatable: bool) -> Vec<Value> {
     let default = match (&c.default, &c.sequence) {
@@ -340,12 +390,7 @@ fn column_row(relation: &str, i: usize, c: &Column, identity: Option<super::ast:
         _ => Value::Null,
     };
     let mut row = full(relation).to_vec();
-    // typy pgvector są w PostgreSQL typami rozszerzenia (w schemacie, w którym je zainstalowano – zwykle `public`)
-    let (data_type, udt_schema) = match (c.ty.element(), c.ty.is_vector()) {
-        (Some(e), _) => ("ARRAY", if e.is_vector() { "public" } else { "pg_catalog" }),
-        (None, true) => ("USER-DEFINED", "public"),
-        (None, false) => (c.ty.base_name(), "pg_catalog"),
-    };
+    let (data_type, udt_schema) = type_names(c.ty);
     row.extend([text(&c.name), int(Some(i as u32 + 1)), default, yes(!c.not_null), text(data_type)]);
     row.extend([length, octets, precision, radix, scale, time].map(int));
     row.extend([interval_type, Value::Null]);

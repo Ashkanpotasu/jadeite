@@ -103,6 +103,8 @@ pub struct SharedPlan {
     pub key: PlanKey,
     pub plan: Arc<SelectPlan>,
     pub columns: Arc<[ColumnInfo]>,
+    /// Plan woła funkcję użytkownika, więc `now()` transakcji trzeba ustalić przed wykonaniem (może być `true` na wyrost).
+    pub clock: bool,
 }
 
 /// Związany UPDATE albo DELETE na jednej tabeli, bez FROM i RETURNING.
@@ -116,6 +118,8 @@ pub struct SharedChange {
     pub keeps_old: bool,
     /// UPDATE, który może podmienić kolumny w zapisanym wierszu bez rozpakowywania reszty: kolumny czytane przez WHERE i SET.
     pub patch: Option<Columns>,
+    /// Plan woła funkcję użytkownika, więc `now()` transakcji trzeba ustalić przed wykonaniem (może być `true` na wyrost).
+    pub clock: bool,
 }
 
 /// Plan z podzapytaniem lub WITH przechowuje jego wynik, `now()` jest w planie stałą, a tabele systemowe
@@ -721,6 +725,18 @@ impl<'a> Parser<'a> {
             "reindex" => self.reindex(),
             "vacuum" => self.vacuum(),
             "backup" => self.backup(),
+            "create" if self.is_kw_at(1, "function") || (self.is_kw_at(1, "or") && self.is_kw_at(3, "function")) => self.create_function(),
+            "drop" if self.is_kw_at(1, "function") => {
+                self.i += 2;
+                let if_exists = self.eat_kws(&["if", "exists"]);
+                let list = self.comma_list(|p| {
+                    let name = p.table_name()?;
+                    let args = if p.is_op("(") { Some(p.function_args()?.into_iter().map(|a| a.1).collect()) } else { None };
+                    Ok(FunctionRef { name, args })
+                })?;
+                let cascade = self.cascade();
+                Ok(Statement::DropFunction { list, if_exists, cascade })
+            }
             "create"
                 if self.is_kw_at(1, "view")
                     || self.is_kw_at(1, "or")
@@ -1448,6 +1464,147 @@ impl<'a> Parser<'a> {
         }
         self.view_query_rules()?;
         Ok(Statement::CreateView { name, or_replace, columns, query: Box::new(query), text, check })
+    }
+
+    /// `CREATE [OR REPLACE] FUNCTION nazwa(argumenty) RETURNS typ ...`; części za typem stoją w dowolnej kolejności.
+    fn create_function(&mut self) -> Result<Statement> {
+        self.advance();
+        let or_replace = self.eat_kws(&["or", "replace"]);
+        self.expect_kw("function")?;
+        let name = self.table_name()?;
+        let args = self.function_args()?;
+        if !self.eat_kw("returns") {
+            return Err(sql_err_at("42P13", "function result type must be specified", name.pos));
+        }
+        self.reject(&["trigger", "void", "setof", "table", "record"])?;
+        let returns = self.type_name()?;
+        let (mut language, mut body, mut volatility, mut strict) = (None, None, None, None);
+        loop {
+            let pos = self.pos();
+            let twice = || sql_err_at("42601", "conflicting or redundant options", pos);
+            let Tok::Word(word) = self.peek().clone() else { break };
+            match word.as_str() {
+                "language" => {
+                    self.advance();
+                    let value = if let Tok::String(s) = self.peek().clone() {
+                        self.advance();
+                        Name { text: s.to_ascii_lowercase(), pos }
+                    } else {
+                        self.name()?
+                    };
+                    if language.replace(value).is_some() {
+                        return Err(twice());
+                    }
+                }
+                "as" => {
+                    self.advance();
+                    let Tok::String(s) = self.peek().clone() else { return Err(self.unexpected()) };
+                    self.advance();
+                    if body.replace(s).is_some() {
+                        return Err(twice());
+                    }
+                }
+                "immutable" | "stable" | "volatile" => {
+                    self.advance();
+                    let value = match word.as_str() {
+                        "immutable" => Volatility::Immutable,
+                        "stable" => Volatility::Stable,
+                        _ => Volatility::Volatile,
+                    };
+                    if volatility.replace(value).is_some() {
+                        return Err(twice());
+                    }
+                }
+                "strict" | "called" => {
+                    self.advance();
+                    if word == "called" {
+                        ["on", "null", "input"].iter().try_for_each(|k| self.expect_kw(k))?;
+                    }
+                    if strict.replace(word == "strict").is_some() {
+                        return Err(twice());
+                    }
+                }
+                "returns" => {
+                    self.advance();
+                    ["null", "on", "null", "input"].iter().try_for_each(|k| self.expect_kw(k))?;
+                    if strict.replace(true).is_some() {
+                        return Err(twice());
+                    }
+                }
+                // Nie ma tu kont użytkowników ani zapytań równoległych, więc te obietnice niczego nie zmieniają.
+                "external" | "security" => {
+                    self.eat_kw("external");
+                    self.expect_kw("security")?;
+                    if !self.eat_kw("invoker") {
+                        self.expect_kw("definer")?;
+                    }
+                }
+                "not" | "leakproof" => {
+                    self.eat_kw("not");
+                    self.expect_kw("leakproof")?;
+                }
+                "parallel" => {
+                    self.advance();
+                    let value = self.name()?;
+                    if !["safe", "restricted", "unsafe"].contains(&value.text.as_str()) {
+                        return Err(sql_err_at("42601", "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE", value.pos));
+                    }
+                }
+                "cost" => {
+                    self.advance();
+                    let Tok::Number(_) = self.peek() else { return Err(self.unexpected()) };
+                    self.advance();
+                }
+                "rows" | "set" | "window" | "support" | "transform" | "return" | "begin" => return Err(self.unsupported(&word.to_uppercase())),
+                _ => break,
+            }
+        }
+        let language = match language {
+            Some(l) => l,
+            None => return Err(sql_err("42P13", "no language specified")),
+        };
+        match language.text.as_str() {
+            "sql" => {}
+            "plpgsql" => return Err(sql_err_at("0A000", "LANGUAGE plpgsql is not supported yet", language.pos)),
+            other => return Err(sql_err_at("42704", format!("language \"{other}\" does not exist"), language.pos)),
+        }
+        let body = body.ok_or_else(|| sql_err("42P13", "no function body specified"))?;
+        let (volatility, strict) = (volatility.unwrap_or(Volatility::Volatile), strict.unwrap_or(false));
+        Ok(Statement::CreateFunction(Box::new(CreateFunction { name, or_replace, args, returns, volatility, strict, body })))
+    }
+
+    /// `([nazwa] typ, ...)` z definicji funkcji albo z `DROP FUNCTION`.
+    fn function_args(&mut self) -> Result<Vec<(Option<Name>, DataType)>> {
+        self.expect_op("(")?;
+        if self.eat_op(")") {
+            return Ok(Vec::new());
+        }
+        let list = self.comma_list(|p| {
+            if !p.eat_kw("in") {
+                p.reject(&["out", "inout", "variadic"])?;
+            }
+            // `f(integer)` i `f(a integer)` zaczynają się tak samo: najpierw próbujemy samego typu
+            let start = p.i;
+            let ends = |p: &Self| p.is_op(",") || p.is_op(")") || p.is_kw("default") || p.is_op("=");
+            let plain = p.type_name();
+            let arg = match plain {
+                Ok(ty) if ends(p) => (None, ty),
+                plain => {
+                    p.i = start;
+                    let name = p.name()?;
+                    if ends(p) {
+                        return Err(plain.err().unwrap_or_else(|| p.unexpected()));
+                    }
+                    (Some(name), p.type_name()?)
+                }
+            };
+            if ends(p) && !p.is_op(",") && !p.is_op(")") {
+                return Err(p.unsupported("a default value of a function parameter"));
+            }
+            Ok(arg)
+        })?;
+        self.expect_op(")")?;
+        Ok(list)
     }
 
     /// Czego nie może zawierać zapytanie widoku (także zmaterializowanego).
@@ -3269,6 +3426,9 @@ impl<'a> Parser<'a> {
         }
         let mut second = self.name()?;
         let mut table = first;
+        if table.text == "public" && self.eat_op("(") {
+            return self.call(Name { text: second.text, pos: table.pos });
+        }
         if self.eat_op(".") {
             // public.tabela.kolumna
             if !["public", "information_schema"].contains(&table.text.as_str()) {

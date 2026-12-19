@@ -1,6 +1,6 @@
 # Projekt: funkcje i wyzwalacze (`CREATE FUNCTION`, `CREATE TRIGGER`)
 
-Stan (19 grudnia 2026): **propozycja, czeka na decyzję właściciela**. Kodu jeszcze nie ma.
+Stan (19 grudnia 2026): **właściciel wybrał wariant D, czyli cały PL/pgSQL**, i zgodził się na format pliku 24. Praca idzie po kolei, kolejność kroków jest niżej; gotowy jest krok 1.
 
 ## O co chodzi
 
@@ -85,7 +85,21 @@ w kolejności nazw. Kaskady kluczy obcych też je uruchamiają. Wszystko jak w P
 
 **Publiczne API:** bez zmian w Ruście i sterowniku. Dochodzą `information_schema.triggers` i `routines` oraz wyniki w `DatabaseMetaData`.
 
-## Kolejność prac (dla C)
+## Kolejność prac (dla D, obowiązująca)
+
+1. ✅ **21c** Napisy `$$`, funkcje w języku SQL zwracające jedną wartość, zapis w katalogu (format 24), `DROP FUNCTION`, podział skryptów w Flyway.
+2. **21d** Interpreter PL/pgSQL dla funkcji, które tylko liczą i czytają: zmienne, `IF`, `CASE`, pętle, `RETURN`, `RAISE`, `SELECT INTO`. Tu też decyzja o głębszej rekurencji
+   (dziś ok. 30 poziomów, bo stos wątku Javy ma zwykle 1 MiB).
+3. **21e** Wyzwalacze `BEFORE ... FOR EACH ROW`, w tym przykład z początku.
+4. **21f** Zmiany danych w funkcjach (`SELECT`, który pisze), wyzwalacze `AFTER` i `STATEMENT`, kaskady, limit głębokości.
+5. **21g** Bloki `EXCEPTION`, `EXECUTE`, kursory, `DO`, procedury i `CALL` (także z `COMMIT`).
+6. **21h** Funkcje zwracające wiele wierszy (`SETOF`, `TABLE`), `OUT`, `DEFAULT`, `VARIADIC`, argumenty z nazwą, funkcje w `CHECK`, `DEFAULT` i indeksach, `INSTEAD OF`, wyzwalacze
+   odkładane, `TRUNCATE`, tabele przejściowe.
+7. **21i** Test losowy wszystkich dróg zapisu, sonda zgodności z prawdziwym PostgreSQL w CI, metadane JDBC, pomiar wydajności.
+
+Czego jeszcze nie ma, daje `0A000` już przy `CREATE`. Wydajemy dopiero po kroku 7.
+
+## Kolejność prac z propozycji (dla C, nieaktualna)
 
 1. Napisy `$$`, funkcje w języku SQL, zapis w katalogu, `DROP FUNCTION`, podział skryptów w Flyway.
 2. Interpreter PL/pgSQL dla funkcji, które tylko liczą i czytają.
@@ -95,11 +109,11 @@ w kolejności nazw. Kaskady kluczy obcych też je uruchamiają. Wszystko jak w P
 
 Po każdym kroku baza działa. Kroki 1–3 wystarczą na przykład z początku, ale wydawać lepiej całość: po samym kroku 3 nie ma dziennika zmian, czyli drugiego najczęstszego użycia.
 
-## Zalecenie
+## Zalecenie z propozycji (właściciel wybrał D)
 
 **Wariant C w wersji 0.9.0**, razem z gotowymi już `BACKUP TO` i Spring Bootem bez klasy sterownika. Wydanie 0.9.0 i tak nie wychodzi od razu po 0.8.0 (decyzja właściciela, 19 grudnia 2026;
 liczba wydań w miesiącu jest ograniczona), więc jest czas na większy temat. Wydajemy dopiero po kroku 5: format 24 trafia wtedy do użytkowników raz, w postaci sprawdzonej całością.
 
 Gdyby trzeba było wydać wcześniej pilną poprawkę, wyszłaby jako 0.8.1 z osobnego brancha, bez niedokończonych wyzwalaczy.
 
-Do decyzji właściciela: wariant (A–D) i zgoda na format 24.
+Decyzja właściciela (19 grudnia 2026): wariant D i zgoda na format 24.

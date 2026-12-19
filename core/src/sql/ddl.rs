@@ -11,6 +11,7 @@ use super::catalog::{self, CatalogCollations, Check, Column, ForeignKey, Index, 
 use super::collation::{self, Collation, CollationDef, Provider};
 use super::exec::{ColumnInfo, Env, add_index_entry, bind_checks, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
 use super::plan::output_name;
+use super::routine;
 use super::expr::{Binder, Bound, ScopeTable, Session, eval, eval_bool};
 use super::foreign::{key_of, missing_parent, parent_exists};
 use super::parser::{parse_expr, rename_in_expr};
@@ -125,7 +126,7 @@ fn check_violated(t: &Table, c: &Check) -> Error {
 fn check_default(w: &mut WriteView, env: Env, e: &Expr, column: &str, ty: DataType, new: bool) -> Result<()> {
     let sequences = Session::new(w, &env.shared.objects, true, true);
     let _literals = zone::literals(if new { zone::Literals::Stored } else { zone::Literals::Utc });
-    Binder::plain(&[], env.now, Some(&sequences)).assign(e, column, ty).map(drop).map_err(|err| match err {
+    Binder::plain(&[], env.now, Some(&sequences)).assign(e, column, ty).and_then(|e| if routine::is_used(&e) { Err(routine::not_stored()) } else { Ok(()) }).map_err(|err| match err {
         Error::Sql(s) if s.code == "42703" => {
             sql_err_at("0A000", "cannot use column reference in DEFAULT expression", s.position.unwrap_or(0))
         }

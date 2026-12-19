@@ -15,6 +15,7 @@ use super::interval::Interval;
 use super::codec::{ALL_COLUMNS, Columns, decode_columns, decode_row, push_nullable, push_nullable_collated, row_key};
 use super::collation::Collation;
 use super::plan::LockPlan;
+use super::routine::{Function, Host};
 use crate::rowlock;
 use super::json::{self, Tree};
 use super::jsonfn;
@@ -44,6 +45,8 @@ pub struct Cx<'a> {
     /// Ustawienia sesji (`SET`).
     pub settings: Settings,
     pub estimates: Estimates,
+    /// Potrzebne tylko funkcjom użytkownika.
+    host: Option<Host<'a>>,
 }
 
 /// Wynik podzapytania niezależnego od wiersza zewnętrznego.
@@ -68,7 +71,12 @@ impl<'a> Cx<'a> {
 
     /// Dla planu, w którym parametry są jako [`Bound::Param`].
     pub fn with_params(source: Source<'a>, params: Cow<'a, [Value]>) -> Cx<'a> {
-        Cx { source: RefCell::new(source), params, working: RefCell::default(), settings: Settings::default(), estimates: Estimates::default() }
+        Cx { source: RefCell::new(source), params, working: RefCell::default(), settings: Settings::default(), estimates: Estimates::default(), host: None }
+    }
+
+    pub fn with_host(mut self, host: Host<'a>) -> Cx<'a> {
+        self.host = Some(host);
+        self
     }
 
     /// Ten sam kontekst z ustawieniami sesji.
@@ -270,6 +278,11 @@ impl RunSubquery for Cx<'_> {
         // IN / NOT IN: wystarczy porównać z wierszami o tym samym skrócie i z tymi, które mają NULL
         let hits = |key: &[u8]| r.index.get(key).into_iter().flatten().map(|&i| &r.rows[i]);
         Ok(rowcmp::quantified_with(left, *op, collations, *all, hits(&bucket(left, collations)).chain(hits(&[]))))
+    }
+
+    fn call(&self, f: &Function, args: Vec<Value>) -> Result<Value> {
+        let host = self.host.as_ref().ok_or_else(|| sql_err("0A000", format!("cannot use function {} here", f.signature())))?;
+        host.call(&mut *self.source.borrow_mut(), &self.settings, f, args)
     }
 
     fn param(&self, i: usize) -> &Value {

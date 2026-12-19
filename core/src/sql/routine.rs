@@ -1,0 +1,477 @@
+//! Funkcje użytkownika (0.9.0, 21c): `CREATE FUNCTION ... LANGUAGE sql`, `DROP FUNCTION`, wybór wariantu i wykonanie.
+//!
+//! Treść funkcji jest planowana osobno i liczona przy każdym wywołaniu ([`Host::call`]), a nie wklejana w zapytanie: tylko
+//! tak działa rekurencja. Argumenty są w planie treści parametrami ([`Bound::Param`]) o typach z definicji ([`Vars`]).
+//! Jak w PostgreSQL treść jest sprawdzana przy tworzeniu, ale zależności z niej nie wynikają: usunięcie tabeli, z której
+//! funkcja czyta, jest dozwolone, a błąd daje dopiero następne wywołanie.
+
+use std::cell::OnceCell;
+use std::sync::{Arc, OnceLock};
+
+use super::ast::{CreateFunction, FunctionRef, Name, Select, Statement, Volatility};
+use super::catalog;
+use super::ddl::CASCADE_HINT;
+use super::exec::{Env, set_detail};
+use super::expr::{self, Bound, RunSubquery, Session, Ty, Typed, coerce, typed};
+use super::parser::{self, Parsed, PlanKey, SharedPlan};
+use super::plan::{self, Context};
+use super::run::{Cx, Query};
+use super::settings::Settings;
+use super::types::{DataType, Value, can_cast, cast};
+use super::{Shared, collation::Derivation, view};
+use crate::btree::Source;
+use crate::error::{Error, Result, no_match, sql_err, sql_err_at};
+use crate::interrupt;
+use crate::pager::{PageRead, WriteView};
+
+/// Najwięcej argumentów funkcji (jak w PostgreSQL).
+pub const MAX_ARGS: usize = 100;
+
+/// Ile stosu wolno zająć wywołaniom funkcji jednej w drugiej, licząc od pierwszego. Wątek Javy ma zwykle 1 MiB, a przepełnienie
+/// stosu w kodzie natywnym kończy cały proces. Ramki w wersji debug są wielokrotnie większe.
+const MAX_STACK: usize = if cfg!(debug_assertions) { 1024 * 1024 } else { 256 * 1024 };
+
+/// Funkcja zapisana w katalogu. Nazwa i typy argumentów razem są niepowtarzalne (jak w PostgreSQL).
+pub struct Function {
+    pub vars: Vars,
+    pub returns: DataType,
+    pub volatility: Volatility,
+    /// `STRICT`: gdy któryś argument jest NULL-em, wynik to NULL bez wywołania.
+    pub strict: bool,
+    pub body: String,
+    /// Sparsowana treść; tu też leży jej zapamiętany plan.
+    parsed: Parsed,
+}
+
+/// Nazwy widoczne w treści funkcji: jej argumenty. W planie są parametrami o tym samym numerze.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Vars {
+    /// Nazwa funkcji: argument można też napisać jako `funkcja.argument`.
+    pub owner: String,
+    /// Nazwa (pusta, gdy jej nie podano) i typ.
+    pub list: Vec<(String, DataType)>,
+}
+
+impl Vars {
+    pub fn param(&self, i: usize) -> Result<Typed> {
+        let (_, ty) = self.list.get(i).ok_or_else(|| sql_err("42P02", format!("there is no parameter ${}", i + 1)))?;
+        Ok((Bound::Param(i), Ty::Is(*ty), Derivation::for_ty(Ty::Is(*ty))))
+    }
+
+    pub fn find(&self, table: Option<&Name>, name: &Name) -> Option<Typed> {
+        if table.is_some_and(|t| t.text != self.owner) {
+            return None;
+        }
+        let i = self.list.iter().position(|(n, _)| !n.is_empty() && *n == name.text)?;
+        self.param(i).ok()
+    }
+}
+
+impl std::fmt::Debug for Function {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.signature())
+    }
+}
+
+impl Function {
+    /// `None`, gdy treść nie jest pojedynczym zapytaniem.
+    pub fn new(vars: Vars, returns: DataType, volatility: Volatility, strict: bool, body: String) -> Option<Function> {
+        let parsed = parser::parse(&body).ok()?;
+        matches!(parsed.stmt, Statement::Select(_)).then_some(Function { vars, returns, volatility, strict, body, parsed })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.vars.owner
+    }
+
+    fn types(&self) -> impl Iterator<Item = DataType> + '_ {
+        self.vars.list.iter().map(|v| v.1)
+    }
+
+    /// `nazwa(typy)`, jak w komunikatach PostgreSQL.
+    pub fn signature(&self) -> String {
+        signature(self.name(), self.types())
+    }
+
+    fn query(&self) -> &Select {
+        match &self.parsed.stmt {
+            Statement::Select(s) => s,
+            _ => unreachable!("checked in Function::new"),
+        }
+    }
+}
+
+fn signature(name: &str, types: impl Iterator<Item = DataType>) -> String {
+    format!("{name}({})", types.map(DataType::base_name).collect::<Vec<_>>().join(", "))
+}
+
+/// Wywołanie w związanym wyrażeniu.
+#[derive(Debug, Clone)]
+pub struct UserCall {
+    pub func: Arc<Function>,
+    pub args: Vec<Bound>,
+}
+
+impl PartialEq for UserCall {
+    fn eq(&self, o: &UserCall) -> bool {
+        // opis wczytany drugi raz (transakcja po zmianie schematu) to nadal ta sama funkcja
+        let same = Arc::ptr_eq(&self.func, &o.func) || (self.func.vars == o.func.vars && self.func.body == o.func.body);
+        same && self.args == o.args
+    }
+}
+
+// ---------------------------------------------------------------- wybór wariantu
+
+/// Funkcje rozpoznawane wprost w [`Binder::call_with`](super::expr::Binder), bez własnej listy.
+const DIRECT: &[&str] = &[
+    "merge_action", "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "age", "current_schema",
+    "current_catalog", "current_database", "gen_random_uuid", "pg_create_restore_point", "coalesce", "nullif", "lower", "upper", "length",
+    "char_length", "character_length", "abs", "round", "nextval", "setval", "mod", "width_bucket", "bit_length", "octet_length",
+];
+
+fn is_builtin(name: &str) -> bool {
+    expr::is_aggregate(name)
+        || super::window::is_window_function(name)
+        || super::srf::is_srf(name)
+        || super::func::is_function(name)
+        || super::jsonfn::is_function(name)
+        || super::arrayfn::is_function(name)
+        || super::tsfn::handles(name, &[])
+        || super::vecfn::handles(name, &[])
+        || DIRECT.contains(&name)
+}
+
+/// Rzutowanie, które PostgreSQL robi sam przy wywołaniu funkcji (`castcontext = 'i'`): węższe niż przy przypisaniu.
+fn implicit(from: DataType, to: DataType) -> bool {
+    let rank = |t: DataType| match t {
+        DataType::SmallInt => Some(0),
+        DataType::Integer => Some(1),
+        DataType::BigInt => Some(2),
+        DataType::Numeric(_) => Some(3),
+        DataType::Real => Some(4),
+        DataType::Double => Some(5),
+        _ => None,
+    };
+    let moment = |t: DataType| match t {
+        DataType::Date => Some(0),
+        DataType::Timestamp(_) => Some(1),
+        DataType::Timestamptz(_) => Some(2),
+        _ => None,
+    };
+    let vector = |t: DataType| match t {
+        DataType::Vector(_) => Some(0),
+        DataType::HalfVec(_) => Some(1),
+        DataType::SparseVec(_) => Some(2),
+        _ => None,
+    };
+    let up = |f: &dyn Fn(DataType) -> Option<i32>| matches!((f(from), f(to)), (Some(a), Some(b)) if a < b);
+    from.general() == to.general()
+        || up(&rank)
+        || up(&moment)
+        || up(&vector)
+        || (from.is_string() && to.is_string())
+        || (from.is_bits() && to.is_bits())
+        || matches!((from, to), (DataType::Time(_), DataType::Interval(..)))
+        || matches!((from.element(), to.element()), (Some(a), Some(b)) if implicit(a, b))
+}
+
+/// Typ, który w swojej rodzinie wygrywa przy remisie (`typispreferred` w PostgreSQL).
+fn is_preferred(t: DataType) -> bool {
+    matches!(t, DataType::Text | DataType::Double | DataType::Boolean | DataType::Timestamptz(_) | DataType::Interval(..) | DataType::VarBit(_))
+}
+
+/// Wariant pasujący do argumentów, wybierany jak w PostgreSQL: zgodne typy, potem najwięcej dokładnych trafień, potem typy
+/// preferowane; literał bez typu pasuje do wszystkiego, a przy remisie woli tekst.
+pub fn choose(name: &str, list: &[Arc<Function>], args: &[Typed]) -> Result<Arc<Function>> {
+    let fits = |f: &&Arc<Function>| {
+        f.vars.list.len() == args.len()
+            && f.types().zip(args).all(|(to, a)| match a.1 {
+                Ty::Unknown => true,
+                Ty::Is(from) => implicit(from, to),
+            })
+    };
+    let mut left: Vec<&Arc<Function>> = list.iter().filter(fits).collect();
+    let mut keep_best = |score: &dyn Fn(DataType, Ty) -> bool| {
+        let points = |f: &Function| f.types().zip(args).filter(|(to, a)| score(*to, a.1)).count();
+        let best = left.iter().map(|f| points(f)).max().unwrap_or(0);
+        left.retain(|f| points(f) == best);
+    };
+    let exact = |to: DataType, from: Ty| matches!(from, Ty::Is(t) if t.general() == to.general());
+    keep_best(&exact);
+    keep_best(&|to, from| from != Ty::Unknown && (exact(to, from) || is_preferred(to)));
+    keep_best(&|to, from| from == Ty::Unknown && to.is_string());
+    // nieznane typy zgadujemy na podstawie znanych, gdy te są jednakowe
+    let mut known = args.iter().filter_map(|a| if let Ty::Is(t) = a.1 { Some(t.general()) } else { None });
+    if let Some(first) = known.next()
+        && known.all(|t| t == first)
+    {
+        keep_best(&|to, from| from == Ty::Unknown && to.general() == first);
+    }
+    let shown = || format!("function {name}({})", args.iter().map(|a| a.1.name()).collect::<Vec<_>>().join(", "));
+    match left.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => Err(no_match(format!("{} does not exist", shown()))),
+        _ => Err(sql_err("42725", format!("{} is not unique", shown()))
+            .with_hint("Could not choose a best candidate function. You might need to add explicit type casts.")),
+    }
+}
+
+/// Wywołanie `func` z argumentami zamienionymi na typy z definicji.
+pub fn bind(func: Arc<Function>, args: Vec<Typed>) -> Result<Typed> {
+    let args = args
+        .into_iter()
+        .zip(func.types())
+        .map(|(a, to)| {
+            let (e, ty, _) = coerce(a, to)?;
+            Ok(if ty == Ty::Is(to) { e } else { Bound::Cast { expr: Box::new(e), to, explicit: false } })
+        })
+        .collect::<Result<_>>()?;
+    let returns = Ty::Is(func.returns);
+    Ok(typed(Bound::User(Box::new(UserCall { func, args })), returns))
+}
+
+/// Liczy argumenty i wywołuje funkcję.
+#[inline(never)]
+pub fn eval_call(c: &UserCall, row: &[Value], cx: super::expr::Subqueries) -> Result<Value> {
+    let runner: &dyn RunSubquery = cx.ok_or_else(|| sql_err("0A000", format!("cannot use function {} here", c.func.signature())))?;
+    let args = c.args.iter().map(|e| Ok(expr::eval(e, row, cx)?.into_owned())).collect::<Result<Vec<_>>>()?;
+    if c.func.strict && args.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    runner.call(&c.func, args)
+}
+
+// ---------------------------------------------------------------- wykonanie
+
+/// To, czego treść funkcji potrzebuje od instrukcji, w której ją wywołano.
+pub struct Host<'a> {
+    pub shared: &'a Shared,
+    /// Transakcja zmieniła schemat (jak w [`Env`]).
+    pub private: bool,
+    /// `now()`: chwila rozpoczęcia transakcji.
+    pub now: OnceLock<i64>,
+    /// Adres na stosie przy pierwszym z wywołań jednego w drugim.
+    pub base: Option<usize>,
+}
+
+impl<'a> Host<'a> {
+    pub fn new(shared: &'a Shared, private: bool, now: Option<i64>) -> Host<'a> {
+        Host { shared, private, now: now.map_or_else(OnceLock::new, OnceLock::from), base: None }
+    }
+
+    /// Wykonuje treść funkcji; wynik to pierwsza kolumna pierwszego wiersza albo NULL.
+    #[inline(never)]
+    pub fn call(&self, source: &mut dyn PageRead, settings: &Settings, f: &Function, args: Vec<Value>) -> Result<Value> {
+        interrupt::check()?;
+        let marker = 0u8;
+        let here = std::ptr::from_ref(&marker).addr();
+        let base = self.base.unwrap_or(here);
+        if base.abs_diff(here) > MAX_STACK {
+            return Err(sql_err("54001", "stack depth limit exceeded")
+                .with_hint("Function calls are nested too deeply; check the recursive function for a missing end condition."));
+        }
+        let now = *self.now.get_or_init(super::now);
+        self.run(source, settings, f, args, now, base).map_err(without_position)
+    }
+
+    fn run(&self, source: &mut dyn PageRead, settings: &Settings, f: &Function, args: Vec<Value>, now: i64, base: usize) -> Result<Value> {
+        let plan = self.plan(source, settings, f, now)?;
+        let host = Host { shared: self.shared, private: self.private, now: OnceLock::from(now), base: Some(base) };
+        let cx = Cx::with_params(Source::Borrowed(source), args.into()).with_settings(settings).with_host(host);
+        let first = Query::new(plan).next(&cx)?;
+        let value = first.and_then(|row| row.into_iter().next()).unwrap_or(Value::Null);
+        cast(value, f.returns, false)
+    }
+
+    /// Plan treści: zapamiętany w opisie funkcji albo nowy.
+    #[inline(never)]
+    fn plan(&self, source: &mut dyn PageRead, settings: &Settings, f: &Function, now: i64) -> Result<Arc<plan::SelectPlan>> {
+        let version = source.header().schema_version;
+        let cached = f.parsed.reusable && !self.private;
+        if cached
+            && let Some(k) = &*f.parsed.plan.read().unwrap_or_else(|e| e.into_inner())
+            && k.key.fits(version, &settings.zone, &[])
+        {
+            return Ok(k.plan.clone());
+        }
+        let clock = OnceCell::from(now);
+        let env = Env { shared: self.shared, params: &[], now: &clock, private: self.private, settings, ctes: None, changes: None, deferred: None };
+        let session = Session::new(source, &self.shared.objects, self.private, false);
+        let (plan, columns) = plan::select(Context { vars: Some(&f.vars), ..env.context(&session) }, f.query(), &[])?;
+        // tabela zmieniona od utworzenia funkcji mogła zmienić typ wyniku
+        check_result(f, &columns)?;
+        let plan = Arc::new(plan);
+        if cached && !session.volatile() {
+            let key = PlanKey::new(version, &settings.zone, &[]);
+            *f.parsed.plan.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(SharedPlan { key, plan: plan.clone(), columns: columns.into(), clock: false }));
+        }
+        Ok(plan)
+    }
+}
+
+/// Miejsce błędu odnosi się do treści funkcji, a nie do instrukcji, którą wysłała aplikacja.
+fn without_position(mut e: Error) -> Error {
+    if let Error::Sql(s) = &mut e {
+        s.position = None;
+    }
+    e
+}
+
+fn check_result(f: &Function, columns: &[super::exec::ColumnInfo]) -> Result<()> {
+    let detail = match columns {
+        [c] if can_cast(c.data_type, f.returns, false) => return Ok(()),
+        [c] => format!("Actual return type is {}.", c.data_type.base_name()),
+        _ => "Final statement must return exactly one column.".into(),
+    };
+    let mut e = sql_err("42P13", format!("return type mismatch in function declared to return {}", f.returns.base_name()));
+    set_detail(&mut e, detail);
+    Err(e)
+}
+
+// ---------------------------------------------------------------- CREATE i DROP
+
+pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
+    let name = &c.name;
+    if is_builtin(&name.text) {
+        let msg = format!("cannot create function \"{}\": built-in functions cannot be overloaded yet", name.text);
+        return Err(sql_err_at("0A000", msg, name.pos));
+    }
+    if c.args.len() > MAX_ARGS {
+        return Err(sql_err_at("54023", format!("functions cannot have more than {MAX_ARGS} arguments"), name.pos));
+    }
+    // parametry typów (`varchar(10)`) PostgreSQL w definicji funkcji pomija
+    let mut list: Vec<(String, DataType)> = Vec::with_capacity(c.args.len());
+    for (n, ty) in &c.args {
+        let text = n.as_ref().map_or("", |n| &n.text);
+        if let Some(n) = n
+            && list.iter().any(|(o, _)| *o == n.text)
+        {
+            return Err(sql_err_at("42P13", format!("parameter name \"{}\" used more than once", n.text), n.pos));
+        }
+        list.push((text.into(), ty.general()));
+    }
+    let vars = Vars { owner: name.text.clone(), list };
+    // najpierw samo parsowanie, żeby błąd składni w treści miał swój komunikat
+    let parsed = parser::parse(&c.body).map_err(without_position)?;
+    match &parsed.stmt {
+        Statement::Select(s) if !s.with.iter().any(|c| c.dml.is_some()) => {}
+        Statement::Empty => {
+            let mut e = sql_err("42P13", format!("return type mismatch in function declared to return {}", c.returns.general().base_name()));
+            set_detail(&mut e, "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.".into());
+            return Err(e);
+        }
+        _ => return Err(sql_err("0A000", "a function that is not a single SELECT is not supported yet")),
+    }
+    if parsed.sequences || parsed.lock.is_some() {
+        return Err(sql_err("0A000", "a function with nextval(), setval(), pg_create_restore_point() or FOR UPDATE is not supported yet"));
+    }
+    if parsed.params > vars.list.len() {
+        return Err(sql_err("42P02", format!("there is no parameter ${}", parsed.params)));
+    }
+    let new = Function { vars, returns: c.returns.general(), volatility: c.volatility, strict: c.strict, body: c.body.clone(), parsed };
+    let mut variants = catalog::load_functions(&mut *w, &name.text)?;
+    let old = variants.iter().position(|f| f.types().eq(new.types())).map(|i| variants.swap_remove(i));
+    if let Some(old) = &old {
+        if !c.or_replace {
+            return Err(sql_err_at("42723", format!("function \"{}\" already exists with same argument types", name.text), name.pos));
+        }
+        let hint = format!("Use DROP FUNCTION {} first.", old.signature());
+        if old.returns != new.returns {
+            return Err(sql_err("42P13", "cannot change return type of existing function").with_hint(hint));
+        }
+        let renamed = old.vars.list.iter().zip(&new.vars.list).find(|(o, n)| !o.0.is_empty() && o.0 != n.0);
+        if let Some((o, _)) = renamed {
+            return Err(sql_err("42P13", format!("cannot change name of input parameter \"{}\"", o.0)).with_hint(hint));
+        }
+    }
+    // treść może wołać tę samą funkcję, więc najpierw zapis, potem sprawdzenie; błąd i tak cofa całą instrukcję
+    catalog::save_function(w, &new)?;
+    let session = Session::new(w, &env.shared.objects, true, false);
+    let env = Env { params: &[], ctes: None, ..env };
+    let (_, columns) = plan::select(Context { vars: Some(&new.vars), ..env.context(&session) }, new.query(), &[]).map_err(without_position)?;
+    check_result(&new, &columns)?;
+    drop(session);
+    // Widok zapamiętuje funkcję tekstem, więc lepiej pasujący wariant po cichu zmieniłby jego znaczenie.
+    if old.is_none()
+        && !variants.is_empty()
+        && let Some((v, _)) = users(w, env, &new)?.into_iter().next()
+    {
+        let msg = format!("cannot create function {}: view \"{v}\" would start to use it", new.signature());
+        return Err(sql_err_at("0A000", msg, name.pos));
+    }
+    Ok(())
+}
+
+pub fn drop_functions(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exists: bool, cascade: bool) -> Result<()> {
+    for target in list {
+        let name = &target.name;
+        let found = catalog::load_functions(&mut *w, &name.text)?;
+        let f = match &target.args {
+            Some(args) => found.into_iter().find(|f| f.types().eq(args.iter().map(|t| t.general()))),
+            None if found.len() > 1 => {
+                return Err(sql_err_at("42725", format!("function name \"{}\" is not unique", name.text), name.pos)
+                    .with_hint("Specify the argument list to select the function unambiguously."));
+            }
+            None => found.into_iter().next(),
+        };
+        let Some(f) = f else {
+            if if_exists {
+                continue;
+            }
+            let msg = match &target.args {
+                Some(args) => format!("function {} does not exist", signature(&name.text, args.iter().map(|t| t.general()))),
+                None => format!("could not find a function named \"{}\"", name.text),
+            };
+            return Err(sql_err_at("42883", msg, name.pos));
+        };
+        drop_dependents(w, env, &f, cascade)?;
+        catalog::drop_function(w, &f)?;
+    }
+    Ok(())
+}
+
+/// Widoki, które wołają funkcję (nazwa, czy zmaterializowany). Zależności od funkcji nie zapisujemy w pliku: wynikają
+/// z ponownego związania widoku.
+fn users(w: &mut WriteView, env: Env, f: &Function) -> Result<Vec<(String, bool)>> {
+    let env = Env { private: true, ctes: None, params: &[], ..env };
+    let mut users = Vec::new();
+    for v in catalog::load_all_views(&mut *w)? {
+        if view::plan_recorded(w, env, &v.query)?.2.functions().contains(&f.signature()) {
+            users.push((v.name, v.materialized));
+        }
+    }
+    Ok(users)
+}
+
+fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade: bool) -> Result<()> {
+    let users = users(w, env, f)?;
+    if !users.is_empty() && !cascade {
+        let mut e = sql_err("2BP01", format!("cannot drop function {} because other objects depend on it", f.signature()));
+        let kind = |m: bool| if m { "materialized view" } else { "view" };
+        let lines: Vec<String> = users.iter().map(|(v, m)| format!("{} {v} depends on function {}", kind(*m), f.signature())).collect();
+        set_detail(&mut e, lines.join("\n"));
+        return Err(e.with_hint(CASCADE_HINT));
+    }
+    for (v, materialized) in users {
+        // poprzedni widok z listy mógł już pociągnąć ten za sobą
+        if catalog::load_view(&mut *w, &v)?.is_some() {
+            view::drop_views(w, &[Name { text: v, pos: 0 }], true, true, materialized)?;
+        }
+    }
+    Ok(())
+}
+
+/// Czy wyrażenie woła funkcję użytkownika?
+pub fn is_used(e: &Bound) -> bool {
+    e.any(&|e| matches!(e, Bound::User(_)))
+}
+
+/// Wyrażenia zapisane w opisie tabeli na razie nie mogą wołać funkcji użytkownika, bo liczy je kod bez dostępu do bazy.
+pub fn not_stored() -> Error {
+    sql_err("0A000", "user-defined functions in DEFAULT, CHECK, USING and index expressions are not supported yet")
+}
+
+/// Sprawdza opisy funkcji w katalogu (dla `check_integrity`); treść musi się dać sparsować, ale nie związać.
+pub fn check(p: &mut dyn PageRead) -> Result<()> {
+    catalog::load_all_functions(p).map(drop)
+}

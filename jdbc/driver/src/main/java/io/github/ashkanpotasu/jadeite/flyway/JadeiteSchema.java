@@ -28,7 +28,8 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
     protected boolean doEmpty() throws SQLException {
         return jdbcTemplate.queryForInt("SELECT count(*) FROM information_schema.tables WHERE table_schema = ?", name) == 0
                 && jdbcTemplate.queryForInt("SELECT count(*) FROM information_schema.sequences WHERE sequence_schema = ?", name) == 0
-                && materializedViews().isEmpty();
+                && materializedViews().isEmpty()
+                && functions().isEmpty();
     }
 
     /** Widoki zmaterializowane schematu: jak w PostgreSQL nie ma ich w {@code information_schema}, widać je w metadanych JDBC. */
@@ -38,6 +39,16 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
             while (rs.next()) {
                 out.add(rs.getString("TABLE_NAME"));
             }
+        }
+        return out;
+    }
+
+    /** Funkcje jako gotowe do {@code DROP FUNCTION} nazwy z typami argumentów (warianty różnią się tylko nimi). */
+    private List<String> functions() throws SQLException {
+        List<String> out = new ArrayList<>();
+        for (var row : jdbcTemplate.queryForList("SELECT routine_name AS name, specific_name AS signature"
+                + " FROM information_schema.routines WHERE routine_schema = ?", name)) {
+            out.add(database.quote(name, row.get("name")) + row.get("signature").substring(row.get("name").length()));
         }
         return out;
     }
@@ -52,7 +63,7 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
         throw new FlywayException("Jadeite has only the schema \"public\"; it cannot be dropped");
     }
 
-    /** Usuwa widoki zmaterializowane, widoki, tabele (najpierw te, które wskazują na inne kluczem obcym) i sekwencje. */
+    /** Usuwa widoki zmaterializowane, widoki, tabele (najpierw te, które wskazują na inne kluczem obcym), sekwencje i funkcje. */
     @Override
     protected void doClean() throws SQLException {
         // CASCADE usuwa też widoki zbudowane na usuwanym, więc dalsze mogą już nie istnieć
@@ -95,6 +106,9 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
         for (String s : jdbcTemplate.queryForStringList(
                 "SELECT sequence_name FROM information_schema.sequences WHERE sequence_schema = ?", name)) {
             jdbcTemplate.execute("DROP SEQUENCE " + database.quote(name, s));
+        }
+        for (String f : functions()) {
+            jdbcTemplate.execute("DROP FUNCTION IF EXISTS " + f + " CASCADE");
         }
     }
 

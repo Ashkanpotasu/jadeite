@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::arrayfn::{self, ArrayCall, Part};
-use super::ast::{AggSpec, BinOp, Expr, Name, Over, Select, Subscript};
+use super::ast::{Volatility, AggSpec, BinOp, Expr, Name, Over, Select, Subscript};
 use super::catalog::{Objects, Sequence, Table, View};
 use super::collation::{self, Collation, Derivation, NamedCollation};
 use super::view::Recorder;
@@ -27,6 +27,7 @@ use super::sets::Ctes;
 use super::expand;
 use super::srf::FuncScan;
 use super::window::Window;
+use super::routine::{self, Function, UserCall, Vars};
 use super::types::{DataType, Value, can_cast, cast, float_overflow, int_value, out_of_range, parse_text, real};
 use crate::error::{Error, Result, sql_err, sql_err_at, no_match};
 use crate::pager::PageRead;
@@ -84,6 +85,8 @@ pub enum Bound {
     Vec(Box<VecCall>),
     /// `ARRAY[...]`, indeksy i wycinki tablic, `ANY`/`ALL` z tablicą, przypisanie do elementu.
     Array(Box<ArrayCall>),
+    /// Funkcja użytkownika.
+    User(Box<UserCall>),
 }
 
 const _: () = assert!(std::mem::size_of::<Bound>() <= 40);
@@ -309,6 +312,7 @@ impl Bound {
             Bound::Ts(c) => c.args.iter_mut().collect(),
             Bound::Vec(c) => c.args.iter_mut().collect(),
             Bound::Array(c) => c.args.iter_mut().collect(),
+            Bound::User(c) => c.args.iter_mut().collect(),
         }
     }
 
@@ -326,12 +330,12 @@ impl Bound {
 
     /// Wyrażenie bez kolumn i podzapytań (i bez efektów ubocznych) ma jedną, znaną już wartość.
     pub fn is_const(&self) -> bool {
-        !self.is_volatile() && !self.any(&|e| matches!(e, Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::Window(_) | Bound::Srf(_) | Bound::Subquery(_)))
+        !self.is_volatile() && !self.any(&|e| matches!(e, Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::Window(_) | Bound::Srf(_) | Bound::Subquery(_) | Bound::User(_)))
     }
 
     /// Wynik zależy tylko od argumentów (IMMUTABLE w PostgreSQL) – warunek użycia w indeksie.
     pub fn is_immutable(&self) -> bool {
-        !self.is_volatile() && !self.any(&|e| matches!(e, Bound::Call(c) if c.stable) || matches!(e, Bound::Ts(c) if c.stable))
+        !self.is_volatile() && !self.any(&|e| matches!(e, Bound::Call(c) if c.stable) || matches!(e, Bound::Ts(c) if c.stable) || matches!(e, Bound::User(c) if c.func.volatility != Volatility::Immutable))
     }
 
     /// Każde policzenie może dać inny wynik, więc nie wolno zmieniać, ile razy się liczy.
@@ -340,12 +344,14 @@ impl Bound {
             Bound::NextVal(_) | Bound::SetVal(..) | Bound::RandomUuid | Bound::RestorePoint(_) => true,
             Bound::Call(c) => func::is_volatile(c),
             Bound::Array(c) => arrayfn::is_volatile(c),
+            Bound::User(c) => c.func.volatility == Volatility::Volatile,
             _ => false,
         })
     }
 
+    /// Czy policzenie czyta bazę: podzapytanie albo funkcja użytkownika? Takie wyrażenie wymaga [`Subqueries`].
     pub fn has_subquery(&self) -> bool {
-        self.any(&|e| matches!(e, Bound::Subquery(_)))
+        self.any(&|e| matches!(e, Bound::Subquery(_) | Bound::User(_)))
     }
 
     /// Podmienia odwołania do kolumn wiersza, także te z wnętrza podzapytań. `level` mówi, gdzie
@@ -757,6 +763,10 @@ pub trait Lookup {
     fn recorder(&self) -> Option<&Recorder> {
         None
     }
+    /// Warianty funkcji użytkownika o tej nazwie.
+    fn functions(&self, _name: &str) -> Result<Arc<[Arc<Function>]>> {
+        Ok(Arc::default())
+    }
     /// Reguła sortowania z katalogu albo wbudowana.
     fn collation(&self, name: &Name) -> Result<NamedCollation> {
         collation::builtin(&name.text)?
@@ -765,6 +775,9 @@ pub trait Lookup {
 }
 
 impl Lookup for Session<'_> {
+    fn functions(&self, name: &str) -> Result<Arc<[Arc<Function>]>> {
+        self.objects.functions(&mut **self.pager.borrow_mut(), self.private, name)
+    }
     fn collation(&self, name: &Name) -> Result<NamedCollation> {
         self.objects
             .collation(&mut *self.pager.borrow_mut(), self.private, &name.text)?
@@ -880,12 +893,14 @@ pub struct Binder<'a> {
     pub named_windows: &'a [(Name, Over)],
     /// Indeks ukrytej kolumny z nazwą akcji `MERGE` dla `merge_action()` w `MERGE ... RETURNING`.
     pub merge_action: Option<usize>,
+    /// Argumenty funkcji, której treścią jest to zapytanie.
+    pub vars: Option<&'a Vars>,
 }
 
 impl<'a> Binder<'a> {
     /// Analiza bez tabeli (wartości INSERT, DEFAULT, LIMIT).
     pub fn plain(params: &'a [Value], now: &'a OnceCell<i64>, session: Option<&'a (dyn Lookup + 'a)>) -> Binder<'a> {
-        Binder { tables: &[], merged: &[], outer: None, params, reusable: false, now, session, ctes: None, level: 0, deepest: None, aggregates: None, windows: Err("42P20"), srfs: Err(expand::NOT_HERE), named_windows: &[], merge_action: None }
+        Binder { tables: &[], merged: &[], outer: None, params, reusable: false, now, session, ctes: None, level: 0, deepest: None, aggregates: None, windows: Err("42P20"), srfs: Err(expand::NOT_HERE), named_windows: &[], merge_action: None, vars: None }
     }
 
     fn sequence(&self, name: &str, func: &str) -> Result<SequenceRef> {
@@ -1126,8 +1141,24 @@ impl<'a> Binder<'a> {
             _ if func::is_function(name) => func::bind(name, bound).unwrap_or_else(|| Err(missing())),
             _ if jsonfn::is_function(name) => jsonfn::bind_call(name, bound),
             _ if arrayfn::is_function(name) => arrayfn::bind_call(name, bound),
-            _ => Err(missing()),
+            _ => self.user_call(name, bound, &missing),
         }
+    }
+
+    /// Funkcja użytkownika (nazwy wbudowane mają pierwszeństwo).
+    #[inline(never)]
+    fn user_call(&self, name: &str, bound: Vec<Typed>, missing: &dyn Fn() -> Error) -> Result<Typed> {
+        let Some(session) = self.session else { return Err(missing()) };
+        let list = session.functions(name)?;
+        if list.is_empty() {
+            return Err(missing());
+        }
+        let f = routine::choose(name, &list, &bound)?;
+        if let Some(r) = session.recorder() {
+            r.function(&f);
+        }
+        self.now.get_or_init(super::now); // `now()` w funkcji ma być tą samą chwilą co w całej instrukcji
+        routine::bind(f, bound)
     }
 
     fn aggregate(&self, name: &str, args: &[Expr], star: bool, distinct: bool, spec: Option<&AggSpec>) -> Result<Typed> {
@@ -1348,6 +1379,10 @@ impl<'a> Binder<'a> {
             scope = b.outer;
             level += 1;
         }
+        // kolumna o tej samej nazwie ma pierwszeństwo (jak w PostgreSQL w języku SQL)
+        if let Some(v) = self.vars.and_then(|v| v.find(table, name)) {
+            return Ok(v);
+        }
         Err(match table {
             Some(q) => self.no_table(q),
             None => sql_err_at("42703", format!("column \"{}\" does not exist", name.text), name.pos),
@@ -1376,6 +1411,7 @@ impl<'a> Binder<'a> {
             ctes: self.ctes,
             level: self.level + 1,
             deepest: self.deepest,
+            vars: self.vars,
         };
         let (plan, columns) = plan::select(cx, s, &[])?;
         let cols = columns
@@ -1410,6 +1446,7 @@ impl<'a> Binder<'a> {
                     typed(Bound::Const(parse_text(n, t)?), Ty::Is(t))
                 }
             },
+            Expr::Param(i) if let Some(v) = self.vars => v.param(*i)?,
             Expr::Param(i) => {
                 let v = self.params.get(*i).ok_or_else(|| sql_err("42P02", format!("there is no parameter ${}", i + 1)))?;
                 match v.data_type() {
@@ -1923,6 +1960,8 @@ pub trait RunSubquery {
     /// To samo dla [`SubqueryKind::CompareRow`]: `left` = policzona krotka.
     fn run_row(&self, q: &Subquery, left: &[Value], row: &[Value]) -> Result<Value>;
     fn param(&self, i: usize) -> &Value;
+    /// Wykonuje funkcję użytkownika.
+    fn call(&self, f: &Function, args: Vec<Value>) -> Result<Value>;
 }
 
 /// Wynik porównania `left op ANY/ALL (values)` z logiką trójwartościową.
@@ -2127,6 +2166,7 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
         Bound::Ts(c) => Cow::Owned(tsfn::eval_ts(c, row, cx)?),
         Bound::Vec(c) => Cow::Owned(vecfn::eval_vec(c, row, cx)?),
         Bound::Array(c) => Cow::Owned(arrayfn::eval_array(c, row, cx)?),
+        Bound::User(c) => Cow::Owned(routine::eval_call(c, row, cx)?),
         _ => unreachable!("handled in eval"),
     })
 }

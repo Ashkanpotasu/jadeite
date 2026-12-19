@@ -55,6 +55,12 @@ class FlywayTest {
                 CREATE MATERIALIZED VIEW parent_count AS SELECT count(*) AS n FROM parent;
                 CREATE UNIQUE INDEX parent_count_n ON parent_count (n);
                 CREATE VIEW over_count AS SELECT n FROM parent_count;
+                CREATE FUNCTION label(id bigint) RETURNS text LANGUAGE sql AS $$ SELECT ';' || name FROM parent WHERE parent.id = $1; $$;
+                CREATE FUNCTION "Label"(a varchar(5), b int[], c timestamptz) RETURNS text LANGUAGE sql AS $body$
+                    -- średnik; i $$ w treści
+                    SELECT a || $$;$$ || b[1];
+                $body$;
+                CREATE VIEW labels AS SELECT label(id) AS l FROM parent;
                 """);
         String url = "jdbc:jadeite:" + dir.resolve("f.jdt");
 
@@ -82,10 +88,13 @@ class FlywayTest {
         assertEquals(2, count(url, "SELECT count(*) FROM parent_names"));
         assertEquals(2, count(url, "SELECT n FROM parent_count"));
 
+        assertEquals(2, count(url, "SELECT count(*) FROM labels WHERE l IN (';x', ';y')"));
+
         // clean usuwa widoki, tabele (dziecko przed rodzicem) i sekwencje, potem wszystko od nowa
         flyway(url, migrations).clean();
         assertEquals(0, count(url, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'"));
         assertEquals(0, count(url, "SELECT count(*) FROM information_schema.sequences"));
+        assertEquals(0, count(url, "SELECT count(*) FROM information_schema.routines"));
         assertEquals(2, flyway(url, migrations).migrate().migrationsExecuted);
         assertEquals(2, count(url, "SELECT n FROM parent_count")); // bez clean widoku zmaterializowanego – 42P07
 
