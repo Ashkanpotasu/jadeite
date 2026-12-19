@@ -130,6 +130,14 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
 7. ✅ **20j** HNSW: mała grupa prawie jednakowych wektorów, daleka od reszty, nie ginie już z grafu (19 grudnia 2026).
 8. ✅ **20l** Próba przejścia z 0.7.0 i dokumenty do wydania (19 grudnia 2026).
 
+### Plan 0.9.0 (zbierany)
+
+1. `BACKUP TO 'plik'` w SQL (decyzja właściciela, 19 grudnia 2026): kopia online jak `backup_to`, żeby dało się ją zrobić z DBeavera, skryptu i `JdbcTemplate` bez `unwrap`. Wynik to plik `.jdt` (nie ZIP jak w H2),
+   istniejący plik = błąd, w otwartej transakcji 25001 (jak `VACUUM`), w trybie serwerowym ścieżka ograniczona do katalogu serwera.
+2. Spring Boot bez `driver-class-name` (decyzja właściciela, 19 grudnia 2026; mały priorytet, po punkcie 1): klasa w JAR-ze sterownika, która przy starcie uzupełnia sterownik, gdy adres zaczyna się od `jdbc:jadeite:`,
+   a klasa nie jest podana. Najpierw krótka próba: **robimy to tylko, jeśli jedna prosta klasa wystarczy dla Boota 2.7, 3 i 4**; inaczej zostaje opis w dokumentacji. Rozszerzenia `.jdt` nie dopisujemy do ścieżki sami
+   (istniejąca baza w pliku `baza` wyglądałaby po aktualizacji na pustą).
+
 Poza planem: funkcje i wyzwalacze (osobna wersja), dialekt MariaDB, Java 8/11, kilku piszących naraz.
 
 Pomysły bez kolejności: wobec SQLite najsłabszy jest UPDATE (1,07×); dodatkowe sondy zgodności CI dla regex
