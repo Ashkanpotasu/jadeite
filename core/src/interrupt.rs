@@ -192,6 +192,9 @@ mod tests {
             "CREATE FUNCTION next_total(n int) RETURNS bigint LANGUAGE plpgsql AS 'DECLARE r record; s bigint := 0; BEGIN FOR r IN SELECT id FROM c WHERE id < n LOOP s := s + r.id; END LOOP; RETURN s; END'",
             "CREATE PROCEDURE churn(n int) LANGUAGE plpgsql AS 'DECLARE i int; BEGIN FOR i IN 1..4 LOOP BEGIN UPDATE c SET id = id + n * 10 WHERE id % 50 = i; \
                  INSERT INTO t (id) VALUES (n + i), (n + i / 3); EXCEPTION WHEN unique_violation THEN INSERT INTO t (id) VALUES (n + 10 + i); END; END LOOP; END'",
+            "CREATE FUNCTION renamed(n int) RETURNS TABLE (c_id int, label text) LANGUAGE plpgsql AS 'BEGIN FOR c_id IN SELECT id FROM c WHERE id % 60 = n LOOP \
+                 UPDATE t SET s = ''r'' || c_id WHERE id = c_id RETURNING s INTO label; RETURN NEXT; END LOOP; RETURN QUERY DELETE FROM c WHERE id % 60 = n RETURNING id, ''gone''::text; END'",
+            "CREATE PROCEDURE counted(n int, OUT total bigint) LANGUAGE plpgsql AS 'BEGIN UPDATE t SET a = a + 1000000 WHERE id % 70 = n; SELECT count(*) INTO total FROM renamed(n); END'",
             "CREATE MATERIALIZED VIEW m AS SELECT a AS id, count(*) AS n FROM t JOIN c ON c.t = t.id GROUP BY a",
         ] {
             db.execute(sql, &[]).unwrap();
@@ -206,6 +209,8 @@ mod tests {
             "UPDATE t SET a = a + 100000 + total(id) WHERE id % 40 = 3 AND total(id) > 10",
             "UPDATE t SET a = a + 1000000 + next_total(id) WHERE id % 40 = 4",
             "DELETE FROM t WHERE id % 5 = 0",
+            "INSERT INTO t (id, s) SELECT c_id + 60000, label FROM renamed(7) WHERE label <> 'gone'",
+            "CALL counted(8, NULL)",
             "CALL churn(30000)",
             "DO 'BEGIN CALL churn(40000); EXECUTE ''CREATE TABLE made (id INT PRIMARY KEY)''; INSERT INTO made SELECT id FROM c; DROP TABLE made; UPDATE t SET s = ''do'' WHERE id > 40000; END'",
             "UPDATE q SET pos = 201 - pos, up = up % 100 + 1",

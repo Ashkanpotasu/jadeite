@@ -1035,6 +1035,54 @@ class DriverTest {
     }
 
     @Test
+    void functionRowsAndOutParameters() throws SQLException {
+        try (Connection c = open()) {
+            exec(c, "CREATE TABLE t (id INT PRIMARY KEY, s TEXT)",
+                    "CREATE FUNCTION fill(n INT, label TEXT DEFAULT 'x') RETURNS SETOF t LANGUAGE plpgsql AS $$ BEGIN "
+                            + "RETURN QUERY INSERT INTO t SELECT g, label || g FROM generate_series(1, n) g RETURNING *; END $$",
+                    "CREATE PROCEDURE stats(INOUT low INT, OUT total BIGINT, OUT names TEXT) LANGUAGE plpgsql AS $$ BEGIN "
+                            + "SELECT count(*), string_agg(s, ',' ORDER BY id) INTO total, names FROM t WHERE id > low; low := low + 1; END $$",
+                    "CREATE PROCEDURE nothing(n INT) LANGUAGE sql AS $$ DELETE FROM t WHERE id = n $$");
+            try (PreparedStatement p = c.prepareStatement("SELECT * FROM fill(?, label => ?)")) {
+                p.setInt(1, 3);
+                p.setString(2, "a");
+                try (ResultSet r = p.executeQuery()) {
+                    assertEquals("s", r.getMetaData().getColumnName(2));
+                    assertTrue(r.next() && r.next() && r.next());
+                    assertEquals("a3", r.getString("s"));
+                    assertFalse(r.next());
+                }
+            }
+            for (boolean autoCommit : new boolean[] {true, false}) {
+                c.setAutoCommit(autoCommit);
+                try (CallableStatement p = c.prepareCall("CALL stats(?, NULL, NULL)")) {
+                    assertEquals(Types.INTEGER, p.getParameterMetaData().getParameterType(1));
+                    assertEquals(3, p.getMetaData().getColumnCount());
+                    p.setInt(1, 1);
+                    assertTrue(p.execute());
+                    try (ResultSet r = p.getResultSet()) {
+                        assertTrue(r.next());
+                        assertEquals(2, r.getInt("low"));
+                        assertEquals(2L, r.getLong("total"));
+                        assertEquals("a2,a3", r.getString("names"));
+                        assertFalse(r.next());
+                    }
+                }
+                try (Statement s = c.createStatement()) {
+                    assertFalse(s.execute("CALL nothing(9)"));
+                    assertEquals(0, s.getUpdateCount());
+                }
+            }
+            c.rollback();
+            // procedura utworzona w tej samej transakcji
+            exec(c, "CREATE PROCEDURE fresh(OUT n INT) LANGUAGE sql AS $$ SELECT 7 $$");
+            assertEquals("7", one(c, "CALL fresh(NULL)"));
+            c.rollback();
+            c.setAutoCommit(true);
+        }
+    }
+
+    @Test
     void synchronousCommitCanBeSetPerTransaction() throws SQLException {
         try (Connection c = open(); Connection other = open()) {
             exec(c, "CREATE TABLE t (id INT PRIMARY KEY)");

@@ -6,16 +6,18 @@
 //! jest zawsze LATERAL). Taka funkcja jest wtedy prawą stroną JOIN-a i jest liczona od nowa dla
 //! każdego lewego wiersza. Wiersze powstają po jednym (`generate_series(1, 1e12) LIMIT 5` jest tanie).
 
-use super::ast::{Expr, FuncRef};
+use super::ast::{Expr, FuncRef, ReturnType};
 use super::collation::Derivation;
 use super::exec::ColumnInfo;
 use super::interval::{self, Interval, IntervalFields};
 use super::expr::{Binder, Bound, Subqueries, Ty, Typed, coerce, eval, output};
 use super::json::{self, Json, Jsonb, Kind, PNode, Spanned};
 use super::numeric::Numeric;
+use super::routine::{self, Function, UserCall};
 use super::types::{DataType, Value};
 use super::zone::{self, Zone};
 use crate::error::{Result, sql_err, sql_err_at, no_match};
+use std::sync::Arc;
 
 pub fn is_srf(name: &str) -> bool {
     matches!(
@@ -59,6 +61,8 @@ pub enum Func {
     JsonpathQuery { tz: bool },
     /// Zwykła funkcja skalarna w FROM (np. `to_tsquery(...) q`): jeden wiersz z jej wynikiem (`args[0]`).
     Scalar,
+    /// Funkcja użytkownika, która zwraca wiersze; `args[0]` to jej wywołanie ([`Bound::User`]).
+    User,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +79,10 @@ pub struct FuncScan {
 impl FuncScan {
     /// Czy wynik ma jedną kolumnę nazwaną jak funkcja (alias zmienia wtedy też nazwę kolumny).
     pub fn is_scalar(&self) -> bool {
+        if let (Func::Scalar | Func::User, [Bound::User(c)]) = (self.func, self.args.as_slice()) {
+            // nazwa nadana przez parametr `OUT` albo kolumnę tabeli zostaje
+            return c.func.out_name().is_none() && c.func.return_type != ReturnType::Record;
+        }
         matches!(self.func, Func::Series(_) | Func::Subscripts | Func::Keys { .. } | Func::Scalar | Func::RegexpMatches | Func::RegexpSplitTable | Func::JsonpathQuery { .. })
             || (self.func == Func::Unnest && self.args.len() == 1)
     }
@@ -151,10 +159,32 @@ fn scalar(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Der
     if super::expr::is_aggregate(name) {
         return Err(sql_err_at("42803", "aggregate functions are not allowed in functions in FROM", f.name.pos));
     }
-    let call = Expr::Call { name: name.into(), args: f.args.clone(), star: false, distinct: false, variadic: false, agg: None, pos: f.name.pos };
+    if !routine::is_builtin(name) {
+        return user(b, f);
+    }
+    let call = Expr::Call { name: name.into(), args: f.args.clone(), star: false, distinct: false, variadic: f.variadic, agg: None, pos: f.name.pos };
     let (e, ty, d) = b.output_with_derivation(&call)?;
     let scan = FuncScan { func: Func::Scalar, name: name.into(), args: vec![e], ordinality: f.ordinality, lateral: false };
     Ok((scan, vec![column(name, ty)], vec![d]))
+}
+
+/// Funkcja użytkownika w FROM.
+#[inline(never)]
+fn user(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Derivation>)> {
+    let (func, args) = b.choose(&f.name.text, b.call_args(&f.args, f.variadic)?)?;
+    let scan = user_scan(func, args, f.ordinality);
+    let Bound::User(c) = &scan.args[0] else { unreachable!("just built") };
+    let columns = match c.func.outs.is_empty() {
+        true => vec![column(c.func.name(), DataType::Text)], // `void`
+        false => c.func.outs.iter().map(|o| column(&o.0, o.1)).collect(),
+    };
+    Ok((scan, columns, Vec::new()))
+}
+
+pub fn user_scan(func: Arc<Function>, args: Vec<Bound>, ordinality: bool) -> FuncScan {
+    let kind = if func.returns_rows() { Func::User } else { Func::Scalar };
+    let name = func.name().to_string();
+    FuncScan { func: kind, name, args: vec![Bound::User(Box::new(UserCall { func, args }))], ordinality, lateral: false }
 }
 
 fn column(name: &str, data_type: DataType) -> ColumnInfo {
@@ -308,6 +338,9 @@ fn invalid(msg: String) -> crate::error::Error {
 impl Scan {
     /// Liczy argumenty na wierszu `row` (lewa strona JOIN-a albo pusty).
     pub fn start(f: &FuncScan, row: &[Value], cx: Subqueries) -> Result<Scan> {
+        if let (Func::User, [Bound::User(c)]) = (f.func, f.args.as_slice()) {
+            return Ok(Scan { rows: Rows::Buffered { rows: routine::eval_rows(c, row, cx)?, i: 0 }, n: 0 });
+        }
         let mut args = Vec::with_capacity(f.args.len());
         for a in &f.args {
             args.push(eval(a, row, cx)?.into_owned());
@@ -326,7 +359,7 @@ impl Scan {
                 Rows::Unnest { arrays, i: 0, len }
             }
             // jeden wiersz, także z NULL-em (jak w PostgreSQL)
-            Func::Scalar => Rows::One(args.pop()),
+            Func::Scalar | Func::User => Rows::One(args.pop()),
             _ if args.iter().any(Value::is_null) => Rows::Done,
             Func::RegexpMatches | Func::RegexpSplitTable => {
                 let source = args[0].as_str().unwrap_or_default();

@@ -1,8 +1,9 @@
-//! Argumenty z nazwą: `make_interval(days => 3)` (0.8.0, krok 20d). Wszystkie funkcje są wbudowane, więc parser od razu
-//! ustawia argumenty na ich miejscach, a pominięte zastępuje wartością domyślną – reszta kodu widzi zwykłe wywołanie.
+//! Argumenty z nazwą: `make_interval(days => 3)` (0.8.0, krok 20d). Przy funkcji wbudowanej parser od razu ustawia argumenty
+//! na ich miejscach, a pominięte zastępuje wartością domyślną – reszta kodu widzi zwykłe wywołanie. Funkcji użytkownika parser
+//! nie zna, więc jej argumenty zachowują nazwy ([`Expr::Named`], 0.9.0).
 
 use super::ast::{Expr, Name};
-use crate::error::{Result, no_match, sql_err_at};
+use crate::error::{Result, no_match};
 
 /// Warianty funkcji: nazwy argumentów i wartości domyślne ostatnich z nich (jak `proargnames` w PostgreSQL).
 fn variants(function: &str) -> &'static [(&'static [&'static str], &'static [Omitted])] {
@@ -64,12 +65,24 @@ impl Omitted {
     }
 }
 
-/// Ustawia argumenty wywołania w kolejności z definicji funkcji. Ostatnie `names.len()` argumentów ma nazwy.
-pub fn arrange(function: &Name, args: Vec<Expr>, names: &[Name]) -> Result<Vec<Expr>> {
-    for (i, n) in names.iter().enumerate() {
-        if names[..i].iter().any(|m| m.text == n.text) {
-            return Err(sql_err_at("42601", format!("argument name \"{}\" used more than once", n.text), n.pos));
-        }
+/// Wywołanie funkcji, której parser nie zna: nazwy zostają przy argumentach, a miejsca znajdzie `routine::choose`.
+pub fn keep(args: Vec<Expr>, names: Vec<Name>) -> Vec<Expr> {
+    let positional = args.len() - names.len();
+    let mut names = names.into_iter();
+    args.into_iter().enumerate().map(|(i, e)| if i < positional { e } else { named(names.next(), e) }).collect()
+}
+
+fn named(name: Option<Name>, e: Expr) -> Expr {
+    match name {
+        Some(n) => Expr::Named(n, Box::new(e)),
+        None => e,
+    }
+}
+
+/// Ustawia argumenty wywołania w kolejności z definicji funkcji. Ostatnie `names.len()` argumentów ma nazwy (różne).
+pub fn arrange(function: &Name, args: Vec<Expr>, names: Vec<Name>) -> Result<Vec<Expr>> {
+    if !super::routine::is_builtin(&function.text) {
+        return Ok(keep(args, names));
     }
     let positional = args.len() - names.len();
     let place = |params: &[&str], defaults: &[Omitted]| -> Option<Vec<Option<usize>>> {

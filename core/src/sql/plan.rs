@@ -1006,8 +1006,9 @@ impl Context<'_> {
         let mut filter = s.filter.as_ref().map(|f| where_b.boolean(f, "WHERE")).transpose()?;
         let mut having = s.having.as_ref().map(|f| group_b.boolean(f, "HAVING")).transpose()?;
         let mut order = Vec::new();
+        let order_b = Binder { same_srf: true, ..b };
         for o in &s.order {
-            let (expr, collation) = listed_expr(&b, o, &items, &item_derivations, &columns, "ORDER BY")?;
+            let (expr, collation) = listed_expr(&order_b, o, &items, &item_derivations, &columns, "ORDER BY")?;
             if s.distinct && !items.contains(&expr) {
                 let msg = "for SELECT DISTINCT, ORDER BY expressions must appear in select list";
                 return Err(sql_err_at("42P10", msg, o.pos));
@@ -1016,7 +1017,7 @@ impl Context<'_> {
         }
         let mut keys = Vec::new();
         let mut key_collations = Vec::new();
-        let keys_b = Binder { srfs: Ok(&srfs), ..where_b };
+        let keys_b = Binder { srfs: Ok(&srfs), same_srf: true, ..where_b };
         for g in &s.group {
             let (e, coll) = listed_expr(&keys_b, g, &items, &item_derivations, &columns, "GROUP BY")?;
             let inside = match srfs.borrow().is_empty() {

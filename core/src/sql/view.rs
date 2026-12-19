@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::ast::{Alter, CheckOption, From, Name, Select, Statement};
+use super::routine;
 use super::catalog::{self, Column, Dependency, Table, View};
 use super::collation::Derivation;
 use super::exec::{ColumnInfo, Env, failing_row, set_detail};
@@ -407,7 +408,11 @@ fn blocked(w: &mut WriteView, what: String, list: &[(String, String)], column: O
 
 /// Przed usunięciem relacji (albo jej kolumny): z `cascade` usuwa zależne widoki, bez – zgłasza 2BP01.
 /// `going` = relacje usuwane tą samą instrukcją (zależność od nich nie przeszkadza).
-pub fn before_drop(w: &mut WriteView, relation: &str, column: Option<&str>, cascade: bool, going: &[String]) -> Result<()> {
+pub fn before_drop(w: &mut WriteView, env: Env, relation: &str, column: Option<&str>, cascade: bool, going: &[String]) -> Result<()> {
+    if column.is_none() {
+        let kind = kind(w, relation)?;
+        routine::before_relation_drop(w, env, relation, kind, cascade)?;
+    }
     let list: Vec<_> = dependents(w, relation, column)?.into_iter().filter(|(v, _)| !going.contains(v)).collect();
     if list.is_empty() {
         return Ok(());
@@ -420,6 +425,8 @@ pub fn before_drop(w: &mut WriteView, relation: &str, column: Option<&str>, casc
         return blocked(w, what, &list, column.map(|c| (c, relation)));
     }
     for (v, _) in list.iter().rev() {
+        let kind = kind(w, v)?;
+        routine::before_relation_drop(w, env, v, kind, true)?;
         drop_relation(w, v)?;
     }
     Ok(())
@@ -493,6 +500,9 @@ pub fn before_rename(w: &mut WriteView, env: Env, relation: &str, column: Option
         let view = View::new(v.name.clone(), text, v.columns.clone(), deps, v.check, v.materialized).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
         catalog::save_view(w, &view)?;
     }
+    if column.is_none() {
+        routine::before_relation_rename(w, relation, new)?;
+    }
     Ok(())
 }
 
@@ -516,7 +526,7 @@ pub fn drop_views(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool, 
         if materialized {
             env.check_unused(w, &n.text, "DROP MATERIALIZED VIEW")?;
         }
-        before_drop(w, &n.text, None, cascade, &going)?;
+        before_drop(w, env, &n.text, None, cascade, &going)?;
         drop_relation(w, &n.text)?;
     }
     Ok(())

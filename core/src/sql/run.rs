@@ -338,6 +338,15 @@ impl RunSubquery for Cx<'_> {
         }
     }
 
+    fn call_rows(&self, f: &Function, args: Vec<Value>) -> Result<Vec<Vec<Value>>> {
+        let host = self.host.as_ref().ok_or_else(|| sql_err("0A000", format!("cannot use function {} here", f.signature())))?;
+        if let Some(writer) = &self.writer {
+            host.call_rows(&mut **writer.borrow_mut(), &self.settings, f, args)
+        } else {
+            host.call_rows(&mut *self.source.borrow_mut(), &self.settings, f, args)
+        }
+    }
+
     fn param(&self, i: usize) -> &Value {
         self.params.get(i).unwrap_or(&Value::Null)
     }

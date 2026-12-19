@@ -3,7 +3,7 @@
 
 use std::cell::OnceCell;
 
-use super::ast::{Action, CheckOption, Deferral, Identity, Language, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility};
+use super::ast::{Action, ArgMode, CheckOption, Deferral, Identity, Language, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility};
 use super::catalog::{self, Column, Table};
 use super::expr::{Binder, Session};
 use super::interval::IntervalFields;
@@ -239,6 +239,10 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                     ReturnType::Void => ("FUNCTION", text("void"), text("pg_catalog"), text("void")),
                     ReturnType::Trigger => ("FUNCTION", text("trigger"), text("pg_catalog"), text("trigger")),
                     ReturnType::Procedure => ("PROCEDURE", Value::Null, Value::Null, Value::Null),
+                    ReturnType::Record => match &f.row_of {
+                        Some(t) => ("FUNCTION", text("USER-DEFINED"), text(SCHEMA), text(t)),
+                        None => ("FUNCTION", text("record"), text("pg_catalog"), text("record")),
+                    },
                     ReturnType::Value(ty) => {
                         let (dt, us) = type_names(ty);
                         ("FUNCTION", text(dt), text(us), text(ty.udt_name()))
@@ -318,15 +322,20 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         }
         "parameters" => {
             for f in catalog::load_all_functions(p)? {
-                for (i, (name, ty)) in f.vars.list.iter().enumerate() {
-                    let (data_type, udt_schema) = type_names(*ty);
-                    let name = if name.is_empty() { Value::Null } else { text(name) };
-                    rows.push([&full(&f.signature())[..], &[int(Some(i as u32 + 1)), text("IN"), yes(false), yes(false), name], &[
+                for (i, p) in f.params.iter().enumerate() {
+                    let (data_type, udt_schema) = type_names(p.ty);
+                    let name = if p.name.is_empty() { Value::Null } else { text(&p.name) };
+                    let mode = match p.mode {
+                        ArgMode::In | ArgMode::Variadic => "IN",
+                        ArgMode::InOut => "INOUT",
+                        ArgMode::Out | ArgMode::Table => "OUT",
+                    };
+                    rows.push([&full(&f.signature())[..], &[int(Some(i as u32 + 1)), text(mode), yes(false), yes(false), name], &[
                         text(data_type),
                         text(CATALOG),
                         text(udt_schema),
-                        text(ty.udt_name()),
-                        Value::Null,
+                        text(p.ty.udt_name()),
+                        p.default.as_ref().map_or(Value::Null, |d| text(&d.1)),
                     ]].concat());
                 }
             }

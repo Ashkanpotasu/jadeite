@@ -16,12 +16,13 @@ PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature n
 | Constraints | `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`, foreign keys (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`); foreign keys and `UNIQUE` can be `DEFERRABLE` (0.8.0), with `SET CONSTRAINTS` |
 | Generated values | `GENERATED ... AS IDENTITY`, sequences (`nextval`, `setval`) |
 | Indexes | `CREATE [UNIQUE] INDEX`, per-column `ASC`/`DESC`, `NULLS FIRST/LAST` and `INCLUDE` (0.5.0), on expressions (`lower(email)`, `(body->>'email')`), partial (`WHERE deleted_at IS NULL`), GIN, HNSW |
-| User-defined functions | `CREATE [OR REPLACE] FUNCTION ... LANGUAGE sql` (one or more SQL statements, including DML and sequences in `VOLATILE` functions), overloading, recursion, `STRICT`, `IMMUTABLE` / `STABLE` / `VOLATILE`, `RETURNS void`; `DROP FUNCTION` (0.9.0) |
+| User-defined functions | `CREATE [OR REPLACE] FUNCTION ... LANGUAGE sql` (one or more SQL statements, including DML and sequences in `VOLATILE` functions), overloading, recursion, default values, `OUT` / `INOUT` / `VARIADIC` parameters, named arguments, `STRICT`, `IMMUTABLE` / `STABLE` / `VOLATILE`, `RETURNS void`; `DROP FUNCTION` (0.9.0) |
+| Functions returning rows | `RETURNS SETOF`, `RETURNS TABLE (...)`, a table's row or several `OUT` parameters; `RETURN NEXT`, `RETURN QUERY [EXECUTE]` in PL/pgSQL (0.9.0) |
 | PL/pgSQL functions | `LANGUAGE plpgsql`: variables, `IF`, `CASE`, loops, `SELECT INTO`, `PERFORM`, `RAISE`, `ASSERT`, DML (`RETURNING INTO [STRICT]`, `FOR ... IN DML`, `ROW_COUNT`/`FOUND`), sequences, `EXCEPTION` blocks, `EXECUTE`, cursors, schema changes (0.9.0; see [limitations](limitations.md)) |
-| Procedures | `CREATE [OR REPLACE] PROCEDURE`, `CALL`, `DO $$ ... $$`, with `COMMIT` and `ROLLBACK` outside an explicit transaction (0.9.0) |
+| Procedures | `CREATE [OR REPLACE] PROCEDURE`, `CALL` (with `OUT` parameters as a result row), `DO $$ ... $$`, with `COMMIT` and `ROLLBACK` outside an explicit transaction (0.9.0) |
 | Triggers | `BEFORE` and `AFTER`, `FOR EACH ROW` and `FOR EACH STATEMENT` (`INSERT`, `UPDATE [OF ...]`, `DELETE`), `WHEN (...)`, `NEW` / `OLD` / `TG_*`, `RETURN NULL` to skip row, FK cascades firing child row triggers, depth limit 32 (`54001`), `ALTER TRIGGER ... RENAME TO`, `information_schema.triggers` (0.9.0) |
 | Dollar-quoted strings | `$$it's$$`, `$body$ ... $body$` (0.9.0) |
-| Named arguments | `make_interval(days => 3)`, `jsonb_set(..., create_if_missing => false)`, for built-in functions whose parameters have names in PostgreSQL (0.8.0) |
+| Named arguments | `make_interval(days => 3)`, `jsonb_set(..., create_if_missing => false)`, for built-in functions whose parameters have names in PostgreSQL (0.8.0) and your own functions (0.9.0) |
 | Binary text formats | `encode` / `decode` with `hex`, `base64`, `base64url`, `base32hex`, `escape` (0.8.0) |
 | Row comparisons | `(a, b) = (1, 2)`, `(a, b) IN ((1, 2), (3, 4))`, `(a, b) IN (SELECT ...)`, `(a, b) = (SELECT ...)`, `(a, b) > ($1, $2)`, `ROW(...)` (0.7.0) |
 | Transactions | `BEGIN` / `COMMIT` / `ROLLBACK`, savepoints (0.2.0), `SELECT ... FOR UPDATE` / `FOR SHARE` (`NOWAIT`, `SKIP LOCKED`, `OF`), row-level locks in JDBC transactions (0.7.0) |

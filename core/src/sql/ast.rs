@@ -12,6 +12,8 @@ pub struct Name {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
+    /// `nazwa => wartość` w wywołaniu funkcji użytkownika (wbudowanym układa argumenty od razu parser, `named.rs`).
+    Named(Name, Box<Expr>),
     /// Literał `'...'` – typ wynika z kontekstu (jak w PostgreSQL).
     String(String),
     /// Liczba tak, jak zapisano (ze znakiem).
@@ -260,7 +262,7 @@ pub enum Statement {
     /// `DO [LANGUAGE lang] 'treść' [LANGUAGE lang]`.
     Do { language: Language, body: String },
     /// `CALL [schemat.]nazwa([arg, ...])`.
-    Call { name: Name, args: Vec<Expr> },
+    Call { name: Name, args: Vec<Expr>, variadic: bool },
     CreateTrigger(Box<CreateTrigger>),
     /// `DROP TRIGGER [IF EXISTS] nazwa ON tabela [CASCADE | RESTRICT]`.
     DropTrigger { name: Name, table: Name, if_exists: bool, cascade: bool },
@@ -433,6 +435,8 @@ pub enum From {
 pub struct FuncRef {
     pub name: Name,
     pub args: Vec<Expr>,
+    /// Ostatni argument ma słowo `VARIADIC`.
+    pub variadic: bool,
     /// `WITH ORDINALITY`: dodatkowa kolumna z numerem wiersza.
     pub ordinality: bool,
     pub alias: Option<Name>,
@@ -578,7 +582,8 @@ impl Expr {
             | Expr::IsBool { expr, .. }
             | Expr::IsUnknown { expr, .. }
             | Expr::Cast { expr, .. }
-            | Expr::Collate { expr, .. } => {
+            | Expr::Collate { expr, .. }
+            | Expr::Named(_, expr) => {
                 expr.visit_columns(f);
             }
             Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {
@@ -780,6 +785,38 @@ pub enum ReturnType {
     Void,
     Trigger,
     Procedure,
+    /// Wiersz z kilku kolumn: parametry `OUT`, `RETURNS TABLE (...)` albo wiersz tabeli.
+    Record,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgMode {
+    In,
+    Out,
+    InOut,
+    Variadic,
+    /// Kolumna z `RETURNS TABLE (...)`.
+    Table,
+}
+
+impl ArgMode {
+    pub fn is_input(self) -> bool {
+        matches!(self, ArgMode::In | ArgMode::InOut | ArgMode::Variadic)
+    }
+
+    pub fn is_output(self) -> bool {
+        matches!(self, ArgMode::Out | ArgMode::InOut | ArgMode::Table)
+    }
+}
+
+/// Parametr w definicji funkcji.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionArg {
+    pub name: Option<Name>,
+    pub ty: DataType,
+    pub mode: ArgMode,
+    /// Tekst wartości domyślnej.
+    pub default: Option<String>,
 }
 
 /// `CREATE [OR REPLACE] FUNCTION` (0.9.0).
@@ -787,9 +824,13 @@ pub enum ReturnType {
 pub struct CreateFunction {
     pub name: Name,
     pub or_replace: bool,
-    /// Nazwa (nieobowiązkowa) i typ każdego argumentu.
-    pub args: Vec<(Option<Name>, DataType)>,
-    pub returns: ReturnType,
+    pub args: Vec<FunctionArg>,
+    /// `None`: wynik wyznaczają parametry `OUT` i kolumny `TABLE`.
+    pub returns: Option<ReturnType>,
+    /// `RETURNS [SETOF] tabela`: wiersz tej tabeli albo widoku.
+    pub row_of: Option<Name>,
+    /// `SETOF` albo `TABLE (...)`: wynik ma wiele wierszy.
+    pub set: bool,
     pub language: Language,
     pub volatility: Volatility,
     pub strict: bool,

@@ -162,9 +162,6 @@ fn definition_errors() {
         (create("lower(a text) RETURNS text", "SELECT a"), "0A000"),
         (create("f() RETURNS integer STABLE", "DELETE FROM t RETURNING a"), "0A000"),
         (create("f() RETURNS integer", "SELECT 1; UPDATE t SET a = 2"), "42P13"),
-        (create("f() RETURNS SETOF integer", "SELECT 1"), "0A000"),
-        (create("f(OUT a integer) RETURNS integer", "SELECT 1"), "0A000"),
-        (create("f(a integer DEFAULT 1) RETURNS integer", "SELECT 1"), "0A000"),
         (create("f() RETURNS missing", "SELECT 1"), "42704"),
         ("CREATE FUNCTION f() RETURNS integer AS 'SELECT 1'".into(), "42P13"),
         ("CREATE FUNCTION f() RETURNS integer LANGUAGE sql".into(), "42P13"),
@@ -445,6 +442,9 @@ fn write_format24_fixture() {
         "CREATE FUNCTION seen() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO seen SELECT count(*) FROM item; RETURN NULL; END'",
         "CREATE TABLE seen (n BIGINT)",
         "CREATE TRIGGER item_seen AFTER INSERT ON item EXECUTE FUNCTION seen()",
+        "CREATE FUNCTION cheap(price_limit numeric DEFAULT 50 + 25, VARIADIC skip integer[] DEFAULT '{}') RETURNS TABLE (item_id integer, tax numeric) LANGUAGE sql STABLE AS 'SELECT id, tax(price, 23) FROM item WHERE price <= price_limit AND id <> ALL (skip) ORDER BY id'",
+        "CREATE FUNCTION all_items() RETURNS SETOF item LANGUAGE plpgsql AS 'BEGIN RETURN QUERY SELECT * FROM item ORDER BY id; END'",
+        "CREATE PROCEDURE bounds(INOUT low numeric, OUT high numeric) LANGUAGE sql AS 'SELECT min(price) + low, max(price) FROM item'",
     ] {
         db.execute(sql, &[]).unwrap();
     }
@@ -462,6 +462,11 @@ fn format24_file_opens() {
     assert_eq!(rows(&db, "SELECT level(price) FROM item ORDER BY id"), ["high", "low"]);
     assert_eq!(rows(&db, "SELECT nothing()::text = '' FROM item WHERE id = 1"), ["true"]);
     assert_eq!(code(&db, "DROP FUNCTION tax(integer)"), "2BP01");
+    assert_eq!(rows(&db, "SELECT * FROM cheap()"), ["2|11.50"]);
+    assert_eq!(rows(&db, "SELECT item_id FROM cheap(100, 2, 7)"), ["1"]);
+    assert_eq!(rows(&db, "SELECT price FROM all_items()"), ["100", "50"]);
+    assert_eq!(rows(&db, "CALL bounds(1, NULL)"), ["51|100"]);
+    assert_eq!(code(&db, "DROP TABLE item"), "2BP01");
     db.execute("CALL add_item(3, NULL)", &[]).unwrap();
     assert_eq!(rows(&db, "SELECT price, (SELECT n FROM seen) FROM item WHERE id = 3"), ["7|3"]);
     assert_eq!(code(&db, "DROP FUNCTION stamp()"), "2BP01");

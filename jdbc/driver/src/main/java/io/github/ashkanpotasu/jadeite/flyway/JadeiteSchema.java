@@ -75,6 +75,11 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
                 "SELECT table_name FROM information_schema.views WHERE table_schema = ? ORDER BY table_name", name)) {
             jdbcTemplate.execute("DROP VIEW IF EXISTS " + database.quote(name, v) + " CASCADE");
         }
+        // przed tabelami, bo funkcja może zwracać wiersz tabeli (RETURNS SETOF tabela); CASCADE usuwa też wyzwalacze
+        for (String[] r : routines()) {
+            String kind = "PROCEDURE".equals(r[0]) ? "PROCEDURE" : "FUNCTION";
+            jdbcTemplate.execute("DROP " + kind + " IF EXISTS " + r[1] + " CASCADE");
+        }
         List<String> tables = jdbcTemplate.queryForStringList(
                 "SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_type = 'BASE TABLE'"
                         + " ORDER BY table_name", name);
@@ -107,10 +112,6 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
         for (String s : jdbcTemplate.queryForStringList(
                 "SELECT sequence_name FROM information_schema.sequences WHERE sequence_schema = ?", name)) {
             jdbcTemplate.execute("DROP SEQUENCE " + database.quote(name, s));
-        }
-        for (String[] r : routines()) {
-            String kind = "PROCEDURE".equals(r[0]) ? "PROCEDURE" : "FUNCTION";
-            jdbcTemplate.execute("DROP " + kind + " IF EXISTS " + r[1] + " CASCADE");
         }
     }
 

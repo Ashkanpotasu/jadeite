@@ -244,7 +244,7 @@ fn definition_errors() {
         ("f() RETURNS int", "BEGIN RETURN $1; END", "42P02"),
         ("f() RETURNS int", "BEGIN CREATE TABLE x (a int,); END", "42601"),
         ("f() RETURNS int", "BEGIN SET TIME ZONE 'UTC'; END", "0A000"),
-        ("f() RETURNS int", "BEGIN RETURN NEXT 1; END", "0A000"),
+        ("f() RETURNS int", "BEGIN RETURN NEXT 1; END", "42804"),
         ("f() RETURNS int", "DECLARE c CURSOR FOR SELECT 1; r record; BEGIN FETCH FORWARD 2 FROM c INTO r; END", "0A000"),
         ("f() RETURNS int", "BEGIN FETCH x INTO y; END", "42601"),
         ("f() RETURNS int", "BEGIN NULL; EXCEPTION END", "42601"),

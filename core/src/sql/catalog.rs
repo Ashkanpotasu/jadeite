@@ -46,8 +46,8 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use super::routine::{Function, Vars};
-use super::ast::{Language, ReturnType, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
+use super::routine::{Function, Header, Param};
+use super::ast::{ArgMode, Language, ReturnType, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
 use super::exec::ColumnInfo;
 use super::codec::{Reader, key_is_lossless, put_varint};
@@ -81,6 +81,13 @@ const RETURNS_VOID: u8 = 2;
 /// Flaga obok `STRICT` (1): funkcja wyzwalacza (`RETURNS trigger`).
 const RETURNS_TRIGGER: u8 = 4;
 const IS_PROCEDURE: u8 = 8;
+const RETURNS_RECORD: u8 = 16;
+const RETURNS_SET: u8 = 32;
+/// Wynikiem jest wiersz tabeli, której nazwa stoi za typem wyniku.
+const ROW_OF: u8 = 64;
+const ARG_MODES: [ArgMode; 5] = [ArgMode::In, ArgMode::Out, ArgMode::InOut, ArgMode::Variadic, ArgMode::Table];
+/// Bit przy trybie parametru: za typem stoi tekst wartości domyślnej.
+const ARG_DEFAULT: u8 = 0x80;
 const VIEW_VERSION: u8 = 1;
 /// Flagi widoku: `WITH LOCAL CHECK OPTION` albo `WITH CASCADED CHECK OPTION`.
 const CHECK_LOCAL: u8 = 1;
@@ -1667,20 +1674,30 @@ fn encode_function(f: &Function) -> Vec<u8> {
         Language::Sql => LANGUAGE_SQL,
         Language::PlPgSql => LANGUAGE_PLPGSQL,
     };
-    let ret_flag = match f.return_type {
+    let mut flags = match f.return_type {
         ReturnType::Value(_) => 0,
         ReturnType::Void => RETURNS_VOID,
         ReturnType::Trigger => RETURNS_TRIGGER,
         ReturnType::Procedure => IS_PROCEDURE,
+        ReturnType::Record => RETURNS_RECORD,
     };
-    let mut out = vec![FUNCTION_VERSION, language, volatility, u8::from(f.strict) | ret_flag];
+    flags |= u8::from(f.strict) | if f.set { RETURNS_SET } else { 0 } | if f.row_of.is_some() { ROW_OF } else { 0 };
+    let mut out = vec![FUNCTION_VERSION, language, volatility, flags];
     if let ReturnType::Value(ty) = f.return_type {
         put_type(&mut out, ty);
     }
-    put_varint(&mut out, f.vars.list.len() as u64);
-    for (name, ty) in &f.vars.list {
-        put_str(&mut out, name);
-        put_type(&mut out, *ty);
+    if let Some(relation) = &f.row_of {
+        put_str(&mut out, relation);
+    }
+    put_varint(&mut out, f.params.len() as u64);
+    for p in &f.params {
+        let mode = ARG_MODES.iter().position(|m| *m == p.mode).unwrap_or(0) as u8;
+        out.push(mode | if p.default.is_some() { ARG_DEFAULT } else { 0 });
+        put_str(&mut out, &p.name);
+        put_type(&mut out, p.ty);
+        if let Some((_, text)) = &p.default {
+            put_str(&mut out, text);
+        }
     }
     put_str(&mut out, &f.body);
     out
@@ -1704,43 +1721,74 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
         _ => return Err(corrupt()),
     };
     let flags = r.u8()?;
-    let kind_bits = RETURNS_VOID | RETURNS_TRIGGER | IS_PROCEDURE;
-    if flags & !(1 | kind_bits) != 0 || (flags & kind_bits).count_ones() > 1 {
+    let kind = flags & (RETURNS_VOID | RETURNS_TRIGGER | IS_PROCEDURE | RETURNS_RECORD);
+    if flags & 0x80 != 0 || flags & ROW_OF != 0 && kind != RETURNS_RECORD || flags & RETURNS_SET != 0 && !matches!(kind, 0 | RETURNS_RECORD) {
         return Err(corrupt());
     }
-    let returns = if flags & RETURNS_VOID != 0 {
-        ReturnType::Void
-    } else if flags & RETURNS_TRIGGER != 0 {
-        ReturnType::Trigger
-    } else if flags & IS_PROCEDURE != 0 {
-        ReturnType::Procedure
-    } else {
-        ReturnType::Value(read_type(&mut r).ok_or_else(corrupt)?)
+    let returns = match kind {
+        0 => ReturnType::Value(read_type(&mut r).ok_or_else(corrupt)?),
+        RETURNS_VOID => ReturnType::Void,
+        RETURNS_TRIGGER => ReturnType::Trigger,
+        IS_PROCEDURE => ReturnType::Procedure,
+        RETURNS_RECORD => ReturnType::Record,
+        _ => return Err(corrupt()),
     };
-    let mut list = Vec::new();
+    let row_of = if flags & ROW_OF != 0 { Some(r.string()?) } else { None };
+    let malformed = |e: Error| if e.sqlstate() == "54001" { e } else { corrupt() };
+    let mut params = Vec::new();
     for _ in 0..r.len()? {
-        let name = r.string()?;
-        list.push((name, read_type(&mut r).ok_or_else(corrupt)?));
+        let bits = r.u8()?;
+        let mode = *ARG_MODES.get(usize::from(bits & !ARG_DEFAULT)).ok_or_else(corrupt)?;
+        let (name, ty) = (r.string()?, read_type(&mut r).ok_or_else(corrupt)?);
+        let default = if bits & ARG_DEFAULT != 0 { Some(r.string()?) } else { None };
+        if (default.is_some() || mode == ArgMode::Variadic) && !mode.is_input() || mode == ArgMode::Variadic && !ty.is_array() {
+            return Err(corrupt());
+        }
+        params.push(Param::new(name, ty, mode, default).map_err(malformed)?);
     }
     let body = r.string()?;
-    if !r.0.is_empty() {
+    let outputs = params.iter().filter(|p| p.mode.is_output()).count();
+    let fits = match returns {
+        ReturnType::Record => (outputs > 1) != row_of.is_some(),
+        ReturnType::Value(_) => outputs <= 1,
+        ReturnType::Procedure => true,
+        _ => outputs == 0,
+    };
+    if !r.0.is_empty() || !fits {
         return Err(corrupt());
     }
-    let f = Function::new(Vars { owner, list }, returns, volatility, flags & 1 != 0, language, body).map_err(|e| if e.sqlstate() == "54001" { e } else { corrupt() })?;
+    let head = Header { name: owner, params, returns, set: flags & RETURNS_SET != 0, row_of };
+    let f = Function::new(head, volatility, flags & 1 != 0, language, body).map_err(malformed)?;
     if function_key(&f) != key {
         return Err(corrupt());
     }
     Ok(f)
 }
 
+/// Kolumny tabeli albo widoku (nazwa i typ); `None`, gdy nie ma takiej relacji.
+pub fn row_shape(pager: &mut dyn PageRead, name: &str) -> Result<Option<Vec<(String, DataType)>>> {
+    if let Some(t) = load(&mut *pager, name)? {
+        return Ok(Some(t.columns.into_iter().map(|c| (c.name, c.ty)).collect()));
+    }
+    Ok(load_view(pager, name)?.map(|v| v.columns.into_iter().map(|c| (c.name, c.data_type)).collect()))
+}
+
 fn read_functions(pager: &mut dyn PageRead, prefix: &[u8]) -> Result<Vec<Function>> {
-    let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(prefix), Bound::Unbounded);
+    let mut it = Iter::new(Source::Borrowed(&mut *pager), Root::Catalog, Bound::Included(prefix), Bound::Unbounded);
     it.set_end(prefix_end(prefix));
-    it.map(|entry| {
-        let (k, v) = entry?;
-        decode_function(&k, &v)
-    })
-    .collect()
+    let mut list = it
+        .map(|entry| {
+            let (k, v) = entry?;
+            decode_function(&k, &v)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for f in &mut list {
+        if let Some(relation) = &f.row_of {
+            let missing = || Error::Corruption(format!("function \"{}\" returns rows of a missing table \"{relation}\"", f.name()));
+            f.outs = Arc::new(row_shape(pager, relation)?.ok_or_else(missing)?);
+        }
+    }
+    Ok(list)
 }
 
 /// Wszystkie warianty funkcji o tej nazwie.

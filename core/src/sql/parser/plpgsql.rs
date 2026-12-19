@@ -8,9 +8,9 @@ use super::super::ast::ReturnType;
 use super::super::plpgsql::conditions;
 use super::super::plpgsql::{
     Block, CallStmt, Code, Condition, CursorDecl, Dir, ExecuteStmt, FetchCursor, Handler, Kind, Level, Loop, LoopKind, MoveCursor, OpenCursor, Place,
-    Raise, RaiseOption, Scope, Snippet, StackedItem, Stmt, Target, Var, lookup,
+    NextRow, Raise, RaiseOption, Scope, Snippet, StackedItem, Stmt, Target, Var, lookup,
 };
-use super::super::routine::{Conflict, Vars, check_depth, check_query};
+use super::super::routine::{Conflict, Header, check_depth, check_query};
 use super::*;
 
 /// Ile bloków, pętli i `IF`-ów może być jeden w drugim. Chroni stos przy parsowaniu i usuwaniu drzewa.
@@ -38,12 +38,16 @@ struct Pl<'a> {
     args: usize,
     void: bool,
     return_type: ReturnType,
+    set: bool,
+    /// Wynik jest w parametrach `OUT` albo kolumnach `TABLE`.
+    outputs: Vec<usize>,
     conflict: Conflict,
     has_writes: bool,
     calls: Vec<String>,
 }
 
-pub fn parse(body: &str, args: &Vars, return_type: ReturnType) -> Result<Code> {
+pub fn parse(body: &str, head: &Header) -> Result<Code> {
+    let return_type = head.returns;
     let void = matches!(return_type, ReturnType::Void | ReturnType::Procedure);
     let mut vars = Vec::new();
     let mut names = Vec::new();
@@ -53,7 +57,7 @@ pub fn parse(body: &str, args: &Vars, return_type: ReturnType) -> Result<Code> {
         }
         vars.push(Var { name: name.to_string(), kind, constant: false, not_null: false });
     };
-    args.list.iter().for_each(|(n, t)| add(n, Kind::Is(*t)));
+    head.params.iter().for_each(|p| add(&p.name, Kind::Is(p.ty)));
     add("found", Kind::Is(DataType::Boolean));
     if return_type == ReturnType::Trigger {
         // stała kolejność zgodna z `plpgsql::call_trigger`
@@ -70,7 +74,7 @@ pub fn parse(body: &str, args: &Vars, return_type: ReturnType) -> Result<Code> {
         add("tg_nargs", Kind::Is(DataType::Integer));
         add("tg_argv", Kind::Is(DataType::Text.array_of()));
     }
-    let levels = vec![Level { parent: None, label: Some(args.owner.clone()), names }];
+    let levels = vec![Level { parent: None, label: Some(head.name.clone()), names }];
     let mut pl = Pl {
         p: Parser::new(body)?,
         vars,
@@ -79,9 +83,11 @@ pub fn parse(body: &str, args: &Vars, return_type: ReturnType) -> Result<Code> {
         enclosing: Vec::new(),
         ids: 0,
         snippets: 0,
-        args: args.list.len(),
+        args: head.params.len(),
         void,
         return_type,
+        set: head.set,
+        outputs: (0..head.params.len()).filter(|&i| head.params[i].mode.is_output()).collect(),
         conflict: Conflict::Error,
         has_writes: false,
         calls: Vec::new(),
@@ -93,7 +99,10 @@ pub fn parse(body: &str, args: &Vars, return_type: ReturnType) -> Result<Code> {
     if pl.p.peek() != &Tok::Eof {
         return Err(pl.p.unexpected());
     }
-    Ok(Code::new(pl.vars, pl.levels, pl.conflict, pl.snippets, pl.args, void, pl.has_writes, pl.calls, body))
+    let inputs = (0..head.params.len()).filter(|&i| head.params[i].mode.is_input()).collect();
+    let mut code = Code::new(pl.vars, pl.levels, pl.conflict, pl.snippets, pl.args, void, pl.has_writes, pl.calls, body);
+    (code.inputs, code.outputs) = (inputs, pl.outputs);
+    Ok(code)
 }
 
 fn syntax(message: impl Into<String>, pos: usize) -> Error {
@@ -442,7 +451,19 @@ impl Pl<'_> {
         }
         let by_example = is_name(self.p.peek_at(end - 1)) && matches!(self.p.peek_at(end), Tok::Op("%"));
         if !by_example {
-            return self.p.type_name().map(Kind::Is);
+            let start = self.p.i;
+            return match self.p.type_name() {
+                // nazwa tabeli to też typ: jej wiersz
+                Err(e) if e.sqlstate() == "42704" && is_name(&self.p.toks[start].tok) => {
+                    self.p.i = start;
+                    let table = self.p.table_name()?;
+                    if self.p.is_op("[") {
+                        return Err(self.p.unsupported("an array of rows"));
+                    }
+                    Ok(Kind::Row(table, true))
+                }
+                ty => ty.map(Kind::Is),
+            };
         }
         let mut names = vec![self.p.name()?];
         while self.p.eat_op(".") {
@@ -455,7 +476,7 @@ impl Pl<'_> {
         self.p.expect_op("%")?;
         let kind = if self.p.eat_kw("rowtype") {
             match names.as_slice() {
-                [table] => Kind::Row(table.clone()),
+                [table] => Kind::Row(table.clone(), false),
                 _ => return Err(self.p.unexpected()),
             }
         } else {
@@ -844,7 +865,7 @@ impl Pl<'_> {
     fn returns(&mut self) -> Result<Stmt> {
         self.p.advance();
         if self.p.is_kw("next") || self.p.is_kw("query") {
-            return Err(self.p.unsupported("RETURN NEXT and RETURN QUERY"));
+            return self.return_more();
         }
         if self.return_type == ReturnType::Trigger {
             if self.p.is_op(";") {
@@ -873,11 +894,72 @@ impl Pl<'_> {
                 Err(sql_err_at("42804", "RETURN cannot have a parameter in a procedure", self.p.pos()))
             };
         }
+        if self.set || !self.outputs.is_empty() {
+            if self.p.is_op(";") {
+                return Ok(Stmt::Return(None));
+            }
+            return Err(match self.set {
+                true => sql_err_at("42804", "RETURN cannot have a parameter in function returning set", self.p.pos())
+                    .with_hint("Use RETURN NEXT or RETURN QUERY."),
+                false => sql_err_at("42804", "RETURN cannot have a parameter in function with OUT parameters", self.p.pos()),
+            });
+        }
+        if self.return_type == ReturnType::Record {
+            let pos = self.p.pos();
+            let e = self.expr(&[";"])?;
+            return Ok(Stmt::ReturnRecord(if e.expression() == Some(&Expr::Null) { None } else { Some(self.whole_row(&e, pos)?) }));
+        }
         match (self.void, self.p.is_op(";")) {
             (true, true) => Ok(Stmt::Return(None)),
             (true, false) => Err(sql_err_at("42804", "RETURN cannot have a parameter in function returning void", self.p.pos())),
             _ => self.expr(&[";"]).map(|e| Stmt::Return(Some(e))),
         }
+    }
+
+    /// Zmienna z całym wierszem, jedyna postać wiersza, którą umiemy zwrócić.
+    fn whole_row(&self, e: &Snippet, pos: usize) -> Result<usize> {
+        if let Some(Expr::Column { table, name }) = e.expression()
+            && let Some(p) = self.find(table.as_ref().map(|t| t.text.as_str()), &name.text)
+        {
+            return match p.field.is_none() && self.vars[p.var].kind.is_record() {
+                true => Ok(p.var),
+                false => Err(sql_err_at("42804", "cannot return non-composite value from function returning composite type", pos)),
+            };
+        }
+        Err(sql_err_at("0A000", "returning a row built by an expression is not supported yet; assign it to a record variable", pos))
+    }
+
+    /// `RETURN NEXT` i `RETURN QUERY`: dopisują wiersze do wyniku, a funkcja działa dalej.
+    #[inline(never)]
+    fn return_more(&mut self) -> Result<Stmt> {
+        let pos = self.p.pos();
+        let is_next = self.p.is_kw("next");
+        if !self.set {
+            let what = if is_next { "NEXT" } else { "QUERY" };
+            return Err(sql_err_at("42804", format!("cannot use RETURN {what} in a non-SETOF function"), pos));
+        }
+        self.p.advance();
+        if !is_next {
+            if self.p.eat_kw("execute") {
+                let query = self.expr(&[";", "using"])?;
+                let using = if self.p.eat_kw("using") { self.using_list(&[";"])? } else { Vec::new() };
+                self.has_writes = true;
+                return Ok(Stmt::ReturnExecute(Box::new((query, using))));
+            }
+            return Ok(Stmt::ReturnQuery(self.query(&[";"])?));
+        }
+        if !self.outputs.is_empty() {
+            return match self.p.is_op(";") {
+                true => Ok(Stmt::ReturnNext(NextRow::Outputs)),
+                false => Err(sql_err_at("42804", "RETURN NEXT cannot have a parameter in function with OUT parameters", self.p.pos())),
+            };
+        }
+        let pos = self.p.pos();
+        let e = self.expr(&[";"])?;
+        Ok(Stmt::ReturnNext(match self.return_type {
+            ReturnType::Record => NextRow::Record(self.whole_row(&e, pos)?),
+            _ => NextRow::Value(e),
+        }))
     }
 
     #[inline(never)]
@@ -1302,10 +1384,32 @@ impl Pl<'_> {
         self.p.advance();
         let name = self.p.table_name()?;
         self.p.expect_op("(")?;
-        let mut args = Vec::new();
+        let (mut args, mut names, mut variadic) = (Vec::new(), Vec::new(), false);
         if !self.p.eat_op(")") {
             loop {
-                args.push(self.expr(&[",", ")"])?);
+                if variadic {
+                    return Err(syntax("VARIADIC parameter must be the last input parameter", self.p.pos()));
+                }
+                variadic = self.p.eat_kw("variadic");
+                let next = &self.p.toks[(self.p.i + 1).min(self.p.toks.len() - 1)].tok;
+                if matches!(next, Tok::Op("=>" | ":=")) {
+                    let name = self.p.name()?;
+                    if names.iter().any(|n: &Name| n.text == name.text) {
+                        return Err(syntax(format!("argument name \"{}\" used more than once", name.text), name.pos));
+                    }
+                    names.push(name);
+                    self.p.advance();
+                } else if !names.is_empty() {
+                    return Err(syntax("positional argument cannot follow named argument", self.p.pos()));
+                }
+                let value = self.expr(&[",", ")"])?;
+                // zmienna może przyjąć wartość parametru `OUT`
+                let place = match value.expression() {
+                    Some(Expr::Column { table, name }) => self.find(table.as_ref().map(|t| t.text.as_str()), &name.text),
+                    Some(Expr::Param(n)) if *n < self.args => Some(Place { var: *n, field: None }),
+                    _ => None,
+                };
+                args.push((value, place.filter(|p| !self.vars[p.var].constant)));
                 if !self.p.eat_op(",") {
                     break;
                 }
@@ -1316,7 +1420,7 @@ impl Pl<'_> {
         if !self.calls.iter().any(|c| c == &name.text) {
             self.calls.push(name.text.clone());
         }
-        Ok(Stmt::Call(Box::new(CallStmt { name, args })))
+        Ok(Stmt::Call(Box::new(CallStmt { name, args, names, variadic })))
     }
 
     #[inline(never)]

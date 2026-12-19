@@ -31,6 +31,11 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   From JDBC, use `prepareStatement("CALL p(?, ?)")`; the `{call ...}` escape is not supported yet.
 - **Triggers:** `CREATE [OR REPLACE] FUNCTION ... RETURNS trigger`, `CREATE [OR REPLACE] TRIGGER ... BEFORE|AFTER INSERT|UPDATE [OF cols]|DELETE [OR ...] ON table [FOR [EACH] ROW|STATEMENT] [WHEN (...)] EXECUTE FUNCTION|PROCEDURE func(args...)` (omitted `FOR` defaults to `FOR EACH STATEMENT`), `DROP TRIGGER [IF EXISTS] name ON table [CASCADE | RESTRICT]` and `ALTER TRIGGER ... RENAME TO`. Supports `NEW`, `OLD`, `TG_*` (including 0-based `TG_ARGV`), modifying `NEW` before constraints/indexes/returning, `RETURN NULL` to skip a row, alphabetical firing order, row-by-row visibility across the same statement (including `INSERT ... ON CONFLICT`, `UPDATE`, `UPDATE ... FROM`, `DELETE`, `DELETE` without `WHERE`, `DELETE ... USING`, `MERGE`, updatable views with `CHECK OPTION`, and modifying CTEs), foreign-key cascades (`ON DELETE`/`ON UPDATE CASCADE`, `SET NULL`, `SET DEFAULT`) firing child row triggers (never child statement triggers; `RETURN NULL` in a child `BEFORE` trigger re-checks the FK and fails with `23503`), a trigger recursion depth limit of 32 (`54001`), and `information_schema.triggers` / `triggered_update_columns`. Unsupported trigger forms (`INSTEAD OF`, `CONSTRAINT TRIGGER`, `TRUNCATE`, `REFERENCING`) fail with `0A000` at `CREATE` time.
 - `RETURNS void` for SQL and PL/pgSQL functions.
+- **Functions that return rows:** `RETURNS SETOF type`, `RETURNS TABLE (...)`, `RETURNS [SETOF] table_name` and several `OUT` parameters, in SQL and PL/pgSQL (`RETURN NEXT`, `RETURN QUERY`,
+  `RETURN QUERY EXECUTE ... USING`). Use them in `FROM` (also `LATERAL` and `WITH ORDINALITY`); functions with one result column also in the select list.
+- **Function parameters:** `OUT`, `INOUT`, `VARIADIC`, default values and named arguments (`f(a => 1)`) for your own functions and procedures.
+  `CALL` of a procedure with `OUT` parameters returns one row with their values; in PL/pgSQL the values go into the variables passed as arguments.
+- A table name as the type of a PL/pgSQL variable (`r item`), the same as `item%ROWTYPE`.
 - **Dollar-quoted strings:** `$$...$$` and `$tag$...$tag$`, also in Flyway scripts (a semicolon inside them does not end the statement).
 - Function calls can be qualified with the schema: `public.f(1)`.
 
@@ -44,6 +49,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - Two simultaneous backups to the same file could write into each other's temporary file. The second one now fails.
 - An error while creating the backup file now names the file.
 - Deeply nested expressions need about half the stack per level while being parsed.
+- A set-returning function with a volatile argument, such as `generate_series(1, (random() * 5)::int)`, used both in the select list and in `GROUP BY` or `ORDER BY` was evaluated twice.
 
 ## [0.8.0] – 2026-12-19
 

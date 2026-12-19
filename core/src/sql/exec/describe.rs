@@ -124,6 +124,8 @@ pub(in crate::sql) fn describe<P: PageRead>(p: &mut P, env: Env, stmt: &Statemen
     let _reset = Reset;
     let columns = statement(p, env, stmt)?;
     let params = TYPES.take().unwrap_or_default().into_iter().map(|t| t.unwrap_or(DataType::Text)).collect();
+    // `CALL` daje wiersz tylko wtedy, gdy procedura ma parametry `OUT`
+    let returns_rows = returns_rows || matches!(stmt, Statement::Call { .. }) && !columns.is_empty();
     Ok(Description { params, columns: returns_rows.then_some(columns) })
 }
 
@@ -148,19 +150,10 @@ fn statement<P: PageRead>(p: &mut P, env: Env, stmt: &Statement) -> Result<Vec<C
             with_list(p, env, &scope, list)?;
             statement(p, env, body)
         }
-        Statement::Call { name, args } => {
+        Statement::Call { name, args, variadic } => {
             let session = Session::new(p, &env.shared.objects, env.private, true);
-            let b = env.binder(&session);
-            let list = session.functions(&name.text)?;
-            let mut bound = Vec::with_capacity(args.len());
-            for a in args {
-                bound.push(b.bind(a)?);
-            }
-            let proc_fn = routine::choose_procedure(&name.text, &list, &bound)?;
-            for (a, to) in bound.into_iter().zip(proc_fn.vars.list.iter().map(|v| v.1)) {
-                crate::sql::expr::coerce(a, to)?;
-            }
-            Ok(Vec::new())
+            let (f, _) = routine::bind_procedure(&env.binder(&session), name, args, *variadic)?;
+            Ok(f.outs.iter().map(|o| ColumnInfo { name: o.0.clone(), data_type: o.1 }).collect())
         }
         _ => Ok(Vec::new()), // pozostałe instrukcje nie mają wyrażeń, w których parametr dostałby typ
     }

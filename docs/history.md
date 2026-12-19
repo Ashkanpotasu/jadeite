@@ -1154,3 +1154,17 @@ Błędy znalezione przy przeglądzie, których nie wykryły zielone testy (wszys
 - Wtyczka Flyway się nie kompilowała (`functions()` po zmianie nazwy).
 
 Różnica wobec PostgreSQL: w pętli `FOR r IN SELECT ... FROM t` wolno zmienić schemat `t` wprost w treści pętli (wiersze są już w pamięci); PostgreSQL daje `55006`.
+
+## 21h1: argumenty funkcji i funkcje zwracające wiersze (19 grudnia 2026)
+
+Kod: `sql/{ast,parser,parser/plpgsql,named,routine,plpgsql,srf,expand,expr,catalog,system,view,ddl,exec}.rs`, `ffi/src/conn.rs`; testy `core/tests/function_rows.rs`, przypadki w `interrupt.rs`, `DriverTest.functionRowsAndOutParameters`.
+Format 24 bez nowego numeru (niewydany): opis funkcji ma tryb i wartość domyślną każdego parametru (`format24.jdt` utworzony od nowa).
+
+- **Argumenty**: `IN`, `OUT`, `INOUT`, `VARIADIC`, `DEFAULT`, wywołanie z nazwami (`f(b => 2)`) i z `VARIADIC tablica`. Wartość domyślna jest tekstem wiązanym przy każdym wywołaniu, więc `DEFAULT now()` działa.
+  Funkcji użytkownika parser nie zna, więc nazwy zostają w drzewie (`Expr::Named`), a miejsca znajduje `routine::choose`.
+- **Wiersze**: `RETURNS SETOF typ`, `RETURNS TABLE (...)`, `RETURNS [SETOF] tabela`, kilka parametrów `OUT`. W `FROM` zawsze (także `LATERAL` i `WITH ORDINALITY`), w liście SELECT przy jednej kolumnie.
+- **PL/pgSQL**: `RETURN NEXT`, `RETURN QUERY`, `RETURN QUERY EXECUTE ... USING`, `RETURN rekord`, nazwa tabeli jako typ zmiennej. Typy kolumn muszą się zgadzać dokładnie, jak w PostgreSQL (`varchar` zamiast `text` → 42804).
+- **`CALL` z parametrami `OUT`** zwraca jeden wiersz, a w PL/pgSQL wpisuje wyniki do zmiennych. Czy będzie wiersz, wiadomo dopiero po wykonaniu, stąd `StatementInfo::call` i osobna droga w `ffi`.
+- **Zależności**: tabela albo widok, którego wiersz zwraca funkcja, nie da się usunąć bez `CASCADE` (2BP01); zmiana nazwy poprawia opis funkcji.
+- **GROUP BY i ORDER BY z funkcją zmienną**: `SELECT f() ... GROUP BY f()` to jedna funkcja, nie dwie (`Binder::same_srf`); dotyczyło też wbudowanych z losowym argumentem (0.8.0).
+- **Flyway `clean`** usuwa funkcje przed tabelami, bo funkcja `RETURNS SETOF tabela` nie pozwala usunąć tabeli.

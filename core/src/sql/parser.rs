@@ -193,7 +193,8 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
             | Expr::IsBool { expr: x, .. }
             | Expr::IsUnknown { expr: x, .. }
             | Expr::Cast { expr: x, .. }
-            | Expr::Collate { expr: x, .. } => walk_expr(x, calls, tables),
+            | Expr::Collate { expr: x, .. }
+            | Expr::Named(_, x) => walk_expr(x, calls, tables),
             Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } | Expr::SimilarTo { expr: left, pattern: right, .. } => {
                 walk_expr(left, calls, tables);
                 walk_expr(right, calls, tables);
@@ -406,7 +407,7 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
             }
             walk_items(&m.returning, calls, tables);
         }
-        Statement::Call { name, args } => {
+        Statement::Call { name, args, .. } => {
             push_unique(calls, &name.text);
             args.iter().for_each(|a| walk_expr(a, calls, tables));
         }
@@ -1040,7 +1041,10 @@ impl<'a> Parser<'a> {
                 let if_exists = self.eat_kws(&["if", "exists"]);
                 let list = self.comma_list(|p| {
                     let name = p.table_name()?;
-                    let args = if p.is_op("(") { Some(p.function_args()?.into_iter().map(|a| a.1).collect()) } else { None };
+                    let args = match p.is_op("(") {
+                        true => Some(p.drop_args()?.into_iter().filter(|a| a.mode.is_input()).map(|a| a.ty).collect()),
+                        false => None,
+                    };
                     Ok(FunctionRef { name, args })
                 })?;
                 let cascade = self.cascade();
@@ -1785,24 +1789,33 @@ impl<'a> Parser<'a> {
             self.expect_kw("function")?;
         }
         let name = self.table_name()?;
-        let args = self.function_args()?;
+        let mut args = self.function_args()?;
+        let (mut row_of, mut set) = (None, false);
         let returns = if is_proc {
             if self.is_kw("returns") {
                 return Err(sql_err_at("42601", "procedures cannot have a return type", self.pos()));
             }
-            ReturnType::Procedure
-        } else {
-            if !self.eat_kw("returns") {
+            Some(ReturnType::Procedure)
+        } else if !self.eat_kw("returns") {
+            if !args.iter().any(|a| a.mode.is_output()) {
                 return Err(sql_err_at("42P13", "function result type must be specified", name.pos));
             }
-            self.reject(&["setof", "table", "record"])?;
-            if self.eat_kw("void") {
+            None
+        } else if self.eat_kw("table") {
+            set = true;
+            self.table_columns(&mut args)?;
+            None
+        } else {
+            set = self.eat_kw("setof");
+            Some(if self.eat_kw("void") {
                 ReturnType::Void
             } else if self.eat_kw("trigger") {
                 ReturnType::Trigger
+            } else if self.eat_kw("record") {
+                ReturnType::Record
             } else {
-                ReturnType::Value(self.type_name()?)
-            }
+                self.result_type(&mut row_of)?
+            })
         };
         let (mut language, mut body, mut volatility, mut strict) = (None, None, None, None);
         loop {
@@ -1891,7 +1904,15 @@ impl<'a> Parser<'a> {
                     let Tok::Number(_) = self.peek() else { return Err(self.unexpected()) };
                     self.advance();
                 }
-                "rows" | "set" | "window" | "support" | "transform" | "return" | "begin" => return Err(self.unsupported(&word.to_uppercase())),
+                "rows" => {
+                    self.advance();
+                    let Tok::Number(_) = self.peek() else { return Err(self.unexpected()) };
+                    self.advance();
+                    if !set {
+                        return Err(sql_err_at("22023", "ROWS is not applicable when function does not return a set", pos));
+                    }
+                }
+                "set" | "window" | "support" | "transform" | "return" | "begin" => return Err(self.unsupported(&word.to_uppercase())),
                 _ => break,
             }
         }
@@ -1910,7 +1931,7 @@ impl<'a> Parser<'a> {
         } else {
             (volatility.unwrap_or(Volatility::Volatile), strict.unwrap_or(false))
         };
-        Ok(Statement::CreateFunction(Box::new(CreateFunction { name, or_replace, args, returns, language, volatility, strict, body })))
+        Ok(Statement::CreateFunction(Box::new(CreateFunction { name, or_replace, args, returns, row_of, set, language, volatility, strict, body })))
     }
 
     /// `DO [LANGUAGE lang] 'treść' [LANGUAGE lang]`.
@@ -1955,14 +1976,22 @@ impl<'a> Parser<'a> {
         self.advance();
         let name = self.table_name()?;
         self.expect_op("(")?;
+        let mut variadic = false;
         let args = if self.eat_op(")") {
             Vec::new()
         } else {
-            let list = self.comma_list(|p| p.expr())?;
+            let mut names = Vec::new();
+            let list = self.comma_list(|p| {
+                if variadic {
+                    return Err(sql_err_at("42601", "VARIADIC parameter must be the last input parameter", p.pos()));
+                }
+                variadic = p.eat_kw("variadic");
+                Ok(p.argument(&mut names)?.0)
+            })?;
             self.expect_op(")")?;
-            list
+            named::keep(list, names)
         };
-        Ok(Statement::Call { name, args })
+        Ok(Statement::Call { name, args, variadic })
     }
 
     /// `CREATE [OR REPLACE] TRIGGER nazwa BEFORE|AFTER zdarzenia ON tabela [FOR [EACH] ROW|STATEMENT] [WHEN (...)] EXECUTE FUNCTION|PROCEDURE f([args])`.
@@ -2098,21 +2127,85 @@ impl<'a> Parser<'a> {
         Err(self.unsupported(&format!("ALTER TRIGGER ... {}", w.to_uppercase())))
     }
 
-    /// `([nazwa] typ, ...)` z definicji funkcji albo z `DROP FUNCTION`.
-    fn function_args(&mut self) -> Result<Vec<(Option<Name>, DataType)>> {
+    /// Typ wyniku: zwykły albo nazwa tabeli, której wiersz zwraca funkcja.
+    fn result_type(&mut self, row_of: &mut Option<Name>) -> Result<ReturnType> {
+        let start = self.i;
+        match self.type_name() {
+            Ok(ty) => Ok(ReturnType::Value(ty)),
+            Err(e) if e.sqlstate() == "42704" => {
+                self.i = start;
+                *row_of = Some(self.table_name()?);
+                if self.is_op("%") || self.is_op("[") {
+                    return Err(self.unsupported("%TYPE, %ROWTYPE or an array of rows as a function result"));
+                }
+                Ok(ReturnType::Record)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Kolumny z `RETURNS TABLE (nazwa typ, ...)`.
+    fn table_columns(&mut self, args: &mut Vec<FunctionArg>) -> Result<()> {
+        if args.iter().any(|a| a.mode.is_output()) {
+            return Err(sql_err_at("42P13", "OUT and INOUT arguments aren't allowed in TABLE functions", self.pos()));
+        }
+        self.expect_op("(")?;
+        args.extend(self.comma_list(|p| Ok(FunctionArg { name: Some(p.name()?), ty: p.type_name()?, mode: ArgMode::Table, default: None }))?);
+        self.expect_op(")")
+    }
+
+    /// `IN`, `OUT`, `INOUT`, `IN OUT` albo `VARIADIC`.
+    fn arg_mode(&mut self) -> Option<ArgMode> {
+        if self.eat_kw("in") {
+            Some(if self.eat_kw("out") { ArgMode::InOut } else { ArgMode::In })
+        } else if self.eat_kw("out") {
+            Some(ArgMode::Out)
+        } else if self.eat_kw("inout") {
+            Some(ArgMode::InOut)
+        } else {
+            self.eat_kw("variadic").then_some(ArgMode::Variadic)
+        }
+    }
+
+    /// Wartość domyślna parametru; zostaje z niej tekst, tak samo jak w pliku.
+    #[inline(never)]
+    fn arg_default(&mut self) -> Result<Option<String>> {
+        if !self.eat_kw("default") && !self.eat_op("=") {
+            return Ok(None);
+        }
+        let (start, params, sequences) = (self.pos(), self.params, self.sequences);
+        self.without_subqueries("parameter default value", |p| p.expr_bp(0))?;
+        if self.params != params {
+            return Err(sql_err_at("42P02", "there is no parameter $1", start));
+        }
+        if std::mem::replace(&mut self.sequences, sequences) != sequences {
+            return Err(sql_err_at("0A000", "sequence functions in a parameter default value are not supported yet", start));
+        }
+        Ok(Some(self.sql[start..self.toks[self.i - 1].end].to_string()))
+    }
+
+    /// Argumenty w `DROP FUNCTION`: bez wartości domyślnych.
+    fn drop_args(&mut self) -> Result<Vec<FunctionArg>> {
+        let (pos, args) = (self.pos(), self.function_args()?);
+        match args.iter().any(|a| a.default.is_some()) {
+            true => Err(sql_err_at("42601", "a default value is not allowed here", pos)),
+            false => Ok(args),
+        }
+    }
+
+    /// `([tryb] [nazwa] typ [DEFAULT wartość], ...)` z definicji funkcji albo z `DROP FUNCTION`.
+    fn function_args(&mut self) -> Result<Vec<FunctionArg>> {
         self.expect_op("(")?;
         if self.eat_op(")") {
             return Ok(Vec::new());
         }
         let list = self.comma_list(|p| {
-            if !p.eat_kw("in") {
-                p.reject(&["out", "inout", "variadic"])?;
-            }
+            let mode = p.arg_mode();
             // `f(integer)` i `f(a integer)` zaczynają się tak samo: najpierw próbujemy samego typu
             let start = p.i;
             let ends = |p: &Self| p.is_op(",") || p.is_op(")") || p.is_kw("default") || p.is_op("=");
             let plain = p.type_name();
-            let arg = match plain {
+            let (name, ty) = match plain {
                 Ok(ty) if ends(p) => (None, ty),
                 plain => {
                     p.i = start;
@@ -2120,13 +2213,14 @@ impl<'a> Parser<'a> {
                     if ends(p) {
                         return Err(plain.err().unwrap_or_else(|| p.unexpected()));
                     }
-                    (Some(name), p.type_name()?)
+                    // tryb może też stać za nazwą: `a OUT integer`
+                    let late = if mode.is_none() { p.arg_mode() } else { None };
+                    let ty = p.type_name()?;
+                    let mode = mode.or(late).unwrap_or(ArgMode::In);
+                    return Ok(FunctionArg { name: Some(name), ty, mode, default: p.arg_default()? });
                 }
             };
-            if ends(p) && !p.is_op(",") && !p.is_op(")") {
-                return Err(p.unsupported("a default value of a function parameter"));
-            }
-            Ok(arg)
+            Ok(FunctionArg { name, ty, mode: mode.unwrap_or(ArgMode::In), default: p.arg_default()? })
         })?;
         self.expect_op(")")?;
         Ok(list)
@@ -2410,7 +2504,11 @@ impl<'a> Parser<'a> {
     /// Argument wywołania; nazwa z `nazwa => wartość` trafia do `names` (po takim nie może już stać argument bez nazwy).
     fn argument(&mut self, names: &mut Vec<Name>) -> Result<Tall> {
         if matches!(self.peek(), Tok::Word(_) | Tok::Quoted(_)) && matches!(self.peek_at(1), Tok::Op("=>")) {
-            names.push(self.name()?);
+            let name = self.name()?;
+            if let Some(n) = names.iter().find(|n| n.text == name.text) {
+                return Err(sql_err_at("42601", format!("argument name \"{}\" used more than once", n.text), name.pos));
+            }
+            names.push(name);
             self.advance();
         } else if !names.is_empty() {
             return Err(sql_err_at("42601", "positional argument cannot follow named argument", self.pos()));
@@ -3298,12 +3396,15 @@ impl<'a> Parser<'a> {
     fn function_item(&mut self, name: Name) -> Result<(From, usize)> {
         self.expect_op("(")?;
         let mut height = 0;
-        let mut names = Vec::new();
+        let (mut names, mut variadic) = (Vec::new(), false);
         let mut args = match self.is_op(")") {
             true => Vec::new(),
             false => {
-                self.reject(&["variadic"])?;
                 self.comma_list(|p| {
+                    if variadic {
+                        return Err(sql_err_at("42601", "VARIADIC parameter must be the last input parameter", p.pos()));
+                    }
+                    variadic = p.eat_kw("variadic");
                     let (e, h) = p.argument(&mut names)?;
                     height = height.max(h);
                     Ok(e)
@@ -3311,7 +3412,7 @@ impl<'a> Parser<'a> {
             }
         };
         if !names.is_empty() {
-            args = named::arrange(&name, args, &names)?;
+            args = named::arrange(&name, args, names)?;
         }
         self.expect_op(")")?;
         let ordinality = self.eat_kws(&["with", "ordinality"]);
@@ -3321,7 +3422,7 @@ impl<'a> Parser<'a> {
             false => self.alias(&[])?.map(|text| Name { text, pos }),
         };
         let columns = if alias.is_some() && self.is_op("(") { self.names()? } else { Vec::new() };
-        let f = FuncRef { name, args, ordinality, alias, columns };
+        let f = FuncRef { name, args, variadic, ordinality, alias, columns };
         Ok((From::Function(Box::new(f)), self.check_height(height + 1)?))
     }
 
@@ -4148,7 +4249,7 @@ impl<'a> Parser<'a> {
                 Ok(e)
             })?;
             if !names.is_empty() {
-                args = named::arrange(&name, args, &names)?;
+                args = named::arrange(&name, args, names)?;
             }
         }
         self.call_rest(name, args, height, [star, distinct, variadic])

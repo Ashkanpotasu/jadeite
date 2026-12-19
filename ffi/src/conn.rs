@@ -159,6 +159,11 @@ struct Savepoint {
     settings: SettingsMark,
 }
 
+/// Wynik `CALL`: wiersz z parametrami `OUT` albo nic.
+fn called(rows: Option<jadeite::Rows<'static>>) -> Outcome {
+    rows.map_or(Outcome::Count(0), |r| Outcome::Rows(Cursor::Ready(r)))
+}
+
 fn aborted() -> Error {
     sql_error("25P02", "current transaction is aborted, commands ignored until end of transaction block")
 }
@@ -286,6 +291,9 @@ impl Conn {
         if let Some(w) = &mut self.writer {
             return w.with_dependent_mut(|_, tx| {
                 let tx = tx.as_mut().ok_or(Error::TransactionAborted)?;
+                if info.call {
+                    return Ok(called(tx.call(sql, params)?));
+                }
                 if info.returns_rows {
                     let rows = tx.query(sql, params)?;
                     Ok(Outcome::Rows(Cursor::Ready(rows)))
@@ -331,6 +339,9 @@ impl Conn {
         if info.returns_rows {
             // także zmiana z RETURNING w autocommit: `Db::query` wykonuje ją od razu jako osobną transakcję
             return self.stream(sql, params);
+        }
+        if info.call {
+            return Ok(called(self.db.attach(&self.session).call(sql, params)?));
         }
         Ok(Outcome::Count(self.db.attach(&self.session).execute(sql, params)?))
     }

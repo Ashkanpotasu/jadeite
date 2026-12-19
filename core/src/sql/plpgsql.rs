@@ -11,7 +11,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use super::array::{Array, Dimension};
 use super::arrayfn::{self, Part};
-use super::ast::{Expr, Name, ReturnType, Select, SelectItem, Statement, Subscript};
+use super::ast::{Expr, Name, Select, SelectItem, Statement, Subscript};
 use super::catalog;
 use super::collation::Derivation;
 use super::exec::{self, ColumnInfo, Env};
@@ -20,7 +20,7 @@ use super::foreign;
 use super::format::piece;
 use super::parser::{self, Parsed, PlanKey};
 use super::plan::{self, Context, SelectPlan};
-use super::routine::{self, Conflict, Function, Host, InUse, Names, check_depth, check_stack};
+use super::routine::{self, CallArgs, Conflict, Function, Host, InUse, Names, check_depth, check_stack};
 use super::run::{Cx, LoopState, Query};
 use super::settings::Settings;
 use super::types::{DataType, Value, can_cast, cast};
@@ -36,13 +36,16 @@ pub mod conditions;
 
 /// Treść funkcji po sparsowaniu.
 pub struct Code {
-    /// Zmienne całej funkcji, także z bloków wewnętrznych. Pierwsze są argumenty, za nimi `FOUND`.
+    /// Zmienne całej funkcji, także z bloków wewnętrznych. Pierwsze są parametry (także `OUT`), za nimi `FOUND`.
     pub vars: Vec<Var>,
     pub levels: Vec<Level>,
     pub conflict: Conflict,
     /// Liczba fragmentów SQL ([`Snippet::id`] jest mniejsze).
     pub snippets: usize,
+    /// Liczba parametrów; z nich wejściowe i wyjściowe.
     pub args: usize,
+    pub inputs: Vec<usize>,
+    pub outputs: Vec<usize>,
     /// `RETURNS void`.
     pub void: bool,
     pub has_writes: bool,
@@ -65,8 +68,8 @@ pub enum Kind {
     Column(Name, Name),
     /// `RECORD`: pola ma dopiero po przypisaniu wiersza.
     Record,
-    /// `tabela%ROWTYPE`
-    Row(Name),
+    /// `tabela%ROWTYPE` albo sama nazwa tabeli użyta jako typ (`true`).
+    Row(Name, bool),
     /// Wartość z `CASE x WHEN ...`: typ wynika z wyrażenia.
     Computed,
     /// Niezwiązany kursor `refcursor`.
@@ -77,7 +80,7 @@ pub enum Kind {
 
 impl Kind {
     pub fn is_record(&self) -> bool {
-        matches!(self, Kind::Record | Kind::Row(_))
+        matches!(self, Kind::Record | Kind::Row(..))
     }
 
     pub fn is_cursor(&self) -> bool {
@@ -142,7 +145,19 @@ pub struct ExecuteStmt {
 
 pub struct CallStmt {
     pub name: Name,
-    pub args: Vec<Snippet>,
+    /// Argument i zmienna, którą on jest (gdy parametr jest wyjściowy, trafi do niej wynik).
+    pub args: Vec<(Snippet, Option<Place>)>,
+    /// Nazwy ostatnich argumentów.
+    pub names: Vec<Name>,
+    pub variadic: bool,
+}
+
+/// Wiersz dopisywany przez `RETURN NEXT`.
+pub enum NextRow {
+    /// Parametry `OUT` albo kolumny `TABLE`.
+    Outputs,
+    Value(Snippet),
+    Record(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,9 +290,12 @@ pub enum Stmt {
     /// Wyjście z bloku lub pętli o tym numerze.
     Exit { id: usize, when: Option<Snippet> },
     Continue { id: usize, when: Option<Snippet> },
-    /// `None` tylko w funkcji `RETURNS void`.
+    /// `None`, gdy wyniku nie ma (`void`) albo jest gdzie indziej (parametry `OUT`, wiersze z `RETURN NEXT`).
     Return(Option<Snippet>),
-    /// `RETURN NEW` / `RETURN OLD` / `RETURN rekord` / `RETURN NULL` w funkcji wyzwalacza.
+    ReturnNext(NextRow),
+    ReturnQuery(Snippet),
+    ReturnExecute(Box<(Snippet, Vec<Snippet>)>),
+    /// `RETURN NEW` / `RETURN OLD` / `RETURN rekord` / `RETURN NULL` w funkcji wyzwalacza albo zwracającej wiersz tabeli.
     ReturnRecord(Option<usize>),
     Raise(Box<Raise>),
     Assert(Snippet, Option<Snippet>),
@@ -383,7 +401,19 @@ impl Code {
         calls: Vec<String>,
         body: Block,
     ) -> Code {
-        Code { vars, levels, conflict, snippets, args, void, has_writes, calls, body, layout: RwLock::default() }
+        let (inputs, outputs) = (Vec::new(), Vec::new());
+        Code { vars, levels, conflict, snippets, args, inputs, outputs, void, has_writes, calls, body, layout: RwLock::default() }
+    }
+
+    /// Parametry i `FOUND` na początku wywołania; wyjściowe zaczynają od NULL-a.
+    fn slots(&self, args: Vec<Value>) -> Vec<Slot> {
+        let mut slots: Vec<Slot> = Vec::with_capacity(self.vars.len());
+        slots.resize_with(self.args, || Slot::Value(Value::Null));
+        for (&i, v) in self.inputs.iter().zip(args) {
+            slots[i] = Slot::Value(v);
+        }
+        slots.push(Slot::Value(Value::Boolean(false))); // FOUND
+        slots
     }
 
     /// Wyznacza typy zmiennych; błąd, gdy tabeli z `%TYPE` nie ma.
@@ -395,7 +425,10 @@ impl Code {
                     Kind::Is(t) => SlotType::Is(*t),
                     Kind::Record | Kind::Computed => SlotType::Free,
                     Kind::RefCursor | Kind::Cursor(_) => SlotType::Cursor,
-                    Kind::Row(table) => SlotType::Row(Arc::new(columns_of(session, table)?)),
+                    Kind::Row(table, as_type) => SlotType::Row(Arc::new(columns_of(session, table).map_err(|e| match e.sqlstate() {
+                        "42P01" if *as_type => sql_err_at("42704", format!("type \"{}\" does not exist", table.text), table.pos),
+                        _ => e,
+                    })?)),
                     Kind::Column(table, column) => {
                         let found = columns_of(session, table)?.into_iter().find(|c| c.0 == column.text);
                         let msg = || format!("column \"{}\" of relation \"{}\" does not exist", column.text, table.text);
@@ -613,6 +646,9 @@ enum Flow {
 
 struct Run<'a> {
     returns: Option<DataType>,
+    /// Kolumny wyniku funkcji, która zwraca wiersze, i wiersze zebrane przez `RETURN NEXT` i `RETURN QUERY`.
+    outs: Option<Arc<Shape>>,
+    emitted: Vec<Vec<Value>>,
     code: &'a Code,
     host: &'a Host<'a>,
     layout: Arc<Layout>,
@@ -641,24 +677,50 @@ struct Run<'a> {
 /// Wykonuje funkcję; `base` jak w [`Host::base`].
 #[allow(clippy::too_many_arguments)]
 pub fn call(host: &Host, source: &mut dyn PageRead, settings: &Settings, f: &Function, code: &Code, args: Vec<Value>, now: i64, base: usize) -> Result<Value> {
-    let mut slots: Vec<Slot> = args.into_iter().map(Slot::Value).collect();
-    slots.push(Slot::Value(Value::Boolean(false))); // FOUND
-    let mut run = Run::new(host, source, settings, code, slots, now, base)?;
+    let mut run = Run::new(host, source, settings, code, code.slots(args), now, base)?;
     run.returns = (!code.void).then_some(f.returns);
-    match run.block(&code.body)? {
+    let flow = run.block(&code.body)?;
+    if let Some(&out) = code.outputs.first() {
+        return Ok(run.get(&Ref(out, None)));
+    }
+    match flow {
         Flow::Return(v) => Ok(v),
         _ if code.void => Ok(Value::Text(String::new())),
         _ => Err(sql_err("2F005", "control reached end of function without RETURN")),
     }
 }
 
+/// Jak [`call`] dla funkcji, która zwraca wiersze.
+#[allow(clippy::too_many_arguments)]
+pub fn call_rows(
+    host: &Host,
+    source: &mut dyn PageRead,
+    settings: &Settings,
+    f: &Function,
+    code: &Code,
+    args: Vec<Value>,
+    now: i64,
+    base: usize,
+) -> Result<Vec<Vec<Value>>> {
+    let mut run = Run::new(host, source, settings, code, code.slots(args), now, base)?;
+    run.returns = Some(f.returns);
+    run.outs = Some(f.outs.clone());
+    let flow = run.block(&code.body)?;
+    match flow {
+        _ if f.set => Ok(run.emitted),
+        _ if !code.outputs.is_empty() => Ok(vec![run.outputs()]),
+        Flow::ReturnRow(row) => Ok(row.into_iter().collect()),
+        _ => Err(sql_err("2F005", "control reached end of function without RETURN")),
+    }
+}
+
 /// Wykonuje procedurę (`CALL`) albo blok `DO` (bez argumentów); tylko w nich wolno `COMMIT` i `ROLLBACK`.
-pub fn call_procedure(host: &Host, source: &mut dyn PageRead, settings: &Settings, code: &Code, args: Vec<Value>, now: i64, base: usize) -> Result<()> {
-    let mut slots: Vec<Slot> = args.into_iter().map(Slot::Value).collect();
-    slots.push(Slot::Value(Value::Boolean(false))); // FOUND
-    let mut run = Run::new(host, source, settings, code, slots, now, base)?;
+/// Zwraca wartości parametrów `OUT`.
+pub fn call_procedure(host: &Host, source: &mut dyn PageRead, settings: &Settings, code: &Code, args: Vec<Value>, now: i64, base: usize) -> Result<Vec<Value>> {
+    let mut run = Run::new(host, source, settings, code, code.slots(args), now, base)?;
     run.tx_control = host.tx_control;
-    run.block(&code.body).map(drop)
+    run.block(&code.body)?;
+    Ok(run.outputs())
 }
 
 fn default_slot(ty: &SlotType) -> Slot {
@@ -755,6 +817,8 @@ impl<'a> Run<'a> {
         let private = host.private || source.has_private_schema();
         Ok(Run {
             returns: None,
+            outs: None,
+            emitted: Vec::new(),
             code,
             host,
             layout,
@@ -1216,9 +1280,7 @@ impl Run<'_> {
 
     fn return_record(&mut self, var: Option<usize>) -> Result<Flow> {
         let Some(var) = var else { return Ok(Flow::ReturnRow(None)) };
-        let Some(target) = self.target_shape else {
-            return Err(sql_err("42804", "RETURN record is only supported in trigger functions"));
-        };
+        let Some(target) = self.target_shape else { return self.row_of(var, "returned record type does not match expected record type").map(Flow::ReturnRow) };
         match &self.slots[var] {
             Slot::Row(None, _) => Ok(Flow::ReturnRow(None)),
             Slot::Row(Some(shape), values) => {
@@ -1233,6 +1295,57 @@ impl Run<'_> {
             }
             _ => Err(sql_err("42804", "RETURN in a trigger function must return a record variable or NULL")),
         }
+    }
+
+    /// Wartości parametrów `OUT`.
+    fn outputs(&self) -> Vec<Value> {
+        self.code.outputs.iter().map(|&i| self.get(&Ref(i, None))).collect()
+    }
+
+    /// Zawartość rekordu jako wiersz wyniku funkcji; `message` = początek komunikatu, gdy nie pasuje.
+    fn row_of(&self, var: usize, message: &str) -> Result<Option<Vec<Value>>> {
+        let Slot::Row(shape, values) = &self.slots[var] else { return Err(sql_err("42804", message)) };
+        let Some(shape) = shape else { return Ok(None) };
+        self.to_result(shape, std::iter::once(values.clone()), message).map(|mut r| r.pop())
+    }
+
+    /// Wiersze w typach wyniku funkcji. Jak w PostgreSQL typy muszą być te same, nie tylko podobne.
+    fn to_result(&self, shape: &Shape, rows: impl IntoIterator<Item = Vec<Value>>, message: &str) -> Result<Vec<Vec<Value>>> {
+        let outs = self.outs.as_deref().ok_or_else(|| sql_err("XX000", "this function does not return rows"))?;
+        let detail = if shape.len() != outs.len() {
+            format!("Number of returned columns ({}) does not match expected column count ({}).", shape.len(), outs.len())
+        } else if let Some(i) = (0..outs.len()).find(|&i| shape[i].1.general() != outs[i].1.general()) {
+            format!("Returned type {} does not match expected type {} in column {}.", shape[i].1.base_name(), outs[i].1.base_name(), i + 1)
+        } else {
+            let row = |r: Vec<Value>| r.into_iter().zip(outs).map(|(v, c)| convert(v, c.1)).collect();
+            return rows.into_iter().map(row).collect();
+        };
+        Err(sql_err("42804", message).with_detail(detail))
+    }
+
+    #[inline(never)]
+    fn return_next(&mut self, next: &NextRow) -> Result<()> {
+        let row = match next {
+            NextRow::Outputs => self.outputs(),
+            NextRow::Record(var) => {
+                let columns = self.outs.as_ref().map_or(0, |o| o.len());
+                self.row_of(*var, "wrong record type supplied in RETURN NEXT")?.unwrap_or_else(|| vec![Value::Null; columns])
+            }
+            NextRow::Value(s) => {
+                let to = self.returns.unwrap_or(DataType::Text);
+                vec![convert(self.eval(s, Some(to))?.0, to)?]
+            }
+        };
+        self.emitted.push(row);
+        Ok(())
+    }
+
+    fn return_rows(&mut self, (shape, rows): DmlRows) -> Result<()> {
+        let rows = self.to_result(&shape, rows, "structure of query does not match function result type")?;
+        self.row_count = rows.len() as u64;
+        self.set_found(!rows.is_empty());
+        self.emitted.extend(rows);
+        Ok(())
     }
 
     /// Rzadsze instrukcje, osobno, żeby nie powiększały ramki stosu [`Run::list`].
@@ -1261,6 +1374,15 @@ impl Run<'_> {
                 }
                 _ => self.declare(*to, None)?,
             },
+            Stmt::ReturnNext(next) => self.return_next(next)?,
+            Stmt::ReturnQuery(s) => {
+                let rows = self.materialize_snippet(s)?;
+                self.return_rows(rows)?;
+            }
+            Stmt::ReturnExecute(e) => {
+                let rows = self.run_dynamic(&e.0, &e.1)?.1.ok_or_else(|| sql_err("42601", "query does not return rows"))?;
+                self.return_rows(rows)?;
+            }
             Stmt::Raise(r) => self.raise(r)?,
             Stmt::Assert(condition, message) => self.assert(condition, message.as_ref())?,
             Stmt::Perform(s) => {
@@ -1941,19 +2063,41 @@ impl Run<'_> {
         if self.host.read_only_fn {
             return Err(sql_err("0A000", "CALL is not allowed in a non-volatile function"));
         }
-        let (mut values, mut types) = (Vec::with_capacity(c.args.len()), Vec::with_capacity(c.args.len()));
-        for a in &c.args {
+        let mut args = Vec::with_capacity(c.args.len());
+        for (a, _) in &c.args {
             let (v, ty) = self.eval(a, None)?;
             let ty = if matches!(a.expression(), Some(Expr::String(_) | Expr::Null)) { Ty::Unknown } else { Ty::Is(ty) };
-            types.push((Bound::Const(v.clone()), ty, Derivation::for_ty(ty)));
-            values.push(v);
+            args.push((Bound::Const(v), ty, Derivation::for_ty(ty)));
         }
+        let call = CallArgs { args, names: c.names.iter().collect(), variadic: c.variadic };
         let list = self.host.shared.objects.functions(&mut *self.cx.source.borrow_mut(), self.private, &c.name.text)?;
-        let f = routine::choose_procedure(&c.name.text, &list, &types)?;
-        let values = values.into_iter().zip(f.types()).map(|(v, to)| convert(v, to)).collect::<Result<_>>()?;
+        let chosen = routine::choose_procedure(&c.name.text, &list, &call)?;
+        // które zmienne dostaną wyniki
+        let mut targets = Vec::new();
+        for (&param, (_, place)) in chosen.places.iter().zip(&c.args) {
+            let p = &chosen.func.params[param];
+            if p.mode.is_output() {
+                let msg = || format!("procedure parameter \"{}\" is an output parameter but corresponding argument is not writable", p.name);
+                targets.push((param, place.clone().ok_or_else(|| sql_err("42601", msg()))?));
+            }
+        }
+        let (f, bound) = {
+            let mut source = self.cx.source.borrow_mut();
+            let session = Session::new(&mut *source, &self.host.shared.objects, self.private, false);
+            let now = OnceCell::from(*self.now.get_or_init(super::now));
+            chosen.bind(&Binder::plain(&[], &now, Some(&session)), call.args)?
+        };
+        self.cx.start(Vec::new());
+        let values = bound.iter().map(|e| Ok(expr::eval(e, &[], Some(&self.cx))?.into_owned())).collect::<Result<_>>()?;
         let host = self.procedure_host();
-        host.call_procedure(&mut *self.cx.source.borrow_mut(), &self.cx.settings, &f, values)?;
+        let out = host.call_procedure(&mut *self.cx.source.borrow_mut(), &self.cx.settings, &f, values)?;
         self.schema_may_change();
+        let outputs = (0..f.params.len()).filter(|&i| f.params[i].mode.is_output());
+        for (param, value) in outputs.zip(out) {
+            if let Some((_, place)) = targets.iter().find(|t| t.0 == param) {
+                self.set(place, value)?;
+            }
+        }
         Ok(())
     }
 
@@ -1969,7 +2113,7 @@ impl Run<'_> {
             return Err(sql_err("0A000", "DO is not allowed in a non-volatile function"));
         }
         check_depth()?;
-        let code = parser::plpgsql::parse(body, &routine::inline_block(), ReturnType::Procedure)?;
+        let code = parser::plpgsql::parse(body, &routine::inline_block())?;
         let host = self.procedure_host();
         host.call_do(&mut *self.cx.source.borrow_mut(), &self.cx.settings, &code)?;
         self.schema_may_change();

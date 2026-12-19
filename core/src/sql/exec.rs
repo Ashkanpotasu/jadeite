@@ -713,7 +713,7 @@ pub(super) fn execute_in_fn(w: &mut WriteView, env: Env, p: &Parsed) -> Result<O
             data_change(w, env, &p.stmt, &mut None)
         }
         Statement::With { list, body } => with_changes(w, env, list, Some(body)),
-        Statement::Call { name, args } => exec_call(w, env, name, args),
+        Statement::Call { name, args, variadic } => exec_call(w, env, name, args, *variadic),
         Statement::Do { language, body } => exec_do(w, env, *language, body),
         Statement::Select(s) => {
             if s.with.iter().any(|c| c.dml.is_some()) {
@@ -760,7 +760,7 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::CreateTable(c) => ddl::create_table(w, env, c)?,
         Statement::DropTable { names, if_exists, cascade } => {
             names.iter().try_for_each(|n| env.check_unused(w, &n.text, "DROP TABLE").and_then(|()| rowlock::table(&n.text)))?;
-            ddl::drop_tables(w, names, *if_exists, *cascade)?;
+            ddl::drop_tables(w, env, names, *if_exists, *cascade)?;
         }
         Statement::AlterTable { name, if_exists, actions } => {
             env.check_unused(w, &name.text, "ALTER TABLE")?;
@@ -809,7 +809,7 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::CreateFunction(c) => routine::create(w, env, c)?,
         Statement::DropFunction { list, if_exists, cascade, kind } => routine::drop_functions(w, env, list, *if_exists, *cascade, *kind)?,
         Statement::Do { language, body } => return exec_do(w, env, *language, body),
-        Statement::Call { name, args } => return exec_call(w, env, name, args),
+        Statement::Call { name, args, variadic } => return exec_call(w, env, name, args, *variadic),
         Statement::CreateTrigger(c) => trigger::create_trigger(w, env, c)?,
         Statement::DropTrigger { name, table, if_exists, .. } => trigger::drop_trigger(w, env, name, table, *if_exists)?,
         Statement::AlterTriggerRename { name, table, new_name } => trigger::alter_trigger_rename(w, env, name, table, new_name)?,
@@ -871,25 +871,11 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
     Ok(Outcome { count: 0, rows: None, derivs: Vec::new() })
 }
 
-fn exec_call(w: &mut WriteView, env: Env, name: &Name, args: &[Expr]) -> Result<Outcome> {
+fn exec_call(w: &mut WriteView, env: Env, name: &Name, args: &[Expr], variadic: bool) -> Result<Outcome> {
     let (proc_fn, evaled_args, used) = {
         let session = Session::new(w, &env.shared.objects, env.private, true);
-        let b = env.binder(&session);
-        let list = session.functions(&name.text)?;
-        let mut bound = Vec::with_capacity(args.len());
-        for a in args {
-            bound.push(b.bind(a)?);
-        }
-        let proc_fn = routine::choose_procedure(&name.text, &list, &bound)?;
-        let coerced: Vec<Bound> = bound
-            .into_iter()
-            .zip(proc_fn.vars.list.iter().map(|v| v.1))
-            .map(|(a, to)| {
-                let (e, ty, _) = super::expr::coerce(a, to)?;
-                Ok(if ty == Ty::Is(to) { e } else { Bound::Cast { expr: Box::new(e), to, explicit: false } })
-            })
-            .collect::<Result<_>>()?;
-        (proc_fn, coerced, session.into_used())
+        let (f, args) = routine::bind_procedure(&env.binder(&session), name, args, variadic)?;
+        (f, args, session.into_used())
     };
     let values = if evaled_args.is_empty() {
         Vec::new()
@@ -901,18 +887,20 @@ fn exec_call(w: &mut WriteView, env: Env, name: &Name, args: &[Expr]) -> Result<
     let local_deferred = (env.deferred.is_none()).then(|| Mutex::new(Deferred::default()));
     let deferred = env.deferred.or(local_deferred.as_ref());
     let host = Host { deferred, tx_control: env.tx_control, ..env.host(env.now.get().copied()) };
-    host.call_procedure(w, env.settings, &proc_fn, values)?;
+    let out = host.call_procedure(w, env.settings, &proc_fn, values)?;
     if let Some(d) = &local_deferred {
         foreign::check_deferred(w, env, d, true)?;
     }
-    Ok(Outcome { count: 0, rows: None, derivs: Vec::new() })
+    let columns: Arc<[ColumnInfo]> = proc_fn.outs.iter().map(|o| ColumnInfo { name: o.0.clone(), data_type: o.1 }).collect();
+    let rows = (!columns.is_empty()).then(|| Rows::ready(columns, vec![out]));
+    Ok(Outcome { count: 0, rows, derivs: Vec::new() })
 }
 
 fn exec_do(w: &mut WriteView, env: Env, language: Language, body: &str) -> Result<Outcome> {
     if language != Language::PlPgSql {
         return Err(sql_err("0A000", "DO LANGUAGE sql is not supported yet"));
     }
-    let code = super::parser::plpgsql::parse(body, &routine::inline_block(), ReturnType::Procedure)?;
+    let code = super::parser::plpgsql::parse(body, &routine::inline_block())?;
     let local_deferred = (env.deferred.is_none()).then(|| Mutex::new(Deferred::default()));
     let deferred = env.deferred.or(local_deferred.as_ref());
     let host = Host { deferred, tx_control: env.tx_control, ..env.host(env.now.get().copied()) };

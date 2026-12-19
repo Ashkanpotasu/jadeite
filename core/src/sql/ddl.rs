@@ -362,7 +362,7 @@ fn add_foreign_key(w: &mut WriteView, t: &mut Table, name: Option<&Name>, reserv
 /// Podpowiedź PostgreSQL przy 2BP01 („cannot drop ... because other objects depend on it”).
 pub(super) const CASCADE_HINT: &str = "Use DROP ... CASCADE to drop the dependent objects too.";
 
-pub fn drop_tables(w: &mut WriteView, names: &[Name], if_exists: bool, cascade: bool) -> Result<()> {
+pub fn drop_tables(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool, cascade: bool) -> Result<()> {
     for n in names {
         let Some(t) = catalog::load(&mut *w, &n.text)? else {
             if catalog::load_view(&mut *w, &n.text)?.is_some() {
@@ -377,7 +377,7 @@ pub fn drop_tables(w: &mut WriteView, names: &[Name], if_exists: bool, cascade: 
             return Err(view::not_a(n, "table").with_hint("Use DROP MATERIALIZED VIEW to remove a materialized view."));
         }
         let going: Vec<String> = names.iter().map(|n| n.text.clone()).collect();
-        view::before_drop(w, &t.name, None, cascade, &going)?;
+        view::before_drop(w, env, &t.name, None, cascade, &going)?;
         for mut other in catalog::load_all(w)? {
             // tabele usuwane tą samą instrukcją nie przeszkadzają
             let goes = names.iter().any(|n| n.text == other.name);
@@ -534,7 +534,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 return Ok(());
             }
             let c = column(t, name)?;
-            view::before_drop(w, &t.name, Some(&name.text), *cascade, &[])?;
+            view::before_drop(w, env, &t.name, Some(&name.text), *cascade, &[])?;
             drop_column(w, env, t, c, *cascade)?;
         }
         Alter::DropConstraint { name, if_exists, cascade } => {
@@ -1729,7 +1729,7 @@ pub fn drop_collation(w: &mut WriteView, env: Env, names: &[Name], if_exists: bo
             for c in (0..t.columns.len()).rev() {
                 if t.columns[c].collation_name.as_deref() == Some(target) {
                     let col_name = t.columns[c].name.clone();
-                    view::before_drop(w, &t.name, Some(&col_name), true, &[])?;
+                    view::before_drop(w, env, &t.name, Some(&col_name), true, &[])?;
                     drop_column(w, env, &mut t, c, true)?;
                     changed = true;
                 } else if t.columns[c].default.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target)) {
@@ -1782,6 +1782,7 @@ fn expr_uses_collation(e: &Expr, name: &str) -> bool {
         | Expr::IsNull { expr: x, .. }
         | Expr::IsBool { expr: x, .. }
         | Expr::IsUnknown { expr: x, .. }
+        | Expr::Named(_, x)
         | Expr::Cast { expr: x, .. } => expr_uses_collation(x, name),
         Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } | Expr::SimilarTo { expr: left, pattern: right, .. } => {
             expr_uses_collation(left, name) || expr_uses_collation(right, name)

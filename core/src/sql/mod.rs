@@ -151,6 +151,8 @@ pub struct StatementInfo {
     pub constraints: bool,
     /// `BACKUP TO`: kopia całej bazy ([`Db::backup_to`](crate::Db::backup_to)), tylko poza transakcją; nie potrzebuje pisarza.
     pub backup: bool,
+    /// `CALL`: zwraca jeden wiersz, gdy procedura ma parametry `OUT` (wiadomo to dopiero po wykonaniu).
+    pub call: bool,
     /// `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT` – tylko w transakcji ([`Transaction::savepoint`](crate::Transaction::savepoint)).
     pub savepoint: Option<SavepointCommand>,
 }
@@ -322,6 +324,11 @@ impl Prepared {
         matches!(self.0.stmt, ast::Statement::Call { .. } | ast::Statement::Do { .. })
     }
 
+    /// `CALL`: czy da wiersz, wiadomo dopiero po wykonaniu.
+    pub fn is_call(&self) -> bool {
+        matches!(self.0.stmt, ast::Statement::Call { .. })
+    }
+
     /// `BACKUP TO` – wykonuje je `Db` na snapshocie, nie executor.
     pub fn is_backup(&self) -> bool {
         matches!(self.0.stmt, ast::Statement::Backup(_))
@@ -387,7 +394,7 @@ impl Shared {
         let session = p.is_session_command();
         let savepoint = p.savepoint().cloned();
         let constraints = matches!(p.0.stmt, ast::Statement::SetConstraints { .. });
-        Ok(StatementInfo { params: p.0.params, returns_rows: p.returns_rows(), writes: p.writes(), lock: p.lock(), session, constraints, backup: p.is_backup(), savepoint })
+        Ok(StatementInfo { params: p.0.params, returns_rows: p.returns_rows(), writes: p.writes(), lock: p.lock(), session, constraints, backup: p.is_backup(), call: p.is_call(), savepoint })
     }
 
     pub fn prepare(&self, sql: &str, params: &[Value]) -> Result<Prepared> {

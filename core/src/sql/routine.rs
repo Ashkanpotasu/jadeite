@@ -9,11 +9,11 @@
 use std::cell::{Cell, OnceCell};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::ast::{CreateFunction, FunctionRef, Language, Name, ReturnType, RoutineKind, Select, Statement, Volatility};
+use super::ast::{ArgMode, CreateFunction, Expr, FunctionRef, Language, Name, ReturnType, RoutineKind, Select, SelectItem, Statement, Volatility};
 use super::catalog;
 use super::ddl::CASCADE_HINT;
 use super::exec::{self, Env, set_detail};
-use super::expr::{self, Bound, RunSubquery, Session, Ty, Typed, coerce, typed};
+use super::expr::{self, Binder, Bound, RunSubquery, Session, Ty, Typed, coerce, typed};
 use super::foreign::Deferred;
 use super::parser::{self, Parsed, PlanKey, SharedPlan};
 use super::plan::{self, Context};
@@ -111,11 +111,52 @@ pub fn check_depth() -> Result<()> {
     if floor != 0 && stack_address() < floor { Err(too_deep()) } else { Ok(()) }
 }
 
+/// Parametr funkcji, także wyjściowy.
+pub struct Param {
+    pub name: String,
+    pub ty: DataType,
+    pub mode: ArgMode,
+    /// Wartość domyślna (zapytanie `SELECT wartość`) i jej tekst.
+    pub default: Option<(Box<Parsed>, String)>,
+}
+
+impl Param {
+    pub fn new(name: String, ty: DataType, mode: ArgMode, default: Option<String>) -> Result<Param> {
+        let parse = |text: String| parser::parse(&format!("SELECT {text}")).map(|p| (Box::new(p), text));
+        Ok(Param { name, ty, mode, default: default.map(parse).transpose()? })
+    }
+}
+
+/// Definicja funkcji bez treści.
+pub struct Header {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub returns: ReturnType,
+    /// Wynik ma dowolną liczbę wierszy (`SETOF`, `TABLE`).
+    pub set: bool,
+    /// Tabela albo widok, którego wiersz zwraca funkcja (`RETURNS [SETOF] tabela`).
+    pub row_of: Option<String>,
+}
+
+impl Header {
+    /// Czy wynik jest w parametrach `OUT` albo kolumnach `TABLE`, a nie w `RETURN wartość`?
+    pub fn has_outputs(&self) -> bool {
+        self.params.iter().any(|p| p.mode.is_output())
+    }
+}
+
 /// Funkcja zapisana w katalogu. Nazwa i typy argumentów razem są niepowtarzalne (jak w PostgreSQL).
 pub struct Function {
+    /// Parametry wejściowe.
     pub vars: Vars,
+    /// Wszystkie parametry, w kolejności z definicji.
+    pub params: Vec<Param>,
     pub return_type: ReturnType,
     pub returns: DataType,
+    pub set: bool,
+    pub row_of: Option<String>,
+    /// Kolumny wyniku (jedna, gdy wynikiem jest wartość). Przy `row_of` uzupełnia je katalog: zależą od tabeli.
+    pub outs: Arc<plpgsql::Shape>,
     pub volatility: Volatility,
     /// `STRICT`: gdy któryś argument jest NULL-em, wynik to NULL bez wywołania.
     pub strict: bool,
@@ -214,24 +255,56 @@ impl std::fmt::Debug for Function {
 
 impl Function {
     /// Parsuje treść.
-    pub fn new(vars: Vars, return_type: ReturnType, volatility: Volatility, strict: bool, language: Language, body: String) -> Result<Function> {
+    pub fn new(head: Header, volatility: Volatility, strict: bool, language: Language, body: String) -> Result<Function> {
+        let return_type = head.returns;
         if return_type == ReturnType::Trigger && language == Language::Sql {
             return Err(sql_err("42P13", "SQL functions cannot return type trigger"));
         }
         let _guard = Guard::new();
-        let (code, direct_writes, calls) = match language {
-            Language::Sql => parse_sql_body(&body, return_type, volatility, vars.list.len())?,
+        let (code, direct_writes, mut calls) = match language {
+            Language::Sql => parse_sql_body(&body, &head, volatility)?,
             Language::PlPgSql => {
-                let c = parser::plpgsql::parse(&body, &vars, return_type)?;
+                let c = parser::plpgsql::parse(&body, &head)?;
                 let (dw, calls) = (c.has_writes, c.calls.clone());
                 (Code::PlPgSql(Box::new(c)), dw, calls)
             }
         };
         let returns = match return_type {
             ReturnType::Value(t) => t,
-            ReturnType::Void | ReturnType::Trigger | ReturnType::Procedure => DataType::Text,
+            _ => DataType::Text,
         };
-        Ok(Function { vars, return_type, returns, volatility, strict, language, body, direct_writes, calls, code })
+        let Header { name, params, set, row_of, .. } = head;
+        for (p, _) in params.iter().filter_map(|p| p.default.as_ref()) {
+            parser::collect_calls(&p.stmt, &mut calls, &mut Vec::new());
+        }
+        let outputs = params.iter().filter(|p| p.mode.is_output());
+        let outs = match return_type {
+            ReturnType::Value(t) => vec![(outputs.map(|p| &p.name).find(|n| !n.is_empty()).unwrap_or(&name).clone(), t)],
+            ReturnType::Record | ReturnType::Procedure => {
+                let name = |(i, p): (usize, &Param)| if p.name.is_empty() { format!("column{}", i + 1) } else { p.name.clone() };
+                outputs.enumerate().map(|(i, p)| (name((i, p)), p.ty)).collect()
+            }
+            ReturnType::Void | ReturnType::Trigger => Vec::new(),
+        };
+        let inputs = params.iter().filter(|p| p.mode.is_input()).map(|p| (p.name.clone(), p.ty)).collect();
+        let vars = Vars { owner: name, list: inputs };
+        let outs = Arc::new(outs);
+        Ok(Function { vars, params, return_type, returns, set, row_of, outs, volatility, strict, language, body, direct_writes, calls, code })
+    }
+
+    /// Czy wynik to wiersze (kilka kolumn albo wiele wierszy), a nie jedna wartość?
+    pub fn returns_rows(&self) -> bool {
+        self.set || self.return_type == ReturnType::Record
+    }
+
+    /// Nazwa jedynej kolumny wyniku nadana przez parametr `OUT` albo `TABLE`.
+    pub fn out_name(&self) -> Option<&str> {
+        self.params.iter().find(|p| p.mode.is_output() && !p.name.is_empty()).map(|p| p.name.as_str())
+    }
+
+    /// Typ wyniku do komunikatów.
+    fn declared(&self) -> String {
+        declared(self.return_type, self.row_of.as_deref()).into()
     }
 
     pub fn is_void(&self) -> bool {
@@ -292,16 +365,22 @@ fn returns_rows(stmt: &Statement) -> bool {
     }
 }
 
-fn parse_sql_body(body: &str, returns: ReturnType, volatility: Volatility, args: usize) -> Result<(Code, bool, Vec<String>)> {
+fn declared(returns: ReturnType, row_of: Option<&str>) -> &str {
+    match returns {
+        ReturnType::Value(t) => t.base_name(),
+        ReturnType::Void => "void",
+        ReturnType::Trigger => "trigger",
+        ReturnType::Procedure => "record",
+        ReturnType::Record => row_of.unwrap_or("record"),
+    }
+}
+
+fn parse_sql_body(body: &str, head: &Header, volatility: Volatility) -> Result<(Code, bool, Vec<String>)> {
+    let args = head.params.iter().filter(|p| p.mode.is_input()).count();
     let mut stmts = parser::parse_many(body)?;
-    let is_proc = returns == ReturnType::Procedure;
-    if stmts.is_empty() && !is_proc {
-        let shown = match returns {
-            ReturnType::Value(t) => t.base_name(),
-            ReturnType::Void => "void",
-            ReturnType::Trigger => "trigger",
-            ReturnType::Procedure => "procedure",
-        };
+    let is_proc = head.returns == ReturnType::Procedure;
+    if stmts.is_empty() && (!is_proc || head.has_outputs()) {
+        let shown = declared(head.returns, head.row_of.as_deref());
         let mut e = sql_err("42P13", format!("return type mismatch in function declared to return {shown}"));
         set_detail(&mut e, "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.".into());
         return Err(e);
@@ -377,7 +456,7 @@ const DIRECT: &[&str] = &[
     "char_length", "character_length", "abs", "round", "nextval", "setval", "mod", "width_bucket", "bit_length", "octet_length",
 ];
 
-fn is_builtin(name: &str) -> bool {
+pub fn is_builtin(name: &str) -> bool {
     expr::is_aggregate(name)
         || super::window::is_window_function(name)
         || super::srf::is_srf(name)
@@ -428,51 +507,154 @@ fn is_preferred(t: DataType) -> bool {
     matches!(t, DataType::Text | DataType::Double | DataType::Boolean | DataType::Timestamptz(_) | DataType::Interval(..) | DataType::VarBit(_))
 }
 
+/// Wybrany wariant i miejsca argumentów wywołania.
+pub struct Chosen {
+    pub func: Arc<Function>,
+    /// Numer parametru ([`Function::params`]) dla każdego argumentu. W `VARIADIC` z wypisanymi elementami powtarza się ostatni.
+    pub places: Vec<usize>,
+    /// Elementy `VARIADIC` trzeba złożyć w tablicę.
+    spread: bool,
+    /// Typ, którego oczekuje każdy argument.
+    types: Vec<DataType>,
+    /// Brakujące argumenty mają wartości domyślne.
+    defaults: bool,
+    /// Jest drugi wariant, którego nie da się odróżnić od tego.
+    twin: bool,
+}
+
+/// Argumenty wywołania: związane, z nazwami ostatnich z nich.
+pub struct CallArgs<'a> {
+    pub args: Vec<Typed>,
+    pub names: Vec<&'a Name>,
+    /// Ostatni argument to `VARIADIC tablica`.
+    pub variadic: bool,
+}
+
+impl CallArgs<'_> {
+    /// Jak w komunikatach PostgreSQL: `f(integer, b => text)`.
+    pub fn shown(&self) -> String {
+        let positional = self.args.len() - self.names.len();
+        let one = |(i, a): (usize, &Typed)| match i.checked_sub(positional) {
+            Some(n) => format!("{} => {}", self.names[n].text, a.1.name()),
+            None => a.1.name().to_string(),
+        };
+        self.args.iter().enumerate().map(one).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// Rozdziela wyrażenia z wywołania na wartości i nazwy ([`Expr::Named`]).
+pub fn split_names(args: &[Expr]) -> (Vec<&Expr>, Vec<&Name>) {
+    let mut names = Vec::new();
+    let values = args
+        .iter()
+        .map(|a| match a {
+            Expr::Named(n, e) => {
+                names.push(n);
+                &**e
+            }
+            e => e,
+        })
+        .collect();
+    (values, names)
+}
+
+/// Czy funkcję da się wywołać z tymi argumentami, pomijając ich typy?
+fn arrange(func: &Arc<Function>, call: &CallArgs) -> Option<Chosen> {
+    // procedura dostaje w `CALL` także miejsca na parametry `OUT`
+    let accepts: Vec<usize> = (0..func.params.len()).filter(|&i| func.params[i].mode.is_input() || func.is_procedure()).collect();
+    let (given, positional) = (call.args.len(), call.args.len() - call.names.len());
+    let last = accepts.last().copied().filter(|&i| func.params[i].mode == ArgMode::Variadic);
+    let mut spread = false;
+    let places: Vec<usize> = match last {
+        None if call.variadic => return None,
+        Some(_) if !call.variadic && !call.names.is_empty() => return None,
+        Some(last) if !call.variadic && given >= accepts.len() => {
+            spread = true;
+            (0..given).map(|i| accepts.get(i).copied().unwrap_or(last)).collect()
+        }
+        _ => {
+            if positional > accepts.len() {
+                return None;
+            }
+            let mut places = accepts[..positional].to_vec();
+            for n in &call.names {
+                let p = accepts[positional..].iter().copied().find(|&i| func.params[i].name == n.text)?;
+                places.push(p);
+            }
+            if call.variadic && places.last() != last.as_ref() {
+                return None;
+            }
+            places
+        }
+    };
+    let missing = |i: &&usize| !places.contains(i);
+    if accepts.iter().filter(missing).any(|&i| func.params[i].default.is_none()) {
+        return None;
+    }
+    let types = places
+        .iter()
+        .map(|&i| {
+            let ty = func.params[i].ty;
+            if spread && Some(i) == last { ty.element().unwrap_or(ty) } else { ty }
+        })
+        .collect();
+    let defaults = accepts.iter().any(|i| !places.contains(i));
+    Some(Chosen { func: func.clone(), places, spread, types, defaults, twin: false })
+}
+
 /// Wariant pasujący do argumentów, wybierany jak w PostgreSQL: zgodne typy, potem najwięcej dokładnych trafień, potem typy
 /// preferowane; literał bez typu pasuje do wszystkiego, a przy remisie woli tekst.
-pub fn choose(name: &str, list: &[Arc<Function>], args: &[Typed]) -> Result<Arc<Function>> {
-    let funcs: Vec<Arc<Function>> = list.iter().filter(|f| !f.is_procedure()).cloned().collect();
-    match choose_matching("function", name, &funcs, args) {
-        Ok(f) => Ok(f),
-        Err(e) if e.sqlstate() == "42883" => {
-            let procs: Vec<Arc<Function>> = list.iter().filter(|f| f.is_procedure()).cloned().collect();
-            if let Ok(p) = choose_matching("procedure", name, &procs, args) {
-                return Err(sql_err("42809", format!("{} is a procedure", p.signature())).with_hint("To call a procedure, use CALL."));
-            }
-            Err(e)
-        }
-        Err(e) => Err(e),
-    }
+pub fn choose(name: &str, list: &[Arc<Function>], call: &CallArgs) -> Result<Chosen> {
+    choose_matching(false, name, list, call)?.map_or_else(
+        |e| match choose_matching(true, name, list, call) {
+            Ok(Ok(p)) => Err(is_procedure(&p.func)),
+            _ => Err(e),
+        },
+        Ok,
+    )
 }
 
-pub fn choose_procedure(name: &str, list: &[Arc<Function>], args: &[Typed]) -> Result<Arc<Function>> {
-    let procs: Vec<Arc<Function>> = list.iter().filter(|f| f.is_procedure()).cloned().collect();
-    match choose_matching("procedure", name, &procs, args) {
-        Ok(p) => Ok(p),
-        Err(e) if e.sqlstate() == "42883" => {
-            let funcs: Vec<Arc<Function>> = list.iter().filter(|f| !f.is_procedure()).cloned().collect();
-            if let Ok(f) = choose_matching("function", name, &funcs, args) {
-                return Err(sql_err("42809", format!("{} is not a procedure", f.signature())).with_hint("To call a function, use SELECT."));
-            }
-            Err(e)
-        }
-        Err(e) => Err(e),
-    }
+pub fn choose_procedure(name: &str, list: &[Arc<Function>], call: &CallArgs) -> Result<Chosen> {
+    choose_matching(true, name, list, call)?.map_or_else(
+        |e| match choose_matching(false, name, list, call) {
+            Ok(Ok(f)) => Err(sql_err("42809", format!("{} is not a procedure", f.func.signature())).with_hint("To call a function, use SELECT.")),
+            _ => Err(e),
+        },
+        Ok,
+    )
 }
 
-fn choose_matching(kind: &str, name: &str, list: &[Arc<Function>], args: &[Typed]) -> Result<Arc<Function>> {
-    let fits = |f: &&Arc<Function>| {
-        f.vars.list.len() == args.len()
-            && f.types().zip(args).all(|(to, a)| match a.1 {
-                Ty::Unknown => true,
-                Ty::Is(from) => implicit(from, to),
-            })
-    };
-    let mut left: Vec<&Arc<Function>> = list.iter().filter(fits).collect();
+fn is_procedure(f: &Function) -> Error {
+    sql_err("42809", format!("{} is a procedure", f.signature())).with_hint("To call a procedure, use CALL.")
+}
+
+/// Wewnętrzny `Err` = żaden wariant nie pasuje; zewnętrzny = pasuje kilka.
+fn choose_matching(procedures: bool, name: &str, list: &[Arc<Function>], call: &CallArgs) -> Result<std::result::Result<Chosen, Error>> {
+    let args = &call.args;
+    let mut left: Vec<Chosen> = Vec::new();
+    for f in list.iter().filter(|f| f.is_procedure() == procedures) {
+        let Some(c) = arrange(f, call) else { continue };
+        let fits = |(to, a): (&DataType, &Typed)| match a.1 {
+            Ty::Unknown => true,
+            Ty::Is(from) => implicit(from, *to),
+        };
+        if !c.types.iter().zip(args).all(fits) {
+            continue;
+        }
+        // dwa warianty o tych samych typach: wygrywa ten bez `VARIADIC`, a potem ten bez wartości domyślnych
+        match left.iter().position(|o| o.types == c.types) {
+            None => left.push(c),
+            Some(i) => match (left[i].spread, left[i].defaults).cmp(&(c.spread, c.defaults)) {
+                std::cmp::Ordering::Less => {}
+                std::cmp::Ordering::Greater => left[i] = c,
+                std::cmp::Ordering::Equal => left[i].twin = true,
+            },
+        }
+    }
     let mut keep_best = |score: &dyn Fn(DataType, Ty) -> bool| {
-        let points = |f: &Function| f.types().zip(args).filter(|(to, a)| score(*to, a.1)).count();
-        let best = left.iter().map(|f| points(f)).max().unwrap_or(0);
-        left.retain(|f| points(f) == best);
+        let points = |c: &Chosen| c.types.iter().zip(args).filter(|(to, a)| score(**to, a.1)).count();
+        let best = left.iter().map(points).max().unwrap_or(0);
+        left.retain(|c| points(c) == best);
     };
     let exact = |to: DataType, from: Ty| matches!(from, Ty::Is(t) if t.general() == to.general());
     keep_best(&exact);
@@ -485,33 +667,62 @@ fn choose_matching(kind: &str, name: &str, list: &[Arc<Function>], args: &[Typed
     {
         keep_best(&|to, from| from == Ty::Unknown && to.general() == first);
     }
-    let shown = || format!("{kind} {name}({})", args.iter().map(|a| a.1.name()).collect::<Vec<_>>().join(", "));
-    match left.as_slice() {
-        [one] => Ok((*one).clone()),
-        [] => Err(no_match(format!("{} does not exist", shown()))),
-        _ => Err(sql_err("42725", format!("{} is not unique", shown()))
-            .with_hint("Could not choose a best candidate function. You might need to add explicit type casts.")),
+    let kind = if procedures { "procedure" } else { "function" };
+    let shown = || format!("{kind} {name}({})", call.shown());
+    if left.len() > 1 || left.first().is_some_and(|c| c.twin) {
+        return Err(sql_err("42725", format!("{} is not unique", shown()))
+            .with_hint("Could not choose a best candidate function. You might need to add explicit type casts."));
+    }
+    Ok(left.pop().ok_or_else(|| no_match(format!("{} does not exist", shown()))))
+}
+
+impl Chosen {
+    /// Argumenty w kolejności parametrów wejściowych, zamienione na typy z definicji i uzupełnione wartościami domyślnymi.
+    pub fn bind(self, b: &Binder, args: Vec<Typed>) -> Result<(Arc<Function>, Vec<Bound>)> {
+        let convert = |a: Typed, to: DataType| -> Result<Bound> {
+            let (e, ty, _) = coerce(a, to)?;
+            Ok(if ty == Ty::Is(to) { e } else { Bound::Cast { expr: Box::new(e), to, explicit: false } })
+        };
+        let mut given: Vec<Vec<Bound>> = self.func.params.iter().map(|_| Vec::new()).collect();
+        for ((a, &place), &to) in args.into_iter().zip(&self.places).zip(&self.types) {
+            given[place].push(convert(a, to)?);
+        }
+        let mut out = Vec::with_capacity(self.func.vars.list.len());
+        for (p, mut list) in self.func.params.iter().zip(given).filter(|(p, _)| p.mode.is_input()) {
+            out.push(match &p.default {
+                _ if self.spread && p.mode == ArgMode::Variadic => {
+                    super::arrayfn::build(list, p.ty.element().unwrap_or(p.ty), false).0
+                }
+                Some((value, _)) if list.is_empty() => convert(default_value(b, value)?, p.ty)?,
+                _ => list.pop().ok_or_else(|| sql_err("XX000", "missing function argument"))?,
+            });
+        }
+        Ok((self.func, out))
     }
 }
 
-/// Wywołanie `func` z argumentami zamienionymi na typy z definicji.
-pub fn bind(func: Arc<Function>, args: Vec<Typed>) -> Result<Typed> {
-    if func.is_procedure() {
-        return Err(sql_err("42809", format!("{} is a procedure", func.signature())).with_hint("To call a procedure, use CALL."));
+/// Wyrażenie z `DEFAULT` parametru: widzi tylko bazę, nie tabele z wywołania.
+#[inline(never)]
+fn default_value(b: &Binder, value: &Parsed) -> Result<Typed> {
+    if let (false, Some(s)) = (value.reusable, b.session) {
+        s.not_reusable(); // np. `now()`, w planie jest stałą
     }
-    if func.is_trigger() {
-        return Err(sql_err("0A000", "trigger functions can only be called as triggers"));
-    }
-    let args = args
-        .into_iter()
-        .zip(func.types())
-        .map(|(a, to)| {
-            let (e, ty, _) = coerce(a, to)?;
-            Ok(if ty == Ty::Is(to) { e } else { Bound::Cast { expr: Box::new(e), to, explicit: false } })
-        })
-        .collect::<Result<_>>()?;
+    let _literals = super::zone::literals(super::zone::Literals::Utc);
+    let [SelectItem::Expr { expr, .. }] = query(value).items.as_slice() else { return Err(sql_err("XX000", "malformed parameter default")) };
+    Binder::plain(&[], b.now, b.session).bind(expr)
+}
+
+/// Wiąże `CALL`: procedura i wartości jej parametrów wejściowych. Argumentów `OUT` nikt nie liczy.
+pub fn bind_procedure(b: &Binder, name: &Name, args: &[Expr], variadic: bool) -> Result<(Arc<Function>, Vec<Bound>)> {
+    let list = b.session.map_or_else(|| Ok(Arc::default()), |s| s.functions(&name.text))?;
+    let call = b.call_args(args, variadic)?;
+    choose_procedure(&name.text, &list, &call)?.bind(b, call.args)
+}
+
+/// Wywołanie `func`, która zwraca jedną wartość.
+pub fn value(func: Arc<Function>, args: Vec<Bound>) -> Typed {
     let returns = Ty::Is(func.returns);
-    Ok(typed(Bound::User(Box::new(UserCall { func, args })), returns))
+    typed(Bound::User(Box::new(UserCall { func, args })), returns)
 }
 
 /// Liczy argumenty i wywołuje funkcję.
@@ -523,6 +734,17 @@ pub fn eval_call(c: &UserCall, row: &[Value], cx: super::expr::Subqueries) -> Re
         return Ok(Value::Null);
     }
     runner.call(&c.func, args)
+}
+
+/// To samo dla funkcji, która zwraca wiersze ([`Function::returns_rows`]). Zbieramy je od razu wszystkie.
+#[inline(never)]
+pub fn eval_rows(c: &UserCall, row: &[Value], cx: super::expr::Subqueries) -> Result<Vec<Vec<Value>>> {
+    let runner: &dyn RunSubquery = cx.ok_or_else(|| sql_err("0A000", format!("cannot use function {} here", c.func.signature())))?;
+    let args = c.args.iter().map(|e| Ok(expr::eval(e, row, cx)?.into_owned())).collect::<Result<Vec<_>>>()?;
+    if c.func.strict && args.iter().any(Value::is_null) {
+        return Ok(if c.func.set { Vec::new() } else { vec![vec![Value::Null; c.func.outs.len()]] });
+    }
+    runner.call_rows(&c.func, args)
 }
 
 // ---------------------------------------------------------------- wykonanie
@@ -541,9 +763,9 @@ pub fn schema_changed() {
     SCHEMA_EPOCH.set(SCHEMA_EPOCH.get() + 1);
 }
 
-/// Argumenty bloku `DO`, czyli żadne.
-pub fn inline_block() -> Vars {
-    Vars { owner: "inline_code_block".into(), list: Vec::new() }
+/// Definicja bloku `DO`: bez parametrów.
+pub fn inline_block() -> Header {
+    Header { name: "inline_code_block".into(), params: Vec::new(), returns: ReturnType::Procedure, set: false, row_of: None }
 }
 
 /// Co jest właśnie w trakcie pracy, od najnowszego: instrukcja woła funkcję, ta wykonuje kolejną instrukcję, ta uruchamia wyzwalacz...
@@ -672,7 +894,8 @@ impl<'a> Host<'a> {
 
     /// Wykonuje procedurę (`CALL`).
     #[inline(never)]
-    pub fn call_procedure(&self, source: &mut dyn PageRead, settings: &Settings, f: &Function, args: Vec<Value>) -> Result<()> {
+    /// Wynik to wartości parametrów `OUT`.
+    pub fn call_procedure(&self, source: &mut dyn PageRead, settings: &Settings, f: &Function, args: Vec<Value>) -> Result<Vec<Value>> {
         interrupt::check()?;
         let base = self.base.unwrap_or_else(stack_base);
         check_stack(base)?;
@@ -682,8 +905,11 @@ impl<'a> Host<'a> {
         let host = Host { tx_control: self.tx_control, in_use: link.as_ref().or(self.in_use), ..self.nested(now, base, false) };
         match &f.code {
             Code::PlPgSql(code) => plpgsql::call_procedure(&host, source, settings, code, args, now, base),
-            Code::SqlMany(stmts) => host.run_many(source, settings, f, stmts, args, now, base, false).map(drop),
-            Code::Sql(parsed) => host.run(source, settings, f, parsed, args, now, base, false).map(drop),
+            Code::SqlMany(stmts) => {
+                let rows = host.run_many(source, settings, f, stmts, args, now, base, false);
+                rows.map(|r| r.into_iter().next().unwrap_or_else(|| vec![Value::Null; f.outs.len()]))
+            }
+            Code::Sql(_) => unreachable!("procedures are kept as a list of statements"),
         }
         .map_err(without_position)
     }
@@ -698,7 +924,7 @@ impl<'a> Host<'a> {
         let now = *self.now.get_or_init(super::now);
         let link = self.link();
         let host = Host { tx_control: self.tx_control, in_use: link.as_ref().or(self.in_use), ..self.nested(now, base, false) };
-        plpgsql::call_procedure(&host, source, settings, code, Vec::new(), now, base).map_err(without_position)
+        plpgsql::call_procedure(&host, source, settings, code, Vec::new(), now, base).map(drop).map_err(without_position)
     }
 
     /// Wykonuje treść funkcji; wynik to pierwsza kolumna pierwszego wiersza albo NULL.
@@ -714,10 +940,36 @@ impl<'a> Host<'a> {
         let host = Host { in_use: link.as_ref().or(self.in_use), ..self.nested(now, base, ro) };
         match &f.code {
             Code::Sql(parsed) => host.run(source, settings, f, parsed, args, now, base, ro),
-            Code::SqlMany(stmts) => host.run_many(source, settings, f, stmts, args, now, base, ro),
+            Code::SqlMany(stmts) => {
+                let rows = host.run_many(source, settings, f, stmts, args, now, base, ro);
+                rows.map(|r| r.into_iter().next().and_then(|row| row.into_iter().next()).unwrap_or(Value::Null))
+            }
             Code::PlPgSql(code) => plpgsql::call(&host, source, settings, f, code, args, now, base),
         }
         .map_err(without_position)
+    }
+
+    /// Jak [`Host::call`] dla funkcji, która zwraca wiersze. Bez `SETOF` wiersz jest zawsze jeden (z NULL-ami, gdy treść nic nie zwróciła).
+    #[inline(never)]
+    pub fn call_rows(&self, source: &mut dyn PageRead, settings: &Settings, f: &Function, args: Vec<Value>) -> Result<Vec<Vec<Value>>> {
+        interrupt::check()?;
+        let base = self.base.unwrap_or_else(stack_base);
+        check_stack(base)?;
+        let _guard = Guard::new();
+        let now = *self.now.get_or_init(super::now);
+        let ro = self.read_only_fn || f.volatility != Volatility::Volatile;
+        let link = self.link();
+        let host = Host { in_use: link.as_ref().or(self.in_use), ..self.nested(now, base, ro) };
+        let mut rows = match &f.code {
+            Code::Sql(parsed) => host.run_rows(source, settings, f, parsed, args, now, base, ro),
+            Code::SqlMany(stmts) => host.run_many(source, settings, f, stmts, args, now, base, ro),
+            Code::PlPgSql(code) => plpgsql::call_rows(&host, source, settings, f, code, args, now, base),
+        }
+        .map_err(without_position)?;
+        if !f.set && rows.is_empty() {
+            rows.push(vec![Value::Null; f.outs.len()]);
+        }
+        Ok(rows)
     }
 
     /// Wykonuje funkcję wyzwalacza; `Ok(None)` = `RETURN NULL` (pomiń wiersz).
@@ -772,6 +1024,26 @@ impl<'a> Host<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn run_rows(
+        &self,
+        source: &mut dyn PageRead,
+        settings: &Settings,
+        f: &Function,
+        parsed: &Parsed,
+        args: Vec<Value>,
+        now: i64,
+        base: usize,
+        ro: bool,
+    ) -> Result<Vec<Vec<Value>>> {
+        let plan = self.plan(source, settings, f, parsed, now)?;
+        let in_use = InUse::statement(&parsed.stmt, self.in_use);
+        let host = Host { in_use: Some(&in_use), ..self.nested(now, base, ro) };
+        let cx = Cx::with_params(Source::Borrowed(source), args.into()).with_settings(settings).with_host(host);
+        collect(f, &mut Query::new(plan), &cx)
+    }
+
+    /// Wykonuje instrukcje po kolei; wynikiem są wiersze ostatniej (bez `SETOF` najwyżej jeden).
+    #[allow(clippy::too_many_arguments)]
     fn run_many(
         &self,
         source: &mut dyn PageRead,
@@ -782,10 +1054,11 @@ impl<'a> Host<'a> {
         now: i64,
         base: usize,
         ro: bool,
-    ) -> Result<Value> {
+    ) -> Result<Vec<Vec<Value>>> {
         let live = LiveVars { vars: &f.vars, values: &args };
         let clock = OnceCell::from(now);
-        let mut last = Value::Null;
+        let mut last = Vec::new();
+        let wanted = !f.outs.is_empty();
         for (i, parsed) in stmts.iter().enumerate() {
             let is_last = i + 1 == stmts.len();
             let in_use = InUse::statement(&parsed.stmt, self.in_use);
@@ -794,7 +1067,7 @@ impl<'a> Host<'a> {
                 return Err(sql_err("0A000", "data-modifying statements and sequence functions are not allowed in a non-volatile function"));
             }
             if source.is_writable() {
-                let mut result = Ok(Value::Null);
+                let mut result = Ok(Vec::new());
                 source.write_with(&mut |w| {
                     let env = Env {
                         shared: self.shared,
@@ -811,14 +1084,15 @@ impl<'a> Host<'a> {
                     };
                     match exec::execute_in_fn(w, env, parsed) {
                         Ok(out) => {
-                            if is_last && !f.is_void() && !f.is_procedure() {
-                                if let Some(mut rows) = out.rows {
-                                    if let Some(row) = rows.next().transpose()? {
-                                        result = Ok(row.into_values().into_iter().next().unwrap_or(Value::Null));
+                            if is_last && wanted {
+                                result = match out.rows {
+                                    Some(rows) => {
+                                        check_result(f, rows.columns())?;
+                                        let rows = rows.map(|r| convert_row(f, r?.into_values()));
+                                        rows.take(if f.set { usize::MAX } else { 1 }).collect()
                                     }
-                                } else {
-                                    result = Err(sql_err("42P13", format!("return type mismatch in function declared to return {}", f.returns.base_name())));
-                                }
+                                    None => Err(sql_err("42P13", format!("return type mismatch in function declared to return {}", f.declared()))),
+                                };
                             }
                             Ok(())
                         }
@@ -851,22 +1125,20 @@ impl<'a> Host<'a> {
                 };
                 let session = Session::new(&mut *source, &self.shared.objects, self.private, false);
                 let (plan, columns) = plan::select(Context { vars: Some(&live), ..env.context(&session) }, s, &[])?;
-                if is_last && !f.is_void() && !f.is_procedure() {
+                if is_last && wanted {
                     check_result(f, &columns)?;
                 }
                 drop(session);
                 let cx = Cx::new(Source::Borrowed(&mut *source)).with_settings(settings).with_host(self.nested(now, base, ro));
-                let first = Query::new(Arc::new(plan)).next(&cx)?;
-                if is_last && !f.is_void() && !f.is_procedure() {
-                    last = first.and_then(|row| row.into_iter().next()).unwrap_or(Value::Null);
+                let mut query = Query::new(Arc::new(plan));
+                if is_last && wanted {
+                    last = collect(f, &mut query, &cx)?;
+                } else {
+                    while query.next(&cx)?.is_some() {}
                 }
             }
         }
-        if f.is_void() || f.is_procedure() {
-            Ok(Value::Null)
-        } else {
-            cast(last, f.returns, false)
-        }
+        Ok(last)
     }
 
     /// Plan treści: zapamiętany w opisie funkcji albo nowy.
@@ -921,16 +1193,39 @@ fn without_position(mut e: Error) -> Error {
     e
 }
 
+/// Wiersze zapytania w typach wyniku funkcji.
+fn collect(f: &Function, query: &mut Query, cx: &Cx) -> Result<Vec<Vec<Value>>> {
+    let mut out = Vec::new();
+    while let Some(row) = query.next(cx)? {
+        out.push(convert_row(f, row)?);
+        if !f.set {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn convert_row(f: &Function, row: Vec<Value>) -> Result<Vec<Value>> {
+    row.into_iter().zip(f.outs.iter()).map(|(v, c)| cast(v, c.1, false)).collect()
+}
+
+/// Czy kolumny ostatniego zapytania pasują do wyniku funkcji?
 fn check_result(f: &Function, columns: &[super::exec::ColumnInfo]) -> Result<()> {
-    if f.is_void() || f.is_procedure() {
+    if f.outs.is_empty() {
         return Ok(());
     }
-    let detail = match columns {
-        [c] if can_cast(c.data_type, f.returns, false) => return Ok(()),
-        [c] => format!("Actual return type is {}.", c.data_type.base_name()),
-        _ => "Final statement must return exactly one column.".into(),
+    let wrong = columns.iter().zip(f.outs.iter()).position(|(c, o)| !can_cast(c.data_type, o.1, false));
+    let detail = match (columns.len().cmp(&f.outs.len()), wrong) {
+        (std::cmp::Ordering::Equal, None) => return Ok(()),
+        (std::cmp::Ordering::Equal, Some(0)) if f.outs.len() == 1 => format!("Actual return type is {}.", columns[0].data_type.base_name()),
+        (std::cmp::Ordering::Equal, Some(i)) => {
+            format!("Final statement returns {} instead of {} at column {}.", columns[i].data_type.base_name(), f.outs[i].1.base_name(), i + 1)
+        }
+        _ if f.outs.len() == 1 && f.return_type != ReturnType::Record => "Final statement must return exactly one column.".into(),
+        (std::cmp::Ordering::Less, _) => "Final statement returns too few columns.".into(),
+        (std::cmp::Ordering::Greater, _) => "Final statement returns too many columns.".into(),
     };
-    let mut e = sql_err("42P13", format!("return type mismatch in function declared to return {}", f.returns.base_name()));
+    let mut e = sql_err("42P13", format!("return type mismatch in function declared to return {}", f.declared()));
     set_detail(&mut e, detail);
     Err(e)
 }
@@ -943,26 +1238,14 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
         let msg = format!("cannot create function \"{}\": built-in functions cannot be overloaded yet", name.text);
         return Err(sql_err_at("0A000", msg, name.pos));
     }
-    if c.args.len() > MAX_ARGS {
+    if c.args.iter().filter(|a| a.mode.is_input()).count() > MAX_ARGS {
         return Err(sql_err_at("54023", format!("functions cannot have more than {MAX_ARGS} arguments"), name.pos));
     }
-    // parametry typów (`varchar(10)`) PostgreSQL w definicji funkcji pomija
-    let mut list: Vec<(String, DataType)> = Vec::with_capacity(c.args.len());
-    for (n, ty) in &c.args {
-        let text = n.as_ref().map_or("", |n| &n.text);
-        if let Some(n) = n
-            && list.iter().any(|(o, _)| *o == n.text)
-        {
-            return Err(sql_err_at("42P13", format!("parameter name \"{}\" used more than once", n.text), n.pos));
-        }
-        list.push((text.into(), ty.general()));
+    let mut new = Function::new(header(c)?, c.volatility, c.strict, c.language, c.body.clone()).map_err(without_position)?;
+    if let Some(relation) = &c.row_of {
+        let shape = catalog::row_shape(w, &relation.text)?;
+        new.outs = Arc::new(shape.ok_or_else(|| sql_err_at("42704", format!("type \"{}\" does not exist", relation.text), relation.pos))?);
     }
-    let returns = match c.returns {
-        ReturnType::Value(t) => ReturnType::Value(t.general()),
-        other => other,
-    };
-    let vars = Vars { owner: name.text.clone(), list };
-    let new = Function::new(vars, returns, c.volatility, c.strict, c.language, c.body.clone()).map_err(without_position)?;
     let mut variants = catalog::load_functions(&mut *w, &name.text)?;
     let old = variants.iter().position(|f| f.types().eq(new.types())).map(|i| variants.swap_remove(i));
     if let Some(old) = &old {
@@ -974,12 +1257,20 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
             return Err(sql_err_at("42809", format!("cannot change routine kind of \"{}\"", name.text), name.pos));
         }
         let hint = format!("Use DROP {} {} first.", if old.is_procedure() { "PROCEDURE" } else { "FUNCTION" }, old.signature());
-        if old.return_type != new.return_type {
+        if (old.return_type, old.set, &old.row_of) != (new.return_type, new.set, &new.row_of) {
             return Err(sql_err("42P13", "cannot change return type of existing function").with_hint(hint));
+        }
+        if old.outs != new.outs {
+            let e = sql_err("42P13", "cannot change return type of existing function").with_hint(hint);
+            return Err(e.with_detail("Row type defined by OUT parameters is different."));
         }
         let renamed = old.vars.list.iter().zip(&new.vars.list).find(|(o, n)| !o.0.is_empty() && o.0 != n.0);
         if let Some((o, _)) = renamed {
             return Err(sql_err("42P13", format!("cannot change name of input parameter \"{}\"", o.0)).with_hint(hint));
+        }
+        let inputs = |f: &Function| f.params.iter().filter(|p| p.mode.is_input()).map(|p| p.default.is_some()).collect::<Vec<_>>();
+        if inputs(old).iter().zip(inputs(&new)).any(|(o, n)| *o && !n) {
+            return Err(sql_err("42P13", "cannot remove parameter defaults from existing function").with_hint(hint));
         }
     }
     // treść może wołać tę samą funkcję, więc najpierw zapis, potem sprawdzenie; błąd i tak cofa całą instrukcję
@@ -987,18 +1278,18 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     let _guard = Guard::new();
     let session = Session::new(w, &env.shared.objects, true, false);
     let env = Env { params: &[], ctes: None, ..env };
+    check_defaults(&new, env, &session)?;
     match &new.code {
         Code::Sql(parsed) => {
             let (_, columns) = plan::select(Context { vars: Some(&new.vars), ..env.context(&session) }, query(parsed), &[]).map_err(without_position)?;
             check_result(&new, &columns)?;
         }
         Code::SqlMany(stmts) => {
-            if !new.is_void()
-                && !new.is_procedure()
+            if !new.outs.is_empty()
                 && let Some(last) = stmts.last()
                 && !returns_rows(&last.stmt)
             {
-                let mut e = sql_err("42P13", format!("return type mismatch in function declared to return {}", new.returns.base_name()));
+                let mut e = sql_err("42P13", format!("return type mismatch in function declared to return {}", new.declared()));
                 set_detail(&mut e, "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.".into());
                 return Err(e);
             }
@@ -1014,6 +1305,104 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     {
         let msg = format!("cannot create function {}: view \"{v}\" would start to use it", new.signature());
         return Err(sql_err_at("0A000", msg, name.pos));
+    }
+    Ok(())
+}
+
+/// Definicja z `CREATE FUNCTION` po sprawdzeniu reguł PostgreSQL. Parametry typów (`varchar(10)`) są w niej pomijane.
+fn header(c: &CreateFunction) -> Result<Header> {
+    let bad = |msg: String, pos: usize| Err(sql_err_at("42P13", msg, pos));
+    let name = &c.name;
+    let mut params: Vec<Param> = Vec::with_capacity(c.args.len());
+    for a in &c.args {
+        let (text, pos) = a.name.as_ref().map_or(("", name.pos), |n| (n.text.as_str(), n.pos));
+        // ta sama nazwa może się powtórzyć tylko jako wejście i kolumna wyniku funkcji w języku, który ich nie miesza; u nas nigdy
+        if !text.is_empty() && params.iter().any(|p| p.name == text) {
+            return bad(format!("parameter name \"{text}\" used more than once"), pos);
+        }
+        let previous = params.iter().rev().find(|p| p.mode.is_input() || (c.returns == Some(ReturnType::Procedure) && p.mode == ArgMode::Out));
+        if params.iter().any(|p| p.mode == ArgMode::Variadic) && (a.mode.is_input() || c.returns == Some(ReturnType::Procedure)) {
+            return bad("VARIADIC parameter must be the last input parameter".into(), pos);
+        }
+        if a.mode == ArgMode::Variadic && !a.ty.is_array() {
+            return bad("VARIADIC parameter must be an array".into(), pos);
+        }
+        if a.default.is_some() && !a.mode.is_input() {
+            return bad("only input parameters can have default values".into(), pos);
+        }
+        if a.default.is_none() && a.mode.is_input() && previous.is_some_and(|p| p.default.is_some()) {
+            return bad("input parameters after one with a default value must also have defaults".into(), pos);
+        }
+        if a.default.is_none() && a.mode == ArgMode::Out && c.returns == Some(ReturnType::Procedure) && previous.is_some_and(|p| p.default.is_some()) {
+            return bad("procedure OUT parameters cannot appear after one with a default value".into(), pos);
+        }
+        params.push(Param::new(text.into(), a.ty.general(), a.mode, a.default.clone())?);
+    }
+    let outputs: Vec<DataType> = params.iter().filter(|p| p.mode.is_output()).map(|p| p.ty).collect();
+    let implied = match outputs.as_slice() {
+        [] => None,
+        [one] => Some(ReturnType::Value(*one)),
+        _ => Some(ReturnType::Record),
+    };
+    let declared_type = c.returns.map(|r| if let ReturnType::Value(t) = r { ReturnType::Value(t.general()) } else { r });
+    let returns = match (declared_type, implied) {
+        (Some(ReturnType::Procedure), _) => ReturnType::Procedure,
+        (Some(r), Some(i)) if r != i || c.row_of.is_some() => {
+            return bad(format!("function result type must be {} because of OUT parameters", declared(i, None)), name.pos);
+        }
+        (Some(ReturnType::Record), None) if c.row_of.is_none() => {
+            let e = sql_err_at("0A000", "a function returning record must have OUT parameters (or use RETURNS TABLE)", name.pos);
+            return Err(e.with_hint("A column definition list in the query is not supported yet."));
+        }
+        (Some(ReturnType::Void | ReturnType::Trigger), _) if c.set => {
+            return Err(sql_err_at("0A000", "SETOF void and SETOF trigger are not supported", name.pos));
+        }
+        (Some(r), _) | (None, Some(r)) => r,
+        (None, None) => return bad("function result type must be specified".into(), name.pos),
+    };
+    Ok(Header { name: name.text.clone(), params, returns, set: c.set, row_of: c.row_of.as_ref().map(|n| n.text.clone()) })
+}
+
+/// Wiąże wartości domyślne parametrów, żeby błąd wyszedł przy tworzeniu funkcji.
+fn check_defaults(f: &Function, env: Env, session: &Session) -> Result<()> {
+    for p in &f.params {
+        let Some((value, _)) = &p.default else { continue };
+        let _literals = super::zone::literals(super::zone::Literals::Stored);
+        let [SelectItem::Expr { expr, .. }] = query(value).items.as_slice() else {
+            return Err(sql_err("42601", "malformed default value of a parameter"));
+        };
+        let bound = Binder::plain(&[], env.now, Some(session)).bind(expr).and_then(|e| coerce(e, p.ty)).map_err(|e| match e.sqlstate() {
+            "42703" | "42P01" => sql_err("42P10", "cannot use column references in parameter default value"),
+            _ => without_position(e),
+        })?;
+        if let Ty::Is(from) = bound.1
+            && !can_cast(from, p.ty, false)
+        {
+            let msg = format!("argument of DEFAULT must be type {}, not type {}", p.ty.base_name(), from.base_name());
+            return Err(sql_err("42804", msg));
+        }
+    }
+    Ok(())
+}
+
+/// Przed usunięciem tabeli albo widoku: funkcje, które zwracają jej wiersz, znikają razem z nią (`CASCADE`) albo nie pozwalają jej usunąć.
+pub fn before_relation_drop(w: &mut WriteView, env: Env, relation: &str, kind: &str, cascade: bool) -> Result<()> {
+    for f in catalog::load_all_functions(&mut *w)?.into_iter().filter(|f| f.row_of.as_deref() == Some(relation)) {
+        if !cascade {
+            let e = sql_err("2BP01", format!("cannot drop {kind} {relation} because other objects depend on it"));
+            return Err(e.with_detail(format!("function {} depends on type {relation}", f.signature())).with_hint(CASCADE_HINT));
+        }
+        drop_dependents(w, env, &f, true)?;
+        catalog::drop_function(w, &f)?;
+    }
+    Ok(())
+}
+
+/// Zmiana nazwy tabeli albo widoku, którego wiersz zwraca funkcja.
+pub fn before_relation_rename(w: &mut WriteView, relation: &str, new: &str) -> Result<()> {
+    for mut f in catalog::load_all_functions(&mut *w)?.into_iter().filter(|f| f.row_of.as_deref() == Some(relation)) {
+        f.row_of = Some(new.into());
+        catalog::save_function(w, &f)?;
     }
     Ok(())
 }

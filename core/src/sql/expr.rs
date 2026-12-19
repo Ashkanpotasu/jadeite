@@ -27,7 +27,7 @@ use super::sets::Ctes;
 use super::expand;
 use super::srf::FuncScan;
 use super::window::Window;
-use super::routine::{self, Conflict, Function, Names, UserCall};
+use super::routine::{self, CallArgs, Conflict, Function, Names, UserCall};
 use super::types::{DataType, Value, can_cast, cast, float_overflow, int_value, out_of_range, parse_text, real};
 use crate::error::{Error, Result, sql_err, sql_err_at, no_match};
 use crate::pager::PageRead;
@@ -763,6 +763,8 @@ pub trait Lookup {
     fn recorder(&self) -> Option<&Recorder> {
         None
     }
+    /// Planu tej instrukcji nie wolno użyć drugi raz.
+    fn not_reusable(&self) {}
     /// Warianty funkcji użytkownika o tej nazwie.
     fn functions(&self, _name: &str) -> Result<Arc<[Arc<Function>]>> {
         Ok(Arc::default())
@@ -775,6 +777,9 @@ pub trait Lookup {
 }
 
 impl Lookup for Session<'_> {
+    fn not_reusable(&self) {
+        self.volatile.set(true);
+    }
     fn functions(&self, name: &str) -> Result<Arc<[Arc<Function>]>> {
         self.objects.functions(&mut **self.pager.borrow_mut(), self.private, name)
     }
@@ -893,6 +898,8 @@ pub struct Binder<'a> {
     pub named_windows: &'a [(Name, Over)],
     /// Indeks ukrytej kolumny z nazwą akcji `MERGE` dla `merge_action()` w `MERGE ... RETURNING`.
     pub merge_action: Option<usize>,
+    /// GROUP BY i ORDER BY: takie samo wywołanie jak w liście SELECT to ta sama funkcja, nawet zmienna (jak w PostgreSQL).
+    pub same_srf: bool,
     /// Argumenty i zmienne funkcji, w której treści jest to zapytanie.
     pub vars: Option<&'a (dyn Names + 'a)>,
 }
@@ -911,7 +918,7 @@ fn ambiguous(vars: &dyn Names, table: Option<&Name>, name: &Name) -> Result<()> 
 impl<'a> Binder<'a> {
     /// Analiza bez tabeli (wartości INSERT, DEFAULT, LIMIT).
     pub fn plain(params: &'a [Value], now: &'a OnceCell<i64>, session: Option<&'a (dyn Lookup + 'a)>) -> Binder<'a> {
-        Binder { tables: &[], merged: &[], outer: None, params, reusable: false, now, session, ctes: None, level: 0, deepest: None, aggregates: None, windows: Err("42P20"), srfs: Err(expand::NOT_HERE), named_windows: &[], merge_action: None, vars: None }
+        Binder { tables: &[], merged: &[], outer: None, params, reusable: false, now, session, ctes: None, level: 0, deepest: None, aggregates: None, windows: Err("42P20"), srfs: Err(expand::NOT_HERE), named_windows: &[], merge_action: None, same_srf: false, vars: None }
     }
 
     fn sequence(&self, name: &str, func: &str) -> Result<SequenceRef> {
@@ -1010,7 +1017,26 @@ impl<'a> Binder<'a> {
         if super::srf::is_srf(name) {
             return self.set_returning(name, args, variadic);
         }
+        if matches!(args.last(), Some(Expr::Named(..))) {
+            return self.named_call(name, args, variadic);
+        }
         self.call_with(name, self.bind_all(args)?, variadic)
+    }
+
+    /// Wywołanie funkcji użytkownika z nazwami argumentów.
+    #[inline(never)]
+    fn named_call(&self, name: &str, args: &[Expr], variadic: bool) -> Result<Typed> {
+        self.user_call(name, self.call_args(args, variadic)?)
+    }
+
+    /// Związane argumenty razem z nazwami ([`Expr::Named`]).
+    pub fn call_args<'e>(&self, args: &'e [Expr], variadic: bool) -> Result<CallArgs<'e>> {
+        let (values, names) = routine::split_names(args);
+        let mut bound = Vec::with_capacity(values.len());
+        for a in values {
+            bound.push(self.bind(a)?);
+        }
+        Ok(CallArgs { args: bound, names, variadic })
     }
 
     /// Argumenty wywołania, po kolei.
@@ -1028,14 +1054,17 @@ impl<'a> Binder<'a> {
     fn call_with(&self, name: &str, mut bound: Vec<Typed>, variadic: bool) -> Result<Typed> {
         if variadic {
             let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
-            let missing = || no_match(format!("function {name}({}) does not exist or is not supported", types.join(", ")));
+            let missing = || no_match(format!("function {name}(VARIADIC {}) does not exist or is not supported", types.join(", ")));
             if let Some(r) = func::bind_variadic(name, bound.clone()) {
                 return r;
             }
             if jsonfn::is_function(name) {
                 return jsonfn::bind_variadic(name, bound);
             }
-            return Err(missing());
+            if routine::is_builtin(name) {
+                return Err(missing());
+            }
+            return self.user_call(name, CallArgs { args: bound, names: Vec::new(), variadic });
         }
         if tsfn::handles(name, &bound) {
             return tsfn::bind_call(name, bound);
@@ -1152,24 +1181,41 @@ impl<'a> Binder<'a> {
             _ if func::is_function(name) => func::bind(name, bound).unwrap_or_else(|| Err(missing())),
             _ if jsonfn::is_function(name) => jsonfn::bind_call(name, bound),
             _ if arrayfn::is_function(name) => arrayfn::bind_call(name, bound),
-            _ => self.user_call(name, bound, &missing),
+            _ => self.user_call(name, CallArgs { args: bound, names: Vec::new(), variadic }),
         }
     }
 
     /// Funkcja użytkownika (nazwy wbudowane mają pierwszeństwo).
     #[inline(never)]
-    fn user_call(&self, name: &str, bound: Vec<Typed>, missing: &dyn Fn() -> Error) -> Result<Typed> {
-        let Some(session) = self.session else { return Err(missing()) };
+    fn user_call(&self, name: &str, call: CallArgs) -> Result<Typed> {
+        let (func, args) = self.choose(name, call)?;
+        if !func.returns_rows() {
+            return Ok(routine::value(func, args));
+        }
+        if func.return_type == super::ast::ReturnType::Record {
+            let msg = format!("function {} returns a row with several columns, so it is supported only in FROM", func.signature());
+            return Err(sql_err("0A000", msg));
+        }
+        self.user_rows(func, args)
+    }
+
+    /// Wybiera wariant funkcji użytkownika i dopasowuje do niego argumenty.
+    pub fn choose(&self, name: &str, call: CallArgs) -> Result<(Arc<Function>, Vec<Bound>)> {
+        let missing = |call: &CallArgs| no_match(format!("function {name}({}) does not exist or is not supported", call.shown()));
+        let Some(session) = self.session else { return Err(missing(&call)) };
         let list = session.functions(name)?;
         if list.is_empty() {
-            return Err(missing());
+            return Err(missing(&call));
         }
-        let f = routine::choose(name, &list, &bound)?;
+        let chosen = routine::choose(name, &list, &call)?;
+        if chosen.func.is_trigger() {
+            return Err(sql_err("0A000", "trigger functions can only be called as triggers"));
+        }
         if let Some(r) = session.recorder() {
-            r.function(&f);
+            r.function(&chosen.func);
         }
         self.now.get_or_init(super::now); // `now()` w funkcji ma być tą samą chwilą co w całej instrukcji
-        routine::bind(f, bound)
+        chosen.bind(self, call.args)
     }
 
     fn aggregate(&self, name: &str, args: &[Expr], star: bool, distinct: bool, spec: Option<&AggSpec>) -> Result<Typed> {
@@ -1452,6 +1498,7 @@ impl<'a> Binder<'a> {
         }
         Ok(match e {
             Expr::Row(..) => return self.bind_rows(e),
+            Expr::Named(n, _) => return Err(sql_err_at("42601", "a named argument is allowed only in a function call", n.pos)),
             Expr::Array(list, pos) => at(self.array(list, None), *pos)?,
             Expr::Subscript { .. } | Expr::QuantifiedArray { .. } | Expr::ArraySelect(..) => self.bind_array(e)?,
             Expr::Null => typed(Bound::Const(Value::Null), Ty::Unknown),
@@ -1983,6 +2030,8 @@ pub trait RunSubquery {
     fn param(&self, i: usize) -> &Value;
     /// Wykonuje funkcję użytkownika.
     fn call(&self, f: &Function, args: Vec<Value>) -> Result<Value>;
+    /// To samo dla funkcji, która zwraca wiersze.
+    fn call_rows(&self, f: &Function, args: Vec<Value>) -> Result<Vec<Vec<Value>>>;
 }
 
 /// Wynik porównania `left op ANY/ALL (values)` z logiką trójwartościową.

@@ -77,6 +77,14 @@ impl<'db> Session<'db> {
         self.db.query_prepared(&p, sql, params, &self.handle.current(), owner)
     }
 
+    /// `CALL` razem z wierszem parametrów `OUT`, jeśli procedura je ma (dla sterownika JDBC).
+    #[doc(hidden)]
+    pub fn call(&self, sql: &str, params: &[Value]) -> Result<Option<Rows<'static>>> {
+        let p = self.db.sql.prepare(sql, params)?;
+        let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
+        Ok(self.db.run_prepared(&p, sql, params, &self.handle.current(), owner)?.1)
+    }
+
     /// Transakcja pisząca z ustawieniami tej sesji – patrz [`Db::begin`].
     pub fn begin(&self) -> Result<Transaction<'db>> {
         self.begin_within(None)

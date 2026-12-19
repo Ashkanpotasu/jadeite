@@ -348,12 +348,17 @@ impl Db {
         if p.is_select() {
             return Err(sql::unexpected_rows());
         }
-        let tx_control = p.may_commit();
-        let n = self.autocommit(owner, None, settings, !tx_control, |view| Ok(self.sql.run(view, p, sql, params, None, settings, None, tx_control)?.0))?;
+        let n = self.run_prepared(p, sql, params, settings, owner)?.0;
         if p.is_vacuum() {
             self.pager.checkpoint_quiet()?;
         }
         Ok(n)
+    }
+
+    /// Instrukcja zmieniająca dane we własnej transakcji: liczba wierszy i ewentualny wynik.
+    fn run_prepared(&self, p: &sql::Prepared, sql: &str, params: &[Value], settings: &Settings, owner: u64) -> Result<(u64, Option<Rows<'static>>)> {
+        let tx_control = p.may_commit();
+        self.autocommit(owner, None, settings, !tx_control, |view| self.sql.run(view, p, sql, params, None, settings, None, tx_control))
     }
 
     /// Wykonuje SELECT we własnym snapshocie. Wiersze są czytane w miarę pobierania;
@@ -370,6 +375,9 @@ impl Db {
     }
 
     fn query_prepared(&self, p: &sql::Prepared, sql: &str, params: &[Value], settings: &Settings, owner: u64) -> Result<Rows<'_>> {
+        if p.is_call() {
+            return self.run_prepared(p, sql, params, settings, owner)?.1.ok_or_else(sql::no_rows)?.into_ready();
+        }
         if !p.returns_rows() {
             return Err(sql::no_rows());
         }
@@ -796,7 +804,7 @@ impl<'db> Transaction<'db> {
         let (db, started) = (self.db, self.started);
         let p = self.prepare(sql, params)?;
         self.sql(|view, scope, deferred| {
-            if !p.returns_rows() {
+            if !p.returns_rows() && !p.is_call() {
                 return Err(sql::no_rows());
             }
             if p.is_session_command() {
@@ -804,6 +812,14 @@ impl<'db> Transaction<'db> {
             }
             db.sql.run(view, &p, sql, params, Some(started), &scope.current(), Some(deferred), false)?.1.ok_or_else(sql::no_rows)
         })
+    }
+
+    /// `CALL` razem z wierszem parametrów `OUT`, jeśli procedura je ma (dla sterownika JDBC).
+    #[doc(hidden)]
+    pub fn call(&mut self, sql: &str, params: &[Value]) -> Result<Option<Rows<'static>>> {
+        let (db, started) = (self.db, self.started);
+        let p = self.prepare(sql, params)?;
+        self.sql(|view, scope, deferred| Ok(db.sql.run(view, &p, sql, params, Some(started), &scope.current(), Some(deferred), false)?.1))
     }
 
     /// Indeksy z uwzględnieniem zmian schematu tej transakcji – patrz [`Db::indexes`].

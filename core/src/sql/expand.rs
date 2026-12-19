@@ -9,13 +9,15 @@
 //! niej zależy. W oknach (argumenty, PARTITION BY, ORDER BY) takich funkcji nie ma, jak w PostgreSQL.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use super::ast::Expr;
 use super::collation::Derivation;
 use super::expr::{Binder, Bound, Ty, Typed};
 use super::run::Cx;
 use super::srf::{self, Func, FuncScan, Scan};
-use super::types::Value;
+use super::routine::Function;
+use super::types::{DataType, Value};
 use crate::error::{Error, Result, no_match, sql_err};
 use crate::interrupt;
 
@@ -38,7 +40,15 @@ impl Binder<'_> {
             return Err(no_match(format!("function {name}(VARIADIC ...) does not exist")));
         }
         // argumenty przed dużą ramką stosu `expansion`, jak w `Binder::call`
-        expansion(list, name, self.bind_all(args)?)
+        expansion(list, self.same_srf, name, self.bind_all(args)?)
+    }
+
+    /// Funkcja użytkownika zwracająca wiele wartości (`RETURNS SETOF typ`).
+    #[inline(never)]
+    pub fn user_rows(&self, func: Arc<Function>, args: Vec<Bound>) -> Result<Typed> {
+        let list = self.srfs.map_err(refused)?;
+        let ty = func.returns;
+        Ok(add(list, self.same_srf, srf::user_scan(func, args, false), ty, None))
     }
 
     /// CASE i COALESCE liczą tylko część argumentów, więc liczba wierszy byłaby niejasna.
@@ -54,7 +64,7 @@ impl Binder<'_> {
 
 /// Dopisuje funkcję do listy zapytania (albo znajduje w niej taką samą).
 #[inline(never)]
-fn expansion(list: &RefCell<Vec<FuncScan>>, name: &str, args: Vec<Typed>) -> Result<Typed> {
+fn expansion(list: &RefCell<Vec<FuncScan>>, same: bool, name: &str, args: Vec<Typed>) -> Result<Typed> {
     let (scan, columns, mut derivs) = srf::bind_with(name, args, false)?;
     let [column] = &columns[..] else {
         return Err(match scan.func {
@@ -63,11 +73,15 @@ fn expansion(list: &RefCell<Vec<FuncScan>>, name: &str, args: Vec<Typed>) -> Res
             _ => sql_err("0A000", format!("set-returning function {name} returns several columns, so it is supported only in FROM")),
         });
     };
-    let ty = column.data_type;
-    let deriv = derivs.pop().unwrap_or(if ty.is_collatable() { Derivation::Default } else { Derivation::None });
+    Ok(add(list, same, scan, column.data_type, derivs.pop()))
+}
+
+#[inline(never)]
+fn add(list: &RefCell<Vec<FuncScan>>, same: bool, scan: FuncScan, ty: DataType, deriv: Option<Derivation>) -> Typed {
+    let deriv = deriv.unwrap_or(if ty.is_collatable() { Derivation::Default } else { Derivation::None });
     let mut list = list.borrow_mut();
-    // dwa wywołania z losowością to dwie różne funkcje
-    let known = match scan.args.iter().any(Bound::is_volatile) {
+    // dwa wywołania z losowością w liście SELECT to dwie różne funkcje
+    let known = match !same && scan.args.iter().any(Bound::is_volatile) {
         true => None,
         false => list.iter().position(|s| *s == scan),
     };
@@ -75,7 +89,7 @@ fn expansion(list: &RefCell<Vec<FuncScan>>, name: &str, args: Vec<Typed>) -> Res
         list.push(scan);
         list.len() - 1
     });
-    Ok((Bound::Srf(i), Ty::Is(ty), deriv))
+    (Bound::Srf(i), Ty::Is(ty), deriv)
 }
 
 // ---------------------------------------------------------------- plan

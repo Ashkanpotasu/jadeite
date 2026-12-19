@@ -73,6 +73,7 @@ class FlywayTest {
                     RETURN found_rows;
                 END;
                 $$;
+                CREATE FUNCTION all_parents() RETURNS SETOF parent LANGUAGE sql AS $$ SELECT * FROM parent; $$;
                 CREATE PROCEDURE add_parent(p_name text) LANGUAGE plpgsql AS $$
                 BEGIN
                     INSERT INTO parent (name) VALUES (p_name);

@@ -17,11 +17,12 @@ supported); Jadeite never silently does something different.
   Without a year in a `to_date`/`to_timestamp`
   pattern PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008`. In SQL/JSON path, the `id` values from `.keyvalue()` number
   the objects from 0, while PostgreSQL derives them from its internal storage layout. Aggregate `ORDER BY` is not implemented for window functions (`0A000`).
-- **User-defined functions** (0.9.0): `LANGUAGE sql` (one or more statements, including DML and sequences in `VOLATILE` functions) or `LANGUAGE plpgsql`, returning one value, `void`, or `trigger` (PL/pgSQL only).
-  `SETOF` / `TABLE` results, `OUT` and `VARIADIC` parameters, parameter defaults and `name => value` arguments are not supported yet (`0A000`, or `42883` for named arguments).
+- **User-defined functions** (0.9.0): `LANGUAGE sql` or `LANGUAGE plpgsql`. A function returning several columns works only in `FROM`, not in the select list. All its rows are collected in memory first.
+  `RETURNS record` needs `OUT` parameters (no column definition list in the query), and a set-returning function of your own cannot be used in `INSERT ... VALUES`. Renaming or dropping a column of a table
+  does not update the views that read it through a function returning rows of that table; recreate such views.
   A function cannot be used in `DEFAULT`, `CHECK`, `USING` or index expressions, and only an `IMMUTABLE` one in `RETURNING`. Recursion is limited to about 30 levels (`54001`).
 - **Triggers** (0.9.0): `BEFORE` / `AFTER` and `FOR EACH ROW` / `FOR EACH STATEMENT` triggers are supported, including foreign-key cascades firing child row triggers and a recursion depth limit of 32 (`54001`). `INSTEAD OF`, `CONSTRAINT TRIGGER`, `TRUNCATE` triggers and `REFERENCING` transition tables are not supported yet (`0A000` at `CREATE` time).
-- **PL/pgSQL** (0.9.0): no `RETURN NEXT` / `RETURN QUERY`, or using a whole record as a value (`0A000`). `RAISE NOTICE`, `WARNING` and `INFO` evaluate their
+- **PL/pgSQL** (0.9.0): a whole record cannot be used as a value in an expression, so `RETURN (1, 2)` fails with `0A000`; assign the row to a record variable instead. `RAISE NOTICE`, `WARNING` and `INFO` evaluate their
   arguments, but the message does not reach the client. Errors do not say which line of the function they come from.
   A cursor reads its whole result when it is opened, and it cannot leave the function (no `refcursor` arguments or results). `EXECUTE` does not accept `SET`, `SAVEPOINT`, `VACUUM` or `BACKUP`.
   `COMMIT` and `ROLLBACK` work only in a `DO` block or procedure started outside a transaction, and not inside a block with `EXCEPTION` (`2D000`).
