@@ -1937,6 +1937,15 @@ impl PageRead for Source<'_> {
             p.note_leaf(root, leaf, pos, rightmost); // zapamiętuje go tylko transakcja pisząca
         }
     }
+    fn is_writable(&self) -> bool {
+        matches!(self, Source::Borrowed(p) if p.is_writable())
+    }
+    fn write_with(&mut self, f: &mut dyn FnMut(&mut crate::pager::WriteView<'_>) -> Result<()>) -> Result<bool> {
+        match self {
+            Source::Borrowed(p) => p.write_with(f),
+            _ => Ok(false),
+        }
+    }
 }
 
 impl<'a> Iter<'a> {

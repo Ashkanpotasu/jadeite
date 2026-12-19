@@ -1,6 +1,6 @@
 # Projekt: funkcje i wyzwalacze (`CREATE FUNCTION`, `CREATE TRIGGER`)
 
-Stan (19 grudnia 2026): **właściciel wybrał wariant D, czyli cały PL/pgSQL**, i zgodził się na format pliku 24. Praca idzie po kolei, kolejność kroków jest niżej; gotowe są kroki 1–3.
+Stan (19 grudnia 2026): **właściciel wybrał wariant D, czyli cały PL/pgSQL**, i zgodził się na format pliku 24. Praca idzie po kolei, kolejność kroków jest niżej; gotowe są kroki 1–4.
 
 ## O co chodzi
 
@@ -91,7 +91,7 @@ w kolejności nazw. Kaskady kluczy obcych też je uruchamiają. Wszystko jak w P
 2. ✅ **21d** Interpreter PL/pgSQL dla funkcji, które tylko liczą i czytają: zmienne, `IF`, `CASE`, pętle, `RETURN`, `RAISE`, `SELECT INTO`. Głębsza rekurencja (dziś 30–40 poziomów)
    jest w kroku 21i.
 3. ✅ **21e** Wyzwalacze `BEFORE ... FOR EACH ROW`, w tym przykład z początku.
-4. **21f** Zmiany danych w funkcjach (`SELECT`, który pisze), wyzwalacze `AFTER` i `STATEMENT`, kaskady, limit głębokości.
+4. ✅ **21f** Zmiany danych w funkcjach (`SELECT`, który pisze), wyzwalacze `AFTER` i `STATEMENT`, kaskady, limit głębokości.
 5. **21g** Bloki `EXCEPTION`, `EXECUTE`, kursory, `DO`, procedury i `CALL` (także z `COMMIT`).
 6. **21h** Funkcje zwracające wiele wierszy (`SETOF`, `TABLE`), `OUT`, `DEFAULT`, `VARIADIC`, argumenty z nazwą, funkcje w `CHECK`, `DEFAULT` i indeksach, `INSTEAD OF`, wyzwalacze
    odkładane, `TRUNCATE`, tabele przejściowe.

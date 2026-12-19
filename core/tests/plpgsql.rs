@@ -242,13 +242,9 @@ fn definition_errors() {
         ("f() RETURNS int", "BEGIN RAISE no_such_condition; END", "42704"),
         ("f() RETURNS int", "BEGIN RAISE SQLSTATE 'abc'; END", "42601"),
         ("f() RETURNS int", "BEGIN RETURN $1; END", "42P02"),
-        // jeszcze nieobsługiwane: błąd od razu, nie przy pierwszym wywołaniu
-        ("f() RETURNS int", "BEGIN INSERT INTO t VALUES (1); RETURN 1; END", "0A000"),
-        ("f() RETURNS int", "BEGIN WITH x AS (DELETE FROM t RETURNING a) SELECT 1; END", "0A000"),
         ("f() RETURNS int", "BEGIN RETURN 1; EXCEPTION WHEN OTHERS THEN RETURN 2; END", "0A000"),
         ("f() RETURNS int", "BEGIN EXECUTE 'SELECT 1'; END", "0A000"),
         ("f() RETURNS int", "DECLARE c CURSOR FOR SELECT 1; BEGIN END", "0A000"),
-        ("f() RETURNS int", "BEGIN RETURN nextval('s'); END", "0A000"),
         ("f() RETURNS int", "BEGIN COMMIT; END", "0A000"),
         ("f() RETURNS int", "BEGIN CREATE TABLE x (a int); END", "0A000"),
         ("f() RETURNS int", "BEGIN RETURN NEXT 1; END", "0A000"),
@@ -378,4 +374,106 @@ fn many_threads() {
         }
         s.spawn(|| (0..20).for_each(|i| assert!(db.execute(&format!("CREATE TABLE x{i} (a int)"), &[]).is_ok())));
     });
+}
+
+#[test]
+fn dml_and_sequences() {
+    let db = db(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "CREATE TABLE log (msg TEXT)",
+        "CREATE SEQUENCE sq START 1",
+    ]);
+    db.execute(
+        "CREATE FUNCTION populate() RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE
+            got int;
+            cnt bigint;
+            r record;
+            sum_ins int := 0;
+        BEGIN
+            INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+            GET DIAGNOSTICS cnt = ROW_COUNT;
+            INSERT INTO log VALUES ('ins:' || cnt || ':' || FOUND);
+
+            UPDATE t SET v = v + 5 WHERE id = 2 RETURNING v INTO STRICT got;
+            GET DIAGNOSTICS cnt = ROW_COUNT;
+            INSERT INTO log VALUES ('upd:' || got || ':' || cnt || ':' || FOUND);
+
+            DELETE FROM t WHERE id = 999 RETURNING v INTO got;
+            INSERT INTO log VALUES ('del0:' || coalesce(got::text, 'NULL') || ':' || FOUND);
+
+            FOR r IN SELECT * FROM t ORDER BY id LOOP
+                UPDATE t SET v = v * 2 WHERE id = r.id;
+            END LOOP;
+
+            FOR r IN INSERT INTO t VALUES (4, 40), (5, 50) RETURNING id, v LOOP
+                sum_ins := sum_ins + r.v;
+            END LOOP;
+
+            MERGE INTO t USING (VALUES (1, 100), (6, 60)) AS s(id, v) ON t.id = s.id
+                WHEN MATCHED THEN UPDATE SET v = s.v
+                WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v);
+
+            WITH d AS (DELETE FROM t WHERE id = 3 RETURNING v)
+                INSERT INTO log SELECT 'cte:' || v FROM d;
+
+            RETURN sum_ins;
+        END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(one(&db, "SELECT populate()"), "90");
+    assert_eq!(
+        rows(&db, "SELECT id, v FROM t ORDER BY id"),
+        ["1|100", "2|50", "4|40", "5|50", "6|60"]
+    );
+    assert_eq!(
+        rows(&db, "SELECT msg FROM log"),
+        ["ins:3:true", "upd:25:1:true", "del0:NULL:false", "cte:60"]
+    );
+
+    // STABLE PL/pgSQL functions reject DML / modifying CTE / nextval at execution time with 0A000
+    for (name, body) in [
+        ("bad_ins", "BEGIN INSERT INTO t VALUES (99, 99); RETURN 1; END"),
+        ("bad_cte", "BEGIN WITH x AS (DELETE FROM t RETURNING id) INSERT INTO log VALUES ('no'); RETURN 1; END"),
+        ("bad_seq", "BEGIN RETURN nextval('sq'); END"),
+    ] {
+        db.execute(&format!("CREATE FUNCTION {name}() RETURNS int STABLE LANGUAGE plpgsql AS $${body}$$"), &[]).unwrap();
+        assert_eq!(fail(&db, &format!("SELECT {name}()")).code, "0A000", "{name}");
+    }
+
+    // STRICT error on 0 rows and >1 rows
+    db.execute(
+        "CREATE FUNCTION strict_zero() RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE x int; BEGIN DELETE FROM t WHERE id = 999 RETURNING v INTO STRICT x; RETURN x; END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(fail(&db, "SELECT strict_zero()").code, "P0002");
+
+    db.execute(
+        "CREATE FUNCTION strict_many() RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE x int; BEGIN UPDATE t SET v = v + 1 RETURNING v INTO STRICT x; RETURN x; END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(fail(&db, "SELECT strict_many()").code, "P0003");
+
+    // Sequence persistence across reopen from PL/pgSQL
+    let path = std::env::temp_dir().join(format!("jadeite-plpgsql-seq-{}.jdt", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    {
+        let db = Db::open(&path).unwrap();
+        db.execute("CREATE SEQUENCE s2 START 50", &[]).unwrap();
+        db.execute("CREATE FUNCTION next2() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE x bigint; BEGIN x := nextval('s2'); RETURN x; END $$", &[]).unwrap();
+        assert_eq!(one(&db, "SELECT next2()"), "50");
+        assert_eq!(one(&db, "SELECT next2()"), "51");
+        db.close().unwrap();
+    }
+    {
+        let db = Db::open(&path).unwrap();
+        assert_eq!(one(&db, "SELECT next2()"), "52");
+        db.check_integrity().unwrap();
+        db.close().unwrap();
+    }
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(&path);
 }

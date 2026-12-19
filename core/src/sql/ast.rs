@@ -788,12 +788,14 @@ pub struct CreateFunction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerTiming {
     Before,
+    After,
 }
 
 /// Poziom wywołania wyzwalacza.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerLevel {
     Row,
+    Statement,
 }
 
 pub const TRIG_INSERT: u8 = 1;

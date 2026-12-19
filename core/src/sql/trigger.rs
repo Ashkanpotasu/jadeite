@@ -1,5 +1,5 @@
-//! Wyzwalacze `BEFORE ... FOR EACH ROW` (0.9.0, 21e): tworzenie, usuwanie, zmiana nazwy, sprawdzanie warunku `WHEN`
-//! i wywołanie w kolejności alfabetycznej nazw wyzwalaczy.
+//! Wyzwalacze `BEFORE` i `AFTER`, `FOR EACH ROW` i `FOR EACH STATEMENT` (0.9.0, 21e–21f):
+//! tworzenie, usuwanie, zmiana nazwy, sprawdzanie warunku `WHEN` i wywołanie w kolejności alfabetycznej nazw wyzwalaczy.
 
 use std::cell::OnceCell;
 use std::sync::Arc;
@@ -42,8 +42,66 @@ impl Event {
     }
 }
 
-/// Wiąże warunek `WHEN (...)` wyzwalacza z `OLD` i `NEW` (zależnie od zdarzeń).
-pub fn bind_when(t: &Table, events: u8, expr: &Expr, now: &OnceCell<i64>, lookup: &dyn Lookup) -> Result<Bound> {
+fn timing_name(timing: TriggerTiming) -> &'static str {
+    match timing {
+        TriggerTiming::Before => "BEFORE",
+        TriggerTiming::After => "AFTER",
+    }
+}
+
+fn matches_event(tr: &Trigger, timing: TriggerTiming, level: TriggerLevel, event: Event, updated_cols: &[usize]) -> bool {
+    tr.timing == timing
+        && tr.level == level
+        && tr.events & event.bit() != 0
+        && (event != Event::Update || tr.columns.is_empty() || tr.columns.iter().any(|c| updated_cols.contains(c)))
+}
+
+/// Czy tabela ma pasujący wyzwalacz `FOR EACH STATEMENT`?
+pub fn has_statement(t: &Table, timing: TriggerTiming, event: Event, updated_cols: &[usize]) -> bool {
+    t.triggers.iter().any(|tr| matches_event(tr, timing, TriggerLevel::Statement, event, updated_cols))
+}
+
+/// Czy tabela ma pasujący wyzwalacz `AFTER ... FOR EACH ROW`?
+pub fn has_after_row(t: &Table, event: Event, updated_cols: &[usize]) -> bool {
+    t.triggers.iter().any(|tr| matches_event(tr, TriggerTiming::After, TriggerLevel::Row, event, updated_cols))
+}
+
+/// Kolejkowane zdarzenie `AFTER ... FOR EACH ROW`.
+pub struct AfterRow {
+    pub table: Arc<Table>,
+    pub event: Event,
+    pub updated_cols: Vec<usize>,
+    pub old: Option<Vec<Value>>,
+    pub new: Option<Vec<Value>>,
+}
+
+/// Kolejkowane zdarzenie `AFTER ... FOR EACH STATEMENT`.
+pub struct AfterStmt {
+    pub table: Arc<Table>,
+    pub event: Event,
+    pub updated_cols: Vec<usize>,
+}
+
+/// Wiąże warunek `WHEN (...)` wyzwalacza z `OLD` i `NEW` (zależnie od poziomu i zdarzeń).
+pub fn bind_when(t: &Table, level: TriggerLevel, events: u8, expr: &Expr, now: &OnceCell<i64>, lookup: &dyn Lookup) -> Result<Bound> {
+    if level == TriggerLevel::Statement {
+        let mut bad = None;
+        expr.visit_columns(&mut |_, col| {
+            if bad.is_none() {
+                bad = Some(sql_err_at("42P01", "statement trigger's WHEN condition cannot reference column values", col.pos));
+            }
+        });
+        if let Some(err) = bad {
+            return Err(err);
+        }
+        let _literals = zone::literals(zone::Literals::Utc);
+        let b = Binder { tables: &[], ..Binder::plain(&[], now, Some(lookup)) };
+        let bound = b.boolean(expr, "WHEN")?;
+        if bound.has_subquery() {
+            return Err(sql_err("0A000", "cannot use subquery in trigger WHEN condition"));
+        }
+        return Ok(bound);
+    }
     let allow_old = events & TRIG_INSERT == 0;
     let allow_new = events & TRIG_DELETE == 0;
     let mut bad = None;
@@ -152,7 +210,7 @@ pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<
     }
     if let Some((expr, _)) = &c.when {
         let lookup = CatalogCollations::new(w);
-        bind_when(&t, c.events, expr, env.now, &lookup)?;
+        bind_when(&t, c.level, c.events, expr, env.now, &lookup)?;
     }
     let f = resolve_function(w, env, &c.function)?;
     let tr = Trigger {
@@ -239,16 +297,10 @@ struct Entry {
 impl BeforeRunner {
     /// Zbiera i przygotowuje wyzwalacze pasujące do zdarzenia i zmienianych kolumn.
     pub fn prepare(w: &mut WriteView, env: Env, t: &Table, event: Event, updated_cols: &[usize]) -> Result<Option<BeforeRunner>> {
-        let bit = event.bit();
         let matching: Vec<&Trigger> = t
             .triggers
             .iter()
-            .filter(|tr| {
-                tr.timing == TriggerTiming::Before
-                    && tr.level == TriggerLevel::Row
-                    && tr.events & bit != 0
-                    && (event != Event::Update || tr.columns.is_empty() || tr.columns.iter().any(|c| updated_cols.contains(c)))
-            })
+            .filter(|tr| matches_event(tr, TriggerTiming::Before, TriggerLevel::Row, event, updated_cols))
             .collect();
         if matching.is_empty() {
             return Ok(None);
@@ -261,7 +313,7 @@ impl BeforeRunner {
                     let allow_old = tr.events & TRIG_INSERT == 0;
                     let allow_new = tr.events & TRIG_DELETE == 0;
                     let lookup = CatalogCollations::new(w);
-                    let bound = bind_when(t, tr.events, expr, env.now, &lookup)?;
+                    let bound = bind_when(t, TriggerLevel::Row, tr.events, expr, env.now, &lookup)?;
                     Some((bound, allow_old, allow_new))
                 }
                 None => None,
@@ -282,7 +334,7 @@ impl BeforeRunner {
         mut new: Option<Vec<Value>>,
     ) -> Result<Option<Vec<Value>>> {
         let now = *env.now.get_or_init(super::now);
-        let host = Host::new(env.shared, env.private, Some(now));
+        let host = Host::new(env.shared, env.private, Some(now), env.deferred);
         let mut buf = Vec::new();
         for entry in &self.entries {
             if let Some((expr, allow_old, allow_new)) = &entry.when {
@@ -293,6 +345,8 @@ impl BeforeRunner {
             }
             let meta = TriggerMeta {
                 name: &entry.name,
+                when: "BEFORE",
+                level: "ROW",
                 op: self.event.op_name(),
                 table_id: t.id,
                 table_name: &t.name,
@@ -307,6 +361,92 @@ impl BeforeRunner {
         }
         Ok(Some(new.unwrap_or_default()))
     }
+}
+
+/// Uruchamia pasujące wyzwalacze `BEFORE`/`AFTER ... FOR EACH STATEMENT`.
+pub fn fire_statement(
+    w: &mut WriteView,
+    env: Env,
+    t: &Table,
+    timing: TriggerTiming,
+    event: Event,
+    updated_cols: &[usize],
+) -> Result<()> {
+    let matching: Vec<Trigger> = t
+        .triggers
+        .iter()
+        .filter(|tr| matches_event(tr, timing, TriggerLevel::Statement, event, updated_cols))
+        .cloned()
+        .collect();
+    if matching.is_empty() {
+        return Ok(());
+    }
+    let now = *env.now.get_or_init(super::now);
+    let host = Host::new(env.shared, env.private, Some(now), env.deferred);
+    let shape = Arc::new(t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect());
+    for tr in &matching {
+        if let Some((expr, _)) = &tr.when {
+            let lookup = CatalogCollations::new(w);
+            let bound = bind_when(t, TriggerLevel::Statement, tr.events, expr, env.now, &lookup)?;
+            if eval_bool(&bound, &[], None)? != Some(true) {
+                continue;
+            }
+        }
+        let func = resolve_function(w, env, &Name { text: tr.function.clone(), pos: 0 })?;
+        let meta = TriggerMeta {
+            name: &tr.name,
+            when: timing_name(timing),
+            level: "STATEMENT",
+            op: event.op_name(),
+            table_id: t.id,
+            table_name: &t.name,
+            args: &tr.args,
+        };
+        host.call_trigger(w, env.settings, &func, &shape, meta, None, None)?;
+    }
+    Ok(())
+}
+
+/// Uruchamia pasujące wyzwalacze `AFTER ... FOR EACH ROW` dla jednego zapisanego wiersza.
+pub fn fire_after_row(w: &mut WriteView, env: Env, item: &AfterRow) -> Result<()> {
+    let t = &item.table;
+    let matching: Vec<Trigger> = t
+        .triggers
+        .iter()
+        .filter(|tr| matches_event(tr, TriggerTiming::After, TriggerLevel::Row, item.event, &item.updated_cols))
+        .cloned()
+        .collect();
+    if matching.is_empty() {
+        return Ok(());
+    }
+    let now = *env.now.get_or_init(super::now);
+    let host = Host::new(env.shared, env.private, Some(now), env.deferred);
+    let shape = Arc::new(t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect());
+    let mut buf = Vec::new();
+    for tr in &matching {
+        if let Some((expr, _)) = &tr.when {
+            let allow_old = tr.events & TRIG_INSERT == 0;
+            let allow_new = tr.events & TRIG_DELETE == 0;
+            let lookup = CatalogCollations::new(w);
+            let bound = bind_when(t, TriggerLevel::Row, tr.events, expr, env.now, &lookup)?;
+            let row = when_row(allow_old, allow_new, item.old.as_deref(), item.new.as_deref(), &mut buf);
+            if eval_bool(&bound, row, None)? != Some(true) {
+                continue;
+            }
+        }
+        let func = resolve_function(w, env, &Name { text: tr.function.clone(), pos: 0 })?;
+        let meta = TriggerMeta {
+            name: &tr.name,
+            when: "AFTER",
+            level: "ROW",
+            op: item.event.op_name(),
+            table_id: t.id,
+            table_name: &t.name,
+            args: &tr.args,
+        };
+        host.call_trigger(w, env.settings, &func, &shape, meta, item.old.as_deref(), item.new.as_deref())?;
+    }
+    Ok(())
 }
 
 /// Sprawdza zapisane wyzwalacze w katalogu (dla `check_integrity`).
@@ -324,7 +464,7 @@ pub fn check(p: &mut dyn PageRead, tables: &[Table]) -> Result<()> {
             }
             if let Some((expr, _)) = &tr.when {
                 let lookup = CatalogCollations::new(p);
-                bind_when(t, tr.events, expr, &now, &lookup).map_err(|_| {
+                bind_when(t, tr.level, tr.events, expr, &now, &lookup).map_err(|_| {
                     crate::error::Error::Corruption(format!(
                         "trigger \"{}\" on table \"{}\" has an invalid WHEN condition",
                         tr.name, t.name

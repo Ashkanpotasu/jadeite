@@ -220,6 +220,14 @@ pub(crate) trait PageRead: Send {
     /// `pos`: indeks komórki z kluczem ([`POS_UNKNOWN`], gdy klucza nie ma albo pozycja nie jest znana);
     /// `rightmost`: czy liść jest skrajnie prawy w drzewie (wolno dopisywać za jego ostatnim kluczem).
     fn note_leaf(&mut self, _root: PageId, _leaf: PageId, _pos: u16, _rightmost: bool) {}
+    /// Czy to źródło stron pozwala zapisywać (czyli jest to [`WriteView`])?
+    fn is_writable(&self) -> bool {
+        false
+    }
+    /// Wykonuje `f` na [`WriteView`], jeśli to źródło stron jest zapisywalne. Zwraca `Ok(false)`, gdy jest tylko do odczytu.
+    fn write_with(&mut self, _f: &mut dyn FnMut(&mut WriteView<'_>) -> Result<()>) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Nieznana pozycja komórki w zapamiętanym liściu.
@@ -310,6 +318,12 @@ impl<T: PageRead + ?Sized> PageRead for &mut T {
     }
     fn note_leaf(&mut self, root: PageId, leaf: PageId, pos: u16, rightmost: bool) {
         (**self).note_leaf(root, leaf, pos, rightmost);
+    }
+    fn is_writable(&self) -> bool {
+        (**self).is_writable()
+    }
+    fn write_with(&mut self, f: &mut dyn FnMut(&mut WriteView<'_>) -> Result<()>) -> Result<bool> {
+        (**self).write_with(f)
     }
 }
 
@@ -1892,6 +1906,15 @@ impl PageRead for WriteView<'_> {
 
     fn note_leaf(&mut self, root: PageId, leaf: PageId, pos: u16, rightmost: bool) {
         self.leaf.note(root, LeafMemo { leaf, pos, rightmost });
+    }
+
+    fn is_writable(&self) -> bool {
+        true
+    }
+
+    fn write_with(&mut self, f: &mut dyn FnMut(&mut WriteView<'_>) -> Result<()>) -> Result<bool> {
+        f(self)?;
+        Ok(true)
     }
 }
 

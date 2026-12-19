@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (19 grudnia 2026): 0.8.0 opublikowana w Maven Central, wersja w repozytorium to `0.9.0-SNAPSHOT` (Java) i `0.9.0` (crate-y). 21a i 21b zatwierdzone.
-Funkcje i wyzwalacze: właściciel wybrał **wariant D, cały PL/pgSQL** (i zgodził się na format 24); kolejność kroków w [`docs/triggers.md`](docs/triggers.md). Kroki 21c, 21d i 21e gotowe, następny 21f (zmiany danych w funkcjach, wyzwalacze `AFTER` i `STATEMENT`, kaskady, limit głębokości). Głębszą rekurencję zrobimy na końcu, w 21i: mierzenie stosu wątku albo `stacker` (właściciel jeszcze nie wybrał, opis w `docs/triggers.md`).
+Funkcje i wyzwalacze: właściciel wybrał **wariant D, cały PL/pgSQL** (i zgodził się na format 24); kolejność kroków w [`docs/triggers.md`](docs/triggers.md). Kroki 21c, 21d, 21e i 21f gotowe, następny 21g (bloki `EXCEPTION`, `EXECUTE`, kursory, `DO`, procedury i `CALL`). Głębszą rekurencję zrobimy na końcu, w 21i: mierzenie stosu wątku albo `stacker` (właściciel jeszcze nie wybrał, opis w `docs/triggers.md`).
 **Wydania** (właściciel, 19 grudnia 2026): 0.9.0 nie wychodzi od razu po 0.8.0, a do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 Przy wydaniu 0.9.0 usuń `driver-class-name` z przykładów (README, `site/docs/index.md`, `getting-started.md`): do tego czasu zostaje, bo 0.8.0 go wymaga.
 
@@ -138,7 +138,7 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
    istniejący plik = błąd, w otwartej transakcji 25001 (jak `VACUUM`), w trybie serwerowym ścieżka ograniczona do katalogu serwera.
 2. ✅ **21b** Spring Boot bez `driver-class-name` (decyzja właściciela, 19 grudnia 2026): jedna klasa w JAR-ze sterownika wystarczyła dla Boota 2.7, 3 i 4. Rozszerzenia `.jdt` nie dopisujemy do ścieżki sami
    (istniejąca baza w pliku `baza` wyglądałaby po aktualizacji na pustą).
-3. Funkcje, wyzwalacze i procedury, cały PL/pgSQL (decyzja właściciela, 19 grudnia 2026; kroki 21c–21i w `docs/triggers.md`, wydanie dopiero po ostatnim): ✅ **21c** funkcje w języku SQL, ✅ **21d** PL/pgSQL, który liczy i czyta, ✅ **21e** wyzwalacze `BEFORE ... FOR EACH ROW`.
+3. Funkcje, wyzwalacze i procedury, cały PL/pgSQL (decyzja właściciela, 19 grudnia 2026; kroki 21c–21i w `docs/triggers.md`, wydanie dopiero po ostatnim): ✅ **21c** funkcje w języku SQL, ✅ **21d** PL/pgSQL, który liczy i czyta, ✅ **21e** wyzwalacze `BEFORE ... FOR EACH ROW`, ✅ **21f** zmiany danych w funkcjach, wyzwalacze `AFTER` i `STATEMENT`, kaskady, limit głębokości.
 
 Poza planem: dialekt MariaDB, Java 8/11, kilku piszących naraz.
 
@@ -235,9 +235,9 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/window.rs` | Funkcje okna: analiza OVER i liczenie po partycjach |
 | `src/sql/order.rs` | Kolejność INNER JOIN-ów (`reorder`, przy każdym wykonaniu) i opis planu dla `EXPLAIN` |
 | `src/sql/routine.rs` | Funkcje użytkownika (0.9.0, 21c): `Function`, `Vars` (argumenty widoczne w treści), wybór wariantu (`choose`), `CREATE`/`DROP`, wykonanie (`Host::call`: plan treści z pamięci, osobny `Cx`, limit stosu); testy `tests/functions.rs` |
-| `src/sql/plpgsql.rs` | PL/pgSQL (0.9.0, 21d): drzewo instrukcji (`Code`, `Stmt`, `Snippet` = kawałek SQL) i wykonanie (`Run`); testy `tests/plpgsql.rs` |
+| `src/sql/plpgsql.rs` | PL/pgSQL (0.9.0, 21d/21f): drzewo instrukcji (`Code`, `Stmt`, `Snippet` = kawałek SQL) i wykonanie (`Run`, w tym DML, `RETURNING INTO`, `FOR ... IN DML`, sekwencje); testy `tests/plpgsql.rs` |
 | `src/sql/parser/plpgsql.rs`, `plpgsql/conditions.rs` | Treść PL/pgSQL → `Code` (wyrażenia czyta zwykły parser); nazwy błędów PostgreSQL ↔ SQLState |
-| `src/sql/trigger.rs` | Wyzwalacze `BEFORE ... FOR EACH ROW` (0.9.0, 21e): `CREATE`/`DROP`/`ALTER ... RENAME TO`, `WHEN`, `BeforeRunner` (kolejność alfabetyczna, żywy `WriteView`), `check`; testy `tests/triggers.rs` |
+| `src/sql/trigger.rs` | Wyzwalacze `BEFORE`/`AFTER` `FOR EACH ROW`/`STATEMENT` (0.9.0, 21e/21f): `CREATE`/`DROP`/`ALTER ... RENAME TO`, `WHEN`, `BeforeRunner`, `fire_statement`, `fire_after_row`, `check`; testy `tests/triggers.rs` |
 | `src/sql/rowcmp.rs` | Krotki (0.7.0, 19d): `(a, b) op (c, d)`, `IN`, `IS NULL` zamieniane przy wiązaniu na zwykłe porównania; `(a, b) IN (SELECT ...)` = `SubqueryKind::CompareRow`; zgodność CI w `data/postgres/{rows,row_subquery}.sql` |
 | `src/sql/run.rs` | Wykonanie planu: `Cx` (źródło stron), `Query`, JOIN-y, podzapytania, grupowanie, sortowanie |
 | `src/sql/exec.rs` | INSERT/UPDATE/DELETE z indeksami i RETURNING, `Rows`, `Row` |
@@ -1067,9 +1067,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Funkcje skalarne: `to_date` bez roku → 22008 (PostgreSQL daje datę BC); regex backtrackuje, więc
   patologiczne wzorce (`(a*)*b`) są wolne;
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
-- Funkcje użytkownika (21c, 21d, 21e): `LANGUAGE sql` z jednym SELECT albo PL/pgSQL, który tylko czyta; jedna wartość, `void` albo `trigger` (tylko PL/pgSQL); rekurencja do ok. 30 poziomów (256 KiB stosu, `routine::MAX_STACK`) → 54001; w `RETURNING` tylko `IMMUTABLE`; funkcji wbudowanej nie można przeciążyć.
-- Wyzwalacze (21e): tylko `BEFORE ... FOR EACH ROW` (`INSERT`/`UPDATE [OF cols]`/`DELETE`, `WHEN`, argumenty, `NEW`/`OLD`/`TG_*`, `RETURN NULL`, `ALTER TRIGGER ... RENAME TO`, `DROP TRIGGER`). Brak `AFTER`, `FOR EACH STATEMENT`, `INSTEAD OF`, `CONSTRAINT TRIGGER`, `TRUNCATE`, `REFERENCING`, kaskad FK uruchamiających wyzwalacze i limitu głębokości wyzwalaczy poza limitem stosu (`0A000` przy `CREATE` dla nieobsługiwanej składni).
-- PL/pgSQL (21d): brak `EXCEPTION`, `EXECUTE`, kursorów, zmian danych, `nextval`, `RETURN NEXT/QUERY`, rekordu jako całej wartości i `RAISE` bez parametrów; `RAISE NOTICE`/`WARNING` liczy argumenty, ale nie dostarcza komunikatu;
+- Funkcje użytkownika (21c–21f): `LANGUAGE sql` (jedna lub więcej instrukcji, w tym DML i sekwencje w `VOLATILE`) albo PL/pgSQL; jedna wartość, `void` albo `trigger` (tylko PL/pgSQL); `SELECT` wywołujący funkcję piszącą dostaje pisarza (`Shared::calls_writer`, `Db::describe().writes`, `ReadTransaction` → `25006`); rekurencja do ok. 30 poziomów (256 KiB stosu, `routine::MAX_STACK`) → 54001; w `RETURNING` tylko `IMMUTABLE`; funkcji wbudowanej nie można przeciążyć.
+- Wyzwalacze (21e–21f): `BEFORE` i `AFTER`, `FOR EACH ROW` i `FOR EACH STATEMENT` (`INSERT`/`UPDATE [OF cols]`/`DELETE`, `WHEN`, argumenty, `NEW`/`OLD`/`TG_*`, `RETURN NULL`, `ALTER TRIGGER ... RENAME TO`, `DROP TRIGGER`), kaskady FK uruchamiające wyzwalacze wierszowe dzieci (nie `STATEMENT`), limit głębokości wyzwalaczy `MAX_TRIGGER_DEPTH = 32` (`54001`). Brak `INSTEAD OF`, `CONSTRAINT TRIGGER`, `TRUNCATE` i `REFERENCING` (`0A000` przy `CREATE`).
+- PL/pgSQL (21d, 21f): brak `EXCEPTION`, `EXECUTE`, kursorów, `RETURN NEXT/QUERY`, rekordu jako całej wartości i `RAISE` bez parametrów; `RAISE NOTICE`/`WARNING` liczy argumenty, ale nie dostarcza komunikatu;
   błędy bez numeru linii; `IF EXISTS (SELECT ...)` planuje za każdym razem od nowa; zachowanie nieporównane z prawdziwym PostgreSQL (21i).
 - Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak `ROWS FROM(...)`. W liście SELECT (20e) nie działają funkcje z kilkoma kolumnami (`jsonb_each`), bo nie mamy typu rekordowego (`0A000`); `INSERT ... VALUES` z taką funkcją i `DEFAULT` w tym samym wierszu → `0A000`.
   `LATERAL (SELECT ...)` nie może czytać zapytania zewnętrznego dalej niż tabele po lewej (`0A000`).

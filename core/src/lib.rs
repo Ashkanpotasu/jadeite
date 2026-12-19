@@ -51,7 +51,7 @@ mod wal;
 #[cfg(test)]
 mod crash_tests;
 
-use std::cell::RefCell;
+use std::sync::Mutex;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -372,7 +372,7 @@ impl Db {
         if !p.returns_rows() {
             return Err(sql::no_rows());
         }
-        if p.writes() {
+        if p.writes() || self.sql.calls_writer(&mut self.pager.snapshot().view(), false, p)? {
             // `FOR UPDATE` blokuje tylko na czas instrukcji: wiersze sprawdza z cudzymi blokadami (NOWAIT, SKIP LOCKED), nie zapisuje ich
             let nowait = p.lock().is_some_and(|l| l.nowait).then_some(Duration::ZERO);
             let rows = self.autocommit(owner, nowait, settings, |view| {
@@ -396,7 +396,7 @@ impl Db {
     /// Opisuje instrukcję SQL bez jej wykonania: liczba parametrów, czy zwraca wiersze i czy
     /// wymaga transakcji piszącej. Błąd składni wychodzi tutaj (z pozycją), jak przy wykonaniu.
     pub fn describe(&self, sql: &str) -> Result<StatementInfo> {
-        self.sql.describe(sql)
+        self.sql.describe_with(&mut self.pager.snapshot().view(), sql)
     }
 
     /// Iteruje po kluczach w zakresie, rosnąco (we własnym snapshocie).
@@ -829,7 +829,7 @@ impl<'db> Transaction<'db> {
 
     /// Instrukcja SQL w tej transakcji. Gdy trafi na cudzą blokadę wiersza, a transakcja jeszcze nic nie zmieniła, pisarz wraca
     /// na czas czekania (inni piszą dalej), a instrukcja wykonuje się od nowa; inaczej czeka z pisarzem w ręku.
-    fn sql<T>(&mut self, mut op: impl FnMut(&mut WriteView<'_>, &mut Scope, &RefCell<Deferred>) -> Result<T>) -> Result<T> {
+    fn sql<T>(&mut self, mut op: impl FnMut(&mut WriteView<'_>, &mut Scope, &Mutex<Deferred>) -> Result<T>) -> Result<T> {
         loop {
             let view = match &mut self.view {
                 Some(v) if !self.failed => v,
@@ -838,9 +838,9 @@ impl<'db> Transaction<'db> {
             let retry = self.savepoints.is_empty() && view.untouched();
             let guard = rowlock::enter(&self.db.locks, self.owner, false, retry);
             let before = retry.then(|| self.deferred.clone());
-            let deferred = RefCell::new(std::mem::take(&mut self.deferred));
+            let deferred = Mutex::new(std::mem::take(&mut self.deferred));
             let result = op(view, &mut self.scope, &deferred);
-            self.deferred = deferred.into_inner();
+            self.deferred = deferred.into_inner().unwrap_or_else(|e| e.into_inner());
             let blocker = rowlock::take_retry();
             drop(guard);
             if let (Err(_), Some(b)) = (&result, blocker) {

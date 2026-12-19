@@ -39,6 +39,8 @@ struct Pl<'a> {
     void: bool,
     return_type: ReturnType,
     conflict: Conflict,
+    has_writes: bool,
+    calls: Vec<String>,
 }
 
 pub fn parse(body: &str, args: &Vars, return_type: ReturnType) -> Result<Code> {
@@ -81,6 +83,8 @@ pub fn parse(body: &str, args: &Vars, return_type: ReturnType) -> Result<Code> {
         void,
         return_type,
         conflict: Conflict::Error,
+        has_writes: false,
+        calls: Vec::new(),
     };
     pl.options()?;
     let label = pl.label()?;
@@ -89,7 +93,7 @@ pub fn parse(body: &str, args: &Vars, return_type: ReturnType) -> Result<Code> {
     if pl.p.peek() != &Tok::Eof {
         return Err(pl.p.unexpected());
     }
-    Ok(Code::new(pl.vars, pl.levels, pl.conflict, pl.snippets, pl.args, void, body))
+    Ok(Code::new(pl.vars, pl.levels, pl.conflict, pl.snippets, pl.args, void, pl.has_writes, pl.calls, body))
 }
 
 fn syntax(message: impl Into<String>, pos: usize) -> Error {
@@ -251,10 +255,16 @@ impl Pl<'_> {
     #[inline(never)]
     fn snippet(&mut self, sql: &str) -> Result<Snippet> {
         let parsed = super::parse_within(sql, self.enclosing.len())?;
-        match &parsed.stmt {
-            Statement::Select(s) if !s.with.iter().any(|c| c.dml.is_some()) => {}
-            _ => return Err(changes_data()),
+        let modifying = match &parsed.stmt {
+            Statement::Select(s) => s.with.iter().any(|c| c.dml.is_some()),
+            Statement::Insert(_) | Statement::Update(_) | Statement::Delete { .. } | Statement::Merge(_) | Statement::With { .. } => true,
+            _ => return Err(sql_err("0A000", "this statement is not supported in a function")),
+        };
+        if modifying || parsed.sequences {
+            self.has_writes = true;
         }
+        let mut tables = Vec::new();
+        super::collect_calls(&parsed.stmt, &mut self.calls, &mut tables);
         check_query(&parsed, self.args)?;
         self.snippets += 1;
         Ok(Snippet::new(self.snippets - 1, parsed, self.scope()))
@@ -447,7 +457,10 @@ impl Pl<'_> {
             _ => return Err(self.p.unexpected()),
         };
         if DATA_CHANGES.contains(&word.as_str()) {
-            return Err(changes_data().or_at(self.p.pos()));
+            return self.dml();
+        }
+        if word == "with" && self.with_is_dml() {
+            return self.dml();
         }
         if LATER.contains(&word.as_str()) {
             return Err(self.p.unsupported(&format!("{} in a function", word.to_uppercase())));
@@ -638,10 +651,7 @@ impl Pl<'_> {
         if reverse {
             return Err(syntax("cannot specify REVERSE in query FOR loop", pos));
         }
-        if DATA_CHANGES.iter().any(|w| self.p.is_kw(w)) {
-            return Err(changes_data().or_at(self.p.pos()));
-        }
-        if !QUERY_START.iter().any(|w| self.p.is_kw(w)) && !self.p.is_op("(") {
+        if !DATA_CHANGES.iter().any(|w| self.p.is_kw(w)) && !QUERY_START.iter().any(|w| self.p.is_kw(w)) && !self.p.is_op("(") {
             return Err(self.p.unsupported("a FOR loop over a cursor"));
         }
         let query = self.p.i;
@@ -854,8 +864,110 @@ impl Pl<'_> {
         let sql = format!("{head} {tail}");
         Ok(Stmt::Select { query: self.snippet(&sql)?, into, strict })
     }
-}
 
-fn changes_data() -> Error {
-    sql_err("0A000", "changing data in a function is not supported yet")
+    /// Czy bieżące `WITH ...` kończy się instrukcją zmieniającą dane (`INSERT`/`UPDATE`/`DELETE`/`MERGE`)?
+    fn with_is_dml(&self) -> bool {
+        let mut i = self.p.i + 1;
+        let len = self.p.toks.len();
+        let word_at = |idx: usize| -> Option<&str> {
+            match self.p.toks.get(idx).map(|t| &t.tok) {
+                Some(Tok::Word(w)) => Some(w.as_str()),
+                _ => None,
+            }
+        };
+        if word_at(i) == Some("recursive") {
+            i += 1;
+        }
+        while i < len {
+            // nazwa CTE
+            i += 1;
+            // opcjonalna lista kolumn `(c1, c2)`
+            if matches!(self.p.toks.get(i).map(|t| &t.tok), Some(Tok::Op("("))) {
+                let mut depth = 0usize;
+                while i < len {
+                    match self.p.toks[i].tok {
+                        Tok::Op("(") => depth += 1,
+                        Tok::Op(")") => {
+                            depth -= 1;
+                            if depth == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            if word_at(i) != Some("as") {
+                return false;
+            }
+            i += 1;
+            if word_at(i) == Some("not") {
+                i += 1;
+            }
+            if word_at(i) == Some("materialized") {
+                i += 1;
+            }
+            if !matches!(self.p.toks.get(i).map(|t| &t.tok), Some(Tok::Op("("))) {
+                return false;
+            }
+            let mut depth = 0usize;
+            while i < len {
+                match self.p.toks[i].tok {
+                    Tok::Op("(") => depth += 1,
+                    Tok::Op(")") => {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if matches!(self.p.toks.get(i).map(|t| &t.tok), Some(Tok::Op(","))) {
+                i += 1;
+                continue;
+            }
+            return matches!(word_at(i), Some(w) if DATA_CHANGES.contains(&w));
+        }
+        false
+    }
+
+    /// `INSERT`/`UPDATE`/`DELETE`/`MERGE` (i `WITH ...` kończące się nimi), z opcjonalnym `RETURNING ... INTO [STRICT] cel`.
+    #[inline(never)]
+    fn dml(&mut self) -> Result<Stmt> {
+        let start = self.p.i;
+        let mut depth = 0usize;
+        let mut saw_returning = false;
+        let mut into_at = None;
+        loop {
+            match self.p.peek() {
+                Tok::Eof => return Err(self.p.unexpected()),
+                Tok::Op(";") if depth == 0 => break,
+                Tok::Op("(") => depth += 1,
+                Tok::Op(")") => depth = depth.saturating_sub(1),
+                Tok::Word(w) if depth == 0 && w == "returning" => saw_returning = true,
+                Tok::Word(w) if depth == 0 && saw_returning && w == "into" => {
+                    into_at = Some(self.p.i);
+                    break;
+                }
+                _ => {}
+            }
+            self.p.advance();
+        }
+        let Some(into_idx) = into_at else {
+            let text = self.p.sql[self.p.toks[start].pos..self.p.toks[self.p.i - 1].end].to_string();
+            return Ok(Stmt::Dml { query: self.snippet(&text)?, into: None });
+        };
+        let head = &self.p.sql[self.p.toks[start].pos..self.p.toks[into_idx].pos];
+        self.p.advance(); // INTO
+        let strict = self.p.eat_kw("strict");
+        let target = self.target()?;
+        let tail = if self.p.is_op(";") { "" } else { self.text_until(&[";"])? };
+        let sql = format!("{head} {tail}");
+        Ok(Stmt::Dml { query: self.snippet(&sql)?, into: Some((target, strict)) })
+    }
 }

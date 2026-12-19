@@ -57,7 +57,8 @@ mod view;
 mod window;
 mod zone;
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::OnceCell;
+use std::sync::Mutex;
 use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -345,6 +346,34 @@ impl Prepared {
 }
 
 impl Shared {
+    /// Czy `SELECT` (także przez widoki lub inne funkcje) może wywołać funkcję, która zmienia dane lub sekwencje?
+    pub fn calls_writer(&self, p: &mut dyn PageRead, private: bool, prepared: &Prepared) -> Result<bool> {
+        self.stmt_calls_writer(p, private, &prepared.0.stmt)
+    }
+
+    pub(crate) fn stmt_calls_writer(&self, p: &mut dyn PageRead, private: bool, stmt: &ast::Statement) -> Result<bool> {
+        if !matches!(stmt, ast::Statement::Select(_)) {
+            return Ok(false);
+        }
+        let writing = self.objects.writing_objects(p, private)?;
+        if writing.0.is_empty() {
+            return Ok(false);
+        }
+        let (mut calls, mut tables) = (Vec::new(), Vec::new());
+        parser::collect_calls(stmt, &mut calls, &mut tables);
+        Ok(calls.iter().any(|c| writing.0.contains(c)) || tables.iter().any(|t| writing.1.contains(t)))
+    }
+
+    /// Opis instrukcji z uwzględnieniem funkcji zapisujących (dla `Db::describe` i sterownika JDBC).
+    pub fn describe_with(&self, p: &mut dyn PageRead, sql: &str) -> Result<StatementInfo> {
+        let mut info = self.describe(sql)?;
+        if !info.writes {
+            let parsed = self.parse(sql)?;
+            info.writes = self.calls_writer(p, false, &Prepared(parsed))?;
+        }
+        Ok(info)
+    }
+
     /// Opis instrukcji bez wykonywania (dla sterownika JDBC: czy otworzyć transakcję piszącą).
     pub fn describe(&self, sql: &str) -> Result<StatementInfo> {
         let p = Prepared(self.parse(sql)?);
@@ -401,7 +430,7 @@ impl Shared {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         routine::enter();
         let _zone = zone::enter(&settings.zone);
-        let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None, changes: None, deferred: None };
+        let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None, changes: None, deferred: None, vars: None };
         if let Some(l) = p.lock() {
             let msg = format!("cannot execute SELECT {} in a read-only transaction", l.clause);
             return Err(sql_err("25006", msg));
@@ -423,7 +452,7 @@ impl Shared {
         let clock = OnceCell::new();
         routine::enter();
         let _zone = zone::enter(&settings.zone);
-        let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None, deferred: None };
+        let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None, deferred: None, vars: None };
         exec::describe(p, env, &prepared.0.stmt, prepared.returns_rows()).map_err(|e| e.with_char_position(sql))
     }
 
@@ -460,21 +489,21 @@ impl Shared {
         params: &[Value],
         started: Option<i64>,
         settings: &Settings,
-        deferred: Option<&RefCell<Deferred>>,
+        deferred: Option<&Mutex<Deferred>>,
     ) -> Result<(u64, Option<Rows<'static>>)> {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         routine::enter();
         let _zone = zone::enter(&settings.zone);
-        let env = exec::Env { shared: self, params, now: &clock, private: w.schema_changed(), settings, ctes: None, changes: None, deferred };
+        let env = exec::Env { shared: self, params, now: &clock, private: w.schema_changed(), settings, ctes: None, changes: None, deferred, vars: None };
         let out = exec::execute(w, env, &p.0).map_err(|e| e.with_char_position(sql))?;
         Ok((out.count, out.rows.map(|r| r.in_zone(&settings.zone))))
     }
 
     /// Sprawdzenia odłożone do końca transakcji (`DEFERRABLE`), tuż przed jej zatwierdzeniem.
-    pub fn check_deferred(&self, w: &mut WriteView, settings: &Settings, deferred: &RefCell<Deferred>) -> Result<()> {
+    pub fn check_deferred(&self, w: &mut WriteView, settings: &Settings, deferred: &Mutex<Deferred>) -> Result<()> {
         let clock = OnceCell::new();
         let _zone = zone::enter(&settings.zone);
-        let env = exec::Env { shared: self, params: &[], now: &clock, private: w.schema_changed(), settings, ctes: None, changes: None, deferred: None };
+        let env = exec::Env { shared: self, params: &[], now: &clock, private: w.schema_changed(), settings, ctes: None, changes: None, deferred: None, vars: None };
         foreign::check_deferred(w, env, deferred, true)
     }
 }

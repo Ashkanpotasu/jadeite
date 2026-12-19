@@ -5922,7 +5922,23 @@ fn deepest_inputs_fit_on_a_small_stack() {
     queries.push("CREATE TABLE trig_t (id INT PRIMARY KEY)".into());
     queries.push("CREATE FUNCTION trig_f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM endless(1); RETURN NEW; END'".into());
     queries.push("CREATE TRIGGER trig_t_bi BEFORE INSERT ON trig_t FOR EACH ROW EXECUTE FUNCTION trig_f()".into());
-    let overflow = ["SELECT endless(1)", "SELECT wide(1)", "SELECT spiral(1)", "SELECT chain(1)", "SELECT wide_chain(1)", &outside, "INSERT INTO trig_t VALUES (1) RETURNING id"];
+    queries.push("CREATE TABLE trig_rec_b (id SERIAL PRIMARY KEY)".into());
+    queries.push("CREATE FUNCTION trig_rec_bf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO trig_rec_b DEFAULT VALUES; RETURN NEW; END'".into());
+    queries.push("CREATE TRIGGER trig_rec_b_bi BEFORE INSERT ON trig_rec_b FOR EACH ROW EXECUTE FUNCTION trig_rec_bf()".into());
+    queries.push("CREATE TABLE trig_rec_a (id SERIAL PRIMARY KEY)".into());
+    queries.push("CREATE FUNCTION trig_rec_af() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO trig_rec_a DEFAULT VALUES; RETURN NULL; END'".into());
+    queries.push("CREATE TRIGGER trig_rec_a_ai AFTER INSERT ON trig_rec_a FOR EACH ROW EXECUTE FUNCTION trig_rec_af()".into());
+    let overflow = [
+        "SELECT endless(1)",
+        "SELECT wide(1)",
+        "SELECT spiral(1)",
+        "SELECT chain(1)",
+        "SELECT wide_chain(1)",
+        &outside,
+        "INSERT INTO trig_t VALUES (1) RETURNING id",
+        "INSERT INTO trig_rec_b DEFAULT VALUES RETURNING id",
+        "INSERT INTO trig_rec_a DEFAULT VALUES RETURNING id",
+    ];
     let db = Db::memory().unwrap();
     std::thread::scope(|s| {
         std::thread::Builder::new()

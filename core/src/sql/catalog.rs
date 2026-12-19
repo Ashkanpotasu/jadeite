@@ -41,7 +41,7 @@
 //! Parametr typu: długość VARCHAR; NUMERIC: precyzja * 65536 + skala (0 = brak); czas: cyfry ułamka sekundy.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -825,9 +825,11 @@ fn encode_table(t: &Table) -> Vec<u8> {
         put_str(&mut out, &tr.name);
         out.push(match tr.timing {
             TriggerTiming::Before => 0,
+            TriggerTiming::After => 1,
         });
         out.push(match tr.level {
             TriggerLevel::Row => 0,
+            TriggerLevel::Statement => 1,
         });
         out.push(tr.events);
         put_list(&mut out, &tr.columns);
@@ -1089,10 +1091,12 @@ fn decode_table_in(name: &str, data: &[u8], lookup: Option<&dyn Lookup>) -> Resu
             let tname = r.string()?;
             let timing = match r.u8()? {
                 0 => TriggerTiming::Before,
+                1 => TriggerTiming::After,
                 _ => return Err(corrupt()),
             };
             let level = match r.u8()? {
                 0 => TriggerLevel::Row,
+                1 => TriggerLevel::Statement,
                 _ => return Err(corrupt()),
             };
             let events = r.u8()?;
@@ -1764,6 +1768,8 @@ struct Known {
     functions: HashMap<String, Arc<[Arc<Function>]>>,
     /// Tabela → tabele, które mają do niej klucz obcy. `None` = jeszcze nie policzone.
     referrers: Option<HashMap<String, Arc<[Arc<Table>]>>>,
+    /// Nazwy funkcji i widoków, których wywołanie/czytanie może zapisać do bazy (punkt stały na wersję schematu).
+    writing: Option<Arc<(HashSet<String>, HashSet<String>)>>,
 }
 
 impl Objects {
@@ -1831,6 +1837,68 @@ impl Objects {
             self.remember(version, |k| k.referrers = Some(map));
         }
         Ok(found)
+    }
+
+    /// Zbiory nazw (funkcje, widoki), które mogą zmieniać dane (także pośrednio przez inne funkcje lub widoki).
+    pub fn writing_objects(&self, p: &mut dyn PageRead, private: bool) -> Result<Arc<(HashSet<String>, HashSet<String>)>> {
+        let version = p.header().schema_version;
+        if !private && let Some(w) = self.known(version, |k| k.writing.clone()) {
+            return Ok(w);
+        }
+        let funcs = load_all_functions(p)?;
+        let mut writing_fns: HashSet<String> = funcs
+            .iter()
+            .filter(|f| f.volatility == Volatility::Volatile && f.direct_writes)
+            .map(|f| f.name().to_string())
+            .collect();
+        if !writing_fns.is_empty() {
+            loop {
+                let mut changed = false;
+                for f in &funcs {
+                    if f.volatility == Volatility::Volatile
+                        && !writing_fns.contains(f.name())
+                        && f.calls.iter().any(|c| writing_fns.contains(c))
+                    {
+                        writing_fns.insert(f.name().to_string());
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        let mut writing_views: HashSet<String> = HashSet::new();
+        if !writing_fns.is_empty() {
+            let views = load_all_views(p)?;
+            let view_refs: Vec<(String, Vec<String>, Vec<String>)> = views
+                .into_iter()
+                .map(|v| {
+                    let (mut calls, mut tables) = (Vec::new(), Vec::new());
+                    super::parser::collect_calls(&super::ast::Statement::Select(Box::new(v.query)), &mut calls, &mut tables);
+                    (v.name, calls, tables)
+                })
+                .collect();
+            loop {
+                let mut changed = false;
+                for (name, calls, tables) in &view_refs {
+                    if !writing_views.contains(name)
+                        && (calls.iter().any(|c| writing_fns.contains(c)) || tables.iter().any(|t| writing_views.contains(t)))
+                    {
+                        writing_views.insert(name.clone());
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        let result = Arc::new((writing_fns, writing_views));
+        if !private {
+            self.remember(version, |k| k.writing = Some(result.clone()));
+        }
+        Ok(result)
     }
 
     /// Warianty funkcji użytkownika o tej nazwie.

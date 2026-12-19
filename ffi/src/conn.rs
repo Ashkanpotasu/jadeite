@@ -191,6 +191,7 @@ impl Conn {
     fn describe_cached(&mut self, sql: &str) -> Result<StatementInfo, Error> {
         if let Some((cached, info)) = &self.described
             && cached.as_ref() == sql
+            && !(!self.autocommit && self.writer.is_none() && info.returns_rows && !info.writes)
         {
             return Ok(info.clone());
         }

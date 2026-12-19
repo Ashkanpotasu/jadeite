@@ -7,13 +7,14 @@
 //! funkcja czyta, jest dozwolone, a błąd daje dopiero następne wywołanie.
 
 use std::cell::{Cell, OnceCell};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::ast::{CreateFunction, FunctionRef, Language, Name, ReturnType, Select, Statement, Volatility};
 use super::catalog;
 use super::ddl::CASCADE_HINT;
-use super::exec::{Env, set_detail};
+use super::exec::{self, Env, set_detail};
 use super::expr::{self, Bound, RunSubquery, Session, Ty, Typed, coerce, typed};
+use super::foreign::Deferred;
 use super::parser::{self, Parsed, PlanKey, SharedPlan};
 use super::plan::{self, Context};
 use super::plpgsql;
@@ -37,11 +38,37 @@ const MAX_STACK: usize = if cfg!(debug_assertions) { 1024 * 1024 } else { 256 * 
 /// wypaść tuż przed [`MAX_STACK`]. Dlatego te dwa etapy same pilnują tej, dalszej granicy ([`check_depth`]).
 const HARD_STACK: usize = if cfg!(debug_assertions) { 6 * 1024 * 1024 } else { 384 * 1024 };
 
+/// Największa głębokość zagnieżdżonych wyzwalaczy (jak w PostgreSQL: 32).
+pub const MAX_TRIGGER_DEPTH: usize = 32;
+
 thread_local! {
     /// Adres, poniżej którego nie wolno zejść ze stosem; 0 = poza treścią funkcji, gdzie wystarczają limity zagnieżdżenia.
     static FLOOR: Cell<usize> = const { Cell::new(0) };
     /// Adres stosu na początku instrukcji albo `Rows::next`.
     static ENTRY: Cell<usize> = const { Cell::new(0) };
+    /// Bieżąca głębokość zagnieżdżonych wywołań wyzwalaczy.
+    static TRIGGER_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Pilnuje limitu zagnieżdżenia wyzwalaczy ([`MAX_TRIGGER_DEPTH`]).
+pub struct TriggerGuard;
+
+impl TriggerGuard {
+    pub fn enter() -> Result<TriggerGuard> {
+        let next = TRIGGER_DEPTH.get() + 1;
+        if next > MAX_TRIGGER_DEPTH {
+            return Err(sql_err("54001", "stack depth limit exceeded")
+                .with_hint("Trigger calls are nested too deeply; check triggers for infinite recursion."));
+        }
+        TRIGGER_DEPTH.set(next);
+        Ok(TriggerGuard)
+    }
+}
+
+impl Drop for TriggerGuard {
+    fn drop(&mut self) {
+        TRIGGER_DEPTH.set(TRIGGER_DEPTH.get().saturating_sub(1));
+    }
 }
 
 /// Zapamiętuje, gdzie na stosie zaczyna się praca silnika. Wywołanie może stać w głębi innego wyrażenia, a ono też zajmuje stos.
@@ -94,12 +121,18 @@ pub struct Function {
     pub strict: bool,
     pub language: Language,
     pub body: String,
+    /// Czy treść funkcji zawiera bezpośrednie zmiany danych albo operacje na sekwencjach.
+    pub direct_writes: bool,
+    /// Nazwy innych funkcji wołanych w treści (wykrywanie pośrednich zapisów).
+    pub calls: Vec<String>,
     code: Code,
 }
 
 /// Sparsowana treść; tu też leżą jej zapamiętane plany.
 enum Code {
     Sql(Box<Parsed>),
+    /// Funkcja SQL z wieloma instrukcjami, DML albo sekwencjami.
+    SqlMany(Vec<Parsed>),
     PlPgSql(Box<plpgsql::Code>),
 }
 
@@ -148,6 +181,31 @@ impl Names for Vars {
     }
 }
 
+/// Argumenty funkcji SQL jako stałe (dla DML w `Code::SqlMany`).
+pub struct LiveVars<'a> {
+    pub vars: &'a Vars,
+    pub values: &'a [Value],
+}
+
+impl Names for LiveVars<'_> {
+    fn param(&self, i: usize) -> Result<Typed> {
+        let (_, ty) = self.vars.list.get(i).ok_or_else(|| sql_err("42P02", format!("there is no parameter ${}", i + 1)))?;
+        let val = self.values.get(i).cloned().unwrap_or(Value::Null);
+        Ok((Bound::Const(val), Ty::Is(*ty), Derivation::for_ty(Ty::Is(*ty))))
+    }
+
+    fn find(&self, table: Option<&Name>, name: &Name) -> Result<Option<Typed>> {
+        if table.is_some_and(|t| t.text != self.vars.owner) {
+            return Ok(None);
+        }
+        self.vars.list.iter().position(|(n, _)| !n.is_empty() && *n == name.text).map(|i| self.param(i)).transpose()
+    }
+
+    fn conflict(&self) -> Conflict {
+        Conflict::Column
+    }
+}
+
 impl std::fmt::Debug for Function {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.signature())
@@ -161,15 +219,19 @@ impl Function {
             return Err(sql_err("42P13", "SQL functions cannot return type trigger"));
         }
         let _guard = Guard::new();
-        let code = match language {
-            Language::Sql => Code::Sql(Box::new(sql_body(&body, return_type, vars.list.len())?)),
-            Language::PlPgSql => Code::PlPgSql(Box::new(parser::plpgsql::parse(&body, &vars, return_type)?)),
+        let (code, direct_writes, calls) = match language {
+            Language::Sql => parse_sql_body(&body, return_type, volatility, vars.list.len())?,
+            Language::PlPgSql => {
+                let c = parser::plpgsql::parse(&body, &vars, return_type)?;
+                let (dw, calls) = (c.has_writes, c.calls.clone());
+                (Code::PlPgSql(Box::new(c)), dw, calls)
+            }
         };
         let returns = match return_type {
             ReturnType::Value(t) => t,
             ReturnType::Void | ReturnType::Trigger => DataType::Text,
         };
-        Ok(Function { vars, return_type, returns, volatility, strict, language, body, code })
+        Ok(Function { vars, return_type, returns, volatility, strict, language, body, direct_writes, calls, code })
     }
 
     pub fn is_void(&self) -> bool {
@@ -202,30 +264,75 @@ fn query(parsed: &Parsed) -> &Select {
     }
 }
 
-fn sql_body(body: &str, returns: ReturnType, args: usize) -> Result<Parsed> {
-    let parsed = parser::parse(body)?;
-    match &parsed.stmt {
-        Statement::Select(s) if !s.with.iter().any(|c| c.dml.is_some()) => {}
-        Statement::Empty => {
-            let shown = match returns {
-                ReturnType::Value(t) => t.base_name(),
-                ReturnType::Void => "void",
-                ReturnType::Trigger => "trigger",
-            };
-            let mut e = sql_err("42P13", format!("return type mismatch in function declared to return {shown}"));
-            set_detail(&mut e, "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.".into());
-            return Err(e);
-        }
-        _ => return Err(sql_err("0A000", "a function that is not a single SELECT is not supported yet")),
+fn is_modifying(p: &Parsed) -> bool {
+    p.sequences
+        || matches!(
+            &p.stmt,
+            Statement::Insert(_) | Statement::Update(_) | Statement::Delete { .. } | Statement::Merge(_) | Statement::With { .. }
+        )
+        || matches!(&p.stmt, Statement::Select(s) if s.with.iter().any(|c| c.dml.is_some()))
+}
+
+fn returns_rows(stmt: &Statement) -> bool {
+    let stmt = match stmt {
+        Statement::With { body, .. } => body,
+        s => s,
+    };
+    match stmt {
+        Statement::Select(_) => true,
+        Statement::Insert(i) => !i.returning.is_empty(),
+        Statement::Update(u) => !u.returning.is_empty(),
+        Statement::Delete { returning, .. } => !returning.is_empty(),
+        Statement::Merge(m) => !m.returning.is_empty(),
+        _ => false,
     }
-    check_query(&parsed, args)?;
-    Ok(parsed)
+}
+
+fn parse_sql_body(body: &str, returns: ReturnType, volatility: Volatility, args: usize) -> Result<(Code, bool, Vec<String>)> {
+    let mut stmts = parser::parse_many(body)?;
+    if stmts.is_empty() {
+        let shown = match returns {
+            ReturnType::Value(t) => t.base_name(),
+            ReturnType::Void => "void",
+            ReturnType::Trigger => "trigger",
+        };
+        let mut e = sql_err("42P13", format!("return type mismatch in function declared to return {shown}"));
+        set_detail(&mut e, "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.".into());
+        return Err(e);
+    }
+    let mut direct_writes = false;
+    let mut calls = Vec::new();
+    let mut tables = Vec::new();
+    for p in &stmts {
+        match &p.stmt {
+            Statement::Select(_)
+            | Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete { .. }
+            | Statement::Merge(_)
+            | Statement::With { .. } => {}
+            _ => return Err(sql_err("0A000", "this statement is not supported in a SQL function")),
+        }
+        check_query(p, args)?;
+        if is_modifying(p) {
+            if volatility != Volatility::Volatile {
+                return Err(sql_err("0A000", "data-modifying statements and sequence functions are not allowed in a non-volatile function"));
+            }
+            direct_writes = true;
+        }
+        parser::collect_calls(&p.stmt, &mut calls, &mut tables);
+    }
+    if stmts.len() == 1 && !direct_writes {
+        Ok((Code::Sql(Box::new(stmts.pop().expect("len == 1"))), false, calls))
+    } else {
+        Ok((Code::SqlMany(stmts), direct_writes, calls))
+    }
 }
 
 /// Czego nie może zawierać zapytanie w treści funkcji, w każdym języku.
 pub fn check_query(parsed: &Parsed, args: usize) -> Result<()> {
-    if parsed.sequences || parsed.lock.is_some() {
-        return Err(sql_err("0A000", "a function with nextval(), setval(), pg_create_restore_point() or FOR UPDATE is not supported yet"));
+    if parsed.lock.is_some() {
+        return Err(sql_err("0A000", "a function with FOR UPDATE is not supported yet"));
     }
     if parsed.params > args {
         return Err(sql_err("42P02", format!("there is no parameter ${}", parsed.params)));
@@ -387,16 +494,34 @@ pub struct Host<'a> {
     pub now: OnceLock<i64>,
     /// Początek liczenia stosu ([`stack_base`]), ten sam dla wywołań jednego w drugim.
     pub base: Option<usize>,
+    /// Sprawdzenia odkładane do końca transakcji (dziedziczone przez zapisy wewnątrz funkcji/wyzwalacza).
+    pub deferred: Option<&'a Mutex<Deferred>>,
+    /// W funkcji `STABLE`/`IMMUTABLE` (lub wołanej z niej) zapisy i `nextval` są zabronione (`0A000`).
+    pub read_only_fn: bool,
 }
 
 impl<'a> Host<'a> {
-    pub fn new(shared: &'a Shared, private: bool, now: Option<i64>) -> Host<'a> {
-        Host { shared, private, now: now.map_or_else(OnceLock::new, OnceLock::from), base: None }
+    pub fn new(shared: &'a Shared, private: bool, now: Option<i64>, deferred: Option<&'a Mutex<Deferred>>) -> Host<'a> {
+        Host {
+            shared,
+            private,
+            now: now.map_or_else(OnceLock::new, OnceLock::from),
+            base: None,
+            deferred,
+            read_only_fn: false,
+        }
     }
 
     /// To samo dla treści funkcji: ta sama chwila `now()` i początek stosu.
-    pub fn nested(&self, now: i64, base: usize) -> Host<'a> {
-        Host { shared: self.shared, private: self.private, now: OnceLock::from(now), base: Some(base) }
+    pub fn nested(&self, now: i64, base: usize, read_only_fn: bool) -> Host<'a> {
+        Host {
+            shared: self.shared,
+            private: self.private,
+            now: OnceLock::from(now),
+            base: Some(base),
+            deferred: self.deferred,
+            read_only_fn: self.read_only_fn || read_only_fn,
+        }
     }
 
     /// Wykonuje treść funkcji; wynik to pierwsza kolumna pierwszego wiersza albo NULL.
@@ -407,9 +532,11 @@ impl<'a> Host<'a> {
         check_stack(base)?;
         let _guard = Guard::new();
         let now = *self.now.get_or_init(super::now);
+        let ro = self.read_only_fn || f.volatility != Volatility::Volatile;
         match &f.code {
-            Code::Sql(parsed) => self.run(source, settings, f, parsed, args, now, base),
-            Code::PlPgSql(code) => plpgsql::call(self, source, settings, f, code, args, now, base),
+            Code::Sql(parsed) => self.run(source, settings, f, parsed, args, now, base, ro),
+            Code::SqlMany(stmts) => self.run_many(source, settings, f, stmts, args, now, base, ro),
+            Code::PlPgSql(code) => plpgsql::call(&self.nested(now, base, ro), source, settings, f, code, args, now, base),
         }
         .map_err(without_position)
     }
@@ -427,28 +554,133 @@ impl<'a> Host<'a> {
         old: Option<&[Value]>,
         new: Option<&[Value]>,
     ) -> Result<Option<Vec<Value>>> {
+        let _depth = TriggerGuard::enter()?;
         interrupt::check()?;
         let base = self.base.unwrap_or_else(stack_base);
         check_stack(base)?;
         let _guard = Guard::new();
         let now = *self.now.get_or_init(super::now);
+        let ro = self.read_only_fn || f.volatility != Volatility::Volatile;
         let Code::PlPgSql(code) = &f.code else {
             return Err(sql_err("42804", format!("function {} must return type trigger", f.signature())));
         };
-        plpgsql::call_trigger(self, source, settings, f, code, table_shape, meta, old, new, now, base)
+        plpgsql::call_trigger(&self.nested(now, base, ro), source, settings, f, code, table_shape, meta, old, new, now, base)
             .map_err(without_position)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run(&self, source: &mut dyn PageRead, settings: &Settings, f: &Function, parsed: &Parsed, args: Vec<Value>, now: i64, base: usize) -> Result<Value> {
+    fn run(
+        &self,
+        source: &mut dyn PageRead,
+        settings: &Settings,
+        f: &Function,
+        parsed: &Parsed,
+        args: Vec<Value>,
+        now: i64,
+        base: usize,
+        ro: bool,
+    ) -> Result<Value> {
         let plan = self.plan(source, settings, f, parsed, now)?;
-        let cx = Cx::with_params(Source::Borrowed(source), args.into()).with_settings(settings).with_host(self.nested(now, base));
+        let cx = Cx::with_params(Source::Borrowed(source), args.into()).with_settings(settings).with_host(self.nested(now, base, ro));
         let first = Query::new(plan).next(&cx)?;
         if f.is_void() {
             return Ok(Value::Null);
         }
         let value = first.and_then(|row| row.into_iter().next()).unwrap_or(Value::Null);
         cast(value, f.returns, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_many(
+        &self,
+        source: &mut dyn PageRead,
+        settings: &Settings,
+        f: &Function,
+        stmts: &[Parsed],
+        args: Vec<Value>,
+        now: i64,
+        base: usize,
+        ro: bool,
+    ) -> Result<Value> {
+        let live = LiveVars { vars: &f.vars, values: &args };
+        let clock = OnceCell::from(now);
+        let mut last = Value::Null;
+        for (i, parsed) in stmts.iter().enumerate() {
+            let is_last = i + 1 == stmts.len();
+            let modifying = is_modifying(parsed);
+            if modifying && ro {
+                return Err(sql_err("0A000", "data-modifying statements and sequence functions are not allowed in a non-volatile function"));
+            }
+            if source.is_writable() {
+                let mut result = Ok(Value::Null);
+                source.write_with(&mut |w| {
+                    let env = Env {
+                        shared: self.shared,
+                        params: &[],
+                        now: &clock,
+                        private: w.schema_changed(),
+                        settings,
+                        ctes: None,
+                        changes: None,
+                        deferred: self.deferred,
+                        vars: Some(&live),
+                    };
+                    match exec::execute_in_fn(w, env, parsed) {
+                        Ok(out) => {
+                            if is_last && !f.is_void() {
+                                if let Some(mut rows) = out.rows {
+                                    if let Some(row) = rows.next().transpose()? {
+                                        result = Ok(row.into_values().into_iter().next().unwrap_or(Value::Null));
+                                    }
+                                } else {
+                                    result = Err(sql_err("42P13", format!("return type mismatch in function declared to return {}", f.returns.base_name())));
+                                }
+                            }
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                })?;
+                let val = result?;
+                if is_last {
+                    last = val;
+                }
+            } else {
+                if modifying {
+                    return Err(sql_err("25006", "cannot change data in a read-only transaction"));
+                }
+                let Statement::Select(s) = &parsed.stmt else {
+                    return Err(sql_err("25006", "cannot change data in a read-only transaction"));
+                };
+                let env = Env {
+                    shared: self.shared,
+                    params: &[],
+                    now: &clock,
+                    private: self.private,
+                    settings,
+                    ctes: None,
+                    changes: None,
+                    deferred: self.deferred,
+                    vars: Some(&live),
+                };
+                let session = Session::new(&mut *source, &self.shared.objects, self.private, false);
+                let (plan, columns) = plan::select(Context { vars: Some(&live), ..env.context(&session) }, s, &[])?;
+                if is_last && !f.is_void() {
+                    check_result(f, &columns)?;
+                }
+                drop(session);
+                let cx = Cx::new(Source::Borrowed(&mut *source)).with_settings(settings).with_host(self.nested(now, base, ro));
+                let first = Query::new(Arc::new(plan)).next(&cx)?;
+                if is_last && !f.is_void() {
+                    last = first.and_then(|row| row.into_iter().next()).unwrap_or(Value::Null);
+                }
+            }
+        }
+        if f.is_void() {
+            Ok(Value::Null)
+        } else {
+            cast(last, f.returns, false)
+        }
     }
 
     /// Plan treści: zapamiętany w opisie funkcji albo nowy.
@@ -463,7 +695,7 @@ impl<'a> Host<'a> {
             return Ok(k.plan.clone());
         }
         let clock = OnceCell::from(now);
-        let env = Env { shared: self.shared, params: &[], now: &clock, private: self.private, settings, ctes: None, changes: None, deferred: None };
+        let env = Env { shared: self.shared, params: &[], now: &clock, private: self.private, settings, ctes: None, changes: None, deferred: self.deferred, vars: None };
         let session = Session::new(source, &self.shared.objects, self.private, false);
         let (plan, columns) = plan::select(Context { vars: Some(&f.vars), ..env.context(&session) }, query(parsed), &[])?;
         // tabela zmieniona od utworzenia funkcji mogła zmienić typ wyniku
@@ -569,6 +801,16 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
         Code::Sql(parsed) => {
             let (_, columns) = plan::select(Context { vars: Some(&new.vars), ..env.context(&session) }, query(parsed), &[]).map_err(without_position)?;
             check_result(&new, &columns)?;
+        }
+        Code::SqlMany(stmts) => {
+            if !new.is_void()
+                && let Some(last) = stmts.last()
+                && !returns_rows(&last.stmt)
+            {
+                let mut e = sql_err("42P13", format!("return type mismatch in function declared to return {}", new.returns.base_name()));
+                set_detail(&mut e, "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.".into());
+                return Err(e);
+            }
         }
         // jak w PostgreSQL: zapytania w treści wiążemy dopiero przy wykonaniu, więc tabele mogą powstać później
         Code::PlPgSql(code) => code.check(&session).map_err(without_position)?,

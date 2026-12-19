@@ -7,20 +7,21 @@
 //! wtedy same klucze, a nie wynik, więc liczy się stan na końcu. UNIQUE DEFERRABLE ma zwykły indeks (ten sam klucz może
 //! w nim być wiele razy), a powtórzenia szuka [`KeyCheck`], tak samo jak brakującego wiersza nadrzędnego.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use super::ast::{Action, BinOp, Deferral, Name};
+use super::ast::{Action, BinOp, Deferral, Name, TriggerTiming};
 use super::catalog::{self, ForeignKey, Index, Table};
 use super::codec::{index_prefix, index_target, push_key_collated, push_part};
 use super::collation::Collation;
 use super::access::equality_access;
-use super::exec::{Env, default_expr, delete_rows, duplicate, key_text, matching_up_to, set_detail, update_rows};
+use super::exec::{Env, bind_checks, default_expr, delete_one_row, delete_rows, duplicate, key_text, matching_up_to, set_detail, update_one_row, update_rows};
 use super::run::{group_key, group_key_with};
 use super::expr::{Binder, Bound, Session, eval};
+use super::trigger::{self, AfterRow, AfterStmt, BeforeRunner, Event};
 use super::types::{Value, cast};
 use crate::btree::{BTree, Iter, Root, Source, prefix_end};
+use crate::cache::lock;
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::{PageRead, WriteView};
 use crate::rowlock::{self, Mode};
@@ -29,6 +30,8 @@ use crate::rowlock::{self, Mode};
 pub struct Effects {
     cascades: Vec<Cascade>,
     checks: Vec<KeyCheck>,
+    after_rows: Vec<AfterRow>,
+    after_stmts: Vec<AfterStmt>,
 }
 
 /// Klucze, które zniknęły z tabeli docelowej: stary → nowy (`None` = wiersz usunięto).
@@ -153,10 +156,24 @@ fn still_referenced(child: &Table, f: &ForeignKey, key: &[Value]) -> Error {
 }
 
 impl Effects {
+    pub fn is_empty(&self) -> bool {
+        self.cascades.is_empty() && self.checks.is_empty() && self.after_rows.is_empty() && self.after_stmts.is_empty()
+    }
+
+    pub fn push_after_row(&mut self, table: Arc<Table>, event: Event, updated_cols: Vec<usize>, old: Option<Vec<Value>>, new: Option<Vec<Value>>) {
+        self.after_rows.push(AfterRow { table, event, updated_cols, old, new });
+    }
+
+    pub fn push_after_stmt(&mut self, table: Arc<Table>, event: Event, updated_cols: Vec<usize>) {
+        self.after_stmts.push(AfterStmt { table, event, updated_cols });
+    }
+
     /// Dokłada skutki innej zmiany danych z tej samej instrukcji.
     pub fn append(&mut self, mut other: Effects) {
         self.cascades.append(&mut other.cascades);
         self.checks.append(&mut other.checks);
+        self.after_rows.append(&mut other.after_rows);
+        self.after_stmts.append(&mut other.after_stmts);
     }
 
     /// Wiersze tabeli `t` zostały wstawione albo zmienione: (stary, nowy).
@@ -225,12 +242,22 @@ impl Effects {
     }
 
     pub fn settle(mut self, w: &mut WriteView, env: Env) -> Result<()> {
-        while let Some(c) = self.cascades.pop() {
-            self.cascade(w, env, c)?;
+        while !self.cascades.is_empty() || !self.after_rows.is_empty() {
+            while let Some(c) = self.cascades.pop() {
+                self.cascade(w, env, c)?;
+            }
+            let after_rows = std::mem::take(&mut self.after_rows);
+            for item in after_rows {
+                trigger::fire_after_row(w, env, &item)?;
+            }
+        }
+        let after_stmts = std::mem::take(&mut self.after_stmts);
+        for item in after_stmts {
+            trigger::fire_statement(w, env, &item.table, TriggerTiming::After, item.event, &item.updated_cols)?;
         }
         for c in self.checks {
             match env.deferred {
-                Some(d) if c.cause != Cause::Restrict && d.borrow().postpones(&c.table, c.constraint) => d.borrow_mut().push(c),
+                Some(d) if c.cause != Cause::Restrict && lock(d).postpones(&c.table, c.constraint) => lock(d).push(c),
                 _ => c.run(w, env)?,
             }
         }
@@ -247,6 +274,33 @@ impl Effects {
         }
         let action = if deleted { f.on_delete } else { f.on_update };
         if deleted && action == Action::Cascade {
+            let after = trigger::has_after_row(&c.child, Event::Delete, &[]);
+            if let Some(bd) = BeforeRunner::prepare(w, env, &c.child, Event::Delete, &[])? {
+                let mut deleted_rows = Vec::new();
+                let mut skipped_keys = Vec::new();
+                for (key, row) in rows {
+                    if bd.fire(w, env, &c.child, Some(&row), None)?.is_none() {
+                        if let Some(k) = key_of(&row, &f.columns) {
+                            skipped_keys.push(k);
+                        }
+                        continue;
+                    }
+                    delete_one_row(w, env, &c.child, &key, &row)?;
+                    if after {
+                        self.push_after_row(c.child.clone(), Event::Delete, Vec::new(), Some(row.clone()), None);
+                    }
+                    deleted_rows.push(row);
+                }
+                if !skipped_keys.is_empty() {
+                    self.checks.push(KeyCheck { table: c.child.clone(), constraint: Constraint::Foreign(c.foreign), keys: skipped_keys, cause: Cause::ParentChanged });
+                }
+                return self.removed(w, env, &c.child, deleted_rows.iter().map(|r| (r.as_slice(), None)));
+            }
+            if after {
+                for (_, row) in &rows {
+                    self.push_after_row(c.child.clone(), Event::Delete, Vec::new(), Some(row.clone()), None);
+                }
+            }
             return delete_rows(w, env, &c.child, rows, self);
         }
         let mut defaults = Vec::new();
@@ -275,10 +329,47 @@ impl Effects {
             }
             changes.push((key, old, new));
         }
+        let after = trigger::has_after_row(&c.child, Event::Update, &f.columns);
+        if let Some(bu) = BeforeRunner::prepare(w, env, &c.child, Event::Update, &f.columns)? {
+            let checks = bind_checks(w, &c.child, env)?;
+            let mut updated_rows = Vec::new();
+            let mut skipped_keys = Vec::new();
+            for (key, old, proposed) in changes {
+                let Some(final_new) = bu.fire(w, env, &c.child, Some(&old), Some(proposed))? else {
+                    if let Some(k) = key_of(&old, &f.columns) {
+                        skipped_keys.push(k);
+                    }
+                    continue;
+                };
+                let new_key = update_one_row(w, &c.child, &checks, &key, &old, &final_new)?;
+                env.touch(&c.child, &key);
+                env.touch(&c.child, &new_key);
+                if after {
+                    self.push_after_row(c.child.clone(), Event::Update, f.columns.clone(), Some(old.clone()), Some(final_new.clone()));
+                }
+                updated_rows.push((old, final_new));
+            }
+            if !skipped_keys.is_empty() {
+                self.checks.push(KeyCheck { table: c.child.clone(), constraint: Constraint::Foreign(c.foreign), keys: skipped_keys, cause: Cause::ParentChanged });
+            }
+            if action == Action::SetDefault {
+                let keys: Vec<_> = updated_rows.iter().filter_map(|(_, new)| key_of(new, &f.columns)).collect();
+                if !keys.is_empty() {
+                    self.checks.push(KeyCheck { table: c.child.clone(), constraint: Constraint::Foreign(c.foreign), keys, cause: Cause::Written });
+                }
+            }
+            self.written(&c.child, updated_rows.iter().map(|(old, new)| (Some(old.as_slice()), new.as_slice())));
+            return self.removed(w, env, &c.child, updated_rows.iter().map(|(old, new)| (old.as_slice(), Some(new.as_slice()))));
+        }
         if action == Action::SetDefault {
             // wartość domyślna może być tą, która właśnie zniknęła – sprawdzamy ją zawsze
             let keys = changes.iter().filter_map(|(_, _, new)| key_of(new, &f.columns)).collect();
             self.checks.push(KeyCheck { table: c.child.clone(), constraint: Constraint::Foreign(c.foreign), keys, cause: Cause::Written });
+        }
+        if after {
+            for (_, old, new) in &changes {
+                self.push_after_row(c.child.clone(), Event::Update, f.columns.clone(), Some(old.clone()), Some(new.clone()));
+            }
         }
         update_rows(w, env, &c.child, &f.columns, changes, self)
     }
@@ -455,16 +546,16 @@ impl Deferred {
 }
 
 /// Sprawdza odłożone klucze: przy zatwierdzaniu (`all`) wszystkie, po `SET CONSTRAINTS` te, których już nie wolno odkładać.
-pub fn check_deferred(w: &mut WriteView, env: Env, cell: &RefCell<Deferred>, all: bool) -> Result<()> {
-    let waiting = cell.borrow_mut().take();
+pub fn check_deferred(w: &mut WriteView, env: Env, cell: &Mutex<Deferred>, all: bool) -> Result<()> {
+    let waiting = lock(cell).take();
     for c in waiting {
         let table = env.existing(w, &c.table)?;
         let foreign = table.foreign.iter().position(|f| f.name == c.constraint).map(Constraint::Foreign);
         let unique = || table.indexes.iter().position(|ix| ix.constraint && ix.name == c.constraint).map(Constraint::Unique);
         let Some(constraint) = foreign.or_else(unique) else { continue };
         let check = KeyCheck { table, constraint, keys: c.keys, cause: c.cause };
-        if !all && cell.borrow().postpones(&check.table, constraint) {
-            cell.borrow_mut().push(check);
+        if !all && lock(cell).postpones(&check.table, constraint) {
+            lock(cell).push(check);
         } else {
             check.run(w, env)?;
         }
@@ -498,7 +589,7 @@ pub fn set_constraints(w: &mut WriteView, env: Env, names: Option<&[Name]>, defe
     }
     let Some(cell) = env.deferred else { return Ok(()) };
     {
-        let mut d = cell.borrow_mut();
+        let mut d = lock(cell);
         if names.is_none() {
             d.all = Some(deferred);
             d.named.clear();

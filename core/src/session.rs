@@ -112,7 +112,7 @@ impl<'db> Session<'db> {
     pub fn lock_rows(&self, sql: &str, params: &[Value]) -> Result<Option<Rows<'static>>> {
         let p = self.db.sql.prepare(sql, params)?;
         let Some(owner) = self.handle.block_owner() else { return Ok(None) };
-        if p.lock().is_none() || p.has_modifying_cte() || p.changes_state() {
+        if p.lock().is_none() || p.has_modifying_cte() || p.changes_state() || self.db.sql.calls_writer(&mut self.db.pager.snapshot().view(), false, &p)? {
             return Ok(None);
         }
         let locks = &self.db.locks;

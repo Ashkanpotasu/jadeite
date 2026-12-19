@@ -258,20 +258,22 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         }
         "triggers" => {
             for t in &tables {
-                let mut orders = [0u32; 3];
+                let mut orders = [[0u32; 3]; 2];
                 for tr in &t.triggers {
-                    let timing = match tr.timing {
-                        TriggerTiming::Before => "BEFORE",
+                    let (ti, timing) = match tr.timing {
+                        TriggerTiming::Before => (0, "BEFORE"),
+                        TriggerTiming::After => (1, "AFTER"),
                     };
                     let level = match tr.level {
                         TriggerLevel::Row => "ROW",
+                        TriggerLevel::Statement => "STATEMENT",
                     };
                     let args: Vec<String> = tr.args.iter().map(|a| format!("'{}'", a.replace('\'', "''"))).collect();
                     let stmt = format!("EXECUTE FUNCTION {}.{}({})", SCHEMA, tr.function, args.join(", "));
                     let cond = tr.when.as_ref().map_or(Value::Null, |(_, s)| text(s));
                     for (idx, (bit, event)) in [(TRIG_INSERT, "INSERT"), (TRIG_DELETE, "DELETE"), (TRIG_UPDATE, "UPDATE")].into_iter().enumerate() {
                         if tr.events & bit != 0 {
-                            orders[idx] += 1;
+                            orders[ti][idx] += 1;
                             rows.push(vec![
                                 text(CATALOG),
                                 text(SCHEMA),
@@ -280,7 +282,7 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                                 text(CATALOG),
                                 text(SCHEMA),
                                 text(&t.name),
-                                int(Some(orders[idx])),
+                                int(Some(orders[ti][idx])),
                                 cond.clone(),
                                 text(&stmt),
                                 text(level),

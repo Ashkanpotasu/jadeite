@@ -47,6 +47,8 @@ pub struct Cx<'a> {
     pub estimates: Estimates,
     /// Potrzebne tylko funkcjom użytkownika.
     host: Option<Host<'a>>,
+    /// Osobny widok zapisu, gdy `source` jest snapshotem (`SELECT fn() FROM t`, w którym `fn` zmienia `t`).
+    writer: Option<RefCell<&'a mut (dyn crate::pager::PageRead + 'a)>>,
 }
 
 /// Część [`Cx`] należąca do jednego zapytania. Pętla w PL/pgSQL odkłada ją na czas swojej treści, która liczy inne zapytania.
@@ -79,7 +81,15 @@ impl<'a> Cx<'a> {
 
     /// Dla planu, w którym parametry są jako [`Bound::Param`].
     pub fn with_params(source: Source<'a>, params: Cow<'a, [Value]>) -> Cx<'a> {
-        Cx { source: RefCell::new(source), params, working: RefCell::default(), settings: Settings::default(), estimates: Estimates::default(), host: None }
+        Cx {
+            source: RefCell::new(source),
+            params,
+            working: RefCell::default(),
+            settings: Settings::default(),
+            estimates: Estimates::default(),
+            host: None,
+            writer: None,
+        }
     }
 
     /// Zaczyna następne zapytanie z tymi wartościami parametrów.
@@ -96,6 +106,11 @@ impl<'a> Cx<'a> {
 
     pub fn with_host(mut self, host: Host<'a>) -> Cx<'a> {
         self.host = Some(host);
+        self
+    }
+
+    pub fn with_writer(mut self, writer: &'a mut (dyn crate::pager::PageRead + 'a)) -> Cx<'a> {
+        self.writer = Some(RefCell::new(writer));
         self
     }
 
@@ -302,7 +317,11 @@ impl RunSubquery for Cx<'_> {
 
     fn call(&self, f: &Function, args: Vec<Value>) -> Result<Value> {
         let host = self.host.as_ref().ok_or_else(|| sql_err("0A000", format!("cannot use function {} here", f.signature())))?;
-        host.call(&mut *self.source.borrow_mut(), &self.settings, f, args)
+        if let Some(writer) = &self.writer {
+            host.call(&mut **writer.borrow_mut(), &self.settings, f, args)
+        } else {
+            host.call(&mut *self.source.borrow_mut(), &self.settings, f, args)
+        }
     }
 
     fn param(&self, i: usize) -> &Value {

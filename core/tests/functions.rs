@@ -160,8 +160,8 @@ fn definition_errors() {
         (create("f(a integer, a integer) RETURNS integer", "SELECT 1"), "42P13"),
         (create("f()", "SELECT 1"), "42P13"),
         (create("lower(a text) RETURNS text", "SELECT a"), "0A000"),
-        (create("f() RETURNS integer", "DELETE FROM t RETURNING a"), "0A000"),
-        (create("f() RETURNS integer", "SELECT 1; SELECT 2"), "42601"),
+        (create("f() RETURNS integer STABLE", "DELETE FROM t RETURNING a"), "0A000"),
+        (create("f() RETURNS integer", "SELECT 1; UPDATE t SET a = 2"), "42P13"),
         (create("f() RETURNS SETOF integer", "SELECT 1"), "0A000"),
         (create("f(OUT a integer) RETURNS integer", "SELECT 1"), "0A000"),
         (create("f(a integer DEFAULT 1) RETURNS integer", "SELECT 1"), "0A000"),
@@ -457,6 +457,95 @@ fn format24_file_opens() {
     assert_eq!(rows(&db, "SELECT nothing()::text = '' FROM item WHERE id = 1"), ["true"]);
     assert_eq!(code(&db, "DROP FUNCTION tax(integer)"), "2BP01");
     drop(db);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn sql_dml_and_writing_selects() {
+    let db = db(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "CREATE TABLE log (msg TEXT)",
+        "CREATE SEQUENCE s START 10",
+        "INSERT INTO t VALUES (1, 10), (2, 20)",
+        "CREATE FUNCTION add_row(p_id INT, p_v INT) RETURNS INT LANGUAGE sql AS $$ INSERT INTO t VALUES (p_id, p_v) RETURNING v $$",
+        "CREATE FUNCTION touch_and_log(p_id INT) RETURNS INT LANGUAGE sql AS $$ INSERT INTO log VALUES ('x:' || p_id); UPDATE t SET v = v + 1 WHERE id = p_id RETURNING v $$",
+        "CREATE FUNCTION next_s() RETURNS BIGINT LANGUAGE sql AS $$ SELECT nextval('s') $$",
+        "CREATE FUNCTION wrap_add(p_id INT, p_v INT) RETURNS INT LANGUAGE sql AS $$ SELECT add_row(p_id, p_v) $$",
+        "CREATE VIEW v_write AS SELECT id, touch_and_log(id) AS nv FROM t",
+    ]);
+    assert_eq!(code(&db, "CREATE FUNCTION bad_stable() RETURNS INT STABLE LANGUAGE sql AS $$ INSERT INTO log VALUES ('no') RETURNING 1 $$"), "0A000");
+    assert_eq!(code(&db, "CREATE FUNCTION bad_imm_seq() RETURNS BIGINT IMMUTABLE LANGUAGE sql AS $$ SELECT nextval('s') $$"), "0A000");
+    db.execute("CREATE FUNCTION bad_indirect() RETURNS INT STABLE LANGUAGE sql AS $$ SELECT add_row(9, 9) $$", &[]).unwrap();
+    assert_eq!(code(&db, "SELECT bad_indirect()"), "0A000");
+
+    // Db::describe reports writes = true for writing SELECTs (direct, wrapper, view)
+    assert!(db.describe("SELECT add_row(3, 30)").unwrap().writes);
+    assert!(db.describe("SELECT wrap_add(3, 30)").unwrap().writes);
+    assert!(db.describe("SELECT next_s()").unwrap().writes);
+    assert!(db.describe("SELECT * FROM v_write").unwrap().writes);
+    assert!(!db.describe("SELECT id FROM t").unwrap().writes);
+
+    // Db::query executes writing SELECTs
+    assert_eq!(one(&db, "SELECT add_row(3, 30)"), "30");
+    assert_eq!(one(&db, "SELECT wrap_add(4, 40)"), "40");
+    assert_eq!(rows(&db, "SELECT touch_and_log(id) FROM t WHERE id <= 2 ORDER BY id"), ["11", "21"]);
+    assert_eq!(rows(&db, "SELECT id, v FROM t ORDER BY id"), ["1|11", "2|21", "3|30", "4|40"]);
+    assert_eq!(one(&db, "SELECT count(*) FROM log"), "2");
+
+    // view calling writing function
+    assert_eq!(rows(&db, "SELECT id, nv FROM v_write WHERE id = 1"), ["1|12"]);
+    assert_eq!(one(&db, "SELECT v FROM t WHERE id = 1"), "12");
+
+    // Transaction::query and Session::query
+    let mut tx = db.begin().unwrap();
+    assert_eq!(tx.query("SELECT add_row(5, 50)", &[]).unwrap().next().unwrap().unwrap()[0].to_string(), "50");
+    tx.commit().unwrap();
+    assert_eq!(one(&db, "SELECT v FROM t WHERE id = 5"), "50");
+
+    let sess = db.session();
+    assert_eq!(sess.query("SELECT add_row(6, 60)", &[]).unwrap().next().unwrap().unwrap()[0].to_string(), "60");
+    drop(sess);
+    assert_eq!(one(&db, "SELECT v FROM t WHERE id = 6"), "60");
+
+    // Volatile writing function inside INSERT ... SELECT, UPDATE, DELETE (cx_rw + late_snapshot)
+    db.execute("CREATE FUNCTION note(tag text) RETURNS int LANGUAGE sql AS $$ INSERT INTO log VALUES (tag) RETURNING 1 $$", &[]).unwrap();
+    db.execute("CREATE TABLE dst (id INT PRIMARY KEY, n INT)", &[]).unwrap();
+    db.execute("INSERT INTO dst SELECT id, note('ins:' || id) FROM t WHERE id IN (1, 2)", &[]).unwrap();
+    db.execute("UPDATE dst SET n = n + note('upd:' || id) WHERE id = 1", &[]).unwrap();
+    db.execute("DELETE FROM dst WHERE id = 2 AND note('del:' || id) = 1", &[]).unwrap();
+    assert_eq!(rows(&db, "SELECT id, n FROM dst ORDER BY id"), ["1|2"]);
+    assert_eq!(
+        rows(&db, "SELECT msg FROM log WHERE msg LIKE 'ins:%' OR msg LIKE 'upd:%' OR msg LIKE 'del:%' ORDER BY msg"),
+        ["del:2", "ins:1", "ins:2", "upd:1"]
+    );
+
+    // ReadTransaction rejects writing SELECT with 25006
+    let ro = db.read();
+    let e1 = ro.query("SELECT add_row(7, 70)", &[]).and_then(|r| r.collect::<Result<Vec<_>, _>>()).unwrap_err();
+    assert_eq!(e1.sqlstate(), "25006");
+    let e2 = ro.query("SELECT next_s()", &[]).and_then(|r| r.collect::<Result<Vec<_>, _>>()).unwrap_err();
+    assert_eq!(e2.sqlstate(), "25006");
+    drop(ro);
+
+    // Sequences in VOLATILE SQL function persist across reopen
+    let path = std::env::temp_dir().join(format!("jadeite-sql-dml-{}.jdt", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    {
+        let db = Db::open(&path).unwrap();
+        db.execute("CREATE SEQUENCE sq START 100", &[]).unwrap();
+        db.execute("CREATE FUNCTION take_sq() RETURNS BIGINT LANGUAGE sql AS $$ SELECT nextval('sq') $$", &[]).unwrap();
+        assert_eq!(one(&db, "SELECT take_sq()"), "100");
+        assert_eq!(one(&db, "SELECT take_sq()"), "101");
+        db.close().unwrap();
+    }
+    {
+        let db = Db::open(&path).unwrap();
+        assert_eq!(one(&db, "SELECT take_sq()"), "102");
+        db.check_integrity().unwrap();
+        db.close().unwrap();
+    }
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(&path);
 }

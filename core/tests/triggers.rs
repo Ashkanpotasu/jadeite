@@ -416,15 +416,11 @@ fn unsupported_syntax_fails_with_0a000() {
         "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
     ]);
     for sql in [
-        "CREATE TRIGGER a AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
         "CREATE TRIGGER a INSTEAD OF INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
-        "CREATE TRIGGER a BEFORE INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION f()",
-        "CREATE TRIGGER a BEFORE INSERT ON t EXECUTE FUNCTION f()",
         "CREATE CONSTRAINT TRIGGER a AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
         "CREATE TRIGGER a BEFORE TRUNCATE ON t FOR EACH STATEMENT EXECUTE FUNCTION f()",
         "CREATE TRIGGER a BEFORE INSERT ON t REFERENCING NEW TABLE AS n FOR EACH ROW EXECUTE FUNCTION f()",
         "ALTER TABLE t DISABLE TRIGGER ALL",
-        "CREATE FUNCTION bad() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO t VALUES (1); RETURN NEW; END $$",
     ] {
         assert_eq!(fail(&db, sql).code, "0A000", "{sql}");
     }
@@ -453,6 +449,320 @@ fn persistence_across_reopen() {
         exec(&db, "ALTER TABLE t RENAME TO t2");
         exec(&db, "INSERT INTO t2 VALUES (3, 4)");
         assert_eq!(one(&db, "SELECT v FROM t2 WHERE id = 3"), "8");
+        db.check_integrity().unwrap();
+        db.close().unwrap();
+    }
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn after_row_triggers_all_write_paths() {
+    let db = db(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "CREATE TABLE audit (seq SERIAL PRIMARY KEY, ev TEXT, old_v INT, new_v INT)",
+        "CREATE VIEW vt AS SELECT id, v FROM t WHERE v >= 0",
+        "CREATE FUNCTION log_row() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF TG_OP = 'INSERT' THEN
+                INSERT INTO audit (ev, old_v, new_v) VALUES (TG_WHEN || ':' || TG_OP || ':' || TG_LEVEL, NULL, NEW.v);
+            ELSIF TG_OP = 'DELETE' THEN
+                INSERT INTO audit (ev, old_v, new_v) VALUES (TG_WHEN || ':' || TG_OP || ':' || TG_LEVEL, OLD.v, NULL);
+            ELSE
+                INSERT INTO audit (ev, old_v, new_v) VALUES (TG_WHEN || ':' || TG_OP || ':' || TG_LEVEL, OLD.v, NEW.v);
+            END IF;
+            RETURN NULL;
+        END $$",
+        "CREATE TRIGGER tr_after AFTER INSERT OR UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION log_row()",
+    ]);
+    exec(&db, "INSERT INTO t VALUES (1, 10), (2, 20)");
+    exec(&db, "INSERT INTO t VALUES (1, 99) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v");
+    exec(&db, "UPDATE t SET v = v + 1 WHERE id = 2");
+    exec(&db, "UPDATE t SET v = t.v + s.d FROM (VALUES (1, 1), (2, 2)) AS s(id, d) WHERE t.id = s.id");
+    exec(&db, "DELETE FROM t USING (VALUES (2)) AS s(id) WHERE t.id = s.id");
+    exec(&db, "MERGE INTO t USING (VALUES (1, 50), (3, 30)) AS s(id, v) ON t.id = s.id
+        WHEN MATCHED THEN UPDATE SET v = s.v
+        WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)");
+    exec(&db, "INSERT INTO vt VALUES (4, 40)");
+    assert_eq!(one(&db, "WITH d AS (DELETE FROM t WHERE id = 4 RETURNING id) SELECT count(*) FROM d"), "1");
+    exec(&db, "DELETE FROM t");
+    assert_eq!(
+        rows(&db, "SELECT ev, old_v, new_v FROM audit ORDER BY seq"),
+        [
+            "AFTER:INSERT:ROW|NULL|10",
+            "AFTER:INSERT:ROW|NULL|20",
+            "AFTER:UPDATE:ROW|10|99",
+            "AFTER:UPDATE:ROW|20|21",
+            "AFTER:UPDATE:ROW|99|100",
+            "AFTER:UPDATE:ROW|21|23",
+            "AFTER:DELETE:ROW|23|NULL",
+            "AFTER:UPDATE:ROW|100|50",
+            "AFTER:INSERT:ROW|NULL|30",
+            "AFTER:INSERT:ROW|NULL|40",
+            "AFTER:DELETE:ROW|40|NULL",
+            "AFTER:DELETE:ROW|50|NULL",
+            "AFTER:DELETE:ROW|30|NULL",
+        ]
+    );
+}
+
+#[test]
+fn statement_triggers() {
+    let db = db(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "CREATE TABLE log (seq SERIAL PRIMARY KEY, msg TEXT)",
+        "CREATE FUNCTION log_stmt() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            INSERT INTO log (msg) VALUES (TG_NAME || ':' || TG_WHEN || ':' || TG_OP || ':' || TG_LEVEL);
+            RETURN NULL;
+        END $$",
+    ]);
+    // WHEN on STATEMENT trigger cannot reference columns
+    assert_eq!(fail(&db, "CREATE TRIGGER bad BEFORE INSERT ON t FOR EACH STATEMENT WHEN (NEW.v > 0) EXECUTE FUNCTION log_stmt()").code, "42P01");
+    assert_eq!(fail(&db, "CREATE TRIGGER bad2 AFTER DELETE ON t FOR EACH STATEMENT WHEN (OLD.id > 0) EXECUTE FUNCTION log_stmt()").code, "42P01");
+
+    // Omitted FOR defaults to STATEMENT
+    exec(&db, "CREATE TRIGGER tr_bs BEFORE INSERT OR UPDATE OF v OR DELETE ON t EXECUTE FUNCTION log_stmt()");
+    exec(&db, "CREATE TRIGGER tr_as AFTER INSERT OR UPDATE OR DELETE ON t FOR EACH STATEMENT EXECUTE FUNCTION log_stmt()");
+    exec(&db, "CREATE TRIGGER tr_ws BEFORE INSERT ON t FOR EACH STATEMENT WHEN (1 = 1) EXECUTE FUNCTION log_stmt()");
+
+    // 0-row ops still fire STATEMENT triggers
+    exec(&db, "UPDATE t SET v = 1 WHERE id = 999");
+    exec(&db, "DELETE FROM t WHERE id = 999");
+    // UPDATE not touching column `v` does not fire tr_bs, only tr_as
+    exec(&db, "INSERT INTO t VALUES (1, 10)");
+    exec(&db, "UPDATE t SET id = 2 WHERE id = 1");
+    // ON CONFLICT DO UPDATE fires INSERT and UPDATE statement triggers
+    exec(&db, "INSERT INTO t VALUES (2, 20) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v");
+    // MERGE fires statement triggers for clauses present
+    exec(&db, "MERGE INTO t USING (VALUES (2, 99), (3, 30)) AS s(id, v) ON t.id = s.id
+        WHEN MATCHED THEN UPDATE SET v = s.v
+        WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)");
+    assert_eq!(
+        rows(&db, "SELECT msg FROM log ORDER BY seq"),
+        [
+            "tr_bs:BEFORE:UPDATE:STATEMENT",
+            "tr_as:AFTER:UPDATE:STATEMENT",
+            "tr_bs:BEFORE:DELETE:STATEMENT",
+            "tr_as:AFTER:DELETE:STATEMENT",
+            "tr_bs:BEFORE:INSERT:STATEMENT",
+            "tr_ws:BEFORE:INSERT:STATEMENT",
+            "tr_as:AFTER:INSERT:STATEMENT",
+            "tr_as:AFTER:UPDATE:STATEMENT",
+            "tr_bs:BEFORE:INSERT:STATEMENT",
+            "tr_ws:BEFORE:INSERT:STATEMENT",
+            "tr_bs:BEFORE:UPDATE:STATEMENT",
+            "tr_as:AFTER:INSERT:STATEMENT",
+            "tr_as:AFTER:UPDATE:STATEMENT",
+            "tr_bs:BEFORE:INSERT:STATEMENT",
+            "tr_ws:BEFORE:INSERT:STATEMENT",
+            "tr_bs:BEFORE:UPDATE:STATEMENT",
+            "tr_as:AFTER:INSERT:STATEMENT",
+            "tr_as:AFTER:UPDATE:STATEMENT",
+        ]
+    );
+}
+
+#[test]
+fn fk_cascades_and_triggers() {
+    let db = db(&[
+        "CREATE TABLE p (id INT PRIMARY KEY)",
+        "CREATE TABLE c_del (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE CASCADE ON UPDATE CASCADE)",
+        "CREATE TABLE c_null (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE SET NULL ON UPDATE CASCADE)",
+        "CREATE TABLE c_def (id INT PRIMARY KEY, pid INT DEFAULT 0 REFERENCES p(id) ON DELETE SET DEFAULT ON UPDATE CASCADE)",
+        "CREATE TABLE gc (id INT PRIMARY KEY, cid INT REFERENCES c_del(id) ON DELETE CASCADE)",
+        "CREATE TABLE log (seq SERIAL PRIMARY KEY, msg TEXT)",
+        "CREATE FUNCTION log_child() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF TG_OP = 'DELETE' THEN
+                INSERT INTO log (msg) VALUES (TG_TABLE_NAME || ':' || TG_WHEN || ':' || TG_OP || ':' || TG_LEVEL || ':' || coalesce(OLD.pid::text, 'N') || '->N');
+                IF TG_WHEN = 'BEFORE' THEN RETURN OLD; END IF;
+            ELSE
+                INSERT INTO log (msg) VALUES (TG_TABLE_NAME || ':' || TG_WHEN || ':' || TG_OP || ':' || TG_LEVEL || ':' || coalesce(OLD.pid::text, 'N') || '->' || coalesce(NEW.pid::text, 'N'));
+                IF TG_WHEN = 'BEFORE' THEN RETURN NEW; END IF;
+            END IF;
+            RETURN NULL;
+        END $$",
+        "CREATE FUNCTION log_gc() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            INSERT INTO log (msg) VALUES ('gc:' || TG_WHEN || ':' || TG_OP || ':' || OLD.id);
+            IF TG_WHEN = 'BEFORE' THEN RETURN OLD; END IF;
+            RETURN NULL;
+        END $$",
+        "CREATE TRIGGER cd_br BEFORE UPDATE OR DELETE ON c_del FOR EACH ROW EXECUTE FUNCTION log_child()",
+        "CREATE TRIGGER cd_ar AFTER UPDATE OR DELETE ON c_del FOR EACH ROW EXECUTE FUNCTION log_child()",
+        "CREATE TRIGGER cd_as AFTER UPDATE OR DELETE ON c_del FOR EACH STATEMENT EXECUTE FUNCTION log_child()",
+        "CREATE TRIGGER cn_ar AFTER UPDATE ON c_null FOR EACH ROW EXECUTE FUNCTION log_child()",
+        "CREATE TRIGGER cf_ar AFTER UPDATE ON c_def FOR EACH ROW EXECUTE FUNCTION log_child()",
+        "CREATE TRIGGER gc_ar AFTER DELETE ON gc FOR EACH ROW EXECUTE FUNCTION log_gc()",
+    ]);
+    exec(&db, "INSERT INTO p VALUES (0), (1), (2)");
+    exec(&db, "INSERT INTO c_del VALUES (10, 1)");
+    exec(&db, "INSERT INTO c_null VALUES (20, 1)");
+    exec(&db, "INSERT INTO c_def VALUES (30, 1)");
+    exec(&db, "INSERT INTO gc VALUES (100, 10)");
+
+    // ON UPDATE CASCADE fires child BEFORE ROW and AFTER ROW, NOT child STATEMENT
+    exec(&db, "UPDATE p SET id = 11 WHERE id = 1");
+    let upd_log = rows(&db, "SELECT msg FROM log ORDER BY seq");
+    assert_eq!(upd_log.len(), 4);
+    let br = upd_log.iter().position(|s| s == "c_del:BEFORE:UPDATE:ROW:1->11").unwrap();
+    let ar = upd_log.iter().position(|s| s == "c_del:AFTER:UPDATE:ROW:1->11").unwrap();
+    assert!(br < ar, "{upd_log:?}");
+    assert_eq!(
+        rows(&db, "SELECT msg FROM log ORDER BY msg"),
+        [
+            "c_def:AFTER:UPDATE:ROW:1->11",
+            "c_del:AFTER:UPDATE:ROW:1->11",
+            "c_del:BEFORE:UPDATE:ROW:1->11",
+            "c_null:AFTER:UPDATE:ROW:1->11",
+        ]
+    );
+    exec(&db, "DELETE FROM log");
+    // ON DELETE CASCADE (3 levels) + SET NULL + SET DEFAULT
+    exec(&db, "DELETE FROM p WHERE id = 11");
+    let del_log = rows(&db, "SELECT msg FROM log ORDER BY seq");
+    let br = del_log.iter().position(|s| s == "c_del:BEFORE:DELETE:ROW:11->N").unwrap();
+    let ar = del_log.iter().position(|s| s == "c_del:AFTER:DELETE:ROW:11->N").unwrap();
+    assert!(br < ar, "{del_log:?}");
+    assert_eq!(
+        rows(&db, "SELECT msg FROM log ORDER BY msg"),
+        [
+            "c_def:AFTER:UPDATE:ROW:11->0",
+            "c_del:AFTER:DELETE:ROW:11->N",
+            "c_del:BEFORE:DELETE:ROW:11->N",
+            "c_null:AFTER:UPDATE:ROW:11->N",
+            "gc:AFTER:DELETE:100",
+        ]
+    );
+
+    // Child BEFORE trigger returning NULL skips cascade -> FK check fails with 23503
+    let db2 = db_fresh(&[
+        "CREATE TABLE p (id INT PRIMARY KEY)",
+        "CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE CASCADE)",
+        "CREATE FUNCTION veto() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+        "CREATE TRIGGER c_veto BEFORE DELETE ON c FOR EACH ROW EXECUTE FUNCTION veto()",
+        "INSERT INTO p VALUES (1)",
+        "INSERT INTO c VALUES (10, 1)",
+    ]);
+    assert_eq!(fail(&db2, "DELETE FROM p WHERE id = 1").code, "23503");
+
+    // AFTER DELETE trigger manually removing NO ACTION child succeeds
+    let db3 = db_fresh(&[
+        "CREATE TABLE p (id INT PRIMARY KEY)",
+        "CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p(id))",
+        "CREATE FUNCTION clean_c() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN DELETE FROM c WHERE pid = OLD.id; RETURN NULL; END $$",
+        "CREATE TRIGGER p_clean AFTER DELETE ON p FOR EACH ROW EXECUTE FUNCTION clean_c()",
+        "INSERT INTO p VALUES (1)",
+        "INSERT INTO c VALUES (10, 1)",
+    ]);
+    exec(&db3, "DELETE FROM p WHERE id = 1");
+    assert_eq!(one(&db3, "SELECT count(*) FROM c"), "0");
+
+    // DEFERRABLE INITIALLY DEFERRED FK violated inside a trigger/function waits until COMMIT
+    let db4 = db_fresh(&[
+        "CREATE TABLE p (id INT PRIMARY KEY)",
+        "CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TABLE ev (id INT PRIMARY KEY)",
+        "CREATE FUNCTION ins_child() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO c VALUES (NEW.id, NEW.id); RETURN NULL; END $$",
+        "CREATE TRIGGER ev_ai AFTER INSERT ON ev FOR EACH ROW EXECUTE FUNCTION ins_child()",
+    ]);
+    let mut tx = db4.begin().unwrap();
+    tx.execute("INSERT INTO ev VALUES (1)", &[]).unwrap();
+    tx.execute("INSERT INTO p VALUES (1)", &[]).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(one(&db4, "SELECT pid FROM c WHERE id = 1"), "1");
+
+    let mut tx = db4.begin().unwrap();
+    tx.execute("INSERT INTO ev VALUES (2)", &[]).unwrap();
+    assert_eq!(tx.commit().err().unwrap().sqlstate(), "23503");
+}
+
+fn db_fresh(setup: &[&str]) -> Db {
+    db(setup)
+}
+
+#[test]
+fn recursion_depth_limit() {
+    // Self-inserting BEFORE trigger
+    let db1 = db(&[
+        "CREATE TABLE t (id SERIAL PRIMARY KEY)",
+        "CREATE FUNCTION loop_i() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO t DEFAULT VALUES; RETURN NEW; END $$",
+        "CREATE TRIGGER tr_loop BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION loop_i()",
+    ]);
+    assert_eq!(fail(&db1, "INSERT INTO t DEFAULT VALUES").code, "54001");
+
+    // Self-inserting AFTER trigger
+    let db2 = db(&[
+        "CREATE TABLE t (id SERIAL PRIMARY KEY)",
+        "CREATE FUNCTION loop_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO t DEFAULT VALUES; RETURN NULL; END $$",
+        "CREATE TRIGGER tr_loop AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION loop_a()",
+    ]);
+    assert_eq!(fail(&db2, "INSERT INTO t DEFAULT VALUES").code, "54001");
+
+    // Mutual recursion a <-> b
+    let db3 = db(&[
+        "CREATE TABLE a (id SERIAL PRIMARY KEY)",
+        "CREATE TABLE b (id SERIAL PRIMARY KEY)",
+        "CREATE FUNCTION fa() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO b DEFAULT VALUES; RETURN NULL; END $$",
+        "CREATE FUNCTION fb() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO a DEFAULT VALUES; RETURN NULL; END $$",
+        "CREATE TRIGGER ta AFTER INSERT ON a FOR EACH ROW EXECUTE FUNCTION fa()",
+        "CREATE TRIGGER tb AFTER INSERT ON b FOR EACH ROW EXECUTE FUNCTION fb()",
+    ]);
+    assert_eq!(fail(&db3, "INSERT INTO a DEFAULT VALUES").code, "54001");
+
+    // Cascade-mediated recursion (ON UPDATE CASCADE toggles parent id back and forth)
+    let db4 = db(&[
+        "CREATE TABLE p (id INT PRIMARY KEY)",
+        "CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON UPDATE CASCADE)",
+        "CREATE FUNCTION re_upd() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE p SET id = id + 1 WHERE id = NEW.pid; RETURN NULL; END $$",
+        "CREATE TRIGGER tc AFTER UPDATE ON c FOR EACH ROW EXECUTE FUNCTION re_upd()",
+        "INSERT INTO p VALUES (1)",
+        "INSERT INTO c VALUES (10, 1)",
+    ]);
+    assert_eq!(fail(&db4, "UPDATE p SET id = 2 WHERE id = 1").code, "54001");
+}
+
+#[test]
+fn after_and_statement_persistence_and_metadata() {
+    let path = std::env::temp_dir().join(format!("jadeite-triggers-21f-{}.jdt", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    {
+        let db = Db::open(&path).unwrap();
+        exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+        exec(&db, "CREATE TABLE log (msg TEXT)");
+        exec(&db, "CREATE FUNCTION lf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (TG_NAME || ':' || TG_WHEN || ':' || TG_LEVEL); RETURN NULL; END $$");
+        exec(&db, "CREATE TRIGGER tr_a AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION lf()");
+        exec(&db, "CREATE TRIGGER tr_s BEFORE INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION lf()");
+        exec(&db, "CREATE TRIGGER tr_as AFTER INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION lf()");
+        exec(&db, "INSERT INTO t VALUES (1, 10)");
+        db.check_integrity().unwrap();
+        db.close().unwrap();
+    }
+    {
+        let db = Db::open(&path).unwrap();
+        db.check_integrity().unwrap();
+        assert_eq!(
+            rows(&db, "SELECT trigger_name, action_timing, action_orientation, action_order FROM information_schema.triggers ORDER BY trigger_name"),
+            [
+                "tr_a|AFTER|ROW|1",
+                "tr_as|AFTER|STATEMENT|2",
+                "tr_s|BEFORE|STATEMENT|1",
+            ]
+        );
+        exec(&db, "INSERT INTO t VALUES (2, 20)");
+        assert_eq!(
+            rows(&db, "SELECT msg FROM log"),
+            [
+                "tr_s:BEFORE:STATEMENT",
+                "tr_a:AFTER:ROW",
+                "tr_as:AFTER:STATEMENT",
+                "tr_s:BEFORE:STATEMENT",
+                "tr_a:AFTER:ROW",
+                "tr_as:AFTER:STATEMENT",
+            ]
+        );
         db.check_integrity().unwrap();
         db.close().unwrap();
     }

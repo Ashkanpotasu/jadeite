@@ -58,6 +58,9 @@ const SETUP: &[&str] = &[
     "CREATE FUNCTION check_score(p numeric) RETURNS void LANGUAGE plpgsql AS 'BEGIN IF p < 0 THEN RAISE check_violation; END IF; END'",
     "CREATE FUNCTION cap_score() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF NEW.score > 100 THEN NEW.score := 100; END IF; RETURN NEW; END'",
     "CREATE TRIGGER person_cap_score BEFORE INSERT OR UPDATE OF score ON person FOR EACH ROW WHEN (NEW.score IS NOT NULL) EXECUTE FUNCTION cap_score()",
+    "CREATE FUNCTION noop_after() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
+    "CREATE TRIGGER person_after_row AFTER INSERT OR UPDATE OR DELETE ON person FOR EACH ROW EXECUTE FUNCTION noop_after()",
+    "CREATE TRIGGER person_after_stmt AFTER INSERT OR UPDATE OR DELETE ON person FOR EACH STATEMENT EXECUTE FUNCTION noop_after()",
 ];
 
 const QUERIES: &[&str] = &[

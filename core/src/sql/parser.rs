@@ -135,6 +135,277 @@ pub fn parse(sql: &str) -> Result<Parsed> {
     parse_within(sql, 0)
 }
 
+/// Parsuje zero albo więcej instrukcji rozdzielonych średnikiem (treść funkcji SQL).
+pub fn parse_many(sql: &str) -> Result<Vec<Parsed>> {
+    let mut p = Parser::new(sql)?;
+    let mut out = Vec::new();
+    loop {
+        while p.eat_op(";") {}
+        if p.peek() == &Tok::Eof {
+            break;
+        }
+        let params_before = p.params;
+        let seq_before = p.sequences;
+        let lock_before = p.lock;
+        let stmt = p.statement()?;
+        let params = p.params;
+        let sequences = p.sequences;
+        let lock = p.lock;
+        p.params = params_before;
+        p.sequences = seq_before;
+        p.lock = lock_before;
+        let end = p.eat_op(";");
+        out.push(Parsed {
+            stmt,
+            params,
+            sequences,
+            lock,
+            reusable: false,
+            plan: RwLock::default(),
+            change: RwLock::default(),
+        });
+        if !end {
+            while p.eat_op(";") {}
+            if p.peek() != &Tok::Eof {
+                return Err(p.unexpected());
+            }
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Zbiera nazwy wywoływanych funkcji i czytanych relacji z instrukcji (wykrywa `SELECT`, który zapisuje).
+pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec<String>) {
+    fn push_unique(list: &mut Vec<String>, name: &str) {
+        if !list.iter().any(|x| x == name) {
+            list.push(name.to_string());
+        }
+    }
+    fn walk_expr(e: &Expr, calls: &mut Vec<String>, tables: &mut Vec<String>) {
+        match e {
+            Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } => {}
+            Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().for_each(|x| walk_expr(x, calls, tables)),
+            Expr::Not(x)
+            | Expr::Neg(x, _)
+            | Expr::Plus(x, _)
+            | Expr::IsNull { expr: x, .. }
+            | Expr::IsBool { expr: x, .. }
+            | Expr::IsUnknown { expr: x, .. }
+            | Expr::Cast { expr: x, .. }
+            | Expr::Collate { expr: x, .. } => walk_expr(x, calls, tables),
+            Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } | Expr::SimilarTo { expr: left, pattern: right, .. } => {
+                walk_expr(left, calls, tables);
+                walk_expr(right, calls, tables);
+            }
+            Expr::Like { expr, pattern, escape, .. } => {
+                walk_expr(expr, calls, tables);
+                walk_expr(pattern, calls, tables);
+                if let Some(esc) = escape {
+                    walk_expr(esc, calls, tables);
+                }
+            }
+            Expr::In { expr, list, .. } => {
+                walk_expr(expr, calls, tables);
+                list.iter().for_each(|x| walk_expr(x, calls, tables));
+            }
+            Expr::Between { expr, low, high, .. } => {
+                walk_expr(expr, calls, tables);
+                walk_expr(low, calls, tables);
+                walk_expr(high, calls, tables);
+            }
+            Expr::Subscript { expr, subs, .. } => {
+                walk_expr(expr, calls, tables);
+                for s in subs {
+                    match s {
+                        Subscript::Index(x) => walk_expr(x, calls, tables),
+                        Subscript::Slice(l, u) => {
+                            if let Some(x) = l {
+                                walk_expr(x, calls, tables);
+                            }
+                            if let Some(x) = u {
+                                walk_expr(x, calls, tables);
+                            }
+                        }
+                    }
+                }
+            }
+            Expr::Case { operand, whens, otherwise, .. } => {
+                if let Some(x) = operand {
+                    walk_expr(x, calls, tables);
+                }
+                for (w, t) in whens {
+                    walk_expr(w, calls, tables);
+                    walk_expr(t, calls, tables);
+                }
+                if let Some(x) = otherwise {
+                    walk_expr(x, calls, tables);
+                }
+            }
+            Expr::Scalar(s, _) | Expr::ArraySelect(s, _) | Expr::Exists(s) => walk_select(s, calls, tables),
+            Expr::Quantified { expr, select, .. } => {
+                walk_expr(expr, calls, tables);
+                walk_select(select, calls, tables);
+            }
+            Expr::QuantifiedArray { expr, array, .. } => {
+                walk_expr(expr, calls, tables);
+                walk_expr(array, calls, tables);
+            }
+            Expr::Window { call, over, .. } => {
+                walk_expr(call, calls, tables);
+                over.partition.iter().for_each(|x| walk_expr(x, calls, tables));
+                over.order.iter().for_each(|o| walk_expr(&o.expr, calls, tables));
+            }
+            Expr::Call { name, args, agg, .. } => {
+                push_unique(calls, name);
+                args.iter().for_each(|x| walk_expr(x, calls, tables));
+                if let Some(a) = agg {
+                    a.order.iter().for_each(|o| walk_expr(&o.expr, calls, tables));
+                    if let Some(f) = &a.filter {
+                        walk_expr(f, calls, tables);
+                    }
+                }
+            }
+        }
+    }
+    fn walk_from(f: &From, calls: &mut Vec<String>, tables: &mut Vec<String>) {
+        match f {
+            From::Table(t) => push_unique(tables, &t.name.text),
+            From::Select { select, .. } => walk_select(select, calls, tables),
+            From::Join { left, right, on, .. } => {
+                walk_from(left, calls, tables);
+                walk_from(right, calls, tables);
+                if let JoinOn::On(e) = on {
+                    walk_expr(e, calls, tables);
+                }
+            }
+            From::Function(func) => {
+                push_unique(calls, &func.name.text);
+                func.args.iter().for_each(|x| walk_expr(x, calls, tables));
+            }
+        }
+    }
+    fn walk_items(items: &[SelectItem], calls: &mut Vec<String>, tables: &mut Vec<String>) {
+        for it in items {
+            if let SelectItem::Expr { expr, .. } = it {
+                walk_expr(expr, calls, tables);
+            }
+        }
+    }
+    fn walk_select(s: &Select, calls: &mut Vec<String>, tables: &mut Vec<String>) {
+        for w in &s.with {
+            if let Some(dml) = &w.dml {
+                collect_calls(dml, calls, tables);
+            } else {
+                walk_select(&w.select, calls, tables);
+            }
+        }
+        if let Some(set) = &s.set {
+            set.inputs.iter().for_each(|i| walk_select(i, calls, tables));
+        }
+        walk_items(&s.items, calls, tables);
+        if let Some(f) = &s.from {
+            walk_from(f, calls, tables);
+        }
+        if let Some(e) = &s.filter {
+            walk_expr(e, calls, tables);
+        }
+        s.group.iter().chain(&s.order).for_each(|o| walk_expr(&o.expr, calls, tables));
+        if let Some(e) = &s.having {
+            walk_expr(e, calls, tables);
+        }
+        if let Some(e) = &s.limit {
+            walk_expr(e, calls, tables);
+        }
+        if let Some(e) = &s.offset {
+            walk_expr(e, calls, tables);
+        }
+        for (_, o) in &s.windows {
+            o.partition.iter().for_each(|x| walk_expr(x, calls, tables));
+            o.order.iter().for_each(|o| walk_expr(&o.expr, calls, tables));
+        }
+    }
+    match stmt {
+        Statement::Select(s) => walk_select(s, calls, tables),
+        Statement::With { list, body } => {
+            walk_select(list, calls, tables);
+            collect_calls(body, calls, tables);
+        }
+        Statement::Insert(i) => {
+            for row in &i.rows {
+                for e in row.iter().flatten() {
+                    walk_expr(e, calls, tables);
+                }
+            }
+            if let Some(s) = &i.select {
+                walk_select(s, calls, tables);
+            }
+            if let Some(oc) = &i.on_conflict
+                && let ConflictAction::Update { set, filter } = &oc.action
+            {
+                for (_, _, e) in set {
+                    if let Some(x) = e {
+                        walk_expr(x, calls, tables);
+                    }
+                }
+                if let Some(f) = filter {
+                    walk_expr(f, calls, tables);
+                }
+            }
+            walk_items(&i.returning, calls, tables);
+        }
+        Statement::Update(u) => {
+            for (_, _, e) in &u.set {
+                if let Some(x) = e {
+                    walk_expr(x, calls, tables);
+                }
+            }
+            if let Some(f) = &u.from {
+                walk_from(f, calls, tables);
+            }
+            if let Some(f) = &u.filter {
+                walk_expr(f, calls, tables);
+            }
+            walk_items(&u.returning, calls, tables);
+        }
+        Statement::Delete { using, filter, returning, .. } => {
+            if let Some(f) = using {
+                walk_from(f, calls, tables);
+            }
+            if let Some(f) = filter {
+                walk_expr(f, calls, tables);
+            }
+            walk_items(returning, calls, tables);
+        }
+        Statement::Merge(m) => {
+            walk_from(&m.source, calls, tables);
+            walk_expr(&m.on, calls, tables);
+            for cl in &m.clauses {
+                if let Some(c) = &cl.condition {
+                    walk_expr(c, calls, tables);
+                }
+                match &cl.action {
+                    MergeAction::Update(set) => {
+                        for (_, _, e) in set {
+                            if let Some(x) = e {
+                                walk_expr(x, calls, tables);
+                            }
+                        }
+                    }
+                    MergeAction::Insert { values: Some(vals), .. } => {
+                        for e in vals.iter().flatten() {
+                            walk_expr(e, calls, tables);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            walk_items(&m.returning, calls, tables);
+        }
+        _ => {}
+    }
+}
+
 /// Jak [`parse`] dla zapytania w treści PL/pgSQL: `outer` = ile instrukcji je otacza. Liczą się do wspólnego limitu
 /// zagnieżdżenia, bo jedne i drugie zajmują ten sam stos.
 fn parse_within(sql: &str, outer: usize) -> Result<Parsed> {
@@ -1601,7 +1872,7 @@ impl<'a> Parser<'a> {
         Ok(Statement::CreateFunction(Box::new(CreateFunction { name, or_replace, args, returns, language, volatility, strict, body })))
     }
 
-    /// `CREATE [OR REPLACE] TRIGGER nazwa BEFORE zdarzenia ON tabela FOR EACH ROW [WHEN (...)] EXECUTE FUNCTION|PROCEDURE f([args])`.
+    /// `CREATE [OR REPLACE] TRIGGER nazwa BEFORE|AFTER zdarzenia ON tabela [FOR [EACH] ROW|STATEMENT] [WHEN (...)] EXECUTE FUNCTION|PROCEDURE f([args])`.
     fn create_trigger(&mut self) -> Result<Statement> {
         self.advance();
         let or_replace = self.eat_kws(&["or", "replace"]);
@@ -1612,8 +1883,8 @@ impl<'a> Parser<'a> {
         let name = self.name()?;
         let timing = if self.eat_kw("before") {
             TriggerTiming::Before
-        } else if self.is_kw("after") {
-            return Err(self.unsupported("AFTER triggers"));
+        } else if self.eat_kw("after") {
+            TriggerTiming::After
         } else if self.is_kw("instead") && self.is_kw_at(1, "of") {
             return Err(self.unsupported("INSTEAD OF triggers"));
         } else {
@@ -1667,14 +1938,14 @@ impl<'a> Parser<'a> {
             self.eat_kw("each");
             if self.eat_kw("row") {
                 TriggerLevel::Row
-            } else if self.is_kw("statement") {
-                return Err(self.unsupported("FOR EACH STATEMENT triggers"));
+            } else if self.eat_kw("statement") {
+                TriggerLevel::Statement
             } else {
                 return Err(self.unexpected());
             }
         } else {
             // W PostgreSQL pominięcie `FOR EACH ...` oznacza `FOR EACH STATEMENT`.
-            return Err(self.unsupported("FOR EACH STATEMENT triggers"));
+            TriggerLevel::Statement
         };
         let when = if self.eat_kw("when") {
             self.expect_op("(")?;
