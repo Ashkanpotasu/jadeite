@@ -11,7 +11,7 @@ import java.util.List;
  */
 interface Engine {
     /** Wersja protokołu – musi być równa {@code PROTOCOL} w {@code ffi/src/lib.rs} (biblioteka natywna i TCP). */
-    int PROTOCOL = 20;
+    int PROTOCOL = 21;
 
     /** Flaga {@link #execute}: zapytanie {@code DatabaseMetaData} (widoki zmaterializowane w {@code information_schema}). */
     int CATALOG = 1;
@@ -36,6 +36,21 @@ interface Engine {
      * (niezerowy), {@code timeout}: limit czasu w milisekundach (0 = bez), wspólny dla wykonania i czytania wyniku.
      */
     Wire.Reader execute(long conn, String sql, byte[] params, int fetch, int flags, long statement, long timeout) throws SQLException;
+
+    /** Czy silnik ma {@link #executeBatch} (tylko lokalny); bez tego wiersze wsadu idą pojedynczo przez {@link #execute}. */
+    default boolean hasBatches() {
+        return false;
+    }
+
+    /**
+     * Wykonuje część wsadu jednakowych instrukcji jednym wywołaniem. {@code rows}: zakodowane parametry kolejnych wierszy; liczby
+     * zmienionych wierszy trafiają do {@code counts} od miejsca {@code at}. Błąd wiersza to {@link java.sql.BatchUpdateException}
+     * z liczbami wszystkich wierszy wykonanych przed nim. {@code batch}: numer użyty tylko dla tego wsadu – dzięki temu
+     * {@link #cancel} wysłany tuż przed wywołaniem też je przerwie.
+     */
+    default void executeBatch(long conn, String sql, List<byte[]> rows, long batch, long timeout, long[] counts, int at) throws SQLException {
+        throw new UnsupportedOperationException();
+    }
 
     /**
      * Przerywa instrukcję (0 = wszystkie instrukcje połączenia), która trwa albo ma niedoczytany wynik; inaczej nic nie robi.

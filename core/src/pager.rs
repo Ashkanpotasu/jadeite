@@ -216,7 +216,62 @@ pub(crate) trait PageRead: Send {
     fn read_uncached(&mut self, id: PageId, dst: &mut PageBuf) -> Result<()>;
     fn header(&self) -> &Header;
     /// Zapamiętuje liść, w którym właśnie znaleziono klucz drzewa o korzeniu `root` – patrz [`PageWrite::recent_leaf`].
-    fn note_leaf(&mut self, _root: PageId, _leaf: PageId) {}
+    /// `pos`: indeks komórki z kluczem ([`POS_UNKNOWN`], gdy klucza nie ma albo pozycja nie jest znana);
+    /// `rightmost`: czy liść jest skrajnie prawy w drzewie (wolno dopisywać za jego ostatnim kluczem).
+    fn note_leaf(&mut self, _root: PageId, _leaf: PageId, _pos: u16, _rightmost: bool) {}
+}
+
+/// Nieznana pozycja komórki w zapamiętanym liściu.
+pub(crate) const POS_UNKNOWN: u16 = u16::MAX;
+
+/// Zapamiętany liść drzewa: gdzie ostatnio znaleziono (albo trzymano) klucz.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct LeafMemo {
+    pub leaf: PageId,
+    /// Pozycja komórki z tym kluczem w liściu (`POS_UNKNOWN` = nieznana; przed użyciem trzeba sprawdzić).
+    pub pos: u16,
+    /// Czy liść był skrajnie prawy, gdy go zapamiętano (dzieje się tak tylko w transakcji piszącej).
+    pub rightmost: bool,
+}
+
+const NO_MEMO: LeafMemo = LeafMemo { leaf: 0, pos: POS_UNKNOWN, rightmost: false };
+const LEAF_SLOTS: usize = 4;
+
+/// Zapamiętane liście kilku drzew naraz: INSERT z indeksami dotyka drzewa tabeli i każdego indeksu
+/// przy każdym wierszu – z jednym miejscem pamięć wyrzucałaby się co operację.
+#[derive(Clone, Copy)]
+struct LeafMemos {
+    /// (korzeń drzewa, liść); korzeń 0 = puste miejsce.
+    slots: [(PageId, LeafMemo); LEAF_SLOTS],
+    next: usize,
+}
+
+impl Default for LeafMemos {
+    fn default() -> Self {
+        LeafMemos { slots: [(0, NO_MEMO); LEAF_SLOTS], next: 0 }
+    }
+}
+
+impl LeafMemos {
+    /// Unieważnia wszystko (zmienił się układ stron: liście mogły się podzielić albo zniknąć).
+    fn clear(&mut self) {
+        for s in &mut self.slots {
+            s.0 = 0;
+        }
+    }
+
+    fn note(&mut self, root: PageId, memo: LeafMemo) {
+        if let Some(s) = self.slots.iter_mut().find(|s| s.0 == root) {
+            *s = (root, memo);
+            return;
+        }
+        self.slots[self.next] = (root, memo);
+        self.next = (self.next + 1) % LEAF_SLOTS;
+    }
+
+    fn recent(&self, root: PageId) -> Option<LeafMemo> {
+        self.slots.iter().find(|s| s.0 == root).map(|s| s.1)
+    }
 }
 
 /// Zapis stron – tylko w transakcji pisarza.
@@ -233,7 +288,7 @@ pub(crate) trait PageWrite: PageRead {
     fn header_mut(&mut self) -> &mut Header;
     /// Ostatnio użyty liść drzewa o korzeniu `root`, jeśli od tego czasu układ stron się nie zmienił. Zmiana wiersza
     /// przed chwilą przeczytanego trafia dzięki temu prosto w jego stronę, bez drugiego schodzenia od korzenia.
-    fn recent_leaf(&self, _root: PageId) -> Option<PageId> {
+    fn recent_leaf(&self, _root: PageId) -> Option<LeafMemo> {
         None
     }
 }
@@ -252,8 +307,8 @@ impl<T: PageRead + ?Sized> PageRead for &mut T {
     fn header(&self) -> &Header {
         (**self).header()
     }
-    fn note_leaf(&mut self, root: PageId, leaf: PageId) {
-        (**self).note_leaf(root, leaf);
+    fn note_leaf(&mut self, root: PageId, leaf: PageId, pos: u16, rightmost: bool) {
+        (**self).note_leaf(root, leaf, pos, rightmost);
     }
 }
 
@@ -276,7 +331,7 @@ impl<T: PageWrite + ?Sized> PageWrite for &mut T {
     fn header_mut(&mut self) -> &mut Header {
         (**self).header_mut()
     }
-    fn recent_leaf(&self, root: PageId) -> Option<PageId> {
+    fn recent_leaf(&self, root: PageId) -> Option<LeafMemo> {
         (**self).recent_leaf(root)
     }
 }
@@ -865,7 +920,7 @@ impl Pager {
             last: None,
             reads: 0,
             upper: None,
-            leaf: None,
+            leaf: LeafMemos::default(),
             points: Vec::new(),
         };
         self.check_poisoned()?; // przy błędzie `view` oddaje stan pisarza w Drop
@@ -1448,9 +1503,9 @@ pub(crate) struct WriteView<'a> {
     last: Option<(PageId, Arc<PageBuf>)>,
     reads: u32,
     upper: Option<Box<UpperCache>>,
-    /// Ostatnio użyty liść: (korzeń drzewa, liść). Ważny, dopóki żadna strona nie została przydzielona ani zwolniona –
+    /// Ostatnio użyte liście kilku drzew. Ważne, dopóki żadna strona nie została przydzielona ani zwolniona –
     /// bez tego liść nie mógł się podzielić, zniknąć ani trafić do innego drzewa.
-    leaf: Option<(PageId, PageId)>,
+    leaf: LeafMemos,
     /// Punkty przywracania utworzone w tej transakcji (`pg_create_restore_point`).
     points: Vec<String>,
 }
@@ -1509,7 +1564,7 @@ impl WriteView<'_> {
         self.dirty.clear();
         self.last = None;
         self.upper = None;
-        self.leaf = None;
+        self.leaf.clear();
         self.st().wal.rewind(&mark.wal);
         self.header = mark.header;
         self.header_dirty = mark.header_dirty;
@@ -1719,7 +1774,7 @@ impl Drop for WriteView<'_> {
                     last: None,
                     reads: 0,
                     upper: None,
-                    leaf: None,
+                    leaf: LeafMemos::default(),
                     points: std::mem::take(&mut self.points),
                 };
                 match points.commit_inner(&mut st, self.pager.sync == SyncMode::Full) {
@@ -1834,8 +1889,8 @@ impl PageRead for WriteView<'_> {
         &self.header
     }
 
-    fn note_leaf(&mut self, root: PageId, leaf: PageId) {
-        self.leaf = Some((root, leaf));
+    fn note_leaf(&mut self, root: PageId, leaf: PageId, pos: u16, rightmost: bool) {
+        self.leaf.note(root, LeafMemo { leaf, pos, rightmost });
     }
 }
 
@@ -1881,7 +1936,7 @@ impl PageWrite for WriteView<'_> {
 
     /// Przydziela stronę: najpierw z listy wolnych, w ostateczności rozszerza plik.
     fn allocate(&mut self) -> Result<PageId> {
-        self.leaf = None;
+        self.leaf.clear();
         let id = if self.header.freelist_head != 0 {
             let id = self.header.freelist_head;
             let buf = self.read(id)?;
@@ -1903,7 +1958,7 @@ impl PageWrite for WriteView<'_> {
     /// Oddaje stronę na listę wolnych. Zawartość jest zerowana, żeby usunięte dane
     /// nie zostawały w pliku.
     fn free(&mut self, id: PageId) -> Result<()> {
-        self.leaf = None;
+        self.leaf.clear();
         let head = self.header.freelist_head;
         let buf = self.blank(id)?;
         buf[OFF_TYPE] = PageType::FreeList as u8;
@@ -1918,8 +1973,8 @@ impl PageWrite for WriteView<'_> {
         &mut self.header
     }
 
-    fn recent_leaf(&self, root: PageId) -> Option<PageId> {
-        self.leaf.filter(|l| l.0 == root).map(|l| l.1)
+    fn recent_leaf(&self, root: PageId) -> Option<LeafMemo> {
+        self.leaf.recent(root)
     }
 }
 
@@ -1933,7 +1988,7 @@ impl WriteView<'_> {
         self.dirty.retain(|&id, _| id < new_page_count);
         self.last = None;
         self.upper = None;
-        self.leaf = None;
+        self.leaf.clear();
     }
 }
 
@@ -1950,14 +2005,14 @@ mod tests {
         let mut w = db.pager.begin().unwrap();
         let page = w.allocate().unwrap();
         let mark = w.savepoint().unwrap();
-        w.note_leaf(7, page);
-        assert_eq!((w.recent_leaf(7), w.recent_leaf(8)), (Some(page), None));
+        w.note_leaf(7, page, POS_UNKNOWN, false);
+        assert_eq!((w.recent_leaf(7).map(|m| m.leaf), w.recent_leaf(8)), (Some(page), None));
         let other = w.allocate().unwrap();
         assert_eq!(w.recent_leaf(7), None);
-        w.note_leaf(7, page);
+        w.note_leaf(7, page, POS_UNKNOWN, false);
         w.free(other).unwrap();
         assert_eq!(w.recent_leaf(7), None);
-        w.note_leaf(7, page);
+        w.note_leaf(7, page, POS_UNKNOWN, false);
         w.rollback_to(&mark);
         assert_eq!(w.recent_leaf(7), None);
     }

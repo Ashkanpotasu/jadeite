@@ -145,6 +145,9 @@ pub struct Conn {
     next_savepoint: u64,
     /// Typy wartości, o których decyduje instrukcja ([`Params::open`]), zapamiętane dla ostatniej.
     settled: Settled,
+    /// Opis ostatniej instrukcji: pochodzi wyłącznie z drzewa składni, więc ten sam tekst daje ten sam wynik.
+    /// Sterownik wykonuje tę samą instrukcję tysiące razy (PreparedStatement) – bez szukania w pamięci instrukcji.
+    described: Option<(Box<str>, StatementInfo)>,
 }
 
 /// Savepoint połączenia. Utworzony przed pierwszym zapisem transakcji (READ COMMITTED bierze pisarza leniwie)
@@ -175,7 +178,20 @@ impl Conn {
             savepoints: Vec::new(),
             next_savepoint: 0,
             settled: Settled::default(),
+            described: None,
         }
+    }
+
+    /// [`Db::describe`] z pamięcią ostatniego tekstu (klon opisu to kilka liczb i flag).
+    fn describe_cached(&mut self, sql: &str) -> Result<StatementInfo, Error> {
+        if let Some((cached, info)) = &self.described
+            && cached.as_ref() == sql
+        {
+            return Ok(info.clone());
+        }
+        let info = self.db.describe(sql)?;
+        self.described = Some((sql.into(), info.clone()));
+        Ok(info)
     }
 
     /// Baza dla długich operacji (kopia zapasowa) wykonywanych bez blokady połączenia.
@@ -223,7 +239,7 @@ impl Conn {
     }
 
     fn run(&mut self, sql: &str, params: &[Value]) -> Result<Outcome, Error> {
-        let info = match self.db.describe(sql) {
+        let info = match self.describe_cached(sql) {
             Err(_) if self.failed => return Err(aborted()),
             info => info?,
         };

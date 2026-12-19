@@ -505,3 +505,27 @@ Sonda na 200 tys. wierszy, 20b i 20c na przemian, 5 rund, mediany; dwie ostatnie
 | `LIKE '%999%'` | 7,5 mln | 7,7 mln | 0,19 mln | 7,8 mln |
 
 Zwykły tekst bez zmian (±4% to szum). Biblioteka natywna (bez symboli): 5,59 → 7,22 MB, po gzip 2,39 → 3,02 MB.
+
+## 20h: zapis masowy, UPDATE, wsad jednym wywołaniem (19 grudnia 2026, macOS arm64)
+
+`jdbc/benchmark` (1 mln wierszy, 5 rund na przemian, mediany, w nawiasie rozrzut), przed = `9c06562`, wszystkie cztery warianty w tym samym przebiegu, sumy kontrolne równe:
+
+| Operacja | Przed | Po | Zmiana | H2 | SQLite |
+|---|---|---|---|---|---|
+| zapis masowy, 2 indeksy | 482 717/s (12%) | 570 037/s (2%) | +18% | 117 632/s | 589 165/s |
+| rozmiar pliku | 151 MiB | 151 MiB | | 1853 MiB | 136 MiB |
+| select po kluczu | 713 622/s (15%) | 774 190/s (7%) | +8% | 523 099/s | 508 593/s |
+| select po indeksie UNIQUE (tekst) | 504 667/s (6%) | 472 187/s (8%) | −6% | 269 788/s | 369 621/s |
+| zakres indeksu, 20 wierszy + JOIN | 62 632/s (2%) | 56 229/s (9%) | −10% | 1 385/s | 75 395/s |
+| odczyt wszystkich wierszy | 4 462 440/s (9%) | 4 654 258/s (12%) | +4% | 2 326 100/s | 2 380 267/s |
+| GROUP BY, 1000 grup | 8 123 789/s | 8 105 806/s | 0% | 4 800 846/s | 2 795 786/s |
+| JOIN + GROUP BY | 5 596 911/s | 5 607 672/s | 0% | 5 066 408/s | 2 745 048/s |
+| select po kluczu, 8 wątków | 3 294 699/s (5%) | 3 195 639/s (8%) | −3% | 1 621 736/s | 896 628/s |
+| update po kluczu, 1 transakcja | 775 764/s (2%) | 828 898/s (3%) | +7% | 167 235/s | 961 345/s |
+| delete po kluczu, 1 transakcja | 277 515/s | 280 313/s | +1% | 56 618/s | 233 218/s |
+| insert, commit co wiersz | 90 691/s | 91 018/s | 0% | 114 037/s | 23 880/s |
+| insert, trwały commit co wiersz | 250/s | 250/s | 0% | – | 253/s |
+
+Spadki w dwóch odczytach sprawdzone osobno. Powtórka samego Jadeite w benchmarku (5 rund): zakres −4%, indeks tekstowy −6%. Te same zapytania w osobnym procesie na gotowym pliku (4 rundy): bez różnicy
+(zakres 62,2 → 62,1 tys./s, indeks tekstowy 480 → 485 tys./s), więc same odczyty nie są wolniejsze. Spadek widać tylko w procesie, który wcześniej zapisywał dane. Z wyłączonym wsadem jednym
+wywołaniem zakres traci tylko 1%, ale indeks tekstowy nadal 6%; ze starym rdzeniem i nowym FFI oba spadki zostają, więc źródło leży w FFI lub sterowniku. Dokładna przyczyna nieustalona.

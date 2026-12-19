@@ -216,6 +216,27 @@ class CancelTest {
         }
     }
 
+    /** {@code cancel()} trafia w chwilę między początkiem wsadu a wejściem do biblioteki natywnej; zgubiony = test czeka do limitu czasu. */
+    @Test
+    void cancelRightAtTheStartOfABatchIsNotLost() throws Exception {
+        try (Connection c = open(false)) {
+            exec(c, "CREATE TABLE t (id BIGINT)");
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO t SELECT g FROM generate_series(1, 4000000000) g WHERE g < ?")) {
+                for (int i = 0; i < 300; i++) {
+                    p.setInt(1, 0);
+                    p.addBatch();
+                    CompletableFuture<SQLException> result = CompletableFuture.supplyAsync(() -> assertThrows(SQLException.class, p::executeBatch));
+                    while (!((JadeiteStatement) p).inBatch) {
+                        Thread.onSpinWait();
+                    }
+                    p.cancel(); // raz
+                    assertEquals("57014", result.get(30, TimeUnit.SECONDS).getSQLState());
+                }
+            }
+            assertEquals(0, count(c, "t"));
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void abortDoesNotWaitForTheStatement(boolean tcp) throws Exception {

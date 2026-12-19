@@ -540,19 +540,25 @@ pub fn put_varint(out: &mut Vec<u8>, mut n: u64) {
 
 /// Wartość wiersza: kolumny `table.stored`.
 pub fn encode_row(table: &Table, row: &[Value]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_row_into(&mut out, table, row);
+    out
+}
+
+/// Jak [`encode_row`], ale dokleja do istniejącego bufora (pętle UPDATE/INSERT nie alokują na wiersz).
+pub fn encode_row_into(out: &mut Vec<u8>, table: &Table, row: &[Value]) {
     let cols = &table.stored;
     let text = |&c: &usize| if let Value::Text(s) | Value::Char(s) = &row[c] { s.len() } else { 0 };
-    let mut out = Vec::with_capacity(16 + cols.len() * 8 + cols.iter().map(text).sum::<usize>());
-    put_varint(&mut out, cols.len() as u64);
+    out.reserve(16 + cols.len() * 8 + cols.iter().map(text).sum::<usize>());
+    put_varint(out, cols.len() as u64);
     let nulls = out.len();
     out.resize(nulls + cols.len().div_ceil(8), 0);
     for (i, &c) in cols.iter().enumerate() {
         match &row[c] {
             Value::Null => out[nulls + i / 8] |= 1 << (i % 8),
-            v => put_value(&mut out, v),
+            v => put_value(out, v),
         }
     }
-    out
 }
 
 /// Jedna wartość (nie NULL) w postaci wiersza – także element tablicy.

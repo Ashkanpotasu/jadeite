@@ -35,6 +35,7 @@ final class Native {
     private static final int LAST_COMMIT = 16;
     private static final int RESTORE = 17;
     private static final int PRUNE_ARCHIVE = 18;
+    private static final int EXECUTE_BATCH = 19;
 
     private static final byte[] NONE = {};
 
@@ -94,6 +95,30 @@ final class Native {
     static Wire.Reader execute(long conn, String sql, byte[] params, int fetch, int flags, long statement, long timeout)
             throws SQLException {
         return call(EXECUTE, conn, utf8(sql), params, fetch, flags, statement, timeout);
+    }
+
+    /** Wykonuje wsad jednym wywołaniem; {@code rows} = zakodowane parametry kolejnych wierszy, razem daleko poniżej 2 GiB. */
+    static Wire.Reader executeBatch(long conn, String sql, List<byte[]> rows, long batch, long timeout) throws SQLException {
+        int total = 4 + rows.size() * 4;
+        for (byte[] r : rows) {
+            total += r.length;
+        }
+        byte[] all = new byte[total];
+        putInt(all, 0, rows.size());
+        int at = 4;
+        for (byte[] r : rows) {
+            putInt(all, at, r.length);
+            System.arraycopy(r, 0, all, at + 4, r.length);
+            at += 4 + r.length;
+        }
+        return call(EXECUTE_BATCH, conn, utf8(sql), all, 0, 0, batch, timeout);
+    }
+
+    private static void putInt(byte[] buf, int at, int v) {
+        buf[at] = (byte) v;
+        buf[at + 1] = (byte) (v >>> 8);
+        buf[at + 2] = (byte) (v >>> 16);
+        buf[at + 3] = (byte) (v >>> 24);
     }
 
     /** Przerywa instrukcję połączenia (0 = wszystkie); wolno wołać, gdy inny wątek jest w {@link #execute}. */

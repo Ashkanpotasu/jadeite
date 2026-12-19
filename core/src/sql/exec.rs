@@ -13,7 +13,7 @@ use super::access;
 use super::arrayfn::{self, Part};
 use super::ast::*;
 use super::catalog::{self, CatalogCollations, Sequence, Table, View};
-use super::codec::{Entries, decode_row, encode_row, index_entries, index_entry, index_target, part_values, push_key_collated, row_key};
+use super::codec::{Entries, decode_row, encode_row, encode_row_into, index_entries, index_entry, index_target, part_values, push_key_collated, row_key};
 use super::collation::{Collation, Derivation};
 use super::ddl::{self, join_names};
 use super::matview;
@@ -1285,6 +1285,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     let mut count = 0u64;
     let mut next_id = if t.primary_key.is_empty() { next_row_id(&mut BTree::new(&mut *w, t.tree()))? } else { 0 };
     let mut row = vec![Value::Null; t.columns.len()];
+    let mut encoded = Vec::new();
     // (stary wiersz dla DO UPDATE, nowy wiersz) – do weryfikacji kluczy obcych po całej instrukcji
     let mut written: Vec<(Option<Vec<Value>>, Vec<Value>)> = Vec::new();
     let track_affected = matches!(conflict, Some(BoundConflict { action: BoundConflictAction::Update { .. }, .. }));
@@ -1380,7 +1381,13 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
                 }
             }
         }
-        insert_row(w, &t, &key, &row)?;
+        // jak `insert_row`, tylko bez alokacji na wiersz: kodowanie trafia do wspólnego bufora
+        encoded.clear();
+        encode_row_into(&mut encoded, &t, &row);
+        if !BTree::new(&mut *w, t.tree()).insert_new(&key, &encoded)? {
+            return Err(duplicate(&t, &t.pk_name, &t.primary_key, &row));
+        }
+        t.indexes.iter().try_for_each(|ix| add_index_entry(w, &t, ix, &key, &row))?;
         env.touch(&t, &key);
         if track_affected {
             affected.insert(key);
@@ -1483,6 +1490,8 @@ pub(super) fn update_rows(
     effects: &mut Effects,
 ) -> Result<()> {
     let affected: Vec<usize> = (0..t.indexes.len()).filter(|&i| t.indexes[i].depends_on(set)).collect();
+    // SET nie rusza kolumn klucza głównego: klucz z definicji się nie zmienia, nie ma go po co liczyć na nowo
+    let pk_touched = !t.primary_key.is_empty() && set.iter().any(|c| t.primary_key.contains(c));
     let checks = bind_checks(w, t, env)?;
     if rowlock::active() {
         // zmiana kolumny klucza (głównego albo unikalnego, na który mogą wskazywać klucze obce) to mocniejsza blokada
@@ -1492,18 +1501,22 @@ pub(super) fn update_rows(
     }
     let mut moved = Vec::new();
     let mut entries = Vec::new();
+    let mut encoded = Vec::new();
     for (key, old, new) in &rows {
         check_row(t, &checks, new)?;
-        let new_key = if t.primary_key.is_empty() { key.clone() } else { checked_key(t, new)? };
+        let new_key = if pk_touched { Some(checked_key(t, new)?) } else { None };
         env.touch(t, key);
-        if new_key != *key {
+        if new_key.as_ref().is_some_and(|nk| nk != key) {
+            let new_key = new_key.expect("porównanie dało prawdę");
             env.touch(t, &new_key);
             BTree::new(&mut *w, t.tree()).delete(key)?;
             t.indexes.iter().try_for_each(|ix| remove_index_entry(w, t, ix, key, old))?;
             moved.push((new_key, new));
             continue;
         }
-        BTree::new(&mut *w, t.tree()).insert(key, &encode_row(t, new))?;
+        encoded.clear();
+        encode_row_into(&mut encoded, t, new);
+        BTree::new(&mut *w, t.tree()).insert(key, &encoded)?;
         let mut changed = Vec::new();
         for &i in &affected {
             if index_entries(t, &t.indexes[i], old, key)? != index_entries(t, &t.indexes[i], new, key)? {
@@ -1630,11 +1643,15 @@ fn change(w: &mut WriteView, env: Env, c: &SharedChange) -> Result<Outcome> {
         }
         Some((columns, exprs)) => {
             let mut rows = Vec::with_capacity(found.len());
+            let mut values: Vec<Value> = Vec::with_capacity(exprs.len());
             for (key, mut new) in found {
                 // wszystkie wyrażenia czytają stary wiersz (`SET a = b, b = a`)
-                let values = exprs.iter().map(|e| Ok(eval(e, &new, Some(&cx))?.into_owned())).collect::<Result<Vec<_>>>()?;
+                values.clear();
+                for e in exprs {
+                    values.push(eval(e, &new, Some(&cx))?.into_owned());
+                }
                 let old = if c.keeps_old { new.clone() } else { Vec::new() };
-                for (&c, v) in columns.iter().zip(values) {
+                for (&c, v) in columns.iter().zip(values.drain(..)) {
                     new[c] = v;
                 }
                 rows.push((key, old, new));

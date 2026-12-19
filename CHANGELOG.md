@@ -38,6 +38,17 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - The file format is now 23. Files written by 0.7.0 and earlier open without conversion; the first schema change upgrades the file, and older
   versions can no longer open it.
 - The native library is about 1.6 MB larger per platform (0.6 MB compressed), because it contains the ICU collation data.
+- **Faster bulk inserts:** JDBC `executeBatch` sends a batch to the native library in one call (per 16 MiB of parameters) instead of one call per row, and the engine
+  appends sequentially increasing keys to the rightmost leaf without walking down from the root. Inserting a million rows with two indexes is
+  about 20% faster and closes most of the gap to SQLite.
+- **Faster updates and reads by key:** a write reuses the position of the cell that was just read (no second search in the leaf), a statement
+  whose `SET` does not touch the primary key no longer recomputes the row key, and row encoding reuses one buffer across the statement.
+  Updating by primary key is about 8% faster and selecting by primary key about 9%.
+- **Less per-call overhead in JDBC:** the native library reuses per-thread reply buffers, a connection remembers the description of the last
+  statement, and consecutive statements share one interrupt handle (an open result still gets its own, so `Statement.cancel()` targets
+  the right statement).
+- The JDBC protocol version is now 21 (batch execution as a single native call). The driver and the native library ship together; in server
+  mode, upgrade the server and the clients together.
 
 ## [0.7.0] – 2026-12-18
 

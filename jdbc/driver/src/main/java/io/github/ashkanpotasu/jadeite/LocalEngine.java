@@ -25,6 +25,26 @@ final class LocalEngine implements Engine {
     }
 
     @Override
+    public boolean hasBatches() {
+        return true;
+    }
+
+    @Override
+    public void executeBatch(long conn, String sql, List<byte[]> rows, long batch, long timeout, long[] counts, int at) throws SQLException {
+        Wire.Reader r = Native.executeBatch(conn, sql, rows, batch, timeout);
+        int done = r.readInt();
+        if (done < 0 || done > rows.size() || done * 8L > r.remaining()) {
+            throw new java.nio.BufferUnderflowException();
+        }
+        for (int i = 0; i < done; i++) {
+            counts[at + i] = r.readLong();
+        }
+        if (r.readByte() != 0) {
+            throw JadeiteStatement.batchFailure(r.readError(), java.util.Arrays.copyOf(counts, at + done));
+        }
+    }
+
+    @Override
     public void cancel(long conn, long statement) throws SQLException {
         Native.cancel(conn, statement);
     }

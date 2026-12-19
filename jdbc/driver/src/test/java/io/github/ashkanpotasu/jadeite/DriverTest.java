@@ -1088,6 +1088,54 @@ class DriverTest {
         }
     }
 
+    /** Duży wsad idzie do biblioteki w kilku częściach (po 16 MiB), a wiersz większy niż część – osobno. */
+    @Test
+    void largeBatchesAreSplit() throws SQLException {
+        try (Connection c = open()) {
+            exec(c, "CREATE TABLE t (id INT PRIMARY KEY, data BYTEA)");
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO t VALUES (?, ?)")) {
+                int[] mib = {7, 7, 7, 17, 0, 9, 0};
+                for (int i = 0; i < mib.length; i++) {
+                    p.setInt(1, i);
+                    p.setBytes(2, new byte[mib[i] << 20]);
+                    p.addBatch();
+                }
+                assertArrayEquals(new int[] {1, 1, 1, 1, 1, 1, 1}, p.executeBatch());
+                assertEquals(1, p.getUpdateCount());
+                assertEquals(List.of("7", "7", "7", "17", "0", "9", "0"), column(c.createStatement().executeQuery("SELECT octet_length(data) >> 20 FROM t ORDER BY id")));
+                // błąd w dalszej części i w osobnym wierszu: liczby obejmują wszystkie wcześniejsze wiersze
+                for (int failing : new int[] {9, 17}) {
+                    exec(c, "DELETE FROM t WHERE id >= 10");
+                    for (int i = 10; i < 13; i++) {
+                        p.setInt(1, i);
+                        p.setBytes(2, new byte[7 << 20]);
+                        p.addBatch();
+                    }
+                    p.setInt(1, 0);
+                    p.setBytes(2, new byte[failing << 20]);
+                    p.addBatch();
+                    BatchUpdateException e = assertThrows(BatchUpdateException.class, p::executeBatch);
+                    assertEquals("23505", e.getSQLState());
+                    assertArrayEquals(new int[] {1, 1, 1}, e.getUpdateCounts());
+                }
+            }
+        }
+    }
+
+    @Test
+    void batchClosesTheOpenResultAndRejectsQueries() throws SQLException {
+        try (Connection c = open(); PreparedStatement p = c.prepareStatement("SELECT g FROM generate_series(1, ?) g")) {
+            p.setInt(1, 100_000);
+            ResultSet rs = p.executeQuery();
+            assertTrue(rs.next());
+            p.addBatch();
+            BatchUpdateException e = assertThrows(BatchUpdateException.class, p::executeBatch);
+            assertEquals("0100E", e.getSQLState());
+            assertEquals(0, e.getUpdateCounts().length);
+            assertTrue(rs.isClosed());
+        }
+    }
+
     @Test
     void truncateBetweenTests() throws Exception {
         // typowe sprzątanie między testami (np. Spring): TRUNCATE ... RESTART IDENTITY CASCADE

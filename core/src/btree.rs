@@ -52,7 +52,7 @@ use crate::compress;
 use crate::error::{Error, Result};
 use crate::overflow;
 use crate::page::*;
-use crate::pager::{Header, PageRead, PageWrite, Snapshot, View, freelist_pages};
+use crate::pager::{Header, POS_UNKNOWN, PageRead, PageWrite, Snapshot, View, freelist_pages};
 
 /// Maksymalny rozmiar klucza w bajtach.
 pub const MAX_KEY_SIZE: usize = 512;
@@ -478,6 +478,15 @@ fn raw_child(buf: &PageBuf, id: PageId, key: &[u8]) -> Result<(PageId, usize, us
     Ok((child, lo, l.n))
 }
 
+/// Jak [`leaf_search`], ale z pozycją zapamiętaną przy ostatnim odczycie: gdy komórka `hint`
+/// nadal zawiera `key`, pełne wyszukiwanie jest zbędne (UPDATE/DELETE świeżo przeczytanego wiersza).
+fn searched_pos(buf: &PageBuf, id: PageId, l: &Layout, key: &[u8], hint: u16) -> Result<std::result::Result<usize, usize>> {
+    if hint != POS_UNKNOWN && (hint as usize) < l.n && leaf_cell_at(buf, id, l, hint as usize)?.key == key {
+        return Ok(Ok(hint as usize));
+    }
+    leaf_search(buf, id, l, key)
+}
+
 /// Wyszukiwanie binarne w liściu: `Ok(i)` – klucz jest w komórce `i`,
 /// `Err(i)` – klucza nie ma, a `i` to miejsce, w które należy go wstawić.
 fn leaf_search(buf: &PageBuf, id: PageId, l: &Layout, key: &[u8]) -> Result<std::result::Result<usize, usize>> {
@@ -529,7 +538,45 @@ fn raw_leaf_get(buf: &PageBuf, id: PageId, key: &[u8]) -> Result<Option<Payload>
 }
 
 /// Ścieżka (strona, indeks dziecka), id liścia, czy liść jest skrajnie prawy.
-type Descent = (Vec<(PageId, usize)>, PageId, bool);
+type Descent = (DescentPath, PageId, bool);
+
+/// Ścieżka zejścia od korzenia: pierwsze 8 poziomów bez alokacji (drzewa rzadko są głębsze), reszta w `Vec`.
+pub(crate) struct DescentPath {
+    inline: [(PageId, usize); 8],
+    len: usize,
+    spill: Vec<(PageId, usize)>,
+}
+
+impl DescentPath {
+    fn new() -> DescentPath {
+        DescentPath { inline: [(0, 0); 8], len: 0, spill: Vec::new() }
+    }
+
+    fn push(&mut self, e: (PageId, usize)) {
+        if self.len < self.inline.len() {
+            self.inline[self.len] = e;
+            self.len += 1;
+        } else {
+            self.spill.push(e);
+        }
+    }
+
+    fn pop(&mut self) -> Option<(PageId, usize)> {
+        if let Some(e) = self.spill.pop() {
+            return Some(e);
+        }
+        if self.len > 0 {
+            self.len -= 1;
+            Some(self.inline[self.len])
+        } else {
+            None
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len + self.spill.len()
+    }
+}
 
 /// Statystyki zwracane przez sprawdzenie integralności.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -664,7 +711,7 @@ impl<P: PageRead> BTree<P> {
     /// Schodzi od korzenia do liścia bez dekodowania węzłów wewnętrznych (zero-copy).
     /// Zwraca ścieżkę `(strona, indeks_dziecka)`, id liścia i czy to skrajnie prawy liść.
     fn descend(&mut self, key: &[u8]) -> Result<Descent> {
-        let mut path = Vec::with_capacity(8);
+        let mut path = DescentPath::new();
         let mut id = self.root();
         let mut rightmost = true;
         loop {
@@ -769,8 +816,8 @@ impl<P: PageRead> BTree<P> {
     pub fn get_with<R>(&mut self, key: &[u8], f: impl FnOnce(&[u8]) -> Result<R>) -> Result<Option<R>> {
         enum Step<R> {
             Next(PageId),
-            Done(Option<R>),
-            Materialize(Payload),
+            Done(Option<R>, u16),
+            Materialize(Payload, u16),
         }
         let mut id = self.root();
         if id == 0 {
@@ -778,7 +825,7 @@ impl<P: PageRead> BTree<P> {
         }
         let mut f = Some(f);
         for _ in 0..=MAX_DEPTH {
-            let mut step: Result<Step<R>> = Ok(Step::Done(None));
+            let mut step: Result<Step<R>> = Ok(Step::Done(None, POS_UNKNOWN));
             self.pager.visit_page(id, &mut |buf| {
                 step = match buf[OFF_TYPE] {
                     t if t == PageType::Internal as u8 => raw_child(buf, id, key).map(|(c, _, _)| Step::Next(c)),
@@ -787,14 +834,15 @@ impl<P: PageRead> BTree<P> {
                         match leaf_search(buf, id, &l, key)? {
                             Ok(i) => {
                                 let c = leaf_cell_at(buf, id, &l, i)?;
+                                let pos = u16::try_from(i).unwrap_or(POS_UNKNOWN);
                                 if c.len_field & (OVERFLOW_FLAG | PACKED_FLAG) == 0 {
                                     let f = f.take().expect("leaf visited once");
-                                    Ok(Step::Done(Some(f(c.local)?)))
+                                    Ok(Step::Done(Some(f(c.local)?), pos))
                                 } else {
-                                    Ok(Step::Materialize(c.payload()))
+                                    Ok(Step::Materialize(c.payload(), pos))
                                 }
                             }
-                            Err(_) => Ok(Step::Done(None)),
+                            Err(_) => Ok(Step::Done(None, POS_UNKNOWN)),
                         }
                     })(),
                     other => Err(Error::Corruption(format!("page {id}: unexpected page type {other}"))),
@@ -802,14 +850,17 @@ impl<P: PageRead> BTree<P> {
             })?;
             match step? {
                 Step::Next(child) => id = child,
-                Step::Done(out) => {
+                Step::Done(out, pos) => {
                     if let Root::Fixed(root) = self.root {
-                        self.pager.note_leaf(root, id);
+                        self.pager.note_leaf(root, id, pos, false);
                     }
                     return Ok(out);
                 }
-                Step::Materialize(p) => {
+                Step::Materialize(p, pos) => {
                     let val = self.materialize(p)?;
+                    if let Root::Fixed(root) = self.root {
+                        self.pager.note_leaf(root, id, pos, false);
+                    }
                     let f = f.take().expect("not called yet");
                     return Ok(Some(f(&val)?));
                 }
@@ -961,6 +1012,14 @@ enum Put {
     Existing,
 }
 
+/// Skąd pochodzi liść wskazany [`leaf_insert_in_place`]: z pełnego zejścia od korzenia
+/// (klucz na pewno należy do liścia) albo z pamięci ostatniej operacji (trzeba to sprawdzić).
+#[derive(Clone, Copy)]
+enum Hint {
+    Descended,
+    Memo { pos: u16, rightmost: bool },
+}
+
 /// Wynik próby usunięcia klucza z liścia w miejscu.
 enum Removed {
     Done,
@@ -1043,14 +1102,50 @@ impl<P: PageWrite> BTree<P> {
     /// miejsca, a sloty za nią przesuwają się o jeden. Przy okazji zwalnia stary łańcuch
     /// przepełnienia i zapisuje nowy (jedno wyszukiwanie w liściu na całą operację).
     /// Przy [`Put::New`] istniejący klucz zostaje nietknięty ([`Placed::Exists`]).
-    fn leaf_insert_in_place(&mut self, leaf: PageId, key: &[u8], val: &[u8], put: Put) -> Result<Placed> {
+    /// `hint`: skąd pochodzi liść – po pełnym zejściu klucz na pewno należy do niego,
+    /// a z pamięci ostatniej operacji trzeba to najpierw sprawdzić.
+    fn leaf_insert_in_place(&mut self, leaf: PageId, key: &[u8], val: &[u8], put: Put, hint: Hint) -> Result<Placed> {
         let buf = self.pager.read(leaf)?;
         let l = Layout::read(buf, leaf, LEAF_HDR)?;
-        let pos = leaf_search(buf, leaf, &l, key)?;
+        let pos = match hint {
+            Hint::Memo { pos, rightmost } => {
+                if put == Put::Existing
+                    && pos != POS_UNKNOWN
+                    && (pos as usize) < l.n
+                    && leaf_cell_at(buf, leaf, &l, pos as usize)?.key == key
+                {
+                    Ok(pos as usize) // UPDATE świeżo przeczytanego wiersza: zapamiętana komórka wciąż ma ten klucz
+                } else if l.n == 0 {
+                    if put == Put::New && rightmost {
+                        Err(0)
+                    } else {
+                        return Ok(Placed::Missing);
+                    }
+                } else if compare_from(leaf_cell_at(buf, leaf, &l, 0)?.key, key, 0).0 != Ordering::Less {
+                    return Ok(Placed::Missing); // klucz <= pierwsza komórka: należy do lewego sąsiada
+                } else {
+                    // klucz wewnątrz liścia albo za nim; porównanie z brzegami zastępuje pełne szukanie,
+                    // gdy klucz należy do prawego sąsiada (losowe wstawienia do indeksów)
+                    match compare_from(leaf_cell_at(buf, leaf, &l, l.n - 1)?.key, key, 0).0 {
+                        Ordering::Less if put == Put::New && rightmost => Err(l.n), // sekwencyjny INSERT: dopisanie
+                        Ordering::Less => return Ok(Placed::Missing), // za ostatnim kluczem: prawy sąsiad
+                        Ordering::Equal => Ok(l.n - 1), // ostatnia komórka: duplikat (New) albo nadpisanie (Existing)
+                        Ordering::Greater => leaf_search(buf, leaf, &l, key)?,
+                    }
+                }
+            }
+            Hint::Descended => leaf_search(buf, leaf, &l, key)?,
+        };
         match put {
             Put::New if pos.is_ok() => return Ok(Placed::Exists),
             Put::Existing if pos.is_err() => return Ok(Placed::Missing),
             _ => {}
+        }
+        // nowy klucz z pamięci: pozycja musi wypadać wewnątrz liścia, inaczej klucz należy do sąsiada
+        if let (Hint::Memo { rightmost, .. }, Put::New, Err(i)) = (hint, put, pos)
+            && ((i == 0 && l.n > 0) || (i == l.n && !rightmost))
+        {
+            return Ok(Placed::Missing);
         }
         // (offset, rozmiar, pole długości) starej komórki; stary łańcuch od razu do zwolnienia
         let mut old_chain = None;
@@ -1168,29 +1263,37 @@ impl<P: PageWrite> BTree<P> {
             return Ok(true);
         }
 
-        // nadpisanie zwykle dotyczy wpisu przed chwilą przeczytanego (UPDATE), więc najpierw jego liść
-        let recent = match (put, self.root) {
-            (Put::Any, Root::Fixed(root)) => self.pager.recent_leaf(root),
+        // nadpisanie zwykle dotyczy wpisu przed chwilą przeczytanego (UPDATE), a sekwencyjny INSERT dopisuje
+        // za ostatnim kluczem skrajnie prawego liścia: obie drogi omijają schodzenie od korzenia;
+        // gdy pamięć zawiedzie, `descend` i tak znajdzie właściwy liść
+        let memo = match self.root {
+            Root::Fixed(root) => self.pager.recent_leaf(root),
             _ => None,
         };
-        let placed = match recent {
-            Some(leaf) => self.leaf_insert_in_place(leaf, key, val, Put::Existing)?,
-            None => Placed::Missing,
+        let placed = match memo {
+            // Nowy klucz z pamięci ma sens tylko dla liścia skrajnie prawego (sekwencyjny INSERT);
+            // losowy klucz prawie nigdy nie trafia do zapamiętanego liścia, a szukanie w nim kosztuje
+            Some(m) if put == Put::Any || m.rightmost => {
+                let attempt = if put == Put::Any { Put::Existing } else { put };
+                self.leaf_insert_in_place(m.leaf, key, val, attempt, Hint::Memo { pos: m.pos, rightmost: m.rightmost })?
+            }
+            _ => Placed::Missing,
         };
         let (mut path, leaf, rightmost, val) = match placed {
             Placed::Done => return Ok(true),
+            Placed::Exists => return Ok(false), // duplikat: klucz jest w zapamiętanym liściu
             Placed::NoRoom(val) => {
                 let (path, leaf, rightmost) = self.descend(key)?;
                 (path, leaf, rightmost, val)
             }
-            Placed::Missing | Placed::Exists => {
+            Placed::Missing => {
                 let (path, leaf, rightmost) = self.descend(key)?;
-                match self.leaf_insert_in_place(leaf, key, val, put)? {
+                match self.leaf_insert_in_place(leaf, key, val, put, Hint::Descended)? {
                     Placed::NoRoom(val) => (path, leaf, rightmost, val),
                     Placed::Exists => return Ok(false),
                     Placed::Done | Placed::Missing => {
-                        if let (Put::Any, Root::Fixed(root)) = (put, self.root) {
-                            self.pager.note_leaf(root, leaf); // następny wiersz bywa tuż obok
+                        if let Root::Fixed(root) = self.root {
+                            self.pager.note_leaf(root, leaf, POS_UNKNOWN, rightmost); // następny wiersz bywa tuż obok
                         }
                         return Ok(true);
                     }
@@ -1265,11 +1368,12 @@ impl<P: PageWrite> BTree<P> {
         Ok(true)
     }
 
-    /// Usuwa wpis bez przebudowy strony: zeruje komórkę i zsuwa sloty.
-    fn leaf_delete_in_place(&mut self, leaf: PageId, key: &[u8]) -> Result<Removed> {
+    /// Usuwa wpis bez przebudowy strony: zeruje komórkę i zsuwa sloty. `hint`: znana pozycja
+    /// komórki z pamięci ostatniego odczytu (przed użyciem sprawdzana kluczem).
+    fn leaf_delete_in_place(&mut self, leaf: PageId, key: &[u8], hint: u16) -> Result<Removed> {
         let buf = self.pager.read(leaf)?;
         let l = Layout::read(buf, leaf, LEAF_HDR)?;
-        let Ok(i) = leaf_search(buf, leaf, &l, key)? else {
+        let Ok(i) = searched_pos(buf, leaf, &l, key, hint)? else {
             return Ok(Removed::Missing);
         };
         let c = leaf_cell_at(buf, leaf, &l, i)?;
@@ -1301,13 +1405,13 @@ impl<P: PageWrite> BTree<P> {
         }
         // jak przy nadpisaniu: usuwany wiersz został zwykle przed chwilą przeczytany
         if let Root::Fixed(root) = self.root
-            && let Some(leaf) = self.pager.recent_leaf(root)
-            && let Removed::Done = self.leaf_delete_in_place(leaf, key)?
+            && let Some(m) = self.pager.recent_leaf(root)
+            && let Removed::Done = self.leaf_delete_in_place(m.leaf, key, m.pos)?
         {
             return Ok(true);
         }
         let (mut path, leaf, _) = self.descend(key)?;
-        match self.leaf_delete_in_place(leaf, key)? {
+        match self.leaf_delete_in_place(leaf, key, POS_UNKNOWN)? {
             Removed::Done => return Ok(true),
             Removed::Missing => return Ok(false),
             Removed::Last(chain) => {
@@ -1714,9 +1818,9 @@ impl PageRead for Source<'_> {
             Source::Failed(h) => h,
         }
     }
-    fn note_leaf(&mut self, root: PageId, leaf: PageId) {
+    fn note_leaf(&mut self, root: PageId, leaf: PageId, pos: u16, rightmost: bool) {
         if let Source::Borrowed(p) = self {
-            p.note_leaf(root, leaf); // zapamiętuje go tylko transakcja pisząca
+            p.note_leaf(root, leaf, pos, rightmost); // zapamiętuje go tylko transakcja pisząca
         }
     }
 }

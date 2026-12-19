@@ -50,6 +50,12 @@ impl Interrupt {
         self.0.store(true, Ordering::Relaxed);
     }
 
+    /// Czyści znacznik – sterownik JDBC używa jednego uchwytu dla kolejnych instrukcji połączenia,
+    /// dopóki nikt inny go nie trzyma (otwarty wynik dostaje własny).
+    pub fn reset(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+
     /// Wykonuje `f`, którą można przerwać przez [`cancel`](Self::cancel) albo która sama przerwie się po czasie `limit`.
     pub fn run<T>(self: &Arc<Self>, limit: Option<Duration>, f: impl FnOnce() -> T) -> T {
         let deadline = limit.and_then(|l| Instant::now().checked_add(l));
@@ -222,13 +228,22 @@ mod tests {
                 let mut tx = db.begin().unwrap();
                 tx.execute("INSERT INTO c (id) VALUES (-1)", &[]).unwrap();
                 tx.savepoint("s").unwrap();
-                assert!(is_cancel(&stopped(n, || tx.execute(sql, &[]))), "{sql}, stop at {n}");
-                assert!(matches!(tx.execute("DELETE FROM c", &[]), Err(Error::TransactionAborted)));
-                tx.rollback_to("s").unwrap();
-                tx.execute("DELETE FROM c WHERE id = -1", &[]).unwrap();
-                tx.commit().unwrap();
-                assert!(content(&db) == before, "{sql}, savepoint, stop at {n}");
-                db.check_integrity().unwrap_or_else(|e| panic!("{sql}, savepoint, stop at {n}: {e}"));
+                let in_tx = stopped(n, || tx.execute(sql, &[]));
+                if is_cancel(&in_tx) {
+                    assert!(matches!(tx.execute("DELETE FROM c", &[]), Err(Error::TransactionAborted)));
+                    tx.rollback_to("s").unwrap();
+                    tx.execute("DELETE FROM c WHERE id = -1", &[]).unwrap();
+                    tx.commit().unwrap();
+                    assert!(content(&db) == before, "{sql}, savepoint, stop at {n}");
+                    db.check_integrity().unwrap_or_else(|e| panic!("{sql}, savepoint, stop at {n}: {e}"));
+                } else {
+                    // W transakcji punkty przerwań bywają inne niż w autocommit: odłożone sprawdzenia
+                    // (DEFERRABLE) czekają tam na `commit`, a tu liczą się do instrukcji. Instrukcja
+                    // skończyła się przed n-tym sprawdzeniem – cała transakcja wraca do savepointu.
+                    in_tx.unwrap();
+                    tx.rollback();
+                    assert!(content(&db) == before, "{sql}, finished in tx, stop at {n}");
+                }
                 n += 1 + n / if cfg!(debug_assertions) { 2 } else { 12 };
             }
             assert!(n > 1, "{sql} was never interrupted");

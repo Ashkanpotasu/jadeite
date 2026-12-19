@@ -11,7 +11,8 @@ mod conn;
 mod jni;
 mod wire;
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -21,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use jadeite::{BackupOptions, Encryption, Error, IndexPart, Interrupt, RestoreOptions, Until};
 
 use conn::{Conn, Cursor, Isolation, Outcome, Settings};
-use wire::{In, Out, sql_error};
+use wire::{In, Out, Params, sql_error};
 
 /// Systemowy `malloc` na macOS i w musl (Alpine) zwalnia przy wielu wątkach. Dotyczy tylko pamięci tej biblioteki, nie Javy.
 #[cfg(any(target_os = "macos", target_env = "musl"))]
@@ -29,7 +30,7 @@ use wire::{In, Out, sql_error};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Wersja protokołu między tą biblioteką a `Engine.PROTOCOL`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 20;
+pub const PROTOCOL: u32 = 21;
 
 /// Flaga `jd_execute`: zapytanie o metadane (protokół 10).
 const CATALOG: u32 = 1;
@@ -69,23 +70,59 @@ impl Active {
     }
 }
 
+/// Ile ostatnich numerów z `cancel` pamięta połączenie.
+const CANCELLED_KEPT: usize = 16;
+
 /// Instrukcje połączenia, które trwają albo mają otwarty wynik: `(numer od sterownika, znacznik)`. Osobno od [`Conn`],
 /// bo `jd_cancel` przychodzi z innego wątku, gdy połączenie jest zajęte.
 #[derive(Default)]
-struct Running(Mutex<Vec<(u64, Weak<Interrupt>)>>);
+struct Running {
+    list: Mutex<Vec<(u64, Weak<Interrupt>)>>,
+    /// Jeden uchwyt na kolejne instrukcje, dopóki nikt inny go nie trzyma: zwykłe wykonanie nie alokuje nic.
+    /// Otwarty wynik dostaje własny uchwyt, więc `cancel` jednego nie rusza drugiego.
+    shared: Arc<Interrupt>,
+    /// Ostatnie numery z `cancel`. Wsad ma numer użyty tylko raz, więc po nim pozna przerwanie wysłane, zanim się zaczął
+    /// (albo między jego częściami). Zwykła instrukcja używa swojego numeru wiele razy i tu nie zagląda.
+    cancelled: Mutex<VecDeque<u64>>,
+}
 
 impl Running {
     fn start(&self, statement: u64) -> Arc<Interrupt> {
-        let interrupt = Arc::new(Interrupt::default());
-        let mut list = lock(&self.0);
-        list.retain(|(_, i)| i.strong_count() > 0);
+        let mut list = lock(&self.list);
+        let shared = Arc::as_ptr(&self.shared);
+        // Wpisy czyścimy, zanim sami weźmiemy uchwyt: współdzielony żyje w liście tylko podczas wykonania
+        // (potem trzyma go wyłącznie `shared`), wpis własnego uchwytu – dopóki wynik jest otwarty.
+        list.retain(|(_, i)| i.strong_count() > usize::from(std::ptr::eq(i.as_ptr(), shared)));
+        let interrupt = if Arc::strong_count(&self.shared) == 1 {
+            self.shared.reset(); // znacznik z `cancel` między instrukcjami i tak by przepadł (nie ma czego przerywać)
+            self.shared.clone()
+        } else {
+            Arc::new(Interrupt::default())
+        };
         list.push((statement, Arc::downgrade(&interrupt)));
+        interrupt
+    }
+
+    /// Jak [`Running::start`], dla wsadu o numerze użytym tylko dla niego.
+    fn start_batch(&self, batch: u64) -> Arc<Interrupt> {
+        let interrupt = self.start(batch);
+        // po wpisaniu na listę: `cancel` najpierw zapisuje numer, a potem czyta listę, więc jedna ze stron zawsze zobaczy drugą
+        if lock(&self.cancelled).contains(&batch) {
+            interrupt.cancel();
+        }
         interrupt
     }
 
     /// `0` = wszystkie instrukcje połączenia.
     fn cancel(&self, statement: u64) {
-        for (_, i) in lock(&self.0).iter().filter(|(id, _)| statement == 0 || *id == statement) {
+        if statement != 0 {
+            let mut cancelled = lock(&self.cancelled);
+            if cancelled.len() == CANCELLED_KEPT {
+                cancelled.pop_front();
+            }
+            cancelled.push_back(statement);
+        }
+        for (_, i) in lock(&self.list).iter().filter(|(id, _)| statement == 0 || *id == statement) {
             if let Some(i) = i.upgrade() {
                 i.cancel();
             }
@@ -202,9 +239,22 @@ unsafe fn text<'a>(ptr: *const u8, len: usize) -> Result<&'a str, Error> {
 /// z Javy tylko długość odpowiedzi, dlatego krótsza zawsze zajmuje dokładnie tyle.
 const REPLY: usize = 512;
 
+/// Bufory odpowiedzi z odzysku: Java oddaje je przez [`jd_free`], a kolejne wywołania tego samego wątku
+/// biorą je z powrotem (para malloc/free na każde wywołanie mniej).
+const REPLY_POOL: usize = 4;
+/// Bufory większe niż ten (wyniki z wieloma wierszami) są zwalniane zamiast odkładane.
+const REPLY_POOL_MAX: usize = 64 * 1024;
+
+thread_local! {
+    static REPLIES: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Buduje odpowiedź, łapiąc błędy i panikę. Długość bufora trafia do `*out_len`.
 fn reply(out_len: *mut usize, f: impl FnOnce(&mut Out) -> Result<(), Error>) -> *mut u8 {
-    let mut out = Out(Vec::with_capacity(REPLY));
+    let mut out = Out(REPLIES.with_borrow_mut(Vec::pop).map_or_else(|| Vec::with_capacity(REPLY), |mut v| {
+        v.clear();
+        v
+    }));
     out.u8(0);
     let failure = match catch_unwind(AssertUnwindSafe(|| f(&mut out))) {
         Ok(Ok(())) => None,
@@ -256,16 +306,23 @@ pub extern "C" fn jd_protocol() -> u32 {
     PROTOCOL
 }
 
-/// Zwalnia bufor odpowiedzi.
+/// Zwalnia bufor odpowiedzi (albo odkłada go do ponownego użycia przez ten sam wątek).
 ///
 /// # Safety
 /// `ptr` i `len` muszą pochodzić z odpowiedzi tej biblioteki, każda zwolniona raz.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jd_free(ptr: *mut u8, len: usize) {
-    if !ptr.is_null() {
-        // SAFETY: bufor powstał w `reply` jako `Box<[u8]>` o tej długości, nie mniejszej niż `REPLY`
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len.max(REPLY))) });
+    if ptr.is_null() {
+        return;
     }
+    let len = len.max(REPLY);
+    // SAFETY: bufor powstał w `reply` jako `Box<[u8]>` o tej długości, nie mniejszej niż `REPLY`
+    let buf = unsafe { Vec::from_raw_parts(ptr, len, len) };
+    REPLIES.with_borrow_mut(|p| {
+        if p.len() < REPLY_POOL && buf.capacity() <= REPLY_POOL_MAX {
+            p.push(buf);
+        }
+    });
 }
 
 /// Otwiera połączenie. Odpowiedź: `[uchwyt u64]`.
@@ -358,6 +415,97 @@ pub unsafe extern "C" fn jd_execute(
         }
         Ok(())
     })
+}
+
+/// Wykonuje wsad jednakowych instrukcji (JDBC `executeBatch`) jednym wywołaniem – bez osobnej odpowiedzi,
+/// uchwytu przerywania i blokady połączenia na wiersz. `params` = `[wiersze u32][na wiersz: długość u32 + parametry]`.
+/// Odpowiedź: `[wykonane u32][liczby wierszy u64 × wykonane][błąd u8][gdy 1: błąd jak w reszcie funkcji]`;
+/// błąd dotyczy wiersza o numerze `wykonane` (licząc od 0), dalsze wiersze nie są wykonywane.
+/// Limit czasu dotyczy każdego wiersza osobno, jak przy wywołaniach pojedynczych. `batch` = numer użyty tylko dla tego wsadu
+/// (także dla kolejnych jego części): `jd_cancel` z tym numerem działa również, gdy przyszedł przed wywołaniem.
+///
+/// # Safety
+/// Wskaźniki z długościami opisują bufory ważne przez czas wywołania; `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_execute_batch(
+    conn: u64,
+    sql: *const u8,
+    sql_len: usize,
+    params: *const u8,
+    params_len: usize,
+    batch: u64,
+    timeout: u64,
+    out_len: *mut usize,
+) -> *mut u8 {
+    reply(out_len, |out| {
+        // SAFETY: jak w opisie funkcji
+        let sql = unsafe { text(sql, sql_len)? };
+        let mut rows = Batch::new(unsafe { bytes(params, params_len) })?;
+        let (c, running) = conn_running(conn)?;
+        let interrupt = running.start_batch(batch);
+        let per_row = (timeout > 0).then(|| Duration::from_millis(timeout));
+        let mut active = Active { interrupt, left: per_row };
+        let done_at = out.0.len();
+        out.u32(0);
+        let mut done = 0u32;
+        let mut failure = None;
+        {
+            let mut conn = lock(&c);
+            while let Some(params) = rows.next_params()? {
+                active.left = per_row; // limit czasu liczy się dla każdego wiersza osobno
+                match active.run(|| conn.execute(sql, params)) {
+                    Ok(Outcome::Count(n)) => {
+                        out.u64(n);
+                        done += 1;
+                    }
+                    Ok(Outcome::Rows(_)) => {
+                        failure = Some(sql_error("0100E", "A result was returned when none was expected."));
+                        break;
+                    }
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        out.0[done_at..done_at + 4].copy_from_slice(&done.to_le_bytes());
+        match failure {
+            None => out.u8(0),
+            Some(e) => {
+                out.u8(1);
+                out.error(&e);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Parametry wsadu: `[wiersze u32][na wiersz: długość u32 + parametry w formacie `In`], czytane po jednym.
+struct Batch<'a> {
+    input: In<'a>,
+    left: u32,
+}
+
+impl<'a> Batch<'a> {
+    fn new(buf: &'a [u8]) -> Result<Batch<'a>, Error> {
+        let mut input = In::new(buf);
+        let left = input.u32()?;
+        Ok(Batch { input, left })
+    }
+
+    /// Parametry następnego wiersza; `None` na końcu (bufor musi być wtedy przeczytany w całości).
+    fn next_params(&mut self) -> Result<Option<Params>, Error> {
+        if self.left == 0 {
+            if !self.input.is_empty() {
+                return Err(sql_error("08P01", "invalid message from the JDBC driver: trailing bytes in a batch"));
+            }
+            return Ok(None);
+        }
+        self.left -= 1;
+        let row = self.input.bytes()?;
+        In::new(row).params().map(Some)
+    }
 }
 
 /// Przerywa instrukcję `statement` połączenia (`0` = wszystkie): trwającą albo z niedoczytanym wynikiem. Nie czeka na nią;
@@ -717,6 +865,7 @@ pub unsafe extern "C" fn jd_call(
             16 => jd_last_commit(handle, out_len),
             17 => jd_restore(first, first_len, out_len),
             18 => jd_prune_archive(first, first_len, out_len),
+            19 => jd_execute_batch(handle, first, first_len, second, second_len, c, d, out_len),
             _ => reply(out_len, |_| Err(sql_error("08P01", format!("invalid message from the JDBC driver: function {function}")))),
         }
     }
@@ -837,9 +986,86 @@ mod tests {
         assert_eq!(at(18, 0, &[9], &[], 0, 0), Err("08P01".into()));
         at(2, c, &[], &[], 0, 0).unwrap();
         assert_eq!(at(8, c, &[], &[], 0, 0), Err("08003".into()));
-        for unknown in [0, 19, u32::MAX] {
+        for unknown in [0, 20, u32::MAX] {
             assert_eq!(at(unknown, 0, &[], &[], 0, 0), Err("08P01".into()));
         }
+    }
+
+    /// Wsad jednakowych instrukcji jednym wywołaniem ([`jd_execute_batch`]): liczby wierszy po kolei,
+    /// błąd wiersza przerywa resztę, wcześniejszy `cancel` przerywa pierwszy wiersz, zepsuty bufor to `08P01`.
+    #[test]
+    fn batch_runs_in_one_call() {
+        let c = open(Path::new("mem:"), &[]).unwrap();
+        let run = |sql: &str, params: &[u8]| execute(c, sql, params, 10);
+        let int = |v: i64| {
+            let mut p = Out::default();
+            p.u32(1);
+            p.value(&jadeite::Value::BigInt(v));
+            p.0
+        };
+        // [wiersze u32][na wiersz: długość u32 + parametry]
+        let flatten = |rows: &[Vec<u8>]| -> Vec<u8> {
+            let mut b = Out::default();
+            b.u32(rows.len() as u32);
+            for r in rows {
+                b.bytes(r);
+            }
+            b.0
+        };
+        let batch_with = |sql: &str, rows: &[Vec<u8>], id: u64| -> Result<Vec<u8>, String> {
+            let buf = flatten(rows);
+            call(|len| unsafe { jd_execute_batch(c, sql.as_ptr(), sql.len(), buf.as_ptr(), buf.len(), id, 0, len) })
+        };
+        let batch = |sql: &str, rows: &[Vec<u8>]| batch_with(sql, rows, 1);
+        // (wykonane wiersze, ich liczby wierszy, SQLState błędu)
+        let counts = |reply: &[u8]| -> (u32, Vec<u64>, Option<String>) {
+            let done = u32::from_le_bytes(reply[..4].try_into().unwrap()) as usize;
+            let mut out = Vec::with_capacity(done);
+            for i in 0..done {
+                out.push(u64::from_le_bytes(reply[4 + i * 8..12 + i * 8].try_into().unwrap()));
+            }
+            let at = 4 + done * 8;
+            let failed = reply[at] != 0;
+            (done as u32, out, failed.then(|| String::from_utf8(reply[at + 1..at + 6].to_vec()).unwrap()))
+        };
+
+        run("CREATE TABLE t (id INT PRIMARY KEY)", NO_PARAMS).unwrap();
+        assert_eq!(counts(&batch("INSERT INTO t VALUES ($1)", &[int(1), int(2), int(3)]).unwrap()), (3, vec![1, 1, 1], None));
+        // duplikat w drugim wierszu: pierwszy wykonany, reszta nie
+        assert_eq!(counts(&batch("INSERT INTO t VALUES ($1)", &[int(4), int(2), int(5)]).unwrap()), (1, vec![1], Some("23505".into())));
+        // 4 jest w tabeli, 5 nie (autocommit: każdy wiersz osobno)
+        assert_eq!(counts(&batch("DELETE FROM t WHERE id = $1", &[int(4), int(5)]).unwrap()), (2, vec![1, 0], None));
+        // instrukcja zwracająca wiersze nie należy do wsadu
+        assert_eq!(counts(&batch("SELECT $1", &[int(1)]).unwrap()), (0, vec![], Some("0100E".into())));
+        // pusty wsad: zero wierszy, bez błędu
+        assert_eq!(counts(&batch("INSERT INTO t VALUES ($1)", &[]).unwrap()), (0, vec![], None));
+        // `cancel` sprzed startu przerywa wsad o tym numerze (także jego dalsze części), ale nie inny wsad ani zwykłą instrukcję
+        call(|len| unsafe { jd_cancel(c, 9, len) }).unwrap();
+        for _ in 0..2 {
+            assert_eq!(counts(&batch_with("INSERT INTO t VALUES ($1)", &[int(9)], 9).unwrap()), (0, vec![], Some("57014".into())));
+        }
+        let insert = "INSERT INTO t VALUES (9)";
+        call(|len| unsafe { jd_execute(c, insert.as_ptr(), insert.len(), NO_PARAMS.as_ptr(), NO_PARAMS.len(), 10, 0, 9, 0, len) }).unwrap();
+        assert_eq!(counts(&batch_with("DELETE FROM t WHERE id = $1", &[int(9)], 10).unwrap()), (1, vec![1], None));
+        // w transakcji: błąd wiersza przerywa ją jak przy pojedynczych wywołaniach
+        call(|len| unsafe { jd_set(c, 1, 0, len) }).unwrap(); // autocommit wyłączony
+        assert_eq!(counts(&batch("INSERT INTO t VALUES ($1)", &[int(7), int(7)]).unwrap()), (1, vec![1], Some("23505".into())));
+        assert_eq!(run("INSERT INTO t VALUES (8)", NO_PARAMS), Err("25P02".into()));
+        call(|len| unsafe { jd_rollback(c, len) }).unwrap();
+        call(|len| unsafe { jd_set(c, 1, 1, len) }).unwrap();
+        // zepsute bufory: wiersz poza deklarowaną liczbą i ucięty wiersz
+        let mut trailing = flatten(&[int(100)]);
+        trailing.push(7);
+        assert_eq!(call(|len| unsafe {
+            let sql = b"INSERT INTO t VALUES ($1)";
+            jd_execute_batch(c, sql.as_ptr(), sql.len(), trailing.as_ptr(), trailing.len(), 1, 0, len)
+        }), Err("08P01".into()));
+        let truncated = &flatten(&[int(1)])[..6];
+        assert_eq!(call(|len| unsafe {
+            let sql = b"INSERT INTO t VALUES ($1)";
+            jd_execute_batch(c, sql.as_ptr(), sql.len(), truncated.as_ptr(), truncated.len(), 1, 0, len)
+        }), Err("08P01".into()));
+        call(|len| unsafe { jd_close(c, len) }).unwrap();
     }
 
     /// Wywołanie przez C API jak z Javy: `Ok(treść)` albo `Err(SQLState)`.

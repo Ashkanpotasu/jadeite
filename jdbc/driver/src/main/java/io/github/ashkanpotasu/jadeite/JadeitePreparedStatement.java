@@ -8,6 +8,7 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.sql.BatchUpdateException;
 import java.sql.Array;
 import java.sql.Blob;
 import java.sql.Clob;
@@ -43,7 +44,10 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
     private final String sql;
     private final String[] returning;
     private final Object[] params;
-    private final List<Object[]> batch = new ArrayList<>();
+    /** Najwięcej bajtów parametrów w jednym wywołaniu biblioteki natywnej (tablica w Javie nie może mieć ponad 2 GiB). */
+    private static final int BATCH_PART = 16 << 20;
+    /** Zakodowane parametry kolejnych wierszy wsadu (kodowanie raz, przy {@code addBatch}). */
+    private final List<byte[]> batch = new ArrayList<>();
 
     JadeitePreparedStatement(JadeiteConnection conn, String sql, String[] returning) {
         super(conn);
@@ -109,8 +113,7 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
     @Override
     public void addBatch() throws SQLException {
         checkOpen();
-        encode(params); // brakujący parametr zgłaszamy od razu
-        batch.add(params.clone());
+        batch.add(encode(params)); // brakujący parametr zgłaszamy od razu
     }
 
     @Override
@@ -122,15 +125,51 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
     @Override
     public long[] executeLargeBatch() throws SQLException {
         checkOpen();
-        List<Object[]> todo = new ArrayList<>(batch);
+        List<byte[]> todo = new ArrayList<>(batch);
         batch.clear();
-        return runBatch(todo.size(), i -> {
-            if (run(sql, encode(todo.get(i)), returning)) {
-                closeResults();
-                throw unexpectedRows();
+        if (!todo.isEmpty() && returning == null && !catalog && conn.engine().hasBatches()) {
+            return nativeBatch(todo);
+        }
+        return runBatch(todo.size(), i -> runRow(todo.get(i)));
+    }
+
+    private long runRow(byte[] row) throws SQLException {
+        if (run(sql, row, returning)) {
+            closeResults();
+            throw unexpectedRows();
+        }
+        return getLargeUpdateCount();
+    }
+
+    /** Wsad w jak najmniejszej liczbie wywołań biblioteki natywnej: części po najwyżej {@link #BATCH_PART} bajtów parametrów. */
+    private long[] nativeBatch(List<byte[]> rows) throws SQLException {
+        long[] counts = new long[rows.size()];
+        closeResults();
+        beginBatch();
+        int at = 0;
+        try {
+            while (at < counts.length) {
+                int end = at;
+                for (long bytes = 0; end < counts.length && (bytes += rows.get(end).length) <= BATCH_PART; end++) {
+                    // następny wiersz jeszcze się mieści
+                }
+                if (end == at) { // sam wiersz jest większy niż część, więc kopiowanie go do wsadu nic by nie dało
+                    counts[at] = runRow(rows.get(at));
+                    end++;
+                } else {
+                    conn.engine().executeBatch(conn.handle(), sql, rows.subList(at, end), batchId, queryTimeout * 1000L, counts, at);
+                }
+                at = end;
             }
-            return getLargeUpdateCount();
-        });
+        } catch (BatchUpdateException e) {
+            throw e;
+        } catch (SQLException e) {
+            throw batchFailure(e, Arrays.copyOf(counts, at));
+        } finally {
+            endBatch();
+        }
+        updateCount = counts[counts.length - 1]; // jak po wsadzie wykonywanym wiersz po wierszu
+        return counts;
     }
 
     @Override

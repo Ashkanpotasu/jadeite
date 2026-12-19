@@ -19,8 +19,9 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (18 grudnia 2026): **brak przerwanej pracy**. Ostatni zakończony krok: **20g** (próby z RealWorld, JPetStore i KZ-Stargard – **czeka na commit właściciela**). 0.7.0 jest w Maven Central od 18 grudnia 2026.
-Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Punkty 4–5 z „Plan 0.8.0” są skończone, następny: punkt 6 (wydajność).
+Stan (19 grudnia 2026): **20h – punkt 6 planu (wydajność)**: gotowy (Qwen Code, poprawki `executeBatch` Claude Code), **niezatwierdzony**; testy zielone, pomiary w `docs/benchmarks.md` (20h).
+Otwarte: zakres z JOIN-em nie przyspieszył. Ostatni zatwierdzony krok: **20g** (`fc79e4f`) i poprawka stosu na Windows (`9c06562`). 0.7.0 jest w Maven Central od 18 grudnia 2026.
+Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Punkty 1–5 z „Plan 0.8.0” są skończone; punkt 6 trwa, potem punkt 7 (HNSW).
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -240,7 +241,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `tests/row_locks.rs` | Blokady wierszy z wielu wątków: osłona, `SKIP LOCKED`/`NOWAIT`, savepointy, 40P01, klucze obce i DDL, „cała baza”, przelewy bez zgubionych zmian |
 | `tests/session_zone.rs` | Strefa sesji: zasięg ustawienia, zapisane wyrażenia, indeksy przy różnych strefach; `tests/data/zoned_index.jdt` = plik sprzed 18l z indeksami zależnymi od strefy |
 | `examples/bench.rs` | Benchmark na 1 mln kluczy |
-| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`), 8 = baza w pamięci (`mem:` w ścieżce, klucz `keepAlive`), 9 = podpowiedź (`hint`) w błędach, 10 = flagi `jd_execute` (bit 1 = zapytanie `DatabaseMetaData`: widoki zmaterializowane w `information_schema`), 11 = tablice (`Value::Array` tag 25, kolumna `ARRAY` tag 26), 12 = opcje części indeksu w `jd_indexes` (`DESC`, `NULLS FIRST`), 13 = `jsonpath` (wartość 26, kolumna 27), 14 = `timestamptz` z przesunięciem strefy sesji (tag 12: µs i64 + sekundy i32), 15 = `jd_cancel` oraz numer instrukcji i limit czasu w `jd_execute`, 16 = `jd_describe` zwraca typy parametrów, 17 = także kolumny wyniku, 18 = `jd_stop_keep_alive`, 19 = `jd_call` (jedno wejście do wszystkich funkcji, dla FFM i JNI), 20 = parametry 28 i 29, których typ wyznacza instrukcja |
+| `ffi/src/lib.rs` | Funkcje `jd_*` (API w C dla Javy): tabela uchwytów (liczby, nie wskaźniki), bufor odpowiedzi `[status][treść]`, łapanie paniki → XX000, wyniki porcjami; `jd_indexes` = lista indeksów dla `getIndexInfo` (protokół 3); protokół 4 = `interval`, 5 = `tsvector`/`tsquery` (tekst), 6 = wektory i bity (tekst; `float[]` z Javy to `vector`), 7 = PITR (`jd_restore`, `jd_prune_archive`, `jd_last_commit`, klucz `walArchive`), 8 = baza w pamięci (`mem:` w ścieżce, klucz `keepAlive`), 9 = podpowiedź (`hint`) w błędach, 10 = flagi `jd_execute` (bit 1 = zapytanie `DatabaseMetaData`: widoki zmaterializowane w `information_schema`), 11 = tablice (`Value::Array` tag 25, kolumna `ARRAY` tag 26), 12 = opcje części indeksu w `jd_indexes` (`DESC`, `NULLS FIRST`), 13 = `jsonpath` (wartość 26, kolumna 27), 14 = `timestamptz` z przesunięciem strefy sesji (tag 12: µs i64 + sekundy i32), 15 = `jd_cancel` oraz numer instrukcji i limit czasu w `jd_execute`, 16 = `jd_describe` zwraca typy parametrów, 17 = także kolumny wyniku, 18 = `jd_stop_keep_alive`, 19 = `jd_call` (jedno wejście do wszystkich funkcji, dla FFM i JNI), 20 = parametry 28 i 29, których typ wyznacza instrukcja, 21 = `jd_execute_batch` (cały wsad JDBC jednym wywołaniem; dotyczy tylko biblioteki i sterownika – w TCP osobnego komunikatu nie ma) |
 | `ffi/src/conn.rs` | Połączenie JDBC: autocommit, READ COMMITTED z leniwym pisarzem, SERIALIZABLE, tylko do odczytu, 25P02 po błędzie, własna sesja (`SET`, blok ustawień na transakcję JDBC); rejestr otwartych baz (jedno `Db` na plik albo nazwę `mem:` w procesie) |
 | `ffi/src/wire.rs` | Format wymiany z Javą: wartości, typy kolumn, błędy, ustawienia (to samo w `Wire.java`) |
 | `jdbc/…/Native.java`, `NativeLibrary.java` | Wywołania biblioteki: numery funkcji `jd_call`, wybór drogi, kontrola wersji protokołu; znalezienie pliku biblioteki (z JAR-a do pliku tymczasowego albo `-Djadeite.native.path`) |
@@ -586,9 +587,13 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   uchwyty w `ffi` są w 64 częściach, wynik klonuje `Arc<Link>` połączenia (nie `Arc<Db>`), a częste instrukcje mają kopię z planem w każdej z 16 części wątków
   (`Shared::hot`, po 100 użyciach wspólnej, najwyżej 64 na część). Sąsiednie blokady rozdziela `cache::Padded`. Nowy wspólny stan na tej drodze: dziel na części.
 - **Przenoszenie kolumn (18v, `run::take`)**: gdy lista SELECT to same kolumny w rosnącej kolejności, wartości są przenoszone z wiersza, nie kopiowane.
-- **Bufor odpowiedzi `ffi` (18v)** ma zawsze co najmniej `REPLY` (512) bajtów; `jd_free` liczy na to przy krótszych odpowiedziach.
-- **Ostatni liść (18u)**: pisarz pamięta liść, z którego odczytał wiersz (`note_leaf`), i tam najpierw nadpisuje lub usuwa. Każda nowa operacja zmieniająca układ stron
-  musi przejść przez `allocate`/`free` (kasują tę pamięć) albo wyczyścić `WriteView::leaf` sama.
+- **Bufor odpowiedzi `ffi` (18v)** ma zawsze co najmniej `REPLY` (512) bajtów; `jd_free` liczy na to przy krótszych odpowiedziach. Od 20h bufory do 64 KiB
+  wracają do puli wątku (`REPLIES`) i kolejne `reply` bierze je z powrotem – `jd_free` musi więc odtworzyć `Vec` o pojemności równej `len.max(REPLY)`.
+- **Ostatni liść (18u, 20h)**: pisarz pamięta do 4 liści (`LeafMemos`: korzeń drzewa → liść, pozycja komórki, czy skrajnie prawy). `get_with` pamięta pozycję
+  znalezionej komórki – nadpisanie/usunięcie świeżo czytanego wiersza nie szuka drugi raz (pozycja jest sprawdzana kluczem przed użyciem). Sekwencyjny INSERT
+  dopisuje za ostatnim kluczem skrajnie prawego liścia bez schodzenia od korzenia; dla nieskrajnych liści nowy klucz z pamięci jest odrzucany porównaniem
+  z pierwszym/ostatnim kluczem (należy do sąsiada → pełne zejście). Każda nowa operacja zmieniająca układ stron musi przejść przez `allocate`/`free`
+  (kasują całą pamięć) albo wyczyścić `WriteView::leaf` sama.
 - **UPDATE pomija indeksy niezależne od zmienianych kolumn** (`Index::depends_on`): nowa rzecz czytana przez wpis indeksu musi tam trafić.
 - **Kolejność JOIN-ów**: zachłannie, zmiana tylko przy ≥ 2× mniejszym koszcie; `Join::output` przywraca
   pierwotny układ kolumn, więc reszta planu nic o zmianie nie wie.
@@ -897,6 +902,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   w AST; `RANGE` z przesunięciem porównuje wartości i wymaga jednej kolumny ORDER BY (42P20), `GROUPS` liczy grupy równych wierszy.
 - **`UPDATE FROM`/`DELETE USING`, `LATERAL` (0.5.0)**: źródła FROM są liczone w całości przed pierwszym zapisem, a wiersz celu zmienia się najwyżej raz.
   Podzapytanie LATERAL (`NodeKind::LateralSelect`) jest liczone dla każdego lewego wiersza i nie bierze udziału w zmianie kolejności JOIN-ów.
+- **Wsad JDBC (0.8.0, 20h)**: `PreparedStatement.executeBatch` bez kluczy generowanych idzie przez `jd_execute_batch` w częściach po 16 MiB parametrów (`JadeitePreparedStatement.nativeBatch`); po TCP wiersz po
+  wierszu (`Engine.hasBatches`). Musi zachowywać się tak samo jak droga wiersz po wierszu (`runBatch`): liczby, błędy, zamykanie wyniku. Numer wsadu jest jednorazowy, bo tylko taki wolno szukać w `Running::cancelled`.
 - **Anulowanie i limit czasu (0.6.0, 18n)**: znacznik leży w zmiennej wątku; sprawdza go każdy odczyt strony (`pager::check_id`), wiersz (`Cx::accepts`,
   `Query::input`), pętle okien i czekanie na pisarza. Przerwanie = zwykły błąd SQL 57014. **Nowa długa pętla, która nie czyta stron ani wierszy, musi wołać
   `interrupt::check()`**, a kod, który po błędzie zostawiłby stan w połowie – działać pod `shield()` (tak działa commit: po nim nie wolno zgłosić anulowania).

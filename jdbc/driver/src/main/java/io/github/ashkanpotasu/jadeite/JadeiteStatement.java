@@ -22,18 +22,20 @@ class JadeiteStatement implements Statement {
     private static final AtomicLong IDS = new AtomicLong();
     /** Numer, pod którym silnik zna instrukcję przy {@link #cancel()}. */
     private final long id = IDS.incrementAndGet();
+    /** Numer trwającego wsadu ({@link Engine#executeBatch}), nowy dla każdego; 0 = nie trwa. */
+    volatile long batchId;
     private volatile boolean closed; // cancel() przychodzi z innego wątku
     /** Trwa wsad; {@code cancel()} między jego instrukcjami nie ma czego przerwać w silniku, więc zostawia znak. */
     volatile boolean inBatch; // czyta też CancelTest
     private volatile boolean cancelled;
     private JadeiteResultSet current;
-    private long updateCount = -1;
+    long updateCount = -1; // ustawia też JadeitePreparedStatement (wsad jednym wywołaniem)
     private JadeiteResultSet generatedKeys;
     private int maxRows;
     private int fetchSize;
     /** Zapytanie {@link JadeiteDatabaseMetaData} (flaga {@link Engine#CATALOG}). */
     boolean catalog;
-    private int queryTimeout;
+    int queryTimeout;
     private boolean closeOnCompletion;
     /** Instrukcja, którą widzi aplikacja: ta albo opakowana przez {@link PlainCall}. */
     Statement visible = this;
@@ -315,6 +317,18 @@ class JadeiteStatement implements Statement {
         return counts;
     }
 
+    /** Początek wsadu wykonywanego przez {@link Engine#executeBatch}. */
+    void beginBatch() {
+        cancelled = false;
+        batchId = IDS.incrementAndGet(); // przed inBatch: kto widzi trwający wsad, ma już jego numer
+        inBatch = true;
+    }
+
+    void endBatch() {
+        inBatch = false;
+        batchId = 0;
+    }
+
     static BatchUpdateException batchFailure(SQLException e, long[] done) {
         int[] small = new int[done.length];
         for (int i = 0; i < done.length; i++) {
@@ -411,6 +425,10 @@ class JadeiteStatement implements Statement {
         checkOpen();
         cancelled = true;
         conn.engine().cancel(conn.handle(), id);
+        long batch = batchId;
+        if (batch != 0) {
+            conn.engine().cancel(conn.handle(), batch);
+        }
     }
 
     @Override

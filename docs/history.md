@@ -941,3 +941,52 @@ CI `rust (windows-latest)` padało od 20e (`STATUS_STACK_OVERFLOW` w `deepest_in
 przy limicie 512 KiB, bo na każdym poziomie leżały duże ramki `Binder::call` i `srf::bind` (na Macu z ARM było to 407 KiB, więc test przechodził). Argumenty są teraz wiązane
 przed wejściem do dużych funkcji (`Binder::bind_all`, potem `call_with` albo `srf::bind_with`): ok. 310 KiB na Windows x64 (policzone z ramek w asemblerze), 279 KiB na Macu;
 `lower(...)` i `coalesce(...)` na Macu 343 → 279 KiB. Próg testu na Macu z ARM obniżony do 400 KiB.
+
+## 20h: wydajność – UPDATE, zapis masowy, JDBC jednym wywołaniem (19 grudnia 2026)
+
+Punkt 6 planu 0.8.0. Punkt wyjścia (pomiar z sesji 36 na HEAD `9c06562`): zapis masowy z 2 indeksami 472 tys. wierszy/s (SQLite 569 tys.),
+UPDATE po kluczu w 1 transakcji 755 tys. (923 tys.), zakres 20 wierszy + JOIN 61,2 tys. zapytań/s (74,6 tys.) – każde ~1,2× wolniej niż SQLite.
+
+**Sonda na poziomie silnika** (poza repozytorium: `~/jadeite-trials/probe`, te same operacje bez JDBC) i profile `samply` pokazały, że sam silnik
+jest już na poziomie **całego stosu JDBC SQLite** (UPDATE 890 tys./s, zapis masowy 553 tys./s, zakres+JOIN 70 tys./s), a różnica 1,2× to głównie
+narzut warstwy JDBC/FFI (~15%) oraz alokacje (`malloc` 12–22% czasu) i schodzenie po drzewie (`leaf_search` ~18% w UPDATE, `raw_child`+`leaf_search`
+~21% w zakresie). Rozkład zapisu masowego: sama tabela 1,05 mln wierszy/s, indeks UNIQUE(code) dokłada 0,49 µs/wiersz, indeks `(category_id,id)` 0,34 µs.
+
+**Silnik:**
+- **Pamięć liści (18u) rozszerzona**: zamiast jednego wspólnego miejsca 4 (`LeafMemos`: korzeń drzewa → liść, pozycja komórki, flaga skrajnie prawy) –
+  INSERT z indeksami dotyka drzewa tabeli i każdego indeksu przy każdym wierszu i pojedyncze miejsce wyrzucało się co operację (pierwsza wersja zmian
+  nie dała pomiarowo nic). `get_with` pamięta pozycję znalezionej komórki: nadpisanie/usunięcie świeżo przeczytanego wiersza pomija drugie wyszukiwanie
+  w liściu (pozycja jest sprawdzana kluczem przed użyciem, więc wyciek pamięci między drzewami/wierszami jest bezpieczny).
+- **Sekwencyjny INSERT** (klucz większy od ostatniego w skrajnie prawym liściu) dopisuje bez schodzenia od korzenia; zapamiętany liść dla klucza
+  losowego (indeksy) jest odrzucany od razu porównaniem z pierwszym/ostatnim kluczem, bez pełnego szukania. Próba z pamięci dla `Put::New` tylko gdy
+  liść jest skrajnie prawy – inaczej kosztowała więcej niż oszczędzała. Pomiar: INSERT bez indeksów 1,05 → 1,13–1,14 mln/s.
+- **Ścieżka zejścia od korzenia** (`Descent`): pierwsze 8 poziomów w tablicy inline zamiast `Vec` (zapis masowy alokował 3 takie ścieżki na wiersz).
+- **`update_rows`**: gdy `SET` nie dotyka kolumn klucza głównego, klucz nie jest przeliczany (`checked_key` na wiersz był zbędny); kodowanie wiersza
+  (`encode_row_into`) i wartości `SET` idą do buforów używanych ponownie w pętli instrukcji (także w pętli INSERT). UPDATE w sondzie: 890 → 977–990 tys./s.
+
+**FFI i sterownik (koszt na wywołanie – płaciła go każda operacja):**
+- **`executeBatch` jednym wywołaniem natywnym** (protokół 21, `jd_execute_batch`, numer funkcji 19): `PreparedStatement` koduje parametry raz przy
+  `addBatch()` (dotąd: kodowanie do walidacji i drugie przy wykonaniu), cały wsad idzie w jednym buforze (`[wiersze u32][na wiersz: len u32 + parametry]`);
+  Rust wykonuje wiersze pod jedną blokadą połączenia, z jednym uchwytem przerwania i jedną odpowiedzią (`[wykonane u32][liczby u64×wykonane][błąd u8][błąd]`).
+  Limit czasu liczy się dla wiersza osobno (jak dotąd), `CANCELLED` przerywa pierwszy wiersz, błąd wiersza zatrzymuje resztę i wraca jako
+  `BatchUpdateException` z liczbami wykonanych. Klucze generowane (`RETURNING`), zapytania katalogu i silnik zdalny nie mają tej drogi – zostają przy wierszach.
+  Poprawki po przeglądzie (Claude Code, każda z testem): wsad jest dzielony na części po 16 MiB parametrów, a większy wiersz idzie osobno (jeden bufor
+  ponad 2 GiB dawał `NegativeArraySizeException`); otwarty wynik tej samej instrukcji jest zamykany; zapytanie we wsadzie daje znów `0100E`; `cancel()`
+  wysłany tuż przed wejściem do biblioteki już nie przepada – wsad ma numer użyty tylko raz (`batchId`), a połączenie pamięta 16 ostatnio anulowanych numerów.
+  Dotąd każdy wiersz płacił m.in.: arenę Javy i 2 kopie buforów, `utf8(sql)`, alokację odpowiedzi, `Arc<Interrupt>`, szukanie uchwytów i blokadę połączenia.
+- **Bufory odpowiedzi z puli wątku**: `jd_free` odkłada (do 4, ≤64 KiB) zamiast zwalniać, `reply` bierze z powrotem – para malloc/free na wywołanie mniej.
+- **Połączenie pamięta `describe` ostatniej instrukcji** (PreparedStatement wykonuje ten sam tekst tysiące razy) i **jeden uchwyt `Interrupt` na kolejne
+  instrukcje** (`Running.shared`, dopóki nikt go nie trzyma – otwarty wynik dostaje własny, więc `cancel` jednego nie rusza drugiego; `retain` czyści rejestr
+  **przed** wzięciem uchwytu – odwrotna kolejność powodowała nieograniczony wzrost listy i degradację 16 → 47 → 79 µs/op z każdą rundą; złapane mikrobenchem).
+- `Interrupt::reset()` w rdzeniu (czyszczenie znacznika przy ponownym użyciu uchwytu).
+
+**Naprawa testu:** `statements_are_atomic_at_every_check` zakładał, że instrukcja w autocommit i w transakcji ma tyle samo punktów przerwania; przy
+`DEFERRABLE` odłożone sprawdzenia w autocommit liczą się w instrukcji (koniec instrukcji = koniec transakcji), a w transakcji czekają na `commit`, więc
+wariant w transakcji ma punktów mniej (pomiar: 2248 wobec 2341 – różnica to flush odłożonych sprawdzeń). Test przyjmuje teraz przebieg w transakcji,
+który zakończył się przed n-tym sprawdzeniem (wycofuje całą transakcję i sprawdza treść). Atomiczność nie była naruszona – asercje treści po anulowanym
+autocommit przechodziły; test wcześniej omijał tę szczelinę tylko dzięki krokowi pętli `n`.
+
+**Pomiary** (`jdbc/benchmark`, 5 rund na przemian ze starą wersją, mediany; tabela w `benchmarks.md`, 20h; końcowy przebieg Claude Code): zapis masowy 483 → 570 tys. wierszy/s (+18%),
+UPDATE po kluczu 776 → 829 tys. (+7%), select po kluczu 714 → 774 tys. (+8%). Wolniej w tym benchmarku: zakres 20 wierszy + JOIN 62,6 → 56,2 tys. (−10%, w powtórce −4%) i select po indeksie
+tekstowym 505 → 472 tys. (−6%); w osobnym procesie na gotowym pliku różnicy nie ma. SQLite szybszy: zapis masowy 1,03×, UPDATE 1,16×, zakres + JOIN 1,34×. Cel „krótki zakres z JOIN-em” nie został osiągnięty.
+Sonda silnika przed/po: UPDATE 890 → 990 tys./s, INSERT bez indeksów 1,05 → 1,14 mln/s, zapis masowy z 2 indeksami 553 → 573 tys./s.
