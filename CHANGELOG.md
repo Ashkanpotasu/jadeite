@@ -36,6 +36,10 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **Function parameters:** `OUT`, `INOUT`, `VARIADIC`, default values and named arguments (`f(a => 1)`) for your own functions and procedures.
   `CALL` of a procedure with `OUT` parameters returns one row with their values; in PL/pgSQL the values go into the variables passed as arguments.
 - A table name as the type of a PL/pgSQL variable (`r item`), the same as `item%ROWTYPE`.
+- **Your own functions in table definitions:** in `DEFAULT`, `CHECK`, index expressions and predicates (including GIN and HNSW), `ALTER COLUMN ... USING` and the `WHEN` condition of a trigger.
+  Functions in indexes must be `IMMUTABLE` (`42P17`); functions in `DEFAULT` may change data, for example take the next number from a counter table. `DROP FUNCTION` reports what still uses the function (`2BP01`),
+  and `CASCADE` removes those defaults, constraints, indexes and triggers. `CREATE OR REPLACE FUNCTION` rebuilds the indexes that use the function, so queries never read outdated index entries.
+- If a trigger or function changes a row that the running statement is about to update or delete, the statement fails with `27000`, as in PostgreSQL.
 - **Dollar-quoted strings:** `$$...$$` and `$tag$...$tag$`, also in Flyway scripts (a semicolon inside them does not end the statement).
 - Function calls can be qualified with the schema: `public.f(1)`.
 

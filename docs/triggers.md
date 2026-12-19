@@ -95,7 +95,7 @@ w kolejności nazw. Kaskady kluczy obcych też je uruchamiają. Wszystko jak w P
 5. ✅ **21g** Bloki `EXCEPTION`, `EXECUTE`, kursory, `DO`, procedury i `CALL` (także z `COMMIT`).
 6. **21h**, w trzech częściach:
    - ✅ **21h1** funkcje zwracające wiele wierszy (`SETOF`, `TABLE`, wiersz tabeli), `OUT`, `DEFAULT`, `VARIADIC`, argumenty z nazwą;
-   - **21h2** funkcje w `CHECK`, `DEFAULT`, `USING` i indeksach;
+   - ✅ **21h2** funkcje w `CHECK`, `DEFAULT`, `USING` i indeksach;
    - **21h3** wyzwalacze `INSTEAD OF`, odkładane (`CONSTRAINT TRIGGER`), `TRUNCATE`, tabele przejściowe (`REFERENCING`).
 7. **21i** Test losowy wszystkich dróg zapisu, sonda zgodności z prawdziwym PostgreSQL w CI, metadane JDBC, pomiar wydajności, komunikaty `RAISE NOTICE`/`WARNING` jako `SQLWarning` i miejsce błędu w funkcji.
    Także **głębsza rekurencja**: na pewno jedna z dwóch opcji, której właściciel jeszcze nie wybrał (19 grudnia 2026). Zapytaj przed rozpoczęciem:

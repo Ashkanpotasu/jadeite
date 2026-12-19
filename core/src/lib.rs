@@ -526,7 +526,7 @@ impl ReadTransaction<'_> {
 
     /// Sprawdzenie integralności tego snapshotu.
     pub fn check_integrity(&self) -> Result<TreeStats> {
-        sql::check_database(self.snap.view())
+        sql::check_database(self.snap.view(), &self.db.sql)
     }
 
     /// Indeksy widoczne w tym snapshocie – patrz [`Db::indexes`].

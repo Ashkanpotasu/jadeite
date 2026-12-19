@@ -168,10 +168,6 @@ fn definition_errors() {
         ("CREATE FUNCTION f() RETURNS integer LANGUAGE plpgsql AS ''".into(), "42601"),
         ("CREATE FUNCTION f() RETURNS integer LANGUAGE perl AS ''".into(), "42704"),
         ("CREATE FUNCTION f() RETURNS integer LANGUAGE sql LANGUAGE sql AS 'SELECT 1'".into(), "42601"),
-        ("CREATE TABLE u (a NUMERIC DEFAULT tax(1, 1))".into(), "0A000"),
-        ("CREATE TABLE u (a NUMERIC CHECK (tax(a, 1) > 0))".into(), "0A000"),
-        ("CREATE INDEX i ON t (tax(a, 1))".into(), "0A000"),
-        ("ALTER TABLE t ALTER COLUMN a TYPE numeric USING tax(a, 1)".into(), "0A000"),
         ("DROP FUNCTION missing".into(), "42883"),
         ("DROP FUNCTION tax(integer)".into(), "42883"),
     ];
@@ -444,6 +440,9 @@ fn write_format24_fixture() {
         "CREATE TRIGGER item_seen AFTER INSERT ON item EXECUTE FUNCTION seen()",
         "CREATE FUNCTION cheap(price_limit numeric DEFAULT 50 + 25, VARIADIC skip integer[] DEFAULT '{}') RETURNS TABLE (item_id integer, tax numeric) LANGUAGE sql STABLE AS 'SELECT id, tax(price, 23) FROM item WHERE price <= price_limit AND id <> ALL (skip) ORDER BY id'",
         "CREATE FUNCTION all_items() RETURNS SETOF item LANGUAGE plpgsql AS 'BEGIN RETURN QUERY SELECT * FROM item ORDER BY id; END'",
+        "CREATE TABLE label (id INT PRIMARY KEY, name TEXT DEFAULT level(500) CHECK (level(id) <> 'high'))",
+        "CREATE UNIQUE INDEX label_level ON label (level(id), name) WHERE level(id) = 'low'",
+        "INSERT INTO label (id) VALUES (1)",
         "CREATE PROCEDURE bounds(INOUT low numeric, OUT high numeric) LANGUAGE sql AS 'SELECT min(price) + low, max(price) FROM item'",
     ] {
         db.execute(sql, &[]).unwrap();
@@ -470,6 +469,11 @@ fn format24_file_opens() {
     db.execute("CALL add_item(3, NULL)", &[]).unwrap();
     assert_eq!(rows(&db, "SELECT price, (SELECT n FROM seen) FROM item WHERE id = 3"), ["7|3"]);
     assert_eq!(code(&db, "DROP FUNCTION stamp()"), "2BP01");
+    assert_eq!(code(&db, "DROP FUNCTION level"), "2BP01");
+    assert_eq!(rows(&db, "SELECT id FROM label WHERE level(id) = 'low' AND name = 'high'"), ["1"]);
+    assert_eq!(code(&db, "INSERT INTO label (id) VALUES (2)"), "23505");
+    assert_eq!(code(&db, "INSERT INTO label VALUES (200, 'x')"), "23514");
+    db.check_integrity().unwrap();
     drop(db);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(&path);

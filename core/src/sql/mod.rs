@@ -575,9 +575,21 @@ pub(crate) fn backup_in_transaction() -> Error {
     sql_err("25001", "BACKUP cannot run inside a transaction block")
 }
 
+/// Zapisane wiersze tabeli: (klucz, wartość).
+type RawRows = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Następna porcja zapisanych wierszy tabeli; `after` = ostatni klucz poprzedniej.
+fn next_rows<P: PageRead>(pager: &mut P, t: &catalog::Table, after: &mut Option<Vec<u8>>) -> Result<Option<RawRows>> {
+    let start = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+    let batch = Iter::new(Source::Borrowed(pager), t.tree(), start, Bound::Unbounded).take(256).collect::<Result<Vec<_>>>()?;
+    *after = batch.last().map(|(k, _)| k.clone());
+    Ok((!batch.is_empty()).then_some(batch))
+}
+
 /// Sprawdza cały plik: drzewo klucz–wartość, katalog, drzewo i każdy wiersz każdej tabeli,
 /// listę wolnych stron.
-pub(crate) fn check_database<P: PageRead>(mut pager: P) -> Result<TreeStats> {
+pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Result<TreeStats> {
+    routine::enter();
     let mut c = Checker::default();
     BTree::new(&mut pager, Root::Kv).check(&mut c)?;
     BTree::new(&mut pager, Root::Catalog).check(&mut c)?;
@@ -593,19 +605,27 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P) -> Result<TreeStats> {
         }
         let (mut entries, mut foreign_keys) = (vec![Vec::new(); t.indexes.len()], Vec::new());
         let mut unique = std::collections::HashSet::new(); // UNIQUE DEFERRABLE: drzewo samo nie pilnuje powtórzeń
-        for entry in Iter::new(Source::Borrowed(&mut pager), t.tree(), Bound::Unbounded, Bound::Unbounded) {
-            let (k, v) = entry?;
-            let row = codec::decode_row(t, &k, &v)?;
-            foreign_keys.extend(t.foreign.iter().filter_map(|f| Some((f, foreign::key_of(&row, &f.columns)?))));
-            for (ix, list) in t.indexes.iter().zip(&mut entries) {
-                let broken = |_| Error::Corruption(format!("index \"{}\" cannot be computed for a row of \"{}\"", ix.name, t.name));
-                list.extend(codec::index_entries(t, ix, &row, &k).map_err(broken)?);
-            }
-            for ix in t.indexes.iter().filter(|ix| ix.defer != ast::Deferral::Never) {
-                if let Some(key) = foreign::key_of(&row, &ix.columns)
-                    && !unique.insert((&ix.name, codec::index_prefix(ix, &key)))
-                {
-                    return Err(Error::Corruption(format!("unique constraint \"{}\" of table \"{}\" is broken", ix.name, t.name)));
+        let calls = t.indexes.iter().any(|ix| ix.calls);
+        let mut after = None;
+        // porcjami: funkcja z indeksu czyta tę samą bazę, po której idzie iterator
+        while let Some(batch) = next_rows(&mut pager, t, &mut after)? {
+            let cx = calls.then(|| {
+                let host = routine::Host { read_only_fn: true, ..routine::Host::new(shared, false, None, None) };
+                run::Cx::new(Source::Borrowed(&mut pager)).with_host(host)
+            });
+            for (k, v) in batch {
+                let row = codec::decode_row(t, &k, &v)?;
+                foreign_keys.extend(t.foreign.iter().filter_map(|f| Some((f, foreign::key_of(&row, &f.columns)?))));
+                for (ix, list) in t.indexes.iter().zip(&mut entries) {
+                    let broken = |_| Error::Corruption(format!("index \"{}\" cannot be computed for a row of \"{}\"", ix.name, t.name));
+                    list.extend(codec::index_entries(t, ix, &row, &k, cx.as_ref().map(|c| c as _)).map_err(broken)?);
+                }
+                for ix in t.indexes.iter().filter(|ix| ix.defer != ast::Deferral::Never) {
+                    if let Some(key) = foreign::key_of(&row, &ix.columns)
+                        && !unique.insert((&ix.name, codec::index_prefix(ix, &key)))
+                    {
+                        return Err(Error::Corruption(format!("unique constraint \"{}\" of table \"{}\" is broken", ix.name, t.name)));
+                    }
                 }
             }
         }

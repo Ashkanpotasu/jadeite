@@ -158,7 +158,7 @@ mod tests {
         matches!(r, Err(e) if e.sqlstate() == "57014")
     }
 
-    const TABLES: [&str; 5] = ["t", "c", "v", "m", "q"];
+    const TABLES: [&str; 7] = ["t", "c", "v", "m", "q", "inv", "numbers"];
 
     /// Cała treść bazy: wiersze tabel i lista indeksów.
     fn content(db: &Db) -> String {
@@ -195,6 +195,12 @@ mod tests {
             "CREATE FUNCTION renamed(n int) RETURNS TABLE (c_id int, label text) LANGUAGE plpgsql AS 'BEGIN FOR c_id IN SELECT id FROM c WHERE id % 60 = n LOOP \
                  UPDATE t SET s = ''r'' || c_id WHERE id = c_id RETURNING s INTO label; RETURN NEXT; END LOOP; RETURN QUERY DELETE FROM c WHERE id % 60 = n RETURNING id, ''gone''::text; END'",
             "CREATE PROCEDURE counted(n int, OUT total bigint) LANGUAGE plpgsql AS 'BEGIN UPDATE t SET a = a + 1000000 WHERE id % 70 = n; SELECT count(*) INTO total FROM renamed(n); END'",
+            "CREATE TABLE numbers (id TEXT PRIMARY KEY, n INT)",
+            "INSERT INTO numbers VALUES ('inv', 0)",
+            "CREATE FUNCTION next_no() RETURNS integer LANGUAGE sql AS 'UPDATE numbers SET n = n + 1 RETURNING n'",
+            "CREATE FUNCTION tens(n int) RETURNS integer IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN n / 10; END'",
+            "CREATE TABLE inv (no INT DEFAULT next_no(), id INT PRIMARY KEY CHECK (tens(id) >= 0))",
+            "CREATE INDEX inv_tens ON inv (tens(id)) WHERE tens(no) > 1",
             "CREATE MATERIALIZED VIEW m AS SELECT a AS id, count(*) AS n FROM t JOIN c ON c.t = t.id GROUP BY a",
         ] {
             db.execute(sql, &[]).unwrap();
@@ -211,6 +217,12 @@ mod tests {
             "DELETE FROM t WHERE id % 5 = 0",
             "INSERT INTO t (id, s) SELECT c_id + 60000, label FROM renamed(7) WHERE label <> 'gone'",
             "CALL counted(8, NULL)",
+            "INSERT INTO inv (id) SELECT n FROM generate_series(1, 60) n",
+            "UPDATE inv SET id = id + 5, no = DEFAULT WHERE id > 20",
+            "ALTER TABLE inv ADD COLUMN extra INT DEFAULT next_no()",
+            "CREATE OR REPLACE FUNCTION tens(n int) RETURNS integer IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN n / 9; END'",
+            "DELETE FROM inv WHERE tens(id) = 2",
+            "DROP FUNCTION tens CASCADE",
             "CALL churn(30000)",
             "DO 'BEGIN CALL churn(40000); EXECUTE ''CREATE TABLE made (id INT PRIMARY KEY)''; INSERT INTO made SELECT id FROM c; DROP TABLE made; UPDATE t SET s = ''do'' WHERE id > 40000; END'",
             "UPDATE q SET pos = 201 - pos, up = up % 100 + 1",
@@ -260,7 +272,7 @@ mod tests {
                 n += 1 + n / if cfg!(debug_assertions) { 2 } else { 12 };
             }
             assert!(n > 1, "{sql} was never interrupted");
-            assert!(content(&db) != before || sql.starts_with("RE"), "{sql} changed nothing");
+            assert!(content(&db) != before || sql.starts_with("RE") || sql.starts_with("CREATE OR"), "{sql} changed nothing");
             db.check_integrity().unwrap();
         }
         assert!(stops > 100, "{stops}");

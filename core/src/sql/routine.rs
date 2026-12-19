@@ -7,13 +7,14 @@
 //! funkcja czyta, jest dozwolone, a błąd daje dopiero następne wywołanie.
 
 use std::cell::{Cell, OnceCell};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::ast::{ArgMode, CreateFunction, Expr, FunctionRef, Language, Name, ReturnType, RoutineKind, Select, SelectItem, Statement, Volatility};
-use super::catalog;
+use super::catalog::{self, CatalogCollations};
 use super::ddl::CASCADE_HINT;
 use super::exec::{self, Env, set_detail};
-use super::expr::{self, Binder, Bound, RunSubquery, Session, Ty, Typed, coerce, typed};
+use super::expr::{self, Binder, Bound, RunSubquery, ScopeTable, Session, Ty, Typed, coerce, typed};
 use super::foreign::Deferred;
 use super::parser::{self, Parsed, PlanKey, SharedPlan};
 use super::plan::{self, Context};
@@ -1273,6 +1274,14 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
             return Err(sql_err("42P13", "cannot remove parameter defaults from existing function").with_hint(hint));
         }
     }
+    let defaults = |f: &Function| f.params.iter().map(|p| p.default.as_ref().map(|d| d.1.clone())).collect::<Vec<_>>();
+    let same_defaults = old.as_ref().is_some_and(|o| defaults(o) == defaults(&new));
+    // nowa wartość domyślna parametru też może sprawić, że do zapisanego wywołania zacznie pasować ten wariant
+    let captures = !variants.is_empty() && !same_defaults;
+    let before = match &old {
+        Some(old) if captures => dependents(w, env, old)?,
+        _ => Vec::new(),
+    };
     // treść może wołać tę samą funkcję, więc najpierw zapis, potem sprawdzenie; błąd i tak cofa całą instrukcję
     catalog::save_function(w, &new)?;
     let _guard = Guard::new();
@@ -1298,13 +1307,15 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
         Code::PlPgSql(code) => code.check(&session).map_err(without_position)?,
     }
     drop(session);
-    // Widok zapamiętuje funkcję tekstem, więc lepiej pasujący wariant po cichu zmieniłby jego znaczenie.
-    if old.is_none()
-        && !variants.is_empty()
-        && let Some((v, _)) = users(w, env, &new)?.into_iter().next()
-    {
-        let msg = format!("cannot create function {}: view \"{v}\" would start to use it", new.signature());
+    // Widoki i tabele zapamiętują funkcję tekstem, więc lepiej pasujący wariant po cichu zmieniłby ich znaczenie.
+    if captures && let Some(d) = dependents(w, env, &new)?.into_iter().find(|d| !before.contains(d)) {
+        let msg = format!("cannot create function {}: {d} would start to use it", new.signature());
         return Err(sql_err_at("0A000", msg, name.pos));
+    }
+    if let Some(old) = &old
+        && !(same_defaults && old.body == new.body && old.language == new.language && old.volatility == new.volatility && old.strict == new.strict)
+    {
+        rebuild_indexes(w, env, &name.text)?;
     }
     Ok(())
 }
@@ -1454,62 +1465,155 @@ pub fn drop_functions(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exis
     Ok(())
 }
 
-/// Widoki, które wołają funkcję (nazwa, czy zmaterializowany). Zależności od funkcji nie zapisujemy w pliku: wynikają
-/// z ponownego związania widoku.
-fn users(w: &mut WriteView, env: Env, f: &Function) -> Result<Vec<(String, bool)>> {
-    let env = Env { private: true, ctes: None, params: &[], ..env };
-    let mut users = Vec::new();
-    for v in catalog::load_all_views(&mut *w)? {
-        if view::plan_recorded(w, env, &v.query)?.2.functions().contains(&f.signature()) {
-            users.push((v.name, v.materialized));
+/// To, co woła funkcję. Zależności od funkcji nie zapisujemy w pliku: wynikają z ponownego związania zapisanych wyrażeń.
+#[derive(Debug, PartialEq)]
+enum Dependent {
+    View { name: String, materialized: bool },
+    Default { table: String, column: String },
+    Check { table: String, name: String },
+    Index { table: String, name: String },
+    Trigger { table: String, name: String },
+}
+
+impl std::fmt::Display for Dependent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Dependent::View { name, materialized: false } => write!(f, "view {name}"),
+            Dependent::View { name, materialized: true } => write!(f, "materialized view {name}"),
+            Dependent::Default { table, column } => write!(f, "default value for column {column} of table {table}"),
+            Dependent::Check { table, name } => write!(f, "constraint {name} on table {table}"),
+            Dependent::Index { name, .. } => write!(f, "index {name}"),
+            Dependent::Trigger { table, name } => write!(f, "trigger {name} on table {table}"),
         }
     }
-    Ok(users)
+}
+
+impl Dependent {
+    fn table(&self) -> Option<&str> {
+        match self {
+            Dependent::View { .. } => None,
+            Dependent::Default { table, .. } | Dependent::Check { table, .. } | Dependent::Index { table, .. } | Dependent::Trigger { table, .. } => Some(table),
+        }
+    }
+}
+
+/// Czy wyrażenie woła tę funkcję (także przez wartość domyślną parametru innej)?
+fn calls_function(e: &Bound, signature: &str) -> bool {
+    e.any(&|e| matches!(e, Bound::User(c) if c.func.signature() == signature))
+}
+
+/// Widoki i części tabel, które wołają funkcję.
+fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Vec<Dependent>> {
+    let env = Env { private: true, ctes: None, params: &[], ..env };
+    let signature = f.signature();
+    let mut out = Vec::new();
+    for v in catalog::load_all_views(&mut *w)? {
+        if view::plan_recorded(w, env, &v.query)?.2.functions().contains(&signature) {
+            out.push(Dependent::View { name: v.name, materialized: v.materialized });
+        }
+    }
+    for mut t in catalog::load_all_unbound(w)? {
+        let table = || t.name.clone();
+        {
+            let session = Session::new(&mut *w, &env.shared.objects, true, true);
+            let _literals = super::zone::literals(super::zone::Literals::Utc);
+            let plain = Binder::plain(&[], env.now, Some(&session));
+            for c in &t.columns {
+                if let Some((e, _)) = &c.default
+                    && calls_function(&plain.assign(e, &c.name, c.ty)?, &signature)
+                {
+                    out.push(Dependent::Default { table: table(), column: c.name.clone() });
+                }
+            }
+            let scope = [ScopeTable { visible: &t.name, table: &t, offset: 0 }];
+            let b = Binder { tables: &scope, ..plain };
+            for c in &t.checks {
+                if calls_function(&b.boolean(&c.expr, "CHECK")?, &signature) {
+                    out.push(Dependent::Check { table: table(), name: c.name.clone() });
+                }
+            }
+            for tr in &t.triggers {
+                let in_when = match &tr.when {
+                    Some((e, _)) => calls_function(&super::trigger::bind_when(&t, tr.level, tr.events, e, env.now, &session)?, &signature),
+                    None => false,
+                };
+                if in_when || (f.vars.list.is_empty() && tr.function == f.name()) {
+                    out.push(Dependent::Trigger { table: table(), name: tr.name.clone() });
+                }
+            }
+        }
+        t.bind_indexes(Some(&CatalogCollations::new(w)))?;
+        let uses = |ix: &&catalog::Index| ix.exprs().any(|e| calls_function(&e.bound, &signature));
+        out.extend(t.indexes.iter().filter(uses).map(|ix| Dependent::Index { table: t.name.clone(), name: ix.name.clone() }));
+    }
+    Ok(out)
 }
 
 fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade: bool) -> Result<()> {
-    let users = users(w, env, f)?;
-    let triggers: Vec<(String, String)> = if f.vars.list.is_empty() {
-        catalog::load_all(w)?
-            .into_iter()
-            .flat_map(|t| {
-                let tname = t.name;
-                t.triggers
-                    .into_iter()
-                    .filter(move |tr| tr.function == f.name())
-                    .map(move |tr| (tname.clone(), tr.name))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if (!users.is_empty() || !triggers.is_empty()) && !cascade {
-        let mut e = sql_err("2BP01", format!("cannot drop function {} because other objects depend on it", f.signature()));
-        let kind = |m: bool| if m { "materialized view" } else { "view" };
-        let mut lines: Vec<String> = users.iter().map(|(v, m)| format!("{} {v} depends on function {}", kind(*m), f.signature())).collect();
-        lines.extend(triggers.iter().map(|(t, tr)| format!("trigger {tr} on table {t} depends on function {}", f.signature())));
+    let list = dependents(w, env, f)?;
+    if !list.is_empty() && !cascade {
+        let kind = if f.is_procedure() { "procedure" } else { "function" };
+        let mut e = sql_err("2BP01", format!("cannot drop {kind} {} because other objects depend on it", f.signature()));
+        let lines: Vec<String> = list.iter().map(|d| format!("{d} depends on function {}", f.signature())).collect();
         set_detail(&mut e, lines.join("\n"));
         return Err(e.with_hint(CASCADE_HINT));
     }
-    for (v, materialized) in users {
+    for d in &list {
         // poprzedni widok z listy mógł już pociągnąć ten za sobą
-        if catalog::load_view(&mut *w, &v)?.is_some() {
-            view::drop_views(w, env, &[Name { text: v, pos: 0 }], true, true, materialized)?;
+        if let Dependent::View { name, materialized } = d
+            && catalog::load_view(&mut *w, name)?.is_some()
+        {
+            view::drop_views(w, env, &[Name { text: name.clone(), pos: 0 }], true, true, *materialized)?;
         }
     }
-    if !triggers.is_empty() {
-        let mut tables = Vec::new();
-        for (tname, _) in &triggers {
-            if !tables.contains(tname) {
-                tables.push(tname.clone());
+    if list.iter().all(|d| d.table().is_none()) {
+        return Ok(());
+    }
+    for mut t in catalog::load_all_unbound(w)? {
+        let parts: Vec<&Dependent> = list.iter().filter(|d| d.table() == Some(&t.name)).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        env.check_unused(w, &t.name, "ALTER TABLE")?;
+        for d in parts {
+            match d {
+                Dependent::View { .. } => {}
+                Dependent::Default { column, .. } => t.columns.iter_mut().filter(|c| c.name == *column).for_each(|c| c.default = None),
+                Dependent::Check { name, .. } => t.checks.retain(|c| c.name != *name),
+                Dependent::Trigger { name, .. } => t.triggers.retain(|tr| tr.name != *name),
+                Dependent::Index { name, .. } => {
+                    if let Some(i) = t.indexes.iter().position(|ix| ix.name == *name) {
+                        super::ddl::destroy_index(w, &t.indexes.remove(i))?;
+                    }
+                }
             }
         }
-        for tname in tables {
-            if let Some(mut t) = catalog::load(&mut *w, &tname)? {
-                t.triggers.retain(|tr| tr.function != f.name());
-                catalog::save_table(w, &t)?;
-            }
+        catalog::save_table(w, &t)?;
+    }
+    Ok(())
+}
+
+/// Po zmianie treści funkcji `name`: indeksy, które ją wołają, także przez inne funkcje, powstają od nowa, bo są w nich wyniki
+/// starej treści (PostgreSQL zostawia to użytkownikowi i `REINDEX`).
+fn rebuild_indexes(w: &mut WriteView, env: Env, name: &str) -> Result<()> {
+    let all = catalog::load_all_functions(&mut *w)?;
+    let mut changed = HashSet::from([name.to_string()]);
+    while let Some(f) = all.iter().find(|f| !changed.contains(f.name()) && f.calls.iter().any(|c| changed.contains(c))) {
+        changed.insert(f.name().to_string());
+    }
+    for mut t in catalog::load_all_unbound(w)? {
+        // przy okazji błąd, gdy funkcja z indeksu przestała być IMMUTABLE
+        t.bind_indexes(Some(&CatalogCollations::new(w)))?;
+        let uses = |ix: &catalog::Index| ix.exprs().any(|e| e.bound.any(&|e| matches!(e, Bound::User(c) if changed.contains(c.func.name()))));
+        let list: Vec<usize> = (0..t.indexes.len()).filter(|&i| uses(&t.indexes[i])).collect();
+        if list.is_empty() {
+            continue;
         }
+        env.check_idle(w, &t.name, "REINDEX")?;
+        for i in list {
+            super::ddl::rebuild_index(w, env, &mut t, i)?;
+        }
+        catalog::save_table(w, &t)?;
     }
     Ok(())
 }
@@ -1517,11 +1621,6 @@ fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade: bool) -> 
 /// Czy wyrażenie woła funkcję użytkownika?
 pub fn is_used(e: &Bound) -> bool {
     e.any(&|e| matches!(e, Bound::User(_)))
-}
-
-/// Wyrażenia zapisane w opisie tabeli na razie nie mogą wołać funkcji użytkownika, bo liczy je kod bez dostępu do bazy.
-pub fn not_stored() -> Error {
-    sql_err("0A000", "user-defined functions in DEFAULT, CHECK, USING and index expressions are not supported yet")
 }
 
 /// Sprawdza opisy funkcji w katalogu (dla `check_integrity`); treść musi się dać sparsować, ale nie związać.

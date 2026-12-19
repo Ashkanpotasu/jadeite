@@ -46,12 +46,12 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use super::routine::{Function, Header, Param};
+use super::routine::{self, Function, Header, Param};
 use super::ast::{ArgMode, Language, ReturnType, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
 use super::exec::ColumnInfo;
 use super::codec::{Reader, key_is_lossless, put_varint};
-use super::expr::{Binder, Bound as BoundExpr, Lookup, ScopeTable, eval_bool};
+use super::expr::{Binder, Bound as BoundExpr, Lookup, ScopeTable, Subqueries, eval_bool};
 use super::gin::Ops;
 use super::hnsw;
 use super::parser::parse_expr;
@@ -204,6 +204,8 @@ pub struct Index {
     pub collations: Vec<Option<String>>,
     /// Skompilowane sortowanie każdej części klucza (zawsze tyle, co części).
     pub part_collations: Vec<Collation>,
+    /// Wyrażenie albo warunek woła funkcję użytkownika, więc policzenie wpisu wymaga dostępu do bazy.
+    pub calls: bool,
 }
 
 impl Index {
@@ -253,9 +255,9 @@ impl IndexExpr {
     }
 
     /// Czy wiersz spełnia warunek indeksu częściowego (liczony w UTC, jak cały indeks)?
-    pub fn holds(&self, row: &[Value]) -> Result<bool> {
+    pub fn holds(&self, row: &[Value], cx: Subqueries) -> Result<bool> {
         let _utc = (!self.valid_here()).then(|| zone::enter(&None));
-        Ok(eval_bool(&self.bound, row, None)? == Some(true))
+        Ok(eval_bool(&self.bound, row, cx)? == Some(true))
     }
 }
 
@@ -279,6 +281,7 @@ impl Index {
             compact: true,
             collations: vec![None; n],
             part_collations: vec![Collation::default(); n],
+            calls: false,
         };
         ix.refresh();
         ix
@@ -408,7 +411,7 @@ impl Index {
     }
 }
 
-/// Dostęp do zdefiniowanych sortowań bezpośrednio z drzewa katalogu.
+/// Dostęp do zdefiniowanych sortowań i funkcji bezpośrednio z drzewa katalogu.
 pub struct CatalogCollations<'a>(RefCell<&'a mut (dyn PageRead + 'a)>);
 
 impl<'a> CatalogCollations<'a> {
@@ -428,7 +431,11 @@ impl Lookup for CatalogCollations<'_> {
         Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
     }
     fn functions(&self, name: &str) -> Result<Arc<[Arc<Function>]>> {
-        if load_functions(&mut **self.0.borrow_mut(), name)?.is_empty() { Ok(Arc::default()) } else { Err(super::routine::not_stored()) }
+        Ok(load_functions(&mut **self.0.borrow_mut(), name)?.into_iter().map(Arc::new).collect())
+    }
+    /// Wyrażenie indeksu nie może czytać `now()`, a poznajemy to po ustalonym zegarze ([`bind_index_expr`]).
+    fn fixes_clock(&self) -> bool {
+        false
     }
     fn collation(&self, name: &Name) -> Result<NamedCollation> {
         resolve_collation(&mut *self.0.borrow_mut(), &name.text)?
@@ -456,7 +463,7 @@ pub fn bind_index_expr(
     });
     let (bound, ty, deriv) = bound?;
     let what = if predicate { "predicate" } else { "expression" };
-    if bound.has_subquery() {
+    if bound.any(&|e| matches!(e, BoundExpr::Subquery(_))) {
         return Err(sql_err("0A000", format!("cannot use subquery in index {what}")));
     }
     if !bound.is_immutable() || now.get().is_some() || (zone == Dependence::Session && !stored) {
@@ -537,6 +544,10 @@ impl Table {
         let mut bound = bound.into_iter();
         for e in self.indexes.iter_mut().flat_map(Index::exprs_mut) {
             (e.bound, e.ty, e.derivation, e.zone) = bound.next().expect("one per expression");
+        }
+        for ix in &mut self.indexes {
+            let calls = ix.exprs().any(|e| routine::is_used(&e.bound));
+            ix.calls = calls;
         }
         let resolve_name = |name: &str| -> Result<Collation> {
             match lookup {
@@ -917,8 +928,11 @@ fn read_type(r: &mut Reader) -> Option<DataType> {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
-    decode_table_in(name, data, None)
+    let mut t = decode_table_in(name, data, None)?;
+    t.bind_indexes(None)?;
+    Ok(t)
 }
 
 fn decode_table_in(name: &str, data: &[u8], lookup: Option<&dyn Lookup>) -> Result<Table> {
@@ -1139,14 +1153,24 @@ fn decode_table_in(name: &str, data: &[u8], lookup: Option<&dyn Lookup>) -> Resu
     t.foreign = foreign;
     t.triggers = triggers;
     t.materialized = materialized;
-    t.bind_indexes(lookup).map_err(|_| corrupt())?;
+    Ok(t)
+}
+
+/// Opis tabeli razem ze związanymi wyrażeniami indeksów.
+fn decode_bound(name: &str, data: &[u8], lookup: &dyn Lookup) -> Result<Table> {
+    let mut t = decode_table_in(name, data, Some(lookup))?;
+    t.bind_indexes(Some(lookup)).map_err(|e| match &e {
+        // brak miejsca na stosie i przerwanie to nie uszkodzenie: tabelę może wczytywać głęboko zagnieżdżona funkcja
+        Error::Sql(s) if !matches!(s.code, "54001" | "57014") => Error::Corruption(format!("malformed catalog entry of table \"{name}\"")),
+        _ => e,
+    })?;
     Ok(t)
 }
 
 pub fn load<P: PageRead>(mut pager: P, name: &str) -> Result<Option<Table>> {
     let data = BTree::new(&mut pager, Root::Catalog).get(&named(TABLE_PREFIX, name))?;
     let lookup = CatalogCollations::new(&mut pager);
-    data.map(|d| decode_table_in(name, &d, Some(&lookup))).transpose()
+    data.map(|d| decode_bound(name, &d, &lookup)).transpose()
 }
 
 /// Nazwa z klucza wpisu katalogu. W uszkodzonym drzewie klucz może nie mieć nawet prefiksu.
@@ -1158,6 +1182,17 @@ fn entry_name<'a>(key: &'a [u8], prefix: &[u8]) -> Result<&'a str> {
 
 /// Wszystkie tabele, w kolejności nazw.
 pub fn load_all(pager: &mut dyn PageRead) -> Result<Vec<Table>> {
+    load_each(pager, &|name, data, lookup| decode_bound(name, data, lookup))
+}
+
+/// Jak [`load_all`], ale bez wiązania wyrażeń indeksów: zmiana funkcji sprawdza je sama, żeby zgłosić prawdziwy błąd.
+pub fn load_all_unbound(pager: &mut dyn PageRead) -> Result<Vec<Table>> {
+    load_each(pager, &|name, data, lookup| decode_table_in(name, data, Some(lookup)))
+}
+
+type Decode<'a> = &'a dyn Fn(&str, &[u8], &dyn Lookup) -> Result<Table>;
+
+fn load_each(pager: &mut dyn PageRead, decode: Decode) -> Result<Vec<Table>> {
     let mut it = Iter::new(Source::Borrowed(&mut *pager), Root::Catalog, Bound::Included(TABLE_PREFIX), Bound::Unbounded);
     it.set_end(prefix_end(TABLE_PREFIX));
     let raw: Vec<(String, Vec<u8>)> = it
@@ -1167,7 +1202,7 @@ pub fn load_all(pager: &mut dyn PageRead) -> Result<Vec<Table>> {
         })
         .collect::<Result<_>>()?;
     let lookup = CatalogCollations::new(pager);
-    raw.into_iter().map(|(name, v)| decode_table_in(&name, &v, Some(&lookup))).collect()
+    raw.into_iter().map(|(name, v)| decode(&name, &v, &lookup)).collect()
 }
 
 /// Czy nazwa jest zajęta? Tabele, widoki, sekwencje i indeksy dzielą jedną przestrzeń nazw.
@@ -1767,7 +1802,9 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
 
 /// Kolumny tabeli albo widoku (nazwa i typ); `None`, gdy nie ma takiej relacji.
 pub fn row_shape(pager: &mut dyn PageRead, name: &str) -> Result<Option<Vec<(String, DataType)>>> {
-    if let Some(t) = load(&mut *pager, name)? {
+    // bez wyrażeń indeksów: mogą wołać funkcję, dla której właśnie czytamy kolumny
+    if let Some(data) = BTree::new(&mut *pager, Root::Catalog).get(&named(TABLE_PREFIX, name))? {
+        let t = decode_table_in(name, &data, Some(&CatalogCollations::new(pager)))?;
         return Ok(Some(t.columns.into_iter().map(|c| (c.name, c.ty)).collect()));
     }
     Ok(load_view(pager, name)?.map(|v| v.columns.into_iter().map(|c| (c.name, c.data_type)).collect()))

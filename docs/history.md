@@ -1168,3 +1168,19 @@ Format 24 bez nowego numeru (niewydany): opis funkcji ma tryb i wartość domyś
 - **Zależności**: tabela albo widok, którego wiersz zwraca funkcja, nie da się usunąć bez `CASCADE` (2BP01); zmiana nazwy poprawia opis funkcji.
 - **GROUP BY i ORDER BY z funkcją zmienną**: `SELECT f() ... GROUP BY f()` to jedna funkcja, nie dwie (`Binder::same_srf`); dotyczyło też wbudowanych z losowym argumentem (0.8.0).
 - **Flyway `clean`** usuwa funkcje przed tabelami, bo funkcja `RETURNS SETOF tabela` nie pozwala usunąć tabeli.
+
+## 21h2: funkcje w `DEFAULT`, `CHECK`, indeksach, `USING` i `WHEN` (19 grudnia 2026)
+
+Kod: `sql/{catalog,codec,exec,ddl,foreign,matview,trigger,routine,expr,mod}.rs`; testy `core/tests/stored_functions.rs`, `triggers.rs` (`row_changed_by_its_own_statement`), przypadki w `interrupt.rs`.
+Format bez zmian: w pliku nadal jest sam tekst wyrażenia, a zależności wynikają z ponownego związania (`format24.jdt` ma teraz tabelę z takimi wyrażeniami).
+
+- **Dostęp do bazy**: do tej pory te wyrażenia liczyło się bez kontekstu. Teraz wiersz sprawdza `Checks`, a wpisy indeksu liczy `entries_of`. Kontekst powstaje tylko, gdy wyrażenie woła funkcję (`Checks::calls`, `Index::calls`), więc zwykły zapis nic nie płaci.
+- **Czytanie tak, pisanie nie**: w `CHECK`, indeksie, `USING` i `WHEN` funkcja liczy się w środku zapisu wiersza, więc może tylko czytać (`Env::cx_read_only`). W `DEFAULT` może też pisać, np. brać numer z tabeli-licznika.
+- **Zależności**: `routine::dependents` znajduje widoki, wartości domyślne, ograniczenia, indeksy i wyzwalacze. `DROP FUNCTION` → 2BP01 z ich listą, `CASCADE` je usuwa. Nowy wariant, który przejąłby zapisane wywołanie → `0A000`.
+- **`CREATE OR REPLACE FUNCTION` przebudowuje indeksy**, które wołają funkcję (także przez inną funkcję). PostgreSQL tego nie robi i zostawia w indeksie stare wyniki; u nas skończyłoby się to błędem przy usuwaniu wiersza.
+- **Funkcja, która tylko udaje `IMMUTABLE`** (czyta zmieniającą się tabelę): przy usuwaniu wiersza błąd 55000 z podpowiedzią `REINDEX`, a nie „uszkodzona baza”.
+- **Wczytywanie tabeli**: indeksy wiąże się po odczytaniu opisu (`decode_bound`), a kształt wiersza dla `SETOF tabela` czyta się bez wiązania, bo inaczej tabela → funkcja → ta sama tabela zapętliłaby się.
+- **Błędy z 21e–21g znalezione po drodze** (niewydane): tabela bez klucza głównego, do której w trakcie INSERT-u dopisywał wyzwalacz, dawała konflikt numerów wierszy; a wiersz zmieniony przez wyzwalacz `BEFORE` albo funkcję w trakcie UPDATE/DELETE
+  kończył się „uszkodzeniem indeksu” (teraz 27000, jak w PostgreSQL). Szybka droga prostego UPDATE/DELETE (`shared_change`) nie obsługuje funkcji, które zapisują; idą zwykłą.
+- **Wydajność**: sprawdzenie „czy wiersz się nie zmienił” kosztowało 12–13% w `ON CONFLICT DO UPDATE` i `MERGE`, więc działa tylko, gdy w bazie jest funkcja, która zapisuje. Po tym różnic ponad szum nie ma.
+- Zauważone przy pomiarze, bez zmian: `MERGE` z jednym wierszem źródła czyta całą tabelę celu zamiast szukać po kluczu.

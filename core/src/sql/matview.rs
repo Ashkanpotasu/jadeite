@@ -45,7 +45,7 @@ pub fn create(w: &mut WriteView, env: Env, name: &Name, if_not_exists: bool, nam
     let mut t = catalog::create(w, &env.shared.objects, &name.text, table_columns, (vec![], String::new()))?;
     t.materialized = Some(data);
     if let Some(rows) = rows {
-        replace_rows(w, &t, rows)?;
+        replace_rows(w, env, &t, rows)?;
     }
     catalog::save_table(w, &t)?;
     catalog::save_view(w, &v)
@@ -100,7 +100,7 @@ pub fn refresh(w: &mut WriteView, env: Env, name: &Name, concurrently: bool, dat
     if concurrently {
         concurrent_rules(&t, &rows)?;
     }
-    replace_rows(w, &t, rows)?;
+    replace_rows(w, env, &t, rows)?;
     if populated != data {
         t.materialized = Some(data);
         catalog::save_table(w, &t)?;

@@ -7,11 +7,12 @@ use std::sync::Arc;
 use super::ast::{CreateTrigger, Expr, Name, TRIG_DELETE, TRIG_INSERT, TRIG_UPDATE, TriggerLevel, TriggerTiming};
 use super::catalog::{self, CatalogCollations, Table, Trigger};
 use super::exec::Env;
-use super::expr::{Binder, Bound, Lookup, ScopeTable, eval_bool};
+use super::expr::{Binder, Bound, Lookup, ScopeTable, Session, eval_bool};
 use super::plpgsql::{Shape, TriggerMeta};
-use super::routine::{Function, Host, InUse};
+use super::routine::{self, Function, Host, InUse};
 use super::types::Value;
 use super::zone;
+use crate::btree::Source;
 use crate::error::{Result, sql_err, sql_err_at};
 use crate::pager::{PageRead, WriteView};
 use crate::rowlock;
@@ -97,7 +98,7 @@ pub fn bind_when(t: &Table, level: TriggerLevel, events: u8, expr: &Expr, now: &
         let _literals = zone::literals(zone::Literals::Utc);
         let b = Binder { tables: &[], ..Binder::plain(&[], now, Some(lookup)) };
         let bound = b.boolean(expr, "WHEN")?;
-        if bound.has_subquery() {
+        if bound.any(&|e| matches!(e, Bound::Subquery(_))) {
             return Err(sql_err("0A000", "cannot use subquery in trigger WHEN condition"));
         }
         return Ok(bound);
@@ -139,10 +140,14 @@ pub fn bind_when(t: &Table, level: TriggerLevel, events: u8, expr: &Expr, now: &
     let _literals = zone::literals(zone::Literals::Utc);
     let b = Binder { tables: &scopes, ..Binder::plain(&[], now, Some(lookup)) };
     let bound = b.boolean(expr, "WHEN")?;
-    if bound.has_subquery() {
+    if bound.any(&|e| matches!(e, Bound::Subquery(_))) {
         return Err(sql_err("0A000", "cannot use subquery in trigger WHEN condition"));
     }
     Ok(bound)
+}
+
+fn when_holds(w: &mut WriteView, env: Env, e: &Bound, row: &[Value]) -> Result<Option<bool>> {
+    if routine::is_used(e) { eval_bool(e, row, Some(&env.cx_read_only(Source::Borrowed(w)))) } else { eval_bool(e, row, None) }
 }
 
 /// Układa wiersz dla warunku `WHEN`: zgodny z `bind_when`.
@@ -209,7 +214,7 @@ pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<
         cols.push(idx);
     }
     if let Some((expr, _)) = &c.when {
-        let lookup = CatalogCollations::new(w);
+        let lookup = Session::new(w, &env.shared.objects, env.private, false);
         bind_when(&t, c.level, c.events, expr, env.now, &lookup)?;
     }
     let f = resolve_function(w, env, &c.function)?;
@@ -312,7 +317,7 @@ impl BeforeRunner {
                 Some((expr, _)) => {
                     let allow_old = tr.events & TRIG_INSERT == 0;
                     let allow_new = tr.events & TRIG_DELETE == 0;
-                    let lookup = CatalogCollations::new(w);
+                    let lookup = Session::new(w, &env.shared.objects, env.private, false);
                     let bound = bind_when(t, TriggerLevel::Row, tr.events, expr, env.now, &lookup)?;
                     Some((bound, allow_old, allow_new))
                 }
@@ -340,7 +345,7 @@ impl BeforeRunner {
         for entry in &self.entries {
             if let Some((expr, allow_old, allow_new)) = &entry.when {
                 let row = when_row(*allow_old, *allow_new, old, new.as_deref(), &mut buf);
-                if eval_bool(expr, row, None)? != Some(true) {
+                if when_holds(w, env, expr, row)? != Some(true) {
                     continue;
                 }
             }
@@ -388,9 +393,9 @@ pub fn fire_statement(
     let shape = Arc::new(t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect());
     for tr in &matching {
         if let Some((expr, _)) = &tr.when {
-            let lookup = CatalogCollations::new(w);
+            let lookup = Session::new(w, &env.shared.objects, env.private, false);
             let bound = bind_when(t, TriggerLevel::Statement, tr.events, expr, env.now, &lookup)?;
-            if eval_bool(&bound, &[], None)? != Some(true) {
+            if when_holds(w, env, &bound, &[])? != Some(true) {
                 continue;
             }
         }
@@ -430,10 +435,10 @@ pub fn fire_after_row(w: &mut WriteView, env: Env, item: &AfterRow) -> Result<()
         if let Some((expr, _)) = &tr.when {
             let allow_old = tr.events & TRIG_INSERT == 0;
             let allow_new = tr.events & TRIG_DELETE == 0;
-            let lookup = CatalogCollations::new(w);
+            let lookup = Session::new(w, &env.shared.objects, env.private, false);
             let bound = bind_when(t, TriggerLevel::Row, tr.events, expr, env.now, &lookup)?;
             let row = when_row(allow_old, allow_new, item.old.as_deref(), item.new.as_deref(), &mut buf);
-            if eval_bool(&bound, row, None)? != Some(true) {
+            if when_holds(w, env, &bound, row)? != Some(true) {
                 continue;
             }
         }

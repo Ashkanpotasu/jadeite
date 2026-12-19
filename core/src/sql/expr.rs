@@ -765,6 +765,10 @@ pub trait Lookup {
     }
     /// Planu tej instrukcji nie wolno użyć drugi raz.
     fn not_reusable(&self) {}
+    /// Czy wywołanie funkcji użytkownika ma ustalić `now()` tej instrukcji?
+    fn fixes_clock(&self) -> bool {
+        true
+    }
     /// Warianty funkcji użytkownika o tej nazwie.
     fn functions(&self, _name: &str) -> Result<Arc<[Arc<Function>]>> {
         Ok(Arc::default())
@@ -1214,7 +1218,9 @@ impl<'a> Binder<'a> {
         if let Some(r) = session.recorder() {
             r.function(&chosen.func);
         }
-        self.now.get_or_init(super::now); // `now()` w funkcji ma być tą samą chwilą co w całej instrukcji
+        if session.fixes_clock() {
+            self.now.get_or_init(super::now); // `now()` w funkcji ma być tą samą chwilą co w całej instrukcji
+        }
         chosen.bind(self, call.args)
     }
 

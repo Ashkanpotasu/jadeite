@@ -12,7 +12,7 @@ use super::Shared;
 use super::access;
 use super::arrayfn::{self, Part};
 use super::ast::*;
-use super::catalog::{self, CatalogCollations, Sequence, Table, View};
+use super::catalog::{self, Sequence, Table, View};
 use super::codec::{Columns, Entries, decode_row, encode_row, encode_row_into, index_entries, index_entry, index_target, part_values, patch_row_into, push_key_collated, row_key};
 use super::collation::{Collation, Derivation};
 use super::ddl::{self, join_names};
@@ -251,6 +251,16 @@ impl<'a> Env<'a> {
         Cx::with_params(source, params)
             .with_settings(self.settings)
             .with_host(self.host(self.now.get().copied()))
+    }
+
+    /// Kontekst dla wyrażeń zapisanych w opisie tabeli (CHECK, indeksy, WHEN, USING): funkcje użytkownika mogą czytać bazę, ale nie
+    /// zmieniać. Liczymy je w środku zapisu wiersza, a PostgreSQL i tak zakłada, że ich wynik zależy tylko od argumentów.
+    pub(super) fn cx_read_only<'b>(&self, source: Source<'b>) -> Cx<'b>
+    where
+        'a: 'b,
+    {
+        let host = Host { read_only_fn: true, ..self.host(self.now.get().copied()) };
+        Cx::new(source).with_settings(self.settings).with_host(host)
     }
 
     /// Kontekst wykonania z czytaniem ze snapshotu `read` (albo z `w`), a gdy `read` jest snapshotem – z pisarzem `w`,
@@ -805,7 +815,7 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         }
         Statement::DropCollation { names, if_exists, cascade } => ddl::drop_collation(w, env, names, *if_exists, *cascade)?,
         Statement::Reindex(what) => ddl::reindex(w, env, what)?,
-        Statement::Vacuum(what) => ddl::vacuum(w, what)?,
+        Statement::Vacuum(what) => ddl::vacuum(w, env, what)?,
         Statement::CreateFunction(c) => routine::create(w, env, c)?,
         Statement::DropFunction { list, if_exists, cascade, kind } => routine::drop_functions(w, env, list, *if_exists, *cascade, *kind)?,
         Statement::Do { language, body } => return exec_do(w, env, *language, body),
@@ -944,7 +954,33 @@ pub(super) fn failing_row(row: &[Value]) -> String {
     format!("Failing row contains ({}).", row.iter().map(cut).collect::<Vec<_>>().join(", "))
 }
 
-fn check_row(t: &Table, checks: &[Bound], row: &[Value]) -> Result<()> {
+/// Warunki CHECK tabeli gotowe do policzenia, w kolejności `Table::checks`.
+#[derive(Default)]
+pub(super) struct Checks {
+    list: Vec<Bound>,
+    /// Któryś woła funkcję użytkownika.
+    calls: bool,
+}
+
+impl Checks {
+    pub fn new(list: Vec<Bound>) -> Checks {
+        let calls = list.iter().any(routine::is_used);
+        Checks { list, calls }
+    }
+
+    /// Numer pierwszego warunku, którego wiersz nie spełnia (NULL przechodzi).
+    pub fn violated(&self, w: &mut WriteView, env: Env, row: &[Value]) -> Result<Option<usize>> {
+        let cx = self.calls.then(|| env.cx_read_only(Source::Borrowed(w)));
+        for (i, e) in self.list.iter().enumerate() {
+            if eval_bool(e, row, cx.as_ref().map(|c| c as _))? == Some(false) {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn check_row(w: &mut WriteView, env: Env, t: &Table, checks: &Checks, row: &[Value]) -> Result<()> {
     let failed = |code, msg: String| {
         let mut e = sql_err(code, msg);
         set_detail(&mut e, failing_row(row));
@@ -954,24 +990,21 @@ fn check_row(t: &Table, checks: &[Bound], row: &[Value]) -> Result<()> {
         let msg = format!("null value in column \"{}\" of relation \"{}\" violates not-null constraint", c.name, t.name);
         return failed("23502", msg);
     }
-    for (e, c) in checks.iter().zip(&t.checks) {
-        if eval_bool(e, row, None)? == Some(false) {
-            let msg = format!("new row for relation \"{}\" violates check constraint \"{}\"", t.name, c.name);
-            return failed("23514", msg);
-        }
+    match checks.violated(w, env, row)? {
+        Some(i) => failed("23514", format!("new row for relation \"{}\" violates check constraint \"{}\"", t.name, t.checks[i].name)),
+        None => Ok(()),
     }
-    Ok(())
 }
 
-pub(super) fn bind_checks(w: &mut WriteView, t: &Table, env: Env) -> Result<Vec<Bound>> {
+pub(super) fn bind_checks(w: &mut WriteView, t: &Table, env: Env) -> Result<Checks> {
     if t.checks.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Checks::default());
     }
     let tables = scope(&t.name, t);
-    let lookup = CatalogCollations::new(w);
+    let lookup = Session::new(w, &env.shared.objects, env.private, false);
     let b = Binder { tables: &tables, ..Binder::plain(&[], env.now, Some(&lookup)) };
     let _literals = zone::literals(zone::Literals::Utc);
-    t.checks.iter().map(|c| b.boolean(&c.expr, "CHECK")).collect()
+    t.checks.iter().map(|c| b.boolean(&c.expr, "CHECK")).collect::<Result<_>>().map(Checks::new)
 }
 
 pub(super) fn checked_key(t: &Table, row: &[Value]) -> Result<Vec<u8>> {
@@ -983,8 +1016,16 @@ pub(super) fn checked_key(t: &Table, row: &[Value]) -> Result<Vec<u8>> {
     Ok(key)
 }
 
-pub(super) fn checked_entries(t: &Table, ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<Entries> {
-    let entries = index_entries(t, ix, row, key)?;
+/// [`index_entries`] z dostępem do bazy, gdy indeks woła funkcje użytkownika.
+fn entries_of(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<Entries> {
+    if !ix.calls {
+        return index_entries(t, ix, row, key, None);
+    }
+    index_entries(t, ix, row, key, Some(&env.cx_read_only(Source::Borrowed(w))))
+}
+
+pub(super) fn checked_entries(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<Entries> {
+    let entries = entries_of(w, env, t, ix, row, key)?;
     if let Some((k, _)) = entries.iter().find(|(k, _)| k.len() > MAX_KEY_SIZE) {
         let msg = format!("index row size {} exceeds maximum {MAX_KEY_SIZE} for index \"{}\"", k.len(), ix.name);
         return Err(sql_err("54000", msg));
@@ -993,56 +1034,61 @@ pub(super) fn checked_entries(t: &Table, ix: &catalog::Index, row: &[Value], key
 }
 
 /// `Key (a, lower(b))=(1, x)` dla wiersza – do komunikatów o duplikatach.
-pub(super) fn index_key_text(t: &Table, ix: &catalog::Index, row: &[Value]) -> String {
+pub(super) fn index_key_text(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, row: &[Value]) -> String {
     let names: Vec<&str> = ix.parts.iter().map(|p| match p {
         catalog::Part::Column(c) => t.columns[*c].name.as_str(),
         catalog::Part::Expr(e) => e.text.as_str(),
     }).collect();
-    let values: Vec<String> = match part_values(ix, row) {
+    let values: Vec<String> = match part_values(ix, row, Some(&env.cx_read_only(Source::Borrowed(w)))) {
         Ok(v) => v.iter().map(|v| v.to_string()).collect(),
         Err(_) => vec!["?".into(); names.len()],
     };
     format!("Key ({})=({})", names.join(", "), values.join(", "))
 }
 
-pub(super) fn add_index_entry(w: &mut WriteView, t: &Table, ix: &catalog::Index, key: &[u8], row: &[Value]) -> Result<()> {
+pub(super) fn add_index_entry(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, key: &[u8], row: &[Value]) -> Result<()> {
     if ix.hnsw.is_some() {
-        for (k, v) in index_entries(t, ix, row, key)? {
+        for (k, v) in entries_of(w, env, t, ix, row, key)? {
             super::hnsw::insert(&mut *w, ix, &k, &v)?;
         }
         return Ok(());
     }
-    for (k, v) in checked_entries(t, ix, row, key)? {
+    for (k, v) in checked_entries(w, env, t, ix, row, key)? {
         // wpis kończy się kluczem wiersza, więc powtórzyć się może tylko klucz indeksu UNIQUE
         if !BTree::new(&mut *w, Root::Fixed(ix.root)).insert_new(&k, &v)? {
             let mut e = sql_err("23505", format!("duplicate key value violates unique constraint \"{}\"", ix.name));
-            set_detail(&mut e, format!("{} already exists.", index_key_text(t, ix, row)));
+            set_detail(&mut e, format!("{} already exists.", index_key_text(w, env, t, ix, row)));
             return Err(e);
         }
     }
     Ok(())
 }
 
-fn remove_index_entry(w: &mut WriteView, t: &Table, ix: &catalog::Index, key: &[u8], row: &[Value]) -> Result<()> {
+fn remove_index_entry(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, key: &[u8], row: &[Value]) -> Result<()> {
     if ix.hnsw.is_some() {
-        if !index_entries(t, ix, row, key)?.is_empty() {
+        if !entries_of(w, env, t, ix, row, key)?.is_empty() {
             super::hnsw::delete(&mut *w, ix, key)?;
         }
         return Ok(());
     }
-    for (k, _) in index_entries(t, ix, row, key)? {
+    for (k, _) in entries_of(w, env, t, ix, row, key)? {
         if !BTree::new(&mut *w, Root::Fixed(ix.root)).delete(&k)? {
+            if ix.calls {
+                // funkcja oznaczona IMMUTABLE dała inny wynik niż przy zapisie wiersza (np. czyta tabelę, która się zmieniła)
+                return Err(sql_err("55000", format!("index \"{}\" does not match the current results of the functions it uses", ix.name))
+                    .with_hint(format!("Run REINDEX INDEX {}; functions used in an index must always return the same result.", ix.name)));
+            }
             return Err(Error::Corruption(format!("index \"{}\" has no entry for an existing row", ix.name)));
         }
     }
     Ok(())
 }
 
-fn insert_row(w: &mut WriteView, t: &Table, key: &[u8], row: &[Value]) -> Result<()> {
+fn insert_row(w: &mut WriteView, env: Env, t: &Table, key: &[u8], row: &[Value]) -> Result<()> {
     if !BTree::new(&mut *w, t.tree()).insert_new(key, &encode_row(t, row))? {
         return Err(duplicate(t, &t.pk_name, &t.primary_key, row));
     }
-    t.indexes.iter().try_for_each(|ix| add_index_entry(w, t, ix, key, row))
+    t.indexes.iter().try_for_each(|ix| add_index_entry(w, env, t, ix, key, row))
 }
 
 fn target_column(t: &Table, n: &Name) -> Result<usize> {
@@ -1341,7 +1387,8 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
 
 /// Szuka istniejącego wiersza kolidującego z jednym z arbitrów `ON CONFLICT`.
 fn find_conflict(
-    r: &mut dyn PageRead,
+    w: &mut WriteView,
+    env: Env,
     t: &Table,
     arbiters: &[Arbiter],
     key: &[u8],
@@ -1350,19 +1397,24 @@ fn find_conflict(
     for &arb in arbiters {
         match arb {
             Arbiter::PrimaryKey => {
-                if let Some(bytes) = BTree::new(&mut *r, t.tree()).get(key)? {
+                if let Some(bytes) = BTree::new(&mut *w, t.tree()).get(key)? {
                     return Ok(Some((key.to_vec(), decode_row(t, key, &bytes)?)));
                 }
             }
             Arbiter::Index(i) => {
                 let ix = &t.indexes[i];
-                let Some((idx_key, _)) = index_entry(t, ix, row, key)? else { continue };
-                // klucz indeksu UNIQUE z jakimkolwiek NULL-em zawiera row_key i nigdy nie koliduje
-                let has_null = if ix.columns.is_empty() {
-                    part_values(ix, row)?.iter().any(|v| v.is_null())
-                } else {
-                    ix.columns.iter().any(|&c| row[c].is_null())
+                let (entry, has_null) = {
+                    let cx = ix.calls.then(|| env.cx_read_only(Source::Borrowed(w)));
+                    let cx = cx.as_ref().map(|c| c as _);
+                    // klucz indeksu UNIQUE z jakimkolwiek NULL-em zawiera row_key i nigdy nie koliduje
+                    let has_null = if ix.columns.is_empty() {
+                        part_values(ix, row, cx)?.iter().any(|v| v.is_null())
+                    } else {
+                        ix.columns.iter().any(|&c| row[c].is_null())
+                    };
+                    (index_entry(t, ix, row, key, cx)?, has_null)
                 };
+                let Some((idx_key, _)) = entry else { continue };
                 if has_null {
                     continue;
                 }
@@ -1370,9 +1422,9 @@ fn find_conflict(
                     let msg = format!("index row size {} exceeds maximum {MAX_KEY_SIZE} for index \"{}\"", idx_key.len(), ix.name);
                     return Err(sql_err("54000", msg));
                 }
-                if let Some(val) = BTree::new(&mut *r, Root::Fixed(ix.root)).get(&idx_key)? {
+                if let Some(val) = BTree::new(&mut *w, Root::Fixed(ix.root)).get(&idx_key)? {
                     let existing_key = index_target(t, ix, &idx_key, &val)?.as_slice().to_vec();
-                    let bytes = BTree::new(&mut *r, t.tree())
+                    let bytes = BTree::new(&mut *w, t.tree())
                         .get(&existing_key)?
                         .ok_or_else(|| Error::Corruption(format!("index \"{}\" points to a missing row", ix.name)))?;
                     return Ok(Some((existing_key.clone(), decode_row(t, &existing_key, &bytes)?)));
@@ -1383,16 +1435,39 @@ fn find_conflict(
     Ok(None)
 }
 
+/// Czy wiersz jest nadal taki, jakim go przeczytaliśmy? Zmienić mógł go wyzwalacz `BEFORE` albo funkcja wołana w tej samej instrukcji;
+/// zapis starej wersji zgubiłby jej zmianę i rozjechał indeksy. PostgreSQL też zgłasza wtedy 27000.
+fn check_unmodified(w: &mut WriteView, env: Env, t: &Table, key: &[u8], old: &[Value], op: &str) -> Result<()> {
+    // zmienić go mogła tylko funkcja; gdy żadna nie zapisuje, nie ma czego sprawdzać (w transakcji po DDL lista funkcji nie
+    // jest pamiętana, więc tam taniej jest sprawdzić wiersz)
+    if !env.private && !w.has_private_schema() && env.shared.objects.writing_objects(w, false)?.0.is_empty() {
+        return Ok(());
+    }
+    let now = BTree::new(&mut *w, t.tree()).get(key)?;
+    let same = match now {
+        Some(bytes) => encode_row(t, &decode_row(t, key, &bytes)?) == encode_row(t, old),
+        None => false,
+    };
+    if same {
+        return Ok(());
+    }
+    Err(sql_err("27000", format!("tuple to be {op} was already modified by an operation triggered by the current command"))
+        .with_hint("Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows."))
+}
+
 /// Aktualizuje pojedynczy kolidujący wiersz w `ON CONFLICT DO UPDATE` (wraz z indeksami). Zwraca nowy klucz wiersza.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn update_one_row(
     w: &mut WriteView,
+    env: Env,
     t: &Table,
-    checks: &[Bound],
+    checks: &Checks,
     key: &[u8],
     old: &[Value],
     new: &[Value],
 ) -> Result<Vec<u8>> {
-    check_row(t, checks, new)?;
+    check_unmodified(w, env, t, key, old, "updated")?;
+    check_row(w, env, t, checks, new)?;
     let new_key = if t.primary_key.is_empty() { key.to_vec() } else { checked_key(t, new)? };
     let key_changed = new_key != key
         || t.primary_key.iter().any(|&c| old[c] != new[c])
@@ -1400,15 +1475,15 @@ pub(super) fn update_one_row(
     rowlock::write(&t.name, key, if key_changed { Mode::Update } else { Mode::NoKeyUpdate })?;
     if new_key != key {
         BTree::new(&mut *w, t.tree()).delete(key)?;
-        t.indexes.iter().try_for_each(|ix| remove_index_entry(w, t, ix, key, old))?;
-        insert_row(w, t, &new_key, new)?;
+        t.indexes.iter().try_for_each(|ix| remove_index_entry(w, env, t, ix, key, old))?;
+        insert_row(w, env, t, &new_key, new)?;
         return Ok(new_key);
     }
     BTree::new(&mut *w, t.tree()).insert(key, &encode_row(t, new))?;
     for ix in &t.indexes {
-        if index_entries(t, ix, old, key)? != index_entries(t, ix, new, key)? {
-            remove_index_entry(w, t, ix, key, old)?;
-            add_index_entry(w, t, ix, key, new)?;
+        if entries_of(w, env, t, ix, old, key)? != entries_of(w, env, t, ix, new, key)? {
+            remove_index_entry(w, env, t, ix, key, old)?;
+            add_index_entry(w, env, t, ix, key, new)?;
         }
     }
     Ok(new_key)
@@ -1533,6 +1608,9 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     let after_upd = track_affected && trigger::has_after_row(&t, Event::Update, &upd_cols);
     let mut count = 0u64;
     let mut next_id = if t.primary_key.is_empty() { next_row_id(&mut BTree::new(&mut *w, t.tree()))? } else { 0 };
+    let calls_default = omitted.iter().any(|o| routine::is_used(&o.1));
+    // wyzwalacz albo funkcja z DEFAULT mogą same wstawić wiersz do tej tabeli
+    let renumber = before_ins.is_some() || calls_default;
     let mut row = vec![Value::Null; t.columns.len()];
     let mut encoded = Vec::new();
     // (stary wiersz dla DO UPDATE, nowy wiersz) – do weryfikacji kluczy obcych i wyzwalaczy AFTER po całej instrukcji
@@ -1546,22 +1624,32 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
                 e => eval(&e, &[], None)?.into_owned(),
             };
         }
-        for (c, e) in &omitted {
-            row[*c] = eval(e, &[], None)?.into_owned();
+        if calls_default {
+            let cx = env.cx(Source::Borrowed(w));
+            for (c, e) in &omitted {
+                row[*c] = eval(e, &[], Some(&cx))?.into_owned();
+            }
+        } else {
+            for (c, e) in &omitted {
+                row[*c] = eval(e, &[], None)?.into_owned();
+            }
         }
         if let Some(bi) = &before_ins {
             let Some(new_row) = bi.fire(w, env, &t, None, Some(row.clone()))? else { continue };
             row = new_row;
         }
-        check_row(&t, &checks, &row)?;
+        check_row(w, env, &t, &checks, &row)?;
         let key = if t.primary_key.is_empty() {
+            if renumber {
+                next_id = next_row_id(&mut BTree::new(&mut *w, t.tree()))?.max(next_id);
+            }
             next_id += 1;
             (next_id - 1).to_be_bytes().to_vec()
         } else {
             checked_key(&t, &row)?
         };
         if let Some(oc) = &conflict
-            && let Some((existing_key, existing_row)) = find_conflict(&mut *w, &t, &oc.arbiters, &key, &row)?
+            && let Some((existing_key, existing_row)) = find_conflict(w, env, &t, &oc.arbiters, &key, &row)?
         {
             match &oc.action {
                 BoundConflictAction::Nothing => continue,
@@ -1618,7 +1706,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
                         },
                         None => new_row,
                     };
-                    let new_key = update_one_row(w, &t, &checks, &existing_key, &existing_row, &new_row)?;
+                    let new_key = update_one_row(w, env, &t, &checks, &existing_key, &existing_row, &new_row)?;
                     env.touch(&t, &existing_key);
                     env.touch(&t, &new_key);
                     affected.remove(&existing_key);
@@ -1646,7 +1734,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
         if !BTree::new(&mut *w, t.tree()).insert_new(&key, &encoded)? {
             return Err(duplicate(&t, &t.pk_name, &t.primary_key, &row));
         }
-        t.indexes.iter().try_for_each(|ix| add_index_entry(w, &t, ix, &key, &row))?;
+        t.indexes.iter().try_for_each(|ix| add_index_entry(w, env, &t, ix, &key, &row))?;
         env.touch(&t, &key);
         if track_affected {
             affected.insert(key);
@@ -1703,13 +1791,13 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
 }
 
 /// Zastępuje wszystkie wiersze tabeli bez klucza głównego nowymi (odświeżenie widoku zmaterializowanego).
-pub(super) fn replace_rows(w: &mut WriteView, t: &Table, rows: Vec<Vec<Value>>) -> Result<()> {
+pub(super) fn replace_rows(w: &mut WriteView, env: Env, t: &Table, rows: Vec<Vec<Value>>) -> Result<()> {
     for ix in &t.indexes {
         catalog::clear_index_storage(&mut *w, ix)?;
     }
     BTree::new(&mut *w, t.tree()).clear()?;
     for (id, row) in (1u64..).zip(rows) {
-        insert_row(w, t, &id.to_be_bytes(), &row)?;
+        insert_row(w, env, t, &id.to_be_bytes(), &row)?;
     }
     Ok(())
 }
@@ -1736,11 +1824,12 @@ pub(super) fn matching_up_to(
     Cx::new(Source::Borrowed(r)).matching(t, filter, hit, limit)
 }
 
-/// Usuwa pojedynczy wiersz razem z wpisami indeksów (dla kaskad z wyzwalaczami `BEFORE DELETE`).
+/// Usuwa pojedynczy wiersz razem z wpisami indeksów (po wyzwalaczach `BEFORE DELETE` i w `MERGE`).
 pub(super) fn delete_one_row(w: &mut WriteView, env: Env, t: &Table, key: &[u8], row: &[Value]) -> Result<()> {
+    check_unmodified(w, env, t, key, row, "deleted")?;
     rowlock::write(&t.name, key, Mode::Update)?;
     BTree::new(&mut *w, t.tree()).delete(key)?;
-    t.indexes.iter().try_for_each(|ix| remove_index_entry(w, t, ix, key, row))?;
+    t.indexes.iter().try_for_each(|ix| remove_index_entry(w, env, t, ix, key, row))?;
     env.touch(t, key);
     Ok(())
 }
@@ -1756,7 +1845,7 @@ pub(super) fn delete_rows(
     for (key, row) in &rows {
         rowlock::write(&t.name, key, Mode::Update)?;
         BTree::new(&mut *w, t.tree()).delete(key)?;
-        t.indexes.iter().try_for_each(|ix| remove_index_entry(w, t, ix, key, row))?;
+        t.indexes.iter().try_for_each(|ix| remove_index_entry(w, env, t, ix, key, row))?;
         env.touch(t, key);
     }
     effects.removed(w, env, t, rows.iter().map(|(_, row)| (row.as_slice(), None)))
@@ -1788,14 +1877,14 @@ pub(super) fn update_rows(
     let mut entries = Vec::new();
     let mut encoded = Vec::new();
     for (key, old, new) in &rows {
-        check_row(t, &checks, new)?;
+        check_row(w, env, t, &checks, new)?;
         let new_key = if pk_touched { Some(checked_key(t, new)?) } else { None };
         env.touch(t, key);
         if new_key.as_ref().is_some_and(|nk| nk != key) {
             let new_key = new_key.expect("porównanie dało prawdę");
             env.touch(t, &new_key);
             BTree::new(&mut *w, t.tree()).delete(key)?;
-            t.indexes.iter().try_for_each(|ix| remove_index_entry(w, t, ix, key, old))?;
+            t.indexes.iter().try_for_each(|ix| remove_index_entry(w, env, t, ix, key, old))?;
             moved.push((new_key, new));
             continue;
         }
@@ -1804,20 +1893,20 @@ pub(super) fn update_rows(
         BTree::new(&mut *w, t.tree()).insert(key, &encoded)?;
         let mut changed = Vec::new();
         for &i in &affected {
-            if index_entries(t, &t.indexes[i], old, key)? != index_entries(t, &t.indexes[i], new, key)? {
+            if entries_of(w, env, t, &t.indexes[i], old, key)? != entries_of(w, env, t, &t.indexes[i], new, key)? {
                 changed.push(i);
             }
         }
         if !changed.is_empty() {
-            changed.iter().try_for_each(|&i| remove_index_entry(w, t, &t.indexes[i], key, old))?;
+            changed.iter().try_for_each(|&i| remove_index_entry(w, env, t, &t.indexes[i], key, old))?;
             entries.push((key, new, changed));
         }
     }
     for (key, row) in &moved {
-        insert_row(w, t, key, row)?;
+        insert_row(w, env, t, key, row)?;
     }
     for (key, row, changed) in &entries {
-        changed.iter().try_for_each(|&i| add_index_entry(w, t, &t.indexes[i], key, row))?;
+        changed.iter().try_for_each(|&i| add_index_entry(w, env, t, &t.indexes[i], key, row))?;
     }
     effects.written(t, rows.iter().map(|(_, old, new)| (Some(old.as_slice()), new.as_slice())));
     effects.removed(w, env, t, rows.iter().map(|(_, old, new)| (old.as_slice(), Some(new.as_slice()))))
@@ -1914,6 +2003,10 @@ fn shared_change(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Option<Arc<S
     let b = Binder { tables: &tables, reusable: true, ..Binder::plain(env.params, env.now, Some(&session)) };
     let set = update.map(|u| bind_set(&b, &target, u)).transpose()?;
     let filter = filter.map(|f| b.boolean(f, "WHERE")).transpose()?;
+    // funkcja, która sama zapisuje, wymaga snapshotu i sprawdzenia wierszy – robi to zwykła droga
+    if calls_writer(w, env, set.iter().flat_map(|(_, exprs)| exprs).chain(&filter), false)? {
+        return Ok(None);
+    }
     let keeps_old = set.as_ref().map_or(Ok(true), |(columns, _)| keeps_old(w, env, &t, columns))?;
     let patch = match &set {
         // CHECK może czytać każdą kolumnę, a zbiór kolumn mieści ich 64
@@ -1949,7 +2042,7 @@ fn patch_rows(w: &mut WriteView, env: Env, c: &SharedChange, columns: Columns, s
         if set.iter().zip(new).any(|(&c, v)| v.is_null() && t.columns[c].not_null) {
             let mut row = decode_row(t, key, raw)?; // komunikat pokazuje cały wiersz
             set.iter().zip(new).for_each(|(&c, v)| row[c] = v.clone());
-            check_row(t, &[], &row)?;
+            check_row(w, env, t, &Checks::default(), &row)?;
         }
         env.touch(t, key);
         encoded.clear();
@@ -2101,7 +2194,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
         let mut count = 0u64;
         for (key, old, proposed, side) in candidates {
             let Some(new) = bu.fire(w, env, &t, Some(&old), Some(proposed))? else { continue };
-            let new_key = update_one_row(w, &t, &checks, &key, &old, &new)?;
+            let new_key = update_one_row(w, env, &t, &checks, &key, &old, &new)?;
             env.touch(&t, &key);
             env.touch(&t, &new_key);
             match &target.view {
@@ -2224,6 +2317,9 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
         for (_, old, new) in &rows {
             effects.push_after_row(t.clone(), Event::Update, columns.clone(), Some(old.clone()), Some(new.clone()));
         }
+    }
+    if eval_volatile {
+        rows.iter().try_for_each(|(key, old, _)| check_unmodified(w, env, &t, key, old, "updated"))?;
     }
     update_rows(w, env, &t, &columns, rows, &mut effects)?;
     if let Some(v) = &target.view {
@@ -2357,10 +2453,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
             if bd.fire(w, env, &t, Some(&row), None)?.is_none() {
                 continue;
             }
-            rowlock::write(&t.name, &key, Mode::Update)?;
-            BTree::new(&mut *w, t.tree()).delete(&key)?;
-            t.indexes.iter().try_for_each(|ix| remove_index_entry(w, &t, ix, &key, &row))?;
-            env.touch(&t, &key);
+            delete_one_row(w, env, &t, &key, &row)?;
             if !returning.items.is_empty() {
                 returning.add(&ret)?;
             }
@@ -2448,6 +2541,9 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
             effects.push_after_row(t.clone(), Event::Delete, Vec::new(), Some(row.clone()), None);
         }
     }
+    if eval_volatile {
+        rows.iter().try_for_each(|(key, old)| check_unmodified(w, env, &t, key, old, "deleted"))?;
+    }
     delete_rows(w, env, &t, rows, &mut effects)?;
     if after_stmt {
         effects.push_after_stmt(t.clone(), Event::Delete, Vec::new());
@@ -2480,7 +2576,7 @@ impl BoundMergeClause {
         let mut action: Box<dyn Iterator<Item = &Bound>> = match &self.action {
             BoundMergeAction::DoNothing | BoundMergeAction::Delete => Box::new(std::iter::empty()),
             BoundMergeAction::Update(set) => Box::new(set.iter().map(|s| &s.1)),
-            BoundMergeAction::Insert { values, .. } => Box::new(values.iter()),
+            BoundMergeAction::Insert { values, omitted, .. } => Box::new(values.iter().chain(omitted.iter().map(|o| &o.1))),
         };
         action.any(Bound::has_subquery) || self.condition.as_ref().is_some_and(Bound::has_subquery)
     }
@@ -2812,6 +2908,8 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
             _ => Ok(None),
         })
         .collect::<Result<_>>()?;
+    let calls_default = clauses.iter().any(|c| matches!(&c.action, BoundMergeAction::Insert { values, omitted, .. } if values.iter().chain(omitted.iter().map(|o| &o.1)).any(routine::is_used)));
+    let renumber = before_ins.is_some() || calls_default;
     let has_not_matched_by_source = clauses.iter().any(|c| c.kind == MergeWhen::NotMatchedBySource);
 
     // 2. Złączenie: dla każdego wiersza źródła dopasowujemy wiersze celu
@@ -2878,10 +2976,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         continue;
                     }
                     affected[ti] = true;
-                    rowlock::write(&t.name, key, Mode::Update)?;
-                    BTree::new(&mut *w, t.tree()).delete(key)?;
-                    t.indexes.iter().try_for_each(|ix| remove_index_entry(w, &t, ix, key, old))?;
-                    env.touch(&t, key);
+                    delete_one_row(w, env, &t, key, old)?;
                     if !returning.items.is_empty() {
                         let mut ret = Vec::with_capacity(ext + source_width + 1);
                         ret.extend_from_slice(&target_exts[ti]);
@@ -2913,7 +3008,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         None => new,
                     };
                     affected[ti] = true;
-                    let new_key = update_one_row(w, &t, &checks, key, old, &new)?;
+                    let new_key = update_one_row(w, env, &t, &checks, key, old, &new)?;
                     env.touch(&t, key);
                     env.touch(&t, &new_key);
                     let new_ext = match &target.view {
@@ -2977,14 +3072,17 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                     },
                     None => new,
                 };
-                check_row(&t, &checks, &new)?;
+                check_row(w, env, &t, &checks, &new)?;
                 let key = if t.primary_key.is_empty() {
+                    if renumber {
+                        next_id = next_row_id(&mut BTree::new(&mut *w, t.tree()))?.max(next_id);
+                    }
                     next_id += 1;
                     (next_id - 1).to_be_bytes().to_vec()
                 } else {
                     checked_key(&t, &new)?
                 };
-                insert_row(w, &t, &key, &new)?;
+                insert_row(w, env, &t, &key, &new)?;
                 env.touch(&t, &key);
                 let new_ext = match &target.view {
                     None => Cow::Borrowed(new.as_slice()),
@@ -3043,10 +3141,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                     {
                         continue;
                     }
-                    rowlock::write(&t.name, key, Mode::Update)?;
-                    BTree::new(&mut *w, t.tree()).delete(key)?;
-                    t.indexes.iter().try_for_each(|ix| remove_index_entry(w, &t, ix, key, old))?;
-                    env.touch(&t, key);
+                    delete_one_row(w, env, &t, key, old)?;
                     if !returning.items.is_empty() {
                         let mut ret = Vec::with_capacity(ext + source_width + 1);
                         ret.extend_from_slice(&target_exts[ti]);
@@ -3073,7 +3168,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         },
                         None => new,
                     };
-                    let new_key = update_one_row(w, &t, &checks, key, old, &new)?;
+                    let new_key = update_one_row(w, env, &t, &checks, key, old, &new)?;
                     env.touch(&t, key);
                     env.touch(&t, &new_key);
                     let new_ext = match &target.view {

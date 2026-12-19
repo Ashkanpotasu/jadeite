@@ -16,6 +16,7 @@ use super::codec::{index_prefix, index_target, push_key_collated, push_part};
 use super::collation::Collation;
 use super::access::equality_access;
 use super::exec::{Env, bind_checks, default_expr, delete_one_row, delete_rows, duplicate, key_text, matching_up_to, set_detail, update_one_row, update_rows};
+use super::routine;
 use super::run::{group_key, group_key_with};
 use super::expr::{Binder, Bound, Session, eval};
 use super::trigger::{self, AfterRow, AfterStmt, BeforeRunner, Event};
@@ -268,7 +269,7 @@ impl Effects {
         let f = &c.child.foreign[c.foreign];
         let deleted = c.keys.iter().all(|k| k.1.is_none());
         let old: Vec<_> = c.keys.iter().map(|k| &k.0).collect();
-        let rows = find_rows(w, &c.child, &f.columns, &old, usize::MAX)?;
+        let mut rows = find_rows(w, &c.child, &f.columns, &old, usize::MAX)?;
         if rows.is_empty() {
             return Ok(());
         }
@@ -311,7 +312,13 @@ impl Effects {
                 defaults.push(default_expr(&b, &c.child, col)?);
             }
             let used = sequences.into_used();
-            defaults = defaults.iter().map(|e| Ok(Bound::Const(eval(e, &[], None)?.into_owned()))).collect::<Result<_>>()?;
+            let calls = defaults.iter().any(routine::is_used);
+            let cx = env.cx(Source::Borrowed(w));
+            defaults = defaults.iter().map(|e| Ok(Bound::Const(eval(e, &[], Some(&cx))?.into_owned()))).collect::<Result<_>>()?;
+            drop(cx);
+            if calls {
+                rows = find_rows(w, &c.child, &f.columns, &old, usize::MAX)?; // funkcja mogła zmienić tę tabelę
+            }
             used.iter().try_for_each(|s| catalog::save_sequence(w, s))?;
         }
         let collations = collations(&c.child, &f.columns);
@@ -341,7 +348,7 @@ impl Effects {
                     }
                     continue;
                 };
-                let new_key = update_one_row(w, &c.child, &checks, &key, &old, &final_new)?;
+                let new_key = update_one_row(w, env, &c.child, &checks, &key, &old, &final_new)?;
                 env.touch(&c.child, &key);
                 env.touch(&c.child, &new_key);
                 if after {

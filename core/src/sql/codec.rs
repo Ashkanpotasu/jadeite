@@ -49,7 +49,7 @@ use std::borrow::Cow;
 
 use super::catalog::{Index, KeyOpt, Part, Table};
 use super::collation::Collation;
-use super::expr::eval;
+use super::expr::{Subqueries, eval};
 use super::interval::Interval;
 use super::json::{self, Json, Jsonb};
 use super::numeric::Numeric;
@@ -233,13 +233,13 @@ fn push_option(out: &mut Vec<u8>, v: &Value, opt: KeyOpt, compact: bool, coll: &
 }
 
 /// Wartości części klucza indeksu dla wiersza (kolumny albo policzone wyrażenia).
-pub fn part_values<'r>(ix: &Index, row: &'r [Value]) -> Result<Vec<Cow<'r, Value>>> {
+pub fn part_values<'r>(ix: &Index, row: &'r [Value], cx: Subqueries) -> Result<Vec<Cow<'r, Value>>> {
     let _utc = ix.in_utc();
     let mut out = Vec::with_capacity(ix.parts.len());
     for p in &ix.parts {
         out.push(match p {
             Part::Column(c) => Cow::Borrowed(&row[*c]),
-            Part::Expr(e) => Cow::Owned(eval(&e.bound, row, None)?.into_owned()),
+            Part::Expr(e) => Cow::Owned(eval(&e.bound, row, cx)?.into_owned()),
         });
     }
     Ok(out)
@@ -276,16 +276,17 @@ impl IntoIterator for Entries {
 /// Wszystkie wpisy indeksu dla wiersza: jeden (B+drzewo), żaden (wiersz poza indeksem częściowym, w GIN – wartość bez
 /// termów) albo po jednym na term (GIN, [`super::gin`]). HNSW: jeden wpis (klucz wiersza, wektor w postaci indeksu),
 /// żaden dla NULL i wektora zerowego w `*_cosine_ops` ([`super::hnsw`]).
-pub fn index_entries(t: &Table, ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Entries> {
+/// `cx` jest potrzebne tylko indeksowi, który woła funkcje użytkownika ([`Index::calls`]).
+pub fn index_entries(t: &Table, ix: &Index, row: &[Value], row_key: &[u8], cx: Subqueries) -> Result<Entries> {
     if ix.is_btree() {
-        return Ok(Entries { one: index_entry(t, ix, row, row_key)?, many: Vec::new() });
+        return Ok(Entries { one: index_entry(t, ix, row, row_key, cx)?, many: Vec::new() });
     }
     if let Some(p) = &ix.predicate
-        && !p.holds(row)?
+        && !p.holds(row, cx)?
     {
         return Ok(Entries::default());
     }
-    let values = part_values(ix, row)?;
+    let values = part_values(ix, row, cx)?;
     if let Some(spec) = ix.hnsw {
         let one = match values.first() {
             Some(v) => super::hnsw::entry_value(spec.ops, v)?.map(|stored| (row_key.to_vec(), stored)),
@@ -300,16 +301,16 @@ pub fn index_entries(t: &Table, ix: &Index, row: &[Value], row_key: &[u8]) -> Re
 
 /// Wpis indeksu dla wiersza: (klucz, wartość). `None`, gdy wiersz nie spełnia warunku indeksu
 /// częściowego. Błąd = wyrażenie indeksu nie dało się policzyć dla tego wiersza.
-pub fn index_entry(t: &Table, ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+pub fn index_entry(t: &Table, ix: &Index, row: &[Value], row_key: &[u8], cx: Subqueries) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
     if let Some(p) = &ix.predicate
-        && !p.holds(row)?
+        && !p.holds(row, cx)?
     {
         return Ok(None);
     }
     let mut key = Vec::with_capacity(32);
     let mut nulls = false;
     if ix.columns.is_empty() {
-        for (i, v) in part_values(ix, row)?.iter().enumerate() {
+        for (i, v) in part_values(ix, row, cx)?.iter().enumerate() {
             nulls |= v.is_null();
             push_part(&mut key, v, ix, i);
         }
@@ -1190,7 +1191,7 @@ mod tests {
                 if flags & 8 != 0 {
                     ix.include = vec![0, 4];
                 }
-                let (k, v) = index_entry(&t, &ix, &row, &key).unwrap().unwrap();
+                let (k, v) = index_entry(&t, &ix, &row, &key, None).unwrap().unwrap();
                 assert_eq!(index_target(&t, &ix, &k, &v).unwrap().as_slice(), key, "{parts:?} {flags}");
                 for _ in 0..2000 {
                     let (mut k, mut v) = (k.clone(), v.clone());

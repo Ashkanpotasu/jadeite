@@ -9,10 +9,10 @@ use std::ops::Bound as Range;
 use super::ast::*;
 use super::catalog::{self, CatalogCollations, Check, Column, ForeignKey, Index, IndexExpr, Part, Table, View};
 use super::collation::{self, Collation, CollationDef, Provider};
-use super::exec::{ColumnInfo, Env, add_index_entry, bind_checks, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
+use super::exec::{Checks, ColumnInfo, Env, add_index_entry, bind_checks, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
 use super::plan::output_name;
-use super::routine;
-use super::expr::{Binder, Bound, ScopeTable, Session, eval, eval_bool};
+use super::routine::{self, InUse};
+use super::expr::{Binder, Bound, ScopeTable, Session, eval};
 use super::foreign::{key_of, missing_parent, parent_exists};
 use super::parser::{parse_expr, rename_in_expr};
 use super::types::{DataType, Value};
@@ -126,7 +126,7 @@ fn check_violated(t: &Table, c: &Check) -> Error {
 fn check_default(w: &mut WriteView, env: Env, e: &Expr, column: &str, ty: DataType, new: bool) -> Result<()> {
     let sequences = Session::new(w, &env.shared.objects, true, true);
     let _literals = zone::literals(if new { zone::Literals::Stored } else { zone::Literals::Utc });
-    Binder::plain(&[], env.now, Some(&sequences)).assign(e, column, ty).and_then(|e| if routine::is_used(&e) { Err(routine::not_stored()) } else { Ok(()) }).map_err(|err| match err {
+    Binder::plain(&[], env.now, Some(&sequences)).assign(e, column, ty).map(drop).map_err(|err| match err {
         Error::Sql(s) if s.code == "42703" => {
             sql_err_at("0A000", "cannot use column reference in DEFAULT expression", s.position.unwrap_or(0))
         }
@@ -254,13 +254,13 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
                 Part::Expr(_) => Collation::default(),
             })
             .collect();
-        build_index(w, t, ix)?;
+        build_index(w, env, t, ix)?;
     }
     let names = c.checks.iter().map(|c| &c.0).chain(c.foreign.iter().map(|f| &f.0));
     let reserved: Vec<&str> = names.flatten().map(|n| n.text.as_str()).collect();
     for (name, expr, text) in &c.checks {
         let bound = {
-            let lookup = CatalogCollations::new(w);
+            let lookup = Session::new(w, &env.shared.objects, true, false);
             let b = Binder { tables: &[ScopeTable { visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, Some(&lookup)) };
             let _literals = zone::literals(zone::Literals::Stored);
             b.boolean(expr, "CHECK")?
@@ -274,9 +274,10 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
         };
         let name = constraint_name(t, name.as_ref(), &reserved, &base, "check")?;
         let check = Check { name, expr: expr.clone(), text: text.clone() };
-        scan_rows(w, t, |_, _, row| match eval_bool(&bound, &row, None)? {
-            Some(false) => Err(check_violated(t, &check)),
-            _ => Ok(()),
+        let one = Checks::new(vec![bound]);
+        scan_rows(w, t, |w, _, row| match one.violated(w, env, &row)? {
+            Some(_) => Err(check_violated(t, &check)),
+            None => Ok(()),
         })?;
         t.checks.push(check);
         t.checks.sort_by(|a, b| a.name.cmp(&b.name)); // PostgreSQL sprawdza warunki alfabetycznie
@@ -525,7 +526,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 let mut new = t.clone();
                 (new.primary_key, new.pk_name) = new_primary_key(w, &t.name, &mut new.columns, pk)?;
                 catalog::register_index(w, &new.pk_name, &t.name)?;
-                rebuild(w, env, t, new, |row| Ok(row.to_vec()))?;
+                rebuild(w, env, t, new, |_, row| Ok(row.to_vec()))?;
             }
             return add_constraints(w, env, t, element);
         }
@@ -552,7 +553,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             release_referrers(w, &mut new, *cascade, &format!("constraint {}", name.text))?;
             if new.primary_key != t.primary_key {
                 catalog::unregister_index(w, &name.text)?;
-                rebuild(w, env, t, new, |row| Ok(row.to_vec()))?;
+                rebuild(w, env, t, new, |_, row| Ok(row.to_vec()))?;
             } else {
                 if let Some(ix) = t.indexes.iter().find(|ix| ix.name == name.text) {
                     destroy_index(w, ix)?;
@@ -675,7 +676,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
 
 /// Przepisuje wiersze tabeli `t` do nowych drzew według opisu `new`, pilnując NOT NULL, CHECK
 /// i unikalności. `map` zamienia stary wiersz na nowy. Stare drzewa znikają, `t` = `new`.
-fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: impl FnMut(&[Value]) -> Result<Vec<Value>>) -> Result<()> {
+fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: impl FnMut(&mut WriteView, &[Value]) -> Result<Vec<Value>>) -> Result<()> {
     new.layout();
     new.bind_indexes(Some(&CatalogCollations::new(w)))?; // kolumny mogły zmienić numery, typy albo sortowania
     // po zmianie typu wyrażenie mogło zacząć zależeć od strefy sesji (`ts::date`, gdy `ts` staje się `timestamptz`)
@@ -692,14 +693,12 @@ fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: 
     let keep_numbers = t.primary_key.is_empty() && new.primary_key.is_empty();
     let mut number = 0u64;
     scan_rows(w, t, |w, key, row| {
-        let row = map(&row)?;
+        let row = map(w, &row)?;
         if let Some(c) = (0..row.len()).find(|&c| new.columns[c].not_null && row[c].is_null()) {
             return Err(contains_nulls(&new, c));
         }
-        for (e, c) in checks.iter().zip(&new.checks) {
-            if eval_bool(e, &row, None)? == Some(false) {
-                return Err(check_violated(&new, c));
-            }
+        if let Some(i) = checks.violated(w, env, &row)? {
+            return Err(check_violated(&new, &new.checks[i]));
         }
         number += 1;
         let key = match new.primary_key.is_empty() {
@@ -710,7 +709,7 @@ fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: 
         if !BTree::new(&mut *w, new.tree()).insert_new(&key, &encode_row(&new, &row))? {
             return Err(duplicated(&new, &new.pk_name, &new.primary_key, &row));
         }
-        new.indexes.iter().try_for_each(|ix| add_index_entry(w, &new, ix, &key, &row))
+        new.indexes.iter().try_for_each(|ix| add_index_entry(w, env, &new, ix, &key, &row))
     })?;
     new.indexes.iter().try_for_each(|ix| check_duplicates(w, &new, ix))?;
     for ix in &t.indexes {
@@ -725,6 +724,7 @@ fn add_column(w: &mut WriteView, env: Env, t: &mut Table, col: &ColumnSpec, prim
     if t.columns.len() >= MAX_COLUMNS {
         return Err(sql_err("54011", format!("tables can have at most {MAX_COLUMNS} columns")));
     }
+    let table = t.name.clone();
     let mut new = t.clone();
     new.columns.push(new_column(w, env, &t.name, col)?);
     let c = t.columns.len();
@@ -740,12 +740,32 @@ fn add_column(w: &mut WriteView, env: Env, t: &mut Table, col: &ColumnSpec, prim
         *t = new;
         return Ok(());
     }
-    rebuild(w, env, t, new, |row| {
+    // Funkcja z DEFAULT może zmieniać dane, więc jej wyniki liczymy przed przepisywaniem tabeli, po jednym na wiersz.
+    let mut ready = if routine::is_used(&default) { Some(computed_defaults(w, env, t, &default)?.into_iter()) } else { None };
+    rebuild(w, env, t, new, |_, row| {
         let mut row = row.to_vec();
-        row.push(eval(&default, &[], None)?.into_owned());
+        row.push(match &mut ready {
+            Some(values) => values.next().ok_or_else(|| {
+                sql_err("55006", format!("cannot ALTER TABLE \"{table}\" because the function in DEFAULT adds rows to it"))
+            })?,
+            None => eval(&default, &[], None)?.into_owned(),
+        });
         Ok(row)
     })?;
     used.iter().try_for_each(|s| catalog::save_sequence(w, s))
+}
+
+/// Wartość domyślna dla każdego wiersza tabeli.
+fn computed_defaults(w: &mut WriteView, env: Env, t: &Table, default: &Bound) -> Result<Vec<Value>> {
+    let mut rows = 0usize;
+    scan_rows(w, t, |_, _, _| {
+        rows += 1;
+        Ok(())
+    })?;
+    let in_use = InUse::table(&t.name, env.in_use);
+    let env = Env { in_use: Some(&in_use), ..env };
+    let cx = env.cx(Source::Borrowed(w));
+    (0..rows).map(|_| Ok(eval(default, &[], Some(&cx))?.into_owned())).collect()
 }
 
 /// Razem z kolumną znikają jej indeksy, ograniczenia i własna sekwencja (jak w PostgreSQL).
@@ -799,7 +819,7 @@ fn drop_column(w: &mut WriteView, env: Env, t: &mut Table, c: usize, cascade: bo
         list.iter_mut().filter(|x| **x > c).for_each(|x| *x -= 1);
     }
     release_referrers(w, &mut new, cascade, &format!("column {} of table {}", gone.name, t.name))?;
-    rebuild(w, env, t, new, |row| {
+    rebuild(w, env, t, new, |_, row| {
         let mut row = row.to_vec();
         row.remove(c);
         Ok(row)
@@ -860,7 +880,7 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
     }
     let this = Expr::Column { table: None, name: Name { text: old.name.clone(), pos: 0 } };
     let value = {
-        let lookup = CatalogCollations::new(w);
+        let lookup = Session::new(w, &env.shared.objects, true, false);
         let b = Binder { tables: &[ScopeTable { visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, Some(&lookup)) };
         b.assign(using.unwrap_or(&this), &old.name, ty).map_err(|e| match e {
             Error::Sql(s) if s.code == "42804" && using.is_none() => {
@@ -884,9 +904,13 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
             catalog::alter_sequence(w, &env.shared.objects, &s, SequenceOptions { max: limit(ty), ..s.options }, None)?;
         }
     }
-    rebuild(w, env, t, new, |row| {
+    let calls = routine::is_used(&value);
+    rebuild(w, env, t, new, |w, row| {
         let mut new = row.to_vec();
-        new[c] = eval(&value, row, None)?.into_owned();
+        new[c] = match calls {
+            true => eval(&value, row, Some(&env.cx_read_only(Source::Borrowed(w))))?.into_owned(),
+            false => eval(&value, row, None)?.into_owned(),
+        };
         Ok(new)
     })
 }
@@ -962,9 +986,9 @@ fn duplicated(t: &Table, index: &str, columns: &[usize], row: &[Value]) -> Error
 }
 
 /// Buduje indeks z istniejących wierszy i dopisuje go do opisu tabeli (bez zapisu opisu).
-fn build_index(w: &mut WriteView, t: &mut Table, mut ix: Index) -> Result<()> {
+fn build_index(w: &mut WriteView, env: Env, t: &mut Table, mut ix: Index) -> Result<()> {
     catalog::register_index(w, &ix.name, &t.name)?;
-    fill_index(w, t, &mut ix)?;
+    fill_index(w, env, t, &mut ix)?;
     t.indexes.push(ix);
     Ok(())
 }
@@ -998,12 +1022,7 @@ pub fn reindex(w: &mut WriteView, env: Env, what: &Reindex) -> Result<()> {
             if matches!(what, Reindex::Index(n) if n.text != t.indexes[i].name) {
                 continue;
             }
-            let mut ix = t.indexes[i].clone();
-            // najpierw usuwamy stare drzewo: nowe zajmie jego strony
-            catalog::destroy_index_storage(&mut *w, &ix)?;
-            ix.compact = ix.is_btree();
-            fill_index(w, &t, &mut ix)?;
-            t.indexes[i] = ix;
+            rebuild_index(w, env, &mut t, i)?;
             changed = true;
         }
         if changed {
@@ -1013,17 +1032,28 @@ pub fn reindex(w: &mut WriteView, env: Env, what: &Reindex) -> Result<()> {
     Ok(())
 }
 
+/// Buduje indeks numer `i` od nowa (bez zapisu opisu tabeli).
+pub(super) fn rebuild_index(w: &mut WriteView, env: Env, t: &mut Table, i: usize) -> Result<()> {
+    let mut ix = t.indexes[i].clone();
+    // najpierw usuwamy stare drzewo: nowe zajmie jego strony
+    catalog::destroy_index_storage(&mut *w, &ix)?;
+    ix.compact = ix.is_btree();
+    fill_index(w, env, t, &mut ix)?;
+    t.indexes[i] = ix;
+    Ok(())
+}
+
 /// Nowe drzewo indeksu z istniejących wierszy tabeli.
-fn fill_index(w: &mut WriteView, t: &Table, ix: &mut Index) -> Result<()> {
+fn fill_index(w: &mut WriteView, env: Env, t: &Table, ix: &mut Index) -> Result<()> {
     ix.root = catalog::create_index_storage(w, ix)?;
     let ix = &*ix;
     if ix.hnsw.is_some() {
         // graf powstaje przez kolejne wstawienia (jak przy INSERT)
-        return scan_rows(w, t, |w, key, row| add_index_entry(w, t, ix, key, &row));
+        return scan_rows(w, t, |w, key, row| add_index_entry(w, env, t, ix, key, &row));
     }
     let mut entries = Vec::new();
-    scan_rows(w, t, |_, key, row| {
-        let list = checked_entries(t, ix, &row, key)?;
+    scan_rows(w, t, |w, key, row| {
+        let list = checked_entries(w, env, t, ix, &row, key)?;
         // przy duplikacie komunikat potrzebuje wiersza; trzymamy go tylko dla indeksu UNIQUE
         if ix.unique && !list.is_empty() {
             entries.extend(list.into_iter().map(|e| (e, row.clone())));
@@ -1037,7 +1067,7 @@ fn fill_index(w: &mut WriteView, t: &Table, ix: &mut Index) -> Result<()> {
     for ((k, v), row) in &entries {
         if !tree.insert_new(k, v)? {
             let mut e = sql_err("23505", format!("could not create unique index \"{}\"", ix.name));
-            set_detail(&mut e, format!("{} is duplicated.", index_key_text(t, ix, row)));
+            set_detail(&mut e, format!("{} is duplicated.", index_key_text(w, env, t, ix, row)));
             return Err(e);
         }
     }
@@ -1056,7 +1086,7 @@ fn check_duplicates(w: &mut WriteView, t: &Table, ix: &Index) -> Result<()> {
     })
 }
 
-fn destroy_index(w: &mut WriteView, ix: &Index) -> Result<()> {
+pub(super) fn destroy_index(w: &mut WriteView, ix: &Index) -> Result<()> {
     catalog::destroy_index_storage(&mut *w, ix)?;
     catalog::unregister_index(w, &ix.name)
 }
@@ -1254,7 +1284,7 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
     with.indexes.push(ix.clone());
     with.bind_indexes(Some(&CatalogCollations::new(w)))?;
     ix = with.indexes.pop().expect("just pushed");
-    build_index(w, &mut t, ix)?;
+    build_index(w, env, &mut t, ix)?;
     catalog::save_table(w, &t)
 }
 
@@ -1357,7 +1387,7 @@ pub fn alter_sequence(w: &mut WriteView, env: Env, n: &Name, if_exists: bool, in
 
 /// `VACUUM`: pakuje pofragmentowane strony B+drzew i grafów HNSW, a przy `truncate = true`
 /// przenosi żywe strony z końca pliku w wolne miejsca poniżej nowej granicy i skraca plik.
-pub fn vacuum(w: &mut WriteView, what: &Vacuum) -> Result<()> {
+pub fn vacuum(w: &mut WriteView, env: Env, what: &Vacuum) -> Result<()> {
     let whole_db = what.tables.is_empty();
     let mut tables = Vec::new();
     if whole_db {
@@ -1395,7 +1425,7 @@ pub fn vacuum(w: &mut WriteView, what: &Vacuum) -> Result<()> {
                 if hnsw::has_waste(&mut *w, &t.indexes[i])? {
                     let mut ix = t.indexes[i].clone();
                     catalog::destroy_index_storage(&mut *w, &ix)?;
-                    fill_index(w, &t, &mut ix)?;
+                    fill_index(w, env, &t, &mut ix)?;
                     t.indexes[i] = ix;
                     t_changed = true;
                     any_changed = true;

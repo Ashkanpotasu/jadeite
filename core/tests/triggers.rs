@@ -769,3 +769,36 @@ fn after_and_statement_persistence_and_metadata() {
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(&path);
 }
+
+/// Wyzwalacz `BEFORE` albo funkcja, która zmienia ten sam wiersz co instrukcja: 27000 jak w PostgreSQL, a nie zgubiona zmiana.
+#[test]
+fn row_changed_by_its_own_statement() {
+    let db = Db::memory().unwrap();
+    for s in [
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+        "CREATE INDEX i ON t (a)",
+        "INSERT INTO t VALUES (1, 1), (2, 2)",
+        "CREATE FUNCTION self() RETURNS trigger LANGUAGE plpgsql AS \
+         'BEGIN IF TG_OP = ''DELETE'' THEN UPDATE t SET a = 500 WHERE id = OLD.id; RETURN OLD; END IF; \
+         IF NEW.a < 100 THEN UPDATE t SET a = 500 WHERE id = OLD.id; END IF; RETURN NEW; END'",
+        "CREATE FUNCTION bump(n int) RETURNS integer LANGUAGE sql AS 'UPDATE t SET a = a + 1 WHERE id = n RETURNING a'",
+    ] {
+        db.execute(s, &[]).unwrap();
+    }
+    for sql in ["UPDATE t SET a = bump(id)", "DELETE FROM t WHERE bump(id) > 0"] {
+        assert_eq!(fail(&db, sql).code, "27000", "{sql}");
+    }
+    db.execute("CREATE TRIGGER x BEFORE UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION self()", &[]).unwrap();
+    for sql in [
+        "UPDATE t SET a = 5 WHERE id = 1",
+        "DELETE FROM t WHERE id = 1",
+        "INSERT INTO t VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET a = 3",
+        "MERGE INTO t USING (VALUES (1)) s(id) ON t.id = s.id WHEN MATCHED THEN DELETE",
+        "MERGE INTO t USING (VALUES (1)) s(id) ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 4",
+    ] {
+        assert_eq!(fail(&db, sql).code, "27000", "{sql}");
+    }
+    let all: Vec<_> = db.query("SELECT a FROM t ORDER BY id", &[]).unwrap().map(|r| r.unwrap()[0].clone()).collect();
+    assert_eq!(all, [jadeite::Value::Integer(1), jadeite::Value::Integer(2)]);
+    db.check_integrity().unwrap();
+}
