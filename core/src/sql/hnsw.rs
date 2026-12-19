@@ -535,6 +535,13 @@ const REF_LEN: usize = 6;
 /// Rekord: nagłówek przed liczbami sąsiadów.
 const RECORD_HEADER: usize = 8;
 const IN_OVERFLOW: u8 = 1;
+/// Gdy para z nowym węzłem nie wskazuje zbędnego sąsiada, z pozostałymi porównywanych jest tylu najdalszych ([`Graph::connect`]).
+/// Najdalszy to często jedyny most do odległej grupy; bez tego sprawdzenia wypadałby zawsze on. Więcej niż 2 nic nie poprawiało.
+const CHECKED_FURTHEST: usize = 2;
+/// Ile razy z rzędu krawędź może przejść na bliższego sąsiada ([`Graph::link`]).
+const MAX_HANDOVERS: usize = 8;
+/// Po tylu przekazaniach węzeł oddaje miejsce sąsiada, do którego prowadzi inna droga: dłuższe łańcuchy są wolne, a niczego nie poprawiają.
+const QUICK_HANDOVERS: usize = 2;
 
 /// Odwołanie do węzła: strona << 8 | slot.
 type Ref = u64;
@@ -858,7 +865,7 @@ impl<P: PageRead> Graph<P> {
             let mut good = true;
             for x in &r {
                 let x: &Cand = x;
-                if self.dist(&pc, x.r)?.is_some_and(|d| d < c.d) {
+                if self.dist(&pc, x.r)?.is_some_and(|d| d <= c.d) {
                     good = false;
                     break;
                 }
@@ -874,8 +881,8 @@ impl<P: PageRead> Graph<P> {
         Ok(r)
     }
 
-    /// Węzeł z najwyższą warstwą (nowy punkt wejścia po usunięciu starego).
-    fn top(&mut self) -> Result<Option<(Ref, usize)>> {
+    /// Węzeł z najwyższą warstwą poza `except` (nowy punkt wejścia przy usuwaniu starego).
+    fn top(&mut self, except: Ref) -> Result<Option<(Ref, usize)>> {
         let mut best: Option<(Ref, usize)> = None;
         let mut page = self.meta.first;
         let mut seen = 0u64;
@@ -889,6 +896,7 @@ impl<P: PageRead> Graph<P> {
             let n = usize::from(get_u16(buf, OFF_SLOT_COUNT));
             for slot in 0..n.min(MAX_SLOTS) {
                 if let Some(rec) = record(buf, page, slot, &spec)?
+                    && make_ref(page, slot) != except
                     && best.is_none_or(|b| rec.level > b.1)
                 {
                     best = Some((make_ref(page, slot), rec.level));
@@ -1102,22 +1110,25 @@ impl<P: PageWrite> Graph<P> {
         Ok(())
     }
 
-    /// Dodaje `new` do sąsiadów węzła `e` na warstwie; przy pełnej liście wybiera heurystyką.
-    fn connect(&mut self, e: Ref, layer: usize, new: Cand) -> Result<()> {
+    /// Dodaje `new` do sąsiadów węzła `e` na warstwie. Przy pełnej liście wypada najdalszy zbędny sąsiad, czyli taki, który leży
+    /// bliżej innego sąsiada niż `e` (jak w pgvector), także sam `new`; gdy zbędnego nie ma – najdalszy. Wynik: kto wypadł
+    /// (z odległością od sąsiada, który ma przejąć krawędź) i ten sąsiad.
+    ///
+    /// Sprawdzane są tylko pary z `new`: dotychczasowi sąsiedzi byli już porównani między sobą, a liczenie każdej pary od nowa
+    /// (rzędu lm² odległości zamiast lm) spowalniało budowę indeksu 4 razy.
+    fn connect(&mut self, e: Ref, layer: usize, new: Cand) -> Result<Option<(Cand, Ref)>> {
         let lm = self.spec.capacity(layer);
         let mut list = self.neighbors(e, layer)?;
-        if list.contains(&new.r) || self.rec(e)?.is_none_or(|rec| rec.level < layer) {
-            return Ok(());
+        if e == new.r || list.contains(&new.r) || self.rec(e)?.is_none_or(|rec| rec.level < layer) {
+            return Ok(None);
         }
         if list.len() < lm {
             list.push(new.r);
-            return self.set_neighbors(e, layer, &list);
+            self.set_neighbors(e, layer, &list)?;
+            return Ok(None);
         }
-        // Jak pgvector: dotychczasowi sąsiedzi przeszli już heurystykę, więc zostają bez sprawdzania; sprawdzany
-        // jest tylko nowy węzeł – względem sąsiadów bliższych `e` niż on. Przechodzi, to wypiera najdalszego
-        // (pełna heurystyka liczyłaby odległości każdej pary, czyli rzędu lm² zamiast lm).
-        let Some(pe) = self.point_of(e)? else { return Ok(()) };
-        let mut cands = Vec::with_capacity(list.len());
+        let Some(pe) = self.point_of(e)? else { return Ok(None) };
+        let mut cands = Vec::with_capacity(list.len() + 1);
         for x in list {
             if x != e
                 && let Some(d) = self.dist(&pe, x)?
@@ -1125,22 +1136,225 @@ impl<P: PageWrite> Graph<P> {
                 cands.push(Cand { d, r: x });
             }
         }
+        cands.push(new);
         cands.sort();
         cands.dedup_by_key(|c| c.r);
-        let at = cands.partition_point(|c| *c < new);
-        if at >= lm {
-            return Ok(()); // nowy dalej niż wszyscy sąsiedzi pełnej listy
-        }
-        let Some(pn) = self.point_of(new.r)? else { return Ok(()) };
-        for c in &cands[..at] {
-            if self.dist(&pn, c.r)?.is_some_and(|d| d < new.d) {
-                return Ok(());
+        let mut out = None;
+        if cands.len() > lm {
+            // zbędny przez parę z nowym: dalszy sąsiad leżący bliżej nowego niż `e` albo sam nowy, gdy leży bliżej któregoś z bliższych
+            let Some(pn) = self.point_of(new.r)? else { return Ok(None) };
+            let mut via = None;
+            for i in (0..cands.len()).rev() {
+                let c = cands[i];
+                if c.r == new.r {
+                    continue;
+                }
+                let Some(d) = self.dist(&pn, c.r)? else { continue };
+                if c > new && d <= c.d {
+                    out = Some((Cand { d, r: cands.remove(i).r }, new.r));
+                    break;
+                }
+                if c < new && d <= new.d {
+                    via = Some(Cand { d, r: c.r });
+                    break;
+                }
+            }
+            if let Some(near) = via {
+                cands.retain(|c| c.r != new.r);
+                out = Some((Cand { d: near.d, r: new.r }, near.r));
+            }
+            if out.is_none() {
+                for i in (1..cands.len()).rev().take(CHECKED_FURTHEST) {
+                    if let Some(near) = self.nearer(&cands[..i], cands[i])? {
+                        out = Some((Cand { d: near.d, r: cands.remove(i).r }, near.r));
+                        break;
+                    }
+                }
+            }
+            if out.is_none()
+                && let Some(gone) = cands.pop()
+            {
+                let near = self.nearest(cands.iter().map(|c| c.r), gone.r)?;
+                out = near.map(|n| (Cand { d: n.d, r: gone.r }, n.r));
             }
         }
-        cands.insert(at, new);
-        cands.truncate(lm);
         let refs: Vec<Ref> = cands.iter().map(|c| c.r).collect();
-        self.set_neighbors(e, layer, &refs)
+        self.set_neighbors(e, layer, &refs)?;
+        Ok(out)
+    }
+
+    /// Pierwszy z `others`, który leży bliżej `c` niż węzeł, od którego liczona jest `c.d` (albo tak samo blisko).
+    fn nearer(&mut self, others: &[Cand], c: Cand) -> Result<Option<Cand>> {
+        let Some(pc) = self.point_of(c.r)? else { return Ok(None) };
+        for x in others {
+            if let Some(d) = self.dist(&pc, x.r)?
+                && d <= c.d
+            {
+                return Ok(Some(Cand { d, r: x.r }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Dodaje krawędź `e` → `new` i pilnuje, żeby węzeł, który przy tym wypadł z listy, nie stał się nieosiągalny: gdy żaden
+    /// z pozostałych sąsiadów do niego nie prowadzi, krawędź przejmuje sąsiad leżący bliżej niego, i tak dalej. Bez tego
+    /// ginęło jedyne połączenie z małą grupą daleką od reszty (pgvector też na to cierpi, choć rzadziej).
+    /// `keep` = pilnować też samego `new`, gdy od razu wypadł. Wynik: czy `e` wskazuje teraz na `new`.
+    fn link(&mut self, mut e: Ref, layer: usize, mut new: Cand, keep: bool) -> Result<bool> {
+        let mut linked = true;
+        for step in 0..MAX_HANDOVERS {
+            let Some((gone, via)) = self.connect(e, layer, new)? else { break };
+            if step == 0 && gone.r == new.r {
+                linked = false;
+                if !keep {
+                    break;
+                }
+            }
+            let around = self.neighbors(e, layer)?;
+            if self.leads_in_two(e, &around, layer, gone.r)? {
+                break;
+            }
+            // sąsiedzi są od niego równie daleko co `e` (np. duplikaty), więc dalsze przekazywanie krążyłoby w kółko
+            if (step >= QUICK_HANDOVERS || gone.r == new.r && gone.d >= new.d) && self.swap_spare(e, layer, gone.r)? {
+                break;
+            }
+            (e, new) = (via, gone);
+            if step + 1 == MAX_HANDOVERS {
+                self.hang(e, layer, new)?;
+            }
+        }
+        Ok(linked)
+    }
+
+    /// Zapewnia drogę z `e` do `x`, gdy przekazywanie krawędzi nie znalazło dla niej miejsca (zwykle przy małym `m`): idzie wszerz
+    /// od `e` do pierwszego węzła, który ma wolne miejsce albo zbędnego sąsiada. Dojście do samego `x` znaczy, że droga już jest.
+    fn hang(&mut self, e: Ref, layer: usize, x: Cand) -> Result<()> {
+        let mut seen: Visited = [e].into_iter().collect();
+        let mut queue = std::collections::VecDeque::from([e]);
+        while let Some(y) = queue.pop_front() {
+            let mut list = self.neighbors(y, layer)?;
+            if list.contains(&x.r) {
+                return Ok(());
+            }
+            // pusta lista = węzeł właśnie usuwany albo już usunięty
+            if list.is_empty() {
+                continue;
+            }
+            if list.len() < self.spec.capacity(layer) {
+                list.push(x.r);
+                return self.set_neighbors(y, layer, &list);
+            }
+            if self.swap_spare(y, layer, x.r)? {
+                return Ok(());
+            }
+            queue.extend(list.into_iter().filter(|z| seen.insert(*z)));
+        }
+        Ok(())
+    }
+
+    /// Wstawia `new` do pełnej listy `e` w miejsce sąsiada, do którego prowadzi też inny sąsiad. `false` = nie ma takiego.
+    fn swap_spare(&mut self, e: Ref, layer: usize, new: Ref) -> Result<bool> {
+        let mut list = self.neighbors(e, layer)?;
+        let mut led = self.neighbors(new, layer)?;
+        for &x in &list {
+            led.extend(self.neighbors(x, layer)?.iter().filter(|y| **y != x));
+        }
+        if let Some(i) = (0..list.len()).rev().find(|&i| led.contains(&list[i])) {
+            list[i] = new;
+            self.set_neighbors(e, layer, &list)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Czy `x` wskazuje na `to`?
+    fn points_to(&mut self, x: Ref, layer: usize, to: Ref) -> Result<bool> {
+        self.points_to_any(x, layer, &[to])
+    }
+
+    /// Czy `x` wskazuje na któryś z węzłów `to`? Porównuje wprost na stronie, bo przy budowie indeksu to najczęstsze pytanie.
+    fn points_to_any(&mut self, x: Ref, layer: usize, to: &[Ref]) -> Result<bool> {
+        let spec = self.spec;
+        let (id, slot) = (x >> 8, (x & 0xFF) as usize);
+        let buf = self.page(id)?;
+        let Some(rec) = record(buf, id, slot, &spec)?.filter(|rec| layer <= rec.level) else { return Ok(false) };
+        let n = usize::from(buf[rec.off + RECORD_HEADER + layer]);
+        let start = rec.layer_start(&spec, layer);
+        Ok((0..n).any(|i| to.contains(&get_ref(buf, start + i * REF_LEN))))
+    }
+
+    /// Czy któryś z węzłów `from` wskazuje na `to`?
+    fn leads(&mut self, from: &[Ref], layer: usize, to: Ref) -> Result<bool> {
+        for x in from {
+            if *x != to && self.points_to(*x, layer, to)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Najbliższy węzłowi `x` spośród `from`.
+    fn nearest(&mut self, from: impl Iterator<Item = Ref>, x: Ref) -> Result<Option<Cand>> {
+        let Some(px) = self.point_of(x)? else { return Ok(None) };
+        let mut near: Option<Cand> = None;
+        for y in from {
+            if y != x
+                && let Some(d) = self.dist(&px, y)?
+                && near.is_none_or(|n| d < n.d)
+            {
+                near = Some(Cand { d, r: y });
+            }
+        }
+        Ok(near)
+    }
+
+    /// Pilnuje, żeby z `y` dało się dojść do `x`: wprost, przez jeden lub dwa węzły albo nową krawędzią.
+    fn ensure(&mut self, y: Ref, layer: usize, x: Cand) -> Result<()> {
+        let list = self.neighbors(y, layer)?;
+        if !list.contains(&x.r) && !self.leads_in_two(y, &list, layer, x.r)? {
+            self.link(y, layer, x, true)?;
+        }
+        Ok(())
+    }
+
+    /// Czy z sąsiadów `from` węzła `e` dojdzie się do `to` wprost albo przez jeszcze jeden węzeł? Szuka go wśród sąsiadów `to`,
+    /// bo połączenia są zwykle wzajemne. Droga nie może prowadzić przez `e`: właśnie jego krawędź do `to` znika.
+    fn leads_in_two(&mut self, e: Ref, from: &[Ref], layer: usize, to: Ref) -> Result<bool> {
+        if self.leads(from, layer, to)? {
+            return Ok(true);
+        }
+        // najpierw ostatni krok (zwykle mało węzłów), potem czy któryś sąsiad prowadzi do jednego z nich: pytanie każdego
+        // o każdego to rząd lm² odczytów list zamiast 2·lm
+        let mut last = Vec::new();
+        for w in self.neighbors(to, layer)? {
+            if w != e && w != to && self.points_to(w, layer, to)? {
+                last.push(w);
+            }
+        }
+        if last.is_empty() {
+            return Ok(false);
+        }
+        for x in from.iter().filter(|x| **x != to) {
+            if last.contains(x) || self.points_to_any(*x, layer, &last)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Nowy węzeł `r`, którego nikt nie przyjął (pełne listy równie bliskich sąsiadów, np. same duplikaty): najbliższy `near`
+    /// oddaje mu miejsce ostatniego sąsiada, a `r` przejmuje krawędź do niego, więc wszystko, co było osiągalne, takie zostaje.
+    fn squeeze_in(&mut self, r: Ref, near: Ref, layer: usize) -> Result<()> {
+        let mut theirs = self.neighbors(near, layer)?;
+        let Some(moved) = theirs.pop() else { return Ok(()) };
+        let mut own = self.neighbors(r, layer)?;
+        if !own.contains(&moved) {
+            own.truncate(self.spec.capacity(layer) - 1);
+            own.push(moved);
+            self.set_neighbors(r, layer, &own)?;
+        }
+        theirs.push(r);
+        self.set_neighbors(near, layer, &theirs)
     }
 
     fn insert(&mut self, key: &[u8], stored: &[u8]) -> Result<()> {
@@ -1173,8 +1387,12 @@ impl<P: PageWrite> Graph<P> {
             let chosen = self.select(w.clone(), spec.capacity(layer))?;
             let refs: Vec<Ref> = chosen.iter().map(|c| c.r).collect();
             self.set_neighbors(r, layer, &refs)?;
+            let mut linked = chosen.is_empty();
             for c in &chosen {
-                self.connect(c.r, layer, Cand { d: c.d, r })?;
+                linked |= self.link(c.r, layer, Cand { d: c.d, r }, false)?;
+            }
+            if !linked {
+                self.squeeze_in(r, chosen[0].r, layer)?;
             }
             eps = w;
         }
@@ -1191,18 +1409,54 @@ impl<P: PageWrite> Graph<P> {
         let map = self.meta.map;
         BTree::new(&mut self.p, Root::Fixed(map)).delete(key)?;
         let level = self.level(r)?.ok_or_else(|| corrupt("node is missing"))?;
-        for layer in 0..=level {
+        let point = self.point_of(r)?.ok_or_else(|| corrupt("node is missing"))?;
+        if self.meta.entry == r {
+            // przed naprawą, bo to od nowego punktu wejścia wszystko ma być osiągalne
+            (self.meta.entry, self.meta.entry_level) = self.top(r)?.unwrap_or((0, 0));
+        }
+        // wyżej niż punkt wejścia był tylko usuwany węzeł
+        let layers = if self.meta.entry == 0 { 0 } else { level.min(self.meta.entry_level) + 1 };
+        for layer in 0..layers {
             let lm = self.spec.capacity(layer);
             let mut around = self.neighbors(r, layer)?;
             around.sort_unstable();
             around.dedup();
             around.retain(|x| *x != r);
+            // także węzły, które wskazują na usuwany bez wzajemności: to mogła być jedyna droga do jego sąsiadów
+            let eps = self.descend(&point, layer)?;
+            let mut visited: Visited = eps.iter().map(|c| c.r).collect();
+            self.search_layer(&point, &eps, self.spec.ef_construction.into(), layer, &mut visited, None)?;
+            // szukanie nie przeszło przez usuwany węzeł, więc nie wiadomo, kto do niego prowadził: jego sąsiadów łączy z resztą punkt wejścia
+            if (!visited.contains(&r) || eps.iter().any(|c| c.r == r)) && !around.contains(&self.meta.entry) {
+                around.push(self.meta.entry);
+            }
+            // najpierw wszyscy zapominają o usuwanym, żeby żadna sprawdzana niżej droga nie prowadziła przez niego
+            let heir = self.nearest(around.iter().copied(), r)?.map(|c| c.r);
+            self.set_neighbors(r, layer, &[])?;
+            for x in visited {
+                if x != r && self.points_to(x, layer, r)? && !around.contains(&x) {
+                    // miejsce po usuwanym zajmuje jego najbliższy sąsiad; wybór sąsiadów od nowa byłby tu za drogi, bo na jeden
+                    // węzeł potrafią wskazywać setki innych
+                    let mut list = self.neighbors(x, layer)?;
+                    list.retain(|y| *y != r);
+                    if let Some(heir) = heir.filter(|h| !list.contains(h)) {
+                        list.push(heir);
+                    }
+                    self.set_neighbors(x, layer, &list)?;
+                }
+            }
+            let mut broken = Vec::with_capacity(around.len());
             for &y in &around {
                 let mut list = self.neighbors(y, layer)?;
-                if !list.contains(&r) || self.rec(y)?.is_none_or(|rec| rec.level < layer) {
-                    continue;
+                if list.contains(&r) {
+                    list.retain(|x| *x != r);
+                    self.set_neighbors(y, layer, &list)?;
+                    broken.push(y);
                 }
-                list.retain(|x| *x != r);
+            }
+            for y in broken {
+                let mut list = self.neighbors(y, layer)?;
+                let before = list.clone();
                 for &x in &around {
                     if x != y && !list.contains(&x) {
                         list.push(x);
@@ -1222,13 +1476,26 @@ impl<P: PageWrite> Graph<P> {
                     list = self.select(cands, lm)?.iter().map(|c| c.r).collect();
                 }
                 self.set_neighbors(y, layer, &list)?;
+                for x in before {
+                    if !list.contains(&x)
+                        && !self.leads(&list, layer, x)?
+                        && let Some(near) = self.nearest(list.iter().copied(), x)?
+                    {
+                        self.link(near.r, layer, Cand { d: near.d, r: x }, true)?;
+                    }
+                }
+            }
+            // usunięty węzeł mógł być jedyną drogą między swoimi sąsiadami: każdy kolejny dostaje drogę w obie strony do
+            // najbliższego z poprzednich
+            for i in 1..around.len() {
+                if let Some(near) = self.nearest(around[..i].iter().copied(), around[i])? {
+                    self.ensure(near.r, layer, Cand { d: near.d, r: around[i] })?;
+                    self.ensure(around[i], layer, near)?;
+                }
             }
         }
         self.remove_record(r)?;
         self.meta.count = self.meta.count.checked_sub(1).ok_or_else(|| corrupt("node count"))?;
-        if self.meta.entry == r {
-            (self.meta.entry, self.meta.entry_level) = self.top()?.unwrap_or((0, 0));
-        }
         self.save_meta()
     }
 }
@@ -1688,5 +1955,91 @@ mod tests {
         assert!(decode(Ops::VectorL2, &[1, 2, 3]).is_err());
         assert!(decode(Ops::SparseL2, &[1, 0, 0, 0, 9, 0, 0, 0]).is_err());
         assert!(decode(Ops::BitHamming, &[9, 0, 0, 0, 1]).is_err());
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn unit(&mut self) -> f32 {
+            (self.next() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+        }
+    }
+
+    /// Węzły warstwy 0, do których da się dojść od `from` (krawędzie do usuniętych węzłów nie liczą się).
+    fn reachable<P: PageRead>(g: &mut Graph<P>, from: Ref) -> Visited {
+        let mut seen: Visited = [from].into_iter().collect();
+        let mut stack = vec![from];
+        while let Some(x) = stack.pop() {
+            for y in g.neighbors(x, 0).unwrap() {
+                if g.rec(y).unwrap().is_some() && seen.insert(y) {
+                    stack.push(y);
+                }
+            }
+        }
+        seen
+    }
+
+    /// Mała grupa (prawie) jednakowych wektorów daleko od reszty, wstawiona na początku, na końcu albo wymieszana: cały graf musi
+    /// być osiągalny, a szukanie w jej pobliżu musi ją znaleźć. Tak samo po usunięciu wierszy najbliższych grupie, czyli mostów do niej.
+    /// Przy najmniejszych `m` sprawdzana jest tylko osiągalność po wstawianiu (szukanie i naprawa są wtedy przybliżone).
+    #[test]
+    fn distant_groups_stay_reachable() {
+        let sizes: &[usize] = if cfg!(debug_assertions) { &[3, 40] } else { &[1, 3, 10, 40, 120] };
+        let rows = if cfg!(debug_assertions) { 400 } else { 1200 };
+        for (case, &size) in sizes.iter().flat_map(|s| [s; 6]).enumerate() {
+            let (dim, spread) = (if case % 2 == 0 { 2 } else { 8 }, if case % 4 < 2 { 0.0 } else { 0.001 });
+            let mut rng = Rng(0x9E37_79B9 + case as u64);
+            let mut all: Vec<Vec<f32>> = (0..rows).map(|_| (0..dim).map(|_| rng.unit()).collect()).collect();
+            let group: Vec<Vec<f32>> = (0..size).map(|_| (0..dim).map(|_| 20.0 + rng.unit() * spread).collect()).collect();
+            for (i, v) in group.iter().enumerate() {
+                let at = match case % 3 {
+                    0 => i,
+                    1 => all.len(),
+                    _ => rng.next() as usize % all.len(),
+                };
+                all.insert(at, v.clone());
+            }
+            let db = crate::Db::memory().unwrap();
+            let mut p = db.pager.begin().unwrap();
+            let root = create(&mut p).unwrap();
+            let map = get_u64(p.read(root).unwrap(), OFF_MAP);
+            let meta = Meta { entry: 0, entry_level: 0, first: 0, insert: 0, empty: 0, count: 0, map };
+            let m = [8, 2, 8, 4, 8][case % 5];
+            let mut g = Graph { p, root, spec: Spec { ops: Ops::VectorL2, m, ef_construction: 4 * u16::from(m) }, meta };
+            let key = |i: usize| (i as u32).to_be_bytes();
+            for (i, v) in all.iter().enumerate() {
+                g.insert(&key(i), &v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+            }
+            let mut plain: Vec<usize> = (0..all.len()).filter(|&i| all[i][0] < 2.0).collect();
+            plain.sort_by(|&a, &b| all[b].iter().sum::<f32>().total_cmp(&all[a].iter().sum()));
+            for removed in [0, rows / 4] {
+                for &i in &plain[..removed] {
+                    g.delete(&key(i)).unwrap();
+                }
+                let what = format!("case {case}: m {m}, group of {size}, {removed} removed");
+                // z punktu wejścia i z dowolnego innego węzła, bo szukanie schodzi na warstwę 0 w różnych miejscach
+                let other = g.map_get(&key(plain[rows - 1])).unwrap().unwrap();
+                for from in [g.meta.entry, other] {
+                    assert_eq!(reachable(&mut g, from).len(), all.len() - removed, "{what}");
+                }
+                if m < 8 {
+                    break;
+                }
+                for q in group.iter().take(5) {
+                    let q = Point::Dense(q.clone());
+                    let eps = g.descend(&q, 0).unwrap();
+                    let mut visited: Visited = eps.iter().map(|c| c.r).collect();
+                    let found = g.search_layer(&q, &eps, 40, 0, &mut visited, None).unwrap();
+                    assert_eq!(found.iter().filter(|c| c.d < 1.0).count(), size.min(40), "{what}");
+                }
+            }
+        }
     }
 }

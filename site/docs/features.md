@@ -219,7 +219,7 @@ mostly from the Rust API. For H2 and SQLite through JDBC, see the [comparison](c
 | JDBC (Java 25): `INSERT` in one transaction / `SELECT` by primary key | ~980,000 / ~740,000 /s |
 | Autocommit `INSERT`: in memory / file `normal` / file `full` | ~510,000 / ~59,000 / ~260 /s |
 | Key–value `get`, 1 / 8 threads | ~1,410,000 / ~3,660,000 /s |
-| HNSW search, 100k × `vector(128)`, `ef_search` 40 | ~4,700 queries/s |
+| HNSW search, 100k × `vector(128)`, `ef_search` 40 | ~4,000 queries/s |
 
 With `sync=full`, every commit waits for a real fsync. On macOS that limits a single thread to about 250 commits
 per second, and group commit shares one fsync between threads. Use `sync=normal` or batch work into transactions

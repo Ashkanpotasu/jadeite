@@ -551,3 +551,28 @@ liczb nie można wprost porównywać z wcześniejszymi tabelami:
 | delete po kluczu, 1 transakcja | 282 416/s (12%) | 283 368/s (2%) | 0% | 57 566/s (3%) | 234 321/s (2%) |
 | insert, commit co wiersz | 91 439/s (25%) | 90 984/s (1%) | 0% | 116 317/s (8%) | 24 025/s (5%) |
 | insert, trwały commit co wiersz | 251/s (16%) | 250/s (2%) | 0% | – | 253/s (1%) |
+
+## 20j: HNSW bez nieosiągalnych wierszy (19 grudnia 2026, macOS arm64)
+
+Przed = `834ed2e`. Baza w pamięci, `m = 16`, `ef_construction = 64`, `LIMIT 10`; „skupiska” = 100 grup po ok. 200 wektorów, „losowe” = rozkład jednostajny (najtrudniejszy dla HNSW, rzadki w praktyce).
+Wartości z jednego przebiegu, powtórzenia różniły się o kilka procent.
+
+| Dane | Operacja | Przed | Po |
+|---|---|---|---|
+| skupiska, 20 tys. × 64 | budowa (wiersze/s) | 14 645 | 12 826 |
+| | trafność, `ef_search` 40 / 100 | 0,858 / 0,884 | **0,992 / 0,996** |
+| | DELETE (wiersze/s) | 9 518 | 3 816 |
+| losowe, 20 tys. × 64 | budowa | 8 483 | 5 598 |
+| | trafność, `ef_search` 40 / 100 | 0,675 / 0,858 | 0,700 / 0,876 |
+| | DELETE | 5 447 | 1 825 |
+| losowe, 100 tys. × 128 | budowa | 4 692 | 2 016 |
+| | trafność, `ef_search` 40 / 200 | 0,283 / 0,591 | 0,239 / 0,606 |
+| | zapytania/s, `ef_search` 40 / 200 | 4 595 / 1 246 | 3 961 / 1 058 |
+| | INSERT | 2 720 | 1 219 |
+| | DELETE | 4 638 | 500 |
+
+Grupa 1–200 (prawie) jednakowych wektorów daleko od reszty, 180 układów po 2000 wierszy, `m = 16`: nieosiągalnych węzłów 0 (także po usunięciu 25% wierszy); szukanie z `ef_search` 40 nie trafia
+w grupę w 9 układach, a po usuwaniu w żadnym. Dawna reguła (pomiar na 3000 wierszy): 154 układy ze 180 i 8290 nieosiągalnych węzłów.
+
+Co kosztowało najwięcej: odległości każdej pary sąsiadów przy pełnej liście (ok. 240 na dołączenie; teraz tylko pary z nowym węzłem i dwa najdalsze) i pytanie o drogę przez dwa węzły
+(ok. 1000 odczytów list; teraz ok. 64). Wybór zbędnego sąsiada z samych połączeń, bez odległości, był wolniejszy i gubił więcej grup.

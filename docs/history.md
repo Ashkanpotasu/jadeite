@@ -1012,3 +1012,18 @@ Przy okazji benchmark rozgrzewa Javę 15 rundami zamiast 3 (powód w 20h).
 
 **Pomiary** (`jdbc/benchmark`, 1 mln wierszy, 5 rund, mediany; tabela w `benchmarks.md`, 20i): zakres 20 wierszy + JOIN 62,5 → 77,9 tys./s (+25%; SQLite 76,3 tys., czyli remis), JOIN + GROUP BY 5,51 → 6,06 mln/s (+10%),
 pozostałe operacje w granicach ±2%. Wobec SQLite zapis masowy jest na równi (585 i 597 tys./s), wyraźnie wolniejszy zostaje tylko UPDATE (821 i 967 tys./s, 1,18×).
+
+## 20j: HNSW – małe odległe grupy nie giną z grafu (19 grudnia 2026)
+
+**Problem** (znaleziony w 19m): kilka jednakowych wektorów daleko od reszty bywało po `CREATE INDEX` nie do znalezienia. HNSW to sieć dróg, po której szukanie idzie od sąsiada do sąsiada, a każdy węzeł ma
+ograniczoną liczbę dróg. Przy pełnej liście wyrzucaliśmy zawsze **najdalszego** sąsiada, a to często był jedyny most do odległej grupy. pgvector wyrzuca najdalszego **zbędnego** (takiego, który leży bliżej
+innego sąsiada), więc gubi rzadziej, ale też gubi: w naszym doświadczeniu 46 układów ze 180, u nas było 154.
+
+**Rozwiązanie**: lista jak w pgvector, a dodatkowo droga znika dopiero wtedy, gdy zostaje inna. Jeśli nie ma objazdu przez jeden lub dwa węzły, drogę przejmuje sąsiad leżący bliżej (`link`), a gdy i to
+nie pomaga – pierwszy węzeł z wolnym miejscem (`hang`). Przy usuwaniu to samo: sąsiedzi usuwanego dostają drogi między sobą, węzły wskazujące na niego bez wzajemności – drogę do jego najbliższego sąsiada,
+a nowy punkt wejścia jest wybierany przed naprawą. Format pliku się nie zmienił; stary indeks korzysta z poprawki po `REINDEX`.
+
+**Cena**: budowa i usuwanie są wolniejsze (tabela w `benchmarks.md`, 20j), najbardziej na danych całkiem losowych. Pierwsza wersja budowała 100 tys. × 128 ponad 4 razy wolniej niż dawniej; po profilowaniu zostało 2,3×.
+
+**Testy**: `distant_groups_stay_reachable` (30 układów: wielkość grupy, kolejność, duplikaty, `m` 2/4/8, usunięcie mostów) i `hnsw_finds_a_small_distant_group` (SQL: `CREATE INDEX`, `REINDEX`, `DELETE`); oba padają na
+dawnej regule. Istniejący `hnsw_index_matches_exact_model` wykrył po drodze lukę w naprawie po usuwaniu.

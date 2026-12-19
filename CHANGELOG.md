@@ -52,6 +52,14 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   the right statement).
 - The JDBC protocol version is now 21 (batch execution as a single native call). The driver and the native library ship together; in server
   mode, upgrade the server and the clients together.
+- **HNSW maintenance is slower**, the price of the fix below: building an index takes about 15% longer on clustered vectors and up to 2.3 times as long on
+  uniformly random ones, and deletes are 2.5 to 9 times slower.
+
+### Fixed
+
+- **HNSW:** a small group of identical or nearly identical vectors far from all others could become unreachable after `CREATE INDEX`, `REINDEX` or
+  deletes, so a search near them returned other rows. An edge of the graph is now removed only when another path remains. Recall on clustered data
+  also improved (from 0.86 to 0.99 with the default `hnsw.ef_search` in our test). Run `REINDEX` on existing HNSW indexes to benefit.
 
 ## [0.7.0] – 2026-12-18
 

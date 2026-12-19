@@ -53,8 +53,8 @@ supported); Jadeite never silently does something different.
     - Results are approximate, as in pgvector.
     - The build is single-threaded.
     - Pages of deleted nodes are reused, and return to the file on `VACUUM`, `DROP INDEX`, or `DELETE` without `WHERE`.
-    - Many identical or nearly identical vectors can weaken the graph. A small group of such vectors far from all others can even become
-      unreachable when the index is built over existing rows (`CREATE INDEX`, `REINDEX`), so a search near them returns other rows.
+    - With a very small `m` (2 to 4), a few rows can become unreachable after many deletes; `REINDEX` restores them.
+    - An index built before 0.8.0 can miss a small group of nearly identical vectors far from all others, until you run `REINDEX`.
 
 ## Concurrency
 

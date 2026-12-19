@@ -4494,6 +4494,36 @@ fn hnsw_index_matches_exact_model() {
 }
 
 
+/// Kilka jednakowych wektorów daleko od reszty: indeks musi do nich prowadzić po `CREATE INDEX`, po `REINDEX` i po usunięciu
+/// wierszy leżących najbliżej nich (dawniej krawędź do takiej grupy potrafiła zniknąć z grafu).
+#[test]
+fn hnsw_finds_a_small_distant_group() {
+    let db = TempDb::with(&["CREATE TABLE m (id INT PRIMARY KEY, v VECTOR(3))"]);
+    let mut rng = Rng(0x20_0A11);
+    let mut tx = db.begin().unwrap();
+    for id in 0..3000 {
+        let v: Vec<f32> = if id < 5 { vec![30.0; 3] } else { (0..3).map(|_| rng.below(2001) as f32 / 1000.0 - 1.0).collect() };
+        tx.execute("INSERT INTO m VALUES ($1, $2::vector)", &[id.into(), vector_text(&v).into()]).unwrap();
+    }
+    tx.commit().unwrap();
+    let sql = "SELECT id FROM m ORDER BY v <-> '[29,29,29]' LIMIT 5";
+    for step in [
+        "CREATE INDEX m_v ON m USING hnsw (v vector_l2_ops)",
+        "REINDEX INDEX m_v",
+        "DELETE FROM m WHERE id >= 5 AND v <-> '[30,30,30]' < 51.5",
+    ] {
+        assert!(db.execute(step, &[]).is_ok(), "{step}");
+        let plan: Vec<String> = db.query(&format!("EXPLAIN {sql}"), &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect();
+        assert!(plan.concat().contains("Index Scan using m_v"), "{step}: {plan:?}");
+        let mut got = ids(db.query(sql, &[]).unwrap());
+        got.sort_unstable();
+        assert_eq!(got, [0, 1, 2, 3, 4], "{step}");
+        db.check_integrity().unwrap();
+    }
+    let left = ids(db.query("SELECT id FROM m", &[]).unwrap()).len();
+    assert!((1500..2900).contains(&left), "{left}");
+}
+
 /// Plik zapisany przez wersję z formatem 16 (indeksy HNSW: wszystkie rodzaje wektorów, częściowy, na wyrażeniu,
 /// wektor w łańcuchu przepełnienia, wiersze usunięte i zmienione). Plik tworzy `write_format16_fixture`.
 #[test]

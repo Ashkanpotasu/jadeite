@@ -19,9 +19,9 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (19 grudnia 2026): **20h** zatwierdzone (`37d4c1c`), **20i – krótki zakres z JOIN-em** (Claude Code) gotowe i **niezatwierdzone**, testy zielone, pomiary w `docs/benchmarks.md` (20i).
-Punkt 6: zapis masowy i zakres z JOIN-em na równi z SQLite, UPDATE nadal wolniejszy 1,18×. 0.7.0 jest w Maven Central od 18 grudnia 2026.
-Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Punkty 1–5 z „Plan 0.8.0” są skończone; punkt 6 trwa, potem punkt 7 (HNSW).
+Stan (19 grudnia 2026): **20i** zatwierdzone (`834ed2e`), **20j – HNSW bez nieosiągalnych wierszy** (Claude Code) gotowe i **niezatwierdzone**, testy zielone, pomiary w `docs/benchmarks.md` (20j).
+Z punktu 6 został tylko UPDATE (1,18× wolniejszy od SQLite), punkt 7 skończony. 0.7.0 jest w Maven Central od 18 grudnia 2026.
+Na `main` trwa praca nad 0.8.0 (wersje `0.8.0-SNAPSHOT` w Javie i `0.8.0` w crate-ach), zmiany wpisuj w `CHANGELOG.md` do sekcji 0.8.0. Punkty 1–5 i 7 z „Plan 0.8.0” są skończone; z punktu 6 został UPDATE.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -128,7 +128,7 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
 4. ✅ Braki ważne dla migracji: ✅ **20d** `ALTER INDEX ... RENAME`, `encode`/`decode`, argumenty z nazwą, ✅ **20e** funkcje zwracające wiersze w liście SELECT, ✅ **20f** `DEFERRABLE` (18 grudnia 2026).
 5. ✅ **20g** Próby z kolejnymi prawdziwymi aplikacjami: RealWorld (Spring Boot 2.6, MyBatis, Flyway 8.0), JPetStore (MyBatis, Spring 5.3, Tomcat 9) i ponownie aplikacja właściciela KZ-Stargard (392/392 testów, zero luk) (18 grudnia 2026).
 6. Wydajność wobec SQLite: ✅ **20h** zapis masowy, ✅ **20i** krótki zakres z JOIN-em (oba na równi); zostaje UPDATE (1,18×).
-7. HNSW: mała grupa prawie jednakowych wektorów, daleka od reszty, bywa po `CREATE INDEX`/`REINDEX` nieosiągalna (znalezione w 19m, było też w 0.6.0); sprawdzić, jak robi to pgvector.
+7. ✅ **20j** HNSW: mała grupa prawie jednakowych wektorów, daleka od reszty, nie ginie już z grafu (19 grudnia 2026).
 
 Poza planem: funkcje i wyzwalacze (osobna wersja), dialekt MariaDB, Java 8/11, kilku piszących naraz.
 
@@ -863,18 +863,22 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   szuka dalej od odrzuconych kandydatów, aż do `max_scan_tuples` odwiedzonych albo limitu pamięci `4 MiB × scan_mem_multiplier` (liczony
   w przybliżeniu: węzły × (64 B + wektor)); `strict_order` pomija wyniki bliższe niż ostatnio zwrócony. **Wstawianie** jak w pgvector:
   zejście zachłanne, `search_layer` z `ef_construction`, heurystyka wyboru sąsiadów (kandydat odpada, gdy jest bliżej już wybranego niż
-  nowego węzła; odrzuceni dopełniają listę); przy pełnej liście sąsiada sprawdzany jest tylko nowy węzeł (dotychczasowi już przeszli
-  heurystykę) – pełna heurystyka na każdej liście była 3× wolniejsza przy budowie przy trafności wyższej o ~1 punkt. **Usuwanie**: każdy
-  sąsiad Y wskazujący na X dostaje `lista \ {X} ∪ N(X)` przyciętą heurystyką; pozostałe odwołania do X trafiają w wolny slot (pomijany) albo
-  w nowy węzeł w tym slocie (zwykła krawędź); usunięty punkt wejścia zastępuje węzeł z najwyższą warstwą (`top`, przegląd stron). Strony
+  nowego węzła; odrzuceni dopełniają listę); przy pełnej liście (`connect`, 20j) wypada najdalszy zbędny sąsiad (bliżej innego sąsiada niż
+  właściciela listy), a liczone są tylko pary z nowym węzłem i dwa najdalsze – każda para od nowa spowalniała budowę 4×. **Zasada (20j): krawędź
+  wolno usunąć tylko, gdy zostaje inna droga do tego węzła** (`leads_in_two`); inaczej przejmuje ją bliższy sąsiad (`link`), zbędne miejsce (`swap_spare`)
+  albo pierwszy węzeł z miejscem (`hang`). **Nowe miejsce skracające listę sąsiadów musi przejść przez `link`**; pilnuje tego `distant_groups_stay_reachable`.
+  **Usuwanie**: każdy sąsiad Y wskazujący na X dostaje `lista \ {X} ∪ N(X)` przyciętą heurystyką; węzły wskazujące na X bez wzajemności (znajduje je
+  szukanie w okolicy X) dostają w jego miejsce najbliższego z N(X), a N(X) są na końcu łączone w łańcuch dróg w obie strony (`ensure`); nieznalezione
+  odwołania do X trafiają w wolny slot (pomijany) albo w nowy węzeł w tym slocie (zwykła krawędź); usunięty punkt wejścia zastępuje węzeł
+  z najwyższą warstwą (`top`, przegląd stron), wybrany przed naprawą. Strony
   węzłów wracają do pliku tylko przy `DROP INDEX`, przepisaniu tabeli i `DELETE` bez `WHERE` (`catalog::clear_index_storage`), więc odwołanie
   zawsze trafia w stronę węzłów tego indeksu. `check_database` sprawdza układ stron, punkt wejścia (najwyższa warstwa), liczbę węzłów, mapę ↔
   węzły i zgodność z tabelą. Odległość w grafie: kwadrat L2, ujemny iloczyn (także cosinus po normalizacji), L1, Hamming, Jaccard; jądro
   gęstych wektorów (`dense`) sumuje w 8 sumach częściowych (SIMD) – wartość wyjściową liczy i tak wykonanie zapytania z wiersza. Zbiory
   odwiedzonych węzłów mają własny prosty hasher (`RefHasher`; SipHash był widoczny w profilu). Testy: błędy, każda klasa operatorów
   z `ef_search` ≥ liczbie wierszy (wynik dokładny), trafność, model losowy z osiągalnością całego grafu po każdej zmianie (`relaxed_order`),
-  wyrażenie i częściowy, uszkodzone strony z poprawną sumą kontrolną. Znane: duplikaty i wektory prawie współliniowe (przy iloczynie
-  i cosinusie) psują połączenia (cecha HNSW, pgvector też); przy `m = 2` model losowy znajdował węzeł bez krawędzi wchodzących.
+  wyrażenie i częściowy, uszkodzone strony z poprawną sumą kontrolną. Znane: po usuwaniu przy `m` 2–4 pojedyncze węzły
+  bywają nieosiągalne (poniżej 1% przy `m = 2`), bo szukanie nie znajduje wszystkich, którzy wskazywali na usuwany; osiągalny wiersz szukanie też może pominąć (wynik przybliżony).
 - **PITR (8e)**: numer transakcji rośnie o 1 przy każdym commicie ze zmianą lub punktem (rollback i pusta transakcja go nie zużywają) i jest
   w nagłówku (pole `72`); w pamięci zawsze aktualny, na dysku – z ostatnią ramką nagłówka (odświeżenie przy checkpoincie). Linia (`80`)
   odróżnia historie: `backup_to` (`Encryption::Same`) ją zachowuje (`ensure_lineage` nadaje ją przed kopią), kopia z innym szyfrowaniem

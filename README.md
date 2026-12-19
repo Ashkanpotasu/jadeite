@@ -330,9 +330,9 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 | SQL: `v @@ 'słowo'` przez indeks GIN (~100 trafień na zapytanie) | ~12 500 zapytań/s |
 | SQL: INSERT `vector(128)` (1 transakcja) | ~585 000 |
 | SQL: `ORDER BY v <-> $1 LIMIT 10` bez indeksu, 128 wymiarów | ~2 990 000 wierszy/s |
-| SQL: `CREATE INDEX ... USING hnsw` (100 tys. × `vector(128)`, `m = 16`, `ef_construction = 64`) | ~5 200 wierszy/s (~19 s) |
-| SQL: `ORDER BY v <-> $1 LIMIT 10` przez HNSW, `ef_search` 40 / 200 | ~4 700 / ~1 500 zapytań/s |
-| SQL: INSERT / DELETE `vector(128)` z indeksem HNSW | ~3 400 / ~5 500 |
+| SQL: `CREATE INDEX ... USING hnsw` (100 tys. × `vector(128)`, `m = 16`, `ef_construction = 64`) | ~2 000 wierszy/s (~50 s) |
+| SQL: `ORDER BY v <-> $1 LIMIT 10` przez HNSW, `ef_search` 40 / 200 | ~4 000 / ~1 060 zapytań/s |
+| SQL: INSERT / DELETE `vector(128)` z indeksem HNSW | ~1 200 / ~500 |
 | SQL autocommit INSERT: baza w pamięci / plik `Normal` / plik `Full` | ~510 000 / ~59 000 / ~260 |
 | JDBC (Java 25): INSERT w 1 transakcji / SELECT po kluczu głównym | ~980 000 / ~740 000 |
 
@@ -349,9 +349,9 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 - Wektory: bez IVFFlat; `avg`/`sum` wektorów w ruchomym oknie liczone od nowa dla każdej ramki. Ciągi bitów bez `substring`, `overlay` i `position`.
 - HNSW: wynik przybliżony, jak w pgvector (test zgodności go nie obejmuje). Budowa indeksu jest jednowątkowa i idzie wiersz po wierszu przez
   zwykłe strony (pgvector buduje graf w pamięci, równolegle). Strony usuniętych węzłów są używane ponownie, ale do pliku wracają dopiero po
-  `DROP INDEX` (albo przepisaniu tabeli). Limit pamięci `iterative_scan` jest liczony w przybliżeniu. Jak w każdym HNSW: wiele identycznych
-  albo prawie identycznych wektorów (także leżących na jednej prostej przy iloczynie skalarnym lub cosinusie) psuje połączenia grafu, więc
-  część wierszy może przestać być znajdowana; przy `m = 2` (najmniejsze dozwolone) zdarza się to i na zwykłych danych.
+  `DROP INDEX` (albo przepisaniu tabeli). Limit pamięci `iterative_scan` jest liczony w przybliżeniu. Przy
+  bardzo małym `m` (2–4) po wielu usunięciach pojedyncze wiersze mogą przestać być znajdowane, a indeks zbudowany przed 0.8.0 może pomijać małą grupę
+  prawie jednakowych wektorów daleko od reszty; w obu przypadkach pomaga `REINDEX`.
 - JSON i agregaty: `string_agg`, `json_agg`, `json_object_agg`, `FILTER (WHERE ...)` i `ORDER BY` w agregacie działają (0.8.0; `ORDER BY` w oknie z `OVER` daje `0A000`); brak `jsonb_set_lax`; `jsonpath` ma pełną składnię i metody z PostgreSQL 19, tylko `id` z `.keyvalue()`
   to zwykły numer obiektu.
 - JDBC: brak procedur (`{call ...}`, parametry wyjściowe; `prepareCall` przyjmuje zwykły SQL – 0.7.0), wyników
