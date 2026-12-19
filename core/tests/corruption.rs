@@ -53,6 +53,9 @@ const SETUP: &[&str] = &[
     "CREATE UNIQUE INDEX per_city_city ON per_city (city)",
     "CREATE FUNCTION score_of(p bigint) RETURNS numeric STABLE LANGUAGE sql AS $$ SELECT sum(score) FROM person WHERE id = p $$",
     "CREATE FUNCTION score_of(city text) RETURNS numeric LANGUAGE sql AS 'SELECT sum(score_of(person_id)) FROM address a WHERE a.city = $1'",
+    "CREATE FUNCTION loudest(p text) RETURNS text STRICT LANGUAGE plpgsql AS $$ DECLARE r person%ROWTYPE; s text := ''; BEGIN \
+     FOR r IN SELECT * FROM person WHERE name LIKE p || '%' ORDER BY id LOOP IF r.score > 3 THEN s := s || r.name; END IF; EXIT WHEN length(s) > 50; END LOOP; RETURN s; END $$",
+    "CREATE FUNCTION check_score(p numeric) RETURNS void LANGUAGE plpgsql AS 'BEGIN IF p < 0 THEN RAISE check_violation; END IF; END'",
 ];
 
 const QUERIES: &[&str] = &[
@@ -85,6 +88,7 @@ const QUERIES: &[&str] = &[
     "SELECT nextval('ticket')",
     "SELECT id, score_of(id) FROM person WHERE id < 20",
     "SELECT score_of('c3'::text)",
+    "SELECT loudest('name'), check_score(5)",
     "SELECT * FROM information_schema.routines JOIN information_schema.parameters USING (specific_name)",
     "SELECT length(photo) FROM person ORDER BY id LIMIT 3",
 ];

@@ -17,9 +17,11 @@ supported); Jadeite never silently does something different.
   Without a year in a `to_date`/`to_timestamp`
   pattern PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008`. In SQL/JSON path, the `id` values from `.keyvalue()` number
   the objects from 0, while PostgreSQL derives them from its internal storage layout. Aggregate `ORDER BY` is not implemented for window functions (`0A000`).
-- **User-defined functions** (0.9.0): only `LANGUAGE sql`, with one `SELECT` that returns one value. PL/pgSQL, triggers, procedures, functions that change data or
-  use sequences, `SETOF` / `TABLE` / `void` results, `OUT` and `VARIADIC` parameters, parameter defaults and `name => value` arguments are not supported yet (`0A000`, or
-  `42883` for named arguments). A function cannot be used in `DEFAULT`, `CHECK`, `USING` or index expressions, and only an `IMMUTABLE` one in `RETURNING`.
+- **User-defined functions** (0.9.0): `LANGUAGE sql` with one `SELECT`, or `LANGUAGE plpgsql`, returning one value or `void`. Functions cannot change data or use sequences yet, and triggers, procedures,
+  `SETOF` / `TABLE` results, `OUT` and `VARIADIC` parameters, parameter defaults and `name => value` arguments are not supported (`0A000`, or `42883` for named arguments).
+  A function cannot be used in `DEFAULT`, `CHECK`, `USING` or index expressions, and only an `IMMUTABLE` one in `RETURNING`. Recursion is limited to about 30 levels (`54001`).
+- **PL/pgSQL** (0.9.0): no `EXCEPTION` blocks, `EXECUTE`, cursors, `RETURN NEXT` / `RETURN QUERY`, or using a whole record as a value (`0A000`). `RAISE NOTICE`, `WARNING` and `INFO` evaluate their
+  arguments, but the message does not reach the client. Errors do not say which line of the function they come from.
   A built-in function cannot be overloaded or replaced. Functions can call each other about 30 levels deep, then `54001`. As in PostgreSQL, dropping a table does not
   drop the functions that read it. A new variant that would change which function an existing view calls is rejected.
 - **Views:** no `TEMP` or `RECURSIVE` views, and the only `WITH (...)` option is `check_option`. `ALTER VIEW` supports

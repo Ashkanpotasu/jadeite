@@ -88,14 +88,14 @@ w kolejności nazw. Kaskady kluczy obcych też je uruchamiają. Wszystko jak w P
 ## Kolejność prac (dla D, obowiązująca)
 
 1. ✅ **21c** Napisy `$$`, funkcje w języku SQL zwracające jedną wartość, zapis w katalogu (format 24), `DROP FUNCTION`, podział skryptów w Flyway.
-2. **21d** Interpreter PL/pgSQL dla funkcji, które tylko liczą i czytają: zmienne, `IF`, `CASE`, pętle, `RETURN`, `RAISE`, `SELECT INTO`. Tu też decyzja o głębszej rekurencji
-   (dziś ok. 30 poziomów, bo stos wątku Javy ma zwykle 1 MiB).
+2. ✅ **21d** Interpreter PL/pgSQL dla funkcji, które tylko liczą i czytają: zmienne, `IF`, `CASE`, pętle, `RETURN`, `RAISE`, `SELECT INTO`. Głębsza rekurencja (dziś 30–40 poziomów)
+   czeka na decyzję właściciela, liczby w [`history.md`](history.md).
 3. **21e** Wyzwalacze `BEFORE ... FOR EACH ROW`, w tym przykład z początku.
 4. **21f** Zmiany danych w funkcjach (`SELECT`, który pisze), wyzwalacze `AFTER` i `STATEMENT`, kaskady, limit głębokości.
 5. **21g** Bloki `EXCEPTION`, `EXECUTE`, kursory, `DO`, procedury i `CALL` (także z `COMMIT`).
 6. **21h** Funkcje zwracające wiele wierszy (`SETOF`, `TABLE`), `OUT`, `DEFAULT`, `VARIADIC`, argumenty z nazwą, funkcje w `CHECK`, `DEFAULT` i indeksach, `INSTEAD OF`, wyzwalacze
    odkładane, `TRUNCATE`, tabele przejściowe.
-7. **21i** Test losowy wszystkich dróg zapisu, sonda zgodności z prawdziwym PostgreSQL w CI, metadane JDBC, pomiar wydajności.
+7. **21i** Test losowy wszystkich dróg zapisu, sonda zgodności z prawdziwym PostgreSQL w CI, metadane JDBC, pomiar wydajności, komunikaty `RAISE NOTICE`/`WARNING` jako `SQLWarning` i miejsce błędu w funkcji.
 
 Czego jeszcze nie ma, daje `0A000` już przy `CREATE`. Wydajemy dopiero po kroku 7.
 

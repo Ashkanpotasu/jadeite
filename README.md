@@ -345,7 +345,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 
 ## Ograniczenia obecnej wersji
 
-- Funkcje użytkownika (0.9.0): na razie tylko `LANGUAGE sql` z jednym `SELECT` i jedną wartością; PL/pgSQL, wyzwalacze i procedury są w planie (`docs/triggers.md`).
+- Funkcje użytkownika (0.9.0): `LANGUAGE sql` z jednym `SELECT` i `LANGUAGE plpgsql`, który liczy i czyta; jedna wartość albo `void`. Zmiany danych w funkcjach, `EXCEPTION`, `EXECUTE`, kursory, wyzwalacze i procedury są w planie (`docs/triggers.md`).
 - SQL: ramki okien `ROWS`/`RANGE`/`GROUPS`, `NATURAL JOIN` i `WITH` ze zmianą danych działają (0.6.0), ale bez `EXPLAIN` dla zmian danych; `DEFERRABLE` działa dla kluczy obcych i `UNIQUE` (0.8.0), ale nie dla klucza głównego; klucz indeksu ≤ 512 B.
 - Widoki: bez `TEMP`/`RECURSIVE`, `ALTER VIEW` tylko z `RENAME`, zapis tylko przez proste widoki (bez wyzwalaczy `INSTEAD OF`); zmiana nazwy
   kolumny, której widok używa w `JOIN ... USING`, daje `0A000`. `REFRESH MATERIALIZED VIEW CONCURRENTLY` podmienia wszystkie wiersze jak zwykły `REFRESH`.

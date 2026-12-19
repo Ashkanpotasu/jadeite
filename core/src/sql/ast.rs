@@ -764,10 +764,19 @@ pub struct CreateFunction {
     pub or_replace: bool,
     /// Nazwa (nieobowiązkowa) i typ każdego argumentu.
     pub args: Vec<(Option<Name>, DataType)>,
-    pub returns: DataType,
+    /// `None` = `void`.
+    pub returns: Option<DataType>,
+    pub language: Language,
     pub volatility: Volatility,
     pub strict: bool,
     pub body: String,
+}
+
+/// Język treści funkcji.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Language {
+    Sql,
+    PlPgSql,
 }
 
 /// Obietnica autora funkcji, kiedy jej wynik może się zmienić.

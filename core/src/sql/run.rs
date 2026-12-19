@@ -49,6 +49,14 @@ pub struct Cx<'a> {
     host: Option<Host<'a>>,
 }
 
+/// Część [`Cx`] należąca do jednego zapytania. Pętla w PL/pgSQL odkłada ją na czas swojej treści, która liczy inne zapytania.
+#[derive(Default)]
+pub struct LoopState<'a> {
+    params: Cow<'a, [Value]>,
+    working: HashMap<usize, Arc<Vec<Vec<Value>>>>,
+    estimates: Estimates,
+}
+
 /// Wynik podzapytania niezależnego od wiersza zewnętrznego.
 #[derive(Debug)]
 pub struct Results {
@@ -72,6 +80,18 @@ impl<'a> Cx<'a> {
     /// Dla planu, w którym parametry są jako [`Bound::Param`].
     pub fn with_params(source: Source<'a>, params: Cow<'a, [Value]>) -> Cx<'a> {
         Cx { source: RefCell::new(source), params, working: RefCell::default(), settings: Settings::default(), estimates: Estimates::default(), host: None }
+    }
+
+    /// Zaczyna następne zapytanie z tymi wartościami parametrów.
+    pub fn start(&mut self, params: Vec<Value>) {
+        self.params = Cow::Owned(params);
+        self.estimates = Estimates::default();
+    }
+
+    pub fn swap(&mut self, s: &mut LoopState<'a>) {
+        std::mem::swap(&mut self.params, &mut s.params);
+        std::mem::swap(self.working.get_mut(), &mut s.working);
+        std::mem::swap(&mut self.estimates, &mut s.estimates);
     }
 
     pub fn with_host(mut self, host: Host<'a>) -> Cx<'a> {

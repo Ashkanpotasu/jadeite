@@ -6,7 +6,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::Arc;
 
 use super::access::conjuncts;
-use super::routine::Vars;
+use super::routine::Names;
 use super::ast::*;
 use super::catalog::{Table, View};
 use super::collation::{Collation, Derivation};
@@ -429,7 +429,7 @@ pub struct Context<'a> {
     /// Tu zapisujemy wysokość użytych zapytań z WITH.
     pub deepest: Option<&'a Cell<usize>>,
     /// Jak w [`Binder`].
-    pub vars: Option<&'a Vars>,
+    pub vars: Option<&'a (dyn Names + 'a)>,
 }
 
 impl<'a> Context<'a> {

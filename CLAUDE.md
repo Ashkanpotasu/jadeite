@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (19 grudnia 2026): 0.8.0 opublikowana w Maven Central, wersja w repozytorium to `0.9.0-SNAPSHOT` (Java) i `0.9.0` (crate-y). 21a i 21b zatwierdzone.
-Funkcje i wyzwalacze: właściciel wybrał **wariant D, cały PL/pgSQL** (i zgodził się na format 24); kolejność kroków w [`docs/triggers.md`](docs/triggers.md). Krok 21c gotowy, następny 21d (interpreter PL/pgSQL).
+Funkcje i wyzwalacze: właściciel wybrał **wariant D, cały PL/pgSQL** (i zgodził się na format 24); kolejność kroków w [`docs/triggers.md`](docs/triggers.md). Kroki 21c i 21d gotowe, następny 21e (wyzwalacze `BEFORE ... FOR EACH ROW`). Czeka decyzja właściciela o głębszej rekurencji (liczby w `docs/history.md`, 21d).
 **Wydania** (właściciel, 19 grudnia 2026): 0.9.0 nie wychodzi od razu po 0.8.0, a do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 Przy wydaniu 0.9.0 usuń `driver-class-name` z przykładów (README, `site/docs/index.md`, `getting-started.md`): do tego czasu zostaje, bo 0.8.0 go wymaga.
 
@@ -138,7 +138,7 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
    istniejący plik = błąd, w otwartej transakcji 25001 (jak `VACUUM`), w trybie serwerowym ścieżka ograniczona do katalogu serwera.
 2. ✅ **21b** Spring Boot bez `driver-class-name` (decyzja właściciela, 19 grudnia 2026): jedna klasa w JAR-ze sterownika wystarczyła dla Boota 2.7, 3 i 4. Rozszerzenia `.jdt` nie dopisujemy do ścieżki sami
    (istniejąca baza w pliku `baza` wyglądałaby po aktualizacji na pustą).
-3. Funkcje, wyzwalacze i procedury, cały PL/pgSQL (decyzja właściciela, 19 grudnia 2026; kroki 21c–21i w `docs/triggers.md`, wydanie dopiero po ostatnim): ✅ **21c** funkcje w języku SQL.
+3. Funkcje, wyzwalacze i procedury, cały PL/pgSQL (decyzja właściciela, 19 grudnia 2026; kroki 21c–21i w `docs/triggers.md`, wydanie dopiero po ostatnim): ✅ **21c** funkcje w języku SQL, ✅ **21d** PL/pgSQL, który liczy i czyta.
 
 Poza planem: dialekt MariaDB, Java 8/11, kilku piszących naraz.
 
@@ -235,6 +235,8 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/window.rs` | Funkcje okna: analiza OVER i liczenie po partycjach |
 | `src/sql/order.rs` | Kolejność INNER JOIN-ów (`reorder`, przy każdym wykonaniu) i opis planu dla `EXPLAIN` |
 | `src/sql/routine.rs` | Funkcje użytkownika (0.9.0, 21c): `Function`, `Vars` (argumenty widoczne w treści), wybór wariantu (`choose`), `CREATE`/`DROP`, wykonanie (`Host::call`: plan treści z pamięci, osobny `Cx`, limit stosu); testy `tests/functions.rs` |
+| `src/sql/plpgsql.rs` | PL/pgSQL (0.9.0, 21d): drzewo instrukcji (`Code`, `Stmt`, `Snippet` = kawałek SQL) i wykonanie (`Run`); testy `tests/plpgsql.rs` |
+| `src/sql/parser/plpgsql.rs`, `plpgsql/conditions.rs` | Treść PL/pgSQL → `Code` (wyrażenia czyta zwykły parser); nazwy błędów PostgreSQL ↔ SQLState |
 | `src/sql/rowcmp.rs` | Krotki (0.7.0, 19d): `(a, b) op (c, d)`, `IN`, `IS NULL` zamieniane przy wiązaniu na zwykłe porównania; `(a, b) IN (SELECT ...)` = `SubqueryKind::CompareRow`; zgodność CI w `data/postgres/{rows,row_subquery}.sql` |
 | `src/sql/run.rs` | Wykonanie planu: `Cx` (źródło stron), `Query`, JOIN-y, podzapytania, grupowanie, sortowanie |
 | `src/sql/exec.rs` | INSERT/UPDATE/DELETE z indeksami i RETURNING, `Rows`, `Row` |
@@ -458,7 +460,7 @@ Klucz tekstu z sortowaniem ICU (kolumna, część indeksu, element tablicy): klu
 odtwarza wartości, więc kolumna w kluczu głównym jest też w wierszu. Sortowania bajtowe (`C`, `default`, `POSIX`, `C.UTF-8`) mają klucz jak dotąd. Numer 23 przy CREATE/ALTER, jak przy wersji 9.
 W tej samej wersji (23 nie była wydana) ograniczenia DEFERRABLE: opis tabeli w wersji 7 ma na końcu `[liczba]` i na każde `[0 = indeks UNIQUE, 1 = klucz obcy][numer][1 = INITIALLY DEFERRED, 0 = IMMEDIATE]`. Indeks UNIQUE DEFERRABLE ma flagę
 ograniczenia bez flagi UNIQUE, a jego wpisy wyglądają jak w zwykłym indeksie (klucz wiersza na końcu klucza).
-Wersja 24 dodała funkcje (`sql/routine.rs`): katalog, klucz `[8] "public" 00 nazwa 00` + typy argumentów (jak w opisie kolumny), wartość `[wersja 1][język: 1 = SQL][0 IMMUTABLE, 1 STABLE, 2 VOLATILE][1 = STRICT][typ wyniku][liczba argumentów varint]`,
+Wersja 24 dodała funkcje (`sql/routine.rs`): katalog, klucz `[8] "public" 00 nazwa 00` + typy argumentów (jak w opisie kolumny), wartość `[wersja 1][język: 1 = SQL, 2 = PL/pgSQL][0 IMMUTABLE, 1 STABLE, 2 VOLATILE][flagi: 1 = STRICT, 2 = void, wtedy bez typu wyniku][typ wyniku][liczba argumentów varint]`,
 na argument `[nazwa, pusta = bez nazwy][typ]`, na końcu `[treść]`. Typy bez parametrów (`varchar`, nie `varchar(10)`). Widoków wołających funkcję nie zapisujemy (wynikają z ponownego związania). Numer 24 przy CREATE FUNCTION.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
@@ -968,6 +970,10 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Funkcje użytkownika (0.9.0, 21c)**: wywołanie to `Bound::User`, liczone przez `RunSubquery::call` na `Cx` z `Host`. Dlatego **kontekst wykonania twórz przez `Env::cx`** (nie `Cx::new`), a wyrażenie, które może wołać funkcję, licz z `Some(&cx)`;
   `has_subquery()` znaczy „czyta bazę” i obejmuje funkcje. Tam, gdzie kontekstu nie ma (DEFAULT, CHECK, USING, indeksy), funkcje są odrzucane przy tworzeniu (`routine::not_stored`). **Nową funkcję wbudowaną rozpoznawaną wprost w `call_with`
   dopisz do `routine::DIRECT`**, inaczej użytkownik utworzy funkcję, której nikt nie zawoła. Plan z pamięci musi ustalić `now()` przed wykonaniem (`clock`). Nazwy wbudowane mają pierwszeństwo.
+- **PL/pgSQL (0.9.0, 21d)**: zmienna w wyrażeniu to `Bound::Param`, a nazwy widzi `routine::Names`. Nowa instrukcja: parser, `Stmt`, wykonanie w `Run` i przypadek w `definition_errors`; czego nie ma, daje `0A000` przy `CREATE`.
+  Pętla musi wołać `interrupt::check()`.
+- **Stos przy funkcjach (21d)**: liczy się od `routine::enter()` (początek instrukcji i `Rows::next`); wywołania do `MAX_STACK`, a parser i wiązanie do `HARD_STACK` (`check_depth`). **Nowe wejście do silnika, które wykonuje SQL, musi wołać `enter()`.**
+  W rekurencji parsera trzymaj zmienne w osobnych funkcjach (`infix_chain`, `call_rest`): każdy bajt ramki liczy się ×100.
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
   idzie jako `double precision`, `numeric` zostaje `numeric`; `extract` zwraca `numeric` (sekundy ze skalą 6), `date_part` – `double`;
   `date_trunc(date)` daje `timestamptz`. Składnia specjalna (`extract(f FROM x)`, `substring(x FROM a FOR b)`, `position(a IN b)`,
@@ -1060,7 +1066,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Funkcje skalarne: `to_date` bez roku → 22008 (PostgreSQL daje datę BC); regex backtrackuje, więc
   patologiczne wzorce (`(a*)*b`) są wolne;
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
-- Funkcje użytkownika (21c): tylko `LANGUAGE sql` z jednym SELECT i jedną wartością; rekurencja do ok. 30 poziomów (256 KiB stosu, `routine::MAX_STACK`) → 54001; w `RETURNING` tylko `IMMUTABLE`; funkcji wbudowanej nie można przeciążyć.
+- Funkcje użytkownika (21c, 21d): `LANGUAGE sql` z jednym SELECT albo PL/pgSQL, który tylko czyta; jedna wartość albo `void`; rekurencja do ok. 30 poziomów (256 KiB stosu, `routine::MAX_STACK`) → 54001; w `RETURNING` tylko `IMMUTABLE`; funkcji wbudowanej nie można przeciążyć.
+- PL/pgSQL (21d): brak `EXCEPTION`, `EXECUTE`, kursorów, zmian danych, `nextval`, `RETURN NEXT/QUERY`, rekordu jako całej wartości i `RAISE` bez parametrów; `RAISE NOTICE`/`WARNING` liczy argumenty, ale nie dostarcza komunikatu;
+  błędy bez numeru linii; `IF EXISTS (SELECT ...)` planuje za każdym razem od nowa; zachowanie nieporównane z prawdziwym PostgreSQL (21i).
 - Funkcje w FROM: zwracające wiele wierszy tylko te z `srf::is_srf` (inne funkcje dają jeden wiersz); brak `ROWS FROM(...)`. W liście SELECT (20e) nie działają funkcje z kilkoma kolumnami (`jsonb_each`), bo nie mamy typu rekordowego (`0A000`); `INSERT ... VALUES` z taką funkcją i `DEFAULT` w tym samym wierszu → `0A000`.
   `LATERAL (SELECT ...)` nie może czytać zapytania zewnętrznego dalej niż tabele po lewej (`0A000`).
 - GIN: tylko jedna część (wielokolumnowy → `0A000`), bez `fastupdate`, parametrów klas operatorów i `gin_pending_list_limit`; `OR` między

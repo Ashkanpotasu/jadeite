@@ -61,6 +61,17 @@ class FlywayTest {
                     SELECT a || $$;$$ || b[1];
                 $body$;
                 CREATE VIEW labels AS SELECT label(id) AS l FROM parent;
+                CREATE OR REPLACE FUNCTION parents(prefix text) RETURNS int LANGUAGE plpgsql AS $$
+                DECLARE
+                    found_rows int := 0;
+                BEGIN
+                    IF prefix IS NULL THEN
+                        RAISE EXCEPTION 'no prefix; %', now() USING ERRCODE = 'P0001';
+                    END IF;
+                    SELECT count(*) INTO found_rows FROM parent p WHERE p.name LIKE prefix || '%';
+                    RETURN found_rows;
+                END;
+                $$;
                 """);
         String url = "jdbc:jadeite:" + dir.resolve("f.jdt");
 
@@ -89,6 +100,7 @@ class FlywayTest {
         assertEquals(2, count(url, "SELECT n FROM parent_count"));
 
         assertEquals(2, count(url, "SELECT count(*) FROM labels WHERE l IN (';x', ';y')"));
+        assertEquals(1, count(url, "SELECT parents('x')"));
 
         // clean usuwa widoki, tabele (dziecko przed rodzicem) i sekwencje, potem wszystko od nowa
         flyway(url, migrations).clean();

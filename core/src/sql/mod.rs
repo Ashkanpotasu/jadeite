@@ -38,6 +38,7 @@ mod numeric;
 mod order;
 mod parser;
 mod plan;
+mod plpgsql;
 mod routine;
 mod rowcmp;
 mod run;
@@ -397,6 +398,7 @@ impl Shared {
         settings: &Settings,
     ) -> Result<Rows<'a>> {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
+        routine::enter();
         let _zone = zone::enter(&settings.zone);
         let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None, changes: None, deferred: None };
         if let Some(l) = p.lock() {
@@ -418,6 +420,7 @@ impl Shared {
     pub fn describe_in<P: PageRead>(&self, p: &mut P, private: bool, sql: &str, params: &[Value], settings: &Settings) -> Result<Description> {
         let prepared = self.prepare(sql, params)?;
         let clock = OnceCell::new();
+        routine::enter();
         let _zone = zone::enter(&settings.zone);
         let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None, deferred: None };
         exec::describe(p, env, &prepared.0.stmt, prepared.returns_rows()).map_err(|e| e.with_char_position(sql))
@@ -459,6 +462,7 @@ impl Shared {
         deferred: Option<&RefCell<Deferred>>,
     ) -> Result<(u64, Option<Rows<'static>>)> {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
+        routine::enter();
         let _zone = zone::enter(&settings.zone);
         let env = exec::Env { shared: self, params, now: &clock, private: w.schema_changed(), settings, ctes: None, changes: None, deferred };
         let out = exec::execute(w, env, &p.0).map_err(|e| e.with_char_position(sql))?;

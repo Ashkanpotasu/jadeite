@@ -21,7 +21,11 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **SQL functions:** `CREATE [OR REPLACE] FUNCTION ... LANGUAGE sql` with a single `SELECT` as the body, returning one value, and `DROP FUNCTION`.
   They can be called wherever an expression is allowed in queries, views and data changes, may call themselves, read tables (they see your own uncommitted changes)
   and be overloaded by argument types. Arguments are used by name or as `$1`. `IMMUTABLE`/`STABLE`/`VOLATILE` and `STRICT` work as in PostgreSQL. New views
-  `information_schema.routines` and `information_schema.parameters`. This is the first step towards PL/pgSQL and triggers, which are not there yet.
+  `information_schema.routines` and `information_schema.parameters`.
+- **PL/pgSQL functions that compute and read:** `LANGUAGE plpgsql` with variables (`%TYPE`, `%ROWTYPE`, `record`, `CONSTANT`, `NOT NULL`), `IF`, `CASE`, `LOOP`, `WHILE`,
+  `FOR` over numbers and queries, `FOREACH`, `EXIT`/`CONTINUE`, `SELECT INTO [STRICT]`, `PERFORM`, `FOUND`, `RAISE`, `ASSERT` and `RETURN`. Syntax is checked by `CREATE FUNCTION`; tables and columns
+  when the function runs, as in PostgreSQL. Not there yet (`0A000`): data changes, `EXCEPTION`, `EXECUTE`, cursors and triggers. `RAISE NOTICE` and `WARNING` run, but the message is not delivered to the client.
+- `RETURNS void` for SQL and PL/pgSQL functions.
 - **Dollar-quoted strings:** `$$...$$` and `$tag$...$tag$`, also in Flyway scripts (a semicolon inside them does not end the statement).
 - Function calls can be qualified with the schema: `public.f(1)`.
 
@@ -34,6 +38,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 - Two simultaneous backups to the same file could write into each other's temporary file. The second one now fails.
 - An error while creating the backup file now names the file.
+- Deeply nested expressions need about half the stack per level while being parsed.
 
 ## [0.8.0] – 2026-12-19
 

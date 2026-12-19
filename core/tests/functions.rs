@@ -162,14 +162,13 @@ fn definition_errors() {
         (create("lower(a text) RETURNS text", "SELECT a"), "0A000"),
         (create("f() RETURNS integer", "DELETE FROM t RETURNING a"), "0A000"),
         (create("f() RETURNS integer", "SELECT 1; SELECT 2"), "42601"),
-        (create("f() RETURNS void", "SELECT 1"), "0A000"),
         (create("f() RETURNS SETOF integer", "SELECT 1"), "0A000"),
         (create("f(OUT a integer) RETURNS integer", "SELECT 1"), "0A000"),
         (create("f(a integer DEFAULT 1) RETURNS integer", "SELECT 1"), "0A000"),
         (create("f() RETURNS missing", "SELECT 1"), "42704"),
         ("CREATE FUNCTION f() RETURNS integer AS 'SELECT 1'".into(), "42P13"),
         ("CREATE FUNCTION f() RETURNS integer LANGUAGE sql".into(), "42P13"),
-        ("CREATE FUNCTION f() RETURNS integer LANGUAGE plpgsql AS ''".into(), "0A000"),
+        ("CREATE FUNCTION f() RETURNS integer LANGUAGE plpgsql AS ''".into(), "42601"),
         ("CREATE FUNCTION f() RETURNS integer LANGUAGE perl AS ''".into(), "42704"),
         ("CREATE FUNCTION f() RETURNS integer LANGUAGE sql LANGUAGE sql AS 'SELECT 1'".into(), "42601"),
         ("CREATE TABLE u (a NUMERIC DEFAULT tax(1, 1))".into(), "0A000"),
@@ -437,6 +436,9 @@ fn write_format24_fixture() {
         "INSERT INTO item VALUES (1, 100), (2, 50)",
         "CREATE FUNCTION tax(id integer) RETURNS numeric STABLE STRICT LANGUAGE sql AS 'SELECT tax(price, 23) FROM item WHERE item.id = $1'",
         "CREATE VIEW taxed AS SELECT id, tax(id) AS tax FROM item",
+        "CREATE FUNCTION level(price numeric) RETURNS text IMMUTABLE LANGUAGE plpgsql AS \
+         'BEGIN IF price >= 100 THEN RETURN ''high''; END IF; RETURN ''low''; END'",
+        "CREATE FUNCTION nothing() RETURNS void LANGUAGE plpgsql AS 'BEGIN END'",
     ] {
         db.execute(sql, &[]).unwrap();
     }
@@ -451,6 +453,8 @@ fn format24_file_opens() {
     let db = Db::open(&path).unwrap();
     db.check_integrity().unwrap();
     assert_eq!(rows(&db, "SELECT id, tax FROM taxed ORDER BY id"), ["1|23.00", "2|11.50"]);
+    assert_eq!(rows(&db, "SELECT level(price) FROM item ORDER BY id"), ["high", "low"]);
+    assert_eq!(rows(&db, "SELECT nothing()::text = '' FROM item WHERE id = 1"), ["true"]);
     assert_eq!(code(&db, "DROP FUNCTION tax(integer)"), "2BP01");
     drop(db);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));

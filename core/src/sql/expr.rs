@@ -27,7 +27,7 @@ use super::sets::Ctes;
 use super::expand;
 use super::srf::FuncScan;
 use super::window::Window;
-use super::routine::{self, Function, UserCall, Vars};
+use super::routine::{self, Conflict, Function, Names, UserCall};
 use super::types::{DataType, Value, can_cast, cast, float_overflow, int_value, out_of_range, parse_text, real};
 use crate::error::{Error, Result, sql_err, sql_err_at, no_match};
 use crate::pager::PageRead;
@@ -893,8 +893,19 @@ pub struct Binder<'a> {
     pub named_windows: &'a [(Name, Over)],
     /// Indeks ukrytej kolumny z nazwą akcji `MERGE` dla `merge_action()` w `MERGE ... RETURNING`.
     pub merge_action: Option<usize>,
-    /// Argumenty funkcji, której treścią jest to zapytanie.
-    pub vars: Option<&'a Vars>,
+    /// Argumenty i zmienne funkcji, w której treści jest to zapytanie.
+    pub vars: Option<&'a (dyn Names + 'a)>,
+}
+
+/// W PL/pgSQL nazwa, która jest i kolumną, i zmienną, jest błędem (chyba że treść mówi inaczej przez `#variable_conflict`).
+#[inline(never)]
+fn ambiguous(vars: &dyn Names, table: Option<&Name>, name: &Name) -> Result<()> {
+    if vars.conflict() != Conflict::Error || !matches!(vars.find(table, name), Ok(Some(_))) {
+        return Ok(());
+    }
+    let shown = table.map_or(String::new(), |t| format!("{}.", t.text)) + &name.text;
+    let e = sql_err_at("42702", format!("column reference \"{shown}\" is ambiguous"), name.pos);
+    Err(e.with_detail("It could refer to either a PL/pgSQL variable or a table column."))
 }
 
 impl<'a> Binder<'a> {
@@ -1364,6 +1375,11 @@ impl<'a> Binder<'a> {
     }
 
     pub fn column(&self, table: Option<&Name>, name: &Name) -> Result<Typed> {
+        if let Some(v) = self.vars.filter(|v| v.conflict() == Conflict::Variable)
+            && let Some(found) = v.find(table, name)?
+        {
+            return Ok(found);
+        }
         let mut scope = Some(self);
         let mut level = 0;
         while let Some(b) = scope {
@@ -1374,14 +1390,18 @@ impl<'a> Binder<'a> {
                         _ => return Err(sql_err_at("0A000", "an outer reference to a FULL JOIN USING column is not supported yet", name.pos)),
                     };
                 }
+                if let Some(v) = self.vars {
+                    ambiguous(v, table, name)?;
+                }
                 return Ok((e, Ty::Is(ty), deriv));
             }
             scope = b.outer;
             level += 1;
         }
-        // kolumna o tej samej nazwie ma pierwszeństwo (jak w PostgreSQL w języku SQL)
-        if let Some(v) = self.vars.and_then(|v| v.find(table, name)) {
-            return Ok(v);
+        if let Some(v) = self.vars
+            && let Some(found) = v.find(table, name)?
+        {
+            return Ok(found);
         }
         Err(match table {
             Some(q) => self.no_table(q),
@@ -1426,6 +1446,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn bind(&self, e: &Expr) -> Result<Typed> {
+        routine::check_depth()?;
         if rowcmp::involved(e) {
             return self.bind_rows(e);
         }

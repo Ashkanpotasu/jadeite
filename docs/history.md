@@ -1095,3 +1095,18 @@ Pierwszy krok wariantu D z [`triggers.md`](triggers.md). Kod: `core/src/sql/rout
 - **`RETURNING f(x)`** liczy się na końcu instrukcji, więc tylko dla `IMMUTABLE`: inna funkcja mogłaby zauważyć, kiedy jest liczona.
 - **Stos:** wywołania jedno w drugim mogą zająć 256 KiB, czyli ok. 30 poziomów.
 - **Flyway:** `clean` musi usuwać funkcje (inaczej ponowna migracja kończy się 42723), stąd `information_schema.routines` i `parameters` już w tym kroku.
+
+## 21d: PL/pgSQL, który liczy i czyta (19 grudnia 2026)
+
+Kod: `core/src/sql/plpgsql.rs` (drzewo instrukcji i wykonanie), `parser/plpgsql.rs` (czytanie treści), `plpgsql/conditions.rs` (nazwy błędów), testy `core/tests/plpgsql.rs`.
+
+- **Własne są tylko instrukcje sterujące.** Każde wyrażenie to kawałek tekstu do `;`, `THEN` albo `LOOP`, czytany zwykłym parserem SQL jako `SELECT <tekst>`. Dzięki temu w funkcji działa wszystko, co
+  działa w zapytaniu. Zmienna jest w planie zwykłym parametrem.
+- **Co i kiedy jest sprawdzane**, jak w PostgreSQL: składnia i typy zmiennych przy `CREATE`, nazwy tabel i kolumn dopiero przy wykonaniu (tabela może powstać później). Składnia, której jeszcze nie ma, daje `0A000` przy `CREATE`.
+- **Kolumna i zmienna o tej samej nazwie** → 42702, jak w PostgreSQL; `#variable_conflict` to zmienia. W języku SQL dalej wygrywa kolumna.
+- **`RETURNS void`** działa w obu językach.
+- **Stos.** Testy na małym stosie wykryły trzy rzeczy. Parser brał do 17 KB na zagnieżdżony blok (teraz ok. 3 KB, a bloki i wyrażenie w nich mają wspólny limit 100 poziomów). `expr_bp` i `prefix` przestały być łączone przez
+  kompilator, więc także zwykły SQL zużywał dwa razy więcej stosu na poziom; podział jest teraz jawny (`infix_chain`, `call_rest`). Limit wywołań nie widział stosu zajętego przez wyrażenie *wokół* wywołania, więc liczy się od początku
+  instrukcji (`routine::enter`), a parsowanie i wiązanie treści pilnują jeszcze dalszej granicy (`check_depth`).
+- **Rekurencja** (limit 256 KiB): funkcja SQL 31 poziomów (8,5 KB na poziom), PL/pgSQL 40 (6,6 KB), przez zapytanie w `FOR` 31.
+- **Nie porównane z prawdziwym PostgreSQL.** Zachowanie odtworzone z dokumentacji; sonda w CI jest w kroku 21i.

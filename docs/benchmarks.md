@@ -625,3 +625,10 @@ Silnik (`core/examples/bench.rs`, 5 przebiegów na przemian, mediany) 0.7.0 → 
 INSERT 3 190 → 1 323/s, DELETE 5 266 → 492/s, szukanie −15%.
 
 Poprawka `Near`, osobna sonda (µs na zapytanie, 0.7.0 / przed / po): `ORDER BY k DESC LIMIT 20` 5,7 / 7,0 / 6,5; zakres 20 wierszy przez indeks 6,2 / 7,3 / 6,8. `jdbc/benchmark` przed i po: wszystkie operacje w granicach ±1%.
+
+### PL/pgSQL (21d, 19 grudnia 2026)
+
+Release, Mac, baza w pamięci. Na wiersz: samo wyrażenie 67 ns, to samo w funkcji SQL 184 ns, w PL/pgSQL 238 ns, z `IF` 366 ns. Na obrót pętli: `FOR` z `s := s + i` 56 ns, `WHILE` 103 ns, `FOR` po zapytaniu 120 ns,
+`SELECT INTO` po kluczu 383 ns, `IF EXISTS (SELECT ...)` 1 115 ns (plan z podzapytaniem powstaje za każdym razem od nowa; do poprawy w 21i).
+
+Zwykłe zapytania przed krokiem i po nim (5 przebiegów na przemian, mediany): od −2% do +4%, czyli w granicach szumu (najwięcej select po kluczu 489 → 510 ns i JOIN +4%).

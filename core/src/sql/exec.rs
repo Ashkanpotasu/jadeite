@@ -137,6 +137,7 @@ impl Iterator for Rows<'_> {
             State::Done => return None,
             State::Ready(rows) => return rows.next().map(Ok),
             State::Running(r) => {
+                super::routine::enter();
                 // UTC jest zwykle już ustawione, a zmiana strefy kosztuje
                 let _zone = (self.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&self.zone));
                 r.1.next(&r.0).transpose()

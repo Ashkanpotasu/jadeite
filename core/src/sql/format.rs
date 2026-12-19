@@ -422,7 +422,7 @@ pub fn to_timestamp_epoch(seconds: f64) -> Result<i64> {
 // ---------------------------------------------------------------- format()
 
 /// Tekst wartości jak w `concat`: boolean to `t`/`f` (nie `true`/`false`), `char(n)` ze spacjami.
-fn piece(v: &Value) -> String {
+pub(super) fn piece(v: &Value) -> String {
     match v {
         Value::Boolean(b) => if *b { "t" } else { "f" }.to_string(),
         Value::Char(s) => s.clone(),

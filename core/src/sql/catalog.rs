@@ -42,7 +42,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::routine::{Function, Vars};
-use super::ast::{Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
+use super::ast::{Language, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
 use super::exec::ColumnInfo;
 use super::codec::{Reader, key_is_lossless, put_varint};
@@ -68,8 +68,11 @@ const COLLATION_PREFIX: &[u8] = b"\x07public\0";
 /// Funkcje: za nazwą i zerem stoją jeszcze typy argumentów, bo warianty jednej funkcji różnią się tylko nimi.
 const FUNCTION_PREFIX: &[u8] = b"\x08public\0";
 const FUNCTION_VERSION: u8 = 1;
-/// Język treści funkcji; na razie tylko SQL.
+/// Język treści funkcji.
 const LANGUAGE_SQL: u8 = 1;
+const LANGUAGE_PLPGSQL: u8 = 2;
+/// Flaga obok `STRICT` (1): funkcja nic nie zwraca, więc typu wyniku w opisie nie ma.
+const RETURNS_VOID: u8 = 2;
 const VIEW_VERSION: u8 = 1;
 /// Flagi widoku: `WITH LOCAL CHECK OPTION` albo `WITH CASCADED CHECK OPTION`.
 const CHECK_LOCAL: u8 = 1;
@@ -1556,8 +1559,14 @@ fn encode_function(f: &Function) -> Vec<u8> {
         Volatility::Stable => 1,
         Volatility::Volatile => 2,
     };
-    let mut out = vec![FUNCTION_VERSION, LANGUAGE_SQL, volatility, u8::from(f.strict)];
-    put_type(&mut out, f.returns);
+    let language = match f.language {
+        Language::Sql => LANGUAGE_SQL,
+        Language::PlPgSql => LANGUAGE_PLPGSQL,
+    };
+    let mut out = vec![FUNCTION_VERSION, language, volatility, u8::from(f.strict) | if f.void { RETURNS_VOID } else { 0 }];
+    if !f.void {
+        put_type(&mut out, f.returns);
+    }
     put_varint(&mut out, f.vars.list.len() as u64);
     for (name, ty) in &f.vars.list {
         put_str(&mut out, name);
@@ -1573,21 +1582,22 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
     let end = rest.iter().position(|b| *b == 0).ok_or_else(corrupt)?;
     let owner = std::str::from_utf8(&rest[..end]).map_err(|_| corrupt())?.to_string();
     let mut r = Reader(data);
-    if (r.u8()?, r.u8()?) != (FUNCTION_VERSION, LANGUAGE_SQL) {
-        return Err(corrupt());
-    }
+    let language = match (r.u8()?, r.u8()?) {
+        (FUNCTION_VERSION, LANGUAGE_SQL) => Language::Sql,
+        (FUNCTION_VERSION, LANGUAGE_PLPGSQL) => Language::PlPgSql,
+        _ => return Err(corrupt()),
+    };
     let volatility = match r.u8()? {
         0 => Volatility::Immutable,
         1 => Volatility::Stable,
         2 => Volatility::Volatile,
         _ => return Err(corrupt()),
     };
-    let strict = match r.u8()? {
-        0 => false,
-        1 => true,
-        _ => return Err(corrupt()),
-    };
-    let returns = read_type(&mut r).ok_or_else(corrupt)?;
+    let flags = r.u8()?;
+    if flags & !(1 | RETURNS_VOID) != 0 {
+        return Err(corrupt());
+    }
+    let returns = if flags & RETURNS_VOID != 0 { None } else { Some(read_type(&mut r).ok_or_else(corrupt)?) };
     let mut list = Vec::new();
     for _ in 0..r.len()? {
         let name = r.string()?;
@@ -1597,7 +1607,7 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
     if !r.0.is_empty() {
         return Err(corrupt());
     }
-    let f = Function::new(Vars { owner, list }, returns, volatility, strict, body).ok_or_else(corrupt)?;
+    let f = Function::new(Vars { owner, list }, returns, volatility, flags & 1 != 0, language, body).map_err(|e| if e.sqlstate() == "54001" { e } else { corrupt() })?;
     if function_key(&f) != key {
         return Err(corrupt());
     }

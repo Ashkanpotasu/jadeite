@@ -132,7 +132,14 @@ const NOT_REUSABLE: &[&str] = &[
 ];
 
 pub fn parse(sql: &str) -> Result<Parsed> {
+    parse_within(sql, 0)
+}
+
+/// Jak [`parse`] dla zapytania w treści PL/pgSQL: `outer` = ile instrukcji je otacza. Liczą się do wspólnego limitu
+/// zagnieżdżenia, bo jedne i drugie zajmują ten sam stos.
+fn parse_within(sql: &str, outer: usize) -> Result<Parsed> {
     let mut p = Parser::new(sql)?;
+    p.outer = outer;
     while p.eat_op(";") {}
     if p.peek() == &Tok::Eof {
         return Ok(Parsed { stmt: Statement::Empty, params: 0, sequences: false, lock: None, reusable: false, plan: RwLock::default(), change: RwLock::default() });
@@ -211,11 +218,15 @@ pub fn rename_in_expr(text: &str, old: &str, new: &str, table: bool) -> Result<S
     Ok(out)
 }
 
+pub mod plpgsql;
+
 struct Parser<'a> {
     sql: &'a str,
     toks: Vec<Token>,
     i: usize,
     depth: usize,
+    /// Poziomy zajęte, zanim zaczął się ten tekst (`parse_within`).
+    outer: usize,
     params: usize,
     sequences: bool,
     /// Ile razy wywołano dotąd funkcję zwracającą wiersze (poza FROM).
@@ -255,7 +266,7 @@ fn bx(e: Expr) -> Box<Expr> {
 
 impl<'a> Parser<'a> {
     fn new(sql: &'a str) -> Result<Parser<'a>> {
-        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, params: 0, sequences: false, srfs: 0, lock: None, tallest: 0, no_subquery: None, tables: Vec::new() })
+        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, outer: 0, params: 0, sequences: false, srfs: 0, lock: None, tallest: 0, no_subquery: None, tables: Vec::new() })
     }
 
     // ------------------------------------------------------------ tokeny
@@ -1476,8 +1487,8 @@ impl<'a> Parser<'a> {
         if !self.eat_kw("returns") {
             return Err(sql_err_at("42P13", "function result type must be specified", name.pos));
         }
-        self.reject(&["trigger", "void", "setof", "table", "record"])?;
-        let returns = self.type_name()?;
+        self.reject(&["trigger", "setof", "table", "record"])?;
+        let returns = if self.eat_kw("void") { None } else { Some(self.type_name()?) };
         let (mut language, mut body, mut volatility, mut strict) = (None, None, None, None);
         loop {
             let pos = self.pos();
@@ -1563,14 +1574,14 @@ impl<'a> Parser<'a> {
             Some(l) => l,
             None => return Err(sql_err("42P13", "no language specified")),
         };
-        match language.text.as_str() {
-            "sql" => {}
-            "plpgsql" => return Err(sql_err_at("0A000", "LANGUAGE plpgsql is not supported yet", language.pos)),
+        let language = match language.text.as_str() {
+            "sql" => Language::Sql,
+            "plpgsql" => Language::PlPgSql,
             other => return Err(sql_err_at("42704", format!("language \"{other}\" does not exist"), language.pos)),
-        }
+        };
         let body = body.ok_or_else(|| sql_err("42P13", "no function body specified"))?;
         let (volatility, strict) = (volatility.unwrap_or(Volatility::Volatile), strict.unwrap_or(false));
-        Ok(Statement::CreateFunction(Box::new(CreateFunction { name, or_replace, args, returns, volatility, strict, body })))
+        Ok(Statement::CreateFunction(Box::new(CreateFunction { name, or_replace, args, returns, language, volatility, strict, body })))
     }
 
     /// `([nazwa] typ, ...)` z definicji funkcji albo z `DROP FUNCTION`.
@@ -2929,7 +2940,7 @@ impl<'a> Parser<'a> {
     }
 
     fn check_height(&self, h: usize) -> Result<usize> {
-        if h > MAX_NESTING {
+        if h + self.outer > MAX_NESTING {
             return Err(sql_err_at("54001", "stack depth limit exceeded: expression is nested too deeply", self.pos()));
         }
         Ok(h)
@@ -3000,15 +3011,20 @@ impl<'a> Parser<'a> {
 
     /// Wyrażenie z operatorami silniejszymi niż `min`.
     fn expr_bp(&mut self, min: u8) -> Result<Tall> {
+        super::routine::check_depth()?;
         self.depth += 1;
         self.check_height(self.depth)?;
-        let r = self.expr_loop(min);
+        let r = match self.prefix(min) {
+            Ok(left) => self.infix_chain(left, min),
+            e => e,
+        };
         self.depth -= 1;
         r
     }
 
-    fn expr_loop(&mut self, min: u8) -> Result<Tall> {
-        let mut left = self.prefix(min)?;
+    // Osobno od `prefix`, żeby zagnieżdżone nawiasy i wywołania nie niosły też zmiennych tej funkcji (każdy bajt liczy się ×100).
+    #[inline(never)]
+    fn infix_chain(&mut self, mut left: Tall, min: u8) -> Result<Tall> {
         // Porównania, BETWEEN, LIKE i IS DISTINCT FROM nie łączą się w łańcuchy: `a = b = c` to błąd.
         let mut ceiling = u8::MAX;
         while let Some(power) = self.infix_power() {
@@ -3621,6 +3637,12 @@ impl<'a> Parser<'a> {
                 args = named::arrange(&name, args, &names)?;
             }
         }
+        self.call_rest(name, args, height, [star, distinct, variadic])
+    }
+
+    /// Reszta wywołania za argumentami: `ORDER BY`, `)`, `FILTER`, `OVER`. Osobno z tego samego powodu co `infix_chain`.
+    #[inline(never)]
+    fn call_rest(&mut self, name: Name, args: Vec<Expr>, mut height: usize, [star, distinct, variadic]: [bool; 3]) -> Result<Tall> {
         let mut order = Vec::new();
         if !star && !args.is_empty() && self.eat_kw("order") {
             self.expect_kw("by")?;

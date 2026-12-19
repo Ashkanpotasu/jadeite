@@ -5903,7 +5903,23 @@ fn deepest_inputs_fit_on_a_small_stack() {
     queries.push("CREATE FUNCTION endless(n integer) RETURNS integer LANGUAGE sql AS 'SELECT CASE WHEN n > 0 THEN endless(n + 1) END'".into());
     queries.push(format!("CREATE FUNCTION wide(n integer) RETURNS integer LANGUAGE sql AS 'SELECT {} + endless(n)'", nest(94, "coalesce(", "n", ", 1)")));
     queries.push("SELECT wide(0)".to_string());
-    let overflow = ["SELECT endless(1)", "SELECT wide(1)"];
+    // PL/pgSQL: najgłębiej zagnieżdżone instrukcje, w nich najgłębsze wyrażenie albo następne wywołanie
+    let blocks = |inner: &str| format!("BEGIN {} {inner} {} END", "FOR i IN 1..1 LOOP ".repeat(49), "END LOOP; ".repeat(49));
+    let inner = format!("n := {};", nest(45, "coalesce(", "n", ", 1)"));
+    queries.push(format!("CREATE FUNCTION blocks(n integer) RETURNS void LANGUAGE plpgsql AS '{}'", blocks(&inner)));
+    queries.push("SELECT blocks(0)".to_string());
+    queries.push(format!("CREATE FUNCTION spiral(n integer) RETURNS void LANGUAGE plpgsql AS '{}'", blocks("PERFORM spiral(n); PERFORM wide(1);")));
+    queries.push("CREATE FUNCTION chain(n integer) RETURNS integer LANGUAGE plpgsql AS 'DECLARE r record; BEGIN FOR r IN SELECT chain(n + 1) AS v LOOP RETURN r.v; END LOOP; END'".into());
+    queries.push(format!("CREATE FUNCTION wide_chain(n integer) RETURNS integer LANGUAGE plpgsql AS 'BEGIN RETURN {}; END'", nest(94, "coalesce(", "wide_chain(n)", ", 1)")));
+    // pierwsze planowanie ciężkiej treści wypada dopiero na dnie rekurencji
+    for (name, language) in [("late", "sql"), ("later", "plpgsql")] {
+        let body = if language == "sql" { format!("SELECT {}", nest(94, "coalesce(", "n", ", 1)")) } else { blocks(&inner) };
+        queries.push(format!("CREATE FUNCTION heavy_{name}(n integer) RETURNS {} LANGUAGE {language} AS '{body}'", if language == "sql" { "integer" } else { "void" }));
+        queries.push(format!("CREATE FUNCTION {name}(n integer) RETURNS integer LANGUAGE plpgsql AS 'BEGIN IF n = 0 THEN PERFORM heavy_{name}(1); RETURN 0; END IF; RETURN {name}(n - 1); END'"));
+    }
+    // wywołanie w głębi innego wyrażenia: stos sprzed funkcji też się liczy
+    let outside = format!("SELECT {}", nest(94, "coalesce(", "wide_chain(1)", ", 1)"));
+    let overflow = ["SELECT endless(1)", "SELECT wide(1)", "SELECT spiral(1)", "SELECT chain(1)", "SELECT wide_chain(1)", &outside];
     let db = Db::memory().unwrap();
     std::thread::scope(|s| {
         std::thread::Builder::new()
@@ -5918,6 +5934,13 @@ fn deepest_inputs_fit_on_a_small_stack() {
                     let rows = rows.unwrap_or_else(|e| panic!("{}…: {e}", &sql[..sql.len().min(60)]));
                     // tekst wyniku też (sterownik JDBC wysyła jsonb jako tekst)
                     rows.iter().for_each(|r| r.values().iter().for_each(|v| drop(v.to_string())));
+                }
+                for (n, f) in (1..60).flat_map(|n| [(n, "late"), (n, "later")]) {
+                    let fresh = Db::memory().unwrap(); // bez zapamiętanych planów
+                    queries.iter().filter(|q| q.contains(f)).for_each(|q| assert!(fresh.execute(q, &[]).is_ok()));
+                    let sql = format!("SELECT {f}({n})");
+                    let done = fresh.query(&sql, &[]).and_then(|r| r.collect::<Result<Vec<_>, _>>());
+                    assert!(done.as_ref().map_or_else(|e| e.sqlstate() == "54001", |_| true), "{sql}: {done:?}");
                 }
                 for sql in overflow {
                     let e = db.query(sql, &[]).and_then(|r| r.collect::<Result<Vec<_>, _>>()).unwrap_err();

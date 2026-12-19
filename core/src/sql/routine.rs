@@ -1,20 +1,22 @@
-//! Funkcje użytkownika (0.9.0, 21c): `CREATE FUNCTION ... LANGUAGE sql`, `DROP FUNCTION`, wybór wariantu i wykonanie.
+//! Funkcje użytkownika (0.9.0, 21c): `CREATE FUNCTION`, `DROP FUNCTION`, wybór wariantu i wykonanie. Treść w PL/pgSQL wykonuje
+//! [`plpgsql`].
 //!
 //! Treść funkcji jest planowana osobno i liczona przy każdym wywołaniu ([`Host::call`]), a nie wklejana w zapytanie: tylko
 //! tak działa rekurencja. Argumenty są w planie treści parametrami ([`Bound::Param`]) o typach z definicji ([`Vars`]).
 //! Jak w PostgreSQL treść jest sprawdzana przy tworzeniu, ale zależności z niej nie wynikają: usunięcie tabeli, z której
 //! funkcja czyta, jest dozwolone, a błąd daje dopiero następne wywołanie.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::sync::{Arc, OnceLock};
 
-use super::ast::{CreateFunction, FunctionRef, Name, Select, Statement, Volatility};
+use super::ast::{CreateFunction, FunctionRef, Language, Name, Select, Statement, Volatility};
 use super::catalog;
 use super::ddl::CASCADE_HINT;
 use super::exec::{Env, set_detail};
 use super::expr::{self, Bound, RunSubquery, Session, Ty, Typed, coerce, typed};
 use super::parser::{self, Parsed, PlanKey, SharedPlan};
 use super::plan::{self, Context};
+use super::plpgsql;
 use super::run::{Cx, Query};
 use super::settings::Settings;
 use super::types::{DataType, Value, can_cast, cast};
@@ -27,9 +29,60 @@ use crate::pager::{PageRead, WriteView};
 /// Najwięcej argumentów funkcji (jak w PostgreSQL).
 pub const MAX_ARGS: usize = 100;
 
-/// Ile stosu wolno zająć wywołaniom funkcji jednej w drugiej, licząc od pierwszego. Wątek Javy ma zwykle 1 MiB, a przepełnienie
+/// Ile stosu wolno zająć wywołaniom funkcji jednej w drugiej, licząc od początku instrukcji ([`enter`]). Wątek Javy ma zwykle 1 MiB, a przepełnienie
 /// stosu w kodzie natywnym kończy cały proces. Ramki w wersji debug są wielokrotnie większe.
 const MAX_STACK: usize = if cfg!(debug_assertions) { 1024 * 1024 } else { 256 * 1024 };
+
+/// Parsowanie i planowanie treści potrzebuje na głęboko zagnieżdżone wyrażenie nawet 250 KiB, a pierwsze wywołanie funkcji może
+/// wypaść tuż przed [`MAX_STACK`]. Dlatego te dwa etapy same pilnują tej, dalszej granicy ([`check_depth`]).
+const HARD_STACK: usize = if cfg!(debug_assertions) { 6 * 1024 * 1024 } else { 384 * 1024 };
+
+thread_local! {
+    /// Adres, poniżej którego nie wolno zejść ze stosem; 0 = poza treścią funkcji, gdzie wystarczają limity zagnieżdżenia.
+    static FLOOR: Cell<usize> = const { Cell::new(0) };
+    /// Adres stosu na początku instrukcji albo `Rows::next`.
+    static ENTRY: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Zapamiętuje, gdzie na stosie zaczyna się praca silnika. Wywołanie może stać w głębi innego wyrażenia, a ono też zajmuje stos.
+#[inline]
+pub fn enter() {
+    ENTRY.set(stack_address());
+}
+
+/// Początek liczenia stosu. Gdy nikt nie wołał [`enter`] na tej drodze (stary wpis leży niżej albo bardzo daleko), liczymy od tego miejsca.
+fn stack_base() -> usize {
+    let (entry, here) = (ENTRY.get(), stack_address());
+    if entry >= here && entry - here < HARD_STACK { entry } else { here }
+}
+
+/// Włącza [`check_depth`] do końca życia tej wartości.
+struct Guard(bool);
+
+impl Guard {
+    fn new() -> Guard {
+        let first = FLOOR.get() == 0;
+        if first {
+            FLOOR.set(stack_base().saturating_sub(HARD_STACK).max(1));
+        }
+        Guard(first)
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if self.0 {
+            FLOOR.set(0);
+        }
+    }
+}
+
+/// Wołane przez rekurencję parsera i wiązania; kosztuje odczyt zmiennej wątku.
+#[inline]
+pub fn check_depth() -> Result<()> {
+    let floor = FLOOR.get();
+    if floor != 0 && stack_address() < floor { Err(too_deep()) } else { Ok(()) }
+}
 
 /// Funkcja zapisana w katalogu. Nazwa i typy argumentów razem są niepowtarzalne (jak w PostgreSQL).
 pub struct Function {
@@ -38,12 +91,38 @@ pub struct Function {
     pub volatility: Volatility,
     /// `STRICT`: gdy któryś argument jest NULL-em, wynik to NULL bez wywołania.
     pub strict: bool,
+    /// `RETURNS void`; wtedy `returns` to `text`.
+    pub void: bool,
+    pub language: Language,
     pub body: String,
-    /// Sparsowana treść; tu też leży jej zapamiętany plan.
-    parsed: Parsed,
+    code: Code,
 }
 
-/// Nazwy widoczne w treści funkcji: jej argumenty. W planie są parametrami o tym samym numerze.
+/// Sparsowana treść; tu też leżą jej zapamiętane plany.
+enum Code {
+    Sql(Box<Parsed>),
+    PlPgSql(Box<plpgsql::Code>),
+}
+
+/// Co znaczy nazwa, która jest i kolumną, i zmienną funkcji.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conflict {
+    /// Kolumnę (język SQL).
+    Column,
+    Variable,
+    /// Nic: to błąd (PL/pgSQL, jeśli treść nie mówi inaczej).
+    Error,
+}
+
+/// Nazwy z treści funkcji dostępne w jej wyrażeniach i zapytaniach. W planie są parametrami.
+pub trait Names {
+    /// `$i` (od 0).
+    fn param(&self, i: usize) -> Result<Typed>;
+    fn find(&self, table: Option<&Name>, name: &Name) -> Result<Option<Typed>>;
+    fn conflict(&self) -> Conflict;
+}
+
+/// Argumenty funkcji. W planie treści w języku SQL są parametrami o tym samym numerze.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Vars {
     /// Nazwa funkcji: argument można też napisać jako `funkcja.argument`.
@@ -52,18 +131,21 @@ pub struct Vars {
     pub list: Vec<(String, DataType)>,
 }
 
-impl Vars {
-    pub fn param(&self, i: usize) -> Result<Typed> {
+impl Names for Vars {
+    fn param(&self, i: usize) -> Result<Typed> {
         let (_, ty) = self.list.get(i).ok_or_else(|| sql_err("42P02", format!("there is no parameter ${}", i + 1)))?;
         Ok((Bound::Param(i), Ty::Is(*ty), Derivation::for_ty(Ty::Is(*ty))))
     }
 
-    pub fn find(&self, table: Option<&Name>, name: &Name) -> Option<Typed> {
+    fn find(&self, table: Option<&Name>, name: &Name) -> Result<Option<Typed>> {
         if table.is_some_and(|t| t.text != self.owner) {
-            return None;
+            return Ok(None);
         }
-        let i = self.list.iter().position(|(n, _)| !n.is_empty() && *n == name.text)?;
-        self.param(i).ok()
+        self.list.iter().position(|(n, _)| !n.is_empty() && *n == name.text).map(|i| self.param(i)).transpose()
+    }
+
+    fn conflict(&self) -> Conflict {
+        Conflict::Column
     }
 }
 
@@ -74,10 +156,14 @@ impl std::fmt::Debug for Function {
 }
 
 impl Function {
-    /// `None`, gdy treść nie jest pojedynczym zapytaniem.
-    pub fn new(vars: Vars, returns: DataType, volatility: Volatility, strict: bool, body: String) -> Option<Function> {
-        let parsed = parser::parse(&body).ok()?;
-        matches!(parsed.stmt, Statement::Select(_)).then_some(Function { vars, returns, volatility, strict, body, parsed })
+    /// Parsuje treść. `returns` = `None` to `void`.
+    pub fn new(vars: Vars, returns: Option<DataType>, volatility: Volatility, strict: bool, language: Language, body: String) -> Result<Function> {
+        let _guard = Guard::new();
+        let code = match language {
+            Language::Sql => Code::Sql(Box::new(sql_body(&body, returns, vars.list.len())?)),
+            Language::PlPgSql => Code::PlPgSql(Box::new(parser::plpgsql::parse(&body, &vars, returns.is_none())?)),
+        };
+        Ok(Function { vars, returns: returns.unwrap_or(DataType::Text), volatility, strict, void: returns.is_none(), language, body, code })
     }
 
     pub fn name(&self) -> &str {
@@ -92,13 +178,41 @@ impl Function {
     pub fn signature(&self) -> String {
         signature(self.name(), self.types())
     }
+}
 
-    fn query(&self) -> &Select {
-        match &self.parsed.stmt {
-            Statement::Select(s) => s,
-            _ => unreachable!("checked in Function::new"),
-        }
+/// Zapytanie będące treścią funkcji w języku SQL.
+fn query(parsed: &Parsed) -> &Select {
+    match &parsed.stmt {
+        Statement::Select(s) => s,
+        _ => unreachable!("checked in sql_body"),
     }
+}
+
+fn sql_body(body: &str, returns: Option<DataType>, args: usize) -> Result<Parsed> {
+    let parsed = parser::parse(body)?;
+    match &parsed.stmt {
+        Statement::Select(s) if !s.with.iter().any(|c| c.dml.is_some()) => {}
+        Statement::Empty => {
+            let shown = returns.map_or("void", |t| t.base_name());
+            let mut e = sql_err("42P13", format!("return type mismatch in function declared to return {shown}"));
+            set_detail(&mut e, "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.".into());
+            return Err(e);
+        }
+        _ => return Err(sql_err("0A000", "a function that is not a single SELECT is not supported yet")),
+    }
+    check_query(&parsed, args)?;
+    Ok(parsed)
+}
+
+/// Czego nie może zawierać zapytanie w treści funkcji, w każdym języku.
+pub fn check_query(parsed: &Parsed, args: usize) -> Result<()> {
+    if parsed.sequences || parsed.lock.is_some() {
+        return Err(sql_err("0A000", "a function with nextval(), setval(), pg_create_restore_point() or FOR UPDATE is not supported yet"));
+    }
+    if parsed.params > args {
+        return Err(sql_err("42P02", format!("there is no parameter ${}", parsed.params)));
+    }
+    Ok(())
 }
 
 fn signature(name: &str, types: impl Iterator<Item = DataType>) -> String {
@@ -250,7 +364,7 @@ pub struct Host<'a> {
     pub private: bool,
     /// `now()`: chwila rozpoczęcia transakcji.
     pub now: OnceLock<i64>,
-    /// Adres na stosie przy pierwszym z wywołań jednego w drugim.
+    /// Początek liczenia stosu ([`stack_base`]), ten sam dla wywołań jednego w drugim.
     pub base: Option<usize>,
 }
 
@@ -259,37 +373,45 @@ impl<'a> Host<'a> {
         Host { shared, private, now: now.map_or_else(OnceLock::new, OnceLock::from), base: None }
     }
 
+    /// To samo dla treści funkcji: ta sama chwila `now()` i początek stosu.
+    pub fn nested(&self, now: i64, base: usize) -> Host<'a> {
+        Host { shared: self.shared, private: self.private, now: OnceLock::from(now), base: Some(base) }
+    }
+
     /// Wykonuje treść funkcji; wynik to pierwsza kolumna pierwszego wiersza albo NULL.
     #[inline(never)]
     pub fn call(&self, source: &mut dyn PageRead, settings: &Settings, f: &Function, args: Vec<Value>) -> Result<Value> {
         interrupt::check()?;
-        let marker = 0u8;
-        let here = std::ptr::from_ref(&marker).addr();
-        let base = self.base.unwrap_or(here);
-        if base.abs_diff(here) > MAX_STACK {
-            return Err(sql_err("54001", "stack depth limit exceeded")
-                .with_hint("Function calls are nested too deeply; check the recursive function for a missing end condition."));
-        }
+        let base = self.base.unwrap_or_else(stack_base);
+        check_stack(base)?;
+        let _guard = Guard::new();
         let now = *self.now.get_or_init(super::now);
-        self.run(source, settings, f, args, now, base).map_err(without_position)
+        match &f.code {
+            Code::Sql(parsed) => self.run(source, settings, f, parsed, args, now, base),
+            Code::PlPgSql(code) => plpgsql::call(self, source, settings, f, code, args, now, base),
+        }
+        .map_err(without_position)
     }
 
-    fn run(&self, source: &mut dyn PageRead, settings: &Settings, f: &Function, args: Vec<Value>, now: i64, base: usize) -> Result<Value> {
-        let plan = self.plan(source, settings, f, now)?;
-        let host = Host { shared: self.shared, private: self.private, now: OnceLock::from(now), base: Some(base) };
-        let cx = Cx::with_params(Source::Borrowed(source), args.into()).with_settings(settings).with_host(host);
+    #[allow(clippy::too_many_arguments)]
+    fn run(&self, source: &mut dyn PageRead, settings: &Settings, f: &Function, parsed: &Parsed, args: Vec<Value>, now: i64, base: usize) -> Result<Value> {
+        let plan = self.plan(source, settings, f, parsed, now)?;
+        let cx = Cx::with_params(Source::Borrowed(source), args.into()).with_settings(settings).with_host(self.nested(now, base));
         let first = Query::new(plan).next(&cx)?;
+        if f.void {
+            return Ok(Value::Null);
+        }
         let value = first.and_then(|row| row.into_iter().next()).unwrap_or(Value::Null);
         cast(value, f.returns, false)
     }
 
     /// Plan treści: zapamiętany w opisie funkcji albo nowy.
     #[inline(never)]
-    fn plan(&self, source: &mut dyn PageRead, settings: &Settings, f: &Function, now: i64) -> Result<Arc<plan::SelectPlan>> {
+    fn plan(&self, source: &mut dyn PageRead, settings: &Settings, f: &Function, parsed: &Parsed, now: i64) -> Result<Arc<plan::SelectPlan>> {
         let version = source.header().schema_version;
-        let cached = f.parsed.reusable && !self.private;
+        let cached = parsed.reusable && !self.private;
         if cached
-            && let Some(k) = &*f.parsed.plan.read().unwrap_or_else(|e| e.into_inner())
+            && let Some(k) = &*parsed.plan.read().unwrap_or_else(|e| e.into_inner())
             && k.key.fits(version, &settings.zone, &[])
         {
             return Ok(k.plan.clone());
@@ -297,16 +419,34 @@ impl<'a> Host<'a> {
         let clock = OnceCell::from(now);
         let env = Env { shared: self.shared, params: &[], now: &clock, private: self.private, settings, ctes: None, changes: None, deferred: None };
         let session = Session::new(source, &self.shared.objects, self.private, false);
-        let (plan, columns) = plan::select(Context { vars: Some(&f.vars), ..env.context(&session) }, f.query(), &[])?;
+        let (plan, columns) = plan::select(Context { vars: Some(&f.vars), ..env.context(&session) }, query(parsed), &[])?;
         // tabela zmieniona od utworzenia funkcji mogła zmienić typ wyniku
         check_result(f, &columns)?;
         let plan = Arc::new(plan);
         if cached && !session.volatile() {
             let key = PlanKey::new(version, &settings.zone, &[]);
-            *f.parsed.plan.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(SharedPlan { key, plan: plan.clone(), columns: columns.into(), clock: false }));
+            *parsed.plan.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(SharedPlan { key, plan: plan.clone(), columns: columns.into(), clock: false }));
         }
         Ok(plan)
     }
+}
+
+#[inline(never)]
+fn stack_address() -> usize {
+    let marker = 0u8;
+    std::ptr::from_ref(&marker).addr()
+}
+
+/// Pilnuje limitu stosu ([`MAX_STACK`]); `base` = adres z [`stack_base`].
+#[inline(never)]
+pub fn check_stack(base: usize) -> Result<()> {
+    if base.abs_diff(stack_address()) > MAX_STACK { Err(too_deep()) } else { Ok(()) }
+}
+
+#[cold]
+fn too_deep() -> Error {
+    sql_err("54001", "stack depth limit exceeded")
+        .with_hint("Function calls are nested too deeply; check the recursive function for a missing end condition.")
 }
 
 /// Miejsce błędu odnosi się do treści funkcji, a nie do instrukcji, którą wysłała aplikacja.
@@ -318,6 +458,9 @@ fn without_position(mut e: Error) -> Error {
 }
 
 fn check_result(f: &Function, columns: &[super::exec::ColumnInfo]) -> Result<()> {
+    if f.void {
+        return Ok(());
+    }
     let detail = match columns {
         [c] if can_cast(c.data_type, f.returns, false) => return Ok(()),
         [c] => format!("Actual return type is {}.", c.data_type.base_name()),
@@ -351,24 +494,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
         list.push((text.into(), ty.general()));
     }
     let vars = Vars { owner: name.text.clone(), list };
-    // najpierw samo parsowanie, żeby błąd składni w treści miał swój komunikat
-    let parsed = parser::parse(&c.body).map_err(without_position)?;
-    match &parsed.stmt {
-        Statement::Select(s) if !s.with.iter().any(|c| c.dml.is_some()) => {}
-        Statement::Empty => {
-            let mut e = sql_err("42P13", format!("return type mismatch in function declared to return {}", c.returns.general().base_name()));
-            set_detail(&mut e, "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.".into());
-            return Err(e);
-        }
-        _ => return Err(sql_err("0A000", "a function that is not a single SELECT is not supported yet")),
-    }
-    if parsed.sequences || parsed.lock.is_some() {
-        return Err(sql_err("0A000", "a function with nextval(), setval(), pg_create_restore_point() or FOR UPDATE is not supported yet"));
-    }
-    if parsed.params > vars.list.len() {
-        return Err(sql_err("42P02", format!("there is no parameter ${}", parsed.params)));
-    }
-    let new = Function { vars, returns: c.returns.general(), volatility: c.volatility, strict: c.strict, body: c.body.clone(), parsed };
+    let new = Function::new(vars, c.returns.map(DataType::general), c.volatility, c.strict, c.language, c.body.clone()).map_err(without_position)?;
     let mut variants = catalog::load_functions(&mut *w, &name.text)?;
     let old = variants.iter().position(|f| f.types().eq(new.types())).map(|i| variants.swap_remove(i));
     if let Some(old) = &old {
@@ -376,7 +502,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
             return Err(sql_err_at("42723", format!("function \"{}\" already exists with same argument types", name.text), name.pos));
         }
         let hint = format!("Use DROP FUNCTION {} first.", old.signature());
-        if old.returns != new.returns {
+        if (old.returns, old.void) != (new.returns, new.void) {
             return Err(sql_err("42P13", "cannot change return type of existing function").with_hint(hint));
         }
         let renamed = old.vars.list.iter().zip(&new.vars.list).find(|(o, n)| !o.0.is_empty() && o.0 != n.0);
@@ -386,10 +512,17 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     }
     // treść może wołać tę samą funkcję, więc najpierw zapis, potem sprawdzenie; błąd i tak cofa całą instrukcję
     catalog::save_function(w, &new)?;
+    let _guard = Guard::new();
     let session = Session::new(w, &env.shared.objects, true, false);
     let env = Env { params: &[], ctes: None, ..env };
-    let (_, columns) = plan::select(Context { vars: Some(&new.vars), ..env.context(&session) }, new.query(), &[]).map_err(without_position)?;
-    check_result(&new, &columns)?;
+    match &new.code {
+        Code::Sql(parsed) => {
+            let (_, columns) = plan::select(Context { vars: Some(&new.vars), ..env.context(&session) }, query(parsed), &[]).map_err(without_position)?;
+            check_result(&new, &columns)?;
+        }
+        // jak w PostgreSQL: zapytania w treści wiążemy dopiero przy wykonaniu, więc tabele mogą powstać później
+        Code::PlPgSql(code) => code.check(&session).map_err(without_position)?,
+    }
     drop(session);
     // Widok zapamiętuje funkcję tekstem, więc lepiej pasujący wariant po cichu zmieniłby jego znaczenie.
     if old.is_none()

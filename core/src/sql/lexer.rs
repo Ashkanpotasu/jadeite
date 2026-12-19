@@ -134,6 +134,11 @@ impl Lexer<'_> {
             self.take_while(is_word);
             return Ok(Tok::Word(truncate_name(self.sql[pos..self.i].to_ascii_lowercase())));
         }
+        if c == b'.' && self.peek(1) == b'.' {
+            // zakres w pętli PL/pgSQL: `1..10`
+            self.i += 2;
+            return Ok(Tok::Op(".."));
+        }
         if c.is_ascii_digit() || (c == b'.' && self.peek(1).is_ascii_digit()) {
             return self.number(pos);
         }
@@ -210,7 +215,7 @@ impl Lexer<'_> {
 
     fn number(&mut self, pos: usize) -> Result<Tok> {
         self.take_while(|c| c.is_ascii_digit());
-        if self.peek(0) == b'.' {
+        if self.peek(0) == b'.' && self.peek(1) != b'.' {
             self.i += 1;
             self.take_while(|c| c.is_ascii_digit());
         }

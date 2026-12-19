@@ -117,6 +117,16 @@ impl Array {
         self.items
     }
 
+    /// Kolejne elementy (`depth` = 0) albo podtablice z ostatnich `depth` wymiarów (`FOREACH ... SLICE`).
+    pub(crate) fn slices(self, depth: usize) -> Result<Vec<Value>> {
+        if depth == 0 {
+            return Ok(self.items);
+        }
+        let dims = &self.dims[self.dims.len().saturating_sub(depth)..];
+        let size = dims.iter().map(|d| d.len as usize).product::<usize>().max(1);
+        self.items.chunks(size).map(|c| Ok(Array::with_dims(self.elem, dims.to_vec(), c.to_vec())?.into())).collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }

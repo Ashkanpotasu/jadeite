@@ -3,7 +3,7 @@
 
 use std::cell::OnceCell;
 
-use super::ast::{Action, CheckOption, Deferral, Identity, Volatility};
+use super::ast::{Action, CheckOption, Deferral, Identity, Language, Volatility};
 use super::catalog::{self, Column, Table};
 use super::expr::{Binder, Session};
 use super::interval::IntervalFields;
@@ -227,11 +227,13 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         // `specific_name` w PostgreSQL to nazwa z numerem wewnętrznym; u nas nazwa z typami, gotowa do `DROP FUNCTION`
         "routines" => {
             for f in catalog::load_all_functions(p)? {
-                let (data_type, udt_schema) = type_names(f.returns);
-                rows.push([&full(&f.signature())[..], &full(f.name()), &[text("FUNCTION"), text(data_type)], &[text(CATALOG), text(udt_schema), text(f.returns.udt_name())], &[
-                    text("SQL"),
+                let (data_type, udt_schema) = if f.void { ("void", "pg_catalog") } else { type_names(f.returns) };
+                let udt_name = if f.void { "void" } else { f.returns.udt_name() };
+                let language = if f.language == Language::Sql { "SQL" } else { "PLPGSQL" };
+                rows.push([&full(&f.signature())[..], &full(f.name()), &[text("FUNCTION"), text(data_type)], &[text(CATALOG), text(udt_schema), text(udt_name)], &[
+                    text(if f.language == Language::Sql { "SQL" } else { "EXTERNAL" }),
                     text(&f.body),
-                    text("SQL"),
+                    text(language),
                     yes(f.volatility == Volatility::Immutable),
                     text("MODIFIES"),
                     yes(f.strict),

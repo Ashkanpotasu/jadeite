@@ -189,6 +189,7 @@ mod tests {
             "CREATE TABLE q (id INT PRIMARY KEY, pos INT UNIQUE DEFERRABLE, up INT REFERENCES q DEFERRABLE INITIALLY DEFERRED)",
             "INSERT INTO q SELECT g, g, g FROM generate_series(1, 200) g",
             "CREATE FUNCTION total(n int) RETURNS bigint LANGUAGE sql AS 'SELECT sum(c.id) FROM c JOIN t ON t.id = c.t WHERE c.id < n'",
+            "CREATE FUNCTION next_total(n int) RETURNS bigint LANGUAGE plpgsql AS 'DECLARE r record; s bigint := 0; BEGIN FOR r IN SELECT id FROM c WHERE id < n LOOP s := s + r.id; END LOOP; RETURN s; END'",
             "CREATE MATERIALIZED VIEW m AS SELECT a AS id, count(*) AS n FROM t JOIN c ON c.t = t.id GROUP BY a",
         ] {
             db.execute(sql, &[]).unwrap();
@@ -201,6 +202,7 @@ mod tests {
             "MERGE INTO t USING (SELECT * FROM c) x ON t.id = x.id WHEN MATCHED THEN UPDATE SET s = 'merged' WHEN NOT MATCHED THEN INSERT (id) VALUES (x.id + 2000)",
             "WITH d AS (DELETE FROM t WHERE id % 50 = 1 RETURNING *), u AS (UPDATE t SET a = a + 5000 WHERE id % 50 = 2) INSERT INTO t SELECT id + 5000, a + 20000, s FROM d",
             "UPDATE t SET a = a + 100000 + total(id) WHERE id % 40 = 3 AND total(id) > 10",
+            "UPDATE t SET a = a + 1000000 + next_total(id) WHERE id % 40 = 4",
             "DELETE FROM t WHERE id % 5 = 0",
             "UPDATE q SET pos = 201 - pos, up = up % 100 + 1",
             "ALTER TABLE q ADD UNIQUE (id, up) INITIALLY DEFERRED",
@@ -261,6 +263,9 @@ mod tests {
         let db = Db::memory().unwrap();
         db.execute("CREATE TABLE t (id INT)", &[]).unwrap();
         db.execute("INSERT INTO t SELECT g FROM generate_series(1, 3000) g", &[]).unwrap();
+        let spin = "BEGIN CASE n WHEN 0 THEN LOOP END LOOP; WHEN 1 THEN WHILE true LOOP END LOOP; WHEN 2 THEN <<a>> LOOP LOOP CONTINUE a; END LOOP; END LOOP; \
+                    ELSE PERFORM * FROM generate_series(1, 4000000000); END CASE; RETURN 1; END";
+        db.execute(&format!("CREATE FUNCTION spin(n int) RETURNS int LANGUAGE plpgsql AS '{spin}'"), &[]).unwrap();
         for sql in [
             "SELECT count(*) FROM generate_series(1, 4000000000) g",
             "SELECT count(*) FROM t a, t b, t c WHERE a.id + b.id + c.id = 0",
@@ -271,6 +276,11 @@ mod tests {
             "SELECT min(g) OVER (ORDER BY g ROWS BETWEEN 50000 PRECEDING AND CURRENT ROW) FROM generate_series(1, 200000) g",
             "SELECT (SELECT count(*) FROM t b WHERE b.id > a.id) FROM t a, t c",
             "INSERT INTO t SELECT g FROM generate_series(1, 2000000000) g",
+            "SELECT spin(0)",
+            "SELECT spin(1)",
+            "SELECT spin(2)",
+            "SELECT spin(3)",
+            "INSERT INTO t SELECT spin(0)",
         ] {
             let run = || match sql.starts_with("INSERT") {
                 true => db.execute(sql, &[]).map(drop),
