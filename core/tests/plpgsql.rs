@@ -1035,10 +1035,12 @@ fn schema_changes_inside_blocks() {
 /// Głębokość rekurencji rośnie razem ze stosem wątku (21i), a mały stos kończy się `54001`, nie awarią procesu.
 #[test]
 fn recursion_scales_with_thread_stack() {
+    // glibc używa z powrotem stosów z cache do 4× większych niż żądane (`nptl/allocatestack.c`),
+    // więc `small = 256 KiB` nie dostanie domyślnego stosu 2 MiB, a `medium = 2 MiB` uruchamia się przed `large = 4 MiB`.
     let (small, medium, large) = if cfg!(debug_assertions) {
         (2 << 20, 4 << 20, 8 << 20)
     } else {
-        (256 << 10, 1 << 20, 2 << 20)
+        (256 << 10, 2 << 20, 4 << 20)
     };
     let max_depth = |stack: usize| {
         std::thread::Builder::new()
@@ -1054,7 +1056,7 @@ fn recursion_scales_with_thread_stack() {
                 // najpierw nieskończona rekurencja na tym stosie musi dać 54001
                 assert_eq!(fail(&db, "SELECT down(100000)").code, "54001");
                 let mut lo = 0i32;
-                let mut hi = 1000i32;
+                let mut hi = 2000i32;
                 while lo < hi {
                     let mid = (lo + hi + 1) / 2;
                     let ok = db.query(&format!("SELECT down({mid})"), &[]).and_then(|mut r| r.next().unwrap()).is_ok();
@@ -1076,7 +1078,7 @@ fn recursion_scales_with_thread_stack() {
     assert!(d_small < d_medium, "expected small ({d_small}) < medium ({d_medium})");
     assert!(d_medium < d_large, "expected medium ({d_medium}) < large ({d_large})");
     if !cfg!(debug_assertions) {
-        assert!(d_large as f64 >= d_medium as f64 * 1.8, "expected 2 MiB depth ({d_large}) >= 1.8x 1 MiB depth ({d_medium})");
+        assert!(d_large as f64 >= d_medium as f64 * 1.8, "expected 4 MiB depth ({d_large}) >= 1.8x 2 MiB depth ({d_medium})");
     }
 }
 

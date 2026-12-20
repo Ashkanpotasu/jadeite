@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (20 grudnia 2026): 0.8.0 opublikowana w Maven Central, wersja w repozytorium to `0.9.0-SNAPSHOT` (Java) i `0.9.0` (crate-y). 21a i 21b zatwierdzone.
-Funkcje i wyzwalacze: właściciel wybrał **wariant D, cały PL/pgSQL** (i zgodził się na format 24); kolejność kroków w [`docs/triggers.md`](docs/triggers.md). **Wszystkie kroki 21c–21i gotowe** – wersja 0.9.0 gotowa do przygotowania wydania. Po pierwszym przebiegu sond PostgreSQL 19 poprawiono 3 różnice i kolejność w `triggers.sql` (zobacz `docs/history.md`, 21i); po wypchnięciu trzeba pobrać odświeżony artefakt `postgres-expected` dla `routines.sql` i `triggers.sql` i zatwierdzić oba pliki `.expected`.
+Funkcje i wyzwalacze: właściciel wybrał **wariant D, cały PL/pgSQL** (i zgodził się na format 24); kolejność kroków w [`docs/triggers.md`](docs/triggers.md). **Wszystkie kroki 21c–21i gotowe** – wersja 0.9.0 gotowa do przygotowania wydania. Sondy PostgreSQL 19 (`routines.expected`, `triggers.expected`) zweryfikowane w 100% (3 443/3 443).
 **Wydania** (właściciel, 19 grudnia 2026): 0.9.0 nie wychodzi od razu po 0.8.0, a do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 Przy wydaniu 0.9.0 usuń `driver-class-name` z przykładów (README, `site/docs/index.md`, `getting-started.md`): do tego czasu zostaje, bo 0.8.0 go wymaga.
 

@@ -2067,10 +2067,12 @@ class DriverTest {
             exec(c, "CREATE FUNCTION down(n int) RETURNS int LANGUAGE plpgsql AS $$\n"
                     + "BEGIN IF n <= 0 THEN RETURN 0; END IF; RETURN 1 + down(n - 1); END $$");
         }
+        // glibc na Linuksie (szczególnie arm64 z domyślnym stosem JVM 2 MiB) potrafi oddać dla 512 KiB stos z cache
+        // do 4× większy (2 MiB), dlatego większy wątek ma 6 MiB, żeby `large > 2 * small` działało stabilnie.
         int small = measureJavaRecursion(512 * 1024);
-        int large = measureJavaRecursion(2 * 1024 * 1024);
+        int large = measureJavaRecursion(6 * 1024 * 1024);
         assertTrue(small > 0, "expected 512 KiB thread to reach >0 levels, got " + small);
-        assertTrue(large > small * 2, "expected 2 MiB thread (" + large + ") > 2x 512 KiB thread (" + small + ")");
+        assertTrue(large > small * 2, "expected 6 MiB thread (" + large + ") > 2x 512 KiB thread (" + small + ")");
     }
 
     private int measureJavaRecursion(int stackSize) throws Exception {
@@ -2080,7 +2082,7 @@ class DriverTest {
             try (Connection c = open(); Statement s = c.createStatement()) {
                 SQLException inf = assertThrows(SQLException.class, () -> s.executeQuery("SELECT down(100000)"));
                 assertEquals("54001", inf.getSQLState());
-                int lo = 0, hi = 1000;
+                int lo = 0, hi = 2000;
                 while (lo < hi) {
                     int mid = (lo + hi + 1) / 2;
                     boolean ok;
