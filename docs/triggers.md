@@ -98,12 +98,15 @@ w kolejności nazw. Kaskady kluczy obcych też je uruchamiają. Wszystko jak w P
    - ✅ **21h2** funkcje w `CHECK`, `DEFAULT`, `USING` i indeksach;
    - ✅ **21h3** wyzwalacze `INSTEAD OF`, odkładane (`CONSTRAINT TRIGGER`), `TRUNCATE`, tabele przejściowe (`REFERENCING`).
 7. **21i** Test losowy wszystkich dróg zapisu, sonda zgodności z prawdziwym PostgreSQL w CI, metadane JDBC, pomiar wydajności, komunikaty `RAISE NOTICE`/`WARNING` jako `SQLWarning` i miejsce błędu w funkcji.
-   Także **głębsza rekurencja**: na pewno jedna z dwóch opcji, której właściciel jeszcze nie wybrał (19 grudnia 2026). Zapytaj przed rozpoczęciem:
-   - **mierzenie prawdziwego stosu wątku**: bez nowej zależności, ale osobny kod z `unsafe` dla Linuksa, macOS i Windowsa; głębokość zależy od `-Xss` (szacunek: 50–60 poziomów przy 1 MiB, ok. 180 przy 2 MiB);
-     chroni też wątki z mniejszym stosem niż zakładane dziś 256 KiB (zalecenie Claude);
-   - **biblioteka `stacker`**, która dokłada stos w trakcie: największa głębokość, ale nowa zależność z asemblerem na 8 platformach, podmiana stosu w wątku Javy i nadal potrzebny limit.
+   Także **głębsza rekurencja**: **mierzenie prawdziwego stosu wątku** (decyzja właściciela, 20 grudnia 2026). Zamiast stałego limitu 256 KiB baza sprawdza, ile stosu naprawdę zostało, i przerywa z `54001`,
+   zanim się skończy.
+   - Bez nowej zależności, ale osobny kod z `unsafe` dla Linuksa (glibc i musl), macOS i Windowsa. Gdy systemu nie da się zapytać, zostaje dzisiejszy stały limit.
+   - Głębokość zależy od `-Xss` (szacunek: 50–60 poziomów przy 1 MiB, ok. 180 przy 2 MiB; dziś ok. 30). Chroni też wątki ze stosem mniejszym niż zakładane dziś 256 KiB.
+   - Do zrobienia razem z tym: test na wątkach z małym i dużym stosem (Rust i Java), poprawka `deepest_inputs_fit_on_a_small_stack`, opis limitu i `-Xss` na stronie.
+   - Odrzucona na teraz: biblioteka `stacker`, która dokłada stos w trakcie. Daje największą głębokość, ale to nowa zależność z asemblerem na 8 platformach i podmiana stosu w wątku Javy, a limit i tak
+     byłby potrzebny. Głęboka rekurencja w funkcjach jest rzadka (drzewa czyta się przez `WITH RECURSIVE`). Można do niej wrócić później, bo żadna z opcji nie zmienia formatu pliku ani API.
 
-   Robimy to na końcu, bo kroki 21e–21g zmienią zużycie stosu. Nie dotyka formatu pliku ani API.
+   Robimy to na końcu, bo kroki 21e–21h zmieniały zużycie stosu.
 
 Czego jeszcze nie ma, daje `0A000` już przy `CREATE`. Wydajemy dopiero po kroku 7.
 
