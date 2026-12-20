@@ -5942,7 +5942,9 @@ fn deepest_inputs_fit_on_a_small_stack() {
     queries.push("CREATE FUNCTION loop_rec(n integer) RETURNS void LANGUAGE plpgsql AS 'DECLARE r record; BEGIN FOR r IN EXECUTE ''SELECT loop_rec(1)'' LOOP END LOOP; END'".into());
     queries.push("CREATE FUNCTION cursor_rec(n integer) RETURNS void LANGUAGE plpgsql AS 'DECLARE c CURSOR FOR SELECT cursor_rec(1); BEGIN OPEN c; END'".into());
     queries.push(format!("CREATE PROCEDURE do_rec() LANGUAGE plpgsql AS $p$ BEGIN DO $d$ {} $d$; END $p$", blocks("CALL do_rec();")));
-    let nested_do = (0..if cfg!(debug_assertions) { 500 } else { 150 })
+    // Na Linuksie glibc potrafi oddać dla 608 KiB stos 2 MiB z cache (4× więcej), gdzie 150 zagnieżdżonych `DO` się mieści;
+    // 600 przekracza zarówno 2 MiB w release, jak i 8 MiB w debug.
+    let nested_do = (0..600)
         .fold("BEGIN END".to_string(), |body, i| format!("BEGIN DO $d{i}$ {body} $d{i}$; END"));
     let nested_do = format!("DO $top$ {nested_do} $top$");
     let overflow = [
