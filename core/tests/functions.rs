@@ -160,7 +160,6 @@ fn definition_errors() {
         (create("f(a integer, a integer) RETURNS integer", "SELECT 1"), "42P13"),
         (create("f()", "SELECT 1"), "42P13"),
         (create("lower(a text) RETURNS text", "SELECT a"), "0A000"),
-        (create("f() RETURNS integer STABLE", "DELETE FROM t RETURNING a"), "0A000"),
         (create("f() RETURNS integer", "SELECT 1; UPDATE t SET a = 2"), "42P13"),
         (create("f() RETURNS missing", "SELECT 1"), "42704"),
         ("CREATE FUNCTION f() RETURNS integer AS 'SELECT 1'".into(), "42P13"),
@@ -179,6 +178,10 @@ fn definition_errors() {
     assert_eq!(e.detail.as_deref(), Some("Actual return type is text."));
     // nieudane CREATE nic nie zostawia
     assert_eq!(code(&db, "SELECT f()"), "42883");
+    // funkcja STABLE z DML: jak w PostgreSQL błąd dopiero przy wywołaniu
+    db.execute(&create("f() RETURNS integer STABLE", "DELETE FROM t RETURNING a"), &[]).unwrap();
+    assert_eq!(code(&db, "SELECT f()"), "0A000");
+    db.execute("DROP FUNCTION f()", &[]).unwrap();
     db.execute("DROP FUNCTION IF EXISTS missing, tax(integer), tax", &[]).unwrap();
     assert_eq!(code(&db, "SELECT tax(1, 1)"), "42883");
 }
@@ -517,8 +520,10 @@ fn sql_dml_and_writing_selects() {
         "CREATE FUNCTION wrap_add(p_id INT, p_v INT) RETURNS INT LANGUAGE sql AS $$ SELECT add_row(p_id, p_v) $$",
         "CREATE VIEW v_write AS SELECT id, touch_and_log(id) AS nv FROM t",
     ]);
-    assert_eq!(code(&db, "CREATE FUNCTION bad_stable() RETURNS INT STABLE LANGUAGE sql AS $$ INSERT INTO log VALUES ('no') RETURNING 1 $$"), "0A000");
-    assert_eq!(code(&db, "CREATE FUNCTION bad_imm_seq() RETURNS BIGINT IMMUTABLE LANGUAGE sql AS $$ SELECT nextval('s') $$"), "0A000");
+    db.execute("CREATE FUNCTION bad_stable() RETURNS INT STABLE LANGUAGE sql AS $$ INSERT INTO log VALUES ('no') RETURNING 1 $$", &[]).unwrap();
+    assert_eq!(code(&db, "SELECT bad_stable()"), "0A000");
+    db.execute("CREATE FUNCTION bad_imm_seq() RETURNS BIGINT IMMUTABLE LANGUAGE sql AS $$ SELECT nextval('s') $$", &[]).unwrap();
+    assert_eq!(code(&db, "SELECT bad_imm_seq()"), "0A000");
     db.execute("CREATE FUNCTION bad_indirect() RETURNS INT STABLE LANGUAGE sql AS $$ SELECT add_row(9, 9) $$", &[]).unwrap();
     assert_eq!(code(&db, "SELECT bad_indirect()"), "0A000");
 

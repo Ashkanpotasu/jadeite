@@ -270,9 +270,13 @@ impl Function {
         if return_type == ReturnType::Trigger && language == Language::Sql {
             return Err(sql_err("42P13", "SQL functions cannot return type trigger"));
         }
+        if return_type == ReturnType::Trigger && !head.params.is_empty() {
+            return Err(sql_err("42P13", "trigger functions cannot have declared arguments")
+                .with_hint("The arguments of the trigger can be accessed through TG_ARGV."));
+        }
         let _guard = Guard::new();
         let (code, direct_writes, mut calls) = match language {
-            Language::Sql => parse_sql_body(&body, &head, volatility).map_err(|e| {
+            Language::Sql => parse_sql_body(&body, &head).map_err(|e| {
                 let ctx = match &e {
                     Error::Sql(s) => match s.position {
                         Some(pos) => format!("SQL function \"{}\" near line {}", head.name, line_of_byte(&body, pos)),
@@ -394,7 +398,7 @@ fn declared(returns: ReturnType, row_of: Option<&str>) -> &str {
     }
 }
 
-fn parse_sql_body(body: &str, head: &Header, volatility: Volatility) -> Result<(Code, bool, Vec<String>)> {
+fn parse_sql_body(body: &str, head: &Header) -> Result<(Code, bool, Vec<String>)> {
     let args = head.params.iter().filter(|p| p.mode.is_input()).count();
     let mut stmts = parser::parse_many(body)?;
     let is_proc = head.returns == ReturnType::Procedure;
@@ -422,9 +426,6 @@ fn parse_sql_body(body: &str, head: &Header, volatility: Volatility) -> Result<(
         }
         check_query(p, args)?;
         if is_modifying(p) {
-            if volatility != Volatility::Volatile {
-                return Err(sql_err("0A000", "data-modifying statements and sequence functions are not allowed in a non-volatile function"));
-            }
             direct_writes = true;
         }
         parser::collect_calls(&p.stmt, &mut calls, &mut tables);
@@ -1113,7 +1114,7 @@ impl<'a> Host<'a> {
         let now = *self.now.get_or_init(super::now);
         let ro = self.read_only_fn || f.volatility != Volatility::Volatile;
         let Code::PlPgSql(code) = &f.code else {
-            return Err(sql_err("42804", format!("function {} must return type trigger", f.signature())));
+            return Err(sql_err("42P17", format!("function {} must return type trigger", f.signature())));
         };
         plpgsql::call_trigger(&self.nested(now, base, ro), source, settings, f, code, table_shape, meta, old, new, now, base)
             .map_err(without_position)

@@ -266,6 +266,11 @@ fn tg_variables_and_return_semantics() {
     assert_eq!(fail(&db, "SELECT meta()").code, "0A000");
     // funkcja SQL nie może zwracać trigger → 42P13
     assert_eq!(fail(&db, "CREATE FUNCTION sql_trig() RETURNS trigger LANGUAGE sql AS 'SELECT 1'").code, "42P13");
+    // funkcja wyzwalacza nie może mieć parametrów → 42P13
+    assert_eq!(fail(&db, "CREATE FUNCTION bad_sig(x INT) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$").code, "42P13");
+    // CREATE TRIGGER z funkcją niezwracającą trigger → 42P17
+    db.execute("CREATE FUNCTION non_trig() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$", &[]).unwrap();
+    assert_eq!(fail(&db, "CREATE TRIGGER trg_non_trig BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION non_trig()").code, "42P17");
 }
 
 #[test]

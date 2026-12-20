@@ -237,7 +237,7 @@ fn resolve_function(w: &mut dyn PageRead, env: Env, name: &Name) -> Result<Arc<F
         sql_err_at("42883", format!("function {}() does not exist", name.text), name.pos)
     })?;
     if !f.is_trigger() {
-        return Err(sql_err_at("42804", format!("function {} must return type trigger", name.text), name.pos));
+        return Err(sql_err_at("42P17", format!("function {} must return type trigger", name.text), name.pos));
     }
     Ok(f)
 }

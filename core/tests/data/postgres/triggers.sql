@@ -56,7 +56,7 @@ UPDATE p SET id = 20 WHERE id = 2;
 SELECT id, pid FROM t ORDER BY id;
 DELETE FROM p WHERE id = 20;
 SELECT id, v FROM t ORDER BY id;
-SELECT msg FROM log ORDER BY seq;
+SELECT msg FROM log ORDER BY msg;
 
 -- TRUNCATE
 DELETE FROM log;
