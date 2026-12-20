@@ -23,7 +23,10 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   and be overloaded by argument types. Arguments are used by name or as `$1`. `IMMUTABLE`/`STABLE`/`VOLATILE` and `STRICT` work as in PostgreSQL (writing in non-`VOLATILE` functions fails with `0A000`). `SELECT` statements that call writing functions (directly, through wrappers, or through views) are detected automatically and run with a writer (or fail with `25006` in read-only transactions). New views `information_schema.routines` and `information_schema.parameters`.
 - **PL/pgSQL functions:** `LANGUAGE plpgsql` with variables (`%TYPE`, `%ROWTYPE`, `record`, `CONSTANT`, `NOT NULL`), `IF`, `CASE`, `LOOP`, `WHILE`,
   `FOR` over numbers, queries and DML (`RETURNING`), `FOREACH`, `EXIT`/`CONTINUE`, `SELECT INTO [STRICT]`, `PERFORM`, `FOUND`, `GET DIAGNOSTICS ... ROW_COUNT`, `RAISE`, `ASSERT`, `RETURN`, data-modifying statements (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, modifying CTEs, `RETURNING ... INTO [STRICT]`), and sequences (`nextval`/`setval` in `VOLATILE` functions). Syntax is checked by `CREATE FUNCTION`; tables and columns
-  when the function runs, as in PostgreSQL. `RAISE NOTICE` and `WARNING` run, but the message is not delivered to the client.
+  when the function runs, as in PostgreSQL. `RAISE NOTICE`, `INFO` and `WARNING` messages are delivered to JDBC as `SQLWarning` (`Statement`, `ResultSet` and `Connection.getWarnings()`), and errors from functions and triggers include `Where:` context with line numbers (also exposed via `PG_EXCEPTION_CONTEXT` in `GET STACKED DIAGNOSTICS`).
+  `IF [NOT] EXISTS (SELECT ...)` plans are cached across loop iterations.
+- **Function and PL/pgSQL recursion scales with the thread stack:** Jadeite measures the real remaining OS thread stack (macOS, Linux glibc/musl, Windows; falling back to the fixed limit if the OS cannot be queried) and fails with `54001` before running out of stack. Raising the Java thread stack (`-Xss`) allows deeper recursion.
+- **Routine metadata in JDBC:** `DatabaseMetaData.getFunctions`, `getFunctionColumns`, `getProcedures` and `getProcedureColumns`.
 - **Error handling, dynamic SQL and cursors in PL/pgSQL:** `EXCEPTION WHEN` blocks (by condition name, `SQLSTATE` or `OTHERS`) that undo the changes of the failed block, `SQLSTATE` and `SQLERRM`,
   `GET STACKED DIAGNOSTICS`, `RAISE` without arguments; `EXECUTE ... [INTO [STRICT]] [USING]`, also in `FOR` loops; cursors with `OPEN`, `FETCH`, `MOVE`, `CLOSE`, arguments and `SCROLL`; and schema changes
   (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `REFRESH`, `REINDEX`) directly in the body. Changing a table that the running statement is using fails with `55006`.
@@ -50,6 +53,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 ### Changed
 
 - **File format 24** (stores functions and triggers). Older files open without conversion, but a file changed by 0.9.0 cannot be opened by 0.8.0 or earlier.
+- **Wire protocol 22** (delivers `SQLWarning` notices and error `Where:` context across FFI, TCP server and JDBC). Upgrade server and clients together in server mode.
 - Flyway `clean` also drops functions and procedures.
 
 ### Fixed

@@ -30,7 +30,7 @@ use wire::{In, Out, Params, sql_error};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Wersja protokołu między tą biblioteką a `Engine.PROTOCOL`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 21;
+pub const PROTOCOL: u32 = 22;
 
 /// Flaga `jd_execute`: zapytanie o metadane (protokół 10).
 const CATALOG: u32 = 1;
@@ -274,8 +274,8 @@ fn reply(out_len: *mut usize, f: impl FnOnce(&mut Out) -> Result<(), Error>) -> 
     Box::into_raw(buf.into_boxed_slice()).cast::<u8>()
 }
 
-/// Wiersze z wyniku do bufora: `[n u32][wiersze][jest dalej u8]`. Zwraca, czy wynik się skończył.
-fn fetch_into(out: &mut Out, cursor: &mut Cursor, max: u32) -> Result<bool, Error> {
+/// Wiersze z wyniku do bufora: `[n u32][wiersze]`. Zwraca, czy wynik się skończył.
+fn fetch_rows(out: &mut Out, cursor: &mut Cursor, max: u32) -> Result<bool, Error> {
     let count_at = out.0.len();
     out.u32(0);
     let start = out.0.len();
@@ -296,7 +296,6 @@ fn fetch_into(out: &mut Out, cursor: &mut Cursor, max: u32) -> Result<bool, Erro
         }
     }
     out.0[count_at..count_at + 4].copy_from_slice(&n.to_le_bytes());
-    out.u8(u8::from(!done));
     Ok(done)
 }
 
@@ -357,8 +356,9 @@ pub unsafe extern "C" fn jd_close(conn: u64, out_len: *mut usize) -> *mut u8 {
     })
 }
 
-/// Wykonuje instrukcję. `params` = `[n u32][wartości]`. Odpowiedź: `[0][liczba wierszy u64]`
-/// albo `[1][uchwyt wyniku u64, 0 = cały w odpowiedzi][n u32][kolumny][pierwsza porcja wierszy]`.
+/// Wykonuje instrukcję. `params` = `[n u32][wartości]`. Odpowiedź: `[0][liczba wierszy u64][ostrzeżenia]`
+/// albo `[1][uchwyt wyniku u64, 0 = cały w odpowiedzi][n u32][kolumny][pierwsza porcja wierszy]`
+/// (gdzie porcja kończy się `[ostrzeżenia][jest dalej u8]`).
 /// `flags`: bit [`CATALOG`] = zapytanie `DatabaseMetaData` (widoki zmaterializowane widoczne w `information_schema`),
 /// bit [`CANCELLED`]. `statement` = numer instrukcji dla [`jd_cancel`] (nadaje sterownik, niezerowy), `timeout` = limit czasu
 /// w milisekundach (0 = bez), wspólny dla wykonania i czytania wyniku.
@@ -388,31 +388,40 @@ pub unsafe extern "C" fn jd_execute(
             interrupt.cancel();
         }
         let mut active = Active { interrupt, left: (timeout > 0).then(|| Duration::from_millis(timeout)) };
-        let outcome = active.run(|| match flags & CATALOG != 0 {
-            true => jadeite::catalog_scope(|| lock(&c).execute(sql, params)),
-            false => lock(&c).execute(sql, params),
-        })?;
-        match outcome {
-            Outcome::Count(n) => {
-                out.u8(0);
-                out.u64(n);
-            }
-            Outcome::Rows(mut cursor) => {
-                out.u8(1);
-                let id_at = out.0.len();
-                out.u64(0);
-                cursor.with_columns(|columns| {
-                    out.u32(columns.len() as u32);
-                    columns.iter().for_each(|c| out.column(c));
-                });
-                let done = active.run(|| fetch_into(out, &mut cursor, fetch));
-                if matches!(done, Ok(false)) {
-                    let id = register(Handle::Cursor(Arc::new(Mutex::new(Open { cursor, active }))));
-                    out.0[id_at..id_at + 8].copy_from_slice(&id.to_le_bytes());
+        let (exec_res, notices) = jadeite::collect_notices(|| -> Result<(Option<u64>, bool), Error> {
+            let outcome = active.run(|| match flags & CATALOG != 0 {
+                true => jadeite::catalog_scope(|| lock(&c).execute(sql, params)),
+                false => lock(&c).execute(sql, params),
+            })?;
+            match outcome {
+                Outcome::Count(n) => {
+                    out.u8(0);
+                    out.u64(n);
+                    Ok((None, true))
                 }
-                // skończony wynik wolno porzucić bez blokady rejestru baz: `c` trzyma połączenie, a ono bazę
-                done?;
+                Outcome::Rows(mut cursor) => {
+                    out.u8(1);
+                    let id_at = out.0.len();
+                    out.u64(0);
+                    cursor.with_columns(|columns| {
+                        out.u32(columns.len() as u32);
+                        columns.iter().for_each(|c| out.column(c));
+                    });
+                    let done = active.run(|| fetch_rows(out, &mut cursor, fetch));
+                    if matches!(done, Ok(false)) {
+                        let id = register(Handle::Cursor(Arc::new(Mutex::new(Open { cursor, active }))));
+                        out.0[id_at..id_at + 8].copy_from_slice(&id.to_le_bytes());
+                    }
+                    // skończony wynik wolno porzucić bez blokady rejestru baz: `c` trzyma połączenie, a ono bazę
+                    Ok((Some(0), done?))
+                }
             }
+        });
+        let (rows, done) = exec_res?;
+        out.notices(&notices);
+        if rows.is_some() {
+            // `jest dalej` zostaje na samym końcu, bo `JadeiteServer` sprawdza ostatni bajt odpowiedzi `FETCH`.
+            out.u8(u8::from(!done));
         }
         Ok(())
     })
@@ -420,7 +429,7 @@ pub unsafe extern "C" fn jd_execute(
 
 /// Wykonuje wsad jednakowych instrukcji (JDBC `executeBatch`) jednym wywołaniem – bez osobnej odpowiedzi,
 /// uchwytu przerywania i blokady połączenia na wiersz. `params` = `[wiersze u32][na wiersz: długość u32 + parametry]`.
-/// Odpowiedź: `[wykonane u32][liczby wierszy u64 × wykonane][błąd u8][gdy 1: błąd jak w reszcie funkcji]`;
+/// Odpowiedź: `[wykonane u32][liczby wierszy u64 × wykonane][ostrzeżenia][błąd u8][gdy 1: błąd jak w reszcie funkcji]`;
 /// błąd dotyczy wiersza o numerze `wykonane` (licząc od 0), dalsze wiersze nie są wykonywane.
 /// Limit czasu dotyczy każdego wiersza osobno, jak przy wywołaniach pojedynczych. `batch` = numer użyty tylko dla tego wsadu
 /// (także dla kolejnych jego części): `jd_cancel` z tym numerem działa również, gdy przyszedł przed wywołaniem.
@@ -450,7 +459,7 @@ pub unsafe extern "C" fn jd_execute_batch(
         out.u32(0);
         let mut done = 0u32;
         let mut failure = None;
-        {
+        let (batch_res, notices) = jadeite::collect_notices(|| -> Result<(), Error> {
             let mut conn = lock(&c);
             while let Some(params) = rows.next_params()? {
                 active.left = per_row; // limit czasu liczy się dla każdego wiersza osobno
@@ -469,8 +478,11 @@ pub unsafe extern "C" fn jd_execute_batch(
                     }
                 }
             }
-        }
+            Ok(())
+        });
+        batch_res?;
         out.0[done_at..done_at + 4].copy_from_slice(&done.to_le_bytes());
+        out.notices(&notices);
         match failure {
             None => out.u8(0),
             Some(e) => {
@@ -524,7 +536,7 @@ pub unsafe extern "C" fn jd_cancel(conn: u64, statement: u64, out_len: *mut usiz
     })
 }
 
-/// Następna porcja wierszy: `[n u32][wiersze][jest dalej u8]`. Skończony albo błędny wynik
+/// Następna porcja wierszy: `[n u32][wiersze][ostrzeżenia][jest dalej u8]`. Skończony albo błędny wynik
 /// jest zamykany.
 ///
 /// # Safety
@@ -533,7 +545,7 @@ pub unsafe extern "C" fn jd_cancel(conn: u64, statement: u64, out_len: *mut usiz
 pub unsafe extern "C" fn jd_fetch(cursor: u64, fetch: u32, out_len: *mut usize) -> *mut u8 {
     reply(out_len, |out| {
         let c = self::cursor(cursor)?;
-        let done = {
+        let (done, notices) = jadeite::collect_notices(|| {
             let mut open = lock(&c);
             let Open { cursor, active } = &mut *open;
             // wynik policzony od razu nie ma już czego sprawdzać, więc anulowanie widać tylko tutaj
@@ -541,13 +553,16 @@ pub unsafe extern "C" fn jd_fetch(cursor: u64, fetch: u32, out_len: *mut usize) 
                 if !cursor.is_committed() {
                     jadeite::check_interrupt()?;
                 }
-                fetch_into(out, cursor, fetch)
+                fetch_rows(out, cursor, fetch)
             })
-        };
+        });
         if !matches!(done, Ok(false)) {
             close(cursor);
         }
-        done.map(drop)
+        let done = done?;
+        out.notices(&notices);
+        out.u8(u8::from(!done));
+        Ok(())
     })
 }
 
@@ -594,13 +609,18 @@ pub unsafe extern "C" fn jd_describe(
     })
 }
 
+/// Zatwierdza transakcję; odpowiedź: `[ostrzeżenia]`.
+///
 /// # Safety
 /// `out_len` wskazuje `size_t`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jd_commit(conn: u64, out_len: *mut usize) -> *mut u8 {
-    reply(out_len, |_| {
+    reply(out_len, |out| {
         let c = self::conn(conn)?;
-        lock(&c).commit()
+        let (res, notices) = jadeite::collect_notices(|| lock(&c).commit());
+        res?;
+        out.notices(&notices);
+        Ok(())
     })
 }
 
@@ -917,7 +937,7 @@ mod tests {
             p.str(s);
             p.0
         };
-        let count = |sql: &str| u64::from_le_bytes(run(sql, NO_PARAMS).unwrap()[1..].try_into().unwrap());
+        let count = |sql: &str| u64::from_le_bytes(run(sql, NO_PARAMS).unwrap()[1..9].try_into().unwrap());
         run("CREATE TABLE t (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, at TIMESTAMPTZ, j JSONB)", NO_PARAMS).unwrap();
         let insert = "INSERT INTO t (at) VALUES ($1)";
         run(insert, &moment(0, 60_000_000)).unwrap();
@@ -966,7 +986,9 @@ mod tests {
         at(10, c, &[], &[], 1, 0).unwrap(); // autocommit wyłączony
         at(3, c, b"INSERT INTO t SELECT * FROM generate_series(1, 100)", NO_PARAMS, 10, 0).unwrap();
         at(9, c, &[], &[], 0, 0).unwrap(); // rollback
-        assert_eq!(at(3, c, b"DELETE FROM t", NO_PARAMS, 10, 0).unwrap()[1..], 0u64.to_le_bytes());
+        let deleted = at(3, c, b"DELETE FROM t", NO_PARAMS, 10, 0).unwrap();
+        assert_eq!(deleted[1..9], 0u64.to_le_bytes());
+        assert_eq!(deleted[9..13], 0u32.to_le_bytes());
         at(3, c, b"INSERT INTO t SELECT * FROM generate_series(1, 100)", NO_PARAMS, 10, 0).unwrap();
         at(8, c, &[], &[], 0, 0).unwrap(); // commit
         let rows = at(3, c, b"SELECT id FROM t", NO_PARAMS, 10, 0).unwrap();
@@ -1026,6 +1048,9 @@ mod tests {
                 out.push(u64::from_le_bytes(reply[4 + i * 8..12 + i * 8].try_into().unwrap()));
             }
             let at = 4 + done * 8;
+            let notices = u32::from_le_bytes(reply[at..at + 4].try_into().unwrap());
+            assert_eq!(notices, 0);
+            let at = at + 4;
             let failed = reply[at] != 0;
             (done as u32, out, failed.then(|| String::from_utf8(reply[at + 1..at + 6].to_vec()).unwrap()))
         };
@@ -1116,7 +1141,7 @@ mod tests {
     fn misuse_gives_errors_not_crashes() {
         let path = temp("misuse");
         let c = open(&path, &[]).unwrap();
-        assert_eq!(execute(c, "CREATE TABLE t (id INT PRIMARY KEY)", NO_PARAMS, 10).unwrap(), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(execute(c, "CREATE TABLE t (id INT PRIMARY KEY)", NO_PARAMS, 10).unwrap(), [0; 13]);
         execute(c, "INSERT INTO t SELECT g FROM generate_series(1, 100) g", NO_PARAMS, 10).unwrap();
         // wynik nie zmieścił się w pierwszej porcji – jest uchwyt
         let rows = execute(c, "SELECT id FROM t", NO_PARAMS, 10).unwrap();
@@ -1339,7 +1364,7 @@ mod tests {
         for n in (0..40).chain(REPLY - 80..REPLY + 20).chain([5000]) {
             let reply = execute(c, &format!("SELECT repeat('x', {n}) || 'end' AS s"), NO_PARAMS, 10).unwrap();
             assert_eq!(reply.iter().filter(|b| **b == b'x').count(), n);
-            assert_eq!(reply[reply.len() - 4..], *b"end\0");
+            assert_eq!(reply[reply.len() - 8..], *b"end\0\0\0\0\0");
         }
         call(|len| unsafe { jd_close(c, len) }).unwrap();
     }

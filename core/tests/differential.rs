@@ -746,3 +746,257 @@ fn random_changes_match_between_configurations() {
     assert!(ok * 10 > all * 6, "too many failing statements: {spread:?}");
 
 }
+
+/// Losowy test różnicowy wszystkich dróg zapisu z wyzwalaczami (21i): szybkie drogi (`patch_rows`, zapamiętane
+/// `SharedChange` rozgrzane przed `CREATE TRIGGER`, `DELETE` bez `WHERE`, `ON CONFLICT`, `MERGE`, `WITH`, `UPDATE FROM`,
+/// `DELETE USING`, widok modyfikowalny, PL/pgSQL, kaskady FK, `TRUNCATE`, savepointy) muszą dać dokładnie taki sam stan
+/// tabeli i dziennik wyzwalaczy jak zwykły zapis.
+#[test]
+fn triggers_match_across_all_write_paths() {
+    let (count, seed) = rounds(10, 30);
+    let schema = [
+        "CREATE TABLE p (id INT PRIMARY KEY, note TEXT)",
+        "CREATE TABLE t (id INT PRIMARY KEY, pid INT REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, v INT)",
+        "CREATE INDEX t_v ON t (v)",
+        "CREATE VIEW tv AS SELECT id, pid, v FROM t",
+        "CREATE TABLE audit (seq INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, op TEXT, old_id INT, old_v INT, new_id INT, new_v INT)",
+        "CREATE TABLE stmt_audit (seq INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, op TEXT, old_n INT, new_n INT)",
+        "CREATE TABLE trunc_audit (seq INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, timing TEXT)",
+        "CREATE FUNCTION t_bs() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+        "CREATE FUNCTION t_br() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF TG_OP = 'DELETE' THEN
+                 IF OLD.v = 99 THEN RETURN NULL; END IF;
+                 RETURN OLD;
+             END IF;
+             IF NEW.v = -1 THEN RETURN NULL; END IF;
+             IF NEW.v IS NOT NULL AND NEW.v % 2 = 1 THEN NEW.v := NEW.v + 100; END IF;
+             RETURN NEW;
+         END $$",
+        "CREATE FUNCTION t_ar() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF TG_OP = 'INSERT' THEN
+                 INSERT INTO audit (op, old_id, old_v, new_id, new_v) VALUES ('I', NULL, NULL, NEW.id, NEW.v);
+             ELSIF TG_OP = 'UPDATE' THEN
+                 INSERT INTO audit (op, old_id, old_v, new_id, new_v) VALUES ('U', OLD.id, OLD.v, NEW.id, NEW.v);
+             ELSE
+                 INSERT INTO audit (op, old_id, old_v, new_id, new_v) VALUES ('D', OLD.id, OLD.v, NULL, NULL);
+             END IF;
+             RETURN NULL;
+         END $$",
+        "CREATE FUNCTION t_as_i() RETURNS trigger LANGUAGE plpgsql AS $$
+         DECLARE n int;
+         BEGIN SELECT count(*) INTO n FROM new_rows; INSERT INTO stmt_audit (op, old_n, new_n) VALUES ('I', 0, n); RETURN NULL; END $$",
+        "CREATE FUNCTION t_as_u() RETURNS trigger LANGUAGE plpgsql AS $$
+         DECLARE o int; n int;
+         BEGIN SELECT count(*) INTO o FROM old_rows; SELECT count(*) INTO n FROM new_rows; INSERT INTO stmt_audit (op, old_n, new_n) VALUES ('U', o, n); RETURN NULL; END $$",
+        "CREATE FUNCTION t_as_d() RETURNS trigger LANGUAGE plpgsql AS $$
+         DECLARE o int;
+         BEGIN SELECT count(*) INTO o FROM old_rows; INSERT INTO stmt_audit (op, old_n, new_n) VALUES ('D', o, 0); RETURN NULL; END $$",
+        "CREATE FUNCTION t_tr_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO trunc_audit (timing) VALUES ('B'); RETURN NULL; END $$",
+        "CREATE FUNCTION t_tr_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO trunc_audit (timing) VALUES ('A'); RETURN NULL; END $$",
+        "CREATE FUNCTION fn_put(a int, b int, c int) RETURNS void LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO t VALUES (a, b, c) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v; END $$",
+        "CREATE PROCEDURE pr_del(a int) LANGUAGE plpgsql AS $$
+         BEGIN DELETE FROM t WHERE id = a; END $$",
+    ];
+    let triggers = [
+        "CREATE TRIGGER bs BEFORE INSERT OR UPDATE OR DELETE ON t FOR EACH STATEMENT EXECUTE FUNCTION t_bs()",
+        "CREATE TRIGGER br BEFORE INSERT OR UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION t_br()",
+        "CREATE TRIGGER ar AFTER INSERT OR UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION t_ar()",
+        "CREATE TRIGGER asi AFTER INSERT ON t REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION t_as_i()",
+        "CREATE TRIGGER asu AFTER UPDATE ON t REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION t_as_u()",
+        "CREATE TRIGGER asd AFTER DELETE ON t REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION t_as_d()",
+        "CREATE TRIGGER trb BEFORE TRUNCATE ON t FOR EACH STATEMENT EXECUTE FUNCTION t_tr_b()",
+        "CREATE TRIGGER tra AFTER TRUNCATE ON t FOR EACH STATEMENT EXECUTE FUNCTION t_tr_a()",
+    ];
+    let snapshot = |db: &Db, with_stmt: bool| {
+        let rows = |sql: &str| -> Vec<String> {
+            db.query(sql, &[]).unwrap().map(|r| r.unwrap().values().iter().map(ToString::to_string).collect::<Vec<_>>().join("|")).collect()
+        };
+        let stmt = if with_stmt { rows("SELECT op, old_n, new_n FROM stmt_audit ORDER BY seq") } else { Vec::new() };
+        (
+            rows("SELECT id, v FROM t ORDER BY id"),
+            rows("SELECT op, old_id, old_v, new_id, new_v FROM audit ORDER BY seq"),
+            stmt,
+            rows("SELECT timing FROM trunc_audit ORDER BY seq"),
+        )
+    };
+    let check_eq = |a: &Db, b: &Db, with_stmt: bool, ctx: &str| {
+        assert_eq!(snapshot(a, with_stmt), snapshot(b, with_stmt), "{ctx}");
+        a.check_integrity().unwrap();
+        b.check_integrity().unwrap();
+    };
+    let exec_err = |db: &Db, sql: &str, params: &[Value]| db.execute(sql, params).map_err(|e| e.sqlstate());
+    let exec_tx_err = |tx: &mut Transaction, sql: &str, params: &[Value]| tx.execute(sql, params).map_err(|e| e.sqlstate());
+    let val = |rng: &mut Rng| -> i32 {
+        match rng.below(6) {
+            0 => -1, // pomijane przez BEFORE INSERT/UPDATE
+            1 => 99, // pomijane przez BEFORE DELETE
+            2 => rng.below(10) as i32 * 2 + 1, // modyfikowane +100
+            _ => rng.below(20) as i32,
+        }
+    };
+
+    for round in 0..count {
+        let mut rng = round_rng(seed, round);
+        let a = Db::memory_with(Options { cache_pages: 16, ..Options::default() }).unwrap();
+        let b = Db::memory().unwrap();
+        for s in schema {
+            a.execute(s, &[]).unwrap();
+            b.execute(s, &[]).unwrap();
+        }
+        // rozgrzej pamięć prostych planów `SharedChange` / `patch_rows` NA BAZIE A zanim powstaną wyzwalacze
+        for i in 1..=5 {
+            a.execute("INSERT INTO p VALUES ($1, 'init')", &[Value::Integer(i)]).unwrap();
+            a.execute("INSERT INTO t VALUES ($1, $1, 10)", &[Value::Integer(i)]).unwrap();
+            a.execute("UPDATE t SET v = $1 WHERE id = $2", &[Value::Integer(11), Value::Integer(i)]).unwrap();
+            a.execute("DELETE FROM t WHERE id = $1", &[Value::Integer(i)]).unwrap();
+            b.execute("INSERT INTO p VALUES ($1, 'init')", &[Value::Integer(i)]).unwrap();
+        }
+        for s in triggers {
+            a.execute(s, &[]).unwrap();
+            b.execute(s, &[]).unwrap();
+        }
+        for step in 0..25 {
+            let ctx = format!("round {round} step {step} (seed {seed})");
+            let id = 1 + rng.below(5) as i32;
+            let pid = 1 + rng.below(5) as i32;
+            let v = val(&mut rng);
+            match rng.below(13) {
+                0 => {
+                    // pojedynczy i wielowierszowy INSERT (w tym RETURNING)
+                    let v2 = val(&mut rng);
+                    let id2 = 1 + (id % 5);
+                    let sql = format!("INSERT INTO t VALUES ({id}, {pid}, {v}), ({id2}, {pid}, {v2})");
+                    assert_eq!(exec_err(&a, &sql, &[]), exec_err(&b, &sql, &[]), "{ctx}: {sql}");
+                }
+                1 => {
+                    // ON CONFLICT DO UPDATE / DO NOTHING
+                    let sql = if rng.below(2) == 0 {
+                        format!("INSERT INTO t VALUES ({id}, {pid}, {v}) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v")
+                    } else {
+                        format!("INSERT INTO t VALUES ({id}, {pid}, {v}) ON CONFLICT (id) DO NOTHING")
+                    };
+                    assert_eq!(exec_err(&a, &sql, &[]), exec_err(&b, &sql, &[]), "{ctx}: {sql}");
+                }
+                2 => {
+                    // zapamiętany UPDATE (SharedChange/patch_rows) vs zwykły UPDATE z warunkiem zawsze prawdziwym
+                    let pa = [Value::Integer(v), Value::Integer(id)];
+                    let ra = exec_err(&a, "UPDATE t SET v = $1 WHERE id = $2", &pa);
+                    let rb = exec_err(&b, "UPDATE t SET v = $1 WHERE id = $2 AND (v IS NULL OR v IS NOT NULL)", &pa);
+                    assert_eq!(ra, rb, "{ctx}: cached UPDATE");
+                }
+                3 => {
+                    // UPDATE ... FROM
+                    let sql = format!("UPDATE t SET v = s.nv FROM (VALUES ({id}, {v})) AS s(sid, nv) WHERE t.id = s.sid");
+                    assert_eq!(exec_err(&a, &sql, &[]), exec_err(&b, &sql, &[]), "{ctx}: {sql}");
+                }
+                4 => {
+                    // DELETE bez WHERE (szybka droga) vs DELETE z warunkiem
+                    let ra = exec_err(&a, "DELETE FROM t", &[]);
+                    let rb = exec_err(&b, "DELETE FROM t WHERE id >= 0", &[]);
+                    assert_eq!(ra, rb, "{ctx}: DELETE all");
+                }
+                5 => {
+                    // zapamiętany DELETE vs zwykły DELETE
+                    let pa = [Value::Integer(id)];
+                    let ra = exec_err(&a, "DELETE FROM t WHERE id = $1", &pa);
+                    let rb = exec_err(&b, "DELETE FROM t WHERE id = $1 AND (v IS NULL OR v IS NOT NULL)", &pa);
+                    assert_eq!(ra, rb, "{ctx}: cached DELETE");
+                }
+                6 => {
+                    // DELETE ... USING
+                    let sql = format!("DELETE FROM t USING (VALUES ({id})) AS s(sid) WHERE t.id = s.sid");
+                    assert_eq!(exec_err(&a, &sql, &[]), exec_err(&b, &sql, &[]), "{ctx}: {sql}");
+                }
+                7 => {
+                    // MERGE (porównujemy tabelę i dziennik wierszy względem równoważnych instrukcji)
+                    let v2 = val(&mut rng);
+                    let id2 = 1 + (id % 5);
+                    let sql = format!(
+                        "MERGE INTO t USING (VALUES ({id}, {pid}, {v}), ({id2}, {pid}, {v2})) AS s(sid, spid, sv) ON t.id = s.sid \
+                         WHEN MATCHED AND s.sv = 99 THEN DELETE \
+                         WHEN MATCHED THEN UPDATE SET v = s.sv \
+                         WHEN NOT MATCHED THEN INSERT VALUES (s.sid, s.spid, s.sv)"
+                    );
+                    let exists = |db: &Db, k: i32| db.query(&format!("SELECT 1 FROM t WHERE id = {k}"), &[]).unwrap().next().is_some();
+                    let ra = a.execute(&sql, &[]);
+                    if ra.is_ok() {
+                        for (k, p, nv) in [(id, pid, v), (id2, pid, v2)] {
+                            if exists(&b, k) {
+                                if nv == 99 {
+                                    b.execute(&format!("DELETE FROM t WHERE id = {k}"), &[]).unwrap();
+                                } else {
+                                    b.execute(&format!("UPDATE t SET v = {nv} WHERE id = {k}"), &[]).unwrap();
+                                }
+                            } else {
+                                b.execute(&format!("INSERT INTO t VALUES ({k}, {p}, {nv})"), &[]).unwrap();
+                            }
+                        }
+                    }
+                    // przy 21000 (powtórzony wiersz w MERGE) obie bazy zostają bez zmian
+                    if let Err(e) = ra {
+                        assert_eq!(e.sqlstate(), "21000", "{ctx}: {sql}: {e}");
+                    }
+                    check_eq(&a, &b, false, &ctx);
+                    a.execute("DELETE FROM stmt_audit", &[]).unwrap();
+                    b.execute("DELETE FROM stmt_audit", &[]).unwrap();
+                    continue;
+                }
+                8 => {
+                    // WITH ... INSERT / DELETE
+                    let sql = format!("WITH x AS (SELECT {id} AS id, {pid} AS pid, {v} AS v) INSERT INTO t SELECT id, pid, v FROM x ON CONFLICT (id) DO NOTHING");
+                    assert_eq!(exec_err(&a, &sql, &[]), exec_err(&b, &sql, &[]), "{ctx}: {sql}");
+                }
+                9 => {
+                    // widok modyfikowalny
+                    let sql = format!("INSERT INTO tv VALUES ({id}, {pid}, {v})");
+                    assert_eq!(exec_err(&a, &sql, &[]), exec_err(&b, &sql, &[]), "{ctx}: {sql}");
+                }
+                10 => {
+                    // funkcja PL/pgSQL i procedura
+                    let sql = if rng.below(2) == 0 {
+                        format!("SELECT fn_put({id}, {pid}, {v})")
+                    } else {
+                        format!("CALL pr_del({id})")
+                    };
+                    let ra = a.execute(&sql, &[]).or_else(|_| a.query(&sql, &[]).map(|r| r.count() as u64)).map_err(|e| e.sqlstate());
+                    let rb = b.execute(&sql, &[]).or_else(|_| b.query(&sql, &[]).map(|r| r.count() as u64)).map_err(|e| e.sqlstate());
+                    assert_eq!(ra, rb, "{ctx}: {sql}");
+                }
+                11 => {
+                    // kaskada klucza obcego i TRUNCATE
+                    if rng.below(2) == 0 {
+                        let sql = format!("DELETE FROM p WHERE id = {pid}");
+                        assert_eq!(exec_err(&a, &sql, &[]), exec_err(&b, &sql, &[]), "{ctx}: {sql}");
+                        let restore = format!("INSERT INTO p VALUES ({pid}, 'back')");
+                        a.execute(&restore, &[]).unwrap();
+                        b.execute(&restore, &[]).unwrap();
+                    } else {
+                        assert_eq!(exec_err(&a, "TRUNCATE t", &[]), exec_err(&b, "TRUNCATE t", &[]), "{ctx}: TRUNCATE");
+                    }
+                }
+                _ => {
+                    // SAVEPOINT + ROLLBACK TO / ROLLBACK
+                    let mut ta = a.begin().unwrap();
+                    let mut tb = b.begin().unwrap();
+                    ta.execute("SAVEPOINT s1", &[]).unwrap();
+                    tb.execute("SAVEPOINT s1", &[]).unwrap();
+                    let sql = format!("INSERT INTO t VALUES ({id}, {pid}, {v}) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v");
+                    assert_eq!(exec_tx_err(&mut ta, &sql, &[]), exec_tx_err(&mut tb, &sql, &[]), "{ctx}: tx");
+                    ta.execute("ROLLBACK TO SAVEPOINT s1", &[]).unwrap();
+                    tb.execute("ROLLBACK TO SAVEPOINT s1", &[]).unwrap();
+                    if rng.below(2) == 0 {
+                        ta.rollback();
+                        tb.rollback();
+                    } else {
+                        ta.commit().unwrap();
+                        tb.commit().unwrap();
+                    }
+                }
+            }
+            check_eq(&a, &b, true, &ctx);
+        }
+    }
+}

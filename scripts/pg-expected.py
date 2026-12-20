@@ -13,10 +13,11 @@ def escape(s):
     return s.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
 
 
-def run(psql, expr, zone):
-    # jedno wywołanie na wyrażenie: błąd nie przerywa reszty, a stan sesji nie przechodzi dalej
+def run(psql, sql, zone, statement_mode=False):
+    # jedno wywołanie na wyrażenie/instrukcję: błąd nie przerywa reszty, a stan sesji nie przechodzi dalej
+    cmd = sql if statement_mode else "SELECT " + sql
     p = subprocess.run(
-        psql + ["-X", "-A", "-t", "-q", "-v", "VERBOSITY=sqlstate", "-P", "null=<NULL>", "-c", "SELECT " + expr],
+        psql + ["-X", "-A", "-t", "-q", "-v", "VERBOSITY=sqlstate", "-P", "null=<NULL>", "-c", cmd],
         capture_output=True, text=True, env=os.environ | ({"PGTZ": zone} if zone else {}),
     )
     if p.returncode != 0:
@@ -34,21 +35,48 @@ def run(psql, expr, zone):
     return escape(out)
 
 
+def probe_psql_args(psql, db_name):
+    args = list(psql)
+    for i, a in enumerate(args):
+        if a == "-d" and i + 1 < len(args):
+            args[i + 1] = db_name
+            return args
+        if a.startswith("-d") and len(a) > 2:
+            args[i] = "-d" + db_name
+            return args
+    return args + ["-d", db_name]
+
+
 def main():
     directory, psql = Path(sys.argv[1]), sys.argv[2:]
     for sql in sorted(directory.glob("*.sql")):
-        lines, zone = [], None
-        for line in sql.read_text(encoding="utf-8").splitlines():
-            expr = line.strip()
-            if expr.startswith("-- timezone: "):
-                zone = expr.removeprefix("-- timezone: ")  # strefa sesji dla następnych wyrażeń
-            if not expr or expr.startswith("--"):
-                continue
-            if "\t" in expr:
-                sys.exit(f"{sql}: tabulator w wyrażeniu: {expr}")
-            lines.append(expr + "\t" + run(psql, expr, zone))
-        sql.with_suffix(".expected").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        print(f"{sql.with_suffix('.expected')}: {len(lines)} wyrażeń")
+        raw_lines = [l.strip() for l in sql.read_text(encoding="utf-8").splitlines()]
+        first = next((l for l in raw_lines if l), "")
+        statement_mode = first == "-- mode: statements"
+        target_psql = psql
+        if statement_mode:
+            probe_db = "jd_probe"
+            subprocess.run(psql + ["-X", "-q", "-c", f"DROP DATABASE IF EXISTS {probe_db}"], check=True)
+            subprocess.run(
+                psql + ["-X", "-q", "-c", f"CREATE DATABASE {probe_db} TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8'"],
+                check=True,
+            )
+            target_psql = probe_psql_args(psql, probe_db)
+        try:
+            lines, zone = [], None
+            for expr in raw_lines:
+                if expr.startswith("-- timezone: "):
+                    zone = expr.removeprefix("-- timezone: ")  # strefa sesji dla następnych wyrażeń
+                if not expr or expr.startswith("--"):
+                    continue
+                if "\t" in expr:
+                    sys.exit(f"{sql}: tabulator w wyrażeniu: {expr}")
+                lines.append(expr + "\t" + run(target_psql, expr, zone, statement_mode))
+            sql.with_suffix(".expected").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            print(f"{sql.with_suffix('.expected')}: {len(lines)} {'instrukcji' if statement_mode else 'wyrażeń'}")
+        finally:
+            if statement_mode:
+                subprocess.run(psql + ["-X", "-q", "-c", "DROP DATABASE IF EXISTS jd_probe"], check=True)
 
 
 main()

@@ -19,7 +19,7 @@ PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature n
 | User-defined functions | `CREATE [OR REPLACE] FUNCTION ... LANGUAGE sql` (one or more SQL statements, including DML and sequences in `VOLATILE` functions), overloading, recursion, default values, `OUT` / `INOUT` / `VARIADIC` parameters, named arguments, `STRICT`, `IMMUTABLE` / `STABLE` / `VOLATILE`, `RETURNS void`; `DROP FUNCTION` (0.9.0) |
 | Functions in table definitions | your own functions in `DEFAULT`, `CHECK`, index expressions and predicates, `ALTER COLUMN ... USING` and trigger `WHEN`; replacing a function rebuilds the indexes that use it (0.9.0) |
 | Functions returning rows | `RETURNS SETOF`, `RETURNS TABLE (...)`, a table's row or several `OUT` parameters; `RETURN NEXT`, `RETURN QUERY [EXECUTE]` in PL/pgSQL (0.9.0) |
-| PL/pgSQL functions | `LANGUAGE plpgsql`: variables, `IF`, `CASE`, loops, `SELECT INTO`, `PERFORM`, `RAISE`, `ASSERT`, DML (`RETURNING INTO [STRICT]`, `FOR ... IN DML`, `ROW_COUNT`/`FOUND`), sequences, `EXCEPTION` blocks, `EXECUTE`, cursors, schema changes (0.9.0; see [limitations](limitations.md)) |
+| PL/pgSQL functions | `LANGUAGE plpgsql`: variables, `IF`, `CASE`, loops, `SELECT INTO`, `PERFORM`, `RAISE` (`NOTICE`/`INFO`/`WARNING` delivered as JDBC `SQLWarning`), `ASSERT`, DML (`RETURNING INTO [STRICT]`, `FOR ... IN DML`, `ROW_COUNT`/`FOUND`), sequences, `EXCEPTION` blocks, `EXECUTE`, cursors, schema changes, cached `IF [NOT] EXISTS` plans, error line numbers (`Where:` and `PG_EXCEPTION_CONTEXT`) (0.9.0; see [limitations](limitations.md)) |
 | Procedures | `CREATE [OR REPLACE] PROCEDURE`, `CALL` (with `OUT` parameters as a result row), `DO $$ ... $$`, with `COMMIT` and `ROLLBACK` outside an explicit transaction (0.9.0) |
 | Triggers | `BEFORE` and `AFTER`, `FOR EACH ROW` and `FOR EACH STATEMENT` (`INSERT`, `UPDATE [OF ...]`, `DELETE`, `TRUNCATE`), `INSTEAD OF` on views, deferrable `CONSTRAINT TRIGGER`, transition tables (`REFERENCING`), `WHEN (...)`, `NEW` / `OLD` / `TG_*`, `RETURN NULL` to skip row, FK cascades firing the child table's triggers, depth limit 32 (`54001`), `ALTER TRIGGER ... RENAME TO`, `information_schema.triggers` (0.9.0) |
 | Dollar-quoted strings | `$$it's$$`, `$body$ ... $body$` (0.9.0) |
@@ -28,8 +28,8 @@ PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature n
 | Row comparisons | `(a, b) = (1, 2)`, `(a, b) IN ((1, 2), (3, 4))`, `(a, b) IN (SELECT ...)`, `(a, b) = (SELECT ...)`, `(a, b) > ($1, $2)`, `ROW(...)` (0.7.0) |
 | Transactions | `BEGIN` / `COMMIT` / `ROLLBACK`, savepoints (0.2.0), `SELECT ... FOR UPDATE` / `FOR SHARE` (`NOWAIT`, `SKIP LOCKED`, `OF`), row-level locks in JDBC transactions (0.7.0) |
 | Sessions | `SET`, `SET LOCAL`, `RESET`, `SHOW`: `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0) and the `hnsw.*` parameters |
-| Metadata | `information_schema` (tables, columns, constraints, sequences, views...) |
-| Errors | SQLSTATE codes as in PostgreSQL (`23505`, `23503`, `42P01`, `25P02`...) |
+| Metadata | `information_schema` (tables, columns, constraints, sequences, views, routines, triggers...); JDBC `DatabaseMetaData` includes `getFunctions`, `getFunctionColumns`, `getProcedures` and `getProcedureColumns` (0.9.0) |
+| Errors | SQLSTATE codes as in PostgreSQL (`23505`, `23503`, `42P01`, `25P02`...), with `Where:` line context for functions and triggers (0.9.0) |
 
 The **planner** estimates costs from the live B+trees (no `ANALYZE` needed). It chooses between the primary key,
 ranges and indexes, orders joins, and reads `ORDER BY ... LIMIT` directly from an index without sorting. Plans are

@@ -41,14 +41,16 @@ pub struct SqlError {
     pub detail: Option<String>,
     /// Podpowiedź, co z tym zrobić (`HINT` w PostgreSQL), np. `Use DROP ... CASCADE to drop the dependent objects too.`
     pub hint: Option<String>,
+    /// Miejsce błędu w treści funkcji, procedury albo wyzwalacza (`CONTEXT` w PostgreSQL).
+    pub context: Option<String>,
     /// Miejsce błędu w tekście SQL: numer znaku od 1.
     pub position: Option<usize>,
 }
 
 impl SqlError {
-    /// Błąd z kodem i treścią, bez opisu, podpowiedzi i pozycji.
+    /// Błąd z kodem i treścią, bez opisu, podpowiedzi, kontekstu i pozycji.
     pub fn new(code: &'static str, message: impl Into<String>) -> SqlError {
-        SqlError { code, message: message.into(), detail: None, hint: None, position: None }
+        SqlError { code, message: message.into(), detail: None, hint: None, context: None, position: None }
     }
 }
 
@@ -98,6 +100,20 @@ impl Error {
     pub(crate) fn with_detail(mut self, detail: impl Into<String>) -> Error {
         if let Error::Sql(e) = &mut self {
             e.detail = Some(detail.into());
+        }
+        self
+    }
+
+    /// Dopisuje linię kontekstu (`CONTEXT` w PostgreSQL) do błędu SQL.
+    pub(crate) fn add_context(mut self, line: impl AsRef<str>) -> Error {
+        if let Error::Sql(e) = &mut self {
+            match &mut e.context {
+                Some(existing) => {
+                    existing.push('\n');
+                    existing.push_str(line.as_ref());
+                }
+                None => e.context = Some(line.as_ref().to_string()),
+            }
         }
         self
     }

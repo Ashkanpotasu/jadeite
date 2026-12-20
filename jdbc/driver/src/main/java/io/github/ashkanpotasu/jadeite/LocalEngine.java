@@ -2,6 +2,7 @@ package io.github.ashkanpotasu.jadeite;
 
 import java.sql.SQLException;
 import java.util.List;
+import java.util.function.Consumer;
 
 /** Silnik lokalny: wywołania biblioteki natywnej ({@link Native}) – tryb wbudowany. */
 final class LocalEngine implements Engine {
@@ -30,7 +31,8 @@ final class LocalEngine implements Engine {
     }
 
     @Override
-    public void executeBatch(long conn, String sql, List<byte[]> rows, long batch, long timeout, long[] counts, int at) throws SQLException {
+    public void executeBatch(long conn, String sql, List<byte[]> rows, long batch, long timeout, long[] counts, int at,
+            Consumer<List<Wire.Warning>> onWarnings) throws SQLException {
         Wire.Reader r = Native.executeBatch(conn, sql, rows, batch, timeout);
         int done = r.readInt();
         if (done < 0 || done > rows.size() || done * 8L > r.remaining()) {
@@ -38,6 +40,10 @@ final class LocalEngine implements Engine {
         }
         for (int i = 0; i < done; i++) {
             counts[at + i] = r.readLong();
+        }
+        List<Wire.Warning> warnings = r.readWarnings();
+        if (!warnings.isEmpty()) {
+            onWarnings.accept(warnings);
         }
         if (r.readByte() != 0) {
             throw JadeiteStatement.batchFailure(r.readError(), java.util.Arrays.copyOf(counts, at + done));
@@ -65,8 +71,8 @@ final class LocalEngine implements Engine {
     }
 
     @Override
-    public void commit(long conn) throws SQLException {
-        Native.commit(conn);
+    public List<Wire.Warning> commit(long conn) throws SQLException {
+        return Native.commit(conn).readWarnings();
     }
 
     @Override

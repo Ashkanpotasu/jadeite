@@ -286,7 +286,7 @@ impl Out {
         }
     }
 
-    /// Błąd: `[SQLState 5 B][treść][szczegóły albo brak][podpowiedź albo brak][pozycja i32, 0 = brak]`.
+    /// Błąd: `[SQLState 5 B][treść][szczegóły albo brak][podpowiedź albo brak][kontekst albo brak][pozycja i32, 0 = brak]`.
     pub fn error(&mut self, e: &Error) {
         let code = e.sqlstate().as_bytes();
         self.0.extend_from_slice(&code[..5]);
@@ -295,14 +295,27 @@ impl Out {
                 self.str(&s.message);
                 self.opt_str(s.detail.as_deref());
                 self.opt_str(s.hint.as_deref());
+                self.opt_str(s.context.as_deref());
                 self.i32(s.position.map_or(0, |p| i32::try_from(p).unwrap_or(i32::MAX)));
             }
             other => {
                 self.str(&other.to_string());
                 self.opt_str(None);
                 self.opt_str(None);
+                self.opt_str(None);
                 self.i32(0);
             }
+        }
+    }
+
+    /// Ostrzeżenia/komunikaty: `[n u32]` i dla każdego `[SQLState 5 B][treść][szczegóły albo brak][podpowiedź albo brak]`.
+    pub fn notices(&mut self, notices: &[jadeite::Notice]) {
+        self.u32(notices.len() as u32);
+        for n in notices {
+            self.0.extend_from_slice(&n.code.as_bytes()[..5]);
+            self.str(&n.message);
+            self.opt_str(n.detail.as_deref());
+            self.opt_str(n.hint.as_deref());
         }
     }
 }

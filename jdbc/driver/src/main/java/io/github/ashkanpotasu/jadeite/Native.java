@@ -139,8 +139,8 @@ final class Native {
         return call(DESCRIBE, conn, utf8(sql), params, 0, 0, 0, 0);
     }
 
-    static void commit(long conn) throws SQLException {
-        call(COMMIT, conn);
+    static Wire.Reader commit(long conn) throws SQLException {
+        return call(COMMIT, conn);
     }
 
     static void rollback(long conn) throws SQLException {

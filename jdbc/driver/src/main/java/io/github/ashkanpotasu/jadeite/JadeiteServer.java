@@ -712,7 +712,7 @@ public final class JadeiteServer implements AutoCloseable {
                     Native.closeCursor(cursor);
                     cursors.remove(cursor);
                 }
-                case COMMIT -> Native.commit(requireConn(r.readLong()));
+                case COMMIT -> w.raw(Native.commit(requireConn(r.readLong())).rest());
                 case ROLLBACK -> Native.rollback(requireConn(r.readLong()));
                 case SET -> {
                     long c = requireConn(r.readLong());

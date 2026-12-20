@@ -73,6 +73,8 @@ pub struct Parsed {
     pub lock: Option<(LockStrength, bool)>,
     /// Plan zależy tylko od schematu i typów parametrów, więc może służyć wielu wykonaniom.
     pub reusable: bool,
+    /// Czy to `SELECT [NOT] EXISTS (SELECT ...)` bez podzapytań w środku i słów z `NOT_REUSABLE` (21i, cache w PL/pgSQL).
+    pub reusable_exists: bool,
     pub plan: RwLock<Option<Arc<SharedPlan>>>,
     /// To samo dla prostego UPDATE i DELETE (jedna instrukcja ma najwyżej jeden z tych planów).
     pub change: RwLock<Option<Arc<SharedChange>>>,
@@ -161,6 +163,7 @@ pub fn parse_many(sql: &str) -> Result<Vec<Parsed>> {
             sequences,
             lock,
             reusable: false,
+            reusable_exists: false,
             plan: RwLock::default(),
             change: RwLock::default(),
         });
@@ -422,7 +425,7 @@ fn parse_within(sql: &str, outer: usize) -> Result<Parsed> {
     p.outer = outer;
     while p.eat_op(";") {}
     if p.peek() == &Tok::Eof {
-        return Ok(Parsed { stmt: Statement::Empty, params: 0, sequences: false, lock: None, reusable: false, plan: RwLock::default(), change: RwLock::default() });
+        return Ok(Parsed { stmt: Statement::Empty, params: 0, sequences: false, lock: None, reusable: false, reusable_exists: false, plan: RwLock::default(), change: RwLock::default() });
     }
     let stmt = p.statement()?;
     let more = p.eat_op(";");
@@ -442,11 +445,33 @@ fn parse_within(sql: &str, outer: usize) -> Result<Parsed> {
         Statement::Update(_) | Statement::Delete { .. } => selects == 0 && !words().any(|w| w == "default"),
         _ => false,
     };
-    let reusable = reusable
-        && !words().any(|w| NOT_REUSABLE.contains(&w))
+    let stable_words = !words().any(|w| NOT_REUSABLE.contains(&w))
         // age(x) liczy od dzisiejszej daty; samo słowo `age` bywa nazwą kolumny, więc tylko wywołanie
         && !p.toks.windows(2).any(|t| matches!((&t[0].tok, &t[1].tok), (Tok::Word(w), Tok::Op("(")) if w == "age"));
-    Ok(Parsed { stmt, params: p.params, sequences: p.sequences, lock: p.lock, reusable, plan: RwLock::default(), change: RwLock::default() })
+    let reusable = reusable && stable_words;
+    let reusable_exists = selects == 2 && stable_words && matches!(&stmt, Statement::Select(s) if is_plain_exists(s));
+    Ok(Parsed { stmt, params: p.params, sequences: p.sequences, lock: p.lock, reusable, reusable_exists, plan: RwLock::default(), change: RwLock::default() })
+}
+
+fn is_plain_exists(s: &Select) -> bool {
+    let plain = s.with.is_empty()
+        && s.set.is_none()
+        && !s.distinct
+        && s.from.is_none()
+        && s.filter.is_none()
+        && s.group.is_empty()
+        && s.having.is_none()
+        && s.order.is_empty()
+        && s.limit.is_none()
+        && s.offset.is_none();
+    if !plain {
+        return false;
+    }
+    match s.items.as_slice() {
+        [SelectItem::Expr { expr: Expr::Exists(sub), .. }] => sub.set.is_none(),
+        [SelectItem::Expr { expr: Expr::Not(inner), .. }] => matches!(inner.as_ref(), Expr::Exists(sub) if sub.set.is_none()),
+        _ => false,
+    }
 }
 
 /// Instrukcje zmieniające dane, które mogą stać w WITH i za nim.

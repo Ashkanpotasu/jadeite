@@ -9,16 +9,7 @@ fn dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/postgres")
 }
 
-/// Wynik tak, jak go zapisuje `scripts/pg-expected.py` (tekst z `psql`).
-fn result(session: &Session, expr: &str) -> String {
-    let all = |sql: String| -> Result<Vec<Vec<Value>>, Error> {
-        session.query(&sql, &[])?.map(|row| row.map(|r| r.values().to_vec())).collect()
-    };
-    // wartość wypisana poza zapytaniem jest zawsze w UTC, więc tekst w strefie sesji musi policzyć samo zapytanie
-    let rows = all(format!("SELECT {expr}")).and_then(|rows| match &rows[..] {
-        [row] if matches!(row[0], Value::Timestamptz(_) | Value::Array(_)) && row.len() == 1 => all(format!("SELECT (SELECT {expr})::text")),
-        _ => Ok(rows),
-    });
+fn format_rows(rows: Result<Vec<Vec<Value>>, Error>) -> String {
     let text = |v: &Value| match v {
         Value::Null => "<NULL>".into(),
         Value::Boolean(b) => if *b { "t" } else { "f" }.into(),
@@ -34,6 +25,42 @@ fn result(session: &Session, expr: &str) -> String {
     }
 }
 
+/// Wynik tak, jak go zapisuje `scripts/pg-expected.py` (tekst z `psql`).
+fn result(session: &Session, expr: &str) -> String {
+    let all = |sql: String| -> Result<Vec<Vec<Value>>, Error> {
+        session.query(&sql, &[])?.map(|row| row.map(|r| r.values().to_vec())).collect()
+    };
+    // wartość wypisana poza zapytaniem jest zawsze w UTC, więc tekst w strefie sesji musi policzyć samo zapytanie
+    let rows = all(format!("SELECT {expr}")).and_then(|rows| match &rows[..] {
+        [row] if matches!(row[0], Value::Timestamptz(_) | Value::Array(_)) && row.len() == 1 => all(format!("SELECT (SELECT {expr})::text")),
+        _ => Ok(rows),
+    });
+    format_rows(rows)
+}
+
+/// Wynik całej instrukcji SQL w trybie `-- mode: statements`.
+fn statement_result(session: &Session, stmt: &str) -> String {
+    let info = match session.describe(stmt) {
+        Ok(i) => i,
+        Err(e) => return format!("ERROR {}", Error::sqlstate(&e)),
+    };
+    if info.returns_rows {
+        let rows = session.query(stmt, &[]).and_then(|r| r.map(|row| row.map(|x| x.values().to_vec())).collect::<Result<Vec<_>, _>>());
+        format_rows(rows)
+    } else if info.call {
+        match session.call(stmt, &[]) {
+            Ok(Some(rows)) => format_rows(rows.map(|row| row.map(|x| x.values().to_vec())).collect()),
+            Ok(None) => String::new(),
+            Err(e) => format!("ERROR {}", Error::sqlstate(&e)),
+        }
+    } else {
+        match session.execute(stmt, &[]) {
+            Ok(_) => String::new(),
+            Err(e) => format!("ERROR {}", Error::sqlstate(&e)),
+        }
+    }
+}
+
 /// Świadome różnice (`*.differences`): `wyrażenie<TAB>wynik w Jadeite`, linie `#` to opis powodu.
 fn differences(sql: &Path) -> Vec<(String, String)> {
     let Ok(text) = std::fs::read_to_string(sql.with_extension("differences")) else { return Vec::new() };
@@ -44,18 +71,20 @@ fn differences(sql: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Wyrażenia z pliku `.sql` (bez pustych linii i komentarzy), każde ze strefą sesji z ostatniej linii `-- timezone: ...`.
-fn expressions(sql: &Path) -> Vec<(String, String)> {
+/// Wyrażenia albo instrukcje z pliku `.sql` (bez pustych linii i komentarzy), każde ze strefą sesji z ostatniej linii `-- timezone: ...`.
+fn expressions(sql: &Path) -> (bool, Vec<(String, String)>) {
+    let content = std::fs::read_to_string(sql).unwrap();
+    let statement_mode = content.lines().map(str::trim).find(|l| !l.is_empty()) == Some("-- mode: statements");
     let mut zone = "UTC".to_string();
     let mut out = Vec::new();
-    for line in std::fs::read_to_string(sql).unwrap().lines().map(str::trim) {
+    for line in content.lines().map(str::trim) {
         if let Some(z) = line.strip_prefix("-- timezone: ") {
             zone = z.to_string();
         } else if !line.is_empty() && !line.starts_with("--") {
             out.push((zone.clone(), line.to_string()));
         }
     }
-    out
+    (statement_mode, out)
 }
 
 #[test]
@@ -79,13 +108,21 @@ fn results_match_postgres() {
     let mut checked = 0;
     for sql in files {
         let expected = sql.with_extension("expected");
+        let (statement_mode, ours) = expressions(&sql);
         let Ok(text) = std::fs::read_to_string(&expected) else {
             eprintln!("{}: brak wyników z PostgreSQL – uruchom zadanie CI `postgres` (README.md)", sql.display());
+            if statement_mode {
+                let probe = Db::memory().unwrap();
+                let session = probe.session();
+                for (zone, stmt) in &ours {
+                    session.execute(&format!("SET TIME ZONE '{zone}'"), &[]).unwrap();
+                    let _ = statement_result(&session, stmt);
+                }
+            }
             continue;
         };
         let pairs: Vec<(&str, &str)> = text.lines().filter_map(|l| l.split_once('\t')).collect();
         let stored: Vec<&str> = pairs.iter().map(|p| p.0).collect();
-        let ours = expressions(&sql);
         assert_eq!(
             ours.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(),
             stored,
@@ -97,11 +134,12 @@ fn results_match_postgres() {
         for (e, _) in &known {
             assert!(stored.contains(&e.as_str()), "{}: różnica dla wyrażenia spoza pliku: {e}", sql.display());
         }
-        let session = db.session();
+        let probe = statement_mode.then(|| Db::memory().unwrap());
+        let session = probe.as_ref().unwrap_or(&db).session();
         for ((zone, _), (expr, want)) in ours.iter().zip(pairs) {
             checked += 1;
             session.execute(&format!("SET TIME ZONE '{zone}'"), &[]).unwrap();
-            let got = result(&session, expr);
+            let got = if statement_mode { statement_result(&session, expr) } else { result(&session, expr) };
             let ours = known.iter().find(|k| k.0 == expr).map(|k| k.1.as_str());
             if let Some(ours) = ours {
                 // różnica zapisana świadomie; gdy PostgreSQL zacznie dawać to samo, wpis jest zbędny

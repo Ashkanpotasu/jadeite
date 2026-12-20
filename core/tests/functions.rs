@@ -196,20 +196,28 @@ fn replace() {
 
 #[test]
 fn recursion_and_limits() {
-    let db = db(&[
-        "CREATE FUNCTION fact(n numeric) RETURNS numeric LANGUAGE sql AS 'SELECT CASE WHEN n <= 1 THEN 1 ELSE n * fact(n - 1) END'",
-        "CREATE FUNCTION endless(n integer) RETURNS integer LANGUAGE sql AS 'SELECT endless(n + 1)'",
-        "CREATE FUNCTION boom(n integer) RETURNS integer LANGUAGE sql AS 'SELECT 1 / n'",
-    ]);
-    assert_eq!(one(&db, "SELECT fact(20)"), "2432902008176640000");
-    let deepest = (1..200).take_while(|n| db.query(&format!("SELECT fact({n})"), &[]).and_then(|r| r.collect::<Result<Vec<_>, _>>()).is_ok()).count();
-    assert!((15..199).contains(&deepest), "{deepest}");
-    let e = fail(&db, "SELECT endless(1)");
-    assert_eq!((e.code, e.message.as_str()), ("54001", "stack depth limit exceeded"));
-    let e = fail(&db, "SELECT            boom(0)");
-    assert_eq!((e.code, e.position), ("22012", None));
-    // po błędzie baza działa dalej
-    assert_eq!(one(&db, "SELECT fact(5)"), "120");
+    let run = || {
+        let db = db(&[
+            "CREATE FUNCTION fact(n numeric) RETURNS numeric LANGUAGE sql AS 'SELECT CASE WHEN n <= 1 THEN 1 ELSE n * fact(n - 1) END'",
+            "CREATE FUNCTION sum_down(n integer) RETURNS integer LANGUAGE sql AS 'SELECT CASE WHEN n <= 0 THEN 0 ELSE n + sum_down(n - 1) END'",
+            "CREATE FUNCTION endless(n integer) RETURNS integer LANGUAGE sql AS 'SELECT endless(n + 1)'",
+            "CREATE FUNCTION boom(n integer) RETURNS integer LANGUAGE sql AS 'SELECT 1 / n'",
+        ]);
+        assert_eq!(one(&db, "SELECT fact(20)"), "2432902008176640000");
+        let deepest = (1..2000).take_while(|n| db.query(&format!("SELECT sum_down({n})"), &[]).and_then(|r| r.collect::<Result<Vec<_>, _>>()).is_ok()).count();
+        assert!((15..1999).contains(&deepest), "{deepest}");
+        let e = fail(&db, "SELECT endless(1)");
+        assert_eq!((e.code, e.message.as_str()), ("54001", "stack depth limit exceeded"));
+        let e = fail(&db, "SELECT            boom(0)");
+        assert_eq!((e.code, e.position), ("22012", None));
+        // po błędzie baza działa dalej
+        assert_eq!(one(&db, "SELECT fact(5)"), "120");
+    };
+    if cfg!(debug_assertions) {
+        std::thread::Builder::new().stack_size(4 << 20).spawn(run).unwrap().join().unwrap();
+    } else {
+        run();
+    }
 }
 
 #[test]
@@ -583,4 +591,22 @@ fn sql_dml_and_writing_selects() {
     }
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn sql_function_error_context() {
+    let db = Db::memory().unwrap();
+    let e = fail(&db, "CREATE FUNCTION bad_sql() RETURNS int LANGUAGE sql AS $$\nSELECT\n  1 + 'x' + ;\n$$");
+    assert_eq!(e.context.as_deref(), Some("SQL function \"bad_sql\" near line 3"));
+
+    db.execute("CREATE FUNCTION sql_div(n int) RETURNS int LANGUAGE sql AS 'SELECT 10 / n'", &[]).unwrap();
+    assert_eq!(fail(&db, "SELECT sql_div(0)").context.as_deref(), Some("SQL function \"sql_div\""));
+
+    db.execute("CREATE TABLE sc (id int PRIMARY KEY)", &[]).unwrap();
+    db.execute(
+        "CREATE FUNCTION sql_multi(n int) RETURNS int LANGUAGE sql AS 'INSERT INTO sc VALUES (1); SELECT 10 / n'",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(fail(&db, "SELECT sql_multi(0)").context.as_deref(), Some("SQL function \"sql_multi\" statement 2"));
 }

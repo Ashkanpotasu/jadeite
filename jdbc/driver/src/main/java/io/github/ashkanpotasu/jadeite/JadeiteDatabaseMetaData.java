@@ -42,21 +42,33 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
                 + " WHEN " + udt + " = 'timestamp' THEN 93 WHEN " + udt + " = 'timestamptz' THEN 2014 ELSE 1111 END";
     }
 
+    private static String columnSize(String udt, String charLen, String numPrec) {
+        return "CASE WHEN " + udt + " IN ('varchar', 'bpchar', 'bit', 'varbit') THEN COALESCE(" + charLen + ", 2147483647)"
+                + "  WHEN " + udt + " = 'numeric' THEN COALESCE(" + numPrec + ", 0) WHEN " + udt + " = 'int2' THEN 5"
+                + "  WHEN " + udt + " = 'int4' THEN 10 WHEN " + udt + " = 'int8' THEN 19 WHEN " + udt + " = 'float8' THEN 17"
+                + "  WHEN " + udt + " = 'float4' THEN 8 WHEN " + udt + " = 'bool' THEN 1 WHEN " + udt + " = 'date' THEN 13"
+                + "  WHEN " + udt + " = 'time' THEN 15 WHEN " + udt + " = 'timestamp' THEN 29 WHEN " + udt + " = 'timestamptz' THEN 35"
+                + "  WHEN " + udt + " = 'uuid' THEN 36 WHEN " + udt + " = 'interval' THEN 49 ELSE 2147483647 END";
+    }
+
+    private static String decimalDigits(String udt, String numScale, String dtPrec) {
+        return "CASE WHEN " + udt + " = 'numeric' THEN COALESCE(" + numScale + ", 0)"
+                + "  WHEN " + udt + " IN ('time', 'timestamp', 'timestamptz', 'interval') THEN " + dtPrec
+                + "  WHEN " + udt + " = 'float8' THEN 17 WHEN " + udt + " = 'float4' THEN 8 ELSE 0 END";
+    }
+
+    private static String radix(String udt) {
+        return "CASE WHEN " + udt + " IN ('int2', 'int4', 'int8', 'float4', 'float8', 'numeric') THEN 10 END";
+    }
+
     /** Część wspólna wyniku: od {@code FROM} kolumny {@code c} z {@code information_schema.columns}. */
     private static final String COLUMNS = "SELECT NULL::text AS \"TABLE_CAT\", c.table_schema AS \"TABLE_SCHEM\","
             + " c.table_name AS \"TABLE_NAME\", c.column_name AS \"COLUMN_NAME\","
             + " " + jdbcType("c.udt_name") + " AS \"DATA_TYPE\", c.udt_name AS \"TYPE_NAME\","
-            + " CASE WHEN c.udt_name IN ('varchar', 'bpchar', 'bit', 'varbit') THEN COALESCE(c.character_maximum_length, 2147483647)"
-            + "  WHEN c.udt_name = 'numeric' THEN COALESCE(c.numeric_precision, 0) WHEN c.udt_name = 'int2' THEN 5"
-            + "  WHEN c.udt_name = 'int4' THEN 10 WHEN c.udt_name = 'int8' THEN 19 WHEN c.udt_name = 'float8' THEN 17"
-            + "  WHEN c.udt_name = 'float4' THEN 8 WHEN c.udt_name = 'bool' THEN 1 WHEN c.udt_name = 'date' THEN 13"
-            + "  WHEN c.udt_name = 'time' THEN 15 WHEN c.udt_name = 'timestamp' THEN 29 WHEN c.udt_name = 'timestamptz' THEN 35"
-            + "  WHEN c.udt_name = 'uuid' THEN 36 WHEN c.udt_name = 'interval' THEN 49 ELSE 2147483647 END AS \"COLUMN_SIZE\","
+            + " " + columnSize("c.udt_name", "c.character_maximum_length", "c.numeric_precision") + " AS \"COLUMN_SIZE\","
             + " NULL::integer AS \"BUFFER_LENGTH\","
-            + " CASE WHEN c.udt_name = 'numeric' THEN COALESCE(c.numeric_scale, 0)"
-            + "  WHEN c.udt_name IN ('time', 'timestamp', 'timestamptz', 'interval') THEN c.datetime_precision"
-            + "  WHEN c.udt_name = 'float8' THEN 17 WHEN c.udt_name = 'float4' THEN 8 ELSE 0 END AS \"DECIMAL_DIGITS\","
-            + " CASE WHEN c.udt_name IN ('int2', 'int4', 'int8', 'float4', 'float8', 'numeric') THEN 10 END AS \"NUM_PREC_RADIX\","
+            + " " + decimalDigits("c.udt_name", "c.numeric_scale", "c.datetime_precision") + " AS \"DECIMAL_DIGITS\","
+            + " " + radix("c.udt_name") + " AS \"NUM_PREC_RADIX\","
             + " CASE c.is_nullable WHEN 'YES' THEN 1 ELSE 0 END AS \"NULLABLE\", NULL::text AS \"REMARKS\","
             + " c.column_default AS \"COLUMN_DEF\", NULL::integer AS \"SQL_DATA_TYPE\", NULL::integer AS \"SQL_DATETIME_SUB\","
             + " c.character_octet_length AS \"CHAR_OCTET_LENGTH\", c.ordinal_position AS \"ORDINAL_POSITION\","
@@ -385,34 +397,104 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
         return execute(sql, params.toArray(new String[0]));
     }
 
-    // ---- puste: obiektów tego rodzaju nie ma ----
+    // ---- funkcje i procedury (0.9.0, 21i) ----
 
     @Override
     public ResultSet getProcedures(String catalog, String schemaPattern, String procedureNamePattern) throws SQLException {
-        return empty("PROCEDURE_CAT", "PROCEDURE_SCHEM", "PROCEDURE_NAME", "R1", "R2", "R3", "REMARKS", "PROCEDURE_TYPE",
-                "SPECIFIC_NAME");
+        Query q = new Query("SELECT NULL::text AS \"PROCEDURE_CAT\", r.routine_schema AS \"PROCEDURE_SCHEM\","
+                + " r.routine_name AS \"PROCEDURE_NAME\", NULL::text AS \"R1\", NULL::text AS \"R2\", NULL::text AS \"R3\","
+                + " NULL::text AS \"REMARKS\","
+                + " CASE WHEN EXISTS (SELECT 1 FROM information_schema.parameters p WHERE p.specific_name = r.specific_name"
+                + "   AND p.parameter_mode IN ('OUT', 'INOUT')) THEN " + procedureReturnsResult + " ELSE " + procedureNoResult
+                + " END::smallint AS \"PROCEDURE_TYPE\", r.specific_name AS \"SPECIFIC_NAME\""
+                + " FROM information_schema.routines r WHERE r.routine_type = 'PROCEDURE'");
+        if (!catalogMatches(catalog)) {
+            q.and("false");
+        }
+        return q.like("r.routine_schema", schemaPattern).like("r.routine_name", procedureNamePattern).run("2, 3, 9");
     }
 
     @Override
     public ResultSet getProcedureColumns(String catalog, String schemaPattern, String procedureNamePattern,
             String columnNamePattern) throws SQLException {
-        return empty("PROCEDURE_CAT", "PROCEDURE_SCHEM", "PROCEDURE_NAME", "COLUMN_NAME", "COLUMN_TYPE", "DATA_TYPE",
-                "TYPE_NAME", "PRECISION", "LENGTH", "SCALE", "RADIX", "NULLABLE", "REMARKS", "COLUMN_DEF", "SQL_DATA_TYPE",
-                "SQL_DATETIME_SUB", "CHAR_OCTET_LENGTH", "ORDINAL_POSITION", "IS_NULLABLE", "SPECIFIC_NAME");
+        String colName = "COALESCE(p.parameter_name, '$' || p.ordinal_position::text)";
+        Query q = new Query("SELECT NULL::text AS \"PROCEDURE_CAT\", r.routine_schema AS \"PROCEDURE_SCHEM\","
+                + " r.routine_name AS \"PROCEDURE_NAME\", " + colName + " AS \"COLUMN_NAME\","
+                + " CASE p.parameter_mode WHEN 'INOUT' THEN " + procedureColumnInOut + " WHEN 'OUT' THEN " + procedureColumnOut
+                + " ELSE " + procedureColumnIn + " END::smallint AS \"COLUMN_TYPE\","
+                + " " + jdbcType("p.udt_name") + " AS \"DATA_TYPE\", p.udt_name AS \"TYPE_NAME\","
+                + " " + columnSize("p.udt_name", "NULL::integer", "NULL::integer") + " AS \"PRECISION\","
+                + " " + columnSize("p.udt_name", "NULL::integer", "NULL::integer") + " AS \"LENGTH\","
+                + " " + decimalDigits("p.udt_name", "NULL::integer", "NULL::integer") + "::smallint AS \"SCALE\","
+                + " " + radix("p.udt_name") + "::smallint AS \"RADIX\","
+                + " " + procedureNullableUnknown + "::smallint AS \"NULLABLE\", NULL::text AS \"REMARKS\","
+                + " p.parameter_default AS \"COLUMN_DEF\", NULL::integer AS \"SQL_DATA_TYPE\", NULL::integer AS \"SQL_DATETIME_SUB\","
+                + " NULL::integer AS \"CHAR_OCTET_LENGTH\", p.ordinal_position AS \"ORDINAL_POSITION\","
+                + " ''::text AS \"IS_NULLABLE\", r.specific_name AS \"SPECIFIC_NAME\""
+                + " FROM information_schema.routines r JOIN information_schema.parameters p ON p.specific_name = r.specific_name"
+                + " WHERE r.routine_type = 'PROCEDURE'");
+        if (!catalogMatches(catalog)) {
+            q.and("false");
+        }
+        return q.like("r.routine_schema", schemaPattern).like("r.routine_name", procedureNamePattern)
+                .like(colName, columnNamePattern).run("2, 3, 20, 18");
     }
 
     @Override
     public ResultSet getFunctions(String catalog, String schemaPattern, String functionNamePattern) throws SQLException {
-        return empty("FUNCTION_CAT", "FUNCTION_SCHEM", "FUNCTION_NAME", "REMARKS", "FUNCTION_TYPE", "SPECIFIC_NAME");
+        Query q = new Query("SELECT NULL::text AS \"FUNCTION_CAT\", r.routine_schema AS \"FUNCTION_SCHEM\","
+                + " r.routine_name AS \"FUNCTION_NAME\", NULL::text AS \"REMARKS\","
+                + " CASE WHEN r.data_type = 'record' THEN " + functionReturnsTable + " ELSE " + functionNoTable
+                + " END::smallint AS \"FUNCTION_TYPE\", r.specific_name AS \"SPECIFIC_NAME\""
+                + " FROM information_schema.routines r WHERE r.routine_type = 'FUNCTION'");
+        if (!catalogMatches(catalog)) {
+            q.and("false");
+        }
+        return q.like("r.routine_schema", schemaPattern).like("r.routine_name", functionNamePattern).run("2, 3, 6");
     }
 
     @Override
     public ResultSet getFunctionColumns(String catalog, String schemaPattern, String functionNamePattern,
             String columnNamePattern) throws SQLException {
-        return empty("FUNCTION_CAT", "FUNCTION_SCHEM", "FUNCTION_NAME", "COLUMN_NAME", "COLUMN_TYPE", "DATA_TYPE",
-                "TYPE_NAME", "PRECISION", "LENGTH", "SCALE", "RADIX", "NULLABLE", "REMARKS", "CHAR_OCTET_LENGTH",
-                "ORDINAL_POSITION", "IS_NULLABLE", "SPECIFIC_NAME");
+        String colName = "COALESCE(p.parameter_name, '$' || p.ordinal_position::text)";
+        String ret = "SELECT NULL::text AS \"FUNCTION_CAT\", r.routine_schema AS \"FUNCTION_SCHEM\","
+                + " r.routine_name AS \"FUNCTION_NAME\", 'returnValue'::text AS \"COLUMN_NAME\","
+                + " " + functionReturn + "::smallint AS \"COLUMN_TYPE\","
+                + " " + jdbcType("r.type_udt_name") + " AS \"DATA_TYPE\", r.type_udt_name AS \"TYPE_NAME\","
+                + " " + columnSize("r.type_udt_name", "NULL::integer", "NULL::integer") + " AS \"PRECISION\","
+                + " " + columnSize("r.type_udt_name", "NULL::integer", "NULL::integer") + " AS \"LENGTH\","
+                + " " + decimalDigits("r.type_udt_name", "NULL::integer", "NULL::integer") + "::smallint AS \"SCALE\","
+                + " " + radix("r.type_udt_name") + "::smallint AS \"RADIX\","
+                + " " + functionNullableUnknown + "::smallint AS \"NULLABLE\", NULL::text AS \"REMARKS\","
+                + " NULL::integer AS \"CHAR_OCTET_LENGTH\", 0 AS \"ORDINAL_POSITION\","
+                + " ''::text AS \"IS_NULLABLE\", r.specific_name AS \"SPECIFIC_NAME\""
+                + " FROM information_schema.routines r"
+                + " WHERE r.routine_type = 'FUNCTION' AND r.data_type IS NOT NULL AND r.data_type NOT IN ('void', 'record')"
+                + " AND NOT EXISTS (SELECT 1 FROM information_schema.parameters p WHERE p.specific_name = r.specific_name"
+                + "   AND p.parameter_mode IN ('OUT', 'INOUT'))";
+        String params = "SELECT NULL::text AS \"FUNCTION_CAT\", r.routine_schema AS \"FUNCTION_SCHEM\","
+                + " r.routine_name AS \"FUNCTION_NAME\", " + colName + " AS \"COLUMN_NAME\","
+                + " CASE p.parameter_mode WHEN 'INOUT' THEN " + functionColumnInOut + " WHEN 'OUT' THEN " + functionColumnOut
+                + " ELSE " + functionColumnIn + " END::smallint AS \"COLUMN_TYPE\","
+                + " " + jdbcType("p.udt_name") + " AS \"DATA_TYPE\", p.udt_name AS \"TYPE_NAME\","
+                + " " + columnSize("p.udt_name", "NULL::integer", "NULL::integer") + " AS \"PRECISION\","
+                + " " + columnSize("p.udt_name", "NULL::integer", "NULL::integer") + " AS \"LENGTH\","
+                + " " + decimalDigits("p.udt_name", "NULL::integer", "NULL::integer") + "::smallint AS \"SCALE\","
+                + " " + radix("p.udt_name") + "::smallint AS \"RADIX\","
+                + " " + functionNullableUnknown + "::smallint AS \"NULLABLE\", NULL::text AS \"REMARKS\","
+                + " NULL::integer AS \"CHAR_OCTET_LENGTH\", p.ordinal_position AS \"ORDINAL_POSITION\","
+                + " ''::text AS \"IS_NULLABLE\", r.specific_name AS \"SPECIFIC_NAME\""
+                + " FROM information_schema.routines r JOIN information_schema.parameters p ON p.specific_name = r.specific_name"
+                + " WHERE r.routine_type = 'FUNCTION'";
+        Query q = new Query("SELECT * FROM (" + ret + " UNION ALL " + params + ") fc WHERE true");
+        if (!catalogMatches(catalog)) {
+            q.and("false");
+        }
+        return q.like("fc.\"FUNCTION_SCHEM\"", schemaPattern).like("fc.\"FUNCTION_NAME\"", functionNamePattern)
+                .like("fc.\"COLUMN_NAME\"", columnNamePattern).run("2, 3, 17, 15");
     }
+
+    // ---- puste: obiektów tego rodzaju nie ma ----
 
     @Override
     public ResultSet getColumnPrivileges(String catalog, String schema, String table, String columnNamePattern)

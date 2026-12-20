@@ -45,6 +45,7 @@ mod restore;
 mod rowlock;
 mod session;
 mod sql;
+mod stack;
 mod storage;
 mod wal;
 
@@ -66,7 +67,7 @@ pub use session::Session;
 #[doc(hidden)]
 pub use interrupt::{Interrupt, check_interrupt};
 #[doc(hidden)]
-pub use sql::{Description, Open, RowsZone, Settled, SessionHandle, SettingsMark, catalog_scope, parse_jsonpath, value_offset};
+pub use sql::{Description, Notice, Open, RowsZone, Settled, SessionHandle, SettingsMark, catalog_scope, collect_notices, parse_jsonpath, value_offset};
 pub use sql::{
     Array, ArrayType, BitString, ColumnInfo, DataType, Dimension, HalfVec, IndexInfo, IndexMethod, IndexPart, Interval, IntervalFields, Json, Jsonb, KeyOpt, Numeric,
     Row, RowLock, Rows, SavepointCommand, SparseVec, StatementInfo, TsQuery, TsVector, Value, Vector,
@@ -381,20 +382,22 @@ impl Db {
         if !p.returns_rows() {
             return Err(sql::no_rows());
         }
-        if p.writes() || self.sql.calls_writer(&mut self.pager.snapshot().view(), false, p)? {
-            // `FOR UPDATE` blokuje tylko na czas instrukcji: wiersze sprawdza z cudzymi blokadami (NOWAIT, SKIP LOCKED), nie zapisuje ich
-            let nowait = p.lock().is_some_and(|l| l.nowait).then_some(Duration::ZERO);
-            let rows = self.autocommit(owner, nowait, settings, true, |view| {
-                let rows = self.sql.run(view, p, sql, params, None, settings, None, false)?.1.ok_or_else(sql::no_rows)?;
-                rows.into_ready()
-            });
-            return rows.map_err(|e| match e {
-                Error::Busy if nowait.is_some() => sql::lock_not_available(),
-                e => e,
-            });
+        if !p.writes() {
+            let snap = self.pager.snapshot();
+            if !self.sql.calls_writer(&mut snap.view(), false, p)? {
+                return self.sql.query(Source::Snapshot { view: snap.view(), _guard: snap }, p, sql, params, None, settings);
+            }
         }
-        let snap = self.pager.snapshot();
-        self.sql.query(Source::Snapshot { view: snap.view(), _guard: snap }, p, sql, params, None, settings)
+        // `FOR UPDATE` blokuje tylko na czas instrukcji: wiersze sprawdza z cudzymi blokadami (NOWAIT, SKIP LOCKED), nie zapisuje ich
+        let nowait = p.lock().is_some_and(|l| l.nowait).then_some(Duration::ZERO);
+        let rows = self.autocommit(owner, nowait, settings, true, |view| {
+            let rows = self.sql.run(view, p, sql, params, None, settings, None, false)?.1.ok_or_else(sql::no_rows)?;
+            rows.into_ready()
+        });
+        rows.map_err(|e| match e {
+            Error::Busy if nowait.is_some() => sql::lock_not_available(),
+            e => e,
+        })
     }
 
     /// Indeksy wszystkich tabel (z kluczami głównymi) w bieżącym stanie bazy.

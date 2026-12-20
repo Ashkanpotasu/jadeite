@@ -66,6 +66,7 @@ final class JadeiteResultSet implements ResultSet {
     private boolean afterLast;
     private boolean closed;
     private boolean wasNull;
+    private SQLWarning warnings;
 
     private record CursorCloser(Engine engine, long cursor) implements Runnable {
         @Override
@@ -137,6 +138,13 @@ final class JadeiteResultSet implements ResultSet {
                 values[c] = r.readValue();
             }
             rows.add(values);
+        }
+        List<Wire.Warning> list = r.readWarnings();
+        if (!list.isEmpty()) {
+            warnings = Wire.appendWarnings(warnings, list);
+            if (stmt != null) {
+                stmt.addWarnings(list);
+            }
         }
         if (r.readByte() == 0) {
             cursorDone(); // biblioteka natywna sama zamknęła skończony wynik
@@ -922,12 +930,13 @@ final class JadeiteResultSet implements ResultSet {
     @Override
     public SQLWarning getWarnings() throws SQLException {
         checkOpen();
-        return null;
+        return warnings;
     }
 
     @Override
     public void clearWarnings() throws SQLException {
         checkOpen();
+        warnings = null;
     }
 
     @Override

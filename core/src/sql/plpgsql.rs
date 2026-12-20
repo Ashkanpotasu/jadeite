@@ -20,7 +20,7 @@ use super::foreign;
 use super::format::piece;
 use super::parser::{self, Parsed, PlanKey};
 use super::plan::{self, Context, SelectPlan};
-use super::routine::{self, CallArgs, Conflict, Function, Host, InUse, Names, check_depth, check_stack};
+use super::routine::{self, CallArgs, Conflict, Function, Host, InUse, Names, Notice, check_depth, check_stack};
 use super::run::{Cx, LoopState, Query};
 use super::sets::Ctes;
 use super::settings::Settings;
@@ -103,7 +103,7 @@ pub enum Condition {
 
 pub struct Handler {
     pub conditions: Vec<Condition>,
-    pub body: Vec<Stmt>,
+    pub body: Vec<Line>,
     pub sqlstate_var: usize,
     pub sqlerrm_var: usize,
 }
@@ -167,6 +167,7 @@ pub enum StackedItem {
     MessageText,
     PgExceptionDetail,
     PgExceptionHint,
+    PgExceptionContext,
 }
 
 /// Nazwy z jednego bloku albo pętli.
@@ -264,11 +265,17 @@ impl Snippet {
     }
 }
 
+/// Instrukcja wraz z numerem linii w treści funkcji (od 1).
+pub struct Line {
+    pub line: u32,
+    pub stmt: Stmt,
+}
+
 pub struct Block {
     /// Numer, po którym znajduje blok `EXIT etykieta`.
     pub id: usize,
-    pub declared: Vec<(usize, Option<Snippet>)>,
-    pub body: Vec<Stmt>,
+    pub declared: Vec<(usize, Option<Snippet>, u32)>,
+    pub body: Vec<Line>,
     pub handlers: Vec<Handler>,
 }
 
@@ -283,10 +290,10 @@ pub enum Stmt {
     Assign(Place, Snippet),
     /// `rekord := inny_rekord` (`None` = NULL)
     CopyRecord(usize, Option<usize>),
-    /// Warunki z instrukcjami i ELSE.
-    If(Vec<(Snippet, Vec<Stmt>)>, Vec<Stmt>),
+    /// Warunki (linia, warunek, ciało) i ELSE.
+    If(Vec<(u32, Snippet, Vec<Line>)>, Vec<Line>),
     /// Z `operand` jego wartość trafia do ukrytej zmiennej, a warunki mają postać `zmienna IN (...)`.
-    Case { operand: Option<(usize, Snippet)>, whens: Vec<(Snippet, Vec<Stmt>)>, otherwise: Option<Vec<Stmt>> },
+    Case { operand: Option<(usize, Snippet)>, whens: Vec<(u32, Snippet, Vec<Line>)>, otherwise: Option<Vec<Line>> },
     Loop(Box<Loop>),
     /// Wyjście z bloku lub pętli o tym numerze.
     Exit { id: usize, when: Option<Snippet> },
@@ -327,7 +334,7 @@ pub enum Stmt {
 pub struct Loop {
     pub id: usize,
     pub kind: LoopKind,
-    pub body: Vec<Stmt>,
+    pub body: Vec<Line>,
 }
 
 pub enum LoopKind {
@@ -350,9 +357,18 @@ pub enum RaiseOption {
     Other,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaiseLevel {
+    Exception,
+    Warning,
+    Notice,
+    Info,
+    Log,
+    Debug,
+}
+
 pub struct Raise {
-    /// Poziom EXCEPTION przerywa funkcję; niższe na razie nigdzie nie trafiają.
-    pub is_error: bool,
+    pub level: RaiseLevel,
     /// Kod podany wprost: `RAISE division_by_zero`, `RAISE SQLSTATE '22012'`.
     pub condition: Option<(String, &'static str)>,
     /// Tekst pocięty w miejscach znaków `%`.
@@ -508,6 +524,22 @@ struct Ready {
 enum ReadyPlan {
     Expression(Bound, DataType),
     Query(Arc<SelectPlan>, Arc<Shape>),
+    /// `IF [NOT] EXISTS (SELECT ...)`: zaplanowane podzapytanie i flaga zanegowania (21i).
+    Exists(Arc<SelectPlan>, bool),
+}
+
+fn exists_subquery(s: &Snippet) -> Option<(&Select, bool)> {
+    if !s.parsed.reusable_exists {
+        return None;
+    }
+    match s.expression()? {
+        Expr::Exists(sub) => Some((sub, false)),
+        Expr::Not(inner) => match inner.as_ref() {
+            Expr::Exists(sub) => Some((sub, true)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Nazwy widoczne w jednym fragmencie, gdy wiążemy go z typami.
@@ -677,21 +709,50 @@ struct Run<'a> {
     subtx_depth: usize,
     /// Czy wolno wykonać `COMMIT`/`ROLLBACK`.
     tx_control: bool,
+    /// Nazwa i sygnatura funkcji/procedury albo `"inline_code_block"` (dla `CONTEXT` błędów).
+    owner: Box<str>,
+    /// Bieżący numer linii w treści funkcji (od 1).
+    line: u32,
+    /// Czy bieżący błąd pochodzi z `RAISE;` (nie dopisujemy ponownie linii tej samej funkcji).
+    reraised: bool,
+}
+
+#[cold]
+#[inline(never)]
+fn finish_context(run: &Run<'_>, flow: Result<Flow>) -> Result<Flow> {
+    match flow {
+        Err(e) if !run.reraised => Err(e.add_context(format!("PL/pgSQL function {} line {}", run.owner, run.line))),
+        other => other,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn push_line_context(err: &mut SqlError, owner: &str, line: u32) {
+    let line_ctx = format!("PL/pgSQL function {owner} line {line}");
+    match &mut err.context {
+        Some(existing) => {
+            existing.push('\n');
+            existing.push_str(&line_ctx);
+        }
+        None => err.context = Some(line_ctx),
+    }
 }
 
 /// Wykonuje funkcję; `base` jak w [`Host::base`].
 #[allow(clippy::too_many_arguments)]
 pub fn call(host: &Host, source: &mut dyn PageRead, settings: &Settings, f: &Function, code: &Code, args: Vec<Value>, now: i64, base: usize) -> Result<Value> {
-    let mut run = Run::new(host, source, settings, code, code.slots(args), now, base)?;
+    let mut run = Run::new(host, source, settings, code, code.slots(args), now, base, f.signature().into_boxed_str())?;
     run.returns = (!code.void).then_some(f.returns);
-    let flow = run.block(&code.body)?;
+    let flow = run.block(&code.body);
+    let flow = finish_context(&run, flow)?;
     if let Some(&out) = code.outputs.first() {
         return Ok(run.get(&Ref(out, None)));
     }
     match flow {
         Flow::Return(v) => Ok(v),
         _ if code.void => Ok(Value::Text(String::new())),
-        _ => Err(sql_err("2F005", "control reached end of function without RETURN")),
+        _ => Err(sql_err("2F005", "control reached end of function without RETURN").add_context(format!("PL/pgSQL function {}", run.owner))),
     }
 }
 
@@ -707,24 +768,27 @@ pub fn call_rows(
     now: i64,
     base: usize,
 ) -> Result<Vec<Vec<Value>>> {
-    let mut run = Run::new(host, source, settings, code, code.slots(args), now, base)?;
+    let mut run = Run::new(host, source, settings, code, code.slots(args), now, base, f.signature().into_boxed_str())?;
     run.returns = Some(f.returns);
     run.outs = Some(f.outs.clone());
-    let flow = run.block(&code.body)?;
+    let flow = run.block(&code.body);
+    let flow = finish_context(&run, flow)?;
     match flow {
         _ if f.set => Ok(run.emitted),
         _ if !code.outputs.is_empty() => Ok(vec![run.outputs()]),
         Flow::ReturnRow(row) => Ok(row.into_iter().collect()),
-        _ => Err(sql_err("2F005", "control reached end of function without RETURN")),
+        _ => Err(sql_err("2F005", "control reached end of function without RETURN").add_context(format!("PL/pgSQL function {}", run.owner))),
     }
 }
 
 /// Wykonuje procedurę (`CALL`) albo blok `DO` (bez argumentów); tylko w nich wolno `COMMIT` i `ROLLBACK`.
 /// Zwraca wartości parametrów `OUT`.
-pub fn call_procedure(host: &Host, source: &mut dyn PageRead, settings: &Settings, code: &Code, args: Vec<Value>, now: i64, base: usize) -> Result<Vec<Value>> {
-    let mut run = Run::new(host, source, settings, code, code.slots(args), now, base)?;
+#[allow(clippy::too_many_arguments)]
+pub fn call_procedure(host: &Host, source: &mut dyn PageRead, settings: &Settings, owner: &str, code: &Code, args: Vec<Value>, now: i64, base: usize) -> Result<Vec<Value>> {
+    let mut run = Run::new(host, source, settings, code, code.slots(args), now, base, owner.into())?;
     run.tx_control = host.tx_control;
-    run.block(&code.body)?;
+    let flow = run.block(&code.body);
+    finish_context(&run, flow)?;
     Ok(run.outputs())
 }
 
@@ -774,12 +838,13 @@ pub fn call_trigger(
         Value::Array(Box::new(Array::with_dims(DataType::Text, vec![Dimension { len, lower: 0 }], items)?))
     };
     slots.push(Slot::Value(argv));
-    let mut run = Run::new(host, source, settings, code, slots, now, base)?;
+    let mut run = Run::new(host, source, settings, code, slots, now, base, _f.signature().into_boxed_str())?;
     run.target_shape = Some(table_shape);
     run.tables = meta.tables;
-    match run.block(&code.body)? {
+    let flow = run.block(&code.body);
+    match finish_context(&run, flow)? {
         Flow::ReturnRow(row) => Ok(row),
-        _ => Err(sql_err("2F005", "control reached end of trigger procedure without RETURN")),
+        _ => Err(sql_err("2F005", "control reached end of trigger procedure without RETURN").add_context(format!("PL/pgSQL function {}", run.owner))),
     }
 }
 
@@ -811,8 +876,9 @@ fn convert(v: Value, to: DataType) -> Result<Value> {
 
 impl<'a> Run<'a> {
     /// `slots` = argumenty i zmienne nadawane przez silnik; reszta dostaje wartości początkowe.
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn new(host: &'a Host<'a>, source: &'a mut dyn PageRead, settings: &Settings, code: &'a Code, mut slots: Vec<Slot>, now: i64, base: usize) -> Result<Run<'a>> {
+    fn new(host: &'a Host<'a>, source: &'a mut dyn PageRead, settings: &Settings, code: &'a Code, mut slots: Vec<Slot>, now: i64, base: usize, owner: Box<str>) -> Result<Run<'a>> {
         let version = source.header().schema_version;
         let layout = layout(host, source, code, version)?;
         slots.extend(layout.0[slots.len()..].iter().map(default_slot));
@@ -838,6 +904,9 @@ impl<'a> Run<'a> {
             active_errors: Vec::new(),
             subtx_depth: 0,
             tx_control: false,
+            owner,
+            line: 0,
+            reraised: false,
         })
     }
 }
@@ -938,7 +1007,8 @@ impl Run<'_> {
 
     #[inline(never)]
     fn prepare_shared(&mut self, s: &Snippet, want: Option<DataType>, rows: bool) -> Result<Arc<Ready>> {
-        let shared = s.parsed.reusable && !self.private && self.tables.is_none();
+        let can_cache = s.parsed.reusable || s.parsed.reusable_exists;
+        let shared = can_cache && !self.private && self.tables.is_none();
         if shared
             && let Some(r) = &*s.ready.read().unwrap_or_else(PoisonError::into_inner)
             && r.key.fits(self.version, &self.cx.settings.zone, &[])
@@ -955,7 +1025,7 @@ impl Run<'_> {
     }
 
     fn keep(&mut self, s: &Snippet, r: Arc<Ready>) {
-        if s.parsed.reusable {
+        if s.parsed.reusable || s.parsed.reusable_exists {
             self.ready[s.id] = Some(r);
         }
     }
@@ -989,20 +1059,25 @@ impl Run<'_> {
             tx_control: false,
             in_use: None,
         };
-        let expression = if rows { None } else { s.expression().and_then(|e| self.bind(s, e, want, &names, &session).transpose()) };
-        let plan = match expression {
-            Some(Ok((e, t))) => ReadyPlan::Expression(e, t),
-            // agregat i podobne rzeczy umie tylko pełne zapytanie; jeśli i ono nie, błąd jest dokładniejszy
-            Some(Err(_)) | None if s.element.is_none() => {
-                names.refs.take();
-                names.shapes.take();
-                names.computed.take();
-                let (plan, columns) = plan::select(Context { vars: Some(&names), ..env.context(&session) }, s.query(), &[])?;
-                let shape = columns.into_iter().map(|c: ColumnInfo| (c.name, c.data_type)).collect();
-                ReadyPlan::Query(Arc::new(plan), Arc::new(shape))
+        let plan = if !rows && s.element.is_none() && let Some((sub, negated)) = exists_subquery(s) {
+            let (plan, _) = plan::select(Context { vars: Some(&names), ..env.context(&session) }, sub, &[])?;
+            ReadyPlan::Exists(Arc::new(plan), negated)
+        } else {
+            let expression = if rows { None } else { s.expression().and_then(|e| self.bind(s, e, want, &names, &session).transpose()) };
+            match expression {
+                Some(Ok((e, t))) => ReadyPlan::Expression(e, t),
+                // agregat i podobne rzeczy umie tylko pełne zapytanie; jeśli i ono nie, błąd jest dokładniejszy
+                Some(Err(_)) | None if s.element.is_none() => {
+                    names.refs.take();
+                    names.shapes.take();
+                    names.computed.take();
+                    let (plan, columns) = plan::select(Context { vars: Some(&names), ..env.context(&session) }, s.query(), &[])?;
+                    let shape = columns.into_iter().map(|c: ColumnInfo| (c.name, c.data_type)).collect();
+                    ReadyPlan::Query(Arc::new(plan), Arc::new(shape))
+                }
+                Some(Err(e)) => return Err(e),
+                None => return Err(sql_err("0A000", "assigning the result of a query to an array element is not supported yet; put the query in parentheses")),
             }
-            Some(Err(e)) => return Err(e),
-            None => return Err(sql_err("0A000", "assigning the result of a query to an array element is not supported yet; put the query in parentheses")),
         };
         let volatile = session.volatile() || has_seq;
         let sequences = if has_seq { session.into_used() } else { Vec::new() };
@@ -1061,6 +1136,10 @@ impl Run<'_> {
         let out = match &r.plan {
             ReadyPlan::Expression(e, t) => (expr::eval(e, &[], Some(&self.cx))?.into_owned(), *t),
             ReadyPlan::Query(plan, shape) => self.single(plan, shape)?,
+            ReadyPlan::Exists(plan, negated) => {
+                let found = Query::new(plan.clone()).next(&self.cx)?.is_some();
+                (Value::Boolean(found ^ *negated), DataType::Boolean)
+            }
         };
         self.save_seqs(&r.sequences)?;
         self.keep(s, r);
@@ -1161,7 +1240,8 @@ impl Run<'_> {
     }
 
     fn block(&mut self, b: &Block) -> Result<Flow> {
-        for (var, default) in &b.declared {
+        for (var, default, line) in &b.declared {
+            self.line = *line;
             self.declare(*var, default.as_ref())?;
         }
         let flow = if b.handlers.is_empty() {
@@ -1194,7 +1274,7 @@ impl Run<'_> {
             Err(e) if !crate::rowlock::retry_pending() => e,
             done => return done, // także błąd, po którym cała instrukcja zacznie się od nowa
         };
-        let caught = match &err {
+        let mut caught = match &err {
             Error::Sql(e) => (**e).clone(),
             Error::KeyTooLarge { .. } | Error::ValueTooLarge { .. } => SqlError::new(err.sqlstate(), err.to_string()),
             _ => return Err(err), // błąd dysku i uszkodzony plik kończą transakcję
@@ -1212,6 +1292,10 @@ impl Run<'_> {
         if let (Some(d), Some(saved)) = (self.host.deferred, saved_deferred) {
             *lock(d) = saved;
         }
+        if !self.reraised {
+            push_line_context(&mut caught, &self.owner, self.line);
+        }
+        self.reraised = false;
         self.slots[handler.sqlstate_var] = Slot::Value(Value::Text(caught.code.to_string()));
         self.slots[handler.sqlerrm_var] = Slot::Value(Value::Text(caught.message.clone()));
         self.active_errors.push(caught);
@@ -1242,11 +1326,12 @@ impl Run<'_> {
         self.set(p, v)
     }
 
-    fn list(&mut self, list: &[Stmt]) -> Result<Flow> {
+    fn list(&mut self, list: &[Line]) -> Result<Flow> {
         check_stack(self.base)?;
-        for s in list {
+        for item in list {
             interrupt::check()?;
-            let flow = match s {
+            self.line = item.line;
+            let flow = match &item.stmt {
                 Stmt::Assign(p, value) => self.assign(p, value).map(|()| Flow::Next),
                 Stmt::If(branches, otherwise) => self.branch(branches, otherwise),
                 Stmt::Loop(l) => self.repeat(l),
@@ -1264,8 +1349,9 @@ impl Run<'_> {
         Ok(Flow::Next)
     }
 
-    fn branch(&mut self, branches: &[(Snippet, Vec<Stmt>)], otherwise: &[Stmt]) -> Result<Flow> {
-        for (when, then) in branches {
+    fn branch(&mut self, branches: &[(u32, Snippet, Vec<Line>)], otherwise: &[Line]) -> Result<Flow> {
+        for (line, when, then) in branches {
+            self.line = *line;
             if self.test(when)? {
                 return self.list(then);
             }
@@ -1364,7 +1450,8 @@ impl Run<'_> {
                     let (v, ty) = self.eval(s, None)?;
                     self.slots[*var] = Slot::Computed(ty, v);
                 }
-                for (when, then) in whens {
+                for (line, when, then) in whens {
+                    self.line = *line;
                     if self.test(when)? {
                         return self.list(then);
                     }
@@ -1426,6 +1513,7 @@ impl Run<'_> {
                     .last()
                     .cloned()
                     .ok_or_else(|| sql_err("0Z002", "RAISE without parameters cannot be used outside an exception handler"))?;
+                self.reraised = true;
                 return Err(Error::Sql(Box::new(err)));
             }
             Stmt::Execute(e) => self.execute_stmt(e)?,
@@ -1597,8 +1685,16 @@ impl Run<'_> {
                 return Err(given_twice(name));
             }
         }
-        if !r.is_error {
-            return Ok(());
+        match r.level {
+            RaiseLevel::Log | RaiseLevel::Debug => return Ok(()),
+            RaiseLevel::Notice | RaiseLevel::Info | RaiseLevel::Warning => {
+                let default_code = if r.level == RaiseLevel::Warning { "01000" } else { "00000" };
+                let code = code.unwrap_or(default_code);
+                let message = message.or(shown).unwrap_or_default();
+                routine::emit_notice(Notice { code, message, detail, hint });
+                return Ok(());
+            }
+            RaiseLevel::Exception => {}
         }
         let code = code.unwrap_or(conditions::RAISE_EXCEPTION);
         let mut e = SqlError::new(code, message.or(shown).unwrap_or_else(|| code.into()));
@@ -1780,6 +1876,7 @@ impl Run<'_> {
                 StackedItem::MessageText => err.message.clone(),
                 StackedItem::PgExceptionDetail => err.detail.clone().unwrap_or_default(),
                 StackedItem::PgExceptionHint => err.hint.clone().unwrap_or_default(),
+                StackedItem::PgExceptionContext => err.context.clone().unwrap_or_default(),
             };
             self.set(place, Value::Text(text))?;
         }

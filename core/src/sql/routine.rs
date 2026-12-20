@@ -6,7 +6,7 @@
 //! Jak w PostgreSQL treść jest sprawdzana przy tworzeniu, ale zależności z niej nie wynikają: usunięcie tabeli, z której
 //! funkcja czyta, jest dozwolone, a błąd daje dopiero następne wywołanie.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -31,12 +31,16 @@ use crate::pager::{PageRead, WriteView};
 /// Najwięcej argumentów funkcji (jak w PostgreSQL).
 pub const MAX_ARGS: usize = 100;
 
-/// Ile stosu wolno zająć wywołaniom funkcji jednej w drugiej, licząc od początku instrukcji ([`enter`]). Wątek Javy ma zwykle 1 MiB, a przepełnienie
-/// stosu w kodzie natywnym kończy cały proces. Ramki w wersji debug są wielokrotnie większe.
+/// Zapas stosu wymagany przy wejściu do kolejnej funkcji, gdy znamy prawdziwe granice stosu wątku (64 KiB dla stref ochronnych HotSpota + do 192 KiB na jedną ramkę i `Drop`, np. `wide_chain`).
+const CALL_RESERVE: usize = if cfg!(debug_assertions) { 1536 * 1024 } else { 256 * 1024 };
+
+/// Zapas stosu dla parsera i wiązania wyrażeń (64 KiB dla stref ochronnych HotSpota na macOS ARM + 32 KiB na zwijanie błędów).
+const HARD_RESERVE: usize = if cfg!(debug_assertions) { 1024 * 1024 } else { 96 * 1024 };
+
+/// Stałe limity zapasowe, gdy systemu nie da się zapytać o granice stosu ([`crate::stack::bounds`]).
 const MAX_STACK: usize = if cfg!(debug_assertions) { 1024 * 1024 } else { 256 * 1024 };
 
-/// Parsowanie i planowanie treści potrzebuje na głęboko zagnieżdżone wyrażenie nawet 250 KiB, a pierwsze wywołanie funkcji może
-/// wypaść tuż przed [`MAX_STACK`]. Dlatego te dwa etapy same pilnują tej, dalszej granicy ([`check_depth`]).
+/// Jak [`MAX_STACK`], dalsza granica dla parsera i planowania treści ([`check_depth`]).
 const HARD_STACK: usize = if cfg!(debug_assertions) { 6 * 1024 * 1024 } else { 384 * 1024 };
 
 /// Największa głębokość zagnieżdżonych wyzwalaczy (jak w PostgreSQL: 32).
@@ -91,7 +95,12 @@ impl Guard {
     fn new() -> Guard {
         let first = FLOOR.get() == 0;
         if first {
-            FLOOR.set(stack_base().saturating_sub(HARD_STACK).max(1));
+            let here = stack_address();
+            let floor = match crate::stack::bounds(here) {
+                Some(b) => b.low.saturating_add(HARD_RESERVE).max(1),
+                None => stack_base().saturating_sub(HARD_STACK).max(1),
+            };
+            FLOOR.set(floor);
         }
         Guard(first)
     }
@@ -263,7 +272,16 @@ impl Function {
         }
         let _guard = Guard::new();
         let (code, direct_writes, mut calls) = match language {
-            Language::Sql => parse_sql_body(&body, &head, volatility)?,
+            Language::Sql => parse_sql_body(&body, &head, volatility).map_err(|e| {
+                let ctx = match &e {
+                    Error::Sql(s) => match s.position {
+                        Some(pos) => format!("SQL function \"{}\" near line {}", head.name, line_of_byte(&body, pos)),
+                        None => format!("SQL function \"{}\"", head.name),
+                    },
+                    _ => return e,
+                };
+                e.add_context(ctx)
+            })?,
             Language::PlPgSql => {
                 let c = parser::plpgsql::parse(&body, &head)?;
                 let (dw, calls) = (c.has_writes, c.calls.clone());
@@ -764,6 +782,103 @@ pub fn schema_changed() {
     SCHEMA_EPOCH.set(SCHEMA_EPOCH.get() + 1);
 }
 
+/// Komunikat `RAISE NOTICE` / `INFO` / `WARNING` (w JDBC zwracany jako `SQLWarning`).
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub code: &'static str,
+    pub message: String,
+    pub detail: Option<String>,
+    pub hint: Option<String>,
+}
+
+const MAX_NOTICES: usize = 4096;
+
+thread_local! {
+    /// Czy bieżący wątek zbiera komunikaty `RAISE NOTICE` / `INFO` / `WARNING` (`collect_notices`).
+    static NOTICES_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// Liczba zebranych komunikatów; pozwala uniknąć pożyczania `RefCell`, gdy nic nie zgłoszono.
+    static NOTICES_LEN: Cell<usize> = const { Cell::new(0) };
+    /// Bufor komunikatów dla bieżącego wywołania (`collect_notices`); poza nim komunikaty przepadają.
+    static NOTICES: RefCell<Vec<Notice>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Wykonuje `f`, zbierając wszystkie komunikaty `RAISE NOTICE` / `INFO` / `WARNING` zgłoszone w tym wątku.
+#[doc(hidden)]
+pub fn collect_notices<T>(f: impl FnOnce() -> T) -> (T, Vec<Notice>) {
+    if NOTICES_ACTIVE.get() {
+        return collect_notices_nested(f);
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            NOTICES_ACTIVE.set(false);
+            if NOTICES_LEN.get() != 0 {
+                NOTICES_LEN.set(0);
+                NOTICES.with(|c| c.borrow_mut().clear());
+            }
+        }
+    }
+    NOTICES_ACTIVE.set(true);
+    let guard = Reset;
+    let out = f();
+    if NOTICES_LEN.get() == 0 {
+        NOTICES_ACTIVE.set(false);
+        std::mem::forget(guard);
+        return (out, Vec::new());
+    }
+    NOTICES_LEN.set(0);
+    let collected = NOTICES.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    NOTICES_ACTIVE.set(false);
+    std::mem::forget(guard);
+    (out, collected)
+}
+
+#[cold]
+#[inline(never)]
+fn collect_notices_nested<T>(f: impl FnOnce() -> T) -> (T, Vec<Notice>) {
+    struct Restore(Option<Vec<Notice>>, usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                NOTICES.with(|c| *c.borrow_mut() = prev);
+                NOTICES_LEN.set(self.1);
+            }
+        }
+    }
+    let prev_len = NOTICES_LEN.replace(0);
+    let prev = NOTICES.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let mut restore = Restore(Some(prev), prev_len);
+    let out = f();
+    let collected = if NOTICES_LEN.get() == 0 {
+        Vec::new()
+    } else {
+        NOTICES.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    };
+    if let Some(prev) = restore.0.take() {
+        NOTICES.with(|c| *c.borrow_mut() = prev);
+        NOTICES_LEN.set(restore.1);
+    }
+    (out, collected)
+}
+
+pub(crate) fn emit_notice(n: Notice) {
+    if !NOTICES_ACTIVE.get() {
+        return;
+    }
+    let len = NOTICES_LEN.get();
+    if len < MAX_NOTICES {
+        NOTICES.with(|c| c.borrow_mut().push(n));
+        NOTICES_LEN.set(len + 1);
+    }
+}
+
+/// Numer linii (od 1) dla pozycji w bajtach w tekście `text`.
+pub(crate) fn line_of_byte(text: &str, byte_pos: usize) -> u32 {
+    let clamped = byte_pos.min(text.len());
+    text.as_bytes()[..clamped].iter().filter(|&&b| b == b'\n').count() as u32 + 1
+}
+
 /// Definicja bloku `DO`: bez parametrów.
 pub fn inline_block() -> Header {
     Header { name: "inline_code_block".into(), params: Vec::new(), returns: ReturnType::Procedure, set: false, row_of: None }
@@ -909,7 +1024,7 @@ impl<'a> Host<'a> {
         let link = self.link();
         let host = Host { tx_control: self.tx_control, in_use: link.as_ref().or(self.in_use), ..self.nested(now, base, false) };
         match &f.code {
-            Code::PlPgSql(code) => plpgsql::call_procedure(&host, source, settings, code, args, now, base),
+            Code::PlPgSql(code) => plpgsql::call_procedure(&host, source, settings, &f.signature(), code, args, now, base),
             Code::SqlMany(stmts) => {
                 let rows = host.run_many(source, settings, f, stmts, args, now, base, false);
                 rows.map(|r| r.into_iter().next().unwrap_or_else(|| vec![Value::Null; f.outs.len()]))
@@ -929,7 +1044,7 @@ impl<'a> Host<'a> {
         let now = *self.now.get_or_init(super::now);
         let link = self.link();
         let host = Host { tx_control: self.tx_control, in_use: link.as_ref().or(self.in_use), ..self.nested(now, base, false) };
-        plpgsql::call_procedure(&host, source, settings, code, Vec::new(), now, base).map(drop).map_err(without_position)
+        plpgsql::call_procedure(&host, source, settings, "inline_code_block", code, Vec::new(), now, base).map(drop).map_err(without_position)
     }
 
     /// Wykonuje treść funkcji; wynik to pierwsza kolumna pierwszego wiersza albo NULL.
@@ -1016,16 +1131,16 @@ impl<'a> Host<'a> {
         base: usize,
         ro: bool,
     ) -> Result<Value> {
-        let plan = self.plan(source, settings, f, parsed, now)?;
+        let plan = self.plan(source, settings, f, parsed, now).map_err(|e| e.add_context(format!("SQL function \"{}\"", f.name())))?;
         let in_use = InUse::statement(&parsed.stmt, self.in_use);
         let host = Host { in_use: Some(&in_use), ..self.nested(now, base, ro) };
         let cx = Cx::with_params(Source::Borrowed(source), args.into()).with_settings(settings).with_host(host);
-        let first = Query::new(plan).next(&cx)?;
+        let first = Query::new(plan).next(&cx).map_err(|e| e.add_context(format!("SQL function \"{}\"", f.name())))?;
         if f.is_void() {
             return Ok(Value::Null);
         }
         let value = first.and_then(|row| row.into_iter().next()).unwrap_or(Value::Null);
-        cast(value, f.returns, false)
+        cast(value, f.returns, false).map_err(|e| e.add_context(format!("SQL function \"{}\"", f.name())))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1040,11 +1155,11 @@ impl<'a> Host<'a> {
         base: usize,
         ro: bool,
     ) -> Result<Vec<Vec<Value>>> {
-        let plan = self.plan(source, settings, f, parsed, now)?;
+        let plan = self.plan(source, settings, f, parsed, now).map_err(|e| e.add_context(format!("SQL function \"{}\"", f.name())))?;
         let in_use = InUse::statement(&parsed.stmt, self.in_use);
         let host = Host { in_use: Some(&in_use), ..self.nested(now, base, ro) };
         let cx = Cx::with_params(Source::Borrowed(source), args.into()).with_settings(settings).with_host(host);
-        collect(f, &mut Query::new(plan), &cx)
+        collect(f, &mut Query::new(plan), &cx).map_err(|e| e.add_context(format!("SQL function \"{}\"", f.name())))
     }
 
     /// Wykonuje instrukcje po kolei; wynikiem są wiersze ostatniej (bez `SETOF` najwyżej jeden).
@@ -1065,55 +1180,58 @@ impl<'a> Host<'a> {
         let mut last = Vec::new();
         let wanted = !f.outs.is_empty();
         for (i, parsed) in stmts.iter().enumerate() {
+            let ctx = || format!("SQL function \"{}\" statement {}", f.name(), i + 1);
             let is_last = i + 1 == stmts.len();
             let in_use = InUse::statement(&parsed.stmt, self.in_use);
             let modifying = is_modifying(parsed);
             if modifying && ro {
-                return Err(sql_err("0A000", "data-modifying statements and sequence functions are not allowed in a non-volatile function"));
+                return Err(sql_err("0A000", "data-modifying statements and sequence functions are not allowed in a non-volatile function").add_context(ctx()));
             }
             if source.is_writable() {
                 let mut result = Ok(Vec::new());
-                source.write_with(&mut |w| {
-                    let env = Env {
-                        shared: self.shared,
-                        params: &[],
-                        now: &clock,
-                        private: w.schema_changed(),
-                        settings,
-                        ctes: None,
-                        changes: None,
-                        deferred: self.deferred,
-                        vars: Some(&live),
-                        tx_control: false,
-                        in_use: Some(&in_use),
-                    };
-                    match exec::execute_in_fn(w, env, parsed) {
-                        Ok(out) => {
-                            if is_last && wanted {
-                                result = match out.rows {
-                                    Some(rows) => {
-                                        check_result(f, rows.columns())?;
-                                        let rows = rows.map(|r| convert_row(f, r?.into_values()));
-                                        rows.take(if f.set { usize::MAX } else { 1 }).collect()
-                                    }
-                                    None => Err(sql_err("42P13", format!("return type mismatch in function declared to return {}", f.declared()))),
-                                };
+                source
+                    .write_with(&mut |w| {
+                        let env = Env {
+                            shared: self.shared,
+                            params: &[],
+                            now: &clock,
+                            private: w.schema_changed(),
+                            settings,
+                            ctes: None,
+                            changes: None,
+                            deferred: self.deferred,
+                            vars: Some(&live),
+                            tx_control: false,
+                            in_use: Some(&in_use),
+                        };
+                        match exec::execute_in_fn(w, env, parsed) {
+                            Ok(out) => {
+                                if is_last && wanted {
+                                    result = match out.rows {
+                                        Some(rows) => {
+                                            check_result(f, rows.columns())?;
+                                            let rows = rows.map(|r| convert_row(f, r?.into_values()));
+                                            rows.take(if f.set { usize::MAX } else { 1 }).collect()
+                                        }
+                                        None => Err(sql_err("42P13", format!("return type mismatch in function declared to return {}", f.declared()))),
+                                    };
+                                }
+                                Ok(())
                             }
-                            Ok(())
+                            Err(e) => Err(e),
                         }
-                        Err(e) => Err(e),
-                    }
-                })?;
-                let val = result?;
+                    })
+                    .map_err(|e| e.add_context(ctx()))?;
+                let val = result.map_err(|e| e.add_context(ctx()))?;
                 if is_last {
                     last = val;
                 }
             } else {
                 if modifying {
-                    return Err(sql_err("25006", "cannot change data in a read-only transaction"));
+                    return Err(sql_err("25006", "cannot change data in a read-only transaction").add_context(ctx()));
                 }
                 let Statement::Select(s) = &parsed.stmt else {
-                    return Err(sql_err("25006", "cannot change data in a read-only transaction"));
+                    return Err(sql_err("25006", "cannot change data in a read-only transaction").add_context(ctx()));
                 };
                 let env = Env {
                     shared: self.shared,
@@ -1129,17 +1247,17 @@ impl<'a> Host<'a> {
                     in_use: Some(&in_use),
                 };
                 let session = Session::new(&mut *source, &self.shared.objects, self.private, false);
-                let (plan, columns) = plan::select(Context { vars: Some(&live), ..env.context(&session) }, s, &[])?;
+                let (plan, columns) = plan::select(Context { vars: Some(&live), ..env.context(&session) }, s, &[]).map_err(|e| e.add_context(ctx()))?;
                 if is_last && wanted {
-                    check_result(f, &columns)?;
+                    check_result(f, &columns).map_err(|e| e.add_context(ctx()))?;
                 }
                 drop(session);
                 let cx = Cx::new(Source::Borrowed(&mut *source)).with_settings(settings).with_host(self.nested(now, base, ro));
                 let mut query = Query::new(Arc::new(plan));
                 if is_last && wanted {
-                    last = collect(f, &mut query, &cx)?;
+                    last = collect(f, &mut query, &cx).map_err(|e| e.add_context(ctx()))?;
                 } else {
-                    while query.next(&cx)?.is_some() {}
+                    while query.next(&cx).map_err(|e| e.add_context(ctx()))?.is_some() {}
                 }
             }
         }
@@ -1178,10 +1296,15 @@ fn stack_address() -> usize {
     std::ptr::from_ref(&marker).addr()
 }
 
-/// Pilnuje limitu stosu ([`MAX_STACK`]); `base` = adres z [`stack_base`].
+/// Pilnuje zapasu stosu ([`CALL_RESERVE`] albo zapasowego [`MAX_STACK`]); `base` = adres z [`stack_base`].
 #[inline(never)]
 pub fn check_stack(base: usize) -> Result<()> {
-    if base.abs_diff(stack_address()) > MAX_STACK { Err(too_deep()) } else { Ok(()) }
+    let here = stack_address();
+    let exceeded = match crate::stack::bounds(here) {
+        Some(b) => here < b.low.saturating_add(CALL_RESERVE),
+        None => base.abs_diff(here) > MAX_STACK,
+    };
+    if exceeded { Err(too_deep()) } else { Ok(()) }
 }
 
 #[cold]

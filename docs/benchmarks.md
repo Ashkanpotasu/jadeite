@@ -632,3 +632,37 @@ Release, Mac, baza w pamięci. Na wiersz: samo wyrażenie 67 ns, to samo w funkc
 `SELECT INTO` po kluczu 383 ns, `IF EXISTS (SELECT ...)` 1 115 ns (plan z podzapytaniem powstaje za każdym razem od nowa; do poprawy w 21i).
 
 Zwykłe zapytania przed krokiem i po nim (5 przebiegów na przemian, mediany): od −2% do +4%, czyli w granicach szumu (najwięcej select po kluczu 489 → 510 ns i JOIN +4%).
+
+## 21i: 0.9.0 po funkcjach i wyzwalaczach (20 grudnia 2026, macOS arm64)
+
+`jdbc/benchmark` (1 mln wierszy, 5 rund na przemian, mediany, w nawiasie rozrzut), sumy kontrolne równe. Pierwszy przebieg 21i wykazał regresję na krótkich odczytach (np. `select by primary key, 8 threads`: 2,86 mln/s, −16,5% wobec 0.8.0). Po poprawkach gorących ścieżek (`Objects::no_writing_version`, jeden snapshot w `Db::query_prepared`, szybkie `collect_notices` bez `RefCell`, raz na `jd_execute`):
+
+| Operacja | 21i (przed poprawką) | 21i (po poprawce) | H2 2.5.252 | SQLite 3.55.0.0 |
+|---|---|---|---|---|
+| zapis masowy, 2 indeksy | 503 215/s (8%) | 508 859/s (5%) | 119 826/s (18%) | 572 831/s (2%) |
+| select po kluczu | 783 307/s (12%) | 801 158/s (5%) | 449 866/s (40%) | 488 142/s (1%) |
+| select po indeksie UNIQUE (tekst) | 466 615/s (4%) | 487 285/s (5%) | 255 031/s (26%) | 355 816/s (4%) |
+| zakres indeksu, 20 wierszy + JOIN | 78 396/s (1%) | 79 761/s (7%) | 1 238/s (7%) | 74 657/s (2%) |
+| odczyt wszystkich wierszy | 4 684 611/s (5%) | 4 736 613/s (2%) | 2 083 366/s (10%) | 2 368 194/s (2%) |
+| GROUP BY, 1000 grup | 8 474 856/s (2%) | 8 482 384/s (1%) | 4 171 449/s (24%) | 2 499 105/s (3%) |
+| JOIN + GROUP BY | 6 314 287/s (1%) | 6 282 462/s (1%) | 4 630 276/s (2%) | 2 517 248/s (6%) |
+| select po kluczu, 8 wątków | 2 862 744/s (4%) | **3 247 685/s (7%)** | 1 562 166/s (8%) | 889 942/s (1%) |
+| update po kluczu, 1 transakcja | 825 740/s (3%) | 830 043/s (5%) | 160 409/s (10%) | 906 426/s (8%) |
+| delete po kluczu, 1 transakcja | 270 884/s (6%) | 280 340/s (5%) | 56 059/s (3%) | 220 262/s (4%) |
+| insert, commit co wiersz | 85 976/s (3%) | 86 931/s (1%) | 104 299/s (8%) | 22 993/s (3%) |
+| insert, trwały commit co wiersz | 250/s (15%) | 250/s (1%) | – | 254/s (1%) |
+| rozmiar pliku | 151 MiB | 151 MiB | 1869 MiB | 136 MiB |
+
+W tej samej sesji SQLite był o 2–8% wolniejszy niż w 20l (np. `bulk insert` 599 → 573 tys./s, `update` 979 → 906 tys./s). Po poprawkach odczyty, `GROUP BY`, `JOIN`, `UPDATE`, `DELETE` i commity są względem SQLite w granicach −4%…+8% wobec 0.8.0; zapis masowy 509 tys./s (wobec 588 tys./s w 0.8.0; w 0.9.0 po dodaniu wyzwalaczy i funkcji w `exec::insert`).
+
+`core/examples/bench.rs` (przed poprawkami zamykającymi `has_triggers`, release): `insert sekwencyjny` 4,08 mln/s, `insert losowy` 1,40 mln/s, `get losowy` 1,48 mln/s (8 wątków 3,67 mln/s), `SQL insert sekwencyjny` 1,87 mln/s (0.8.0: ~1,70 mln), `SQL select po kluczu` 1,26 mln/s, `SQL update` 884 tys./s, `SQL JOIN po kluczu` 1,21 mln/s, `SQL ORDER BY k DESC LIMIT 20` 154 tys./s, `CREATE INDEX USING gin` 411 tys./s, HNSW budowa 2 091/s i DELETE 498/s.
+
+Mikrobenchmark PL/pgSQL i wyzwalaczy (baza w pamięci, release, mediana z 5):
+- `IF EXISTS (SELECT 1 FROM t WHERE id = i)` w pętli (po zapamiętaniu planu `ReadyPlan::Exists`): **336 ns/obrót** (w 21d: 1 115 ns — **3,3× szybciej**).
+- 50 tys. wierszy w jednej transakcji:
+
+| Tabela | INSERT | UPDATE |
+|---|---|---|
+| bez wyzwalaczy | 2 716 961 op/s | 2 134 832 op/s |
+| `BEFORE ROW` (`NEW.v := NEW.v + 1; RETURN NEW`) | 1 123 178 op/s | 700 521 op/s |
+| `AFTER ROW` (`INSERT INTO audit ...`) | 634 286 op/s | 480 089 op/s |

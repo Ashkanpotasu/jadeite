@@ -164,8 +164,8 @@ final class RemoteEngine implements Engine {
     }
 
     @Override
-    public void commit(long conn) throws SQLException {
-        request(new Wire.Writer().u8(COMMIT).u64(conn));
+    public List<Wire.Warning> commit(long conn) throws SQLException {
+        return request(new Wire.Writer().u8(COMMIT).u64(conn)).readWarnings();
     }
 
     @Override

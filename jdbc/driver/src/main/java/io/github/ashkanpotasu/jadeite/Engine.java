@@ -3,6 +3,7 @@ package io.github.ashkanpotasu.jadeite;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 
 /**
  * Silnik, z którym rozmawia sterownik: lokalny ({@link LocalEngine}, biblioteka natywna – tryb wbudowany)
@@ -11,7 +12,7 @@ import java.util.List;
  */
 interface Engine {
     /** Wersja protokołu – musi być równa {@code PROTOCOL} w {@code ffi/src/lib.rs} (biblioteka natywna i TCP). */
-    int PROTOCOL = 21;
+    int PROTOCOL = 22;
 
     /** Flaga {@link #execute}: zapytanie {@code DatabaseMetaData} (widoki zmaterializowane w {@code information_schema}). */
     int CATALOG = 1;
@@ -48,7 +49,8 @@ interface Engine {
      * z liczbami wszystkich wierszy wykonanych przed nim. {@code batch}: numer użyty tylko dla tego wsadu – dzięki temu
      * {@link #cancel} wysłany tuż przed wywołaniem też je przerwie.
      */
-    default void executeBatch(long conn, String sql, List<byte[]> rows, long batch, long timeout, long[] counts, int at) throws SQLException {
+    default void executeBatch(long conn, String sql, List<byte[]> rows, long batch, long timeout, long[] counts, int at,
+            Consumer<List<Wire.Warning>> onWarnings) throws SQLException {
         throw new UnsupportedOperationException();
     }
 
@@ -68,7 +70,7 @@ interface Engine {
 
     void closeCursor(long cursor) throws SQLException;
 
-    void commit(long conn) throws SQLException;
+    List<Wire.Warning> commit(long conn) throws SQLException;
 
     void rollback(long conn) throws SQLException;
 

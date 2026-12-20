@@ -74,6 +74,7 @@ pub use numeric::Numeric;
 pub use bits::BitString;
 pub use settings::{SessionHandle, SettingsMark};
 pub use system::catalog_scope;
+pub use routine::{Notice, collect_notices};
 pub use zone::{RowsZone, value_offset};
 pub fn parse_jsonpath(text: &str) -> Result<String> {
     jsonpath::parse(text).map(|p| jsonpath::to_string(&p))
@@ -366,7 +367,7 @@ impl Shared {
     }
 
     pub(crate) fn stmt_calls_writer(&self, p: &mut dyn PageRead, private: bool, stmt: &ast::Statement) -> Result<bool> {
-        if !matches!(stmt, ast::Statement::Select(_)) {
+        if !matches!(stmt, ast::Statement::Select(_)) || !self.objects.has_writing_objects(p, private)? {
             return Ok(false);
         }
         let writing = self.objects.writing_objects(p, private)?;
@@ -380,21 +381,15 @@ impl Shared {
 
     /// Opis instrukcji z uwzględnieniem funkcji zapisujących (dla `Db::describe` i sterownika JDBC).
     pub fn describe_with(&self, p: &mut dyn PageRead, sql: &str) -> Result<StatementInfo> {
-        let mut info = self.describe(sql)?;
-        if !info.writes {
-            let parsed = self.parse(sql)?;
-            info.writes = self.calls_writer(p, false, &Prepared(parsed))?;
+        let prepared = Prepared(self.parse(sql)?);
+        let session = prepared.is_session_command();
+        let savepoint = prepared.savepoint().cloned();
+        let constraints = matches!(prepared.0.stmt, ast::Statement::SetConstraints { .. });
+        let mut writes = prepared.writes();
+        if !writes {
+            writes = self.calls_writer(p, false, &prepared)?;
         }
-        Ok(info)
-    }
-
-    /// Opis instrukcji bez wykonywania (dla sterownika JDBC: czy otworzyć transakcję piszącą).
-    pub fn describe(&self, sql: &str) -> Result<StatementInfo> {
-        let p = Prepared(self.parse(sql)?);
-        let session = p.is_session_command();
-        let savepoint = p.savepoint().cloned();
-        let constraints = matches!(p.0.stmt, ast::Statement::SetConstraints { .. });
-        Ok(StatementInfo { params: p.0.params, returns_rows: p.returns_rows(), writes: p.writes(), lock: p.lock(), session, constraints, backup: p.is_backup(), call: p.is_call(), savepoint })
+        Ok(StatementInfo { params: prepared.0.params, returns_rows: prepared.returns_rows(), writes, lock: prepared.lock(), session, constraints, backup: prepared.is_backup(), call: prepared.is_call(), savepoint })
     }
 
     pub fn prepare(&self, sql: &str, params: &[Value]) -> Result<Prepared> {

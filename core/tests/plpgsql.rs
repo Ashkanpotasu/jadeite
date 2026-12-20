@@ -1031,3 +1031,205 @@ fn schema_changes_inside_blocks() {
     assert_eq!(one(&db, "SELECT count(*) FROM a"), "2");
     db.check_integrity().unwrap();
 }
+
+/// Głębokość rekurencji rośnie razem ze stosem wątku (21i), a mały stos kończy się `54001`, nie awarią procesu.
+#[test]
+fn recursion_scales_with_thread_stack() {
+    let (small, medium, large) = if cfg!(debug_assertions) {
+        (2 << 20, 4 << 20, 8 << 20)
+    } else {
+        (256 << 10, 1 << 20, 2 << 20)
+    };
+    let max_depth = |stack: usize| {
+        std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn(|| {
+                let db = Db::memory().unwrap();
+                db.execute(
+                    "CREATE FUNCTION down(n int) RETURNS int LANGUAGE plpgsql AS $$
+                     BEGIN IF n <= 0 THEN RETURN 0; END IF; RETURN 1 + down(n - 1); END $$",
+                    &[],
+                )
+                .unwrap();
+                // najpierw nieskończona rekurencja na tym stosie musi dać 54001
+                assert_eq!(fail(&db, "SELECT down(100000)").code, "54001");
+                let mut lo = 0i32;
+                let mut hi = 1000i32;
+                while lo < hi {
+                    let mid = (lo + hi + 1) / 2;
+                    let ok = db.query(&format!("SELECT down({mid})"), &[]).and_then(|mut r| r.next().unwrap()).is_ok();
+                    if ok {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                lo
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let d_small = max_depth(small);
+    let d_medium = max_depth(medium);
+    let d_large = max_depth(large);
+    assert!(d_small < d_medium, "expected small ({d_small}) < medium ({d_medium})");
+    assert!(d_medium < d_large, "expected medium ({d_medium}) < large ({d_large})");
+    if !cfg!(debug_assertions) {
+        assert!(d_large as f64 >= d_medium as f64 * 1.8, "expected 2 MiB depth ({d_large}) >= 1.8x 1 MiB depth ({d_medium})");
+    }
+}
+
+/// Kontekst błędów (`SqlError::context`): kompilacja (parser i lekser), wykonanie, `DECLARE`, `ELSIF`, `CASE WHEN`,
+/// stos wywołań, `PG_EXCEPTION_CONTEXT` i `RAISE;` bez duplikowania ramki.
+#[test]
+fn error_context_with_line_numbers() {
+    let db = db(&["CREATE TABLE t (id INT PRIMARY KEY)"]);
+
+    // błąd leksera w treści funkcji
+    let e = fail(&db, "CREATE FUNCTION bad_lex() RETURNS void LANGUAGE plpgsql AS $$\nBEGIN\n  RAISE 'unterminated\nEND $$");
+    assert_eq!(e.context.as_deref(), Some("compilation of PL/pgSQL function \"bad_lex\" near line 3"));
+
+    // błąd składni w treści funkcji
+    let e = fail(&db, "CREATE FUNCTION bad_parse() RETURNS void LANGUAGE plpgsql AS $$\nBEGIN\n  x := 1;\nEND $$");
+    assert_eq!(e.context.as_deref(), Some("compilation of PL/pgSQL function \"bad_parse\" near line 3"));
+
+    // błąd wykonania w DECLARE, ELSIF, CASE WHEN
+    db.execute(
+        "CREATE FUNCTION bad_decl() RETURNS int LANGUAGE plpgsql AS $$\nDECLARE\n  x int := 1 / 0;\nBEGIN\n  RETURN x;\nEND $$",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(fail(&db, "SELECT bad_decl()").context.as_deref(), Some("PL/pgSQL function bad_decl() line 3"));
+
+    db.execute(
+        "CREATE FUNCTION bad_elsif(n int) RETURNS int LANGUAGE plpgsql AS $$\nBEGIN\n  IF n = 1 THEN\n    RETURN 1;\n  ELSIF (1 / 0) = 1 THEN\n    RETURN 2;\n  END IF;\n  RETURN 0;\nEND $$",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(fail(&db, "SELECT bad_elsif(2)").context.as_deref(), Some("PL/pgSQL function bad_elsif(integer) line 5"));
+
+    db.execute(
+        "CREATE FUNCTION bad_case(n int) RETURNS int LANGUAGE plpgsql AS $$\nBEGIN\n  CASE\n    WHEN n = 1 THEN RETURN 1;\n    WHEN (1 / 0) = 1 THEN RETURN 2;\n  END CASE;\nEND $$",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(fail(&db, "SELECT bad_case(2)").context.as_deref(), Some("PL/pgSQL function bad_case(integer) line 5"));
+
+    // stos zagnieżdżonych wywołań + RAISE; bez duplikatu
+    db.execute(
+        "CREATE FUNCTION inner_err() RETURNS int LANGUAGE plpgsql AS $$\nBEGIN\n  PERFORM 1 / 0;\n  RETURN 0;\nEND $$",
+        &[],
+    )
+    .unwrap();
+    db.execute(
+        "CREATE FUNCTION mid_reraise() RETURNS int LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN inner_err();\nEXCEPTION WHEN division_by_zero THEN\n  RAISE;\nEND $$",
+        &[],
+    )
+    .unwrap();
+    db.execute(
+        "CREATE FUNCTION outer_call() RETURNS int LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN mid_reraise();\nEND $$",
+        &[],
+    )
+    .unwrap();
+    let e = fail(&db, "SELECT outer_call()");
+    assert_eq!(e.code, "22012");
+    assert_eq!(
+        e.context.as_deref(),
+        Some("PL/pgSQL function inner_err() line 3\nPL/pgSQL function mid_reraise() line 3\nPL/pgSQL function outer_call() line 3")
+    );
+
+    // GET STACKED DIAGNOSTICS ... = PG_EXCEPTION_CONTEXT
+    db.execute(
+        "CREATE FUNCTION stacked_ctx() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE ctx text;\nBEGIN\n  PERFORM inner_err();\n  RETURN '';\nEXCEPTION WHEN division_by_zero THEN\n  GET STACKED DIAGNOSTICS ctx = PG_EXCEPTION_CONTEXT;\n  RETURN ctx;\nEND $$",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        one(&db, "SELECT stacked_ctx()"),
+        "PL/pgSQL function inner_err() line 3\nPL/pgSQL function stacked_ctx() line 4"
+    );
+
+    // blok bez RETURN (2F005)
+    db.execute("CREATE FUNCTION no_ret() RETURNS int LANGUAGE plpgsql AS $$\nBEGIN\n  NULL;\nEND $$", &[]).unwrap();
+    let e = fail(&db, "SELECT no_ret()");
+    assert_eq!(e.code, "2F005");
+    assert_eq!(e.context.as_deref(), Some("PL/pgSQL function no_ret()"));
+}
+
+/// Zbieranie komunikatów `RAISE NOTICE` / `INFO` / `WARNING` (`LOG`/`DEBUG` ignorowane).
+#[test]
+fn notices_are_collected() {
+    let db = db(&[]);
+    db.execute(
+        "CREATE FUNCTION emit_all(x int) RETURNS int LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE DEBUG 'hidden debug';
+             RAISE LOG 'hidden log';
+             RAISE INFO 'info %', x;
+             RAISE NOTICE 'notice %% %', x USING DETAIL = 'd1', HINT = 'h1';
+             RAISE WARNING 'warn %', x USING ERRCODE = '0100C';
+             BEGIN
+                 RAISE NOTICE 'before err';
+                 PERFORM 1 / 0;
+             EXCEPTION WHEN division_by_zero THEN
+                 RAISE NOTICE 'caught %', SQLSTATE;
+             END;
+             RETURN x;
+         END $$",
+        &[],
+    )
+    .unwrap();
+    let (res, notices) = jadeite::collect_notices(|| one(&db, "SELECT emit_all(42)"));
+    assert_eq!(res, "42");
+    assert_eq!(
+        notices,
+        vec![
+            jadeite::Notice { code: "00000", message: "info 42".into(), detail: None, hint: None },
+            jadeite::Notice { code: "00000", message: "notice % 42".into(), detail: Some("d1".into()), hint: Some("h1".into()) },
+            jadeite::Notice { code: "0100C", message: "warn 42".into(), detail: None, hint: None },
+            jadeite::Notice { code: "00000", message: "before err".into(), detail: None, hint: None },
+            jadeite::Notice { code: "00000", message: "caught 22012".into(), detail: None, hint: None },
+        ]
+    );
+}
+
+/// Plan `IF [NOT] EXISTS (SELECT ...)` jest pamiętany, ale wyniki zawsze odpowiadają bieżącym danym i schematowi.
+#[test]
+fn if_exists_cached_plan_stays_fresh() {
+    let db = db(&["CREATE TABLE items (id INT PRIMARY KEY, v INT)"]);
+    db.execute(
+        "CREATE FUNCTION toggle_items(n int) RETURNS text LANGUAGE plpgsql AS $$
+         DECLARE out text := '';
+         BEGIN
+             FOR i IN 1..n LOOP
+                 IF NOT EXISTS (SELECT 1 FROM items WHERE id = i) THEN
+                     INSERT INTO items (id, v) VALUES (i, i * 10);
+                     out := out || '+';
+                 END IF;
+                 IF EXISTS (SELECT 1 FROM items WHERE id = i) THEN
+                     out := out || '!';
+                 END IF;
+                 IF i % 2 = 0 THEN
+                     DELETE FROM items WHERE id = i;
+                 END IF;
+                 IF EXISTS (SELECT 1 FROM items WHERE id = i) THEN
+                     out := out || 'k';
+                 ELSE
+                     out := out || 'd';
+                 END IF;
+             END LOOP;
+             RETURN out;
+         END $$",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(one(&db, "SELECT toggle_items(4)"), "+!k+!d+!k+!d");
+    // drugie wywołanie korzysta ze wspólnego planu z `Snippet::ready`
+    assert_eq!(one(&db, "SELECT toggle_items(4)"), "!k+!d!k+!d");
+    // zmiana schematu unieważnia pamięć planu
+    db.execute("DROP TABLE items", &[]).unwrap();
+    db.execute("CREATE TABLE items (v text, id int PRIMARY KEY)", &[]).unwrap();
+    db.execute("INSERT INTO items VALUES ('x', 1)", &[]).unwrap();
+    assert_eq!(one(&db, "SELECT toggle_items(2)"), "!k+!d");
+}

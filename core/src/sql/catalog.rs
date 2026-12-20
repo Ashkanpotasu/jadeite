@@ -43,7 +43,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::routine::{self, Function, Header, Param};
@@ -1895,12 +1895,24 @@ pub fn drop_function<P: PageWrite>(pager: &mut P, f: &Function) -> Result<()> {
 
 /// Opisy obiektów w pamięci, ważne dla jednej wersji schematu (numer w nagłówku pliku).
 /// Dzięki temu zapytanie nie czyta katalogu z drzewa za każdym razem.
-#[derive(Default)]
 pub struct Objects {
     known: RwLock<Known>,
     /// Stan sekwencji wg numeru – niezależny od wersji schematu i rollbacków.
     sequences: Mutex<HashMap<u32, Arc<Sequence>>>,
     next_id: AtomicU32,
+    /// Wersja schematu, dla której na pewno nie ma funkcji ani widoków zapisujących (`u64::MAX` = nieznane albo są).
+    no_writing_version: AtomicU64,
+}
+
+impl Default for Objects {
+    fn default() -> Self {
+        Self {
+            known: RwLock::default(),
+            sequences: Mutex::default(),
+            next_id: AtomicU32::default(),
+            no_writing_version: AtomicU64::new(u64::MAX),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1987,6 +1999,15 @@ impl Objects {
         Ok(found)
     }
 
+    /// Szybkie sprawdzenie bez blokady `RwLock`, czy w bieżącej wersji schematu istnieją jakiekolwiek obiekty zapisujące.
+    pub fn has_writing_objects(&self, p: &mut dyn PageRead, private: bool) -> Result<bool> {
+        let (version, private) = (p.header().schema_version, private || p.has_private_schema());
+        if !private && self.no_writing_version.load(Ordering::Relaxed) == version {
+            return Ok(false);
+        }
+        Ok(!self.writing_objects(p, private)?.0.is_empty())
+    }
+
     /// Zbiory nazw (funkcje, widoki), które mogą zmieniać dane (także pośrednio przez inne funkcje lub widoki).
     pub fn writing_objects(&self, p: &mut dyn PageRead, private: bool) -> Result<Arc<(HashSet<String>, HashSet<String>)>> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
@@ -2044,7 +2065,11 @@ impl Objects {
         }
         let result = Arc::new((writing_fns, writing_views));
         if !private {
-            self.remember(version, |k| k.writing = Some(result.clone()));
+            let empty = result.0.is_empty();
+            self.remember(version, |k| {
+                k.writing = Some(result.clone());
+                self.no_writing_version.store(if empty { version } else { u64::MAX }, Ordering::Relaxed);
+            });
         }
         Ok(result)
     }

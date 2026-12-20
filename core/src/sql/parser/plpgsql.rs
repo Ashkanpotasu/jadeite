@@ -7,8 +7,8 @@
 use super::super::ast::ReturnType;
 use super::super::plpgsql::conditions;
 use super::super::plpgsql::{
-    Block, CallStmt, Code, Condition, CursorDecl, Dir, ExecuteStmt, FetchCursor, Handler, Kind, Level, Loop, LoopKind, MoveCursor, OpenCursor, Place,
-    NextRow, Raise, RaiseOption, Scope, Snippet, StackedItem, Stmt, Target, Var, lookup,
+    Block, CallStmt, Code, Condition, CursorDecl, Dir, ExecuteStmt, FetchCursor, Handler, Kind, Level, Line, Loop, LoopKind, MoveCursor, NextRow,
+    OpenCursor, Place, Raise, RaiseLevel, RaiseOption, Scope, Snippet, StackedItem, Stmt, Target, Var, lookup,
 };
 use super::super::routine::{Conflict, Header, check_depth, check_query};
 use super::*;
@@ -44,6 +44,8 @@ struct Pl<'a> {
     conflict: Conflict,
     has_writes: bool,
     calls: Vec<String>,
+    /// Pozycje bajtowe znaków `\n` w treści (dla szybkiego liczenia numerów linii).
+    newlines: Vec<usize>,
 }
 
 pub fn parse(body: &str, head: &Header) -> Result<Code> {
@@ -74,9 +76,24 @@ pub fn parse(body: &str, head: &Header) -> Result<Code> {
         add("tg_nargs", Kind::Is(DataType::Integer));
         add("tg_argv", Kind::Is(DataType::Text.array_of()));
     }
+    let newlines: Vec<usize> = body.bytes().enumerate().filter_map(|(i, b)| (b == b'\n').then_some(i)).collect();
+    let wrap_compile_err = |mut e: Error| {
+        let ctx = match &mut e {
+            Error::Sql(s) => {
+                let pos = s.position.take();
+                match pos {
+                    Some(pos) => format!("compilation of PL/pgSQL function \"{}\" near line {}", head.name, newlines.partition_point(|&nl| nl < pos) as u32 + 1),
+                    None => format!("compilation of PL/pgSQL function \"{}\"", head.name),
+                }
+            }
+            _ => return e,
+        };
+        e.add_context(ctx)
+    };
+    let parser = Parser::new(body).map_err(wrap_compile_err)?;
     let levels = vec![Level { parent: None, label: Some(head.name.clone()), names }];
     let mut pl = Pl {
-        p: Parser::new(body)?,
+        p: parser,
         vars,
         levels,
         level: 0,
@@ -91,14 +108,31 @@ pub fn parse(body: &str, head: &Header) -> Result<Code> {
         conflict: Conflict::Error,
         has_writes: false,
         calls: Vec::new(),
+        newlines,
     };
-    pl.options()?;
-    let label = pl.label()?;
-    let body = pl.block(label)?;
-    pl.p.eat_op(";");
-    if pl.p.peek() != &Tok::Eof {
-        return Err(pl.p.unexpected());
-    }
+    let parsed = (|| -> Result<Block> {
+        pl.options()?;
+        let label = pl.label()?;
+        let body = pl.block(label)?;
+        pl.p.eat_op(";");
+        if pl.p.peek() != &Tok::Eof {
+            return Err(pl.p.unexpected());
+        }
+        Ok(body)
+    })();
+    let body = parsed.map_err(|mut e| {
+        let ctx = match &mut e {
+            Error::Sql(s) => {
+                let pos = s.position.take();
+                match pos {
+                    Some(pos) => format!("compilation of PL/pgSQL function \"{}\" near line {}", head.name, pl.line_at(pos)),
+                    None => format!("compilation of PL/pgSQL function \"{}\"", head.name),
+                }
+            }
+            _ => return e,
+        };
+        e.add_context(ctx)
+    })?;
     let inputs = (0..head.params.len()).filter(|&i| head.params[i].mode.is_input()).collect();
     let mut code = Code::new(pl.vars, pl.levels, pl.conflict, pl.snippets, pl.args, void, pl.has_writes, pl.calls, body);
     (code.inputs, code.outputs) = (inputs, pl.outputs);
@@ -110,6 +144,10 @@ fn syntax(message: impl Into<String>, pos: usize) -> Error {
 }
 
 impl Pl<'_> {
+    fn line_at(&self, pos: usize) -> u32 {
+        self.newlines.partition_point(|&nl| nl < pos) as u32 + 1
+    }
+
     /// `#variable_conflict use_column` na początku treści.
     fn options(&mut self) -> Result<()> {
         while self.p.eat_op("#") {
@@ -333,7 +371,7 @@ impl Pl<'_> {
     }
 
     #[inline(never)]
-    fn declarations(&mut self) -> Result<Vec<(usize, Option<Snippet>)>> {
+    fn declarations(&mut self) -> Result<Vec<(usize, Option<Snippet>, u32)>> {
         let mut declared = Vec::new();
         while self.p.eat_kw("declare") {
             while !self.p.is_kw("begin") && !self.p.is_kw("declare") {
@@ -344,8 +382,9 @@ impl Pl<'_> {
     }
 
     #[inline(never)]
-    fn declaration(&mut self) -> Result<Option<(usize, Option<Snippet>)>> {
+    fn declaration(&mut self) -> Result<Option<(usize, Option<Snippet>, u32)>> {
         let name = self.p.name()?;
+        let line = self.line_at(name.pos);
         if self.levels[self.level].names.iter().any(|n| n.0 == name.text) {
             return Err(syntax(format!("duplicate declaration at or near \"{}\"", name.text), name.pos));
         }
@@ -364,7 +403,7 @@ impl Pl<'_> {
             self.p.advance();
             self.p.expect_op(";")?;
             let var = self.add(&name.text, Kind::RefCursor);
-            return Ok(Some((var, None)));
+            return Ok(Some((var, None, line)));
         }
         let scroll = if self.p.eat_kw("scroll") {
             Some(true)
@@ -396,7 +435,7 @@ impl Pl<'_> {
             self.level = outer;
             self.p.expect_op(";")?;
             let var = self.add(&name.text, Kind::Cursor(Box::new(CursorDecl { scroll, param_vars, query })));
-            return Ok(Some((var, None)));
+            return Ok(Some((var, None, line)));
         }
         if scroll.is_some() {
             return Err(self.p.unexpected());
@@ -423,7 +462,7 @@ impl Pl<'_> {
         // nazwa jest widoczna dopiero za swoją deklaracją, więc `x int := x` czyta zmienną z bloku wyżej
         let var = self.add(&name.text, kind);
         (self.vars[var].constant, self.vars[var].not_null) = (constant, not_null);
-        Ok(Some((var, default)))
+        Ok(Some((var, default, line)))
     }
 
     /// `:=` albo `=`
@@ -503,11 +542,13 @@ impl Pl<'_> {
     // ------------------------------------------------------------ instrukcje
 
     /// Instrukcje aż do jednego z tych słów.
-    fn body(&mut self, ends: &[&str]) -> Result<Vec<Stmt>> {
+    fn body(&mut self, ends: &[&str]) -> Result<Vec<Line>> {
         check_depth()?;
         let mut out = Vec::new();
         while !ends.iter().any(|w| self.p.is_kw(w)) {
-            out.push(self.statement()?);
+            let line = self.line_at(self.p.pos());
+            let stmt = self.statement()?;
+            out.push(Line { line, stmt });
             self.p.expect_op(";")?;
         }
         Ok(out)
@@ -648,14 +689,17 @@ impl Pl<'_> {
 
     fn branches(&mut self) -> Result<Stmt> {
         self.start(None, false)?;
+        let mut line = self.line_at(self.p.pos());
         self.p.advance();
         let mut list = Vec::new();
         let mut otherwise = Vec::new();
         loop {
             let when = self.expr(&["then"])?;
             self.p.expect_kw("then")?;
-            list.push((when, self.body(&["elsif", "elseif", "else", "end"])?));
-            if self.p.eat_kw("elsif") || self.p.eat_kw("elseif") {
+            list.push((line, when, self.body(&["elsif", "elseif", "else", "end"])?));
+            if self.p.is_kw("elsif") || self.p.is_kw("elseif") {
+                line = self.line_at(self.p.pos());
+                self.p.advance();
                 continue;
             }
             if self.p.eat_kw("else") {
@@ -680,7 +724,9 @@ impl Pl<'_> {
             Some((self.add(&name, Kind::Computed), name, s))
         };
         let mut whens = Vec::new();
-        while self.p.eat_kw("when") {
+        while self.p.is_kw("when") {
+            let line = self.line_at(self.p.pos());
+            self.p.advance();
             let when = match &operand {
                 Some((_, name, _)) => {
                     let sql = format!("SELECT \"{name}\" IN ({})", self.text_until(&["then"])?);
@@ -689,7 +735,7 @@ impl Pl<'_> {
                 None => self.expr(&["then"])?,
             };
             self.p.expect_kw("then")?;
-            whens.push((when, self.body(&["when", "else", "end"])?));
+            whens.push((line, when, self.body(&["when", "else", "end"])?));
         }
         if whens.is_empty() {
             return Err(self.p.unexpected());
@@ -966,10 +1012,17 @@ impl Pl<'_> {
     fn raise(&mut self) -> Result<Stmt> {
         let pos = self.p.pos();
         self.p.advance();
-        let mut r = Raise { is_error: true, condition: None, format: None, args: Vec::new(), options: Vec::new() };
-        for level in ["exception", "warning", "notice", "info", "log", "debug"] {
-            if self.p.eat_kw(level) {
-                r.is_error = level == "exception";
+        let mut r = Raise { level: RaiseLevel::Exception, condition: None, format: None, args: Vec::new(), options: Vec::new() };
+        for (word, level) in [
+            ("exception", RaiseLevel::Exception),
+            ("warning", RaiseLevel::Warning),
+            ("notice", RaiseLevel::Notice),
+            ("info", RaiseLevel::Info),
+            ("log", RaiseLevel::Log),
+            ("debug", RaiseLevel::Debug),
+        ] {
+            if self.p.eat_kw(word) {
+                r.level = level;
                 break;
             }
         }
@@ -1052,6 +1105,7 @@ impl Pl<'_> {
                     "message_text" => StackedItem::MessageText,
                     "pg_exception_detail" => StackedItem::PgExceptionDetail,
                     "pg_exception_hint" => StackedItem::PgExceptionHint,
+                    "pg_exception_context" => StackedItem::PgExceptionContext,
                     _ => return Err(sql_err_at("0A000", format!("GET STACKED DIAGNOSTICS item \"{name}\" is not supported yet"), ipos)),
                 };
                 self.p.advance();

@@ -31,6 +31,8 @@ class JadeiteStatement implements Statement {
     private JadeiteResultSet current;
     long updateCount = -1; // ustawia też JadeitePreparedStatement (wsad jednym wywołaniem)
     private JadeiteResultSet generatedKeys;
+    private SQLWarning warnings;
+    private boolean keepWarnings;
     private int maxRows;
     private int fetchSize;
     /** Zapytanie {@link JadeiteDatabaseMetaData} (flaga {@link Engine#CATALOG}). */
@@ -59,12 +61,16 @@ class JadeiteStatement implements Statement {
     boolean run(String sql, byte[] params, String[] returning) throws SQLException {
         checkOpen();
         closeResults();
+        if (!keepWarnings) {
+            warnings = null;
+        }
         String text = returning == null ? sql : withReturning(sql, returning);
         boolean keysOnly = returning != null && !text.equals(sql);
         int flags = (catalog ? Engine.CATALOG : 0) | (inBatch && cancelled ? Engine.CANCELLED : 0);
         Wire.Reader r = conn.engine().execute(conn.handle(), text, params, fetchSize > 0 ? fetchSize : DEFAULT_FETCH, flags, id, queryTimeout * 1000L);
         if (r.readByte() == 0) {
             updateCount = r.readLong();
+            addWarnings(r.readWarnings());
             return false;
         }
         JadeiteResultSet rs = new JadeiteResultSet(this, r, keysOnly ? 0 : maxRows);
@@ -298,9 +304,17 @@ class JadeiteStatement implements Statement {
         long run(int i) throws SQLException;
     }
 
+    void addWarnings(List<Wire.Warning> list) {
+        if (!list.isEmpty()) {
+            warnings = Wire.appendWarnings(warnings, list);
+        }
+    }
+
     /** Wykonuje wsad do pierwszego błędu. {@code cancel()} przerywa cały wsad, limit czasu liczy się dla każdej instrukcji osobno. */
     long[] runBatch(int size, BatchStep step) throws SQLException {
         long[] counts = new long[size];
+        warnings = null;
+        keepWarnings = true;
         cancelled = false;
         inBatch = true;
         try {
@@ -313,12 +327,15 @@ class JadeiteStatement implements Statement {
             }
         } finally {
             inBatch = false;
+            keepWarnings = false;
         }
         return counts;
     }
 
     /** Początek wsadu wykonywanego przez {@link Engine#executeBatch}. */
     void beginBatch() {
+        warnings = null;
+        keepWarnings = true;
         cancelled = false;
         batchId = IDS.incrementAndGet(); // przed inBatch: kto widzi trwający wsad, ma już jego numer
         inBatch = true;
@@ -326,6 +343,7 @@ class JadeiteStatement implements Statement {
 
     void endBatch() {
         inBatch = false;
+        keepWarnings = false;
         batchId = 0;
     }
 
@@ -434,12 +452,13 @@ class JadeiteStatement implements Statement {
     @Override
     public SQLWarning getWarnings() throws SQLException {
         checkOpen();
-        return null;
+        return warnings;
     }
 
     @Override
     public void clearWarnings() throws SQLException {
         checkOpen();
+        warnings = null;
     }
 
     @Override

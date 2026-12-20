@@ -554,10 +554,13 @@ fn late_snapshot<'a>(w: &WriteView<'a>, read: &Option<&mut dyn PageRead>, late: 
 fn calls_writer<'e>(w: &mut WriteView, env: Env, exprs: impl Iterator<Item = &'e Bound>, sources: bool) -> Result<bool> {
     let (mut direct, mut nested) = (false, sources);
     for e in exprs {
+        if matches!(e, Bound::Param(_) | Bound::Const(_)) {
+            continue;
+        }
         direct |= has_volatile_user(e);
         nested |= e.has_subquery();
     }
-    Ok(direct || nested && !env.shared.objects.writing_objects(w, env.private)?.0.is_empty())
+    Ok(direct || nested && env.shared.objects.has_writing_objects(w, env.private)?)
 }
 
 /// Źródło odczytu z [`late_snapshot`]: własny snapshot instrukcji albo ten, który dostała.
@@ -1486,7 +1489,7 @@ fn find_conflict(
 fn check_unmodified(w: &mut WriteView, env: Env, t: &Table, key: &[u8], old: &[Value], op: &str) -> Result<()> {
     // zmienić go mogła tylko funkcja; gdy żadna nie zapisuje, nie ma czego sprawdzać (w transakcji po DDL lista funkcji nie
     // jest pamiętana, więc tam taniej jest sprawdzić wiersz)
-    if !env.private && !w.has_private_schema() && env.shared.objects.writing_objects(w, false)?.0.is_empty() {
+    if !env.private && !w.has_private_schema() && !env.shared.objects.has_writing_objects(w, false)? {
         return Ok(());
     }
     let now = BTree::new(&mut *w, t.tree()).get(key)?;
@@ -1627,7 +1630,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
         while let Some(row) = q.next(&cx)? {
             rows.push(project(&casts, &row, None)?.into_iter().map(Bound::Const).collect());
         }
-    } else if rows.iter().flatten().any(Bound::has_subquery) {
+    } else if rows.iter().flatten().any(|e| !matches!(e, Bound::Param(_) | Bound::Const(_)) && e.has_subquery()) {
         let cx = env.cx_rw(read, w);
         for e in rows.iter_mut().flatten() {
             *e = Bound::Const(eval(e, &[], Some(&cx))?.into_owned());
@@ -1639,18 +1642,24 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
         _ => Vec::new(),
     };
     let track_affected = matches!(conflict, Some(BoundConflict { action: BoundConflictAction::Update { .. }, .. }));
-    trigger::fire_before_statement(w, env, &t, Event::Insert, &[])?;
-    if track_affected {
-        trigger::fire_before_statement(w, env, &t, Event::Update, &upd_cols)?;
-    }
-    let before_ins = target.runner(w, env, Event::Insert, &[])?;
-    let before_upd = if track_affected {
-        target.runner(w, env, Event::Update, &upd_cols)?
+    let has_triggers = !t.triggers.is_empty();
+    let (before_ins, before_upd, after_ins, after_upd) = if has_triggers {
+        trigger::fire_before_statement(w, env, &t, Event::Insert, &[])?;
+        if track_affected {
+            trigger::fire_before_statement(w, env, &t, Event::Update, &upd_cols)?;
+        }
+        let bi = target.runner(w, env, Event::Insert, &[])?;
+        let bu = if track_affected {
+            target.runner(w, env, Event::Update, &upd_cols)?
+        } else {
+            None
+        };
+        let ai = trigger::has_after_row(&t, Event::Insert, &[]);
+        let au = track_affected && trigger::has_after_row(&t, Event::Update, &upd_cols);
+        (bi, bu, ai, au)
     } else {
-        None
+        (None, None, false, false)
     };
-    let after_ins = trigger::has_after_row(&t, Event::Insert, &[]);
-    let after_upd = track_affected && trigger::has_after_row(&t, Event::Update, &upd_cols);
     let mut count = 0u64;
     let mut next_id = if t.primary_key.is_empty() && !instead { next_row_id(&mut BTree::new(&mut *w, t.tree()))? } else { 0 };
     let calls_default = omitted.iter().any(|o| routine::is_used(&o.1));
@@ -1832,10 +1841,12 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
             }
         }
     }
-    if track_affected {
-        effects.end_statement(&t, Event::Update, &upd_cols);
+    if has_triggers {
+        if track_affected {
+            effects.end_statement(&t, Event::Update, &upd_cols);
+        }
+        effects.end_statement(&t, Event::Insert, &[]);
     }
-    effects.end_statement(&t, Event::Insert, &[]);
     if !effects.is_empty() {
         env.settle(w, effects)?;
     }

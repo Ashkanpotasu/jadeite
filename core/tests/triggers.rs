@@ -801,3 +801,18 @@ fn row_changed_by_its_own_statement() {
     assert_eq!(all, [jadeite::Value::Integer(1), jadeite::Value::Integer(2)]);
     db.check_integrity().unwrap();
 }
+
+#[test]
+fn trigger_error_context_includes_line() {
+    let db = Db::memory().unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY)", &[]).unwrap();
+    db.execute(
+        "CREATE FUNCTION bad_tg() RETURNS trigger LANGUAGE plpgsql AS $$\nBEGIN\n  RAISE EXCEPTION 'bad row %', NEW.id;\n  RETURN NEW;\nEND $$",
+        &[],
+    )
+    .unwrap();
+    db.execute("CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION bad_tg()", &[]).unwrap();
+    let e = fail(&db, "INSERT INTO t VALUES (7)");
+    assert_eq!(e.code, "P0001");
+    assert_eq!(e.context.as_deref(), Some("PL/pgSQL function bad_tg() line 3"));
+}

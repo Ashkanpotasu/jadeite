@@ -3,6 +3,7 @@ package io.github.ashkanpotasu.jadeite;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -27,6 +28,7 @@ import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.SQLSyntaxErrorException;
 import java.sql.Statement;
+import java.util.List;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
@@ -690,6 +692,50 @@ class ServerTest {
         // serwer nadal działa
         try (Connection c = open("after-bad-len.jdt")) {
             c.createStatement().executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
+        }
+    }
+
+    @Test
+    void warningsAndContextOverTcp() throws Exception {
+        try (Connection c = open("warnings.jdt"); Statement s = c.createStatement()) {
+            s.execute("CREATE TABLE p (id INT PRIMARY KEY)");
+            s.execute("CREATE FUNCTION emit(x int) RETURNS int LANGUAGE plpgsql AS $$\n"
+                    + "BEGIN\n"
+                    + "  RAISE NOTICE 'n %', x;\n"
+                    + "  RETURN x;\n"
+                    + "END $$");
+            s.execute("CREATE FUNCTION def_w() RETURNS trigger LANGUAGE plpgsql AS $$\n"
+                    + "BEGIN RAISE WARNING 'def %', NEW.id; RETURN NULL; END $$");
+            s.execute("CREATE CONSTRAINT TRIGGER p_dw AFTER INSERT ON p DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION def_w()");
+            s.execute("CREATE FUNCTION err_fn() RETURNS int LANGUAGE plpgsql AS $$\n"
+                    + "BEGIN\n"
+                    + "  PERFORM 1 / 0;\n"
+                    + "  RETURN 0;\n"
+                    + "END $$");
+
+            s.setFetchSize(2);
+            try (ResultSet rs = s.executeQuery("SELECT emit(g) FROM generate_series(1, 5) g")) {
+                while (rs.next()) {
+                    // czytaj wszystkie porcje
+                }
+                List<String> msgs = new java.util.ArrayList<>();
+                for (java.sql.SQLWarning w = rs.getWarnings(); w != null; w = w.getNextWarning()) {
+                    msgs.add(w.getMessage());
+                }
+                assertEquals(List.of("n 1", "n 2", "n 3", "n 4", "n 5"), msgs);
+            }
+
+            c.setAutoCommit(false);
+            s.executeUpdate("INSERT INTO p VALUES (7)");
+            c.commit();
+            assertNotNull(c.getWarnings());
+            assertEquals("def 7", c.getWarnings().getMessage());
+            assertEquals("01000", c.getWarnings().getSQLState());
+            c.setAutoCommit(true);
+
+            SQLException e = assertThrows(SQLException.class, () -> s.executeQuery("SELECT err_fn()"));
+            assertEquals("22012", e.getSQLState());
+            assertTrue(e.getMessage().contains("\n  Where: PL/pgSQL function err_fn() line 3"), e.getMessage());
         }
     }
 

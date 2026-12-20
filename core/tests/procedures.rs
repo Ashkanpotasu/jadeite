@@ -242,5 +242,11 @@ fn commit_starts_a_new_transaction() {
     }
     // błąd w treści zagnieżdżonego DO wychodzi przy wykonaniu
     db.execute("CREATE PROCEDURE later() LANGUAGE plpgsql AS $$ BEGIN DO 'to nie jest kod'; END $$", &[]).unwrap();
-    assert_eq!(fail(&db, "CALL later()").code, "42601");
+    let e = fail(&db, "CALL later()");
+    assert_eq!(e.code, "42601");
+    assert_eq!(
+        e.context.as_deref(),
+        Some("compilation of PL/pgSQL function \"inline_code_block\" near line 1\nPL/pgSQL function later() line 1")
+    );
+    assert!(e.position.is_none());
 }

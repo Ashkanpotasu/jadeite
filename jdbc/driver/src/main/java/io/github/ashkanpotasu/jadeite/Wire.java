@@ -15,6 +15,7 @@ import java.sql.SQLSyntaxErrorException;
 import java.sql.SQLTimeoutException;
 import java.sql.SQLTransactionRollbackException;
 import java.sql.SQLTransientException;
+import java.sql.SQLWarning;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -26,8 +27,10 @@ import java.time.Period;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.StringJoiner;
 import java.util.UUID;
 
@@ -221,7 +224,7 @@ final class Wire {
         Writer error(SQLException e) {
             String state = e.getSQLState() == null ? "XX000" : e.getSQLState();
             return u8(1).raw(state.getBytes(StandardCharsets.US_ASCII))
-                    .str(String.valueOf(e.getMessage())).optStr(null).optStr(null).u32(0);
+                    .str(String.valueOf(e.getMessage())).optStr(null).optStr(null).optStr(null).u32(0);
         }
 
         int size() {
@@ -485,7 +488,7 @@ final class Wire {
             return JadeiteArray.fromWire(elemKind, dims, lowers, items, text);
         }
 
-        /** Błąd: {@code [SQLState 5 B][treść][szczegóły][podpowiedź][pozycja i32]} jako wyjątek z podklasą wg klasy SQLState. */
+        /** Błąd: {@code [SQLState 5 B][treść][szczegóły][podpowiedź][kontekst][pozycja i32]} jako wyjątek z podklasą wg klasy SQLState. */
         SQLException readError() {
             byte[] code = new byte[5];
             b.get(code);
@@ -493,8 +496,31 @@ final class Wire {
             String message = readString();
             String detail = readOptionalString();
             String hint = readOptionalString();
+            String context = readOptionalString();
             int position = b.getInt();
-            return exception(state, message, detail, hint, position);
+            return exception(state, message, detail, hint, context, position);
+        }
+
+        /** Ostrzeżenia/komunikaty z {@code RAISE NOTICE/INFO/WARNING}. */
+        List<Warning> readWarnings() {
+            int n = b.getInt();
+            if (n == 0) {
+                return List.of();
+            }
+            if (n < 0 || n > b.remaining()) {
+                throw new java.nio.BufferUnderflowException();
+            }
+            List<Warning> out = new ArrayList<>(n);
+            byte[] code = new byte[5];
+            for (int i = 0; i < n; i++) {
+                b.get(code);
+                String state = new String(code, StandardCharsets.US_ASCII);
+                String message = readString();
+                String detail = readOptionalString();
+                String hint = readOptionalString();
+                out.add(new Warning(state, formatMessage(message, detail, hint, null, 0)));
+            }
+            return out;
         }
 
         /** Tekst albo {@code null} (długość -1). */
@@ -514,8 +540,32 @@ final class Wire {
         }
     }
 
-    /** Treść jak w sterowniku PostgreSQL: {@code ERROR}-podobna linia, potem szczegóły, podpowiedź i pozycja. */
-    static SQLException exception(String state, String message, String detail, String hint, int position) {
+    /** Komunikat {@code RAISE NOTICE/INFO/WARNING} przed zbudowaniem łańcucha {@link SQLWarning}. */
+    record Warning(String state, String message) {}
+
+    /** Buduje niezależny łańcuch {@link SQLWarning} (każdy odbiorca dostaje własne węzły). */
+    static SQLWarning appendWarnings(SQLWarning existing, List<Warning> list) {
+        if (list.isEmpty()) {
+            return existing;
+        }
+        SQLWarning head = existing;
+        SQLWarning tail = existing;
+        while (tail != null && tail.getNextWarning() != null) {
+            tail = tail.getNextWarning();
+        }
+        for (Warning w : list) {
+            SQLWarning node = new SQLWarning(w.message(), w.state());
+            if (head == null) {
+                head = node;
+            } else {
+                tail.setNextWarning(node);
+            }
+            tail = node;
+        }
+        return head;
+    }
+
+    private static String formatMessage(String message, String detail, String hint, String context, int position) {
         StringBuilder text = new StringBuilder(message);
         if (detail != null) {
             text.append("\n  Detail: ").append(detail);
@@ -523,10 +573,18 @@ final class Wire {
         if (hint != null) {
             text.append("\n  Hint: ").append(hint);
         }
+        if (context != null) {
+            text.append("\n  Where: ").append(context);
+        }
         if (position > 0) {
             text.append("\n  Position: ").append(position);
         }
-        String m = text.toString();
+        return text.toString();
+    }
+
+    /** Treść jak w sterowniku PostgreSQL: {@code ERROR}-podobna linia, potem szczegóły, podpowiedź, kontekst i pozycja. */
+    static SQLException exception(String state, String message, String detail, String hint, String context, int position) {
+        String m = formatMessage(message, detail, hint, context, position);
         return switch (state.substring(0, 2)) {
             case "0A" -> new SQLFeatureNotSupportedException(m, state);
             case "08" -> new SQLNonTransientConnectionException(m, state);

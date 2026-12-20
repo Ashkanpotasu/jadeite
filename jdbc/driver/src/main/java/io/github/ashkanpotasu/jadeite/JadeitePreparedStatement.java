@@ -157,7 +157,7 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
                     counts[at] = runRow(rows.get(at));
                     end++;
                 } else {
-                    conn.engine().executeBatch(conn.handle(), sql, rows.subList(at, end), batchId, queryTimeout * 1000L, counts, at);
+                    conn.engine().executeBatch(conn.handle(), sql, rows.subList(at, end), batchId, queryTimeout * 1000L, counts, at, this::addWarnings);
                 }
                 at = end;
             }

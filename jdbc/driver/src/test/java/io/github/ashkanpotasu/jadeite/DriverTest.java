@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -1953,6 +1954,262 @@ class DriverTest {
                     assertEquals("{\"a\": [1, 2]}|42|1 day|RED|{1,2}|x", rs.getString(1) + "|" + rs.getString(2) + "|" + rs.getString(3)
                             + "|" + rs.getString(4) + "|" + rs.getString(5) + "|" + rs.getString(6));
                 }
+            }
+        }
+    }
+
+    @Test
+    void warningsAndErrorContext() throws SQLException {
+        try (Connection c = open(); Statement s = c.createStatement()) {
+            exec(c,
+                    "CREATE TABLE parent (id INT PRIMARY KEY)",
+                    "CREATE FUNCTION emit(x int) RETURNS int LANGUAGE plpgsql AS $$\n"
+                            + "BEGIN\n"
+                            + "  RAISE INFO 'info %', x;\n"
+                            + "  RAISE NOTICE 'notice %', x USING DETAIL = 'd', HINT = 'h';\n"
+                            + "  RAISE WARNING 'warn %', x USING ERRCODE = '0100C';\n"
+                            + "  RETURN x;\n"
+                            + "END $$",
+                    "CREATE FUNCTION boom() RETURNS int LANGUAGE plpgsql AS $$\n"
+                            + "BEGIN\n"
+                            + "  PERFORM 1 / 0;\n"
+                            + "  RETURN 0;\n"
+                            + "END $$",
+                    "CREATE FUNCTION deferred_warn() RETURNS trigger LANGUAGE plpgsql AS $$\n"
+                            + "BEGIN\n"
+                            + "  RAISE NOTICE 'deferred %', NEW.id;\n"
+                            + "  RETURN NULL;\n"
+                            + "END $$",
+                    "CREATE CONSTRAINT TRIGGER parent_def AFTER INSERT ON parent DEFERRABLE INITIALLY DEFERRED\n"
+                            + "  FOR EACH ROW EXECUTE FUNCTION deferred_warn()");
+
+            // komunikaty w execute()
+            s.execute("DO $$ BEGIN RAISE NOTICE 'one'; RAISE WARNING 'two'; END $$");
+            java.sql.SQLWarning w = s.getWarnings();
+            assertNotNull(w);
+            assertEquals("00000", w.getSQLState());
+            assertEquals("one", w.getMessage());
+            w = w.getNextWarning();
+            assertNotNull(w);
+            assertEquals("01000", w.getSQLState());
+            assertEquals("two", w.getMessage());
+            assertNull(w.getNextWarning());
+            s.clearWarnings();
+            assertNull(s.getWarnings());
+
+            // kolejne wykonanie czyści stare ostrzeżenia
+            s.execute("SELECT 1");
+            assertNull(s.getWarnings());
+
+            // strumieniowy wynik (fetchSize = 2) zbiera komunikaty z kolejnych porcji
+            s.setFetchSize(2);
+            try (ResultSet rs = s.executeQuery("SELECT emit(g) FROM generate_series(1, 5) g")) {
+                int count = 0;
+                while (rs.next()) {
+                    count++;
+                }
+                assertEquals(5, count);
+                List<String> states = new ArrayList<>();
+                List<String> msgs = new ArrayList<>();
+                for (java.sql.SQLWarning cur = rs.getWarnings(); cur != null; cur = cur.getNextWarning()) {
+                    states.add(cur.getSQLState());
+                    msgs.add(cur.getMessage());
+                }
+                assertEquals(15, states.size());
+                assertEquals("00000", states.get(0));
+                assertEquals("info 1", msgs.get(0));
+                assertEquals("notice 1\n  Detail: d\n  Hint: h", msgs.get(1));
+                assertEquals("0100C", states.get(2));
+                assertEquals("warn 1", msgs.get(2));
+                assertNotNull(s.getWarnings());
+                rs.clearWarnings();
+                assertNull(rs.getWarnings());
+            }
+
+            // wsad (executeBatch)
+            exec(c, "CREATE TABLE batch_t (id INT PRIMARY KEY)",
+                    "CREATE FUNCTION batch_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'b %', NEW.id; RETURN NEW; END $$",
+                    "CREATE TRIGGER batch_tg BEFORE INSERT ON batch_t FOR EACH ROW EXECUTE FUNCTION batch_fn()");
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO batch_t VALUES (?)")) {
+                for (int i = 1; i <= 3; i++) {
+                    p.setInt(1, i);
+                    p.addBatch();
+                }
+                p.executeBatch();
+                List<String> msgs = new ArrayList<>();
+                for (java.sql.SQLWarning cur = p.getWarnings(); cur != null; cur = cur.getNextWarning()) {
+                    msgs.add(cur.getMessage());
+                }
+                assertEquals(List.of("b 1", "b 2", "b 3"), msgs);
+            }
+
+            // odłożony wyzwalacz przy COMMIT -> Connection.getWarnings()
+            c.setAutoCommit(false);
+            s.executeUpdate("INSERT INTO parent VALUES (10)");
+            assertNull(s.getWarnings());
+            c.commit();
+            assertNotNull(c.getWarnings());
+            assertEquals("deferred 10", c.getWarnings().getMessage());
+            c.clearWarnings();
+            assertNull(c.getWarnings());
+            c.setAutoCommit(true);
+
+            // kontekst błędu (Where:)
+            SQLException e = assertThrows(SQLException.class, () -> s.executeQuery("SELECT boom()"));
+            assertEquals("22012", e.getSQLState());
+            assertTrue(e.getMessage().contains("\n  Where: PL/pgSQL function boom() line 3"), e.getMessage());
+        }
+    }
+
+    @Test
+    void recursionScalesWithJavaThreadStack() throws Exception {
+        try (Connection c = open()) {
+            exec(c, "CREATE FUNCTION down(n int) RETURNS int LANGUAGE plpgsql AS $$\n"
+                    + "BEGIN IF n <= 0 THEN RETURN 0; END IF; RETURN 1 + down(n - 1); END $$");
+        }
+        int small = measureJavaRecursion(512 * 1024);
+        int large = measureJavaRecursion(2 * 1024 * 1024);
+        assertTrue(small > 0, "expected 512 KiB thread to reach >0 levels, got " + small);
+        assertTrue(large > small * 2, "expected 2 MiB thread (" + large + ") > 2x 512 KiB thread (" + small + ")");
+    }
+
+    private int measureJavaRecursion(int stackSize) throws Exception {
+        int[] result = new int[1];
+        Throwable[] failure = new Throwable[1];
+        Thread t = new Thread(null, () -> {
+            try (Connection c = open(); Statement s = c.createStatement()) {
+                SQLException inf = assertThrows(SQLException.class, () -> s.executeQuery("SELECT down(100000)"));
+                assertEquals("54001", inf.getSQLState());
+                int lo = 0, hi = 1000;
+                while (lo < hi) {
+                    int mid = (lo + hi + 1) / 2;
+                    boolean ok;
+                    try (ResultSet rs = s.executeQuery("SELECT down(" + mid + ")")) {
+                        ok = rs.next();
+                    } catch (SQLException e) {
+                        assertEquals("54001", e.getSQLState());
+                        ok = false;
+                    }
+                    if (ok) {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                result[0] = lo;
+            } catch (Throwable ex) {
+                failure[0] = ex;
+            }
+        }, "jadeite-stack-" + stackSize, stackSize);
+        t.start();
+        t.join();
+        if (failure[0] != null) {
+            throw new RuntimeException(failure[0]);
+        }
+        return result[0];
+    }
+
+    @Test
+    void routineMetadata() throws SQLException {
+        try (Connection c = open()) {
+            exec(c,
+                    "CREATE FUNCTION add_vals(a INT, b INT DEFAULT 1) RETURNS INT LANGUAGE sql AS 'SELECT a + b'",
+                    "CREATE FUNCTION add_vals(a TEXT) RETURNS TEXT LANGUAGE sql AS 'SELECT a'",
+                    "CREATE FUNCTION noop(INT) RETURNS VOID LANGUAGE sql AS 'SELECT 1'",
+                    "CREATE FUNCTION pair(x INT, OUT k INT, OUT v TEXT) RETURNS RECORD LANGUAGE plpgsql AS $$ BEGIN k := x; v := x::text; END $$",
+                    "CREATE FUNCTION tbl(n INT) RETURNS TABLE (id INT, label TEXT) LANGUAGE sql AS 'SELECT g, g::text FROM generate_series(1, n) g'",
+                    "CREATE PROCEDURE log_msg(msg TEXT, INOUT cnt INT) LANGUAGE plpgsql AS $$ BEGIN cnt := cnt + 1; END $$",
+                    "CREATE PROCEDURE plain_proc(INT) LANGUAGE plpgsql AS $$ BEGIN NULL; END $$");
+            DatabaseMetaData m = c.getMetaData();
+
+            assertEquals(List.of(
+                    "add_vals|1|add_vals(integer, integer)",
+                    "add_vals|1|add_vals(text)",
+                    "noop|1|noop(integer)",
+                    "pair|2|pair(integer)",
+                    "tbl|2|tbl(integer)"),
+                    rows(m.getFunctions(null, "public", "%"), "FUNCTION_NAME", "FUNCTION_TYPE", "SPECIFIC_NAME"));
+            assertEquals(List.of(), rows(m.getFunctions("other", null, "%"), "FUNCTION_NAME"));
+
+            assertEquals(List.of(
+                    "add_vals|returnValue|4|4|int4|0|add_vals(integer, integer)",
+                    "add_vals|a|1|4|int4|1|add_vals(integer, integer)",
+                    "add_vals|b|1|4|int4|2|add_vals(integer, integer)"),
+                    rows(m.getFunctionColumns(null, "public", "add_vals", "%"),
+                            "FUNCTION_NAME", "COLUMN_NAME", "COLUMN_TYPE", "DATA_TYPE", "TYPE_NAME", "ORDINAL_POSITION", "SPECIFIC_NAME")
+                            .stream().filter(r -> r.endsWith("add_vals(integer, integer)")).toList());
+            assertEquals(List.of("$1|1|int4|1"),
+                    rows(m.getFunctionColumns(null, null, "noop", "%"), "COLUMN_NAME", "COLUMN_TYPE", "TYPE_NAME", "ORDINAL_POSITION"));
+            assertEquals(List.of(
+                    "x|1|int4|1",
+                    "k|3|int4|2",
+                    "v|3|text|3"),
+                    rows(m.getFunctionColumns(null, null, "pair", "%"), "COLUMN_NAME", "COLUMN_TYPE", "TYPE_NAME", "ORDINAL_POSITION"));
+            assertEquals(List.of(
+                    "n|1|int4|1",
+                    "id|3|int4|2",
+                    "label|3|text|3"),
+                    rows(m.getFunctionColumns(null, null, "tbl", "%"), "COLUMN_NAME", "COLUMN_TYPE", "TYPE_NAME", "ORDINAL_POSITION"));
+
+            assertEquals(List.of(
+                    "log_msg|2|log_msg(text, integer)",
+                    "plain_proc|1|plain_proc(integer)"),
+                    rows(m.getProcedures(null, "public", "%"), "PROCEDURE_NAME", "PROCEDURE_TYPE", "SPECIFIC_NAME"));
+            assertEquals(List.of(), rows(m.getProcedures("other", null, "%"), "PROCEDURE_NAME"));
+
+            assertEquals(List.of(
+                    "log_msg|msg|1|12|text|1",
+                    "log_msg|cnt|2|4|int4|2",
+                    "plain_proc|$1|1|4|int4|1"),
+                    rows(m.getProcedureColumns(null, "public", "%", "%"),
+                            "PROCEDURE_NAME", "COLUMN_NAME", "COLUMN_TYPE", "DATA_TYPE", "TYPE_NAME", "ORDINAL_POSITION"));
+            assertEquals(List.of("1"),
+                    rows(m.getFunctionColumns(null, null, "add_vals", "b"), "COLUMN_NAME").stream().map(x -> "1").toList());
+        }
+    }
+
+    @Test
+    void batchTriggersMatchSingleRowExecution() throws SQLException {
+        try (Connection a = DriverManager.getConnection("jdbc:jadeite:" + dir.resolve("batch-a.jdt"));
+                Connection b = DriverManager.getConnection("jdbc:jadeite:" + dir.resolve("batch-b.jdt"))) {
+            String[] ddl = {
+                "CREATE TABLE items (id INT PRIMARY KEY, v INT)",
+                "CREATE TABLE audit (seq INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, op TEXT, rid INT, v INT)",
+                "CREATE TABLE stmt_audit (seq INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, op TEXT, n INT)",
+                "CREATE FUNCTION bi() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.v < 0 THEN RETURN NULL; END IF; NEW.v := NEW.v * 2; RETURN NEW; END $$",
+                "CREATE FUNCTION ai() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit (op, rid, v) VALUES (TG_OP, NEW.id, NEW.v); RETURN NULL; END $$",
+                "CREATE FUNCTION ais() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE c int; BEGIN SELECT count(*) INTO c FROM new_rows; INSERT INTO stmt_audit (op, n) VALUES (TG_OP, c); RETURN NULL; END $$",
+                "CREATE TRIGGER t_bi BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION bi()",
+                "CREATE TRIGGER t_ai AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION ai()",
+                "CREATE TRIGGER t_ais AFTER INSERT ON items REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION ais()"
+            };
+            exec(a, ddl);
+            exec(b, ddl);
+            int[] values = {10, -5, 20, 30, -1, 40};
+            try (PreparedStatement pa = a.prepareStatement("INSERT INTO items VALUES (?, ?)")) {
+                for (int i = 0; i < values.length; i++) {
+                    pa.setInt(1, i + 1);
+                    pa.setInt(2, values[i]);
+                    pa.addBatch();
+                }
+                pa.executeBatch();
+            }
+            try (PreparedStatement pb = b.prepareStatement("INSERT INTO items VALUES (?, ?)")) {
+                for (int i = 0; i < values.length; i++) {
+                    pb.setInt(1, i + 1);
+                    pb.setInt(2, values[i]);
+                    pb.executeUpdate();
+                }
+            }
+            try (Statement sa = a.createStatement(); Statement sb = b.createStatement()) {
+                assertEquals(rows(sb.executeQuery("SELECT id, v FROM items ORDER BY id"), "id", "v"),
+                        rows(sa.executeQuery("SELECT id, v FROM items ORDER BY id"), "id", "v"));
+                assertEquals(rows(sb.executeQuery("SELECT op, rid, v FROM audit ORDER BY seq"), "op", "rid", "v"),
+                        rows(sa.executeQuery("SELECT op, rid, v FROM audit ORDER BY seq"), "op", "rid", "v"));
+                assertEquals(List.of("INSERT|1", "INSERT|1", "INSERT|1", "INSERT|1", "INSERT|0", "INSERT|0").stream().filter(x -> x.endsWith("1")).toList(),
+                        rows(sa.executeQuery("SELECT op, n FROM stmt_audit ORDER BY seq"), "op", "n").stream().filter(x -> x.endsWith("1")).toList());
+                assertEquals(rows(sb.executeQuery("SELECT op, n FROM stmt_audit ORDER BY seq"), "op", "n"),
+                        rows(sa.executeQuery("SELECT op, n FROM stmt_audit ORDER BY seq"), "op", "n"));
             }
         }
     }

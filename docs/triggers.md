@@ -1,6 +1,6 @@
 # Projekt: funkcje i wyzwalacze (`CREATE FUNCTION`, `CREATE TRIGGER`)
 
-Stan (19 grudnia 2026): **właściciel wybrał wariant D, czyli cały PL/pgSQL**, i zgodził się na format pliku 24. Praca idzie po kolei, kolejność kroków jest niżej; gotowe są kroki 1–4.
+Stan (19 grudnia 2026): **właściciel wybrał wariant D, czyli cały PL/pgSQL**, i zgodził się na format pliku 24. Praca idzie po kolei, kolejność kroków jest niżej; **gotowe są wszystkie kroki 1–7 (21c–21i)**.
 
 ## O co chodzi
 
@@ -97,16 +97,7 @@ w kolejności nazw. Kaskady kluczy obcych też je uruchamiają. Wszystko jak w P
    - ✅ **21h1** funkcje zwracające wiele wierszy (`SETOF`, `TABLE`, wiersz tabeli), `OUT`, `DEFAULT`, `VARIADIC`, argumenty z nazwą;
    - ✅ **21h2** funkcje w `CHECK`, `DEFAULT`, `USING` i indeksach;
    - ✅ **21h3** wyzwalacze `INSTEAD OF`, odkładane (`CONSTRAINT TRIGGER`), `TRUNCATE`, tabele przejściowe (`REFERENCING`).
-7. **21i** Test losowy wszystkich dróg zapisu, sonda zgodności z prawdziwym PostgreSQL w CI, metadane JDBC, pomiar wydajności, komunikaty `RAISE NOTICE`/`WARNING` jako `SQLWarning` i miejsce błędu w funkcji.
-   Także **głębsza rekurencja**: **mierzenie prawdziwego stosu wątku** (decyzja właściciela, 20 grudnia 2026). Zamiast stałego limitu 256 KiB baza sprawdza, ile stosu naprawdę zostało, i przerywa z `54001`,
-   zanim się skończy.
-   - Bez nowej zależności, ale osobny kod z `unsafe` dla Linuksa (glibc i musl), macOS i Windowsa. Gdy systemu nie da się zapytać, zostaje dzisiejszy stały limit.
-   - Głębokość zależy od `-Xss` (szacunek: 50–60 poziomów przy 1 MiB, ok. 180 przy 2 MiB; dziś ok. 30). Chroni też wątki ze stosem mniejszym niż zakładane dziś 256 KiB.
-   - Do zrobienia razem z tym: test na wątkach z małym i dużym stosem (Rust i Java), poprawka `deepest_inputs_fit_on_a_small_stack`, opis limitu i `-Xss` na stronie.
-   - Odrzucona na teraz: biblioteka `stacker`, która dokłada stos w trakcie. Daje największą głębokość, ale to nowa zależność z asemblerem na 8 platformach i podmiana stosu w wątku Javy, a limit i tak
-     byłby potrzebny. Głęboka rekurencja w funkcjach jest rzadka (drzewa czyta się przez `WITH RECURSIVE`). Można do niej wrócić później, bo żadna z opcji nie zmienia formatu pliku ani API.
-
-   Robimy to na końcu, bo kroki 21e–21h zmieniały zużycie stosu.
+7. ✅ **21i** Test losowy wszystkich dróg zapisu, sonda zgodności z prawdziwym PostgreSQL w CI (`routines.sql`, `triggers.sql` – czekają na artefakt `postgres-expected`), metadane JDBC, pomiar wydajności (i przyspieszenie gorących ścieżek odczytu), komunikaty `RAISE NOTICE`/`INFO`/`WARNING` jako `SQLWarning`, miejsce błędu z numerem linii (`Where:`, `PG_EXCEPTION_CONTEXT`), pamięć planów `IF [NOT] EXISTS (SELECT ...)` oraz **mierzenie prawdziwego stosu wątku** (`core/src/stack.rs`, decyzja właściciela z 20 grudnia 2026; bez `stacker`, ze stałym limitem zapasowym).
 
 Czego jeszcze nie ma, daje `0A000` już przy `CREATE`. Wydajemy dopiero po kroku 7.
 

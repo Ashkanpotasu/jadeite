@@ -51,6 +51,7 @@ public final class JadeiteConnection implements Connection {
     private boolean autoCommit = true;
     private boolean readOnly;
     private int isolation = TRANSACTION_READ_COMMITTED;
+    private java.sql.SQLWarning warnings;
 
     /** Zamknięcie uchwytu silnika, także gdy połączenie zgubiono bez {@code close()}. */
     private record Closer(Engine engine, long handle) implements Runnable {
@@ -270,7 +271,7 @@ public final class JadeiteConnection implements Connection {
         if (autoCommit) {
             throw new SQLException("cannot commit when autoCommit is enabled", "25000");
         }
-        engine.commit(h);
+        warnings = Wire.appendWarnings(null, engine.commit(h));
     }
 
     @Override
@@ -446,12 +447,13 @@ public final class JadeiteConnection implements Connection {
     @Override
     public SQLWarning getWarnings() throws SQLException {
         checkOpen();
-        return null;
+        return warnings;
     }
 
     @Override
     public void clearWarnings() throws SQLException {
         checkOpen();
+        warnings = null;
     }
 
     @Override
