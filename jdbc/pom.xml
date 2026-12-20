@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd"
-         child.project.url.inherit.append.path="false">
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
 
     <!-- Część Java: sterownik (publikowany) testy akceptacyjne Spring Boot + Hibernate + Flyway (najnowszy i 2.7) i benchmark porównawczy (niepublikowane). -->
@@ -30,10 +29,8 @@
         </developer>
     </developers>
 
-    <!-- Bez `append.path="false"` Maven dopisałby w sterowniku do każdego adresu nazwę modułu. -->
-    <scm child.scm.url.inherit.append.path="false"
-         child.scm.connection.inherit.append.path="false"
-         child.scm.developerConnection.inherit.append.path="false">
+    <!-- Sterownik ma własne `url` i `scm`: do odziedziczonych Maven dopisałby nazwę modułu. -->
+    <scm>
         <connection>scm:git:https://github.com/Ashkanpotasu/jadeite.git</connection>
         <developerConnection>scm:git:git@github.com:Ashkanpotasu/jadeite.git</developerConnection>
         <url>https://github.com/Ashkanpotasu/jadeite</url>

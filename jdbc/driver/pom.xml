@@ -15,6 +15,14 @@
 
     <name>Jadeite</name>
     <description>Jadeite: an embedded, file-based SQL database with a PostgreSQL-compatible dialect – JDBC driver with the native engine bundled, Hibernate dialect and Flyway/Liquibase support</description>
+    <!-- Wprost, nie z rodzica: wyszukiwarki (mvnrepository.com) czytają adres strony z tego pliku. -->
+    <url>https://ashkanpotasu.github.io/jadeite/</url>
+
+    <scm>
+        <connection>scm:git:https://github.com/Ashkanpotasu/jadeite.git</connection>
+        <developerConnection>scm:git:git@github.com:Ashkanpotasu/jadeite.git</developerConnection>
+        <url>https://github.com/Ashkanpotasu/jadeite</url>
+    </scm>
 
     <properties>
         <!-- katalog główny workspace Cargo (Rust) -->
