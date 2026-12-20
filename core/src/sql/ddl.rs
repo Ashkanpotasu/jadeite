@@ -14,6 +14,7 @@ use super::plan::output_name;
 use super::routine::{self, InUse};
 use super::expr::{Binder, Bound, ScopeTable, Session, eval};
 use super::foreign::{key_of, missing_parent, parent_exists};
+use super::trigger::{self, Event, Transitions};
 use super::parser::{parse_expr, rename_in_expr};
 use super::types::{DataType, Value};
 use super::codec::{decode_row, encode_row, index_prefix};
@@ -435,8 +436,13 @@ pub fn truncate(w: &mut WriteView, env: Env, names: &[Name], restart: bool, casc
         }
         i += 1;
     }
+    tables.iter().try_for_each(|t| env.check_unused(w, &t.name, "TRUNCATE"))?;
+    let in_use = InUse::tables(tables.iter().map(|t| t.name.clone()).collect(), env.in_use);
+    let env = Env { in_use: Some(&in_use), ..env };
     for t in &tables {
-        env.check_unused(w, &t.name, "TRUNCATE")?;
+        trigger::fire_before_statement(w, env, t, Event::Truncate, &[])?;
+    }
+    for t in &tables {
         for ix in &t.indexes {
             catalog::clear_index_storage(&mut *w, ix)?;
         }
@@ -448,6 +454,9 @@ pub fn truncate(w: &mut WriteView, env: Env, names: &[Name], restart: bool, casc
                 }
             }
         }
+    }
+    for t in &tables {
+        trigger::fire_statement(w, env, t, TriggerTiming::After, Event::Truncate, &[], &Transitions::default())?;
     }
     Ok(())
 }
@@ -1737,7 +1746,9 @@ pub fn drop_collation(w: &mut WriteView, env: Env, names: &[Name], if_exists: bo
                 || t.triggers.iter().any(|tr| tr.when.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target)))
                 || t.indexes.iter().any(|ix| ix.collations.iter().any(|c| c.as_deref() == Some(target)) || ix.exprs().any(|e| expr_uses_collation(&e.expr, target)))
         });
-        if (!dep_views.is_empty() || table_depends) && !cascade {
+        let when_uses = |tr: &catalog::Trigger| tr.when.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target));
+        let view_triggers = catalog::load_all_views(&mut *w)?.iter().any(|v| v.triggers.iter().any(when_uses));
+        if (!dep_views.is_empty() || table_depends || view_triggers) && !cascade {
             let msg = format!("cannot drop collation \"{}\" because other objects depend on it", n.text);
             return Err(sql_err_at("2BP01", msg, n.pos).with_hint(CASCADE_HINT));
         }
@@ -1794,6 +1805,13 @@ pub fn drop_collation(w: &mut WriteView, env: Env, names: &[Name], if_exists: bo
             }
             if changed {
                 catalog::save_table(w, &t)?;
+            }
+        }
+        for mut v in catalog::load_all_views(&mut *w)? {
+            let before = v.triggers.len();
+            v.triggers.retain(|tr| !when_uses(tr));
+            if v.triggers.len() != before {
+                catalog::save_view(w, &v)?;
             }
         }
         catalog::drop_collation(w, target)?;

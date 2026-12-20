@@ -510,6 +510,9 @@ impl Shared {
         routine::enter();
         let _zone = zone::enter(&settings.zone);
         let in_use = InUse::statement(&p.0.stmt, None);
+        // autocommit: instrukcja jest całą transakcją, więc odłożone sprawdzenia i wyzwalacze wykonują się po niej
+        let own = Mutex::default();
+        let cell = deferred.unwrap_or(&own);
         let env = exec::Env {
             shared: self,
             params,
@@ -518,18 +521,23 @@ impl Shared {
             settings,
             ctes: None,
             changes: None,
-            deferred,
+            deferred: Some(cell),
             vars: None,
             tx_control,
             in_use: Some(&in_use),
         };
         let out = exec::execute(w, env, &p.0).map_err(|e| e.with_char_position(sql))?;
+        if deferred.is_none() && !crate::cache::lock(&own).is_empty() {
+            let env = exec::Env { private: w.schema_changed(), params: &[], tx_control: false, in_use: None, ..env };
+            foreign::check_deferred(w, env, &own, true)?;
+        }
         Ok((out.count, out.rows.map(|r| r.in_zone(&settings.zone))))
     }
 
     /// Sprawdzenia odłożone do końca transakcji (`DEFERRABLE`), tuż przed jej zatwierdzeniem.
-    pub fn check_deferred(&self, w: &mut WriteView, settings: &Settings, deferred: &Mutex<Deferred>) -> Result<()> {
-        let clock = OnceCell::new();
+    pub fn check_deferred(&self, w: &mut WriteView, settings: &Settings, deferred: &Mutex<Deferred>, started: i64) -> Result<()> {
+        let clock = OnceCell::from(started);
+        routine::enter();
         let _zone = zone::enter(&settings.zone);
         let env = exec::Env { shared: self, params: &[], now: &clock, private: w.schema_changed(), settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, in_use: None };
         foreign::check_deferred(w, env, deferred, true)

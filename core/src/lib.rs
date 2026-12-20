@@ -887,7 +887,8 @@ impl<'db> Transaction<'db> {
         if !self.deferred.is_empty() && !self.failed {
             let db = self.db;
             self.savepoints.clear(); // nie ma już do czego wracać
-            self.sql(|view, scope, deferred| db.sql.check_deferred(view, &scope.current(), deferred))?;
+            let started = self.started;
+            self.sql(|view, scope, deferred| db.sql.check_deferred(view, &scope.current(), deferred, started))?;
         }
         match self.view.take() {
             Some(_) if self.failed => Err(Error::TransactionAborted), // Drop widoku = rollback

@@ -24,7 +24,7 @@ use super::routine::{self, Host, InUse};
 use super::plan::{self, Context, bind_items, bind_items_with_derivations};
 use super::run::{Cx, Query, column_set, mark, project};
 use super::sets::Ctes;
-use super::trigger::{self, BeforeRunner, Event};
+use super::trigger::{self, Event, RowRunner};
 use super::types::{DataType, Value};
 use super::view;
 use super::zone::{self, RowsZone, SessionZone};
@@ -184,6 +184,8 @@ pub(crate) struct Changes {
     touched: RefCell<HashMap<String, HashSet<Vec<u8>>>>,
     /// Klucze obce: kaskady i sprawdzenia działają dopiero po wszystkich zmianach.
     effects: RefCell<Effects>,
+    /// Dla których tabel uruchomiły się już wyzwalacze `BEFORE ... FOR EACH STATEMENT`.
+    began: RefCell<Vec<(String, Event)>>,
 }
 
 impl<'a> Env<'a> {
@@ -200,6 +202,17 @@ impl<'a> Env<'a> {
         if let Some(c) = self.changes {
             c.touched.borrow_mut().entry(t.name.clone()).or_default().insert(key.to_vec());
         }
+    }
+
+    /// Czy to pierwsza zmiana `event` tej tabeli w instrukcji?
+    pub(super) fn begins(&self, t: &Table, event: Event) -> bool {
+        let Some(c) = self.changes else { return true };
+        let mut began = c.began.borrow_mut();
+        let first = !began.iter().any(|(name, e)| *e == event && *name == t.name);
+        if first {
+            began.push((t.name.clone(), event));
+        }
+        first
     }
 
     /// Kaskady i sprawdzenia kluczy obcych po zmianie danych; w WITH czekają na koniec całej instrukcji.
@@ -283,6 +296,10 @@ impl<'a> Env<'a> {
 
     /// Tabela albo widok zmieniany instrukcją INSERT, UPDATE lub DELETE.
     fn relation<P: PageRead>(&self, p: &mut P, name: &Name) -> Result<Relation> {
+        if self.ctes.is_some_and(|c| c.is_transition(&name.text)) {
+            let msg = format!("relation \"{}\" cannot be the target of a modifying statement", name.text);
+            return Err(sql_err_at("42809", msg, name.pos));
+        }
         if let Some(t) = self.shared.objects.table(p, self.private, &name.text)? {
             if t.materialized.is_some() {
                 return Err(sql_err_at("42809", format!("cannot change materialized view \"{}\"", name.text), name.pos));
@@ -320,13 +337,52 @@ impl Target {
     }
 
     fn new(r: Relation, b: &Binder, op: view::Op) -> Result<Target> {
+        Target::resolve(r, b, op, None)
+    }
+
+    fn for_merge(r: Relation, b: &Binder, m: &Merge) -> Result<Target> {
+        let events = m.clauses.iter().fold(0, |all, c| {
+            all | match c.action {
+                MergeAction::DoNothing => 0,
+                MergeAction::Insert { .. } => TRIG_INSERT,
+                MergeAction::Update(_) => TRIG_UPDATE,
+                MergeAction::Delete => TRIG_DELETE,
+            }
+        });
+        Target::resolve(r, b, view::Op::Update, Some(events))
+    }
+
+    fn resolve(r: Relation, b: &Binder, op: view::Op, merge: Option<u8>) -> Result<Target> {
         Ok(match r {
             Relation::Table(table) => Target { table, view: None },
             Relation::View(v) => {
-                let w = view::writable(b, &v, op)?;
+                let w = view::writable(b, &v, op, merge)?;
                 Target { table: w.table.clone(), view: Some(Box::new(w)) }
             }
         })
+    }
+
+    /// Zapytanie widoku z wyzwalaczami `INSTEAD OF`. Taki cel nie ma drzewa: wiersze daje zapytanie (z pustym kluczem), a zapis
+    /// robi wyzwalacz, więc wszystko, co dotyka [`Target::table`] jak tabeli w pliku, trzeba wtedy pominąć.
+    fn instead(&self) -> Option<&plan::NodeKind> {
+        self.view.as_ref()?.instead.as_ref()
+    }
+
+    /// Wyzwalacze wierszowe, które dostają wiersz przed zapisem albo zamiast niego.
+    fn runner(&self, w: &mut WriteView, env: Env, event: Event, columns: &[usize]) -> Result<Option<RowRunner>> {
+        let timing = if self.instead().is_some() { TriggerTiming::InsteadOf } else { TriggerTiming::Before };
+        RowRunner::prepare(w, env, &self.table, timing, event, columns)
+    }
+
+    /// Wiersze celu z kluczami, spełniające warunek.
+    fn matching(&self, cx: &Cx, filter: Option<&Bound>) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
+        let Some(kind) = self.instead() else { return cx.matching(&self.table, filter, &|_| true, usize::MAX) };
+        let mut q = Query::new(Arc::new(plan::SelectPlan::scan(kind.clone(), self.table.columns.len(), filter.cloned())));
+        let mut out = Vec::new();
+        while let Some(row) = q.next(cx)? {
+            out.push((Vec::new(), row));
+        }
+        Ok(out)
     }
 
     /// Kolumny widoczne dla instrukcji (z nimi wiąże się wyrażenia).
@@ -568,7 +624,7 @@ pub(crate) fn select<'a>(mut source: Source<'a>, shared: &'a Shared, env: Env, p
             .with_settings(env.settings)
             .with_host(Host::new(shared, env.private, env.now.get().copied(), None))
     };
-    if p.reusable && !env.private {
+    if p.reusable && !env.private && env.ctes.is_none() {
         let known = shared_plan(&mut source, env, p, s)?;
         let running = (cx(source, Cow::Owned(env.params.to_vec())), Query::new(known.plan.clone()));
         return Ok((Rows { columns: known.columns.clone(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone() }, Used::default()));
@@ -591,7 +647,7 @@ fn with_changes(w: &mut WriteView, env: Env, s: &Select, body: Option<&Statement
         false => None,
     };
     let mut read = snap.as_mut().map(|r| r as &mut dyn PageRead);
-    let scope = Ctes::new(None, s)?;
+    let scope = Ctes::new(env.ctes, s)?;
     let changes = Changes::default();
     let env = Env { ctes: Some(&scope), changes: read.is_some().then_some(&changes), ..env };
     let mut sequences = Vec::new();
@@ -894,13 +950,8 @@ fn exec_call(w: &mut WriteView, env: Env, name: &Name, args: &[Expr], variadic: 
         evaled_args.iter().map(|e| Ok(eval(e, &[], Some(&cx))?.into_owned())).collect::<Result<Vec<_>>>()?
     };
     used.iter().try_for_each(|s| catalog::save_sequence(w, s))?;
-    let local_deferred = (env.deferred.is_none()).then(|| Mutex::new(Deferred::default()));
-    let deferred = env.deferred.or(local_deferred.as_ref());
-    let host = Host { deferred, tx_control: env.tx_control, ..env.host(env.now.get().copied()) };
+    let host = Host { tx_control: env.tx_control, ..env.host(env.now.get().copied()) };
     let out = host.call_procedure(w, env.settings, &proc_fn, values)?;
-    if let Some(d) = &local_deferred {
-        foreign::check_deferred(w, env, d, true)?;
-    }
     let columns: Arc<[ColumnInfo]> = proc_fn.outs.iter().map(|o| ColumnInfo { name: o.0.clone(), data_type: o.1 }).collect();
     let rows = (!columns.is_empty()).then(|| Rows::ready(columns, vec![out]));
     Ok(Outcome { count: 0, rows, derivs: Vec::new() })
@@ -911,13 +962,8 @@ fn exec_do(w: &mut WriteView, env: Env, language: Language, body: &str) -> Resul
         return Err(sql_err("0A000", "DO LANGUAGE sql is not supported yet"));
     }
     let code = super::parser::plpgsql::parse(body, &routine::inline_block())?;
-    let local_deferred = (env.deferred.is_none()).then(|| Mutex::new(Deferred::default()));
-    let deferred = env.deferred.or(local_deferred.as_ref());
-    let host = Host { deferred, tx_control: env.tx_control, ..env.host(env.now.get().copied()) };
+    let host = Host { tx_control: env.tx_control, ..env.host(env.now.get().copied()) };
     host.call_do(w, env.settings, &code)?;
-    if let Some(d) = &local_deferred {
-        foreign::check_deferred(w, env, d, true)?;
-    }
     Ok(Outcome { count: 0, rows: None, derivs: Vec::new() })
 }
 
@@ -1569,7 +1615,8 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     let mut returning = Returning::new(&b, &target, visible(&ins.table), &ins.returning)?;
     let used = session.into_used();
     let checks = bind_checks(w, &t, env)?;
-    let rows_volatile = calls_writer(w, env, rows.iter().flatten(), query.is_some())?;
+    let instead = target.instead().is_some();
+    let rows_volatile = calls_writer(w, env, rows.iter().flatten(), query.is_some() || instead)?;
     let mut own = late_snapshot(w, read, target.has_subquery() || conflict.as_ref().is_some_and(BoundConflict::has_subquery) || rows_volatile)?;
     let read = &mut read_from(&mut own, read);
 
@@ -1592,22 +1639,20 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
         _ => Vec::new(),
     };
     let track_affected = matches!(conflict, Some(BoundConflict { action: BoundConflictAction::Update { .. }, .. }));
-    if trigger::has_statement(&t, TriggerTiming::Before, Event::Insert, &[]) {
-        trigger::fire_statement(w, env, &t, TriggerTiming::Before, Event::Insert, &[])?;
+    trigger::fire_before_statement(w, env, &t, Event::Insert, &[])?;
+    if track_affected {
+        trigger::fire_before_statement(w, env, &t, Event::Update, &upd_cols)?;
     }
-    if track_affected && trigger::has_statement(&t, TriggerTiming::Before, Event::Update, &upd_cols) {
-        trigger::fire_statement(w, env, &t, TriggerTiming::Before, Event::Update, &upd_cols)?;
-    }
-    let before_ins = BeforeRunner::prepare(w, env, &t, Event::Insert, &[])?;
+    let before_ins = target.runner(w, env, Event::Insert, &[])?;
     let before_upd = if track_affected {
-        BeforeRunner::prepare(w, env, &t, Event::Update, &upd_cols)?
+        target.runner(w, env, Event::Update, &upd_cols)?
     } else {
         None
     };
     let after_ins = trigger::has_after_row(&t, Event::Insert, &[]);
     let after_upd = track_affected && trigger::has_after_row(&t, Event::Update, &upd_cols);
     let mut count = 0u64;
-    let mut next_id = if t.primary_key.is_empty() { next_row_id(&mut BTree::new(&mut *w, t.tree()))? } else { 0 };
+    let mut next_id = if t.primary_key.is_empty() && !instead { next_row_id(&mut BTree::new(&mut *w, t.tree()))? } else { 0 };
     let calls_default = omitted.iter().any(|o| routine::is_used(&o.1));
     // wyzwalacz albo funkcja z DEFAULT mogą same wstawić wiersz do tej tabeli
     let renumber = before_ins.is_some() || calls_default;
@@ -1637,6 +1682,14 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
         if let Some(bi) = &before_ins {
             let Some(new_row) = bi.fire(w, env, &t, None, Some(row.clone()))? else { continue };
             row = new_row;
+        }
+        if let (Some(v), true) = (&target.view, instead) {
+            let cx = env.cx(Source::Borrowed(read_src(read, w)));
+            let extended = v.extend(&row, Some(&cx))?;
+            v.check(&extended, &row, Some(&cx))?;
+            returning.add(&extended)?;
+            count += 1;
+            continue;
         }
         check_row(w, env, &t, &checks, &row)?;
         let key = if t.primary_key.is_empty() {
@@ -1769,21 +1822,20 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
             }
         }
         if after_ins || after_upd {
+            let (none, upd_cols) = (Arc::default(), Arc::from(upd_cols.as_slice()));
             for (old, new) in &written {
                 match old {
-                    None if after_ins => effects.push_after_row(t.clone(), Event::Insert, Vec::new(), None, Some(new.clone())),
-                    Some(o) if after_upd => effects.push_after_row(t.clone(), Event::Update, upd_cols.clone(), Some(o.clone()), Some(new.clone())),
+                    None if after_ins => effects.push_after_row(t.clone(), Event::Insert, &none, None, Some(new.clone())),
+                    Some(o) if after_upd => effects.push_after_row(t.clone(), Event::Update, &upd_cols, Some(o.clone()), Some(new.clone())),
                     _ => {}
                 }
             }
         }
     }
-    if trigger::has_statement(&t, TriggerTiming::After, Event::Insert, &[]) {
-        effects.push_after_stmt(t.clone(), Event::Insert, Vec::new());
+    if track_affected {
+        effects.end_statement(&t, Event::Update, &upd_cols);
     }
-    if track_affected && trigger::has_statement(&t, TriggerTiming::After, Event::Update, &upd_cols) {
-        effects.push_after_stmt(t.clone(), Event::Update, upd_cols);
-    }
+    effects.end_statement(&t, Event::Insert, &[]);
     if !effects.is_empty() {
         env.settle(w, effects)?;
     }
@@ -1977,7 +2029,7 @@ fn keeps_old(w: &mut WriteView, env: Env, t: &Table, set: &[usize]) -> Result<bo
 /// Plan prostego UPDATE lub DELETE (tabela, bez FROM i RETURNING) z pamięci albo nowy, gdy zmienił się schemat lub typy
 /// parametrów. `None` = instrukcja idzie zwykłą drogą.
 fn shared_change(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Option<Arc<SharedChange>>> {
-    if !p.reusable || env.private {
+    if !p.reusable || env.private || env.ctes.is_some() {
         return Ok(None);
     }
     let schema_version = w.header().schema_version;
@@ -2122,18 +2174,17 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
         None => Returning::new(&b, &target, visible(&u.table), &u.returning)?,
     };
     let used = session.into_used();
-    if trigger::has_statement(&t, TriggerTiming::Before, Event::Update, &columns) {
-        trigger::fire_statement(w, env, &t, TriggerTiming::Before, Event::Update, &columns)?;
-    }
+    trigger::fire_before_statement(w, env, &t, Event::Update, &columns)?;
     let after_row = trigger::has_after_row(&t, Event::Update, &columns);
-    let after_stmt = trigger::has_statement(&t, TriggerTiming::After, Event::Update, &columns);
-    let eval_volatile = calls_writer(w, env, values.iter().chain(&filter).chain(&rest), from.is_some())?;
+    let after_columns: Arc<[usize]> = Arc::from(columns.as_slice());
+    let instead = target.instead().is_some();
+    let eval_volatile = calls_writer(w, env, values.iter().chain(&filter).chain(&rest), from.is_some() || instead)?;
     let mut own_eval = late_snapshot(w, read, eval_volatile)?;
     let side_rows = match &from {
         Some(f) => materialize(w, &mut read_from(&mut own_eval, read), env, f)?,
         None => Vec::new(),
     };
-    let before_upd = BeforeRunner::prepare(w, env, &t, Event::Update, &columns)?;
+    let before_upd = target.runner(w, env, Event::Update, &columns)?;
     if let Some(bu) = before_upd {
         let mut candidates = Vec::new();
         {
@@ -2141,7 +2192,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
             let cx = env.cx_rw(read_eval, w);
             match &from {
                 None => {
-                    for (key, old) in cx.matching(&t, filter.as_ref(), &|_| true, usize::MAX)? {
+                    for (key, old) in target.matching(&cx, filter.as_ref())? {
                         if env.is_touched(&t, &key) {
                             continue;
                         }
@@ -2159,7 +2210,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
                     }
                 }
                 Some(_) => {
-                    for (key, old) in cx.matching(&t, filter.as_ref(), &|_| true, usize::MAX)? {
+                    for (key, old) in target.matching(&cx, filter.as_ref())? {
                         if env.is_touched(&t, &key) {
                             continue;
                         }
@@ -2179,8 +2230,11 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
                                 new[*c] = eval(e, &joined, Some(&cx))?.into_owned();
                             }
                             let side = if !returning.items.is_empty() { fr.clone() } else { Vec::new() };
-                            candidates.push((key, old, new, side));
-                            break;
+                            if !instead {
+                                candidates.push((key, old, new, side));
+                                break;
+                            }
+                            candidates.push((Vec::new(), old.clone(), new, side)); // wyzwalacz dostaje każdą pasującą parę
                         }
                     }
                 }
@@ -2194,9 +2248,11 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
         let mut count = 0u64;
         for (key, old, proposed, side) in candidates {
             let Some(new) = bu.fire(w, env, &t, Some(&old), Some(proposed))? else { continue };
-            let new_key = update_one_row(w, env, &t, &checks, &key, &old, &new)?;
-            env.touch(&t, &key);
-            env.touch(&t, &new_key);
+            if !instead {
+                let new_key = update_one_row(w, env, &t, &checks, &key, &old, &new)?;
+                env.touch(&t, &key);
+                env.touch(&t, &new_key);
+            }
             match &target.view {
                 Some(v) => {
                     let cx = env.cx(Source::Borrowed(read_src(read, w)));
@@ -2225,7 +2281,9 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
                 }
             }
             count += 1;
-            written.push((old, new));
+            if !instead {
+                written.push((old, new));
+            }
         }
         let mut effects = Effects::default();
         if !written.is_empty() {
@@ -2233,13 +2291,11 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
             effects.removed(w, env, &t, written.iter().map(|(old, new)| (old.as_slice(), Some(new.as_slice()))))?;
             if after_row {
                 for (old, new) in written {
-                    effects.push_after_row(t.clone(), Event::Update, columns.clone(), Some(old), Some(new));
+                    effects.push_after_row(t.clone(), Event::Update, &after_columns, Some(old), Some(new));
                 }
             }
         }
-        if after_stmt {
-            effects.push_after_stmt(t.clone(), Event::Update, columns);
-        }
+        effects.end_statement(&t, Event::Update, &columns);
         if !effects.is_empty() {
             env.settle(w, effects)?;
         }
@@ -2253,7 +2309,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
         let cx = env.cx_rw(read_eval, w);
         match &from {
             None => {
-                for (key, old) in cx.matching(&t, filter.as_ref(), &|_| true, usize::MAX)? {
+                for (key, old) in target.matching(&cx, filter.as_ref())? {
                     if env.is_touched(&t, &key) {
                         continue;
                     }
@@ -2273,7 +2329,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
                 }
             }
             Some(_) => {
-                for (key, old) in cx.matching(&t, filter.as_ref(), &|_| true, usize::MAX)? {
+                for (key, old) in target.matching(&cx, filter.as_ref())? {
                     if env.is_touched(&t, &key) {
                         continue;
                     }
@@ -2315,7 +2371,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
     let mut effects = Effects::default();
     if after_row {
         for (_, old, new) in &rows {
-            effects.push_after_row(t.clone(), Event::Update, columns.clone(), Some(old.clone()), Some(new.clone()));
+            effects.push_after_row(t.clone(), Event::Update, &after_columns, Some(old.clone()), Some(new.clone()));
         }
     }
     if eval_volatile {
@@ -2328,9 +2384,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
             v.check(&v.extend(row, Some(&cx))?, row, Some(&cx))?;
         }
     }
-    if after_stmt {
-        effects.push_after_stmt(t.clone(), Event::Update, columns);
-    }
+    effects.end_statement(&t, Event::Update, &columns);
     if !effects.is_empty() {
         env.settle(w, effects)?;
     }
@@ -2381,14 +2435,13 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
         None => Returning::new(&b, &target, visible(table), returning)?,
     };
     let used = session.into_used();
-    if trigger::has_statement(&t, TriggerTiming::Before, Event::Delete, &[]) {
-        trigger::fire_statement(w, env, &t, TriggerTiming::Before, Event::Delete, &[])?;
-    }
+    trigger::fire_before_statement(w, env, &t, Event::Delete, &[])?;
     let after_row = trigger::has_after_row(&t, Event::Delete, &[]);
-    let after_stmt = trigger::has_statement(&t, TriggerTiming::After, Event::Delete, &[]);
-    let before_del = BeforeRunner::prepare(w, env, &t, Event::Delete, &[])?;
+    let no_columns = Arc::default();
+    let instead = target.instead().is_some();
+    let before_del = target.runner(w, env, Event::Delete, &[])?;
     if let Some(bd) = before_del {
-        let eval_volatile = calls_writer(w, env, filter.iter().chain(&rest), from.is_some())?;
+        let eval_volatile = calls_writer(w, env, filter.iter().chain(&rest), from.is_some() || instead)?;
         let mut own_eval = late_snapshot(w, read, eval_volatile)?;
         let candidates: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)> = {
             let read_eval = &mut read_from(&mut own_eval, read);
@@ -2397,7 +2450,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
                     let side_rows = materialize(w, read_eval, env, f)?;
                     let cx = env.cx_rw(read_eval, w);
                     let mut kept = Vec::new();
-                    for (key, row) in cx.matching(&t, filter.as_ref(), &|_| true, usize::MAX)? {
+                    for (key, row) in target.matching(&cx, filter.as_ref())? {
                         if env.is_touched(&t, &key) {
                             continue;
                         }
@@ -2413,14 +2466,17 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
                                 continue;
                             }
                             let ret = if !returning.items.is_empty() { joined.clone() } else { Vec::new() };
-                            kept.push((key, row, ret));
-                            break;
+                            if !instead {
+                                kept.push((key, row, ret));
+                                break;
+                            }
+                            kept.push((Vec::new(), row.clone(), ret)); // wyzwalacz dostaje każdą pasującą parę
                         }
                     }
                     kept
                 }
                 None => {
-                    let mut rows = env.cx_rw(read_eval, w).matching(&t, filter.as_ref(), &|_| true, usize::MAX)?;
+                    let mut rows = target.matching(&env.cx_rw(read_eval, w), filter.as_ref())?;
                     rows.retain(|(key, _)| !env.is_touched(&t, key));
                     if target.view.is_some() {
                         let cx = env.cx_rw(read_eval, w);
@@ -2449,29 +2505,30 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
         };
         drop(own_eval);
         let mut deleted = Vec::new();
+        let mut count = 0u64;
         for (key, row, ret) in candidates {
             if bd.fire(w, env, &t, Some(&row), None)?.is_none() {
                 continue;
             }
-            delete_one_row(w, env, &t, &key, &row)?;
             if !returning.items.is_empty() {
                 returning.add(&ret)?;
             }
-            deleted.push(row);
+            count += 1;
+            if !instead {
+                delete_one_row(w, env, &t, &key, &row)?;
+                deleted.push(row);
+            }
         }
-        let count = deleted.len() as u64;
         let mut effects = Effects::default();
         if !deleted.is_empty() {
             effects.removed(w, env, &t, deleted.iter().map(|r| (r.as_slice(), None)))?;
             if after_row {
                 for row in deleted {
-                    effects.push_after_row(t.clone(), Event::Delete, Vec::new(), Some(row), None);
+                    effects.push_after_row(t.clone(), Event::Delete, &no_columns, Some(row), None);
                 }
             }
         }
-        if after_stmt {
-            effects.push_after_stmt(t.clone(), Event::Delete, Vec::new());
-        }
+        effects.end_statement(&t, Event::Delete, &[]);
         if !effects.is_empty() {
             env.settle(w, effects)?;
         }
@@ -2486,7 +2543,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
                 let side_rows = materialize(w, read_eval, env, f)?;
                 let cx = env.cx_rw(read_eval, w);
                 let mut kept = Vec::new();
-                for (key, row) in cx.matching(&t, filter.as_ref(), &|_| true, usize::MAX)? {
+                for (key, row) in target.matching(&cx, filter.as_ref())? {
                     if env.is_touched(&t, &key) {
                         continue;
                     }
@@ -2509,7 +2566,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
                 kept
             }
             None => {
-                let mut rows = env.cx_rw(read_eval, w).matching(&t, filter.as_ref(), &|_| true, usize::MAX)?;
+                let mut rows = target.matching(&env.cx_rw(read_eval, w), filter.as_ref())?;
                 rows.retain(|(key, _)| !env.is_touched(&t, key));
                 if target.view.is_some() {
                     let cx = env.cx_rw(read_eval, w);
@@ -2538,16 +2595,14 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
     let mut effects = Effects::default();
     if after_row {
         for (_, row) in &rows {
-            effects.push_after_row(t.clone(), Event::Delete, Vec::new(), Some(row.clone()), None);
+            effects.push_after_row(t.clone(), Event::Delete, &no_columns, Some(row.clone()), None);
         }
     }
     if eval_volatile {
         rows.iter().try_for_each(|(key, old)| check_unmodified(w, env, &t, key, old, "deleted"))?;
     }
     delete_rows(w, env, &t, rows, &mut effects)?;
-    if after_stmt {
-        effects.push_after_stmt(t.clone(), Event::Delete, Vec::new());
-    }
+    effects.end_statement(&t, Event::Delete, &[]);
     if !effects.is_empty() {
         env.settle(w, effects)?;
     }
@@ -2673,7 +2728,8 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
     let relation = env.relation(w, &m.table.name)?;
     let session = Session::new(w, &env.shared.objects, env.private, true);
     let plain = env.binder(&session);
-    let target = Target::new(relation, &plain, view::Op::Update)?;
+    let target = Target::for_merge(relation, &plain, m)?;
+    let instead = target.instead().is_some();
     let t = target.table.clone();
     let shape = target.shape();
     let width = shape.columns.len();
@@ -2829,7 +2885,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
         let cx = env.cx_rw(read, w);
         let mut rows = Vec::new();
         let mut exts = Vec::new();
-        for (key, row) in cx.matching(&t, view_base.as_ref(), &|_| true, usize::MAX)? {
+        for (key, row) in target.matching(&cx, view_base.as_ref())? {
             let extended = target.extend(&row, Some(&cx))?.into_owned();
             if let Some(r) = &view_rest
                 && eval_bool(r, &extended, Some(&cx))? != Some(true)
@@ -2862,7 +2918,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
 
     let mut matched_by_source = vec![false; target_rows.len()];
     let mut affected = vec![false; target_rows.len()];
-    let mut next_id = if t.primary_key.is_empty() { next_row_id(&mut BTree::new(&mut *w, t.tree()))? } else { 0 };
+    let mut next_id = if t.primary_key.is_empty() && !instead { next_row_id(&mut BTree::new(&mut *w, t.tree()))? } else { 0 };
     let mut written: Vec<(_, _)> = Vec::new();
     let mut count = 0u64;
     let has_ins = clauses.iter().any(|cl| matches!(cl.action, BoundMergeAction::Insert { .. }));
@@ -2878,14 +2934,14 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
         }
     }
     let has_upd = clauses.iter().any(|cl| matches!(cl.action, BoundMergeAction::Update(_)));
-    if has_ins && trigger::has_statement(&t, TriggerTiming::Before, Event::Insert, &[]) {
-        trigger::fire_statement(w, env, &t, TriggerTiming::Before, Event::Insert, &[])?;
+    if has_ins {
+        trigger::fire_before_statement(w, env, &t, Event::Insert, &[])?;
     }
-    if has_upd && trigger::has_statement(&t, TriggerTiming::Before, Event::Update, &upd_cols) {
-        trigger::fire_statement(w, env, &t, TriggerTiming::Before, Event::Update, &upd_cols)?;
+    if has_upd {
+        trigger::fire_before_statement(w, env, &t, Event::Update, &upd_cols)?;
     }
-    if has_del && trigger::has_statement(&t, TriggerTiming::Before, Event::Delete, &[]) {
-        trigger::fire_statement(w, env, &t, TriggerTiming::Before, Event::Delete, &[])?;
+    if has_del {
+        trigger::fire_before_statement(w, env, &t, Event::Delete, &[])?;
     }
     let after_ins = has_ins && trigger::has_after_row(&t, Event::Insert, &[]);
     let after_del = has_del && trigger::has_after_row(&t, Event::Delete, &[]);
@@ -2896,14 +2952,14 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
         }
         _ => false,
     });
-    let before_ins = BeforeRunner::prepare(w, env, &t, Event::Insert, &[])?;
-    let before_del = BeforeRunner::prepare(w, env, &t, Event::Delete, &[])?;
-    let before_upd: Vec<Option<BeforeRunner>> = clauses
+    let before_ins = target.runner(w, env, Event::Insert, &[])?;
+    let before_del = target.runner(w, env, Event::Delete, &[])?;
+    let before_upd: Vec<Option<RowRunner>> = clauses
         .iter()
         .map(|cl| match &cl.action {
             BoundMergeAction::Update(set) => {
                 let cols: Vec<usize> = set.iter().map(|s| s.0).collect();
-                BeforeRunner::prepare(w, env, &t, Event::Update, &cols)
+                target.runner(w, env, Event::Update, &cols)
             }
             _ => Ok(None),
         })
@@ -2975,8 +3031,10 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                     {
                         continue;
                     }
-                    affected[ti] = true;
-                    delete_one_row(w, env, &t, key, old)?;
+                    if !instead {
+                        affected[ti] = true;
+                        delete_one_row(w, env, &t, key, old)?;
+                    }
                     if !returning.items.is_empty() {
                         let mut ret = Vec::with_capacity(ext + source_width + 1);
                         ret.extend_from_slice(&target_exts[ti]);
@@ -2984,7 +3042,9 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         ret.push(Value::Text("DELETE".into()));
                         returning.add(&ret)?;
                     }
-                    written.push((Some(old.clone()), None));
+                    if !instead {
+                        written.push((Some(old.clone()), None));
+                    }
                     count += 1;
                 }
                 BoundMergeAction::Update(set) => {
@@ -3007,10 +3067,12 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         },
                         None => new,
                     };
-                    affected[ti] = true;
-                    let new_key = update_one_row(w, env, &t, &checks, key, old, &new)?;
-                    env.touch(&t, key);
-                    env.touch(&t, &new_key);
+                    if !instead {
+                        affected[ti] = true;
+                        let new_key = update_one_row(w, env, &t, &checks, key, old, &new)?;
+                        env.touch(&t, key);
+                        env.touch(&t, &new_key);
+                    }
                     let new_ext = match &target.view {
                         None => Cow::Borrowed(new.as_slice()),
                         Some(v) => {
@@ -3027,7 +3089,9 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         ret.push(Value::Text("UPDATE".into()));
                         returning.add(&ret)?;
                     }
-                    written.push((Some(old.clone()), Some(new)));
+                    if !instead {
+                        written.push((Some(old.clone()), Some(new)));
+                    }
                     count += 1;
                 }
                 BoundMergeAction::Insert { .. } => unreachable!(),
@@ -3072,18 +3136,20 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                     },
                     None => new,
                 };
-                check_row(w, env, &t, &checks, &new)?;
-                let key = if t.primary_key.is_empty() {
-                    if renumber {
-                        next_id = next_row_id(&mut BTree::new(&mut *w, t.tree()))?.max(next_id);
-                    }
-                    next_id += 1;
-                    (next_id - 1).to_be_bytes().to_vec()
-                } else {
-                    checked_key(&t, &new)?
-                };
-                insert_row(w, env, &t, &key, &new)?;
-                env.touch(&t, &key);
+                if !instead {
+                    check_row(w, env, &t, &checks, &new)?;
+                    let key = if t.primary_key.is_empty() {
+                        if renumber {
+                            next_id = next_row_id(&mut BTree::new(&mut *w, t.tree()))?.max(next_id);
+                        }
+                        next_id += 1;
+                        (next_id - 1).to_be_bytes().to_vec()
+                    } else {
+                        checked_key(&t, &new)?
+                    };
+                    insert_row(w, env, &t, &key, &new)?;
+                    env.touch(&t, &key);
+                }
                 let new_ext = match &target.view {
                     None => Cow::Borrowed(new.as_slice()),
                     Some(v) => {
@@ -3100,7 +3166,9 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                     ret.push(Value::Text("INSERT".into()));
                     returning.add(&ret)?;
                 }
-                written.push((None, Some(new)));
+                if !instead {
+                    written.push((None, Some(new)));
+                }
                 count += 1;
             }
         }
@@ -3141,7 +3209,9 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                     {
                         continue;
                     }
-                    delete_one_row(w, env, &t, key, old)?;
+                    if !instead {
+                        delete_one_row(w, env, &t, key, old)?;
+                    }
                     if !returning.items.is_empty() {
                         let mut ret = Vec::with_capacity(ext + source_width + 1);
                         ret.extend_from_slice(&target_exts[ti]);
@@ -3149,7 +3219,9 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         ret.push(Value::Text("DELETE".into()));
                         returning.add(&ret)?;
                     }
-                    written.push((Some(old.clone()), None));
+                    if !instead {
+                        written.push((Some(old.clone()), None));
+                    }
                     count += 1;
                 }
                 BoundMergeAction::Update(set) => {
@@ -3168,9 +3240,11 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         },
                         None => new,
                     };
-                    let new_key = update_one_row(w, env, &t, &checks, key, old, &new)?;
-                    env.touch(&t, key);
-                    env.touch(&t, &new_key);
+                    if !instead {
+                        let new_key = update_one_row(w, env, &t, &checks, key, old, &new)?;
+                        env.touch(&t, key);
+                        env.touch(&t, &new_key);
+                    }
                     let new_ext = match &target.view {
                         None => Cow::Borrowed(new.as_slice()),
                         Some(v) => {
@@ -3187,7 +3261,9 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         ret.push(Value::Text("UPDATE".into()));
                         returning.add(&ret)?;
                     }
-                    written.push((Some(old.clone()), Some(new)));
+                    if !instead {
+                        written.push((Some(old.clone()), Some(new)));
+                    }
                     count += 1;
                 }
                 BoundMergeAction::Insert { .. } => unreachable!(),
@@ -3226,30 +3302,32 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
             effects.removed(w, env, &t, deleted.into_iter())?;
         }
         if after_ins || after_del || after_any_upd {
+            let (none, upd_cols) = (Arc::default(), Arc::from(upd_cols.as_slice()));
             for (old, new) in &written {
                 match (old, new) {
                     (None, Some(n)) if after_ins => {
-                        effects.push_after_row(t.clone(), Event::Insert, Vec::new(), None, Some(n.clone()));
+                        effects.push_after_row(t.clone(), Event::Insert, &none, None, Some(n.clone()));
                     }
                     (Some(o), None) if after_del => {
-                        effects.push_after_row(t.clone(), Event::Delete, Vec::new(), Some(o.clone()), None);
+                        effects.push_after_row(t.clone(), Event::Delete, &none, Some(o.clone()), None);
                     }
                     (Some(o), Some(n)) if after_any_upd => {
-                        effects.push_after_row(t.clone(), Event::Update, upd_cols.clone(), Some(o.clone()), Some(n.clone()));
+                        effects.push_after_row(t.clone(), Event::Update, &upd_cols, Some(o.clone()), Some(n.clone()));
                     }
                     _ => {}
                 }
             }
         }
     }
-    if has_ins && trigger::has_statement(&t, TriggerTiming::After, Event::Insert, &[]) {
-        effects.push_after_stmt(t.clone(), Event::Insert, Vec::new());
+    // kolejność jak w PostgreSQL (`fireASTriggers`)
+    if has_del {
+        effects.end_statement(&t, Event::Delete, &[]);
     }
-    if has_upd && trigger::has_statement(&t, TriggerTiming::After, Event::Update, &upd_cols) {
-        effects.push_after_stmt(t.clone(), Event::Update, upd_cols);
+    if has_upd {
+        effects.end_statement(&t, Event::Update, &upd_cols);
     }
-    if has_del && trigger::has_statement(&t, TriggerTiming::After, Event::Delete, &[]) {
-        effects.push_after_stmt(t.clone(), Event::Delete, Vec::new());
+    if has_ins {
+        effects.end_statement(&t, Event::Insert, &[]);
     }
     if !effects.is_empty() {
         env.settle(w, effects)?;

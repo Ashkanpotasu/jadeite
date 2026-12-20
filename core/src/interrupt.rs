@@ -158,7 +158,7 @@ mod tests {
         matches!(r, Err(e) if e.sqlstate() == "57014")
     }
 
-    const TABLES: [&str; 7] = ["t", "c", "v", "m", "q", "inv", "numbers"];
+    const TABLES: [&str; 8] = ["t", "c", "v", "m", "q", "inv", "numbers", "tr"];
 
     /// Cała treść bazy: wiersze tabel i lista indeksów.
     fn content(db: &Db) -> String {
@@ -201,6 +201,17 @@ mod tests {
             "CREATE FUNCTION tens(n int) RETURNS integer IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN n / 10; END'",
             "CREATE TABLE inv (no INT DEFAULT next_no(), id INT PRIMARY KEY CHECK (tens(id) >= 0))",
             "CREATE INDEX inv_tens ON inv (tens(id)) WHERE tens(no) > 1",
+            "CREATE TABLE tr (id INT PRIMARY KEY, n INT)",
+            "INSERT INTO tr SELECT g, g FROM generate_series(1, 60) g",
+            "CREATE TABLE tr_log (seq SERIAL PRIMARY KEY, n BIGINT)",
+            "CREATE VIEW tr_view AS SELECT tr.id, tr.n, x.n AS other FROM tr JOIN tr x ON x.id = tr.id",
+            "CREATE FUNCTION tr_io() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN UPDATE tr SET n = NEW.n + 1 WHERE id = OLD.id; RETURN NEW; END'",
+            "CREATE FUNCTION tr_sum() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO tr_log (n) SELECT sum(n) FROM fresh; RETURN NULL; END'",
+            "CREATE FUNCTION tr_count() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO tr_log (n) SELECT count(*) FROM tr; RETURN NULL; END'",
+            "CREATE TRIGGER io INSTEAD OF UPDATE ON tr_view FOR EACH ROW EXECUTE FUNCTION tr_io()",
+            "CREATE TRIGGER sums AFTER UPDATE ON tr REFERENCING NEW TABLE AS fresh EXECUTE FUNCTION tr_sum()",
+            "CREATE TRIGGER cleared AFTER TRUNCATE ON tr EXECUTE FUNCTION tr_count()",
+            "CREATE CONSTRAINT TRIGGER late AFTER DELETE ON tr INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION tr_count()",
             "CREATE MATERIALIZED VIEW m AS SELECT a AS id, count(*) AS n FROM t JOIN c ON c.t = t.id GROUP BY a",
         ] {
             db.execute(sql, &[]).unwrap();
@@ -229,6 +240,10 @@ mod tests {
             "ALTER TABLE q ADD UNIQUE (id, up) INITIALLY DEFERRED",
             "UPDATE v SET e = e + '[1,1,1]'::vector WHERE id % 4 = 0",
             "DELETE FROM v WHERE id % 6 = 0",
+            "UPDATE tr_view SET n = other * 2 WHERE id % 7 = 0",
+            "UPDATE tr SET n = n + 1",
+            "DELETE FROM tr WHERE id % 9 = 0",
+            "TRUNCATE tr",
             "CREATE INDEX t_low ON t (left(lower(s), 30), a DESC)",
             "ALTER TABLE t ALTER COLUMN s TYPE VARCHAR(2000) USING upper(s)",
             "ALTER TABLE c ADD COLUMN extra INT DEFAULT 5",

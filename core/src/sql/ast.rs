@@ -842,6 +842,8 @@ pub struct CreateFunction {
 pub enum TriggerTiming {
     Before,
     After,
+    /// Tylko na widoku, zamiast zapisu.
+    InsteadOf,
 }
 
 /// Poziom wywołania wyzwalacza.
@@ -854,8 +856,9 @@ pub enum TriggerLevel {
 pub const TRIG_INSERT: u8 = 1;
 pub const TRIG_UPDATE: u8 = 2;
 pub const TRIG_DELETE: u8 = 4;
+pub const TRIG_TRUNCATE: u8 = 8;
 
-/// `CREATE [OR REPLACE] TRIGGER` (0.9.0, 21e).
+/// `CREATE [OR REPLACE] [CONSTRAINT] TRIGGER` (0.9.0, 21e, 21h3).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateTrigger {
     pub name: Name,
@@ -865,6 +868,12 @@ pub struct CreateTrigger {
     pub events: u8,
     pub columns: Vec<Name>,
     pub table: Name,
+    /// `CONSTRAINT TRIGGER`; tylko on może być odkładany.
+    pub constraint: bool,
+    pub defer: Deferral,
+    /// `REFERENCING OLD TABLE AS ...` i `NEW TABLE AS ...`.
+    pub old_table: Option<Name>,
+    pub new_table: Option<Name>,
     pub when: Option<(Expr, String)>,
     pub function: Name,
     pub args: Vec<String>,

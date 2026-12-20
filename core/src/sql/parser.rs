@@ -1994,21 +1994,24 @@ impl<'a> Parser<'a> {
         Ok(Statement::Call { name, args, variadic })
     }
 
-    /// `CREATE [OR REPLACE] TRIGGER nazwa BEFORE|AFTER zdarzenia ON tabela [FOR [EACH] ROW|STATEMENT] [WHEN (...)] EXECUTE FUNCTION|PROCEDURE f([args])`.
+    /// `CREATE [OR REPLACE] [CONSTRAINT] TRIGGER nazwa BEFORE|AFTER|INSTEAD OF zdarzenia ON tabela [REFERENCING ...] [FOR [EACH] ROW|STATEMENT] [WHEN (...)] EXECUTE FUNCTION|PROCEDURE f([args])`.
     fn create_trigger(&mut self) -> Result<Statement> {
         self.advance();
         let or_replace = self.eat_kws(&["or", "replace"]);
-        if self.is_kw("constraint") {
-            return Err(self.unsupported("CONSTRAINT TRIGGER"));
+        let constraint = self.eat_kw("constraint");
+        if constraint && or_replace {
+            return Err(self.unsupported("CREATE OR REPLACE CONSTRAINT TRIGGER"));
         }
         self.expect_kw("trigger")?;
         let name = self.name()?;
-        let timing = if self.eat_kw("before") {
-            TriggerTiming::Before
-        } else if self.eat_kw("after") {
+        let timing = if self.eat_kw("after") {
             TriggerTiming::After
-        } else if self.is_kw("instead") && self.is_kw_at(1, "of") {
-            return Err(self.unsupported("INSTEAD OF triggers"));
+        } else if constraint {
+            return Err(self.unexpected()); // jak w gramatyce PostgreSQL
+        } else if self.eat_kw("before") {
+            TriggerTiming::Before
+        } else if self.eat_kws(&["instead", "of"]) {
+            TriggerTiming::InsteadOf
         } else {
             return Err(self.unexpected());
         };
@@ -2039,8 +2042,11 @@ impl<'a> Parser<'a> {
                         columns.push(col);
                     }
                 }
-            } else if self.is_kw("truncate") {
-                return Err(self.unsupported("TRUNCATE triggers"));
+            } else if self.eat_kw("truncate") {
+                if events & TRIG_TRUNCATE != 0 {
+                    return Err(sql_err_at("42601", "duplicate trigger event", pos));
+                }
+                events |= TRIG_TRUNCATE;
             } else {
                 return Err(self.unexpected());
             }
@@ -2050,13 +2056,22 @@ impl<'a> Parser<'a> {
         }
         self.expect_kw("on")?;
         let table = self.table_name()?;
-        if self.is_kw("from") || self.is_kw("deferrable") || self.is_kw("not") || self.is_kw("initially") {
-            return Err(self.unsupported("constraint trigger options"));
+        let mut defer = Deferral::Never;
+        let (mut old_table, mut new_table) = (None, None);
+        if constraint {
+            if self.is_kw("from") {
+                return Err(self.unsupported("FROM in CONSTRAINT TRIGGER"));
+            }
+            defer = self.deferral()?;
+        } else if self.eat_kw("referencing") {
+            self.transition_tables(timing, events, !columns.is_empty(), &mut old_table, &mut new_table)?;
         }
-        if self.is_kw("referencing") {
-            return Err(self.unsupported("transition tables (REFERENCING)"));
-        }
-        let level = if self.eat_kw("for") {
+        let level = if constraint {
+            self.expect_kw("for")?;
+            self.expect_kw("each")?;
+            self.expect_kw("row")?;
+            TriggerLevel::Row
+        } else if self.eat_kw("for") {
             self.eat_kw("each");
             if self.eat_kw("row") {
                 TriggerLevel::Row
@@ -2099,7 +2114,80 @@ impl<'a> Parser<'a> {
             self.expect_op(")")?;
             list
         };
-        Ok(Statement::CreateTrigger(Box::new(CreateTrigger { name, or_replace, timing, level, events, columns, table, when, function, args })))
+        Ok(Statement::CreateTrigger(Box::new(CreateTrigger {
+            name,
+            or_replace,
+            timing,
+            level,
+            events,
+            columns,
+            table,
+            constraint,
+            defer,
+            old_table,
+            new_table,
+            when,
+            function,
+            args,
+        })))
+    }
+
+    /// `{ OLD | NEW } TABLE [AS] nazwa ...` po `REFERENCING`, z regułami i komunikatami PostgreSQL.
+    fn transition_tables(&mut self, timing: TriggerTiming, events: u8, of: bool, old: &mut Option<Name>, new: &mut Option<Name>) -> Result<()> {
+        loop {
+            let pos = self.pos();
+            let is_new = self.eat_kw("new");
+            if !is_new && !self.eat_kw("old") {
+                if old.is_none() && new.is_none() {
+                    return Err(self.unexpected());
+                }
+                break;
+            }
+            if self.eat_kw("row") {
+                return Err(sql_err_at("0A000", "ROW variable naming in the REFERENCING clause is not supported", pos)
+                    .with_hint("Use OLD TABLE or NEW TABLE for naming transition tables."));
+            }
+            self.expect_kw("table")?;
+            self.eat_kw("as");
+            let name = self.name()?;
+            let bad = |code, msg: &str| Err(sql_err_at(code, msg, pos));
+            if timing != TriggerTiming::After {
+                return bad("42P17", "transition table name can only be specified for an AFTER trigger");
+            }
+            if events & TRIG_TRUNCATE != 0 {
+                return bad("0A000", "TRUNCATE triggers with transition tables are not supported");
+            }
+            if events.count_ones() > 1 {
+                return bad("0A000", "transition tables cannot be specified for triggers with more than one event");
+            }
+            if of {
+                return bad("0A000", "transition tables cannot be specified for triggers with column lists");
+            }
+            let slot = if is_new {
+                if events == TRIG_DELETE {
+                    return bad("42P17", "NEW TABLE can only be specified for an INSERT or UPDATE trigger");
+                }
+                if new.is_some() {
+                    return bad("42P17", "NEW TABLE cannot be specified multiple times");
+                }
+                &mut *new
+            } else {
+                if events == TRIG_INSERT {
+                    return bad("42P17", "OLD TABLE can only be specified for a DELETE or UPDATE trigger");
+                }
+                if old.is_some() {
+                    return bad("42P17", "OLD TABLE cannot be specified multiple times");
+                }
+                &mut *old
+            };
+            *slot = Some(name);
+            if let (Some(o), Some(n)) = (&*old, &*new)
+                && o.text == n.text
+            {
+                return bad("42P17", "OLD TABLE name and NEW TABLE name cannot be the same");
+            }
+        }
+        Ok(())
     }
 
     /// `DROP TRIGGER [IF EXISTS] nazwa ON tabela [CASCADE | RESTRICT]`.

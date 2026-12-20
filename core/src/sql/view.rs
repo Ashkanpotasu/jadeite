@@ -14,7 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::ast::{Alter, CheckOption, From, Name, Select, Statement};
+use super::ast::{Alter, CheckOption, From, Name, Select, Statement, TRIG_DELETE, TRIG_INSERT, TRIG_UPDATE, TriggerTiming};
 use super::routine;
 use super::catalog::{self, Column, Dependency, Table, View};
 use super::collation::Derivation;
@@ -26,7 +26,7 @@ use super::types::Value;
 use super::zone;
 use super::lexer::{Tok, Token, tokenize};
 use super::parser::{parse, quote_ident};
-use super::plan;
+use super::plan::{self, NodeKind};
 use super::types::DataType;
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::WriteView;
@@ -314,6 +314,7 @@ pub fn create_view(
         }
     }
     let view = View::new(name.text.clone(), text, columns, deps, check, false).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
+    let view = view.with_triggers(old.map_or_else(Vec::new, |o| o.triggers));
     if check.is_some() {
         // jak w PostgreSQL sprawdzany jest tylko ten poziom (widok pod spodem – dopiero przy zapisie)
         let session = Session::new(w, &env.shared.objects, true, false);
@@ -498,7 +499,7 @@ pub fn before_rename(w: &mut WriteView, env: Env, relation: &str, column: Option
             }
         }
         let view = View::new(v.name.clone(), text, v.columns.clone(), deps, v.check, v.materialized).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
-        catalog::save_view(w, &view)?;
+        catalog::save_view(w, &view.with_triggers(v.triggers.clone()))?;
     }
     if column.is_none() {
         routine::before_relation_rename(w, relation, new)?;
@@ -523,9 +524,7 @@ pub fn drop_views(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool, 
             None if if_exists => continue,
             None => return Err(sql_err_at("42P01", format!("{what} \"{}\" does not exist", n.text), n.pos)),
         }
-        if materialized {
-            env.check_unused(w, &n.text, "DROP MATERIALIZED VIEW")?;
-        }
+        env.check_unused(w, &n.text, if materialized { "DROP MATERIALIZED VIEW" } else { "DROP VIEW" })?;
         before_drop(w, env, &n.text, None, cascade, &going)?;
         drop_relation(w, &n.text)?;
     }
@@ -574,7 +573,7 @@ pub fn alter_view(
             let v = catalog::load_view(&mut *w, &v.name)?.ok_or_else(|| sql_err("XX000", "view disappeared"))?;
             catalog::drop_view(w, &v.name)?;
             let renamed = View::new(new.text.clone(), v.text, v.columns, v.deps, v.check, v.materialized).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
-            catalog::save_view(w, &renamed)
+            catalog::save_view(w, &renamed.with_triggers(v.triggers))
         }
         Some(old) => {
             let Some(i) = v.columns.iter().position(|c| c.name == old.text) else {
@@ -590,7 +589,7 @@ pub fn alter_view(
             let mut columns = v.columns;
             columns[i].name = new.text.clone();
             let renamed = View::new(v.name, v.text, columns, v.deps, v.check, v.materialized).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
-            catalog::save_view(w, &renamed)
+            catalog::save_view(w, &renamed.with_triggers(v.triggers))
         }
     }
 }
@@ -646,6 +645,14 @@ pub enum Op {
 }
 
 impl Op {
+    fn event(self) -> u8 {
+        match self {
+            Op::Insert => TRIG_INSERT,
+            Op::Update => TRIG_UPDATE,
+            Op::Delete => TRIG_DELETE,
+        }
+    }
+
     fn on_view(self) -> &'static str {
         match self {
             Op::Insert => "insert into",
@@ -690,6 +697,9 @@ pub struct Writable {
     filter: Vec<Bound>,
     /// Warunki `CHECK OPTION`: (widok, warunek), od najgłębszego widoku – w tej kolejności sprawdza je PostgreSQL.
     checks: Vec<(String, Bound)>,
+    /// Zapisy przejmują wyzwalacze `INSTEAD OF`: `table` to wtedy widok, który je ma (z jego kolumnami i wyzwalaczami, bez danych),
+    /// a wiersze daje to zapytanie.
+    pub instead: Option<NodeKind>,
 }
 
 /// Z czego czyta zapytanie widoku.
@@ -769,10 +779,32 @@ fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Resu
     Ok(Ok(Level { base, items, derivs, filter }))
 }
 
+/// Jak traktować wyzwalacze `INSTEAD OF`.
+#[derive(Clone, Copy)]
+enum Instead {
+    /// Pomijać (`information_schema`).
+    Ignore,
+    /// Widok z wyzwalaczami na wszystkie te zdarzenia jest celem zapisu.
+    Events(u8),
+    /// To samo dla zdarzeń z `MERGE`; wyzwalacze tylko na część z nich to błąd.
+    Merge(u8),
+}
+
 /// `above`: widok nad tym ma `CASCADED CHECK OPTION` (albo sam jest pod takim).
-fn resolve(b: &Binder, v: &View, op: Op, above: bool, depth: usize) -> Result<Writable> {
+fn resolve(b: &Binder, v: &View, op: Op, instead: Instead, above: bool, depth: usize) -> Result<Writable> {
     if depth >= MAX_DEPTH {
         return Err(sql_err("54001", format!("views nested more than {MAX_DEPTH} levels deep")));
+    }
+    if let Instead::Events(events) | Instead::Merge(events) = instead {
+        let has = v.triggers.iter().filter(|tr| tr.timing == TriggerTiming::InsteadOf).fold(0, |all, tr| all | tr.events);
+        if events & !has == 0 {
+            return triggered(b, v);
+        }
+        if matches!(instead, Instead::Merge(_)) && events & has != 0 {
+            return Err(sql_err("0A000", format!("cannot merge into view \"{}\"", v.name))
+                .with_detail("MERGE is not supported for views with INSTEAD OF triggers for some actions but not all.")
+                .with_hint("To enable merging into the view, either provide a full set of INSTEAD OF triggers or drop the existing INSTEAD OF triggers."));
+        }
     }
     let level = {
         let _literals = zone::literals(zone::Literals::Utc);
@@ -788,9 +820,9 @@ fn resolve(b: &Binder, v: &View, op: Op, above: bool, depth: usize) -> Result<Wr
     let cascaded = v.check == Some(CheckOption::Cascaded) || above;
     let mut w = match level.base {
         Base::Table(t) => {
-            Writable { map: (0..t.columns.len()).collect(), shape: t.clone(), table: t, computed: vec![], origin: vec![], filter: vec![], checks: vec![] }
+            Writable { map: (0..t.columns.len()).collect(), shape: t.clone(), table: t, computed: vec![], origin: vec![], filter: vec![], checks: vec![], instead: None }
         }
-        Base::View(inner) => resolve(b, &inner, op, cascaded, depth + 1)?,
+        Base::View(inner) => resolve(b, &inner, op, instead, cascaded, depth + 1)?,
     };
     if level.items.len() != v.columns.len() {
         return Err(sql_err("XX000", format!("view \"{}\" has a different number of columns than its query", v.name)));
@@ -820,14 +852,25 @@ fn resolve(b: &Binder, v: &View, op: Op, above: bool, depth: usize) -> Result<Wr
     Ok(w)
 }
 
-/// Widok jako cel INSERT, UPDATE albo DELETE; błąd 0A000, gdy nie da się przez niego zmieniać danych.
-pub fn writable(b: &Binder, v: &View, op: Op) -> Result<Writable> {
-    resolve(&Binder { ctes: None, ..*b }, v, op, false, 0) // zapytanie widoku nie widzi WITH instrukcji
+/// Widok z wyzwalaczami `INSTEAD OF` jako cel zapisu. Warunków i `CHECK OPTION` takiego widoku nikt nie pilnuje, jak w PostgreSQL.
+fn triggered(b: &Binder, v: &View) -> Result<Writable> {
+    let session = b.session.ok_or_else(|| sql_err("XX000", "view binding without a session"))?;
+    let cx = plan::Context { session, params: &[], reusable: false, now: b.now, outer: None, ctes: None, level: b.level, deepest: None, vars: None };
+    let (shape, kind) = cx.view(v, &v.name, 0)?;
+    let table = Arc::new(Table { triggers: v.triggers.clone(), ..(*shape).clone() });
+    let map = (0..table.columns.len()).collect();
+    Ok(Writable { shape: table.clone(), table, map, computed: vec![], origin: vec![], filter: vec![], checks: vec![], instead: Some(kind) })
+}
+
+/// Widok jako cel INSERT, UPDATE albo DELETE; błąd 0A000, gdy nie da się przez niego zmieniać danych. `merge` = zdarzenia z MERGE.
+pub fn writable(b: &Binder, v: &View, op: Op, merge: Option<u8>) -> Result<Writable> {
+    let instead = merge.map_or(Instead::Events(op.event()), Instead::Merge);
+    resolve(&Binder { ctes: None, ..*b }, v, op, instead, false, 0) // zapytanie widoku nie widzi WITH instrukcji
 }
 
 /// Czy przez widok da się zmieniać dane (`None` = nie) i które kolumny można zmieniać – dla `information_schema`.
 pub fn updatability(b: &Binder, v: &View) -> Result<Option<Vec<bool>>> {
-    match resolve(b, v, Op::Delete, false, 0) {
+    match resolve(b, v, Op::Delete, Instead::Ignore, false, 0) {
         Ok(w) => Ok(Some(w.map.iter().map(|&p| p < w.table.columns.len()).collect())),
         Err(e) if e.sqlstate() == "0A000" => Ok(None),
         Err(e) => Err(e),

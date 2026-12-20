@@ -5,7 +5,8 @@
 //!
 //! Sprawdzenia ograniczeń DEFERRABLE (klucz obcy, UNIQUE) mogą czekać do zatwierdzenia transakcji: [`Deferred`] pamięta
 //! wtedy same klucze, a nie wynik, więc liczy się stan na końcu. UNIQUE DEFERRABLE ma zwykły indeks (ten sam klucz może
-//! w nim być wiele razy), a powtórzenia szuka [`KeyCheck`], tak samo jak brakującego wiersza nadrzędnego.
+//! w nim być wiele razy), a powtórzenia szuka [`KeyCheck`], tak samo jak brakującego wiersza nadrzędnego. W tej samej kolejce
+//! czekają wywołania wyzwalaczy `CONSTRAINT TRIGGER` ([`Pending`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -19,11 +20,12 @@ use super::exec::{Env, bind_checks, default_expr, delete_one_row, delete_rows, d
 use super::routine;
 use super::run::{group_key, group_key_with};
 use super::expr::{Binder, Bound, Session, eval};
-use super::trigger::{self, AfterRow, AfterStmt, BeforeRunner, Event};
+use super::trigger::{self, AfterRow, AfterStmt, Event, Pending, RowRunner, Transitions};
 use super::types::{Value, cast};
 use crate::btree::{BTree, Iter, Root, Source, prefix_end};
 use crate::cache::lock;
 use crate::error::{Error, Result, sql_err, sql_err_at};
+use crate::interrupt;
 use crate::pager::{PageRead, WriteView};
 use crate::rowlock::{self, Mode};
 
@@ -31,8 +33,15 @@ use crate::rowlock::{self, Mode};
 pub struct Effects {
     cascades: Vec<Cascade>,
     checks: Vec<KeyCheck>,
-    after_rows: Vec<AfterRow>,
-    after_stmts: Vec<AfterStmt>,
+    /// Wyzwalacze `AFTER` w kolejności uruchamiania.
+    after: Vec<After>,
+    /// Tabele z wyzwalaczami, na których ta instrukcja już działa: `BEFORE ... FOR EACH STATEMENT` uruchamia się na nich raz.
+    began: Vec<(Arc<Table>, Event)>,
+}
+
+enum After {
+    Row(AfterRow),
+    Stmt(AfterStmt),
 }
 
 /// Klucze, które zniknęły z tabeli docelowej: stary → nowy (`None` = wiersz usunięto).
@@ -158,23 +167,43 @@ fn still_referenced(child: &Table, f: &ForeignKey, key: &[Value]) -> Error {
 
 impl Effects {
     pub fn is_empty(&self) -> bool {
-        self.cascades.is_empty() && self.checks.is_empty() && self.after_rows.is_empty() && self.after_stmts.is_empty()
+        self.cascades.is_empty() && self.checks.is_empty() && self.after.is_empty()
     }
 
-    pub fn push_after_row(&mut self, table: Arc<Table>, event: Event, updated_cols: Vec<usize>, old: Option<Vec<Value>>, new: Option<Vec<Value>>) {
-        self.after_rows.push(AfterRow { table, event, updated_cols, old, new });
+    pub fn push_after_row(&mut self, table: Arc<Table>, event: Event, updated_cols: &Arc<[usize]>, old: Option<Vec<Value>>, new: Option<Vec<Value>>) {
+        self.after.push(After::Row(AfterRow { table, event, updated_cols: updated_cols.clone(), old, new }));
     }
 
-    pub fn push_after_stmt(&mut self, table: Arc<Table>, event: Event, updated_cols: Vec<usize>) {
-        self.after_stmts.push(AfterStmt { table, event, updated_cols });
+    /// Koniec zmian `event` w tabeli `table`: kolej na wyzwalacze `AFTER ... FOR EACH STATEMENT`. Gdy ta sama tabela zmienia się
+    /// w jednej instrukcji kilka razy (WITH, kaskada), uruchamiają się raz, po ostatniej zmianie, jak w PostgreSQL.
+    pub fn end_statement(&mut self, table: &Arc<Table>, event: Event, updated_cols: &[usize]) {
+        if table.triggers.is_empty() {
+            return;
+        }
+        self.began.push((table.clone(), event));
+        let mut updated_cols = updated_cols.to_vec();
+        let same = |a: &After| matches!(a, After::Stmt(s) if s.event == event && s.table.name == table.name);
+        if let Some(i) = self.after.iter().position(same)
+            && let After::Stmt(s) = self.after.remove(i)
+        {
+            updated_cols.extend(s.updated_cols);
+        }
+        if trigger::has_statement(table, TriggerTiming::After, event, &updated_cols) {
+            self.after.push(After::Stmt(AfterStmt { table: table.clone(), event, updated_cols }));
+        }
     }
 
     /// Dokłada skutki innej zmiany danych z tej samej instrukcji.
     pub fn append(&mut self, mut other: Effects) {
         self.cascades.append(&mut other.cascades);
         self.checks.append(&mut other.checks);
-        self.after_rows.append(&mut other.after_rows);
-        self.after_stmts.append(&mut other.after_stmts);
+        self.began.append(&mut other.began);
+        for a in other.after {
+            if let After::Stmt(s) = &a {
+                self.after.retain(|o| !matches!(o, After::Stmt(o) if o.event == s.event && o.table.name == s.table.name));
+            }
+            self.after.push(a);
+        }
     }
 
     /// Wiersze tabeli `t` zostały wstawione albo zmienione: (stary, nowy).
@@ -243,29 +272,46 @@ impl Effects {
     }
 
     pub fn settle(mut self, w: &mut WriteView, env: Env) -> Result<()> {
-        while !self.cascades.is_empty() || !self.after_rows.is_empty() {
-            while let Some(c) = self.cascades.pop() {
-                self.cascade(w, env, c)?;
-            }
-            let after_rows = std::mem::take(&mut self.after_rows);
-            for item in after_rows {
-                trigger::fire_after_row(w, env, &item)?;
-            }
+        while let Some(c) = self.cascades.pop() {
+            self.cascade(w, env, c)?;
         }
-        let after_stmts = std::mem::take(&mut self.after_stmts);
-        for item in after_stmts {
-            trigger::fire_statement(w, env, &item.table, TriggerTiming::After, item.event, &item.updated_cols)?;
+        let transitions = Transitions::collect(self.after.iter().filter_map(|a| match a {
+            After::Row(r) => Some(r),
+            After::Stmt(_) => None,
+        }));
+        for a in self.after {
+            match a {
+                After::Row(r) => trigger::fire_after_row(w, env, &r, &transitions)?,
+                After::Stmt(s) => trigger::fire_statement(w, env, &s.table, TriggerTiming::After, s.event, &s.updated_cols, &transitions)?,
+            }
         }
         for c in self.checks {
             match env.deferred {
-                Some(d) if c.cause != Cause::Restrict && lock(d).postpones(&c.table, c.constraint) => lock(d).push(c),
+                Some(d) if c.cause != Cause::Restrict && c.is_postponed(&lock(d)) => lock(d).push(c),
                 _ => c.run(w, env)?,
             }
         }
         Ok(())
     }
 
+    /// Kaskada to dla wyzwalaczy `FOR EACH STATEMENT` zwykła instrukcja na tabeli wskazującej, także gdy nie znajdzie wierszy
+    /// (jak w PostgreSQL).
     fn cascade(&mut self, w: &mut WriteView, env: Env, c: Cascade) -> Result<()> {
+        let f = &c.child.foreign[c.foreign];
+        let (event, columns) = match c.keys.iter().all(|k| k.1.is_none()) && f.on_delete == Action::Cascade {
+            true => (Event::Delete, Vec::new()),
+            false => (Event::Update, f.columns.clone()),
+        };
+        let child = c.child.clone();
+        if !self.began.iter().any(|(t, e)| *e == event && t.name == child.name) {
+            trigger::fire_before_statement(w, env, &child, event, &columns)?;
+        }
+        self.cascade_rows(w, env, c)?;
+        self.end_statement(&child, event, &columns);
+        Ok(())
+    }
+
+    fn cascade_rows(&mut self, w: &mut WriteView, env: Env, c: Cascade) -> Result<()> {
         let f = &c.child.foreign[c.foreign];
         let deleted = c.keys.iter().all(|k| k.1.is_none());
         let old: Vec<_> = c.keys.iter().map(|k| &k.0).collect();
@@ -276,7 +322,8 @@ impl Effects {
         let action = if deleted { f.on_delete } else { f.on_update };
         if deleted && action == Action::Cascade {
             let after = trigger::has_after_row(&c.child, Event::Delete, &[]);
-            if let Some(bd) = BeforeRunner::prepare(w, env, &c.child, Event::Delete, &[])? {
+            let none = Arc::default();
+            if let Some(bd) = RowRunner::prepare(w, env, &c.child, TriggerTiming::Before, Event::Delete, &[])? {
                 let mut deleted_rows = Vec::new();
                 let mut skipped_keys = Vec::new();
                 for (key, row) in rows {
@@ -288,7 +335,7 @@ impl Effects {
                     }
                     delete_one_row(w, env, &c.child, &key, &row)?;
                     if after {
-                        self.push_after_row(c.child.clone(), Event::Delete, Vec::new(), Some(row.clone()), None);
+                        self.push_after_row(c.child.clone(), Event::Delete, &none, Some(row.clone()), None);
                     }
                     deleted_rows.push(row);
                 }
@@ -299,7 +346,7 @@ impl Effects {
             }
             if after {
                 for (_, row) in &rows {
-                    self.push_after_row(c.child.clone(), Event::Delete, Vec::new(), Some(row.clone()), None);
+                    self.push_after_row(c.child.clone(), Event::Delete, &none, Some(row.clone()), None);
                 }
             }
             return delete_rows(w, env, &c.child, rows, self);
@@ -337,7 +384,8 @@ impl Effects {
             changes.push((key, old, new));
         }
         let after = trigger::has_after_row(&c.child, Event::Update, &f.columns);
-        if let Some(bu) = BeforeRunner::prepare(w, env, &c.child, Event::Update, &f.columns)? {
+        let columns = Arc::from(f.columns.as_slice());
+        if let Some(bu) = RowRunner::prepare(w, env, &c.child, TriggerTiming::Before, Event::Update, &f.columns)? {
             let checks = bind_checks(w, &c.child, env)?;
             let mut updated_rows = Vec::new();
             let mut skipped_keys = Vec::new();
@@ -352,7 +400,7 @@ impl Effects {
                 env.touch(&c.child, &key);
                 env.touch(&c.child, &new_key);
                 if after {
-                    self.push_after_row(c.child.clone(), Event::Update, f.columns.clone(), Some(old.clone()), Some(final_new.clone()));
+                    self.push_after_row(c.child.clone(), Event::Update, &columns, Some(old.clone()), Some(final_new.clone()));
                 }
                 updated_rows.push((old, final_new));
             }
@@ -375,7 +423,7 @@ impl Effects {
         }
         if after {
             for (_, old, new) in &changes {
-                self.push_after_row(c.child.clone(), Event::Update, f.columns.clone(), Some(old.clone()), Some(new.clone()));
+                self.push_after_row(c.child.clone(), Event::Update, &columns, Some(old.clone()), Some(new.clone()));
             }
         }
         update_rows(w, env, &c.child, &f.columns, changes, self)
@@ -383,6 +431,11 @@ impl Effects {
 }
 
 impl KeyCheck {
+    fn is_postponed(&self, d: &Deferred) -> bool {
+        let (name, defer, _) = described(&self.table, self.constraint);
+        d.postpones(&self.table.name, name, defer)
+    }
+
     fn run(&self, w: &mut WriteView, env: Env) -> Result<()> {
         match self.constraint {
             Constraint::Foreign(i) => self.foreign(w, env, &self.table.foreign[i]),
@@ -444,10 +497,11 @@ pub struct Deferred {
     waiting: Option<Arc<Batch>>,
 }
 
-/// Klucze odłożone między dwoma savepointami. Savepoint dzieli wcześniejsze z transakcją, więc powrót do niego
+/// Klucze i wywołania wyzwalaczy odłożone między dwoma savepointami. Savepoint dzieli wcześniejsze z transakcją, więc powrót do niego
 /// po prostu porzuca późniejsze.
 struct Batch {
     checks: Vec<Waiting>,
+    events: Vec<Pending>,
     before: Option<Arc<Batch>>,
 }
 
@@ -490,25 +544,36 @@ impl Deferred {
         self.waiting.is_none()
     }
 
-    fn postpones(&self, t: &Table, c: Constraint) -> bool {
-        let (name, defer, _) = described(t, c);
+    /// Czy ograniczenie (albo wyzwalacz `CONSTRAINT TRIGGER`) `name` tabeli `table` czeka na koniec transakcji?
+    pub fn postpones(&self, table: &str, name: &str, defer: Deferral) -> bool {
         if defer == Deferral::Never {
             return false;
         }
         let named = match self.named.is_empty() {
             true => None,
-            false => self.named.get(&(t.name.clone(), name.to_string())).copied(),
+            false => self.named.get(&(table.to_string(), name.to_string())).copied(),
         };
         named.or(self.all).unwrap_or(defer == Deferral::Deferred)
     }
 
-    fn push(&mut self, c: KeyCheck) {
-        let (name, _, parent) = described(&c.table, c.constraint);
+    /// Paczka od ostatniego savepointu, do której wolno dopisywać.
+    fn batch(&mut self) -> Option<&mut Batch> {
         if self.waiting.as_mut().and_then(Arc::get_mut).is_none() {
             let before = self.waiting.take(); // ostatnią paczkę trzyma też savepoint
-            self.waiting = Some(Arc::new(Batch { checks: Vec::new(), before }));
+            self.waiting = Some(Arc::new(Batch { checks: Vec::new(), events: Vec::new(), before }));
         }
-        let Some(batch) = self.waiting.as_mut().and_then(Arc::get_mut) else { return };
+        self.waiting.as_mut().and_then(Arc::get_mut)
+    }
+
+    pub fn push_event(&mut self, p: Pending) {
+        if let Some(batch) = self.batch() {
+            batch.events.push(p);
+        }
+    }
+
+    fn push(&mut self, c: KeyCheck) {
+        let (name, _, parent) = described(&c.table, c.constraint);
+        let Some(batch) = self.batch() else { return };
         if let Some(w) = batch.checks.iter_mut().find(|w| w.joins(&c.table.name, name, c.cause)) {
             w.keys.extend(c.keys);
             return;
@@ -517,33 +582,37 @@ impl Deferred {
         batch.checks.push(Waiting { table: c.table.name.clone(), parent, constraint, keys: c.keys, cause: c.cause });
     }
 
-    /// Zabiera wszystkie czekające klucze, od najstarszych, po jednej pozycji na ograniczenie.
-    fn take(&mut self) -> Vec<Waiting> {
+    /// Zabiera wszystko, co czeka, od najstarszych: klucze po jednej pozycji na ograniczenie, wywołania w kolejności zmian.
+    fn take(&mut self) -> (Vec<Waiting>, Vec<Pending>) {
         let mut batches = Vec::new();
         let mut next = self.waiting.take();
         while let Some(b) = next {
-            let (checks, before) = match Arc::try_unwrap(b) {
-                Ok(mut b) => (std::mem::take(&mut b.checks), b.before.take()),
-                Err(b) => (b.checks.clone(), b.before.clone()),
+            let (checks, events, before) = match Arc::try_unwrap(b) {
+                Ok(mut b) => (std::mem::take(&mut b.checks), std::mem::take(&mut b.events), b.before.take()),
+                Err(b) => (b.checks.clone(), b.events.clone(), b.before.clone()),
             };
-            batches.push(checks);
+            batches.push((checks, events));
             next = before;
         }
         let mut out: Vec<Waiting> = Vec::new();
-        for c in batches.into_iter().rev().flatten() {
-            match out.iter_mut().find(|w| w.joins(&c.table, &c.constraint, c.cause)) {
-                Some(w) => w.keys.extend(c.keys),
-                None => out.push(c),
+        let mut all_events = Vec::new();
+        for (checks, mut events) in batches.into_iter().rev() {
+            for c in checks {
+                match out.iter_mut().find(|w| w.joins(&c.table, &c.constraint, c.cause)) {
+                    Some(w) => w.keys.extend(c.keys),
+                    None => out.push(c),
+                }
             }
+            all_events.append(&mut events);
         }
-        out
+        (out, all_events)
     }
 
     /// Tabela z czekającymi sprawdzeniami nie może się zmienić ani zniknąć (jak w PostgreSQL).
     pub fn check_unused(&self, table: &str, command: &str) -> Result<()> {
         let mut next = self.waiting.as_ref();
         while let Some(b) = next {
-            if b.checks.iter().any(|c| c.table == table || c.parent.as_deref() == Some(table)) {
+            if b.checks.iter().any(|c| c.table == table || c.parent.as_deref() == Some(table)) || b.events.iter().any(|e| e.table == table) {
                 return Err(sql_err("55006", format!("cannot {command} \"{table}\" because it has pending trigger events")));
             }
             next = b.before.as_ref();
@@ -552,22 +621,39 @@ impl Deferred {
     }
 }
 
-/// Sprawdza odłożone klucze: przy zatwierdzaniu (`all`) wszystkie, po `SET CONSTRAINTS` te, których już nie wolno odkładać.
+/// Wykonuje to, co odłożono: przy zatwierdzaniu (`all`) wszystko, po `SET CONSTRAINTS` to, czego już nie wolno odkładać.
+/// Wyzwalacz może odłożyć następne wywołania, więc przy zatwierdzaniu trwa to, aż nic nie zostanie.
 pub fn check_deferred(w: &mut WriteView, env: Env, cell: &Mutex<Deferred>, all: bool) -> Result<()> {
-    let waiting = lock(cell).take();
-    for c in waiting {
-        let table = env.existing(w, &c.table)?;
-        let foreign = table.foreign.iter().position(|f| f.name == c.constraint).map(Constraint::Foreign);
-        let unique = || table.indexes.iter().position(|ix| ix.constraint && ix.name == c.constraint).map(Constraint::Unique);
-        let Some(constraint) = foreign.or_else(unique) else { continue };
-        let check = KeyCheck { table, constraint, keys: c.keys, cause: c.cause };
-        if !all && lock(cell).postpones(&check.table, constraint) {
-            lock(cell).push(check);
-        } else {
-            check.run(w, env)?;
+    let env = Env { deferred: Some(cell), ..env };
+    loop {
+        interrupt::check()?;
+        let (waiting, events) = lock(cell).take();
+        if waiting.is_empty() && events.is_empty() {
+            return Ok(());
+        }
+        // najpierw wraca to, co ma dalej czekać: gdy wyzwalacz zacznie działać, kolejka musi być już pełna
+        let mut checks = Vec::new();
+        for c in waiting {
+            let table = env.existing(w, &c.table)?;
+            let foreign = table.foreign.iter().position(|f| f.name == c.constraint).map(Constraint::Foreign);
+            let unique = || table.indexes.iter().position(|ix| ix.constraint && ix.name == c.constraint).map(Constraint::Unique);
+            let Some(constraint) = foreign.or_else(unique) else { continue };
+            let check = KeyCheck { table, constraint, keys: c.keys, cause: c.cause };
+            let mut d = lock(cell);
+            if !all && check.is_postponed(&d) { d.push(check) } else { checks.push(check) }
+        }
+        let mut ready = Vec::new();
+        for p in events {
+            let defer = if all { Deferral::Never } else { p.deferral(w, env)? };
+            let mut d = lock(cell);
+            if d.postpones(&p.table, &p.trigger, defer) { d.push_event(p) } else { ready.push(p) }
+        }
+        ready.iter().try_for_each(|p| trigger::fire_pending(w, env, p))?;
+        checks.iter().try_for_each(|c| c.run(w, env))?;
+        if !all {
+            return Ok(());
         }
     }
-    Ok(())
 }
 
 /// `SET CONSTRAINTS`. Poza transakcją sprawdza tylko nazwy, bo tryb i tak skończyłby się razem z instrukcją.
@@ -580,7 +666,8 @@ pub fn set_constraints(w: &mut WriteView, env: Env, names: Option<&[Name]>, defe
             for t in &tables {
                 let keys = t.foreign.iter().map(|f| (&f.name, f.defer)).chain(t.indexes.iter().filter(|ix| ix.constraint).map(|ix| (&ix.name, ix.defer)));
                 let rest = t.checks.iter().map(|c| &c.name).chain((!t.primary_key.is_empty()).then_some(&t.pk_name)).map(|n| (n, Deferral::Never));
-                for (name, defer) in keys.chain(rest).filter(|(name, _)| **name == n.text) {
+                let triggers = t.triggers.iter().filter(|tr| tr.constraint).map(|tr| (&tr.name, tr.defer));
+                for (name, defer) in keys.chain(rest).chain(triggers).filter(|(name, _)| **name == n.text) {
                     found = true;
                     if defer != Deferral::Never {
                         chosen.push((t.name.clone(), name.clone()));

@@ -22,6 +22,7 @@ use super::parser::{self, Parsed, PlanKey};
 use super::plan::{self, Context, SelectPlan};
 use super::routine::{self, CallArgs, Conflict, Function, Host, InUse, Names, check_depth, check_stack};
 use super::run::{Cx, LoopState, Query};
+use super::sets::Ctes;
 use super::settings::Settings;
 use super::types::{DataType, Value, can_cast, cast};
 use crate::btree::Source;
@@ -374,6 +375,8 @@ pub struct TriggerMeta<'a> {
     pub table_id: u32,
     pub table_name: &'a str,
     pub args: &'a [String],
+    /// Tabele przejściowe (`REFERENCING`).
+    pub tables: Option<&'a Ctes<'a>>,
 }
 
 /// Typy zmiennych.
@@ -666,6 +669,8 @@ struct Run<'a> {
     row_count: u64,
     /// Kształt wiersza tabeli wyzwalacza (do weryfikacji `RETURN`).
     target_shape: Option<&'a Arc<Shape>>,
+    /// Tabele przejściowe wyzwalacza. Plan ma w sobie ich wiersze, więc nie trafia do pamięci wspólnej dla wywołań.
+    tables: Option<&'a Ctes<'a>>,
     /// Stos aktywnych błędów w zagnieżdżonych blokach `EXCEPTION`.
     active_errors: Vec<SqlError>,
     /// Głębokość bloków `EXCEPTION` (w podtransakcji nie wolno `COMMIT`/`ROLLBACK`).
@@ -748,14 +753,10 @@ pub fn call_trigger(
     let mut slots: Vec<Slot> = Vec::with_capacity(code.vars.len());
     slots.push(Slot::Value(Value::Boolean(false))); // FOUND
     // kolejność zgodna z `parser::plpgsql::parse`
-    slots.push(match new {
-        Some(r) => Slot::Row(Some(table_shape.clone()), r.to_vec()),
-        None => Slot::Row(None, Vec::new()),
-    });
-    slots.push(match old {
-        Some(r) => Slot::Row(Some(table_shape.clone()), r.to_vec()),
-        None => Slot::Row(None, Vec::new()),
-    });
+    // brakujący wiersz (OLD w INSERT, NEW w DELETE, oba w STATEMENT) ma znane kolumny, które czytają się jako NULL, ale zwrócony znaczy NULL
+    for row in [new, old] {
+        slots.push(Slot::Row(Some(table_shape.clone()), row.map_or_else(Vec::new, <[Value]>::to_vec)));
+    }
     slots.push(Slot::Value(Value::Text(meta.name.to_string())));
     slots.push(Slot::Value(Value::Text(meta.when.to_string())));
     slots.push(Slot::Value(Value::Text(meta.level.to_string())));
@@ -775,6 +776,7 @@ pub fn call_trigger(
     slots.push(Slot::Value(argv));
     let mut run = Run::new(host, source, settings, code, slots, now, base)?;
     run.target_shape = Some(table_shape);
+    run.tables = meta.tables;
     match run.block(&code.body)? {
         Flow::ReturnRow(row) => Ok(row),
         _ => Err(sql_err("2F005", "control reached end of trigger procedure without RETURN")),
@@ -832,6 +834,7 @@ impl<'a> Run<'a> {
             ready: std::iter::repeat_with(|| None).take(code.snippets).collect(),
             row_count: 0,
             target_shape: None,
+            tables: None,
             active_errors: Vec::new(),
             subtx_depth: 0,
             tx_control: false,
@@ -867,6 +870,9 @@ impl Run<'_> {
         match (&mut self.slots[p.var], &p.field) {
             (Slot::Row(shape, values), Some(f)) => {
                 let i = field(&var.name, shape.as_ref(), f)?.1;
+                if values.len() <= i {
+                    values.resize(shape.as_ref().map_or(i + 1, |s| s.len()), Value::Null);
+                }
                 values[i] = v;
             }
             (slot, _) => *slot = Slot::Value(v),
@@ -932,7 +938,7 @@ impl Run<'_> {
 
     #[inline(never)]
     fn prepare_shared(&mut self, s: &Snippet, want: Option<DataType>, rows: bool) -> Result<Arc<Ready>> {
-        let shared = s.parsed.reusable && !self.private;
+        let shared = s.parsed.reusable && !self.private && self.tables.is_none();
         if shared
             && let Some(r) = &*s.ready.read().unwrap_or_else(PoisonError::into_inner)
             && r.key.fits(self.version, &self.cx.settings.zone, &[])
@@ -976,7 +982,7 @@ impl Run<'_> {
             now: &self.now,
             private: self.private,
             settings: &self.cx.settings,
-            ctes: None,
+            ctes: self.tables,
             changes: None,
             deferred: self.host.deferred,
             vars: None,
@@ -1015,7 +1021,7 @@ impl Run<'_> {
 
     /// Wiąże samo wyrażenie, bez planu zapytania.
     fn bind(&self, s: &Snippet, e: &Expr, want: Option<DataType>, names: &Visible, session: &Session) -> Result<Option<(Bound, DataType)>> {
-        let b = Binder { vars: Some(names), ..Binder::plain(&[], &self.now, Some(session)) };
+        let b = Binder { vars: Some(names), ctes: self.tables, ..Binder::plain(&[], &self.now, Some(session)) };
         if let Some((place, subs)) = s.element.as_deref() {
             let ty = self.type_of(place)?;
             let Some(elem) = ty.element() else {
@@ -1283,6 +1289,7 @@ impl Run<'_> {
         let Some(target) = self.target_shape else { return self.row_of(var, "returned record type does not match expected record type").map(Flow::ReturnRow) };
         match &self.slots[var] {
             Slot::Row(None, _) => Ok(Flow::ReturnRow(None)),
+            Slot::Row(Some(shape), values) if values.is_empty() && !shape.is_empty() => Ok(Flow::ReturnRow(None)),
             Slot::Row(Some(shape), values) => {
                 if Arc::ptr_eq(shape, target) {
                     return Ok(Flow::ReturnRow(Some(values.clone())));
@@ -1460,7 +1467,7 @@ impl Run<'_> {
                 now: &self.now,
                 private: w.schema_changed(),
                 settings: &self.cx.settings,
-                ctes: None,
+                ctes: self.tables,
                 changes: None,
                 deferred: self.host.deferred,
                 vars: Some(&live),
@@ -1824,7 +1831,7 @@ impl Run<'_> {
                     now: &self.now,
                     private: self.private,
                     settings: &self.cx.settings,
-                    ctes: None,
+                    ctes: self.tables,
                     changes: None,
                     deferred: self.host.deferred,
                     vars: None,
@@ -1865,7 +1872,7 @@ impl Run<'_> {
                 now: &self.now,
                 private: w.schema_changed(),
                 settings: &self.cx.settings,
-                ctes: None,
+                ctes: self.tables,
                 changes: None,
                 deferred: self.host.deferred,
                 vars: None,
@@ -2163,6 +2170,9 @@ impl Run<'_> {
                         in_use: None,
                     };
                     foreign::check_deferred(w, env, d, true)?;
+                }
+                if let Some(d) = self.host.deferred {
+                    *lock(d) = foreign::Deferred::default(); // tryby z SET CONSTRAINTS kończą się z transakcją
                 }
                 w.commit_and_continue(settings.waits_for_disk(w.sync_mode()))?;
             } else {

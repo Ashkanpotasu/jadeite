@@ -22,15 +22,16 @@ supported); Jadeite never silently does something different.
   does not update the views that read it through a function returning rows of that table; recreate such views.
   Only an `IMMUTABLE` function can be used in `RETURNING`. Functions in `CHECK`, index expressions, `USING` and trigger `WHEN` may read tables but not change them (`0A000`).
   As in PostgreSQL, a `CHECK` is verified only when its row is written, not when another table it reads changes. Recursion is limited to about 30 levels (`54001`).
-- **Triggers** (0.9.0): `BEFORE` / `AFTER` and `FOR EACH ROW` / `FOR EACH STATEMENT` triggers are supported, including foreign-key cascades firing child row triggers and a recursion depth limit of 32 (`54001`). `INSTEAD OF`, `CONSTRAINT TRIGGER`, `TRUNCATE` triggers and `REFERENCING` transition tables are not supported yet (`0A000` at `CREATE` time).
+- **Triggers** (0.9.0): triggers can start other triggers at most 32 levels deep (`54001`). `ENABLE` / `DISABLE TRIGGER` is not supported. Foreign-key cascades run before all `AFTER` triggers of the statement; PostgreSQL orders them together by name.
+  The rows of transition tables and of deferred trigger calls are kept in memory.
 - **PL/pgSQL** (0.9.0): a whole record cannot be used as a value in an expression, so `RETURN (1, 2)` fails with `0A000`; assign the row to a record variable instead. `RAISE NOTICE`, `WARNING` and `INFO` evaluate their
   arguments, but the message does not reach the client. Errors do not say which line of the function they come from.
-  A cursor reads its whole result when it is opened, and it cannot leave the function (no `refcursor` arguments or results). `EXECUTE` does not accept `SET`, `SAVEPOINT`, `VACUUM` or `BACKUP`.
+  A cursor reads its whole result when it is opened, and it cannot leave the function (no `refcursor` arguments or results). `EXECUTE` does not accept `SET` (including `SET CONSTRAINTS`), `SAVEPOINT`, `VACUUM` or `BACKUP`.
   `COMMIT` and `ROLLBACK` work only in a `DO` block or procedure started outside a transaction, and not inside a block with `EXCEPTION` (`2D000`).
   A built-in function cannot be overloaded or replaced. Functions can call each other about 30 levels deep, then `54001`. As in PostgreSQL, dropping a table does not
   drop the functions that read it. A new variant that would change which function an existing view, default, constraint, index or trigger calls is rejected (`0A000`).
 - **Views:** no `TEMP` or `RECURSIVE` views, and the only `WITH (...)` option is `check_option`. `ALTER VIEW` supports
-  only `RENAME`. Writing works through simple views only (no `INSTEAD OF` triggers or rules), and view columns
+  only `RENAME`. Writing works through simple views or `INSTEAD OF` triggers (0.9.0); there are no rules, and view columns
   have no defaults of their own. A column that a view uses in `JOIN ... USING` cannot be renamed yet (`0A000`).
   A view cannot use `nextval`, parameters or `FOR UPDATE`. `information_schema.views.view_definition` is the
   stored query text (with `*` expanded and columns qualified), not PostgreSQL's reformatted text. Views can be

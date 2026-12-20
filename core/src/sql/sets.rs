@@ -74,6 +74,8 @@ impl std::fmt::Debug for Cte {
 pub struct Ctes<'a> {
     defs: RefCell<Vec<(String, Def)>>,
     parent: Option<&'a Ctes<'a>>,
+    /// To tabele przejściowe wyzwalacza, nie nazwy z WITH.
+    transitions: bool,
 }
 
 #[derive(Clone)]
@@ -86,6 +88,22 @@ enum Def {
 }
 
 impl Ctes<'_> {
+    /// Tabele przejściowe wyzwalacza na tabeli `t`: zachowują się jak nazwy z listy WITH, która otacza każde zapytanie funkcji.
+    pub fn transitions<'n>(t: &Table, list: impl Iterator<Item = (&'n str, Arc<Vec<Vec<Value>>>)>) -> Ctes<'static> {
+        let scope = Ctes { transitions: true, ..Ctes::default() };
+        for (name, rows) in list {
+            let columns = t.columns.iter().map(|c| Column { not_null: false, default: None, identity: None, sequence: None, ..c.clone() }).collect();
+            let table = Arc::new(Table::new(0, 0, name.into(), columns, vec![], String::new(), vec![], vec![]));
+            scope.set(name, Def::Ready { table, kind: NodeKind::Rows(rows), height: 0 });
+        }
+        scope
+    }
+
+    /// Czy to nazwa tabeli przejściowej (nie wolno jej zmieniać)?
+    pub fn is_transition(&self, name: &str) -> bool {
+        self.transitions && self.defs.borrow().iter().any(|d| d.0 == name) || self.parent.is_some_and(|p| p.is_transition(name))
+    }
+
     fn set(&self, name: &str, def: Def) {
         let mut defs = self.defs.borrow_mut();
         match defs.iter_mut().find(|d| d.0 == name) {

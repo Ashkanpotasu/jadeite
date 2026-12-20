@@ -1184,3 +1184,24 @@ Format bez zmian: w pliku nadal jest sam tekst wyrażenia, a zależności wynika
   kończył się „uszkodzeniem indeksu” (teraz 27000, jak w PostgreSQL). Szybka droga prostego UPDATE/DELETE (`shared_change`) nie obsługuje funkcji, które zapisują; idą zwykłą.
 - **Wydajność**: sprawdzenie „czy wiersz się nie zmienił” kosztowało 12–13% w `ON CONFLICT DO UPDATE` i `MERGE`, więc działa tylko, gdy w bazie jest funkcja, która zapisuje. Po tym różnic ponad szum nie ma.
 - Zauważone przy pomiarze, bez zmian: `MERGE` z jednym wierszem źródła czyta całą tabelę celu zamiast szukać po kluczu.
+
+## 21h3: `INSTEAD OF`, `CONSTRAINT TRIGGER`, `TRUNCATE` i `REFERENCING` (20 grudnia 2026)
+
+Kod: `sql/{ast,parser,catalog,trigger,foreign,exec,view,plan,sets,plpgsql,routine,ddl,system,mod}.rs`, `lib.rs`; testy `core/tests/trigger_kinds.rs`, przypadki w `interrupt.rs`, `DriverTest.insteadOfAndDeferredTriggers`.
+Format 24 bez nowego numeru (niewydany): opis wyzwalacza ma nowe flagi, a opis widoku (wersja 2) listę wyzwalaczy (`format24.jdt` utworzony od nowa).
+
+- **`INSTEAD OF`**: widok z takim wyzwalaczem jest dla INSERT, UPDATE, DELETE i MERGE „udawaną tabelą”: wiersze daje jego zapytanie, a zapis robi wyzwalacz. Reszta instrukcji (WHERE, FROM, RETURNING) działa tą samą drogą co zwykle.
+  Prosty widok nad takim widokiem też przyjmuje zapis. `UPDATE ... FROM` uruchamia wyzwalacz dla każdej pasującej pary, jak PostgreSQL. MERGE wymaga wyzwalaczy na wszystkie swoje akcje albo na żadną.
+- **`CONSTRAINT TRIGGER`**: odłożone wywołania czekają w tej samej kolejce co klucze `DEFERRABLE`, więc savepointy, `SET CONSTRAINTS` i 55006 przy zmianie tabeli działają od razu. Wyzwalacz uruchomiony przy `COMMIT` może odłożyć następne.
+- **`REFERENCING`**: tabele przejściowe są widoczne jak nazwy z `WITH` wokół każdego zapytania funkcji, także w `EXECUTE`. Zasłaniają prawdziwe tabele o tej samej nazwie i nie można ich zmieniać (42809).
+- **`TRUNCATE`**: najpierw `BEFORE` wszystkich tabel z listy (także z `CASCADE`), potem czyszczenie, potem `AFTER`.
+
+Poprawki zachowania z 21f i wcześniejszych kroków:
+
+- Kaskada klucza obcego uruchamia też wyzwalacze `STATEMENT` tabeli wskazującej (wcześniej tylko wierszowe).
+- Po `ON CONFLICT DO UPDATE` i `MERGE` wyzwalacze `AFTER ... STATEMENT` idą w kolejności PostgreSQL: DELETE, UPDATE, INSERT. W `WITH` z kilkoma zmianami tej samej tabeli uruchamiają się raz.
+- `OLD` w INSERT, `NEW` w DELETE i oba w wyzwalaczu `STATEMENT` czytają się jako NULL (PostgreSQL od 11), zamiast błędu 55000.
+- W autocommit odłożony klucz obcy naruszony wewnątrz funkcji czeka do końca całej instrukcji, a nie do końca instrukcji w funkcji.
+- `DROP VIEW` widoku, którego używa trwająca instrukcja → 55006.
+
+Nieporównane z prawdziwym PostgreSQL (sonda w 21i) i bez pomiaru wydajności (też 21i).

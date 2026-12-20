@@ -214,6 +214,33 @@ fn side(e: &Bound, left: usize) -> Side {
     }
 }
 
+impl SelectPlan {
+    /// Wszystkie kolumny jednego źródła, wiersze spełniające `filter` (cel zmiany danych przez widok z `INSTEAD OF`).
+    pub fn scan(kind: NodeKind, width: usize, filter: Option<Bound>) -> SelectPlan {
+        let mut node = Node { width, filter: None, kind };
+        for part in filter.into_iter().flat_map(split) {
+            node.add_filter(part);
+        }
+        node.find_keys();
+        SelectPlan {
+            from: Some(node),
+            filter: None,
+            group: None,
+            windows: Vec::new(),
+            expand: None,
+            items: (0..width).map(Bound::Column).collect(),
+            item_derivations: Vec::new(),
+            distinct: false,
+            distinct_collations: Vec::new(),
+            order: Vec::new(),
+            limit: None,
+            offset: None,
+            untyped: Vec::new(),
+            locking: None,
+        }
+    }
+}
+
 impl Node {
     /// Dokłada warunek z WHERE – tak nisko, jak wolno. Strona JOIN-a uzupełniana NULL-ami musi
     /// zostać nietknięta, bo warunek sprawdza się dopiero po uzupełnieniu.
@@ -488,7 +515,7 @@ impl<'a> Context<'a> {
 
     /// Widok w FROM: jego zapytanie jak podzapytanie (bez dostępu do WITH i kolumn zapytania, które go czyta),
     /// z kolumnami o nazwach i typach z chwili utworzenia.
-    fn view(&self, v: &View, visible: &str, pos: usize) -> Result<(Arc<Table>, NodeKind)> {
+    pub(super) fn view(&self, v: &View, visible: &str, pos: usize) -> Result<(Arc<Table>, NodeKind)> {
         if self.level >= super::view::MAX_DEPTH {
             return Err(sql_err_at("54001", "views are nested too deeply", pos));
         }

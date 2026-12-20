@@ -791,6 +791,10 @@ impl<'a> InUse<'a> {
         InUse { what: Reading::Table(name), outer }
     }
 
+    pub fn tables(names: Arc<[String]>, outer: Option<&'a InUse<'a>>) -> InUse<'a> {
+        InUse { what: Reading::Tables(names), outer }
+    }
+
     /// Czy któraś z tych instrukcji używa tabeli: wprost, przez widok albo przez kaskadę klucza obcego?
     pub fn contains(&self, w: &mut WriteView, table: &str) -> Result<bool> {
         // tabele, od których kaskada dochodzi do `table`
@@ -1473,6 +1477,7 @@ enum Dependent {
     Check { table: String, name: String },
     Index { table: String, name: String },
     Trigger { table: String, name: String },
+    ViewTrigger { view: String, name: String },
 }
 
 impl std::fmt::Display for Dependent {
@@ -1484,6 +1489,7 @@ impl std::fmt::Display for Dependent {
             Dependent::Check { table, name } => write!(f, "constraint {name} on table {table}"),
             Dependent::Index { name, .. } => write!(f, "index {name}"),
             Dependent::Trigger { table, name } => write!(f, "trigger {name} on table {table}"),
+            Dependent::ViewTrigger { view, name } => write!(f, "trigger {name} on view {view}"),
         }
     }
 }
@@ -1491,7 +1497,7 @@ impl std::fmt::Display for Dependent {
 impl Dependent {
     fn table(&self) -> Option<&str> {
         match self {
-            Dependent::View { .. } => None,
+            Dependent::View { .. } | Dependent::ViewTrigger { .. } => None,
             Dependent::Default { table, .. } | Dependent::Check { table, .. } | Dependent::Index { table, .. } | Dependent::Trigger { table, .. } => Some(table),
         }
     }
@@ -1510,6 +1516,21 @@ fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Vec<Dependent
     for v in catalog::load_all_views(&mut *w)? {
         if view::plan_recorded(w, env, &v.query)?.2.functions().contains(&signature) {
             out.push(Dependent::View { name: v.name, materialized: v.materialized });
+            continue; // wyzwalacze znikną razem z widokiem
+        }
+        if v.triggers.is_empty() {
+            continue;
+        }
+        let shape = super::sets::derived_with(&v.name, &[], v.columns.clone(), &[], 0)?;
+        let session = Session::new(&mut *w, &env.shared.objects, true, true);
+        for tr in &v.triggers {
+            let in_when = match &tr.when {
+                Some((e, _)) => calls_function(&super::trigger::bind_when(&shape, tr.level, tr.events, e, env.now, &session)?, &signature),
+                None => false,
+            };
+            if in_when || (f.vars.list.is_empty() && tr.function == f.name()) {
+                out.push(Dependent::ViewTrigger { view: v.name.clone(), name: tr.name.clone() });
+            }
         }
     }
     for mut t in catalog::load_all_unbound(w)? {
@@ -1565,6 +1586,13 @@ fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade: bool) -> 
         {
             view::drop_views(w, env, &[Name { text: name.clone(), pos: 0 }], true, true, *materialized)?;
         }
+        if let Dependent::ViewTrigger { view, name } = d
+            && let Some(mut v) = catalog::load_view(&mut *w, view)?
+        {
+            env.check_unused(w, view, "ALTER VIEW")?;
+            v.triggers.retain(|tr| tr.name != *name);
+            catalog::save_view(w, &v)?;
+        }
     }
     if list.iter().all(|d| d.table().is_none()) {
         return Ok(());
@@ -1577,7 +1605,7 @@ fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade: bool) -> 
         env.check_unused(w, &t.name, "ALTER TABLE")?;
         for d in parts {
             match d {
-                Dependent::View { .. } => {}
+                Dependent::View { .. } | Dependent::ViewTrigger { .. } => {}
                 Dependent::Default { column, .. } => t.columns.iter_mut().filter(|c| c.name == *column).for_each(|c| c.default = None),
                 Dependent::Check { name, .. } => t.checks.retain(|c| c.name != *name),
                 Dependent::Trigger { name, .. } => t.triggers.retain(|tr| tr.name != *name),

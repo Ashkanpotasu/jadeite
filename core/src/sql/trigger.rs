@@ -1,28 +1,32 @@
-//! Wyzwalacze `BEFORE` i `AFTER`, `FOR EACH ROW` i `FOR EACH STATEMENT` (0.9.0, 21e–21f):
-//! tworzenie, usuwanie, zmiana nazwy, sprawdzanie warunku `WHEN` i wywołanie w kolejności alfabetycznej nazw wyzwalaczy.
+//! Wyzwalacze (0.9.0, 21e, 21f, 21h3): tworzenie, usuwanie, zmiana nazwy, sprawdzanie warunku `WHEN` i wywołanie w kolejności
+//! alfabetycznej nazw. `BEFORE` i `AFTER` na tabelach, `INSTEAD OF` na widokach (zamiast zapisu), `CONSTRAINT TRIGGER` odkładane do
+//! końca transakcji (razem z kluczami obcymi, [`super::foreign::Deferred`]) i tabele przejściowe `REFERENCING` ([`Transitions`]).
 
 use std::cell::OnceCell;
 use std::sync::Arc;
 
-use super::ast::{CreateTrigger, Expr, Name, TRIG_DELETE, TRIG_INSERT, TRIG_UPDATE, TriggerLevel, TriggerTiming};
-use super::catalog::{self, CatalogCollations, Table, Trigger};
+use super::ast::{CreateTrigger, Deferral, Expr, Name, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming};
+use super::catalog::{self, CatalogCollations, Table, Trigger, View};
 use super::exec::Env;
 use super::expr::{Binder, Bound, Lookup, ScopeTable, Session, eval_bool};
 use super::plpgsql::{Shape, TriggerMeta};
 use super::routine::{self, Function, Host, InUse};
+use super::sets::{Ctes, derived_with};
 use super::types::Value;
 use super::zone;
 use crate::btree::Source;
-use crate::error::{Result, sql_err, sql_err_at};
+use crate::cache::lock;
+use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::{PageRead, WriteView};
 use crate::rowlock;
 
 /// Zdarzenie, które uruchamia wyzwalacz.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Event {
     Insert,
     Update,
     Delete,
+    Truncate,
 }
 
 impl Event {
@@ -31,6 +35,7 @@ impl Event {
             Event::Insert => TRIG_INSERT,
             Event::Update => TRIG_UPDATE,
             Event::Delete => TRIG_DELETE,
+            Event::Truncate => TRIG_TRUNCATE,
         }
     }
 
@@ -39,14 +44,16 @@ impl Event {
             Event::Insert => "INSERT",
             Event::Update => "UPDATE",
             Event::Delete => "DELETE",
+            Event::Truncate => "TRUNCATE",
         }
     }
 }
 
-fn timing_name(timing: TriggerTiming) -> &'static str {
+pub fn timing_name(timing: TriggerTiming) -> &'static str {
     match timing {
         TriggerTiming::Before => "BEFORE",
         TriggerTiming::After => "AFTER",
+        TriggerTiming::InsteadOf => "INSTEAD OF",
     }
 }
 
@@ -62,16 +69,70 @@ pub fn has_statement(t: &Table, timing: TriggerTiming, event: Event, updated_col
     t.triggers.iter().any(|tr| matches_event(tr, timing, TriggerLevel::Statement, event, updated_cols))
 }
 
-/// Czy tabela ma pasujący wyzwalacz `AFTER ... FOR EACH ROW`?
+/// Czy po zapisie potrzebne są stare i nowe wiersze: dla wyzwalacza `AFTER ... FOR EACH ROW` albo tabel przejściowych?
 pub fn has_after_row(t: &Table, event: Event, updated_cols: &[usize]) -> bool {
-    t.triggers.iter().any(|tr| matches_event(tr, TriggerTiming::After, TriggerLevel::Row, event, updated_cols))
+    t.triggers.iter().any(|tr| has_transitions(tr, event) || matches_event(tr, TriggerTiming::After, TriggerLevel::Row, event, updated_cols))
+}
+
+fn has_transitions(tr: &Trigger, event: Event) -> bool {
+    tr.events & event.bit() != 0 && (tr.old_table.is_some() || tr.new_table.is_some())
+}
+
+type TableRows = Arc<Vec<Vec<Value>>>;
+
+/// Wiersze zmienione przez instrukcję: zawartość tabel przejściowych (`REFERENCING OLD TABLE AS ... NEW TABLE AS ...`).
+#[derive(Default)]
+pub struct Transitions(Vec<(String, Event, TableRows, TableRows)>);
+
+impl Transitions {
+    /// Zbiera wiersze tabel, których wyzwalacze o nie pytają.
+    pub fn collect<'r>(rows: impl Iterator<Item = &'r AfterRow>) -> Transitions {
+        let mut out = Transitions::default();
+        for row in rows {
+            if !row.table.triggers.iter().any(|tr| has_transitions(tr, row.event)) {
+                continue;
+            }
+            let i = out.0.iter().position(|(t, e, ..)| *t == row.table.name && *e == row.event).unwrap_or_else(|| {
+                out.0.push((row.table.name.clone(), row.event, Arc::default(), Arc::default()));
+                out.0.len() - 1
+            });
+            let (_, _, old, new) = &mut out.0[i];
+            for (list, value) in [(old, &row.old), (new, &row.new)] {
+                if let Some(v) = value {
+                    Arc::make_mut(list).push(v.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Nazwy widoczne w zapytaniach funkcji tego wyzwalacza; `None`, gdy ich nie ma.
+    fn scope(&self, t: &Table, tr: &Trigger, event: Event) -> Option<Ctes<'static>> {
+        if !has_transitions(tr, event) {
+            return None;
+        }
+        let found = self.0.iter().find(|(name, e, ..)| *name == t.name && *e == event);
+        let (old, new) = found.map(|(_, _, old, new)| (old.clone(), new.clone())).unwrap_or_default();
+        let named = [(&tr.old_table, old), (&tr.new_table, new)];
+        Some(Ctes::transitions(t, named.into_iter().filter_map(|(name, rows)| Some((name.as_deref()?, rows)))))
+    }
+}
+
+/// Odłożone wywołanie wyzwalacza `CONSTRAINT TRIGGER`. Warunek `WHEN` był sprawdzony od razu, jak w PostgreSQL.
+#[derive(Clone)]
+pub struct Pending {
+    pub table: String,
+    pub trigger: String,
+    event: Event,
+    old: Option<Vec<Value>>,
+    new: Option<Vec<Value>>,
 }
 
 /// Kolejkowane zdarzenie `AFTER ... FOR EACH ROW`.
 pub struct AfterRow {
     pub table: Arc<Table>,
     pub event: Event,
-    pub updated_cols: Vec<usize>,
+    pub updated_cols: Arc<[usize]>,
     pub old: Option<Vec<Value>>,
     pub new: Option<Vec<Value>>,
 }
@@ -181,41 +242,123 @@ fn resolve_function(w: &mut dyn PageRead, env: Env, name: &Name) -> Result<Arc<F
     Ok(f)
 }
 
-fn load_target_table(w: &mut WriteView, name: &Name) -> Result<Table> {
-    if let Some(t) = catalog::load(&mut *w, &name.text)? {
-        if t.materialized.is_some() {
-            return Err(sql_err_at("42809", format!("\"{}\" is a materialized view", name.text), name.pos));
+/// Tabela albo widok, który ma wyzwalacze.
+enum Owner {
+    Table(Box<Table>),
+    View(Box<View>),
+}
+
+impl Owner {
+    fn load(w: &mut WriteView, name: &Name) -> Result<Option<Owner>> {
+        if let Some(t) = catalog::load(&mut *w, &name.text)? {
+            if t.materialized.is_some() {
+                return Err(sql_err_at("42809", format!("relation \"{}\" cannot have triggers", name.text), name.pos)
+                    .with_detail("This operation is not supported for materialized views."));
+            }
+            return Ok(Some(Owner::Table(Box::new(t))));
         }
-        return Ok(t);
+        Ok(catalog::load_view(&mut *w, &name.text)?.map(|v| Owner::View(Box::new(v))))
     }
-    if catalog::load_view(&mut *w, &name.text)?.is_some() {
-        return Err(sql_err_at("42809", format!("\"{}\" is a view", name.text), name.pos));
+
+    fn existing(w: &mut WriteView, name: &Name) -> Result<Owner> {
+        Owner::load(w, name)?.ok_or_else(|| sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
     }
-    Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
+
+    fn name(&self) -> &str {
+        match self {
+            Owner::Table(t) => &t.name,
+            Owner::View(v) => &v.name,
+        }
+    }
+
+    fn triggers(&mut self) -> &mut Vec<Trigger> {
+        match self {
+            Owner::Table(t) => &mut t.triggers,
+            Owner::View(v) => &mut v.triggers,
+        }
+    }
+
+    /// Kolumny jako tabela (do nazw i warunku `WHEN`).
+    fn shape(&self) -> Result<Arc<Table>> {
+        match self {
+            Owner::Table(t) => Ok(Arc::new((**t).clone())),
+            Owner::View(v) => derived_with(&v.name, &[], v.columns.clone(), &[], 0),
+        }
+    }
+
+    fn save(mut self, w: &mut WriteView) -> Result<()> {
+        self.triggers().sort_by(|a, b| a.name.cmp(&b.name));
+        match self {
+            Owner::Table(t) => catalog::save_table(w, &t),
+            Owner::View(v) => catalog::save_view(w, &v),
+        }
+    }
+
+    /// Reguły PostgreSQL: co wolno na tabeli, a co na widoku.
+    fn allows(&self, c: &CreateTrigger) -> Result<()> {
+        let name = self.name();
+        let wrong = |what: &str, why: &str| Err(sql_err_at("42809", format!("\"{name}\" is a {what}"), c.table.pos).with_detail(why));
+        let no = |msg: &str| Err(sql_err("0A000", msg));
+        match self {
+            Owner::Table(_) if c.timing == TriggerTiming::InsteadOf => return wrong("table", "Tables cannot have INSTEAD OF triggers."),
+            Owner::View(_) if c.timing != TriggerTiming::InsteadOf && c.level == TriggerLevel::Row => {
+                return wrong("view", "Views cannot have row-level BEFORE or AFTER triggers.");
+            }
+            Owner::View(_) if c.events & TRIG_TRUNCATE != 0 => return wrong("view", "Views cannot have TRUNCATE triggers."),
+            Owner::View(_) if c.old_table.is_some() || c.new_table.is_some() => {
+                return wrong("view", "Triggers on views cannot have transition tables.");
+            }
+            _ => {}
+        }
+        if c.level == TriggerLevel::Row && c.events & TRIG_TRUNCATE != 0 {
+            return no("TRUNCATE FOR EACH ROW triggers are not supported");
+        }
+        if c.timing == TriggerTiming::InsteadOf {
+            if c.level != TriggerLevel::Row {
+                return no("INSTEAD OF triggers must be FOR EACH ROW");
+            }
+            if c.when.is_some() {
+                return no("INSTEAD OF triggers cannot have WHEN conditions");
+            }
+            if !c.columns.is_empty() {
+                return no("INSTEAD OF triggers cannot have column lists");
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<()> {
-    env.check_unused(w, &c.table.text, "CREATE TRIGGER")?;
+    // odłożone sprawdzenia nie przeszkadzają: nowy wyzwalacz ich nie dotyczy, a odkładanego nie da się podmienić
+    env.check_idle(w, &c.table.text, "CREATE TRIGGER")?;
     rowlock::table(&c.table.text)?;
-    let mut t = load_target_table(w, &c.table)?;
-    let existing = t.triggers.iter().position(|tr| tr.name == c.name.text);
-    if existing.is_some() && !c.or_replace {
-        return Err(sql_err_at(
-            "42710",
-            format!("trigger \"{}\" for relation \"{}\" already exists", c.name.text, t.name),
-            c.name.pos,
-        ));
+    let mut owner = Owner::existing(w, &c.table)?;
+    owner.allows(c)?;
+    let relation = owner.name().to_string();
+    let existing = owner.triggers().iter().position(|tr| tr.name == c.name.text);
+    if let Some(i) = existing {
+        let msg = if !c.or_replace {
+            format!("trigger \"{}\" for relation \"{relation}\" already exists", c.name.text)
+        } else if owner.triggers()[i].constraint {
+            format!("trigger \"{}\" for relation \"{relation}\" is a constraint trigger", c.name.text)
+        } else {
+            String::new()
+        };
+        if !msg.is_empty() {
+            return Err(sql_err_at("42710", msg, c.name.pos));
+        }
     }
+    let shape = owner.shape()?;
     let mut cols = Vec::with_capacity(c.columns.len());
     for col in &c.columns {
-        let idx = t.column(&col.text).ok_or_else(|| {
-            sql_err_at("42703", format!("column \"{}\" of relation \"{}\" does not exist", col.text, t.name), col.pos)
+        let idx = shape.column(&col.text).ok_or_else(|| {
+            sql_err_at("42703", format!("column \"{}\" of relation \"{relation}\" does not exist", col.text), col.pos)
         })?;
         cols.push(idx);
     }
     if let Some((expr, _)) = &c.when {
         let lookup = Session::new(w, &env.shared.objects, env.private, false);
-        bind_when(&t, c.level, c.events, expr, env.now, &lookup)?;
+        bind_when(&shape, c.level, c.events, expr, env.now, &lookup)?;
     }
     let f = resolve_function(w, env, &c.function)?;
     let tr = Trigger {
@@ -224,69 +367,55 @@ pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<
         level: c.level,
         events: c.events,
         columns: cols,
+        constraint: c.constraint,
+        defer: c.defer,
+        old_table: c.old_table.as_ref().map(|n| n.text.clone()),
+        new_table: c.new_table.as_ref().map(|n| n.text.clone()),
         when: c.when.clone(),
         function: f.name().to_string(),
         args: c.args.clone(),
     };
     match existing {
-        Some(i) => t.triggers[i] = tr,
-        None => t.triggers.push(tr),
+        Some(i) => owner.triggers()[i] = tr,
+        None => owner.triggers().push(tr),
     }
-    t.triggers.sort_by(|a, b| a.name.cmp(&b.name));
-    catalog::save_table(w, &t)
+    owner.save(w)
+}
+
+fn no_trigger(name: &Name, relation: &str) -> Error {
+    sql_err_at("42704", format!("trigger \"{}\" for table \"{relation}\" does not exist", name.text), name.pos)
 }
 
 pub fn drop_trigger(w: &mut WriteView, env: Env, name: &Name, table: &Name, if_exists: bool) -> Result<()> {
     env.check_unused(w, &table.text, "DROP TRIGGER")?;
     rowlock::table(&table.text)?;
-    let Some(mut t) = catalog::load(&mut *w, &table.text)? else {
-        if if_exists {
-            return Ok(());
-        }
-        if catalog::load_view(&mut *w, &table.text)?.is_some() {
-            return Err(sql_err_at("42704", format!("trigger \"{}\" for table \"{}\" does not exist", name.text, table.text), name.pos));
-        }
-        return Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", table.text), table.pos));
+    let found = if if_exists { Owner::load(w, table)? } else { Some(Owner::existing(w, table)?) };
+    let Some(mut owner) = found else { return Ok(()) };
+    let Some(i) = owner.triggers().iter().position(|tr| tr.name == name.text) else {
+        return if if_exists { Ok(()) } else { Err(no_trigger(name, owner.name())) };
     };
-    if t.materialized.is_some() {
-        return if if_exists {
-            Ok(())
-        } else {
-            Err(sql_err_at("42809", format!("\"{}\" is a materialized view", table.text), table.pos))
-        };
-    }
-    let Some(i) = t.triggers.iter().position(|tr| tr.name == name.text) else {
-        return if if_exists {
-            Ok(())
-        } else {
-            Err(sql_err_at("42704", format!("trigger \"{}\" for table \"{}\" does not exist", name.text, t.name), name.pos))
-        };
-    };
-    t.triggers.remove(i);
-    catalog::save_table(w, &t)
+    owner.triggers().remove(i);
+    owner.save(w)
 }
 
 pub fn alter_trigger_rename(w: &mut WriteView, env: Env, name: &Name, table: &Name, new_name: &Name) -> Result<()> {
     env.check_unused(w, &table.text, "ALTER TRIGGER")?;
     rowlock::table(&table.text)?;
-    let mut t = load_target_table(w, table)?;
-    let Some(i) = t.triggers.iter().position(|tr| tr.name == name.text) else {
-        return Err(sql_err_at("42704", format!("trigger \"{}\" for table \"{}\" does not exist", name.text, t.name), name.pos));
+    let mut owner = Owner::existing(w, table)?;
+    let Some(i) = owner.triggers().iter().position(|tr| tr.name == name.text) else {
+        return Err(no_trigger(name, owner.name()));
     };
-    if name.text != new_name.text && t.triggers.iter().any(|tr| tr.name == new_name.text) {
-        return Err(sql_err_at(
-            "42710",
-            format!("trigger \"{}\" for relation \"{}\" already exists", new_name.text, t.name),
-            new_name.pos,
-        ));
+    if name.text != new_name.text && owner.triggers().iter().any(|tr| tr.name == new_name.text) {
+        let msg = format!("trigger \"{}\" for relation \"{}\" already exists", new_name.text, owner.name());
+        return Err(sql_err_at("42710", msg, new_name.pos));
     }
-    t.triggers[i].name = new_name.text.clone();
-    t.triggers.sort_by(|a, b| a.name.cmp(&b.name));
-    catalog::save_table(w, &t)
+    owner.triggers()[i].name = new_name.text.clone();
+    owner.save(w)
 }
 
-/// Gotowe do wykonania wyzwalacze `BEFORE ... FOR EACH ROW` dla jednej instrukcji.
-pub struct BeforeRunner {
+/// Gotowe do wykonania wyzwalacze `BEFORE ... FOR EACH ROW` albo `INSTEAD OF` dla jednej instrukcji.
+pub struct RowRunner {
+    timing: TriggerTiming,
     event: Event,
     shape: Arc<Shape>,
     entries: Vec<Entry>,
@@ -299,13 +428,13 @@ struct Entry {
     when: Option<(Bound, bool, bool)>,
 }
 
-impl BeforeRunner {
+impl RowRunner {
     /// Zbiera i przygotowuje wyzwalacze pasujące do zdarzenia i zmienianych kolumn.
-    pub fn prepare(w: &mut WriteView, env: Env, t: &Table, event: Event, updated_cols: &[usize]) -> Result<Option<BeforeRunner>> {
+    pub fn prepare(w: &mut WriteView, env: Env, t: &Table, timing: TriggerTiming, event: Event, updated_cols: &[usize]) -> Result<Option<RowRunner>> {
         let matching: Vec<&Trigger> = t
             .triggers
             .iter()
-            .filter(|tr| matches_event(tr, TriggerTiming::Before, TriggerLevel::Row, event, updated_cols))
+            .filter(|tr| matches_event(tr, timing, TriggerLevel::Row, event, updated_cols))
             .collect();
         if matching.is_empty() {
             return Ok(None);
@@ -326,7 +455,7 @@ impl BeforeRunner {
             entries.push(Entry { name: tr.name.clone(), func, args: tr.args.clone(), when });
         }
         let shape = Arc::new(t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect());
-        Ok(Some(BeforeRunner { event, shape, entries }))
+        Ok(Some(RowRunner { timing, event, shape, entries }))
     }
 
     /// Uruchamia wyzwalacze po kolei. Zwraca `Ok(None)`, gdy któryś zwrócił `NULL` (pomiń wiersz).
@@ -351,12 +480,13 @@ impl BeforeRunner {
             }
             let meta = TriggerMeta {
                 name: &entry.name,
-                when: "BEFORE",
+                when: timing_name(self.timing),
                 level: "ROW",
                 op: self.event.op_name(),
                 table_id: t.id,
                 table_name: &t.name,
                 args: &entry.args,
+                tables: None,
             };
             let Some(ret) = host.call_trigger(w, env.settings, &entry.func, &self.shape, meta, old, new.as_deref())? else {
                 return Ok(None);
@@ -377,6 +507,7 @@ pub fn fire_statement(
     timing: TriggerTiming,
     event: Event,
     updated_cols: &[usize],
+    transitions: &Transitions,
 ) -> Result<()> {
     let matching: Vec<Trigger> = t
         .triggers
@@ -400,6 +531,7 @@ pub fn fire_statement(
             }
         }
         let func = resolve_function(w, env, &Name { text: tr.function.clone(), pos: 0 })?;
+        let scope = transitions.scope(t, tr, event);
         let meta = TriggerMeta {
             name: &tr.name,
             when: timing_name(timing),
@@ -408,30 +540,26 @@ pub fn fire_statement(
             table_id: t.id,
             table_name: &t.name,
             args: &tr.args,
+            tables: scope.as_ref(),
         };
         host.call_trigger(w, env.settings, &func, &shape, meta, None, None)?;
     }
     Ok(())
 }
 
-/// Uruchamia pasujące wyzwalacze `AFTER ... FOR EACH ROW` dla jednego zapisanego wiersza.
-pub fn fire_after_row(w: &mut WriteView, env: Env, item: &AfterRow) -> Result<()> {
-    let t = &item.table;
-    let matching: Vec<Trigger> = t
-        .triggers
-        .iter()
-        .filter(|tr| matches_event(tr, TriggerTiming::After, TriggerLevel::Row, item.event, &item.updated_cols))
-        .cloned()
-        .collect();
-    if matching.is_empty() {
+/// Wyzwalacze `BEFORE ... FOR EACH STATEMENT`; w WITH, które zmienia tę samą tabelę kilka razy, tylko przed pierwszą zmianą.
+pub fn fire_before_statement(w: &mut WriteView, env: Env, t: &Table, event: Event, updated_cols: &[usize]) -> Result<()> {
+    if !has_statement(t, TriggerTiming::Before, event, updated_cols) || !env.begins(t, event) {
         return Ok(());
     }
-    let now = *env.now.get_or_init(super::now);
-    let in_use = InUse::table(&t.name, env.in_use);
-    let host = Host { in_use: Some(&in_use), ..env.host(Some(now)) };
-    let shape = Arc::new(t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect());
+    fire_statement(w, env, t, TriggerTiming::Before, event, updated_cols, &Transitions::default())
+}
+
+/// Uruchamia pasujące wyzwalacze `AFTER ... FOR EACH ROW` dla jednego zapisanego wiersza; odkładane trafiają do `env.deferred`.
+pub fn fire_after_row(w: &mut WriteView, env: Env, item: &AfterRow, transitions: &Transitions) -> Result<()> {
+    let t = &item.table;
     let mut buf = Vec::new();
-    for tr in &matching {
+    for tr in t.triggers.iter().filter(|tr| matches_event(tr, TriggerTiming::After, TriggerLevel::Row, item.event, &item.updated_cols)) {
         if let Some((expr, _)) = &tr.when {
             let allow_old = tr.events & TRIG_INSERT == 0;
             let allow_new = tr.events & TRIG_DELETE == 0;
@@ -442,43 +570,90 @@ pub fn fire_after_row(w: &mut WriteView, env: Env, item: &AfterRow) -> Result<()
                 continue;
             }
         }
-        let func = resolve_function(w, env, &Name { text: tr.function.clone(), pos: 0 })?;
-        let meta = TriggerMeta {
-            name: &tr.name,
-            when: "AFTER",
-            level: "ROW",
-            op: item.event.op_name(),
-            table_id: t.id,
-            table_name: &t.name,
-            args: &tr.args,
-        };
-        host.call_trigger(w, env.settings, &func, &shape, meta, item.old.as_deref(), item.new.as_deref())?;
+        if tr.defer != Deferral::Never
+            && let Some(d) = env.deferred
+        {
+            let mut d = lock(d);
+            if d.postpones(&t.name, &tr.name, tr.defer) {
+                d.push_event(Pending { table: t.name.clone(), trigger: tr.name.clone(), event: item.event, old: item.old.clone(), new: item.new.clone() });
+                continue;
+            }
+        }
+        let scope = transitions.scope(t, tr, item.event);
+        call_after_row(w, env, t, tr, item.event, scope.as_ref(), item.old.as_deref(), item.new.as_deref())?;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn call_after_row(
+    w: &mut WriteView,
+    env: Env,
+    t: &Table,
+    tr: &Trigger,
+    event: Event,
+    tables: Option<&Ctes>,
+    old: Option<&[Value]>,
+    new: Option<&[Value]>,
+) -> Result<()> {
+    let now = *env.now.get_or_init(super::now);
+    let in_use = InUse::table(&t.name, env.in_use);
+    let host = Host { in_use: Some(&in_use), ..env.host(Some(now)) };
+    let shape = Arc::new(t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect());
+    let func = resolve_function(w, env, &Name { text: tr.function.clone(), pos: 0 })?;
+    let meta = TriggerMeta {
+        name: &tr.name,
+        when: "AFTER",
+        level: "ROW",
+        op: event.op_name(),
+        table_id: t.id,
+        table_name: &t.name,
+        args: &tr.args,
+        tables,
+    };
+    host.call_trigger(w, env.settings, &func, &shape, meta, old, new).map(drop)
+}
+
+/// Wyzwalacz, na który czekało wywołanie. Tabeli z czekającymi nie da się w międzyczasie zmienić ([`super::foreign::Deferred::check_unused`]),
+/// więc zapamiętane wiersze nadal do niej pasują.
+pub fn fire_pending(w: &mut WriteView, env: Env, p: &Pending) -> Result<()> {
+    let Some(t) = env.shared.objects.table(w, env.private, &p.table)? else { return Ok(()) };
+    let Some(tr) = t.triggers.iter().find(|tr| tr.name == p.trigger) else { return Ok(()) };
+    call_after_row(w, env, &t, tr, p.event, None, p.old.as_deref(), p.new.as_deref())
+}
+
+impl Pending {
+    pub fn deferral(&self, w: &mut WriteView, env: Env) -> Result<Deferral> {
+        let t = env.shared.objects.table(w, env.private, &self.table)?;
+        Ok(t.and_then(|t| t.triggers.iter().find(|tr| tr.name == self.trigger).map(|tr| tr.defer)).unwrap_or(Deferral::Never))
+    }
+}
+
 /// Sprawdza zapisane wyzwalacze w katalogu (dla `check_integrity`).
 pub fn check(p: &mut dyn PageRead, tables: &[Table]) -> Result<()> {
-    let now = OnceCell::new();
     for t in tables {
-        for tr in &t.triggers {
-            let funcs = catalog::load_functions(p, &tr.function)?;
-            let found = funcs.iter().find(|f| f.vars.list.is_empty() && f.is_trigger());
-            if found.is_none() {
-                return Err(crate::error::Error::Corruption(format!(
-                    "trigger \"{}\" on table \"{}\" references missing trigger function \"{}()\"",
-                    tr.name, t.name, tr.function
-                )));
-            }
-            if let Some((expr, _)) = &tr.when {
-                let lookup = CatalogCollations::new(p);
-                bind_when(t, tr.level, tr.events, expr, &now, &lookup).map_err(|_| {
-                    crate::error::Error::Corruption(format!(
-                        "trigger \"{}\" on table \"{}\" has an invalid WHEN condition",
-                        tr.name, t.name
-                    ))
-                })?;
-            }
+        check_list(p, t, &t.triggers, false)?;
+    }
+    for v in catalog::load_all_views(p)?.iter().filter(|v| !v.triggers.is_empty()) {
+        check_list(p, &*derived_with(&v.name, &[], v.columns.clone(), &[], 0)?, &v.triggers, true)?;
+    }
+    Ok(())
+}
+
+fn check_list(p: &mut dyn PageRead, t: &Table, triggers: &[Trigger], view: bool) -> Result<()> {
+    let now = OnceCell::new();
+    for tr in triggers {
+        let bad = |what: String| Error::Corruption(format!("trigger \"{}\" on table \"{}\" {what}", tr.name, t.name));
+        if view != (tr.timing == TriggerTiming::InsteadOf) && (!view || tr.level == TriggerLevel::Row) {
+            return Err(bad("has the wrong kind for its relation".into()));
+        }
+        let funcs = catalog::load_functions(p, &tr.function)?;
+        if !funcs.iter().any(|f| f.vars.list.is_empty() && f.is_trigger()) {
+            return Err(bad(format!("references missing trigger function \"{}()\"", tr.function)));
+        }
+        if let Some((expr, _)) = &tr.when {
+            let lookup = CatalogCollations::new(p);
+            bind_when(t, tr.level, tr.events, expr, &now, &lookup).map_err(|_| bad("has an invalid WHEN condition".into()))?;
         }
     }
     Ok(())

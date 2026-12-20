@@ -437,12 +437,19 @@ fn write_format24_fixture() {
         "CREATE TRIGGER item_price BEFORE INSERT OR UPDATE OF price ON item FOR EACH ROW WHEN (NEW.id > 0) EXECUTE FUNCTION stamp('7')",
         "CREATE FUNCTION seen() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO seen SELECT count(*) FROM item; RETURN NULL; END'",
         "CREATE TABLE seen (n BIGINT)",
+        "CREATE FUNCTION fresh() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO seen SELECT f.price - s.price FROM fresh f JOIN stale s USING (id); RETURN NULL; END'",
+        "CREATE FUNCTION priced_io() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO item VALUES (NEW.id, TG_ARGV[0]::numeric); RETURN NEW; END'",
         "CREATE TRIGGER item_seen AFTER INSERT ON item EXECUTE FUNCTION seen()",
         "CREATE FUNCTION cheap(price_limit numeric DEFAULT 50 + 25, VARIADIC skip integer[] DEFAULT '{}') RETURNS TABLE (item_id integer, tax numeric) LANGUAGE sql STABLE AS 'SELECT id, tax(price, 23) FROM item WHERE price <= price_limit AND id <> ALL (skip) ORDER BY id'",
         "CREATE FUNCTION all_items() RETURNS SETOF item LANGUAGE plpgsql AS 'BEGIN RETURN QUERY SELECT * FROM item ORDER BY id; END'",
         "CREATE TABLE label (id INT PRIMARY KEY, name TEXT DEFAULT level(500) CHECK (level(id) <> 'high'))",
         "CREATE UNIQUE INDEX label_level ON label (level(id), name) WHERE level(id) = 'low'",
         "INSERT INTO label (id) VALUES (1)",
+        "CREATE TRIGGER item_fresh AFTER UPDATE ON item REFERENCING OLD TABLE AS stale NEW TABLE AS fresh EXECUTE FUNCTION fresh()",
+        "CREATE TRIGGER item_cleared BEFORE TRUNCATE ON item EXECUTE FUNCTION seen()",
+        "CREATE CONSTRAINT TRIGGER item_late AFTER DELETE ON item DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (OLD.id > 0) EXECUTE FUNCTION seen()",
+        "CREATE VIEW priced AS SELECT id, price, level(price) AS level FROM item",
+        "CREATE TRIGGER priced_io INSTEAD OF INSERT ON priced FOR EACH ROW EXECUTE FUNCTION priced_io('5')",
         "CREATE PROCEDURE bounds(INOUT low numeric, OUT high numeric) LANGUAGE sql AS 'SELECT min(price) + low, max(price) FROM item'",
     ] {
         db.execute(sql, &[]).unwrap();
@@ -469,6 +476,16 @@ fn format24_file_opens() {
     db.execute("CALL add_item(3, NULL)", &[]).unwrap();
     assert_eq!(rows(&db, "SELECT price, (SELECT n FROM seen) FROM item WHERE id = 3"), ["7|3"]);
     assert_eq!(code(&db, "DROP FUNCTION stamp()"), "2BP01");
+    db.execute("DELETE FROM seen", &[]).unwrap();
+    db.execute("INSERT INTO priced (id) VALUES (4)", &[]).unwrap();
+    db.execute("UPDATE item SET price = price + 10 WHERE id = 4", &[]).unwrap();
+    let mut tx = db.begin().unwrap();
+    tx.execute("DELETE FROM item WHERE id IN (3, 4)", &[]).unwrap();
+    tx.execute("INSERT INTO seen VALUES (-1)", &[]).unwrap();
+    tx.commit().unwrap();
+    db.execute("TRUNCATE item", &[]).unwrap();
+    // INSERT przez widok, różnica z tabel przejściowych, dwa odłożone DELETE po -1, stan przed TRUNCATE
+    assert_eq!(rows(&db, "SELECT string_agg(n::text, ',') FROM seen"), ["4,10,-1,2,2,2"]);
     assert_eq!(code(&db, "DROP FUNCTION level"), "2BP01");
     assert_eq!(rows(&db, "SELECT id FROM label WHERE level(id) = 'low' AND name = 'high'"), ["1"]);
     assert_eq!(code(&db, "INSERT INTO label (id) VALUES (2)"), "23505");

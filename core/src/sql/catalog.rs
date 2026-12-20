@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::routine::{self, Function, Header, Param};
-use super::ast::{ArgMode, Language, ReturnType, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
+use super::ast::{ArgMode, Language, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
 use super::exec::ColumnInfo;
 use super::codec::{Reader, key_is_lossless, put_varint};
@@ -88,7 +88,8 @@ const ROW_OF: u8 = 64;
 const ARG_MODES: [ArgMode; 5] = [ArgMode::In, ArgMode::Out, ArgMode::InOut, ArgMode::Variadic, ArgMode::Table];
 /// Bit przy trybie parametru: za typem stoi tekst wartości domyślnej.
 const ARG_DEFAULT: u8 = 0x80;
-const VIEW_VERSION: u8 = 1;
+/// Wersja 2 (format 24) ma na końcu wyzwalacze.
+const VIEW_VERSION: u8 = 2;
 /// Flagi widoku: `WITH LOCAL CHECK OPTION` albo `WITH CASCADED CHECK OPTION`.
 const CHECK_LOCAL: u8 = 1;
 const CHECK_CASCADED: u8 = 2;
@@ -500,6 +501,12 @@ pub struct Trigger {
     pub events: u8,
     /// Kolumny z `UPDATE OF`; puste = dowolna kolumna.
     pub columns: Vec<usize>,
+    /// `CONSTRAINT TRIGGER`; tylko on może mieć `defer`.
+    pub constraint: bool,
+    pub defer: Deferral,
+    /// Nazwy tabel przejściowych (`REFERENCING`).
+    pub old_table: Option<String>,
+    pub new_table: Option<String>,
     pub when: Option<(Expr, String)>,
     pub function: String,
     pub args: Vec<String>,
@@ -839,30 +846,96 @@ fn encode_table(t: &Table) -> Vec<u8> {
         put_varint(&mut out, i as u64);
         out.push(u8::from(defer == Deferral::Deferred));
     }
-    put_varint(&mut out, t.triggers.len() as u64);
-    for tr in &t.triggers {
-        put_str(&mut out, &tr.name);
+    put_triggers(&mut out, &t.triggers);
+    out
+}
+
+/// Wyzwalacze tabeli albo widoku: `[liczba]` i na każdy `[nazwa][0 BEFORE, 1 AFTER, 2 INSTEAD OF][0 ROW, 1 STATEMENT][zdarzenia][kolumny UPDATE OF]
+/// [flagi: 1 = WHEN, 2 = CONSTRAINT, 4 = DEFERRABLE, 8 = INITIALLY DEFERRED, 16 = OLD TABLE, 32 = NEW TABLE]`, potem tekst WHEN i nazwy tabel
+/// przejściowych (gdy są), funkcja i argumenty.
+fn put_triggers(out: &mut Vec<u8>, triggers: &[Trigger]) {
+    put_varint(out, triggers.len() as u64);
+    for tr in triggers {
+        put_str(out, &tr.name);
         out.push(match tr.timing {
             TriggerTiming::Before => 0,
             TriggerTiming::After => 1,
+            TriggerTiming::InsteadOf => 2,
         });
         out.push(match tr.level {
             TriggerLevel::Row => 0,
             TriggerLevel::Statement => 1,
         });
         out.push(tr.events);
-        put_list(&mut out, &tr.columns);
-        out.push(u8::from(tr.when.is_some()));
-        if let Some((_, text)) = &tr.when {
-            put_str(&mut out, text);
-        }
-        put_str(&mut out, &tr.function);
-        put_varint(&mut out, tr.args.len() as u64);
-        for a in &tr.args {
-            put_str(&mut out, a);
-        }
+        put_list(out, &tr.columns);
+        out.push(
+            u8::from(tr.when.is_some())
+                | u8::from(tr.constraint) << 1
+                | u8::from(tr.defer != Deferral::Never) << 2
+                | u8::from(tr.defer == Deferral::Deferred) << 3
+                | u8::from(tr.old_table.is_some()) << 4
+                | u8::from(tr.new_table.is_some()) << 5,
+        );
+        let texts = tr.when.as_ref().map(|w| &w.1).into_iter().chain(&tr.old_table).chain(&tr.new_table).chain([&tr.function]);
+        texts.for_each(|s| put_str(out, s));
+        put_varint(out, tr.args.len() as u64);
+        tr.args.iter().for_each(|a| put_str(out, a));
     }
-    out
+}
+
+/// Odwrotność [`put_triggers`]; `width` = liczba kolumn tabeli albo widoku.
+fn read_triggers(r: &mut Reader, width: usize, corrupt: &dyn Fn() -> Error) -> Result<Vec<Trigger>> {
+    let mut triggers: Vec<Trigger> = Vec::new();
+    for _ in 0..r.len()? {
+        let name = r.string()?;
+        let timing = match r.u8()? {
+            0 => TriggerTiming::Before,
+            1 => TriggerTiming::After,
+            2 => TriggerTiming::InsteadOf,
+            _ => return Err(corrupt()),
+        };
+        let level = match r.u8()? {
+            0 => TriggerLevel::Row,
+            1 => TriggerLevel::Statement,
+            _ => return Err(corrupt()),
+        };
+        let events = r.u8()?;
+        if events == 0 || events & !(TRIG_INSERT | TRIG_UPDATE | TRIG_DELETE | TRIG_TRUNCATE) != 0 {
+            return Err(corrupt());
+        }
+        let columns = (0..r.len()?).map(|_| r.len()).collect::<Result<Vec<usize>>>()?;
+        let repeated = |(i, c): (usize, &usize)| columns[..i].contains(c);
+        if columns.iter().any(|&c| c >= width) || columns.iter().enumerate().any(repeated) || !columns.is_empty() && events & TRIG_UPDATE == 0 {
+            return Err(corrupt());
+        }
+        let flags = r.u8()?;
+        let has = |bit: u8| flags & bit != 0;
+        if flags & !63 != 0 || has(4) && !has(2) || has(8) && !has(4) {
+            return Err(corrupt());
+        }
+        let when = match has(1) {
+            true => {
+                let text = r.string()?;
+                Some((parse_expr(&text).map_err(|_| corrupt())?, text))
+            }
+            false => None,
+        };
+        let old_table = has(16).then(|| r.string()).transpose()?;
+        let new_table = has(32).then(|| r.string()).transpose()?;
+        let defer = match (has(4), has(8)) {
+            (false, _) => Deferral::Never,
+            (_, false) => Deferral::Immediate,
+            _ => Deferral::Deferred,
+        };
+        let function = r.string()?;
+        let args = (0..r.len()?).map(|_| r.string()).collect::<Result<_>>()?;
+        if triggers.iter().any(|tr| tr.name == name) {
+            return Err(corrupt());
+        }
+        triggers.push(Trigger { name, timing, level, events, columns, constraint: has(2), defer, old_table, new_table, when, function, args });
+    }
+    triggers.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(triggers)
 }
 
 /// Typ zapisany przez [`put_type`]; `None` = uszkodzony.
@@ -1107,47 +1180,7 @@ fn decode_table_in(name: &str, data: &[u8], lookup: Option<&dyn Lookup>) -> Resu
             *slot.ok_or_else(corrupt)? = defer;
         }
     }
-    let mut triggers = Vec::new();
-    if version >= 8 {
-        for _ in 0..r.len()? {
-            let tname = r.string()?;
-            let timing = match r.u8()? {
-                0 => TriggerTiming::Before,
-                1 => TriggerTiming::After,
-                _ => return Err(corrupt()),
-            };
-            let level = match r.u8()? {
-                0 => TriggerLevel::Row,
-                1 => TriggerLevel::Statement,
-                _ => return Err(corrupt()),
-            };
-            let events = r.u8()?;
-            if events == 0 || events & !7 != 0 {
-                return Err(corrupt());
-            }
-            let cols = column_list(&mut r)?;
-            if !cols.is_empty() && events & TRIG_UPDATE == 0 {
-                return Err(corrupt());
-            }
-            let flags = r.u8()?;
-            if flags & !1 != 0 {
-                return Err(corrupt());
-            }
-            let when = if flags & 1 != 0 {
-                let text = r.string()?;
-                Some((parse_expr(&text).map_err(|_| corrupt())?, text))
-            } else {
-                None
-            };
-            let function = r.string()?;
-            let args: Vec<String> = (0..r.len()?).map(|_| r.string()).collect::<Result<_>>()?;
-            if triggers.iter().any(|tr: &Trigger| tr.name == tname) {
-                return Err(corrupt());
-            }
-            triggers.push(Trigger { name: tname, timing, level, events, columns: cols, when, function, args });
-        }
-        triggers.sort_by(|a, b| a.name.cmp(&b.name));
-    }
+    let triggers = if version >= 8 { read_triggers(&mut r, columns.len(), &corrupt)? } else { Vec::new() };
     r.finish()?;
     let mut t = Table::new(id, root, name.to_string(), columns, primary_key, pk_name, indexes, checks);
     t.foreign = foreign;
@@ -1541,6 +1574,8 @@ pub struct View {
     pub check: Option<CheckOption>,
     /// Widok zmaterializowany (dane w tabeli o tej samej nazwie).
     pub materialized: bool,
+    /// `INSTEAD OF` oraz `BEFORE`/`AFTER ... FOR EACH STATEMENT`, w kolejności nazw.
+    pub triggers: Vec<Trigger>,
 }
 
 impl View {
@@ -1556,7 +1591,11 @@ impl View {
         let parsed = super::parser::parse(&text).ok()?;
         let reusable = parsed.reusable;
         let super::ast::Statement::Select(query) = parsed.stmt else { return None };
-        Some(View { name, text, query: *query, columns, deps, reusable, check, materialized })
+        Some(View { name, text, query: *query, columns, deps, reusable, check, materialized, triggers: Vec::new() })
+    }
+
+    pub fn with_triggers(self, triggers: Vec<Trigger>) -> View {
+        View { triggers, ..self }
     }
 
     /// Czy widok używa kolumny `column` (`None` = czegokolwiek) z relacji `relation`?
@@ -1584,13 +1623,15 @@ fn encode_view(v: &View) -> Vec<u8> {
         put_varint(&mut out, d.columns.len() as u64);
         d.columns.iter().for_each(|c| put_str(&mut out, c));
     }
+    put_triggers(&mut out, &v.triggers);
     out
 }
 
 pub fn decode_view(name: &str, data: &[u8]) -> Result<View> {
     let corrupt = || Error::Corruption(format!("malformed catalog entry of view \"{name}\""));
     let mut r = Reader(data);
-    if r.u8()? != VIEW_VERSION {
+    let version = r.u8()?;
+    if !(1..=VIEW_VERSION).contains(&version) {
         return Err(corrupt());
     }
     let flags = r.u8()?;
@@ -1617,10 +1658,11 @@ pub fn decode_view(name: &str, data: &[u8]) -> Result<View> {
         let columns = (0..r.len()?).map(|_| r.string()).collect::<Result<_>>()?;
         deps.push(Dependency { relation, columns });
     }
-    if !r.0.is_empty() || columns.is_empty() {
+    let triggers = if version >= 2 { read_triggers(&mut r, columns.len(), &corrupt)? } else { Vec::new() };
+    if !r.0.is_empty() || columns.is_empty() || materialized && !triggers.is_empty() {
         return Err(corrupt());
     }
-    View::new(name.to_string(), text, columns, deps, check, materialized).ok_or_else(corrupt)
+    View::new(name.to_string(), text, columns, deps, check, materialized).map(|v| v.with_triggers(triggers)).ok_or_else(corrupt)
 }
 
 pub fn load_view<P: PageRead>(pager: P, name: &str) -> Result<Option<View>> {

@@ -261,13 +261,15 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                 ]].concat());
             }
         }
+        // wyzwalaczy TRUNCATE standard nie zna, więc PostgreSQL ich tu nie pokazuje
         "triggers" => {
-            for t in &tables {
-                let mut orders = [[0u32; 3]; 2];
-                for tr in &t.triggers {
-                    let (ti, timing) = match tr.timing {
-                        TriggerTiming::Before => (0, "BEFORE"),
-                        TriggerTiming::After => (1, "AFTER"),
+            for (relation, list) in tables.iter().map(|t| (&t.name, &t.triggers)).chain(views.iter().map(|v| (&v.name, &v.triggers))) {
+                let mut orders = [[0u32; 3]; 3];
+                for tr in list {
+                    let ti = match tr.timing {
+                        TriggerTiming::Before => 0,
+                        TriggerTiming::After => 1,
+                        TriggerTiming::InsteadOf => 2,
                     };
                     let level = match tr.level {
                         TriggerLevel::Row => "ROW",
@@ -276,6 +278,7 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                     let args: Vec<String> = tr.args.iter().map(|a| format!("'{}'", a.replace('\'', "''"))).collect();
                     let stmt = format!("EXECUTE FUNCTION {}.{}({})", SCHEMA, tr.function, args.join(", "));
                     let cond = tr.when.as_ref().map_or(Value::Null, |(_, s)| text(s));
+                    let transition = |n: &Option<String>| n.as_ref().map_or(Value::Null, text);
                     for (idx, (bit, event)) in [(TRIG_INSERT, "INSERT"), (TRIG_DELETE, "DELETE"), (TRIG_UPDATE, "UPDATE")].into_iter().enumerate() {
                         if tr.events & bit != 0 {
                             orders[ti][idx] += 1;
@@ -286,14 +289,14 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                                 text(event),
                                 text(CATALOG),
                                 text(SCHEMA),
-                                text(&t.name),
+                                text(relation),
                                 int(Some(orders[ti][idx])),
                                 cond.clone(),
                                 text(&stmt),
                                 text(level),
-                                text(timing),
-                                Value::Null,
-                                Value::Null,
+                                text(super::trigger::timing_name(tr.timing)),
+                                transition(&tr.old_table),
+                                transition(&tr.new_table),
                                 Value::Null,
                                 Value::Null,
                                 Value::Null,
@@ -307,15 +310,14 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
             for t in &tables {
                 for tr in &t.triggers {
                     for &c in &tr.columns {
-                        rows.push(vec![
-                            text(CATALOG),
-                            text(SCHEMA),
-                            text(&tr.name),
-                            text(CATALOG),
-                            text(SCHEMA),
-                            text(&t.name),
-                            text(&t.columns[c].name),
-                        ]);
+                        rows.push([&full(&tr.name)[..], &full(&t.name), &[text(&t.columns[c].name)]].concat());
+                    }
+                }
+            }
+            for v in &views {
+                for tr in &v.triggers {
+                    for &c in &tr.columns {
+                        rows.push([&full(&tr.name)[..], &full(&v.name), &[text(&v.columns[c].name)]].concat());
                     }
                 }
             }
@@ -342,14 +344,14 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         }
         "views" => {
             for (n, v) in views.iter().enumerate() {
-                let no = || yes(false);
                 let check = match v.check {
                     None => "NONE",
                     Some(CheckOption::Local) => "LOCAL",
                     Some(CheckOption::Cascaded) => "CASCADED",
                 };
                 let can = columns_of(n).is_some();
-                let rest = [text(&v.text), text(check), yes(can), yes(can), no(), no(), no()];
+                let instead = |event: u8| yes(v.triggers.iter().any(|tr| tr.timing == TriggerTiming::InsteadOf && tr.events & event != 0));
+                let rest = [text(&v.text), text(check), yes(can), yes(can), instead(TRIG_UPDATE), instead(TRIG_DELETE), instead(TRIG_INSERT)];
                 rows.push([&full(&v.name)[..], &rest].concat());
             }
         }

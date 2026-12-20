@@ -145,7 +145,7 @@ fn statement<P: PageRead>(p: &mut P, env: Env, stmt: &Statement) -> Result<Vec<C
         }
         Statement::Merge(m) => merge(p, env, m),
         Statement::With { list, body } => {
-            let scope = Ctes::new(None, list)?;
+            let scope = Ctes::new(env.ctes, list)?;
             let env = Env { ctes: Some(&scope), ..env };
             with_list(p, env, &scope, list)?;
             statement(p, env, body)
@@ -164,7 +164,7 @@ fn select<P: PageRead>(p: &mut P, env: Env, s: &Select) -> Result<Vec<ColumnInfo
         let (session, _points) = Session::new(p, &env.shared.objects, env.private, true).with_points();
         return Ok(plan::select(env.context(&session), s, &[])?.1);
     }
-    let scope = Ctes::new(None, s)?;
+    let scope = Ctes::new(env.ctes, s)?;
     let env = Env { ctes: Some(&scope), ..env };
     with_list(p, env, &scope, s)?;
     let (session, _points) = Session::new(p, &env.shared.objects, env.private, true).with_points();
@@ -247,7 +247,7 @@ fn merge<P: PageRead>(p: &mut P, env: Env, m: &Merge) -> Result<Vec<ColumnInfo>>
     let relation = env.relation(p, &m.table.name)?;
     let session = Session::new(p, &env.shared.objects, env.private, true);
     let plain = env.binder(&session);
-    let target = Target::new(relation, &plain, view::Op::Update)?;
+    let target = Target::for_merge(relation, &plain, m)?;
     let shape = target.shape();
     let width = shape.columns.len();
     let vis = visible(&m.table);

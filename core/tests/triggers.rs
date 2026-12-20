@@ -1,4 +1,4 @@
-//! Wyzwalacze `BEFORE ... FOR EACH ROW` (0.9.0, 21e).
+//! Wyzwalacze `BEFORE` i `AFTER` (0.9.0, 21e–21f). Pozostałe rodzaje: `trigger_kinds.rs`.
 
 use jadeite::{Db, Error, SqlError, Value};
 
@@ -238,10 +238,15 @@ fn tg_variables_and_return_semantics() {
     db.execute("CREATE TRIGGER trg_freeze BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION freeze_row()", &[]).unwrap();
     assert_eq!(rows(&db, "UPDATE t SET info = 'changed' WHERE id = 1 RETURNING id, info"), ["1|0:NULL"]);
 
-    // odwołanie do OLD w INSERT → 55000
+    // OLD w INSERT to NULL-e (PostgreSQL 11+), a zwrócony pomija wiersz
     db.execute("CREATE FUNCTION bad_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.id > 0 THEN RETURN NEW; END IF; RETURN NEW; END $$", &[]).unwrap();
     db.execute("CREATE TRIGGER trg_bad_old BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION bad_old()", &[]).unwrap();
-    assert_eq!(fail(&db, "INSERT INTO t VALUES (2, '')").code, "55000");
+    assert_eq!(exec(&db, "INSERT INTO t VALUES (2, '')"), 1);
+    exec(&db, "DELETE FROM t WHERE id = 2");
+    exec(&db, "CREATE OR REPLACE FUNCTION bad_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$");
+    assert_eq!(exec(&db, "INSERT INTO t VALUES (2, '')"), 0);
+    exec(&db, "CREATE OR REPLACE FUNCTION bad_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN OLD.info := 'o'; RETURN OLD; END $$");
+    assert_eq!(fail(&db, "INSERT INTO t VALUES (2, '')").code, "23502");
     db.execute("DROP TRIGGER trg_bad_old ON t", &[]).unwrap();
 
     // brak RETURN → 2F005
@@ -415,15 +420,7 @@ fn unsupported_syntax_fails_with_0a000() {
         "CREATE TABLE t (id INT PRIMARY KEY)",
         "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
     ]);
-    for sql in [
-        "CREATE TRIGGER a INSTEAD OF INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
-        "CREATE CONSTRAINT TRIGGER a AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
-        "CREATE TRIGGER a BEFORE TRUNCATE ON t FOR EACH STATEMENT EXECUTE FUNCTION f()",
-        "CREATE TRIGGER a BEFORE INSERT ON t REFERENCING NEW TABLE AS n FOR EACH ROW EXECUTE FUNCTION f()",
-        "ALTER TABLE t DISABLE TRIGGER ALL",
-    ] {
-        assert_eq!(fail(&db, sql).code, "0A000", "{sql}");
-    }
+    assert_eq!(fail(&db, "ALTER TABLE t DISABLE TRIGGER ALL").code, "0A000");
 }
 
 #[test]
@@ -552,13 +549,13 @@ fn statement_triggers() {
             "tr_bs:BEFORE:INSERT:STATEMENT",
             "tr_ws:BEFORE:INSERT:STATEMENT",
             "tr_bs:BEFORE:UPDATE:STATEMENT",
-            "tr_as:AFTER:INSERT:STATEMENT",
             "tr_as:AFTER:UPDATE:STATEMENT",
+            "tr_as:AFTER:INSERT:STATEMENT",
             "tr_bs:BEFORE:INSERT:STATEMENT",
             "tr_ws:BEFORE:INSERT:STATEMENT",
             "tr_bs:BEFORE:UPDATE:STATEMENT",
-            "tr_as:AFTER:INSERT:STATEMENT",
             "tr_as:AFTER:UPDATE:STATEMENT",
+            "tr_as:AFTER:INSERT:STATEMENT",
         ]
     );
 }
@@ -602,10 +599,10 @@ fn fk_cascades_and_triggers() {
     exec(&db, "INSERT INTO c_def VALUES (30, 1)");
     exec(&db, "INSERT INTO gc VALUES (100, 10)");
 
-    // ON UPDATE CASCADE fires child BEFORE ROW and AFTER ROW, NOT child STATEMENT
+    // ON UPDATE CASCADE: wyzwalacze wierszowe i STATEMENT tabeli wskazującej, jak w PostgreSQL
     exec(&db, "UPDATE p SET id = 11 WHERE id = 1");
     let upd_log = rows(&db, "SELECT msg FROM log ORDER BY seq");
-    assert_eq!(upd_log.len(), 4);
+    assert_eq!(upd_log.len(), 5);
     let br = upd_log.iter().position(|s| s == "c_del:BEFORE:UPDATE:ROW:1->11").unwrap();
     let ar = upd_log.iter().position(|s| s == "c_del:AFTER:UPDATE:ROW:1->11").unwrap();
     assert!(br < ar, "{upd_log:?}");
@@ -614,6 +611,7 @@ fn fk_cascades_and_triggers() {
         [
             "c_def:AFTER:UPDATE:ROW:1->11",
             "c_del:AFTER:UPDATE:ROW:1->11",
+            "c_del:AFTER:UPDATE:STATEMENT:N->N",
             "c_del:BEFORE:UPDATE:ROW:1->11",
             "c_null:AFTER:UPDATE:ROW:1->11",
         ]
@@ -630,6 +628,7 @@ fn fk_cascades_and_triggers() {
         [
             "c_def:AFTER:UPDATE:ROW:11->0",
             "c_del:AFTER:DELETE:ROW:11->N",
+            "c_del:AFTER:DELETE:STATEMENT:N->N",
             "c_del:BEFORE:DELETE:ROW:11->N",
             "c_null:AFTER:UPDATE:ROW:11->N",
             "gc:AFTER:DELETE:100",
