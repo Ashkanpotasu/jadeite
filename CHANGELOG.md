@@ -48,7 +48,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   and `CASCADE` removes those defaults, constraints, indexes and triggers. `CREATE OR REPLACE FUNCTION` rebuilds the indexes that use the function, so queries never read outdated index entries.
 - If a trigger or function changes a row that the running statement is about to update or delete, the statement fails with `27000`, as in PostgreSQL.
 - **Dollar-quoted strings:** `$$...$$` and `$tag$...$tag$`, also in Flyway scripts (a semicolon inside them does not end the statement).
-- **`SIMILAR TO ... ESCAPE`:** custom escape characters (including `ESCAPE ''`) in `SIMILAR TO` / `NOT SIMILAR TO`, matching PostgreSQL error codes (`22019` for invalid escape string length, `22025` for trailing escape character).
+- **`SIMILAR TO ... ESCAPE` and full `regexp_instr`:** custom escape characters (including `ESCAPE ''` and `for ''`) in `SIMILAR TO` / `NOT SIMILAR TO` and `substring(... for ...)`, matching PostgreSQL error codes (`22025` for invalid or trailing escape strings); unclosed `(?#...` regex comments run to end of pattern like PostgreSQL; and `regexp_instr` now supports all 7 PostgreSQL parameters (`endoption`, `flags`, `subexpr`).
 - **Faster cached writes:** single-row PK `UPDATE` reuses `BTree::get_with` leaf memoization and `ParamsOnly` without building `Cx` (1.04M/s vs SQLite 0.93M/s in `jdbc/benchmark`), simple `INSERT` caches plans via `ChangeKind::Insert` with zero-copy `direct_row` and buffer-reusing index encoding, and batches reuse `Prepared` handles and `Params` buffers.
 - Function calls can be qualified with the schema: `public.f(1)`.
 

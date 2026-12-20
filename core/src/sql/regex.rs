@@ -381,17 +381,12 @@ impl P {
                 Some('<') => return Err(err("invalid lookahead constraint")),
                 Some('>') => return Err(err("atomic groups are not supported")),
                 Some('#') => {
-                    // komentarz (?#...) – pomijany (PostgreSQL 19+)
-                    let mut closed = false;
+                    // komentarz (?#...) – w Spencer ARE / PostgreSQL niedomknięty biegnie do końca wzorca bez błędu
                     while let Some(c) = self.peek() {
                         self.i += 1;
                         if c == ')' {
-                            closed = true;
                             break;
                         }
-                    }
-                    if !closed {
-                        return Err(err("parentheses () not balanced"));
                     }
                     return Ok(Node::Empty);
                 }
@@ -1236,16 +1231,32 @@ pub fn count(source: &str, pattern: &str, start: i64, flags: &str) -> Result<i64
     Ok(re.find_all_from(source, start_param(start)?)?.len() as i64)
 }
 
-/// Pozycja (w znakach, 1-based) początku `occurrence`-tego dopasowania; 0 = brak.
-pub fn instr(source: &str, pattern: &str, start: i64, occurrence: i64, flags: &str) -> Result<i64> {
+/// Pozycja (w znakach, 1-based) początku (`endoption = 0`) lub końca za (`endoption = 1`)
+/// `occurrence`-tego dopasowania lub jego grupy `subexpr`; 0 = brak.
+pub fn instr(source: &str, pattern: &str, start: i64, occurrence: i64, endoption: i64, flags: &str, subexpr: i64) -> Result<i64> {
     if occurrence < 1 {
         return Err(sql_err("22023", format!("invalid value for parameter occurrence: {occurrence}")));
+    }
+    if endoption != 0 && endoption != 1 {
+        return Err(sql_err("22023", format!("invalid value for parameter endoption: {endoption}")));
+    }
+    if subexpr < 0 {
+        return Err(sql_err("22023", format!("invalid value for parameter subexpr: {subexpr}")));
     }
     let f = parse_flags_no_g(flags)?;
     let re = compile_with(pattern, f)?;
     let matches = re.find_all_from(source, start_param(start)?)?;
-    Ok(match matches.get(occurrence as usize - 1) {
-        Some(m) => source[..m.start].chars().count() as i64 + 1,
+    let Some(m) = matches.get(occurrence as usize - 1) else { return Ok(0) };
+    let span = if subexpr == 0 {
+        Some((m.start, m.end))
+    } else {
+        m.caps.get(subexpr as usize).copied().flatten()
+    };
+    Ok(match span {
+        Some((a, b)) => {
+            let byte_pos = if endoption == 0 { a } else { b };
+            source[..byte_pos].chars().count() as i64 + 1
+        }
         None => 0,
     })
 }

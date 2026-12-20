@@ -34,6 +34,8 @@ fn variants(function: &str) -> &'static [(&'static [&'static str], &'static [Omi
             (&["string", "pattern", "start"], &[]),
             (&["string", "pattern", "start", "N"], &[]),
             (&["string", "pattern", "start", "N", "endoption"], &[]),
+            (&["string", "pattern", "start", "N", "endoption", "flags"], &[]),
+            (&["string", "pattern", "start", "N", "endoption", "flags", "subexpr"], &[]),
         ],
         "regexp_substr" => &[
             (&["string", "pattern"], &[]),

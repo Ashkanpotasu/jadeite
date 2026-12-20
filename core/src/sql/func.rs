@@ -843,7 +843,7 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             fail.keep(reject_nondet_regex(&d))?;
             call(S::RegexpCount, out, INT)
         }
-        ("regexp_instr", 2..=5) => {
+        ("regexp_instr", 2..=7) => {
             let mut it = args.into_iter();
             let (s, sd) = text_with(it.next().unwrap())?;
             let (p, pd) = text_with(it.next().unwrap())?;
@@ -856,9 +856,15 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
                 out.push(of(fail, a, INT)?);
             }
             if let Some(a) = it.next() {
+                out.push(of(fail, a, INT)?);
+            }
+            if let Some(a) = it.next() {
                 let (fb, fd) = text_with(a)?;
                 d = fail.keep(d.combine(&fd))?;
                 out.push(fb);
+            }
+            if let Some(a) = it.next() {
+                out.push(of(fail, a, INT)?);
             }
             fail.keep(reject_nondet_regex(&d))?;
             call(S::RegexpInstr, out, INT)
@@ -1140,7 +1146,9 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
                 s(0), s(1),
                 v.get(2).map(|_| int(2)).unwrap_or(1),
                 v.get(3).map(|_| int(3)).unwrap_or(1),
-                v.get(4).map(|_| s(4)).unwrap_or(""),
+                v.get(4).map(|_| int(4)).unwrap_or(0),
+                v.get(5).map(|_| s(5)).unwrap_or(""),
+                v.get(6).map(|_| int(6)).unwrap_or(0),
             )? as i32,
         ),
         Scalar::RegexpLike => Value::Boolean(super::regex::like(s(0), s(1), v.get(2).map(|_| s(2)).unwrap_or(""))?),
@@ -1161,7 +1169,7 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
                     match (chars.next(), chars.next()) {
                         (None, None) => None,
                         (Some(c), None) => Some(c),
-                        _ => return Err(sql_err("22019", "invalid escape string")),
+                        _ => return Err(sql_err("22025", "invalid escape string")),
                     }
                 }
             };
@@ -1171,8 +1179,12 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         }
         Scalar::SubstringEscape => {
             let mut esc = s(2).chars();
-            let e = esc.next().filter(|_| esc.next().is_none()).ok_or_else(|| sql_err("22019", "invalid escape string"))?;
-            let are = super::regex::sql_regex(s(1), Some(e), true)?;
+            let e = match (esc.next(), esc.next()) {
+                (None, None) => None,
+                (Some(c), None) => Some(c),
+                _ => return Err(sql_err("22025", "invalid escape string")),
+            };
+            let are = super::regex::sql_regex(s(1), e, true)?;
             let re = super::regex::compile(&are, false)?;
             match re.find_from(s(0), 0)? {
                 Some(m) if re.ncap() > 0 => m.cap(s(0), 1).map(|t| Value::Text(t.to_string())).unwrap_or(Value::Null),
