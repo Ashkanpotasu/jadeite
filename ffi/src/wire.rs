@@ -470,12 +470,21 @@ impl<'a> In<'a> {
 
     /// Lista parametrów: `[n u32][wartości]`.
     pub fn params(&mut self) -> Result<Params, Error> {
+        let mut out = Params { values: Vec::new(), open: Vec::new() };
+        self.params_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Jak [`In::params`], ale wypełnia podany bufor (wsad bez alokacji listy na wiersz).
+    pub fn params_into(&mut self, params: &mut Params) -> Result<(), Error> {
         let n = self.u32()? as usize;
         // każda wartość to co najmniej 1 bajt – ochrona przed ogromną alokacją ze złej długości
         if n > self.buf.len() {
             return Err(protocol("too many values"));
         }
-        let mut params = Params { values: Vec::with_capacity(n), open: Vec::new() };
+        params.values.clear();
+        params.open.clear();
+        params.values.reserve(n);
         for i in 0..n {
             let open = match self.buf[..] {
                 [28, ..] => {
@@ -497,7 +506,7 @@ impl<'a> In<'a> {
         if !self.is_empty() {
             return Err(protocol("trailing bytes"));
         }
-        Ok(params)
+        Ok(())
     }
 }
 

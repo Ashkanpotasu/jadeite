@@ -420,12 +420,133 @@ fn ddl_dependencies_and_information_schema() {
 }
 
 #[test]
-fn unsupported_syntax_fails_with_0a000() {
+fn enable_and_disable_trigger() {
     let db = db(&[
-        "CREATE TABLE t (id INT PRIMARY KEY)",
-        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "CREATE TABLE log (seq INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, msg TEXT)",
+        "CREATE FUNCTION tg_bi() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := NEW.v + 10; RETURN NEW; END $$",
+        "CREATE FUNCTION tg_ai() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (msg) VALUES ('AI:' || NEW.id || ':' || NEW.v); RETURN NULL; END $$",
+        "CREATE FUNCTION tg_bs() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (msg) VALUES ('BS:' || TG_OP); RETURN NULL; END $$",
+        "CREATE FUNCTION tg_tr() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (msg) VALUES ('TR:' || TG_WHEN); RETURN NULL; END $$",
+        "CREATE FUNCTION tg_ct() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (msg) VALUES ('CT:' || NEW.id); RETURN NULL; END $$",
+        "CREATE TRIGGER t_bi BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tg_bi()",
+        "CREATE TRIGGER t_ai AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tg_ai()",
+        "CREATE TRIGGER t_bs BEFORE UPDATE OR DELETE ON t FOR EACH STATEMENT EXECUTE FUNCTION tg_bs()",
+        "CREATE TRIGGER t_tr BEFORE TRUNCATE ON t FOR EACH STATEMENT EXECUTE FUNCTION tg_tr()",
+        "CREATE CONSTRAINT TRIGGER t_ct AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION tg_ct()",
+        "CREATE VIEW tv AS SELECT id, v FROM t",
     ]);
-    assert_eq!(fail(&db, "ALTER TABLE t DISABLE TRIGGER ALL").code, "0A000");
+
+    // błędy składni / trybów nieobsługiwanych
+    assert_eq!(fail(&db, "ALTER TABLE t ENABLE REPLICA TRIGGER t_bi").code, "0A000");
+    assert_eq!(fail(&db, "ALTER TABLE t ENABLE ALWAYS TRIGGER ALL").code, "0A000");
+    assert_eq!(fail(&db, "ALTER TABLE t ENABLE REPLICA TRIGGER USER").code, "0A000");
+    assert_eq!(fail(&db, "ALTER TABLE t DISABLE TRIGGER missing").code, "42704");
+    assert_eq!(fail(&db, "ALTER TABLE t ENABLE TRIGGER missing").code, "42704");
+    assert_eq!(fail(&db, "ALTER TABLE tv DISABLE TRIGGER ALL").code, "42809");
+    assert_eq!(fail(&db, "ALTER TABLE missing DISABLE TRIGGER ALL").code, "42P01");
+    exec(&db, "ALTER TABLE IF EXISTS missing DISABLE TRIGGER ALL");
+
+    // wyłączenie pojedynczego wyzwalacza
+    exec(&db, "ALTER TABLE t DISABLE TRIGGER t_bi");
+    exec(&db, "INSERT INTO t VALUES (1, 5)");
+    assert_eq!(rows(&db, "SELECT id, v FROM t ORDER BY id"), ["1|5"]);
+    assert_eq!(rows(&db, "SELECT msg FROM log ORDER BY seq"), ["AI:1:5", "CT:1"]);
+    // wyłączony wyzwalacz nadal widnieje w information_schema.triggers (bez TRUNCATE, jak w PostgreSQL)
+    assert_eq!(rows(&db, "SELECT DISTINCT trigger_name FROM information_schema.triggers ORDER BY trigger_name"), ["t_ai", "t_bi", "t_bs", "t_ct"]);
+
+    // wiele akcji w jednym ALTER TABLE
+    exec(&db, "DELETE FROM log");
+    exec(&db, "ALTER TABLE t ENABLE TRIGGER t_bi, DISABLE TRIGGER t_ai");
+    exec(&db, "INSERT INTO t VALUES (2, 5)");
+    assert_eq!(rows(&db, "SELECT id, v FROM t ORDER BY id"), ["1|5", "2|15"]);
+    assert_eq!(rows(&db, "SELECT msg FROM log ORDER BY seq"), ["CT:2"]);
+
+    // DISABLE TRIGGER ALL wyłącza też CONSTRAINT TRIGGER, BEFORE STATEMENT i TRUNCATE
+    exec(&db, "DELETE FROM log");
+    exec(&db, "ALTER TABLE t DISABLE TRIGGER ALL");
+    // powtarzalne zmiany (pamięć planów SharedChange / SharedInsert) nie uruchamiają wyłączonych wyzwalaczy
+    exec(&db, "INSERT INTO t VALUES (3, 1)");
+    exec(&db, "UPDATE t SET v = 2 WHERE id = 3");
+    exec(&db, "DELETE FROM t WHERE id = 3");
+    exec(&db, "TRUNCATE t");
+    assert_eq!(rows(&db, "SELECT count(*) FROM t"), ["0"]);
+    assert_eq!(rows(&db, "SELECT msg FROM log ORDER BY seq"), Vec::<String>::new());
+
+    // ENABLE TRIGGER ALL przywraca wszystkie
+    exec(&db, "ALTER TABLE t ENABLE TRIGGER ALL");
+    exec(&db, "INSERT INTO t VALUES (4, 1)");
+    exec(&db, "UPDATE t SET v = 20 WHERE id = 4");
+    exec(&db, "DELETE FROM t WHERE id = 4");
+    assert_eq!(rows(&db, "SELECT msg FROM log ORDER BY seq"), ["AI:4:11", "CT:4", "BS:UPDATE", "BS:DELETE"]);
+
+    // DISABLE / ENABLE TRIGGER USER (obejmuje też CONSTRAINT TRIGGER, jak w PostgreSQL)
+    exec(&db, "DELETE FROM log");
+    exec(&db, "ALTER TABLE t DISABLE TRIGGER USER");
+    exec(&db, "INSERT INTO t VALUES (5, 1)");
+    assert_eq!(rows(&db, "SELECT id, v FROM t WHERE id = 5"), ["5|1"]);
+    assert_eq!(rows(&db, "SELECT msg FROM log ORDER BY seq"), Vec::<String>::new());
+    exec(&db, "ALTER TABLE t ENABLE TRIGGER USER");
+    exec(&db, "INSERT INTO t VALUES (6, 1)");
+    assert_eq!(rows(&db, "SELECT id, v FROM t WHERE id = 6"), ["6|11"]);
+    assert_eq!(rows(&db, "SELECT msg FROM log ORDER BY seq"), ["AI:6:11", "CT:6"]);
+
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn disabled_trigger_persists_across_reopen() {
+    let path = std::env::temp_dir().join(format!("jadeite-triggers-disabled-{}.jdt", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    {
+        let db = Db::open(&path).unwrap();
+        exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+        exec(&db, "CREATE FUNCTION dbl() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := NEW.v * 2; RETURN NEW; END $$");
+        exec(&db, "CREATE TRIGGER tr_dbl BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION dbl()");
+        exec(&db, "ALTER TABLE t DISABLE TRIGGER tr_dbl");
+        exec(&db, "INSERT INTO t VALUES (1, 5)");
+        db.check_integrity().unwrap();
+        db.close().unwrap();
+    }
+    {
+        let db = Db::open(&path).unwrap();
+        exec(&db, "INSERT INTO t VALUES (2, 7)");
+        assert_eq!(rows(&db, "SELECT id, v FROM t ORDER BY id"), ["1|5", "2|7"]);
+        exec(&db, "ALTER TABLE t ENABLE TRIGGER tr_dbl");
+        exec(&db, "INSERT INTO t VALUES (3, 7)");
+        assert_eq!(rows(&db, "SELECT id, v FROM t ORDER BY id"), ["1|5", "2|7", "3|14"]);
+        db.check_integrity().unwrap();
+        db.close().unwrap();
+    }
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+}
+
+#[test]
+fn cached_change_invalidation_on_trigger_toggle() {
+    let db = db(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "CREATE FUNCTION inc() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := NEW.v + 100; RETURN NEW; END $$",
+        "CREATE TRIGGER tr_inc BEFORE INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION inc()",
+        "ALTER TABLE t DISABLE TRIGGER tr_inc",
+    ]);
+    // najpierw kilka razy z wyłączonym wyzwalaczem (trafia do pamięci planów)
+    for i in 1..=3 {
+        db.execute("INSERT INTO t VALUES ($1, $2)", &[i.into(), i.into()]).unwrap();
+        db.execute("UPDATE t SET v = $1 WHERE id = $2", &[(i * 2).into(), i.into()]).unwrap();
+    }
+    assert_eq!(rows(&db, "SELECT id, v FROM t ORDER BY id"), ["1|2", "2|4", "3|6"]);
+    // włączenie wyzwalacza unieważnia plan
+    exec(&db, "ALTER TABLE t ENABLE TRIGGER tr_inc");
+    db.execute("INSERT INTO t VALUES ($1, $2)", &[4.into(), 4.into()]).unwrap();
+    db.execute("UPDATE t SET v = $1 WHERE id = $2", &[10.into(), 1.into()]).unwrap();
+    assert_eq!(rows(&db, "SELECT id, v FROM t ORDER BY id"), ["1|110", "2|4", "3|6", "4|104"]);
+    // ponowne wyłączenie też unieważnia
+    exec(&db, "ALTER TABLE t DISABLE TRIGGER tr_inc");
+    db.execute("INSERT INTO t VALUES ($1, $2)", &[5.into(), 5.into()]).unwrap();
+    db.execute("UPDATE t SET v = $1 WHERE id = $2", &[20.into(), 2.into()]).unwrap();
+    assert_eq!(rows(&db, "SELECT id, v FROM t ORDER BY id"), ["1|110", "2|20", "3|6", "4|104", "5|5"]);
 }
 
 #[test]

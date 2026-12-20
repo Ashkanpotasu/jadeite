@@ -4,8 +4,8 @@
 //! wg kolejności preferencji (zachłanne najpierw). Obsługiwane: alternatywa, grupy (także `(?:...)`),
 //! kwantyfikatory zachłanne i leniwe (`*?`, `{n,m}?`), klasy znaków z zakresami i klasami POSIX
 //! (`[:alpha:]`), kotwice `^`/`$`, granice słów `\m`/`\M`/`\y`/`\Y`, `\A`/`\Z`, eskapy `\d`/`\s`/`\w`
-//! i ich negacje, backreferencje `\1`–`\9`, lookahead `(?=...)`/`(?!...)` (lookbehind – PostgreSQL
-//! też nie ma), opcje wstawione `(?i)`, `(?n)`, `(?q)`, `(?x)`, `(?w)`, prefiks `***:` (literał).
+//! i ich negacje, backreferencje `\1`–`\9`, lookahead `(?=...)`/`(?!...)`, lookbehind `(?<=...)`/`(?<!...)`,
+//! komentarze `(?#...)`, opcje wstawione `(?i)`, `(?n)`, `(?q)`, `(?x)`, `(?w)`, prefiksy `***:` (ARE) i `***=` (literał).
 //!
 //! Uwaga wydajnościowa: matcher jest backtrackujący (jak Perl), nie NFA jak Spencer – patologiczne
 //! wzorce typu `(a*)*b` mogą być wolne; wyniki pozostają zgodne.
@@ -1278,7 +1278,7 @@ pub fn substring_regex(source: &str, pattern: &str) -> Result<Option<String>> {
 /// Tłumaczy wyrażenie SQL:2003 (`SIMILAR TO`, `substring ... FOR escape`) na zakotwiczone ARE:
 /// `%` → `.*`, `_` → `.`, znaki specjalne ARE dosłownie, grupy SQL → `(?:...)`.
 /// `extract`: pary `escape"` wyznaczają fragment do wyciągnięcia (grupa 1).
-pub fn sql_regex(pattern: &str, escape: char, extract: bool) -> Result<String> {
+pub fn sql_regex(pattern: &str, escape: Option<char>, extract: bool) -> Result<String> {
     let meta = |c: char| matches!(c, '.' | '^' | '$' | '\\' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|');
     let mut out = String::from("^(?:");
     let mut open = false;
@@ -1287,8 +1287,8 @@ pub fn sql_regex(pattern: &str, escape: char, extract: bool) -> Result<String> {
     let mut cs = pattern.chars().peekable();
     while let Some(c) = cs.next() {
         if in_class {
-            if c == escape {
-                let c2 = cs.next().ok_or_else(|| sql_err("22023", "invalid escape string"))?;
+            if Some(c) == escape {
+                let c2 = cs.next().ok_or_else(|| sql_err("22025", "invalid escape string"))?;
                 if matches!(c2, '\\' | ']' | '^' | '-') {
                     out.push('\\');
                 }
@@ -1328,7 +1328,7 @@ pub fn sql_regex(pattern: &str, escape: char, extract: bool) -> Result<String> {
             out.push(c);
             continue;
         }
-        if c == escape {
+        if Some(c) == escape {
             match cs.next() {
                 Some('"') if extract => {
                     out.push(if open { ')' } else { '(' });
@@ -1340,7 +1340,7 @@ pub fn sql_regex(pattern: &str, escape: char, extract: bool) -> Result<String> {
                     }
                     out.push(c2);
                 }
-                None => return Err(sql_err("22023", "invalid escape string")),
+                None => return Err(sql_err("22025", "invalid escape string")),
             }
             continue;
         }

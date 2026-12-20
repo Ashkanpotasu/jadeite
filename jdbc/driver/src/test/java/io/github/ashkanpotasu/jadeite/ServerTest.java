@@ -739,6 +739,32 @@ class ServerTest {
         }
     }
 
+    @Test
+    void callableStatementOverTcp() throws SQLException {
+        try (Connection c = open("calls.jdt"); Statement s = c.createStatement()) {
+            s.executeUpdate("CREATE PROCEDURE scale(IN x INT, INOUT tag TEXT, OUT doubled INT) LANGUAGE plpgsql AS $$ "
+                    + "BEGIN doubled := x * 2; tag := tag || '=' || doubled; END $$");
+            s.executeUpdate("CREATE FUNCTION triple(n INT) RETURNS INT LANGUAGE sql AS $$ SELECT n * 3 $$");
+            try (java.sql.CallableStatement cs = c.prepareCall("{call scale(?, ?, ?)}")) {
+                cs.setInt(1, 11);
+                cs.setString(2, "res");
+                cs.registerOutParameter(2, java.sql.Types.VARCHAR);
+                cs.registerOutParameter(3, java.sql.Types.INTEGER);
+                assertFalse(cs.execute());
+                assertEquals("res=22", cs.getString(2));
+                assertEquals(22, cs.getInt(3));
+                assertEquals("res=22", cs.getString("tag"));
+                assertEquals(22, cs.getInt("doubled"));
+            }
+            try (java.sql.CallableStatement cs = c.prepareCall("{? = call triple(?)}")) {
+                cs.registerOutParameter(1, java.sql.Types.INTEGER);
+                cs.setInt(2, 9);
+                assertFalse(cs.execute());
+                assertEquals(27, cs.getInt(1));
+            }
+        }
+    }
+
     private static void sendRawFrame(OutputStream out, byte[] body) throws IOException {
         int len = body.length;
         out.write(new byte[] {(byte) len, (byte) (len >>> 8), (byte) (len >>> 16), (byte) (len >>> 24)});

@@ -58,7 +58,8 @@ pub fn timing_name(timing: TriggerTiming) -> &'static str {
 }
 
 fn matches_event(tr: &Trigger, timing: TriggerTiming, level: TriggerLevel, event: Event, updated_cols: &[usize]) -> bool {
-    tr.timing == timing
+    !tr.disabled
+        && tr.timing == timing
         && tr.level == level
         && tr.events & event.bit() != 0
         && (event != Event::Update || tr.columns.is_empty() || tr.columns.iter().any(|c| updated_cols.contains(c)))
@@ -75,7 +76,7 @@ pub fn has_after_row(t: &Table, event: Event, updated_cols: &[usize]) -> bool {
 }
 
 fn has_transitions(tr: &Trigger, event: Event) -> bool {
-    tr.events & event.bit() != 0 && (tr.old_table.is_some() || tr.new_table.is_some())
+    !tr.disabled && tr.events & event.bit() != 0 && (tr.old_table.is_some() || tr.new_table.is_some())
 }
 
 type TableRows = Arc<Vec<Vec<Value>>>;
@@ -374,6 +375,7 @@ pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<
         when: c.when.clone(),
         function: f.name().to_string(),
         args: c.args.clone(),
+        disabled: false,
     };
     match existing {
         Some(i) => owner.triggers()[i] = tr,
@@ -619,6 +621,9 @@ fn call_after_row(
 pub fn fire_pending(w: &mut WriteView, env: Env, p: &Pending) -> Result<()> {
     let Some(t) = env.shared.objects.table(w, env.private, &p.table)? else { return Ok(()) };
     let Some(tr) = t.triggers.iter().find(|tr| tr.name == p.trigger) else { return Ok(()) };
+    if tr.disabled {
+        return Ok(());
+    }
     call_after_row(w, env, &t, tr, p.event, None, p.old.as_deref(), p.new.as_deref())
 }
 

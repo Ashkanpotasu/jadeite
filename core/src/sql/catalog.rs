@@ -510,6 +510,8 @@ pub struct Trigger {
     pub when: Option<(Expr, String)>,
     pub function: String,
     pub args: Vec<String>,
+    /// Wyłączony przez `ALTER TABLE ... DISABLE TRIGGER`.
+    pub disabled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -874,7 +876,8 @@ fn put_triggers(out: &mut Vec<u8>, triggers: &[Trigger]) {
                 | u8::from(tr.defer != Deferral::Never) << 2
                 | u8::from(tr.defer == Deferral::Deferred) << 3
                 | u8::from(tr.old_table.is_some()) << 4
-                | u8::from(tr.new_table.is_some()) << 5,
+                | u8::from(tr.new_table.is_some()) << 5
+                | u8::from(tr.disabled) << 6,
         );
         let texts = tr.when.as_ref().map(|w| &w.1).into_iter().chain(&tr.old_table).chain(&tr.new_table).chain([&tr.function]);
         texts.for_each(|s| put_str(out, s));
@@ -910,7 +913,7 @@ fn read_triggers(r: &mut Reader, width: usize, corrupt: &dyn Fn() -> Error) -> R
         }
         let flags = r.u8()?;
         let has = |bit: u8| flags & bit != 0;
-        if flags & !63 != 0 || has(4) && !has(2) || has(8) && !has(4) {
+        if flags & !127 != 0 || has(4) && !has(2) || has(8) && !has(4) {
             return Err(corrupt());
         }
         let when = match has(1) {
@@ -932,7 +935,21 @@ fn read_triggers(r: &mut Reader, width: usize, corrupt: &dyn Fn() -> Error) -> R
         if triggers.iter().any(|tr| tr.name == name) {
             return Err(corrupt());
         }
-        triggers.push(Trigger { name, timing, level, events, columns, constraint: has(2), defer, old_table, new_table, when, function, args });
+        triggers.push(Trigger {
+            name,
+            timing,
+            level,
+            events,
+            columns,
+            constraint: has(2),
+            defer,
+            old_table,
+            new_table,
+            when,
+            function,
+            args,
+            disabled: has(64),
+        });
     }
     triggers.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(triggers)

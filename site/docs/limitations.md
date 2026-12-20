@@ -22,7 +22,7 @@ supported); Jadeite never silently does something different.
   does not update the views that read it through a function returning rows of that table; recreate such views.
   Only an `IMMUTABLE` function can be used in `RETURNING`. Functions in `CHECK`, index expressions, `USING` and trigger `WHEN` may read tables but not change them (`0A000`).
   As in PostgreSQL, a `CHECK` is verified only when its row is written, not when another table it reads changes. Recursion depth scales with the remaining OS thread stack (raises `54001` before running out; in Java, increase `-Xss` if deeper recursion is needed; falls back to a fixed limit if the OS cannot be queried).
-- **Triggers** (0.9.0): triggers can start other triggers at most 32 levels deep (`54001`). `ENABLE` / `DISABLE TRIGGER` is not supported. Foreign-key cascades run before all `AFTER` triggers of the statement; PostgreSQL orders them together by name.
+- **Triggers** (0.9.0): triggers can start other triggers at most 32 levels deep (`54001`). `ENABLE` / `DISABLE TRIGGER { name | ALL | USER }` is supported; `ENABLE REPLICA` / `ALWAYS TRIGGER` is not (`0A000`). Foreign-key cascades run before all `AFTER` triggers of the statement; PostgreSQL orders them together by name.
   The rows of transition tables and of deferred trigger calls are kept in memory.
 - **PL/pgSQL** (0.9.0): a whole record cannot be used as a value in an expression, so `RETURN (1, 2)` fails with `0A000`; assign the row to a record variable instead.
   A cursor reads its whole result when it is opened, and it cannot leave the function (no `refcursor` arguments or results). `EXECUTE` does not accept `SET` (including `SET CONSTRAINTS`), `SAVEPOINT`, `VACUUM` or `BACKUP`.
@@ -82,7 +82,7 @@ supported); Jadeite never silently does something different.
 
 ## JDBC
 
-- **Not yet supported:** the `{call ...}` escape and output parameters (use `CALL p(?)`; `prepareCall` accepts plain SQL since 0.7.0), scrollable and updatable result sets.
+- **Not yet supported:** named input parameters and `registerOutParameter(String, ...)` (`{call ...}`, `{? = call ...}`, `IN`/`OUT`/`INOUT` and `getXxx(String)` are supported since 0.9.0), scrollable and updatable result sets.
 - **`Blob` and `Clob`** (0.6.0) are in-memory copies of the whole value, not a stream from the file; changes reach the database only through
   `setBlob` / `setClob`.
 - **`Statement.cancel` and `setQueryTimeout`** (0.6.0) do not interrupt an in-memory sort (the statement stops right after it),

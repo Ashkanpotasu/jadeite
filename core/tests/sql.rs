@@ -670,6 +670,37 @@ fn regexp_functions() {
         ("SELECT 'abc' SIMILAR TO 'a_'", "false"),
         ("SELECT 'abc' NOT SIMILAR TO 'x%'", "true"),
         ("SELECT 'Thomas' SIMILAR TO '%o_a%'", "true"),
+        ("SELECT 'a%b' SIMILAR TO 'a!%b' ESCAPE '!'", "true"),
+        ("SELECT 'axb' SIMILAR TO 'a!%b' ESCAPE '!'", "false"),
+        ("SELECT 'a(b)' SIMILAR TO 'a!(b!)' ESCAPE '!'", "true"),
+        ("SELECT 'a\\b' SIMILAR TO 'a\\b' ESCAPE ''", "true"),
+        ("SELECT 'ab' ~ '(?<=a)b'", "true"),
+        ("SELECT 'cb' ~ '(?<=a)b'", "false"),
+        ("SELECT 'ab' ~ '(?<!a)b'", "false"),
+        ("SELECT 'cb' ~ '(?<!a)b'", "true"),
+        ("SELECT 'b' ~ '(?<!a)b'", "true"),
+        ("SELECT 'aab' ~ '(?<=a+)b'", "true"),
+        ("SELECT 'a.b' ~ '***:a\\.b'", "true"),
+        ("SELECT 'axb' ~ '***:a\\.b'", "false"),
+        ("SELECT 'a\\.b' ~ '***=a\\.b'", "true"),
+        ("SELECT 'a.b' ~ '***=a\\.b'", "false"),
+        ("SELECT 'ab' ~ 'a(?#comment)b'", "true"),
+        ("SELECT 'ac' ~ 'a(?#comment)b'", "false"),
+        ("SELECT 'a{' ~ 'a{'", "true"),
+        ("SELECT 'aa' ~ 'a{2}'", "true"),
+        ("SELECT 'a' ~ 'a{2}'", "false"),
+        ("SELECT 'a{x}' ~ 'a{x}'", "true"),
+        ("SELECT substring('Thomas' from 'o_a' for '#')", "NULL"),
+        ("SELECT substring('Thomas' from '%#\"o_a#\"%' for '#')", "oma"),
+        ("SELECT substring('a!b' from '%#\"!b#\"%' for '!')", "NULL"),
+        ("SELECT substring('a!b' from '%!\"!b!\"%' for '!')", "b"),
+        ("SELECT regexp_instr('a1b2c3', '\\d', 1, 2)", "4"),
+        ("SELECT regexp_instr('a1b2c3', '\\d', 1, 3)", "6"),
+        ("SELECT regexp_instr('a1b2c3', '\\d', 1, 4)", "0"),
+        ("SELECT regexp_replace('a1b2', '(\\w)(\\d)', '\\1-\\2', 'g')", "a-1b-2"),
+        ("SELECT regexp_replace('abc', 'b', '\\0')", "a\\0c"),
+        ("SELECT regexp_replace('abc', '(b)', '\\1\\2')", "abc"),
+        ("SELECT regexp_replace('a1b2', '(\\w)(\\d)', '\\2:\\1|\\&', 'g')", "1:a|a12:b|b2"),
         ("SELECT substring('abc', 2, 2)", "bc"),
         ("SELECT regexp_replace(NULL, 'b', 'X')", "NULL"),
         ("SELECT regexp_match('abc', NULL)", "NULL"),
@@ -685,7 +716,16 @@ fn regexp_functions() {
         ("SELECT regexp_count('abc', 'b', 0)", "22023"),
         ("SELECT regexp_substr('abc', 'b', 1, 0)", "22023"),
         ("SELECT regexp_split_to_array('a1b2', '\\d', 'g')", "22023"),
-        ("SELECT substring('abc' from 'b' for '##')", "22023"),
+        ("SELECT regexp_count('a1b2', '\\d', 1, 'g')", "22023"),
+        ("SELECT regexp_instr('a1b2', '\\d', 1, 1, 'g')", "22023"),
+        ("SELECT regexp_like('a1b2', '\\d', 'g')", "22023"),
+        ("SELECT regexp_substr('a1b2', '\\d', 1, 1, 'g')", "22023"),
+        ("SELECT substring('abc' from 'b' for '##')", "22019"),
+        ("SELECT substring('abc' from 'b' for '')", "22019"),
+        ("SELECT 'abc' SIMILAR TO 'a!' ESCAPE '!'", "22025"),
+        ("SELECT 'abc' SIMILAR TO 'a' ESCAPE '!!'", "22019"),
+        ("SELECT 'ab' ~ 'a(?#unclosed'", "2201B"),
+        ("SELECT 'a{1' ~ 'a{1'", "2201B"),
         ("SELECT regexp_match('abc', 1)", "42883"),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");
@@ -1333,7 +1373,7 @@ fn scalar_functions_like_postgres() {
         }
     }
     for (e, want) in [
-        ("substring('abc', 1, -1)", "22011"), ("substring('abc' from 'b' for '##')", "22023"), ("substring(5, 1)", "42883"), ("sqrt(-1)", "2201F"),
+        ("substring('abc', 1, -1)", "22011"), ("substring('abc' from 'b' for '##')", "22019"), ("substring(5, 1)", "42883"), ("sqrt(-1)", "2201F"),
         ("ln(0)", "2201E"), ("log(-1)", "2201E"), ("power(0, -1)", "2201F"), ("power(-8, 0.5::float8)", "2201F"), ("exp(1000)", "22003"),
         ("split_part('a', ',', 0)", "22023"), ("chr(0)", "54000"), ("repeat('ab', 1000000000)", "54000"),
         ("extract(hour from date '2001-02-16')", "0A000"), ("extract(year from time '10:00')", "0A000"),
@@ -9475,5 +9515,96 @@ fn set_returning_functions_in_select() {
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");
     }
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn shared_insert_and_patch_pk_parity() {
+    let db = Db::memory().unwrap();
+    db.execute("CREATE TABLE parent (pid INT PRIMARY KEY)", &[]).unwrap();
+    db.execute("INSERT INTO parent VALUES (1), (2)", &[]).unwrap();
+    db.execute(
+        "CREATE TABLE items (
+            id INT PRIMARY KEY,
+            pid INT REFERENCES parent(pid),
+            code TEXT NOT NULL UNIQUE,
+            price INT NOT NULL CHECK (price >= 0),
+            note TEXT
+        )",
+        &[],
+    )
+    .unwrap();
+    db.execute("CREATE TABLE no_pk (a INT, b TEXT)", &[]).unwrap();
+    db.execute("CREATE TABLE gen (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v INT)", &[]).unwrap();
+    db.execute("CREATE TABLE def_t (id INT PRIMARY KEY, d INT DEFAULT 42)", &[]).unwrap();
+    db.execute("CREATE TABLE comp (k1 INT, k2 TEXT, a INT NOT NULL, b INT NOT NULL, PRIMARY KEY (k1, k2))", &[]).unwrap();
+
+    // SharedInsert: zwykłe wstawienia, pominięta kolumna nullable, wiele wierszy, błędy ograniczeń
+    let ins = "INSERT INTO items (id, pid, code, price) VALUES ($1, $2, $3, $4)";
+    db.execute(ins, &[1.into(), 1.into(), "c1".into(), 100.into()]).unwrap();
+    db.execute(ins, &[2.into(), 2.into(), "c2".into(), 200.into()]).unwrap();
+    assert_eq!(db.execute(ins, &[1.into(), 1.into(), "c9".into(), 10.into()]).unwrap_err().sqlstate(), "23505");
+    assert_eq!(db.execute(ins, &[3.into(), 1.into(), "c1".into(), 10.into()]).unwrap_err().sqlstate(), "23505");
+    assert_eq!(db.execute(ins, &[3.into(), 1.into(), "c3".into(), (-5).into()]).unwrap_err().sqlstate(), "23514");
+    assert_eq!(db.execute(ins, &[3.into(), 1.into(), Value::Null, 10.into()]).unwrap_err().sqlstate(), "23502");
+    assert_eq!(db.execute(ins, &[3.into(), 99.into(), "c3".into(), 10.into()]).unwrap_err().sqlstate(), "23503");
+    // zmiana typu parametru w tym samym zapytaniu
+    db.execute(ins, &[3.into(), 1.into(), "c3".into(), 300i64.into()]).unwrap();
+    // multi-row VALUES
+    let multi = "INSERT INTO items VALUES ($1, $2, $3, $4, $5), ($6, $7, $8, $9, $10)";
+    db.execute(
+        multi,
+        &[4.into(), 1.into(), "c4".into(), 40.into(), "n4".into(), 5.into(), 2.into(), "c5".into(), 50.into(), Value::Null],
+    )
+    .unwrap();
+    // tabela bez PK
+    let ins_nopk = "INSERT INTO no_pk VALUES ($1, $2)";
+    db.execute(ins_nopk, &[10.into(), "x".into()]).unwrap();
+    db.execute(ins_nopk, &[20.into(), "y".into()]).unwrap();
+    // direct_row z VARCHAR(4): ASCII w limicie, wielobajtowy UTF-8 (8 B, 4 znaki), spacje na końcu, przepełnienie, NULL
+    db.execute("CREATE TABLE vc (id INT PRIMARY KEY, s VARCHAR(4))", &[]).unwrap();
+    let ins_vc = "INSERT INTO vc VALUES ($1, $2)";
+    db.execute(ins_vc, &[1.into(), "abcd".into()]).unwrap();
+    db.execute(ins_vc, &[2.into(), "ąęćż".into()]).unwrap();
+    db.execute(ins_vc, &[3.into(), "ab    ".into()]).unwrap();
+    assert_eq!(db.execute(ins_vc, &[4.into(), "abcde".into()]).unwrap_err().sqlstate(), "22001");
+    db.execute(ins_vc, &[5.into(), Value::Null]).unwrap();
+    check(&db, &[("SELECT id, s FROM vc ORDER BY id", "1|abcd; 2|ąęćż; 3|ab  ; 5|NULL")]);
+    // GENERATED ALWAYS bez OVERRIDING -> 428C9
+    assert_eq!(db.execute("INSERT INTO gen (id, v) VALUES ($1, $2)", &[1.into(), 1.into()]).unwrap_err().sqlstate(), "428C9");
+    // pominięta kolumna z DEFAULT idzie wolną drogą i dostaje 42
+    let ins_def = "INSERT INTO def_t (id) VALUES ($1)";
+    db.execute(ins_def, &[1.into()]).unwrap();
+    db.execute(ins_def, &[2.into()]).unwrap();
+    check(&db, &[("SELECT id, d FROM def_t ORDER BY id", "1|42; 2|42")]);
+    check(&db, &[("SELECT count(*) FROM items", "5"), ("SELECT count(*) FROM no_pk", "2")]);
+
+    // patch_pk_one: złożony klucz, brak wiersza, NULL w kluczu, extra AND, NOT NULL, SET a=b, b=a, porównanie float z int PK
+    let ins_comp = "INSERT INTO comp VALUES ($1, $2, $3, $4)";
+    db.execute(ins_comp, &[1.into(), "a".into(), 10.into(), 20.into()]).unwrap();
+    db.execute(ins_comp, &[2.into(), "b".into(), 30.into(), 40.into()]).unwrap();
+    let upd_swap = "UPDATE comp SET a = b, b = a WHERE k1 = $1 AND k2 = $2";
+    assert_eq!(db.execute(upd_swap, &[1.into(), "a".into()]).unwrap(), 1);
+    assert_eq!(db.execute(upd_swap, &[9.into(), "a".into()]).unwrap(), 0);
+    assert_eq!(db.execute(upd_swap, &[Value::Null, "a".into()]).unwrap(), 0);
+    assert_eq!(db.execute("UPDATE comp SET a = $1 WHERE k1 = $2 AND k2 = $3", &[Value::Null, 1.into(), "a".into()]).unwrap_err().sqlstate(), "23502");
+    assert_eq!(db.execute("UPDATE comp SET a = a + 1 WHERE k1 = $1 AND k2 = $2 AND b > $3", &[1.into(), "a".into(), 100.into()]).unwrap(), 0);
+    assert_eq!(db.execute("UPDATE comp SET a = a + 1 WHERE k1 = $1 AND k2 = $2 AND b > $3", &[1.into(), "a".into(), 5.into()]).unwrap(), 1);
+    assert_eq!(db.execute("UPDATE comp SET a = a + 1 WHERE k1 = $1 AND k2 = $2", &[Value::Double(2.5), "b".into()]).unwrap(), 0);
+    assert_eq!(db.execute("UPDATE comp SET a = a + 1 WHERE k1 = $1 AND k2 = $2", &[Value::Double(2.0), "b".into()]).unwrap(), 1);
+    check(&db, &[("SELECT k1, k2, a, b FROM comp ORDER BY k1, k2", "1|a|21|10; 2|b|31|40")]);
+
+    // unieważnienie planu przez CREATE TRIGGER i ALTER TABLE DISABLE/ENABLE TRIGGER
+    db.execute("CREATE FUNCTION bump_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := NEW.a + 100; RETURN NEW; END $$", &[]).unwrap();
+    db.execute("CREATE TRIGGER tr_bump BEFORE UPDATE ON comp FOR EACH ROW EXECUTE FUNCTION bump_a()", &[]).unwrap();
+    assert_eq!(db.execute(upd_swap, &[1.into(), "a".into()]).unwrap(), 1);
+    check(&db, &[("SELECT a, b FROM comp WHERE k1 = 1 AND k2 = 'a'", "110|21")]);
+    db.execute("ALTER TABLE comp DISABLE TRIGGER tr_bump", &[]).unwrap();
+    assert_eq!(db.execute(upd_swap, &[1.into(), "a".into()]).unwrap(), 1);
+    check(&db, &[("SELECT a, b FROM comp WHERE k1 = 1 AND k2 = 'a'", "21|110")]);
+    db.execute("ALTER TABLE comp ENABLE TRIGGER tr_bump", &[]).unwrap();
+    assert_eq!(db.execute(upd_swap, &[1.into(), "a".into()]).unwrap(), 1);
+    check(&db, &[("SELECT a, b FROM comp WHERE k1 = 1 AND k2 = 'a'", "210|21")]);
+
     db.check_integrity().unwrap();
 }

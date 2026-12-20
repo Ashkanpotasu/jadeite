@@ -147,7 +147,7 @@ pub struct Conn {
     settled: Settled,
     /// Opis ostatniej instrukcji: pochodzi wyłącznie z drzewa składni, więc ten sam tekst daje ten sam wynik.
     /// Sterownik wykonuje tę samą instrukcję tysiące razy (PreparedStatement) – bez szukania w pamięci instrukcji.
-    described: Option<(Box<str>, StatementInfo)>,
+    described: Option<(Box<str>, StatementInfo, Option<jadeite::Prepared>)>,
 }
 
 /// Savepoint połączenia. Utworzony przed pierwszym zapisem transakcji (READ COMMITTED bierze pisarza leniwie)
@@ -192,16 +192,16 @@ impl Conn {
         }
     }
 
-    /// [`Db::describe`] z pamięcią ostatniego tekstu (klon opisu to kilka liczb i flag).
+    /// [`Db::describe`] z pamięcią ostatniego tekstu i przygotowanej instrukcji (klon opisu to kilka liczb i flag).
     fn describe_cached(&mut self, sql: &str) -> Result<StatementInfo, Error> {
-        if let Some((cached, info)) = &self.described
+        if let Some((cached, info, _)) = &self.described
             && cached.as_ref() == sql
             && !(!self.autocommit && self.writer.is_none() && info.returns_rows && !info.writes)
         {
             return Ok(info.clone());
         }
         let info = self.db.describe(sql)?;
-        self.described = Some((sql.into(), info.clone()));
+        self.described = Some((sql.into(), info.clone(), None));
         Ok(info)
     }
 
@@ -218,6 +218,51 @@ impl Conn {
 
     pub fn execute(&mut self, sql: &str, params: Params) -> Result<Outcome, Error> {
         let result = self.settle(sql, params).and_then(|params| self.run(sql, &params));
+        if result.is_err() {
+            self.on_error();
+        }
+        result
+    }
+
+    /// Wykonuje pojedynczy wiersz wsadu JDBC, używając zapamiętanego `Prepared` w ramach jednej transakcji piszącej.
+    pub fn execute_batch_row(&mut self, sql: &str, params: &mut Params, cache: &mut Option<jadeite::Prepared>) -> Result<Outcome, Error> {
+        if !params.open.is_empty() || self.failed || self.writer.is_none() {
+            *cache = None;
+            let owned = Params { values: std::mem::take(&mut params.values), open: std::mem::take(&mut params.open) };
+            return self.execute(sql, owned);
+        }
+        if cache.is_none() {
+            let result = (|| -> Result<Option<Outcome>, Error> {
+                let Some(w) = &mut self.writer else { return Ok(None) };
+                w.with_dependent_mut(|_, tx| {
+                    let tx = tx.as_mut().ok_or(Error::TransactionAborted)?;
+                    let Some(p) = tx.prepare_for_batch(sql, &params.values)? else { return Ok(None) };
+                    let count = tx.execute_prepared(&p, sql, &params.values)?;
+                    *cache = Some(p);
+                    Ok(Some(Outcome::Count(count)))
+                })
+            })();
+            match result {
+                Ok(Some(out)) => return Ok(out),
+                Ok(None) => {
+                    let owned = Params { values: std::mem::take(&mut params.values), open: std::mem::take(&mut params.open) };
+                    return self.execute(sql, owned);
+                }
+                Err(e) => {
+                    self.on_error();
+                    return Err(e);
+                }
+            }
+        }
+        let result = (|| -> Result<Outcome, Error> {
+            jadeite::check_interrupt()?;
+            let p = cache.as_ref().unwrap();
+            let w = self.writer.as_mut().unwrap();
+            w.with_dependent_mut(|_, tx| {
+                let tx = tx.as_mut().ok_or(Error::TransactionAborted)?;
+                Ok(Outcome::Count(tx.execute_prepared(p, sql, &params.values)?))
+            })
+        })();
         if result.is_err() {
             self.on_error();
         }
@@ -289,17 +334,33 @@ impl Conn {
             return self.session_command(sql, params, info);
         }
         if let Some(w) = &mut self.writer {
+            if !info.call && !info.returns_rows {
+                let cached_p = self.described.as_ref().filter(|(s, _, _)| s.as_ref() == sql).and_then(|(_, _, p)| p.clone());
+                let (count, new_p) = w.with_dependent_mut(|_, tx| {
+                    let tx = tx.as_mut().ok_or(Error::TransactionAborted)?;
+                    if let Some(p) = cached_p {
+                        return Ok::<_, Error>((tx.execute_prepared(&p, sql, params)?, None));
+                    }
+                    match tx.prepare_for_batch(sql, params)? {
+                        Some(p) => Ok((tx.execute_prepared(&p, sql, params)?, Some(p))),
+                        None => Ok((tx.execute(sql, params)?, None)),
+                    }
+                })?;
+                if let Some(p) = new_p
+                    && let Some((s, _, slot)) = &mut self.described
+                    && s.as_ref() == sql
+                {
+                    *slot = Some(p);
+                }
+                return Ok(Outcome::Count(count));
+            }
             return w.with_dependent_mut(|_, tx| {
                 let tx = tx.as_mut().ok_or(Error::TransactionAborted)?;
                 if info.call {
                     return Ok(called(tx.call(sql, params)?));
                 }
-                if info.returns_rows {
-                    let rows = tx.query(sql, params)?;
-                    Ok(Outcome::Rows(Cursor::Ready(rows)))
-                } else {
-                    Ok(Outcome::Count(tx.execute(sql, params)?))
-                }
+                let rows = tx.query(sql, params)?;
+                Ok(Outcome::Rows(Cursor::Ready(rows)))
             });
         }
         if info.constraints && self.read_only {

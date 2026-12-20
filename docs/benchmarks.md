@@ -666,3 +666,25 @@ Mikrobenchmark PL/pgSQL i wyzwalaczy (baza w pamięci, release, mediana z 5):
 | bez wyzwalaczy | 2 716 961 op/s | 2 134 832 op/s |
 | `BEFORE ROW` (`NEW.v := NEW.v + 1; RETURN NEW`) | 1 123 178 op/s | 700 521 op/s |
 | `AFTER ROW` (`INSERT INTO audit ...`) | 634 286 op/s | 480 089 op/s |
+
+## 21j: optymalizacja `UPDATE` po PK i prostego `INSERT` (20 grudnia 2026, macOS arm64)
+
+`jdbc/benchmark` (Java 25.0.5.1, 1 mln wierszy, 5 rund na przemian, mediany, w nawiasie rozrzut), sumy kontrolne równe. Bazowy pomiar 3 rund na tej samej maszynie przed zmianą: `bulk insert, 2 indexes` 511 044/s (1%) vs SQLite 571 603/s (2%), `update by primary key, 1 transaction` 823 924/s (2%) vs SQLite 906 178/s (3%).
+
+| Operacja | 21j (po optymalizacji) | H2 2.5.252 | SQLite 3.55.0.0 |
+|---|---|---|---|
+| zapis masowy, 2 indeksy | 522 781/s (4%) | 131 852/s (11%) | 571 893/s (2%) |
+| rozmiar pliku | 151 MiB | 1868 MiB | 136 MiB |
+| select po kluczu | 800 875/s (2%) | 404 632/s (40%) | 491 128/s (3%) |
+| select po indeksie UNIQUE (tekst) | 483 620/s (6%) | 250 711/s (22%) | 351 406/s (5%) |
+| zakres indeksu, 20 wierszy + JOIN | 78 138/s (1%) | 1 205/s (10%) | 74 779/s (5%) |
+| odczyt wszystkich wierszy | 4 639 671/s (5%) | 2 130 509/s (10%) | 2 354 926/s (9%) |
+| GROUP BY, 1000 grup | 8 072 554/s (1%) | 3 891 190/s (18%) | 2 565 259/s (6%) |
+| JOIN + GROUP BY | 6 106 750/s (1%) | 4 420 230/s (7%) | 2 463 083/s (4%) |
+| select po kluczu, 8 wątków | 3 262 365/s (2%) | 1 558 900/s (5%) | 897 310/s (2%) |
+| update po kluczu, 1 transakcja | **1 036 315/s (7%)** | 147 880/s (11%) | 925 252/s (5%) |
+| delete po kluczu, 1 transakcja | 270 932/s (9%) | 55 753/s (6%) | 221 361/s (5%) |
+| insert, commit co wiersz | 84 562/s (2%) | 108 202/s (15%) | 22 521/s (2%) |
+| insert, trwały commit co wiersz | 251/s (1%) | – | 253/s (0%) |
+
+`update by primary key` przyspieszył z 824 tys./s do **1,04 mln/s (+25,8%)** i wyprzedził SQLite o **12%**. `bulk insert, 2 indexes` wzrósł z 511 do **523 tys./s (+2,3%, 91% SQLite)**. `core/examples/bench.rs` (pośredni krok z `SharedInsert` + `index_entry_into` przed `direct_row` i `BTree::get_with`): `SQL insert sekwencyjny` 1,91 mln/s (21i: 1,87 mln/s), `SQL update po kluczu` 912 tys./s (21i: 884 tys./s).

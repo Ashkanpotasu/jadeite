@@ -976,8 +976,8 @@ class DriverTest {
                 assertSame(s, r.getStatement());
                 assertSame(c, s.getConnection());
                 assertEquals(s, s);
-                assertEquals("0A000", assertThrows(SQLException.class, () -> s.getString(1)).getSQLState());
-                assertEquals("0A000", assertThrows(SQLException.class, () -> s.registerOutParameter(1, Types.INTEGER)).getSQLState());
+                assertEquals("22023", assertThrows(SQLException.class, () -> s.getString(1)).getSQLState());
+                assertEquals("22023", assertThrows(SQLException.class, () -> s.registerOutParameter(1, Types.INTEGER)).getSQLState());
                 assertEquals("0A000", assertThrows(SQLException.class, () -> s.setInt("id", 1)).getSQLState());
             }
             CallableStatement insert = c.prepareCall("INSERT INTO t VALUES (?)", ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
@@ -987,9 +987,131 @@ class DriverTest {
             assertEquals("23505", assertThrows(SQLException.class, insert::execute).getSQLState());
             insert.close();
             assertTrue(insert.isClosed());
-            for (String sql : new String[] {"{call f()}", " {? = call f(?)}"}) {
-                assertEquals("0A000", assertThrows(SQLException.class, () -> c.prepareCall(sql)).getSQLState());
+            assertEquals("0A000", assertThrows(SQLException.class, () -> c.prepareCall("{fn abs(1)}")).getSQLState());
+            assertEquals("42601", assertThrows(SQLException.class, () -> c.prepareCall("{call f()")).getSQLState());
+        }
+    }
+
+    @Test
+    void callableStatementEscapesAndOutParameters() throws SQLException {
+        try (Connection c = open()) {
+            exec(c,
+                    "CREATE TABLE log (id INT PRIMARY KEY, note TEXT)",
+                    "CREATE PROCEDURE bump() LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (1, 'ok'); END $$",
+                    "CREATE PROCEDURE compute(IN a INT, OUT total INT, INOUT tag TEXT, OUT empty_val TEXT) LANGUAGE plpgsql AS $$ "
+                            + "BEGIN total := a * 10; tag := tag || ':' || total; empty_val := NULL; END $$",
+                    "CREATE FUNCTION add_pair(x INT, y INT) RETURNS INT LANGUAGE plpgsql AS $$ BEGIN RETURN x + y; END $$",
+                    "CREATE FUNCTION greet() RETURNS TEXT LANGUAGE sql AS $$ SELECT 'hello' $$",
+                    "CREATE FUNCTION maybe_null(flag BOOLEAN) RETURNS INT LANGUAGE plpgsql AS $$ BEGIN IF flag THEN RETURN 42; END IF; RETURN NULL; END $$",
+                    "CREATE FUNCTION do_nothing() RETURNS VOID LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (2, 'void'); END $$",
+                    "CREATE FUNCTION make_arr(n INT) RETURNS INT[] LANGUAGE sql AS $$ SELECT ARRAY[n, n + 1] $$");
+
+            // {call proc()} i {call proc} bez parametrów OUT
+            try (CallableStatement cs = c.prepareCall("{call bump()}")) {
+                assertFalse(cs.execute());
+                assertEquals(0, cs.getUpdateCount());
             }
+            assertEquals("ok", one(c, "SELECT note FROM log WHERE id = 1"));
+            try (CallableStatement cs = c.prepareCall("{call bump}")) {
+                assertEquals("23505", assertThrows(SQLException.class, cs::executeUpdate).getSQLState());
+            }
+
+            // {call proc(?, ?, ?, ?)} z IN, OUT, INOUT, NULL OUT (po indeksie i po nazwie)
+            try (CallableStatement cs = c.prepareCall("{call compute(?, ?, ?, ?)}")) {
+                cs.setInt(1, 3);
+                cs.registerOutParameter(2, Types.INTEGER);
+                cs.setString(3, "sum");
+                cs.registerOutParameter(3, Types.VARCHAR);
+                cs.registerOutParameter(4, Types.VARCHAR);
+                assertFalse(cs.execute());
+                assertEquals(-1, cs.getUpdateCount());
+                assertEquals(30, cs.getInt(2));
+                assertFalse(cs.wasNull());
+                assertEquals("sum:30", cs.getString(3));
+                assertNull(cs.getString(4));
+                assertTrue(cs.wasNull());
+                assertEquals(30, cs.getInt("total"));
+                assertEquals("sum:30", cs.getString("tag"));
+                assertNull(cs.getString("empty_val"));
+                assertTrue(cs.wasNull());
+                // parametr nie zarejestrowany jako OUT
+                assertEquals("22023", assertThrows(SQLException.class, () -> cs.getInt(1)).getSQLState());
+
+                // ponowne wykonanie z innymi wartościami (OUT zostaje zarejestrowane)
+                cs.clearParameters();
+                cs.setInt(1, 7);
+                cs.setString(3, "v2");
+                assertEquals(0, cs.executeUpdate());
+                assertEquals(70, cs.getInt(2));
+                assertEquals("v2:70", cs.getString(3));
+                assertNull(cs.getString(4));
+                assertTrue(cs.wasNull());
+            }
+
+            // zwykłe CALL bez {...} z registerOutParameter
+            try (CallableStatement cs = c.prepareCall("CALL compute(?, ?, ?, ?)")) {
+                cs.setInt(1, 5);
+                cs.registerOutParameter(2, Types.INTEGER);
+                cs.setString(3, "plain");
+                cs.registerOutParameter(3, Types.VARCHAR);
+                cs.registerOutParameter(4, Types.VARCHAR);
+                assertFalse(cs.execute());
+                assertEquals(50, cs.getInt(2));
+                assertEquals("plain:50", cs.getString(3));
+            }
+
+            // {? = call func(?, ?)} i {? = call func}
+            try (CallableStatement cs = c.prepareCall("{? = call add_pair(?, ?)}")) {
+                cs.registerOutParameter(1, Types.INTEGER);
+                cs.setInt(2, 19);
+                cs.setInt(3, 23);
+                assertFalse(cs.execute());
+                assertEquals(42, cs.getInt(1));
+                assertFalse(cs.wasNull());
+            }
+            try (CallableStatement cs = c.prepareCall(" { ? = CALL greet } ")) {
+                cs.registerOutParameter(1, Types.VARCHAR);
+                assertFalse(cs.execute());
+                assertEquals("hello", cs.getString(1));
+            }
+            try (CallableStatement cs = c.prepareCall("{? = call maybe_null(?)}")) {
+                cs.registerOutParameter(1, Types.INTEGER);
+                cs.setBoolean(2, false);
+                assertFalse(cs.execute());
+                assertEquals(0, cs.getInt(1));
+                assertTrue(cs.wasNull());
+                cs.setBoolean(2, true);
+                assertFalse(cs.execute());
+                assertEquals(42, cs.getInt(1));
+                assertFalse(cs.wasNull());
+            }
+            try (CallableStatement cs = c.prepareCall("{? = call do_nothing()}")) {
+                cs.registerOutParameter(1, Types.OTHER);
+                assertFalse(cs.execute());
+                assertEquals("", cs.getObject(1));
+                assertFalse(cs.wasNull());
+            }
+            assertEquals("void", one(c, "SELECT note FROM log WHERE id = 2"));
+            try (CallableStatement cs = c.prepareCall("{? = call make_arr(?)}")) {
+                cs.registerOutParameter(1, Types.ARRAY);
+                cs.setInt(2, 8);
+                assertFalse(cs.execute());
+                java.sql.Array arr = cs.getArray(1);
+                assertArrayEquals(new Integer[] {8, 9}, (Object[]) arr.getArray());
+            }
+
+            // brakujący parametr IN i zamknięte połączenie / instrukcja
+            try (CallableStatement cs = c.prepareCall("{call compute(?, ?, ?, ?)}")) {
+                cs.registerOutParameter(2, Types.INTEGER);
+                cs.registerOutParameter(3, Types.VARCHAR);
+                cs.registerOutParameter(4, Types.VARCHAR);
+                assertEquals("22023", assertThrows(SQLException.class, cs::execute).getSQLState());
+                assertEquals("0A000", assertThrows(SQLException.class, () -> cs.setInt("a", 1)).getSQLState());
+                assertEquals("0A000", assertThrows(SQLException.class, () -> cs.registerOutParameter("total", Types.INTEGER)).getSQLState());
+            }
+            CallableStatement closed = c.prepareCall("{? = call greet()}");
+            closed.close();
+            assertEquals("HY010", assertThrows(SQLException.class, () -> closed.registerOutParameter(1, Types.VARCHAR)).getSQLState());
         }
     }
 

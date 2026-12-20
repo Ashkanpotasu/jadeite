@@ -223,14 +223,11 @@ public final class JadeiteConnection implements Connection {
         }
     }
 
-    /** Zwykły SQL działa jak w {@link #prepareStatement(String)}; procedur ({@code {call ...}}) baza nie ma. */
+    /** Wywołanie procedury lub funkcji ({@code {call ...}}, {@code {? = call ...}}) oraz zwykły SQL (jak w Liquibase). */
     @Override
     public CallableStatement prepareCall(String sql) throws SQLException {
         checkOpen();
-        if (sql.stripLeading().startsWith("{")) {
-            throw unsupported("Stored procedure calls ({call ...})");
-        }
-        return PlainCall.wrap(track(new JadeitePreparedStatement(this, sql, null)));
+        return track(new JadeiteCallableStatement(this, sql));
     }
 
     @Override

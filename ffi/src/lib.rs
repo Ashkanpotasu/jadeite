@@ -461,9 +461,11 @@ pub unsafe extern "C" fn jd_execute_batch(
         let mut failure = None;
         let (batch_res, notices) = jadeite::collect_notices(|| -> Result<(), Error> {
             let mut conn = lock(&c);
-            while let Some(params) = rows.next_params()? {
+            let mut prepared = None;
+            let mut params = Params { values: Vec::new(), open: Vec::new() };
+            while rows.next_params_into(&mut params)? {
                 active.left = per_row; // limit czasu liczy się dla każdego wiersza osobno
-                match active.run(|| conn.execute(sql, params)) {
+                match active.run(|| conn.execute_batch_row(sql, &mut params, &mut prepared)) {
                     Ok(Outcome::Count(n)) => {
                         out.u64(n);
                         done += 1;
@@ -507,17 +509,18 @@ impl<'a> Batch<'a> {
         Ok(Batch { input, left })
     }
 
-    /// Parametry następnego wiersza; `None` na końcu (bufor musi być wtedy przeczytany w całości).
-    fn next_params(&mut self) -> Result<Option<Params>, Error> {
+    /// Parametry następnego wiersza wpisane do `out`; `false` na końcu (bufor musi być wtedy przeczytany w całości).
+    fn next_params_into(&mut self, out: &mut Params) -> Result<bool, Error> {
         if self.left == 0 {
             if !self.input.is_empty() {
                 return Err(sql_error("08P01", "invalid message from the JDBC driver: trailing bytes in a batch"));
             }
-            return Ok(None);
+            return Ok(false);
         }
         self.left -= 1;
         let row = self.input.bytes()?;
-        In::new(row).params().map(Some)
+        In::new(row).params_into(out)?;
+        Ok(true)
     }
 }
 

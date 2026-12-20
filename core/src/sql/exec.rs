@@ -13,13 +13,13 @@ use super::access;
 use super::arrayfn::{self, Part};
 use super::ast::*;
 use super::catalog::{self, Sequence, Table, View};
-use super::codec::{Columns, Entries, decode_row, encode_row, encode_row_into, index_entries, index_entry, index_target, part_values, patch_row_into, push_key_collated, row_key};
+use super::codec::{Columns, Entries, decode_columns_into, decode_row, encode_row, encode_row_into, index_entries, index_entry, index_entry_into, index_target, part_values, patch_row_into, push_key_collated, row_key, row_key_into};
 use super::collation::{Collation, Derivation};
 use super::ddl::{self, join_names};
 use super::matview;
-use super::expr::{Binder, Bound, Lookup, Merged, ScopeTable, Session, Subqueries, Ty, assign, eval, eval_bool, typed};
+use super::expr::{Binder, Bound, Lookup, Merged, RunSubquery, ScopeTable, Session, Subqueries, Subquery, Ty, assign, eval, eval_bool, typed};
 use super::foreign::{self, Deferred, Effects};
-use super::parser::{Parsed, PlanKey, SharedChange, SharedPlan};
+use super::parser::{ChangeKind, Parsed, PlanKey, SharedChange, SharedPlan};
 use super::routine::{self, Host, InUse};
 use super::plan::{self, Context, bind_items, bind_items_with_derivations};
 use super::run::{Cx, Query, column_set, mark, project};
@@ -883,7 +883,11 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::DropTrigger { name, table, if_exists, .. } => trigger::drop_trigger(w, env, name, table, *if_exists)?,
         Statement::AlterTriggerRename { name, table, new_name } => trigger::alter_trigger_rename(w, env, name, table, new_name)?,
         Statement::Backup(_) => return Err(super::backup_in_transaction()), // wykonuje je `Db`, bez pisarza
-        Statement::Update(_) | Statement::Delete { .. } if env.vars.is_none() && let Some(c) = shared_change(w, env, p)? => return change(w, env, &c),
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete { .. }
+            if env.vars.is_none() && env.changes.is_none() && let Some(c) = shared_change(w, env, p)? =>
+        {
+            return change(w, env, &c);
+        }
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete { .. } | Statement::Merge(_) => {
             return data_change(w, env, &p.stmt, &mut None);
         }
@@ -1030,6 +1034,10 @@ impl Checks {
 }
 
 fn check_row(w: &mut WriteView, env: Env, t: &Table, checks: &Checks, row: &[Value]) -> Result<()> {
+    check_row_slice(w, env, t, &checks.list, checks.calls, row)
+}
+
+fn check_row_slice(w: &mut WriteView, env: Env, t: &Table, checks: &[Bound], calls: bool, row: &[Value]) -> Result<()> {
     let failed = |code, msg: String| {
         let mut e = sql_err(code, msg);
         set_detail(&mut e, failing_row(row));
@@ -1039,10 +1047,16 @@ fn check_row(w: &mut WriteView, env: Env, t: &Table, checks: &Checks, row: &[Val
         let msg = format!("null value in column \"{}\" of relation \"{}\" violates not-null constraint", c.name, t.name);
         return failed("23502", msg);
     }
-    match checks.violated(w, env, row)? {
-        Some(i) => failed("23514", format!("new row for relation \"{}\" violates check constraint \"{}\"", t.name, t.checks[i].name)),
-        None => Ok(()),
+    if checks.is_empty() {
+        return Ok(());
     }
+    let cx = calls.then(|| env.cx_read_only(Source::Borrowed(w)));
+    for (i, e) in checks.iter().enumerate() {
+        if eval_bool(e, row, cx.as_ref().map(|c| c as _))? == Some(false) {
+            return failed("23514", format!("new row for relation \"{}\" violates check constraint \"{}\"", t.name, t.checks[i].name));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn bind_checks(w: &mut WriteView, t: &Table, env: Env) -> Result<Checks> {
@@ -1642,7 +1656,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
         _ => Vec::new(),
     };
     let track_affected = matches!(conflict, Some(BoundConflict { action: BoundConflictAction::Update { .. }, .. }));
-    let has_triggers = !t.triggers.is_empty();
+    let has_triggers = t.triggers.iter().any(|tr| !tr.disabled);
     let (before_ins, before_upd, after_ins, after_upd) = if has_triggers {
         trigger::fire_before_statement(w, env, &t, Event::Insert, &[])?;
         if track_affected {
@@ -2037,10 +2051,73 @@ fn keeps_old(w: &mut WriteView, env: Env, t: &Table, set: &[usize]) -> Result<bo
         || !env.shared.objects.referrers(w, env.private, &t.name)?.is_empty())
 }
 
-/// Plan prostego UPDATE lub DELETE (tabela, bez FROM i RETURNING) z pamięci albo nowy, gdy zmienił się schemat lub typy
-/// parametrów. `None` = instrukcja idzie zwykłą drogą.
+/// Jak [`add_index_entry`], ale dla zwykłego indeksu B+drzewa bez funkcji i GIN/HNSW używa podanych buforów `idx_key`/`idx_val`
+/// (pętla INSERT bez alokacji na wpis).
+#[allow(clippy::too_many_arguments)]
+fn add_index_entry_into(
+    w: &mut WriteView,
+    env: Env,
+    t: &Table,
+    ix: &catalog::Index,
+    key: &[u8],
+    row: &[Value],
+    idx_key: &mut Vec<u8>,
+    idx_val: &mut Vec<u8>,
+) -> Result<()> {
+    if !ix.is_btree() || ix.calls {
+        return add_index_entry(w, env, t, ix, key, row);
+    }
+    if !index_entry_into(t, ix, row, key, None, idx_key, idx_val)? {
+        return Ok(());
+    }
+    if idx_key.len() > MAX_KEY_SIZE {
+        let msg = format!("index row size {} exceeds maximum {MAX_KEY_SIZE} for index \"{}\"", idx_key.len(), ix.name);
+        return Err(sql_err("54000", msg));
+    }
+    if !BTree::new(&mut *w, Root::Fixed(ix.root)).insert_new(idx_key, idx_val)? {
+        let mut e = sql_err("23505", format!("duplicate key value violates unique constraint \"{}\"", ix.name));
+        set_detail(&mut e, format!("{} already exists.", index_key_text(w, env, t, ix, row)));
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Wyciąga wyrażenia równości dla każdej kolumny klucza głównego (w kolejności `t.primary_key`), jeśli wszystkie są
+/// obecne w AND-koniunkcjach `filter`, bez kolumn tabeli, podzapytań i funkcji ulotnych.
+fn extract_pk_eq(t: &Table, filter: &Bound) -> Option<Vec<Bound>> {
+    if t.primary_key.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    access::conjuncts(filter, &mut parts);
+    let mut out = Vec::with_capacity(t.primary_key.len());
+    for &pk in &t.primary_key {
+        let coll = &t.columns[pk].collation;
+        let found = parts.iter().find_map(|p| match p {
+            Bound::Compare(BinOp::Eq, c, l, r) if c == coll || (c.is_deterministic() && coll.is_deterministic()) => {
+                if matches!(**l, Bound::Column(col) if col == pk) && is_pk_rhs(r) {
+                    Some((**r).clone())
+                } else if matches!(**r, Bound::Column(col) if col == pk) && is_pk_rhs(l) {
+                    Some((**l).clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })?;
+        out.push(found);
+    }
+    Some(out)
+}
+
+fn is_pk_rhs(e: &Bound) -> bool {
+    e.is_const()
+}
+
+/// Plan prostego INSERT, UPDATE lub DELETE z pamięci albo nowy, gdy zmienił się schemat, strefa lub typy parametrów.
+/// `None` = instrukcja idzie zwykłą drogą.
 fn shared_change(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Option<Arc<SharedChange>>> {
-    if !p.reusable || env.private || env.ctes.is_some() {
+    if !p.reusable || env.private || env.ctes.is_some() || env.changes.is_some() {
         return Ok(None);
     }
     let schema_version = w.header().schema_version;
@@ -2051,13 +2128,129 @@ fn shared_change(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Option<Arc<S
         }
         return Ok(known);
     }
-    let (table, update, filter) = match &p.stmt {
-        Statement::Update(u) if u.from.is_none() && u.returning.is_empty() => (&u.table, Some(u), u.filter.as_ref()),
-        Statement::Delete { table, using: None, filter: Some(f), returning } if returning.is_empty() => (table, None, Some(f)),
+    let kind = match &p.stmt {
+        Statement::Insert(ins) if ins.select.is_none() && ins.on_conflict.is_none() && ins.returning.is_empty() => {
+            let Some(k) = shared_insert(w, env, ins)? else { return Ok(None) };
+            k
+        }
+        Statement::Update(u) if u.from.is_none() && u.returning.is_empty() => {
+            let Some(k) = shared_modify(w, env, &u.table, Some(u), u.filter.as_ref())? else { return Ok(None) };
+            k
+        }
+        Statement::Delete { table, using: None, filter: Some(f), returning } if returning.is_empty() => {
+            let Some(k) = shared_modify(w, env, table, None, Some(f))? else { return Ok(None) };
+            k
+        }
         _ => return Ok(None),
     };
+    let key = PlanKey::new(schema_version, &env.settings.zone, env.params);
+    let new = Arc::new(SharedChange { key, kind, clock: env.now.get().is_some() });
+    *p.change.write().unwrap_or_else(|e| e.into_inner()) = Some(new.clone());
+    Ok(Some(new))
+}
+
+/// Lekki kontekst dla planów bez funkcji użytkownika i podzapytań (zero alokacji, tylko parametry).
+struct ParamsOnly<'a>(&'a [Value]);
+
+impl RunSubquery for ParamsOnly<'_> {
+    fn run(&self, _q: &Subquery, _left: Option<&Value>, _row: &[Value]) -> Result<Value> {
+        unreachable!("ParamsOnly used only for pure expressions")
+    }
+    fn run_row(&self, _q: &Subquery, _left: &[Value], _row: &[Value]) -> Result<Value> {
+        unreachable!("ParamsOnly used only for pure expressions")
+    }
+    fn param(&self, i: usize) -> &Value {
+        &self.0[i]
+    }
+    fn call(&self, _f: &routine::Function, _args: Vec<Value>) -> Result<Value> {
+        unreachable!("ParamsOnly used only for pure expressions")
+    }
+    fn call_rows(&self, _f: &routine::Function, _args: Vec<Value>) -> Result<Vec<Vec<Value>>> {
+        unreachable!("ParamsOnly used only for pure expressions")
+    }
+}
+
+fn is_pure_expr(e: &Bound) -> bool {
+    !e.any(&|b| matches!(b, Bound::User(_) | Bound::Subquery(_)))
+}
+
+fn direct_insert_row(t: &Table, targets: &[usize], rows: &[Vec<Bound>], params: &[Value]) -> Option<Vec<Option<u32>>> {
+    if rows.len() != 1 || targets.len() != t.columns.len() {
+        return None;
+    }
+    let mut limits = Vec::with_capacity(t.columns.len());
+    for (c, (&target, expr)) in targets.iter().zip(&rows[0]).enumerate() {
+        if target != c {
+            return None;
+        }
+        match expr {
+            Bound::Param(i) if *i == c => limits.push(None),
+            Bound::Cast { expr, to: DataType::Varchar(Some(max)), explicit: false }
+                if matches!(**expr, Bound::Param(i) if i == c)
+                    && matches!(params.get(c), Some(Value::Text(_) | Value::Null)) =>
+            {
+                limits.push(Some(*max));
+            }
+            _ => return None,
+        }
+    }
+    Some(limits)
+}
+
+fn shared_insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Option<ChangeKind>> {
+    let Relation::Table(t) = env.relation(w, &ins.table.name)? else { return Ok(None) };
+    if t.triggers.iter().any(|tr| !tr.disabled) {
+        return Ok(None);
+    }
+    let mut targets = insert_targets(&t, ins.columns.as_deref())?;
+    let given = ins.rows[0].len();
+    if given > targets.len() {
+        return Err(sql_err("42601", "INSERT has more expressions than target columns"));
+    }
+    if given < targets.len() && ins.columns.is_some() {
+        return Err(sql_err("42601", "INSERT has more target columns than expressions"));
+    }
+    targets.truncate(given);
+    // pominięte kolumny z DEFAULT lub IDENTITY idą zwykłą drogą (mogą używać sekwencji lub now())
+    if (0..t.columns.len()).any(|c| !targets.contains(&c) && (t.columns[c].default.is_some() || t.columns[c].identity.is_some() || t.columns[c].sequence.is_some())) {
+        return Ok(None);
+    }
+    let session = Session::new(w, &env.shared.objects, false, true);
+    let b = Binder { reusable: true, ..Binder::plain(env.params, env.now, Some(&session)) };
+    let mut rows = Vec::with_capacity(ins.rows.len());
+    for exprs in &ins.rows {
+        let mut bound = Vec::with_capacity(given);
+        for (e, &c) in exprs.iter().zip(&targets) {
+            let Some(e) = e else { return Ok(None) }; // DEFAULT idzie zwykłą drogą
+            let col = &t.columns[c];
+            if col.identity == Some(Identity::Always) && !ins.overriding {
+                let mut err = sql_err("428C9", format!("cannot insert a non-DEFAULT value into column \"{}\"", col.name));
+                set_detail(&mut err, format!("Column \"{}\" is an identity column defined as GENERATED ALWAYS.", col.name));
+                return Err(err);
+            }
+            let x = b.assign(e, &col.name, col.ty)?;
+            if x.has_subquery() {
+                return Ok(None);
+            }
+            bound.push(x);
+        }
+        rows.push(bound);
+    }
+    if !session.into_used().is_empty() {
+        return Ok(None);
+    }
+    if calls_writer(w, env, rows.iter().flatten(), false)? {
+        return Ok(None);
+    }
+    let pure = rows.iter().flatten().all(is_pure_expr);
+    let direct_row = direct_insert_row(&t, &targets, &rows, env.params);
+    let checks = bind_checks(w, &t, env)?;
+    Ok(Some(ChangeKind::Insert { table: t, targets, rows, checks: checks.list, checks_call: checks.calls, pure, direct_row }))
+}
+
+fn shared_modify(w: &mut WriteView, env: Env, table: &TableRef, update: Option<&Update>, filter: Option<&Expr>) -> Result<Option<ChangeKind>> {
     let Relation::Table(t) = env.relation(w, &table.name)? else { return Ok(None) };
-    if !t.triggers.is_empty() {
+    if t.triggers.iter().any(|tr| !tr.disabled) {
         return Ok(None);
     }
     let target = Target { table: t.clone(), view: None };
@@ -2080,18 +2273,142 @@ fn shared_change(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Option<Arc<S
         }
         _ => None,
     };
-    let key = PlanKey::new(schema_version, &env.settings.zone, env.params);
-    let new = Arc::new(SharedChange { key, table: t, filter, set, keeps_old, patch, clock: env.now.get().is_some() });
-    *p.change.write().unwrap_or_else(|e| e.into_inner()) = Some(new.clone());
-    Ok(Some(new))
+    let pk_eq = match (&patch, &filter) {
+        (Some(_), Some(f)) => extract_pk_eq(&t, f),
+        _ => None,
+    };
+    let pure = set.iter().flat_map(|(_, exprs)| exprs).chain(&filter).all(is_pure_expr);
+    Ok(Some(ChangeKind::Modify { table: t, filter, set, keeps_old, patch, pk_eq, pure }))
 }
 
-/// UPDATE, po którym nikt nie potrzebuje całego wiersza ([`SharedChange::patch`]): nowe wartości są wstawiane w zapisaną postać.
+#[derive(Default)]
+struct ChangeScratch {
+    row: Vec<Value>,
+    new: Vec<Value>,
+    key: Vec<u8>,
+    encoded: Vec<u8>,
+    idx_key: Vec<u8>,
+    idx_val: Vec<u8>,
+}
+
+thread_local! {
+    static CHANGE_SCRATCH: RefCell<ChangeScratch> = RefCell::new(ChangeScratch::default());
+}
+
+/// Bufor na czas jednego wykonania `insert_cached` / `patch_pk_one`; zawsze czyści `row`/`new`, żeby nie trzymać wartości w TLS.
+fn with_scratch<T>(f: impl FnOnce(&mut ChangeScratch) -> Result<T>) -> Result<T> {
+    struct Clear<'a>(&'a mut ChangeScratch);
+    impl Drop for Clear<'_> {
+        fn drop(&mut self) {
+            self.0.row.clear();
+            self.0.new.clear();
+        }
+    }
+    CHANGE_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let c = Clear(&mut guard);
+            f(c.0)
+        } else {
+            let mut local = ChangeScratch::default();
+            f(&mut local)
+        }
+    })
+}
+
+/// Szybki jednowierszowy UPDATE po pełnym kluczu głównym w `patch_rows`. `Ok(None)` = zejście do `matching_raw`.
+#[allow(clippy::too_many_arguments)]
+fn patch_pk_one(
+    w: &mut WriteView,
+    env: Env,
+    t: &Table,
+    filter: &Bound,
+    pk_eq: &[Bound],
+    columns: Columns,
+    set: &[usize],
+    exprs: &[Bound],
+    pure: bool,
+) -> Result<Option<u64>> {
+    if !pure {
+        return Ok(None);
+    }
+    enum PatchStep {
+        Skip,
+        Write,
+        BadNull(Vec<u8>),
+    }
+    with_scratch(|sc| {
+        let p = ParamsOnly(env.params);
+        sc.key.clear();
+        for (&pk, e) in t.primary_key.iter().zip(pk_eq) {
+            let Some(v) = access::key_value(e, t.columns[pk].ty, Some(&p))? else {
+                return Ok(None);
+            };
+            if v.is_null() {
+                return Ok(Some(0));
+            }
+            push_key_collated(&mut sc.key, &v, &t.columns[pk].collation);
+        }
+        let step = BTree::new(&mut *w, t.tree()).get_with(&sc.key, |raw| {
+            decode_columns_into(&mut sc.row, t, &sc.key, raw, columns)?;
+            if eval_bool(filter, &sc.row, Some(&p))? != Some(true) {
+                return Ok(PatchStep::Skip);
+            }
+            sc.new.clear();
+            for e in exprs {
+                sc.new.push(eval(e, &sc.row, Some(&p))?.into_owned());
+            }
+            if set.iter().zip(&sc.new).any(|(&c, v)| v.is_null() && t.columns[c].not_null) {
+                return Ok(PatchStep::BadNull(raw.to_vec()));
+            }
+            sc.encoded.clear();
+            patch_row_into(&mut sc.encoded, t, raw, set, &sc.new)?;
+            Ok(PatchStep::Write)
+        })?;
+        match step {
+            None | Some(PatchStep::Skip) => Ok(Some(0)),
+            Some(PatchStep::BadNull(raw)) => {
+                if rowlock::active() {
+                    rowlock::write(&t.name, &sc.key, Mode::NoKeyUpdate)?;
+                }
+                let mut full = decode_row(t, &sc.key, &raw)?;
+                set.iter().zip(&sc.new).for_each(|(&c, v)| full[c] = v.clone());
+                check_row(w, env, t, &Checks::default(), &full)?;
+                unreachable!("NOT NULL violation must error");
+            }
+            Some(PatchStep::Write) => {
+                if rowlock::active() {
+                    rowlock::write(&t.name, &sc.key, Mode::NoKeyUpdate)?;
+                }
+                env.touch(t, &sc.key);
+                // `get_with` zapamiętał liść i pozycję komórki w `recent_leaf` – `insert` trafia prosto w stronę
+                BTree::new(&mut *w, t.tree()).insert(&sc.key, &sc.encoded)?;
+                Ok(Some(1))
+            }
+        }
+    })
+}
+
+/// UPDATE, po którym nikt nie potrzebuje całego wiersza ([`ChangeKind::Modify::patch`]): nowe wartości są wstawiane w zapisaną postać.
 /// Kolejność jak w [`update_rows`]: najpierw wszystkie wyrażenia, potem blokady wierszy, na końcu sprawdzenia i zapisy po kolei.
-fn patch_rows(w: &mut WriteView, env: Env, c: &SharedChange, columns: Columns, set: &[usize], exprs: &[Bound]) -> Result<u64> {
-    let t = &c.table;
+#[allow(clippy::too_many_arguments)]
+fn patch_rows(
+    w: &mut WriteView,
+    env: Env,
+    t: &Table,
+    filter: Option<&Bound>,
+    pk_eq: Option<&[Bound]>,
+    columns: Columns,
+    set: &[usize],
+    exprs: &[Bound],
+    pure: bool,
+) -> Result<u64> {
+    if let (Some(f), Some(pk)) = (filter, pk_eq)
+        && let Some(count) = patch_pk_one(w, env, t, f, pk, columns, set, exprs, pure)?
+    {
+        return Ok(count);
+    }
     let cx = env.cx_with(Source::Borrowed(w), Cow::Borrowed(env.params));
-    let mut rows = cx.matching_raw(t, c.filter.as_ref(), columns)?;
+    let mut rows = cx.matching_raw(t, filter, columns)?;
     for (_, _, row) in &mut rows {
         let new = exprs.iter().map(|e| Ok(eval(e, row, Some(&cx))?.into_owned())).collect::<Result<_>>()?;
         *row = new; // od teraz wartości kolumn `set`
@@ -2115,20 +2432,141 @@ fn patch_rows(w: &mut WriteView, env: Env, c: &SharedChange, columns: Columns, s
     Ok(rows.len() as u64)
 }
 
-/// Wykonuje zapamiętany UPDATE lub DELETE – tak samo jak [`update`] i [`delete`], tylko bez wiązania.
+/// Wstawia pojedynczy wiersz z buforów `sc` (wspólna ścieżka `insert_cached` dla `direct_row` i pętli ogólnej).
+#[allow(clippy::too_many_arguments)]
+fn write_cached_row(
+    w: &mut WriteView,
+    env: Env,
+    t: &Arc<Table>,
+    checks_list: &[Bound],
+    checks_call: bool,
+    direct: Option<&[Value]>,
+    next_id: &mut u64,
+    sc: &mut ChangeScratch,
+) -> Result<()> {
+    let row = direct.unwrap_or(&sc.row);
+    if !checks_list.is_empty() || t.columns.iter().zip(row).any(|(c, v)| c.not_null && v.is_null()) {
+        check_row_slice(w, env, t, checks_list, checks_call, row)?;
+    }
+    if t.primary_key.is_empty() {
+        sc.key.clear();
+        sc.key.extend_from_slice(&next_id.to_be_bytes());
+        *next_id += 1;
+    } else {
+        row_key_into(&mut sc.key, t, row);
+        if sc.key.len() > MAX_KEY_SIZE {
+            let msg = format!("primary key value is {} bytes long, maximum is {MAX_KEY_SIZE}", sc.key.len());
+            return Err(sql_err("54000", msg));
+        }
+    }
+    sc.encoded.clear();
+    encode_row_into(&mut sc.encoded, t, row);
+    if !BTree::new(&mut *w, t.tree()).insert_new(&sc.key, &sc.encoded)? {
+        return Err(duplicate(t, &t.pk_name, &t.primary_key, row));
+    }
+    for ix in &t.indexes {
+        add_index_entry_into(w, env, t, ix, &sc.key, row, &mut sc.idx_key, &mut sc.idx_val)?;
+    }
+    Ok(())
+}
+
+/// Czy parametry można użyć bezpośrednio jako wiersz (`VARCHAR(max)` musi zmieścić się w bajtach – wtedy na pewno też w znakach
+/// i nie ma obcinanych spacji)?
+fn fits_direct(params: &[Value], limits: &[Option<u32>]) -> bool {
+    params.len() >= limits.len()
+        && params.iter().zip(limits).all(|(v, lim)| match (lim, v) {
+            (None, _) | (Some(_), Value::Null) => true,
+            // bajty UTF-8 >= liczba znaków: jeśli `s.len() <= max`, tekst na pewno się mieści i nie ma co obcinać
+            (Some(max), Value::Text(s)) => s.len() <= *max as usize,
+            (Some(_), _) => false,
+        })
+}
+
+/// Wykonuje zapamiętany prosty `INSERT` – bez wiązania i z buforami TLS współdzielonymi między wierszami i indeksami.
+#[allow(clippy::too_many_arguments)]
+fn insert_cached(
+    w: &mut WriteView,
+    env: Env,
+    t: &Arc<Table>,
+    targets: &[usize],
+    rows: &[Vec<Bound>],
+    checks_list: &[Bound],
+    checks_call: bool,
+    pure: bool,
+    direct_row: Option<&[Option<u32>]>,
+) -> Result<Outcome> {
+    with_scratch(|sc| {
+        let mut next_id = if t.primary_key.is_empty() { next_row_id(&mut BTree::new(&mut *w, t.tree()))? } else { 0 };
+        let checks_fk = t.checks_writes();
+        if let Some(limits) = direct_row
+            && fits_direct(env.params, limits)
+        {
+            let row = &env.params[..limits.len()];
+            write_cached_row(w, env, t, checks_list, checks_call, Some(row), &mut next_id, sc)?;
+            if checks_fk {
+                let mut effects = Effects::default();
+                effects.written(t, std::iter::once((None, row)));
+                if !effects.is_empty() {
+                    env.settle(w, effects)?;
+                }
+            }
+            return Ok(Outcome { count: 1, rows: None, derivs: Vec::new() });
+        }
+        sc.row.clear();
+        sc.row.resize(t.columns.len(), Value::Null);
+        let mut written: Vec<Vec<Value>> = Vec::new();
+        let mut count = 0u64;
+        for exprs in rows {
+            for (&c, e) in targets.iter().zip(exprs) {
+                sc.row[c] = match e {
+                    Bound::Const(v) => v.clone(),
+                    Bound::Param(i) => env.params[*i].clone(),
+                    e if pure => eval(e, &[], Some(&ParamsOnly(env.params)))?.into_owned(),
+                    e => {
+                        let cx = env.cx_with(Source::Borrowed(w), Cow::Borrowed(env.params));
+                        eval(e, &[], Some(&cx))?.into_owned()
+                    }
+                };
+            }
+            write_cached_row(w, env, t, checks_list, checks_call, None, &mut next_id, sc)?;
+            count += 1;
+            if checks_fk {
+                written.push(sc.row.clone());
+            }
+        }
+        if checks_fk && !written.is_empty() {
+            let mut effects = Effects::default();
+            effects.written(t, written.iter().map(|new| (None, new.as_slice())));
+            if !effects.is_empty() {
+                env.settle(w, effects)?;
+            }
+        }
+        Ok(Outcome { count, rows: None, derivs: Vec::new() })
+    })
+}
+
+/// Wykonuje zapamiętany INSERT, UPDATE lub DELETE – tak samo jak [`insert`], [`update`] i [`delete`], tylko bez wiązania.
 fn change(w: &mut WriteView, env: Env, c: &SharedChange) -> Result<Outcome> {
-    if let (Some(columns), Some((set, exprs))) = (c.patch, &c.set) {
-        let count = patch_rows(w, env, c, columns, set, exprs)?;
+    let (table, filter, set, keeps_old, patch, pk_eq, pure) = match &c.kind {
+        ChangeKind::Insert { table, targets, rows, checks, checks_call, pure, direct_row } => {
+            return insert_cached(w, env, table, targets, rows, checks, *checks_call, *pure, direct_row.as_deref());
+        }
+        ChangeKind::Modify { table, filter, set, keeps_old, patch, pk_eq, pure } => {
+            (table, filter, set, *keeps_old, *patch, pk_eq.as_deref(), *pure)
+        }
+    };
+    if let (Some(columns), Some((set, exprs))) = (patch, set) {
+        let count = patch_rows(w, env, table, filter.as_ref(), pk_eq, columns, set, exprs, pure)?;
         return Ok(Outcome { count, rows: None, derivs: Vec::new() });
     }
     let cx = env.cx_with(Source::Borrowed(w), Cow::Borrowed(env.params));
-    let found = cx.matching(&c.table, c.filter.as_ref(), &|_| true, usize::MAX)?;
+    let found = cx.matching(table, filter.as_ref(), &|_| true, usize::MAX)?;
     let count = found.len() as u64;
     let mut effects = Effects::default();
-    match &c.set {
+    match set {
         None => {
             drop(cx);
-            delete_rows(w, env, &c.table, found, &mut effects)?;
+            delete_rows(w, env, table, found, &mut effects)?;
         }
         Some((columns, exprs)) => {
             let mut rows = Vec::with_capacity(found.len());
@@ -2139,14 +2577,14 @@ fn change(w: &mut WriteView, env: Env, c: &SharedChange) -> Result<Outcome> {
                 for e in exprs {
                     values.push(eval(e, &new, Some(&cx))?.into_owned());
                 }
-                let old = if c.keeps_old { new.clone() } else { Vec::new() };
+                let old = if keeps_old { new.clone() } else { Vec::new() };
                 for (&c, v) in columns.iter().zip(values.drain(..)) {
                     new[c] = v;
                 }
                 rows.push((key, old, new));
             }
             drop(cx);
-            update_rows(w, env, &c.table, columns, rows, &mut effects)?;
+            update_rows(w, env, table, columns, rows, &mut effects)?;
         }
     }
     env.settle(w, effects)?;
@@ -2409,7 +2847,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
         && filter.is_none()
         && returning.is_empty()
         && env.changes.is_none()
-        && t.triggers.is_empty()
+        && !t.triggers.iter().any(|tr| !tr.disabled)
         && env.shared.objects.referrers(w, env.private, &t.name)?.is_empty()
     {
         rowlock::table(&t.name)?;

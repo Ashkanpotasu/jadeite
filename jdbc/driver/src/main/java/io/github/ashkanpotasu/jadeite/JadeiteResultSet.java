@@ -115,9 +115,22 @@ final class JadeiteResultSet implements ResultSet {
 
     /** Wynik w pamięci bez kursora natywnego (dla {@link JadeiteArray#getResultSet()}). */
     static JadeiteResultSet inMemory(Wire.Column[] columns, List<Object[]> data) {
-        JadeiteResultSet rs = new JadeiteResultSet(null, columns);
+        return inMemory(null, columns, data);
+    }
+
+    /** Wynik w pamięci powiązany z instrukcją (dla parametrów wyjściowych {@link JadeiteCallableStatement}). */
+    static JadeiteResultSet inMemory(JadeiteStatement stmt, Wire.Column[] columns, List<Object[]> data) {
+        JadeiteResultSet rs = new JadeiteResultSet(stmt, columns);
         rs.rows.addAll(data);
         return rs;
+    }
+
+    Wire.Column[] columns() {
+        return columns;
+    }
+
+    Object[] currentRowValues() {
+        return row;
     }
 
     private JadeiteResultSet(JadeiteStatement stmt, Wire.Column[] columns) {
@@ -924,7 +937,7 @@ final class JadeiteResultSet implements ResultSet {
     @Override
     public Statement getStatement() throws SQLException {
         checkOpen();
-        return stmt.visible;
+        return stmt;
     }
 
     @Override

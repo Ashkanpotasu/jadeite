@@ -1606,7 +1606,7 @@ impl<'a> Binder<'a> {
                 }
                 typed(Bound::Like(Box::new(LikeExpr { expr: l, pattern: r, escape, not: *not, ci: *ci, collation })), BOOL)
             }
-            Expr::SimilarTo { expr, pattern, not, pos } => {
+            Expr::SimilarTo { expr, pattern, escape, not, pos } => {
                 let (l, r) = (self.bind(expr)?, self.bind(pattern)?);
                 let text = |e: Typed| match e.1 {
                     Ty::Unknown => {
@@ -1618,11 +1618,18 @@ impl<'a> Binder<'a> {
                 };
                 let (lb, ld) = text(l)?;
                 let (rb, rd) = text(r)?;
-                let collation = at(ld.combine(&rd)?.resolve("regular expression"), *pos)?;
+                let mut deriv = ld.combine(&rd)?;
+                let mut args = vec![lb, rb];
+                if let Some(esc) = escape {
+                    let (eb, ed) = text(self.bind(esc)?)?;
+                    deriv = deriv.combine(&ed)?;
+                    args.push(eb);
+                }
+                let collation = at(deriv.resolve("regular expression"), *pos)?;
                 if !collation.is_deterministic() {
                     return Err(sql_err_at("0A000", "nondeterministic collations are not supported for regular expressions", *pos));
                 }
-                let call = func::Call { f: func::Scalar::SimilarTo { neg: *not }, args: vec![lb, rb], collation: Collation::default(), stable: false };
+                let call = func::Call { f: func::Scalar::SimilarTo { neg: *not }, args, collation: Collation::default(), stable: false };
                 typed(Bound::Call(Box::new(call)), BOOL)
             }
             Expr::In { expr, list, not, pos } => {

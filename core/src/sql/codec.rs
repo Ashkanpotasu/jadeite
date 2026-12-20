@@ -302,53 +302,87 @@ pub fn index_entries(t: &Table, ix: &Index, row: &[Value], row_key: &[u8], cx: S
 /// Wpis indeksu dla wiersza: (klucz, wartość). `None`, gdy wiersz nie spełnia warunku indeksu
 /// częściowego. Błąd = wyrażenie indeksu nie dało się policzyć dla tego wiersza.
 pub fn index_entry(t: &Table, ix: &Index, row: &[Value], row_key: &[u8], cx: Subqueries) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let mut key = Vec::with_capacity(32);
+    let mut val = Vec::new();
+    if index_entry_into(t, ix, row, row_key, cx, &mut key, &mut val)? {
+        Ok(Some((key, val)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Jak [`index_entry`], ale zapisuje klucz i wartość do podanych buforów (pętla INSERT bez alokacji na wpis).
+/// Zwraca `false`, gdy wiersz nie spełnia warunku indeksu częściowego.
+pub fn index_entry_into(
+    t: &Table,
+    ix: &Index,
+    row: &[Value],
+    row_key: &[u8],
+    cx: Subqueries,
+    key: &mut Vec<u8>,
+    val: &mut Vec<u8>,
+) -> Result<bool> {
     if let Some(p) = &ix.predicate
         && !p.holds(row, cx)?
     {
-        return Ok(None);
+        return Ok(false);
     }
-    let mut key = Vec::with_capacity(32);
+    key.clear();
+    val.clear();
     let mut nulls = false;
     if ix.columns.is_empty() {
         for (i, v) in part_values(ix, row, cx)?.iter().enumerate() {
             nulls |= v.is_null();
-            push_part(&mut key, v, ix, i);
+            push_part(key, v, ix, i);
         }
     } else {
         // zwykły indeks bez kopii wartości
         for (i, &c) in ix.columns.iter().enumerate() {
             nulls |= row[c].is_null();
-            push_part(&mut key, &row[c], ix, i);
+            push_part(key, &row[c], ix, i);
         }
     }
     let in_key = !ix.unique || nulls;
-    let short = if ix.compact { Some(short_row_key(t, ix, row, row_key)?) } else { None };
-    let row_key = short.as_deref().unwrap_or(row_key);
     // INCLUDE: kolumny przechowywane we wpisie (nie w kluczu); klucz wiersza z przedrostkiem długości
-    let value = if ix.include.is_empty() {
-        Vec::new()
-    } else {
-        let mut v = Vec::new();
+    if !ix.include.is_empty() {
         // w krótkim zapisie klucz wiersza jest raz: tu albo na końcu klucza
-        let here = if ix.compact && in_key { &[][..] } else { row_key };
-        put_varint(&mut v, here.len() as u64);
-        v.extend(here);
+        if ix.compact && in_key {
+            put_varint(val, 0);
+        } else if ix.compact {
+            let mut short = Vec::with_capacity(16);
+            push_short_row_key(t, ix, row, row_key, &mut short)?;
+            put_varint(val, short.len() as u64);
+            val.extend(short);
+        } else {
+            put_varint(val, row_key.len() as u64);
+            val.extend(row_key);
+        }
         for &c in &ix.include {
             match &row[c] {
-                Value::Null => v.push(0),
+                Value::Null => val.push(0),
                 x => {
-                    v.push(1);
-                    put_value(&mut v, x);
+                    val.push(1);
+                    put_value(val, x);
                 }
             }
         }
-        v
-    };
-    if !in_key {
-        return Ok(Some((key, if ix.include.is_empty() { row_key.to_vec() } else { value })));
     }
-    key.extend(row_key);
-    Ok(Some((key, value)))
+    if !in_key {
+        if ix.include.is_empty() {
+            if ix.compact {
+                push_short_row_key(t, ix, row, row_key, val)?;
+            } else {
+                val.extend(row_key);
+            }
+        }
+        return Ok(true);
+    }
+    if ix.compact {
+        push_short_row_key(t, ix, row, row_key, key)?;
+    } else {
+        key.extend(row_key);
+    }
+    Ok(true)
 }
 
 /// Początek wpisów indeksu o tych wartościach wszystkich części (bez klucza wiersza).
@@ -365,19 +399,18 @@ fn part_of(t: &Table, ix: &Index, c: usize) -> Option<usize> {
     })
 }
 
-/// Klucz wiersza bez kolumn, które indeks już ma (krótki zapis).
-fn short_row_key(t: &Table, ix: &Index, row: &[Value], row_key: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(16);
+/// Dopisuje klucz wiersza bez kolumn, które indeks już ma (krótki zapis) do `out`.
+fn push_short_row_key(t: &Table, ix: &Index, row: &[Value], row_key: &[u8], out: &mut Vec<u8>) -> Result<()> {
     if t.primary_key.is_empty() {
-        push_int(&mut out, u64::from_be_bytes(Reader(row_key).array()?) as i64); // ukryty numer wiersza
+        push_int(out, u64::from_be_bytes(Reader(row_key).array()?) as i64); // ukryty numer wiersza
     }
     for &c in t.primary_key.iter().filter(|&&c| part_of(t, ix, c).is_none()) {
         match &row[c] {
-            v if is_integer(t.columns[c].ty) => push_int(&mut out, integer(v)),
-            v => push_key_collated(&mut out, v, &t.columns[c].collation),
+            v if is_integer(t.columns[c].ty) => push_int(out, integer(v)),
+            v => push_key_collated(out, v, &t.columns[c].collation),
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Krótki klucz wiersza trzymany na stosie (do 64 B: BIGINT, UUID, klucze złożone), żeby odczyt
@@ -525,10 +558,16 @@ fn full_target<'a>(t: &Table, ix: &Index, key: &'a [u8], value: &'a [u8]) -> Res
 /// Klucz wiersza (tabela z kluczem głównym).
 pub fn row_key(table: &Table, row: &[Value]) -> Vec<u8> {
     let mut out = Vec::with_capacity(16);
-    for &c in &table.primary_key {
-        push_key_collated(&mut out, &row[c], &table.columns[c].collation);
-    }
+    row_key_into(&mut out, table, row);
     out
+}
+
+/// Jak [`row_key`], ale zapisuje do podanego bufora (pętla INSERT bez alokacji na wiersz).
+pub fn row_key_into(out: &mut Vec<u8>, table: &Table, row: &[Value]) {
+    out.clear();
+    for &c in &table.primary_key {
+        push_key_collated(out, &row[c], &table.columns[c].collation);
+    }
 }
 
 pub fn put_varint(out: &mut Vec<u8>, mut n: u64) {
@@ -995,11 +1034,18 @@ pub fn decode_row(table: &Table, key: &[u8], value: &[u8]) -> Result<Vec<Value>>
 /// Jak [`decode_row`], ale kolumny spoza `columns` mogą zostać NULL-em: zapytanie ich nie czyta, więc szkoda czasu
 /// na kopiowanie tekstów.
 pub fn decode_columns(table: &Table, key: &[u8], value: &[u8], columns: Columns) -> Result<Vec<Value>> {
+    let mut row = Vec::with_capacity(table.columns.len());
+    decode_columns_into(&mut row, table, key, value, columns)?;
+    Ok(row)
+}
+
+/// Jak [`decode_columns`], ale zapisuje do podanego bufora (pętla UPDATE bez alokacji na wiersz).
+pub fn decode_columns_into(row: &mut Vec<Value>, table: &Table, key: &[u8], value: &[u8], columns: Columns) -> Result<()> {
     let needed = |c: usize| columns == ALL_COLUMNS || (c < 64 && columns >> c & 1 == 1);
     // `stored` rośnie, więc za ostatnią potrzebną kolumną można przerwać
     let end = if columns == ALL_COLUMNS { usize::MAX } else { 64 - columns.leading_zeros() as usize };
-    // nie `vec![Value::Null; n]`: klonowanie wartości jest tu kilka razy droższe
-    let mut row: Vec<Value> = std::iter::repeat_with(|| Value::Null).take(table.columns.len()).collect();
+    row.clear();
+    row.resize_with(table.columns.len(), || Value::Null);
     let mut k = Reader(key);
     if table.primary_key.is_empty() {
         k.array::<8>()?;
@@ -1037,7 +1083,7 @@ pub fn decode_columns(table: &Table, key: &[u8], value: &[u8], columns: Columns)
     if table.primary_key.iter().any(|&c| row[c].is_null() && needed(c)) {
         return Err(corrupt());
     }
-    Ok(row)
+    Ok(())
 }
 
 #[cfg(test)]

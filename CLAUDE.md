@@ -140,12 +140,11 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
    (istniejąca baza w pliku `baza` wyglądałaby po aktualizacji na pustą).
 3. Funkcje, wyzwalacze i procedury, cały PL/pgSQL (decyzja właściciela, 19 grudnia 2026; kroki 21c–21i w `docs/triggers.md`): ✅ **21c** funkcje w języku SQL, ✅ **21d** PL/pgSQL, który liczy i czyta, ✅ **21e** wyzwalacze `BEFORE ... FOR EACH ROW`, ✅ **21f** zmiany danych w funkcjach, wyzwalacze `AFTER` i `STATEMENT`, kaskady, limit głębokości, ✅ **21g** `EXCEPTION`, `EXECUTE`, kursory, `DO`, procedury i `CALL`, ✅ **21h1** `SETOF`/`TABLE`, `OUT`, `DEFAULT`, `VARIADIC`, argumenty z nazwą, ✅ **21h2** funkcje w `DEFAULT`, `CHECK`, indeksach, `USING` i `WHEN`, ✅ **21h3** wyzwalacze `INSTEAD OF`, `CONSTRAINT TRIGGER`, `TRUNCATE` i `REFERENCING`, ✅ **21i** mierzenie stosu wątku, kontekst błędów z numerem linii, `SQLWarning`, cache `IF [NOT] EXISTS`, metadane JDBC, test losowy wyzwalaczy, sondy PG i pomiary wydajności.
 
+4. ✅ **21j** `ALTER TABLE ... ENABLE | DISABLE TRIGGER { name | ALL | USER }`, JDBC `CallableStatement` (`{call ...}`, `{? = call ...}`, `OUT`/`INOUT` po indeksie i po nazwie), `SIMILAR TO ... ESCAPE` i kody błędów `22019`/`22025` + dodatkowe sondy zgodności regex/regexp/triggers (czekają na świeży artefakt `postgres-expected`), oraz optymalizacja `UPDATE` po PK (`BTree::get_with` + `ParamsOnly` + `Prepared` w `Conn::described`: 824 tys. → **1,04 mln/s**, szybciej niż SQLite) i prostego `INSERT` (`ChangeKind::Insert` + `direct_row` + `index_entry_into` + reuse `Params` we wsadzie: 511 → 523 tys./s) (20 grudnia 2026).
+
 Poza planem: dialekt MariaDB, Java 8/11, kilku piszących naraz.
 
-Pomysły bez kolejności: wobec SQLite najsłabszy jest UPDATE (1,07×); dodatkowe sondy zgodności CI dla regex
-(dopisać do `regex.sql`/`regexp.sql` razem z nowym artefaktem `postgres-expected`): lookbehind `(?<=a)b`/`(?<!a)b`,
-`***:a\.b` vs `***=a\.b`, `(?#komentarz)`, `a{1`/`a{`/`a{2}`, `SIMILAR TO` (`%`, `_`, klasy, grupy, `{n}`, eskap),
-`substring FOR` (z/bez markerów, zły escape), `regexp_instr` occurrence 2/3, split/count z `g`, replacement `\0`/`\1\2`.
+Pomysły bez kolejności: dalsze profilowanie zapisu masowego `bulk insert, 2 indexes` (523 tys./s wobec SQLite 572 tys./s).
 
 Java 8 i 11 bez decyzji: odłożone, aż ktoś o nie poprosi (koszty w [`docs/older-java.md`](docs/older-java.md)).
 
@@ -1066,7 +1065,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   ściśliwość danych (atak typu CRIME, gdy w jednej wartości są sekret i dane atakującego) – udokumentowane w README.
 
 ### Znane ograniczenia
-- JDBC: brak składni `{call ...}` i parametrów wyjściowych (procedurę woła zwykłe `CALL p(?)`; `prepareCall` tylko dla zwykłego SQL, `PlainCall`), wyników przewijanych
+- JDBC: brak nazwanych parametrów wejściowych i rejestracji `OUT` po nazwie w `CallableStatement` (`{call ...}`, `{? = call ...}`, `OUT`/`INOUT` i `getXxx(String)` działają od 0.9.0, 21j), wyników przewijanych
   i modyfikowalnych, sekwencji `{fn ...}`; `Blob`/`Clob` to kopie całej wartości w pamięci (`bytea`/`text`, bez dużych obiektów `oid`); `busyTimeout`
   i inne ustawienia są wspólne dla bazy (bierze je pierwsze połączenie); `date_trunc(.., ?)` z `java.sql.Timestamp` liczy
   na czasie lokalnym JVM (świadomie: sesja jest w UTC, a pgjdbc ustawia jej strefę JVM); lokalny `./mvnw package` wkłada do JAR-a tylko bibliotekę bieżącego
@@ -1086,7 +1085,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   patologiczne wzorce (`(a*)*b`) są wolne;
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
 - Funkcje użytkownika (21c–21i): w `CHECK`, indeksie, `USING` i `WHEN` tylko czytają (zapis → `0A000`); `LANGUAGE sql` (jedna lub więcej instrukcji, w tym DML i sekwencje w `VOLATILE`) albo PL/pgSQL; `SELECT` wywołujący funkcję piszącą dostaje pisarza (`Shared::calls_writer` z bezblokadowym `Objects::no_writing_version`, `Db::describe().writes`, `ReadTransaction` → `25006`); głębokość rekurencji zależy od rozmiaru stosu wątku (`core/src/stack.rs`, w Javie `-Xss`; stały limit zapasowy, gdy system nie podaje granic) → `54001`; w `RETURNING` tylko `IMMUTABLE`; funkcji wbudowanej nie można przeciążyć. Wynik z kilkoma kolumnami działa tylko w FROM (brak typu rekordowego), `RETURNS record` wymaga parametrów `OUT`, wiersze są zbierane w pamięci, a funkcja `SETOF` w `INSERT ... VALUES` → `0A000`.
-- Wyzwalacze: limit głębokości `MAX_TRIGGER_DEPTH = 32` (`54001`); brak `ENABLE`/`DISABLE TRIGGER` i `CREATE CONSTRAINT TRIGGER ... FROM tabela` (`0A000`); wiersze tabel przejściowych i odłożonych wywołań są w pamięci; kaskady działają przed wyzwalaczami `AFTER`, a nie na zmianę z nimi według nazw jak w PostgreSQL.
+- Wyzwalacze: limit głębokości `MAX_TRIGGER_DEPTH = 32` (`54001`); `ENABLE`/`DISABLE TRIGGER { name | ALL | USER }` działa (21j, bit 64 w flagach formatu 24); brak `ENABLE REPLICA`/`ALWAYS TRIGGER` i `CREATE CONSTRAINT TRIGGER ... FROM tabela` (`0A000`); wiersze tabel przejściowych i odłożonych wywołań są w pamięci; kaskady działają przed wyzwalaczami `AFTER`, a nie na zmianę z nimi według nazw jak w PostgreSQL.
 - PL/pgSQL (21d–21i): brak rekordu jako całej wartości w wyrażeniu (`RETURN (1, 2)` → `0A000`); kursor liczy cały wynik przy `OPEN` i nie wychodzi poza funkcję (bez `refcursor` w argumentach i wyniku); `EXECUTE` bez `SET` (także `SET CONSTRAINTS`), `SAVEPOINT`, `VACUUM`, `BACKUP`. Komunikaty `RAISE NOTICE`/`INFO`/`WARNING` idą do JDBC jako `SQLWarning`, błędy podają numer linii (`Where:`, `PG_EXCEPTION_CONTEXT`), a `IF [NOT] EXISTS (SELECT ...)` pamięta plan (`ReadyPlan::Exists`). Sondy zgodności CI: `routines.sql` i `triggers.sql` (czekają na artefakt `postgres-expected`).
 - Funkcje w FROM: brak `ROWS FROM(...)`. W liście SELECT (20e) nie działają funkcje z kilkoma kolumnami (`jsonb_each`), bo nie mamy typu rekordowego (`0A000`); `INSERT ... VALUES` z taką funkcją i `DEFAULT` w tym samym wierszu → `0A000`.
   `LATERAL (SELECT ...)` nie może czytać zapytania zewnętrznego dalej niż tabele po lewej (`0A000`).

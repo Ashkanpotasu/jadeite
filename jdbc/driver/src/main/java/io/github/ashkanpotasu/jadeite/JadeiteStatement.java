@@ -39,8 +39,6 @@ class JadeiteStatement implements Statement {
     boolean catalog;
     int queryTimeout;
     private boolean closeOnCompletion;
-    /** Instrukcja, którą widzi aplikacja: ta albo opakowana przez {@link PlainCall}. */
-    Statement visible = this;
     private final List<String> batch = new ArrayList<>();
 
     JadeiteStatement(JadeiteConnection conn) {

@@ -1154,14 +1154,25 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         .unwrap_or(Value::Null),
         Scalar::SubstringRegex => super::regex::substring_regex(s(0), s(1))?.map(Value::Text).unwrap_or(Value::Null),
         Scalar::SimilarTo { neg } => {
-            let are = super::regex::sql_regex(s(1), '\\', false)?;
+            let esc = match v.get(2) {
+                None => Some('\\'),
+                Some(_) => {
+                    let mut chars = s(2).chars();
+                    match (chars.next(), chars.next()) {
+                        (None, None) => None,
+                        (Some(c), None) => Some(c),
+                        _ => return Err(sql_err("22019", "invalid escape string")),
+                    }
+                }
+            };
+            let are = super::regex::sql_regex(s(1), esc, false)?;
             let re = super::regex::compile(&are, false)?;
             Value::Boolean(re.is_match(s(0))? != neg)
         }
         Scalar::SubstringEscape => {
             let mut esc = s(2).chars();
-            let e = esc.next().filter(|_| esc.next().is_none()).ok_or_else(|| sql_err("22023", "invalid escape string"))?;
-            let are = super::regex::sql_regex(s(1), e, true)?;
+            let e = esc.next().filter(|_| esc.next().is_none()).ok_or_else(|| sql_err("22019", "invalid escape string"))?;
+            let are = super::regex::sql_regex(s(1), Some(e), true)?;
             let re = super::regex::compile(&are, false)?;
             match re.find_from(s(0), 0)? {
                 Some(m) if re.ncap() > 0 => m.cap(s(0), 1).map(|t| Value::Text(t.to_string())).unwrap_or(Value::Null),

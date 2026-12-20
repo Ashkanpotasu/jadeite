@@ -38,12 +38,12 @@ import java.util.List;
 import java.util.UUID;
 
 /** Instrukcja z parametrami {@code ?} (zamienianymi na {@code $n}); tekst jest parsowany raz i pamiętany w bazie. */
-final class JadeitePreparedStatement extends JadeiteStatement implements PreparedStatement {
-    private static final Object UNSET = new Object();
+class JadeitePreparedStatement extends JadeiteStatement implements PreparedStatement {
+    static final Object UNSET = new Object();
 
-    private final String sql;
-    private final String[] returning;
-    private final Object[] params;
+    final String sql;
+    final String[] returning;
+    final Object[] params;
     /** Najwięcej bajtów parametrów w jednym wywołaniu biblioteki natywnej (tablica w Javie nie może mieć ponad 2 GiB). */
     private static final int BATCH_PART = 16 << 20;
     /** Zakodowane parametry kolejnych wierszy wsadu (kodowanie raz, przy {@code addBatch}). */
@@ -58,7 +58,15 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
         Arrays.fill(params, UNSET);
     }
 
-    private byte[] encode(Object[] values) throws SQLException {
+    JadeitePreparedStatement(JadeiteConnection conn, String translatedSql, int paramCount, String[] returning) {
+        super(conn);
+        this.sql = translatedSql;
+        this.returning = returning;
+        this.params = new Object[paramCount];
+        Arrays.fill(params, UNSET);
+    }
+
+    byte[] encode(Object[] values) throws SQLException {
         Wire.Writer w = new Wire.Writer().u32(values.length);
         for (int i = 0; i < values.length; i++) {
             if (values[i] == UNSET) {
@@ -69,7 +77,7 @@ final class JadeitePreparedStatement extends JadeiteStatement implements Prepare
         return w.toArray();
     }
 
-    private void set(int i, Object v) throws SQLException {
+    void set(int i, Object v) throws SQLException {
         checkOpen();
         if (i < 1 || i > params.length) {
             throw new SQLException("The column index is out of range: " + i + ", number of columns: " + params.length + ".", "22023");

@@ -109,19 +109,41 @@ pub struct SharedPlan {
     pub clock: bool,
 }
 
-/// Związany UPDATE albo DELETE na jednej tabeli, bez FROM i RETURNING.
+/// Związany prosty `INSERT`, `UPDATE` albo `DELETE` na jednej tabeli.
 pub struct SharedChange {
     pub key: PlanKey,
-    pub table: Arc<Table>,
-    pub filter: Option<Bound>,
-    /// UPDATE: zmieniane kolumny i ich nowe wartości; DELETE: `None`.
-    pub set: Option<(Vec<usize>, Vec<Bound>)>,
-    /// Czy po zmianie wiersza potrzebne są jeszcze jego stare wartości (indeksy, klucze obce).
-    pub keeps_old: bool,
-    /// UPDATE, który może podmienić kolumny w zapisanym wierszu bez rozpakowywania reszty: kolumny czytane przez WHERE i SET.
-    pub patch: Option<Columns>,
+    pub kind: ChangeKind,
     /// Plan woła funkcję użytkownika, więc `now()` transakcji trzeba ustalić przed wykonaniem (może być `true` na wyrost).
     pub clock: bool,
+}
+
+pub enum ChangeKind {
+    Modify {
+        table: Arc<Table>,
+        filter: Option<Bound>,
+        /// UPDATE: zmieniane kolumny i ich nowe wartości; DELETE: `None`.
+        set: Option<(Vec<usize>, Vec<Bound>)>,
+        /// Czy po zmianie wiersza potrzebne są jeszcze jego stare wartości (indeksy, klucze obce).
+        keeps_old: bool,
+        /// UPDATE, który może podmienić kolumny w zapisanym wierszu bez rozpakowywania reszty: kolumny czytane przez WHERE i SET.
+        patch: Option<Columns>,
+        /// Wartości równości dla każdej kolumny klucza głównego (w kolejności `table.primary_key`), dla szybkiego punktu w `patch_rows`.
+        pk_eq: Option<Vec<Bound>>,
+        /// Brak funkcji użytkownika i podzapytań – można liczyć przez lekkie `ParamsOnly` bez tworzenia `Cx`.
+        pure: bool,
+    },
+    Insert {
+        table: Arc<Table>,
+        targets: Vec<usize>,
+        rows: Vec<Vec<Bound>>,
+        checks: Vec<Bound>,
+        checks_call: bool,
+        /// Brak funkcji użytkownika i podzapytań – można liczyć przez lekkie `ParamsOnly`.
+        pure: bool,
+        /// Pojedynczy wiersz z parametrami dokładnie na pozycjach kolumn `0..n` (opcjonalny limit `VARCHAR(max)`):
+        /// można użyć `&env.params[..n]` bez kopiowania wartości ani napisów.
+        direct_row: Option<Vec<Option<u32>>>,
+    },
 }
 
 /// Plan z podzapytaniem lub WITH przechowuje jego wynik, `now()` jest w planie stałą, a tabele systemowe
@@ -198,11 +220,11 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
             | Expr::Cast { expr: x, .. }
             | Expr::Collate { expr: x, .. }
             | Expr::Named(_, x) => walk_expr(x, calls, tables),
-            Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } | Expr::SimilarTo { expr: left, pattern: right, .. } => {
+            Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {
                 walk_expr(left, calls, tables);
                 walk_expr(right, calls, tables);
             }
-            Expr::Like { expr, pattern, escape, .. } => {
+            Expr::SimilarTo { expr, pattern, escape, .. } | Expr::Like { expr, pattern, escape, .. } => {
                 walk_expr(expr, calls, tables);
                 walk_expr(pattern, calls, tables);
                 if let Some(esc) = escape {
@@ -442,7 +464,7 @@ fn parse_within(sql: &str, outer: usize) -> Result<Parsed> {
     let reusable = match stmt {
         Statement::Select(_) => selects == 1,
         // wartość domyślna kolumny może zależeć od chwili albo brać numer z sekwencji
-        Statement::Update(_) | Statement::Delete { .. } => selects == 0 && !words().any(|w| w == "default"),
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete { .. } => selects == 0 && !words().any(|w| w == "default"),
         _ => false,
     };
     let stable_words = !words().any(|w| NOT_REUSABLE.contains(&w))
@@ -2686,6 +2708,43 @@ impl<'a> Parser<'a> {
                 false => Alter::DropColumn { name, if_exists, cascade },
             });
         }
+        if self.eat_kw("enable") {
+            if self.eat_kw("replica") || self.eat_kw("always") {
+                self.expect_kw("trigger")?;
+                let _ = if self.eat_kw("all") {
+                    TriggerTarget::All
+                } else if self.eat_kw("user") {
+                    TriggerTarget::User
+                } else {
+                    TriggerTarget::Name(self.name()?)
+                };
+                return Err(self.unsupported("ALTER TABLE ... ENABLE REPLICA/ALWAYS TRIGGER"));
+            }
+            if self.eat_kw("trigger") {
+                let target = if self.eat_kw("all") {
+                    TriggerTarget::All
+                } else if self.eat_kw("user") {
+                    TriggerTarget::User
+                } else {
+                    TriggerTarget::Name(self.name()?)
+                };
+                return Ok(Alter::Trigger { target, enable: true });
+            }
+            return Err(self.unsupported("ALTER TABLE ... ENABLE"));
+        }
+        if self.eat_kw("disable") {
+            if self.eat_kw("trigger") {
+                let target = if self.eat_kw("all") {
+                    TriggerTarget::All
+                } else if self.eat_kw("user") {
+                    TriggerTarget::User
+                } else {
+                    TriggerTarget::Name(self.name()?)
+                };
+                return Ok(Alter::Trigger { target, enable: false });
+            }
+            return Err(self.unsupported("ALTER TABLE ... DISABLE"));
+        }
         if !self.eat_kw("alter") {
             let Tok::Word(w) = self.peek() else { return Err(self.unexpected()) };
             return Err(self.unsupported(&format!("ALTER TABLE ... {}", w.to_uppercase())));
@@ -3994,7 +4053,13 @@ impl<'a> Parser<'a> {
         if self.eat_kw("similar") {
             self.expect_kw("to")?;
             let (pattern, h1) = self.expr_bp(bp::RANGE)?;
-            return Ok((Expr::SimilarTo { expr, pattern: bx(pattern), not, pos }, lh.max(h1) + 1));
+            let (escape, h2) = if self.eat_kw("escape") {
+                let (e, h) = self.expr_bp(bp::RANGE)?;
+                (Some(bx(e)), h)
+            } else {
+                (None, 0)
+            };
+            return Ok((Expr::SimilarTo { expr, pattern: bx(pattern), escape, not, pos }, lh.max(h1).max(h2) + 1));
         }
         if self.eat_kw("between") {
             self.reject(&["symmetric"])?;

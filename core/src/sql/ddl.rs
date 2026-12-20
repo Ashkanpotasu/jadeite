@@ -679,6 +679,22 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             names.filter(|n| **n == old.text).for_each(|n| *n = new.text.clone());
             t.checks.sort_by(|a, b| a.name.cmp(&b.name));
         }
+        Alter::Trigger { target, enable } => {
+            env.check_unused(w, &t.name, "alter table")?;
+            match target {
+                TriggerTarget::Name(n) => {
+                    let Some(tr) = t.triggers.iter_mut().find(|tr| tr.name == n.text) else {
+                        return Err(sql_err_at("42704", format!("trigger \"{}\" for table \"{}\" does not exist", n.text, t.name), n.pos));
+                    };
+                    tr.disabled = !*enable;
+                }
+                TriggerTarget::All | TriggerTarget::User => {
+                    for tr in &mut t.triggers {
+                        tr.disabled = !*enable;
+                    }
+                }
+            }
+        }
     }
     catalog::save_table(w, t)
 }
@@ -1832,10 +1848,10 @@ fn expr_uses_collation(e: &Expr, name: &str) -> bool {
         | Expr::IsUnknown { expr: x, .. }
         | Expr::Named(_, x)
         | Expr::Cast { expr: x, .. } => expr_uses_collation(x, name),
-        Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } | Expr::SimilarTo { expr: left, pattern: right, .. } => {
+        Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {
             expr_uses_collation(left, name) || expr_uses_collation(right, name)
         }
-        Expr::Like { expr, pattern, escape, .. } => {
+        Expr::SimilarTo { expr, pattern, escape, .. } | Expr::Like { expr, pattern, escape, .. } => {
             expr_uses_collation(expr, name)
                 || expr_uses_collation(pattern, name)
                 || escape.as_ref().is_some_and(|x| expr_uses_collation(x, name))

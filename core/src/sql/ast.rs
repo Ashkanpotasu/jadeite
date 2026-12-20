@@ -37,7 +37,7 @@ pub enum Expr {
     IsUnknown { expr: Box<Expr>, not: bool },
     Like { expr: Box<Expr>, pattern: Box<Expr>, escape: Option<Box<Expr>>, not: bool, ci: bool, pos: usize },
     /// `x SIMILAR TO wzorzec` (wyrażenia SQL:2003, tłumaczone na ARE).
-    SimilarTo { expr: Box<Expr>, pattern: Box<Expr>, not: bool, pos: usize },
+    SimilarTo { expr: Box<Expr>, pattern: Box<Expr>, escape: Option<Box<Expr>>, not: bool, pos: usize },
     In { expr: Box<Expr>, list: Vec<Expr>, not: bool, pos: usize },
     Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr>, not: bool, pos: usize },
     Cast { expr: Box<Expr>, to: DataType, pos: usize },
@@ -387,6 +387,15 @@ pub enum Alter {
     RenameConstraint(Name, Name),
     /// `ALTER CONSTRAINT nazwa [NOT] DEFERRABLE ...` klucza obcego.
     Constraint { name: Name, defer: Deferral },
+    /// `ENABLE | DISABLE TRIGGER { name | ALL | USER }`.
+    Trigger { target: TriggerTarget, enable: bool },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TriggerTarget {
+    All,
+    User,
+    Name(Name),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -597,9 +606,12 @@ impl Expr {
                     e.visit_columns(f);
                 }
             }
-            Expr::SimilarTo { expr, pattern, .. } => {
+            Expr::SimilarTo { expr, pattern, escape, .. } => {
                 expr.visit_columns(f);
                 pattern.visit_columns(f);
+                if let Some(e) = escape {
+                    e.visit_columns(f);
+                }
             }
             Expr::In { expr, list, .. } => {
                 expr.visit_columns(f);

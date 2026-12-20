@@ -49,7 +49,7 @@ pub fn conjuncts<'b>(e: &'b Bound, out: &mut Vec<&'b Bound>) {
 
 /// Stała zapisana tak jak klucz kolumny typu `ty`. `None`, gdy porównanie wymagałoby
 /// zamiany kolumny (np. kolumna INTEGER z liczbą ułamkową) – wtedy klucz nie pomoże.
-fn key_value(e: &Bound, ty: DataType, cx: Subqueries) -> Result<Option<Value>> {
+pub(super) fn key_value(e: &Bound, ty: DataType, cx: Subqueries) -> Result<Option<Value>> {
     if !e.is_const() {
         return Ok(None);
     }

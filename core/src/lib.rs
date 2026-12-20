@@ -67,7 +67,7 @@ pub use session::Session;
 #[doc(hidden)]
 pub use interrupt::{Interrupt, check_interrupt};
 #[doc(hidden)]
-pub use sql::{Description, Notice, Open, RowsZone, Settled, SessionHandle, SettingsMark, catalog_scope, collect_notices, parse_jsonpath, value_offset};
+pub use sql::{Description, Notice, Open, Prepared, RowsZone, Settled, SessionHandle, SettingsMark, catalog_scope, collect_notices, parse_jsonpath, value_offset};
 pub use sql::{
     Array, ArrayType, BitString, ColumnInfo, DataType, Dimension, HalfVec, IndexInfo, IndexMethod, IndexPart, Interval, IntervalFields, Json, Jsonb, KeyOpt, Numeric,
     Row, RowLock, Rows, SavepointCommand, SparseVec, StatementInfo, TsQuery, TsVector, Value, Vector,
@@ -814,6 +814,33 @@ impl<'db> Transaction<'db> {
                 return scope.command(&p, db.pager.sync_mode())?.ok_or_else(sql::no_rows);
             }
             db.sql.run(view, &p, sql, params, Some(started), &scope.current(), Some(deferred), false)?.1.ok_or_else(sql::no_rows)
+        })
+    }
+
+    /// Przygotowuje instrukcję dla wsadu JDBC: `Some(p)` tylko dla zwykłej zmiany danych/DDL (bez `SELECT`, `CALL`,
+    /// `SAVEPOINT`, `SET`, `VACUUM`, `BACKUP`).
+    #[doc(hidden)]
+    pub fn prepare_for_batch(&mut self, sql: &str, params: &[Value]) -> Result<Option<sql::Prepared>> {
+        let p = self.prepare(sql, params)?;
+        if p.savepoint().is_some()
+            || p.is_select()
+            || p.is_vacuum()
+            || p.is_backup()
+            || p.is_session_command()
+            || p.is_call()
+            || p.returns_rows()
+        {
+            return Ok(None);
+        }
+        Ok(Some(p))
+    }
+
+    /// Wykonuje przygotowaną wcześniej instrukcję wsadu (bez ponownego szukania w pamięci parsera).
+    #[doc(hidden)]
+    pub fn execute_prepared(&mut self, p: &sql::Prepared, sql: &str, params: &[Value]) -> Result<u64> {
+        let (db, started) = (self.db, self.started);
+        self.sql(|view, scope, deferred| {
+            Ok(db.sql.run(view, p, sql, params, Some(started), &scope.current(), Some(deferred), false)?.0)
         })
     }
 

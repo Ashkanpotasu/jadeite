@@ -1,5 +1,6 @@
 package io.github.ashkanpotasu.jadeite;
 
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -14,6 +15,79 @@ final class SqlText {
 
     /** Tekst z {@code $n} zamiast {@code ?} i liczba parametrów. */
     record Translated(String sql, int params) {}
+
+    /** Przetłumaczone wywołanie {@code CallableStatement} (z ewentualnym parametrem zwracanym {@code {? = call ...}}). */
+    record CallTranslation(String sql, int params, boolean hasReturn) {}
+
+    /**
+     * Tłumaczy składnię ucieczki JDBC {@code {call p(?, ?)}} / {@code {? = call f(?, ?)}} na SQL Jadeite
+     * ({@code CALL p($1, $2)} / {@code SELECT * FROM f($1, $2)}). Zwykły SQL przechodzi przez {@link #translate(String)}.
+     */
+    static CallTranslation translateCall(String sql) throws SQLException {
+        int end = sql.length();
+        while (end > 0 && (Character.isWhitespace(sql.charAt(end - 1)) || sql.charAt(end - 1) == ';')) {
+            end--;
+        }
+        int start = 0;
+        while (start < end && Character.isWhitespace(sql.charAt(start))) {
+            start++;
+        }
+        if (start >= end || sql.charAt(start) != '{') {
+            Translated t = translate(sql);
+            return new CallTranslation(t.sql(), t.params(), false);
+        }
+        if (sql.charAt(end - 1) != '}') {
+            throw new SQLException("Malformed JDBC call escape syntax: missing closing '}'.", "42601");
+        }
+        String inner = sql.substring(start + 1, end - 1).trim();
+        boolean hasReturn = false;
+        int pos = 0;
+        if (pos < inner.length() && inner.charAt(pos) == '?') {
+            int j = pos + 1;
+            while (j < inner.length() && Character.isWhitespace(inner.charAt(j))) {
+                j++;
+            }
+            if (j < inner.length() && inner.charAt(j) == '=') {
+                hasReturn = true;
+                pos = j + 1;
+                while (pos < inner.length() && Character.isWhitespace(inner.charAt(pos))) {
+                    pos++;
+                }
+            }
+        }
+        if (inner.length() - pos < 4
+                || !inner.regionMatches(true, pos, "call", 0, 4)
+                || (pos + 4 < inner.length() && !Character.isWhitespace(inner.charAt(pos + 4)))) {
+            throw JadeiteConnection.unsupported("JDBC escape syntax");
+        }
+        String body = inner.substring(pos + 4).trim();
+        if (body.isEmpty()) {
+            throw new SQLException("Malformed JDBC call escape syntax: missing routine name.", "42601");
+        }
+        if (!hasParens(body)) {
+            body = body + "()";
+        }
+        String rewritten = (hasReturn ? "SELECT * FROM " : "CALL ") + body;
+        Translated t = translate(rewritten);
+        return new CallTranslation(t.sql(), t.params() + (hasReturn ? 1 : 0), hasReturn);
+    }
+
+    /** Czy w tekście poza napisami, identyfikatorami i komentarzami występuje {@code (}. */
+    private static boolean hasParens(String s) {
+        int i = 0, len = s.length();
+        while (i < len) {
+            int next = skip(s, i);
+            if (next > i) {
+                i = next;
+                continue;
+            }
+            if (s.charAt(i) == '(') {
+                return true;
+            }
+            i++;
+        }
+        return false;
+    }
 
     static Translated translate(String sql) {
         StringBuilder out = new StringBuilder(sql.length() + 8);

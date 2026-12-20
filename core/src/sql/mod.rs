@@ -245,7 +245,8 @@ pub struct RowLock {
 }
 
 /// Instrukcja gotowa do wykonania (sparsowana, z właściwą liczbą parametrów).
-pub(crate) struct Prepared(Arc<parser::Parsed>);
+#[derive(Clone)]
+pub struct Prepared(Arc<parser::Parsed>);
 
 impl Prepared {
     /// Czy instrukcja tylko czyta i zwraca wiersze (SELECT, EXPLAIN, SHOW).
@@ -438,7 +439,7 @@ impl Shared {
     ) -> Result<Rows<'a>> {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         routine::enter();
-        let _zone = zone::enter(&settings.zone);
+        let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
         let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, in_use: None };
         if let Some(l) = p.lock() {
             let msg = format!("cannot execute SELECT {} in a read-only transaction", l.clause);
@@ -460,7 +461,7 @@ impl Shared {
         let prepared = self.prepare(sql, params)?;
         let clock = OnceCell::new();
         routine::enter();
-        let _zone = zone::enter(&settings.zone);
+        let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
         let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, in_use: None };
         exec::describe(p, env, &prepared.0.stmt, prepared.returns_rows()).map_err(|e| e.with_char_position(sql))
     }
@@ -503,7 +504,7 @@ impl Shared {
     ) -> Result<(u64, Option<Rows<'static>>)> {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         routine::enter();
-        let _zone = zone::enter(&settings.zone);
+        let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
         let in_use = InUse::statement(&p.0.stmt, None);
         // autocommit: instrukcja jest całą transakcją, więc odłożone sprawdzenia i wyzwalacze wykonują się po niej
         let own = Mutex::default();
@@ -533,7 +534,7 @@ impl Shared {
     pub fn check_deferred(&self, w: &mut WriteView, settings: &Settings, deferred: &Mutex<Deferred>, started: i64) -> Result<()> {
         let clock = OnceCell::from(started);
         routine::enter();
-        let _zone = zone::enter(&settings.zone);
+        let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
         let env = exec::Env { shared: self, params: &[], now: &clock, private: w.schema_changed(), settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, in_use: None };
         foreign::check_deferred(w, env, deferred, true)
     }
