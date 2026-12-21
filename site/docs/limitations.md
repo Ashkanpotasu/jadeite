@@ -30,13 +30,13 @@ supported); Jadeite never silently does something different.
   A built-in function cannot be overloaded or replaced. Recursion depth scales with the thread stack (in Java, `-Xss`) and raises `54001` before overflowing. As in PostgreSQL, dropping a table does not
   drop the functions that read it. A new variant that would change which function an existing view, default, constraint, index or trigger calls is rejected (`0A000`).
 - **Views:** no `TEMP` or `RECURSIVE` views, and the only `WITH (...)` option is `check_option`. `ALTER VIEW` supports
-  only `RENAME`. Writing works through simple views or `INSTEAD OF` triggers (0.9.0); there are no rules, and view columns
+  only `RENAME` and `SET SCHEMA` (0.10.0). Writing works through simple views or `INSTEAD OF` triggers (0.9.0); there are no rules, and view columns
   have no defaults of their own. A column that a view uses in `JOIN ... USING` cannot be renamed yet (`0A000`).
   A view cannot use `nextval`, parameters or `FOR UPDATE`. `information_schema.views.view_definition` is the
   stored query text (with `*` expanded and columns qualified), not PostgreSQL's reformatted text. Views can be
   nested up to 32 levels.
 - **Materialized views:** no storage parameters (`WITH (...)`), `USING` or `TABLESPACE`, and `ALTER MATERIALIZED VIEW`
-  supports only `RENAME`. `REFRESH ... CONCURRENTLY` replaces all rows like a normal `REFRESH` (with one writer at a
+  supports only `RENAME` and `SET SCHEMA` (0.10.0). `REFRESH ... CONCURRENTLY` replaces all rows like a normal `REFRESH` (with one writer at a
   time, it would not let other writers in anyway). `REFRESH` holds the new rows in memory before writing them. Liquibase `dropAll` does not drop
   materialized views (it does not with PostgreSQL either), unless they read a table that it drops.
 - **Set-returning functions** with several result columns (`jsonb_each`, `unnest` with several arrays) work only in `FROM`, not in the select list.
@@ -44,10 +44,10 @@ supported); Jadeite never silently does something different.
   cannot contain a `timestamptz` literal without an offset (`0A000`). In Rust, a `Value` printed outside a query is always in UTC. There is no `time with time zone` type and no `pg_timezone_names` view. Time zone rules are part of the library: if a new
   version changes the rules of a zone, recreate indexes on `AT TIME ZONE` expressions that use it.
 - **Special values:** `interval` has no infinity, and `numeric` has no `NaN` or infinity.
-- **Collations** (0.8.0): no `libc` provider, no custom ICU `rules` and no `ALTER COLLATION`. `LIKE`, `position` and `replace` with a
+- **Collations** (0.8.0): no `libc` provider, no custom ICU `rules` and `ALTER COLLATION` supports only `SET SCHEMA` (0.10.0). `LIKE`, `position` and `replace` with a
   nondeterministic (case-insensitive) collation compare piece by piece, so they are slow on long text and do not use an index. Regular
   expressions and `ILIKE` reject such collations, as in PostgreSQL.
-- **`SET`** supports only `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0) and the `hnsw.*` parameters.
+- **`SET`** supports `search_path` (0.10.0), `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0) and the `hnsw.*` parameters.
 - **Size limits:** a primary key or index key is at most 512 bytes; a value is at most 1 GiB and is held in memory
   whole (no BLOB streaming).
 

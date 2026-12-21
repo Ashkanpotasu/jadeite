@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::arrayfn::{self, ArrayCall, Part};
-use super::ast::{Volatility, AggSpec, BinOp, Expr, Name, Over, Select, Subscript};
+use super::ast::{Volatility, AggSpec, BinOp, Expr, Name, ObjectName, Over, Select, Subscript};
 use super::catalog::{Objects, Sequence, Table, View};
 use super::collation::{self, Collation, Derivation, NamedCollation};
 use super::view::Recorder;
@@ -702,6 +702,8 @@ pub struct Session<'a> {
     private: bool,
     /// Transakcja pisząca – tylko w niej wolno używać sekwencji.
     writer: bool,
+    /// Ścieżka wyszukiwania schematów (`search_path`).
+    search_path: &'a [String],
     used: RefCell<Vec<Arc<Sequence>>>,
     /// Punkty przywracania (`pg_create_restore_point`) – tylko w SELECT, który zbiera je po wykonaniu.
     points: Option<Arc<Mutex<Vec<String>>>>,
@@ -713,7 +715,14 @@ pub struct Session<'a> {
 
 impl<'a> Session<'a> {
     pub fn new(pager: &'a mut (dyn PageRead + 'a), objects: &'a Objects, private: bool, writer: bool) -> Session<'a> {
-        Session { pager: RefCell::new(pager), objects, private, writer, used: RefCell::default(), points: None, recorder: None, volatile: Cell::new(false) }
+        let search_path = super::settings::default_search_path().as_ref();
+        Session { pager: RefCell::new(pager), objects, private, writer, search_path, used: RefCell::default(), points: None, recorder: None, volatile: Cell::new(false) }
+    }
+
+    /// Ustawia aktywną ścieżkę wyszukiwania schematów (`search_path`).
+    pub fn with_search_path(mut self, search_path: &'a [String]) -> Session<'a> {
+        self.search_path = search_path;
+        self
     }
 
     /// Zbiera nazwy i zależności (zapytanie widoku).
@@ -747,16 +756,16 @@ impl<'a> Session<'a> {
 /// Wyszukiwanie obiektów po nazwie. Osobny trait ukrywa przed [`Binder`] czas życia pożyczki
 /// pagera – inaczej kompilator uznałby ją za trwającą tak długo, jak samo [`Session`].
 pub trait Lookup {
-    fn sequence(&self, name: &str) -> Result<SequenceRef>;
+    fn sequence(&self, schema: Option<&str>, name: &str) -> Result<SequenceRef>;
     /// Miejsce na punkty przywracania i pozycja następnego (tylko SELECT w transakcji piszącej).
     fn restore_points(&self) -> Result<(Arc<Mutex<Vec<String>>>, u64)> {
         Err(sql_err("0A000", "pg_create_restore_point() is supported only in the select list of a plain SELECT"))
     }
-    fn table(&self, name: &Name) -> Result<Arc<Table>>;
+    fn table(&self, name: &ObjectName) -> Result<Arc<Table>>;
     /// Tabela z `information_schema` i jej wiersze.
     fn system(&self, name: &Name) -> Result<(Table, Vec<Vec<Value>>)>;
     /// Widok o tej nazwie.
-    fn view(&self, _name: &Name) -> Result<Option<Arc<View>>> {
+    fn view(&self, _name: &ObjectName) -> Result<Option<Arc<View>>> {
         Ok(None)
     }
     /// Zbieranie nazw przy `CREATE VIEW`.
@@ -770,13 +779,28 @@ pub trait Lookup {
         true
     }
     /// Warianty funkcji użytkownika o tej nazwie.
-    fn functions(&self, _name: &str) -> Result<Arc<[Arc<Function>]>> {
+    fn functions(&self, _schema: Option<&str>, _name: &str) -> Result<Arc<[Arc<Function>]>> {
         Ok(Arc::default())
     }
     /// Reguła sortowania z katalogu albo wbudowana.
-    fn collation(&self, name: &Name) -> Result<NamedCollation> {
-        collation::builtin(&name.text)?
-            .ok_or_else(|| collation::unknown(name))
+    fn collation(&self, name: &ObjectName) -> Result<NamedCollation> {
+        if name.schema_str().is_some_and(|s| s != "pg_catalog") {
+            return Err(collation::unknown(&name.name));
+        }
+        collation::builtin(&name.name.text)?
+            .ok_or_else(|| collation::unknown(&name.name))
+    }
+    /// Pierwszy istniejący schemat z `search_path`.
+    fn current_schema(&self) -> Result<Option<String>> {
+        Ok(Some(super::catalog::DEFAULT_SCHEMA.to_string()))
+    }
+    /// Istniejące schematy z `search_path` (opcjonalnie z niejawnym `pg_catalog`).
+    fn current_schemas(&self, include_implicit: bool) -> Result<Vec<String>> {
+        Ok(if include_implicit {
+            vec!["pg_catalog".to_string(), super::catalog::DEFAULT_SCHEMA.to_string()]
+        } else {
+            vec![super::catalog::DEFAULT_SCHEMA.to_string()]
+        })
     }
 }
 
@@ -784,16 +808,16 @@ impl Lookup for Session<'_> {
     fn not_reusable(&self) {
         self.volatile.set(true);
     }
-    fn functions(&self, name: &str) -> Result<Arc<[Arc<Function>]>> {
-        self.objects.functions(&mut **self.pager.borrow_mut(), self.private, name)
+    fn functions(&self, schema: Option<&str>, name: &str) -> Result<Arc<[Arc<Function>]>> {
+        self.objects.resolve_functions(&mut **self.pager.borrow_mut(), self.private, self.search_path, schema, name)
     }
-    fn collation(&self, name: &Name) -> Result<NamedCollation> {
+    fn collation(&self, name: &ObjectName) -> Result<NamedCollation> {
         self.objects
-            .collation(&mut *self.pager.borrow_mut(), self.private, &name.text)?
-            .ok_or_else(|| collation::unknown(name))
+            .resolve_collation(&mut *self.pager.borrow_mut(), self.private, self.search_path, name)?
+            .ok_or_else(|| collation::unknown(&name.name))
     }
-    fn view(&self, name: &Name) -> Result<Option<Arc<View>>> {
-        let v = self.objects.view(&mut *self.pager.borrow_mut(), self.private, &name.text)?;
+    fn view(&self, name: &ObjectName) -> Result<Option<Arc<View>>> {
+        let v = self.objects.resolve_view(&mut *self.pager.borrow_mut(), self.private, self.search_path, name)?;
         if v.as_ref().is_some_and(|v| !v.reusable) {
             self.volatile.set(true);
         }
@@ -804,9 +828,15 @@ impl Lookup for Session<'_> {
         self.recorder.as_ref()
     }
 
-    fn table(&self, name: &Name) -> Result<Arc<Table>> {
-        let t = self.objects.table(&mut *self.pager.borrow_mut(), self.private, &name.text)?;
-        t.ok_or_else(|| sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
+    fn table(&self, name: &ObjectName) -> Result<Arc<Table>> {
+        let t = self.objects.resolve_table(&mut *self.pager.borrow_mut(), self.private, self.search_path, name)?;
+        t.ok_or_else(|| {
+            let shown = match &name.schema {
+                Some(s) => format!("{}.{}", s.text, name.name.text),
+                None => name.name.text.clone(),
+            };
+            sql_err_at("42P01", format!("relation \"{shown}\" does not exist"), name.pos())
+        })
     }
 
     fn system(&self, name: &Name) -> Result<(Table, Vec<Vec<Value>>)> {
@@ -826,33 +856,110 @@ impl Lookup for Session<'_> {
         Ok((sink.clone(), self.pager.borrow().header().commit + 1))
     }
 
-    fn sequence(&self, name: &str) -> Result<SequenceRef> {
+    fn sequence(&self, schema: Option<&str>, name: &str) -> Result<SequenceRef> {
         if !self.writer {
             return Err(sql_err("25006", "cannot use nextval() or setval() in a read-only transaction"));
         }
-        let s = self.objects.sequence(&mut **self.pager.borrow_mut(), self.private, name)?;
-        let s = s.ok_or_else(|| sql_err("42P01", format!("relation \"{name}\" does not exist")))?;
+        let s = self.objects.resolve_sequence(&mut **self.pager.borrow_mut(), self.private, self.search_path, schema, name)?;
+        let s = s.ok_or_else(|| {
+            let shown = match schema {
+                Some(sc) => format!("{sc}.{name}"),
+                None => name.to_string(),
+            };
+            sql_err("42P01", format!("relation \"{shown}\" does not exist"))
+        })?;
         let mut used = self.used.borrow_mut();
         if !used.iter().any(|u| Arc::ptr_eq(u, &s)) {
             used.push(s.clone());
         }
         Ok(SequenceRef(s))
     }
+
+    fn current_schema(&self) -> Result<Option<String>> {
+        self.objects.current_schema(&mut **self.pager.borrow_mut(), self.private, self.search_path)
+    }
+
+    fn current_schemas(&self, include_implicit: bool) -> Result<Vec<String>> {
+        self.objects.current_schemas(&mut **self.pager.borrow_mut(), self.private, self.search_path, include_implicit)
+    }
 }
 
-/// Nazwa sekwencji z tekstu: `'Moja_Seq'` → `moja_seq`, `'"Moja_Seq"'` bez zmian, opcjonalne `public.`.
-fn sequence_name(s: &str) -> String {
-    let s = s.trim();
-    let s = s.strip_prefix("public.").unwrap_or(s);
-    match s.strip_prefix('"').and_then(|q| q.strip_suffix('"')) {
-        Some(q) => q.replace("\"\"", "\""),
-        None => s.to_ascii_lowercase(),
+/// Parsuje nazwę relacji z tekstu (`regclass`), np. `'s.Moja_Seq'` → `(Some("s"), "moja_seq")`,
+/// `'"My.Schema"."MySeq"'` → `(Some("My.Schema"), "MySeq")`.
+pub(crate) fn parse_regclass(s: &str) -> Result<(Option<String>, String)> {
+    let mut parts = Vec::new();
+    let mut chars = s.trim().chars().peekable();
+    if chars.peek().is_none() {
+        return Err(sql_err("42602", format!("invalid name syntax: \"{s}\"")));
+    }
+    loop {
+        while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+            chars.next();
+        }
+        let part = if chars.peek() == Some(&'"') {
+            chars.next();
+            let mut buf = String::new();
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        buf.push('"');
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    buf.push(c);
+                }
+            }
+            if !closed || buf.is_empty() {
+                return Err(sql_err("42602", format!("invalid name syntax: \"{s}\"")));
+            }
+            buf
+        } else {
+            let mut buf = String::new();
+            while let Some(&c) = chars.peek() {
+                if c == '.' || c.is_ascii_whitespace() {
+                    break;
+                }
+                if c == '"' {
+                    return Err(sql_err("42602", format!("invalid name syntax: \"{s}\"")));
+                }
+                buf.push(c.to_ascii_lowercase());
+                chars.next();
+            }
+            if buf.is_empty() {
+                return Err(sql_err("42602", format!("invalid name syntax: \"{s}\"")));
+            }
+            buf
+        };
+        parts.push(part);
+        while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+            chars.next();
+        }
+        match chars.next() {
+            None => break,
+            Some('.') => {}
+            Some(_) => return Err(sql_err("42602", format!("invalid name syntax: \"{s}\""))),
+        }
+    }
+    match parts.len() {
+        1 => Ok((None, parts.remove(0))),
+        2 => {
+            let name = parts.remove(1);
+            let schema = parts.remove(0);
+            Ok((Some(schema), name))
+        }
+        _ => Err(sql_err("42602", format!("invalid name syntax: \"{s}\""))),
     }
 }
 
 /// Tabela widoczna w zapytaniu.
 #[derive(Clone, Copy)]
 pub struct ScopeTable<'a> {
+    /// Schemat tabeli/widoku bez aliasu (`None` dla aliasów, CTE, podzapytań i funkcji w FROM).
+    pub schema: Option<&'a str>,
     /// Alias albo nazwa tabeli; pusta = podzapytanie bez aliasu.
     pub visible: &'a str,
     pub table: &'a Table,
@@ -925,21 +1032,26 @@ impl<'a> Binder<'a> {
         Binder { tables: &[], merged: &[], outer: None, params, reusable: false, now, session, ctes: None, level: 0, deepest: None, aggregates: None, windows: Err("42P20"), srfs: Err(expand::NOT_HERE), named_windows: &[], merge_action: None, same_srf: false, vars: None }
     }
 
-    fn sequence(&self, name: &str, func: &str) -> Result<SequenceRef> {
-        self.session.ok_or_else(|| sql_err("0A000", format!("cannot use {func}() here")))?.sequence(name)
+    fn sequence(&self, schema: Option<&str>, name: &str, func: &str) -> Result<SequenceRef> {
+        self.session.ok_or_else(|| sql_err("0A000", format!("cannot use {func}() here")))?.sequence(schema, name)
     }
 
-    pub fn collation(&self, name: &Name) -> Result<NamedCollation> {
+    pub fn collation(&self, name: &ObjectName) -> Result<NamedCollation> {
         match self.session {
             Some(s) => s.collation(name),
-            None => collation::builtin(&name.text)?
-                .ok_or_else(|| collation::unknown(name)),
+            None => {
+                if name.schema_str().is_some_and(|s| s != "pg_catalog") {
+                    return Err(collation::unknown(&name.name));
+                }
+                collation::builtin(&name.name.text)?
+                    .ok_or_else(|| collation::unknown(&name.name))
+            }
         }
     }
 
     /// Następna wartość sekwencji należącej do kolumny.
-    pub fn next_value(&self, sequence: &str, ty: DataType) -> Result<Bound> {
-        let next = Box::new(Bound::NextVal(self.sequence(sequence, "nextval")?));
+    pub fn next_value(&self, schema: Option<&str>, sequence: &str, ty: DataType) -> Result<Bound> {
+        let next = Box::new(Bound::NextVal(self.sequence(schema, sequence, "nextval")?));
         Ok(Bound::Cast { expr: next, to: ty, explicit: false })
     }
 
@@ -1002,11 +1114,13 @@ impl<'a> Binder<'a> {
         })
     }
 
-    fn call(&self, name: &str, args: &[Expr], star: bool, distinct: bool, variadic: bool, agg: Option<&AggSpec>) -> Result<Typed> {
-        if is_aggregate(name) && !variadic {
+    #[allow(clippy::too_many_arguments)]
+    fn call(&self, schema: Option<&Name>, name: &str, args: &[Expr], star: bool, distinct: bool, variadic: bool, agg: Option<&AggSpec>, pos: usize) -> Result<Typed> {
+        let user_only = schema.is_some_and(|s| s.text != "pg_catalog");
+        if !user_only && is_aggregate(name) && !variadic {
             return self.aggregate(name, args, star, distinct, agg);
         }
-        if super::window::is_window_function(name) {
+        if !user_only && super::window::is_window_function(name) {
             return Err(sql_err("42809", format!("window function {name} requires an OVER clause")));
         }
         if star || distinct {
@@ -1018,19 +1132,19 @@ impl<'a> Binder<'a> {
         if agg.is_some_and(|s| !s.order.is_empty()) {
             return Err(sql_err("42809", format!("ORDER BY specified, but {name} is not an aggregate function")));
         }
-        if super::srf::is_srf(name) {
+        if !user_only && super::srf::is_srf(name) {
             return self.set_returning(name, args, variadic);
         }
         if matches!(args.last(), Some(Expr::Named(..))) {
-            return self.named_call(name, args, variadic);
+            return self.named_call(schema, name, args, variadic, pos);
         }
-        self.call_with(name, self.bind_all(args)?, variadic)
+        self.call_with(schema, name, self.bind_all(args)?, variadic, pos)
     }
 
     /// Wywołanie funkcji użytkownika z nazwami argumentów.
     #[inline(never)]
-    fn named_call(&self, name: &str, args: &[Expr], variadic: bool) -> Result<Typed> {
-        self.user_call(name, self.call_args(args, variadic)?)
+    fn named_call(&self, schema: Option<&Name>, name: &str, args: &[Expr], variadic: bool, pos: usize) -> Result<Typed> {
+        self.user_call(schema, name, self.call_args(args, variadic)?, pos)
     }
 
     /// Związane argumenty razem z nazwami ([`Expr::Named`]).
@@ -1055,7 +1169,11 @@ impl<'a> Binder<'a> {
     /// Wywołanie ze związanymi już argumentami. Osobno od [`Binder::call`], bo duża ramka stosu nie może leżeć na nim
     /// w trakcie wiązania argumentów, czyli na każdym poziomie zagnieżdżenia (na Windows x64 ramki są największe).
     #[inline(never)]
-    fn call_with(&self, name: &str, mut bound: Vec<Typed>, variadic: bool) -> Result<Typed> {
+    fn call_with(&self, schema: Option<&Name>, name: &str, mut bound: Vec<Typed>, variadic: bool, pos: usize) -> Result<Typed> {
+        let user_only = schema.is_some_and(|s| s.text != "pg_catalog");
+        if user_only {
+            return self.user_call(schema, name, CallArgs { args: bound, names: Vec::new(), variadic }, pos);
+        }
         if variadic {
             let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
             let missing = || no_match(format!("function {name}(VARIADIC {}) does not exist or is not supported", types.join(", ")));
@@ -1065,10 +1183,10 @@ impl<'a> Binder<'a> {
             if jsonfn::is_function(name) {
                 return jsonfn::bind_variadic(name, bound);
             }
-            if routine::is_builtin(name) {
+            if routine::is_builtin(name) || schema.is_some() {
                 return Err(missing());
             }
-            return self.user_call(name, CallArgs { args: bound, names: Vec::new(), variadic });
+            return self.user_call(schema, name, CallArgs { args: bound, names: Vec::new(), variadic }, pos);
         }
         if tsfn::handles(name, &bound) {
             return tsfn::bind_call(name, bound);
@@ -1102,7 +1220,29 @@ impl<'a> Binder<'a> {
                 }
                 r
             }
-            ("current_schema", 0) => constant(Value::Text("public".into()), DataType::Text),
+            ("current_schema", 0) => match self.session {
+                Some(s) => match s.current_schema()? {
+                    Some(sc) => constant(Value::Text(sc), DataType::Text),
+                    None => constant(Value::Null, DataType::Text),
+                },
+                None => constant(Value::Text(super::catalog::DEFAULT_SCHEMA.into()), DataType::Text),
+            },
+            ("current_schemas", 1) => {
+                let (e, _, _) = coerce(bound.remove(0), DataType::Boolean)?;
+                let include_implicit = match e {
+                    Bound::Const(Value::Null) => return constant(Value::Null, DataType::Text.array_of()),
+                    Bound::Const(Value::Boolean(b)) => b,
+                    _ => return Err(sql_err("0A000", "current_schemas() supports only a constant boolean argument")),
+                };
+                let list = match self.session {
+                    Some(s) => s.current_schemas(include_implicit)?,
+                    None if include_implicit => vec!["pg_catalog".into(), super::catalog::DEFAULT_SCHEMA.into()],
+                    None => vec![super::catalog::DEFAULT_SCHEMA.into()],
+                };
+                let vals = list.into_iter().map(Value::Text).collect();
+                let arr = super::array::Array::new(DataType::Text, vals);
+                constant(Value::Array(Box::new(arr)), DataType::Text.array_of())
+            }
             ("current_catalog" | "current_database", 0) => constant(Value::Text(super::system::CATALOG.into()), DataType::Text),
             ("gen_random_uuid", 0) => Ok(typed(Bound::RandomUuid, Ty::Is(DataType::Uuid))),
             ("pg_create_restore_point", 1) => {
@@ -1162,7 +1302,8 @@ impl<'a> Binder<'a> {
                 let Bound::Const(Value::Text(seq)) = &bound[0].0 else {
                     return Err(sql_err("0A000", format!("{name}() supports only a constant sequence name")));
                 };
-                let seq = self.sequence(&sequence_name(seq), name)?;
+                let (seq_schema, seq_name) = parse_regclass(seq)?;
+                let seq = self.sequence(seq_schema.as_deref(), &seq_name, name)?;
                 let big = Ty::Is(DataType::BigInt);
                 if n == 1 {
                     return Ok(typed(Bound::NextVal(seq), big));
@@ -1185,14 +1326,15 @@ impl<'a> Binder<'a> {
             _ if func::is_function(name) => func::bind(name, bound).unwrap_or_else(|| Err(missing())),
             _ if jsonfn::is_function(name) => jsonfn::bind_call(name, bound),
             _ if arrayfn::is_function(name) => arrayfn::bind_call(name, bound),
-            _ => self.user_call(name, CallArgs { args: bound, names: Vec::new(), variadic }),
+            _ if schema.is_some() => Err(missing()),
+            _ => self.user_call(schema, name, CallArgs { args: bound, names: Vec::new(), variadic }, pos),
         }
     }
 
     /// Funkcja użytkownika (nazwy wbudowane mają pierwszeństwo).
     #[inline(never)]
-    fn user_call(&self, name: &str, call: CallArgs) -> Result<Typed> {
-        let (func, args) = self.choose(name, call)?;
+    fn user_call(&self, schema: Option<&Name>, name: &str, call: CallArgs, pos: usize) -> Result<Typed> {
+        let (func, args) = self.choose(schema, name, call, pos)?;
         if !func.returns_rows() {
             return Ok(routine::value(func, args));
         }
@@ -1204,19 +1346,23 @@ impl<'a> Binder<'a> {
     }
 
     /// Wybiera wariant funkcji użytkownika i dopasowuje do niego argumenty.
-    pub fn choose(&self, name: &str, call: CallArgs) -> Result<(Arc<Function>, Vec<Bound>)> {
-        let missing = |call: &CallArgs| no_match(format!("function {name}({}) does not exist or is not supported", call.shown()));
+    pub fn choose(&self, schema: Option<&Name>, name: &str, call: CallArgs, pos: usize) -> Result<(Arc<Function>, Vec<Bound>)> {
+        let shown = match schema {
+            Some(s) => format!("{}.{name}", s.text),
+            None => name.to_string(),
+        };
+        let missing = |call: &CallArgs| no_match(format!("function {shown}({}) does not exist or is not supported", call.shown()));
         let Some(session) = self.session else { return Err(missing(&call)) };
-        let list = session.functions(name)?;
+        let list = session.functions(schema.map(|s| s.text.as_str()), name)?;
         if list.is_empty() {
             return Err(missing(&call));
         }
-        let chosen = routine::choose(name, &list, &call)?;
+        let chosen = routine::choose(&shown, &list, &call)?;
         if chosen.func.is_trigger() {
             return Err(sql_err("0A000", "trigger functions can only be called as triggers"));
         }
         if let Some(r) = session.recorder() {
-            r.function(&chosen.func);
+            r.function(&chosen.func, pos);
         }
         if session.fixes_clock() {
             self.now.get_or_init(super::now); // `now()` w funkcji ma być tą samą chwilą co w całej instrukcji
@@ -1372,14 +1518,22 @@ impl<'a> Binder<'a> {
     }
 
     /// Tabela o tej nazwie lub aliasie w FROM tego zapytania.
-    pub fn qualified(&self, q: &Name) -> Option<&'a ScopeTable<'a>> {
-        self.tables.iter().find(|t| t.visible == q.text)
+    pub fn qualified(&self, schema: Option<&Name>, q: &Name) -> Option<&'a ScopeTable<'a>> {
+        self.tables.iter().find(|t| match schema {
+            Some(s) => t.schema == Some(s.text.as_str()) && t.visible == q.text,
+            None => t.visible == q.text,
+        })
     }
 
-    pub fn no_table(&self, q: &Name) -> Error {
+    pub fn no_table(&self, schema: Option<&Name>, q: &Name) -> Error {
+        let shown = match schema {
+            Some(s) => format!("{}.{}", s.text, q.text),
+            None => q.text.clone(),
+        };
         let hidden = self.tables.iter().any(|t| t.table.name == q.text);
         let what = if hidden { "invalid reference to" } else { "missing" };
-        sql_err_at("42P01", format!("{what} FROM-clause entry for table \"{}\"", q.text), q.pos)
+        let pos = schema.unwrap_or(q).pos;
+        sql_err_at("42P01", format!("{what} FROM-clause entry for table \"{shown}\""), pos)
     }
 
     pub fn has_column(&self, name: &str) -> bool {
@@ -1387,7 +1541,7 @@ impl<'a> Binder<'a> {
     }
 
     /// Kolumna z tego zapytania (bez zewnętrznych). `level` = ile zapytań wyżej jest to zapytanie (dla [`Recorder`]).
-    fn own_column(&self, table: Option<&Name>, name: &Name, level: usize) -> Result<Option<(Bound, DataType, Derivation)>> {
+    fn own_column(&self, schema: Option<&Name>, table: Option<&Name>, name: &Name, level: usize) -> Result<Option<(Bound, DataType, Derivation)>> {
         let note = |t: &ScopeTable, i: usize| {
             if let Some(r) = self.session.and_then(|s| s.recorder()) {
                 r.column(t, i, name, table, level == 0);
@@ -1395,14 +1549,18 @@ impl<'a> Binder<'a> {
         };
         let col_deriv = |t: &ScopeTable, i: usize| {
             let c = &t.table.columns[i];
-            if c.ty.is_collatable() { Derivation::from_column(c.collation_name.as_deref(), &c.collation) } else { Derivation::None }
+            if c.ty.is_collatable() { Derivation::from_column(c.collation_schema.as_deref(), c.collation_name.as_deref(), &c.collation) } else { Derivation::None }
         };
         let find = |t: &ScopeTable| {
             t.table.column(&name.text).map(|i| (Bound::Column(t.offset + i), t.table.columns[i].ty, col_deriv(t, i)))
         };
         if let Some(q) = table {
-            let Some(t) = self.qualified(q) else { return Ok(None) };
-            let missing = || sql_err_at("42703", format!("column {}.{} does not exist", q.text, name.text), q.pos);
+            let Some(t) = self.qualified(schema, q) else { return Ok(None) };
+            let shown = match schema {
+                Some(s) => format!("{}.{}", s.text, q.text),
+                None => q.text.clone(),
+            };
+            let missing = || sql_err_at("42703", format!("column {shown}.{} does not exist", name.text), name.pos);
             let i = t.table.column(&name.text).ok_or_else(missing)?;
             note(t, i);
             return Ok(Some((Bound::Column(t.offset + i), t.table.columns[i].ty, col_deriv(t, i))));
@@ -1426,8 +1584,9 @@ impl<'a> Binder<'a> {
         Ok(first)
     }
 
-    pub fn column(&self, table: Option<&Name>, name: &Name) -> Result<Typed> {
-        if let Some(v) = self.vars.filter(|v| v.conflict() == Conflict::Variable)
+    pub fn column(&self, schema: Option<&Name>, table: Option<&Name>, name: &Name) -> Result<Typed> {
+        if schema.is_none()
+            && let Some(v) = self.vars.filter(|v| v.conflict() == Conflict::Variable)
             && let Some(found) = v.find(table, name)?
         {
             return Ok(found);
@@ -1435,14 +1594,16 @@ impl<'a> Binder<'a> {
         let mut scope = Some(self);
         let mut level = 0;
         while let Some(b) = scope {
-            if let Some((mut e, ty, deriv)) = b.own_column(table, name, level)? {
+            if let Some((mut e, ty, deriv)) = b.own_column(schema, table, name, level)? {
                 if level > 0 {
                     e = match e {
                         Bound::Column(c) => Bound::Outer(level, c),
                         _ => return Err(sql_err_at("0A000", "an outer reference to a FULL JOIN USING column is not supported yet", name.pos)),
                     };
                 }
-                if let Some(v) = self.vars {
+                if schema.is_none()
+                    && let Some(v) = self.vars
+                {
                     ambiguous(v, table, name)?;
                 }
                 return Ok((e, Ty::Is(ty), deriv));
@@ -1450,13 +1611,14 @@ impl<'a> Binder<'a> {
             scope = b.outer;
             level += 1;
         }
-        if let Some(v) = self.vars
+        if schema.is_none()
+            && let Some(v) = self.vars
             && let Some(found) = v.find(table, name)?
         {
             return Ok(found);
         }
         Err(match table {
-            Some(q) => self.no_table(q),
+            Some(q) => self.no_table(schema, q),
             None => sql_err_at("42703", format!("column \"{}\" does not exist", name.text), name.pos),
         })
     }
@@ -1529,7 +1691,7 @@ impl<'a> Binder<'a> {
                     None => super::exec::unset(*i),
                 }
             }
-            Expr::Column { table, name } => self.column(table.as_ref(), name)?,
+            Expr::Column { schema, table, name } => self.column(schema.as_ref(), table.as_ref(), name)?,
             Expr::And(list) => typed(Bound::And(self.booleans(list, "AND")?), BOOL),
             Expr::Or(list) => typed(Bound::Or(self.booleans(list, "OR")?), BOOL),
             Expr::Not(e) => typed(Bound::Not(Box::new(self.boolean(e, "NOT")?)), BOOL),
@@ -1556,8 +1718,8 @@ impl<'a> Binder<'a> {
             Expr::Case { .. } | Expr::Window { .. } | Expr::Scalar(..) | Expr::Exists(_) | Expr::Quantified { .. } => self.bind_nested(e)?,
             Expr::Distinct { .. } | Expr::Like { .. } | Expr::SimilarTo { .. } | Expr::In { .. } | Expr::Between { .. } => self.bind_test(e)?,
             Expr::Collate { expr, collation, pos } => self.collate(expr, collation, *pos)?,
-            Expr::Call { name, args, star, distinct, variadic, agg, pos } => {
-                at(self.call(name, args, *star, *distinct, *variadic, agg.as_deref()), *pos)?
+            Expr::Call { schema, name, args, star, distinct, variadic, agg, pos } => {
+                at(self.call(schema.as_ref(), name, args, *star, *distinct, *variadic, agg.as_deref(), *pos), *pos)?
             }
             Expr::Cast { expr, to, pos } => at(self.cast(expr, *to), *pos)?,
         })
@@ -1658,7 +1820,7 @@ impl<'a> Binder<'a> {
 
     /// `wyrażenie COLLATE nazwa`.
     #[inline(never)]
-    fn collate(&self, expr: &Expr, collation: &Name, pos: usize) -> Result<Typed> {
+    fn collate(&self, expr: &Expr, collation: &ObjectName, pos: usize) -> Result<Typed> {
         let (b, ty, _) = self.bind(expr)?;
         let (b, t) = match ty {
             Ty::Unknown => (coerce(typed(b, ty), DataType::Text)?.0, DataType::Text),
@@ -1668,6 +1830,9 @@ impl<'a> Binder<'a> {
             return Err(sql_err_at("42804", format!("collations are not supported by type {}", t.base_name()), pos));
         }
         let named = self.collation(collation)?;
+        if let Some(r) = self.session.and_then(|s| s.recorder()) {
+            r.collation(&named, collation);
+        }
         Ok((b, Ty::Is(t), Derivation::Explicit(Arc::new(named))))
     }
 

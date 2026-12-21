@@ -68,8 +68,9 @@ pub(crate) fn new_owner() -> u64 {
     NEXT_OWNER.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Wiersz: tabela i klucz wiersza. Nazwa tabeli wystarcza, bo zmiana nazwy i usunięcie tabeli czekają na jej blokady.
-type RowId = (Box<str>, Box<[u8]>);
+/// Wiersz: identyfikator tabeli i klucz wiersza. Numer tabeli (`Table::id`) jest unikalny w całej bazie,
+/// więc `s1.t` i `s2.t` nie kolidują, a zmiana nazwy lub schematu nie psuje blokad.
+type RowId = (u32, Box<[u8]>);
 
 struct Held {
     since: Instant,
@@ -391,13 +392,13 @@ pub(crate) fn whole() -> Result<()> {
 }
 
 /// Wiersz zwracany przez `FOR UPDATE`: `true` = wolno go zwrócić, `false` = pominąć (`SKIP LOCKED`).
-pub(crate) fn lock_row(table: &str, key: Vec<u8>, mode: Mode, wait: LockWait) -> Result<bool> {
+pub(crate) fn lock_row(table_id: u32, table: &str, key: Vec<u8>, mode: Mode, wait: LockWait) -> Result<bool> {
     if !ACTIVE.get() {
         return Ok(true);
     }
     CTX.with_borrow(|c| {
         let Some(c) = c else { return Ok(true) };
-        let row: RowId = (table.into(), key.into());
+        let row: RowId = (table_id, key.into());
         loop {
             let mut st = c.locks.state();
             let Some(b) = st.blocker(c.owner, &row, mode) else {
@@ -418,13 +419,13 @@ pub(crate) fn lock_row(table: &str, key: Vec<u8>, mode: Mode, wait: LockWait) ->
 }
 
 /// Zapis wiersza (zmiana, usunięcie, sprawdzenie klucza obcego): czeka na cudze blokady.
-pub(crate) fn write(table: &str, key: &[u8], mode: Mode) -> Result<()> {
+pub(crate) fn write(table_id: u32, table: &str, key: &[u8], mode: Mode) -> Result<()> {
     if !ACTIVE.get() {
         return Ok(());
     }
     CTX.with_borrow(|c| {
         let Some(c) = c else { return Ok(()) };
-        let row: RowId = (table.into(), key.into());
+        let row: RowId = (table_id, key.into());
         loop {
             let Some(b) = c.locks.state().blocker(c.owner, &row, mode) else { return Ok(()) };
             conflict(c, b, &row, mode, table)?;
@@ -433,7 +434,7 @@ pub(crate) fn write(table: &str, key: &[u8], mode: Mode) -> Result<()> {
 }
 
 /// Zmiana całej tabeli (TRUNCATE, ALTER, DROP): czeka, aż nikt inny nie ma w niej blokad.
-pub(crate) fn table(name: &str) -> Result<()> {
+pub(crate) fn table(table_id: u32, name: &str) -> Result<()> {
     if !ACTIVE.get() {
         return Ok(());
     }
@@ -441,9 +442,9 @@ pub(crate) fn table(name: &str) -> Result<()> {
         let Some(c) = c else { return Ok(()) };
         loop {
             let st = c.locks.state();
-            let found = st.rows.iter().find_map(|((t, _), l)| (&**t == name).then(|| l.iter().find(|(o, _)| *o != c.owner)).flatten());
+            let found = st.rows.iter().find_map(|((t, _), l)| (*t == table_id).then(|| l.iter().find(|(o, _)| *o != c.owner)).flatten());
             let Some((b, _)) = found.copied() else { return Ok(()) };
-            let row = st.owners[&b].rows.iter().find(|((t, _), _)| &**t == name).map(|(r, _)| r.clone());
+            let row = st.owners[&b].rows.iter().find(|((t, _), _)| *t == table_id).map(|(r, _)| r.clone());
             drop(st);
             match row {
                 Some(row) => conflict(c, b, &row, Mode::Update, name)?,
@@ -494,24 +495,24 @@ mod tests {
         let (a, b) = (new_owner(), new_owner());
         {
             let _g = enter(&l, a, true, false);
-            assert!(lock_row("t", vec![1], Mode::Update, LockWait::Block).unwrap());
-            assert!(lock_row("t", vec![1], Mode::Share, LockWait::Block).unwrap()); // słabsza już jest
-            assert!(lock_row("t", vec![2], Mode::Share, LockWait::Block).unwrap());
+            assert!(lock_row(1, "t", vec![1], Mode::Update, LockWait::Block).unwrap());
+            assert!(lock_row(1, "t", vec![1], Mode::Share, LockWait::Block).unwrap()); // słabsza już jest
+            assert!(lock_row(1, "t", vec![2], Mode::Share, LockWait::Block).unwrap());
         }
         assert_eq!(l.count(a), 2);
         {
             let _g = enter(&l, b, true, false);
-            assert!(!lock_row("t", vec![1], Mode::KeyShare, LockWait::SkipLocked).unwrap());
-            assert!(lock_row("t", vec![2], Mode::KeyShare, LockWait::NoWait).unwrap());
-            assert_eq!(lock_row("t", vec![2], Mode::Update, LockWait::NoWait).unwrap_err().sqlstate(), "55P03");
+            assert!(!lock_row(1, "t", vec![1], Mode::KeyShare, LockWait::SkipLocked).unwrap());
+            assert!(lock_row(1, "t", vec![2], Mode::KeyShare, LockWait::NoWait).unwrap());
+            assert_eq!(lock_row(1, "t", vec![2], Mode::Update, LockWait::NoWait).unwrap_err().sqlstate(), "55P03");
         }
         {
             let _g = enter(&l, b, false, true);
-            assert_eq!(write("t", &[1], Mode::NoKeyUpdate).unwrap_err().sqlstate(), "55P03");
+            assert_eq!(write(1, "t", &[1], Mode::NoKeyUpdate).unwrap_err().sqlstate(), "55P03");
             assert_eq!(take_retry(), Some(a));
-            assert_eq!(table("t").unwrap_err().sqlstate(), "55P03");
+            assert_eq!(table(1, "t").unwrap_err().sqlstate(), "55P03");
             assert_eq!(take_retry(), Some(a));
-            write("u", &[1], Mode::Update).unwrap();
+            write(2, "u", &[1], Mode::Update).unwrap();
         }
         l.release_after(a, 1);
         assert_eq!(l.count(a), 1);
@@ -527,7 +528,7 @@ mod tests {
         let (a, w) = (new_owner(), new_owner());
         {
             let _g = enter(&l, a, true, false);
-            lock_row("t", vec![5], Mode::NoKeyUpdate, LockWait::Block).unwrap();
+            lock_row(1, "t", vec![5], Mode::NoKeyUpdate, LockWait::Block).unwrap();
         }
         // `w` trzyma pisarza i czeka na wiersz `a`
         l.writer.store(w, Ordering::Release);
@@ -535,7 +536,7 @@ mod tests {
             let l = l.clone();
             std::thread::spawn(move || {
                 let _g = enter(&l, w, false, false);
-                write("t", &[5], Mode::NoKeyUpdate)
+                write(1, "t", &[5], Mode::NoKeyUpdate)
             })
         };
         while !matches!(l.state().waits.get(&w), Some(Waiting::Owner(_))) {
@@ -553,7 +554,7 @@ mod tests {
         let (a, b) = (new_owner(), new_owner());
         {
             let _g = enter(&l, a, true, false);
-            lock_row("t", vec![1], Mode::Update, LockWait::Block).unwrap();
+            lock_row(1, "t", vec![1], Mode::Update, LockWait::Block).unwrap();
         }
         let start = Instant::now();
         let releaser = {
@@ -570,7 +571,7 @@ mod tests {
         // blokada starsza niż osłona nikogo nie zatrzymuje
         {
             let _g = enter(&l, a, true, false);
-            lock_row("t", vec![1], Mode::Update, LockWait::Block).unwrap();
+            lock_row(1, "t", vec![1], Mode::Update, LockWait::Block).unwrap();
         }
         l.state().owners.get_mut(&a).unwrap().since -= GRACE;
         let start = Instant::now();

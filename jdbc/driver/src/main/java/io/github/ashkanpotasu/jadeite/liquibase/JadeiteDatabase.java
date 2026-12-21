@@ -64,10 +64,10 @@ public final class JadeiteDatabase extends AbstractPostgresDatabase {
         return Support.driver(url);
     }
 
-    /** Jadeite ma jeden schemat ({@code public}); domyślnie Liquibase pytałby o {@code current_schema()} przez CallableStatement. */
+    /** Bieżący schemat z {@code current_schema()} (zwykłym zapytaniem, nie przez {@code CallableStatement}). */
     @Override
     protected String getConnectionSchemaName() {
-        return "public";
+        return Support.currentSchema(getConnection());
     }
 
     /** Kolumny automatyczne zawsze jako {@code IDENTITY}, nie {@code serial} (Liquibase wybiera po wersji PostgreSQL). */

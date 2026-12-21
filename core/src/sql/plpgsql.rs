@@ -11,7 +11,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use super::array::{Array, Dimension};
 use super::arrayfn::{self, Part};
-use super::ast::{Expr, Name, Select, SelectItem, Statement, Subscript};
+use super::ast::{Expr, Name, ObjectName, Select, SelectItem, Statement, Subscript};
 use super::catalog;
 use super::collation::Derivation;
 use super::exec::{self, ColumnInfo, Env};
@@ -58,9 +58,11 @@ pub struct Code {
     pub calls: Vec<String>,
     pub tables: Vec<String>,
     pub body: Block,
-    /// Typy zmiennych ważne dla jednej wersji schematu (`tabela.kolumna%TYPE` zależy od tabeli).
-    layout: RwLock<Option<(u64, Arc<Layout>)>>,
+    /// Typy zmiennych ważne dla jednej wersji schematu i `search_path` (`tabela.kolumna%TYPE` zależy od tabeli).
+    layout: RwLock<Option<CachedLayout>>,
 }
+
+type CachedLayout = (u64, Arc<[String]>, Arc<Layout>);
 
 pub struct Var {
     pub name: String,
@@ -72,11 +74,11 @@ pub struct Var {
 pub enum Kind {
     Is(DataType),
     /// `tabela.kolumna%TYPE`
-    Column(Name, Name),
+    Column(ObjectName, Name),
     /// `RECORD`: pola ma dopiero po przypisaniu wiersza.
     Record,
     /// `tabela%ROWTYPE` albo sama nazwa tabeli użyta jako typ (`true`).
-    Row(Name, bool),
+    Row(ObjectName, bool),
     /// Wartość z `CASE x WHEN ...`: typ wynika z wyrażenia.
     Computed,
     /// Niezwiązany kursor `refcursor`.
@@ -151,7 +153,7 @@ pub struct ExecuteStmt {
 }
 
 pub struct CallStmt {
-    pub name: Name,
+    pub name: ObjectName,
     /// Argument i zmienna, którą on jest (gdy parametr jest wyjściowy, trafi do niej wynik).
     pub args: Vec<(Snippet, Option<Place>)>,
     /// Nazwy ostatnich argumentów.
@@ -395,6 +397,7 @@ pub struct TriggerMeta<'a> {
     pub level: &'a str,
     pub op: &'a str,
     pub table_id: u32,
+    pub table_schema: &'a str,
     pub table_name: &'a str,
     pub args: &'a [String],
     /// Tabele przejściowe (`REFERENCING`).
@@ -452,12 +455,12 @@ impl Code {
                     Kind::Record | Kind::Computed => SlotType::Free,
                     Kind::RefCursor | Kind::Cursor(_) => SlotType::Cursor,
                     Kind::Row(table, as_type) => SlotType::Row(Arc::new(columns_of(session, table).map_err(|e| match e.sqlstate() {
-                        "42P01" if *as_type => sql_err_at("42704", format!("type \"{}\" does not exist", table.text), table.pos),
+                        "42P01" if *as_type => sql_err_at("42704", format!("type \"{}\" does not exist", table.name.text), table.pos()),
                         _ => e,
                     })?)),
                     Kind::Column(table, column) => {
                         let found = columns_of(session, table)?.into_iter().find(|c| c.0 == column.text);
-                        let msg = || format!("column \"{}\" of relation \"{}\" does not exist", column.text, table.text);
+                        let msg = || format!("column \"{}\" of relation \"{}\" does not exist", column.text, table.name.text);
                         SlotType::Is(found.ok_or_else(|| sql_err_at("42703", msg(), column.pos))?.1)
                     }
                 })
@@ -473,7 +476,7 @@ impl Code {
 }
 
 /// Kolumny tabeli albo widoku.
-fn columns_of(session: &dyn Lookup, name: &Name) -> Result<Shape> {
+fn columns_of(session: &dyn Lookup, name: &ObjectName) -> Result<Shape> {
     match session.table(name) {
         Ok(t) => Ok(t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect()),
         Err(e) => match session.view(name)? {
@@ -841,7 +844,7 @@ pub fn call_trigger(
     slots.push(Slot::Value(Value::Integer(meta.table_id as i32)));
     slots.push(Slot::Value(Value::Text(meta.table_name.to_string())));
     slots.push(Slot::Value(Value::Text(meta.table_name.to_string())));
-    slots.push(Slot::Value(Value::Text("public".to_string())));
+    slots.push(Slot::Value(Value::Text(meta.table_schema.to_string())));
     slots.push(Slot::Value(Value::Integer(meta.args.len() as i32)));
     let argv = if meta.args.is_empty() {
         Value::Null
@@ -862,17 +865,19 @@ pub fn call_trigger(
 }
 
 #[inline(never)]
-fn layout(host: &Host, source: &mut dyn PageRead, code: &Code, version: u64) -> Result<Arc<Layout>> {
+fn layout(host: &Host, source: &mut dyn PageRead, code: &Code, version: u64, search_path: &[String]) -> Result<Arc<Layout>> {
     let private = host.private || source.has_private_schema();
     if !private
-        && let Some((v, l)) = &*code.layout.read().unwrap_or_else(PoisonError::into_inner)
+        && let Some((v, sp, l)) = &*code.layout.read().unwrap_or_else(PoisonError::into_inner)
         && *v == version
+        && sp.as_ref() == search_path
     {
         return Ok(l.clone());
     }
-    let layout = Arc::new(code.layout(&Session::new(source, &host.shared.objects, private, false))?);
+    let session = Session::new(source, &host.shared.objects, private, false).with_search_path(search_path);
+    let layout = Arc::new(code.layout(&session)?);
     if !private {
-        *code.layout.write().unwrap_or_else(PoisonError::into_inner) = Some((version, layout.clone()));
+        *code.layout.write().unwrap_or_else(PoisonError::into_inner) = Some((version, Arc::from(search_path), layout.clone()));
     }
     Ok(layout)
 }
@@ -893,7 +898,7 @@ impl<'a> Run<'a> {
     #[inline(never)]
     fn new(host: &'a Host<'a>, source: &'a mut dyn PageRead, settings: &Settings, code: &'a Code, mut slots: Vec<Slot>, now: i64, base: usize, owner: Box<str>) -> Result<Run<'a>> {
         let version = source.header().schema_version;
-        let layout = layout(host, source, code, version)?;
+        let layout = layout(host, source, code, version, settings.search_path())?;
         slots.extend(layout.0[slots.len()..].iter().map(default_slot));
         let private = host.private || source.has_private_schema();
         Ok(Run {
@@ -1024,7 +1029,7 @@ impl Run<'_> {
         let shared = can_cache && !self.private && self.tables.is_none();
         if shared
             && let Some(r) = &*s.ready.read().unwrap_or_else(PoisonError::into_inner)
-            && r.key.fits(self.version, &self.cx.settings.zone, &[])
+            && r.key.fits(self.version, &self.cx.settings.zone, self.cx.settings.search_path(), &[])
             && self.fits(r, want)
         {
             return Ok(r.clone());
@@ -1059,7 +1064,7 @@ impl Run<'_> {
         }
         let writes = s.tables.is_some() && self.host.shared.stmt_calls_writer(&mut *source, self.private, &s.parsed.stmt)?;
         let writer = source.is_writable() && !self.host.read_only_fn;
-        let session = Session::new(&mut *source, &self.host.shared.objects, self.private, writer);
+        let session = Session::new(&mut *source, &self.host.shared.objects, self.private, writer).with_search_path(self.cx.settings.search_path());
         let env = Env {
             shared: self.host.shared,
             params: &[],
@@ -1098,7 +1103,7 @@ impl Run<'_> {
         let sequences = session.into_used();
         let volatile = session_volatile || has_seq || !sequences.is_empty();
         let reusable = !volatile && (s.parsed.reusable || s.parsed.reusable_exists);
-        let key = PlanKey::new(self.version, &self.cx.settings.zone, &[]);
+        let key = PlanKey::new(self.version, &self.cx.settings.zone, &self.cx.settings.search_path_key(), &[]);
         let ready = Ready { key, want, refs: names.refs.into_inner(), shapes: names.shapes.into_inner(), computed: names.computed.into_inner(), reusable, writes, sequences, plan };
         Ok((ready, volatile))
     }
@@ -1963,7 +1968,7 @@ impl Run<'_> {
             let using_params = UsingParams(&params);
             let (plan, shape) = {
                 let mut source = self.cx.source.borrow_mut();
-                let session = Session::new(&mut *source, &self.host.shared.objects, self.private, false);
+                let session = Session::new(&mut *source, &self.host.shared.objects, self.private, false).with_search_path(self.cx.settings.search_path());
                 let env = Env {
                     shared: self.host.shared,
                     params: &[],
@@ -2226,8 +2231,14 @@ impl Run<'_> {
             args.push((Bound::Const(v), ty, Derivation::for_ty(ty)));
         }
         let call = CallArgs { args, names: c.names.iter().collect(), variadic: c.variadic };
-        let list = self.host.shared.objects.functions(&mut *self.cx.source.borrow_mut(), self.private, &c.name.text)?;
-        let chosen = routine::choose_procedure(&c.name.text, &list, &call)?;
+        let list = self.host.shared.objects.resolve_functions(
+            &mut *self.cx.source.borrow_mut(),
+            self.private,
+            self.cx.settings.search_path(),
+            c.name.schema_str(),
+            &c.name.name.text,
+        )?;
+        let chosen = routine::choose_procedure(&c.name.name.text, &list, &call)?;
         // które zmienne dostaną wyniki
         let mut targets = Vec::new();
         for (&param, (_, place)) in chosen.places.iter().zip(&c.args) {
@@ -2239,7 +2250,7 @@ impl Run<'_> {
         }
         let (f, bound) = {
             let mut source = self.cx.source.borrow_mut();
-            let session = Session::new(&mut *source, &self.host.shared.objects, self.private, false);
+            let session = Session::new(&mut *source, &self.host.shared.objects, self.private, false).with_search_path(self.cx.settings.search_path());
             let now = OnceCell::from(*self.now.get_or_init(super::now));
             chosen.bind(&Binder::plain(&[], &now, Some(&session)), call.args)?
         };

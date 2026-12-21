@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog
+        xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+        https://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
+
+    <changeSet id="1-custom-schema" author="test">
+        <createTable tableName="widget">
+            <column name="id" type="INT">
+                <constraints primaryKey="true" nullable="false"/>
+            </column>
+            <column name="label" type="VARCHAR(50)"/>
+        </createTable>
+        <insert tableName="widget">
+            <column name="id" valueNumeric="1"/>
+            <column name="label" value="alpha"/>
+        </insert>
+        <createView viewName="widget_v">SELECT id, label FROM widget</createView>
+    </changeSet>
+
+    <changeSet id="2-column-exists" author="test">
+        <preConditions onFail="HALT">
+            <columnExists tableName="widget" columnName="label"/>
+        </preConditions>
+        <addColumn tableName="widget">
+            <column name="extra" type="INT"/>
+        </addColumn>
+    </changeSet>
+</databaseChangeLog>

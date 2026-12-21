@@ -2209,7 +2209,7 @@ fn older_file_is_upgraded_by_first_compressed_value() {
     db.reopen();
     db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
     db.db = None;
-    assert_eq!(version(&db.path), 24);
+    assert_eq!(version(&db.path), 25);
     db.reopen();
     assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
     db.check_integrity().unwrap();
@@ -3498,6 +3498,7 @@ fn indexes_are_listed_with_parts_and_predicates() {
     ]);
     let col = |c: &str| IndexPart::Column(c.into());
     let info = |name: &str, unique, primary, parts: Vec<IndexPart>, predicate: Option<&str>| IndexInfo {
+        schema: "public".into(),
         table: "a".into(),
         name: name.into(),
         unique,
@@ -3513,6 +3514,7 @@ fn indexes_are_listed_with_parts_and_predicates() {
         info("a_lower", false, false, vec![IndexPart::Expression("lower(e)".into()), col("n")], Some("n > 0")),
     ];
     let gin = |name: &str, part, predicate: Option<&str>, opclass: &str| IndexInfo {
+        schema: "public".into(),
         table: "g".into(),
         name: name.into(),
         unique: false,
@@ -4158,7 +4160,7 @@ fn session_settings_like_postgres() {
     assert_eq!(code_of(s.execute("SET hnsw.ef_search = 1, 2", &[])), "22023");
     let e = sql_error(s.execute("SET hnsw.nope = 1", &[]));
     assert_eq!((e.code, e.detail.as_deref()), ("42602", Some("\"hnsw\" is a reserved prefix.")));
-    assert_eq!(code_of(s.execute("SET search_path = public", &[])), "0A000");
+    assert_eq!(code_of(s.execute("SET work_mem = '4MB'", &[])), "0A000");
     assert_eq!(code_of(s.execute("SHOW ALL", &[])), "0A000");
     assert_eq!(code_of(s.execute("SHOW hnsw.ef_search", &[])), "0100E"); // wiersze przez execute
     assert!(s.query("SET hnsw.ef_search = 3", &[]).is_err());
@@ -4820,7 +4822,7 @@ fn wal_versions_1_and_2_are_recovered() {
         assert_eq!(db.last_commit(), commit + 1);
         assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 32, "WAL po checkpoincie ma sam nagłówek");
         let header = std::fs::read(&db.path).unwrap();
-        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 24);
+        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 25);
     }
 }
 
@@ -5023,11 +5025,11 @@ fn views_like_postgres() {
 
     // `*` rozwinięte przy tworzeniu, kolumny z nazwą tabeli; lista nazw kolumn
     run("CREATE VIEW v AS SELECT * FROM t WHERE b > 5");
-    assert_eq!(definition("v"), "SELECT t.id, t.a, t.b FROM t WHERE t.b > 5");
+    assert_eq!(definition("v"), "SELECT t.id, t.a, t.b FROM public.t WHERE t.b > 5");
     run("CREATE VIEW w (ident, label) AS SELECT t.id, c FROM t JOIN u ON u.t_id = t.id");
-    assert_eq!(definition("w"), "SELECT t.id, u.c FROM t JOIN u ON u.t_id = t.id");
+    assert_eq!(definition("w"), "SELECT t.id, u.c FROM public.t JOIN public.u ON u.t_id = t.id");
     run("CREATE VIEW j AS SELECT * FROM t JOIN u USING (id)");
-    assert_eq!(definition("j"), "SELECT id, t.a, t.b, u.t_id, u.c FROM t JOIN u USING (id)");
+    assert_eq!(definition("j"), "SELECT id, t.a, t.b, u.t_id, u.c FROM public.t JOIN public.u USING (id)");
     run("CREATE VIEW vv AS SELECT count(*) AS n, max(id) FROM v");
     assert_eq!(show(&db, "SELECT * FROM v ORDER BY id"), "1|x|10; 2|y|20");
     assert_eq!(show(&db, "SELECT label, ident FROM w ORDER BY label"), "p|1; q|1; r|2");
@@ -5057,17 +5059,17 @@ fn views_like_postgres() {
     run("ALTER TABLE t RENAME COLUMN a TO aa");
     run("ALTER TABLE t RENAME TO tt");
     // jak w PostgreSQL (`aa AS a`): tekst widoku nadal daje kolumnę o starej nazwie
-    assert_eq!(definition("v"), "SELECT tt.id, tt.aa AS a, tt.b FROM tt WHERE tt.b > 5");
+    assert_eq!(definition("v"), "SELECT tt.id, tt.aa AS a, tt.b FROM public.tt WHERE tt.b > 5");
     assert_eq!(show(&db, "SELECT a FROM v ORDER BY id"), "x; y");
     assert_eq!(show(&db, "SELECT * FROM j ORDER BY id"), "1|x|10|1|p; 2|y|20|1|q; 3|z|1|2|r");
     run("ALTER VIEW v RENAME TO v2");
     run("ALTER TABLE v2 RENAME COLUMN a TO letter");
-    assert_eq!(definition("vv"), "SELECT count(*) AS n, max(v2.id) FROM v2");
+    assert_eq!(definition("vv"), "SELECT count(*) AS n, max(v2.id) FROM public.v2");
     assert_eq!(show(&db, "SELECT letter FROM v2 ORDER BY 1"), "x; y");
     run("CREATE VIEW al AS SELECT q.letter FROM v2 AS q");
     run("ALTER VIEW v2 RENAME COLUMN letter TO l");
     run("ALTER VIEW v2 RENAME TO v");
-    assert_eq!(definition("al"), "SELECT q.l AS letter FROM v AS q");
+    assert_eq!(definition("al"), "SELECT q.l AS letter FROM public.v AS q");
     assert_eq!(show(&db, "SELECT * FROM al ORDER BY 1"), "x; y");
     assert_eq!(err("ALTER VIEW v RENAME COLUMN nope TO x").code, "42703");
     assert_eq!(err("ALTER VIEW v RENAME COLUMN l TO id").code, "42701");
@@ -5893,8 +5895,8 @@ fn renaming_columns_under_views_keeps_output_names() {
     ]);
     db.execute("ALTER TABLE t RENAME COLUMN a TO amount", &[]).unwrap();
     let definition = |v: &str| show(&db, &format!("SELECT view_definition FROM information_schema.views WHERE table_name = '{v}'"));
-    assert_eq!(definition("sub"), "SELECT s.a FROM (SELECT t.id, t.amount AS a FROM t) s ORDER BY a");
-    assert_eq!(definition("cte"), "WITH w AS (SELECT t.amount AS a, t.amount::text AS a FROM t) SELECT w.a FROM w");
+    assert_eq!(definition("sub"), "SELECT s.a FROM (SELECT t.id, t.amount AS a FROM public.t) s ORDER BY a");
+    assert_eq!(definition("cte"), "WITH w AS (SELECT t.amount AS a, t.amount::text AS a FROM public.t) SELECT w.a FROM w");
     assert_eq!(show(&db, "SELECT * FROM sub"), "10");
     assert_eq!(show(&db, "SELECT * FROM cte"), "10");
     let e = sql_error(db.execute("ALTER TABLE u RENAME COLUMN id TO uid", &[]));

@@ -23,7 +23,7 @@ import liquibase.precondition.core.ColumnExistsPrecondition;
  * („{@code select kolumna from tabela}”, jak dla innych baz) odpada: błąd przerwałby transakcję Liquibase (25P02).
  */
 public class JadeiteColumnExistsPrecondition extends ColumnExistsPrecondition {
-    private static final String SQL = "SELECT 1 FROM information_schema.columns WHERE table_schema = lower(?) "
+    private static final String SQL = "SELECT 1 FROM information_schema.columns WHERE lower(table_schema) = lower(?) "
             + "AND lower(table_name) = lower(?) AND lower(column_name) = lower(?)";
 
     @Override

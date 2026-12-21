@@ -13,7 +13,6 @@ use crate::pager::PageRead;
 
 /// Nazwa bazy: plik zawiera zawsze jedną.
 pub const CATALOG: &str = "jadeite";
-const SCHEMA: &str = "public";
 
 fn text(s: impl Into<String>) -> Value {
     Value::Text(s.into())
@@ -28,8 +27,8 @@ fn int(n: Option<u32>) -> Value {
 }
 
 /// Pełna nazwa obiektu: trzy kolumny (baza, schemat, nazwa).
-fn full(name: &str) -> [Value; 3] {
-    [text(CATALOG), text(SCHEMA), text(name)]
+fn full(schema: &str, name: &str) -> [Value; 3] {
+    [text(CATALOG), text(schema), text(name)]
 }
 
 struct Constraint<'a> {
@@ -154,16 +153,16 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
     };
     let column = |c: &str| Column::plain(c.trim_start_matches('#').into(), if c.starts_with('#') { DataType::Integer } else { DataType::Text });
     let columns = columns.split_whitespace().map(column).collect();
-    let view = Table::new(0, 0, name.into(), columns, vec![], String::new(), vec![], vec![]);
+    let view = Table::in_schema(0, 0, "information_schema".into(), name.into(), columns, vec![], String::new(), vec![], vec![]);
 
     let catalog_scope = CATALOG_SCOPE.get();
     let mut tables = catalog::load_all(p)?;
     let mut views = catalog::load_all_views(p)?;
     // jak w PostgreSQL widoki zmaterializowane nie są tabelami ani widokami `information_schema` (także jako zależności)
-    let materialized: Vec<String> = views.iter().filter(|v| v.materialized).map(|v| v.name.clone()).collect();
+    let materialized: Vec<(String, String)> = views.iter().filter(|v| v.materialized).map(|v| (v.schema.clone(), v.name.clone())).collect();
     views.retain(|v| !v.materialized);
     for v in &mut views {
-        v.deps.retain(|d| !materialized.contains(&d.relation));
+        v.deps.retain(|d| !materialized.iter().any(|(s, n)| s == &d.schema && n == &d.relation));
     }
     let matviews: Vec<Table> = match catalog_scope && matches!(name, "tables" | "columns") {
         true => tables.iter().filter(|t| t.materialized.is_some()).cloned().collect(),
@@ -186,26 +185,35 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         _ => Vec::new(),
     };
     let columns_of = |i: usize| updatable.get(i).and_then(Option::as_ref);
-    let find = |name: &str| tables.iter().find(|t| t.name == name);
+    let find = |schema: &str, name: &str| tables.iter().find(|t| t.schema == schema && t.name == name);
     let mut rows: Vec<Vec<Value>> = Vec::new();
     match name {
-        "schemata" => rows.extend(["information_schema", SCHEMA].map(|s| vec![text(CATALOG), text(s), text(CATALOG)])),
+        "schemata" => {
+            rows.push(vec![text(CATALOG), text("information_schema"), text(CATALOG)]);
+            for s in catalog::load_schemas(p)? {
+                rows.push(vec![text(CATALOG), text(s), text(CATALOG)]);
+            }
+        }
         "collations" => {
             for name in ["default", "C", "POSIX", "C.UTF-8", "ucs_basic", "unicode", "und-x-icu", "en-x-icu", "pl-x-icu", "de-x-icu", "fr-x-icu", "es-x-icu", "sv-x-icu"] {
                 rows.push(vec![text(CATALOG), text("pg_catalog"), text(name), text("NO PAD")]);
             }
             for c in catalog::load_all_collations(p)? {
-                rows.push(vec![text(CATALOG), text(SCHEMA), text(&c.name), text("NO PAD")]);
+                rows.push(vec![text(CATALOG), text(&c.schema), text(&c.name), text("NO PAD")]);
             }
         }
         "sequences" => {
             // jak w PostgreSQL: sekwencje kolumn IDENTITY są ukryte, SERIAL – widoczne
-            let hidden = |n: &String| {
-                tables.iter().flat_map(|t| &t.columns).any(|c| c.identity.is_some() && c.sequence.as_ref() == Some(n))
+            let hidden = |schema: &str, n: &str| {
+                tables
+                    .iter()
+                    .filter(|t| t.schema == schema)
+                    .flat_map(|t| &t.columns)
+                    .any(|c| c.identity.is_some() && c.sequence.as_deref() == Some(n))
             };
-            for s in catalog::load_sequences(p)?.iter().filter(|s| !hidden(&s.name)) {
+            for s in catalog::load_sequences(p)?.iter().filter(|s| !hidden(&s.schema, &s.name)) {
                 let o = &s.options;
-                let mut row = full(&s.name).to_vec();
+                let mut row = full(&s.schema, &s.name).to_vec();
                 row.extend([text("bigint"), int(Some(64)), int(Some(2)), int(Some(0))]);
                 row.extend([o.start, o.min, o.max, o.increment].map(|n| text(n.to_string())));
                 row.push(yes(o.cycle));
@@ -216,19 +224,19 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
             for t in &tables {
                 for (i, c) in t.columns.iter().enumerate() {
                     let sequence = match &c.sequence {
-                        Some(s) if c.identity.is_some() => catalog::load_sequence(&mut *p, s)?,
+                        Some(s) if c.identity.is_some() => catalog::load_sequence(&mut *p, &t.schema, s)?,
                         _ => None,
                     };
-                    rows.push(column_row(&t.name, i, c, sequence.map(|s| s.options), true));
+                    rows.push(column_row(&t.schema, &t.name, i, c, sequence.map(|s| s.options), true));
                 }
             }
             for t in &matviews {
-                rows.extend(t.columns.iter().enumerate().map(|(i, c)| column_row(&t.name, i, c, None, false)));
+                rows.extend(t.columns.iter().enumerate().map(|(i, c)| column_row(&t.schema, &t.name, i, c, None, false)));
             }
             for (n, v) in views.iter().enumerate() {
                 for (i, c) in v.columns.iter().enumerate() {
                     let c = Column::plain(c.name.clone(), c.data_type);
-                    rows.push(column_row(&v.name, i, &c, None, columns_of(n).is_some_and(|u| u[i])));
+                    rows.push(column_row(&v.schema, &v.name, i, &c, None, columns_of(n).is_some_and(|u| u[i])));
                 }
             }
         }
@@ -240,7 +248,7 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                     ReturnType::Trigger => ("FUNCTION", text("trigger"), text("pg_catalog"), text("trigger")),
                     ReturnType::Procedure => ("PROCEDURE", Value::Null, Value::Null, Value::Null),
                     ReturnType::Record => match &f.row_of {
-                        Some(t) => ("FUNCTION", text("USER-DEFINED"), text(SCHEMA), text(t)),
+                        Some((ts, t)) => ("FUNCTION", text("USER-DEFINED"), text(ts), text(t)),
                         None => ("FUNCTION", text("record"), text("pg_catalog"), text("record")),
                     },
                     ReturnType::Value(ty) => {
@@ -252,7 +260,7 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                 let udt_catalog = if is_proc { Value::Null } else { text(CATALOG) };
                 let is_null_call = if is_proc { Value::Null } else { yes(f.strict) };
                 let language = if f.language == Language::Sql { "SQL" } else { "PLPGSQL" };
-                rows.push([&full(&f.signature())[..], &full(f.name()), &[text(routine_type), data_type], &[udt_catalog, udt_schema, udt_name], &[
+                rows.push([&full(&f.schema, &f.signature())[..], &full(&f.schema, f.name()), &[text(routine_type), data_type], &[udt_catalog, udt_schema, udt_name], &[
                     text(if f.language == Language::Sql { "SQL" } else { "EXTERNAL" }),
                     text(&f.body),
                     text(language),
@@ -266,7 +274,11 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         }
         // wyzwalaczy TRUNCATE standard nie zna, więc PostgreSQL ich tu nie pokazuje
         "triggers" => {
-            for (relation, list) in tables.iter().map(|t| (&t.name, &t.triggers)).chain(views.iter().map(|v| (&v.name, &v.triggers))) {
+            for (schema, relation, list) in tables
+                .iter()
+                .map(|t| (&t.schema, &t.name, &t.triggers))
+                .chain(views.iter().map(|v| (&v.schema, &v.name, &v.triggers)))
+            {
                 let mut orders = [[0u32; 3]; 3];
                 for tr in list {
                     let ti = match tr.timing {
@@ -279,7 +291,7 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                         TriggerLevel::Statement => "STATEMENT",
                     };
                     let args: Vec<String> = tr.args.iter().map(|a| format!("'{}'", a.replace('\'', "''"))).collect();
-                    let stmt = format!("EXECUTE FUNCTION {}.{}({})", SCHEMA, tr.function, args.join(", "));
+                    let stmt = format!("EXECUTE FUNCTION {}.{}({})", tr.function_schema, tr.function, args.join(", "));
                     let cond = tr.when.as_ref().map_or(Value::Null, |(_, s)| text(s));
                     let transition = |n: &Option<String>| n.as_ref().map_or(Value::Null, text);
                     for (idx, (bit, event)) in [(TRIG_INSERT, "INSERT"), (TRIG_DELETE, "DELETE"), (TRIG_UPDATE, "UPDATE")].into_iter().enumerate() {
@@ -287,11 +299,11 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                             orders[ti][idx] += 1;
                             rows.push(vec![
                                 text(CATALOG),
-                                text(SCHEMA),
+                                text(schema),
                                 text(&tr.name),
                                 text(event),
                                 text(CATALOG),
-                                text(SCHEMA),
+                                text(schema),
                                 text(relation),
                                 int(Some(orders[ti][idx])),
                                 cond.clone(),
@@ -313,14 +325,14 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
             for t in &tables {
                 for tr in &t.triggers {
                     for &c in &tr.columns {
-                        rows.push([&full(&tr.name)[..], &full(&t.name), &[text(&t.columns[c].name)]].concat());
+                        rows.push([&full(&t.schema, &tr.name)[..], &full(&t.schema, &t.name), &[text(&t.columns[c].name)]].concat());
                     }
                 }
             }
             for v in &views {
                 for tr in &v.triggers {
                     for &c in &tr.columns {
-                        rows.push([&full(&tr.name)[..], &full(&v.name), &[text(&v.columns[c].name)]].concat());
+                        rows.push([&full(&v.schema, &tr.name)[..], &full(&v.schema, &v.name), &[text(&v.columns[c].name)]].concat());
                     }
                 }
             }
@@ -335,7 +347,7 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                         ArgMode::InOut => "INOUT",
                         ArgMode::Out | ArgMode::Table => "OUT",
                     };
-                    rows.push([&full(&f.signature())[..], &[int(Some(i as u32 + 1)), text(mode), yes(false), yes(false), name], &[
+                    rows.push([&full(&f.schema, &f.signature())[..], &[int(Some(i as u32 + 1)), text(mode), yes(false), yes(false), name], &[
                         text(data_type),
                         text(CATALOG),
                         text(udt_schema),
@@ -355,13 +367,13 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                 let can = columns_of(n).is_some();
                 let instead = |event: u8| yes(v.triggers.iter().any(|tr| tr.timing == TriggerTiming::InsteadOf && tr.events & event != 0));
                 let rest = [text(&v.text), text(check), yes(can), yes(can), instead(TRIG_UPDATE), instead(TRIG_DELETE), instead(TRIG_INSERT)];
-                rows.push([&full(&v.name)[..], &rest].concat());
+                rows.push([&full(&v.schema, &v.name)[..], &rest].concat());
             }
         }
         "view_table_usage" | "view_column_usage" => {
             for v in &views {
                 for d in &v.deps {
-                    let head = [&full(&v.name)[..], &full(&d.relation)].concat();
+                    let head = [&full(&v.schema, &v.name)[..], &full(&d.schema, &d.relation)].concat();
                     match name {
                         "view_table_usage" => rows.push(head),
                         _ => rows.extend(d.columns.iter().map(|c| [&head[..], &[text(c)]].concat())),
@@ -372,22 +384,22 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         _ => {
             if name == "tables" {
                 for (n, v) in views.iter().enumerate() {
-                    rows.push([&full(&v.name)[..], &[text("VIEW"), yes(columns_of(n).is_some()), yes(false)]].concat());
+                    rows.push([&full(&v.schema, &v.name)[..], &[text("VIEW"), yes(columns_of(n).is_some()), yes(false)]].concat());
                 }
             }
             for t in &matviews {
-                rows.push([&full(&t.name)[..], &[text("MATERIALIZED VIEW"), yes(false), yes(false)]].concat());
+                rows.push([&full(&t.schema, &t.name)[..], &[text("MATERIALIZED VIEW"), yes(false), yes(false)]].concat());
             }
             for t in &tables {
                 if name == "tables" {
-                    rows.push([&full(&t.name)[..], &[text("BASE TABLE"), yes(true), yes(false)]].concat());
+                    rows.push([&full(&t.schema, &t.name)[..], &[text("BASE TABLE"), yes(true), yes(false)]].concat());
                     continue;
                 }
                 for c in constraints(t) {
-                    let (id, owner) = (full(c.name), full(&t.name));
+                    let (id, owner) = (full(&t.schema, c.name), full(&t.schema, &t.name));
                     let foreign = t.foreign.iter().find(|f| c.kind == "FOREIGN KEY" && f.name == c.name);
                     // tabela docelowa, jej unikalny klucz i jego kolumny
-                    let target = match foreign.and_then(|f| Some((f, find(&f.table)?))) {
+                    let target = match foreign.and_then(|f| Some((f, find(&f.schema, &f.table)?))) {
                         Some((f, p)) => {
                             let cols = p.positions(&f.target)?;
                             p.unique_key(&cols).map(|(_, ix, key)| (p, ix.map_or(&p.pk_name, |ix| &ix.name), key, cols.clone()))
@@ -412,13 +424,13 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                                 None => (t, &c.columns),
                             };
                             for &col in columns {
-                                rows.push([&full(&owner.name)[..], &[text(&owner.columns[col].name)], &id].concat());
+                                rows.push([&full(&owner.schema, &owner.name)[..], &[text(&owner.columns[col].name)], &id].concat());
                             }
                         }
                         "referential_constraints" => {
-                            if let (Some(f), Some((_, key, ..))) = (foreign, &target) {
+                            if let (Some(f), Some((p, key, ..))) = (foreign, &target) {
                                 let rest = [text("NONE"), rule(f.on_update), rule(f.on_delete)];
-                                rows.push([&id[..], &full(key), &rest].concat());
+                                rows.push([&id[..], &full(&p.schema, key), &rest].concat());
                             }
                         }
                         "check_constraints" if c.kind == "CHECK" => {
@@ -445,10 +457,12 @@ fn type_names(ty: DataType) -> (&'static str, &'static str) {
 }
 
 /// `updatable` = kolumna tabeli (widoki jeszcze nie przyjmują zmian).
-fn column_row(relation: &str, i: usize, c: &Column, identity: Option<super::ast::SequenceOptions>, updatable: bool) -> Vec<Value> {
+fn column_row(schema: &str, relation: &str, i: usize, c: &Column, identity: Option<super::ast::SequenceOptions>, updatable: bool) -> Vec<Value> {
     let default = match (&c.default, &c.sequence) {
         (Some((_, sql)), _) => text(sql),
-        (None, Some(s)) if c.identity.is_none() => text(format!("nextval('{s}'::regclass)")),
+        (None, Some(s)) if c.identity.is_none() => {
+            text(format!("nextval('{}'::regclass)", super::catalog::display_object(schema, s)))
+        }
         _ => Value::Null,
     };
     let (length, octets) = match c.ty {
@@ -479,15 +493,17 @@ fn column_row(relation: &str, i: usize, c: &Column, identity: Option<super::ast:
         DataType::Interval(f, _) if f != IntervalFields::All => text(f.to_string().to_uppercase()),
         _ => Value::Null,
     };
-    let mut row = full(relation).to_vec();
+    let mut row = full(schema, relation).to_vec();
     let (data_type, udt_schema) = type_names(c.ty);
     row.extend([text(&c.name), int(Some(i as u32 + 1)), default, yes(!c.not_null), text(data_type)]);
     row.extend([length, octets, precision, radix, scale, time].map(int));
     row.extend([interval_type, Value::Null]);
     match &c.collation_name {
         Some(name) => {
-            let schema = if super::collation::is_builtin(name) { "pg_catalog" } else { SCHEMA };
-            row.extend([text(CATALOG), text(schema), text(name)]);
+            let cs = c.collation_schema.as_deref().unwrap_or_else(|| {
+                if super::collation::is_builtin(name) { "pg_catalog" } else { "public" }
+            });
+            row.extend([text(CATALOG), text(cs), text(name)]);
         }
         None => row.extend([Value::Null, Value::Null, Value::Null]),
     }

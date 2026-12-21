@@ -178,31 +178,40 @@ pub(crate) struct Env<'a> {
     pub in_use: Option<&'a InUse<'a>>,
 }
 
+type TableKey = (String, String);
+type BeganTrigger = (TableKey, Event, String);
+
 /// Zmiany danych z jednej listy WITH. Każda czyta stan sprzed instrukcji, więc musi wiedzieć, których wierszy
 /// dotknęły poprzednie: jak w PostgreSQL wiersz zmienia tylko pierwsza z nich, następne go pomijają.
 #[derive(Default)]
 pub(crate) struct Changes {
-    /// Klucze wierszy wstawionych, zmienionych i usuniętych: (tabela, klucz).
-    touched: RefCell<HashMap<String, HashSet<Vec<u8>>>>,
+    /// Klucze wierszy wstawionych, zmienionych i usuniętych: ((schemat, tabela), klucz).
+    touched: RefCell<HashMap<TableKey, HashSet<Vec<u8>>>>,
     /// Klucze obce: kaskady i sprawdzenia działają dopiero po wszystkich zmianach.
     effects: RefCell<Effects>,
-    /// Które wyzwalacze `BEFORE ... FOR EACH STATEMENT` już się uruchomiły: `(tabela, zdarzenie, nazwa)`.
-    began: RefCell<Vec<(String, Event, String)>>,
+    /// Które wyzwalacze `BEFORE ... FOR EACH STATEMENT` już się uruchomiły: `((schemat, tabela), zdarzenie, nazwa)`.
+    began: RefCell<Vec<BeganTrigger>>,
 }
 
 impl<'a> Env<'a> {
+    pub(super) fn search_path(&self) -> &[String] {
+        self.settings.search_path()
+    }
+
     pub(super) fn context<'b>(&'b self, session: &'b (dyn Lookup + 'b)) -> Context<'b> {
         Context { session, params: self.params, reusable: false, now: self.now, outer: None, ctes: self.ctes, level: 0, deepest: None, vars: self.vars }
     }
 
     /// Czy ten wiersz zmieniła już inna zmiana danych z tej samej instrukcji?
     fn is_touched(&self, t: &Table, key: &[u8]) -> bool {
-        self.changes.is_some_and(|c| c.touched.borrow().get(&t.name).is_some_and(|keys| keys.contains(key)))
+        self.changes.is_some_and(|c| {
+            c.touched.borrow().get(&(t.schema.clone(), t.name.clone())).is_some_and(|keys| keys.contains(key))
+        })
     }
 
     pub(super) fn touch(&self, t: &Table, key: &[u8]) {
         if let Some(c) = self.changes {
-            c.touched.borrow_mut().entry(t.name.clone()).or_default().insert(key.to_vec());
+            c.touched.borrow_mut().entry((t.schema.clone(), t.name.clone())).or_default().insert(key.to_vec());
         }
     }
 
@@ -210,9 +219,9 @@ impl<'a> Env<'a> {
     pub(super) fn begins_trigger(&self, t: &Table, event: Event, name: &str) -> bool {
         let Some(c) = self.changes else { return true };
         let mut began = c.began.borrow_mut();
-        let first = !began.iter().any(|(tbl, e, n)| *e == event && tbl == &t.name && n == name);
+        let first = !began.iter().any(|((s, tbl), e, n)| *e == event && s == &t.schema && tbl == &t.name && n == name);
         if first {
-            began.push((t.name.clone(), event, name.to_string()));
+            began.push(((t.schema.clone(), t.name.clone()), event, name.to_string()));
         }
         first
     }
@@ -229,16 +238,16 @@ impl<'a> Env<'a> {
     }
 
     /// Czy tabelę wolno zmienić: nie używa jej trwająca instrukcja i nie czekają na nią odłożone sprawdzenia?
-    pub(super) fn check_unused(&self, w: &mut WriteView, table: &str, command: &str) -> Result<()> {
-        self.check_idle(w, table, command)?;
-        self.deferred.map_or(Ok(()), |d| crate::cache::lock(d).check_unused(table, command))
+    pub(super) fn check_unused(&self, w: &mut WriteView, schema: &str, table: &str, command: &str) -> Result<()> {
+        self.check_idle(w, schema, table, command)?;
+        self.deferred.map_or(Ok(()), |d| crate::cache::lock(d).check_unused(schema, table, command))
     }
 
     /// Czy tabeli nie używa instrukcja, w której trakcie działamy? Bez tego `EXECUTE 'DROP INDEX ...'` w wyzwalaczu zwolniłoby
     /// strony, do których zaraz trafi wiersz. Samo to wystarcza zmianom indeksów: odłożonym sprawdzeniom nie przeszkadzają.
-    pub(super) fn check_idle(&self, w: &mut WriteView, table: &str, command: &str) -> Result<()> {
+    pub(super) fn check_idle(&self, w: &mut WriteView, schema: &str, table: &str, command: &str) -> Result<()> {
         if let Some(u) = self.in_use
-            && u.contains(w, table)?
+            && u.contains(w, schema, table)?
         {
             return Err(sql_err("55006", format!("cannot {command} \"{table}\" because it is being used by active queries in this session")));
         }
@@ -297,27 +306,40 @@ impl<'a> Env<'a> {
     }
 
     /// Tabela albo widok zmieniany instrukcją INSERT, UPDATE lub DELETE.
-    fn relation<P: PageRead>(&self, p: &mut P, name: &Name) -> Result<Relation> {
-        if self.ctes.is_some_and(|c| c.is_transition(&name.text)) {
-            let msg = format!("relation \"{}\" cannot be the target of a modifying statement", name.text);
-            return Err(sql_err_at("42809", msg, name.pos));
+    fn relation<P: PageRead>(&self, p: &mut P, name: &ObjectName) -> Result<Relation> {
+        if name.schema.is_none() && self.ctes.is_some_and(|c| c.is_transition(&name.name.text)) {
+            let msg = format!("relation \"{}\" cannot be the target of a modifying statement", name.name.text);
+            return Err(sql_err_at("42809", msg, name.pos()));
         }
-        if let Some(t) = self.shared.objects.table(p, self.private, &name.text)? {
+        if name.is_system() && super::system::view(p, &name.name.text)?.is_some() {
+            return Err(sql_err_at("42501", format!("permission denied for view {}", name.name.text), name.pos()));
+        }
+        if let Some(t) = self.shared.objects.resolve_table(p, self.private, self.search_path(), name)? {
             if t.materialized.is_some() {
-                return Err(sql_err_at("42809", format!("cannot change materialized view \"{}\"", name.text), name.pos));
+                return Err(sql_err_at("42809", format!("cannot change materialized view \"{}\"", name.name.text), name.pos()));
             }
             return Ok(Relation::Table(t));
         }
-        if let Some(v) = self.shared.objects.view(p, self.private, &name.text)? {
+        if let Some(v) = self.shared.objects.resolve_view(p, self.private, self.search_path(), name)? {
             return Ok(Relation::View(v));
         }
-        Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
+        if name.schema.is_none()
+            && self.search_path().iter().any(|s| s == "information_schema")
+            && super::system::view(p, &name.name.text)?.is_some()
+        {
+            return Err(sql_err_at("42501", format!("permission denied for view {}", name.name.text), name.pos()));
+        }
+        let shown = match &name.schema {
+            Some(s) => format!("{}.{}", s.text, name.name.text),
+            None => name.name.text.clone(),
+        };
+        Err(sql_err_at("42P01", format!("relation \"{shown}\" does not exist"), name.pos()))
     }
 
     /// Tabela, która musi istnieć (wskazuje na nią klucz obcy).
-    pub(super) fn existing<P: PageRead>(&self, p: &mut P, name: &str) -> Result<Arc<Table>> {
-        let t = self.shared.objects.table(p, self.private, name)?;
-        t.ok_or_else(|| Error::Corruption(format!("foreign key points to a missing table \"{name}\"")))
+    pub(super) fn existing<P: PageRead>(&self, p: &mut P, schema: &str, name: &str) -> Result<Arc<Table>> {
+        let t = self.shared.objects.table_in(p, self.private, schema, name)?;
+        t.ok_or_else(|| Error::Corruption(format!("foreign key points to a missing table \"{schema}.{name}\"")))
     }
 }
 
@@ -426,12 +448,12 @@ impl Target {
 }
 
 fn visible(t: &TableRef) -> &str {
-    t.alias.as_deref().unwrap_or(&t.name.text)
+    t.alias.as_deref().unwrap_or(&t.name.name.text)
 }
 
 /// Tabela zmienianej instrukcją UPDATE, DELETE albo INSERT (RETURNING).
 fn scope<'a>(visible: &'a str, table: &'a Table) -> [ScopeTable<'a>; 1] {
-    [ScopeTable { visible, table, offset: 0 }]
+    [ScopeTable { schema: Some(&table.schema), visible, table, offset: 0 }]
 }
 
 /// Jak [`Target::remap`], ale kolumny celu (`0..width`) mapuje na układ wiersza rozszerzonego celu,
@@ -506,12 +528,12 @@ fn from_side<'s>(env: Env, session: &Session, from: &'s From, target: &str) -> R
         if !l.visible.is_empty() && (l.visible == target || tables.iter().any(|t| t.visible == l.visible)) {
             return Err(sql_err_at("42712", format!("table name \"{}\" specified more than once", l.visible), l.pos));
         }
-        tables.push(ScopeTable { visible: l.visible, table: &l.table, offset: width });
+        tables.push(ScopeTable { schema: l.schema.as_deref(), visible: l.visible, table: &l.table, offset: width });
         kinds.push(std::mem::replace(&mut l.kind, plan::NodeKind::Rows(Arc::default())));
         width += l.table.columns.len();
     }
     let (node, merged) = cx.node(from, &tables, &mut kinds, &mut 0).map_err(refer)?;
-    let s = Select { items: vec![SelectItem::All { table: None, pos: 0 }], ..Select::default() };
+    let s = Select { items: vec![SelectItem::All { schema: None, table: None, pos: 0 }], ..Select::default() };
     let (mut plan, _) = cx.select(&s, &[], &tables, &merged, Some(node)).map_err(refer)?;
     plan.items = (0..width).map(Bound::Column).collect(); // wszystkie kolumny w kolejności liści; `*` ukrywa kolumny USING
     Ok(FromSide { leaves, merged, plan: Arc::new(plan) })
@@ -576,10 +598,10 @@ fn read_from<'x>(own: &'x mut Option<ReadSnapshot<'_>>, read: &'x mut Option<&mu
 
 /// Zakres UPDATE/DELETE ze źródłami FROM: kolumny celu, potem kolumny źródeł (za wierszem rozszerzonym celu).
 fn combined<'a>(target: &'a Target, visible: &'a str, from: &'a FromSide<'_>, base: usize) -> (Vec<ScopeTable<'a>>, Vec<Merged>) {
-    let mut tables = vec![ScopeTable { visible, table: target.shape(), offset: 0 }];
+    let mut tables = vec![ScopeTable { schema: Some(&target.table.schema), visible, table: target.shape(), offset: 0 }];
     let mut offset = base;
     for l in &from.leaves {
-        tables.push(ScopeTable { visible: l.visible, table: &l.table, offset });
+        tables.push(ScopeTable { schema: l.schema.as_deref(), visible: l.visible, table: &l.table, offset });
         offset += l.table.columns.len();
     }
     let merged = from.merged.iter().map(|m| {
@@ -634,7 +656,7 @@ pub(crate) fn select<'a>(mut source: Source<'a>, shared: &'a Shared, env: Env, p
         let running = (cx(source, Cow::Owned(env.params.to_vec())), Query::new(known.plan.clone()));
         return Ok((Rows { columns: known.columns.clone(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone() }, Used::default()));
     }
-    let session = Session::new(&mut source, &env.shared.objects, env.private, writer);
+    let session = Session::new(&mut source, &env.shared.objects, env.private, writer).with_search_path(env.search_path());
     let (session, points) = if writer { let (s, p) = session.with_points(); (s, Some(p)) } else { (session, None) };
     let (plan, columns) = plan::select(env.context(&session), s, &[])?;
     let sequences = session.into_used();
@@ -665,7 +687,7 @@ fn with_changes(w: &mut WriteView, env: Env, s: &Select, body: Option<&Statement
         None => {
             let (plan, columns, local_pts) = {
                 let mut source = Source::Borrowed(read_src(&mut read, w));
-                let (session, names) = Session::new(&mut source, &env.shared.objects, env.private, true).with_points();
+                let (session, names) = Session::new(&mut source, &env.shared.objects, env.private, true).with_search_path(env.search_path()).with_points();
                 let (plan, columns) = plan::body(Context { level: 1, ..env.context(&session) }, s, &[])?;
                 sequences.extend(session.into_used());
                 let local_pts = std::mem::take(&mut *names.lock().unwrap_or_else(|e| e.into_inner()));
@@ -700,7 +722,7 @@ fn with_item(
 ) -> Result<()> {
     let Some(dml) = &c.dml else {
         let mut source = Source::Borrowed(read_src(read, w));
-        let session = Session::new(&mut source, &env.shared.objects, env.private, true);
+        let session = Session::new(&mut source, &env.shared.objects, env.private, true).with_search_path(env.search_path());
         scope.query(env.context(&session), recursive, c)?;
         sequences.extend(session.into_used());
         return Ok(());
@@ -721,16 +743,16 @@ fn shared_plan(source: &mut Source, env: Env, p: &Parsed, s: &Select) -> Result<
     let schema_version = source.header().schema_version;
     let known = p.plan.read().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(k) = known
-        && k.key.fits(schema_version, &env.settings.zone, env.params)
+        && k.key.fits(schema_version, &env.settings.zone, env.search_path(), env.params)
     {
         if k.clock {
             env.now.get_or_init(super::now);
         }
         return Ok(k);
     }
-    let session = Session::new(source, &env.shared.objects, false, false);
+    let session = Session::new(source, &env.shared.objects, false, false).with_search_path(env.search_path());
     let (plan, columns) = plan::select(Context { reusable: true, ..env.context(&session) }, s, &[])?;
-    let key = PlanKey::new(schema_version, &env.settings.zone, env.params);
+    let key = PlanKey::new(schema_version, &env.settings.zone, &env.settings.search_path_key(), env.params);
     let new = Arc::new(SharedPlan { key, plan: Arc::new(plan), columns: columns.into(), clock: env.now.get().is_some() });
     // widok z `now()`, podzapytaniem itp.: plan tylko na to jedno wykonanie
     if !session.volatile() {
@@ -746,7 +768,7 @@ fn explain_column() -> ColumnInfo {
 /// `EXPLAIN SELECT ...`: opis planu zamiast wierszy. Podzapytania, które pomagają wybrać
 /// klucz, są przy tym wykonywane.
 pub(crate) fn explain<'a>(mut source: Source<'_>, env: Env, s: &Select) -> Result<Rows<'a>> {
-    let session = Session::new(&mut source, &env.shared.objects, env.private, false);
+    let session = Session::new(&mut source, &env.shared.objects, env.private, false).with_search_path(env.search_path());
     let (plan, _) = plan::select(env.context(&session), s, &[])?;
     drop(session);
     let lines = super::order::explain(&plan, &env.cx(Source::Borrowed(&mut source)))?;
@@ -801,7 +823,7 @@ pub(super) fn execute_in_fn(w: &mut WriteView, env: Env, p: &Parsed) -> Result<O
                         Some(sn) => sn,
                         None => w,
                     };
-                    let session = Session::new(src, &env.shared.objects, env.private, true);
+                    let session = Session::new(src, &env.shared.objects, env.private, true).with_search_path(env.search_path());
                     let (plan, columns) = plan::select(env.context(&session), s, &[])?;
                     (plan, columns, session.into_used())
                 };
@@ -832,14 +854,15 @@ pub(super) fn execute_in_fn(w: &mut WriteView, env: Env, p: &Parsed) -> Result<O
 pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome> {
     match &p.stmt {
         Statement::Empty => {}
+        Statement::CreateSchema { name, if_not_exists } => ddl::create_schema(w, env, name, *if_not_exists)?,
+        Statement::DropSchema { names, if_exists, cascade } => ddl::drop_schema(w, env, names, *if_exists, *cascade)?,
+        Statement::AlterSchemaRename { name, new_name } => ddl::alter_schema_rename(w, env, name, new_name)?,
+        Statement::SetSchema { kind, name, args, if_exists, schema } => ddl::set_schema(w, env, *kind, name, args.as_deref(), *if_exists, schema)?,
         Statement::CreateTable(c) => ddl::create_table(w, env, c)?,
         Statement::DropTable { names, if_exists, cascade } => {
-            names.iter().try_for_each(|n| env.check_unused(w, &n.text, "DROP TABLE").and_then(|()| rowlock::table(&n.text)))?;
             ddl::drop_tables(w, env, names, *if_exists, *cascade)?;
         }
         Statement::AlterTable { name, if_exists, actions } => {
-            env.check_unused(w, &name.text, "ALTER TABLE")?;
-            rowlock::table(&name.text)?;
             ddl::alter_table(w, env, name, *if_exists, actions)?;
         }
         Statement::CreateView { name, or_replace, columns, query, text, check } => {
@@ -851,16 +874,17 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::RefreshMatView { name, concurrently, data } => matview::refresh(w, env, name, *concurrently, *data)?,
         Statement::DropView { names, if_exists, cascade, materialized } => view::drop_views(w, env, names, *if_exists, *cascade, *materialized)?,
         Statement::AlterView { name, if_exists, action, materialized } => {
-            let rename = match action {
-                Alter::RenameTable(new) => (None, new),
-                Alter::RenameColumn(old, new) => (Some(old), new),
+            match action {
+                Alter::SetSchema(new_schema) => ddl::set_view_schema(w, env, name, *if_exists, new_schema, *materialized)?,
+                Alter::RenameTable(new) => view::alter_view(w, env, name, *if_exists, (None, new), Some(*materialized))?,
+                Alter::RenameColumn(old, new) => view::alter_view(w, env, name, *if_exists, (Some(old), new), Some(*materialized))?,
                 _ => return Err(sql_err("0A000", "this form of ALTER VIEW is not supported yet")),
-            };
-            view::alter_view(w, env, name, *if_exists, rename, Some(*materialized))?;
+            }
         }
         Statement::CreateSequence { name, if_not_exists, options } => {
-            if ddl::free_name(w, name, *if_not_exists)? {
-                catalog::create_sequence(w, &env.shared.objects, &name.text, *options, false)?;
+            let schema = ddl::target_schema(w, env, name)?;
+            if ddl::free_name(w, &schema, &name.name, *if_not_exists)? {
+                catalog::create_sequence(w, &env.shared.objects, &schema, &name.name.text, *options, false)?;
             }
         }
         Statement::AlterSequence { name, if_exists, increment, restart } => {
@@ -876,7 +900,7 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::RenameIndex { name, if_exists, new } => ddl::rename_index(w, env, name, *if_exists, new)?,
         Statement::DropIndex { names, if_exists } => names.iter().try_for_each(|n| ddl::drop_index(w, env, n, *if_exists))?,
         Statement::CreateCollation { name, if_not_exists, from, options } => {
-            ddl::create_collation(w, name, *if_not_exists, from.as_ref(), options)?;
+            ddl::create_collation(w, env, name, *if_not_exists, from.as_ref(), options)?;
         }
         Statement::DropCollation { names, if_exists, cascade } => ddl::drop_collation(w, env, names, *if_exists, *cascade)?,
         Statement::Reindex(what) => ddl::reindex(w, env, what)?,
@@ -899,7 +923,6 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         }
         Statement::With { list, body } => return with_changes(w, env, list, Some(body)),
         Statement::Truncate { names, restart, cascade } => {
-            names.iter().try_for_each(|n| rowlock::table(&n.text))?;
             ddl::truncate(w, env, names, *restart, *cascade)?;
         }
         Statement::Explain(s) => return Ok(Outcome { count: 0, rows: Some(explain(Source::Borrowed(w), env, s)?), derivs: Vec::new() }),
@@ -917,7 +940,7 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
                         Some(sn) => sn,
                         None => w,
                     };
-                    let session = Session::new(src, &env.shared.objects, env.private, true);
+                    let session = Session::new(src, &env.shared.objects, env.private, true).with_search_path(env.search_path());
                     let (session, points) = session.with_points();
                     let (plan, columns) = plan::select(env.context(&session), s, &[])?;
                     (plan, columns, session.into_used(), points)
@@ -950,9 +973,9 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
     Ok(Outcome { count: 0, rows: None, derivs: Vec::new() })
 }
 
-fn exec_call(w: &mut WriteView, env: Env, name: &Name, args: &[Expr], variadic: bool) -> Result<Outcome> {
+fn exec_call(w: &mut WriteView, env: Env, name: &ObjectName, args: &[Expr], variadic: bool) -> Result<Outcome> {
     let (proc_fn, evaled_args, used) = {
-        let session = Session::new(w, &env.shared.objects, env.private, true);
+        let session = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
         let (f, args) = routine::bind_procedure(&env.binder(&session), name, args, variadic)?;
         (f, args, session.into_used())
     };
@@ -1070,7 +1093,7 @@ pub(super) fn bind_checks(w: &mut WriteView, t: &Table, env: Env) -> Result<Chec
         return Ok(Checks::default());
     }
     let tables = scope(&t.name, t);
-    let lookup = Session::new(w, &env.shared.objects, env.private, false);
+    let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path());
     let b = Binder { tables: &tables, ..Binder::plain(&[], env.now, Some(&lookup)) };
     let _literals = zone::literals(zone::Literals::Utc);
     t.checks.iter().map(|c| b.boolean(&c.expr, "CHECK")).collect::<Result<_>>().map(Checks::new)
@@ -1185,7 +1208,7 @@ pub(super) fn default_expr(b: &Binder, t: &Table, c: usize) -> Result<Bound> {
     let col = &t.columns[c];
     let b = Binder::plain(&[], b.now, b.session);
     match (&col.sequence, &col.default) {
-        (Some(s), _) => b.next_value(s, col.ty),
+        (Some(s), _) => b.next_value(Some(&t.schema), s, col.ty),
         (_, Some((e, _))) => {
             let _literals = zone::literals(zone::Literals::Utc);
             b.assign(e, &col.name, col.ty)
@@ -1389,8 +1412,8 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
         ConflictAction::Nothing => BoundConflictAction::Nothing,
         ConflictAction::Update { set: raw_set, filter: raw_filter } => {
             let tables = [
-                ScopeTable { visible: vis, table: shape, offset: 0 },
-                ScopeTable { visible: "excluded", table: shape, offset: width },
+                ScopeTable { schema: Some(&target.table.schema), visible: vis, table: shape, offset: 0 },
+                ScopeTable { schema: None, visible: "excluded", table: shape, offset: width },
             ];
             let ub = Binder { tables: &tables, ..*b };
             let mut set: Vec<(usize, Bound, bool)> = Vec::with_capacity(raw_set.len());
@@ -1541,7 +1564,7 @@ pub(super) fn update_one_row(
     let key_changed = new_key != key
         || t.primary_key.iter().any(|&c| old[c] != new[c])
         || t.indexes.iter().any(|ix| ix.unique && ix.columns.iter().any(|&c| old[c] != new[c]));
-    rowlock::write(&t.name, key, if key_changed { Mode::Update } else { Mode::NoKeyUpdate })?;
+    rowlock::write(t.id, &t.name, key, if key_changed { Mode::Update } else { Mode::NoKeyUpdate })?;
     if new_key != key {
         BTree::new(&mut *w, t.tree()).delete(key)?;
         t.indexes.iter().try_for_each(|ix| remove_index_entry(w, env, t, ix, key, old))?;
@@ -1560,7 +1583,7 @@ pub(super) fn update_one_row(
 
 fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
     let relation = env.relation(w, &ins.table.name)?;
-    let session = Session::new(w, &env.shared.objects, env.private, true);
+    let session = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let b = env.binder(&session);
     let target = Target::new(relation, &b, view::Op::Insert)?;
     let t = target.table.clone();
@@ -1909,7 +1932,7 @@ pub(super) fn matching_up_to(
 /// Usuwa pojedynczy wiersz razem z wpisami indeksów (po wyzwalaczach `BEFORE DELETE` i w `MERGE`).
 pub(super) fn delete_one_row(w: &mut WriteView, env: Env, t: &Table, key: &[u8], row: &[Value]) -> Result<()> {
     check_unmodified(w, env, t, key, row, "deleted")?;
-    rowlock::write(&t.name, key, Mode::Update)?;
+    rowlock::write(t.id, &t.name, key, Mode::Update)?;
     BTree::new(&mut *w, t.tree()).delete(key)?;
     t.indexes.iter().try_for_each(|ix| remove_index_entry(w, env, t, ix, key, row))?;
     env.touch(t, key);
@@ -1925,7 +1948,7 @@ pub(super) fn delete_rows(
     effects: &mut Effects,
 ) -> Result<()> {
     for (key, row) in &rows {
-        rowlock::write(&t.name, key, Mode::Update)?;
+        rowlock::write(t.id, &t.name, key, Mode::Update)?;
         BTree::new(&mut *w, t.tree()).delete(key)?;
         t.indexes.iter().try_for_each(|ix| remove_index_entry(w, env, t, ix, key, row))?;
         env.touch(t, key);
@@ -1953,7 +1976,7 @@ pub(super) fn update_rows(
         // zmiana kolumny klucza (głównego albo unikalnego, na który mogą wskazywać klucze obce) to mocniejsza blokada
         let key = |c: &usize| t.primary_key.contains(c) || t.indexes.iter().any(|ix| ix.unique && ix.columns.contains(c));
         let mode = if set.iter().any(key) { Mode::Update } else { Mode::NoKeyUpdate };
-        rows.iter().try_for_each(|(key, _, _)| rowlock::write(&t.name, key, mode))?;
+        rows.iter().try_for_each(|(key, _, _)| rowlock::write(t.id, &t.name, key, mode))?;
     }
     let mut moved = Vec::new();
     let mut entries = Vec::new();
@@ -2053,7 +2076,7 @@ fn keeps_old(w: &mut WriteView, env: Env, t: &Table, set: &[usize]) -> Result<bo
     Ok(set.iter().any(|c| t.primary_key.contains(c))
         || t.indexes.iter().any(|ix| ix.depends_on(set))
         || t.checks_writes() // porównuje stary klucz z nowym
-        || !env.shared.objects.referrers(w, env.private, &t.name)?.is_empty())
+        || !env.shared.objects.referrers(w, env.private, &t.schema, &t.name)?.is_empty())
 }
 
 /// Jak [`add_index_entry`], ale dla zwykłego indeksu B+drzewa bez funkcji i GIN/HNSW używa podanych buforów `idx_key`/`idx_val`
@@ -2127,7 +2150,7 @@ fn shared_change(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Option<Arc<S
     }
     let schema_version = w.header().schema_version;
     let known = p.change.read().unwrap_or_else(|e| e.into_inner()).clone();
-    if known.as_ref().is_some_and(|k| k.key.fits(schema_version, &env.settings.zone, env.params)) {
+    if known.as_ref().is_some_and(|k| k.key.fits(schema_version, &env.settings.zone, env.search_path(), env.params)) {
         if known.as_ref().is_some_and(|k| k.clock) {
             env.now.get_or_init(super::now);
         }
@@ -2148,7 +2171,7 @@ fn shared_change(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Option<Arc<S
         }
         _ => return Ok(None),
     };
-    let key = PlanKey::new(schema_version, &env.settings.zone, env.params);
+    let key = PlanKey::new(schema_version, &env.settings.zone, &env.settings.search_path_key(), env.params);
     let new = Arc::new(SharedChange { key, kind, clock: env.now.get().is_some() });
     *p.change.write().unwrap_or_else(|e| e.into_inner()) = Some(new.clone());
     Ok(Some(new))
@@ -2232,7 +2255,7 @@ fn shared_insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Option<Cha
     if (0..t.columns.len()).any(|c| !targets.contains(&c) && (t.columns[c].default.is_some() || t.columns[c].identity.is_some() || t.columns[c].sequence.is_some())) {
         return Ok(None);
     }
-    let session = Session::new(w, &env.shared.objects, false, true);
+    let session = Session::new(w, &env.shared.objects, false, true).with_search_path(env.search_path());
     let b = Binder { reusable: true, ..Binder::plain(env.params, env.now, Some(&session)) };
     let mut rows = Vec::with_capacity(ins.rows.len());
     for exprs in &ins.rows {
@@ -2276,7 +2299,7 @@ fn shared_modify(w: &mut WriteView, env: Env, table: &TableRef, update: Option<&
         return Ok(None);
     }
     let target = Target { table: t.clone(), view: None };
-    let session = Session::new(w, &env.shared.objects, false, true);
+    let session = Session::new(w, &env.shared.objects, false, true).with_search_path(env.search_path());
     let tables = scope(visible(table), &t);
     let b = Binder { tables: &tables, reusable: true, ..Binder::plain(env.params, env.now, Some(&session)) };
     let set = update.map(|u| bind_set(&b, &target, u)).transpose()?;
@@ -2393,7 +2416,7 @@ fn patch_pk_one(
             None | Some(PatchStep::Skip) => Ok(Some(0)),
             Some(PatchStep::BadNull(raw)) => {
                 if rowlock::active() {
-                    rowlock::write(&t.name, &sc.key, Mode::NoKeyUpdate)?;
+                    rowlock::write(t.id, &t.name, &sc.key, Mode::NoKeyUpdate)?;
                 }
                 let mut full = decode_row(t, &sc.key, &raw)?;
                 set.iter().zip(&sc.new).for_each(|(&c, v)| full[c] = v.clone());
@@ -2402,7 +2425,7 @@ fn patch_pk_one(
             }
             Some(PatchStep::Write) => {
                 if rowlock::active() {
-                    rowlock::write(&t.name, &sc.key, Mode::NoKeyUpdate)?;
+                    rowlock::write(t.id, &t.name, &sc.key, Mode::NoKeyUpdate)?;
                 }
                 env.touch(t, &sc.key);
                 // `get_with` zapamiętał liść i pozycję komórki w `recent_leaf` – `insert` trafia prosto w stronę
@@ -2440,7 +2463,7 @@ fn patch_rows(
     }
     drop(cx);
     if rowlock::active() {
-        rows.iter().try_for_each(|(key, _, _)| rowlock::write(&t.name, key, Mode::NoKeyUpdate))?;
+        rows.iter().try_for_each(|(key, _, _)| rowlock::write(t.id, &t.name, key, Mode::NoKeyUpdate))?;
     }
     let mut encoded = Vec::new();
     for (key, raw, new) in &rows {
@@ -2618,7 +2641,7 @@ fn change(w: &mut WriteView, env: Env, c: &SharedChange) -> Result<Outcome> {
 
 fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
     let relation = env.relation(w, &u.table.name)?;
-    let session = Session::new(w, &env.shared.objects, env.private, true);
+    let session = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let plain = env.binder(&session);
     let target = Target::new(relation, &plain, view::Op::Update)?;
     let t = target.table.clone();
@@ -2873,15 +2896,15 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
         && returning.is_empty()
         && env.changes.is_none()
         && !t.triggers.iter().any(|tr| !tr.disabled)
-        && env.shared.objects.referrers(w, env.private, &t.name)?.is_empty()
+        && env.shared.objects.referrers(w, env.private, &t.schema, &t.name)?.is_empty()
     {
-        rowlock::table(&t.name)?;
+        rowlock::table(t.id, &t.name)?;
         for ix in &t.indexes {
             catalog::clear_index_storage(&mut *w, ix)?;
         }
         return Ok(Outcome { count: BTree::new(w, t.tree()).clear()?, rows: None, derivs: Vec::new() });
     }
-    let session = Session::new(w, &env.shared.objects, env.private, true);
+    let session = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let plain = env.binder(&session);
     let target = Target::new(relation, &plain, view::Op::Delete)?;
     let t = target.table.clone();
@@ -3200,7 +3223,7 @@ fn merge_twice() -> Error {
 
 fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
     let relation = env.relation(w, &m.table.name)?;
-    let session = Session::new(w, &env.shared.objects, env.private, true);
+    let session = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let plain = env.binder(&session);
     let target = Target::for_merge(relation, &plain, m)?;
     let instead = target.instead().is_some();
@@ -3219,7 +3242,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
     let mut src_tables = Vec::with_capacity(from.leaves.len());
     let mut src_off = 0;
     for l in &from.leaves {
-        src_tables.push(ScopeTable { visible: l.visible, table: &l.table, offset: src_off });
+        src_tables.push(ScopeTable { schema: l.schema.as_deref(), visible: l.visible, table: &l.table, offset: src_off });
         src_off += l.table.columns.len();
     }
     let src_b = Binder { tables: &src_tables, merged: &from.merged, ..plain };

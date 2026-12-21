@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::routine::{self, Function, Header, Param};
-use super::ast::{ArgMode, Language, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
+use super::ast::{ArgMode, Language, ObjectName, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
 use super::exec::ColumnInfo;
 use super::codec::{Reader, key_is_lossless, put_varint};
@@ -65,14 +65,17 @@ use crate::page::PageId;
 use crate::pager::{PageRead, PageWrite};
 
 const NEXT_ID: &[u8] = &[1];
-const TABLE_PREFIX: &[u8] = b"\x02public\0";
-const SEQUENCE_PREFIX: &[u8] = b"\x03public\0";
-const INDEX_PREFIX: &[u8] = b"\x04public\0";
-const VIEW_PREFIX: &[u8] = b"\x06public\0";
-const COLLATION_PREFIX: &[u8] = b"\x07public\0";
+const TABLE_TAG: u8 = 2;
+const SEQUENCE_TAG: u8 = 3;
+const INDEX_TAG: u8 = 4;
+const VIEW_TAG: u8 = 6;
+const COLLATION_TAG: u8 = 7;
 /// Funkcje: za nazwą i zerem stoją jeszcze typy argumentów, bo warianty jednej funkcji różnią się tylko nimi.
-const FUNCTION_PREFIX: &[u8] = b"\x08public\0";
-const FUNCTION_VERSION: u8 = 1;
+const FUNCTION_TAG: u8 = 8;
+/// Schematy (format 25): pusty klucz `[9]` = jawna lista schematów istnieje; `[9]<schemat>` = schemat istnieje.
+const SCHEMA_MARKER: &[u8] = &[9];
+pub const DEFAULT_SCHEMA: &str = "public";
+const FUNCTION_VERSION: u8 = 2;
 /// Język treści funkcji.
 const LANGUAGE_SQL: u8 = 1;
 const LANGUAGE_PLPGSQL: u8 = 2;
@@ -89,7 +92,8 @@ const ARG_MODES: [ArgMode; 5] = [ArgMode::In, ArgMode::Out, ArgMode::InOut, ArgM
 /// Bit przy trybie parametru: za typem stoi tekst wartości domyślnej.
 const ARG_DEFAULT: u8 = 0x80;
 /// Wersja 2 (format 24) ma na końcu wyzwalacze.
-const VIEW_VERSION: u8 = 2;
+/// Wersja 3 (format 25) ma na końcu schematy zależności i funkcji wyzwalaczy.
+const VIEW_VERSION: u8 = 3;
 /// Flagi widoku: `WITH LOCAL CHECK OPTION` albo `WITH CASCADED CHECK OPTION`.
 const CHECK_LOCAL: u8 = 1;
 const CHECK_CASCADED: u8 = 2;
@@ -98,7 +102,8 @@ const MATERIALIZED: u8 = 4;
 /// Wersja 6 (format 23): na końcu opcjonalne sortowania części indeksów (`[liczba][ix][część][nazwa]`).
 /// Wersja 7 (też format 23): za nimi ograniczenia DEFERRABLE.
 /// Wersja 8 (format 24): za nimi wyzwalacze tabeli.
-const TABLE_VERSION: u8 = 8;
+/// Wersja 9 (format 25): za nimi schematy sortowań, kluczy obcych i funkcji wyzwalaczy.
+const TABLE_VERSION: u8 = 9;
 /// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
 const PARTIAL: u8 = 4;
 /// Indeks GIN (format 14): za częściami bajt klasy operatorów ([`Ops::code`]).
@@ -128,8 +133,10 @@ pub struct Column {
     /// Wyrażenie DEFAULT i jego tekst.
     pub default: Option<(Expr, String)>,
     pub identity: Option<Identity>,
-    /// Sekwencja należąca do kolumny (IDENTITY, SERIAL); znika razem z tabelą.
+    /// Sekwencja należąca do kolumny (IDENTITY, SERIAL); znika razem z tabelą (zawsze w schemacie tabeli).
     pub sequence: Option<String>,
+    /// Schemat reguły sortowania (gdy `collation_name` jest ustawione).
+    pub collation_schema: Option<String>,
     /// Nazwa reguły sortowania (gdy inna niż `"default"`).
     pub collation_name: Option<String>,
     pub collation: Collation,
@@ -144,6 +151,7 @@ impl Column {
             default: None,
             identity: None,
             sequence: None,
+            collation_schema: None,
             collation_name: None,
             collation: Collation::default(),
         }
@@ -201,8 +209,8 @@ pub struct Index {
     /// Krótki zapis klucza (format 22). Opisuje drzewo, które już jest w pliku: zmienić go wolno tylko razem z budową
     /// indeksu od nowa. Nowe indeksy B+drzewa mają go zawsze, GIN i HNSW nigdy.
     pub compact: bool,
-    /// Jawne nazwy sortowań podane dla części klucza w `CREATE INDEX` (`None` = domyślne dla kolumny/wyrażenia).
-    pub collations: Vec<Option<String>>,
+    /// Jawne sortowania podane dla części klucza w `CREATE INDEX`: `(schemat, nazwa)`.
+    pub collations: Vec<Option<(String, String)>>,
     /// Skompilowane sortowanie każdej części klucza (zawsze tyle, co części).
     pub part_collations: Vec<Collation>,
     /// Wyrażenie albo warunek woła funkcję użytkownika, więc policzenie wpisu wymaga dostępu do bazy.
@@ -295,7 +303,7 @@ impl Index {
     }
 
     /// Sortowania części (`None` = z kolumny albo wyrażenia).
-    pub fn with_collations(mut self, collations: Vec<Option<String>>) -> Index {
+    pub fn with_collations(mut self, collations: Vec<Option<(String, String)>>) -> Index {
         self.collations = collations;
         self
     }
@@ -413,34 +421,66 @@ impl Index {
 }
 
 /// Dostęp do zdefiniowanych sortowań i funkcji bezpośrednio z drzewa katalogu.
-pub struct CatalogCollations<'a>(RefCell<&'a mut (dyn PageRead + 'a)>);
+pub struct CatalogCollations<'a> {
+    pager: RefCell<&'a mut (dyn PageRead + 'a)>,
+    search: Vec<String>,
+}
 
 impl<'a> CatalogCollations<'a> {
     pub fn new(pager: &'a mut (dyn PageRead + 'a)) -> Self {
-        CatalogCollations(RefCell::new(pager))
+        CatalogCollations { pager: RefCell::new(pager), search: vec![DEFAULT_SCHEMA.to_string()] }
+    }
+
+    pub fn with_schema(pager: &'a mut (dyn PageRead + 'a), schema: &str) -> Self {
+        let search = if schema == DEFAULT_SCHEMA {
+            vec![DEFAULT_SCHEMA.to_string()]
+        } else {
+            vec![schema.to_string(), DEFAULT_SCHEMA.to_string()]
+        };
+        CatalogCollations { pager: RefCell::new(pager), search }
+    }
+
+    pub fn with_search_path(pager: &'a mut (dyn PageRead + 'a), search: &[String]) -> Self {
+        CatalogCollations { pager: RefCell::new(pager), search: search.to_vec() }
     }
 }
 
 impl Lookup for CatalogCollations<'_> {
-    fn sequence(&self, _: &str) -> Result<super::expr::SequenceRef> {
+    fn sequence(&self, _: Option<&str>, _: &str) -> Result<super::expr::SequenceRef> {
         Err(sql_err("XX000", "unexpected sequence lookup"))
     }
-    fn table(&self, name: &Name) -> Result<Arc<Table>> {
-        Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
+    fn table(&self, name: &ObjectName) -> Result<Arc<Table>> {
+        Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.name.text), name.pos()))
     }
     fn system(&self, name: &Name) -> Result<(Table, Vec<Vec<Value>>)> {
         Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
     }
-    fn functions(&self, name: &str) -> Result<Arc<[Arc<Function>]>> {
-        Ok(load_functions(&mut **self.0.borrow_mut(), name)?.into_iter().map(Arc::new).collect())
+    fn functions(&self, schema: Option<&str>, name: &str) -> Result<Arc<[Arc<Function>]>> {
+        let mut p = self.pager.borrow_mut();
+        match schema {
+            Some(s) => Ok(load_functions(&mut **p, s, name)?.into_iter().map(Arc::new).collect()),
+            None => {
+                for s in &self.search {
+                    let list = load_functions(&mut **p, s, name)?;
+                    if !list.is_empty() {
+                        return Ok(list.into_iter().map(Arc::new).collect());
+                    }
+                }
+                Ok(Arc::from([]))
+            }
+        }
     }
     /// Wyrażenie indeksu nie może czytać `now()`, a poznajemy to po ustalonym zegarze ([`bind_index_expr`]).
     fn fixes_clock(&self) -> bool {
         false
     }
-    fn collation(&self, name: &Name) -> Result<NamedCollation> {
-        resolve_collation(&mut *self.0.borrow_mut(), &name.text)?
-            .ok_or_else(|| super::collation::unknown(name))
+    fn collation(&self, name: &ObjectName) -> Result<NamedCollation> {
+        let mut p = self.pager.borrow_mut();
+        resolve_collation_in(&mut **p, &self.search, name.schema_str(), &name.name.text)?
+            .ok_or_else(|| super::collation::unknown(&name.name))
+    }
+    fn current_schema(&self) -> Result<Option<String>> {
+        Ok(self.search.first().cloned())
     }
 }
 
@@ -455,7 +495,7 @@ pub fn bind_index_expr(
     lookup: Option<&dyn Lookup>,
 ) -> Result<(BoundExpr, DataType, Derivation, Dependence)> {
     let _literals = zone::literals(if stored { Literals::Utc } else { Literals::Stored });
-    let scope = [ScopeTable { visible: &t.name, table: t, offset: 0 }];
+    let scope = [ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0 }];
     let now = std::cell::OnceCell::new();
     let b = Binder { tables: &scope, ..Binder::plain(&[], &now, lookup) };
     let (bound, zone) = zone::watch(|| match predicate {
@@ -467,7 +507,10 @@ pub fn bind_index_expr(
     if bound.any(&|e| matches!(e, BoundExpr::Subquery(_))) {
         return Err(sql_err("0A000", format!("cannot use subquery in index {what}")));
     }
-    if !bound.is_immutable() || now.get().is_some() || (zone == Dependence::Session && !stored) {
+    let mut calls = Vec::new();
+    super::parser::expr_calls(e, &mut calls);
+    let schema_stable = calls.iter().any(|c| c == "current_schema" || c == "current_schemas");
+    if !bound.is_immutable() || now.get().is_some() || schema_stable || (zone == Dependence::Session && !stored) {
         return Err(sql_err("42P17", format!("functions in index {what} must be marked IMMUTABLE")));
     }
     // typ części (np. `json` bez kolejności) sprawdza `ddl::create_index`, zależnie od rodzaju indeksu
@@ -485,7 +528,8 @@ pub struct Check {
 pub struct ForeignKey {
     pub name: String,
     pub columns: Vec<usize>,
-    /// Tabela docelowa i jej kolumny – po nazwach, więc usunięcie innej kolumny nic tu nie zmienia.
+    /// Schemat i tabela docelowa (oraz jej kolumny) – po nazwach, więc usunięcie innej kolumny nic tu nie zmienia.
+    pub schema: String,
     pub table: String,
     pub target: Vec<String>,
     pub on_delete: Action,
@@ -508,6 +552,8 @@ pub struct Trigger {
     pub old_table: Option<String>,
     pub new_table: Option<String>,
     pub when: Option<(Expr, String)>,
+    /// Schemat i nazwa funkcji wyzwalacza.
+    pub function_schema: String,
     pub function: String,
     pub args: Vec<String>,
     /// Wyłączony przez `ALTER TABLE ... DISABLE TRIGGER`.
@@ -519,6 +565,7 @@ pub struct Table {
     pub id: u32,
     /// Stała strona korzenia drzewa z wierszami.
     pub root: PageId,
+    pub schema: String,
     pub name: String,
     pub columns: Vec<Column>,
     /// Kolumny klucza głównego; puste = ukryty numer wiersza.
@@ -558,24 +605,27 @@ impl Table {
             let calls = ix.exprs().any(|e| routine::is_used(&e.bound));
             ix.calls = calls;
         }
-        let resolve_name = |name: &str| -> Result<Collation> {
+        let resolve_name = |schema: &str, name: &str| -> Result<Collation> {
             match lookup {
-                Some(l) => Ok(l.collation(&Name { text: name.to_string(), pos: 0 })?.collation),
+                Some(l) => {
+                    let obj = ObjectName::qualified(Name { text: schema.to_string(), pos: 0 }, Name { text: name.to_string(), pos: 0 });
+                    Ok(l.collation(&obj)?.collation)
+                }
                 None => collation::builtin(name)?
                     .map(|c| c.collation)
-                    .ok_or_else(|| Error::Corruption(format!("unknown collation \"{name}\" in catalog"))),
+                    .ok_or_else(|| Error::Corruption(format!("unknown collation \"{schema}.{name}\" in catalog"))),
             }
         };
         for i in 0..self.indexes.len() {
             let mut colls = Vec::with_capacity(self.indexes[i].parts.len());
             for j in 0..self.indexes[i].parts.len() {
-                let explicit = self.indexes[i].collations.get(j).and_then(Option::as_deref);
+                let explicit = self.indexes[i].collations.get(j).and_then(Option::as_ref);
                 let ty = self.indexes[i].part_type(self, j);
-                let coll = if let Some(name) = explicit {
+                let coll = if let Some((schema, name)) = explicit {
                     if !ty.is_collatable() {
                         return Err(sql_err("42804", format!("collations are not supported by type {}", ty.base_name())));
                     }
-                    resolve_name(name)?
+                    resolve_name(schema, name)?
                 } else {
                     match &self.indexes[i].parts[j] {
                         Part::Column(c) => self.columns[*c].collation.clone(),
@@ -622,13 +672,33 @@ impl Table {
         primary_key: Vec<usize>,
         pk_name: String,
         indexes: Vec<Index>,
+        checks: Vec<Check>,
+    ) -> Table {
+        Table::in_schema(id, root, DEFAULT_SCHEMA.to_string(), name, columns, primary_key, pk_name, indexes, checks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn in_schema(
+        id: u32,
+        root: PageId,
+        schema: String,
+        name: String,
+        columns: Vec<Column>,
+        primary_key: Vec<usize>,
+        pk_name: String,
+        indexes: Vec<Index>,
         mut checks: Vec<Check>,
     ) -> Table {
         checks.sort_by(|a, b| a.name.cmp(&b.name));
         let (stored, foreign, triggers) = (vec![], vec![], vec![]);
-        let mut t = Table { id, root, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None };
+        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None };
         t.layout();
         t
+    }
+
+    /// Czy to ta sama tabela (`(schemat, nazwa)`).
+    pub fn same_as(&self, schema: &str, name: &str) -> bool {
+        self.schema == schema && self.name == name
     }
 
     /// Ustala układ wiersza na nowo – po każdej zmianie kolumn lub klucza głównego.
@@ -676,8 +746,120 @@ impl Table {
     }
 }
 
-fn named(prefix: &[u8], name: &str) -> Vec<u8> {
-    [prefix, name.as_bytes()].concat()
+/// Klucz `[tag] <schemat> \0 <nazwa>` w drzewie katalogu.
+fn obj_key(tag: u8, schema: &str, name: &str) -> Vec<u8> {
+    let mut k = Vec::with_capacity(2 + schema.len() + name.len());
+    k.push(tag);
+    k.extend_from_slice(schema.as_bytes());
+    k.push(0);
+    k.extend_from_slice(name.as_bytes());
+    k
+}
+
+/// Prefiks `[tag] <schemat> \0` do skanowania obiektów jednego schematu.
+fn schema_prefix(tag: u8, schema: &str) -> Vec<u8> {
+    obj_key(tag, schema, "")
+}
+
+/// Rozdziela klucz `[tag] <schemat> \0 <reszta>` na `(schemat, reszta)`.
+fn split_key(key: &[u8], tag: u8) -> Result<(&str, &[u8])> {
+    let rest = key.strip_prefix(&[tag]).ok_or_else(|| Error::Corruption("invalid prefix in the catalog".into()))?;
+    let sep = rest.iter().position(|&b| b == 0).ok_or_else(|| Error::Corruption("invalid name in the catalog".into()))?;
+    let schema = std::str::from_utf8(&rest[..sep]).map_err(|_| Error::Corruption("invalid schema name in the catalog".into()))?;
+    Ok((schema, &rest[sep + 1..]))
+}
+
+/// Rozdziela klucz `[tag] <schemat> \0 <nazwa>` na `(schemat, nazwa)`.
+fn entry_pair(key: &[u8], tag: u8) -> Result<(&str, &str)> {
+    let (schema, rest) = split_key(key, tag)?;
+    let name = std::str::from_utf8(rest).map_err(|_| Error::Corruption("invalid name in the catalog".into()))?;
+    Ok((schema, name))
+}
+
+/// Czy nazwa schematu jest zastrzeżona dla systemu (`pg_*` lub `information_schema`).
+pub fn is_reserved_schema(name: &str) -> bool {
+    name == "information_schema" || name.starts_with("pg_")
+}
+
+/// Czy schemat istnieje (w tym domyślny `public` w plikach sprzed formatu 25).
+pub fn schema_exists<P: PageRead>(mut pager: P, name: &str) -> Result<bool> {
+    let mut cat = BTree::new(&mut pager, Root::Catalog);
+    if cat.get(SCHEMA_MARKER)?.is_none() {
+        return Ok(name == DEFAULT_SCHEMA);
+    }
+    let mut k = Vec::with_capacity(1 + name.len());
+    k.push(SCHEMA_MARKER[0]);
+    k.extend_from_slice(name.as_bytes());
+    Ok(cat.get(&k)?.is_some())
+}
+
+/// Wszystkie schematy użytkownika, w kolejności nazw.
+pub fn load_schemas(pager: &mut dyn PageRead) -> Result<Vec<String>> {
+    if BTree::new(&mut *pager, Root::Catalog).get(SCHEMA_MARKER)?.is_none() {
+        return Ok(vec![DEFAULT_SCHEMA.to_string()]);
+    }
+    let mut it = Iter::new(Source::Borrowed(&mut *pager), Root::Catalog, Bound::Excluded(SCHEMA_MARKER), Bound::Unbounded);
+    it.set_end(prefix_end(SCHEMA_MARKER));
+    let mut out = Vec::new();
+    for entry in it {
+        let (k, _) = entry?;
+        let name = k.strip_prefix(SCHEMA_MARKER).and_then(|b| std::str::from_utf8(b).ok())
+            .ok_or_else(|| Error::Corruption("invalid schema name in the catalog".into()))?;
+        out.push(name.to_string());
+    }
+    Ok(out)
+}
+
+/// Upewnia się, że jawna lista schematów (`[9]`) istnieje w katalogu; dla plików sprzed formatu 25 dopisuje `public`.
+fn ensure_schema_list<P: PageWrite>(pager: &mut P) -> Result<()> {
+    let mut cat = BTree::new(&mut *pager, Root::Catalog);
+    if cat.get(SCHEMA_MARKER)?.is_none() {
+        cat.insert(SCHEMA_MARKER, &[1])?;
+        let mut pub_key = vec![SCHEMA_MARKER[0]];
+        pub_key.extend_from_slice(DEFAULT_SCHEMA.as_bytes());
+        cat.insert(&pub_key, &[1])?;
+    }
+    Ok(())
+}
+
+pub fn create_schema<P: PageWrite>(pager: &mut P, name: &str) -> Result<()> {
+    ensure_schema_list(pager)?;
+    let mut k = Vec::with_capacity(1 + name.len());
+    k.push(SCHEMA_MARKER[0]);
+    k.extend_from_slice(name.as_bytes());
+    BTree::new(&mut *pager, Root::Catalog).insert(&k, &[1])?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+pub fn drop_schema_entry<P: PageWrite>(pager: &mut P, name: &str) -> Result<()> {
+    ensure_schema_list(pager)?;
+    let mut k = Vec::with_capacity(1 + name.len());
+    k.push(SCHEMA_MARKER[0]);
+    k.extend_from_slice(name.as_bytes());
+    BTree::new(&mut *pager, Root::Catalog).delete(&k)?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+/// Wersja `format_ident` / `quote_ident` dla zapisu w katalogu i komunikatów.
+pub(crate) fn quote_ident(s: &str) -> String {
+    if !s.is_empty()
+        && s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+        && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    {
+        s.to_string()
+    } else {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    }
+}
+
+pub(crate) fn display_object(schema: &str, name: &str) -> String {
+    if schema == DEFAULT_SCHEMA {
+        quote_ident(name)
+    } else {
+        format!("{}.{}", quote_ident(schema), quote_ident(name))
+    }
 }
 
 fn put_list(out: &mut Vec<u8>, list: &[usize]) {
@@ -830,7 +1012,7 @@ fn encode_table(t: &Table) -> Vec<u8> {
             ix.collations
                 .iter()
                 .enumerate()
-                .filter_map(move |(j, c)| c.as_deref().map(|n| (i, j, n)))
+                .filter_map(move |(j, c)| c.as_ref().map(|(_, n)| (i, j, n.as_str())))
         })
         .collect();
     put_varint(&mut out, explicit_colls.len() as u64);
@@ -849,7 +1031,59 @@ fn encode_table(t: &Table) -> Vec<u8> {
         out.push(u8::from(defer == Deferral::Deferred));
     }
     put_triggers(&mut out, &t.triggers);
+    // wersja 9 (format 25): rzadkie listy schematów dla sortowań, kluczy obcych i funkcji wyzwalaczy
+    let default_coll_schema = |name: &str| if collation::is_builtin(name) { "pg_catalog" } else { DEFAULT_SCHEMA };
+    let col_schemas: Vec<_> = t.columns.iter().enumerate().filter_map(|(i, c)| {
+        let s = c.collation_schema.as_deref()?;
+        let n = c.collation_name.as_deref()?;
+        (s != default_coll_schema(n)).then_some((i, s))
+    }).collect();
+    put_varint(&mut out, col_schemas.len() as u64);
+    for (i, s) in col_schemas {
+        put_varint(&mut out, i as u64);
+        put_str(&mut out, s);
+    }
+    let ix_schemas: Vec<_> = t.indexes.iter().enumerate().flat_map(|(i, ix)| {
+        ix.collations.iter().enumerate().filter_map(move |(j, c)| {
+            let (s, n) = c.as_ref()?;
+            (s != default_coll_schema(n)).then_some((i, j, s.as_str()))
+        })
+    }).collect();
+    put_varint(&mut out, ix_schemas.len() as u64);
+    for (i, j, s) in ix_schemas {
+        put_varint(&mut out, i as u64);
+        put_varint(&mut out, j as u64);
+        put_str(&mut out, s);
+    }
+    let fk_schemas: Vec<_> = t.foreign.iter().enumerate().filter(|(_, f)| f.schema != DEFAULT_SCHEMA).collect();
+    put_varint(&mut out, fk_schemas.len() as u64);
+    for (i, f) in fk_schemas {
+        put_varint(&mut out, i as u64);
+        put_str(&mut out, &f.schema);
+    }
+    put_trigger_schemas(&mut out, &t.triggers);
     out
+}
+
+fn put_trigger_schemas(out: &mut Vec<u8>, triggers: &[Trigger]) {
+    let list: Vec<_> = triggers.iter().enumerate().filter(|(_, tr)| tr.function_schema != DEFAULT_SCHEMA).collect();
+    put_varint(out, list.len() as u64);
+    for (i, tr) in list {
+        put_varint(out, i as u64);
+        put_str(out, &tr.function_schema);
+    }
+}
+
+fn read_trigger_schemas(r: &mut Reader, triggers: &mut [Trigger], corrupt: &dyn Fn() -> Error) -> Result<()> {
+    for _ in 0..r.len()? {
+        let i = r.len()?;
+        let s = r.string()?;
+        if s.is_empty() {
+            return Err(corrupt());
+        }
+        triggers.get_mut(i).ok_or_else(corrupt)?.function_schema = s;
+    }
+    Ok(())
 }
 
 /// Wyzwalacze tabeli albo widoku: `[liczba]` i na każdy `[nazwa][0 BEFORE, 1 AFTER, 2 INSTEAD OF][0 ROW, 1 STATEMENT][zdarzenia][kolumny UPDATE OF]
@@ -976,6 +1210,7 @@ fn read_triggers(r: &mut Reader, width: usize, view: bool, corrupt: &dyn Fn() ->
             old_table,
             new_table,
             when,
+            function_schema: DEFAULT_SCHEMA.to_string(),
             function,
             args,
             disabled: has(64),
@@ -1048,14 +1283,13 @@ fn read_type(r: &mut Reader) -> Option<DataType> {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
-    let mut t = decode_table_in(name, data, None)?;
+    let mut t = decode_table_in(DEFAULT_SCHEMA, name, data, None)?;
     t.bind_indexes(None)?;
     Ok(t)
 }
 
-fn decode_table_in(name: &str, data: &[u8], lookup: Option<&dyn Lookup>) -> Result<Table> {
+fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lookup>) -> Result<Table> {
     let corrupt = || Error::Corruption(format!("malformed catalog entry of table \"{name}\""));
     let mut r = Reader(data);
     let version = r.u8()?;
@@ -1081,17 +1315,24 @@ fn decode_table_in(name: &str, data: &[u8], lookup: Option<&dyn Lookup>) -> Resu
             _ => Some(Identity::ByDefault),
         };
         let sequence = if flags & HAS_SEQUENCE != 0 { Some(r.string()?) } else { None };
-        let (collation_name, collation) = if flags & HAS_COLLATION != 0 {
+        let (collation_schema, collation_name) = if flags & HAS_COLLATION != 0 {
             let cname = r.string()?;
-            let c = match lookup {
-                Some(l) => l.collation(&Name { text: cname.clone(), pos: 0 }).map_err(|_| corrupt())?.collation,
-                None => collation::builtin(&cname).map_err(|_| corrupt())?.ok_or_else(corrupt)?.collation,
-            };
-            (Some(cname), c)
+            let cschema = if collation::is_builtin(&cname) { "pg_catalog" } else { DEFAULT_SCHEMA };
+            (Some(cschema.to_string()), Some(cname))
         } else {
-            (None, Collation::default())
+            (None, None)
         };
-        columns.push(Column { name, ty, not_null: flags & NOT_NULL != 0, default, identity, sequence, collation_name, collation });
+        columns.push(Column {
+            name,
+            ty,
+            not_null: flags & NOT_NULL != 0,
+            default,
+            identity,
+            sequence,
+            collation_schema,
+            collation_name,
+            collation: Collation::default(),
+        });
     }
     let pk_name = r.string()?;
     let column_list = |r: &mut Reader| {
@@ -1189,7 +1430,7 @@ fn decode_table_in(name: &str, data: &[u8], lookup: Option<&dyn Lookup>) -> Resu
             let target = columns.iter().map(|_| r.string()).collect::<Result<_>>()?;
             let mut action = || ACTIONS.get(usize::from(r.u8()?)).copied().ok_or_else(corrupt);
             let (on_delete, on_update) = (action()?, action()?);
-            foreign.push(ForeignKey { name, columns, table, target, on_delete, on_update, defer: Deferral::Never });
+            foreign.push(ForeignKey { name, columns, schema: DEFAULT_SCHEMA.to_string(), table, target, on_delete, on_update, defer: Deferral::Never });
         }
     }
     let materialized = match version {
@@ -1206,9 +1447,10 @@ fn decode_table_in(name: &str, data: &[u8], lookup: Option<&dyn Lookup>) -> Resu
             let i = r.len()?;
             let j = r.len()?;
             let cname = r.string()?;
+            let cschema = if collation::is_builtin(&cname) { "pg_catalog" } else { DEFAULT_SCHEMA };
             let Some(ix) = indexes.get_mut(i) else { return Err(corrupt()) };
             let Some(slot) = ix.collations.get_mut(j) else { return Err(corrupt()) };
-            *slot = Some(cname);
+            *slot = Some((cschema.to_string(), cname));
         }
     }
     if version >= 7 {
@@ -1227,12 +1469,52 @@ fn decode_table_in(name: &str, data: &[u8], lookup: Option<&dyn Lookup>) -> Resu
             *slot.ok_or_else(corrupt)? = defer;
         }
     }
-    let triggers = if version >= 8 { read_triggers(&mut r, columns.len(), false, &corrupt)? } else { Vec::new() };
+    let mut triggers = if version >= 8 { read_triggers(&mut r, columns.len(), false, &corrupt)? } else { Vec::new() };
+    if version >= 9 {
+        for _ in 0..r.len()? {
+            let i = r.len()?;
+            let s = r.string()?;
+            let col = columns.get_mut(i).ok_or_else(corrupt)?;
+            if col.collation_name.is_none() || s.is_empty() {
+                return Err(corrupt());
+            }
+            col.collation_schema = Some(s);
+        }
+        for _ in 0..r.len()? {
+            let i = r.len()?;
+            let j = r.len()?;
+            let s = r.string()?;
+            let slot = indexes.get_mut(i).and_then(|ix| ix.collations.get_mut(j)).and_then(Option::as_mut).ok_or_else(corrupt)?;
+            if s.is_empty() {
+                return Err(corrupt());
+            }
+            slot.0 = s;
+        }
+        for _ in 0..r.len()? {
+            let i = r.len()?;
+            let s = r.string()?;
+            if s.is_empty() {
+                return Err(corrupt());
+            }
+            foreign.get_mut(i).ok_or_else(corrupt)?.schema = s;
+        }
+        read_trigger_schemas(&mut r, &mut triggers, &corrupt)?;
+    }
     if materialized.is_some() && !triggers.is_empty() {
         return Err(corrupt());
     }
     r.finish()?;
-    let mut t = Table::new(id, root, name.to_string(), columns, primary_key, pk_name, indexes, checks);
+    // sortowania kolumn rozwiązujemy po wczytaniu wersji 9 (z pełnym schematem)
+    for c in &mut columns {
+        if let (Some(cschema), Some(cname)) = (&c.collation_schema, &c.collation_name) {
+            let obj = ObjectName::qualified(Name { text: cschema.clone(), pos: 0 }, Name { text: cname.clone(), pos: 0 });
+            c.collation = match lookup {
+                Some(l) => l.collation(&obj).map_err(|_| corrupt())?.collation,
+                None => collation::builtin(cname).map_err(|_| corrupt())?.ok_or_else(corrupt)?.collation,
+            };
+        }
+    }
+    let mut t = Table::in_schema(id, root, schema.to_string(), name.to_string(), columns, primary_key, pk_name, indexes, checks);
     t.foreign = foreign;
     t.triggers = triggers;
     t.materialized = materialized;
@@ -1240,8 +1522,8 @@ fn decode_table_in(name: &str, data: &[u8], lookup: Option<&dyn Lookup>) -> Resu
 }
 
 /// Opis tabeli razem ze związanymi wyrażeniami indeksów.
-fn decode_bound(name: &str, data: &[u8], lookup: &dyn Lookup) -> Result<Table> {
-    let mut t = decode_table_in(name, data, Some(lookup))?;
+fn decode_bound(schema: &str, name: &str, data: &[u8], lookup: &dyn Lookup) -> Result<Table> {
+    let mut t = decode_table_in(schema, name, data, Some(lookup))?;
     t.bind_indexes(Some(lookup)).map_err(|e| match &e {
         // brak miejsca na stosie i przerwanie to nie uszkodzenie: tabelę może wczytywać głęboko zagnieżdżona funkcja
         Error::Sql(s) if !matches!(s.code, "54001" | "57014") => Error::Corruption(format!("malformed catalog entry of table \"{name}\"")),
@@ -1250,49 +1532,64 @@ fn decode_bound(name: &str, data: &[u8], lookup: &dyn Lookup) -> Result<Table> {
     Ok(t)
 }
 
-pub fn load<P: PageRead>(mut pager: P, name: &str) -> Result<Option<Table>> {
-    let data = BTree::new(&mut pager, Root::Catalog).get(&named(TABLE_PREFIX, name))?;
-    let lookup = CatalogCollations::new(&mut pager);
-    data.map(|d| decode_bound(name, &d, &lookup)).transpose()
+pub fn load<P: PageRead>(mut pager: P, schema: &str, name: &str) -> Result<Option<Table>> {
+    let data = BTree::new(&mut pager, Root::Catalog).get(&obj_key(TABLE_TAG, schema, name))?;
+    let lookup = CatalogCollations::with_schema(&mut pager, schema);
+    data.map(|d| decode_bound(schema, name, &d, &lookup)).transpose()
 }
 
-/// Nazwa z klucza wpisu katalogu. W uszkodzonym drzewie klucz może nie mieć nawet prefiksu.
-fn entry_name<'a>(key: &'a [u8], prefix: &[u8]) -> Result<&'a str> {
-    key.strip_prefix(prefix)
-        .and_then(|n| std::str::from_utf8(n).ok())
-        .ok_or_else(|| Error::Corruption("invalid name in the catalog".into()))
-}
-
-/// Wszystkie tabele, w kolejności nazw.
+/// Wszystkie tabele ze wszystkich schematów, w kolejności `(schemat, nazwa)`.
 pub fn load_all(pager: &mut dyn PageRead) -> Result<Vec<Table>> {
-    load_each(pager, &|name, data, lookup| decode_bound(name, data, lookup))
+    load_each(pager, &|schema, name, data, lookup| decode_bound(schema, name, data, lookup))
 }
 
 /// Jak [`load_all`], ale bez wiązania wyrażeń indeksów: zmiana funkcji sprawdza je sama, żeby zgłosić prawdziwy błąd.
 pub fn load_all_unbound(pager: &mut dyn PageRead) -> Result<Vec<Table>> {
-    load_each(pager, &|name, data, lookup| decode_table_in(name, data, Some(lookup)))
+    load_each(pager, &|schema, name, data, lookup| decode_table_in(schema, name, data, Some(lookup)))
 }
 
-type Decode<'a> = &'a dyn Fn(&str, &[u8], &dyn Lookup) -> Result<Table>;
+type Decode<'a> = &'a dyn Fn(&str, &str, &[u8], &dyn Lookup) -> Result<Table>;
 
 fn load_each(pager: &mut dyn PageRead, decode: Decode) -> Result<Vec<Table>> {
-    let mut it = Iter::new(Source::Borrowed(&mut *pager), Root::Catalog, Bound::Included(TABLE_PREFIX), Bound::Unbounded);
-    it.set_end(prefix_end(TABLE_PREFIX));
+    let prefix = &[TABLE_TAG];
+    let mut it = Iter::new(Source::Borrowed(&mut *pager), Root::Catalog, Bound::Included(prefix), Bound::Unbounded);
+    it.set_end(prefix_end(prefix));
+    let raw: Vec<(String, String, Vec<u8>)> = it
+        .map(|entry| {
+            let (k, v) = entry?;
+            let (schema, name) = entry_pair(&k, TABLE_TAG)?;
+            Ok((schema.to_string(), name.to_string(), v))
+        })
+        .collect::<Result<_>>()?;
+    raw.into_iter()
+        .map(|(schema, name, v)| {
+            let lookup = CatalogCollations::with_schema(&mut *pager, &schema);
+            decode(&schema, &name, &v, &lookup)
+        })
+        .collect()
+}
+
+/// Wszystkie tabele z podanego schematu.
+pub fn load_tables_in(pager: &mut dyn PageRead, schema: &str) -> Result<Vec<Table>> {
+    let prefix = schema_prefix(TABLE_TAG, schema);
+    let mut it = Iter::new(Source::Borrowed(&mut *pager), Root::Catalog, Bound::Included(&prefix), Bound::Unbounded);
+    it.set_end(prefix_end(&prefix));
     let raw: Vec<(String, Vec<u8>)> = it
         .map(|entry| {
             let (k, v) = entry?;
-            Ok((entry_name(&k, TABLE_PREFIX)?.to_string(), v))
+            let (_, name) = entry_pair(&k, TABLE_TAG)?;
+            Ok((name.to_string(), v))
         })
         .collect::<Result<_>>()?;
-    let lookup = CatalogCollations::new(pager);
-    raw.into_iter().map(|(name, v)| decode(&name, &v, &lookup)).collect()
+    let lookup = CatalogCollations::with_schema(pager, schema);
+    raw.into_iter().map(|(name, v)| decode_bound(schema, &name, &v, &lookup)).collect()
 }
 
-/// Czy nazwa jest zajęta? Tabele, widoki, sekwencje i indeksy dzielą jedną przestrzeń nazw.
-pub fn name_taken<P: PageRead>(pager: P, name: &str) -> Result<bool> {
+/// Czy nazwa jest zajęta w schemacie? Tabele, widoki, sekwencje i indeksy dzielą jedną przestrzeń nazw.
+pub fn name_taken<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<bool> {
     let mut cat = BTree::new(pager, Root::Catalog);
-    for prefix in [TABLE_PREFIX, SEQUENCE_PREFIX, INDEX_PREFIX, VIEW_PREFIX] {
-        if cat.get(&named(prefix, name))?.is_some() {
+    for tag in [TABLE_TAG, SEQUENCE_TAG, INDEX_TAG, VIEW_TAG] {
+        if cat.get(&obj_key(tag, schema, name))?.is_some() {
             return Ok(true);
         }
     }
@@ -1316,17 +1613,24 @@ fn new_id<P: PageWrite>(pager: &mut P, objects: &Objects) -> Result<u32> {
 
 /// Zapisuje (nowy lub zmieniony) opis tabeli.
 pub fn save_table<P: PageWrite>(pager: &mut P, t: &Table) -> Result<()> {
-    BTree::new(&mut *pager, Root::Catalog).insert(&named(TABLE_PREFIX, &t.name), &encode_table(t))?;
+    BTree::new(&mut *pager, Root::Catalog).insert(&obj_key(TABLE_TAG, &t.schema, &t.name), &encode_table(t))?;
     pager.header_mut().schema_version += 1;
     Ok(())
 }
 
-/// Zapisuje tabelę pod nową nazwą (musi być wolna). Klucze obce innych tabel zmienia wołający.
+/// Usuwa stary wpis tabeli bez niszczenia jej stron (do `ALTER TABLE ... SET SCHEMA`).
+pub fn delete_table_entry<P: PageWrite>(pager: &mut P, schema: &str, name: &str) -> Result<()> {
+    BTree::new(&mut *pager, Root::Catalog).delete(&obj_key(TABLE_TAG, schema, name))?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+/// Zapisuje tabelę pod nową nazwą w tym samym schemacie (musi być wolna). Klucze obce innych tabel zmienia wołający.
 pub fn rename_table<P: PageWrite>(pager: &mut P, t: &mut Table, name: &str) -> Result<()> {
-    BTree::new(&mut *pager, Root::Catalog).delete(&named(TABLE_PREFIX, &t.name))?;
+    BTree::new(&mut *pager, Root::Catalog).delete(&obj_key(TABLE_TAG, &t.schema, &t.name))?;
     t.name = name.to_string();
     for ix in t.indexes.iter().map(|ix| &ix.name).chain(Some(&t.pk_name).filter(|n| !n.is_empty())) {
-        register_index(pager, ix, name)?;
+        register_index(pager, &t.schema, ix, name)?;
     }
     save_table(pager, t)
 }
@@ -1335,6 +1639,7 @@ pub fn rename_table<P: PageWrite>(pager: &mut P, t: &mut Table, name: &str) -> R
 pub fn create<P: PageWrite>(
     pager: &mut P,
     objects: &Objects,
+    schema: &str,
     name: &str,
     columns: Vec<Column>,
     (primary_key, pk_name): (Vec<usize>, String),
@@ -1342,9 +1647,9 @@ pub fn create<P: PageWrite>(
     let id = new_id(pager, objects)?;
     let root = BTree::create(pager)?;
     if !primary_key.is_empty() {
-        register_index(pager, &pk_name, name)?;
+        register_index(pager, schema, &pk_name, name)?;
     }
-    let t = Table::new(id, root, name.to_string(), columns, primary_key, pk_name, vec![], vec![]);
+    let t = Table::in_schema(id, root, schema.to_string(), name.to_string(), columns, primary_key, pk_name, vec![], vec![]);
     save_table(pager, &t)?;
     Ok(t)
 }
@@ -1377,31 +1682,45 @@ pub fn drop_table<P: PageWrite>(pager: &mut P, t: &Table) -> Result<()> {
     BTree::new(&mut *pager, t.tree()).destroy()?;
     for ix in &t.indexes {
         destroy_index_storage(&mut *pager, ix)?;
-        unregister_index(pager, &ix.name)?;
+        unregister_index(pager, &t.schema, &ix.name)?;
     }
-    unregister_index(pager, &t.pk_name)?;
+    unregister_index(pager, &t.schema, &t.pk_name)?;
     for name in t.columns.iter().filter_map(|c| c.sequence.as_ref()) {
-        if let Some(seq) = load_sequence(&mut *pager, name)? {
+        if let Some(seq) = load_sequence(&mut *pager, &t.schema, name)? {
             drop_sequence(pager, &seq)?;
         }
     }
-    BTree::new(&mut *pager, Root::Catalog).delete(&named(TABLE_PREFIX, &t.name))?;
+    BTree::new(&mut *pager, Root::Catalog).delete(&obj_key(TABLE_TAG, &t.schema, &t.name))?;
     pager.header_mut().schema_version += 1;
     Ok(())
 }
 
-pub fn register_index<P: PageWrite>(pager: &mut P, name: &str, table: &str) -> Result<()> {
-    BTree::new(pager, Root::Catalog).insert(&named(INDEX_PREFIX, name), table.as_bytes())
+pub fn register_index<P: PageWrite>(pager: &mut P, schema: &str, name: &str, table: &str) -> Result<()> {
+    BTree::new(pager, Root::Catalog).insert(&obj_key(INDEX_TAG, schema, name), table.as_bytes())
 }
 
-pub fn unregister_index<P: PageWrite>(pager: &mut P, name: &str) -> Result<()> {
-    BTree::new(pager, Root::Catalog).delete(&named(INDEX_PREFIX, name)).map(drop)
+pub fn unregister_index<P: PageWrite>(pager: &mut P, schema: &str, name: &str) -> Result<()> {
+    BTree::new(pager, Root::Catalog).delete(&obj_key(INDEX_TAG, schema, name)).map(drop)
 }
 
-/// Tabela, do której należy indeks.
-pub fn index_owner<P: PageRead>(pager: P, name: &str) -> Result<Option<String>> {
-    let table = BTree::new(pager, Root::Catalog).get(&named(INDEX_PREFIX, name))?;
+/// Tabela w podanym schemacie, do której należy indeks.
+pub fn index_owner<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<Option<String>> {
+    let table = BTree::new(pager, Root::Catalog).get(&obj_key(INDEX_TAG, schema, name))?;
     table.map(|t| String::from_utf8(t).map_err(|_| Error::Corruption("table name is not valid UTF-8".into()))).transpose()
+}
+
+/// Wszystkie wpisy indeksów `[4]`: `(schemat, nazwa_indeksu, nazwa_tabeli)`.
+pub fn load_all_index_owners(pager: &mut dyn PageRead) -> Result<Vec<(String, String, String)>> {
+    let prefix = &[INDEX_TAG];
+    let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(prefix), Bound::Unbounded);
+    it.set_end(prefix_end(prefix));
+    it.map(|entry| {
+        let (k, v) = entry?;
+        let (schema, name) = entry_pair(&k, INDEX_TAG)?;
+        let table = String::from_utf8(v).map_err(|_| Error::Corruption("table name is not valid UTF-8".into()))?;
+        Ok((schema.to_string(), name.to_string(), table))
+    })
+    .collect()
 }
 
 /// Sprawdza, że indeksy zawierają dokładnie `entries`: wpisy wynikające z wierszy, osobno
@@ -1436,6 +1755,7 @@ pub fn check_indexes(pager: &mut dyn PageRead, t: &Table, entries: Vec<Vec<(Vec<
 #[derive(Debug)]
 pub struct Sequence {
     pub id: u32,
+    pub schema: String,
     pub name: String,
     pub options: SequenceOptions,
     /// Należy do kolumny (IDENTITY, SERIAL).
@@ -1489,6 +1809,7 @@ fn state_key(id: u32) -> Vec<u8> {
 pub fn create_sequence<P: PageWrite>(
     pager: &mut P,
     objects: &Objects,
+    schema: &str,
     name: &str,
     options: SequenceOptions,
     owned: bool,
@@ -1500,7 +1821,7 @@ pub fn create_sequence<P: PageWrite>(
         out.extend(n.to_le_bytes());
     }
     out.push(u8::from(options.cycle) | u8::from(owned) << 1);
-    BTree::new(&mut *pager, Root::Catalog).insert(&named(SEQUENCE_PREFIX, name), &out)?;
+    BTree::new(&mut *pager, Root::Catalog).insert(&obj_key(SEQUENCE_TAG, schema, name), &out)?;
     pager.header_mut().schema_version += 1;
     Ok(())
 }
@@ -1521,29 +1842,55 @@ pub fn alter_sequence<P: PageWrite>(
         return Err(sql_err("22023", msg));
     }
     drop_sequence(pager, s)?;
-    create_sequence(pager, objects, &s.name, options, s.owned)?;
-    if let Some(new) = load_sequence(&mut *pager, &s.name)? {
+    create_sequence(pager, objects, &s.schema, &s.name, options, s.owned)?;
+    if let Some(new) = load_sequence(&mut *pager, &s.schema, &s.name)? {
         *lock(&new.state) = state;
         save_sequence(pager, &new)?;
     }
     Ok(())
 }
 
-/// Wszystkie sekwencje, w kolejności nazw.
-pub fn load_sequences(pager: &mut dyn PageRead) -> Result<Vec<Sequence>> {
-    let mut names = Vec::new();
-    let mut it = Iter::new(Source::Borrowed(&mut *pager), Root::Catalog, Bound::Included(SEQUENCE_PREFIX), Bound::Unbounded);
-    it.set_end(prefix_end(SEQUENCE_PREFIX));
-    for e in it {
-        let name = e?.0.split_off(SEQUENCE_PREFIX.len());
-        names.push(String::from_utf8(name).map_err(|_| Error::Corruption("sequence name is not valid UTF-8".into()))?);
-    }
-    Ok(names.iter().map(|n| load_sequence(&mut *pager, n)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect())
+/// Przenosi sekwencję do innego schematu, zachowując jej `id` i stan.
+pub fn move_sequence<P: PageWrite>(pager: &mut P, s: &Sequence, new_schema: &str) -> Result<()> {
+    let mut cat = BTree::new(&mut *pager, Root::Catalog);
+    let old_key = obj_key(SEQUENCE_TAG, &s.schema, &s.name);
+    let data = cat.get(&old_key)?.ok_or_else(|| Error::Corruption(format!("missing sequence \"{}.{}\"", s.schema, s.name)))?;
+    cat.delete(&old_key)?;
+    cat.insert(&obj_key(SEQUENCE_TAG, new_schema, &s.name), &data)?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
 }
 
-pub fn load_sequence<P: PageRead>(pager: P, name: &str) -> Result<Option<Sequence>> {
+/// Wszystkie sekwencje ze wszystkich schematów, w kolejności `(schemat, nazwa)`.
+pub fn load_sequences(pager: &mut dyn PageRead) -> Result<Vec<Sequence>> {
+    let prefix = &[SEQUENCE_TAG];
+    let mut it = Iter::new(Source::Borrowed(&mut *pager), Root::Catalog, Bound::Included(prefix), Bound::Unbounded);
+    it.set_end(prefix_end(prefix));
+    let mut pairs = Vec::new();
+    for e in it {
+        let (k, _) = e?;
+        let (schema, name) = entry_pair(&k, SEQUENCE_TAG)?;
+        pairs.push((schema.to_string(), name.to_string()));
+    }
+    Ok(pairs.iter().map(|(s, n)| load_sequence(&mut *pager, s, n)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect())
+}
+
+pub fn load_sequences_in(pager: &mut dyn PageRead, schema: &str) -> Result<Vec<Sequence>> {
+    let prefix = schema_prefix(SEQUENCE_TAG, schema);
+    let mut it = Iter::new(Source::Borrowed(&mut *pager), Root::Catalog, Bound::Included(&prefix), Bound::Unbounded);
+    it.set_end(prefix_end(&prefix));
+    let mut names = Vec::new();
+    for e in it {
+        let (k, _) = e?;
+        let (_, name) = entry_pair(&k, SEQUENCE_TAG)?;
+        names.push(name.to_string());
+    }
+    Ok(names.iter().map(|n| load_sequence(&mut *pager, schema, n)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect())
+}
+
+pub fn load_sequence<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<Option<Sequence>> {
     let mut cat = BTree::new(pager, Root::Catalog);
-    let Some(data) = cat.get(&named(SEQUENCE_PREFIX, name))? else { return Ok(None) };
+    let Some(data) = cat.get(&obj_key(SEQUENCE_TAG, schema, name))? else { return Ok(None) };
     let corrupt = || Error::Corruption(format!("malformed catalog entry of sequence \"{name}\""));
     let mut r = Reader(&data);
     if r.u8()? != SEQUENCE_VERSION {
@@ -1564,12 +1911,12 @@ pub fn load_sequence<P: PageRead>(pager: P, name: &str) -> Result<Option<Sequenc
     if increment == 0 || !(min..=max).contains(&state.last) {
         return Err(corrupt());
     }
-    Ok(Some(Sequence { id, name: name.into(), options, owned: flags & 2 != 0, state: Mutex::new(state) }))
+    Ok(Some(Sequence { id, schema: schema.into(), name: name.into(), options, owned: flags & 2 != 0, state: Mutex::new(state) }))
 }
 
 pub fn drop_sequence<P: PageWrite>(pager: &mut P, s: &Sequence) -> Result<()> {
     let mut cat = BTree::new(&mut *pager, Root::Catalog);
-    cat.delete(&named(SEQUENCE_PREFIX, &s.name))?;
+    cat.delete(&obj_key(SEQUENCE_TAG, &s.schema, &s.name))?;
     cat.delete(&state_key(s.id))?;
     pager.header_mut().schema_version += 1;
     Ok(())
@@ -1605,6 +1952,7 @@ pub fn keep_sequences(w: &mut crate::pager::WriteView) -> Result<()> {
 /// Tabela lub widok, którego kolumn używa widok.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dependency {
+    pub schema: String,
     pub relation: String,
     /// Użyte kolumny (bez powtórzeń, w kolejności pierwszego użycia).
     pub columns: Vec<String>,
@@ -1612,8 +1960,9 @@ pub struct Dependency {
 
 /// Widok: zapytanie zapisane jako tekst, wiązane przy każdym użyciu, ale z kolumnami i zależnościami
 /// ustalonymi przy `CREATE VIEW` – jak w PostgreSQL zmiana tabel nie zmienia po cichu widoku.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct View {
+    pub schema: String,
     pub name: String,
     pub text: String,
     pub query: Select,
@@ -1631,6 +1980,7 @@ pub struct View {
 impl View {
     /// Parsuje tekst zapytania; błąd = `None`.
     pub fn new(
+        schema: String,
         name: String,
         text: String,
         columns: Vec<ColumnInfo>,
@@ -1641,16 +1991,18 @@ impl View {
         let parsed = super::parser::parse(&text).ok()?;
         let reusable = parsed.reusable;
         let super::ast::Statement::Select(query) = parsed.stmt else { return None };
-        Some(View { name, text, query: *query, columns, deps, reusable, check, materialized, triggers: Vec::new() })
+        Some(View { schema, name, text, query: *query, columns, deps, reusable, check, materialized, triggers: Vec::new() })
     }
 
     pub fn with_triggers(self, triggers: Vec<Trigger>) -> View {
         View { triggers, ..self }
     }
 
-    /// Czy widok używa kolumny `column` (`None` = czegokolwiek) z relacji `relation`?
-    pub fn uses(&self, relation: &str, column: Option<&str>) -> bool {
-        self.deps.iter().any(|d| d.relation == relation && column.is_none_or(|c| d.columns.iter().any(|x| x == c)))
+    /// Czy widok używa kolumny `column` (`None` = czegokolwiek) z relacji `(schema, relation)`?
+    pub fn uses(&self, schema: &str, relation: &str, column: Option<&str>) -> bool {
+        self.deps
+            .iter()
+            .any(|d| d.schema == schema && d.relation == relation && column.is_none_or(|c| d.columns.iter().any(|x| x == c)))
     }
 }
 
@@ -1674,10 +2026,18 @@ fn encode_view(v: &View) -> Vec<u8> {
         d.columns.iter().for_each(|c| put_str(&mut out, c));
     }
     put_triggers(&mut out, &v.triggers);
+    // wersja 3 (format 25): schematy zależności i funkcji wyzwalaczy
+    let dep_schemas: Vec<_> = v.deps.iter().enumerate().filter(|(_, d)| d.schema != DEFAULT_SCHEMA).collect();
+    put_varint(&mut out, dep_schemas.len() as u64);
+    for (i, d) in dep_schemas {
+        put_varint(&mut out, i as u64);
+        put_str(&mut out, &d.schema);
+    }
+    put_trigger_schemas(&mut out, &v.triggers);
     out
 }
 
-pub fn decode_view(name: &str, data: &[u8]) -> Result<View> {
+pub fn decode_view(schema: &str, name: &str, data: &[u8]) -> Result<View> {
     let corrupt = || Error::Corruption(format!("malformed catalog entry of view \"{name}\""));
     let mut r = Reader(data);
     let version = r.u8()?;
@@ -1706,86 +2066,143 @@ pub fn decode_view(name: &str, data: &[u8]) -> Result<View> {
     for _ in 0..r.len()? {
         let relation = r.string()?;
         let columns = (0..r.len()?).map(|_| r.string()).collect::<Result<_>>()?;
-        deps.push(Dependency { relation, columns });
+        deps.push(Dependency { schema: DEFAULT_SCHEMA.to_string(), relation, columns });
     }
-    let triggers = if version >= 2 { read_triggers(&mut r, columns.len(), true, &corrupt)? } else { Vec::new() };
+    let mut triggers = if version >= 2 { read_triggers(&mut r, columns.len(), true, &corrupt)? } else { Vec::new() };
+    if version >= 3 {
+        for _ in 0..r.len()? {
+            let i = r.len()?;
+            let s = r.string()?;
+            if s.is_empty() {
+                return Err(corrupt());
+            }
+            deps.get_mut(i).ok_or_else(corrupt)?.schema = s;
+        }
+        read_trigger_schemas(&mut r, &mut triggers, &corrupt)?;
+    }
     if !r.0.is_empty() || columns.is_empty() || materialized && !triggers.is_empty() {
         return Err(corrupt());
     }
-    View::new(name.to_string(), text, columns, deps, check, materialized).map(|v| v.with_triggers(triggers)).ok_or_else(corrupt)
+    View::new(schema.to_string(), name.to_string(), text, columns, deps, check, materialized).map(|v| v.with_triggers(triggers)).ok_or_else(corrupt)
 }
 
-pub fn load_view<P: PageRead>(pager: P, name: &str) -> Result<Option<View>> {
-    let data = BTree::new(pager, Root::Catalog).get(&named(VIEW_PREFIX, name))?;
-    data.map(|d| decode_view(name, &d)).transpose()
+pub fn load_view<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<Option<View>> {
+    let data = BTree::new(pager, Root::Catalog).get(&obj_key(VIEW_TAG, schema, name))?;
+    data.map(|d| decode_view(schema, name, &d)).transpose()
 }
 
-/// Wszystkie widoki, w kolejności nazw.
+/// Wszystkie widoki ze wszystkich schematów.
 pub fn load_all_views(pager: &mut dyn PageRead) -> Result<Vec<View>> {
-    let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(VIEW_PREFIX), Bound::Unbounded);
-    it.set_end(prefix_end(VIEW_PREFIX));
+    let prefix = &[VIEW_TAG];
+    let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(prefix), Bound::Unbounded);
+    it.set_end(prefix_end(prefix));
     it.map(|entry| {
         let (k, v) = entry?;
-        let name = entry_name(&k, VIEW_PREFIX)?;
-        decode_view(name, &v)
+        let (schema, name) = entry_pair(&k, VIEW_TAG)?;
+        decode_view(schema, name, &v)
+    })
+    .collect()
+}
+
+pub fn load_views_in(pager: &mut dyn PageRead, schema: &str) -> Result<Vec<View>> {
+    let prefix = schema_prefix(VIEW_TAG, schema);
+    let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(&prefix), Bound::Unbounded);
+    it.set_end(prefix_end(&prefix));
+    it.map(|entry| {
+        let (k, v) = entry?;
+        let (_, name) = entry_pair(&k, VIEW_TAG)?;
+        decode_view(schema, name, &v)
     })
     .collect()
 }
 
 /// Zapisuje (nowy lub zmieniony) widok.
 pub fn save_view<P: PageWrite>(pager: &mut P, v: &View) -> Result<()> {
-    BTree::new(&mut *pager, Root::Catalog).insert(&named(VIEW_PREFIX, &v.name), &encode_view(v))?;
+    BTree::new(&mut *pager, Root::Catalog).insert(&obj_key(VIEW_TAG, &v.schema, &v.name), &encode_view(v))?;
     pager.header_mut().schema_version += 1;
     Ok(())
 }
 
-pub fn drop_view<P: PageWrite>(pager: &mut P, name: &str) -> Result<()> {
-    BTree::new(&mut *pager, Root::Catalog).delete(&named(VIEW_PREFIX, name))?;
+pub fn drop_view<P: PageWrite>(pager: &mut P, schema: &str, name: &str) -> Result<()> {
+    BTree::new(&mut *pager, Root::Catalog).delete(&obj_key(VIEW_TAG, schema, name))?;
     pager.header_mut().schema_version += 1;
     Ok(())
 }
 
 // ---------------------------------------------------------------- sortowania (COLLATE)
 
-pub fn load_collation<P: PageRead>(pager: P, name: &str) -> Result<Option<CollationDef>> {
-    let data = BTree::new(pager, Root::Catalog).get(&named(COLLATION_PREFIX, name))?;
-    data.map(|d| CollationDef::decode(name, &d)).transpose()
+pub fn load_collation<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<Option<CollationDef>> {
+    let data = BTree::new(pager, Root::Catalog).get(&obj_key(COLLATION_TAG, schema, name))?;
+    data.map(|d| CollationDef::decode(schema, name, &d)).transpose()
 }
 
 pub fn load_all_collations(pager: &mut dyn PageRead) -> Result<Vec<CollationDef>> {
-    let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(COLLATION_PREFIX), Bound::Unbounded);
-    it.set_end(prefix_end(COLLATION_PREFIX));
+    let prefix = &[COLLATION_TAG];
+    let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(prefix), Bound::Unbounded);
+    it.set_end(prefix_end(prefix));
     it.map(|entry| {
         let (k, v) = entry?;
-        let name = entry_name(&k, COLLATION_PREFIX)?;
-        CollationDef::decode(name, &v)
+        let (schema, name) = entry_pair(&k, COLLATION_TAG)?;
+        CollationDef::decode(schema, name, &v)
+    })
+    .collect()
+}
+
+pub fn load_collations_in(pager: &mut dyn PageRead, schema: &str) -> Result<Vec<CollationDef>> {
+    let prefix = schema_prefix(COLLATION_TAG, schema);
+    let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(&prefix), Bound::Unbounded);
+    it.set_end(prefix_end(&prefix));
+    it.map(|entry| {
+        let (k, v) = entry?;
+        let (_, name) = entry_pair(&k, COLLATION_TAG)?;
+        CollationDef::decode(schema, name, &v)
     })
     .collect()
 }
 
 pub fn save_collation<P: PageWrite>(pager: &mut P, c: &CollationDef) -> Result<()> {
-    BTree::new(&mut *pager, Root::Catalog).insert(&named(COLLATION_PREFIX, &c.name), &c.encode())?;
+    BTree::new(&mut *pager, Root::Catalog).insert(&obj_key(COLLATION_TAG, &c.schema, &c.name), &c.encode())?;
     pager.header_mut().schema_version += 1;
     Ok(())
 }
 
-pub fn drop_collation<P: PageWrite>(pager: &mut P, name: &str) -> Result<()> {
-    BTree::new(&mut *pager, Root::Catalog).delete(&named(COLLATION_PREFIX, name))?;
+pub fn drop_collation<P: PageWrite>(pager: &mut P, schema: &str, name: &str) -> Result<()> {
+    BTree::new(&mut *pager, Root::Catalog).delete(&obj_key(COLLATION_TAG, schema, name))?;
     pager.header_mut().schema_version += 1;
     Ok(())
 }
 
-pub fn resolve_collation<P: PageRead>(pager: P, name: &str) -> Result<Option<NamedCollation>> {
-    if let Some(b) = collation::builtin(name)? {
-        return Ok(Some(b));
+/// Rozwiązuje sortowanie w podanym schemacie albo według `search_path` (z niejawnym `pg_catalog`).
+pub fn resolve_collation_in<P: PageRead>(mut pager: P, search: &[String], schema: Option<&str>, name: &str) -> Result<Option<NamedCollation>> {
+    match schema {
+        Some("pg_catalog") => collation::builtin(name),
+        Some(s) => {
+            if !schema_exists(&mut pager, s)? {
+                return Err(sql_err("3F000", format!("schema \"{s}\" does not exist")));
+            }
+            load_collation(pager, s, name)?.map(|d| d.compile()).transpose()
+        }
+        None => {
+            if let Some(b) = collation::builtin(name)? {
+                return Ok(Some(b));
+            }
+            for s in search {
+                if s == "$user" || s == "pg_catalog" {
+                    continue;
+                }
+                if let Some(d) = load_collation(&mut pager, s, name)? {
+                    return Ok(Some(d.compile()?));
+                }
+            }
+            Ok(None)
+        }
     }
-    load_collation(pager, name)?.map(|d| d.compile()).transpose()
 }
 
 // ---------------------------------------------------------------- funkcje
 
 fn function_key(f: &Function) -> Vec<u8> {
-    let mut key = named(FUNCTION_PREFIX, f.name());
+    let mut key = obj_key(FUNCTION_TAG, &f.schema, f.name());
     key.push(0);
     f.vars.list.iter().for_each(|(_, ty)| put_type(&mut key, *ty));
     key
@@ -1813,8 +2230,9 @@ fn encode_function(f: &Function) -> Vec<u8> {
     if let ReturnType::Value(ty) = f.return_type {
         put_type(&mut out, ty);
     }
-    if let Some(relation) = &f.row_of {
+    if let Some((rschema, relation)) = &f.row_of {
         put_str(&mut out, relation);
+        put_str(&mut out, rschema);
     }
     put_varint(&mut out, f.params.len() as u64);
     for p in &f.params {
@@ -1832,13 +2250,14 @@ fn encode_function(f: &Function) -> Vec<u8> {
 
 fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
     let corrupt = || Error::Corruption("malformed catalog entry of a function".into());
-    let rest = key.strip_prefix(FUNCTION_PREFIX).ok_or_else(corrupt)?;
+    let (schema, rest) = split_key(key, FUNCTION_TAG).map_err(|_| corrupt())?;
     let end = rest.iter().position(|b| *b == 0).ok_or_else(corrupt)?;
     let owner = std::str::from_utf8(&rest[..end]).map_err(|_| corrupt())?.to_string();
     let mut r = Reader(data);
-    let language = match (r.u8()?, r.u8()?) {
-        (FUNCTION_VERSION, LANGUAGE_SQL) => Language::Sql,
-        (FUNCTION_VERSION, LANGUAGE_PLPGSQL) => Language::PlPgSql,
+    let version = r.u8()?;
+    let language = match (version, r.u8()?) {
+        (1..=FUNCTION_VERSION, LANGUAGE_SQL) => Language::Sql,
+        (1..=FUNCTION_VERSION, LANGUAGE_PLPGSQL) => Language::PlPgSql,
         _ => return Err(corrupt()),
     };
     let volatility = match r.u8()? {
@@ -1860,7 +2279,16 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
         RETURNS_RECORD => ReturnType::Record,
         _ => return Err(corrupt()),
     };
-    let row_of = if flags & ROW_OF != 0 { Some(r.string()?) } else { None };
+    let row_of = if flags & ROW_OF != 0 {
+        let relation = r.string()?;
+        let rschema = if version >= 2 { r.string()? } else { DEFAULT_SCHEMA.to_string() };
+        if rschema.is_empty() {
+            return Err(corrupt());
+        }
+        Some((rschema, relation))
+    } else {
+        None
+    };
     let malformed = |e: Error| if e.sqlstate() == "54001" { e } else { corrupt() };
     let mut params = Vec::new();
     for _ in 0..r.len()? {
@@ -1881,10 +2309,10 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
         ReturnType::Procedure => true,
         _ => outputs.is_empty(),
     };
-    if owner.is_empty() || !r.0.is_empty() || !fits {
+    if schema.is_empty() || owner.is_empty() || !r.0.is_empty() || !fits {
         return Err(corrupt());
     }
-    let head = Header { name: owner, params, returns, set: flags & RETURNS_SET != 0, row_of };
+    let head = Header { schema: schema.to_string(), name: owner, params, returns, set: flags & RETURNS_SET != 0, row_of };
     let f = Function::new(head, volatility, flags & 1 != 0, language, body).map_err(malformed)?;
     if function_key(&f) != key {
         return Err(corrupt());
@@ -1893,13 +2321,13 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
 }
 
 /// Kolumny tabeli albo widoku (nazwa i typ); `None`, gdy nie ma takiej relacji.
-pub fn row_shape(pager: &mut dyn PageRead, name: &str) -> Result<Option<Vec<(String, DataType)>>> {
+pub fn row_shape(pager: &mut dyn PageRead, schema: &str, name: &str) -> Result<Option<Vec<(String, DataType)>>> {
     // bez wyrażeń indeksów: mogą wołać funkcję, dla której właśnie czytamy kolumny
-    if let Some(data) = BTree::new(&mut *pager, Root::Catalog).get(&named(TABLE_PREFIX, name))? {
-        let t = decode_table_in(name, &data, Some(&CatalogCollations::new(pager)))?;
+    if let Some(data) = BTree::new(&mut *pager, Root::Catalog).get(&obj_key(TABLE_TAG, schema, name))? {
+        let t = decode_table_in(schema, name, &data, Some(&CatalogCollations::with_schema(pager, schema)))?;
         return Ok(Some(t.columns.into_iter().map(|c| (c.name, c.ty)).collect()));
     }
-    Ok(load_view(pager, name)?.map(|v| v.columns.into_iter().map(|c| (c.name, c.data_type)).collect()))
+    Ok(load_view(pager, schema, name)?.map(|v| v.columns.into_iter().map(|c| (c.name, c.data_type)).collect()))
 }
 
 fn read_functions(pager: &mut dyn PageRead, prefix: &[u8]) -> Result<Vec<Function>> {
@@ -1912,23 +2340,27 @@ fn read_functions(pager: &mut dyn PageRead, prefix: &[u8]) -> Result<Vec<Functio
         })
         .collect::<Result<Vec<_>>>()?;
     for f in &mut list {
-        if let Some(relation) = &f.row_of {
-            let missing = || Error::Corruption(format!("function \"{}\" returns rows of a missing table \"{relation}\"", f.name()));
-            f.outs = Arc::new(row_shape(pager, relation)?.ok_or_else(missing)?);
+        if let Some((rschema, relation)) = &f.row_of {
+            let missing = || Error::Corruption(format!("function \"{}\" returns rows of a missing table \"{rschema}.{relation}\"", f.name()));
+            f.outs = Arc::new(row_shape(pager, rschema, relation)?.ok_or_else(missing)?);
         }
     }
     Ok(list)
 }
 
-/// Wszystkie warianty funkcji o tej nazwie.
-pub fn load_functions(pager: &mut dyn PageRead, name: &str) -> Result<Vec<Function>> {
-    let mut prefix = named(FUNCTION_PREFIX, name);
+/// Wszystkie warianty funkcji o tej nazwie w podanym schemacie.
+pub fn load_functions(pager: &mut dyn PageRead, schema: &str, name: &str) -> Result<Vec<Function>> {
+    let mut prefix = obj_key(FUNCTION_TAG, schema, name);
     prefix.push(0);
     read_functions(pager, &prefix)
 }
 
+pub fn load_functions_in(pager: &mut dyn PageRead, schema: &str) -> Result<Vec<Function>> {
+    read_functions(pager, &schema_prefix(FUNCTION_TAG, schema))
+}
+
 pub fn load_all_functions(pager: &mut dyn PageRead) -> Result<Vec<Function>> {
-    read_functions(pager, FUNCTION_PREFIX)
+    read_functions(pager, &[FUNCTION_TAG])
 }
 
 pub fn save_function<P: PageWrite>(pager: &mut P, f: &Function) -> Result<()> {
@@ -1965,18 +2397,22 @@ impl Default for Objects {
     }
 }
 
+type ObjectKey = (String, String);
+type ReferrerMap = HashMap<ObjectKey, Arc<[Arc<Table>]>>;
+
 #[derive(Default)]
 struct Known {
     version: u64,
-    tables: HashMap<String, Arc<Table>>,
-    sequences: HashMap<String, Arc<Sequence>>,
+    schemas: Option<Arc<HashSet<String>>>,
+    tables: HashMap<ObjectKey, Arc<Table>>,
+    sequences: HashMap<ObjectKey, Arc<Sequence>>,
     /// Widoki; `None` = nie ma takiego (żeby nie szukać go w katalogu przy każdym zapytaniu o tabelę).
-    views: HashMap<String, Option<Arc<View>>>,
-    collations: HashMap<String, Option<NamedCollation>>,
-    /// Warianty funkcji wg nazwy; pusta lista = nie ma takiej.
-    functions: HashMap<String, Arc<[Arc<Function>]>>,
-    /// Tabela → tabele, które mają do niej klucz obcy. `None` = jeszcze nie policzone.
-    referrers: Option<HashMap<String, Arc<[Arc<Table>]>>>,
+    views: HashMap<ObjectKey, Option<Arc<View>>>,
+    collations: HashMap<ObjectKey, Option<NamedCollation>>,
+    /// Warianty funkcji wg `(schemat, nazwa)`; pusta lista = nie ma takiej.
+    functions: HashMap<ObjectKey, Arc<[Arc<Function>]>>,
+    /// `(schemat, tabela)` → tabele, które mają do niej klucz obcy. `None` = jeszcze nie policzone.
+    referrers: Option<ReferrerMap>,
     /// Nazwy funkcji i widoków, których wywołanie/czytanie może zapisać do bazy (punkt stały na wersję schematu).
     writing: Option<Arc<(HashSet<String>, HashSet<String>)>>,
 }
@@ -1998,44 +2434,163 @@ impl Objects {
         put(&mut k);
     }
 
+    pub fn schemas(&self, p: &mut dyn PageRead, private: bool) -> Result<Arc<HashSet<String>>> {
+        let (version, private) = (p.header().schema_version, private || p.has_private_schema());
+        if !private && let Some(s) = self.known(version, |k| k.schemas.clone()) {
+            return Ok(s);
+        }
+        let set: Arc<HashSet<String>> = Arc::new(load_schemas(p)?.into_iter().collect());
+        if !private {
+            self.remember(version, |k| k.schemas = Some(set.clone()));
+        }
+        Ok(set)
+    }
+
+    pub fn schema_exists(&self, p: &mut dyn PageRead, private: bool, name: &str) -> Result<bool> {
+        Ok(self.schemas(p, private)?.contains(name))
+    }
+
+    pub fn current_schema(&self, p: &mut dyn PageRead, private: bool, search_path: &[String]) -> Result<Option<String>> {
+        let schemas = self.schemas(p, private)?;
+        Ok(search_path.iter().find(|s| s.as_str() != "$user" && schemas.contains(s.as_str())).cloned())
+    }
+
+    pub fn current_schemas(&self, p: &mut dyn PageRead, private: bool, search_path: &[String], include_implicit: bool) -> Result<Vec<String>> {
+        let schemas = self.schemas(p, private)?;
+        let mut out = Vec::new();
+        let mut has_pg_catalog = false;
+        for s in search_path {
+            if s == "$user" {
+                continue;
+            }
+            if s == "pg_catalog" {
+                has_pg_catalog = true;
+                if !out.iter().any(|x| x == "pg_catalog") {
+                    out.push("pg_catalog".to_string());
+                }
+            } else if schemas.contains(s.as_str()) && !out.iter().any(|x| x == s) {
+                out.push(s.clone());
+            }
+        }
+        if include_implicit && !has_pg_catalog {
+            out.insert(0, "pg_catalog".to_string());
+        }
+        Ok(out)
+    }
+
+    /// Pierwszy istniejący schemat ze ścieżki `search_path`, w którym można tworzyć obiekty (lub błąd `3F000`).
+    pub fn creation_schema(&self, p: &mut dyn PageRead, private: bool, search_path: &[String]) -> Result<String> {
+        let schemas = self.schemas(p, private)?;
+        for s in search_path {
+            if s == "$user" {
+                continue;
+            }
+            if s == "pg_catalog" || s == "information_schema" {
+                return Err(sql_err("42501", format!("permission denied for schema {s}")));
+            }
+            if schemas.contains(s.as_str()) {
+                return Ok(s.clone());
+            }
+        }
+        Err(sql_err("3F000", "no schema has been selected to create in"))
+    }
+
     /// `private`: transakcja zmieniła schemat, więc nie może używać wspólnej pamięci. Zmiana mogła przyjść już w trakcie instrukcji
     /// (`EXECUTE` w wywołanej funkcji), dlatego pytamy też samo źródło stron.
-    pub fn table<P: PageRead>(&self, p: &mut P, private: bool, name: &str) -> Result<Option<Arc<Table>>> {
+    pub fn table_in<P: PageRead>(&self, p: &mut P, private: bool, schema: &str, name: &str) -> Result<Option<Arc<Table>>> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
-        if !private && let Some(t) = self.known(version, |k| k.tables.get(name).cloned()) {
+        let key = (schema.to_string(), name.to_string());
+        if !private && let Some(t) = self.known(version, |k| k.tables.get(&key).cloned()) {
             return Ok(Some(t));
         }
-        let table = load(p, name)?.map(Arc::new);
+        let table = load(p, schema, name)?.map(Arc::new);
         if let (Some(t), false) = (&table, private) {
-            self.remember(version, |k| drop(k.tables.insert(name.into(), t.clone())));
+            self.remember(version, |k| drop(k.tables.insert(key, t.clone())));
         }
         Ok(table)
     }
 
-    /// Widok o tej nazwie.
-    pub fn view<P: PageRead>(&self, p: &mut P, private: bool, name: &str) -> Result<Option<Arc<View>>> {
+    /// Szuka tabeli według `ObjectName` i `search_path`.
+    pub fn resolve_table<P: PageRead>(&self, p: &mut P, private: bool, search_path: &[String], name: &ObjectName) -> Result<Option<Arc<Table>>> {
+        match name.schema_str() {
+            Some("information_schema") => Ok(None),
+            Some("pg_catalog") => Ok(None),
+            Some(s) => {
+                if !self.schema_exists(p, private, s)? {
+                    return Err(sql_err_at("3F000", format!("schema \"{s}\" does not exist"), name.pos()));
+                }
+                self.table_in(p, private, s, &name.name.text)
+            }
+            None => {
+                for s in search_path {
+                    if s == "$user" || s == "pg_catalog" || s == "information_schema" {
+                        continue;
+                    }
+                    if let Some(t) = self.table_in(p, private, s, &name.name.text)? {
+                        return Ok(Some(t));
+                    }
+                    if self.view_in(p, private, s, &name.name.text)?.is_some() {
+                        return Ok(None);
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Widok o tej nazwie w podanym schemacie.
+    pub fn view_in<P: PageRead>(&self, p: &mut P, private: bool, schema: &str, name: &str) -> Result<Option<Arc<View>>> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
-        if !private && let Some(v) = self.known(version, |k| k.views.get(name).cloned()) {
+        let key = (schema.to_string(), name.to_string());
+        if !private && let Some(v) = self.known(version, |k| k.views.get(&key).cloned()) {
             return Ok(v);
         }
-        let view = load_view(p, name)?.map(Arc::new);
+        let view = load_view(p, schema, name)?.map(Arc::new);
         if !private {
-            self.remember(version, |k| drop(k.views.insert(name.into(), view.clone())));
+            self.remember(version, |k| drop(k.views.insert(key, view.clone())));
         }
         Ok(view)
     }
 
-    /// Tabele z kluczem obcym do tabeli `name` (także ona sama).
-    pub fn referrers<P: PageRead>(&self, p: &mut P, private: bool, name: &str) -> Result<Arc<[Arc<Table>]>> {
+    /// Szuka widoku według `ObjectName` i `search_path`.
+    pub fn resolve_view<P: PageRead>(&self, p: &mut P, private: bool, search_path: &[String], name: &ObjectName) -> Result<Option<Arc<View>>> {
+        match name.schema_str() {
+            Some("information_schema") | Some("pg_catalog") => Ok(None),
+            Some(s) => {
+                if !self.schema_exists(p, private, s)? {
+                    return Err(sql_err_at("3F000", format!("schema \"{s}\" does not exist"), name.pos()));
+                }
+                self.view_in(p, private, s, &name.name.text)
+            }
+            None => {
+                for s in search_path {
+                    if s == "$user" || s == "pg_catalog" || s == "information_schema" {
+                        continue;
+                    }
+                    if let Some(v) = self.view_in(p, private, s, &name.name.text)? {
+                        return Ok(Some(v));
+                    }
+                    if self.table_in(p, private, s, &name.name.text)?.is_some() {
+                        return Ok(None);
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Tabele z kluczem obcym do tabeli `(schema, name)` (także ona sama).
+    pub fn referrers<P: PageRead>(&self, p: &mut P, private: bool, schema: &str, name: &str) -> Result<Arc<[Arc<Table>]>> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
-        let find = |m: &HashMap<_, Arc<[Arc<Table>]>>| m.get(name).cloned().unwrap_or_default();
+        let target = (schema.to_string(), name.to_string());
+        let find = |m: &HashMap<(String, String), Arc<[Arc<Table>]>>| m.get(&target).cloned().unwrap_or_default();
         if !private && let Some(r) = self.known(version, |k| k.referrers.as_ref().map(find)) {
             return Ok(r);
         }
-        let mut lists: HashMap<String, Vec<Arc<Table>>> = HashMap::new();
+        let mut lists: HashMap<(String, String), Vec<Arc<Table>>> = HashMap::new();
         for t in load_all(p)?.into_iter().map(Arc::new) {
             for f in &t.foreign {
-                let list = lists.entry(f.table.clone()).or_default();
+                let list = lists.entry((f.schema.clone(), f.table.clone())).or_default();
                 if !list.iter().any(|x| Arc::ptr_eq(x, &t)) {
                     list.push(t.clone());
                 }
@@ -2119,46 +2674,134 @@ impl Objects {
         Ok(result)
     }
 
-    /// Warianty funkcji użytkownika o tej nazwie.
-    pub fn functions(&self, p: &mut dyn PageRead, private: bool, name: &str) -> Result<Arc<[Arc<Function>]>> {
+    /// Warianty funkcji użytkownika o tej nazwie w podanym schemacie.
+    pub fn functions_in(&self, p: &mut dyn PageRead, private: bool, schema: &str, name: &str) -> Result<Arc<[Arc<Function>]>> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
-        if !private && let Some(f) = self.known(version, |k| k.functions.get(name).cloned()) {
+        let key = (schema.to_string(), name.to_string());
+        if !private && let Some(f) = self.known(version, |k| k.functions.get(&key).cloned()) {
             return Ok(f);
         }
-        let list: Arc<[Arc<Function>]> = load_functions(p, name)?.into_iter().map(Arc::new).collect();
+        let list: Arc<[Arc<Function>]> = load_functions(p, schema, name)?.into_iter().map(Arc::new).collect();
         if !private {
-            self.remember(version, |k| drop(k.functions.insert(name.into(), list.clone())));
+            self.remember(version, |k| drop(k.functions.insert(key, list.clone())));
         }
         Ok(list)
     }
 
-    /// Sortowanie o tej nazwie (wbudowane albo z katalogu `[7]`).
-    pub fn collation<P: PageRead>(&self, p: &mut P, private: bool, name: &str) -> Result<Option<NamedCollation>> {
-        if let Some(b) = collation::builtin(name)? {
-            return Ok(Some(b));
+    /// Szuka kandydatów funkcji według `schema` i `search_path`:
+    /// jawny schemat sprawdza istnienie (`3F000`) i szuka tylko tam; brak schematu zbiera warianty
+    /// w kolejności `search_path`, zachowując pierwszą definicję dla każdej sygnatury typów argumentów.
+    pub fn resolve_functions(&self, p: &mut dyn PageRead, private: bool, search_path: &[String], schema: Option<&str>, name: &str) -> Result<Arc<[Arc<Function>]>> {
+        match schema {
+            Some("pg_catalog") | Some("information_schema") => Ok(Arc::from([])),
+            Some(s) => {
+                if !self.schema_exists(p, private, s)? {
+                    return Err(sql_err("3F000", format!("schema \"{s}\" does not exist")));
+                }
+                self.functions_in(p, private, s, name)
+            }
+            None => {
+                let mut seen: Vec<Vec<DataType>> = Vec::new();
+                let mut out: Vec<Arc<Function>> = Vec::new();
+                for s in search_path {
+                    if s == "$user" || s == "pg_catalog" || s == "information_schema" {
+                        continue;
+                    }
+                    let list = self.functions_in(p, private, s, name)?;
+                    for f in list.iter() {
+                        let sig: Vec<DataType> = f.vars.list.iter().map(|(_, ty)| *ty).collect();
+                        if !seen.iter().any(|x| x == &sig) {
+                            seen.push(sig);
+                            out.push(f.clone());
+                        }
+                    }
+                }
+                Ok(out.into())
+            }
+        }
+    }
+
+    /// Sortowanie o tej nazwie w podanym schemacie (wbudowane z `pg_catalog` albo z katalogu `[7]`).
+    pub fn collation_in<P: PageRead>(&self, p: &mut P, private: bool, schema: &str, name: &str) -> Result<Option<NamedCollation>> {
+        if schema == "pg_catalog" {
+            return collation::builtin(name);
         }
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
-        if !private && let Some(c) = self.known(version, |k| k.collations.get(name).cloned()) {
+        let key = (schema.to_string(), name.to_string());
+        if !private && let Some(c) = self.known(version, |k| k.collations.get(&key).cloned()) {
             return Ok(c);
         }
-        let coll = load_collation(p, name)?.map(|d| d.compile()).transpose()?;
+        let coll = load_collation(p, schema, name)?.map(|d| d.compile()).transpose()?;
         if !private {
-            self.remember(version, |k| drop(k.collations.insert(name.into(), coll.clone())));
+            self.remember(version, |k| drop(k.collations.insert(key, coll.clone())));
         }
         Ok(coll)
     }
 
-    /// Sekwencja ze wspólnym stanem. Wołać tylko w transakcji pisarza.
-    pub fn sequence(&self, p: &mut dyn PageRead, private: bool, name: &str) -> Result<Option<Arc<Sequence>>> {
+    /// Rozwiązuje sortowanie według `ObjectName` i `search_path` (z niejawnym `pg_catalog`).
+    pub fn resolve_collation<P: PageRead>(&self, p: &mut P, private: bool, search_path: &[String], name: &ObjectName) -> Result<Option<NamedCollation>> {
+        match name.schema_str() {
+            Some("pg_catalog") => collation::builtin(&name.name.text),
+            Some("information_schema") => Ok(None),
+            Some(s) => {
+                if !self.schema_exists(p, private, s)? {
+                    return Err(sql_err_at("3F000", format!("schema \"{s}\" does not exist"), name.pos()));
+                }
+                self.collation_in(p, private, s, &name.name.text)
+            }
+            None => {
+                if let Some(b) = collation::builtin(&name.name.text)? {
+                    return Ok(Some(b));
+                }
+                for s in search_path {
+                    if s == "$user" || s == "pg_catalog" {
+                        continue;
+                    }
+                    if let Some(c) = self.collation_in(p, private, s, &name.name.text)? {
+                        return Ok(Some(c));
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Sekwencja ze wspólnym stanem w podanym schemacie. Wołać tylko w transakcji pisarza.
+    pub fn sequence_in(&self, p: &mut dyn PageRead, private: bool, schema: &str, name: &str) -> Result<Option<Arc<Sequence>>> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
-        if !private && let Some(s) = self.known(version, |k| k.sequences.get(name).cloned()) {
+        let key = (schema.to_string(), name.to_string());
+        if !private && let Some(s) = self.known(version, |k| k.sequences.get(&key).cloned()) {
             return Ok(Some(s));
         }
-        let Some(loaded) = load_sequence(p, name)? else { return Ok(None) };
+        let Some(loaded) = load_sequence(p, schema, name)? else { return Ok(None) };
         let s = lock(&self.sequences).entry(loaded.id).or_insert_with(|| Arc::new(loaded)).clone();
         if !private {
-            self.remember(version, |k| drop(k.sequences.insert(name.into(), s.clone())));
+            self.remember(version, |k| drop(k.sequences.insert(key, s.clone())));
         }
         Ok(Some(s))
+    }
+
+    /// Szuka sekwencji według opcjonalnego schematu i `search_path`.
+    pub fn resolve_sequence(&self, p: &mut dyn PageRead, private: bool, search_path: &[String], schema: Option<&str>, name: &str) -> Result<Option<Arc<Sequence>>> {
+        match schema {
+            Some("pg_catalog") | Some("information_schema") => Ok(None),
+            Some(s) => {
+                if !self.schema_exists(p, private, s)? {
+                    return Err(sql_err("3F000", format!("schema \"{s}\" does not exist")));
+                }
+                self.sequence_in(p, private, s, name)
+            }
+            None => {
+                for s in search_path {
+                    if s == "$user" || s == "pg_catalog" || s == "information_schema" {
+                        continue;
+                    }
+                    if let Some(seq) = self.sequence_in(p, private, s, name)? {
+                        return Ok(Some(seq));
+                    }
+                }
+                Ok(None)
+            }
+        }
     }
 }

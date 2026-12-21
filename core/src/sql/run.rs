@@ -1262,7 +1262,7 @@ fn lock_rows(l: &LockPlan, row: &[Value]) -> Result<bool> {
     }
     for t in &l.targets {
         let key = row_key(&t.table, &row[t.offset..]);
-        if !rowlock::lock_row(&t.table.name, key, t.mode, t.wait)? {
+        if !rowlock::lock_row(t.table.id, &t.table.name, key, t.mode, t.wait)? {
             return Ok(false);
         }
     }

@@ -33,9 +33,482 @@ const MAX_COLUMNS: usize = 1600;
 
 // ---------------------------------------------------------------- pomocnicze
 
-/// `true`, gdy nazwa jest wolna; zajęta to błąd albo (IF NOT EXISTS) `false`.
-pub fn free_name(w: &mut WriteView, n: &Name, if_not_exists: bool) -> Result<bool> {
-    match catalog::name_taken(&mut *w, &n.text)? {
+/// Sprawdza nazwę nowego/docelowego schematu (czy nie jest zastrzeżona).
+fn check_user_schema(name: &Name) -> Result<()> {
+    if catalog::is_reserved_schema(&name.text) {
+        if name.text.starts_with("pg_") {
+            return Err(sql_err_at("42939", format!("unacceptable schema name \"{}\"", name.text), name.pos)
+                .with_detail("The prefix \"pg_\" is reserved for system schemas."));
+        }
+        return Err(sql_err_at("42501", format!("permission denied for schema {}", name.text), name.pos));
+    }
+    Ok(())
+}
+
+/// Sprawdza, czy schemat docelowy istnieje i nie jest zastrzeżony.
+fn require_existing_schema(w: &mut WriteView, env: Env, name: &Name) -> Result<String> {
+    check_user_schema(name)?;
+    if !env.shared.objects.schema_exists(&mut *w, env.private, &name.text)? {
+        return Err(sql_err_at("3F000", format!("schema \"{}\" does not exist", name.text), name.pos));
+    }
+    Ok(name.text.clone())
+}
+
+/// Wyznacza schemat docelowy dla nowego obiektu (`CREATE TABLE/VIEW/MATVIEW/SEQUENCE/COLLATION/FUNCTION`).
+pub(super) fn target_schema(w: &mut WriteView, env: Env, name: &ObjectName) -> Result<String> {
+    match &name.schema {
+        Some(s) => require_existing_schema(w, env, s),
+        None => env.shared.objects.creation_schema(&mut *w, env.private, env.search_path()),
+    }
+}
+
+/// `CREATE SCHEMA [IF NOT EXISTS] name`.
+pub fn create_schema(w: &mut WriteView, env: Env, name: &Name, if_not_exists: bool) -> Result<()> {
+    check_user_schema(name)?;
+    if env.shared.objects.schema_exists(&mut *w, env.private, &name.text)? {
+        if if_not_exists {
+            return Ok(());
+        }
+        return Err(sql_err_at("42P06", format!("schema \"{}\" already exists", name.text), name.pos));
+    }
+    catalog::create_schema(w, &name.text)
+}
+
+/// `DROP SCHEMA [IF EXISTS] name [, ...] [CASCADE | RESTRICT]`.
+pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool, cascade: bool) -> Result<()> {
+    for name in names {
+        if catalog::is_reserved_schema(&name.text) {
+            let msg = format!("cannot drop schema {} because it is required by the database system", name.text);
+            return Err(sql_err_at("2BP01", msg, name.pos));
+        }
+        if !catalog::schema_exists(&mut *w, &name.text)? {
+            if if_exists {
+                continue;
+            }
+            return Err(sql_err_at("3F000", format!("schema \"{}\" does not exist", name.text), name.pos));
+        }
+        let s = &name.text;
+        let views = catalog::load_views_in(&mut *w, s)?;
+        let tables = catalog::load_tables_in(&mut *w, s)?;
+        let sequences = catalog::load_sequences_in(&mut *w, s)?;
+        let functions = catalog::load_functions_in(&mut *w, s)?;
+        let collations = catalog::load_collations_in(&mut *w, s)?;
+        let empty = views.is_empty() && tables.is_empty() && sequences.is_empty() && functions.is_empty() && collations.is_empty();
+        if !empty && !cascade {
+            let mut details = Vec::new();
+            for v in &views {
+                let kind = if v.materialized { "materialized view" } else { "view" };
+                details.push(format!("{kind} {} depends on schema {s}", catalog::display_object(s, &v.name)));
+            }
+            for t in tables.iter().filter(|t| t.materialized.is_none()) {
+                details.push(format!("table {} depends on schema {s}", catalog::display_object(s, &t.name)));
+            }
+            for seq in &sequences {
+                details.push(format!("sequence {} depends on schema {s}", catalog::display_object(s, &seq.name)));
+            }
+            for f in &functions {
+                details.push(format!("function {} depends on schema {s}", f.display_signature()));
+            }
+            for c in &collations {
+                details.push(format!("collation {} depends on schema {s}", catalog::display_object(s, &c.name)));
+            }
+            let mut e = sql_err_at("2BP01", format!("cannot drop schema {s} because other objects depend on it"), name.pos);
+            set_detail(&mut e, details.join("\n"));
+            return Err(e.with_hint(CASCADE_HINT));
+        }
+        if cascade {
+            // Najpierw widoki (także zmaterializowane)
+            for v in views {
+                if catalog::load_view(&mut *w, s, &v.name)?.is_some() {
+                    let obj = ObjectName::qualified(Name { text: s.clone(), pos: name.pos }, Name { text: v.name, pos: name.pos });
+                    view::drop_views(w, env, &[obj], true, true, v.materialized)?;
+                }
+            }
+            // Potem tabele (z kaskadą na zewnętrzne FK/widoki)
+            let table_names: Vec<ObjectName> = tables
+                .into_iter()
+                .filter(|t| t.materialized.is_none())
+                .map(|t| ObjectName::qualified(Name { text: s.clone(), pos: name.pos }, Name { text: t.name, pos: name.pos }))
+                .collect();
+            if !table_names.is_empty() {
+                drop_tables(w, env, &table_names, true, true)?;
+            }
+            // Funkcje i procedury
+            for f in functions {
+                let exists = catalog::load_functions(&mut *w, s, f.name())?
+                    .into_iter()
+                    .find(|x| x.types().eq(f.types()));
+                if let Some(f) = exists {
+                    routine::drop_dependents(w, env, &f, true)?;
+                    catalog::drop_function(w, &f)?;
+                }
+            }
+            // Sekwencje
+            for seq in sequences {
+                let obj = ObjectName::qualified(Name { text: s.clone(), pos: name.pos }, Name { text: seq.name, pos: name.pos });
+                drop_sequence(w, env, &obj, true, true)?;
+            }
+            // Sortowania
+            let coll_names: Vec<ObjectName> = collations
+                .into_iter()
+                .map(|c| ObjectName::qualified(Name { text: s.clone(), pos: name.pos }, Name { text: c.name, pos: name.pos }))
+                .collect();
+            if !coll_names.is_empty() {
+                drop_collation(w, env, &coll_names, true, true)?;
+            }
+        }
+        catalog::drop_schema_entry(w, s)?;
+    }
+    Ok(())
+}
+
+/// `ALTER SCHEMA old RENAME TO new`.
+pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) -> Result<()> {
+    check_user_schema(old)?;
+    check_user_schema(new)?;
+    if !catalog::schema_exists(&mut *w, &old.text)? {
+        return Err(sql_err_at("3F000", format!("schema \"{}\" does not exist", old.text), old.pos));
+    }
+    if old.text == new.text {
+        return Ok(());
+    }
+    if catalog::schema_exists(&mut *w, &new.text)? {
+        return Err(sql_err_at("42P06", format!("schema \"{}\" already exists", new.text), new.pos));
+    }
+    let old_s = &old.text;
+    let new_s = &new.text;
+    // Najpierw przepisz teksty i zależności widoków (gdy obiekty wciąż leżą pod starą nazwą schematu)
+    view::before_schema_rename(w, env, old_s, new_s)?;
+    catalog::create_schema(w, new_s)?;
+    // Przenieś sekwencje
+    for seq in catalog::load_sequences_in(&mut *w, old_s)? {
+        catalog::move_sequence(w, &seq, new_s)?;
+    }
+    // Przenieś sortowania
+    for mut c in catalog::load_collations_in(&mut *w, old_s)? {
+        catalog::drop_collation(w, old_s, &c.name)?;
+        c.schema = new_s.clone();
+        catalog::save_collation(w, &c)?;
+    }
+    // Przenieś funkcje
+    for mut f in catalog::load_functions_in(&mut *w, old_s)? {
+        catalog::drop_function(w, &f)?;
+        f.schema = new_s.clone();
+        if let Some((rs, _)) = &mut f.row_of
+            && rs == old_s
+        {
+            *rs = new_s.clone();
+        }
+        catalog::save_function(w, &f)?;
+    }
+    // Zaktualizuj `row_of` w funkcjach z innych schematów
+    for mut f in catalog::load_all_functions(&mut *w)? {
+        if let Some((rs, _)) = &mut f.row_of
+            && rs == old_s
+        {
+            *rs = new_s.clone();
+            catalog::save_function(w, &f)?;
+        }
+    }
+    // Przenieś widoki i zaktualizuj schematy funkcji wyzwalaczy
+    for mut v in catalog::load_all_views(&mut *w)? {
+        let in_old = v.schema == *old_s;
+        let mut trig_changed = false;
+        for tr in &mut v.triggers {
+            if tr.function_schema == *old_s {
+                tr.function_schema = new_s.clone();
+                trig_changed = true;
+            }
+        }
+        if in_old {
+            catalog::drop_view(w, old_s, &v.name)?;
+            v.schema = new_s.clone();
+            catalog::save_view(w, &v)?;
+        } else if trig_changed {
+            catalog::save_view(w, &v)?;
+        }
+    }
+    // Przenieś tabele, ich indeksy oraz zaktualizuj FK/wyzwalacze/sortowania we wszystkich tabelach
+    for mut t in catalog::load_all_unbound(&mut *w)? {
+        let in_old = t.schema == *old_s;
+        let mut changed = false;
+        for f in &mut t.foreign {
+            if f.schema == *old_s {
+                f.schema = new_s.clone();
+                changed = true;
+            }
+        }
+        for tr in &mut t.triggers {
+            if tr.function_schema == *old_s {
+                tr.function_schema = new_s.clone();
+                changed = true;
+            }
+        }
+        for col in &mut t.columns {
+            if col.collation_schema.as_deref() == Some(old_s.as_str()) {
+                col.collation_schema = Some(new_s.clone());
+                changed = true;
+            }
+        }
+        for ix in &mut t.indexes {
+            for c in ix.collations.iter_mut().flatten() {
+                if c.0 == *old_s {
+                    c.0 = new_s.clone();
+                    changed = true;
+                }
+            }
+        }
+        if in_old {
+            env.check_unused(w, old_s, &t.name, "ALTER SCHEMA RENAME")?;
+            rowlock::table(t.id, &t.name)?;
+            if !t.primary_key.is_empty() {
+                catalog::unregister_index(w, old_s, &t.pk_name)?;
+                catalog::register_index(w, new_s, &t.pk_name, &t.name)?;
+            }
+            for ix in &t.indexes {
+                catalog::unregister_index(w, old_s, &ix.name)?;
+                catalog::register_index(w, new_s, &ix.name, &t.name)?;
+            }
+            catalog::delete_table_entry(w, old_s, &t.name)?;
+            t.schema = new_s.clone();
+            catalog::save_table(w, &t)?;
+        } else if changed {
+            catalog::save_table(w, &t)?;
+        }
+    }
+    if let Some(d) = env.deferred {
+        crate::cache::lock(d).rename_schema(old_s, new_s);
+    }
+    catalog::drop_schema_entry(w, old_s)
+}
+
+/// Przenosi tabelę lub widok zmaterializowany do innego schematu.
+fn move_table_schema(w: &mut WriteView, env: Env, t: &mut Table, new_schema: &Name) -> Result<()> {
+    let target = require_existing_schema(w, env, new_schema)?;
+    if t.schema == target {
+        return Ok(());
+    }
+    let old_schema = t.schema.clone();
+    let rel = t.name.clone();
+    if catalog::name_taken(&mut *w, &target, &rel)? {
+        return Err(sql_err_at("42P07", format!("relation \"{rel}\" already exists in schema \"{target}\""), new_schema.pos));
+    }
+    if !t.primary_key.is_empty() && catalog::name_taken(&mut *w, &target, &t.pk_name)? {
+        return Err(sql_err_at("42P07", format!("relation \"{}\" already exists in schema \"{target}\"", t.pk_name), new_schema.pos));
+    }
+    for ix in &t.indexes {
+        if catalog::name_taken(&mut *w, &target, &ix.name)? {
+            return Err(sql_err_at("42P07", format!("relation \"{}\" already exists in schema \"{target}\"", ix.name), new_schema.pos));
+        }
+    }
+    for seq_name in t.columns.iter().filter_map(|c| c.sequence.as_deref()) {
+        if catalog::name_taken(&mut *w, &target, seq_name)? {
+            return Err(sql_err_at("42P07", format!("relation \"{seq_name}\" already exists in schema \"{target}\""), new_schema.pos));
+        }
+    }
+    view::before_set_schema(w, env, &old_schema, &rel, &target)?;
+    // Przenieś własne sekwencje (SERIAL/IDENTITY)
+    for seq_name in t.columns.iter().filter_map(|c| c.sequence.clone()).collect::<Vec<_>>() {
+        if let Some(seq) = catalog::load_sequence(&mut *w, &old_schema, &seq_name)? {
+            catalog::move_sequence(w, &seq, &target)?;
+        }
+    }
+    // Przenieś indeksy
+    if !t.primary_key.is_empty() {
+        catalog::unregister_index(w, &old_schema, &t.pk_name)?;
+        catalog::register_index(w, &target, &t.pk_name, &rel)?;
+    }
+    for ix in &t.indexes {
+        catalog::unregister_index(w, &old_schema, &ix.name)?;
+        catalog::register_index(w, &target, &ix.name, &rel)?;
+    }
+    // Przenieś tabelę i zaktualizuj klucze obce
+    for f in t.foreign.iter_mut().filter(|f| f.schema == old_schema && f.table == rel) {
+        f.schema = target.clone();
+    }
+    catalog::delete_table_entry(w, &old_schema, &rel)?;
+    t.schema = target.clone();
+    catalog::save_table(w, t)?;
+    if t.materialized.is_some()
+        && let Some(mut v) = catalog::load_view(&mut *w, &old_schema, &rel)?
+    {
+        catalog::drop_view(w, &old_schema, &rel)?;
+        v.schema = target.clone();
+        catalog::save_view(w, &v)?;
+    }
+    if let Some(d) = env.deferred {
+        crate::cache::lock(d).move_table(&old_schema, &rel, &target);
+    }
+    update_referrers(w, &old_schema, &rel, &target, &rel, |f| f.schema = target.clone())
+}
+
+/// `ALTER [MATERIALIZED] VIEW name SET SCHEMA new_schema`.
+pub fn set_view_schema(w: &mut WriteView, env: Env, name: &ObjectName, if_exists: bool, new_schema: &Name, materialized: bool) -> Result<()> {
+    let v = match env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), name) {
+        Ok(v) => v,
+        Err(Error::Sql(e)) if e.code == "3F000" && if_exists => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let has_v = v.is_some();
+    let Some(v) = v.filter(|v| v.materialized == materialized) else {
+        let what = if materialized { "materialized view" } else { "view" };
+        if env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), name).ok().flatten().is_some() || has_v {
+            return Err(view::not_a(&name.name, what));
+        }
+        return if if_exists {
+            Ok(())
+        } else {
+            Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.name.text), name.pos()))
+        };
+    };
+    env.check_unused(w, &v.schema, &v.name, if materialized { "ALTER MATERIALIZED VIEW" } else { "ALTER VIEW" })?;
+    if materialized {
+        let mut t = catalog::load(&mut *w, &v.schema, &v.name)?
+            .ok_or_else(|| Error::Corruption(format!("materialized view \"{}\" has no table", v.name)))?;
+        rowlock::table(t.id, &t.name)?;
+        return move_table_schema(w, env, &mut t, new_schema);
+    }
+    let target = require_existing_schema(w, env, new_schema)?;
+    if v.schema == target {
+        return Ok(());
+    }
+    if catalog::name_taken(&mut *w, &target, &v.name)? {
+        return Err(sql_err_at("42P07", format!("relation \"{}\" already exists in schema \"{target}\"", v.name), new_schema.pos));
+    }
+    view::before_set_schema(w, env, &v.schema, &v.name, &target)?;
+    let mut v = catalog::load_view(&mut *w, &v.schema, &v.name)?.ok_or_else(|| sql_err("XX000", "view disappeared"))?;
+    let old_schema = v.schema.clone();
+    catalog::drop_view(w, &old_schema, &v.name)?;
+    v.schema = target;
+    catalog::save_view(w, &v)
+}
+
+/// `ALTER SEQUENCE/FUNCTION/PROCEDURE/ROUTINE/COLLATION ... SET SCHEMA`.
+pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &ObjectName, args: Option<&[DataType]>, if_exists: bool, new_schema: &Name) -> Result<()> {
+    let target = require_existing_schema(w, env, new_schema)?;
+    match kind {
+        SchemaObjKind::Sequence => {
+            let found = match env.shared.objects.resolve_sequence(&mut *w, true, env.search_path(), name.schema_str(), &name.name.text) {
+                Ok(s) => s,
+                Err(Error::Sql(e)) if e.code == "3F000" && if_exists => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            let Some(seq) = found else {
+                return no_sequence(name, if_exists);
+            };
+            if seq.schema == target {
+                return Ok(());
+            }
+            for t in catalog::load_all(&mut *w)? {
+                if t.schema == seq.schema && t.columns.iter().any(|c| c.sequence.as_deref() == Some(&seq.name)) {
+                    return Err(sql_err_at("0A000", format!("cannot move sequence \"{}\" because it is owned by table \"{}\"", seq.name, t.name), name.pos()));
+                }
+            }
+            if catalog::name_taken(&mut *w, &target, &seq.name)? {
+                return Err(sql_err_at("42P07", format!("relation \"{}\" already exists in schema \"{target}\"", seq.name), new_schema.pos));
+            }
+            catalog::move_sequence(w, &seq, &target)
+        }
+        SchemaObjKind::Collation => {
+            let coll = env
+                .shared
+                .objects
+                .resolve_collation(&mut *w, true, env.search_path(), name)?
+                .ok_or_else(|| collation::unknown(&name.name))?;
+            if coll.schema == "pg_catalog" {
+                return Err(sql_err_at("0A000", format!("cannot alter built-in collation \"{}\"", name.name.text), name.pos()));
+            }
+            if coll.schema == target {
+                return Ok(());
+            }
+            if catalog::load_collation(&mut *w, &target, &coll.name)?.is_some() {
+                return Err(sql_err_at("42710", format!("collation \"{}\" already exists in schema \"{target}\"", coll.name), new_schema.pos));
+            }
+            let old_schema = coll.schema.clone();
+            let mut def = catalog::load_collation(&mut *w, &old_schema, &coll.name)?
+                .ok_or_else(|| collation::unknown(&name.name))?;
+            view::before_collation_set_schema(w, env, &old_schema, &coll.name, &target)?;
+            catalog::drop_collation(w, &old_schema, &coll.name)?;
+            def.schema = target.clone();
+            catalog::save_collation(w, &def)?;
+            for mut t in catalog::load_all_unbound(&mut *w)? {
+                let mut changed = false;
+                for c in &mut t.columns {
+                    if c.collation_schema.as_deref() == Some(old_schema.as_str()) && c.collation_name.as_deref() == Some(coll.name.as_str()) {
+                        c.collation_schema = Some(target.clone());
+                        changed = true;
+                    }
+                }
+                for ix in &mut t.indexes {
+                    for c in ix.collations.iter_mut().flatten() {
+                        if c.0 == old_schema && c.1 == coll.name {
+                            c.0 = target.clone();
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    catalog::save_table(w, &t)?;
+                }
+            }
+            Ok(())
+        }
+        SchemaObjKind::Function | SchemaObjKind::Procedure | SchemaObjKind::Routine => {
+            let rk = match kind {
+                SchemaObjKind::Function => RoutineKind::Function,
+                SchemaObjKind::Procedure => RoutineKind::Procedure,
+                SchemaObjKind::Routine => RoutineKind::Any,
+                _ => unreachable!(),
+            };
+            let fref = FunctionRef { name: name.clone(), args: args.map(|a| a.to_vec()) };
+            let mut f = routine::resolve_target(w, env, &fref, rk)?.ok_or_else(|| {
+                sql_err_at("42883", format!("could not find a routine named \"{}\"", name.name.text), name.pos())
+            })?;
+            if f.schema == target {
+                return Ok(());
+            }
+            let existing = catalog::load_functions(&mut *w, &target, f.name())?;
+            if existing.iter().any(|x| x.types().eq(f.types())) {
+                return Err(sql_err_at("42723", format!("function {} already exists in schema \"{target}\"", f.signature()), new_schema.pos));
+            }
+            let old_schema = f.schema.clone();
+            let fname = f.name().to_string();
+            view::before_function_set_schema(w, env, &old_schema, &fname, &target)?;
+            catalog::drop_function(w, &f)?;
+            f.schema = target.clone();
+            catalog::save_function(w, &f)?;
+            for mut t in catalog::load_all_unbound(&mut *w)? {
+                let mut changed = false;
+                for tr in &mut t.triggers {
+                    if tr.function_schema == old_schema && tr.function == fname {
+                        tr.function_schema = target.clone();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    catalog::save_table(w, &t)?;
+                }
+            }
+            for mut v in catalog::load_all_views(&mut *w)? {
+                let mut changed = false;
+                for tr in &mut v.triggers {
+                    if tr.function_schema == old_schema && tr.function == fname {
+                        tr.function_schema = target.clone();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    catalog::save_view(w, &v)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// `true`, gdy nazwa jest wolna w `schema`; zajęta to błąd albo (IF NOT EXISTS) `false`.
+pub fn free_name(w: &mut WriteView, schema: &str, n: &Name, if_not_exists: bool) -> Result<bool> {
+    match catalog::name_taken(&mut *w, schema, &n.text)? {
         false => Ok(true),
         true if if_not_exists => Ok(false),
         true => Err(sql_err_at("42P07", format!("relation \"{}\" already exists", n.text), n.pos)),
@@ -54,9 +527,9 @@ fn numbered(base: &str, label: &str, mut taken: impl FnMut(&str) -> Result<bool>
     unreachable!("some suffix is free")
 }
 
-/// Wolna nazwa indeksu lub sekwencji. `table` może jeszcze nie być w katalogu.
-fn pick_name(w: &mut WriteView, table: &str, base: &str, label: &str) -> Result<String> {
-    numbered(base, label, |n| Ok(n == table || catalog::name_taken(&mut *w, n)?))
+/// Wolna nazwa indeksu lub sekwencji w schemacie `schema`. `table` może jeszcze nie być w katalogu.
+fn pick_name(w: &mut WriteView, schema: &str, table: &str, base: &str, label: &str) -> Result<String> {
+    numbered(base, label, |n| Ok(n == table || catalog::name_taken(&mut *w, schema, n)?))
 }
 
 /// Typ, którego nie zapisujemy w tabeli ani indeksie (`regconfig` – tylko w wyrażeniach).
@@ -126,7 +599,7 @@ fn check_violated(t: &Table, c: &Check) -> Error {
 /// Sprawdza wartość domyślną od razu, a nie dopiero przy pierwszym INSERT.
 /// `new` = wyrażenie z tej instrukcji (inaczej: z katalogu).
 fn check_default(w: &mut WriteView, env: Env, e: &Expr, column: &str, ty: DataType, new: bool) -> Result<()> {
-    let sequences = Session::new(w, &env.shared.objects, true, true);
+    let sequences = Session::new(w, &env.shared.objects, true, true).with_search_path(env.search_path());
     let _literals = zone::literals(if new { zone::Literals::Stored } else { zone::Literals::Utc });
     Binder::plain(&[], env.now, Some(&sequences)).assign(e, column, ty).map(drop).map_err(|err| match err {
         Error::Sql(s) if s.code == "42703" => {
@@ -136,7 +609,7 @@ fn check_default(w: &mut WriteView, env: Env, e: &Expr, column: &str, ty: DataTy
     })
 }
 
-fn new_column(w: &mut WriteView, env: Env, table: &str, col: &ColumnSpec) -> Result<Column> {
+fn new_column(w: &mut WriteView, env: Env, schema: &str, table: &str, col: &ColumnSpec) -> Result<Column> {
     let name = &col.name.text;
     storable(col.ty, col.name.pos)?;
     if let Some((e, _)) = &col.default {
@@ -144,12 +617,12 @@ fn new_column(w: &mut WriteView, env: Env, table: &str, col: &ColumnSpec) -> Res
     }
     let mut sequence = None;
     if let Some((_, options)) = &col.sequence {
-        let seq = pick_name(w, table, &format!("{table}_{name}"), "seq")?;
-        catalog::create_sequence(w, &env.shared.objects, &seq, *options, true)?;
+        let seq = pick_name(w, schema, table, &format!("{table}_{name}"), "seq")?;
+        catalog::create_sequence(w, &env.shared.objects, schema, &seq, *options, true)?;
         sequence = Some(seq);
     }
     let identity = col.sequence.and_then(|s| s.0);
-    let (collation_name, collation) = resolve_column_collation(w, col.ty, col.collation.as_ref())?;
+    let (collation_schema, collation_name, collation) = resolve_column_collation(w, env.search_path(), col.ty, col.collation.as_ref())?;
     Ok(Column {
         name: name.clone(),
         ty: col.ty,
@@ -157,34 +630,39 @@ fn new_column(w: &mut WriteView, env: Env, table: &str, col: &ColumnSpec) -> Res
         default: col.default.clone(),
         identity,
         sequence,
+        collation_schema,
         collation_name,
         collation,
     })
 }
 
-fn resolve_column_collation(w: &mut WriteView, ty: DataType, coll: Option<&Name>) -> Result<(Option<String>, Collation)> {
+fn resolve_column_collation(w: &mut WriteView, search: &[String], ty: DataType, coll: Option<&ObjectName>) -> Result<(Option<String>, Option<String>, Collation)> {
     let Some(n) = coll else {
-        return Ok((None, Collation::default()));
+        return Ok((None, None, Collation::default()));
     };
     if !ty.is_collatable() {
-        return Err(sql_err_at("42804", format!("collations are not supported by type {}", ty.base_name()), n.pos));
+        return Err(sql_err_at("42804", format!("collations are not supported by type {}", ty.base_name()), n.pos()));
     }
-    let resolved = catalog::resolve_collation(w, &n.text)?
-        .ok_or_else(|| collation::unknown(n))?;
-    Ok(((resolved.name != "default").then_some(resolved.name), resolved.collation))
+    let resolved = catalog::resolve_collation_in(&mut *w, search, n.schema_str(), &n.name.text)?
+        .ok_or_else(|| collation::unknown(&n.name))?;
+    if resolved.name == "default" && resolved.schema == "pg_catalog" {
+        Ok((None, None, resolved.collation))
+    } else {
+        Ok((Some(resolved.schema), Some(resolved.name), resolved.collation))
+    }
 }
 
 /// Kolumny i nazwa klucza głównego; kolumny dostają NOT NULL.
-fn new_primary_key(w: &mut WriteView, table: &str, columns: &mut [Column], (name, cols): &(Option<Name>, Vec<Name>)) -> Result<(Vec<usize>, String)> {
+fn new_primary_key(w: &mut WriteView, schema: &str, table: &str, columns: &mut [Column], (name, cols): &(Option<Name>, Vec<Name>)) -> Result<(Vec<usize>, String)> {
     let key = key_columns(columns, cols, "primary key constraint")?;
     key.iter().for_each(|&i| columns[i].not_null = true);
     let name = match name {
         Some(n) if n.text == table => return Err(sql_err_at("42P07", format!("relation \"{table}\" already exists"), n.pos)),
         Some(n) => {
-            free_name(w, n, false)?;
+            free_name(w, schema, n, false)?;
             n.text.clone()
         }
-        None => pick_name(w, table, table, "pkey")?,
+        None => pick_name(w, schema, table, table, "pkey")?,
     };
     Ok((key, name))
 }
@@ -192,8 +670,9 @@ fn new_primary_key(w: &mut WriteView, table: &str, columns: &mut [Column], (name
 // ---------------------------------------------------------------- tabele
 
 pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> {
-    let table = &c.name.text;
-    if !free_name(w, &c.name, c.if_not_exists)? {
+    let schema = target_schema(w, env, &c.name)?;
+    let table = &c.name.name.text;
+    if !free_name(w, &schema, &c.name.name, c.if_not_exists)? {
         return Ok(());
     }
     if c.columns.len() > MAX_COLUMNS {
@@ -204,13 +683,13 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
         if columns.iter().any(|x| x.name == col.name.text) {
             return Err(sql_err_at("42701", format!("column \"{}\" specified more than once", col.name.text), col.name.pos));
         }
-        columns.push(new_column(w, env, table, col)?);
+        columns.push(new_column(w, env, &schema, table, col)?);
     }
     let key = match &c.primary_key {
-        Some(pk) => new_primary_key(w, table, &mut columns, pk)?,
+        Some(pk) => new_primary_key(w, &schema, table, &mut columns, pk)?,
         None => Default::default(),
     };
-    let mut t = catalog::create(w, &env.shared.objects, table, columns, key)?;
+    let mut t = catalog::create(w, &env.shared.objects, &schema, table, columns, key)?;
     add_constraints(w, env, &mut t, c)
 }
 
@@ -242,10 +721,10 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
         let columns = key_columns(&t.columns, cols, "unique constraint")?;
         let name = match name {
             Some(n) => {
-                free_name(w, n, false)?;
+                free_name(w, &t.schema, n, false)?;
                 n.text.clone()
             }
-            None => pick_name(w, &t.name, &format!("{}_{}", t.name, join_names(&t.columns, &columns, "_")), "key")?,
+            None => pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, join_names(&t.columns, &columns, "_")), "key")?,
         };
         let mut ix = Index::plain(name, true, true, columns).with_deferral(*defer);
         ix.part_collations = ix
@@ -262,8 +741,8 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
     let reserved: Vec<&str> = names.flatten().map(|n| n.text.as_str()).collect();
     for (name, expr, text) in &c.checks {
         let bound = {
-            let lookup = Session::new(w, &env.shared.objects, true, false);
-            let b = Binder { tables: &[ScopeTable { visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, Some(&lookup)) };
+            let lookup = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path());
+            let b = Binder { tables: &[ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, Some(&lookup)) };
             let _literals = zone::literals(zone::Literals::Stored);
             b.boolean(expr, "CHECK")?
         };
@@ -285,39 +764,47 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
         t.checks.sort_by(|a, b| a.name.cmp(&b.name)); // PostgreSQL sprawdza warunki alfabetycznie
     }
     for (name, r) in &c.foreign {
-        add_foreign_key(w, t, name.as_ref(), &reserved, r)?;
+        add_foreign_key(w, env, t, name.as_ref(), &reserved, r)?;
     }
     catalog::save_table(w, t)
 }
 
-fn add_foreign_key(w: &mut WriteView, t: &mut Table, name: Option<&Name>, reserved: &[&str], r: &References) -> Result<()> {
+fn add_foreign_key(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Name>, reserved: &[&str], r: &References) -> Result<()> {
     let columns = key_columns(&t.columns, &r.columns, "foreign key constraint")?;
-    let parent = if r.table.text == t.name { Some(t.clone()) } else { catalog::load(&mut *w, &r.table.text)? };
+    let parent = if r.table.schema_str().is_none_or(|s| s == t.schema) && r.table.name.text == t.name && r.table.schema.is_some() {
+        Some(t.clone())
+    } else {
+        match env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), &r.table)? {
+            Some(p) if p.schema == t.schema && p.name == t.name => Some(t.clone()),
+            Some(p) => Some((*p).clone()),
+            None => None,
+        }
+    };
     let parent = parent.filter(|p| p.materialized.is_none());
     let Some(parent) = parent else {
-        if catalog::load_view(&mut *w, &r.table.text)?.is_some() {
-            return Err(sql_err_at("42809", format!("referenced relation \"{}\" is not a table", r.table.text), r.table.pos));
+        if env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), &r.table)?.is_some() {
+            return Err(sql_err_at("42809", format!("referenced relation \"{}\" is not a table", r.table.name.text), r.table.pos()));
         }
-        return Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", r.table.text), r.table.pos));
+        return Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", r.table.name.text), r.table.pos()));
     };
     let target = match r.target.is_empty() {
         true if parent.primary_key.is_empty() => {
-            return Err(sql_err_at("42704", format!("there is no primary key for referenced table \"{}\"", parent.name), r.table.pos));
+            return Err(sql_err_at("42704", format!("there is no primary key for referenced table \"{}\"", parent.name), r.table.pos()));
         }
         true => parent.primary_key.clone(),
         false => key_columns(&parent.columns, &r.target, "foreign key constraint")?,
     };
     if target.len() != columns.len() {
-        return Err(sql_err_at("42830", "number of referencing and referenced columns for foreign key disagree", r.table.pos));
+        return Err(sql_err_at("42830", "number of referencing and referenced columns for foreign key disagree", r.table.pos()));
     }
     if parent.unique_key(&target).is_none() {
         let same = |ix: &Index| ix.columns.len() == target.len() && target.iter().all(|c| ix.columns.contains(c));
         if parent.indexes.iter().any(|ix| ix.defer != Deferral::Never && same(ix)) {
             let msg = format!("cannot use a deferrable unique constraint for referenced table \"{}\"", parent.name);
-            return Err(sql_err_at("55000", msg, r.table.pos));
+            return Err(sql_err_at("55000", msg, r.table.pos()));
         }
         let msg = format!("there is no unique constraint matching given keys for referenced table \"{}\"", parent.name);
-        return Err(sql_err_at("42830", msg, r.table.pos));
+        return Err(sql_err_at("42830", msg, r.table.pos()));
     }
     let name = constraint_name(t, name, reserved, &format!("{}_{}", t.name, join_names(&t.columns, &columns, "_")), "fkey")?;
     for (&c, &p) in columns.iter().zip(&target) {
@@ -325,7 +812,7 @@ fn add_foreign_key(w: &mut WriteView, t: &mut Table, name: Option<&Name>, reserv
         // przy sortowaniu niedeterministycznym równość zależy od sortowania, więc obie strony muszą mieć to samo
         let (ca, cb) = (&t.columns[c], &parent.columns[p]);
         if ca.collation != cb.collation && !(ca.collation.is_deterministic() && cb.collation.is_deterministic()) {
-            let mut e = sql_err_at("42P21", format!("foreign key constraint \"{name}\" cannot be implemented"), r.table.pos);
+            let mut e = sql_err_at("42P21", format!("foreign key constraint \"{name}\" cannot be implemented"), r.table.pos());
             let shown = |c: &Column| c.collation_name.clone().unwrap_or_else(|| "default".into());
             let detail = format!(
                 "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table have incompatible collations: \"{}\" and \"{}\".  \
@@ -340,7 +827,7 @@ fn add_foreign_key(w: &mut WriteView, t: &mut Table, name: Option<&Name>, reserv
         }
         // różne rodzaje liczb i czasu PostgreSQL porównuje; u nas mają inny zapis w indeksie
         let code = if a.comparable(b) { "0A000" } else { "42804" };
-        let mut e = sql_err_at(code, format!("foreign key constraint \"{name}\" cannot be implemented"), r.table.pos);
+        let mut e = sql_err_at(code, format!("foreign key constraint \"{name}\" cannot be implemented"), r.table.pos());
         let (ca, cb) = (&t.columns[c].name, &parent.columns[p].name);
         set_detail(&mut e, format!("Key columns \"{ca}\" and \"{cb}\" are of incompatible types: {} and {}.", a.base_name(), b.base_name()));
         return Err(e);
@@ -348,6 +835,7 @@ fn add_foreign_key(w: &mut WriteView, t: &mut Table, name: Option<&Name>, reserv
     let f = ForeignKey {
         name,
         columns,
+        schema: parent.schema.clone(),
         table: parent.name.clone(),
         target: target.iter().map(|&c| parent.columns[c].name.clone()).collect(),
         on_delete: r.on_delete,
@@ -365,39 +853,54 @@ fn add_foreign_key(w: &mut WriteView, t: &mut Table, name: Option<&Name>, reserv
 /// Podpowiedź PostgreSQL przy 2BP01 („cannot drop ... because other objects depend on it”).
 pub(super) const CASCADE_HINT: &str = "Use DROP ... CASCADE to drop the dependent objects too.";
 
-pub fn drop_tables(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool, cascade: bool) -> Result<()> {
+pub fn drop_tables(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists: bool, cascade: bool) -> Result<()> {
+    let mut targets: Vec<Table> = Vec::new();
     for n in names {
-        let Some(t) = catalog::load(&mut *w, &n.text)? else {
-            if catalog::load_view(&mut *w, &n.text)?.is_some() {
-                return Err(view::not_a(n, "table").with_hint("Use DROP VIEW to remove a view."));
+        let t = match env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), n) {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                if env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), n)?.is_some() {
+                    return Err(view::not_a(&n.name, "table").with_hint("Use DROP VIEW to remove a view."));
+                }
+                if if_exists {
+                    continue;
+                }
+                return Err(sql_err_at("42P01", format!("table \"{}\" does not exist", n.name.text), n.pos()));
             }
-            if if_exists {
-                continue;
-            }
-            return Err(sql_err_at("42P01", format!("table \"{}\" does not exist", n.text), n.pos));
+            Err(Error::Sql(e)) if e.code == "3F000" && if_exists => continue,
+            Err(e) => return Err(e),
         };
         if t.materialized.is_some() {
-            return Err(view::not_a(n, "table").with_hint("Use DROP MATERIALIZED VIEW to remove a materialized view."));
+            return Err(view::not_a(&n.name, "table").with_hint("Use DROP MATERIALIZED VIEW to remove a materialized view."));
         }
-        let going: Vec<String> = names.iter().map(|n| n.text.clone()).collect();
-        view::before_drop(w, env, &t.name, None, cascade, &going)?;
+        if !targets.iter().any(|x| x.same_as(&t.schema, &t.name)) {
+            targets.push((*t).clone());
+        }
+    }
+    let going: Vec<(String, String)> = targets.iter().map(|t| (t.schema.clone(), t.name.clone())).collect();
+    for t in &targets {
+        env.check_unused(w, &t.schema, &t.name, "DROP TABLE")?;
+        rowlock::table(t.id, &t.name)?;
+    }
+    for t in &targets {
+        view::before_drop(w, env, &t.schema, &t.name, None, cascade, &going)?;
         for mut other in catalog::load_all(w)? {
             // tabele usuwane tą samą instrukcją nie przeszkadzają
-            let goes = names.iter().any(|n| n.text == other.name);
-            if other.name == t.name || !other.foreign.iter().any(|f| f.table == t.name) {
+            let goes = going.iter().any(|(gs, gn)| *gs == other.schema && *gn == other.name);
+            if other.same_as(&t.schema, &t.name) || !other.foreign.iter().any(|f| f.schema == t.schema && f.table == t.name) {
                 continue;
             }
             if !goes && !cascade {
-                let mut e = sql_err_at("2BP01", format!("cannot drop table {} because other objects depend on it", t.name), n.pos);
-                set_detail(&mut e, format!("a foreign key on table {} depends on table {}", other.name, t.name));
+                let mut e = sql_err("2BP01", format!("cannot drop table {} because other objects depend on it", catalog::display_object(&t.schema, &t.name)));
+                set_detail(&mut e, format!("a foreign key on table {} depends on table {}", catalog::display_object(&other.schema, &other.name), catalog::display_object(&t.schema, &t.name)));
                 return Err(e.with_hint(CASCADE_HINT));
             }
-            env.check_unused(w, &other.name, "DROP TABLE")?;
-            rowlock::table(&other.name)?;
-            other.foreign.retain(|f| f.table != t.name);
+            env.check_unused(w, &other.schema, &other.name, "DROP TABLE")?;
+            rowlock::table(other.id, &other.name)?;
+            other.foreign.retain(|f| !(f.schema == t.schema && f.table == t.name));
             catalog::save_table(w, &other)?;
         }
-        catalog::drop_table(w, &t)?;
+        catalog::drop_table(w, t)?;
     }
     Ok(())
 }
@@ -405,42 +908,45 @@ pub fn drop_tables(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
 /// `TRUNCATE`: opróżnia tabele bez czytania wierszy (jak `DELETE` bez `WHERE`, ale też z kluczami obcymi:
 /// tabela wskazywana przez inną tabelę spoza listy to błąd, a z `CASCADE` ta tabela też jest czyszczona).
 /// Jak w PostgreSQL nie uruchamia akcji kluczy obcych (`ON DELETE`) i nie zwraca liczby wierszy.
-pub fn truncate(w: &mut WriteView, env: Env, names: &[Name], restart: bool, cascade: bool) -> Result<()> {
+pub fn truncate(w: &mut WriteView, env: Env, names: &[ObjectName], restart: bool, cascade: bool) -> Result<()> {
     let mut tables: Vec<Table> = Vec::new();
     for n in names {
-        let Some(t) = catalog::load(&mut *w, &n.text)? else {
-            if catalog::load_view(&mut *w, &n.text)?.is_some() {
-                return Err(view::not_a(n, "table"));
+        let Some(t) = env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), n)? else {
+            if env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), n)?.is_some() {
+                return Err(view::not_a(&n.name, "table"));
             }
-            return Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", n.text), n.pos));
+            return Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", n.name.text), n.pos()));
         };
         if t.materialized.is_some() {
-            return Err(view::not_a(n, "table"));
+            return Err(view::not_a(&n.name, "table"));
         }
-        if !tables.iter().any(|x| x.name == t.name) {
-            tables.push(t);
+        if !tables.iter().any(|x| x.same_as(&t.schema, &t.name)) {
+            tables.push((*t).clone());
         }
     }
     let all = catalog::load_all(&mut *w)?;
     // dopisuje tabele wskazujące, aż lista przestanie rosnąć (kaskada przez kilka poziomów)
     let mut i = 0;
     while i < tables.len() {
-        let target = tables[i].name.clone();
+        let (ts, tn) = (tables[i].schema.clone(), tables[i].name.clone());
         for other in &all {
-            if tables.iter().any(|x| x.name == other.name) || !other.foreign.iter().any(|f| f.table == target) {
+            if tables.iter().any(|x| x.same_as(&other.schema, &other.name)) || !other.foreign.iter().any(|f| f.schema == ts && f.table == tn) {
                 continue;
             }
             if !cascade {
                 let mut e = sql_err("0A000", "cannot truncate a table referenced in a foreign key constraint");
-                set_detail(&mut e, format!("Table \"{}\" references \"{}\".", other.name, target));
+                set_detail(&mut e, format!("Table \"{}\" references \"{}\".", other.name, tn));
                 return Err(e);
             }
             tables.push(other.clone());
         }
         i += 1;
     }
-    tables.iter().try_for_each(|t| env.check_unused(w, &t.name, "TRUNCATE"))?;
-    let in_use = InUse::tables(tables.iter().map(|t| t.name.clone()).collect(), env.in_use);
+    for t in &tables {
+        env.check_unused(w, &t.schema, &t.name, "TRUNCATE")?;
+        rowlock::table(t.id, &t.name)?;
+    }
+    let in_use = InUse::tables(tables.iter().map(|t| (t.schema.clone(), t.name.clone())).collect(), env.in_use);
     let env = Env { in_use: Some(&in_use), ..env };
     for t in &tables {
         trigger::fire_before_statement(w, env, t, Event::Truncate, &[])?;
@@ -452,7 +958,7 @@ pub fn truncate(w: &mut WriteView, env: Env, names: &[Name], restart: bool, casc
         BTree::new(&mut *w, t.tree()).clear()?;
         if restart {
             for seq in t.columns.iter().filter_map(|c| c.sequence.as_deref()) {
-                if let Some(seq) = env.shared.objects.sequence(w, true, seq)? {
+                if let Some(seq) = env.shared.objects.sequence_in(w, true, &t.schema, seq)? {
                     catalog::alter_sequence(w, &env.shared.objects, &seq, seq.options, Some(seq.options.start))?;
                 }
             }
@@ -466,44 +972,57 @@ pub fn truncate(w: &mut WriteView, env: Env, names: &[Name], restart: bool, casc
 
 // ---------------------------------------------------------------- ALTER TABLE
 
-pub fn alter_table(w: &mut WriteView, env: Env, name: &Name, if_exists: bool, actions: &[Alter]) -> Result<()> {
-    let Some(mut t) = catalog::load(&mut *w, &name.text)? else {
+pub fn alter_table(w: &mut WriteView, env: Env, name: &ObjectName, if_exists: bool, actions: &[Alter]) -> Result<()> {
+    let found = match env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), name) {
+        Ok(t) => t,
+        Err(Error::Sql(e)) if e.code == "3F000" && if_exists => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let Some(t_arc) = found else {
         if let [Alter::RenameTable(new)] = actions
-            && catalog::index_owner(&mut *w, &name.text)?.is_some()
+            && resolve_index_owner(w, env, name)?.is_some()
         {
             return rename_index(w, env, name, if_exists, new);
         }
-        if catalog::load_view(&mut *w, &name.text)?.is_some() {
-            // jak w PostgreSQL ALTER TABLE zmienia też nazwy widoku i jego kolumn
+        if env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), name)?.is_some() {
+            // jak w PostgreSQL ALTER TABLE zmienia też nazwy widoku i jego kolumn (i schemat)
             return match actions {
                 [Alter::RenameTable(new)] => view::alter_view(w, env, name, if_exists, (None, new), None),
                 [Alter::RenameColumn(old, new)] => view::alter_view(w, env, name, if_exists, (Some(old), new), None),
-                _ => Err(view::not_a(name, "table")),
+                [Alter::SetSchema(new_schema)] => set_view_schema(w, env, name, if_exists, new_schema, false),
+                _ => Err(view::not_a(&name.name, "table")),
             };
         }
         return match if_exists {
             true => Ok(()),
-            false => Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos)),
+            false => Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.name.text), name.pos())),
         };
     };
+    let mut t = (*t_arc).clone();
+    env.check_unused(w, &t.schema, &t.name, "ALTER TABLE")?;
+    rowlock::table(t.id, &t.name)?;
     if t.materialized.is_some() {
         return match actions {
-            [a @ (Alter::RenameTable(_) | Alter::RenameColumn(..))] => alter_matview(w, env, &mut t, a),
-            _ => Err(view::not_a(name, "table")),
+            [a @ (Alter::RenameTable(_) | Alter::RenameColumn(..) | Alter::SetSchema(_))] => alter_matview(w, env, &mut t, a),
+            _ => Err(view::not_a(&name.name, "table")),
         };
     }
     actions.iter().try_for_each(|a| alter(w, env, &mut t, a))
 }
 
-/// Zmiana nazwy widoku zmaterializowanego albo jego kolumny: tabela jak zwykła, potem wpis widoku.
+/// Zmiana nazwy widoku zmaterializowanego, jego kolumny albo schematu: tabela jak zwykła, potem wpis widoku.
 pub(super) fn alter_matview(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<()> {
-    let v = catalog::load_view(&mut *w, &t.name)?.filter(|v| v.materialized);
+    if let Alter::SetSchema(new_schema) = action {
+        return move_table_schema(w, env, t, new_schema);
+    }
+    let v = catalog::load_view(&mut *w, &t.schema, &t.name)?.filter(|v| v.materialized);
     let v = v.ok_or_else(|| Error::Corruption(format!("materialized view \"{}\" has no query", t.name)))?;
     alter(w, env, t, action)?;
     // `before_rename` poprawia tylko widoki zależne; zapytanie tego widoku nie czyta jego samego, więc tekst zostaje
-    catalog::drop_view(w, &v.name)?;
+    catalog::drop_view(w, &v.schema, &v.name)?;
     let columns = v.columns.iter().zip(&t.columns).map(|(c, n)| ColumnInfo { name: n.name.clone(), data_type: c.data_type }).collect();
-    let renamed = View::new(t.name.clone(), v.text, columns, v.deps, None, true).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
+    let renamed = View::new(t.schema.clone(), t.name.clone(), v.text, columns, v.deps, None, true)
+        .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
     catalog::save_view(w, &renamed)
 }
 
@@ -536,8 +1055,8 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                     return Err(sql_err("42P16", format!("multiple primary keys for table \"{}\" are not allowed", t.name)));
                 }
                 let mut new = t.clone();
-                (new.primary_key, new.pk_name) = new_primary_key(w, &t.name, &mut new.columns, pk)?;
-                catalog::register_index(w, &new.pk_name, &t.name)?;
+                (new.primary_key, new.pk_name) = new_primary_key(w, &t.schema, &t.name, &mut new.columns, pk)?;
+                catalog::register_index(w, &t.schema, &new.pk_name, &t.name)?;
                 rebuild(w, env, t, new, |_, row| Ok(row.to_vec()))?;
             }
             return add_constraints(w, env, t, element);
@@ -547,7 +1066,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 return Ok(());
             }
             let c = column(t, name)?;
-            view::before_drop(w, env, &t.name, Some(&name.text), *cascade, &[])?;
+            view::before_drop(w, env, &t.schema, &t.name, Some(&name.text), *cascade, &[])?;
             drop_column(w, env, t, c, *cascade)?;
         }
         Alter::DropConstraint { name, if_exists, cascade } => {
@@ -564,11 +1083,11 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             }
             release_referrers(w, env, &mut new, *cascade, &format!("constraint {}", name.text))?;
             if new.primary_key != t.primary_key {
-                catalog::unregister_index(w, &name.text)?;
+                catalog::unregister_index(w, &t.schema, &name.text)?;
                 rebuild(w, env, t, new, |_, row| Ok(row.to_vec()))?;
             } else {
                 if let Some(ix) = t.indexes.iter().find(|ix| ix.name == name.text) {
-                    destroy_index(w, ix)?;
+                    destroy_index(w, &t.schema, ix)?;
                 }
                 *t = new;
             }
@@ -576,7 +1095,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
         Alter::Type { column: name, ty, collation, using } => {
             storable(*ty, name.pos)?;
             let c = column(t, name)?;
-            view::before_type_change(w, &t.name, &name.text)?;
+            view::before_type_change(w, &t.schema, &t.name, &name.text)?;
             change_type(w, env, t, c, *ty, collation.as_ref(), using.as_ref())?;
         }
         Alter::Default { column: name, default } => {
@@ -615,7 +1134,8 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 t.columns[c].identity = *generated;
             }
             if increment.is_some() || restart.is_some() {
-                alter_sequence(w, env, &Name { text: sequence, pos: name.pos }, false, *increment, *restart)?;
+                let seq = ObjectName::qualified(Name { text: t.schema.clone(), pos: name.pos }, Name { text: sequence, pos: name.pos });
+                alter_sequence(w, env, &seq, false, *increment, *restart)?;
             }
         }
         Alter::DropIdentity { column: name, if_exists } => {
@@ -627,21 +1147,25 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 let msg = format!("column \"{}\" of relation \"{}\" is not an identity column", name.text, t.name);
                 return Err(sql_err_at("55000", msg, name.pos));
             }
-            drop_owned_sequence(w, env, &mut t.columns[c])?;
+            drop_owned_sequence(w, env, &t.schema, &mut t.columns[c])?;
+        }
+        Alter::SetSchema(new_schema) => {
+            return move_table_schema(w, env, t, new_schema);
         }
         Alter::RenameTable(new) => {
-            free_name(w, new, false)?;
-            view::before_rename(w, env, &t.name, None, &new.text)?;
+            free_name(w, &t.schema, new, false)?;
+            view::before_rename(w, env, &t.schema, &t.name, None, &new.text)?;
+            let schema = t.schema.clone();
             let old = t.name.clone();
             rename_in_checks(w, t, &old, &new.text, true)?;
-            for f in t.foreign.iter_mut().filter(|f| f.table == old) {
+            for f in t.foreign.iter_mut().filter(|f| f.schema == schema && f.table == old) {
                 f.table = new.text.clone();
             }
             catalog::rename_table(w, t, &new.text)?;
             if let Some(d) = env.deferred {
-                crate::cache::lock(d).rename_table(&old, &new.text);
+                crate::cache::lock(d).rename_table(&schema, &old, &new.text);
             }
-            return update_referrers(w, &old, &new.text, |f| f.table = new.text.clone());
+            return update_referrers(w, &schema, &old, &schema, &new.text, |f| f.table = new.text.clone());
         }
         Alter::RenameColumn(old, new) => {
             let c = column(t, old)?;
@@ -649,15 +1173,16 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 let msg = format!("column \"{}\" of relation \"{}\" already exists", new.text, t.name);
                 return Err(sql_err_at("42701", msg, new.pos));
             }
-            view::before_rename(w, env, &t.name, Some(&old.text), &new.text)?;
+            view::before_rename(w, env, &t.schema, &t.name, Some(&old.text), &new.text)?;
             t.columns[c].name = new.text.clone();
             rename_in_checks(w, t, &old.text, &new.text, false)?;
             let rename = |f: &mut ForeignKey| {
                 f.target.iter_mut().filter(|n| **n == old.text).for_each(|n| *n = new.text.clone());
             };
+            let schema = t.schema.clone();
             let name = t.name.clone();
-            t.foreign.iter_mut().filter(|f| f.table == name).for_each(rename);
-            update_referrers(w, &name, &name, rename)?;
+            t.foreign.iter_mut().filter(|f| f.schema == schema && f.table == name).for_each(rename);
+            update_referrers(w, &schema, &name, &schema, &name, rename)?;
         }
         Alter::Constraint { name, defer } => {
             if !has_constraint(t, &name.text) {
@@ -676,17 +1201,20 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             constraint_name(t, Some(new), &[], "", "")?;
             let index = t.indexes.iter_mut().map(|ix| &mut ix.name).chain(Some(&mut t.pk_name)).find(|n| **n == old.text);
             if let Some(n) = index {
-                free_name(w, new, false)?;
-                catalog::unregister_index(w, n)?;
-                catalog::register_index(w, &new.text, &t.name)?;
+                free_name(w, &t.schema, new, false)?;
+                catalog::unregister_index(w, &t.schema, n)?;
+                catalog::register_index(w, &t.schema, &new.text, &t.name)?;
                 *n = new.text.clone();
             }
             let names = t.checks.iter_mut().map(|c| &mut c.name).chain(t.foreign.iter_mut().map(|f| &mut f.name));
             names.filter(|n| **n == old.text).for_each(|n| *n = new.text.clone());
             t.checks.sort_by(|a, b| a.name.cmp(&b.name));
+            if let Some(d) = env.deferred {
+                crate::cache::lock(d).rename_constraint(&t.schema, &t.name, &old.text, &new.text);
+            }
         }
         Alter::Trigger { target, enable } => {
-            env.check_unused(w, &t.name, "alter table")?;
+            env.check_unused(w, &t.schema, &t.name, "alter table")?;
             match target {
                 TriggerTarget::Name(n) => {
                     let Some(tr) = t.triggers.iter_mut().find(|tr| tr.name == n.text) else {
@@ -709,7 +1237,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
 /// i unikalności. `map` zamienia stary wiersz na nowy. Stare drzewa znikają, `t` = `new`.
 fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: impl FnMut(&mut WriteView, &[Value]) -> Result<Vec<Value>>) -> Result<()> {
     new.layout();
-    new.bind_indexes(Some(&CatalogCollations::new(w)))?; // kolumny mogły zmienić numery, typy albo sortowania
+    new.bind_indexes(Some(&CatalogCollations::with_schema(w, &new.schema)))?; // kolumny mogły zmienić numery, typy albo sortowania
     // po zmianie typu wyrażenie mogło zacząć zależeć od strefy sesji (`ts::date`, gdy `ts` staje się `timestamptz`)
     let zoned = |t: &mut Table| t.indexes.iter_mut().flat_map(|ix| ix.exprs_mut()).filter(|e| e.zone == Dependence::Session).count();
     if zoned(&mut new) > zoned(&mut t.clone()) {
@@ -757,9 +1285,9 @@ fn add_column(w: &mut WriteView, env: Env, t: &mut Table, col: &ColumnSpec, prim
     }
     let table = t.name.clone();
     let mut new = t.clone();
-    new.columns.push(new_column(w, env, &t.name, col)?);
+    new.columns.push(new_column(w, env, &t.schema, &t.name, col)?);
     let c = t.columns.len();
-    let sequences = Session::new(w, &env.shared.objects, true, true);
+    let sequences = Session::new(w, &env.shared.objects, true, true).with_search_path(env.search_path());
     let default = default_expr(&Binder::plain(&[], env.now, Some(&sequences)), &new, c)?;
     let used = sequences.into_used();
     if default == Bound::Const(Value::Null) {
@@ -793,7 +1321,7 @@ fn computed_defaults(w: &mut WriteView, env: Env, t: &Table, default: &Bound) ->
         rows += 1;
         Ok(())
     })?;
-    let in_use = InUse::table(&t.name, env.in_use);
+    let in_use = InUse::table(&t.schema, &t.name, env.in_use);
     let env = Env { in_use: Some(&in_use), ..env };
     let cx = env.cx(Source::Borrowed(w));
     (0..rows).map(|_| Ok(eval(default, &[], Some(&cx))?.into_owned())).collect()
@@ -803,7 +1331,7 @@ fn computed_defaults(w: &mut WriteView, env: Env, t: &Table, default: &Bound) ->
 fn drop_column(w: &mut WriteView, env: Env, t: &mut Table, c: usize, cascade: bool) -> Result<()> {
     let mut new = t.clone();
     let mut gone = new.columns.remove(c);
-    drop_owned_sequence(w, env, &mut gone)?;
+    drop_owned_sequence(w, env, &t.schema, &mut gone)?;
     new.foreign.retain(|f| !f.columns.contains(&c));
     new.checks.retain(|check| {
         let mut uses = false;
@@ -811,12 +1339,12 @@ fn drop_column(w: &mut WriteView, env: Env, t: &mut Table, c: usize, cascade: bo
         !uses
     });
     for ix in t.indexes.iter().filter(|ix| ix.uses_column(t, c)) {
-        catalog::unregister_index(w, &ix.name)?;
+        catalog::unregister_index(w, &t.schema, &ix.name)?;
     }
     new.indexes.retain(|ix| !ix.uses_column(t, c));
     new.indexes.iter_mut().for_each(|ix| ix.renumber(|x| if x > c { x - 1 } else { x }));
     if new.primary_key.contains(&c) {
-        catalog::unregister_index(w, &new.pk_name)?;
+        catalog::unregister_index(w, &t.schema, &new.pk_name)?;
         new.primary_key.clear();
         new.pk_name.clear();
     }
@@ -871,10 +1399,10 @@ fn wider_text(from: DataType, to: DataType) -> bool {
     from.is_string() && to.is_string() && length(to) >= length(from)
 }
 
-fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataType, collation: Option<&Name>, using: Option<&Expr>) -> Result<()> {
+fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataType, collation: Option<&ObjectName>, using: Option<&Expr>) -> Result<()> {
     let old = t.columns[c].clone();
-    let (new_coll_name, new_coll) = resolve_column_collation(w, ty, collation)?;
-    let same_collation = new_coll_name == old.collation_name;
+    let (new_coll_schema, new_coll_name, new_coll) = resolve_column_collation(w, env.search_path(), ty, collation)?;
+    let same_collation = new_coll_schema == old.collation_schema && new_coll_name == old.collation_name;
     if t.primary_key.contains(&c) {
         no_btree(ty, 0)?;
     }
@@ -892,8 +1420,8 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
     }
     let same_values = same_collation && using.is_none() && (wider_text(old.ty, ty) || (old.ty.is_int() && ty.is_int()));
     if !same_values {
-        let name = &t.name;
-        let points_here = |x: &Table| x.foreign.iter().any(|f| f.table == *name && f.target.contains(&old.name));
+        let (schema, name) = (&t.schema, &t.name);
+        let points_here = |x: &Table| x.foreign.iter().any(|f| f.schema == *schema && f.table == *name && f.target.contains(&old.name));
         if t.foreign.iter().any(|f| f.columns.contains(&c)) || catalog::load_all(w)?.iter().any(points_here) {
             return Err(sql_err("0A000", format!("changing the type of column \"{}\" used in a foreign key is not supported yet", old.name)));
         }
@@ -903,16 +1431,17 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
     }
     let mut new = t.clone();
     new.columns[c].ty = ty;
+    new.columns[c].collation_schema = new_coll_schema;
     new.columns[c].collation_name = new_coll_name;
     new.columns[c].collation = new_coll;
     if same_collation && using.is_none() && wider_text(old.ty, ty) {
         *t = new;
         return Ok(());
     }
-    let this = Expr::Column { table: None, name: Name { text: old.name.clone(), pos: 0 } };
+    let this = Expr::Column { schema: None, table: None, name: Name { text: old.name.clone(), pos: 0 } };
     let value = {
-        let lookup = Session::new(w, &env.shared.objects, true, false);
-        let b = Binder { tables: &[ScopeTable { visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, Some(&lookup)) };
+        let lookup = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path());
+        let b = Binder { tables: &[ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, Some(&lookup)) };
         b.assign(using.unwrap_or(&this), &old.name, ty).map_err(|e| match e {
             Error::Sql(s) if s.code == "42804" && using.is_none() => {
                 let mut e = sql_err("42804", format!("column \"{}\" cannot be cast automatically to type {}", old.name, ty.base_name()));
@@ -923,7 +1452,7 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
         })?
     };
     if let Some(s) = &old.sequence
-        && let Some(s) = env.shared.objects.sequence(w, true, s)?
+        && let Some(s) = env.shared.objects.sequence_in(w, true, &t.schema, s)?
     {
         // numeracja INT → BIGINT (i odwrotnie) przejmuje zakres nowego typu
         let limit = |t| match t {
@@ -946,9 +1475,9 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
     })
 }
 
-fn drop_owned_sequence(w: &mut WriteView, env: Env, c: &mut Column) -> Result<()> {
+fn drop_owned_sequence(w: &mut WriteView, env: Env, schema: &str, c: &mut Column) -> Result<()> {
     if let Some(name) = c.sequence.take()
-        && let Some(s) = env.shared.objects.sequence(w, true, &name)?
+        && let Some(s) = env.shared.objects.sequence_in(w, true, schema, &name)?
     {
         catalog::drop_sequence(w, &s)?;
     }
@@ -973,14 +1502,23 @@ fn rename_in_checks(w: &mut WriteView, t: &mut Table, old: &str, new: &str, tabl
             }
         }
     }
-    t.bind_indexes(Some(&CatalogCollations::new(w)))
+    t.bind_indexes(Some(&CatalogCollations::with_schema(w, &t.schema)))
 }
 
-/// Poprawia klucze obce wskazujące na tabelę `name` we wszystkich tabelach oprócz `skip`.
-fn update_referrers(w: &mut WriteView, name: &str, skip: &str, change: impl Fn(&mut ForeignKey)) -> Result<()> {
+/// Poprawia klucze obce wskazujące na tabelę `(schema, name)` we wszystkich tabelach oprócz `(skip_schema, skip)`.
+fn update_referrers(
+    w: &mut WriteView,
+    schema: &str,
+    name: &str,
+    skip_schema: &str,
+    skip: &str,
+    change: impl Fn(&mut ForeignKey),
+) -> Result<()> {
     for mut other in catalog::load_all(w)? {
-        if other.name != skip && other.foreign.iter().any(|f| f.table == name) {
-            other.foreign.iter_mut().filter(|f| f.table == name).for_each(&change);
+        if !(other.schema == skip_schema && other.name == skip)
+            && other.foreign.iter().any(|f| f.schema == schema && f.table == name)
+        {
+            other.foreign.iter_mut().filter(|f| f.schema == schema && f.table == name).for_each(&change);
             catalog::save_table(w, &other)?;
         }
     }
@@ -992,18 +1530,18 @@ fn update_referrers(w: &mut WriteView, name: &str, skip: &str, change: impl Fn(&
 fn release_referrers(w: &mut WriteView, env: Env, t: &mut Table, cascade: bool, what: &str) -> Result<()> {
     let base = t.clone();
     let broken = |f: &ForeignKey| {
-        f.table == base.name && base.positions(&f.target).map_or(true, |cols| base.unique_key(&cols).is_none())
+        f.schema == base.schema && f.table == base.name && base.positions(&f.target).map_or(true, |cols| base.unique_key(&cols).is_none())
     };
-    let others: Vec<Table> = catalog::load_all(w)?.into_iter().filter(|o| o.name != base.name).collect();
+    let others: Vec<Table> = catalog::load_all(w)?.into_iter().filter(|o| !o.same_as(&base.schema, &base.name)).collect();
     if !cascade && let Some(o) = others.iter().chain([&base]).find(|o| o.foreign.iter().any(broken)) {
         let mut e = sql_err("2BP01", format!("cannot drop {what} because other objects depend on it"));
-        set_detail(&mut e, format!("a foreign key on table {} depends on it", o.name));
+        set_detail(&mut e, format!("a foreign key on table {} depends on it", catalog::display_object(&o.schema, &o.name)));
         return Err(e.with_hint(CASCADE_HINT));
     }
     t.foreign.retain(|f| !broken(f));
     for mut o in others.into_iter().filter(|o| o.foreign.iter().any(broken)) {
-        env.check_unused(w, &o.name, "ALTER TABLE")?;
-        rowlock::table(&o.name)?;
+        env.check_unused(w, &o.schema, &o.name, "ALTER TABLE")?;
+        rowlock::table(o.id, &o.name)?;
         o.foreign.retain(|f| !broken(f));
         catalog::save_table(w, &o)?;
     }
@@ -1020,39 +1558,71 @@ fn duplicated(t: &Table, index: &str, columns: &[usize], row: &[Value]) -> Error
 
 /// Buduje indeks z istniejących wierszy i dopisuje go do opisu tabeli (bez zapisu opisu).
 fn build_index(w: &mut WriteView, env: Env, t: &mut Table, mut ix: Index) -> Result<()> {
-    catalog::register_index(w, &ix.name, &t.name)?;
+    catalog::register_index(w, &t.schema, &ix.name, &t.name)?;
     fill_index(w, env, t, &mut ix)?;
     t.indexes.push(ix);
     Ok(())
 }
 
+/// Znajduje właściciela indeksu `(schema, table)` według `ObjectName` i `search_path`.
+fn resolve_index_owner(w: &mut WriteView, env: Env, name: &ObjectName) -> Result<Option<(String, String)>> {
+    match name.schema_str() {
+        Some("pg_catalog") | Some("information_schema") => Ok(None),
+        Some(s) => {
+            if !env.shared.objects.schema_exists(&mut *w, env.private, s)? {
+                return Err(sql_err_at("3F000", format!("schema \"{s}\" does not exist"), name.pos()));
+            }
+            Ok(catalog::index_owner(&mut *w, s, &name.name.text)?.map(|t| (s.to_string(), t)))
+        }
+        None => {
+            for s in env.search_path() {
+                if s == "$user" || s == "pg_catalog" || s == "information_schema" {
+                    continue;
+                }
+                if let Some(t) = catalog::index_owner(&mut *w, s, &name.name.text)? {
+                    return Ok(Some((s.clone(), t)));
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
 /// `REINDEX`: buduje indeksy od nowa z wierszy tabeli, więc stare dostają przy tym krótki zapis (format 22). Klucz główny
 /// to sama tabela – nie ma osobnego drzewa do przebudowania.
 pub fn reindex(w: &mut WriteView, env: Env, what: &Reindex) -> Result<()> {
-    let missing = |n: &Name| sql_err_at("42P01", format!("relation \"{}\" does not exist", n.text), n.pos);
+    let missing = |n: &ObjectName| sql_err_at("42P01", format!("relation \"{}\" does not exist", n.name.text), n.pos());
     let tables = match what {
         Reindex::Index(n) => {
-            let Some(owner) = catalog::index_owner(&mut *w, &n.text)? else {
-                let other = catalog::load(&mut *w, &n.text)?.is_some() || catalog::load_view(&mut *w, &n.text)?.is_some();
-                return Err(if other { view::not_a(n, "index") } else { missing(n) });
+            let Some((s, owner)) = resolve_index_owner(w, env, n)? else {
+                let other = env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), n)?.is_some()
+                    || env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), n)?.is_some();
+                return Err(if other { view::not_a(&n.name, "index") } else { missing(n) });
             };
-            vec![catalog::load(&mut *w, &owner)?.ok_or_else(|| Error::Corruption(format!("index without table \"{owner}\"")))?]
+            vec![catalog::load(&mut *w, &s, &owner)?.ok_or_else(|| Error::Corruption(format!("index without table \"{s}.{owner}\"")))?]
         }
-        Reindex::Table(n) => match catalog::load(&mut *w, &n.text)? {
-            Some(t) => vec![t],
+        Reindex::Table(n) => match env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), n)? {
+            Some(t) => vec![(*t).clone()],
             None => {
-                let other = catalog::load_view(&mut *w, &n.text)?.is_some() || catalog::index_owner(&mut *w, &n.text)?.is_some();
-                return Err(if other { view::not_a(n, "table or materialized view") } else { missing(n) });
+                let other = env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), n)?.is_some()
+                    || resolve_index_owner(w, env, n)?.is_some();
+                return Err(if other { view::not_a(&n.name, "table or materialized view") } else { missing(n) });
             }
         },
+        Reindex::Schema(s) => {
+            if !catalog::schema_exists(&mut *w, &s.text)? {
+                return Err(sql_err_at("3F000", format!("schema \"{}\" does not exist", s.text), s.pos));
+            }
+            catalog::load_tables_in(&mut *w, &s.text)?
+        }
         Reindex::Everything { system: true } => Vec::new(),
         Reindex::Everything { system: false } => catalog::load_all(w)?,
     };
     for mut t in tables {
-        env.check_idle(w, &t.name, "REINDEX")?;
+        env.check_idle(w, &t.schema, &t.name, "REINDEX")?;
         let mut changed = false;
         for i in 0..t.indexes.len() {
-            if matches!(what, Reindex::Index(n) if n.text != t.indexes[i].name) {
+            if matches!(what, Reindex::Index(n) if n.name.text != t.indexes[i].name) {
                 continue;
             }
             rebuild_index(w, env, &mut t, i)?;
@@ -1119,9 +1689,9 @@ fn check_duplicates(w: &mut WriteView, t: &Table, ix: &Index) -> Result<()> {
     })
 }
 
-pub(super) fn destroy_index(w: &mut WriteView, ix: &Index) -> Result<()> {
+pub(super) fn destroy_index(w: &mut WriteView, schema: &str, ix: &Index) -> Result<()> {
     catalog::destroy_index_storage(&mut *w, ix)?;
-    catalog::unregister_index(w, &ix.name)
+    catalog::unregister_index(w, schema, &ix.name)
 }
 
 /// Treść `CREATE INDEX` poza nazwą i tabelą.
@@ -1134,7 +1704,7 @@ pub struct IndexDef<'a> {
     /// Kolumny INCLUDE (tylko B+drzewo).
     pub include: &'a [Name],
     pub opclasses: &'a [Option<Name>],
-    pub collations: &'a [Option<Name>],
+    pub collations: &'a [Option<ObjectName>],
     pub with: &'a [(Name, Option<String>)],
     pub predicate: Option<&'a (Expr, String)>,
 }
@@ -1185,57 +1755,59 @@ fn index_ops(gin: bool, ty: DataType, opclass: Option<&Name>, pos: usize) -> Res
     }
 }
 
-fn resolve_index_collation(w: &mut WriteView, non_btree: bool, ty: DataType, coll: Option<&Name>) -> Result<Option<String>> {
+fn resolve_index_collation(w: &mut WriteView, search: &[String], non_btree: bool, ty: DataType, coll: Option<&ObjectName>) -> Result<Option<(String, String)>> {
     let Some(n) = coll else {
         return Ok(None);
     };
     if non_btree {
-        return Err(sql_err_at("0A000", "collations are not supported by non-btree index methods", n.pos));
+        return Err(sql_err_at("0A000", "collations are not supported by non-btree index methods", n.pos()));
     }
     if !ty.is_collatable() {
-        return Err(sql_err_at("42804", format!("collations are not supported by type {}", ty.base_name()), n.pos));
+        return Err(sql_err_at("42804", format!("collations are not supported by type {}", ty.base_name()), n.pos()));
     }
-    let resolved = catalog::resolve_collation(w, &n.text)?
-        .ok_or_else(|| collation::unknown(n))?;
-    Ok(Some(resolved.name))
+    let resolved = catalog::resolve_collation_in(w, search, n.schema_str(), &n.name.text)?
+        .ok_or_else(|| collation::unknown(&n.name))?;
+    Ok(Some((resolved.schema, resolved.name)))
 }
 
-pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exists: bool, table: &Name, def: IndexDef) -> Result<()> {
+pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exists: bool, table: &ObjectName, def: IndexDef) -> Result<()> {
     let IndexDef { unique, method, parts, options, include, opclasses, collations, with, predicate } = def;
     let (gin, is_hnsw) = (method == AccessMethod::Gin, method == AccessMethod::Hnsw);
-    let Some(mut t) = catalog::load(&mut *w, &table.text)? else {
-        if catalog::load_view(&mut *w, &table.text)?.is_some() {
-            let mut e = sql_err_at("42809", format!("cannot create index on relation \"{}\"", table.text), table.pos);
+    let Some(t_arc) = env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), table)? else {
+        if env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), table)?.is_some() {
+            let mut e = sql_err_at("42809", format!("cannot create index on relation \"{}\"", table.name.text), table.pos());
             set_detail(&mut e, "This operation is not supported for views.".into());
             return Err(e);
         }
-        return Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", table.text), table.pos));
+        return Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", table.name.text), table.pos()));
     };
+    let mut t = (*t_arc).clone();
     if let Some(n) = name
-        && !free_name(w, n, if_not_exists)?
+        && !free_name(w, &t.schema, n, if_not_exists)?
     {
         return Ok(());
     }
-    env.check_idle(w, &t.name, "CREATE INDEX")?;
+    env.check_idle(w, &t.schema, &t.name, "CREATE INDEX")?;
+    let table_pos = table.pos();
     if gin && unique {
-        return Err(sql_err_at("0A000", "access method \"gin\" does not support unique indexes", table.pos));
+        return Err(sql_err_at("0A000", "access method \"gin\" does not support unique indexes", table_pos));
     }
     if gin && parts.len() > 1 {
-        return Err(sql_err_at("0A000", "multicolumn GIN indexes are not supported yet", table.pos));
+        return Err(sql_err_at("0A000", "multicolumn GIN indexes are not supported yet", table_pos));
     }
     if is_hnsw && unique {
-        return Err(sql_err_at("0A000", "access method \"hnsw\" does not support unique indexes", table.pos));
+        return Err(sql_err_at("0A000", "access method \"hnsw\" does not support unique indexes", table_pos));
     }
     if is_hnsw && parts.len() > 1 {
-        return Err(sql_err_at("0A000", "access method \"hnsw\" does not support multicolumn indexes", table.pos));
+        return Err(sql_err_at("0A000", "access method \"hnsw\" does not support multicolumn indexes", table_pos));
     }
     if (gin || is_hnsw) && options.iter().any(|&(desc, nulls_first)| desc || nulls_first) {
         let m = if gin { "gin" } else { "hnsw" };
         let msg = format!("access method \"{m}\" does not support ASC/DESC or NULLS FIRST/LAST options");
-        return Err(sql_err_at("0A000", msg, table.pos));
+        return Err(sql_err_at("0A000", msg, table_pos));
     }
     if (gin || is_hnsw) && !include.is_empty() {
-        return Err(sql_err_at("0A000", "INCLUDE is supported only for btree indexes", table.pos));
+        return Err(sql_err_at("0A000", "INCLUDE is supported only for btree indexes", table_pos));
     }
     let mut include_cols = Vec::new();
     for n in include {
@@ -1261,7 +1833,7 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
                     true => vector_ops = Some(hnsw_ops(t.columns[c].ty, opclass.as_ref(), n.pos)?),
                     false => ops = index_ops(gin, t.columns[c].ty, opclass.as_ref(), n.pos)?,
                 }
-                let coll = resolve_index_collation(w, gin || is_hnsw, t.columns[c].ty, coll_name.as_ref())?;
+                let coll = resolve_index_collation(w, env.search_path(), gin || is_hnsw, t.columns[c].ty, coll_name.as_ref())?;
                 // powtórzona kolumna w indeksie nic nie wnosi
                 if !list.iter().any(|p| matches!(p, Part::Column(x) if *x == c)) {
                     list.push(Part::Column(c));
@@ -1272,14 +1844,14 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
             }
             IndexPart::Expr { expr, text, pos } => {
                 let (_, ty, deriv, _) = {
-                    let lookup = CatalogCollations::new(w);
+                    let lookup = CatalogCollations::with_search_path(w, env.search_path());
                     catalog::bind_index_expr(&t, expr, false, false, Some(&lookup)).map_err(|e| e.or_at(*pos))?
                 };
                 match is_hnsw {
                     true => vector_ops = Some(hnsw_ops(ty, opclass.as_ref(), *pos)?),
                     false => ops = index_ops(gin, ty, opclass.as_ref(), *pos)?,
                 }
-                let coll = resolve_index_collation(w, gin || is_hnsw, ty, coll_name.as_ref())?;
+                let coll = resolve_index_collation(w, env.search_path(), gin || is_hnsw, ty, coll_name.as_ref())?;
                 if coll.is_none() && ty.is_collatable() {
                     deriv.resolve("index expression")?;
                 }
@@ -1295,7 +1867,7 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
     }
     let predicate = match predicate {
         Some((e, text)) => {
-            let lookup = CatalogCollations::new(w);
+            let lookup = CatalogCollations::with_search_path(w, env.search_path());
             catalog::bind_index_expr(&t, e, true, false, Some(&lookup))?;
             Some(IndexExpr::new(text.clone(), e.clone()))
         }
@@ -1303,7 +1875,7 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
     };
     let name = match name {
         Some(n) => n.text.clone(),
-        None => pick_name(w, &t.name, &format!("{}_{}", t.name, names.join("_")), "idx")?,
+        None => pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, names.join("_")), "idx")?,
     };
     let mut ix = Index::new(name, unique, false, list, predicate).with_options(opts).with_collations(colls);
     ix.include = include_cols;
@@ -1315,78 +1887,101 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
     }
     let mut with = t.clone();
     with.indexes.push(ix.clone());
-    with.bind_indexes(Some(&CatalogCollations::new(w)))?;
+    with.bind_indexes(Some(&CatalogCollations::with_search_path(w, env.search_path())))?;
     ix = with.indexes.pop().expect("just pushed");
     build_index(w, env, &mut t, ix)?;
     catalog::save_table(w, &t)
 }
 
-pub fn drop_index(w: &mut WriteView, env: Env, n: &Name, if_exists: bool) -> Result<()> {
-    let Some(owner) = catalog::index_owner(&mut *w, &n.text)? else {
+pub fn drop_index(w: &mut WriteView, env: Env, n: &ObjectName, if_exists: bool) -> Result<()> {
+    let found = match resolve_index_owner(w, env, n) {
+        Ok(f) => f,
+        Err(Error::Sql(e)) if e.code == "3F000" && if_exists => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let Some((s, owner)) = found else {
         return match if_exists {
             true => Ok(()),
-            false => Err(sql_err_at("42704", format!("index \"{}\" does not exist", n.text), n.pos)),
+            false => Err(sql_err_at("42704", format!("index \"{}\" does not exist", n.name.text), n.pos())),
         };
     };
-    let mut t = catalog::load(&mut *w, &owner)?.ok_or_else(|| Error::Corruption(format!("index without table \"{owner}\"")))?;
-    let Some(i) = t.indexes.iter().position(|ix| ix.name == n.text && !ix.constraint) else {
-        let msg = format!("cannot drop index {0} because constraint {0} on table {owner} requires it", n.text);
-        let hint = format!("You can drop constraint {} on table {owner} instead.", n.text);
-        return Err(sql_err_at("2BP01", msg, n.pos).with_hint(hint));
+    let mut t = catalog::load(&mut *w, &s, &owner)?.ok_or_else(|| Error::Corruption(format!("index without table \"{s}.{owner}\"")))?;
+    let Some(i) = t.indexes.iter().position(|ix| ix.name == n.name.text && !ix.constraint) else {
+        let msg = format!("cannot drop index {0} because constraint {0} on table {owner} requires it", n.name.text);
+        let hint = format!("You can drop constraint {} on table {owner} instead.", n.name.text);
+        return Err(sql_err_at("2BP01", msg, n.pos()).with_hint(hint));
     };
-    env.check_idle(w, &owner, "DROP INDEX")?;
+    env.check_idle(w, &s, &owner, "DROP INDEX")?;
     let ix = t.indexes.remove(i);
-    release_referrers(w, env, &mut t, false, &format!("index {}", n.text))?;
-    destroy_index(w, &ix)?;
+    release_referrers(w, env, &mut t, false, &format!("index {}", n.name.text))?;
+    destroy_index(w, &s, &ix)?;
     catalog::save_table(w, &t)
 }
 
 /// `ALTER INDEX ... RENAME TO`. Nazwa indeksu klucza głównego i UNIQUE to nazwa ograniczenia, więc zmienia się razem z nią.
-pub fn rename_index(w: &mut WriteView, env: Env, n: &Name, if_exists: bool, new: &Name) -> Result<()> {
-    let Some(owner) = catalog::index_owner(&mut *w, &n.text)? else {
-        if catalog::load(&mut *w, &n.text)?.is_some() || catalog::load_view(&mut *w, &n.text)?.is_some() {
-            return Err(view::not_a(n, "index"));
+pub fn rename_index(w: &mut WriteView, env: Env, n: &ObjectName, if_exists: bool, new: &Name) -> Result<()> {
+    let found = match resolve_index_owner(w, env, n) {
+        Ok(f) => f,
+        Err(Error::Sql(e)) if e.code == "3F000" && if_exists => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let Some((s, owner)) = found else {
+        if env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), n).ok().flatten().is_some()
+            || env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), n).ok().flatten().is_some()
+        {
+            return Err(view::not_a(&n.name, "index"));
         }
         return match if_exists {
             true => Ok(()),
-            false => Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", n.text), n.pos)),
+            false => Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", n.name.text), n.pos())),
         };
     };
-    let mut t = catalog::load(&mut *w, &owner)?.ok_or_else(|| Error::Corruption(format!("index without table \"{owner}\"")))?;
-    let Some(ix) = t.indexes.iter_mut().find(|ix| ix.name == n.text && !ix.constraint) else {
-        return alter(w, env, &mut t, &Alter::RenameConstraint(n.clone(), new.clone()));
+    let mut t = catalog::load(&mut *w, &s, &owner)?.ok_or_else(|| Error::Corruption(format!("index without table \"{s}.{owner}\"")))?;
+    let Some(ix) = t.indexes.iter_mut().find(|ix| ix.name == n.name.text && !ix.constraint) else {
+        return alter(w, env, &mut t, &Alter::RenameConstraint(n.name.clone(), new.clone()));
     };
-    free_name(w, new, false)?;
-    catalog::unregister_index(w, &n.text)?;
-    catalog::register_index(w, &new.text, &t.name)?;
+    free_name(w, &s, new, false)?;
+    catalog::unregister_index(w, &s, &n.name.text)?;
+    catalog::register_index(w, &s, &new.text, &t.name)?;
     ix.name = new.text.clone();
     catalog::save_table(w, &t)
 }
 
 /// `cascade` usuwa też wartości domyślne, które biorą numery z sekwencji (także SERIAL). Kolumna IDENTITY nie może
 /// istnieć bez swojej sekwencji, więc blokuje usunięcie zawsze, jak w PostgreSQL.
-pub fn drop_sequence(w: &mut WriteView, env: Env, n: &Name, if_exists: bool, cascade: bool) -> Result<()> {
-    let Some(seq) = env.shared.objects.sequence(w, true, &n.text)? else {
+pub fn drop_sequence(w: &mut WriteView, env: Env, n: &ObjectName, if_exists: bool, cascade: bool) -> Result<()> {
+    let found = match env.shared.objects.resolve_sequence(w, true, env.search_path(), n.schema_str(), &n.name.text) {
+        Ok(s) => s,
+        Err(Error::Sql(e)) if e.code == "3F000" && if_exists => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let Some(seq) = found else {
         return no_sequence(n, if_exists);
     };
-    let quoted = [format!("'{}'", n.text), format!("'\"{}\"'", n.text), format!("'public.{}'", n.text)];
+    let seq_name = &seq.name;
+    let quoted = [
+        format!("'{seq_name}'"),
+        format!("'\"{seq_name}\"'"),
+        format!("'{}.{seq_name}'", seq.schema),
+        format!("'\"{}\".\"{seq_name}\"'", seq.schema),
+    ];
     let uses = |c: &Column| c.default.as_ref().is_some_and(|(_, text)| quoted.iter().any(|q| text.to_lowercase().contains(&q.to_lowercase())));
     for mut t in catalog::load_all(w)? {
         let mut changed = false;
         let table = t.name.clone();
         for c in t.columns.iter_mut() {
-            let owner = c.sequence.as_ref() == Some(&seq.name);
+            let owner = t.schema == seq.schema && c.sequence.as_ref() == Some(&seq.name);
             if owner && c.identity.is_some() {
-                let msg = format!("cannot drop sequence {} because column {} of table {table} requires it", n.text, c.name);
+                let msg = format!("cannot drop sequence {} because column {} of table {table} requires it", seq.name, c.name);
                 let hint = format!("You can drop column {} of table {table} instead.", c.name);
-                return Err(sql_err_at("2BP01", msg, n.pos).with_hint(hint));
+                return Err(sql_err_at("2BP01", msg, n.pos()).with_hint(hint));
             }
             if !owner && !uses(c) {
                 continue;
             }
             if !cascade {
-                let msg = format!("cannot drop sequence {} because other objects depend on it", n.text);
-                return Err(sql_err_at("2BP01", msg, n.pos).with_hint(CASCADE_HINT));
+                let msg = format!("cannot drop sequence {} because other objects depend on it", seq.name);
+                return Err(sql_err_at("2BP01", msg, n.pos()).with_hint(CASCADE_HINT));
             }
             c.default = None;
             if owner {
@@ -1401,16 +1996,21 @@ pub fn drop_sequence(w: &mut WriteView, env: Env, n: &Name, if_exists: bool, cas
     catalog::drop_sequence(w, &seq)
 }
 
-fn no_sequence(n: &Name, if_exists: bool) -> Result<()> {
+fn no_sequence(n: &ObjectName, if_exists: bool) -> Result<()> {
     match if_exists {
         true => Ok(()),
-        false => Err(sql_err_at("42P01", format!("sequence \"{}\" does not exist", n.text), n.pos)),
+        false => Err(sql_err_at("42P01", format!("sequence \"{}\" does not exist", n.name.text), n.pos())),
     }
 }
 
 /// `restart`: `Some(None)` = od wartości START.
-pub fn alter_sequence(w: &mut WriteView, env: Env, n: &Name, if_exists: bool, increment: Option<i64>, restart: Option<Option<i64>>) -> Result<()> {
-    let Some(seq) = env.shared.objects.sequence(w, true, &n.text)? else {
+pub fn alter_sequence(w: &mut WriteView, env: Env, n: &ObjectName, if_exists: bool, increment: Option<i64>, restart: Option<Option<i64>>) -> Result<()> {
+    let found = match env.shared.objects.resolve_sequence(w, true, env.search_path(), n.schema_str(), &n.name.text) {
+        Ok(s) => s,
+        Err(Error::Sql(e)) if e.code == "3F000" && if_exists => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let Some(seq) = found else {
         return no_sequence(n, if_exists);
     };
     let options = SequenceOptions { increment: increment.unwrap_or(seq.options.increment), ..seq.options };
@@ -1428,18 +2028,19 @@ pub fn vacuum(w: &mut WriteView, env: Env, what: &Vacuum) -> Result<()> {
     } else {
         let mut seen = HashSet::new();
         for n in &what.tables {
-            if !seen.insert(n.text.as_str()) {
-                continue;
-            }
-            match catalog::load(&mut *w, &n.text)? {
-                Some(t) => tables.push(t),
+            match env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), n)? {
+                Some(t) => {
+                    if seen.insert((t.schema.clone(), t.name.clone())) {
+                        tables.push((*t).clone());
+                    }
+                }
                 None => {
-                    let other = catalog::load_view(&mut *w, &n.text)?.is_some()
-                        || catalog::index_owner(&mut *w, &n.text)?.is_some();
+                    let other = env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), n)?.is_some()
+                        || resolve_index_owner(w, env, n)?.is_some();
                     return Err(if other {
-                        view::not_a(n, "table or materialized view")
+                        view::not_a(&n.name, "table or materialized view")
                     } else {
-                        sql_err_at("42P01", format!("relation \"{}\" does not exist", n.text), n.pos)
+                        sql_err_at("42P01", format!("relation \"{}\" does not exist", n.name.text), n.pos())
                     });
                 }
             }
@@ -1624,27 +2225,31 @@ fn move_root_page(w: &mut WriteView, links: &mut HashMap<PageId, (PageId, PageId
 
 // ---------------------------------------------------------------- sortowania (CREATE / DROP COLLATION)
 
-pub fn create_collation(w: &mut WriteView, name: &Name, if_not_exists: bool, from: Option<&Name>, options: &[(Name, String)]) -> Result<()> {
-    if collation::is_builtin(&name.text) || catalog::load_collation(&mut *w, &name.text)?.is_some() {
+pub fn create_collation(w: &mut WriteView, env: Env, name: &ObjectName, if_not_exists: bool, from: Option<&ObjectName>, options: &[(Name, String)]) -> Result<()> {
+    let schema = target_schema(w, env, name)?;
+    let coll_name = &name.name.text;
+    if (name.schema.is_none() && collation::is_builtin(coll_name)) || catalog::load_collation(&mut *w, &schema, coll_name)?.is_some() {
         if if_not_exists {
             return Ok(());
         }
-        return Err(sql_err_at("42710", format!("collation \"{}\" already exists", name.text), name.pos));
+        return Err(sql_err_at("42710", format!("collation \"{coll_name}\" already exists"), name.pos()));
     }
     let def = if let Some(src) = from {
-        if let Some(existing) = catalog::load_collation(&mut *w, &src.text)? {
-            CollationDef { name: name.text.clone(), ..existing }
-        } else if src.text == "unicode" {
-            CollationDef { name: name.text.clone(), provider: Provider::Icu, locale: "und".into(), deterministic: true }
-        } else if collation::is_builtin_bytewise(&src.text) {
-            let locale = if src.text == "default" { "C.UTF-8".into() } else { src.text.clone() };
-            CollationDef { name: name.text.clone(), provider: Provider::Builtin, locale, deterministic: true }
-        } else if collation::is_builtin(&src.text)
-            && let Some(tag) = src.text.strip_suffix("-x-icu")
+        let resolved = catalog::resolve_collation_in(&mut *w, env.search_path(), src.schema_str(), &src.name.text)?
+            .ok_or_else(|| collation::unknown(&src.name))?;
+        if resolved.schema != "pg_catalog"
+            && let Some(existing) = catalog::load_collation(&mut *w, &resolved.schema, &resolved.name)?
         {
-            CollationDef { name: name.text.clone(), provider: Provider::Icu, locale: tag.into(), deterministic: true }
+            CollationDef { schema: schema.clone(), name: coll_name.clone(), ..existing }
+        } else if resolved.name == "unicode" {
+            CollationDef { schema: schema.clone(), name: coll_name.clone(), provider: Provider::Icu, locale: "und".into(), deterministic: true }
+        } else if collation::is_builtin_bytewise(&resolved.name) {
+            let locale = if resolved.name == "default" { "C.UTF-8".into() } else { resolved.name.clone() };
+            CollationDef { schema: schema.clone(), name: coll_name.clone(), provider: Provider::Builtin, locale, deterministic: true }
+        } else if let Some(tag) = resolved.name.strip_suffix("-x-icu") {
+            CollationDef { schema: schema.clone(), name: coll_name.clone(), provider: Provider::Icu, locale: tag.into(), deterministic: true }
         } else {
-            return Err(collation::unknown(src));
+            return Err(collation::unknown(&src.name));
         }
     } else {
         let mut provider: Option<Provider> = None;
@@ -1709,18 +2314,18 @@ pub fn create_collation(w: &mut WriteView, name: &Name, if_not_exists: bool, fro
             }
         }
         if rules.as_deref().is_some_and(|r| !r.is_empty()) {
-            return Err(sql_err_at("0A000", "ICU collation customization rules are not supported yet", name.pos));
+            return Err(sql_err_at("0A000", "ICU collation customization rules are not supported yet", name.pos()));
         }
         if locale.is_some() && (lc_collate.is_some() || lc_ctype.is_some()) {
-            return Err(dup(name.pos));
+            return Err(dup(name.pos()));
         }
         let loc = match (locale, lc_collate, lc_ctype) {
             (Some(l), None, None) => l,
             (None, Some(a), Some(b)) if a == b => a,
             (None, Some(_), Some(_)) => {
-                return Err(sql_err_at("0A000", "lc_collate and lc_ctype must be equal", name.pos));
+                return Err(sql_err_at("0A000", "lc_collate and lc_ctype must be equal", name.pos()));
             }
-            _ => return Err(sql_err_at("42P17", "parameter \"locale\" must be specified", name.pos)),
+            _ => return Err(sql_err_at("42P17", "parameter \"locale\" must be specified", name.pos())),
         };
         let deterministic = deterministic.unwrap_or(true);
         let is_builtin_loc = matches!(
@@ -1730,83 +2335,93 @@ pub fn create_collation(w: &mut WriteView, name: &Name, if_not_exists: bool, fro
         let provider = provider.unwrap_or(if deterministic && is_builtin_loc { Provider::Builtin } else { Provider::Icu });
         if provider == Provider::Builtin {
             if !deterministic {
-                return Err(sql_err_at("0A000", "nondeterministic collations not supported with this provider", name.pos));
+                return Err(sql_err_at("0A000", "nondeterministic collations not supported with this provider", name.pos()));
             }
             if !is_builtin_loc {
-                return Err(sql_err_at("22023", format!("invalid locale name \"{loc}\" for builtin collation"), name.pos));
+                return Err(sql_err_at("22023", format!("invalid locale name \"{loc}\" for builtin collation"), name.pos()));
             }
         }
-        CollationDef { name: name.text.clone(), provider, locale: loc, deterministic }
+        CollationDef { schema, name: coll_name.clone(), provider, locale: loc, deterministic }
     };
     def.compile()?;
     catalog::save_collation(w, &def)
 }
 
-pub fn drop_collation(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool, cascade: bool) -> Result<()> {
+pub fn drop_collation(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists: bool, cascade: bool) -> Result<()> {
     for n in names {
-        if collation::is_builtin(&n.text) {
-            return Err(sql_err_at(
-                "2BP01",
-                format!("cannot drop collation \"{}\" because it is required by the database system", n.text),
-                n.pos,
-            ));
-        }
-        if catalog::load_collation(&mut *w, &n.text)?.is_none() {
+        let resolved = match catalog::resolve_collation_in(&mut *w, env.search_path(), n.schema_str(), &n.name.text) {
+            Ok(r) => r,
+            Err(Error::Sql(e)) if e.code == "3F000" && if_exists => continue,
+            Err(e) => return Err(e),
+        };
+        let Some(coll) = resolved else {
             if if_exists {
                 continue;
             }
-            return Err(collation::unknown(n));
+            return Err(collation::unknown(&n.name));
+        };
+        if coll.schema == "pg_catalog" {
+            return Err(sql_err_at(
+                "2BP01",
+                format!("cannot drop collation \"{}\" because it is required by the database system", n.name.text),
+                n.pos(),
+            ));
         }
-        let target = n.text.as_str();
+        let target_schema = coll.schema.as_str();
+        let target = coll.name.as_str();
+        let matches_col = |c: &Column| c.collation_name.as_deref() == Some(target) && c.collation_schema.as_deref().unwrap_or("public") == target_schema;
+        let matches_ix = |c: &Option<(String, String)>| c.as_ref().is_some_and(|(s, nm)| s == target_schema && nm == target);
         let dep_views: Vec<_> = catalog::load_all_views(&mut *w)?
             .into_iter()
-            .filter(|v| select_uses_collation(&v.query, target))
+            .filter(|v| select_uses_collation(&v.query, target_schema, target))
             .collect();
         let tables = catalog::load_all(w)?;
-        let uses = |t: &Table| t.columns.iter().any(|c| c.collation_name.as_deref() == Some(target));
+        let uses = |t: &Table| t.columns.iter().any(matches_col);
         let table_depends = tables.iter().any(|t| {
-            t.columns.iter().any(|c| c.collation_name.as_deref() == Some(target) || c.default.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target)))
-                || t.checks.iter().any(|c| expr_uses_collation(&c.expr, target))
-                || t.triggers.iter().any(|tr| tr.when.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target)))
-                || t.indexes.iter().any(|ix| ix.collations.iter().any(|c| c.as_deref() == Some(target)) || ix.exprs().any(|e| expr_uses_collation(&e.expr, target)))
+            t.columns.iter().any(|c| matches_col(c) || c.default.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target_schema, target)))
+                || t.checks.iter().any(|c| expr_uses_collation(&c.expr, target_schema, target))
+                || t.triggers.iter().any(|tr| tr.when.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target_schema, target)))
+                || t.indexes.iter().any(|ix| ix.collations.iter().any(matches_ix) || ix.exprs().any(|e| expr_uses_collation(&e.expr, target_schema, target)))
         });
-        let when_uses = |tr: &catalog::Trigger| tr.when.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target));
+        let when_uses = |tr: &catalog::Trigger| tr.when.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target_schema, target));
         let view_triggers = catalog::load_all_views(&mut *w)?.iter().any(|v| v.triggers.iter().any(when_uses));
         if (!dep_views.is_empty() || table_depends || view_triggers) && !cascade {
-            let msg = format!("cannot drop collation \"{}\" because other objects depend on it", n.text);
-            return Err(sql_err_at("2BP01", msg, n.pos).with_hint(CASCADE_HINT));
+            let msg = format!("cannot drop collation \"{}\" because other objects depend on it", n.name.text);
+            return Err(sql_err_at("2BP01", msg, n.pos()).with_hint(CASCADE_HINT));
         }
         for v in dep_views {
-            if catalog::load_view(&mut *w, &v.name)?.is_some() {
-                view::drop_views(w, env, &[Name { text: v.name, pos: n.pos }], true, true, v.materialized)?;
+            if catalog::load_view(&mut *w, &v.schema, &v.name)?.is_some() {
+                let obj = ObjectName::qualified(Name { text: v.schema, pos: n.pos() }, Name { text: v.name, pos: n.pos() });
+                view::drop_views(w, env, &[obj], true, true, v.materialized)?;
             }
         }
         // widok zmaterializowany nie może stracić samej kolumny, więc znika cały
         for m in tables.iter().filter(|t| t.materialized.is_some() && uses(t)) {
-            if catalog::load_view(&mut *w, &m.name)?.is_some() {
-                view::drop_views(w, env, &[Name { text: m.name.clone(), pos: n.pos }], true, true, true)?;
+            if catalog::load_view(&mut *w, &m.schema, &m.name)?.is_some() {
+                let obj = ObjectName::qualified(Name { text: m.schema.clone(), pos: n.pos() }, Name { text: m.name.clone(), pos: n.pos() });
+                view::drop_views(w, env, &[obj], true, true, true)?;
             }
         }
-        for name in tables.into_iter().map(|t| t.name) {
+        for (ts, tname) in tables.into_iter().map(|t| (t.schema, t.name)) {
             // kaskada poprzedniej tabeli mogła zmienić albo usunąć tę, więc opis trzeba wczytać od nowa
-            let Some(mut t) = catalog::load(&mut *w, &name)? else { continue };
-            let touches = t.columns.iter().any(|c| c.collation_name.as_deref() == Some(target) || c.default.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target)))
-                || t.indexes.iter().any(|ix| ix.collations.iter().any(|c| c.as_deref() == Some(target)) || ix.exprs().any(|e| expr_uses_collation(&e.expr, target)))
-                || t.checks.iter().any(|c| expr_uses_collation(&c.expr, target))
-                || t.triggers.iter().any(|tr| tr.when.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target)));
+            let Some(mut t) = catalog::load(&mut *w, &ts, &tname)? else { continue };
+            let touches = t.columns.iter().any(|c| matches_col(c) || c.default.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target_schema, target)))
+                || t.indexes.iter().any(|ix| ix.collations.iter().any(matches_ix) || ix.exprs().any(|e| expr_uses_collation(&e.expr, target_schema, target)))
+                || t.checks.iter().any(|c| expr_uses_collation(&c.expr, target_schema, target))
+                || t.triggers.iter().any(|tr| tr.when.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target_schema, target)));
             if !touches {
                 continue;
             }
-            env.check_unused(w, &t.name, "DROP COLLATION")?;
-            rowlock::table(&t.name)?;
+            env.check_unused(w, &t.schema, &t.name, "DROP COLLATION")?;
+            rowlock::table(t.id, &t.name)?;
             let mut changed = false;
             for c in (0..t.columns.len()).rev() {
-                if t.columns[c].collation_name.as_deref() == Some(target) {
+                if matches_col(&t.columns[c]) {
                     let col_name = t.columns[c].name.clone();
-                    view::before_drop(w, env, &t.name, Some(&col_name), true, &[])?;
+                    view::before_drop(w, env, &t.schema, &t.name, Some(&col_name), true, &[])?;
                     drop_column(w, env, &mut t, c, true)?;
                     changed = true;
-                } else if t.columns[c].default.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target)) {
+                } else if t.columns[c].default.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target_schema, target)) {
                     t.columns[c].default = None;
                     changed = true;
                 }
@@ -1816,23 +2431,23 @@ pub fn drop_collation(w: &mut WriteView, env: Env, names: &[Name], if_exists: bo
                 .iter()
                 .enumerate()
                 .filter(|(_, ix)| {
-                    ix.collations.iter().any(|c| c.as_deref() == Some(target))
-                        || ix.exprs().any(|e| expr_uses_collation(&e.expr, target))
+                    ix.collations.iter().any(matches_ix)
+                        || ix.exprs().any(|e| expr_uses_collation(&e.expr, target_schema, target))
                 })
                 .map(|(i, _)| i)
                 .collect();
             for i in drop_ix.into_iter().rev() {
                 let ix = t.indexes.remove(i);
-                destroy_index(w, &ix)?;
+                destroy_index(w, &t.schema, &ix)?;
                 changed = true;
             }
             let checks_before = t.checks.len();
-            t.checks.retain(|c| !expr_uses_collation(&c.expr, target));
+            t.checks.retain(|c| !expr_uses_collation(&c.expr, target_schema, target));
             if t.checks.len() != checks_before {
                 changed = true;
             }
             let triggers_before = t.triggers.len();
-            t.triggers.retain(|tr| !tr.when.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target)));
+            t.triggers.retain(|tr| !tr.when.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target_schema, target)));
             if t.triggers.len() != triggers_before {
                 changed = true;
             }
@@ -1843,23 +2458,26 @@ pub fn drop_collation(w: &mut WriteView, env: Env, names: &[Name], if_exists: bo
         for mut v in catalog::load_all_views(&mut *w)? {
             let before = v.triggers.len();
             if v.triggers.iter().any(when_uses) {
-                env.check_unused(w, &v.name, "DROP COLLATION")?;
+                env.check_unused(w, &v.schema, &v.name, "DROP COLLATION")?;
                 v.triggers.retain(|tr| !when_uses(tr));
                 if v.triggers.len() != before {
                     catalog::save_view(w, &v)?;
                 }
             }
         }
-        catalog::drop_collation(w, target)?;
+        catalog::drop_collation(w, target_schema, target)?;
     }
     Ok(())
 }
 
-fn expr_uses_collation(e: &Expr, name: &str) -> bool {
+fn expr_uses_collation(e: &Expr, schema: &str, name: &str) -> bool {
     match e {
-        Expr::Collate { expr, collation, .. } => collation.text == name || expr_uses_collation(expr, name),
+        Expr::Collate { expr, collation, .. } => {
+            (collation.name.text == name && collation.schema_str().is_none_or(|s| s == schema))
+                || expr_uses_collation(expr, schema, name)
+        }
         Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } => false,
-        Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().any(|x| expr_uses_collation(x, name)),
+        Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().any(|x| expr_uses_collation(x, schema, name)),
         Expr::Not(x)
         | Expr::Neg(x, _)
         | Expr::Plus(x, _)
@@ -1867,67 +2485,67 @@ fn expr_uses_collation(e: &Expr, name: &str) -> bool {
         | Expr::IsBool { expr: x, .. }
         | Expr::IsUnknown { expr: x, .. }
         | Expr::Named(_, x)
-        | Expr::Cast { expr: x, .. } => expr_uses_collation(x, name),
+        | Expr::Cast { expr: x, .. } => expr_uses_collation(x, schema, name),
         Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {
-            expr_uses_collation(left, name) || expr_uses_collation(right, name)
+            expr_uses_collation(left, schema, name) || expr_uses_collation(right, schema, name)
         }
         Expr::SimilarTo { expr, pattern, escape, .. } | Expr::Like { expr, pattern, escape, .. } => {
-            expr_uses_collation(expr, name)
-                || expr_uses_collation(pattern, name)
-                || escape.as_ref().is_some_and(|x| expr_uses_collation(x, name))
+            expr_uses_collation(expr, schema, name)
+                || expr_uses_collation(pattern, schema, name)
+                || escape.as_ref().is_some_and(|x| expr_uses_collation(x, schema, name))
         }
-        Expr::In { expr, list, .. } => expr_uses_collation(expr, name) || list.iter().any(|x| expr_uses_collation(x, name)),
+        Expr::In { expr, list, .. } => expr_uses_collation(expr, schema, name) || list.iter().any(|x| expr_uses_collation(x, schema, name)),
         Expr::Between { expr, low, high, .. } => {
-            expr_uses_collation(expr, name) || expr_uses_collation(low, name) || expr_uses_collation(high, name)
+            expr_uses_collation(expr, schema, name) || expr_uses_collation(low, schema, name) || expr_uses_collation(high, schema, name)
         }
         Expr::Subscript { expr, subs, .. } => {
-            expr_uses_collation(expr, name)
+            expr_uses_collation(expr, schema, name)
                 || subs.iter().any(|s| match s {
-                    Subscript::Index(x) => expr_uses_collation(x, name),
-                    Subscript::Slice(l, u) => l.iter().chain(u).any(|x| expr_uses_collation(x, name)),
+                    Subscript::Index(x) => expr_uses_collation(x, schema, name),
+                    Subscript::Slice(l, u) => l.iter().chain(u).any(|x| expr_uses_collation(x, schema, name)),
                 })
         }
         Expr::Case { operand, whens, otherwise, .. } => {
-            operand.iter().chain(otherwise).any(|x| expr_uses_collation(x, name))
-                || whens.iter().any(|(w, t)| expr_uses_collation(w, name) || expr_uses_collation(t, name))
+            operand.iter().chain(otherwise).any(|x| expr_uses_collation(x, schema, name))
+                || whens.iter().any(|(w, t)| expr_uses_collation(w, schema, name) || expr_uses_collation(t, schema, name))
         }
-        Expr::Scalar(s, _) | Expr::ArraySelect(s, _) | Expr::Exists(s) => select_uses_collation(s, name),
-        Expr::Quantified { expr, select, .. } => expr_uses_collation(expr, name) || select_uses_collation(select, name),
-        Expr::QuantifiedArray { expr, array, .. } => expr_uses_collation(expr, name) || expr_uses_collation(array, name),
+        Expr::Scalar(s, _) | Expr::ArraySelect(s, _) | Expr::Exists(s) => select_uses_collation(s, schema, name),
+        Expr::Quantified { expr, select, .. } => expr_uses_collation(expr, schema, name) || select_uses_collation(select, schema, name),
+        Expr::QuantifiedArray { expr, array, .. } => expr_uses_collation(expr, schema, name) || expr_uses_collation(array, schema, name),
         Expr::Window { call, over, .. } => {
-            expr_uses_collation(call, name)
-                || over.partition.iter().chain(over.order.iter().map(|o| &o.expr)).any(|x| expr_uses_collation(x, name))
+            expr_uses_collation(call, schema, name)
+                || over.partition.iter().chain(over.order.iter().map(|o| &o.expr)).any(|x| expr_uses_collation(x, schema, name))
         }
         Expr::Call { args, agg, .. } => {
-            args.iter().any(|x| expr_uses_collation(x, name))
+            args.iter().any(|x| expr_uses_collation(x, schema, name))
                 || agg.as_ref().is_some_and(|a| {
-                    a.order.iter().any(|o| expr_uses_collation(&o.expr, name))
-                        || a.filter.as_ref().is_some_and(|x| expr_uses_collation(x, name))
+                    a.order.iter().any(|o| expr_uses_collation(&o.expr, schema, name))
+                        || a.filter.as_ref().is_some_and(|x| expr_uses_collation(x, schema, name))
                 })
         }
     }
 }
 
-fn from_uses_collation(f: &From, name: &str) -> bool {
+fn from_uses_collation(f: &From, schema: &str, name: &str) -> bool {
     match f {
         From::Table(_) => false,
-        From::Select { select, .. } => select_uses_collation(select, name),
+        From::Select { select, .. } => select_uses_collation(select, schema, name),
         From::Join { left, right, on, .. } => {
-            from_uses_collation(left, name)
-                || from_uses_collation(right, name)
-                || matches!(on, JoinOn::On(e) if expr_uses_collation(e, name))
+            from_uses_collation(left, schema, name)
+                || from_uses_collation(right, schema, name)
+                || matches!(on, JoinOn::On(e) if expr_uses_collation(e, schema, name))
         }
-        From::Function(f) => f.args.iter().any(|e| expr_uses_collation(e, name)),
+        From::Function(f) => f.args.iter().any(|e| expr_uses_collation(e, schema, name)),
     }
 }
 
-fn select_uses_collation(s: &Select, name: &str) -> bool {
-    s.with.iter().any(|w| select_uses_collation(&w.select, name))
-        || s.set.as_ref().is_some_and(|op| op.inputs.iter().any(|i| select_uses_collation(i, name)))
-        || s.items.iter().any(|it| matches!(it, SelectItem::Expr { expr, .. } if expr_uses_collation(expr, name)))
-        || s.from.as_ref().is_some_and(|f| from_uses_collation(f, name))
-        || s.filter.as_ref().is_some_and(|e| expr_uses_collation(e, name))
-        || s.group.iter().chain(&s.order).any(|o| expr_uses_collation(&o.expr, name))
-        || s.having.as_ref().is_some_and(|e| expr_uses_collation(e, name))
-        || s.windows.iter().any(|(_, o)| o.partition.iter().chain(o.order.iter().map(|x| &x.expr)).any(|e| expr_uses_collation(e, name)))
+fn select_uses_collation(s: &Select, schema: &str, name: &str) -> bool {
+    s.with.iter().any(|w| select_uses_collation(&w.select, schema, name))
+        || s.set.as_ref().is_some_and(|op| op.inputs.iter().any(|i| select_uses_collation(i, schema, name)))
+        || s.items.iter().any(|it| matches!(it, SelectItem::Expr { expr, .. } if expr_uses_collation(expr, schema, name)))
+        || s.from.as_ref().is_some_and(|f| from_uses_collation(f, schema, name))
+        || s.filter.as_ref().is_some_and(|e| expr_uses_collation(e, schema, name))
+        || s.group.iter().chain(&s.order).any(|o| expr_uses_collation(&o.expr, schema, name))
+        || s.having.as_ref().is_some_and(|e| expr_uses_collation(e, schema, name))
+        || s.windows.iter().any(|(_, o)| o.partition.iter().chain(o.order.iter().map(|x| &x.expr)).any(|e| expr_uses_collation(e, schema, name)))
 }

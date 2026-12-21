@@ -82,8 +82,8 @@ fn named(name: Option<Name>, e: Expr) -> Expr {
 }
 
 /// Ustawia argumenty wywołania w kolejności z definicji funkcji. Ostatnie `names.len()` argumentów ma nazwy (różne).
-pub fn arrange(function: &Name, args: Vec<Expr>, names: Vec<Name>) -> Result<Vec<Expr>> {
-    if !super::routine::is_builtin(&function.text) {
+pub fn arrange(schema: Option<&str>, function: &Name, args: Vec<Expr>, names: Vec<Name>) -> Result<Vec<Expr>> {
+    if schema.is_some_and(|s| s != "pg_catalog") || !super::routine::is_builtin(&function.text) {
         return Ok(keep(args, names));
     }
     let positional = args.len() - names.len();

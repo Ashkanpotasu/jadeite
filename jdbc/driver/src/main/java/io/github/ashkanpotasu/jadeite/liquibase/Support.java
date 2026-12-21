@@ -5,6 +5,8 @@ import java.sql.SQLException;
 import java.util.List;
 
 import liquibase.database.Database;
+import liquibase.database.DatabaseConnection;
+import liquibase.database.jvm.JdbcConnection;
 import liquibase.exception.DatabaseException;
 
 /**
@@ -64,6 +66,19 @@ final class Support {
             cause = cause.getCause();
         }
         return cause instanceof SQLException sql && IN_FAILED_TRANSACTION.equals(sql.getSQLState());
+    }
+
+    /** Bieżący schemat połączenia przez {@code Connection.getSchema()} (zwykły SELECT, bez {@code CallableStatement}). */
+    static String currentSchema(DatabaseConnection conn) {
+        if (!(conn instanceof JdbcConnection jdbc)) {
+            return "public";
+        }
+        try {
+            String schema = jdbc.getUnderlyingConnection().getSchema();
+            return schema != null ? schema : "public";
+        } catch (SQLException e) {
+            return "public";
+        }
     }
 
     private static boolean exists(String name) {

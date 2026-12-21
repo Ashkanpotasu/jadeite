@@ -162,4 +162,31 @@ class FlywayTest {
         assertEquals(42, count(url, "SELECT id FROM d2"));
         assertEquals(7, count(url, "SELECT id FROM d3"));
     }
+
+    @Test
+    void multipleSchemasMigrateAndCleanIndependently() throws Exception {
+        Path migrations = Files.createDirectories(dir.resolve("migrations-schemas"));
+        Files.writeString(migrations.resolve("V1__init.sql"), """
+                CREATE TABLE item (id INT PRIMARY KEY, name TEXT);
+                INSERT INTO item VALUES (1, 'one');
+                """);
+        String url = "jdbc:jadeite:" + dir.resolve("flyway-schemas.jdt");
+        try (Connection c = DriverManager.getConnection(url); Statement s = c.createStatement()) {
+            s.execute("CREATE TABLE public.keep (id INT PRIMARY KEY)");
+            s.execute("INSERT INTO public.keep VALUES (99)");
+        }
+        Flyway fw = Flyway.configure().dataSource(url, null, null)
+                .locations("filesystem:" + migrations)
+                .schemas("AppSchema", "audit")
+                .defaultSchema("AppSchema")
+                .cleanDisabled(false)
+                .load();
+        assertEquals(1, fw.migrate().migrationsExecuted);
+        assertEquals(1, count(url, "SELECT count(*) FROM \"AppSchema\".item"));
+        assertEquals(99, count(url, "SELECT id FROM public.keep"));
+
+        fw.clean();
+        assertEquals(0, count(url, "SELECT count(*) FROM information_schema.schemata WHERE schema_name IN ('AppSchema', 'audit')"));
+        assertEquals(99, count(url, "SELECT id FROM public.keep"));
+    }
 }

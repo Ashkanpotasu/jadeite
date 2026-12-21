@@ -12,7 +12,7 @@ import java.util.function.Consumer;
  */
 interface Engine {
     /** Wersja protokołu – musi być równa {@code PROTOCOL} w {@code ffi/src/lib.rs} (biblioteka natywna i TCP). */
-    int PROTOCOL = 22;
+    int PROTOCOL = 23;
 
     /** Flaga {@link #execute}: zapytanie {@code DatabaseMetaData} (widoki zmaterializowane w {@code information_schema}). */
     int CATALOG = 1;
@@ -106,7 +106,7 @@ interface Engine {
     record Part(String text, boolean desc) {}
 
     /** Opis indeksu z {@code jd_indexes}. */
-    record Index(String table, String name, boolean unique, boolean primary, String predicate, List<Part> parts) {}
+    record Index(String schema, String table, String name, boolean unique, boolean primary, String predicate, List<Part> parts) {}
 
     /** Opis instrukcji: typy parametrów ({@code name} puste) i kolumny wyniku ({@code null} = nie zwraca wierszy). */
     record Description(Wire.Column[] params, Wire.Column[] columns) {}
@@ -137,6 +137,7 @@ interface Engine {
         }
         List<Index> out = new ArrayList<>(n);
         for (int i = 0; i < n; i++) {
+            String schema = r.readString();
             String table = r.readString();
             String name = r.readString();
             boolean unique = r.readByte() != 0;
@@ -152,7 +153,7 @@ interface Engine {
                 String text = r.readString();
                 parts.add(new Part(text, (r.readByte() & 1) != 0));
             }
-            out.add(new Index(table, name, unique, primary, predicate, parts));
+            out.add(new Index(schema, table, name, unique, primary, predicate, parts));
         }
         return out;
     }

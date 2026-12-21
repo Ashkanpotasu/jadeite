@@ -62,7 +62,7 @@ public final class JadeiteLiquibase4Database extends PostgresDatabase {
 
     @Override
     protected String getConnectionSchemaName() {
-        return "public";
+        return Support.currentSchema(getConnection());
     }
 
     @Override

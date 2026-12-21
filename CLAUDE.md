@@ -19,7 +19,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (21 grudnia 2026): `v0.9.0` (`34046f6`) zatwierdzone i otagowane. Wersje w repozytorium to jeszcze `0.9.0-SNAPSHOT` (Java) i `0.9.0` (crate-y) – podbicie na `0.10.0-SNAPSHOT` / `0.10.0` (pięć pom-ów i dwa `Cargo.toml`) oraz nowa sekcja `## [0.10.0] – unreleased` w `CHANGELOG.md` razem z pierwszym krokiem (`22a`). Plan 0.10.0 zapisany niżej.
+Stan (21 grudnia 2026): `v0.9.0` (`34046f6`) zatwierdzone i otagowane. Wersje w repozytorium podbite na `0.10.0-SNAPSHOT` (Java) i `0.10.0` (crate-y), otwarta sekcja `## [0.10.0] – unreleased` w `CHANGELOG.md`. Krok `22a` (wiele schematów, format 25, protokół 23) gotowy; do zatwierdzenia po pobraniu z CI `core/tests/data/postgres/schemas.expected`.
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -147,7 +147,7 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
 
 Pierwszy krok podbija wersje w repozytorium na `0.10.0-SNAPSHOT` (pom-y) i `0.10.0` (`Cargo.toml`) oraz otwiera sekcję `## [0.10.0] – unreleased` w `CHANGELOG.md`.
 
-1. **22a** Wiele schematów: `CREATE` / `ALTER` / `DROP SCHEMA [IF EXISTS] [CASCADE | RESTRICT]`, `SET search_path`, kwalifikowane nazwy `schema.obiekt` (tabele, widoki, sekwencje, funkcje, procedury, wyzwalacze, sortowania, typy), `current_schema()`, `information_schema` i JDBC `Connection.setSchema`/`getSchema`.
+1. ✅ **22a** Wiele schematów: `CREATE` / `ALTER` / `DROP SCHEMA [IF EXISTS] [CASCADE | RESTRICT]` (w tym `DROP SCHEMA public`), `ALTER ... SET SCHEMA`, `SET [LOCAL] search_path` / `SHOW` / `RESET` / `SET SCHEMA`, `current_schema()`/`current_schemas()`, `REINDEX SCHEMA`, kwalifikowane nazwy `schema.obiekt`, `information_schema`, JDBC `setSchema`/`getSchema` + metadane, Flyway i Liquibase (format 25, protokół 23; 21 grudnia 2026).
 2. **22b** Typy użytkownika: `CREATE TYPE ... AS ENUM` (`ALTER TYPE ... ADD VALUE / RENAME VALUE`, kolejność porównań, `enum_range`/`enum_first`/`enum_last`, rzutowania z/na `text`) oraz `CREATE DOMAIN` (`DEFAULT`, `NOT NULL`, `CHECK`, `ALTER/DROP DOMAIN`), z obsługą w Hibernate, Flyway i Liquibase.
 3. **22c** Tabele tymczasowe: `CREATE TEMP TABLE` (`ON COMMIT PRESERVE ROWS | DELETE ROWS | DROP`), widoczne tylko w sesji, zasłaniające `public`, czyszczone przy zamknięciu sesji lub commicie.
 4. **22d** Kolumny generowane: `GENERATED ALWAYS AS (expr) STORED` (też `ALTER TABLE` i indeksy / `CHECK` / klucze obce na kolumnach generowanych).
@@ -477,6 +477,7 @@ W tej samej wersji (23 nie była wydana) ograniczenia DEFERRABLE: opis tabeli w 
 ograniczenia bez flagi UNIQUE, a jego wpisy wyglądają jak w zwykłym indeksie (klucz wiersza na końcu klucza).
 Wersja 24 dodała funkcje (`sql/routine.rs`): katalog, klucz `[8] "public" 00 nazwa 00` + typy argumentów (jak w opisie kolumny), wartość `[wersja 1][język: 1 = SQL, 2 = PL/pgSQL][0 IMMUTABLE, 1 STABLE, 2 VOLATILE][flagi: 1 = STRICT, 2 = void, 4 = trigger, 8 = procedura, 16 = kilka kolumn, 32 = SETOF/TABLE, 64 = wiersz tabeli (jej nazwa za typem); dla 2–16 bez typu wyniku][typ wyniku][liczba parametrów varint]`,
 na parametr `[tryb: 0 IN, 1 OUT, 2 INOUT, 3 VARIADIC, 4 TABLE; bit 0x80 = jest wartość domyślna][nazwa, pusta = bez nazwy][typ][tekst wartości domyślnej]`, na końcu `[treść]`. Typy bez parametrów (`varchar`, nie `varchar(10)`). Widoków wołających funkcję nie zapisujemy (wynikają z ponownego związania). W tej samej wersji (24 nie była wydana) opis tabeli w wersji 8 (`TABLE_VERSION = 8`) ma na końcu wyzwalacze (`catalog::put_triggers`): `[liczba varint]` i na każdy m.in. rodzaj (`2` = INSTEAD OF), zdarzenia (bit `8` = TRUNCATE) i flagi `[1 = WHEN, 2 = CONSTRAINT, 4 = DEFERRABLE, 8 = INITIALLY DEFERRED, 16 = OLD TABLE, 32 = NEW TABLE]`. Taka sama lista jest na końcu opisu widoku w wersji 2 (`VIEW_VERSION = 2`). Numer 24 przy CREATE FUNCTION.
+Wersja 25 (0.10.0, 22a) dodała wiele schematów: znacznik listy schematów `[9] nazwa`, klucze obiektów `[2],[3],[4],[6],[7],[8]` zawierają nazwę schematu (zgodność wsteczna z plikami formatu 3–24 bez konwersji), `TABLE_VERSION = 9` (schematy sortowań, kluczy obcych i funkcji wyzwalaczy), `VIEW_VERSION = 3` (schematy zależności i funkcji wyzwalaczy), `FUNCTION_VERSION = 2` (schemat `row_of`). Protokół Rust ↔ Java podbity na **23** (`IndexInfo.schema` w `jd_indexes` przed `table`).
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -614,7 +615,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Kolejność z drzewa** (`direction`): klucz indeksu + klucz główny, po kolumnach ustalonych przez `=`; `Scan` umie
   czytać od końca. Indeks bez warunku wchodzi w grę tylko dla ORDER BY; LIMIT zmniejsza koszt odczytu
   (zakładamy równy rozkład pasujących wierszy). Sortowanie z LIMIT trzyma w pamięci ~2 × LIMIT wierszy (min. 1000).
-- **Pamięć planów** (`Parsed::plan`): jeden plan na tekst SQL, ważny dla wersji schematu i typów parametrów
+- **Pamięć planów** (`Parsed::plan`): jeden plan na tekst SQL, ważny dla wersji schematu, `search_path` i typów parametrów
   (`Bound::Param`). Tylko SELECT bez podzapytań, `now()`, sekwencji i `information_schema` (`NOT_REUSABLE` –
   **nowa funkcja zależna od chwili wykonania musi tam trafić**). Sposób dostępu jest wybierany przy każdym
   wykonaniu, więc plan się nie starzeje. Prosty UPDATE i DELETE (18u) mają osobną pamięć (`Parsed::change`, `exec::change`): **zmianę w wykonaniu
@@ -652,7 +653,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **ALTER TABLE**: sam opis zmieniają nazwy, DEFAULT, NOT NULL, kolumna bez wartości domyślnej i dłuższy
   VARCHAR; reszta przepisuje tabelę. Zmiana nazwy kolumny poprawia też teksty CHECK.
   `ALTER SEQUENCE` i zmiana typu kolumny IDENTITY dają sekwencji nowy numer (rollback = stary stan).
-- `information_schema`: nazwa bazy to `jadeite`, schemat `public`; bez wierszy NOT NULL w `table_constraints`
+- `information_schema`: nazwa bazy to `jadeite`, schematy z katalogu `[9]` (domyślnie `public` + `information_schema`); bez wierszy NOT NULL w `table_constraints`
   i bez samych tabel systemowych; `column_default` to tekst z SQL (PostgreSQL dopisuje rzutowania).
 - **JOIN**: lewa strona wiersz po wierszu; prawa przez klucz główny lub indeks (`lookup`, tylko INNER/LEFT),
   a gdy się nie da – cała w pamięci z tablicą skrótów (bez równości: pętla po wszystkich). Kandydaci są zawsze
@@ -1121,17 +1122,17 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - HNSW (8d2b): budowa jednowątkowa, wiersz po wierszu przez pager (pgvector buduje w pamięci i równolegle; 100 tys. × 128 – patrz `docs/benchmarks.md`);
   wolne strony węzłów wracają do pliku przy `VACUUM` (przebudowa grafu), `DROP INDEX`, przepisaniu lub `DELETE` bez `WHERE`; jedna kolumna; koszt w planerze
   nie zależy od `LIMIT` (zawsze `ef_search` odczytów); limit pamięci `iterative_scan` przybliżony; poza testem zgodności (wynik przybliżony).
-- `COLLATE`: bez dostawcy `libc`, własnych reguł ICU (`rules`), `ALTER COLLATION` i `COMMENT`; definicje tylko w `public`; `upper`/`lower` nie zależą od sortowania (w PostgreSQL z ICU np. turecki ma własne zasady);
+- `COLLATE`: bez dostawcy `libc`, własnych reguł ICU (`rules`), `ALTER COLLATION` poza `SET SCHEMA` i `COMMENT`; `upper`/`lower` nie zależą od sortowania (w PostgreSQL z ICU np. turecki ma własne zasady);
   `LIKE`, `position` i `replace` przy sortowaniu niedeterministycznym są wolne (porównują wycinki) i nie używają indeksu.
 - JSON: `json_agg` i `json_object_agg` działają (20a); brak `jsonb_set_lax`; `id` z `.keyvalue()` to kolejny numer obiektu (PostgreSQL bierze go z układu swojego `jsonb`).
 - Agregaty: `ORDER BY` wewnątrz agregatu w funkcji okna (`OVER`) daje `0A000`.
 - Indeksy: bez `CONCURRENTLY`; `DESC`/`NULLS`/`INCLUDE` tylko w B+drzewie (nie GIN/HNSW); implikacja dla indeksów częściowych tylko prosta
   (PostgreSQL dowodzi też `x > 10` ⇒ `x > 5`).
-- Widoki zmaterializowane: brak `WITH (...)`, `USING`, `TABLESPACE`, `ALTER MATERIALIZED VIEW` poza `RENAME`; `REFRESH` trzyma nowe wiersze
+- Widoki zmaterializowane: brak `WITH (...)`, `USING`, `TABLESPACE`, `ALTER MATERIALIZED VIEW` poza `RENAME` i `SET SCHEMA`; `REFRESH` trzyma nowe wiersze
   w pamięci; `CONCURRENTLY` podmienia wszystkie wiersze (bez różnicowego scalania jak w PostgreSQL). `ALTER TABLE m ADD ...` daje `"m" is not
   a table` zamiast komunikatu PostgreSQL 15+ `ALTER action ... cannot be performed on relation` (tak samo dla widoków).
 - Widoki: brak `TEMP`/`RECURSIVE`, opcji `WITH (...)` poza `check_option`, `ALTER VIEW` poza
-  `RENAME`, reguł (zapis przez proste widoki albo wyzwalacze `INSTEAD OF`), wartości domyślnych kolumn widoku; `nextval`, parametry i `FOR UPDATE` w widoku → `0A000`; zmiana nazwy kolumny,
+  `RENAME` i `SET SCHEMA`, reguł (zapis przez proste widoki albo wyzwalacze `INSTEAD OF`), wartości domyślnych kolumn widoku; `nextval`, parametry i `FOR UPDATE` w widoku → `0A000`; zmiana nazwy kolumny,
   której widok używa w `JOIN ... USING` → `0A000`.
 - Podpowiedzi (`hint`) są tylko w części błędów (patrz „Podpowiedzi w błędach”); pozostałe podpowiedzi PostgreSQL można dopisać później.
 - `ORDER BY ... LIMIT` nad JOIN-em kończy wcześniej tylko, gdy wszystkie kolumny ORDER BY są z jednej tabeli (18s); równość z warunku JOIN-a

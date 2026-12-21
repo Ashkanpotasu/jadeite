@@ -7,7 +7,7 @@ PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature n
 
 | Area | What works |
 |---|---|
-| Statements | `CREATE` / `DROP TABLE`, `INSERT` (also `ON CONFLICT DO NOTHING / DO UPDATE`, 0.6.0), `SELECT`, `UPDATE` (also `UPDATE ... FROM`, 0.5.0), `DELETE` (also `DELETE ... USING`, 0.5.0), `MERGE` (`WHEN [NOT] MATCHED [BY TARGET/SOURCE]`, `RETURNING` + `merge_action()`, 0.6.0), `RETURNING`, `TRUNCATE` (0.2.0), `CREATE` / `DROP` / `ALTER VIEW` with writing through simple views and `CHECK OPTION` (0.2.0), materialized views with `REFRESH [CONCURRENTLY]` and indexes (0.2.0), `INSERT ... SELECT`, `ALTER TABLE`, `ALTER SEQUENCE`, `ALTER INDEX ... RENAME TO` (0.8.0), `REINDEX` (0.7.0), `VACUUM` (0.8.0), `EXPLAIN SELECT` |
+| Statements | `CREATE` / `ALTER` / `DROP SCHEMA` (0.10.0), `CREATE` / `DROP TABLE`, `INSERT` (also `ON CONFLICT DO NOTHING / DO UPDATE`, 0.6.0), `SELECT`, `UPDATE` (also `UPDATE ... FROM`, 0.5.0), `DELETE` (also `DELETE ... USING`, 0.5.0), `MERGE` (`WHEN [NOT] MATCHED [BY TARGET/SOURCE]`, `RETURNING` + `merge_action()`, 0.6.0), `RETURNING`, `TRUNCATE` (0.2.0), `CREATE` / `DROP` / `ALTER VIEW` with writing through simple views and `CHECK OPTION` (0.2.0), materialized views with `REFRESH [CONCURRENTLY]` and indexes (0.2.0), `INSERT ... SELECT`, `ALTER TABLE`, `ALTER SEQUENCE`, `ALTER ... SET SCHEMA` (0.10.0), `ALTER INDEX ... RENAME TO` (0.8.0), `REINDEX` (also `REINDEX SCHEMA`, 0.10.0), `VACUUM` (0.8.0), `EXPLAIN SELECT` |
 | Queries | `WHERE`, `ORDER BY`, `LIMIT` / `OFFSET` / `FETCH`, `GROUP BY`, `HAVING`, `DISTINCT`, aggregates (`string_agg`, `json_agg`, `json_object_agg`, `FILTER (WHERE ...)`, `ORDER BY` inside aggregates — 0.8.0), `CASE` |
 | Joins | `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `NATURAL` (0.6.0), `USING` |
 | Subqueries | `IN`, `EXISTS`, `ANY` / `ALL`, in `FROM`, correlated, `LATERAL` before a subquery (0.5.0) |
@@ -27,8 +27,9 @@ PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature n
 | Binary text formats | `encode` / `decode` with `hex`, `base64`, `base64url`, `base32hex`, `escape` (0.8.0) |
 | Row comparisons | `(a, b) = (1, 2)`, `(a, b) IN ((1, 2), (3, 4))`, `(a, b) IN (SELECT ...)`, `(a, b) = (SELECT ...)`, `(a, b) > ($1, $2)`, `ROW(...)` (0.7.0) |
 | Transactions | `BEGIN` / `COMMIT` / `ROLLBACK`, savepoints (0.2.0), `SELECT ... FOR UPDATE` / `FOR SHARE` (`NOWAIT`, `SKIP LOCKED`, `OF`), row-level locks in JDBC transactions (0.7.0) |
-| Sessions | `SET`, `SET LOCAL`, `RESET`, `SHOW`: `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0) and the `hnsw.*` parameters |
-| Metadata | `information_schema` (tables, columns, constraints, sequences, views, routines, triggers...); JDBC `DatabaseMetaData` includes `getFunctions`, `getFunctionColumns`, `getProcedures` and `getProcedureColumns` (0.9.0) |
+| Schemas | Multiple schemas (0.10.0): `CREATE` / `ALTER RENAME` / `DROP SCHEMA [IF EXISTS] [CASCADE \| RESTRICT]` (including `public`), `ALTER ... SET SCHEMA`, `SET [LOCAL] search_path`, `current_schema()`, `current_schemas(bool)`, qualified `schema.object` names everywhere, schema pinning in views, JDBC `Connection.setSchema`/`getSchema`, Flyway and Liquibase multi-schema support |
+| Sessions | `SET`, `SET LOCAL`, `RESET`, `SHOW`: `search_path` (0.10.0), `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0) and the `hnsw.*` parameters |
+| Metadata | `information_schema` across all schemas (tables, columns, constraints, sequences, views, routines, triggers, collations...); JDBC `DatabaseMetaData` includes `getFunctions`, `getFunctionColumns`, `getProcedures`, `getProcedureColumns` (0.9.0) and schema-aware `getIndexInfo` / key metadata (0.10.0) |
 | Errors | SQLSTATE codes as in PostgreSQL (`23505`, `23503`, `42P01`, `25P02`...), with `Where:` line context for functions and triggers (0.9.0) |
 
 The **planner** estimates costs from the live B+trees (no `ANALYZE` needed). It chooses between the primary key,

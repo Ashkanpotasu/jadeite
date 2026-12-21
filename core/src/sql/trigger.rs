@@ -5,7 +5,7 @@
 use std::cell::OnceCell;
 use std::sync::Arc;
 
-use super::ast::{CreateTrigger, Deferral, Expr, Name, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming};
+use super::ast::{CreateTrigger, Deferral, Expr, Name, ObjectName, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming};
 use super::catalog::{self, CatalogCollations, Table, Trigger, View};
 use super::exec::Env;
 use super::expr::{Binder, Bound, Lookup, ScopeTable, Session, eval_bool};
@@ -91,7 +91,7 @@ type TableRows = Arc<Vec<Vec<Value>>>;
 
 /// Wiersze zmienione przez instrukcję: zawartość tabel przejściowych (`REFERENCING OLD TABLE AS ... NEW TABLE AS ...`).
 #[derive(Default)]
-pub struct Transitions(Vec<(String, Event, TableRows, TableRows)>);
+pub struct Transitions(Vec<(String, String, Event, TableRows, TableRows)>);
 
 impl Transitions {
     /// Zbiera wiersze tabel, których wyzwalacze o nie pytają.
@@ -101,11 +101,15 @@ impl Transitions {
             if !row.table.triggers.iter().any(|tr| has_transitions(tr, row.event)) {
                 continue;
             }
-            let i = out.0.iter().position(|(t, e, ..)| *t == row.table.name && *e == row.event).unwrap_or_else(|| {
-                out.0.push((row.table.name.clone(), row.event, Arc::default(), Arc::default()));
-                out.0.len() - 1
-            });
-            let (_, _, old, new) = &mut out.0[i];
+            let i = out
+                .0
+                .iter()
+                .position(|(s, t, e, ..)| s == &row.table.schema && t == &row.table.name && *e == row.event)
+                .unwrap_or_else(|| {
+                    out.0.push((row.table.schema.clone(), row.table.name.clone(), row.event, Arc::default(), Arc::default()));
+                    out.0.len() - 1
+                });
+            let (_, _, _, old, new) = &mut out.0[i];
             for (list, value) in [(old, &row.old), (new, &row.new)] {
                 if let Some(v) = value {
                     Arc::make_mut(list).push(v.clone());
@@ -120,8 +124,8 @@ impl Transitions {
         if !has_transitions(tr, event) {
             return None;
         }
-        let found = self.0.iter().find(|(name, e, ..)| *name == t.name && *e == event);
-        let (old, new) = found.map(|(_, _, old, new)| (old.clone(), new.clone())).unwrap_or_default();
+        let found = self.0.iter().find(|(s, name, e, ..)| s == &t.schema && name == &t.name && *e == event);
+        let (old, new) = found.map(|(_, _, _, old, new)| (old.clone(), new.clone())).unwrap_or_default();
         let named = [(&tr.old_table, old), (&tr.new_table, new)];
         Some(Ctes::transitions(t, named.into_iter().filter_map(|(name, rows)| Some((name.as_deref()?, rows)))))
     }
@@ -130,6 +134,7 @@ impl Transitions {
 /// Odłożone wywołanie wyzwalacza `CONSTRAINT TRIGGER`. Warunek `WHEN` był sprawdzony od razu, jak w PostgreSQL.
 #[derive(Clone)]
 pub struct Pending {
+    pub schema: String,
     pub table: String,
     pub trigger: String,
     event: Event,
@@ -204,11 +209,11 @@ fn bind_when_in(t: &Table, level: TriggerLevel, events: u8, expr: &Expr, now: &O
     let width = t.columns.len();
     let scopes: Vec<ScopeTable<'_>> = match (allow_old, allow_new) {
         (true, true) => vec![
-            ScopeTable { visible: "old", table: t, offset: 0 },
-            ScopeTable { visible: "new", table: t, offset: width },
+            ScopeTable { schema: None, visible: "old", table: t, offset: 0 },
+            ScopeTable { schema: None, visible: "new", table: t, offset: width },
         ],
-        (false, true) => vec![ScopeTable { visible: "new", table: t, offset: 0 }],
-        (true, false) => vec![ScopeTable { visible: "old", table: t, offset: 0 }],
+        (false, true) => vec![ScopeTable { schema: None, visible: "new", table: t, offset: 0 }],
+        (true, false) => vec![ScopeTable { schema: None, visible: "old", table: t, offset: 0 }],
         (false, false) => Vec::new(),
     };
     let _literals = zone::literals(mode);
@@ -244,13 +249,25 @@ fn when_row<'a>(allow_old: bool, allow_new: bool, old: Option<&'a [Value]>, new:
 }
 
 /// Znajduje bezargumentową funkcję wyzwalacza i sprawdza, że zwraca `trigger`.
-fn resolve_function(w: &mut dyn PageRead, env: Env, name: &Name) -> Result<Arc<Function>> {
-    let list = env.shared.objects.functions(w, env.private, &name.text)?;
+fn resolve_function(w: &mut dyn PageRead, env: Env, name: &ObjectName) -> Result<Arc<Function>> {
+    let list = env.shared.objects.resolve_functions(w, env.private, env.search_path(), name.schema_str(), &name.name.text)?;
     let f = list.iter().find(|f| f.vars.list.is_empty()).cloned().ok_or_else(|| {
-        sql_err_at("42883", format!("function {}() does not exist", name.text), name.pos)
+        sql_err_at("42883", format!("function {}() does not exist", name.name.text), name.pos())
     })?;
     if !f.is_trigger() {
-        return Err(sql_err_at("42P17", format!("function {} must return type trigger", name.text), name.pos));
+        return Err(sql_err_at("42P17", format!("function {} must return type trigger", name.name.text), name.pos()));
+    }
+    Ok(f)
+}
+
+/// Znajduje funkcję wyzwalacza w zapamiętanym schemacie (niezależnie od `search_path`).
+fn load_trigger_function(w: &mut dyn PageRead, env: Env, tr: &Trigger) -> Result<Arc<Function>> {
+    let list = env.shared.objects.functions_in(w, env.private, &tr.function_schema, &tr.function)?;
+    let f = list.iter().find(|f| f.vars.list.is_empty()).cloned().ok_or_else(|| {
+        sql_err("42883", format!("function {}.{}() does not exist", tr.function_schema, tr.function))
+    })?;
+    if !f.is_trigger() {
+        return Err(sql_err("42P17", format!("function {} must return type trigger", tr.function)));
     }
     Ok(f)
 }
@@ -262,19 +279,26 @@ enum Owner {
 }
 
 impl Owner {
-    fn load(w: &mut WriteView, name: &Name) -> Result<Option<Owner>> {
-        if let Some(t) = catalog::load(&mut *w, &name.text)? {
+    fn load(w: &mut WriteView, env: Env, name: &ObjectName) -> Result<Option<Owner>> {
+        if let Some(t) = env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), name)? {
             if t.materialized.is_some() {
-                return Err(sql_err_at("42809", format!("relation \"{}\" cannot have triggers", name.text), name.pos)
+                return Err(sql_err_at("42809", format!("relation \"{}\" cannot have triggers", name.name.text), name.pos())
                     .with_detail("This operation is not supported for materialized views."));
             }
-            return Ok(Some(Owner::Table(Box::new(t))));
+            return Ok(Some(Owner::Table(Box::new((*t).clone()))));
         }
-        Ok(catalog::load_view(&mut *w, &name.text)?.map(|v| Owner::View(Box::new(v))))
+        Ok(env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), name)?.map(|v| Owner::View(Box::new((*v).clone()))))
     }
 
-    fn existing(w: &mut WriteView, name: &Name) -> Result<Owner> {
-        Owner::load(w, name)?.ok_or_else(|| sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
+    fn existing(w: &mut WriteView, env: Env, name: &ObjectName) -> Result<Owner> {
+        Owner::load(w, env, name)?.ok_or_else(|| sql_err_at("42P01", format!("relation \"{}\" does not exist", name.name.text), name.pos()))
+    }
+
+    fn schema(&self) -> &str {
+        match self {
+            Owner::Table(t) => &t.schema,
+            Owner::View(v) => &v.schema,
+        }
     }
 
     fn name(&self) -> &str {
@@ -310,7 +334,7 @@ impl Owner {
     /// Reguły PostgreSQL: co wolno na tabeli, a co na widoku.
     fn allows(&self, c: &CreateTrigger) -> Result<()> {
         let name = self.name();
-        let wrong = |what: &str, why: &str| Err(sql_err_at("42809", format!("\"{name}\" is a {what}"), c.table.pos).with_detail(why));
+        let wrong = |what: &str, why: &str| Err(sql_err_at("42809", format!("\"{name}\" is a {what}"), c.table.pos()).with_detail(why));
         let no = |msg: &str| Err(sql_err("0A000", msg));
         match self {
             Owner::Table(_) if c.timing == TriggerTiming::InsteadOf => return wrong("table", "Tables cannot have INSTEAD OF triggers."),
@@ -342,10 +366,12 @@ impl Owner {
 }
 
 pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<()> {
+    let mut owner = Owner::existing(w, env, &c.table)?;
     // odłożone sprawdzenia nie przeszkadzają: nowy wyzwalacz ich nie dotyczy, a odkładanego nie da się podmienić
-    env.check_idle(w, &c.table.text, "CREATE TRIGGER")?;
-    rowlock::table(&c.table.text)?;
-    let mut owner = Owner::existing(w, &c.table)?;
+    env.check_idle(w, owner.schema(), owner.name(), "CREATE TRIGGER")?;
+    if let Owner::Table(t) = &owner {
+        rowlock::table(t.id, &t.name)?;
+    }
     owner.allows(c)?;
     let relation = owner.name().to_string();
     let existing = owner.triggers().iter().position(|tr| tr.name == c.name.text);
@@ -370,7 +396,7 @@ pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<
         cols.push(idx);
     }
     if let Some((expr, _)) = &c.when {
-        let lookup = Session::new(w, &env.shared.objects, env.private, false);
+        let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path());
         bind_when_in(&shape, c.level, c.events, expr, env.now, &lookup, zone::Literals::Stored)?;
     }
     let f = resolve_function(w, env, &c.function)?;
@@ -385,6 +411,7 @@ pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<
         old_table: c.old_table.as_ref().map(|n| n.text.clone()),
         new_table: c.new_table.as_ref().map(|n| n.text.clone()),
         when: c.when.clone(),
+        function_schema: f.schema.clone(),
         function: f.name().to_string(),
         args: c.args.clone(),
         disabled: false,
@@ -400,11 +427,20 @@ fn no_trigger(name: &Name, relation: &str) -> Error {
     sql_err_at("42704", format!("trigger \"{}\" for table \"{relation}\" does not exist", name.text), name.pos)
 }
 
-pub fn drop_trigger(w: &mut WriteView, env: Env, name: &Name, table: &Name, if_exists: bool) -> Result<()> {
-    env.check_unused(w, &table.text, "DROP TRIGGER")?;
-    rowlock::table(&table.text)?;
-    let found = if if_exists { Owner::load(w, table)? } else { Some(Owner::existing(w, table)?) };
+pub fn drop_trigger(w: &mut WriteView, env: Env, name: &Name, table: &ObjectName, if_exists: bool) -> Result<()> {
+    let found = match if_exists {
+        true => match Owner::load(w, env, table) {
+            Ok(o) => o,
+            Err(Error::Sql(e)) if e.code == "3F000" => return Ok(()),
+            Err(e) => return Err(e),
+        },
+        false => Some(Owner::existing(w, env, table)?),
+    };
     let Some(mut owner) = found else { return Ok(()) };
+    env.check_unused(w, owner.schema(), owner.name(), "DROP TRIGGER")?;
+    if let Owner::Table(t) = &owner {
+        rowlock::table(t.id, &t.name)?;
+    }
     let Some(i) = owner.triggers().iter().position(|tr| tr.name == name.text) else {
         return if if_exists { Ok(()) } else { Err(no_trigger(name, owner.name())) };
     };
@@ -412,10 +448,12 @@ pub fn drop_trigger(w: &mut WriteView, env: Env, name: &Name, table: &Name, if_e
     owner.save(w)
 }
 
-pub fn alter_trigger_rename(w: &mut WriteView, env: Env, name: &Name, table: &Name, new_name: &Name) -> Result<()> {
-    env.check_unused(w, &table.text, "ALTER TRIGGER")?;
-    rowlock::table(&table.text)?;
-    let mut owner = Owner::existing(w, table)?;
+pub fn alter_trigger_rename(w: &mut WriteView, env: Env, name: &Name, table: &ObjectName, new_name: &Name) -> Result<()> {
+    let mut owner = Owner::existing(w, env, table)?;
+    env.check_unused(w, owner.schema(), owner.name(), "ALTER TRIGGER")?;
+    if let Owner::Table(t) = &owner {
+        rowlock::table(t.id, &t.name)?;
+    }
     let Some(i) = owner.triggers().iter().position(|tr| tr.name == name.text) else {
         return Err(no_trigger(name, owner.name()));
     };
@@ -423,10 +461,12 @@ pub fn alter_trigger_rename(w: &mut WriteView, env: Env, name: &Name, table: &Na
         let msg = format!("trigger \"{}\" for relation \"{}\" already exists", new_name.text, owner.name());
         return Err(sql_err_at("42710", msg, new_name.pos));
     }
+    let schema = owner.schema().to_string();
+    let rel = owner.name().to_string();
     owner.triggers()[i].name = new_name.text.clone();
     owner.save(w)?;
     if let Some(d) = env.deferred {
-        lock(d).rename_constraint(&table.text, &name.text, &new_name.text);
+        lock(d).rename_constraint(&schema, &rel, &name.text, &new_name.text);
     }
     Ok(())
 }
@@ -459,12 +499,12 @@ impl RowRunner {
         }
         let mut entries = Vec::with_capacity(matching.len());
         for tr in matching {
-            let func = resolve_function(w, env, &Name { text: tr.function.clone(), pos: 0 })?;
+            let func = load_trigger_function(w, env, tr)?;
             let when = match &tr.when {
                 Some((expr, _)) => {
                     let allow_old = tr.events & TRIG_INSERT == 0;
                     let allow_new = tr.events & TRIG_DELETE == 0;
-                    let lookup = Session::new(w, &env.shared.objects, env.private, false);
+                    let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path());
                     let bound = bind_when(t, TriggerLevel::Row, tr.events, expr, env.now, &lookup)?;
                     Some((bound, allow_old, allow_new))
                 }
@@ -486,7 +526,7 @@ impl RowRunner {
         mut new: Option<Vec<Value>>,
     ) -> Result<Option<Vec<Value>>> {
         let now = *env.now.get_or_init(super::now);
-        let in_use = InUse::table(&t.name, env.in_use);
+        let in_use = InUse::table(&t.schema, &t.name, env.in_use);
         let host = Host { in_use: Some(&in_use), ..env.host(Some(now)) };
         let mut buf = Vec::new();
         for entry in &self.entries {
@@ -502,6 +542,7 @@ impl RowRunner {
                 level: "ROW",
                 op: self.event.op_name(),
                 table_id: t.id,
+                table_schema: &t.schema,
                 table_name: &t.name,
                 args: &entry.args,
                 tables: None,
@@ -535,12 +576,12 @@ pub fn fire_before_statement_skip(
     t: &Table,
     event: Event,
     updated_cols: &[usize],
-    seen: &mut Vec<(String, Event, String)>,
+    seen: &mut Vec<((String, String), Event, String)>,
 ) -> Result<()> {
     let mut matching = Vec::new();
     for tr in t.triggers.iter().filter(|tr| matches_event(tr, TriggerTiming::Before, TriggerLevel::Statement, event, updated_cols)) {
-        if !seen.iter().any(|(tbl, ev, name)| *ev == event && tbl == &t.name && name == &tr.name) {
-            seen.push((t.name.clone(), event, tr.name.clone()));
+        if !seen.iter().any(|((s, tbl), ev, name)| *ev == event && s == &t.schema && tbl == &t.name && name == &tr.name) {
+            seen.push(((t.schema.clone(), t.name.clone()), event, tr.name.clone()));
             matching.push(tr.clone());
         }
     }
@@ -579,18 +620,18 @@ fn fire_matching_statement(
         return Ok(());
     }
     let now = *env.now.get_or_init(super::now);
-    let in_use = InUse::table(&t.name, env.in_use);
+    let in_use = InUse::table(&t.schema, &t.name, env.in_use);
     let host = Host { in_use: Some(&in_use), ..env.host(Some(now)) };
     let shape = Arc::new(t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect());
     for tr in matching {
         if let Some((expr, _)) = &tr.when {
-            let lookup = Session::new(w, &env.shared.objects, env.private, false);
+            let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path());
             let bound = bind_when(t, TriggerLevel::Statement, tr.events, expr, env.now, &lookup)?;
             if when_holds(w, env, &bound, &[])? != Some(true) {
                 continue;
             }
         }
-        let func = resolve_function(w, env, &Name { text: tr.function.clone(), pos: 0 })?;
+        let func = load_trigger_function(w, env, tr)?;
         let scope = transitions.scope(t, tr, event);
         let meta = TriggerMeta {
             name: &tr.name,
@@ -598,6 +639,7 @@ fn fire_matching_statement(
             level: "STATEMENT",
             op: event.op_name(),
             table_id: t.id,
+            table_schema: &t.schema,
             table_name: &t.name,
             args: &tr.args,
             tables: scope.as_ref(),
@@ -615,7 +657,7 @@ pub fn fire_after_row(w: &mut WriteView, env: Env, item: &AfterRow, transitions:
         if let Some((expr, _)) = &tr.when {
             let allow_old = tr.events & TRIG_INSERT == 0;
             let allow_new = tr.events & TRIG_DELETE == 0;
-            let lookup = Session::new(w, &env.shared.objects, env.private, false);
+            let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path());
             let bound = bind_when(t, TriggerLevel::Row, tr.events, expr, env.now, &lookup)?;
             let row = when_row(allow_old, allow_new, item.old.as_deref(), item.new.as_deref(), &mut buf);
             if when_holds(w, env, &bound, row)? != Some(true) {
@@ -626,8 +668,15 @@ pub fn fire_after_row(w: &mut WriteView, env: Env, item: &AfterRow, transitions:
             && let Some(d) = env.deferred
         {
             let mut d = lock(d);
-            if d.postpones(&t.name, &tr.name, tr.defer) {
-                d.push_event(Pending { table: t.name.clone(), trigger: tr.name.clone(), event: item.event, old: item.old.clone(), new: item.new.clone() });
+            if d.postpones(&t.schema, &t.name, &tr.name, tr.defer) {
+                d.push_event(Pending {
+                    schema: t.schema.clone(),
+                    table: t.name.clone(),
+                    trigger: tr.name.clone(),
+                    event: item.event,
+                    old: item.old.clone(),
+                    new: item.new.clone(),
+                });
                 continue;
             }
         }
@@ -649,16 +698,17 @@ fn call_after_row(
     new: Option<&[Value]>,
 ) -> Result<()> {
     let now = *env.now.get_or_init(super::now);
-    let in_use = InUse::table(&t.name, env.in_use);
+    let in_use = InUse::table(&t.schema, &t.name, env.in_use);
     let host = Host { in_use: Some(&in_use), ..env.host(Some(now)) };
     let shape = Arc::new(t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect());
-    let func = resolve_function(w, env, &Name { text: tr.function.clone(), pos: 0 })?;
+    let func = load_trigger_function(w, env, tr)?;
     let meta = TriggerMeta {
         name: &tr.name,
         when: "AFTER",
         level: "ROW",
         op: event.op_name(),
         table_id: t.id,
+        table_schema: &t.schema,
         table_name: &t.name,
         args: &tr.args,
         tables,
@@ -669,7 +719,7 @@ fn call_after_row(
 /// Wyzwalacz, na który czekało wywołanie. Tabeli z czekającymi nie da się w międzyczasie zmienić ([`super::foreign::Deferred::check_unused`]),
 /// więc zapamiętane wiersze nadal do niej pasują.
 pub fn fire_pending(w: &mut WriteView, env: Env, p: &Pending) -> Result<()> {
-    let Some(t) = env.shared.objects.table(w, env.private, &p.table)? else { return Ok(()) };
+    let Some(t) = env.shared.objects.table_in(w, env.private, &p.schema, &p.table)? else { return Ok(()) };
     let Some(tr) = t.triggers.iter().find(|tr| tr.name == p.trigger) else { return Ok(()) };
     if tr.disabled {
         return Ok(());
@@ -679,7 +729,7 @@ pub fn fire_pending(w: &mut WriteView, env: Env, p: &Pending) -> Result<()> {
 
 impl Pending {
     pub fn deferral(&self, w: &mut WriteView, env: Env) -> Result<Deferral> {
-        let t = env.shared.objects.table(w, env.private, &self.table)?;
+        let t = env.shared.objects.table_in(w, env.private, &self.schema, &self.table)?;
         Ok(t.and_then(|t| t.triggers.iter().find(|tr| tr.name == self.trigger).map(|tr| tr.defer)).unwrap_or(Deferral::Never))
     }
 }
@@ -716,9 +766,9 @@ fn check_list(p: &mut dyn PageRead, t: &Table, triggers: &[Trigger], view: bool)
         if !valid_kind {
             return Err(bad("has the wrong kind for its relation".into()));
         }
-        let funcs = catalog::load_functions(p, &tr.function)?;
+        let funcs = catalog::load_functions(p, &tr.function_schema, &tr.function)?;
         if !funcs.iter().any(|f| f.vars.list.is_empty() && f.is_trigger()) {
-            return Err(bad(format!("references missing trigger function \"{}()\"", tr.function)));
+            return Err(bad(format!("references missing trigger function \"{}.{}()\"", tr.function_schema, tr.function)));
         }
         if let Some((expr, _)) = &tr.when {
             let lookup = CatalogCollations::new(p);

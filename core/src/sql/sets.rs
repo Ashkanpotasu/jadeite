@@ -120,9 +120,9 @@ pub fn derived_with(visible: &str, names: &[Name], columns: Vec<ColumnInfo>, der
         return Err(sql_err_at("42P10", msg, pos));
     }
     let column = |(i, c): (usize, ColumnInfo)| {
-        let (collation_name, collation) = match derivs.get(i).map(|d| d.clone().into_implicit()) {
-            Some(Derivation::Implicit(nc)) if c.data_type.is_collatable() => (Some(nc.name.clone()), nc.collation.clone()),
-            _ => (None, Collation::default()),
+        let (collation_schema, collation_name, collation) = match derivs.get(i).map(|d| d.clone().into_implicit()) {
+            Some(Derivation::Implicit(nc)) if c.data_type.is_collatable() => (Some(nc.schema.clone()), Some(nc.name.clone()), nc.collation.clone()),
+            _ => (None, None, Collation::default()),
         };
         Column {
             name: names.get(i).map_or(c.name, |n| n.text.clone()),
@@ -131,6 +131,7 @@ pub fn derived_with(visible: &str, names: &[Name], columns: Vec<ColumnInfo>, der
             default: None,
             identity: None,
             sequence: None,
+            collation_schema,
             collation_name,
             collation,
         }
@@ -262,14 +263,14 @@ fn read_all(cx: Context, s: &Select, what: &str, t: &Table, kind: NodeKind, unty
         }
     }
     let outer = Select {
-        items: vec![SelectItem::All { table: None, pos: 0 }],
+        items: vec![SelectItem::All { schema: None, table: None, pos: 0 }],
         order: s.order.clone(),
         limit: s.limit.clone(),
         offset: s.offset.clone(),
         ..Select::default()
     };
     let node = Node { width: t.columns.len(), filter: None, kind };
-    let (mut plan, columns) = cx.select(&outer, &[], &[ScopeTable { visible: "", table: t, offset: 0 }], &[], Some(node))?;
+    let (mut plan, columns) = cx.select(&outer, &[], &[ScopeTable { schema: None, visible: "", table: t, offset: 0 }], &[], Some(node))?;
     plan.untyped = untyped;
     Ok((plan, columns))
 }

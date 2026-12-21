@@ -433,6 +433,8 @@ impl SelectPlan {
 
 /// Liść FROM znaleziony w katalogu.
 pub(crate) struct Leaf<'s> {
+    /// Schemat tabeli/widoku bez aliasu (`None` dla aliasów, CTE, podzapytań i funkcji w FROM).
+    pub(crate) schema: Option<String>,
     pub(crate) visible: &'s str,
     pub(crate) table: Arc<Table>,
     pub(crate) kind: NodeKind,
@@ -473,8 +475,8 @@ impl<'a> Context<'a> {
     fn using(&self, n: &Name, tables: &[ScopeTable], merged: &[Merged]) -> Result<Typed> {
         let b = Binder { outer: None, ..self.binder(tables, merged) };
         let found = match self.session.recorder() {
-            Some(r) => r.using(|| b.column(None, n)),
-            None => b.column(None, n),
+            Some(r) => r.using(|| b.column(None, None, n)),
+            None => b.column(None, None, n),
         };
         found.map_err(|e| match e {
             Error::Sql(s) if s.code == "42703" => {
@@ -485,32 +487,35 @@ impl<'a> Context<'a> {
     }
 
     fn table<'s>(&self, t: &'s TableRef) -> Result<Leaf<'s>> {
-        let visible = t.alias.as_deref().unwrap_or(&t.name.text);
-        let (table, kind) = if t.system {
-            let (table, rows) = self.session.system(&t.name)?;
-            (Arc::new(table), NodeKind::Rows(Arc::new(rows)))
-        } else if let Some(found) = if t.qualified { None } else { self.cte(&t.name)? } {
-            found
+        let visible = t.alias.as_deref().unwrap_or(&t.name.name.text);
+        let (schema, table, kind) = if t.system() {
+            let (table, rows) = self.session.system(&t.name.name)?;
+            (t.alias.is_none().then(|| "information_schema".to_string()), Arc::new(table), NodeKind::Rows(Arc::new(rows)))
+        } else if let Some((table, kind)) = if t.qualified() { None } else { self.cte(&t.name.name)? } {
+            (None, table, kind)
         } else {
-            let (table, kind) = match self.session.table(&t.name) {
+            let (rel_schema, rel_name, table, kind) = match self.session.table(&t.name) {
                 // jak w PostgreSQL: widok bez danych można wymienić w innym widoku, ale nie czytać
                 Ok(table) if table.materialized == Some(false) && self.session.recorder().is_none() => {
                     let msg = format!("materialized view \"{}\" has not been populated", table.name);
-                    return Err(sql_err_at("55000", msg, t.name.pos).with_hint("Use the REFRESH MATERIALIZED VIEW command."));
+                    return Err(sql_err_at("55000", msg, t.name.pos()).with_hint("Use the REFRESH MATERIALIZED VIEW command."));
                 }
-                Ok(table) => (table.clone(), NodeKind::Table(table)),
+                Ok(table) => (table.schema.clone(), table.name.clone(), table.clone(), NodeKind::Table(table)),
                 Err(Error::Sql(e)) if e.code == "42P01" => match self.session.view(&t.name)? {
-                    Some(v) => self.view(&v, visible, t.name.pos)?,
+                    Some(v) => {
+                        let (table, kind) = self.view(&v, visible, t.name.pos())?;
+                        (v.schema.clone(), v.name.clone(), table, kind)
+                    }
                     None => return Err(Error::Sql(e)),
                 },
                 Err(e) => return Err(e),
             };
             if let Some(r) = self.session.recorder() {
-                r.relation(&table, &t.name, visible, t.alias.is_some());
+                r.relation(&rel_schema, &rel_name, &table, t.name.pos(), visible, t.alias.is_some());
             }
-            (table, kind)
+            (t.alias.is_none().then_some(rel_schema), table, kind)
         };
-        Ok(Leaf { visible, table, kind, pos: t.name.pos })
+        Ok(Leaf { schema, visible, table, kind, pos: t.name.pos() })
     }
 
     /// Widok w FROM: jego zapytanie jak podzapytanie (bez dostępu do WITH i kolumn zapytania, które go czyta),
@@ -552,7 +557,7 @@ impl<'a> Context<'a> {
                         .iter()
                         .map(|l| {
                             offset += l.table.columns.len();
-                            ScopeTable { visible: l.visible, table: &l.table, offset: offset - l.table.columns.len() }
+                            ScopeTable { schema: l.schema.as_deref(), visible: l.visible, table: &l.table, offset: offset - l.table.columns.len() }
                         })
                         .collect();
                     let outer = self.binder(&scope, &[]);
@@ -574,7 +579,7 @@ impl<'a> Context<'a> {
                 } else {
                     NodeKind::Select(plan)
                 };
-                out.push(Leaf { visible, table, kind, pos });
+                out.push(Leaf { schema: None, visible, table, kind, pos });
                 Ok(())
             }
             From::Function(f) => {
@@ -584,20 +589,20 @@ impl<'a> Context<'a> {
                     .iter()
                     .map(|l| {
                         offset += l.table.columns.len();
-                        ScopeTable { visible: l.visible, table: &l.table, offset: offset - l.table.columns.len() }
+                        ScopeTable { schema: l.schema.as_deref(), visible: l.visible, table: &l.table, offset: offset - l.table.columns.len() }
                     })
                     .collect();
                 let (scan, mut columns, derivs) = srf::bind(&self.binder(&scope, &[]), f)?;
-                let visible = f.alias.as_ref().map_or(f.name.text.as_str(), |a| &a.text);
+                let visible = f.alias.as_ref().map_or(f.name.name.text.as_str(), |a| &a.text);
                 if let (true, Some(a)) = (scan.is_scalar(), &f.alias) {
                     columns[0].name = a.text.clone();
                 }
                 if scan.ordinality {
                     columns.push(ColumnInfo { name: "ordinality".into(), data_type: DataType::BigInt });
                 }
-                let pos = f.alias.as_ref().map_or(f.name.pos, |a| a.pos);
+                let pos = f.alias.as_ref().map_or(f.name.pos(), |a| a.pos);
                 let table = derived_with(visible, &f.columns, columns, &derivs, pos)?;
-                out.push(Leaf { visible, table, kind: NodeKind::Function(Arc::new(scan)), pos });
+                out.push(Leaf { schema: None, visible, table, kind: NodeKind::Function(Arc::new(scan)), pos });
                 Ok(())
             }
         }
@@ -827,12 +832,12 @@ pub fn bind_items_with_derivations(
     let mut untyped = Vec::new();
     for item in list {
         match item {
-            SelectItem::All { table: q, pos } => {
+            SelectItem::All { schema, table: q, pos } => {
                 let one;
                 let tables = match q {
                     None => b.tables,
                     Some(q) => {
-                        one = [*b.qualified(q).ok_or_else(|| b.no_table(q))?];
+                        one = [*b.qualified(schema.as_ref(), q).ok_or_else(|| b.no_table(schema.as_ref(), q))?];
                         &one[..]
                     }
                 };
@@ -847,7 +852,7 @@ pub fn bind_items_with_derivations(
                         Shown::Column(t, i) => {
                             let c = &t.table.columns[i];
                             let d = if c.ty.is_collatable() {
-                                Derivation::from_column(c.collation_name.as_deref(), &c.collation)
+                                Derivation::from_column(c.collation_schema.as_deref(), c.collation_name.as_deref(), &c.collation)
                             } else {
                                 Derivation::None
                             };
@@ -929,7 +934,13 @@ pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan
             }
             let locking = lock_plan(&s.locks, &[(leaf.visible, &leaf.kind, 0)]);
             let node = Node { width: leaf.table.columns.len(), filter: None, kind: leaf.kind };
-            let (mut plan, columns) = cx.select(s, targets, &[ScopeTable { visible: leaf.visible, table: &leaf.table, offset: 0 }], &[], Some(node))?;
+            let (mut plan, columns) = cx.select(
+                s,
+                targets,
+                &[ScopeTable { schema: leaf.schema.as_deref(), visible: leaf.visible, table: &leaf.table, offset: 0 }],
+                &[],
+                Some(node),
+            )?;
             plan.locking = locking;
             return Ok((plan, columns));
         }
@@ -957,11 +968,11 @@ pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan
             lock_plan(&s.locks, &described)
         }
     };
-    for Leaf { visible, table, kind, pos } in &mut leaves {
+    for Leaf { schema, visible, table, kind, pos } in &mut leaves {
         if !visible.is_empty() && tables.iter().any(|t| t.visible == *visible) {
             return Err(sql_err_at("42712", format!("table name \"{visible}\" specified more than once"), *pos));
         }
-        tables.push(ScopeTable { visible, table, offset });
+        tables.push(ScopeTable { schema: schema.as_deref(), visible, table, offset });
         kinds.push(std::mem::replace(kind, NodeKind::Rows(Arc::default())));
         offset += table.columns.len();
     }
@@ -1218,7 +1229,7 @@ fn listed_typed(
         Expr::String(_) | Expr::Boolean(_) | Expr::Null => {
             Err(sql_err_at("42601", format!("non-integer constant in {what}"), o.pos))
         }
-        Expr::Column { table: None, name }
+        Expr::Column { schema: None, table: None, name }
             if columns.iter().any(|c| c.name == name.text)
                 && (what == "ORDER BY" || !b.has_column(&name.text)) =>
         {

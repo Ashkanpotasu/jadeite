@@ -434,15 +434,20 @@ public final class JadeiteConnection implements Connection {
     @Override
     public void setSchema(String schema) throws SQLException {
         checkOpen();
-        if (schema != null && !schema.equals("public")) {
-            throw unsupported("Schemas other than public");
+        String sql = schema == null
+                ? "SET search_path = DEFAULT"
+                : "SET search_path = \"" + schema.replace("\"", "\"\"") + "\"";
+        try (Statement st = createStatement()) {
+            st.execute(sql);
         }
     }
 
     @Override
     public String getSchema() throws SQLException {
         checkOpen();
-        return "public";
+        try (Statement st = createStatement(); ResultSet rs = st.executeQuery("SELECT current_schema()")) {
+            return rs.next() ? rs.getString(1) : null;
+        }
     }
 
     @Override

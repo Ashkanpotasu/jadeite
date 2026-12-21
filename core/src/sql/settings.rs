@@ -3,16 +3,22 @@
 //! Nazwy, wartości domyślne, zakresy i komunikaty błędów jak w PostgreSQL z pgvector.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::rowlock::{self, Locks};
 
-use super::ast::Statement;
+use super::ast::{SetArg, Statement};
 use super::exec::{ColumnInfo, Rows};
 use super::types::{DataType, Value};
 use super::zone::SessionZone;
 use crate::SyncMode;
 use crate::error::{Error, Result, sql_err};
+
+/// Domyślna ścieżka wyszukiwania schematów (jak w PostgreSQL: `"$user", public`).
+pub(crate) fn default_search_path() -> &'static Arc<[String]> {
+    static DEFAULT: OnceLock<Arc<[String]>> = OnceLock::new();
+    DEFAULT.get_or_init(|| Arc::from(["$user".to_string(), "public".to_string()]))
+}
 
 /// Wartości parametrów jednej sesji (albo transakcji – `SET LOCAL`).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -22,6 +28,8 @@ pub struct Settings {
     pub(crate) zone: Option<Arc<SessionZone>>,
     /// `synchronous_commit`; `None` = tryb, z którym otwarto bazę ([`SyncMode`]).
     pub(crate) sync_commit: Option<&'static str>,
+    /// `search_path`; `None` = domyślne `["$user", "public"]`.
+    pub(crate) search_path: Option<Arc<[String]>>,
 }
 
 /// Parametry `hnsw.*`.
@@ -53,7 +61,7 @@ impl Default for Hnsw {
 }
 
 /// Parametry, które znamy (jak w PostgreSQL wielkość liter nie ma znaczenia).
-const NAMES: [&str; 6] = ["TimeZone", "synchronous_commit", "hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier"];
+const NAMES: [&str; 7] = ["TimeZone", "synchronous_commit", "search_path", "hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier"];
 
 /// Nazwa znanego parametru albo błąd jak w PostgreSQL.
 pub(crate) fn lookup(name: &str) -> Result<&'static str> {
@@ -142,7 +150,119 @@ fn sync_commit(name: &str, value: &str) -> Result<&'static str> {
     })
 }
 
+/// Rozdziela listę identyfikatorów rozdzielonych przecinkami (np. `'app, "$user", "My,Schema"'`), jak w PostgreSQL.
+pub(crate) fn parse_ident_list(s: &str) -> Result<Vec<String>> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut chars = trimmed.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+            chars.next();
+        }
+        let name = if chars.peek() == Some(&'"') {
+            chars.next();
+            let mut ident = String::new();
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        ident.push('"');
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    ident.push(c);
+                }
+            }
+            if !closed || ident.is_empty() {
+                return Err(sql_err("42602", "invalid list syntax in parameter \"search_path\""));
+            }
+            ident
+        } else {
+            let mut ident = String::new();
+            while let Some(&c) = chars.peek() {
+                if c == ',' || c.is_ascii_whitespace() {
+                    break;
+                }
+                if c == '"' {
+                    return Err(sql_err("42602", "invalid list syntax in parameter \"search_path\""));
+                }
+                ident.push(c.to_ascii_lowercase());
+                chars.next();
+            }
+            if ident.is_empty() {
+                return Err(sql_err("42602", "invalid list syntax in parameter \"search_path\""));
+            }
+            ident
+        };
+        if name.contains('\0') {
+            return Err(sql_err("42602", "invalid list syntax in parameter \"search_path\""));
+        }
+        out.push(name);
+        while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+            chars.next();
+        }
+        match chars.next() {
+            None => break,
+            Some(',') => {}
+            Some(_) => return Err(sql_err("42602", "invalid list syntax in parameter \"search_path\"")),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_search_path(values: &[SetArg]) -> Result<Option<Arc<[String]>>> {
+    if values.is_empty() {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for v in values {
+        match v {
+            SetArg::Ident(s) => out.push(s.clone()),
+            SetArg::String(s) => {
+                // jeśli wartość jest jednym ciągiem w apostrofach, PostgreSQL dzieli go po przecinkach
+                if values.len() == 1 {
+                    out.extend(parse_ident_list(s)?);
+                } else {
+                    if s.contains('\0') {
+                        return Err(sql_err("42602", "invalid list syntax in parameter \"search_path\""));
+                    }
+                    out.push(s.clone());
+                }
+            }
+        }
+    }
+    Ok(Some(Arc::from(out)))
+}
+
+fn format_search_path(path: &[String]) -> String {
+    let needs_quote = |s: &str| {
+        s.is_empty()
+            || !s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+            || !s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    path.iter()
+        .map(|s| if needs_quote(s) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.clone() })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 impl Settings {
+    /// Aktywna ścieżka wyszukiwania schematów.
+    pub(crate) fn search_path(&self) -> &[String] {
+        self.search_path.as_deref().unwrap_or_else(|| default_search_path())
+    }
+
+    /// Tani uchwyt `Arc` do ścieżki wyszukiwania (dla kluczy pamięci planów).
+    pub(crate) fn search_path_key(&self) -> Arc<[String]> {
+        self.search_path.clone().unwrap_or_else(|| default_search_path().clone())
+    }
+
     /// Czy commit czeka, aż dane będą na dysku? `sync` = tryb, z którym otwarto bazę.
     pub(crate) fn waits_for_disk(&self, sync: SyncMode) -> bool {
         self.sync_commit.map_or(sync == SyncMode::Full, |v| v != "off")
@@ -153,6 +273,7 @@ impl Settings {
         Ok(match lookup(name)? {
             "synchronous_commit" => self.sync_commit.unwrap_or(if sync == SyncMode::Full { "on" } else { "off" }).into(),
             "TimeZone" => self.zone.as_ref().map_or("UTC", |z| &z.name).into(),
+            "search_path" => format_search_path(self.search_path()),
             "hnsw.ef_search" => self.hnsw.ef_search.to_string(),
             "hnsw.iterative_scan" => match self.hnsw.iterative_scan {
                 IterativeScan::Off => "off",
@@ -166,8 +287,12 @@ impl Settings {
     }
 
     /// `SET nazwa = wartości` (pusta lista = `DEFAULT`). Przy błędzie nic się nie zmienia.
-    pub(crate) fn set(&mut self, name: &str, values: &[String]) -> Result<()> {
+    pub(crate) fn set(&mut self, name: &str, values: &[SetArg]) -> Result<()> {
         let key = lookup(name)?;
+        if key == "search_path" {
+            self.search_path = parse_search_path(values)?;
+            return Ok(());
+        }
         let default = Hnsw::default();
         let value = match values {
             [] => None,
@@ -420,7 +545,7 @@ mod tests {
 
     fn set(name: &str, v: &str) -> std::result::Result<String, String> {
         let mut s = Settings::default();
-        s.set(name, &[v.to_string()]).map_err(|e| match e {
+        s.set(name, &[SetArg::String(v.to_string())]).map_err(|e| match e {
             Error::Sql(e) => format!("{} {}", e.code, e.message),
             e => e.to_string(),
         })?;
@@ -444,15 +569,20 @@ mod tests {
             Err("22023 0.5 is outside the valid range for parameter \"hnsw.scan_mem_multiplier\" (1 .. 1000)".into())
         );
         assert_eq!(set("hnsw.foo", "1").unwrap_err()[..5], *"42602");
-        assert_eq!(set("search_path", "x").unwrap_err()[..5], *"0A000");
+        assert_eq!(set("work_mem", "4MB").unwrap_err()[..5], *"0A000");
+        assert_eq!(set("search_path", "app, public"), Ok("app, public".into()));
+        assert_eq!(set("search_path", ""), Ok("".into()));
+        assert_eq!(set("search_path", "\"$user\", \"My,Schema\""), Ok("\"$user\", \"My,Schema\"".into()));
         assert_eq!(set("Synchronous_Commit", "OFF"), Ok("off".into()));
         assert_eq!(set("synchronous_commit", "true"), Ok("on".into()));
         assert_eq!(set("synchronous_commit", "local"), Ok("local".into()));
         assert_eq!(set("synchronous_commit", "maybe"), Err("22023 invalid value for parameter \"synchronous_commit\": \"maybe\"".into()));
         let mut s = Settings::default();
-        assert!(s.set("hnsw.ef_search", &["1".into(), "2".into()]).is_err());
-        s.set("hnsw.ef_search", &["5".into()]).unwrap();
+        assert!(s.set("hnsw.ef_search", &[SetArg::String("1".into()), SetArg::String("2".into())]).is_err());
+        s.set("hnsw.ef_search", &[SetArg::String("5".into())]).unwrap();
+        s.set("search_path", &[SetArg::Ident("app".into())]).unwrap();
         s.set("hnsw.ef_search", &[]).unwrap();
+        s.set("search_path", &[]).unwrap();
         assert_eq!(s, Settings::default());
     }
 }

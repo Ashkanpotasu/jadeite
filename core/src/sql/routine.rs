@@ -10,7 +10,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::ast::{ArgMode, CreateFunction, Expr, FunctionRef, Language, Name, ReturnType, RoutineKind, Select, SelectItem, Statement, Volatility};
+use super::ast::{ArgMode, CreateFunction, Expr, FunctionRef, Language, Name, ObjectName, ReturnType, RoutineKind, Select, SelectItem, Statement, Volatility};
 use super::catalog::{self, CatalogCollations};
 use super::ddl::CASCADE_HINT;
 use super::exec::{self, Env, set_detail};
@@ -139,13 +139,14 @@ impl Param {
 
 /// Definicja funkcji bez treści.
 pub struct Header {
+    pub schema: String,
     pub name: String,
     pub params: Vec<Param>,
     pub returns: ReturnType,
     /// Wynik ma dowolną liczbę wierszy (`SETOF`, `TABLE`).
     pub set: bool,
-    /// Tabela albo widok, którego wiersz zwraca funkcja (`RETURNS [SETOF] tabela`).
-    pub row_of: Option<String>,
+    /// Tabela albo widok, którego wiersz zwraca funkcja (`RETURNS [SETOF] (schemat, tabela)`).
+    pub row_of: Option<(String, String)>,
 }
 
 impl Header {
@@ -155,8 +156,9 @@ impl Header {
     }
 }
 
-/// Funkcja zapisana w katalogu. Nazwa i typy argumentów razem są niepowtarzalne (jak w PostgreSQL).
+/// Funkcja zapisana w katalogu. Schemat, nazwa i typy argumentów razem są niepowtarzalne (jak w PostgreSQL).
 pub struct Function {
+    pub schema: String,
     /// Parametry wejściowe.
     pub vars: Vars,
     /// Wszystkie parametry, w kolejności z definicji.
@@ -164,7 +166,7 @@ pub struct Function {
     pub return_type: ReturnType,
     pub returns: DataType,
     pub set: bool,
-    pub row_of: Option<String>,
+    pub row_of: Option<(String, String)>,
     /// Kolumny wyniku (jedna, gdy wynikiem jest wartość). Przy `row_of` uzupełnia je katalog: zależą od tabeli.
     pub outs: Arc<plpgsql::Shape>,
     pub volatility: Volatility,
@@ -298,7 +300,7 @@ impl Function {
             ReturnType::Value(t) => t,
             _ => DataType::Text,
         };
-        let Header { name, params, set, row_of, .. } = head;
+        let Header { schema, name, params, set, row_of, .. } = head;
         for (p, _) in params.iter().filter_map(|p| p.default.as_ref()) {
             direct_writes |= p.sequences;
             parser::collect_calls(&p.stmt, &mut calls, &mut tables);
@@ -315,7 +317,7 @@ impl Function {
         let inputs = params.iter().filter(|p| p.mode.is_input()).map(|p| (p.name.clone(), p.ty)).collect();
         let vars = Vars { owner: name, list: inputs };
         let outs = Arc::new(outs);
-        Ok(Function { vars, params, return_type, returns, set, row_of, outs, volatility, strict, language, body, direct_writes, calls, tables, code })
+        Ok(Function { schema, vars, params, return_type, returns, set, row_of, outs, volatility, strict, language, body, direct_writes, calls, tables, code })
     }
 
     /// Czy wynik to wiersze (kilka kolumn albo wiele wierszy), a nie jedna wartość?
@@ -330,7 +332,7 @@ impl Function {
 
     /// Typ wyniku do komunikatów.
     fn declared(&self) -> String {
-        declared(self.return_type, self.row_of.as_deref()).into()
+        declared(self.return_type, self.row_of.as_ref().map(|(_, n)| n.as_str())).into()
     }
 
     pub fn is_void(&self) -> bool {
@@ -356,6 +358,20 @@ impl Function {
     /// `nazwa(typy)`, jak w komunikatach PostgreSQL.
     pub fn signature(&self) -> String {
         signature(self.name(), self.types())
+    }
+
+    /// `schemat.nazwa(typy)` (jednoznaczna identyfikacja między schematami).
+    pub fn qualified_signature(&self) -> String {
+        format!("{}.{}", parser::quote_ident(&self.schema), signature(self.name(), self.types()))
+    }
+
+    /// `nazwa(typy)` w schemacie `public`, inaczej `schemat.nazwa(typy)` (do komunikatów użytkownika).
+    pub fn display_signature(&self) -> String {
+        if self.schema == catalog::DEFAULT_SCHEMA {
+            self.signature()
+        } else {
+            self.qualified_signature()
+        }
     }
 }
 
@@ -406,7 +422,7 @@ fn parse_sql_body(body: &str, head: &Header) -> Result<(Code, bool, Vec<String>,
     let mut stmts = parser::parse_many(body)?;
     let is_proc = head.returns == ReturnType::Procedure;
     if stmts.is_empty() && (!is_proc || head.has_outputs()) {
-        let shown = declared(head.returns, head.row_of.as_deref());
+        let shown = declared(head.returns, head.row_of.as_ref().map(|(_, n)| n.as_str()));
         let mut e = sql_err("42P13", format!("return type mismatch in function declared to return {shown}"));
         set_detail(&mut e, "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.".into());
         return Err(e);
@@ -742,10 +758,14 @@ fn default_value(b: &Binder, value: &Parsed) -> Result<Typed> {
 }
 
 /// Wiąże `CALL`: procedura i wartości jej parametrów wejściowych. Argumentów `OUT` nikt nie liczy.
-pub fn bind_procedure(b: &Binder, name: &Name, args: &[Expr], variadic: bool) -> Result<(Arc<Function>, Vec<Bound>)> {
-    let list = b.session.map_or_else(|| Ok(Arc::default()), |s| s.functions(&name.text))?;
+pub fn bind_procedure(b: &Binder, name: &ObjectName, args: &[Expr], variadic: bool) -> Result<(Arc<Function>, Vec<Bound>)> {
+    let shown = match &name.schema {
+        Some(s) => format!("{}.{}", s.text, name.name.text),
+        None => name.name.text.clone(),
+    };
+    let list = b.session.map_or_else(|| Ok(Arc::default()), |s| s.functions(name.schema_str(), &name.name.text))?;
     let call = b.call_args(args, variadic)?;
-    choose_procedure(&name.text, &list, &call)?.bind(b, call.args)
+    choose_procedure(&shown, &list, &call)?.bind(b, call.args)
 }
 
 /// Wywołanie `func`, która zwraca jedną wartość.
@@ -891,7 +911,7 @@ pub(crate) fn line_of_byte(text: &str, byte_pos: usize) -> u32 {
 
 /// Definicja bloku `DO`: bez parametrów.
 pub fn inline_block() -> Header {
-    Header { name: "inline_code_block".into(), params: Vec::new(), returns: ReturnType::Procedure, set: false, row_of: None }
+    Header { schema: catalog::DEFAULT_SCHEMA.into(), name: "inline_code_block".into(), params: Vec::new(), returns: ReturnType::Procedure, set: false, row_of: None }
 }
 
 /// Co jest właśnie w trakcie pracy, od najnowszego: instrukcja woła funkcję, ta wykonuje kolejną instrukcję, ta uruchamia wyzwalacz...
@@ -903,8 +923,9 @@ pub struct InUse<'a> {
 
 enum Reading<'a> {
     Statement(&'a Statement),
-    Table(&'a str),
-    Tables(Arc<[String]>),
+    Table(&'a str, &'a str),
+    Tables(Arc<[(String, String)]>),
+    Unqualified(Arc<[String]>),
 }
 
 impl<'a> InUse<'a> {
@@ -912,37 +933,43 @@ impl<'a> InUse<'a> {
         InUse { what: Reading::Statement(s), outer }
     }
 
-    pub fn table(name: &'a str, outer: Option<&'a InUse<'a>>) -> InUse<'a> {
-        InUse { what: Reading::Table(name), outer }
+    pub fn table(schema: &'a str, name: &'a str, outer: Option<&'a InUse<'a>>) -> InUse<'a> {
+        InUse { what: Reading::Table(schema, name), outer }
     }
 
-    pub fn tables(names: Arc<[String]>, outer: Option<&'a InUse<'a>>) -> InUse<'a> {
+    pub fn tables(names: Arc<[(String, String)]>, outer: Option<&'a InUse<'a>>) -> InUse<'a> {
         InUse { what: Reading::Tables(names), outer }
     }
 
-    /// Czy któraś z tych instrukcji używa tabeli: wprost, przez widok albo przez kaskadę klucza obcego?
-    pub fn contains(&self, w: &mut WriteView, table: &str) -> Result<bool> {
-        // tabele, od których kaskada dochodzi do `table`
-        let mut parents = vec![table.to_string()];
+    /// Czy któraś z tych instrukcji używa tabeli `(schema, table)`: wprost, przez widok albo przez kaskadę klucza obcego?
+    pub fn contains(&self, w: &mut WriteView, schema: &str, table: &str) -> Result<bool> {
+        // tabele, od których kaskada dochodzi do `(schema, table)`
+        let mut parents = vec![(schema.to_string(), table.to_string())];
         let mut i = 0;
         while i < parents.len() {
-            if let Some(t) = catalog::load(&mut *w, &parents[i])? {
+            let (ps, pt) = (parents[i].0.clone(), parents[i].1.clone());
+            if let Some(t) = catalog::load(&mut *w, &ps, &pt)? {
                 for f in &t.foreign {
-                    if !parents.contains(&f.table) {
-                        parents.push(f.table.clone());
+                    let key = (f.schema.clone(), f.table.clone());
+                    if !parents.contains(&key) {
+                        parents.push(key);
                     }
                 }
             }
             i += 1;
         }
+        let target = (schema.to_string(), table.to_string());
         let mut next = Some(self);
         while let Some(u) = next {
-            let (mut names, mut cascades) = (Vec::new(), false);
+            let (mut refs, mut cascades) = (Vec::<(Option<String>, String)>::new(), false);
             match &u.what {
-                Reading::Table(t) => names.push((*t).to_string()),
-                Reading::Tables(list) => names.extend(list.iter().cloned()),
+                Reading::Table(s, t) => refs.push((Some((*s).to_string()), (*t).to_string())),
+                Reading::Tables(list) => refs.extend(list.iter().map(|(s, t)| (Some(s.clone()), t.clone()))),
+                Reading::Unqualified(list) => refs.extend(list.iter().map(|t| (None, t.clone()))),
                 Reading::Statement(s) => {
+                    let mut names = Vec::new();
                     parser::collect_calls(s, &mut Vec::new(), &mut names);
+                    refs.extend(names.into_iter().map(|n| (None, n)));
                     cascades = match s {
                         Statement::Update(_) | Statement::Delete { .. } | Statement::Merge(_) | Statement::With { .. } => true,
                         Statement::Insert(ins) => ins.on_conflict.is_some(),
@@ -951,14 +978,29 @@ impl<'a> InUse<'a> {
                 }
             }
             let mut i = 0;
-            while i < names.len() {
-                if names[i] == table || (cascades && parents.contains(&names[i])) {
+            while i < refs.len() {
+                let (cur_schema, cur_name) = (refs[i].0.clone(), refs[i].1.clone());
+                let matches_target = cur_schema.as_deref().is_none_or(|s| s == target.0) && cur_name == target.1;
+                let matches_parent = cascades && parents.iter().any(|(ps, pt)| cur_schema.as_deref().is_none_or(|s| s == ps) && cur_name == *pt);
+                if matches_target || matches_parent {
                     return Ok(true);
                 }
-                if let Some(v) = catalog::load_view(&mut *w, &names[i])? {
-                    for d in v.deps {
-                        if !names.contains(&d.relation) {
-                            names.push(d.relation);
+                if let Some(s) = cur_schema {
+                    if let Some(v) = catalog::load_view(&mut *w, &s, &cur_name)? {
+                        for d in v.deps {
+                            let dep = (Some(d.schema), d.relation);
+                            if !refs.contains(&dep) {
+                                refs.push(dep);
+                            }
+                        }
+                    }
+                } else {
+                    for v in catalog::load_all_views(&mut *w)?.into_iter().filter(|v| v.name == cur_name) {
+                        for d in v.deps {
+                            let dep = (Some(d.schema), d.relation);
+                            if !refs.contains(&dep) {
+                                refs.push(dep);
+                            }
                         }
                     }
                 }
@@ -1023,7 +1065,7 @@ impl<'a> Host<'a> {
 
     /// Ogniwo listy [`InUse`] dla zapytania, które właśnie woła funkcję.
     fn link(&self) -> Option<InUse<'_>> {
-        self.reading.as_ref().map(|t| InUse { what: Reading::Tables(t.clone()), outer: self.in_use })
+        self.reading.as_ref().map(|t| InUse { what: Reading::Unqualified(t.clone()), outer: self.in_use })
     }
 
     /// Wykonuje procedurę (`CALL`).
@@ -1262,7 +1304,7 @@ impl<'a> Host<'a> {
                     read_only_fn: ro,
                     in_use: Some(&in_use),
                 };
-                let session = Session::new(&mut *source, &self.shared.objects, self.private, false);
+                let session = Session::new(&mut *source, &self.shared.objects, self.private, false).with_search_path(settings.search_path());
                 let (plan, columns) = plan::select(Context { vars: Some(&live), ..env.context(&session) }, s, &[]).map_err(|e| e.add_context(ctx()))?;
                 if is_last && wanted {
                     check_result(f, &columns).map_err(|e| e.add_context(ctx()))?;
@@ -1287,14 +1329,14 @@ impl<'a> Host<'a> {
         let cached = parsed.reusable && !self.private && !source.has_private_schema();
         if cached
             && let Some(k) = &*parsed.plan.read().unwrap_or_else(|e| e.into_inner())
-            && k.key.fits(version, &settings.zone, &[])
+            && k.key.fits(version, &settings.zone, settings.search_path(), &[])
         {
             return Ok(k.plan.clone());
         }
         let clock = OnceCell::from(now);
         let env = Env { shared: self.shared, params: &[], now: &clock, private: self.private, settings, ctes: None, changes: None, deferred: self.deferred, vars: None, tx_control: false, read_only_fn: self.read_only_fn, in_use: self.in_use };
         let writer = source.is_writable() && !self.read_only_fn;
-        let session = Session::new(source, &self.shared.objects, self.private, writer);
+        let session = Session::new(source, &self.shared.objects, self.private, writer).with_search_path(settings.search_path());
         let (plan, columns) = plan::select(Context { vars: Some(&f.vars), ..env.context(&session) }, query(parsed), &[])?;
         // tabela zmieniona od utworzenia funkcji mogła zmienić typ wyniku
         check_result(f, &columns)?;
@@ -1305,7 +1347,7 @@ impl<'a> Host<'a> {
         }
         let plan = Arc::new(plan);
         if cached && !volatile && seqs.is_empty() {
-            let key = PlanKey::new(version, &settings.zone, &[]);
+            let key = PlanKey::new(version, &settings.zone, &settings.search_path_key(), &[]);
             *parsed.plan.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(SharedPlan { key, plan: plan.clone(), columns: columns.into(), clock: false }));
         }
         Ok(plan)
@@ -1384,27 +1426,43 @@ fn check_result(f: &Function, columns: &[super::exec::ColumnInfo]) -> Result<()>
 
 pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     let name = &c.name;
-    if is_builtin(&name.text) {
-        let msg = format!("cannot create function \"{}\": built-in functions cannot be overloaded yet", name.text);
-        return Err(sql_err_at("0A000", msg, name.pos));
+    let schema = super::ddl::target_schema(w, env, name)?;
+    if is_builtin(&name.name.text) && name.schema.is_none() {
+        let msg = format!("cannot create function \"{}\": built-in functions cannot be overloaded yet", name.name.text);
+        return Err(sql_err_at("0A000", msg, name.pos()));
     }
     if c.args.iter().filter(|a| a.mode.is_input()).count() > MAX_ARGS {
-        return Err(sql_err_at("54023", format!("functions cannot have more than {MAX_ARGS} arguments"), name.pos));
+        return Err(sql_err_at("54023", format!("functions cannot have more than {MAX_ARGS} arguments"), name.pos()));
     }
-    let mut new = Function::new(header(c)?, c.volatility, c.strict, c.language, c.body.clone()).map_err(without_position)?;
-    if let Some(relation) = &c.row_of {
-        let shape = catalog::row_shape(w, &relation.text)?;
-        new.outs = Arc::new(shape.ok_or_else(|| sql_err_at("42704", format!("type \"{}\" does not exist", relation.text), relation.pos))?);
+    let row_of = match &c.row_of {
+        Some(relation) => {
+            if let Some(t) = env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), relation)? {
+                Some(((t.schema.clone(), t.name.clone()), t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect::<Vec<_>>()))
+            } else if let Some(v) = env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), relation)? {
+                Some(((v.schema.clone(), v.name.clone()), v.columns.iter().map(|c| (c.name.clone(), c.data_type)).collect::<Vec<_>>()))
+            } else {
+                return Err(sql_err_at("42704", format!("type \"{}\" does not exist", relation.name.text), relation.pos()));
+            }
+        }
+        None => None,
+    };
+    let (row_of_key, row_shape) = match row_of {
+        Some((k, s)) => (Some(k), Some(s)),
+        None => (None, None),
+    };
+    let mut new = Function::new(header(c, schema.clone(), row_of_key)?, c.volatility, c.strict, c.language, c.body.clone()).map_err(without_position)?;
+    if let Some(shape) = row_shape {
+        new.outs = Arc::new(shape);
     }
-    let mut variants = catalog::load_functions(&mut *w, &name.text)?;
+    let mut variants = catalog::load_functions(&mut *w, &schema, &name.name.text)?;
     let old = variants.iter().position(|f| f.types().eq(new.types())).map(|i| variants.swap_remove(i));
     if let Some(old) = &old {
         if !c.or_replace {
             let kind = if new.is_procedure() { "procedure" } else { "function" };
-            return Err(sql_err_at("42723", format!("{kind} \"{}\" already exists with same argument types", name.text), name.pos));
+            return Err(sql_err_at("42723", format!("{kind} \"{}\" already exists with same argument types", name.name.text), name.pos()));
         }
         if old.is_procedure() != new.is_procedure() {
-            return Err(sql_err_at("42809", format!("cannot change routine kind of \"{}\"", name.text), name.pos));
+            return Err(sql_err_at("42809", format!("cannot change routine kind of \"{}\"", name.name.text), name.pos()));
         }
         let hint = format!("Use DROP {} {} first.", if old.is_procedure() { "PROCEDURE" } else { "FUNCTION" }, old.signature());
         if (old.return_type, old.set, &old.row_of) != (new.return_type, new.set, &new.row_of) {
@@ -1438,7 +1496,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     // treść może wołać tę samą funkcję, więc najpierw zapis, potem sprawdzenie; błąd i tak cofa całą instrukcję
     catalog::save_function(w, &new)?;
     let _guard = Guard::new();
-    let session = Session::new(w, &env.shared.objects, true, false);
+    let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path());
     let env = Env { params: &[], ctes: None, ..env };
     check_defaults(&new, env, &session)?;
     match &new.code {
@@ -1462,24 +1520,24 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     drop(session);
     // Widoki i tabele zapamiętują funkcję tekstem, więc lepiej pasujący wariant po cichu zmieniłby ich znaczenie.
     if captures && let Some(d) = dependents(w, env, &new)?.into_iter().find(|d| !before.contains(d)) {
-        let msg = format!("cannot create function {}: {d} would start to use it", new.signature());
-        return Err(sql_err_at("0A000", msg, name.pos));
+        let msg = format!("cannot create function {}: {d} would start to use it", new.display_signature());
+        return Err(sql_err_at("0A000", msg, name.pos()));
     }
     if let Some(old) = &old
         && !(same_defaults && old.body == new.body && old.language == new.language && old.volatility == new.volatility && old.strict == new.strict)
     {
-        rebuild_indexes(w, env, &name.text)?;
+        rebuild_indexes(w, env, &schema, &name.name.text)?;
     }
     Ok(())
 }
 
 /// Definicja z `CREATE FUNCTION` po sprawdzeniu reguł PostgreSQL. Parametry typów (`varchar(10)`) są w niej pomijane.
-fn header(c: &CreateFunction) -> Result<Header> {
+fn header(c: &CreateFunction, schema: String, row_of: Option<(String, String)>) -> Result<Header> {
     let bad = |msg: String, pos: usize| Err(sql_err_at("42P13", msg, pos));
     let name = &c.name;
     let mut params: Vec<Param> = Vec::with_capacity(c.args.len());
     for a in &c.args {
-        let (text, pos) = a.name.as_ref().map_or(("", name.pos), |n| (n.text.as_str(), n.pos));
+        let (text, pos) = a.name.as_ref().map_or(("", name.pos()), |n| (n.text.as_str(), n.pos));
         // ta sama nazwa może się powtórzyć tylko jako wejście i kolumna wyniku funkcji w języku, który ich nie miesza; u nas nigdy
         if !text.is_empty() && params.iter().any(|p| p.name == text) {
             return bad(format!("parameter name \"{text}\" used more than once"), pos);
@@ -1511,20 +1569,20 @@ fn header(c: &CreateFunction) -> Result<Header> {
     let declared_type = c.returns.map(|r| if let ReturnType::Value(t) = r { ReturnType::Value(t.general()) } else { r });
     let returns = match (declared_type, implied) {
         (Some(ReturnType::Procedure), _) => ReturnType::Procedure,
-        (Some(r), Some(i)) if r != i || c.row_of.is_some() => {
-            return bad(format!("function result type must be {} because of OUT parameters", declared(i, None)), name.pos);
+        (Some(r), Some(i)) if r != i || row_of.is_some() => {
+            return bad(format!("function result type must be {} because of OUT parameters", declared(i, None)), name.pos());
         }
-        (Some(ReturnType::Record), None) if c.row_of.is_none() => {
-            let e = sql_err_at("0A000", "a function returning record must have OUT parameters (or use RETURNS TABLE)", name.pos);
+        (Some(ReturnType::Record), None) if row_of.is_none() => {
+            let e = sql_err_at("0A000", "a function returning record must have OUT parameters (or use RETURNS TABLE)", name.pos());
             return Err(e.with_hint("A column definition list in the query is not supported yet."));
         }
         (Some(ReturnType::Void | ReturnType::Trigger), _) if c.set => {
-            return Err(sql_err_at("0A000", "SETOF void and SETOF trigger are not supported", name.pos));
+            return Err(sql_err_at("0A000", "SETOF void and SETOF trigger are not supported", name.pos()));
         }
         (Some(r), _) | (None, Some(r)) => r,
-        (None, None) => return bad("function result type must be specified".into(), name.pos),
+        (None, None) => return bad("function result type must be specified".into(), name.pos()),
     };
-    Ok(Header { name: name.text.clone(), params, returns, set: c.set, row_of: c.row_of.as_ref().map(|n| n.text.clone()) })
+    Ok(Header { schema, name: name.name.text.clone(), params, returns, set: c.set, row_of })
 }
 
 /// Wiąże wartości domyślne parametrów, żeby błąd wyszedł przy tworzeniu funkcji.
@@ -1550,11 +1608,13 @@ fn check_defaults(f: &Function, env: Env, session: &Session) -> Result<()> {
 }
 
 /// Przed usunięciem tabeli albo widoku: funkcje, które zwracają jej wiersz, znikają razem z nią (`CASCADE`) albo nie pozwalają jej usunąć.
-pub fn before_relation_drop(w: &mut WriteView, env: Env, relation: &str, kind: &str, cascade: bool) -> Result<()> {
-    for f in catalog::load_all_functions(&mut *w)?.into_iter().filter(|f| f.row_of.as_deref() == Some(relation)) {
+pub fn before_relation_drop(w: &mut WriteView, env: Env, schema: &str, relation: &str, kind: &str, cascade: bool) -> Result<()> {
+    let want = (schema.to_string(), relation.to_string());
+    for f in catalog::load_all_functions(&mut *w)?.into_iter().filter(|f| f.row_of.as_ref() == Some(&want)) {
         if !cascade {
-            let e = sql_err("2BP01", format!("cannot drop {kind} {relation} because other objects depend on it"));
-            return Err(e.with_detail(format!("function {} depends on type {relation}", f.signature())).with_hint(CASCADE_HINT));
+            let shown = catalog::display_object(schema, relation);
+            let e = sql_err("2BP01", format!("cannot drop {kind} {shown} because other objects depend on it"));
+            return Err(e.with_detail(format!("function {} depends on type {shown}", f.display_signature())).with_hint(CASCADE_HINT));
         }
         drop_dependents(w, env, &f, true)?;
         catalog::drop_function(w, &f)?;
@@ -1563,15 +1623,27 @@ pub fn before_relation_drop(w: &mut WriteView, env: Env, relation: &str, kind: &
 }
 
 /// Zmiana nazwy tabeli albo widoku, którego wiersz zwraca funkcja.
-pub fn before_relation_rename(w: &mut WriteView, relation: &str, new: &str) -> Result<()> {
-    for mut f in catalog::load_all_functions(&mut *w)?.into_iter().filter(|f| f.row_of.as_deref() == Some(relation)) {
-        f.row_of = Some(new.into());
+pub fn before_relation_rename(w: &mut WriteView, schema: &str, relation: &str, new: &str) -> Result<()> {
+    let want = (schema.to_string(), relation.to_string());
+    for mut f in catalog::load_all_functions(&mut *w)?.into_iter().filter(|f| f.row_of.as_ref() == Some(&want)) {
+        f.row_of = Some((schema.to_string(), new.into()));
         catalog::save_function(w, &f)?;
     }
     Ok(())
 }
 
-pub fn drop_functions(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exists: bool, cascade: bool, kind: RoutineKind) -> Result<()> {
+/// Przeniesienie tabeli albo widoku do innego schematu.
+pub fn before_relation_set_schema(w: &mut WriteView, old_schema: &str, relation: &str, new_schema: &str) -> Result<()> {
+    let want = (old_schema.to_string(), relation.to_string());
+    for mut f in catalog::load_all_functions(&mut *w)?.into_iter().filter(|f| f.row_of.as_ref() == Some(&want)) {
+        f.row_of = Some((new_schema.to_string(), relation.into()));
+        catalog::save_function(w, &f)?;
+    }
+    Ok(())
+}
+
+/// Znajduje funkcję/procedurę do `DROP` lub `ALTER ... SET SCHEMA`.
+pub fn resolve_target(w: &mut WriteView, env: Env, target: &FunctionRef, kind: RoutineKind) -> Result<Option<Function>> {
     let matches_kind = |f: &Function| match kind {
         RoutineKind::Function => !f.is_procedure(),
         RoutineKind::Procedure => f.is_procedure(),
@@ -1582,41 +1654,57 @@ pub fn drop_functions(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exis
         RoutineKind::Procedure => "procedure",
         RoutineKind::Any => "routine",
     };
+    let name = &target.name;
+    let found_arc = env.shared.objects.resolve_functions(&mut *w, env.private, env.search_path(), name.schema_str(), &name.name.text)?;
+    let all: Vec<Function> = found_arc.iter().map(|f| catalog::load_functions(&mut *w, &f.schema, f.name()).map(|l| l.into_iter().find(|x| x.types().eq(f.types())))).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
+    let matching_args = |list: Vec<Function>| -> Result<Option<Function>> {
+        match &target.args {
+            Some(args) => {
+                let want: Vec<DataType> = args.iter().map(|t| t.general()).collect();
+                Ok(list.into_iter().find(|f| {
+                    f.types().eq(want.iter().copied())
+                        || (f.is_procedure() && f.params.iter().map(|p| p.ty).eq(want.iter().copied()))
+                }))
+            }
+            None if list.len() > 1 => Err(sql_err_at("42725", format!("{kind_name} name \"{}\" is not unique", name.name.text), name.pos())
+                .with_hint("Specify the argument list to select the routine unambiguously.")),
+            None => Ok(list.into_iter().next()),
+        }
+    };
+    let (good, other): (Vec<Function>, Vec<Function>) = all.into_iter().partition(matches_kind);
+    let f = matching_args(good)?;
+    if f.is_none()
+        && let Ok(Some(wrong)) = matching_args(other)
+    {
+        let msg = match kind {
+            RoutineKind::Procedure => format!("{} is not a procedure", wrong.signature()),
+            _ => format!("{} is a procedure", wrong.signature()),
+        };
+        return Err(sql_err_at("42809", msg, name.pos()));
+    }
+    Ok(f)
+}
+
+pub fn drop_functions(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exists: bool, cascade: bool, kind: RoutineKind) -> Result<()> {
+    let kind_name = match kind {
+        RoutineKind::Function => "function",
+        RoutineKind::Procedure => "procedure",
+        RoutineKind::Any => "routine",
+    };
     for target in list {
         let name = &target.name;
-        let all = catalog::load_functions(&mut *w, &name.text)?;
-        let matching_args = |list: Vec<Function>| -> Result<Option<Function>> {
-            match &target.args {
-                Some(args) => {
-                    let want: Vec<DataType> = args.iter().map(|t| t.general()).collect();
-                    Ok(list.into_iter().find(|f| {
-                        f.types().eq(want.iter().copied())
-                            || (f.is_procedure() && f.params.iter().map(|p| p.ty).eq(want.iter().copied()))
-                    }))
-                }
-                None if list.len() > 1 => Err(sql_err_at("42725", format!("{kind_name} name \"{}\" is not unique", name.text), name.pos)
-                    .with_hint("Specify the argument list to select the routine unambiguously.")),
-                None => Ok(list.into_iter().next()),
-            }
-        };
-        let (good, other): (Vec<Function>, Vec<Function>) = all.into_iter().partition(matches_kind);
-        let f = matching_args(good)?;
-        let Some(f) = f else {
-            if let Ok(Some(wrong)) = matching_args(other) {
-                let msg = match kind {
-                    RoutineKind::Procedure => format!("{} is not a procedure", wrong.signature()),
-                    _ => format!("{} is a procedure", wrong.signature()),
+        let f = match resolve_target(w, env, target, kind) {
+            Ok(Some(f)) => f,
+            Ok(None) if if_exists => continue,
+            Err(Error::Sql(e)) if e.code == "3F000" && if_exists => continue,
+            Ok(None) => {
+                let msg = match &target.args {
+                    Some(args) => format!("{kind_name} {} does not exist", signature(&name.name.text, args.iter().map(|t| t.general()))),
+                    None => format!("could not find a {kind_name} named \"{}\"", name.name.text),
                 };
-                return Err(sql_err_at("42809", msg, name.pos));
+                return Err(sql_err_at("42883", msg, name.pos()));
             }
-            if if_exists {
-                continue;
-            }
-            let msg = match &target.args {
-                Some(args) => format!("{kind_name} {} does not exist", signature(&name.text, args.iter().map(|t| t.general()))),
-                None => format!("could not find a {kind_name} named \"{}\"", name.text),
-            };
-            return Err(sql_err_at("42883", msg, name.pos));
+            Err(e) => return Err(e),
         };
         drop_dependents(w, env, &f, cascade)?;
         catalog::drop_function(w, &f)?;
@@ -1627,85 +1715,90 @@ pub fn drop_functions(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exis
 /// To, co woła funkcję. Zależności od funkcji nie zapisujemy w pliku: wynikają z ponownego związania zapisanych wyrażeń.
 #[derive(Debug, PartialEq)]
 enum Dependent {
-    View { name: String, materialized: bool },
-    Default { table: String, column: String },
-    Check { table: String, name: String },
-    Index { table: String, name: String },
-    Trigger { table: String, name: String },
-    ViewTrigger { view: String, name: String },
+    View { schema: String, name: String, materialized: bool },
+    Default { schema: String, table: String, column: String },
+    Check { schema: String, table: String, name: String },
+    Index { schema: String, table: String, name: String },
+    Trigger { schema: String, table: String, name: String },
+    ViewTrigger { schema: String, view: String, name: String },
 }
 
 impl std::fmt::Display for Dependent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Dependent::View { name, materialized: false } => write!(f, "view {name}"),
-            Dependent::View { name, materialized: true } => write!(f, "materialized view {name}"),
-            Dependent::Default { table, column } => write!(f, "default value for column {column} of table {table}"),
-            Dependent::Check { table, name } => write!(f, "constraint {name} on table {table}"),
+            Dependent::View { schema, name, materialized: false } => write!(f, "view {}", catalog::display_object(schema, name)),
+            Dependent::View { schema, name, materialized: true } => write!(f, "materialized view {}", catalog::display_object(schema, name)),
+            Dependent::Default { schema, table, column } => write!(f, "default value for column {column} of table {}", catalog::display_object(schema, table)),
+            Dependent::Check { schema, table, name } => write!(f, "constraint {name} on table {}", catalog::display_object(schema, table)),
             Dependent::Index { name, .. } => write!(f, "index {name}"),
-            Dependent::Trigger { table, name } => write!(f, "trigger {name} on table {table}"),
-            Dependent::ViewTrigger { view, name } => write!(f, "trigger {name} on view {view}"),
+            Dependent::Trigger { schema, table, name } => write!(f, "trigger {name} on table {}", catalog::display_object(schema, table)),
+            Dependent::ViewTrigger { schema, view, name } => write!(f, "trigger {name} on view {}", catalog::display_object(schema, view)),
         }
     }
 }
 
 impl Dependent {
-    fn table(&self) -> Option<&str> {
+    fn table(&self) -> Option<(&str, &str)> {
         match self {
             Dependent::View { .. } | Dependent::ViewTrigger { .. } => None,
-            Dependent::Default { table, .. } | Dependent::Check { table, .. } | Dependent::Index { table, .. } | Dependent::Trigger { table, .. } => Some(table),
+            Dependent::Default { schema, table, .. }
+            | Dependent::Check { schema, table, .. }
+            | Dependent::Index { schema, table, .. }
+            | Dependent::Trigger { schema, table, .. } => Some((schema, table)),
         }
     }
 }
 
 /// Czy wyrażenie woła tę funkcję (także przez wartość domyślną parametru innej)?
 fn calls_function(e: &Bound, signature: &str) -> bool {
-    e.any(&|e| matches!(e, Bound::User(c) if c.func.signature() == signature))
+    e.any(&|e| matches!(e, Bound::User(c) if c.func.qualified_signature() == signature))
 }
 
 /// Widoki i części tabel, które wołają funkcję.
 fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Vec<Dependent>> {
     let env = Env { private: true, ctes: None, params: &[], ..env };
-    let signature = f.signature();
+    let signature = f.qualified_signature();
     let mut out = Vec::new();
     for v in catalog::load_all_views(&mut *w)? {
         if view::plan_recorded(w, env, &v.query)?.2.functions().contains(&signature) {
-            out.push(Dependent::View { name: v.name, materialized: v.materialized });
+            out.push(Dependent::View { schema: v.schema, name: v.name, materialized: v.materialized });
             continue; // wyzwalacze znikną razem z widokiem
         }
         if v.triggers.is_empty() {
             continue;
         }
         let shape = super::sets::derived_with(&v.name, &[], v.columns.clone(), &[], 0)?;
-        let session = Session::new(&mut *w, &env.shared.objects, true, true);
+        let session = Session::new(&mut *w, &env.shared.objects, true, true).with_search_path(env.search_path());
         for tr in &v.triggers {
             let in_when = match &tr.when {
                 Some((e, _)) => calls_function(&super::trigger::bind_when(&shape, tr.level, tr.events, e, env.now, &session)?, &signature),
                 None => false,
             };
-            if in_when || (f.vars.list.is_empty() && tr.function == f.name()) {
-                out.push(Dependent::ViewTrigger { view: v.name.clone(), name: tr.name.clone() });
+            if in_when || (f.vars.list.is_empty() && tr.function_schema == f.schema && tr.function == f.name()) {
+                out.push(Dependent::ViewTrigger { schema: v.schema.clone(), view: v.name.clone(), name: tr.name.clone() });
             }
         }
     }
     for mut t in catalog::load_all_unbound(w)? {
-        let table = || t.name.clone();
+        let schema = t.schema.clone();
+        let table = t.name.clone();
+        let path = [schema.clone(), "public".into()];
         {
-            let session = Session::new(&mut *w, &env.shared.objects, true, true);
+            let session = Session::new(&mut *w, &env.shared.objects, true, true).with_search_path(&path);
             let _literals = super::zone::literals(super::zone::Literals::Utc);
             let plain = Binder::plain(&[], env.now, Some(&session));
             for c in &t.columns {
                 if let Some((e, _)) = &c.default
                     && calls_function(&plain.assign(e, &c.name, c.ty)?, &signature)
                 {
-                    out.push(Dependent::Default { table: table(), column: c.name.clone() });
+                    out.push(Dependent::Default { schema: schema.clone(), table: table.clone(), column: c.name.clone() });
                 }
             }
-            let scope = [ScopeTable { visible: &t.name, table: &t, offset: 0 }];
+            let scope = [ScopeTable { schema: Some(&schema), visible: &table, table: &t, offset: 0 }];
             let b = Binder { tables: &scope, ..plain };
             for c in &t.checks {
                 if calls_function(&b.boolean(&c.expr, "CHECK")?, &signature) {
-                    out.push(Dependent::Check { table: table(), name: c.name.clone() });
+                    out.push(Dependent::Check { schema: schema.clone(), table: table.clone(), name: c.name.clone() });
                 }
             }
             for tr in &t.triggers {
@@ -1713,38 +1806,39 @@ fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Vec<Dependent
                     Some((e, _)) => calls_function(&super::trigger::bind_when(&t, tr.level, tr.events, e, env.now, &session)?, &signature),
                     None => false,
                 };
-                if in_when || (f.vars.list.is_empty() && tr.function == f.name()) {
-                    out.push(Dependent::Trigger { table: table(), name: tr.name.clone() });
+                if in_when || (f.vars.list.is_empty() && tr.function_schema == f.schema && tr.function == f.name()) {
+                    out.push(Dependent::Trigger { schema: schema.clone(), table: table.clone(), name: tr.name.clone() });
                 }
             }
         }
-        t.bind_indexes(Some(&CatalogCollations::new(w)))?;
+        t.bind_indexes(Some(&CatalogCollations::with_schema(w, &t.schema)))?;
         let uses = |ix: &&catalog::Index| ix.exprs().any(|e| calls_function(&e.bound, &signature));
-        out.extend(t.indexes.iter().filter(uses).map(|ix| Dependent::Index { table: t.name.clone(), name: ix.name.clone() }));
+        out.extend(t.indexes.iter().filter(uses).map(|ix| Dependent::Index { schema: schema.clone(), table: table.clone(), name: ix.name.clone() }));
     }
     Ok(out)
 }
 
-fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade: bool) -> Result<()> {
+pub(crate) fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade: bool) -> Result<()> {
     let list = dependents(w, env, f)?;
     if !list.is_empty() && !cascade {
         let kind = if f.is_procedure() { "procedure" } else { "function" };
-        let mut e = sql_err("2BP01", format!("cannot drop {kind} {} because other objects depend on it", f.signature()));
-        let lines: Vec<String> = list.iter().map(|d| format!("{d} depends on function {}", f.signature())).collect();
+        let mut e = sql_err("2BP01", format!("cannot drop {kind} {} because other objects depend on it", f.display_signature()));
+        let lines: Vec<String> = list.iter().map(|d| format!("{d} depends on function {}", f.display_signature())).collect();
         set_detail(&mut e, lines.join("\n"));
         return Err(e.with_hint(CASCADE_HINT));
     }
     for d in &list {
         // poprzedni widok z listy mógł już pociągnąć ten za sobą
-        if let Dependent::View { name, materialized } = d
-            && catalog::load_view(&mut *w, name)?.is_some()
+        if let Dependent::View { schema, name, materialized } = d
+            && catalog::load_view(&mut *w, schema, name)?.is_some()
         {
-            view::drop_views(w, env, &[Name { text: name.clone(), pos: 0 }], true, true, *materialized)?;
+            let target = ObjectName::qualified(Name { text: schema.clone(), pos: 0 }, Name { text: name.clone(), pos: 0 });
+            view::drop_views(w, env, &[target], true, true, *materialized)?;
         }
-        if let Dependent::ViewTrigger { view, name } = d
-            && let Some(mut v) = catalog::load_view(&mut *w, view)?
+        if let Dependent::ViewTrigger { schema, view, name } = d
+            && let Some(mut v) = catalog::load_view(&mut *w, schema, view)?
         {
-            env.check_unused(w, view, "ALTER VIEW")?;
+            env.check_unused(w, schema, view, "ALTER VIEW")?;
             v.triggers.retain(|tr| tr.name != *name);
             catalog::save_view(w, &v)?;
         }
@@ -1753,11 +1847,11 @@ fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade: bool) -> 
         return Ok(());
     }
     for mut t in catalog::load_all_unbound(w)? {
-        let parts: Vec<&Dependent> = list.iter().filter(|d| d.table() == Some(&t.name)).collect();
+        let parts: Vec<&Dependent> = list.iter().filter(|d| d.table() == Some((&t.schema, &t.name))).collect();
         if parts.is_empty() {
             continue;
         }
-        env.check_unused(w, &t.name, "ALTER TABLE")?;
+        env.check_unused(w, &t.schema, &t.name, "ALTER TABLE")?;
         for d in parts {
             match d {
                 Dependent::View { .. } | Dependent::ViewTrigger { .. } => {}
@@ -1766,7 +1860,7 @@ fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade: bool) -> 
                 Dependent::Trigger { name, .. } => t.triggers.retain(|tr| tr.name != *name),
                 Dependent::Index { name, .. } => {
                     if let Some(i) = t.indexes.iter().position(|ix| ix.name == *name) {
-                        super::ddl::destroy_index(w, &t.indexes.remove(i))?;
+                        super::ddl::destroy_index(w, &t.schema, &t.indexes.remove(i))?;
                     }
                 }
             }
@@ -1776,23 +1870,23 @@ fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade: bool) -> 
     Ok(())
 }
 
-/// Po zmianie treści funkcji `name`: indeksy, które ją wołają, także przez inne funkcje, powstają od nowa, bo są w nich wyniki
-/// starej treści (PostgreSQL zostawia to użytkownikowi i `REINDEX`).
-fn rebuild_indexes(w: &mut WriteView, env: Env, name: &str) -> Result<()> {
+/// Po zmianie treści funkcji `(schema, name)`: indeksy, które ją wołają, także przez inne funkcje, powstają od nowa.
+fn rebuild_indexes(w: &mut WriteView, env: Env, schema: &str, name: &str) -> Result<()> {
     let all = catalog::load_all_functions(&mut *w)?;
     let mut changed = HashSet::from([name.to_string()]);
+    let _ = schema;
     while let Some(f) = all.iter().find(|f| !changed.contains(f.name()) && f.calls.iter().any(|c| changed.contains(c))) {
         changed.insert(f.name().to_string());
     }
     for mut t in catalog::load_all_unbound(w)? {
         // przy okazji błąd, gdy funkcja z indeksu przestała być IMMUTABLE
-        t.bind_indexes(Some(&CatalogCollations::new(w)))?;
+        t.bind_indexes(Some(&CatalogCollations::with_schema(w, &t.schema)))?;
         let uses = |ix: &catalog::Index| ix.exprs().any(|e| e.bound.any(&|e| matches!(e, Bound::User(c) if changed.contains(c.func.name()))));
         let list: Vec<usize> = (0..t.indexes.len()).filter(|&i| uses(&t.indexes[i])).collect();
         if list.is_empty() {
             continue;
         }
-        env.check_idle(w, &t.name, "REINDEX")?;
+        env.check_idle(w, &t.schema, &t.name, "REINDEX")?;
         for i in list {
             super::ddl::rebuild_index(w, env, &mut t, i)?;
         }

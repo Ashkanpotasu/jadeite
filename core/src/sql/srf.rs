@@ -90,10 +90,10 @@ impl FuncScan {
 
 /// Opis funkcji z FROM: plan i kolumny wyniku (bez aliasów).
 pub fn bind(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Derivation>)> {
-    if !is_srf(&f.name.text) {
+    if f.name.schema_str().is_some_and(|s| s != "pg_catalog") || !is_srf(&f.name.name.text) {
         return scalar(b, f);
     }
-    bind_with(&f.name.text, b.bind_all(&f.args)?, f.ordinality)
+    bind_with(&f.name.name.text, b.bind_all(&f.args)?, f.ordinality)
 }
 
 /// Funkcja zwracająca wiersze ze związanymi już argumentami (wiązanie w środku kładłoby dużą ramkę stosu na każdym poziomie zagnieżdżenia).
@@ -155,14 +155,26 @@ pub fn bind_with(name: &str, bound: Vec<Typed>, ordinality: bool) -> Result<(Fun
 
 /// Funkcja skalarna w FROM daje jeden wiersz z jedną kolumną nazwaną jak funkcja (jak w PostgreSQL).
 fn scalar(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Derivation>)> {
-    let name = f.name.text.as_str();
-    if super::expr::is_aggregate(name) {
-        return Err(sql_err_at("42803", "aggregate functions are not allowed in functions in FROM", f.name.pos));
-    }
-    if !routine::is_builtin(name) {
+    let name = f.name.name.text.as_str();
+    if f.name.schema_str().is_some_and(|s| s != "pg_catalog") {
         return user(b, f);
     }
-    let call = Expr::Call { name: name.into(), args: f.args.clone(), star: false, distinct: false, variadic: f.variadic, agg: None, pos: f.name.pos };
+    if super::expr::is_aggregate(name) {
+        return Err(sql_err_at("42803", "aggregate functions are not allowed in functions in FROM", f.name.pos()));
+    }
+    if !routine::is_builtin(name) && f.name.schema.is_none() {
+        return user(b, f);
+    }
+    let call = Expr::Call {
+        schema: f.name.schema.clone(),
+        name: name.into(),
+        args: f.args.clone(),
+        star: false,
+        distinct: false,
+        variadic: f.variadic,
+        agg: None,
+        pos: f.name.pos(),
+    };
     let (e, ty, d) = b.output_with_derivation(&call)?;
     let scan = FuncScan { func: Func::Scalar, name: name.into(), args: vec![e], ordinality: f.ordinality, lateral: false };
     Ok((scan, vec![column(name, ty)], vec![d]))
@@ -171,7 +183,7 @@ fn scalar(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Der
 /// Funkcja użytkownika w FROM.
 #[inline(never)]
 fn user(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Derivation>)> {
-    let (func, args) = b.choose(&f.name.text, b.call_args(&f.args, f.variadic)?)?;
+    let (func, args) = b.choose(f.name.schema.as_ref(), &f.name.name.text, b.call_args(&f.args, f.variadic)?, f.name.pos())?;
     let scan = user_scan(func, args, f.ordinality);
     let Bound::User(c) = &scan.args[0] else { unreachable!("just built") };
     let columns = match c.func.outs.is_empty() {

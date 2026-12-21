@@ -28,6 +28,7 @@ import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.SQLSyntaxErrorException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
@@ -800,6 +801,39 @@ class ServerTest {
             assertEquals(0L, Files.size(outside));
         } finally {
             Files.deleteIfExists(outside);
+        }
+    }
+
+    @Test
+    void multipleSchemasOverTcp() throws SQLException {
+        try (Connection c = open("schemas.jdt"); Statement s = c.createStatement()) {
+            s.executeUpdate("CREATE SCHEMA s1");
+            s.executeUpdate("CREATE SCHEMA s2");
+            s.executeUpdate("CREATE TABLE s1.t (id INT PRIMARY KEY, v TEXT)");
+            s.executeUpdate("CREATE INDEX s1_t_v ON s1.t (v)");
+            s.executeUpdate("CREATE TABLE s2.t (id INT PRIMARY KEY, v TEXT)");
+            s.executeUpdate("INSERT INTO s1.t VALUES (1, 'from_s1')");
+            s.executeUpdate("INSERT INTO s2.t VALUES (1, 'from_s2')");
+
+            c.setSchema("s1");
+            assertEquals("s1", c.getSchema());
+            try (ResultSet rs = s.executeQuery("SELECT v FROM t")) {
+                assertTrue(rs.next());
+                assertEquals("from_s1", rs.getString(1));
+            }
+            c.setSchema("s2");
+            assertEquals("s2", c.getSchema());
+            try (ResultSet rs = s.executeQuery("SELECT v FROM t")) {
+                assertTrue(rs.next());
+                assertEquals("from_s2", rs.getString(1));
+            }
+            List<String> idx = new ArrayList<>();
+            try (ResultSet rs = c.getMetaData().getIndexInfo(null, "s1", "t", false, false)) {
+                while (rs.next()) {
+                    idx.add(rs.getString("TABLE_SCHEM") + "." + rs.getString("INDEX_NAME"));
+                }
+            }
+            assertEquals(List.of("s1.t_pkey", "s1.s1_t_v"), idx);
         }
     }
 }

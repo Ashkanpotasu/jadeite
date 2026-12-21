@@ -38,9 +38,6 @@ final class CatalogQueries {
     }
 
     static String translate(String sql) {
-        if (sql.equals("SHOW SEARCH_PATH")) {
-            return "SELECT 'public'"; // Jadeite ma jeden schemat; Liquibase ustawia ścieżkę tylko, gdy jest inna niż domyślna
-        }
         if (!sql.contains("pg_")) {
             return sql;
         }

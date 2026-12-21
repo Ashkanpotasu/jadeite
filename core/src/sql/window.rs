@@ -101,9 +101,13 @@ impl Binder<'_> {
     /// Wywołanie z OVER.
     pub fn window(&self, call: &Expr, over: &Over, pos: usize) -> Result<Typed> {
         let list = self.windows.map_err(|code| sql_err(code, "window functions are not allowed here"))?;
-        let Expr::Call { name, args, star, distinct, variadic, agg, .. } = call else {
+        let Expr::Call { schema, name, args, star, distinct, variadic, agg, .. } = call else {
             return Err(sql_err("XX000", "OVER without a function"));
         };
+        if let Some(s) = schema.as_ref().filter(|s| s.text != "pg_catalog") {
+            let msg = format!("OVER specified, but {}.{} is not a window function nor an aggregate function", s.text, name);
+            return Err(sql_err("42809", msg));
+        }
         if *variadic {
             return Err(crate::error::no_match(format!("window function {name} does not support VARIADIC")));
         }

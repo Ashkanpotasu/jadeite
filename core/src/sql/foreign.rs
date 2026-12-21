@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use super::ast::{Action, BinOp, Deferral, Name, TriggerTiming};
+use super::ast::{Action, BinOp, Deferral, ObjectName, TriggerTiming};
 use super::catalog::{self, ForeignKey, Index, Table};
 use super::codec::{index_prefix, index_target, push_key_collated, push_part};
 use super::collation::Collation;
@@ -35,9 +35,9 @@ pub struct Effects {
     checks: Vec<KeyCheck>,
     /// Wyzwalacze `AFTER` w kolejności uruchamiania.
     after: Vec<After>,
-    /// Tabele z wyzwalaczami, na których ta instrukcja już działa: `(tabela, zdarzenie, nazwa wyzwalacza)` –
+    /// Tabele z wyzwalaczami, na których ta instrukcja już działa: `((schemat, tabela), zdarzenie, nazwa wyzwalacza)` –
     /// każdy `BEFORE ... FOR EACH STATEMENT` uruchamia się najwyżej raz.
-    began: Vec<(String, Event, String)>,
+    began: Vec<((String, String), Event, String)>,
 }
 
 enum After {
@@ -182,12 +182,12 @@ impl Effects {
             return;
         }
         for name in trigger::matching_statement_names(table, TriggerTiming::Before, event, updated_cols) {
-            if !self.began.iter().any(|(t, e, n)| *e == event && t == &table.name && n == name) {
-                self.began.push((table.name.clone(), event, name.to_string()));
+            if !self.began.iter().any(|((s, t), e, n)| *e == event && s == &table.schema && t == &table.name && n == name) {
+                self.began.push(((table.schema.clone(), table.name.clone()), event, name.to_string()));
             }
         }
         let mut updated_cols = updated_cols.to_vec();
-        let same = |a: &After| matches!(a, After::Stmt(s) if s.event == event && s.table.name == table.name);
+        let same = |a: &After| matches!(a, After::Stmt(s) if s.event == event && s.table.schema == table.schema && s.table.name == table.name);
         if let Some(i) = self.after.iter().position(same)
             && let After::Stmt(s) = self.after.remove(i)
         {
@@ -205,7 +205,7 @@ impl Effects {
         self.began.append(&mut other.began);
         for a in other.after {
             if let After::Stmt(mut s) = a {
-                let same = |o: &After| matches!(o, After::Stmt(o) if o.event == s.event && o.table.name == s.table.name);
+                let same = |o: &After| matches!(o, After::Stmt(o) if o.event == s.event && o.table.schema == s.table.schema && o.table.name == s.table.name);
                 if let Some(i) = self.after.iter().position(same)
                     && let After::Stmt(prev) = self.after.remove(i)
                 {
@@ -250,8 +250,8 @@ impl Effects {
         t: &Table,
         rows: impl Iterator<Item = (&'r [Value], Option<&'r [Value]>)> + Clone,
     ) -> Result<()> {
-        for child in env.shared.objects.referrers(w, env.private, &t.name)?.iter() {
-            for (i, f) in child.foreign.iter().enumerate().filter(|(_, f)| f.table == t.name) {
+        for child in env.shared.objects.referrers(w, env.private, &t.schema, &t.name)?.iter() {
+            for (i, f) in child.foreign.iter().enumerate().filter(|(_, f)| f.schema == t.schema && f.table == t.name) {
                 let target = t.positions(&f.target)?;
                 let mut keys = Vec::new();
                 for (old, new) in rows.clone() {
@@ -363,7 +363,7 @@ impl Effects {
         }
         let mut defaults = Vec::new();
         if action == Action::SetDefault {
-            let sequences = Session::new(w, &env.shared.objects, env.private, true);
+            let sequences = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
             let b = Binder::plain(&[], env.now, Some(&sequences));
             for &col in &f.columns {
                 defaults.push(default_expr(&b, &c.child, col)?);
@@ -442,7 +442,7 @@ impl Effects {
 impl KeyCheck {
     fn is_postponed(&self, d: &Deferred) -> bool {
         let (name, defer, _) = described(&self.table, self.constraint);
-        d.postpones(&self.table.name, name, defer)
+        d.postpones(&self.table.schema, &self.table.name, name, defer)
     }
 
     fn run(&self, w: &mut WriteView, env: Env) -> Result<()> {
@@ -453,7 +453,7 @@ impl KeyCheck {
     }
 
     fn foreign(&self, w: &mut WriteView, env: Env, f: &ForeignKey) -> Result<()> {
-        let parent = env.existing(w, &f.table)?;
+        let parent = env.existing(w, &f.schema, &f.table)?;
         let mut seen = HashSet::new();
         let mut missing = Vec::new();
         for key in &self.keys {
@@ -462,7 +462,7 @@ impl KeyCheck {
             }
             match parent_row(&mut *w, &parent, f, key)? {
                 // wiersz nadrzędny nie może zniknąć ani zmienić klucza, dopóki ktoś inny ma na nim FOR UPDATE (jak FOR KEY SHARE w PostgreSQL)
-                Some(row) => rowlock::write(&parent.name, &row, Mode::KeyShare)?,
+                Some(row) => rowlock::write(parent.id, &parent.name, &row, Mode::KeyShare)?,
                 None => missing.push(key),
             }
         }
@@ -501,8 +501,8 @@ impl KeyCheck {
 pub struct Deferred {
     /// Z `SET CONSTRAINTS ALL`.
     all: Option<bool>,
-    /// (tabela, ograniczenie) → czy odłożone; ważniejsze niż `all`.
-    named: HashMap<(String, String), bool>,
+    /// ((schemat, tabela), ograniczenie) → czy odłożone; ważniejsze niż `all`.
+    named: HashMap<((String, String), String), bool>,
     waiting: Option<Arc<Batch>>,
 }
 
@@ -527,23 +527,24 @@ impl Drop for Batch {
 /// [`KeyCheck`] bez opisu tabeli: ten może się zmienić, zanim transakcja się skończy (np. `CREATE INDEX`).
 #[derive(Clone)]
 struct Waiting {
+    schema: String,
     table: String,
-    /// Tabela docelowa klucza obcego.
-    parent: Option<String>,
+    /// Tabela docelowa klucza obcego: (schemat, tabela).
+    parent: Option<(String, String)>,
     constraint: String,
     keys: Vec<Vec<Value>>,
     cause: Cause,
 }
 
 impl Waiting {
-    fn joins(&self, table: &str, constraint: &str, cause: Cause) -> bool {
-        self.cause == cause && self.constraint == constraint && self.table == table
+    fn joins(&self, schema: &str, table: &str, constraint: &str, cause: Cause) -> bool {
+        self.cause == cause && self.constraint == constraint && self.schema == schema && self.table == table
     }
 }
 
-fn described(t: &Table, c: Constraint) -> (&str, Deferral, Option<&str>) {
+fn described(t: &Table, c: Constraint) -> (&str, Deferral, Option<(&str, &str)>) {
     match c {
-        Constraint::Foreign(i) => (&t.foreign[i].name, t.foreign[i].defer, Some(&t.foreign[i].table)),
+        Constraint::Foreign(i) => (&t.foreign[i].name, t.foreign[i].defer, Some((&t.foreign[i].schema, &t.foreign[i].table))),
         Constraint::Unique(i) => (&t.indexes[i].name, t.indexes[i].defer, None),
     }
 }
@@ -553,14 +554,14 @@ impl Deferred {
         self.waiting.is_none()
     }
 
-    /// Czy ograniczenie (albo wyzwalacz `CONSTRAINT TRIGGER`) `name` tabeli `table` czeka na koniec transakcji?
-    pub fn postpones(&self, table: &str, name: &str, defer: Deferral) -> bool {
+    /// Czy ograniczenie (albo wyzwalacz `CONSTRAINT TRIGGER`) `name` tabeli `(schema, table)` czeka na koniec transakcji?
+    pub fn postpones(&self, schema: &str, table: &str, name: &str, defer: Deferral) -> bool {
         if defer == Deferral::Never {
             return false;
         }
         let named = match self.named.is_empty() {
             true => None,
-            false => self.named.get(&(table.to_string(), name.to_string())).copied(),
+            false => self.named.get(&((schema.to_string(), table.to_string()), name.to_string())).copied(),
         };
         named.or(self.all).unwrap_or(defer == Deferral::Deferred)
     }
@@ -583,12 +584,19 @@ impl Deferred {
     fn push(&mut self, c: KeyCheck) {
         let (name, _, parent) = described(&c.table, c.constraint);
         let Some(batch) = self.batch() else { return };
-        if let Some(w) = batch.checks.iter_mut().find(|w| w.joins(&c.table.name, name, c.cause)) {
+        if let Some(w) = batch.checks.iter_mut().find(|w| w.joins(&c.table.schema, &c.table.name, name, c.cause)) {
             w.keys.extend(c.keys);
             return;
         }
-        let (constraint, parent) = (name.to_string(), parent.map(str::to_string));
-        batch.checks.push(Waiting { table: c.table.name.clone(), parent, constraint, keys: c.keys, cause: c.cause });
+        let (constraint, parent) = (name.to_string(), parent.map(|(s, t)| (s.to_string(), t.to_string())));
+        batch.checks.push(Waiting {
+            schema: c.table.schema.clone(),
+            table: c.table.name.clone(),
+            parent,
+            constraint,
+            keys: c.keys,
+            cause: c.cause,
+        });
     }
 
     /// Zabiera wszystko, co czeka, od najstarszych: klucze po jednej pozycji na ograniczenie, wywołania w kolejności zmian.
@@ -607,7 +615,7 @@ impl Deferred {
         let mut all_events = Vec::new();
         for (checks, mut events) in batches.into_iter().rev() {
             for c in checks {
-                match out.iter_mut().find(|w| w.joins(&c.table, &c.constraint, c.cause)) {
+                match out.iter_mut().find(|w| w.joins(&c.schema, &c.table, &c.constraint, c.cause)) {
                     Some(w) => w.keys.extend(c.keys),
                     None => out.push(c),
                 }
@@ -618,32 +626,76 @@ impl Deferred {
     }
 
     /// Aktualizuje nazwę tabeli w zapamiętanych ustawieniach `SET CONSTRAINTS ...`.
-    pub fn rename_table(&mut self, old: &str, new: &str) {
+    pub fn rename_table(&mut self, schema: &str, old: &str, new: &str) {
         if self.named.is_empty() {
             return;
         }
-        let moved: Vec<_> = self.named.iter().filter(|((t, _), _)| t == old).map(|((_, c), &v)| (c.clone(), v)).collect();
-        self.named.retain(|(t, _), _| t != old);
+        let moved: Vec<_> = self
+            .named
+            .iter()
+            .filter(|(((s, t), _), _)| s == schema && t == old)
+            .map(|((_, c), &v)| (c.clone(), v))
+            .collect();
+        self.named.retain(|((s, t), _), _| !(s == schema && t == old));
         for (c, v) in moved {
-            self.named.insert((new.to_string(), c), v);
+            self.named.insert(((schema.to_string(), new.to_string()), c), v);
+        }
+    }
+
+    /// Aktualizuje schemat tabeli w zapamiętanych ustawieniach `SET CONSTRAINTS ...`.
+    pub fn move_table(&mut self, old_schema: &str, table: &str, new_schema: &str) {
+        if self.named.is_empty() {
+            return;
+        }
+        let moved: Vec<_> = self
+            .named
+            .iter()
+            .filter(|(((s, t), _), _)| s == old_schema && t == table)
+            .map(|((_, c), &v)| (c.clone(), v))
+            .collect();
+        self.named.retain(|((s, t), _), _| !(s == old_schema && t == table));
+        for (c, v) in moved {
+            self.named.insert(((new_schema.to_string(), table.to_string()), c), v);
+        }
+    }
+
+    /// Aktualizuje nazwę schematu w zapamiętanych ustawieniach `SET CONSTRAINTS ...`.
+    pub fn rename_schema(&mut self, old_schema: &str, new_schema: &str) {
+        if self.named.is_empty() {
+            return;
+        }
+        let moved: Vec<_> = self
+            .named
+            .iter()
+            .filter(|(((s, _), _), _)| s == old_schema)
+            .map(|(((_, t), c), &v)| (t.clone(), c.clone(), v))
+            .collect();
+        self.named.retain(|((s, _), _), _| s != old_schema);
+        for (t, c, v) in moved {
+            self.named.insert(((new_schema.to_string(), t), c), v);
         }
     }
 
     /// Aktualizuje nazwę ograniczenia lub wyzwalacza w zapamiętanych ustawieniach `SET CONSTRAINTS ...`.
-    pub fn rename_constraint(&mut self, table: &str, old: &str, new: &str) {
+    pub fn rename_constraint(&mut self, schema: &str, table: &str, old: &str, new: &str) {
         if self.named.is_empty() {
             return;
         }
-        if let Some(v) = self.named.remove(&(table.to_string(), old.to_string())) {
-            self.named.insert((table.to_string(), new.to_string()), v);
+        if let Some(v) = self.named.remove(&((schema.to_string(), table.to_string()), old.to_string())) {
+            self.named.insert(((schema.to_string(), table.to_string()), new.to_string()), v);
         }
     }
 
     /// Tabela z czekającymi sprawdzeniami nie może się zmienić ani zniknąć (jak w PostgreSQL).
-    pub fn check_unused(&self, table: &str, command: &str) -> Result<()> {
+    pub fn check_unused(&self, schema: &str, table: &str, command: &str) -> Result<()> {
         let mut next = self.waiting.as_ref();
         while let Some(b) = next {
-            if b.checks.iter().any(|c| c.table == table || c.parent.as_deref() == Some(table)) || b.events.iter().any(|e| e.table == table) {
+            let hit = b.checks.iter().any(|c| {
+                (c.schema == schema && c.table == table)
+                    || c.parent.as_ref().is_some_and(|(s, t)| s == schema && t == table)
+            });
+            let ev = b.events.iter().any(|e| e.schema == schema && e.table == table);
+            if hit || ev {
                 return Err(sql_err("55006", format!("cannot {command} \"{table}\" because it has pending trigger events")));
             }
             next = b.before.as_ref();
@@ -666,7 +718,7 @@ pub fn check_deferred(w: &mut WriteView, env: Env, cell: &Mutex<Deferred>, all: 
         // najpierw wraca to, co ma dalej czekać: gdy wyzwalacz zacznie działać, kolejka musi być już pełna
         let mut checks = Vec::new();
         for c in waiting {
-            let table = env.existing(w, &c.table)?;
+            let table = env.existing(w, &c.schema, &c.table)?;
             let foreign = table.foreign.iter().position(|f| f.name == c.constraint).map(Constraint::Foreign);
             let unique = || table.indexes.iter().position(|ix| ix.constraint && ix.name == c.constraint).map(Constraint::Unique);
             let Some(constraint) = foreign.or_else(unique) else { continue };
@@ -678,7 +730,7 @@ pub fn check_deferred(w: &mut WriteView, env: Env, cell: &Mutex<Deferred>, all: 
         for p in events {
             let defer = if all { Deferral::Never } else { p.deferral(w, env)? };
             let mut d = lock(cell);
-            if d.postpones(&p.table, &p.trigger, defer) { d.push_event(p) } else { ready.push(p) }
+            if d.postpones(&p.schema, &p.table, &p.trigger, defer) { d.push_event(p) } else { ready.push(p) }
         }
         if !ready.is_empty() {
             rounds += 1;
@@ -686,19 +738,19 @@ pub fn check_deferred(w: &mut WriteView, env: Env, cell: &Mutex<Deferred>, all: 
                 return Err(sql_err("54001", "stack depth limit exceeded"));
             }
         }
-        let mut names: Vec<String> = Vec::new();
-        let mut push_name = |name: &str| {
-            if !names.iter().any(|n| n == name) {
-                names.push(name.to_string());
+        let mut names: Vec<(String, String)> = Vec::new();
+        let mut push_name = |schema: &str, name: &str| {
+            if !names.iter().any(|(s, n)| s == schema && n == name) {
+                names.push((schema.to_string(), name.to_string()));
             }
         };
         for p in &ready {
-            push_name(&p.table);
+            push_name(&p.schema, &p.table);
         }
         for c in &checks {
-            push_name(&c.table.name);
+            push_name(&c.table.schema, &c.table.name);
             if let Constraint::Foreign(i) = c.constraint {
-                push_name(&c.table.foreign[i].table);
+                push_name(&c.table.foreign[i].schema, &c.table.foreign[i].table);
             }
         }
         let in_use = super::routine::InUse::tables(Arc::from(names), env.in_use);
@@ -712,27 +764,32 @@ pub fn check_deferred(w: &mut WriteView, env: Env, cell: &Mutex<Deferred>, all: 
 }
 
 /// `SET CONSTRAINTS`. Poza transakcją sprawdza tylko nazwy, bo tryb i tak skończyłby się razem z instrukcją.
-pub fn set_constraints(w: &mut WriteView, env: Env, names: Option<&[Name]>, deferred: bool) -> Result<()> {
+pub fn set_constraints(w: &mut WriteView, env: Env, names: Option<&[ObjectName]>, deferred: bool) -> Result<()> {
     let mut chosen = Vec::new();
     if let Some(names) = names {
         let tables = catalog::load_all(w)?;
         for n in names {
+            if let Some(s) = n.schema_str()
+                && !env.shared.objects.schema_exists(&mut *w, env.private, s)?
+            {
+                return Err(sql_err_at("3F000", format!("schema \"{s}\" does not exist"), n.pos()));
+            }
             let mut found = false;
-            for t in &tables {
+            for t in tables.iter().filter(|t| n.schema_str().is_none_or(|s| s == t.schema)) {
                 let keys = t.foreign.iter().map(|f| (&f.name, f.defer)).chain(t.indexes.iter().filter(|ix| ix.constraint).map(|ix| (&ix.name, ix.defer)));
                 let rest = t.checks.iter().map(|c| &c.name).chain((!t.primary_key.is_empty()).then_some(&t.pk_name)).map(|n| (n, Deferral::Never));
                 let triggers = t.triggers.iter().filter(|tr| tr.constraint).map(|tr| (&tr.name, tr.defer));
-                for (name, defer) in keys.chain(rest).chain(triggers).filter(|(name, _)| **name == n.text) {
+                for (name, defer) in keys.chain(rest).chain(triggers).filter(|(name, _)| **name == n.name.text) {
                     found = true;
                     if defer != Deferral::Never {
-                        chosen.push((t.name.clone(), name.clone()));
+                        chosen.push(((t.schema.clone(), t.name.clone()), name.clone()));
                     } else if deferred {
-                        return Err(sql_err_at("42809", format!("constraint \"{name}\" is not deferrable"), n.pos));
+                        return Err(sql_err_at("42809", format!("constraint \"{name}\" is not deferrable"), n.pos()));
                     }
                 }
             }
             if !found {
-                return Err(sql_err_at("42704", format!("constraint \"{}\" does not exist", n.text), n.pos));
+                return Err(sql_err_at("42704", format!("constraint \"{}\" does not exist", n.name.text), n.pos()));
             }
         }
     }

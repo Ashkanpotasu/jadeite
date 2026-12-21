@@ -62,6 +62,12 @@ const SETUP: &[&str] = &[
     "CREATE TRIGGER person_after_row AFTER INSERT OR UPDATE OR DELETE ON person FOR EACH ROW EXECUTE FUNCTION noop_after()",
     "CREATE TRIGGER person_after_stmt AFTER INSERT OR UPDATE OR DELETE ON person FOR EACH STATEMENT EXECUTE FUNCTION noop_after()",
     "CREATE PROCEDURE touch_person(p_id bigint) LANGUAGE plpgsql AS 'BEGIN PERFORM id FROM person WHERE id = p_id; END'",
+    "CREATE SCHEMA aux",
+    "CREATE TABLE aux.note (id INT PRIMARY KEY, body TEXT)",
+    "CREATE INDEX aux_note_body ON aux.note (body)",
+    "CREATE SEQUENCE aux.seq START 5",
+    "CREATE VIEW aux.note_v AS SELECT id, body FROM aux.note",
+    "CREATE FUNCTION aux.double_id(x INT) RETURNS INT IMMUTABLE LANGUAGE sql AS 'SELECT x * 2'",
 ];
 
 const QUERIES: &[&str] = &[
@@ -99,6 +105,8 @@ const QUERIES: &[&str] = &[
     "SELECT * FROM information_schema.triggers",
     "SELECT * FROM information_schema.triggered_update_columns",
     "SELECT length(photo) FROM person ORDER BY id LIMIT 3",
+    "SELECT id, aux.double_id(id), body FROM aux.note_v ORDER BY id",
+    "SELECT nextval('aux.seq')",
 ];
 
 const WRITES: &[&str] = &[
@@ -123,6 +131,8 @@ const WRITES: &[&str] = &[
     "DROP TABLE address",
     "DROP COLLATION ci CASCADE",
     "CREATE TABLE fresh (x INT PRIMARY KEY)",
+    "INSERT INTO aux.note VALUES (99, 'extra')",
+    "REINDEX SCHEMA aux",
 ];
 
 /// Baza ze wszystkimi rodzajami stron: drzewa tabel i indeksów (też z dużymi kluczami), przepełnienia,
@@ -155,6 +165,9 @@ fn build(path: &std::path::Path) {
         let tags = format!("{{\"k\": {}, \"list\": [{}, \"s{}\"]}}", i % 5, i, i % 3);
         tx.execute("INSERT INTO address VALUES ($1, $2, $3, $4::jsonb, ARRAY[[$1, NULL], [$1 + 1, 2]])", &[Value::Integer(i as i32), Value::BigInt(i), Value::Text(format!("c{}", i % 6)), Value::Text(tags)])
             .unwrap();
+        if i <= 10 {
+            tx.execute("INSERT INTO aux.note VALUES ($1, $2)", &[Value::Integer(i as i32), Value::Text(format!("aux {i}"))]).unwrap();
+        }
         let words: Vec<String> = (0..12).map(|k| format!("word{}", (i * 7 + k * 3) % 40)).collect();
         let body = words.join(" ") + &" padding text that compresses well".repeat(if i % 15 == 0 { 200 } else { 1 });
         tx.execute(

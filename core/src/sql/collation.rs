@@ -47,6 +47,7 @@ impl Provider {
 /// Zapis definicji użytkownika w katalogu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollationDef {
+    pub schema: String,
     pub name: String,
     pub provider: Provider,
     pub locale: String,
@@ -63,7 +64,7 @@ impl CollationDef {
         out
     }
 
-    pub fn decode(name: &str, data: &[u8]) -> Result<Self> {
+    pub fn decode(schema: &str, name: &str, data: &[u8]) -> Result<Self> {
         let corrupt = || Error::Corruption(format!("malformed catalog entry of collation \"{name}\""));
         let mut r = Reader(data);
         if r.u8().map_err(|_| corrupt())? != COLLATION_VERSION {
@@ -77,7 +78,7 @@ impl CollationDef {
         let locale = r.string().map_err(|_| corrupt())?;
         let _rules = r.string().map_err(|_| corrupt())?;
         r.finish().map_err(|_| corrupt())?;
-        Ok(CollationDef { name: name.to_string(), provider, locale, deterministic: flags & 1 != 0 })
+        Ok(CollationDef { schema: schema.to_string(), name: name.to_string(), provider, locale, deterministic: flags & 1 != 0 })
     }
 
     /// Zwraca skompilowane `NamedCollation` dla tej definicji.
@@ -86,7 +87,7 @@ impl CollationDef {
             Provider::Builtin => Collation::default(),
             Provider::Icu => compile_icu(&self.locale, self.deterministic)?,
         };
-        Ok(NamedCollation { name: self.name.clone(), collation })
+        Ok(NamedCollation { schema: self.schema.clone(), name: self.name.clone(), collation })
     }
 }
 
@@ -117,8 +118,15 @@ impl Eq for Collation {}
 /// Nazwa i reguły porównywania znane podczas wiązania wyrażeń (do wykrywania konfliktów `42P21`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamedCollation {
+    pub schema: String,
     pub name: String,
     pub collation: Collation,
+}
+
+impl NamedCollation {
+    pub fn same(&self, other: &NamedCollation) -> bool {
+        self.schema == other.schema && self.name == other.name
+    }
 }
 
 /// Dziedziczenie reguł sortowania w wyrażeniu (jak `collstate` w PostgreSQL).
@@ -148,17 +156,21 @@ impl Derivation {
         }
     }
 
-    pub fn from_column(collation_name: Option<&str>, collation: &Collation) -> Self {
+    pub fn from_column(collation_schema: Option<&str>, collation_name: Option<&str>, collation: &Collation) -> Self {
         match collation_name {
-            None | Some("default") => Derivation::Default,
-            Some(name) => Derivation::Implicit(Arc::new(NamedCollation { name: name.to_string(), collation: collation.clone() })),
+            None => Derivation::Default,
+            Some("default") if collation_schema.is_none_or(|s| s == "pg_catalog") => Derivation::Default,
+            Some(name) => {
+                let schema = collation_schema.unwrap_or(if is_builtin(name) { "pg_catalog" } else { "public" }).to_string();
+                Derivation::Implicit(Arc::new(NamedCollation { schema, name: name.to_string(), collation: collation.clone() }))
+            }
         }
     }
 
     /// Obniża jawne `COLLATE` do niejawnego po wyjściu z widoku / podzapytania / CTE.
     pub fn into_implicit(self) -> Self {
         match self {
-            Derivation::Explicit(n) if n.name == "default" => Derivation::Default,
+            Derivation::Explicit(n) if n.schema == "pg_catalog" && n.name == "default" => Derivation::Default,
             Derivation::Explicit(n) => Derivation::Implicit(n),
             other => other,
         }
@@ -168,7 +180,7 @@ impl Derivation {
     pub fn combine(&self, other: &Derivation) -> Result<Derivation> {
         Ok(match (self, other) {
             (Derivation::Explicit(a), Derivation::Explicit(b)) => {
-                if a.name == b.name {
+                if a.same(b) {
                     Derivation::Explicit(a.clone())
                 } else {
                     let msg = format!("collation mismatch between explicit collations \"{}\" and \"{}\"", a.name, b.name);
@@ -178,7 +190,7 @@ impl Derivation {
             (Derivation::Explicit(a), _) | (_, Derivation::Explicit(a)) => Derivation::Explicit(a.clone()),
             (Derivation::Conflict, _) | (_, Derivation::Conflict) => Derivation::Conflict,
             (Derivation::Implicit(a), Derivation::Implicit(b)) => {
-                if a.name == b.name {
+                if a.same(b) {
                     Derivation::Implicit(a.clone())
                 } else {
                     Derivation::Conflict
@@ -201,7 +213,7 @@ impl Derivation {
     /// Dwa różne niejawne sortowania dają w UNION, INTERSECT i EXCEPT (poza UNION ALL) błąd 42P21 zamiast [`Derivation::Conflict`].
     pub fn combine_strict(&self, other: &Derivation) -> Result<Derivation> {
         if let (Derivation::Implicit(a), Derivation::Implicit(b)) = (self, other)
-            && a.name != b.name
+            && !a.same(b)
         {
             let msg = format!("collation mismatch between implicit collations \"{}\" and \"{}\"", a.name, b.name);
             let hint = "You can choose the collation by applying the COLLATE clause to one or both expressions.";
@@ -427,15 +439,15 @@ fn parse_icu_builtin_tag(name: &str) -> Option<&str> {
 /// `"ucs_basic"`, `"unicode"`, `"<tag>-x-icu"`).
 pub fn builtin(name: &str) -> Result<Option<NamedCollation>> {
     if is_builtin_bytewise(name) {
-        return Ok(Some(NamedCollation { name: name.to_string(), collation: Collation::default() }));
+        return Ok(Some(NamedCollation { schema: "pg_catalog".to_string(), name: name.to_string(), collation: Collation::default() }));
     }
     if name == "unicode" {
-        return Ok(Some(NamedCollation { name: "unicode".to_string(), collation: compile_icu("und", true)? }));
+        return Ok(Some(NamedCollation { schema: "pg_catalog".to_string(), name: "unicode".to_string(), collation: compile_icu("und", true)? }));
     }
     if let Some(tag) = parse_icu_builtin_tag(name)
         && Locale::try_from_str(tag).is_ok()
     {
-        return Ok(Some(NamedCollation { name: name.to_string(), collation: compile_icu(tag, true)? }));
+        return Ok(Some(NamedCollation { schema: "pg_catalog".to_string(), name: name.to_string(), collation: compile_icu(tag, true)? }));
     }
     Ok(None)
 }

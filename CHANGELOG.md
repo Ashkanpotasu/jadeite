@@ -6,6 +6,20 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
+## [0.10.0] – unreleased
+
+**Upgrading from 0.9.0:** open the database with 0.10.0; no conversion is needed. Format 24 and older files remain readable, and creating or altering schema objects upgrades the file to format 25 (0.9.0 cannot open format 25, so make a backup first). In server mode, upgrade the server and the clients together (wire protocol is now 23).
+
+### Added
+
+- **Multiple schemas (format 25, wire protocol 23):**
+  - `CREATE SCHEMA [IF NOT EXISTS] name`, `ALTER SCHEMA old RENAME TO new`, and `DROP SCHEMA [IF EXISTS] name [, ...] [CASCADE | RESTRICT]` (including dropping and recreating `public`). Names starting with `pg_` (`42939`) and `information_schema` (`42501`) are reserved.
+  - `ALTER TABLE` / `VIEW` / `MATERIALIZED VIEW` / `SEQUENCE` / `FUNCTION` / `PROCEDURE` / `ROUTINE` / `COLLATION ... SET SCHEMA new_schema` with collision checks and dependency/view updates.
+  - `SET [LOCAL] search_path`, `SHOW search_path`, `RESET search_path`, `SET SCHEMA 'x'`, `current_schema()`, and `current_schemas(include_implicit)` (returning `NULL` for `NULL`). Plan, `describe`, and PL/pgSQL caches are isolated per `search_path`.
+  - Qualified `schema.object` names across tables, views, materialized views, indexes, sequences, functions, procedures, triggers (`TG_TABLE_SCHEMA`), collations, foreign keys, `REINDEX SCHEMA`, and `information_schema`. View and materialized view definitions pin resolved schemas at creation time; table and view namespaces shadow each other according to `search_path`.
+  - Row-level locks are keyed by `(table_id, key)` so identically named tables with the same primary keys in different schemas do not block each other.
+  - **JDBC, Flyway & Liquibase:** `Connection.setSchema`/`getSchema`, schema-qualified `DatabaseMetaData` (`getIndexInfo` carries `TABLE_SCHEM` over protocol 23, `getPrimaryKeys`/`getImportedKeys`/`getExportedKeys`/`getCrossReference`, `getProcedures`/`getProcedureColumns`/`getFunctionColumns`), `supportsSchemasInProcedureCalls()` and `supportsSchemasInIndexDefinitions()` now return `true`, and multi-schema support in the Flyway and Liquibase plugins.
+
 ## [0.9.0] – 2026-12-21
 
 Focus: SQL and PL/pgSQL functions, triggers, procedures and `CallableStatement`, `BACKUP TO`, Spring Boot driver auto-detection, and faster bulk inserts and updates.
@@ -730,6 +744,7 @@ First public release.
   Flyway 12+ and Liquibase 5+ plugins, all inside the driver JAR.
 - **Tested** with a Spring Boot application using Hibernate with Flyway, and the same application with Liquibase.
 
+[0.10.0]: https://github.com/Ashkanpotasu/jadeite/compare/v0.9.0...main
 [0.9.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.9.0
 [0.8.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.8.0
 [0.7.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.7.0

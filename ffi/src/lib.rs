@@ -30,7 +30,7 @@ use wire::{In, Out, Params, sql_error};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Wersja protokołu między tą biblioteką a `Engine.PROTOCOL`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 22;
+pub const PROTOCOL: u32 = 23;
 
 /// Flaga `jd_execute`: zapytanie o metadane (protokół 10).
 const CATALOG: u32 = 1;
@@ -816,7 +816,7 @@ fn time_micros(t: SystemTime) -> i64 {
 }
 
 /// Indeksy wszystkich tabel (dla `DatabaseMetaData.getIndexInfo`), widziane przez to połączenie:
-/// `[n u32]`, każdy `[tabela str][nazwa str][unikalny u8][klucz główny u8][warunek opt_str][k u32]`
+/// `[n u32]`, każdy `[schemat str][tabela str][nazwa str][unikalny u8][klucz główny u8][warunek opt_str][k u32]`
 /// i `k` części `[0 = kolumna, 1 = wyrażenie u8][tekst str][opcje u8: bit 0 = DESC, bit 1 = NULLS FIRST]`.
 ///
 /// # Safety
@@ -828,6 +828,7 @@ pub unsafe extern "C" fn jd_indexes(conn: u64, out_len: *mut usize) -> *mut u8 {
         let indexes = lock(&c).indexes()?;
         out.u32(indexes.len() as u32);
         for ix in &indexes {
+            out.str(&ix.schema);
             out.str(&ix.table);
             out.str(&ix.name);
             out.u8(u8::from(ix.unique));
@@ -1174,10 +1175,10 @@ mod tests {
         assert!(has(execute_with(c, types, NO_PARAMS, 10, CATALOG).unwrap()));
         assert!(!has(execute(c, types, NO_PARAMS, 10).unwrap()));
         execute(c, "DROP MATERIALIZED VIEW m", NO_PARAMS, 10).unwrap();
-        // [n = 1]["t"]["t_pkey"][unikalny][główny][brak warunku][1 część][kolumna]["id"][opcje]
+        // [n = 1]["public"]["t"]["t_pkey"][unikalny][główny][brak warunku][1 część][kolumna]["id"][opcje]
         let ix = call(|len| unsafe { jd_indexes(c, len) }).unwrap();
         assert_eq!(&ix[..4], &[1, 0, 0, 0]);
-        assert_eq!(ix.len(), 4 + 5 + 10 + 2 + 4 + 4 + 1 + 6 + 1);
+        assert_eq!(ix.len(), 4 + 10 + 5 + 10 + 2 + 4 + 4 + 1 + 6 + 1);
         assert!(call(|len| unsafe { jd_close(c, len) }).is_ok());
         assert!(call(|len| unsafe { jd_close(c, len) }).is_ok());
         assert_eq!(execute(c, "SELECT 1", NO_PARAMS, 10), Err("08003".into()));

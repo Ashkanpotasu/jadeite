@@ -59,6 +59,7 @@ pub(in crate::sql) fn preferred_moment() -> DataType {
 pub struct Settled {
     sql: String,
     schema: u64,
+    search_path: Vec<String>,
     given: Vec<Option<DataType>>,
     types: Vec<DataType>,
 }
@@ -70,9 +71,13 @@ impl Settled {
         sql: &str,
         params: &[Value],
         schema: Option<u64>,
+        search_path: &[String],
         describe: impl FnOnce() -> Result<Description>,
     ) -> &[DataType] {
-        let same = schema == Some(self.schema) && self.sql == sql && self.given.iter().copied().eq(params.iter().map(Value::data_type));
+        let same = schema == Some(self.schema)
+            && self.search_path == search_path
+            && self.sql == sql
+            && self.given.iter().copied().eq(params.iter().map(Value::data_type));
         if !same {
             struct Reset;
             impl Drop for Reset {
@@ -86,6 +91,8 @@ impl Settled {
             self.types = describe().map(|d| d.params).unwrap_or_default();
             self.given = params.iter().map(Value::data_type).collect();
             self.schema = schema.unwrap_or(u64::MAX); // takiej wersji nie ma żaden plik
+            self.search_path.clear();
+            self.search_path.extend_from_slice(search_path);
             self.sql.clear();
             self.sql.push_str(sql);
         }
@@ -151,7 +158,7 @@ fn statement<P: PageRead>(p: &mut P, env: Env, stmt: &Statement) -> Result<Vec<C
             statement(p, env, body)
         }
         Statement::Call { name, args, variadic } => {
-            let session = Session::new(p, &env.shared.objects, env.private, true);
+            let session = Session::new(p, &env.shared.objects, env.private, true).with_search_path(env.search_path());
             let (f, _) = routine::bind_procedure(&env.binder(&session), name, args, *variadic)?;
             Ok(f.outs.iter().map(|o| ColumnInfo { name: o.0.clone(), data_type: o.1 }).collect())
         }
@@ -161,13 +168,13 @@ fn statement<P: PageRead>(p: &mut P, env: Env, stmt: &Statement) -> Result<Vec<C
 
 fn select<P: PageRead>(p: &mut P, env: Env, s: &Select) -> Result<Vec<ColumnInfo>> {
     if !s.with.iter().any(|c| c.dml.is_some()) {
-        let (session, _points) = Session::new(p, &env.shared.objects, env.private, true).with_points();
+        let (session, _points) = Session::new(p, &env.shared.objects, env.private, true).with_search_path(env.search_path()).with_points();
         return Ok(plan::select(env.context(&session), s, &[])?.1);
     }
     let scope = Ctes::new(env.ctes, s)?;
     let env = Env { ctes: Some(&scope), ..env };
     with_list(p, env, &scope, s)?;
-    let (session, _points) = Session::new(p, &env.shared.objects, env.private, true).with_points();
+    let (session, _points) = Session::new(p, &env.shared.objects, env.private, true).with_search_path(env.search_path()).with_points();
     Ok(plan::body(Context { level: 1, ..env.context(&session) }, s, &[])?.1)
 }
 
@@ -179,7 +186,10 @@ fn with_list<P: PageRead>(p: &mut P, env: Env, scope: &Ctes, s: &Select) -> Resu
                 let columns = statement(p, env, dml)?;
                 scope.rows(c, (!columns.is_empty()).then(|| (columns, Vec::new(), Vec::new())))?;
             }
-            None => scope.query(env.context(&Session::new(p, &env.shared.objects, env.private, true)), s.recursive, c)?,
+            None => {
+                let session = Session::new(p, &env.shared.objects, env.private, true).with_search_path(env.search_path());
+                scope.query(env.context(&session), s.recursive, c)?
+            }
         }
     }
     Ok(())
@@ -200,7 +210,7 @@ fn values(b: &Binder, shape: &Table, targets: &[usize], row: &[Option<Expr>]) ->
 
 fn insert<P: PageRead>(p: &mut P, env: Env, ins: &Insert) -> Result<Vec<ColumnInfo>> {
     let relation = env.relation(p, &ins.table.name)?;
-    let session = Session::new(p, &env.shared.objects, env.private, true);
+    let session = Session::new(p, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let b = env.binder(&session);
     let target = Target::new(relation, &b, view::Op::Insert)?;
     let shape = target.shape();
@@ -229,7 +239,7 @@ fn change<P: PageRead>(
     returning: &[SelectItem],
 ) -> Result<Vec<ColumnInfo>> {
     let relation = env.relation(p, &table.name)?;
-    let session = Session::new(p, &env.shared.objects, env.private, true);
+    let session = Session::new(p, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let plain = env.binder(&session);
     let target = Target::new(relation, &plain, op)?;
     let from = from.map(|f| from_side(env, &session, f, visible(table))).transpose()?;
@@ -245,7 +255,7 @@ fn change<P: PageRead>(
 
 fn merge<P: PageRead>(p: &mut P, env: Env, m: &Merge) -> Result<Vec<ColumnInfo>> {
     let relation = env.relation(p, &m.table.name)?;
-    let session = Session::new(p, &env.shared.objects, env.private, true);
+    let session = Session::new(p, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let plain = env.binder(&session);
     let target = Target::for_merge(relation, &plain, m)?;
     let shape = target.shape();

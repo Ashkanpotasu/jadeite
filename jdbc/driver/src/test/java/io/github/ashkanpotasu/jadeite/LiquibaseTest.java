@@ -37,21 +37,35 @@ class LiquibaseTest {
 
     /** Polecenie Liquibase na nowym połączeniu (jak narzędzie z linii poleceń albo Spring – każde osobno). */
     private static String run(String url, String command, Map<String, Object> args) throws Exception {
+        return runFile(url, CHANGELOG, null, command, args);
+    }
+
+    private static String runFile(String url, String changelog, String defaultSchema, String command, Map<String, Object> args) throws Exception {
         StringWriter out = new StringWriter();
         try (Connection c = DriverManager.getConnection(url)) {
+            if (defaultSchema != null) {
+                c.setSchema(defaultSchema);
+            }
             Database db = DatabaseFactory.getInstance().findCorrectDatabaseImplementation(new JdbcConnection(c));
             assertEquals("jadeite", db.getShortName(), db.getClass().getName());
+            if (defaultSchema != null) {
+                db.setDefaultSchemaName(defaultSchema);
+                db.setLiquibaseSchemaName(defaultSchema);
+            }
             // Liquibase 4 pamięta w procesie „nic do zrobienia” i nie zapomina tego po rollback (przy każdej bazie)
             forgetNothingToDo();
             Scope.child(Scope.Attr.resourceAccessor.name(), new ClassLoaderResourceAccessor(), () -> {
                 // Liquibase 4.9 (-Dboot2) łączy się sam i zna tylko adres
                 CommandScope scope = new CommandScope(command).addArgumentValue(FOUR_NINE ? "url" : "database", FOUR_NINE ? url : db)
-                        .addArgumentValue("changelogFile", CHANGELOG).setOutput(new java.io.OutputStream() {
+                        .addArgumentValue("changelogFile", changelog).setOutput(new java.io.OutputStream() {
                             @Override
                             public void write(int b) {
                                 out.write(b);
                             }
                         });
+                if (FOUR_NINE && defaultSchema != null) {
+                    scope.addArgumentValue("defaultSchemaName", defaultSchema);
+                }
                 args.forEach(scope::addArgumentValue);
                 scope.execute();
             });
@@ -184,5 +198,25 @@ class LiquibaseTest {
         assertEquals(List.of(), column(url, "SELECT sequence_name FROM information_schema.sequences"));
         run(url, "update", Map.of());
         assertEquals(List.of("Ala"), column(url, "SELECT full_name FROM person"));
+    }
+
+    @Test
+    void customSchemaUpdateAndDropAll() throws Exception {
+        String url = "jdbc:jadeite:" + dir.resolve("lb-schema.jdt");
+        try (Connection c = DriverManager.getConnection(url); Statement s = c.createStatement()) {
+            s.execute("CREATE SCHEMA custom_app");
+            s.execute("CREATE TABLE public.untouched (id INT PRIMARY KEY)");
+            s.execute("INSERT INTO public.untouched VALUES (7)");
+        }
+        runFile(url, "liquibase/schemas.xml", "custom_app", "update", Map.of());
+        assertEquals(List.of("alpha"), column(url, "SELECT label FROM custom_app.widget_v"));
+        assertEquals(List.of("extra", "id", "label"),
+                column(url, "SELECT column_name FROM information_schema.columns WHERE table_schema = 'custom_app' AND table_name = 'widget' ORDER BY 1"));
+        assertEquals(List.of("7"), column(url, "SELECT id FROM public.untouched"));
+        assertEquals(List.of(), column(url, "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'widget'"));
+
+        runFile(url, "liquibase/schemas.xml", "custom_app", "dropAll", Map.of("schemas", "custom_app"));
+        assertEquals(List.of(), column(url, "SELECT table_name FROM information_schema.tables WHERE table_schema = 'custom_app'"));
+        assertEquals(List.of("7"), column(url, "SELECT id FROM public.untouched"));
     }
 }

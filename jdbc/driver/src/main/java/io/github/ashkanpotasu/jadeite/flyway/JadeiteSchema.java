@@ -13,7 +13,7 @@ import org.flywaydb.core.internal.database.base.Schema;
 import org.flywaydb.core.internal.database.base.Table;
 import org.flywaydb.core.internal.jdbc.JdbcTemplate;
 
-/** Schemat {@code public}. Innych nie da się utworzyć (jeszcze ich nie ma w Jadeite). */
+/** Schemat Jadeite we Flyway (wieloschematowy, domyślnie {@code public}). */
 final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
     JadeiteSchema(JdbcTemplate jdbcTemplate, JadeiteDatabase database, String name) {
         super(jdbcTemplate, database, name);
@@ -55,13 +55,13 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
     }
 
     @Override
-    protected void doCreate() {
-        throw new FlywayException("Jadeite has only the schema \"public\"; cannot create schema \"" + name + "\"");
+    protected void doCreate() throws SQLException {
+        jdbcTemplate.execute("CREATE SCHEMA IF NOT EXISTS " + database.quote(name));
     }
 
     @Override
-    protected void doDrop() {
-        throw new FlywayException("Jadeite has only the schema \"public\"; it cannot be dropped");
+    protected void doDrop() throws SQLException {
+        jdbcTemplate.execute("DROP SCHEMA " + database.quote(name) + " CASCADE");
     }
 
     /** Usuwa widoki zmaterializowane, widoki, tabele (najpierw te, które wskazują na inne kluczem obcym), sekwencje i funkcje. */
@@ -87,7 +87,10 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
         for (var row : jdbcTemplate.queryForList("SELECT fk.table_name AS child, pk.table_name AS parent"
                 + " FROM information_schema.referential_constraints rc"
                 + " JOIN information_schema.key_column_usage fk ON fk.constraint_name = rc.constraint_name"
-                + " JOIN information_schema.key_column_usage pk ON pk.constraint_name = rc.unique_constraint_name")) {
+                + "  AND fk.constraint_schema = rc.constraint_schema"
+                + " JOIN information_schema.key_column_usage pk ON pk.constraint_name = rc.unique_constraint_name"
+                + "  AND pk.constraint_schema = rc.unique_constraint_schema"
+                + " WHERE rc.constraint_schema = ? AND fk.table_schema = ? AND pk.table_schema = ?", name, name, name)) {
             if (!row.get("child").equals(row.get("parent"))) {
                 referencedBy.computeIfAbsent(row.get("parent"), k -> new HashSet<>()).add(row.get("child"));
             }

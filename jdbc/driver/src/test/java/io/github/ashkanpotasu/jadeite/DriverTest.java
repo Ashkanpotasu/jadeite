@@ -2399,4 +2399,60 @@ class DriverTest {
             assertEquals("dw1", c.getWarnings().getMessage());
         }
     }
+
+    @Test
+    void multipleSchemasAndMetadata() throws SQLException {
+        try (Connection c = open()) {
+            exec(c, "CREATE SCHEMA app", "CREATE SCHEMA audit", "CREATE SCHEMA \"My Schema\"",
+                    "CREATE TABLE public.item (id INT PRIMARY KEY, label TEXT)",
+                    "CREATE TABLE app.item (id INT PRIMARY KEY, code TEXT)",
+                    "CREATE INDEX app_item_code_idx ON app.item (code)",
+                    "CREATE TABLE audit.log (id INT PRIMARY KEY, item_id INT REFERENCES app.item (id))",
+                    "CREATE TABLE \"My Schema\".note (id INT PRIMARY KEY, body TEXT)",
+                    "INSERT INTO public.item VALUES (1, 'pub')",
+                    "INSERT INTO app.item VALUES (1, 'app')",
+                    "INSERT INTO \"My Schema\".note VALUES (1, 'ms')",
+                    "CREATE FUNCTION app.tag(x INT) RETURNS TEXT LANGUAGE sql AS 'SELECT ''a:'' || x'",
+                    "CREATE FUNCTION audit.tag(x INT) RETURNS TEXT LANGUAGE sql AS 'SELECT ''u:'' || x'",
+                    "CREATE PROCEDURE app.ins_item(p_id INT, p_code TEXT) LANGUAGE sql AS 'INSERT INTO app.item VALUES (p_id, p_code)'",
+                    "CREATE PROCEDURE audit.ins_log(p_id INT, p_item INT) LANGUAGE sql AS 'INSERT INTO audit.log VALUES (p_id, p_item)'");
+
+            assertEquals("public", c.getSchema());
+            c.setSchema("app");
+            assertEquals("app", c.getSchema());
+            assertEquals(List.of("app"), query(c, "SELECT code FROM item"));
+            c.setSchema("My Schema");
+            assertEquals("My Schema", c.getSchema());
+            assertEquals(List.of("ms"), query(c, "SELECT body FROM note"));
+            c.setSchema(null);
+            assertEquals("public", c.getSchema());
+            assertEquals(List.of("pub"), query(c, "SELECT label FROM item"));
+
+            DatabaseMetaData m = c.getMetaData();
+            assertTrue(m.supportsSchemasInProcedureCalls());
+            assertTrue(m.supportsSchemasInIndexDefinitions());
+            assertEquals(List.of("My Schema", "app", "audit", "information_schema", "public"),
+                    rows(m.getSchemas(), "TABLE_SCHEM"));
+            assertEquals(List.of("app|item"), rows(m.getTables(null, "app", "%", null), "TABLE_SCHEM", "TABLE_NAME"));
+            assertEquals(List.of("app|item|id|1|item_pkey"),
+                    rows(m.getPrimaryKeys(null, "app", "item"), "TABLE_SCHEM", "TABLE_NAME", "COLUMN_NAME", "KEY_SEQ", "PK_NAME"));
+            String fk = "app|item|id|audit|log|item_id|1";
+            String[] fkCols = {"PKTABLE_SCHEM", "PKTABLE_NAME", "PKCOLUMN_NAME", "FKTABLE_SCHEM", "FKTABLE_NAME", "FKCOLUMN_NAME", "KEY_SEQ"};
+            assertEquals(List.of(fk), rows(m.getImportedKeys(null, "audit", "log"), fkCols));
+            assertEquals(List.of(fk), rows(m.getExportedKeys(null, "app", "item"), fkCols));
+            assertEquals(List.of(fk), rows(m.getCrossReference(null, "app", "item", null, "audit", "log"), fkCols));
+            assertEquals(List.of("app|item|item_pkey|id", "app|item|app_item_code_idx|code"),
+                    rows(m.getIndexInfo(null, "app", "item", false, true), "TABLE_SCHEM", "TABLE_NAME", "INDEX_NAME", "COLUMN_NAME"));
+            assertEquals(List.of("public|item|item_pkey|id"),
+                    rows(m.getIndexInfo(null, "public", "item", false, true), "TABLE_SCHEM", "TABLE_NAME", "INDEX_NAME", "COLUMN_NAME"));
+            assertEquals(List.of("app|tag", "audit|tag"),
+                    rows(m.getFunctions(null, null, "tag"), "FUNCTION_SCHEM", "FUNCTION_NAME"));
+            assertEquals(List.of("app|tag|returnValue", "app|tag|x"),
+                    rows(m.getFunctionColumns(null, "app", "tag", null), "FUNCTION_SCHEM", "FUNCTION_NAME", "COLUMN_NAME"));
+            assertEquals(List.of("app|ins_item", "audit|ins_log"),
+                    rows(m.getProcedures(null, null, "ins_%"), "PROCEDURE_SCHEM", "PROCEDURE_NAME"));
+            assertEquals(List.of("app|ins_item|p_id", "app|ins_item|p_code"),
+                    rows(m.getProcedureColumns(null, "app", "ins_item", null), "PROCEDURE_SCHEM", "PROCEDURE_NAME", "COLUMN_NAME"));
+        }
+    }
 }

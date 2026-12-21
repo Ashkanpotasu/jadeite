@@ -4,7 +4,7 @@
 //! albo `LOOP`, który trafia do parsera SQL jako `SELECT wyrażenie`. Składnia, której jeszcze nie ma, daje `0A000` już przy
 //! `CREATE FUNCTION`, więc migracja zatrzyma się od razu, a nie przy pierwszym wywołaniu funkcji.
 
-use super::super::ast::ReturnType;
+use super::super::ast::{ObjectName, ReturnType};
 use super::super::plpgsql::conditions;
 use super::super::plpgsql::{
     Block, CallStmt, Code, Condition, CursorDecl, Dir, ExecuteStmt, FetchCursor, Handler, Kind, Level, Line, Loop, LoopKind, MoveCursor, NextRow,
@@ -511,7 +511,7 @@ impl Pl<'_> {
                 // nazwa tabeli to też typ: jej wiersz
                 Err(e) if e.sqlstate() == "42704" && is_name(&self.p.toks[start].tok) => {
                     self.p.i = start;
-                    let table = self.p.table_name()?;
+                    let table = self.p.object_name()?;
                     if self.p.is_op("[") {
                         return Err(self.p.unsupported("an array of rows"));
                     }
@@ -525,13 +525,11 @@ impl Pl<'_> {
             names.push(self.p.name()?);
         }
         let pos = names[0].pos;
-        if names.len() > 1 && names[0].text == "public" {
-            names.remove(0);
-        }
         self.p.expect_op("%")?;
         let kind = if self.p.eat_kw("rowtype") {
             match names.as_slice() {
-                [table] => Kind::Row(table.clone(), false),
+                [table] => Kind::Row(ObjectName::unqualified(table.clone()), false),
+                [schema, table] => Kind::Row(ObjectName::qualified(schema.clone(), table.clone()), false),
                 _ => return Err(self.p.unexpected()),
             }
         } else {
@@ -545,7 +543,8 @@ impl Pl<'_> {
                     },
                     None => return Err(syntax(format!("variable \"{}\" does not exist", name.text), pos)),
                 },
-                [table, column] => Kind::Column(table.clone(), column.clone()),
+                [table, column] => Kind::Column(ObjectName::unqualified(table.clone()), column.clone()),
+                [schema, table, column] => Kind::Column(ObjectName::qualified(schema.clone(), table.clone()), column.clone()),
                 _ => return Err(self.p.unexpected()),
             }
         };
@@ -718,7 +717,7 @@ impl Pl<'_> {
         } else if place.field.is_none() && self.vars[place.var].kind.is_record() {
             return match value.expression() {
                 Some(Expr::Null) => Ok(Stmt::CopyRecord(place.var, None)),
-                Some(Expr::Column { table: None, name }) => match self.find(None, &name.text) {
+                Some(Expr::Column { schema: None, table: None, name }) => match self.find(None, &name.text) {
                     Some(from) if self.vars[from.var].kind.is_record() => Ok(Stmt::CopyRecord(place.var, Some(from.var))),
                     _ => Err(sql_err_at("42804", "cannot assign non-composite value to a record variable", pos)),
                 },
@@ -962,7 +961,7 @@ impl Pl<'_> {
             let e = self.expr(&[";"])?;
             return match e.expression() {
                 Some(Expr::Null) => Ok(Stmt::ReturnRecord(None)),
-                Some(Expr::Column { table, name }) => match self.find(table.as_ref().map(|t| t.text.as_str()), &name.text) {
+                Some(Expr::Column { schema: None, table, name }) => match self.find(table.as_ref().map(|t| t.text.as_str()), &name.text) {
                     Some(p) if p.field.is_none() && self.vars[p.var].kind.is_record() => Ok(Stmt::ReturnRecord(Some(p.var))),
                     _ => Err(sql_err_at("42804", "RETURN in a trigger function must return a record variable or NULL", pos)),
                 },
@@ -1005,7 +1004,7 @@ impl Pl<'_> {
 
     /// Zmienna z całym wierszem, jedyna postać wiersza, którą umiemy zwrócić.
     fn whole_row(&self, e: &Snippet, pos: usize) -> Result<usize> {
-        if let Some(Expr::Column { table, name }) = e.expression()
+        if let Some(Expr::Column { schema: None, table, name }) = e.expression()
             && let Some(p) = self.find(table.as_ref().map(|t| t.text.as_str()), &name.text)
         {
             return match p.field.is_none() && self.vars[p.var].kind.is_record() {
@@ -1514,7 +1513,7 @@ impl Pl<'_> {
     #[inline(never)]
     fn call_stmt(&mut self) -> Result<Stmt> {
         self.p.advance();
-        let name = self.p.table_name()?;
+        let name = self.p.object_name()?;
         self.p.expect_op("(")?;
         let (mut args, mut names, mut variadic) = (Vec::new(), Vec::new(), false);
         if !self.p.eat_op(")") {
@@ -1537,7 +1536,7 @@ impl Pl<'_> {
                 let value = self.expr(&[",", ")"])?;
                 // zmienna może przyjąć wartość parametru `OUT`
                 let place = match value.expression() {
-                    Some(Expr::Column { table, name }) => self.find(table.as_ref().map(|t| t.text.as_str()), &name.text),
+                    Some(Expr::Column { schema: None, table, name }) => self.find(table.as_ref().map(|t| t.text.as_str()), &name.text),
                     Some(Expr::Param(n)) if *n < self.args => Some(Place { var: *n, field: None }),
                     _ => None,
                 };
@@ -1549,8 +1548,8 @@ impl Pl<'_> {
             self.p.expect_op(")")?;
         }
         self.has_writes = true;
-        if !self.calls.iter().any(|c| c == &name.text) {
-            self.calls.push(name.text.clone());
+        if !self.calls.iter().any(|c| c == &name.name.text) {
+            self.calls.push(name.name.text.clone());
         }
         Ok(Stmt::Call(Box::new(CallStmt { name, args, names, variadic })))
     }

@@ -444,6 +444,7 @@ impl Conn {
                     _ => self.writer = None,
                 }
                 self.session.restore_settings(&self.savepoints[i].settings);
+                self.described = None;
                 self.savepoints.truncate(i + 1);
                 self.failed = false;
             }
@@ -466,10 +467,11 @@ impl Conn {
 
     /// `SET`, `RESET`, `SHOW`: zawsze przez sesję – w transakcji JDBC trafiają do jej bloku,
     /// także gdy trwa pisarz albo snapshot tylko do odczytu (PostgreSQL pozwala na `SET` w takiej transakcji).
-    fn session_command(&self, sql: &str, params: &[Value], info: StatementInfo) -> Result<Outcome, Error> {
+    fn session_command(&mut self, sql: &str, params: &[Value], info: StatementInfo) -> Result<Outcome, Error> {
         if info.returns_rows {
             return self.stream(sql, params);
         }
+        self.described = None;
         Ok(Outcome::Count(self.db.attach(&self.session).execute(sql, params)?))
     }
 
@@ -526,6 +528,7 @@ impl Conn {
     fn end(&mut self) {
         self.writer = None; // Drop transakcji = rollback
         self.reader = None;
+        self.described = None;
         self.savepoints.clear();
         self.close_block(false);
     }
@@ -544,6 +547,7 @@ impl Conn {
             return Err(sql_error("25P02", "the transaction was aborted after an earlier error and has been rolled back"));
         }
         self.reader = None;
+        self.described = None;
         self.savepoints.clear();
         let result = match self.writer.take() {
             Some(mut w) => w.with_dependent_mut(|_, tx| tx.take().map_or(Ok(()), Transaction::commit)),

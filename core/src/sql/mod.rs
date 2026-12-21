@@ -162,6 +162,7 @@ pub struct StatementInfo {
 /// `information_schema` (standard SQL i PostgreSQL) nie ma indeksów, a nie chcemy udawać `pg_catalog`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexInfo {
+    pub schema: String,
     pub table: String,
     pub name: String,
     pub unique: bool,
@@ -205,7 +206,7 @@ pub(crate) fn indexes(p: &mut dyn PageRead) -> Result<Vec<IndexInfo>> {
         if !t.primary_key.is_empty() {
             let parts = t.primary_key.iter().map(column).collect::<Result<Vec<IndexPart>>>()?;
             let options = vec![catalog::KeyOpt::ASC; parts.len()];
-            out.push(IndexInfo { table: t.name.clone(), name: t.pk_name.clone(), unique: true, primary: true, parts, options, predicate: None, method: IndexMethod::BTree });
+            out.push(IndexInfo { schema: t.schema.clone(), table: t.name.clone(), name: t.pk_name.clone(), unique: true, primary: true, parts, options, predicate: None, method: IndexMethod::BTree });
         }
         for ix in &t.indexes {
             let parts = ix
@@ -222,7 +223,7 @@ pub(crate) fn indexes(p: &mut dyn PageRead) -> Result<Vec<IndexInfo>> {
                 (_, Some(spec)) => IndexMethod::Hnsw { opclass: spec.ops.name().into() },
                 _ => IndexMethod::BTree,
             };
-            out.push(IndexInfo { table: t.name.clone(), name: ix.name.clone(), unique: ix.is_unique(), primary: false, parts, options: ix.options.clone(), predicate, method });
+            out.push(IndexInfo { schema: t.schema.clone(), table: t.name.clone(), name: ix.name.clone(), unique: ix.is_unique(), primary: false, parts, options: ix.options.clone(), predicate, method });
         }
     }
     Ok(out)
@@ -485,7 +486,7 @@ impl Shared {
         settled: &mut Settled,
     ) -> Result<()> {
         let schema = (!private).then(|| p.header().schema_version);
-        let types = settled.types(sql, params, schema, || self.describe_in(p, private, sql, params, settings));
+        let types = settled.types(sql, params, schema, settings.search_path(), || self.describe_in(p, private, sql, params, settings));
         let _zone = zone::enter(&settings.zone);
         for (i, value) in open {
             params[i] = value.settle(types.get(i).copied().unwrap_or(DataType::Text))?;
@@ -604,8 +605,32 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
     let mut c = Checker::default();
     BTree::new(&mut pager, Root::Kv).check(&mut c)?;
     BTree::new(&mut pager, Root::Catalog).check(&mut c)?;
-    catalog::load_all_collations(&mut pager)?;
+    let schemas = catalog::load_schemas(&mut pager)?;
+    let schema_set: std::collections::HashSet<&str> = schemas.iter().map(String::as_str).collect();
+    for c in catalog::load_all_collations(&mut pager)? {
+        if !schema_set.contains(c.schema.as_str()) {
+            return Err(Error::Corruption(format!("collation \"{}\" belongs to missing schema \"{}\"", c.name, c.schema)));
+        }
+    }
     let tables = catalog::load_all(&mut pager)?;
+    for t in &tables {
+        if !schema_set.contains(t.schema.as_str()) {
+            return Err(Error::Corruption(format!("table \"{}\" belongs to missing schema \"{}\"", t.name, t.schema)));
+        }
+    }
+    for (s, ix_name, owner_table) in catalog::load_all_index_owners(&mut pager)? {
+        if !schema_set.contains(s.as_str()) {
+            return Err(Error::Corruption(format!("index \"{ix_name}\" belongs to missing schema \"{s}\"")));
+        }
+        let ok = tables.iter().any(|t| {
+            t.schema == s
+                && t.name == owner_table
+                && ((!t.primary_key.is_empty() && t.pk_name == ix_name) || t.indexes.iter().any(|ix| ix.name == ix_name))
+        });
+        if !ok {
+            return Err(Error::Corruption(format!("index \"{s}.{ix_name}\" points to missing index on \"{s}.{owner_table}\"")));
+        }
+    }
     view::check(&mut pager)?;
     routine::check(&mut pager)?;
     trigger::check(&mut pager, &tables)?;
@@ -646,7 +671,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
         catalog::check_indexes(&mut pager, t, entries)?;
         for (f, key) in foreign_keys {
             let broken = || Error::Corruption(format!("foreign key \"{}\" of table \"{}\" is broken", f.name, t.name));
-            let parent = tables.iter().find(|p| p.name == f.table).ok_or_else(broken)?;
+            let parent = tables.iter().find(|p| p.schema == f.schema && p.name == f.table).ok_or_else(broken)?;
             if !foreign::parent_exists(&mut pager, parent, f, &key)? {
                 return Err(broken());
             }

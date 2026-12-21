@@ -30,7 +30,7 @@ final class JadeiteDatabase extends Database<JadeiteConnection> {
 
     /** Flyway 8. */
     public boolean supportsChangingCurrentSchema() {
-        return false;
+        return true;
     }
 
     /** Flyway 8.0 (Spring Boot 2.6): od 8.5 klasa bazowa cytuje identyfikatory sama. */

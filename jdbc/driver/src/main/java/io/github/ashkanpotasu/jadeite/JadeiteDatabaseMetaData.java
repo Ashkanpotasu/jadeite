@@ -89,8 +89,12 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             + " END::smallint AS \"DEFERRABILITY\""
             + " FROM information_schema.referential_constraints rc"
             + " JOIN information_schema.key_column_usage fk ON fk.constraint_name = rc.constraint_name"
-            + " JOIN information_schema.table_constraints tc ON tc.constraint_name = fk.constraint_name AND tc.table_name = fk.table_name"
+            + "  AND fk.constraint_schema = rc.constraint_schema"
+            + " JOIN information_schema.table_constraints tc ON tc.constraint_name = fk.constraint_name"
+            + "  AND tc.constraint_schema = fk.constraint_schema AND tc.table_schema = fk.table_schema"
+            + "  AND tc.table_name = fk.table_name"
             + " JOIN information_schema.key_column_usage pk ON pk.constraint_name = rc.unique_constraint_name"
+            + "  AND pk.constraint_schema = rc.unique_constraint_schema"
             + "  AND pk.ordinal_position = fk.position_in_unique_constraint WHERE true";
 
     private static String rule(String column) {
@@ -218,7 +222,8 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
         Query q = new Query("SELECT NULL::text AS \"TABLE_CAT\", k.table_schema AS \"TABLE_SCHEM\", k.table_name AS \"TABLE_NAME\","
                 + " k.column_name AS \"COLUMN_NAME\", k.ordinal_position::smallint AS \"KEY_SEQ\", k.constraint_name AS \"PK_NAME\""
                 + " FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage k"
-                + " ON k.constraint_name = tc.constraint_name AND k.table_name = tc.table_name"
+                + " ON k.constraint_name = tc.constraint_name AND k.constraint_schema = tc.constraint_schema"
+                + " AND k.table_schema = tc.table_schema AND k.table_name = tc.table_name"
                 + " WHERE tc.constraint_type = 'PRIMARY KEY'");
         if (!catalogMatches(catalog)) {
             q.and("false");
@@ -268,18 +273,18 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
         List<String> values = new ArrayList<>();
         for (Engine.Index ix : connection.engine().indexes(connection.handle())) {
             for (int i = 0; i < ix.parts().size(); i++) {
-                rows.add("(?, ?, ?, ?, ?, ?, ?)");
-                values.addAll(Arrays.asList(ix.table(), ix.unique() ? "f" : "t", ix.name(), Integer.toString(i + 1),
+                rows.add("(?, ?, ?, ?, ?, ?, ?, ?)");
+                values.addAll(Arrays.asList(ix.schema(), ix.table(), ix.unique() ? "f" : "t", ix.name(), Integer.toString(i + 1),
                         ix.parts().get(i).text(), ix.parts().get(i).desc() ? "t" : "f", ix.predicate()));
             }
         }
-        String from = rows.isEmpty() ? "(VALUES (NULL, NULL, NULL, NULL, NULL, NULL, NULL))" : "(VALUES " + String.join(", ", rows) + ")";
-        Query q = new Query("SELECT NULL::text AS \"TABLE_CAT\", 'public'::text AS \"TABLE_SCHEM\", v.t::text AS \"TABLE_NAME\","
+        String from = rows.isEmpty() ? "(VALUES (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL))" : "(VALUES " + String.join(", ", rows) + ")";
+        Query q = new Query("SELECT NULL::text AS \"TABLE_CAT\", v.s::text AS \"TABLE_SCHEM\", v.t::text AS \"TABLE_NAME\","
                 + " v.nu::boolean AS \"NON_UNIQUE\", NULL::text AS \"INDEX_QUALIFIER\", v.n::text AS \"INDEX_NAME\","
                 + " " + tableIndexOther + "::smallint AS \"TYPE\", v.o::smallint AS \"ORDINAL_POSITION\","
                 + " v.c::text AS \"COLUMN_NAME\", CASE WHEN v.d::boolean THEN 'D' ELSE 'A' END AS \"ASC_OR_DESC\","
                 + " 0::bigint AS \"CARDINALITY\", 0::bigint AS \"PAGES\", v.f::text AS \"FILTER_CONDITION\""
-                + " FROM " + from + " AS v(t, nu, n, o, c, d, f) WHERE " + (rows.isEmpty() ? "false" : "true"));
+                + " FROM " + from + " AS v(s, t, nu, n, o, c, d, f) WHERE " + (rows.isEmpty() ? "false" : "true"));
         q.params.addAll(values);
         if (!catalogMatches(catalog)) {
             q.and("false");
@@ -287,7 +292,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
         if (unique) {
             q.and("NOT v.nu::boolean");
         }
-        return q.eq("'public'", schema).eq("v.t", table).run("4, 6, 8");
+        return q.eq("v.s", schema).eq("v.t", table).run("4, 6, 8");
     }
 
     @Override
@@ -405,6 +410,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
                 + " r.routine_name AS \"PROCEDURE_NAME\", NULL::text AS \"R1\", NULL::text AS \"R2\", NULL::text AS \"R3\","
                 + " NULL::text AS \"REMARKS\","
                 + " CASE WHEN EXISTS (SELECT 1 FROM information_schema.parameters p WHERE p.specific_name = r.specific_name"
+                + "   AND p.specific_schema = r.specific_schema"
                 + "   AND p.parameter_mode IN ('OUT', 'INOUT')) THEN " + procedureReturnsResult + " ELSE " + procedureNoResult
                 + " END::smallint AS \"PROCEDURE_TYPE\", r.specific_name AS \"SPECIFIC_NAME\""
                 + " FROM information_schema.routines r WHERE r.routine_type = 'PROCEDURE'");
@@ -431,7 +437,8 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
                 + " p.parameter_default AS \"COLUMN_DEF\", NULL::integer AS \"SQL_DATA_TYPE\", NULL::integer AS \"SQL_DATETIME_SUB\","
                 + " NULL::integer AS \"CHAR_OCTET_LENGTH\", p.ordinal_position AS \"ORDINAL_POSITION\","
                 + " ''::text AS \"IS_NULLABLE\", r.specific_name AS \"SPECIFIC_NAME\""
-                + " FROM information_schema.routines r JOIN information_schema.parameters p ON p.specific_name = r.specific_name"
+                + " FROM information_schema.routines r JOIN information_schema.parameters p"
+                + " ON p.specific_name = r.specific_name AND p.specific_schema = r.specific_schema"
                 + " WHERE r.routine_type = 'PROCEDURE'");
         if (!catalogMatches(catalog)) {
             q.and("false");
@@ -471,6 +478,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
                 + " FROM information_schema.routines r"
                 + " WHERE r.routine_type = 'FUNCTION' AND r.data_type IS NOT NULL AND r.data_type NOT IN ('void', 'record', 'USER-DEFINED')"
                 + " AND NOT EXISTS (SELECT 1 FROM information_schema.parameters p WHERE p.specific_name = r.specific_name"
+                + "   AND p.specific_schema = r.specific_schema"
                 + "   AND p.parameter_mode IN ('OUT', 'INOUT'))";
         String params = "SELECT NULL::text AS \"FUNCTION_CAT\", r.routine_schema AS \"FUNCTION_SCHEM\","
                 + " r.routine_name AS \"FUNCTION_NAME\", " + colName + " AS \"COLUMN_NAME\","
@@ -484,7 +492,8 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
                 + " " + functionNullableUnknown + "::smallint AS \"NULLABLE\", NULL::text AS \"REMARKS\","
                 + " NULL::integer AS \"CHAR_OCTET_LENGTH\", p.ordinal_position AS \"ORDINAL_POSITION\","
                 + " ''::text AS \"IS_NULLABLE\", r.specific_name AS \"SPECIFIC_NAME\""
-                + " FROM information_schema.routines r JOIN information_schema.parameters p ON p.specific_name = r.specific_name"
+                + " FROM information_schema.routines r JOIN information_schema.parameters p"
+                + " ON p.specific_name = r.specific_name AND p.specific_schema = r.specific_schema"
                 + " WHERE r.routine_type = 'FUNCTION'";
         Query q = new Query("SELECT * FROM (" + ret + " UNION ALL " + params + ") fc WHERE true");
         if (!catalogMatches(catalog)) {
@@ -920,7 +929,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public boolean supportsSchemasInProcedureCalls() {
-        return false;
+        return true;
     }
 
     @Override
@@ -930,7 +939,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public boolean supportsSchemasInIndexDefinitions() {
-        return false;
+        return true;
     }
 
     @Override

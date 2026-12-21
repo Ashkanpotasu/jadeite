@@ -1104,6 +1104,7 @@ mod tests {
                 default: None,
                 identity: None,
                 sequence: None,
+                collation_schema: None,
                 collation_name: None,
                 collation: Collation::default(),
             })

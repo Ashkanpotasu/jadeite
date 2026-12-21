@@ -10,6 +10,61 @@ pub struct Name {
     pub pos: usize,
 }
 
+/// Nazwa obiektu SQL z opcjonalnym schematem (`[schema.]name`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectName {
+    pub schema: Option<Name>,
+    pub name: Name,
+}
+
+impl ObjectName {
+    pub fn unqualified(name: Name) -> ObjectName {
+        ObjectName { schema: None, name }
+    }
+
+    pub fn qualified(schema: Name, name: Name) -> ObjectName {
+        ObjectName { schema: Some(schema), name }
+    }
+
+    pub fn pos(&self) -> usize {
+        self.schema.as_ref().unwrap_or(&self.name).pos
+    }
+
+    pub fn schema_str(&self) -> Option<&str> {
+        self.schema.as_ref().map(|s| s.text.as_str())
+    }
+
+    pub fn is_system(&self) -> bool {
+        self.schema_str() == Some("information_schema")
+    }
+}
+
+/// Wartość w `SET`: identyfikator (w tym w podwójnym cudzysłowie) albo literał w apostrofach.
+/// Rozróżnienie jest potrzebne dla `search_path`: `'a, b'` dzieli się po przecinku, `"a, b"` nie.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetArg {
+    Ident(String),
+    String(String),
+}
+
+impl SetArg {
+    pub fn as_str(&self) -> &str {
+        match self {
+            SetArg::Ident(s) | SetArg::String(s) => s,
+        }
+    }
+}
+
+/// Rodzaj obiektu w `ALTER ... SET SCHEMA`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaObjKind {
+    Sequence,
+    Function,
+    Procedure,
+    Routine,
+    Collation,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     /// `nazwa => wartość` w wywołaniu funkcji użytkownika (wbudowanym układa argumenty od razu parser, `named.rs`).
@@ -22,7 +77,7 @@ pub enum Expr {
     Null,
     /// `$1` → 0
     Param(usize),
-    Column { table: Option<Name>, name: Name },
+    Column { schema: Option<Name>, table: Option<Name>, name: Name },
     And(Vec<Expr>),
     Or(Vec<Expr>),
     Not(Box<Expr>),
@@ -41,8 +96,8 @@ pub enum Expr {
     In { expr: Box<Expr>, list: Vec<Expr>, not: bool, pos: usize },
     Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr>, not: bool, pos: usize },
     Cast { expr: Box<Expr>, to: DataType, pos: usize },
-    /// `expr COLLATE "nazwa"`
-    Collate { expr: Box<Expr>, collation: Name, pos: usize },
+    /// `expr COLLATE [schema.]"nazwa"`
+    Collate { expr: Box<Expr>, collation: ObjectName, pos: usize },
     /// `(a, b)` albo `ROW(a, b)` – tylko w porównaniach (`rowcmp`).
     Row(Vec<Expr>, usize),
     /// `ARRAY[a, b]`; wewnętrzne `[...]` w `ARRAY[[1, 2], [3, 4]]` też są `Array`.
@@ -64,7 +119,7 @@ pub enum Expr {
     /// Funkcja (zawsze `Call`) z OVER.
     Window { call: Box<Expr>, over: Box<Over>, pos: usize },
     /// Funkcja zwykła lub agregująca; `star` = `count(*)`, `variadic` = ostatni argument z `VARIADIC`.
-    Call { name: String, args: Vec<Expr>, star: bool, distinct: bool, variadic: bool, agg: Option<Box<AggSpec>>, pos: usize },
+    Call { schema: Option<Name>, name: String, args: Vec<Expr>, star: bool, distinct: bool, variadic: bool, agg: Option<Box<AggSpec>>, pos: usize },
 }
 
 /// Klauzule agregatu: `ORDER BY ...` oraz `FILTER (WHERE ...)`.
@@ -187,28 +242,32 @@ pub enum Statement {
     /// Pusty tekst albo sam komentarz.
     Empty,
     /// `SET [SESSION | LOCAL] nazwa {TO | =} wartość[, ...]`; pusta lista = `DEFAULT`.
-    Set { name: Name, values: Vec<String>, local: bool },
+    Set { name: Name, values: Vec<SetArg>, local: bool },
     /// `RESET nazwa`; `None` = `RESET ALL`.
     Reset { name: Option<Name> },
     Show { name: Name },
     /// `SAVEPOINT`, `RELEASE [SAVEPOINT]`, `ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT]` – wykonuje je transakcja.
     Savepoint(crate::sql::SavepointCommand),
     /// `SET CONSTRAINTS`; `None` = ALL.
-    SetConstraints { names: Option<Vec<Name>>, deferred: bool },
+    SetConstraints { names: Option<Vec<ObjectName>>, deferred: bool },
+    CreateSchema { name: Name, if_not_exists: bool },
+    DropSchema { names: Vec<Name>, if_exists: bool, cascade: bool },
+    AlterSchemaRename { name: Name, new_name: Name },
+    SetSchema { kind: SchemaObjKind, name: ObjectName, args: Option<Vec<DataType>>, if_exists: bool, schema: Name },
     CreateTable(CreateTable),
-    DropTable { names: Vec<Name>, if_exists: bool, cascade: bool },
+    DropTable { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     /// `CREATE [OR REPLACE] VIEW nazwa [(kolumny)] AS zapytanie [WITH ... CHECK OPTION]`; `text` = tekst zapytania.
-    CreateView { name: Name, or_replace: bool, columns: Vec<Name>, query: Box<Select>, text: String, check: Option<CheckOption> },
+    CreateView { name: ObjectName, or_replace: bool, columns: Vec<Name>, query: Box<Select>, text: String, check: Option<CheckOption> },
     /// `CREATE MATERIALIZED VIEW nazwa [(kolumny)] AS zapytanie [WITH [NO] DATA]`; `data` = `WITH DATA`.
-    CreateMatView { name: Name, if_not_exists: bool, columns: Vec<Name>, query: Box<Select>, text: String, data: bool },
+    CreateMatView { name: ObjectName, if_not_exists: bool, columns: Vec<Name>, query: Box<Select>, text: String, data: bool },
     /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] nazwa [WITH [NO] DATA]`.
-    RefreshMatView { name: Name, concurrently: bool, data: bool },
+    RefreshMatView { name: ObjectName, concurrently: bool, data: bool },
     /// `DROP [MATERIALIZED] VIEW`.
-    DropView { names: Vec<Name>, if_exists: bool, cascade: bool, materialized: bool },
-    /// `ALTER [MATERIALIZED] VIEW ... RENAME [COLUMN] ...` – tylko `Alter::RenameTable` i `Alter::RenameColumn`.
-    AlterView { name: Name, if_exists: bool, action: Alter, materialized: bool },
-    AlterTable { name: Name, if_exists: bool, actions: Vec<Alter> },
-    AlterSequence { name: Name, if_exists: bool, increment: Option<i64>, restart: Option<Option<i64>> },
+    DropView { names: Vec<ObjectName>, if_exists: bool, cascade: bool, materialized: bool },
+    /// `ALTER [MATERIALIZED] VIEW ... RENAME [COLUMN] ...` lub `SET SCHEMA`.
+    AlterView { name: ObjectName, if_exists: bool, action: Alter, materialized: bool },
+    AlterTable { name: ObjectName, if_exists: bool, actions: Vec<Alter> },
+    AlterSequence { name: ObjectName, if_exists: bool, increment: Option<i64>, restart: Option<Option<i64>> },
     Insert(Insert),
     Select(Box<Select>),
     Explain(Box<Select>),
@@ -218,14 +277,14 @@ pub enum Statement {
     /// `WITH ... INSERT | UPDATE | DELETE | MERGE`; z `list` używane są tylko `with` i `recursive`.
     With { list: Box<Select>, body: Box<Statement> },
     /// `TRUNCATE [TABLE] [ONLY] nazwa [*], ... [RESTART | CONTINUE IDENTITY] [CASCADE | RESTRICT]`.
-    Truncate { names: Vec<Name>, restart: bool, cascade: bool },
-    CreateSequence { name: Name, if_not_exists: bool, options: SequenceOptions },
-    DropSequence { names: Vec<Name>, if_exists: bool, cascade: bool },
+    Truncate { names: Vec<ObjectName>, restart: bool, cascade: bool },
+    CreateSequence { name: ObjectName, if_not_exists: bool, options: SequenceOptions },
+    DropSequence { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     CreateIndex {
         name: Option<Name>,
         if_not_exists: bool,
         unique: bool,
-        table: Name,
+        table: ObjectName,
         /// `USING ...`
         method: AccessMethod,
         parts: Vec<IndexPart>,
@@ -236,22 +295,22 @@ pub enum Statement {
         /// Klasa operatorów podana za każdą częścią (`jsonb_path_ops`).
         opclasses: Vec<Option<Name>>,
         /// Kolacje podane jawnie za każdą częścią (`COLLATE "nazwa"`).
-        collations: Vec<Option<Name>>,
+        collations: Vec<Option<ObjectName>>,
         /// Parametry `WITH (nazwa = wartość, ...)`; wartość `None` = sama nazwa.
         with: Vec<(Name, Option<String>)>,
         /// Indeks częściowy: `WHERE warunek` i jego tekst.
         predicate: Option<(Expr, String)>,
     },
-    DropIndex { names: Vec<Name>, if_exists: bool },
+    DropIndex { names: Vec<ObjectName>, if_exists: bool },
     /// `ALTER INDEX ... RENAME TO`.
-    RenameIndex { name: Name, if_exists: bool, new: Name },
+    RenameIndex { name: ObjectName, if_exists: bool, new: Name },
     CreateCollation {
-        name: Name,
+        name: ObjectName,
         if_not_exists: bool,
-        from: Option<Name>,
+        from: Option<ObjectName>,
         options: Vec<(Name, String)>,
     },
-    DropCollation { names: Vec<Name>, if_exists: bool, cascade: bool },
+    DropCollation { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     /// `REINDEX [(opcje)] INDEX | TABLE | SCHEMA | DATABASE [CONCURRENTLY] nazwa`.
     Reindex(Reindex),
     /// `VACUUM [(opcje)] [tabela ...]`.
@@ -262,12 +321,12 @@ pub enum Statement {
     /// `DO [LANGUAGE lang] 'treść' [LANGUAGE lang]`.
     Do { language: Language, body: String },
     /// `CALL [schemat.]nazwa([arg, ...])`.
-    Call { name: Name, args: Vec<Expr>, variadic: bool },
+    Call { name: ObjectName, args: Vec<Expr>, variadic: bool },
     CreateTrigger(Box<CreateTrigger>),
     /// `DROP TRIGGER [IF EXISTS] nazwa ON tabela [CASCADE | RESTRICT]`.
-    DropTrigger { name: Name, table: Name, if_exists: bool, cascade: bool },
+    DropTrigger { name: Name, table: ObjectName, if_exists: bool, cascade: bool },
     /// `ALTER TRIGGER nazwa ON tabela RENAME TO nowa_nazwa`.
-    AlterTriggerRename { name: Name, table: Name, new_name: Name },
+    AlterTriggerRename { name: Name, table: ObjectName, new_name: Name },
     /// `BACKUP TO 'plik'` (własne polecenie, PostgreSQL go nie ma): ścieżka to napis albo parametr.
     Backup(Expr),
 }
@@ -275,16 +334,17 @@ pub enum Statement {
 /// Co przebudowuje `REINDEX`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reindex {
-    Index(Name),
-    Table(Name),
-    /// Wszystkie tabele (`SCHEMA public`, `DATABASE`, `SYSTEM` – nie ma tabel systemowych, więc nic).
+    Index(ObjectName),
+    Table(ObjectName),
+    Schema(Name),
+    /// Wszystkie tabele (`DATABASE`, `SYSTEM` – nie ma tabel systemowych, więc nic).
     Everything { system: bool },
 }
 
 /// `VACUUM [(opcje)] [tabela [(kolumna ...)] ...]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Vacuum {
-    pub tables: Vec<Name>,
+    pub tables: Vec<ObjectName>,
     pub truncate: bool,
 }
 
@@ -321,7 +381,7 @@ pub enum Identity {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateTable {
-    pub name: Name,
+    pub name: ObjectName,
     pub if_not_exists: bool,
     pub columns: Vec<ColumnSpec>,
     /// Nazwa ograniczenia (jeśli podano) i kolumny klucza.
@@ -336,7 +396,7 @@ pub struct CreateTable {
 #[derive(Debug, Clone, PartialEq)]
 pub struct References {
     pub columns: Vec<Name>,
-    pub table: Name,
+    pub table: ObjectName,
     /// Puste = klucz główny tabeli docelowej.
     pub target: Vec<Name>,
     pub on_delete: Action,
@@ -375,7 +435,7 @@ pub enum Alter {
     Add { if_not_exists: bool, element: CreateTable },
     DropColumn { name: Name, if_exists: bool, cascade: bool },
     DropConstraint { name: Name, if_exists: bool, cascade: bool },
-    Type { column: Name, ty: DataType, collation: Option<Name>, using: Option<Expr> },
+    Type { column: Name, ty: DataType, collation: Option<ObjectName>, using: Option<Expr> },
     /// `None` = DROP DEFAULT
     Default { column: Name, default: Option<(Expr, String)> },
     NotNull { column: Name, set: bool },
@@ -383,6 +443,7 @@ pub enum Alter {
     /// `SET GENERATED ALWAYS | BY DEFAULT`, `SET INCREMENT BY n`, `RESTART [WITH n]` kolumny IDENTITY.
     Identity { column: Name, generated: Option<Identity>, increment: Option<i64>, restart: Option<Option<i64>> },
     RenameTable(Name),
+    SetSchema(Name),
     RenameColumn(Name, Name),
     RenameConstraint(Name, Name),
     /// `ALTER CONSTRAINT nazwa [NOT] DEFERRABLE ...` klucza obcego.
@@ -402,7 +463,7 @@ pub enum TriggerTarget {
 pub struct ColumnSpec {
     pub name: Name,
     pub ty: DataType,
-    pub collation: Option<Name>,
+    pub collation: Option<ObjectName>,
     pub not_null: bool,
     /// Wyrażenie i jego tekst źródłowy (tekst trafia do katalogu).
     pub default: Option<(Expr, String)>,
@@ -421,12 +482,18 @@ pub enum CheckOption {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableRef {
-    pub name: Name,
-    /// Tabela ze schematu `information_schema`.
-    pub system: bool,
-    /// Zapisana ze schematem (`public.t`), więc nie może być nazwą z WITH.
-    pub qualified: bool,
+    pub name: ObjectName,
     pub alias: Option<String>,
+}
+
+impl TableRef {
+    pub fn system(&self) -> bool {
+        self.name.is_system()
+    }
+
+    pub fn qualified(&self) -> bool {
+        self.name.schema.is_some()
+    }
 }
 
 /// Źródło wierszy w FROM.
@@ -442,7 +509,7 @@ pub enum From {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FuncRef {
-    pub name: Name,
+    pub name: ObjectName,
     pub args: Vec<Expr>,
     /// Ostatni argument ma słowo `VARIADIC`.
     pub variadic: bool,
@@ -494,7 +561,7 @@ pub struct OnConflict {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConflictTarget {
     /// `ON CONFLICT (col [COLLATE ...], (expr), ...) [WHERE pred]`
-    Columns { parts: Vec<IndexPart>, collations: Vec<Option<Name>>, predicate: Option<Expr> },
+    Columns { parts: Vec<IndexPart>, collations: Vec<Option<ObjectName>>, predicate: Option<Expr> },
     /// `ON CONFLICT ON CONSTRAINT name`
     Constraint(Name),
 }
@@ -561,8 +628,8 @@ pub enum MergeAction {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SelectItem {
-    /// `*` albo `t.*`
-    All { table: Option<Name>, pos: usize },
+    /// `*`, `t.*` albo `s.t.*`
+    All { schema: Option<Name>, table: Option<Name>, pos: usize },
     /// `end` = koniec wyrażenia w tekście (widok może tam dopisać alias, gdy zmienia się nazwa kolumny).
     Expr { expr: Expr, alias: Option<String>, end: usize },
 }
@@ -573,7 +640,7 @@ impl Expr {
     pub fn visit_columns(&self, f: &mut dyn FnMut(Option<&Name>, &Name)) {
         match self {
             Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) => {}
-            Expr::Column { table, name } => f(table.as_ref(), name),
+            Expr::Column { table, name, .. } => f(table.as_ref(), name),
             Expr::Window { call, over, .. } => {
                 call.visit_columns(f);
                 over.partition.iter().chain(over.order.iter().map(|o| &o.expr)).for_each(|e| e.visit_columns(f));
@@ -834,13 +901,13 @@ pub struct FunctionArg {
 /// `CREATE [OR REPLACE] FUNCTION` (0.9.0).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateFunction {
-    pub name: Name,
+    pub name: ObjectName,
     pub or_replace: bool,
     pub args: Vec<FunctionArg>,
     /// `None`: wynik wyznaczają parametry `OUT` i kolumny `TABLE`.
     pub returns: Option<ReturnType>,
     /// `RETURNS [SETOF] tabela`: wiersz tej tabeli albo widoku.
-    pub row_of: Option<Name>,
+    pub row_of: Option<ObjectName>,
     /// `SETOF` albo `TABLE (...)`: wynik ma wiele wierszy.
     pub set: bool,
     pub language: Language,
@@ -879,7 +946,7 @@ pub struct CreateTrigger {
     pub level: TriggerLevel,
     pub events: u8,
     pub columns: Vec<Name>,
-    pub table: Name,
+    pub table: ObjectName,
     /// `CONSTRAINT TRIGGER`; tylko on może być odkładany.
     pub constraint: bool,
     pub defer: Deferral,
@@ -887,7 +954,7 @@ pub struct CreateTrigger {
     pub old_table: Option<Name>,
     pub new_table: Option<Name>,
     pub when: Option<(Expr, String)>,
-    pub function: Name,
+    pub function: ObjectName,
     pub args: Vec<String>,
 }
 
@@ -911,6 +978,6 @@ pub enum Volatility {
 /// Funkcja wskazana w `DROP FUNCTION`; bez listy typów nazwa musi być jednoznaczna.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionRef {
-    pub name: Name,
+    pub name: ObjectName,
     pub args: Option<Vec<DataType>>,
 }
