@@ -35,8 +35,9 @@ pub struct Effects {
     checks: Vec<KeyCheck>,
     /// Wyzwalacze `AFTER` w kolejności uruchamiania.
     after: Vec<After>,
-    /// Tabele z wyzwalaczami, na których ta instrukcja już działa: `BEFORE ... FOR EACH STATEMENT` uruchamia się na nich raz.
-    began: Vec<(Arc<Table>, Event)>,
+    /// Tabele z wyzwalaczami, na których ta instrukcja już działa: `(tabela, zdarzenie, nazwa wyzwalacza)` –
+    /// każdy `BEFORE ... FOR EACH STATEMENT` uruchamia się najwyżej raz.
+    began: Vec<(String, Event, String)>,
 }
 
 enum After {
@@ -180,7 +181,11 @@ impl Effects {
         if !table.triggers.iter().any(|tr| !tr.disabled) {
             return;
         }
-        self.began.push((table.clone(), event));
+        for name in trigger::matching_statement_names(table, TriggerTiming::Before, event, updated_cols) {
+            if !self.began.iter().any(|(t, e, n)| *e == event && t == &table.name && n == name) {
+                self.began.push((table.name.clone(), event, name.to_string()));
+            }
+        }
         let mut updated_cols = updated_cols.to_vec();
         let same = |a: &After| matches!(a, After::Stmt(s) if s.event == event && s.table.name == table.name);
         if let Some(i) = self.after.iter().position(same)
@@ -199,10 +204,17 @@ impl Effects {
         self.checks.append(&mut other.checks);
         self.began.append(&mut other.began);
         for a in other.after {
-            if let After::Stmt(s) = &a {
-                self.after.retain(|o| !matches!(o, After::Stmt(o) if o.event == s.event && o.table.name == s.table.name));
+            if let After::Stmt(mut s) = a {
+                let same = |o: &After| matches!(o, After::Stmt(o) if o.event == s.event && o.table.name == s.table.name);
+                if let Some(i) = self.after.iter().position(same)
+                    && let After::Stmt(prev) = self.after.remove(i)
+                {
+                    s.updated_cols.extend(prev.updated_cols);
+                }
+                self.after.push(After::Stmt(s));
+            } else {
+                self.after.push(a);
             }
-            self.after.push(a);
         }
     }
 
@@ -303,9 +315,7 @@ impl Effects {
             false => (Event::Update, f.columns.clone()),
         };
         let child = c.child.clone();
-        if !self.began.iter().any(|(t, e)| *e == event && t.name == child.name) {
-            trigger::fire_before_statement(w, env, &child, event, &columns)?;
-        }
+        trigger::fire_before_statement_skip(w, env, &child, event, &columns, &mut self.began)?;
         self.cascade_rows(w, env, c)?;
         self.end_statement(&child, event, &columns);
         Ok(())
@@ -407,11 +417,10 @@ impl Effects {
             if !skipped_keys.is_empty() {
                 self.checks.push(KeyCheck { table: c.child.clone(), constraint: Constraint::Foreign(c.foreign), keys: skipped_keys, cause: Cause::ParentChanged });
             }
-            if action == Action::SetDefault {
-                let keys: Vec<_> = updated_rows.iter().filter_map(|(_, new)| key_of(new, &f.columns)).collect();
-                if !keys.is_empty() {
-                    self.checks.push(KeyCheck { table: c.child.clone(), constraint: Constraint::Foreign(c.foreign), keys, cause: Cause::Written });
-                }
+            // wyzwalacz BEFORE UPDATE może przywrócić stary klucz obcy (np. `NEW.pid := OLD.pid`), co `Effects::written` pomija
+            let keys: Vec<_> = updated_rows.iter().filter_map(|(_, new)| key_of(new, &f.columns)).collect();
+            if !keys.is_empty() {
+                self.checks.push(KeyCheck { table: c.child.clone(), constraint: Constraint::Foreign(c.foreign), keys, cause: Cause::Written });
             }
             self.written(&c.child, updated_rows.iter().map(|(old, new)| (Some(old.as_slice()), new.as_slice())));
             return self.removed(w, env, &c.child, updated_rows.iter().map(|(old, new)| (old.as_slice(), Some(new.as_slice()))));
@@ -608,6 +617,28 @@ impl Deferred {
         (out, all_events)
     }
 
+    /// Aktualizuje nazwę tabeli w zapamiętanych ustawieniach `SET CONSTRAINTS ...`.
+    pub fn rename_table(&mut self, old: &str, new: &str) {
+        if self.named.is_empty() {
+            return;
+        }
+        let moved: Vec<_> = self.named.iter().filter(|((t, _), _)| t == old).map(|((_, c), &v)| (c.clone(), v)).collect();
+        self.named.retain(|(t, _), _| t != old);
+        for (c, v) in moved {
+            self.named.insert((new.to_string(), c), v);
+        }
+    }
+
+    /// Aktualizuje nazwę ograniczenia lub wyzwalacza w zapamiętanych ustawieniach `SET CONSTRAINTS ...`.
+    pub fn rename_constraint(&mut self, table: &str, old: &str, new: &str) {
+        if self.named.is_empty() {
+            return;
+        }
+        if let Some(v) = self.named.remove(&(table.to_string(), old.to_string())) {
+            self.named.insert((table.to_string(), new.to_string()), v);
+        }
+    }
+
     /// Tabela z czekającymi sprawdzeniami nie może się zmienić ani zniknąć (jak w PostgreSQL).
     pub fn check_unused(&self, table: &str, command: &str) -> Result<()> {
         let mut next = self.waiting.as_ref();
@@ -625,6 +656,7 @@ impl Deferred {
 /// Wyzwalacz może odłożyć następne wywołania, więc przy zatwierdzaniu trwa to, aż nic nie zostanie.
 pub fn check_deferred(w: &mut WriteView, env: Env, cell: &Mutex<Deferred>, all: bool) -> Result<()> {
     let env = Env { deferred: Some(cell), ..env };
+    let mut rounds = 0usize;
     loop {
         interrupt::check()?;
         let (waiting, events) = lock(cell).take();
@@ -648,8 +680,31 @@ pub fn check_deferred(w: &mut WriteView, env: Env, cell: &Mutex<Deferred>, all: 
             let mut d = lock(cell);
             if d.postpones(&p.table, &p.trigger, defer) { d.push_event(p) } else { ready.push(p) }
         }
-        ready.iter().try_for_each(|p| trigger::fire_pending(w, env, p))?;
-        checks.iter().try_for_each(|c| c.run(w, env))?;
+        if !ready.is_empty() {
+            rounds += 1;
+            if rounds > super::routine::MAX_TRIGGER_DEPTH {
+                return Err(sql_err("54001", "stack depth limit exceeded"));
+            }
+        }
+        let mut names: Vec<String> = Vec::new();
+        let mut push_name = |name: &str| {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        };
+        for p in &ready {
+            push_name(&p.table);
+        }
+        for c in &checks {
+            push_name(&c.table.name);
+            if let Constraint::Foreign(i) = c.constraint {
+                push_name(&c.table.foreign[i].table);
+            }
+        }
+        let in_use = super::routine::InUse::tables(Arc::from(names), env.in_use);
+        let env_in = Env { in_use: Some(&in_use), ..env };
+        ready.iter().try_for_each(|p| trigger::fire_pending(w, env_in, p))?;
+        checks.iter().try_for_each(|c| c.run(w, env_in))?;
         if !all {
             return Ok(());
         }

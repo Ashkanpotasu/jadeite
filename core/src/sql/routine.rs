@@ -176,6 +176,8 @@ pub struct Function {
     pub direct_writes: bool,
     /// Nazwy innych funkcji wołanych w treści (wykrywanie pośrednich zapisów).
     pub calls: Vec<String>,
+    /// Nazwy tabel/widoków czytanych w treści (wykrywanie pośrednich zapisów przez widoki).
+    pub tables: Vec<String>,
     code: Code,
 }
 
@@ -275,7 +277,7 @@ impl Function {
                 .with_hint("The arguments of the trigger can be accessed through TG_ARGV."));
         }
         let _guard = Guard::new();
-        let (code, direct_writes, mut calls) = match language {
+        let (code, mut direct_writes, mut calls, mut tables) = match language {
             Language::Sql => parse_sql_body(&body, &head).map_err(|e| {
                 let ctx = match &e {
                     Error::Sql(s) => match s.position {
@@ -288,8 +290,8 @@ impl Function {
             })?,
             Language::PlPgSql => {
                 let c = parser::plpgsql::parse(&body, &head)?;
-                let (dw, calls) = (c.has_writes, c.calls.clone());
-                (Code::PlPgSql(Box::new(c)), dw, calls)
+                let (dw, calls, tables) = (c.has_writes, c.calls.clone(), c.tables.clone());
+                (Code::PlPgSql(Box::new(c)), dw, calls, tables)
             }
         };
         let returns = match return_type {
@@ -298,7 +300,8 @@ impl Function {
         };
         let Header { name, params, set, row_of, .. } = head;
         for (p, _) in params.iter().filter_map(|p| p.default.as_ref()) {
-            parser::collect_calls(&p.stmt, &mut calls, &mut Vec::new());
+            direct_writes |= p.sequences;
+            parser::collect_calls(&p.stmt, &mut calls, &mut tables);
         }
         let outputs = params.iter().filter(|p| p.mode.is_output());
         let outs = match return_type {
@@ -312,7 +315,7 @@ impl Function {
         let inputs = params.iter().filter(|p| p.mode.is_input()).map(|p| (p.name.clone(), p.ty)).collect();
         let vars = Vars { owner: name, list: inputs };
         let outs = Arc::new(outs);
-        Ok(Function { vars, params, return_type, returns, set, row_of, outs, volatility, strict, language, body, direct_writes, calls, code })
+        Ok(Function { vars, params, return_type, returns, set, row_of, outs, volatility, strict, language, body, direct_writes, calls, tables, code })
     }
 
     /// Czy wynik to wiersze (kilka kolumn albo wiele wierszy), a nie jedna wartość?
@@ -398,7 +401,7 @@ fn declared(returns: ReturnType, row_of: Option<&str>) -> &str {
     }
 }
 
-fn parse_sql_body(body: &str, head: &Header) -> Result<(Code, bool, Vec<String>)> {
+fn parse_sql_body(body: &str, head: &Header) -> Result<(Code, bool, Vec<String>, Vec<String>)> {
     let args = head.params.iter().filter(|p| p.mode.is_input()).count();
     let mut stmts = parser::parse_many(body)?;
     let is_proc = head.returns == ReturnType::Procedure;
@@ -431,9 +434,9 @@ fn parse_sql_body(body: &str, head: &Header) -> Result<(Code, bool, Vec<String>)
         parser::collect_calls(&p.stmt, &mut calls, &mut tables);
     }
     if !is_proc && stmts.len() == 1 && !direct_writes {
-        Ok((Code::Sql(Box::new(stmts.pop().expect("len == 1"))), false, calls))
+        Ok((Code::Sql(Box::new(stmts.pop().expect("len == 1"))), false, calls, tables))
     } else {
-        Ok((Code::SqlMany(stmts), direct_writes, calls))
+        Ok((Code::SqlMany(stmts), direct_writes, calls, tables))
     }
 }
 
@@ -474,6 +477,7 @@ const DIRECT: &[&str] = &[
     "merge_action", "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "age", "current_schema",
     "current_catalog", "current_database", "gen_random_uuid", "pg_create_restore_point", "coalesce", "nullif", "lower", "upper", "length",
     "char_length", "character_length", "abs", "round", "nextval", "setval", "mod", "width_bucket", "bit_length", "octet_length",
+    "bit_count", "get_bit", "set_bit",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -587,8 +591,10 @@ fn arrange(func: &Arc<Function>, call: &CallArgs) -> Option<Chosen> {
     let mut spread = false;
     let places: Vec<usize> = match last {
         None if call.variadic => return None,
-        Some(_) if !call.variadic && !call.names.is_empty() => return None,
         Some(last) if !call.variadic && given >= accepts.len() => {
+            if !call.names.is_empty() {
+                return None;
+            }
             spread = true;
             (0..given).map(|i| accepts.get(i).copied().unwrap_or(last)).collect()
         }
@@ -600,6 +606,9 @@ fn arrange(func: &Arc<Function>, call: &CallArgs) -> Option<Chosen> {
             for n in &call.names {
                 let p = accepts[positional..].iter().copied().find(|&i| func.params[i].name == n.text)?;
                 places.push(p);
+            }
+            if !call.variadic && !call.names.is_empty() && last.is_some_and(|l| places.contains(&l)) {
+                return None;
             }
             if call.variadic && places.last() != last.as_ref() {
                 return None;
@@ -934,7 +943,11 @@ impl<'a> InUse<'a> {
                 Reading::Tables(list) => names.extend(list.iter().cloned()),
                 Reading::Statement(s) => {
                     parser::collect_calls(s, &mut Vec::new(), &mut names);
-                    cascades = matches!(s, Statement::Update(_) | Statement::Delete { .. } | Statement::Merge(_) | Statement::With { .. });
+                    cascades = match s {
+                        Statement::Update(_) | Statement::Delete { .. } | Statement::Merge(_) | Statement::With { .. } => true,
+                        Statement::Insert(ins) => ins.on_conflict.is_some(),
+                        _ => false,
+                    };
                 }
             }
             let mut i = 0;
@@ -1202,7 +1215,8 @@ impl<'a> Host<'a> {
                             changes: None,
                             deferred: self.deferred,
                             vars: Some(&live),
-                            tx_control: false,
+                            tx_control: self.tx_control && f.is_procedure(),
+                            read_only_fn: ro,
                             in_use: Some(&in_use),
                         };
                         match exec::execute_in_fn(w, env, parsed) {
@@ -1245,6 +1259,7 @@ impl<'a> Host<'a> {
                     deferred: self.deferred,
                     vars: Some(&live),
                     tx_control: false,
+                    read_only_fn: ro,
                     in_use: Some(&in_use),
                 };
                 let session = Session::new(&mut *source, &self.shared.objects, self.private, false);
@@ -1277,13 +1292,19 @@ impl<'a> Host<'a> {
             return Ok(k.plan.clone());
         }
         let clock = OnceCell::from(now);
-        let env = Env { shared: self.shared, params: &[], now: &clock, private: self.private, settings, ctes: None, changes: None, deferred: self.deferred, vars: None, tx_control: false, in_use: self.in_use };
-        let session = Session::new(source, &self.shared.objects, self.private, false);
+        let env = Env { shared: self.shared, params: &[], now: &clock, private: self.private, settings, ctes: None, changes: None, deferred: self.deferred, vars: None, tx_control: false, read_only_fn: self.read_only_fn, in_use: self.in_use };
+        let writer = source.is_writable() && !self.read_only_fn;
+        let session = Session::new(source, &self.shared.objects, self.private, writer);
         let (plan, columns) = plan::select(Context { vars: Some(&f.vars), ..env.context(&session) }, query(parsed), &[])?;
         // tabela zmieniona od utworzenia funkcji mogła zmienić typ wyniku
         check_result(f, &columns)?;
+        let volatile = session.volatile();
+        let seqs = session.into_used();
+        if !seqs.is_empty() {
+            source.write_with(&mut |w| seqs.iter().try_for_each(|sq| catalog::save_sequence(w, sq)))?;
+        }
         let plan = Arc::new(plan);
-        if cached && !session.volatile() {
+        if cached && !volatile && seqs.is_empty() {
             let key = PlanKey::new(version, &settings.zone, &[]);
             *parsed.plan.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(SharedPlan { key, plan: plan.clone(), columns: columns.into(), clock: false }));
         }
@@ -1400,6 +1421,10 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
         let inputs = |f: &Function| f.params.iter().filter(|p| p.mode.is_input()).map(|p| p.default.is_some()).collect::<Vec<_>>();
         if inputs(old).iter().zip(inputs(&new)).any(|(o, n)| *o && !n) {
             return Err(sql_err("42P13", "cannot remove parameter defaults from existing function").with_hint(hint));
+        }
+        let variadics = |f: &Function| f.params.iter().filter(|p| p.mode.is_input()).map(|p| p.mode == ArgMode::Variadic).collect::<Vec<_>>();
+        if variadics(old) != variadics(&new) {
+            return Err(sql_err("42P13", "cannot change whether a parameter is VARIADIC").with_hint(hint));
         }
     }
     let defaults = |f: &Function| f.params.iter().map(|p| p.default.as_ref().map(|d| d.1.clone())).collect::<Vec<_>>();
@@ -1562,7 +1587,13 @@ pub fn drop_functions(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exis
         let all = catalog::load_functions(&mut *w, &name.text)?;
         let matching_args = |list: Vec<Function>| -> Result<Option<Function>> {
             match &target.args {
-                Some(args) => Ok(list.into_iter().find(|f| f.types().eq(args.iter().map(|t| t.general())))),
+                Some(args) => {
+                    let want: Vec<DataType> = args.iter().map(|t| t.general()).collect();
+                    Ok(list.into_iter().find(|f| {
+                        f.types().eq(want.iter().copied())
+                            || (f.is_procedure() && f.params.iter().map(|p| p.ty).eq(want.iter().copied()))
+                    }))
+                }
                 None if list.len() > 1 => Err(sql_err_at("42725", format!("{kind_name} name \"{}\" is not unique", name.text), name.pos)
                     .with_hint("Specify the argument list to select the routine unambiguously.")),
                 None => Ok(list.into_iter().next()),

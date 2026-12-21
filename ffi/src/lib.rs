@@ -1406,4 +1406,28 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn read_only_autocommit_sees_function_turning_writer() {
+        let path = temp("ro_cache");
+        let w = open(&path, &[]).unwrap();
+        execute(w, "CREATE TABLE log (x INT)", NO_PARAMS, 10).unwrap();
+        execute(w, "CREATE FUNCTION f() RETURNS INT LANGUAGE sql AS 'SELECT 1'", NO_PARAMS, 10).unwrap();
+
+        let ro = open(&path, &[]).unwrap();
+        call(|len| unsafe { jd_set(ro, 2, 1, len) }).unwrap();
+        // pierwsze wykonanie zapisuje w `described` info.writes = false
+        let rows = execute(ro, "SELECT f()", NO_PARAMS, 10).unwrap();
+        let cursor = u64::from_le_bytes(rows[1..9].try_into().unwrap());
+        call(|len| unsafe { jd_cursor_close(cursor, len) }).unwrap();
+
+        execute(w, "CREATE OR REPLACE FUNCTION f() RETURNS INT LANGUAGE sql AS 'INSERT INTO log VALUES (1) RETURNING 1'", NO_PARAMS, 10).unwrap();
+        // drugie wykonanie w readOnly musi odrzucić zapis kodem 25006 i nie wpisać wiersza
+        let err = execute(ro, "SELECT f()", NO_PARAMS, 10).unwrap_err();
+        assert_eq!(err, "25006");
+        call(|len| unsafe { jd_close(ro, len) }).unwrap();
+        call(|len| unsafe { jd_close(w, len) }).unwrap();
+        let db = jadeite::Db::open(&path).unwrap();
+        assert_eq!(db.query("SELECT count(*) FROM log", &[]).unwrap().next().unwrap().unwrap()[0], jadeite::Value::BigInt(0));
+    }
 }

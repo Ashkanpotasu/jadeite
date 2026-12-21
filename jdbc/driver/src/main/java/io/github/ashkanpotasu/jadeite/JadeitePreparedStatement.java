@@ -200,7 +200,7 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
     }
 
     /** Opis instrukcji bez wykonania; nieustawiony parametr idzie jako NULL i dostaje typ z kontekstu. */
-    private Engine.Description describe() throws SQLException {
+    Engine.Description describe() throws SQLException {
         Wire.Writer w = new Wire.Writer().u32(params.length);
         for (Object p : params) {
             w.value(p == UNSET ? null : p);

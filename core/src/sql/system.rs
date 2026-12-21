@@ -248,14 +248,17 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                         ("FUNCTION", text(dt), text(us), text(ty.udt_name()))
                     }
                 };
+                let is_proc = f.is_procedure();
+                let udt_catalog = if is_proc { Value::Null } else { text(CATALOG) };
+                let is_null_call = if is_proc { Value::Null } else { yes(f.strict) };
                 let language = if f.language == Language::Sql { "SQL" } else { "PLPGSQL" };
-                rows.push([&full(&f.signature())[..], &full(f.name()), &[text(routine_type), data_type], &[text(CATALOG), udt_schema, udt_name], &[
+                rows.push([&full(&f.signature())[..], &full(f.name()), &[text(routine_type), data_type], &[udt_catalog, udt_schema, udt_name], &[
                     text(if f.language == Language::Sql { "SQL" } else { "EXTERNAL" }),
                     text(&f.body),
                     text(language),
                     yes(f.volatility == Volatility::Immutable),
                     text("MODIFIES"),
-                    yes(f.strict),
+                    is_null_call,
                     yes(true),
                     text("INVOKER"),
                 ]].concat());

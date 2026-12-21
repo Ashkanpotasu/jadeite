@@ -1235,3 +1235,149 @@ fn if_exists_cached_plan_stays_fresh() {
     db.execute("INSERT INTO items VALUES ('x', 1)", &[]).unwrap();
     assert_eq!(one(&db, "SELECT toggle_items(2)"), "!k+!d");
 }
+
+#[test]
+fn audit_090_plpgsql_fixes() {
+    let db = Db::memory().unwrap();
+    // A1 #2: EXCEPTION WHEN cofa zapisy przez widok zapisujący
+    db.execute("CREATE TABLE alog (x int)", &[]).unwrap();
+    db.execute("CREATE FUNCTION do_log(v int) RETURNS int VOLATILE LANGUAGE plpgsql AS $$ BEGIN INSERT INTO alog VALUES (v); RETURN v; END $$", &[]).unwrap();
+    db.execute("CREATE VIEW v_log AS SELECT do_log(1) AS x", &[]).unwrap();
+    db.execute(
+        "CREATE FUNCTION try_view_write() RETURNS void LANGUAGE plpgsql AS $$
+        DECLARE y int;
+        BEGIN
+            SELECT x INTO y FROM v_log;
+            RAISE EXCEPTION 'undo';
+        EXCEPTION WHEN others THEN
+            NULL;
+        END $$",
+        &[],
+    ).unwrap();
+    db.execute("DO $$ BEGIN PERFORM try_view_write(); END $$", &[]).unwrap();
+    assert_eq!(one(&db, "SELECT count(*) FROM alog"), "0");
+
+    // A1 #3: podindeks tablicy z podzapytaniem nie zatruwa pamięci planu
+    db.execute("CREATE TABLE idx_tbl (v int)", &[]).unwrap();
+    db.execute("INSERT INTO idx_tbl VALUES (1)", &[]).unwrap();
+    db.execute(
+        "CREATE FUNCTION set_at_sub() RETURNS int[] LANGUAGE plpgsql AS $$
+        DECLARE a int[] := ARRAY[0, 0, 0];
+        BEGIN
+            a[(SELECT v FROM idx_tbl)] := 99;
+            RETURN a;
+        END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(one(&db, "SELECT set_at_sub()"), "{99,0,0}");
+    db.execute("UPDATE idx_tbl SET v = 2", &[]).unwrap();
+    assert_eq!(one(&db, "SELECT set_at_sub()"), "{0,99,0}");
+
+    // A1 #4: Run::keep nie zapisuje nietrwałego planu widoku z podzapytaniem w pętli
+    db.execute("CREATE TABLE lt1 (id int)", &[]).unwrap();
+    db.execute("INSERT INTO lt1 VALUES (1)", &[]).unwrap();
+    db.execute("CREATE TABLE lt2 (x int)", &[]).unwrap();
+    db.execute("CREATE VIEW v_sub AS SELECT id FROM lt1 WHERE id IN (SELECT x FROM lt2)", &[]).unwrap();
+    db.execute(
+        "CREATE FUNCTION loop_view_sub() RETURNS int[] LANGUAGE plpgsql AS $$
+        DECLARE res int[] := '{}'; cnt int;
+        BEGIN
+            FOR i IN 1..2 LOOP
+                SELECT count(*) INTO cnt FROM v_sub;
+                res := res || cnt;
+                INSERT INTO lt2 VALUES (1);
+            END LOOP;
+            RETURN res;
+        END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(one(&db, "SELECT loop_view_sub()"), "{0,1}");
+
+    // A1 #5: DEFAULT nextval('seq') jest jawnie odrzucane (0A000) przy tworzeniu funkcji
+    db.execute("CREATE SEQUENCE gseq", &[]).unwrap();
+    assert_eq!(
+        fail(&db, "CREATE FUNCTION gnext(x bigint DEFAULT nextval('gseq')) RETURNS bigint LANGUAGE sql AS 'SELECT x'").code,
+        "0A000"
+    );
+
+    // A1 #6: EXECUTE ... USING zachowuje typ NULL
+    db.execute("CREATE FUNCTION dyn_setof(a int) RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY EXECUTE 'SELECT $1' USING a; END $$", &[]).unwrap();
+    assert_eq!(one(&db, "SELECT coalesce(x::text, 'null') FROM dyn_setof(NULL) x"), "null");
+    db.execute("CREATE FUNCTION ov(x int) RETURNS text LANGUAGE sql AS 'SELECT ''int'''", &[]).unwrap();
+    db.execute("CREATE FUNCTION ov(x text) RETURNS text LANGUAGE sql AS 'SELECT ''text'''", &[]).unwrap();
+    db.execute("CREATE FUNCTION call_ov(a int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r text; BEGIN EXECUTE 'SELECT ov($1)' INTO r USING a; RETURN r; END $$", &[]).unwrap();
+    assert_eq!(one(&db, "SELECT call_ov(NULL)"), "int");
+
+    // A1 #8: RAISE NOTICE; jest błędem składni, nie reraise
+    assert_eq!(fail(&db, "CREATE FUNCTION bad_raise() RETURNS void LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE; END $$").code, "42601");
+
+    // A1 #11: EXECUTE 'SELECT ...' INTO ma ROW_COUNT = 1, a błąd STRICT nie nadpisuje ROW_COUNT
+    db.execute("CREATE TABLE rc_t (id int)", &[]).unwrap();
+    db.execute("INSERT INTO rc_t VALUES (1), (2), (3)", &[]).unwrap();
+    db.execute(
+        "CREATE FUNCTION exec_rc() RETURNS text LANGUAGE plpgsql AS $$
+        DECLARE x int; n1 int; n2 int;
+        BEGIN
+            EXECUTE 'SELECT id FROM rc_t' INTO x;
+            GET DIAGNOSTICS n1 = ROW_COUNT;
+            BEGIN
+                EXECUTE 'SELECT id FROM rc_t' INTO STRICT x;
+            EXCEPTION WHEN too_many_rows THEN
+                GET DIAGNOSTICS n2 = ROW_COUNT;
+            END;
+            RETURN n1 || ',' || n2;
+        END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(one(&db, "SELECT exec_rc()"), "1,1");
+
+    // A1 #12 i #13: MOVE FORWARD 0 i pominięte FROM/IN
+    db.execute(
+        "CREATE FUNCTION cur_moves() RETURNS text LANGUAGE plpgsql AS $$
+        DECLARE c SCROLL CURSOR FOR SELECT id FROM rc_t ORDER BY id; x int; n0 int; f0 bool;
+        BEGIN
+            OPEN c;
+            FETCH NEXT c INTO x;
+            MOVE FORWARD 0 c;
+            GET DIAGNOSTICS n0 = ROW_COUNT;
+            f0 := FOUND;
+            FETCH ABSOLUTE 2 c INTO x;
+            CLOSE c;
+            RETURN n0 || ',' || f0 || ',' || x;
+        END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(one(&db, "SELECT cur_moves()"), "0,false,2");
+
+    // A1 #14: CASE NULL WHEN 1
+    db.execute("DO $$ BEGIN CASE NULL WHEN 1 THEN NULL; ELSE NULL; END CASE; END $$", &[]).unwrap();
+
+    // A1 #15: nadpisanie zmiennej kursora jest zabronione
+    assert_eq!(fail(&db, "CREATE FUNCTION bad_cur() RETURNS void LANGUAGE plpgsql AS $$ DECLARE c refcursor; BEGIN c := 'x'; END $$").code, "42804");
+
+    // A1 #18: WHILE zgłasza numer linii warunku w iteracji >= 2
+    db.execute(
+        "CREATE FUNCTION bad_while() RETURNS void LANGUAGE plpgsql AS $$\nDECLARE i int := 1;\nBEGIN\n  WHILE 1 / i > 0 LOOP\n    i := i - 1;\n  END LOOP;\nEND $$",
+        &[],
+    ).unwrap();
+    assert_eq!(fail(&db, "SELECT bad_while()").context.as_deref(), Some("PL/pgSQL function bad_while() line 4"));
+
+    // A1 #20: wielkość liter ERRCODE, RETURN NEXT NULL w SETOF tabela, zamknięty kursor po FOR
+    db.execute("DO $$ BEGIN BEGIN RAISE USING ERRCODE = 'UNIQUE_VIOLATION'; EXCEPTION WHEN unique_violation THEN NULL; END; BEGIN RAISE USING ERRCODE = 'p0001'; EXCEPTION WHEN sqlstate 'P0001' THEN NULL; END; END $$", &[]).unwrap();
+    db.execute("CREATE FUNCTION null_row() RETURNS SETOF rc_t LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT NULL; END $$", &[]).unwrap();
+    assert_eq!(one(&db, "SELECT coalesce(id::text, 'null') FROM null_row()"), "null");
+    db.execute(
+        "CREATE FUNCTION for_close() RETURNS text LANGUAGE plpgsql AS $$
+        DECLARE bc CURSOR FOR SELECT id FROM rc_t; r record;
+        BEGIN
+            FOR r IN bc LOOP NULL; END LOOP;
+            CLOSE bc;
+            RETURN 'bad';
+        EXCEPTION WHEN invalid_cursor_name THEN
+            RETURN 'closed';
+        END $$",
+        &[],
+    ).unwrap();
+    assert_eq!(one(&db, "SELECT for_close()"), "closed");
+    db.check_integrity().unwrap();
+}

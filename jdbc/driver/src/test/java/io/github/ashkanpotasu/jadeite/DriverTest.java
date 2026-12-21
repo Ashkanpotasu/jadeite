@@ -2337,4 +2337,66 @@ class DriverTest {
             }
         }
     }
+
+    @Test
+    void audit090CallableMetadataAndWarnings() throws Exception {
+        try (Connection c = open()) {
+            exec(c, "CREATE TABLE items (id INT PRIMARY KEY, name TEXT)");
+            exec(c, "CREATE FUNCTION all_items() RETURNS SETOF items LANGUAGE sql AS 'SELECT id, name FROM items'");
+            exec(c, "CREATE FUNCTION add_pair(a INT, b INT) RETURNS INT LANGUAGE sql AS 'SELECT a + b'");
+            exec(c, "CREATE PROCEDURE two_out(INOUT a INT, OUT b TEXT) LANGUAGE plpgsql AS $$ BEGIN b := 'ok:' || a; END $$");
+            exec(c, "CREATE FUNCTION no_args() RETURNS INT LANGUAGE sql AS 'SELECT 42'");
+            exec(c, "CREATE TABLE dw (id INT)");
+            exec(c, "CREATE FUNCTION warn_tg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE WARNING 'dw1'; RETURN NULL; END $$");
+            exec(c, "CREATE CONSTRAINT TRIGGER ct_dw AFTER INSERT ON dw DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION warn_tg()");
+
+            // A3 #4: getParameterMetaData i getMetaData na {? = call ...}
+            try (CallableStatement cs = c.prepareCall("{? = call add_pair(?, ?)}")) {
+                assertEquals(3, cs.getParameterMetaData().getParameterCount());
+                assertEquals(1, cs.getMetaData().getColumnCount());
+            }
+
+            // A3 #6: closeOnCompletion nie zamyka CallableStatement przed odczytem parametru OUT
+            try (CallableStatement cs = c.prepareCall("{? = call add_pair(?, ?)}")) {
+                cs.closeOnCompletion();
+                cs.registerOutParameter(1, Types.INTEGER);
+                cs.setInt(2, 3);
+                cs.setInt(3, 4);
+                assertFalse(cs.execute());
+                assertEquals(7, cs.getInt(1));
+            }
+
+            // A3 #7: komentarze poza { ... } i przed '}' w {call ...}
+            try (CallableStatement cs = c.prepareCall("/* c */ {? = call no_args -- c\n} -- tail")) {
+                cs.registerOutParameter(1, Types.INTEGER);
+                assertFalse(cs.execute());
+                assertEquals(42, cs.getInt(1));
+            }
+
+            // A3 #8: getFunctions dla RETURNS SETOF tabela zgłasza functionReturnsTable
+            try (ResultSet rs = c.getMetaData().getFunctions(null, "public", "all_items")) {
+                assertTrue(rs.next());
+                assertEquals(java.sql.DatabaseMetaData.functionReturnsTable, rs.getShort("FUNCTION_TYPE"));
+            }
+
+            // A3 #11: niezgodna liczba zarejestrowanych OUT przy {call ...} daje 22023
+            try (CallableStatement cs = c.prepareCall("{call two_out(10, ?)}")) {
+                cs.registerOutParameter(1, Types.VARCHAR);
+                assertEquals("22023", assertThrows(SQLException.class, cs::execute).getSQLState());
+            }
+
+            // A3 #9: commit() łączy ostrzeżenia, a setAutoCommit(true) nie gubi ostrzeżeń z odłożonego wyzwalacza
+            c.setAutoCommit(false);
+            exec(c, "INSERT INTO dw VALUES (1)");
+            c.commit();
+            assertEquals("dw1", c.getWarnings().getMessage());
+            exec(c, "INSERT INTO items VALUES (1, 'a')");
+            c.commit();
+            assertEquals("dw1", c.getWarnings().getMessage());
+            c.clearWarnings();
+            exec(c, "INSERT INTO dw VALUES (2)");
+            c.setAutoCommit(true);
+            assertEquals("dw1", c.getWarnings().getMessage());
+        }
+    }
 }

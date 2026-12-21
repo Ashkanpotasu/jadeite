@@ -615,3 +615,52 @@ fn sql_function_error_context() {
     .unwrap();
     assert_eq!(fail(&db, "SELECT sql_multi(0)").context.as_deref(), Some("SQL function \"sql_multi\" statement 2"));
 }
+
+#[test]
+fn audit_090_function_fixes() {
+    let db = Db::memory().unwrap();
+    // A1 #1: IMMUTABLE wieloinstrukcyjna funkcja SQL nie może zapisać przez wołaną funkcję
+    db.execute("CREATE TABLE flog (x int)", &[]).unwrap();
+    db.execute("CREATE FUNCTION do_write(v int) RETURNS int VOLATILE LANGUAGE plpgsql AS $$ BEGIN INSERT INTO flog VALUES (v); RETURN v; END $$", &[]).unwrap();
+    db.execute("CREATE FUNCTION pure_multi(v int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 0; SELECT do_write(v)'", &[]).unwrap();
+    assert_eq!(fail(&db, "SELECT pure_multi(42)").code, "0A000");
+    assert_eq!(one(&db, "SELECT count(*) FROM flog"), "0");
+
+    // A1 #9: bit_count / get_bit / set_bit działają w FROM i nie można ich przysłonić
+    assert_eq!(one(&db, "SELECT * FROM bit_count(B'1010')"), "2");
+    assert_eq!(fail(&db, "CREATE FUNCTION bit_count(bit) RETURNS bigint LANGUAGE sql AS 'SELECT 999::bigint'").code, "0A000");
+
+    // A1 #10: argument nazwany z pominiętym domyślnym VARIADIC
+    db.execute("CREATE FUNCTION vf(a int, VARIADIC b int[] DEFAULT ARRAY[1, 2]) RETURNS int LANGUAGE sql AS 'SELECT a + cardinality(b)'", &[]).unwrap();
+    assert_eq!(one(&db, "SELECT vf(a => 10)"), "12");
+    assert_eq!(fail(&db, "SELECT vf(a => 10, b => ARRAY[3, 4])").code, "42883");
+
+    // A1 #20: CREATE OR REPLACE nie może przełączać VARIADIC
+    assert_eq!(fail(&db, "CREATE OR REPLACE FUNCTION vf(a int, b int[] DEFAULT ARRAY[1, 2]) RETURNS int LANGUAGE sql AS 'SELECT a'").code, "42P13");
+
+    // A1 #16 + #17 + A2 #10: procedura SQL wołająca COMMIT, DROP PROCEDURE z OUT, information_schema.routines
+    db.execute("CREATE PROCEDURE p_commit() LANGUAGE plpgsql AS $$ BEGIN COMMIT; END $$", &[]).unwrap();
+    db.execute("CREATE PROCEDURE p_wrap() LANGUAGE sql AS $$ CALL p_commit(); $$", &[]).unwrap();
+    db.execute("CALL p_wrap()", &[]).unwrap();
+    assert_eq!(one(&db, "SELECT coalesce(type_udt_catalog, 'null') || ',' || coalesce(is_null_call, 'null') FROM information_schema.routines WHERE routine_name = 'p_commit'"), "null,null");
+    db.execute("CREATE PROCEDURE p_out(OUT a int) LANGUAGE plpgsql AS $$ BEGIN a := 1; END $$", &[]).unwrap();
+    db.execute("DROP PROCEDURE p_out(int)", &[]).unwrap();
+
+    // A2 #5: funkcja czytająca widok zapisujący działa w autocommit
+    db.execute("CREATE VIEW v_write AS SELECT do_write(7) AS x", &[]).unwrap();
+    db.execute("CREATE FUNCTION read_vw() RETURNS int LANGUAGE sql AS 'SELECT x FROM v_write'", &[]).unwrap();
+    assert_eq!(one(&db, "SELECT read_vw()"), "7");
+    assert_eq!(one(&db, "SELECT count(*) FROM flog"), "1");
+
+    // A4 #1: shared_modify nie zamraża funkcji z DEFAULT now()
+    db.execute("CREATE TABLE ts_t (id int PRIMARY KEY, ts timestamptz)", &[]).unwrap();
+    db.execute("INSERT INTO ts_t VALUES (1, '2020-01-01 00:00:00+00')", &[]).unwrap();
+    db.execute("CREATE FUNCTION stamp(x timestamptz DEFAULT now()) RETURNS timestamptz STABLE LANGUAGE sql AS 'SELECT x'", &[]).unwrap();
+    db.execute("UPDATE ts_t SET ts = stamp() WHERE id = $1", &[1.into()]).unwrap();
+    let t1 = one(&db, "SELECT ts FROM ts_t WHERE id = 1");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    db.execute("UPDATE ts_t SET ts = stamp() WHERE id = $1", &[1.into()]).unwrap();
+    let t2 = one(&db, "SELECT ts FROM ts_t WHERE id = 1");
+    assert_ne!(t1, t2);
+    db.check_integrity().unwrap();
+}

@@ -232,9 +232,9 @@ pub const RAISE_EXCEPTION: &str = "P0001";
 /// Ile własnych kodów pamiętamy do końca procesu. Więcej może ich mieć tylko funkcja, która liczy kod błędu.
 const MAX_OWN: usize = 10_000;
 
-/// Kod błędu o tej nazwie.
+/// Kod błędu o tej nazwie (bez rozróżniania wielkości liter, jak w PostgreSQL).
 pub fn code_of(name: &str) -> Option<&'static str> {
-    CONDITIONS.iter().find(|c| c.0 == name).map(|c| c.1)
+    CONDITIONS.iter().find(|c| c.0.eq_ignore_ascii_case(name)).map(|c| c.1)
 }
 
 /// Czy tekst ma postać kodu SQLState: pięć cyfr lub wielkich liter.

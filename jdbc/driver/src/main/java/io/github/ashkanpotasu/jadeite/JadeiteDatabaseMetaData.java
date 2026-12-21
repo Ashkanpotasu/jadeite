@@ -444,7 +444,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
     public ResultSet getFunctions(String catalog, String schemaPattern, String functionNamePattern) throws SQLException {
         Query q = new Query("SELECT NULL::text AS \"FUNCTION_CAT\", r.routine_schema AS \"FUNCTION_SCHEM\","
                 + " r.routine_name AS \"FUNCTION_NAME\", NULL::text AS \"REMARKS\","
-                + " CASE WHEN r.data_type = 'record' THEN " + functionReturnsTable + " ELSE " + functionNoTable
+                + " CASE WHEN r.data_type IN ('record', 'USER-DEFINED') THEN " + functionReturnsTable + " ELSE " + functionNoTable
                 + " END::smallint AS \"FUNCTION_TYPE\", r.specific_name AS \"SPECIFIC_NAME\""
                 + " FROM information_schema.routines r WHERE r.routine_type = 'FUNCTION'");
         if (!catalogMatches(catalog)) {
@@ -469,7 +469,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
                 + " NULL::integer AS \"CHAR_OCTET_LENGTH\", 0 AS \"ORDINAL_POSITION\","
                 + " ''::text AS \"IS_NULLABLE\", r.specific_name AS \"SPECIFIC_NAME\""
                 + " FROM information_schema.routines r"
-                + " WHERE r.routine_type = 'FUNCTION' AND r.data_type IS NOT NULL AND r.data_type NOT IN ('void', 'record')"
+                + " WHERE r.routine_type = 'FUNCTION' AND r.data_type IS NOT NULL AND r.data_type NOT IN ('void', 'record', 'USER-DEFINED')"
                 + " AND NOT EXISTS (SELECT 1 FROM information_schema.parameters p WHERE p.specific_name = r.specific_name"
                 + "   AND p.parameter_mode IN ('OUT', 'INOUT'))";
         String params = "SELECT NULL::text AS \"FUNCTION_CAT\", r.routine_schema AS \"FUNCTION_SCHEM\","

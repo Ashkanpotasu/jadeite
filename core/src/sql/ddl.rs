@@ -26,6 +26,7 @@ use crate::btree::{self, BTree, Iter, Root, Source};
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::page::{PageId, put_u64};
 use crate::pager::{PageRead, PageWrite, WriteView, freelist_pages};
+use crate::rowlock;
 
 /// Limit PostgreSQL.
 const MAX_COLUMNS: usize = 1600;
@@ -391,6 +392,8 @@ pub fn drop_tables(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
                 set_detail(&mut e, format!("a foreign key on table {} depends on table {}", other.name, t.name));
                 return Err(e.with_hint(CASCADE_HINT));
             }
+            env.check_unused(w, &other.name, "DROP TABLE")?;
+            rowlock::table(&other.name)?;
             other.foreign.retain(|f| f.table != t.name);
             catalog::save_table(w, &other)?;
         }
@@ -559,7 +562,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 new.primary_key.clear();
                 new.pk_name.clear();
             }
-            release_referrers(w, &mut new, *cascade, &format!("constraint {}", name.text))?;
+            release_referrers(w, env, &mut new, *cascade, &format!("constraint {}", name.text))?;
             if new.primary_key != t.primary_key {
                 catalog::unregister_index(w, &name.text)?;
                 rebuild(w, env, t, new, |_, row| Ok(row.to_vec()))?;
@@ -635,6 +638,9 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 f.table = new.text.clone();
             }
             catalog::rename_table(w, t, &new.text)?;
+            if let Some(d) = env.deferred {
+                crate::cache::lock(d).rename_table(&old, &new.text);
+            }
             return update_referrers(w, &old, &new.text, |f| f.table = new.text.clone());
         }
         Alter::RenameColumn(old, new) => {
@@ -843,7 +849,7 @@ fn drop_column(w: &mut WriteView, env: Env, t: &mut Table, c: usize, cascade: bo
     for list in new.foreign.iter_mut().map(|f| &mut f.columns).chain(Some(&mut new.primary_key)) {
         list.iter_mut().filter(|x| **x > c).for_each(|x| *x -= 1);
     }
-    release_referrers(w, &mut new, cascade, &format!("column {} of table {}", gone.name, t.name))?;
+    release_referrers(w, env, &mut new, cascade, &format!("column {} of table {}", gone.name, t.name))?;
     rebuild(w, env, t, new, |_, row| {
         let mut row = row.to_vec();
         row.remove(c);
@@ -983,7 +989,7 @@ fn update_referrers(w: &mut WriteView, name: &str, skip: &str, change: impl Fn(&
 
 /// Po usunięciu kolumny lub unikalności: klucze obce, które straciły oparcie w tabeli `t`,
 /// znikają (CASCADE) albo blokują zmianę.
-fn release_referrers(w: &mut WriteView, t: &mut Table, cascade: bool, what: &str) -> Result<()> {
+fn release_referrers(w: &mut WriteView, env: Env, t: &mut Table, cascade: bool, what: &str) -> Result<()> {
     let base = t.clone();
     let broken = |f: &ForeignKey| {
         f.table == base.name && base.positions(&f.target).map_or(true, |cols| base.unique_key(&cols).is_none())
@@ -996,6 +1002,8 @@ fn release_referrers(w: &mut WriteView, t: &mut Table, cascade: bool, what: &str
     }
     t.foreign.retain(|f| !broken(f));
     for mut o in others.into_iter().filter(|o| o.foreign.iter().any(broken)) {
+        env.check_unused(w, &o.name, "ALTER TABLE")?;
+        rowlock::table(&o.name)?;
         o.foreign.retain(|f| !broken(f));
         catalog::save_table(w, &o)?;
     }
@@ -1328,7 +1336,7 @@ pub fn drop_index(w: &mut WriteView, env: Env, n: &Name, if_exists: bool) -> Res
     };
     env.check_idle(w, &owner, "DROP INDEX")?;
     let ix = t.indexes.remove(i);
-    release_referrers(w, &mut t, false, &format!("index {}", n.text))?;
+    release_referrers(w, env, &mut t, false, &format!("index {}", n.text))?;
     destroy_index(w, &ix)?;
     catalog::save_table(w, &t)
 }
@@ -1782,6 +1790,15 @@ pub fn drop_collation(w: &mut WriteView, env: Env, names: &[Name], if_exists: bo
         for name in tables.into_iter().map(|t| t.name) {
             // kaskada poprzedniej tabeli mogła zmienić albo usunąć tę, więc opis trzeba wczytać od nowa
             let Some(mut t) = catalog::load(&mut *w, &name)? else { continue };
+            let touches = t.columns.iter().any(|c| c.collation_name.as_deref() == Some(target) || c.default.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target)))
+                || t.indexes.iter().any(|ix| ix.collations.iter().any(|c| c.as_deref() == Some(target)) || ix.exprs().any(|e| expr_uses_collation(&e.expr, target)))
+                || t.checks.iter().any(|c| expr_uses_collation(&c.expr, target))
+                || t.triggers.iter().any(|tr| tr.when.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target)));
+            if !touches {
+                continue;
+            }
+            env.check_unused(w, &t.name, "DROP COLLATION")?;
+            rowlock::table(&t.name)?;
             let mut changed = false;
             for c in (0..t.columns.len()).rev() {
                 if t.columns[c].collation_name.as_deref() == Some(target) {
@@ -1825,9 +1842,12 @@ pub fn drop_collation(w: &mut WriteView, env: Env, names: &[Name], if_exists: bo
         }
         for mut v in catalog::load_all_views(&mut *w)? {
             let before = v.triggers.len();
-            v.triggers.retain(|tr| !when_uses(tr));
-            if v.triggers.len() != before {
-                catalog::save_view(w, &v)?;
+            if v.triggers.iter().any(when_uses) {
+                env.check_unused(w, &v.name, "DROP COLLATION")?;
+                v.triggers.retain(|tr| !when_uses(tr));
+                if v.triggers.len() != before {
+                    catalog::save_view(w, &v)?;
+                }
             }
         }
         catalog::drop_collation(w, target)?;

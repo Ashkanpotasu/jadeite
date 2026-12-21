@@ -786,4 +786,20 @@ class ServerTest {
         assertEquals(1, body[0] & 0xff);
         return new String(body, 1, 5, java.nio.charset.StandardCharsets.US_ASCII);
     }
+
+    @Test
+    void audit090BackupConfinementRejectsTrailingDot() throws Exception {
+        Path outside = Files.createTempFile("jadeite-outside", ".tmp");
+        try {
+            Path symlink = dir.resolve("esc.jdt-partial");
+            Files.createSymbolicLink(symlink, outside);
+            try (Connection c = open("base.jdt")) {
+                assertEquals("08001", assertThrows(SQLException.class,
+                        () -> ((JadeiteConnection) c).backupTo(Path.of("esc.jdt/."))).getSQLState());
+            }
+            assertEquals(0L, Files.size(outside));
+        } finally {
+            Files.deleteIfExists(outside);
+        }
+    }
 }

@@ -19,10 +19,9 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (20 grudnia 2026): 0.8.0 opublikowana w Maven Central, wersja w repozytorium to `0.9.0-SNAPSHOT` (Java) i `0.9.0` (crate-y). 21a i 21b zatwierdzone.
-Funkcje i wyzwalacze: właściciel wybrał **wariant D, cały PL/pgSQL** (i zgodził się na format 24); kolejność kroków w [`docs/triggers.md`](docs/triggers.md). **Wszystkie kroki 21c–21i gotowe** – wersja 0.9.0 gotowa do przygotowania wydania. Sondy PostgreSQL 19 (`routines.expected`, `triggers.expected`) zweryfikowane w 100% (3 443/3 443).
-**Wydania** (właściciel, 19 grudnia 2026): 0.9.0 nie wychodzi od razu po 0.8.0, a do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
-Przy wydaniu 0.9.0 usuń `driver-class-name` z przykładów (README, `site/docs/index.md`, `getting-started.md`): do tego czasu zostaje, bo 0.8.0 go wymaga.
+Stan (21 grudnia 2026): **21k – przygotowanie wydania 0.9.0** (Antigravity): optymalizacja zapisu masowego (`"values"` w `NOT_REUSABLE`), audyt i poprawki 0.9.0, próba przejścia z 0.8.0 (jawna, szyfrowana, WAL, PITR, serwer), aktualizacja `libc 0.2.192` + `THIRD-PARTY-NOTICES` + `cargo audit` i dokumenty gotowe, **niezatwierdzone**. Dalej właściciel: commit, tag `v0.9.0`,
+„Publish” w portalu Central. Po publikacji: podbić wersje do następnej (trzy pom-y i dwa `Cargo.toml`) i dopisać do `CHANGELOG.md` nową sekcję `unreleased`. Wersja w repozytorium to nadal `0.9.0-SNAPSHOT` (Java) i `0.9.0` (crate-y).
+**Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -109,6 +108,7 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 | 0.6.0 (18 grudnia 2026) | `ON CONFLICT`, `MERGE`, `WITH` ze zmianą danych, strefy czasowe, JDBC (`cancel`, metadane, `Blob`/`Clob`), wydajność |
 | 0.7.0 (18 grudnia 2026) | Java 17 i 21, Spring Boot 2.7 i 3, Liquibase 4, blokady wierszy, `WITH` przed zmianą danych, pełny `jsonpath`, krotki, `REINDEX`, krótkie klucze indeksów (format 22), wydajność |
 | 0.8.0 (19 grudnia 2026) | `COLLATE`, `VACUUM`, `DEFERRABLE`, agregaty (`string_agg`, `json_agg`, `FILTER`), funkcje zwracające wiersze w liście SELECT, argumenty z nazwą, Flyway 8.0, poprawiony HNSW, wydajność (format 23) |
+| 0.9.0 (21 grudnia 2026) | `BACKUP TO`, Spring Boot bez `driver-class-name`, funkcje SQL i PL/pgSQL, procedury i `DO`, JDBC `CallableStatement`, wyzwalacze (`BEFORE`/`AFTER`/`INSTEAD OF`/`CONSTRAINT`/`TRUNCATE`/`ENABLE`/`DISABLE`), `SIMILAR TO ... ESCAPE`, pełne `regexp_instr`, szybszy zapis masowy i UPDATE po kluczu (format 24, protokół 22) |
 
 ### Kroki wersji 0.6.0 i 0.7.0
 
@@ -118,7 +118,7 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 
 Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4, ✅ 19f blokady wierszy (`FOR UPDATE` w JDBC, wariant B z `docs/row-locks.md`), ✅ 19g `SET synchronous_commit`, krotka równa podzapytaniu, `prepareCall` dla zwykłego SQL, ✅ 19h Java 17 i 21 (JNI), ✅ 19i Spring Boot 2.7 (Hibernate 5.6, Flyway 8.5 i 9, Liquibase 4.9), ✅ 19j szybsze commity, wyszukiwanie klucza i planowanie JOIN-ów, ✅ 19k krótkie klucze w nowych indeksach (format 22), ✅ 19l `REINDEX` i `ALTER COLUMN ... RESTART` (z próby aplikacji właściciela), ✅ 19m próba przejścia z 0.6.0 i dokumenty do wydania.
 
-Przed każdym wydaniem: próba przejścia z poprzedniej wersji (baza utworzona JAR-em z Maven Central, otwarta i zmieniona w nowej; przebieg w `docs/history.md`, 19m i 20l), `cargo update`,
+Przed każdym wydaniem: próba przejścia z poprzedniej wersji (baza utworzona JAR-em z Maven Central, otwarta i zmieniona w nowej; przebieg w `docs/history.md`, 19m, 20l i 21k), `cargo update`,
 nowe dane stref (`jiff-tzdb`), `cargo audit`.
 
 ### Plan 0.8.0 (decyzja właściciela, 18 grudnia 2026): codzienny SQL i porządek w pliku
@@ -142,9 +142,9 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
 
 4. ✅ **21j** `ALTER TABLE ... ENABLE | DISABLE TRIGGER { name | ALL | USER }`, JDBC `CallableStatement` (`{call ...}`, `{? = call ...}`, `OUT`/`INOUT` po indeksie i po nazwie), `SIMILAR TO ... ESCAPE`, pełne `regexp_instr` (do 7 arg.: `endoption`, `flags`, `subexpr`) i poprawki zgodności regex/regexp/triggers (3 513/3 513 z prawdziwym PostgreSQL 19: `regex.expected`, `regexp.expected`, `triggers.expected` zatwierdzone), oraz optymalizacja `UPDATE` po PK (`BTree::get_with` + `ParamsOnly` + `Prepared` w `Conn::described`: 824 tys. → **1,04 mln/s**, szybciej niż SQLite) i prostego `INSERT` (`ChangeKind::Insert` + `direct_row` + `index_entry_into` + reuse `Params` we wsadzie: 511 → 523 tys./s) (20 grudnia 2026).
 
-Poza planem: dialekt MariaDB, Java 8/11, kilku piszących naraz.
+5. ✅ **21k** Optymalizacja zapisu masowego (`"values"` usunięte z `NOT_REUSABLE`), audyt zmian 0.9.0 i poprawki z testami regresji, próba przejścia z 0.8.0, aktualizacja zależności (`libc 0.2.192`, `cargo audit` bez uwag) i dokumenty do wydania (21 grudnia 2026).
 
-Pomysły bez kolejności: dalsze profilowanie zapisu masowego `bulk insert, 2 indexes` (523 tys./s wobec SQLite 572 tys./s).
+Poza planem: dialekt MariaDB, Java 8/11, kilku piszących naraz.
 
 Java 8 i 11 bez decyzji: odłożone, aż ktoś o nie poprosi (koszty w [`docs/older-java.md`](docs/older-java.md)).
 
@@ -168,7 +168,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 - **Testy zgodności:** wyniki `*.expected` liczy zadanie CI `postgres` na PostgreSQL 19 z pgvector; lokalnie nie ma PostgreSQL ani Dockera.
   Nowy plik `.sql` bez `.expected` powoduje czerwone CI: właściciel pobiera wtedy artefakt `postgres-expected` i zatwierdza wynik.
 
-## Stan obecny (fazy 1–9; wydania 0.1.0–0.8.0)
+## Stan obecny (fazy 1–9; wydania 0.1.0–0.9.0)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 

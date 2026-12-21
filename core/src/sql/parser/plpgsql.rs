@@ -44,6 +44,7 @@ struct Pl<'a> {
     conflict: Conflict,
     has_writes: bool,
     calls: Vec<String>,
+    tables: Vec<String>,
     /// Pozycje bajtowe znaków `\n` w treści (dla szybkiego liczenia numerów linii).
     newlines: Vec<usize>,
 }
@@ -108,6 +109,7 @@ pub fn parse(body: &str, head: &Header) -> Result<Code> {
         conflict: Conflict::Error,
         has_writes: false,
         calls: Vec::new(),
+        tables: Vec::new(),
         newlines,
     };
     let parsed = (|| -> Result<Block> {
@@ -134,7 +136,7 @@ pub fn parse(body: &str, head: &Header) -> Result<Code> {
         e.add_context(ctx)
     })?;
     let inputs = (0..head.params.len()).filter(|&i| head.params[i].mode.is_input()).collect();
-    let mut code = Code::new(pl.vars, pl.levels, pl.conflict, pl.snippets, pl.args, void, pl.has_writes, pl.calls, body);
+    let mut code = Code::new(pl.vars, pl.levels, pl.conflict, pl.snippets, pl.args, void, pl.has_writes, pl.calls, pl.tables, body);
     (code.inputs, code.outputs) = (inputs, pl.outputs);
     Ok(code)
 }
@@ -221,8 +223,8 @@ impl Pl<'_> {
         }
     }
 
-    /// Zmienna, pole rekordu (`r.pole`) albo zmienna z etykietą (`blok.zmienna`), do której wolno przypisać.
-    fn place(&mut self) -> Result<Place> {
+    /// Zmienna, pole rekordu (`r.pole`) albo zmienna z etykietą (`blok.zmienna`).
+    fn place_any(&mut self) -> Result<Place> {
         let pos = self.p.pos();
         if let Tok::Param(n) = *self.p.peek() {
             self.p.advance();
@@ -239,6 +241,17 @@ impl Pl<'_> {
         let var = &self.vars[place.var];
         if var.constant {
             return Err(sql_err_at("22005", format!("variable \"{}\" is declared CONSTANT", var.name), pos));
+        }
+        Ok(place)
+    }
+
+    /// Zmienna, pole rekordu albo zmienna z etykietą, do której wolno przypisać (bez kursorów).
+    fn place(&mut self) -> Result<Place> {
+        let pos = self.p.pos();
+        let place = self.place_any()?;
+        let var = &self.vars[place.var];
+        if var.kind.is_cursor() {
+            return Err(sql_err_at("42804", format!("cursor variable \"{}\" cannot be assigned to", var.name), pos));
         }
         Ok(place)
     }
@@ -310,8 +323,7 @@ impl Pl<'_> {
         if modifying || parsed.sequences {
             self.has_writes = true;
         }
-        let mut tables = Vec::new();
-        super::collect_calls(&parsed.stmt, &mut self.calls, &mut tables);
+        super::collect_calls(&parsed.stmt, &mut self.calls, &mut self.tables);
         check_query(&parsed, self.args)?;
         self.snippets += 1;
         Ok(Snippet::new(self.snippets - 1, parsed, self.scope()))
@@ -420,7 +432,11 @@ impl Pl<'_> {
             {
                 loop {
                     let pname = self.p.name()?;
+                    let ppos = self.p.pos();
                     let pkind = self.kind()?;
+                    if !matches!(pkind, Kind::Is(_)) {
+                        return Err(sql_err_at("0A000", "composite or cursor cursor parameters are not supported yet", ppos));
+                    }
                     param_vars.push(self.add(&pname.text, pkind));
                     if !self.p.eat_op(",") {
                         break;
@@ -660,9 +676,28 @@ impl Pl<'_> {
     fn assign(&mut self) -> Result<Stmt> {
         let pos = self.p.pos();
         let place = self.place()?;
+        let mut sub_seq = false;
+        let mut sub_reusable = true;
         let subs = if self.p.is_op("[") {
+            let sub_start = self.p.pos();
             match self.p.subscripts((Expr::Null, 0), pos)?.0 {
-                Expr::Subscript { subs, .. } => subs,
+                Expr::Subscript { subs, .. } => {
+                    let sub_text = &self.p.sql[sub_start..self.p.toks[self.p.i - 1].end];
+                    let probe = format!("SELECT NULL{sub_text}");
+                    if let Ok(sub_parsed) = super::parse_within(&probe, self.enclosing.len()) {
+                        if sub_parsed.sequences {
+                            sub_seq = true;
+                            self.has_writes = true;
+                        }
+                        super::collect_calls(&sub_parsed.stmt, &mut self.calls, &mut self.tables);
+                        if !sub_parsed.reusable {
+                            sub_reusable = false;
+                        }
+                    } else {
+                        sub_reusable = false;
+                    }
+                    subs
+                }
                 _ => unreachable!("subscripts() returns a subscript"),
             }
         } else {
@@ -673,6 +708,12 @@ impl Pl<'_> {
         }
         let mut value = self.expr(&[";"])?;
         if !subs.is_empty() {
+            if sub_seq {
+                value.parsed.sequences = true;
+            }
+            if !sub_reusable {
+                value.parsed.reusable = false;
+            }
             value.element = Some(Box::new((place.clone(), subs)));
         } else if place.field.is_none() && self.vars[place.var].kind.is_record() {
             return match value.expression() {
@@ -1003,7 +1044,8 @@ impl Pl<'_> {
         let pos = self.p.pos();
         let e = self.expr(&[";"])?;
         Ok(Stmt::ReturnNext(match self.return_type {
-            ReturnType::Record => NextRow::Record(self.whole_row(&e, pos)?),
+            ReturnType::Record if e.expression() == Some(&Expr::Null) => NextRow::Record(None),
+            ReturnType::Record => NextRow::Record(Some(self.whole_row(&e, pos)?)),
             _ => NextRow::Value(e),
         }))
     }
@@ -1012,6 +1054,9 @@ impl Pl<'_> {
     fn raise(&mut self) -> Result<Stmt> {
         let pos = self.p.pos();
         self.p.advance();
+        if self.p.is_op(";") {
+            return Ok(Stmt::Reraise);
+        }
         let mut r = Raise { level: RaiseLevel::Exception, condition: None, format: None, args: Vec::new(), options: Vec::new() };
         for (word, level) in [
             ("exception", RaiseLevel::Exception),
@@ -1027,7 +1072,7 @@ impl Pl<'_> {
             }
         }
         if self.p.is_op(";") {
-            return Ok(Stmt::Reraise);
+            return Err(syntax("RAISE statement requires a message or condition", pos));
         }
         if let Tok::String(format) = self.p.peek().clone() {
             self.p.advance();
@@ -1309,7 +1354,7 @@ impl Pl<'_> {
 
     fn cursor_var(&mut self) -> Result<usize> {
         let pos = self.p.pos();
-        let place = self.place()?;
+        let place = self.place_any()?;
         if place.field.is_some() || !self.vars[place.var].kind.is_cursor() {
             return Err(sql_err_at("42804", "cursor variable must be of type refcursor", pos));
         }
@@ -1364,6 +1409,41 @@ impl Pl<'_> {
         }
     }
 
+    fn cursor_count(&mut self) -> Result<Option<Snippet>> {
+        let (first, start) = (self.p.i, self.p.pos());
+        let (mut depth, mut cases) = (0usize, 0usize);
+        loop {
+            let cur = self.p.peek();
+            let next = &self.p.toks[(self.p.i + 1).min(self.p.toks.len() - 1)].tok;
+            if depth == 0 && cases == 0 {
+                if matches!(cur, Tok::Word(w) if w == "from" || w == "in") {
+                    break;
+                }
+                if matches!(cur, Tok::Word(_) | Tok::Quoted(_))
+                    && (matches!(next, Tok::Op(";")) || matches!(next, Tok::Word(w) if w == "into"))
+                {
+                    break;
+                }
+            }
+            match cur {
+                Tok::Eof => return Err(self.p.unexpected()),
+                Tok::Op(";") => return Err(syntax("missing \"FROM\" at end of SQL expression", self.p.pos())),
+                Tok::Op("(" | "[") => depth += 1,
+                Tok::Op(")" | "]") if depth == 0 => return Err(syntax("mismatched parentheses", self.p.pos())),
+                Tok::Op(")" | "]") => depth -= 1,
+                Tok::Word(w) if w == "case" => cases += 1,
+                Tok::Word(w) if w == "end" => cases = cases.saturating_sub(1),
+                _ => {}
+            }
+            self.p.advance();
+        }
+        if self.p.i == first {
+            return Ok(None);
+        }
+        let text = format!("SELECT {}", &self.p.sql[start..self.p.toks[self.p.i - 1].end]);
+        self.snippet(&text).map(Some)
+    }
+
     fn cursor_dir(&mut self) -> Result<Dir> {
         if self.p.eat_kw("next") {
             Ok(Dir::Next)
@@ -1374,24 +1454,22 @@ impl Pl<'_> {
         } else if self.p.eat_kw("last") {
             Ok(Dir::Last)
         } else if self.p.eat_kw("absolute") {
-            Ok(Dir::Absolute(self.expr(&["from", "in"])?))
+            let e = self.cursor_count()?.ok_or_else(|| syntax("missing expression", self.p.pos()))?;
+            Ok(Dir::Absolute(e))
         } else if self.p.eat_kw("relative") {
-            Ok(Dir::Relative(self.expr(&["from", "in"])?))
+            let e = self.cursor_count()?.ok_or_else(|| syntax("missing expression", self.p.pos()))?;
+            Ok(Dir::Relative(e))
         } else if self.p.eat_kw("forward") {
             if self.p.eat_kw("all") {
                 Ok(Dir::ForwardAll)
-            } else if self.p.is_kw("from") || self.p.is_kw("in") {
-                Ok(Dir::Forward(None))
             } else {
-                Ok(Dir::Forward(Some(self.expr(&["from", "in"])?)))
+                Ok(Dir::Forward(self.cursor_count()?))
             }
         } else if self.p.eat_kw("backward") {
             if self.p.eat_kw("all") {
                 Ok(Dir::BackwardAll)
-            } else if self.p.is_kw("from") || self.p.is_kw("in") {
-                Ok(Dir::Backward(None))
             } else {
-                Ok(Dir::Backward(Some(self.expr(&["from", "in"])?)))
+                Ok(Dir::Backward(self.cursor_count()?))
             }
         } else {
             Ok(Dir::Next)

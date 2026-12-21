@@ -252,7 +252,11 @@ public final class JadeiteConnection implements Connection {
 
     @Override
     public void setAutoCommit(boolean on) throws SQLException {
-        engine.set(handle(), 1, on ? 1 : 0);
+        long h = handle();
+        if (on && !autoCommit) {
+            warnings = Wire.appendWarnings(warnings, engine.commit(h));
+        }
+        engine.set(h, 1, on ? 1 : 0);
         autoCommit = on;
     }
 
@@ -268,7 +272,7 @@ public final class JadeiteConnection implements Connection {
         if (autoCommit) {
             throw new SQLException("cannot commit when autoCommit is enabled", "25000");
         }
-        warnings = Wire.appendWarnings(null, engine.commit(h));
+        warnings = Wire.appendWarnings(warnings, engine.commit(h));
     }
 
     @Override

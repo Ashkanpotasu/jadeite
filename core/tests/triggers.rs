@@ -942,3 +942,91 @@ fn trigger_error_context_includes_line() {
     assert_eq!(e.code, "P0001");
     assert_eq!(e.context.as_deref(), Some("PL/pgSQL function bad_tg() line 3"));
 }
+
+#[test]
+fn audit_090_trigger_and_fk_fixes() {
+    let db = Db::memory().unwrap();
+    // A2 #1: pętla nieskończona w odroczonym CONSTRAINT TRIGGER kończy się 54001
+    db.execute("CREATE TABLE cyc (id int)", &[]).unwrap();
+    db.execute("CREATE FUNCTION self_ins() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO cyc VALUES (NEW.id + 1); RETURN NULL; END $$", &[]).unwrap();
+    db.execute("CREATE CONSTRAINT TRIGGER ct_cyc AFTER INSERT ON cyc DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION self_ins()", &[]).unwrap();
+    assert_eq!(fail(&db, "INSERT INTO cyc VALUES (1)").code, "54001");
+
+    // A2 #2: odroczony wyzwalacz nie może usunąć innej tabeli z oczekującym sprawdzeniem (55006, nie Corruption)
+    db.execute("CREATE TABLE dt1 (id int)", &[]).unwrap();
+    db.execute("CREATE TABLE dt2 (id int UNIQUE DEFERRABLE INITIALLY DEFERRED)", &[]).unwrap();
+    db.execute("CREATE FUNCTION drop_dt2() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'DROP TABLE dt2'; RETURN NULL; END $$", &[]).unwrap();
+    db.execute("CREATE CONSTRAINT TRIGGER ct_drop AFTER INSERT ON dt1 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION drop_dt2()", &[]).unwrap();
+    let mut tx = db.begin().unwrap();
+    tx.execute("INSERT INTO dt1 VALUES (1)", &[]).unwrap();
+    tx.execute("INSERT INTO dt2 VALUES (1)", &[]).unwrap();
+    assert_eq!(tx.commit().unwrap_err().sqlstate(), "55006");
+
+    // A2 #4: BEFORE UPDATE przy ON UPDATE CASCADE przywracający OLD.pid nie omija FK (23503)
+    db.execute("CREATE TABLE fp (id int PRIMARY KEY)", &[]).unwrap();
+    db.execute("CREATE TABLE fc (id int PRIMARY KEY, pid int REFERENCES fp(id) ON UPDATE CASCADE)", &[]).unwrap();
+    db.execute("INSERT INTO fp VALUES (1)", &[]).unwrap();
+    db.execute("INSERT INTO fc VALUES (10, 1)", &[]).unwrap();
+    db.execute("CREATE FUNCTION keep_pid() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.pid := OLD.pid; RETURN NEW; END $$", &[]).unwrap();
+    db.execute("CREATE TRIGGER tr_keep BEFORE UPDATE ON fc FOR EACH ROW EXECUTE FUNCTION keep_pid()", &[]).unwrap();
+    assert_eq!(fail(&db, "UPDATE fp SET id = 2 WHERE id = 1").code, "23503");
+
+    // A2 #6: MERGE INTO nieaktualizowalny widok ... DO NOTHING daje 0A000
+    db.execute("CREATE VIEW v_agg AS SELECT count(*) AS n FROM fp", &[]).unwrap();
+    assert_eq!(fail(&db, "MERGE INTO v_agg USING (VALUES (0)) s(n) ON v_agg.n = s.n WHEN MATCHED THEN DO NOTHING").code, "0A000");
+
+    // A2 #7: WITH z dwoma UPDATE odpala oba wyzwalacze statement UPDATE OF a i UPDATE OF b
+    db.execute("CREATE TABLE mt (id int PRIMARY KEY, a int, b int)", &[]).unwrap();
+    db.execute("CREATE TABLE mlog (msg text)", &[]).unwrap();
+    db.execute("INSERT INTO mt VALUES (1, 1, 1), (2, 2, 2)", &[]).unwrap();
+    db.execute("CREATE FUNCTION ml() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO mlog VALUES (TG_NAME); RETURN NULL; END $$", &[]).unwrap();
+    db.execute("CREATE TRIGGER tr_a AFTER UPDATE OF a ON mt FOR EACH STATEMENT EXECUTE FUNCTION ml()", &[]).unwrap();
+    db.execute("CREATE TRIGGER tr_b AFTER UPDATE OF b ON mt FOR EACH STATEMENT EXECUTE FUNCTION ml()", &[]).unwrap();
+    db.execute("WITH u1 AS (UPDATE mt SET a = 10 WHERE id = 1) UPDATE mt SET b = 20 WHERE id = 2", &[]).unwrap();
+    let seen: Vec<String> = db.query("SELECT msg FROM mlog ORDER BY msg", &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect();
+    assert_eq!(seen, ["tr_a", "tr_b"]);
+
+    // A2 #12: SET CONSTRAINTS ... DEFERRED działa po ALTER TABLE / TRIGGER RENAME
+    db.execute("CREATE TABLE rt (id int)", &[]).unwrap();
+    db.execute("CREATE FUNCTION check_rt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.id < 0 THEN RAISE EXCEPTION 'neg'; END IF; RETURN NULL; END $$", &[]).unwrap();
+    db.execute("CREATE CONSTRAINT TRIGGER ct_rt AFTER INSERT ON rt DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION check_rt()", &[]).unwrap();
+    let mut tx = db.begin().unwrap();
+    tx.execute("SET CONSTRAINTS ct_rt DEFERRED", &[]).unwrap();
+    tx.execute("ALTER TABLE rt RENAME TO rt2", &[]).unwrap();
+    tx.execute("ALTER TRIGGER ct_rt ON rt2 RENAME TO ct_rt2", &[]).unwrap();
+    tx.execute("INSERT INTO rt2 VALUES (-1)", &[]).unwrap();
+    tx.execute("DELETE FROM rt2", &[]).unwrap();
+    assert_eq!(tx.commit().unwrap_err().sqlstate(), "P0001");
+
+    // A4 #2: WITH DML + SELECT z funkcją zapisującą działa (cx_rw)
+    db.execute("CREATE TABLE wl (id int)", &[]).unwrap();
+    db.execute("CREATE FUNCTION w_fn(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO wl VALUES (x); RETURN x; END $$", &[]).unwrap();
+    db.query("WITH ins AS (INSERT INTO fp VALUES (9) RETURNING id) SELECT w_fn(id) FROM ins", &[]).unwrap().count();
+    assert_eq!(db.query("SELECT count(*) FROM wl", &[]).unwrap().next().unwrap().unwrap()[0].to_string(), "1");
+
+    // A4 #3: UPDATE przez widok z funkcją zapisującą w kolumnie liczonej daje 27000 zamiast Corruption
+    db.execute("CREATE TABLE vt (id int PRIMARY KEY, v int)", &[]).unwrap();
+    db.execute("CREATE INDEX vt_v ON vt(v)", &[]).unwrap();
+    db.execute("INSERT INTO vt VALUES (1, 10)", &[]).unwrap();
+    db.execute("CREATE FUNCTION mut_vt(x int) RETURNS int VOLATILE LANGUAGE plpgsql AS $$ BEGIN UPDATE vt SET v = 999 WHERE id = x; RETURN x; END $$", &[]).unwrap();
+    db.execute("CREATE VIEW vv AS SELECT id, v, mut_vt(id) AS m FROM vt", &[]).unwrap();
+    assert_eq!(fail(&db, "UPDATE vv SET v = 20 WHERE id = 1").code, "27000");
+
+    // A4 #4: MERGE odpala BEFORE STATEMENT przed skanowaniem celu
+    db.execute("CREATE TABLE mgt (id int PRIMARY KEY, v int)", &[]).unwrap();
+    db.execute("CREATE TABLE mgt_done (x int)", &[]).unwrap();
+    db.execute("INSERT INTO mgt VALUES (1, 10)", &[]).unwrap();
+    db.execute("CREATE FUNCTION prep_mgt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NOT EXISTS (SELECT 1 FROM mgt_done) THEN INSERT INTO mgt_done VALUES (1); UPDATE mgt SET v = 99 WHERE id = 1; END IF; RETURN NULL; END $$", &[]).unwrap();
+    db.execute("CREATE TRIGGER tr_prep BEFORE UPDATE ON mgt FOR EACH STATEMENT EXECUTE FUNCTION prep_mgt()", &[]).unwrap();
+    db.execute("MERGE INTO mgt USING (VALUES (1, 100)) s(id, v) ON mgt.id = s.id WHEN MATCHED THEN UPDATE SET v = mgt.v + s.v", &[]).unwrap();
+    assert_eq!(db.query("SELECT v FROM mgt WHERE id = 1", &[]).unwrap().next().unwrap().unwrap()[0].to_string(), "199");
+
+    // A2 #8: CREATE OR REPLACE VIEW i ALTER VIEW RENAME w wyzwalaczu dają 55006
+    db.execute("CREATE TABLE bv (id int PRIMARY KEY)", &[]).unwrap();
+    db.execute("CREATE VIEW v_io AS SELECT id FROM bv", &[]).unwrap();
+    db.execute("CREATE FUNCTION bad_vddl() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'ALTER VIEW v_io RENAME TO v_io2'; RETURN NEW; END $$", &[]).unwrap();
+    db.execute("CREATE TRIGGER tr_vddl INSTEAD OF INSERT ON v_io FOR EACH ROW EXECUTE FUNCTION bad_vddl()", &[]).unwrap();
+    assert_eq!(fail(&db, "INSERT INTO v_io VALUES (1)").code, "55006");
+
+    db.check_integrity().unwrap();
+}

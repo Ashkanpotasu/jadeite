@@ -135,17 +135,46 @@ final class JadeiteCallableStatement extends JadeitePreparedStatement implements
         }
         Wire.Column[] cols = rs.columns();
         Object[] row = rs.currentRowValues();
-        if (count > cols.length) {
-            closeResults();
-            throw new SQLException("Registered " + count + " OUT parameters, but statement returned only " + cols.length + " column(s).", "22023");
+        if (count > cols.length || (!hasReturn && count != cols.length)) {
+            detachAndCloseResults();
+            throw new SQLException("Registered " + count + " OUT parameter(s), but statement returned " + cols.length + " column(s).", "22023");
         }
-        closeResults();
+        detachAndCloseResults();
+        if (outResult != null) {
+            outResult.closeQuietly();
+            outResult = null;
+        }
         JadeiteResultSet captured = JadeiteResultSet.inMemory(this, cols, List.<Object[]>of(row));
         captured.next();
         outColumnMap = map;
         outResult = captured;
         updateCount = -1;
         return false;
+    }
+
+    @Override
+    Engine.Description describe() throws SQLException {
+        int start = hasReturn ? 1 : 0;
+        Wire.Writer w = new Wire.Writer().u32(params.length - start);
+        for (int i = start; i < params.length; i++) {
+            w.value(params[i] == UNSET ? null : params[i]);
+        }
+        return conn.engine().describe(conn.handle(), sql, w.toArray());
+    }
+
+    @Override
+    public java.sql.ParameterMetaData getParameterMetaData() throws SQLException {
+        checkOpen();
+        Engine.Description d = describe();
+        if (!hasReturn) {
+            return new JadeiteParameterMetaData(d.params());
+        }
+        Wire.Column[] inner = d.params();
+        Wire.Column[] all = new Wire.Column[inner.length + 1];
+        Wire.Column[] cols = d.columns();
+        all[0] = (cols != null && cols.length > 0) ? cols[0] : new Wire.Column("", 5, 0, 0, 0, null);
+        System.arraycopy(inner, 0, all, 1, inner.length);
+        return new JadeiteParameterMetaData(all);
     }
 
     @Override

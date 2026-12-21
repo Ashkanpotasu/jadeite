@@ -249,6 +249,17 @@ pub struct RowLock {
 pub struct Prepared(Arc<parser::Parsed>);
 
 impl Prepared {
+    /// Sprawdza liczbę i poprawność parametrów (tak samo jak [`Shared::prepare`]).
+    pub fn validate_params(&self, params: &[Value]) -> Result<()> {
+        if params.len() != self.0.params {
+            return Err(sql_err(
+                "08P01",
+                format!("{} parameters were supplied, but the statement requires {}", params.len(), self.0.params),
+            ));
+        }
+        params.iter().try_for_each(Value::validate)
+    }
+
     /// Czy instrukcja tylko czyta i zwraca wiersze (SELECT, EXPLAIN, SHOW).
     pub fn is_select(&self) -> bool {
         matches!(self.0.stmt, ast::Statement::Select(_) | ast::Statement::Explain(_) | ast::Statement::Show { .. })
@@ -395,14 +406,9 @@ impl Shared {
 
     pub fn prepare(&self, sql: &str, params: &[Value]) -> Result<Prepared> {
         let parsed = self.parse(sql)?;
-        if params.len() != parsed.params {
-            return Err(sql_err(
-                "08P01",
-                format!("{} parameters were supplied, but the statement requires {}", params.len(), parsed.params),
-            ));
-        }
-        params.iter().try_for_each(Value::validate)?;
-        Ok(Prepared(parsed))
+        let prepared = Prepared(parsed);
+        prepared.validate_params(params)?;
+        Ok(prepared)
     }
 
     /// Sparsowana instrukcja, z pamięci albo parsowana teraz.
@@ -440,7 +446,7 @@ impl Shared {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         routine::enter();
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
-        let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, in_use: None };
+        let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
         if let Some(l) = p.lock() {
             let msg = format!("cannot execute SELECT {} in a read-only transaction", l.clause);
             return Err(sql_err("25006", msg));
@@ -462,7 +468,7 @@ impl Shared {
         let clock = OnceCell::new();
         routine::enter();
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
-        let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, in_use: None };
+        let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
         exec::describe(p, env, &prepared.0.stmt, prepared.returns_rows()).map_err(|e| e.with_char_position(sql))
     }
 
@@ -520,6 +526,7 @@ impl Shared {
             deferred: Some(cell),
             vars: None,
             tx_control,
+            read_only_fn: false,
             in_use: Some(&in_use),
         };
         let out = exec::execute(w, env, &p.0).map_err(|e| e.with_char_position(sql))?;
@@ -535,7 +542,7 @@ impl Shared {
         let clock = OnceCell::from(started);
         routine::enter();
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
-        let env = exec::Env { shared: self, params: &[], now: &clock, private: w.schema_changed(), settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, in_use: None };
+        let env = exec::Env { shared: self, params: &[], now: &clock, private: w.schema_changed(), settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
         foreign::check_deferred(w, env, deferred, true)
     }
 }

@@ -840,6 +840,7 @@ impl<'db> Transaction<'db> {
     pub fn execute_prepared(&mut self, p: &sql::Prepared, sql: &str, params: &[Value]) -> Result<u64> {
         let (db, started) = (self.db, self.started);
         self.sql(|view, scope, deferred| {
+            p.validate_params(params)?;
             Ok(db.sql.run(view, p, sql, params, Some(started), &scope.current(), Some(deferred), false)?.0)
         })
     }

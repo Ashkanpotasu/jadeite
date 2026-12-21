@@ -688,3 +688,27 @@ Mikrobenchmark PL/pgSQL i wyzwalaczy (baza w pamięci, release, mediana z 5):
 | insert, trwały commit co wiersz | 251/s (1%) | – | 253/s (0%) |
 
 `update by primary key` przyspieszył z 824 tys./s do **1,04 mln/s (+25,8%)** i wyprzedził SQLite o **12%**. `bulk insert, 2 indexes` wzrósł z 511 do **523 tys./s (+2,3%, 91% SQLite)**. `core/examples/bench.rs` (pośredni krok z `SharedInsert` + `index_entry_into` przed `direct_row` i `BTree::get_with`): `SQL insert sekwencyjny` 1,91 mln/s (21i: 1,87 mln/s), `SQL update po kluczu` 912 tys./s (21i: 884 tys./s).
+
+## 21k: optymalizacja zapisu masowego i pomiar przed wydaniem 0.9.0 (21 grudnia 2026, macOS arm64)
+
+Profilowanie `/usr/bin/sample` wykazało, że `"values"` znajdowało się w `NOT_REUSABLE` w `core/src/sql/parser.rs`, przez co `parse_within` ustawiało `reusable = false` dla każdego `INSERT ... VALUES (...)` i 100% wierszy omijało `ChangeKind::Insert` / `insert_cached` / `direct_row` (~33% narzutu CPU). Usunięto `"values"` z `NOT_REUSABLE` i zliczono wystąpienia w `parse_within` (zapis masowy: 523 → **813 tys./s** przed audytem).
+
+Końcowy pomiar po audycie 0.9.0 (`validate_params` w `execute_prepared`) i aktualizacji `libc 0.2.192` (`jdbc/benchmark`, Java 25.0.5.1+2-LTS, Mac OS X aarch64, 1 mln wierszy, 5 rund na przemian, mediany, w nawiasie rozrzut):
+
+| Operacja | Jadeite 0.9.0 | H2 2.5.252 | SQLite 3.55.0.0 |
+|---|---|---|---|
+| zapis masowy, 2 indeksy | **791 680/s (4%)** | 131 075/s (18%) | 566 621/s (3%) |
+| rozmiar pliku | 151 MiB | 1874 MiB | 136 MiB |
+| select po kluczu | 782 193/s (3%) | 520 507/s (55%) | 489 602/s (2%) |
+| select po indeksie UNIQUE (tekst) | 486 200/s (7%) | 267 762/s (24%) | 352 631/s (4%) |
+| zakres indeksu, 20 wierszy + JOIN | 78 550/s (2%) | 1 246/s (10%) | 74 387/s (3%) |
+| odczyt wszystkich wierszy | 4 662 486/s (1%) | 2 083 335/s (13%) | 2 360 805/s (3%) |
+| GROUP BY, 1000 grup | 8 080 487/s (2%) | 4 068 290/s (23%) | 2 500 221/s (6%) |
+| JOIN + GROUP BY | 6 081 365/s (2%) | 4 574 507/s (8%) | 2 474 451/s (9%) |
+| select po kluczu, 8 wątków | 3 166 645/s (4%) | 1 580 174/s (8%) | 889 341/s (3%) |
+| update po kluczu, 1 transakcja | **1 033 510/s (5%)** | 159 316/s (14%) | 903 147/s (3%) |
+| delete po kluczu, 1 transakcja | 277 425/s (8%) | 55 394/s (14%) | 219 745/s (5%) |
+| insert, commit co wiersz | 93 619/s (6%) | 109 269/s (8%) | 22 521/s (3%) |
+| insert, trwały commit co wiersz | 250/s (2%) | – | 254/s (1%) |
+
+Jadeite wyprzedza SQLite w zapisie masowym o **39,7%** (1,40×) i w `update by primary key` o **14,4%** (1,14×). Brak regresji po audycie (w pomiarze przed audytem: 813 420/s vs SQLite 575 483/s = 1,41×; update 1 040 438/s vs 908 097/s = 1,15×).

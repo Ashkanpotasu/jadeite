@@ -70,6 +70,14 @@ pub fn has_statement(t: &Table, timing: TriggerTiming, event: Event, updated_col
     t.triggers.iter().any(|tr| matches_event(tr, timing, TriggerLevel::Statement, event, updated_cols))
 }
 
+/// Nazwy wyzwalaczy `FOR EACH STATEMENT` pasujących do zdarzenia i kolumn.
+pub fn matching_statement_names<'a>(t: &'a Table, timing: TriggerTiming, event: Event, updated_cols: &'a [usize]) -> impl Iterator<Item = &'a str> {
+    t.triggers
+        .iter()
+        .filter(move |tr| matches_event(tr, timing, TriggerLevel::Statement, event, updated_cols))
+        .map(|tr| tr.name.as_str())
+}
+
 /// Czy po zapisie potrzebne są stare i nowe wiersze: dla wyzwalacza `AFTER ... FOR EACH ROW` albo tabel przejściowych?
 pub fn has_after_row(t: &Table, event: Event, updated_cols: &[usize]) -> bool {
     t.triggers.iter().any(|tr| has_transitions(tr, event) || matches_event(tr, TriggerTiming::After, TriggerLevel::Row, event, updated_cols))
@@ -147,6 +155,10 @@ pub struct AfterStmt {
 
 /// Wiąże warunek `WHEN (...)` wyzwalacza z `OLD` i `NEW` (zależnie od poziomu i zdarzeń).
 pub fn bind_when(t: &Table, level: TriggerLevel, events: u8, expr: &Expr, now: &OnceCell<i64>, lookup: &dyn Lookup) -> Result<Bound> {
+    bind_when_in(t, level, events, expr, now, lookup, zone::Literals::Utc)
+}
+
+fn bind_when_in(t: &Table, level: TriggerLevel, events: u8, expr: &Expr, now: &OnceCell<i64>, lookup: &dyn Lookup, mode: zone::Literals) -> Result<Bound> {
     if level == TriggerLevel::Statement {
         let mut bad = None;
         expr.visit_columns(&mut |_, col| {
@@ -157,7 +169,7 @@ pub fn bind_when(t: &Table, level: TriggerLevel, events: u8, expr: &Expr, now: &
         if let Some(err) = bad {
             return Err(err);
         }
-        let _literals = zone::literals(zone::Literals::Utc);
+        let _literals = zone::literals(mode);
         let b = Binder { tables: &[], ..Binder::plain(&[], now, Some(lookup)) };
         let bound = b.boolean(expr, "WHEN")?;
         if bound.any(&|e| matches!(e, Bound::Subquery(_))) {
@@ -199,7 +211,7 @@ pub fn bind_when(t: &Table, level: TriggerLevel, events: u8, expr: &Expr, now: &
         (true, false) => vec![ScopeTable { visible: "old", table: t, offset: 0 }],
         (false, false) => Vec::new(),
     };
-    let _literals = zone::literals(zone::Literals::Utc);
+    let _literals = zone::literals(mode);
     let b = Binder { tables: &scopes, ..Binder::plain(&[], now, Some(lookup)) };
     let bound = b.boolean(expr, "WHEN")?;
     if bound.any(&|e| matches!(e, Bound::Subquery(_))) {
@@ -359,7 +371,7 @@ pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<
     }
     if let Some((expr, _)) = &c.when {
         let lookup = Session::new(w, &env.shared.objects, env.private, false);
-        bind_when(&shape, c.level, c.events, expr, env.now, &lookup)?;
+        bind_when_in(&shape, c.level, c.events, expr, env.now, &lookup, zone::Literals::Stored)?;
     }
     let f = resolve_function(w, env, &c.function)?;
     let tr = Trigger {
@@ -412,7 +424,11 @@ pub fn alter_trigger_rename(w: &mut WriteView, env: Env, name: &Name, table: &Na
         return Err(sql_err_at("42710", msg, new_name.pos));
     }
     owner.triggers()[i].name = new_name.text.clone();
-    owner.save(w)
+    owner.save(w)?;
+    if let Some(d) = env.deferred {
+        lock(d).rename_constraint(&table.text, &name.text, &new_name.text);
+    }
+    Ok(())
 }
 
 /// Gotowe do wykonania wyzwalacze `BEFORE ... FOR EACH ROW` albo `INSTEAD OF` dla jednej instrukcji.
@@ -501,6 +517,36 @@ impl RowRunner {
     }
 }
 
+/// Wyzwalacze `BEFORE ... FOR EACH STATEMENT`; w WITH, które zmienia tę samą tabelę kilka razy, każdy uruchamia się raz.
+pub fn fire_before_statement(w: &mut WriteView, env: Env, t: &Table, event: Event, updated_cols: &[usize]) -> Result<()> {
+    let matching: Vec<Trigger> = t
+        .triggers
+        .iter()
+        .filter(|tr| matches_event(tr, TriggerTiming::Before, TriggerLevel::Statement, event, updated_cols) && env.begins_trigger(t, event, &tr.name))
+        .cloned()
+        .collect();
+    fire_matching_statement(w, env, t, TriggerTiming::Before, event, &matching, &Transitions::default())
+}
+
+/// Jak [`fire_before_statement`], ale z listą już uruchomionych wyzwalaczy w kaskadzie kluczy obcych.
+pub fn fire_before_statement_skip(
+    w: &mut WriteView,
+    env: Env,
+    t: &Table,
+    event: Event,
+    updated_cols: &[usize],
+    seen: &mut Vec<(String, Event, String)>,
+) -> Result<()> {
+    let mut matching = Vec::new();
+    for tr in t.triggers.iter().filter(|tr| matches_event(tr, TriggerTiming::Before, TriggerLevel::Statement, event, updated_cols)) {
+        if !seen.iter().any(|(tbl, ev, name)| *ev == event && tbl == &t.name && name == &tr.name) {
+            seen.push((t.name.clone(), event, tr.name.clone()));
+            matching.push(tr.clone());
+        }
+    }
+    fire_matching_statement(w, env, t, TriggerTiming::Before, event, &matching, &Transitions::default())
+}
+
 /// Uruchamia pasujące wyzwalacze `BEFORE`/`AFTER ... FOR EACH STATEMENT`.
 pub fn fire_statement(
     w: &mut WriteView,
@@ -517,6 +563,18 @@ pub fn fire_statement(
         .filter(|tr| matches_event(tr, timing, TriggerLevel::Statement, event, updated_cols))
         .cloned()
         .collect();
+    fire_matching_statement(w, env, t, timing, event, &matching, transitions)
+}
+
+fn fire_matching_statement(
+    w: &mut WriteView,
+    env: Env,
+    t: &Table,
+    timing: TriggerTiming,
+    event: Event,
+    matching: &[Trigger],
+    transitions: &Transitions,
+) -> Result<()> {
     if matching.is_empty() {
         return Ok(());
     }
@@ -524,7 +582,7 @@ pub fn fire_statement(
     let in_use = InUse::table(&t.name, env.in_use);
     let host = Host { in_use: Some(&in_use), ..env.host(Some(now)) };
     let shape = Arc::new(t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect());
-    for tr in &matching {
+    for tr in matching {
         if let Some((expr, _)) = &tr.when {
             let lookup = Session::new(w, &env.shared.objects, env.private, false);
             let bound = bind_when(t, TriggerLevel::Statement, tr.events, expr, env.now, &lookup)?;
@@ -547,14 +605,6 @@ pub fn fire_statement(
         host.call_trigger(w, env.settings, &func, &shape, meta, None, None)?;
     }
     Ok(())
-}
-
-/// Wyzwalacze `BEFORE ... FOR EACH STATEMENT`; w WITH, które zmienia tę samą tabelę kilka razy, tylko przed pierwszą zmianą.
-pub fn fire_before_statement(w: &mut WriteView, env: Env, t: &Table, event: Event, updated_cols: &[usize]) -> Result<()> {
-    if !has_statement(t, TriggerTiming::Before, event, updated_cols) || !env.begins(t, event) {
-        return Ok(());
-    }
-    fire_statement(w, env, t, TriggerTiming::Before, event, updated_cols, &Transitions::default())
 }
 
 /// Uruchamia pasujące wyzwalacze `AFTER ... FOR EACH ROW` dla jednego zapisanego wiersza; odkładane trafiają do `env.deferred`.
@@ -649,7 +699,21 @@ fn check_list(p: &mut dyn PageRead, t: &Table, triggers: &[Trigger], view: bool)
     let now = OnceCell::new();
     for tr in triggers {
         let bad = |what: String| Error::Corruption(format!("trigger \"{}\" on table \"{}\" {what}", tr.name, t.name));
-        if view != (tr.timing == TriggerTiming::InsteadOf) && (!view || tr.level == TriggerLevel::Row) {
+        let valid_kind = if view {
+            (if tr.timing == TriggerTiming::InsteadOf {
+                tr.level == TriggerLevel::Row && tr.when.is_none() && tr.columns.is_empty()
+            } else {
+                tr.level == TriggerLevel::Statement
+            }) && tr.events & TRIG_TRUNCATE == 0
+                && !tr.constraint
+                && tr.old_table.is_none()
+                && tr.new_table.is_none()
+        } else {
+            tr.timing != TriggerTiming::InsteadOf
+                && (tr.events & TRIG_TRUNCATE == 0 || tr.level == TriggerLevel::Statement)
+                && (!tr.constraint || tr.timing == TriggerTiming::After && tr.level == TriggerLevel::Row)
+        };
+        if !valid_kind {
             return Err(bad("has the wrong kind for its relation".into()));
         }
         let funcs = catalog::load_functions(p, &tr.function)?;

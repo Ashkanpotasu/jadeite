@@ -9616,3 +9616,97 @@ fn shared_insert_and_patch_pk_parity() {
 
     db.check_integrity().unwrap();
 }
+
+#[test]
+fn cached_insert_values_edge_cases() {
+    let db = Db::memory().unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR)", &[]).unwrap();
+    db.execute("INSERT INTO t VALUES ($1, $2)", &[1.into(), Value::Null]).unwrap();
+    db.execute("INSERT INTO t VALUES ($1, $2)", &[2.into(), "hello".into()]).unwrap();
+    db.execute("INSERT INTO t VALUES ($1, $2)", &[3.into(), Value::Null]).unwrap();
+    // bezpośrednie rzutowanie do nieograniczonego VARCHAR + podzapytanie VALUES
+    let sub_ins = "INSERT INTO t VALUES ($1, (VALUES ($2)))";
+    db.execute(sub_ins, &[4.into(), "first".into()]).unwrap();
+    db.execute(sub_ins, &[5.into(), "second".into()]).unwrap();
+    check(
+        &db,
+        &[(
+            "SELECT id, s FROM t ORDER BY id",
+            "1|NULL; 2|hello; 3|NULL; 4|first; 5|second",
+        )],
+    );
+
+    // SELECT * FROM (VALUES ($1)) nie może zamrozić wartości parametru
+    let sel_vals = "SELECT * FROM (VALUES ($1)) AS v(x)";
+    assert_eq!(db.query(sel_vals, &["alpha".into()]).unwrap().next().unwrap().unwrap().get("x"), Some(&"alpha".into()));
+    assert_eq!(db.query(sel_vals, &["beta".into()]).unwrap().next().unwrap().unwrap().get("x"), Some(&"beta".into()));
+
+    // CHECK zależny od zegara (`current_date`, `now()`) nie może zamrozić chwili w planie
+    db.execute("CREATE TABLE dated (id INT PRIMARY KEY, d DATE CHECK (d <= current_date))", &[]).unwrap();
+    let ins_dated = "INSERT INTO dated VALUES ($1, $2::date)";
+    db.execute(ins_dated, &[1.into(), Value::Text("2000-01-01".into())]).unwrap();
+    assert_eq!(
+        db.execute(ins_dated, &[2.into(), Value::Text("2999-12-31".into())]).unwrap_err().sqlstate(),
+        "23514"
+    );
+    db.execute("CREATE TABLE stamped (id INT PRIMARY KEY, ts TIMESTAMP CHECK (ts <= now()))", &[]).unwrap();
+    let ins_ts = "INSERT INTO stamped VALUES ($1, $2::timestamp)";
+    db.execute(ins_ts, &[1.into(), Value::Text("2000-01-01 00:00:00".into())]).unwrap();
+    assert_eq!(
+        db.execute(ins_ts, &[2.into(), Value::Text("2999-12-31 00:00:00".into())]).unwrap_err().sqlstate(),
+        "23514"
+    );
+
+    // INSERT z wyzwalaczem włączonym i wyłączonym (unieważnienie SharedChange)
+    db.execute("CREATE TABLE tr_t (id INT PRIMARY KEY, v INT)", &[]).unwrap();
+    db.execute("CREATE FUNCTION add_ten() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := NEW.v + 10; RETURN NEW; END $$", &[]).unwrap();
+    db.execute("CREATE TRIGGER tr_add BEFORE INSERT ON tr_t FOR EACH ROW EXECUTE FUNCTION add_ten()", &[]).unwrap();
+    let ins_tr = "INSERT INTO tr_t VALUES ($1, $2)";
+    db.execute(ins_tr, &[1.into(), 5.into()]).unwrap();
+    db.execute("ALTER TABLE tr_t DISABLE TRIGGER ALL", &[]).unwrap();
+    db.execute(ins_tr, &[2.into(), 5.into()]).unwrap();
+    db.execute("ALTER TABLE tr_t ENABLE TRIGGER ALL", &[]).unwrap();
+    db.execute(ins_tr, &[3.into(), 5.into()]).unwrap();
+    check(&db, &[("SELECT id, v FROM tr_t ORDER BY id", "1|15; 2|5; 3|15")]);
+
+    // multi-row INSERT z powtarzanym zapytaniem i różnymi parametrami
+    db.execute("CREATE TABLE mr (id INT PRIMARY KEY, name VARCHAR(4))", &[]).unwrap();
+    let ins_mr = "INSERT INTO mr VALUES ($1, $2), ($3, $4)";
+    db.execute(ins_mr, &[1.into(), "ab".into(), 2.into(), "ąęćż".into()]).unwrap();
+    db.execute(ins_mr, &[3.into(), "cd  ".into(), 4.into(), Value::Null]).unwrap();
+    assert_eq!(db.execute(ins_mr, &[5.into(), "toolong".into(), 6.into(), "ok".into()]).unwrap_err().sqlstate(), "22001");
+    check(&db, &[("SELECT id, name FROM mr ORDER BY id", "1|ab; 2|ąęćż; 3|cd  ; 4|NULL")]);
+
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn audit_090_exec_and_regex_fixes() {
+    let db = Db::memory().unwrap();
+    // A3 #2: execute_prepared sprawdza liczbę parametrów i Value::validate (bajt NUL)
+    db.execute("CREATE TABLE ep (id INT PRIMARY KEY, s TEXT)", &[]).unwrap();
+    let mut tx = db.begin().unwrap();
+    let p = tx.prepare_for_batch("INSERT INTO ep VALUES ($1, $2)", &[1.into(), "ok".into()]).unwrap().unwrap();
+    tx.execute_prepared(&p, "INSERT INTO ep VALUES ($1, $2)", &[1.into(), "ok".into()]).unwrap();
+    assert_eq!(tx.execute_prepared(&p, "INSERT INTO ep VALUES ($1, $2)", &[2.into()]).unwrap_err().sqlstate(), "08P01");
+    tx.rollback();
+
+    let mut tx = db.begin().unwrap();
+    let p = tx.prepare_for_batch("INSERT INTO ep VALUES ($1, $2)", &[1.into(), "ok".into()]).unwrap().unwrap();
+    assert_eq!(tx.execute_prepared(&p, "INSERT INTO ep VALUES ($1, $2)", &[2.into(), "bad\0nul".into()]).unwrap_err().sqlstate(), "22021");
+    tx.rollback();
+
+    // A4 #5: collect_calls widzi funkcje zapisujące w indeksie tablicy po SET i w warunku ON CONFLICT
+    db.execute("CREATE TABLE wt (id INT PRIMARY KEY, arr INT[])", &[]).unwrap();
+    db.execute("INSERT INTO wt VALUES (1, ARRAY[1, 2])", &[]).unwrap();
+    db.execute("CREATE TABLE wlog (n INT)", &[]).unwrap();
+    db.execute("CREATE FUNCTION w_step() RETURNS INT VOLATILE LANGUAGE plpgsql AS $$ BEGIN INSERT INTO wlog VALUES (1); RETURN 1; END $$", &[]).unwrap();
+    db.execute("UPDATE wt SET arr[w_step()] = 99 WHERE id = 1", &[]).unwrap();
+    assert_eq!(db.query("SELECT count(*) FROM wlog", &[]).unwrap().next().unwrap().unwrap()[0].to_string(), "1");
+    check(&db, &[("SELECT arr FROM wt WHERE id = 1", "{99,2}")]);
+
+    // A4 #9: komentarz (?#...) przed kwantyfikatorem
+    check(&db, &[("SELECT 'aaa' ~ 'a(?#comment)+'", "true")]);
+    check(&db, &[("SELECT 'abc' ~ 'a(?#unclosed'", "true")]);
+    db.check_integrity().unwrap();
+}

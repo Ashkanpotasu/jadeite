@@ -122,6 +122,20 @@ class JadeiteStatement implements Statement {
         updateCount = -1;
     }
 
+    /** Zamyka bieżący wynik bez uruchamiania {@code closeOnCompletion} (wewnętrzne przechwycenie parametrów {@code OUT}). */
+    void detachAndCloseResults() {
+        if (current != null) {
+            JadeiteResultSet rs = current;
+            current = null;
+            rs.closeQuietly();
+        }
+        if (generatedKeys != null) {
+            generatedKeys.closeQuietly();
+            generatedKeys = null;
+        }
+        updateCount = -1;
+    }
+
     /** Wywoływane przez wynik przy zamknięciu (dla {@code closeOnCompletion}). */
     void resultClosed(JadeiteResultSet rs) {
         if (rs == current && closeOnCompletion) {

@@ -887,7 +887,7 @@ fn put_triggers(out: &mut Vec<u8>, triggers: &[Trigger]) {
 }
 
 /// Odwrotność [`put_triggers`]; `width` = liczba kolumn tabeli albo widoku.
-fn read_triggers(r: &mut Reader, width: usize, corrupt: &dyn Fn() -> Error) -> Result<Vec<Trigger>> {
+fn read_triggers(r: &mut Reader, width: usize, view: bool, corrupt: &dyn Fn() -> Error) -> Result<Vec<Trigger>> {
     let mut triggers: Vec<Trigger> = Vec::new();
     for _ in 0..r.len()? {
         let name = r.string()?;
@@ -925,6 +925,36 @@ fn read_triggers(r: &mut Reader, width: usize, corrupt: &dyn Fn() -> Error) -> R
         };
         let old_table = has(16).then(|| r.string()).transpose()?;
         let new_table = has(32).then(|| r.string()).transpose()?;
+        let constraint = has(2);
+        let valid = if view {
+            (if timing == TriggerTiming::InsteadOf {
+                level == TriggerLevel::Row && when.is_none() && columns.is_empty()
+            } else {
+                level == TriggerLevel::Statement
+            }) && events & TRIG_TRUNCATE == 0
+                && !constraint
+                && old_table.is_none()
+                && new_table.is_none()
+        } else {
+            let trans_ok = if old_table.is_some() || new_table.is_some() {
+                timing == TriggerTiming::After
+                    && events.count_ones() == 1
+                    && events & TRIG_TRUNCATE == 0
+                    && columns.is_empty()
+                    && (old_table.is_none() || events & TRIG_INSERT == 0)
+                    && (new_table.is_none() || events & TRIG_DELETE == 0)
+                    && (old_table.is_none() || old_table != new_table)
+            } else {
+                true
+            };
+            timing != TriggerTiming::InsteadOf
+                && (events & TRIG_TRUNCATE == 0 || level == TriggerLevel::Statement)
+                && (!constraint || timing == TriggerTiming::After && level == TriggerLevel::Row)
+                && trans_ok
+        };
+        if !valid {
+            return Err(corrupt());
+        }
         let defer = match (has(4), has(8)) {
             (false, _) => Deferral::Never,
             (_, false) => Deferral::Immediate,
@@ -932,7 +962,7 @@ fn read_triggers(r: &mut Reader, width: usize, corrupt: &dyn Fn() -> Error) -> R
         };
         let function = r.string()?;
         let args = (0..r.len()?).map(|_| r.string()).collect::<Result<_>>()?;
-        if triggers.iter().any(|tr| tr.name == name) {
+        if function.is_empty() || triggers.iter().any(|tr| tr.name == name) {
             return Err(corrupt());
         }
         triggers.push(Trigger {
@@ -941,7 +971,7 @@ fn read_triggers(r: &mut Reader, width: usize, corrupt: &dyn Fn() -> Error) -> R
             level,
             events,
             columns,
-            constraint: has(2),
+            constraint,
             defer,
             old_table,
             new_table,
@@ -1197,7 +1227,10 @@ fn decode_table_in(name: &str, data: &[u8], lookup: Option<&dyn Lookup>) -> Resu
             *slot.ok_or_else(corrupt)? = defer;
         }
     }
-    let triggers = if version >= 8 { read_triggers(&mut r, columns.len(), &corrupt)? } else { Vec::new() };
+    let triggers = if version >= 8 { read_triggers(&mut r, columns.len(), false, &corrupt)? } else { Vec::new() };
+    if materialized.is_some() && !triggers.is_empty() {
+        return Err(corrupt());
+    }
     r.finish()?;
     let mut t = Table::new(id, root, name.to_string(), columns, primary_key, pk_name, indexes, checks);
     t.foreign = foreign;
@@ -1675,7 +1708,7 @@ pub fn decode_view(name: &str, data: &[u8]) -> Result<View> {
         let columns = (0..r.len()?).map(|_| r.string()).collect::<Result<_>>()?;
         deps.push(Dependency { relation, columns });
     }
-    let triggers = if version >= 2 { read_triggers(&mut r, columns.len(), &corrupt)? } else { Vec::new() };
+    let triggers = if version >= 2 { read_triggers(&mut r, columns.len(), true, &corrupt)? } else { Vec::new() };
     if !r.0.is_empty() || columns.is_empty() || materialized && !triggers.is_empty() {
         return Err(corrupt());
     }
@@ -1841,14 +1874,14 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
         params.push(Param::new(name, ty, mode, default).map_err(malformed)?);
     }
     let body = r.string()?;
-    let outputs = params.iter().filter(|p| p.mode.is_output()).count();
+    let outputs: Vec<&Param> = params.iter().filter(|p| p.mode.is_output()).collect();
     let fits = match returns {
-        ReturnType::Record => (outputs > 1) != row_of.is_some(),
-        ReturnType::Value(_) => outputs <= 1,
+        ReturnType::Record => (outputs.len() > 1) != row_of.is_some(),
+        ReturnType::Value(ty) => outputs.is_empty() || (outputs.len() == 1 && outputs[0].ty == ty),
         ReturnType::Procedure => true,
-        _ => outputs == 0,
+        _ => outputs.is_empty(),
     };
-    if !r.0.is_empty() || !fits {
+    if owner.is_empty() || !r.0.is_empty() || !fits {
         return Err(corrupt());
     }
     let head = Header { name: owner, params, returns, set: flags & RETURNS_SET != 0, row_of };
@@ -2037,36 +2070,31 @@ impl Objects {
             .filter(|f| f.volatility == Volatility::Volatile && f.direct_writes)
             .map(|f| f.name().to_string())
             .collect();
-        if !writing_fns.is_empty() {
-            loop {
-                let mut changed = false;
-                for f in &funcs {
-                    if f.volatility == Volatility::Volatile
-                        && !writing_fns.contains(f.name())
-                        && f.calls.iter().any(|c| writing_fns.contains(c))
-                    {
-                        writing_fns.insert(f.name().to_string());
-                        changed = true;
-                    }
-                }
-                if !changed {
-                    break;
-                }
-            }
-        }
         let mut writing_views: HashSet<String> = HashSet::new();
-        if !writing_fns.is_empty() {
-            let views = load_all_views(p)?;
-            let view_refs: Vec<(String, Vec<String>, Vec<String>)> = views
+        let view_refs: Vec<(String, Vec<String>, Vec<String>)> = if writing_fns.is_empty() {
+            Vec::new()
+        } else {
+            load_all_views(p)?
                 .into_iter()
                 .map(|v| {
                     let (mut calls, mut tables) = (Vec::new(), Vec::new());
                     super::parser::collect_calls(&super::ast::Statement::Select(Box::new(v.query)), &mut calls, &mut tables);
                     (v.name, calls, tables)
                 })
-                .collect();
+                .collect()
+        };
+        if !writing_fns.is_empty() {
             loop {
                 let mut changed = false;
+                for f in &funcs {
+                    if f.volatility == Volatility::Volatile
+                        && !writing_fns.contains(f.name())
+                        && (f.calls.iter().any(|c| writing_fns.contains(c)) || f.tables.iter().any(|t| writing_views.contains(t)))
+                    {
+                        writing_fns.insert(f.name().to_string());
+                        changed = true;
+                    }
+                }
                 for (name, calls, tables) in &view_refs {
                     if !writing_views.contains(name)
                         && (calls.iter().any(|c| writing_fns.contains(c)) || tables.iter().any(|t| writing_views.contains(t)))
@@ -2082,7 +2110,7 @@ impl Objects {
         }
         let result = Arc::new((writing_fns, writing_views));
         if !private {
-            let empty = result.0.is_empty();
+            let empty = result.0.is_empty() && result.1.is_empty();
             self.remember(version, |k| {
                 k.writing = Some(result.clone());
                 self.no_writing_version.store(if empty { version } else { u64::MAX }, Ordering::Relaxed);

@@ -15,14 +15,12 @@ same way in tests and in embedded deployments.
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.8.0</version>
+    <version>0.9.0</version>
 </dependency>
 ```
 
 ```properties
 spring.datasource.url=jdbc:jadeite:./data/app.jdt
-# not needed since 0.9.0:
-spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 ```
 
 [Get started](getting-started.md){ .md-button .md-button--primary } [See the features](features.md){ .md-button }
@@ -76,9 +74,7 @@ spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 
 !!! info "Project status"
 
-    Version **0.8.0** is the latest in Maven Central. It adds language-aware and case-insensitive collations (`COLLATE`), `VACUUM`, `DEFERRABLE`
-    constraints, `string_agg`, `json_agg` and `FILTER`, set-returning functions in the select list, named arguments, and faster bulk inserts,
-    updates and short joins.
+    Version **0.9.0** is the latest in Maven Central. It adds SQL and PL/pgSQL functions (including set-returning functions, `OUT`/`VARIADIC`/`DEFAULT` parameters, DML, `EXCEPTION`, `EXECUTE`, cursors, `SQLWarning` notices and error line context), `DO` blocks, procedures and JDBC `CallableStatement`, triggers (`BEFORE`/`AFTER`, `ROW`/`STATEMENT`, `INSTEAD OF`, `CONSTRAINT TRIGGER`, `TRUNCATE`, `REFERENCING`, `ENABLE`/`DISABLE TRIGGER`), `BACKUP TO 'file'`, Spring Boot driver auto-detection, and faster bulk inserts and primary-key updates.
     See the [changelog](changelog.md).
 
 Jadeite is open source under the [Apache License 2.0](https://github.com/Ashkanpotasu/jadeite/blob/main/LICENSE).

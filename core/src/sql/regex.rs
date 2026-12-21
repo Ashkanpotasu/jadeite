@@ -183,12 +183,26 @@ impl P {
         }
     }
 
-    /// Pomija białe znaki i komentarze przy `(?x)` (poza klasami i trybem `(?q)`).
+    /// Pomija komentarze `(?#...)` oraz białe znaki i komentarze `#` przy `(?x)` (poza klasami i trybem `(?q)`).
     fn skip_x(&mut self) {
-        if !self.flags.extended || self.flags.quoted {
+        if self.flags.quoted {
             return;
         }
         loop {
+            if self.chars.get(self.i..self.i + 3) == Some(&['(', '?', '#']) {
+                // komentarz (?#...) – w Spencer ARE / PostgreSQL niedomknięty biegnie do końca wzorca bez błędu
+                self.i += 3;
+                while let Some(c) = self.peek() {
+                    self.i += 1;
+                    if c == ')' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if !self.flags.extended {
+                break;
+            }
             match self.peek() {
                 Some(c) if c.is_whitespace() => self.i += 1,
                 Some('#') => {

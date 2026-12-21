@@ -10,14 +10,14 @@ Jadeite needs **Java 17 or newer** (versions before 0.7.0 need Java 22). Add the
     <dependency>
         <groupId>io.github.ashkanpotasu</groupId>
         <artifactId>jadeite</artifactId>
-        <version>0.8.0</version>
+        <version>0.9.0</version>
     </dependency>
     ```
 
 === "Gradle"
 
     ```kotlin
-    implementation("io.github.ashkanpotasu:jadeite:0.8.0")
+    implementation("io.github.ashkanpotasu:jadeite:0.9.0")
     ```
 
 The JAR contains the native library for Linux (glibc 2.28+ and Alpine/musl), macOS 11+ and Windows, each on x64
@@ -88,8 +88,6 @@ A new connection with `keepAlive=true` turns it on again, so if a connection poo
 
 ```properties
 spring.datasource.url=jdbc:jadeite:./data/app.jdt
-# not needed since 0.9.0:
-spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 ```
 
 That is all:
@@ -203,7 +201,7 @@ The crate is not on crates.io yet; use it from Git:
 
 ```toml
 [dependencies]
-jadeite = { git = "https://github.com/Ashkanpotasu/jadeite", tag = "v0.5.0" }
+jadeite = { git = "https://github.com/Ashkanpotasu/jadeite", tag = "v0.9.0" }
 ```
 
 ```rust

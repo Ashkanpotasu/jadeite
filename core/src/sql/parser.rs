@@ -152,7 +152,7 @@ pub enum ChangeKind {
 const VIEW_KINDS: &[&str] = &["temp", "temporary", "recursive", "materialized"];
 
 const NOT_REUSABLE: &[&str] = &[
-    "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "nextval", "setval", "pg_create_restore_point", "information_schema", "with", "values",
+    "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "nextval", "setval", "pg_create_restore_point", "information_schema", "with",
 ];
 
 pub fn parse(sql: &str) -> Result<Parsed> {
@@ -281,6 +281,13 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
                 walk_expr(call, calls, tables);
                 over.partition.iter().for_each(|x| walk_expr(x, calls, tables));
                 over.order.iter().for_each(|o| walk_expr(&o.expr, calls, tables));
+                if let Some(frame) = &over.frame {
+                    for edge in [&frame.start, &frame.end] {
+                        if let FrameEdge::Before(e) | FrameEdge::After(e) = edge {
+                            walk_expr(e, calls, tables);
+                        }
+                    }
+                }
             }
             Expr::Call { name, args, agg, .. } => {
                 push_unique(calls, name);
@@ -349,6 +356,13 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
         for (_, o) in &s.windows {
             o.partition.iter().for_each(|x| walk_expr(x, calls, tables));
             o.order.iter().for_each(|o| walk_expr(&o.expr, calls, tables));
+            if let Some(frame) = &o.frame {
+                for edge in [&frame.start, &frame.end] {
+                    if let FrameEdge::Before(e) | FrameEdge::After(e) = edge {
+                        walk_expr(e, calls, tables);
+                    }
+                }
+            }
         }
     }
     match stmt {
@@ -367,23 +381,47 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
             if let Some(s) = &i.select {
                 walk_select(s, calls, tables);
             }
-            if let Some(oc) = &i.on_conflict
-                && let ConflictAction::Update { set, filter } = &oc.action
-            {
-                for (_, _, e) in set {
-                    if let Some(x) = e {
-                        walk_expr(x, calls, tables);
+            if let Some(oc) = &i.on_conflict {
+                if let Some(ConflictTarget::Columns { parts, predicate, .. }) = &oc.target {
+                    for p in parts {
+                        if let IndexPart::Expr { expr, .. } = p {
+                            walk_expr(expr, calls, tables);
+                        }
+                    }
+                    if let Some(pred) = predicate {
+                        walk_expr(pred, calls, tables);
                     }
                 }
-                if let Some(f) = filter {
-                    walk_expr(f, calls, tables);
+                if let ConflictAction::Update { set, filter } = &oc.action {
+                    for (_, subs, e) in set {
+                        for sub in subs {
+                            if let Subscript::Index(x) = sub {
+                                walk_expr(x, calls, tables);
+                            } else if let Subscript::Slice(a, b) = sub {
+                                a.iter().chain(b).for_each(|x| walk_expr(x, calls, tables));
+                            }
+                        }
+                        if let Some(x) = e {
+                            walk_expr(x, calls, tables);
+                        }
+                    }
+                    if let Some(f) = filter {
+                        walk_expr(f, calls, tables);
+                    }
                 }
             }
             walk_items(&i.returning, calls, tables);
         }
         Statement::Update(u) => {
             push_unique(tables, &u.table.name.text);
-            for (_, _, e) in &u.set {
+            for (_, subs, e) in &u.set {
+                for sub in subs {
+                    if let Subscript::Index(x) = sub {
+                        walk_expr(x, calls, tables);
+                    } else if let Subscript::Slice(a, b) = sub {
+                        a.iter().chain(b).for_each(|x| walk_expr(x, calls, tables));
+                    }
+                }
                 if let Some(x) = e {
                     walk_expr(x, calls, tables);
                 }
@@ -416,7 +454,14 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
                 }
                 match &cl.action {
                     MergeAction::Update(set) => {
-                        for (_, _, e) in set {
+                        for (_, subs, e) in set {
+                            for sub in subs {
+                                if let Subscript::Index(x) = sub {
+                                    walk_expr(x, calls, tables);
+                                } else if let Subscript::Slice(a, b) = sub {
+                                    a.iter().chain(b).for_each(|x| walk_expr(x, calls, tables));
+                                }
+                            }
                             if let Some(x) = e {
                                 walk_expr(x, calls, tables);
                             }
@@ -461,17 +506,19 @@ fn parse_within(sql: &str, outer: usize) -> Result<Parsed> {
     }
     let words = || p.toks.iter().filter_map(|t| if let Tok::Word(w) | Tok::Quoted(w) = &t.tok { Some(w.as_str()) } else { None });
     let selects = words().filter(|w| *w == "select").count();
+    let values = words().filter(|w| *w == "values").count();
     let reusable = match stmt {
-        Statement::Select(_) => selects == 1,
+        Statement::Select(_) => selects == 1 && values == 0,
         // wartość domyślna kolumny może zależeć od chwili albo brać numer z sekwencji
-        Statement::Insert(_) | Statement::Update(_) | Statement::Delete { .. } => selects == 0 && !words().any(|w| w == "default"),
+        Statement::Insert(_) => selects == 0 && values <= 1 && !words().any(|w| w == "default"),
+        Statement::Update(_) | Statement::Delete { .. } => selects == 0 && values == 0 && !words().any(|w| w == "default"),
         _ => false,
     };
     let stable_words = !words().any(|w| NOT_REUSABLE.contains(&w))
         // age(x) liczy od dzisiejszej daty; samo słowo `age` bywa nazwą kolumny, więc tylko wywołanie
-        && !p.toks.windows(2).any(|t| matches!((&t[0].tok, &t[1].tok), (Tok::Word(w), Tok::Op("(")) if w == "age"));
+        && !p.toks.windows(2).any(|t| matches!((&t[0].tok, &t[1].tok), (Tok::Word(w) | Tok::Quoted(w), Tok::Op("(")) if w == "age"));
     let reusable = reusable && stable_words;
-    let reusable_exists = selects == 2 && stable_words && matches!(&stmt, Statement::Select(s) if is_plain_exists(s));
+    let reusable_exists = selects == 2 && values == 0 && stable_words && matches!(&stmt, Statement::Select(s) if is_plain_exists(s));
     Ok(Parsed { stmt, params: p.params, sequences: p.sequences, lock: p.lock, reusable, reusable_exists, plan: RwLock::default(), change: RwLock::default() })
 }
 
@@ -4480,5 +4527,24 @@ fn int_max(t: DataType) -> i64 {
         DataType::SmallInt => i16::MAX.into(),
         DataType::Integer => i32::MAX.into(),
         _ => i64::MAX,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn reusable_flags_for_values() {
+        assert!(parse("INSERT INTO t VALUES ($1, $2)").unwrap().reusable);
+        assert!(parse("INSERT INTO t (a, b) VALUES ($1, $2), ($3, $4)").unwrap().reusable);
+        assert!(!parse("INSERT INTO t VALUES ($1, (VALUES ($2)))").unwrap().reusable);
+        assert!(!parse("INSERT INTO t VALUES ($1, DEFAULT)").unwrap().reusable);
+        assert!(!parse("SELECT * FROM (VALUES ($1)) AS v(x)").unwrap().reusable);
+        let ex = parse("SELECT EXISTS (VALUES ($1))").unwrap();
+        assert!(!ex.reusable && !ex.reusable_exists);
+        assert!(parse("UPDATE t SET a = $1 WHERE id = $2").unwrap().reusable);
+        assert!(parse("DELETE FROM t WHERE id = $1").unwrap().reusable);
+        assert!(!parse("UPDATE t SET a = (VALUES ($1)) WHERE id = $2").unwrap().reusable);
     }
 }

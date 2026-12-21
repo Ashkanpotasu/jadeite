@@ -308,6 +308,7 @@ pub fn create_view(
     }
     let deps = rec.deps();
     if let Some(old) = &old {
+        env.check_unused(w, &name.text, "CREATE OR REPLACE VIEW")?;
         replace_rules(old, &columns)?;
         if depends_on(w, &deps, &name.text)? {
             return Err(sql_err("42P17", format!("infinite recursion detected in rules for relation \"{}\"", name.text)));
@@ -564,6 +565,8 @@ pub fn alter_view(
         };
     };
     let (old, new) = rename;
+    let cmd = if old.is_some() { "ALTER VIEW RENAME COLUMN" } else { "ALTER VIEW RENAME" };
+    env.check_unused(w, &v.name, cmd)?;
     match old {
         None => {
             if catalog::name_taken(&mut *w, &new.text)? {
@@ -797,7 +800,7 @@ fn resolve(b: &Binder, v: &View, op: Op, instead: Instead, above: bool, depth: u
     }
     if let Instead::Events(events) | Instead::Merge(events) = instead {
         let has = v.triggers.iter().filter(|tr| tr.timing == TriggerTiming::InsteadOf).fold(0, |all, tr| all | tr.events);
-        if events & !has == 0 {
+        if has != 0 && events & !has == 0 {
             return triggered(b, v);
         }
         if matches!(instead, Instead::Merge(_)) && events & has != 0 {

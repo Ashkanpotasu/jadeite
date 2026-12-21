@@ -482,7 +482,10 @@ public final class JadeiteServer implements AutoCloseable {
             return path;
         }
         String confined = confine(path);
-        confine(path + "-wal");
+        if (Path.of(confined).equals(baseDir)) {
+            throw escape(path);
+        }
+        confine(confined + "-wal");
         return confined;
     }
 
@@ -725,8 +728,12 @@ public final class JadeiteServer implements AutoCloseable {
                     String path = r.readString();
                     int mode = r.readInt();
                     String password = r.readOptString();
-                    confine(path + "-partial");
-                    Native.backup(c, confine(path), mode, password);
+                    String confined = confine(path);
+                    if (Path.of(confined).equals(baseDir)) {
+                        throw escape(path);
+                    }
+                    confine(confined + "-partial");
+                    Native.backup(c, confined, mode, password);
                 }
                 case CHANGE_PASSWORD -> {
                     long c = requireConn(r.readLong());

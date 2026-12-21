@@ -24,14 +24,8 @@ final class SqlText {
      * ({@code CALL p($1, $2)} / {@code SELECT * FROM f($1, $2)}). Zwykły SQL przechodzi przez {@link #translate(String)}.
      */
     static CallTranslation translateCall(String sql) throws SQLException {
-        int end = sql.length();
-        while (end > 0 && (Character.isWhitespace(sql.charAt(end - 1)) || sql.charAt(end - 1) == ';')) {
-            end--;
-        }
-        int start = 0;
-        while (start < end && Character.isWhitespace(sql.charAt(start))) {
-            start++;
-        }
+        int end = codeEnd(sql);
+        int start = skipWsAndComments(sql, 0, end);
         if (start >= end || sql.charAt(start) != '{') {
             Translated t = translate(sql);
             return new CallTranslation(t.sql(), t.params(), false);
@@ -39,37 +33,52 @@ final class SqlText {
         if (sql.charAt(end - 1) != '}') {
             throw new SQLException("Malformed JDBC call escape syntax: missing closing '}'.", "42601");
         }
-        String inner = sql.substring(start + 1, end - 1).trim();
+        String inner = sql.substring(start + 1, end - 1);
+        int innerEnd = inner.length();
         boolean hasReturn = false;
-        int pos = 0;
-        if (pos < inner.length() && inner.charAt(pos) == '?') {
-            int j = pos + 1;
-            while (j < inner.length() && Character.isWhitespace(inner.charAt(j))) {
-                j++;
-            }
-            if (j < inner.length() && inner.charAt(j) == '=') {
+        int pos = skipWsAndComments(inner, 0, innerEnd);
+        if (pos < innerEnd && inner.charAt(pos) == '?') {
+            int j = skipWsAndComments(inner, pos + 1, innerEnd);
+            if (j < innerEnd && inner.charAt(j) == '=') {
                 hasReturn = true;
-                pos = j + 1;
-                while (pos < inner.length() && Character.isWhitespace(inner.charAt(pos))) {
-                    pos++;
-                }
+                pos = skipWsAndComments(inner, j + 1, innerEnd);
             }
         }
-        if (inner.length() - pos < 4
+        if (innerEnd - pos < 4
                 || !inner.regionMatches(true, pos, "call", 0, 4)
-                || (pos + 4 < inner.length() && !Character.isWhitespace(inner.charAt(pos + 4)))) {
+                || (pos + 4 < innerEnd && !Character.isWhitespace(inner.charAt(pos + 4))
+                    && !inner.startsWith("/*", pos + 4) && !inner.startsWith("--", pos + 4))) {
             throw JadeiteConnection.unsupported("JDBC escape syntax");
         }
-        String body = inner.substring(pos + 4).trim();
-        if (body.isEmpty()) {
+        int bodyStart = skipWsAndComments(inner, pos + 4, innerEnd);
+        String body = inner.substring(bodyStart).trim();
+        if (body.isEmpty() || codeEnd(body) == 0) {
             throw new SQLException("Malformed JDBC call escape syntax: missing routine name.", "42601");
         }
         if (!hasParens(body)) {
-            body = body + "()";
+            int insertAt = codeEnd(body);
+            body = body.substring(0, insertAt) + "()" + body.substring(insertAt);
         }
         String rewritten = (hasReturn ? "SELECT * FROM " : "CALL ") + body;
         Translated t = translate(rewritten);
         return new CallTranslation(t.sql(), t.params() + (hasReturn ? 1 : 0), hasReturn);
+    }
+
+    private static int skipWsAndComments(String s, int i, int end) {
+        while (i < end) {
+            if (Character.isWhitespace(s.charAt(i))) {
+                i++;
+            } else if (s.startsWith("--", i) || s.startsWith("/*", i)) {
+                int next = skip(s, i);
+                if (next <= i) {
+                    break;
+                }
+                i = next;
+            } else {
+                break;
+            }
+        }
+        return i;
     }
 
     /** Czy w tekście poza napisami, identyfikatorami i komentarzami występuje {@code (}. */

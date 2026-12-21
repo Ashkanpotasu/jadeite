@@ -138,4 +138,28 @@ class FlywayTest {
         assertEquals(0, count(url, "SELECT count(*) FROM information_schema.tables WHERE table_name = 'extra'"));
         assertEquals("2", flyway(url, migrations).info().current().getVersion().getVersion());
     }
+
+    @Test
+    void parserIgnoresNonDollarQuoteDollars() throws Exception {
+        Path db = dir.resolve("flyway-dollar.jdt");
+        String url = "jdbc:jadeite:" + db;
+        Path migrations = dir.resolve("migrations-dollar");
+        Files.createDirectories(migrations);
+        Files.writeString(migrations.resolve("V1__dollars.sql"), """
+                CREATE TABLE d1 (id INT PRIMARY KEY, v INT);
+                CREATE FUNCTION d_add(x INT) RETURNS INT LANGUAGE sql AS 'SELECT $1 + 1';
+                CREATE TABLE d2 (id INT PRIMARY KEY);
+                INSERT INTO d2 VALUES (d_add(41));
+                CREATE FUNCTION d_tag() RETURNS INT LANGUAGE plpgsql AS $fn$
+                BEGIN
+                    RETURN 7;
+                END
+                $fn$;
+                CREATE TABLE d3 (id INT PRIMARY KEY);
+                INSERT INTO d3 VALUES (d_tag());
+                """);
+        assertEquals(1, flyway(url, migrations).migrate().migrationsExecuted);
+        assertEquals(42, count(url, "SELECT id FROM d2"));
+        assertEquals(7, count(url, "SELECT id FROM d3"));
+    }
 }

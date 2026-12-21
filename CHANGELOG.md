@@ -6,7 +6,13 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
-## [0.9.0] – unreleased
+## [0.9.0] – 2026-12-21
+
+Focus: SQL and PL/pgSQL functions, triggers, procedures and `CallableStatement`, `BACKUP TO`, Spring Boot driver auto-detection, and faster bulk inserts and updates.
+
+**Upgrading from 0.8.0:** open the database with 0.9.0; no conversion is needed. The first schema change or creating a function or trigger upgrades the file
+to format 24, and 0.8.0 can no longer open it, so make a backup first. In server mode, upgrade the server and the clients together (wire protocol is now 22).
+Spring Boot applications using `spring.datasource.url` can remove `spring.datasource.driver-class-name`.
 
 ### Added
 
@@ -49,7 +55,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - If a trigger or function changes a row that the running statement is about to update or delete, the statement fails with `27000`, as in PostgreSQL.
 - **Dollar-quoted strings:** `$$...$$` and `$tag$...$tag$`, also in Flyway scripts (a semicolon inside them does not end the statement).
 - **`SIMILAR TO ... ESCAPE` and full `regexp_instr`:** custom escape characters (including `ESCAPE ''` and `for ''`) in `SIMILAR TO` / `NOT SIMILAR TO` and `substring(... for ...)`, matching PostgreSQL error codes (`22025` for invalid or trailing escape strings); unclosed `(?#...` regex comments run to end of pattern like PostgreSQL; and `regexp_instr` now supports all 7 PostgreSQL parameters (`endoption`, `flags`, `subexpr`).
-- **Faster cached writes:** single-row PK `UPDATE` reuses `BTree::get_with` leaf memoization and `ParamsOnly` without building `Cx` (1.04M/s vs SQLite 0.93M/s in `jdbc/benchmark`), simple `INSERT` caches plans via `ChangeKind::Insert` with zero-copy `direct_row` and buffer-reusing index encoding, and batches reuse `Prepared` handles and `Params` buffers.
+- **Faster cached writes:** simple `INSERT ... VALUES (...)` now caches plans via `ChangeKind::Insert` with zero-copy `direct_row` and buffer-reusing index encoding (792,000/s vs SQLite 567,000/s in `jdbc/benchmark` — about 40% faster than SQLite, up from 523,000/s after allowing `VALUES` in reusable insert plans), single-row PK `UPDATE` reuses `BTree::get_with` leaf memoization and `ParamsOnly` without building `Cx` (1,034,000/s vs SQLite 903,000/s), and batches reuse `Prepared` handles and `Params` buffers.
 - Function calls can be qualified with the schema: `public.f(1)`.
 
 ### Changed
@@ -64,6 +70,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - An error while creating the backup file now names the file.
 - Deeply nested expressions need about half the stack per level while being parsed.
 - A set-returning function with a volatile argument, such as `generate_series(1, (random() * 5)::int)`, used both in the select list and in `GROUP BY` or `ORDER BY` was evaluated twice.
+- **Pre-release 0.9.0 audit fixes:** enforced parameter validation in cached/batch `Transaction::execute_prepared`, bypassed cached `describe` metadata in read-only autocommit connections when a function can become a writer, fixed `CallableStatement` `closeOnCompletion`, metadata (`getFunctions`/`getFunctionColumns`/`getParameterMetaData`), comment stripping and `commit`/`setAutoCommit(true)` warning chaining, hardened server backup path confinement against trailing-dot escapes, prevented Flyway from treating `$1`/`${var}` as dollar-quoted strings, and fixed trigger, deferred FK cascade, `MERGE`, regex `(?#...)` comment, and PL/pgSQL edge cases (including `MAX_TRIGGER_DEPTH` cap on deferred cascades, `InUse` guards, `EXECUTE ... USING` parameter types, and `COMMIT`/`ROLLBACK` cursor/clock resets).
 
 ## [0.8.0] – 2026-12-19
 
@@ -723,7 +730,7 @@ First public release.
   Flyway 12+ and Liquibase 5+ plugins, all inside the driver JAR.
 - **Tested** with a Spring Boot application using Hibernate with Flyway, and the same application with Liquibase.
 
-[0.9.0]: https://github.com/Ashkanpotasu/jadeite/compare/v0.8.0...main
+[0.9.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.9.0
 [0.8.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.8.0
 [0.7.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.7.0
 [0.6.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.6.0

@@ -20,12 +20,58 @@ final class JadeiteParser extends Parser {
         return '$';
     }
 
+    @Override
+    protected boolean isAlternativeStringLiteral(String peek) {
+        if (peek.length() < 2 || peek.charAt(0) != '$') {
+            return false;
+        }
+        char c = peek.charAt(1);
+        return c == '$' || isTagStart(c);
+    }
+
     /** Pomija wszystko do takiego samego znacznika ({@code $$} albo {@code $nazwa$}), także średniki w treści funkcji. */
     @Override
     protected Token handleAlternativeStringLiteral(PeekingReader reader, ParserContext context, int pos, int line, int col) throws IOException {
-        String tag = (char) reader.read() + reader.readUntilIncluding('$');
+        String look = reader.peek(128);
+        int tagLen = dollarTagLength(look);
+        if (tagLen == 0) {
+            reader.swallow(1);
+            return new Token(TokenType.SYMBOL, pos, line, col, "$", "$", context.getParensDepth());
+        }
+        String tag = look.substring(0, tagLen);
+        reader.swallow(tagLen);
         reader.swallowUntilExcluding(tag);
         reader.swallow(tag.length());
         return new Token(TokenType.STRING, pos, line, col, null, null, context.getParensDepth());
+    }
+
+    private static int dollarTagLength(String s) {
+        if (s.length() < 2 || s.charAt(0) != '$') {
+            return 0;
+        }
+        if (s.charAt(1) == '$') {
+            return 2;
+        }
+        if (!isTagStart(s.charAt(1))) {
+            return 0;
+        }
+        for (int i = 2; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '$') {
+                return i + 1;
+            }
+            if (!isTagPart(c)) {
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    private static boolean isTagStart(char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+    }
+
+    private static boolean isTagPart(char c) {
+        return isTagStart(c) || (c >= '0' && c <= '9');
     }
 }

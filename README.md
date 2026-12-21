@@ -1,10 +1,10 @@
 # Jadeite
 
 Wbudowana, plikowa baza danych w Ruście, projektowana jako szybki silnik OLTP
-z dostępem z Javy (JDBC). Stan: **wersja 0.8.0 w Maven Central** (`io.github.ashkanpotasu:jadeite`);
-fazy 1–9 gotowe – tabele, indeksy, klucze obce, tablice i SQL
+z dostępem z Javy (JDBC). Stan: **wersja 0.9.0 w Maven Central** (`io.github.ashkanpotasu:jadeite`);
+fazy 1–9 gotowe – tabele, indeksy, klucze obce, tablice, funkcje SQL i PL/pgSQL, wyzwalacze, procedury i SQL
 w dialekcie PostgreSQL na transakcyjnym, wielowątkowym silniku z WAL i MVCC; sterownik JDBC dla Javy 17+ z obsługą
-Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie adresu bazy i klasy sterownika);
+Hibernate, Flyway i Liquibase (aplikacja Spring Boot działa po zmianie samego adresu bazy);
 tryb serwerowy jak w H2 (`JadeiteServer`, URL `jdbc:jadeite:tcp://...`).
 
 Strona projektu (po angielsku): **<https://ashkanpotasu.github.io/jadeite/>** – start, funkcje, porównanie z H2/SQLite
@@ -32,7 +32,7 @@ cd jdbc && mvn test                       # sterownik JDBC: buduje bibliotekę n
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.8.0</version>
+    <version>0.9.0</version>
 </dependency>
 ```
 
@@ -67,13 +67,10 @@ bieżącego systemu jest wypakowywana z JAR-a przy pierwszym połączeniu. Wydan
 
 ```properties
 spring.datasource.url=jdbc:jadeite:./data/app.jdt
-# od 0.9.0 niepotrzebne:
-spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 ```
 
 Nic więcej: Hibernate (5.6, 6.6+) sam wybiera dialekt Jadeite, a Flyway (8.5+) – obsługę Jadeite; oba znajdują je w JAR-ze sterownika.
-Do 0.8.0 trzeba też podać klasę sterownika, bo Spring Boot zgaduje ją z adresu tylko dla baz ze swojej listy; od 0.9.0 podpowiada ją sam JAR (dla `spring.datasource.url`;
-drugie źródło danych z własnym przedrostkiem ustawień nadal jej wymaga). Migracje pisze się jak dla
+Dla `spring.datasource.url` JAR sam podpowiada klasę sterownika (0.9.0); wersje 0.8.0 i starsze oraz drugie źródło danych z własnym przedrostkiem ustawień nadal wymagają `driver-class-name`. Migracje pisze się jak dla
 PostgreSQL; `ddl-auto=validate` i `create-drop` działają. W testach zamiast `jdbc:h2:mem:testdb` wystarczy `jdbc:jadeite:mem:testdb`. Jedyna różnica w schemacie tworzonym przez Hibernate: `@Lob` to `text`/`bytea`
 (Jadeite nie ma typu `oid`). `Duration` Hibernate zapisuje domyślnie jako `numeric(21)` (tak samo dla PostgreSQL); kolumna `interval`
 wymaga `@JdbcTypeCode(SqlTypes.INTERVAL_SECOND)` albo `hibernate.type.preferred_duration_jdbc_type=INTERVAL_SECOND`. W JDBC interwał
@@ -97,8 +94,6 @@ java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteServer --dir ./data -
 ```
 ```properties
 spring.datasource.url=jdbc:jadeite:tcp://localhost:9137/app.jdt
-# od 0.9.0 niepotrzebne:
-spring.datasource.driver-class-name=io.github.ashkanpotasu.jadeite.JadeiteDriver
 ```
 
 - Ścieżki są względem `--dir` i nie mogą z niego wychodzić (także przez dowiązania symboliczne, dla baz, kopii zapasowej i katalogu `walArchive`);
@@ -278,6 +273,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 | SQL | `CREATE/DROP TABLE`, `INSERT` (także `ON CONFLICT DO NOTHING / DO UPDATE`, 0.6.0), `SELECT` (`WHERE`, `ORDER BY`, `LIMIT`, `OFFSET`, `FETCH`), `UPDATE` (także `... FROM`, 0.5.0), `DELETE` (także `... USING`, 0.5.0), `MERGE` (`WHEN [NOT] MATCHED [BY TARGET/SOURCE]`, `RETURNING` + `merge_action()`, 0.6.0), `RETURNING`, `TRUNCATE` (`RESTART IDENTITY`, `CASCADE`); widoki (`CREATE [OR REPLACE] VIEW`, `DROP VIEW ... CASCADE`, `ALTER VIEW ... RENAME`, zależności jak w PostgreSQL, zapis przez proste widoki z `WITH CHECK OPTION`); widoki zmaterializowane (`CREATE MATERIALIZED VIEW`, `REFRESH [CONCURRENTLY]`, indeksy); `GROUP BY`, `HAVING`, `DISTINCT`, agregaty (`string_agg`, `json_agg`, `json_object_agg`, `FILTER (WHERE ...)`, `ORDER BY` w agregacie – 0.8.0); `JOIN` (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `NATURAL` – 0.6.0, `USING`); podzapytania (`IN`, `EXISTS`, `ANY`/`ALL`, w `FROM`, zależne od wiersza, `LATERAL` przed podzapytaniem – 0.5.0); `CASE`; `INSERT ... SELECT`; `WITH` (także `RECURSIVE` oraz modyfikujące `WITH d AS (INSERT/UPDATE/DELETE ... RETURNING)` z izolacją snapshotu jak w PostgreSQL – 0.6.0; także przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i z `MERGE` w środku – 0.7.0); `UNION`, `INTERSECT`, `EXCEPT`, `VALUES`; funkcje okna (`row_number`, `rank`, `lag`, `sum(...) OVER` itd., ramki `ROWS`/`RANGE`/`GROUPS` – 0.6.0); `EXPLAIN SELECT`; funkcje formatujące `to_char`/`to_date`/`to_timestamp`/`format` (0.5.0); `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`; `IDENTITY`, sekwencje; `CREATE [UNIQUE] INDEX` (z `ASC`/`DESC`, `NULLS FIRST/LAST` i `INCLUDE` – 0.5.0), także na wyrażeniach (`lower(email)`, `(body->>'email')`) i częściowe (`WHERE deleted_at IS NULL`); indeksy GIN (`USING gin`) dla `tsvector`, `jsonb` i tablic; klucze obce (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`); `ALTER TABLE`, `ALTER SEQUENCE`, `ALTER INDEX ... RENAME TO` (0.8.0); `REINDEX` (0.7.0); `VACUUM` (0.8.0); `SELECT ... FOR UPDATE` (`NOWAIT`, `SKIP LOCKED`, `OF`; blokady wierszy – 0.7.0); `information_schema`; parametry `$1`; kody błędów SQLState jak w PostgreSQL |
 | Sesja | `db.session()` (w JDBC: każde połączenie) pamięta ustawienia: `SET` (do końca sesji, rollback cofa), `SET LOCAL` (do końca transakcji), `RESET`, `RESET ALL`, `SHOW`; parametry wyszukiwania wektorowego jak w pgvector: `hnsw.ef_search`, `hnsw.iterative_scan`, `hnsw.max_scan_tuples`, `hnsw.scan_mem_multiplier` (zakresy i komunikaty błędów jak w PostgreSQL); strefa czasowa `SET TIME ZONE 'Europe/Warsaw'` (0.6.0; domyślnie UTC, niezależnie od strefy komputera i JVM); `SET` przez `Db::execute` bez sesji → `0A000` |
 | Typy SQL | `SMALLINT`, `INTEGER`, `BIGINT`, `NUMERIC(p,s)`, `REAL`, `DOUBLE PRECISION`, `CHAR(n)`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL` (z polami i precyzją, np. `INTERVAL DAY TO SECOND(3)`), `UUID`, `BOOLEAN`, `TEXT`, `VARCHAR(n)`, `BYTEA`, `JSON`, `JSONB`, `JSONPATH`, `TSVECTOR`, `TSQUERY`, `VECTOR(n)`, `HALFVEC(n)`, `SPARSEVEC(n)`, `BIT(n)`, `BIT VARYING(n)` oraz tablice dowolnego z nich (`typ[]`, `typ ARRAY`) |
+| Funkcje, procedury i wyzwalacze | jak w PostgreSQL (0.9.0): `LANGUAGE sql` (wiele instrukcji, DML i sekwencje) i `LANGUAGE plpgsql` (zmienne, `%TYPE`/`%ROWTYPE`, `IF`/`CASE`/`LOOP`/`WHILE`/`FOR`/`FOREACH`, DML, `RETURNING INTO [STRICT]`, `EXCEPTION`, `EXECUTE`, kursory, zmiany schematu, `RAISE`/`SQLWarning`, numer linii w `Where:`), `RETURNS SETOF`/`TABLE`/tabela, parametry `IN`/`OUT`/`INOUT`/`VARIADIC`/`DEFAULT`, argumenty z nazwą, własne funkcje w `DEFAULT`/`CHECK`/indeksach/`USING`/`WHEN`; `DO $$ ... $$`, `CREATE PROCEDURE`/`CALL` (z `COMMIT`/`ROLLBACK` poza transakcją), JDBC `CallableStatement` (`{call ...}`, `{? = call ...}`); wyzwalacze `BEFORE`/`AFTER` `ROW`/`STATEMENT`, `INSTEAD OF` na widokach, `CONSTRAINT TRIGGER` (`DEFERRABLE`), `TRUNCATE`, `REFERENCING`, `ENABLE`/`DISABLE TRIGGER`, kaskady FK i limit głębokości 32; `information_schema.routines`/`parameters`/`triggers` oraz `DatabaseMetaData.getFunctions`/`getProcedures` |
 | Sortowania | jak w PostgreSQL (0.8.0): `CREATE COLLATION` (ICU, także bez rozróżniania wielkości liter: `locale = 'und-u-ks-level2', deterministic = false`), wbudowane `"pl-x-icu"`, `"unicode"`, `"C"`; `COLLATE` na kolumnie, wyrażeniu i części indeksu – działa też w kluczach, `UNIQUE`, kluczach obcych, JOIN-ach, `GROUP BY` i `LIKE` |
 | JSON | jak w PostgreSQL: `jsonb` (postać binarna, klucze posortowane, kolejność i równość – także w kluczu głównym, `UNIQUE` i indeksie) i `json` (sprawdzony tekst); operatory `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?\|`, `?&`, `\|\|`, `-`, `#-`; funkcje `to_jsonb`, `jsonb_build_object/array`, `jsonb_set`, `jsonb_insert`, `jsonb_typeof`, `jsonb_array_length`, `jsonb_strip_nulls`, `jsonb_pretty`, `jsonb_extract_path(_text)` (i odpowiedniki `json_*`), agregaty `json_agg`, `json_object_agg` (0.8.0), `jsonb_agg`, `jsonb_object_agg`; indeks GIN (`jsonb_ops` dla `@>`, `?`, `?\|`, `?&`; `jsonb_path_ops` – mniejszy, tylko `@>`); ścieżki SQL/JSON (`jsonpath`, operatory `@?`/`@@`, `jsonb_path_exists/match/query_first/query_array/query`, tryby `lax`/`strict`, filtry, zmienne, metody `.size()`/`.type()`/`.double()`/... – 0.5.0; daty i czas `.datetime()`/`.date()`/`.time()`/`.timestamp()`/... i funkcje `jsonb_path_*_tz` – 0.6.0); te same komunikaty i kody błędów co PostgreSQL |
 | Funkcje skalarne | jak w PostgreSQL (te same typy wyników i kody błędów): tekst – `substring`/`substr` (także `FROM wzorzec` i `FOR escape`), `position`/`strpos`, `trim` (`BOTH`/`LEADING`/`TRAILING`), `btrim`/`ltrim`/`rtrim`, `left`, `right`, `lpad`, `rpad`, `repeat`, `reverse`, `replace`, `initcap`, `concat`, `concat_ws`, `split_part`, `starts_with`, `overlay`, `chr`, `ascii`, `octet_length`, `bit_length`, `encode`/`decode` (0.8.0; oraz wcześniejsze `upper`, `lower`, `length`, `coalesce`, `nullif`...); wyrażenia regularne (0.5.0) – operatory `~`/`~*`/`!~`/`!~*`, `SIMILAR TO`, `regexp_replace`, `regexp_match`, `regexp_split_to_array`, `regexp_count`, `regexp_instr`, `regexp_like`, `regexp_substr`; liczby – `ceil`, `floor`, `trunc`, `round`, `sign`, `mod`, `power`, `sqrt`, `cbrt`, `exp`, `ln`, `log`, `pi`, funkcje trygonometryczne, `random`, `greatest`, `least`; daty – `extract`, `date_part`, `date_trunc`, `localtime`, `age`, `justify_days`/`justify_hours`/`justify_interval`, `make_interval`; argumenty z nazwą, np. `make_interval(days => 3)` (0.8.0); działania na datach jak w PostgreSQL (`now() - interval '1 day'`, `timestamp - timestamp`, `interval * 2`, `sum`/`avg` interwałów) |
@@ -404,7 +400,7 @@ planer używa go dla `ORDER BY kolumna <operator> wartość LIMIT n`, gdy operat
 6. ✅ JOIN-y, podzapytania, planer, `EXPLAIN`, `WITH`, `UNION`, funkcje okna
 7. ✅ Szyfrowanie, kompresja dużych wartości
 8. Backup online (✅), JSON (typy, operatory i funkcje ✅, funkcje w FROM ✅, indeksy na wyrażeniach i częściowe ✅), wyszukiwanie pełnotekstowe (typy, funkcje, ranking ✅; indeks GIN ✅), wektorowe (typy, operatory, funkcje ✅; sesja i `SET` ✅; indeks HNSW ✅), PITR ✅
-9. Sterownik JDBC (Java FFM API, od 0.7.0 także JNI dla Javy 17–21; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, Liquibase ✅, `INTERVAL` ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions ✅ – 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0; tryb serwerowy ✅ – 0.4.0)
+9. Sterownik JDBC (Java FFM API, od 0.7.0 także JNI dla Javy 17–21; podstawa ✅, `DatabaseMetaData` + Hibernate/Flyway ✅, Liquibase ✅, `INTERVAL` ✅, biblioteki dla 8 platform i wydanie do Maven Central przez GitHub Actions ✅ – 0.1.0–0.9.0; tryb serwerowy ✅ – 0.4.0)
 
 ## Licencja
 

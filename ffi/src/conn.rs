@@ -196,7 +196,7 @@ impl Conn {
     fn describe_cached(&mut self, sql: &str) -> Result<StatementInfo, Error> {
         if let Some((cached, info, _)) = &self.described
             && cached.as_ref() == sql
-            && !(!self.autocommit && self.writer.is_none() && info.returns_rows && !info.writes)
+            && !(((!self.autocommit && self.writer.is_none()) || self.read_only) && info.returns_rows && !info.writes)
         {
             return Ok(info.clone());
         }
@@ -233,6 +233,7 @@ impl Conn {
         }
         if cache.is_none() {
             let result = (|| -> Result<Option<Outcome>, Error> {
+                jadeite::check_interrupt()?;
                 let Some(w) = &mut self.writer else { return Ok(None) };
                 w.with_dependent_mut(|_, tx| {
                     let tx = tx.as_mut().ok_or(Error::TransactionAborted)?;
