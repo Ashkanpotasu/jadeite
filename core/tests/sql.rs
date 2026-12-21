@@ -781,7 +781,7 @@ fn error_codes() {
         ("SELEC 1", "42601"), ("SELECT", "42601"), ("SELECT 1 +", "42601"), ("SELECT 'abc", "42601"), ("SELECT 1; SELECT 2", "42601"),
         ("SELECT 1 = 1 = 1", "42601"), ("SELECT 12abc", "42601"), ("SELECT 1 FROM t WHERE", "42601"), ("SELECT a b c", "42601"),
         ("SELECT * FROM nope", "42P01"), ("SELECT x.id FROM t", "42P01"), ("SELECT t.id FROM t AS x", "42P01"),
-        ("SELECT * FROM other.t", "3F000"), ("SELECT nope FROM t", "42703"), ("SELECT \"ID\" FROM t", "42703"), ("SELECT *", "42601"),
+        ("SELECT * FROM other.t", "42P01"), ("CREATE TABLE other.t (id INT)", "3F000"), ("SELECT nope FROM t", "42703"), ("SELECT \"ID\" FROM t", "42703"), ("SELECT *", "42601"),
         ("SELECT 1 = 'a'", "22P02"), ("SELECT 1 = 'a'::text", "42883"), ("SELECT 1 + true", "42883"), ("SELECT 1 || 2", "42883"),
         ("SELECT 1 LIKE 'a'", "42883"), ("SELECT -'a'", "42725"), ("SELECT '1' + '2'", "42725"), ("SELECT true AND 1", "42804"),
         ("SELECT 1 FROM t WHERE id", "42804"), ("SELECT 2::bigint::bool", "42846"), ("SELECT 1::nope", "42704"),

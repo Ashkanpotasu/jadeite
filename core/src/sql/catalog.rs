@@ -2515,12 +2515,7 @@ impl Objects {
         match name.schema_str() {
             Some("information_schema") => Ok(None),
             Some("pg_catalog") => Ok(None),
-            Some(s) => {
-                if !self.schema_exists(p, private, s)? {
-                    return Err(sql_err_at("3F000", format!("schema \"{s}\" does not exist"), name.pos()));
-                }
-                self.table_in(p, private, s, &name.name.text)
-            }
+            Some(s) => self.table_in(p, private, s, &name.name.text),
             None => {
                 for s in search_path {
                     if s == "$user" || s == "pg_catalog" || s == "information_schema" {
@@ -2556,12 +2551,7 @@ impl Objects {
     pub fn resolve_view<P: PageRead>(&self, p: &mut P, private: bool, search_path: &[String], name: &ObjectName) -> Result<Option<Arc<View>>> {
         match name.schema_str() {
             Some("information_schema") | Some("pg_catalog") => Ok(None),
-            Some(s) => {
-                if !self.schema_exists(p, private, s)? {
-                    return Err(sql_err_at("3F000", format!("schema \"{s}\" does not exist"), name.pos()));
-                }
-                self.view_in(p, private, s, &name.name.text)
-            }
+            Some(s) => self.view_in(p, private, s, &name.name.text),
             None => {
                 for s in search_path {
                     if s == "$user" || s == "pg_catalog" || s == "information_schema" {
@@ -2785,12 +2775,7 @@ impl Objects {
     pub fn resolve_sequence(&self, p: &mut dyn PageRead, private: bool, search_path: &[String], schema: Option<&str>, name: &str) -> Result<Option<Arc<Sequence>>> {
         match schema {
             Some("pg_catalog") | Some("information_schema") => Ok(None),
-            Some(s) => {
-                if !self.schema_exists(p, private, s)? {
-                    return Err(sql_err("3F000", format!("schema \"{s}\" does not exist")));
-                }
-                self.sequence_in(p, private, s, name)
-            }
+            Some(s) => self.sequence_in(p, private, s, name),
             None => {
                 for s in search_path {
                     if s == "$user" || s == "pg_catalog" || s == "information_schema" {

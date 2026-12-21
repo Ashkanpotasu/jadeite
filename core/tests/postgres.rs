@@ -71,20 +71,33 @@ fn differences(sql: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Wyrażenia albo instrukcje z pliku `.sql` (bez pustych linii i komentarzy), każde ze strefą sesji z ostatniej linii `-- timezone: ...`.
-fn expressions(sql: &Path) -> (bool, Vec<(String, String)>) {
+/// Wyrażenia albo instrukcje z pliku `.sql` (bez pustych linii i komentarzy), każde ze strefą i `search_path`
+/// z ostatnich linii `-- timezone: ...` oraz `-- search_path: ...`.
+fn expressions(sql: &Path) -> (bool, Vec<(String, Option<String>, String)>) {
     let content = std::fs::read_to_string(sql).unwrap();
     let statement_mode = content.lines().map(str::trim).find(|l| !l.is_empty()) == Some("-- mode: statements");
     let mut zone = "UTC".to_string();
+    let mut search_path = None;
     let mut out = Vec::new();
     for line in content.lines().map(str::trim) {
         if let Some(z) = line.strip_prefix("-- timezone: ") {
             zone = z.to_string();
+        } else if let Some(sp) = line.strip_prefix("-- search_path: ") {
+            let sp = sp.trim();
+            search_path = (!sp.eq_ignore_ascii_case("default")).then(|| sp.to_string());
         } else if !line.is_empty() && !line.starts_with("--") {
-            out.push((zone.clone(), line.to_string()));
+            out.push((zone.clone(), search_path.clone(), line.to_string()));
         }
     }
     (statement_mode, out)
+}
+
+fn apply_session(session: &Session, zone: &str, search_path: Option<&str>) {
+    session.execute(&format!("SET TIME ZONE '{zone}'"), &[]).unwrap();
+    match search_path {
+        Some(sp) => session.execute(&format!("SET search_path = {sp}"), &[]).unwrap(),
+        None => session.execute("RESET search_path", &[]).unwrap(),
+    };
 }
 
 #[test]
@@ -114,8 +127,8 @@ fn results_match_postgres() {
             if statement_mode {
                 let probe = Db::memory().unwrap();
                 let session = probe.session();
-                for (zone, stmt) in &ours {
-                    session.execute(&format!("SET TIME ZONE '{zone}'"), &[]).unwrap();
+                for (zone, search_path, stmt) in &ours {
+                    apply_session(&session, zone, search_path.as_deref());
                     let _ = statement_result(&session, stmt);
                 }
             }
@@ -124,7 +137,7 @@ fn results_match_postgres() {
         let pairs: Vec<(&str, &str)> = text.lines().filter_map(|l| l.split_once('\t')).collect();
         let stored: Vec<&str> = pairs.iter().map(|p| p.0).collect();
         assert_eq!(
-            ours.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(),
+            ours.iter().map(|e| e.2.as_str()).collect::<Vec<_>>(),
             stored,
             "{}: wyrażenia różnią się od {} – policz wyniki ponownie (README.md)",
             sql.display(),
@@ -136,9 +149,9 @@ fn results_match_postgres() {
         }
         let probe = statement_mode.then(|| Db::memory().unwrap());
         let session = probe.as_ref().unwrap_or(&db).session();
-        for ((zone, _), (expr, want)) in ours.iter().zip(pairs) {
+        for ((zone, search_path, _), (expr, want)) in ours.iter().zip(pairs) {
             checked += 1;
-            session.execute(&format!("SET TIME ZONE '{zone}'"), &[]).unwrap();
+            apply_session(&session, zone, search_path.as_deref());
             let got = if statement_mode { statement_result(&session, expr) } else { result(&session, expr) };
             let ours = known.iter().find(|k| k.0 == expr).map(|k| k.1.as_str());
             if let Some(ours) = ours {

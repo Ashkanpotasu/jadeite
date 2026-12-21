@@ -102,7 +102,8 @@ fn create_drop_and_reserved_schemas() {
 
     // nazwy zastrzeżone
     assert_eq!(code(db.execute("CREATE SCHEMA pg_custom", &[])), "42939");
-    assert_eq!(code(db.execute("CREATE SCHEMA information_schema", &[])), "42501");
+    assert_eq!(code(db.execute("CREATE SCHEMA information_schema", &[])), "42P06");
+    db.execute("CREATE SCHEMA IF NOT EXISTS information_schema", &[]).unwrap();
     assert_eq!(code(db.execute("DROP SCHEMA pg_catalog", &[])), "2BP01");
     assert_eq!(code(db.execute("DROP SCHEMA information_schema", &[])), "2BP01");
     assert_eq!(code(db.execute("ALTER SCHEMA information_schema RENAME TO x", &[])), "42501");

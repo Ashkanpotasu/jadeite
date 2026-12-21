@@ -64,8 +64,11 @@ pub(super) fn target_schema(w: &mut WriteView, env: Env, name: &ObjectName) -> R
 
 /// `CREATE SCHEMA [IF NOT EXISTS] name`.
 pub fn create_schema(w: &mut WriteView, env: Env, name: &Name, if_not_exists: bool) -> Result<()> {
-    check_user_schema(name)?;
-    if env.shared.objects.schema_exists(&mut *w, env.private, &name.text)? {
+    if name.text.starts_with("pg_") {
+        return Err(sql_err_at("42939", format!("unacceptable schema name \"{}\"", name.text), name.pos)
+            .with_detail("The prefix \"pg_\" is reserved for system schemas."));
+    }
+    if name.text == "information_schema" || env.shared.objects.schema_exists(&mut *w, env.private, &name.text)? {
         if if_not_exists {
             return Ok(());
         }
