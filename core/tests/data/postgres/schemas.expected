@@ -1,0 +1,103 @@
+SELECT current_schema();	public
+SELECT current_schemas(false);	{public}
+SELECT current_schemas(true);	{pg_catalog,public}
+SHOW search_path;	"$user", public
+CREATE SCHEMA s1;	
+CREATE SCHEMA IF NOT EXISTS s1;	
+CREATE SCHEMA s1;	ERROR 42P06
+CREATE SCHEMA s2;	
+CREATE SCHEMA "My Schema";	
+CREATE SCHEMA pg_custom;	ERROR 42939
+CREATE SCHEMA information_schema;	ERROR 42P06
+CREATE SCHEMA IF NOT EXISTS information_schema;	
+SELECT current_schema();	s1
+SELECT current_schemas(false);	{s1,s2,public}
+SELECT current_schemas(true);	{pg_catalog,s1,s2,public}
+SHOW search_path;	s1, s2, public
+SELECT current_schema();	<NULL>
+SELECT current_schema();	My Schema
+SELECT current_schema();	s2
+SELECT current_schemas(false);	{s2}
+SELECT current_schema();	<NULL>
+SELECT current_schema();	<NULL>
+SELECT current_schemas(false);	{}
+SELECT current_schema();	public
+CREATE TABLE public.t (id INT PRIMARY KEY, v TEXT);	
+INSERT INTO public.t VALUES (1, 'public');	
+CREATE TABLE s1.t (id INT PRIMARY KEY, v TEXT);	
+INSERT INTO s1.t VALUES (1, 's1');	
+CREATE TABLE s2.t (id INT PRIMARY KEY, v TEXT);	
+INSERT INTO s2.t VALUES (1, 's2');	
+CREATE TABLE "My Schema".t (id INT PRIMARY KEY, v TEXT);	
+INSERT INTO "My Schema".t VALUES (1, 'my');	
+SELECT v FROM t;	s1
+SELECT v FROM public.t;	public
+SELECT v FROM s2.t;	s2
+SELECT v FROM "My Schema".t;	my
+SELECT v FROM t;	s2
+CREATE VIEW s1.shadow AS SELECT 'view_in_s1' AS src;	
+CREATE TABLE s2.shadow (src TEXT);	
+INSERT INTO s2.shadow VALUES ('table_in_s2');	
+SELECT src FROM shadow;	view_in_s1
+SELECT src FROM shadow;	table_in_s2
+CREATE VIEW s1.pinned AS SELECT v FROM t;	
+SELECT v FROM s1.pinned;	s1
+CREATE TABLE s1.parent (id INT PRIMARY KEY);	
+INSERT INTO s1.parent VALUES (1), (2);	
+CREATE TABLE s2.child (id INT PRIMARY KEY, pid INT REFERENCES s1.parent(id) ON DELETE CASCADE);	
+INSERT INTO s2.child VALUES (10, 1), (20, 2);	
+DELETE FROM s1.parent WHERE id = 1;	
+SELECT id FROM s2.child ORDER BY id;	20
+CREATE SEQUENCE s1.seq START 100;	
+CREATE SEQUENCE s2.seq START 200;	
+SELECT nextval('s1.seq');	100
+SELECT nextval('s2.seq');	200
+SELECT nextval('seq');	101
+CREATE FUNCTION s1.greet(x TEXT) RETURNS TEXT IMMUTABLE LANGUAGE sql AS 'SELECT ''s1:'' || x';	
+CREATE FUNCTION s2.greet(x TEXT) RETURNS TEXT IMMUTABLE LANGUAGE sql AS 'SELECT ''s2:'' || x';	
+SELECT s1.greet('a'), s2.greet('a');	s1:a|s2:a
+SELECT greet('a');	s1:a
+SELECT greet('a');	s2:a
+CREATE PROCEDURE s1.ins_t(p_id INT, p_v TEXT) LANGUAGE sql AS 'INSERT INTO s1.t VALUES (p_id, p_v)';	
+CALL s1.ins_t(2, 'from_proc');	
+SELECT id, v FROM s1.t ORDER BY id;	1|s1\n2|from_proc
+CREATE TABLE s1.movable (id INT PRIMARY KEY, x INT);	
+CREATE INDEX movable_x ON s1.movable (x);	
+INSERT INTO s1.movable VALUES (1, 42);	
+ALTER TABLE s1.movable SET SCHEMA s2;	
+SELECT id, x FROM s2.movable;	1|42
+SELECT id FROM s1.movable;	ERROR 42P01
+CREATE TABLE s1.movable (id INT PRIMARY KEY);	
+ALTER TABLE s1.movable SET SCHEMA s2;	ERROR 42P07
+ALTER VIEW s1.pinned SET SCHEMA s2;	
+SELECT v FROM s2.pinned;	s1\nfrom_proc
+ALTER SEQUENCE s1.seq SET SCHEMA s2;	ERROR 42P07
+ALTER SEQUENCE s2.seq SET SCHEMA s1;	ERROR 42P07
+ALTER FUNCTION s1.greet(TEXT) SET SCHEMA s2;	ERROR 42723
+DROP TABLE s1.movable;	
+CREATE SCHEMA s_old;	
+CREATE TABLE s_old.item (id INT PRIMARY KEY, name TEXT);	
+INSERT INTO s_old.item VALUES (1, 'one');	
+CREATE VIEW s_old.item_v AS SELECT id, name FROM s_old.item;	
+ALTER SCHEMA s_old RENAME TO s_new;	
+SELECT id, name FROM s_new.item_v;	1|one
+SELECT id FROM s_old.item;	ERROR 42P01
+ALTER SCHEMA s_new RENAME TO s1;	ERROR 42P06
+DROP SCHEMA s1;	ERROR 2BP01
+DROP SCHEMA s1 RESTRICT;	ERROR 2BP01
+DROP SCHEMA s1 CASCADE;	
+DROP SCHEMA IF EXISTS s1;	
+DROP SCHEMA missing_schema;	ERROR 3F000
+DROP SCHEMA IF EXISTS missing_schema;	
+SELECT schema_name FROM information_schema.schemata WHERE schema_name IN ('s1', 's2', 's_new', 'public', 'My Schema') ORDER BY schema_name;	My Schema\npublic\ns2\ns_new
+CREATE SCHEMA s_idx;	
+CREATE TABLE s_idx.a (id INT PRIMARY KEY, k INT);	
+CREATE INDEX a_k ON s_idx.a (k);	
+INSERT INTO s_idx.a VALUES (1, 10), (2, 20);	
+REINDEX SCHEMA s_idx;	
+SELECT id, k FROM s_idx.a WHERE k = 20;	2|20
+DROP SCHEMA s_idx CASCADE;	
+DROP SCHEMA s_new CASCADE;	
+DROP SCHEMA s2 CASCADE;	
+DROP SCHEMA "My Schema" CASCADE;	
+DROP TABLE public.t;	

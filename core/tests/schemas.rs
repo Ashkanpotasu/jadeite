@@ -169,7 +169,10 @@ fn search_path_transactions_savepoints_and_caching() {
     assert_eq!(one(&s, "SELECT current_schema()"), "s1");
     assert_eq!(one(&s, "SELECT current_schemas(false)"), "{s1,s2}");
     assert_eq!(one(&s, "SELECT v FROM t WHERE id = 1"), "s1");
+    // pojedynczy literał w apostrofach to jedna nazwa schematu (jak w PostgreSQL 19: "s2, s1")
     s.execute("SET search_path = 's2, s1'", &[]).unwrap();
+    assert_eq!(one(&s, "SELECT current_schema()"), "NULL");
+    s.execute("SET search_path = 's2', 's1'", &[]).unwrap();
     assert_eq!(one(&s, "SELECT v FROM t WHERE id = 1"), "s2");
     s.execute("SET search_path = 's1', 'Sp, Case'", &[]).unwrap();
     assert_eq!(one(&s, "SHOW search_path"), "s1, \"Sp, Case\"");

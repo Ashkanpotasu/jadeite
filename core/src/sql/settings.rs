@@ -150,92 +150,24 @@ fn sync_commit(name: &str, value: &str) -> Result<&'static str> {
     })
 }
 
-/// Rozdziela listę identyfikatorów rozdzielonych przecinkami (np. `'app, "$user", "My,Schema"'`), jak w PostgreSQL.
-pub(crate) fn parse_ident_list(s: &str) -> Result<Vec<String>> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    let mut chars = trimmed.chars().peekable();
-    loop {
-        while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
-            chars.next();
-        }
-        let name = if chars.peek() == Some(&'"') {
-            chars.next();
-            let mut ident = String::new();
-            let mut closed = false;
-            while let Some(c) = chars.next() {
-                if c == '"' {
-                    if chars.peek() == Some(&'"') {
-                        chars.next();
-                        ident.push('"');
-                    } else {
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    ident.push(c);
-                }
-            }
-            if !closed || ident.is_empty() {
-                return Err(sql_err("42602", "invalid list syntax in parameter \"search_path\""));
-            }
-            ident
-        } else {
-            let mut ident = String::new();
-            while let Some(&c) = chars.peek() {
-                if c == ',' || c.is_ascii_whitespace() {
-                    break;
-                }
-                if c == '"' {
-                    return Err(sql_err("42602", "invalid list syntax in parameter \"search_path\""));
-                }
-                ident.push(c.to_ascii_lowercase());
-                chars.next();
-            }
-            if ident.is_empty() {
-                return Err(sql_err("42602", "invalid list syntax in parameter \"search_path\""));
-            }
-            ident
-        };
-        if name.contains('\0') {
-            return Err(sql_err("42602", "invalid list syntax in parameter \"search_path\""));
-        }
-        out.push(name);
-        while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
-            chars.next();
-        }
-        match chars.next() {
-            None => break,
-            Some(',') => {}
-            Some(_) => return Err(sql_err("42602", "invalid list syntax in parameter \"search_path\"")),
-        }
-    }
-    Ok(out)
-}
-
+/// Jak w PostgreSQL: pojedynczy pusty ciąg (`SET search_path = ''`) daje pustą listę;
+/// poza tym każdy argument (identyfikator albo literał w apostrofach) jest jedną nazwą schematu.
 fn parse_search_path(values: &[SetArg]) -> Result<Option<Arc<[String]>>> {
     if values.is_empty() {
         return Ok(None);
     }
-    let mut out = Vec::new();
+    if matches!(values, [SetArg::String(s)] if s.is_empty()) {
+        return Ok(Some(Arc::from([])));
+    }
+    let mut out = Vec::with_capacity(values.len());
     for v in values {
-        match v {
-            SetArg::Ident(s) => out.push(s.clone()),
-            SetArg::String(s) => {
-                // jeśli wartość jest jednym ciągiem w apostrofach, PostgreSQL dzieli go po przecinkach
-                if values.len() == 1 {
-                    out.extend(parse_ident_list(s)?);
-                } else {
-                    if s.contains('\0') {
-                        return Err(sql_err("42602", "invalid list syntax in parameter \"search_path\""));
-                    }
-                    out.push(s.clone());
-                }
-            }
+        let s = match v {
+            SetArg::Ident(s) | SetArg::String(s) => s,
+        };
+        if s.contains('\0') {
+            return Err(sql_err("42602", "invalid list syntax in parameter \"search_path\""));
         }
+        out.push(s.clone());
     }
     Ok(Some(Arc::from(out)))
 }
@@ -570,9 +502,11 @@ mod tests {
         );
         assert_eq!(set("hnsw.foo", "1").unwrap_err()[..5], *"42602");
         assert_eq!(set("work_mem", "4MB").unwrap_err()[..5], *"0A000");
-        assert_eq!(set("search_path", "app, public"), Ok("app, public".into()));
+        assert_eq!(set("search_path", "app, public"), Ok("\"app, public\"".into()));
         assert_eq!(set("search_path", ""), Ok("".into()));
-        assert_eq!(set("search_path", "\"$user\", \"My,Schema\""), Ok("\"$user\", \"My,Schema\"".into()));
+        let mut multi = Settings::default();
+        multi.set("search_path", &[SetArg::String("$user".into()), SetArg::String("My,Schema".into())]).unwrap();
+        assert_eq!(multi.show("search_path", SyncMode::Full).unwrap(), "\"$user\", \"My,Schema\"");
         assert_eq!(set("Synchronous_Commit", "OFF"), Ok("off".into()));
         assert_eq!(set("synchronous_commit", "true"), Ok("on".into()));
         assert_eq!(set("synchronous_commit", "local"), Ok("local".into()));
