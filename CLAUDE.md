@@ -19,8 +19,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (21 grudnia 2026): **21k – przygotowanie wydania 0.9.0** (Antigravity): optymalizacja zapisu masowego (`"values"` w `NOT_REUSABLE`), audyt i poprawki 0.9.0, próba przejścia z 0.8.0 (jawna, szyfrowana, WAL, PITR, serwer), aktualizacja `libc 0.2.192` + `THIRD-PARTY-NOTICES` + `cargo audit` i dokumenty gotowe, **niezatwierdzone**. Dalej właściciel: commit, tag `v0.9.0`,
-„Publish” w portalu Central. Po publikacji: podbić wersje do następnej (trzy pom-y i dwa `Cargo.toml`) i dopisać do `CHANGELOG.md` nową sekcję `unreleased`. Wersja w repozytorium to nadal `0.9.0-SNAPSHOT` (Java) i `0.9.0` (crate-y).
+Stan (21 grudnia 2026): `v0.9.0` (`34046f6`) zatwierdzone i otagowane. Wersje w repozytorium to jeszcze `0.9.0-SNAPSHOT` (Java) i `0.9.0` (crate-y) – podbicie na `0.10.0-SNAPSHOT` / `0.10.0` (pięć pom-ów i dwa `Cargo.toml`) oraz nowa sekcja `## [0.10.0] – unreleased` w `CHANGELOG.md` razem z pierwszym krokiem (`22a`). Plan 0.10.0 zapisany niżej.
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -143,6 +142,21 @@ nowe dane stref (`jiff-tzdb`), `cargo audit`.
 4. ✅ **21j** `ALTER TABLE ... ENABLE | DISABLE TRIGGER { name | ALL | USER }`, JDBC `CallableStatement` (`{call ...}`, `{? = call ...}`, `OUT`/`INOUT` po indeksie i po nazwie), `SIMILAR TO ... ESCAPE`, pełne `regexp_instr` (do 7 arg.: `endoption`, `flags`, `subexpr`) i poprawki zgodności regex/regexp/triggers (3 513/3 513 z prawdziwym PostgreSQL 19: `regex.expected`, `regexp.expected`, `triggers.expected` zatwierdzone), oraz optymalizacja `UPDATE` po PK (`BTree::get_with` + `ParamsOnly` + `Prepared` w `Conn::described`: 824 tys. → **1,04 mln/s**, szybciej niż SQLite) i prostego `INSERT` (`ChangeKind::Insert` + `direct_row` + `index_entry_into` + reuse `Params` we wsadzie: 511 → 523 tys./s) (20 grudnia 2026).
 
 5. ✅ **21k** Optymalizacja zapisu masowego (`"values"` usunięte z `NOT_REUSABLE`), audyt zmian 0.9.0 i poprawki z testami regresji, próba przejścia z 0.8.0, aktualizacja zależności (`libc 0.2.192`, `cargo audit` bez uwag) i dokumenty do wydania (21 grudnia 2026).
+
+### Plan 0.10.0 (decyzja właściciela, 21 grudnia 2026): zgodność migracji PostgreSQL, diagnostyka i walidacja
+
+Pierwszy krok podbija wersje w repozytorium na `0.10.0-SNAPSHOT` (pom-y) i `0.10.0` (`Cargo.toml`) oraz otwiera sekcję `## [0.10.0] – unreleased` w `CHANGELOG.md`.
+
+1. **22a** Wiele schematów: `CREATE` / `ALTER` / `DROP SCHEMA [IF EXISTS] [CASCADE | RESTRICT]`, `SET search_path`, kwalifikowane nazwy `schema.obiekt` (tabele, widoki, sekwencje, funkcje, procedury, wyzwalacze, sortowania, typy), `current_schema()`, `information_schema` i JDBC `Connection.setSchema`/`getSchema`.
+2. **22b** Typy użytkownika: `CREATE TYPE ... AS ENUM` (`ALTER TYPE ... ADD VALUE / RENAME VALUE`, kolejność porównań, `enum_range`/`enum_first`/`enum_last`, rzutowania z/na `text`) oraz `CREATE DOMAIN` (`DEFAULT`, `NOT NULL`, `CHECK`, `ALTER/DROP DOMAIN`), z obsługą w Hibernate, Flyway i Liquibase.
+3. **22c** Tabele tymczasowe: `CREATE TEMP TABLE` (`ON COMMIT PRESERVE ROWS | DELETE ROWS | DROP`), widoczne tylko w sesji, zasłaniające `public`, czyszczone przy zamknięciu sesji lub commicie.
+4. **22d** Kolumny generowane: `GENERATED ALWAYS AS (expr) STORED` (też `ALTER TABLE` i indeksy / `CHECK` / klucze obce na kolumnach generowanych).
+5. **22e** `COMMENT ON TABLE / COLUMN / VIEW / MATERIALIZED VIEW / INDEX / SEQUENCE / FUNCTION / PROCEDURE / TRIGGER / SCHEMA / TYPE ...` (i zapis/odczyt w katalogu oraz metadanych JDBC `REMARKS` dla Liquibase/DBeavera).
+6. **22f** Diagnostyka i planer: `EXPLAIN ANALYZE` oraz `EXPLAIN` dla `INSERT`/`UPDATE`/`DELETE`/`MERGE`; optymalizacja `MERGE` po kluczu głównym / indeksie (zamiast pełnego skanu tabeli celu przy małym źródle); proste implikacje dla indeksów częściowych (`x > 10` ⇒ `x > 5`).
+7. **22g** Drobne braki SQL i JDBC z `limitations.md`: `PRIMARY KEY DEFERRABLE`, `ALTER TABLE ... ADD GENERATED`, `date + time`, `jsonb_set_lax`; JDBC `CallableStatement` z nazwanymi parametrami wejściowymi i `registerOutParameter(String, ...)`, przewijalny `ResultSet` (`TYPE_SCROLL_INSENSITIVE`), Liquibase `createProcedure`/`createTrigger`.
+8. **22h** Walidacja z zewnątrz: próby z kolejnymi stosami Java (jOOQ, Spring Data JDBC, Quarkus / Micronaut oraz aplikacja z funkcjami, wyzwalaczami i schematami) i domykanie wyłapanych luk (m.in. w `pg_catalog` / metadanych JDBC).
+9. **22i** Fuzzing i testy deterministyczne: fuzzing parsera SQL/PL/pgSQL i dekodera stron oraz deterministyczne testy współbieżności i awarii.
+10. **22j** Audyt zmian 0.10.0, próba przejścia z 0.9.0, `cargo update`/`jiff-tzdb`/`cargo audit`, benchmarki i dokumenty do wydania.
 
 Poza planem: dialekt MariaDB, Java 8/11, kilku piszących naraz.
 
