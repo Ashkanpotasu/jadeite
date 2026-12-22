@@ -140,6 +140,7 @@ pub enum ChangeKind {
         targets: Vec<usize>,
         rows: Vec<Vec<Bound>>,
         checks: Vec<Bound>,
+        checks_domains: Vec<(usize, bool, Vec<super::domain::BoundDomainLevel>, Vec<super::domain::BoundDomainLevel>)>,
         checks_call: bool,
         /// Brak funkcji użytkownika i podzapytań – można liczyć przez lekkie `ParamsOnly`.
         pure: bool,
@@ -1209,6 +1210,9 @@ impl<'a> Parser<'a> {
             "create" if self.is_kw_at(1, "type") => self.create_type(),
             "alter" if self.is_kw_at(1, "type") => self.alter_type(),
             "drop" if self.is_kw_at(1, "type") => self.drop_type(),
+            "create" if self.is_kw_at(1, "domain") => self.create_domain(),
+            "alter" if self.is_kw_at(1, "domain") => self.alter_domain(),
+            "drop" if self.is_kw_at(1, "domain") => self.drop_domain(),
             "alter" if self.is_kw_at(1, "collation") => self.alter_collation(),
             "alter" if self.is_kw_at(1, "function") || self.is_kw_at(1, "procedure") || self.is_kw_at(1, "routine") => self.alter_routine(),
             "create" if self.is_kw_at(1, "table") => self.create_table().map(Statement::CreateTable),
@@ -1653,6 +1657,131 @@ impl<'a> Parser<'a> {
         let names = self.comma_list(Self::object_name)?;
         let cascade = self.cascade();
         Ok(Statement::DropType { names, if_exists, cascade })
+    }
+
+    fn create_domain(&mut self) -> Result<Statement> {
+        self.i += 2;
+        let name = self.object_name()?;
+        self.eat_kw("as");
+        let ty = self.type_name()?;
+        let mut collation = None;
+        let mut default = None;
+        let mut not_null = false;
+        let mut nullable = false;
+        let mut checks = Vec::new();
+        let conflict = |pos| sql_err_at("42601", "conflicting NULL/NOT NULL declarations", pos);
+        while self.peek() != &Tok::Eof && !self.is_op(";") {
+            let pos = self.pos();
+            if self.eat_kw("collate") {
+                if collation.replace(self.collation_name(true)?).is_some() {
+                    return Err(sql_err_at("42601", "multiple COLLATE clauses specified for domain", pos));
+                }
+                continue;
+            }
+            if self.eat_kw("default") {
+                let start = self.pos();
+                let (e, _) = self.without_subqueries("domain DEFAULT expression", |p| p.expr_bp(bp::RANGE))?;
+                let end = self.toks[self.i - 1].end;
+                if default.replace((e, self.sql[start..end].to_string())).is_some() {
+                    return Err(sql_err_at("42601", "multiple default values specified for domain", pos));
+                }
+                continue;
+            }
+            let cname = self.eat_kw("constraint").then(|| self.name()).transpose()?;
+            if self.eat_kws(&["not", "null"]) {
+                if nullable {
+                    return Err(conflict(pos));
+                }
+                not_null = true;
+            } else if self.eat_kw("null") {
+                if not_null {
+                    return Err(conflict(pos));
+                }
+                nullable = true;
+            } else if self.eat_kw("check") {
+                self.expect_op("(")?;
+                let start = self.pos();
+                let e = self.without_subqueries("domain check constraint", Self::expr)?;
+                let text = self.sql[start..self.toks[self.i - 1].end].to_string();
+                self.expect_op(")")?;
+                if self.is_kw("no") {
+                    return Err(self.unsupported("NO INHERIT"));
+                }
+                checks.push((cname, e, text));
+            } else {
+                return Err(self.unexpected());
+            }
+            if self.is_kw("deferrable") || (self.is_kw("not") && self.is_kw_at(1, "deferrable")) {
+                return Err(self.unsupported("DEFERRABLE"));
+            }
+        }
+        Ok(Statement::CreateDomain { name, ty, collation, default, not_null, checks })
+    }
+
+    fn alter_domain(&mut self) -> Result<Statement> {
+        self.i += 2;
+        let name = self.object_name()?;
+        let action = if self.eat_kws(&["set", "default"]) {
+            let start = self.pos();
+            let e = self.without_subqueries("domain DEFAULT expression", Self::expr)?;
+            let text = self.sql[start..self.toks[self.i - 1].end].to_string();
+            AlterDomainAction::SetDefault(e, text)
+        } else if self.eat_kws(&["drop", "default"]) {
+            AlterDomainAction::DropDefault
+        } else if self.eat_kws(&["set", "not", "null"]) {
+            AlterDomainAction::SetNotNull
+        } else if self.eat_kws(&["drop", "not", "null"]) {
+            AlterDomainAction::DropNotNull
+        } else if self.eat_kws(&["set", "schema"]) {
+            let schema = self.name()?;
+            return Ok(Statement::SetSchema { kind: SchemaObjKind::Domain, name, args: None, if_exists: false, schema });
+        } else if self.eat_kws(&["rename", "constraint"]) {
+            let old = self.name()?;
+            self.expect_kw("to")?;
+            let new = self.name()?;
+            AlterDomainAction::RenameConstraint { old, new }
+        } else if self.eat_kws(&["rename", "to"]) {
+            AlterDomainAction::RenameTo(self.name()?)
+        } else if self.eat_kws(&["validate", "constraint"]) {
+            AlterDomainAction::ValidateConstraint(self.name()?)
+        } else if self.eat_kws(&["drop", "constraint"]) {
+            let if_exists = self.eat_kws(&["if", "exists"]);
+            let cname = self.name()?;
+            let cascade = self.cascade();
+            AlterDomainAction::DropConstraint { name: cname, if_exists, cascade }
+        } else if self.eat_kw("add") {
+            let cname = self.eat_kw("constraint").then(|| self.name()).transpose()?;
+            let kind = if self.eat_kws(&["not", "null"]) {
+                DomainConstraintKind::NotNull
+            } else if self.eat_kw("null") {
+                DomainConstraintKind::Null
+            } else if self.eat_kw("check") {
+                self.expect_op("(")?;
+                let start = self.pos();
+                let e = self.without_subqueries("domain check constraint", Self::expr)?;
+                let text = self.sql[start..self.toks[self.i - 1].end].to_string();
+                self.expect_op(")")?;
+                if self.is_kw("no") {
+                    return Err(self.unsupported("NO INHERIT"));
+                }
+                DomainConstraintKind::Check(e, text)
+            } else {
+                return Err(self.unexpected());
+            };
+            let not_valid = self.eat_kws(&["not", "valid"]);
+            AlterDomainAction::AddConstraint { constraint: DomainConstraint { name: cname, kind }, not_valid }
+        } else {
+            return Err(self.unsupported("this form of ALTER DOMAIN"));
+        };
+        Ok(Statement::AlterDomain { name, action })
+    }
+
+    fn drop_domain(&mut self) -> Result<Statement> {
+        self.i += 2;
+        let if_exists = self.eat_kws(&["if", "exists"]);
+        let names = self.comma_list(Self::object_name)?;
+        let cascade = self.cascade();
+        Ok(Statement::DropDomain { names, if_exists, cascade })
     }
 
     fn alter_collation(&mut self) -> Result<Statement> {

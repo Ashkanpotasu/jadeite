@@ -549,6 +549,25 @@ public final class JadeiteConnection implements Connection {
                 }
             }
         }
+        String domSql = schema != null
+                ? "SELECT domain_schema, domain_name FROM information_schema.domains"
+                        + " WHERE domain_schema = ? AND domain_name = ?"
+                : "SELECT domain_schema, domain_name FROM information_schema.domains"
+                        + " WHERE domain_name = ?";
+        try (PreparedStatement ps = prepareStatement(domSql)) {
+            if (schema != null) {
+                ps.setString(1, schema);
+                ps.setString(2, name);
+            } else {
+                ps.setString(1, name);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    String foundName = schema != null ? schema + "." + rs.getString(2) : rs.getString(2);
+                    return JadeiteArray.createEnum(foundName, elements);
+                }
+            }
+        }
         throw new java.sql.SQLDataException("Unable to find server array type for provided name " + typeName + ".", "42704");
     }
 

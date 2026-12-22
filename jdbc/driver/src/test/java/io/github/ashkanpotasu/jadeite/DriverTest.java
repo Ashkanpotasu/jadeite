@@ -2523,4 +2523,48 @@ class DriverTest {
                     rows(m.getUDTs(null, "public", null, new int[] {Types.OTHER}), "TYPE_SCHEM", "TYPE_NAME", "DATA_TYPE"));
         }
     }
+
+    @Test
+    void domainTypesMetadataAndArrays() throws SQLException {
+        String url = "jdbc:jadeite:" + dir.resolve("domains.jdt");
+        try (Connection c = DriverManager.getConnection(url); Statement s = c.createStatement()) {
+            s.execute("CREATE DOMAIN posint AS INT CHECK (VALUE > 0)");
+            s.execute("CREATE DOMAIN email_d AS VARCHAR(80) NOT NULL CHECK (VALUE LIKE '%@%')");
+            s.execute("CREATE TABLE member (id INT PRIMARY KEY, age posint, email email_d, scores posint[])");
+
+            java.sql.Array scores = c.createArrayOf("posint", new Object[] {10, 20});
+            try (PreparedStatement ps = c.prepareStatement("INSERT INTO member VALUES (?, ?, ?, ?)")) {
+                ps.setInt(1, 1);
+                ps.setInt(2, 30);
+                ps.setString(3, "a@b.pl");
+                ps.setArray(4, scores);
+                ps.executeUpdate();
+
+                ps.setInt(1, 2);
+                ps.setInt(2, -5);
+                ps.setString(3, "b@b.pl");
+                ps.setNull(4, Types.ARRAY);
+                assertEquals("23514", assertThrows(SQLException.class, ps::executeUpdate).getSQLState());
+            }
+
+            try (ResultSet rs = s.executeQuery("SELECT age, email, scores FROM member")) {
+                ResultSetMetaData md = rs.getMetaData();
+                assertEquals(Types.INTEGER, md.getColumnType(1));
+                assertEquals(Types.VARCHAR, md.getColumnType(2));
+                assertTrue(rs.next());
+                assertEquals(30, rs.getInt(1));
+                assertEquals("a@b.pl", rs.getString(2));
+                assertArrayEquals(new Integer[] {10, 20}, (Integer[]) rs.getArray(3).getArray());
+            }
+
+            DatabaseMetaData m = c.getMetaData();
+            assertEquals(List.of("member|age|" + Types.INTEGER + "|posint|" + Types.INTEGER,
+                            "member|email|" + Types.VARCHAR + "|email_d|" + Types.VARCHAR),
+                    rows(m.getColumns(null, "public", "member", null), "TABLE_NAME", "COLUMN_NAME", "DATA_TYPE", "TYPE_NAME", "SOURCE_DATA_TYPE")
+                            .stream().filter(r -> r.startsWith("member|age|") || r.startsWith("member|email|")).toList());
+            assertEquals(List.of("public|email_d|" + Types.DISTINCT + "|" + Types.VARCHAR,
+                            "public|posint|" + Types.DISTINCT + "|" + Types.INTEGER),
+                    rows(m.getUDTs(null, "public", null, new int[] {Types.DISTINCT}), "TYPE_SCHEM", "TYPE_NAME", "DATA_TYPE", "BASE_TYPE"));
+        }
+    }
 }

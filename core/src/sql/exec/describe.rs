@@ -9,6 +9,7 @@
 use std::cell::{Cell, RefCell};
 
 use super::*;
+use crate::sql::domain::{self, DomainMap};
 use crate::sql::expr::Typed;
 
 thread_local! {
@@ -48,10 +49,12 @@ pub struct Description {
     pub columns: Option<Vec<ColumnInfo>>,
     /// Mapa typów `ENUM` z chwili opisu instrukcji.
     pub(crate) enums: Option<Arc<EnumMap>>,
+    /// Mapa domen z chwili opisu instrukcji.
+    pub(crate) domains: Option<Arc<DomainMap>>,
 }
 
 impl Description {
-    /// Nazwa typu z uwzględnieniem nazw `ENUM` (np. `mood`, `mood[]`).
+    /// Nazwa typu z uwzględnieniem nazw `ENUM` i `DOMAIN` (np. `mood`, `mood[]`).
     pub fn type_name(&self, ty: DataType) -> String {
         enum_type::type_name_in(self.enums.as_deref(), ty)
     }
@@ -59,13 +62,14 @@ impl Description {
     /// Nazwa bazowa typu `ENUM` do protokołu JDBC (np. `mood` dla `mood` i `mood[]`).
     #[doc(hidden)]
     pub fn wire_type_name(&self, ty: DataType) -> Option<String> {
-        enum_type::wire_type_name_in(self.enums.as_deref(), ty)
+        let storage = domain::storage_type_in(self.domains.as_deref(), ty);
+        enum_type::wire_type_name_in(self.enums.as_deref(), storage)
     }
 
-    /// Mapa typów `ENUM` tego opisu (używana przez FFI).
+    /// Mapa typów użytkownika tego opisu (używana przez FFI).
     #[doc(hidden)]
     pub fn enums(&self) -> enum_type::RowsEnums {
-        enum_type::RowsEnums(self.enums.clone())
+        enum_type::RowsEnums::new(self.enums.clone(), self.domains.clone())
     }
 }
 
@@ -136,24 +140,37 @@ impl Open {
     /// Wartość dla miejsca, które oczekuje typu `t`.
     pub(in crate::sql) fn settle(self, t: DataType, search_path: &[String]) -> Result<Value> {
         match (self, t) {
-            (Open::Moment { instant, .. }, DataType::Timestamptz(_)) => Ok(Value::Timestamptz(instant)),
+            (Open::Moment { instant, .. }, ty) if matches!(ty.storage_type(), DataType::Timestamptz(_)) => Ok(Value::Timestamptz(instant)),
             (Open::Moment { local, .. }, _) => Ok(local),
-            (Open::Text(s), t) => crate::sql::types::parse_text(&s, t.general()),
+            (Open::Text(s), t) => crate::sql::types::parse_text(&s, t.storage_type().general()),
             (Open::Array { type_name, dims, items }, target) => {
                 let elem = match target.element() {
                     Some(DataType::Enum(id)) => DataType::Enum(id),
+                    Some(DataType::Domain(id)) => DataType::Domain(id).storage_type(),
                     _ => {
-                        let map = enum_type::current();
-                        let found = map.as_deref().and_then(|m| {
+                        let emap = enum_type::current();
+                        let found_enum = emap.as_deref().and_then(|m| {
                             if let Some((schema, name)) = type_name.split_once('.') {
                                 m.values().find(|d| d.schema == schema && d.name == name)
                             } else {
                                 search_path.iter().find_map(|s| m.values().find(|d| d.schema == *s && d.name == type_name))
                             }
                         });
-                        match found {
-                            Some(def) => DataType::Enum(def.id),
-                            None => return Err(sql_err("42704", format!("type \"{type_name}\" does not exist"))),
+                        if let Some(def) = found_enum {
+                            DataType::Enum(def.id)
+                        } else {
+                            let dmap = domain::current();
+                            let found_domain = dmap.as_deref().and_then(|m| {
+                                if let Some((schema, name)) = type_name.split_once('.') {
+                                    m.values().find(|d| d.schema == schema && d.name == name)
+                                } else {
+                                    search_path.iter().find_map(|s| m.values().find(|d| d.schema == *s && d.name == type_name))
+                                }
+                            });
+                            match found_domain {
+                                Some(def) => DataType::Domain(def.id).storage_type(),
+                                None => return Err(sql_err("42704", format!("type \"{type_name}\" does not exist"))),
+                            }
                         }
                     }
                 };
@@ -195,7 +212,7 @@ pub(in crate::sql) fn describe<P: PageRead>(p: &mut P, env: Env, stmt: &Statemen
     let params = TYPES.take().unwrap_or_default().into_iter().map(|t| t.unwrap_or(DataType::Text)).collect();
     // `CALL` daje wiersz tylko wtedy, gdy procedura ma parametry `OUT`
     let returns_rows = returns_rows || matches!(stmt, Statement::Call { .. }) && !columns.is_empty();
-    Ok(Description { params, columns: returns_rows.then_some(columns), enums: enum_type::current() })
+    Ok(Description { params, columns: returns_rows.then_some(columns), enums: enum_type::current(), domains: domain::current() })
 }
 
 /// Wiąże instrukcję; zwraca kolumny wyniku (RETURNING czyta też dalsza część `WITH`).

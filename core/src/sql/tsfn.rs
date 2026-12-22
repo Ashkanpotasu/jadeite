@@ -60,7 +60,7 @@ const TSQUERY: Ty = Ty::Is(DataType::TsQuery);
 /// Czy `name(args)` to funkcja z tego modułu (`length` – tylko dla `tsvector`).
 pub fn handles(name: &str, args: &[Typed]) -> bool {
     match name {
-        "length" => args.len() == 1 && args[0].1 == TSVECTOR,
+        "length" => args.len() == 1 && matches!(args[0].1, Ty::Is(t) if t.storage_type() == DataType::TsVector),
         _ => matches!(
             name,
             "to_tsvector"

@@ -70,6 +70,7 @@ impl Ops {
 
     /// Czy klasa operatorów przyjmuje ten typ kolumny lub wyrażenia.
     pub fn accepts(self, ty: DataType) -> bool {
+        let ty = ty.storage_type();
         match self {
             Ops::TsVector => ty == DataType::TsVector,
             Ops::Jsonb | Ops::JsonbPath => ty == DataType::Jsonb,
@@ -84,6 +85,7 @@ impl Ops {
 
     /// Klasa domyślna dla typu (`None` = typ nie ma klasy dla GIN).
     pub fn default_for(t: DataType) -> Option<Ops> {
+        let t = t.storage_type();
         match t {
             DataType::TsVector => Some(Ops::TsVector),
             DataType::Jsonb => Some(Ops::Jsonb),

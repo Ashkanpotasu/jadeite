@@ -15,7 +15,8 @@ use super::ast::{Expr, Name, ObjectName, Select, SelectItem, Statement, Subscrip
 use super::catalog;
 use super::collation::Derivation;
 use super::exec::{self, ColumnInfo, Env};
-use super::expr::{self, Binder, Bound, Lookup, Session, Ty, Typed, coerce};
+use super::expr::{self, Binder, Bound, Lookup, Session, Ty, Typed, coerce, eval};
+use super::zone;
 use super::foreign;
 use super::format::piece;
 use super::parser::{self, Parsed, PlanKey};
@@ -462,8 +463,11 @@ impl Code {
                     Kind::Type(ty) => match ty {
                         TypeName::Builtin(t) => SlotType::Is(*t),
                         TypeName::Custom { name, array } => match session.resolve_type(name) {
-                            Ok(Some(def)) => {
-                                let d = DataType::Enum(def.id);
+                            Ok(Some(ut)) => {
+                                if *array && let catalog::UserType::Domain(d) = &ut && d.root_type.is_array() {
+                                    return Err(sql_err_at("0A000", "arrays of domains over array types are not supported", name.pos()));
+                                }
+                                let d = ut.data_type();
                                 SlotType::Is(if *array { d.array_of() } else { d })
                             }
                             Ok(None) | Err(_) if *array => match columns_of(session, name) {
@@ -908,12 +912,17 @@ fn layout(host: &Host, source: &mut dyn PageRead, code: &Code, version: u64, sea
 
 /// Wartość w typie zmiennej: rzutowanie jak przy INSERT, a gdy go nie ma, przez tekst (`'5'::text` do `integer`), jak w PostgreSQL.
 fn convert(v: Value, to: DataType) -> Result<Value> {
-    match v.data_type() {
-        None => Ok(v),
-        Some(from) if from == to => Ok(v),
-        Some(from) if can_cast(from, to, false) => cast(v, to, false),
-        Some(_) => cast(Value::Text(piece(&v)), to, true),
+    let storage = to.storage_type();
+    let v = match v.data_type() {
+        None => v,
+        Some(from) if from == storage => v,
+        Some(from) if can_cast(from, storage, false) => cast(v, storage, false)?,
+        Some(_) => cast(Value::Text(piece(&v)), storage, true)?,
+    };
+    if to.has_domain() {
+        super::domain::check_value_for_type(None, &v, to, None)?;
     }
+    Ok(v)
 }
 
 impl<'a> Run<'a> {
@@ -1374,7 +1383,31 @@ impl Run<'_> {
                 }
                 self.assign(&Place { var, field: None }, s)
             }
-            None => Ok(()),
+            None => {
+                if let SlotType::Is(ty) = self.layout.0[var]
+                    && ty.has_domain()
+                {
+                    if let DataType::Domain(id) = ty
+                        && let Some(dm) = super::domain::current()
+                        && let Some(def_sql) = super::domain::effective_default(&dm, id)
+                    {
+                        let expr = super::parser::parse_expr(&def_sql)?;
+                        let _literals = zone::literals(zone::Literals::Utc);
+                        let bound = {
+                            let mut source = self.cx.source.borrow_mut();
+                            let session = Session::new(&mut *source, &self.host.shared.objects, self.private, false)
+                                .with_search_path(self.cx.settings.search_path());
+                            Binder::plain(&[], &self.now, Some(&session)).assign(&expr, "", ty)?
+                        };
+                        let v = eval(&bound, &[], Some(&self.cx))?.into_owned();
+                        let v = convert(v, ty)?;
+                        self.slots[var] = Slot::Value(v);
+                        return Ok(());
+                    }
+                    super::domain::check_value_for_type(None, &Value::Null, ty, None)?;
+                }
+                Ok(())
+            }
         }
     }
 

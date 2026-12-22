@@ -65,6 +65,7 @@ const REAL_SIGN: u32 = 1 << 31;
 /// Czy z klucza da się odtworzyć dokładną wartość kolumny tego typu (`-0` i NaN są w kluczu ujednolicone,
 /// `char(n)` traci spacje na końcu).
 pub fn key_is_lossless(t: DataType) -> bool {
+    let t = t.storage_type();
     !matches!(t, DataType::Double | DataType::Real | DataType::Char(_) | DataType::Numeric(_) | DataType::Jsonb | DataType::Interval(..) | DataType::Enum(_))
         // wektory (`-0` = `0`) i bity: klucz tylko pomijamy przy odczycie, wartość jest w wierszu
         && !t.is_vector()
@@ -184,7 +185,7 @@ pub fn push_nullable_collated(out: &mut Vec<u8>, v: &Value, coll: &Collation) {
 /// Czy wartości tego typu są zapisywane jak liczby całkowite ([`integer`])?
 fn is_integer(t: DataType) -> bool {
     use DataType::*;
-    matches!(t, SmallInt | Integer | BigInt | Date | Time(_) | Timestamp(_) | Timestamptz(_))
+    matches!(t.storage_type(), SmallInt | Integer | BigInt | Date | Time(_) | Timestamp(_) | Timestamptz(_))
 }
 
 /// Największa liczba zapisana w samym pierwszym bajcie.
@@ -784,6 +785,7 @@ impl<'a> Reader<'a> {
     }
 
     fn key_value(&mut self, t: DataType) -> Result<Value> {
+        let t = t.storage_type();
         match t {
             DataType::Boolean => self.bool().map(Value::Boolean),
             DataType::Uuid => self.array().map(Value::Uuid),
@@ -924,6 +926,7 @@ impl<'a> Reader<'a> {
     }
 
     fn skip_key_collated(&mut self, t: DataType, coll: &Collation) -> Result<()> {
+        let t = t.storage_type();
         match t {
             DataType::Text | DataType::Varchar(_) | DataType::Char(_) => coll.skip_str_key(self),
             DataType::Array(a) if !coll.is_default() => {
@@ -961,6 +964,7 @@ impl<'a> Reader<'a> {
 
     /// Przeskakuje wartość typu `t` w postaci wiersza. Typy z długością na początku nie są przy tym kopiowane.
     fn skip(&mut self, t: DataType) -> Result<()> {
+        let t = t.storage_type();
         if t.is_string() || matches!(t, DataType::Bytea | DataType::Json | DataType::Jsonb | DataType::Array(_)) {
             let n = self.len()?;
             return self.bytes(n).map(drop);
@@ -978,6 +982,7 @@ impl<'a> Reader<'a> {
 
     /// Jak [`Reader::value`], ale z podaną definicją enuma dla kolumny (unika szukania w TLS na każdym wierszu).
     pub(crate) fn value_with(&mut self, t: DataType, enum_def: Option<&std::sync::Arc<super::enum_type::EnumDef>>) -> Result<Value> {
+        let t = t.storage_type();
         match t {
             DataType::Json => self.string().map(|s| Value::Json(Json::from_stored(s))),
             DataType::Jsonpath => self.string().map(Value::Jsonpath),

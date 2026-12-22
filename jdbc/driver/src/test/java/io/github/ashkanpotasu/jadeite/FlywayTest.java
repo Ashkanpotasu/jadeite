@@ -208,4 +208,25 @@ class FlywayTest {
         }
         assertEquals(1, fw.migrate().migrationsExecuted);
     }
+
+    @Test
+    void domainsMigrateAndClean() throws Exception {
+        Path migrations = Files.createDirectories(dir.resolve("migrations-domains"));
+        Files.writeString(migrations.resolve("V1__domains.sql"), """
+                CREATE TYPE job_state AS ENUM ('pending', 'running', 'done');
+                CREATE DOMAIN active_state AS job_state CHECK (VALUE <> 'pending');
+                CREATE DOMAIN pos_count AS INT DEFAULT 1 CHECK (VALUE > 0);
+                CREATE TABLE job (id INT PRIMARY KEY, st active_state NOT NULL, n pos_count);
+                INSERT INTO job (id, st) VALUES (1, 'running');
+                """);
+        String url = "jdbc:jadeite:" + dir.resolve("flyway-domains.jdt");
+        Flyway fw = flyway(url, migrations);
+        assertEquals(1, fw.migrate().migrationsExecuted);
+        assertEquals(1, count(url, "SELECT count(*) FROM job WHERE st = 'running' AND n = 1"));
+        fw.clean();
+        try (Connection c = DriverManager.getConnection(url); ResultSet rs = c.getMetaData().getUDTs(null, "public", null, null)) {
+            assertEquals(false, rs.next());
+        }
+        assertEquals(1, fw.migrate().migrationsExecuted);
+    }
 }

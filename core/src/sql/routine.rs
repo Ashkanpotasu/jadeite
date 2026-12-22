@@ -511,6 +511,7 @@ pub fn is_builtin(name: &str) -> bool {
 
 /// Rzutowanie, które PostgreSQL robi sam przy wywołaniu funkcji (`castcontext = 'i'`): węższe niż przy przypisaniu.
 fn implicit(from: DataType, to: DataType) -> bool {
+    let (from, to) = (from.storage_type(), to.storage_type());
     let rank = |t: DataType| match t {
         DataType::SmallInt => Some(0),
         DataType::Integer => Some(1),
@@ -726,7 +727,11 @@ impl Chosen {
     /// Argumenty w kolejności parametrów wejściowych, zamienione na typy z definicji i uzupełnione wartościami domyślnymi.
     pub fn bind(self, b: &Binder, args: Vec<Typed>) -> Result<(Arc<Function>, Vec<Bound>)> {
         let convert = |a: Typed, to: DataType| -> Result<Bound> {
-            let (e, ty, _) = coerce(a, to)?;
+            let storage = to.storage_type();
+            let (e, ty, _) = coerce(a, storage)?;
+            if to.has_domain() {
+                return b.wrap_domain(e, to, false);
+            }
             Ok(if ty == Ty::Is(to) { e } else { Bound::Cast { expr: Box::new(e), to, explicit: false } })
         };
         let mut given: Vec<Vec<Bound>> = self.func.params.iter().map(|_| Vec::new()).collect();
@@ -1197,7 +1202,12 @@ impl<'a> Host<'a> {
             return Ok(Value::Null);
         }
         let value = first.and_then(|row| row.into_iter().next()).unwrap_or(Value::Null);
-        cast(value, f.returns, false).map_err(|e| e.add_context(format!("SQL function \"{}\"", f.name())))
+        let value = cast(value, f.returns, false).map_err(|e| e.add_context(format!("SQL function \"{}\"", f.name())))?;
+        if f.returns.has_domain() {
+            super::domain::check_value_for_type(None, &value, f.returns, None)
+                .map_err(|e| e.add_context(format!("SQL function \"{}\"", f.name())))?;
+        }
+        Ok(value)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1399,7 +1409,16 @@ fn collect(f: &Function, query: &mut Query, cx: &Cx) -> Result<Vec<Vec<Value>>> 
 }
 
 fn convert_row(f: &Function, row: Vec<Value>) -> Result<Vec<Value>> {
-    row.into_iter().zip(f.outs.iter()).map(|(v, c)| cast(v, c.1, false)).collect()
+    row.into_iter()
+        .zip(f.outs.iter())
+        .map(|(v, c)| {
+            let v = cast(v, c.1, false)?;
+            if c.1.has_domain() {
+                super::domain::check_value_for_type(None, &v, c.1, None)?;
+            }
+            Ok(v)
+        })
+        .collect()
 }
 
 /// Czy kolumny ostatniego zapytania pasują do wyniku funkcji?
@@ -1429,12 +1448,15 @@ fn resolve_type_name_in(w: &mut WriteView, env: Env, ty: &TypeName) -> Result<Da
     match ty {
         TypeName::Builtin(d) => Ok(*d),
         TypeName::Custom { name, array } => {
-            let def = env
+            let ut = env
                 .shared
                 .objects
-                .resolve_enum(&mut *w, env.private, env.search_path(), name)?
+                .resolve_type(&mut *w, env.private, env.search_path(), name)?
                 .ok_or_else(|| sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()))?;
-            let d = DataType::Enum(def.id);
+            if *array && let catalog::UserType::Domain(d) = &ut && d.root_type.is_array() {
+                return Err(sql_err_at("0A000", "arrays of domains over array types are not supported", name.pos()));
+            }
+            let d = ut.data_type();
             Ok(if *array { d.array_of() } else { d })
         }
     }
@@ -1463,8 +1485,11 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
         Some(AstReturnType::Record) => Some(ReturnType::Record),
         Some(AstReturnType::Value(TypeName::Builtin(d))) => Some(ReturnType::Value(*d)),
         Some(AstReturnType::Value(TypeName::Custom { name: tname, array })) => {
-            if let Some(def) = env.shared.objects.resolve_enum(&mut *w, env.private, env.search_path(), tname)? {
-                let d = DataType::Enum(def.id);
+            if let Some(ut) = env.shared.objects.resolve_type(&mut *w, env.private, env.search_path(), tname)? {
+                if *array && let catalog::UserType::Domain(d) = &ut && d.root_type.is_array() {
+                    return Err(sql_err_at("0A000", "arrays of domains over array types are not supported", tname.pos()));
+                }
+                let d = ut.data_type();
                 Some(ReturnType::Value(if *array { d.array_of() } else { d }))
             } else {
                 let is_rel = env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), tname)?.is_some()
@@ -1783,6 +1808,8 @@ enum Dependent {
     Index { schema: String, table: String, name: String },
     Trigger { schema: String, table: String, name: String },
     ViewTrigger { schema: String, view: String, name: String },
+    DomainDefault { schema: String, domain: String },
+    DomainCheck { schema: String, domain: String, name: String },
 }
 
 impl std::fmt::Display for Dependent {
@@ -1792,6 +1819,8 @@ impl std::fmt::Display for Dependent {
             Dependent::View { schema, name, materialized: true } => write!(f, "materialized view {}", catalog::display_object(schema, name)),
             Dependent::Default { schema, table, column } => write!(f, "default value for column {column} of table {}", catalog::display_object(schema, table)),
             Dependent::Check { schema, table, name } => write!(f, "constraint {name} on table {}", catalog::display_object(schema, table)),
+            Dependent::DomainDefault { schema, domain } => write!(f, "default value for domain {}", catalog::display_object(schema, domain)),
+            Dependent::DomainCheck { schema, domain, name } => write!(f, "constraint {name} on domain {}", catalog::display_object(schema, domain)),
             Dependent::Index { name, .. } => write!(f, "index {name}"),
             Dependent::Trigger { schema, table, name } => write!(f, "trigger {name} on table {}", catalog::display_object(schema, table)),
             Dependent::ViewTrigger { schema, view, name } => write!(f, "trigger {name} on view {}", catalog::display_object(schema, view)),
@@ -1802,7 +1831,7 @@ impl std::fmt::Display for Dependent {
 impl Dependent {
     fn table(&self) -> Option<(&str, &str)> {
         match self {
-            Dependent::View { .. } | Dependent::ViewTrigger { .. } => None,
+            Dependent::View { .. } | Dependent::ViewTrigger { .. } | Dependent::DomainDefault { .. } | Dependent::DomainCheck { .. } => None,
             Dependent::Default { schema, table, .. }
             | Dependent::Check { schema, table, .. }
             | Dependent::Index { schema, table, .. }
@@ -1813,7 +1842,10 @@ impl Dependent {
 
 /// Czy wyrażenie woła tę funkcję (także przez wartość domyślną parametru innej)?
 fn calls_function(e: &Bound, signature: &str) -> bool {
-    e.any(&|e| matches!(e, Bound::User(c) if c.func.qualified_signature() == signature))
+    e.any(&|e| {
+        matches!(e, Bound::User(c) if c.func.qualified_signature() == signature)
+            || matches!(e, Bound::DomainCheck(d) if d.elem_levels.iter().chain(&d.levels).any(|l| l.checks.iter().any(|(_, b)| calls_function(b, signature))))
+    })
 }
 
 /// Widoki i części tabel, które wołają funkcję.
@@ -1877,6 +1909,28 @@ fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Vec<Dependent
         let uses = |ix: &&catalog::Index| ix.exprs().any(|e| calls_function(&e.bound, &signature));
         out.extend(t.indexes.iter().filter(uses).map(|ix| Dependent::Index { schema: schema.clone(), table: table.clone(), name: ix.name.clone() }));
     }
+    let (_, all_domains) = catalog::load_all_types(&mut *w)?;
+    let dm: super::domain::DomainMap = all_domains.iter().cloned().map(|d| (d.id, Arc::new(d))).collect();
+    for d in &all_domains {
+        let path = [d.schema.clone(), "public".into()];
+        let session = Session::new(&mut *w, &env.shared.objects, true, true).with_search_path(&path);
+        let _literals = super::zone::literals(super::zone::Literals::Utc);
+        let plain = Binder::plain(&[], env.now, Some(&session));
+        if let Some(def_sql) = &d.default
+            && let Ok(e) = super::parser::parse_expr(def_sql)
+            && calls_function(&plain.assign(&e, &d.name, d.root_type)?, &signature)
+        {
+            out.push(Dependent::DomainDefault { schema: d.schema.clone(), domain: d.name.clone() });
+        }
+        let eff_coll = super::domain::effective_collation(&dm, d.id).2;
+        for chk in &d.checks {
+            if let Ok(b) = super::domain::bind_check_expr(Some(&session), d, eff_coll.clone(), &chk.expr, super::zone::Literals::Utc)
+                && calls_function(&b, &signature)
+            {
+                out.push(Dependent::DomainCheck { schema: d.schema.clone(), domain: d.name.clone(), name: chk.name.clone() });
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -1904,6 +1958,26 @@ pub(crate) fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade
             v.triggers.retain(|tr| tr.name != *name);
             catalog::save_view(w, &v)?;
         }
+        if let Dependent::DomainDefault { schema, domain: dname } = d
+            && let Some(catalog::UserType::Domain(dom)) = catalog::load_type(&mut *w, schema, dname)?
+        {
+            let mut dom = (*dom).clone();
+            dom.default = None;
+            catalog::save_domain(w, &dom)?;
+        }
+        if let Dependent::DomainCheck { schema, domain: dname, name } = d
+            && let Some(catalog::UserType::Domain(dom)) = catalog::load_type(&mut *w, schema, dname)?
+        {
+            let mut dom = (*dom).clone();
+            dom.checks.retain(|c| c.name != *name);
+            catalog::save_domain(w, &dom)?;
+        }
+    }
+    if list.iter().any(|d| matches!(d, Dependent::DomainDefault { .. } | Dependent::DomainCheck { .. })) {
+        let emap = env.shared.objects.enum_map(&mut *w, true)?;
+        let dmap = env.shared.objects.domain_map(&mut *w, true)?;
+        super::enum_type::replace(emap);
+        super::domain::replace(dmap);
     }
     if list.iter().all(|d| d.table().is_none()) {
         return Ok(());
@@ -1916,7 +1990,7 @@ pub(crate) fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade
         env.check_unused(w, &t.schema, &t.name, "ALTER TABLE")?;
         for d in parts {
             match d {
-                Dependent::View { .. } | Dependent::ViewTrigger { .. } => {}
+                Dependent::View { .. } | Dependent::ViewTrigger { .. } | Dependent::DomainDefault { .. } | Dependent::DomainCheck { .. } => {}
                 Dependent::Default { column, .. } => t.columns.iter_mut().filter(|c| c.name == *column).for_each(|c| c.default = None),
                 Dependent::Check { name, .. } => t.checks.retain(|c| c.name != *name),
                 Dependent::Trigger { name, .. } => t.triggers.retain(|tr| tr.name != *name),
@@ -1959,24 +2033,29 @@ fn rebuild_indexes(w: &mut WriteView, env: Env, schema: &str, name: &str) -> Res
 
 /// Czy wyrażenie woła funkcję użytkownika?
 pub fn is_used(e: &Bound) -> bool {
-    e.any(&|e| matches!(e, Bound::User(_)))
+    e.any(&|e| matches!(e, Bound::User(_)) || matches!(e, Bound::DomainCheck(d) if d.calls))
 }
 
-/// Sprawdza opisy funkcji w katalogu (dla `check_integrity`); treść musi się dać sparsować, a typy `ENUM` muszą istnieć.
+/// Sprawdza opisy funkcji w katalogu (dla `check_integrity`); typy `ENUM` i `DOMAIN` muszą istnieć.
 pub fn check(p: &mut dyn PageRead) -> Result<()> {
-    let enums = catalog::load_all_enums(p)?;
+    let (enums, domains) = catalog::load_all_types(p)?;
     let check_ty = |t: DataType, who: &str| -> Result<()> {
-        let id = match t {
-            DataType::Enum(id) => Some(id),
+        match t {
+            DataType::Enum(id) if !enums.iter().any(|e| e.id == id) => {
+                return Err(sql_err("XX000", format!("function {who} references missing enum type id {id}")));
+            }
+            DataType::Domain(id) if !domains.iter().any(|d| d.id == id) => {
+                return Err(sql_err("XX000", format!("function {who} references missing domain id {id}")));
+            }
             _ => match t.element() {
-                Some(DataType::Enum(id)) => Some(id),
-                _ => None,
+                Some(DataType::Enum(id)) if !enums.iter().any(|e| e.id == id) => {
+                    return Err(sql_err("XX000", format!("function {who} references missing enum type id {id}")));
+                }
+                Some(DataType::Domain(id)) if !domains.iter().any(|d| d.id == id) => {
+                    return Err(sql_err("XX000", format!("function {who} references missing domain id {id}")));
+                }
+                _ => {}
             },
-        };
-        if let Some(id) = id
-            && !enums.iter().any(|e| e.id == id)
-        {
-            return Err(sql_err("XX000", format!("function {who} references missing enum type id {id}")));
         }
         Ok(())
     };

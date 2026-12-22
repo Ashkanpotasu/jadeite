@@ -155,6 +155,7 @@ impl Ops {
 
     /// Czy klasa przyjmuje typ (`bit varying` jak w PostgreSQL – binarnie zgodny z `bit`).
     pub fn accepts(self, ty: DataType) -> bool {
+        let ty = ty.storage_type();
         matches!(
             (self.family(), ty),
             (Family::Vector, DataType::Vector(_))
@@ -268,6 +269,7 @@ const MAX_NNZ: usize = 1000;
 
 /// Czy kolumnę (albo wyrażenie) typu `ty` da się zindeksować – błędy jak w pgvector.
 pub fn check_type(ops: Ops, ty: DataType) -> Result<()> {
+    let ty = ty.storage_type();
     if matches!(ty, DataType::VarBit(_)) {
         return Err(sql_err("XX000", "type not supported for hnsw index"));
     }

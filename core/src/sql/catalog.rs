@@ -49,6 +49,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use super::routine::{self, Function, Header, Param};
 use super::ast::{ArgMode, Language, ObjectName, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
+use super::domain::{self, DomainCheck, DomainDef, DomainMap, MAX_DOMAIN_DEPTH};
 use super::enum_type::{EnumDef, EnumLabel, EnumMap};
 use super::exec::ColumnInfo;
 use super::codec::{Reader, key_is_lossless, put_varint};
@@ -79,7 +80,56 @@ const SCHEMA_MARKER: &[u8] = &[9];
 const TYPE_TAG: u8 = 10;
 const TYPE_ID_TAG: u8 = 11;
 const ENUM_VERSION: u8 = 1;
+const DOMAIN_VERSION: u8 = 1;
 const TYPE_KIND_ENUM: u8 = 1;
+const TYPE_KIND_DOMAIN: u8 = 2;
+/// Flagi domeny w katalogu (`TYPE_TAG`).
+const DOMAIN_NOT_NULL: u8 = 1;
+const DOMAIN_DEFAULT: u8 = 2;
+const DOMAIN_COLLATION: u8 = 4;
+/// Flagi sprawdzenia `CHECK` domeny.
+const DOMAIN_CHECK_NOT_VALID: u8 = 1;
+
+/// Dowolny typ użytkownika w katalogu (`TYPE_TAG`).
+#[derive(Debug, Clone)]
+pub enum UserType {
+    Enum(Arc<EnumDef>),
+    Domain(Arc<DomainDef>),
+}
+
+impl UserType {
+    pub fn id(&self) -> u32 {
+        match self {
+            UserType::Enum(d) => d.id,
+            UserType::Domain(d) => d.id,
+        }
+    }
+
+    pub fn schema(&self) -> &str {
+        match self {
+            UserType::Enum(d) => &d.schema,
+            UserType::Domain(d) => &d.schema,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            UserType::Enum(d) => &d.name,
+            UserType::Domain(d) => &d.name,
+        }
+    }
+
+    pub fn data_type(&self) -> DataType {
+        match self {
+            UserType::Enum(d) => DataType::Enum(d.id),
+            UserType::Domain(d) => DataType::Domain(d.id),
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        display_object(self.schema(), self.name())
+    }
+}
 pub const DEFAULT_SCHEMA: &str = "public";
 const FUNCTION_VERSION: u8 = 2;
 /// Język treści funkcji.
@@ -488,18 +538,18 @@ impl Lookup for CatalogCollations<'_> {
         resolve_collation_in(&mut **p, &self.search, name.schema_str(), &name.name.text)?
             .ok_or_else(|| super::collation::unknown(&name.name))
     }
-    fn resolve_type(&self, name: &ObjectName) -> Result<Option<Arc<EnumDef>>> {
+    fn resolve_type(&self, name: &ObjectName) -> Result<Option<UserType>> {
         let mut p = self.pager.borrow_mut();
         match name.schema_str() {
             Some("pg_catalog") | Some("information_schema") => Ok(None),
-            Some(s) => load_enum(&mut **p, s, &name.name.text).map(|o| o.map(Arc::new)),
+            Some(s) => load_type(&mut **p, s, &name.name.text),
             None => {
                 for s in &self.search {
                     if s == "$user" || s == "pg_catalog" || s == "information_schema" {
                         continue;
                     }
-                    if let Some(d) = load_enum(&mut **p, s, &name.name.text)? {
-                        return Ok(Some(Arc::new(d)));
+                    if let Some(d) = load_type(&mut **p, s, &name.name.text)? {
+                        return Ok(Some(d));
                     }
                 }
                 Ok(None)
@@ -509,6 +559,15 @@ impl Lookup for CatalogCollations<'_> {
     fn enum_by_id(&self, id: u32) -> Result<Option<Arc<EnumDef>>> {
         let mut p = self.pager.borrow_mut();
         load_enum_by_id(&mut **p, id).map(|o| o.map(Arc::new))
+    }
+    fn domain_map(&self) -> Result<Option<Arc<DomainMap>>> {
+        let mut p = self.pager.borrow_mut();
+        let (_, domains) = load_all_types(&mut **p)?;
+        if domains.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(Arc::new(domains.into_iter().map(|d| (d.id, Arc::new(d))).collect())))
+        }
     }
     fn current_schema(&self) -> Result<Option<String>> {
         Ok(self.search.first().cloned())
@@ -938,6 +997,7 @@ fn put_type(out: &mut Vec<u8>, ty: DataType) {
         DataType::Bit(n) => (25, n.unwrap_or(0)),
         DataType::VarBit(n) => (26, n.unwrap_or(0)),
         DataType::Enum(id) => (29, id),
+        DataType::Domain(id) => (30, id),
         // tablica (format 19): kod 27, długość 0, potem typ elementów (nigdy tablica)
         DataType::Array(a) => {
             out.extend([27, 0]);
@@ -1295,6 +1355,8 @@ fn read_type(r: &mut Reader) -> Option<DataType> {
         26 => DataType::VarBit((len > 0).then_some(len)),
         29 if len == 0 => return None,
         29 => DataType::Enum(len),
+        30 if len == 0 => return None,
+        30 => DataType::Domain(len),
         // uszkodzony łańcuch `27 0 27 0 ...` nie może zejść w głęboką rekurencję
         27 if len == 0 && r.0.first() != Some(&27) => match read_type(r)? {
             DataType::Array(_) => return None,
@@ -1548,9 +1610,14 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
                 None => collation::builtin(cname).map_err(|_| corrupt())?.ok_or_else(corrupt)?.collation,
             };
         }
-        let enum_id = match c.ty {
+        let storage_ty = match lookup {
+            Some(l) if c.ty.has_domain() => domain::storage_type_in(l.domain_map()?.as_deref(), c.ty),
+            None => c.ty.storage_type(),
+            _ => c.ty,
+        };
+        let enum_id = match storage_ty {
             DataType::Enum(id) => Some(id),
-            _ => match c.ty.element() {
+            _ => match storage_ty.element() {
                 Some(DataType::Enum(id)) => Some(id),
                 _ => None,
             },
@@ -2530,9 +2597,215 @@ pub fn move_enum<P: PageWrite>(pager: &mut P, old: &EnumDef, new_schema: &str, n
     Ok(moved)
 }
 
+fn encode_domain(def: &DomainDef) -> Vec<u8> {
+    let mut out = vec![DOMAIN_VERSION, TYPE_KIND_DOMAIN];
+    out.extend_from_slice(&def.id.to_le_bytes());
+    put_type(&mut out, def.base_type);
+    let mut flags = 0u8;
+    if def.not_null {
+        flags |= DOMAIN_NOT_NULL;
+    }
+    if def.default.is_some() {
+        flags |= DOMAIN_DEFAULT;
+    }
+    if def.collation_name.is_some() {
+        flags |= DOMAIN_COLLATION;
+    }
+    out.push(flags);
+    if let Some(d) = &def.default {
+        put_str(&mut out, d);
+    }
+    if let (Some(cs), Some(cn)) = (&def.collation_schema, &def.collation_name) {
+        put_str(&mut out, cs);
+        put_str(&mut out, cn);
+    }
+    put_varint(&mut out, def.checks.len() as u64);
+    for chk in &def.checks {
+        out.push(if chk.validated { 0 } else { DOMAIN_CHECK_NOT_VALID });
+        put_str(&mut out, &chk.name);
+        put_str(&mut out, &chk.expr);
+    }
+    out
+}
+
+fn decode_domain_raw(schema: &str, name: &str, data: &[u8]) -> Result<DomainDef> {
+    let corrupt = || Error::Corruption(format!("malformed catalog entry of domain \"{name}\""));
+    let mut r = Reader(data);
+    let version = r.u8()?;
+    let kind = r.u8()?;
+    if version != DOMAIN_VERSION || kind != TYPE_KIND_DOMAIN {
+        return Err(corrupt());
+    }
+    let id = u32::from_le_bytes(r.array()?);
+    if id == 0 {
+        return Err(corrupt());
+    }
+    let base_type = read_type(&mut r).ok_or_else(corrupt)?;
+    let flags = r.u8()?;
+    if flags & !(DOMAIN_NOT_NULL | DOMAIN_DEFAULT | DOMAIN_COLLATION) != 0 {
+        return Err(corrupt());
+    }
+    let not_null = flags & DOMAIN_NOT_NULL != 0;
+    let default = (flags & DOMAIN_DEFAULT != 0).then(|| r.string()).transpose()?;
+    let (collation_schema, collation_name) = if flags & DOMAIN_COLLATION != 0 {
+        (Some(r.string()?), Some(r.string()?))
+    } else {
+        (None, None)
+    };
+    let count = r.len()?;
+    let mut checks = Vec::with_capacity(count.min(r.0.len()));
+    for _ in 0..count {
+        let cf = r.u8()?;
+        if cf & !DOMAIN_CHECK_NOT_VALID != 0 {
+            return Err(corrupt());
+        }
+        let cname = r.string()?;
+        let expr = r.string()?;
+        checks.push(DomainCheck { name: cname, expr, validated: cf & DOMAIN_CHECK_NOT_VALID == 0 });
+    }
+    r.finish()?;
+    Ok(DomainDef {
+        id,
+        schema: schema.to_string(),
+        name: name.to_string(),
+        base_type,
+        root_type: base_type,
+        collation_schema,
+        collation_name,
+        collation: Collation::default(),
+        not_null,
+        default,
+        checks,
+    })
+}
+
+fn load_collation_for_domain<P: PageRead + ?Sized>(pager: &mut P, def: &mut DomainDef) -> Result<()> {
+    let (Some(cs), Some(cn)) = (&def.collation_schema, &def.collation_name) else {
+        def.collation = Collation::default();
+        return Ok(());
+    };
+    let c = if cs == "pg_catalog" {
+        collation::builtin(cn)?
+    } else {
+        load_collation(&mut *pager, cs, cn)?.map(|d| d.compile()).transpose()?
+    };
+    def.collation = c
+        .ok_or_else(|| Error::Corruption(format!("domain \"{}\" references missing collation \"{cs}.{cn}\"", def.name)))?
+        .collation;
+    Ok(())
+}
+
+fn resolve_domains_in_list<P: PageRead + ?Sized>(pager: &mut P, domains: &mut [DomainDef]) -> Result<()> {
+    let base_map: HashMap<u32, DataType> = domains.iter().map(|d| (d.id, d.base_type)).collect();
+    for d in domains.iter_mut() {
+        let mut cur = d.base_type;
+        let mut depth = 0;
+        while let DataType::Domain(pid) = cur {
+            depth += 1;
+            if depth > MAX_DOMAIN_DEPTH {
+                return Err(Error::Corruption(format!("domain \"{}\" exceeds maximum nesting depth", d.name)));
+            }
+            cur = *base_map
+                .get(&pid)
+                .ok_or_else(|| Error::Corruption(format!("domain \"{}\" references missing domain id {pid}", d.name)))?;
+        }
+        d.root_type = cur;
+        load_collation_for_domain(pager, d)?;
+    }
+    Ok(())
+}
+
+fn load_raw_domain_by_id<P: PageRead>(mut pager: P, id: u32) -> Result<Option<DomainDef>> {
+    let Some(target) = BTree::new(&mut pager, Root::Catalog).get(&type_id_key(id))? else {
+        return Ok(None);
+    };
+    let sep = target.iter().position(|&b| b == 0).ok_or_else(|| Error::Corruption("invalid type index entry".into()))?;
+    let schema = std::str::from_utf8(&target[..sep]).map_err(|_| Error::Corruption("invalid type schema name".into()))?;
+    let name = std::str::from_utf8(&target[sep + 1..]).map_err(|_| Error::Corruption("invalid type name".into()))?;
+    let Some(data) = BTree::new(pager, Root::Catalog).get(&obj_key(TYPE_TAG, schema, name))? else {
+        return Ok(None);
+    };
+    if data.get(1) != Some(&TYPE_KIND_DOMAIN) {
+        return Ok(None);
+    }
+    decode_domain_raw(schema, name, &data).map(Some)
+}
+
+fn resolve_single_domain<P: PageRead + ?Sized>(pager: &mut P, mut def: DomainDef) -> Result<DomainDef> {
+    let mut cur = def.base_type;
+    let mut depth = 0;
+    while let DataType::Domain(pid) = cur {
+        depth += 1;
+        if depth > MAX_DOMAIN_DEPTH {
+            return Err(Error::Corruption(format!("domain \"{}\" exceeds maximum nesting depth", def.name)));
+        }
+        let parent = load_raw_domain_by_id(&mut *pager, pid)?
+            .ok_or_else(|| Error::Corruption(format!("domain \"{}\" references missing domain id {pid}", def.name)))?;
+        cur = parent.base_type;
+    }
+    def.root_type = cur;
+    load_collation_for_domain(pager, &mut def)?;
+    Ok(def)
+}
+
+pub fn save_domain<P: PageWrite>(pager: &mut P, def: &DomainDef) -> Result<()> {
+    let mut cat = BTree::new(&mut *pager, Root::Catalog);
+    cat.insert(&obj_key(TYPE_TAG, &def.schema, &def.name), &encode_domain(def))?;
+    let mut target = Vec::with_capacity(def.schema.len() + 1 + def.name.len());
+    target.extend_from_slice(def.schema.as_bytes());
+    target.push(0);
+    target.extend_from_slice(def.name.as_bytes());
+    cat.insert(&type_id_key(def.id), &target)?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+pub fn drop_domain<P: PageWrite>(pager: &mut P, def: &DomainDef) -> Result<()> {
+    let mut cat = BTree::new(&mut *pager, Root::Catalog);
+    cat.delete(&obj_key(TYPE_TAG, &def.schema, &def.name))?;
+    cat.delete(&type_id_key(def.id))?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+pub fn move_domain<P: PageWrite>(pager: &mut P, old: &DomainDef, new_schema: &str, new_name: &str) -> Result<DomainDef> {
+    let mut moved = old.clone();
+    moved.schema = new_schema.to_string();
+    moved.name = new_name.to_string();
+    let mut cat = BTree::new(&mut *pager, Root::Catalog);
+    cat.delete(&obj_key(TYPE_TAG, &old.schema, &old.name))?;
+    cat.insert(&obj_key(TYPE_TAG, &moved.schema, &moved.name), &encode_domain(&moved))?;
+    let mut target = Vec::with_capacity(moved.schema.len() + 1 + moved.name.len());
+    target.extend_from_slice(moved.schema.as_bytes());
+    target.push(0);
+    target.extend_from_slice(moved.name.as_bytes());
+    cat.insert(&type_id_key(moved.id), &target)?;
+    pager.header_mut().schema_version += 1;
+    Ok(moved)
+}
+
+pub fn load_type<P: PageRead>(mut pager: P, schema: &str, name: &str) -> Result<Option<UserType>> {
+    let Some(data) = BTree::new(&mut pager, Root::Catalog).get(&obj_key(TYPE_TAG, schema, name))? else {
+        return Ok(None);
+    };
+    match data.get(1) {
+        Some(&TYPE_KIND_ENUM) => Ok(Some(UserType::Enum(Arc::new(decode_enum(schema, name, &data)?)))),
+        Some(&TYPE_KIND_DOMAIN) => {
+            let raw = decode_domain_raw(schema, name, &data)?;
+            Ok(Some(UserType::Domain(Arc::new(resolve_single_domain(&mut pager, raw)?))))
+        }
+        _ => Err(Error::Corruption(format!("malformed catalog entry of type \"{name}\""))),
+    }
+}
+
 pub fn load_enum<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<Option<EnumDef>> {
     let data = BTree::new(pager, Root::Catalog).get(&obj_key(TYPE_TAG, schema, name))?;
-    data.map(|d| decode_enum(schema, name, &d)).transpose()
+    match data {
+        Some(d) if d.get(1) == Some(&TYPE_KIND_ENUM) => decode_enum(schema, name, &d).map(Some),
+        Some(d) if d.get(1) == Some(&TYPE_KIND_DOMAIN) => Ok(None),
+        Some(_) => Err(Error::Corruption(format!("malformed catalog entry of type \"{name}\""))),
+        None => Ok(None),
+    }
 }
 
 pub fn load_enum_by_id<P: PageRead>(mut pager: P, id: u32) -> Result<Option<EnumDef>> {
@@ -2564,28 +2837,49 @@ pub fn load_all_type_ids(pager: &mut dyn PageRead) -> Result<Vec<(u32, String, S
     .collect()
 }
 
-pub fn load_enums_in(pager: &mut dyn PageRead, schema: &str) -> Result<Vec<EnumDef>> {
+pub fn load_types_in(pager: &mut dyn PageRead, schema: &str) -> Result<(Vec<EnumDef>, Vec<DomainDef>)> {
     let prefix = schema_prefix(TYPE_TAG, schema);
-    let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(&prefix), Bound::Unbounded);
-    it.set_end(prefix_end(&prefix));
-    it.map(|entry| {
-        let (k, v) = entry?;
+    let entries: Vec<(Vec<u8>, Vec<u8>)> = {
+        let mut it = Iter::new(Source::Borrowed(&mut *pager), Root::Catalog, Bound::Included(&prefix), Bound::Unbounded);
+        it.set_end(prefix_end(&prefix));
+        it.collect::<Result<Vec<_>>>()?
+    };
+    let mut enums = Vec::new();
+    let mut domains = Vec::new();
+    for (k, v) in entries {
         let (_, name) = entry_pair(&k, TYPE_TAG)?;
-        decode_enum(schema, name, &v)
-    })
-    .collect()
+        match v.get(1) {
+            Some(&TYPE_KIND_ENUM) => enums.push(decode_enum(schema, name, &v)?),
+            Some(&TYPE_KIND_DOMAIN) => domains.push(decode_domain_raw(schema, name, &v)?),
+            _ => return Err(Error::Corruption(format!("malformed catalog entry of type \"{name}\""))),
+        }
+    }
+    let mut resolved = Vec::with_capacity(domains.len());
+    for d in domains {
+        resolved.push(resolve_single_domain(&mut *pager, d)?);
+    }
+    Ok((enums, resolved))
 }
 
-pub fn load_all_enums(pager: &mut dyn PageRead) -> Result<Vec<EnumDef>> {
+pub fn load_all_types(pager: &mut dyn PageRead) -> Result<(Vec<EnumDef>, Vec<DomainDef>)> {
     let prefix = &[TYPE_TAG];
-    let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(prefix), Bound::Unbounded);
-    it.set_end(prefix_end(prefix));
-    it.map(|entry| {
-        let (k, v) = entry?;
+    let entries: Vec<(Vec<u8>, Vec<u8>)> = {
+        let mut it = Iter::new(Source::Borrowed(&mut *pager), Root::Catalog, Bound::Included(prefix), Bound::Unbounded);
+        it.set_end(prefix_end(prefix));
+        it.collect::<Result<Vec<_>>>()?
+    };
+    let mut enums = Vec::new();
+    let mut domains = Vec::new();
+    for (k, v) in entries {
         let (schema, name) = entry_pair(&k, TYPE_TAG)?;
-        decode_enum(schema, name, &v)
-    })
-    .collect()
+        match v.get(1) {
+            Some(&TYPE_KIND_ENUM) => enums.push(decode_enum(schema, name, &v)?),
+            Some(&TYPE_KIND_DOMAIN) => domains.push(decode_domain_raw(schema, name, &v)?),
+            _ => return Err(Error::Corruption(format!("malformed catalog entry of type \"{name}\""))),
+        }
+    }
+    resolve_domains_in_list(&mut *pager, &mut domains)?;
+    Ok((enums, domains))
 }
 
 /// Opisy obiektów w pamięci, ważne dla jednej wersji schematu (numer w nagłówku pliku).
@@ -2628,10 +2922,12 @@ struct Known {
     referrers: Option<ReferrerMap>,
     /// Nazwy funkcji i widoków, których wywołanie/czytanie może zapisać do bazy (punkt stały na wersję schematu).
     writing: Option<Arc<(HashSet<String>, HashSet<String>)>>,
-    /// Typy `ENUM` wg `(schemat, nazwa)`.
-    enums: HashMap<ObjectKey, Option<Arc<EnumDef>>>,
+    /// Typy użytkownika (`ENUM` i `DOMAIN`) wg `(schemat, nazwa)`.
+    types: HashMap<ObjectKey, Option<UserType>>,
     /// Wszystkie typy `ENUM` wg `type_id` (`Some(None)` = baza nie ma żadnych typów `ENUM`).
     enum_map: Option<Option<Arc<EnumMap>>>,
+    /// Wszystkie domeny wg `type_id` (`Some(None)` = baza nie ma żadnych domen).
+    domain_map: Option<Option<Arc<DomainMap>>>,
 }
 
 impl Objects {
@@ -3007,49 +3303,61 @@ impl Objects {
         }
     }
 
-    /// Pełna mapa typów `ENUM` (`None`, gdy baza nie ma żadnych enumów – szybka ścieżka bez alokacji).
-    pub fn enum_map(&self, p: &mut dyn PageRead, private: bool) -> Result<Option<Arc<EnumMap>>> {
+    #[allow(clippy::type_complexity)]
+    fn load_type_maps(&self, p: &mut dyn PageRead, private: bool) -> Result<(Option<Arc<EnumMap>>, Option<Arc<DomainMap>>)> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
-        if !private && let Some(cached) = self.known(version, |k| k.enum_map.clone()) {
-            return Ok(cached);
+        if !private
+            && let Some((em, dm)) = self.known(version, |k| Some((k.enum_map.clone()?, k.domain_map.clone()?)))
+        {
+            return Ok((em, dm));
         }
-        let all = load_all_enums(p)?;
-        let map = if all.is_empty() {
-            None
-        } else {
-            Some(Arc::new(all.into_iter().map(|d| (d.id, Arc::new(d))).collect::<EnumMap>()))
-        };
+        let (enums, domains) = load_all_types(p)?;
+        let em = (!enums.is_empty()).then(|| Arc::new(enums.into_iter().map(|d| (d.id, Arc::new(d))).collect::<EnumMap>()));
+        let dm = (!domains.is_empty()).then(|| Arc::new(domains.into_iter().map(|d| (d.id, Arc::new(d))).collect::<DomainMap>()));
         if !private {
-            self.remember(version, |k| k.enum_map = Some(map.clone()));
+            self.remember(version, |k| {
+                k.enum_map = Some(em.clone());
+                k.domain_map = Some(dm.clone());
+            });
         }
-        Ok(map)
+        Ok((em, dm))
     }
 
-    /// Typ `ENUM` o tej nazwie w podanym schemacie.
-    pub fn enum_in(&self, p: &mut dyn PageRead, private: bool, schema: &str, name: &str) -> Result<Option<Arc<EnumDef>>> {
+    /// Pełna mapa typów `ENUM` (`None`, gdy baza nie ma żadnych enumów – szybka ścieżka bez alokacji).
+    pub fn enum_map(&self, p: &mut dyn PageRead, private: bool) -> Result<Option<Arc<EnumMap>>> {
+        Ok(self.load_type_maps(p, private)?.0)
+    }
+
+    /// Pełna mapa domen (`None`, gdy baza nie ma żadnych domen – szybka ścieżka bez alokacji).
+    pub fn domain_map(&self, p: &mut dyn PageRead, private: bool) -> Result<Option<Arc<DomainMap>>> {
+        Ok(self.load_type_maps(p, private)?.1)
+    }
+
+    /// Typ użytkownika o tej nazwie w podanym schemacie.
+    pub fn type_in(&self, p: &mut dyn PageRead, private: bool, schema: &str, name: &str) -> Result<Option<UserType>> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
         let key = (schema.to_string(), name.to_string());
-        if !private && let Some(found) = self.known(version, |k| k.enums.get(&key).cloned()) {
+        if !private && let Some(found) = self.known(version, |k| k.types.get(&key).cloned()) {
             return Ok(found);
         }
-        let found = load_enum(p, schema, name)?.map(Arc::new);
+        let found = load_type(p, schema, name)?;
         if !private {
-            self.remember(version, |k| drop(k.enums.insert(key, found.clone())));
+            self.remember(version, |k| drop(k.types.insert(key, found.clone())));
         }
         Ok(found)
     }
 
-    /// Typ `ENUM` według `ObjectName` i `search_path`.
-    pub fn resolve_enum(&self, p: &mut dyn PageRead, private: bool, search_path: &[String], name: &ObjectName) -> Result<Option<Arc<EnumDef>>> {
+    /// Typ użytkownika (`ENUM` albo `DOMAIN`) według `ObjectName` i `search_path`.
+    pub fn resolve_type(&self, p: &mut dyn PageRead, private: bool, search_path: &[String], name: &ObjectName) -> Result<Option<UserType>> {
         match name.schema_str() {
             Some("pg_catalog") | Some("information_schema") => Ok(None),
-            Some(s) => self.enum_in(p, private, s, &name.name.text),
+            Some(s) => self.type_in(p, private, s, &name.name.text),
             None => {
                 for s in search_path {
                     if s == "$user" || s == "pg_catalog" || s == "information_schema" {
                         continue;
                     }
-                    if let Some(d) = self.enum_in(p, private, s, &name.name.text)? {
+                    if let Some(d) = self.type_in(p, private, s, &name.name.text)? {
                         return Ok(Some(d));
                     }
                 }

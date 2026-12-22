@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::catalog;
+use super::domain::{self, DomainMap};
 use super::types::{DataType, Value};
 use crate::error::{Result, sql_err};
 
@@ -59,13 +60,25 @@ impl EnumDef {
 /// Mapa `type_id -> EnumDef` aktywnego stanu bazy lub transakcji.
 pub type EnumMap = HashMap<u32, Arc<EnumDef>>;
 
-/// Zestaw nazw typów `ENUM` z wyniku zapytania (przekazywany przez FFI bez ujawniania wnętrza `EnumMap`).
+/// Zestaw nazw typów użytkownika (`ENUM` i `DOMAIN`) z wyniku zapytania (przekazywany przez FFI bez ujawniania wnętrza map).
 #[derive(Clone, Default)]
-pub struct RowsEnums(pub(crate) Option<Arc<EnumMap>>);
+pub struct RowsEnums {
+    pub(crate) enums: Option<Arc<EnumMap>>,
+    pub(crate) domains: Option<Arc<DomainMap>>,
+}
 
 impl RowsEnums {
+    pub(crate) fn new(enums: Option<Arc<EnumMap>>, domains: Option<Arc<DomainMap>>) -> Self {
+        Self { enums, domains }
+    }
+
+    pub fn storage_type(&self, ty: DataType) -> DataType {
+        domain::storage_type_in(self.domains.as_deref(), ty)
+    }
+
     pub fn wire_type_name(&self, ty: DataType) -> Option<String> {
-        wire_type_name_in(self.0.as_deref(), ty)
+        let storage = self.storage_type(ty);
+        wire_type_name_in(self.enums.as_deref(), storage)
     }
 }
 
@@ -112,8 +125,18 @@ pub fn type_name_in(map: Option<&EnumMap>, ty: DataType) -> String {
     {
         return def.name.clone();
     }
+    if let DataType::Domain(id) = ty
+        && let Some(def) = domain::get(id)
+    {
+        return def.name.clone();
+    }
     if let Some(DataType::Enum(id)) = ty.element()
         && let Some(def) = map.and_then(|m| m.get(&id))
+    {
+        return format!("{}[]", def.name);
+    }
+    if let Some(DataType::Domain(id)) = ty.element()
+        && let Some(def) = domain::get(id)
     {
         return format!("{}[]", def.name);
     }
@@ -127,8 +150,18 @@ pub fn display_type_name_in(map: Option<&EnumMap>, ty: DataType) -> String {
     {
         return def.display_name();
     }
+    if let DataType::Domain(id) = ty
+        && let Some(def) = domain::get(id)
+    {
+        return def.display_name();
+    }
     if let Some(DataType::Enum(id)) = ty.element()
         && let Some(def) = map.and_then(|m| m.get(&id))
+    {
+        return format!("{}[]", def.display_name());
+    }
+    if let Some(DataType::Domain(id)) = ty.element()
+        && let Some(def) = domain::get(id)
     {
         return format!("{}[]", def.display_name());
     }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::array::{self, Array};
 use super::datetime::{self, DAY};
+use super::domain;
 use super::enum_type::{self, EnumLabel};
 use super::zone;
 use super::interval::{self, Interval, IntervalFields};
@@ -73,6 +74,8 @@ pub enum DataType {
     VarBit(Option<u32>),
     /// Typ wyliczeniowy użytkownika (`CREATE TYPE ... AS ENUM`), identyfikowany numerem z katalogu.
     Enum(u32),
+    /// Domena użytkownika (`CREATE DOMAIN`), identyfikowana numerem z katalogu.
+    Domain(u32),
     /// Tablica (`integer[]`, `varchar(10)[]`): typ elementów z parametrami. Liczba wymiarów nie należy do typu
     /// (jak w PostgreSQL `int[]` = `int[][]`). Tworzy go [`DataType::array_of`].
     Array(ArrayType),
@@ -111,6 +114,7 @@ enum ScalarType {
     Bit(Option<u32>),
     VarBit(Option<u32>),
     Enum(u32),
+    Domain(u32),
 }
 
 /// Typ tablicy: typ elementów z parametrami (np. `varchar(10)`).
@@ -150,6 +154,7 @@ impl ArrayType {
             ScalarType::Bit(n) => DataType::Bit(n),
             ScalarType::VarBit(n) => DataType::VarBit(n),
             ScalarType::Enum(id) => DataType::Enum(id),
+            ScalarType::Domain(id) => DataType::Domain(id),
         }
     }
 
@@ -184,6 +189,7 @@ impl ArrayType {
             ScalarType::Bit(_) => "bit[]",
             ScalarType::VarBit(_) => "bit varying[]",
             ScalarType::Enum(_) => "enum[]",
+            ScalarType::Domain(_) => "domain[]",
         }
     }
 
@@ -218,6 +224,7 @@ impl ArrayType {
             ScalarType::Bit(_) => "_bit",
             ScalarType::VarBit(_) => "_varbit",
             ScalarType::Enum(_) => "_enum",
+            ScalarType::Domain(_) => "_domain",
         }
     }
 }
@@ -283,20 +290,63 @@ impl DataType {
             DataType::Bit(n) => ScalarType::Bit(n),
             DataType::VarBit(n) => ScalarType::VarBit(n),
             DataType::Enum(id) => ScalarType::Enum(id),
+            DataType::Domain(id) => ScalarType::Domain(id),
         };
         DataType::Array(ArrayType(s))
+    }
+
+    pub(crate) fn has_domain(self) -> bool {
+        matches!(self, DataType::Domain(_)) || matches!(self, DataType::Array(a) if matches!(a.element(), DataType::Domain(_)))
+    }
+
+    /// Rozpakowuje najwyższy poziom domeny do `root_type` (bez alokacji dla innych typów).
+    pub(crate) fn unwrap_domain(self) -> DataType {
+        match self {
+            DataType::Domain(id) => domain::root_type(id),
+            t => t,
+        }
+    }
+
+    /// Typ zapisu w wierszu, indeksie i protokole (rozpakowuje zarówno domenę, jak i element tablicy domen).
+    pub(crate) fn storage_type(self) -> DataType {
+        match self {
+            DataType::Domain(id) => {
+                let root = domain::root_type(id);
+                if matches!(root, DataType::Domain(_)) {
+                    root
+                } else {
+                    root.storage_type()
+                }
+            }
+            DataType::Array(a) => match a.element() {
+                DataType::Domain(id) => {
+                    let root = domain::root_type(id);
+                    if matches!(root, DataType::Domain(_)) {
+                        self
+                    } else {
+                        root.array_of()
+                    }
+                }
+                _ => self,
+            },
+            t => t,
+        }
     }
 
     /// Typ elementów tablicy; `None` dla innych typów.
     pub fn element(self) -> Option<DataType> {
         match self {
             DataType::Array(a) => Some(a.element()),
+            DataType::Domain(id) => {
+                let root = domain::root_type(id);
+                if matches!(root, DataType::Array(_)) { root.element() } else { None }
+            }
             _ => None,
         }
     }
 
     pub fn is_array(self) -> bool {
-        matches!(self, DataType::Array(_))
+        matches!(self.unwrap_domain(), DataType::Array(_))
     }
 
     /// Nazwa bez parametrów (tak PostgreSQL pisze typ w komunikatach o niezgodności).
@@ -331,6 +381,7 @@ impl DataType {
             DataType::Bit(_) => "bit",
             DataType::VarBit(_) => "bit varying",
             DataType::Enum(_) => "enum",
+            DataType::Domain(_) => "domain",
             DataType::Array(a) => a.base_name(),
         }
     }
@@ -375,26 +426,28 @@ impl DataType {
             DataType::Bit(_) => "bit",
             DataType::VarBit(_) => "varbit",
             DataType::Enum(_) => "enum",
+            DataType::Domain(_) => "domain",
             // `'{1}'::int[]` ma w PostgreSQL kolumnę `int4` (nazwa z typu w rzutowaniu)
             DataType::Array(a) => a.element().internal_name(),
         }
     }
 
     pub(crate) fn is_int(self) -> bool {
-        matches!(self, DataType::SmallInt | DataType::Integer | DataType::BigInt)
+        matches!(self.unwrap_domain(), DataType::SmallInt | DataType::Integer | DataType::BigInt)
     }
 
     pub(crate) fn is_number(self) -> bool {
-        self.is_int() || matches!(self, DataType::Double | DataType::Real | DataType::Numeric(_))
+        let t = self.unwrap_domain();
+        t.is_int() || matches!(t, DataType::Double | DataType::Real | DataType::Numeric(_))
     }
 
     pub(crate) fn is_float(self) -> bool {
-        matches!(self, DataType::Double | DataType::Real)
+        matches!(self.unwrap_domain(), DataType::Double | DataType::Real)
     }
 
     /// Data lub znacznik czasu (nie sama godzina).
     pub(crate) fn is_moment(self) -> bool {
-        matches!(self, DataType::Date | DataType::Timestamp(_) | DataType::Timestamptz(_))
+        matches!(self.unwrap_domain(), DataType::Date | DataType::Timestamp(_) | DataType::Timestamptz(_))
     }
 
     /// Ten sam typ bez parametrów: `VARCHAR(5)` → `VARCHAR`, `NUMERIC(4,2)` → `NUMERIC`.
@@ -419,24 +472,24 @@ impl DataType {
 
     /// `bit` albo `bit varying`.
     pub(crate) fn is_bits(self) -> bool {
-        matches!(self, DataType::Bit(_) | DataType::VarBit(_))
+        matches!(self.unwrap_domain(), DataType::Bit(_) | DataType::VarBit(_))
     }
 
     /// `vector`, `halfvec` albo `sparsevec`.
     pub(crate) fn is_vector(self) -> bool {
-        matches!(self, DataType::Vector(_) | DataType::HalfVec(_) | DataType::SparseVec(_))
+        matches!(self.unwrap_domain(), DataType::Vector(_) | DataType::HalfVec(_) | DataType::SparseVec(_))
     }
 
     /// Długość `bit(n)`/`bit varying(n)`.
     pub(crate) fn bit_len(self) -> Option<u32> {
-        match self {
+        match self.unwrap_domain() {
             DataType::Bit(n) | DataType::VarBit(n) => n,
             _ => None,
         }
     }
 
     pub(crate) fn is_string(self) -> bool {
-        matches!(self, DataType::Text | DataType::Varchar(_) | DataType::Char(_))
+        matches!(self.unwrap_domain(), DataType::Text | DataType::Varchar(_) | DataType::Char(_))
     }
 
     /// Typ podlegający regułom sortowania (`text`, `varchar`, `char` oraz ich tablice).
@@ -447,27 +500,29 @@ impl DataType {
     /// Sprawdza, czy typ ma kolejność (`ordering`) albo choć równość – potrzebne w ORDER BY,
     /// GROUP BY, DISTINCT, UNION itd. W PostgreSQL nie ma ich tylko `json`.
     pub(crate) fn require(self, ordering: bool) -> crate::error::Result<()> {
-        if self != DataType::Json && self != DataType::Jsonpath && self.element() != Some(DataType::Json) && self.element() != Some(DataType::Jsonpath) {
+        let s = self.storage_type();
+        if s != DataType::Json && s != DataType::Jsonpath && s.element() != Some(DataType::Json) && s.element() != Some(DataType::Jsonpath) {
             return Ok(());
         }
         let what = if ordering { "an ordering" } else { "an equality" };
-        Err(crate::error::sql_err("42883", format!("could not identify {what} operator for type {}", self.base_name())))
+        Err(crate::error::sql_err("42883", format!("could not identify {what} operator for type {}", s.base_name())))
     }
 
     /// Czy wartości obu typów można porównywać operatorami `=`, `<` itd.
     /// `json` nie ma nawet równości (jak w PostgreSQL); `jsonb` porównuje się tylko z `jsonb`.
     pub(crate) fn comparable(self, other: DataType) -> bool {
-        if self.require(false).is_err() || other.require(false).is_err() {
+        let (a, b) = (self.storage_type(), other.storage_type());
+        if a.require(false).is_err() || b.require(false).is_err() {
             return false;
         }
-        if let (Some(a), Some(b)) = (self.element(), other.element()) {
-            return a.comparable(b);
+        if let (Some(ea), Some(eb)) = (a.element(), b.element()) {
+            return ea.comparable(eb);
         }
-        (self.is_number() && other.is_number())
-            || (self.is_string() && other.is_string())
-            || (self.is_moment() && other.is_moment())
-            || (self.is_bits() && other.is_bits())
-            || self.general() == other.general()
+        (a.is_number() && b.is_number())
+            || (a.is_string() && b.is_string())
+            || (a.is_moment() && b.is_moment())
+            || (a.is_bits() && b.is_bits())
+            || a.general() == b.general()
     }
 }
 
@@ -865,6 +920,7 @@ fn trim(s: &str) -> &str {
 
 /// Czyta wartość typu `t` z tekstu (literał `'...'` albo rzutowanie z tekstu).
 pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
+    let t = t.storage_type();
     match t {
         DataType::Text | DataType::Varchar(None) => Ok(Value::Text(s.to_string())),
         DataType::Varchar(Some(_)) => fit_varchar(s.to_string(), t, false).map(Value::Text),
@@ -912,6 +968,7 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         // literał nie jest obcinany: `'101'::bit(1)` to błąd (jak w PostgreSQL), `B'101'::bit(1)` – obcięcie
         DataType::Bit(_) | DataType::VarBit(_) => fit_bits(BitString::parse(s)?, t, false).map(Value::Bit),
         DataType::Enum(id) => enum_type::parse_enum(id, s),
+        DataType::Domain(id) => Err(sql_err("42704", format!("type with id {id} does not exist"))),
         DataType::Array(a) => array::parse(s, a.element()).map(Value::from),
     }
 }
@@ -1131,6 +1188,7 @@ fn fit_char(s: String, t: DataType, explicit: bool) -> Result<String> {
 /// Czy istnieje rzutowanie `from` → `to`? `explicit`: `CAST`/`::`; inaczej przypisanie
 /// do kolumny (INSERT/UPDATE), które dopuszcza mniej.
 pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
+    let (from, to) = (from.unwrap_domain(), to.unwrap_domain());
     let int4_bool = matches!((from, to), (DataType::Integer, DataType::Boolean) | (DataType::Boolean, DataType::Integer));
     let moments = from.is_moment() && (to.is_moment() || matches!(to, DataType::Time(_)) && from != DataType::Date);
     let json = |t: DataType| matches!(t, DataType::Json | DataType::Jsonb);
@@ -1170,6 +1228,7 @@ pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
 
 /// Wykonuje rzutowanie dozwolone przez [`can_cast`].
 pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
+    let to = to.storage_type();
     match (v, to) {
         (Value::Null, _) => Ok(Value::Null),
         (v, t) if t.is_string() => {

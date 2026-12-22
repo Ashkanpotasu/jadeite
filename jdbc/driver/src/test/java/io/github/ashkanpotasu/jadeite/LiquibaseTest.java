@@ -226,4 +226,11 @@ class LiquibaseTest {
         runFile(url, "liquibase/enums.xml", null, "update", Map.of());
         assertEquals(List.of("active"), column(url, "SELECT state FROM account WHERE id = 1"));
     }
+
+    @Test
+    void domainTypeMigration() throws Exception {
+        String url = "jdbc:jadeite:" + dir.resolve("lb-domain.jdt");
+        runFile(url, "liquibase/domains.xml", null, "update", Map.of());
+        assertEquals(List.of("10"), column(url, "SELECT amount FROM invoice WHERE id = 1"));
+    }
 }

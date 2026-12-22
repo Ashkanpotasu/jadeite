@@ -17,6 +17,7 @@ use super::plan::{self, Context, SelectPlan, SortKey};
 use super::rowcmp;
 use super::run::Results;
 use super::datetime::{self, DAY};
+use super::domain::{self, DomainCheckExpr, DomainMap};
 use super::enum_type;
 use super::zone;
 use super::func::{self, Call};
@@ -88,6 +89,8 @@ pub enum Bound {
     Array(Box<ArrayCall>),
     /// Funkcja użytkownika.
     User(Box<UserCall>),
+    /// Sprawdzenie ograniczeń domeny (`CAST`, `INSERT`, `UPDATE`, argument funkcji).
+    DomainCheck(Box<DomainCheckExpr>),
 }
 
 const _: () = assert!(std::mem::size_of::<Bound>() <= 40);
@@ -314,6 +317,8 @@ impl Bound {
             Bound::Vec(c) => c.args.iter_mut().collect(),
             Bound::Array(c) => c.args.iter_mut().collect(),
             Bound::User(c) => c.args.iter_mut().collect(),
+            // Uwaga: `d.levels`/`d.elem_levels` używają syntetycznej kolumny 0 (`VALUE`), więc chodzimy tylko po `d.expr`!
+            Bound::DomainCheck(d) => vec![&mut d.expr],
         }
     }
 
@@ -336,7 +341,13 @@ impl Bound {
 
     /// Wynik zależy tylko od argumentów (IMMUTABLE w PostgreSQL) – warunek użycia w indeksie.
     pub fn is_immutable(&self) -> bool {
-        !self.is_volatile() && !self.any(&|e| matches!(e, Bound::Call(c) if c.stable) || matches!(e, Bound::Ts(c) if c.stable) || matches!(e, Bound::User(c) if c.func.volatility != Volatility::Immutable))
+        !self.is_volatile()
+            && !self.any(&|e| {
+                matches!(e, Bound::Call(c) if c.stable)
+                    || matches!(e, Bound::Ts(c) if c.stable)
+                    || matches!(e, Bound::User(c) if c.func.volatility != Volatility::Immutable)
+                    || matches!(e, Bound::DomainCheck(d) if !domain::levels_immutable(&d.elem_levels) || !domain::levels_immutable(&d.levels))
+            })
     }
 
     /// Każde policzenie może dać inny wynik, więc nie wolno zmieniać, ile razy się liczy.
@@ -346,13 +357,14 @@ impl Bound {
             Bound::Call(c) => func::is_volatile(c),
             Bound::Array(c) => arrayfn::is_volatile(c),
             Bound::User(c) => c.func.volatility == Volatility::Volatile,
+            Bound::DomainCheck(d) => domain::levels_volatile(&d.elem_levels) || domain::levels_volatile(&d.levels),
             _ => false,
         })
     }
 
     /// Czy policzenie czyta bazę: podzapytanie albo funkcja użytkownika? Takie wyrażenie wymaga [`Subqueries`].
     pub fn has_subquery(&self) -> bool {
-        self.any(&|e| matches!(e, Bound::Subquery(_) | Bound::User(_)))
+        self.any(&|e| matches!(e, Bound::Subquery(_) | Bound::User(_)) || matches!(e, Bound::DomainCheck(d) if d.calls))
     }
 
     /// Podmienia odwołania do kolumn wiersza, także te z wnętrza podzapytań. `level` mówi, gdzie
@@ -443,6 +455,7 @@ impl Bound {
             }
             Bound::And(l) | Bound::Or(l) => l.iter().for_each(|e| e.columns(out)),
             Bound::IsNull { expr, .. } | Bound::Cast { expr, .. } => expr.columns(out),
+            Bound::DomainCheck(d) => d.expr.columns(out),
             Bound::Func(_, e, arg) => {
                 e.columns(out);
                 arg.iter().for_each(|a| a.columns(out));
@@ -550,7 +563,7 @@ pub fn coerce((e, ty, d): Typed, t: DataType) -> Result<Typed> {
     let next_d = if d == Derivation::None { Derivation::for_ty(Ty::Is(t)) } else { d };
     match (e, ty) {
         (Bound::Const(Value::Text(s)), Ty::Unknown) => {
-            let moment = matches!(t.element().unwrap_or(t), DataType::Timestamptz(_));
+            let moment = matches!(t.element().unwrap_or(t).storage_type(), DataType::Timestamptz(_));
             let v = if moment { zone::literal(&s, || parse_text(&s, t))? } else { parse_text(&s, t)? };
             Ok((Bound::Const(v), Ty::Is(t), next_d))
         }
@@ -617,8 +630,8 @@ pub(super) fn unify(l: Typed, r: Typed) -> Result<(Typed, Typed)> {
     match (l.1, r.1) {
         (Ty::Unknown, Ty::Unknown) => Ok((coerce(l, DataType::Text)?, coerce(r, DataType::Text)?)),
         // `general`: porównanie z kolumną VARCHAR(5) nie ogranicza długości literału
-        (Ty::Unknown, Ty::Is(t)) => Ok((coerce(l, t.general())?, r)),
-        (Ty::Is(t), Ty::Unknown) => Ok((l, coerce(r, t.general())?)),
+        (Ty::Unknown, Ty::Is(t)) => Ok((coerce(l, t.storage_type().general())?, r)),
+        (Ty::Is(t), Ty::Unknown) => Ok((l, coerce(r, t.storage_type().general())?)),
         _ => Ok((l, r)),
     }
 }
@@ -631,6 +644,7 @@ pub fn comparable(op: &str, l: Typed, r: Typed) -> Result<(Typed, Typed)> {
         // w PostgreSQL porównania tablic wymagają tego samego typu elementów (`anyarray = anyarray`)
         (Ty::Is(a), Ty::Is(b)) if a.is_array() || b.is_array() => {
             let (Some(ea), Some(eb)) = (a.element(), b.element()) else { return Err(no_operator(op, before.0, before.1)) };
+            let (ea, eb) = (ea.storage_type(), eb.storage_type());
             let same = ea.general() == eb.general() || (ea.is_string() && eb.is_string());
             if !same || !a.comparable(b) {
                 return Err(no_operator(op, before.0, before.1));
@@ -652,7 +666,7 @@ fn at<T>(r: Result<T>, pos: usize) -> Result<T> {
 
 /// Wspólny typ kilku argumentów (COALESCE): najszersza liczba, tekst albo najdokładniejszy czas.
 pub fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType, Derivation)> {
-    let rank = |t: DataType| match t.element().unwrap_or(t) {
+    let rank = |t: DataType| match t.storage_type().element().unwrap_or_else(|| t.storage_type()) {
         DataType::SmallInt | DataType::Date => 1,
         DataType::Integer | DataType::Timestamp(_) => 2,
         DataType::BigInt | DataType::Timestamptz(_) => 3,
@@ -674,7 +688,16 @@ pub fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType
                 let msg = format!("{what} types {} and {} cannot be matched", enum_type::display_type_name(c), enum_type::display_type_name(t));
                 return Err(sql_err("42804", msg));
             }
-            Some(c) => Some(if rank(t) > rank(c) { t.general() } else { c.general() }),
+            Some(c) => {
+                let (cs, ts) = (c.storage_type(), t.storage_type());
+                Some(if rank(ts) > rank(cs) {
+                    ts.general()
+                } else if c != t {
+                    cs.general()
+                } else {
+                    c
+                })
+            }
         };
     }
     let t = common.unwrap_or(DataType::Text);
@@ -791,13 +814,17 @@ pub trait Lookup {
         collation::builtin(&name.name.text)?
             .ok_or_else(|| collation::unknown(&name.name))
     }
-    /// Typ `ENUM` użytkownika według nazwy i `search_path`.
-    fn resolve_type(&self, _name: &ObjectName) -> Result<Option<Arc<super::enum_type::EnumDef>>> {
+    /// Typ użytkownika (`ENUM` albo `DOMAIN`) według nazwy i `search_path`.
+    fn resolve_type(&self, _name: &ObjectName) -> Result<Option<super::catalog::UserType>> {
         Ok(None)
     }
     /// Typ `ENUM` według identyfikatora z katalogu.
     fn enum_by_id(&self, _id: u32) -> Result<Option<Arc<super::enum_type::EnumDef>>> {
         Ok(None)
+    }
+    /// Aktywna mapa domen (dla sprawdzania ograniczeń domen w wyrażeniach).
+    fn domain_map(&self) -> Result<Option<Arc<DomainMap>>> {
+        Ok(domain::current())
     }
     /// Pierwszy istniejący schemat z `search_path`.
     fn current_schema(&self) -> Result<Option<String>> {
@@ -825,12 +852,15 @@ impl Lookup for Session<'_> {
             .resolve_collation(&mut *self.pager.borrow_mut(), self.private, self.search_path, name)?
             .ok_or_else(|| collation::unknown(&name.name))
     }
-    fn resolve_type(&self, name: &ObjectName) -> Result<Option<Arc<super::enum_type::EnumDef>>> {
-        self.objects.resolve_enum(&mut *self.pager.borrow_mut(), self.private, self.search_path, name)
+    fn resolve_type(&self, name: &ObjectName) -> Result<Option<super::catalog::UserType>> {
+        self.objects.resolve_type(&mut *self.pager.borrow_mut(), self.private, self.search_path, name)
     }
     fn enum_by_id(&self, id: u32) -> Result<Option<Arc<super::enum_type::EnumDef>>> {
         let mut p = self.pager.borrow_mut();
         super::catalog::load_enum_by_id(&mut **p, id).map(|o| o.map(Arc::new))
+    }
+    fn domain_map(&self) -> Result<Option<Arc<DomainMap>>> {
+        self.objects.domain_map(&mut *self.pager.borrow_mut(), self.private)
     }
     fn view(&self, name: &ObjectName) -> Result<Option<Arc<View>>> {
         let v = self.objects.resolve_view(&mut *self.pager.borrow_mut(), self.private, self.search_path, name)?;
@@ -1190,14 +1220,22 @@ impl<'a> Binder<'a> {
         if user_only {
             return self.user_call(schema, name, CallArgs { args: bound, names: Vec::new(), variadic }, pos);
         }
+        let decay_args = |args: Vec<Typed>| -> Vec<Typed> {
+            args.into_iter()
+                .map(|(e, t, d)| match t {
+                    Ty::Is(dt) if dt.has_domain() => (e, Ty::Is(dt.storage_type()), d),
+                    t => (e, t, d),
+                })
+                .collect()
+        };
         if variadic {
             let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
             let missing = || no_match(format!("function {name}(VARIADIC {}) does not exist or is not supported", types.join(", ")));
-            if let Some(r) = func::bind_variadic(name, bound.clone()) {
+            if let Some(r) = func::bind_variadic(name, decay_args(bound.clone())) {
                 return r;
             }
             if jsonfn::is_function(name) {
-                return jsonfn::bind_variadic(name, bound);
+                return jsonfn::bind_variadic(name, decay_args(bound));
             }
             if routine::is_builtin(name) || schema.is_some() {
                 return Err(missing());
@@ -1205,10 +1243,10 @@ impl<'a> Binder<'a> {
             return self.user_call(schema, name, CallArgs { args: bound, names: Vec::new(), variadic }, pos);
         }
         if tsfn::handles(name, &bound) {
-            return tsfn::bind_call(name, bound);
+            return tsfn::bind_call(name, decay_args(bound));
         }
         if vecfn::handles(name, &bound) {
-            return vecfn::bind_call(name, bound);
+            return vecfn::bind_call(name, decay_args(bound));
         }
         let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
         let missing = format!("function {name}({}) does not exist or is not supported", types.join(", "));
@@ -1228,7 +1266,11 @@ impl<'a> Binder<'a> {
             ("current_date", 0) => constant(Value::Date(zone::to_local(started()).div_euclid(DAY) as i32), DataType::Date),
             ("enum_first" | "enum_last", 1) => {
                 let (arg, ty, _) = bound.remove(0);
-                match ty {
+                let inner = match ty {
+                    Ty::Is(d) => Ty::Is(d.unwrap_domain()),
+                    t => t,
+                };
+                match inner {
                     Ty::Is(DataType::Enum(id)) => {
                         let f = if name == "enum_first" { arrayfn::ArrayFn::EnumFirst(id) } else { arrayfn::ArrayFn::EnumLast(id) };
                         let call = arrayfn::ArrayCall { f, args: vec![arg], collation: Collation::default() };
@@ -1239,7 +1281,11 @@ impl<'a> Binder<'a> {
             }
             ("enum_range", 1) => {
                 let (arg, ty, _) = bound.remove(0);
-                match ty {
+                let inner = match ty {
+                    Ty::Is(d) => Ty::Is(d.unwrap_domain()),
+                    t => t,
+                };
+                match inner {
                     Ty::Is(DataType::Enum(id)) => {
                         let elem = DataType::Enum(id);
                         let call = arrayfn::ArrayCall { f: arrayfn::ArrayFn::EnumRange(id), args: vec![arg], collation: Collation::default() };
@@ -1255,7 +1301,11 @@ impl<'a> Binder<'a> {
                     return Err(sql_err("42883", "function enum_range(unknown, unknown) does not exist"));
                 }
                 let (l, r) = unify(l, r)?;
-                match (l.1, r.1) {
+                let unwrap_ty = |t: Ty| match t {
+                    Ty::Is(d) => Ty::Is(d.unwrap_domain()),
+                    t => t,
+                };
+                match (unwrap_ty(l.1), unwrap_ty(r.1)) {
                     (Ty::Is(DataType::Enum(id1)), Ty::Is(DataType::Enum(id2))) if id1 == id2 => {
                         let elem = DataType::Enum(id1);
                         let call = arrayfn::ArrayCall { f: arrayfn::ArrayFn::EnumRange(id1), args: vec![l.0, r.0], collation: Collation::default() };
@@ -1273,8 +1323,9 @@ impl<'a> Binder<'a> {
             // age(x) = age(dzisiaj o północy, x); zależy od daty, więc STABLE (nie do indeksu)
             ("age", 1) => {
                 let today = zone::to_local(started()).div_euclid(DAY) * DAY;
-                bound.insert(0, typed(Bound::Const(Value::Timestamp(today)), Ty::Is(DataType::Timestamp(6))));
-                let mut r = func::bind(name, bound).unwrap_or_else(|| Err(missing()));
+                let mut args = decay_args(bound);
+                args.insert(0, typed(Bound::Const(Value::Timestamp(today)), Ty::Is(DataType::Timestamp(6))));
+                let mut r = func::bind(name, args).unwrap_or_else(|| Err(missing()));
                 if let Ok((Bound::Call(c), _, _)) = &mut r {
                     c.stable = true;
                 }
@@ -1382,10 +1433,10 @@ impl<'a> Binder<'a> {
                 let r = bound.remove(1);
                 binary(BinOp::Mod, bound.remove(0), r).map_err(|_| missing())
             }
-            ("width_bucket", 2) => arrayfn::bind_call(name, bound), // wersja z tablicą progów
-            _ if func::is_function(name) => func::bind(name, bound).unwrap_or_else(|| Err(missing())),
-            _ if jsonfn::is_function(name) => jsonfn::bind_call(name, bound),
-            _ if arrayfn::is_function(name) => arrayfn::bind_call(name, bound),
+            ("width_bucket", 2) => arrayfn::bind_call(name, decay_args(bound)), // wersja z tablicą progów
+            _ if func::is_function(name) => func::bind(name, decay_args(bound)).unwrap_or_else(|| Err(missing())),
+            _ if jsonfn::is_function(name) => jsonfn::bind_call(name, decay_args(bound)),
+            _ if arrayfn::is_function(name) => arrayfn::bind_call(name, decay_args(bound)),
             _ if schema.is_some() => Err(missing()),
             _ => self.user_call(schema, name, CallArgs { args: bound, names: Vec::new(), variadic }, pos),
         }
@@ -1904,16 +1955,47 @@ impl<'a> Binder<'a> {
                 let Some(session) = self.session else {
                     return Err(sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()));
                 };
-                let Some(def) = session.resolve_type(name)? else {
+                let Some(ut) = session.resolve_type(name)? else {
                     return Err(sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()));
                 };
                 if let Some(r) = session.recorder() {
-                    r.user_type(&def.schema, &def.name, name);
+                    r.user_type(ut.schema(), ut.name(), name);
                 }
-                let d = DataType::Enum(def.id);
+                if *array && let super::catalog::UserType::Domain(d) = &ut && d.root_type.is_array() {
+                    return Err(sql_err_at("0A000", "arrays of domains over array types are not supported", name.pos()));
+                }
+                let d = ut.data_type();
                 Ok(if *array { d.array_of() } else { d })
             }
         }
+    }
+
+    /// Opakowuje wyrażenie w sprawdzenie ograniczeń domeny (gdy `to.has_domain()`).
+    pub(super) fn wrap_domain(&self, e: Bound, to: DataType, explicit: bool) -> Result<Bound> {
+        if !to.has_domain() {
+            return Ok(e);
+        }
+        let map = match self.session {
+            Some(s) => s.domain_map()?,
+            None => domain::current(),
+        };
+        let Some(map) = map else {
+            return Ok(Bound::Cast { expr: Box::new(e), to: to.storage_type(), explicit });
+        };
+        let (storage_type, is_array, elem_levels, levels, calls) = domain::bind_target(self.session, &map, to)?;
+        if elem_levels.is_empty() && levels.is_empty() {
+            return Ok(Bound::Cast { expr: Box::new(e), to: storage_type, explicit });
+        }
+        Ok(Bound::DomainCheck(Box::new(DomainCheckExpr {
+            expr: e,
+            to,
+            explicit,
+            storage_type,
+            is_array,
+            elem_levels,
+            levels,
+            calls,
+        })))
     }
 
     /// `x::typ`, `CAST(x AS typ)`. `ARRAY[...]::typ[]` przekazuje typ elementów do literałów w środku (jak w PostgreSQL).
@@ -1921,25 +2003,47 @@ impl<'a> Binder<'a> {
     fn cast(&self, expr: &Expr, to: &TypeName) -> Result<Typed> {
         let to = self.resolve_type_name(to)?;
         let e = match expr {
-            Expr::Array(list, pos) if to.element().is_some() => at(self.array(list, to.element().map(DataType::general)), *pos)?,
+            Expr::Array(list, pos) if to.element().is_some() => at(self.array(list, to.element().map(|e| e.storage_type().general())), *pos)?,
             e => self.bind(e)?,
         };
+        let storage_to = to.storage_type();
         let string = |t: DataType| t.is_string() || t.is_bits();
         let (e, ty, d) = match e.1 {
             // VARCHAR(n) i BIT(n) w jawnym rzutowaniu obcinają (bit także dopełnia), więc literał musi przejść przez `cast`
-            Ty::Unknown if to.is_string() => coerce(e, DataType::Text)?,
-            Ty::Unknown if to.is_bits() || to.element().is_some_and(string) => coerce(e, to.general())?,
-            _ => coerce(e, to)?,
+            Ty::Unknown if storage_to.is_string() => coerce(e, DataType::Text)?,
+            Ty::Unknown if storage_to.is_bits() || storage_to.element().is_some_and(string) => coerce(e, storage_to.general())?,
+            _ => coerce(e, storage_to)?,
         };
         match ty {
             Ty::Is(from) if can_cast(from, to, true) => {
                 zone::depends_on_types(from, to);
                 let d = if to.is_collatable() {
-                    if d == Derivation::None { Derivation::Default } else { d }
+                    if let DataType::Domain(id) = to
+                        && !matches!(d, Derivation::Explicit(_))
+                        && let Some(map) = domain::current()
+                    {
+                        let (cs, cn, coll) = domain::effective_collation(&map, id);
+                        if cn.is_some() {
+                            Derivation::from_column(cs.as_deref(), cn.as_deref(), &coll)
+                        } else if d == Derivation::None {
+                            Derivation::Default
+                        } else {
+                            d
+                        }
+                    } else if d == Derivation::None {
+                        Derivation::Default
+                    } else {
+                        d
+                    }
                 } else {
                     Derivation::None
                 };
-                Ok((Bound::Cast { expr: Box::new(e), to, explicit: true }, Ty::Is(to), d))
+                let b = if to.has_domain() {
+                    self.wrap_domain(e, to, true)?
+                } else {
+                    Bound::Cast { expr: Box::new(e), to, explicit: true }
+                };
+                Ok((b, Ty::Is(to), d))
             }
             Ty::Is(from) => {
                 let (fn_, tn) = (enum_type::display_type_name(from), enum_type::display_type_name(to));
@@ -2035,7 +2139,7 @@ impl<'a> Binder<'a> {
     /// Argument jednoargumentowego `+` lub `-`.
     fn sign(&self, e: &Expr, op: &str, pos: usize) -> Result<(Bound, DataType)> {
         match self.bind(e)? {
-            (e, Ty::Is(t), _) if t.is_number() || is_interval(t) => Ok((e, t.general())),
+            (e, Ty::Is(t), _) if t.is_number() || is_interval(t.storage_type()) => Ok((e, t.storage_type().general())),
             (_, Ty::Unknown, _) => Err(sql_err_at("42725", format!("operator is not unique: {op} unknown"), pos)),
             (_, t, _) => Err(no_match(format!("operator does not exist: {op} {}", t.name())).or_at(pos)),
         }
@@ -2048,7 +2152,7 @@ impl<'a> Binder<'a> {
     /// Wyrażenie, które musi być logiczne (WHERE, AND, NOT...).
     pub fn boolean(&self, e: &Expr, what: &str) -> Result<Bound> {
         match coerce(self.bind(e)?, DataType::Boolean)? {
-            (e, Ty::Is(DataType::Boolean), _) => Ok(e),
+            (e, Ty::Is(t), _) if t.storage_type() == DataType::Boolean => Ok(e),
             (_, t, _) => Err(sql_err("42804", format!("argument of {what} must be type boolean, not type {}", t.name()))),
         }
     }
@@ -2064,19 +2168,28 @@ impl<'a> Binder<'a> {
 
     /// Wyrażenie przypisywane do kolumny (INSERT, UPDATE, DEFAULT).
     pub fn assign(&self, e: &Expr, column: &str, ty: DataType) -> Result<Bound> {
-        assign(self.bind(e)?, column, ty)
+        let bound = self.bind(e)?;
+        if ty.has_domain() {
+            let b = assign(bound, column, ty)?;
+            return match b {
+                Bound::Cast { expr, to, explicit } => self.wrap_domain(*expr, to, explicit),
+                other => self.wrap_domain(other, ty, false),
+            };
+        }
+        assign(bound, column, ty)
     }
 }
 
 /// Dopasowuje wyrażenie do typu kolumny, do której trafi.
 pub fn assign(e: Typed, column: &str, ty: DataType) -> Result<Bound> {
-    match coerce(e, ty)? {
+    let storage = ty.storage_type();
+    match coerce(e, storage)? {
         (e, Ty::Is(from), _) if can_cast(from, ty, false) => {
             Ok(if from == ty { e } else { Bound::Cast { expr: Box::new(e), to: ty, explicit: false } })
         }
         (_, Ty::Is(from), _) => Err(sql_err(
             "42804",
-            format!("column \"{column}\" is of type {} but expression is of type {}", ty.base_name(), from.base_name()),
+            format!("column \"{column}\" is of type {} but expression is of type {}", enum_type::display_type_name(ty), enum_type::display_type_name(from)),
         )),
         (_, Ty::Unknown, _) => unreachable!("coerce gives every literal a type"),
     }
@@ -2123,6 +2236,12 @@ fn bitwise(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
 fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     let types = (l.1, r.1);
     let missing = || no_operator(op.symbol(), types.0, types.1);
+    let decay = |t: Ty| match t {
+        Ty::Is(d) if d.has_domain() => Ty::Is(d.storage_type()),
+        t => t,
+    };
+    let l = (l.0, decay(l.1), l.2);
+    let r = (r.0, decay(r.1), r.2);
     let jsonb = Ty::Is(DataType::Jsonb);
     if vecfn::handles_op(op, l.1, r.1) {
         return vecfn::bind_op(op, l, r);
@@ -2499,6 +2618,11 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
         Bound::Vec(c) => Cow::Owned(vecfn::eval_vec(c, row, cx)?),
         Bound::Array(c) => Cow::Owned(arrayfn::eval_array(c, row, cx)?),
         Bound::User(c) => Cow::Owned(routine::eval_call(c, row, cx)?),
+        Bound::DomainCheck(d) => {
+            let v = cast(eval(&d.expr, row, cx)?.into_owned(), d.storage_type, d.explicit)?;
+            domain::check_value(&v, d.is_array, &d.elem_levels, &d.levels, cx)?;
+            Cow::Owned(v)
+        }
         _ => unreachable!("handled in eval"),
     })
 }

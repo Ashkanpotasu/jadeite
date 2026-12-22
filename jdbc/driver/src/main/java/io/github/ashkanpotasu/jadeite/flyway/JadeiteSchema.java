@@ -30,7 +30,14 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
                 && jdbcTemplate.queryForInt("SELECT count(*) FROM information_schema.sequences WHERE sequence_schema = ?", name) == 0
                 && materializedViews().isEmpty()
                 && routines().isEmpty()
+                && domains().isEmpty()
                 && enums().isEmpty();
+    }
+
+    /** Domeny użytkownika w schemacie. */
+    private List<String> domains() throws SQLException {
+        return jdbcTemplate.queryForStringList(
+                "SELECT domain_name FROM information_schema.domains WHERE domain_schema = ? ORDER BY domain_name", name);
     }
 
     /** Typy {@code ENUM} schematu (udostępniane przez {@code getUDTs} w zakresie katalogowym). */
@@ -127,6 +134,9 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
         for (String s : jdbcTemplate.queryForStringList(
                 "SELECT sequence_name FROM information_schema.sequences WHERE sequence_schema = ?", name)) {
             jdbcTemplate.execute("DROP SEQUENCE " + database.quote(name, s));
+        }
+        for (String d : domains()) {
+            jdbcTemplate.execute("DROP DOMAIN IF EXISTS " + database.quote(name, d) + " CASCADE");
         }
         for (String t : enums()) {
             jdbcTemplate.execute("DROP TYPE IF EXISTS " + database.quote(name, t) + " CASCADE");

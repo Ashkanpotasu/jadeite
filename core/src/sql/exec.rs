@@ -16,6 +16,7 @@ use super::catalog::{self, Sequence, Table, View};
 use super::codec::{Columns, Entries, decode_columns_into, decode_row, encode_row, encode_row_into, index_entries, index_entry, index_entry_into, index_target, part_values, patch_row_into, push_key_collated, row_key, row_key_into};
 use super::collation::{Collation, Derivation};
 use super::ddl::{self, join_names};
+use super::domain::{self, BoundDomainLevel, DomainMap};
 use super::enum_type::{self, EnumMap};
 use super::matview;
 use super::expr::{Binder, Bound, Lookup, Merged, RunSubquery, ScopeTable, Session, Subqueries, Subquery, Ty, assign, eval, eval_bool, typed};
@@ -88,6 +89,8 @@ pub struct Rows<'a> {
     zone: Option<Arc<SessionZone>>,
     /// Mapa typów `ENUM` z chwili wykonania zapytania (do nazw kolumn i leniwego czytania).
     enums: Option<Arc<EnumMap>>,
+    /// Mapa domen z chwili wykonania zapytania (do leniwego czytania i protokołu).
+    domains: Option<Arc<DomainMap>>,
 }
 
 enum State<'a> {
@@ -100,7 +103,7 @@ enum State<'a> {
 impl<'a> Rows<'a> {
     pub(crate) fn ready(columns: Arc<[ColumnInfo]>, rows: Vec<Vec<Value>>) -> Rows<'a> {
         let rows: Vec<Row> = rows.into_iter().map(|values| Row { columns: columns.clone(), values }).collect();
-        Rows { columns, state: State::Ready(rows.into_iter()), zone: None, enums: enum_type::current() }
+        Rows { columns, state: State::Ready(rows.into_iter()), zone: None, enums: enum_type::current(), domains: domain::current() }
     }
 
     /// Ten sam wynik ze strefą sesji.
@@ -123,13 +126,14 @@ impl<'a> Rows<'a> {
     /// Nazwa bazowa typu `ENUM` do protokołu JDBC (np. `mood` dla `mood` i `mood[]`).
     #[doc(hidden)]
     pub fn wire_type_name(&self, ty: DataType) -> Option<String> {
-        enum_type::wire_type_name_in(self.enums.as_deref(), ty)
+        let storage = domain::storage_type_in(self.domains.as_deref(), ty);
+        enum_type::wire_type_name_in(self.enums.as_deref(), storage)
     }
 
-    /// Mapa typów `ENUM` tego wyniku (używana przez FFI dla buforowanych kursorów).
+    /// Mapa typów użytkownika tego wyniku (używana przez FFI dla buforowanych kursorów).
     #[doc(hidden)]
     pub fn enums(&self) -> enum_type::RowsEnums {
-        enum_type::RowsEnums(self.enums.clone())
+        enum_type::RowsEnums::new(self.enums.clone(), self.domains.clone())
     }
 
     pub fn columns(&self) -> &[ColumnInfo] {
@@ -144,9 +148,9 @@ impl<'a> Rows<'a> {
 
     /// Liczy wszystkie wiersze od razu i uwalnia źródło danych.
     pub(crate) fn into_ready<'b>(self) -> Result<Rows<'b>> {
-        let (columns, zone, enums) = (self.columns.clone(), self.zone.clone(), self.enums.clone());
+        let (columns, zone, enums, domains) = (self.columns.clone(), self.zone.clone(), self.enums.clone(), self.domains.clone());
         let rows: Vec<Row> = self.collect::<Result<_>>()?;
-        Ok(Rows { columns, state: State::Ready(rows.into_iter()), zone, enums })
+        Ok(Rows { columns, state: State::Ready(rows.into_iter()), zone, enums, domains })
     }
 }
 
@@ -162,6 +166,7 @@ impl Iterator for Rows<'_> {
                 // UTC jest zwykle już ustawione, a zmiana strefy kosztuje
                 let _zone = (self.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&self.zone));
                 let _enums = self.enums.as_ref().map(|_| enum_type::enter(self.enums.clone()));
+                let _domains = self.domains.as_ref().map(|_| domain::enter(self.domains.clone()));
                 r.1.next(&r.0).transpose()
             }
         };
@@ -675,14 +680,14 @@ pub(crate) fn select<'a>(mut source: Source<'a>, shared: &'a Shared, env: Env, p
     if p.reusable && !env.private && env.ctes.is_none() && env.vars.is_none() {
         let known = shared_plan(&mut source, env, p, s)?;
         let running = (cx(source, Cow::Owned(env.params.to_vec())), Query::new(known.plan.clone()));
-        return Ok((Rows { columns: known.columns.clone(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current() }, Used::default()));
+        return Ok((Rows { columns: known.columns.clone(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current() }, Used::default()));
     }
     let session = Session::new(&mut source, &env.shared.objects, env.private, writer).with_search_path(env.search_path());
     let (session, points) = if writer { let (s, p) = session.with_points(); (s, Some(p)) } else { (session, None) };
     let (plan, columns) = plan::select(env.context(&session), s, &[])?;
     let sequences = session.into_used();
     let running = (cx(source, Cow::Borrowed(&[])), Query::new(Arc::new(plan)));
-    Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current() }, Used { sequences, points }))
+    Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current() }, Used { sequences, points }))
 }
 
 /// `WITH` ze zmianami danych: na liście (18c), jako główna instrukcja (`body`, 0.7.0) albo tu i tu. Jak w PostgreSQL
@@ -715,7 +720,7 @@ fn with_changes(w: &mut WriteView, env: Env, s: &Select, body: Option<&Statement
                 (plan, columns, local_pts)
             };
             let running = (env.cx_rw(&mut read, w), Query::new(Arc::new(plan)));
-            let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current() }.into_ready()?;
+            let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current() }.into_ready()?;
             points = local_pts;
             Outcome { count: 0, rows: Some(rows), derivs: Vec::new() }
         }
@@ -882,6 +887,11 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::CreateType { name, labels } => ddl::create_type(w, env, name, labels)?,
         Statement::AlterType { name, action } => ddl::alter_type(w, env, name, action)?,
         Statement::DropType { names, if_exists, cascade } => ddl::drop_type(w, env, names, *if_exists, *cascade)?,
+        Statement::CreateDomain { name, ty, collation, default, not_null, checks } => {
+            ddl::create_domain(w, env, name, ty, collation.as_ref(), default.as_ref(), *not_null, checks)?
+        }
+        Statement::AlterDomain { name, action } => ddl::alter_domain(w, env, name, action)?,
+        Statement::DropDomain { names, if_exists, cascade } => ddl::drop_domain(w, env, names, *if_exists, *cascade)?,
         Statement::CreateTable(c) => ddl::create_table(w, env, c)?,
         Statement::DropTable { names, if_exists, cascade } => {
             ddl::drop_tables(w, env, names, *if_exists, *cascade)?;
@@ -1060,10 +1070,11 @@ pub(super) fn failing_row(row: &[Value]) -> String {
     format!("Failing row contains ({}).", row.iter().map(cut).collect::<Vec<_>>().join(", "))
 }
 
-/// Warunki CHECK tabeli gotowe do policzenia, w kolejności `Table::checks`.
+/// Warunki CHECK tabeli gotowe do policzenia, w kolejności `Table::checks`, oraz ograniczenia kolumn domenowych.
 #[derive(Default)]
 pub(super) struct Checks {
     list: Vec<Bound>,
+    domains: Vec<(usize, bool, Vec<BoundDomainLevel>, Vec<BoundDomainLevel>)>,
     /// Któryś woła funkcję użytkownika.
     calls: bool,
 }
@@ -1071,7 +1082,19 @@ pub(super) struct Checks {
 impl Checks {
     pub fn new(list: Vec<Bound>) -> Checks {
         let calls = list.iter().any(routine::is_used);
-        Checks { list, calls }
+        Checks { list, domains: Vec::new(), calls }
+    }
+
+    /// Sprawdza ograniczenia domenowe kolumn wiersza (np. w `ddl::rebuild`).
+    pub fn check_domains(&self, w: &mut WriteView, env: Env, row: &[Value]) -> Result<()> {
+        if self.domains.is_empty() {
+            return Ok(());
+        }
+        let cx = self.calls.then(|| env.cx_read_only(Source::Borrowed(w)));
+        for (col_i, is_array, elem_levels, levels) in &self.domains {
+            domain::check_value(&row[*col_i], *is_array, elem_levels, levels, cx.as_ref().map(|c| c as _))?;
+        }
+        Ok(())
     }
 
     /// Numer pierwszego warunku, którego wiersz nie spełnia (NULL przechodzi).
@@ -1087,10 +1110,18 @@ impl Checks {
 }
 
 fn check_row(w: &mut WriteView, env: Env, t: &Table, checks: &Checks, row: &[Value]) -> Result<()> {
-    check_row_slice(w, env, t, &checks.list, checks.calls, row)
+    check_row_slice(w, env, t, &checks.list, &checks.domains, checks.calls, row)
 }
 
-fn check_row_slice(w: &mut WriteView, env: Env, t: &Table, checks: &[Bound], calls: bool, row: &[Value]) -> Result<()> {
+fn check_row_slice(
+    w: &mut WriteView,
+    env: Env,
+    t: &Table,
+    checks: &[Bound],
+    domains: &[(usize, bool, Vec<BoundDomainLevel>, Vec<BoundDomainLevel>)],
+    calls: bool,
+    row: &[Value],
+) -> Result<()> {
     let failed = |code, msg: String| {
         let mut e = sql_err(code, msg);
         set_detail(&mut e, failing_row(row));
@@ -1100,10 +1131,13 @@ fn check_row_slice(w: &mut WriteView, env: Env, t: &Table, checks: &[Bound], cal
         let msg = format!("null value in column \"{}\" of relation \"{}\" violates not-null constraint", c.name, t.name);
         return failed("23502", msg);
     }
-    if checks.is_empty() {
+    if checks.is_empty() && domains.is_empty() {
         return Ok(());
     }
     let cx = calls.then(|| env.cx_read_only(Source::Borrowed(w)));
+    for (col_i, is_array, elem_levels, levels) in domains {
+        domain::check_value(&row[*col_i], *is_array, elem_levels, levels, cx.as_ref().map(|c| c as _))?;
+    }
     for (i, e) in checks.iter().enumerate() {
         if eval_bool(e, row, cx.as_ref().map(|c| c as _))? == Some(false) {
             return failed("23514", format!("new row for relation \"{}\" violates check constraint \"{}\"", t.name, t.checks[i].name));
@@ -1113,14 +1147,30 @@ fn check_row_slice(w: &mut WriteView, env: Env, t: &Table, checks: &[Bound], cal
 }
 
 pub(super) fn bind_checks(w: &mut WriteView, t: &Table, env: Env) -> Result<Checks> {
-    if t.checks.is_empty() {
+    let has_domain = t.columns.iter().any(|c| c.ty.has_domain());
+    if t.checks.is_empty() && !has_domain {
         return Ok(Checks::default());
     }
     let tables = scope(&t.name, t);
     let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path());
     let b = Binder { tables: &tables, ..Binder::plain(&[], env.now, Some(&lookup)) };
     let _literals = zone::literals(zone::Literals::Utc);
-    t.checks.iter().map(|c| b.boolean(&c.expr, "CHECK")).collect::<Result<_>>().map(Checks::new)
+    let list: Vec<Bound> = t.checks.iter().map(|c| b.boolean(&c.expr, "CHECK")).collect::<Result<_>>()?;
+    let mut calls = list.iter().any(routine::is_used);
+    let mut domains = Vec::new();
+    if has_domain && let Some(dm) = lookup.domain_map()? {
+        for (i, col) in t.columns.iter().enumerate() {
+            if !col.ty.has_domain() {
+                continue;
+            }
+            let (_, is_array, elem_levels, levels, c_calls) = domain::bind_target(Some(&lookup), &dm, col.ty)?;
+            if !elem_levels.is_empty() || !levels.is_empty() {
+                calls |= c_calls;
+                domains.push((i, is_array, elem_levels, levels));
+            }
+        }
+    }
+    Ok(Checks { list, domains, calls })
 }
 
 pub(super) fn checked_key(t: &Table, row: &[Value]) -> Result<Vec<u8>> {
@@ -1227,7 +1277,7 @@ fn insert_targets(shape: &Table, names: Option<&[Name]>) -> Result<Vec<usize>> {
     Ok(out)
 }
 
-/// Wartość domyślna kolumny: z jej sekwencji, z DEFAULT albo NULL.
+/// Wartość domyślna kolumny: z jej sekwencji, z DEFAULT kolumny, z DEFAULT domeny albo NULL.
 pub(super) fn default_expr(b: &Binder, t: &Table, c: usize) -> Result<Bound> {
     let col = &t.columns[c];
     let b = Binder::plain(&[], b.now, b.session);
@@ -1237,7 +1287,17 @@ pub(super) fn default_expr(b: &Binder, t: &Table, c: usize) -> Result<Bound> {
             let _literals = zone::literals(zone::Literals::Utc);
             b.assign(e, &col.name, col.ty)
         }
-        _ => Ok(Bound::Const(Value::Null)),
+        _ => {
+            if let DataType::Domain(id) = col.ty
+                && let Some(dm) = domain::current()
+                && let Some(def_sql) = domain::effective_default(&dm, id)
+            {
+                let e = super::parser::parse_expr(&def_sql)?;
+                let _literals = zone::literals(zone::Literals::Utc);
+                return b.assign(&e, &col.name, col.ty);
+            }
+            Ok(Bound::Const(Value::Null))
+        }
     }
 }
 
@@ -2227,7 +2287,7 @@ fn is_pure_expr(e: &Bound) -> bool {
 }
 
 fn direct_insert_row(t: &Table, targets: &[usize], rows: &[Vec<Bound>], params: &[Value]) -> Option<Vec<Option<u32>>> {
-    if rows.len() != 1 || targets.len() != t.columns.len() {
+    if rows.len() != 1 || targets.len() != t.columns.len() || t.columns.iter().any(|c| c.ty.has_domain()) {
         return None;
     }
     let mut limits = Vec::with_capacity(t.columns.len());
@@ -2275,8 +2335,18 @@ fn shared_insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Option<Cha
         return Err(sql_err("42601", "INSERT has more target columns than expressions"));
     }
     targets.truncate(given);
-    // pominięte kolumny z DEFAULT lub IDENTITY idą zwykłą drogą (mogą używać sekwencji lub now())
-    if (0..t.columns.len()).any(|c| !targets.contains(&c) && (t.columns[c].default.is_some() || t.columns[c].identity.is_some() || t.columns[c].sequence.is_some())) {
+    // pominięte kolumny z DEFAULT, IDENTITY lub domeną z DEFAULT idą zwykłą drogą (mogą używać sekwencji lub now())
+    let dom_map = domain::current();
+    let has_domain_default = |ty: DataType| {
+        matches!(ty, DataType::Domain(id) if dom_map.as_deref().is_some_and(|m| domain::effective_default(m, id).is_some()))
+    };
+    if (0..t.columns.len()).any(|c| {
+        !targets.contains(&c)
+            && (t.columns[c].default.is_some()
+                || t.columns[c].identity.is_some()
+                || t.columns[c].sequence.is_some()
+                || has_domain_default(t.columns[c].ty))
+    }) {
         return Ok(None);
     }
     let session = Session::new(w, &env.shared.objects, false, true).with_search_path(env.search_path());
@@ -2314,7 +2384,16 @@ fn shared_insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Option<Cha
     if probe.get().is_some() {
         return Ok(None);
     }
-    Ok(Some(ChangeKind::Insert { table: t, targets, rows, checks: checks.list, checks_call: checks.calls, pure, direct_row }))
+    Ok(Some(ChangeKind::Insert {
+        table: t,
+        targets,
+        rows,
+        checks: checks.list,
+        checks_domains: checks.domains,
+        checks_call: checks.calls,
+        pure,
+        direct_row,
+    }))
 }
 
 fn shared_modify(w: &mut WriteView, env: Env, table: &TableRef, update: Option<&Update>, filter: Option<&Expr>) -> Result<Option<ChangeKind>> {
@@ -2337,8 +2416,8 @@ fn shared_modify(w: &mut WriteView, env: Env, table: &TableRef, update: Option<&
     }
     let keeps_old = set.as_ref().map_or(Ok(true), |(columns, _)| keeps_old(w, env, &t, columns))?;
     let patch = match &set {
-        // CHECK może czytać każdą kolumnę, a zbiór kolumn mieści ich 64
-        Some((_, exprs)) if !keeps_old && t.checks.is_empty() && t.columns.len() <= 64 => {
+        // CHECK może czytać każdą kolumnę, a zbiór kolumn mieści ich 64; domeny wymagają sprawdzeń ograniczeń
+        Some((_, exprs)) if !keeps_old && t.checks.is_empty() && t.columns.len() <= 64 && !t.columns.iter().any(|c| c.ty.has_domain()) => {
             let mut needed = vec![false; t.columns.len()];
             mark(&mut needed, exprs.iter().chain(&filter));
             Some(column_set(&needed))
@@ -2511,14 +2590,15 @@ fn write_cached_row(
     env: Env,
     t: &Arc<Table>,
     checks_list: &[Bound],
+    checks_domains: &[(usize, bool, Vec<BoundDomainLevel>, Vec<BoundDomainLevel>)],
     checks_call: bool,
     direct: Option<&[Value]>,
     next_id: &mut u64,
     sc: &mut ChangeScratch,
 ) -> Result<()> {
     let row = direct.unwrap_or(&sc.row);
-    if !checks_list.is_empty() || t.columns.iter().zip(row).any(|(c, v)| c.not_null && v.is_null()) {
-        check_row_slice(w, env, t, checks_list, checks_call, row)?;
+    if !checks_list.is_empty() || !checks_domains.is_empty() || t.columns.iter().zip(row).any(|(c, v)| c.not_null && v.is_null()) {
+        check_row_slice(w, env, t, checks_list, checks_domains, checks_call, row)?;
     }
     if t.primary_key.is_empty() {
         sc.key.clear();
@@ -2563,6 +2643,7 @@ fn insert_cached(
     targets: &[usize],
     rows: &[Vec<Bound>],
     checks_list: &[Bound],
+    checks_domains: &[(usize, bool, Vec<BoundDomainLevel>, Vec<BoundDomainLevel>)],
     checks_call: bool,
     pure: bool,
     direct_row: Option<&[Option<u32>]>,
@@ -2574,7 +2655,7 @@ fn insert_cached(
             && fits_direct(env.params, limits)
         {
             let row = &env.params[..limits.len()];
-            write_cached_row(w, env, t, checks_list, checks_call, Some(row), &mut next_id, sc)?;
+            write_cached_row(w, env, t, checks_list, checks_domains, checks_call, Some(row), &mut next_id, sc)?;
             if checks_fk {
                 let mut effects = Effects::default();
                 effects.written(t, std::iter::once((None, row)));
@@ -2600,7 +2681,7 @@ fn insert_cached(
                     }
                 };
             }
-            write_cached_row(w, env, t, checks_list, checks_call, None, &mut next_id, sc)?;
+            write_cached_row(w, env, t, checks_list, checks_domains, checks_call, None, &mut next_id, sc)?;
             count += 1;
             if checks_fk {
                 written.push(sc.row.clone());
@@ -2620,8 +2701,8 @@ fn insert_cached(
 /// Wykonuje zapamiętany INSERT, UPDATE lub DELETE – tak samo jak [`insert`], [`update`] i [`delete`], tylko bez wiązania.
 fn change(w: &mut WriteView, env: Env, c: &SharedChange) -> Result<Outcome> {
     let (table, filter, set, keeps_old, patch, pk_eq, pure) = match &c.kind {
-        ChangeKind::Insert { table, targets, rows, checks, checks_call, pure, direct_row } => {
-            return insert_cached(w, env, table, targets, rows, checks, *checks_call, *pure, direct_row.as_deref());
+        ChangeKind::Insert { table, targets, rows, checks, checks_domains, checks_call, pure, direct_row } => {
+            return insert_cached(w, env, table, targets, rows, checks, checks_domains, *checks_call, *pure, direct_row.as_deref());
         }
         ChangeKind::Modify { table, filter, set, keeps_old, patch, pk_eq, pure } => {
             (table, filter, set, *keeps_old, *patch, pk_eq.as_deref(), *pure)

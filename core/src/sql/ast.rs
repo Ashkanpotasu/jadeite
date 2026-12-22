@@ -87,6 +87,35 @@ pub enum AlterTypeAction {
     RenameTo(Name),
 }
 
+/// Rodzaj ograniczenia w `CREATE DOMAIN` / `ALTER DOMAIN ... ADD`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DomainConstraintKind {
+    NotNull,
+    Null,
+    Check(Expr, String),
+}
+
+/// Ograniczenie domeny z opcjonalną nazwą (`CONSTRAINT nazwa ...`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DomainConstraint {
+    pub name: Option<Name>,
+    pub kind: DomainConstraintKind,
+}
+
+/// Akcja w `ALTER DOMAIN`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterDomainAction {
+    SetDefault(Expr, String),
+    DropDefault,
+    SetNotNull,
+    DropNotNull,
+    AddConstraint { constraint: DomainConstraint, not_valid: bool },
+    DropConstraint { name: Name, if_exists: bool, cascade: bool },
+    RenameConstraint { old: Name, new: Name },
+    ValidateConstraint(Name),
+    RenameTo(Name),
+}
+
 /// Rodzaj obiektu w `ALTER ... SET SCHEMA`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaObjKind {
@@ -96,6 +125,7 @@ pub enum SchemaObjKind {
     Routine,
     Collation,
     Type,
+    Domain,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -290,6 +320,16 @@ pub enum Statement {
     CreateType { name: ObjectName, labels: Vec<String> },
     AlterType { name: ObjectName, action: AlterTypeAction },
     DropType { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
+    CreateDomain {
+        name: ObjectName,
+        ty: TypeName,
+        collation: Option<ObjectName>,
+        default: Option<(Expr, String)>,
+        not_null: bool,
+        checks: Vec<(Option<Name>, Expr, String)>,
+    },
+    AlterDomain { name: ObjectName, action: AlterDomainAction },
+    DropDomain { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     CreateTable(CreateTable),
     DropTable { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     /// `CREATE [OR REPLACE] VIEW nazwa [(kolumny)] AS zapytanie [WITH ... CHECK OPTION]`; `text` = tekst zapytania.

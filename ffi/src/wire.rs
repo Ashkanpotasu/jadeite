@@ -201,7 +201,7 @@ impl Out {
             }
             Value::Array(a) => {
                 self.u8(25);
-                let kind = elem_kind(a.element_type());
+                let kind = elem_kind(enums.storage_type(a.element_type()));
                 self.u8(kind);
                 if kind == 28 {
                     let name = enums.wire_type_name(a.element_type()).unwrap_or_else(|| "enum".into());
@@ -236,6 +236,7 @@ impl Out {
     }
 
     pub fn data_type_with(&mut self, ty: DataType, enums: &RowsEnums) {
+        let ty = enums.storage_type(ty);
         match ty {
             DataType::Boolean => self.u8(0),
             DataType::SmallInt => self.u8(1),

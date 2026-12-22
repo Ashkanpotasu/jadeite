@@ -33,7 +33,9 @@ fn remove(p: &std::path::Path) {
 const SETUP: &[&str] = &[
     "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
     "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
-    "CREATE TABLE mood_log (id INT PRIMARY KEY, m mood NOT NULL, tags mood[])",
+    "CREATE DOMAIN posint AS INT DEFAULT 1 CHECK (VALUE > 0)",
+    "CREATE DOMAIN non_empty AS TEXT NOT NULL CHECK (VALUE <> '')",
+    "CREATE TABLE mood_log (id INT PRIMARY KEY, m mood NOT NULL, tags mood[], score posint, note non_empty DEFAULT 'ok')",
     "CREATE INDEX mood_log_m ON mood_log (m)",
     "CREATE INDEX mood_log_tags ON mood_log USING gin (tags)",
     "INSERT INTO mood_log VALUES (1, 'sad', ARRAY['sad']::mood[]), (2, 'happy', ARRAY['ok','happy']::mood[])",
@@ -115,6 +117,10 @@ const QUERIES: &[&str] = &[
     "SELECT id, m FROM mood_log WHERE m >= 'ok' ORDER BY m",
     "SELECT id FROM mood_log WHERE tags @> ARRAY['ok']::mood[]",
     "SELECT enum_range(NULL::mood)",
+    "SELECT domain_name, data_type, domain_default FROM information_schema.domains ORDER BY domain_name",
+    "SELECT constraint_name, domain_name FROM information_schema.domain_constraints ORDER BY domain_name, constraint_name",
+    "SELECT domain_name, table_name, column_name FROM information_schema.column_domain_usage ORDER BY domain_name",
+    "SELECT id, score, note FROM mood_log ORDER BY id",
 ];
 
 const WRITES: &[&str] = &[
@@ -141,6 +147,9 @@ const WRITES: &[&str] = &[
     "CREATE TABLE fresh (x INT PRIMARY KEY)",
     "INSERT INTO aux.note VALUES (99, 'extra')",
     "REINDEX SCHEMA aux",
+    "ALTER DOMAIN posint SET DEFAULT 5",
+    "ALTER DOMAIN posint ADD CONSTRAINT posint_hi CHECK (VALUE < 1000)",
+    "ALTER DOMAIN posint DROP CONSTRAINT posint_hi",
 ];
 
 /// Baza ze wszystkimi rodzajami stron: drzewa tabel i indeksów (też z dużymi kluczami), przepełnienia,

@@ -856,4 +856,24 @@ class ServerTest {
             }
         }
     }
+
+    @Test
+    void domainsOverTcp() throws SQLException {
+        try (Connection c = open("domains.jdt"); Statement s = c.createStatement()) {
+            s.executeUpdate("CREATE DOMAIN posint AS INT CHECK (VALUE > 0)");
+            s.executeUpdate("CREATE TABLE score_row (id INT PRIMARY KEY, v posint, arr posint[])");
+            try (PreparedStatement ps = c.prepareStatement("INSERT INTO score_row VALUES (1, ?, ?)")) {
+                ps.setInt(1, 7);
+                ps.setArray(2, c.createArrayOf("posint", new Object[] {3, 4}));
+                ps.executeUpdate();
+            }
+            assertEquals("23514", assertThrows(SQLException.class,
+                    () -> s.executeUpdate("INSERT INTO score_row VALUES (2, -1, NULL)")).getSQLState());
+            try (ResultSet rs = s.executeQuery("SELECT v, arr FROM score_row")) {
+                assertTrue(rs.next());
+                assertEquals(7, rs.getInt(1));
+                assertArrayEquals(new Integer[] {3, 4}, (Integer[]) rs.getArray(2).getArray());
+            }
+        }
+    }
 }
