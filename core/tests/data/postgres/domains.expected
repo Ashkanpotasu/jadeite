@@ -1,0 +1,92 @@
+CREATE DOMAIN posint AS integer CHECK (VALUE > 0);	
+CREATE DOMAIN posint_def AS integer DEFAULT 7 CHECK (VALUE > 0);	
+CREATE DOMAIN posint_nn AS integer NOT NULL CHECK (VALUE > 0);	
+CREATE DOMAIN even_pos AS posint CHECK (VALUE % 2 = 0);	
+CREATE DOMAIN short_code AS varchar(5) CHECK (length(VALUE) >= 2);	
+SELECT 5::posint;	5
+SELECT 0::posint;	ERROR 23514
+SELECT NULL::posint;	<NULL>
+SELECT (-1)::posint;	ERROR 23514
+SELECT NULL::posint_nn;	ERROR 23502
+SELECT 4::even_pos;	4
+SELECT 3::even_pos;	ERROR 23514
+SELECT (-2)::even_pos;	ERROR 23514
+SELECT 'ab'::short_code;	ab
+SELECT 'a'::short_code;	ERROR 23514
+SELECT 'abcdef'::short_code;	abcde
+SELECT COALESCE(NULL, 5::posint);	5
+SELECT 5::posint + 3;	8
+CREATE TABLE d_items (id int PRIMARY KEY, n posint, d posint_def, e even_pos, s short_code);	
+INSERT INTO d_items (id, n, e, s) VALUES (1, 10, 4, 'hello');	
+SELECT id, n, d, e, s FROM d_items ORDER BY id;	1|10|7|4|hello
+INSERT INTO d_items (id, n, e, s) VALUES (2, 0, 4, 'hi');	ERROR 23514
+INSERT INTO d_items (id, n, e, s) VALUES (3, 1, 3, 'hi');	ERROR 23514
+INSERT INTO d_items (id, n, e, s) VALUES (4, 1, 2, 'x');	ERROR 23514
+INSERT INTO d_items (id, n, e, s) VALUES (5, 1, 2, 'toolong');	ERROR 22001
+INSERT INTO d_items (id, n, e, s) VALUES (6, NULL, NULL, NULL);	
+SELECT id, n, d FROM d_items ORDER BY id;	1|10|7\n6|<NULL>|7
+UPDATE d_items SET n = -5 WHERE id = 1;	ERROR 23514
+UPDATE d_items SET d = DEFAULT WHERE id = 1;	
+SELECT id, d FROM d_items WHERE id = 1;	1|7
+CREATE DOMAIN pos_arr AS integer[] CHECK (cardinality(VALUE) >= 1);	
+SELECT ARRAY[1, 2]::pos_arr;	{1,2}
+SELECT ARRAY[]::pos_arr;	ERROR 23514
+SELECT NULL::pos_arr;	<NULL>
+SELECT domain_schema, domain_name, data_type, domain_default, udt_name FROM information_schema.domains WHERE domain_schema = 'public' ORDER BY domain_name;	public|even_pos|USER-DEFINED|<NULL>|posint\npublic|pos_arr|integer[]|<NULL>|_int4\npublic|posint|integer|<NULL>|int4\npublic|posint_def|integer|7|int4\npublic|posint_nn|integer|<NULL>|int4\npublic|short_code|character varying|<NULL>|varchar
+SELECT table_name, column_name, data_type, domain_schema, domain_name, udt_name FROM information_schema.columns WHERE table_name = 'd_items' ORDER BY ordinal_position;	d_items|id|integer|<NULL>|<NULL>|int4\nd_items|n|integer|public|posint|int4\nd_items|d|integer|public|posint_def|int4\nd_items|e|USER-DEFINED|public|even_pos|posint\nd_items|s|character varying|public|short_code|varchar
+SELECT domain_schema, domain_name, table_name, column_name FROM information_schema.column_domain_usage WHERE table_schema = 'public' ORDER BY table_name, column_name;	public|posint_def|d_items|d\npublic|even_pos|d_items|e\npublic|posint|d_items|n\npublic|short_code|d_items|s
+ALTER DOMAIN posint ADD CONSTRAINT posint_max CHECK (VALUE <= 100);	
+INSERT INTO d_items (id, n) VALUES (10, 101);	ERROR 23514
+ALTER DOMAIN posint DROP CONSTRAINT posint_max;	
+ALTER DOMAIN posint DROP CONSTRAINT IF EXISTS missing_chk;	
+ALTER DOMAIN posint DROP CONSTRAINT missing_chk;	ERROR 42704
+ALTER DOMAIN posint_def SET DEFAULT 42;	
+INSERT INTO d_items (id, n) VALUES (11, 5);	
+SELECT id, d FROM d_items WHERE id = 11;	11|42
+ALTER DOMAIN posint_def DROP DEFAULT;	
+INSERT INTO d_items (id, n) VALUES (12, 5);	
+SELECT id, d FROM d_items WHERE id = 12;	12|<NULL>
+ALTER DOMAIN posint ADD CONSTRAINT posint_small CHECK (VALUE < 5) NOT VALID;	
+INSERT INTO d_items (id, n) VALUES (13, 10);	ERROR 23514
+ALTER DOMAIN posint VALIDATE CONSTRAINT posint_small;	ERROR 23514
+ALTER DOMAIN posint RENAME CONSTRAINT posint_small TO posint_lt5;	
+ALTER DOMAIN posint DROP CONSTRAINT posint_lt5;	
+ALTER DOMAIN posint SET NOT NULL;	ERROR 23502
+CREATE TABLE d_arrs (id int PRIMARY KEY, a posint[]);	
+INSERT INTO d_arrs VALUES (1, ARRAY[1, 2, 3]);	
+INSERT INTO d_arrs VALUES (2, NULL);	
+INSERT INTO d_arrs VALUES (3, ARRAY[1, -2]);	ERROR 23514
+SELECT id, a FROM d_arrs ORDER BY id;	1|{1,2,3}\n2|<NULL>
+CREATE DOMAIN dup_dom AS int;	
+CREATE DOMAIN dup_dom AS int;	ERROR 42710
+DROP DOMAIN posint;	ERROR 2BP01
+DROP DOMAIN IF EXISTS no_such_dom;	
+DROP DOMAIN no_such_dom;	ERROR 42704
+DROP DOMAIN dup_dom;	
+CREATE SCHEMA dsch;	
+CREATE DOMAIN dsch.tag_d AS text CHECK (VALUE <> '');	
+SELECT 'ok'::dsch.tag_d;	ok
+SELECT ''::dsch.tag_d;	ERROR 23514
+ALTER DOMAIN dsch.tag_d RENAME TO label_d;	
+SELECT 'ok'::dsch.label_d;	ok
+ALTER DOMAIN dsch.label_d SET SCHEMA public;	
+SELECT 'ok'::label_d;	ok
+DROP DOMAIN label_d;	
+DROP SCHEMA dsch;	
+CREATE TYPE d_mood AS ENUM ('sad', 'ok', 'happy');	
+CREATE DOMAIN good_mood AS d_mood CHECK (VALUE >= 'ok'::d_mood);	
+SELECT 'happy'::good_mood;	happy
+SELECT 'sad'::good_mood;	ERROR 23514
+SELECT enum_first(NULL::good_mood);	ERROR 42883
+SELECT enum_last(NULL::good_mood);	ERROR 42883
+SELECT enum_range(NULL::good_mood);	ERROR 42883
+DROP TYPE d_mood;	ERROR 2BP01
+DROP TYPE d_mood CASCADE;	
+DROP TABLE d_arrs;	
+DROP TABLE d_items;	
+DROP DOMAIN pos_arr;	
+DROP DOMAIN short_code;	
+DROP DOMAIN even_pos;	
+DROP DOMAIN posint_nn;	
+DROP DOMAIN posint_def;	
+DROP DOMAIN posint;	
