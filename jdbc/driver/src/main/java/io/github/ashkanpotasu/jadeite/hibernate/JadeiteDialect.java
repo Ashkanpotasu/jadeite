@@ -65,6 +65,15 @@ public class JadeiteDialect extends PostgreSQLDialect {
     }
 
     /**
+     * PostgreSQL dopisuje tu dwa polecenia {@code CREATE CAST (... ) WITH INOUT AS IMPLICIT}, których Jadeite nie obsługuje;
+     * zostawiamy samo {@code create type ... as enum (...)}.
+     */
+    @Override
+    public String[] getCreateEnumTypeCommand(String name, String[] values) {
+        return new String[] { super.getCreateEnumTypeCommand(name, values)[0] };
+    }
+
+    /**
      * PostgreSQL wycisza tu komunikaty „table does not exist, skipping” przed {@code DROP ... IF EXISTS}; Jadeite ich nie
      * wysyła i nie ma {@code SET}.
      */

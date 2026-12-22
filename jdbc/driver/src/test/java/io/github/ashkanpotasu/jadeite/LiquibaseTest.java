@@ -219,4 +219,11 @@ class LiquibaseTest {
         assertEquals(List.of(), column(url, "SELECT table_name FROM information_schema.tables WHERE table_schema = 'custom_app'"));
         assertEquals(List.of("7"), column(url, "SELECT id FROM public.untouched"));
     }
+
+    @Test
+    void enumTypeMigration() throws Exception {
+        String url = "jdbc:jadeite:" + dir.resolve("lb-enum.jdt");
+        runFile(url, "liquibase/enums.xml", null, "update", Map.of());
+        assertEquals(List.of("active"), column(url, "SELECT state FROM account WHERE id = 1"));
+    }
 }

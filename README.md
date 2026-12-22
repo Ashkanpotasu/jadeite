@@ -100,7 +100,7 @@ The [full list](https://ashkanpotasu.github.io/jadeite/features/) has the detail
 ## Main limitations
 
 - One transaction writes at a time; any number can read.
-- Not supported yet: temporary tables, enum types and domains, generated columns, `CREATE TABLE AS`, `DISTINCT ON`. There is no `pg_catalog`
+- Not supported yet: temporary tables, domains, generated columns, `CREATE TABLE AS`, `DISTINCT ON`. There is no `pg_catalog`
   and there are no roles.
 - The server speaks its own protocol, so psql and pgAdmin do not connect. DBeaver and DataGrip work with the driver JAR.
 - A key is at most 512 bytes. A value is at most 1 GiB and is held in memory whole.

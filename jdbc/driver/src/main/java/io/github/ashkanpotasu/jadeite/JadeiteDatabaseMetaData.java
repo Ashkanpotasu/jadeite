@@ -31,9 +31,9 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
 
     // ---- typy: nazwa PostgreSQL (udt_name) → java.sql.Types i rozmiar ----
 
-    /** Kod {@code java.sql.Types} dla kolumny z nazwą typu {@code udt} (zgodny z {@link JadeiteResultSetMetaData}). */
-    private static String jdbcType(String udt) {
-        return "CASE WHEN left(" + udt + ", 1) = '_' THEN 2003"
+    /** Kod {@code java.sql.Types} dla kolumny z nazwą typu {@code udt} i rodzajem {@code dataType} (zgodny z {@link JadeiteResultSetMetaData}). */
+    private static String jdbcType(String udt, String dataType) {
+        return "CASE WHEN " + dataType + " = 'ARRAY' THEN 2003"
                 + " WHEN " + udt + " = 'bool' THEN 16 WHEN " + udt + " = 'int2' THEN 5 WHEN " + udt + " = 'int4' THEN 4"
                 + " WHEN " + udt + " = 'int8' THEN -5 WHEN " + udt + " = 'float8' THEN 8 WHEN " + udt + " = 'float4' THEN 7"
                 + " WHEN " + udt + " IN ('text', 'varchar') THEN 12 WHEN " + udt + " = 'bpchar' THEN 1"
@@ -64,7 +64,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
     /** Część wspólna wyniku: od {@code FROM} kolumny {@code c} z {@code information_schema.columns}. */
     private static final String COLUMNS = "SELECT NULL::text AS \"TABLE_CAT\", c.table_schema AS \"TABLE_SCHEM\","
             + " c.table_name AS \"TABLE_NAME\", c.column_name AS \"COLUMN_NAME\","
-            + " " + jdbcType("c.udt_name") + " AS \"DATA_TYPE\", c.udt_name AS \"TYPE_NAME\","
+            + " " + jdbcType("c.udt_name", "c.data_type") + " AS \"DATA_TYPE\", c.udt_name AS \"TYPE_NAME\","
             + " " + columnSize("c.udt_name", "c.character_maximum_length", "c.numeric_precision") + " AS \"COLUMN_SIZE\","
             + " NULL::integer AS \"BUFFER_LENGTH\","
             + " " + decimalDigits("c.udt_name", "c.numeric_scale", "c.datetime_precision") + " AS \"DECIMAL_DIGITS\","
@@ -428,7 +428,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
                 + " r.routine_name AS \"PROCEDURE_NAME\", " + colName + " AS \"COLUMN_NAME\","
                 + " CASE p.parameter_mode WHEN 'INOUT' THEN " + procedureColumnInOut + " WHEN 'OUT' THEN " + procedureColumnOut
                 + " ELSE " + procedureColumnIn + " END::smallint AS \"COLUMN_TYPE\","
-                + " " + jdbcType("p.udt_name") + " AS \"DATA_TYPE\", p.udt_name AS \"TYPE_NAME\","
+                + " " + jdbcType("p.udt_name", "p.data_type") + " AS \"DATA_TYPE\", p.udt_name AS \"TYPE_NAME\","
                 + " " + columnSize("p.udt_name", "NULL::integer", "NULL::integer") + " AS \"PRECISION\","
                 + " " + columnSize("p.udt_name", "NULL::integer", "NULL::integer") + " AS \"LENGTH\","
                 + " " + decimalDigits("p.udt_name", "NULL::integer", "NULL::integer") + "::smallint AS \"SCALE\","
@@ -451,7 +451,10 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
     public ResultSet getFunctions(String catalog, String schemaPattern, String functionNamePattern) throws SQLException {
         Query q = new Query("SELECT NULL::text AS \"FUNCTION_CAT\", r.routine_schema AS \"FUNCTION_SCHEM\","
                 + " r.routine_name AS \"FUNCTION_NAME\", NULL::text AS \"REMARKS\","
-                + " CASE WHEN r.data_type IN ('record', 'USER-DEFINED') THEN " + functionReturnsTable + " ELSE " + functionNoTable
+                + " CASE WHEN r.data_type = 'record' OR (r.data_type = 'USER-DEFINED' AND EXISTS ("
+                + "   SELECT 1 FROM information_schema.tables t"
+                + "   WHERE t.table_schema = r.type_udt_schema AND t.table_name = r.type_udt_name"
+                + " )) THEN " + functionReturnsTable + " ELSE " + functionNoTable
                 + " END::smallint AS \"FUNCTION_TYPE\", r.specific_name AS \"SPECIFIC_NAME\""
                 + " FROM information_schema.routines r WHERE r.routine_type = 'FUNCTION'");
         if (!catalogMatches(catalog)) {
@@ -467,7 +470,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
         String ret = "SELECT NULL::text AS \"FUNCTION_CAT\", r.routine_schema AS \"FUNCTION_SCHEM\","
                 + " r.routine_name AS \"FUNCTION_NAME\", 'returnValue'::text AS \"COLUMN_NAME\","
                 + " " + functionReturn + "::smallint AS \"COLUMN_TYPE\","
-                + " " + jdbcType("r.type_udt_name") + " AS \"DATA_TYPE\", r.type_udt_name AS \"TYPE_NAME\","
+                + " " + jdbcType("r.type_udt_name", "r.data_type") + " AS \"DATA_TYPE\", r.type_udt_name AS \"TYPE_NAME\","
                 + " " + columnSize("r.type_udt_name", "NULL::integer", "NULL::integer") + " AS \"PRECISION\","
                 + " " + columnSize("r.type_udt_name", "NULL::integer", "NULL::integer") + " AS \"LENGTH\","
                 + " " + decimalDigits("r.type_udt_name", "NULL::integer", "NULL::integer") + "::smallint AS \"SCALE\","
@@ -476,7 +479,11 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
                 + " NULL::integer AS \"CHAR_OCTET_LENGTH\", 0 AS \"ORDINAL_POSITION\","
                 + " ''::text AS \"IS_NULLABLE\", r.specific_name AS \"SPECIFIC_NAME\""
                 + " FROM information_schema.routines r"
-                + " WHERE r.routine_type = 'FUNCTION' AND r.data_type IS NOT NULL AND r.data_type NOT IN ('void', 'record', 'USER-DEFINED')"
+                + " WHERE r.routine_type = 'FUNCTION' AND r.data_type IS NOT NULL AND r.data_type NOT IN ('void', 'record')"
+                + " AND NOT (r.data_type = 'USER-DEFINED' AND EXISTS ("
+                + "   SELECT 1 FROM information_schema.tables t"
+                + "   WHERE t.table_schema = r.type_udt_schema AND t.table_name = r.type_udt_name"
+                + " ))"
                 + " AND NOT EXISTS (SELECT 1 FROM information_schema.parameters p WHERE p.specific_name = r.specific_name"
                 + "   AND p.specific_schema = r.specific_schema"
                 + "   AND p.parameter_mode IN ('OUT', 'INOUT'))";
@@ -484,7 +491,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
                 + " r.routine_name AS \"FUNCTION_NAME\", " + colName + " AS \"COLUMN_NAME\","
                 + " CASE p.parameter_mode WHEN 'INOUT' THEN " + functionColumnInOut + " WHEN 'OUT' THEN " + functionColumnOut
                 + " ELSE " + functionColumnIn + " END::smallint AS \"COLUMN_TYPE\","
-                + " " + jdbcType("p.udt_name") + " AS \"DATA_TYPE\", p.udt_name AS \"TYPE_NAME\","
+                + " " + jdbcType("p.udt_name", "p.data_type") + " AS \"DATA_TYPE\", p.udt_name AS \"TYPE_NAME\","
                 + " " + columnSize("p.udt_name", "NULL::integer", "NULL::integer") + " AS \"PRECISION\","
                 + " " + columnSize("p.udt_name", "NULL::integer", "NULL::integer") + " AS \"LENGTH\","
                 + " " + decimalDigits("p.udt_name", "NULL::integer", "NULL::integer") + "::smallint AS \"SCALE\","
@@ -532,7 +539,27 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public ResultSet getUDTs(String catalog, String schemaPattern, String typeNamePattern, int[] types) throws SQLException {
-        return empty("TYPE_CAT", "TYPE_SCHEM", "TYPE_NAME", "CLASS_NAME", "DATA_TYPE", "REMARKS", "BASE_TYPE");
+        boolean wantOther = types == null;
+        if (types != null) {
+            for (int t : types) {
+                if (t == java.sql.Types.OTHER) {
+                    wantOther = true;
+                    break;
+                }
+            }
+        }
+        if (!wantOther) {
+            return empty("TYPE_CAT", "TYPE_SCHEM", "TYPE_NAME", "CLASS_NAME", "DATA_TYPE", "REMARKS", "BASE_TYPE");
+        }
+        Query q = new Query("SELECT NULL::text AS \"TYPE_CAT\", user_defined_type_schema AS \"TYPE_SCHEM\","
+                + " user_defined_type_name AS \"TYPE_NAME\", ''::text AS \"CLASS_NAME\","
+                + " " + java.sql.Types.OTHER + "::integer AS \"DATA_TYPE\", NULL::text AS \"REMARKS\","
+                + " NULL::smallint AS \"BASE_TYPE\""
+                + " FROM information_schema.user_defined_types WHERE user_defined_type_category = 'ENUM'");
+        if (!catalogMatches(catalog)) {
+            q.and("false");
+        }
+        return q.like("user_defined_type_schema", schemaPattern).like("user_defined_type_name", typeNamePattern).run("5, 2, 3");
     }
 
     @Override

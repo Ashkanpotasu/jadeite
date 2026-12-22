@@ -79,6 +79,8 @@ pub struct Recorder {
     func_calls: RefCell<Vec<(usize, String, String)>>,
     /// Sortowania użytkownika: (pozycja, schemat, nazwa).
     collations: RefCell<Vec<(usize, String, String)>>,
+    /// Typy użytkownika (`ENUM`): (pozycja, schemat, nazwa).
+    types: RefCell<Vec<(usize, String, String)>>,
 }
 
 impl Recorder {
@@ -131,6 +133,13 @@ impl Recorder {
     pub fn collation(&self, c: &NamedCollation, name: &ObjectName) {
         if self.active() && c.schema != "pg_catalog" {
             self.collations.borrow_mut().push((name.pos(), c.schema.clone(), c.name.clone()));
+        }
+    }
+
+    /// Użycie typu użytkownika (np. `x::mood`): utrwalamy schemat i nazwę typu.
+    pub fn user_type(&self, schema: &str, name: &str, ast_name: &ObjectName) {
+        if self.active() {
+            self.types.borrow_mut().push((ast_name.pos(), schema.to_string(), name.to_string()));
         }
     }
 
@@ -278,6 +287,11 @@ pub(super) fn normalize(text: &str, rec: &Recorder) -> Result<String> {
             edits.push((start, end, qualified_ident(schema, name)));
         }
     }
+    for (pos, schema, name) in rec.types.borrow().iter() {
+        if let Ok((start, end)) = relation_span(&tokens, *pos) {
+            edits.push((start, end, qualified_ident(schema, name)));
+        }
+    }
     apply(text, edits)
 }
 
@@ -341,6 +355,9 @@ pub fn create_view(
             return Err(sql_err_at("42809", format!("\"{rel}\" is not a view"), name.name.pos));
         }
         return Err(sql_err_at("42P07", format!("relation \"{rel}\" already exists"), name.name.pos));
+    }
+    if old.is_none() && catalog::type_exists(&mut *w, &schema, rel)? {
+        return Err(sql_err_at("42710", format!("type \"{rel}\" already exists"), name.name.pos));
     }
     if old.is_some() && !or_replace {
         return Err(sql_err_at("42P07", format!("relation \"{rel}\" already exists"), name.name.pos));
@@ -624,6 +641,11 @@ pub fn before_schema_rename(w: &mut WriteView, env: Env, old_schema: &str, new_s
                 edits.push((start, end, qualified_ident(new_schema, n)));
             }
         }
+        for (pos, _s, n) in rec.types.borrow().iter().filter(|(_, s, _)| s == old_schema) {
+            if let Ok((start, end)) = relation_span(&tokens, *pos) {
+                edits.push((start, end, qualified_ident(new_schema, n)));
+            }
+        }
         let dep_changed = v.deps.iter().any(|d| d.schema == old_schema);
         if edits.is_empty() && !dep_changed {
             continue;
@@ -655,6 +677,43 @@ pub fn before_function_set_schema(w: &mut WriteView, env: Env, old_schema: &str,
         for (pos, _s, n) in rec.func_calls.borrow().iter().filter(|(_, s, n)| s == old_schema && n == name) {
             if let Ok((start, end)) = relation_span(&tokens, *pos) {
                 edits.push((start, end, qualified_ident(new_schema, n)));
+            }
+        }
+        if edits.is_empty() {
+            continue;
+        }
+        let text = apply(&v.text, edits)?;
+        let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), v.deps.clone(), v.check, v.materialized)
+            .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
+        catalog::save_view(w, &view.with_triggers(v.triggers.clone()))?;
+    }
+    Ok(())
+}
+
+/// Poprawia odwołania do przenoszonego typu użytkownika w tekstach widoków.
+pub fn before_type_set_schema(w: &mut WriteView, env: Env, old_schema: &str, name: &str, new_schema: &str) -> Result<()> {
+    rewrite_type_refs(w, env, old_schema, name, new_schema, name)
+}
+
+/// Poprawia odwołania do przemianowanego typu użytkownika w tekstach widoków.
+pub fn before_type_rename(w: &mut WriteView, env: Env, schema: &str, old_name: &str, new_name: &str) -> Result<()> {
+    rewrite_type_refs(w, env, schema, old_name, schema, new_name)
+}
+
+fn rewrite_type_refs(w: &mut WriteView, env: Env, old_schema: &str, old_name: &str, new_schema: &str, new_name: &str) -> Result<()> {
+    let views = catalog::load_all_views(&mut *w)?;
+    for v in &views {
+        let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
+        let _literals = zone::literals(zone::Literals::Utc);
+        if plan::select(env.context(&session), &v.query, &[]).is_err() {
+            continue;
+        }
+        let rec = session.into_recorder();
+        let tokens = tokenize(&v.text)?;
+        let mut edits = Vec::new();
+        for (pos, _s, _n) in rec.types.borrow().iter().filter(|(_, s, n)| s == old_schema && n == old_name) {
+            if let Ok((start, end)) = relation_span(&tokens, *pos) {
+                edits.push((start, end, qualified_ident(new_schema, new_name)));
             }
         }
         if edits.is_empty() {
@@ -778,6 +837,9 @@ pub fn alter_view(
         None => {
             if catalog::name_taken(&mut *w, &v.schema, &new.text)? {
                 return Err(sql_err_at("42P07", format!("relation \"{}\" already exists", new.text), new.pos));
+            }
+            if catalog::type_exists(&mut *w, &v.schema, &new.text)? {
+                return Err(sql_err_at("42710", format!("type \"{}\" already exists", new.text), new.pos));
             }
             before_rename(w, env, &v.schema, &v.name, None, &new.text)?;
             let v = catalog::load_view(&mut *w, &v.schema, &v.name)?.ok_or_else(|| sql_err("XX000", "view disappeared"))?;

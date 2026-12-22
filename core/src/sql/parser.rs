@@ -924,7 +924,7 @@ impl<'a> Parser<'a> {
 
     /// Typ kolumny albo rzutowania; `typ[]`, `typ[n][]`, `typ ARRAY`, `typ ARRAY[n]` to tablica (rozmiary
     /// i liczba wymiarów nic nie zmieniają – jak w PostgreSQL).
-    fn type_name(&mut self) -> Result<DataType> {
+    fn type_name(&mut self) -> Result<TypeName> {
         let ty = self.base_type()?;
         let mut array = false;
         if self.eat_kw("array") {
@@ -949,11 +949,37 @@ impl<'a> Parser<'a> {
         self.expect_op("]")
     }
 
-    fn base_type(&mut self) -> Result<DataType> {
+    fn base_type(&mut self) -> Result<TypeName> {
         let pos = self.pos();
-        let (Tok::Word(word) | Tok::Quoted(word)) = self.peek().clone() else { return Err(self.unexpected()) };
+        let tok = self.peek().clone();
+        let (Tok::Word(word) | Tok::Quoted(word)) = tok else { return Err(self.unexpected()) };
+        let quoted = matches!(self.peek(), Tok::Quoted(_));
+        if !quoted && RESERVED.contains(&word.as_str()) {
+            return Err(self.unexpected());
+        }
         self.advance();
-        let ty = match word.as_str() {
+        if self.eat_op(".") {
+            let schema_name = Name { text: word, pos };
+            if schema_name.text == "pg_catalog" {
+                let bpos = self.pos();
+                let (Tok::Word(bword) | Tok::Quoted(bword)) = self.peek().clone() else { return Err(self.unexpected()) };
+                self.advance();
+                if let Some(ty) = self.builtin_type(&bword, bpos)? {
+                    return Ok(TypeName::Builtin(ty));
+                }
+                return Ok(TypeName::Custom { name: ObjectName::qualified(schema_name, Name { text: bword, pos: bpos }), array: false });
+            }
+            let type_name = self.name()?;
+            return Ok(TypeName::Custom { name: ObjectName::qualified(schema_name, type_name), array: false });
+        }
+        if let Some(ty) = self.builtin_type(&word, pos)? {
+            return Ok(TypeName::Builtin(ty));
+        }
+        Ok(TypeName::Custom { name: ObjectName::unqualified(Name { text: word, pos }), array: false })
+    }
+
+    fn builtin_type(&mut self, word: &str, pos: usize) -> Result<Option<DataType>> {
+        let ty = match word {
             "boolean" | "bool" => DataType::Boolean,
             "smallint" | "int2" => DataType::SmallInt,
             "integer" | "int" | "int4" => DataType::Integer,
@@ -993,7 +1019,7 @@ impl<'a> Parser<'a> {
                     }
                     Some((n, _)) => Some(n),
                 };
-                match word.as_str() {
+                match word {
                     "vector" => DataType::Vector(n),
                     "halfvec" => DataType::HalfVec(n),
                     _ => DataType::SparseVec(n),
@@ -1016,7 +1042,7 @@ impl<'a> Parser<'a> {
                 if !zone {
                     self.eat_kws(&["without", "time", "zone"]);
                 }
-                match (word.as_str(), zone) {
+                match (word, zone) {
                     ("time", false) => DataType::Time(p),
                     ("time", true) => return Err(sql_err_at("0A000", "type \"timetz\" is not supported yet", pos)),
                     (_, false) => DataType::Timestamp(p),
@@ -1032,13 +1058,9 @@ impl<'a> Parser<'a> {
             w if FUTURE_TYPES.contains(&w) => {
                 return Err(sql_err_at("0A000", format!("type \"{w}\" is not supported yet"), pos));
             }
-            w if RESERVED.contains(&w) && matches!(self.toks[self.i - 1].tok, Tok::Word(_)) => {
-                self.i -= 1;
-                return Err(self.unexpected());
-            }
-            w => return Err(sql_err_at("42704", format!("type \"{w}\" does not exist"), pos)),
+            _ => return Ok(None),
         };
-        Ok(ty)
+        Ok(Some(ty))
     }
 
     /// Długość `bit(n)` / `varbit(n)`.
@@ -1184,6 +1206,9 @@ impl<'a> Parser<'a> {
             "create" if self.is_kw_at(1, "schema") => self.create_schema(),
             "drop" if self.is_kw_at(1, "schema") => self.drop_schema(),
             "alter" if self.is_kw_at(1, "schema") => self.alter_schema(),
+            "create" if self.is_kw_at(1, "type") => self.create_type(),
+            "alter" if self.is_kw_at(1, "type") => self.alter_type(),
+            "drop" if self.is_kw_at(1, "type") => self.drop_type(),
             "alter" if self.is_kw_at(1, "collation") => self.alter_collation(),
             "alter" if self.is_kw_at(1, "function") || self.is_kw_at(1, "procedure") || self.is_kw_at(1, "routine") => self.alter_routine(),
             "create" if self.is_kw_at(1, "table") => self.create_table().map(Statement::CreateTable),
@@ -1477,10 +1502,10 @@ impl<'a> Parser<'a> {
         let (mut increment, mut start, mut min, mut max, mut cycle) = (1, None, None, None, false);
         loop {
             if complete && self.eat_kw("as") {
-                ty = self.type_name()?;
-                if !ty.is_int() {
-                    return Err(sql_err_at("22023", "sequence type must be smallint, integer, or bigint", pos));
-                }
+                ty = match self.type_name()? {
+                    TypeName::Builtin(t) if t.is_int() => t,
+                    _ => return Err(sql_err_at("22023", "sequence type must be smallint, integer, or bigint", pos)),
+                };
             } else if self.eat_kw("start") {
                 self.eat_kw("with");
                 start = Some(self.signed_integer()?);
@@ -1567,6 +1592,67 @@ impl<'a> Parser<'a> {
             return Ok(Statement::AlterSchemaRename { name, new_name });
         }
         Err(self.unsupported("this form of ALTER SCHEMA"))
+    }
+
+    fn string_lit(&mut self) -> Result<String> {
+        let Tok::String(s) = self.peek().clone() else { return Err(self.unexpected()) };
+        self.advance();
+        Ok(s)
+    }
+
+    fn create_type(&mut self) -> Result<Statement> {
+        self.i += 2;
+        let name = self.object_name()?;
+        if !self.eat_kw("as") || !self.eat_kw("enum") {
+            return Err(self.unsupported("this form of CREATE TYPE (only ENUM is supported)"));
+        }
+        self.expect_op("(")?;
+        let labels = if self.eat_op(")") {
+            Vec::new()
+        } else {
+            let list = self.comma_list(Self::string_lit)?;
+            self.expect_op(")")?;
+            list
+        };
+        Ok(Statement::CreateType { name, labels })
+    }
+
+    fn alter_type(&mut self) -> Result<Statement> {
+        self.i += 2;
+        let name = self.object_name()?;
+        if self.eat_kws(&["add", "value"]) {
+            let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
+            let label = self.string_lit()?;
+            let position = if self.eat_kw("before") {
+                Some((true, self.string_lit()?))
+            } else if self.eat_kw("after") {
+                Some((false, self.string_lit()?))
+            } else {
+                None
+            };
+            Ok(Statement::AlterType { name, action: AlterTypeAction::AddValue { label, if_not_exists, position } })
+        } else if self.eat_kws(&["rename", "value"]) {
+            let old = self.string_lit()?;
+            self.expect_kw("to")?;
+            let new = self.string_lit()?;
+            Ok(Statement::AlterType { name, action: AlterTypeAction::RenameValue { old, new } })
+        } else if self.eat_kws(&["rename", "to"]) {
+            let new_name = self.name()?;
+            Ok(Statement::AlterType { name, action: AlterTypeAction::RenameTo(new_name) })
+        } else if self.eat_kws(&["set", "schema"]) {
+            let schema = self.name()?;
+            Ok(Statement::SetSchema { kind: SchemaObjKind::Type, name, args: None, if_exists: false, schema })
+        } else {
+            Err(self.unsupported("this form of ALTER TYPE"))
+        }
+    }
+
+    fn drop_type(&mut self) -> Result<Statement> {
+        self.i += 2;
+        let if_exists = self.eat_kws(&["if", "exists"]);
+        let names = self.comma_list(Self::object_name)?;
+        let cascade = self.cascade();
+        Ok(Statement::DropType { names, if_exists, cascade })
     }
 
     fn alter_collation(&mut self) -> Result<Statement> {
@@ -1784,15 +1870,14 @@ impl<'a> Parser<'a> {
             },
             _ => None,
         };
-        let ty = match serial {
+        let (ty, sequence) = match serial {
             Some(ty) => {
                 self.advance();
-                ty
+                let max = int_max(ty);
+                (TypeName::Builtin(ty), Some((None, SequenceOptions { increment: 1, min: 1, max, start: 1, cycle: false })))
             }
-            None => self.type_name()?,
+            None => (self.type_name()?, None),
         };
-        let max = int_max(ty);
-        let sequence = serial.map(|_| (None, SequenceOptions { increment: 1, min: 1, max, start: 1, cycle: false }));
         let mut col = ColumnSpec { name: name.clone(), ty, collation: None, not_null: serial.is_some(), default: None, sequence };
         let mut nullable = false;
         loop {
@@ -1845,11 +1930,12 @@ impl<'a> Parser<'a> {
                     return Err(self.unsupported("a generated column"));
                 }
                 self.expect_kw("identity")?;
-                if !ty.is_int() {
+                let Some(int_ty) = col.ty.builtin().filter(|t| t.is_int()) else {
                     return Err(sql_err_at("22023", "identity column type must be smallint, integer, or bigint", pos));
-                }
+                };
+                let max = int_max(int_ty);
                 let options = if self.eat_op("(") {
-                    let o = self.sequence_options(ty, false)?;
+                    let o = self.sequence_options(int_ty, false)?;
                     self.expect_op(")")?;
                     o
                 } else {
@@ -2064,7 +2150,7 @@ impl<'a> Parser<'a> {
             if self.is_kw("returns") {
                 return Err(sql_err_at("42601", "procedures cannot have a return type", self.pos()));
             }
-            Some(ReturnType::Procedure)
+            Some(AstReturnType::Procedure)
         } else if !self.eat_kw("returns") {
             if !args.iter().any(|a| a.mode.is_output()) {
                 return Err(sql_err_at("42P13", "function result type must be specified", name.pos()));
@@ -2077,11 +2163,11 @@ impl<'a> Parser<'a> {
         } else {
             set = self.eat_kw("setof");
             Some(if self.eat_kw("void") {
-                ReturnType::Void
+                AstReturnType::Void
             } else if self.eat_kw("trigger") {
-                ReturnType::Trigger
+                AstReturnType::Trigger
             } else if self.eat_kw("record") {
-                ReturnType::Record
+                AstReturnType::Record
             } else {
                 self.result_type(&mut row_of)?
             })
@@ -2484,21 +2570,13 @@ impl<'a> Parser<'a> {
         Err(self.unsupported(&format!("ALTER TRIGGER ... {}", w.to_uppercase())))
     }
 
-    /// Typ wyniku: zwykły albo nazwa tabeli, której wiersz zwraca funkcja.
-    fn result_type(&mut self, row_of: &mut Option<ObjectName>) -> Result<ReturnType> {
-        let start = self.i;
-        match self.type_name() {
-            Ok(ty) => Ok(ReturnType::Value(ty)),
-            Err(e) if e.sqlstate() == "42704" => {
-                self.i = start;
-                *row_of = Some(self.object_name()?);
-                if self.is_op("%") || self.is_op("[") {
-                    return Err(self.unsupported("%TYPE, %ROWTYPE or an array of rows as a function result"));
-                }
-                Ok(ReturnType::Record)
-            }
-            Err(e) => Err(e),
+    /// Typ wyniku: zwykły, enum albo nazwa tabeli (rozróżniane przy tworzeniu funkcji w `routine.rs`).
+    fn result_type(&mut self, _row_of: &mut Option<ObjectName>) -> Result<AstReturnType> {
+        let ty = self.type_name()?;
+        if self.is_op("%") {
+            return Err(self.unsupported("%TYPE, %ROWTYPE or an array of rows as a function result"));
         }
+        Ok(AstReturnType::Value(ty))
     }
 
     /// Kolumny z `RETURNS TABLE (nazwa typ, ...)`.
@@ -4346,7 +4424,7 @@ impl<'a> Parser<'a> {
         let e = match self.peek().clone() {
             Tok::Number(n) => Expr::Number(n),
             Tok::String(s) => Expr::String(s),
-            Tok::BitString(s) => Expr::Cast { expr: bx(Expr::String(s)), to: DataType::Bit(None), pos },
+            Tok::BitString(s) => Expr::Cast { expr: bx(Expr::String(s)), to: TypeName::Builtin(DataType::Bit(None)), pos },
             Tok::Param(n) => {
                 self.params = self.params.max(n);
                 Expr::Param(n - 1)
@@ -4381,11 +4459,11 @@ impl<'a> Parser<'a> {
                     self.advance();
                     let precision = if w == "current_date" { 6 } else { self.precision()? };
                     let e = Expr::Call { schema: None, name: w.clone(), args: vec![], star: false, distinct: false, variadic: false, agg: None, pos };
-                    let to = match w.as_str() {
+                    let to = TypeName::Builtin(match w.as_str() {
                         "localtimestamp" => DataType::Timestamp(precision),
                         "localtime" => DataType::Time(precision),
                         _ => DataType::Timestamptz(precision),
-                    };
+                    });
                     return Ok(if precision == 6 { (e, 1) } else { (Expr::Cast { expr: bx(e), to, pos }, 2) });
                 }
                 "current_schema" | "current_catalog" => {
@@ -4453,7 +4531,7 @@ impl<'a> Parser<'a> {
             self.advance();
             // INTERVAL '1' DAY: pola za tekstem
             let to = match to {
-                DataType::Interval(IntervalFields::All, p) => self.interval_fields(p)?,
+                TypeName::Builtin(DataType::Interval(IntervalFields::All, p)) => TypeName::Builtin(self.interval_fields(p)?),
                 to => to,
             };
             return Ok((Expr::Cast { expr: bx(Expr::String(s)), to, pos: first.pos }, 2));
@@ -4465,6 +4543,17 @@ impl<'a> Parser<'a> {
             return Ok((Expr::Column { schema: None, table: None, name: first }, 1));
         }
         let second = self.name()?;
+        if matches!(self.peek(), Tok::String(_)) {
+            self.i = start;
+            let to = self.type_name()?;
+            let Tok::String(s) = self.peek().clone() else { return Err(self.unexpected()) };
+            self.advance();
+            let to = match to {
+                TypeName::Builtin(DataType::Interval(IntervalFields::All, p)) => TypeName::Builtin(self.interval_fields(p)?),
+                to => to,
+            };
+            return Ok((Expr::Cast { expr: bx(Expr::String(s)), to, pos: first.pos }, 2));
+        }
         if self.eat_op("(") {
             return self.call(Some(first), second);
         }

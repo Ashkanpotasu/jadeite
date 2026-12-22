@@ -61,7 +61,14 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
     public String getColumnTypeName(int i) throws SQLException {
         Wire.Column c = column(i);
         if (c.kind() == Wire.ARRAY) {
-            return "_" + (c.element() == null ? "unknown" : JadeiteArray.typeName(c.element().kind()));
+            Wire.Column elem = c.element();
+            if (elem == null) {
+                return "_unknown";
+            }
+            return "_" + (elem.kind() == Wire.ENUM && elem.typeName() != null ? elem.typeName() : JadeiteArray.typeName(elem.kind()));
+        }
+        if (c.kind() == Wire.ENUM && c.typeName() != null) {
+            return c.typeName();
         }
         return JadeiteArray.typeName(c.kind());
     }

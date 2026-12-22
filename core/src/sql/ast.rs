@@ -4,14 +4,14 @@
 use super::types::DataType;
 
 /// Nazwa z pozycją w tekście SQL (do komunikatów o błędach).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Name {
     pub text: String,
     pub pos: usize,
 }
 
 /// Nazwa obiektu SQL z opcjonalnym schematem (`[schema.]name`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectName {
     pub schema: Option<Name>,
     pub name: Name,
@@ -55,6 +55,38 @@ impl SetArg {
     }
 }
 
+/// Nazwa typu w AST (wbudowany albo użytkownika z `[schemat.]nazwa` – rozwiązywana przy wiązaniu).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeName {
+    Builtin(DataType),
+    Custom { name: ObjectName, array: bool },
+}
+
+impl TypeName {
+    pub fn array_of(self) -> TypeName {
+        match self {
+            TypeName::Builtin(d) => TypeName::Builtin(d.array_of()),
+            TypeName::Custom { name, .. } => TypeName::Custom { name, array: true },
+        }
+    }
+
+    pub fn builtin(&self) -> Option<DataType> {
+        match self {
+            TypeName::Builtin(d) => Some(*d),
+            TypeName::Custom { .. } => None,
+        }
+    }
+}
+
+/// Akcja w `ALTER TYPE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlterTypeAction {
+    /// `ADD VALUE [IF NOT EXISTS] 'etykieta' [{BEFORE | AFTER} 'sąsiad']`; `bool` = `BEFORE`.
+    AddValue { label: String, if_not_exists: bool, position: Option<(bool, String)> },
+    RenameValue { old: String, new: String },
+    RenameTo(Name),
+}
+
 /// Rodzaj obiektu w `ALTER ... SET SCHEMA`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaObjKind {
@@ -63,6 +95,7 @@ pub enum SchemaObjKind {
     Procedure,
     Routine,
     Collation,
+    Type,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -95,7 +128,7 @@ pub enum Expr {
     SimilarTo { expr: Box<Expr>, pattern: Box<Expr>, escape: Option<Box<Expr>>, not: bool, pos: usize },
     In { expr: Box<Expr>, list: Vec<Expr>, not: bool, pos: usize },
     Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr>, not: bool, pos: usize },
-    Cast { expr: Box<Expr>, to: DataType, pos: usize },
+    Cast { expr: Box<Expr>, to: TypeName, pos: usize },
     /// `expr COLLATE [schema.]"nazwa"`
     Collate { expr: Box<Expr>, collation: ObjectName, pos: usize },
     /// `(a, b)` albo `ROW(a, b)` – tylko w porównaniach (`rowcmp`).
@@ -253,7 +286,10 @@ pub enum Statement {
     CreateSchema { name: Name, if_not_exists: bool },
     DropSchema { names: Vec<Name>, if_exists: bool, cascade: bool },
     AlterSchemaRename { name: Name, new_name: Name },
-    SetSchema { kind: SchemaObjKind, name: ObjectName, args: Option<Vec<DataType>>, if_exists: bool, schema: Name },
+    SetSchema { kind: SchemaObjKind, name: ObjectName, args: Option<Vec<TypeName>>, if_exists: bool, schema: Name },
+    CreateType { name: ObjectName, labels: Vec<String> },
+    AlterType { name: ObjectName, action: AlterTypeAction },
+    DropType { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     CreateTable(CreateTable),
     DropTable { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     /// `CREATE [OR REPLACE] VIEW nazwa [(kolumny)] AS zapytanie [WITH ... CHECK OPTION]`; `text` = tekst zapytania.
@@ -435,7 +471,7 @@ pub enum Alter {
     Add { if_not_exists: bool, element: CreateTable },
     DropColumn { name: Name, if_exists: bool, cascade: bool },
     DropConstraint { name: Name, if_exists: bool, cascade: bool },
-    Type { column: Name, ty: DataType, collation: Option<ObjectName>, using: Option<Expr> },
+    Type { column: Name, ty: TypeName, collation: Option<ObjectName>, using: Option<Expr> },
     /// `None` = DROP DEFAULT
     Default { column: Name, default: Option<(Expr, String)> },
     NotNull { column: Name, set: bool },
@@ -462,7 +498,7 @@ pub enum TriggerTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnSpec {
     pub name: Name,
-    pub ty: DataType,
+    pub ty: TypeName,
     pub collation: Option<ObjectName>,
     pub not_null: bool,
     /// Wyrażenie i jego tekst źródłowy (tekst trafia do katalogu).
@@ -858,6 +894,16 @@ pub enum RoutineKind {
     Any,
 }
 
+/// Typ wyniku z parsera (przed rozwiązaniem typów użytkownika i wierszy tabel).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AstReturnType {
+    Value(TypeName),
+    Void,
+    Trigger,
+    Procedure,
+    Record,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReturnType {
     Value(DataType),
@@ -892,7 +938,7 @@ impl ArgMode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionArg {
     pub name: Option<Name>,
-    pub ty: DataType,
+    pub ty: TypeName,
     pub mode: ArgMode,
     /// Tekst wartości domyślnej.
     pub default: Option<String>,
@@ -905,7 +951,7 @@ pub struct CreateFunction {
     pub or_replace: bool,
     pub args: Vec<FunctionArg>,
     /// `None`: wynik wyznaczają parametry `OUT` i kolumny `TABLE`.
-    pub returns: Option<ReturnType>,
+    pub returns: Option<AstReturnType>,
     /// `RETURNS [SETOF] tabela`: wiersz tej tabeli albo widoku.
     pub row_of: Option<ObjectName>,
     /// `SETOF` albo `TABLE (...)`: wynik ma wiele wierszy.
@@ -979,5 +1025,5 @@ pub enum Volatility {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionRef {
     pub name: ObjectName,
-    pub args: Option<Vec<DataType>>,
+    pub args: Option<Vec<TypeName>>,
 }

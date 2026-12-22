@@ -11,7 +11,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use super::array::{Array, Dimension};
 use super::arrayfn::{self, Part};
-use super::ast::{Expr, Name, ObjectName, Select, SelectItem, Statement, Subscript};
+use super::ast::{Expr, Name, ObjectName, Select, SelectItem, Statement, Subscript, TypeName};
 use super::catalog;
 use super::collation::Derivation;
 use super::exec::{self, ColumnInfo, Env};
@@ -73,6 +73,8 @@ pub struct Var {
 
 pub enum Kind {
     Is(DataType),
+    /// Nazwa typu z parsera (enum albo nazwa tabeli jako typ wiersza).
+    Type(TypeName),
     /// `tabela.kolumna%TYPE`
     Column(ObjectName, Name),
     /// `RECORD`: pola ma dopiero po przypisaniu wiersza.
@@ -90,6 +92,11 @@ pub enum Kind {
 impl Kind {
     pub fn is_record(&self) -> bool {
         matches!(self, Kind::Record | Kind::Row(..))
+    }
+
+    /// Zmienna, która może być rekordem (np. nazwa typu użytkownika przed rozwiązaniem w `layout()`).
+    pub fn may_be_record(&self) -> bool {
+        self.is_record() || matches!(self, Kind::Type(TypeName::Custom { array: false, .. }))
     }
 
     pub fn is_cursor(&self) -> bool {
@@ -208,7 +215,7 @@ pub fn lookup(levels: &[Level], vars: &[Var], scope: Scope, table: Option<&str>,
         match table {
             None if let Some(var) = own(name) => return Some(Place { var, field: None }),
             Some(t) => {
-                if let Some(var) = own(t).filter(|v| vars[*v].kind.is_record()) {
+                if let Some(var) = own(t).filter(|v| vars[*v].kind.may_be_record()) {
                     return Some(Place { var, field: Some(name.into()) });
                 }
                 if level.label.as_deref() == Some(t)
@@ -452,6 +459,23 @@ impl Code {
             .map(|v| {
                 Ok(match &v.kind {
                     Kind::Is(t) => SlotType::Is(*t),
+                    Kind::Type(ty) => match ty {
+                        TypeName::Builtin(t) => SlotType::Is(*t),
+                        TypeName::Custom { name, array } => match session.resolve_type(name) {
+                            Ok(Some(def)) => {
+                                let d = DataType::Enum(def.id);
+                                SlotType::Is(if *array { d.array_of() } else { d })
+                            }
+                            Ok(None) | Err(_) if *array => match columns_of(session, name) {
+                                Ok(_) => return Err(sql_err_at("0A000", "an array of rows is not supported yet", name.pos())),
+                                Err(_) => return Err(sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos())),
+                            },
+                            Ok(None) | Err(_) => SlotType::Row(Arc::new(columns_of(session, name).map_err(|e| match e.sqlstate() {
+                                "42P01" => sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()),
+                                _ => e,
+                            })?)),
+                        },
+                    },
                     Kind::Record | Kind::Computed => SlotType::Free,
                     Kind::RefCursor | Kind::Cursor(_) => SlotType::Cursor,
                     Kind::Row(table, as_type) => SlotType::Row(Arc::new(columns_of(session, table).map_err(|e| match e.sqlstate() {
@@ -987,6 +1011,13 @@ impl Run<'_> {
         match target {
             Target::Record(var) => self.set_row(*var, shape, row),
             Target::List(list) => {
+                let has_row = |p: &Place| p.field.is_none() && matches!(self.slots[p.var], Slot::Row(..));
+                if list.len() == 1 && has_row(&list[0]) {
+                    return self.set_row(list[0].var, shape, row);
+                }
+                if list.iter().any(has_row) {
+                    return Err(sql_err("42601", "record variable cannot be part of multiple-item INTO list"));
+                }
                 let mut row = row.unwrap_or_default().into_iter();
                 list.iter().try_for_each(|p| self.set(p, row.next().unwrap_or(Value::Null)))
             }
@@ -1337,13 +1368,36 @@ impl Run<'_> {
             SlotType::Cursor => Slot::Cursor(CursorVar::Null),
         };
         match default {
-            Some(s) => self.assign(&Place { var, field: None }, s),
+            Some(s) => {
+                if matches!(self.slots[var], Slot::Row(..)) {
+                    return Err(sql_err("0A000", "a default value of a record variable is not supported yet"));
+                }
+                self.assign(&Place { var, field: None }, s)
+            }
             None => Ok(()),
         }
     }
 
     #[inline(never)]
     fn assign(&mut self, p: &Place, s: &Snippet) -> Result<()> {
+        if p.field.is_none() && matches!(self.slots[p.var], Slot::Row(..)) {
+            return match s.expression() {
+                Some(Expr::Null) => self.declare(p.var, None),
+                Some(Expr::Column { schema: None, table: None, name }) => match lookup(&self.code.levels, &self.code.vars, s.scope, None, &name.text) {
+                    Some(from) if from.field.is_none() && matches!(self.slots[from.var], Slot::Row(..)) => {
+                        match &self.slots[from.var] {
+                            Slot::Row(Some(shape), row) => {
+                                let (shape, row) = (shape.clone(), row.clone());
+                                self.set_row(p.var, &shape, Some(row))
+                            }
+                            _ => self.declare(p.var, None),
+                        }
+                    }
+                    _ => Err(sql_err("42804", "cannot assign non-composite value to a record variable")),
+                },
+                _ => Err(sql_err("0A000", "assigning an expression to a record variable is not supported yet; use SELECT ... INTO")),
+            };
+        }
         let want = self.type_of(p)?;
         let (v, _) = self.eval(s, Some(want))?;
         self.set(p, v)

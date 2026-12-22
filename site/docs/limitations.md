@@ -8,7 +8,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Not yet supported:**
     - Tables: temporary and unlogged tables, generated columns (`GENERATED ALWAYS AS (...) STORED`), `CREATE TABLE ... AS`, `CREATE TABLE (LIKE ...)`, partitioning,
       `EXCLUDE` constraints, `NULLS NOT DISTINCT`, and `ALTER COLUMN ... ADD GENERATED` (identity works in `CREATE TABLE`).
-    - Your own types and operators: `CREATE TYPE` (also enums), `CREATE DOMAIN`, `CREATE AGGREGATE`, `CREATE OPERATOR`.
+    - Your own types and operators: composite and range `CREATE TYPE`, `CREATE DOMAIN`, `CREATE AGGREGATE`, `CREATE OPERATOR` (`CREATE TYPE ... AS ENUM` is supported since 0.10.0).
     - Types: `money`, `xml`, `inet`, ranges.
     - Queries: `DISTINCT ON`, `ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP` (such as `percentile_cont`), `FETCH ... WITH TIES`, `TABLESAMPLE`, `ROWS FROM (...)`,
       `EXCLUDE` in window frames, a window based on another window, and subqueries in `RETURNING`.

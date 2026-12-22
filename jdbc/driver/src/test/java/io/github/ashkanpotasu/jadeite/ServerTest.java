@@ -836,4 +836,24 @@ class ServerTest {
             assertEquals(List.of("s1.t_pkey", "s1.s1_t_v"), idx);
         }
     }
+
+    @Test
+    void enumsOverTcp() throws SQLException {
+        try (Connection c = open("enums.jdt"); Statement s = c.createStatement()) {
+            s.executeUpdate("CREATE TYPE status AS ENUM ('new', 'done')");
+            s.executeUpdate("CREATE TABLE task (id INT PRIMARY KEY, st status, history status[])");
+            try (PreparedStatement ps = c.prepareStatement("INSERT INTO task VALUES (1, ?, ?)")) {
+                ps.setObject(1, "new", java.sql.Types.OTHER);
+                ps.setArray(2, c.createArrayOf("status", new Object[] {"new", "done"}));
+                ps.executeUpdate();
+            }
+            try (ResultSet rs = s.executeQuery("SELECT st, history FROM task")) {
+                assertEquals("status", rs.getMetaData().getColumnTypeName(1));
+                assertEquals("_status", rs.getMetaData().getColumnTypeName(2));
+                assertTrue(rs.next());
+                assertEquals("new", rs.getString(1));
+                assertArrayEquals(new String[] {"new", "done"}, (String[]) rs.getArray(2).getArray());
+            }
+        }
+    }
 }

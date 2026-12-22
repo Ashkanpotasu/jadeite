@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.9.xsd">
+    <changeSet id="1" author="test">
+        <sql>CREATE TYPE account_state AS ENUM ('pending', 'active', 'closed')</sql>
+        <createTable tableName="account">
+            <column name="id" type="int">
+                <constraints primaryKey="true" nullable="false"/>
+            </column>
+            <column name="state" type="account_state">
+                <constraints nullable="false"/>
+            </column>
+        </createTable>
+        <insert tableName="account">
+            <column name="id" valueNumeric="1"/>
+            <column name="state" value="active"/>
+        </insert>
+        <rollback>
+            <dropTable tableName="account"/>
+            <sql>DROP TYPE account_state</sql>
+        </rollback>
+    </changeSet>
+</databaseChangeLog>

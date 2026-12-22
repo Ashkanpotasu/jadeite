@@ -47,12 +47,16 @@ final class Wire {
     static final int BOOLEAN = 0, SMALLINT = 1, INTEGER = 2, BIGINT = 3, DOUBLE = 4, TEXT = 5, VARCHAR = 6, BYTEA = 7,
             NUMERIC = 8, DATE = 9, TIME = 10, TIMESTAMP = 11, TIMESTAMPTZ = 12, UUID_TYPE = 13, JSON = 14, JSONB = 15, REAL = 16,
             CHAR = 17, INTERVAL = 18, TSVECTOR = 19, TSQUERY = 20, VECTOR = 21, HALFVEC = 22, SPARSEVEC = 23, BIT = 24, VARBIT = 25,
-            ARRAY = 26, JSONPATH = 27;
+            ARRAY = 26, JSONPATH = 27, ENUM = 28;
 
-    /** Kolumna wyniku. {@code length} – limit VARCHAR i CHAR, wymiar wektora, długość ciągu bitów (0 = brak), {@code precision}/{@code scale} – NUMERIC (-1 = brak), czasy: cyfry ułamka; dla {@code ARRAY} {@code element} opisuje typ elementów. */
-    record Column(String name, int kind, int length, int precision, int scale, Column element) {
+    /** Kolumna wyniku. {@code length} – limit VARCHAR i CHAR, wymiar wektora, długość ciągu bitów (0 = brak), {@code precision}/{@code scale} – NUMERIC (-1 = brak), czasy: cyfry ułamka; dla {@code ARRAY} {@code element} opisuje typ elementów; dla {@code ENUM} {@code typeName} przechowuje nazwę typu. */
+    record Column(String name, int kind, int length, int precision, int scale, Column element, String typeName) {
+        Column(String name, int kind, int length, int precision, int scale, Column element) {
+            this(name, kind, length, precision, scale, element, null);
+        }
+
         Column(String name, int kind, int length, int precision, int scale) {
-            this(name, kind, length, precision, scale, null);
+            this(name, kind, length, precision, scale, null, null);
         }
     }
 
@@ -418,6 +422,7 @@ final class Wire {
                     yield new Column(name, kind, 0, -1, p == 0xff ? -1 : p);
                 }
                 case ARRAY -> new Column(name, ARRAY, 0, -1, -1, readType(""));
+                case ENUM -> new Column(name, ENUM, 0, -1, -1, null, readString());
                 default -> new Column(name, kind, 0, -1, -1);
             };
         }
@@ -431,8 +436,8 @@ final class Wire {
                 case 3 -> b.getInt();
                 case 4 -> b.getLong();
                 case 5 -> b.getDouble();
-                // json, jsonb, jsonpath, tsvector, tsquery, wektory, bity: tekst jak getValue() w PGobject
-                case 6, 14, 15, 19, 20, 21, 22, 23, 24, 26 -> readString();
+                // json, jsonb, jsonpath, tsvector, tsquery, wektory, bity, enum: tekst jak getValue() w PGobject
+                case 6, 14, 15, 19, 20, 21, 22, 23, 24, 26, 27 -> readString();
                 case 7 -> readBytes();
                 case 8 -> new BigDecimal(readString());
                 case 9 -> LocalDate.ofEpochDay(b.getInt());
@@ -462,6 +467,7 @@ final class Wire {
 
         private JadeiteArray readArray() {
             int elemKind = readByte();
+            String elemTypeName = elemKind == ENUM ? readString() : null;
             int ndims = readByte();
             if (ndims > 6) {
                 throw new IllegalArgumentException("too many array dimensions: " + ndims);
@@ -485,7 +491,7 @@ final class Wire {
                 items[i] = readValue();
             }
             String text = readString();
-            return JadeiteArray.fromWire(elemKind, dims, lowers, items, text);
+            return JadeiteArray.fromWire(elemKind, elemTypeName, dims, lowers, items, text);
         }
 
         /** Błąd: {@code [SQLState 5 B][treść][szczegóły][podpowiedź][kontekst][pozycja i32]} jako wyjątek z podklasą wg klasy SQLState. */

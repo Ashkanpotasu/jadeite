@@ -14,6 +14,7 @@ mod datetime;
 pub(crate) use datetime::timestamp_text;
 mod ddl;
 mod encode;
+pub(crate) mod enum_type;
 mod exec;
 mod expand;
 mod expr;
@@ -76,6 +77,7 @@ pub use settings::{SessionHandle, SettingsMark};
 pub use system::catalog_scope;
 pub use routine::{Notice, collect_notices};
 pub use zone::{RowsZone, value_offset};
+pub use enum_type::RowsEnums;
 pub fn parse_jsonpath(text: &str) -> Result<String> {
     jsonpath::parse(text).map(|p| jsonpath::to_string(&p))
 }
@@ -437,7 +439,7 @@ impl Shared {
     /// SELECT bez zmian w bazie (na snapshocie).
     pub fn query<'a>(
         &'a self,
-        source: Source<'a>,
+        mut source: Source<'a>,
         p: &Prepared,
         sql: &str,
         params: &[Value],
@@ -447,6 +449,7 @@ impl Shared {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         routine::enter();
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
+        let _enums = enum_type::enter(self.objects.enum_map(&mut source, false)?);
         let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
         if let Some(l) = p.lock() {
             let msg = format!("cannot execute SELECT {} in a read-only transaction", l.clause);
@@ -469,6 +472,7 @@ impl Shared {
         let clock = OnceCell::new();
         routine::enter();
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
+        let _enums = enum_type::enter(self.objects.enum_map(p, private)?);
         let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
         exec::describe(p, env, &prepared.0.stmt, prepared.returns_rows()).map_err(|e| e.with_char_position(sql))
     }
@@ -488,8 +492,9 @@ impl Shared {
         let schema = (!private).then(|| p.header().schema_version);
         let types = settled.types(sql, params, schema, settings.search_path(), || self.describe_in(p, private, sql, params, settings));
         let _zone = zone::enter(&settings.zone);
+        let _enums = enum_type::enter(self.objects.enum_map(p, private)?);
         for (i, value) in open {
-            params[i] = value.settle(types.get(i).copied().unwrap_or(DataType::Text))?;
+            params[i] = value.settle(types.get(i).copied().unwrap_or(DataType::Text), settings.search_path())?;
         }
         Ok(())
     }
@@ -512,6 +517,8 @@ impl Shared {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         routine::enter();
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
+        let changed = w.schema_changed();
+        let _enums = enum_type::enter(self.objects.enum_map(&mut *w, changed)?);
         let in_use = InUse::statement(&p.0.stmt, None);
         // autocommit: instrukcja jest całą transakcją, więc odłożone sprawdzenia i wyzwalacze wykonują się po niej
         let own = Mutex::default();
@@ -543,7 +550,9 @@ impl Shared {
         let clock = OnceCell::from(started);
         routine::enter();
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
-        let env = exec::Env { shared: self, params: &[], now: &clock, private: w.schema_changed(), settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
+        let changed = w.schema_changed();
+        let _enums = enum_type::enter(self.objects.enum_map(&mut *w, changed)?);
+        let env = exec::Env { shared: self, params: &[], now: &clock, private: changed, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
         foreign::check_deferred(w, env, deferred, true)
     }
 }
@@ -607,6 +616,24 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
     BTree::new(&mut pager, Root::Catalog).check(&mut c)?;
     let schemas = catalog::load_schemas(&mut pager)?;
     let schema_set: std::collections::HashSet<&str> = schemas.iter().map(String::as_str).collect();
+    let enums = catalog::load_all_enums(&mut pager)?;
+    let enum_map = (!enums.is_empty()).then(|| Arc::new(enums.iter().cloned().map(|d| (d.id, Arc::new(d))).collect::<enum_type::EnumMap>()));
+    let _enums = enum_type::enter(enum_map);
+    let enum_ids: std::collections::HashSet<u32> = enums.iter().map(|e| e.id).collect();
+    for e in &enums {
+        if !schema_set.contains(e.schema.as_str()) {
+            return Err(Error::Corruption(format!("type \"{}\" belongs to missing schema \"{}\"", e.name, e.schema)));
+        }
+    }
+    let type_ids = catalog::load_all_type_ids(&mut pager)?;
+    if type_ids.len() != enums.len() {
+        return Err(Error::Corruption(format!("enum type index mismatch: {} id entries vs {} type entries", type_ids.len(), enums.len())));
+    }
+    for (id, s, n) in &type_ids {
+        if !enums.iter().any(|e| e.id == *id && e.schema == *s && e.name == *n) {
+            return Err(Error::Corruption(format!("enum type id {id} points to missing type \"{s}.{n}\"")));
+        }
+    }
     for c in catalog::load_all_collations(&mut pager)? {
         if !schema_set.contains(c.schema.as_str()) {
             return Err(Error::Corruption(format!("collation \"{}\" belongs to missing schema \"{}\"", c.name, c.schema)));
@@ -616,6 +643,32 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
     for t in &tables {
         if !schema_set.contains(t.schema.as_str()) {
             return Err(Error::Corruption(format!("table \"{}\" belongs to missing schema \"{}\"", t.name, t.schema)));
+        }
+        for col in &t.columns {
+            let eid = match col.ty {
+                DataType::Enum(id) => Some(id),
+                _ => match col.ty.element() {
+                    Some(DataType::Enum(id)) => Some(id),
+                    _ => None,
+                },
+            };
+            if let Some(id) = eid && !enum_ids.contains(&id) {
+                return Err(Error::Corruption(format!("column \"{}.{}\" references missing enum type id {id}", t.name, col.name)));
+            }
+        }
+    }
+    for v in catalog::load_all_views(&mut pager)? {
+        for col in &v.columns {
+            let eid = match col.data_type {
+                DataType::Enum(id) => Some(id),
+                _ => match col.data_type.element() {
+                    Some(DataType::Enum(id)) => Some(id),
+                    _ => None,
+                },
+            };
+            if let Some(id) = eid && !enum_ids.contains(&id) {
+                return Err(Error::Corruption(format!("view column \"{}.{}\" references missing enum type id {id}", v.name, col.name)));
+            }
         }
     }
     for (s, ix_name, owner_table) in catalog::load_all_index_owners(&mut pager)? {

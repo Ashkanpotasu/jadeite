@@ -2465,4 +2465,62 @@ class DriverTest {
                     rows(m.getProcedureColumns(null, "app", "ins_item", null), "PROCEDURE_SCHEM", "PROCEDURE_NAME", "COLUMN_NAME"));
         }
     }
+
+    @Test
+    void enumTypesMetadataAndArrays() throws SQLException {
+        String url = "jdbc:jadeite:" + dir.resolve("enums.jdt");
+        try (Connection c = DriverManager.getConnection(url); Statement s = c.createStatement()) {
+            s.execute("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
+            s.execute("CREATE TYPE _flag AS ENUM ('off', 'on')");
+            s.execute("CREATE TABLE diary (id INT PRIMARY KEY, m mood, tags mood[], f _flag)");
+            s.execute("CREATE FUNCTION mood_echo(x mood) RETURNS mood IMMUTABLE LANGUAGE sql AS 'SELECT x'");
+
+            // createArrayOf nieznanego typu nie psuje otwartej transakcji (brak 25P02)
+            c.setAutoCommit(false);
+            assertEquals("42704", assertThrows(SQLException.class, () -> c.createArrayOf("no_such_enum", new Object[0])).getSQLState());
+            java.sql.Array moods = c.createArrayOf("mood", new Object[] {"sad", null, "happy"});
+            assertEquals(Types.OTHER, moods.getBaseType());
+            assertEquals("mood", moods.getBaseTypeName());
+
+            try (PreparedStatement ps = c.prepareStatement("INSERT INTO diary VALUES (?, ?, ?, ?)")) {
+                ps.setInt(1, 1);
+                ps.setObject(2, "happy", Types.OTHER);
+                ps.setArray(3, moods);
+                ps.setObject(4, "on", Types.OTHER);
+                ps.executeUpdate();
+            }
+            c.commit();
+            c.setAutoCommit(true);
+
+            try (ResultSet rs = s.executeQuery("SELECT m, tags, f FROM diary")) {
+                ResultSetMetaData md = rs.getMetaData();
+                assertEquals(Types.OTHER, md.getColumnType(1));
+                assertEquals("mood", md.getColumnTypeName(1));
+                assertEquals("java.lang.String", md.getColumnClassName(1));
+                assertEquals(Types.ARRAY, md.getColumnType(2));
+                assertEquals("_mood", md.getColumnTypeName(2));
+                assertEquals(Types.OTHER, md.getColumnType(3));
+                assertEquals("_flag", md.getColumnTypeName(3));
+                assertTrue(rs.next());
+                assertEquals("happy", rs.getString(1));
+                assertEquals("happy", rs.getObject(1));
+                java.sql.Array out = rs.getArray(2);
+                assertEquals(Types.OTHER, out.getBaseType());
+                assertEquals("mood", out.getBaseTypeName());
+                assertArrayEquals(new String[] {"sad", null, "happy"}, (String[]) out.getArray());
+                assertEquals("on", rs.getString(3));
+            }
+
+            DatabaseMetaData m = c.getMetaData();
+            assertEquals(List.of("diary|m|" + Types.OTHER + "|mood", "diary|tags|" + Types.ARRAY + "|_mood", "diary|f|" + Types.OTHER + "|_flag"),
+                    rows(m.getColumns(null, "public", "diary", null), "TABLE_NAME", "COLUMN_NAME", "DATA_TYPE", "TYPE_NAME")
+                            .stream().filter(r -> !r.startsWith("diary|id|")).toList());
+            assertEquals(List.of("public|mood_echo|" + DatabaseMetaData.functionNoTable),
+                    rows(m.getFunctions(null, "public", "mood_echo"), "FUNCTION_SCHEM", "FUNCTION_NAME", "FUNCTION_TYPE"));
+            assertEquals(List.of("mood_echo|returnValue|" + Types.OTHER + "|mood", "mood_echo|x|" + Types.OTHER + "|mood"),
+                    rows(m.getFunctionColumns(null, "public", "mood_echo", null), "FUNCTION_NAME", "COLUMN_NAME", "DATA_TYPE", "TYPE_NAME"));
+            assertEquals(List.of("public|_flag|" + Types.OTHER, "public|mood|" + Types.OTHER),
+                    rows(m.getUDTs(null, "public", null, new int[] {Types.OTHER}), "TYPE_SCHEM", "TYPE_NAME", "DATA_TYPE"));
+        }
+    }
 }

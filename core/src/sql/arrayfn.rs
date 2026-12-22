@@ -58,6 +58,12 @@ pub enum ArrayFn {
     Sort,
     Shuffle,
     Sample,
+    /// `enum_first(anyenum)`: pierwsza etykieta enuma (albo NULL dla pustego).
+    EnumFirst(u32),
+    /// `enum_last(anyenum)`: ostatnia etykieta enuma (albo NULL dla pustego).
+    EnumLast(u32),
+    /// `enum_range(anyenum)` / `enum_range(a, b)`: zwraca zakres etykiet enuma o tym `type_id`.
+    EnumRange(u32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -754,6 +760,39 @@ pub fn eval_array(c: &ArrayCall, row: &[Value], cx: Subqueries) -> Result<Value>
             let Some(n) = as_i32(&a[1]) else { return Ok(Value::Null) };
             let Some(arr) = as_array(a.remove(0))? else { return Ok(Value::Null) };
             Ok(arr.sample(n)?.into())
+        }
+        ArrayFn::EnumFirst(id) | ArrayFn::EnumLast(id) => {
+            let Some(def) = super::enum_type::get(*id) else {
+                return Err(sql_err("42704", format!("type with id {id} does not exist")));
+            };
+            let label = if matches!(c.f, ArrayFn::EnumFirst(_)) { def.labels.first() } else { def.labels.last() };
+            Ok(label.map(|l| Value::Enum(std::sync::Arc::clone(l))).unwrap_or(Value::Null))
+        }
+        ArrayFn::EnumRange(id) => {
+            let Some(def) = super::enum_type::get(*id) else {
+                return Err(sql_err("42704", format!("type with id {id} does not exist")));
+            };
+            if a.len() == 1 {
+                let items: Vec<Value> = def.labels.iter().map(|l| Value::Enum(std::sync::Arc::clone(l))).collect();
+                return Ok(Array::new(DataType::Enum(*id), items).into());
+            }
+            let lo = match &a[0] {
+                Value::Null => None,
+                Value::Enum(e) => Some(e.sort_order),
+                _ => return Err(sql_err("42804", "invalid enum value in enum_range")),
+            };
+            let hi = match &a[1] {
+                Value::Null => None,
+                Value::Enum(e) => Some(e.sort_order),
+                _ => return Err(sql_err("42804", "invalid enum value in enum_range")),
+            };
+            let items: Vec<Value> = def
+                .labels
+                .iter()
+                .filter(|l| lo.is_none_or(|x| l.sort_order >= x) && hi.is_none_or(|x| l.sort_order <= x))
+                .map(|l| Value::Enum(std::sync::Arc::clone(l)))
+                .collect();
+            Ok(Array::new(DataType::Enum(*id), items).into())
         }
     }
 }

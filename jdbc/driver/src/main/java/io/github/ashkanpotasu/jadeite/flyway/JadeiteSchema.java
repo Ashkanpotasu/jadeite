@@ -29,7 +29,19 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
         return jdbcTemplate.queryForInt("SELECT count(*) FROM information_schema.tables WHERE table_schema = ?", name) == 0
                 && jdbcTemplate.queryForInt("SELECT count(*) FROM information_schema.sequences WHERE sequence_schema = ?", name) == 0
                 && materializedViews().isEmpty()
-                && routines().isEmpty();
+                && routines().isEmpty()
+                && enums().isEmpty();
+    }
+
+    /** Typy {@code ENUM} schematu (udostępniane przez {@code getUDTs} w zakresie katalogowym). */
+    private List<String> enums() throws SQLException {
+        List<String> out = new ArrayList<>();
+        try (ResultSet rs = jdbcTemplate.getConnection().getMetaData().getUDTs(null, name, null, new int[] {java.sql.Types.OTHER})) {
+            while (rs.next()) {
+                out.add(rs.getString("TYPE_NAME"));
+            }
+        }
+        return out;
     }
 
     /** Widoki zmaterializowane schematu: jak w PostgreSQL nie ma ich w {@code information_schema}, widać je w metadanych JDBC. */
@@ -115,6 +127,9 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
         for (String s : jdbcTemplate.queryForStringList(
                 "SELECT sequence_name FROM information_schema.sequences WHERE sequence_schema = ?", name)) {
             jdbcTemplate.execute("DROP SEQUENCE " + database.quote(name, s));
+        }
+        for (String t : enums()) {
+            jdbcTemplate.execute("DROP TYPE IF EXISTS " + database.quote(name, t) + " CASCADE");
         }
     }
 

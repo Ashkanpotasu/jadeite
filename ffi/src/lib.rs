@@ -30,7 +30,7 @@ use wire::{In, Out, Params, sql_error};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Wersja protokołu między tą biblioteką a `Engine.PROTOCOL`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 23;
+pub const PROTOCOL: u32 = 24;
 
 /// Flaga `jd_execute`: zapytanie o metadane (protokół 10).
 const CATALOG: u32 = 1;
@@ -282,11 +282,12 @@ fn fetch_rows(out: &mut Out, cursor: &mut Cursor, max: u32) -> Result<bool, Erro
     let mut n = 0u32;
     let mut done = false;
     let zone = cursor.zone();
+    let enums = cursor.enums();
     while n < max.max(1) && out.0.len() - start < BATCH_BYTES {
         match cursor.next_row() {
             Some(row) => {
                 let row = row?;
-                zone.scope(|| row.values().iter().for_each(|v| out.value(v)));
+                zone.scope(|| row.values().iter().for_each(|v| out.value_with(v, &enums)));
                 n += 1;
             }
             None => {
@@ -403,9 +404,10 @@ pub unsafe extern "C" fn jd_execute(
                     out.u8(1);
                     let id_at = out.0.len();
                     out.u64(0);
+                    let enums = cursor.enums();
                     cursor.with_columns(|columns| {
                         out.u32(columns.len() as u32);
-                        columns.iter().for_each(|c| out.column(c));
+                        columns.iter().for_each(|c| out.column_with(c, &enums));
                     });
                     let done = active.run(|| fetch_rows(out, &mut cursor, fetch));
                     if matches!(done, Ok(false)) {
@@ -601,12 +603,13 @@ pub unsafe extern "C" fn jd_describe(
         let params = In::new(unsafe { bytes(params, params_len) }).params()?;
         let c = self::conn(conn)?;
         let d = lock(&c).describe(sql, &params.values)?;
+        let enums = d.enums();
         out.u32(d.params.len() as u32);
-        d.params.iter().for_each(|t| out.data_type(*t));
+        d.params.iter().for_each(|t| out.data_type_with(*t, &enums));
         out.u8(u8::from(d.columns.is_some()));
         if let Some(columns) = &d.columns {
             out.u32(columns.len() as u32);
-            columns.iter().for_each(|c| out.column(c));
+            columns.iter().for_each(|c| out.column_with(c, &enums));
         }
         Ok(())
     })

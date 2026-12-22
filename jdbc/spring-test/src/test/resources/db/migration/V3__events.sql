@@ -1,8 +1,11 @@
 CREATE SEQUENCE event_seq START WITH 1 INCREMENT BY 50;
 
+CREATE TYPE status AS ENUM ('DRAFT', 'PUBLISHED', 'CANCELLED');
+
 CREATE TABLE event (
     id          BIGINT PRIMARY KEY,
     kind        SMALLINT CHECK (kind BETWEEN 0 AND 2),
+    status      status,
     starts      TIMESTAMP(6),
     doors       TIME(0),
     announced   TIMESTAMP(6) WITH TIME ZONE,

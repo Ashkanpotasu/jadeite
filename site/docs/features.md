@@ -41,7 +41,7 @@ cached per SQL text.
 `smallint`, `integer`, `bigint`, `numeric(p,s)`, `real`, `double precision`, `boolean`, `text`, `varchar(n)`,
 `char(n)`, `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, `interval` (with fields and precision, e.g.
 `interval day to second(3)`), `json`, `jsonb`, `jsonpath`, `tsvector`, `tsquery`, `vector(n)`, `halfvec(n)`, `sparsevec(n)`,
-`bit(n)`, `bit varying(n)`, and arrays of any of them (0.3.0).
+`bit(n)`, `bit varying(n)`, user-defined `ENUM` types (0.10.0), and arrays of any of them (0.3.0).
 
 Bit strings support `B'1010'` and `X'A5'` literals, `&`, `|`, `#`, `~`, `<<`, `>>`, `||`, `length`, `bit_count`, `get_bit`, `set_bit` and casts
 to and from integers.

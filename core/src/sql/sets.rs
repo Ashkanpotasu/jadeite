@@ -134,6 +134,7 @@ pub fn derived_with(visible: &str, names: &[Name], columns: Vec<ColumnInfo>, der
             collation_schema,
             collation_name,
             collation,
+            enum_def: None,
         }
     };
     let columns = columns.into_iter().enumerate().map(column).collect();

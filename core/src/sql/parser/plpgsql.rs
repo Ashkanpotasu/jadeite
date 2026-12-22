@@ -434,7 +434,7 @@ impl Pl<'_> {
                     let pname = self.p.name()?;
                     let ppos = self.p.pos();
                     let pkind = self.kind()?;
-                    if !matches!(pkind, Kind::Is(_)) {
+                    if !matches!(pkind, Kind::Is(_) | Kind::Type(_)) {
                         return Err(sql_err_at("0A000", "composite or cursor cursor parameters are not supported yet", ppos));
                     }
                     param_vars.push(self.add(&pname.text, pkind));
@@ -506,19 +506,7 @@ impl Pl<'_> {
         }
         let by_example = is_name(self.p.peek_at(end - 1)) && matches!(self.p.peek_at(end), Tok::Op("%"));
         if !by_example {
-            let start = self.p.i;
-            return match self.p.type_name() {
-                // nazwa tabeli to też typ: jej wiersz
-                Err(e) if e.sqlstate() == "42704" && is_name(&self.p.toks[start].tok) => {
-                    self.p.i = start;
-                    let table = self.p.object_name()?;
-                    if self.p.is_op("[") {
-                        return Err(self.p.unsupported("an array of rows"));
-                    }
-                    Ok(Kind::Row(table, true))
-                }
-                ty => ty.map(Kind::Is),
-            };
+            return self.p.type_name().map(Kind::Type);
         }
         let mut names = vec![self.p.name()?];
         while self.p.eat_op(".") {
@@ -538,6 +526,7 @@ impl Pl<'_> {
                 [name] => match self.find(None, &name.text) {
                     Some(v) => match &self.vars[v.var].kind {
                         Kind::Is(t) => Kind::Is(*t),
+                        Kind::Type(t) => Kind::Type(t.clone()),
                         Kind::Column(t, c) => Kind::Column(t.clone(), c.clone()),
                         _ => return Err(syntax(format!("variable \"{}\" does not exist", name.text), pos)),
                     },
@@ -962,7 +951,7 @@ impl Pl<'_> {
             return match e.expression() {
                 Some(Expr::Null) => Ok(Stmt::ReturnRecord(None)),
                 Some(Expr::Column { schema: None, table, name }) => match self.find(table.as_ref().map(|t| t.text.as_str()), &name.text) {
-                    Some(p) if p.field.is_none() && self.vars[p.var].kind.is_record() => Ok(Stmt::ReturnRecord(Some(p.var))),
+                    Some(p) if p.field.is_none() && self.vars[p.var].kind.may_be_record() => Ok(Stmt::ReturnRecord(Some(p.var))),
                     _ => Err(sql_err_at("42804", "RETURN in a trigger function must return a record variable or NULL", pos)),
                 },
                 Some(Expr::Row(..) | Expr::Scalar(..)) | None => Err(sql_err_at(
@@ -1007,7 +996,7 @@ impl Pl<'_> {
         if let Some(Expr::Column { schema: None, table, name }) = e.expression()
             && let Some(p) = self.find(table.as_ref().map(|t| t.text.as_str()), &name.text)
         {
-            return match p.field.is_none() && self.vars[p.var].kind.is_record() {
+            return match p.field.is_none() && self.vars[p.var].kind.may_be_record() {
                 true => Ok(p.var),
                 false => Err(sql_err_at("42804", "cannot return non-composite value from function returning composite type", pos)),
             };

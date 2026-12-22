@@ -189,4 +189,23 @@ class FlywayTest {
         assertEquals(0, count(url, "SELECT count(*) FROM information_schema.schemata WHERE schema_name IN ('AppSchema', 'audit')"));
         assertEquals(99, count(url, "SELECT id FROM public.keep"));
     }
+
+    @Test
+    void enumsMigrateAndClean() throws Exception {
+        Path migrations = Files.createDirectories(dir.resolve("migrations-enums"));
+        Files.writeString(migrations.resolve("V1__enums.sql"), """
+                CREATE TYPE job_state AS ENUM ('pending', 'running', 'done');
+                CREATE TABLE job (id INT PRIMARY KEY, st job_state NOT NULL);
+                INSERT INTO job VALUES (1, 'running');
+                """);
+        String url = "jdbc:jadeite:" + dir.resolve("flyway-enums.jdt");
+        Flyway fw = flyway(url, migrations);
+        assertEquals(1, fw.migrate().migrationsExecuted);
+        assertEquals(1, count(url, "SELECT count(*) FROM job WHERE st = 'running'"));
+        fw.clean();
+        try (Connection c = DriverManager.getConnection(url); ResultSet rs = c.getMetaData().getUDTs(null, "public", null, null)) {
+            assertEquals(false, rs.next());
+        }
+        assertEquals(1, fw.migrate().migrationsExecuted);
+    }
 }

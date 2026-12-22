@@ -5,10 +5,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound as Range;
+use std::sync::Arc;
 
 use super::ast::*;
 use super::catalog::{self, CatalogCollations, Check, Column, ForeignKey, Index, IndexExpr, Part, Table, View};
 use super::collation::{self, Collation, CollationDef, Provider};
+use super::enum_type::{self, EnumDef, EnumLabel};
 use super::exec::{Checks, ColumnInfo, Env, add_index_entry, bind_checks, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
 use super::plan::output_name;
 use super::routine::{self, InUse};
@@ -96,7 +98,8 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
         let sequences = catalog::load_sequences_in(&mut *w, s)?;
         let functions = catalog::load_functions_in(&mut *w, s)?;
         let collations = catalog::load_collations_in(&mut *w, s)?;
-        let empty = views.is_empty() && tables.is_empty() && sequences.is_empty() && functions.is_empty() && collations.is_empty();
+        let enums = catalog::load_enums_in(&mut *w, s)?;
+        let empty = views.is_empty() && tables.is_empty() && sequences.is_empty() && functions.is_empty() && collations.is_empty() && enums.is_empty();
         if !empty && !cascade {
             let mut details = Vec::new();
             for v in &views {
@@ -114,6 +117,9 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
             }
             for c in &collations {
                 details.push(format!("collation {} depends on schema {s}", catalog::display_object(s, &c.name)));
+            }
+            for ty in &enums {
+                details.push(format!("type {} depends on schema {s}", catalog::display_object(s, &ty.name)));
             }
             let mut e = sql_err_at("2BP01", format!("cannot drop schema {s} because other objects depend on it"), name.pos);
             set_detail(&mut e, details.join("\n"));
@@ -159,6 +165,14 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
             if !coll_names.is_empty() {
                 drop_collation(w, env, &coll_names, true, true)?;
             }
+            // Typy użytkownika (ENUM)
+            let type_names: Vec<ObjectName> = enums
+                .into_iter()
+                .map(|ty| ObjectName::qualified(Name { text: s.clone(), pos: name.pos }, Name { text: ty.name, pos: name.pos }))
+                .collect();
+            if !type_names.is_empty() {
+                drop_type(w, env, &type_names, true, true)?;
+            }
         }
         catalog::drop_schema_entry(w, s)?;
     }
@@ -193,6 +207,12 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
         c.schema = new_s.clone();
         catalog::save_collation(w, &c)?;
     }
+    // Przenieś typy użytkownika (ENUM)
+    for ty in catalog::load_enums_in(&mut *w, old_s)? {
+        rename_type_in_tables(w, old_s, &ty.name, new_s, &ty.name)?;
+        catalog::move_enum(w, &ty, new_s, &ty.name)?;
+    }
+    refresh_enums(w, env)?;
     // Przenieś funkcje
     for mut f in catalog::load_functions_in(&mut *w, old_s)? {
         catalog::drop_function(w, &f)?;
@@ -387,9 +407,26 @@ pub fn set_view_schema(w: &mut WriteView, env: Env, name: &ObjectName, if_exists
 }
 
 /// `ALTER SEQUENCE/FUNCTION/PROCEDURE/ROUTINE/COLLATION ... SET SCHEMA`.
-pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &ObjectName, args: Option<&[DataType]>, if_exists: bool, new_schema: &Name) -> Result<()> {
+pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &ObjectName, args: Option<&[TypeName]>, if_exists: bool, new_schema: &Name) -> Result<()> {
     let target = require_existing_schema(w, env, new_schema)?;
     match kind {
+        SchemaObjKind::Type => {
+            let def = env
+                .shared
+                .objects
+                .resolve_enum(&mut *w, env.private, env.search_path(), name)?
+                .ok_or_else(|| sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()))?;
+            if def.schema == target {
+                return Ok(());
+            }
+            if catalog::type_name_taken(&mut *w, &target, &def.name)? {
+                return Err(sql_err_at("42710", format!("type \"{}\" already exists in schema \"{target}\"", def.name), new_schema.pos));
+            }
+            view::before_type_set_schema(w, env, &def.schema, &def.name, &target)?;
+            rename_type_in_tables(w, &def.schema, &def.name, &target, &def.name)?;
+            catalog::move_enum(w, &def, &target, &def.name)?;
+            refresh_enums(w, env)
+        }
         SchemaObjKind::Sequence => {
             let found = match env.shared.objects.resolve_sequence(&mut *w, true, env.search_path(), name.schema_str(), &name.name.text) {
                 Ok(s) => s,
@@ -512,7 +549,11 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
 /// `true`, gdy nazwa jest wolna w `schema`; zajęta to błąd albo (IF NOT EXISTS) `false`.
 pub fn free_name(w: &mut WriteView, schema: &str, n: &Name, if_not_exists: bool) -> Result<bool> {
     match catalog::name_taken(&mut *w, schema, &n.text)? {
-        false => Ok(true),
+        false => match catalog::type_exists(&mut *w, schema, &n.text)? {
+            false => Ok(true),
+            true if if_not_exists => Ok(false),
+            true => Err(sql_err_at("42710", format!("type \"{}\" already exists", n.text), n.pos)),
+        },
         true if if_not_exists => Ok(false),
         true => Err(sql_err_at("42P07", format!("relation \"{}\" already exists", n.text), n.pos)),
     }
@@ -612,11 +653,27 @@ fn check_default(w: &mut WriteView, env: Env, e: &Expr, column: &str, ty: DataTy
     })
 }
 
+fn resolve_type_name(w: &mut WriteView, env: Env, ty: &TypeName) -> Result<(DataType, Option<Arc<EnumDef>>)> {
+    match ty {
+        TypeName::Builtin(d) => Ok((*d, None)),
+        TypeName::Custom { name, array } => {
+            let def = env
+                .shared
+                .objects
+                .resolve_enum(&mut *w, env.private, env.search_path(), name)?
+                .ok_or_else(|| sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()))?;
+            let d = DataType::Enum(def.id);
+            Ok((if *array { d.array_of() } else { d }, Some(def)))
+        }
+    }
+}
+
 fn new_column(w: &mut WriteView, env: Env, schema: &str, table: &str, col: &ColumnSpec) -> Result<Column> {
     let name = &col.name.text;
-    storable(col.ty, col.name.pos)?;
+    let (ty, enum_def) = resolve_type_name(w, env, &col.ty)?;
+    storable(ty, col.name.pos)?;
     if let Some((e, _)) = &col.default {
-        check_default(w, env, e, name, col.ty, true)?;
+        check_default(w, env, e, name, ty, true)?;
     }
     let mut sequence = None;
     if let Some((_, options)) = &col.sequence {
@@ -625,10 +682,10 @@ fn new_column(w: &mut WriteView, env: Env, schema: &str, table: &str, col: &Colu
         sequence = Some(seq);
     }
     let identity = col.sequence.and_then(|s| s.0);
-    let (collation_schema, collation_name, collation) = resolve_column_collation(w, env.search_path(), col.ty, col.collation.as_ref())?;
+    let (collation_schema, collation_name, collation) = resolve_column_collation(w, env.search_path(), ty, col.collation.as_ref())?;
     Ok(Column {
         name: name.clone(),
-        ty: col.ty,
+        ty,
         not_null: col.not_null,
         default: col.default.clone(),
         identity,
@@ -636,6 +693,7 @@ fn new_column(w: &mut WriteView, env: Env, schema: &str, table: &str, col: &Colu
         collation_schema,
         collation_name,
         collation,
+        enum_def,
     })
 }
 
@@ -1096,10 +1154,11 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             }
         }
         Alter::Type { column: name, ty, collation, using } => {
-            storable(*ty, name.pos)?;
+            let (ty, enum_def) = resolve_type_name(w, env, ty)?;
+            storable(ty, name.pos)?;
             let c = column(t, name)?;
             view::before_type_change(w, &t.schema, &t.name, &name.text)?;
-            change_type(w, env, t, c, *ty, collation.as_ref(), using.as_ref())?;
+            change_type(w, env, t, c, ty, enum_def, collation.as_ref(), using.as_ref())?;
         }
         Alter::Default { column: name, default } => {
             let c = column(t, name)?;
@@ -1402,7 +1461,8 @@ fn wider_text(from: DataType, to: DataType) -> bool {
     from.is_string() && to.is_string() && length(to) >= length(from)
 }
 
-fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataType, collation: Option<&ObjectName>, using: Option<&Expr>) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataType, enum_def: Option<Arc<EnumDef>>, collation: Option<&ObjectName>, using: Option<&Expr>) -> Result<()> {
     let old = t.columns[c].clone();
     let (new_coll_schema, new_coll_name, new_coll) = resolve_column_collation(w, env.search_path(), ty, collation)?;
     let same_collation = new_coll_schema == old.collation_schema && new_coll_name == old.collation_name;
@@ -1434,6 +1494,7 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
     }
     let mut new = t.clone();
     new.columns[c].ty = ty;
+    new.columns[c].enum_def = enum_def;
     new.columns[c].collation_schema = new_coll_schema;
     new.columns[c].collation_name = new_coll_name;
     new.columns[c].collation = new_coll;
@@ -1447,7 +1508,7 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
         let b = Binder { tables: &[ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, Some(&lookup)) };
         b.assign(using.unwrap_or(&this), &old.name, ty).map_err(|e| match e {
             Error::Sql(s) if s.code == "42804" && using.is_none() => {
-                let mut e = sql_err("42804", format!("column \"{}\" cannot be cast automatically to type {}", old.name, ty.base_name()));
+                let mut e = sql_err("42804", format!("column \"{}\" cannot be cast automatically to type {}", old.name, enum_type::display_type_name(ty)));
                 set_detail(&mut e, "Add a USING clause with the conversion.".into());
                 e
             }
@@ -2551,4 +2612,622 @@ fn select_uses_collation(s: &Select, schema: &str, name: &str) -> bool {
         || s.group.iter().chain(&s.order).any(|o| expr_uses_collation(&o.expr, schema, name))
         || s.having.as_ref().is_some_and(|e| expr_uses_collation(e, schema, name))
         || s.windows.iter().any(|(_, o)| o.partition.iter().chain(o.order.iter().map(|x| &x.expr)).any(|e| expr_uses_collation(e, schema, name)))
+}
+
+// ---------------------------------------------------------------- typy ENUM (0.10.0, 22b1)
+
+const MAX_ENUM_LABEL_BYTES: usize = 63;
+
+fn refresh_enums(w: &mut WriteView, env: Env) -> Result<()> {
+    let map = env.shared.objects.enum_map(&mut *w, true)?;
+    enum_type::replace(map);
+    Ok(())
+}
+
+fn check_enum_label_len(label: &str, pos: usize) -> Result<()> {
+    if label.len() > MAX_ENUM_LABEL_BYTES {
+        let msg = format!("enum label \"{label}\" is too long");
+        return Err(sql_err_at("22023", msg, pos).with_detail(format!("Enum labels must be at most {MAX_ENUM_LABEL_BYTES} bytes.")));
+    }
+    Ok(())
+}
+
+fn enum_id_of(ty: DataType) -> Option<u32> {
+    match ty {
+        DataType::Enum(id) => Some(id),
+        _ => match ty.element() {
+            Some(DataType::Enum(id)) => Some(id),
+            _ => None,
+        },
+    }
+}
+
+pub fn create_type(w: &mut WriteView, env: Env, name: &ObjectName, labels: &[String]) -> Result<()> {
+    let schema = target_schema(w, env, name)?;
+    if catalog::type_name_taken(&mut *w, &schema, &name.name.text)? {
+        return Err(sql_err_at("42710", format!("type \"{}\" already exists", name.name.text), name.name.pos));
+    }
+    let mut seen = HashSet::new();
+    for l in labels {
+        check_enum_label_len(l, name.name.pos)?;
+        if !seen.insert(l.as_str()) {
+            return Err(sql_err_at("42710", format!("enum label \"{l}\" specified more than once"), name.name.pos));
+        }
+    }
+    let id = catalog::alloc_type_id(w, &env.shared.objects)?;
+    let mut next_label_id = 1u32;
+    let built: Vec<Arc<EnumLabel>> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let label_id = next_label_id;
+            next_label_id += 1;
+            Arc::new(EnumLabel { type_id: id, label_id, sort_order: (i + 1) as f32, label: l.clone() })
+        })
+        .collect();
+    let def = EnumDef { id, schema, name: name.name.text.clone(), next_label_id, labels: built };
+    catalog::save_enum(w, &def)?;
+    refresh_enums(w, env)
+}
+
+pub fn alter_type(w: &mut WriteView, env: Env, name: &ObjectName, action: &AlterTypeAction) -> Result<()> {
+    let mut def = (*env
+        .shared
+        .objects
+        .resolve_enum(&mut *w, env.private, env.search_path(), name)?
+        .ok_or_else(|| sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()))?)
+    .clone();
+    match action {
+        AlterTypeAction::AddValue { label, if_not_exists, position } => {
+            check_enum_label_len(label, name.pos())?;
+            if def.by_label(label).is_some() {
+                if *if_not_exists {
+                    return Ok(());
+                }
+                return Err(sql_err_at("42710", format!("enum label \"{label}\" already exists"), name.pos()));
+            }
+            let insert_at = match position {
+                None => def.labels.len(),
+                Some((before, neighbor)) => {
+                    let Some(idx) = def.labels.iter().position(|l| l.label == *neighbor) else {
+                        return Err(sql_err_at("22023", format!("enum label \"{neighbor}\" does not exist"), name.pos()));
+                    };
+                    if *before { idx } else { idx + 1 }
+                }
+            };
+            let new_label_id = def.next_label_id;
+            def.next_label_id = def
+                .next_label_id
+                .checked_add(1)
+                .ok_or_else(|| sql_err("54000", "enum label id limit exceeded"))?;
+            let (sort_order, need_renumber) = if def.labels.is_empty() {
+                (1.0f32, false)
+            } else if insert_at == 0 {
+                let first = def.labels[0].sort_order;
+                let s = first - 1.0;
+                (s, !s.is_finite() || s >= first)
+            } else if insert_at == def.labels.len() {
+                let last = def.labels[def.labels.len() - 1].sort_order;
+                let s = last + 1.0;
+                (s, !s.is_finite() || s <= last)
+            } else {
+                let lo = def.labels[insert_at - 1].sort_order;
+                let hi = def.labels[insert_at].sort_order;
+                let mid = (lo + hi) * 0.5;
+                (mid, !mid.is_finite() || mid <= lo || mid >= hi)
+            };
+            def.labels.insert(insert_at, Arc::new(EnumLabel { type_id: def.id, label_id: new_label_id, sort_order, label: label.clone() }));
+            if need_renumber {
+                for (i, slot) in def.labels.iter_mut().enumerate() {
+                    let mut l = (**slot).clone();
+                    l.sort_order = (i + 1) as f32;
+                    *slot = Arc::new(l);
+                }
+                catalog::save_enum(w, &def)?;
+                refresh_enums(w, env)?;
+                rebuild_enum_indexes(w, env, def.id)?;
+                return Ok(());
+            }
+            catalog::save_enum(w, &def)?;
+            refresh_enums(w, env)
+        }
+        AlterTypeAction::RenameValue { old, new } => {
+            check_enum_label_len(new, name.pos())?;
+            let Some(idx) = def.labels.iter().position(|l| l.label == *old) else {
+                return Err(sql_err_at("22023", format!("enum label \"{old}\" does not exist"), name.pos()));
+            };
+            if old == new {
+                return Ok(());
+            }
+            if def.by_label(new).is_some() {
+                return Err(sql_err_at("42710", format!("enum label \"{new}\" already exists"), name.pos()));
+            }
+            let mut l = (*def.labels[idx]).clone();
+            l.label = new.clone();
+            def.labels[idx] = Arc::new(l);
+            catalog::save_enum(w, &def)?;
+            refresh_enums(w, env)
+        }
+        AlterTypeAction::RenameTo(new_name) => {
+            if def.name == new_name.text {
+                return Ok(());
+            }
+            if catalog::type_name_taken(&mut *w, &def.schema, &new_name.text)? {
+                return Err(sql_err_at("42710", format!("type \"{}\" already exists", new_name.text), new_name.pos));
+            }
+            view::before_type_rename(w, env, &def.schema, &def.name, &new_name.text)?;
+            rename_type_in_tables(w, &def.schema, &def.name, &def.schema, &new_name.text)?;
+            catalog::move_enum(w, &def, &def.schema, &new_name.text)?;
+            refresh_enums(w, env)
+        }
+    }
+}
+
+/// Przebudowuje klucze główne i indeksy B+drzewa odwołujące się do enuma po przeindeksowaniu `sort_order`.
+/// Indeksy GIN `array_ops` haszują `label_id`, więc nie wymagają przebudowy.
+fn rebuild_enum_indexes(w: &mut WriteView, env: Env, type_id: u32) -> Result<()> {
+    let tables = catalog::load_all(w)?;
+    for mut t in tables {
+        let pk_uses = t.primary_key.iter().any(|&c| enum_id_of(t.columns[c].ty) == Some(type_id));
+        if pk_uses {
+            env.check_unused(w, &t.schema, &t.name, "ALTER TYPE")?;
+            let new = t.clone();
+            rebuild(w, env, &mut t, new, |_, row| Ok(row.to_vec()))?;
+            catalog::save_table(w, &t)?;
+            continue;
+        }
+        let mut changed = false;
+        for i in 0..t.indexes.len() {
+            let ix = &t.indexes[i];
+            if !ix.is_btree() {
+                continue;
+            }
+            let col_uses = ix.columns.iter().any(|&c| enum_id_of(t.columns[c].ty) == Some(type_id));
+            let expr_uses = !ix.exprs().next().is_none() || ix.predicate.is_some();
+            if col_uses || expr_uses {
+                env.check_unused(w, &t.schema, &t.name, "ALTER TYPE")?;
+                rebuild_index(w, env, &mut t, i)?;
+                changed = true;
+            }
+        }
+        if changed {
+            catalog::save_table(w, &t)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn drop_type(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists: bool, cascade: bool) -> Result<()> {
+    for n in names {
+        let resolved = match env.shared.objects.resolve_enum(&mut *w, env.private, env.search_path(), n) {
+            Ok(r) => r,
+            Err(Error::Sql(e)) if e.code == "3F000" && if_exists => continue,
+            Err(e) => return Err(e),
+        };
+        let Some(def) = resolved else {
+            if if_exists {
+                continue;
+            }
+            return Err(sql_err_at("42704", format!("type \"{}\" does not exist", n.name.text), n.pos()));
+        };
+        let id = def.id;
+        let t_schema = def.schema.as_str();
+        let t_name = def.name.as_str();
+        let matches_col = |c: &Column| enum_id_of(c.ty) == Some(id);
+        let uses_expr = |e: &Expr| expr_uses_type(e, t_schema, t_name);
+        let dep_views: Vec<_> = catalog::load_all_views(&mut *w)?
+            .into_iter()
+            .filter(|v| {
+                v.columns.iter().any(|c| enum_id_of(c.data_type) == Some(id))
+                    || select_uses_type(&v.query, t_schema, t_name)
+            })
+            .collect();
+        let tables = catalog::load_all(w)?;
+        let table_depends = tables.iter().any(|t| {
+            t.columns.iter().any(|c| matches_col(c) || c.default.as_ref().is_some_and(|(e, _)| uses_expr(e)))
+                || t.checks.iter().any(|c| uses_expr(&c.expr))
+                || t.triggers.iter().any(|tr| tr.when.as_ref().is_some_and(|(e, _)| uses_expr(e)))
+                || t.indexes.iter().any(|ix| ix.exprs().any(|e| uses_expr(&e.expr)))
+        });
+        let when_uses = |tr: &catalog::Trigger| tr.when.as_ref().is_some_and(|(e, _)| uses_expr(e));
+        let view_triggers = catalog::load_all_views(&mut *w)?.iter().any(|v| v.triggers.iter().any(when_uses));
+        let dep_funcs: Vec<_> = catalog::load_all_functions(&mut *w)?
+            .into_iter()
+            .filter(|f| {
+                f.params.iter().any(|p| enum_id_of(p.ty) == Some(id))
+                    || matches!(f.return_type, ReturnType::Value(ty) if enum_id_of(ty) == Some(id))
+                    || f.outs.iter().any(|(_, ty)| enum_id_of(*ty) == Some(id))
+            })
+            .collect();
+        if (!dep_views.is_empty() || table_depends || view_triggers || !dep_funcs.is_empty()) && !cascade {
+            let msg = format!("cannot drop type {} because other objects depend on it", def.display_name());
+            return Err(sql_err_at("2BP01", msg, n.pos()).with_hint(CASCADE_HINT));
+        }
+        for f in dep_funcs {
+            let exists = catalog::load_functions(&mut *w, &f.schema, f.name())?
+                .into_iter()
+                .find(|x| x.types().eq(f.types()));
+            if let Some(f) = exists {
+                routine::drop_dependents(w, env, &f, true)?;
+                catalog::drop_function(w, &f)?;
+            }
+        }
+        for v in dep_views {
+            if catalog::load_view(&mut *w, &v.schema, &v.name)?.is_some() {
+                let obj = ObjectName::qualified(Name { text: v.schema, pos: n.pos() }, Name { text: v.name, pos: n.pos() });
+                view::drop_views(w, env, &[obj], true, true, v.materialized)?;
+            }
+        }
+        for m in tables.iter().filter(|t| t.materialized.is_some() && t.columns.iter().any(matches_col)) {
+            if catalog::load_view(&mut *w, &m.schema, &m.name)?.is_some() {
+                let obj = ObjectName::qualified(Name { text: m.schema.clone(), pos: n.pos() }, Name { text: m.name.clone(), pos: n.pos() });
+                view::drop_views(w, env, &[obj], true, true, true)?;
+            }
+        }
+        for (ts, tname) in tables.into_iter().map(|t| (t.schema, t.name)) {
+            let Some(mut t) = catalog::load(&mut *w, &ts, &tname)? else { continue };
+            let touches = t.columns.iter().any(|c| matches_col(c) || c.default.as_ref().is_some_and(|(e, _)| uses_expr(e)))
+                || t.indexes.iter().any(|ix| ix.exprs().any(|e| uses_expr(&e.expr)))
+                || t.checks.iter().any(|c| uses_expr(&c.expr))
+                || t.triggers.iter().any(|tr| tr.when.as_ref().is_some_and(|(e, _)| uses_expr(e)));
+            if !touches {
+                continue;
+            }
+            env.check_unused(w, &t.schema, &t.name, "DROP TYPE")?;
+            rowlock::table(t.id, &t.name)?;
+            let mut changed = false;
+            for c in (0..t.columns.len()).rev() {
+                if matches_col(&t.columns[c]) {
+                    let col_name = t.columns[c].name.clone();
+                    view::before_drop(w, env, &t.schema, &t.name, Some(&col_name), true, &[])?;
+                    drop_column(w, env, &mut t, c, true)?;
+                    changed = true;
+                } else if t.columns[c].default.as_ref().is_some_and(|(e, _)| uses_expr(e)) {
+                    t.columns[c].default = None;
+                    changed = true;
+                }
+            }
+            let drop_ix: Vec<usize> = t
+                .indexes
+                .iter()
+                .enumerate()
+                .filter(|(_, ix)| ix.exprs().any(|e| uses_expr(&e.expr)))
+                .map(|(i, _)| i)
+                .collect();
+            for i in drop_ix.into_iter().rev() {
+                let ix = t.indexes.remove(i);
+                destroy_index(w, &t.schema, &ix)?;
+                changed = true;
+            }
+            let checks_before = t.checks.len();
+            t.checks.retain(|c| !uses_expr(&c.expr));
+            if t.checks.len() != checks_before {
+                changed = true;
+            }
+            let triggers_before = t.triggers.len();
+            t.triggers.retain(|tr| !tr.when.as_ref().is_some_and(|(e, _)| uses_expr(e)));
+            if t.triggers.len() != triggers_before {
+                changed = true;
+            }
+            if changed {
+                catalog::save_table(w, &t)?;
+            }
+        }
+        for mut v in catalog::load_all_views(&mut *w)? {
+            let before = v.triggers.len();
+            if v.triggers.iter().any(when_uses) {
+                env.check_unused(w, &v.schema, &v.name, "DROP TYPE")?;
+                v.triggers.retain(|tr| !when_uses(tr));
+                if v.triggers.len() != before {
+                    catalog::save_view(w, &v)?;
+                }
+            }
+        }
+        catalog::drop_enum(w, &def)?;
+        refresh_enums(w, env)?;
+    }
+    Ok(())
+}
+
+fn type_name_matches(ty: &TypeName, schema: &str, name: &str) -> bool {
+    matches!(ty, TypeName::Custom { name: n, .. } if n.name.text == name && n.schema_str().is_none_or(|s| s == schema))
+}
+
+fn rewrite_type_in_sql(text: &str, e: &Expr, old_schema: &str, old_name: &str, new_schema: &str, new_name: &str) -> Result<Option<(Expr, String)>> {
+    if !expr_uses_type(e, old_schema, old_name) {
+        return Ok(None);
+    }
+    let tokens = super::lexer::tokenize(text)?;
+    let mut spans = Vec::new();
+    collect_type_spans(e, old_schema, old_name, &mut spans);
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    spans.sort_unstable();
+    spans.dedup();
+    let replacement = format!("{}.{}", super::parser::quote_ident(new_schema), super::parser::quote_ident(new_name));
+    let mut out = text.to_string();
+    let mut changed = false;
+    for pos in spans.into_iter().rev() {
+        let Some(i) = tokens.iter().position(|t| t.pos == pos) else { continue };
+        let end = match (tokens.get(i + 1), tokens.get(i + 2)) {
+            (Some(dot), Some(second))
+                if matches!(dot.tok, super::lexer::Tok::Op("."))
+                    && matches!(second.tok, super::lexer::Tok::Word(_) | super::lexer::Tok::Quoted(_)) =>
+            {
+                second.end
+            }
+            _ => tokens[i].end,
+        };
+        if end <= out.len() && pos <= end {
+            out.replace_range(pos..end, &replacement);
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    Ok(Some((parse_expr(&out)?, out)))
+}
+
+fn rename_type_in_tables(w: &mut WriteView, old_schema: &str, old_name: &str, new_schema: &str, new_name: &str) -> Result<()> {
+    for mut t in catalog::load_all_unbound(w)? {
+        let mut changed = false;
+        for c in &mut t.columns {
+            if let Some((e, txt)) = &c.default
+                && let Some(new_def) = rewrite_type_in_sql(txt, e, old_schema, old_name, new_schema, new_name)?
+            {
+                c.default = Some(new_def);
+                changed = true;
+            }
+        }
+        for c in &mut t.checks {
+            if let Some((ne, nt)) = rewrite_type_in_sql(&c.text, &c.expr, old_schema, old_name, new_schema, new_name)? {
+                c.expr = ne;
+                c.text = nt;
+                changed = true;
+            }
+        }
+        for tr in &mut t.triggers {
+            if let Some((e, txt)) = &tr.when
+                && let Some(new_when) = rewrite_type_in_sql(txt, e, old_schema, old_name, new_schema, new_name)?
+            {
+                tr.when = Some(new_when);
+                changed = true;
+            }
+        }
+        for ix in &mut t.indexes {
+            for p in &mut ix.parts {
+                if let Part::Expr(ie) = p
+                    && let Some((ne, nt)) = rewrite_type_in_sql(&ie.text, &ie.expr, old_schema, old_name, new_schema, new_name)?
+                {
+                    ie.expr = ne;
+                    ie.text = nt;
+                    changed = true;
+                }
+            }
+            if let Some(ie) = &mut ix.predicate
+                && let Some((ne, nt)) = rewrite_type_in_sql(&ie.text, &ie.expr, old_schema, old_name, new_schema, new_name)?
+            {
+                ie.expr = ne;
+                ie.text = nt;
+                changed = true;
+            }
+        }
+        if changed {
+            catalog::save_table(w, &t)?;
+        }
+    }
+    for mut v in catalog::load_all_views(&mut *w)? {
+        let mut changed = false;
+        for tr in &mut v.triggers {
+            if let Some((e, txt)) = &tr.when
+                && let Some(new_when) = rewrite_type_in_sql(txt, e, old_schema, old_name, new_schema, new_name)?
+            {
+                tr.when = Some(new_when);
+                changed = true;
+            }
+        }
+        if changed {
+            catalog::save_view(w, &v)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_type_spans(e: &Expr, schema: &str, name: &str, out: &mut Vec<usize>) {
+    match e {
+        Expr::Cast { expr, to, .. } => {
+            if let TypeName::Custom { name: n, .. } = to
+                && n.name.text == name
+                && n.schema_str().is_none_or(|s| s == schema)
+            {
+                out.push(n.pos());
+            }
+            collect_type_spans(expr, schema, name, out);
+        }
+        Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } => {}
+        Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().for_each(|x| collect_type_spans(x, schema, name, out)),
+        Expr::Not(x)
+        | Expr::Neg(x, _)
+        | Expr::Plus(x, _)
+        | Expr::IsNull { expr: x, .. }
+        | Expr::IsBool { expr: x, .. }
+        | Expr::IsUnknown { expr: x, .. }
+        | Expr::Named(_, x)
+        | Expr::Collate { expr: x, .. } => collect_type_spans(x, schema, name, out),
+        Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {
+            collect_type_spans(left, schema, name, out);
+            collect_type_spans(right, schema, name, out);
+        }
+        Expr::SimilarTo { expr, pattern, escape, .. } | Expr::Like { expr, pattern, escape, .. } => {
+            collect_type_spans(expr, schema, name, out);
+            collect_type_spans(pattern, schema, name, out);
+            if let Some(x) = escape {
+                collect_type_spans(x, schema, name, out);
+            }
+        }
+        Expr::In { expr, list, .. } => {
+            collect_type_spans(expr, schema, name, out);
+            list.iter().for_each(|x| collect_type_spans(x, schema, name, out));
+        }
+        Expr::Between { expr, low, high, .. } => {
+            collect_type_spans(expr, schema, name, out);
+            collect_type_spans(low, schema, name, out);
+            collect_type_spans(high, schema, name, out);
+        }
+        Expr::Subscript { expr, subs, .. } => {
+            collect_type_spans(expr, schema, name, out);
+            for s in subs {
+                match s {
+                    Subscript::Index(x) => collect_type_spans(x, schema, name, out),
+                    Subscript::Slice(l, u) => l.iter().chain(u).for_each(|x| collect_type_spans(x, schema, name, out)),
+                }
+            }
+        }
+        Expr::Case { operand, whens, otherwise, .. } => {
+            operand.iter().chain(otherwise).for_each(|x| collect_type_spans(x, schema, name, out));
+            whens.iter().for_each(|(w, t)| {
+                collect_type_spans(w, schema, name, out);
+                collect_type_spans(t, schema, name, out);
+            });
+        }
+        Expr::Scalar(s, _) | Expr::ArraySelect(s, _) | Expr::Exists(s) => collect_type_spans_select(s, schema, name, out),
+        Expr::Quantified { expr, select, .. } => {
+            collect_type_spans(expr, schema, name, out);
+            collect_type_spans_select(select, schema, name, out);
+        }
+        Expr::QuantifiedArray { expr, array, .. } => {
+            collect_type_spans(expr, schema, name, out);
+            collect_type_spans(array, schema, name, out);
+        }
+        Expr::Window { call, over, .. } => {
+            collect_type_spans(call, schema, name, out);
+            over.partition.iter().chain(over.order.iter().map(|o| &o.expr)).for_each(|x| collect_type_spans(x, schema, name, out));
+        }
+        Expr::Call { args, agg, .. } => {
+            args.iter().for_each(|x| collect_type_spans(x, schema, name, out));
+            if let Some(a) = agg {
+                a.order.iter().for_each(|o| collect_type_spans(&o.expr, schema, name, out));
+                if let Some(x) = &a.filter {
+                    collect_type_spans(x, schema, name, out);
+                }
+            }
+        }
+    }
+}
+
+fn collect_type_spans_select(s: &Select, schema: &str, name: &str, out: &mut Vec<usize>) {
+    s.with.iter().for_each(|w| collect_type_spans_select(&w.select, schema, name, out));
+    if let Some(op) = &s.set {
+        op.inputs.iter().for_each(|i| collect_type_spans_select(i, schema, name, out));
+    }
+    for it in &s.items {
+        if let SelectItem::Expr { expr, .. } = it {
+            collect_type_spans(expr, schema, name, out);
+        }
+    }
+    if let Some(f) = &s.from {
+        collect_type_spans_from(f, schema, name, out);
+    }
+    if let Some(e) = &s.filter {
+        collect_type_spans(e, schema, name, out);
+    }
+    s.group.iter().chain(&s.order).for_each(|o| collect_type_spans(&o.expr, schema, name, out));
+    if let Some(e) = &s.having {
+        collect_type_spans(e, schema, name, out);
+    }
+    s.windows.iter().for_each(|(_, o)| o.partition.iter().chain(o.order.iter().map(|x| &x.expr)).for_each(|e| collect_type_spans(e, schema, name, out)));
+}
+
+fn collect_type_spans_from(f: &From, schema: &str, name: &str, out: &mut Vec<usize>) {
+    match f {
+        From::Table(_) => {}
+        From::Select { select, .. } => collect_type_spans_select(select, schema, name, out),
+        From::Join { left, right, on, .. } => {
+            collect_type_spans_from(left, schema, name, out);
+            collect_type_spans_from(right, schema, name, out);
+            if let JoinOn::On(e) = on {
+                collect_type_spans(e, schema, name, out);
+            }
+        }
+        From::Function(f) => f.args.iter().for_each(|e| collect_type_spans(e, schema, name, out)),
+    }
+}
+
+fn expr_uses_type(e: &Expr, schema: &str, name: &str) -> bool {
+    match e {
+        Expr::Cast { expr, to, .. } => type_name_matches(to, schema, name) || expr_uses_type(expr, schema, name),
+        Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } => false,
+        Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().any(|x| expr_uses_type(x, schema, name)),
+        Expr::Not(x)
+        | Expr::Neg(x, _)
+        | Expr::Plus(x, _)
+        | Expr::IsNull { expr: x, .. }
+        | Expr::IsBool { expr: x, .. }
+        | Expr::IsUnknown { expr: x, .. }
+        | Expr::Named(_, x)
+        | Expr::Collate { expr: x, .. } => expr_uses_type(x, schema, name),
+        Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {
+            expr_uses_type(left, schema, name) || expr_uses_type(right, schema, name)
+        }
+        Expr::SimilarTo { expr, pattern, escape, .. } | Expr::Like { expr, pattern, escape, .. } => {
+            expr_uses_type(expr, schema, name)
+                || expr_uses_type(pattern, schema, name)
+                || escape.as_ref().is_some_and(|x| expr_uses_type(x, schema, name))
+        }
+        Expr::In { expr, list, .. } => expr_uses_type(expr, schema, name) || list.iter().any(|x| expr_uses_type(x, schema, name)),
+        Expr::Between { expr, low, high, .. } => {
+            expr_uses_type(expr, schema, name) || expr_uses_type(low, schema, name) || expr_uses_type(high, schema, name)
+        }
+        Expr::Subscript { expr, subs, .. } => {
+            expr_uses_type(expr, schema, name)
+                || subs.iter().any(|s| match s {
+                    Subscript::Index(x) => expr_uses_type(x, schema, name),
+                    Subscript::Slice(l, u) => l.iter().chain(u).any(|x| expr_uses_type(x, schema, name)),
+                })
+        }
+        Expr::Case { operand, whens, otherwise, .. } => {
+            operand.iter().chain(otherwise).any(|x| expr_uses_type(x, schema, name))
+                || whens.iter().any(|(w, t)| expr_uses_type(w, schema, name) || expr_uses_type(t, schema, name))
+        }
+        Expr::Scalar(s, _) | Expr::ArraySelect(s, _) | Expr::Exists(s) => select_uses_type(s, schema, name),
+        Expr::Quantified { expr, select, .. } => expr_uses_type(expr, schema, name) || select_uses_type(select, schema, name),
+        Expr::QuantifiedArray { expr, array, .. } => expr_uses_type(expr, schema, name) || expr_uses_type(array, schema, name),
+        Expr::Window { call, over, .. } => {
+            expr_uses_type(call, schema, name)
+                || over.partition.iter().chain(over.order.iter().map(|o| &o.expr)).any(|x| expr_uses_type(x, schema, name))
+        }
+        Expr::Call { args, agg, .. } => {
+            args.iter().any(|x| expr_uses_type(x, schema, name))
+                || agg.as_ref().is_some_and(|a| {
+                    a.order.iter().any(|o| expr_uses_type(&o.expr, schema, name))
+                        || a.filter.as_ref().is_some_and(|x| expr_uses_type(x, schema, name))
+                })
+        }
+    }
+}
+
+fn from_uses_type(f: &From, schema: &str, name: &str) -> bool {
+    match f {
+        From::Table(_) => false,
+        From::Select { select, .. } => select_uses_type(select, schema, name),
+        From::Join { left, right, on, .. } => {
+            from_uses_type(left, schema, name)
+                || from_uses_type(right, schema, name)
+                || matches!(on, JoinOn::On(e) if expr_uses_type(e, schema, name))
+        }
+        From::Function(f) => f.args.iter().any(|e| expr_uses_type(e, schema, name)),
+    }
+}
+
+fn select_uses_type(s: &Select, schema: &str, name: &str) -> bool {
+    s.with.iter().any(|w| select_uses_type(&w.select, schema, name))
+        || s.set.as_ref().is_some_and(|op| op.inputs.iter().any(|i| select_uses_type(i, schema, name)))
+        || s.items.iter().any(|it| matches!(it, SelectItem::Expr { expr, .. } if expr_uses_type(expr, schema, name)))
+        || s.from.as_ref().is_some_and(|f| from_uses_type(f, schema, name))
+        || s.filter.as_ref().is_some_and(|e| expr_uses_type(e, schema, name))
+        || s.group.iter().chain(&s.order).any(|o| expr_uses_type(&o.expr, schema, name))
+        || s.having.as_ref().is_some_and(|e| expr_uses_type(e, schema, name))
+        || s.windows.iter().any(|(_, o)| o.partition.iter().chain(o.order.iter().map(|x| &x.expr)).any(|e| expr_uses_type(e, schema, name)))
 }

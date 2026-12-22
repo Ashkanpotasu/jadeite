@@ -31,6 +31,7 @@ import java.util.UUID;
  */
 final class JadeiteArray implements Array {
     private final int elemKind;
+    private final String elemTypeName;
     private final int[] dims;
     private final int[] lowers;
     /** Elementy w kolejności wierszowej w wewnętrznych typach {@link Wire}. */
@@ -39,21 +40,43 @@ final class JadeiteArray implements Array {
     private String text;
     private boolean freed;
 
-    private JadeiteArray(int elemKind, int[] dims, int[] lowers, Object[] items, String text) {
+    private JadeiteArray(int elemKind, String elemTypeName, int[] dims, int[] lowers, Object[] items, String text) {
         this.elemKind = elemKind;
+        this.elemTypeName = elemTypeName;
         this.dims = dims;
         this.lowers = lowers;
         this.items = items;
         this.text = text;
     }
 
-    static JadeiteArray fromWire(int elemKind, int[] dims, int[] lowers, Object[] items, String text) {
-        return new JadeiteArray(elemKind, dims, lowers, items, text);
+    static JadeiteArray fromWire(int elemKind, String elemTypeName, int[] dims, int[] lowers, Object[] items, String text) {
+        return new JadeiteArray(elemKind, elemTypeName, dims, lowers, items, text);
     }
 
     /** Lekka kopia z własną flagą {@code freed}, żeby {@link #free()} nie psuło bieżącego wiersza {@link JadeiteResultSet}. */
     JadeiteArray copy() {
-        return new JadeiteArray(elemKind, dims, lowers, items, text);
+        return new JadeiteArray(elemKind, elemTypeName, dims, lowers, items, text);
+    }
+
+    /** {@code Connection.createArrayOf(typeName, elements)} dla typu użytkownika ({@code ENUM}). */
+    static JadeiteArray createEnum(String typeName, Object[] elements) throws SQLException {
+        if (elements == null || elements.length == 0) {
+            return new JadeiteArray(Wire.ENUM, typeName, new int[0], new int[0], new Object[0], "{}");
+        }
+        List<Integer> shape = new ArrayList<>();
+        List<Object> flat = new ArrayList<>();
+        int[] leafDepth = {-1};
+        collect(elements, Wire.ENUM, 0, shape, flat, leafDepth);
+        if (flat.isEmpty()) {
+            return new JadeiteArray(Wire.ENUM, typeName, new int[0], new int[0], new Object[0], "{}");
+        }
+        int[] dims = new int[shape.size()];
+        int[] lowers = new int[shape.size()];
+        for (int i = 0; i < dims.length; i++) {
+            dims[i] = shape.get(i);
+            lowers[i] = 1;
+        }
+        return new JadeiteArray(Wire.ENUM, typeName, dims, lowers, flat.toArray(), null);
     }
 
     /** {@code Connection.createArrayOf(typeName, elements)}. */
@@ -63,7 +86,7 @@ final class JadeiteArray implements Array {
         }
         int kind = parseTypeName(typeName);
         if (elements == null || elements.length == 0) {
-            return new JadeiteArray(kind, new int[0], new int[0], new Object[0], "{}");
+            return new JadeiteArray(kind, null, new int[0], new int[0], new Object[0], "{}");
         }
         List<Integer> shape = new ArrayList<>();
         List<Object> flat = new ArrayList<>();
@@ -76,9 +99,9 @@ final class JadeiteArray implements Array {
             lowers[i] = 1;
         }
         if (flat.isEmpty()) {
-            return new JadeiteArray(kind, new int[0], new int[0], new Object[0], "{}");
+            return new JadeiteArray(kind, null, new int[0], new int[0], new Object[0], "{}");
         }
-        return new JadeiteArray(kind, dims, lowers, flat.toArray(), null);
+        return new JadeiteArray(kind, null, dims, lowers, flat.toArray(), null);
     }
 
     /**
@@ -108,7 +131,7 @@ final class JadeiteArray implements Array {
         int[] leafDepth = {-1};
         collect(array, kind, 0, shape, flat, leafDepth);
         if (flat.isEmpty()) {
-            return new JadeiteArray(kind, new int[0], new int[0], new Object[0], "{}");
+            return new JadeiteArray(kind, null, new int[0], new int[0], new Object[0], "{}");
         }
         int[] dims = new int[shape.size()];
         int[] lowers = new int[shape.size()];
@@ -116,7 +139,7 @@ final class JadeiteArray implements Array {
             dims[i] = shape.get(i);
             lowers[i] = 1;
         }
-        return new JadeiteArray(kind, dims, lowers, flat.toArray(), null);
+        return new JadeiteArray(kind, null, dims, lowers, flat.toArray(), null);
     }
 
     private static int kindForClass(Class<?> leaf) {
@@ -296,6 +319,7 @@ final class JadeiteArray implements Array {
                     }
                     yield new BigDecimal(el.toString().strip());
                 }
+                case Wire.ENUM -> el instanceof Enum<?> e ? e.name() : el.toString();
                 case Wire.TEXT, Wire.VARCHAR, Wire.CHAR, Wire.JSON, Wire.JSONB, Wire.JSONPATH, Wire.TSVECTOR, Wire.TSQUERY,
                         Wire.VECTOR, Wire.HALFVEC, Wire.SPARSEVEC, Wire.BIT, Wire.VARBIT ->
                         el instanceof float[] f && (kind == Wire.VECTOR || kind == Wire.HALFVEC)
@@ -436,9 +460,23 @@ final class JadeiteArray implements Array {
         return BigDecimal.valueOf(n.longValue());
     }
 
-    /** Zapisuje wartość tablicową w protokole 11 (Java → Rust). */
+    /** Zapisuje wartość tablicową w protokole 24 (Java → Rust). */
     void writeTo(Wire.Writer w) throws SQLException {
         checkNotFreed();
+        if (elemKind == Wire.ENUM) {
+            w.u8(30).str(elemTypeName == null ? "" : elemTypeName).u8(dims.length);
+            for (int i = 0; i < dims.length; i++) {
+                w.u32(dims[i]).u32(lowers[i]);
+            }
+            for (Object item : items) {
+                if (item == null) {
+                    w.u8(0);
+                } else {
+                    w.u8(6).str(item.toString());
+                }
+            }
+            return;
+        }
         w.u8(25).u8(elemKind).u8(dims.length);
         for (int i = 0; i < dims.length; i++) {
             w.u32(dims[i]).u32(lowers[i]);
@@ -477,7 +515,7 @@ final class JadeiteArray implements Array {
 
     // ---- nazwy i kody typów (zgodne z JadeiteResultSetMetaData i pgjdbc) ----
 
-    static int parseTypeName(String raw) throws SQLException {
+    static int parseBuiltinTypeName(String raw) {
         String s = raw.strip().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
         if (s.startsWith("pg_catalog.")) {
             s = s.substring("pg_catalog.".length()).strip();
@@ -528,8 +566,16 @@ final class JadeiteArray implements Array {
             case "sparsevec" -> Wire.SPARSEVEC;
             case "bit" -> Wire.BIT;
             case "varbit", "bit varying" -> Wire.VARBIT;
-            default -> throw new SQLDataException("Unable to find server array type for provided name " + raw + ".", "42704");
+            default -> -1;
         };
+    }
+
+    static int parseTypeName(String raw) throws SQLException {
+        int kind = parseBuiltinTypeName(raw);
+        if (kind < 0) {
+            throw new SQLDataException("Unable to find server array type for provided name " + raw + ".", "42704");
+        }
+        return kind;
     }
 
     static String typeName(int kind) {
@@ -827,7 +873,7 @@ final class JadeiteArray implements Array {
     @Override
     public String getBaseTypeName() throws SQLException {
         checkNotFreed();
-        return typeName(elemKind);
+        return elemKind == Wire.ENUM && elemTypeName != null ? elemTypeName : typeName(elemKind);
     }
 
     @Override
@@ -893,10 +939,10 @@ final class JadeiteArray implements Array {
     }
 
     private ResultSet buildResultSet(int startSlice, int count) {
-        Wire.Column elemCol = new Wire.Column("", elemKind, 0, -1, -1);
+        Wire.Column elemCol = new Wire.Column("", elemKind, 0, -1, -1, null, elemTypeName);
         Wire.Column valCol = dims.length > 1
                 ? new Wire.Column("VALUE", Wire.ARRAY, 0, -1, -1, elemCol)
-                : new Wire.Column("VALUE", elemKind, 0, -1, -1);
+                : new Wire.Column("VALUE", elemKind, 0, -1, -1, null, elemTypeName);
         Wire.Column[] cols = {new Wire.Column("INDEX", Wire.INTEGER, 0, -1, -1), valCol};
         List<Object[]> rows = new ArrayList<>(count);
         if (dims.length == 1) {
@@ -912,7 +958,7 @@ final class JadeiteArray implements Array {
             for (int i = 0; i < count; i++) {
                 Object[] subItems = new Object[stride];
                 System.arraycopy(items, (startSlice + i) * stride, subItems, 0, stride);
-                rows.add(new Object[] {startSlice + i + 1, new JadeiteArray(elemKind, subDims, subLowers, subItems, null)});
+                rows.add(new Object[] {startSlice + i + 1, new JadeiteArray(elemKind, elemTypeName, subDims, subLowers, subItems, null)});
             }
         }
         return JadeiteResultSet.inMemory(cols, rows);

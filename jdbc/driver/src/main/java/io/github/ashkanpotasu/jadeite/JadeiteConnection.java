@@ -510,7 +510,53 @@ public final class JadeiteConnection implements Connection {
     @Override
     public Array createArrayOf(String typeName, Object[] elements) throws SQLException {
         checkOpen();
-        return JadeiteArray.create(typeName, elements);
+        if (typeName == null) {
+            throw new java.sql.SQLDataException("array element type name must not be null", "22023");
+        }
+        if (JadeiteArray.parseBuiltinTypeName(typeName) >= 0) {
+            return JadeiteArray.create(typeName, elements);
+        }
+        String normalized = typeName.strip();
+        while (normalized.endsWith("[]")) {
+            normalized = normalized.substring(0, normalized.length() - 2).strip();
+        }
+        String schema = null;
+        String name = normalized;
+        int dot = normalized.indexOf('.');
+        if (dot >= 0) {
+            schema = unquoteIdent(normalized.substring(0, dot).strip());
+            name = unquoteIdent(normalized.substring(dot + 1).strip());
+        } else {
+            name = unquoteIdent(name);
+        }
+        String sql = schema != null
+                ? "SELECT user_defined_type_schema, user_defined_type_name FROM information_schema.user_defined_types"
+                        + " WHERE user_defined_type_schema = ? AND user_defined_type_name = ?"
+                : "SELECT user_defined_type_schema, user_defined_type_name FROM information_schema.user_defined_types"
+                        + " WHERE user_defined_type_name = ?";
+        try (PreparedStatement ps = prepareStatement(sql)) {
+            ((JadeiteStatement) ps).catalog = true;
+            if (schema != null) {
+                ps.setString(1, schema);
+                ps.setString(2, name);
+            } else {
+                ps.setString(1, name);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    String foundName = schema != null ? schema + "." + rs.getString(2) : rs.getString(2);
+                    return JadeiteArray.createEnum(foundName, elements);
+                }
+            }
+        }
+        throw new java.sql.SQLDataException("Unable to find server array type for provided name " + typeName + ".", "42704");
+    }
+
+    private static String unquoteIdent(String s) {
+        if (s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+            return s.substring(1, s.length() - 1).replace("\"\"", "\"");
+        }
+        return s.toLowerCase(java.util.Locale.ROOT);
     }
 
     @Override

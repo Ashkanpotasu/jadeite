@@ -188,6 +188,7 @@ abstract class LibraryScenarios {
     void manyTypesAndHqlFunctions() throws SQLException {
         Event e = new Event();
         e.kind = Event.Kind.CONCERT;
+        e.status = Event.Status.PUBLISHED;
         e.starts = LocalDateTime.of(2026, 12, 31, 20, 30, 15, 123_456_000);
         e.doors = LocalTime.of(19, 45);
         e.announced = OffsetDateTime.of(2026, 6, 1, 12, 0, 0, 0, ZoneOffset.ofHours(2));
@@ -213,6 +214,7 @@ abstract class LibraryScenarios {
         tx.executeWithoutResult(s -> {
             Event r = events.findById(id).orElseThrow();
             assertEquals(Event.Kind.CONCERT, r.kind);
+            assertEquals(Event.Status.PUBLISHED, r.status);
             assertEquals(e.starts, r.starts);
             assertEquals(e.doors, r.doors);
             assertEquals(e.announced.toInstant(), r.announced.toInstant());

@@ -16,6 +16,7 @@ use super::catalog::{self, Sequence, Table, View};
 use super::codec::{Columns, Entries, decode_columns_into, decode_row, encode_row, encode_row_into, index_entries, index_entry, index_entry_into, index_target, part_values, patch_row_into, push_key_collated, row_key, row_key_into};
 use super::collation::{Collation, Derivation};
 use super::ddl::{self, join_names};
+use super::enum_type::{self, EnumMap};
 use super::matview;
 use super::expr::{Binder, Bound, Lookup, Merged, RunSubquery, ScopeTable, Session, Subqueries, Subquery, Ty, assign, eval, eval_bool, typed};
 use super::foreign::{self, Deferred, Effects};
@@ -85,6 +86,8 @@ pub struct Rows<'a> {
     state: State<'a>,
     /// Strefa sesji, w której działa zapytanie (wiersze powstają dopiero przy czytaniu).
     zone: Option<Arc<SessionZone>>,
+    /// Mapa typów `ENUM` z chwili wykonania zapytania (do nazw kolumn i leniwego czytania).
+    enums: Option<Arc<EnumMap>>,
 }
 
 enum State<'a> {
@@ -97,7 +100,7 @@ enum State<'a> {
 impl<'a> Rows<'a> {
     pub(crate) fn ready(columns: Arc<[ColumnInfo]>, rows: Vec<Vec<Value>>) -> Rows<'a> {
         let rows: Vec<Row> = rows.into_iter().map(|values| Row { columns: columns.clone(), values }).collect();
-        Rows { columns, state: State::Ready(rows.into_iter()), zone: None }
+        Rows { columns, state: State::Ready(rows.into_iter()), zone: None, enums: enum_type::current() }
     }
 
     /// Ten sam wynik ze strefą sesji.
@@ -112,6 +115,23 @@ impl<'a> Rows<'a> {
         RowsZone(self.zone.clone())
     }
 
+    /// Nazwa typu kolumny z uwzględnieniem nazw `ENUM` (np. `mood`, `mood[]`).
+    pub fn type_name(&self, ty: DataType) -> String {
+        enum_type::type_name_in(self.enums.as_deref(), ty)
+    }
+
+    /// Nazwa bazowa typu `ENUM` do protokołu JDBC (np. `mood` dla `mood` i `mood[]`).
+    #[doc(hidden)]
+    pub fn wire_type_name(&self, ty: DataType) -> Option<String> {
+        enum_type::wire_type_name_in(self.enums.as_deref(), ty)
+    }
+
+    /// Mapa typów `ENUM` tego wyniku (używana przez FFI dla buforowanych kursorów).
+    #[doc(hidden)]
+    pub fn enums(&self) -> enum_type::RowsEnums {
+        enum_type::RowsEnums(self.enums.clone())
+    }
+
     pub fn columns(&self) -> &[ColumnInfo] {
         &self.columns
     }
@@ -124,9 +144,9 @@ impl<'a> Rows<'a> {
 
     /// Liczy wszystkie wiersze od razu i uwalnia źródło danych.
     pub(crate) fn into_ready<'b>(self) -> Result<Rows<'b>> {
-        let (columns, zone) = (self.columns.clone(), self.zone.clone());
+        let (columns, zone, enums) = (self.columns.clone(), self.zone.clone(), self.enums.clone());
         let rows: Vec<Row> = self.collect::<Result<_>>()?;
-        Ok(Rows { columns, state: State::Ready(rows.into_iter()), zone })
+        Ok(Rows { columns, state: State::Ready(rows.into_iter()), zone, enums })
     }
 }
 
@@ -141,6 +161,7 @@ impl Iterator for Rows<'_> {
                 super::routine::enter();
                 // UTC jest zwykle już ustawione, a zmiana strefy kosztuje
                 let _zone = (self.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&self.zone));
+                let _enums = self.enums.as_ref().map(|_| enum_type::enter(self.enums.clone()));
                 r.1.next(&r.0).transpose()
             }
         };
@@ -654,14 +675,14 @@ pub(crate) fn select<'a>(mut source: Source<'a>, shared: &'a Shared, env: Env, p
     if p.reusable && !env.private && env.ctes.is_none() && env.vars.is_none() {
         let known = shared_plan(&mut source, env, p, s)?;
         let running = (cx(source, Cow::Owned(env.params.to_vec())), Query::new(known.plan.clone()));
-        return Ok((Rows { columns: known.columns.clone(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone() }, Used::default()));
+        return Ok((Rows { columns: known.columns.clone(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current() }, Used::default()));
     }
     let session = Session::new(&mut source, &env.shared.objects, env.private, writer).with_search_path(env.search_path());
     let (session, points) = if writer { let (s, p) = session.with_points(); (s, Some(p)) } else { (session, None) };
     let (plan, columns) = plan::select(env.context(&session), s, &[])?;
     let sequences = session.into_used();
     let running = (cx(source, Cow::Borrowed(&[])), Query::new(Arc::new(plan)));
-    Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone() }, Used { sequences, points }))
+    Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current() }, Used { sequences, points }))
 }
 
 /// `WITH` ze zmianami danych: na liście (18c), jako główna instrukcja (`body`, 0.7.0) albo tu i tu. Jak w PostgreSQL
@@ -694,7 +715,7 @@ fn with_changes(w: &mut WriteView, env: Env, s: &Select, body: Option<&Statement
                 (plan, columns, local_pts)
             };
             let running = (env.cx_rw(&mut read, w), Query::new(Arc::new(plan)));
-            let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone() }.into_ready()?;
+            let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current() }.into_ready()?;
             points = local_pts;
             Outcome { count: 0, rows: Some(rows), derivs: Vec::new() }
         }
@@ -858,6 +879,9 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::DropSchema { names, if_exists, cascade } => ddl::drop_schema(w, env, names, *if_exists, *cascade)?,
         Statement::AlterSchemaRename { name, new_name } => ddl::alter_schema_rename(w, env, name, new_name)?,
         Statement::SetSchema { kind, name, args, if_exists, schema } => ddl::set_schema(w, env, *kind, name, args.as_deref(), *if_exists, schema)?,
+        Statement::CreateType { name, labels } => ddl::create_type(w, env, name, labels)?,
+        Statement::AlterType { name, action } => ddl::alter_type(w, env, name, action)?,
+        Statement::DropType { names, if_exists, cascade } => ddl::drop_type(w, env, names, *if_exists, *cascade)?,
         Statement::CreateTable(c) => ddl::create_table(w, env, c)?,
         Statement::DropTable { names, if_exists, cascade } => {
             ddl::drop_tables(w, env, names, *if_exists, *cascade)?;

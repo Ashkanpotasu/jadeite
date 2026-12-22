@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::arrayfn::{self, ArrayCall, Part};
-use super::ast::{Volatility, AggSpec, BinOp, Expr, Name, ObjectName, Over, Select, Subscript};
+use super::ast::{Volatility, AggSpec, BinOp, Expr, Name, ObjectName, Over, Select, Subscript, TypeName};
 use super::catalog::{Objects, Sequence, Table, View};
 use super::collation::{self, Collation, Derivation, NamedCollation};
 use super::view::Recorder;
@@ -17,6 +17,7 @@ use super::plan::{self, Context, SelectPlan, SortKey};
 use super::rowcmp;
 use super::run::Results;
 use super::datetime::{self, DAY};
+use super::enum_type;
 use super::zone;
 use super::func::{self, Call};
 use super::interval::{self, Interval, IntervalFields};
@@ -670,7 +671,7 @@ pub fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType
             None => Some(t),
             Some(c) if c == t => Some(c),
             Some(c) if !c.comparable(t) => {
-                let msg = format!("{what} types {} and {} cannot be matched", c.base_name(), t.base_name());
+                let msg = format!("{what} types {} and {} cannot be matched", enum_type::display_type_name(c), enum_type::display_type_name(t));
                 return Err(sql_err("42804", msg));
             }
             Some(c) => Some(if rank(t) > rank(c) { t.general() } else { c.general() }),
@@ -790,6 +791,14 @@ pub trait Lookup {
         collation::builtin(&name.name.text)?
             .ok_or_else(|| collation::unknown(&name.name))
     }
+    /// Typ `ENUM` użytkownika według nazwy i `search_path`.
+    fn resolve_type(&self, _name: &ObjectName) -> Result<Option<Arc<super::enum_type::EnumDef>>> {
+        Ok(None)
+    }
+    /// Typ `ENUM` według identyfikatora z katalogu.
+    fn enum_by_id(&self, _id: u32) -> Result<Option<Arc<super::enum_type::EnumDef>>> {
+        Ok(None)
+    }
     /// Pierwszy istniejący schemat z `search_path`.
     fn current_schema(&self) -> Result<Option<String>> {
         Ok(Some(super::catalog::DEFAULT_SCHEMA.to_string()))
@@ -815,6 +824,13 @@ impl Lookup for Session<'_> {
         self.objects
             .resolve_collation(&mut *self.pager.borrow_mut(), self.private, self.search_path, name)?
             .ok_or_else(|| collation::unknown(&name.name))
+    }
+    fn resolve_type(&self, name: &ObjectName) -> Result<Option<Arc<super::enum_type::EnumDef>>> {
+        self.objects.resolve_enum(&mut *self.pager.borrow_mut(), self.private, self.search_path, name)
+    }
+    fn enum_by_id(&self, id: u32) -> Result<Option<Arc<super::enum_type::EnumDef>>> {
+        let mut p = self.pager.borrow_mut();
+        super::catalog::load_enum_by_id(&mut **p, id).map(|o| o.map(Arc::new))
     }
     fn view(&self, name: &ObjectName) -> Result<Option<Arc<View>>> {
         let v = self.objects.resolve_view(&mut *self.pager.borrow_mut(), self.private, self.search_path, name)?;
@@ -1210,6 +1226,52 @@ impl<'a> Binder<'a> {
             ("localtimestamp", 0) => constant(Value::Timestamp(zone::to_local(started())), DataType::Timestamp(6)),
             ("localtime", 0) => constant(Value::Time(zone::to_local(started()).rem_euclid(DAY)), DataType::Time(6)),
             ("current_date", 0) => constant(Value::Date(zone::to_local(started()).div_euclid(DAY) as i32), DataType::Date),
+            ("enum_first" | "enum_last", 1) => {
+                let (arg, ty, _) = bound.remove(0);
+                match ty {
+                    Ty::Unknown => Err(sql_err("42P18", "could not determine polymorphic type because input has type unknown")),
+                    Ty::Is(DataType::Enum(id)) => {
+                        let f = if name == "enum_first" { arrayfn::ArrayFn::EnumFirst(id) } else { arrayfn::ArrayFn::EnumLast(id) };
+                        let call = arrayfn::ArrayCall { f, args: vec![arg], collation: Collation::default() };
+                        Ok(typed(Bound::Array(Box::new(call)), Ty::Is(DataType::Enum(id))))
+                    }
+                    _ => Err(sql_err("42883", format!("function {name}({}) does not exist", ty.name()))),
+                }
+            }
+            ("enum_range", 1) => {
+                let (arg, ty, _) = bound.remove(0);
+                match ty {
+                    Ty::Unknown => Err(sql_err("42P18", "could not determine polymorphic type because input has type unknown")),
+                    Ty::Is(DataType::Enum(id)) => {
+                        let elem = DataType::Enum(id);
+                        let call = arrayfn::ArrayCall { f: arrayfn::ArrayFn::EnumRange(id), args: vec![arg], collation: Collation::default() };
+                        Ok(typed(Bound::Array(Box::new(call)), Ty::Is(elem.array_of())))
+                    }
+                    _ => Err(sql_err("42883", format!("function enum_range({}) does not exist", ty.name()))),
+                }
+            }
+            ("enum_range", 2) => {
+                let r = bound.remove(1);
+                let l = bound.remove(0);
+                if matches!((l.1, r.1), (Ty::Unknown, Ty::Unknown)) {
+                    return Err(sql_err("42P18", "could not determine polymorphic type because input has type unknown"));
+                }
+                let (l, r) = unify(l, r)?;
+                match (l.1, r.1) {
+                    (Ty::Is(DataType::Enum(id1)), Ty::Is(DataType::Enum(id2))) if id1 == id2 => {
+                        let elem = DataType::Enum(id1);
+                        let call = arrayfn::ArrayCall { f: arrayfn::ArrayFn::EnumRange(id1), args: vec![l.0, r.0], collation: Collation::default() };
+                        Ok(typed(Bound::Array(Box::new(call)), Ty::Is(elem.array_of())))
+                    }
+                    (a, b) => {
+                        let name_of = |t: Ty| match t {
+                            Ty::Is(d) => enum_type::display_type_name(d),
+                            Ty::Unknown => "unknown".into(),
+                        };
+                        Err(sql_err("42883", format!("function enum_range({}, {}) does not exist", name_of(a), name_of(b))))
+                    }
+                }
+            }
             // age(x) = age(dzisiaj o północy, x); zależy od daty, więc STABLE (nie do indeksu)
             ("age", 1) => {
                 let today = zone::to_local(started()).div_euclid(DAY) * DAY;
@@ -1721,7 +1783,7 @@ impl<'a> Binder<'a> {
             Expr::Call { schema, name, args, star, distinct, variadic, agg, pos } => {
                 at(self.call(schema.as_ref(), name, args, *star, *distinct, *variadic, agg.as_deref(), *pos), *pos)?
             }
-            Expr::Cast { expr, to, pos } => at(self.cast(expr, *to), *pos)?,
+            Expr::Cast { expr, to, pos } => at(self.cast(expr, to), *pos)?,
         })
     }
 
@@ -1836,9 +1898,30 @@ impl<'a> Binder<'a> {
         Ok((b, Ty::Is(t), Derivation::Explicit(Arc::new(named))))
     }
 
+    /// Rozwiązuje [`TypeName`] z AST na [`DataType`] (rejestruje zależność typu w [`Recorder`] widoku).
+    pub(super) fn resolve_type_name(&self, ty: &TypeName) -> Result<DataType> {
+        match ty {
+            TypeName::Builtin(d) => Ok(*d),
+            TypeName::Custom { name, array } => {
+                let Some(session) = self.session else {
+                    return Err(sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()));
+                };
+                let Some(def) = session.resolve_type(name)? else {
+                    return Err(sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()));
+                };
+                if let Some(r) = session.recorder() {
+                    r.user_type(&def.schema, &def.name, name);
+                }
+                let d = DataType::Enum(def.id);
+                Ok(if *array { d.array_of() } else { d })
+            }
+        }
+    }
+
     /// `x::typ`, `CAST(x AS typ)`. `ARRAY[...]::typ[]` przekazuje typ elementów do literałów w środku (jak w PostgreSQL).
     #[inline(never)]
-    fn cast(&self, expr: &Expr, to: DataType) -> Result<Typed> {
+    fn cast(&self, expr: &Expr, to: &TypeName) -> Result<Typed> {
+        let to = self.resolve_type_name(to)?;
         let e = match expr {
             Expr::Array(list, pos) if to.element().is_some() => at(self.array(list, to.element().map(DataType::general)), *pos)?,
             e => self.bind(e)?,
@@ -1860,7 +1943,10 @@ impl<'a> Binder<'a> {
                 };
                 Ok((Bound::Cast { expr: Box::new(e), to, explicit: true }, Ty::Is(to), d))
             }
-            Ty::Is(from) => Err(sql_err("42846", format!("cannot cast type {} to {}", from.base_name(), to.base_name()))),
+            Ty::Is(from) => {
+                let (fn_, tn) = (enum_type::display_type_name(from), enum_type::display_type_name(to));
+                Err(sql_err("42846", format!("cannot cast type {fn_} to {tn}")))
+            }
             Ty::Unknown => unreachable!("coerce gives every literal a type"),
         }
     }

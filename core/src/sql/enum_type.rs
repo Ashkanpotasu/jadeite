@@ -1,0 +1,164 @@
+//! Typy wyliczeniowe użytkownika (`CREATE TYPE ... AS ENUM`, 0.10.0, 22b1, format 26).
+//!
+//! Każda etykieta ma niezmienny identyfikator `label_id` (zapisywany w wierszu) oraz pozycję sortowania `sort_order`
+//! (zapisywaną w kluczach B+drzewa jako 4-bajtowy float32 w kolejności bajtów zgodnej z porządkiem liczb).
+//! Dzięki temu `ALTER TYPE ... RENAME VALUE` i zwykłe `ADD VALUE` nie przepisują żadnych tabel.
+//!
+//! Ponieważ `types::parse_text`, `types::cast`, `Value::Display` itd. nie przyjmują referencji do katalogu,
+//! aktywna mapa enumów trafia na czas wykonania/wiązania na stos wątku (identycznie jak `zone::enter`).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::catalog;
+use super::types::{DataType, Value};
+use crate::error::{Result, sql_err};
+
+/// Pojedyncza etykieta typu `ENUM`.
+#[derive(Debug, Clone)]
+pub struct EnumLabel {
+    pub type_id: u32,
+    pub label_id: u32,
+    pub sort_order: f32,
+    pub label: String,
+}
+
+impl PartialEq for EnumLabel {
+    fn eq(&self, other: &Self) -> bool {
+        self.type_id == other.type_id && self.label_id == other.label_id
+    }
+}
+
+impl Eq for EnumLabel {}
+
+/// Definicja typu `ENUM` w katalogu; `labels` są zawsze posortowane rosnąco według `sort_order`.
+#[derive(Debug, Clone)]
+pub struct EnumDef {
+    pub id: u32,
+    pub schema: String,
+    pub name: String,
+    pub next_label_id: u32,
+    pub labels: Vec<Arc<EnumLabel>>,
+}
+
+impl EnumDef {
+    pub fn by_label(&self, s: &str) -> Option<&Arc<EnumLabel>> {
+        self.labels.iter().find(|l| l.label == s)
+    }
+
+    pub fn by_id(&self, id: u32) -> Option<&Arc<EnumLabel>> {
+        self.labels.iter().find(|l| l.label_id == id)
+    }
+
+    pub fn display_name(&self) -> String {
+        catalog::display_object(&self.schema, &self.name)
+    }
+}
+
+/// Mapa `type_id -> EnumDef` aktywnego stanu bazy lub transakcji.
+pub type EnumMap = HashMap<u32, Arc<EnumDef>>;
+
+/// Zestaw nazw typów `ENUM` z wyniku zapytania (przekazywany przez FFI bez ujawniania wnętrza `EnumMap`).
+#[derive(Clone, Default)]
+pub struct RowsEnums(pub(crate) Option<Arc<EnumMap>>);
+
+impl RowsEnums {
+    pub fn wire_type_name(&self, ty: DataType) -> Option<String> {
+        wire_type_name_in(self.0.as_deref(), ty)
+    }
+}
+
+thread_local! {
+    static ACTIVE: RefCell<Option<Arc<EnumMap>>> = const { RefCell::new(None) };
+}
+
+/// Strażnik przywracający poprzednią mapę enumów po wyjściu z zakresu (bezpieczny przy zagnieżdżeniu i panice).
+pub struct Guard {
+    previous: Option<Arc<EnumMap>>,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        ACTIVE.with(|slot| *slot.borrow_mut() = self.previous.take());
+    }
+}
+
+/// Ustawia aktywną mapę enumów na czas życia zwróconego strażnika.
+pub fn enter(map: Option<Arc<EnumMap>>) -> Guard {
+    let previous = ACTIVE.with(|slot| slot.replace(map));
+    Guard { previous }
+}
+
+/// Zwraca aktualnie aktywną mapę enumów (np. do przechowania w `Rows` / `Description`).
+pub fn current() -> Option<Arc<EnumMap>> {
+    ACTIVE.with(|slot| slot.borrow().clone())
+}
+
+/// Podmienia aktywną mapę enumów w bieżącym zakresie (po `CREATE/ALTER/DROP TYPE` w transakcji).
+pub fn replace(map: Option<Arc<EnumMap>>) {
+    ACTIVE.with(|slot| *slot.borrow_mut() = map);
+}
+
+/// Definicja enuma z aktywnej mapy.
+pub fn get(id: u32) -> Option<Arc<EnumDef>> {
+    ACTIVE.with(|slot| slot.borrow().as_ref().and_then(|m| m.get(&id).cloned()))
+}
+
+/// Nazwa typu w podanej mapie (bez schematu, np. `mood` lub `mood[]`).
+pub fn type_name_in(map: Option<&EnumMap>, ty: DataType) -> String {
+    if let DataType::Enum(id) = ty
+        && let Some(def) = map.and_then(|m| m.get(&id))
+    {
+        return def.name.clone();
+    }
+    if let Some(DataType::Enum(id)) = ty.element()
+        && let Some(def) = map.and_then(|m| m.get(&id))
+    {
+        return format!("{}[]", def.name);
+    }
+    ty.base_name().to_string()
+}
+
+/// Nazwa typu do komunikatów błędów / sygnatur (z prefiksem schematu spoza `public`).
+pub fn display_type_name_in(map: Option<&EnumMap>, ty: DataType) -> String {
+    if let DataType::Enum(id) = ty
+        && let Some(def) = map.and_then(|m| m.get(&id))
+    {
+        return def.display_name();
+    }
+    if let Some(DataType::Enum(id)) = ty.element()
+        && let Some(def) = map.and_then(|m| m.get(&id))
+    {
+        return format!("{}[]", def.display_name());
+    }
+    ty.base_name().to_string()
+}
+
+/// Nazwa typu do komunikatów błędów z aktywnej mapy.
+pub fn display_type_name(ty: DataType) -> String {
+    ACTIVE.with(|slot| display_type_name_in(slot.borrow().as_deref(), ty))
+}
+
+/// Nazwa bazowa typu w protokole JDBC / `information_schema` (`mood` lub `_mood`).
+pub fn wire_type_name_in(map: Option<&EnumMap>, ty: DataType) -> Option<String> {
+    let id = match ty {
+        DataType::Enum(id) => id,
+        _ => match ty.element() {
+            Some(DataType::Enum(id)) => id,
+            _ => return None,
+        },
+    };
+    map.and_then(|m| m.get(&id)).map(|d| d.name.clone())
+}
+
+/// Parsuje tekstową etykietę enuma przy użyciu aktywnej mapy.
+pub fn parse_enum(id: u32, s: &str) -> Result<Value> {
+    let Some(def) = get(id) else {
+        return Err(sql_err("42704", format!("type with id {id} does not exist")));
+    };
+    let Some(lbl) = def.by_label(s) else {
+        return Err(sql_err("22P02", format!("invalid input value for enum {}: \"{s}\"", def.display_name())));
+    };
+    Ok(Value::Enum(Arc::clone(lbl)))
+}

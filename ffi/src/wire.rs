@@ -14,11 +14,12 @@
 //! 21 vector napis | 22 halfvec napis | 23 sparsevec napis (tekst jak w pgvector) | 24 bit napis (`0` i `1`)
 //! 25 array [typ elementu u8][ndims u8][ndims × (len u32, lower i32)][elementy jako wartości]
 //!          – od Rusta do Javy jeszcze tekst jak w PostgreSQL (napis)
-//! 26 jsonpath napis (kanoniczny tekst ścieżki)
+//! 26 jsonpath napis (kanoniczny tekst ścieżki) | 27 enum napis (etykieta)
 //! ```
 //! Tylko parametr instrukcji (typ wyznacza miejsce, w którym stoi – [`Open`]):
 //! ```text
 //! 28 tekst bez typu, napis | 29 chwila z Javy [wartość w czasie lokalnym JVM][ta sama chwila: mikrosekundy UTC i64]
+//! 30 tablica enumów [nazwa typu napis][ndims u8][ndims × (len u32, lower i32)][elementy: 0 NULL albo 6/27 napis]
 //! ```
 //! Typ kolumny: bajt rodzaju + parametry.
 //! ```text
@@ -27,11 +28,11 @@
 //! 11 timestamp [u8] | 12 timestamptz [u8] | 13 uuid | 14 json | 15 jsonb | 16 real | 17 char [n u32, 0 = bez limitu]
 //! 18 interval [u8 cyfry ułamka, 0xFF = bez][pola napis, np. "day to second", pusty = wszystkie]
 //! 19 tsvector | 20 tsquery | 21 vector [wymiar u32, 0 = bez] | 22 halfvec [u32] | 23 sparsevec [u32]
-//! 24 bit [długość u32, 0 = bez] | 25 bit varying [u32] | 26 array [typ elementu] | 27 jsonpath
+//! 24 bit [długość u32, 0 = bez] | 25 bit varying [u32] | 26 array [typ elementu] | 27 jsonpath | 28 enum [nazwa typu napis]
 //! ```
 
 use jadeite::{
-    Array, BitString, ColumnInfo, DataType, Dimension, Error, HalfVec, Interval, IntervalFields, Json, Jsonb, Numeric, Open, SparseVec,
+    Array, BitString, ColumnInfo, DataType, Dimension, Error, HalfVec, Interval, IntervalFields, Json, Jsonb, Numeric, Open, RowsEnums, SparseVec,
     SqlError, TsQuery, TsVector, Value, Vector,
 };
 
@@ -84,7 +85,12 @@ impl Out {
         }
     }
 
+    #[cfg(test)]
     pub fn value(&mut self, v: &Value) {
+        self.value_with(v, &RowsEnums::default());
+    }
+
+    pub fn value_with(&mut self, v: &Value, enums: &RowsEnums) {
         match v {
             Value::Null => self.u8(0),
             Value::Boolean(b) => {
@@ -195,17 +201,26 @@ impl Out {
             }
             Value::Array(a) => {
                 self.u8(25);
-                self.u8(elem_kind(a.element_type()));
+                let kind = elem_kind(a.element_type());
+                self.u8(kind);
+                if kind == 28 {
+                    let name = enums.wire_type_name(a.element_type()).unwrap_or_else(|| "enum".into());
+                    self.str(&name);
+                }
                 self.u8(a.dims().len() as u8);
                 for d in a.dims() {
                     self.u32(d.len);
                     self.i32(d.lower);
                 }
                 for v in a.elements() {
-                    self.value(v);
+                    self.value_with(v, enums);
                 }
                 // tekst liczy rdzeń, żeby Java nie powtarzała reguł cytowania i indeksów array_out
                 self.str(&a.to_string());
+            }
+            Value::Enum(e) => {
+                self.u8(27);
+                self.str(&e.label);
             }
             // typ dodany w rdzeniu później, a jeszcze nie tutaj – jako tekst
             other => {
@@ -215,12 +230,12 @@ impl Out {
         }
     }
 
-    pub fn column(&mut self, c: &ColumnInfo) {
+    pub fn column_with(&mut self, c: &ColumnInfo, enums: &RowsEnums) {
         self.str(&c.name);
-        self.data_type(c.data_type);
+        self.data_type_with(c.data_type, enums);
     }
 
-    pub fn data_type(&mut self, ty: DataType) {
+    pub fn data_type_with(&mut self, ty: DataType, enums: &RowsEnums) {
         match ty {
             DataType::Boolean => self.u8(0),
             DataType::SmallInt => self.u8(1),
@@ -280,7 +295,12 @@ impl Out {
             }
             DataType::Array(a) => {
                 self.u8(26);
-                self.data_type(a.element());
+                self.data_type_with(a.element(), enums);
+            }
+            DataType::Enum(_) => {
+                self.u8(28);
+                let name = enums.wire_type_name(ty).unwrap_or_else(|| "enum".into());
+                self.str(&name);
             }
             _ => self.u8(5),
         }
@@ -495,6 +515,44 @@ impl<'a> In<'a> {
                     self.u8()?;
                     Open::Moment { local: self.value()?, instant: self.i64()? }
                 }
+                [30, ..] => {
+                    const MAX_ITEMS: usize = 1 << 23;
+                    self.u8()?;
+                    let type_name = self.str()?.to_string();
+                    let ndims = self.u8()? as usize;
+                    if ndims > 6 {
+                        return Err(protocol("too many array dimensions"));
+                    }
+                    let mut dims = Vec::with_capacity(ndims);
+                    let mut total = 1usize;
+                    for _ in 0..ndims {
+                        let len = self.u32()?;
+                        let _lower = i32::from_le_bytes(self.array()?);
+                        if len == 0 {
+                            return Err(protocol("zero-length array dimension"));
+                        }
+                        let len_i32 = i32::try_from(len).map_err(|_| protocol("array dimension overflow"))?;
+                        total = total.checked_mul(len as usize).ok_or_else(|| protocol("array size overflow"))?;
+                        if total > MAX_ITEMS {
+                            return Err(protocol("too many array elements"));
+                        }
+                        dims.push(len_i32);
+                    }
+                    let total = if ndims == 0 { 0 } else { total };
+                    if total > self.buf.len() {
+                        return Err(protocol("too many array elements"));
+                    }
+                    let mut items = Vec::with_capacity(total);
+                    for _ in 0..total {
+                        let item = match self.u8()? {
+                            0 => None,
+                            6 | 27 => Some(self.str()?.to_string()),
+                            t => return Err(protocol(&format!("invalid enum array element tag {t}"))),
+                        };
+                        items.push(item);
+                    }
+                    Open::Array { type_name, dims, items }
+                }
                 _ => {
                     params.values.push(self.value()?);
                     continue;
@@ -553,6 +611,7 @@ fn elem_kind(t: DataType) -> u8 {
         DataType::Bit(_) => 24,
         DataType::VarBit(_) => 25,
         DataType::Jsonpath => 27,
+        DataType::Enum(_) => 28,
         _ => 5,
     }
 }

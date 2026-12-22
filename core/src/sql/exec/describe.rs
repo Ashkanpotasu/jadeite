@@ -40,12 +40,33 @@ pub(in crate::sql) fn infer(i: usize, ty: DataType) {
 }
 
 /// Opis instrukcji bez jej wykonania.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Description {
     /// Typ każdego parametru: podanej wartości, a dla NULL-a – z miejsca w instrukcji (bez kontekstu: tekst).
     pub params: Vec<DataType>,
     /// Kolumny wyniku; `None`, gdy instrukcja nie zwraca wierszy.
     pub columns: Option<Vec<ColumnInfo>>,
+    /// Mapa typów `ENUM` z chwili opisu instrukcji.
+    pub(crate) enums: Option<Arc<EnumMap>>,
+}
+
+impl Description {
+    /// Nazwa typu z uwzględnieniem nazw `ENUM` (np. `mood`, `mood[]`).
+    pub fn type_name(&self, ty: DataType) -> String {
+        enum_type::type_name_in(self.enums.as_deref(), ty)
+    }
+
+    /// Nazwa bazowa typu `ENUM` do protokołu JDBC (np. `mood` dla `mood` i `mood[]`).
+    #[doc(hidden)]
+    pub fn wire_type_name(&self, ty: DataType) -> Option<String> {
+        enum_type::wire_type_name_in(self.enums.as_deref(), ty)
+    }
+
+    /// Mapa typów `ENUM` tego opisu (używana przez FFI).
+    #[doc(hidden)]
+    pub fn enums(&self) -> enum_type::RowsEnums {
+        enum_type::RowsEnums(self.enums.clone())
+    }
 }
 
 /// Typ, który `date_trunc` daje argumentowi bez typu. W PostgreSQL to `timestamptz`, ale jego sterownik ustawia strefę sesji na strefę
@@ -103,19 +124,60 @@ impl Settled {
 /// Wartość parametru JDBC, o której znaczeniu decyduje miejsce w instrukcji (pgjdbc wysyła takie wartości bez typu).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Open {
-    /// Tekst bez typu, jak literał `'...'` (`setObject(x, Types.OTHER)`), np. dla kolumny `jsonb`.
+    /// Tekst bez typu, jak literał `'...'` (`setObject(x, Types.OTHER)`), np. dla kolumny `jsonb` albo `enum`.
     Text(String),
     /// `java.sql.Timestamp` i `java.sql.Date`: dla `timestamptz` ta sama chwila, dla innych typów czas lokalny JVM.
     Moment { local: Value, instant: i64 },
+    /// Tablica enumów (`createArrayOf("mood", ...)`): nazwa typu elementów, wymiary i etykiety.
+    Array { type_name: String, dims: Vec<i32>, items: Vec<Option<String>> },
 }
 
 impl Open {
     /// Wartość dla miejsca, które oczekuje typu `t`.
-    pub(in crate::sql) fn settle(self, t: DataType) -> Result<Value> {
+    pub(in crate::sql) fn settle(self, t: DataType, search_path: &[String]) -> Result<Value> {
         match (self, t) {
             (Open::Moment { instant, .. }, DataType::Timestamptz(_)) => Ok(Value::Timestamptz(instant)),
             (Open::Moment { local, .. }, _) => Ok(local),
             (Open::Text(s), t) => crate::sql::types::parse_text(&s, t.general()),
+            (Open::Array { type_name, dims, items }, target) => {
+                let elem = match target.element() {
+                    Some(DataType::Enum(id)) => DataType::Enum(id),
+                    _ => {
+                        let map = enum_type::current();
+                        let found = map.as_deref().and_then(|m| {
+                            if let Some((schema, name)) = type_name.split_once('.') {
+                                m.values().find(|d| d.schema == schema && d.name == name)
+                            } else {
+                                search_path.iter().find_map(|s| m.values().find(|d| d.schema == *s && d.name == type_name))
+                            }
+                        });
+                        match found {
+                            Some(def) => DataType::Enum(def.id),
+                            None => return Err(sql_err("42704", format!("type \"{type_name}\" does not exist"))),
+                        }
+                    }
+                };
+                let mut vals = Vec::with_capacity(items.len());
+                for item in items {
+                    vals.push(match item {
+                        None => Value::Null,
+                        Some(s) => crate::sql::types::parse_text(&s, elem)?,
+                    });
+                }
+                let arr = if dims.is_empty() {
+                    crate::sql::array::Array::new(elem, vals)
+                } else {
+                    let ds: Vec<crate::sql::array::Dimension> = dims
+                        .into_iter()
+                        .map(|len| {
+                            let len = u32::try_from(len).map_err(|_| sql_err("2202E", "invalid array dimension length"))?;
+                            Ok(crate::sql::array::Dimension { lower: 1, len })
+                        })
+                        .collect::<Result<_>>()?;
+                    crate::sql::array::Array::with_dims(elem, ds, vals)?
+                };
+                Ok(arr.into())
+            }
         }
     }
 }
@@ -133,7 +195,7 @@ pub(in crate::sql) fn describe<P: PageRead>(p: &mut P, env: Env, stmt: &Statemen
     let params = TYPES.take().unwrap_or_default().into_iter().map(|t| t.unwrap_or(DataType::Text)).collect();
     // `CALL` daje wiersz tylko wtedy, gdy procedura ma parametry `OUT`
     let returns_rows = returns_rows || matches!(stmt, Statement::Call { .. }) && !columns.is_empty();
-    Ok(Description { params, columns: returns_rows.then_some(columns) })
+    Ok(Description { params, columns: returns_rows.then_some(columns), enums: enum_type::current() })
 }
 
 /// Wiąże instrukcję; zwraca kolumny wyniku (RETURNING czyta też dalsza część `WITH`).

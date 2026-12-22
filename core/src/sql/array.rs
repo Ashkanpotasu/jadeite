@@ -49,6 +49,7 @@ fn value_bytes(v: &Value) -> usize {
         Value::HalfVec(v) => v.halves().len() * 2,
         Value::SparseVec(v) => v.values().len() * 8,
         Value::Bit(b) => b.len().div_ceil(8),
+        Value::Enum(e) => e.label.len(),
         _ => 0,
     };
     std::mem::size_of::<Value>().saturating_add(extra)
@@ -1336,7 +1337,11 @@ pub(crate) fn encode(a: &Array, out: &mut Vec<u8>) {
 }
 
 /// Odwrotność [`encode`]; każde odstępstwo to `None` (uszkodzenie).
-pub(crate) fn decode(r: &mut super::codec::Reader, elem: DataType) -> Option<Array> {
+pub(crate) fn decode_with(
+    r: &mut super::codec::Reader,
+    elem: DataType,
+    enum_def: Option<&std::sync::Arc<super::enum_type::EnumDef>>,
+) -> Option<Array> {
     let ndims = r.u8().ok()? as usize;
     if ndims > MAX_DIMS {
         return None;
@@ -1361,7 +1366,7 @@ pub(crate) fn decode(r: &mut super::codec::Reader, elem: DataType) -> Option<Arr
     let mut items = Vec::with_capacity(total.min(r.0.len() + 8));
     for i in 0..total {
         items.push(match nulls[i / 8] >> (i % 8) & 1 {
-            0 => r.value(elem).ok()?,
+            0 => r.value_with(elem, enum_def).ok()?,
             _ => Value::Null,
         });
     }

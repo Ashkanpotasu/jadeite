@@ -10,7 +10,8 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::ast::{ArgMode, CreateFunction, Expr, FunctionRef, Language, Name, ObjectName, ReturnType, RoutineKind, Select, SelectItem, Statement, Volatility};
+use super::ast::{ArgMode, AstReturnType, CreateFunction, Expr, FunctionRef, Language, Name, ObjectName, ReturnType, RoutineKind, Select, SelectItem, Statement, TypeName, Volatility};
+use super::enum_type;
 use super::catalog::{self, CatalogCollations};
 use super::ddl::CASCADE_HINT;
 use super::exec::{self, Env, set_detail};
@@ -332,7 +333,7 @@ impl Function {
 
     /// Typ wyniku do komunikatów.
     fn declared(&self) -> String {
-        declared(self.return_type, self.row_of.as_ref().map(|(_, n)| n.as_str())).into()
+        declared(self.return_type, self.row_of.as_ref().map(|(_, n)| n.as_str()))
     }
 
     pub fn is_void(&self) -> bool {
@@ -407,13 +408,13 @@ fn returns_rows(stmt: &Statement) -> bool {
     }
 }
 
-fn declared(returns: ReturnType, row_of: Option<&str>) -> &str {
+fn declared(returns: ReturnType, row_of: Option<&str>) -> String {
     match returns {
-        ReturnType::Value(t) => t.base_name(),
-        ReturnType::Void => "void",
-        ReturnType::Trigger => "trigger",
-        ReturnType::Procedure => "record",
-        ReturnType::Record => row_of.unwrap_or("record"),
+        ReturnType::Value(t) => enum_type::display_type_name(t),
+        ReturnType::Void => "void".into(),
+        ReturnType::Trigger => "trigger".into(),
+        ReturnType::Procedure => "record".into(),
+        ReturnType::Record => row_of.unwrap_or("record").into(),
     }
 }
 
@@ -468,7 +469,7 @@ pub fn check_query(parsed: &Parsed, args: usize) -> Result<()> {
 }
 
 fn signature(name: &str, types: impl Iterator<Item = DataType>) -> String {
-    format!("{name}({})", types.map(DataType::base_name).collect::<Vec<_>>().join(", "))
+    format!("{name}({})", types.map(enum_type::display_type_name).collect::<Vec<_>>().join(", "))
 }
 
 /// Wywołanie w związanym wyrażeniu.
@@ -493,7 +494,7 @@ const DIRECT: &[&str] = &[
     "merge_action", "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "age", "current_schema",
     "current_catalog", "current_database", "gen_random_uuid", "pg_create_restore_point", "coalesce", "nullif", "lower", "upper", "length",
     "char_length", "character_length", "abs", "round", "nextval", "setval", "mod", "width_bucket", "bit_length", "octet_length",
-    "bit_count", "get_bit", "set_bit",
+    "bit_count", "get_bit", "set_bit", "enum_first", "enum_last", "enum_range",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -1424,6 +1425,21 @@ fn check_result(f: &Function, columns: &[super::exec::ColumnInfo]) -> Result<()>
 
 // ---------------------------------------------------------------- CREATE i DROP
 
+fn resolve_type_name_in(w: &mut WriteView, env: Env, ty: &TypeName) -> Result<DataType> {
+    match ty {
+        TypeName::Builtin(d) => Ok(*d),
+        TypeName::Custom { name, array } => {
+            let def = env
+                .shared
+                .objects
+                .resolve_enum(&mut *w, env.private, env.search_path(), name)?
+                .ok_or_else(|| sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()))?;
+            let d = DataType::Enum(def.id);
+            Ok(if *array { d.array_of() } else { d })
+        }
+    }
+}
+
 pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     let name = &c.name;
     let schema = super::ddl::target_schema(w, env, name)?;
@@ -1434,7 +1450,38 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     if c.args.iter().filter(|a| a.mode.is_input()).count() > MAX_ARGS {
         return Err(sql_err_at("54023", format!("functions cannot have more than {MAX_ARGS} arguments"), name.pos()));
     }
-    let row_of = match &c.row_of {
+    let mut arg_types = Vec::with_capacity(c.args.len());
+    for a in &c.args {
+        arg_types.push(resolve_type_name_in(w, env, &a.ty)?);
+    }
+    let mut resolved_row_of = c.row_of.clone();
+    let resolved_returns = match &c.returns {
+        None => None,
+        Some(AstReturnType::Void) => Some(ReturnType::Void),
+        Some(AstReturnType::Trigger) => Some(ReturnType::Trigger),
+        Some(AstReturnType::Procedure) => Some(ReturnType::Procedure),
+        Some(AstReturnType::Record) => Some(ReturnType::Record),
+        Some(AstReturnType::Value(TypeName::Builtin(d))) => Some(ReturnType::Value(*d)),
+        Some(AstReturnType::Value(TypeName::Custom { name: tname, array })) => {
+            if let Some(def) = env.shared.objects.resolve_enum(&mut *w, env.private, env.search_path(), tname)? {
+                let d = DataType::Enum(def.id);
+                Some(ReturnType::Value(if *array { d.array_of() } else { d }))
+            } else {
+                let is_rel = env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), tname)?.is_some()
+                    || env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), tname)?.is_some();
+                if is_rel {
+                    if *array {
+                        return Err(sql_err_at("0A000", "an array of rows as a function result is not supported yet", tname.pos()));
+                    }
+                    resolved_row_of = Some(tname.clone());
+                    Some(ReturnType::Record)
+                } else {
+                    return Err(sql_err_at("42704", format!("type \"{}\" does not exist", tname.name.text), tname.pos()));
+                }
+            }
+        }
+    };
+    let row_of = match &resolved_row_of {
         Some(relation) => {
             if let Some(t) = env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), relation)? {
                 Some(((t.schema.clone(), t.name.clone()), t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect::<Vec<_>>()))
@@ -1450,7 +1497,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
         Some((k, s)) => (Some(k), Some(s)),
         None => (None, None),
     };
-    let mut new = Function::new(header(c, schema.clone(), row_of_key)?, c.volatility, c.strict, c.language, c.body.clone()).map_err(without_position)?;
+    let mut new = Function::new(header(c, &arg_types, resolved_returns, schema.clone(), row_of_key)?, c.volatility, c.strict, c.language, c.body.clone()).map_err(without_position)?;
     if let Some(shape) = row_shape {
         new.outs = Arc::new(shape);
     }
@@ -1532,21 +1579,21 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
 }
 
 /// Definicja z `CREATE FUNCTION` po sprawdzeniu reguł PostgreSQL. Parametry typów (`varchar(10)`) są w niej pomijane.
-fn header(c: &CreateFunction, schema: String, row_of: Option<(String, String)>) -> Result<Header> {
+fn header(c: &CreateFunction, arg_types: &[DataType], c_returns: Option<ReturnType>, schema: String, row_of: Option<(String, String)>) -> Result<Header> {
     let bad = |msg: String, pos: usize| Err(sql_err_at("42P13", msg, pos));
     let name = &c.name;
     let mut params: Vec<Param> = Vec::with_capacity(c.args.len());
-    for a in &c.args {
+    for (a, &aty) in c.args.iter().zip(arg_types) {
         let (text, pos) = a.name.as_ref().map_or(("", name.pos()), |n| (n.text.as_str(), n.pos));
         // ta sama nazwa może się powtórzyć tylko jako wejście i kolumna wyniku funkcji w języku, który ich nie miesza; u nas nigdy
         if !text.is_empty() && params.iter().any(|p| p.name == text) {
             return bad(format!("parameter name \"{text}\" used more than once"), pos);
         }
-        let previous = params.iter().rev().find(|p| p.mode.is_input() || (c.returns == Some(ReturnType::Procedure) && p.mode == ArgMode::Out));
-        if params.iter().any(|p| p.mode == ArgMode::Variadic) && (a.mode.is_input() || c.returns == Some(ReturnType::Procedure)) {
+        let previous = params.iter().rev().find(|p| p.mode.is_input() || (c_returns == Some(ReturnType::Procedure) && p.mode == ArgMode::Out));
+        if params.iter().any(|p| p.mode == ArgMode::Variadic) && (a.mode.is_input() || c_returns == Some(ReturnType::Procedure)) {
             return bad("VARIADIC parameter must be the last input parameter".into(), pos);
         }
-        if a.mode == ArgMode::Variadic && !a.ty.is_array() {
+        if a.mode == ArgMode::Variadic && !aty.is_array() {
             return bad("VARIADIC parameter must be an array".into(), pos);
         }
         if a.default.is_some() && !a.mode.is_input() {
@@ -1555,10 +1602,10 @@ fn header(c: &CreateFunction, schema: String, row_of: Option<(String, String)>) 
         if a.default.is_none() && a.mode.is_input() && previous.is_some_and(|p| p.default.is_some()) {
             return bad("input parameters after one with a default value must also have defaults".into(), pos);
         }
-        if a.default.is_none() && a.mode == ArgMode::Out && c.returns == Some(ReturnType::Procedure) && previous.is_some_and(|p| p.default.is_some()) {
+        if a.default.is_none() && a.mode == ArgMode::Out && c_returns == Some(ReturnType::Procedure) && previous.is_some_and(|p| p.default.is_some()) {
             return bad("procedure OUT parameters cannot appear after one with a default value".into(), pos);
         }
-        params.push(Param::new(text.into(), a.ty.general(), a.mode, a.default.clone())?);
+        params.push(Param::new(text.into(), aty.general(), a.mode, a.default.clone())?);
     }
     let outputs: Vec<DataType> = params.iter().filter(|p| p.mode.is_output()).map(|p| p.ty).collect();
     let implied = match outputs.as_slice() {
@@ -1566,7 +1613,7 @@ fn header(c: &CreateFunction, schema: String, row_of: Option<(String, String)>) 
         [one] => Some(ReturnType::Value(*one)),
         _ => Some(ReturnType::Record),
     };
-    let declared_type = c.returns.map(|r| if let ReturnType::Value(t) = r { ReturnType::Value(t.general()) } else { r });
+    let declared_type = c_returns.map(|r| if let ReturnType::Value(t) = r { ReturnType::Value(t.general()) } else { r });
     let returns = match (declared_type, implied) {
         (Some(ReturnType::Procedure), _) => ReturnType::Procedure,
         (Some(r), Some(i)) if r != i || row_of.is_some() => {
@@ -1600,7 +1647,7 @@ fn check_defaults(f: &Function, env: Env, session: &Session) -> Result<()> {
         if let Ty::Is(from) = bound.1
             && !can_cast(from, p.ty, false)
         {
-            let msg = format!("argument of DEFAULT must be type {}, not type {}", p.ty.base_name(), from.base_name());
+            let msg = format!("argument of DEFAULT must be type {}, not type {}", enum_type::display_type_name(p.ty), enum_type::display_type_name(from));
             return Err(sql_err("42804", msg));
         }
     }
@@ -1657,10 +1704,13 @@ pub fn resolve_target(w: &mut WriteView, env: Env, target: &FunctionRef, kind: R
     let name = &target.name;
     let found_arc = env.shared.objects.resolve_functions(&mut *w, env.private, env.search_path(), name.schema_str(), &name.name.text)?;
     let all: Vec<Function> = found_arc.iter().map(|f| catalog::load_functions(&mut *w, &f.schema, f.name()).map(|l| l.into_iter().find(|x| x.types().eq(f.types())))).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
-    let matching_args = |list: Vec<Function>| -> Result<Option<Function>> {
+    let matching_args = |w: &mut WriteView, list: Vec<Function>| -> Result<Option<Function>> {
         match &target.args {
             Some(args) => {
-                let want: Vec<DataType> = args.iter().map(|t| t.general()).collect();
+                let mut want = Vec::with_capacity(args.len());
+                for a in args {
+                    want.push(resolve_type_name_in(w, env, a)?.general());
+                }
                 Ok(list.into_iter().find(|f| {
                     f.types().eq(want.iter().copied())
                         || (f.is_procedure() && f.params.iter().map(|p| p.ty).eq(want.iter().copied()))
@@ -1672,9 +1722,9 @@ pub fn resolve_target(w: &mut WriteView, env: Env, target: &FunctionRef, kind: R
         }
     };
     let (good, other): (Vec<Function>, Vec<Function>) = all.into_iter().partition(matches_kind);
-    let f = matching_args(good)?;
+    let f = matching_args(w, good)?;
     if f.is_none()
-        && let Ok(Some(wrong)) = matching_args(other)
+        && let Ok(Some(wrong)) = matching_args(w, other)
     {
         let msg = match kind {
             RoutineKind::Procedure => format!("{} is not a procedure", wrong.signature()),
@@ -1699,7 +1749,19 @@ pub fn drop_functions(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exis
             Err(Error::Sql(e)) if e.code == "3F000" && if_exists => continue,
             Ok(None) => {
                 let msg = match &target.args {
-                    Some(args) => format!("{kind_name} {} does not exist", signature(&name.name.text, args.iter().map(|t| t.general()))),
+                    Some(args) => {
+                        let shown: Vec<String> = args
+                            .iter()
+                            .map(|t| match t {
+                                TypeName::Builtin(d) => enum_type::display_type_name(d.general()),
+                                TypeName::Custom { name, array } => {
+                                    let base = catalog::display_object(name.schema_str().unwrap_or(catalog::DEFAULT_SCHEMA), &name.name.text);
+                                    if *array { format!("{base}[]") } else { base }
+                                }
+                            })
+                            .collect();
+                        format!("{kind_name} {}({}) does not exist", name.name.text, shown.join(", "))
+                    }
                     None => format!("could not find a {kind_name} named \"{}\"", name.name.text),
                 };
                 return Err(sql_err_at("42883", msg, name.pos()));
@@ -1900,7 +1962,35 @@ pub fn is_used(e: &Bound) -> bool {
     e.any(&|e| matches!(e, Bound::User(_)))
 }
 
-/// Sprawdza opisy funkcji w katalogu (dla `check_integrity`); treść musi się dać sparsować, ale nie związać.
+/// Sprawdza opisy funkcji w katalogu (dla `check_integrity`); treść musi się dać sparsować, a typy `ENUM` muszą istnieć.
 pub fn check(p: &mut dyn PageRead) -> Result<()> {
-    catalog::load_all_functions(p).map(drop)
+    let enums = catalog::load_all_enums(p)?;
+    let check_ty = |t: DataType, who: &str| -> Result<()> {
+        let id = match t {
+            DataType::Enum(id) => Some(id),
+            _ => match t.element() {
+                Some(DataType::Enum(id)) => Some(id),
+                _ => None,
+            },
+        };
+        if let Some(id) = id
+            && !enums.iter().any(|e| e.id == id)
+        {
+            return Err(sql_err("XX000", format!("function {who} references missing enum type id {id}")));
+        }
+        Ok(())
+    };
+    for f in catalog::load_all_functions(p)? {
+        let who = f.qualified_signature();
+        for p in &f.params {
+            check_ty(p.ty, &who)?;
+        }
+        if let ReturnType::Value(t) = f.return_type {
+            check_ty(t, &who)?;
+        }
+        for (_, t) in f.outs.iter() {
+            check_ty(*t, &who)?;
+        }
+    }
+    Ok(())
 }

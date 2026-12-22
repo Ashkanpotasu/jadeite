@@ -5,6 +5,7 @@ use std::cell::OnceCell;
 
 use super::ast::{Action, ArgMode, CheckOption, Deferral, Identity, Language, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility};
 use super::catalog::{self, Column, Table};
+use super::enum_type::EnumDef;
 use super::expr::{Binder, Session};
 use super::interval::IntervalFields;
 use super::types::{DataType, Value};
@@ -106,6 +107,14 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
              identity_increment identity_maximum identity_minimum identity_cycle is_generated generation_expression is_updatable"
         }
         "collations" => "collation_catalog collation_schema collation_name pad_attribute",
+        "user_defined_types" => {
+            "user_defined_type_catalog user_defined_type_schema user_defined_type_name user_defined_type_category \
+             is_instantiable is_final ordering_form ordering_category ordering_routine_catalog ordering_routine_schema \
+             ordering_routine_name reference_type data_type #character_maximum_length #character_octet_length \
+             character_set_catalog character_set_schema character_set_name collation_catalog collation_schema \
+             collation_name #numeric_precision #numeric_precision_radix #numeric_scale #datetime_precision \
+             interval_type #interval_precision source_dtd_identifier ref_dtd_identifier"
+        }
         "table_constraints" => {
             "constraint_catalog constraint_schema constraint_name table_catalog table_schema table_name constraint_type \
              is_deferrable initially_deferred enforced"
@@ -156,6 +165,7 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
     let view = Table::in_schema(0, 0, "information_schema".into(), name.into(), columns, vec![], String::new(), vec![], vec![]);
 
     let catalog_scope = CATALOG_SCOPE.get();
+    let enums = catalog::load_all_enums(p)?;
     let mut tables = catalog::load_all(p)?;
     let mut views = catalog::load_all_views(p)?;
     // jak w PostgreSQL widoki zmaterializowane nie są tabelami ani widokami `information_schema` (także jako zależności)
@@ -202,6 +212,18 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                 rows.push(vec![text(CATALOG), text(&c.schema), text(&c.name), text("NO PAD")]);
             }
         }
+        "user_defined_types" => {
+            // W PostgreSQL 19 `information_schema.user_defined_types` nie pokazuje typów ENUM;
+            // udostępniamy je tylko w zakresie katalogowym (`CATALOG_SCOPE`) dla JDBC/Flyway.
+            if catalog_scope {
+                for e in &enums {
+                    let mut row = Vec::with_capacity(29);
+                    row.extend([text(CATALOG), text(&e.schema), text(&e.name), text("ENUM"), text("NO"), text("YES")]);
+                    row.extend(std::iter::repeat_n(Value::Null, 23));
+                    rows.push(row);
+                }
+            }
+        }
         "sequences" => {
             // jak w PostgreSQL: sekwencje kolumn IDENTITY są ukryte, SERIAL – widoczne
             let hidden = |schema: &str, n: &str| {
@@ -227,16 +249,16 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                         Some(s) if c.identity.is_some() => catalog::load_sequence(&mut *p, &t.schema, s)?,
                         _ => None,
                     };
-                    rows.push(column_row(&t.schema, &t.name, i, c, sequence.map(|s| s.options), true));
+                    rows.push(column_row(&t.schema, &t.name, i, c, sequence.map(|s| s.options), true, &enums));
                 }
             }
             for t in &matviews {
-                rows.extend(t.columns.iter().enumerate().map(|(i, c)| column_row(&t.schema, &t.name, i, c, None, false)));
+                rows.extend(t.columns.iter().enumerate().map(|(i, c)| column_row(&t.schema, &t.name, i, c, None, false, &enums)));
             }
             for (n, v) in views.iter().enumerate() {
                 for (i, c) in v.columns.iter().enumerate() {
                     let c = Column::plain(c.name.clone(), c.data_type);
-                    rows.push(column_row(&v.schema, &v.name, i, &c, None, columns_of(n).is_some_and(|u| u[i])));
+                    rows.push(column_row(&v.schema, &v.name, i, &c, None, columns_of(n).is_some_and(|u| u[i]), &enums));
                 }
             }
         }
@@ -252,8 +274,8 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                         None => ("FUNCTION", text("record"), text("pg_catalog"), text("record")),
                     },
                     ReturnType::Value(ty) => {
-                        let (dt, us) = type_names(ty);
-                        ("FUNCTION", text(dt), text(us), text(ty.udt_name()))
+                        let (dt, us, un) = type_names(ty, &enums);
+                        ("FUNCTION", text(dt), text(us), text(un))
                     }
                 };
                 let is_proc = f.is_procedure();
@@ -340,7 +362,7 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         "parameters" => {
             for f in catalog::load_all_functions(p)? {
                 for (i, p) in f.params.iter().enumerate() {
-                    let (data_type, udt_schema) = type_names(p.ty);
+                    let (data_type, udt_schema, udt_name) = type_names(p.ty, &enums);
                     let name = if p.name.is_empty() { Value::Null } else { text(&p.name) };
                     let mode = match p.mode {
                         ArgMode::In | ArgMode::Variadic => "IN",
@@ -351,7 +373,7 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                         text(data_type),
                         text(CATALOG),
                         text(udt_schema),
-                        text(p.ty.udt_name()),
+                        text(udt_name),
                         p.default.as_ref().map_or(Value::Null, |d| text(&d.1)),
                     ]].concat());
                 }
@@ -446,18 +468,27 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
     Ok(Some((view, rows)))
 }
 
-/// `data_type` i `udt_schema`. Typy pgvector są w PostgreSQL typami rozszerzenia (w schemacie, w którym je
-/// zainstalowano – zwykle `public`).
-fn type_names(ty: DataType) -> (&'static str, &'static str) {
+/// `data_type`, `udt_schema` i `udt_name`. Typy pgvector są w PostgreSQL typami rozszerzenia (w schemacie `public`).
+fn type_names(ty: DataType, enums: &[EnumDef]) -> (String, String, String) {
+    if let DataType::Enum(id) = ty
+        && let Some(e) = enums.iter().find(|e| e.id == id)
+    {
+        return ("USER-DEFINED".into(), e.schema.clone(), e.name.clone());
+    }
+    if let Some(DataType::Enum(id)) = ty.element()
+        && let Some(e) = enums.iter().find(|e| e.id == id)
+    {
+        return ("ARRAY".into(), e.schema.clone(), format!("_{}", e.name));
+    }
     match (ty.element(), ty.is_vector()) {
-        (Some(e), _) => ("ARRAY", if e.is_vector() { "public" } else { "pg_catalog" }),
-        (None, true) => ("USER-DEFINED", "public"),
-        (None, false) => (ty.base_name(), "pg_catalog"),
+        (Some(e), _) => ("ARRAY".into(), if e.is_vector() { "public" } else { "pg_catalog" }.into(), ty.udt_name().to_string()),
+        (None, true) => ("USER-DEFINED".into(), "public".into(), ty.udt_name().to_string()),
+        (None, false) => (ty.base_name().into(), "pg_catalog".into(), ty.udt_name().to_string()),
     }
 }
 
 /// `updatable` = kolumna tabeli (widoki jeszcze nie przyjmują zmian).
-fn column_row(schema: &str, relation: &str, i: usize, c: &Column, identity: Option<super::ast::SequenceOptions>, updatable: bool) -> Vec<Value> {
+fn column_row(schema: &str, relation: &str, i: usize, c: &Column, identity: Option<super::ast::SequenceOptions>, updatable: bool, enums: &[EnumDef]) -> Vec<Value> {
     let default = match (&c.default, &c.sequence) {
         (Some((_, sql)), _) => text(sql),
         (None, Some(s)) if c.identity.is_none() => {
@@ -494,7 +525,7 @@ fn column_row(schema: &str, relation: &str, i: usize, c: &Column, identity: Opti
         _ => Value::Null,
     };
     let mut row = full(schema, relation).to_vec();
-    let (data_type, udt_schema) = type_names(c.ty);
+    let (data_type, udt_schema, udt_name) = type_names(c.ty, enums);
     row.extend([text(&c.name), int(Some(i as u32 + 1)), default, yes(!c.not_null), text(data_type)]);
     row.extend([length, octets, precision, radix, scale, time].map(int));
     row.extend([interval_type, Value::Null]);
@@ -507,7 +538,7 @@ fn column_row(schema: &str, relation: &str, i: usize, c: &Column, identity: Opti
         }
         None => row.extend([Value::Null, Value::Null, Value::Null]),
     }
-    row.extend([text(CATALOG), text(udt_schema), text(c.ty.udt_name()), yes(c.identity.is_some())]);
+    row.extend([text(CATALOG), text(udt_schema), text(udt_name), yes(c.identity.is_some())]);
     row.push(match c.identity {
         None => Value::Null,
         Some(Identity::Always) => text("ALWAYS"),

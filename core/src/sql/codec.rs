@@ -65,7 +65,7 @@ const REAL_SIGN: u32 = 1 << 31;
 /// Czy z klucza da się odtworzyć dokładną wartość kolumny tego typu (`-0` i NaN są w kluczu ujednolicone,
 /// `char(n)` traci spacje na końcu).
 pub fn key_is_lossless(t: DataType) -> bool {
-    !matches!(t, DataType::Double | DataType::Real | DataType::Char(_) | DataType::Numeric(_) | DataType::Jsonb | DataType::Interval(..))
+    !matches!(t, DataType::Double | DataType::Real | DataType::Char(_) | DataType::Numeric(_) | DataType::Jsonb | DataType::Interval(..) | DataType::Enum(_))
         // wektory (`-0` = `0`) i bity: klucz tylko pomijamy przy odczycie, wartość jest w wierszu
         && !t.is_vector()
         && !t.is_bits()
@@ -97,6 +97,11 @@ pub fn push_key_collated(out: &mut Vec<u8>, v: &Value, coll: &Collation) {
         }
         Value::Real(r) => {
             let r = if *r == 0.0 { 0.0 } else if r.is_nan() { f32::NAN.abs() } else { *r };
+            let bits = r.to_bits();
+            out.extend((if bits & REAL_SIGN != 0 { !bits } else { bits | REAL_SIGN }).to_be_bytes());
+        }
+        Value::Enum(e) => {
+            let r = if e.sort_order == 0.0 { 0.0 } else { e.sort_order };
             let bits = r.to_bits();
             out.extend((if bits & REAL_SIGN != 0 { !bits } else { bits | REAL_SIGN }).to_be_bytes());
         }
@@ -654,6 +659,7 @@ pub(crate) fn put_value(out: &mut Vec<u8>, v: &Value) {
         Value::Boolean(b) => out.push(*b as u8),
         Value::Double(d) => out.extend(d.to_le_bytes()),
         Value::Real(r) => out.extend(r.to_le_bytes()),
+        Value::Enum(e) => out.extend(e.label_id.to_le_bytes()),
         Value::Text(s) | Value::Char(s) => {
             put_varint(out, s.len() as u64);
             out.extend(s.as_bytes());
@@ -850,6 +856,10 @@ impl<'a> Reader<'a> {
                 self.bytes(4)?;
                 Ok(Value::Null)
             }
+            DataType::Enum(_) => {
+                self.bytes(4)?;
+                Ok(Value::Null)
+            }
             DataType::Json | DataType::Jsonpath => Err(corrupt()),
             t if !t.is_string() && t != DataType::Bytea => {
                 from_integer((u64::from_be_bytes(self.array()?) ^ SIGN) as i64, t)
@@ -951,15 +961,23 @@ impl<'a> Reader<'a> {
 
     /// Przeskakuje wartość typu `t` w postaci wiersza. Typy z długością na początku nie są przy tym kopiowane.
     fn skip(&mut self, t: DataType) -> Result<()> {
-        if t.is_string() || matches!(t, DataType::Bytea | DataType::Json | DataType::Jsonb) {
+        if t.is_string() || matches!(t, DataType::Bytea | DataType::Json | DataType::Jsonb | DataType::Array(_)) {
             let n = self.len()?;
             return self.bytes(n).map(drop);
+        }
+        if matches!(t, DataType::Enum(_)) {
+            return self.bytes(4).map(drop);
         }
         self.value(t).map(drop)
     }
 
     /// Wartość typu `t` w postaci wiersza (kolumna albo element tablicy).
     pub(crate) fn value(&mut self, t: DataType) -> Result<Value> {
+        self.value_with(t, None)
+    }
+
+    /// Jak [`Reader::value`], ale z podaną definicją enuma dla kolumny (unika szukania w TLS na każdym wierszu).
+    pub(crate) fn value_with(&mut self, t: DataType, enum_def: Option<&std::sync::Arc<super::enum_type::EnumDef>>) -> Result<Value> {
         match t {
             DataType::Json => self.string().map(|s| Value::Json(Json::from_stored(s))),
             DataType::Jsonpath => self.string().map(Value::Jsonpath),
@@ -972,6 +990,14 @@ impl<'a> Reader<'a> {
             DataType::Numeric(_) => Numeric::decode(self).map(Value::Numeric),
             DataType::Double => Ok(Value::Double(f64::from_le_bytes(self.array()?))),
             DataType::Real => Ok(Value::Real(f32::from_le_bytes(self.array()?))),
+            DataType::Enum(type_id) => {
+                let label_id = u32::from_le_bytes(self.array()?);
+                let found = enum_def
+                    .filter(|d| d.id == type_id)
+                    .and_then(|d| d.by_id(label_id).cloned())
+                    .or_else(|| super::enum_type::get(type_id).and_then(|d| d.by_id(label_id).cloned()));
+                found.map(Value::Enum).ok_or_else(corrupt)
+            }
             DataType::Text | DataType::Varchar(_) => self.string().map(Value::Text),
             DataType::Char(_) => self.string().map(Value::Char),
             DataType::Bytea => {
@@ -1007,7 +1033,7 @@ impl<'a> Reader<'a> {
             DataType::Array(a) => {
                 let n = self.len()?;
                 let mut inner = Reader(self.bytes(n)?);
-                match super::array::decode(&mut inner, a.element()) {
+                match super::array::decode_with(&mut inner, a.element(), enum_def) {
                     Some(v) if inner.0.is_empty() => Ok(Value::Array(Box::new(v))),
                     _ => Err(corrupt()),
                 }
@@ -1072,7 +1098,7 @@ pub fn decode_columns_into(row: &mut Vec<Value>, table: &Table, key: &[u8], valu
         if nulls[i / 8] >> (i % 8) & 1 == 1 {
             row[c] = Value::Null;
         } else if needed(c) {
-            row[c] = v.value(table.columns[c].ty)?;
+            row[c] = v.value_with(table.columns[c].ty, table.columns[c].enum_def.as_ref())?;
         } else {
             v.skip(table.columns[c].ty)?;
         }
@@ -1107,6 +1133,7 @@ mod tests {
                 collation_schema: None,
                 collation_name: None,
                 collation: Collation::default(),
+                enum_def: None,
             })
             .collect();
         Table::new(1, 1, "t".into(), columns, primary_key, "t_pkey".into(), vec![], vec![])

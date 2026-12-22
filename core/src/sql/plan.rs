@@ -795,7 +795,10 @@ pub fn output_name(e: &Expr) -> String {
             _ => "?column?".into(),
         },
         Expr::Cast { expr, to, .. } => match output_name(expr) {
-            n if n == "?column?" => to.internal_name().into(),
+            n if n == "?column?" => match to {
+                TypeName::Builtin(d) => d.internal_name().into(),
+                TypeName::Custom { name, .. } => name.name.text.clone(),
+            },
             n => n,
         },
         Expr::Collate { expr, .. } => output_name(expr),

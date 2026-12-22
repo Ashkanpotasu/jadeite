@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use jadeite::{
-    ColumnInfo, Db, Description, Error, IndexInfo, Options, ReadTransaction, Row, RowLock, Rows, RowsZone, SavepointCommand, SessionHandle, Settled, SettingsMark,
+    ColumnInfo, Db, Description, Error, IndexInfo, Options, ReadTransaction, Row, RowLock, Rows, RowsEnums, RowsZone, SavepointCommand, SessionHandle, Settled, SettingsMark,
     StatementInfo, SyncMode, Transaction, Value,
 };
 use self_cell::self_cell;
@@ -73,7 +73,7 @@ pub enum Cursor {
     /// Wynik policzony od razu (w transakcji piszącej albo zmiana z RETURNING).
     Ready(Rows<'static>),
     /// Wynik z transakcji tylko do odczytu, zebrany w całości.
-    Buffered(Vec<ColumnInfo>, std::vec::IntoIter<Row>, RowsZone),
+    Buffered(Vec<ColumnInfo>, std::vec::IntoIter<Row>, RowsZone, RowsEnums),
 }
 
 impl Cursor {
@@ -81,7 +81,7 @@ impl Cursor {
         match self {
             Cursor::Streaming(s) => s.with_dependent_mut(|_, rows| rows.next()),
             Cursor::Ready(rows) => rows.next(),
-            Cursor::Buffered(_, rows, _) => rows.next().map(Ok),
+            Cursor::Buffered(_, rows, _, _) => rows.next().map(Ok),
         }
     }
 
@@ -98,7 +98,16 @@ impl Cursor {
         match self {
             Cursor::Streaming(s) => s.with_dependent(|_, rows| rows.zone()),
             Cursor::Ready(rows) => rows.zone(),
-            Cursor::Buffered(_, _, zone) => zone.clone(),
+            Cursor::Buffered(_, _, zone, _) => zone.clone(),
+        }
+    }
+
+    /// Nazwy typów `ENUM` z chwili wykonania zapytania.
+    pub fn enums(&self) -> RowsEnums {
+        match self {
+            Cursor::Streaming(s) => s.with_dependent(|_, rows| rows.enums()),
+            Cursor::Ready(rows) => rows.enums(),
+            Cursor::Buffered(_, _, _, enums) => enums.clone(),
         }
     }
 
@@ -591,8 +600,9 @@ impl Conn {
 fn buffered(rows: Rows<'_>) -> Result<Outcome, Error> {
     let columns = rows.columns().to_vec();
     let zone = rows.zone();
+    let enums = rows.enums();
     let rows = rows.collect::<Result<Vec<_>, _>>()?;
-    Ok(Outcome::Rows(Cursor::Buffered(columns, rows.into_iter(), zone)))
+    Ok(Outcome::Rows(Cursor::Buffered(columns, rows.into_iter(), zone, enums)))
 }
 
 /// Ustawienia połączenia z adresu JDBC i `Properties` (klucze sprawdza sterownik w Javie).

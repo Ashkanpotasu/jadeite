@@ -8,10 +8,15 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ## [0.10.0] – unreleased
 
-**Upgrading from 0.9.0:** open the database with 0.10.0; no conversion is needed. Format 24 and older files remain readable, and creating or altering schema objects upgrades the file to format 25 (0.9.0 cannot open format 25, so make a backup first). In server mode, upgrade the server and the clients together (wire protocol is now 23).
+**Upgrading from 0.9.0:** open the database with 0.10.0; no conversion is needed. Format 25 and older files remain readable, and creating or altering schema objects upgrades the file to format 26 (0.9.0 cannot open format 26, so make a backup first). In server mode, upgrade the server and the clients together (wire protocol is now 24).
 
 ### Added
 
+- **User-defined `ENUM` types (format 26, wire protocol 24):**
+  - `CREATE TYPE [schema.]name AS ENUM (...)` (including empty enums), `ALTER TYPE ... ADD VALUE [IF NOT EXISTS] ... [BEFORE | AFTER ...]`, `RENAME VALUE ... TO ...`, `RENAME TO ...`, `SET SCHEMA ...`, and `DROP TYPE [IF EXISTS] ... [CASCADE | RESTRICT]` (also with `DROP SCHEMA` and `ALTER SCHEMA ... RENAME TO`). Labels are limited to 63 bytes and stored by immutable `label_id` in rows and memcomparable `f32` `sort_order` in B-tree keys, so renames and normal additions do not rewrite tables; midpoint exhaustion automatically renumbers and rebuilds affected PK/B-tree indexes while GIN `array_ops` hashes `label_id`.
+  - Supported in columns, `enum[]` arrays and GIN `array_ops`, PK/UNIQUE/B-tree indexes, views/materialized views, SQL/PL/pgSQL functions and overloads, casts (`enum <-> text/varchar`, cross-enum rejected), typed literals (`mood 'happy'`, `s.mood 'happy'`), `enum_first`, `enum_last`, and `enum_range`.
+  - `information_schema` reports `USER-DEFINED` / `udt_schema` / `udt_name` for enums (and `ARRAY` / `_name` for enum arrays) in `columns`, `routines` and `parameters`. `user_defined_types` is exposed only in JDBC catalog scope (matching PostgreSQL 19).
+  - **JDBC, Hibernate, Flyway & Liquibase:** protocol 24 transfers enum values (tag `27`), type names (tag `28`, plus `elemTypeName` for arrays), and enum array parameters (tag `30`). `ResultSetMetaData` reports `Types.OTHER` and the enum type name (`_type` for arrays); `Connection.createArrayOf` performs a read-only catalog check (throwing `42704` without aborting open transactions); `DatabaseMetaData.getUDTs` lists enum types, `getColumns` checks `data_type = 'ARRAY'`, and `getFunctions`/`getFunctionColumns` distinguish enum returns from table-row returns. `JadeiteDialect` overrides `getCreateEnumTypeCommand` to skip unsupported `CREATE CAST ... WITH INOUT AS IMPLICIT`, and Flyway `clean` drops enum types after tables and sequences.
 - **Multiple schemas (format 25, wire protocol 23):**
   - `CREATE SCHEMA [IF NOT EXISTS] name`, `ALTER SCHEMA old RENAME TO new`, and `DROP SCHEMA [IF EXISTS] name [, ...] [CASCADE | RESTRICT]` (including dropping and recreating `public`). Names starting with `pg_` (`42939`) and `information_schema` (`42501`) are reserved.
   - `ALTER TABLE` / `VIEW` / `MATERIALIZED VIEW` / `SEQUENCE` / `FUNCTION` / `PROCEDURE` / `ROUTINE` / `COLLATION ... SET SCHEMA new_schema` with collision checks and dependency/view updates.

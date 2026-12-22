@@ -173,9 +173,13 @@ fn vector_terms(t: &TsVector, out: &mut Vec<Vec<u8>>) {
 }
 
 /// Term dla pojedynczego (nie-NULL) elementu tablicy: skrót FNV-1a 64 klucza z `codec::push_key`.
+/// Dla enuma haszujemy niezmienne `label_id`, dzięki czemu indeks GIN przetrwa przeliczenie `sort_order`.
 fn array_elem_term(v: &Value) -> Vec<u8> {
     let mut key = Vec::new();
-    super::codec::push_key(&mut key, v);
+    match v {
+        Value::Enum(e) => key.extend(e.label_id.to_le_bytes()),
+        _ => super::codec::push_key(&mut key, v),
+    }
     let mut t = Vec::with_capacity(9);
     t.push(ELEM);
     t.extend(fnv(FNV_START, &key).to_be_bytes());

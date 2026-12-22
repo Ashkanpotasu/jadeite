@@ -28,6 +28,7 @@ import java.util.Set;
 @Entity
 public class Event {
     public enum Kind { MEETING, CONCERT, LECTURE }
+    public enum Status { DRAFT, PUBLISHED, CANCELLED }
 
     @Embeddable
     public record Place(String city, String street) {}
@@ -38,6 +39,10 @@ public class Event {
 
     @Enumerated(EnumType.ORDINAL)
     public Kind kind;
+
+    @Enumerated(EnumType.STRING)
+    @JdbcTypeCode(SqlTypes.NAMED_ENUM)
+    public Status status;
 
     public LocalDateTime starts;
     public LocalTime doors;

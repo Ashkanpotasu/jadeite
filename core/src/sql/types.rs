@@ -2,9 +2,11 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::sync::Arc;
 
 use super::array::{self, Array};
 use super::datetime::{self, DAY};
+use super::enum_type::{self, EnumLabel};
 use super::zone;
 use super::interval::{self, Interval, IntervalFields};
 use super::json::{self, Json, Jsonb};
@@ -69,6 +71,8 @@ pub enum DataType {
     Bit(Option<u32>),
     /// `bit varying(n)`: najwyżej `n` bitów; `None` = bez limitu.
     VarBit(Option<u32>),
+    /// Typ wyliczeniowy użytkownika (`CREATE TYPE ... AS ENUM`), identyfikowany numerem z katalogu.
+    Enum(u32),
     /// Tablica (`integer[]`, `varchar(10)[]`): typ elementów z parametrami. Liczba wymiarów nie należy do typu
     /// (jak w PostgreSQL `int[]` = `int[][]`). Tworzy go [`DataType::array_of`].
     Array(ArrayType),
@@ -106,6 +110,7 @@ enum ScalarType {
     SparseVec(Option<u32>),
     Bit(Option<u32>),
     VarBit(Option<u32>),
+    Enum(u32),
 }
 
 /// Typ tablicy: typ elementów z parametrami (np. `varchar(10)`).
@@ -144,6 +149,7 @@ impl ArrayType {
             ScalarType::SparseVec(n) => DataType::SparseVec(n),
             ScalarType::Bit(n) => DataType::Bit(n),
             ScalarType::VarBit(n) => DataType::VarBit(n),
+            ScalarType::Enum(id) => DataType::Enum(id),
         }
     }
 
@@ -177,6 +183,7 @@ impl ArrayType {
             ScalarType::SparseVec(_) => "sparsevec[]",
             ScalarType::Bit(_) => "bit[]",
             ScalarType::VarBit(_) => "bit varying[]",
+            ScalarType::Enum(_) => "enum[]",
         }
     }
 
@@ -210,6 +217,7 @@ impl ArrayType {
             ScalarType::SparseVec(_) => "_sparsevec",
             ScalarType::Bit(_) => "_bit",
             ScalarType::VarBit(_) => "_varbit",
+            ScalarType::Enum(_) => "_enum",
         }
     }
 }
@@ -274,6 +282,7 @@ impl DataType {
             DataType::SparseVec(n) => ScalarType::SparseVec(n),
             DataType::Bit(n) => ScalarType::Bit(n),
             DataType::VarBit(n) => ScalarType::VarBit(n),
+            DataType::Enum(id) => ScalarType::Enum(id),
         };
         DataType::Array(ArrayType(s))
     }
@@ -321,6 +330,7 @@ impl DataType {
             DataType::SparseVec(_) => "sparsevec",
             DataType::Bit(_) => "bit",
             DataType::VarBit(_) => "bit varying",
+            DataType::Enum(_) => "enum",
             DataType::Array(a) => a.base_name(),
         }
     }
@@ -364,6 +374,7 @@ impl DataType {
             DataType::SparseVec(_) => "sparsevec",
             DataType::Bit(_) => "bit",
             DataType::VarBit(_) => "varbit",
+            DataType::Enum(_) => "enum",
             // `'{1}'::int[]` ma w PostgreSQL kolumnę `int4` (nazwa z typu w rzutowaniu)
             DataType::Array(a) => a.element().internal_name(),
         }
@@ -506,6 +517,8 @@ pub enum Value {
     SparseVec(SparseVec),
     /// `bit(n)` i `bit varying(n)`.
     Bit(BitString),
+    /// Wartość typu wyliczeniowego użytkownika (`ENUM`); etykieta i kolejność są współdzielone z katalogiem.
+    Enum(Arc<EnumLabel>),
     /// Tablica (`integer[]` itd.). W `Box`, żeby nie powiększać `Value`.
     Array(Box<Array>),
 }
@@ -584,6 +597,7 @@ impl fmt::Display for Value {
             Value::HalfVec(v) => write!(f, "{v}"),
             Value::SparseVec(v) => write!(f, "{v}"),
             Value::Bit(b) => write!(f, "{b}"),
+            Value::Enum(e) => f.write_str(&e.label),
             Value::Array(a) => write!(f, "{a}"),
         }
     }
@@ -619,6 +633,7 @@ impl Value {
         match self {
             Value::Text(s) => Some(s),
             Value::Char(s) => Some(s.trim_end_matches(' ')),
+            Value::Enum(e) => Some(&e.label),
             _ => None,
         }
     }
@@ -725,6 +740,7 @@ impl Value {
             Value::HalfVec(_) => DataType::HalfVec(None),
             Value::SparseVec(_) => DataType::SparseVec(None),
             Value::Bit(_) => DataType::Bit(None),
+            Value::Enum(e) => DataType::Enum(e.type_id),
             Value::Array(a) => a.element_type().array_of(),
         })
     }
@@ -776,6 +792,7 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
         (Value::HalfVec(a), Value::HalfVec(b)) => a.compare(b),
         (Value::SparseVec(a), Value::SparseVec(b)) => a.compare(b),
         (Value::Bit(a), Value::Bit(b)) => a.compare(b),
+        (Value::Enum(a), Value::Enum(b)) => a.sort_order.total_cmp(&b.sort_order),
         (Value::Array(a), Value::Array(b)) => array::compare_arrays(a, b),
         (Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_), _) => {
             let (a, b) = zone::aligned(a, b);
@@ -894,6 +911,7 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         DataType::SparseVec(n) => SparseVec::parse(s, n).map(Value::SparseVec),
         // literał nie jest obcinany: `'101'::bit(1)` to błąd (jak w PostgreSQL), `B'101'::bit(1)` – obcięcie
         DataType::Bit(_) | DataType::VarBit(_) => fit_bits(BitString::parse(s)?, t, false).map(Value::Bit),
+        DataType::Enum(id) => enum_type::parse_enum(id, s),
         DataType::Array(a) => array::parse(s, a.element()).map(Value::from),
     }
 }

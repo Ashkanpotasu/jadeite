@@ -49,6 +49,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use super::routine::{self, Function, Header, Param};
 use super::ast::{ArgMode, Language, ObjectName, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
+use super::enum_type::{EnumDef, EnumLabel, EnumMap};
 use super::exec::ColumnInfo;
 use super::codec::{Reader, key_is_lossless, put_varint};
 use super::expr::{Binder, Bound as BoundExpr, Lookup, ScopeTable, Subqueries, eval_bool};
@@ -74,6 +75,11 @@ const COLLATION_TAG: u8 = 7;
 const FUNCTION_TAG: u8 = 8;
 /// Schematy (format 25): pusty klucz `[9]` = jawna lista schematów istnieje; `[9]<schemat>` = schemat istnieje.
 const SCHEMA_MARKER: &[u8] = &[9];
+/// Typy użytkownika (format 26): `[10]<schemat>\0<nazwa>` → definicja; `[11][id u32 BE]` → `<schemat>\0<nazwa>`.
+const TYPE_TAG: u8 = 10;
+const TYPE_ID_TAG: u8 = 11;
+const ENUM_VERSION: u8 = 1;
+const TYPE_KIND_ENUM: u8 = 1;
 pub const DEFAULT_SCHEMA: &str = "public";
 const FUNCTION_VERSION: u8 = 2;
 /// Język treści funkcji.
@@ -140,6 +146,8 @@ pub struct Column {
     /// Nazwa reguły sortowania (gdy inna niż `"default"`).
     pub collation_name: Option<String>,
     pub collation: Collation,
+    /// Definicja typu `ENUM` dla kolumny `enum` albo `enum[]` (wypełniana przy wczytywaniu tabeli).
+    pub enum_def: Option<Arc<EnumDef>>,
 }
 
 impl Column {
@@ -154,6 +162,7 @@ impl Column {
             collation_schema: None,
             collation_name: None,
             collation: Collation::default(),
+            enum_def: None,
         }
     }
 }
@@ -478,6 +487,28 @@ impl Lookup for CatalogCollations<'_> {
         let mut p = self.pager.borrow_mut();
         resolve_collation_in(&mut **p, &self.search, name.schema_str(), &name.name.text)?
             .ok_or_else(|| super::collation::unknown(&name.name))
+    }
+    fn resolve_type(&self, name: &ObjectName) -> Result<Option<Arc<EnumDef>>> {
+        let mut p = self.pager.borrow_mut();
+        match name.schema_str() {
+            Some("pg_catalog") | Some("information_schema") => Ok(None),
+            Some(s) => load_enum(&mut **p, s, &name.name.text).map(|o| o.map(Arc::new)),
+            None => {
+                for s in &self.search {
+                    if s == "$user" || s == "pg_catalog" || s == "information_schema" {
+                        continue;
+                    }
+                    if let Some(d) = load_enum(&mut **p, s, &name.name.text)? {
+                        return Ok(Some(Arc::new(d)));
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+    fn enum_by_id(&self, id: u32) -> Result<Option<Arc<EnumDef>>> {
+        let mut p = self.pager.borrow_mut();
+        load_enum_by_id(&mut **p, id).map(|o| o.map(Arc::new))
     }
     fn current_schema(&self) -> Result<Option<String>> {
         Ok(self.search.first().cloned())
@@ -906,6 +937,7 @@ fn put_type(out: &mut Vec<u8>, ty: DataType) {
         DataType::SparseVec(n) => (24, n.unwrap_or(0)),
         DataType::Bit(n) => (25, n.unwrap_or(0)),
         DataType::VarBit(n) => (26, n.unwrap_or(0)),
+        DataType::Enum(id) => (29, id),
         // tablica (format 19): kod 27, długość 0, potem typ elementów (nigdy tablica)
         DataType::Array(a) => {
             out.extend([27, 0]);
@@ -1261,6 +1293,8 @@ fn read_type(r: &mut Reader) -> Option<DataType> {
         24 => DataType::SparseVec((len > 0).then_some(len)),
         25 => DataType::Bit((len > 0).then_some(len)),
         26 => DataType::VarBit((len > 0).then_some(len)),
+        29 if len == 0 => return None,
+        29 => DataType::Enum(len),
         // uszkodzony łańcuch `27 0 27 0 ...` nie może zejść w głęboką rekurencję
         27 if len == 0 && r.0.first() != Some(&27) => match read_type(r)? {
             DataType::Array(_) => return None,
@@ -1332,6 +1366,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             collation_schema,
             collation_name,
             collation: Collation::default(),
+            enum_def: None,
         });
     }
     let pk_name = r.string()?;
@@ -1513,6 +1548,19 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
                 None => collation::builtin(cname).map_err(|_| corrupt())?.ok_or_else(corrupt)?.collation,
             };
         }
+        let enum_id = match c.ty {
+            DataType::Enum(id) => Some(id),
+            _ => match c.ty.element() {
+                Some(DataType::Enum(id)) => Some(id),
+                _ => None,
+            },
+        };
+        if let Some(id) = enum_id {
+            c.enum_def = match lookup {
+                Some(l) => Some(l.enum_by_id(id)?.ok_or_else(corrupt)?),
+                None => Some(super::enum_type::get(id).ok_or_else(corrupt)?),
+            };
+        }
     }
     let mut t = Table::in_schema(id, root, schema.to_string(), name.to_string(), columns, primary_key, pk_name, indexes, checks);
     t.foreign = foreign;
@@ -1589,6 +1637,22 @@ pub fn load_tables_in(pager: &mut dyn PageRead, schema: &str) -> Result<Vec<Tabl
 pub fn name_taken<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<bool> {
     let mut cat = BTree::new(pager, Root::Catalog);
     for tag in [TABLE_TAG, SEQUENCE_TAG, INDEX_TAG, VIEW_TAG] {
+        if cat.get(&obj_key(tag, schema, name))?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Czy w schemacie istnieje typ użytkownika o tej nazwie (`TYPE_TAG`).
+pub fn type_exists<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<bool> {
+    Ok(BTree::new(pager, Root::Catalog).get(&obj_key(TYPE_TAG, schema, name))?.is_some())
+}
+
+/// Czy nazwa koliduje w przestrzeni nazw typów PostgreSQL (`pg_type`: typy, tabele, widoki, sekwencje; bez indeksów).
+pub fn type_name_taken<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<bool> {
+    let mut cat = BTree::new(pager, Root::Catalog);
+    for tag in [TYPE_TAG, TABLE_TAG, SEQUENCE_TAG, VIEW_TAG] {
         if cat.get(&obj_key(tag, schema, name))?.is_some() {
             return Ok(true);
         }
@@ -2375,6 +2439,155 @@ pub fn drop_function<P: PageWrite>(pager: &mut P, f: &Function) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- typy użytkownika (ENUM)
+
+fn type_id_key(id: u32) -> [u8; 5] {
+    let mut k = [0u8; 5];
+    k[0] = TYPE_ID_TAG;
+    k[1..].copy_from_slice(&id.to_be_bytes());
+    k
+}
+
+fn encode_enum(def: &EnumDef) -> Vec<u8> {
+    let mut out = vec![ENUM_VERSION, TYPE_KIND_ENUM];
+    out.extend_from_slice(&def.id.to_le_bytes());
+    out.extend_from_slice(&def.next_label_id.to_le_bytes());
+    put_varint(&mut out, def.labels.len() as u64);
+    for l in &def.labels {
+        out.extend_from_slice(&l.label_id.to_le_bytes());
+        out.extend_from_slice(&l.sort_order.to_le_bytes());
+        put_str(&mut out, &l.label);
+    }
+    out
+}
+
+fn decode_enum(schema: &str, name: &str, data: &[u8]) -> Result<EnumDef> {
+    let corrupt = || Error::Corruption(format!("malformed catalog entry of type \"{name}\""));
+    let mut r = Reader(data);
+    let version = r.u8()?;
+    let kind = r.u8()?;
+    if version != ENUM_VERSION || kind != TYPE_KIND_ENUM {
+        return Err(corrupt());
+    }
+    let id = u32::from_le_bytes(r.array()?);
+    if id == 0 {
+        return Err(corrupt());
+    }
+    let next_label_id = u32::from_le_bytes(r.array()?);
+    let count = r.len()?;
+    let mut labels = Vec::with_capacity(count.min(r.0.len()));
+    for _ in 0..count {
+        let label_id = u32::from_le_bytes(r.array()?);
+        let sort_order = f32::from_le_bytes(r.array()?);
+        if !sort_order.is_finite() {
+            return Err(corrupt());
+        }
+        let label = r.string()?;
+        labels.push(Arc::new(EnumLabel { type_id: id, label_id, sort_order, label }));
+    }
+    r.finish()?;
+    labels.sort_by(|a, b| a.sort_order.total_cmp(&b.sort_order));
+    Ok(EnumDef { id, schema: schema.to_string(), name: name.to_string(), next_label_id, labels })
+}
+
+pub fn alloc_type_id<P: PageWrite>(pager: &mut P, objects: &Objects) -> Result<u32> {
+    new_id(pager, objects)
+}
+
+pub fn save_enum<P: PageWrite>(pager: &mut P, def: &EnumDef) -> Result<()> {
+    let mut cat = BTree::new(&mut *pager, Root::Catalog);
+    cat.insert(&obj_key(TYPE_TAG, &def.schema, &def.name), &encode_enum(def))?;
+    let mut target = Vec::with_capacity(def.schema.len() + 1 + def.name.len());
+    target.extend_from_slice(def.schema.as_bytes());
+    target.push(0);
+    target.extend_from_slice(def.name.as_bytes());
+    cat.insert(&type_id_key(def.id), &target)?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+pub fn drop_enum<P: PageWrite>(pager: &mut P, def: &EnumDef) -> Result<()> {
+    let mut cat = BTree::new(&mut *pager, Root::Catalog);
+    cat.delete(&obj_key(TYPE_TAG, &def.schema, &def.name))?;
+    cat.delete(&type_id_key(def.id))?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+pub fn move_enum<P: PageWrite>(pager: &mut P, old: &EnumDef, new_schema: &str, new_name: &str) -> Result<EnumDef> {
+    let mut moved = old.clone();
+    moved.schema = new_schema.to_string();
+    moved.name = new_name.to_string();
+    let mut cat = BTree::new(&mut *pager, Root::Catalog);
+    cat.delete(&obj_key(TYPE_TAG, &old.schema, &old.name))?;
+    cat.insert(&obj_key(TYPE_TAG, &moved.schema, &moved.name), &encode_enum(&moved))?;
+    let mut target = Vec::with_capacity(moved.schema.len() + 1 + moved.name.len());
+    target.extend_from_slice(moved.schema.as_bytes());
+    target.push(0);
+    target.extend_from_slice(moved.name.as_bytes());
+    cat.insert(&type_id_key(moved.id), &target)?;
+    pager.header_mut().schema_version += 1;
+    Ok(moved)
+}
+
+pub fn load_enum<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<Option<EnumDef>> {
+    let data = BTree::new(pager, Root::Catalog).get(&obj_key(TYPE_TAG, schema, name))?;
+    data.map(|d| decode_enum(schema, name, &d)).transpose()
+}
+
+pub fn load_enum_by_id<P: PageRead>(mut pager: P, id: u32) -> Result<Option<EnumDef>> {
+    let Some(target) = BTree::new(&mut pager, Root::Catalog).get(&type_id_key(id))? else {
+        return Ok(None);
+    };
+    let sep = target.iter().position(|&b| b == 0).ok_or_else(|| Error::Corruption("invalid type index entry".into()))?;
+    let schema = std::str::from_utf8(&target[..sep]).map_err(|_| Error::Corruption("invalid type schema name".into()))?;
+    let name = std::str::from_utf8(&target[sep + 1..]).map_err(|_| Error::Corruption("invalid type name".into()))?;
+    load_enum(pager, schema, name)
+}
+
+/// Wszystkie wpisy odwrotnego indeksu typów `[11]`: `(id, schemat, nazwa)`.
+pub fn load_all_type_ids(pager: &mut dyn PageRead) -> Result<Vec<(u32, String, String)>> {
+    let prefix = &[TYPE_ID_TAG];
+    let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(prefix), Bound::Unbounded);
+    it.set_end(prefix_end(prefix));
+    it.map(|entry| {
+        let (k, v) = entry?;
+        if k.len() != 5 || k[0] != TYPE_ID_TAG {
+            return Err(Error::Corruption("invalid type id key in the catalog".into()));
+        }
+        let id = u32::from_be_bytes([k[1], k[2], k[3], k[4]]);
+        let sep = v.iter().position(|&b| b == 0).ok_or_else(|| Error::Corruption("invalid type index entry".into()))?;
+        let schema = std::str::from_utf8(&v[..sep]).map_err(|_| Error::Corruption("invalid type schema name".into()))?;
+        let name = std::str::from_utf8(&v[sep + 1..]).map_err(|_| Error::Corruption("invalid type name".into()))?;
+        Ok((id, schema.to_string(), name.to_string()))
+    })
+    .collect()
+}
+
+pub fn load_enums_in(pager: &mut dyn PageRead, schema: &str) -> Result<Vec<EnumDef>> {
+    let prefix = schema_prefix(TYPE_TAG, schema);
+    let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(&prefix), Bound::Unbounded);
+    it.set_end(prefix_end(&prefix));
+    it.map(|entry| {
+        let (k, v) = entry?;
+        let (_, name) = entry_pair(&k, TYPE_TAG)?;
+        decode_enum(schema, name, &v)
+    })
+    .collect()
+}
+
+pub fn load_all_enums(pager: &mut dyn PageRead) -> Result<Vec<EnumDef>> {
+    let prefix = &[TYPE_TAG];
+    let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(prefix), Bound::Unbounded);
+    it.set_end(prefix_end(prefix));
+    it.map(|entry| {
+        let (k, v) = entry?;
+        let (schema, name) = entry_pair(&k, TYPE_TAG)?;
+        decode_enum(schema, name, &v)
+    })
+    .collect()
+}
+
 /// Opisy obiektów w pamięci, ważne dla jednej wersji schematu (numer w nagłówku pliku).
 /// Dzięki temu zapytanie nie czyta katalogu z drzewa za każdym razem.
 pub struct Objects {
@@ -2415,6 +2628,10 @@ struct Known {
     referrers: Option<ReferrerMap>,
     /// Nazwy funkcji i widoków, których wywołanie/czytanie może zapisać do bazy (punkt stały na wersję schematu).
     writing: Option<Arc<(HashSet<String>, HashSet<String>)>>,
+    /// Typy `ENUM` wg `(schemat, nazwa)`.
+    enums: HashMap<ObjectKey, Option<Arc<EnumDef>>>,
+    /// Wszystkie typy `ENUM` wg `type_id` (`Some(None)` = baza nie ma żadnych typów `ENUM`).
+    enum_map: Option<Option<Arc<EnumMap>>>,
 }
 
 impl Objects {
@@ -2783,6 +3000,57 @@ impl Objects {
                     }
                     if let Some(seq) = self.sequence_in(p, private, s, name)? {
                         return Ok(Some(seq));
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Pełna mapa typów `ENUM` (`None`, gdy baza nie ma żadnych enumów – szybka ścieżka bez alokacji).
+    pub fn enum_map(&self, p: &mut dyn PageRead, private: bool) -> Result<Option<Arc<EnumMap>>> {
+        let (version, private) = (p.header().schema_version, private || p.has_private_schema());
+        if !private && let Some(cached) = self.known(version, |k| k.enum_map.clone()) {
+            return Ok(cached);
+        }
+        let all = load_all_enums(p)?;
+        let map = if all.is_empty() {
+            None
+        } else {
+            Some(Arc::new(all.into_iter().map(|d| (d.id, Arc::new(d))).collect::<EnumMap>()))
+        };
+        if !private {
+            self.remember(version, |k| k.enum_map = Some(map.clone()));
+        }
+        Ok(map)
+    }
+
+    /// Typ `ENUM` o tej nazwie w podanym schemacie.
+    pub fn enum_in(&self, p: &mut dyn PageRead, private: bool, schema: &str, name: &str) -> Result<Option<Arc<EnumDef>>> {
+        let (version, private) = (p.header().schema_version, private || p.has_private_schema());
+        let key = (schema.to_string(), name.to_string());
+        if !private && let Some(found) = self.known(version, |k| k.enums.get(&key).cloned()) {
+            return Ok(found);
+        }
+        let found = load_enum(p, schema, name)?.map(Arc::new);
+        if !private {
+            self.remember(version, |k| drop(k.enums.insert(key, found.clone())));
+        }
+        Ok(found)
+    }
+
+    /// Typ `ENUM` według `ObjectName` i `search_path`.
+    pub fn resolve_enum(&self, p: &mut dyn PageRead, private: bool, search_path: &[String], name: &ObjectName) -> Result<Option<Arc<EnumDef>>> {
+        match name.schema_str() {
+            Some("pg_catalog") | Some("information_schema") => Ok(None),
+            Some(s) => self.enum_in(p, private, s, &name.name.text),
+            None => {
+                for s in search_path {
+                    if s == "$user" || s == "pg_catalog" || s == "information_schema" {
+                        continue;
+                    }
+                    if let Some(d) = self.enum_in(p, private, s, &name.name.text)? {
+                        return Ok(Some(d));
                     }
                 }
                 Ok(None)
