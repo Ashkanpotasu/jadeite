@@ -2410,25 +2410,26 @@ impl Run<'_> {
         let mut source = self.cx.source.borrow_mut();
         let wrote = source.write_with(&mut |w| {
             if commit {
+                let env = Env {
+                    shared: self.host.shared,
+                    params: &[],
+                    now: &now,
+                    private: w.schema_changed(),
+                    settings: &settings,
+                    ctes: None,
+                    changes: None,
+                    deferred: self.host.deferred,
+                    vars: None,
+                    tx_control: false,
+                    read_only_fn: false,
+                    in_use: None,
+                };
                 if let Some(d) = self.host.deferred
                     && !lock(d).is_empty()
                 {
-                    let env = Env {
-                        shared: self.host.shared,
-                        params: &[],
-                        now: &now,
-                        private: w.schema_changed(),
-                        settings: &settings,
-                        ctes: None,
-                        changes: None,
-                        deferred: Some(d),
-                        vars: None,
-                        tx_control: false,
-                        read_only_fn: false,
-                        in_use: None,
-                    };
                     foreign::check_deferred(w, env, d, true)?;
                 }
+                super::temp::finish(w, Env { private: w.schema_changed(), ..env })?;
                 if let Some(d) = self.host.deferred {
                     *lock(d) = foreign::Deferred::default(); // tryby z SET CONSTRAINTS kończą się z transakcją
                 }

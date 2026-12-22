@@ -28,20 +28,39 @@ use crate::{Db, Error, ReadTransaction, Result, Rows, StatementInfo, SyncMode, T
 /// transakcji, a poza nią nic nie zmienia (jak w PostgreSQL). Klon sesji dzieli z nią ustawienia.
 #[derive(Clone)]
 pub struct Session<'db> {
-    db: &'db Db,
     handle: SessionHandle,
+    /// Za uchwytem: pola znikają po kolei, a sprzątać można dopiero, gdy sesji już nie ma.
+    db: Tidy<'db>,
+}
+
+/// Baza sesji; z końcem sesji od razu usuwa jej tabele tymczasowe, o ile nikt inny akurat nie pisze.
+#[derive(Clone)]
+struct Tidy<'db>(&'db Db);
+
+impl<'db> std::ops::Deref for Tidy<'db> {
+    type Target = &'db Db;
+
+    fn deref(&self) -> &&'db Db {
+        &self.0
+    }
+}
+
+impl Drop for Tidy<'_> {
+    fn drop(&mut self) {
+        self.0.tidy();
+    }
 }
 
 impl Db {
     /// Nowa sesja z domyślnymi ustawieniami.
     pub fn session(&self) -> Session<'_> {
-        Session { db: self, handle: SessionHandle::default() }
+        Session { handle: SessionHandle::default(), db: Tidy(self) }
     }
 
     /// Sesja o istniejących ustawieniach (sterownik JDBC: uchwyt żyje w połączeniu, a `Db` w `Arc`).
     #[doc(hidden)]
     pub fn attach(&self, handle: &SessionHandle) -> Session<'_> {
-        Session { db: self, handle: handle.clone() }
+        Session { handle: handle.clone(), db: Tidy(self) }
     }
 }
 
@@ -108,7 +127,7 @@ impl<'db> Session<'db> {
                 return Err(e);
             }
         };
-        let mut tx = Transaction::new(view, self.db, owner);
+        let mut tx = Transaction::new(view, self.db.0, owner);
         tx.scope = Scope::Session { handle: self.handle.clone(), owns };
         Ok(tx)
     }

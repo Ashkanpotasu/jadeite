@@ -15,13 +15,14 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::ast::{Alter, CheckOption, From, Name, ObjectName, Select, Statement, TRIG_DELETE, TRIG_INSERT, TRIG_UPDATE, TriggerTiming};
-use super::routine;
+use super::routine::{self, Notice};
 use super::catalog::{self, Column, Dependency, Table, View, display_object};
 use super::collation::{Derivation, NamedCollation};
 use super::exec::{ColumnInfo, Env, failing_row, set_detail};
 use super::expand;
 use super::expr::{Binder, Bound, ScopeTable, Session, Subqueries, eval, eval_bool};
 use super::sets;
+use super::temp;
 use super::types::Value;
 use super::zone;
 use super::lexer::{Tok, Token, tokenize};
@@ -333,7 +334,7 @@ pub(super) fn view_columns(columns: Vec<ColumnInfo>, names: &[Name], too_many: &
     Ok(out)
 }
 
-/// `query` to zapytanie z instrukcji; planujemy jednak `text` sparsowany osobno – pozycje nazw liczą się wtedy
+/// Planujemy `text` sparsowany osobno, a nie zapytanie z instrukcji – pozycje nazw liczą się wtedy
 /// od początku tekstu, który trafi do katalogu.
 #[allow(clippy::too_many_arguments)]
 pub fn create_view(
@@ -341,14 +342,18 @@ pub fn create_view(
     env: Env,
     name: &ObjectName,
     or_replace: bool,
+    temporary: bool,
     names: &[Name],
-    query: &Select,
     text: &str,
     check: Option<CheckOption>,
 ) -> Result<()> {
-    let _ = query;
-    let schema = super::ddl::target_schema(w, env, name)?;
     let rel = &name.name.text;
+    let (columns, _, rec) = plan_recorded(w, env, &parse_query(text)?)?;
+    let mut schema = temp::relation_schema(w, env, name, temporary)?;
+    if !temp::is_temp_schema(&schema) && rec.deps().iter().any(|d| temp::is_temp_schema(&d.schema)) {
+        schema = temp::relation_schema(w, env, name, true)?;
+        routine::emit_notice(Notice { code: "00000", message: format!("view \"{rel}\" will be a temporary view"), detail: None, hint: None });
+    }
     let old = catalog::load_view(&mut *w, &schema, rel)?;
     if old.is_none() && catalog::name_taken(&mut *w, &schema, rel)? {
         if or_replace && catalog::load(&mut *w, &schema, rel)?.is_some() {
@@ -362,7 +367,6 @@ pub fn create_view(
     if old.is_some() && !or_replace {
         return Err(sql_err_at("42P07", format!("relation \"{rel}\" already exists"), name.name.pos));
     }
-    let (columns, _, rec) = plan_recorded(w, env, &parse_query(text)?)?;
     let columns = view_columns(columns, names, "CREATE VIEW specifies more column names than columns")?;
     // zapisany tekst planujemy jeszcze raz: tak samo będzie wiązany przy każdym użyciu
     let text = normalize(text, &rec)?;

@@ -293,6 +293,51 @@ mod tests {
         assert!(stops > 100, "{stops}");
     }
 
+    /// Tabele tymczasowe: przerwanie instrukcji razem z `ON COMMIT` na jej końcu nie zostawia połowy zmian ani złej ścieżki sesji.
+    #[test]
+    fn temporary_tables_are_atomic_at_every_check() {
+        let db = Db::memory_with(crate::Options { cache_pages: 16, ..Default::default() }).unwrap();
+        db.execute("CREATE TABLE p (id INT PRIMARY KEY, v TEXT)", &[]).unwrap();
+        db.execute("INSERT INTO p SELECT g, 'p' FROM generate_series(1, 100) g", &[]).unwrap();
+        let session = db.session();
+        // `None` = tabeli nie widać (zniknęła albo jeszcze jej nie ma)
+        let content = || {
+            ["p", "keep", "del", "made", "made_view"].map(|t| {
+                let rows = session.query(&format!("SELECT * FROM {t} ORDER BY 1"), &[]).ok()?;
+                Some(rows.map(|r| format!("{:?}", r.unwrap().values())).collect::<Vec<_>>())
+            })
+        };
+        let mut stops = 0;
+        for sql in [
+            "CREATE TEMP TABLE keep (id SERIAL PRIMARY KEY, v TEXT UNIQUE)",
+            "CREATE TEMP TABLE del (id INT PRIMARY KEY, v TEXT) ON COMMIT DELETE ROWS",
+            "CREATE TEMP TABLE p (id INT, v TEXT)",
+            "INSERT INTO keep (v) SELECT g::text FROM generate_series(1, 200) g",
+            "DO 'BEGIN INSERT INTO del SELECT id, v FROM keep; CREATE TEMP TABLE made (id INT) ON COMMIT DROP; INSERT INTO made SELECT id FROM del; \
+                 CREATE TEMP VIEW made_view AS SELECT id FROM made; UPDATE keep SET v = v || (SELECT count(*) FROM made_view); END'",
+            "DROP TABLE p",
+            "DROP TABLE keep",
+            "DROP TABLE del",
+        ] {
+            let before = content();
+            let mut n = 1;
+            loop {
+                let r = stopped(n, || session.execute(sql, &[]));
+                if !is_cancel(&r) {
+                    r.unwrap_or_else(|e| panic!("{sql}: {e}"));
+                    break;
+                }
+                stops += 1;
+                assert!(content() == before, "{sql}, stop at {n}");
+                db.check_integrity().unwrap_or_else(|e| panic!("{sql}, stop at {n}: {e}"));
+                n += 1 + n / if cfg!(debug_assertions) { 2 } else { 12 };
+            }
+            assert!(content() != before || sql.contains(" del"), "{sql} changed nothing");
+            db.check_integrity().unwrap();
+        }
+        assert!(stops > 20, "{stops}");
+    }
+
     /// Przerwanie procedury z `COMMIT`: zostają dokładnie te części, które zatwierdziła, a blok EXCEPTION nie połyka przerwania.
     #[test]
     fn stopped_procedures_keep_whole_committed_parts() {

@@ -20,6 +20,7 @@ use super::exec::{Env, bind_checks, default_expr, delete_one_row, delete_rows, d
 use super::routine;
 use super::run::{group_key, group_key_with};
 use super::expr::{Binder, Bound, Session, eval};
+use super::temp;
 use super::trigger::{self, AfterRow, AfterStmt, Event, Pending, RowRunner, Transitions};
 use super::types::{Value, cast};
 use crate::btree::{BTree, Iter, Root, Source, prefix_end};
@@ -767,15 +768,17 @@ pub fn check_deferred(w: &mut WriteView, env: Env, cell: &Mutex<Deferred>, all: 
 pub fn set_constraints(w: &mut WriteView, env: Env, names: Option<&[ObjectName]>, deferred: bool) -> Result<()> {
     let mut chosen = Vec::new();
     if let Some(names) = names {
-        let tables = catalog::load_all(w)?;
+        let mut tables = catalog::load_all(w)?;
+        tables.retain(|t| temp::visible(&t.schema, env.search_path()));
         for n in names {
-            if let Some(s) = n.schema_str()
+            let schema = temp::real(n.schema_str(), env.search_path());
+            if let Some(s) = schema
                 && !env.shared.objects.schema_exists(&mut *w, env.private, s)?
             {
                 return Err(sql_err_at("3F000", format!("schema \"{s}\" does not exist"), n.pos()));
             }
             let mut found = false;
-            for t in tables.iter().filter(|t| n.schema_str().is_none_or(|s| s == t.schema)) {
+            for t in tables.iter().filter(|t| schema.is_none_or(|s| s == t.schema)) {
                 let keys = t.foreign.iter().map(|f| (&f.name, f.defer)).chain(t.indexes.iter().filter(|ix| ix.constraint).map(|ix| (&ix.name, ix.defer)));
                 let rest = t.checks.iter().map(|c| &c.name).chain((!t.primary_key.is_empty()).then_some(&t.pk_name)).map(|n| (n, Deferral::Never));
                 let triggers = t.triggers.iter().filter(|tr| tr.constraint).map(|tr| (&tr.name, tr.defer));

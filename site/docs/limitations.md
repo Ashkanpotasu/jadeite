@@ -6,7 +6,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 ## SQL
 
 - **Not yet supported:**
-    - Tables: temporary and unlogged tables, generated columns (`GENERATED ALWAYS AS (...) STORED`), `CREATE TABLE ... AS`, `CREATE TABLE (LIKE ...)`, partitioning,
+    - Tables: unlogged tables, generated columns (`GENERATED ALWAYS AS (...) STORED`), `CREATE TABLE ... AS`, `CREATE TABLE (LIKE ...)`, partitioning,
       `EXCLUDE` constraints, `NULLS NOT DISTINCT`, and `ALTER COLUMN ... ADD GENERATED` (identity works in `CREATE TABLE`).
     - Your own types and operators: composite and range `CREATE TYPE`, `CREATE AGGREGATE`, `CREATE OPERATOR` (`CREATE TYPE ... AS ENUM` and `CREATE DOMAIN` are supported since 0.10.0; arrays of domains over arrays return `0A000`, and `NOT VALID` is not supported for domain `NOT NULL` constraints).
     - Types: `money`, `xml`, `inet`, ranges.
@@ -41,7 +41,10 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   `COMMIT` and `ROLLBACK` work only in a `DO` block or procedure started outside a transaction, and not inside a block with `EXCEPTION` (`2D000`).
   A built-in function cannot be overloaded or replaced. Recursion depth scales with the thread stack (in Java, `-Xss`) and raises `54001` before overflowing. As in PostgreSQL, dropping a table does not
   drop the functions that read it. A new variant that would change which function an existing view, default, constraint, index or trigger calls is rejected (`0A000`).
-- **Views:** no `TEMP` or `RECURSIVE` views, and the only `WITH (...)` option is `check_option`. `ALTER VIEW` supports
+- **Temporary tables** (0.10.0): their rows are stored in the database file and its log until the session ends, so they are not faster than permanent tables. Creating or dropping one makes all sessions plan their
+  cached queries again, so prefer `ON COMMIT DELETE ROWS` over creating a table for every request. With a connection pool, a temporary table lives as long as the physical connection, not until `close()`.
+  They need a session: in Rust use `Db::session()`, because `Db::execute` gives `0A000`. A read-only transaction cannot write to them. Functions, types and collations cannot be temporary, and there is no `DISCARD`.
+- **Views:** no `RECURSIVE` views, and the only `WITH (...)` option is `check_option`. `ALTER VIEW` supports
   only `RENAME` and `SET SCHEMA` (0.10.0). Writing works through simple views or `INSTEAD OF` triggers (0.9.0); there are no rules, and view columns
   have no defaults of their own. A column that a view uses in `JOIN ... USING` cannot be renamed yet (`0A000`).
   A view cannot use `nextval`, parameters or `FOR UPDATE`. `information_schema.views.view_definition` is the

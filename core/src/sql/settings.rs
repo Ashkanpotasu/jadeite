@@ -9,6 +9,7 @@ use crate::rowlock::{self, Locks};
 
 use super::ast::{SetArg, Statement};
 use super::exec::{ColumnInfo, Rows};
+use super::temp::{Temp, TempPath};
 use super::types::{DataType, Value};
 use super::zone::SessionZone;
 use crate::SyncMode;
@@ -30,6 +31,8 @@ pub struct Settings {
     pub(crate) sync_commit: Option<&'static str>,
     /// `search_path`; `None` = domyślne `["$user", "public"]`.
     pub(crate) search_path: Option<Arc<[String]>>,
+    /// Schemat tymczasowy sesji; `None` = bez sesji, więc bez tabel tymczasowych.
+    temp: Option<Arc<TempPath>>,
 }
 
 /// Parametry `hnsw.*`.
@@ -185,14 +188,33 @@ fn format_search_path(path: &[String]) -> String {
 }
 
 impl Settings {
-    /// Aktywna ścieżka wyszukiwania schematów.
+    /// Ustawienia nowej sesji: domyślne, z własnym schematem tymczasowym.
+    fn of_session() -> Settings {
+        Settings { temp: Some(Arc::new(TempPath::new(Arc::new(Temp::new()), default_search_path()))), ..Settings::default() }
+    }
+
+    /// Schemat tymczasowy sesji (być może jeszcze nieutworzony).
+    pub(crate) fn temp(&self) -> Option<&Temp> {
+        self.temp.as_ref().map(|t| &*t.temp)
+    }
+
+    /// Wartość `search_path` ustawiona przez użytkownika.
+    fn listed(&self) -> &Arc<[String]> {
+        self.search_path.as_ref().unwrap_or_else(|| default_search_path())
+    }
+
+    /// Aktywna ścieżka wyszukiwania schematów, razem ze schematem tymczasowym sesji ([`TempPath`]).
     pub(crate) fn search_path(&self) -> &[String] {
-        self.search_path.as_deref().unwrap_or_else(|| default_search_path())
+        self.path()
+    }
+
+    fn path(&self) -> &Arc<[String]> {
+        self.temp.as_ref().map_or_else(|| self.listed(), |t| t.path())
     }
 
     /// Tani uchwyt `Arc` do ścieżki wyszukiwania (dla kluczy pamięci planów).
     pub(crate) fn search_path_key(&self) -> Arc<[String]> {
-        self.search_path.clone().unwrap_or_else(|| default_search_path().clone())
+        self.path().clone()
     }
 
     /// Czy commit czeka, aż dane będą na dysku? `sync` = tryb, z którym otwarto bazę.
@@ -205,7 +227,7 @@ impl Settings {
         Ok(match lookup(name)? {
             "synchronous_commit" => self.sync_commit.unwrap_or(if sync == SyncMode::Full { "on" } else { "off" }).into(),
             "TimeZone" => self.zone.as_ref().map_or("UTC", |z| &z.name).into(),
-            "search_path" => format_search_path(self.search_path()),
+            "search_path" => format_search_path(self.listed()),
             "hnsw.ef_search" => self.hnsw.ef_search.to_string(),
             "hnsw.iterative_scan" => match self.hnsw.iterative_scan {
                 IterativeScan::Off => "off",
@@ -223,6 +245,7 @@ impl Settings {
         let key = lookup(name)?;
         if key == "search_path" {
             self.search_path = parse_search_path(values)?;
+            self.temp = self.temp.take().map(|t| Arc::new(TempPath::new(t.temp.clone(), self.listed())));
             return Ok(());
         }
         let default = Hnsw::default();
@@ -254,7 +277,8 @@ impl Settings {
 
     /// `RESET ALL`.
     pub(crate) fn reset_all(&mut self) {
-        *self = Settings::default();
+        let temp = self.temp.take().map(|t| Arc::new(TempPath::new(t.temp.clone(), default_search_path())));
+        *self = Settings { temp, ..Settings::default() };
     }
 }
 
@@ -264,7 +288,7 @@ pub(crate) fn no_session() -> Error {
 }
 
 /// Stan ustawień sesji: wartości sesji i otwarty blok transakcji.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct State {
     session: Settings,
     block: Option<Block>,
@@ -306,8 +330,14 @@ pub struct SettingsMark((Settings, Option<Settings>), usize);
 
 /// Wspólny uchwyt ustawień jednej sesji: sesja, jej transakcje i połączenie JDBC widzą te same wartości.
 #[doc(hidden)]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SessionHandle(Arc<Mutex<State>>);
+
+impl Default for SessionHandle {
+    fn default() -> SessionHandle {
+        SessionHandle(Arc::new(Mutex::new(State { session: Settings::of_session(), block: None, directory: None })))
+    }
+}
 
 impl SessionHandle {
     fn state(&self) -> MutexGuard<'_, State> {

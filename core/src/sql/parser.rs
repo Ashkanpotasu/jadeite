@@ -78,6 +78,8 @@ pub struct Parsed {
     pub plan: RwLock<Option<Arc<SharedPlan>>>,
     /// To samo dla prostego UPDATE i DELETE (jedna instrukcja ma najwyżej jeden z tych planów).
     pub change: RwLock<Option<Arc<SharedChange>>>,
+    /// Wymienione wprost schematy tymczasowe (`pg_temp_3.t`) i ich miejsca w tekście ([`super::temp::check_foreign`]).
+    pub temps: Vec<(String, usize)>,
 }
 
 /// Warunki, w których zapamiętany plan jest ważny: jedna wersja schematu, strefa, ścieżka schematów i typy parametrów.
@@ -153,7 +155,7 @@ pub enum ChangeKind {
 /// Plan z podzapytaniem lub WITH przechowuje jego wynik, `now()` jest w planie stałą, a tabele systemowe
 /// są w nim gotowymi wierszami – takich planów nie wolno użyć drugi raz.
 /// Słowa przed `VIEW` w `CREATE ... VIEW`, których jeszcze nie obsługujemy.
-const VIEW_KINDS: &[&str] = &["temp", "temporary", "recursive", "materialized"];
+const VIEW_KINDS: &[&str] = &["recursive", "materialized"];
 
 const NOT_REUSABLE: &[&str] = &[
     "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "nextval", "setval", "pg_create_restore_point", "information_schema", "with",
@@ -192,6 +194,7 @@ pub fn parse_many(sql: &str) -> Result<Vec<Parsed>> {
             reusable_exists: false,
             plan: RwLock::default(),
             change: RwLock::default(),
+            temps: Vec::new(),
         });
         if !end {
             while p.eat_op(";") {}
@@ -604,7 +607,7 @@ fn parse_within(sql: &str, outer: usize) -> Result<Parsed> {
     p.outer = outer;
     while p.eat_op(";") {}
     if p.peek() == &Tok::Eof {
-        return Ok(Parsed { stmt: Statement::Empty, params: 0, sequences: false, lock: None, reusable: false, reusable_exists: false, plan: RwLock::default(), change: RwLock::default() });
+        return Ok(Parsed { stmt: Statement::Empty, params: 0, sequences: false, lock: None, reusable: false, reusable_exists: false, plan: RwLock::default(), change: RwLock::default(), temps: Vec::new() });
     }
     let stmt = p.statement()?;
     let more = p.eat_op(";");
@@ -631,7 +634,12 @@ fn parse_within(sql: &str, outer: usize) -> Result<Parsed> {
         && !p.toks.windows(2).any(|t| matches!((&t[0].tok, &t[1].tok), (Tok::Word(w) | Tok::Quoted(w), Tok::Op("(")) if w == "age"));
     let reusable = reusable && stable_words;
     let reusable_exists = selects == 2 && values == 0 && stable_words && matches!(&stmt, Statement::Select(s) if is_plain_exists(s));
-    Ok(Parsed { stmt, params: p.params, sequences: p.sequences, lock: p.lock, reusable, reusable_exists, plan: RwLock::default(), change: RwLock::default() })
+    let temps = p.toks.windows(2).filter_map(|t| match (&t[0].tok, &t[1].tok) {
+        (Tok::Word(w) | Tok::Quoted(w), Tok::Op(".")) if super::temp::is_temp_schema(w) => Some((w.clone(), t[0].pos)),
+        _ => None,
+    });
+    let temps = temps.collect();
+    Ok(Parsed { stmt, params: p.params, sequences: p.sequences, lock: p.lock, reusable, reusable_exists, plan: RwLock::default(), change: RwLock::default(), temps })
 }
 
 fn is_plain_exists(s: &Select) -> bool {
@@ -1215,7 +1223,7 @@ impl<'a> Parser<'a> {
             "drop" if self.is_kw_at(1, "domain") => self.drop_domain(),
             "alter" if self.is_kw_at(1, "collation") => self.alter_collation(),
             "alter" if self.is_kw_at(1, "function") || self.is_kw_at(1, "procedure") || self.is_kw_at(1, "routine") => self.alter_routine(),
-            "create" if self.is_kw_at(1, "table") => self.create_table().map(Statement::CreateTable),
+            "create" if self.is_kw_at(1 + self.temp_words(1), "table") => self.create_table().map(Statement::CreateTable),
             "drop" if self.is_kw_at(1, "table") => self.drop_table(),
             "create" if self.is_kw_at(1, "materialized") && self.is_kw_at(2, "view") => self.create_matview(),
             "drop" if self.is_kw_at(1, "materialized") && self.is_kw_at(2, "view") => {
@@ -1267,6 +1275,7 @@ impl<'a> Parser<'a> {
             "create"
                 if self.is_kw_at(1, "view")
                     || self.is_kw_at(1, "or")
+                    || (self.temp_words(1) > 0 && ["view", "recursive"].iter().any(|w| self.is_kw_at(1 + self.temp_words(1), w)))
                     || (VIEW_KINDS.iter().any(|w| self.is_kw_at(1, w)) && self.is_kw_at(2, "view")) =>
             {
                 self.create_view()
@@ -1279,12 +1288,13 @@ impl<'a> Parser<'a> {
             "alter" if self.is_kw_at(1, "table") => self.alter_table(),
             "alter" if self.is_kw_at(1, "index") => self.alter_index(),
             "alter" if self.is_kw_at(1, "sequence") => self.alter_sequence(),
-            "create" if self.is_kw_at(1, "sequence") => {
-                self.i += 2;
+            "create" if self.is_kw_at(1 + self.temp_words(1), "sequence") => {
+                let temporary = self.temp_words(1) > 0;
+                self.i += 2 + self.temp_words(1);
                 let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
                 let name = self.object_name()?;
                 let options = self.sequence_options(DataType::BigInt, true)?;
-                Ok(Statement::CreateSequence { name, if_not_exists, options })
+                Ok(Statement::CreateSequence { name, if_not_exists, temporary, options })
             }
             "create" if self.is_kw_at(1, "collation") => self.create_collation(),
             "drop" if self.is_kw_at(1, "collation") => {
@@ -1939,18 +1949,40 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Ile słów od pozycji `i` mówi, że obiekt jest tymczasowy: `[GLOBAL | LOCAL] TEMP | TEMPORARY` (przedrostek nic nie zmienia).
+    fn temp_words(&self, i: usize) -> usize {
+        let scope = usize::from(self.is_kw_at(i, "local") || self.is_kw_at(i, "global"));
+        match self.is_kw_at(i + scope, "temp") || self.is_kw_at(i + scope, "temporary") {
+            true => scope + 1,
+            false => 0,
+        }
+    }
+
     fn create_table(&mut self) -> Result<CreateTable> {
-        self.i += 2;
+        let temporary = self.temp_words(1) > 0;
+        self.i += 2 + self.temp_words(1);
         let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
         let name = self.object_name()?;
         self.reject(&["as", "of", "partition"])?;
-        let mut t = CreateTable { name, if_not_exists, columns: Vec::new(), primary_key: None, unique: vec![], checks: vec![], foreign: vec![] };
+        let mut t = CreateTable { name, if_not_exists, temporary, on_commit: None, columns: Vec::new(), primary_key: None, unique: vec![], checks: vec![], foreign: vec![] };
         self.expect_op("(")?;
         if !self.is_op(")") {
             self.comma_list(|p| p.table_element(&mut t))?;
         }
         self.expect_op(")")?;
-        self.reject(&["inherits", "partition", "with", "without", "on", "tablespace", "using"])?;
+        self.reject(&["inherits", "partition", "with", "without", "using"])?;
+        if self.eat_kws(&["on", "commit"]) {
+            t.on_commit = Some(if self.eat_kw("drop") {
+                OnCommit::Drop
+            } else if self.eat_kws(&["delete", "rows"]) {
+                OnCommit::DeleteRows
+            } else if self.eat_kws(&["preserve", "rows"]) {
+                OnCommit::PreserveRows
+            } else {
+                return Err(self.unexpected());
+            });
+        }
+        self.reject(&["tablespace"])?;
         Ok(t)
     }
 
@@ -2223,6 +2255,8 @@ impl<'a> Parser<'a> {
         if or_replace && self.is_kw("materialized") {
             return Err(self.unexpected()); // w PostgreSQL nie ma CREATE OR REPLACE MATERIALIZED VIEW
         }
+        let temporary = self.temp_words(0) > 0;
+        self.i += self.temp_words(0);
         if let Tok::Word(w) = self.peek().clone()
             && w != "view"
         {
@@ -2260,7 +2294,7 @@ impl<'a> Parser<'a> {
             check = Some(option);
         }
         self.view_query_rules()?;
-        Ok(Statement::CreateView { name, or_replace, columns, query: Box::new(query), text, check })
+        Ok(Statement::CreateView { name, or_replace, temporary, columns, query: Box::new(query), text, check })
     }
 
     /// `CREATE [OR REPLACE] FUNCTION|PROCEDURE nazwa(argumenty) [RETURNS typ] ...`; części za typem stoją w dowolnej kolejności.
@@ -3111,6 +3145,8 @@ impl<'a> Parser<'a> {
             let mut element = CreateTable {
                 name: table.clone(),
                 if_not_exists: false,
+                temporary: false,
+                on_commit: None,
                 columns: vec![],
                 primary_key: None,
                 unique: vec![],

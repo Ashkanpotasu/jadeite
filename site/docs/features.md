@@ -36,6 +36,15 @@ The **planner** estimates costs from the live B+trees (no `ANALYZE` needed). It 
 ranges and indexes, orders joins, and reads `ORDER BY ... LIMIT` directly from an index without sorting. Plans are
 cached per SQL text.
 
+### Temporary tables
+
+```sql
+CREATE TEMP TABLE import (id INT PRIMARY KEY, name TEXT) ON COMMIT DELETE ROWS;
+```
+
+`CREATE TEMP TABLE`, `TEMP VIEW` and `TEMP SEQUENCE` (0.10.0) create objects that only your session sees. They hide permanent objects with
+the same name and disappear when the connection closes. `ON COMMIT PRESERVE ROWS` (default), `DELETE ROWS` and `DROP` work as in PostgreSQL.
+
 ### Types
 
 `smallint`, `integer`, `bigint`, `numeric(p,s)`, `real`, `double precision`, `boolean`, `text`, `varchar(n)`,

@@ -23,6 +23,7 @@ use super::types::{DataType, Value};
 use super::codec::{decode_row, encode_row, index_prefix};
 use super::gin::Ops;
 use super::hnsw;
+use super::temp;
 use super::view;
 use super::zone::{self, Dependence};
 use crate::btree::{self, BTree, Iter, Root, Source};
@@ -50,6 +51,9 @@ fn check_user_schema(name: &Name) -> Result<()> {
 
 /// Sprawdza, czy schemat docelowy istnieje i nie jest zastrzeżony.
 fn require_existing_schema(w: &mut WriteView, env: Env, name: &Name) -> Result<String> {
+    if name.text == temp::ALIAS || temp::is_temp_schema(&name.text) {
+        return Err(sql_err_at("0A000", "cannot move objects into or out of temporary schemas", name.pos));
+    }
     check_user_schema(name)?;
     if !env.shared.objects.schema_exists(&mut *w, env.private, &name.text)? {
         return Err(sql_err_at("3F000", format!("schema \"{}\" does not exist", name.text), name.pos));
@@ -57,11 +61,16 @@ fn require_existing_schema(w: &mut WriteView, env: Env, name: &Name) -> Result<S
     Ok(name.text.clone())
 }
 
-/// Wyznacza schemat docelowy dla nowego obiektu (`CREATE TABLE/VIEW/MATVIEW/SEQUENCE/COLLATION/FUNCTION`).
+/// Wyznacza schemat docelowy dla nowego obiektu, który nie może być tymczasowy (`CREATE MATVIEW/COLLATION/FUNCTION/TYPE/DOMAIN`);
+/// dla tabel, widoków i sekwencji: [`temp::relation_schema`].
 pub(super) fn target_schema(w: &mut WriteView, env: Env, name: &ObjectName) -> Result<String> {
     match &name.schema {
+        Some(s) if s.text == temp::ALIAS || temp::is_temp_schema(&s.text) => Err(temp::only_relations(s.pos)),
         Some(s) => require_existing_schema(w, env, s),
-        None => env.shared.objects.creation_schema(&mut *w, env.private, env.search_path()),
+        None => match env.shared.objects.creation_schema(&mut *w, env.private, env.search_path())? {
+            s if s == temp::ALIAS => Err(temp::only_relations(name.pos())),
+            s => Ok(s),
+        },
     }
 }
 
@@ -136,63 +145,75 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
             return Err(e.with_hint(CASCADE_HINT));
         }
         if cascade {
-            // Najpierw widoki (także zmaterializowane)
-            for v in views {
-                if catalog::load_view(&mut *w, s, &v.name)?.is_some() {
-                    let obj = ObjectName::qualified(Name { text: s.clone(), pos: name.pos }, Name { text: v.name, pos: name.pos });
-                    view::drop_views(w, env, &[obj], true, true, v.materialized)?;
-                }
-            }
-            // Potem tabele (z kaskadą na zewnętrzne FK/widoki)
-            let table_names: Vec<ObjectName> = tables
-                .into_iter()
-                .filter(|t| t.materialized.is_none())
-                .map(|t| ObjectName::qualified(Name { text: s.clone(), pos: name.pos }, Name { text: t.name, pos: name.pos }))
-                .collect();
-            if !table_names.is_empty() {
-                drop_tables(w, env, &table_names, true, true)?;
-            }
-            // Funkcje i procedury
-            for f in functions {
-                let exists = catalog::load_functions(&mut *w, s, f.name())?
-                    .into_iter()
-                    .find(|x| x.types().eq(f.types()));
-                if let Some(f) = exists {
-                    routine::drop_dependents(w, env, &f, true)?;
-                    catalog::drop_function(w, &f)?;
-                }
-            }
-            // Sekwencje
-            for seq in sequences {
-                let obj = ObjectName::qualified(Name { text: s.clone(), pos: name.pos }, Name { text: seq.name, pos: name.pos });
-                drop_sequence(w, env, &obj, true, true)?;
-            }
-            // Sortowania
-            let coll_names: Vec<ObjectName> = collations
-                .into_iter()
-                .map(|c| ObjectName::qualified(Name { text: s.clone(), pos: name.pos }, Name { text: c.name, pos: name.pos }))
-                .collect();
-            if !coll_names.is_empty() {
-                drop_collation(w, env, &coll_names, true, true)?;
-            }
-            // Domeny użytkownika (przed enumami, bo mogą od nich zależeć)
-            let dom_names: Vec<ObjectName> = domains
-                .into_iter()
-                .map(|d| ObjectName::qualified(Name { text: s.clone(), pos: name.pos }, Name { text: d.name, pos: name.pos }))
-                .collect();
-            if !dom_names.is_empty() {
-                drop_domain(w, env, &dom_names, true, true)?;
-            }
-            // Typy użytkownika (ENUM)
-            let type_names: Vec<ObjectName> = enums
-                .into_iter()
-                .map(|ty| ObjectName::qualified(Name { text: s.clone(), pos: name.pos }, Name { text: ty.name, pos: name.pos }))
-                .collect();
-            if !type_names.is_empty() {
-                drop_type(w, env, &type_names, true, true)?;
-            }
+            drop_schema_contents(w, env, s, name.pos)?;
         }
         catalog::drop_schema_entry(w, s)?;
+    }
+    Ok(())
+}
+
+/// Usuwa wszystko, co leży w schemacie (`CASCADE`); sam wpis schematu zostaje.
+pub(super) fn drop_schema_contents(w: &mut WriteView, env: Env, s: &str, pos: usize) -> Result<()> {
+    let views = catalog::load_views_in(&mut *w, s)?;
+    let tables = catalog::load_tables_in(&mut *w, s)?;
+    let sequences = catalog::load_sequences_in(&mut *w, s)?;
+    let functions = catalog::load_functions_in(&mut *w, s)?;
+    let collations = catalog::load_collations_in(&mut *w, s)?;
+    let (enums, domains) = catalog::load_types_in(&mut *w, s)?;
+    // Najpierw widoki (także zmaterializowane)
+    for v in views {
+        if catalog::load_view(&mut *w, s, &v.name)?.is_some() {
+            let obj = ObjectName::qualified(Name { text: s.to_string(), pos }, Name { text: v.name, pos });
+            view::drop_views(w, env, &[obj], true, true, v.materialized)?;
+        }
+    }
+    // Potem tabele (z kaskadą na zewnętrzne FK/widoki)
+    let table_names: Vec<ObjectName> = tables
+        .into_iter()
+        .filter(|t| t.materialized.is_none())
+        .map(|t| ObjectName::qualified(Name { text: s.to_string(), pos }, Name { text: t.name, pos }))
+        .collect();
+    if !table_names.is_empty() {
+        drop_tables(w, env, &table_names, true, true)?;
+    }
+    // Funkcje i procedury
+    for f in functions {
+        let exists = catalog::load_functions(&mut *w, s, f.name())?
+            .into_iter()
+            .find(|x| x.types().eq(f.types()));
+        if let Some(f) = exists {
+            routine::drop_dependents(w, env, &f, true)?;
+            catalog::drop_function(w, &f)?;
+        }
+    }
+    // Sekwencje
+    for seq in sequences {
+        let obj = ObjectName::qualified(Name { text: s.to_string(), pos }, Name { text: seq.name, pos });
+        drop_sequence(w, env, &obj, true, true)?;
+    }
+    // Sortowania
+    let coll_names: Vec<ObjectName> = collations
+        .into_iter()
+        .map(|c| ObjectName::qualified(Name { text: s.to_string(), pos }, Name { text: c.name, pos }))
+        .collect();
+    if !coll_names.is_empty() {
+        drop_collation(w, env, &coll_names, true, true)?;
+    }
+    // Domeny użytkownika (przed enumami, bo mogą od nich zależeć)
+    let dom_names: Vec<ObjectName> = domains
+        .into_iter()
+        .map(|d| ObjectName::qualified(Name { text: s.to_string(), pos }, Name { text: d.name, pos }))
+        .collect();
+    if !dom_names.is_empty() {
+        drop_domain(w, env, &dom_names, true, true)?;
+    }
+    // Typy użytkownika (ENUM)
+    let type_names: Vec<ObjectName> = enums
+        .into_iter()
+        .map(|ty| ObjectName::qualified(Name { text: s.to_string(), pos }, Name { text: ty.name, pos }))
+        .collect();
+    if !type_names.is_empty() {
+        drop_type(w, env, &type_names, true, true)?;
     }
     Ok(())
 }
@@ -328,9 +349,18 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
     catalog::drop_schema_entry(w, old_s)
 }
 
+/// `SET SCHEMA`: obiekt tymczasowy zostaje w swoim schemacie.
+fn not_temporary(schema: &str) -> Result<()> {
+    match temp::is_temp_schema(schema) {
+        true => Err(sql_err("0A000", "cannot move objects into or out of temporary schemas")),
+        false => Ok(()),
+    }
+}
+
 /// Przenosi tabelę lub widok zmaterializowany do innego schematu.
 fn move_table_schema(w: &mut WriteView, env: Env, t: &mut Table, new_schema: &Name) -> Result<()> {
     let target = require_existing_schema(w, env, new_schema)?;
+    not_temporary(&t.schema)?;
     if t.schema == target {
         return Ok(());
     }
@@ -415,6 +445,7 @@ pub fn set_view_schema(w: &mut WriteView, env: Env, name: &ObjectName, if_exists
         return move_table_schema(w, env, &mut t, new_schema);
     }
     let target = require_existing_schema(w, env, new_schema)?;
+    not_temporary(&v.schema)?;
     if v.schema == target {
         return Ok(());
     }
@@ -486,6 +517,7 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
             let Some(seq) = found else {
                 return no_sequence(name, if_exists);
             };
+            not_temporary(&seq.schema)?;
             if seq.schema == target {
                 return Ok(());
             }
@@ -817,10 +849,13 @@ fn new_primary_key(w: &mut WriteView, schema: &str, table: &str, columns: &mut [
 // ---------------------------------------------------------------- tabele
 
 pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> {
-    let schema = target_schema(w, env, &c.name)?;
+    let schema = temp::relation_schema(w, env, &c.name, c.temporary)?;
     let table = &c.name.name.text;
     if !free_name(w, &schema, &c.name.name, c.if_not_exists)? {
         return Ok(());
+    }
+    if c.on_commit.is_some() && !temp::is_temp_schema(&schema) {
+        return Err(sql_err("42P16", "ON COMMIT can only be used on temporary tables"));
     }
     if c.columns.len() > MAX_COLUMNS {
         return Err(sql_err("54011", format!("tables can have at most {MAX_COLUMNS} columns")));
@@ -837,6 +872,10 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
         None => Default::default(),
     };
     let mut t = catalog::create(w, &env.shared.objects, &schema, table, columns, key)?;
+    t.on_commit = c.on_commit.unwrap_or_default();
+    if t.on_commit != OnCommit::PreserveRows {
+        temp::has_on_commit(env.settings);
+    }
     add_constraints(w, env, &mut t, c)
 }
 
@@ -934,6 +973,14 @@ fn add_foreign_key(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Nam
         }
         return Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", r.table.name.text), r.table.pos()));
     };
+    // jak w PostgreSQL: tabela tymczasowa znika z sesją, więc zwykła nie może na nią liczyć (i odwrotnie)
+    let allowed = match (temp::is_temp_schema(&t.schema), temp::is_temp_schema(&parent.schema)) {
+        (false, true) => Err("constraints on permanent tables may reference only permanent tables"),
+        (true, false) => Err("constraints on temporary tables may reference only temporary tables"),
+        (true, true) if parent.schema != t.schema => Err("constraints on temporary tables must involve temporary tables of this session"),
+        _ => Ok(()),
+    };
+    allowed.map_err(|m| sql_err_at("42P16", m, r.table.pos()))?;
     let target = match r.target.is_empty() {
         true if parent.primary_key.is_empty() => {
             return Err(sql_err_at("42704", format!("there is no primary key for referenced table \"{}\"", parent.name), r.table.pos()));
@@ -1717,7 +1764,7 @@ fn build_index(w: &mut WriteView, env: Env, t: &mut Table, mut ix: Index) -> Res
 
 /// Znajduje właściciela indeksu `(schema, table)` według `ObjectName` i `search_path`.
 fn resolve_index_owner(w: &mut WriteView, env: Env, name: &ObjectName) -> Result<Option<(String, String)>> {
-    match name.schema_str() {
+    match temp::real(name.schema_str(), env.search_path()) {
         Some("pg_catalog") | Some("information_schema") => Ok(None),
         Some(s) => {
             if !env.shared.objects.schema_exists(&mut *w, env.private, s)? {
@@ -1727,7 +1774,7 @@ fn resolve_index_owner(w: &mut WriteView, env: Env, name: &ObjectName) -> Result
         }
         None => {
             for s in env.search_path() {
-                if s == "$user" || s == "pg_catalog" || s == "information_schema" {
+                if temp::skipped(s) {
                     continue;
                 }
                 if let Some(t) = catalog::index_owner(&mut *w, s, &name.name.text)? {
@@ -2118,6 +2165,9 @@ pub fn drop_sequence(w: &mut WriteView, env: Env, n: &ObjectName, if_exists: boo
     ];
     let uses = |c: &Column| c.default.as_ref().is_some_and(|(_, text)| quoted.iter().any(|q| text.to_lowercase().contains(&q.to_lowercase())));
     for mut t in catalog::load_all(w)? {
+        if temp::is_temp_schema(&seq.schema) && t.schema != seq.schema {
+            continue; // sekwencji tymczasowej używa tylko jej sesja; `nextval('s')` gdzie indziej to inna sekwencja o tej nazwie
+        }
         let mut changed = false;
         let table = t.name.clone();
         for c in t.columns.iter_mut() {

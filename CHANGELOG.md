@@ -12,6 +12,12 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Added
 
+- **Temporary tables, views and sequences (format 26 and protocol 24 unchanged):**
+  - `CREATE [LOCAL | GLOBAL] TEMP | TEMPORARY TABLE ... [ON COMMIT PRESERVE ROWS | DELETE ROWS | DROP]`, `CREATE [OR REPLACE] TEMP VIEW` and `CREATE TEMP SEQUENCE`. They belong to one session
+    (one JDBC connection, or one `Db::session()` in Rust), hide permanent objects with the same name, and disappear when the session ends. Indexes, constraints, `SERIAL`, triggers, savepoints and rollback work as for permanent tables.
+  - The schema alias `pg_temp` works in names and in `search_path`. A view that reads a temporary table becomes temporary itself, with a notice.
+  - Rules and error codes follow PostgreSQL: no foreign keys between temporary and permanent tables (`42P16`), no materialized views over temporary tables, no `SET SCHEMA` into or out of a temporary schema, and no access to temporary tables of other sessions (`0A000`).
+  - `information_schema.tables` reports `LOCAL TEMPORARY`; `DatabaseMetaData.getTables` and `getTableTypes` report `TEMPORARY TABLE` and `TEMPORARY VIEW`, like pgjdbc.
 - **User-defined domains (`CREATE DOMAIN`, format 26, protocol 24 unchanged):**
   - `CREATE DOMAIN [schema.]name [AS] base_type [COLLATE ...] [DEFAULT ...] [CONSTRAINT name] [NOT NULL | NULL | CHECK (VALUE ...)]`, `ALTER DOMAIN ... SET/DROP DEFAULT | SET/DROP NOT NULL | ADD [CONSTRAINT name] CHECK (...) [NOT VALID] | VALIDATE CONSTRAINT | DROP CONSTRAINT [IF EXISTS] [CASCADE | RESTRICT] | RENAME CONSTRAINT | RENAME TO | SET SCHEMA`, `DROP DOMAIN [IF EXISTS] ... [CASCADE | RESTRICT]`, and `ALTER TYPE`/`DROP TYPE` on domains (including `DROP SCHEMA` and `ALTER SCHEMA ... RENAME TO`).
   - Supports nested domains (inheriting `DEFAULT`, `COLLATE`, `NOT NULL`, and `CHECK`), domains over `ENUM` (`enum_first`/`enum_last`/`enum_range` require an explicit cast to the base enum, matching PostgreSQL 19) and arrays (including GIN `array_ops`), arrays of domains (`posint[]`, rejecting arrays of domains over arrays with `0A000`), typmods, PK/UNIQUE/B-tree/HNSW indexes, views, SQL/PL/pgSQL functions (including overload resolution and block-entry `DEFAULT`/`NOT NULL` enforcement), UDFs inside domain `CHECK` constraints, triggers, and FK `SET NULL`/`SET DEFAULT` actions.

@@ -337,7 +337,7 @@ impl<'a> Env<'a> {
             let msg = format!("relation \"{}\" cannot be the target of a modifying statement", name.name.text);
             return Err(sql_err_at("42809", msg, name.pos()));
         }
-        if name.is_system() && super::system::view(p, &name.name.text)?.is_some() {
+        if name.is_system() && super::system::view(p, &name.name.text, self.search_path())?.is_some() {
             return Err(sql_err_at("42501", format!("permission denied for view {}", name.name.text), name.pos()));
         }
         if let Some(t) = self.shared.objects.resolve_table(p, self.private, self.search_path(), name)? {
@@ -351,7 +351,7 @@ impl<'a> Env<'a> {
         }
         if name.schema.is_none()
             && self.search_path().iter().any(|s| s == "information_schema")
-            && super::system::view(p, &name.name.text)?.is_some()
+            && super::system::view(p, &name.name.text, self.search_path())?.is_some()
         {
             return Err(sql_err_at("42501", format!("permission denied for view {}", name.name.text), name.pos()));
         }
@@ -899,8 +899,8 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::AlterTable { name, if_exists, actions } => {
             ddl::alter_table(w, env, name, *if_exists, actions)?;
         }
-        Statement::CreateView { name, or_replace, columns, query, text, check } => {
-            view::create_view(w, env, name, *or_replace, columns, query, text, *check)?;
+        Statement::CreateView { name, or_replace, temporary, columns, query: _, text, check } => {
+            view::create_view(w, env, name, *or_replace, *temporary, columns, text, *check)?;
         }
         Statement::CreateMatView { name, if_not_exists, columns, query: _, text, data } => {
             matview::create(w, env, name, *if_not_exists, columns, text, *data)?;
@@ -915,8 +915,8 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
                 _ => return Err(sql_err("0A000", "this form of ALTER VIEW is not supported yet")),
             }
         }
-        Statement::CreateSequence { name, if_not_exists, options } => {
-            let schema = ddl::target_schema(w, env, name)?;
+        Statement::CreateSequence { name, if_not_exists, temporary, options } => {
+            let schema = super::temp::relation_schema(w, env, name, *temporary)?;
             if ddl::free_name(w, &schema, &name.name, *if_not_exists)? {
                 catalog::create_sequence(w, &env.shared.objects, &schema, &name.name.text, *options, false)?;
             }

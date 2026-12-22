@@ -32,6 +32,13 @@ type RowsOf<'a> = Rows<'a>;
 /// zmieniany przy każdym zapytaniu, spowalniałby wszystkie wątki naraz: jego linia pamięci krążyłaby między rdzeniami.
 pub struct Link(Arc<Db>);
 
+impl Drop for Link {
+    /// Koniec połączenia: jego tabele tymczasowe znikają od razu, o ile nikt inny akurat nie pisze.
+    fn drop(&mut self) {
+        self.0.tidy();
+    }
+}
+
 impl std::ops::Deref for Link {
     type Target = Db;
 
@@ -136,7 +143,6 @@ pub enum Isolation {
 }
 
 pub struct Conn {
-    db: Arc<Link>,
     autocommit: bool,
     read_only: bool,
     isolation: Isolation,
@@ -157,6 +163,8 @@ pub struct Conn {
     /// Opis ostatniej instrukcji: pochodzi wyłącznie z drzewa składni, więc ten sam tekst daje ten sam wynik.
     /// Sterownik wykonuje tę samą instrukcję tysiące razy (PreparedStatement) – bez szukania w pamięci instrukcji.
     described: Option<(Box<str>, StatementInfo, Option<jadeite::Prepared>)>,
+    /// Ostatnie pole: pola znikają po kolei, a tabele tymczasowe da się usunąć dopiero po sesji ([`Link`]).
+    db: Arc<Link>,
 }
 
 /// Savepoint połączenia. Utworzony przed pierwszym zapisem transakcji (READ COMMITTED bierze pisarza leniwie)
@@ -494,7 +502,7 @@ impl Conn {
         } else if let Some(r) = &self.reader {
             r.with_dependent(|_, r| r.indexes())
         } else {
-            self.db.indexes()
+            self.db.attach(&self.session).read().indexes()
         };
         if result.is_err() {
             self.on_error();

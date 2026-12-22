@@ -238,7 +238,40 @@ impl Db {
     pub(crate) fn open_storage(db: Box<dyn Storage>, wal: Box<dyn Storage>, options: Options) -> Result<Db> {
         let pager = Pager::open(db, wal, &options)?;
         let locks = Arc::new(rowlock::Locks::new(pager.holder(), pager.busy_timeout()));
-        Ok(Db { pager, sql: sql::Shared::default(), locks })
+        let db = Db { pager, sql: sql::Shared::default(), locks };
+        db.bury_orphans();
+        Ok(db)
+    }
+
+    /// Schematy tymczasowe pozostałe po awarii albo w kopii zapasowej. Gdy sprzątanie się nie uda (uszkodzony plik), bazę i tak da się otworzyć.
+    fn bury_orphans(&self) {
+        if let Ok(names) = sql::orphans(&mut self.pager.snapshot().view())
+            && !names.is_empty()
+        {
+            let _ = self.bury(&names);
+        }
+    }
+
+    fn bury(&self, names: &[String]) -> Result<()> {
+        let _shield = interrupt::shield();
+        let mut view = self.take_writer(rowlock::new_owner(), Some(Duration::ZERO))?;
+        self.sql.bury(&mut view, names)?;
+        // nikt nie czeka na te dane, więc bez fsync: po awarii posprząta je następne otwarcie
+        view.commit_as(false)
+    }
+
+    /// Usuwa tabele tymczasowe zakończonych sesji, jeśli jakieś czekają i nikt teraz nie pisze.
+    #[doc(hidden)]
+    pub fn tidy(&self) {
+        if !self.sql.graves.any() {
+            return;
+        }
+        let names = self.sql.graves.take();
+        match self.bury(&names) {
+            Err(Error::Busy) => self.sql.graves.put_back(names),
+            // po innym błędzie nie próbujemy w kółko: resztę usunie następne otwarcie
+            result => debug_assert!(!matches!(result, Err(Error::Sql(_))), "{result:?}"),
+        }
     }
 
     /// Numer ostatniej zatwierdzonej transakcji widocznej dla nowych odczytów. Rośnie o 1 z każdą transakcją,
@@ -271,6 +304,7 @@ impl Db {
     /// Pisarz dla transakcji `owner`. Bez własnych blokad wierszy najpierw osłona ([`rowlock::GRACE`]).
     /// `timeout`: `None` = `busy_timeout`.
     fn writer(&self, owner: u64, timeout: Option<Duration>) -> Result<WriteView<'_>> {
+        self.tidy();
         self.locks.grace(owner)?;
         self.take_writer(owner, timeout)
     }
@@ -417,9 +451,9 @@ impl Db {
         })
     }
 
-    /// Indeksy wszystkich tabel (z kluczami głównymi) w bieżącym stanie bazy.
+    /// Indeksy wszystkich tabel (z kluczami głównymi) w bieżącym stanie bazy, bez tabel tymczasowych.
     pub fn indexes(&self) -> Result<Vec<IndexInfo>> {
-        sql::indexes(&mut self.pager.snapshot().view())
+        sql::indexes(&mut self.pager.snapshot().view(), &Settings::default())
     }
 
     /// Opisuje instrukcję SQL bez jej wykonania: liczba parametrów, czy zwraca wiersze i czy
@@ -503,6 +537,7 @@ impl Db {
 
 impl Drop for Db {
     fn drop(&mut self) {
+        self.tidy();
         let _ = self.pager.checkpoint();
     }
 }
@@ -551,7 +586,8 @@ impl ReadTransaction<'_> {
 
     /// Indeksy widoczne w tym snapshocie – patrz [`Db::indexes`].
     pub fn indexes(&self) -> Result<Vec<IndexInfo>> {
-        sql::indexes(&mut self.snap.view())
+        let settings = self.session.as_ref().map(SessionHandle::current).unwrap_or_default();
+        sql::indexes(&mut self.snap.view(), &settings)
     }
 
     /// Typy parametrów `$n` i kolumny wyniku instrukcji bez jej wykonania (sterownik JDBC). Typ parametru daje wartość z `params`, a dla NULL-a – miejsce
@@ -873,7 +909,7 @@ impl<'db> Transaction<'db> {
     /// Indeksy z uwzględnieniem zmian schematu tej transakcji – patrz [`Db::indexes`].
     /// Błąd odczytu przerywa transakcję, jak w [`execute`](Transaction::execute).
     pub fn indexes(&mut self) -> Result<Vec<IndexInfo>> {
-        self.sql(|view, _, _| sql::indexes(view))
+        self.sql(|view, scope, _| sql::indexes(view, &scope.current()))
     }
 
     /// Jak [`ReadTransaction::describe`], ze zmianami schematu tej transakcji. Błąd ją przerywa, jak każdy błąd SQL.
@@ -932,11 +968,12 @@ impl<'db> Transaction<'db> {
     /// Najpierw sprawdza ograniczenia `DEFERRABLE` odłożone do końca transakcji; naruszenie wycofuje ją z tym samym błędem,
     /// który dałaby instrukcja (`23503` albo `23505`).
     pub fn commit(mut self) -> Result<()> {
-        if !self.deferred.is_empty() && !self.failed {
+        let temporary = self.scope.current().temp().is_some_and(|t| t.is_active());
+        if (!self.deferred.is_empty() || temporary) && !self.failed && self.view.is_some() {
             let db = self.db;
             self.savepoints.clear(); // nie ma już do czego wracać
             let started = self.started;
-            self.sql(|view, scope, deferred| db.sql.check_deferred(view, &scope.current(), deferred, started))?;
+            self.sql(|view, scope, deferred| db.sql.before_commit(view, &scope.current(), deferred, started))?;
         }
         match self.view.take() {
             Some(_) if self.failed => Err(Error::TransactionAborted), // Drop widoku = rollback

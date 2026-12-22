@@ -5143,7 +5143,7 @@ fn view_definitions_like_postgres() {
     assert_eq!(code("CREATE VIEW c AS SELECT nextval('s')"), "0A000");
     assert_eq!(code("CREATE VIEW c AS SELECT * FROM t FOR UPDATE"), "0A000");
     assert_eq!(code("CREATE VIEW c AS SELECT DISTINCT a FROM t WITH CHECK OPTION"), "0A000");
-    assert_eq!(code("CREATE TEMP VIEW c AS SELECT 1"), "0A000");
+    assert_eq!(code("CREATE TEMP VIEW c AS SELECT 1"), "0A000"); // bez sesji; w sesji działa (`temp_tables.rs`)
     assert_eq!(code("CREATE OR REPLACE FUNCTION f() RETURNS int AS 'x'"), "42P13");
     assert_eq!(code("CREATE VIEW c AS SELECT 'english'::regconfig"), "0A000");
     // literał bez typu to tekst; nazwy kolumn z cudzysłowem; WITH, UNION, GROUP BY, okna, podzapytania

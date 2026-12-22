@@ -47,6 +47,7 @@ mod run;
 mod sets;
 mod settings;
 mod system;
+mod temp;
 mod trigger;
 mod tsearch;
 mod tsconfig;
@@ -84,6 +85,7 @@ pub fn parse_jsonpath(text: &str) -> Result<String> {
 }
 pub(crate) use foreign::Deferred;
 pub(crate) use settings::Settings;
+pub(crate) use temp::orphans;
 pub use tsearch::{TsQuery, TsVector};
 pub use vector::{HalfVec, SparseVec, Vector};
 pub use array::{Array, Dimension};
@@ -117,6 +119,8 @@ pub(crate) struct Shared {
     /// Często używane instrukcje osobno dla każdej części wątków ([`reader_shard`]), razem z planami: wspólne liczniki
     /// odwołań i blokady, zmieniane przy każdym zapytaniu, dławiły odczyty z wielu wątków.
     hot: [Padded<Statements<Arc<parser::Parsed>>>; READER_SHARDS],
+    /// Schematy tymczasowe zakończonych sesji, do usunięcia przez najbliższego wolnego pisarza.
+    pub(crate) graves: Arc<temp::Graves>,
 }
 
 /// Wpisuje instrukcję do pamięci; pełna pamięć jest najpierw czyszczona.
@@ -198,10 +202,10 @@ pub enum IndexPart {
     Expression(String),
 }
 
-/// Indeksy wszystkich tabel: najpierw klucz główny, potem indeksy w kolejności z opisu tabeli.
-pub(crate) fn indexes(p: &mut dyn PageRead) -> Result<Vec<IndexInfo>> {
+/// Indeksy wszystkich tabel: najpierw klucz główny, potem indeksy w kolejności z opisu tabeli. Bez tabel tymczasowych innych sesji.
+pub(crate) fn indexes(p: &mut dyn PageRead, settings: &Settings) -> Result<Vec<IndexInfo>> {
     let mut out = Vec::new();
-    for t in catalog::load_all(p)? {
+    for t in catalog::load_all(p)?.into_iter().filter(|t| temp::visible(&t.schema, settings.search_path())) {
         let column = |i: &usize| match t.columns.get(*i) {
             Some(c) => Ok(IndexPart::Column(c.name.clone())),
             None => Err(Error::Corruption(format!("index of table \"{}\" points to a missing column", t.name))),
@@ -457,6 +461,7 @@ impl Shared {
             let msg = format!("cannot execute SELECT {} in a read-only transaction", l.clause);
             return Err(sql_err("25006", msg));
         }
+        temp::check_foreign(&mut source, &p.0, settings).map_err(|e| e.with_char_position(sql))?;
         let rows = match &p.0.stmt {
             ast::Statement::Select(s) if s.with.iter().any(|c| c.dml.is_some()) => {
                 Err(sql_err("25006", "cannot change data in a read-only transaction"))
@@ -542,24 +547,41 @@ impl Shared {
             read_only_fn: false,
             in_use: Some(&in_use),
         };
+        temp::check_foreign(w, &p.0, settings).map_err(|e| e.with_char_position(sql))?;
         let out = exec::execute(w, env, &p.0).map_err(|e| e.with_char_position(sql))?;
         if deferred.is_none() && !crate::cache::lock(&own).is_empty() {
             let env = exec::Env { private: w.schema_changed(), params: &[], tx_control: false, in_use: None, ..env };
             foreign::check_deferred(w, env, &own, true)?;
         }
+        if deferred.is_none() {
+            temp::finish(w, exec::Env { private: w.schema_changed(), params: &[], tx_control: false, in_use: None, ..env })?;
+        }
         Ok((out.count, out.rows.map(|r| r.in_zone(&settings.zone))))
     }
 
-    /// Sprawdzenia odłożone do końca transakcji (`DEFERRABLE`), tuż przed jej zatwierdzeniem.
-    pub fn check_deferred(&self, w: &mut WriteView, settings: &Settings, deferred: &Mutex<Deferred>, started: i64) -> Result<()> {
-        let clock = OnceCell::from(started);
+    /// Tuż przed zatwierdzeniem transakcji: sprawdzenia odłożone do jej końca (`DEFERRABLE`), a potem `ON COMMIT` tabel tymczasowych.
+    pub fn before_commit(&self, w: &mut WriteView, settings: &Settings, deferred: &Mutex<Deferred>, started: i64) -> Result<()> {
+        self.alone(w, settings, OnceCell::from(started), |w, env| {
+            if !crate::cache::lock(deferred).is_empty() {
+                foreign::check_deferred(w, env, deferred, true)?;
+            }
+            temp::finish(w, exec::Env { private: w.schema_changed(), ..env })
+        })
+    }
+
+    /// Usuwa schematy tymczasowe zakończonych sesji.
+    pub fn bury(&self, w: &mut WriteView, names: &[String]) -> Result<()> {
+        self.alone(w, &Settings::default(), OnceCell::new(), |w, env| temp::bury(w, env, names))
+    }
+
+    /// Wykonuje `op` w transakcji piszącej, ale poza instrukcją SQL.
+    fn alone<T>(&self, w: &mut WriteView, settings: &Settings, clock: OnceCell<i64>, op: impl FnOnce(&mut WriteView, exec::Env) -> Result<T>) -> Result<T> {
         routine::enter();
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
         let changed = w.schema_changed();
         let _enums = enum_type::enter(self.objects.enum_map(&mut *w, changed)?);
         let _domains = domain::enter(self.objects.domain_map(&mut *w, changed)?);
-        let env = exec::Env { shared: self, params: &[], now: &clock, private: changed, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
-        foreign::check_deferred(w, env, deferred, true)
+        op(w, exec::Env { shared: self, params: &[], now: &clock, private: changed, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None })
     }
 }
 

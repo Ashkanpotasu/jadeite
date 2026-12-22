@@ -180,25 +180,24 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
 
     // ---- tabele, kolumny, klucze ----
 
+    /** Rodzaje tabel jak w pgjdbc, w kolejności alfabetycznej. */
+    private static final String[] TABLE_TYPES = {"MATERIALIZED VIEW", "TABLE", "TEMPORARY TABLE", "TEMPORARY VIEW", "VIEW"};
+
     @Override
     public ResultSet getTables(String catalog, String schemaPattern, String tableNamePattern, String[] types) throws SQLException {
-        boolean tables = types == null;
-        boolean views = types == null;
-        boolean materialized = types == null;
-        if (types != null) {
-            for (String t : types) {
-                tables |= "TABLE".equalsIgnoreCase(t);
-                views |= "VIEW".equalsIgnoreCase(t);
-                materialized |= "MATERIALIZED VIEW".equalsIgnoreCase(t);
+        StringJoiner kinds = new StringJoiner(", ", "(", ")").add("''");
+        for (String kind : types == null ? TABLE_TYPES : types) {
+            for (String known : TABLE_TYPES) {
+                if (known.equalsIgnoreCase(kind)) {
+                    kinds.add(known.equals("TABLE") ? "'BASE TABLE'" : "'" + known + "'");
+                }
             }
         }
         Query q = new Query("SELECT NULL::text AS \"TABLE_CAT\", table_schema AS \"TABLE_SCHEM\", table_name AS \"TABLE_NAME\","
                 + " CASE table_type WHEN 'BASE TABLE' THEN 'TABLE' ELSE table_type END AS \"TABLE_TYPE\", NULL::text AS \"REMARKS\","
                 + " NULL::text AS \"TYPE_CAT\", NULL::text AS \"TYPE_SCHEM\", NULL::text AS \"TYPE_NAME\","
                 + " NULL::text AS \"SELF_REFERENCING_COL_NAME\", NULL::text AS \"REF_GENERATION\""
-                + " FROM information_schema.tables WHERE table_type IN ("
-                + (tables ? "'BASE TABLE'" : "''") + ", " + (views ? "'VIEW'" : "''") + ", "
-                + (materialized ? "'MATERIALIZED VIEW'" : "''") + ")");
+                + " FROM information_schema.tables WHERE table_type IN " + kinds);
         if (!catalogMatches(catalog)) {
             q.and("false");
         }
@@ -317,7 +316,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public ResultSet getTableTypes() throws SQLException {
-        return execute("SELECT * FROM (VALUES ('MATERIALIZED VIEW'), ('TABLE'), ('VIEW')) AS t (\"TABLE_TYPE\")");
+        return execute("SELECT * FROM (VALUES ('" + String.join("'), ('", TABLE_TYPES) + "')) AS t (\"TABLE_TYPE\")");
     }
 
     @Override

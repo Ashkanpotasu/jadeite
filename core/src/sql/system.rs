@@ -9,6 +9,7 @@ use super::domain::DomainDef;
 use super::enum_type::EnumDef;
 use super::expr::{Binder, Session};
 use super::interval::IntervalFields;
+use super::temp;
 use super::types::{DataType, Value};
 use crate::error::Result;
 use crate::pager::PageRead;
@@ -95,7 +96,7 @@ pub fn catalog_scope<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// Opis i wiersze tabeli systemowej; `None` = nie ma takiej.
-pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<Value>>)>> {
+pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<Option<(Table, Vec<Vec<Value>>)>> {
     // `#` przed nazwą kolumny = liczba całkowita, reszta to tekst
     let columns = match name {
         "schemata" => "catalog_name schema_name schema_owner",
@@ -184,6 +185,10 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
     let (enums, domains) = catalog::load_all_types(p)?;
     let mut tables = catalog::load_all(p)?;
     let mut views = catalog::load_all_views(p)?;
+    // obiekty tymczasowe widzi tylko ich sesja
+    let visible = |schema: &str| temp::visible(schema, search_path);
+    tables.retain(|t| visible(&t.schema));
+    views.retain(|v| visible(&v.schema));
     // jak w PostgreSQL widoki zmaterializowane nie są tabelami ani widokami `information_schema` (także jako zależności)
     let materialized: Vec<(String, String)> = views.iter().filter(|v| v.materialized).map(|v| (v.schema.clone(), v.name.clone())).collect();
     views.retain(|v| !v.materialized);
@@ -201,7 +206,7 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         "tables" | "columns" | "views" if !views.is_empty() && !BINDING.get() => {
             BINDING.set(true);
             let objects = catalog::Objects::default();
-            let session = Session::new(&mut *p, &objects, true, false);
+            let session = Session::new(&mut *p, &objects, true, false).with_search_path(search_path);
             let now = OnceCell::new();
             let b = Binder::plain(&[], &now, Some(&session));
             let out = views.iter().map(|v| super::view::updatability(&b, v)).collect::<Result<_>>();
@@ -210,13 +215,20 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         }
         _ => Vec::new(),
     };
+    // jak w PostgreSQL standard nie odróżnia widoku tymczasowego od tabeli; sterownik JDBC (`CATALOG_SCOPE`) tak
+    let kind = |schema: &str, what: &'static str| match temp::is_temp_schema(schema) {
+        false => what,
+        true if !catalog_scope => "LOCAL TEMPORARY",
+        true if what == "VIEW" => "TEMPORARY VIEW",
+        true => "TEMPORARY TABLE",
+    };
     let columns_of = |i: usize| updatable.get(i).and_then(Option::as_ref);
     let find = |schema: &str, name: &str| tables.iter().find(|t| t.schema == schema && t.name == name);
     let mut rows: Vec<Vec<Value>> = Vec::new();
     match name {
         "schemata" => {
             rows.push(vec![text(CATALOG), text("information_schema"), text(CATALOG)]);
-            for s in catalog::load_schemas(p)? {
+            for s in catalog::load_schemas(p)?.into_iter().filter(|s| visible(s)) {
                 rows.push(vec![text(CATALOG), text(s), text(CATALOG)]);
             }
         }
@@ -249,7 +261,7 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
                     .flat_map(|t| &t.columns)
                     .any(|c| c.identity.is_some() && c.sequence.as_deref() == Some(n))
             };
-            for s in catalog::load_sequences(p)?.iter().filter(|s| !hidden(&s.schema, &s.name)) {
+            for s in catalog::load_sequences(p)?.iter().filter(|s| visible(&s.schema) && !hidden(&s.schema, &s.name)) {
                 let o = &s.options;
                 let mut row = full(&s.schema, &s.name).to_vec();
                 row.extend([text("bigint"), int(Some(64)), int(Some(2)), int(Some(0))]);
@@ -474,7 +486,7 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         _ => {
             if name == "tables" {
                 for (n, v) in views.iter().enumerate() {
-                    rows.push([&full(&v.schema, &v.name)[..], &[text("VIEW"), yes(columns_of(n).is_some()), yes(false)]].concat());
+                    rows.push([&full(&v.schema, &v.name)[..], &[text(kind(&v.schema, "VIEW")), yes(columns_of(n).is_some()), yes(false)]].concat());
                 }
             }
             for t in &matviews {
@@ -482,7 +494,7 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
             }
             for t in &tables {
                 if name == "tables" {
-                    rows.push([&full(&t.schema, &t.name)[..], &[text("BASE TABLE"), yes(true), yes(false)]].concat());
+                    rows.push([&full(&t.schema, &t.name)[..], &[text(kind(&t.schema, "BASE TABLE")), yes(true), yes(false)]].concat());
                     continue;
                 }
                 for c in constraints(t) {

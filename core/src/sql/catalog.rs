@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::routine::{self, Function, Header, Param};
-use super::ast::{ArgMode, Language, ObjectName, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
+use super::ast::{ArgMode, Language, ObjectName, OnCommit, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
 use super::domain::{self, DomainCheck, DomainDef, DomainMap, MAX_DOMAIN_DEPTH};
 use super::enum_type::{EnumDef, EnumLabel, EnumMap};
@@ -545,7 +545,7 @@ impl Lookup for CatalogCollations<'_> {
             Some(s) => load_type(&mut **p, s, &name.name.text),
             None => {
                 for s in &self.search {
-                    if s == "$user" || s == "pg_catalog" || s == "information_schema" {
+                    if super::temp::skipped(s) {
                         continue;
                     }
                     if let Some(d) = load_type(&mut **p, s, &name.name.text)? {
@@ -671,6 +671,8 @@ pub struct Table {
     pub triggers: Vec<Trigger>,
     /// Widok zmaterializowany: `Some(wypełniony)` (dane z ostatniego `REFRESH`); `None` = zwykła tabela.
     pub materialized: Option<bool>,
+    /// Tabela tymczasowa: co z nią zrobić przy zatwierdzeniu transakcji (zwykła ma zawsze `PreserveRows`).
+    pub on_commit: OnCommit,
 }
 
 impl Table {
@@ -781,7 +783,7 @@ impl Table {
     ) -> Table {
         checks.sort_by(|a, b| a.name.cmp(&b.name));
         let (stored, foreign, triggers) = (vec![], vec![], vec![]);
-        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None };
+        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows };
         t.layout();
         t
     }
@@ -945,7 +947,7 @@ pub(crate) fn quote_ident(s: &str) -> String {
 }
 
 pub(crate) fn display_object(schema: &str, name: &str) -> String {
-    if schema == DEFAULT_SCHEMA {
+    if schema == DEFAULT_SCHEMA || super::temp::is_temp_schema(schema) {
         quote_ident(name)
     } else {
         format!("{}.{}", quote_ident(schema), quote_ident(name))
@@ -1091,10 +1093,12 @@ fn encode_table(t: &Table) -> Vec<u8> {
         f.target.iter().for_each(|c| put_str(&mut out, c));
         out.extend([f.on_delete, f.on_update].map(|a| ACTIONS.iter().position(|x| *x == a).unwrap_or(0) as u8));
     }
-    out.push(match t.materialized {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
+    out.push(match (t.materialized, t.on_commit) {
+        (Some(false), _) => 1,
+        (Some(true), _) => 2,
+        (None, OnCommit::PreserveRows) => 0,
+        (None, OnCommit::DeleteRows) => 3,
+        (None, OnCommit::Drop) => 4,
     });
     let explicit_colls: Vec<(usize, usize, &str)> = t
         .indexes
@@ -1530,14 +1534,14 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             foreign.push(ForeignKey { name, columns, schema: DEFAULT_SCHEMA.to_string(), table, target, on_delete, on_update, defer: Deferral::Never });
         }
     }
-    let materialized = match version {
-        ..5 => None,
-        _ => match r.u8()? {
-            0 => None,
-            1 => Some(false),
-            2 => Some(true),
-            _ => return Err(corrupt()),
-        },
+    let kind = if version < 5 { 0 } else { r.u8()? };
+    let (materialized, on_commit) = match kind {
+        0 => (None, OnCommit::PreserveRows),
+        1 => (Some(false), OnCommit::PreserveRows),
+        2 => (Some(true), OnCommit::PreserveRows),
+        3 if super::temp::is_temp_schema(schema) => (None, OnCommit::DeleteRows),
+        4 if super::temp::is_temp_schema(schema) => (None, OnCommit::Drop),
+        _ => return Err(corrupt()),
     };
     if version >= 6 {
         for _ in 0..r.len()? {
@@ -1633,6 +1637,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
     t.foreign = foreign;
     t.triggers = triggers;
     t.materialized = materialized;
+    t.on_commit = on_commit;
     Ok(t)
 }
 
@@ -2318,7 +2323,7 @@ pub fn resolve_collation_in<P: PageRead>(mut pager: P, search: &[String], schema
                 return Ok(Some(b));
             }
             for s in search {
-                if s == "$user" || s == "pg_catalog" {
+                if super::temp::skipped(s) {
                     continue;
                 }
                 if let Some(d) = load_collation(&mut pager, s, name)? {
@@ -2965,15 +2970,21 @@ impl Objects {
 
     pub fn current_schema(&self, p: &mut dyn PageRead, private: bool, search_path: &[String]) -> Result<Option<String>> {
         let schemas = self.schemas(p, private)?;
-        Ok(search_path.iter().find(|s| s.as_str() != "$user" && schemas.contains(s.as_str())).cloned())
+        let listed = |(i, s): &(usize, &String)| s.as_str() != "$user" && schemas.contains(s.as_str()) && !super::temp::is_implicit(search_path, *i);
+        Ok(search_path.iter().enumerate().find(listed).map(|(_, s)| s.clone()))
     }
 
     pub fn current_schemas(&self, p: &mut dyn PageRead, private: bool, search_path: &[String], include_implicit: bool) -> Result<Vec<String>> {
         let schemas = self.schemas(p, private)?;
         let mut out = Vec::new();
         let mut has_pg_catalog = false;
-        for s in search_path {
+        let mut temporary = None;
+        for (i, s) in search_path.iter().enumerate() {
             if s == "$user" {
+                continue;
+            }
+            if super::temp::is_implicit(search_path, i) {
+                temporary = Some(s.clone()).filter(|s| schemas.contains(s.as_str()));
                 continue;
             }
             if s == "pg_catalog" {
@@ -2988,15 +2999,22 @@ impl Objects {
         if include_implicit && !has_pg_catalog {
             out.insert(0, "pg_catalog".to_string());
         }
+        if include_implicit && let Some(s) = temporary {
+            out.insert(0, s);
+        }
         Ok(out)
     }
 
-    /// Pierwszy istniejący schemat ze ścieżki `search_path`, w którym można tworzyć obiekty (lub błąd `3F000`).
+    /// Pierwszy istniejący schemat ze ścieżki `search_path`, w którym można tworzyć obiekty (lub błąd `3F000`). Samo `pg_temp` =
+    /// schemat tymczasowy sesji, być może jeszcze nieutworzony.
     pub fn creation_schema(&self, p: &mut dyn PageRead, private: bool, search_path: &[String]) -> Result<String> {
         let schemas = self.schemas(p, private)?;
-        for s in search_path {
-            if s == "$user" {
+        for (i, s) in search_path.iter().enumerate() {
+            if s == "$user" || super::temp::is_implicit(search_path, i) {
                 continue;
+            }
+            if s == super::temp::ALIAS {
+                return Ok(s.clone());
             }
             if s == "pg_catalog" || s == "information_schema" {
                 return Err(sql_err("42501", format!("permission denied for schema {s}")));
@@ -3025,13 +3043,13 @@ impl Objects {
 
     /// Szuka tabeli według `ObjectName` i `search_path`.
     pub fn resolve_table<P: PageRead>(&self, p: &mut P, private: bool, search_path: &[String], name: &ObjectName) -> Result<Option<Arc<Table>>> {
-        match name.schema_str() {
+        match super::temp::real(name.schema_str(), search_path) {
             Some("information_schema") => Ok(None),
             Some("pg_catalog") => Ok(None),
             Some(s) => self.table_in(p, private, s, &name.name.text),
             None => {
                 for s in search_path {
-                    if s == "$user" || s == "pg_catalog" || s == "information_schema" {
+                    if super::temp::skipped(s) {
                         continue;
                     }
                     if let Some(t) = self.table_in(p, private, s, &name.name.text)? {
@@ -3062,12 +3080,12 @@ impl Objects {
 
     /// Szuka widoku według `ObjectName` i `search_path`.
     pub fn resolve_view<P: PageRead>(&self, p: &mut P, private: bool, search_path: &[String], name: &ObjectName) -> Result<Option<Arc<View>>> {
-        match name.schema_str() {
+        match super::temp::real(name.schema_str(), search_path) {
             Some("information_schema") | Some("pg_catalog") => Ok(None),
             Some(s) => self.view_in(p, private, s, &name.name.text),
             None => {
                 for s in search_path {
-                    if s == "$user" || s == "pg_catalog" || s == "information_schema" {
+                    if super::temp::skipped(s) {
                         continue;
                     }
                     if let Some(v) = self.view_in(p, private, s, &name.name.text)? {
@@ -3195,7 +3213,7 @@ impl Objects {
     /// jawny schemat sprawdza istnienie (`3F000`) i szuka tylko tam; brak schematu zbiera warianty
     /// w kolejności `search_path`, zachowując pierwszą definicję dla każdej sygnatury typów argumentów.
     pub fn resolve_functions(&self, p: &mut dyn PageRead, private: bool, search_path: &[String], schema: Option<&str>, name: &str) -> Result<Arc<[Arc<Function>]>> {
-        match schema {
+        match super::temp::real(schema, search_path) {
             Some("pg_catalog") | Some("information_schema") => Ok(Arc::from([])),
             Some(s) => {
                 if !self.schema_exists(p, private, s)? {
@@ -3207,7 +3225,7 @@ impl Objects {
                 let mut seen: Vec<Vec<DataType>> = Vec::new();
                 let mut out: Vec<Arc<Function>> = Vec::new();
                 for s in search_path {
-                    if s == "$user" || s == "pg_catalog" || s == "information_schema" {
+                    if super::temp::skipped(s) {
                         continue;
                     }
                     let list = self.functions_in(p, private, s, name)?;
@@ -3243,7 +3261,7 @@ impl Objects {
 
     /// Rozwiązuje sortowanie według `ObjectName` i `search_path` (z niejawnym `pg_catalog`).
     pub fn resolve_collation<P: PageRead>(&self, p: &mut P, private: bool, search_path: &[String], name: &ObjectName) -> Result<Option<NamedCollation>> {
-        match name.schema_str() {
+        match super::temp::real(name.schema_str(), search_path) {
             Some("pg_catalog") => collation::builtin(&name.name.text),
             Some("information_schema") => Ok(None),
             Some(s) => {
@@ -3257,7 +3275,7 @@ impl Objects {
                     return Ok(Some(b));
                 }
                 for s in search_path {
-                    if s == "$user" || s == "pg_catalog" {
+                    if super::temp::skipped(s) {
                         continue;
                     }
                     if let Some(c) = self.collation_in(p, private, s, &name.name.text)? {
@@ -3286,12 +3304,12 @@ impl Objects {
 
     /// Szuka sekwencji według opcjonalnego schematu i `search_path`.
     pub fn resolve_sequence(&self, p: &mut dyn PageRead, private: bool, search_path: &[String], schema: Option<&str>, name: &str) -> Result<Option<Arc<Sequence>>> {
-        match schema {
+        match super::temp::real(schema, search_path) {
             Some("pg_catalog") | Some("information_schema") => Ok(None),
             Some(s) => self.sequence_in(p, private, s, name),
             None => {
                 for s in search_path {
-                    if s == "$user" || s == "pg_catalog" || s == "information_schema" {
+                    if super::temp::skipped(s) {
                         continue;
                     }
                     if let Some(seq) = self.sequence_in(p, private, s, name)? {
@@ -3349,12 +3367,12 @@ impl Objects {
 
     /// Typ użytkownika (`ENUM` albo `DOMAIN`) według `ObjectName` i `search_path`.
     pub fn resolve_type(&self, p: &mut dyn PageRead, private: bool, search_path: &[String], name: &ObjectName) -> Result<Option<UserType>> {
-        match name.schema_str() {
+        match super::temp::real(name.schema_str(), search_path) {
             Some("pg_catalog") | Some("information_schema") => Ok(None),
             Some(s) => self.type_in(p, private, s, &name.name.text),
             None => {
                 for s in search_path {
-                    if s == "$user" || s == "pg_catalog" || s == "information_schema" {
+                    if super::temp::skipped(s) {
                         continue;
                     }
                     if let Some(d) = self.type_in(p, private, s, &name.name.text)? {

@@ -333,7 +333,7 @@ pub enum Statement {
     CreateTable(CreateTable),
     DropTable { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     /// `CREATE [OR REPLACE] VIEW nazwa [(kolumny)] AS zapytanie [WITH ... CHECK OPTION]`; `text` = tekst zapytania.
-    CreateView { name: ObjectName, or_replace: bool, columns: Vec<Name>, query: Box<Select>, text: String, check: Option<CheckOption> },
+    CreateView { name: ObjectName, or_replace: bool, temporary: bool, columns: Vec<Name>, query: Box<Select>, text: String, check: Option<CheckOption> },
     /// `CREATE MATERIALIZED VIEW nazwa [(kolumny)] AS zapytanie [WITH [NO] DATA]`; `data` = `WITH DATA`.
     CreateMatView { name: ObjectName, if_not_exists: bool, columns: Vec<Name>, query: Box<Select>, text: String, data: bool },
     /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] nazwa [WITH [NO] DATA]`.
@@ -354,7 +354,7 @@ pub enum Statement {
     With { list: Box<Select>, body: Box<Statement> },
     /// `TRUNCATE [TABLE] [ONLY] nazwa [*], ... [RESTART | CONTINUE IDENTITY] [CASCADE | RESTRICT]`.
     Truncate { names: Vec<ObjectName>, restart: bool, cascade: bool },
-    CreateSequence { name: ObjectName, if_not_exists: bool, options: SequenceOptions },
+    CreateSequence { name: ObjectName, if_not_exists: bool, temporary: bool, options: SequenceOptions },
     DropSequence { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     CreateIndex {
         name: Option<Name>,
@@ -459,6 +459,9 @@ pub enum Identity {
 pub struct CreateTable {
     pub name: ObjectName,
     pub if_not_exists: bool,
+    pub temporary: bool,
+    /// `ON COMMIT` (tylko tabela tymczasowa).
+    pub on_commit: Option<OnCommit>,
     pub columns: Vec<ColumnSpec>,
     /// Nazwa ograniczenia (jeśli podano) i kolumny klucza.
     pub primary_key: Option<(Option<Name>, Vec<Name>)>,
@@ -478,6 +481,15 @@ pub struct References {
     pub on_delete: Action,
     pub on_update: Action,
     pub defer: Deferral,
+}
+
+/// Co dzieje się z tabelą tymczasową przy zatwierdzeniu transakcji.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnCommit {
+    #[default]
+    PreserveRows,
+    DeleteRows,
+    Drop,
 }
 
 /// Kiedy sprawdzane jest ograniczenie (klucz obcy albo UNIQUE).

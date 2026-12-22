@@ -886,7 +886,7 @@ impl Lookup for Session<'_> {
     }
 
     fn system(&self, name: &Name) -> Result<(Table, Vec<Vec<Value>>)> {
-        super::system::view(&mut **self.pager.borrow_mut(), &name.text)?.ok_or_else(|| {
+        super::system::view(&mut **self.pager.borrow_mut(), &name.text, self.search_path)?.ok_or_else(|| {
             let msg = format!("relation \"information_schema.{}\" does not exist or is not supported", name.text);
             sql_err_at("42P01", msg, name.pos)
         })
