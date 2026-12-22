@@ -2,8 +2,8 @@
 
 ## SQL
 
-Jadeite implements a large part of PostgreSQL's SQL. Where it behaves like PostgreSQL, it does so exactly. Syntax that
-PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature not supported).
+Jadeite implements a large part of PostgreSQL's SQL. Where it behaves like PostgreSQL, it does so exactly. What Jadeite
+does not support gives an error, usually `0A000` (feature not supported). See the [limitations](limitations.md).
 
 | Area | What works |
 |---|---|
@@ -229,18 +229,17 @@ Like H2: a server started from the driver JAR (`JadeiteServer` with `main()`; fl
 ## Performance
 
 Measured on a MacBook Air (Apple Silicon), 1 million rows. These are Jadeite's own numbers,
-mostly from the Rust API. For H2 and SQLite through JDBC, see the [comparison](comparison.md#benchmark).
+from the Rust API. For JDBC, and for H2 and SQLite, see the [comparison](comparison.md#benchmark).
 
 | Operation | Throughput |
 |---|---|
 | SQL `INSERT`, one transaction | ~1,680,000 rows/s |
 | SQL `SELECT` by primary key | ~1,240,000 /s |
 | SQL `SELECT` by `UNIQUE` column | ~940,000 /s |
-| SQL `UPDATE` by primary key, one transaction | ~890,000 /s |
+| SQL `UPDATE` by primary key, one transaction | ~1,220,000 /s |
 | SQL `JOIN` 1M × 1M on the primary key | ~1,250,000 rows/s |
 | SQL `GROUP BY`, 100 groups | ~10,400,000 rows/s |
-| JDBC (Java 25): `INSERT` in one transaction / `SELECT` by primary key | ~980,000 / ~850,000 /s |
-| Autocommit `INSERT`: in memory / file `normal` / file `full` | ~510,000 / ~59,000 / ~260 /s |
+| Autocommit `INSERT`: in memory / file `normal` / file `full` | ~580,000 / ~139,000 / ~260 /s |
 | Key–value `get`, 1 / 8 threads | ~1,410,000 / ~3,660,000 /s |
 | HNSW search, 100k × `vector(128)`, `ef_search` 40 | ~4,000 queries/s |
 

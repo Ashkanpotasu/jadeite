@@ -14,11 +14,11 @@ Po zmianie pliku `.sql`: wypchnąć zmianę, w zadaniu `postgres` pobrać artefa
 `.expected` różni się od wyniku PostgreSQL – tak wychodzi też zmiana zachowania w nowej wersji PostgreSQL.
 
 Linia `-- timezone: Europe/Warsaw` ustawia strefę sesji dla wyrażeń poniżej, aż do następnej takiej linii (bez niej: UTC). Skrypt
-przekazuje ją do `psql` przez zmienną `PGTZ`, a test w Jadeite – przez `SET TIME ZONE`.
+przekazuje ją do `psql` przez zmienną `PGTZ`, a test w Jadeite – przez `SET TIME ZONE`. Tak samo działa `-- search_path: a, b` (ścieżka schematów).
 
 Gdy pierwsza niepusta linia pliku to `-- mode: statements`, każda linia jest uruchamiana jako pełna instrukcja SQL
 (bez dopisywania `SELECT`), w osobnej, świeżej bazie (`jd_probe` w CI, `Db::memory()` w teście). Służy to do sondowania
-funkcji, procedur, bloków `DO` i wyzwalaczy (`routines.sql`, `triggers.sql`).
+funkcji, procedur, bloków `DO` i wyzwalaczy (`routines.sql`, `triggers.sql`, `schemas.sql`).
 
 Sortowania `jd_ci` (bez wielkości liter), `jd_ai` (także bez akcentów) i `jd_num` (liczby w tekście według wartości) tworzy
 przed uruchomieniem zadanie CI, a w Jadeite test.

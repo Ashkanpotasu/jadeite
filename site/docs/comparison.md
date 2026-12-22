@@ -10,8 +10,8 @@ is PostgreSQL, or which want PostgreSQL's SQL without running a server.
 **PostgreSQL behaviour, exactly, or a clear error.** H2 offers compatibility modes (`MODE=PostgreSQL`) that imitate
 parts of other databases. Tests can pass on H2 and fail on the real database, or the other way round. Jadeite has one
 dialect, close to PostgreSQL. Where it supports something, it matches PostgreSQL in syntax, types, `NULL` semantics
-and SQLSTATE codes. Where it does not, it fails with `0A000` instead of doing something almost the same. Arrays, full-text
-search and vectors are checked automatically against a real PostgreSQL server, with pgvector for the vector tests.
+and SQLSTATE codes. Where it does not, it fails with an error instead of doing something almost the same. Types,
+functions, collations, full-text search, vectors, PL/pgSQL and triggers are checked automatically against a real PostgreSQL 19 server with pgvector.
 
 **Compatible on the outside, our own on the inside.** Compatibility covers what applications, Hibernate, Flyway and
 Liquibase can see. The storage engine, WAL, MVCC and encryption are Jadeite's own. For example, `SELECT ... FOR
@@ -112,4 +112,4 @@ This is one machine and one synthetic workload, written by the author of Jadeite
 - **You need PostgreSQL wire-protocol tools.** Jadeite's server speaks its own protocol: psql and pgAdmin do not
   connect. JDBC tools such as DBeaver work with the driver JAR.
 - **You run Java older than 17** (before 0.7.0: older than 22).
-- **You need features from the [limitations](limitations.md) list**, such as `refcursor` or deferrable primary keys.
+- **You need features from the [limitations](limitations.md) list**, such as temporary tables, enum types, generated columns or `pg_catalog`.

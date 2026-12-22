@@ -1,12 +1,24 @@
 # Limitations
 
-What the current version does not do yet. Unsupported PostgreSQL syntax gives the error `0A000` (feature not
-supported); Jadeite never silently does something different.
+What the current version does not do yet. Unsupported PostgreSQL syntax gives an error, usually `0A000` (feature not
+supported); an unknown function or operator gives `42883`. Jadeite never silently does something different.
 
 ## SQL
 
 - **Not yet supported:**
-    - `EXPLAIN` for data-modifying statements.
+    - Tables: temporary and unlogged tables, generated columns (`GENERATED ALWAYS AS (...) STORED`), `CREATE TABLE ... AS`, `CREATE TABLE (LIKE ...)`, partitioning,
+      `EXCLUDE` constraints, `NULLS NOT DISTINCT`, and `ALTER COLUMN ... ADD GENERATED` (identity works in `CREATE TABLE`).
+    - Your own types and operators: `CREATE TYPE` (also enums), `CREATE DOMAIN`, `CREATE AGGREGATE`, `CREATE OPERATOR`.
+    - Types: `money`, `xml`, `inet`, ranges.
+    - Queries: `DISTINCT ON`, `ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP` (such as `percentile_cont`), `FETCH ... WITH TIES`, `TABLESAMPLE`, `ROWS FROM (...)`,
+      `EXCLUDE` in window frames, a window based on another window, and subqueries in `RETURNING`.
+    - Statements: `COMMENT ON`, `COPY`, `LOCK TABLE`, `PREPARE`, `DECLARE CURSOR`, `LISTEN` / `NOTIFY`, `ANALYZE` (the planner does not need it).
+    - `EXPLAIN` for data-modifying statements, and `EXPLAIN ANALYZE`.
+    - Functions: `currval`, `version`, `md5`, `sha256`, `stddev`, `variance`, `bit_and`, advisory locks, `json_value` and `json_table`, and `date + time`.
+- **No roles or privileges:** no `CREATE ROLE`, `GRANT` or row-level security. Access is controlled by the file, its password and the server password.
+- **No `pg_catalog`:** `pg_class` and similar tables do not exist; use `information_schema` or JDBC metadata.
+- **No `CREATE EXTENSION`:** vectors are built in, so leave `CREATE EXTENSION vector` out of migrations that run on Jadeite.
+- **Also not supported:**
     - In `WITH RECURSIVE`, a query that refers to one listed after it.
     - `DEFERRABLE` on a `PRIMARY KEY` (foreign keys and `UNIQUE` can be deferred).
     - Forms of `ALTER INDEX` other than `RENAME TO`.
@@ -44,6 +56,8 @@ supported); Jadeite never silently does something different.
   cannot contain a `timestamptz` literal without an offset (`0A000`). In Rust, a `Value` printed outside a query is always in UTC. There is no `time with time zone` type and no `pg_timezone_names` view. Time zone rules are part of the library: if a new
   version changes the rules of a zone, recreate indexes on `AT TIME ZONE` expressions that use it.
 - **Special values:** `interval` has no infinity, and `numeric` has no `NaN` or infinity.
+- **Full-text search:** no custom configurations or dictionaries, and no `ts_stat`, `ts_rewrite`, `ts_debug`, `ts_lexize` or `ts_parse`.
+  The default configuration is always `english`.
 - **Bit strings:** no `substring`, `overlay` or `position`.
 - **Collations** (0.8.0): no `libc` provider, no custom ICU `rules` and `ALTER COLLATION` supports only `SET SCHEMA` (0.10.0). `LIKE`, `position` and `replace` with a
   nondeterministic (case-insensitive) collation compare piece by piece, so they are slow on long text and do not use an index. Regular

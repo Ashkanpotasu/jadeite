@@ -1,6 +1,7 @@
 # Projekt: funkcje i wyzwalacze (`CREATE FUNCTION`, `CREATE TRIGGER`)
 
-Stan (19 grudnia 2026): **właściciel wybrał wariant D, czyli cały PL/pgSQL**, i zgodził się na format pliku 24. Praca idzie po kolei, kolejność kroków jest niżej; **gotowe są wszystkie kroki 1–7 (21c–21i)**.
+Stan (19 grudnia 2026): **właściciel wybrał wariant D, czyli cały PL/pgSQL**, i zgodził się na format pliku 24. Praca idzie po kolei, kolejność kroków jest niżej; **gotowe są wszystkie kroki 1–7 (21c–21i)**, wydane w 0.9.0.
+Części do „Główne trudności” włącznie to propozycja sprzed prac, więc „dziś” oznacza w nich stan 0.8.0.
 
 ## O co chodzi
 
@@ -97,7 +98,7 @@ w kolejności nazw. Kaskady kluczy obcych też je uruchamiają. Wszystko jak w P
    - ✅ **21h1** funkcje zwracające wiele wierszy (`SETOF`, `TABLE`, wiersz tabeli), `OUT`, `DEFAULT`, `VARIADIC`, argumenty z nazwą;
    - ✅ **21h2** funkcje w `CHECK`, `DEFAULT`, `USING` i indeksach;
    - ✅ **21h3** wyzwalacze `INSTEAD OF`, odkładane (`CONSTRAINT TRIGGER`), `TRUNCATE`, tabele przejściowe (`REFERENCING`).
-7. ✅ **21i** Test losowy wszystkich dróg zapisu, sonda zgodności z prawdziwym PostgreSQL w CI (`routines.sql`, `triggers.sql` – czekają na artefakt `postgres-expected`), metadane JDBC, pomiar wydajności (i przyspieszenie gorących ścieżek odczytu), komunikaty `RAISE NOTICE`/`INFO`/`WARNING` jako `SQLWarning`, miejsce błędu z numerem linii (`Where:`, `PG_EXCEPTION_CONTEXT`), pamięć planów `IF [NOT] EXISTS (SELECT ...)` oraz **mierzenie prawdziwego stosu wątku** (`core/src/stack.rs`, decyzja właściciela z 20 grudnia 2026; bez `stacker`, ze stałym limitem zapasowym).
+7. ✅ **21i** Test losowy wszystkich dróg zapisu, sonda zgodności z prawdziwym PostgreSQL w CI (`routines.sql`, `triggers.sql`), metadane JDBC, pomiar wydajności (i przyspieszenie gorących ścieżek odczytu), komunikaty `RAISE NOTICE`/`INFO`/`WARNING` jako `SQLWarning`, miejsce błędu z numerem linii (`Where:`, `PG_EXCEPTION_CONTEXT`), pamięć planów `IF [NOT] EXISTS (SELECT ...)` oraz **mierzenie prawdziwego stosu wątku** (`core/src/stack.rs`, decyzja właściciela z 20 grudnia 2026; bez `stacker`, ze stałym limitem zapasowym).
 
 Czego jeszcze nie ma, daje `0A000` już przy `CREATE`. Wydajemy dopiero po kroku 7.
 

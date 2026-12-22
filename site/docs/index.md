@@ -32,7 +32,7 @@ spring.datasource.url=jdbc:jadeite:./data/app.jdt
     ---
 
     Where Jadeite supports PostgreSQL behaviour, it matches it exactly: syntax, types, `NULL` handling and
-    SQLSTATE codes. Where it does not, you get a clear error (`0A000`), never a silent "almost".
+    SQLSTATE codes. Where it does not, you get a clear error, never a silent "almost".
 
 -   :material-language-java: **Made for Java applications**
 
@@ -68,7 +68,7 @@ spring.datasource.url=jdbc:jadeite:./data/app.jdt
     ---
 
     MVCC readers that never block the writer, group commit, a cost-based planner and LZ4 compression of large
-    values. About a million SQL primary-key lookups per second (Rust API; ~850,000 through JDBC).
+    values. About a million SQL primary-key lookups per second (Rust API; ~780,000 through JDBC).
 
 </div>
 

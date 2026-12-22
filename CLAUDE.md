@@ -263,7 +263,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–24 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS, 21 z typem `jsonpath`, `format21_indexes` i 22 z tymi samymi indeksami w starym i krótkim zapisie, 23 z sortowaniami (`tests/collate.rs`) i ograniczeniami DEFERRABLE (`format23_deferrable`, `tests/deferrable.rs`), 24 z funkcjami (`tests/functions.rs`) – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture`/`write_format20_fixture`/`write_format21_fixture`/`write_format22_fixture` z `#[ignore]`) |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–25 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS, 21 z typem `jsonpath`, `format21_indexes` i 22 z tymi samymi indeksami w starym i krótkim zapisie, 23 z sortowaniami (`tests/collate.rs`) i ograniczeniami DEFERRABLE (`format23_deferrable`, `tests/deferrable.rs`), 24 z funkcjami (`tests/functions.rs`), 25 z wieloma schematami (`tests/schemas.rs`) – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture`/`write_format20_fixture`/`write_format21_fixture`/`write_format22_fixture`/`write_format23_fixture`/`write_format24_fixture`/`write_format25_fixture` z `#[ignore]`) |
 | `tests/differential.rs`, `tests/corruption.rs` | Testy losowe bez wzorca z zewnątrz (audyt, grudzień 2026): te same zapytania na tabeli z indeksami i bez nich (każdy sposób dostępu musi dać to co pełny skan; też po zmianach danych i z pamięci planów), zapis przez widoki z `CHECK OPTION` wobec modelu reguł PostgreSQL, wyzwalacze po wszystkich drogach zapisu (`triggers_match_across_all_write_paths`, 21i); strony uszkodzone z poprawną sumą kontrolną – nigdy panika, przepełnienie stosu ani pętla. Rundy i ziarno: `JADEITE_DIFF_ROUNDS`/`JADEITE_DIFF_SEED`, `JADEITE_CORRUPT_ROUNDS`/`JADEITE_CORRUPT_SEED` (dłuższe przebiegi przy zmianach planera lub formatu) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami); `-- timezone: ...` ustawia strefę sesji; `-- mode: statements` (21i: `routines.sql`, `triggers.sql`) wykonuje ciąg instrukcji w osobnej bazie |
 | `tests/row_locks.rs` | Blokady wierszy z wielu wątków: osłona, `SKIP LOCKED`/`NOWAIT`, savepointy, 40P01, klucze obce i DDL, „cała baza”, przelewy bez zgubionych zmian |
@@ -279,7 +279,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `jdbc/…/RemoteEngine.java` | Silnik zdalny (0.4.0, 14b–c; 0.5.0, 15a): klient TCP (też TLS z weryfikacją hosta), ramki pytanie–odpowiedź szeregowane na połączenie (czytanie przyrostowe), handshake z wersją protokołu i hasłem, `socketTimeout` (0 = bez limitu), keepalive, błędy sieci → 08006/08003, `dispose()` zamyka socket bez komunikatów; `cancel` = osobne połączenie z kluczem z handshake (18n) |
 | `jdbc/…/JadeiteServer.java` | Serwer (0.4.0, 14b–c; 0.5.0, 15a–b): publiczna klasa z `main()` (`--port`, `--dir`, `--password`, `--bind`, `--tls-keystore`, `--tls-password`, `--max-connections`), poza loopback wymaga TLS i hasła, limit połączeń (53300), rate-limiting prób hasła per adres, ścieżki ograniczone do katalogu (też realpath pod symlinkami), śledzenie kursorów i sprzątanie po rozłączeniu (rollback); `ServerTest`/`ServerSecurityTest` = testy TCP |
 | `jdbc/…/Wire.java`, `SqlText.java` | Kodowanie parametrów i wartości, tekst jak w PostgreSQL (`getString`), wyjątki wg SQLState; `?` → `$n` (z pominięciem napisów i komentarzy, `??` = `?`) |
-| `jdbc/…/Jadeite{Driver,Connection,Statement,PreparedStatement,ResultSet,ResultSetMetaData,Array,Blob,Clob}.java`, `PlainCall.java` | Implementacja JDBC; publiczne tylko `JadeiteDriver` (też `restore`, `pruneArchive`), `JadeiteConnection` (kopia, hasło, checkpoint, `lastCommit`, `stopKeepAlive`) oraz `RestoreTarget` i `RestoreResult` |
+| `jdbc/…/Jadeite{Driver,Connection,Statement,PreparedStatement,ResultSet,ResultSetMetaData,Array,Blob,Clob}.java`, `JadeiteCallableStatement.java` | Implementacja JDBC; publiczne tylko `JadeiteDriver` (też `restore`, `pruneArchive`), `JadeiteConnection` (kopia, hasło, checkpoint, `lastCommit`, `stopKeepAlive`) oraz `RestoreTarget` i `RestoreResult` |
 | `jdbc/…/JadeiteDatabaseMetaData.java` | `DatabaseMetaData`: zapytania SQL do `information_schema` z kolumnami wg JDBC, nazwy typów jak `udt_name` w PostgreSQL; `getIndexInfo` z `jd_indexes` podanego jako `VALUES`; `getProcedures`/`getProcedureColumns`/`getFunctions`/`getFunctionColumns` (0.9.0, 21i) |
 | `jdbc/…/hibernate/JadeiteDialect{,Resolver}.java`, `JadeiteServiceContributor.java`, `src/main/hibernate5/…/JadeiteHibernate5Dialect.java` | Dialekt Hibernate (`PostgreSQLDialect` 16 z poprawkami) i jego wykrywanie (`META-INF/services`); osobny dialekt dla Hibernate 5.6 (0.7.0, 19i) |
 | `jdbc/…/flyway/Jadeite{DatabaseType,Database,Connection,Schema,Table,Parser}.java` | Wtyczka Flyway (`META-INF/services/org.flywaydb.core.extensibility.Plugin`), wzorowana na SQLite |
@@ -357,7 +357,7 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 24; wersje 3–23 otwierają się bez konwersji)
+### Format pliku (wersja formatu 25; wersje 3–24 otwierają się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5, HnswMeta=7, HnswNodes=8`). Liczby w little-endian.
@@ -439,7 +439,7 @@ zerowy (cosinus) nie mają węzła. Numer 16 przy CREATE INDEX.
 Wersja 17 dodała w nagłówku numer ostatniej transakcji (`72`) i linię (`80`, losowa u64 nadawana przy pierwszym commicie; kopia z innym
 szyfrowaniem i odtworzona baza dostają nową). Starsze pliki mają tam zera i dostają numer 17 przy pierwszym commicie (każdy commit zmienia
 nagłówek w pamięci; na dysk trafia on z transakcją, która zmienia nagłówek, albo jako „odświeżenie” przy checkpoincie – patrz WAL).
-Wersja 18 dodała widoki: w katalogu klucz `[6] "public" 00 nazwa` (`catalog::VIEW_PREFIX`), wartość `[wersja opisu 1][flagi: 0, 1 = LOCAL CHECK OPTION, 2 = CASCADED]
+Wersja 18 dodała widoki: w katalogu klucz `[6] "public" 00 nazwa` (`catalog::VIEW_TAG`), wartość `[wersja opisu 1][flagi: 0, 1 = LOCAL CHECK OPTION, 2 = CASCADED]
 [tekst zapytania][liczba kolumn varint; nazwa + typ jak w opisie tabeli][liczba zależności varint; relacja, liczba kolumn, nazwy kolumn]`.
 Tekst jest już znormalizowany (`*` rozwinięte, kolumny tabel z kwalifikatorem), więc przy wczytaniu wystarczy go sparsować. Każda zmiana
 widoku podbija wersję schematu. Numer 18 przy CREATE VIEW (zmienia nagłówek).
@@ -682,7 +682,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   dają 42883 (`DataType::require`), klucz i indeks – 42704 (`no_btree`). Operatory mają moc `bp::OTHER` (jak w PostgreSQL:
   `j->'a' = 'x'` to `(j->'a') = 'x'`). Ścieżki i listy kluczy (`#>`, `#>>`, `?|`, `?&`, `#-`, `- text[]`, `jsonb_set`/`insert`)
   przyjmują dowolne wyrażenie `text[]` (0.3.0 krok 2b). `jsonb_agg` bierze też NULL (jako `null`), oba agregaty nie są przesuwne w oknach
-  (liczone od nowa). `json_agg` i `json_object_agg` pominięte – formatowania wyniku nie dało się sprawdzić w PostgreSQL.
+  (liczone od nowa). `json_agg` i `json_object_agg` doszły w 0.8.0 (20a).
 - **Funkcje w FROM** (`NodeKind::Function`): argumenty wiąże się w `leaves` z tabelami stojącymi wcześniej (jak w PostgreSQL
   zawsze LATERAL). Gdy czytają kolumny, funkcja musi być prawą stroną INNER/LEFT JOIN-a, którego lewa strona zawiera te
   tabele (`plan::lateral` przenumerowuje kolumny na lewy wiersz, `FuncScan::lateral = true`); RIGHT/FULL → 42P10, odwołanie
@@ -836,7 +836,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Liquibase (9d)** – decyzje (grudzień 2026): wtyczka w JAR-ze sterownika jak Flyway, `liquibase-core` jako `provided` (Liquibase 5
   ma licencję FSL, nie Apache – nie dołączamy go; kompilacja z 5.0.5, Spring Boot 4.2 daje 5.0.4). `JadeiteDatabase` dziedziczy po
   `AbstractPostgresDatabase` (składnia SQL rodziny PostgreSQL), **nie** po `PostgresDatabase` – dla niej Liquibase czyta schemat z `pg_class`,
-  `pg_index`, `pg_sequence`, pyta o `pg_settings` i ustawia `search_path`; Jadeite tego nie udaje (zasada „nie klon”). Schemat idzie przez
+  `pg_index`, `pg_sequence`, pyta o `pg_settings`; Jadeite tego nie udaje (zasada „nie klon”). Schemat idzie przez
   `DatabaseMetaData`. Miejsca, gdzie Liquibase i tak pyta `pg_catalog` dla całej rodziny, są podmienione: sekwencje
   (`JadeiteSequenceSnapshotGenerator`, priorytet + `replaces`, z `information_schema.sequences`), warunek `columnExists`
   (`JadeiteColumnExistsPrecondition`, rejestrowany w bloku `static` `JadeiteDatabase` – fabryka warunków nie ma priorytetów, ostatnia
@@ -1042,7 +1042,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   elementów tej samej kolumny działa po kolei). Wiązanie: `ARRAY[...]::t[]` przekazuje typ elementu literałom (`array` z `hint`); indeks
   przez rzutowanie przy przypisaniu na `integer` (`'2'`, `1.6` → 2); wycinek, gdy któraś część ma `:` – wtedy samo `[i]` to `[1:i]`;
   `int[] = bigint[]` dostaje wspólny typ (`comparable` → `common_type`, który porównuje rangi typów elementów). `unnest` w FROM przyjmuje
-  dowolne wyrażenie tablicowe (elementy w kolejności wierszowej). Rzutowanie tablicy liczb na wektor: `vecfn::from_array` (1 argument –
+  dowolne wyrażenie tablicowe (elementy w kolejności wierszowej). Rzutowanie tablicy liczb na wektor: `vecfn::array_to_vector` (1 argument –
   tablica). Nazwa kolumny jak w PostgreSQL: funkcja z jedną kolumną bez nazwanego wyniku (`generate_series`, `unnest`, `*_object_keys`)
   bierze nazwę od aliasu; `*_elements` mają `value`, `*_each` – `key`, `value`.
 - `free` na macOS jest drogie (czyta zegar), więc proste zapytania kosztują głównie alokacje. Zapytanie z jedną
@@ -1086,7 +1086,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   na czasie lokalnym JVM (świadomie: sesja jest w UTC, a pgjdbc ustawia jej strefę JVM); lokalny `./mvnw package` wkłada do JAR-a tylko bibliotekę bieżącego
   systemu (komplet składa CI); nazwy kluczy obcych łączone bez tabeli; `getIndexInfo`: `CARDINALITY`/`PAGES` = 0.
 - Liquibase: bez `createProcedure`/`createTrigger` (nietestowane); `diff` nietestowane, `generateChangelog` tylko podstawowo.
-- `SET` tylko dla `TIME ZONE` (18l), `synchronous_commit` (19g) i parametrów `hnsw.*` (8d2a).
+- `SET` tylko dla `search_path` (22a), `TIME ZONE` (18l), `synchronous_commit` (19g) i parametrów `hnsw.*` (8d2a).
 - `INTERVAL`: brak nieskończoności (`infinity`), wyjścia w stylu SQL-standard / ISO i `IntervalStyle`, wejścia ISO w postaci
   `P0001-02-03T04:05:06`, zapisu `interval(p) '...'` (precyzja przed literałem), operatora `date + time`.
 - `real` i `char(n)`: brak `national character` i `char varying` pod nazwą `nchar varying`; wynik działań na `real` liczony w f64
@@ -1101,7 +1101,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
 - Funkcje użytkownika (21c–21i): w `CHECK`, indeksie, `USING` i `WHEN` tylko czytają (zapis → `0A000`); `LANGUAGE sql` (jedna lub więcej instrukcji, w tym DML i sekwencje w `VOLATILE`) albo PL/pgSQL; `SELECT` wywołujący funkcję piszącą dostaje pisarza (`Shared::calls_writer` z bezblokadowym `Objects::no_writing_version`, `Db::describe().writes`, `ReadTransaction` → `25006`); głębokość rekurencji zależy od rozmiaru stosu wątku (`core/src/stack.rs`, w Javie `-Xss`; stały limit zapasowy, gdy system nie podaje granic) → `54001`; w `RETURNING` tylko `IMMUTABLE`; funkcji wbudowanej nie można przeciążyć. Wynik z kilkoma kolumnami działa tylko w FROM (brak typu rekordowego), `RETURNS record` wymaga parametrów `OUT`, wiersze są zbierane w pamięci, a funkcja `SETOF` w `INSERT ... VALUES` → `0A000`.
 - Wyzwalacze: limit głębokości `MAX_TRIGGER_DEPTH = 32` (`54001`); `ENABLE`/`DISABLE TRIGGER { name | ALL | USER }` działa (21j, bit 64 w flagach formatu 24); brak `ENABLE REPLICA`/`ALWAYS TRIGGER` i `CREATE CONSTRAINT TRIGGER ... FROM tabela` (`0A000`); wiersze tabel przejściowych i odłożonych wywołań są w pamięci; kaskady działają przed wyzwalaczami `AFTER`, a nie na zmianę z nimi według nazw jak w PostgreSQL.
-- PL/pgSQL (21d–21i): brak rekordu jako całej wartości w wyrażeniu (`RETURN (1, 2)` → `0A000`); kursor liczy cały wynik przy `OPEN` i nie wychodzi poza funkcję (bez `refcursor` w argumentach i wyniku); `EXECUTE` bez `SET` (także `SET CONSTRAINTS`), `SAVEPOINT`, `VACUUM`, `BACKUP`. Komunikaty `RAISE NOTICE`/`INFO`/`WARNING` idą do JDBC jako `SQLWarning`, błędy podają numer linii (`Where:`, `PG_EXCEPTION_CONTEXT`), a `IF [NOT] EXISTS (SELECT ...)` pamięta plan (`ReadyPlan::Exists`). Sondy zgodności CI: `routines.sql` i `triggers.sql` (czekają na artefakt `postgres-expected`).
+- PL/pgSQL (21d–21i): brak rekordu jako całej wartości w wyrażeniu (`RETURN (1, 2)` → `0A000`); kursor liczy cały wynik przy `OPEN` i nie wychodzi poza funkcję (bez `refcursor` w argumentach i wyniku); `EXECUTE` bez `SET` (także `SET CONSTRAINTS`), `SAVEPOINT`, `VACUUM`, `BACKUP`. Komunikaty `RAISE NOTICE`/`INFO`/`WARNING` idą do JDBC jako `SQLWarning`, błędy podają numer linii (`Where:`, `PG_EXCEPTION_CONTEXT`), a `IF [NOT] EXISTS (SELECT ...)` pamięta plan (`ReadyPlan::Exists`). Sondy zgodności CI: `routines.sql` i `triggers.sql`.
 - Funkcje w FROM: brak `ROWS FROM(...)`. W liście SELECT (20e) nie działają funkcje z kilkoma kolumnami (`jsonb_each`), bo nie mamy typu rekordowego (`0A000`); `INSERT ... VALUES` z taką funkcją i `DEFAULT` w tym samym wierszu → `0A000`.
   `LATERAL (SELECT ...)` nie może czytać zapytania zewnętrznego dalej niż tabele po lewej (`0A000`).
 - GIN: tylko jedna część (wielokolumnowy → `0A000`), bez `fastupdate`, parametrów klas operatorów i `gin_pending_list_limit`; `OR` między
@@ -1117,12 +1117,12 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Dlatego wersja jest przypięta dokładnie (`=1.1.0`). Właściciel chce najnowszego Snowball, więc nową wersję bierzemy, ale świadomie: przed
   pierwszym wydaniem bez ograniczeń, po nim – w wersji głównej Jadeite, z testem zgodności (nowe `.differences`) i informacją o REINDEX.
 - Wektory (8d1): bez IVFFlat; `avg`/`sum` wektorów
-  w oknie z ruchomym początkiem liczone od nowa (suma w f32 zależy od kolejności, `is_double`); `halfvec` z tablicy `double precision`
+  w oknie z ruchomym początkiem liczone od nowa (suma w f32 zależy od kolejności); `halfvec` z tablicy `double precision`
   idzie przez `real` (podwójne zaokrąglenie w skrajnych przypadkach). Ciągi bitów: brak `substring`, `overlay` i `position`.
 - HNSW (8d2b): budowa jednowątkowa, wiersz po wierszu przez pager (pgvector buduje w pamięci i równolegle; 100 tys. × 128 – patrz `docs/benchmarks.md`);
   wolne strony węzłów wracają do pliku przy `VACUUM` (przebudowa grafu), `DROP INDEX`, przepisaniu lub `DELETE` bez `WHERE`; jedna kolumna; koszt w planerze
   nie zależy od `LIMIT` (zawsze `ef_search` odczytów); limit pamięci `iterative_scan` przybliżony; poza testem zgodności (wynik przybliżony).
-- `COLLATE`: bez dostawcy `libc`, własnych reguł ICU (`rules`), `ALTER COLLATION` poza `SET SCHEMA` i `COMMENT`; `upper`/`lower` nie zależą od sortowania (w PostgreSQL z ICU np. turecki ma własne zasady);
+- `COLLATE`: bez dostawcy `libc`, własnych reguł ICU (`rules`), `ALTER COLLATION` poza `SET SCHEMA`; `upper`/`lower` nie zależą od sortowania (w PostgreSQL z ICU np. turecki ma własne zasady);
   `LIKE`, `position` i `replace` przy sortowaniu niedeterministycznym są wolne (porównują wycinki) i nie używają indeksu.
 - JSON: `json_agg` i `json_object_agg` działają (20a); brak `jsonb_set_lax`; `id` z `.keyvalue()` to kolejny numer obiektu (PostgreSQL bierze go z układu swojego `jsonb`).
 - Agregaty: `ORDER BY` wewnątrz agregatu w funkcji okna (`OVER`) daje `0A000`.
@@ -1137,6 +1137,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Podpowiedzi (`hint`) są tylko w części błędów (patrz „Podpowiedzi w błędach”); pozostałe podpowiedzi PostgreSQL można dopisać później.
 - `ORDER BY ... LIMIT` nad JOIN-em kończy wcześniej tylko, gdy wszystkie kolumny ORDER BY są z jednej tabeli (18s); równość z warunku JOIN-a
   (`c.id = 5` przy `c.id = i.cat_id`) nie przechodzi na drugą tabelę.
+- SQL, w planie 0.10.0: typy użytkownika, tabele tymczasowe, kolumny generowane, `COMMENT ON`. Poza planem (sprawdzone 22 grudnia 2026): `CREATE TABLE AS`/`LIKE`, partycje, `DISTINCT ON`, `ROLLUP`/`CUBE`/`GROUPING SETS`,
+  `WITHIN GROUP`, `WITH TIES`, `NULLS NOT DISTINCT`, `TABLESAMPLE`, `COPY`, role i `GRANT`, `CREATE EXTENSION`, `pg_catalog`, `currval`, `version()`, `md5`, `stddev`. Pełna lista dla użytkownika: `site/docs/limitations.md`. `PREPARE`, `DECLARE`, `LISTEN` i
+  `ROWS FROM` dają dziś 42601 zamiast 0A000.
 - SQL: brak `PRIMARY KEY DEFERRABLE`, `ALTER INDEX` poza `RENAME TO`, `ADD GENERATED` w ALTER; brak `EXCLUDE` w oknach, dziedziczenia okien, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);

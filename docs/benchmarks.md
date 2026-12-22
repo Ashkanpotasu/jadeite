@@ -21,7 +21,7 @@ Tabela przeniesiona z `README.md` 22 grudnia 2026. Liczby pochodzą z różnych 
 | pełny skan | ~18 100 000 |
 | autocommit, `SyncMode::Full` (fsync przy każdym commicie) | ~250 |
 | autocommit, `SyncMode::Full`, 8 wątków (group commit) | ~1 000 |
-| autocommit, `SyncMode::Normal` | ~118 000 |
+| autocommit (klucz–wartość), `SyncMode::Normal` | ~118 000 |
 | odczyt strony spoza cache: zwykła / zaszyfrowana baza | ~660 000 / ~330 000 |
 | kopia zapasowa online: zwykła / zaszyfrowana baza | ~3 200 / ~1 300 MiB/s |
 | dokumenty JSON 2 KB: zapis bez / z kompresją | ~908 / ~804 MiB/s (plik 393 → 79 MiB) |
@@ -32,7 +32,7 @@ Tabela przeniesiona z `README.md` 22 grudnia 2026. Liczby pochodzą z różnych 
 | SQL: SELECT po kolumnie `UNIQUE` | ~940 000 |
 | SQL: SELECT zakresu 20 wierszy przez indeks | ~88 000 |
 | SQL: `ORDER BY k DESC LIMIT 20` przez indeks | ~120 000 |
-| SQL: UPDATE po kluczu głównym (1 transakcja) | ~890 000 |
+| SQL: UPDATE po kluczu głównym (1 transakcja) | ~1 220 000 |
 | SQL: GROUP BY, 100 grup | ~10 400 000 wierszy/s |
 | SQL: JOIN 1 mln × 1 mln wierszy (po kluczu / tablica skrótów) | ~1 250 000 / ~1 070 000 wierszy/s |
 | SQL: UNION 2 × 1 mln wierszy | ~3 930 000 wierszy/s |
@@ -47,8 +47,9 @@ Tabela przeniesiona z `README.md` 22 grudnia 2026. Liczby pochodzą z różnych 
 | SQL: `CREATE INDEX ... USING hnsw` (100 tys. × `vector(128)`, `m = 16`, `ef_construction = 64`) | ~2 000 wierszy/s (~50 s) |
 | SQL: `ORDER BY v <-> $1 LIMIT 10` przez HNSW, `ef_search` 40 / 200 | ~4 000 / ~1 060 zapytań/s |
 | SQL: INSERT / DELETE `vector(128)` z indeksem HNSW | ~1 200 / ~500 |
-| SQL autocommit INSERT: baza w pamięci / plik `Normal` / plik `Full` | ~510 000 / ~59 000 / ~260 |
-| JDBC (Java 25): INSERT w 1 transakcji / SELECT po kluczu głównym | ~980 000 / ~850 000 |
+| SQL autocommit INSERT: baza w pamięci / plik `Normal` / plik `Full` | ~580 000 / ~139 000 / ~260 |
+
+Liczby przez JDBC: tabela z ostatniego wydania niżej (21k) i `site/docs/comparison.md`.
 
 ## Historia pomiarów
 
@@ -756,3 +757,16 @@ Końcowy pomiar po audycie 0.9.0 (`validate_params` w `execute_prepared`) i aktu
 | insert, trwały commit co wiersz | 250/s (2%) | – | 254/s (1%) |
 
 Jadeite wyprzedza SQLite w zapisie masowym o **39,7%** (1,40×) i w `update by primary key` o **14,4%** (1,14×). Brak regresji po audycie (w pomiarze przed audytem: 813 420/s vs SQLite 575 483/s = 1,41×; update 1 040 438/s vs 908 097/s = 1,15×).
+
+## Sprawdzenie liczb ze strony (22 grudnia 2026, macOS arm64)
+
+Kod 0.10.0-SNAPSHOT po 22a. Liczby na stronie dla UPDATE i autocommitu były sprzed 19j i 21j, przez co Rust wypadał wolniej niż JDBC w porównaniu 0.9.0. Osobna pętla przez API Rusta, 5 rund, mediany (w nawiasie najgorsza i najlepsza);
+tabela `t (id BIGINT PRIMARY KEY, v TEXT)` z tekstem 100 B:
+
+| Operacja | op/s |
+|---|---|
+| SELECT po kluczu głównym, 1 mln wierszy | 1 232 000 (1 226 000–1 239 000) |
+| UPDATE po kluczu głównym, 1 transakcja, 1 mln wierszy | 1 219 000 (1 179 000–1 229 000) |
+| INSERT autocommit, baza w pamięci | 580 000 (578 000–587 000) |
+| INSERT autocommit, plik, `Normal` | 139 000 (136 000–142 000) |
+| INSERT autocommit, plik, `Full` | 264 (264–285) |
