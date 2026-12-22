@@ -154,6 +154,8 @@ Pierwszy krok podbija wersje w repozytorium na `0.10.0-SNAPSHOT` (pom-y) i `0.10
 5. **22e** `COMMENT ON TABLE / COLUMN / VIEW / MATERIALIZED VIEW / INDEX / SEQUENCE / FUNCTION / PROCEDURE / TRIGGER / SCHEMA / TYPE ...` (i zapis/odczyt w katalogu oraz metadanych JDBC `REMARKS` dla Liquibase/DBeavera).
 6. **22f** Diagnostyka i planer: `EXPLAIN ANALYZE` oraz `EXPLAIN` dla `INSERT`/`UPDATE`/`DELETE`/`MERGE`; optymalizacja `MERGE` po kluczu głównym / indeksie (zamiast pełnego skanu tabeli celu przy małym źródle); proste implikacje dla indeksów częściowych (`x > 10` ⇒ `x > 5`).
 7. **22g** Drobne braki SQL i JDBC z `limitations.md`: `PRIMARY KEY DEFERRABLE`, `ALTER TABLE ... ADD GENERATED`, `date + time`, `jsonb_set_lax`; JDBC `CallableStatement` z nazwanymi parametrami wejściowymi i `registerOutParameter(String, ...)`, przewijalny `ResultSet` (`TYPE_SCROLL_INSENSITIVE`), Liquibase `createProcedure`/`createTrigger`.
+   Dopisane 22 grudnia 2026 (decyzja właściciela, z przeglądu dokumentów): `CREATE TABLE ... AS`, `DISTINCT ON`, `md5`, `version()`, `currval`, `stddev`/`variance` (z odmianami `_pop`/`_samp`), `CREATE EXTENSION [IF NOT EXISTS] vector`
+   (wektory są wbudowane, więc instrukcja nic nie robi; inne rozszerzenia nadal dają błąd) oraz `0A000` zamiast 42601 dla `PREPARE`, `DECLARE`, `LISTEN`/`NOTIFY` i `ROWS FROM`. Do ustalenia przy kroku: co zwraca `version()` (wersji PostgreSQL nie udajemy).
 8. **22h** Walidacja z zewnątrz: próby z kolejnymi stosami Java (jOOQ, Spring Data JDBC, Quarkus / Micronaut oraz aplikacja z funkcjami, wyzwalaczami i schematami) i domykanie wyłapanych luk (m.in. w `pg_catalog` / metadanych JDBC).
 9. **22i** Fuzzing i testy deterministyczne: fuzzing parsera SQL/PL/pgSQL i dekodera stron oraz deterministyczne testy współbieżności i awarii.
 10. **22j** Audyt zmian 0.10.0, próba przejścia z 0.9.0, `cargo update`/`jiff-tzdb`/`cargo audit`, benchmarki i dokumenty do wydania.
@@ -1137,8 +1139,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Podpowiedzi (`hint`) są tylko w części błędów (patrz „Podpowiedzi w błędach”); pozostałe podpowiedzi PostgreSQL można dopisać później.
 - `ORDER BY ... LIMIT` nad JOIN-em kończy wcześniej tylko, gdy wszystkie kolumny ORDER BY są z jednej tabeli (18s); równość z warunku JOIN-a
   (`c.id = 5` przy `c.id = i.cat_id`) nie przechodzi na drugą tabelę.
-- SQL, w planie 0.10.0: typy użytkownika, tabele tymczasowe, kolumny generowane, `COMMENT ON`. Poza planem (sprawdzone 22 grudnia 2026): `CREATE TABLE AS`/`LIKE`, partycje, `DISTINCT ON`, `ROLLUP`/`CUBE`/`GROUPING SETS`,
-  `WITHIN GROUP`, `WITH TIES`, `NULLS NOT DISTINCT`, `TABLESAMPLE`, `COPY`, role i `GRANT`, `CREATE EXTENSION`, `pg_catalog`, `currval`, `version()`, `md5`, `stddev`. Pełna lista dla użytkownika: `site/docs/limitations.md`. `PREPARE`, `DECLARE`, `LISTEN` i
+- SQL, w planie 0.10.0: typy użytkownika, tabele tymczasowe, kolumny generowane, `COMMENT ON`. `CREATE TABLE AS`, `DISTINCT ON`, `CREATE EXTENSION vector`, `currval`, `version()`, `md5`, `stddev`. Poza planem (sprawdzone 22 grudnia 2026): `CREATE TABLE (LIKE ...)`, partycje, `ROLLUP`/`CUBE`/`GROUPING SETS`,
+  `WITHIN GROUP`, `WITH TIES`, `NULLS NOT DISTINCT`, `TABLESAMPLE`, `COPY`, role i `GRANT`, inne rozszerzenia, `pg_catalog`. Pełna lista dla użytkownika: `site/docs/limitations.md`. `PREPARE`, `DECLARE`, `LISTEN` i
   `ROWS FROM` dają dziś 42601 zamiast 0A000.
 - SQL: brak `PRIMARY KEY DEFERRABLE`, `ALTER INDEX` poza `RENAME TO`, `ADD GENERATED` w ALTER; brak `EXCLUDE` w oknach, dziedziczenia okien, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
