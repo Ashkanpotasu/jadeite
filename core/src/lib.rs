@@ -117,6 +117,7 @@ pub struct Options {
     pub compression: bool,
     /// Katalog archiwum WAL do odtwarzania do chwili (PITR, [`restore`]). Przed każdym czyszczeniem
     /// WAL-a (checkpoint) jego zatwierdzone transakcje trafiają tam jako plik segmentu `*.jdtwal`.
+    /// Katalog musi już istnieć, inaczej baza się nie otworzy (literówka w ścieżce nie może wyłączyć archiwum po cichu).
     /// Gdy zapis do archiwum się nie uda, WAL nie jest czyszczony (rośnie do udanej próby), a błąd
     /// zgłasza [`Db::checkpoint`]. Domyślnie brak archiwum.
     pub wal_archive: Option<PathBuf>,
@@ -162,6 +163,19 @@ fn wal_path(path: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// Katalog archiwum WAL musi istnieć już przy otwarciu: błąd zapisu segmentu nie przerywa commitów,
+/// więc zła ścieżka wyszłaby na jaw dopiero przy próbie odtworzenia danych.
+fn check_archive_dir(dir: &Path) -> Result<()> {
+    use std::io::{Error as IoError, ErrorKind};
+    let error = |kind, why: &str| Error::Io(IoError::new(kind, format!("WAL archive directory \"{}\" {why}", dir.display())));
+    match std::fs::metadata(dir) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(error(ErrorKind::NotADirectory, "is not a directory")),
+        Err(e) if e.kind() == ErrorKind::NotFound => Err(error(ErrorKind::NotFound, "does not exist")),
+        Err(e) => Err(error(e.kind(), &format!("cannot be opened: {e}"))),
+    }
+}
+
 /// Otwarta baza danych. Plik jest blokowany na wyłączność (dla innych procesów i instancji).
 ///
 /// `Db` jest `Send + Sync`: jedną instancję współdzielą wątki (np. przez `Arc<Db>`).
@@ -182,6 +196,9 @@ impl Db {
 
     pub fn open_with(path: impl AsRef<Path>, options: Options) -> Result<Db> {
         let path = path.as_ref();
+        if let Some(dir) = &options.wal_archive {
+            check_archive_dir(dir)?; // przed utworzeniem plików: nieudane otwarcie nie zostawia pustej bazy
+        }
         let db = FileStorage::open(path, true)?; // najpierw blokada, potem WAL
         let wal = FileStorage::open(&wal_path(path), false)?;
         Self::open_storage(Box::new(db), Box::new(wal), options)

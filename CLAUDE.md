@@ -19,7 +19,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (21 grudnia 2026): `v0.9.0` (`34046f6`) zatwierdzone i otagowane. Wersje w repozytorium podbite na `0.10.0-SNAPSHOT` (Java) i `0.10.0` (crate-y), otwarta sekcja `## [0.10.0] – unreleased` w `CHANGELOG.md`. Krok `22a` (wiele schematów, format 25, protokół 23) gotowy; do zatwierdzenia po pobraniu z CI `core/tests/data/postgres/schemas.expected`.
+Stan (21 grudnia 2026): `v0.9.0` (`34046f6`) zatwierdzone i otagowane. Wersje w repozytorium podbite na `0.10.0-SNAPSHOT` (Java) i `0.10.0` (crate-y), otwarta sekcja `## [0.10.0] – unreleased` w `CHANGELOG.md`. Krok `22a` (wiele schematów, format 25, protokół 23) zatwierdzony razem z `schemas.expected`. Następny: `22b`.
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -930,7 +930,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   podpis) przed zapisem; na końcu nagłówek z numerem i nową linią, fsync, zmiana nazwy. `pg_create_restore_point` (`Bound::RestorePoint`
   w `Box`): potrzebuje pisarza (flaga `sequences` w parserze, `NOT_REUSABLE`), nazwy zbiera `Session::with_points` tylko w liście zwykłego
   SELECT (`exec::select` z `writer`), po `into_ready` trafiają do `WriteView::restore_point`; poza tym → `0A000`, w snapshocie → 25006,
-  nazwa ≥ 64 B → 22023, NULL → NULL. Archiwum to zwykłe pliki (`std::fs`), więc testy awarii (symulowany dysk) go nie obejmują.
+  nazwa ≥ 64 B → 22023, NULL → NULL. Katalog archiwum musi istnieć już przy otwarciu (0.10.0, `check_archive_dir`; decyzja właściciela), serwer sam go tworzy. Archiwum to zwykłe pliki (`std::fs`), więc testy awarii (symulowany dysk) go nie obejmują.
 - **`INSERT ON CONFLICT`, `MERGE`, `WITH` ze zmianą danych (0.6.0)**: w `MERGE` ten sam wiersz celu zmieniony dwa razy → 21000. CTE ze zmianą danych:
   wszystkie części instrukcji czytają stan sprzed niej (`pager::ReadSnapshot`), zapisy widać dopiero po niej; DML dostaje osobne źródło odczytu
   (`read: &mut Option<&mut dyn PageRead>`), a katalog czyta nadal z pisarza. `exec::with_changes` wykonuje każde CTE raz, po kolei;

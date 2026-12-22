@@ -1396,6 +1396,38 @@ fn point_in_time_recovery_matches_model() {
     }
 }
 
+/// Zła ścieżka archiwum to błąd już przy otwarciu, zanim powstanie albo zmieni się plik bazy.
+#[test]
+fn missing_wal_archive_directory_is_an_error_at_open() {
+    let dir = TempDir::new("archive-check");
+    let path = TempPath::new("archive-check");
+    let missing = dir.0.join("missing");
+    let open = |archive: &std::path::Path| Db::open_with(&path.0, Options { wal_archive: Some(archive.into()), ..Options::default() });
+    let error = |archive: &std::path::Path| match open(archive) {
+        Err(Error::Io(e)) => (e.kind(), e.to_string()),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("opened with {}", archive.display()),
+    };
+    let (kind, text) = error(&missing);
+    assert_eq!(kind, std::io::ErrorKind::NotFound);
+    assert_eq!(text, format!("WAL archive directory \"{}\" does not exist", missing.display()));
+    assert!(!path.0.exists() && !missing.exists());
+    let file = dir.0.join("file");
+    std::fs::write(&file, b"x").unwrap();
+    assert_eq!(error(&file).0, std::io::ErrorKind::NotADirectory);
+    // istniejąca baza: nieudane otwarcie nie trzyma blokady i niczego nie zmienia
+    Db::open(&path.0).unwrap().put(b"k", b"v").unwrap();
+    let before = std::fs::read(&path.0).unwrap();
+    assert_eq!(error(&missing).0, std::io::ErrorKind::NotFound);
+    assert_eq!(std::fs::read(&path.0).unwrap(), before);
+    std::fs::create_dir(&missing).unwrap();
+    let db = open(&missing).unwrap();
+    assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
+    db.put(b"k", b"w").unwrap();
+    db.close().unwrap();
+    assert_eq!(std::fs::read_dir(&missing).unwrap().count(), 1);
+}
+
 /// Nazwane punkty przywracania z SQL (8e): `pg_create_restore_point` zwraca pozycję `X/Y`, a odtwarzanie do punktu
 /// kończy się przed transakcją, która go utworzyła – także gdy ta transakcja została wycofana.
 #[test]

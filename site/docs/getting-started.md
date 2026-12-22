@@ -58,7 +58,7 @@ try (Connection c = DriverManager.getConnection("jdbc:jadeite:./data/app.jdt")) 
 | `busyTimeout` | How long a writer waits for another writer, in milliseconds | `10000` |
 | `cachePages` | Page cache size (4 KiB pages) | `4096` (16 MiB) |
 | `compression` | LZ4 compression of large values | `true` |
-| `walArchive` | Existing directory for the WAL archive, for point-in-time recovery | none |
+| `walArchive` | Existing directory for the WAL archive, for point-in-time recovery; a missing directory is an error when connecting | none |
 | `keepAlive` | Keep a named in-memory database until the process ends or `stopKeepAlive()` is called | `false` |
 | `socketTimeout` | TCP read timeout for server connections (`jdbc:jadeite:tcp://...`), in milliseconds (`0` = no limit; 0.5.0) | `0` |
 

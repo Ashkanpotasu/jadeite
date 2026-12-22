@@ -20,6 +20,12 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - Row-level locks are keyed by `(table_id, key)` so identically named tables with the same primary keys in different schemas do not block each other.
   - **JDBC, Flyway & Liquibase:** `Connection.setSchema`/`getSchema`, schema-qualified `DatabaseMetaData` (`getIndexInfo` carries `TABLE_SCHEM` over protocol 23, `getPrimaryKeys`/`getImportedKeys`/`getExportedKeys`/`getCrossReference`, `getProcedures`/`getProcedureColumns`/`getFunctionColumns`), `supportsSchemasInProcedureCalls()` and `supportsSchemasInIndexDefinitions()` now return `true`, and multi-schema support in the Flyway and Liquibase plugins.
 
+### Changed
+
+- **Missing WAL archive directory:** opening a database file with `walArchive` (Rust: `Options::wal_archive`) set to a path that does not exist or is not a
+  directory now fails at once (`58030`) and creates no database file. Before, the database opened, commits succeeded, and nothing was archived; only an
+  explicit `checkpoint()` reported it. Create the directory before connecting. In server mode the server still creates it.
+
 ## [0.9.0] – 2026-12-21
 
 Focus: SQL and PL/pgSQL functions, triggers, procedures and `CallableStatement`, `BACKUP TO`, Spring Boot driver auto-detection, and faster bulk inserts and updates.

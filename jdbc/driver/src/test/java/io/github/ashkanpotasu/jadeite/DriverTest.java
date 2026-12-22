@@ -1649,6 +1649,16 @@ class DriverTest {
     }
 
     @Test
+    void missingWalArchiveDirectoryIsAnErrorAtConnect() {
+        Path file = dir.resolve("no-archive.jdt");
+        SQLException e = assertThrows(SQLException.class,
+                () -> DriverManager.getConnection("jdbc:jadeite:" + file + ";walArchive=" + dir.resolve("missing")));
+        assertEquals("58030", e.getSQLState());
+        assertTrue(e.getMessage().contains("does not exist"), e.getMessage());
+        assertFalse(Files.exists(file));
+    }
+
+    @Test
     void pointInTimeRecovery() throws Exception {
         Path archive = Files.createDirectory(dir.resolve("archive"));
         Path file = dir.resolve("pitr.jdt");

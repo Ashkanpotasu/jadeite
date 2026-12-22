@@ -121,6 +121,6 @@ supported); Jadeite never silently does something different.
     - It needs a backup made with the same encryption. A decrypted or re-keyed backup starts a new history that the old archive does not fit.
     - The archive receives transactions at checkpoints, so the newest ones are only in the database's own WAL until
       the next checkpoint. `checkpoint()` archives them at once. A long-running reader can delay this.
-    - If writing to the archive fails, commits still succeed and the WAL grows until a later write works. An explicit `checkpoint()` reports the error.
+    - The archive directory must exist when the database is opened. If a later write to the archive fails, commits still succeed and the WAL grows until a later write works. An explicit `checkpoint()` reports the error.
     - A restore point stays even if its transaction is rolled back, as in PostgreSQL. `pg_create_restore_point` works only in the select list
       of a plain `SELECT`.

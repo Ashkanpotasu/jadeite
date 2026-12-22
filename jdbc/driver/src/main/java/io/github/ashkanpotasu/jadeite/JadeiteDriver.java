@@ -30,7 +30,7 @@ import java.util.logging.Logger;
  *   <li>{@code busyTimeout} – ile milisekund czekać na zakończenie cudzej transakcji piszącej (domyślnie 10000),</li>
  *   <li>{@code cachePages} – rozmiar cache w stronach po 4 KiB (domyślnie 4096 = 16 MiB),</li>
  *   <li>{@code compression} – kompresja dużych wartości, {@code true} (domyślnie) albo {@code false},</li>
- *   <li>{@code walArchive} – katalog archiwum WAL do odtwarzania z dokładnością do transakcji ({@link #restore}),</li>
+ *   <li>{@code walArchive} – istniejący katalog archiwum WAL do odtwarzania z dokładnością do transakcji ({@link #restore}),</li>
  *   <li>{@code keepAlive} – tylko nazwana baza w pamięci: {@code true} trzyma ją do końca procesu, także bez połączeń
  *       (wcześniej: {@link JadeiteConnection#stopKeepAlive}).</li>
  * </ul>
@@ -290,7 +290,7 @@ public final class JadeiteDriver implements Driver {
                 {"busyTimeout", "Milliseconds to wait for another write transaction (default 10000)"},
                 {"cachePages", "Page cache size in 4 KiB pages (default 4096)"},
                 {"compression", "Compress large values (default true)"},
-                {"walArchive", "Directory for archived WAL segments (point-in-time recovery)"},
+                {"walArchive", "Existing directory for archived WAL segments (point-in-time recovery)"},
                 {"keepAlive", "Keep a named in-memory database (jdbc:jadeite:mem:<name>) until the JVM exits (default false)"},
                 {"serverPassword", "Password of the JadeiteServer (tcp:// connections)"},
                 {"tls", "Connect with TLS (tcp:// connections, default false)"},
