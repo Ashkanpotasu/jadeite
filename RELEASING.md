@@ -76,7 +76,7 @@ Co zawiera każda wersja: [CHANGELOG.md](CHANGELOG.md) (także na stronie <https
 | 0.2.0 | 11 grudnia 2026 | baza w pamięci, savepointy, `TRUNCATE`, widoki (zapis przez widoki, widoki zmaterializowane), podpowiedzi w błędach |
 | 0.1.0 | 11 grudnia 2026 | pierwsze wydanie: fazy 1–8, sterownik JDBC z Hibernate, Flyway i Liquibase |
 
-Limit Maven Central dla `io.github.ashkanpotasu` (od 22 grudnia 2026, wyjątek dla projektów open source): **16 wydań, 300 MB i 1000 plików miesięcznie**; jedno wydanie ma ok. 17 MB, limit liczy się
+Limit Maven Central dla `io.github.ashkanpotasu` (od 22 grudnia 2026, wyjątek dla projektów open source): **16 wydań, 300 MB i 1000 plików miesięcznie**; jedno wydanie ma ok. 31 MB (0.9.0; 0.1.0 miało 14 MB), limit liczy się
 od nowa co miesiąc. Zmiana limitu: `central-support@sonatype.com`. Tag `v0.6.0` leży na osobnej gałęzi, nie na `main`, bo `main` miał już wtedy nowe funkcje.
 
 ## Platformy
