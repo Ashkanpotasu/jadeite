@@ -26,7 +26,7 @@ PostgreSQL knows but Jadeite does not support gives the error `0A000` (feature n
 | Named arguments | `make_interval(days => 3)`, `jsonb_set(..., create_if_missing => false)`, for built-in functions whose parameters have names in PostgreSQL (0.8.0) and your own functions (0.9.0) |
 | Binary text formats | `encode` / `decode` with `hex`, `base64`, `base64url`, `base32hex`, `escape` (0.8.0) |
 | Row comparisons | `(a, b) = (1, 2)`, `(a, b) IN ((1, 2), (3, 4))`, `(a, b) IN (SELECT ...)`, `(a, b) = (SELECT ...)`, `(a, b) > ($1, $2)`, `ROW(...)` (0.7.0) |
-| Transactions | `BEGIN` / `COMMIT` / `ROLLBACK`, savepoints (0.2.0), `SELECT ... FOR UPDATE` / `FOR SHARE` (`NOWAIT`, `SKIP LOCKED`, `OF`), row-level locks in JDBC transactions (0.7.0) |
+| Transactions | `BEGIN` / `COMMIT` / `ROLLBACK`, savepoints (0.2.0; they also undo schema changes and `SET`), `SELECT ... FOR UPDATE` / `FOR SHARE` (`NOWAIT`, `SKIP LOCKED`, `OF`), row-level locks in JDBC transactions (0.7.0) |
 | Schemas | Multiple schemas (0.10.0): `CREATE` / `ALTER RENAME` / `DROP SCHEMA [IF EXISTS] [CASCADE \| RESTRICT]` (including `public`), `ALTER ... SET SCHEMA`, `SET [LOCAL] search_path`, `current_schema()`, `current_schemas(bool)`, qualified `schema.object` names everywhere, schema pinning in views, JDBC `Connection.setSchema`/`getSchema`, Flyway and Liquibase multi-schema support |
 | Sessions | `SET`, `SET LOCAL`, `RESET`, `SHOW`: `search_path` (0.10.0), `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0) and the `hnsw.*` parameters |
 | Metadata | `information_schema` across all schemas (tables, columns, constraints, sequences, views, routines, triggers, collations...); JDBC `DatabaseMetaData` includes `getFunctions`, `getFunctionColumns`, `getProcedures`, `getProcedureColumns` (0.9.0) and schema-aware `getIndexInfo` / key metadata (0.10.0) |
@@ -42,6 +42,9 @@ cached per SQL text.
 `char(n)`, `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, `interval` (with fields and precision, e.g.
 `interval day to second(3)`), `json`, `jsonb`, `jsonpath`, `tsvector`, `tsquery`, `vector(n)`, `halfvec(n)`, `sparsevec(n)`,
 `bit(n)`, `bit varying(n)`, and arrays of any of them (0.3.0).
+
+Bit strings support `B'1010'` and `X'A5'` literals, `&`, `|`, `#`, `~`, `<<`, `>>`, `||`, `length`, `bit_count`, `get_bit`, `set_bit` and casts
+to and from integers.
 
 ### Arrays
 
@@ -145,11 +148,16 @@ PostgreSQL full-text search, checked against a real PostgreSQL 19 server:
   with the `@@` operator. Queries support phrases (`<->`), prefixes (`cat:*`) and weights.
 - **Ranking:** `ts_rank` and `ts_rank_cd`.
 - **Highlighting:** `ts_headline` with all its options.
+- **Editing vectors and queries:** `setweight`, `strip`, `ts_delete`, `ts_filter`, `numnode`, `querytree`, and the operators `||`, `&&` and `!!`.
 - **Configurations:** `simple` and 31 languages, as in PostgreSQL 19, using the latest Snowball stemmers. Polish
   has its own stop-word list, which PostgreSQL lacks.
 - **Indexes:** GIN on a `tsvector` column or on an expression such as `to_tsvector('polish', body)`.
 
 ```sql
+CREATE TABLE doc (id INT PRIMARY KEY, title TEXT, body TEXT, v TSVECTOR);
+CREATE INDEX ON doc USING gin (v);
+UPDATE doc SET v = setweight(to_tsvector('english', title), 'A') || to_tsvector('english', body);
+
 SELECT id, ts_headline('english', body, q)
 FROM doc, websearch_to_tsquery('english', 'cheap laptops -used') q
 WHERE v @@ q
@@ -176,7 +184,13 @@ CREATE TABLE item (id INT PRIMARY KEY, embedding VECTOR(3));
 CREATE INDEX ON item USING hnsw (embedding vector_cosine_ops);
 SET hnsw.ef_search = 100;
 SELECT id FROM item ORDER BY embedding <=> '[1,0.5,0.05]' LIMIT 5;
+
+SET hnsw.iterative_scan = relaxed_order;     -- with WHERE: keep searching until LIMIT rows are found
+SELECT id FROM item WHERE id > 1 ORDER BY embedding <=> '[1,0.5,0.05]' LIMIT 5;
 ```
+
+The index is used for `ORDER BY column <operator> value LIMIT n` when the operator matches the index's operator class. Without an index, the
+search reads the whole table.
 
 ## Storage and reliability
 
@@ -220,11 +234,11 @@ mostly from the Rust API. For H2 and SQLite through JDBC, see the [comparison](c
 | Operation | Throughput |
 |---|---|
 | SQL `INSERT`, one transaction | ~1,680,000 rows/s |
-| SQL `SELECT` by primary key | ~1,170,000 /s |
+| SQL `SELECT` by primary key | ~1,240,000 /s |
 | SQL `SELECT` by `UNIQUE` column | ~940,000 /s |
 | SQL `UPDATE` by primary key, one transaction | ~890,000 /s |
 | SQL `JOIN` 1M × 1M on the primary key | ~1,250,000 rows/s |
-| SQL `GROUP BY`, 100 groups | ~7,170,000 rows/s |
+| SQL `GROUP BY`, 100 groups | ~10,400,000 rows/s |
 | JDBC (Java 25): `INSERT` in one transaction / `SELECT` by primary key | ~980,000 / ~850,000 /s |
 | Autocommit `INSERT`: in memory / file `normal` / file `full` | ~510,000 / ~59,000 / ~260 /s |
 | Key–value `get`, 1 / 8 threads | ~1,410,000 / ~3,660,000 /s |

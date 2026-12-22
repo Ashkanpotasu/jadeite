@@ -1,12 +1,56 @@
 # Wyniki wydajności
 
 Historia pomiarów przeniesiona z `CLAUDE.md` 15 grudnia 2026; nie trzeba jej czytać na starcie. Nowe sesje dopisuj na końcu, a aktualne
-liczby także w `README.md`. „Zadanie 9/10” w opisach to numery z [`history.md`](history.md).
+liczby silnika w tabeli poniżej i na stronie (`site/docs/features.md`, `site/docs/comparison.md`). „Zadanie 9/10” w opisach to numery z [`history.md`](history.md).
 
 Polecenie: `cargo run --release --example bench` (1 mln kluczy 8 B, wartości 100 B, cache 128 MiB).
 
 Maszyna: MacBook Air właściciela (Apple Silicon). Wyniki są zaszumione (±10%) – porównania
 „przed/po” rób naprzemiennymi przebiegami obu wersji, po 5 razy, i bierz medianę.
+
+## Aktualne wyniki silnika
+
+Tabela przeniesiona z `README.md` 22 grudnia 2026. Liczby pochodzą z różnych sesji (najstarsze sprzed 0.6.0), więc do porównań „przed/po” służą sesje niżej, nie ta tabela.
+
+| Operacja | op/s |
+|---|---|
+| insert sekwencyjny (1 transakcja) | ~3 170 000 |
+| insert losowy (1 transakcja) | ~1 370 000 |
+| get losowy, 1 wątek | ~1 410 000 |
+| get losowy, 8 wątków | ~3 660 000 |
+| pełny skan | ~18 100 000 |
+| autocommit, `SyncMode::Full` (fsync przy każdym commicie) | ~250 |
+| autocommit, `SyncMode::Full`, 8 wątków (group commit) | ~1 000 |
+| autocommit, `SyncMode::Normal` | ~118 000 |
+| odczyt strony spoza cache: zwykła / zaszyfrowana baza | ~660 000 / ~330 000 |
+| kopia zapasowa online: zwykła / zaszyfrowana baza | ~3 200 / ~1 300 MiB/s |
+| dokumenty JSON 2 KB: zapis bez / z kompresją | ~908 / ~804 MiB/s (plik 393 → 79 MiB) |
+| dokumenty JSON 64 KiB: odczyt spoza cache bez / z kompresją | ~90 000 / ~65 000 (plik 133 → 39 MiB) |
+| SQL: INSERT (1 transakcja) | ~1 680 000 |
+| SQL: INSERT z `IDENTITY` i losowym `UNIQUE` (1 transakcja) | ~990 000 |
+| SQL: SELECT po kluczu głównym | ~1 240 000 |
+| SQL: SELECT po kolumnie `UNIQUE` | ~940 000 |
+| SQL: SELECT zakresu 20 wierszy przez indeks | ~88 000 |
+| SQL: `ORDER BY k DESC LIMIT 20` przez indeks | ~120 000 |
+| SQL: UPDATE po kluczu głównym (1 transakcja) | ~890 000 |
+| SQL: GROUP BY, 100 grup | ~10 400 000 wierszy/s |
+| SQL: JOIN 1 mln × 1 mln wierszy (po kluczu / tablica skrótów) | ~1 250 000 / ~1 070 000 wierszy/s |
+| SQL: UNION 2 × 1 mln wierszy | ~3 930 000 wierszy/s |
+| SQL: `row_number()` w 100 grupach | ~1 960 000 wierszy/s |
+| SQL: `generate_series` | ~30 100 000 wierszy/s |
+| SQL: LATERAL `jsonb_array_elements_text` | ~14 100 000 elementów/s |
+| SQL: SELECT przez indeks na wyrażeniu `(body->>'email')` | ~605 000 |
+| SQL: `CREATE INDEX ... USING gin` na `tsvector` (100 tys. dokumentów po 10 słów) | ~262 000 dokumentów/s |
+| SQL: `v @@ 'słowo'` przez indeks GIN (~100 trafień na zapytanie) | ~12 500 zapytań/s |
+| SQL: INSERT `vector(128)` (1 transakcja) | ~585 000 |
+| SQL: `ORDER BY v <-> $1 LIMIT 10` bez indeksu, 128 wymiarów | ~2 990 000 wierszy/s |
+| SQL: `CREATE INDEX ... USING hnsw` (100 tys. × `vector(128)`, `m = 16`, `ef_construction = 64`) | ~2 000 wierszy/s (~50 s) |
+| SQL: `ORDER BY v <-> $1 LIMIT 10` przez HNSW, `ef_search` 40 / 200 | ~4 000 / ~1 060 zapytań/s |
+| SQL: INSERT / DELETE `vector(128)` z indeksem HNSW | ~1 200 / ~500 |
+| SQL autocommit INSERT: baza w pamięci / plik `Normal` / plik `Full` | ~510 000 / ~59 000 / ~260 |
+| JDBC (Java 25): INSERT w 1 transakcji / SELECT po kluczu głównym | ~980 000 / ~850 000 |
+
+## Historia pomiarów
 
 Pomiary z różnych dni się różnią (temperatura, obciążenie) – porównuj tylko kolumny z jednej sesji.
 

@@ -58,7 +58,7 @@ try (Connection c = DriverManager.getConnection("jdbc:jadeite:./data/app.jdt")) 
 | `busyTimeout` | How long a writer waits for another writer, in milliseconds | `10000` |
 | `cachePages` | Page cache size (4 KiB pages) | `4096` (16 MiB) |
 | `compression` | LZ4 compression of large values | `true` |
-| `walArchive` | Directory of the WAL archive for point-in-time recovery | none |
+| `walArchive` | Existing directory for the WAL archive, for point-in-time recovery | none |
 | `keepAlive` | Keep a named in-memory database until the process ends or `stopKeepAlive()` is called | `false` |
 | `socketTimeout` | TCP read timeout for server connections (`jdbc:jadeite:tcp://...`), in milliseconds (`0` = no limit; 0.5.0) | `0` |
 
@@ -133,6 +133,7 @@ long n = jc.lastCommit();                   // number of the last committed tran
 // point-in-time recovery (URL with ;walArchive=archive)
 JadeiteDriver.restore(Path.of("restored.jdt"), Path.of("./backup/app.jdt"), Path.of("archive"),
         RestoreTarget.time(Instant.parse("2026-12-24T18:00:00Z")), null);
+JadeiteDriver.pruneArchive(Path.of("archive"), Path.of("./backup/newer.jdt"), null);  // drop segments older than a newer backup
 ```
 
 The backup is also a SQL statement (0.9.0), so no `unwrap` is needed:
@@ -218,5 +219,4 @@ tx.execute("UPDATE users SET name = 'Bob' WHERE id = 1", &[])?;
 tx.commit()?;                                // dropping tx without commit rolls back
 ```
 
-`Db` is `Send + Sync`; share it between threads with `Arc<Db>`. There is also a key–value API
-(`put`, `get`, `range`, `prefix`) with its own tree in the same file.
+The [Rust guide](rust.md) covers sessions, the key–value API, encryption, backups and point-in-time recovery.

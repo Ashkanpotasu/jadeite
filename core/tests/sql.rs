@@ -3727,7 +3727,7 @@ fn full_text_search() {
         ("SELECT !! 'a'::tsquery, 'a'::tsquery && 'b' <-> 'c', 'a'::tsquery || 'b'::tsquery", "!'a'|( 'a' & 'b' ) <-> 'c'|'a' | 'b'"),
         ("SELECT 5 & 3, 5 | 3, 5 # 3, 1 << 4, -16 >> 2, 1::smallint | 2::smallint", "1|7|6|16|-4|3"),
         ("SELECT 1 | 2 & 3, 3::bigint << 40", "3|3298534883328"),
-        // przykład z README: polski stemmer i własna lista stop-słów
+        // polski stemmer i własna lista stop-słów
         ("SELECT websearch_to_tsquery('polish', 'tanie laptopy -używany')", "'tan' & 'laptop' & !'używan'"),
         ("SELECT to_tsvector('polish', 'Sprzedam tani laptop, prawie nieużywany') @@ websearch_to_tsquery('polish', 'tanie laptopy -używany')", "true"),
         // zwykła funkcja w FROM: jeden wiersz, kolumna nazwana jak funkcja albo jak alias

@@ -1077,7 +1077,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   odczyt płaciłby za rozpakowanie bez zysku). `Options::compression = false` dotyczy tylko nowych zapisów; stare skompresowane
   wartości dalej się czytają. `unpack` przed alokacją sprawdza długość (≤ 1 GiB i ≤ 256 × rozmiar strumienia).
   `check_integrity` rozpakowuje każdą skompresowaną wartość. Razem z szyfrowaniem rozmiar zajętego miejsca zdradza
-  ściśliwość danych (atak typu CRIME, gdy w jednej wartości są sekret i dane atakującego) – udokumentowane w README.
+  ściśliwość danych (atak typu CRIME, gdy w jednej wartości są sekret i dane atakującego) – udokumentowane na stronie (`limitations.md`).
 
 ### Znane ograniczenia
 - JDBC: brak nazwanych parametrów wejściowych i rejestracji `OUT` po nazwie w `CallableStatement` (`{call ...}`, `{? = call ...}`, `OUT`/`INOUT` i `getXxx(String)` działają od 0.9.0, 21j), wyników przewijanych
@@ -1163,7 +1163,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 
 ### Wydajność
 
-Pełna historia pomiarów: [`docs/benchmarks.md`](docs/benchmarks.md), aktualne liczby w `README.md`. Zasady:
+Pełna historia pomiarów: [`docs/benchmarks.md`](docs/benchmarks.md), aktualne liczby silnika w tabeli na jego początku i na stronie (`features.md`, `comparison.md`). Zasady:
 - Wyniki są zaszumione (±10%) i zależą od dnia: porównuj starą i nową wersję naprzemiennie, po 5 przebiegów, i bierz medianę.
 - `jdbc/benchmark` rozgrzewa Javę 15 rundami (`WARM_UP`, od 20i; nie zmniejszać). Przy 3 pierwsze odczyty po zapisie pokazywały fałszywe ±10%, gdy zmieniła się droga zapisu (20h). Wyników sprzed 20i nie porównuj
   z nowymi wprost.
@@ -1171,7 +1171,7 @@ Pełna historia pomiarów: [`docs/benchmarks.md`](docs/benchmarks.md), aktualne 
   między kompilacjami tego samego kodu. Podejrzany wynik sprawdź w osobnej pętli na kilka sekund, zanim uznasz go za regresję.
 - `Value` ma mieć 32 B, `Bound` 40 B; nie powiększaj `State`, `Query` ani `Accumulator` – rzadkie warianty w `Box`.
 - `jdbc/benchmark` nie obejmuje wszystkiego: przed wydaniem porównaj też `core/examples/bench.rs` z poprzednią wersją (w 20l wykrył, że `ORDER BY ... DESC LIMIT` zwolniło o 18% po 20i).
-- Optymalizacje zawsze mierz i zapisuj nowe wyniki w `docs/benchmarks.md` i w README.
+- Optymalizacje zawsze mierz i zapisuj nowe wyniki w `docs/benchmarks.md`, a gdy zmieniają podawane liczby, także na stronie; w README tylko, gdy zmienia się wiersz jego krótkiej tabeli.
 
 ## Zasady pracy
 
@@ -1192,9 +1192,11 @@ Pełna historia pomiarów: [`docs/benchmarks.md`](docs/benchmarks.md), aktualne 
   zamykanie zasobów), a potem dodaj testy, że nowa zachowuje się tak samo. W 20h zielone testy nie wykryły czterech takich różnic w `executeBatch`.
 - Generator losowy w testach jest deterministyczny (xorshift) – testy muszą być powtarzalne.
 - Po każdej zmianie struktury uruchamiaj `check_integrity()` w testach.
-- Aktualizuj `README.md` i ten plik po zakończeniu fazy lub zmianie decyzji.
+- Aktualizuj ten plik po zakończeniu fazy lub zmianie decyzji.
+- **`README.md` jest po angielsku i ma zostać krótki** (decyzja właściciela, 22 grudnia 2026): wizytówka na GitHubie, ok. 150 linii. Szczegóły funkcji, ograniczenia i przykłady
+  idą na stronę (`site/docs/`, API Rusta w `rust.md`), nie do README. README zmieniaj przy nowym wydaniu (numer wersji) albo gdy przestaje być prawdziwe.
 - **Każda zmiana widoczna dla użytkownika** (nowa funkcja, zmiana API, poprawka błędu) trafia od razu do `CHANGELOG.md`
   (po angielsku, sekcja `## [X.Y.Z] – unreleased`, podsekcje `Added` / `Changed` / `Fixed` / `Removed`, format Keep a Changelog).
-  Nowa funkcja lub ograniczenie – także strona `site/docs/` (`features.md`, `limitations.md`). Strona i changelog są po angielsku,
+  Nowa funkcja lub ograniczenie – także strona `site/docs/` (`features.md`, `limitations.md`). Strona, changelog i README są po angielsku,
   reszta dokumentacji po polsku (decyzja właściciela, grudzień 2026). Sprawdzenie: `mkdocs build --strict -f site/mkdocs.yml`
   (zależności w `site/requirements.txt`).

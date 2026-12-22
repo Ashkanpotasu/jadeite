@@ -16,7 +16,7 @@ supported); Jadeite never silently does something different.
   patterns like `(a*)*b` can be slow (results still match PostgreSQL).
   Without a year in a `to_date`/`to_timestamp`
   pattern PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008`. In SQL/JSON path, the `id` values from `.keyvalue()` number
-  the objects from 0, while PostgreSQL derives them from its internal storage layout. Aggregate `ORDER BY` is not implemented for window functions (`0A000`).
+  the objects from 0, while PostgreSQL derives them from its internal storage layout. There is no `jsonb_set_lax`. Aggregate `ORDER BY` is not implemented for window functions (`0A000`).
 - **User-defined functions** (0.9.0): `LANGUAGE sql` or `LANGUAGE plpgsql`. A function returning several columns works only in `FROM`, not in the select list. All its rows are collected in memory first.
   `RETURNS record` needs `OUT` parameters (no column definition list in the query), and a set-returning function of your own cannot be used in `INSERT ... VALUES`. Renaming or dropping a column of a table
   does not update the views that read it through a function returning rows of that table; recreate such views.
@@ -44,10 +44,12 @@ supported); Jadeite never silently does something different.
   cannot contain a `timestamptz` literal without an offset (`0A000`). In Rust, a `Value` printed outside a query is always in UTC. There is no `time with time zone` type and no `pg_timezone_names` view. Time zone rules are part of the library: if a new
   version changes the rules of a zone, recreate indexes on `AT TIME ZONE` expressions that use it.
 - **Special values:** `interval` has no infinity, and `numeric` has no `NaN` or infinity.
+- **Bit strings:** no `substring`, `overlay` or `position`.
 - **Collations** (0.8.0): no `libc` provider, no custom ICU `rules` and `ALTER COLLATION` supports only `SET SCHEMA` (0.10.0). `LIKE`, `position` and `replace` with a
   nondeterministic (case-insensitive) collation compare piece by piece, so they are slow on long text and do not use an index. Regular
   expressions and `ILIKE` reject such collations, as in PostgreSQL.
-- **`SET`** supports `search_path` (0.10.0), `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0) and the `hnsw.*` parameters.
+- **Rows as values** are not supported: `(a, b)` works only in comparisons, not in a `SELECT` list, `GROUP BY` or `ORDER BY`.
+- **`SET`** supports `search_path` (0.10.0), `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0) and the `hnsw.*` parameters. `SHOW ALL` is not supported.
 - **Size limits:** a primary key or index key is at most 512 bytes; a value is at most 1 GiB and is held in memory
   whole (no BLOB streaming).
 
@@ -57,13 +59,17 @@ supported); Jadeite never silently does something different.
   (0.5.0); GIN and HNSW do not take these options.
 - **Partial indexes** are used when the query's `WHERE` clearly contains the index condition. PostgreSQL also
   proves implications such as `x > 10` ⇒ `x > 5`.
+- **Foreign keys** can refer only to a unique index on plain columns without `WHERE`.
 - **GIN:**
     - Indexes one column or expression only.
     - `OR` between separate `WHERE` conditions does not use the index (`v @@ 'a | b'` does).
     - Indexes are larger than PostgreSQL's, because row lists are not compressed.
+    - No `fastupdate` and no operator class parameters.
+- **Vectors:** no IVFFlat indexes.
 - **HNSW:**
     - Results are approximate, as in pgvector.
     - The build is single-threaded.
+    - The memory limit of `hnsw.iterative_scan` is approximate.
     - Pages of deleted nodes are reused, and return to the file on `VACUUM`, `DROP INDEX`, or `DELETE` without `WHERE`.
     - With a very small `m` (2 to 4), a few rows can become unreachable after many deletes; `REINDEX` restores them.
     - An index built before 0.8.0 can miss a small group of nearly identical vectors far from all others, until you run `REINDEX`.
@@ -75,14 +81,15 @@ supported); Jadeite never silently does something different.
   transaction writes at a time. A transaction that starts writing next to row locks younger than one second waits up to that second.
   Rows of a table without a primary key, of a view or of a subquery, more than 10,000 rows in one transaction, and `FOR UPDATE` in a
   SERIALIZABLE transaction or in a Rust `db.begin()` transaction lock the whole database until commit.
-- **Rows as values** are not supported: `(a, b)` works only in comparisons, not in a `SELECT` list, `GROUP BY` or `ORDER BY`.
 - **A long-running reader** keeps the WAL file growing until it finishes.
 - **`ORDER BY ... LIMIT` over a join** stops early only when all `ORDER BY` columns come from one table, an index gives their order, and the
   table is joined with `INNER` or `LEFT JOIN`. Otherwise all matching rows are joined and sorted first.
 
 ## JDBC
 
-- **Not yet supported:** named input parameters and `registerOutParameter(String, ...)` (`{call ...}`, `{? = call ...}`, `IN`/`OUT`/`INOUT` and `getXxx(String)` are supported since 0.9.0), scrollable and updatable result sets.
+- **Not yet supported:** named input parameters and `registerOutParameter(String, ...)` (`{call ...}`, `{? = call ...}`, `IN`/`OUT`/`INOUT` and `getXxx(String)` are supported since 0.9.0), scrollable and updatable result sets, and `{fn ...}` escapes.
+- **Liquibase:** no `createProcedure` and `createTrigger` changes; create procedures and triggers in `<sql splitStatements="false">`. `diff` is not tested,
+  and `generateChangelog` only in basic use.
 - **`Blob` and `Clob`** (0.6.0) are in-memory copies of the whole value, not a stream from the file; changes reach the database only through
   `setBlob` / `setClob`.
 - **`Statement.cancel` and `setQueryTimeout`** (0.6.0) do not interrupt an in-memory sort (the statement stops right after it),
@@ -105,10 +112,15 @@ supported); Jadeite never silently does something different.
 
 - **Encryption is chosen when a database is created.** To encrypt or decrypt an existing database, make a backup
   with the new setting and replace the file.
+- **Page signatures** of an encrypted database detect modified and swapped pages, but not a page replaced with its own older version.
+- **Compression** applies to each large value (over about 1 KB) separately. Tree pages are not compressed.
 - **Compression and encryption together** reveal how well data compresses. If you store secrets in the same value
   as data supplied by an attacker, you can turn compression off.
 - **Backups** are page-for-page copies, the same size as the database.
 - **Point-in-time recovery:**
-    - It needs a backup made with the same encryption.
+    - It needs a backup made with the same encryption. A decrypted or re-keyed backup starts a new history that the old archive does not fit.
     - The archive receives transactions at checkpoints, so the newest ones are only in the database's own WAL until
-      the next checkpoint.
+      the next checkpoint. `checkpoint()` archives them at once. A long-running reader can delay this.
+    - If writing to the archive fails, commits still succeed and the WAL grows until a later write works. An explicit `checkpoint()` reports the error.
+    - A restore point stays even if its transaction is rolled back, as in PostgreSQL. `pg_create_restore_point` works only in the select list
+      of a plain `SELECT`.

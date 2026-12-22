@@ -36,7 +36,7 @@ i zatwierdzić wynik; CI (`rust`, Linux x64) sprawdza, że plik jest aktualny.
 ## Wydanie
 
 0. **Historia zmian i strona.** W `CHANGELOG.md` zmień nagłówek `## [X.Y.Z] – unreleased` na datę wydania i popraw link
-   na dole (`compare/vA...vB`, nowa wersja → `releases/tag/vX.Y.Z`); na stronie (`site/docs/index.md`, `getting-started.md`)
+   na dole (`compare/vA...vB`, nowa wersja → `releases/tag/vX.Y.Z`); na stronie (`site/docs/index.md`, `getting-started.md`, `rust.md`) i w `README.md`
    wpisz nową wersję w przykładach zależności. Po pushu na `main` workflow `site` sam publikuje stronę.
 1. Wersja w tagu, bez `-SNAPSHOT` (CI ustawia ją w pom-ach na czas budowania; w repozytorium zostaje `-SNAPSHOT`).
    Sterownik czyta wersję z pom-a (`version.properties` filtrowany przez Mavena), więc `DatabaseMetaData` sam pokaże wersję z taga.
