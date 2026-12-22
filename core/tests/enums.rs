@@ -84,14 +84,17 @@ fn enum_crud_ordering_and_casts() {
 
     // Funkcje enum_first / enum_last / enum_range
     assert_eq!(rows(&db, "SELECT enum_first(NULL::mood), enum_last(NULL::mood)"), ["sad|happy"]);
-    assert_eq!(rows(&db, "SELECT enum_first(NULL::empty_enum), enum_last(NULL::empty_enum), enum_range(NULL::empty_enum)"), ["NULL|NULL|{}"]);
+    assert_eq!(query_err_code(&db, "SELECT enum_first(NULL::empty_enum)"), "55000");
+    assert_eq!(query_err_code(&db, "SELECT enum_last(NULL::empty_enum)"), "55000");
+    assert_eq!(rows(&db, "SELECT enum_range(NULL::empty_enum)"), ["{}"]);
     assert_eq!(rows(&db, "SELECT enum_range(NULL::mood)"), ["{sad,ok,happy}"]);
     assert_eq!(rows(&db, "SELECT enum_range('ok'::mood, 'happy'::mood)"), ["{ok,happy}"]);
     assert_eq!(rows(&db, "SELECT enum_range('happy'::mood, 'sad'::mood)"), ["{}"]);
     assert_eq!(rows(&db, "SELECT enum_range(NULL::mood, 'ok'::mood)"), ["{sad,ok}"]);
     assert_eq!(rows(&db, "SELECT enum_range('ok'::mood, NULL::mood)"), ["{ok,happy}"]);
-    assert_eq!(query_err_code(&db, "SELECT enum_first(NULL)"), "42P18");
-    assert_eq!(query_err_code(&db, "SELECT enum_range(NULL, NULL)"), "42P18");
+    assert_eq!(query_err_code(&db, "SELECT enum_first(NULL)"), "42883");
+    assert_eq!(query_err_code(&db, "SELECT enum_range(NULL)"), "42883");
+    assert_eq!(query_err_code(&db, "SELECT enum_range(NULL, NULL)"), "42883");
     assert_eq!(query_err_code(&db, "SELECT enum_range('sad'::mood, 'red'::color)"), "42883");
 
     db.check_integrity().unwrap();

@@ -19,7 +19,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (22 grudnia 2026): `v0.9.0` (`34046f6`) zatwierdzone i otagowane. Wersje w repozytorium podbite na `0.10.0-SNAPSHOT` (Java) i `0.10.0` (crate-y), otwarta sekcja `## [0.10.0] – unreleased` w `CHANGELOG.md`. Krok `22a` (wiele schematów, format 25, protokół 23) i `22b1` (typy `ENUM`, format 26, protokół 24; czeka na `enums.expected` z CI `postgres`) zrobione. Następny: `22b2` (`CREATE DOMAIN`, ten sam format 26).
+Stan (22 grudnia 2026): `v0.9.0` (`34046f6`) zatwierdzone i otagowane. Wersje w repozytorium podbite na `0.10.0-SNAPSHOT` (Java) i `0.10.0` (crate-y), otwarta sekcja `## [0.10.0] – unreleased` w `CHANGELOG.md`. Krok `22a` (wiele schematów, format 25, protokół 23) i `22b1` (typy `ENUM`, format 26, protokół 24; `enums.expected` zweryfikowane na PG 19: 3 663/3 663) zrobione. Następny: `22b2` (`CREATE DOMAIN`, ten sam format 26).
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:

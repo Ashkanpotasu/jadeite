@@ -58,9 +58,9 @@ pub enum ArrayFn {
     Sort,
     Shuffle,
     Sample,
-    /// `enum_first(anyenum)`: pierwsza etykieta enuma (albo NULL dla pustego).
+    /// `enum_first(anyenum)`: pierwsza etykieta enuma (`55000` dla pustego).
     EnumFirst(u32),
-    /// `enum_last(anyenum)`: ostatnia etykieta enuma (albo NULL dla pustego).
+    /// `enum_last(anyenum)`: ostatnia etykieta enuma (`55000` dla pustego).
     EnumLast(u32),
     /// `enum_range(anyenum)` / `enum_range(a, b)`: zwraca zakres etykiet enuma o tym `type_id`.
     EnumRange(u32),
@@ -766,7 +766,10 @@ pub fn eval_array(c: &ArrayCall, row: &[Value], cx: Subqueries) -> Result<Value>
                 return Err(sql_err("42704", format!("type with id {id} does not exist")));
             };
             let label = if matches!(c.f, ArrayFn::EnumFirst(_)) { def.labels.first() } else { def.labels.last() };
-            Ok(label.map(|l| Value::Enum(std::sync::Arc::clone(l))).unwrap_or(Value::Null))
+            let Some(label) = label else {
+                return Err(sql_err("55000", format!("enum {} contains no values", def.display_name())));
+            };
+            Ok(Value::Enum(std::sync::Arc::clone(label)))
         }
         ArrayFn::EnumRange(id) => {
             let Some(def) = super::enum_type::get(*id) else {

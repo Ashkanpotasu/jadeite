@@ -1,0 +1,47 @@
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');	
+CREATE TYPE color AS ENUM ('red', 'green', 'blue');	
+CREATE TYPE empty_enum AS ENUM ();	
+CREATE TYPE mood AS ENUM ('x');	ERROR 42710
+CREATE TYPE dup_enum AS ENUM ('a', 'a');	ERROR 42710
+CREATE TABLE mood (id int);	ERROR 42710
+CREATE TABLE person (id int PRIMARY KEY, m mood NOT NULL, c color);	
+INSERT INTO person VALUES (1, 'happy', 'blue'), (2, 'sad', NULL), (3, 'ok', 'red');	
+INSERT INTO person VALUES (4, 'unknown', 'red');	ERROR 22P02
+SELECT id, m FROM person ORDER BY m;	2|sad\n3|ok\n1|happy
+SELECT id FROM person WHERE m > 'sad' ORDER BY m;	3\n1
+SELECT mood 'happy', 'ok'::mood, CAST('sad' AS mood);	happy|ok|sad
+SELECT m::text, m::varchar(2) FROM person WHERE id = 2;	sad|sa
+SELECT 'ok'::text::mood;	ok
+SELECT 'sad'::mood = 'red'::color;	ERROR 42883
+SELECT 'sad'::mood::color;	ERROR 42846
+SELECT enum_first(NULL::mood);	sad
+SELECT enum_last(NULL::mood);	happy
+SELECT enum_first(NULL::empty_enum);	ERROR 55000
+SELECT enum_last(NULL::empty_enum);	ERROR 55000
+SELECT enum_range(NULL::empty_enum);	{}
+SELECT enum_range(NULL::mood);	{sad,ok,happy}
+SELECT enum_range('ok'::mood, 'happy'::mood);	{ok,happy}
+SELECT enum_range('happy'::mood, 'sad'::mood);	{}
+SELECT enum_range(NULL::mood, 'ok'::mood);	{sad,ok}
+SELECT enum_range('ok'::mood, NULL::mood);	{ok,happy}
+SELECT enum_first(NULL);	ERROR 42883
+SELECT enum_range(NULL, NULL);	ERROR 42883
+SELECT enum_range('sad'::mood, 'red'::color);	ERROR 42883
+ALTER TYPE mood ADD VALUE 'ecstatic' AFTER 'happy';	
+ALTER TYPE mood ADD VALUE IF NOT EXISTS 'happy';	
+ALTER TYPE mood ADD VALUE 'happy';	ERROR 42710
+ALTER TYPE mood ADD VALUE 'very_sad' BEFORE 'sad';	
+ALTER TYPE mood ADD VALUE 'x' BEFORE 'missing';	ERROR 22023
+SELECT enum_range(NULL::mood);	{very_sad,sad,ok,happy,ecstatic}
+ALTER TYPE mood RENAME VALUE 'very_sad' TO 'awful';	
+ALTER TYPE mood RENAME VALUE 'missing' TO 'z';	ERROR 22023
+ALTER TYPE mood RENAME VALUE 'ok' TO 'happy';	ERROR 42710
+SELECT enum_range(NULL::mood);	{awful,sad,ok,happy,ecstatic}
+SELECT data_type, udt_schema, udt_name FROM information_schema.columns WHERE table_name = 'person' AND column_name = 'm';	USER-DEFINED|public|mood
+SELECT count(*) FROM information_schema.user_defined_types;	0
+CREATE TYPE _under AS ENUM ('one', 'two');	
+CREATE TABLE ut (k _under, ks _under[]);	
+SELECT data_type, udt_name FROM information_schema.columns WHERE table_name = 'ut' ORDER BY ordinal_position;	USER-DEFINED|_under\nARRAY|__under
+DROP TYPE color;	ERROR 2BP01
+DROP TYPE color CASCADE;	
+DROP TYPE IF EXISTS color;	

@@ -1229,7 +1229,6 @@ impl<'a> Binder<'a> {
             ("enum_first" | "enum_last", 1) => {
                 let (arg, ty, _) = bound.remove(0);
                 match ty {
-                    Ty::Unknown => Err(sql_err("42P18", "could not determine polymorphic type because input has type unknown")),
                     Ty::Is(DataType::Enum(id)) => {
                         let f = if name == "enum_first" { arrayfn::ArrayFn::EnumFirst(id) } else { arrayfn::ArrayFn::EnumLast(id) };
                         let call = arrayfn::ArrayCall { f, args: vec![arg], collation: Collation::default() };
@@ -1241,7 +1240,6 @@ impl<'a> Binder<'a> {
             ("enum_range", 1) => {
                 let (arg, ty, _) = bound.remove(0);
                 match ty {
-                    Ty::Unknown => Err(sql_err("42P18", "could not determine polymorphic type because input has type unknown")),
                     Ty::Is(DataType::Enum(id)) => {
                         let elem = DataType::Enum(id);
                         let call = arrayfn::ArrayCall { f: arrayfn::ArrayFn::EnumRange(id), args: vec![arg], collation: Collation::default() };
@@ -1254,7 +1252,7 @@ impl<'a> Binder<'a> {
                 let r = bound.remove(1);
                 let l = bound.remove(0);
                 if matches!((l.1, r.1), (Ty::Unknown, Ty::Unknown)) {
-                    return Err(sql_err("42P18", "could not determine polymorphic type because input has type unknown"));
+                    return Err(sql_err("42883", "function enum_range(unknown, unknown) does not exist"));
                 }
                 let (l, r) = unify(l, r)?;
                 match (l.1, r.1) {
