@@ -280,9 +280,12 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
         }
         "domains" => {
             for d in &domains {
-                let st = d.root_type.storage_type();
-                let (data_type, udt_schema, udt_name) = type_names(st, &enums, &domains);
-                let (length, octets, precision, radix, scale, time, interval_type) = type_facets(st);
+                let bt = d.base_type;
+                let (mut data_type, udt_schema, udt_name) = type_names(bt, &enums, &domains);
+                if bt.element().is_some() {
+                    data_type = if udt_schema == "pg_catalog" { bt.base_name().into() } else { "USER-DEFINED".into() };
+                }
+                let (length, octets, precision, radix, scale, time, interval_type) = type_facets(bt);
                 let mut row = full(&d.schema, &d.name).to_vec();
                 row.push(text(data_type));
                 row.extend([length, octets].map(int));
@@ -541,12 +544,12 @@ pub fn view(p: &mut dyn PageRead, name: &str) -> Result<Option<(Table, Vec<Vec<V
 }
 
 /// `data_type`, `udt_schema` i `udt_name`. Typy pgvector są w PostgreSQL typami rozszerzenia (w schemacie `public`).
-/// Domeny rozpakowują się do typu bazowego (zgodnie z PostgreSQL).
+/// Same domeny są `USER-DEFINED`; widoki `domains`/`columns` rozpakowują je o jeden poziom (`d.base_type`).
 fn type_names(ty: DataType, enums: &[EnumDef], domains: &[DomainDef]) -> (String, String, String) {
     if let DataType::Domain(id) = ty
         && let Some(d) = domains.iter().find(|d| d.id == id)
     {
-        return type_names(d.root_type, enums, domains);
+        return ("USER-DEFINED".into(), d.schema.clone(), d.name.clone());
     }
     if let Some(DataType::Domain(id)) = ty.element()
         && let Some(d) = domains.iter().find(|d| d.id == id)
@@ -614,12 +617,12 @@ fn column_row(schema: &str, relation: &str, i: usize, c: &Column, identity: Opti
         _ => Value::Null,
     };
     let base_ty = match c.ty {
-        DataType::Domain(id) => domains.iter().find(|d| d.id == id).map_or(c.ty, |d| d.root_type.storage_type()),
+        DataType::Domain(id) => domains.iter().find(|d| d.id == id).map_or(c.ty, |d| d.base_type),
         t => t,
     };
     let (length, octets, precision, radix, scale, time, interval_type) = type_facets(base_ty);
     let mut row = full(schema, relation).to_vec();
-    let (data_type, udt_schema, udt_name) = type_names(c.ty, enums, domains);
+    let (data_type, udt_schema, udt_name) = type_names(base_ty, enums, domains);
     row.extend([text(&c.name), int(Some(i as u32 + 1)), default, yes(!c.not_null), text(data_type)]);
     row.extend([length, octets, precision, radix, scale, time].map(int));
     row.extend([interval_type, Value::Null]);

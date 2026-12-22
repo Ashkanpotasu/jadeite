@@ -1266,11 +1266,7 @@ impl<'a> Binder<'a> {
             ("current_date", 0) => constant(Value::Date(zone::to_local(started()).div_euclid(DAY) as i32), DataType::Date),
             ("enum_first" | "enum_last", 1) => {
                 let (arg, ty, _) = bound.remove(0);
-                let inner = match ty {
-                    Ty::Is(d) => Ty::Is(d.unwrap_domain()),
-                    t => t,
-                };
-                match inner {
+                match ty {
                     Ty::Is(DataType::Enum(id)) => {
                         let f = if name == "enum_first" { arrayfn::ArrayFn::EnumFirst(id) } else { arrayfn::ArrayFn::EnumLast(id) };
                         let call = arrayfn::ArrayCall { f, args: vec![arg], collation: Collation::default() };
@@ -1281,11 +1277,7 @@ impl<'a> Binder<'a> {
             }
             ("enum_range", 1) => {
                 let (arg, ty, _) = bound.remove(0);
-                let inner = match ty {
-                    Ty::Is(d) => Ty::Is(d.unwrap_domain()),
-                    t => t,
-                };
-                match inner {
+                match ty {
                     Ty::Is(DataType::Enum(id)) => {
                         let elem = DataType::Enum(id);
                         let call = arrayfn::ArrayCall { f: arrayfn::ArrayFn::EnumRange(id), args: vec![arg], collation: Collation::default() };
@@ -1301,11 +1293,7 @@ impl<'a> Binder<'a> {
                     return Err(sql_err("42883", "function enum_range(unknown, unknown) does not exist"));
                 }
                 let (l, r) = unify(l, r)?;
-                let unwrap_ty = |t: Ty| match t {
-                    Ty::Is(d) => Ty::Is(d.unwrap_domain()),
-                    t => t,
-                };
-                match (unwrap_ty(l.1), unwrap_ty(r.1)) {
+                match (l.1, r.1) {
                     (Ty::Is(DataType::Enum(id1)), Ty::Is(DataType::Enum(id2))) if id1 == id2 => {
                         let elem = DataType::Enum(id1);
                         let call = arrayfn::ArrayCall { f: arrayfn::ArrayFn::EnumRange(id1), args: vec![l.0, r.0], collation: Collation::default() };

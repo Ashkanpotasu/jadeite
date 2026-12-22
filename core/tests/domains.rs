@@ -150,10 +150,13 @@ fn domain_nesting_collation_enum_and_arrays() {
     db.execute("INSERT INTO ct VALUES (1, 'Hello'), (2, 'world')", &[]).unwrap();
     assert_eq!(rows(&db, "SELECT id FROM ct WHERE s = 'hello'"), ["1"]);
 
-    // Domena nad ENUM
+    // Domena nad ENUM (jak w PG 19, funkcje enum_* wymagają jawnego rzutowania na enum)
     db.execute("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')", &[]).unwrap();
     db.execute("CREATE DOMAIN good_mood AS mood CHECK (VALUE >= 'ok'::mood)", &[]).unwrap();
-    assert_eq!(rows(&db, "SELECT 'happy'::good_mood, enum_first(NULL::good_mood), enum_last(NULL::good_mood), enum_range(NULL::good_mood)"), ["happy|sad|happy|{sad,ok,happy}"]);
+    assert_eq!(query_err_code(&db, "SELECT enum_first(NULL::good_mood)"), "42883");
+    assert_eq!(query_err_code(&db, "SELECT enum_last(NULL::good_mood)"), "42883");
+    assert_eq!(query_err_code(&db, "SELECT enum_range(NULL::good_mood)"), "42883");
+    assert_eq!(rows(&db, "SELECT 'happy'::good_mood, enum_first(NULL::good_mood::mood), enum_last(NULL::good_mood::mood), enum_range(NULL::good_mood::mood)"), ["happy|sad|happy|{sad,ok,happy}"]);
     assert_eq!(query_err_code(&db, "SELECT 'sad'::good_mood"), "23514");
 
     // Domena nad tablicą + GIN
@@ -180,6 +183,22 @@ fn domain_nesting_collation_enum_and_arrays() {
     assert_eq!(rows(&db, "SELECT ARRAY[1, 2]::p_list"), ["{1,2}"]);
     assert_eq!(query_err_code(&db, "SELECT ARRAY[]::p_list"), "23514");
     assert_eq!(query_err_code(&db, "SELECT ARRAY[1, -1]::p_list"), "23514");
+
+    // information_schema: domeny i kolumny rozpakowują domenę o jeden poziom (jak PG 19)
+    assert_eq!(
+        rows(&db, "SELECT domain_name, data_type, udt_name FROM information_schema.domains WHERE domain_name IN ('d2', 'int_arr') ORDER BY domain_name"),
+        ["d2|USER-DEFINED|d1", "int_arr|integer[]|_int4"]
+    );
+    assert_eq!(
+        rows(&db, "SELECT data_type, domain_name, udt_name FROM information_schema.columns WHERE table_name = 'nt' AND column_name = 'v'"),
+        ["USER-DEFINED|d3|d2"]
+    );
+
+    // Jadeite nadal waliduje ALTER DOMAIN na tabelach z kolumną tablicy domen (p_nn[])
+    assert_eq!(err_code(&db, "ALTER DOMAIN p_nn ADD CONSTRAINT p_nn_max CHECK (VALUE <= 1)"), "23514");
+    db.execute("ALTER DOMAIN p_nn ADD CONSTRAINT p_nn_max CHECK (VALUE <= 1) NOT VALID", &[]).unwrap();
+    assert_eq!(err_code(&db, "ALTER DOMAIN p_nn VALIDATE CONSTRAINT p_nn_max"), "23514");
+    db.execute("ALTER DOMAIN p_nn DROP CONSTRAINT p_nn_max", &[]).unwrap();
 
     db.check_integrity().unwrap();
     drop(db);
