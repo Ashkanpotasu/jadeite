@@ -112,4 +112,4 @@ This is one machine and one synthetic workload, written by the author of Jadeite
 - **You need PostgreSQL wire-protocol tools.** Jadeite's server speaks its own protocol: psql and pgAdmin do not
   connect. JDBC tools such as DBeaver work with the driver JAR.
 - **You run Java older than 17** (before 0.7.0: older than 22).
-- **You need features from the [limitations](limitations.md) list**, such as partitioning, generated columns or `pg_catalog`.
+- **You need features from the [limitations](limitations.md) list**, such as partitioning, `COPY` or `pg_catalog`.

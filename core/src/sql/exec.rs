@@ -19,7 +19,7 @@ use super::ddl::{self, join_names};
 use super::domain::{self, BoundDomainLevel, DomainMap};
 use super::enum_type::{self, EnumMap};
 use super::matview;
-use super::expr::{Binder, Bound, Lookup, Merged, RunSubquery, ScopeTable, Session, Subqueries, Subquery, Ty, assign, eval, eval_bool, typed};
+use super::expr::{Binder, Bound, Lookup, Merged, RunSubquery, ScopeTable, Session, Subqueries, Subquery, Ty, assign, eval, eval_bool, in_schema, typed};
 use super::foreign::{self, Deferred, Effects};
 use super::parser::{ChangeKind, Parsed, PlanKey, SharedChange, SharedPlan};
 use super::routine::{self, Host, InUse};
@@ -1070,6 +1070,69 @@ pub(super) fn failing_row(row: &[Value]) -> String {
     format!("Failing row contains ({}).", row.iter().map(cut).collect::<Vec<_>>().join(", "))
 }
 
+/// Wyrażenia kolumn generowanych. Liczy się je z gotowego wiersza: po wyzwalaczach `BEFORE`, a przed NOT NULL, CHECK i kluczami.
+/// **Każda droga zapisu wierszy musi to zrobić**, a do zmienianych kolumn dopisać zależne ([`Table::add_generated`]).
+#[derive(Default)]
+pub(crate) struct Generated {
+    list: Vec<(usize, Bound)>,
+    calls: bool,
+}
+
+impl Generated {
+    /// `touched` = zmieniane kolumny (z zależnymi generowanymi); `None` = policz wszystkie.
+    fn compute(&self, row: &mut [Value], touched: Option<&[usize]>, cx: Subqueries) -> Result<()> {
+        for (c, e) in &self.list {
+            if touched.is_none_or(|t| t.contains(c)) {
+                row[*c] = eval(e, row, cx)?.into_owned();
+            }
+        }
+        Ok(())
+    }
+
+    /// Jak [`compute`](Self::compute), z własnym dostępem do bazy, gdy wyrażenie woła funkcję użytkownika.
+    pub fn fill(&self, w: &mut WriteView, env: Env, row: &mut [Value], touched: Option<&[usize]>) -> Result<()> {
+        if self.list.is_empty() {
+            return Ok(());
+        }
+        let cx = self.calls.then(|| env.cx_read_only(Source::Borrowed(w)));
+        self.compute(row, touched, cx.as_ref().map(|c| c as _))
+    }
+}
+
+pub(super) fn bind_generated(w: &mut WriteView, t: &Table, env: Env) -> Result<Generated> {
+    if !t.has_generated() {
+        return Ok(Generated::default());
+    }
+    let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path()).with_stored_path(&t.schema);
+    let columns = (0..t.columns.len()).filter(|&c| t.columns[c].generated);
+    let list: Vec<(usize, Bound)> = columns.map(|c| Ok((c, catalog::bind_generated(t, c, true, Some(&lookup))?))).collect::<Result<_>>()?;
+    let calls = list.iter().any(|(_, e)| routine::is_used(e));
+    Ok(Generated { list, calls })
+}
+
+/// Do kolumny generowanej i IDENTITY ALWAYS wolno wstawić tylko DEFAULT.
+fn check_given(col: &catalog::Column, overriding: bool) -> Result<()> {
+    if !col.generated && (col.identity != Some(Identity::Always) || overriding) {
+        return Ok(());
+    }
+    Err(sql_err("428C9", format!("cannot insert a non-DEFAULT value into column \"{}\"", col.name)).with_detail(only_default(col)))
+}
+
+fn only_default(col: &catalog::Column) -> String {
+    match col.generated {
+        true => format!("Column \"{}\" is a generated column.", col.name),
+        false => format!("Column \"{}\" is an identity column defined as GENERATED ALWAYS.", col.name),
+    }
+}
+
+/// To samo dla `SET kolumna = wartość`.
+fn check_set(col: &catalog::Column, n: &Name) -> Result<()> {
+    if !col.generated && col.identity != Some(Identity::Always) {
+        return Ok(());
+    }
+    Err(sql_err_at("428C9", format!("column \"{}\" can only be updated to DEFAULT", n.text), n.pos).with_detail(only_default(col)))
+}
+
 /// Warunki CHECK tabeli gotowe do policzenia, w kolejności `Table::checks`, oraz ograniczenia kolumn domenowych.
 #[derive(Default)]
 pub(super) struct Checks {
@@ -1152,7 +1215,7 @@ pub(super) fn bind_checks(w: &mut WriteView, t: &Table, env: Env) -> Result<Chec
         return Ok(Checks::default());
     }
     let tables = scope(&t.name, t);
-    let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path());
+    let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path()).with_stored_path(&t.schema);
     let b = Binder { tables: &tables, ..Binder::plain(&[], env.now, Some(&lookup)) };
     let _literals = zone::literals(zone::Literals::Utc);
     let list: Vec<Bound> = t.checks.iter().map(|c| b.boolean(&c.expr, "CHECK")).collect::<Result<_>>()?;
@@ -1281,20 +1344,23 @@ fn insert_targets(shape: &Table, names: Option<&[Name]>) -> Result<Vec<usize>> {
 pub(super) fn default_expr(b: &Binder, t: &Table, c: usize) -> Result<Bound> {
     let col = &t.columns[c];
     let b = Binder::plain(&[], b.now, b.session);
+    if col.generated {
+        return Ok(Bound::Const(Value::Null)); // policzy ją `Generated`, gdy reszta wiersza będzie gotowa
+    }
     match (&col.sequence, &col.default) {
         (Some(s), _) => b.next_value(Some(&t.schema), s, col.ty),
         (_, Some((e, _))) => {
             let _literals = zone::literals(zone::Literals::Utc);
-            b.assign(e, &col.name, col.ty)
+            in_schema(b.session, &t.schema, || b.assign(e, &col.name, col.ty))
         }
         _ => {
             if let DataType::Domain(id) = col.ty
                 && let Some(dm) = domain::current()
-                && let Some(def_sql) = domain::effective_default(&dm, id)
+                && let Some((schema, def_sql)) = domain::effective_default(&dm, id)
             {
                 let e = super::parser::parse_expr(&def_sql)?;
                 let _literals = zone::literals(zone::Literals::Utc);
-                return b.assign(&e, &col.name, col.ty);
+                return in_schema(b.session, &schema, || b.assign(&e, &col.name, col.ty));
             }
             Ok(Bound::Const(Value::Null))
         }
@@ -1515,10 +1581,10 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
                         n.pos,
                     ));
                 }
+                if e.is_some() {
+                    check_set(&t.columns[c], n)?;
+                }
                 let e = match e {
-                    Some(_) if t.columns[c].identity == Some(Identity::Always) => {
-                        return Err(sql_err_at("428C9", format!("column \"{}\" can only be updated to DEFAULT", n.text), n.pos));
-                    }
                     Some(e) if !subs.is_empty() => {
                         let name = &shape.columns[shown].name;
                         let Some(elem) = ty.element() else {
@@ -1700,15 +1766,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
         }
     }
     let label = |i: usize| shown.as_ref().map_or(&t.columns[targets[i]].name, |s| &shape.columns[s[i]].name);
-    let always = |c: usize| {
-        let col = &t.columns[c];
-        if col.identity != Some(Identity::Always) || ins.overriding {
-            return Ok(());
-        }
-        let mut e = sql_err("428C9", format!("cannot insert a non-DEFAULT value into column \"{}\"", col.name));
-        set_detail(&mut e, format!("Column \"{}\" is an identity column defined as GENERATED ALWAYS.", col.name));
-        Err(e)
-    };
+    let always = |c: usize| check_given(&t.columns[c], ins.overriding);
     // Najpierw cała analiza, potem wykonanie: błąd typu w ostatnim wierszu wyprzedza duplikat w pierwszym.
     let mut rows = Vec::with_capacity(ins.rows.len());
     for exprs in &ins.rows {
@@ -1745,11 +1803,13 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     let mut returning = Returning::new(&b, &target, visible(&ins.table), &ins.returning)?;
     let used = session.into_used();
     let checks = bind_checks(w, &t, env)?;
+    let generated = bind_generated(w, &t, env)?;
     let instead = target.instead().is_some();
-    let upd_cols: Vec<usize> = match &conflict {
+    let mut upd_cols: Vec<usize> = match &conflict {
         Some(BoundConflict { action: BoundConflictAction::Update { set, .. }, .. }) => set.iter().map(|s| s.0).collect(),
         _ => Vec::new(),
     };
+    t.add_generated(&mut upd_cols);
     let track_affected = matches!(conflict, Some(BoundConflict { action: BoundConflictAction::Update { .. }, .. }));
     let has_triggers = t.triggers.iter().any(|tr| !tr.disabled);
     let (before_ins, before_upd, after_ins, after_upd) = if has_triggers {
@@ -1826,6 +1886,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
             count += 1;
             continue;
         }
+        generated.fill(w, env, &mut row, None)?;
         check_row(w, env, &t, &checks, &row)?;
         let key = if t.primary_key.is_empty() {
             if renumber {
@@ -1887,13 +1948,14 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
                     if !matches {
                         continue;
                     }
-                    let new_row = match &before_upd {
+                    let mut new_row = match &before_upd {
                         Some(bu) => match bu.fire(w, env, &t, Some(&existing_row), Some(new_row))? {
                             Some(r) => r,
                             None => continue,
                         },
                         None => new_row,
                     };
+                    generated.fill(w, env, &mut new_row, None)?;
                     let new_key = update_one_row(w, env, &t, &checks, &existing_key, &existing_row, &new_row)?;
                     env.touch(&t, &existing_key);
                     env.touch(&t, &new_key);
@@ -2101,7 +2163,8 @@ pub(super) fn update_rows(
     effects.removed(w, env, t, rows.iter().map(|(_, old, new)| (old.as_slice(), Some(new.as_slice()))))
 }
 
-/// Lista SET: zmieniane kolumny tabeli i wyrażenia z ich nowymi wartościami.
+/// Lista SET: zmieniane kolumny tabeli i wyrażenia z ich nowymi wartościami. Na końcu kolumn, już bez wyrażeń, stoją zależne kolumny
+/// generowane, więc łącz obie listy przez `zip`.
 fn bind_set(b: &Binder, target: &Target, u: &Update) -> Result<(Vec<usize>, Vec<Bound>)> {
     let t = &target.table;
     let shape = target.shape();
@@ -2119,10 +2182,10 @@ fn bind_set(b: &Binder, target: &Target, u: &Update) -> Result<(Vec<usize>, Vec<
         {
             return Err(sql_err_at("42601", format!("multiple assignments to same column \"{}\"", t.columns[c].name), n.pos));
         }
+        if e.is_some() {
+            check_set(&t.columns[c], n)?;
+        }
         let e = match e {
-            Some(_) if t.columns[c].identity == Some(Identity::Always) => {
-                return Err(sql_err_at("428C9", format!("column \"{}\" can only be updated to DEFAULT", n.text), n.pos));
-            }
             Some(e) if !subs.is_empty() => {
                 let name = &shape.columns[shown].name;
                 let Some(elem) = ty.element() else {
@@ -2151,7 +2214,9 @@ fn bind_set(b: &Binder, target: &Target, u: &Update) -> Result<(Vec<usize>, Vec<
         };
         set.push((c, e, !subs.is_empty()));
     }
-    Ok(set.into_iter().map(|(c, e, _)| (c, e)).unzip())
+    let (mut columns, values): (Vec<usize>, Vec<Bound>) = set.into_iter().map(|(c, e, _)| (c, e)).unzip();
+    t.add_generated(&mut columns);
+    Ok((columns, values))
 }
 
 /// Czy `UPDATE` kolumn `set` potrzebuje starych wartości wiersza po policzeniu nowych: do wpisów indeksów, przeniesienia
@@ -2342,6 +2407,7 @@ fn shared_insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Option<Cha
     };
     if (0..t.columns.len()).any(|c| {
         !targets.contains(&c)
+            && !t.columns[c].generated
             && (t.columns[c].default.is_some()
                 || t.columns[c].identity.is_some()
                 || t.columns[c].sequence.is_some()
@@ -2357,11 +2423,7 @@ fn shared_insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Option<Cha
         for (e, &c) in exprs.iter().zip(&targets) {
             let Some(e) = e else { return Ok(None) }; // DEFAULT idzie zwykłą drogą
             let col = &t.columns[c];
-            if col.identity == Some(Identity::Always) && !ins.overriding {
-                let mut err = sql_err("428C9", format!("cannot insert a non-DEFAULT value into column \"{}\"", col.name));
-                set_detail(&mut err, format!("Column \"{}\" is an identity column defined as GENERATED ALWAYS.", col.name));
-                return Err(err);
-            }
+            check_given(col, ins.overriding)?;
             let x = b.assign(e, &col.name, col.ty)?;
             if x.has_subquery() {
                 return Ok(None);
@@ -2384,8 +2446,10 @@ fn shared_insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Option<Cha
     if probe.get().is_some() {
         return Ok(None);
     }
+    let generated = bind_generated(w, &t, env)?;
     Ok(Some(ChangeKind::Insert {
         table: t,
+        generated,
         targets,
         rows,
         checks: checks.list,
@@ -2417,7 +2481,7 @@ fn shared_modify(w: &mut WriteView, env: Env, table: &TableRef, update: Option<&
     let keeps_old = set.as_ref().map_or(Ok(true), |(columns, _)| keeps_old(w, env, &t, columns))?;
     let patch = match &set {
         // CHECK może czytać każdą kolumnę, a zbiór kolumn mieści ich 64; domeny wymagają sprawdzeń ograniczeń
-        Some((_, exprs)) if !keeps_old && t.checks.is_empty() && t.columns.len() <= 64 && !t.columns.iter().any(|c| c.ty.has_domain()) => {
+        Some((columns, exprs)) if !keeps_old && !columns.iter().any(|&c| t.columns[c].generated) && t.checks.is_empty() && t.columns.len() <= 64 && !t.columns.iter().any(|c| c.ty.has_domain()) => {
             let mut needed = vec![false; t.columns.len()];
             mark(&mut needed, exprs.iter().chain(&filter));
             Some(column_set(&needed))
@@ -2429,7 +2493,8 @@ fn shared_modify(w: &mut WriteView, env: Env, table: &TableRef, update: Option<&
         _ => None,
     };
     let pure = set.iter().flat_map(|(_, exprs)| exprs).chain(&filter).all(is_pure_expr);
-    Ok(Some(ChangeKind::Modify { table: t, filter, set, keeps_old, patch, pk_eq, pure }))
+    let generated = bind_generated(w, &t, env)?;
+    Ok(Some(ChangeKind::Modify { table: t, generated, filter, set, keeps_old, patch, pk_eq, pure }))
 }
 
 #[derive(Default)]
@@ -2642,6 +2707,7 @@ fn insert_cached(
     t: &Arc<Table>,
     targets: &[usize],
     rows: &[Vec<Bound>],
+    generated: &Generated,
     checks_list: &[Bound],
     checks_domains: &[(usize, bool, Vec<BoundDomainLevel>, Vec<BoundDomainLevel>)],
     checks_call: bool,
@@ -2681,6 +2747,7 @@ fn insert_cached(
                     }
                 };
             }
+            generated.fill(w, env, &mut sc.row, None)?;
             write_cached_row(w, env, t, checks_list, checks_domains, checks_call, None, &mut next_id, sc)?;
             count += 1;
             if checks_fk {
@@ -2700,12 +2767,12 @@ fn insert_cached(
 
 /// Wykonuje zapamiętany INSERT, UPDATE lub DELETE – tak samo jak [`insert`], [`update`] i [`delete`], tylko bez wiązania.
 fn change(w: &mut WriteView, env: Env, c: &SharedChange) -> Result<Outcome> {
-    let (table, filter, set, keeps_old, patch, pk_eq, pure) = match &c.kind {
-        ChangeKind::Insert { table, targets, rows, checks, checks_domains, checks_call, pure, direct_row } => {
-            return insert_cached(w, env, table, targets, rows, checks, checks_domains, *checks_call, *pure, direct_row.as_deref());
+    let (table, generated, filter, set, keeps_old, patch, pk_eq, pure) = match &c.kind {
+        ChangeKind::Insert { table, generated, targets, rows, checks, checks_domains, checks_call, pure, direct_row } => {
+            return insert_cached(w, env, table, targets, rows, generated, checks, checks_domains, *checks_call, *pure, direct_row.as_deref());
         }
-        ChangeKind::Modify { table, filter, set, keeps_old, patch, pk_eq, pure } => {
-            (table, filter, set, *keeps_old, *patch, pk_eq.as_deref(), *pure)
+        ChangeKind::Modify { table, generated, filter, set, keeps_old, patch, pk_eq, pure } => {
+            (table, generated, filter, set, *keeps_old, *patch, pk_eq.as_deref(), *pure)
         }
     };
     if let (Some(columns), Some((set, exprs))) = (patch, set) {
@@ -2737,6 +2804,7 @@ fn change(w: &mut WriteView, env: Env, c: &SharedChange) -> Result<Outcome> {
                 rows.push((key, old, new));
             }
             drop(cx);
+            rows.iter_mut().try_for_each(|(_, _, new)| generated.fill(w, env, new, Some(columns)))?;
             update_rows(w, env, table, columns, rows, &mut effects)?;
         }
     }
@@ -2776,6 +2844,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
         None => Returning::new(&b, &target, visible(&u.table), &u.returning)?,
     };
     let used = session.into_used();
+    let generated = bind_generated(w, &t, env)?;
     trigger::fire_before_statement(w, env, &t, Event::Update, &columns)?;
     let after_row = trigger::has_after_row(&t, Event::Update, &columns);
     let after_columns: Arc<[usize]> = Arc::from(columns.as_slice());
@@ -2849,7 +2918,8 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
         let mut written: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
         let mut count = 0u64;
         for (key, old, proposed, side) in candidates {
-            let Some(new) = bu.fire(w, env, &t, Some(&old), Some(proposed))? else { continue };
+            let Some(mut new) = bu.fire(w, env, &t, Some(&old), Some(proposed))? else { continue };
+            generated.fill(w, env, &mut new, None)?;
             if !instead {
                 let new_key = update_one_row(w, env, &t, &checks, &key, &old, &new)?;
                 env.touch(&t, &key);
@@ -2925,6 +2995,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
                     for (c, e) in columns.iter().zip(&values) {
                         new[*c] = eval(e, &extended, Some(&cx))?.into_owned();
                     }
+                    generated.compute(&mut new, Some(&columns), Some(&cx))?;
                     drop(extended);
                     returning.add(&target.extend(&new, Some(&cx))?)?;
                     rows.push((key, old, new));
@@ -2950,6 +3021,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
                         for (c, e) in columns.iter().zip(&values) {
                             new[*c] = eval(e, &joined, Some(&cx))?.into_owned();
                         }
+                        generated.compute(&mut new, Some(&columns), Some(&cx))?;
                         if !returning.items.is_empty() {
                             let mut ret = target.extend(&new, Some(&cx))?.to_vec();
                             ret.extend_from_slice(fr);
@@ -3260,10 +3332,10 @@ fn bind_merge_set(
         {
             return Err(sql_err_at("42601", format!("multiple assignments to same column \"{}\"", t.columns[c].name), n.pos));
         }
+        if e.is_some() {
+            check_set(&t.columns[c], n)?;
+        }
         let e = match e {
-            Some(_) if t.columns[c].identity == Some(Identity::Always) => {
-                return Err(sql_err_at("428C9", format!("column \"{}\" can only be updated to DEFAULT", n.text), n.pos));
-            }
             Some(e) if !subs.is_empty() => {
                 let name = &shape.columns[shown].name;
                 let Some(elem) = ty.element() else {
@@ -3443,11 +3515,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                             let label = shown.as_ref().map_or(&col.name, |s| &shape.columns[s[i]].name);
                             bound_vals.push(match e {
                                 Some(e) => {
-                                    if col.identity == Some(Identity::Always) && !overriding {
-                                        let mut err = sql_err("428C9", format!("cannot insert a non-DEFAULT value into column \"{}\"", col.name));
-                                        set_detail(&mut err, format!("Column \"{}\" is an identity column defined as GENERATED ALWAYS.", col.name));
-                                        return Err(err);
-                                    }
+                                    check_given(col, *overriding)?;
                                     src_b.assign(e, label, col.ty).map_err(&refer_target)?
                                 }
                                 None => default_expr(&plain, &t, c)?,
@@ -3477,6 +3545,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
     let (view_base, view_rest) = target.filters(None);
     let used = session.into_used();
     let checks = bind_checks(w, &t, env)?;
+    let generated = bind_generated(w, &t, env)?;
     let has_ins = clauses.iter().any(|cl| matches!(cl.action, BoundMergeAction::Insert { .. }));
     let has_del = clauses.iter().any(|cl| matches!(cl.action, BoundMergeAction::Delete));
     let mut upd_cols = Vec::new();
@@ -3489,6 +3558,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
             }
         }
     }
+    t.add_generated(&mut upd_cols);
     let has_upd = clauses.iter().any(|cl| matches!(cl.action, BoundMergeAction::Update(_)));
     if has_ins {
         trigger::fire_before_statement(w, env, &t, Event::Insert, &[])?;
@@ -3653,13 +3723,14 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         }
                         new
                     };
-                    let new = match &before_upd[idx] {
+                    let mut new = match &before_upd[idx] {
                         Some(bu) => match bu.fire(w, env, &t, Some(old), Some(new))? {
                             Some(r) => r,
                             None => continue,
                         },
                         None => new,
                     };
+                    generated.fill(w, env, &mut new, None)?;
                     if !instead {
                         affected[ti] = true;
                         let new_key = update_one_row(w, env, &t, &checks, key, old, &new)?;
@@ -3722,13 +3793,14 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                     }
                     row
                 };
-                let new = match &before_ins {
+                let mut new = match &before_ins {
                     Some(bi) => match bi.fire(w, env, &t, None, Some(new))? {
                         Some(r) => r,
                         None => continue,
                     },
                     None => new,
                 };
+                generated.fill(w, env, &mut new, None)?;
                 if !instead {
                     check_row(w, env, &t, &checks, &new)?;
                     let key = if t.primary_key.is_empty() {
@@ -3826,13 +3898,14 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         }
                         new
                     };
-                    let new = match &before_upd[idx] {
+                    let mut new = match &before_upd[idx] {
                         Some(bu) => match bu.fire(w, env, &t, Some(old), Some(new))? {
                             Some(r) => r,
                             None => continue,
                         },
                         None => new,
                     };
+                    generated.fill(w, env, &mut new, None)?;
                     if !instead {
                         let new_key = update_one_row(w, env, &t, &checks, key, old, &new)?;
                         env.touch(&t, key);

@@ -125,6 +125,7 @@ pub struct SharedChange {
 pub enum ChangeKind {
     Modify {
         table: Arc<Table>,
+        generated: super::exec::Generated,
         filter: Option<Bound>,
         /// UPDATE: zmieniane kolumny i ich nowe wartości; DELETE: `None`.
         set: Option<(Vec<usize>, Vec<Bound>)>,
@@ -139,6 +140,7 @@ pub enum ChangeKind {
     },
     Insert {
         table: Arc<Table>,
+        generated: super::exec::Generated,
         targets: Vec<usize>,
         rows: Vec<Vec<Bound>>,
         checks: Vec<Bound>,
@@ -2039,7 +2041,8 @@ impl<'a> Parser<'a> {
             }
             None => (self.type_name()?, None),
         };
-        let mut col = ColumnSpec { name: name.clone(), ty, collation: None, not_null: serial.is_some(), default: None, sequence };
+        let mut col = ColumnSpec { name: name.clone(), ty, collation: None, not_null: serial.is_some(), default: None, generated: false, sequence };
+        let mut generated = None;
         let mut nullable = false;
         loop {
             let constraint = if self.eat_kw("constraint") { Some(self.name()?) } else { None };
@@ -2088,7 +2091,19 @@ impl<'a> Parser<'a> {
                 };
                 self.expect_kw("as")?;
                 if self.is_op("(") {
-                    return Err(self.unsupported("a generated column"));
+                    if kind != Identity::Always {
+                        return Err(sql_err_at("42601", "for a generated column, GENERATED ALWAYS must be specified", pos));
+                    }
+                    let expr = self.generation_expression()?;
+                    if !self.eat_kw("stored") {
+                        return Err(sql_err_at("0A000", "virtual generated columns are not supported yet", self.pos())
+                            .with_hint("Add STORED after the expression."));
+                    }
+                    if generated.replace(expr).is_some() {
+                        let msg = format!("multiple generation clauses specified for column \"{}\" of table \"{}\"", name.text, t.name.name.text);
+                        return Err(sql_err_at("42601", msg, pos));
+                    }
+                    continue;
                 }
                 self.expect_kw("identity")?;
                 let Some(int_ty) = col.ty.builtin().filter(|t| t.is_int()) else {
@@ -2136,8 +2151,30 @@ impl<'a> Parser<'a> {
             let msg = format!("both default and identity specified for column \"{}\" of table \"{}\"", name.text, t.name.name.text);
             return Err(sql_err_at("42601", msg, name.pos));
         }
+        if generated.is_some() {
+            let other = match (&col.default, col.sequence) {
+                (Some(_), _) | (_, Some((None, _))) => Some("default"),
+                (_, Some(_)) => Some("identity"),
+                _ => None,
+            };
+            if let Some(other) = other {
+                let msg = format!("both {other} and generation expression specified for column \"{}\" of table \"{}\"", name.text, t.name.name.text);
+                return Err(sql_err_at("42601", msg, name.pos));
+            }
+            (col.default, col.generated) = (generated, true);
+        }
         t.columns.push(col);
         Ok(())
+    }
+
+    /// `(wyrażenie)` kolumny generowanej i jego tekst bez nawiasów.
+    fn generation_expression(&mut self) -> Result<(Expr, String)> {
+        self.expect_op("(")?;
+        let start = self.pos();
+        let e = self.without_subqueries("column generation expression", Self::expr)?;
+        let text = self.sql[start..self.toks[self.i - 1].end].to_string();
+        self.expect_op(")")?;
+        Ok((e, text))
     }
 
     /// `REFERENCES tabela (kolumny) ON DELETE ... ON UPDATE ...`
@@ -3242,6 +3279,12 @@ impl<'a> Parser<'a> {
             Ok(Alter::NotNull { column, set: true })
         } else if self.eat_kws(&["drop", "not", "null"]) {
             Ok(Alter::NotNull { column, set: false })
+        } else if self.eat_kws(&["set", "expression"]) {
+            self.expect_kw("as")?;
+            let expr = Some(self.generation_expression()?);
+            Ok(Alter::Expression { column, if_exists: false, expr })
+        } else if self.eat_kws(&["drop", "expression"]) {
+            Ok(Alter::Expression { column, if_exists: self.eat_kws(&["if", "exists"]), expr: None })
         } else if self.eat_kws(&["drop", "identity"]) {
             Ok(Alter::DropIdentity { column, if_exists: self.eat_kws(&["if", "exists"]) })
         } else {

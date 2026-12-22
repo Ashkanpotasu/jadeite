@@ -12,10 +12,10 @@ use super::catalog::{self, CatalogCollations, Check, Column, ForeignKey, Index, 
 use super::collation::{self, Collation, CollationDef, Provider};
 use super::domain::{self, DomainCheck, DomainDef};
 use super::enum_type::{self, EnumDef, EnumLabel};
-use super::exec::{Checks, ColumnInfo, Env, add_index_entry, bind_checks, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
+use super::exec::{Checks, ColumnInfo, Env, add_index_entry, bind_checks, bind_generated, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
 use super::plan::output_name;
 use super::routine::{self, InUse};
-use super::expr::{Binder, Bound, ScopeTable, Session, eval};
+use super::expr::{Binder, Bound, ScopeTable, Session, eval, stored_path};
 use super::foreign::{key_of, missing_parent, parent_exists};
 use super::trigger::{self, Event, Transitions};
 use super::parser::{parse_expr, rename_in_expr};
@@ -724,8 +724,8 @@ fn check_violated(t: &Table, c: &Check) -> Error {
 
 /// Sprawdza wartość domyślną od razu, a nie dopiero przy pierwszym INSERT.
 /// `new` = wyrażenie z tej instrukcji (inaczej: z katalogu).
-fn check_default(w: &mut WriteView, env: Env, e: &Expr, column: &str, ty: DataType, new: bool) -> Result<()> {
-    let sequences = Session::new(w, &env.shared.objects, true, true).with_search_path(env.search_path());
+fn check_default(w: &mut WriteView, env: Env, e: &Expr, column: &str, ty: DataType, new: bool, schema: &str) -> Result<()> {
+    let sequences = Session::new(w, &env.shared.objects, true, true).with_search_path(env.search_path()).with_stored_path(schema);
     let _literals = zone::literals(if new { zone::Literals::Stored } else { zone::Literals::Utc });
     Binder::plain(&[], env.now, Some(&sequences)).assign(e, column, ty).map(drop).map_err(|err| match err {
         Error::Sql(s) if s.code == "42703" => {
@@ -733,6 +733,12 @@ fn check_default(w: &mut WriteView, env: Env, e: &Expr, column: &str, ty: DataTy
         }
         err => err,
     })
+}
+
+/// Sprawdza wyrażenie kolumny generowanej `c` podane w tej instrukcji.
+fn check_generated(w: &mut WriteView, env: Env, t: &Table, c: usize) -> Result<()> {
+    let lookup = CatalogCollations::with_search_path(w, &stored_path(&t.schema, env.search_path()));
+    catalog::bind_generated(t, c, false, Some(&lookup)).map(drop)
 }
 
 fn resolve_type_name(w: &mut WriteView, env: Env, ty: &TypeName) -> Result<(DataType, Option<Arc<EnumDef>>)> {
@@ -778,8 +784,8 @@ fn new_column(w: &mut WriteView, env: Env, schema: &str, table: &str, col: &Colu
     let name = &col.name.text;
     let (ty, enum_def) = resolve_type_name(w, env, &col.ty)?;
     storable(ty, col.name.pos)?;
-    if let Some((e, _)) = &col.default {
-        check_default(w, env, e, name, ty, true)?;
+    if let Some((e, _)) = col.default.as_ref().filter(|_| !col.generated) {
+        check_default(w, env, e, name, ty, true, schema)?;
     }
     let mut sequence = None;
     if let Some((_, options)) = &col.sequence {
@@ -806,6 +812,7 @@ fn new_column(w: &mut WriteView, env: Env, schema: &str, table: &str, col: &Colu
         ty,
         not_null: col.not_null,
         default: col.default.clone(),
+        generated: col.generated,
         identity,
         sequence,
         collation_schema,
@@ -876,6 +883,7 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
     if t.on_commit != OnCommit::PreserveRows {
         temp::has_on_commit(env.settings);
     }
+    (0..t.columns.len()).filter(|&c| t.columns[c].generated).try_for_each(|c| check_generated(w, env, &t, c))?;
     add_constraints(w, env, &mut t, c)
 }
 
@@ -927,7 +935,7 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
     let reserved: Vec<&str> = names.flatten().map(|n| n.text.as_str()).collect();
     for (name, expr, text) in &c.checks {
         let bound = {
-            let lookup = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path());
+            let lookup = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_stored_path(&t.schema);
             let b = Binder { tables: &[ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, Some(&lookup)) };
             let _literals = zone::literals(zone::Literals::Stored);
             b.boolean(expr, "CHECK")?
@@ -957,6 +965,17 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
 
 fn add_foreign_key(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Name>, reserved: &[&str], r: &References) -> Result<()> {
     let columns = key_columns(&t.columns, &r.columns, "foreign key constraint")?;
+    if columns.iter().any(|&c| t.columns[c].generated) {
+        let bad = match (r.on_update, r.on_delete) {
+            (Action::Cascade | Action::SetNull | Action::SetDefault, _) => Some("ON UPDATE"),
+            (_, Action::SetNull | Action::SetDefault) => Some("ON DELETE"),
+            _ => None,
+        };
+        if let Some(bad) = bad {
+            let msg = format!("invalid {bad} action for foreign key constraint containing generated column");
+            return Err(sql_err_at("42601", msg, r.table.pos()));
+        }
+    }
     let parent = if r.table.schema_str().is_none_or(|s| s == t.schema) && r.table.name.text == t.name && r.table.schema.is_some() {
         Some(t.clone())
     } else {
@@ -1298,13 +1317,38 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             if t.columns[c].identity.is_some() {
                 return Err(sql_err_at("42601", format!("column \"{}\" of relation \"{}\" is an identity column", name.text, t.name), name.pos));
             }
+            if t.columns[c].generated {
+                let what = if default.is_some() { "SET" } else { "DROP" };
+                return Err(sql_err_at("42601", format!("column \"{}\" of relation \"{}\" is a generated column", name.text, t.name), name.pos)
+                    .with_hint(format!("Use ALTER TABLE ... ALTER COLUMN ... {what} EXPRESSION instead.")));
+            }
             if t.columns[c].sequence.is_some() {
                 return Err(sql_err_at("0A000", "changing the default of a SERIAL column is not supported yet", name.pos));
             }
             if let Some((e, _)) = default {
-                check_default(w, env, e, &name.text, t.columns[c].ty, true)?;
+                check_default(w, env, e, &name.text, t.columns[c].ty, true, &t.schema)?;
             }
             t.columns[c].default = default.clone();
+        }
+        Alter::Expression { column: name, if_exists, expr } => {
+            let c = column(t, name)?;
+            if !t.columns[c].generated {
+                if *if_exists {
+                    return Ok(());
+                }
+                let msg = format!("column \"{}\" of relation \"{}\" is not a generated column", name.text, t.name);
+                return Err(sql_err_at("55000", msg, name.pos));
+            }
+            match expr {
+                // policzone wartości zostają, kolumna staje się zwykła
+                None => (t.columns[c].default, t.columns[c].generated) = (None, false),
+                Some(_) => {
+                    let mut new = t.clone();
+                    new.columns[c].default = expr.clone();
+                    check_generated(w, env, &new, c)?;
+                    recompute(w, env, t, new, c)?;
+                }
+            }
         }
         Alter::NotNull { column: name, set } => {
             let c = column(t, name)?;
@@ -1475,6 +1519,19 @@ fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: 
     Ok(())
 }
 
+/// Przepisuje tabelę, licząc od nowa kolumnę generowaną `c` (może jej jeszcze nie być w starych wierszach).
+fn recompute(w: &mut WriteView, env: Env, t: &mut Table, new: Table, c: usize) -> Result<()> {
+    let generated = bind_generated(w, &new, env)?;
+    let width = new.columns.len();
+    rebuild(w, env, t, new, |w, row| {
+        let mut row = row.to_vec();
+        row.resize(width, Value::Null);
+        row[c] = Value::Null;
+        generated.fill(w, env, &mut row, Some(&[c]))?;
+        Ok(row)
+    })
+}
+
 fn add_column(w: &mut WriteView, env: Env, t: &mut Table, col: &ColumnSpec, primary: bool) -> Result<()> {
     if t.columns.len() >= MAX_COLUMNS {
         return Err(sql_err("54011", format!("tables can have at most {MAX_COLUMNS} columns")));
@@ -1483,6 +1540,10 @@ fn add_column(w: &mut WriteView, env: Env, t: &mut Table, col: &ColumnSpec, prim
     let mut new = t.clone();
     new.columns.push(new_column(w, env, &t.schema, &t.name, col)?);
     let c = t.columns.len();
+    if col.generated {
+        check_generated(w, env, &new, c)?;
+        return recompute(w, env, t, new, c);
+    }
     let sequences = Session::new(w, &env.shared.objects, true, true).with_search_path(env.search_path());
     let default = default_expr(&Binder::plain(&[], env.now, Some(&sequences)), &new, c)?;
     let used = sequences.into_used();
@@ -1524,7 +1585,19 @@ fn computed_defaults(w: &mut WriteView, env: Env, t: &Table, default: &Bound) ->
 }
 
 /// Razem z kolumną znikają jej indeksy, ograniczenia i własna sekwencja (jak w PostgreSQL).
-fn drop_column(w: &mut WriteView, env: Env, t: &mut Table, c: usize, cascade: bool) -> Result<()> {
+/// Kolumny generowane, które od niej zależą, wymagają CASCADE i znikają pierwsze.
+pub(super) fn drop_column(w: &mut WriteView, env: Env, t: &mut Table, mut c: usize, cascade: bool) -> Result<()> {
+    for g in t.generated_from(c).into_iter().rev() {
+        let (name, other) = (&t.columns[c].name, t.columns[g].name.clone());
+        if !cascade {
+            return Err(sql_err("2BP01", format!("cannot drop column {name} of table {} because other objects depend on it", t.name))
+                .with_detail(format!("column {other} of table {0} depends on column {name} of table {0}", t.name))
+                .with_hint(CASCADE_HINT));
+        }
+        view::before_drop(w, env, &t.schema, &t.name, Some(&other), true, &[])?;
+        drop_column(w, env, t, g, true)?;
+        c -= usize::from(g < c);
+    }
     let mut new = t.clone();
     let mut gone = new.columns.remove(c);
     drop_owned_sequence(w, env, &t.schema, &mut gone)?;
@@ -1598,6 +1671,14 @@ fn wider_text(from: DataType, to: DataType) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataType, enum_def: Option<Arc<EnumDef>>, collation: Option<&ObjectName>, using: Option<&Expr>) -> Result<()> {
     let old = t.columns[c].clone();
+    if old.generated && using.is_some() {
+        return Err(sql_err("42611", "cannot specify USING when altering type of generated column")
+            .with_detail(format!("Column \"{}\" is a generated column.", old.name)));
+    }
+    if let Some(&g) = t.generated_from(c).first() {
+        return Err(sql_err("0A000", "cannot alter type of a column used by a generated column")
+            .with_detail(format!("Column \"{}\" is used by generated column \"{}\".", old.name, t.columns[g].name)));
+    }
     let (new_coll_schema, new_coll_name, new_coll) = resolve_column_collation(w, env.search_path(), ty, collation)?;
     let same_collation = new_coll_schema == old.collation_schema && new_coll_name == old.collation_name;
     if t.primary_key.contains(&c) {
@@ -1615,7 +1696,7 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
     }) {
         return Err(sql_err("0A000", "cannot alter type of a column used in a trigger definition"));
     }
-    let same_values = same_collation && using.is_none() && (wider_text(old.ty, ty) || (old.ty.is_int() && ty.is_int()));
+    let same_values = !old.generated && same_collation && using.is_none() && (wider_text(old.ty, ty) || (old.ty.is_int() && ty.is_int()));
     if !same_values {
         let (schema, name) = (&t.schema, &t.name);
         let points_here = |x: &Table| x.foreign.iter().any(|f| f.schema == *schema && f.table == *name && f.target.contains(&old.name));
@@ -1623,8 +1704,8 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
             return Err(sql_err("0A000", format!("changing the type of column \"{}\" used in a foreign key is not supported yet", old.name)));
         }
     }
-    if let Some((e, _)) = &old.default {
-        check_default(w, env, e, &old.name, ty, false)?;
+    if let Some((e, _)) = old.default.as_ref().filter(|_| !old.generated) {
+        check_default(w, env, e, &old.name, ty, false, &t.schema)?;
     }
     let mut new = t.clone();
     new.columns[c].ty = ty;
@@ -1632,6 +1713,10 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
     new.columns[c].collation_schema = new_coll_schema;
     new.columns[c].collation_name = new_coll_name;
     new.columns[c].collation = new_coll;
+    if old.generated {
+        check_generated(w, env, &new, c)?;
+        return recompute(w, env, t, new, c);
+    }
     if same_collation && using.is_none() && !ty.has_domain() && wider_text(old.ty, ty) {
         *t = new;
         return Ok(());
@@ -1687,6 +1772,12 @@ fn rename_in_checks(w: &mut WriteView, t: &mut Table, old: &str, new: &str, tabl
     for c in &mut t.checks {
         c.text = rename_in_expr(&c.text, old, new, table)?;
         c.expr = parse_expr(&c.text)?;
+    }
+    for c in t.columns.iter_mut().filter(|c| c.generated) {
+        if let Some((expr, text)) = &mut c.default {
+            *text = rename_in_expr(text, old, new, table)?;
+            *expr = parse_expr(text)?;
+        }
     }
     for e in t.indexes.iter_mut().flat_map(Index::exprs_mut) {
         e.text = rename_in_expr(&e.text, old, new, table)?;
@@ -2163,7 +2254,7 @@ pub fn drop_sequence(w: &mut WriteView, env: Env, n: &ObjectName, if_exists: boo
         format!("'{}.{seq_name}'", seq.schema),
         format!("'\"{}\".\"{seq_name}\"'", seq.schema),
     ];
-    let uses = |c: &Column| c.default.as_ref().is_some_and(|(_, text)| quoted.iter().any(|q| text.to_lowercase().contains(&q.to_lowercase())));
+    let uses = |c: &Column| !c.generated && c.default.as_ref().is_some_and(|(_, text)| quoted.iter().any(|q| text.to_lowercase().contains(&q.to_lowercase())));
     for mut t in catalog::load_all(w)? {
         if temp::is_temp_schema(&seq.schema) && t.schema != seq.schema {
             continue; // sekwencji tymczasowej używa tylko jej sesja; `nextval('s')` gdzie indziej to inna sekwencja o tej nazwie
@@ -2617,12 +2708,14 @@ pub fn drop_collation(w: &mut WriteView, env: Env, names: &[ObjectName], if_exis
             rowlock::table(t.id, &t.name)?;
             let mut changed = false;
             for c in (0..t.columns.len()).rev() {
-                if matches_col(&t.columns[c]) {
+                let Some(col) = t.columns.get(c) else { continue }; // zniknęła razem z kolumną, z której była liczona
+                let in_expr = col.default.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target_schema, target));
+                if matches_col(col) || (col.generated && in_expr) {
                     let col_name = t.columns[c].name.clone();
                     view::before_drop(w, env, &t.schema, &t.name, Some(&col_name), true, &[])?;
                     drop_column(w, env, &mut t, c, true)?;
                     changed = true;
-                } else if t.columns[c].default.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target_schema, target)) {
+                } else if in_expr {
                     t.columns[c].default = None;
                     changed = true;
                 }
@@ -2977,7 +3070,7 @@ pub fn create_domain(
     let root_type = base_type.unwrap_domain();
     let (collation_schema, collation_name, coll) = resolve_column_collation(w, env.search_path(), base_type, collation)?;
     if let Some((e, _)) = default {
-        check_default(w, env, e, &name.name.text, root_type, true)?;
+        check_default(w, env, e, &name.name.text, root_type, true, &schema)?;
     }
     let id = catalog::alloc_type_id(w, &env.shared.objects)?;
     let mut def = DomainDef {
@@ -3122,7 +3215,7 @@ pub fn alter_domain(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alt
     let mut def = (*dom_arc).clone();
     match action {
         AlterDomainAction::SetDefault(e, txt) => {
-            check_default(w, env, e, &def.name, def.root_type, true)?;
+            check_default(w, env, e, &def.name, def.root_type, true, &def.schema)?;
             def.default = Some(txt.clone());
             catalog::save_domain(w, &def)?;
             refresh_types(w, env)
@@ -3358,12 +3451,14 @@ fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usize, cascade
         rowlock::table(t.id, &t.name)?;
         let mut changed = false;
         for c in (0..t.columns.len()).rev() {
-            if matches_col(&t.columns[c]) {
+            let Some(col) = t.columns.get(c) else { continue };
+            let in_expr = col.default.as_ref().is_some_and(|(e, _)| uses_expr(e));
+            if matches_col(col) || (col.generated && in_expr) {
                 let col_name = t.columns[c].name.clone();
                 view::before_drop(w, env, &t.schema, &t.name, Some(&col_name), true, &[])?;
                 drop_column(w, env, &mut t, c, true)?;
                 changed = true;
-            } else if t.columns[c].default.as_ref().is_some_and(|(e, _)| uses_expr(e)) {
+            } else if in_expr {
                 t.columns[c].default = None;
                 changed = true;
             }

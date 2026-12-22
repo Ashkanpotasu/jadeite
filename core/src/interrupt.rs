@@ -158,7 +158,7 @@ mod tests {
         matches!(r, Err(e) if e.sqlstate() == "57014")
     }
 
-    const TABLES: [&str; 8] = ["t", "c", "v", "m", "q", "inv", "numbers", "tr"];
+    const TABLES: [&str; 9] = ["t", "c", "v", "m", "q", "inv", "numbers", "tr", "gen"];
 
     /// Cała treść bazy: wiersze tabel i lista indeksów.
     fn content(db: &Db) -> String {
@@ -212,6 +212,9 @@ mod tests {
             "CREATE TRIGGER sums AFTER UPDATE ON tr REFERENCING NEW TABLE AS fresh EXECUTE FUNCTION tr_sum()",
             "CREATE TRIGGER cleared AFTER TRUNCATE ON tr EXECUTE FUNCTION tr_count()",
             "CREATE CONSTRAINT TRIGGER late AFTER DELETE ON tr INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION tr_count()",
+            "CREATE TABLE gen (id INT PRIMARY KEY, a INT, b INT GENERATED ALWAYS AS (tens(a)) STORED)",
+            "CREATE INDEX gen_b ON gen (b)",
+            "INSERT INTO gen SELECT g, g FROM generate_series(1, 60) g",
             "CREATE MATERIALIZED VIEW m AS SELECT a AS id, count(*) AS n FROM t JOIN c ON c.t = t.id GROUP BY a",
         ] {
             db.execute(sql, &[]).unwrap();
@@ -233,6 +236,10 @@ mod tests {
             "ALTER TABLE inv ADD COLUMN extra INT DEFAULT next_no()",
             "CREATE OR REPLACE FUNCTION tens(n int) RETURNS integer IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN n / 9; END'",
             "DELETE FROM inv WHERE tens(id) = 2",
+            "INSERT INTO gen SELECT g, g FROM generate_series(50, 80) g ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.b",
+            "UPDATE gen SET a = a * 2 WHERE id % 3 = 0",
+            "ALTER TABLE gen ADD COLUMN c TEXT GENERATED ALWAYS AS ('v' || a) STORED",
+            "ALTER TABLE gen ALTER COLUMN c SET EXPRESSION AS ('w' || a)",
             "DROP FUNCTION tens CASCADE",
             "CALL churn(30000)",
             "DO 'BEGIN CALL churn(40000); EXECUTE ''CREATE TABLE made (id INT PRIMARY KEY)''; INSERT INTO made SELECT id FROM c; DROP TABLE made; UPDATE t SET s = ''do'' WHERE id > 40000; END'",

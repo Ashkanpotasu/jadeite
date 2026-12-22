@@ -1133,6 +1133,7 @@ mod tests {
                 ty,
                 not_null: false,
                 default: None,
+                generated: false,
                 identity: None,
                 sequence: None,
                 collation_schema: None,

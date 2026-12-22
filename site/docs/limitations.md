@@ -6,7 +6,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 ## SQL
 
 - **Not yet supported:**
-    - Tables: unlogged tables, generated columns (`GENERATED ALWAYS AS (...) STORED`), `CREATE TABLE ... AS`, `CREATE TABLE (LIKE ...)`, partitioning,
+    - Tables: unlogged tables, `VIRTUAL` generated columns (`STORED` ones work since 0.10.0; without `STORED` you get `0A000`), `CREATE TABLE ... AS`, `CREATE TABLE (LIKE ...)`, partitioning,
       `EXCLUDE` constraints, `NULLS NOT DISTINCT`, and `ALTER COLUMN ... ADD GENERATED` (identity works in `CREATE TABLE`).
     - Your own types and operators: composite and range `CREATE TYPE`, `CREATE AGGREGATE`, `CREATE OPERATOR` (`CREATE TYPE ... AS ENUM` and `CREATE DOMAIN` are supported since 0.10.0; arrays of domains over arrays return `0A000`, and `NOT VALID` is not supported for domain `NOT NULL` constraints).
     - Types: `money`, `xml`, `inet`, ranges.
@@ -41,6 +41,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   `COMMIT` and `ROLLBACK` work only in a `DO` block or procedure started outside a transaction, and not inside a block with `EXCEPTION` (`2D000`).
   A built-in function cannot be overloaded or replaced. Recursion depth scales with the thread stack (in Java, `-Xss`) and raises `54001` before overflowing. As in PostgreSQL, dropping a table does not
   drop the functions that read it. A new variant that would change which function an existing view, default, constraint, index or trigger calls is rejected (`0A000`).
+- **Generated columns** (0.10.0): replacing a function with `CREATE OR REPLACE FUNCTION` does not recompute stored values (as in PostgreSQL); use `ALTER COLUMN ... SET EXPRESSION` to recompute them. Changing the type of a generated column
+  computes its values again from the expression, while PostgreSQL casts the stored ones.
 - **Temporary tables** (0.10.0): their rows are stored in the database file and its log until the session ends, so they are not faster than permanent tables. Creating or dropping one makes all sessions plan their
   cached queries again, so prefer `ON COMMIT DELETE ROWS` over creating a table for every request. With a connection pool, a temporary table lives as long as the physical connection, not until `close()`.
   They need a session: in Rust use `Db::session()`, because `Db::execute` gives `0A000`. A read-only transaction cannot write to them. Functions, types and collations cannot be temporary, and there is no `DISCARD`.

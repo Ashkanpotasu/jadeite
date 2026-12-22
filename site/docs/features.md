@@ -14,7 +14,7 @@ does not support gives an error, usually `0A000` (feature not supported). See th
 | Composition | `WITH` (also `RECURSIVE`, and data-modifying `WITH d AS (INSERT/UPDATE/DELETE ... RETURNING)` with PostgreSQL snapshot isolation, 0.6.0; before `INSERT`/`UPDATE`/`DELETE`/`MERGE` and with `MERGE` inside, 0.7.0), `UNION`, `INTERSECT`, `EXCEPT`, `VALUES` |
 | Window functions | `row_number`, `rank`, `lag`, `lead`, `sum(...) OVER`, `ROWS`/`RANGE`/`GROUPS` frames (0.6.0) and more |
 | Constraints | `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`, foreign keys (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`); foreign keys and `UNIQUE` can be `DEFERRABLE` (0.8.0), with `SET CONSTRAINTS` |
-| Generated values | `GENERATED ... AS IDENTITY`, sequences (`nextval`, `setval`) |
+| Generated values | `GENERATED ... AS IDENTITY`, sequences (`nextval`, `setval`), generated columns `GENERATED ALWAYS AS (price * quantity) STORED` with `SET EXPRESSION` / `DROP EXPRESSION` (0.10.0) |
 | Indexes | `CREATE [UNIQUE] INDEX`, per-column `ASC`/`DESC`, `NULLS FIRST/LAST` and `INCLUDE` (0.5.0), on expressions (`lower(email)`, `(body->>'email')`), partial (`WHERE deleted_at IS NULL`), GIN, HNSW |
 | User-defined functions | `CREATE [OR REPLACE] FUNCTION ... LANGUAGE sql` (one or more SQL statements, including DML and sequences in `VOLATILE` functions), overloading, recursion, default values, `OUT` / `INOUT` / `VARIADIC` parameters, named arguments, `STRICT`, `IMMUTABLE` / `STABLE` / `VOLATILE`, `RETURNS void`; `DROP FUNCTION` (0.9.0) |
 | Functions in table definitions | your own functions in `DEFAULT`, `CHECK`, index expressions and predicates, `ALTER COLUMN ... USING` and trigger `WHEN`; replacing a function rebuilds the indexes that use it (0.9.0) |

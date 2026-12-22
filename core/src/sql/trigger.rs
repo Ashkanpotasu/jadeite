@@ -396,8 +396,18 @@ pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<
         cols.push(idx);
     }
     if let Some((expr, _)) = &c.when {
-        let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path());
+        let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path()).with_stored_path(&shape.schema);
         bind_when_in(&shape, c.level, c.events, expr, env.now, &lookup, zone::Literals::Stored)?;
+        let mut hidden = None;
+        expr.visit_columns(&mut |table, n| {
+            if table.is_some_and(|t| t.text == "new") && shape.column(&n.text).is_some_and(|i| shape.columns[i].generated) {
+                hidden.get_or_insert(n.clone());
+            }
+        });
+        if let Some(n) = hidden.filter(|_| c.timing == TriggerTiming::Before) {
+            return Err(sql_err_at("42P17", "BEFORE trigger's WHEN condition cannot reference NEW generated columns", n.pos)
+                .with_detail(format!("Column \"{}\" is a generated column.", n.text)));
+        }
     }
     let f = resolve_function(w, env, &c.function)?;
     let tr = Trigger {
@@ -504,7 +514,7 @@ impl RowRunner {
                 Some((expr, _)) => {
                     let allow_old = tr.events & TRIG_INSERT == 0;
                     let allow_new = tr.events & TRIG_DELETE == 0;
-                    let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path());
+                    let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path()).with_stored_path(&t.schema);
                     let bound = bind_when(t, TriggerLevel::Row, tr.events, expr, env.now, &lookup)?;
                     Some((bound, allow_old, allow_new))
                 }
@@ -528,6 +538,13 @@ impl RowRunner {
         let now = *env.now.get_or_init(super::now);
         let in_use = InUse::table(&t.schema, &t.name, env.in_use);
         let host = Host { in_use: Some(&in_use), ..env.host(Some(now)) };
+        // jak w PostgreSQL: kolumny generowane powstaną dopiero po wyzwalaczach, więc `NEW` ma w nich NULL
+        let hide = |new: &mut Option<Vec<Value>>| {
+            if let Some(row) = new {
+                t.columns.iter().zip(row).filter(|(c, _)| c.generated).for_each(|(_, v)| *v = Value::Null);
+            }
+        };
+        hide(&mut new);
         let mut buf = Vec::new();
         for entry in &self.entries {
             if let Some((expr, allow_old, allow_new)) = &entry.when {
@@ -552,6 +569,7 @@ impl RowRunner {
             };
             if self.event != Event::Delete {
                 new = Some(ret);
+                hide(&mut new);
             }
         }
         Ok(Some(new.unwrap_or_default()))
@@ -625,7 +643,7 @@ fn fire_matching_statement(
     let shape = Arc::new(t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect());
     for tr in matching {
         if let Some((expr, _)) = &tr.when {
-            let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path());
+            let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path()).with_stored_path(&t.schema);
             let bound = bind_when(t, TriggerLevel::Statement, tr.events, expr, env.now, &lookup)?;
             if when_holds(w, env, &bound, &[])? != Some(true) {
                 continue;
@@ -657,7 +675,7 @@ pub fn fire_after_row(w: &mut WriteView, env: Env, item: &AfterRow, transitions:
         if let Some((expr, _)) = &tr.when {
             let allow_old = tr.events & TRIG_INSERT == 0;
             let allow_new = tr.events & TRIG_DELETE == 0;
-            let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path());
+            let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path()).with_stored_path(&t.schema);
             let bound = bind_when(t, TriggerLevel::Row, tr.events, expr, env.now, &lookup)?;
             let row = when_row(allow_old, allow_new, item.old.as_deref(), item.new.as_deref(), &mut buf);
             if when_holds(w, env, &bound, row)? != Some(true) {

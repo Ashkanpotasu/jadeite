@@ -175,12 +175,12 @@ pub fn is_or_descends_from(map: &DomainMap, id: u32, ancestor: u32) -> bool {
 }
 
 /// Efektywne `DEFAULT` domeny (najbliższe dziecku `Some`).
-pub fn effective_default(map: &DomainMap, id: u32) -> Option<String> {
+pub fn effective_default(map: &DomainMap, id: u32) -> Option<(String, String)> {
     let mut cur = id;
     for _ in 0..MAX_DOMAIN_DEPTH {
         let def = map.get(&cur)?;
         if let Some(d) = &def.default {
-            return Some(d.clone());
+            return Some((def.schema.clone(), d.clone()));
         }
         match def.base_type {
             DataType::Domain(pid) => cur = pid,
@@ -256,7 +256,7 @@ pub(crate) fn bind_check_expr(
     let scope = [ScopeTable { schema: None, visible: "", table: &table, offset: 0 }];
     let now = OnceCell::new();
     let b = Binder { tables: &scope, ..Binder::plain(&[], &now, lookup) };
-    let (bound, ty, _) = b.bind(&e)?;
+    let (bound, ty, _) = expr::in_schema(lookup, &def.schema, || b.bind(&e))?;
     match expr::coerce((bound, ty, Derivation::None), DataType::Boolean)? {
         (bound, expr::Ty::Is(DataType::Boolean), _) => Ok(bound),
         (_, ty, _) => Err(sql_err("42804", format!("argument of CHECK must be type boolean, not type {}", ty.name()))),

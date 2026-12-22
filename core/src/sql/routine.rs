@@ -1802,6 +1802,8 @@ pub fn drop_functions(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exis
 /// To, co woła funkcję. Zależności od funkcji nie zapisujemy w pliku: wynikają z ponownego związania zapisanych wyrażeń.
 #[derive(Debug, PartialEq)]
 enum Dependent {
+    /// Kolumna generowana, której wyrażenie woła funkcję.
+    Generated { schema: String, table: String, column: String },
     View { schema: String, name: String, materialized: bool },
     Default { schema: String, table: String, column: String },
     Check { schema: String, table: String, name: String },
@@ -1817,6 +1819,7 @@ impl std::fmt::Display for Dependent {
         match self {
             Dependent::View { schema, name, materialized: false } => write!(f, "view {}", catalog::display_object(schema, name)),
             Dependent::View { schema, name, materialized: true } => write!(f, "materialized view {}", catalog::display_object(schema, name)),
+            Dependent::Generated { schema, table, column } => write!(f, "column {column} of table {}", catalog::display_object(schema, table)),
             Dependent::Default { schema, table, column } => write!(f, "default value for column {column} of table {}", catalog::display_object(schema, table)),
             Dependent::Check { schema, table, name } => write!(f, "constraint {name} on table {}", catalog::display_object(schema, table)),
             Dependent::DomainDefault { schema, domain } => write!(f, "default value for domain {}", catalog::display_object(schema, domain)),
@@ -1833,6 +1836,7 @@ impl Dependent {
         match self {
             Dependent::View { .. } | Dependent::ViewTrigger { .. } | Dependent::DomainDefault { .. } | Dependent::DomainCheck { .. } => None,
             Dependent::Default { schema, table, .. }
+            | Dependent::Generated { schema, table, .. }
             | Dependent::Check { schema, table, .. }
             | Dependent::Index { schema, table, .. }
             | Dependent::Trigger { schema, table, .. } => Some((schema, table)),
@@ -1881,7 +1885,12 @@ fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Vec<Dependent
             let session = Session::new(&mut *w, &env.shared.objects, true, true).with_search_path(&path);
             let _literals = super::zone::literals(super::zone::Literals::Utc);
             let plain = Binder::plain(&[], env.now, Some(&session));
-            for c in &t.columns {
+            for (i, c) in t.columns.iter().enumerate().filter(|(_, c)| c.generated) {
+                if calls_function(&catalog::bind_generated(&t, i, true, Some(&session))?, &signature) {
+                    out.push(Dependent::Generated { schema: schema.clone(), table: table.clone(), column: c.name.clone() });
+                }
+            }
+            for c in t.columns.iter().filter(|c| !c.generated) {
                 if let Some((e, _)) = &c.default
                     && calls_function(&plain.assign(e, &c.name, c.ty)?, &signature)
                 {
@@ -1988,9 +1997,11 @@ pub(crate) fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade
             continue;
         }
         env.check_unused(w, &t.schema, &t.name, "ALTER TABLE")?;
+        let mut gone = Vec::new();
         for d in parts {
             match d {
                 Dependent::View { .. } | Dependent::ViewTrigger { .. } | Dependent::DomainDefault { .. } | Dependent::DomainCheck { .. } => {}
+                Dependent::Generated { column, .. } => gone.push(column),
                 Dependent::Default { column, .. } => t.columns.iter_mut().filter(|c| c.name == *column).for_each(|c| c.default = None),
                 Dependent::Check { name, .. } => t.checks.retain(|c| c.name != *name),
                 Dependent::Trigger { name, .. } => t.triggers.retain(|tr| tr.name != *name),
@@ -1999,6 +2010,16 @@ pub(crate) fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade
                         super::ddl::destroy_index(w, &t.schema, &t.indexes.remove(i))?;
                     }
                 }
+            }
+        }
+        if !gone.is_empty() {
+            crate::rowlock::table(t.id, &t.name)?;
+            t.bind_indexes(Some(&CatalogCollations::with_schema(w, &t.schema)))?;
+        }
+        for name in gone {
+            if let Some(c) = t.column(name) {
+                view::before_drop(w, env, &t.schema, &t.name, Some(name), true, &[])?;
+                super::ddl::drop_column(w, env, &mut t, c, true)?;
             }
         }
         catalog::save_table(w, &t)?;

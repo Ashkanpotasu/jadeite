@@ -527,6 +527,8 @@ pub enum Alter {
     /// `None` = DROP DEFAULT
     Default { column: Name, default: Option<(Expr, String)> },
     NotNull { column: Name, set: bool },
+    /// `SET EXPRESSION AS (...)` albo `None` = `DROP EXPRESSION` kolumny generowanej.
+    Expression { column: Name, if_exists: bool, expr: Option<(Expr, String)> },
     DropIdentity { column: Name, if_exists: bool },
     /// `SET GENERATED ALWAYS | BY DEFAULT`, `SET INCREMENT BY n`, `RESTART [WITH n]` kolumny IDENTITY.
     Identity { column: Name, generated: Option<Identity>, increment: Option<i64>, restart: Option<Option<i64>> },
@@ -555,6 +557,8 @@ pub struct ColumnSpec {
     pub not_null: bool,
     /// Wyrażenie i jego tekst źródłowy (tekst trafia do katalogu).
     pub default: Option<(Expr, String)>,
+    /// `default` to wyrażenie `GENERATED ALWAYS AS (...) STORED`.
+    pub generated: bool,
     /// `None` w parze = SERIAL (zwykła wartość domyślna z własnej sekwencji).
     pub sequence: Option<(Option<Identity>, SequenceOptions)>,
 }

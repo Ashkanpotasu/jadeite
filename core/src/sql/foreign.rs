@@ -16,7 +16,7 @@ use super::catalog::{self, ForeignKey, Index, Table};
 use super::codec::{index_prefix, index_target, push_key_collated, push_part};
 use super::collation::Collation;
 use super::access::equality_access;
-use super::exec::{Env, bind_checks, default_expr, delete_one_row, delete_rows, duplicate, key_text, matching_up_to, set_detail, update_one_row, update_rows};
+use super::exec::{Env, bind_checks, bind_generated, default_expr, delete_one_row, delete_rows, duplicate, key_text, matching_up_to, set_detail, update_one_row, update_rows};
 use super::routine;
 use super::run::{group_key, group_key_with};
 use super::expr::{Binder, Bound, Session, eval};
@@ -315,6 +315,8 @@ impl Effects {
             true => (Event::Delete, Vec::new()),
             false => (Event::Update, f.columns.clone()),
         };
+        let mut columns = columns;
+        c.child.add_generated(&mut columns);
         let child = c.child.clone();
         trigger::fire_before_statement_skip(w, env, &child, event, &columns, &mut self.began)?;
         self.cascade_rows(w, env, c)?;
@@ -379,6 +381,9 @@ impl Effects {
             }
             used.iter().try_for_each(|s| catalog::save_sequence(w, s))?;
         }
+        let generated = bind_generated(w, &c.child, env)?;
+        let mut touched = f.columns.clone();
+        c.child.add_generated(&mut touched);
         let collations = collations(&c.child, &f.columns);
         let new_keys: HashMap<Vec<u8>, &Option<Vec<Value>>> = c.keys.iter().map(|k| (group_key_with(&k.0, &collations), &k.1)).collect();
         let mut changes = Vec::with_capacity(rows.len());
@@ -392,21 +397,23 @@ impl Effects {
                     _ => Value::Null,
                 };
             }
+            generated.fill(w, env, &mut new, Some(&touched))?;
             changes.push((key, old, new));
         }
-        let after = trigger::has_after_row(&c.child, Event::Update, &f.columns);
-        let columns = Arc::from(f.columns.as_slice());
-        if let Some(bu) = RowRunner::prepare(w, env, &c.child, TriggerTiming::Before, Event::Update, &f.columns)? {
+        let after = trigger::has_after_row(&c.child, Event::Update, &touched);
+        let columns = Arc::from(touched.as_slice());
+        if let Some(bu) = RowRunner::prepare(w, env, &c.child, TriggerTiming::Before, Event::Update, &touched)? {
             let checks = bind_checks(w, &c.child, env)?;
             let mut updated_rows = Vec::new();
             let mut skipped_keys = Vec::new();
             for (key, old, proposed) in changes {
-                let Some(final_new) = bu.fire(w, env, &c.child, Some(&old), Some(proposed))? else {
+                let Some(mut final_new) = bu.fire(w, env, &c.child, Some(&old), Some(proposed))? else {
                     if let Some(k) = key_of(&old, &f.columns) {
                         skipped_keys.push(k);
                     }
                     continue;
                 };
+                generated.fill(w, env, &mut final_new, None)?;
                 let new_key = update_one_row(w, env, &c.child, &checks, &key, &old, &final_new)?;
                 env.touch(&c.child, &key);
                 env.touch(&c.child, &new_key);
@@ -436,7 +443,7 @@ impl Effects {
                 self.push_after_row(c.child.clone(), Event::Update, &columns, Some(old.clone()), Some(new.clone()));
             }
         }
-        update_rows(w, env, &c.child, &f.columns, changes, self)
+        update_rows(w, env, &c.child, &touched, changes, self)
     }
 }
 

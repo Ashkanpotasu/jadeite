@@ -12,6 +12,13 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Added
 
+- **Generated columns (format 26 and protocol 24 unchanged):**
+  - `column type GENERATED ALWAYS AS (expression) STORED` in `CREATE TABLE` and `ALTER TABLE ... ADD COLUMN`. The database computes the value on every write, and it can be used in `PRIMARY KEY`, `UNIQUE`, `CHECK`,
+    foreign keys, all index types and `information_schema`. Your own `IMMUTABLE` functions are allowed in the expression.
+  - `ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION AS (...)`, `DROP EXPRESSION [IF EXISTS]`, and `TYPE`. Dropping a column, function, type or collation that the expression uses needs `CASCADE`, which drops the generated column.
+  - Rules and error codes follow PostgreSQL: only `DEFAULT` can be written to the column (`428C9`), `BEFORE` triggers see it as `NULL`, and `UPDATE OF` triggers fire when a source column changes. `VIRTUAL` columns are not supported, and because PostgreSQL 18
+    makes them the default, leaving out `STORED` gives `0A000` with a hint.
+  - `information_schema.columns` reports `is_generated` and `generation_expression`, `information_schema.column_column_usage` lists the dependencies, and `DatabaseMetaData.getColumns` reports `IS_GENERATEDCOLUMN`. Hibernate's `@GeneratedColumn` works.
 - **Temporary tables, views and sequences (format 26 and protocol 24 unchanged):**
   - `CREATE [LOCAL | GLOBAL] TEMP | TEMPORARY TABLE ... [ON COMMIT PRESERVE ROWS | DELETE ROWS | DROP]`, `CREATE [OR REPLACE] TEMP VIEW` and `CREATE TEMP SEQUENCE`. They belong to one session
     (one JDBC connection, or one `Db::session()` in Rust), hide permanent objects with the same name, and disappear when the session ends. Indexes, constraints, `SERIAL`, triggers, savepoints and rollback work as for permanent tables.
@@ -34,6 +41,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `ALTER TABLE` / `VIEW` / `MATERIALIZED VIEW` / `SEQUENCE` / `FUNCTION` / `PROCEDURE` / `ROUTINE` / `COLLATION ... SET SCHEMA new_schema` with collision checks and dependency/view updates.
   - `SET [LOCAL] search_path`, `SHOW search_path`, `RESET search_path`, `SET SCHEMA 'x'`, `current_schema()`, and `current_schemas(include_implicit)` (returning `NULL` for `NULL`). Plan, `describe`, and PL/pgSQL caches are isolated per `search_path`.
   - Qualified `schema.object` names across tables, views, materialized views, indexes, sequences, functions, procedures, triggers (`TG_TABLE_SCHEMA`), collations, foreign keys, `REINDEX SCHEMA`, and `information_schema`. View and materialized view definitions pin resolved schemas at creation time; table and view namespaces shadow each other according to `search_path`.
+  - Functions, types and sequences named in `CHECK`, `DEFAULT`, trigger `WHEN` and domain expressions are looked up in the schema of the table or domain first, then in `public`, then in `search_path`, so writes also work from a session with another `search_path`.
   - Row-level locks are keyed by `(table_id, key)` so identically named tables with the same primary keys in different schemas do not block each other.
   - **JDBC, Flyway & Liquibase:** `Connection.setSchema`/`getSchema`, schema-qualified `DatabaseMetaData` (`getIndexInfo` carries `TABLE_SCHEM` over protocol 23, `getPrimaryKeys`/`getImportedKeys`/`getExportedKeys`/`getCrossReference`, `getProcedures`/`getProcedureColumns`/`getFunctionColumns`), `supportsSchemasInProcedureCalls()` and `supportsSchemasInIndexDefinitions()` now return `true`, and multi-schema support in the Flyway and Liquibase plugins.
 

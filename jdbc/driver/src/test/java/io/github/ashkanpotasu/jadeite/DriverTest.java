@@ -486,6 +486,38 @@ class DriverTest {
     }
 
     @Test
+    void generatedColumns() throws SQLException {
+        try (Connection c = open()) {
+            exec(c, "CREATE TABLE gen (id INT PRIMARY KEY, a INT, b INT GENERATED ALWAYS AS (a * 2) STORED)");
+            assertEquals(List.of("id|null|NO", "a|null|NO", "b|null|YES"),
+                    rows(c.getMetaData().getColumns(null, null, "gen", null), "COLUMN_NAME", "COLUMN_DEF", "IS_GENERATEDCOLUMN"));
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO gen (id, a) VALUES (?, ?)", new String[] {"b"})) {
+                p.setInt(1, 1);
+                p.setInt(2, 21);
+                p.executeUpdate();
+                try (ResultSet keys = p.getGeneratedKeys()) {
+                    assertTrue(keys.next());
+                    assertEquals(42, keys.getInt("b"));
+                }
+            }
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO gen (id, a) VALUES (?, ?)")) {
+                for (int i = 2; i < 50; i++) {
+                    p.setInt(1, i);
+                    p.setInt(2, i);
+                    p.addBatch();
+                }
+                p.executeBatch();
+            }
+            try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT count(*) FROM gen WHERE b = a * 2")) {
+                assertTrue(rs.next());
+                assertEquals(49, rs.getInt(1));
+            }
+            SQLException e = assertThrows(SQLException.class, () -> exec(c, "UPDATE gen SET b = 1"));
+            assertEquals("428C9", e.getSQLState());
+        }
+    }
+
+    @Test
     void withDataModifying() throws SQLException {
         try (Connection c = open()) {
             exec(c, "CREATE TABLE wm (id INT PRIMARY KEY, v TEXT)");

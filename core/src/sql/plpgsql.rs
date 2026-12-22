@@ -1389,14 +1389,15 @@ impl Run<'_> {
                 {
                     if let DataType::Domain(id) = ty
                         && let Some(dm) = super::domain::current()
-                        && let Some(def_sql) = super::domain::effective_default(&dm, id)
+                        && let Some((schema, def_sql)) = super::domain::effective_default(&dm, id)
                     {
                         let expr = super::parser::parse_expr(&def_sql)?;
                         let _literals = zone::literals(zone::Literals::Utc);
                         let bound = {
                             let mut source = self.cx.source.borrow_mut();
                             let session = Session::new(&mut *source, &self.host.shared.objects, self.private, false)
-                                .with_search_path(self.cx.settings.search_path());
+                                .with_search_path(self.cx.settings.search_path())
+                                .with_stored_path(&schema);
                             Binder::plain(&[], &self.now, Some(&session)).assign(&expr, "", ty)?
                         };
                         let v = eval(&bound, &[], Some(&self.cx))?.into_owned();

@@ -120,6 +120,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
             "constraint_catalog constraint_schema constraint_name domain_catalog domain_schema domain_name \
              is_deferrable initially_deferred"
         }
+        "column_column_usage" => "table_catalog table_schema table_name column_name dependent_column",
         "column_domain_usage" => {
             "domain_catalog domain_schema domain_name table_catalog table_schema table_name column_name"
         }
@@ -323,6 +324,15 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
             for d in &domains {
                 for chk in &d.checks {
                     rows.push([&full(&d.schema, &chk.name)[..], &full(&d.schema, &d.name), &[yes(false), yes(false)]].concat());
+                }
+            }
+        }
+        "column_column_usage" => {
+            for t in &tables {
+                for (i, c) in t.columns.iter().enumerate() {
+                    for g in t.generated_from(i) {
+                        rows.push([&full(&t.schema, &t.name)[..], &[text(&c.name), text(&t.columns[g].name)]].concat());
+                    }
                 }
             }
         }
@@ -622,7 +632,7 @@ fn type_facets(ty: DataType) -> (Option<u32>, Option<u32>, Option<u32>, Option<u
 #[allow(clippy::too_many_arguments)]
 fn column_row(schema: &str, relation: &str, i: usize, c: &Column, identity: Option<super::ast::SequenceOptions>, updatable: bool, enums: &[EnumDef], domains: &[DomainDef]) -> Vec<Value> {
     let default = match (&c.default, &c.sequence) {
-        (Some((_, sql)), _) => text(sql),
+        (Some((_, sql)), _) if !c.generated => text(sql),
         (None, Some(s)) if c.identity.is_none() => {
             text(format!("nextval('{}'::regclass)", super::catalog::display_object(schema, s)))
         }
@@ -662,6 +672,8 @@ fn column_row(schema: &str, relation: &str, i: usize, c: &Column, identity: Opti
     });
     let option = |get: fn(&super::ast::SequenceOptions) -> i64| identity.as_ref().map_or(Value::Null, |o| text(get(o).to_string()));
     row.extend([option(|o| o.start), option(|o| o.increment), option(|o| o.max), option(|o| o.min)]);
-    row.extend([yes(identity.is_some_and(|o| o.cycle)), text("NEVER"), Value::Null, yes(updatable)]);
+    row.extend([yes(identity.is_some_and(|o| o.cycle)), if c.generated { text("ALWAYS") } else { text("NEVER") }]);
+    row.push(c.default.as_ref().filter(|_| c.generated).map_or(Value::Null, |(_, sql)| text(sql)));
+    row.push(yes(updatable));
     row
 }

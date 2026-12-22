@@ -12,6 +12,7 @@ import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.Id;
 import jakarta.persistence.JoinColumn;
 import jakarta.persistence.Lob;
+import org.hibernate.annotations.GeneratedColumn;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 import java.sql.Blob;
@@ -54,6 +55,9 @@ public class Event {
     public double rating;
     public Float weight;
     public Short seats;
+
+    @GeneratedColumn("seats * 2") // liczy ją baza: GENERATED ALWAYS AS (...) STORED
+    public Integer legs;
     public char code;
 
     @Lob

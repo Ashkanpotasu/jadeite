@@ -719,6 +719,27 @@ pub fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType
     Ok((out, t, deriv))
 }
 
+/// Ścieżka dla wyrażeń z opisu obiektu leżącego w tym schemacie: najpierw ten schemat i `public`, dopiero potem ścieżka sesji.
+/// W pliku jest tylko tekst, więc bez tego nazwa funkcji znaczyłaby co innego (albo nic) w sesji z inną `search_path`.
+pub fn stored_path(schema: &str, search_path: &[String]) -> Vec<String> {
+    let mut path = vec![schema.to_string()];
+    for s in [super::catalog::DEFAULT_SCHEMA].into_iter().chain(search_path.iter().map(String::as_str)) {
+        if !path.iter().any(|p| p == s) {
+            path.push(s.to_string());
+        }
+    }
+    path
+}
+
+/// Wiąże w `f` wyrażenie zapisane w opisie obiektu ze schematu `schema` ([`stored_path`]).
+pub fn in_schema<T>(lookup: Option<&dyn Lookup>, schema: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let Some(lookup) = lookup else { return f() };
+    let before = lookup.swap_path(Some(schema));
+    let out = f();
+    lookup.restore_path(before);
+    out
+}
+
 /// Dostęp do katalogu podczas analizy instrukcji.
 pub struct Session<'a> {
     pager: RefCell<&'a mut (dyn PageRead + 'a)>,
@@ -728,6 +749,8 @@ pub struct Session<'a> {
     writer: bool,
     /// Ścieżka wyszukiwania schematów (`search_path`).
     search_path: &'a [String],
+    /// Ścieżka dla wyrażenia zapisanego w opisie obiektu ([`in_schema`]).
+    stored_path: RefCell<Option<Vec<String>>>,
     used: RefCell<Vec<Arc<Sequence>>>,
     /// Punkty przywracania (`pg_create_restore_point`) – tylko w SELECT, który zbiera je po wykonaniu.
     points: Option<Arc<Mutex<Vec<String>>>>,
@@ -740,13 +763,27 @@ pub struct Session<'a> {
 impl<'a> Session<'a> {
     pub fn new(pager: &'a mut (dyn PageRead + 'a), objects: &'a Objects, private: bool, writer: bool) -> Session<'a> {
         let search_path = super::settings::default_search_path().as_ref();
-        Session { pager: RefCell::new(pager), objects, private, writer, search_path, used: RefCell::default(), points: None, recorder: None, volatile: Cell::new(false) }
+        Session { pager: RefCell::new(pager), objects, private, writer, search_path, stored_path: RefCell::new(None), used: RefCell::default(), points: None, recorder: None, volatile: Cell::new(false) }
     }
 
     /// Ustawia aktywną ścieżkę wyszukiwania schematów (`search_path`).
     pub fn with_search_path(mut self, search_path: &'a [String]) -> Session<'a> {
         self.search_path = search_path;
         self
+    }
+
+    /// Wiąże wyrażenia zapisane w opisie obiektu z tego schematu, np. CHECK albo WHEN ([`stored_path`]).
+    pub fn with_stored_path(self, schema: &str) -> Session<'a> {
+        self.swap_path(Some(schema));
+        self
+    }
+
+    /// Ścieżka, według której szukane są funkcje, typy, sortowania i sekwencje.
+    fn path(&self) -> Cow<'a, [String]> {
+        match &*self.stored_path.borrow() {
+            Some(p) => Cow::Owned(p.clone()),
+            None => Cow::Borrowed(self.search_path),
+        }
     }
 
     /// Zbiera nazwy i zależności (zapytanie widoku).
@@ -780,6 +817,13 @@ impl<'a> Session<'a> {
 /// Wyszukiwanie obiektów po nazwie. Osobny trait ukrywa przed [`Binder`] czas życia pożyczki
 /// pagera – inaczej kompilator uznałby ją za trwającą tak długo, jak samo [`Session`].
 pub trait Lookup {
+    /// Zmienia ścieżkę na czas [`in_schema`] i oddaje poprzednią.
+    fn swap_path(&self, _schema: Option<&str>) -> Option<Vec<String>> {
+        None
+    }
+
+    fn restore_path(&self, _path: Option<Vec<String>>) {}
+
     fn sequence(&self, schema: Option<&str>, name: &str) -> Result<SequenceRef>;
     /// Miejsce na punkty przywracania i pozycja następnego (tylko SELECT w transakcji piszącej).
     fn restore_points(&self) -> Result<(Arc<Mutex<Vec<String>>>, u64)> {
@@ -841,19 +885,30 @@ pub trait Lookup {
 }
 
 impl Lookup for Session<'_> {
+    fn swap_path(&self, schema: Option<&str>) -> Option<Vec<String>> {
+        // zwykły przypadek (tabela w `public`, domyślna ścieżka) niczego nie kopiuje
+        let first = self.search_path.iter().find(|p| *p != "$user");
+        let plain = |s: &str| s == super::catalog::DEFAULT_SCHEMA && first.is_some_and(|f| f == s);
+        self.stored_path.replace(schema.filter(|s| !s.is_empty() && !plain(s)).map(|s| stored_path(s, self.search_path)))
+    }
+
+    fn restore_path(&self, path: Option<Vec<String>>) {
+        self.stored_path.replace(path);
+    }
+
     fn not_reusable(&self) {
         self.volatile.set(true);
     }
     fn functions(&self, schema: Option<&str>, name: &str) -> Result<Arc<[Arc<Function>]>> {
-        self.objects.resolve_functions(&mut **self.pager.borrow_mut(), self.private, self.search_path, schema, name)
+        self.objects.resolve_functions(&mut **self.pager.borrow_mut(), self.private, &self.path(), schema, name)
     }
     fn collation(&self, name: &ObjectName) -> Result<NamedCollation> {
         self.objects
-            .resolve_collation(&mut *self.pager.borrow_mut(), self.private, self.search_path, name)?
+            .resolve_collation(&mut *self.pager.borrow_mut(), self.private, &self.path(), name)?
             .ok_or_else(|| collation::unknown(&name.name))
     }
     fn resolve_type(&self, name: &ObjectName) -> Result<Option<super::catalog::UserType>> {
-        self.objects.resolve_type(&mut *self.pager.borrow_mut(), self.private, self.search_path, name)
+        self.objects.resolve_type(&mut *self.pager.borrow_mut(), self.private, &self.path(), name)
     }
     fn enum_by_id(&self, id: u32) -> Result<Option<Arc<super::enum_type::EnumDef>>> {
         let mut p = self.pager.borrow_mut();
@@ -906,7 +961,7 @@ impl Lookup for Session<'_> {
         if !self.writer {
             return Err(sql_err("25006", "cannot use nextval() or setval() in a read-only transaction"));
         }
-        let s = self.objects.resolve_sequence(&mut **self.pager.borrow_mut(), self.private, self.search_path, schema, name)?;
+        let s = self.objects.resolve_sequence(&mut **self.pager.borrow_mut(), self.private, &self.path(), schema, name)?;
         let s = s.ok_or_else(|| {
             let shown = match schema {
                 Some(sc) => format!("{sc}.{name}"),

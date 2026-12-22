@@ -222,6 +222,7 @@ abstract class LibraryScenarios {
             assertEquals(e.intermission, r.intermission);
             assertEquals(1.25f, r.weight);
             assertEquals((short) 500, r.seats);
+            assertEquals(1000, r.legs);
             assertEquals('K', r.code);
             assertEquals(e.description, r.description);
             assertEquals(7, r.poster[99_999]);
@@ -327,6 +328,7 @@ abstract class LibraryScenarios {
         // blokada pesymistyczna: SELECT ... FOR NO KEY UPDATE bierze pisarza i trzyma go do końca transakcji
         tx.executeWithoutResult(s -> events.lockById(id).orElseThrow().seats = 600);
         assertEquals((short) 600, events.findById(id).orElseThrow().seats);
+        assertEquals(1200, events.findById(id).orElseThrow().legs);
         CountDownLatch locked = new CountDownLatch(1);
         CountDownLatch checked = new CountDownLatch(1);
         Thread holder = new Thread(() -> tx.executeWithoutResult(s -> {

@@ -14,6 +14,7 @@ CREATE TABLE event (
     rating      DOUBLE PRECISION NOT NULL,
     weight      REAL,
     seats       SMALLINT,
+    legs        INTEGER GENERATED ALWAYS AS (seats * 2) STORED,
     code        CHAR(1) NOT NULL,
     description TEXT,
     poster      BYTEA,

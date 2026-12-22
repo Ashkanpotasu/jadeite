@@ -1283,3 +1283,15 @@ Współdzielony format pliku **26** (`core/tests/data/format25.jdt` i `format26.
 - **JDBC:** `getTables`/`getTableTypes` jak w pgjdbc (`TEMPORARY TABLE`, `TEMPORARY VIEW`).
 - **Testy:** `core/tests/temp_tables.rs`, `temporary_tables_are_atomic_at_every_check` (przerwanie w każdym momencie), `TemporaryTableTest` (plik, `mem:`, TCP), sonda `temp_tables.sql`.
 - **Pomiar (5 naprzemiennych przebiegów, baza w pamięci, stara → nowa wersja):** odczyt po kluczu 1,60 → 1,63 mln/s, JOIN 387 → 395 tys./s, UPDATE 485 → 480 tys./s, INSERT + DELETE 210 → 205 tys./s (szum). Otwarcie sesji z jednym odczytem 1,52 → 1,14 mln/s (+0,2 µs na sesję). `CREATE` + `DROP` tabeli tymczasowej: 92 tys. par/s.
+
+## 22d: kolumny generowane (22 grudnia 2026)
+
+`GENERATED ALWAYS AS (wyrażenie) STORED`, `ALTER COLUMN ... SET EXPRESSION AS (...)`, `DROP EXPRESSION [IF EXISTS]`. Format 26 (jeszcze niewydany) dostał flagę kolumny `64`; protokół 24 bez zmian.
+
+- **Pomysł (jak `pg_attrdef` w PostgreSQL):** wyrażenie leży tam, gdzie DEFAULT, a flaga mówi, że to kolumna generowana. Dzięki temu zmiana nazwy typu i szukanie zależności działały prawie bez nowego kodu.
+- **Liczenie (`exec::Generated`):** z gotowego wiersza, po wyzwalaczach `BEFORE`, we wszystkich drogach: INSERT (także z pamięci planów i wsad), UPDATE, `ON CONFLICT`, MERGE, kaskady kluczy obcych, przepisanie tabeli. UPDATE liczy tylko kolumny zależne od zmienianych. Droga `patch` jest wyłączona, gdy zmieniana kolumna ma zależne generowane.
+- **Zmieniane kolumny (`Table::add_generated`):** lista jest uzupełniana o zależne generowane, więc indeksy, klucze obce i `UPDATE OF` reagują na zmianę kolumny podstawowej.
+- **Zależności:** usunięcie kolumny, funkcji, typu albo sortowania użytego w wyrażeniu wymaga CASCADE i usuwa całą kolumnę generowaną.
+- **Błąd z 22a znaleziony przy okazji:** CHECK, DEFAULT, WHEN i domeny szukały funkcji i typów według `search_path` sesji, więc zapis do `app.t` z sesji z domyślną ścieżką dawał 42883. Teraz najpierw schemat obiektu i `public` (`expr::stored_path`).
+- **Testy:** `core/tests/generated_columns.rs` (w tym 1200 losowych zmian wszystkimi drogami), `corruption.rs`, `statements_are_atomic_at_every_check`, `DriverTest.generatedColumns`, `@GeneratedColumn` w `spring-test` (Hibernate 7 i 6.6, Flyway, Liquibase), sonda `generated.sql`.
+- **Pomiar (5 naprzemiennych przebiegów, baza w pamięci, tabela bez kolumn generowanych, mediany stara → nowa, tys./s):** INSERT 4529 → 4524, INSERT z DEFAULT 1082 → 1069, UPDATE po kluczu 1151 → 1137, INSERT ... SELECT 2980 → 3116 (szum).

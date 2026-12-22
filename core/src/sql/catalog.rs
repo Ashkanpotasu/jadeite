@@ -6,7 +6,8 @@
 //!   [wersja opisu u8 = 3][numer u32 LE][strona korzenia u64 LE]
 //!   [liczba kolumn varint] i na kolumnę:
 //!       [nazwa][typ u8][parametr typu varint]
-//!       [flagi u8: 1 NOT NULL, 2 ma DEFAULT, 4 IDENTITY ALWAYS, 8 IDENTITY BY DEFAULT, 16 ma własną sekwencję]
+//!       [flagi u8: 1 NOT NULL, 2 ma DEFAULT, 4 IDENTITY ALWAYS, 8 IDENTITY BY DEFAULT, 16 ma własną sekwencję, 32 ma sortowanie,
+//!        64 generowana (razem z 2: tekst DEFAULT jest wyrażeniem kolumny)]
 //!       [tekst wyrażenia DEFAULT, jeśli jest][nazwa własnej sekwencji, jeśli jest]
 //!   [nazwa klucza głównego][liczba jego kolumn varint][numery kolumn varint...]
 //!   (od wersji opisu 2) [liczba indeksów] i na indeks:
@@ -180,14 +181,18 @@ const ALWAYS: u8 = 4;
 const BY_DEFAULT: u8 = 8;
 const HAS_SEQUENCE: u8 = 16;
 const HAS_COLLATION: u8 = 32;
+/// Format 26: kolumna generowana; jej wyrażenie leży na miejscu DEFAULT.
+const GENERATED: u8 = 64;
 
 #[derive(Debug, Clone)]
 pub struct Column {
     pub name: String,
     pub ty: DataType,
     pub not_null: bool,
-    /// Wyrażenie DEFAULT i jego tekst.
+    /// Wyrażenie DEFAULT i jego tekst; w kolumnie generowanej jej wyrażenie.
     pub default: Option<(Expr, String)>,
+    /// `GENERATED ALWAYS AS (...) STORED`: wartość liczy baza przy każdym zapisie wiersza (`exec::Generated`).
+    pub generated: bool,
     pub identity: Option<Identity>,
     /// Sekwencja należąca do kolumny (IDENTITY, SERIAL); znika razem z tabelą (zawsze w schemacie tabeli).
     pub sequence: Option<String>,
@@ -207,6 +212,7 @@ impl Column {
             ty,
             not_null: false,
             default: None,
+            generated: false,
             identity: None,
             sequence: None,
             collation_schema: None,
@@ -607,6 +613,38 @@ pub fn bind_index_expr(
     Ok((bound, ty, deriv, zone))
 }
 
+/// Wiąże wyrażenie kolumny generowanej `c` z kolumnami tabeli. `stored` = z katalogu, inaczej z tej instrukcji.
+pub fn bind_generated(t: &Table, c: usize, stored: bool, lookup: Option<&dyn Lookup>) -> Result<BoundExpr> {
+    let col = &t.columns[c];
+    let Some((e, _)) = col.default.as_ref().filter(|_| col.generated) else {
+        return Err(Error::Corruption(format!("column \"{}\" of table \"{}\" has no generation expression", col.name, t.name)));
+    };
+    let mut other = None;
+    e.visit_columns(&mut |_, n| {
+        if other.is_none() && t.column(&n.text).is_some_and(|x| t.columns[x].generated) {
+            other = Some(n.clone());
+        }
+    });
+    if let Some(n) = other {
+        return Err(sql_err_at("42P17", format!("cannot use generated column \"{}\" in column generation expression", n.text), n.pos)
+            .with_detail("A generated column cannot reference another generated column."));
+    }
+    let _literals = zone::literals(if stored { Literals::Utc } else { Literals::Stored });
+    let scope = [ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0 }];
+    let now = std::cell::OnceCell::new();
+    let b = Binder { tables: &scope, ..Binder::plain(&[], &now, lookup) };
+    let (bound, zone) = zone::watch(|| b.assign(e, &col.name, col.ty));
+    let bound = bound?;
+    let mut calls = Vec::new();
+    super::parser::expr_calls(e, &mut calls);
+    let schema_stable = calls.iter().any(|c| c == "current_schema" || c == "current_schemas");
+    // z katalogu bez tego sprawdzenia: funkcję mogło zmienić CREATE OR REPLACE, a zapis ma dalej działać (jak w PostgreSQL)
+    if !stored && (!bound.is_immutable() || now.get().is_some() || schema_stable || zone == Dependence::Session) {
+        return Err(sql_err("42P17", "generation expression is not immutable"));
+    }
+    Ok(bound)
+}
+
 #[derive(Debug, Clone)]
 pub struct Check {
     pub name: String,
@@ -823,6 +861,36 @@ impl Table {
         !self.foreign.is_empty() || self.indexes.iter().any(|ix| ix.defer != Deferral::Never)
     }
 
+    pub fn has_generated(&self) -> bool {
+        self.columns.iter().any(|c| c.generated)
+    }
+
+    /// Kolumny generowane, których wyrażenie czyta kolumnę `c`.
+    pub fn generated_from(&self, c: usize) -> Vec<usize> {
+        let reads = |g: &Column| {
+            let mut uses = false;
+            if let Some((e, _)) = g.default.as_ref().filter(|_| g.generated) {
+                e.visit_columns(&mut |_, n| uses |= n.text == self.columns[c].name);
+            }
+            uses
+        };
+        (0..self.columns.len()).filter(|&i| reads(&self.columns[i])).collect()
+    }
+
+    /// Dopisuje do zmienianych kolumn te generowane, które od nich zależą.
+    pub fn add_generated(&self, changed: &mut Vec<usize>) {
+        if !self.has_generated() {
+            return;
+        }
+        for i in 0..changed.len() {
+            for g in self.generated_from(changed[i]) {
+                if !changed.contains(&g) {
+                    changed.push(g);
+                }
+            }
+        }
+    }
+
     /// Numery kolumn o tych nazwach.
     pub fn positions(&self, names: &[String]) -> Result<Vec<usize>> {
         let missing = |n: &String| Error::Corruption(format!("foreign key points to a missing column \"{n}\""));
@@ -1026,6 +1094,7 @@ fn encode_table(t: &Table) -> Vec<u8> {
             (c.identity == Some(Identity::ByDefault), BY_DEFAULT),
             (c.sequence.is_some(), HAS_SEQUENCE),
             (c.collation_name.is_some(), HAS_COLLATION),
+            (c.generated, GENERATED),
         ] {
             flags |= if set { bit } else { 0 };
         }
@@ -1414,6 +1483,10 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             ALWAYS => Some(Identity::Always),
             _ => Some(Identity::ByDefault),
         };
+        let generated = flags & GENERATED != 0;
+        if generated && flags & (HAS_DEFAULT | ALWAYS | BY_DEFAULT | HAS_SEQUENCE) != HAS_DEFAULT {
+            return Err(corrupt());
+        }
         let sequence = if flags & HAS_SEQUENCE != 0 { Some(r.string()?) } else { None };
         let (collation_schema, collation_name) = if flags & HAS_COLLATION != 0 {
             let cname = r.string()?;
@@ -1427,6 +1500,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             ty,
             not_null: flags & NOT_NULL != 0,
             default,
+            generated,
             identity,
             sequence,
             collation_schema,
