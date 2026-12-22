@@ -36,7 +36,7 @@ pub fn create(w: &mut WriteView, env: Env, name: &ObjectName, if_not_exists: boo
     }
     let (columns, _, rec) = view::plan_recorded(w, env, &view::parse_query(text)?)?;
     if rec.deps().iter().any(|d| temp::is_temp_schema(&d.schema)) {
-        return Err(sql_err("0A000", "materialized views must not use temporary tables or views"));
+        return Err(sql_err("0A000", "materialized views must not use temporary objects"));
     }
     let columns = view::view_columns(columns, names, "too many column names were specified")?;
     let text = view::normalize(text, &rec)?;

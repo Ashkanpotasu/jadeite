@@ -324,7 +324,7 @@ fn views_and_sequences() {
     assert_eq!(s.rows("SELECT * FROM v ORDER BY id"), ["1|p", "5|NULL"]);
     other.fails("SELECT * FROM v", "42P01", "relation \"v\" does not exist");
     s.fails("CREATE VIEW public.v AS SELECT * FROM t", "42P16", "cannot create temporary relation in non-temporary schema");
-    s.fails("CREATE MATERIALIZED VIEW m AS SELECT * FROM v", "0A000", "materialized views must not use temporary tables or views");
+    s.fails("CREATE MATERIALIZED VIEW m AS SELECT * FROM v", "0A000", "materialized views must not use temporary objects");
     s.run("CREATE OR REPLACE TEMP VIEW big AS SELECT id FROM t WHERE id > 3 WITH CHECK OPTION");
     s.run("INSERT INTO big VALUES (9)");
     s.fails("INSERT INTO big VALUES (1)", "44000", "new row violates check option for view \"big\"");

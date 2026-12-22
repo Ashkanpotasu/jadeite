@@ -126,8 +126,8 @@ fn results_match_postgres() {
             eprintln!("{}: brak wyników z PostgreSQL – uruchom zadanie CI `postgres` (README.md)", sql.display());
             if statement_mode {
                 let probe = Db::memory().unwrap();
-                let session = probe.session();
                 for (zone, search_path, stmt) in &ours {
+                    let session = probe.session();
                     apply_session(&session, zone, search_path.as_deref());
                     let _ = statement_result(&session, stmt);
                 }
@@ -148,9 +148,13 @@ fn results_match_postgres() {
             assert!(stored.contains(&e.as_str()), "{}: różnica dla wyrażenia spoza pliku: {e}", sql.display());
         }
         let probe = statement_mode.then(|| Db::memory().unwrap());
-        let session = probe.as_ref().unwrap_or(&db).session();
+        let target = probe.as_ref().unwrap_or(&db);
+        let mut session = target.session();
         for ((zone, search_path, _), (expr, want)) in ours.iter().zip(pairs) {
             checked += 1;
+            if statement_mode {
+                session = target.session(); // jak w `psql`: każda linia to nowe połączenie, więc bez cudzych tabel tymczasowych
+            }
             apply_session(&session, zone, search_path.as_deref());
             let got = if statement_mode { statement_result(&session, expr) } else { result(&session, expr) };
             let ours = known.iter().find(|k| k.0 == expr).map(|k| k.1.as_str());
